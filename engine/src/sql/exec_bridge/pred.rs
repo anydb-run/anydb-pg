@@ -1,4 +1,5 @@
 //! Scan predicate collection and column-slot resolution.
+use anydb_plan::opt::keyrange::is_lossless_widening_cast;
 use anydb_sql_dialect::NoSysView;
 
 use super::{prelude::*, *};
@@ -57,13 +58,13 @@ pub(super) fn same_type_family(left: SqlType, right: SqlType) -> bool {
   }
   let int_pair = matches!(
     left,
-    SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8
+    SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Int128
   ) && matches!(
     right,
-    SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8
+    SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Int128
   );
-  let text_pair = matches!(left, SqlType::Text | SqlType::Varchar | SqlType::Char)
-    && matches!(right, SqlType::Text | SqlType::Varchar | SqlType::Char);
+  let text_pair = matches!(left, SqlType::Text | SqlType::Varchar | SqlType::Name)
+    && matches!(right, SqlType::Text | SqlType::Varchar | SqlType::Name);
   int_pair || text_pair
 }
 
@@ -74,9 +75,9 @@ pub(super) fn unwrap_same_family_slot(
   while let Some(node) = plan.expr.node(expr) {
     match node {
       ExprNode::Column(slot) => return Some((*slot as usize, plan.expr_ty(expr).sql_type)),
-      ExprNode::Cast { arg, to, .. } => {
+      ExprNode::Cast { arg, to, type_mod } => {
         let from_ty = plan.expr_ty(*arg).sql_type;
-        if same_type_family(from_ty, *to) {
+        if is_lossless_widening_cast(from_ty, *to, *type_mod) {
           expr = *arg;
         } else {
           return None;
@@ -105,10 +106,44 @@ pub(super) fn eval_const_expr(
   slot: &SlotValue,
   now_micro: Option<i64>,
 ) -> Option<OwnedDatum> {
+  if has_typmod_cast(plan, expr) {
+    return None;
+  }
   let mut env = EvalEnv::<NoSysView>::pg();
   env.now_micro = now_micro;
   env.effect = slot.effect.as_deref();
   eval_expr_env(plan, expr, &[], slot, env).ok()
+}
+
+/// Whether any cast in `id` carries a type modifier such as `varchar(2)`.
+///
+/// Static extraction cannot reproduce the runtime truncation and padding
+/// rules of a modified type, so such a literal stays in the residual filter.
+fn has_typmod_cast(plan: &PlanRef<'_>, id: ExprId) -> bool {
+  let Some(node) = plan.expr.node(id) else {
+    return false;
+  };
+  match node {
+    ExprNode::Cast { arg, type_mod, .. } => *type_mod >= 0 || has_typmod_cast(plan, *arg),
+    ExprNode::Unary { arg, .. } | ExprNode::Not(arg) => has_typmod_cast(plan, *arg),
+    ExprNode::Binary { left, right, .. }
+    | ExprNode::And(left, right)
+    | ExprNode::Or(left, right)
+    | ExprNode::IsDistinct { left, right, .. }
+    | ExprNode::NullIf(left, right) => has_typmod_cast(plan, *left) || has_typmod_cast(plan, *right),
+    ExprNode::Case { when_li, default } => {
+      plan
+        .expr
+        .arg_slice(when_li.clone())
+        .is_some_and(|arg_li| arg_li.iter().any(|child| has_typmod_cast(plan, *child)))
+        || has_typmod_cast(plan, *default)
+    }
+    ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => plan
+      .expr
+      .arg_slice(range.clone())
+      .is_some_and(|arg_li| arg_li.iter().any(|child| has_typmod_cast(plan, *child))),
+    _ => false,
+  }
 }
 
 pub(super) fn collect_single_col_or_eq(
@@ -381,18 +416,9 @@ pub(super) fn unwrap_same_family_col(
   while let Some(node) = plan.expr.node(expr) {
     match node {
       ExprNode::Column(slot) => return resolve_col_id(*slot, meta, projection),
-      ExprNode::Cast { arg, to, .. } => {
+      ExprNode::Cast { arg, to, type_mod } => {
         let from_ty = plan.expr_ty(*arg).sql_type;
-        let same_int = matches!(
-          from_ty,
-          SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Int128
-        ) && matches!(
-          to,
-          SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Int128
-        );
-        let same_text = matches!(from_ty, SqlType::Text | SqlType::Varchar | SqlType::Char)
-          && matches!(to, SqlType::Text | SqlType::Varchar | SqlType::Char);
-        if same_int || same_text {
+        if is_lossless_widening_cast(from_ty, *to, *type_mod) {
           expr = *arg;
         } else {
           return None;
