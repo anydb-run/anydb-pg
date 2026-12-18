@@ -163,7 +163,7 @@ async fn run_insert<B: KvClient>(
       });
     }
   }
-  let pk_col_li = pk_col_li(&table).map_or_else(Vec::new, <[ColId]>::to_vec);
+  let pk_col_li = target_pk_col_li(&table)?.map_or_else(Vec::new, <[ColId]>::to_vec);
   // The binder already casts every source column to the target type, so a
   // plain `INSERT ... SELECT` whose columns are all supplied can feed the
   // compiled source pipeline straight into the insert executor.

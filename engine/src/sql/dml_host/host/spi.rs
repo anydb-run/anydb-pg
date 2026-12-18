@@ -13,10 +13,15 @@ impl<B: KvClient> DmlHostSpi<B> for EmbedDmlHost<'_, B> {
     row: &[OwnedDatum],
     pk_col_li: &[ColId],
   ) -> ExecResult<Handle> {
-    if pk_col_li.is_empty() {
-      return self.next_row_id();
-    }
     let meta = store.meta();
+    if pk_col_li.is_empty() {
+      return match meta.pk_col_li()? {
+        None => self.next_row_id(),
+        Some(_) => Err(ExecError::Invalid(
+          "primary key columns were not supplied for a keyed table",
+        )),
+      };
+    }
     let mut value_li = Vec::with_capacity(pk_col_li.len());
     for col in pk_col_li {
       let Some(slot) = projection.iter().position(|item| item == col) else {
@@ -41,14 +46,9 @@ impl<B: KvClient> DmlHostSpi<B> for EmbedDmlHost<'_, B> {
           .with_column(name),
         )));
       }
-      value_li.push(value.clone());
+      value_li.push(value);
     }
-    let value_ref_li: Vec<&OwnedDatum> = value_li.iter().collect();
-    if let Some(handle) = anydb_exec::encode_pk_handle_for_col_li(meta, pk_col_li, &value_ref_li) {
-      return Ok(handle);
-    }
-    let pair_li: Vec<(ColId, OwnedDatum)> = pk_col_li.iter().copied().zip(value_li).collect();
-    encode_pk_handle(meta, &pair_li).ok_or(ExecError::Invalid("unsupported primary key type"))
+    anydb_exec::encode_pk_handle_for_col_li(meta, pk_col_li, &value_li)
   }
 
   fn coerce_value(
@@ -340,7 +340,7 @@ impl<B: KvClient> DmlHostSpi<B> for EmbedDmlHost<'_, B> {
         DmlEvent::Delete | DmlEvent::Insert => None,
       };
       let (key_row, updated, self_handle) = if event == DmlEvent::Delete {
-        let handle = encode_pk_handle(&self.table, &new_pair_li);
+        let handle = anydb_exec::encode_pk_handle_row(&self.table, &new_pair_li)?;
         (new_pair_li.as_slice(), None, handle)
       } else {
         (
@@ -387,7 +387,7 @@ impl<B: KvClient> DmlHostSpi<B> for EmbedDmlHost<'_, B> {
       DmlEvent::Delete | DmlEvent::Insert => None,
     };
     let (key_row, updated, self_handle) = if event == DmlEvent::Delete {
-      let handle = encode_pk_handle(&self.table, &new_pair_li);
+      let handle = anydb_exec::encode_pk_handle_row(&self.table, &new_pair_li)?;
       (new_pair_li.as_slice(), None, handle)
     } else {
       (

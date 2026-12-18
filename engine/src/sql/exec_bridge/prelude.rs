@@ -37,8 +37,8 @@ pub(super) use super::{
     select_best_secondary_index,
   },
   row::{
-    encode_pk_col_byte_li, encode_pk_handle, extract_col_ref_li, extract_expr_ref_li, handle_col,
-    pk_col_li, table_meta_for,
+    encode_pk_handle, extract_col_ref_li, extract_expr_ref_li, handle_col, pk_col_li,
+    table_meta_for,
   },
   splitter_ctx::build_splitter_ctx_for_leaf,
 };

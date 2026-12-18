@@ -1,7 +1,7 @@
 //! Key-suffix helpers shared by the pushdown range builders.
 
 use anydb_base::SqlType;
-use anydb_catalog::{ConstraintKind, TableMeta};
+use anydb_catalog::TableMeta;
 use anydb_plan::opt::scope_prefix;
 use anydb_tuple::{INT_HANDLE_LEN, INT_TAG};
 
@@ -21,10 +21,10 @@ pub(super) fn table_has_int_handle(meta: &TableMeta) -> bool {
   });
   int_type
     && meta
-      .constraint_li
-      .iter()
-      .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
-      .is_none_or(|pk| pk.col_li.len() <= 1)
+      .pk_col_li()
+      .ok()
+      .flatten()
+      .is_none_or(|pk| pk.len() <= 1)
 }
 
 /// Converts one memcomparable key bound into a row handle suffix.

@@ -212,7 +212,7 @@ pub(in super::super) fn build_expr_key_bound(
     return None;
   }
   let mut col_key = IndexKeyBuf::new();
-  encode_pk_col_byte_li(&entry.val, entry.expr_ty, &mut col_key)?;
+  anydb_exec::encode_pk_col_bytes(&entry.val, entry.expr_ty, &mut col_key)?;
   let ColumnRange::Bounds { begin, end } =
     comparison_column_range(entry.expr_ty, &col_key, entry.op)?
   else {

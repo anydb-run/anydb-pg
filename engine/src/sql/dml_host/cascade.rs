@@ -212,7 +212,7 @@ pub(super) async fn apply_incoming_fk_li<B: KvClient>(
       }
     }
 
-    let child_pk = pk_col_li(&incoming.child).map_or_else(Vec::new, <[ColId]>::to_vec);
+    let child_pk = target_pk_col_li(&incoming.child)?.map_or_else(Vec::new, <[ColId]>::to_vec);
     let child_store = TableStore::new(incoming.child.clone(), handle_col(&incoming.child))
       .map_err(store_error_diag)?;
     let child_full = child_store.full_projection();
@@ -416,7 +416,7 @@ async fn find_matching_child_rows<B: KvClient>(
     .copied()
     .zip(old_val_li.iter().cloned())
     .collect();
-  let pk_li = pk_col_li(leaf_meta);
+  let pk_li = target_pk_col_li(leaf_meta)?;
   if pk_li.is_some_and(|pk| same_col_set(&child_col_li, pk))
     && let Some(handle) = encode_pk_handle(leaf_meta, &paired)
   {

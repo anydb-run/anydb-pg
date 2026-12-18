@@ -284,7 +284,7 @@ pub(super) fn build_composite_key_bound(
       break;
     };
     let col_ty = meta.column(cid).map_or(SqlType::Unknown, |c| c.pg_type);
-    if encode_pk_col_byte_li(val, col_ty, &mut prefix).is_some() {
+    if anydb_exec::encode_pk_col_bytes(val, col_ty, &mut prefix).is_some() {
       eq_prefix_len += 1;
     } else {
       every_bound_exact = false;
@@ -326,7 +326,7 @@ pub(super) fn build_composite_key_bound(
       continue;
     }
     let mut col_key = IndexKeyBuf::new();
-    if encode_pk_col_byte_li(val, next_ty, &mut col_key).is_none() {
+    if anydb_exec::encode_pk_col_bytes(val, next_ty, &mut col_key).is_none() {
       every_bound_exact = false;
       continue;
     }
@@ -367,7 +367,7 @@ pub(super) fn build_composite_key_bound(
     let last_col = eq_prefix_len + 1 == key_col_li.len();
     for val in val_li {
       let mut col_key = IndexKeyBuf::new();
-      if encode_pk_col_byte_li(val, next_ty, &mut col_key).is_none() {
+      if anydb_exec::encode_pk_col_bytes(val, next_ty, &mut col_key).is_none() {
         multi_li.clear();
         every_bound_exact = false;
         break;

@@ -35,7 +35,7 @@ use crate::sql::{
     pl_diag_err,
     scan::scan_table_all,
   },
-  exec_bridge::pk_col_li,
+  exec_bridge::target_pk_col_li,
 };
 
 mod add;

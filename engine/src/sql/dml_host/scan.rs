@@ -45,7 +45,7 @@ pub(super) async fn target_input_exec<B: KvClient>(
   filter_opt: Option<ExprId>,
 ) -> PgResult<(Box<PhysExec<B>>, usize)> {
   let store_li = super::partition::collect_target_store_li(ctx.bridge, table, handle)?;
-  let pk_col_li = pk_col_li(table).map_or_else(Vec::new, <[ColId]>::to_vec);
+  let pk_col_li = target_pk_col_li(table)?.map_or_else(Vec::new, <[ColId]>::to_vec);
   let full = TableStore::new(table.clone(), handle)
     .map_err(store_error_diag)?
     .full_projection();

@@ -123,7 +123,7 @@ pub(crate) use self::{
   pk::{extract_dml_pk_range_li, extract_pk_point_handle_li, select_dml_secondary_index},
   row::{
     assignment_li, build_usage_snapshot, col_ref_li, encode_pk_handle, expr_ref_li, handle_col,
-    pk_col_li, row_handle_for_insert,
+    pk_col_li, row_handle_for_insert, target_pk_col_li,
   },
   stream::{PortalStream, StreamInit, prepare_query_stream_rc, pull_portal_fut},
 };

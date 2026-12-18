@@ -257,7 +257,7 @@ impl<'a, B: KvClient> CopyInRunner<'a, B> {
     let handle = handle_col(&table);
     let store = TableStore::new(table.clone(), handle).map_err(store_error_diag)?;
     let full = store.full_projection();
-    let pk_col_li = pk_col_li(&table).map_or_else(Vec::new, <[ColId]>::to_vec);
+    let pk_col_li = target_pk_col_li(&table)?.map_or_else(Vec::new, <[ColId]>::to_vec);
     let exec_store = TableStore::new(table.clone(), handle).map_err(store_error_diag)?;
     let copy_cfg = CopyCfg {
       col_ty: input_type_li(&table, &target_col_li),

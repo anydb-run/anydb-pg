@@ -365,7 +365,7 @@ pub(in super::super) async fn ref_match<B: KvClient>(
     .copied()
     .zip(fk_val_li.iter().cloned())
     .collect();
-  if pk_col_li(child_meta)
+  if target_pk_col_li(child_meta)?
     .is_some_and(|pk| child_col_li.len() == pk.len() && same_col_set(&child_col_li, pk))
     && let Some(handle) = encode_pk_handle(child_meta, &paired)
   {

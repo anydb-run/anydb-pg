@@ -5,7 +5,6 @@ use super::{
   resolve::{collect_target_meta_li, resolve_constraint_name, scan_rows_with_ctx},
   *,
 };
-use crate::sql::exec_bridge::pk_col_li;
 
 pub(super) async fn validate_check_expr_and_rows<B: KvClient>(
   req: CheckValidateReq<'_, '_, B>,
@@ -457,7 +456,7 @@ pub(in super::super) async fn exec_validate_constraint<B: KvClient>(
       };
       let (ref_meta, ref_col_name_li) = ref_meta;
       let ref_col_li = if fk_meta.ref_col_li.is_empty() {
-        pk_col_li(&ref_meta).map(<[ColId]>::to_vec).ok_or_else(|| {
+        target_pk_col_li(&ref_meta)?.map(<[ColId]>::to_vec).ok_or_else(|| {
           pg_error(
             "42830",
             format!(

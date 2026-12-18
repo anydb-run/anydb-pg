@@ -1,7 +1,7 @@
 //! PostgreSQL 19 `CREATE SUBSCRIPTION` / `tablesync` publisher catalog query responders.
 
 use anydb_base::{ColId, SqlType};
-use anydb_catalog::{ConstraintKind, GeneratedKind, ReplicaIdentity, TableMeta};
+use anydb_catalog::{GeneratedKind, ReplicaIdentity, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_kv::KvClient;
 use anydb_pg_err::OidMap;
@@ -369,10 +369,10 @@ fn replica_key_col_li(meta: &TableMeta) -> Vec<ColId> {
   match meta.replica_identity {
     ReplicaIdentity::Full | ReplicaIdentity::Nothing => Vec::new(),
     ReplicaIdentity::Default | ReplicaIdentity::Index => meta
-      .constraint_li
-      .iter()
-      .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
-      .map(|constraint| constraint.col_li.clone())
+      .pk_col_li()
+      .ok()
+      .flatten()
+      .map(<[ColId]>::to_vec)
       .or_else(|| {
         meta
           .index_li

@@ -114,7 +114,7 @@ pub(super) async fn run_update<B: KvClient>(
   let store = TableStore::new(table.clone(), handle).map_err(store_error_diag)?;
   let full = store.full_projection();
   let col_slot = column_slot_map(&full);
-  let pk_col_li = pk_col_li(&table).map_or_else(Vec::new, <[ColId]>::to_vec);
+  let pk_col_li = target_pk_col_li(&table)?.map_or_else(Vec::new, <[ColId]>::to_vec);
   let assign_li = assignment_li(plan_ref, update.assignment_li.clone())?;
   let target_col_li: Vec<ColId> = assign_li.iter().map(|item| item.col_id).collect();
   for assignment in &assign_li {
@@ -225,7 +225,7 @@ pub(super) async fn run_delete<B: KvClient>(
   let handle = handle_col(&table);
   let store = TableStore::new(table.clone(), handle).map_err(store_error_diag)?;
   let full = store.full_projection();
-  let pk_col_li = pk_col_li(&table).map_or_else(Vec::new, <[ColId]>::to_vec);
+  let pk_col_li = target_pk_col_li(&table)?.map_or_else(Vec::new, <[ColId]>::to_vec);
   let mut host = EmbedDmlHost::new(
     bridge,
     HostCfg {
@@ -376,7 +376,7 @@ pub(super) async fn run_merge<B: KvClient>(
   let handle = handle_col(&table);
   let store = TableStore::new(table.clone(), handle).map_err(store_error_diag)?;
   let full = store.full_projection();
-  let pk_col_li = pk_col_li(&table).map_or_else(Vec::new, <[ColId]>::to_vec);
+  let pk_col_li = target_pk_col_li(&table)?.map_or_else(Vec::new, <[ColId]>::to_vec);
   let source_row_li = pinned(|| {
     execute_query_plan_with_cte(
       bridge,

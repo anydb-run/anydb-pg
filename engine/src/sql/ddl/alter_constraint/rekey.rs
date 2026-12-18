@@ -527,10 +527,10 @@ pub(super) async fn apply_rekey_in_txn<B: KvClient>(
       pk_val_li.push(val);
     }
     let new_handle =
-      encode_pk_handle_for_col_li(new_meta, pk_col_li, &pk_val_li).ok_or_else(|| {
+      encode_pk_handle_for_col_li(new_meta, pk_col_li, &pk_val_li).map_err(|err| {
         pg_error(
           SQLSTATE_INTERNAL_ERROR,
-          "failed to encode primary key handle",
+          format!("failed to encode primary key handle: {err}"),
         )
       })?;
     handle_pair_li.push((old_handle, new_handle));

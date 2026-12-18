@@ -69,10 +69,11 @@ pub(crate) fn table_meta_for<B: KvClient>(
 pub(crate) fn handle_col(meta: &TableMeta) -> ColId {
   let is_active = |cid: ColId| meta.column(cid).is_some_and(|col| !col.dropped);
   meta
-    .constraint_li
-    .iter()
-    .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
-    .and_then(|constraint| constraint.col_li.first().copied())
+    .pk_col_li()
+    .ok()
+    .flatten()
+    .and_then(<[ColId]>::first)
+    .copied()
     .filter(|cid| is_active(*cid))
     .or_else(|| {
       meta
@@ -100,62 +101,26 @@ pub(crate) fn handle_col(meta: &TableMeta) -> ColId {
     .unwrap_or_else(|| ColId::new(1))
 }
 
-/// Active primary-key columns of `meta`, if a primary key is declared.
-pub(crate) fn pk_col_li(meta: &TableMeta) -> Option<&[ColId]> {
-  meta
-    .constraint_li
-    .iter()
-    .find(|constraint| constraint.kind == ConstraintKind::PrimaryKey)
-    .map(|constraint| constraint.col_li.as_slice())
-    .filter(|col_li| {
-      !col_li.is_empty()
-        && col_li
-          .iter()
-          .all(|cid| meta.column(*cid).is_some_and(|col| !col.dropped))
-    })
-}
+/// Active primary-key columns of `meta`, if a primary key is usable.
+pub(crate) use anydb_exec::pk_col_li;
 
-/// Encodes a single column value into memcomparable key bytes matching `col_ty`.
+/// Declared primary-key columns of a write target.
 ///
-/// The declared column type decides the representation. A literal it cannot
-/// represent is rejected instead of falling back to its raw or text bytes:
-/// callers drop the bound and let the residual filter report the real error.
-pub(crate) fn encode_pk_col_byte_li(
-  val: &OwnedDatum,
-  col_ty: SqlType,
-  out: &mut IndexKeyBuf,
-) -> Option<()> {
-  anydb_exec::encode_pk_col_bytes(val, col_ty, out)
+/// A malformed descriptor is a PostgreSQL error; `Ok(None)` is returned only
+/// when the table declares no primary key and may allocate a synthetic row id.
+pub(crate) fn target_pk_col_li(meta: &TableMeta) -> PgResult<Option<&[ColId]>> {
+  meta
+    .pk_col_li()
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))
 }
 
-/// Encodes the declared primary-key tuple into a storage [`Handle`], or `None` when PK-less.
+/// Encodes the declared primary-key tuple into a storage [`Handle`].
+///
+/// Lookup paths treat an unencodable constant as an unavailable handle, so
+/// `None` also covers malformed or NULL keys while the residual filter keeps
+/// reporting the real error.
 pub(crate) fn encode_pk_handle(meta: &TableMeta, row: &[(ColId, OwnedDatum)]) -> Option<Handle> {
-  let pk_li = pk_col_li(meta)?;
-  let mut val_li: Vec<&OwnedDatum> = Vec::with_capacity(pk_li.len());
-  for &cid in pk_li {
-    let val = row
-      .iter()
-      .find(|(id, _)| *id == cid)
-      .map_or(&OwnedDatum::Null, |(_, v)| v);
-    if val.is_null() {
-      // A NULL key part cannot form a clustered handle; let the caller use a
-      // synthetic handle so NOT NULL validation reports the real error.
-      return None;
-    }
-    val_li.push(val);
-  }
-  if let [single] = val_li.as_slice() {
-    let col_ty = meta
-      .column(pk_li[0])
-      .map_or(SqlType::Unknown, |col| col.pg_type);
-    return anydb_exec::pk_handle_of_value(single, col_ty).ok();
-  }
-  let mut buf = IndexKeyBuf::with_capacity(pk_li.len() * 12);
-  for (&cid, &val) in pk_li.iter().zip(&val_li) {
-    let col_ty = meta.column(cid).map_or(SqlType::Unknown, |col| col.pg_type);
-    encode_pk_col_byte_li(val, col_ty, &mut buf)?;
-  }
-  Some(Handle::Common(buf.into_vec()))
+  anydb_exec::encode_pk_handle_row(meta, row).ok().flatten()
 }
 
 /// Computes the storage [`Handle`] for an inserted row, allocating a synthetic id when PK-less.
@@ -165,7 +130,7 @@ pub(crate) async fn row_handle_for_insert<B: KvClient>(
   row: &[(ColId, OwnedDatum)],
   budget: TimeoutBudget,
 ) -> PgResult<Handle> {
-  match encode_pk_handle(meta, row) {
+  match anydb_exec::encode_pk_handle_row(meta, row).map_err(exec_diag)? {
     Some(handle) => Ok(handle),
     None => Ok(Handle::Int(
       engine
