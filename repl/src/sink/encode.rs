@@ -1,7 +1,7 @@
 //! `ReplSinkSpi` entry points over the shared `engine/cdc` batch contract.
 
 use anydb_base::{EngineKind, TimeoutBudget, Tso};
-use anydb_engine_spi::{LogicalBatch, ReplSinkSpi};
+use anydb_engine_spi::{LogicalBatch, LogicalMutation, ReplSinkSpi};
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion};
 use hio_sync::AbortToken;
 
@@ -39,8 +39,38 @@ impl<B: ReplBackend + 'static> ReplSinkSpi for PgReplSink<B> {
     if batch.engine != Self::ENGINE {
       return Err(Error::Protocol("logical batch belongs to another engine".into()).into());
     }
-    let mutation_li = batch.mutation_li;
-    let resolved_ts = batch.resolved_ts.get();
+    let batch_base = self.queued.len();
+    let result = self
+      .encode_mutation_li(batch.mutation_li, batch.resolved_ts.get(), abort)
+      .await;
+    if let Err(err) = result {
+      self.truncate_queued(batch_base);
+      self.discard_txn();
+      return Err(err.into());
+    }
+    Ok(self.take_queued())
+  }
+
+  async fn ack_watermark(
+    &mut self,
+    confirmed_ts: Tso,
+    _timeout: TimeoutBudget,
+    _abort: &AbortToken,
+  ) -> anydb_base::Result<()> {
+    let flush_lsn = LsnTsoCodec::commit_lsn(confirmed_ts.get());
+    self.confirm(flush_lsn).await?;
+    Ok(())
+  }
+}
+
+impl<B: ReplBackend + 'static> PgReplSink<B> {
+  /// Encodes every mutation of one logical batch into the frame queue.
+  async fn encode_mutation_li(
+    &mut self,
+    mutation_li: &[LogicalMutation<'_>],
+    resolved_ts: u64,
+    abort: &AbortToken,
+  ) -> Result<()> {
     let mut index = 0_usize;
     let mut txn_frame_base = 0_usize;
     while index < mutation_li.len() {
@@ -64,7 +94,7 @@ impl<B: ReplBackend + 'static> ReplSinkSpi for PgReplSink<B> {
         index += 1;
         if abort.is_aborted() {
           self.close_cancelled_txn(commit_ts, txn_frame_base, resumed)?;
-          return Ok(self.take_queued());
+          return Ok(());
         }
       }
     }
@@ -77,22 +107,16 @@ impl<B: ReplBackend + 'static> ReplSinkSpi for PgReplSink<B> {
       self.commit_txn(open)?;
       self.open_commit_ts = None;
     }
-    Ok(self.take_queued())
-  }
-
-  async fn ack_watermark(
-    &mut self,
-    confirmed_ts: Tso,
-    _timeout: TimeoutBudget,
-    _abort: &AbortToken,
-  ) -> anydb_base::Result<()> {
-    let flush_lsn = LsnTsoCodec::commit_lsn(confirmed_ts.get());
-    self.confirm(flush_lsn).await?;
     Ok(())
   }
-}
 
-impl<B: ReplBackend + 'static> PgReplSink<B> {
+  /// Discards every outbound transaction field after an encode failure.
+  fn discard_txn(&mut self) {
+    self.txn = OutboundTxnState::Idle;
+    self.min_unflushed = None;
+    self.open_commit_ts = None;
+  }
+
   /// Closes or discards the transaction interrupted by an abort.
   ///
   /// `resumed` marks a transaction whose `Begin` was returned by an earlier
