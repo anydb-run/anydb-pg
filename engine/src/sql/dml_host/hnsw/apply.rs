@@ -11,7 +11,7 @@ use hio::yield_now;
 
 use super::{
   super::{host::EmbedDmlHost, *},
-  HnswAction, HnswBuffer, HnswGroup, HnswKey, HnswPending, HnswUsageCtx,
+  HnswAction, HnswBuffer, HnswGroup, HnswKey, HnswPending, HnswRowStage, HnswUsageCtx,
   intent::flush_hnsw_intent_ts,
 };
 use crate::{
@@ -36,63 +36,20 @@ impl<B: KvClient> EmbedDmlHost<'_, B> {
   ) {
     let tier2 = &self.bridge.engine.tier2;
     let table_id = self.table.table_id.get();
-    let vector_li: Vec<(ColId, Vec<f32>)> = col_pos_li
-      .iter()
-      .filter_map(|(col_id, ord)| match img.val_li.get(*ord) {
-        Some(OwnedDatum::Vector(vector)) => Some((*col_id, vector.clone())),
-        _ => None,
-      })
-      .collect();
-    let entry_li: Vec<(HnswKey, ColId)> = tier2
-      .hnsw_map
-      .borrow()
-      .iter()
-      .filter(|((tid, _), _)| *tid == table_id)
-      .map(|(key, entry)| (*key, entry.col_id))
-      .collect();
     let buffer = Rc::clone(&self.bridge.hnsw_pending);
     let owner = self.bridge.auth.user_id.map(UserId::get);
-    for (key, col_id) in entry_li {
-      // A primary-key change writes a new node; the old node must be removed
-      // or a later delete would only tombstone the new one.
-      if let Some(old_handle) = old_handle
-        && old_handle != handle
-      {
-        buffer.borrow_mut().push(HnswPending {
-          key,
-          handle: old_handle.clone(),
-          action: HnswAction::Tombstone,
-          owner,
-          seq: 0,
-        });
-      }
-      let action = match event {
-        DmlEvent::Delete => Some(HnswAction::Tombstone),
-        DmlEvent::Insert => vector_li
-          .iter()
-          .find(|(col, _)| *col == col_id)
-          .map(|(_, vector)| HnswAction::Put(vector.clone())),
-        // Clearing the vector removes the row from the graph without deleting
-        // the row itself.
-        DmlEvent::Update => Some(
-          vector_li
-            .iter()
-            .find(|(col, _)| *col == col_id)
-            .map_or(HnswAction::Tombstone, |(_, vector)| {
-              HnswAction::Put(vector.clone())
-            }),
-        ),
-      };
-      if let Some(action) = action {
-        buffer.borrow_mut().push(HnswPending {
-          key,
-          handle: handle.clone(),
-          action,
-          owner,
-          seq: 0,
-        });
-      }
-    }
+    buffer.borrow_mut().stage_row(
+      tier2,
+      HnswRowStage {
+        table_id,
+        event,
+        handle,
+        old_handle,
+        img,
+        col_pos_li,
+        owner,
+      },
+    );
   }
 }
 

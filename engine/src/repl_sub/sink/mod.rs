@@ -1,16 +1,21 @@
 //! Inbound apply sink backed by one core TiKV client.
 
-use anydb_base::{TableId, TimeoutBudget};
+use anydb_base::{TableId, TimeoutBudget, UserId};
 use anydb_kv::KvClient;
 use anydb_trigger::{Action, Event, RowImage, Timing};
 use hio::sync::Mutex;
 use row::image_of_pairs;
 
 use super::*;
-use crate::sql::dml_host::ReplTriggerRunner;
+use crate::sql::dml_host::{
+  HnswBuffer, HnswRowStage, HnswUsageCtx, ReplTriggerRunner, clear_hnsw_intent_li, flush_hnsw,
+};
 
 mod apply;
 mod row;
+
+/// Savepoint name covering one replicated row's staged index mutations.
+const ROW_SAVEPOINT: &str = "repl_row";
 
 /// Persistent trigger capability attached to one inbound sink.
 struct TriggerCfg<B: KvClient> {
@@ -39,6 +44,8 @@ pub struct EmbedInboundSink<B: KvClient = TiKvClient> {
   last_rel: Option<InboundRelation>,
   tier2: Tier2State<B>,
   auto_id: Rc<AutoIdCache<B>>,
+  /// HNSW graph mutations staged until the inbound transaction commits.
+  hnsw_pending: Rc<RefCell<HnswBuffer>>,
   /// Replication-role filter applied to inbound trigger firing.
   repl_role: ReplRole,
   /// Trigger-capable engine binding, when row triggers must fire.
@@ -77,6 +84,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       last_rel: None,
       tier2: Tier2State::new(),
       auto_id,
+      hnsw_pending: Rc::new(RefCell::new(HnswBuffer::default())),
       repl_role: ReplRole::Origin,
       trigger_cfg: None,
       trigger: None,
@@ -114,6 +122,28 @@ impl<B: KvClient> EmbedInboundSink<B> {
       .borrow()
       .table(self.org_id, self.db_id, name)
       .is_some()
+  }
+
+  /// HNSW registry consulted for staged row mutations.
+  fn hnsw_tier2(&self) -> &Tier2State<B> {
+    match &self.trigger_cfg {
+      Some(cfg) => &cfg.engine.tier2,
+      None => &self.tier2,
+    }
+  }
+
+  /// Session holder charged for inbound HNSW sidecar rows.
+  fn hnsw_owner(&self) -> Option<u64> {
+    self
+      .trigger_cfg
+      .as_ref()
+      .and_then(|cfg| cfg.auth.user_id.map(UserId::get))
+  }
+
+  /// Stages one row's HNSW mutations in the active inbound transaction buffer.
+  pub(super) fn stage_hnsw(&self, stage: HnswRowStage<'_>) {
+    let buffer = Rc::clone(&self.hnsw_pending);
+    buffer.borrow_mut().stage_row(self.hnsw_tier2(), stage);
   }
 
   async fn begin_txn(&self, txn_source: u64) -> ReplResult<SqlTxn<B>> {
@@ -237,10 +267,19 @@ impl<B: KvClient> EmbedInboundSink<B> {
     &mut self,
     runner: &mut Option<ReplTriggerRunner<B>>,
   ) -> ReplResult<bool> {
+    self
+      .hnsw_pending
+      .borrow_mut()
+      .savepoint(ROW_SAVEPOINT);
     let Some(runner) = runner.as_mut() else {
       return Ok(false);
     };
-    runner.push_row_savepoint().await.map_err(ReplError::Hook)?;
+    if let Err(err) = runner.push_row_savepoint().await {
+      let mut pending = self.hnsw_pending.borrow_mut();
+      pending.rollback_to(ROW_SAVEPOINT);
+      pending.release(ROW_SAVEPOINT);
+      return Err(ReplError::Hook(err));
+    }
     Ok(true)
   }
 
@@ -250,6 +289,16 @@ impl<B: KvClient> EmbedInboundSink<B> {
     saved: bool,
     outcome: ReplResult<()>,
   ) -> ReplResult<()> {
+    {
+      let mut pending = self.hnsw_pending.borrow_mut();
+      match &outcome {
+        Ok(()) => pending.release(ROW_SAVEPOINT),
+        Err(_) => {
+          pending.rollback_to(ROW_SAVEPOINT);
+          pending.release(ROW_SAVEPOINT);
+        }
+      }
+    }
     if let Some(runner) = runner.as_mut()
       && saved
     {
@@ -273,6 +322,7 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
   async fn begin(&mut self, txn_source: u64) -> ReplResult<()> {
     self.txn_source = txn_source;
     self.trigger = None;
+    self.hnsw_pending.borrow_mut().clear();
     if let Some(prev) = self.active_txn.take() {
       let _ = prev.lock().await.rollback().await;
     }
@@ -295,23 +345,79 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
       }
     }
     if let Some(txn_rc) = self.active_txn.take() {
-      let outcome = txn_rc
-        .lock()
-        .await
-        .commit()
-        .await
-        .map_err(|err| ReplError::Backend(err.to_string()))?;
+      let mut txn = txn_rc.lock().await;
+      let start_ts = txn.start_ts();
+      let hnsw_stage = {
+        let pending = self.hnsw_pending.borrow();
+        if pending.is_empty() {
+          Ok(Vec::new())
+        } else {
+          pending.stage_intent_li(&mut txn, self.org_id, self.db_id, start_ts)
+        }
+      };
+      let hnsw_key_li = match hnsw_stage {
+        Ok(key_li) => key_li,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          drop(txn);
+          self.hnsw_pending.borrow_mut().clear();
+          return Err(ReplError::Backend(err.to_string()));
+        }
+      };
+      let commit_res = txn.commit().await;
+      drop(txn);
+      let outcome = match commit_res {
+        Ok(outcome) => outcome,
+        Err(err) => {
+          self.hnsw_pending.borrow_mut().clear();
+          return Err(ReplError::Backend(err.to_string()));
+        }
+      };
       if let Some(cfg) = &self.trigger_cfg {
         cfg
           .engine
           .record_txn_usage(&outcome.usage, &cfg.auth, outcome.commit_ts);
+        let usage = HnswUsageCtx {
+          org_id: cfg.auth.org_id,
+          db_id: cfg.auth.db_id,
+          owner: cfg.auth.user_id.map(UserId::get),
+          commit_ts: outcome.commit_ts,
+        };
+        let flush_res = flush_hnsw(
+          cfg.engine.as_ref(),
+          &self.hnsw_pending,
+          usage,
+          TimeoutBudget::empty(),
+        )
+        .await;
+        if flush_res.is_ok()
+          && !hnsw_key_li.is_empty()
+          && let Err(err) = clear_hnsw_intent_li(
+            cfg.engine.as_ref(),
+            &hnsw_key_li,
+            TimeoutBudget::empty(),
+          )
+          .await
+        {
+          warn!(
+            "hnsw intent cleanup failed, recovery will replay it: {}",
+            err.message
+          );
+        }
+        self.hnsw_pending.borrow_mut().clear();
+        flush_res.map_err(|err| ReplError::Hook(err.message.to_string()))?;
+      } else {
+        self.hnsw_pending.borrow_mut().clear();
       }
+    } else {
+      self.hnsw_pending.borrow_mut().clear();
     }
     Ok(())
   }
 
   async fn abort(&mut self) -> ReplResult<()> {
     self.trigger = None;
+    self.hnsw_pending.borrow_mut().clear();
     if let Some(txn_rc) = self.active_txn.take() {
       txn_rc
         .lock()

@@ -2,11 +2,15 @@
 
 use core::{cell::Cell, mem::take};
 
-use anydb_base::{DatabaseId, OrgId};
+use anydb_base::{ColId, DatabaseId, OrgId, OwnedDatum};
 use anydb_catalog::hnsw_intent_key;
+use anydb_exec::DmlEvent;
 use anydb_index::Handle;
 use anydb_kv::KvClient;
 use anydb_store::SqlTxn;
+use anydb_trigger::RowImage;
+
+use crate::tier2::Tier2State;
 
 mod apply;
 mod encode;
@@ -41,6 +45,17 @@ pub(crate) struct HnswPending {
   owner: Option<u64>,
   /// Statement-order sequence assigned when the mutation was staged.
   seq: u64,
+}
+
+/// Row event staged against every HNSW index of one table.
+pub(crate) struct HnswRowStage<'a> {
+  pub(crate) table_id: u64,
+  pub(crate) event: DmlEvent,
+  pub(crate) handle: &'a Handle,
+  pub(crate) old_handle: Option<&'a Handle>,
+  pub(crate) img: &'a RowImage,
+  pub(crate) col_pos_li: &'a [(ColId, usize)],
+  pub(crate) owner: Option<u64>,
 }
 
 /// Scope and timestamp attributed to one HNSW graph sidecar reconciliation.
@@ -78,6 +93,82 @@ pub(crate) struct HnswBuffer {
 }
 
 impl HnswBuffer {
+  /// Stages the graph mutations of one row event against every HNSW index of
+  /// the table.
+  ///
+  /// Shared by the main DML host and the inbound replication sink so both write
+  /// the same nodes, tombstones and handle transitions.
+  pub(crate) fn stage_row<B: KvClient>(
+    &mut self,
+    tier2: &Tier2State<B>,
+    stage: HnswRowStage<'_>,
+  ) {
+    let HnswRowStage {
+      table_id,
+      event,
+      handle,
+      old_handle,
+      img,
+      col_pos_li,
+      owner,
+    } = stage;
+    let vector_li: Vec<(ColId, Vec<f32>)> = col_pos_li
+      .iter()
+      .filter_map(|(col_id, ord)| match img.val_li.get(*ord) {
+        Some(OwnedDatum::Vector(vector)) => Some((*col_id, vector.clone())),
+        _ => None,
+      })
+      .collect();
+    let entry_li: Vec<(HnswKey, ColId)> = tier2
+      .hnsw_map
+      .borrow()
+      .iter()
+      .filter(|((tid, _), _)| *tid == table_id)
+      .map(|(key, entry)| (*key, entry.col_id))
+      .collect();
+    for (key, col_id) in entry_li {
+      // A primary-key change writes a new node; the old node must be removed
+      // or a later delete would only tombstone the new one.
+      if let Some(old_handle) = old_handle
+        && old_handle != handle
+      {
+        self.push(HnswPending {
+          key,
+          handle: old_handle.clone(),
+          action: HnswAction::Tombstone,
+          owner,
+          seq: 0,
+        });
+      }
+      let action = match event {
+        DmlEvent::Delete => Some(HnswAction::Tombstone),
+        DmlEvent::Insert => vector_li
+          .iter()
+          .find(|(col, _)| *col == col_id)
+          .map(|(_, vector)| HnswAction::Put(vector.clone())),
+        // Clearing the vector removes the row from the graph without deleting
+        // the row itself.
+        DmlEvent::Update => Some(
+          vector_li
+            .iter()
+            .find(|(col, _)| *col == col_id)
+            .map_or(HnswAction::Tombstone, |(_, vector)| {
+              HnswAction::Put(vector.clone())
+            }),
+        ),
+      };
+      if let Some(action) = action {
+        self.push(HnswPending {
+          key,
+          handle: handle.clone(),
+          action,
+          owner,
+          seq: 0,
+        });
+      }
+    }
+  }
+
   /// Stages one mutation.
   #[inline]
   pub(crate) fn push(&mut self, mut pending: HnswPending) {

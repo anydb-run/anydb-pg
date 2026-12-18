@@ -1,5 +1,7 @@
 //! Inbound insert, update, delete and truncate apply paths.
 
+use anydb_exec::DmlEvent;
+
 use super::{
   row::{apply_image_to_pairs, changed_col_li, image_of_pairs},
   *,
@@ -81,6 +83,15 @@ impl<B: KvClient> EmbedInboundSink<B> {
             .map_err(|err| ReplError::Hook(err.to_string()))?;
         }
       }
+      self.stage_hnsw(HnswRowStage {
+        table_id: meta.table_id.get(),
+        event: DmlEvent::Insert,
+        handle: &write_handle,
+        old_handle: None,
+        img: &new_img,
+        col_pos_li: &col_pos,
+        owner: self.hnsw_owner(),
+      });
       let op = self
         .tier2
         .gin_op_upsert(meta.table_id.get(), &write_handle, &ord_row, &col_pos);
@@ -208,6 +219,15 @@ impl<B: KvClient> EmbedInboundSink<B> {
           .delete_from_leaf_li(relation, old_row, meta.table_id.get(), &leaf_li)
           .await?;
       }
+      self.stage_hnsw(HnswRowStage {
+        table_id: meta.table_id.get(),
+        event: DmlEvent::Update,
+        handle: &new_handle,
+        old_handle: old_handle.as_ref(),
+        img: &new_img,
+        col_pos_li: &col_pos,
+        owner: self.hnsw_owner(),
+      });
       let op = self
         .tier2
         .gin_op_upsert(meta.table_id.get(), &new_handle, &ord_row, &col_pos);
@@ -275,6 +295,11 @@ impl<B: KvClient> EmbedInboundSink<B> {
           return Ok(());
         }
       }
+      let hnsw_handle = if partitioned {
+        Some(self.extract_handle_from_row(relation, key, &meta)?)
+      } else {
+        handle.clone()
+      };
       if partitioned {
         self
           .delete_from_leaf_li(relation, key, meta.table_id.get(), &leaf_li)
@@ -289,6 +314,18 @@ impl<B: KvClient> EmbedInboundSink<B> {
         drop(txn);
         let op = self.tier2.gin_op_delete(meta.table_id.get(), &handle);
         self.apply_gin_op(op).await?;
+      }
+      if let Some(hnsw_handle) = hnsw_handle {
+        let empty = RowImage::new(Vec::new());
+        self.stage_hnsw(HnswRowStage {
+          table_id: meta.table_id.get(),
+          event: DmlEvent::Delete,
+          handle: &hnsw_handle,
+          old_handle: None,
+          img: &empty,
+          col_pos_li: &[],
+          owner: self.hnsw_owner(),
+        });
       }
       if let Some(runner) = runner.as_mut() {
         runner
@@ -353,6 +390,18 @@ impl<B: KvClient> EmbedInboundSink<B> {
               deleted_handle_li.push(handle);
             }
           }
+        }
+        let empty = RowImage::new(Vec::new());
+        for handle in &deleted_handle_li {
+          self.stage_hnsw(HnswRowStage {
+            table_id: parent_table_id,
+            event: DmlEvent::Delete,
+            handle,
+            old_handle: None,
+            img: &empty,
+            col_pos_li: &[],
+            owner: self.hnsw_owner(),
+          });
         }
         for handle in deleted_handle_li {
           let op = self.tier2.gin_op_delete(parent_table_id, &handle);
