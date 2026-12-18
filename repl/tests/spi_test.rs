@@ -666,6 +666,67 @@ fn fenced_drop_keeps_the_new_owner_safe_point() {
 }
 
 #[test]
+fn dropped_sink_preserves_advanced_confirmed_position() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  let cfg = config();
+  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
+  backend.seed_slot(&slot);
+  backend.set_tso(1_000);
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+  let key = row_key();
+  let value = encode_row(&[(ColId::new(1), OwnedDatum::Int8(7))]).expect("encode row");
+  let abort = AbortSource::new().token();
+  let mut last_lsn = 0;
+  for commit_ts in [100_u64, 200, 300] {
+    let mutation = LogicalMutation {
+      key: &key,
+      change: MutationChange::Put(&value),
+      old_value: None,
+      start_ts: Tso::new(commit_ts - 1),
+      commit_ts: Tso::new(commit_ts),
+      origin: CdcOrigin::Local,
+    };
+    let batch = LogicalBatch {
+      engine: EngineKind::Pg,
+      resolved_ts: Tso::new(commit_ts),
+      mutation_li: slice::from_ref(&mutation),
+    };
+    runtime
+      .block_on(async {
+        sink
+          .encode_batch(&batch, TimeoutBudget::empty(), &abort)
+          .await
+          .expect("encode batch");
+        last_lsn = LsnTsoCodec::end_lsn(commit_ts);
+        let mut body = Vec::new();
+        ReplMsg::StandbyStatusUpdate {
+          write_lsn: last_lsn,
+          flush_lsn: last_lsn,
+          apply_lsn: last_lsn,
+          reply_time: 0,
+          reply_requested: false,
+        }
+        .encode(&mut body)
+        .expect("encode status");
+        sink.on_standby_status(&body).await.expect("standby status");
+      });
+  }
+  assert_eq!(backend.slot("slot_a").confirmed_flush_lsn, last_lsn);
+  runtime.block_on(async {
+    drop(sink);
+    for _ in 0..8 {
+      hio::yield_now().await;
+    }
+  });
+  let released = backend.slot("slot_a");
+  assert_eq!(released.lease_owner, 0);
+  assert_eq!(released.confirmed_flush_lsn, last_lsn);
+  assert_eq!(released.confirmed_commit_ts, 300);
+}
+
+#[test]
 fn cancelled_resumed_transaction_never_fabricates_a_commit() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();

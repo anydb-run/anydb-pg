@@ -221,7 +221,8 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
 pub(super) struct SlotLeaseGuard<B: ReplBackend + 'static> {
   backend: B,
   slot_key: Vec<u8>,
-  slot: SlotState,
+  lease_epoch: u64,
+  lease_owner: u64,
   service_id: String,
   snapshot: Option<Vec<u8>>,
   armed: bool,
@@ -239,7 +240,8 @@ impl<B: ReplBackend + 'static> SlotLeaseGuard<B> {
     super::owns_lease(slot).then(|| Self {
       backend: backend.clone(),
       slot_key: slot_key.to_vec(),
-      slot: slot.clone(),
+      lease_epoch: slot.lease_epoch,
+      lease_owner: slot.lease_owner,
       service_id: service_id.to_owned(),
       snapshot: slot
         .temporary
@@ -267,7 +269,8 @@ impl<B: ReplBackend + 'static> Drop for SlotLeaseGuard<B> {
     }
     let backend = self.backend.clone();
     let key = self.slot_key.clone();
-    let local = self.slot.clone();
+    let lease_epoch = self.lease_epoch;
+    let lease_owner = self.lease_owner;
     let service_id = self.service_id.clone();
     let snapshot = self.snapshot.clone();
     let _ = try_spawn_local(async move {
@@ -277,7 +280,7 @@ impl<B: ReplBackend + 'static> Drop for SlotLeaseGuard<B> {
       let Ok(persisted) = SlotState::decode(&raw) else {
         return;
       };
-      if persisted.lease_epoch != local.lease_epoch || persisted.lease_owner != local.lease_owner {
+      if persisted.lease_epoch != lease_epoch || persisted.lease_owner != lease_owner {
         return;
       }
       if let Some(snapshot) = snapshot {
@@ -291,7 +294,9 @@ impl<B: ReplBackend + 'static> Drop for SlotLeaseGuard<B> {
         };
         let _ = backend.delete_service_safe_point(&service_id).await;
       } else {
-        let mut released = local;
+        // Release the freshest persisted row so a confirmed position advanced
+        // by this stream is preserved instead of reverting to the stream start.
+        let mut released = persisted;
         released.release();
         let _ = backend
           .compare_and_put(&key, Some(&raw), &released.encode())
