@@ -112,7 +112,7 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
   ) -> Result<()> {
     let backend = self.engine.kv_backend();
     let task_id = self.engine.store.tso.tso().await?;
-    let task = GcTask::new(
+    let mut task = GcTask::new(
       task_id,
       self.org_id,
       0,
@@ -120,6 +120,7 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
       None,
       physical_range_li(phys_table_id),
     );
+    task.stamp_keyspace(backend.keyspace());
     // The queue is stateless; a local instance avoids holding the engine's
     // `RefCell` borrow across the storage round trip.
     let queue = GcQueue::new();

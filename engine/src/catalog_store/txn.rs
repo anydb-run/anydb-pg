@@ -14,11 +14,11 @@ use anydb_base::TimeoutBudget;
 use anydb_catalog::{
   Catalog, CatalogNameKind, Error as AnydbCatalogError, ObjHeader, SchemaDiffKind,
   SchemaPublishReq, SchemaVerState, TableExtList, TableKey, TableMeta, commit_mutation_li_at,
-  db_key, gc_task_key, is_cas_conflict, meta_name_key, obj_key, oid_key, oid_value,
+  db_key, gc_task_open_key, is_cas_conflict, meta_name_key, obj_key, oid_key, oid_value,
   schema_publish_li, schema_ver_key,
 };
 use anydb_ddl::GcTask;
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
+use anydb_kv::{GetReq, KeyspaceCodec, KvClient, MutationEntry, ReadMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_runtime::{Error, Result};
 
@@ -168,10 +168,7 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
     let mut mutation_li = vec![
       MutationEntry::lock(&db_row_key),
       MutationEntry::put(&obj, &encoded_ext).with_assertion(assertion),
-      MutationEntry::put(
-        &name_key,
-        &meta.table_id.get().to_be_bytes(),
-      ),
+      MutationEntry::put(&name_key, &meta.table_id.get().to_be_bytes()),
     ];
     if let Some(raw) = obj_raw.as_deref() {
       let old_meta = TableMeta::decode(raw)?;
@@ -213,8 +210,8 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
       })?;
       mutation_li.extend(publish.mutation_li);
     }
-    for task in &task_li {
-      push_open_task(&mut mutation_li, task)?;
+    for task in &mut task_li {
+      push_open_task(&mut mutation_li, backend.keyspace(), task)?;
     }
     match commit_mutation_li_at(backend, start_ts, mutation_li, &obj, budget, "internal_ddl").await
     {
@@ -243,8 +240,13 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
 }
 
 /// Appends the open task row with its not-exist assertion.
-pub(super) fn push_open_task(mutation_li: &mut Vec<MutationEntry>, task: &GcTask) -> Result<()> {
-  let key = gc_task_key(task.org_id, task.task_id);
+pub(super) fn push_open_task(
+  mutation_li: &mut Vec<MutationEntry>,
+  keyspace: &KeyspaceCodec,
+  task: &mut GcTask,
+) -> Result<()> {
+  task.stamp_keyspace(keyspace);
+  let key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
   mutation_li.push(MutationEntry::put(&key, &task.encode()?).with_assertion(Assertion::NotExist));
   Ok(())
 }

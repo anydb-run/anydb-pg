@@ -3,7 +3,7 @@
 use std::{error, mem};
 
 use anydb_base::{KeyspaceSlot, LeaseOwnerId, TimeoutBudget};
-use anydb_catalog::{TableExtList, commit_mutation_li_at, gc_task_key, obj_key};
+use anydb_catalog::{TableExtList, commit_mutation_li_at, gc_task_open_key, obj_key};
 use anydb_ddl::{GcAdvance, GcDrain, GcQueue, GcRun, GcTarget, GcTask, physical_range_li};
 use anydb_index::index_prefix;
 use anydb_kv::{GcLockCfg, KvClient, MutationEntry};
@@ -300,7 +300,7 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
     // the deletion and the open task share one catalog transaction.
     let start_ts = backend.tso().await?;
     let task_id = backend.tso().await?;
-    let task = GcTask::new(
+    let mut task = GcTask::new(
       task_id,
       org.get(),
       start_ts,
@@ -308,7 +308,8 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
       None,
       physical_range_li(table.phys_table_id),
     );
-    let gc_key = gc_task_key(org.get(), task_id);
+    task.stamp_keyspace(engine.probe().keyspace);
+    let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
     commit_mutation_li_at(
       &backend,
       start_ts,

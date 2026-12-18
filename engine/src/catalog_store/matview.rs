@@ -5,8 +5,8 @@ use std::time::Instant;
 use anydb_base::{DatabaseId, LeaseOwnerId, OrgId, SchemaId, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{
   Catalog, MetaKind, MetaObject, ObjHeader, SchemaDiffKind, SchemaPublishReq, SchemaVerState,
-  TableExtList, TableMeta, commit_mutation_li_at, db_key, gc_task_key, is_cas_conflict,
-  meta_object_key, obj_key, oid_key, oid_value, schema_publish_li, schema_ver_key,
+  TableExtList, TableMeta, commit_mutation_li_at, db_key, is_cas_conflict, meta_object_key,
+  obj_key, oid_key, oid_value, schema_publish_li, schema_ver_key,
 };
 use anydb_ddl::GcTask;
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
@@ -19,9 +19,7 @@ use super::{
   meta_obj,
   txn::push_open_task,
 };
-use crate::engine::{
-  MATVIEW_REFRESH_LEASE_TTL_MS, ViewEntry, ViewRefreshLease,
-};
+use crate::engine::{MATVIEW_REFRESH_LEASE_TTL_MS, ViewEntry, ViewRefreshLease};
 
 /// Target view and fencing parameters for one CAS refresh state transition.
 #[derive(Clone, Copy)]
@@ -90,8 +88,7 @@ impl ViewRefreshFence {
     let start_ts = backend.tso().await?;
     let now_ms = tso_physical_ms(start_ts);
     let view_key = self.object_key();
-    let Some((_, mut live)) = read_live_view(backend, &view_key, start_ts, budget).await?
-    else {
+    let Some((_, mut live)) = read_live_view(backend, &view_key, start_ts, budget).await? else {
       return Ok(None);
     };
     if !self.matches_live(&live, now_ms) {
@@ -236,9 +233,7 @@ pub(crate) async fn finish_view_refresh<B: KvClient>(
     .push(MutationEntry::put(&view_key, &next_obj.encode()?).with_assertion(Assertion::Exist));
   for task in &mut task_li {
     task.drop_start_ts = start_ts;
-    let gc_key = gc_task_key(task.org_id, task.task_id);
-    mutation_li
-      .push(MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist));
+    push_open_task(&mut mutation_li, backend.keyspace(), task)?;
   }
   match commit_mutation_li_at(
     backend,
@@ -451,7 +446,7 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
   mutation_li.extend(publish.mutation_li);
   for task in &mut task_li {
     task.drop_start_ts = start_ts;
-    push_open_task(&mut mutation_li, task)?;
+    push_open_task(&mut mutation_li, backend.keyspace(), task)?;
   }
   mutation_li
     .push(MutationEntry::put(&view_key, &next_view_obj.encode()?).with_assertion(Assertion::Exist));

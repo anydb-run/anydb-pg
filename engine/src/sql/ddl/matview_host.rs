@@ -8,7 +8,7 @@ use std::{
 use anydb_base::{
   DatabaseId, IndexId, LeaseOwnerId, OrgId, SchemaId, TimeoutBudget, UserId, strinc,
 };
-use anydb_catalog::{Error, TableKey, TableMeta, commit_mutation_li_at, gc_task_key};
+use anydb_catalog::{Error, TableKey, TableMeta, commit_mutation_li_at, gc_task_open_key};
 use anydb_ddl::{
   DiffOutcome, DiffReq, Error as DdlError, GcQueue, GcTask, MatViewHost, Result as DdlResult,
   SnapshotPage, SnapshotPageReq, SnapshotRow, SwapPhysReq, physical_range_li,
@@ -189,7 +189,8 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
       None,
       range_li,
     );
-    let gc_key = gc_task_key(task.org_id, task.task_id);
+    task.stamp_keyspace(backend.keyspace());
+    let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
     let mutation_li =
       vec![MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist)];
     let commit_ts = commit_mutation_li_at(
