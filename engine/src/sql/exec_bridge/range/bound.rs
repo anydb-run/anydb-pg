@@ -71,12 +71,11 @@ pub(in super::super) fn extract_pk_range_and_limit_ctx(ctx: &ScanHintCtx<'_>) ->
   let covered_len = (bound.eq_prefix_len + usize::from(bound.has_range)).min(pk_key_li.len());
   let all_exact = bound.every_bound_exact
     && conjuncts_all_covered_by_key(ctx, pk_key_li, covered_len, !bound.range_li.is_empty());
-  let (reverse, limit_opt, matches_sort) =
-    if !ctx.pred_ctx.crossed_join && bound.range_li.len() <= 1 {
-      resolve_scan_order_limit(ctx, pk_key_li, bound.eq_prefix_len.min(pk_key_li.len()))
-    } else {
-      (false, None, false)
-    };
+  let (reverse, limit_opt, matches_sort) = if !ctx.pred_ctx.crossed_join {
+    resolve_scan_order_limit(ctx, pk_key_li, bound.eq_prefix_len.min(pk_key_li.len()))
+  } else {
+    (false, None, false)
+  };
   let limit = if all_exact { limit_opt } else { None };
   RangeLimitHint {
     start: bound.start,
@@ -274,16 +273,20 @@ pub(super) fn materialize_index_pick(
     && !bound.upper_only_nullable
     && bound.range_li.is_empty()
     && conjuncts_all_covered_by_key(ctx, &index.key_col_li, covered_len, false);
-  let (reverse, limit_opt, _matches_sort) =
-    if !ctx.pred_ctx.crossed_join && bound.range_li.is_empty() {
-      resolve_scan_order_limit(
-        ctx,
-        &index.key_col_li,
-        bound.eq_prefix_len.min(index.key_col_li.len()),
-      )
-    } else {
-      (false, None, false)
-    };
+  // The physical index path orders by its key columns followed by the
+  // primary-key handle tail, so order pushdown must match the same sequence
+  // the plan advertises for this index.
+  let order_col_li =
+    index_order_col_li(ctx.meta, index).unwrap_or_else(|| index.key_col_li.clone());
+  let (reverse, limit_opt, _matches_sort) = if !ctx.pred_ctx.crossed_join {
+    resolve_scan_order_limit(
+      ctx,
+      &order_col_li,
+      bound.eq_prefix_len.min(index.key_col_li.len()),
+    )
+  } else {
+    (false, None, false)
+  };
   Some(SecondaryIndexPick {
     index: index.clone(),
     start: bound.start.unwrap_or(base_prefix),

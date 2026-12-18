@@ -10,6 +10,7 @@ use anydb_plan::{
       index_expression_matches,
     },
     keyrange::{ColumnRange, comparison_column_range, key_successor, prefix_key},
+    order::index_order_col_li,
   },
 };
 use anydb_sql_ir::NullOrder;

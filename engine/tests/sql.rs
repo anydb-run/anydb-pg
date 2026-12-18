@@ -72,6 +72,8 @@ mod r7d14_prepare;
 mod r7d17_expr_partial;
 #[path = "sql/r7d22_sorted_scan.rs"]
 mod r7d22_sorted_scan;
+#[path = "sql/r8p1_physical_order.rs"]
+mod r8p1_physical_order;
 #[path = "sql/r7d2e_gin_tso.rs"]
 mod r7d2e_gin_tso;
 #[path = "sql/r7d5c_r7d10_regress.rs"]
