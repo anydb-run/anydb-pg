@@ -16,6 +16,7 @@ use anydb_exec::{
 };
 use anydb_fts::{GinStore, KvPair, Result as FtsResult, TiKvGinStore};
 use anydb_kv::KvClient;
+use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_pg_err::SQLSTATE_QUERY_CANCELED;
 use anydb_plan::ir::CopyConfig;
 use hio::{Either, select};
@@ -479,8 +480,30 @@ impl<B: KvClient> GinStore for CopyGinStore<'_, B> {
     self.inner.put(key, value, budget).await
   }
 
+  async fn put_with_assertion(
+    &mut self,
+    key: &[u8],
+    value: &[u8],
+    assertion: Assertion,
+    budget: TimeoutBudget,
+  ) -> FtsResult<()> {
+    self
+      .inner
+      .put_with_assertion(key, value, assertion, budget)
+      .await
+  }
+
   async fn delete(&mut self, key: &[u8], budget: TimeoutBudget) -> FtsResult<()> {
     self.inner.delete(key, budget).await
+  }
+
+  async fn delete_with_assertion(
+    &mut self,
+    key: &[u8],
+    assertion: Assertion,
+    budget: TimeoutBudget,
+  ) -> FtsResult<()> {
+    self.inner.delete_with_assertion(key, assertion, budget).await
   }
 
   async fn scan(
