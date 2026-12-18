@@ -2,7 +2,246 @@
 
 use anydb_base::UserId;
 
+use crate::{
+  engine::{SidecarKeyReconcileReq, SidecarKind, SidecarReconcileReq},
+  tier2::GinOp,
+};
+
 use super::{resolve::scan_rows_with_ctx, *};
+
+/// Whether the table carries an HNSW index that lives outside `SqlTxn`.
+fn has_hnsw(engine: &EngineCtx<impl KvClient>, meta: &TableMeta) -> bool {
+  engine.tier2.has_hnsw(meta.table_id.get())
+    || meta
+      .index_li
+      .iter()
+      .any(|idx| matches!(idx.kind, IndexKind::Hnsw { .. }))
+}
+
+/// Rebuilds one GIN document's handle after a primary-key change.
+///
+/// All old handles are deleted before any new one is upserted so crossed
+/// handles (a new handle equal to another row's old handle) never remove a
+/// freshly written document.
+async fn rekey_gin_in_txn<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  meta: &TableMeta,
+  row_li: &[ChildRowPair],
+  handle_pair_li: &[(Handle, Handle)],
+  txn: &mut SqlTxn<B>,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let table_id = meta.table_id.get();
+  let col_li = engine.tier2.gin_col_id_li(table_id);
+  if col_li.is_empty() {
+    return Ok(());
+  }
+  let mut op_li = Vec::with_capacity(handle_pair_li.len().saturating_mul(2));
+  for (old_handle, new_handle) in handle_pair_li {
+    if old_handle != new_handle {
+      op_li.push(GinOp::Delete {
+        table_id,
+        handle: old_handle.clone(),
+      });
+    }
+  }
+  for ((_, val_li), (old_handle, new_handle)) in row_li.iter().zip(handle_pair_li) {
+    if old_handle == new_handle {
+      continue;
+    }
+    let mut text_li = Vec::new();
+    for (cid, val) in val_li {
+      if col_li.contains(cid)
+        && let OwnedDatum::Text(text) = val
+      {
+        text_li.push((*cid, text.to_string()));
+      }
+    }
+    if !text_li.is_empty() {
+      op_li.push(GinOp::Upsert {
+        table_id,
+        handle: new_handle.clone(),
+        text_li,
+      });
+    }
+  }
+  if op_li.is_empty() {
+    return Ok(());
+  }
+  engine.track_gin_sidecars(txn, table_id);
+  let tso_ms = tso_physical_ms(engine.store.tso.tso().await.map_err(store_diag)?);
+  let write_ctx = GinWriteCtx {
+    org_id: auth.org_id,
+    db_id: auth.db_id,
+    tso_ms,
+    budget,
+  };
+  let alloc = GinDocAllocator::new(engine.catalog.auto_id.as_ref());
+  let mut store = TiKvGinStore::new(txn);
+  engine
+    .tier2
+    .gin_apply_op_li(&mut store, &alloc, write_ctx, op_li)
+    .await
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))
+}
+
+/// Moves every HNSW graph node of a rekeyed table from its old handle to its
+/// new handle.
+///
+/// The graph cannot join `SqlTxn`, so this runs after the base-table
+/// transaction committed (and explicit transaction blocks are rejected before
+/// rekeying). All old nodes are tombstoned before any new node is written so
+/// crossed handles never remove a node written for another row.
+async fn rekey_hnsw_after_commit<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  meta: &TableMeta,
+  row_li: &[ChildRowPair],
+  handle_pair_li: &[(Handle, Handle)],
+  commit_ts: u64,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let table_id = meta.table_id.get();
+  let key_li: Vec<(u64, u64)> = engine
+    .tier2
+    .hnsw_map
+    .borrow()
+    .iter()
+    .filter(|((tid, iid), entry)| {
+      *tid == table_id
+        || meta.index_li.iter().any(|idx| {
+          matches!(idx.kind, IndexKind::Hnsw { .. })
+            && (idx.index_id.get() == *iid || idx.name.as_str() == entry.index_name)
+        })
+    })
+    .map(|(key, _)| *key)
+    .collect();
+  if key_li.is_empty() {
+    return Ok(());
+  }
+  let mut entry_li = Vec::with_capacity(key_li.len());
+  for key in key_li {
+    if let Some(entry) = engine.tier2.hnsw_map.borrow_mut().remove(&key) {
+      entry_li.push((key, entry));
+    }
+  }
+  let owner = auth.user_id.map(UserId::get);
+  let result: PgResult<()> = async {
+    for (_, entry) in &mut entry_li {
+      for (old_handle, new_handle) in handle_pair_li {
+        if old_handle == new_handle {
+          continue;
+        }
+        if let Some(node) = entry
+          .index
+          .node_of_handle(old_handle, budget)
+          .await
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
+        {
+          entry
+            .index
+            .mark_tombstone(node, budget)
+            .await
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        }
+      }
+    }
+    for (_, entry) in &mut entry_li {
+      let col_id = entry.col_id;
+      for ((_, val_li), (old_handle, new_handle)) in row_li.iter().zip(handle_pair_li) {
+        if old_handle == new_handle {
+          continue;
+        }
+        let Some(vector) = val_li.iter().find_map(|(cid, val)| {
+          if *cid != col_id {
+            return None;
+          }
+          match val {
+            OwnedDatum::Vector(vector) => Some(vector.as_slice()),
+            _ => None,
+          }
+        }) else {
+          continue;
+        };
+        let node = entry
+          .index
+          .bind_node(new_handle, budget)
+          .await
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        entry
+          .index
+          .put_node(node, vector, &[], budget)
+          .await
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        entry
+          .index
+          .enqueue(node, budget)
+          .await
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      }
+    }
+    for (_, entry) in &mut entry_li {
+      while entry
+        .index
+        .flush_delta(usize::MAX, budget)
+        .await
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
+        > 0
+      {}
+      let changed = entry.index.backend().drain_recorded();
+      if changed.is_empty() {
+        continue;
+      }
+      let prefix = entry.index.logical_prefix().to_vec();
+      let calibrated = if entry.calibrated {
+        true
+      } else {
+        let present = engine
+          .sidecar_marker_present(&prefix, budget)
+          .await
+          .map_err(store_diag)?;
+        entry.calibrated = present;
+        present
+      };
+      if calibrated {
+        engine
+          .reconcile_sidecar_key_li(SidecarKeyReconcileReq {
+            kind: SidecarKind::Hnsw,
+            prefix: &prefix,
+            key_li: &changed,
+            owner,
+            org_id: auth.org_id,
+            db_id: auth.db_id,
+            commit_ts,
+            budget,
+          })
+          .await
+          .map_err(store_diag)?;
+      } else {
+        engine
+          .reconcile_sidecar_usage(SidecarReconcileReq {
+            kind: SidecarKind::Hnsw,
+            prefix: &prefix,
+            owner,
+            org_id: auth.org_id,
+            db_id: auth.db_id,
+            commit_ts,
+            budget,
+          })
+          .await
+          .map_err(store_diag)?;
+        entry.calibrated = true;
+      }
+    }
+    Ok(())
+  }
+  .await;
+  for (key, entry) in entry_li {
+    engine.tier2.hnsw_map.borrow_mut().entry(key).or_insert(entry);
+  }
+  result
+}
 
 pub(super) async fn rekey_rows_with_ctx<B: KvClient>(req: RekeyRowsReq<'_, '_, B>) -> PgResult<()> {
   let RekeyRowsReq {

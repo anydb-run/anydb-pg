@@ -1,6 +1,6 @@
 //! End-to-end PostgreSQL engine tests for `SYS_STATS` loading, join-order
 //! optimization, TPC-H Q2 `EXPLAIN` + execution, outer/`LATERAL` boundaries,
-//! and missing/corrupt statistics fallback.
+//! missing statistics fallback and corrupt statistics rejection.
 
 use std::{error, rc::Rc};
 

@@ -684,16 +684,17 @@ async fn populate_staging_rows<B: KvClient>(
     if let Some(fence) = fence
       && last_renew.elapsed() >= Duration::from_millis(MATVIEW_REFRESH_RENEW_MS)
     {
-      let Some(_updated) = fence
+      if fence
         .renew(&engine.catalog.kv, budget)
         .await
         .map_err(store_diag)?
-      else {
+        .is_none()
+      {
         return Err(pg_error(
           SQLSTATE_T_R_SERIALIZATION_FAILURE,
           "materialized view refresh epoch changed",
         ));
-      };
+      }
       last_renew = Instant::now();
     }
     let mut txn = engine

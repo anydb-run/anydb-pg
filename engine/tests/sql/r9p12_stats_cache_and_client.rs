@@ -164,11 +164,7 @@ impl TestDb {
     ))
   }
 
-  async fn col_key(
-    &self,
-    table_name: &str,
-    col_id: i64,
-  ) -> Result<Vec<u8>, Box<dyn error::Error>> {
+  async fn col_key(&self, table_name: &str, col_id: i64) -> Result<Vec<u8>, Box<dyn error::Error>> {
     let meta = self.table_meta(table_name)?;
     Ok(stats_key(
       self.org_id,
@@ -204,7 +200,8 @@ fn stats_cache_hits_columns_and_rejects_corrupt_generation() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let mut db = TestDb::new().await?;
-    db.exec("CREATE TABLE c1 (id int4 PRIMARY KEY, v text)").await?;
+    db.exec("CREATE TABLE c1 (id int4 PRIMARY KEY, v text)")
+      .await?;
     db.exec("CREATE TABLE c2 (id int4 PRIMARY KEY, c1_id int4)")
       .await?;
     db.exec("INSERT INTO c1 VALUES (1, 'a'), (2, 'b')").await?;
@@ -213,7 +210,7 @@ fn stats_cache_hits_columns_and_rejects_corrupt_generation() -> TestResult {
     let join_sql = "SELECT c1.v, c2.id FROM c1, c2 WHERE c1.id = c2.c1_id ORDER BY c1.id";
     // Missing SYS_STATS rows are valid and fall back to default estimates.
     assert_eq!(
-      db.query(join_sql).await?,
+      db.query(join_sql).await.map_err(diag_box)?,
       vec![vec![s("a"), s("10")], vec![s("b"), s("20")]]
     );
 
@@ -222,7 +219,7 @@ fn stats_cache_hits_columns_and_rejects_corrupt_generation() -> TestResult {
     db.put_col_stats("c1", 2, 2, 2).await?;
     db.put_table_stats("c2", 2, &[(1, 2), (2, 2)]).await?;
     assert_eq!(
-      db.query(join_sql).await?,
+      db.query(join_sql).await.map_err(diag_box)?,
       vec![vec![s("a"), s("10")], vec![s("b"), s("20")]]
     );
 
@@ -231,7 +228,7 @@ fn stats_cache_hits_columns_and_rejects_corrupt_generation() -> TestResult {
     let v_key = db.col_key("c1", 2).await?;
     db.put_raw(&v_key, b"BAD_COLUMN_PAYLOAD").await?;
     assert_eq!(
-      db.query(join_sql).await?,
+      db.query(join_sql).await.map_err(diag_box)?,
       vec![vec![s("a"), s("10")], vec![s("b"), s("20")]]
     );
 
@@ -253,7 +250,7 @@ fn stats_cache_hits_columns_and_rejects_corrupt_generation() -> TestResult {
     // Replacing the corrupt row with a valid generation restores the query.
     db.put_table_stats("c1", 2, &[(1, 2), (2, 2)]).await?;
     assert_eq!(
-      db.query(join_sql).await?,
+      db.query(join_sql).await.map_err(diag_box)?,
       vec![vec![s("a"), s("10")], vec![s("b"), s("20")]]
     );
     Ok::<(), Box<dyn error::Error>>(())
@@ -271,24 +268,15 @@ fn analyze_reuses_shared_copr_client_across_tables() -> TestResult {
     let engine = Rc::new(engine);
     let mut db = TestDb::from_engine(engine).await?;
 
-    db.exec("CREATE TABLE a1 (id int4 PRIMARY KEY, v int4)").await?;
-    db.exec("CREATE TABLE a2 (id int4 PRIMARY KEY, v int4)").await?;
-    db.exec("CREATE TABLE a3 (id int4 PRIMARY KEY, v int4)").await?;
-    seed_copr_rows(
-      &db,
-      "a1",
-      vec![vec![CoprValue::Int(1), CoprValue::Int(10)]],
-    )?;
-    seed_copr_rows(
-      &db,
-      "a2",
-      vec![vec![CoprValue::Int(2), CoprValue::Int(20)]],
-    )?;
-    seed_copr_rows(
-      &db,
-      "a3",
-      vec![vec![CoprValue::Int(3), CoprValue::Int(30)]],
-    )?;
+    db.exec("CREATE TABLE a1 (id int4 PRIMARY KEY, v int4)")
+      .await?;
+    db.exec("CREATE TABLE a2 (id int4 PRIMARY KEY, v int4)")
+      .await?;
+    db.exec("CREATE TABLE a3 (id int4 PRIMARY KEY, v int4)")
+      .await?;
+    seed_copr_rows(&db, "a1", vec![vec![CoprValue::Int(1), CoprValue::Int(10)]])?;
+    seed_copr_rows(&db, "a2", vec![vec![CoprValue::Int(2), CoprValue::Int(20)]])?;
+    seed_copr_rows(&db, "a3", vec![vec![CoprValue::Int(3), CoprValue::Int(30)]])?;
 
     assert!(
       shared.backend().cache().borrow().is_empty(),

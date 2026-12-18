@@ -132,16 +132,17 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
     if self.last_renew.get().elapsed() < Duration::from_millis(MATVIEW_REFRESH_RENEW_MS) {
       return Ok(());
     }
-    let Some(_updated) = fence
+    if fence
       .renew(&self.engine.catalog.kv, budget)
       .await
       .map_err(|err| embed_to_ddl(err, u64::from(self.view_id), fence.expected_epoch))?
-    else {
+      .is_none()
+    {
       return Err(DdlError::RefreshEpochChanged {
         view_id: u64::from(self.view_id),
         expected: fence.expected_epoch,
       });
-    };
+    }
     self.last_renew.set(Instant::now());
     Ok(())
   }

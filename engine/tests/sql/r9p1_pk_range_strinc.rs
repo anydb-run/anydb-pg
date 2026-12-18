@@ -144,11 +144,11 @@ fn pk_upper_bounds_match_local_and_dag_scans() -> TestResult {
     let cases: [(&str, &[i64]); 4] = [
       (
         "SELECT id, v FROM pk_range WHERE id <= 255 ORDER BY id",
-        &[1, 255],
+        &[i64::MIN, -257, -256, 1, 255],
       ),
       (
         "SELECT id, v FROM pk_range WHERE id <= 511 ORDER BY id",
-        &[1, 255, 256, 511],
+        &[i64::MIN, -257, -256, 1, 255, 256, 511],
       ),
       (
         "SELECT id, v FROM pk_range WHERE id <= -257 ORDER BY id",

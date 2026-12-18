@@ -1,7 +1,11 @@
 //! `SYS_STATS` loading and join-order optimization bridge.
 
 use core::fmt;
-use std::{any::Any, rc::{Rc, Weak}, time::Instant};
+use std::{
+  any::Any,
+  rc::{Rc, Weak},
+  time::Instant,
+};
 
 use anydb_exec::{TABLE_STAT_COL, stats_key};
 use anydb_kv::{GetReq, KvClient, KvError, ReadMode};
@@ -160,6 +164,9 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
     })
     .await
     .map_err(kv_diag)?;
+  if raw_li.len() != meta_li.len() {
+    return Err(internal("SYS_STATS batch_get response count mismatch"));
+  }
   let mut raw_opt_li: Vec<Option<Vec<u8>>> = raw_li;
 
   let hit_li: Vec<Option<Option<Rc<StatsCatalog>>>> =
@@ -182,11 +189,9 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
     });
 
   let mut loaded = LoadedStats::default();
-  let mut miss_catalog_li: Vec<Option<StatsCatalog>> =
-    (0..meta_li.len()).map(|_| None).collect();
+  let mut miss_catalog_li: Vec<Option<StatsCatalog>> = (0..meta_li.len()).map(|_| None).collect();
   let mut missing_col_req: Vec<(usize, Vec<u8>)> = Vec::new();
-  let mut update_li: Vec<(Vec<u8>, u64, Option<Vec<u8>>, Option<Rc<StatsCatalog>>)> =
-    Vec::new();
+  let mut update_li: Vec<(Vec<u8>, u64, Option<Vec<u8>>, Option<Rc<StatsCatalog>>)> = Vec::new();
 
   for (idx, (meta, key)) in meta_li.iter().zip(table_key_li.iter()).enumerate() {
     if let Some(stats_opt) = &hit_li[idx] {
@@ -225,10 +230,7 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
   // When partial `ANALYZE t(c)` updated `TABLE_STAT_COL` with a subset of
   // columns, pull any remaining columns from their per-column `SYS_STATS` keys.
   if !missing_col_req.is_empty() {
-    let col_key_li: Vec<Vec<u8>> = missing_col_req
-      .iter()
-      .map(|(_, key)| key.clone())
-      .collect();
+    let col_key_li: Vec<Vec<u8>> = missing_col_req.iter().map(|(_, key)| key.clone()).collect();
     let col_val_li = backend
       .get(GetReq {
         key_li: col_key_li,
@@ -240,8 +242,7 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
       })
       .await
       .map_err(kv_diag)?;
-    let mut extra_by_table: Vec<Vec<Vec<u8>>> =
-      (0..meta_li.len()).map(|_| Vec::new()).collect();
+    let mut extra_by_table: Vec<Vec<Vec<u8>>> = (0..meta_li.len()).map(|_| Vec::new()).collect();
     for ((idx, _), val_opt) in missing_col_req.into_iter().zip(col_val_li) {
       if let Some(raw) = val_opt {
         extra_by_table[idx].push(raw);
