@@ -1,10 +1,25 @@
 use std::mem::take;
 
+use anydb_catalog::{CATALOG_SCAN_PAGE_ROW_MAX, RawPair};
 use anydb_net::PID_NODE_MASK;
 use anydb_pg_server::cluster::WireCancel;
 use anydb_runtime::runtime::reopen_feed;
 
 use super::*;
+
+/// Maximum reclaim writes committed by one cancel-signal cleanup batch.
+const CANCEL_SIGNAL_DELETE_BATCH: usize = 256;
+
+/// One side effect of a verified cancel signal, replayed only after the row
+/// cleanup committed so a failed delete never delivers the signal twice.
+enum SignalAction {
+  /// Abort one local backend pid.
+  Pid(u32),
+  /// Abort every local backend of this node.
+  Node(CancelReason),
+  /// Forward one verified wire cancel request to the protocol listener.
+  Wire(WireCancel),
+}
 
 /// Node prefix owner of one listener, derived from the wire node pid.
 fn local_node_id<B: KvClient>(engine: &EngineCtx<B>) -> u64 {
@@ -122,52 +137,46 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
     let end = strinc(&begin).ok_or(AnydbPgServerError::State(
       "cancel signal prefix is not incrementable",
     ))?;
-    let pair_li = self
-      .engine
-      .catalog
-      .kv
-      .backend()
-      .scan(ScanReq {
-        begin,
-        end,
-        limit: u32::MAX,
-        ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: "internal_catalog".into(),
-        budget: TimeoutBudget::empty(),
-        now: Instant::now(),
-      })
-      .await
-      .map_err(|_| AnydbPgServerError::State("cancel signal scan failed"))?;
-    let mut delete_li = Vec::new();
-    for (key, raw) in pair_li {
-      self.apply_signal(key, &raw, now_ms, &mut delete_li);
-    }
-    let deleted = !delete_li.is_empty();
-    if deleted {
-      self
+    let mut cursor = begin;
+    let mut deleted = false;
+    loop {
+      let (pair_li, next) = self
         .engine
         .catalog
         .kv
-        .delete_raw_li(&delete_li, TimeoutBudget::empty())
+        .scan_page_at(
+          cursor,
+          end.clone(),
+          ts,
+          CATALOG_SCAN_PAGE_ROW_MAX,
+          TimeoutBudget::empty(),
+        )
         .await
-        .map_err(|_| AnydbPgServerError::State("cancel signal delete failed"))?;
+        .map_err(|_| AnydbPgServerError::State("cancel signal scan failed"))?;
+      if !pair_li.is_empty() && self.apply_signal_page(pair_li, now_ms).await? {
+        deleted = true;
+      }
+      let Some(next) = next else {
+        break;
+      };
+      cursor = next;
     }
     Ok(deleted)
   }
 
-  /// Applies one decoded or corrupt signal row, recording the rows to reclaim.
-  fn apply_signal(&mut self, key: Vec<u8>, raw: &[u8], now_ms: u64, delete_li: &mut Vec<Vec<u8>>) {
+  /// Plans one decoded or corrupt signal row without mutating listener state.
+  fn plan_signal(
+    &self,
+    key: Vec<u8>,
+    raw: &[u8],
+    now_ms: u64,
+  ) -> (Option<Vec<u8>>, Option<SignalAction>) {
     let Ok(signal) = CancelSignal::decode(raw) else {
       // A corrupt row can never become actionable, so it is reclaimed too.
-      delete_li.push(key);
-      return;
+      return (Some(key), None);
     };
     if !signal.is_live(now_ms) {
-      delete_li.push(key);
-      return;
+      return (Some(key), None);
     }
     let node_pid = self.engine.node_pid_u32();
     // A node-wide broadcast belongs to every listener; a session signal is
@@ -176,30 +185,26 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
       && let Some(core) = self.core_id
       && !self.engine.owns_wire_pid(core, signal.pid)
     {
-      return;
+      return (None, None);
     }
     if signal.pid == node_pid {
       // A broadcast has no session secret, so only a trusted in-process signal
       // may abort every backend; an unauthenticated wire broadcast is
       // malicious and reclaimed.
       if !signal.admits(signal.pid, None) {
-        delete_li.push(key);
-        return;
+        return (Some(key), None);
       }
-      self
-        .pid_li
-        .extend(self.engine.cancel_node_backend_li(signal.reason));
-      delete_li.push(key);
-      return;
+      return (Some(key), Some(SignalAction::Node(signal.reason)));
     }
     match signal.auth {
       CancelAuth::Trusted => {
         if self.engine.cancel_backend_with(signal.pid, signal.reason) {
-          self.pid_li.push(signal.pid);
           // A trusted signal is spent only once it reached an active or parked
           // session. An unmatched pid may belong to a session that is still
           // registering, so the row is kept and retried until its TTL expires.
-          delete_li.push(key);
+          (Some(key), Some(SignalAction::Pid(signal.pid)))
+        } else {
+          (None, None)
         }
       }
       CancelAuth::WireSecret(wire) => {
@@ -207,13 +212,75 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
         // active registry and the idle cancel table. It stays single-track
         // here and is consumed exactly once by the listener owning the pid, so
         // a forged secret never aborts a real session.
-        self.wire_li.push(WireCancel {
-          pid: signal.pid,
-          secret: wire,
-        });
-        delete_li.push(key);
+        (
+          Some(key),
+          Some(SignalAction::Wire(WireCancel {
+            pid: signal.pid,
+            secret: wire,
+          })),
+        )
       }
     }
+  }
+
+  /// Verifies one page of cancel signals, reclaims them in bounded batches and
+  /// applies the recorded side effects only after each reclaim commit.
+  async fn apply_signal_page(
+    &mut self,
+    row_li: Vec<RawPair>,
+    now_ms: u64,
+  ) -> ServerResult<bool> {
+    let mut delete_li = Vec::new();
+    let mut action_li = Vec::new();
+    let mut deleted = false;
+    for (key, raw) in row_li {
+      let (delete_key, action) = self.plan_signal(key, &raw, now_ms);
+      if let Some(key) = delete_key {
+        delete_li.push(key);
+      }
+      if let Some(action) = action {
+        action_li.push(action);
+      }
+      if delete_li.len() < CANCEL_SIGNAL_DELETE_BATCH {
+        continue;
+      }
+      self.flush_signal_batch(&mut delete_li, &mut action_li).await?;
+      deleted = true;
+    }
+    if !delete_li.is_empty() {
+      self.flush_signal_batch(&mut delete_li, &mut action_li).await?;
+      deleted = true;
+    }
+    Ok(deleted)
+  }
+
+  /// Commits one reclaim batch and then publishes its signal actions.
+  async fn flush_signal_batch(
+    &mut self,
+    delete_li: &mut Vec<Vec<u8>>,
+    action_li: &mut Vec<SignalAction>,
+  ) -> ServerResult<()> {
+    let delete_li = take(delete_li);
+    let action_li = take(action_li);
+    self
+      .engine
+      .catalog
+      .kv
+      .delete_raw_li(&delete_li, TimeoutBudget::empty())
+      .await
+      .map_err(|_| AnydbPgServerError::State("cancel signal delete failed"))?;
+    for action in action_li {
+      match action {
+        SignalAction::Pid(pid) => self.pid_li.push(pid),
+        SignalAction::Node(reason) => {
+          self
+            .pid_li
+            .extend(self.engine.cancel_node_backend_li(reason));
+        }
+        SignalAction::Wire(wire) => self.wire_li.push(wire),
+      }
+    }
+    Ok(())
   }
 
   /// Blocks on the next ordered change batch of the local node prefix.
@@ -234,7 +301,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
       .map_err(|_| AnydbPgServerError::State("cancel signal timestamp failed"))?;
     let now_ms = tso_physical_ms(ts);
     let prefix = cancel_signal_prefix(local_node_id(&self.engine));
-    let mut delete_li = Vec::new();
+    let mut row_li = Vec::new();
     for change in &batch.change_li {
       if change.op != ChangeOp::Put {
         continue;
@@ -245,16 +312,10 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
       if !change.key.starts_with(&prefix) {
         continue;
       }
-      self.apply_signal(change.key.clone(), value, now_ms, &mut delete_li);
+      row_li.push((change.key.clone(), value.to_vec()));
     }
-    if !delete_li.is_empty() {
-      self
-        .engine
-        .catalog
-        .kv
-        .delete_raw_li(&delete_li, TimeoutBudget::empty())
-        .await
-        .map_err(|_| AnydbPgServerError::State("cancel signal delete failed"))?;
+    if !row_li.is_empty() {
+      self.apply_signal_page(row_li, now_ms).await?;
     }
     Ok(())
   }

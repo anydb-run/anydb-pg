@@ -1,5 +1,7 @@
 //! Compute-node lease heartbeats and cluster view refresh.
 
+use anydb_catalog::{CATALOG_SCAN_PAGE_ROW_MAX, scan_range_page_req};
+
 use super::{activity::parse_repl_slot_key, *};
 
 impl<B: KvClient> EngineCtx<B> {
@@ -116,42 +118,50 @@ impl<B: KvClient> EngineCtx<B> {
     let lease_li: Vec<NodeLease> = self
       .catalog
       .kv
-      .list_node_lease_li(budget)
+      .list_node_lease_li_at(ts, budget)
       .await?
       .into_iter()
       .filter(|lease| lease.is_live(now_ms))
       .collect();
     let begin = table_prefix_with(SYS_REPL_SLOT, 0);
     let end = table_boundary(SYS_REPL_SLOT.saturating_add(1));
-    let pair_li = self
-      .catalog
-      .kv
-      .backend()
-      .scan(ScanReq {
-        begin,
-        end,
-        limit: u32::MAX,
-        ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: "internal_catalog".into(),
-        budget,
-        now: Instant::now(),
-      })
-      .await?;
-    let mut slot_li = Vec::with_capacity(pair_li.len());
-    for (key, raw) in pair_li {
-      let Some((org_id, db_id, _)) = parse_repl_slot_key(&key) else {
-        continue;
-      };
-      let Ok(slot) = SlotState::decode(&raw) else {
-        continue;
-      };
-      if slot.is_live(now_ms) {
-        slot_li.push((org_id, db_id, slot));
+    let mut slot_li = Vec::new();
+    let mut cursor = begin;
+    loop {
+      let (pair_li, next) = scan_range_page_req(
+        self.catalog.kv.backend(),
+        ScanReq {
+          begin: cursor,
+          end: end.clone(),
+          limit: CATALOG_SCAN_PAGE_ROW_MAX,
+          ts,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: "internal_catalog".into(),
+          budget,
+          now: Instant::now(),
+        },
+      )
+        .await?;
+      for (key, raw) in pair_li {
+        let Some((org_id, db_id, _)) = parse_repl_slot_key(&key) else {
+          continue;
+        };
+        let Ok(slot) = SlotState::decode(&raw) else {
+          continue;
+        };
+        if slot.is_live(now_ms) {
+          slot_li.push((org_id, db_id, slot));
+        }
       }
+      let Some(next) = next else {
+        break;
+      };
+      cursor = next;
     }
+    // Publish only after both tables were fully scanned at one snapshot, so a
+    // failed page leaves the previous view intact.
     *self.cluster.cluster_view.borrow_mut() = ClusterViewState {
       node_lease_li: lease_li,
       slot_li,

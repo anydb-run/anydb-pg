@@ -14,12 +14,13 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, TimeoutBudget, Tso, strinc};
 use anydb_catalog::{
-  Catalog, MetaStream, TableMeta, is_cas_conflict, parse_obj_key, repl_slot_prefix,
+  CATALOG_SCAN_PAGE_ROW_MAX, Catalog, MetaStream, TableMeta, is_cas_conflict, parse_obj_key,
+  repl_slot_prefix, scan_range_page,
 };
 use anydb_cdc::{CdcChangeBatch, PipelineCfg};
 use anydb_engine_spi::ChangeOp;
 use anydb_kv::{
-  CdcEvent, CdcOp, GcPd, GetReq, KeyspaceCodec, KvClient, PdClient, ReadMode, ScanReq, TiKvClient,
+  CdcEvent, CdcOp, GcPd, GetReq, KeyspaceCodec, KvClient, PdClient, ReadMode, TiKvClient,
 };
 use anydb_pg_repl::{ChangeBatch, Error, MetaEvent, ReplBackend, ReplWrite, Result, SlotState};
 use anydb_runtime::runtime::{
@@ -156,24 +157,26 @@ pub(crate) async fn scan_repl_slot_li<B: KvClient>(
   let begin = repl_slot_prefix(org_id, db_id);
   let end = strinc(&begin).ok_or(Error::Corrupt("slot prefix"))?;
   let ts = client.tso().await.map_err(backend)?;
-  let pair_li = client
-    .scan(ScanReq {
-      begin,
-      end,
-      limit: u32::MAX,
+  let mut slot_li = Vec::new();
+  let mut cursor = begin;
+  loop {
+    let (pair_li, next) = scan_range_page(
+      client,
+      cursor,
+      end.clone(),
       ts,
-      mode: ReadMode::Leader,
-      busy_threshold_ms: 0,
-      not_fill_cache: true,
-      request_source: "internal_catalog".into(),
-      budget: TimeoutBudget::empty(),
-      now: Instant::now(),
-    })
+      CATALOG_SCAN_PAGE_ROW_MAX,
+      TimeoutBudget::empty(),
+    )
     .await
     .map_err(|err| Error::Backend(err.to_string()))?;
-  let mut slot_li = Vec::with_capacity(pair_li.len());
-  for (_, raw) in pair_li {
-    slot_li.push(SlotState::decode(&raw)?);
+    for (_, raw) in pair_li {
+      slot_li.push(SlotState::decode(&raw)?);
+    }
+    let Some(next) = next else {
+      break;
+    };
+    cursor = next;
   }
   Ok(slot_li)
 }

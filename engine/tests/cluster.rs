@@ -50,12 +50,16 @@ mod r5c3_database_name;
 mod r5c6_epoch_cleanup;
 #[path = "cluster/r7d5b1_incremental_catalog_acl.rs"]
 mod r7d5b1_incremental_catalog_acl;
+#[path = "cluster/r8k7_scan_limit.rs"]
+mod r8k7_scan_limit;
 #[path = "cluster/restart_catalog_epoch.rs"]
 mod restart_catalog_epoch;
 #[path = "cluster/schema_fence_lease.rs"]
 mod schema_fence_lease;
 #[path = "support/simple.rs"]
 mod simple;
+#[path = "support/shared_mock.rs"]
+pub mod shared_mock;
 #[path = "support/stack.rs"]
 mod stack;
 #[path = "support/statement.rs"]
