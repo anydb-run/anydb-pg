@@ -1,5 +1,6 @@
 //! Key range bounds and secondary-index selection.
 
+use anydb_base::next_key;
 use anydb_index::index_key_order_preserving;
 use anydb_plan::{
   SortKey,
@@ -7,6 +8,7 @@ use anydb_plan::{
     ExprProbe, IndexExprPredicate, IndexPredicate, IndexProbe, IndexSortKey, PredClass,
     index_expression_matches,
   },
+  opt::keyrange::{ColumnRange, comparison_column_range, key_successor, prefix_key},
 };
 use anydb_sql_ir::NullOrder;
 
@@ -49,12 +51,7 @@ pub(crate) struct DmlSecondaryIndex {
   pub stop: Vec<u8>,
 }
 
-pub(super) fn prefix_next(byte_li: &[u8]) -> Option<Vec<u8>> {
-  let pos = byte_li.iter().rposition(|&b| b < 0xff)?;
-  let mut out = byte_li[..=pos].to_vec();
-  out[pos] = out[pos].saturating_add(1);
-  Some(out)
-}
+pub(super) use anydb_base::strinc as prefix_next;
 
 pub(super) fn datum_to_i64(val: &OwnedDatum) -> Option<i64> {
   match val {
@@ -327,44 +324,40 @@ pub(super) fn build_composite_key_bound(
       every_bound_exact = false;
       continue;
     }
-    let mut col_buf = prefix.clone();
-    if encode_pk_col_byte_li(val, next_ty, &mut col_buf).is_none() {
+    let mut col_key = IndexKeyBuf::new();
+    if encode_pk_col_byte_li(val, next_ty, &mut col_key).is_none() {
       every_bound_exact = false;
       continue;
     }
     has_range = true;
-    match op {
-      BinaryOp::Ge => {
-        let b = col_buf.to_vec();
-        if local_start.as_ref().is_none_or(|prev| b > *prev) {
-          local_start = Some(b);
-        }
-      }
-      BinaryOp::Gt => {
-        if let Some(b) = prefix_next(&col_buf) {
-          if local_start.as_ref().is_none_or(|prev| b > *prev) {
-            local_start = Some(b);
-          }
-        } else {
-          every_bound_exact = false;
-        }
-      }
-      BinaryOp::Lt => {
-        let b = col_buf.to_vec();
-        if local_stop.as_ref().is_none_or(|prev| b < *prev) {
-          local_stop = Some(b);
-        }
-      }
-      BinaryOp::Le => {
-        if let Some(b) = prefix_next(&col_buf) {
-          if local_stop.as_ref().is_none_or(|prev| b < *prev) {
-            local_stop = Some(b);
-          }
-        } else {
-          every_bound_exact = false;
-        }
-      }
-      _ => {}
+    let Some(range) = comparison_column_range(next_ty, &col_key, *op) else {
+      continue;
+    };
+    let ColumnRange::Bounds { begin, end } = range else {
+      // A strict bound at the column maximum matches nothing; keep the scan
+      // open so the residual filter rejects every row.
+      every_bound_exact = false;
+      continue;
+    };
+    let start = match begin {
+      KeyBound::Unbounded => None,
+      KeyBound::Included(key) => Some(prefix_key(prefix.as_slice(), &key)),
+      KeyBound::Excluded(key) => Some(next_key(&prefix_key(prefix.as_slice(), &key))),
+    };
+    let stop = match end {
+      KeyBound::Unbounded => None,
+      KeyBound::Excluded(key) => Some(prefix_key(prefix.as_slice(), &key)),
+      KeyBound::Included(key) => Some(next_key(&prefix_key(prefix.as_slice(), &key))),
+    };
+    if let Some(b) = start
+      && local_start.as_ref().is_none_or(|prev| b > *prev)
+    {
+      local_start = Some(b);
+    }
+    if let Some(b) = stop
+      && local_stop.as_ref().is_none_or(|prev| b < *prev)
+    {
+      local_stop = Some(b);
     }
   }
 
@@ -372,19 +365,20 @@ pub(super) fn build_composite_key_bound(
   if !has_range && let Some((_, val_li)) = pred_ctx.in_eq_li.iter().find(|(c, _)| *c == next_cid) {
     let last_col = eq_prefix_len + 1 == key_col_li.len();
     for val in val_li {
-      let mut k = prefix.clone();
-      if encode_pk_col_byte_li(val, next_ty, &mut k).is_none() {
+      let mut col_key = IndexKeyBuf::new();
+      if encode_pk_col_byte_li(val, next_ty, &mut col_key).is_none() {
         multi_li.clear();
         every_bound_exact = false;
         break;
       }
-      let start_b = k.to_vec();
+      let start_b = prefix_key(prefix.as_slice(), &col_key);
       let stop_b = if is_pk && last_col {
         let mut s = start_b.clone();
         s.push(0);
         Some(s)
       } else {
-        prefix_next(&start_b)
+        key_successor(next_ty, &col_key)
+          .map(|next| prefix_key(prefix.as_slice(), &next))
       };
       multi_li.push((Some(start_b), stop_b));
     }

@@ -1,5 +1,5 @@
 //! Scan predicate collection and column-slot resolution.
-use anydb_plan::opt::keyrange::is_lossless_widening_cast;
+use anydb_plan::opt::keyrange::{same_type_family, strip_lossless_cast};
 use anydb_sql_dialect::NoSysView;
 
 use super::{prelude::*, *};
@@ -52,41 +52,15 @@ pub(super) fn plan_node_width(plan: &PlanRef<'_>, id: PlanId) -> Option<usize> {
   }
 }
 
-pub(super) fn same_type_family(left: SqlType, right: SqlType) -> bool {
-  if left == right {
-    return true;
-  }
-  let int_pair = matches!(
-    left,
-    SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Int128
-  ) && matches!(
-    right,
-    SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Int128
-  );
-  let text_pair = matches!(left, SqlType::Text | SqlType::Varchar | SqlType::Name)
-    && matches!(right, SqlType::Text | SqlType::Varchar | SqlType::Name);
-  int_pair || text_pair
-}
-
 pub(super) fn unwrap_same_family_slot(
   plan: &PlanRef<'_>,
-  mut expr: ExprId,
+  expr: ExprId,
 ) -> Option<(usize, SqlType)> {
-  while let Some(node) = plan.expr.node(expr) {
-    match node {
-      ExprNode::Column(slot) => return Some((*slot as usize, plan.expr_ty(expr).sql_type)),
-      ExprNode::Cast { arg, to, type_mod } => {
-        let from_ty = plan.expr_ty(*arg).sql_type;
-        if is_lossless_widening_cast(from_ty, *to, *type_mod) {
-          expr = *arg;
-        } else {
-          return None;
-        }
-      }
-      _ => return None,
-    }
+  let root = strip_lossless_cast(plan, expr)?;
+  match plan.expr.node(root) {
+    Some(ExprNode::Column(slot)) => Some((*slot as usize, plan.expr_ty(root).sql_type)),
+    _ => None,
   }
-  None
 }
 
 pub(super) const fn flip_range_op(op: BinaryOp) -> BinaryOp {
@@ -409,25 +383,15 @@ pub(super) fn resolve_col_id(
 
 pub(super) fn unwrap_same_family_col(
   plan: &PlanRef<'_>,
-  mut expr: ExprId,
+  expr: ExprId,
   meta: &TableMeta,
   projection: Option<&[ColId]>,
 ) -> Option<ColId> {
-  while let Some(node) = plan.expr.node(expr) {
-    match node {
-      ExprNode::Column(slot) => return resolve_col_id(*slot, meta, projection),
-      ExprNode::Cast { arg, to, type_mod } => {
-        let from_ty = plan.expr_ty(*arg).sql_type;
-        if is_lossless_widening_cast(from_ty, *to, *type_mod) {
-          expr = *arg;
-        } else {
-          return None;
-        }
-      }
-      _ => return None,
-    }
+  let root = strip_lossless_cast(plan, expr)?;
+  match plan.expr.node(root) {
+    Some(ExprNode::Column(slot)) => resolve_col_id(*slot, meta, projection),
+    _ => None,
   }
-  None
 }
 
 pub(super) const MAX_POINT_GET_KEY_CNT: usize = 1024;

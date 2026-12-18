@@ -1,6 +1,10 @@
 //! Key-range bound construction and expression predicate adaptation.
 
-use anydb_plan::BoundValue;
+use anydb_base::next_key;
+use anydb_plan::{
+  BoundValue,
+  opt::keyrange::{ColumnRange, comparison_column_range, prefix_key},
+};
 use hipstr::{LocalHipByt, LocalHipStr};
 
 use super::*;
@@ -205,24 +209,30 @@ pub(in super::super) fn build_expr_key_bound(
   if entry.op != BinaryOp::Eq && !index_key_order_preserving(entry.expr_ty) {
     return None;
   }
-  let mut key = IndexKeyBuf::from_slice(base_prefix);
-  encode_pk_col_byte_li(&entry.val, entry.expr_ty, &mut key)?;
-  let full = key.to_vec();
-  let key_next = prefix_next(&key).unwrap_or_default();
+  let mut col_key = IndexKeyBuf::new();
+  encode_pk_col_byte_li(&entry.val, entry.expr_ty, &mut col_key)?;
+  let ColumnRange::Bounds { begin, end } =
+    comparison_column_range(entry.expr_ty, &col_key, entry.op)?
+  else {
+    return None;
+  };
+  let base_start = base_prefix.to_vec();
   let base_stop = if base_prefix.is_empty() {
     Vec::new()
   } else {
     prefix_next(base_prefix).unwrap_or_default()
   };
-  let base_start = base_prefix.to_vec();
-  Some(match entry.op {
-    BinaryOp::Eq => (full, key_next),
-    BinaryOp::Ge => (full, base_stop),
-    BinaryOp::Gt => (prefix_next(&key)?, base_stop),
-    BinaryOp::Lt => (base_start, full),
-    BinaryOp::Le => (base_start, key_next),
-    _ => return None,
-  })
+  let start = match begin {
+    KeyBound::Unbounded => base_start,
+    KeyBound::Included(key) => prefix_key(base_prefix, &key),
+    KeyBound::Excluded(key) => next_key(&prefix_key(base_prefix, &key)),
+  };
+  let stop = match end {
+    KeyBound::Unbounded => base_stop,
+    KeyBound::Excluded(key) => prefix_key(base_prefix, &key),
+    KeyBound::Included(key) => next_key(&prefix_key(base_prefix, &key)),
+  };
+  Some((start, stop))
 }
 
 pub(super) fn materialize_index_pick(
