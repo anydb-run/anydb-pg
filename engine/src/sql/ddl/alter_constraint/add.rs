@@ -315,6 +315,21 @@ pub(in super::super) async fn exec_add_constraint<B: KvClient>(
         ));
       }
       validate_index_cols_supported(&embed.meta, &col_li)?;
+      // Rekeying moves HNSW graph nodes outside `SqlTxn`, so an explicit
+      // transaction block could not roll the graph back; reject it up front.
+      if explicit_txn
+        && (engine.tier2.has_hnsw(embed.meta.table_id.get())
+          || embed
+            .meta
+            .index_li
+            .iter()
+            .any(|idx| matches!(idx.kind, IndexKind::Hnsw { .. })))
+      {
+        return Err(pg_error(
+          SQLSTATE_ACTIVE_SQL_TRANSACTION,
+          "ADD PRIMARY KEY on a table with an HNSW index cannot run inside a transaction block",
+        ));
+      }
       let name = resolve_constraint_name(
         engine,
         auth,

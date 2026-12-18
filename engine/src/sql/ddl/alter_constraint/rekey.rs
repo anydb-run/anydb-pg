@@ -2,12 +2,27 @@
 
 use anydb_base::UserId;
 
+use super::{resolve::scan_rows_with_ctx, *};
 use crate::{
   engine::{SidecarKeyReconcileReq, SidecarKind, SidecarReconcileReq},
   tier2::GinOp,
 };
 
-use super::{resolve::scan_rows_with_ctx, *};
+/// Shared engine, session and table context of one rekey operation.
+struct RekeyCtx<'a, B: KvClient> {
+  engine: &'a EngineCtx<B>,
+  auth: &'a SessionIdentity,
+  meta: &'a TableMeta,
+  budget: TimeoutBudget,
+}
+
+impl<B: KvClient> Clone for RekeyCtx<'_, B> {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<B: KvClient> Copy for RekeyCtx<'_, B> {}
 
 /// Whether the table carries an HNSW index that lives outside `SqlTxn`.
 fn has_hnsw(engine: &EngineCtx<impl KvClient>, meta: &TableMeta) -> bool {
@@ -24,14 +39,17 @@ fn has_hnsw(engine: &EngineCtx<impl KvClient>, meta: &TableMeta) -> bool {
 /// handles (a new handle equal to another row's old handle) never remove a
 /// freshly written document.
 async fn rekey_gin_in_txn<B: KvClient>(
-  engine: &EngineCtx<B>,
-  auth: &SessionIdentity,
-  meta: &TableMeta,
+  ctx: RekeyCtx<'_, B>,
   row_li: &[ChildRowPair],
   handle_pair_li: &[(Handle, Handle)],
   txn: &mut SqlTxn<B>,
-  budget: TimeoutBudget,
 ) -> PgResult<()> {
+  let RekeyCtx {
+    engine,
+    auth,
+    meta,
+    budget,
+  } = ctx;
   let table_id = meta.table_id.get();
   let col_li = engine.tier2.gin_col_id_li(table_id);
   if col_li.is_empty() {
@@ -94,14 +112,17 @@ async fn rekey_gin_in_txn<B: KvClient>(
 /// rekeying). All old nodes are tombstoned before any new node is written so
 /// crossed handles never remove a node written for another row.
 async fn rekey_hnsw_after_commit<B: KvClient>(
-  engine: &EngineCtx<B>,
-  auth: &SessionIdentity,
-  meta: &TableMeta,
+  ctx: RekeyCtx<'_, B>,
   row_li: &[ChildRowPair],
   handle_pair_li: &[(Handle, Handle)],
   commit_ts: u64,
-  budget: TimeoutBudget,
 ) -> PgResult<()> {
+  let RekeyCtx {
+    engine,
+    auth,
+    meta,
+    budget,
+  } = ctx;
   let table_id = meta.table_id.get();
   let key_li: Vec<(u64, u64)> = engine
     .tier2
@@ -238,7 +259,12 @@ async fn rekey_hnsw_after_commit<B: KvClient>(
   }
   .await;
   for (key, entry) in entry_li {
-    engine.tier2.hnsw_map.borrow_mut().entry(key).or_insert(entry);
+    engine
+      .tier2
+      .hnsw_map
+      .borrow_mut()
+      .entry(key)
+      .or_insert(entry);
   }
   result
 }
@@ -257,11 +283,21 @@ pub(super) async fn rekey_rows_with_ctx<B: KvClient>(req: RekeyRowsReq<'_, '_, B
   } = req;
   let new_store = TableStore::new(new_meta.clone(), handle_col(new_meta)).map_err(store_diag)?;
   let sec_spec_li = collect_btree_sec_specs(old_meta, new_meta)?;
+  let explicit = bridge.is_some_and(|bridge| bridge.explicit_txn);
+  if explicit && (has_hnsw(engine, old_meta) || has_hnsw(engine, new_meta)) {
+    return Err(pg_error(
+      SQLSTATE_ACTIVE_SQL_TRANSACTION,
+      "primary-key rekey on a table with an HNSW index cannot run inside a transaction block",
+    ));
+  }
   if let Some(bridge) = bridge
     && bridge.explicit_txn
   {
     let mut txn = bridge.txn.lock().await;
     apply_rekey_in_txn(
+      engine,
+      auth,
+      budget,
       ApplyRekeyReq {
         old_store,
         new_meta,
@@ -280,7 +316,10 @@ pub(super) async fn rekey_rows_with_ctx<B: KvClient>(req: RekeyRowsReq<'_, '_, B
     let mut eph = SqlTxn::begin(engine.backend.clone(), cfg)
       .await
       .map_err(store_diag)?;
-    apply_rekey_in_txn(
+    let handle_pair_li = apply_rekey_in_txn(
+      engine,
+      auth,
+      budget,
       ApplyRekeyReq {
         old_store,
         new_meta,
@@ -294,6 +333,18 @@ pub(super) async fn rekey_rows_with_ctx<B: KvClient>(req: RekeyRowsReq<'_, '_, B
     .await?;
     let outcome = eph.commit().await.map_err(store_diag)?;
     engine.record_txn_usage(&outcome.usage, auth, outcome.commit_ts);
+    rekey_hnsw_after_commit(
+      RekeyCtx {
+        engine,
+        auth,
+        meta: new_meta,
+        budget,
+      },
+      row_li,
+      &handle_pair_li,
+      outcome.commit_ts,
+    )
+    .await?;
   }
   Ok(())
 }
@@ -329,11 +380,19 @@ pub(super) async fn rekey_back_to_implicit<B: KvClient>(
   {
     let mut txn = bridge.txn.lock().await;
     apply_rekey_back_in_txn(
-      &pk_store,
-      &implicit_store,
-      &row_li,
-      &row_id_li,
-      &sec_spec_li,
+      ApplyRekeyBackReq {
+        ctx: RekeyCtx {
+          engine,
+          auth,
+          meta: implicit_meta,
+          budget,
+        },
+        pk_store: &pk_store,
+        implicit_store: &implicit_store,
+        row_li: &row_li,
+        row_id_li: &row_id_li,
+        sec_spec_li: &sec_spec_li,
+      },
       &mut txn,
     )
     .await?;
@@ -344,29 +403,62 @@ pub(super) async fn rekey_back_to_implicit<B: KvClient>(
     let mut eph = SqlTxn::begin(engine.backend.clone(), cfg)
       .await
       .map_err(store_diag)?;
-    apply_rekey_back_in_txn(
-      &pk_store,
-      &implicit_store,
-      &row_li,
-      &row_id_li,
-      &sec_spec_li,
+    let handle_pair_li = apply_rekey_back_in_txn(
+      ApplyRekeyBackReq {
+        ctx: RekeyCtx {
+          engine,
+          auth,
+          meta: implicit_meta,
+          budget,
+        },
+        pk_store: &pk_store,
+        implicit_store: &implicit_store,
+        row_li: &row_li,
+        row_id_li: &row_id_li,
+        sec_spec_li: &sec_spec_li,
+      },
       &mut eph,
     )
     .await?;
     let outcome = eph.commit().await.map_err(store_diag)?;
     engine.record_txn_usage(&outcome.usage, auth, outcome.commit_ts);
+    rekey_hnsw_after_commit(
+      RekeyCtx {
+        engine,
+        auth,
+        meta: pk_meta,
+        budget,
+      },
+      &row_li,
+      &handle_pair_li,
+      outcome.commit_ts,
+    )
+    .await?;
   }
   Ok(())
 }
 
+pub(super) struct ApplyRekeyBackReq<'a, B: KvClient> {
+  ctx: RekeyCtx<'a, B>,
+  pk_store: &'a TableStore,
+  implicit_store: &'a TableStore,
+  row_li: &'a [ChildRowPair],
+  row_id_li: &'a [i64],
+  sec_spec_li: &'a [(IndexSpec, IndexSpec)],
+}
+
 pub(super) async fn apply_rekey_back_in_txn<B: KvClient>(
-  pk_store: &TableStore,
-  implicit_store: &TableStore,
-  row_li: &[ChildRowPair],
-  row_id_li: &[i64],
-  sec_spec_li: &[(IndexSpec, IndexSpec)],
+  req: ApplyRekeyBackReq<'_, B>,
   txn: &mut SqlTxn<B>,
-) -> PgResult<()> {
+) -> PgResult<Vec<(Handle, Handle)>> {
+  let ApplyRekeyBackReq {
+    ctx,
+    pk_store,
+    implicit_store,
+    row_li,
+    row_id_li,
+    sec_spec_li,
+  } = req;
   // Resolve all handles before touching storage so a malformed key cannot
   // leave earlier rows deleted.
   let mut handle_pair_li = Vec::with_capacity(row_li.len());
@@ -396,7 +488,8 @@ pub(super) async fn apply_rekey_back_in_txn<B: KvClient>(
       put_sec_li(txn, &idx_row, new_handle, sec_spec_li)?;
     }
   }
-  Ok(())
+  rekey_gin_in_txn(ctx, row_li, &handle_pair_li, txn).await?;
+  Ok(handle_pair_li)
 }
 
 pub(super) fn collect_btree_sec_specs(
@@ -423,9 +516,12 @@ pub(super) fn collect_btree_sec_specs(
 }
 
 pub(super) async fn apply_rekey_in_txn<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  budget: TimeoutBudget,
   req: ApplyRekeyReq<'_>,
   txn: &mut SqlTxn<B>,
-) -> PgResult<()> {
+) -> PgResult<Vec<(Handle, Handle)>> {
   let ApplyRekeyReq {
     old_store,
     new_meta,
@@ -466,7 +562,10 @@ pub(super) async fn apply_rekey_in_txn<B: KvClient>(
     handle_pair_li.push((old_handle, new_handle));
   }
   for ((_, val_li), (old_handle, _)) in row_li.iter().zip(&handle_pair_li) {
-    let _ = old_store.delete(txn, old_handle).await.map_err(store_diag)?;
+    let _ = old_store
+      .delete(txn, old_handle)
+      .await
+      .map_err(store_diag)?;
     if !sec_spec_li.is_empty() {
       let idx_row = index_row_from_val_li(val_li);
       delete_sec_li(txn, &idx_row, old_handle, sec_spec_li)?;
@@ -481,7 +580,19 @@ pub(super) async fn apply_rekey_in_txn<B: KvClient>(
       put_sec_li(txn, &idx_row, new_handle, sec_spec_li)?;
     }
   }
-  Ok(())
+  rekey_gin_in_txn(
+    RekeyCtx {
+      engine,
+      auth,
+      meta: new_meta,
+      budget,
+    },
+    row_li,
+    &handle_pair_li,
+    txn,
+  )
+  .await?;
+  Ok(handle_pair_li)
 }
 
 fn delete_sec_li<B: KvClient>(
