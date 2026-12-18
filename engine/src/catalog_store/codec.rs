@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{ColId, DatabaseId, Oid, RoleId, SchemaId, SqlType, TableId};
+use anydb_base::{ColId, DatabaseId, LeaseOwnerId, Oid, RoleId, SchemaId, SqlType, TableId};
 use anydb_catalog::{
   EnumLabelMeta, EnumTypeMeta, IndexKind, MetaObject, PartitionMeta, PgTableExt, TableExt,
   TableExtList, TableMeta,
@@ -35,6 +35,7 @@ use crate::{
   engine::{
     DefaultAclPayload, ObjAclPayload, ObjOwnerPayload, PublicationEntry, RoleDefaultPayload,
     SequenceEntry, SubscriptionEntry, TableAclGrant, TableAclPayload, ViewEntry,
+    ViewRefreshLease,
   },
   plugin_host::{PersistedCFunc, PersistedExtension},
   tier2::{GinEntrySnapshot, HnswEntrySnapshot, PartEntrySnapshot},
@@ -311,7 +312,15 @@ pub(crate) fn encode_view_payload(entry: &ViewEntry) -> Vec<u8> {
   put_opt_u64(&mut w, entry.backing_table.map(TableId::get));
   put_bool(&mut w, entry.populated);
   put_u64(&mut w, entry.refresh_epoch);
-  put_opt_u64(&mut w, entry.refresh_fence);
+  match entry.refresh_fence {
+    None => w.push(0),
+    Some(lease) => {
+      w.push(1);
+      w.extend_from_slice(lease.owner_id.as_bytes());
+      put_u64(&mut w, lease.expire_ms);
+      put_u64(&mut w, lease.fence_token);
+    }
+  }
   w
 }
 
@@ -333,10 +342,17 @@ pub(crate) fn decode_view_entry(obj: &MetaObject) -> Result<ViewEntry> {
   let query_sql = r.string()?;
   let materialized = r.bool()?;
   let backing_table = r.opt_u64()?.map(TableId::new);
-  let (populated, refresh_epoch, refresh_fence) = if r.remaining() > 0 {
-    (r.bool()?, r.u64()?, r.opt_u64()?)
+  let populated = r.bool()?;
+  let refresh_epoch = r.u64()?;
+  let refresh_fence = if r.bool()? {
+    let owner = r.take_fixed::<16>()?;
+    Some(ViewRefreshLease {
+      owner_id: LeaseOwnerId::new(owner),
+      expire_ms: r.u64()?,
+      fence_token: r.u64()?,
+    })
   } else {
-    (true, 0, None)
+    None
   };
   r.finish()?;
   let view_id = u32::try_from(obj.object_id).map_err(|_| corrupt("view_id overflow"))?;

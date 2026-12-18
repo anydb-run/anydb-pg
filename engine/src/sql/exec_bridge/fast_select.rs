@@ -45,11 +45,15 @@ impl fmt::Debug for PointSelectFastPlan {
 }
 
 /// Whether `expr` only uses operators a host-free evaluator can run.
-pub(super) fn plain_pred(ir: &ExprIr<'_>, expr: ExprId, depth: u32) -> bool {
+///
+/// A `Param` leaf may only reference a bound literal or query parameter. A
+/// subquery, outer, aggregate or window slot is produced by the executor and
+/// reads as `NULL` when evaluated without its runtime host.
+pub(super) fn plain_pred(plan: &PlanRef<'_>, expr: ExprId, depth: u32) -> bool {
   if depth > 64 {
     return false;
   }
-  match ir.node(expr) {
+  match plan.expr.node(expr) {
     Some(
       ExprNode::Null
       | ExprNode::Bool(_)
@@ -68,11 +72,14 @@ pub(super) fn plain_pred(ir: &ExprIr<'_>, expr: ExprId, depth: u32) -> bool {
       | ExprNode::Text(_)
       | ExprNode::Bytea(_)
       | ExprNode::Uuid(_)
-      | ExprNode::Column(_)
-      | ExprNode::Param(_),
+      | ExprNode::Column(_),
     ) => true,
+    Some(ExprNode::Param(slot)) => matches!(
+      plan.slot_li.get(*slot as usize),
+      Some(Slot::Literal(_) | Slot::Param(_))
+    ),
     Some(ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg)) => {
-      plain_pred(ir, *arg, depth.saturating_add(1))
+      plain_pred(plan, *arg, depth.saturating_add(1))
     }
     Some(
       ExprNode::Binary { left, right, .. }
@@ -80,8 +87,8 @@ pub(super) fn plain_pred(ir: &ExprIr<'_>, expr: ExprId, depth: u32) -> bool {
       | ExprNode::Or(left, right)
       | ExprNode::IsDistinct { left, right, .. },
     ) => {
-      plain_pred(ir, *left, depth.saturating_add(1))
-        && plain_pred(ir, *right, depth.saturating_add(1))
+      plain_pred(plan, *left, depth.saturating_add(1))
+        && plain_pred(plan, *right, depth.saturating_add(1))
     }
     _ => false,
   }
@@ -221,7 +228,7 @@ impl PointSelectFastPlan {
         // A plain expression is evaluated against the decoded row, so a
         // function call or a column outside the scan stays on the generic path.
         Some(_)
-          if plain_pred(&plan_ref.expr, item.expr, 0)
+          if plain_pred(&plan_ref, item.expr, 0)
             && slots_within(&plan_ref.expr, item.expr, col_cnt, 0) =>
         {
           all_column = false;
@@ -247,7 +254,7 @@ impl PointSelectFastPlan {
     // executor binds; keep those predicates on the generic path.
     if !pred_li
       .iter()
-      .all(|expr| plain_pred(&plan_ref.expr, *expr, 0))
+      .all(|expr| plain_pred(&plan_ref, *expr, 0))
     {
       return None;
     }

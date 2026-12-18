@@ -1,6 +1,8 @@
 //! View and materialized view DDL.
 
-use anydb_base::UserId;
+use std::time::{Duration, Instant};
+
+use anydb_base::{LeaseOwnerId, UserId};
 use anydb_ddl::{
   MATVIEW_COMMIT_BATCH, MatView, UniqueIndex, refresh_concurrently, refresh_full,
   validate_concurrent,
@@ -19,7 +21,9 @@ use super::{
   prelude::*,
   storage::{drop_one_table_in, rebind_ext_after_truncate},
 };
-use crate::engine::{ObjAclKind, SidecarKeyReconcileReq, SidecarKind};
+use crate::engine::{
+  MATVIEW_REFRESH_RENEW_MS, ObjAclKind, SidecarKeyReconcileReq, SidecarKind,
+};
 
 /// One staging HNSW index and its indexed column.
 type StagingHnswLi<B> = Vec<(KvHnswIndex<HnswUsageKv<B>>, ColId)>;
@@ -480,12 +484,14 @@ pub(super) async fn exec_refresh_matview<B: KvClient>(
     None
   } else {
     let fence_token = engine.store.tso.tso().await.map_err(store_diag)?;
+    let owner_id = LeaseOwnerId::new(engine.node_owner_raw());
     let fence = catalog_store::ViewRefreshFence {
       org_id: auth.org_id,
       db_id: auth.db_id,
       schema_id: entry.meta.schema_id,
       view_id: entry.meta.view_id,
       expected_epoch: entry.refresh_epoch,
+      owner_id,
       fence_token,
     };
     let Some(claimed) = catalog_store::claim_view_refresh(&engine.catalog.kv, fence, budget)
@@ -502,15 +508,14 @@ pub(super) async fn exec_refresh_matview<B: KvClient>(
       .dir
       .borrow_mut()
       .insert_view(auth.org_id, auth.db_id, claimed);
-    Some((fence, fence_token))
+    Some(fence)
   };
-  let fence_token = full_fence.map_or(0, |(_, token)| token);
   let mut host = EmbedMatViewHost::new(
     engine,
     &entry,
     backing_meta.clone(),
     unique_index_id,
-    fence_token,
+    full_fence,
     auth,
   );
 
@@ -520,11 +525,12 @@ pub(super) async fn exec_refresh_matview<B: KvClient>(
     &backing_meta,
     staging_phys_table_id,
     row_li,
+    full_fence.as_ref(),
     budget,
   )
   .await
   {
-    if let Some((fence, _)) = full_fence
+    if let Some(fence) = full_fence
       && let Err(abort) =
         catalog_store::abort_view_refresh(&engine.catalog.kv, fence, false, budget).await
     {
@@ -540,7 +546,7 @@ pub(super) async fn exec_refresh_matview<B: KvClient>(
       .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   } else {
     if let Err(err) = refresh_full(&mut host, &mut matview, staging_phys_table_id, budget).await {
-      if let Some((fence, _)) = full_fence
+      if let Some(fence) = full_fence
         && let Err(abort) =
           catalog_store::abort_view_refresh(&engine.catalog.kv, fence, false, budget).await
       {
@@ -614,6 +620,7 @@ async fn populate_staging_rows<B: KvClient>(
   backing_meta: &TableMeta,
   staging_phys_table_id: i64,
   row_li: Vec<DataRow>,
+  fence: Option<&catalog_store::ViewRefreshFence>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   if row_li.is_empty() {
@@ -673,8 +680,24 @@ async fn populate_staging_rows<B: KvClient>(
   let alloc = GinDocAllocator::new(engine.catalog.auto_id.as_ref());
   let write = GinWriteKey::new(GinDocKey::new(auth.org_id, auth.db_id), now_ms, budget);
   let mut last_commit_ts = 0;
+  let mut last_renew = Instant::now();
 
   for chunk in row_li.chunks(MATVIEW_COMMIT_BATCH) {
+    if let Some(fence) = fence
+      && last_renew.elapsed() >= Duration::from_millis(MATVIEW_REFRESH_RENEW_MS)
+    {
+      let Some(_updated) = fence
+        .renew(&engine.catalog.kv, budget)
+        .await
+        .map_err(store_diag)?
+      else {
+        return Err(pg_error(
+          SQLSTATE_T_R_SERIALIZATION_FAILURE,
+          "materialized view refresh epoch changed",
+        ));
+      };
+      last_renew = Instant::now();
+    }
     let mut txn = engine
       .begin_aux_txn_with_owner(budget, auth.user_id.map(UserId::get))
       .await

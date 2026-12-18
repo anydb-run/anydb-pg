@@ -51,6 +51,7 @@ impl PointUpdateFastPlan {
     auth: &SessionIdentity,
   ) -> Option<Rc<Self>> {
     if plan.stmt_kind() != StmtKind::Update
+      || plan.node_li.len() != 1
       || !plan.dml_cte_li.is_empty()
       || !plan.lock_li.is_empty()
       || !plan.rls_scan_li.is_empty()
@@ -117,13 +118,13 @@ impl PointUpdateFastPlan {
       let slot = projection
         .iter()
         .position(|col| *col == assignment.col_id)?;
-      if !plain_pred(&plan_ref.expr, assignment.value, 0) {
+      if !plain_pred(&plan_ref, assignment.value, 0) {
         return None;
       }
       assign_slot_li.push(slot);
     }
     let col_cnt = projection.len();
-    if !plain_pred(&plan_ref.expr, filter, 0)
+    if !plain_pred(&plan_ref, filter, 0)
       || !slots_within(&plan_ref.expr, filter, col_cnt, 0)
       || !assignment_li
         .iter()

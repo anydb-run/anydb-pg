@@ -1,8 +1,10 @@
 //! `anydb_ddl::MatViewHost` implementation backed by `EngineCtx` and TiKV.
 
-use std::time::Instant;
+use std::{cell::Cell, time::Instant};
 
-use anydb_base::{DatabaseId, IndexId, OrgId, SchemaId, TimeoutBudget, UserId, strinc};
+use anydb_base::{
+  DatabaseId, IndexId, LeaseOwnerId, OrgId, SchemaId, TimeoutBudget, UserId, strinc,
+};
 use anydb_catalog::{Error, TableKey, TableMeta, commit_mutation_li_at, gc_task_key};
 use anydb_ddl::{
   DiffOutcome, DiffReq, Error as DdlError, GcQueue, GcTask, MatViewHost, Result as DdlResult,
@@ -19,7 +21,7 @@ use hipstr::LocalHipStr;
 use super::context::KeyPair;
 use crate::{
   catalog_store,
-  engine::{EngineCtx, ViewEntry},
+  engine::{EngineCtx, MATVIEW_REFRESH_RENEW_MS, ViewEntry},
   sql::exec_bridge::handle_col,
 };
 
@@ -60,7 +62,8 @@ pub(super) struct EmbedMatViewHost<'a, B: KvClient> {
   view_name: String,
   backing_meta: TableMeta,
   unique_index_id: Option<IndexId>,
-  fence_token: u64,
+  fence: Option<catalog_store::ViewRefreshFence>,
+  last_renew: Cell<Instant>,
   auth: SessionIdentity,
 }
 
@@ -70,7 +73,7 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
     entry: &ViewEntry,
     backing_meta: TableMeta,
     unique_index_id: Option<IndexId>,
-    fence_token: u64,
+    fence: Option<catalog_store::ViewRefreshFence>,
     auth: &SessionIdentity,
   ) -> Self {
     Self {
@@ -82,7 +85,8 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
       view_name: entry.meta.name.to_string(),
       backing_meta,
       unique_index_id,
-      fence_token,
+      fence,
+      last_renew: Cell::new(Instant::now()),
       auth: auth.clone(),
     }
   }
@@ -96,6 +100,7 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
   fn refresh_fence(
     &self,
     expected_epoch: u64,
+    owner_id: LeaseOwnerId,
     fence_token: u64,
   ) -> catalog_store::ViewRefreshFence {
     catalog_store::ViewRefreshFence {
@@ -104,8 +109,39 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
       schema_id: self.schema_id,
       view_id: self.view_id,
       expected_epoch,
+      owner_id,
       fence_token,
     }
+  }
+
+  fn current_fence(&self) -> DdlResult<catalog_store::ViewRefreshFence> {
+    self.fence.ok_or(DdlError::RefreshEpochChanged {
+      view_id: u64::from(self.view_id),
+      expected: 0,
+    })
+  }
+
+  /// Renews the refresh lease once a third of its TTL elapses.
+  async fn renew_if_due(&self, budget: TimeoutBudget) -> DdlResult<()> {
+    let Some(fence) = self.fence else {
+      return Ok(());
+    };
+    if self.last_renew.get().elapsed() < std::time::Duration::from_millis(MATVIEW_REFRESH_RENEW_MS)
+    {
+      return Ok(());
+    }
+    let Some(_updated) = fence
+      .renew(&self.engine.catalog.kv, budget)
+      .await
+      .map_err(|err| embed_to_ddl(err, u64::from(self.view_id), fence.expected_epoch))?
+    else {
+      return Err(DdlError::RefreshEpochChanged {
+        view_id: u64::from(self.view_id),
+        expected: fence.expected_epoch,
+      });
+    };
+    self.last_renew.set(Instant::now());
+    Ok(())
   }
 
   fn unique_spec_for(&self, meta: &TableMeta, index_id: i64) -> DdlResult<IndexSpec> {
@@ -194,6 +230,7 @@ impl<B: KvClient> DestroyHost for EmbedMatViewHost<'_, B> {
 
 impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
   async fn swap_phys_table(&mut self, req: SwapPhysReq, budget: TimeoutBudget) -> DdlResult<()> {
+    self.renew_if_due(budget).await?;
     let entry = self
       .engine
       .catalog
@@ -258,7 +295,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       part_entry.as_ref(),
     );
     let catalog_epoch = self.engine.db_epoch(self.org_id, self.db_id);
-    let fence = self.refresh_fence(entry.refresh_epoch, self.fence_token);
+    let fence = self.current_fence()?;
     let Some(outcome) = catalog_store::swap_matview_atomic(
       &self.engine.catalog.kv,
       catalog_store::SwapMatViewReq {
@@ -272,11 +309,11 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       budget,
     )
     .await
-    .map_err(|err| embed_to_ddl(err, req.view_id, entry.refresh_epoch))?
+    .map_err(|err| embed_to_ddl(err, req.view_id, fence.expected_epoch))?
     else {
       return Err(DdlError::RefreshEpochChanged {
         view_id: req.view_id,
-        expected: entry.refresh_epoch,
+        expected: fence.expected_epoch,
       });
     };
     self
@@ -339,6 +376,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
     req: SnapshotPageReq,
     budget: TimeoutBudget,
   ) -> DdlResult<SnapshotPage> {
+    self.renew_if_due(budget).await?;
     let backend = self.engine.kv_backend();
     let mut snap_meta = self.backing_meta.clone();
     snap_meta.phys_table_id = req.phys_table_id;
@@ -415,13 +453,20 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
   }
 
   async fn apply_diff(&mut self, req: DiffReq, budget: TimeoutBudget) -> DdlResult<DiffOutcome> {
+    self.renew_if_due(budget).await?;
     if self.backing_meta.phys_table_id != req.expected_phys_table_id {
       return Err(DdlError::RefreshEpochChanged {
         view_id: req.view_id,
         expected: req.expected_refresh_epoch,
       });
     }
-    let fence = self.refresh_fence(req.expected_refresh_epoch, self.fence_token);
+    let fence = self.current_fence()?;
+    if fence.expected_epoch != req.expected_refresh_epoch {
+      return Err(DdlError::RefreshEpochChanged {
+        view_id: req.view_id,
+        expected: req.expected_refresh_epoch,
+      });
+    }
     let valid = catalog_store::verify_view_refresh_fence(&self.engine.catalog.kv, fence, budget)
       .await
       .map_err(|err| embed_to_ddl(err, req.view_id, req.expected_refresh_epoch))?;
@@ -580,7 +625,8 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
     budget: TimeoutBudget,
   ) -> DdlResult<()> {
     let token = self.engine.store.tso.tso().await?;
-    let fence = self.refresh_fence(expected_refresh_epoch, token);
+    let owner_id = LeaseOwnerId::new(self.engine.node_owner_raw());
+    let fence = self.refresh_fence(expected_refresh_epoch, owner_id, token);
     let Some(claimed) = catalog_store::claim_view_refresh(&self.engine.catalog.kv, fence, budget)
       .await
       .map_err(|err| embed_to_ddl(err, view_id, expected_refresh_epoch))?
@@ -590,7 +636,8 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
         expected: expected_refresh_epoch,
       });
     };
-    self.fence_token = token;
+    self.fence = Some(fence);
+    self.last_renew.set(Instant::now());
     self
       .engine
       .catalog
@@ -607,7 +654,15 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
     published_chunk: bool,
     budget: TimeoutBudget,
   ) -> DdlResult<()> {
-    let fence = self.refresh_fence(expected_refresh_epoch, self.fence_token);
+    let Some(fence) = self.fence else {
+      return Ok(());
+    };
+    if fence.expected_epoch != expected_refresh_epoch {
+      return Err(DdlError::RefreshEpochChanged {
+        view_id,
+        expected: expected_refresh_epoch,
+      });
+    }
     if let Some(updated) =
       catalog_store::abort_view_refresh(&self.engine.catalog.kv, fence, published_chunk, budget)
         .await
@@ -620,6 +675,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
         .borrow_mut()
         .insert_view(self.org_id, self.db_id, updated);
     }
+    self.fence = None;
     Ok(())
   }
 }

@@ -3,8 +3,11 @@
 //! deduplication, existing-row rejection, partitions, atomic multi-action
 //! rollback, and `pg_constraint` / `pg_get_constraintdef`.
 
-use std::error;
+use std::{error, time::Instant};
 
+use anydb_base::TimeoutBudget;
+use anydb_kv::{KvClient, ReadMode, ScanReq};
+use anydb_store::index_scope_range;
 use ddl::new_session;
 use ddl_error::run_err;
 use ddl_query::{cell, run};
@@ -374,6 +377,88 @@ fn add_constraint_multi_action_atomic_rollback_and_partitions() -> TestResult {
     )
     .await?;
     assert_eq!(cell(&p1_cnt_out, 0, 0), "2");
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn add_primary_key_rekeys_crossed_handles_without_row_or_index_loss() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, mut session, org_id, db_id) = new_session().await?;
+    run(&mut session, "CREATE TABLE t (id int4, tag text)").await?;
+    run(&mut session, "CREATE INDEX t_id_idx ON t (id)").await?;
+    run(&mut session, "CREATE INDEX t_tag_idx ON t (tag)").await?;
+    // Without a primary key, both rows receive implicit row handles 1 and 2.
+    // Their primary keys cross those handles: (2, 'same') => handle 2 and
+    // (1, 'same') => handle 1. A single delete-then-insert loop deletes the
+    // first row again while processing the second one, and the non-unique
+    // tag index has identical secondary keys whose handle suffixes also cross.
+    run(&mut session, "INSERT INTO t VALUES (2, 'same')").await?;
+    run(&mut session, "INSERT INTO t VALUES (1, 'same')").await?;
+    run(&mut session, "ALTER TABLE t ADD PRIMARY KEY (id)").await?;
+
+    let rows = run(
+      &mut session,
+      "SELECT string_agg(id::text || ':' || tag, ',' ORDER BY id) FROM t",
+    )
+    .await?;
+    assert_eq!(cell(&rows, 0, 0), "1:same,2:same");
+
+    let hit = run(&mut session, "SELECT tag FROM t WHERE id = 2").await?;
+    assert_eq!(cell(&hit, 0, 0), "same");
+    let hit = run(&mut session, "SELECT tag FROM t WHERE id = 1").await?;
+    assert_eq!(cell(&hit, 0, 0), "same");
+    let miss = run(&mut session, "SELECT tag FROM t WHERE id = 3").await?;
+    assert!(miss.row_li.is_empty());
+
+    let indexed = run(
+      &mut session,
+      "SELECT string_agg(id::text, ',' ORDER BY id) FROM t WHERE tag = 'same'",
+    )
+    .await?;
+    assert_eq!(cell(&indexed, 0, 0), "1,2");
+
+    // Both B-tree indexes must hold exactly one entry per surviving row.
+    let meta = engine
+      .probe()
+      .dir
+      .borrow()
+      .table(org_id, db_id, "t")
+      .ok_or("table t missing")?
+      .meta
+      .clone();
+    for index_name in ["t_id_idx", "t_tag_idx"] {
+      let index = meta
+        .index_li
+        .iter()
+        .find(|index| index.name.as_str() == index_name)
+        .ok_or("index missing")?;
+      let (begin, end) = index_scope_range(
+        meta.phys_table_id,
+        i64::try_from(index.index_id.get())?,
+        meta.scope_id,
+      )
+      .to_kv_bounds();
+      let count = engine
+        .kv_backend()
+        .scan(ScanReq {
+          begin,
+          end,
+          limit: 100,
+          ts: engine.kv_backend().tso().await?,
+          mode: ReadMode::Leader,
+          busy_threshold_ms: 0,
+          not_fill_cache: true,
+          request_source: Default::default(),
+          budget: TimeoutBudget::empty(),
+          now: Instant::now(),
+        })
+        .await?
+        .len();
+      assert_eq!(count, 2, "index {index_name} has {count} entries");
+    }
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

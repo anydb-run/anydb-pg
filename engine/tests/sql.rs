@@ -80,6 +80,8 @@ mod r7d5c_r7d10_regress;
 mod r7e4_partition_prune;
 #[path = "sql/r7e59_in_set.rs"]
 mod r7e59_in_set;
+#[path = "sql/r9p1_pk_range_strinc.rs"]
+mod r9p1_pk_range_strinc;
 #[path = "sql/r7e5_cte_materialized.rs"]
 mod r7e5_cte_materialized;
 #[path = "sql/r7e5a_decimal_literal.rs"]

@@ -2,7 +2,7 @@
 
 use std::time::Instant;
 
-use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget};
+use anydb_base::{DatabaseId, LeaseOwnerId, OrgId, SchemaId, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{
   Catalog, MetaKind, MetaObject, ObjHeader, SchemaDiffKind, SchemaPublishReq, SchemaVerState,
   TableExtList, TableMeta, commit_mutation_li_at, db_key, gc_task_key, is_cas_conflict,
@@ -20,7 +20,9 @@ use super::{
   meta_obj,
   txn::push_open_task,
 };
-use crate::engine::ViewEntry;
+use crate::engine::{
+  MATVIEW_REFRESH_LEASE_TTL_MS, ViewEntry, ViewRefreshLease,
+};
 
 /// Target view and fencing parameters for one CAS refresh state transition.
 #[derive(Clone, Copy)]
@@ -30,6 +32,7 @@ pub(crate) struct ViewRefreshFence {
   pub schema_id: SchemaId,
   pub view_id: u32,
   pub expected_epoch: u64,
+  pub owner_id: LeaseOwnerId,
   pub fence_token: u64,
 }
 
@@ -56,6 +59,69 @@ impl ViewRefreshFence {
       self.view_id,
       encode_view_payload(entry),
     )
+  }
+
+  /// Whether `live` still holds this exact fence token for this owner.
+  fn matches(self, live: &ViewEntry) -> bool {
+    live.refresh_epoch == self.expected_epoch
+      && live.refresh_fence.is_some_and(|lease| {
+        lease.owner_id == self.owner_id && lease.fence_token == self.fence_token
+      })
+  }
+
+  /// Whether `live` still holds this fence and its lease is live at `now_ms`.
+  fn matches_live(self, live: &ViewEntry, now_ms: u64) -> bool {
+    self.matches(live)
+      && live
+        .refresh_fence
+        .is_some_and(|lease| lease.expire_ms > now_ms)
+  }
+
+  /// Renews this fence lease for another full TTL.
+  ///
+  /// The CAS only succeeds while the persisted row still carries this owner,
+  /// token and epoch and the lease has not expired, so a paused or restarted
+  /// owner can never resurrect authority after a takeover.
+  pub(crate) async fn renew<B: KvClient>(
+    self,
+    catalog: &Catalog<B>,
+    budget: TimeoutBudget,
+  ) -> Result<Option<ViewEntry>> {
+    let backend = catalog.backend();
+    let start_ts = backend.tso().await?;
+    let now_ms = tso_physical_ms(start_ts);
+    let view_key = self.object_key();
+    let Some((_, mut live)) = read_live_view(backend, &view_key, start_ts, budget).await?
+    else {
+      return Ok(None);
+    };
+    if !self.matches_live(&live, now_ms) {
+      return Ok(None);
+    }
+    let Some(lease) = live.refresh_fence else {
+      return Ok(None);
+    };
+    live.refresh_fence = Some(ViewRefreshLease {
+      expire_ms: now_ms.saturating_add(MATVIEW_REFRESH_LEASE_TTL_MS),
+      ..lease
+    });
+    let next_obj = self.meta_obj(&live);
+    let mutation_li =
+      vec![MutationEntry::put(&view_key, &next_obj.encode()?).with_assertion(Assertion::Exist)];
+    match commit_mutation_li_at(
+      backend,
+      start_ts,
+      mutation_li,
+      &view_key,
+      budget,
+      "internal_ddl",
+    )
+    .await
+    {
+      Ok(_) => Ok(Some(live)),
+      Err(err) if is_cas_conflict(&err) => Ok(None),
+      Err(err) => Err(err.into()),
+    }
   }
 }
 
@@ -92,14 +158,23 @@ pub(crate) async fn claim_view_refresh<B: KvClient>(
 ) -> Result<Option<ViewEntry>> {
   let backend = catalog.backend();
   let start_ts = backend.tso().await?;
+  let now_ms = tso_physical_ms(start_ts);
   let view_key = fence.object_key();
   let Some((_, mut live)) = read_live_view(backend, &view_key, start_ts, budget).await? else {
     return Ok(None);
   };
-  if live.refresh_epoch != fence.expected_epoch || live.refresh_fence.is_some() {
+  if live.refresh_epoch != fence.expected_epoch
+    || live
+      .refresh_fence
+      .is_some_and(|lease| lease.expire_ms > now_ms)
+  {
     return Ok(None);
   }
-  live.refresh_fence = Some(fence.fence_token);
+  live.refresh_fence = Some(ViewRefreshLease {
+    owner_id: fence.owner_id,
+    expire_ms: now_ms.saturating_add(MATVIEW_REFRESH_LEASE_TTL_MS),
+    fence_token: fence.fence_token,
+  });
   let next_obj = fence.meta_obj(&live);
   let mutation_li =
     vec![MutationEntry::put(&view_key, &next_obj.encode()?).with_assertion(Assertion::Exist)];
@@ -127,11 +202,12 @@ pub(crate) async fn verify_view_refresh_fence<B: KvClient>(
 ) -> Result<bool> {
   let backend = catalog.backend();
   let start_ts = backend.tso().await?;
+  let now_ms = tso_physical_ms(start_ts);
   let view_key = fence.object_key();
   let Some((_, live)) = read_live_view(backend, &view_key, start_ts, budget).await? else {
     return Ok(false);
   };
-  Ok(live.refresh_epoch == fence.expected_epoch && live.refresh_fence == Some(fence.fence_token))
+  Ok(fence.matches_live(&live, now_ms))
 }
 
 /// Atomically verifies the refresh fence, advances `refresh_epoch`, clears the
@@ -144,11 +220,12 @@ pub(crate) async fn finish_view_refresh<B: KvClient>(
 ) -> Result<Option<(ViewEntry, Vec<GcTask>, u64)>> {
   let backend = catalog.backend();
   let start_ts = backend.tso().await?;
+  let now_ms = tso_physical_ms(start_ts);
   let view_key = fence.object_key();
   let Some((_, mut live)) = read_live_view(backend, &view_key, start_ts, budget).await? else {
     return Ok(None);
   };
-  if live.refresh_epoch != fence.expected_epoch || live.refresh_fence != Some(fence.fence_token) {
+  if !fence.matches_live(&live, now_ms) {
     return Ok(None);
   }
   live.refresh_epoch = live.refresh_epoch.saturating_add(1);
@@ -199,7 +276,7 @@ pub(crate) async fn abort_view_refresh<B: KvClient>(
   let Some((_, mut live)) = read_live_view(backend, &view_key, start_ts, budget).await? else {
     return Ok(None);
   };
-  if live.refresh_epoch != fence.expected_epoch || live.refresh_fence != Some(fence.fence_token) {
+  if !fence.matches(&live) {
     return Ok(None);
   }
   live.refresh_fence = None;
@@ -278,6 +355,7 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
   } = req;
   let backend = catalog.backend();
   let start_ts = backend.tso().await?;
+  let now_ms = tso_physical_ms(start_ts);
   let view_key = fence.object_key();
   let db_row_key = db_key(next_meta.org_id.get(), next_meta.db_id.get());
   let table_key = obj_key(
@@ -332,7 +410,7 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
   };
   let view_obj = MetaObject::decode(&view_raw)?;
   let mut live = decode_view_entry(&view_obj)?;
-  if live.refresh_epoch != fence.expected_epoch || live.refresh_fence != Some(fence.fence_token) {
+  if !fence.matches_live(&live, now_ms) {
     return Ok(None);
   }
   live.refresh_epoch = live.refresh_epoch.saturating_add(1);
