@@ -1,9 +1,9 @@
 //! Static collection of implicit table-lock requests from statement ASTs.
 
 use anydb_pg_parser::{
-  AstArena, ConflictAction, CopyDirection, CreateObject, Distinct, DropKind, Expr, ExprAstId,
-  FromKind, GroupingSet, InsertSource, Limit, MergeAction, MergeSource, Node, NodeId, NodeList,
-  SetExpr, Stmt, StmtId, TableLockMode, WithClause,
+  AlterObject, AstArena, ConflictAction, CopyDirection, CreateObject, Distinct, DropKind, Expr,
+  ExprAstId, FromKind, GroupingSet, InsertSource, Limit, MergeAction, MergeSource, Node, NodeId,
+  NodeList, SetExpr, Stmt, StmtId, TableLockMode, TablePartition, WithClause,
 };
 
 use super::exec::{lock_parts, node_list_parts};
@@ -691,7 +691,7 @@ fn collect_stmt(arena: &AstArena<'_>, stmt: &Stmt<'_>, out_li: &mut Vec<Implicit
     }
     Stmt::Create(create) => match &create.object {
       CreateObject::Table(def) => {
-        if let Some(anydb_pg_parser::TablePartition::Of(of)) = &def.partition {
+        if let Some(TablePartition::Of(of)) = &def.partition {
           let parts = node_list_parts(arena, of.parent);
           if !parts.is_empty() {
             out_li.push((parts, TableLockMode::AccessExclusive));
@@ -715,17 +715,17 @@ fn collect_stmt(arena: &AstArena<'_>, stmt: &Stmt<'_>, out_li: &mut Vec<Implicit
       _ => {}
     },
     Stmt::Alter(alter) => match &alter.object {
-      anydb_pg_parser::AlterObject::Table(t)
-      | anydb_pg_parser::AlterObject::Index(t)
-      | anydb_pg_parser::AlterObject::View(t)
-      | anydb_pg_parser::AlterObject::Sequence(t)
-      | anydb_pg_parser::AlterObject::Type(t) => {
+      AlterObject::Table(t)
+      | AlterObject::Index(t)
+      | AlterObject::View(t)
+      | AlterObject::Sequence(t)
+      | AlterObject::Type(t) => {
         let parts = node_list_parts(arena, t.name);
         if !parts.is_empty() {
           out_li.push((parts, TableLockMode::AccessExclusive));
         }
       }
-      anydb_pg_parser::AlterObject::Trigger(trigger) => {
+      AlterObject::Trigger(trigger) => {
         let parts = node_list_parts(arena, trigger.table);
         if !parts.is_empty() {
           out_li.push((parts, TableLockMode::AccessExclusive));

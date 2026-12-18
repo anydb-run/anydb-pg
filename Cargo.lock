@@ -38,6 +38,27 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "57b212daf2e827b1ccdd778b7eb48ba433e58cb0e4f27b43cd6b7a608425a014"
 
 [[package]]
+name = "anydb_admin_core"
+version = "0.1.0"
+dependencies = [
+ "anydb_base",
+ "anydb_catalog",
+ "anydb_kv",
+ "anydb_kv_proto",
+ "anydb_org",
+ "anydb_tuple",
+ "anydb_usage",
+ "hio",
+ "hio_sync",
+ "ihash",
+ "itoa",
+ "jiff 1.1.1",
+ "serde",
+ "sonic-rs",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_autoid"
 version = "0.1.2"
 dependencies = [
@@ -431,6 +452,7 @@ dependencies = [
 name = "anydb_pg_engine"
 version = "0.1.1"
 dependencies = [
+ "anydb_admin_core",
  "anydb_autoid",
  "anydb_base",
  "anydb_catalog",
@@ -477,6 +499,8 @@ dependencies = [
  "ihash",
  "itoa",
  "log",
+ "serde",
+ "sonic-rs",
  "zmij",
 ]
 

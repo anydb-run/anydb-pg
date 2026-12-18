@@ -1,5 +1,6 @@
 //! View and materialized view DDL.
 
+use anydb_base::UserId;
 use anydb_ddl::{
   MATVIEW_COMMIT_BATCH, MatView, UniqueIndex, refresh_concurrently, refresh_full,
   validate_concurrent,
@@ -675,7 +676,7 @@ async fn populate_staging_rows<B: KvClient>(
 
   for chunk in row_li.chunks(MATVIEW_COMMIT_BATCH) {
     let mut txn = engine
-      .begin_aux_txn_with_owner(budget, auth.user_id.map(anydb_base::UserId::get))
+      .begin_aux_txn_with_owner(budget, auth.user_id.map(UserId::get))
       .await
       .map_err(store_diag)?;
     let mut staged_li = Vec::with_capacity(chunk.len());
@@ -760,7 +761,7 @@ async fn populate_staging_rows<B: KvClient>(
       > 0
     {}
   }
-  let staging_owner = auth.user_id.map(anydb_base::UserId::get);
+  let staging_owner = auth.user_id.map(UserId::get);
   for (index, _) in &staging_hnsw_li {
     let changed = index.backend().drain_recorded();
     if changed.is_empty() {

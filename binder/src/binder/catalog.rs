@@ -2,8 +2,8 @@
 
 use anydb_base::{DatabaseId, SchemaId};
 use anydb_pg_sysview::{
-  INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, PG_CATALOG, PG_CATALOG_SCHEMA_ID, is_system_schema,
-  virtual_relation,
+  ANYDB_SCHEMA, ANYDB_SCHEMA_ID, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, PG_CATALOG,
+  PG_CATALOG_SCHEMA_ID, is_system_schema, system_schema_of, virtual_relation,
 };
 use anydb_plan::{Error, Result, catalog::CatalogView};
 
@@ -77,12 +77,9 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       }
     };
     if is_system_schema(schema_name) {
-      if virtual_relation(schema_name, name).is_some() {
-        let schema_id = if schema_name.eq_ignore_ascii_case(PG_CATALOG) {
-          PG_CATALOG_SCHEMA_ID
-        } else {
-          INFORMATION_SCHEMA_ID
-        };
+      if virtual_relation(schema_name, name).is_some()
+        && let Some(schema_id) = system_schema_of(schema_name)
+      {
         return Ok(RelationRef {
           db_id,
           schema_id,
@@ -105,6 +102,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
   pub(crate) fn relation_of(&self, relation: &RelationRef) -> Result<ResolvedRelation<'c>> {
     if relation.schema_id == PG_CATALOG_SCHEMA_ID
       || relation.schema_id == INFORMATION_SCHEMA_ID
+      || relation.schema_id == ANYDB_SCHEMA_ID
       || is_system_schema(
         self
           .catalog
@@ -115,8 +113,10 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     {
       let schema_name = if relation.schema_id == PG_CATALOG_SCHEMA_ID {
         PG_CATALOG
-      } else {
+      } else if relation.schema_id == INFORMATION_SCHEMA_ID {
         INFORMATION_SCHEMA
+      } else {
+        ANYDB_SCHEMA
       };
       let table =
         virtual_relation(schema_name, &relation.name).ok_or_else(|| Error::UndefinedTable {

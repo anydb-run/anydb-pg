@@ -1,5 +1,7 @@
 //! Partition attach validation, rekey and index backfill helpers.
 
+use anydb_base::UserId;
+
 use super::*;
 use crate::engine::{SidecarKind, SidecarReconcileReq};
 
@@ -476,7 +478,7 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
             registrable: false,
             col_id,
             now_ms: gin_now_ms,
-            owner: auth.user_id.map(anydb_base::UserId::get),
+            owner: auth.user_id.map(UserId::get),
           },
           alloc,
         )
@@ -549,7 +551,7 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
         .reconcile_sidecar_usage(SidecarReconcileReq {
           kind,
           prefix: &prefix,
-          owner: auth.user_id.map(anydb_base::UserId::get),
+          owner: auth.user_id.map(UserId::get),
           org_id: auth.org_id,
           db_id: auth.db_id,
           commit_ts: report.commit_ts,

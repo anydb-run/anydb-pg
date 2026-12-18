@@ -11,6 +11,7 @@ use super::{prelude::*, *};
 use crate::{
   engine::{EngineCtx, ObjAclKind},
   pl_host::{SpiCache, SqlUdfEval, SqlUdfReq, UdfHook, build_udf_def},
+  sql::admin::AdminRowMap,
   tier2::{execute_grantee_li, pl_ret_oid_cached},
 };
 
@@ -202,6 +203,9 @@ impl SchemaOidMap {
     if name.eq_ignore_ascii_case("information_schema") {
       return INFORMATION_SCHEMA_OID;
     }
+    if name.eq_ignore_ascii_case("anydb") {
+      return ANYDB_SCHEMA_OID;
+    }
     self
       .oid_by_name
       .get(&name.to_ascii_lowercase())
@@ -214,12 +218,15 @@ impl SchemaOidMap {
 const PG_CATALOG_OID: u32 = 11;
 /// `information_schema` schema OID.
 const INFORMATION_SCHEMA_OID: u32 = 13_207;
+/// `anydb` schema OID.
+const ANYDB_SCHEMA_OID: u32 = 13_208;
 /// Fallback OID reported for an unresolved schema name.
 const PUBLIC_FALLBACK_OID: u32 = 2_200;
 /// Fixed `(name, oid)` pairs of the system schemas.
-const SYSTEM_SCHEMA_OID_LI: [(&str, u32); 2] = [
+const SYSTEM_SCHEMA_OID_LI: [(&str, u32); 3] = [
   ("pg_catalog", PG_CATALOG_OID),
   ("information_schema", INFORMATION_SCHEMA_OID),
+  ("anydb", ANYDB_SCHEMA_OID),
 ];
 
 pub(super) fn build_snapshot_source<B: KvClient>(
@@ -713,6 +720,7 @@ pub(crate) fn build_sys_host_for_part<B: KvClient>(req: PartSysHostReq<'_, B>) -
 pub(super) fn build_sys_host_with_pl<B: KvClient>(
   ctx: &BridgeCtx<'_, B>,
   spi_cache: Option<Rc<RefCell<SpiCache<B>>>>,
+  admin_rows: Option<Rc<AdminRowMap>>,
 ) -> Option<Rc<PgQueryHost<B>>> {
   let catalog = ctx.catalog.clone()?;
   let source = build_snapshot_source(ctx.engine, ctx.auth, catalog.as_ref());
@@ -736,7 +744,10 @@ pub(super) fn build_sys_host_with_pl<B: KvClient>(
     UdfHook::Strong(&udf_eval),
     ctx.guc,
   );
-  let sys_ctx = ctx.sys_context(now_sec());
+  let mut sys_ctx = ctx.sys_context(now_sec());
+  if let Some(admin_rows) = admin_rows {
+    sys_ctx = sys_ctx.with_admin_row_map(admin_rows);
+  }
   let advisory_call = ctx.advisory_call();
   let sequence_refill = ctx.sequence_refill();
   let provider = PgQueryProvider::<B>::new(
@@ -758,8 +769,9 @@ pub(super) fn build_sys_host_if_needed_with_pl<B: KvClient>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanRef<'_>,
   spi_cache: Option<Rc<RefCell<SpiCache<B>>>>,
+  admin_rows: Option<Rc<AdminRowMap>>,
 ) -> Option<Rc<PgQueryHost<B>>> {
   plan_needs_sys_host(plan)
-    .then(|| build_sys_host_with_pl(ctx, spi_cache))
+    .then(|| build_sys_host_with_pl(ctx, spi_cache, admin_rows))
     .flatten()
 }

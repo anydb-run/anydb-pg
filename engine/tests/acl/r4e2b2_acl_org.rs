@@ -2,7 +2,9 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{AuthCredential, EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{
+  AuthCredential, DatabaseId, EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling,
+};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
@@ -726,7 +728,7 @@ fn r7t2_login_rejects_database_without_strict_acl_marker() -> TestResult {
       .await?
       .ok_or("missing raw_u")?;
     let mut raw_db = db.clone();
-    raw_db.db_id = anydb_base::DatabaseId::new(987_654);
+    raw_db.db_id = DatabaseId::new(987_654);
     raw_db.name = "raw_db".into();
     raw_db.owner_role_id = raw_role.role_id;
     engine

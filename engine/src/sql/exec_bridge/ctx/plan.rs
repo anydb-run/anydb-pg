@@ -1,6 +1,7 @@
 //! Query plan compilation and execution.
 
 use super::{dag::build_scan_dag_map, *};
+use crate::sql::admin::preload_admin_rows;
 
 /// Compiles and pulls one query plan through `TiKvPushdownSplitter` + `anydb_exec`.
 pub(crate) async fn execute_query_plan<B: KvClient>(
@@ -85,7 +86,8 @@ pub(crate) async fn prepare_exec_host<B: KvClient>(
   } else {
     None
   };
-  let sys_host = build_sys_host_if_needed_with_pl(ctx, plan, spi_cache.clone());
+  let admin_rows = pinned(|| preload_admin_rows(ctx, plan)).await?;
+  let sys_host = build_sys_host_if_needed_with_pl(ctx, plan, spi_cache.clone(), admin_rows);
   Ok((sys_host, spi_cache))
 }
 /// Compiles and pulls a shared query plan without cloning [`PlanIr`].
@@ -110,6 +112,7 @@ async fn execute_query_plan_rc_outer<B: KvClient>(
     // Privileges are enforced before any data-modifying CTE can touch storage,
     // so no execution path can write a row and only then report a denial.
     check_billing_privilege(&plan_rc, ctx.auth)?;
+    check_admin_privilege(&plan_rc, ctx.auth)?;
     check_plan_table_priv_with_transition_in(
       ctx.engine,
       ctx.auth,

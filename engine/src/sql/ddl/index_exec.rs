@@ -4,6 +4,7 @@
 //! cursor and family-specific paging. This module only binds the embed
 //! context, the GIN host and the parent/child descriptor fan-out.
 
+use anydb_base::UserId;
 use anydb_ddl::DdlExecutor;
 use anydb_kv::KvClient;
 
@@ -105,7 +106,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
           registrable: gin_registrable,
           col_id: gin_col_id,
           now_ms: gin_now_ms,
-          owner: auth.user_id.map(anydb_base::UserId::get),
+          owner: auth.user_id.map(UserId::get),
         },
         is_gin,
       })
@@ -137,7 +138,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
           .reconcile_sidecar_usage(SidecarReconcileReq {
             kind: SidecarKind::Hnsw,
             prefix: &prefix,
-            owner: auth.user_id.map(anydb_base::UserId::get),
+            owner: auth.user_id.map(UserId::get),
             org_id: auth.org_id,
             db_id: auth.db_id,
             commit_ts: report.commit_ts,
@@ -167,7 +168,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
         .reconcile_sidecar_usage(SidecarReconcileReq {
           kind: SidecarKind::Gin,
           prefix: &prefix,
-          owner: auth.user_id.map(anydb_base::UserId::get),
+          owner: auth.user_id.map(UserId::get),
           org_id: auth.org_id,
           db_id: auth.db_id,
           commit_ts,
@@ -293,7 +294,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
         .copied()
         .unwrap_or(ColId::new(1)),
       now_ms: gin_now_ms,
-      owner: auth.user_id.map(anydb_base::UserId::get),
+      owner: auth.user_id.map(UserId::get),
     },
     is_gin,
   })
@@ -322,7 +323,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
       .reconcile_sidecar_usage(SidecarReconcileReq {
         kind: SidecarKind::Hnsw,
         prefix: &prefix,
-        owner: auth.user_id.map(anydb_base::UserId::get),
+        owner: auth.user_id.map(UserId::get),
         org_id: auth.org_id,
         db_id: auth.db_id,
         commit_ts: report.commit_ts,
@@ -342,7 +343,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
       .reconcile_sidecar_usage(SidecarReconcileReq {
         kind: SidecarKind::Gin,
         prefix: &prefix,
-        owner: auth.user_id.map(anydb_base::UserId::get),
+        owner: auth.user_id.map(UserId::get),
         org_id: auth.org_id,
         db_id: auth.db_id,
         commit_ts: report.commit_ts,

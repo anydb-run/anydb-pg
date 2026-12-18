@@ -121,6 +121,14 @@ pub(super) fn resolve_state<S: MetaSource>(
       row_li: billing_row_li(kind, source, ctx, scope_li),
       next: 0,
     },
+    RelSource::Admin(_) => State::Buffer {
+      row_li: ctx
+        .admin_row_map
+        .get(&spec.oid)
+        .cloned()
+        .unwrap_or_default(),
+      next: 0,
+    },
   }
 }
 
@@ -244,6 +252,7 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
       if let Some(row) = system_schema_row(match oid {
         11 => 0,
         13_207 => 1,
+        13_208 => 2,
         _ => usize::MAX,
       }) {
         return State::Buffer {

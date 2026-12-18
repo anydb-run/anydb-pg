@@ -1,11 +1,18 @@
 //! Org, role, database and usage administration.
 
+use anydb_admin_core::TiKvAdminPlane;
 use anydb_org::seed_org_id;
 
 use super::*;
 use crate::{repl::EmbedReplSlotView, sql::pinned, tier2::view_trigger_rel_id};
 
 impl<B: KvClient> EngineCtx<B> {
+  /// Opens the static `<prefix>_sys` control plane shared across engines.
+  #[must_use]
+  pub fn admin_plane(&self) -> TiKvAdminPlane<B> {
+    TiKvAdminPlane::new(self.store.sys_backend.clone())
+      .with_engine(EngineKind::Pg, self.backend.clone())
+  }
   /// Records a compacted billing usage slice into the per-core committed map.
   pub fn record_usage_compaction(&self, mut slice: UsageSlice) {
     if slice.is_zero() {

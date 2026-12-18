@@ -16,9 +16,10 @@ use anydb_sql_dialect::SysViewProviderSpi;
 use hio::sync::Notify;
 
 use crate::{
-  Error, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, Lookup, PG_CATALOG, PG_CATALOG_SCHEMA_ID,
-  SnapshotSource, SysContext, SysFuncEval, VirtualSysTableScan, is_billing_view, is_org_scope_view,
-  is_readonly_system_id, is_system_schema, relation_by_oid, relation_in, system_schema_of,
+  ANYDB_SCHEMA, ANYDB_SCHEMA_ID, Error, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, Lookup,
+  PG_CATALOG, PG_CATALOG_SCHEMA_ID, SnapshotSource, SysContext, SysFuncEval, VirtualSysTableScan,
+  is_admin_view, is_billing_view, is_org_scope_view, is_readonly_system_id, is_system_schema,
+  relation_by_oid, relation_in, system_schema_of,
 };
 
 /// System-view provider carrying one session's catalog snapshot.
@@ -101,6 +102,8 @@ impl SysViewProviderSpi for PgSysViewProvider {
       Some(PG_CATALOG)
     } else if schema.eq_ignore_ascii_case(INFORMATION_SCHEMA) {
       Some(INFORMATION_SCHEMA)
+    } else if schema.eq_ignore_ascii_case(ANYDB_SCHEMA) {
+      Some(ANYDB_SCHEMA)
     } else {
       None
     }
@@ -111,6 +114,8 @@ impl SysViewProviderSpi for PgSysViewProvider {
       Some(PG_CATALOG)
     } else if schema_id == INFORMATION_SCHEMA_ID {
       Some(INFORMATION_SCHEMA)
+    } else if schema_id == ANYDB_SCHEMA_ID {
+      Some(ANYDB_SCHEMA)
     } else {
       None
     }
@@ -129,7 +134,7 @@ impl SysViewProviderSpi for PgSysViewProvider {
   }
 
   fn is_readonly_system_id(id: u32) -> bool {
-    is_readonly_system_id(id) || is_billing_view(id)
+    is_readonly_system_id(id) || is_billing_view(id) || is_admin_view(id)
   }
 
   fn is_typeof_fn(name: &str) -> bool {

@@ -2,6 +2,7 @@
 
 use std::{rc::Rc, time::Instant};
 
+use anydb_base::UserId;
 use anydb_index::{Error as HnswError, KvHnswIndex, NodeWrite};
 use anydb_kv::KvClient;
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
@@ -50,7 +51,7 @@ impl<B: KvClient> EmbedDmlHost<'_, B> {
       .map(|(key, entry)| (*key, entry.col_id))
       .collect();
     let buffer = Rc::clone(&self.bridge.hnsw_pending);
-    let owner = self.bridge.auth.user_id.map(anydb_base::UserId::get);
+    let owner = self.bridge.auth.user_id.map(UserId::get);
     for (key, col_id) in entry_li {
       // A primary-key change writes a new node; the old node must be removed
       // or a later delete would only tombstone the new one.

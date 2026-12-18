@@ -24,6 +24,7 @@ pub(crate) async fn execute_explain<B: KvClient>(
       .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
 
     check_billing_privilege(plan, ctx.auth)?;
+    check_admin_privilege(plan, ctx.auth)?;
     let mut inner_plan = plan.clone().with_root(inner_root);
     if !matches!(
       inner_plan.node(inner_root),

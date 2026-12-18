@@ -39,12 +39,15 @@ pub use oid::{DerivedOidMap, OID_START, snapshot_oid_map};
 pub use plan_view::{PgSysCatalog, virtual_relation};
 pub use provider::PgSysViewProvider;
 pub use relation::{
+  ANYDB_ACCOUNT_FROZEN_OID, ANYDB_BILL_OID, ANYDB_CPU_GROUP_OID, ANYDB_DB_GRANT_OID, ANYDB_DB_OID,
+  ANYDB_ORG_CPU_GROUP_OID, ANYDB_ORG_OID, ANYDB_ORG_USER_OID, ANYDB_PAYMENT_OID, ANYDB_SCHEMA,
+  ANYDB_SCHEMA_ID, ANYDB_SCHEMA_OID, ANYDB_USAGE_OID, ANYDB_USER_CPU_GROUP_OID, AdminKind,
   BILLING_CURRENT_OID, BILLING_DATABASE_USAGE_OID, BILLING_ORG_USAGE_OID, BILLING_USAGE_DAILY_OID,
   BILLING_USAGE_HOURLY_OID, BillingKind, CatalogKind, ColumnSpec, DictKind, FIRST_NORMAL_OBJECT_ID,
   INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, InfoKind, PG_CATALOG, PG_CATALOG_SCHEMA_ID,
-  RELATION_LI, RelKind, RelSource, RelationSpec, is_billing_view, is_org_scope_view,
-  is_readonly_system_id, is_system_schema, relation, relation_by_oid, relation_in, relation_li_in,
-  system_schema_of,
+  RELATION_LI, RelKind, RelSource, RelationSpec, admin_kind_of, is_admin_view, is_billing_view,
+  is_org_scope_view, is_readonly_system_id, is_system_schema, relation, relation_by_oid,
+  relation_in, relation_li_in, system_schema_of,
 };
 pub use scan::{
   GucWrite, Lookup, SequenceRefill, SysContext, SysPredicate, VirtualSysTableScan, billing_scan,

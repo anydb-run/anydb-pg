@@ -161,7 +161,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
           // database catalog stores no row for them. Emit them once per scan,
           // ahead of the first scope, so a multi-database clamp never repeats
           // them.
-          let sys_offset = if scope == 0 { 2 } else { 0 };
+          let sys_offset = if scope == 0 { 3 } else { 0 };
           if scope == 0
             && let Some(row) = system_schema_row(index)
           {
@@ -265,7 +265,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
             .source
             .role_by_oid(pos.org, 10)
             .map_or_else(String::new, |role| role.name.as_str().to_owned());
-          let sys_offset = if scope == 0 { 2 } else { 0 };
+          let sys_offset = if scope == 0 { 3 } else { 0 };
           if scope == 0
             && let Some(name) = system_schema_name(index)
           {
@@ -642,7 +642,12 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
 /// (OID 13207); every other index falls through to the stored schemas.
 pub(super) fn system_schema_row(index: usize) -> Option<Row> {
   let name = system_schema_name(index)?;
-  let oid = if index == 0 { 11 } else { 13_207 };
+  let oid = match index {
+    0 => 11,
+    1 => 13_207,
+    2 => 13_208,
+    _ => return None,
+  };
   Some(vec![
     datum::oid(oid),
     datum::text(name),
@@ -656,6 +661,7 @@ fn system_schema_name(index: usize) -> Option<&'static str> {
   match index {
     0 => Some(PG_CATALOG),
     1 => Some(INFORMATION_SCHEMA),
+    2 => Some(ANYDB_SCHEMA),
     _ => None,
   }
 }

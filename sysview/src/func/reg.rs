@@ -195,10 +195,13 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   /// Resolves one explicit schema segment, keeping quoted case exact.
   pub(super) fn schema_id_matching(&self, name: &IdentPart) -> Option<SchemaId> {
     if name.matches(PG_CATALOG) {
-      return Some(SchemaId::new(0));
+      return Some(PG_CATALOG_SCHEMA_ID);
     }
     if name.matches(INFORMATION_SCHEMA) {
-      return Some(SchemaId::new(u64::MAX));
+      return Some(INFORMATION_SCHEMA_ID);
+    }
+    if name.matches(ANYDB_SCHEMA) {
+      return Some(ANYDB_SCHEMA_ID);
     }
     let mut index = 0;
     while let Some(schema) = self.source.schema_at(self.org(), self.db(), index) {
@@ -212,11 +215,14 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
 
   /// Resolves a schema OID back to its synthetic identifier.
   pub(super) fn schema_by_pg_oid(&self, oid: u32) -> Option<SchemaId> {
-    if oid == schema_pg_oid(SchemaId::new(0)) {
-      return Some(SchemaId::new(0));
+    if oid == schema_pg_oid(PG_CATALOG_SCHEMA_ID) {
+      return Some(PG_CATALOG_SCHEMA_ID);
     }
-    if oid == schema_pg_oid(SchemaId::new(u64::MAX)) {
-      return Some(SchemaId::new(u64::MAX));
+    if oid == schema_pg_oid(INFORMATION_SCHEMA_ID) {
+      return Some(INFORMATION_SCHEMA_ID);
+    }
+    if oid == ANYDB_SCHEMA_OID {
+      return Some(ANYDB_SCHEMA_ID);
     }
     let mut index = 0;
     while let Some(schema) = self.source.schema_at(self.org(), self.db(), index) {

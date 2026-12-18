@@ -10,6 +10,8 @@ use anydb_base::{SchemaId, SqlType};
 pub const PG_CATALOG: &str = "pg_catalog";
 /// SQL standard information schema.
 pub const INFORMATION_SCHEMA: &str = "information_schema";
+/// Dedicated AnyDB control-plane schema.
+pub const ANYDB_SCHEMA: &str = "anydb";
 
 /// Relation kind shown in ``pg_class.relkind``.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -254,6 +256,33 @@ pub enum BillingKind {
   Current,
 }
 
+/// Shared control-plane relation under the `anydb` schema.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AdminKind {
+  /// `anydb.org` (9301).
+  Org,
+  /// `anydb.db` (9302).
+  Db,
+  /// `anydb.org_user` (9303).
+  OrgUser,
+  /// `anydb.db_grant` (9304).
+  DbGrant,
+  /// `anydb.cpu_group` (9305).
+  CpuGroup,
+  /// `anydb.org_cpu_group` (9306).
+  OrgCpuGroup,
+  /// `anydb.user_cpu_group` (9307).
+  UserCpuGroup,
+  /// `anydb.account_frozen` (9308).
+  AccountFrozen,
+  /// `anydb.usage` (9309).
+  Usage,
+  /// `anydb.bill` (9310).
+  Bill,
+  /// `anydb.payment` (9311).
+  Payment,
+}
+
 /// Where the scanner gets rows from.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum RelSource {
@@ -265,6 +294,8 @@ pub enum RelSource {
   Information(InfoKind),
   /// Metering counters.
   Billing(BillingKind),
+  /// Control-plane tables backed by `TiKvAdminPlane`.
+  Admin(AdminKind),
 }
 
 /// One column of a virtual relation.
@@ -341,8 +372,9 @@ mod data_0;
 mod data_1;
 mod data_2;
 mod data_3;
+mod data_4;
 
-use self::{data_0::*, data_1::*, data_2::*, data_3::*};
+use self::{data_0::*, data_1::*, data_2::*, data_3::*, data_4::*};
 
 /// Every virtual relation exposed to clients.
 pub static RELATION_LI: &[RelationSpec] = &concat_relation(
@@ -350,10 +382,14 @@ pub static RELATION_LI: &[RelationSpec] = &concat_relation(
   RELATION_CHUNK_1,
   RELATION_CHUNK_2,
   RELATION_CHUNK_3,
+  RELATION_CHUNK_4,
 );
 
-const RELATION_LEN: usize =
-  RELATION_CHUNK_0.len() + RELATION_CHUNK_1.len() + RELATION_CHUNK_2.len() + RELATION_CHUNK_3.len();
+const RELATION_LEN: usize = RELATION_CHUNK_0.len()
+  + RELATION_CHUNK_1.len()
+  + RELATION_CHUNK_2.len()
+  + RELATION_CHUNK_3.len()
+  + RELATION_CHUNK_4.len();
 
 const fn copy_relation_into(out: &mut [RelationSpec], at: usize, chunk: &[RelationSpec]) -> usize {
   let mut index = 0;
@@ -369,19 +405,21 @@ const fn concat_relation(
   chunk_1: &[RelationSpec],
   chunk_2: &[RelationSpec],
   chunk_3: &[RelationSpec],
+  chunk_4: &[RelationSpec],
 ) -> [RelationSpec; RELATION_LEN] {
   let mut out = [chunk_0[0]; RELATION_LEN];
   let at = copy_relation_into(&mut out, 0, chunk_0);
   let at = copy_relation_into(&mut out, at, chunk_1);
   let at = copy_relation_into(&mut out, at, chunk_2);
-  let _ = copy_relation_into(&mut out, at, chunk_3);
+  let at = copy_relation_into(&mut out, at, chunk_3);
+  let _ = copy_relation_into(&mut out, at, chunk_4);
   out
 }
-/// Looks up a relation by unqualified name, preferring `pg_catalog`.
+/// Looks up a relation by unqualified name, preferring `pg_catalog` and skipping `anydb`.
 pub fn relation(name: &str) -> Option<&'static RelationSpec> {
-  RELATION_LI
-    .iter()
-    .find(|rel| rel.name.eq_ignore_ascii_case(name))
+  RELATION_LI.iter().find(|rel| {
+    !rel.schema.eq_ignore_ascii_case(ANYDB_SCHEMA) && rel.name.eq_ignore_ascii_case(name)
+  })
 }
 
 /// Looks up a relation inside one virtual schema.
@@ -395,12 +433,18 @@ pub fn relation_in(schema: &str, name: &str) -> Option<&'static RelationSpec> {
 pub const PG_CATALOG_SCHEMA_ID: SchemaId = SchemaId::new(0);
 /// Synthetic schema id of `information_schema`.
 pub const INFORMATION_SCHEMA_ID: SchemaId = SchemaId::new(u64::MAX);
+/// Synthetic schema id of `anydb`.
+pub const ANYDB_SCHEMA_ID: SchemaId = SchemaId::new(u64::MAX - 1);
+/// Fixed `pg_namespace.oid` of `anydb`.
+pub const ANYDB_SCHEMA_OID: u32 = 13_208;
 /// First OID PostgreSQL reserves for user objects.
 pub const FIRST_NORMAL_OBJECT_ID: u32 = 16_384;
 
 /// Whether `schema` is a synthesized system schema.
 pub fn is_system_schema(schema: &str) -> bool {
-  schema.eq_ignore_ascii_case(PG_CATALOG) || schema.eq_ignore_ascii_case(INFORMATION_SCHEMA)
+  schema.eq_ignore_ascii_case(PG_CATALOG)
+    || schema.eq_ignore_ascii_case(INFORMATION_SCHEMA)
+    || schema.eq_ignore_ascii_case(ANYDB_SCHEMA)
 }
 
 /// Synthetic identifier of `schema` when it is a system schema.
@@ -409,6 +453,8 @@ pub const fn system_schema_of(schema: &str) -> Option<SchemaId> {
     Some(PG_CATALOG_SCHEMA_ID)
   } else if eq_ignore_ascii_case_const(schema, INFORMATION_SCHEMA) {
     Some(INFORMATION_SCHEMA_ID)
+  } else if eq_ignore_ascii_case_const(schema, ANYDB_SCHEMA) {
+    Some(ANYDB_SCHEMA_ID)
   } else {
     None
   }
@@ -463,6 +509,52 @@ pub fn is_billing_view(oid: u32) -> bool {
 /// Whether `oid` names an org-wide metering view.
 pub fn is_org_scope_view(oid: u32) -> bool {
   oid == BILLING_ORG_USAGE_OID
+}
+
+/// Fixed OID of `anydb.org`.
+pub const ANYDB_ORG_OID: u32 = 9_301;
+/// Fixed OID of `anydb.db`.
+pub const ANYDB_DB_OID: u32 = 9_302;
+/// Fixed OID of `anydb.org_user`.
+pub const ANYDB_ORG_USER_OID: u32 = 9_303;
+/// Fixed OID of `anydb.db_grant`.
+pub const ANYDB_DB_GRANT_OID: u32 = 9_304;
+/// Fixed OID of `anydb.cpu_group`.
+pub const ANYDB_CPU_GROUP_OID: u32 = 9_305;
+/// Fixed OID of `anydb.org_cpu_group`.
+pub const ANYDB_ORG_CPU_GROUP_OID: u32 = 9_306;
+/// Fixed OID of `anydb.user_cpu_group`.
+pub const ANYDB_USER_CPU_GROUP_OID: u32 = 9_307;
+/// Fixed OID of `anydb.account_frozen`.
+pub const ANYDB_ACCOUNT_FROZEN_OID: u32 = 9_308;
+/// Fixed OID of `anydb.usage`.
+pub const ANYDB_USAGE_OID: u32 = 9_309;
+/// Fixed OID of `anydb.bill`.
+pub const ANYDB_BILL_OID: u32 = 9_310;
+/// Fixed OID of `anydb.payment`.
+pub const ANYDB_PAYMENT_OID: u32 = 9_311;
+
+/// Whether `oid` names a relation in the `anydb` control-plane schema.
+pub const fn is_admin_view(oid: u32) -> bool {
+  matches!(oid, ANYDB_ORG_OID..=ANYDB_PAYMENT_OID)
+}
+
+/// Maps an `anydb.*` relation OID to its [`AdminKind`].
+pub const fn admin_kind_of(oid: u32) -> Option<AdminKind> {
+  match oid {
+    ANYDB_ORG_OID => Some(AdminKind::Org),
+    ANYDB_DB_OID => Some(AdminKind::Db),
+    ANYDB_ORG_USER_OID => Some(AdminKind::OrgUser),
+    ANYDB_DB_GRANT_OID => Some(AdminKind::DbGrant),
+    ANYDB_CPU_GROUP_OID => Some(AdminKind::CpuGroup),
+    ANYDB_ORG_CPU_GROUP_OID => Some(AdminKind::OrgCpuGroup),
+    ANYDB_USER_CPU_GROUP_OID => Some(AdminKind::UserCpuGroup),
+    ANYDB_ACCOUNT_FROZEN_OID => Some(AdminKind::AccountFrozen),
+    ANYDB_USAGE_OID => Some(AdminKind::Usage),
+    ANYDB_BILL_OID => Some(AdminKind::Bill),
+    ANYDB_PAYMENT_OID => Some(AdminKind::Payment),
+    _ => None,
+  }
 }
 
 /// All relations visible in one virtual schema.

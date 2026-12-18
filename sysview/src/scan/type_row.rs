@@ -426,6 +426,7 @@ pub(super) fn lookup_non_table_class_by_name<S: MetaSource>(
   let system_schema = match schema_id.get() {
     0 => Some(PG_CATALOG),
     u64::MAX => Some(INFORMATION_SCHEMA),
+    val if val == ANYDB_SCHEMA_ID.get() => Some(ANYDB_SCHEMA),
     _ => None,
   }?;
   relation_in(system_schema, name).map(system_class_row)
@@ -477,8 +478,10 @@ fn system_class_row(spec: &RelationSpec) -> Row {
     name: spec.name,
     schema_id: if spec.schema == PG_CATALOG {
       SchemaId::new(0)
-    } else {
+    } else if spec.schema == INFORMATION_SCHEMA {
       SchemaId::new(u64::MAX)
+    } else {
+      ANYDB_SCHEMA_ID
     },
     rel_type: 0,
     relowner: 10,

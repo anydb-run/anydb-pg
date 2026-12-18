@@ -64,6 +64,7 @@ pub(crate) async fn prepare_query_stream_rc<B: KvClient>(
   // The stream pre-runs data-modifying CTEs before compiling, so the guards
   // must run first or a denied statement could already have written rows.
   check_billing_privilege(&plan_rc, ctx.auth)?;
+  check_admin_privilege(&plan_rc, ctx.auth)?;
   check_plan_table_priv_with_transition_in(
     ctx.engine,
     ctx.auth,

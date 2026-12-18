@@ -72,8 +72,12 @@ pub(crate) async fn execute_analyze<B: KvClient>(
 
 use anydb_plan::ConflictAction;
 
-use crate::engine::{
-  ObjAclKind, PRIV_DELETE, PRIV_INSERT, PRIV_SCHEMA_USAGE, PRIV_SELECT, PRIV_UPDATE, temp_schema_id,
+use crate::{
+  engine::{
+    ObjAclKind, PRIV_DELETE, PRIV_INSERT, PRIV_SCHEMA_USAGE, PRIV_SELECT, PRIV_UPDATE,
+    temp_schema_id,
+  },
+  sql::admin::{admin_err_diag, admin_identity_of, has_admin_view},
 };
 
 /// Enforces AST/plan-based executor privilege guard for billing views.
@@ -92,6 +96,16 @@ pub(super) fn check_billing_privilege(plan: &PlanIr, auth: &SessionIdentity) -> 
     }
   }
   Ok(())
+}
+
+/// Rejects ordinary database-scoped sessions reading `anydb.*` control-plane relations.
+pub(super) fn check_admin_privilege(plan: &PlanIr, auth: &SessionIdentity) -> PgResult<()> {
+  if !has_admin_view(&PlanIr::as_ref(plan)) {
+    return Ok(());
+  }
+  admin_identity_of(auth)
+    .require_viewer()
+    .map_err(admin_err_diag)
 }
 
 /// Checks table-level privileges for every relation touched by `plan` inside ACL-strict DBs.

@@ -93,11 +93,14 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
 
   /// Renders a namespace OID as its schema name.
   fn render_namespace_name(&self, oid: u32) -> String {
-    if oid == schema_pg_oid(SchemaId::new(0)) {
+    if oid == schema_pg_oid(PG_CATALOG_SCHEMA_ID) {
       return String::from(PG_CATALOG);
     }
-    if oid == schema_pg_oid(SchemaId::new(u64::MAX)) {
+    if oid == schema_pg_oid(INFORMATION_SCHEMA_ID) {
       return String::from(INFORMATION_SCHEMA);
+    }
+    if oid == ANYDB_SCHEMA_OID {
+      return String::from(ANYDB_SCHEMA);
     }
     let mut index = 0;
     while let Some(schema) = self.source.schema_at(self.org(), self.db(), index) {

@@ -1,5 +1,6 @@
 //! Index creation, including GIN and HNSW backfill.
 
+use anydb_base::UserId;
 use anydb_kv::KvClient;
 use anydb_tuple::NON_UNIQUE_INDEX_VALUE;
 
@@ -488,7 +489,7 @@ pub(super) async fn exec_create_index<B: KvClient>(
     let mut ephemeral_txn = if txn.is_none() {
       let cfg = SqlTxnCfg::new()
         .with_budget(budget)
-        .with_owner(auth.user_id.map(anydb_base::UserId::get));
+        .with_owner(auth.user_id.map(UserId::get));
       let opened = SqlTxn::begin(engine.backend.clone(), cfg)
         .await
         .map_err(store_diag)?;

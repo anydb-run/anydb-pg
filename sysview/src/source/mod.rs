@@ -38,6 +38,7 @@ pub const fn schema_pg_oid(schema_id: SchemaId) -> u32 {
   match schema_id.get() {
     0 => 11,
     1 => 2_200,
+    val if val == u64::MAX - 1 => 13_208,
     u64::MAX => 13_207,
     other => {
       let offset = other.saturating_sub(2);

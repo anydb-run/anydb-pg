@@ -1,5 +1,7 @@
 //! Row rekeying for primary-key backfills.
 
+use anydb_base::UserId;
+
 use super::{resolve::scan_rows_with_ctx, *};
 
 pub(super) async fn rekey_rows_with_ctx<B: KvClient>(req: RekeyRowsReq<'_, '_, B>) -> PgResult<()> {
@@ -35,7 +37,7 @@ pub(super) async fn rekey_rows_with_ctx<B: KvClient>(req: RekeyRowsReq<'_, '_, B
   } else {
     let cfg = SqlTxnCfg::new()
       .with_budget(budget)
-      .with_owner(auth.user_id.map(anydb_base::UserId::get));
+      .with_owner(auth.user_id.map(UserId::get));
     let mut eph = SqlTxn::begin(engine.backend.clone(), cfg)
       .await
       .map_err(store_diag)?;
@@ -99,7 +101,7 @@ pub(super) async fn rekey_back_to_implicit<B: KvClient>(
   } else {
     let cfg = SqlTxnCfg::new()
       .with_budget(budget)
-      .with_owner(auth.user_id.map(anydb_base::UserId::get));
+      .with_owner(auth.user_id.map(UserId::get));
     let mut eph = SqlTxn::begin(engine.backend.clone(), cfg)
       .await
       .map_err(store_diag)?;

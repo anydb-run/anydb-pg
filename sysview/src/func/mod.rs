@@ -32,7 +32,10 @@ use crate::{
   dict,
   error::{Error, Result},
   oid::cached_oid_map,
-  relation::{INFORMATION_SCHEMA, PG_CATALOG, relation_by_oid, relation_in},
+  relation::{
+    ANYDB_SCHEMA, ANYDB_SCHEMA_ID, ANYDB_SCHEMA_OID, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID,
+    PG_CATALOG, PG_CATALOG_SCHEMA_ID, relation_by_oid, relation_in,
+  },
   scan::{GucWrite, Scope, SysContext, effective_index_li},
   source::{ActivityMeta, BackendSignal, BackendSignalKind, MetaSource, schema_pg_oid},
   usage,

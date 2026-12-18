@@ -294,10 +294,13 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   /// Resolves an explicit schema name in the session database.
   pub(super) fn schema_id(&self, name: &str) -> Option<SchemaId> {
     if name.eq_ignore_ascii_case(PG_CATALOG) {
-      return Some(SchemaId::new(0));
+      return Some(PG_CATALOG_SCHEMA_ID);
     }
     if name.eq_ignore_ascii_case(INFORMATION_SCHEMA) {
-      return Some(SchemaId::new(u64::MAX));
+      return Some(INFORMATION_SCHEMA_ID);
+    }
+    if name.eq_ignore_ascii_case(ANYDB_SCHEMA) {
+      return Some(ANYDB_SCHEMA_ID);
     }
     let org = self.org();
     let db = self.db();

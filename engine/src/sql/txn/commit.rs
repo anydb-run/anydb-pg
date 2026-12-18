@@ -1,3 +1,5 @@
+use anydb_base::UserId;
+
 use super::*;
 
 impl<B: KvClient> EmbedSqlSession<B> {
@@ -116,11 +118,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let hnsw_usage = HnswUsageCtx {
       org_id: self.identity.login_auth.org_id,
       db_id: self.identity.login_auth.db_id,
-      owner: self
-        .identity
-        .login_auth
-        .user_id
-        .map(anydb_base::UserId::get),
+      owner: self.identity.login_auth.user_id.map(UserId::get),
       commit_ts: outcome.commit_ts,
     };
     Box::pin(HnswBuffer::flush_commit(

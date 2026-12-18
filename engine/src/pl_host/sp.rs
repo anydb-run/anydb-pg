@@ -3,7 +3,7 @@
 use core::mem::take;
 use std::rc::Rc;
 
-use anydb_base::{TimeoutBudget, tso_physical_ms};
+use anydb_base::{TimeoutBudget, UserId, tso_physical_ms};
 use anydb_fts::TiKvGinStore;
 use anydb_kv::KvClient;
 use anydb_pg_plpgsql::{Error as PlError, Result as PlResult};
@@ -197,7 +197,7 @@ impl<B: KvClient> EmbedRoutineHost<B> {
       HnswUsageCtx {
         org_id: auth.org_id,
         db_id: auth.db_id,
-        owner: auth.user_id.map(anydb_base::UserId::get),
+        owner: auth.user_id.map(UserId::get),
         commit_ts: outcome.commit_ts,
       }
     };

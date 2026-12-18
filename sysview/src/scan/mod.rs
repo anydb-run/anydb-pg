@@ -38,9 +38,9 @@ use crate::{
   guc::GucState,
   oid::{DerivedOidMap, EpochOidMap, cached_oid_map},
   relation::{
-    BillingKind, CatalogKind, DictKind, FIRST_NORMAL_OBJECT_ID, INFORMATION_SCHEMA, InfoKind,
-    PG_CATALOG, RELATION_LI, RelKind, RelSource, RelationSpec, relation, relation_by_oid,
-    relation_in,
+    ANYDB_SCHEMA, ANYDB_SCHEMA_ID, BillingKind, CatalogKind, DictKind, FIRST_NORMAL_OBJECT_ID,
+    INFORMATION_SCHEMA, InfoKind, PG_CATALOG, RELATION_LI, RelKind, RelSource, RelationSpec,
+    relation, relation_by_oid, relation_in,
   },
   source::{
     ActivityMeta, DefaultAclMeta, ExtensionMeta, MetaSource, OBJ_ACL_DB, OBJ_ACL_SCHEMA,
@@ -104,6 +104,8 @@ pub struct SysContext {
   pub listening_channel_li: Vec<String>,
   /// Derived-OID map cached for one catalog epoch.
   pub(crate) oid_cache: RefCell<Option<EpochOidMap>>,
+  /// Preloaded control-plane rows for `anydb.*` relations keyed by OID.
+  pub admin_row_map: Rc<HashMap<u32, Vec<Row>>>,
 }
 
 impl SysContext {
@@ -157,7 +159,15 @@ impl SysContext {
       role_member_li: Vec::new(),
       listening_channel_li: Vec::new(),
       oid_cache: RefCell::new(None),
+      admin_row_map: Rc::new(HashMap::default()),
     }
+  }
+
+  /// Attaches preloaded control-plane rows for `anydb.*` virtual tables.
+  #[must_use]
+  pub fn with_admin_row_map(mut self, admin_row_map: Rc<HashMap<u32, Vec<Row>>>) -> Self {
+    self.admin_row_map = admin_row_map;
+    self
   }
 
   /// Attaches the session sink that receives `set_config` writes.

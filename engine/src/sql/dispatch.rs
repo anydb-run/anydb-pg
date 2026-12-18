@@ -2,7 +2,9 @@
 
 use anydb_pg_parser::{DiscardKind, TransactionKind};
 
-use super::{lock_table::lock_savepoint_name, prelude::*, tier2::Tier2ExecReq, *};
+use super::{
+  admin::AdminFuncReq, lock_table::lock_savepoint_name, prelude::*, tier2::Tier2ExecReq, *,
+};
 use crate::engine::temp_schema_name;
 
 mod ctas;
@@ -314,6 +316,21 @@ impl<B: KvClient> EmbedSqlSession<B> {
               return Err(diag);
             }
           }
+        }
+
+        if pinned(|| {
+          self.try_exec_admin_func(AdminFuncReq {
+            parsed,
+            stmt_id,
+            param_li: &param_li,
+            budget,
+            abort,
+            result_fmt_li,
+          })
+        })
+        .await?
+        {
+          return Ok(());
         }
 
         if let Some(res) = try_exec_repl_pub_query(&self.engine, &self.identity.auth, text) {

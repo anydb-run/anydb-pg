@@ -2,6 +2,7 @@
 
 use std::rc::Rc;
 
+use anydb_base::TimeoutCeiling;
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
 use anydb_runtime::AnyDbConfig;
@@ -20,7 +21,7 @@ async fn build() -> Result<(EmbedSqlSession<MockTiKvClient>, anydb_kv_mock::Mock
       "exists_prefix_org",
       "main_db",
       "admin",
-      anydb_base::TimeoutCeiling::default(),
+      TimeoutCeiling::default(),
     )
     .await
     .map_err(|e| e.to_string())?;

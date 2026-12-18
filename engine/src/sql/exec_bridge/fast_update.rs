@@ -1,7 +1,7 @@
 //! Cached primary-key point update fast path.
 use core::time::Duration;
 
-use anydb_base::cpu;
+use anydb_base::{UserId, cpu};
 use anydb_catalog::{GeneratedKind, SchemaFence};
 use anydb_exec::predicate_holds_env;
 use anydb_kv::{KvClient, KvError};
@@ -481,7 +481,7 @@ async fn begin_fast_txn<B: KvClient>(ctx: &BridgeCtx<'_, B>) -> PgResult<SqlTxn<
     .with_isolation(IsolationLevel::ReadCommitted)
     .with_lock_wait_ms(ctx.lock_timeout_ms)
     .with_rc_check_ts(ctx.engine.runtime.enable_rc_check_ts)
-    .with_owner(ctx.auth.user_id.map(anydb_base::UserId::get))
+    .with_owner(ctx.auth.user_id.map(UserId::get))
     .pessimistic();
   let mut txn = SqlTxn::begin(ctx.engine.backend.clone(), cfg)
     .await

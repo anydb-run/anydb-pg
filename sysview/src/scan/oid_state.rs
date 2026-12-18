@@ -138,6 +138,7 @@ pub(super) fn schema_id_from_pg_oid(oid: u32) -> Option<SchemaId> {
     11 => Some(SchemaId::new(0)),
     2_200 => Some(SchemaId::new(1)),
     13_207 => Some(SchemaId::new(u64::MAX)),
+    13_208 => Some(SchemaId::new(u64::MAX - 1)),
     other if other >= 16_384 => Some(SchemaId::new(2 + u64::from(other.saturating_sub(16_384)))),
     _ => None,
   }

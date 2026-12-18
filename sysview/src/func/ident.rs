@@ -7,7 +7,7 @@ use core::{iter::Peekable, mem::take, str::Chars};
 
 use anydb_base::SchemaId;
 
-use crate::relation::{INFORMATION_SCHEMA, PG_CATALOG};
+use crate::relation::{ANYDB_SCHEMA, INFORMATION_SCHEMA, PG_CATALOG};
 
 /// Name of a synthesized system schema, if `schema_id` names one.
 pub(super) const fn system_schema_name(schema_id: SchemaId) -> Option<&'static str> {
@@ -15,6 +15,8 @@ pub(super) const fn system_schema_name(schema_id: SchemaId) -> Option<&'static s
     Some(PG_CATALOG)
   } else if schema_id.get() == u64::MAX {
     Some(INFORMATION_SCHEMA)
+  } else if schema_id.get() == u64::MAX - 1 {
+    Some(ANYDB_SCHEMA)
   } else {
     None
   }

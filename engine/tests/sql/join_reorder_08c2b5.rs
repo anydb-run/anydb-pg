@@ -7,7 +7,7 @@ use std::{error, rc::Rc};
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::TableMeta;
 use anydb_exec::{AnalyzeColumnResp, AnalyzeResp, TABLE_STAT_COL, encode_analyze_resp, stats_key};
-use anydb_kv::{CoprClient, CoprValue};
+use anydb_kv::CoprValue;
 use anydb_kv_mock::{CoprRow, MockTiKvClient};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_err::PgDiag;
@@ -36,23 +36,7 @@ struct TestDb {
 
 impl TestDb {
   async fn new() -> Result<Self, Box<dyn error::Error>> {
-    Self::build(false).await
-  }
-
-  async fn with_copr() -> Result<Self, Box<dyn error::Error>> {
-    Self::build(true).await
-  }
-
-  async fn build(install_copr: bool) -> Result<Self, Box<dyn error::Error>> {
-    let mut engine = support::mock_engine(&AnyDbConfig::default())?;
-    if install_copr {
-      let client = MockTiKvClient::new(
-        engine.sim_cluster().ok_or("missing sim cluster")?,
-        engine.probe().keyspace.clone(),
-      );
-      engine.install_copr_client(Rc::new(CoprClient::new(client)));
-    }
-    let engine = Rc::new(engine);
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -188,7 +172,9 @@ fn parse_first_rows_estimate(explain: &str) -> Option<f64> {
 fn tpch_q2_5_way_join_eliminates_cross_joins_and_executes_equivalently() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let mut db = TestDb::with_copr().await?;
+    // ANALYZE invokes the simulator backend coprocessor directly over
+    // `seed_copr_rows`, while queries read the SQL-inserted KV rows cleanly.
+    let mut db = TestDb::new().await?;
     db.exec("CREATE TABLE region (r_regionkey int4 PRIMARY KEY, r_name text)")
       .await?;
     db.exec("CREATE TABLE nation (n_nationkey int4 PRIMARY KEY, n_name text, n_regionkey int4)")

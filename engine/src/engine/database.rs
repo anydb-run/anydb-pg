@@ -1,6 +1,7 @@
 //! Database creation, point lookup, atomic rename and creation rollback.
 
 use anydb_catalog::MetaObject;
+use anydb_org::Error as OrgError;
 
 use super::*;
 use crate::{
@@ -138,7 +139,7 @@ impl<B: KvClient> EngineCtx<B> {
     let normalized = normalize_db_name(name);
     let prior_local = self.catalog.dir.borrow().database(org_id, normalized);
     if self.org_store()?.get_org(org_id, budget).await?.is_none() {
-      return Err(Error::Org(Box::new(anydb_org::Error::UnknownOrg)));
+      return Err(Error::Org(Box::new(OrgError::UnknownOrg)));
     }
     let mut db_id = DatabaseId::new(seed_id(&format!("{}.db", org_id.get()), normalized));
     let mut attempt = 0;

@@ -1,6 +1,8 @@
 //! Pushdown metadata, RLS barriers, join ordering and runtime filters.
 
-use anydb_base::{ColId, KeyBound, OwnedDatum, RoleId, SQLSTATE_UNDEFINED_OBJECT, SqlType};
+use anydb_base::{
+  ColId, KeyBound, KeyRange, OwnedDatum, RoleId, SQLSTATE_UNDEFINED_OBJECT, SqlType,
+};
 use anydb_expr::ExprNode;
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
@@ -413,7 +415,7 @@ fn auto_parameterized_pk_prefix_prunes_with_runtime_value() -> Result<(), Error>
   let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
     .split(plan.root())?;
   assert_eq!(split.range_li.len(), 1);
-  assert_eq!(split.range_li[0], anydb_base::KeyRange::all());
+  assert_eq!(split.range_li[0], KeyRange::all());
 
   let split = TiKvPushdownSplitter::<PgDialect>::new(
     plan.as_ref(),
@@ -425,7 +427,7 @@ fn auto_parameterized_pk_prefix_prunes_with_runtime_value() -> Result<(), Error>
   .split(plan.root())?;
   assert_eq!(split.range_li.len(), 1);
   let range = &split.range_li[0];
-  assert_ne!(*range, anydb_base::KeyRange::all());
+  assert_ne!(*range, KeyRange::all());
   assert!(range.begin.as_key().is_some_and(|key| key.ends_with(&[1])));
   assert!(range.end.as_key().is_some_and(|key| key.ends_with(&[2])));
   Ok(())

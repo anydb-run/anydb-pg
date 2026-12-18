@@ -293,7 +293,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     let default_public_usage = !explicit
       && matches!(
         meta.name.as_str(),
-        "public" | PG_CATALOG | INFORMATION_SCHEMA
+        "public" | PG_CATALOG | INFORMATION_SCHEMA | ANYDB_SCHEMA
       );
     token_li.iter().any(|token| {
       let bit = match token.as_str() {
@@ -313,14 +313,18 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       .source
       .schema_by_id(self.org(), self.db(), schema_id)
       .or_else(|| {
-        (schema_id == SchemaId::new(0) || schema_id == SchemaId::new(u64::MAX))
+        (schema_id == PG_CATALOG_SCHEMA_ID
+          || schema_id == INFORMATION_SCHEMA_ID
+          || schema_id == ANYDB_SCHEMA_ID)
           .then(|| self.synthetic_schema(schema_id))
       })
   }
 
   fn synthetic_schema(&self, schema_id: SchemaId) -> SchemaMeta {
-    let name = if schema_id == SchemaId::new(u64::MAX) {
+    let name = if schema_id == INFORMATION_SCHEMA_ID {
       INFORMATION_SCHEMA
+    } else if schema_id == ANYDB_SCHEMA_ID {
+      ANYDB_SCHEMA
     } else {
       PG_CATALOG
     };

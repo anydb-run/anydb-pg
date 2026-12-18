@@ -14,6 +14,7 @@ use crate::{
   catalog_store::{MetaKey, extension_object, live_routine_info, persist_c_func_row},
   cluster::{SessionActivity, SessionCancel, embedded_pid},
 };
+pub(crate) mod admin;
 pub(crate) mod ddl;
 pub(crate) mod dml_host;
 pub(crate) mod exec_bridge;

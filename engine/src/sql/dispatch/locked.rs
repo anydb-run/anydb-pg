@@ -8,7 +8,10 @@ use super::{
   ctas::{ctas_info, fill_ctas_rows, merge_ctas_cleanup_error},
   *,
 };
-use crate::{pl_host::RoutineTrampoline, sql::dml_host::ViewDmlReq};
+use crate::{
+  pl_host::RoutineTrampoline,
+  sql::{admin::AdminDmlReq, dml_host::ViewDmlReq},
+};
 
 impl<B: KvClient> EmbedSqlSession<B> {
   /// Runs one statement whose implicit table locks are already acquired.
@@ -251,6 +254,23 @@ impl<B: KvClient> EmbedSqlSession<B> {
             return Err(diag);
           }
         }
+      }
+
+      if matches!(
+        parsed.stmt(stmt_id),
+        Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
+      ) && pinned(|| {
+        self.try_exec_admin_dml(AdminDmlReq {
+          parsed,
+          stmt_id,
+          param_li: &param_li,
+          budget,
+          result_fmt_li,
+        })
+      })
+      .await?
+      {
+        return Ok(());
       }
 
       if matches!(

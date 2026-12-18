@@ -105,6 +105,7 @@ fn search_path_selects_between_same_named_tables() -> TestResult {
       )
       .await?,
       vec![
+        String::from("anydb"),
         String::from("app"),
         String::from("information_schema"),
         String::from("pg_catalog"),
@@ -118,6 +119,7 @@ fn search_path_selects_between_same_named_tables() -> TestResult {
       )
       .await?,
       vec![
+        String::from("anydb"),
         String::from("app"),
         String::from("information_schema"),
         String::from("pg_catalog"),

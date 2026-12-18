@@ -15,7 +15,7 @@ use super::{MetaSource, Row, Scope, SysContext};
 use crate::{
   datum,
   oid::cached_oid_map,
-  relation::{INFORMATION_SCHEMA, PG_CATALOG},
+  relation::{ANYDB_SCHEMA, INFORMATION_SCHEMA, PG_CATALOG},
 };
 
 /// Every visible view's `_RETURN` rule row.
@@ -103,6 +103,8 @@ pub(crate) fn view_base_table<S: MetaSource>(
       Some(SchemaId::new(0))
     } else if name.eq_ignore_ascii_case(INFORMATION_SCHEMA) {
       Some(SchemaId::new(u64::MAX))
+    } else if name.eq_ignore_ascii_case(ANYDB_SCHEMA) {
+      Some(SchemaId::new(u64::MAX - 1))
     } else {
       let mut index = 0;
       while let Some(schema) = source.schema_at(scope.org, scope.db, index) {

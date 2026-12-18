@@ -1,3 +1,5 @@
+use anydb_base::UserId;
+
 use super::*;
 
 impl<B: KvClient> EmbedSqlSession<B> {
@@ -516,13 +518,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .with_lock_wait_ms(self.effective_timeout().lock_ms)
       .with_isolation(isolation)
       .with_rc_check_ts(self.engine.runtime.enable_rc_check_ts)
-      .with_owner(
-        self
-          .identity
-          .login_auth
-          .user_id
-          .map(anydb_base::UserId::get),
-      );
+      .with_owner(self.identity.login_auth.user_id.map(UserId::get));
     if let Some(ts) = snapshot_ts {
       cfg = cfg.with_snapshot_ts(ts);
     }
