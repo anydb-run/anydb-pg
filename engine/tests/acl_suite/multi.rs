@@ -1,6 +1,6 @@
-//! End-to-end tests for Item 1 (`WITH GRANT OPTION` / `REVOKE GRANT OPTION FOR` /
-//! legacy `EXT_TAG_TABLE_ACL` compatibility) and Item 2 (multi-database, view,
-//! materialized view, sequence, schema, and enum type ACL + `OWNER TO`).
+//! End-to-end tests for Item 1 (`WITH GRANT OPTION` / `REVOKE GRANT OPTION FOR`)
+//! and Item 2 (multi-database, view, materialized view, sequence, schema, and
+//! enum type ACL + `OWNER TO`).
 
 use std::{error, rc::Rc};
 
@@ -140,7 +140,7 @@ fn grant_option_delegation_revoke_grant_option_and_legacy_codec() -> TestResult 
       "42501"
     );
 
-    // Legacy `EXT_TAG_TABLE_ACL = 4` backward compatibility decode on reload.
+    // Legacy `EXT_TAG_TABLE_ACL = 4` payloads must be rejected on reload.
     let legacy_tid = engine
       .probe()
       .dir
@@ -175,22 +175,12 @@ fn grant_option_delegation_revoke_grant_option_and_legacy_codec() -> TestResult 
 
     let node_c = Rc::new(engine.clone_core(&cfg)?);
     node_c.mark_db_stale(org.org_id, db.db_id, 0, None);
-    node_c
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
-      .await?;
-    let auth_c = PgOrgAuth::new(Rc::clone(&node_c), 2, Some(org_name))?;
-    let mut dave_c = EmbedSqlSession::new(
-      Rc::clone(&node_c),
-      login(&auth_c, org_name, "dave", "main_db").await?,
-    );
-    assert_eq!(
-      cell_str(
-        &mut dave_c,
-        "SELECT body FROM public.legacy_t WHERE id = 1;"
-      )
-      .await?
-      .as_deref(),
-      Some("v1")
+    assert!(
+      node_c
+        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+        .await
+        .is_err(),
+      "legacy v1 table ACL payload must be rejected"
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;

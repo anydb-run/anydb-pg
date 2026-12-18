@@ -158,31 +158,33 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
       .max(obj_header.map_or(0, |header| header.catalog_epoch))
       .max(1);
     let encoded_ext = meta.encode_with_ext(next_epoch, ext_li)?;
+    let name_key = meta_name_key(
+      meta.org_id.get(),
+      meta.db_id.get(),
+      meta.schema_id.get(),
+      CatalogNameKind::Table,
+      meta.name.as_str(),
+    );
     let mut mutation_li = vec![
       MutationEntry::lock(&db_row_key),
       MutationEntry::put(&obj, &encoded_ext).with_assertion(assertion),
       MutationEntry::put(
-        &meta_name_key(
-          meta.org_id.get(),
-          meta.db_id.get(),
-          meta.schema_id.get(),
-          CatalogNameKind::Table,
-          meta.name.as_str(),
-        ),
+        &name_key,
         &meta.table_id.get().to_be_bytes(),
       ),
     ];
-    if let Some(raw) = obj_raw.as_deref()
-      && let Ok(old_meta) = TableMeta::decode(raw)
-      && !old_meta.name.eq_ignore_ascii_case(meta.name.as_str())
-    {
-      mutation_li.push(MutationEntry::delete(&meta_name_key(
+    if let Some(raw) = obj_raw.as_deref() {
+      let old_meta = TableMeta::decode(raw)?;
+      let old_name_key = meta_name_key(
         meta.org_id.get(),
         meta.db_id.get(),
         meta.schema_id.get(),
         CatalogNameKind::Table,
         old_meta.name.as_str(),
-      )));
+      );
+      if old_name_key != name_key {
+        mutation_li.push(MutationEntry::delete(&old_name_key));
+      }
     }
     if meta.pg_oid != 0 {
       mutation_li.push(MutationEntry::put(

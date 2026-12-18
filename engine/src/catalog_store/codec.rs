@@ -34,7 +34,7 @@ use super::{
 use crate::{
   engine::{
     DefaultAclPayload, ObjAclPayload, ObjOwnerPayload, PublicationEntry, RoleDefaultPayload,
-    SequenceEntry, SubscriptionEntry, TableAclGrant, TableAclPayload, ViewEntry,
+    SequenceEntry, SubscriptionEntry, TableAclPayload, ViewEntry,
     ViewRefreshLease,
   },
   plugin_host::{PersistedCFunc, PersistedExtension},
@@ -152,7 +152,6 @@ const fn hnsw_metric_from_tag(tag: u8) -> Option<VectorMetric> {
 pub(crate) const EXT_TAG_EXTENSION: u8 = 1;
 pub(crate) const EXT_TAG_CFUNC: u8 = 2;
 pub(crate) const EXT_TAG_ROUTINE: u8 = 3;
-pub(crate) const EXT_TAG_TABLE_ACL: u8 = 4;
 pub(crate) const EXT_TAG_DEFAULT_ACL: u8 = 5;
 pub(crate) const EXT_TAG_ROLE_DEFAULT_ROLE: u8 = 6;
 pub(crate) const EXT_TAG_DB_ACL_STRICT: u8 = 7;
@@ -346,9 +345,7 @@ pub(crate) fn decode_table_ext(meta: &TableMeta, ext_li: &TableExtList) -> Resul
     for _ in 0..fk_cnt {
       decoded.fk_li.push(decode_fk(&mut r)?);
     }
-    if r.remaining() > 0 {
-      decoded.temp_owner = r.opt_u32()?;
-    }
+    decoded.temp_owner = r.opt_u32()?;
     r.finish()?;
   }
   // `TableMeta::index_li` is the single source of truth for the runtime index
@@ -742,13 +739,11 @@ pub(crate) fn encode_c_func_payload(cf: &PersistedCFunc) -> Vec<u8> {
 }
 
 pub(crate) fn encode_routine_payload(src: &str, owner_role_id: Option<RoleId>) -> Vec<u8> {
-  let mut w = Vec::with_capacity(src.len() + 14);
+  let mut w = Vec::with_capacity(src.len() + 15);
   w.push(PAYLOAD_VER);
   w.push(EXT_TAG_ROUTINE);
   put_str(&mut w, src);
-  if let Some(owner) = owner_role_id {
-    put_u64(&mut w, owner.get());
-  }
+  put_opt_u64(&mut w, owner_role_id.map(RoleId::get));
   w
 }
 
@@ -842,24 +837,8 @@ pub(crate) fn decode_ext_payload(obj: &MetaObject) -> Result<DecodedExtPayload> 
     }
     EXT_TAG_ROUTINE => {
       let src = r.string()?;
-      let owner_role_id = (r.remaining() >= 8)
-        .then(|| r.u64().map(RoleId::new))
-        .transpose()?;
+      let owner_role_id = r.opt_u64()?.map(RoleId::new);
       DecodedExtPayload::Routine { src, owner_role_id }
-    }
-    EXT_TAG_TABLE_ACL => {
-      let table_id = TableId::new(r.u64()?);
-      let grant_cnt = r.bounded_len(12)?;
-      let mut grant_li = Vec::with_capacity(grant_cnt);
-      for _ in 0..grant_cnt {
-        grant_li.push(TableAclGrant {
-          role_id: RoleId::new(r.u64()?),
-          bits: u16::try_from(r.u32()?).map_err(|_| corrupt("invalid table acl bits"))?,
-          grant_option_bits: 0,
-          grantor: RoleId::new(0),
-        });
-      }
-      DecodedExtPayload::TableAcl(TableAclPayload { table_id, grant_li })
     }
     EXT_TAG_TABLE_ACL_V2 => DecodedExtPayload::TableAcl(decode_table_acl_v2(&mut r)?),
     EXT_TAG_OBJ_ACL => DecodedExtPayload::ObjAcl(decode_obj_acl(&mut r)?),
@@ -882,11 +861,7 @@ pub(crate) fn decode_ext_payload(obj: &MetaObject) -> Result<DecodedExtPayload> 
       let role_id = RoleId::new(r.u64()?);
       let target_role_id = RoleId::new(r.u64()?);
       let target_name = r.string()?;
-      let db_id = (r.remaining() > 0)
-        .then(|| r.opt_u64())
-        .transpose()?
-        .flatten()
-        .map(DatabaseId::new);
+      let db_id = r.opt_u64()?.map(DatabaseId::new);
       DecodedExtPayload::RoleDefaultRole(RoleDefaultPayload {
         role_id,
         db_id,
