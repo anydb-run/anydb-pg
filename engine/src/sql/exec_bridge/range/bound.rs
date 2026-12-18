@@ -71,7 +71,7 @@ pub(in super::super) fn extract_pk_range_and_limit_ctx(ctx: &ScanHintCtx<'_>) ->
   let covered_len = (bound.eq_prefix_len + usize::from(bound.has_range)).min(pk_key_li.len());
   let all_exact = bound.every_bound_exact
     && conjuncts_all_covered_by_key(ctx, pk_key_li, covered_len, !bound.range_li.is_empty());
-  let (reverse, limit_opt, matches_sort) = if !ctx.pred_ctx.crossed_join {
+  let (reverse, limit_opt, _matches_sort) = if !ctx.pred_ctx.crossed_join {
     resolve_scan_order_limit(ctx, pk_key_li, bound.eq_prefix_len.min(pk_key_li.len()))
   } else {
     (false, None, false)
@@ -83,9 +83,6 @@ pub(in super::super) fn extract_pk_range_and_limit_ctx(ctx: &ScanHintCtx<'_>) ->
     range_li: bound.range_li,
     limit,
     reverse,
-    eq_prefix_len: bound.eq_prefix_len,
-    has_range: bound.has_range,
-    matches_sort,
   }
 }
 

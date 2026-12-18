@@ -6,8 +6,8 @@ use anydb_plan::{
   SortKey,
   opt::{
     index::{
-      ExprProbe, IndexExprPredicate, IndexPredicate, IndexProbe, IndexSortKey, PredClass,
-      index_expression_matches,
+      AccessSource, ExprProbe, IndexExprPredicate, IndexPredicate, IndexProbe, IndexSortKey,
+      PredClass, index_expression_matches,
     },
     keyrange::{ColumnRange, comparison_column_range, key_successor, prefix_key},
     order::index_order_col_li,
@@ -35,9 +35,6 @@ pub(super) struct RangeLimitHint {
   pub(super) range_li: TableRangeLi,
   pub(super) limit: Option<u32>,
   pub(super) reverse: bool,
-  pub(super) eq_prefix_len: usize,
-  pub(super) has_range: bool,
-  pub(super) matches_sort: bool,
 }
 
 pub(super) struct SecondaryIndexPick {

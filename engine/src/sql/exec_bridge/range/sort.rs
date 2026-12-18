@@ -6,6 +6,7 @@ struct SortProbe {
   col_li: Vec<ColId>,
   expr_root_li: Vec<ExprId>,
   key_li: Vec<IndexSortKey>,
+  limit: Option<u32>,
 }
 
 #[derive(Clone, Copy)]
@@ -28,18 +29,22 @@ fn collect_sort_probe(ctx: &ScanHintCtx<'_>) -> SortProbe {
     pred_ctx,
     meta,
     projection,
+    slot,
+    now_micro,
     ..
   } = *ctx;
   let empty = || SortProbe {
     col_li: Vec::new(),
     expr_root_li: Vec::new(),
     key_li: Vec::new(),
+    limit: None,
   };
   let mut slot_map: Vec<Option<usize>> = (0..projection.len()).map(Some).collect();
   let mut expr_identity = true;
   let mut expr_slot_map: Option<Vec<Option<ExprId>>> = None;
   let mut cur = scan_id;
   let mut matched: Option<Vec<SortPair>> = None;
+  let mut limit_val: Option<u32> = None;
   loop {
     let consumer_li = node_consumer_li(plan, cur);
     let [next_id] = consumer_li.as_slice() else {
@@ -126,7 +131,32 @@ fn collect_sort_probe(ctx: &ScanHintCtx<'_>) -> SortProbe {
         matched = Some(pair_li);
         cur = *next_id;
       }
-      Some(PlanNode::Limit { .. }) => break,
+      Some(PlanNode::Limit {
+        limit,
+        offset,
+        ties,
+        ..
+      }) => {
+        if ties.is_none()
+          && let Some(lim_expr) = limit
+          && let Some(val) = eval_const_expr(plan, *lim_expr, slot, now_micro)
+          && let Some(lim_i64) = datum_to_i64(&val)
+          && lim_i64 >= 0
+        {
+          let off_i64 = match offset {
+            Some(off_expr) => eval_const_expr(plan, *off_expr, slot, now_micro)
+              .and_then(|v| datum_to_i64(&v))
+              .unwrap_or(-1),
+            None => 0,
+          };
+          if off_i64 >= 0
+            && let Ok(total) = u32::try_from(lim_i64.saturating_add(off_i64))
+          {
+            limit_val = Some(total.max(1));
+          }
+        }
+        break;
+      }
       _ => break,
     }
   }
@@ -162,12 +192,13 @@ fn collect_sort_probe(ctx: &ScanHintCtx<'_>) -> SortProbe {
     col_li,
     expr_root_li,
     key_li,
+    limit: limit_val,
   }
 }
 
 pub(in super::super) fn select_best_secondary_index(
   ctx: &ScanHintCtx<'_>,
-  pk_hint: &RangeLimitHint,
+  _pk_hint: &RangeLimitHint,
 ) -> Option<SecondaryIndexPick> {
   let mut pred_li = Vec::with_capacity(ctx.pred_ctx.eq_li.len() + ctx.pred_ctx.range_li.len());
   for (col_id, _) in &ctx.pred_ctx.eq_li {
@@ -206,29 +237,13 @@ pub(in super::super) fn select_best_secondary_index(
     order_expr_li: &order_expr_li,
     sort_key_li: &sort_probe.key_li,
   };
-  let choice = OptimizerPipeline::select_index(ctx.meta, &probe)?;
-  let base_score = (
-    choice.eq_prefix_len,
-    choice.range_after_prefix,
-    choice.ordered,
-  );
-  if base_score == (0, false, false) {
+  let choice = OptimizerPipeline::select_scan_access_with_limit(
+    ctx.meta,
+    &probe,
+    sort_probe.limit.map(u64::from),
+  )?;
+  let AccessSource::Index(index) = choice.source else {
     return None;
-  }
-  let pk_score = (
-    pk_hint.eq_prefix_len,
-    pk_hint.has_range,
-    pk_hint.matches_sort,
-    true,
-  );
-  let score = (
-    choice.eq_prefix_len,
-    choice.range_after_prefix,
-    choice.ordered,
-    choice.covering,
-  );
-  if score <= pk_score {
-    return None;
-  }
-  materialize_index_pick(ctx, choice.index, &adapt)
+  };
+  materialize_index_pick(ctx, index, &adapt)
 }
