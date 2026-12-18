@@ -994,7 +994,10 @@ fn revoke_status_tracks_committed_and_disconnected_sessions() -> TestResult {
     fresh_auth.org_id = id;
     let fresh = EmbedSqlSession::new(Rc::clone(&engine), fresh_auth);
     engine.apply_invalidation(RuntimeInvalidation::from_key(
-      InvalidationKey::OrgRevoked { org_id: id },
+      InvalidationKey::OrgRevoked {
+        org_id: id,
+        engine: EngineKind::Pg,
+      },
       Tso::new(revoke_ts.get().saturating_sub(1)),
     ));
     assert!(

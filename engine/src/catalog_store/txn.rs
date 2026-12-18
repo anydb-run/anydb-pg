@@ -15,7 +15,7 @@ use anydb_catalog::{
   Catalog, CatalogNameKind, Error as AnydbCatalogError, ObjHeader, SchemaDiffKind,
   SchemaPublishReq, SchemaVerState, TableExtList, TableKey, TableMeta, commit_mutation_li_at,
   db_key, gc_task_key, is_cas_conflict, meta_name_key, obj_key, oid_key, oid_value,
-  schema_epoch_key, schema_publish_li, schema_ver_key,
+  schema_publish_li, schema_ver_key,
 };
 use anydb_ddl::GcTask;
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
@@ -85,12 +85,7 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
       task.drop_start_ts = start_ts;
     }
     let key_li = if bump_schema_ver {
-      vec![
-        db_row_key.clone(),
-        obj.clone(),
-        ver_key.clone(),
-        schema_epoch_key(),
-      ]
+      vec![db_row_key.clone(), obj.clone(), ver_key.clone()]
     } else {
       vec![db_row_key.clone(), obj.clone()]
     };
@@ -110,7 +105,6 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
     let db_raw = raw_iter.next().flatten();
     let obj_raw = raw_iter.next().flatten();
     let ver_raw = raw_iter.next().flatten();
-    let epoch_raw = raw_iter.next().flatten();
     if db_raw.is_none() {
       return Err(Error::Catalog(Box::new(
         AnydbCatalogError::DatabaseNotFound {
@@ -205,7 +199,7 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
       // The publish entry plans the per-database version, the cluster epoch and
       // the diff in one CAS-arbitrated batch, so a change can never reuse an
       // epoch another writer already took.
-      let state = SchemaVerState::decode(ver_raw.as_deref(), epoch_raw.as_deref())?;
+      let state = SchemaVerState::decode(ver_raw.as_deref())?;
       let publish = schema_publish_li(SchemaPublishReq {
         org_id: meta.org_id,
         db_id: meta.db_id,

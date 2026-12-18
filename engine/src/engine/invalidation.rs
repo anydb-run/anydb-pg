@@ -7,7 +7,7 @@
 //! caches serving a stale descriptor.
 
 use anydb_autoid::AutoIdKey;
-use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, Tso, UserId};
+use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, Tso, UserId};
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{CdcChange, InvalidationKey, WatchEvent, WatchPayload};
 use anydb_kv::KvClient;
@@ -301,8 +301,11 @@ impl<B: KvClient> EngineCtx<B> {
         // readable meanwhile.
         self.mark_schema_pending(org_id, db_id, schema_id)
       }
-      InvalidationKey::Org { org_id } | InvalidationKey::OrgRevoked { org_id } => {
-        if matches!(msg.key, InvalidationKey::OrgRevoked { .. }) {
+      InvalidationKey::Org { org_id } | InvalidationKey::OrgRevoked { org_id, .. } => {
+        if matches!(
+          msg.key,
+          InvalidationKey::OrgRevoked { engine, .. } if engine == EngineKind::Pg
+        ) {
           self.record_org_revocation(org_id, ts);
         }
         // An org-plane change covers role, membership and database rows, so
