@@ -21,7 +21,7 @@ pub(super) use anydb_exec::DataRow;
 pub(super) use anydb_fts::TiKvGinStore;
 pub(super) use anydb_fts_core::TsConfig;
 pub(super) use anydb_index::{
-  Handle, IndexSpec, KvHnsw, KvHnswIndex, LOCAL_INCLUDE_TAG, Row as IndexRow, VectorMetric,
+  Handle, IndexSpec, KvHnsw, KvHnswIndex, Row as IndexRow, VectorMetric,
 };
 pub(super) use anydb_partition::{
   BoundValue, DetachPhase, DetachPoll, PartBound, PartValue, Partition, PartitionMeta,

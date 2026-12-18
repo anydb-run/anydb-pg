@@ -5,7 +5,6 @@ use core::slice;
 use anydb_base::tso_physical_ms;
 use anydb_ddl::{DdlCall, HnswBuildCall, HnswBuildTarget, IndexBuildReq};
 use anydb_exec::encode_pk_handle_for_col_li;
-use anydb_index::LOCAL_INCLUDE_TAG;
 use anydb_kv::KvClient;
 use anydb_partition::{
   Error as PartError, PartBound, PartValue, PartitionDirectory, PartitionHost,
@@ -15,7 +14,6 @@ use anydb_pg_err::{
 };
 use anydb_pg_parser::{AlterAction, AlterActionDetail, RlsToggle, parse};
 use anydb_trigger::RowImage;
-use anydb_tuple::NON_UNIQUE_INDEX_VALUE;
 
 use super::{
   acl_owner_to::exec_alter_table_owner,
