@@ -88,6 +88,8 @@ mod r7e59_in_set;
 mod r9p1_pk_range_strinc;
 #[path = "sql/r9p4_cast_keyrange.rs"]
 mod r9p4_cast_keyrange;
+#[path = "sql/r9p4a_jsonb_order.rs"]
+mod r9p4a_jsonb_order;
 #[path = "sql/r7e5_cte_materialized.rs"]
 mod r7e5_cte_materialized;
 #[path = "sql/r7e5a_decimal_literal.rs"]

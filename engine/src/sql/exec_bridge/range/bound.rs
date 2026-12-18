@@ -202,6 +202,9 @@ pub(in super::super) fn build_expr_key_bound(
   base_prefix: &[u8],
   entry: &ExprBoundEntry,
 ) -> Option<ExprKeySpan> {
+  if entry.op != BinaryOp::Eq && !index_key_order_preserving(entry.expr_ty) {
+    return None;
+  }
   let mut key = IndexKeyBuf::from_slice(base_prefix);
   encode_pk_col_byte_li(&entry.val, entry.expr_ty, &mut key)?;
   let full = key.to_vec();

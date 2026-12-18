@@ -1,5 +1,6 @@
 //! Key range bounds and secondary-index selection.
 
+use anydb_index::index_key_order_preserving;
 use anydb_plan::{
   SortKey,
   opt::index::{
@@ -53,15 +54,6 @@ pub(super) fn prefix_next(byte_li: &[u8]) -> Option<Vec<u8>> {
   let mut out = byte_li[..=pos].to_vec();
   out[pos] = out[pos].saturating_add(1);
   Some(out)
-}
-
-/// Whether the index key encoding preserves PostgreSQL ordering.
-///
-/// JSONB keys use canonical text, which is exact for equality but not for
-/// PostgreSQL's structural ordering, so range bound and ordered scans must
-/// not rely on the index for it.
-pub(super) fn index_key_order_preserving(ty: SqlType) -> bool {
-  !matches!(ty, SqlType::Jsonb)
 }
 
 pub(super) fn datum_to_i64(val: &OwnedDatum) -> Option<i64> {
