@@ -16,7 +16,6 @@ members = [
 ]
 
 [workspace.package]
-version = "0.1.0"
 edition = "2024"
 rust-version = "1.92"
 license = "MulanPSL-2.0"
@@ -45,10 +44,6 @@ transmutes_expressible_as_ptr_casts = "deny"
 
 [workspace.dependencies.anydb_pg_binder]
 path = "binder"
-version = "0.1.1"
-
-[workspace.dependencies.anydb_pg_engine]
-path = "engine"
 version = "0.1.1"
 
 [workspace.dependencies.anydb_pg_err]
