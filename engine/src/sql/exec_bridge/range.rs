@@ -490,18 +490,6 @@ pub(super) fn build_index_lookup_hint(
   ctx: &ScanHintCtx<'_>,
   index: &IndexMeta,
 ) -> Option<SecondaryIndexPick> {
-  build_index_lookup_hint_with(ctx, index, false)
-}
-
-fn build_index_lookup_hint_with(
-  ctx: &ScanHintCtx<'_>,
-  index: &IndexMeta,
-  require_bounded: bool,
-) -> Option<SecondaryIndexPick> {
   let adapt = collect_expr_adapt(ctx);
-  let pick = materialize_index_pick(ctx, index, &adapt)?;
-  if require_bounded && pick.start.is_empty() && pick.stop.is_empty() {
-    return None;
-  }
-  Some(pick)
+  materialize_index_pick(ctx, index, &adapt)
 }
