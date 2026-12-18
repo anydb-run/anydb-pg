@@ -3,7 +3,7 @@
 use anydb_base::{next_key, prefix_end_or_empty};
 use anydb_plan::{
   BoundValue,
-  opt::keyrange::{ColumnRange, comparison_column_range, prefix_key},
+  opt::keyrange::{ColumnRange, commute_comparison, comparison_column_range, prefix_key},
 };
 use hipstr::{LocalHipByt, LocalHipStr};
 
@@ -159,7 +159,10 @@ pub(in super::super) fn collect_expr_adapt_for(
     let (expr_root, val_expr, norm_op) = if expr_is_const(plan, *right) {
       (*left, *right, *op)
     } else if expr_is_const(plan, *left) {
-      (*right, *left, flip_range_op(*op))
+      let Some(norm_op) = commute_comparison(*op) else {
+        continue;
+      };
+      (*right, *left, norm_op)
     } else {
       continue;
     };
