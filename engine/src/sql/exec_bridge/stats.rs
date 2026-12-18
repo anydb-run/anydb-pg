@@ -26,6 +26,18 @@ struct CachedTable {
   stats: Option<Rc<StatsCatalog>>,
 }
 
+/// One table cache entry waiting to be written back after a lookup.
+struct TableStatsUpdate {
+  /// Table-level `SYS_STATS` key.
+  key: Vec<u8>,
+  /// Catalog table version of the decoded generation.
+  table_version: u64,
+  /// Raw table-level payload, or `None` for a missing row.
+  raw: Option<Vec<u8>>,
+  /// Decoded single-table catalog.
+  stats: Option<Rc<StatsCatalog>>,
+}
+
 /// Per-core read-only cache of decoded `SYS_STATS` catalogs.
 struct StatsCache {
   /// Identity of the engine core owning this cache.
@@ -191,7 +203,7 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
   let mut loaded = LoadedStats::default();
   let mut miss_catalog_li: Vec<Option<StatsCatalog>> = (0..meta_li.len()).map(|_| None).collect();
   let mut missing_col_req: Vec<(usize, Vec<u8>)> = Vec::new();
-  let mut update_li: Vec<(Vec<u8>, u64, Option<Vec<u8>>, Option<Rc<StatsCatalog>>)> = Vec::new();
+  let mut update_li: Vec<TableStatsUpdate> = Vec::new();
 
   for (idx, (meta, key)) in meta_li.iter().zip(table_key_li.iter()).enumerate() {
     if let Some(stats_opt) = &hit_li[idx] {
@@ -203,7 +215,12 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
       continue;
     }
     let Some(raw) = raw_opt_li[idx].as_ref() else {
-      update_li.push((key.clone(), meta.table_version, None, None));
+      update_li.push(TableStatsUpdate {
+        key: key.clone(),
+        table_version: meta.table_version,
+        raw: None,
+        stats: None,
+      });
       continue;
     };
     let mut catalog = StatsCatalog::new();
@@ -279,24 +296,24 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
     };
     let meta = &meta_li[idx];
     let stats = Rc::new(catalog);
-    update_li.push((
-      table_key_li[idx].clone(),
-      meta.table_version,
-      raw_opt_li[idx].take(),
-      Some(Rc::clone(&stats)),
-    ));
+    update_li.push(TableStatsUpdate {
+      key: table_key_li[idx].clone(),
+      table_version: meta.table_version,
+      raw: raw_opt_li[idx].take(),
+      stats: Some(Rc::clone(&stats)),
+    });
     loaded.table_catalog_map.insert(meta.table_id, stats);
   }
 
   if !update_li.is_empty() {
     with_engine_cache(&ctx.engine_rc, |table_map| {
-      for (key, table_version, raw, stats) in update_li {
+      for update in update_li {
         table_map.insert(
-          key,
+          update.key,
           CachedTable {
-            table_version,
-            raw,
-            stats,
+            table_version: update.table_version,
+            raw: update.raw,
+            stats: update.stats,
           },
         );
       }
