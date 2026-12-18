@@ -102,8 +102,8 @@ For a multi-core runtime, use `#[hio::main(core_cnt = 2, mode = "each")]`; each 
 
 - `CancelReq`: A fixed-size POD containing a pid, key length, and a 256-byte key buffer; `new` validates lengths from 4 to 256 bytes, and `secret_slice` returns the valid prefix.
 - `CancelHub::new`: Create a lock-free inbox for each core.
-- `CancelHub::pid_for` / `owner_of` / `route`: Allocate, locate, and route a complete `CancelReq` by pid; `route_u32` is compatible with legacy zero-key calls.
-- `CancelRegistry::register(pid, secret)` / `cancel(&req)`: Register a session on this core using constant-time verification; entries store only a 16-byte MAC; `register_u32` is compatible with legacy calls.
+- `CancelHub::pid_for` / `owner_of` / `route`: Allocate, locate, and route a complete `CancelReq` by pid.
+- `CancelRegistry::register(pid, secret)` / `cancel(&req)`: Register a session on this core using constant-time verification; entries store only a 16-byte MAC.
 - `CancelRegistry::register_derived` / `derive_cancel_secret`: Stateless derivation of a `CancelKey` from `pid`, `conn_epoch`, and the protocol version; idle sessions need not store keys.
 - `is_ktls_close_notify`: Detect `EIO` at kTLS record boundaries.
 - `serve_cancel`: Process cancellation requests on the core where the session resides; verification failures do not trigger an `AbortToken`.
@@ -127,4 +127,3 @@ TLS configurations are held by rustls as `Arc`—the only shared boundary in thi
 Cancellation requests may land on any core; `CancelHub` selects an inbox based solely on pid, introducing no locks. The target core verifies a 16-byte MAC or derived key using constant-time comparison, and only after successful verification does the core’s `AbortSource` notify the session.
 
 Direct TLS uses `MSG_PEEK` to probe a single byte without consuming the receive queue; handshakes, authentication, and replication frames all reuse the same `PgStream` and per-core buffer pool.
-

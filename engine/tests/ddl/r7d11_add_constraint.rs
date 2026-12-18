@@ -451,7 +451,7 @@ fn add_primary_key_rekeys_crossed_handles_without_row_or_index_loss() -> TestRes
           mode: ReadMode::Leader,
           busy_threshold_ms: 0,
           not_fill_cache: true,
-          request_source: Default::default(),
+          request_source: "r9p2_rekey".into(),
           budget: TimeoutBudget::empty(),
           now: Instant::now(),
         })
