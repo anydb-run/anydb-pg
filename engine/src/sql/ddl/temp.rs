@@ -1,0 +1,131 @@
+//! Temporary table namespace reclamation.
+//!
+//! A temporary table lives in a synthetic per-session schema and owns ordinary
+//! KV rows, so disconnecting or losing the owning node must destroy both the
+//! catalog descriptor and its physical range. Lease expiry is checked against
+//! `SYS_NODE_LEASE`; a session of this node is live exactly while its cancel
+//! registration exists.
+
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
+use anydb_kv::KvClient;
+use hipstr::LocalHipStr;
+
+use super::{prelude::*, storage::drop_table_storage};
+use crate::{
+  cluster::node_id_of_pid,
+  engine::{temp_schema_id, temp_schema_name},
+  sql::util::unix_now_ms,
+};
+
+/// Removes every temporary table owned by one session.
+pub(crate) async fn drop_session_temp_tables<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  owner: u32,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let table_li: Vec<(anydb_base::SchemaId, EmbedTable)> = engine
+    .catalog
+    .dir
+    .borrow()
+    .table_li(auth.org_id, auth.db_id)
+    .filter(|(_, table)| table.temp_owner == Some(owner))
+    .map(|(_, table)| (table.meta.schema_id, table.clone()))
+    .collect();
+  if table_li.is_empty() {
+    return Ok(());
+  }
+  for (schema_id, table) in table_li {
+    drop_table_storage(engine, auth, schema_id, table, budget).await?;
+  }
+  let schema_id = temp_schema_id(owner);
+  engine
+    .catalog
+    .kv
+    .delete_schema(auth.org_id, auth.db_id, schema_id, budget)
+    .await
+    .map_err(store_diag)?;
+  let schema_name = temp_schema_name(owner);
+  engine
+    .catalog
+    .dir
+    .borrow_mut()
+    .drop_schema(auth.org_id, auth.db_id, &schema_name);
+  Ok(())
+}
+
+/// Reclaims temporary tables of this database whose owner is gone.
+///
+/// Runs on a cold database load. A same-node session is live while its cancel
+/// registration exists; a remote owner is live while its node lease has not
+/// expired.
+pub(crate) async fn sweep_stale_temp_tables<B: KvClient>(
+  engine: &EngineCtx<B>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let owner_li: Vec<(u32, RoleId)> = {
+    let dir = engine.catalog.dir.borrow();
+    let mut out: Vec<(u32, RoleId)> = Vec::new();
+    for (_, table) in dir.table_li(org_id, db_id) {
+      if let Some(owner) = table.temp_owner
+        && !out.iter().any(|(known, _)| *known == owner)
+      {
+        out.push((owner, table.meta.owner));
+      }
+    }
+    out
+  };
+  if owner_li.is_empty() {
+    return Ok(());
+  }
+  let now_ms = unix_now_ms();
+  let local_node = engine.node_id.get();
+  for (owner, role_id) in owner_li {
+    let node = node_id_of_pid(owner);
+    let alive = if node == local_node {
+      engine.cluster.cancel_map.borrow().contains_key(&owner)
+    } else {
+      engine
+        .catalog
+        .kv
+        .get_node_lease(node, budget)
+        .await
+        .map_err(store_diag)?
+        .is_some_and(|lease| lease.expire_ts_ms > now_ms)
+    };
+    if alive {
+      continue;
+    }
+    let auth = cleanup_identity(org_id, db_id, role_id);
+    if let Err(err) = drop_session_temp_tables(engine, &auth, owner, budget).await {
+      log::warn!(
+        "temporary table reclaim failed for session {owner}: {}",
+        err.message
+      );
+    }
+  }
+  Ok(())
+}
+
+/// Internal identity used to reclaim objects no live session owns any more.
+fn cleanup_identity(org_id: OrgId, db_id: DatabaseId, role_id: RoleId) -> SessionIdentity {
+  SessionIdentity {
+    user_id: None,
+    engine: EngineKind::Pg,
+    org_id,
+    org_name: LocalHipStr::from(""),
+    db_id,
+    db_name: LocalHipStr::from(""),
+    role_id,
+    role_name: LocalHipStr::from(""),
+    scope: RoleScope::ClusterSuperuser,
+    is_superuser: true,
+    can_replicate: false,
+    require_tls: false,
+    org_ceiling: TimeoutCeiling::default(),
+    db_ceiling: TimeoutCeiling::default(),
+    role_ceiling: TimeoutCeiling::default(),
+  }
+}

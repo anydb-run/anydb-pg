@@ -1,0 +1,398 @@
+//! Sequence ownership across `DROP COLUMN`, rename, `TRUNCATE`, `OWNED BY` and
+//! `CREATE TABLE` name collisions.
+
+use std::rc::Rc;
+
+use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
+use anydb_catalog::MetaKind;
+use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_kv_mock::MockTiKvClient;
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
+use anydb_runtime::AnyDbConfig;
+use hio::MockRuntime;
+use hio_sync::AbortSource;
+use pl_sql::{cell_str, exec_all, exec_err};
+
+use crate::{pl_sql, support};
+
+type TestResult = Result<(), String>;
+
+const ORG: &str = "rev07f3e3_seq_life";
+
+struct Fixture {
+  engine: Rc<EngineCtx<MockTiKvClient>>,
+  admin: EmbedSqlSession<MockTiKvClient>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+}
+
+async fn login(auth: &PgOrgAuth<MockTiKvClient>, role: &str) -> Result<SessionIdentity, String> {
+  let abort = AbortSource::new();
+  let req = EngineLoginReq {
+    engine: EngineKind::Pg,
+    role_name: role,
+    database_name: "main_db",
+    org_hint: Some(ORG),
+    sni_host: None,
+    is_tls: false,
+    default_org: Some(ORG),
+  };
+  auth
+    .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
+    .await
+    .map(|lookup| lookup.identity)
+    .map_err(|err| format!("{err:?}"))
+}
+
+async fn build() -> Result<Fixture, String> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
+  let (org, db, ..) = engine
+    .seed(ORG, "main_db", "admin", TimeoutCeiling::default())
+    .await
+    .map_err(|e| e.to_string())?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(ORG)).map_err(|e| e.to_string())?;
+  let admin_id = login(&auth, "admin").await?;
+  Ok(Fixture {
+    admin: EmbedSqlSession::new(Rc::clone(&engine), admin_id),
+    engine,
+    org_id: org.org_id,
+    db_id: db.db_id,
+  })
+}
+
+#[test]
+fn drop_column_cascades_the_owned_serial_sequence() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      "CREATE TABLE dc_t (id serial PRIMARY KEY, v text);\
+       INSERT INTO dc_t (v) VALUES ('a');\
+       ALTER TABLE dc_t DROP COLUMN id;",
+    )
+    .await?;
+    let schema_id = SchemaId::new(1);
+    {
+      let dir = f.engine.probe().dir.borrow();
+      assert!(
+        dir
+          .sequence_in(f.org_id, f.db_id, schema_id, "dc_t_id_seq")
+          .is_none(),
+        "DROP COLUMN must remove the sequence owned by the dropped column"
+      );
+      let table = dir
+        .table_in(f.org_id, f.db_id, schema_id, "dc_t")
+        .ok_or("dc_t disappeared")?;
+      assert!(
+        table.identity_col.is_none(),
+        "the identity column must be cleared"
+      );
+    }
+    let obj_li = f
+      .engine
+      .probe()
+      .kv
+      .list_meta_object_db_li(
+        MetaKind::Sequence,
+        f.org_id,
+        f.db_id,
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|e| e.to_string())?;
+    assert!(
+      obj_li.is_empty(),
+      "the persisted sequence row must be deleted with the column"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn truncate_restart_identity_follows_ownership_after_rename() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      "CREATE TABLE tr_t (id serial PRIMARY KEY, v text);\
+       INSERT INTO tr_t (v) VALUES ('a');\
+       ALTER TABLE tr_t RENAME TO tr_r;\
+       INSERT INTO tr_r (v) VALUES ('b');\
+       TRUNCATE tr_r RESTART IDENTITY;\
+       INSERT INTO tr_r (v) VALUES ('c');",
+    )
+    .await?;
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT id FROM tr_r WHERE v = 'c'")
+        .await?
+        .as_deref(),
+      Some("1"),
+      "RESTART IDENTITY must reset the sequence owned by the renamed table"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn create_table_suffixes_an_existing_same_named_sequence() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      "CREATE SEQUENCE iso_t_id_seq START 100;\
+       CREATE TABLE iso_t (id serial PRIMARY KEY);",
+    )
+    .await?;
+    let schema_id = SchemaId::new(1);
+    let table_id = f
+      .engine
+      .probe()
+      .dir
+      .borrow()
+      .table_in(f.org_id, f.db_id, schema_id, "iso_t")
+      .ok_or("iso_t missing")?
+      .meta
+      .table_id;
+    {
+      let dir = f.engine.probe().dir.borrow();
+      let independent = dir
+        .sequence_in(f.org_id, f.db_id, schema_id, "iso_t_id_seq")
+        .ok_or("independent sequence missing")?;
+      assert!(
+        independent.owned_by.is_none(),
+        "the same-named independent sequence must stay independent"
+      );
+      let owned = dir
+        .sequence_in(f.org_id, f.db_id, schema_id, "iso_t_id_seq1")
+        .ok_or("the identity sequence must receive a numeric suffix")?;
+      assert_eq!(owned.owned_by.map(|(tid, _)| tid), Some(table_id));
+    }
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT nextval('iso_t_id_seq')")
+        .await?
+        .as_deref(),
+      Some("100"),
+      "the independent sequence must keep its own cursor"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn alter_sequence_owned_by_validates_and_drop_requires_cascade() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      "CREATE TABLE ds_t (id serial PRIMARY KEY);\
+       CREATE SEQUENCE free_seq;",
+    )
+    .await?;
+    let schema_id = SchemaId::new(1);
+    exec_all(&mut f.admin, "ALTER SEQUENCE free_seq OWNED BY ds_t.id").await?;
+    let table_id = f
+      .engine
+      .probe()
+      .dir
+      .borrow()
+      .table_in(f.org_id, f.db_id, schema_id, "ds_t")
+      .ok_or("ds_t missing")?
+      .meta
+      .table_id;
+    let owned = f
+      .engine
+      .probe()
+      .dir
+      .borrow()
+      .sequence_in(f.org_id, f.db_id, schema_id, "free_seq")
+      .and_then(|entry| entry.owned_by);
+    assert_eq!(owned.map(|(tid, _)| tid), Some(table_id));
+
+    assert_eq!(
+      exec_err(&mut f.admin, "DROP SEQUENCE free_seq").await?,
+      "2BP01"
+    );
+    assert_eq!(
+      exec_err(&mut f.admin, "ALTER SEQUENCE free_seq OWNED BY ds_t.nope").await?,
+      "42703"
+    );
+    assert_eq!(
+      exec_err(&mut f.admin, "ALTER SEQUENCE free_seq OWNED BY no_such.id").await?,
+      "42P01"
+    );
+
+    exec_all(&mut f.admin, "ALTER SEQUENCE free_seq OWNED BY NONE").await?;
+    assert!(
+      f.engine
+        .probe()
+        .dir
+        .borrow()
+        .sequence_in(f.org_id, f.db_id, schema_id, "free_seq")
+        .is_some_and(|entry| entry.owned_by.is_none()),
+      "OWNED BY NONE must clear the owner"
+    );
+    exec_all(&mut f.admin, "DROP SEQUENCE free_seq").await?;
+
+    exec_all(
+      &mut f.admin,
+      "CREATE SEQUENCE free_seq;\
+       ALTER SEQUENCE free_seq OWNED BY ds_t.id;\
+       DROP SEQUENCE free_seq CASCADE;",
+    )
+    .await?;
+    assert!(
+      f.engine
+        .probe()
+        .dir
+        .borrow()
+        .sequence_in(f.org_id, f.db_id, schema_id, "free_seq")
+        .is_none(),
+      "CASCADE must drop an owned sequence"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn identity_sequence_name_avoids_relations_of_the_same_name() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      "CREATE TABLE vt_id_seq (x int8);\
+       CREATE VIEW vt_id_seq1 AS SELECT 1 AS id;\
+       CREATE TABLE vt (id serial PRIMARY KEY);",
+    )
+    .await?;
+    let schema_id = SchemaId::new(1);
+    let dir = f.engine.probe().dir.borrow();
+    assert!(
+      dir
+        .sequence_in(f.org_id, f.db_id, schema_id, "vt_id_seq")
+        .is_none(),
+      "a table holding the base name must force a numeric suffix"
+    );
+    assert!(
+      dir
+        .sequence_in(f.org_id, f.db_id, schema_id, "vt_id_seq1")
+        .is_none(),
+      "a view holding the first suffix must force the next one"
+    );
+    let entry = dir
+      .sequence_in(f.org_id, f.db_id, schema_id, "vt_id_seq2")
+      .ok_or("the identity sequence must land on the first free name")?;
+    assert!(
+      entry.binds_column_auto_id,
+      "the identity sequence must stay bound to its column allocator"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn owned_by_attachment_keeps_the_target_column_watermark() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    // The whole-row `DEFAULT VALUES` form produces no row in the current
+    // binder, so the equivalent column-level `DEFAULT` drives the serial
+    // allocator and exercises the same watermark.
+    exec_all(
+      &mut f.admin,
+      "CREATE TABLE ds_t (id serial PRIMARY KEY);\
+       INSERT INTO ds_t (id) VALUES (DEFAULT);\
+       CREATE SEQUENCE free_seq;\
+       ALTER SEQUENCE free_seq OWNED BY ds_t.id;\
+       INSERT INTO ds_t (id) VALUES (DEFAULT);",
+    )
+    .await?;
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT id FROM ds_t WHERE id = 2")
+        .await?
+        .as_deref(),
+      Some("2"),
+      "attaching an independent sequence must not rewind the serial column"
+    );
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT nextval('free_seq')")
+        .await?
+        .as_deref(),
+      Some("1"),
+      "an attached independent sequence keeps its own counter"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn rebinding_a_native_serial_sequence_keeps_the_target_column_counter() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    // Drive the original sequence cursor explicitly: an implicit identity
+    // `DEFAULT` only advances the column watermark, so `nextval` records the
+    // last allocated value the rebind must carry onto the detached key.
+    exec_all(
+      &mut f.admin,
+      "CREATE TABLE rb_t1 (id serial PRIMARY KEY);\
+       INSERT INTO rb_t1 (id) VALUES (nextval('rb_t1_id_seq'));\
+       CREATE TABLE rb_t2 (id serial PRIMARY KEY);\
+       INSERT INTO rb_t2 (id) VALUES (DEFAULT);\
+       INSERT INTO rb_t2 (id) VALUES (DEFAULT);\
+       INSERT INTO rb_t2 (id) VALUES (DEFAULT);\
+       ALTER SEQUENCE rb_t1_id_seq OWNED BY rb_t2.id;\
+       INSERT INTO rb_t2 (id) VALUES (DEFAULT);",
+    )
+    .await?;
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT id FROM rb_t2 WHERE id = 4")
+        .await?
+        .as_deref(),
+      Some("4"),
+      "rebinding a native serial sequence must not rewind the target column"
+    );
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT nextval('rb_t1_id_seq')")
+        .await?
+        .as_deref(),
+      Some("2"),
+      "the detached serial sequence continues on its own allocation key"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn alter_sequence_owned_by_rejects_a_missing_or_cross_schema_target() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      "CREATE SCHEMA alt_s;\
+       CREATE SEQUENCE keep_seq;\
+       CREATE TABLE alt_s.alt_t (id serial PRIMARY KEY);",
+    )
+    .await?;
+    assert_eq!(
+      exec_err(&mut f.admin, "ALTER SEQUENCE keep_seq OWNED BY ;").await?,
+      "42601",
+      "an OWNED BY clause without a target must be a syntax error"
+    );
+    assert_eq!(
+      exec_err(
+        &mut f.admin,
+        "ALTER SEQUENCE keep_seq OWNED BY alt_s.alt_t.id"
+      )
+      .await?,
+      "0A000",
+      "a cross-schema OWNED BY target must be rejected"
+    );
+    Ok(())
+  })
+}

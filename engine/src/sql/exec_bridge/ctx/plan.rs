@@ -1,0 +1,326 @@
+//! Query plan compilation and execution.
+
+use super::{dag::build_scan_dag_map, *};
+
+/// Compiles and pulls one query plan through `TiKvPushdownSplitter` + `anydb_exec`.
+pub(crate) async fn execute_query_plan<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
+  plan: &PlanIr,
+  param_li: Vec<OwnedDatum>,
+  root_override: Option<PlanId>,
+  dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
+) -> PgResult<Vec<DataRow>> {
+  let effective_plan = match root_override {
+    Some(root) => {
+      let mut sub_plan = plan.clone().with_root(root);
+      sub_plan.dml_cte_li.clear();
+      Rc::new(sub_plan)
+    }
+    None => Rc::new(plan.clone()),
+  };
+  pinned(|| execute_query_plan_rc_outer(ctx, effective_plan, param_li, dag_stat, None, None)).await
+}
+
+/// Compiles and pulls one subplan or query plan with optional enclosing row and CTE state.
+pub(crate) async fn execute_query_plan_with_cte<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
+  plan: &PlanIr,
+  param_li: Vec<OwnedDatum>,
+  root_override: Option<PlanId>,
+  outer_row: Option<Vec<OwnedDatum>>,
+  cte_state: Option<&CteStateMap>,
+) -> PgResult<Vec<DataRow>> {
+  let effective_plan = match root_override {
+    Some(root) => {
+      // A subplan pulled out of a statement must not re-run enclosing data-
+      // modifying CTEs, yet still resolves `CteRef` nodes whose rows are
+      // already materialized in `cte_state`.
+      let mut sub_plan = plan.clone().with_root(root);
+      match cte_state {
+        Some(state) => sub_plan.dml_cte_li.retain(|(id, _)| state.contains_key(id)),
+        None => sub_plan.dml_cte_li.clear(),
+      }
+      Rc::new(sub_plan)
+    }
+    None => Rc::new(plan.clone()),
+  };
+  pinned(|| {
+    execute_query_plan_rc_outer(
+      ctx,
+      effective_plan,
+      param_li,
+      None,
+      outer_row.map(|row| Rc::new(RefCell::new(vec![row]))),
+      cte_state.cloned(),
+    )
+  })
+  .await
+}
+
+/// Builds an optional system-view host when `plan` uses extensions or system
+/// views/functions.
+///
+/// The C-ABI `SPI_execute` callback is armed only for plans that invoke an
+/// extension function; `LANGUAGE sql` routines evaluate through their bound
+/// expression plans and never need it.
+pub(crate) async fn prepare_exec_host<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
+  plan: &PlanRef<'_>,
+) -> PgResult<(Option<Rc<PgQueryHost<B>>>, Option<Rc<RefCell<SpiCache<B>>>>)> {
+  let spi_cache = if plan_uses_ext(plan) {
+    // An extension call must resolve against the real snapshot; a fabricated
+    // empty catalog would silently hide the table it needs.
+    let catalog = ctx
+      .catalog
+      .clone()
+      .ok_or_else(|| internal("extension execution requires a catalog snapshot"))?;
+    Some(Rc::new(RefCell::new(SpiCache::new(
+      Rc::clone(&ctx.engine_rc),
+      ctx.auth.clone(),
+      ctx.bypass_rls,
+      catalog,
+      ctx.guc.clone(),
+      ctx.stmt_now_micro,
+    ))))
+  } else {
+    None
+  };
+  let sys_host = build_sys_host_if_needed_with_pl(ctx, plan, spi_cache.clone());
+  Ok((sys_host, spi_cache))
+}
+/// Compiles and pulls a shared query plan without cloning [`PlanIr`].
+pub(crate) async fn execute_query_plan_rc<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
+  plan_rc: Rc<PlanIr>,
+  param_li: Vec<OwnedDatum>,
+  dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
+) -> PgResult<Vec<DataRow>> {
+  pinned(|| execute_query_plan_rc_outer(ctx, plan_rc, param_li, dag_stat, None, None)).await
+}
+
+async fn execute_query_plan_rc_outer<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
+  plan_rc: Rc<PlanIr>,
+  param_li: Vec<OwnedDatum>,
+  dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
+  outer: Option<OuterRowCell>,
+  cte_state: Option<CteStateMap>,
+) -> PgResult<Vec<DataRow>> {
+  Box::pin(async move {
+    // Privileges are enforced before any data-modifying CTE can touch storage,
+    // so no execution path can write a row and only then report a denial.
+    check_billing_privilege(&plan_rc, ctx.auth)?;
+    check_plan_table_priv_with_transition_in(
+      ctx.engine,
+      ctx.auth,
+      ctx.catalog.as_deref(),
+      &plan_rc,
+      ctx.transition_table_map.as_deref(),
+      ctx.backend_pid,
+    )?;
+    // Data-modifying CTEs must run once in order, seeding each step into
+    // `cte_state` so later CTEs and subqueries can read earlier `RETURNING` rows.
+    let mut cte_state = cte_state.unwrap_or_default();
+    for (cte_plan, _) in plan_rc.dml_cte_li.clone() {
+      if cte_state.contains_key(&cte_plan) {
+        continue;
+      }
+      let out = pinned(|| run_dml_cte(ctx, &plan_rc, cte_plan, &param_li, &cte_state)).await?;
+      cte_state.insert(cte_plan, Rc::new(RefCell::new(Some(out.row_li))));
+    }
+    let (plan_rc, _) = pinned(|| stats::optimize_query_plan(ctx, plan_rc)).await;
+    let (sys_host, spi_cache) = {
+      let plan_ref = PlanIr::as_ref(&plan_rc);
+      pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
+    };
+    let sql_srf = pinned(|| eval_sql_srf_map(ctx, &plan_rc, &param_li, sys_host.as_ref())).await?;
+    // A native extension may call `SPI_execute` with a relation the statement
+    // did not name: the first attempt records those relations and returns
+    // empty rows, the single replay below loads exactly them and re-pulls the
+    // plan. The replay is an idempotent re-read, not a second execution:
+    // sequence cursors rewind so `nextval` and `setval` replay the reserved
+    // values, and staged effects are discarded so notifications and sleeps
+    // apply exactly once.
+    let mut replayed = false;
+    let _seq_scope = SequenceEvalGuard::new(Rc::clone(&ctx.sequence));
+    loop {
+      let gin = {
+        let plan_ref = PlanIr::as_ref(&plan_rc);
+        if plan_has_tsvector_match(&plan_ref) {
+          pinned(|| build_gin_pushdown(ctx, &plan_ref, &param_li)).await
+        } else {
+          GinPushdown::default()
+        }
+      };
+      let compile_cfg = PlanCompileCfg {
+        sys_host: sys_host.clone(),
+        cte_state: cte_state.clone(),
+        gin,
+        dag_stat: dag_stat.clone(),
+        outer: outer.clone(),
+        sql_srf: sql_srf.clone(),
+      };
+      let mut exec = compile_plan_rc_with_spi(ctx, Rc::clone(&plan_rc), &param_li, compile_cfg)?;
+      let work_mem = ctx.engine.runtime.work_mem.max(MIN_WORK_MEM);
+      let mut exec_ctx = ExecContext::<PgDialect, PgQueryProvider<B>, B>::new_in(ctx.budget)
+        .with_abort(ctx.abort.clone())
+        .with_effect(Rc::clone(&ctx.effect))
+        .with_work_mem(work_mem)
+        .with_spill_work_mem(work_mem);
+      // Every operator of the statement observes the same `now()`.
+      exec_ctx.now_micro = ctx.stmt_now_micro;
+      if let Some(host) = sys_host.clone() {
+        exec_ctx = exec_ctx.with_sys_host(host);
+      }
+      if let Some(stat) = dag_stat.clone() {
+        exec_ctx = exec_ctx.with_dag_stat(stat);
+      }
+      let mut row_li = Vec::new();
+      while let Some(chunk) = next_chunk_fut(&mut exec, &mut exec_ctx)
+        .await
+        .map_err(exec_diag)?
+      {
+        for row in 0..chunk.row_len() {
+          let mut value_li = Vec::with_capacity(chunk.col_len());
+          for col in 0..chunk.col_len() {
+            value_li.push(chunk.owned(row, col).unwrap_or(OwnedDatum::Null));
+          }
+          row_li.push(value_li);
+        }
+      }
+      drop(exec);
+      drop(exec_ctx);
+      if let Some(cache) = &spi_cache
+        && cache.borrow().needs_reload()
+      {
+        if replayed {
+          // The replay still reports unloaded relations, so the cache cannot
+          // serve them: fail instead of spinning or returning silently empty
+          // rows.
+          return Err(internal("SPI relation could not be loaded for replay"));
+        }
+        let (missing, catalog) = {
+          let guard_cache = cache.borrow();
+          (guard_cache.missing_table_li(), guard_cache.catalog())
+        };
+        let mut guard = ctx.txn.lock().await;
+        for table_id in missing {
+          if !cache.borrow().has_table(table_id) {
+            let (meta, row_li) = SpiCache::fetch_table(&catalog, &mut guard, table_id).await?;
+            cache.borrow_mut().insert_table(table_id, meta, row_li);
+          }
+        }
+        drop(guard);
+        cache.borrow_mut().clear_missing();
+        replayed = true;
+        ctx.sequence.borrow_mut().reset_eval_cursor();
+        let mut effect = ctx.effect.borrow_mut();
+        effect.notify_li.clear();
+        effect.sleep_sec = 0.0;
+        continue;
+      }
+      return Ok(row_li);
+    }
+  })
+  .await
+}
+
+/// Compiles `plan_rc` into a [`PhysExec<B>`] tree backed by live `EngineCtx` leaves.
+pub(crate) fn compile_plan_rc_with_spi<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
+  plan_rc: Rc<PlanIr>,
+  param_li: &[OwnedDatum],
+  cfg: PlanCompileCfg<B>,
+) -> PgResult<PhysExec<B>> {
+  let PlanCompileCfg {
+    sys_host,
+    cte_state,
+    gin,
+    dag_stat,
+    outer,
+    sql_srf,
+  } = cfg;
+  // A covering GIN index answers its expression predicate exactly, so drop
+  // that conjunct from the residual filter before compilation.
+  let plan_rc = if gin.cover_li.is_empty() {
+    plan_rc
+  } else {
+    let mut rewritten = (*plan_rc).clone();
+    for (node_id, covered) in &gin.cover_li {
+      elide_conjunct(&mut rewritten, *node_id, &[*covered]).map_err(plan_diag_err)?;
+    }
+    Rc::new(rewritten)
+  };
+  let plan_ref = PlanIr::as_ref(&plan_rc);
+  let mut leaf_li = TiKvPushdownSplitter::<PgDialect>::new(plan_ref, SplitterCtx::default())
+    .split_per_leaf_with(plan_rc.root(), |leaf| {
+      build_splitter_ctx_for_leaf(ctx, &plan_ref, leaf, param_li)
+    })
+    .map_err(plan_diag_err)?;
+  let mut sub_root_li: Vec<PlanId> = Vec::new();
+  for slot in &plan_rc.slot_li {
+    if let Slot::Subquery(reference) = slot
+      && reference.plan != plan_rc.root()
+      && !sub_root_li.contains(&reference.plan)
+    {
+      sub_root_li.push(reference.plan);
+    }
+  }
+  let mut seen_scan: HashSet<PlanId> = leaf_li
+    .iter()
+    .filter_map(|leaf| leaf.plan.scan_plan_id)
+    .collect();
+  for sub_root in sub_root_li {
+    let Ok(sub_leaf_li) = TiKvPushdownSplitter::<PgDialect>::new(plan_ref, SplitterCtx::default())
+      .split_per_leaf_with(sub_root, |leaf| {
+        build_splitter_ctx_for_leaf(ctx, &plan_ref, leaf, param_li)
+      })
+    else {
+      continue;
+    };
+    for leaf in sub_leaf_li {
+      let Some(scan_id) = leaf.plan.scan_plan_id else {
+        continue;
+      };
+      if seen_scan.insert(scan_id) {
+        leaf_li.push(leaf);
+      }
+    }
+  }
+  let mut pushdown_map = HashMap::with_capacity(leaf_li.len());
+  for leaf in &leaf_li {
+    if let Some(scan_id) = leaf.plan.scan_plan_id {
+      pushdown_map.insert(scan_id, leaf.plan.clone());
+    }
+  }
+  let scan_dag_map = build_scan_dag_map(ctx, &plan_rc, &leaf_li, param_li)?;
+
+  let leaf = make_leaf_fn(
+    ctx,
+    LeafPlan {
+      plan_rc: &plan_rc,
+      pushdown_map,
+      scan_dag_map,
+      sql_srf,
+    },
+    param_li,
+    sys_host.clone(),
+    gin.cand_map,
+  );
+  let mut compiler =
+    Compiler::<PgDialect, PgQueryProvider<B>, _, B>::new_rc(Rc::clone(&plan_rc), leaf)
+      .with_param_li(param_li.to_vec())
+      .with_cte_state(cte_state)
+      .with_effect(Rc::clone(&ctx.effect))
+      .with_spill_work_mem(ctx.engine.runtime.work_mem.max(MIN_WORK_MEM));
+  if let Some(outer) = outer {
+    compiler = compiler.with_outer_shared(outer);
+  }
+  if let Some(host) = sys_host {
+    compiler = compiler.with_sys_host(host);
+  }
+  if let Some(stat) = dag_stat {
+    compiler = compiler.with_dag_stat(stat);
+  }
+  compiler.build_root().map_err(exec_diag)
+}

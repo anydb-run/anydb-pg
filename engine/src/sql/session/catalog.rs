@@ -1,0 +1,105 @@
+//! Per-session catalog snapshot construction.
+
+use super::*;
+
+impl<B: KvClient> EmbedSqlSession<B> {
+  pub(crate) async fn catalog_snapshot(
+    &mut self,
+    budget: TimeoutBudget,
+  ) -> PgResult<Rc<EmbedCatalog>> {
+    let org_id = self.identity.auth.org_id;
+    let db_id = self.identity.auth.db_id;
+    self
+      .engine
+      .ensure_db_loaded(org_id, db_id, budget)
+      .await
+      .map_err(store_diag)?;
+    let db_list_refreshed = self
+      .engine
+      .ensure_org_dbs_loaded(org_id, budget)
+      .await
+      .map_err(store_diag)?;
+    let epoch = self.engine.db_epoch(org_id, db_id);
+    if !db_list_refreshed
+      && self.plan.cached_epoch == epoch
+      && let Some(cached) = &self.plan.cached_catalog
+    {
+      return Ok(Rc::clone(cached));
+    }
+    let database = self
+      .engine
+      .catalog
+      .dir
+      .borrow()
+      .database_meta(org_id, db_id)
+      .cloned()
+      .ok_or_else(|| {
+        pg_error(
+          SQLSTATE_UNDEFINED_DATABASE,
+          format!("database \"{}\" does not exist", self.identity.auth.db_name),
+        )
+      })?;
+    let snapshot = self
+      .engine
+      .org_snapshot(org_id, budget)
+      .await
+      .map_err(store_diag)?;
+    let role_li = snapshot.role_li.clone();
+    let mut role_name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();
+    for role in &role_li {
+      role_name_by_id.insert(role.role_id, role.name.clone());
+    }
+    let role_member_li = snapshot
+      .role_member_li
+      .iter()
+      .filter_map(|member| {
+        let grant_name = role_name_by_id.get(&member.role_id)?.clone();
+        let member_name = role_name_by_id.get(&member.member_id)?.clone();
+        Some((grant_name, member_name))
+      })
+      .collect();
+    let db_oid = database.pg_oid;
+    let db_name = database.name.to_string();
+    let replication_slot_li = self
+      .engine
+      .repl_backend(org_id.get(), db_id.get())
+      .list_repl_slot_li()
+      .await
+      .map_err(store_diag)?
+      .into_iter()
+      .map(|slot| ReplicationSlotMeta {
+        name: slot.name,
+        plugin: slot.plugin,
+        slot_type: String::from("logical"),
+        datoid: db_oid,
+        database: Some(db_name.clone()),
+        temporary: slot.temporary,
+        active: slot.lease_owner != 0,
+        active_pid: None,
+        restart_lsn: slot.restart_lsn,
+        confirmed_flush_lsn: slot.confirmed_flush_lsn,
+        two_phase: slot.two_phase,
+        failover: slot.failover,
+        inactive_since: None,
+      })
+      .collect();
+    let built_epoch = self.engine.db_epoch(org_id, db_id);
+    let mut built = self.engine.build_catalog_snapshot(
+      org_id,
+      db_id,
+      database,
+      self.identity.auth.role_id,
+      u32::try_from(self.backend_pid())
+        .ok()
+        .filter(|pid| *pid != 0),
+    );
+    built.role_member_li = role_member_li;
+    built.role_li = role_li;
+    built.replication_slot_li = replication_slot_li;
+    let built = Rc::new(built);
+    self.plan.cached_epoch = built_epoch;
+    self.plan.cached_catalog = Some(Rc::clone(&built));
+    self.engine.prune_plan_cache(org_id, db_id);
+    Ok(built)
+  }
+}

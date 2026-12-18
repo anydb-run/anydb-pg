@@ -1,0 +1,28 @@
+[package]
+name = "anydb_pg_plpgsql"
+description = "PL/pgSQL compiler, interpreter and exception subtransactions for PostgreSQL 19"
+keywords = ["database", "postgresql", "plpgsql", "procedural", "tikv"]
+categories = ["database"]
+version = "0.1.2"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hio_slab.workspace = true
+hipstr.workspace = true
+ihash.workspace = true
+anydb_base.workspace = true
+anydb_pg_parser.workspace = true
+anydb_pg_err.workspace = true
+anydb_sql_dialect.workspace = true
+anydb_sql_vm.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+hio = { workspace = true, features = ["mock"] }

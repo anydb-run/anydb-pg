@@ -1,0 +1,298 @@
+//! Compiles one index key expression or partial predicate into the binary
+//! `EXPR_MAGIC` payload shared by DML maintenance and partition remapping.
+
+use core::ops::Range;
+
+use anydb_base::{ColId, OwnedDatum};
+use anydb_expr::{ExprId, ExprNode, FuncId};
+use anydb_index::{compile_expr, encode_expr_with_params, remap_expr_slots};
+use anydb_kv::KvClient;
+use anydb_plan::{BoundValue, PlanNode, Slot};
+use hipstr::{LocalHipByt, LocalHipStr};
+
+use super::prelude::*;
+
+/// Compiles one index expression or predicate into its binary payload.
+///
+/// Returns `None` for any construct the expression kernel cannot evaluate
+/// deterministically; `CREATE INDEX` rejects such a key with `0A000` because
+/// the storage layer has no SQL-text fallback.
+pub(super) fn compile_index_expr_bytes<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  catalog: &EmbedCatalog,
+  table: &TableMeta,
+  expr_sql: &str,
+  require_bool: bool,
+) -> Option<Vec<u8>> {
+  let schema_name = engine
+    .catalog
+    .dir
+    .borrow()
+    .schema_by_id(auth.org_id, auth.db_id, table.schema_id)
+    .map_or_else(|| String::from("public"), |schema| schema.name.to_string());
+  let sql = format!(
+    "SELECT ({expr_sql}) FROM {}.{}",
+    quote_ident(&schema_name),
+    quote_ident(table.name.as_str())
+  );
+  let bind_ctx = BindContext::new(
+    auth.org_id,
+    auth.db_id,
+    auth.db_name.as_str(),
+    auth.role_name.as_str(),
+  );
+  let role = RoleContext {
+    role_id: auth.role_id,
+    is_superuser: true,
+    bypass_rls: true,
+    scope: auth.scope,
+  };
+  let plan = bind_sql(catalog, bind_ctx, role, &sql).ok()?;
+  let PlanNode::Project { input, item_li } = plan.node(plan.root())? else {
+    return None;
+  };
+  if item_li.end.saturating_sub(item_li.start) != 1 {
+    return None;
+  }
+  let item = plan.project_item_li.get(item_li.start as usize)?;
+  let root_expr = item.expr;
+  let PlanNode::Scan(scan) = plan.node(*input)? else {
+    return None;
+  };
+  if scan.table_id != table.table_id {
+    return None;
+  }
+  if require_bool
+    && plan
+      .expr_ty_li
+      .get(root_expr.index())
+      .is_none_or(|ty| ty.sql_type != SqlType::Bool)
+  {
+    return None;
+  }
+  let table_slot_col_li: Vec<ColId> = table
+    .column_li
+    .iter()
+    .filter(|col| !col.dropped)
+    .map(|col| col.col_id)
+    .collect();
+  let scan_col_li = plan
+    .col_ref_li
+    .get(scan.col_li.start as usize..scan.col_li.end as usize)?;
+  let mut cloner = ExprCloner {
+    node_li: &plan.expr_node_li,
+    arg_li: &plan.expr_arg_li,
+    slot_li: &plan.slot_li,
+    scan_col_li,
+    table_slot_col_li: &table_slot_col_li,
+    param_li: Vec::new(),
+    out_node_li: Vec::new(),
+    out_arg_li: Vec::new(),
+    memo: vec![None; plan.expr_node_li.len()],
+  };
+  let root = cloner.map_node(root_expr)?;
+  let raw = encode_expr_with_params(
+    &cloner.out_node_li,
+    &cloner.out_arg_li,
+    root,
+    &cloner.param_li,
+  )
+  .ok()?;
+  compile_expr(&raw, table_slot_col_li).ok()?;
+  Some(raw)
+}
+
+/// Whether stored index bytes use the binary `EXPR_MAGIC` layout.
+pub(super) fn is_binary_expr(raw: &[u8]) -> bool {
+  raw.starts_with(&anydb_index::EXPR_MAGIC.to_le_bytes())
+}
+
+/// Remaps one binary expression payload from a parent layout to a child one.
+pub(super) fn remap_expr_raw(parent: &TableMeta, child: &TableMeta, raw: &[u8]) -> Option<Vec<u8>> {
+  if !is_binary_expr(raw) {
+    return None;
+  }
+  let parent_col_li = active_col_li(parent);
+  let child_col_li = active_col_li(child);
+  let src_to_dst: Vec<(ColId, ColId)> = parent
+    .column_li
+    .iter()
+    .filter(|col| !col.dropped)
+    .filter_map(|pcol| {
+      child
+        .column_li
+        .iter()
+        .find(|ccol| !ccol.dropped && ccol.name.as_str().eq_ignore_ascii_case(pcol.name.as_str()))
+        .map(|ccol| (pcol.col_id, ccol.col_id))
+    })
+    .collect();
+  remap_expr_slots(raw, &parent_col_li, &src_to_dst, &child_col_li).ok()
+}
+
+/// Active column identifiers in catalog order.
+fn active_col_li(table: &TableMeta) -> Vec<ColId> {
+  table
+    .column_li
+    .iter()
+    .filter(|col| !col.dropped)
+    .map(|col| col.col_id)
+    .collect()
+}
+
+/// Quotes one PostgreSQL identifier, doubling embedded quotes.
+fn quote_ident(name: &str) -> String {
+  let mut out = String::with_capacity(name.len() + 2);
+  out.push('"');
+  for ch in name.chars() {
+    if ch == '"' {
+      out.push('"');
+    }
+    out.push(ch);
+  }
+  out.push('"');
+  out
+}
+
+/// Whether a built-in function is volatile and cannot key an index.
+const fn is_volatile_func(id: FuncId) -> bool {
+  matches!(
+    id,
+    FuncId::Now
+      | FuncId::TransactionTimestamp
+      | FuncId::StatementTimestamp
+      | FuncId::ClockTimestamp
+      | FuncId::CurrentTimestamp
+      | FuncId::CurrentDate
+      | FuncId::CurrentTime
+      | FuncId::LocalTime
+      | FuncId::LocalTimestamp
+      | FuncId::UuidV4
+      | FuncId::UuidV7
+      | FuncId::GenRandomUuid
+      | FuncId::Random
+      | FuncId::Sleep
+      | FuncId::Notify
+  )
+}
+
+/// Copies the reachable subgraph of one bound expression into a flat form.
+struct ExprCloner<'a> {
+  node_li: &'a [ExprNode],
+  arg_li: &'a [ExprId],
+  slot_li: &'a [Slot],
+  scan_col_li: &'a [ColId],
+  table_slot_col_li: &'a [ColId],
+  param_li: Vec<OwnedDatum>,
+  out_node_li: Vec<ExprNode>,
+  out_arg_li: Vec<ExprId>,
+  memo: Vec<Option<u32>>,
+}
+
+impl ExprCloner<'_> {
+  /// Copies one expression node, returning its output identifier.
+  fn map_node(&mut self, id: ExprId) -> Option<ExprId> {
+    let pos = id.index();
+    if let Some(mapped) = self.memo.get(pos).copied().flatten() {
+      return Some(ExprId(mapped));
+    }
+    let node = self.node_li.get(pos)?.clone();
+    let mapped = self.map_one(node)?;
+    let out_index = u32::try_from(self.out_node_li.len()).ok()?;
+    self.out_node_li.push(mapped);
+    if self.memo.len() <= pos {
+      self.memo.resize(pos + 1, None);
+    }
+    self.memo[pos] = Some(out_index);
+    Some(ExprId(out_index))
+  }
+
+  /// Rewrites one node and its children into the output layout.
+  fn map_one(&mut self, node: ExprNode) -> Option<ExprNode> {
+    Some(match node {
+      ExprNode::Column(slot) => {
+        let col_id = *self.scan_col_li.get(slot as usize)?;
+        let out_slot = self
+          .table_slot_col_li
+          .iter()
+          .position(|candidate| *candidate == col_id)?;
+        ExprNode::Column(u32::try_from(out_slot).ok()?)
+      }
+      ExprNode::Param(slot) => {
+        let value = self.param_value(slot)?;
+        let out_slot = u32::try_from(self.param_li.len()).ok()?;
+        self.param_li.push(value);
+        ExprNode::Param(out_slot)
+      }
+      ExprNode::Unary { op, arg } => ExprNode::Unary {
+        op,
+        arg: self.map_node(arg)?,
+      },
+      ExprNode::Binary { op, left, right } => ExprNode::Binary {
+        op,
+        left: self.map_node(left)?,
+        right: self.map_node(right)?,
+      },
+      ExprNode::And(left, right) => ExprNode::And(self.map_node(left)?, self.map_node(right)?),
+      ExprNode::Or(left, right) => ExprNode::Or(self.map_node(left)?, self.map_node(right)?),
+      ExprNode::Not(arg) => ExprNode::Not(self.map_node(arg)?),
+      ExprNode::IsDistinct {
+        left,
+        right,
+        negated,
+      } => ExprNode::IsDistinct {
+        left: self.map_node(left)?,
+        right: self.map_node(right)?,
+        negated,
+      },
+      ExprNode::Case { when_li, default } => ExprNode::Case {
+        when_li: self.map_arg_range(when_li)?,
+        default: self.map_node(default)?,
+      },
+      ExprNode::Coalesce(range) => ExprNode::Coalesce(self.map_arg_range(range)?),
+      ExprNode::NullIf(left, right) => {
+        ExprNode::NullIf(self.map_node(left)?, self.map_node(right)?)
+      }
+      ExprNode::Cast { arg, to, type_mod } => ExprNode::Cast {
+        arg: self.map_node(arg)?,
+        to,
+        type_mod,
+      },
+      ExprNode::FuncCall { id, arg_li } => {
+        if id.is_sys_func() || is_volatile_func(id) {
+          return None;
+        }
+        ExprNode::FuncCall {
+          id,
+          arg_li: self.map_arg_range(arg_li)?,
+        }
+      }
+      leaf => leaf,
+    })
+  }
+
+  /// Copies one argument range into the output argument slice.
+  fn map_arg_range(&mut self, range: Range<u32>) -> Option<Range<u32>> {
+    let mut mapped = Vec::with_capacity(range.end.saturating_sub(range.start) as usize);
+    for pos in range.start as usize..range.end as usize {
+      mapped.push(self.map_node(*self.arg_li.get(pos)?)?);
+    }
+    let start = u32::try_from(self.out_arg_li.len()).ok()?;
+    self.out_arg_li.extend(mapped);
+    let end = u32::try_from(self.out_arg_li.len()).ok()?;
+    Some(start..end)
+  }
+
+  /// Lowers a `Text` or `Bytea` literal slot into an owned parameter.
+  fn param_value(&self, slot: u32) -> Option<OwnedDatum> {
+    match self.slot_li.get(slot as usize)? {
+      Slot::Literal(BoundValue::Text(text)) => {
+        Some(OwnedDatum::Text(LocalHipStr::from(text.as_str())))
+      }
+      Slot::Literal(BoundValue::Bytea(raw)) => {
+        Some(OwnedDatum::Bytea(LocalHipByt::from(raw.as_slice())))
+      }
+      _ => None,
+    }
+  }
+}

@@ -1,0 +1,248 @@
+//! Infra-core tick, usage flushing and shutdown.
+
+use super::*;
+
+/// Upper bound of ready CDC batches drained by one infrastructure tick.
+const CDC_TICK_BATCH_CAP: usize = 64;
+
+impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
+  /// Whether a slow worker still owes an organization revocation.
+  fn org_revocation_blocked(&self) -> bool {
+    self
+      .watch_dirty_li
+      .iter()
+      .flatten()
+      .any(|(key, _)| matches!(key, InvalidationKey::OrgRevoked { .. }))
+  }
+
+  /// Moves committed exact storage transitions into the collector batch.
+  fn drain_storage_transitions(&mut self) {
+    drain_storage_rx(&mut self.storage_rx, &mut self.usage_collector.storage);
+  }
+
+  pub fn flush_usage(&self, slice: UsageSlice) -> bool {
+    self.usage_sink.record_slice(slice)
+  }
+
+  /// Drains the usage ring and mirrors every slice into the observable rollup.
+  ///
+  /// The return value counts billable slices; a non-billable internal delta is
+  /// observed but never consumes the drain quota.
+  pub fn compact_usage(&mut self) -> u64 {
+    self.drain_storage_transitions();
+    let engine = Rc::clone(&self.engine);
+    let rollup = Rc::clone(&self.usage_rollup);
+    let cnt = self.usage_collector.drain_limit_with(usize::MAX, |slice| {
+      if slice.org_id != 0 && !slice.is_internal() {
+        engine.record_usage_compaction(slice);
+      }
+      rollup.borrow_mut().ingest(slice);
+    });
+    u64::try_from(cnt).unwrap_or(u64::MAX)
+  }
+
+  /// Shared cross-engine usage rollup served by the admin endpoint.
+  #[inline]
+  pub fn usage_rollup(&self) -> Rc<RefCell<UsageRollup>> {
+    Rc::clone(&self.usage_rollup)
+  }
+
+  /// TiKV-backed usage store of this instance.
+  #[inline]
+  #[must_use]
+  pub const fn usage_store(&self) -> &TiKvUsageStore<B> {
+    &self.usage_store
+  }
+
+  /// Persists every pending usage bucket while mirroring each freshly drained
+  /// slice into the observable rollup and the per-core committed map.
+  async fn flush_usage_store(&mut self, force: bool) -> Result<usize> {
+    self.drain_storage_transitions();
+    let engine = Rc::clone(&self.engine);
+    let rollup = Rc::clone(&self.usage_rollup);
+    let abort = self.usage_abort.token();
+    let mut on_slice = |slice: UsageSlice| {
+      if slice.org_id != 0 && !slice.is_internal() {
+        engine.record_usage_compaction(slice);
+      }
+      rollup.borrow_mut().ingest(slice);
+    };
+    if force {
+      self.usage_collector.finish_input(&mut on_slice);
+    } else {
+      self
+        .usage_collector
+        .drain_limit_with(usize::MAX, &mut on_slice);
+      let interval = Duration::from_millis(self.cfg.usage_flush_interval_ms.max(1));
+      if self.usage_collector.flush_in(Instant::now(), interval) != Some(Duration::ZERO) {
+        return Ok(0);
+      }
+    }
+    let cnt = pinned(|| {
+      self.usage_collector.flush_metered(
+        &self.usage_store,
+        usage_flush_budget(),
+        &abort,
+        &mut on_slice,
+      )
+    })
+    .await?;
+    Ok(cnt)
+  }
+  /// Whether [`Self::shutdown`] has completed.
+  #[inline]
+  pub const fn is_shutdown(&self) -> bool {
+    self.shutdown
+  }
+
+  /// One tick of the Infra core: ordered catalog CDC invalidation broadcast,
+  /// billing compaction, `SYS_GC_LEASE` acquisition + safe-point drain and
+  /// worker control requests.
+  ///
+  /// # Errors
+  ///
+  /// Returns the CDC, catalog lease or GC failure.
+  pub async fn infra_tick(&mut self) -> Result<usize>
+  where
+    S: CdcOpen<B>,
+  {
+    if self.shutdown {
+      return Ok(0);
+    }
+    let mut sent = 0_usize;
+    let mut coalesced_li: Vec<(InvalidationKey, Tso)> = Vec::new();
+    // A slow worker must drain its revocations before we read another batch.
+    let mut batch_cnt = 0_usize;
+    while batch_cnt < CDC_TICK_BATCH_CAP && !self.org_revocation_blocked() {
+      match cdc::next_ready(&mut self.cdc).await {
+        Ok(None) => break,
+        Ok(Some(batch)) => {
+          batch_cnt = batch_cnt.saturating_add(1);
+          // The feed delivered committed rows again, so the reconnect gap is
+          // re-confirmed before the next status query observes it.
+          self.engine.end_cdc_gap();
+          coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
+          for &(key, commit_ts) in &coalesced_li {
+            self.engine.apply_cdc_invalidation(key, commit_ts);
+            sent = sent.saturating_add(self.publish_key(key, commit_ts));
+          }
+          let _ = self.engine.apply_user_change_li(&batch.change_li);
+          cdc::apply_node_lease_change_li(&self.engine, &batch.change_li);
+          // Injected simulator feeds report an empty batch when idle, so an
+          // empty result ends this tick without waiting for the heartbeat.
+          if batch.change_li.is_empty() {
+            break;
+          }
+        }
+        Err(err) => return Err(self.recover_cdc(err)),
+      }
+    }
+    // More ready batches remain when the cap stopped the loop. Re-arm the
+    // shared wake so the next tick runs immediately instead of at the
+    // heartbeat, unless a slow worker still owes revocations.
+    if batch_cnt >= CDC_TICK_BATCH_CAP && !self.org_revocation_blocked() {
+      self.cdc.ready_wake().notify_one();
+    }
+    let pumped = self.pump_watch();
+    sent = sent.saturating_add(pumped);
+    self.invalidation_cnt = self
+      .invalidation_cnt
+      .saturating_add(u64::try_from(pumped).unwrap_or(u64::MAX));
+    self.flush_usage_store(false).await?;
+    // Worker requests are drained on every tick so a producer never blocks on a
+    // full ring; queued GC work is folded into the periodic lease renewal below.
+    self.drain_worker_req();
+    let keyspace_id = self.engine.store.keyspace.id().get();
+    let now_ms = unix_now_ms();
+    self
+      .engine
+      .heartbeat_node_lease(now_ms, TimeoutBudget::empty())
+      .await?;
+    if self.last_gc_ms == 0 || now_ms.saturating_sub(self.last_gc_ms) >= GC_LEASE_RENEW_INTERVAL_MS
+    {
+      self.last_gc_ms = now_ms;
+      let lease_held = GcQueue::acquire_lease(
+        &self.engine.catalog.kv,
+        keyspace_id,
+        self.gc_owner_id,
+        self.gc_lease_epoch,
+        GC_LEASE_TTL_MS,
+        TimeoutBudget::empty(),
+      )
+      .await?;
+      if lease_held.is_some() {
+        self.gc_lease_epoch = self.gc_lease_epoch.saturating_add(1);
+        let ts = self.engine.store.tso.tso().await?;
+        let backend = self.engine.kv_backend();
+        let coord = GcCoordinator::new(
+          &self.engine.store.keyspace,
+          u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
+        );
+        let policy = GcAdvance {
+          lease_held: true,
+          candidate: ts,
+          ttl: GC_ADVANCE_TTL_SEC,
+        };
+        let abort = self.usage_abort.token();
+        let run = GcRun {
+          policy,
+          budget: infra_rpc_budget(),
+          abort: &abort,
+        };
+        pinned(|| {
+          advance_gc_with_pd(
+            self.engine.gc_queue(),
+            &coord,
+            self.gc.as_ref(),
+            &backend,
+            run,
+          )
+        })
+        .await?;
+      }
+    }
+    Ok(sent)
+  }
+
+  /// Flushes remaining usage slices, drains pending worker control work and marks shutdown.
+  pub(super) async fn flush_shutdown(&mut self) -> Result<()> {
+    if self.shutdown {
+      return Ok(());
+    }
+    self.flush_usage_store(true).await?;
+    self.usage_abort.abort();
+    self.advisory_abort.abort();
+    self.ddl_abort.abort();
+    self.cdc.abort();
+    self.drain_worker_req();
+    self.engine.stop_all_subscription();
+    // A clean shutdown removes this node from `pg_stat_activity` immediately
+    // instead of waiting for the lease TTL; a failed release is reported because
+    // the row then lingers until it expires.
+    if let Err(err) = self.engine.release_node_lease(TimeoutBudget::empty()).await {
+      log::warn!("anydb: node lease release failed during shutdown: {err}");
+    }
+    self.shutdown = true;
+    Ok(())
+  }
+
+  /// Last commit timestamp already broadcast by the Infra core.
+  #[inline]
+  pub fn cdc_checkpoint(&self) -> u64 {
+    self.cdc.checkpoint()
+  }
+
+  /// Queues one worker-to-Infra control request.
+  pub fn submit_worker_req(&self, req: WorkerReq) -> bool {
+    self.control_tx.try_send(req).is_ok()
+  }
+
+  /// Drains worker requests on the Infra core.
+  pub fn drain_worker_req(&self) -> Vec<WorkerReq> {
+    let mut out_li = Vec::new();
+    while let Ok(req) = self.control_rx.try_recv() {
+      out_li.push(req);
+    }
+    out_li
+  }
+}

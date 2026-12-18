@@ -1,0 +1,43 @@
+[package]
+name = "anydb_pg_sysview"
+description = "Streaming PostgreSQL 19 pg_catalog and information_schema virtual views with AST deparsing"
+keywords = [
+  "postgresql",
+  "catalog",
+  "information-schema",
+  "virtual-table",
+  "tikv"
+]
+categories = ["database"]
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+ihash.workspace = true
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_exec.workspace = true
+anydb_gen.workspace = true
+anydb_index.workspace = true
+anydb_pg_err.workspace = true
+anydb_pg_parser.workspace = true
+anydb_plan.workspace = true
+anydb_sql_dialect.workspace = true
+anydb_sql_ir.workspace = true
+anydb_org.workspace = true
+bigdecimal.workspace = true
+phf = { workspace = true, features = ["macros"] }
+thiserror.workspace = true
+hio = { workspace = true, features = ["sync"] }
+jiff.workspace = true
+
+[dev-dependencies]
+anydb_pg_binder.workspace = true
+hipstr.workspace = true

@@ -1,0 +1,453 @@
+//! Inbound apply sink backed by one core TiKV client.
+
+use anydb_base::{TableId, TimeoutBudget};
+use anydb_kv::KvClient;
+use anydb_trigger::{Action, Event, RowImage, Timing};
+use hio::sync::Mutex;
+use row::image_of_pairs;
+
+use super::*;
+use crate::sql::dml_host::ReplTriggerRunner;
+
+mod apply;
+mod row;
+
+/// Persistent trigger capability attached to one inbound sink.
+struct TriggerCfg<B: KvClient> {
+  engine: Rc<EngineCtx<B>>,
+  auth: SessionIdentity,
+  session_id: u64,
+}
+
+/// Storage binding of one inbound replication sink.
+pub struct InboundSinkStorage<B: KvClient = TiKvClient> {
+  /// Storage backend of the target database.
+  pub backend: B,
+}
+
+/// Applies replicated changes from a remote publisher straight into local
+/// [`TableStore`] with `txn_source = REPL_INBOUND_SOURCE` for loop avoidance.
+pub struct EmbedInboundSink<B: KvClient = TiKvClient> {
+  backend: B,
+  dir: Rc<RefCell<OrgCatalog>>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  active_txn: Option<Rc<Mutex<SqlTxn<B>>>>,
+  txn_source: u64,
+  oid_map: DynamicOidMap,
+  rel_table: HashMap<u32, InboundRelation>,
+  last_rel: Option<InboundRelation>,
+  tier2: Tier2State<B>,
+  auto_id: Rc<AutoIdCache<B>>,
+  /// Replication-role filter applied to inbound trigger firing.
+  repl_role: ReplRole,
+  /// Trigger-capable engine binding, when row triggers must fire.
+  trigger_cfg: Option<TriggerCfg<B>>,
+  /// Trigger host of the active inbound transaction.
+  trigger: Option<ReplTriggerRunner<B>>,
+}
+
+impl<B: KvClient> Drop for EmbedInboundSink<B> {
+  fn drop(&mut self) {
+    if let Some(cfg) = &self.trigger_cfg {
+      cfg.engine.tier2.drop_session(cfg.session_id);
+    }
+  }
+}
+
+impl<B: KvClient> EmbedInboundSink<B> {
+  /// Creates an inbound sink targeting one `(org_id, db_id)` database.
+  #[must_use]
+  pub fn new(
+    storage: InboundSinkStorage<B>,
+    dir: Rc<RefCell<OrgCatalog>>,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    auto_id: Rc<AutoIdCache<B>>,
+  ) -> Self {
+    Self {
+      backend: storage.backend,
+      dir,
+      org_id,
+      db_id,
+      active_txn: None,
+      txn_source: REPL_INBOUND_SOURCE,
+      oid_map: DynamicOidMap::new(),
+      rel_table: HashMap::default(),
+      last_rel: None,
+      tier2: Tier2State::new(),
+      auto_id,
+      repl_role: ReplRole::Origin,
+      trigger_cfg: None,
+      trigger: None,
+    }
+  }
+
+  /// Enables `ENABLE REPLICA`/`ENABLE ALWAYS`/`ENABLE ORIGIN` row triggers through
+  /// the shared engine trigger pipeline.
+  #[must_use]
+  pub fn with_trigger_host(mut self, engine: Rc<EngineCtx<B>>, auth: SessionIdentity) -> Self {
+    let session_id = engine.tier2.new_session();
+    self.trigger_cfg = Some(TriggerCfg {
+      engine,
+      auth,
+      session_id,
+    });
+    self
+  }
+
+  /// Attaches shared `Tier2State` so inbound writes route partitions and update GIN indexes.
+  #[must_use]
+  pub fn with_tier2(mut self, tier2: Tier2State<B>) -> Self {
+    self.tier2 = tier2;
+    self
+  }
+
+  /// Replaces the dynamic extension OID lookup table (seeded from `pg_type`).
+  pub fn set_oid_map(&mut self, oid_map: DynamicOidMap) {
+    self.oid_map = oid_map;
+  }
+
+  pub(crate) fn has_local_table(&self, name: &str) -> bool {
+    self
+      .dir
+      .borrow()
+      .table(self.org_id, self.db_id, name)
+      .is_some()
+  }
+
+  async fn begin_txn(&self, txn_source: u64) -> ReplResult<SqlTxn<B>> {
+    // The inbound transaction stays open for the whole source transaction, so
+    // a statement-scale deadline would abort a healthy apply that simply
+    // carried more work than the default allows. The subscriber apply loop owns
+    // progress and cancellation; the storage transaction itself gets no
+    // synthetic deadline.
+    let cfg = SqlTxnCfg::new()
+      .with_txn_source(txn_source)
+      .with_budget(TimeoutBudget::empty());
+    SqlTxn::begin(self.backend.clone(), cfg)
+      .await
+      .map_err(|err| ReplError::Backend(err.to_string()))
+  }
+
+  async fn start_trigger_runner(&mut self, txn: Rc<Mutex<SqlTxn<B>>>) -> ReplResult<()> {
+    let Some(cfg) = self.trigger_cfg.as_ref() else {
+      self.trigger = None;
+      return Ok(());
+    };
+    let engine = Rc::clone(&cfg.engine);
+    let auth = cfg.auth.clone();
+    let session_id = cfg.session_id;
+    let runner = ReplTriggerRunner::new(engine, auth, txn, self.repl_role, session_id)
+      .await
+      .map_err(ReplError::Hook)?;
+    self.trigger = Some(runner);
+    Ok(())
+  }
+
+  async fn ensure_txn_rc(&mut self) -> ReplResult<Rc<Mutex<SqlTxn<B>>>> {
+    if self.active_txn.is_none() {
+      let txn = Rc::new(Mutex::new(self.begin_txn(self.txn_source).await?));
+      self.active_txn = Some(Rc::clone(&txn));
+      if let Err(err) = self.start_trigger_runner(Rc::clone(&txn)).await {
+        self.active_txn = None;
+        let _ = txn.lock().await.rollback().await;
+        return Err(err);
+      }
+    }
+    self
+      .active_txn
+      .as_ref()
+      .map(Rc::clone)
+      .ok_or_else(|| ReplError::Hook(String::from("missing inbound transaction")))
+  }
+
+  /// Applies one staged GIN mutation to the active inbound transaction.
+  async fn apply_gin_op(&mut self, op: Option<GinOp>) -> ReplResult<()> {
+    let Some(op) = op else {
+      return Ok(());
+    };
+    self.apply_gin_op_li(vec![op]).await
+  }
+
+  /// Applies a batch of staged GIN mutations to the active inbound transaction.
+  async fn apply_gin_op_li(&mut self, op_li: Vec<GinOp>) -> ReplResult<()> {
+    if op_li.is_empty() {
+      return Ok(());
+    }
+    let txn_rc = self.ensure_txn_rc().await?;
+    let ts = self
+      .backend
+      .tso()
+      .await
+      .map_err(|err| ReplError::Backend(err.to_string()))?;
+    let mut table_id_li = Vec::new();
+    for op in &op_li {
+      let table_id = match op {
+        GinOp::Upsert { table_id, .. } | GinOp::Delete { table_id, .. } => *table_id,
+      };
+      if !table_id_li.contains(&table_id) {
+        table_id_li.push(table_id);
+      }
+    }
+    let mut txn = txn_rc.lock().await;
+    if let Some(cfg) = &self.trigger_cfg {
+      for table_id in table_id_li {
+        cfg.engine.track_gin_sidecars(&mut txn, table_id);
+      }
+    }
+    let Self {
+      tier2,
+      auto_id,
+      org_id,
+      db_id,
+      ..
+    } = self;
+    let budget = txn.budget();
+    let mut store = TiKvGinStore::new(&mut *txn);
+    let alloc = GinDocAllocator::new(auto_id.as_ref());
+    let ctx = GinWriteCtx {
+      org_id: *org_id,
+      db_id: *db_id,
+      tso_ms: tso_physical_ms(ts),
+      budget,
+    };
+    tier2
+      .gin_apply_op_li(&mut store, &alloc, ctx, op_li)
+      .await
+      .map_err(ReplError::Hook)
+  }
+
+  async fn stored_image(
+    &mut self,
+    parent: &TableMeta,
+    store: &TableStore,
+    handle: &Handle,
+  ) -> ReplResult<Option<RowImage>> {
+    let txn_rc = self.ensure_txn_rc().await?;
+    let mut txn = txn_rc.lock().await;
+    let stored = store
+      .get(&mut *txn, handle, &store.full_projection())
+      .await
+      .map_err(|err| ReplError::Hook(err.to_string()))?;
+    Ok(stored.map(|pairs| image_of_pairs(parent, &pairs)))
+  }
+
+  async fn push_row_savepoint(
+    &mut self,
+    runner: &mut Option<ReplTriggerRunner<B>>,
+  ) -> ReplResult<bool> {
+    let Some(runner) = runner.as_mut() else {
+      return Ok(false);
+    };
+    runner.push_row_savepoint().await.map_err(ReplError::Hook)?;
+    Ok(true)
+  }
+
+  async fn finish_row_savepoint(
+    &mut self,
+    runner: &mut Option<ReplTriggerRunner<B>>,
+    saved: bool,
+    outcome: ReplResult<()>,
+  ) -> ReplResult<()> {
+    if let Some(runner) = runner.as_mut()
+      && saved
+    {
+      match &outcome {
+        Ok(()) => {
+          runner
+            .release_row_savepoint()
+            .await
+            .map_err(ReplError::Hook)?;
+        }
+        Err(_) => {
+          let _ = runner.rollback_row_savepoint().await;
+        }
+      }
+    }
+    outcome
+  }
+}
+
+impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
+  async fn begin(&mut self, txn_source: u64) -> ReplResult<()> {
+    self.txn_source = txn_source;
+    self.trigger = None;
+    if let Some(prev) = self.active_txn.take() {
+      let _ = prev.lock().await.rollback().await;
+    }
+    let txn = Rc::new(Mutex::new(self.begin_txn(txn_source).await?));
+    self.active_txn = Some(Rc::clone(&txn));
+    if let Err(err) = self.start_trigger_runner(Rc::clone(&txn)).await {
+      self.active_txn = None;
+      let _ = txn.lock().await.rollback().await;
+      return Err(err);
+    }
+    Ok(())
+  }
+
+  async fn commit(&mut self) -> ReplResult<()> {
+    if let Some(mut runner) = self.trigger.take() {
+      runner.fire_deferred().await.map_err(ReplError::Hook)?;
+      let gin_li = runner.take_gin_pending();
+      if !gin_li.is_empty() {
+        self.apply_gin_op_li(gin_li).await?;
+      }
+    }
+    if let Some(txn_rc) = self.active_txn.take() {
+      let outcome = txn_rc
+        .lock()
+        .await
+        .commit()
+        .await
+        .map_err(|err| ReplError::Backend(err.to_string()))?;
+      if let Some(cfg) = &self.trigger_cfg {
+        cfg
+          .engine
+          .record_txn_usage(&outcome.usage, &cfg.auth, outcome.commit_ts);
+      }
+    }
+    Ok(())
+  }
+
+  async fn abort(&mut self) -> ReplResult<()> {
+    self.trigger = None;
+    if let Some(txn_rc) = self.active_txn.take() {
+      txn_rc
+        .lock()
+        .await
+        .rollback()
+        .await
+        .map_err(|err| ReplError::Backend(err.to_string()))?;
+    }
+    Ok(())
+  }
+
+  async fn relation(&mut self, relation: &InboundRelation) -> ReplResult<()> {
+    self.last_rel = Some(relation.clone());
+    self.rel_table.insert(relation.rel_id, relation.clone());
+    Ok(())
+  }
+
+  async fn insert(&mut self, relation: &InboundRelation, row: &InboundRow) -> ReplResult<()> {
+    if self.trigger_cfg.is_some() && self.active_txn.is_none() {
+      let _ = self.ensure_txn_rc().await?;
+    }
+    let mut runner = self.trigger.take();
+    let res = self.insert_inner(relation, row, &mut runner).await;
+    self.trigger = runner;
+    res
+  }
+
+  async fn update(
+    &mut self,
+    relation: &InboundRelation,
+    old: Option<&InboundRow>,
+    row: &InboundRow,
+  ) -> ReplResult<()> {
+    if self.trigger_cfg.is_some() && self.active_txn.is_none() {
+      let _ = self.ensure_txn_rc().await?;
+    }
+    let mut runner = self.trigger.take();
+    let res = self.update_inner(relation, old, row, &mut runner).await;
+    self.trigger = runner;
+    res
+  }
+
+  async fn delete(&mut self, relation: &InboundRelation, key: &InboundRow) -> ReplResult<()> {
+    if self.trigger_cfg.is_some() && self.active_txn.is_none() {
+      let _ = self.ensure_txn_rc().await?;
+    }
+    let mut runner = self.trigger.take();
+    let res = self.delete_inner(relation, key, &mut runner).await;
+    self.trigger = runner;
+    res
+  }
+
+  async fn truncate(&mut self, rel_id_li: &[u32], _option: u8) -> ReplResult<()> {
+    if self.trigger_cfg.is_some() && self.active_txn.is_none() {
+      let _ = self.ensure_txn_rc().await?;
+    }
+    let mut runner = self.trigger.take();
+    let res = self.truncate_inner(rel_id_li, &mut runner).await;
+    self.trigger = runner;
+    res
+  }
+
+  async fn read_row(
+    &mut self,
+    relation: &InboundRelation,
+    key: &InboundRow,
+  ) -> ReplResult<Option<InboundRow>> {
+    let (meta, store) = self.target_table(relation)?;
+    if self
+      .tier2
+      .is_partitioned(self.org_id, self.db_id, meta.table_id)
+    {
+      let leaf_li = self.leaf_table_li(meta.table_id)?;
+      let handle_li: Vec<Handle> = leaf_li
+        .iter()
+        .map(|(leaf_meta, _)| self.extract_handle_from_row(relation, key, leaf_meta))
+        .collect::<ReplResult<_>>()?;
+      let txn_rc = self.ensure_txn_rc().await?;
+      let mut txn = txn_rc.lock().await;
+      for ((leaf_meta, leaf_store), leaf_handle) in leaf_li.iter().zip(handle_li) {
+        let proj = leaf_store.full_projection();
+        if let Some(stored) = leaf_store
+          .get(&mut *txn, &leaf_handle, &proj)
+          .await
+          .map_err(|err| ReplError::Hook(err.to_string()))?
+        {
+          return Ok(Some(Self::encode_inbound_row(
+            relation, leaf_meta, &stored,
+          )?));
+        }
+      }
+      return Ok(None);
+    }
+    let handle = self.extract_handle_from_row(relation, key, &meta)?;
+    let proj = store.full_projection();
+    let txn_rc = self.ensure_txn_rc().await?;
+    let mut txn = txn_rc.lock().await;
+    let Some(stored) = store
+      .get(&mut *txn, &handle, &proj)
+      .await
+      .map_err(|err| ReplError::Hook(err.to_string()))?
+    else {
+      return Ok(None);
+    };
+    Ok(Some(Self::encode_inbound_row(relation, &meta, &stored)?))
+  }
+
+  async fn copy_row(&mut self, raw: &[u8]) -> ReplResult<()> {
+    let rel = self.last_rel.clone().ok_or_else(|| {
+      ReplError::Protocol(String::from("COPY row arrived before relation metadata"))
+    })?;
+    if raw.is_empty() {
+      return Ok(());
+    }
+    let trimmed = raw.strip_suffix(b"\n").unwrap_or(raw);
+    for raw_line in trimmed.split(|byte| *byte == b'\n') {
+      let line = raw_line.strip_suffix(b"\r").unwrap_or(raw_line);
+      if line == b"\\." || (line.is_empty() && rel.col_li.len() != 1) {
+        continue;
+      }
+      let inbound_row = parse_text_copy_line(line, rel.col_li.len())?;
+      self.insert(&rel, &inbound_row).await?;
+    }
+    Ok(())
+  }
+
+  async fn set_session_replication_role(&mut self, replica: bool) -> ReplResult<()> {
+    let role = if replica {
+      ReplRole::Replica
+    } else {
+      ReplRole::Origin
+    };
+    self.repl_role = role;
+    if let Some(runner) = self.trigger.as_mut() {
+      runner.set_role(role);
+    }
+    Ok(())
+  }
+}

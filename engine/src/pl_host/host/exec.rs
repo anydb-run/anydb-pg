@@ -1,0 +1,371 @@
+//! SQL preparation, plan execution and utility statement dispatch.
+
+use super::{spi::is_set_constraints_sql, *};
+
+impl<B: KvClient> EmbedRoutineHost<B> {
+  /// Binds one SQL statement, caching the compiled plan by text.
+  pub(crate) fn prepare_sql(&self, sql: &str) -> PlResult<usize> {
+    if let Some(&id) = self.plan_cache.borrow().get(sql) {
+      return Ok(id);
+    }
+    let plan = {
+      let catalog = Rc::clone(&self.catalog.borrow());
+      let bind_ctx = self.bind_ctx.borrow().clone();
+      let role_ctx = self.role_ctx.get();
+      bind_sql(catalog.as_ref(), bind_ctx, role_ctx, sql)
+    }
+    .map_err(|err| PlError::raise(err.sqlstate(), err.to_string()))?;
+    let mut plan_li = self.plan_li.borrow_mut();
+    let id = plan_li.len();
+    plan_li.push(Rc::new(plan));
+    drop(plan_li);
+    self.plan_cache.borrow_mut().insert(sql.to_owned(), id);
+    Ok(id)
+  }
+
+  /// Executes one prepared statement with bound parameters.
+  pub(crate) async fn execute_plan(
+    &self,
+    plan_id: usize,
+    param_li: Vec<OwnedDatum>,
+  ) -> PlResult<SqlOutcome> {
+    let Some(plan) = self.plan_li.borrow().get(plan_id).cloned() else {
+      return Err(PlError::raise("XX000", "unknown PL/pgSQL prepared plan"));
+    };
+    self.execute_bound(plan, param_li).await
+  }
+
+  /// Executes one bound plan against the live transaction on the trampoline.
+  pub(crate) async fn execute_bound(
+    &self,
+    plan: Rc<PlanIr>,
+    param_li: Vec<OwnedDatum>,
+  ) -> PlResult<SqlOutcome> {
+    // Table privileges are enforced before the plan reaches storage. A plan
+    // may pre-run data-modifying CTEs, so checking inside the executor would
+    // let an unauthorized target be written before the violation surfaced.
+    {
+      let auth = self.auth.borrow();
+      let catalog = self.catalog.borrow();
+      let transition = self.transition_table_map.borrow();
+      check_plan_table_priv_with_transition(
+        &self.engine,
+        &auth,
+        Some(catalog.as_ref()),
+        &plan,
+        transition.as_deref(),
+      )
+      .map_err(pl_diag)?;
+    }
+    let owned = self.owned_bridge();
+    let trampoline = self.trampoline.clone();
+    trampoline
+      .run_boxed(Box::pin(async move {
+        let ctx = owned.as_bridge();
+        match plan.stmt_kind() {
+          StmtKind::Select => {
+            let output_li = plan.output_li().to_vec();
+            let name_li = plan.name_li().to_vec();
+            let row_li = execute_query_plan_rc(&ctx, plan, param_li, None)
+              .await
+              .map_err(pl_diag)?;
+            let column_li = column_desc(&output_li, &name_li);
+            let tag = format!("SELECT {}", row_li.len());
+            Ok(SqlOutcome {
+              tag,
+              column_li,
+              row_li,
+            })
+          }
+          StmtKind::Insert | StmtKind::Update | StmtKind::Delete | StmtKind::Merge => {
+            let root = plan.root();
+            let out = run_dml(&ctx, &plan, root, &param_li, false)
+              .await
+              .map_err(pl_diag)?;
+            let column_li = column_desc(plan.output_li(), plan.name_li());
+            let tag = match plan.stmt_kind() {
+              StmtKind::Insert => format!("INSERT 0 {}", out.affected_cnt),
+              StmtKind::Update => format!("UPDATE {}", out.affected_cnt),
+              StmtKind::Delete => format!("DELETE {}", out.affected_cnt),
+              StmtKind::Merge => format!("MERGE {}", out.affected_cnt),
+              _ => out.tag,
+            };
+            Ok(SqlOutcome {
+              tag,
+              column_li,
+              row_li: out.row_li,
+            })
+          }
+          StmtKind::Ddl => Err(PlError::raise(
+            "0A000",
+            "DDL plan reached the routine execution path",
+          )),
+          StmtKind::Explain => Err(PlError::raise(
+            "0A000",
+            "EXPLAIN is not supported inside a routine",
+          )),
+          StmtKind::Copy => Err(PlError::raise(
+            "0A000",
+            "COPY is not supported inside a routine",
+          )),
+        }
+      }))
+      .await
+  }
+
+  /// Reloads the database scope and refreshes the cached binder catalog when evicted.
+  async fn ensure_live_catalog(&self) -> PlResult<()> {
+    let (org_id, db_id) = {
+      let auth = self.auth.borrow();
+      (auth.org_id, auth.db_id)
+    };
+    let cold = self
+      .engine
+      .ensure_db_loaded(org_id, db_id, self.budget)
+      .await
+      .map_err(|err| PlError::raise("XX000", err.to_string()))?;
+    if cold {
+      let catalog = self.reload_catalog().map_err(pl_diag)?;
+      self.refresh_catalog(catalog);
+      return Ok(());
+    }
+    // A loader that finds no stored descriptor evicts the scope and reports
+    // `false`; skipping the check here would misreport the removed database as
+    // a missing object or routine.
+    if self
+      .engine
+      .catalog
+      .dir
+      .borrow()
+      .database_meta(org_id, db_id)
+      .is_none()
+    {
+      return Err(pl_diag(self.undefined_db_error()));
+    }
+    Ok(())
+  }
+
+  /// Executes one SQL statement, including utility commands and nested routines.
+  pub(crate) async fn execute_sql(
+    &mut self,
+    sql: &str,
+    param_li: &[OwnedDatum],
+  ) -> PlResult<SqlOutcome> {
+    self.ensure_live_catalog().await?;
+    if is_set_constraints_sql(sql) {
+      return self.execute_set_constraints(sql.to_owned()).await;
+    }
+    if is_pl_utility_ddl(sql) {
+      return self.execute_ddl(sql.to_owned()).await;
+    }
+    if let Some(outcome) = self.try_execute_nested_routine(sql, param_li).await? {
+      return Ok(outcome);
+    }
+    let plan_id = self.prepare_sql(sql)?;
+    self.execute_plan(plan_id, param_li.to_vec()).await
+  }
+
+  /// Executes `SET CONSTRAINTS ...` inside a PL/pgSQL routine or trigger.
+  async fn execute_set_constraints(&self, sql: String) -> PlResult<SqlOutcome> {
+    let mut host = self.clone();
+    let trampoline = self.trampoline.clone();
+    trampoline
+      .run_boxed(Box::pin(async move {
+        let engine = Rc::clone(&host.engine);
+        let after_trigger = Rc::clone(&host.after_trigger);
+        let (org_id, db_id) = {
+          let auth = host.auth.borrow();
+          (auth.org_id, auth.db_id)
+        };
+        let budget = host.budget;
+        let abort = host.abort.clone();
+        engine
+          .tier2
+          .apply_set_constraints(
+            &engine,
+            SetConstraintsReq {
+              org_id,
+              db_id,
+              after_trigger: &after_trigger,
+              host: &mut host,
+              sql: &sql,
+              budget,
+              abort: &abort,
+            },
+          )
+          .await
+          .map_err(|err| PlError::raise(err.sqlstate_code(), err.to_string()))?;
+        Ok(SqlOutcome::tagged("SET CONSTRAINTS"))
+      }))
+      .await
+  }
+
+  /// Executes one DDL/utility statement through the shared DDL dispatcher.
+  async fn execute_ddl(&self, sql: String) -> PlResult<SqlOutcome> {
+    let host = self.clone();
+    let owned = self.owned_bridge();
+    let trampoline = self.trampoline.clone();
+    trampoline
+      .run_boxed(Box::pin(async move {
+        let ctx = owned.as_bridge();
+        let plugin = PluginDdl {
+          engine: ctx.engine,
+          auth: ctx.auth,
+          txn: None,
+          budget: ctx.budget,
+        };
+        let tag = try_exec_ddl(
+          plugin,
+          Some(Rc::clone(&ctx.txn)),
+          owned.catalog.as_ref(),
+          Some(&ctx),
+          &sql,
+          true,
+        )
+        .await
+        .map_err(pl_diag)?
+        .ok_or_else(|| PlError::raise("0A000", "unsupported utility statement in routine"))?;
+        host.ddl_changed.set(true);
+        host.fk_ref_cache.borrow_mut().clear();
+        // A same-transaction DDL may advance descriptors, so reload the catalog
+        // before binding later statements against stale metadata. A reload
+        // failure is a real database error, not a stale catalog to ignore.
+        let catalog = host.reload_catalog().map_err(pl_diag)?;
+        host.refresh_catalog(catalog);
+        Ok(SqlOutcome::tagged(tag))
+      }))
+      .await
+  }
+
+  /// Rebuilds the binder catalog from the live directory.
+  ///
+  /// The caller has already run `ensure_db_loaded`, so the authoritative
+  /// `DatabaseMeta` is resident; a missing row is a real database error rather
+  /// than a reason to fabricate a default descriptor.
+  fn reload_catalog(&self) -> PgResult<Rc<EmbedCatalog>> {
+    let (org_id, db_id, role_id) = {
+      let auth = self.auth.borrow();
+      (auth.org_id, auth.db_id, auth.role_id)
+    };
+    let db = self
+      .engine
+      .catalog
+      .dir
+      .borrow()
+      .database_meta(org_id, db_id)
+      .cloned()
+      .ok_or_else(|| self.undefined_db_error())?;
+    Ok(Rc::new(self.engine.build_catalog_snapshot(
+      org_id,
+      db_id,
+      db,
+      role_id,
+      u32::try_from(self.backend_pid).ok().filter(|pid| *pid != 0),
+    )))
+  }
+
+  /// The `3D000` diagnostic for a database missing from the live directory.
+  fn undefined_db_error(&self) -> Box<anydb_pg_err::PgDiag> {
+    let db_name = self.auth.borrow().db_name.clone();
+    pg_error(
+      SQLSTATE_UNDEFINED_DATABASE,
+      format!("database \"{db_name}\" does not exist"),
+    )
+  }
+
+  /// Opens the live streaming cursor of one query.
+  pub(crate) async fn open_query_cursor(
+    &self,
+    sql: &str,
+    param_li: &[OwnedDatum],
+  ) -> PlResult<EmbedCursor<B>> {
+    let sql_owned = sql.to_owned();
+    let param_owned = param_li.to_vec();
+    let mut host = self.clone();
+    let trampoline = self.trampoline.clone();
+    trampoline
+      .run_boxed(Box::pin(async move {
+        host.ensure_live_catalog().await?;
+        if let Some(outcome) = host
+          .try_execute_nested_routine(&sql_owned, &param_owned)
+          .await?
+        {
+          return Ok(EmbedCursor::rows(outcome));
+        }
+        let plan = {
+          let catalog = Rc::clone(&host.catalog.borrow());
+          let bind_ctx = host.bind_ctx.borrow().clone();
+          let role_ctx = host.role_ctx.get();
+          Rc::new(
+            bind_sql(catalog.as_ref(), bind_ctx, role_ctx, &sql_owned)
+              .map_err(|err| PlError::raise(err.sqlstate(), err.to_string()))?,
+          )
+        };
+        if plan.stmt_kind() != StmtKind::Select {
+          let outcome = host.execute_bound(plan, param_owned).await?;
+          return Ok(EmbedCursor::rows(outcome));
+        }
+        // The stream pre-runs data-modifying CTEs before compiling the query, so
+        // the privilege guard must run before the stream is built.
+        {
+          let auth = host.auth.borrow();
+          let catalog = host.catalog.borrow();
+          let transition = host.transition_table_map.borrow();
+          check_plan_table_priv_with_transition(
+            &host.engine,
+            &auth,
+            Some(catalog.as_ref()),
+            &plan,
+            transition.as_deref(),
+          )
+          .map_err(pl_diag)?;
+        }
+        let col_name_li = Rc::new(
+          plan
+            .output_li()
+            .iter()
+            .map(|out| {
+              plan
+                .name_li()
+                .get(out.name_id as usize)
+                .map_or_else(String::new, |name| name.as_str().to_owned())
+            })
+            .collect::<Vec<_>>(),
+        );
+        let col_ty_li = Rc::new(
+          plan
+            .output_li()
+            .iter()
+            .map(|out| out.sql_type)
+            .collect::<Vec<_>>(),
+        );
+        let col_tymod_li = Rc::new(
+          plan
+            .output_li()
+            .iter()
+            .map(|out| out.type_mod)
+            .collect::<Vec<_>>(),
+        );
+        let owned = host.owned_bridge();
+        let ctx = owned.as_bridge();
+        let stream = prepare_query_stream_rc(
+          &ctx,
+          plan,
+          param_owned,
+          StreamInit {
+            explicit: true,
+            max_row: None,
+            schema_fence: None,
+            fence_armed: false,
+            col_name_li: Rc::clone(&col_name_li),
+            col_ty_li,
+            col_tymod_li,
+          },
+        )
+        .await
+        .map_err(pl_diag)?;
+        Ok(EmbedCursor::stream(stream, col_name_li))
+      }))
+      .await
+  }
+}

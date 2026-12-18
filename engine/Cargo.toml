@@ -1,0 +1,114 @@
+[package]
+name = "anydb_pg_engine"
+description = "PostgreSQL 19 embedded engine: catalog, sessions, DDL, DML, replication, routines and tier-2 state"
+keywords = ["postgresql", "engine", "tikv", "embedded", "thread-per-core"]
+categories = ["database"]
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[features]
+default = []
+builtin_all = [
+  "pg_trgm",
+  "pgcrypto",
+  "uuid_ossp",
+  "citext",
+  "unaccent",
+  "fuzzystrmatch",
+  "pgvector",
+  "hstore",
+  "pgext"
+]
+# The native C-ABI host is optional: enabling it links `anydb_pg_abi` and
+# advertises native discovery to the built-in plugin set.
+pg_abi = ["dep:anydb_pg_abi", "anydb_plugin/pg_abi"]
+pg_trgm = ["anydb_plugin/pg_trgm"]
+pgcrypto = ["anydb_plugin/pgcrypto"]
+uuid_ossp = ["anydb_plugin/uuid_ossp"]
+citext = ["anydb_plugin/citext"]
+unaccent = ["anydb_plugin/unaccent"]
+fuzzystrmatch = ["anydb_plugin/fuzzystrmatch"]
+pgvector = ["anydb_plugin/pgvector"]
+hstore = ["anydb_plugin/hstore"]
+pgext = ["anydb_plugin/pgext"]
+
+[dependencies]
+# `hio_time` has no standalone crate: the facade exposes the clock and timers
+# as `hio::time`.
+hio = { workspace = true, default-features = false, features = [
+  "chan",
+  "fs",
+  "sync",
+  "mesh"
+] }
+hio_mesh.workspace = true
+hio_sync.workspace = true
+hipstr.workspace = true
+ihash.workspace = true
+itoa.workspace = true
+log.workspace = true
+zmij.workspace = true
+anydb_autoid.workspace = true
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_cdc.workspace = true
+anydb_ddl.workspace = true
+anydb_engine_spi = { workspace = true, features = ["server"] }
+anydb_exec.workspace = true
+anydb_expr.workspace = true
+anydb_fts.workspace = true
+anydb_fts_core.workspace = true
+anydb_gen.workspace = true
+anydb_index.workspace = true
+anydb_kv.workspace = true
+anydb_kv_proto.workspace = true
+anydb_net.workspace = true
+anydb_pg_parser.workspace = true
+anydb_partition.workspace = true
+anydb_pg_abi = { workspace = true, optional = true }
+anydb_pg_binder.workspace = true
+anydb_pg_err.workspace = true
+anydb_pg_proto.workspace = true
+anydb_pg_repl.workspace = true
+anydb_pg_server.workspace = true
+anydb_plan.workspace = true
+anydb_plugin = { workspace = true, default-features = false }
+anydb_plugin_spi.workspace = true
+anydb_pg_plpgsql.workspace = true
+anydb_runtime.workspace = true
+anydb_sql_dialect.workspace = true
+anydb_sql_ir.workspace = true
+anydb_sql_vm.workspace = true
+anydb_store.workspace = true
+anydb_pg_sysview.workspace = true
+anydb_org.workspace = true
+anydb_trigger.workspace = true
+anydb_tuple.workspace = true
+anydb_usage.workspace = true
+
+[dev-dependencies]
+anydb_kv_mock.workspace = true
+anydb_runtime_mock.workspace = true
+hio = { workspace = true, features = ["mock", "net", "tcp", "sync"] }
+
+[[test]]
+name = "plugin_abi"
+path = "tests/plugin_abi.rs"
+required-features = ["pg_abi"]
+
+[[test]]
+name = "vector"
+path = "tests/vector.rs"
+required-features = ["pgvector"]
+
+[[test]]
+name = "pgext"
+path = "tests/pgext.rs"
+required-features = ["pgext"]

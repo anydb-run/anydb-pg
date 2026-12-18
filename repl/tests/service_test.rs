@@ -1,0 +1,514 @@
+//! Command handler, slot failover and lease lifetime.
+
+use core::cell::RefCell;
+use std::rc::Rc;
+
+use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
+use anydb_catalog::TableMeta;
+use anydb_engine_spi::SessionIdentity;
+use anydb_pg_proto::{PgOutputVersion, ReplHandlerSpi, ReplMsg, ReplOutcome, ReplStreamSpi};
+use anydb_pg_repl::{
+  ChangeBatch, LsnTsoCodec, Origin, PgReplService, PgReplStream, ReplBackend, ReplConfig,
+  ReplWrite, Result, SlotState, SnapshotRecord, StreamSetup, StreamingMode, service_id, slot_id,
+  slot_key, snapshot_key, system_id,
+};
+use hio::MockRuntime;
+use hio_sync::AbortSource;
+use ihash::HashMap;
+
+type SafePointRecord = (Vec<u8>, u64, i64);
+
+#[derive(Default)]
+struct MockState {
+  row_map: HashMap<Vec<u8>, Vec<u8>>,
+  safe_li: Vec<SafePointRecord>,
+  del_safe_li: Vec<String>,
+  atomic_fail: bool,
+  tso: u64,
+}
+
+#[derive(Clone, Default)]
+struct MockBackend {
+  inner: Rc<RefCell<MockState>>,
+}
+
+impl MockBackend {
+  fn new() -> Self {
+    Self::default()
+  }
+
+  fn set_tso(&self, ts: u64) {
+    self.inner.borrow_mut().tso = ts;
+  }
+
+  fn stored(&self, key: &[u8]) -> Option<Vec<u8>> {
+    self.inner.borrow().row_map.get(key).cloned()
+  }
+
+  fn safe_li(&self) -> Vec<SafePointRecord> {
+    self.inner.borrow().safe_li.clone()
+  }
+
+  fn del_safe_li(&self) -> Vec<String> {
+    self.inner.borrow().del_safe_li.clone()
+  }
+
+  fn fail_next_atomic(&self) {
+    self.inner.borrow_mut().atomic_fail = true;
+  }
+}
+
+impl ReplBackend for MockBackend {
+  fn keyspace_id(&self) -> u32 {
+    3
+  }
+
+  fn cluster_id(&self) -> u64 {
+    9
+  }
+
+  async fn current_tso(&self) -> Result<u64> {
+    Ok(self.inner.borrow().tso)
+  }
+
+  async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
+    Ok(self.inner.borrow().row_map.get(key).cloned())
+  }
+
+  async fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
+    self
+      .inner
+      .borrow_mut()
+      .row_map
+      .insert(key.to_vec(), value.to_vec());
+    Ok(())
+  }
+
+  async fn compare_and_put(&self, key: &[u8], expected: Option<&[u8]>, new: &[u8]) -> Result<bool> {
+    let mut state = self.inner.borrow_mut();
+    if state.row_map.get(key).map(Vec::as_slice) != expected {
+      return Ok(false);
+    }
+    state.row_map.insert(key.to_vec(), new.to_vec());
+    Ok(true)
+  }
+
+  async fn delete(&self, key: &[u8]) -> Result<()> {
+    self.inner.borrow_mut().row_map.remove(key);
+    Ok(())
+  }
+
+  async fn write_atomic(
+    &self,
+    guard_li: &[(Vec<u8>, Option<Vec<u8>>)],
+    write_li: &[ReplWrite],
+  ) -> Result<bool> {
+    let mut state = self.inner.borrow_mut();
+    if state.atomic_fail {
+      state.atomic_fail = false;
+      return Ok(false);
+    }
+    for (key, expected) in guard_li {
+      if state.row_map.get(key) != expected.as_ref() {
+        return Ok(false);
+      }
+    }
+    for write in write_li {
+      match write {
+        ReplWrite::Put { key, value } => {
+          state.row_map.insert(key.clone(), value.clone());
+        }
+        ReplWrite::Delete { key } => {
+          state.row_map.remove(key);
+        }
+      }
+    }
+    Ok(true)
+  }
+
+  async fn poll(&mut self, _checkpoint_ts: u64) -> Result<Option<ChangeBatch>> {
+    Ok(None)
+  }
+
+  async fn table(&self, _phys_table_id: i64, _scope_id: Option<u64>) -> Result<Option<TableMeta>> {
+    Ok(None)
+  }
+
+  async fn schema_name(&self, _schema_id: u64) -> Result<String> {
+    Ok("public".into())
+  }
+
+  async fn update_service_safe_point(
+    &self,
+    service_id: &str,
+    safe_point: u64,
+    ttl: i64,
+  ) -> Result<()> {
+    self
+      .inner
+      .borrow_mut()
+      .safe_li
+      .push((service_id.as_bytes().to_vec(), safe_point, ttl));
+    Ok(())
+  }
+
+  async fn delete_service_safe_point(&self, service_id: &str) -> Result<()> {
+    self
+      .inner
+      .borrow_mut()
+      .del_safe_li
+      .push(service_id.to_owned());
+    Ok(())
+  }
+
+  async fn publication_oid_li(&self, _name_li: &[String]) -> Result<Option<Vec<u32>>> {
+    Ok(None)
+  }
+}
+
+fn config() -> ReplConfig {
+  ReplConfig::new(OrgId::new(1), DatabaseId::new(1), "app")
+}
+
+fn session(can_replicate: bool) -> SessionIdentity {
+  SessionIdentity {
+    user_id: None,
+    engine: EngineKind::Pg,
+    org_id: OrgId::new(1),
+    org_name: "org".into(),
+    db_id: DatabaseId::new(1),
+    db_name: "app".into(),
+    role_id: RoleId::new(1),
+    role_name: "repl".into(),
+    scope: RoleScope::ClusterSuperuser,
+    is_superuser: can_replicate,
+    can_replicate,
+    require_tls: false,
+    org_ceiling: TimeoutCeiling::default(),
+    db_ceiling: TimeoutCeiling::default(),
+    role_ceiling: TimeoutCeiling::default(),
+  }
+}
+
+fn stream_setup() -> StreamSetup {
+  StreamSetup {
+    version: PgOutputVersion::V4,
+    origin: Origin::None,
+    publication_oid_li: None,
+    binary: false,
+    streaming: StreamingMode::Off,
+    two_phase: false,
+    logical_message: false,
+    start_lsn: 0,
+  }
+}
+
+#[test]
+fn standby_status_persists_the_slot_and_safe_point() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  let cfg = config();
+  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  slot
+    .acknowledge(LsnTsoCodec::commit_lsn(200))
+    .expect("confirmed");
+  slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
+  let key = slot_key(1, 1, "slot_a");
+  backend
+    .inner
+    .borrow_mut()
+    .row_map
+    .insert(key.clone(), slot.encode());
+
+  let mut stream = PgReplStream::new(backend.clone(), cfg, slot, stream_setup());
+  let mut body = Vec::new();
+  ReplMsg::StandbyStatusUpdate {
+    write_lsn: 400,
+    flush_lsn: 400,
+    apply_lsn: 400,
+    reply_time: 0,
+    reply_requested: false,
+  }
+  .encode(&mut body)
+  .expect("encode");
+  runtime
+    .block_on(async {
+      let abort = AbortSource::new().token();
+      stream.on_standby_status(&body, &abort).await
+    })
+    .expect("status");
+
+  let stored = backend.stored(&key).expect("persisted slot");
+  let decoded = SlotState::decode(&stored).expect("decode");
+  assert_eq!(decoded.confirmed_commit_ts, 200);
+  assert_eq!(decoded.confirmed_flush_lsn, 400);
+  let safe_li = backend.safe_li();
+  assert_eq!(safe_li.len(), 1);
+  assert_eq!(safe_li[0].0, service_id(3, slot_id("slot_a")).into_bytes());
+  assert_eq!(safe_li[0].1, 199);
+}
+
+#[test]
+fn handler_serves_identify_create_read_start_and_drop() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  backend.set_tso(1_000);
+  let mut service = PgReplService::new(backend.clone(), config());
+  let session = session(true);
+  let abort = AbortSource::new().token();
+
+  runtime.block_on(async {
+    service.assert_startup().await.expect("startup assert");
+    let outcome = service
+      .handle_command(&session, "IDENTIFY_SYSTEM", TimeoutBudget::empty(), &abort)
+      .await
+      .expect("identify");
+    let ReplOutcome::RowSet { row_li, tag, .. } = outcome else {
+      panic!("expected rows");
+    };
+    assert_eq!(tag, "IDENTIFY_SYSTEM");
+    let system_raw = row_li
+      .first()
+      .and_then(|row| row.first())
+      .and_then(|value| *value)
+      .expect("systemid");
+    assert_eq!(
+      String::from_utf8_lossy(system_raw),
+      system_id(9, 3).to_string()
+    );
+    drop(row_li);
+
+    let outcome = service
+      .handle_command(
+        &session,
+        "CREATE_REPLICATION_SLOT \"slot_a\" LOGICAL pgoutput \
+         (SNAPSHOT 'export', TWO_PHASE)",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("create");
+    let ReplOutcome::RowSet { row_li, .. } = outcome else {
+      panic!("expected rows");
+    };
+    assert_eq!(row_li.len(), 1);
+    drop(row_li);
+    let key = slot_key(1, 1, "slot_a");
+    let raw = backend.stored(&key).expect("slot stored");
+    let slot = SlotState::decode(&raw).expect("decode slot");
+    assert!(slot.two_phase);
+    assert_eq!(slot.snapshot_ts, 1_000);
+    assert!(
+      service
+        .handle_command(
+          &session,
+          "CREATE_REPLICATION_SLOT \"slot_a\" LOGICAL pgoutput (SNAPSHOT 'export')",
+          TimeoutBudget::empty(),
+          &abort,
+        )
+        .await
+        .is_err()
+    );
+
+    let outcome = service
+      .handle_command(
+        &session,
+        "READ_REPLICATION_SLOT slot_a",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("read");
+    assert!(matches!(&outcome, ReplOutcome::RowSet { .. }));
+    drop(outcome);
+
+    let outcome = service
+      .handle_command(
+        &session,
+        "START_REPLICATION SLOT slot_a LOGICAL 0/0 (proto_version '4', origin 'none')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("start");
+    let ReplOutcome::Stream(mut stream) = outcome else {
+      panic!("expected stream");
+    };
+    stream.finish(&abort).await.expect("finish");
+    drop(stream);
+
+    let outcome = service
+      .handle_command(
+        &session,
+        "DROP_REPLICATION_SLOT slot_a",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("drop");
+    assert!(matches!(outcome, ReplOutcome::Done { .. }));
+    drop(outcome);
+    assert!(backend.stored(&key).is_none());
+  });
+}
+
+#[test]
+fn handler_rejects_session_without_replication() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  let mut service = PgReplService::new(backend, config());
+  let abort = AbortSource::new().token();
+  let denied = session(false);
+  runtime.block_on(async {
+    assert!(
+      service
+        .handle_command(&denied, "IDENTIFY_SYSTEM", TimeoutBudget::empty(), &abort,)
+        .await
+        .is_err()
+    );
+  });
+}
+
+#[test]
+fn slot_created_on_one_core_starts_on_another() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  backend.set_tso(1_000);
+  let mut first_cfg = config();
+  first_cfg.owner_id = 11;
+  let mut second_cfg = config();
+  second_cfg.owner_id = 22;
+  let mut first = PgReplService::new(backend.clone(), first_cfg);
+  let mut second = PgReplService::new(backend.clone(), second_cfg);
+  let session = session(true);
+  let abort = AbortSource::new().token();
+  runtime.block_on(async {
+    first
+      .handle_command(
+        &session,
+        "CREATE_REPLICATION_SLOT \"slot_a\" LOGICAL pgoutput (SNAPSHOT 'export')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("create");
+    let key = slot_key(1, 1, "slot_a");
+    let raw = backend.stored(&key).expect("slot stored");
+    let slot = SlotState::decode(&raw).expect("decode slot");
+    // Creation owns epoch 1 but leaves the lease free for another core.
+    assert_eq!(slot.lease_epoch, 1);
+    assert_eq!(slot.lease_owner, 0);
+    let snapshot_raw = backend
+      .stored(&snapshot_key(1, 1, "slot_a"))
+      .expect("snapshot stored");
+    let snapshot = SnapshotRecord::decode(&snapshot_raw).expect("decode snapshot");
+    assert_eq!(snapshot.owner_lease, 1);
+
+    let outcome = second
+      .handle_command(
+        &session,
+        "START_REPLICATION SLOT slot_a LOGICAL 0/0 (proto_version '4', origin 'none')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("start on another core");
+    let ReplOutcome::Stream(mut stream) = outcome else {
+      panic!("expected stream");
+    };
+    stream.finish(&abort).await.expect("finish");
+  });
+}
+
+#[test]
+fn dropped_stream_releases_the_slot_lease() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  backend.set_tso(1_000);
+  let mut service = PgReplService::new(backend.clone(), config());
+  let session = session(true);
+  let abort = AbortSource::new().token();
+  runtime.block_on(async {
+    service
+      .handle_command(
+        &session,
+        "CREATE_REPLICATION_SLOT \"slot_a\" LOGICAL pgoutput (SNAPSHOT 'export')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("create");
+    let key = slot_key(1, 1, "slot_a");
+    let outcome = service
+      .handle_command(
+        &session,
+        "START_REPLICATION SLOT slot_a LOGICAL 0/0 (proto_version '4', origin 'none')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("start");
+    let ReplOutcome::Stream(stream) = outcome else {
+      panic!("expected stream");
+    };
+    let acquired = SlotState::decode(&backend.stored(&key).expect("slot")).expect("decode");
+    assert_ne!(acquired.lease_owner, 0);
+    drop(stream);
+    for _ in 0..8 {
+      hio::yield_now().await;
+    }
+    let released = SlotState::decode(&backend.stored(&key).expect("slot")).expect("decode");
+    assert_eq!(released.lease_owner, 0);
+  });
+}
+
+#[test]
+fn temp_slot_delete_keeps_safe_point_when_cas_loses() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  backend.set_tso(1_000);
+  let mut service = PgReplService::new(backend.clone(), config());
+  let abort = AbortSource::new().token();
+  let session = session(true);
+  runtime.block_on(async {
+    service
+      .handle_command(
+        &session,
+        "CREATE_REPLICATION_SLOT \"slot_t\" TEMPORARY LOGICAL pgoutput (SNAPSHOT 'export')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("create");
+    assert!(service.has_temporary_slot());
+    let key = slot_key(1, 1, "slot_t");
+    // The guarded delete loses against a concurrent takeover: the slot row and
+    // the new owner's PD safe point must both survive.
+    backend.fail_next_atomic();
+    service.cleanup().await;
+    assert!(
+      backend.stored(&key).is_some(),
+      "slot must survive a lost CAS"
+    );
+    assert!(
+      backend.del_safe_li().is_empty(),
+      "a lost CAS must not drop the safe point"
+    );
+    // The failed delete is dropped from the connection list (the slot belongs
+    // to the new owner now), so a later successful delete must still remove the
+    // row and its safe point exactly once.
+    service
+      .handle_command(
+        &session,
+        "CREATE_REPLICATION_SLOT \"slot_u\" TEMPORARY LOGICAL pgoutput (SNAPSHOT 'export')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("create second");
+    service.cleanup().await;
+    assert!(backend.stored(&slot_key(1, 1, "slot_u")).is_none());
+    assert!(backend.stored(&key).is_some());
+    assert_eq!(backend.del_safe_li().len(), 1);
+  });
+}

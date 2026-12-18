@@ -1,0 +1,70 @@
+//! Slot persistence, lease fencing and safe-point naming.
+
+use anydb_pg_repl::{
+  LsnTsoCodec, SlotState, SnapshotRecord, TSO_ORDER_MASK, safe_point, service_id, slot_id, slot_key,
+};
+
+#[test]
+fn slot_state_round_trip_encoding() {
+  let mut state = SlotState::new("slot_a", "pgoutput", 0);
+  state.acquire(7, 100, 1_000).expect("acquire");
+  state.two_phase = true;
+  state.failover = true;
+  state.snapshot_ts = 55;
+  state.acknowledge(LsnTsoCodec::end_lsn(9)).expect("ack");
+  let encoded = state.encode();
+  let decoded = SlotState::decode(&encoded).expect("decode");
+  assert_eq!(decoded, state);
+  assert_eq!(decoded.confirmed_commit_ts, 9);
+  assert_eq!(decoded.confirmed_flush_lsn, LsnTsoCodec::end_lsn(9));
+}
+
+#[test]
+fn lease_fencing_rejects_a_second_live_owner() {
+  let mut state = SlotState::new("slot_a", "pgoutput", 0);
+  state.acquire(1, 100, 50).expect("first owner");
+  assert_eq!(state.lease_epoch, 1);
+  assert!(state.acquire(2, 120, 50).is_err());
+  state.acquire(1, 160, 50).expect("expired lease");
+  assert_eq!(state.lease_epoch, 2);
+  assert!(state.check_epoch(1).is_err());
+  state.check_epoch(2).expect("current epoch");
+}
+
+#[test]
+fn subscriber_acknowledgement_is_monotonic() {
+  let mut state = SlotState::new("slot_a", "pgoutput", 0);
+  state.acknowledge(LsnTsoCodec::end_lsn(20)).expect("ack");
+  state
+    .acknowledge(LsnTsoCodec::end_lsn(10))
+    .expect("stale ack");
+  assert_eq!(state.confirmed_commit_ts, 20);
+  // With 63 order bits every u64 LSN maps to a commit position; only the
+  // reserved commit tag at position zero is invalid.
+  assert_eq!(
+    LsnTsoCodec::lsn_to_commit_ts(u64::MAX).expect("max lsn"),
+    TSO_ORDER_MASK
+  );
+  assert!(LsnTsoCodec::lsn_to_commit_ts(1).is_err());
+}
+
+#[test]
+fn service_identifier_is_keyspace_namespaced() {
+  let name = service_id(3, 42);
+  assert_eq!(name, "anydb_ks3_pg_slot_42");
+  assert_eq!(
+    slot_key(1, 2, "slot_a"),
+    anydb_catalog::repl_slot_key(1, 2, slot_id("slot_a"))
+  );
+  assert_eq!(safe_point(10), 9);
+  assert_eq!(safe_point(0), 0);
+}
+
+#[test]
+fn snapshot_record_round_trip_and_expiry() {
+  let record = SnapshotRecord::new("slot_a", 77, 3, 1_000, 5);
+  assert!(record.is_live(999));
+  assert!(!record.is_live(1_000));
+  let decoded = SnapshotRecord::decode(&record.encode()).expect("decode");
+  assert_eq!(decoded, record);
+}

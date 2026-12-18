@@ -1,0 +1,548 @@
+//! Table-lock resolution, acquisition and `LOCK TABLE` statement execution.
+
+use std::{rc::Rc, time::Duration};
+
+use anydb_base::TimeoutKind;
+use anydb_catalog::{LockWake, MeshLockWake, TableLockAcquire, TableLockHolderId, TableLockScope};
+use anydb_kv::KvClient;
+use anydb_pg_err::{
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_QUERY_CANCELED,
+  SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_TABLE,
+};
+use anydb_pg_parser::{AstArena, Node, NodeId, NodeList, Stmt, StmtId, TableLockMode};
+use hio::{Either, select, time::timeout};
+use hio_sync::AbortToken;
+use ihash::HashMap;
+
+use super::{
+  super::{prelude::*, *},
+  collect::statement_lock_reqs,
+  state::{
+    ActiveTableLock, TableLockKey, local_has_mode, local_push_active, local_set_mode, mode_rank,
+    stronger_mode,
+  },
+};
+use crate::{
+  engine::{
+    EmbedCatalog, EngineCtx, PRIV_DELETE, PRIV_INSERT, PRIV_SELECT, PRIV_TRUNCATE, PRIV_UPDATE,
+  },
+  sql::exec_bridge::check_one_table_priv,
+};
+
+/// Builds the `55P03` diagnostic of an unavailable relation lock.
+fn lock_not_available(rel_name: &str) -> Box<PgDiag> {
+  pg_error(
+    SQLSTATE_LOCK_NOT_AVAILABLE,
+    format!("could not obtain lock on relation \"{rel_name}\""),
+  )
+}
+
+/// Builds the timeout diagnostic of a table-lock wait.
+fn lock_timeout_diag(kind: TimeoutKind, rel_name: &str) -> Box<PgDiag> {
+  if kind == TimeoutKind::Lock {
+    pg_error(
+      SQLSTATE_LOCK_NOT_AVAILABLE,
+      format!("canceling statement due to lock timeout on relation \"{rel_name}\""),
+    )
+  } else {
+    pg_error(kind.sqlstate(), kind.message())
+  }
+}
+
+/// Builds the cancel diagnostic of a table-lock wait.
+fn lock_cancel_diag() -> Box<PgDiag> {
+  pg_error(
+    SQLSTATE_QUERY_CANCELED,
+    "canceling statement due to user request",
+  )
+}
+
+/// Arms the per-statement lock deadline when the transaction has none.
+fn arm_lock_budget(budget: TimeoutBudget, lock_ms: u64) -> TimeoutBudget {
+  if budget.lock_deadline.is_some() || lock_ms == 0 {
+    return budget;
+  }
+  let deadline = Instant::now().checked_add(Duration::from_millis(lock_ms));
+  budget.with_lock_deadline(deadline)
+}
+
+/// Waits for a table-lock change or the statement deadline / cancel signal.
+async fn wait_for_wake(
+  wake: &MeshLockWake,
+  epoch: u64,
+  budget: TimeoutBudget,
+  cancel: Option<&AbortToken>,
+  rel_name: &str,
+) -> PgResult<()> {
+  let wait = wake.wait_for_change_since(epoch);
+  match (budget.remaining_dur(Instant::now()), cancel) {
+    (Some(remain), Some(token)) => match select(timeout(remain, wait), token.aborted()).await {
+      Either::Left(Ok(_)) => Ok(()),
+      Either::Left(Err(_)) => {
+        let kind = budget.expired_kind_or_default(Instant::now(), TimeoutKind::Lock);
+        Err(lock_timeout_diag(kind, rel_name))
+      }
+      Either::Right(()) => Err(lock_cancel_diag()),
+    },
+    (Some(remain), None) => match timeout(remain, wait).await {
+      Ok(_) => Ok(()),
+      Err(_) => {
+        let kind = budget.expired_kind_or_default(Instant::now(), TimeoutKind::Lock);
+        Err(lock_timeout_diag(kind, rel_name))
+      }
+    },
+    (None, Some(token)) => match select(wait, token.aborted()).await {
+      Either::Left(_) => Ok(()),
+      Either::Right(()) => Err(lock_cancel_diag()),
+    },
+    (None, None) => {
+      let _ = wait.await;
+      Ok(())
+    }
+  }
+}
+
+/// Parameters of one table lock acquisition.
+struct LockAcquireReq<'a> {
+  /// Engine address used to isolate per-core local bookkeeping.
+  engine_key: usize,
+  /// Org owning the relation.
+  org_id: u64,
+  /// Database owning the relation.
+  db_id: u64,
+  /// Session identifier owning the lock row.
+  session: u64,
+  /// Table identifier.
+  table_id: u64,
+  /// Requested lock mode.
+  mode: TableLockMode,
+  /// Whether to fail instead of waiting.
+  nowait: bool,
+  /// Relation name for diagnostics.
+  rel_name: &'a str,
+}
+
+/// Acquires one durable table lock, waiting for a release unless `nowait`.
+async fn acquire_lock<B: KvClient>(
+  engine: &EngineCtx<B>,
+  req: LockAcquireReq<'_>,
+  budget: TimeoutBudget,
+  cancel: Option<&AbortToken>,
+) -> PgResult<()> {
+  let LockAcquireReq {
+    engine_key,
+    org_id,
+    db_id,
+    session,
+    table_id,
+    mode,
+    nowait,
+    rel_name,
+  } = req;
+  let key = (org_id, db_id, table_id);
+  let owner = engine.cluster.advisory.owner_id();
+  let wake = Rc::clone(&engine.cluster.lock_wake);
+  let holder = TableLockHolderId {
+    holder_id: session,
+    owner_id: owner,
+  };
+  let scope = TableLockScope {
+    org_id,
+    db_id,
+    table_id,
+  };
+  let mut attempt = 0_u32;
+  loop {
+    if cancel.is_some_and(AbortToken::is_aborted) {
+      return Err(lock_cancel_diag());
+    }
+    if let Some(kind) = budget.expired_kind(Instant::now()) {
+      return Err(lock_timeout_diag(kind, rel_name));
+    }
+    let epoch = wake.epoch();
+    let outcome = match engine
+      .catalog
+      .kv
+      .acquire_table_lock(scope, holder, mode_rank(mode), budget)
+      .await
+    {
+      Ok(outcome) => outcome,
+      Err(err) if err.is_retryable() && attempt < 16 => {
+        attempt = attempt.saturating_add(1);
+        hio::maybe_yield().await;
+        continue;
+      }
+      Err(err) => return Err(store_diag(err)),
+    };
+    match outcome {
+      TableLockAcquire::Acquired => {
+        local_set_mode(engine_key, session, key, mode);
+        return Ok(());
+      }
+      TableLockAcquire::Conflict => {
+        if nowait {
+          return Err(lock_not_available(rel_name));
+        }
+        wait_for_wake(&wake, epoch, budget, cancel, rel_name).await?;
+      }
+    }
+  }
+}
+
+/// Highest mode rank that uses the weak autocommit fast path.
+const TABLE_LOCK_WEAK_MAX: u8 = 2;
+
+/// Parameters of one weak autocommit table lock acquisition.
+struct WeakLockReq<'a> {
+  /// Engine address used to isolate per-core local bookkeeping.
+  engine_key: usize,
+  /// Relation scope of the target.
+  scope: TableLockScope,
+  /// Session identifier owning the ephemeral lock.
+  session: u64,
+  /// Requested lock mode.
+  mode: TableLockMode,
+  /// Relation name for diagnostics.
+  rel_name: &'a str,
+}
+
+/// Acquires one weak autocommit table lock without a durable holder row.
+///
+/// The ephemeral shared active lock makes this statement visible to cross-core
+/// `LOCK TABLE` acquisitions whose mode conflicts, while the conflict check
+/// reads the durable guard summary with one point lookup.
+async fn acquire_weak_lock<B: KvClient>(
+  engine: &EngineCtx<B>,
+  req: WeakLockReq<'_>,
+  budget: TimeoutBudget,
+  cancel: Option<&AbortToken>,
+) -> PgResult<()> {
+  let WeakLockReq {
+    engine_key,
+    scope,
+    session,
+    mode,
+    rel_name,
+  } = req;
+  let rank = mode_rank(mode);
+  let owner = engine.cluster.advisory.owner_id();
+  let wake = Rc::clone(&engine.cluster.lock_wake);
+  let start_ts = engine
+    .catalog
+    .kv
+    .acquire_table_active_lock(scope, rank, budget)
+    .await
+    .map_err(store_diag)?;
+  local_push_active(
+    engine_key,
+    session,
+    ActiveTableLock {
+      scope,
+      mode: rank,
+      start_ts,
+    },
+  );
+  let holder = TableLockHolderId {
+    holder_id: session,
+    owner_id: owner,
+  };
+  let mut attempt = 0_u32;
+  loop {
+    if cancel.is_some_and(AbortToken::is_aborted) {
+      return Err(lock_cancel_diag());
+    }
+    if let Some(kind) = budget.expired_kind(Instant::now()) {
+      return Err(lock_timeout_diag(kind, rel_name));
+    }
+    let epoch = wake.epoch();
+    let outcome = match engine
+      .catalog
+      .kv
+      .check_table_lock_conflict(scope, holder, rank, budget)
+      .await
+    {
+      Ok(outcome) => outcome,
+      Err(err) if err.is_retryable() && attempt < 16 => {
+        attempt = attempt.saturating_add(1);
+        hio::maybe_yield().await;
+        continue;
+      }
+      Err(err) => return Err(store_diag(err)),
+    };
+    match outcome {
+      TableLockAcquire::Acquired => return Ok(()),
+      TableLockAcquire::Conflict => {
+        wait_for_wake(&wake, epoch, budget, cancel, rel_name).await?;
+      }
+    }
+  }
+}
+
+/// Returns whether a relation target was preceded by `ONLY`.
+fn lock_target_only(arena: &AstArena<'_>, node_id: NodeId) -> bool {
+  match arena.node(node_id) {
+    Node::Name { part_li, .. } => arena
+      .list_slice(*part_li)
+      .last()
+      .is_some_and(|&part| matches!(arena.node(part), Node::Star(_))),
+    _ => false,
+  }
+}
+
+/// Splits one relation name AST node into dotted parts.
+pub(super) fn lock_parts(arena: &AstArena<'_>, node_id: NodeId) -> Vec<String> {
+  match arena.node(node_id) {
+    Node::Ident(ident) => vec![ident.as_str().to_owned()],
+    Node::Name { part_li, .. }
+    | Node::RelationTarget { part_li, .. }
+    | Node::RoutineName { part_li, .. } => node_list_parts(arena, *part_li),
+    _ => Vec::new(),
+  }
+}
+
+/// Flattens a relation name node list into dotted parts.
+pub(super) fn node_list_parts(arena: &AstArena<'_>, list: NodeList) -> Vec<String> {
+  arena
+    .list_slice(list)
+    .iter()
+    .flat_map(|part| lock_parts(arena, *part))
+    .collect()
+}
+
+/// Resolves one relation reference against the session search path.
+fn resolve_lock_table<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  parts: &[String],
+  search_li: &[String],
+) -> PgResult<TableMeta> {
+  let Some(name) = parts.last() else {
+    return Err(pg_error(SQLSTATE_SYNTAX_ERROR, "missing relation name"));
+  };
+  let dir = engine.catalog.dir.borrow();
+  if parts.len() >= 2 {
+    let schema_name = parts[parts.len() - 2].as_str();
+    if let Some(schema) = dir.schema(auth.org_id, auth.db_id, schema_name)
+      && let Some(embed) = dir.table_in(auth.org_id, auth.db_id, schema.schema_id, name)
+    {
+      return Ok(embed.meta.clone());
+    }
+  } else {
+    for entry in search_li {
+      let candidate = if entry == "$user" {
+        auth.role_name.as_str()
+      } else {
+        entry.as_str()
+      };
+      if let Some(schema) = dir.schema(auth.org_id, auth.db_id, candidate)
+        && let Some(embed) = dir.table_in(auth.org_id, auth.db_id, schema.schema_id, name)
+      {
+        return Ok(embed.meta.clone());
+      }
+    }
+  }
+  Err(pg_error(
+    SQLSTATE_UNDEFINED_TABLE,
+    format!("relation \"{name}\" does not exist"),
+  ))
+}
+
+/// Checks whether the caller holds any privilege permitting `mode` on `table`.
+fn check_lock_privilege<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  catalog: Option<&EmbedCatalog>,
+  table: &TableMeta,
+  mode: TableLockMode,
+) -> PgResult<()> {
+  let candidates = match mode {
+    TableLockMode::AccessShare => &[
+      PRIV_UPDATE,
+      PRIV_DELETE,
+      PRIV_TRUNCATE,
+      PRIV_SELECT,
+      PRIV_INSERT,
+    ][..],
+    TableLockMode::RowShare | TableLockMode::RowExclusive => {
+      &[PRIV_UPDATE, PRIV_DELETE, PRIV_TRUNCATE, PRIV_INSERT][..]
+    }
+    _ => &[PRIV_UPDATE, PRIV_DELETE, PRIV_TRUNCATE][..],
+  };
+  let mut last_err = None;
+  for &required in candidates {
+    match check_one_table_priv(engine, auth, catalog, table, required) {
+      Ok(()) => return Ok(()),
+      Err(err) => last_err = Some(err),
+    }
+  }
+  Err(last_err.unwrap_or_else(|| {
+    pg_error(
+      SQLSTATE_INSUFFICIENT_PRIVILEGE,
+      format!("permission denied for table {}", table.name.as_str()),
+    )
+  }))
+}
+
+impl<B: KvClient> EmbedSqlSession<B> {
+  /// Acquires the implicit table locks of one DML or DDL statement.
+  pub(in crate::sql) async fn acquire_statement_table_locks(
+    &mut self,
+    parsed: &Parsed<'_>,
+    stmt_id: StmtId,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
+    let mut raw_li = Vec::new();
+    statement_lock_reqs(&parsed.arena, stmt_id, &mut raw_li);
+    if raw_li.is_empty() {
+      return Ok(());
+    }
+    let search_li = util::effective_search_path(Some(&self.guc.map));
+    let mut req_map: HashMap<TableLockKey, (String, TableLockMode)> = HashMap::default();
+    for (parts, mode) in raw_li {
+      let Ok(meta) = resolve_lock_table(&self.engine, &self.identity.auth, &parts, &search_li)
+      else {
+        continue;
+      };
+      let key = (
+        self.identity.auth.org_id.get(),
+        self.identity.auth.db_id.get(),
+        meta.table_id.get(),
+      );
+      let name = meta.name.as_str().to_owned();
+      req_map
+        .entry(key)
+        .and_modify(|(_, held)| *held = stronger_mode(*held, mode))
+        .or_insert((name, mode));
+    }
+    let mut req_li: Vec<(TableLockKey, String, TableLockMode)> = req_map
+      .into_iter()
+      .map(|(key, (name, mode))| (key, name, mode))
+      .collect();
+    req_li.sort_unstable_by_key(|(key, ..)| *key);
+    let engine_key = Rc::as_ptr(&self.engine) as usize;
+    let session = self.advisory_session();
+    let cancel = self.cancel_token();
+    let lock_ms = self.effective_timeout().lock_ms;
+    let budget = arm_lock_budget(budget, lock_ms);
+    let autocommit = self.txn.state == TransactionStatus::Idle;
+    for ((org_id, db_id, table_id), name, mode) in req_li {
+      let key = (org_id, db_id, table_id);
+      if autocommit && mode_rank(mode) <= TABLE_LOCK_WEAK_MAX {
+        acquire_weak_lock(
+          self.engine.as_ref(),
+          WeakLockReq {
+            engine_key,
+            scope: TableLockScope {
+              org_id,
+              db_id,
+              table_id,
+            },
+            session,
+            mode,
+            rel_name: &name,
+          },
+          budget,
+          cancel.as_ref(),
+        )
+        .await?;
+        continue;
+      }
+      if local_has_mode(engine_key, session, key, mode) {
+        continue;
+      }
+      acquire_lock(
+        self.engine.as_ref(),
+        LockAcquireReq {
+          engine_key,
+          org_id,
+          db_id,
+          session,
+          table_id,
+          mode,
+          nowait: false,
+          rel_name: &name,
+        },
+        budget,
+        cancel.as_ref(),
+      )
+      .await?;
+    }
+    Ok(())
+  }
+
+  /// Executes one `LOCK TABLE` statement inside an explicit transaction.
+  pub(in crate::sql) async fn exec_lock_table(
+    &mut self,
+    parsed: &Parsed<'_>,
+    stmt_id: StmtId,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
+    let Stmt::Lock(lock) = parsed.stmt(stmt_id) else {
+      return Err(internal("statement is not LOCK TABLE"));
+    };
+    if !self.txn.explicit || self.txn.state != TransactionStatus::InTransaction {
+      return Err(no_txn_diag("LOCK TABLE"));
+    }
+    let mode = lock.mode;
+    let nowait = lock.nowait;
+    let table_node_li: Vec<NodeId> = parsed.arena.list_slice(lock.table_li).to_vec();
+    let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
+    let search_li = util::effective_search_path(Some(&self.guc.map));
+    let mut target_map: HashMap<u64, String> = HashMap::default();
+    for node_id in table_node_li {
+      let parts = lock_parts(&parsed.arena, node_id);
+      let meta = resolve_lock_table(&self.engine, &self.identity.auth, &parts, &search_li)?;
+      check_lock_privilege(
+        self.engine.as_ref(),
+        &self.identity.auth,
+        Some(&catalog),
+        &meta,
+        mode,
+      )?;
+      let only = lock_target_only(&parsed.arena, node_id);
+      let mut queue = vec![(meta.table_id.get(), meta.name.as_str().to_owned())];
+      while let Some((table_id, name)) = queue.pop() {
+        target_map.entry(table_id).or_insert(name);
+        if only {
+          continue;
+        }
+        for route in self.engine.tier2.partition_child_li(
+          self.identity.auth.org_id,
+          self.identity.auth.db_id,
+          TableId::new(table_id),
+        ) {
+          queue.push((route.table_id, route.child_name));
+        }
+      }
+    }
+    // Lock in deterministic table order so a multi-table statement never
+    // deadlocks against another one taking the same tables in reverse order.
+    let mut target_li: Vec<(u64, String)> = target_map.into_iter().collect();
+    target_li.sort_unstable_by_key(|(table_id, _)| *table_id);
+    let engine_key = Rc::as_ptr(&self.engine) as usize;
+    let session = self.advisory_session();
+    let cancel = self.cancel_token();
+    let lock_ms = self.effective_timeout().lock_ms;
+    let budget = arm_lock_budget(budget, lock_ms);
+    for (table_id, name) in target_li {
+      acquire_lock(
+        self.engine.as_ref(),
+        LockAcquireReq {
+          engine_key,
+          org_id: self.identity.auth.org_id.get(),
+          db_id: self.identity.auth.db_id.get(),
+          session,
+          table_id,
+          mode,
+          nowait,
+          rel_name: &name,
+        },
+        budget,
+        cancel.as_ref(),
+      )
+      .await?;
+    }
+    self.output.out_tag = String::from("LOCK TABLE");
+    Ok(())
+  }
+}

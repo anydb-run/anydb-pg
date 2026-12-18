@@ -1,0 +1,59 @@
+[package]
+name = "anydb_pg_server"
+description = "Per-core PostgreSQL 19 session state machine, SCRAM authentication and replication dispatch"
+keywords = ["postgresql", "server", "scram", "session", "thread-per-core"]
+categories = ["database", "network-programming"]
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+# `hio_time` has no standalone crate: the facade exposes the clock and timers
+# as `hio::time`, so the feature-complete `hio` dependency below covers it.
+hio = { workspace = true, default-features = false, features = [
+  "tcp",
+  "uds",
+  "dns",
+  "signal",
+  "sync",
+  "tls",
+  "ext"
+] }
+hio_buf.workspace = true
+hipstr.workspace = true
+ihash.workspace = true
+log = { workspace = true, features = ["kv"] }
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_cdc.workspace = true
+anydb_engine_spi = { workspace = true, features = ["server"] }
+anydb_net.workspace = true
+anydb_store.workspace = true
+anydb_tuple.workspace = true
+hio_mesh.workspace = true
+anydb_pg_parser.workspace = true
+anydb_pg_err.workspace = true
+anydb_pg_net.workspace = true
+anydb_pg_proto.workspace = true
+thiserror.workspace = true
+anydb_sql_dialect.workspace = true
+
+[dev-dependencies]
+anydb_org.workspace = true
+ctor.workspace = true
+hio = { workspace = true, features = ["mock", "idle", "macro"] }
+hio_cert.workspace = true
+hio_tls.workspace = true
+log_init.workspace = true
+rcgen = { workspace = true, default-features = false, features = ["ring"] }
+rustls = { workspace = true, default-features = false, features = [
+  "ring",
+  "std",
+  "tls12"
+] }

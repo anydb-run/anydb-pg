@@ -1,0 +1,164 @@
+use super::*;
+use crate::support;
+
+#[test]
+fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (org, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(org.clone(), database.clone(), role)
+      .identity
+      .clone();
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+
+    run_sql(
+      &mut session,
+      "CREATE TABLE p_docs (id int8 PRIMARY KEY, body text) PARTITION BY RANGE (id)",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE p_docs_lo PARTITION OF p_docs FOR VALUES FROM (1) TO (100)",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE p_docs_hi PARTITION OF p_docs FOR VALUES FROM (100) TO (200)",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE INDEX p_docs_gin ON p_docs USING gin (body)",
+    )
+    .await?;
+
+    let (parent_id, body_col_id) = {
+      let dir = engine.probe().dir.borrow();
+      let embed = dir
+        .table(org.org_id, database.db_id, "p_docs")
+        .ok_or("missing parent table")?;
+      let body_id = embed
+        .meta
+        .column_li
+        .iter()
+        .find(|c| c.name.as_str() == "body")
+        .map(|c| c.col_id)
+        .unwrap_or(ColId::new(2));
+      (embed.meta.table_id.get(), body_id)
+    };
+
+    let rel = InboundRelation {
+      rel_id: 99,
+      nspname: String::from("public"),
+      relname: String::from("p_docs"),
+      replica_identity: b'd',
+      col_li: vec![
+        InboundColumn {
+          name: String::from("id"),
+          flag: COLUMN_FLAG_PART_OF_KEY,
+          remote_oid: 20,
+          type_modifier: -1,
+          sql_type: Some(SqlType::Int8),
+          elem_type: None,
+        },
+        InboundColumn {
+          name: String::from("body"),
+          flag: 0,
+          remote_oid: 25,
+          type_modifier: -1,
+          sql_type: Some(SqlType::Text),
+          elem_type: None,
+        },
+      ],
+    };
+
+    let mut sink = EmbedInboundSink::new(
+      InboundSinkStorage {
+        backend: engine.backend.clone(),
+      },
+      Rc::clone(engine.probe().dir),
+      org.org_id,
+      database.db_id,
+      Rc::clone(engine.probe().auto_id),
+    )
+    .with_tier2(engine.tier2.clone_repl_handle());
+
+    sink.relation(&rel).await?;
+    sink.begin(42).await?;
+    sink
+      .copy_row(b"5\thello\\tworld\\npart1\n150\t\\N\n")
+      .await?;
+    sink.commit().await?;
+
+    let lo_row_li = run_sql(&mut session, "SELECT id, body FROM p_docs_lo ORDER BY id").await?;
+    assert_eq!(
+      lo_row_li,
+      vec![vec![
+        Some(b"5".to_vec()),
+        Some(b"hello\tworld\npart1".to_vec())
+      ]]
+    );
+    let hi_row_li = run_sql(&mut session, "SELECT id, body FROM p_docs_hi ORDER BY id").await?;
+    assert_eq!(hi_row_li, vec![vec![Some(b"150".to_vec()), None]]);
+
+    let q_hello = TsQuery::parse("hello")?;
+    let hit_before_li = gin_hit_li(&engine, parent_id, body_col_id, &q_hello).await?;
+    assert_eq!(hit_before_li.len(), 1);
+
+    // Update row 5 -> 155 across partitions and refresh GIN tokens.
+    let old_5 = InboundRow {
+      value_li: vec![Some(b"5".to_vec())],
+      binary_li: vec![false],
+    };
+    let new_155 = InboundRow {
+      value_li: vec![Some(b"155".to_vec()), Some(b"moved_token".to_vec())],
+      binary_li: vec![false, false],
+    };
+    sink.begin(42).await?;
+    sink.update(&rel, Some(&old_5), &new_155).await?;
+    sink.commit().await?;
+
+    let lo_after = run_sql(&mut session, "SELECT count(*) FROM p_docs_lo").await?;
+    assert_eq!(cell_txt(&lo_after[0], 0), "0");
+    let hi_after = run_sql(&mut session, "SELECT id, body FROM p_docs_hi ORDER BY id").await?;
+    assert_eq!(
+      hi_after,
+      vec![
+        vec![Some(b"150".to_vec()), None],
+        vec![Some(b"155".to_vec()), Some(b"moved_token".to_vec())],
+      ]
+    );
+    assert!(
+      gin_hit_li(&engine, parent_id, body_col_id, &q_hello)
+        .await?
+        .is_empty()
+    );
+    let q_moved = TsQuery::parse("moved_token")?;
+    let hit_moved_li = gin_hit_li(&engine, parent_id, body_col_id, &q_moved).await?;
+    assert_eq!(hit_moved_li.len(), 1);
+    assert_ne!(hit_moved_li, hit_before_li);
+
+    // Delete 150 and truncate parent clearing remaining leaf rows & GIN.
+    let key_150 = InboundRow {
+      value_li: vec![Some(b"150".to_vec())],
+      binary_li: vec![false],
+    };
+    sink.begin(42).await?;
+    sink.delete(&rel, &key_150).await?;
+    sink.truncate(&[99], 0).await?;
+    sink.commit().await?;
+
+    let hi_final = run_sql(&mut session, "SELECT count(*) FROM p_docs_hi").await?;
+    assert_eq!(cell_txt(&hi_final[0], 0), "0");
+    assert!(
+      gin_hit_li(&engine, parent_id, body_col_id, &q_moved)
+        .await?
+        .is_empty()
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

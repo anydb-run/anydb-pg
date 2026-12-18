@@ -1,0 +1,35 @@
+[package]
+name = "anydb_pg_net"
+description = "Per-core PostgreSQL connections, framing and client dialing over hio"
+keywords = ["postgresql", "network", "tls", "thread-per-core", "hio"]
+categories = ["network-programming", "asynchronous", "database"]
+version = "0.1.3"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hio = { workspace = true, default-features = false, features = [
+  "tcp",
+  "uds",
+  "dns",
+  "signal",
+  "sync",
+  "tls",
+  "ext"
+] }
+anydb_base.workspace = true
+anydb_engine_spi = { workspace = true, features = ["server"] }
+anydb_net.workspace = true
+anydb_pg_proto.workspace = true
+thiserror.workspace = true
+
+[dev-dependencies]
+ctor.workspace = true
+hio = { workspace = true, features = ["macro"] }
+log_init.workspace = true

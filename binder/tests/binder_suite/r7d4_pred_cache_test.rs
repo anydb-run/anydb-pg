@@ -1,0 +1,150 @@
+//! Regression tests for `PRED_CACHE` keying
+//! (`(org_id, db_id, table_id, table_version, index_id, is_expr)`).
+
+use anydb_base::{DatabaseId, OrgId, SQLSTATE_UNDEFINED_COLUMN};
+use anydb_catalog::TableMeta;
+use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
+use anydb_plan::{BindContext, Error, OFFLINE_DB_NAME, SchemaSnapshot, TableSnapshot};
+use anydb_sql_dialect::PgDialect;
+
+use crate::support::{role, table_of};
+
+fn snapshot_with_col(
+  org_id: OrgId,
+  db_id: DatabaseId,
+  col_name: &str,
+  template: &TableMeta,
+  ver: u64,
+) -> Result<SchemaSnapshot, Error> {
+  let ddl = format!(
+    "CREATE TABLE pc_t (id int8 PRIMARY KEY, {col_name} int8, v text);\
+     CREATE UNIQUE INDEX pc_expr_idx ON pc_t (({col_name} + 1));\
+     CREATE UNIQUE INDEX pc_pred_idx ON pc_t (id) WHERE {col_name} > 0;"
+  );
+  let mut snap = SchemaSnapshot::from_ddl_full(&ddl, org_id, db_id, OFFLINE_DB_NAME)?;
+  let mut tmeta = table_of(&snap, "pc_t").meta.clone();
+  tmeta.org_id = org_id;
+  tmeta.db_id = db_id;
+  tmeta.table_id = template.table_id;
+  tmeta.table_version = ver;
+  for (dst, src) in tmeta.index_li.iter_mut().zip(&template.index_li) {
+    dst.index_id = src.index_id;
+  }
+  snap.with_table(TableSnapshot::from_meta(tmeta));
+  Ok(snap)
+}
+
+#[test]
+fn pred_cache_isolates_orgs_databases_and_table_versions() -> Result<(), Error> {
+  let base_expr = SchemaSnapshot::from_ddl(
+    "CREATE TABLE pc_t (id int8 PRIMARY KEY, flag int8, v text);\
+     CREATE UNIQUE INDEX pc_expr_idx ON pc_t ((flag + 1));\
+     CREATE UNIQUE INDEX pc_pred_idx ON pc_t (id) WHERE flag > 0;",
+  )?;
+  let template = table_of(&base_expr, "pc_t").meta.clone();
+
+  // Two distinct `(org_id, db_id)` pairs share identical `TableId`, `IndexId`,
+  // and `table_version`, while db2 uses column `other` in its expression/predicate.
+  let org1 = OrgId::new(101);
+  let db1 = DatabaseId::new(11);
+  let org2 = OrgId::new(202);
+  let db2 = DatabaseId::new(22);
+
+  let snap1 = snapshot_with_col(org1, db1, "flag", &template, 1)?;
+  let snap2 = snapshot_with_col(org2, db2, "other", &template, 1)?;
+  let ctx1 = BindContext::<PgDialect>::new(org1, db1, OFFLINE_DB_NAME, "alice");
+  let ctx2 = BindContext::<PgDialect>::new(org2, db2, OFFLINE_DB_NAME, "alice");
+
+  bind_sql(
+    &snap1,
+    ctx1.clone(),
+    role(),
+    "INSERT INTO pc_t VALUES (1, 1, 'a') \
+     ON CONFLICT ((flag + 1)) DO UPDATE SET v = excluded.v",
+  )?;
+  bind_sql(
+    &snap1,
+    ctx1.clone(),
+    role(),
+    "INSERT INTO pc_t VALUES (1, 1, 'a') \
+     ON CONFLICT (id) WHERE flag > 0 DO UPDATE SET v = excluded.v",
+  )?;
+
+  // In db2, cached entries from org1/db1 must not leak: `other` must succeed
+  // while `flag` must fail.
+  bind_sql(
+    &snap2,
+    ctx2.clone(),
+    role(),
+    "INSERT INTO pc_t VALUES (1, 1, 'a') \
+     ON CONFLICT ((other + 1)) DO UPDATE SET v = excluded.v",
+  )?;
+  bind_sql(
+    &snap2,
+    ctx2.clone(),
+    role(),
+    "INSERT INTO pc_t VALUES (1, 1, 'a') \
+     ON CONFLICT (id) WHERE other > 0 DO UPDATE SET v = excluded.v",
+  )?;
+  assert!(
+    bind_sql(
+      &snap2,
+      ctx2.clone(),
+      role(),
+      "INSERT INTO pc_t VALUES (1, 1, 'a') \
+       ON CONFLICT ((flag + 1)) DO UPDATE SET v = excluded.v",
+    )
+    .is_err(),
+    "stale expression from another org/db must fail"
+  );
+  let err_cross_pred = bind_sql(
+    &snap2,
+    ctx2,
+    role(),
+    "INSERT INTO pc_t VALUES (1, 1, 'a') \
+     ON CONFLICT (id) WHERE flag > 0 DO UPDATE SET v = excluded.v",
+  )
+  .expect_err("stale predicate column from another org/db must fail");
+  assert_eq!(err_cross_pred.sqlstate(), SQLSTATE_UNDEFINED_COLUMN);
+
+  // Within the same `(org, db)`, bumping `table_version` invalidates the
+  // cached expression/predicate so the old column name is rejected and the
+  // renamed column binds cleanly.
+  let snap_v2 = snapshot_with_col(org1, db1, "active", &template, 2)?;
+  assert!(
+    bind_sql(
+      &snap_v2,
+      ctx1.clone(),
+      role(),
+      "INSERT INTO pc_t VALUES (1, 1, 'a') \
+       ON CONFLICT ((flag + 1)) DO UPDATE SET v = excluded.v",
+    )
+    .is_err(),
+    "old column expression after table_version bump must fail"
+  );
+  let err_old_pred = bind_sql(
+    &snap_v2,
+    ctx1.clone(),
+    role(),
+    "INSERT INTO pc_t VALUES (1, 1, 'a') \
+     ON CONFLICT (id) WHERE flag > 0 DO UPDATE SET v = excluded.v",
+  )
+  .expect_err("old column predicate after table_version bump must fail");
+  assert_eq!(err_old_pred.sqlstate(), SQLSTATE_UNDEFINED_COLUMN);
+
+  bind_sql(
+    &snap_v2,
+    ctx1.clone(),
+    role(),
+    "INSERT INTO pc_t VALUES (1, 1, 'a') \
+     ON CONFLICT ((active + 1)) DO UPDATE SET v = excluded.v",
+  )?;
+  bind_sql(
+    &snap_v2,
+    ctx1,
+    role(),
+    "INSERT INTO pc_t VALUES (1, 1, 'a') \
+     ON CONFLICT (id) WHERE active > 0 DO UPDATE SET v = excluded.v",
+  )?;
+  Ok(())
+}

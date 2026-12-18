@@ -1,0 +1,150 @@
+//! Frame dispatch portion of the active session state machine.
+
+use super::*;
+
+impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+  /// Handles one decoded frame plus its notification flush under the meter.
+  pub(super) async fn serve_frame(&mut self, tag: u8, meter: &mut CpuMeter) -> Result<Control> {
+    let control = self.handle_payload(tag, meter).await?;
+    let notified = match meter.bill(|| self.send_notification_li()) {
+      Ok(result) => result?,
+      Err(_) => return Err(Error::State("thread CPU clock failed")),
+    };
+    // A pipeline accumulates every response until `Sync`, `Flush` or the
+    // write threshold, so a multi-statement batch leaves in one write.
+    let coalesce = self.mode.is_coalescing() && self.conn.stream.pending_out() < RESULT_FLUSH_BYTES;
+    if notified || (!coalesce && self.conn.stream.buffered_in() == 0) {
+      if meter.check().is_err() {
+        self.conn.flush().await?;
+        return Ok(control);
+      }
+      match meter.track(self.conn.flush()).await {
+        Ok(result) => result?,
+        Err(_) => return Err(Error::State("thread CPU clock failed")),
+      }
+    }
+    Ok(control)
+  }
+
+  /// Handles one complete frontend frame stored in `self.read_buf`.
+  async fn handle_payload(&mut self, tag: u8, meter: &mut CpuMeter) -> Result<Control> {
+    let payload = take(&mut self.read_buf);
+    let outcome = self.handle_frame_bytes(tag, &payload, meter).await;
+    self.read_buf = payload;
+    outcome
+  }
+
+  /// Parses and dispatches one frontend frame without reallocating `read_buf`.
+  pub(super) async fn handle_frame_bytes(
+    &mut self,
+    tag: u8,
+    payload: &[u8],
+    meter: &mut CpuMeter,
+  ) -> Result<Control> {
+    let message = match meter.bill(|| encode::parse_fe_body(tag, payload, AuthKind::Password)) {
+      Ok(Ok(message)) => message,
+      Ok(Err(err)) => return metered(meter, self.fail_to_sync(err.diag())).await,
+      Err(_) => return Err(Error::State("thread CPU clock failed")),
+    };
+    if meter.check().is_err() {
+      let diag = PgDiag::new(SQLSTATE_QUERY_CANCELED, "query CPU time limit exceeded");
+      return metered(meter, self.fail_to_sync(diag)).await;
+    }
+    metered(meter, self.dispatch_fe_message(message)).await
+  }
+
+  /// Dispatches one decoded frontend message to its handler.
+  async fn dispatch_fe_message<'a>(&mut self, message: FeMessage<'a>) -> Result<Control> {
+    if self.mode.copy_in_extended().is_some() {
+      return pinned(|| self.handle_copy_in_frame(message)).await;
+    }
+    if self.mode.skip_until_sync() {
+      return match message {
+        FeMessage::Sync => self.do_sync().await,
+        FeMessage::Terminate => Ok(Control::Close),
+        FeMessage::Flush => {
+          self.conn.flush().await?;
+          Ok(Control::Continue)
+        }
+        _ => Ok(Control::Continue),
+      };
+    }
+    match message {
+      // Only the simple-query and `COPY` arms are boxed: they carry the large
+      // executor futures, while the extended-query pipeline must stay
+      // allocation-free in steady state.
+      FeMessage::Query { query } => pinned(|| self.simple_query(query)).await,
+      FeMessage::Parse(parse) => {
+        if let Control::Close = self.begin_pipeline().await? {
+          return Ok(Control::Close);
+        }
+        self.mode.enter_pipeline();
+        self
+          .do_parse(parse.statement(), parse.query(), parse.param_oid_li())
+          .await
+      }
+      FeMessage::Bind(bind) => {
+        if let Control::Close = self.begin_pipeline().await? {
+          return Ok(Control::Close);
+        }
+        self.mode.enter_pipeline();
+        let parts = bind.parts();
+        self
+          .do_bind(
+            parts.portal,
+            parts.statement,
+            parts.param_format_li,
+            parts.param_li,
+            parts.result_format_li,
+          )
+          .await
+      }
+      FeMessage::Describe(describe) => {
+        if let Control::Close = self.begin_pipeline().await? {
+          return Ok(Control::Close);
+        }
+        self.mode.enter_pipeline();
+        self.do_describe(describe.target, describe.name).await
+      }
+      FeMessage::Execute(execute) => {
+        if let Control::Close = self.begin_pipeline().await? {
+          return Ok(Control::Close);
+        }
+        self.mode.enter_pipeline();
+        self.do_execute(execute.portal, execute.max_row).await
+      }
+      FeMessage::Close(close) => {
+        if let Control::Close = self.begin_pipeline().await? {
+          return Ok(Control::Close);
+        }
+        self.mode.enter_pipeline();
+        self.do_close(close.target, close.name).await
+      }
+      FeMessage::Sync => self.do_sync().await,
+      FeMessage::Flush => {
+        self.conn.flush().await?;
+        Ok(Control::Continue)
+      }
+      FeMessage::Terminate => Ok(Control::Close),
+      FeMessage::CopyData(_)
+      | FeMessage::CopyDone
+      | FeMessage::CopyFail { .. }
+      | FeMessage::PasswordMessage(_)
+      | FeMessage::SaslInitialResponse(_)
+      | FeMessage::SaslResponse(_) => {
+        let diag = PgDiag::new(SQLSTATE_PROTOCOL_VIOLATION, "unexpected frontend message");
+        self.fail_to_sync(diag).await
+      }
+    }
+  }
+
+  /// Sends a protocol error, marks any active transaction block failed, and skips until `Sync`.
+  async fn fail_to_sync(&mut self, diag: PgDiag) -> Result<Control> {
+    encode::send_error(&mut self.conn, &diag)?;
+    if self.txn != TransactionStatus::Idle {
+      self.mark_failed().await;
+    }
+    self.mode.arm_skip();
+    Ok(Control::StopBatch)
+  }
+}

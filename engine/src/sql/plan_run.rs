@@ -1,0 +1,641 @@
+//! Physical plan execution and result encoding.
+
+use core::cell::Cell;
+
+use anydb_kv::KvClient;
+
+use super::{prelude::*, *};
+use crate::pl_host::RoutineTrampoline;
+
+impl<B: KvClient> EmbedSqlSession<B> {
+  /// Runs one plan while honoring the session cancel token.
+  pub(super) async fn run_plan_cancellable(&mut self, req: PlanRunReq<'_>) -> PgResult<()> {
+    match self.cancel_token() {
+      Some(token) => match select(Box::pin(self.run_plan(req)), token.aborted()).await {
+        Either::Left(outcome) => outcome,
+        Either::Right(()) => {
+          let _ = self.abort_statement().await;
+          Err(self.remote_cancel_diag())
+        }
+      },
+      None => Box::pin(self.run_plan(req)).await,
+    }
+  }
+
+  pub(super) async fn run_plan(&mut self, req: PlanRunReq<'_>) -> PgResult<()> {
+    Box::pin(async move {
+      let PlanRunReq {
+        sql: _sql,
+        plan,
+        point_fast,
+        point_update,
+        col_name_li,
+        col_ty_li,
+        col_tymod_li,
+        budget,
+        abort,
+        max_row,
+        param_li,
+        result_fmt_li,
+        catalog,
+      } = req;
+      // The previous statement may have recorded a fence hit; every run starts
+      // from a clean report of its own commit.
+      self.txn.stale_schema_hit = false;
+      cpu::checkpoint().map_err(diag::cpu_diag)?;
+      let stmt_kind = plan.stmt_kind();
+      // Keep the prepared column metadata behind its shared handle; the
+      // result-encoding branch materializes owned vectors only when needed.
+      let (name_li, col_ty_li, col_tymod_li) = match (col_name_li, col_ty_li, col_tymod_li) {
+        (Some(name_li), Some(ty_li), Some(mod_li)) => (name_li, ty_li, mod_li),
+        _ => {
+          let output_li = plan.output_li();
+          let name_li = output_li
+            .iter()
+            .map(|out| {
+              plan
+                .name_li()
+                .get(out.name_id as usize)
+                .map_or_else(String::new, |name| name.as_str().to_owned())
+            })
+            .collect();
+          let ty_li = output_li.iter().map(|out| out.sql_type).collect();
+          let mod_li = output_li.iter().map(|out| out.type_mod).collect();
+          (Rc::new(name_li), Rc::new(ty_li), Rc::new(mod_li))
+        }
+      };
+      let explicit = self.txn.state == TransactionStatus::InTransaction;
+      let stream_owns_txn = self.txn.state == TransactionStatus::Idle;
+      let fence_li = plan_schema_fence_li(&plan, catalog.as_ref());
+      let schema_fence = fence_li.first().copied();
+      // Every fence verified within the lease is re-armed only when it
+      // expired. An explicit transaction commits later, after the lease may
+      // have expired, so it always arms every fence and keeps the commit-time
+      // check for the whole read and write set.
+      let fence_armed = if explicit {
+        !fence_li.is_empty()
+      } else {
+        fence_li
+          .iter()
+          .any(|fence| !self.engine.is_schema_fence_fresh(fence, Instant::now()))
+      };
+      // A plain Read Committed primary-key point select needs no transaction
+      // state: one snapshot read answers it, so the statement can skip
+      // `SqlTxn`, the bridge and the whole generic operator pipeline. A
+      // serializable statement keeps its transaction for SSI validation.
+      if !explicit
+        && self.txn.shared.is_none()
+        && self.default_isolation_level().is_read_committed()
+        && matches!(plan.node(plan.root()), Some(PlanNode::Project { .. }))
+        && let Some(fast) = point_fast.as_ref()
+      {
+        check_plan_table_priv(
+          &self.engine,
+          &self.identity.auth,
+          Some(catalog.as_ref()),
+          &plan,
+        )?;
+        let time_zone = self.effective_time_zone();
+        let exec = execute_point_select_autocommit(
+          AutocommitSelectCtx {
+            engine: &self.engine,
+            time_zone: &time_zone,
+          },
+          fast,
+          &plan,
+          &param_li,
+          self.env.stmt_now_micro,
+          budget,
+        );
+        let outcome = match budget.effective_deadline() {
+          Some(deadline) => match timeout_at(deadline, exec).await {
+            Ok(res) => res,
+            Err(_) => {
+              let kind = budget
+                .expired_kind(Instant::now())
+                .unwrap_or(TimeoutKind::Statement);
+              Err(pg_error(kind.sqlstate(), kind.message()))
+            }
+          },
+          None => exec.await,
+        };
+        match outcome {
+          Ok(Some(mut row_li)) => {
+            cpu::checkpoint().map_err(diag::cpu_diag)?;
+            let row_cnt = row_li.len();
+            self.env.metric.record_request();
+            self.encode_flat_row_li(
+              &mut row_li,
+              name_li,
+              col_ty_li,
+              col_tymod_li,
+              result_fmt_li,
+            )?;
+            cpu::checkpoint().map_err(diag::cpu_diag)?;
+            self.output.out_tag = command_tag("SELECT", row_cnt);
+            if let Some(limit) = max_row {
+              self.apply_portal_limit(limit);
+            }
+            return Ok(());
+          }
+          Ok(None) => {}
+          Err(diag) => {
+            return Err(diag);
+          }
+        }
+      }
+      if self.txn.shared.is_none() {
+        self.txn.shared = Some(Rc::new(Mutex::new(
+          self
+            .begin_txn_with(budget, self.default_isolation_level())
+            .await?,
+        )));
+      }
+      let Some(txn_rc) = self.txn.shared.clone() else {
+        return Err(internal("transaction was not started"));
+      };
+      let txn_rc_end = Rc::clone(&txn_rc);
+      let (overlay_empty, stmt_read_ts) = {
+        let mut guard = txn_rc.lock().await;
+        guard.set_budget(budget);
+        guard.set_lock_wait_ms(self.effective_timeout().lock_ms);
+        if fence_armed {
+          for fence in &fence_li {
+            guard.set_schema_fence(*fence);
+          }
+        }
+        // One statement reads one snapshot. An autocommit statement reuses the
+        // timestamp its transaction just opened at, while an explicit
+        // transaction refreshes the statement snapshot to the latest commit.
+        if explicit {
+          guard
+            .begin_stmt_snapshot()
+            .await
+            .map_err(store_error_diag)?;
+        } else {
+          guard.pin_autocommit_snapshot().map_err(store_error_diag)?;
+        }
+        (
+          guard.overlay().is_none_or(|overlay| overlay.is_empty()),
+          guard.stmt_read_ts(),
+        )
+      };
+      // GIN entries are published at commit only. A multi-statement
+      // transaction has no index view of its own writes, and a snapshot older
+      // than the newest applied commit cannot trust the candidate set.
+      let gin_pushdown_ok = !explicit && self.engine.tier2.gin_snapshot_ready(stmt_read_ts);
+      let backend_pid = self.backend_pid();
+      let pending_sql_cpu_us = self.usage.accum.pending().sql_cpu_us;
+      let eval_effect = Rc::new(RefCell::new(EvalEffect::default()));
+      eval_effect
+        .borrow_mut()
+        .set_time_zone_name(&self.effective_time_zone());
+      let guc_update_li = Rc::new(RefCell::new(Vec::new()));
+      let bridge = BridgeCtx {
+        engine: self.engine.as_ref(),
+        engine_rc: Rc::clone(&self.engine),
+        auth: &self.identity.auth,
+        auth_clone: self.identity.auth.clone(),
+        login_role_name: self.identity.login_auth.role_name.as_str(),
+        bypass_rls: self.identity.bypass_rls,
+        txn: txn_rc,
+        overlay_empty,
+        explicit_txn: explicit,
+        txn_start_ts: stmt_read_ts,
+        stmt_now_micro: self.env.stmt_now_micro,
+        gin_pending: Rc::clone(&self.txn.gin_pending),
+        hnsw_pending: Rc::clone(&self.txn.hnsw_pending),
+        fk_ref_cache: Rc::clone(&self.txn.fk_ref_cache),
+        sequence: Rc::clone(&self.sequence),
+        gin_pushdown_ok,
+        catalog: Some(Rc::clone(&catalog)),
+        transition_table_map: None,
+        after_trigger: Rc::clone(&self.txn.after_trigger),
+        guc: &self.guc.map,
+        guc_update_li: Rc::clone(&guc_update_li),
+        budget,
+        lock_timeout_ms: self.effective_timeout().lock_ms,
+        abort,
+        backend_pid,
+        pending_sql_cpu_us,
+        usage_snapshot: OnceCell::new(),
+        effect: Rc::clone(&eval_effect),
+        stale_schema: Cell::new(false),
+        listening_channel_li: self.engine.tier2.listening_channel_li(
+          self.env.tier2_id,
+          self.identity.auth.org_id,
+          self.identity.auth.db_id,
+        ),
+        tier2_id: self.env.tier2_id,
+        trampoline: RoutineTrampoline::default(),
+      };
+
+      let root = plan.root();
+      let defer_autoid = self.guc.defer_autoid;
+      // Set when the point-update fast path already committed the autocommit
+      // transaction, so the generic commit below must not run again.
+      let fast_committed = Cell::new(false);
+      let exec_fut = async {
+        match plan.node(root) {
+          Some(PlanNode::Ddl(_)) => Ok((Vec::new(), 0usize, String::new(), 0u64, None, None, None)),
+          Some(PlanNode::Explain(node)) => {
+            let text =
+              pinned(|| execute_explain(&bridge, &plan, &node.option_li, node.input, param_li))
+                .await?;
+            Ok((
+              Vec::new(),
+              0usize,
+              String::from("EXPLAIN"),
+              0u64,
+              Some(text),
+              None,
+              None,
+            ))
+          }
+          Some(PlanNode::Update(_)) => {
+            let fast_out = match point_update.as_ref() {
+              Some(fast) => {
+                execute_point_update_fast(
+                  &bridge,
+                  fast,
+                  &plan,
+                  &param_li,
+                  explicit,
+                  FastFence {
+                    fence: schema_fence,
+                    armed: fence_armed,
+                  },
+                )
+                .await?
+              }
+              None => None,
+            };
+            match fast_out {
+              Some(out) => {
+                fast_committed.set(out.committed);
+                Ok((
+                  Vec::new(),
+                  out.affected_cnt,
+                  String::from("UPDATE"),
+                  0u64,
+                  None,
+                  None,
+                  None,
+                ))
+              }
+              None => {
+                let out = pinned(|| run_dml(&bridge, &plan, root, &param_li, defer_autoid)).await?;
+                Ok((
+                  out.row_li,
+                  out.affected_cnt,
+                  out.tag,
+                  out.auto_id_fetch_cnt,
+                  None,
+                  out.copy_out,
+                  out.copy_in,
+                ))
+              }
+            }
+          }
+          Some(PlanNode::Insert(_))
+          | Some(PlanNode::Delete(_))
+          | Some(PlanNode::Merge(_))
+          | Some(PlanNode::Copy(_)) => {
+            let out = pinned(|| run_dml(&bridge, &plan, root, &param_li, defer_autoid)).await?;
+            Ok((
+              out.row_li,
+              out.affected_cnt,
+              out.tag,
+              out.auto_id_fetch_cnt,
+              None,
+              out.copy_out,
+              out.copy_in,
+            ))
+          }
+          _ => {
+            let fast_row_opt = match point_fast.as_ref() {
+              Some(fast) => execute_point_select_fast(&bridge, fast, &plan, &param_li).await?,
+              None => None,
+            };
+            let row_li = match fast_row_opt {
+              Some(row_li) => row_li,
+              None => {
+                pinned(|| execute_query_plan_rc(&bridge, Rc::clone(&plan), param_li, None)).await?
+              }
+            };
+            let cnt = row_li.len();
+            Ok((row_li, cnt, String::new(), 0u64, None, None, None))
+          }
+        }
+      };
+
+      let outcome = match budget.effective_deadline() {
+        Some(deadline) => match timeout_at(deadline, exec_fut).await {
+          Ok(res) => res,
+          Err(_) => {
+            let kind = budget
+              .expired_kind(Instant::now())
+              .unwrap_or(TimeoutKind::Statement);
+            Err(pg_error(kind.sqlstate(), kind.message()))
+          }
+        },
+        None => exec_fut.await,
+      };
+      // The fast update path reports its own commit fence hit through the
+      // bridge; promote it to the session so an autocommit caller can replay.
+      if bridge.stale_schema.get() {
+        self.txn.stale_schema_hit = true;
+      }
+      drop(bridge);
+      // A `COPY FROM STDIN` statement keeps its snapshot until the stream
+      // finishes, so every batch and trigger sees one statement snapshot.
+      let keep_stmt_snapshot = outcome.as_ref().is_ok_and(|tuple| tuple.6.is_some());
+      if !keep_stmt_snapshot {
+        // The statement snapshot ends with the statement, so a later statement
+        // of the same explicit transaction pins a fresh one.
+        let mut guard = txn_rc_end.lock().await;
+        guard.end_stmt_snapshot();
+      }
+      // Staged `set_config` writes only reach the session when the statement
+      // succeeds, so a failed statement leaves no partially applied state.
+      let mut guc_write_li = take(&mut *guc_update_li.borrow_mut());
+      // Check before staging effects. Never hide a completed fast-path commit.
+      let outcome = outcome.and_then(|value| {
+        if !fast_committed.get() {
+          cpu::checkpoint().map_err(diag::cpu_diag)?;
+        }
+        Ok(value)
+      });
+
+      // `pg_notify` stages in the transaction and `pg_sleep` runs after the
+      // rows are materialized, so both stay cancellable and rollback-safe.
+      let outcome = match outcome {
+        Ok(tuple) => {
+          let (staged, sleep_sec) = {
+            let effect = eval_effect.borrow();
+            (self.stage_eval_notify(&effect), effect.sleep_sec)
+          };
+          match staged {
+            Ok(()) => match delay_abortable(sleep_sec, abort, budget).await {
+              Ok(()) => Ok(tuple),
+              Err(diag) => Err(diag),
+            },
+            Err(diag) => Err(diag),
+          }
+        }
+        Err(diag) => Err(diag),
+      };
+
+      match outcome {
+        Ok((mut row_li, row_cnt, tag, auto_id_fetch_cnt, explain_text, copy_out, copy_in)) => {
+          // A `COPY` statement keeps its transaction open until its stream is
+          // drained, so every frame reads one statement snapshot.
+          let streaming_copy = copy_out.is_some() || copy_in.is_some();
+          if !explicit {
+            // `SET LOCAL` / `set_config(..., true)` is scoped to the statement
+            // transaction, which ends here, so it must not leak into the
+            // session. Session-level writes are applied before the commit so a
+            // failing role switch aborts the transaction instead of leaving
+            // its data committed with a half-applied GUC set.
+            guc_write_li.retain(|write| !write.is_local);
+            if let Err(err) = self.apply_guc_write_li(guc_write_li, budget).await {
+              if let Some(txn_rc) = self.txn.shared.take() {
+                let _ = txn_rc.lock().await.rollback().await;
+              }
+              self.release_xact_advisory().await;
+              self.gin_discard();
+              self.clear_pending_routine();
+              self.txn.notify_buf.rollback();
+              self.txn.start = None;
+              self.txn.state = TransactionStatus::Idle;
+              return Err(err);
+            }
+            if !streaming_copy
+              && !fast_committed.get()
+              && self.txn.shared.is_some()
+              && self.txn.after_trigger.borrow().has_pending_deferred()
+              && let Err(err) = pinned(|| self.flush_deferred_triggers(budget, abort)).await
+            {
+              if let Some(txn_rc) = self.txn.shared.take() {
+                let mut guard = txn_rc.lock().await;
+                let _ = pinned(|| guard.rollback()).await;
+              }
+              self.release_xact_advisory().await;
+              self.gin_discard();
+              self.clear_pending_routine();
+              self.txn.notify_buf.rollback();
+              AfterTriggerState::clear_all(&self.txn.after_trigger).await;
+              self.txn.start = None;
+              self.txn.state = TransactionStatus::Idle;
+              return Err(err);
+            }
+            if !streaming_copy {
+              AfterTriggerState::clear_all(&self.txn.after_trigger).await;
+            }
+            if !streaming_copy && let Some(txn_rc) = self.txn.shared.take() {
+              // A read-only autocommit statement has no storage state to
+              // finish, so dropping it avoids a commit round-trip that would
+              // only roll an empty transaction back. Pending notifications,
+              // GIN mutations and routines still need the commit path that
+              // persists them. The point-update fast path may already have
+              // committed the transaction itself.
+              let dirty = !self.txn.notify_buf.is_empty()
+                || !self.txn.gin_pending.borrow().is_empty()
+                || !self.txn.hnsw_pending.borrow().is_empty()
+                || !self.txn.pending_routine_li.is_empty();
+              let pristine = !dirty && txn_rc.lock().await.is_autocommit_read_pristine();
+              if !fast_committed.get()
+                && !pristine
+                && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await
+              {
+                self.release_xact_advisory().await;
+                self.gin_discard();
+                self.clear_pending_routine();
+                self.txn.notify_buf.rollback();
+                return Err(err);
+              }
+              // Only a real commit-time verification renews the lease; the
+              // fast path records its own commit and a read-only statement
+              // never verified anything.
+              if fence_armed && !fast_committed.get() && !pristine {
+                for fence in &fence_li {
+                  self
+                    .engine
+                    .record_schema_fence_verified(fence, Instant::now());
+                }
+              }
+            }
+            if !streaming_copy {
+              if self.engine.cluster.advisory.held_cnt() > 0 {
+                self.release_xact_advisory().await;
+              }
+              if !self.txn.notify_buf.is_empty() {
+                let committed = self.txn.notify_buf.commit();
+                self.engine.tier2.deliver_from(
+                  u32::try_from(self.backend_pid()).unwrap_or(0),
+                  self.identity.auth.org_id,
+                  self.identity.auth.db_id,
+                  &committed,
+                );
+              }
+            }
+          } else {
+            self.apply_guc_write_li(guc_write_li, budget).await?;
+          }
+          self.env.metric.record_request();
+          self.env.metric.record_auto_id(auto_id_fetch_cnt);
+          self.usage.auto_id_fetch_cnt = self
+            .usage
+            .auto_id_fetch_cnt
+            .saturating_add(auto_id_fetch_cnt);
+          if let Some(copy) = copy_out {
+            self.output.copy_out_stream = Some(copy.stream);
+            self.output.out_copy = Some(copy.payload);
+            self.output.out_tag = tag;
+            cpu::checkpoint().map_err(diag::cpu_diag)?;
+            return Ok(());
+          }
+          if let Some(copy) = copy_in {
+            self.output.copy_in_state = Some(CopyInState {
+              decoder: copy_stream::CopyInDecoder::new(
+                copy.col_ty_li.clone(),
+                self.engine.runtime.work_mem,
+                stream_owns_txn,
+              ),
+              payload: copy.clone(),
+            });
+            self.output.out_copy_in = Some(copy);
+            cpu::checkpoint().map_err(diag::cpu_diag)?;
+            return Ok(());
+          }
+          if let Some(text) = explain_text {
+            // `FORMAT JSON` / `FORMAT XML` return the whole document in one
+            // row; the default text format returns one row per output line.
+            let document = text.trim_start();
+            let single =
+              document.starts_with('[') || document.starts_with('{') || document.starts_with('<');
+            self.output.col_name_li = vec![String::from("QUERY PLAN")];
+            self.output.col_ty_li =
+              vec![if document.starts_with('[') || document.starts_with('{') {
+                SqlType::Json
+              } else {
+                SqlType::Text
+              }];
+            self.output.col_tymod_li = vec![-1];
+            self.output.col_fmt_li = vec![FormatCode::Text];
+            self.output.out_row_li = if single {
+              vec![vec![Some(text.as_bytes().to_vec())]]
+            } else {
+              text
+                .lines()
+                .map(|line| vec![Some(line.as_bytes().to_vec())])
+                .collect()
+            };
+            self.output.out_tag = String::from("EXPLAIN");
+            return Ok(());
+          }
+          if stmt_kind == StmtKind::Copy {
+            self.output.col_name_li = vec![String::from("COPY")];
+            self.output.col_ty_li = vec![SqlType::Text];
+            self.output.col_tymod_li = vec![-1];
+            self.output.col_fmt_li = vec![FormatCode::Text];
+            self.output.out_row_li = row_li
+              .drain(..)
+              .map(|row| row.iter().map(datum_text).collect())
+              .collect();
+          } else if !col_ty_li.is_empty() {
+            self.encode_flat_row_li(
+              &mut row_li,
+              name_li,
+              col_ty_li,
+              col_tymod_li,
+              result_fmt_li,
+            )?;
+            cpu::checkpoint().map_err(diag::cpu_diag)?;
+          } else {
+            self.output.out_row_li.clear();
+            self.output.col_tymod_li.clear();
+            self.output.col_fmt_li.clear();
+          }
+          self.output.out_tag = match stmt_kind {
+            StmtKind::Select => command_tag("SELECT", row_cnt),
+            StmtKind::Insert => command_tag("INSERT 0", row_cnt),
+            StmtKind::Update => command_tag("UPDATE", row_cnt),
+            StmtKind::Delete => command_tag("DELETE", row_cnt),
+            StmtKind::Merge => command_tag("MERGE", row_cnt),
+            _ => tag,
+          };
+          if let Some(limit) = max_row {
+            self.apply_portal_limit(limit);
+          }
+          cpu::checkpoint().map_err(diag::cpu_diag)?;
+          Ok(())
+        }
+        Err(diag) => {
+          // Keep explicit transactions alive in Failed state so ROLLBACK TO SAVEPOINT works.
+          if explicit {
+            self.txn.state = TransactionStatus::FailedTransaction;
+          } else {
+            if let Some(txn_rc) = self.txn.shared.take() {
+              let mut guard = txn_rc.lock().await;
+              let _ = pinned(|| guard.rollback()).await;
+            }
+            self.release_xact_advisory().await;
+            self.gin_discard();
+            self.clear_pending_routine();
+            self.txn.notify_buf.rollback();
+            AfterTriggerState::clear_all(&self.txn.after_trigger).await;
+            self.txn.start = None;
+            self.txn.state = TransactionStatus::Idle;
+          }
+          Err(diag)
+        }
+      }
+    })
+    .await
+  }
+}
+/// Sleeps for `sec` seconds while yielding to a cancel request.
+///
+/// The sleep stays inside the statement and transaction deadline domain: when
+/// the remaining budget of `budget` fires first, the sleep is interrupted with
+/// the matching timeout diagnostic instead of outliving the statement.
+pub(super) async fn delay_abortable(
+  sec: f64,
+  abort: &AbortToken,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  if !sec.is_finite() || sec <= 0.0 {
+    return Ok(());
+  }
+  let end = Instant::now() + Duration::from_secs_f64(sec.min(86_400.0));
+  let deadline = budget
+    .effective_deadline()
+    .map_or(end, |limit| limit.min(end));
+  let canceled = || {
+    pg_error(
+      SQLSTATE_QUERY_CANCELED,
+      "canceling statement due to user request",
+    )
+  };
+  if abort.is_aborted() {
+    return Err(canceled());
+  }
+  // One deadline timer raced against cancellation: an idle sleep costs one
+  // wake-up at the requested instant instead of a 10 ms polling loop.
+  match select(
+    sleep(deadline.saturating_duration_since(Instant::now())),
+    abort.aborted(),
+  )
+  .await
+  {
+    Either::Left(()) => {
+      // Waking before the requested instant means the budget deadline fired.
+      if let Some(kind) = budget.expired_kind(Instant::now()) {
+        return Err(pg_error(kind.sqlstate(), kind.message()));
+      }
+      Ok(())
+    }
+    Either::Right(()) => Err(canceled()),
+  }
+}

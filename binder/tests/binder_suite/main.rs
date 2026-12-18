@@ -1,0 +1,36 @@
+//! Single integration test target so the shared support modules compile once.
+
+mod billing_guard_test;
+mod bind;
+mod bind_dml;
+mod bind_support;
+mod cte_materialized;
+mod ddl_fk_action;
+mod ddl_fk_polish;
+mod ddl_modify;
+mod issue06_expr_test;
+mod issue07_expr_test;
+mod issue07e_listmonk;
+mod issue07f2_frontend_expr;
+mod issue07h1a_table_func;
+mod issue07h1c_named_arg;
+mod operator_construct;
+mod optimizer;
+mod optimizer_join;
+mod optimizer_support;
+mod pg19_feature;
+mod prune_test;
+mod r4e3b_record_field;
+mod r4e3c_aclexplode_bind;
+mod r5p1_field_label_test;
+mod r7b5_shared_rules_test;
+mod r7d18_tablesample;
+mod r7d4_pred_cache_test;
+mod schema_cache_bind;
+mod scope_slot;
+mod sqlancer_regress;
+mod stack_depth;
+mod support;
+mod sys_func;
+mod time_agg_feature;
+mod type_name;

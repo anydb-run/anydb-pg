@@ -1,0 +1,37 @@
+[package]
+name = "anydb_pg_repl"
+description = "PostgreSQL 19 bidirectional logical replication over TiKV CDC"
+keywords = ["postgresql", "replication", "pgoutput", "tikv", "cdc"]
+categories = ["database", "network-programming"]
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+hio = { workspace = true, default-features = false, features = ["tcp", "tls"] }
+hio_sync.workspace = true
+hipstr.workspace = true
+ihash.workspace = true
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_cdc.workspace = true
+anydb_engine_spi = { workspace = true, default-features = false }
+anydb_kv.workspace = true
+anydb_net.workspace = true
+anydb_pg_err.workspace = true
+anydb_pg_net.workspace = true
+anydb_pg_proto.workspace = true
+anydb_store.workspace = true
+anydb_tuple.workspace = true
+thiserror.workspace = true
+smallvec.workspace = true
+
+[dev-dependencies]
+anydb_pg_server.workspace = true
+hio = { workspace = true, features = ["mock", "macro"] }

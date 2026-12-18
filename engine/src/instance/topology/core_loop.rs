@@ -1,0 +1,555 @@
+use super::*;
+use crate::{engine::drain_storage_rx, instance::renew};
+
+/// Runs one SQL worker core.
+pub(super) async fn sql_core<B, Boot, Bf, W, Fut>(
+  cfg: &AnyDbConfig,
+  plugin_set: &PluginSet,
+  ctx: &CoreCtx,
+  worker: &W,
+  channel: &SqlChannel<'_>,
+  boot: &Boot,
+) -> CoreResult<(), String>
+where
+  B: KvClient,
+  Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
+  Bf: Future<Output = Result<EngineCtx<B>>>,
+  W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
+  Fut: Future<Output = CoreResult<(), String>>,
+{
+  let (endpoint_tx, endpoint_rx) = mpmc::bounded_async::<InvalidationRx>(1);
+  if channel
+    .wake
+    .send((
+      ctx.core_idx,
+      ctx.local_wake(),
+      ctx.core_state().clone(),
+      endpoint_tx,
+    ))
+    .await
+    .is_err()
+  {
+    if channel.done.send(()).await.is_err() {
+      log::warn!("anydb: Infra core closed the done channel before worker completion");
+    }
+    return Err(String::from("Infra core closed the wake channel"));
+  }
+  let engine = match boot(cfg.clone(), ctx.core_idx).await {
+    Ok(engine) => {
+      if let Err(err) = engine.apply_plugin_set(plugin_set) {
+        if channel.done.send(()).await.is_err() {
+          log::warn!("anydb: Infra core closed the done channel before worker completion");
+        }
+        return Err(err.to_string());
+      }
+      Rc::new(engine)
+    }
+    Err(err) => {
+      if channel.done.send(()).await.is_err() {
+        log::warn!("anydb: Infra core closed the done channel before worker completion");
+      }
+      return Err(err.to_string());
+    }
+  };
+  engine.set_usage_sink(channel.usage.sink());
+  engine.set_storage_transition_tx(channel.storage.clone());
+  if let Err(err) = pinned(|| builder::bootstrap_default_catalog(&engine)).await {
+    if channel.done.send(()).await.is_err() {
+      log::warn!("anydb: Infra core closed the done channel before worker completion");
+    }
+    return Err(err.to_string());
+  }
+  {
+    let renew_engine = Rc::clone(&engine);
+    let renew_stop = channel.stop.clone();
+    spawn_local(renew::run_advisory_renewal(renew_engine, async move {
+      let _ = renew_stop.recv().await;
+    }));
+  }
+  let invalidation = match timeout(Duration::from_secs(5), endpoint_rx.recv()).await {
+    Ok(Ok(endpoint)) => endpoint,
+    Ok(Err(err)) => {
+      if channel.done.send(()).await.is_err() {
+        log::warn!("anydb: Infra core closed the done channel before worker completion");
+      }
+      return Err(format!(
+        "Infra core closed the invalidation endpoint: {err}"
+      ));
+    }
+    Err(_) => {
+      if channel.done.send(()).await.is_err() {
+        log::warn!("anydb: Infra core closed the done channel before worker completion");
+      }
+      return Err(String::from(
+        "Infra core did not publish the invalidation endpoint",
+      ));
+    }
+  };
+  // Databases are loaded lazily by the first session that names them, at a TSO
+  // at or after the feed's start timestamp, so no eager cluster scan is needed.
+  let outcome = worker(ctx.core_idx, engine, invalidation).await;
+  if channel.done.send(()).await.is_err() {
+    log::warn!("anydb: Infra core closed the done channel before worker completion");
+  }
+  outcome
+}
+
+/// Runs the dedicated Infra core until the stop channel closes.
+pub(super) async fn infra_core<B, S, Boot, Bf>(
+  cfg: &AnyDbConfig,
+  input: &InfraInput<'_>,
+  boot: &Boot,
+) -> CoreResult<(), String>
+where
+  B: KvClient,
+  S: CdcFeedSpi + CdcOpen<B>,
+  Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
+  Bf: Future<Output = Result<EngineCtx<B>>>,
+{
+  let engine = boot(cfg.clone(), 0).await.map_err(|err| err.to_string())?;
+  let mut reported_li: Vec<ReportedWake> = (0..input.worker_cnt).map(|_| None).collect();
+  let mut reported_cnt = 0_usize;
+  while reported_cnt < input.worker_cnt {
+    let (core, wake, state, endpoint_tx) = timeout(Duration::from_secs(5), input.wake_rx.recv())
+      .await
+      .map_err(|_| {
+        format!(
+          "SQL worker did not report its core state ({}/{})",
+          reported_cnt, input.worker_cnt
+        )
+      })?
+      .map_err(|err| err.to_string())?;
+    let slot = core
+      .checked_sub(1)
+      .and_then(|index| reported_li.get_mut(index))
+      .ok_or_else(|| format!("SQL core {core} reported an out-of-range index"))?;
+    if slot.is_some() {
+      return Err(format!("SQL core {core} reported its core state twice"));
+    }
+    *slot = Some((wake, state, endpoint_tx));
+    reported_cnt = reported_cnt.saturating_add(1);
+  }
+  let mut endpoint_tx_li: Vec<EndpointTx> = Vec::with_capacity(input.worker_cnt);
+  let mut wake_state_li = Vec::with_capacity(input.worker_cnt + 1);
+  wake_state_li.push((input.origin_wake.clone(), input.origin_state.clone()));
+  for pair in reported_li {
+    let (wake, state, endpoint_tx) =
+      pair.ok_or_else(|| String::from("missing SQL worker core state"))?;
+    wake_state_li.push((wake, state));
+    endpoint_tx_li.push(endpoint_tx);
+  }
+  let watcher = ChangeWatcher::new_with_state(0, wake_state_li, MESH_RING_CAP)
+    .map_err(|err| format!("invalidation watcher: {err}"))?;
+  let (mut watch, worker_li) = watcher
+    .split()
+    .map_err(|err| format!("invalidation watcher split: {err}"))?;
+  for worker in &worker_li {
+    watch
+      .watch_sys_meta(worker.core(), Vec::new())
+      .map_err(|err| format!("invalidation watcher subscription: {err}"))?;
+  }
+  // Capture the feed start before publishing worker endpoints, so the SQL
+  // workers' initial catalog snapshots never precede the CDC replay window.
+  let start_ts = Tso::new(
+    engine
+      .store
+      .tso
+      .tso()
+      .await
+      .map_err(|err| format!("infra feed start timestamp: {err}"))?,
+  );
+  let backend = engine.kv_backend();
+  let keyspace_id = engine.store.keyspace.id().get();
+  let mut cdc =
+    cdc::CatalogFeed::<S>::open(&engine, start_ts, start_ts).map_err(|err| err.to_string())?;
+  let receiver = input
+    .usage_recv
+    .try_recv()
+    .map_err(|_| String::from("usage receiver was not routed to the Infra core"))?;
+  let mut storage_rx = input
+    .storage_recv
+    .try_recv()
+    .map_err(|_| String::from("storage receiver was not routed to the Infra core"))?;
+  let usage_store = engine.usage_store().map_err(|err| err.to_string())?;
+  let mirror_sink = input.usage_mirror.map(UsageSender::sink);
+  let usage_abort = AbortSource::new();
+  let usage_abort_tok = usage_abort.token();
+  let writer = pinned(|| {
+    usage_store.register_writer(
+      EngineKind::Pg,
+      engine.node_id.get(),
+      usage_flush_budget(),
+      &usage_abort_tok,
+    )
+  })
+  .await
+  .map_err(|err| err.to_string())?;
+  let mut collector = receiver.into_metered(writer);
+  let mut user_tx_li: Vec<Option<MAsyncTx<mpmc::Ring<RuntimeInvalidation>>>> =
+    (0..input.worker_cnt).map(|_| None).collect();
+  for worker in worker_li {
+    let core = worker.core();
+    let tx = endpoint_tx_li
+      .get_mut(core.saturating_sub(1))
+      .ok_or_else(|| format!("missing invalidation endpoint for core {core}"))?;
+    let (user_tx, user_rx) = mpmc::bounded_async::<RuntimeInvalidation>(MESH_RING_CAP);
+    *user_tx_li
+      .get_mut(core.saturating_sub(1))
+      .ok_or_else(|| format!("missing user invalidation slot for core {core}"))? = Some(user_tx);
+    tx.send(InvalidationRx::new(worker, user_rx))
+      .await
+      .map_err(|_| format!("SQL core {core} dropped its invalidation endpoint"))?;
+  }
+  let stop_rx = input.stop.clone();
+  spawn_local(async move {
+    // A closed sender is the normal graceful-stop signal of the stop bus, so
+    // the abort must fire without reporting a spurious warning.
+    if let Err(err) = stop_rx.recv().await {
+      log::debug!("anydb: infra usage abort wait closed before shutdown: {err}");
+    }
+    usage_abort.abort();
+  });
+  let mut mirror = |slice| {
+    if let Some(sink) = &mirror_sink {
+      sink.record_slice(slice);
+    }
+  };
+  let mut done_cnt = 0_usize;
+  let mut gc_epoch = 1_u64;
+  let gc_owner_id = LeaseOwnerId::generate().map_err(|err| err.to_string())?;
+  let usage_interval = Duration::from_millis(cfg.usage_flush_interval_ms.max(1));
+  let mut last_prune_ms = unix_now_ms();
+  let mut last_gc_ms = 0_u64;
+  let mut last_node_lease_ms = 0_u64;
+  let mut last_node_lease_ver = 0_u64;
+  let mut cdc_backoff_ms = 0_u64;
+  let mut cdc_retry_at_ms = 0_u64;
+  let mut coalesced_li: Vec<(InvalidationKey, Tso)> = Vec::new();
+  // An injected static backend owns its GC control plane; a real cluster always
+  // installs a PD source. Report the absent source once instead of silently
+  // disabling every GC tick.
+  let gc_pd = engine.runtime.gc.as_deref();
+  if gc_pd.is_none() {
+    log::warn!("anydb: infra GC control plane is unavailable; GC advance stays disabled");
+  }
+  // A dropped source only wakes the loop once; the pending branch below keeps
+  // the core from busy-spinning on a permanently closed receiver.
+  let mut source_open = true;
+  // A feed body that reports nothing ready returns immediately, so only that
+  // case caps the wait window; a parking feed wakes on its own branch.
+  let mut cdc_idle = false;
+  loop {
+    if matches!(input.stop.try_recv(), Err(TryRecvErr::Closed)) {
+      break;
+    }
+    while input.done_rx.try_recv().is_ok() {
+      done_cnt = done_cnt.saturating_add(1);
+    }
+    if done_cnt >= input.worker_cnt {
+      break;
+    }
+    // One select drives CDC, local DDL wakeups, shutdown, worker completion and
+    // the nearest lease/usage/GC deadline, so the core never runs two
+    // independent timers with their own jitter.
+    let now_ms = unix_now_ms();
+    let usage_wait = collector.flush_in(Instant::now(), usage_interval);
+    let lease_due = if last_node_lease_ms == 0 {
+      now_ms
+    } else {
+      last_node_lease_ms.saturating_add(NODE_LEASE_TTL_MS / 3)
+    };
+    let gc_due = if last_gc_ms == 0 {
+      now_ms
+    } else {
+      last_gc_ms.saturating_add(GC_LEASE_RENEW_INTERVAL_MS)
+    };
+    let mut wait_ms = lease_due.min(gc_due).saturating_sub(now_ms);
+    // A saturated router ring must never park the core long enough to serve a
+    // stale descriptor: keep pumping the pending mesh before the deadline.
+    if watch.has_pending() {
+      wait_ms = 0;
+    }
+    // A failed feed is retried after an exponential backoff instead of
+    // spinning on the same terminal error, but the periodic control block
+    // below still runs on every wake-up.
+    if cdc_retry_at_ms > now_ms {
+      wait_ms = wait_ms.min(cdc_retry_at_ms.saturating_sub(now_ms));
+    }
+    let source_next = async {
+      if source_open {
+        input.source.recv().await
+      } else {
+        pending().await
+      }
+    };
+    // A feed body that already reported "nothing ready" is parked for the
+    // bounded window instead of being polled again immediately.
+    let cdc_next = async {
+      if cdc_idle || unix_now_ms() < cdc_retry_at_ms {
+        pending().await
+      } else {
+        cdc.next().await
+      }
+    };
+    let event = select(
+      select(
+        select(cdc_next, source_next),
+        select(input.stop.recv(), input.done_rx.recv()),
+      ),
+      select(
+        sleep(
+          usage_wait
+            .unwrap_or(Duration::MAX)
+            .min(Duration::from_millis(wait_ms)),
+        ),
+        async {
+          if collector.is_closed() || collector.backpressured() {
+            pending().await
+          } else {
+            collector
+              .recv(TimeoutBudget::empty(), &usage_abort_tok)
+              .await
+          }
+        },
+      ),
+    )
+    .await;
+    match event {
+      // The deadline branch wakes the periodic block and re-arms the idle feed.
+      Either::Right(Either::Left(())) => cdc_idle = false,
+      Either::Right(Either::Right(Ok(Some(slice)))) => {
+        mirror(slice);
+        collector.ingest(slice);
+      }
+      Either::Right(Either::Right(Ok(None))) => {}
+      Either::Right(Either::Right(Err(_))) => break,
+      Either::Left(Either::Left(Either::Left(batch))) => match batch {
+        Ok(Some(batch)) => {
+          // The feed delivered committed rows again, so the reconnect gap is
+          // re-confirmed before the next status query observes it.
+          engine.end_cdc_gap();
+          coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
+          for &(key, commit_ts) in &coalesced_li {
+            engine.apply_cdc_invalidation(key, commit_ts);
+            cdc::publish_invalidation(&mut watch, key, commit_ts)?;
+          }
+          for (revoke, commit_ts) in engine.apply_user_change_li(&batch.change_li) {
+            let invalidation = RuntimeInvalidation::for_user_revoke(revoke, commit_ts);
+            for tx in user_tx_li.iter().flatten() {
+              tx.send(invalidation)
+                .await
+                .map_err(|_| String::from("SQL core dropped its user invalidation endpoint"))?;
+            }
+          }
+          cdc::apply_node_lease_change_li(&engine, &batch.change_li);
+          cdc_idle = batch.change_li.is_empty();
+          cdc_backoff_ms = 0;
+          cdc_retry_at_ms = 0;
+        }
+        Ok(None) => cdc_idle = true,
+        Err(err) => {
+          let ts = cdc.checkpoint();
+          cdc.restart(&engine).map_err(|err| err.to_string())?;
+          log::warn!("anydb: infra catalog CDC feed failed, rebuilding from {ts}: {err}");
+          let ts = Tso::new(ts);
+          engine.begin_cdc_gap(ts);
+          engine.apply_invalidation(RuntimeInvalidation::from_key(InvalidationKey::All, ts));
+          cdc::publish_invalidation(&mut watch, InvalidationKey::All, ts)?;
+          cdc_idle = false;
+          cdc_backoff_ms = cdc::next_backoff(cdc_backoff_ms);
+          cdc_retry_at_ms = unix_now_ms().saturating_add(cdc_backoff_ms);
+        }
+      },
+      Either::Left(Either::Left(Either::Right(src))) => match src {
+        Ok(msg) => {
+          let invalidation = RuntimeInvalidation::from(msg);
+          engine.apply_invalidation(invalidation);
+          cdc::publish_invalidation(&mut watch, invalidation.key, invalidation.commit_ts)?;
+        }
+        Err(_) => source_open = false,
+      },
+      // A shutdown notice or a closed stop channel ends the loop.
+      Either::Left(Either::Right(Either::Left(_))) => break,
+      Either::Left(Either::Right(Either::Right(done))) => match done {
+        Ok(()) => done_cnt = done_cnt.saturating_add(1),
+        // No sender remains, so no further completion can arrive.
+        Err(_) => break,
+      },
+    }
+    cdc::drain_source_invalidation(input.source, &engine, &mut watch)?;
+    collector.drain_limit_with(DEFAULT_FLUSH_DRAIN_LIMIT, &mut mirror);
+    drain_storage_rx(&mut storage_rx, &mut collector.storage);
+    let now_ms = unix_now_ms();
+    // A busy usage ring may win the select on every tick. The feed must
+    // still resume when a periodic deadline passes.
+    if now_ms >= lease_due.min(gc_due) {
+      cdc_idle = false;
+    }
+    // A slow RPC below must not hold a local DDL wakeup back, so the source is
+    // drained again once the periodic block finishes.
+    let mut ran_rpc = false;
+    if collector.flush_in(Instant::now(), usage_interval) == Some(Duration::ZERO) {
+      ran_rpc = true;
+      if let Err(err) = pinned(|| {
+        collector.flush_metered(
+          &usage_store,
+          usage_flush_budget(),
+          &usage_abort_tok,
+          &mut mirror,
+        )
+      })
+      .await
+      {
+        if collector.is_fenced() {
+          return Err(err.to_string());
+        }
+        log::debug!("anydb: infra periodic usage flush failed: {err}");
+      }
+    }
+    // Publish as soon as the applied catalog version advances: schema
+    // convergence barriers poll the lease row, so waiting for the periodic
+    // heartbeat would stall every local DDL for up to a third of the TTL.
+    let applied_ver = engine.applied_schema_epoch();
+    if last_node_lease_ms == 0
+      || applied_ver > last_node_lease_ver
+      || now_ms.saturating_sub(last_node_lease_ms) >= NODE_LEASE_TTL_MS / 3
+    {
+      last_node_lease_ms = now_ms;
+      last_node_lease_ver = applied_ver;
+      ran_rpc = true;
+      if let Err(err) = engine.publish_node_lease(infra_rpc_budget()).await {
+        log::warn!("anydb: infra node lease heartbeat failed: {err}");
+      }
+    }
+    if now_ms.saturating_sub(last_prune_ms) >= USAGE_PRUNE_INTERVAL_MS {
+      last_prune_ms = now_ms;
+      let min_hour = (now_ms / HOUR_MS)
+        .saturating_sub(u64::from(cfg.usage_hourly_retention_day).saturating_mul(24));
+      let min_day = (now_ms / DAY_MS)
+        .saturating_sub(u64::from(cfg.usage_daily_retention_month).saturating_mul(30));
+      collector.prune_before(min_hour, min_day);
+    }
+    if last_gc_ms == 0 || now_ms.saturating_sub(last_gc_ms) >= GC_LEASE_RENEW_INTERVAL_MS {
+      last_gc_ms = now_ms;
+      ran_rpc = true;
+      let lease_held = match GcQueue::acquire_lease(
+        &engine.catalog.kv,
+        keyspace_id,
+        gc_owner_id,
+        gc_epoch,
+        GC_LEASE_TTL_MS,
+        infra_rpc_budget(),
+      )
+      .await
+      {
+        Ok(lease) => lease.is_some(),
+        Err(err) => {
+          log::warn!("anydb: infra GC lease renewal failed: {err}");
+          false
+        }
+      };
+      if lease_held {
+        gc_epoch = gc_epoch.saturating_add(1);
+        let ts = match engine.store.tso.tso().await {
+          Ok(ts) => Some(ts),
+          Err(err) => {
+            log::warn!("anydb: infra GC advance timestamp failed: {err}");
+            None
+          }
+        };
+        if let Some(ts) = ts
+          && let Some(pd) = gc_pd
+        {
+          let policy = GcAdvance {
+            lease_held: true,
+            candidate: ts,
+            ttl: GC_ADVANCE_TTL_SEC,
+          };
+          let coord = GcCoordinator::new(
+            &engine.store.keyspace,
+            u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
+          );
+          let run = GcRun {
+            policy,
+            budget: infra_rpc_budget(),
+            abort: &usage_abort_tok,
+          };
+          if let Err(err) =
+            pinned(|| advance_gc_with_pd(engine.gc_queue(), &coord, pd, &backend, run)).await
+          {
+            log::warn!("anydb: infra GC advance failed: {err}");
+          }
+        }
+      }
+    }
+    if ran_rpc {
+      cdc::drain_source_invalidation(input.source, &engine, &mut watch)?;
+    }
+  }
+  // A clean shutdown drops the node heartbeat immediately instead of leaving
+  // it to expire after the lease TTL; a failed release is reported because the
+  // row then lingers until it expires.
+  if let Err(err) = engine.release_node_lease(TimeoutBudget::empty()).await {
+    log::warn!("anydb: infra node lease release failed: {err}");
+  }
+  cdc.abort();
+  let shutdown_abort = AbortSource::new();
+  let shutdown_tok = shutdown_abort.token();
+  // The stop signal can precede the last worker handoff. Drain while waiting
+  // so a full ring cannot prevent the workers from completing.
+  let drain = async {
+    while done_cnt < input.worker_cnt {
+      match select(
+        input.done_rx.recv(),
+        collector.recv(TimeoutBudget::empty(), &shutdown_tok),
+      )
+      .await
+      {
+        Either::Left(Ok(())) => done_cnt += 1,
+        Either::Right(Ok(Some(slice))) => {
+          mirror(slice);
+          collector.ingest(slice);
+        }
+        Either::Right(Ok(None)) if !collector.is_closed() => {
+          if collector
+            .flush_with(
+              &usage_store,
+              usage_flush_budget(),
+              &shutdown_tok,
+              &mut mirror,
+            )
+            .await
+            .is_err()
+          {
+            return false;
+          }
+        }
+        _ => return false,
+      }
+    }
+    true
+  };
+  if matches!(
+    timeout(Duration::from_millis(USAGE_FLUSH_TIMEOUT_MS), drain).await,
+    Ok(true)
+  ) {
+    drain_storage_rx(&mut storage_rx, &mut collector.storage);
+    collector.finish_input(&mut mirror);
+  } else {
+    log::warn!("anydb: incomplete worker drain; keeping the last confirmed hour");
+    collector.interrupt_input();
+  }
+  let shutdown_res = pinned(|| {
+    collector.flush_metered(
+      &usage_store,
+      usage_flush_budget(),
+      &shutdown_tok,
+      &mut mirror,
+    )
+  })
+  .await
+  .map_err(|err| format!("infra shutdown usage flush failed: {err}"));
+  shutdown_abort.abort();
+  shutdown_res?;
+  Ok(())
+}

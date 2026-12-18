@@ -1,0 +1,473 @@
+//! Static definitions of every virtual system relation.
+//!
+//! Each [`RelationSpec`] owns its PostgreSQL 19 OID, schema, relation kind,
+//! column list and synthesis source. The table is a compile-time slice, so
+//! resolving a name costs a short linear scan and allocates nothing.
+
+use anydb_base::{SchemaId, SqlType};
+
+/// Builtin catalog schema.
+pub const PG_CATALOG: &str = "pg_catalog";
+/// SQL standard information schema.
+pub const INFORMATION_SCHEMA: &str = "information_schema";
+
+/// Relation kind shown in ``pg_class.relkind``.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelKind {
+  /// Ordinary table.
+  Table,
+  /// View.
+  View,
+}
+
+impl RelKind {
+  /// `pg_class.relkind` character.
+  pub const fn as_char(self) -> char {
+    match self {
+      Self::Table => 'r',
+      Self::View => 'v',
+    }
+  }
+}
+
+/// Dictionary-backed relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DictKind {
+  /// `pg_type`.
+  Type,
+  /// `pg_operator`.
+  Operator,
+  /// `pg_proc`.
+  Proc,
+  /// `pg_am`.
+  Am,
+  /// `pg_cast`.
+  Cast,
+  /// `pg_language`.
+  Language,
+  /// `pg_collation`.
+  Collation,
+  /// `pg_tablespace`.
+  TableSpace,
+  /// `pg_aggregate`.
+  Aggregate,
+  /// `pg_opclass`.
+  Opclass,
+  /// `pg_opfamily`.
+  Opfamily,
+  /// `pg_amop`.
+  Amop,
+  /// `pg_amproc`.
+  Amproc,
+}
+
+/// Catalog-backed relation synthesized from `SYS_META_*`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CatalogKind {
+  /// `pg_class`.
+  Class,
+  /// `pg_attribute`.
+  Attribute,
+  /// `pg_namespace`.
+  Namespace,
+  /// `pg_index`.
+  Index,
+  /// `pg_indexes`.
+  IndexView,
+  /// `pg_statistic_ext`.
+  StatisticExt,
+  /// `pg_constraint`.
+  Constraint,
+  /// `pg_attrdef`.
+  AttrDef,
+  /// `pg_database`.
+  Database,
+  /// `pg_roles`.
+  Role,
+  /// `pg_authid`.
+  AuthId,
+  /// `pg_auth_members`.
+  AuthMember,
+  /// `pg_inherits`.
+  Inherits,
+  /// `pg_partitioned_table`.
+  PartitionedTable,
+  /// `pg_publication`.
+  Publication,
+  /// `pg_publication_tables`.
+  PublicationTable,
+  /// `pg_publication_rel`.
+  PublicationRel,
+  /// `pg_publication_namespace`.
+  PublicationNamespace,
+  /// `pg_subscription`.
+  Subscription,
+  /// `pg_subscription_rel`.
+  SubscriptionRel,
+  /// `pg_replication_slots`.
+  ReplicationSlot,
+  /// `pg_sequence`.
+  Sequence,
+  /// `pg_sequences`.
+  SequenceView,
+  /// `pg_views`.
+  View,
+  /// `pg_matviews`.
+  MatView,
+  /// `pg_tables`.
+  TableView,
+  /// `pg_trigger`.
+  Trigger,
+  /// `pg_policy`.
+  Policy,
+  /// `pg_policies`.
+  PolicyView,
+  /// `pg_rewrite`.
+  Rewrite,
+  /// `pg_settings`.
+  SettingView,
+  /// `pg_description`.
+  Description,
+  /// `pg_shdescription`.
+  ShDescription,
+  /// `pg_depend`.
+  Depend,
+  /// `pg_shdepend`.
+  ShDepend,
+  /// `pg_enum`.
+  Enum,
+  /// `pg_range`.
+  Range,
+  /// `pg_conversion`.
+  Conversion,
+  /// `pg_event_trigger`.
+  EventTrigger,
+  /// `pg_default_acl`.
+  DefaultAcl,
+  /// `pg_seclabel`.
+  SecLabel,
+  /// `pg_seclabels`.
+  SecLabelView,
+  /// `pg_shseclabel`.
+  ShSecLabel,
+  /// `pg_db_role_setting`.
+  DbRoleSetting,
+  /// `pg_extension`.
+  Extension,
+  /// `pg_available_extensions`.
+  AvailableExtensionView,
+  /// `pg_stats`.
+  StatView,
+  /// `pg_locks`.
+  LockView,
+  /// `pg_prepared_xacts`.
+  PreparedXactView,
+  /// `pg_foreign_data_wrapper`.
+  ForeignDataWrapper,
+  /// `pg_foreign_server`.
+  ForeignServer,
+  /// `pg_foreign_table`.
+  ForeignTable,
+  /// `pg_user_mapping`.
+  UserMapping,
+  /// `pg_ts_config`.
+  TsConfig,
+  /// `pg_ts_dict`.
+  TsDict,
+  /// `pg_ts_parser`.
+  TsParser,
+  /// `pg_ts_template`.
+  TsTemplate,
+  /// `pg_stat_activity`.
+  Activity,
+  /// `pg_stat_gssapi`.
+  StatGssapi,
+  /// `pg_stat_database`.
+  StatDatabase,
+  /// `pg_stat_all_tables`.
+  StatAllTable,
+  /// `pg_stat_user_tables`.
+  StatUserTable,
+  /// `pg_statio_all_tables`.
+  StatioAllTable,
+  /// `pg_stat_all_indexes`.
+  StatAllIndex,
+  /// `pg_statio_all_indexes`.
+  StatioAllIndex,
+  /// `pg_statio_all_sequences`.
+  StatioAllSequence,
+  /// `pg_stat_replication`.
+  StatReplication,
+  /// `pg_stat_subscription`.
+  StatSubscription,
+  /// `pg_stat_subscription_stats`.
+  StatSubscriptionStats,
+  /// `pg_stat_ssl`.
+  StatSsl,
+  /// `pg_timezone_names`.
+  TimeZoneName,
+}
+
+/// `information_schema` relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InfoKind {
+  /// `tables`.
+  Table,
+  /// `columns`.
+  Column,
+  /// `views`.
+  View,
+  /// `schemata`.
+  Schema,
+  /// `table_constraints`.
+  TableConstraint,
+  /// `key_column_usage`.
+  KeyColumnUsage,
+  /// `referential_constraints`.
+  ReferentialConstraint,
+  /// `check_constraints`.
+  CheckConstraint,
+  /// `routines`.
+  Routine,
+  /// `parameters`.
+  Parameter,
+  /// `triggers`.
+  Trigger,
+  /// `sequences`.
+  Sequence,
+  /// `role_table_grants`.
+  RoleTableGrant,
+}
+
+/// Billing / metering view.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum BillingKind {
+  /// `pg_stat_org_usage` (9001).
+  OrgUsage,
+  /// `pg_stat_database_usage` (9002).
+  DatabaseUsage,
+  /// `pg_billing_usage_hourly` (9003).
+  UsageHourly,
+  /// `pg_billing_usage_daily` (9004).
+  UsageDaily,
+  /// `pg_billing_current` (9005).
+  Current,
+}
+
+/// Where the scanner gets rows from.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RelSource {
+  /// Compile-time dictionary.
+  Dictionary(DictKind),
+  /// Live catalog metadata.
+  Catalog(CatalogKind),
+  /// SQL standard information views.
+  Information(InfoKind),
+  /// Metering counters.
+  Billing(BillingKind),
+}
+
+/// One column of a virtual relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ColumnSpec {
+  /// Column name.
+  pub name: &'static str,
+  /// Declared SQL type.
+  pub sql_type: SqlType,
+  /// Whether the column rejects `NULL`.
+  pub not_null: bool,
+}
+
+/// One virtual relation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RelationSpec {
+  /// PostgreSQL OID.
+  pub oid: u32,
+  /// Owning schema.
+  pub schema: &'static str,
+  /// Relation name.
+  pub name: &'static str,
+  /// Relation kind.
+  pub kind: RelKind,
+  /// Columns in wire order.
+  pub col_li: &'static [ColumnSpec],
+  /// Row synthesis source.
+  pub source: RelSource,
+}
+
+impl RelationSpec {
+  /// Index of a column by name.
+  pub fn column_index(&self, name: &str) -> Option<usize> {
+    self.col_li.iter().position(|col| col.name == name)
+  }
+
+  /// Declared column by name.
+  pub fn column(&self, name: &str) -> Option<&'static ColumnSpec> {
+    self.col_li.iter().find(|col| col.name == name)
+  }
+}
+
+macro_rules! c {
+  ($name:literal, $ty:ident) => {
+    ColumnSpec {
+      name: $name,
+      sql_type: SqlType::$ty,
+      not_null: true,
+    }
+  };
+  ($name:literal, $ty:ident, null) => {
+    ColumnSpec {
+      name: $name,
+      sql_type: SqlType::$ty,
+      not_null: false,
+    }
+  };
+}
+
+macro_rules! rel {
+  ($oid:literal, $schema:ident, $name:literal, $kind:ident, $source:expr, [$($col:expr),* $(,)?]) => {
+    RelationSpec {
+      oid: $oid,
+      schema: $schema,
+      name: $name,
+      kind: RelKind::$kind,
+      col_li: &[$($col),*],
+      source: $source,
+    }
+  };
+}
+
+mod data_0;
+mod data_1;
+mod data_2;
+mod data_3;
+
+use self::{data_0::*, data_1::*, data_2::*, data_3::*};
+
+/// Every virtual relation exposed to clients.
+pub static RELATION_LI: &[RelationSpec] = &concat_relation(
+  RELATION_CHUNK_0,
+  RELATION_CHUNK_1,
+  RELATION_CHUNK_2,
+  RELATION_CHUNK_3,
+);
+
+const RELATION_LEN: usize =
+  RELATION_CHUNK_0.len() + RELATION_CHUNK_1.len() + RELATION_CHUNK_2.len() + RELATION_CHUNK_3.len();
+
+const fn copy_relation_into(out: &mut [RelationSpec], at: usize, chunk: &[RelationSpec]) -> usize {
+  let mut index = 0;
+  while index < chunk.len() {
+    out[at + index] = chunk[index];
+    index += 1;
+  }
+  at + chunk.len()
+}
+
+const fn concat_relation(
+  chunk_0: &[RelationSpec],
+  chunk_1: &[RelationSpec],
+  chunk_2: &[RelationSpec],
+  chunk_3: &[RelationSpec],
+) -> [RelationSpec; RELATION_LEN] {
+  let mut out = [chunk_0[0]; RELATION_LEN];
+  let at = copy_relation_into(&mut out, 0, chunk_0);
+  let at = copy_relation_into(&mut out, at, chunk_1);
+  let at = copy_relation_into(&mut out, at, chunk_2);
+  let _ = copy_relation_into(&mut out, at, chunk_3);
+  out
+}
+/// Looks up a relation by unqualified name, preferring `pg_catalog`.
+pub fn relation(name: &str) -> Option<&'static RelationSpec> {
+  RELATION_LI
+    .iter()
+    .find(|rel| rel.name.eq_ignore_ascii_case(name))
+}
+
+/// Looks up a relation inside one virtual schema.
+pub fn relation_in(schema: &str, name: &str) -> Option<&'static RelationSpec> {
+  RELATION_LI
+    .iter()
+    .find(|rel| rel.schema.eq_ignore_ascii_case(schema) && rel.name.eq_ignore_ascii_case(name))
+}
+
+/// Synthetic schema id of `pg_catalog`.
+pub const PG_CATALOG_SCHEMA_ID: SchemaId = SchemaId::new(0);
+/// Synthetic schema id of `information_schema`.
+pub const INFORMATION_SCHEMA_ID: SchemaId = SchemaId::new(u64::MAX);
+/// First OID PostgreSQL reserves for user objects.
+pub const FIRST_NORMAL_OBJECT_ID: u32 = 16_384;
+
+/// Whether `schema` is a synthesized system schema.
+pub fn is_system_schema(schema: &str) -> bool {
+  schema.eq_ignore_ascii_case(PG_CATALOG) || schema.eq_ignore_ascii_case(INFORMATION_SCHEMA)
+}
+
+/// Synthetic identifier of `schema` when it is a system schema.
+pub const fn system_schema_of(schema: &str) -> Option<SchemaId> {
+  if eq_ignore_ascii_case_const(schema, PG_CATALOG) {
+    Some(PG_CATALOG_SCHEMA_ID)
+  } else if eq_ignore_ascii_case_const(schema, INFORMATION_SCHEMA) {
+    Some(INFORMATION_SCHEMA_ID)
+  } else {
+    None
+  }
+}
+
+/// Whether `id` names a read-only system object.
+pub const fn is_readonly_system_id(id: u32) -> bool {
+  id < FIRST_NORMAL_OBJECT_ID
+}
+
+const fn eq_ignore_ascii_case_const(left: &str, right: &str) -> bool {
+  let left = left.as_bytes();
+  let right = right.as_bytes();
+  if left.len() != right.len() {
+    return false;
+  }
+  let mut index = 0;
+  while index < left.len() {
+    let a = left[index];
+    let b = right[index];
+    let a = if a.is_ascii_uppercase() { a + 32 } else { a };
+    let b = if b.is_ascii_uppercase() { b + 32 } else { b };
+    if a != b {
+      return false;
+    }
+    index += 1;
+  }
+  true
+}
+
+/// Looks up a relation by OID.
+pub fn relation_by_oid(oid: u32) -> Option<&'static RelationSpec> {
+  RELATION_LI.iter().find(|rel| rel.oid == oid)
+}
+
+/// Fixed OID of `pg_stat_org_usage`.
+pub const BILLING_ORG_USAGE_OID: u32 = 9001;
+/// Fixed OID of `pg_stat_database_usage`.
+pub const BILLING_DATABASE_USAGE_OID: u32 = 9002;
+/// Fixed OID of `pg_billing_usage_hourly`.
+pub const BILLING_USAGE_HOURLY_OID: u32 = 9003;
+/// Fixed OID of `pg_billing_usage_daily`.
+pub const BILLING_USAGE_DAILY_OID: u32 = 9004;
+/// Fixed OID of `pg_billing_current`.
+pub const BILLING_CURRENT_OID: u32 = 9005;
+
+/// Whether `oid` names a read-only billing view.
+pub fn is_billing_view(oid: u32) -> bool {
+  matches!(oid, BILLING_ORG_USAGE_OID..=BILLING_CURRENT_OID)
+}
+
+/// Whether `oid` names an org-wide metering view.
+pub fn is_org_scope_view(oid: u32) -> bool {
+  oid == BILLING_ORG_USAGE_OID
+}
+
+/// All relations visible in one virtual schema.
+pub fn relation_li_in(schema: &str) -> impl Iterator<Item = &'static RelationSpec> {
+  RELATION_LI
+    .iter()
+    .filter(move |rel| rel.schema.eq_ignore_ascii_case(schema))
+}

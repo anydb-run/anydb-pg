@@ -1,0 +1,31 @@
+[package]
+name = "anydb_pg_binder"
+description = "PostgreSQL 19 AST semantic binder over the shared plan IR"
+keywords = ["postgresql", "sql", "binder", "planner"]
+categories = ["database", "compilers"]
+version = "0.1.1"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+anydb_base.workspace = true
+anydb_catalog.workspace = true
+anydb_expr.workspace = true
+anydb_index.workspace = true
+anydb_pg_parser.workspace = true
+anydb_plan.workspace = true
+anydb_plugin_spi.workspace = true
+anydb_pg_sysview.workspace = true
+anydb_sql_dialect.workspace = true
+anydb_sql_ir.workspace = true
+hipstr.workspace = true
+ihash.workspace = true
+phf = { workspace = true, features = ["macros"] }
+anydb_pg_err.workspace = true
+

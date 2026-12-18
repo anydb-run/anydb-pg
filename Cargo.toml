@@ -1,0 +1,330 @@
+cargo-features = ["panic-immediate-abort"]
+
+[workspace]
+resolver = "3"
+members = [
+  "binder",
+  "engine",
+  "err",
+  "net",
+  "parser",
+  "plpgsql",
+  "proto",
+  "repl",
+  "server",
+  "sysview"
+]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+license = "MulanPSL-2.0"
+repository = "https://atomgit.com/anydb/anydb-pg"
+homepage = "https://anydb.run"
+
+[workspace.lints.rust]
+unsafe_op_in_unsafe_fn = "deny"
+unused_unsafe = "deny"
+
+[workspace.lints.clippy]
+disallowed_types = "deny"
+disallowed_methods = "deny"
+disallowed_macros = "deny"
+undocumented_unsafe_blocks = "deny"
+absolute_paths = "deny"
+ptr_as_ptr = "deny"
+ptr_cast_constness = "deny"
+ref_as_ptr = "deny"
+borrow_as_ptr = "deny"
+as_ptr_cast_mut = "deny"
+cast_ptr_alignment = "deny"
+transmute_ptr_to_ptr = "deny"
+useless_transmute = "deny"
+transmutes_expressible_as_ptr_casts = "deny"
+
+[workspace.dependencies.anydb_pg_binder]
+path = "binder"
+version = "0.1.1"
+
+[workspace.dependencies.anydb_pg_engine]
+path = "engine"
+version = "0.1.1"
+
+[workspace.dependencies.anydb_pg_err]
+path = "err"
+version = "0.1.1"
+
+[workspace.dependencies.anydb_pg_net]
+path = "net"
+version = "0.1.3"
+
+[workspace.dependencies.anydb_pg_parser]
+path = "parser"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_pg_plpgsql]
+path = "plpgsql"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_pg_proto]
+path = "proto"
+version = "0.1.3"
+
+[workspace.dependencies.anydb_pg_repl]
+path = "repl"
+version = "0.1.1"
+
+[workspace.dependencies.anydb_pg_server]
+path = "server"
+version = "0.1.1"
+
+[workspace.dependencies.anydb_pg_sysview]
+path = "sysview"
+version = "0.1.1"
+
+[workspace.dependencies.anydb_autoid]
+path = "../../engine/autoid"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_base]
+path = "../../core/base"
+version = "0.1.4"
+
+[workspace.dependencies.anydb_catalog]
+path = "../../engine/catalog"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_cdc]
+path = "../../engine/cdc"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_ddl]
+path = "../../engine/ddl"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_engine_spi]
+path = "../../engine/spi"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_exec]
+path = "../../sql/exec"
+version = "0.1.1"
+
+[workspace.dependencies.anydb_expr]
+path = "../../core/expr"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_fts]
+path = "../../engine/fts"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_fts_core]
+path = "../../core/fts"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_gen]
+path = "../../sql/gen"
+version = "0.1.1"
+
+[workspace.dependencies.anydb_index]
+path = "../../engine/index"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_int]
+path = "../../core/int"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_kv]
+path = "../../kv/tikv"
+version = "0.1.3"
+
+[workspace.dependencies.anydb_kv_mock]
+path = "../../dev/kv_mock"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_kv_proto]
+path = "../../kv/proto"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_net]
+path = "../../net"
+version = "0.1.4"
+
+[workspace.dependencies.anydb_org]
+path = "../../engine/org"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_partition]
+path = "../../engine/partition"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_pg_abi]
+path = "../../plugin/pg_abi"
+version = "0.1.3"
+
+[workspace.dependencies.anydb_plan]
+path = "../../sql/plan"
+version = "0.1.1"
+
+[workspace.dependencies.anydb_plugin]
+path = "../../plugin/builtin"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_plugin_spi]
+path = "../../plugin/spi"
+version = "0.1.3"
+
+[workspace.dependencies.anydb_runtime]
+path = "../../engine/runtime"
+version = "0.1.1"
+
+[workspace.dependencies.anydb_runtime_mock]
+path = "../../dev/runtime_mock"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_sql_dialect]
+path = "../../sql/dialect"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_sql_ir]
+path = "../../sql/ir"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_sql_vm]
+path = "../../sql/vm"
+version = "0.1.2"
+
+[workspace.dependencies.anydb_store]
+path = "../../engine/store"
+version = "0.1.2"
+default-features = false
+
+[workspace.dependencies.anydb_trigger]
+path = "../../sql/trigger"
+version = "0.1.1"
+
+[workspace.dependencies.anydb_tuple]
+path = "../../core/tuple"
+version = "0.1.1"
+
+[workspace.dependencies.anydb_usage]
+path = "../../engine/usage"
+version = "0.1.1"
+
+[workspace.dependencies.base64]
+version = "0.23.1"
+
+[workspace.dependencies.bigdecimal]
+version = "0.4.11"
+
+[workspace.dependencies.ctor]
+version = "1.0.14"
+
+[workspace.dependencies.getrandom]
+version = "0.4.4"
+
+[workspace.dependencies.hio]
+version = "0.2.0"
+
+[workspace.dependencies.hio_buf]
+version = "0.2.1"
+
+[workspace.dependencies.hio_cert]
+version = "0.2.0"
+
+[workspace.dependencies.hio_mesh]
+version = "0.2.0"
+
+[workspace.dependencies.hio_slab]
+version = "0.2.0"
+
+[workspace.dependencies.hio_sync]
+version = "0.2.0"
+
+[workspace.dependencies.hio_tls]
+version = "0.2.0"
+
+[workspace.dependencies.hipstr]
+version = "0.9.0"
+
+[workspace.dependencies.ihash]
+version = "0.2.5"
+
+[workspace.dependencies.ipnet]
+version = "2.12.3"
+
+[workspace.dependencies.itoa]
+version = "1.0.19"
+
+[workspace.dependencies.jiff]
+version = "1.1.1"
+
+[workspace.dependencies.log]
+version = "0.4.35"
+
+[workspace.dependencies.log_init]
+version = "0.1.40"
+
+[workspace.dependencies.memchr]
+version = "2.8.4"
+
+[workspace.dependencies.pbkdf2]
+version = "0.13.0"
+
+[workspace.dependencies.phf]
+version = "0.14.0"
+
+[workspace.dependencies.rcgen]
+version = "0.14.12"
+
+[workspace.dependencies.rustls]
+version = "0.23.49"
+
+[workspace.dependencies.sha2]
+version = "0.11.3"
+
+[workspace.dependencies.smallvec]
+version = "1.16.6"
+
+[workspace.dependencies.stringprep]
+version = "0.1.5"
+
+[workspace.dependencies.strum]
+version = "0.28.0"
+
+[workspace.dependencies.thiserror]
+version = "2.0.21"
+
+[workspace.dependencies.uuid]
+version = "1.29.3"
+
+[workspace.dependencies.zerocopy]
+version = "0.8.66"
+features = ["derive"]
+
+[workspace.dependencies.zmij]
+version = "1.0.23"
+
+[profile.dev.package."*"]
+opt-level = 1
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+panic = "immediate-abort"
+overflow-checks = false
+debug = false
+strip = "symbols"
+split-debuginfo = "off"
+
+[profile.bench]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+incremental = false
+debug = "line-tables-only"
+strip = "none"
+panic = "unwind"

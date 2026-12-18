@@ -1,0 +1,157 @@
+//! Incremental sidecar reconcile over the keys changed by one flush.
+
+use std::time::Instant;
+
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
+use anydb_kv::{GetReq, KvClient, ReadMode};
+use anydb_store::{
+  USAGE_SIDECAR_MARKER_VALUE, UsageDelta, UsageHolder, UsageObject, decode_usage_owner,
+  encode_usage_owner, sidecar_object_byte, usage_owner_key, usage_sidecar_marker_key,
+};
+use hipstr::LocalHipStr;
+
+use super::{EngineCtx, Error, Result, SidecarKind, storage_usage::is_sidecar_key};
+
+/// Inputs of one incremental reconcile over the keys changed by a flush.
+pub(crate) struct SidecarKeyReconcileReq<'a> {
+  /// Sidecar family encoded under `prefix`.
+  pub kind: SidecarKind,
+  /// Physical index prefix owning the sidecar rows.
+  pub prefix: &'a [u8],
+  /// Physical sidecar keys written or removed by one flush.
+  pub key_li: &'a [Vec<u8>],
+  /// Holder charged for newly created sidecar keys.
+  pub owner: Option<u64>,
+  /// Organization scope of the index.
+  pub org_id: OrgId,
+  /// Database scope of the index.
+  pub db_id: DatabaseId,
+  /// Transaction timestamp attributed to emitted transitions.
+  pub commit_ts: u64,
+  /// Statement deadline inherited by the auxiliary transaction.
+  pub budget: TimeoutBudget,
+}
+
+impl<B: KvClient> EngineCtx<B> {
+  /// Reconciles only the sidecar keys changed by one flush.
+  ///
+  /// The changed physical keys are read together with their owner records at
+  /// one snapshot, so first-creator ownership, update merges, deletes and the
+  /// crash-replayed transitions match a full-prefix reconcile without scanning
+  /// the whole index prefix.
+  pub(crate) async fn reconcile_sidecar_key_li(
+    &self,
+    req: SidecarKeyReconcileReq<'_>,
+  ) -> Result<()> {
+    let SidecarKeyReconcileReq {
+      kind,
+      prefix,
+      key_li,
+      owner,
+      org_id,
+      db_id,
+      commit_ts,
+      budget,
+    } = req;
+    if prefix.is_empty() || key_li.is_empty() {
+      return Ok(());
+    }
+    let mut key_li: Vec<Vec<u8>> = key_li
+      .iter()
+      .filter(|key| is_sidecar_key(kind, prefix, key))
+      .cloned()
+      .collect();
+    key_li.sort();
+    key_li.dedup();
+    if key_li.is_empty() {
+      return Ok(());
+    }
+    let _guard = self.runtime.sidecar_lock.lock().await;
+    let mut txn = self.begin_aux_txn_with_owner(budget, owner).await?;
+    let ts = txn.start_ts();
+    let mut probe_li = Vec::with_capacity(key_li.len().saturating_mul(2));
+    for key in &key_li {
+      probe_li.push(key.clone());
+      probe_li.push(usage_owner_key(key));
+    }
+    let raw_li = self
+      .kv_backend()
+      .get(GetReq {
+        key_li: probe_li,
+        ts,
+        mode: ReadMode::Leader,
+        budget,
+        now: Instant::now(),
+        request_source: Some(LocalHipStr::from("internal_usage")),
+      })
+      .await?;
+    let mut object_li = Vec::new();
+    for (position, key) in key_li.iter().enumerate() {
+      let actual_raw = raw_li
+        .get(position.saturating_mul(2))
+        .and_then(Option::as_deref);
+      let owner_raw = raw_li
+        .get(position.saturating_mul(2).saturating_add(1))
+        .and_then(Option::as_deref);
+      let before = match owner_raw {
+        Some(raw) => Some(decode_usage_owner(raw).ok_or_else(|| {
+          Error::Config(Box::new(String::from("malformed storage owner record")))
+        })?),
+        None => None,
+      };
+      let after = actual_raw.map(|value| UsageHolder {
+        owner: before.map_or(owner, |holder| holder.owner),
+        byte: sidecar_object_byte(key, value),
+      });
+      if before == after {
+        continue;
+      }
+      let owner_key = usage_owner_key(key);
+      if let Some(holder) = after {
+        txn.put(&owner_key, &encode_usage_owner(holder.owner, holder.byte))?;
+      } else {
+        txn.delete(&owner_key)?;
+      }
+      object_li.push(UsageObject {
+        key: key.clone(),
+        before,
+        after,
+      });
+    }
+    txn.put(
+      &usage_sidecar_marker_key(prefix),
+      &USAGE_SIDECAR_MARKER_VALUE,
+    )?;
+    txn.commit().await?;
+    if !object_li.is_empty() {
+      self.record_sidecar_usage(org_id, db_id, &UsageDelta { object_li }, commit_ts);
+    }
+    Ok(())
+  }
+
+  /// Whether one sidecar prefix already carries a calibration marker.
+  pub(crate) async fn sidecar_marker_present(
+    &self,
+    prefix: &[u8],
+    budget: TimeoutBudget,
+  ) -> Result<bool> {
+    let ts = self.kv_backend().tso().await?;
+    let raw_li = self
+      .kv_backend()
+      .get(GetReq {
+        key_li: vec![usage_sidecar_marker_key(prefix)],
+        ts,
+        mode: ReadMode::Leader,
+        budget,
+        now: Instant::now(),
+        request_source: Some(LocalHipStr::from("internal_usage")),
+      })
+      .await?;
+    Ok(
+      raw_li
+        .first()
+        .and_then(Option::as_deref)
+        .is_some_and(|raw| raw == USAGE_SIDECAR_MARKER_VALUE),
+    )
+  }
+}

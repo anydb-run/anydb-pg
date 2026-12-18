@@ -1,0 +1,253 @@
+//! Backend process-id allocation and the frozen wire field layout.
+
+use std::time::{Duration, Instant};
+
+use anydb_base::{DatabaseId, OrgId, Tso};
+use anydb_net::{
+  CancelHub, CancelRegistry, CancelReq, PID_CORE_CNT, PID_NODE_MASK, PID_SEQ_MASK,
+  derive_cancel_secret, encode_pid, is_local_pid, is_valid_session_pid, pid_core, pid_is_broadcast,
+  pid_node_id,
+};
+use anydb_pg_server::{CancelMatch, CancelSecret, IdlePoolGroup, PidAlloc, dispatch_cancel_req};
+use ihash::HashSet;
+
+#[test]
+fn embeds_node_and_core_in_positive_31_bit_pids() {
+  let (hub, _port_li) = CancelHub::new(4).expect("valid core count");
+  for core in 0..4 {
+    let mut alloc = PidAlloc::new(core, 7).expect("valid pid allocator");
+    for _ in 0..16 {
+      let pid = alloc.next(|_| false).expect("pid");
+      assert!(pid > 0, "pid {pid} must be positive");
+      assert!(pid <= i32::MAX as u32, "pid {pid} must fit a signed int4");
+      assert_eq!(hub.owner_of(pid), core);
+      assert_eq!(pid_node_id(pid), 7);
+      assert_eq!(pid_core(pid), core);
+      assert!(is_local_pid(7, pid));
+      assert!(!is_local_pid(8, pid));
+      assert!(is_valid_session_pid(pid));
+    }
+  }
+}
+
+#[test]
+fn heterogeneous_core_counts_decode_the_same_pid() {
+  // A pid allocated on core six of an eight-core node is still decoded by a
+  // four-core hub: the owner lives in its own field instead of a modulo of the
+  // receiver's width.
+  let (small, _small_port_li) = CancelHub::new(4).expect("valid core count");
+  let (large, _large_port_li) = CancelHub::new(8).expect("valid core count");
+  let mut alloc = PidAlloc::new(6, 9).expect("valid pid allocator");
+  let pid = alloc.next(|_| false).expect("pid");
+  assert_eq!(pid_core(pid), 6);
+  assert_eq!(pid_node_id(pid), 9);
+  assert_eq!(small.owner_of(pid), 6);
+  assert_eq!(large.owner_of(pid), 6);
+  assert!(is_local_pid(9, pid));
+  assert!(!is_local_pid(10, pid));
+}
+
+#[test]
+fn nodes_allocate_disjoint_pid_spaces() {
+  let mut node_a = PidAlloc::new(0, 1).expect("valid pid allocator");
+  let mut node_b = PidAlloc::new(0, 2).expect("valid pid allocator");
+  let pid_a = node_a.next(|_| false).expect("pid");
+  let pid_b = node_b.next(|_| false).expect("pid");
+  assert_ne!(pid_a, pid_b);
+  assert!(is_local_pid(1, pid_a));
+  assert!(!is_local_pid(1, pid_b));
+  assert_eq!(pid_node_id(pid_a), 1);
+  assert_eq!(pid_node_id(pid_b), 2);
+}
+
+#[test]
+fn never_issues_the_broadcast_sequence() {
+  let mut alloc = PidAlloc::new(1, 4).expect("valid pid allocator");
+  for _ in 0..(PID_SEQ_MASK + 1) {
+    let pid = alloc.next(|_| false).expect("pid");
+    assert_ne!(pid, encode_pid(4, 1, 0), "sequence zero is reserved");
+    assert!(!pid_is_broadcast(pid));
+  }
+}
+
+#[test]
+fn exhaustion_reports_instead_of_reusing_a_live_pid() {
+  let mut alloc = PidAlloc::new(0, 3).expect("valid pid allocator");
+  assert!(alloc.next(|_| true).is_none());
+}
+
+#[test]
+fn rejects_node_and_core_outside_the_wire_fields() {
+  // The 17-bit sequence leaves eight bits for the compute node id.
+  assert_eq!(PID_NODE_MASK, 255);
+  for node in [0, 256, 257, u32::MAX] {
+    assert!(
+      PidAlloc::new(0, node).is_err(),
+      "node id {node} must be rejected instead of truncated"
+    );
+  }
+  for core in [64, 65, usize::MAX] {
+    assert!(
+      PidAlloc::new(core, 1).is_err(),
+      "core {core} must be rejected instead of truncated"
+    );
+  }
+}
+
+#[test]
+fn rejects_hub_width_outside_the_wire_core_field() {
+  assert_eq!(anydb_net::PID_CORE_CNT, 64);
+  assert!(CancelHub::new(0).is_err());
+  assert!(CancelHub::new(65).is_err());
+  assert!(CancelHub::new(64).is_ok());
+}
+
+#[test]
+fn rejects_invalid_wire_pids() {
+  let node = 5;
+  let session = encode_pid(node, 6, 1);
+  let broadcast = encode_pid(node, 0, 0);
+  assert!(is_valid_session_pid(session));
+  assert!(!is_valid_session_pid(broadcast));
+  // A negative wire value, a zero node field and a zero pid never name a
+  // session.
+  assert!(!is_valid_session_pid(u32::MAX));
+  assert!(!is_valid_session_pid(encode_pid(0, 1, 1)));
+  assert!(!is_valid_session_pid(0));
+  assert!(pid_is_broadcast(broadcast));
+  assert!(!pid_is_broadcast(session));
+  assert!(!pid_is_broadcast(u32::MAX));
+}
+
+/// Deterministic four-byte cancel secret derived from one wire pid.
+fn mac_secret(pid: u32) -> [u8; 4] {
+  pid.to_be_bytes()
+}
+
+#[test]
+fn single_core_allocates_the_full_17_bit_sequence_range() {
+  // The retired 13-bit layout capped one core at 8,191 live pids; the 17-bit
+  // sequence imported from `anydb_net` carries a million-connection node, so
+  // one core must cycle through every sequence value before exhaustion.
+  assert_eq!(PID_SEQ_MASK, 131_071);
+  let mut alloc = PidAlloc::new(0, 1).expect("valid pid allocator");
+  let mut used = HashSet::default();
+  while let Some(pid) = alloc.next(|candidate| used.contains(&candidate)) {
+    assert!(used.insert(pid), "pid {pid} must never repeat while live");
+    assert_ne!(pid, encode_pid(1, 0, 0), "sequence zero is reserved");
+  }
+  assert_eq!(
+    used.len(),
+    PID_SEQ_MASK as usize,
+    "one core holds the full sequence range of live pids"
+  );
+  // A 64-core node multiplies the per-core range past the million mark, so
+  // the wire layout keeps million-scale allocations reachable node-wide.
+  assert_eq!(
+    PID_CORE_CNT as u64 * PID_SEQ_MASK as u64,
+    8_388_544,
+    "64 cores times 131,071 live pids per core"
+  );
+  // Freeing one live pid re-issues exactly that pid, not a scan substitute.
+  let freed = encode_pid(1, 0, 90_000);
+  assert!(used.remove(&freed));
+  let reissued = alloc
+    .next(|candidate| used.contains(&candidate))
+    .expect("a freed pid is available");
+  assert_eq!(reissued, freed);
+}
+
+#[test]
+fn cancel_dispatch_wakes_exactly_the_addressed_parked_pid() {
+  const NODE: u32 = 1;
+  const CORE: usize = 0;
+  const ORG: OrgId = OrgId::new(1);
+  const DB: DatabaseId = DatabaseId::new(1);
+  let idle = IdlePoolGroup::default();
+  // Park one session per live sequence value of a full single-core range.
+  for seq in 1..=PID_SEQ_MASK {
+    let pid = encode_pid(NODE, CORE, seq);
+    idle.test_insert(pid, ORG, DB, Tso::ZERO, CancelSecret::Mac(mac_secret(pid)));
+  }
+  let registry = CancelRegistry::new().expect("valid cancel registry");
+  // The addressed parked session matches; no sibling entry is touched.
+  let target = encode_pid(NODE, CORE, 77_000);
+  let req = CancelReq::new(target, &mac_secret(target)).expect("valid cancel request");
+  assert!(matches!(
+    dispatch_cancel_req(&req, &registry, &idle),
+    CancelMatch::Idle
+  ));
+  // A forged secret, the reserved broadcast pid and an unknown pid all miss.
+  let forged = CancelReq::new(target, &[0_u8; 4]).expect("valid cancel request");
+  assert!(matches!(
+    dispatch_cancel_req(&forged, &registry, &idle),
+    CancelMatch::Miss
+  ));
+  let broadcast = encode_pid(NODE, CORE, 0);
+  let broadcast_req =
+    CancelReq::new(broadcast, &mac_secret(broadcast)).expect("valid cancel request");
+  assert!(matches!(
+    dispatch_cancel_req(&broadcast_req, &registry, &idle),
+    CancelMatch::Miss
+  ));
+  let other_core = encode_pid(NODE, CORE + 1, 77_000);
+  let other_req = CancelReq::new(other_core, &mac_secret(other_core)).expect("valid request");
+  assert!(matches!(
+    dispatch_cancel_req(&other_req, &registry, &idle),
+    CancelMatch::Miss
+  ));
+  // Protocol 3.2 parks the stateless derived key and rejects every other width.
+  let key = derive_cancel_secret(&[9_u8; 16], target, 7, 0x0003_0002);
+  let derived_pid = encode_pid(NODE, CORE, 90_001);
+  let derived_key = derive_cancel_secret(&[9_u8; 16], derived_pid, 8, 0x0003_0002);
+  idle.test_insert(
+    derived_pid,
+    ORG,
+    DB,
+    Tso::ZERO,
+    CancelSecret::Derived(derived_key),
+  );
+  let derived_req =
+    CancelReq::new(derived_pid, derived_key.as_bytes()).expect("valid derived request");
+  assert!(matches!(
+    dispatch_cancel_req(&derived_req, &registry, &idle),
+    CancelMatch::Idle
+  ));
+  let wrong_key = CancelReq::new(derived_pid, &[0_u8; 16]).expect("valid derived request");
+  assert!(matches!(
+    dispatch_cancel_req(&wrong_key, &registry, &idle),
+    CancelMatch::Miss
+  ));
+  let short_key = CancelReq::new(derived_pid, &mac_secret(target)).expect("valid short request");
+  assert!(matches!(
+    dispatch_cancel_req(&short_key, &registry, &idle),
+    CancelMatch::Miss
+  ));
+  let wrong_pid = encode_pid(NODE, CORE, 90_002);
+  let cross_req = CancelReq::new(wrong_pid, key.as_bytes()).expect("valid cross-pid request");
+  assert!(matches!(
+    dispatch_cancel_req(&cross_req, &registry, &idle),
+    CancelMatch::Miss
+  ));
+  // An active registration wins before the idle table is consulted.
+  let active = encode_pid(NODE, CORE, 100);
+  registry.register(active, &mac_secret(active));
+  let active_req = CancelReq::new(active, &mac_secret(active)).expect("valid cancel request");
+  assert!(matches!(
+    dispatch_cancel_req(&active_req, &registry, &idle),
+    CancelMatch::Active
+  ));
+  // Dispatch stays O(1): a thousand parked lookups cannot walk the range.
+  let started = Instant::now();
+  for _ in 0..1_000 {
+    assert!(matches!(
+      dispatch_cancel_req(&req, &registry, &idle),
+      CancelMatch::Idle
+    ));
+  }
+  assert!(
+    started.elapsed() < Duration::from_millis(200),
+    "1000 parked dispatches took {:?}",
+    started.elapsed()
+  );
+}

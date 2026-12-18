@@ -1,0 +1,200 @@
+//! DDL statement context, object-name resolution helpers and shared limits.
+
+use anydb_kv::KvClient;
+
+use super::{parse_util::node_name, prelude::*};
+
+/// Encoded `(start, end)` key range of one index scope.
+pub(super) type KeyPair = (Vec<u8>, Vec<u8>);
+/// Schema names created with every database.
+pub(super) const SYSTEM_SCHEMA_NAME_LI: [&str; 2] = ["pg_catalog", "information_schema"];
+/// Splits a parsed object name into its dotted parts.
+pub(super) fn node_list_part_li(arena: &AstArena<'_>, node_li: NodeList) -> Vec<String> {
+  arena
+    .list_slice(node_li)
+    .iter()
+    .filter_map(|id| node_name(arena, *id))
+    .collect()
+}
+
+/// Splits one name node into its dotted parts.
+#[inline(never)]
+pub(super) fn node_id_part_li(arena: &AstArena<'_>, id: NodeId) -> Vec<String> {
+  match arena.node(id) {
+    Node::Ident(ident) => vec![ident.name.as_str().to_owned()],
+    Node::Name { part_li, .. } | Node::RoutineName { part_li, .. } => arena
+      .list_slice(*part_li)
+      .iter()
+      .filter_map(|part| match arena.node(*part) {
+        Node::Ident(ident) => Some(ident.name.as_str().to_owned()),
+        _ => None,
+      })
+      .collect(),
+    _ => Vec::new(),
+  }
+}
+
+/// Resolves the schema a new object is created in.
+///
+/// `schema.name` selects `schema` explicitly; an unqualified name picks the
+/// first schema of the effective `search_path`, like PostgreSQL.
+#[inline(never)]
+pub(super) fn resolve_create_schema<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  parts: &[String],
+  search_li: &[String],
+) -> PgResult<(SchemaId, String)> {
+  let name = parts
+    .last()
+    .cloned()
+    .ok_or_else(|| PgDiag::new(SQLSTATE_SYNTAX_ERROR, "missing object name"))?;
+  let dir = engine.catalog.dir.borrow();
+  if parts.len() >= 2 {
+    let schema_name = parts
+      .get(parts.len() - 2)
+      .map(String::as_str)
+      .unwrap_or_default();
+    let schema = dir
+      .schema(auth.org_id, auth.db_id, schema_name)
+      .ok_or_else(|| PgDiag::new("3F000", format!("schema \"{schema_name}\" does not exist")))?;
+    return Ok((schema.schema_id, name));
+  }
+  for entry in search_li {
+    let candidate = if entry == "$user" {
+      auth.role_name.as_str()
+    } else {
+      entry.as_str()
+    };
+    if let Some(schema) = dir.schema(auth.org_id, auth.db_id, candidate) {
+      return Ok((schema.schema_id, name));
+    }
+  }
+  Err(pg_error(
+    "3F000",
+    String::from("no schema has been selected to create in"),
+  ))
+}
+
+/// Resolves an existing object through `search_path`.
+#[inline(never)]
+pub(super) fn resolve_object_schema<B: KvClient, F>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  parts: &[String],
+  search_li: &[String],
+  exists: F,
+) -> Option<(SchemaId, String)>
+where
+  F: Fn(SchemaId, &str) -> bool,
+{
+  let name = parts.last()?.clone();
+  let dir = engine.catalog.dir.borrow();
+  if parts.len() >= 2 {
+    let schema_name = parts.get(parts.len() - 2)?;
+    let schema = dir.schema(auth.org_id, auth.db_id, schema_name)?;
+    return exists(schema.schema_id, &name).then_some((schema.schema_id, name));
+  }
+  for entry in search_li {
+    let candidate = if entry == "$user" {
+      auth.role_name.as_str()
+    } else {
+      entry.as_str()
+    };
+    if let Some(schema) = dir.schema(auth.org_id, auth.db_id, candidate)
+      && exists(schema.schema_id, &name)
+    {
+      return Some((schema.schema_id, name));
+    }
+  }
+  None
+}
+
+/// Resolves one user-defined enum type name to its `pg_type.oid`.
+#[inline(never)]
+pub(super) fn enum_oid_of<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  parts: &[&str],
+  search_li: &[String],
+) -> Option<u32> {
+  let name = parts.last()?;
+  let dir = engine.catalog.dir.borrow();
+  if parts.len() >= 2 {
+    let schema_name = parts.get(parts.len() - 2)?;
+    let schema = dir.schema(auth.org_id, auth.db_id, schema_name)?;
+    return dir
+      .enum_in(auth.org_id, auth.db_id, schema.schema_id, name)
+      .map(|item| item.pg_oid);
+  }
+  for entry in search_li {
+    let candidate = if entry == "$user" {
+      auth.role_name.as_str()
+    } else {
+      entry.as_str()
+    };
+    if let Some(schema) = dir.schema(auth.org_id, auth.db_id, candidate)
+      && let Some(item) = dir.enum_in(auth.org_id, auth.db_id, schema.schema_id, name)
+    {
+      return Some(item.pg_oid);
+    }
+  }
+  None
+}
+
+/// Rejects schema names reserved by the system.
+pub(super) fn check_schema_name(name: &str) -> PgResult<()> {
+  if SYSTEM_SCHEMA_NAME_LI
+    .iter()
+    .any(|reserved| name.eq_ignore_ascii_case(reserved))
+    || name.to_ascii_lowercase().starts_with("pg_")
+  {
+    return Err(pg_error(
+      "42939",
+      format!("unacceptable schema name \"{name}\""),
+    ));
+  }
+  Ok(())
+}
+
+/// Borrowed statement context shared by one DDL execution.
+pub(super) struct DdlCtx<'a, 'ast, B: KvClient> {
+  /// Engine catalog and runtime state.
+  pub(super) engine: &'a EngineCtx<B>,
+  /// Authenticated session identity.
+  pub(super) auth: &'a SessionIdentity,
+  /// Parsed statement arena.
+  pub(super) arena: &'a AstArena<'ast>,
+  /// Original SQL text.
+  pub(super) sql: &'a str,
+  /// Effective search path.
+  pub(super) search_li: &'a [String],
+  /// Statement timeout budget.
+  pub(super) budget: TimeoutBudget,
+  /// Session pid owning temporary objects of this statement.
+  pub(super) temp_owner: Option<u32>,
+}
+
+/// Plugin state shared by every DDL path that may mutate extensions.
+pub(crate) struct PluginDdl<'a, B: KvClient> {
+  pub(crate) engine: &'a EngineCtx<B>,
+  pub(crate) auth: &'a SessionIdentity,
+  pub(crate) txn: Option<&'a Rc<RefCell<PluginTxnState>>>,
+  pub(crate) budget: TimeoutBudget,
+}
+
+impl<B: KvClient> Clone for DdlCtx<'_, '_, B> {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<B: KvClient> Copy for DdlCtx<'_, '_, B> {}
+
+impl<B: KvClient> Clone for PluginDdl<'_, B> {
+  fn clone(&self) -> Self {
+    *self
+  }
+}
+
+impl<B: KvClient> Copy for PluginDdl<'_, B> {}

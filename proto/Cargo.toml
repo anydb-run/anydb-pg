@@ -1,0 +1,42 @@
+[package]
+name = "anydb_pg_proto"
+description = "PostgreSQL v3 wire protocol, SCRAM-SHA-256 authentication and Datum codecs"
+keywords = ["postgresql", "wire-protocol", "scram", "codec", "database"]
+categories = ["network-programming", "encoding", "database"]
+version = "0.1.3"
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+base64.workspace = true
+getrandom.workspace = true
+hipstr.workspace = true
+ihash.workspace = true
+ipnet.workspace = true
+itoa.workspace = true
+jiff.workspace = true
+memchr.workspace = true
+pbkdf2.workspace = true
+anydb_base.workspace = true
+anydb_int.workspace = true
+anydb_engine_spi = { workspace = true, default-features = false }
+anydb_pg_err.workspace = true
+hio_sync.workspace = true
+phf = { workspace = true, features = ["macros"] }
+sha2.workspace = true
+smallvec.workspace = true
+stringprep.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
+zerocopy.workspace = true
+zmij.workspace = true
+
+[dev-dependencies]
+ctor.workspace = true
+log_init.workspace = true

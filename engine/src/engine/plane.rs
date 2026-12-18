@@ -1,0 +1,195 @@
+//! Cohesive state planes of one engine core.
+//!
+//! [`EngineCtx`](super::EngineCtx) groups its ~40 fields into these seven
+//! planes so every handle has one owner: the resident catalog and its
+//! allocators, the storage wiring, the cluster and session coordination, the
+//! runtime knobs and billing, the node lease proofs, the invalidation plumbing
+//! and the plugin registry.
+
+use core::cell::Cell;
+
+use anydb_plan::plan_cache::SharedPlanCache;
+use hio::sync::Mutex;
+
+use super::*;
+use crate::sql::CachedPlanEntry;
+
+/// Resident catalog, allocators and open stores of one core.
+pub(crate) struct CatalogPlane<B: KvClient> {
+  /// Catalog bound to this core's TiKV client.
+  pub(crate) kv: Rc<Catalog<B>>,
+  /// Lazily loaded per-database catalog view of this core.
+  pub(crate) dir: Rc<RefCell<OrgCatalog>>,
+  /// Per-core PostgreSQL table ACL, default-privilege, and default-role table.
+  pub(crate) acl: RefCell<PgAclState>,
+  /// Per-core auto-increment windows.
+  pub(crate) auto_id: Rc<AutoIdCache<B>>,
+  /// Cluster-global identifier allocator over `SYS_AUTOID`.
+  pub(crate) sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<B>>>,
+  /// Table stores opened by DDL and DML of this core.
+  pub(crate) table_store: RefCell<HashMap<TableId, TableStore>>,
+  /// Shared online DDL executor of this core, created on first use.
+  pub(crate) ddl_exec: RefCell<Option<Rc<DdlExecutor<B>>>>,
+  /// Per-core replay buffer shared by every session of this core.
+  ///
+  /// Values are reserved from the cluster-global `SYS_AUTOID` allocator; the
+  /// buffer only replays values already reserved by a retryable evaluation and
+  /// never mints an authoritative sequence value on its own.
+  pub(crate) sequence: Rc<RefCell<SequenceState>>,
+}
+
+/// Storage wiring of one core: backends, keyspaces and the timestamp source.
+pub(crate) struct StorePlane<B: KvClient> {
+  /// Control-plane backend bound to the `<prefix>_sys` keyspace.
+  ///
+  /// Orgs, roles, the catalog, auto-increment watermarks and coordination
+  /// leases live here instead of competing with the user data plane.
+  pub(crate) sys_backend: B,
+  /// Shared per-core transport behind every real TiKV client.
+  pub(crate) real_transport: Option<TiKvTransport>,
+  /// Shared per-core coprocessor client (populated when targeting real TiKV).
+  pub(crate) copr_client: Option<Rc<CoprClient<B>>>,
+  /// Resolved keyspace.
+  pub(crate) keyspace: KeyspaceCodec,
+  /// Timestamp source of this core, backed by its static client.
+  pub(crate) tso: EmbedTso<B>,
+}
+
+/// Cluster and session coordination of one core.
+pub(crate) struct ClusterPlane<B: KvClient> {
+  /// Worker core index of this engine inside its compute node.
+  ///
+  /// Sibling cores share `node_id` but differ here, so a cluster listener can
+  /// suppress only the echo of its own core while still delivering a notice
+  /// published on another core of the same node.
+  pub(crate) core_id: Cell<usize>,
+  /// Per-core advisory-lease manager for sessions of this core.
+  ///
+  /// The durable authority is `SYS_ADVISORY_LOCK` arbitrated through TiKV CAS;
+  /// this handle only tracks the leases those sessions currently hold.
+  pub(crate) advisory: Rc<AdvisoryLockManager<B>>,
+  /// Local release signal woken by every advisory unlock of this process.
+  pub(crate) lock_wake: Rc<MeshLockWake>,
+  /// Local activity signal woken when this core first holds or releases an
+  /// advisory lease, so the renewal loop only runs while leases are held.
+  pub(crate) advisory_activity: Rc<Notify>,
+  /// Local activity signal woken when a backend unregisters, so a drop waits on
+  /// an event instead of polling the session count.
+  pub(crate) session_drop_wake: Rc<Notify>,
+  /// Cached cluster activity and replication rows.
+  pub(crate) cluster_view: RefCell<ClusterViewState>,
+  /// Backend signals staged for the asynchronous catalog writer.
+  pub(crate) signal_li: Rc<RefCell<Vec<BackendSignal>>>,
+  /// Local backend activity exposed by `pg_stat_activity`.
+  pub(crate) activity_map: RefCell<HashMap<u32, SessionActivity>>,
+  /// Local backends a cross-node cancel signal can abort.
+  ///
+  /// Secret verification lives in the protocol server's cancel registry, so an
+  /// engine entry only carries the abort source of its session.
+  pub(crate) cancel_map: RefCell<HashMap<u32, CancelReg>>,
+  /// Reason of the latest cancel signal delivered to each local backend.
+  pub(crate) cancel_reason_map: RefCell<HashMap<u32, CancelReason>>,
+  /// Wire-level abort state of every worker core bound to this engine.
+  ///
+  /// Entries are keyed by worker core, so a sibling worker registering its
+  /// listener state never replaces another worker's registration.
+  pub(crate) local_abort_hook: RefCell<HashMap<usize, LocalAbortHook>>,
+  /// Multi-core broadcast bus of this node.
+  pub(crate) peer_db_hook: RefCell<Option<PeerDbHook>>,
+  /// Active background inbound subscription abort handles keyed by `(org, db, name)`.
+  pub(crate) sub_abort: Rc<RefCell<SubAbortMap>>,
+  /// Latest committed organization revocation TSO observed by this core.
+  pub(crate) revoke_committed_tso: RefCell<HashMap<OrgId, Tso>>,
+  /// Latest committed revocation whose local sessions were disconnected.
+  pub(crate) revoke_disconnected_tso: RefCell<HashMap<OrgId, Tso>>,
+  /// Admission floor published by the latest feed reconnect gap.
+  pub(crate) revoke_gap_floor: Cell<u64>,
+  /// Whether the latest feed reconnect gap has not been re-confirmed yet.
+  pub(crate) revoke_gap_open: Cell<bool>,
+}
+
+/// Runtime knobs, billing and GC control of one core.
+pub(crate) struct RuntimePlane {
+  /// Bound plans shared by every session of this core.
+  ///
+  /// Entries carry table-version metadata and are invalidated by targeted
+  /// table version changes instead of database-wide epochs.
+  pub(crate) plan_cache: SharedPlanCache<CachedPlanEntry>,
+  /// Generation bumped whenever [`EngineCtx::clear_plan_cache`] clears the cache.
+  pub(crate) plan_cache_gen: Cell<u64>,
+  /// Per-operator memory budget in bytes.
+  pub(crate) work_mem: usize,
+  /// Creation-time template for `CREATE ORG`.
+  pub(crate) default_org_timeout: TimeoutCeiling,
+  /// Allocate a conflict identity only after the arbiter probe.
+  pub(crate) on_conflict_defer_autoid: bool,
+  /// Whether READ COMMITTED checks the commit timestamp of each read.
+  pub(crate) enable_rc_check_ts: bool,
+  pub(crate) cpu_policy: GroupPolicy,
+  /// Worker sink forwarding usage slices to the Infra core.
+  pub(crate) usage_sink: RefCell<Option<UsageSink>>,
+  /// Worker endpoint forwarding exact storage transitions to the Infra core.
+  pub(crate) storage_tx: RefCell<Option<StorageTransitionTx>>,
+  /// Exact transitions awaiting a free slot in the Infra-core ring.
+  pub(crate) storage_pending: RefCell<Vec<anydb_usage::StorageTransition>>,
+  /// Serializes sidecar key-space reconciliation on one core.
+  pub(crate) sidecar_lock: Rc<Mutex<()>>,
+  /// Compacted usage totals indexed by `(org_id, db_id)`.
+  pub(crate) usage_committed: RefCell<UsageBucketMap>,
+  /// Pending dropped table ranges queued for GC safe-point drain.
+  pub(crate) gc_queue: RefCell<GcQueue>,
+  /// GC control-plane source of this core, installed by the concrete boot path.
+  ///
+  /// A purely injected backend leaves it unset and owns its GC control plane.
+  pub(crate) gc: Option<Rc<PdClient>>,
+}
+
+/// Node lease, schema proofs and transaction snapshot pins of one core.
+pub(crate) struct LeasePlane {
+  /// Zero-RPC, lease-backed descriptor version proof of this node.
+  pub(crate) schema_validator: Rc<SchemaValidator>,
+  /// Last wall-clock millisecond when the node lease was published.
+  pub(crate) last_node_lease_ms: Cell<u64>,
+  /// Applied catalog epoch carried by the last published node lease.
+  pub(crate) last_node_lease_ver: Cell<u64>,
+  /// Oldest snapshot timestamp carried by the last published node lease.
+  pub(crate) last_node_lease_oldest: Cell<u64>,
+  /// Offset from the local wall clock to the PD TSO physical clock.
+  ///
+  /// Lease timestamps are TSO milliseconds while the rest of the session uses
+  /// wall-clock milliseconds, so the synchronous proof checks translate through
+  /// this observed offset instead of mixing the two clocks.
+  pub(crate) tso_wall_offset_ms: Cell<i64>,
+  /// Start timestamp of every live explicit transaction, keyed by backend pid.
+  ///
+  /// The GC safe point must never pass the oldest snapshot still in use, so
+  /// the Infra core publishes the minimum of this map on every heartbeat.
+  pub(crate) active_txn_ts: RefCell<HashMap<u32, u64>>,
+}
+
+/// Catalog invalidation and org snapshot plumbing of one core.
+pub(crate) struct InvalPlane<B: KvClient> {
+  /// Local DDL invalidations forwarded to the Infra core for cross-worker fan-out.
+  pub(crate) inv_tx: RefCell<Option<InvalidationTx>>,
+  /// Whether the last targeted forward dropped because the ring was full.
+  ///
+  /// The next forward then publishes a full invalidation first, so a saturated
+  /// ring can never silently leave a sibling core with a stale descriptor.
+  pub(crate) inv_overflow: Cell<bool>,
+  /// Per-database lazy load state and invalidation epochs.
+  pub(crate) db_state: RefCell<DbStateMap>,
+  /// Bounded dual-limit cache for `_sys` role graphs and `_pg` single-database auth entries.
+  pub(crate) org_cache: RefCell<org_cache::OrgAuthCache>,
+  /// Weak handles of every org plane registered on this core.
+  pub(crate) org_plane_li: RefCell<Vec<Weak<EmbedOrgPlane<B>>>>,
+  /// Monotonic id generator for inbound subscription worker registrations.
+  pub(crate) next_sub_id: Cell<u64>,
+}
+
+/// Plugin registry and native host of one core.
+pub(crate) struct PluginPlane {
+  /// Per-core PostgreSQL extension function, operator, type, and GUC registry.
+  pub(crate) reg: Rc<RefCell<PluginRegistry>>,
+  /// Per-core plugin lifecycle and optional native C-ABI host.
+  pub(crate) host: Rc<EmbedPluginHost>,
+}
