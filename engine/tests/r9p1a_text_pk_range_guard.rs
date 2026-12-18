@@ -6,12 +6,10 @@ mod support;
 
 use std::{cell::RefCell, error, rc::Rc, time::Instant};
 
-use anydb_base::{
-  AdaptiveWindow, DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling, strinc,
-};
+use anydb_base::{AdaptiveWindow, DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling, strinc};
 use anydb_kv::{
   CoprBatch, CoprClient, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity,
-  KvResult, Route, ScanReq,
+  KvResult, Route, ScanLockReq, ScanLockResp, ScanReq,
   rpc::{
     BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
     CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
@@ -138,7 +136,7 @@ impl KvClient for RecordingClient {
     self.inner.scan_reverse(req).await
   }
 
-  async fn scan_lock(&self, req: anydb_kv::ScanLockReq) -> KvResult<anydb_kv::ScanLockResp> {
+  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
     self.inner.scan_lock(req).await
   }
 
@@ -390,11 +388,7 @@ fn short_and_nul_text_pk_bounds_match_local_and_dag() -> TestResult {
     let full_start = local.prefix.clone();
     let full_stop = strinc(&full_start).expect("table prefix successor");
     local.clear();
-    run_row_li(
-      &mut local.session,
-      "SELECT k, v FROM text_pk ORDER BY k",
-    )
-    .await?;
+    run_row_li(&mut local.session, "SELECT k, v FROM text_pk ORDER BY v, k").await?;
     let local_full = local.table_scan_li();
     assert_eq!(
       local_full.first().cloned(),
@@ -402,7 +396,7 @@ fn short_and_nul_text_pk_bounds_match_local_and_dag() -> TestResult {
       "baseline local scan must cover the full table span"
     );
     dag.clear();
-    run_row_li(&mut dag.session, "SELECT k, v FROM text_pk ORDER BY k").await?;
+    run_row_li(&mut dag.session, "SELECT k, v FROM text_pk ORDER BY v, k").await?;
     let dag_full = dag.log.copr_li.borrow().clone();
     assert!(!dag_full.is_empty(), "baseline DAG scan must hit TiKV");
 
@@ -499,7 +493,7 @@ fn short_and_nul_text_pk_bounds_match_local_and_dag() -> TestResult {
     ];
 
     for case in &case_li {
-      let sql = format!("SELECT k, v FROM text_pk WHERE {} ORDER BY k", case.pred);
+      let sql = format!("SELECT k, v FROM text_pk WHERE {} ORDER BY v, k", case.pred);
       let mut expected = row_li_of(case.expected);
       expected.sort_by(|left, right| left[0].cmp(&right[0]));
 
@@ -534,7 +528,11 @@ fn short_and_nul_text_pk_bounds_match_local_and_dag() -> TestResult {
       let dag_rows = run_row_li(&mut dag.session, &sql).await?;
       let dag_range_li = dag.log.copr_li.borrow().clone();
       assert_eq!(dag_rows, expected, "DAG scan: {}", case.pred);
-      assert!(!dag_range_li.is_empty(), "DAG scan bounds missing: {}", case.pred);
+      assert!(
+        !dag_range_li.is_empty(),
+        "DAG scan bounds missing: {}",
+        case.pred
+      );
       for range in &dag_range_li {
         assert!(
           !dag_full.contains(range),
