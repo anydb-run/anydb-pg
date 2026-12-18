@@ -2,7 +2,6 @@
 
 use anydb_base::UserId;
 use anydb_kv::KvClient;
-use anydb_tuple::NON_UNIQUE_INDEX_VALUE;
 
 use super::{
   alter_col::flush_alter_table_ext,
@@ -487,6 +486,19 @@ pub(super) async fn exec_create_index<B: KvClient>(
     table_id: table_meta.table_id.get(),
     armed: false,
   };
+  let sidecar_prefix = if is_gin && gin_registrable {
+    Some(
+      anydb_index::index_prefix(
+        table_meta.phys_table_id,
+        new_index.index_id,
+        table_meta.scope_id,
+      )
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?,
+    )
+  } else {
+    None
+  };
+  let mut sidecar_marked = false;
   // The online executor streams its own bounded backfill and validates unique
   // keys batch by batch, so the in-memory scan below only serves the
   // in-transaction path. Scanning first would pull every row of a large table
@@ -503,6 +515,17 @@ pub(super) async fn exec_create_index<B: KvClient>(
     } else {
       None
     };
+    if let Some(prefix) = sidecar_prefix.as_deref() {
+      if let Some(txn_rc) = txn.as_ref() {
+        let mut guard = txn_rc.lock().await;
+        guard
+          .mark_sidecar_prefix(prefix)
+          .map_err(store_diag)?;
+      } else if let Some(eph) = ephemeral_txn.as_mut() {
+        eph.mark_sidecar_prefix(prefix).map_err(store_diag)?;
+      }
+      sidecar_marked = true;
+    }
 
     let mut scanned_target_li = Vec::with_capacity(target_meta_li.len());
     for target_meta in &target_meta_li {
@@ -531,7 +554,8 @@ pub(super) async fn exec_create_index<B: KvClient>(
         } else {
           remap_index_for_child(&table_meta, target_meta, &new_index, None)?
         };
-        let spec = compile_index_spec(target_meta, &target_idx)?;
+        let spec =
+          compile_index_spec(target_meta, &target_idx)?.with_handle_kind(target_meta.handle_kind());
         for (raw_key, val_li) in backfill_row_li {
           let h = target_store
             .decode_row_handle(raw_key)
@@ -543,10 +567,12 @@ pub(super) async fn exec_create_index<B: KvClient>(
           else {
             continue;
           };
-          // A `NULLS DISTINCT` key carries its handle as a demoted non-unique
-          // tail, so multiple NULL rows must not be reported as duplicates.
-          if entry.value == NON_UNIQUE_INDEX_VALUE.as_slice()
-            || entry.value.first() == Some(&LOCAL_INCLUDE_TAG)
+          // The specification validates the declared layout and reports whether
+          // the value still enforces uniqueness, so a strict handle whose first
+          // byte equals a local tag is never mistaken for a demoted entry.
+          if !spec
+            .value_is_strict_unique(&entry.value)
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
           {
             continue;
           }
@@ -642,7 +668,8 @@ pub(super) async fn exec_create_index<B: KvClient>(
         } else {
           remap_index_for_child(&table_meta, target_meta, &new_index, None)?
         };
-        let spec = compile_index_spec(target_meta, &target_idx)?;
+        let spec =
+          compile_index_spec(target_meta, &target_idx)?.with_handle_kind(target_meta.handle_kind());
         if let Some(txn_rc) = txn.as_ref() {
           let mut guard = txn_rc.lock().await;
           for (raw_key, val_li) in backfill_row_li {
@@ -694,6 +721,14 @@ pub(super) async fn exec_create_index<B: KvClient>(
   })
   .await?;
   gin_guard.armed = false;
+  if let Some(prefix) = sidecar_prefix
+    && !sidecar_marked
+  {
+    engine
+      .mark_sidecar_prefix_li(&[prefix], budget)
+      .await
+      .map_err(store_diag)?;
+  }
 
   Ok(())
 }

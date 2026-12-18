@@ -4,7 +4,7 @@ use anydb_base::UserId;
 
 use super::{resolve::scan_rows_with_ctx, *};
 use crate::{
-  engine::{SidecarKeyReconcileReq, SidecarKind, SidecarReconcileReq},
+  engine::{SidecarKeyReconcileReq, SidecarKind},
   tier2::GinOp,
 };
 
@@ -215,45 +215,19 @@ async fn rekey_hnsw_after_commit<B: KvClient>(
         continue;
       }
       let prefix = entry.index.logical_prefix().to_vec();
-      let calibrated = if entry.calibrated {
-        true
-      } else {
-        let present = engine
-          .sidecar_marker_present(&prefix, budget)
-          .await
-          .map_err(store_diag)?;
-        entry.calibrated = present;
-        present
-      };
-      if calibrated {
-        engine
-          .reconcile_sidecar_key_li(SidecarKeyReconcileReq {
-            kind: SidecarKind::Hnsw,
-            prefix: &prefix,
-            key_li: &changed,
-            owner,
-            org_id: auth.org_id,
-            db_id: auth.db_id,
-            commit_ts,
-            budget,
-          })
-          .await
-          .map_err(store_diag)?;
-      } else {
-        engine
-          .reconcile_sidecar_usage(SidecarReconcileReq {
-            kind: SidecarKind::Hnsw,
-            prefix: &prefix,
-            owner,
-            org_id: auth.org_id,
-            db_id: auth.db_id,
-            commit_ts,
-            budget,
-          })
-          .await
-          .map_err(store_diag)?;
-        entry.calibrated = true;
-      }
+      engine
+        .reconcile_sidecar_key_li(SidecarKeyReconcileReq {
+          kind: SidecarKind::Hnsw,
+          prefix: &prefix,
+          key_li: &changed,
+          owner,
+          org_id: auth.org_id,
+          db_id: auth.db_id,
+          commit_ts,
+          budget,
+        })
+        .await
+        .map_err(store_diag)?;
     }
     Ok(())
   }

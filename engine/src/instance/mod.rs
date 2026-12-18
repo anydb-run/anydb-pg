@@ -8,6 +8,7 @@ mod index_recovery;
 mod infra;
 mod renew;
 mod session;
+mod sidecar_calibration;
 mod topology;
 mod watch;
 
@@ -215,6 +216,8 @@ pub struct AnyDbInstance<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: 
   advisory_abort: AbortSource,
   /// Cancellation source stopping the background index recovery task.
   ddl_abort: AbortSource,
+  /// Cancellation source stopping the background sidecar calibration task.
+  sidecar_abort: AbortSource,
   control_tx: MAsyncTx<mpsc::Ring<WorkerReq>>,
   control_rx: AsyncRx<mpsc::Ring<WorkerReq>>,
   /// Mandatory catalog CDC feed of the Infra core.
@@ -344,6 +347,14 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
         index_recovery::run(recovery_engine, recovery_stop)
       }));
     }
+    let sidecar_abort = AbortSource::new();
+    {
+      let sidecar_engine = Rc::clone(&engine);
+      let sidecar_stop = sidecar_abort.token();
+      spawn_local(pinned(|| {
+        sidecar_calibration::run(sidecar_engine, sidecar_stop)
+      }));
+    }
     Ok(Self {
       cfg: cfg.into_inner(),
       core_li,
@@ -362,6 +373,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       usage_abort,
       advisory_abort,
       ddl_abort,
+      sidecar_abort,
       control_tx,
       control_rx,
       cdc,
@@ -500,6 +512,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> Drop for AnyDbInstance<B, S, G> {
     self.usage_abort.abort();
     self.advisory_abort.abort();
     self.ddl_abort.abort();
+    self.sidecar_abort.abort();
     self.cdc.abort();
   }
 }

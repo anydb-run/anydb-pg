@@ -123,19 +123,45 @@ fn gin_legacy_sidecar_calibrates_on_write_and_rebuild() -> TestResult {
     assert!(!marker_present(&cluster, &codec, &prefix));
     let _ = engine.take_storage_transition_pending();
 
-    // A normal update calibrates every pre-existing sidecar key once.
+    // The write path accounts only the keys it touches; legacy sidecar keys
+    // stay unowned until the bounded background shard task calibrates them.
     run_sql(
       &mut session_b,
       "UPDATE legacy_gin SET body = 'alpha beta delta' WHERE id = 1",
     )
     .await?;
+    assert!(!marker_present(&cluster, &codec, &prefix));
+    let owner_n = scan_raw(&cluster, &codec, &usage_owner_prefix(&prefix)).len();
+    let sidecar_n = scan_raw(&cluster, &codec, &prefix)
+      .into_iter()
+      .filter(|(key, _)| is_sidecar(Sidecar::Gin, &prefix, key))
+      .count();
+    assert!(
+      owner_n < sidecar_n,
+      "write path must not calibrate untouched legacy keys: {owner_n} owned of {sidecar_n}"
+    );
+    let calibrated_n = engine
+      .calibrate_legacy_sidecar_li(org.org_id, db.db_id, TimeoutBudget::empty())
+      .await?;
+    assert_eq!(calibrated_n, 1);
     assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Gin)?;
     assert!(marker_present(&cluster, &codec, &prefix));
     let holders = owner_holders(&cluster, &codec, &prefix)?;
     assert!(!holders.is_empty());
     assert!(
-      holders.iter().all(|owner| *owner == Some(102)),
-      "legacy keys calibrate to the current executor: {holders:?}"
+      holders.iter().all(|owner| owner.is_none() || *owner == Some(102)),
+      "legacy keys keep their calibrator or the touched writer: {holders:?}"
+    );
+    assert!(
+      holders.iter().any(Option::is_none),
+      "untouched legacy keys stay unassigned after background calibration: {holders:?}"
+    );
+    assert_eq!(
+      engine
+        .calibrate_legacy_sidecar_li(org.org_id, db.db_id, TimeoutBudget::empty())
+        .await?,
+      0,
+      "a second calibration pass is a no-op once the marker is durable"
     );
     let _ = engine.take_storage_transition_pending();
 
@@ -280,21 +306,41 @@ fn hnsw_legacy_sidecar_calibrates_on_first_write_after_reload() -> TestResult {
     assert!(!marker_present(&cluster, &codec, &prefix));
     let _ = engine.take_storage_transition_pending();
 
-    // A reload drops the resident graph entry; its first flush observes the
-    // missing marker and calibrates every legacy graph key.
+    // A reload drops the resident graph entry; its first flush accounts only
+    // the keys it changes and leaves legacy calibration to the background task.
     engine.mark_db_stale(org.org_id, db.db_id, 0, None);
     run_sql(
       &mut session_b,
       "UPDATE legacy_hnsw SET emb = '[0,0,1]' WHERE id = 1",
     )
     .await?;
+    assert!(!marker_present(&cluster, &codec, &prefix));
+    let owner_n = scan_raw(&cluster, &codec, &usage_owner_prefix(&prefix)).len();
+    let sidecar_n = scan_raw(&cluster, &codec, &prefix)
+      .into_iter()
+      .filter(|(key, _)| is_sidecar(Sidecar::Hnsw, &prefix, key))
+      .count();
+    assert!(
+      owner_n < sidecar_n,
+      "write path must not calibrate untouched legacy graph keys: {owner_n} owned of {sidecar_n}"
+    );
+    assert_eq!(
+      engine
+        .calibrate_legacy_sidecar_li(org.org_id, db.db_id, TimeoutBudget::empty())
+        .await?,
+      1
+    );
     assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Hnsw)?;
     assert!(marker_present(&cluster, &codec, &prefix));
     let holders = owner_holders(&cluster, &codec, &prefix)?;
     assert!(!holders.is_empty());
     assert!(
-      holders.iter().all(|owner| *owner == Some(102)),
-      "legacy graph keys calibrate to the first writer: {holders:?}"
+      holders.iter().all(|owner| owner.is_none() || *owner == Some(102)),
+      "legacy keys calibrate unassigned while touched keys keep the writer: {holders:?}"
+    );
+    assert!(
+      holders.contains(&None),
+      "untouched legacy graph keys stay unassigned: {holders:?}"
     );
     let _ = engine.take_storage_transition_pending();
 
@@ -374,10 +420,17 @@ fn hnsw_replayed_intent_calibrates_legacy_ownership() -> TestResult {
     let intent_key = hnsw_intent_key(org.org_id.get(), db.db_id.get(), 777, 0);
     raw_write(&cluster, &codec, vec![(intent_key, Some(intent))])?;
 
-    // Reloading replays the intent; the missing marker makes the replay flush
-    // calibrate every legacy key together with the replayed graph writes.
+    // Reloading replays the intent; its flush accounts only the replayed graph
+    // writes and leaves the missing legacy marker to background calibration.
     engine.mark_db_stale(org.org_id, db.db_id, 0, None);
     run_sql(&mut session, "SELECT count(*) FROM replay_hnsw").await?;
+    assert!(!marker_present(&cluster, &codec, &prefix));
+    assert_eq!(
+      engine
+        .calibrate_legacy_sidecar_li(org.org_id, db.db_id, TimeoutBudget::empty())
+        .await?,
+      1
+    );
     assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Hnsw)?;
     assert!(marker_present(&cluster, &codec, &prefix));
     let holders = owner_holders(&cluster, &codec, &prefix)?;
@@ -442,12 +495,13 @@ fn large_hnsw_flush_does_not_scan_the_whole_prefix() -> TestResult {
       "large_hnsw_emb",
     )?;
     let mut dummy_li = Vec::with_capacity(4_096);
+    let empty_adjacency = encode_adjacency(&[]);
     for node in 100_000_u64..104_096 {
       let mut key = prefix.clone();
       key.push(b'a');
       key.push(0);
       key.extend_from_slice(&node.to_be_bytes());
-      dummy_li.push((key, b"dummy".to_vec()));
+      dummy_li.push((key, empty_adjacency.clone()));
     }
     commit_sidecar_values(&engine, 101, &prefix, &dummy_li).await?;
     assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Hnsw)?;

@@ -15,7 +15,7 @@ use super::{
   intent::flush_hnsw_intent_ts,
 };
 use crate::{
-  engine::{EngineCtx, SidecarKeyReconcileReq, SidecarKind, SidecarReconcileReq},
+  engine::{EngineCtx, SidecarKeyReconcileReq, SidecarKind},
   tier2::HnswUsageKv,
 };
 
@@ -94,37 +94,12 @@ pub(crate) async fn flush_hnsw<B: KvClient>(
           .await
           .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
         let changed = entry.index.backend().drain_recorded();
-        let calibrated = if entry.calibrated {
-          true
-        } else {
-          let present = engine
-            .sidecar_marker_present(&prefix, budget)
-            .await
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-          entry.calibrated = present;
-          present
-        };
-        if calibrated {
-          if !changed.is_empty() {
-            engine
-              .reconcile_sidecar_key_li(SidecarKeyReconcileReq {
-                kind: SidecarKind::Hnsw,
-                prefix: &prefix,
-                key_li: &changed,
-                owner: group_owner,
-                org_id: usage.org_id,
-                db_id: usage.db_id,
-                commit_ts: usage.commit_ts,
-                budget,
-              })
-              .await
-              .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-          }
-        } else {
+        if !changed.is_empty() {
           engine
-            .reconcile_sidecar_usage(SidecarReconcileReq {
+            .reconcile_sidecar_key_li(SidecarKeyReconcileReq {
               kind: SidecarKind::Hnsw,
               prefix: &prefix,
+              key_li: &changed,
               owner: group_owner,
               org_id: usage.org_id,
               db_id: usage.db_id,
@@ -133,7 +108,6 @@ pub(crate) async fn flush_hnsw<B: KvClient>(
             })
             .await
             .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-          entry.calibrated = true;
         }
         Ok(())
       }

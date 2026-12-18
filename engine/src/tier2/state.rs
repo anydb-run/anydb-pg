@@ -658,8 +658,6 @@ pub(crate) struct HnswEntry<B: KvClient = TiKvClient> {
   pub(crate) col_id: ColId,
   pub(crate) metric: VectorMetric,
   pub(crate) index_name: String,
-  /// Whether this entry has confirmed the durable sidecar calibration marker.
-  pub(crate) calibrated: bool,
 }
 
 /// Descriptor for registering a named Sharded GIN index.

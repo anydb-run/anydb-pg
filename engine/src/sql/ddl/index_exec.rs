@@ -162,7 +162,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
       }
       engine.evict_table_store(&report.meta);
     }
-    if let Some(commit_ts) = gin_commit_ts {
+    if gin_commit_ts.is_some() {
       let prefix = anydb_index::index_prefix(
         table_meta.phys_table_id,
         new_index.index_id,
@@ -170,15 +170,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
       )
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
       engine
-        .reconcile_sidecar_usage(SidecarReconcileReq {
-          kind: SidecarKind::Gin,
-          prefix: &prefix,
-          owner: auth.user_id.map(UserId::get),
-          org_id: auth.org_id,
-          db_id: auth.db_id,
-          commit_ts,
-          budget,
-        })
+        .mark_sidecar_prefix_li(&[prefix], budget)
         .await
         .map_err(store_diag)?;
     }
@@ -351,15 +343,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
     )
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     engine
-      .reconcile_sidecar_usage(SidecarReconcileReq {
-        kind: SidecarKind::Gin,
-        prefix: &prefix,
-        owner: auth.user_id.map(UserId::get),
-        org_id: auth.org_id,
-        db_id: auth.db_id,
-        commit_ts: report.commit_ts,
-        budget,
-      })
+      .mark_sidecar_prefix_li(&[prefix], budget)
       .await
       .map_err(store_diag)?;
   }

@@ -9,8 +9,8 @@ use anydb_index::index_prefix;
 use anydb_kv::{KvClient, ReadMode, ScanReq};
 use anydb_store::{
   TableStore, USAGE_OWNER_PREFIX, USAGE_SIDECAR_MARKER_VALUE, UsageDelta, UsageHolder, UsageObject,
-  decode_usage_owner, encode_usage_owner, is_gin_sidecar_key, row_prefix, sidecar_object_byte,
-  usage_owner_key, usage_owner_prefix, usage_sidecar_marker_key,
+  decode_usage_owner, encode_usage_owner, is_gin_sidecar_key, is_hnsw_sidecar_key, row_prefix,
+  sidecar_object_byte, usage_owner_key, usage_owner_prefix, usage_sidecar_marker_key,
 };
 use anydb_usage::{
   HOUR_MS, StorageBatch, StorageGapKind, StorageObject, StorageTransition, StorageTxn, UsageOwner,
@@ -73,19 +73,11 @@ pub(crate) struct SidecarReconcileReq<'a> {
 
 /// Whether `key` is one encoded sidecar row of `kind` under `prefix`.
 pub(super) fn is_sidecar_key(kind: SidecarKind, prefix: &[u8], key: &[u8]) -> bool {
-  let Some(suffix) = key.strip_prefix(prefix) else {
-    return false;
-  };
-  let Some(&tag) = suffix.first() else {
-    return false;
-  };
   match kind {
     // GIN shares its prefix with regular secondary entries, so the family
     // layout must be checked instead of trusting a raw tag range.
     SidecarKind::Gin => is_gin_sidecar_key(prefix, key),
-    // HNSW tags come from the graph codec: adjacency, vector, tombstone,
-    // pending queue, metadata, state, handle mapping and reverse mapping.
-    SidecarKind::Hnsw => matches!(tag, b'a' | b'v' | b'd' | b'q' | b'm' | b's' | b'h' | b'r'),
+    SidecarKind::Hnsw => is_hnsw_sidecar_key(prefix, key),
   }
 }
 
@@ -253,6 +245,24 @@ impl<B: KvClient> EngineCtx<B> {
     for prefix in self.tier2.gin_prefix_li_for_table(table_id) {
       txn.track_gin_sidecar_prefix(&prefix);
     }
+  }
+
+  /// Records zero-baseline calibration markers for newly created sidecar
+  /// prefixes.
+  pub(crate) async fn mark_sidecar_prefix_li(
+    &self,
+    prefix_li: &[Vec<u8>],
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    if prefix_li.is_empty() {
+      return Ok(());
+    }
+    let mut txn = self.begin_aux_txn(budget).await?;
+    for prefix in prefix_li {
+      txn.mark_sidecar_prefix(prefix)?;
+    }
+    txn.commit().await?;
+    Ok(())
   }
 
   /// Reconciles the durable sidecar owner records of one index prefix against

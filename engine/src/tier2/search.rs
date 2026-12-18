@@ -53,7 +53,6 @@ fn build_hnsw_entry<B: KvClient>(req: HnswBuiltReq<B>) -> (GinKey, HnswEntry<B>)
     col_id: req.col_id,
     metric: req.metric,
     index_name: req.index_name,
-    calibrated: false,
   };
   (key, entry)
 }

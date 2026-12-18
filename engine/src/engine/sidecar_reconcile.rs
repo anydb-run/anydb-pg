@@ -3,6 +3,8 @@
 use std::time::Instant;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
+use anydb_catalog::IndexKind;
+use anydb_index::index_prefix;
 use anydb_kv::{GetReq, KvClient, ReadMode};
 use anydb_store::{
   USAGE_SIDECAR_MARKER_VALUE, UsageDelta, UsageHolder, UsageObject, decode_usage_owner,
@@ -29,6 +31,22 @@ pub(crate) struct SidecarKeyReconcileReq<'a> {
   /// Transaction timestamp attributed to emitted transitions.
   pub commit_ts: u64,
   /// Statement deadline inherited by the auxiliary transaction.
+  pub budget: TimeoutBudget,
+}
+
+/// Inputs of one bounded background calibration pass over a sidecar prefix.
+pub(crate) struct SidecarCalibrateReq<'a> {
+  /// Sidecar family encoded under `prefix`.
+  pub kind: SidecarKind,
+  /// Physical index prefix owning the sidecar rows.
+  pub prefix: &'a [u8],
+  /// Holder charged for newly calibrated keys.
+  pub owner: Option<u64>,
+  /// Organization scope of the index.
+  pub org_id: OrgId,
+  /// Database scope of the index.
+  pub db_id: DatabaseId,
+  /// Deadline of the shard transactions.
   pub budget: TimeoutBudget,
 }
 
@@ -118,10 +136,6 @@ impl<B: KvClient> EngineCtx<B> {
         after,
       });
     }
-    txn.put(
-      &usage_sidecar_marker_key(prefix),
-      &USAGE_SIDECAR_MARKER_VALUE,
-    )?;
     txn.commit().await?;
     if !object_li.is_empty() {
       self.record_sidecar_usage(org_id, db_id, &UsageDelta { object_li }, commit_ts);
@@ -153,5 +167,131 @@ impl<B: KvClient> EngineCtx<B> {
         .and_then(Option::as_deref)
         .is_some_and(|raw| raw == USAGE_SIDECAR_MARKER_VALUE),
     )
+  }
+
+  /// Calibrates one legacy sidecar prefix with bounded background shards.
+  ///
+  /// Every shard transaction binds its prefix scan, owner-record read and
+  /// owner-record write to that transaction's `start_ts`. A prefix that
+  /// already carries the calibration marker is skipped, so repeating the call
+  /// is a no-op.
+  pub(crate) async fn calibrate_sidecar_prefix(
+    &self,
+    req: SidecarCalibrateReq<'_>,
+  ) -> Result<usize> {
+    let SidecarCalibrateReq {
+      kind,
+      prefix,
+      owner,
+      org_id,
+      db_id,
+      budget,
+    } = req;
+    if prefix.is_empty() || self.sidecar_marker_present(prefix, budget).await? {
+      return Ok(0);
+    }
+    let mut cursor: Option<Vec<u8>> = None;
+    let mut shard_n = 0_usize;
+    loop {
+      let mut txn = self.begin_aux_txn_with_owner(budget, owner).await?;
+      let next = match kind {
+        SidecarKind::Gin => {
+          txn
+            .calibrate_gin_sidecar_prefix_shard(prefix, cursor.as_deref())
+            .await?
+        }
+        SidecarKind::Hnsw => {
+          txn
+            .calibrate_hnsw_sidecar_prefix_shard(prefix, cursor.as_deref())
+            .await?
+        }
+      };
+      let outcome = txn.commit().await?;
+      shard_n += 1;
+      if !outcome.usage.object_li.is_empty() {
+        self.record_sidecar_usage(org_id, db_id, &outcome.usage, outcome.commit_ts);
+      }
+      match next {
+        Some(next) => cursor = Some(next),
+        None => break,
+      }
+    }
+    Ok(shard_n)
+  }
+
+  /// Calibrates every resident legacy sidecar prefix of one database.
+  ///
+  /// Prefixes that already carry a calibration marker are skipped; each
+  /// missing prefix is driven through bounded shards. Returns the number of
+  /// legacy prefixes that ran at least one shard.
+  pub async fn calibrate_legacy_sidecar_li(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<usize> {
+    let target_li: Vec<(SidecarKind, Vec<u8>)> = {
+      let dir = self.catalog.dir.borrow();
+      dir
+        .table_li(org_id, db_id)
+        .flat_map(|(_, embed)| {
+          let meta = &embed.meta;
+          meta.index_li.iter().filter_map(|index| {
+            let kind = match &index.kind {
+              IndexKind::Gin { .. } => SidecarKind::Gin,
+              IndexKind::Hnsw { .. } => SidecarKind::Hnsw,
+              IndexKind::BTree => return None,
+            };
+            let prefix = index_prefix(meta.phys_table_id, index.index_id, meta.scope_id).ok()?;
+            Some((kind, prefix))
+          })
+        })
+        .collect()
+    };
+    let mut calibrated_n = 0_usize;
+    for (kind, prefix) in target_li {
+      if self
+        .calibrate_sidecar_prefix(SidecarCalibrateReq {
+          kind,
+          prefix: &prefix,
+          owner: None,
+          org_id,
+          db_id,
+          budget,
+        })
+        .await?
+        > 0
+      {
+        calibrated_n += 1;
+      }
+    }
+    Ok(calibrated_n)
+  }
+
+  /// Calibrates every resident legacy sidecar prefix across all loaded
+  /// databases of this core.
+  ///
+  /// Each pass only touches prefixes missing their calibration marker, so a
+  /// periodic caller becomes cheap once legacy prefixes are calibrated.
+  pub(crate) async fn calibrate_resident_legacy_sidecar_li(
+    &self,
+    budget: TimeoutBudget,
+  ) -> Result<usize> {
+    let scope_li: Vec<(OrgId, DatabaseId)> = {
+      let dir = self.catalog.dir.borrow();
+      dir.db_map.keys().copied().collect()
+    };
+    let mut calibrated_n = 0_usize;
+    for (org_id, db_id) in scope_li {
+      if budget.expired_kind(Instant::now()).is_some() {
+        break;
+      }
+      calibrated_n = calibrated_n.saturating_add(
+        self
+          .calibrate_legacy_sidecar_li(org_id, db_id, budget)
+          .await?,
+      );
+    }
+    Ok(calibrated_n)
   }
 }

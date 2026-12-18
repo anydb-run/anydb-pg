@@ -8,7 +8,7 @@ use std::{collections::BTreeMap, error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling, UserId, strinc};
 use anydb_catalog::{IndexMeta, TableMeta};
-use anydb_index::index_prefix;
+use anydb_index::{encode_adjacency, index_prefix};
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID};

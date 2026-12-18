@@ -291,7 +291,7 @@ pub(in super::super) fn validate_unique_index_row_li(
   label: &str,
   child_row_li: &[ChildRowPair],
 ) -> PgResult<()> {
-  let spec = compile_index_spec(child_meta, index)?;
+  let spec = compile_index_spec(child_meta, index)?.with_handle_kind(child_meta.handle_kind());
   let mut seen: HashSet<Vec<u8>> = HashSet::default();
   for (raw_key, val_li) in child_row_li {
     let h = child_store.decode_row_handle(raw_key).map_err(store_diag)?;
@@ -302,8 +302,9 @@ pub(in super::super) fn validate_unique_index_row_li(
     else {
       continue;
     };
-    if entry.value == NON_UNIQUE_INDEX_VALUE.as_slice()
-      || entry.value.first() == Some(&LOCAL_INCLUDE_TAG)
+    if !spec
+      .value_is_strict_unique(&entry.value)
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
     {
       continue;
     }

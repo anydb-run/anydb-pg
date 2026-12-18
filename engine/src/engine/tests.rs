@@ -228,14 +228,16 @@ fn incremental_sidecar_reconcile_matches_full_prefix() -> TestResult {
       "second incremental transitions equal full-prefix reconcile"
     );
     assert!(
-      engine_a
+      !engine_a
         .sidecar_marker_present(&prefix, TimeoutBudget::empty())
-        .await?
+        .await?,
+      "incremental reconcile leaves an uncalibrated legacy prefix unmarked"
     );
     assert!(
       engine_b
         .sidecar_marker_present(&prefix, TimeoutBudget::empty())
-        .await?
+        .await?,
+      "full-prefix reconcile records the calibration marker"
     );
     Ok(())
   })
