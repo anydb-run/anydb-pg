@@ -80,6 +80,8 @@ mod r7d5c_r7d10_regress;
 mod r7e4_partition_prune;
 #[path = "sql/r9p12_stats_cache_and_client.rs"]
 mod r9p12_stats_cache_and_client;
+#[path = "sql/r9p5b_dag_desc_fallback.rs"]
+mod r9p5b_dag_desc_fallback;
 #[path = "sql/r7e59_in_set.rs"]
 mod r7e59_in_set;
 #[path = "sql/r9p1_pk_range_strinc.rs"]

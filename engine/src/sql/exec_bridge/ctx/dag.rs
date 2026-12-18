@@ -79,6 +79,29 @@ fn build_scan_dag<B: KvClient>(
   {
     return Ok(None);
   }
+  compile_leaf_scan_dag(plan_rc, pushdown, &meta, param_value_li)
+}
+
+/// Precompiles one pushable leaf scan after the caller's catalog guards pass.
+///
+/// Returns `None` when the splitter's pipeline has no prefix compatible with
+/// the local scan shape. A DAG compilation failure is reported instead of
+/// silently falling back to a local scan, so a splitter/compiler contract
+/// mismatch stays observable.
+fn compile_leaf_scan_dag(
+  plan_rc: &Rc<PlanIr>,
+  pushdown: &PushdownPlan,
+  meta: &TableMeta,
+  param_value_li: &[OwnedDatum],
+) -> PgResult<Option<(PlanId, CompiledDag)>> {
+  let plan = PlanIr::as_ref(plan_rc);
+  let Some(scan_id) = pushdown.scan_plan_id else {
+    return Ok(None);
+  };
+  let Some(PlanNode::Scan(scan)) = plan.node(scan_id) else {
+    return Ok(None);
+  };
+  let scan_col_cnt = scan.col_li.end.saturating_sub(scan.col_li.start) as usize;
   let Some((exec_li, logical_cnt)) = dag_prefix_exec_li(&plan, pushdown, scan_col_cnt) else {
     return Ok(None);
   };
@@ -86,12 +109,9 @@ fn build_scan_dag<B: KvClient>(
   prefix.exec_li = exec_li;
   prefix.output_offset_li = (0..u32::try_from(logical_cnt).unwrap_or(u32::MAX)).collect();
   // A descending table scan has no TiKV DAG shape; an ascending scan is
-  // equivalent when a local `Sort` or a pushed `TopN` re-establishes the
-  // requested order.
-  let reordered = plan
-    .node_li
-    .iter()
-    .any(|node| matches!(node, PlanNode::Sort { .. }))
+  // equivalent only when a `Sort` on this scan's unique consumption chain or
+  // a pushed `TopN` re-establishes the requested order.
+  let reordered = scan_has_sort_above(&plan, scan_id)
     || prefix
       .exec_li
       .iter()
@@ -104,14 +124,107 @@ fn build_scan_dag<B: KvClient>(
     }
     *desc = false;
   }
-  let Ok(compiled) = compile_dag_plan::<PgDialect>(
+  let compiled = compile_dag_plan::<PgDialect>(
     plan_rc.as_ref(),
     &prefix,
-    DagCompileCtx::new(&meta).with_param_value_li(param_value_li),
-  ) else {
-    return Ok(None);
-  };
+    DagCompileCtx::new(meta).with_param_value_li(param_value_li),
+  )
+  .map_err(exec_diag)?;
   Ok(Some((scan_id, compiled)))
+}
+
+/// Appends the child plans a query node consumes.
+fn push_plan_child_li(node: &PlanNode, out: &mut Vec<PlanId>) {
+  match node {
+    PlanNode::Join(join) => {
+      out.push(join.left);
+      out.push(join.right);
+    }
+    PlanNode::SetOp { left, right, .. } => {
+      out.push(*left);
+      out.push(*right);
+    }
+    PlanNode::Filter { input, .. }
+    | PlanNode::Project { input, .. }
+    | PlanNode::Sort { input, .. }
+    | PlanNode::Limit { input, .. }
+    | PlanNode::Distinct { input, .. }
+    | PlanNode::Lateral { input, .. }
+    | PlanNode::CteRef(input) => out.push(*input),
+    PlanNode::Aggregate(agg) => out.push(agg.input),
+    PlanNode::Window(window) => out.push(window.input),
+    _ => {}
+  }
+}
+
+/// Whether `scan_id` has a `Sort` ancestor on its unique consumption chain.
+///
+/// The walk starts at the main root and every subquery root, so an orphaned
+/// `Sort` left behind by sort elimination or an unrelated branch never
+/// qualifies. A shared or cyclic node stops the walk and reports `false`, so a
+/// descending scan is never rewritten on an unproven chain.
+fn scan_has_sort_above(plan: &PlanRef<'_>, scan_id: PlanId) -> bool {
+  let node_cnt = plan.node_li.len();
+  if scan_id.index() >= node_cnt {
+    return false;
+  }
+  let mut parent_of: Vec<Option<PlanId>> = vec![None; node_cnt];
+  let mut ambiguous = vec![false; node_cnt];
+  let mut seen = vec![false; node_cnt];
+  let mut stack: Vec<PlanId> = Vec::new();
+  let mut child_li: Vec<PlanId> = Vec::new();
+  let mut root_li: Vec<PlanId> = Vec::with_capacity(1 + plan.slot_li.len());
+  root_li.push(plan.root);
+  root_li.extend(plan.slot_li.iter().filter_map(|slot| match slot {
+    Slot::Subquery(reference) => Some(reference.plan),
+    _ => None,
+  }));
+  for root in root_li {
+    if root.index() >= node_cnt || seen[root.index()] {
+      continue;
+    }
+    stack.push(root);
+    while let Some(id) = stack.pop() {
+      if id.index() >= node_cnt || seen[id.index()] {
+        continue;
+      }
+      seen[id.index()] = true;
+      let Some(node) = plan.node(id) else {
+        continue;
+      };
+      child_li.clear();
+      push_plan_child_li(node, &mut child_li);
+      for &child in &child_li {
+        let index = child.index();
+        if index >= node_cnt {
+          continue;
+        }
+        match parent_of[index] {
+          None => parent_of[index] = Some(id),
+          Some(parent) if parent != id => ambiguous[index] = true,
+          Some(_) => {}
+        }
+        if !seen[index] {
+          stack.push(child);
+        }
+      }
+    }
+  }
+  let mut current = scan_id;
+  for _ in 0..node_cnt {
+    if ambiguous[current.index()] {
+      return false;
+    }
+    let Some(parent) = parent_of[current.index()] else {
+      return false;
+    };
+    match plan.node(parent) {
+      Some(PlanNode::Sort { .. }) => return true,
+      Some(_) => current = parent,
+      None => return false,
+    }
+  }
+  false
 }
 
 /// Builds the longest pushed prefix whose output shape matches the local scan.
@@ -278,4 +391,189 @@ pub(crate) fn pushdown_index_range(
     return None;
   }
   Some((start, stop))
+}
+
+#[cfg(test)]
+mod tests {
+  use core::num::NonZeroU32;
+  use std::rc::Rc;
+
+  use anydb_base::{
+    ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  };
+  use anydb_catalog::{
+    ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta,
+  };
+  use anydb_expr::{ExprId, ExprNode};
+  use anydb_kv::ExecNode;
+  use anydb_plan::{
+    ExprTy, PlanId, PlanIr, PlanNode, ScanNode, ScanRoute, Slot, SubqueryKind, SubqueryRef,
+    opt::{PushdownPlan, REQ_TYPE_DAG, ReadStrategy, TiKvExec},
+  };
+
+  use super::*;
+
+  fn meta() -> TableMeta {
+    let mut meta = TableMeta {
+      org_id: OrgId::new(1),
+      db_id: DatabaseId::new(2),
+      schema_id: SchemaId::new(3),
+      table_id: TableId::new(4),
+      name: "t".into(),
+      pg_oid: FIRST_USER_OID,
+      phys_table_id: 1024,
+      scope_id: None,
+      temporary: false,
+      unlogged: false,
+      replica_identity: ReplicaIdentity::Default,
+      relallfrozen: 0,
+      table_version: 1,
+      identity_col: None,
+      column_li: vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)],
+      constraint_li: Vec::new(),
+      foreign_key_li: Vec::new(),
+      index_li: Vec::new(),
+      tier_policy: TierPolicy::HOT_ONLY,
+      rls: false,
+      force_rls: false,
+      owner: RoleId::new(1),
+    };
+    meta.constraint_li.push(ConstraintMeta {
+      name: "t_pkey".into(),
+      pg_oid: NonZeroU32::new(FIRST_USER_OID + 1).expect("non-zero test OID"),
+      kind: ConstraintKind::PrimaryKey,
+      conenforced: true,
+      conperiod: false,
+      convalidated: true,
+      col_li: vec![ColId::new(1)],
+      expr_raw: None,
+    });
+    meta
+  }
+
+  fn scan_node(table_id: TableId) -> PlanNode {
+    PlanNode::Scan(Box::new(ScanNode {
+      table_id,
+      schema_sig: 0,
+      scope_id: None,
+      col_li: 0..1,
+      key_slot: Some(0),
+      sys_col_li: Vec::new(),
+      filter: None,
+      tier_policy: TierPolicy::HOT_ONLY,
+      order_li: Vec::new(),
+    }))
+  }
+
+  fn plan_with(nodes: Vec<PlanNode>, root: PlanId) -> PlanIr {
+    let mut plan = PlanIr::new();
+    plan.node_li = nodes;
+    plan.col_ref_li = vec![ColId::new(1)];
+    plan.expr_node_li = vec![ExprNode::Column(0)];
+    plan.expr_ty_li = vec![ExprTy {
+      sql_type: SqlType::Int8,
+      nullable: false,
+    }];
+    plan.root = root;
+    plan
+  }
+
+  fn pushdown_with(exec_li: Vec<TiKvExec>) -> PushdownPlan {
+    PushdownPlan {
+      exec_li,
+      local_li: Vec::new(),
+      read: ReadStrategy::store_batch(),
+      range_li: Vec::new(),
+      paging_size: 0,
+      scope_id: None,
+      has_join: false,
+      runtime_filter: None,
+      output_offset_li: Vec::new(),
+      out_field_li: vec![SqlType::Int8],
+      primary_col_id_li: vec![ColId::new(1)],
+      req_type: REQ_TYPE_DAG,
+      scan_route: ScanRoute::HotTiKv,
+      scan_plan_id: Some(PlanId(0)),
+      scan_table_id: Some(TableId::new(4)),
+    }
+  }
+
+  fn desc_table_scan() -> TiKvExec {
+    TiKvExec::TableScan {
+      desc: true,
+      primary_col_id_li: vec![ColId::new(1)],
+      scope_id: None,
+    }
+  }
+
+  #[test]
+  fn r9p5b_unrelated_subquery_sort_does_not_rewrite_desc_scan() {
+    let plan = plan_with(
+      vec![
+        scan_node(TableId::new(4)),
+        PlanNode::Sort {
+          input: PlanId(2),
+          key_li: 0..0,
+        },
+        scan_node(TableId::new(4)),
+      ],
+      PlanId(0),
+    );
+    let mut plan = plan;
+    plan.slot_li.push(Slot::Subquery(SubqueryRef {
+      plan: PlanId(1),
+      kind: SubqueryKind::Scalar,
+      left_li: 0..0,
+      elem_ty: SqlType::Unknown,
+    }));
+    let plan_rc = Rc::new(plan);
+    let result =
+      compile_leaf_scan_dag(&plan_rc, &pushdown_with(vec![desc_table_scan()]), &meta(), &[])
+        .expect("a descending scan without an own sort must stay local");
+    assert!(
+      result.is_none(),
+      "an unrelated subquery sort must not rewrite the descending scan"
+    );
+  }
+
+  #[test]
+  fn r9p5b_own_sort_allows_desc_rewrite() {
+    let plan_rc = Rc::new(plan_with(
+      vec![
+        scan_node(TableId::new(4)),
+        PlanNode::Sort {
+          input: PlanId(0),
+          key_li: 0..0,
+        },
+      ],
+      PlanId(1),
+    ));
+    let (_, compiled) =
+      compile_leaf_scan_dag(&plan_rc, &pushdown_with(vec![desc_table_scan()]), &meta(), &[])
+        .expect("compilation succeeds")
+        .expect("the local sort re-establishes the requested order");
+    let ExecNode::TableScan { desc, .. } = &compiled.plan.root else {
+      panic!("expected a table scan root");
+    };
+    assert!(!desc, "the DAG scan is rewritten to ascending below a local sort");
+  }
+
+  #[test]
+  fn r9p5b_dag_compile_failure_is_reported() {
+    let plan_rc = Rc::new(plan_with(vec![scan_node(TableId::new(4))], PlanId(0)));
+    let pushdown = pushdown_with(vec![
+      TiKvExec::TableScan {
+        desc: false,
+        primary_col_id_li: vec![ColId::new(1)],
+        scope_id: None,
+      },
+      TiKvExec::Selection {
+        pred_li: vec![ExprId(99)],
+      },
+    ]);
+    let err = compile_leaf_scan_dag(&plan_rc, &pushdown, &meta(), &[])
+      .err()
+      .expect("a DAG compilation failure must surface instead of falling back");
+    assert!(!err.message.is_empty());
+  }
 }
