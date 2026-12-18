@@ -33,8 +33,9 @@ pub(crate) use self::{
     persist_role_default_role, persist_table_acl, strict_marker,
   },
   codec::{
-    decode_gin_kind_raw, decode_hnsw_kind_raw, encode_gin_kind_raw, encode_hnsw_kind_raw,
-    encode_policy_payload, encode_table_ext, encode_trigger_payload,
+    GinKindDecoded, HnswKindDecoded, decode_gin_kind_raw, decode_hnsw_kind_raw,
+    encode_gin_kind_raw, encode_hnsw_kind_raw, encode_policy_payload, encode_table_ext,
+    encode_trigger_payload,
   },
   load::{load_database, load_schema_point, load_table_point_li},
   matview::{

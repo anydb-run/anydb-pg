@@ -5,16 +5,268 @@ use anydb_kv::KvClient;
 use super::*;
 
 /// Catalog lookups one database restore needs from its caller.
-pub(crate) struct RestoreHooks<RS, EO, BH> {
+pub(crate) struct RestoreHooks<RS> {
   /// Resolves a schema identifier to its name inside the database.
   pub resolve_schema: RS,
-  /// Whether a GIN column indexes raw text rather than a parsed vector.
-  pub expression_of: EO,
-  /// Builds one KV-backed HNSW index from its persisted descriptor.
-  pub build_hnsw: BH,
+}
+
+/// Validated Tier-2 state of one table ready to be published.
+///
+/// Every index and partition is built without touching live maps, so a full
+/// load or a single-table refresh can reject a broken descriptor before any
+/// resident snapshot is replaced.
+pub(crate) struct PreparedTableTier2<B: KvClient> {
+  org_id: OrgId,
+  db_id: DatabaseId,
+  table_id: u64,
+  part: Option<PartitionEntry>,
+  gin_li: Vec<(GinKey, GinEntry)>,
+  hnsw_li: Vec<(GinKey, HnswEntry<B>)>,
+}
+
+/// Builds one GIN registry entry from its validated descriptor.
+fn build_gin_entry(spec: GinSpec) -> Result<(GinKey, GinEntry), String> {
+  let cfg = GinConfig::new(
+    spec.phys_table_id,
+    IndexId::new(spec.index_id),
+    spec.scope_id,
+  )
+  .with_tokenizer(spec.tokenizer);
+  let gin = Rc::new(ShardedGin::new(cfg).map_err(|err| err.to_string())?);
+  let key = (spec.table_id, spec.index_id);
+  let entry = GinEntry {
+    gin,
+    col_id: spec.col_id,
+    phys_table_id: spec.phys_table_id,
+    tokenizer: spec.tokenizer,
+    expression: spec.expression,
+    index_name: spec.index_name,
+  };
+  Ok((key, entry))
+}
+
+/// Builds one HNSW registry entry from its prepared index instance.
+fn build_hnsw_entry<B: KvClient>(req: HnswBuiltReq<B>) -> (GinKey, HnswEntry<B>) {
+  let key = (req.table_id, req.index_id);
+  let entry = HnswEntry {
+    index: req.index,
+    col_id: req.col_id,
+    metric: req.metric,
+    index_name: req.index_name,
+    calibrated: false,
+  };
+  (key, entry)
 }
 
 impl<B: KvClient> Tier2State<B> {
+  /// Validates and builds the Tier-2 state of one table without publishing it.
+  pub(crate) fn prepare_table_tier2<'a, IG, IH, BH>(
+    scope: (OrgId, DatabaseId),
+    table: &TableMeta,
+    part_entry: Option<&PartEntrySnapshot>,
+    gin_iter: IG,
+    hnsw_iter: IH,
+    build_hnsw: BH,
+  ) -> Result<PreparedTableTier2<B>, String>
+  where
+    IG: IntoIterator<Item = &'a GinEntrySnapshot>,
+    IH: IntoIterator<Item = &'a HnswEntrySnapshot>,
+    BH: Fn(&HnswEntrySnapshot) -> Result<KvHnswIndex<HnswUsageKv<B>>, String>,
+  {
+    let (org_id, db_id) = scope;
+    let table_id = table.table_id.get();
+    let part = match part_entry {
+      Some(part) => {
+        if part.root_table_id != table_id {
+          return Err(format!(
+            "partition snapshot root {} does not match table {table_id}",
+            part.root_table_id
+          ));
+        }
+        for &col_id in &part.key_col_li {
+          if table.column(col_id).is_none_or(|col| col.dropped) {
+            return Err(format!(
+              "partition snapshot references missing key column {}",
+              col_id.get()
+            ));
+          }
+        }
+        Some(Self::build_partition_entry(org_id, db_id, part)?)
+      }
+      None => None,
+    };
+    let mut gin_li = Vec::new();
+    for gin in gin_iter {
+      if gin.table_id != table_id {
+        return Err(format!(
+          "GIN index \"{}\" references table {} instead of {table_id}",
+          gin.index_name, gin.table_id
+        ));
+      }
+      let Some(col) = table.column(gin.col_id).filter(|col| !col.dropped) else {
+        return Err(format!(
+          "GIN index \"{}\" references missing key column {}",
+          gin.index_name,
+          gin.col_id.get()
+        ));
+      };
+      let expression = col.pg_type != SqlType::TsVector;
+      let entry = build_gin_entry(GinSpec {
+        table_id,
+        index_id: gin.index_id,
+        phys_table_id: gin.phys_table_id,
+        scope_id: table.scope_id,
+        col_id: gin.col_id,
+        tokenizer: gin.tokenizer,
+        expression,
+        index_name: gin.index_name.clone(),
+      })
+      .map_err(|err| format!("failed to restore GIN index \"{}\": {err}", gin.index_name))?;
+      gin_li.push(entry);
+    }
+    let mut hnsw_li = Vec::new();
+    for hnsw in hnsw_iter {
+      if hnsw.table_id != table_id {
+        return Err(format!(
+          "HNSW index \"{}\" references table {} instead of {table_id}",
+          hnsw.index_name, hnsw.table_id
+        ));
+      }
+      let Some(col) = table.column(hnsw.col_id).filter(|col| !col.dropped) else {
+        return Err(format!(
+          "HNSW index \"{}\" references missing key column {}",
+          hnsw.index_name,
+          hnsw.col_id.get()
+        ));
+      };
+      if col.pg_type != SqlType::Vector {
+        return Err(format!(
+          "HNSW key column \"{}\" is not a vector column",
+          col.name.as_str()
+        ));
+      }
+      let index = build_hnsw(hnsw).map_err(|err| {
+        format!(
+          "failed to restore HNSW index \"{}\": {err}",
+          hnsw.index_name
+        )
+      })?;
+      hnsw_li.push(build_hnsw_entry(HnswBuiltReq {
+        table_id,
+        index_id: hnsw.index_id,
+        col_id: hnsw.col_id,
+        metric: hnsw.metric,
+        index_name: hnsw.index_name.clone(),
+        index,
+      }));
+    }
+    Ok(PreparedTableTier2 {
+      org_id,
+      db_id,
+      table_id,
+      part,
+      gin_li,
+      hnsw_li,
+    })
+  }
+
+  /// Validates and builds the Tier-2 state of every table in one snapshot.
+  pub(crate) fn prepare_db_tier2<BH>(
+    org_id: OrgId,
+    state: &LoadedDb,
+    build_hnsw: BH,
+  ) -> Result<Vec<PreparedTableTier2<B>>, String>
+  where
+    BH: Fn(&HnswEntrySnapshot) -> Result<KvHnswIndex<HnswUsageKv<B>>, String>,
+  {
+    let table_id_set: HashSet<u64> = state
+      .table_li
+      .iter()
+      .map(|(_, table)| table.meta.table_id.get())
+      .collect();
+    let mut gin_by_table: HashMap<u64, Vec<&GinEntrySnapshot>> = HashMap::default();
+    for gin in &state.gin_li {
+      if !table_id_set.contains(&gin.table_id) {
+        return Err(format!(
+          "GIN index \"{}\" references table {} outside the snapshot",
+          gin.index_name, gin.table_id
+        ));
+      }
+      gin_by_table.entry(gin.table_id).or_default().push(gin);
+    }
+    let mut hnsw_by_table: HashMap<u64, Vec<&HnswEntrySnapshot>> = HashMap::default();
+    for hnsw in &state.hnsw_li {
+      if !table_id_set.contains(&hnsw.table_id) {
+        return Err(format!(
+          "HNSW index \"{}\" references table {} outside the snapshot",
+          hnsw.index_name, hnsw.table_id
+        ));
+      }
+      hnsw_by_table.entry(hnsw.table_id).or_default().push(hnsw);
+    }
+    let mut part_by_table: HashMap<u64, &PartEntrySnapshot> = HashMap::default();
+    for part in &state.part_li {
+      if !table_id_set.contains(&part.root_table_id) {
+        return Err(format!(
+          "partition snapshot {} references table {} outside the snapshot",
+          part.parent, part.root_table_id
+        ));
+      }
+      if part_by_table.insert(part.root_table_id, part).is_some() {
+        return Err(format!(
+          "duplicate partition snapshot for table {}",
+          part.root_table_id
+        ));
+      }
+    }
+    let mut out = Vec::with_capacity(state.table_li.len());
+    for (_, table) in &state.table_li {
+      let table_id = table.meta.table_id.get();
+      let gin_li = gin_by_table.remove(&table_id).unwrap_or_default();
+      let hnsw_li = hnsw_by_table.remove(&table_id).unwrap_or_default();
+      let part = part_by_table.remove(&table_id);
+      out.push(Self::prepare_table_tier2(
+        (org_id, state.db.db_id),
+        &table.meta,
+        part,
+        gin_li,
+        hnsw_li,
+        &build_hnsw,
+      )?);
+    }
+    Ok(out)
+  }
+
+  /// Publishes one previously validated table state into the live maps.
+  pub(crate) fn apply_prepared_table_tier2(&self, prepared: PreparedTableTier2<B>) {
+    let PreparedTableTier2 {
+      org_id,
+      db_id,
+      table_id,
+      part,
+      gin_li,
+      hnsw_li,
+    } = prepared;
+    if let Some(entry) = part {
+      self
+        .part_map
+        .borrow_mut()
+        .insert((org_id, db_id, TableId::new(table_id)), entry);
+    }
+    if !gin_li.is_empty() {
+      let mut map = self.gin_map.borrow_mut();
+      for (key, entry) in gin_li {
+        map.insert(key, entry);
+      }
+    }
+    if !hnsw_li.is_empty() {
+      let mut map = self.hnsw_map.borrow_mut();
+      for (key, entry) in hnsw_li {
+        map.insert(key, entry);
+      }
+    }
+  }
+
   /// Physical key prefixes of every GIN index registered for one logical table.
   pub(crate) fn gin_prefix_li_for_table(&self, table_id: u64) -> Vec<Vec<u8>> {
     let mut out = Vec::new();
@@ -54,24 +306,8 @@ impl<B: KvClient> Tier2State<B> {
 
   /// Registers a named Sharded GIN index from [`GinSpec`].
   pub(crate) fn register_gin_named(&self, spec: GinSpec) -> Result<(), String> {
-    let cfg = GinConfig::new(
-      spec.phys_table_id,
-      IndexId::new(spec.index_id),
-      spec.scope_id,
-    )
-    .with_tokenizer(spec.tokenizer);
-    let gin = Rc::new(ShardedGin::new(cfg).map_err(|err| err.to_string())?);
-    self.gin_map.borrow_mut().insert(
-      (spec.table_id, spec.index_id),
-      GinEntry {
-        gin,
-        col_id: spec.col_id,
-        phys_table_id: spec.phys_table_id,
-        tokenizer: spec.tokenizer,
-        expression: spec.expression,
-        index_name: spec.index_name,
-      },
-    );
+    let (key, entry) = build_gin_entry(spec)?;
+    self.gin_map.borrow_mut().insert(key, entry);
     Ok(())
   }
 
@@ -120,16 +356,8 @@ impl<B: KvClient> Tier2State<B> {
 
   /// Registers a pre-built KV HNSW index instance on `(table_id, index_id)`.
   pub(crate) fn register_hnsw_built(&self, req: HnswBuiltReq<B>) {
-    self.hnsw_map.borrow_mut().insert(
-      (req.table_id, req.index_id),
-      HnswEntry {
-        index: req.index,
-        col_id: req.col_id,
-        metric: req.metric,
-        index_name: req.index_name,
-        calibrated: false,
-      },
-    );
+    let (key, entry) = build_hnsw_entry(req);
+    self.hnsw_map.borrow_mut().insert(key, entry);
   }
 
   /// Exports every HNSW index snapshot owned by `table_id`.
@@ -182,18 +410,17 @@ impl<B: KvClient> Tier2State<B> {
   /// Only entries owned by `(org_id, db_id)` and by the table ids of that
   /// database are replaced; routines, partitions and indexes of every other
   /// database stay resident.
-  pub(crate) fn restore_db_state<RS, EO, BH>(
+  pub(crate) fn restore_db_state<RS>(
     &self,
-    org_id: OrgId,
-    db_id: DatabaseId,
+    scope: (OrgId, DatabaseId),
     old_table_id_li: &[u64],
     state: &LoadedDb,
-    hooks: RestoreHooks<RS, EO, BH>,
+    prepared_li: Vec<PreparedTableTier2<B>>,
+    hooks: RestoreHooks<RS>,
   ) where
     RS: Fn(SchemaId) -> String,
-    EO: Fn(u64, ColId) -> bool,
-    BH: Fn(&HnswEntrySnapshot) -> Option<KvHnswIndex<HnswUsageKv<B>>>,
   {
+    let (org_id, db_id) = scope;
     let mut table_set: HashSet<u64> = old_table_id_li.iter().copied().collect();
     for (_, table) in &state.table_li {
       table_set.insert(table.meta.table_id.get());
@@ -249,49 +476,8 @@ impl<B: KvClient> Tier2State<B> {
       }
     }
 
-    for part in &state.part_li {
-      if let Err(err) = self.restore_partition_snapshot(org_id, db_id, part) {
-        log::warn!("failed to restore partition scheme {}: {err}", part.parent);
-      }
-    }
-
-    for gin in &state.gin_li {
-      let expression = (hooks.expression_of)(gin.table_id, gin.col_id);
-      let scope_id = state
-        .table_li
-        .iter()
-        .find(|(_, table)| table.meta.table_id.get() == gin.table_id)
-        .and_then(|(_, table)| table.meta.scope_id);
-      if let Err(err) = self.register_gin_named(GinSpec {
-        table_id: gin.table_id,
-        index_id: gin.index_id,
-        phys_table_id: gin.phys_table_id,
-        scope_id,
-        col_id: gin.col_id,
-        tokenizer: gin.tokenizer,
-        expression,
-        index_name: gin.index_name.clone(),
-      }) {
-        log::warn!("failed to restore GIN index {}: {err}", gin.index_name);
-      }
-    }
-
-    for hnsw in &state.hnsw_li {
-      let table_id = hnsw.table_id;
-      let index_id = hnsw.index_id;
-      let col_id = hnsw.col_id;
-      let metric = hnsw.metric;
-      let index_name = hnsw.index_name.clone();
-      if let Some(index) = (hooks.build_hnsw)(hnsw) {
-        self.register_hnsw_built(HnswBuiltReq {
-          table_id,
-          index_id,
-          col_id,
-          metric,
-          index_name,
-          index,
-        });
-      }
+    for prepared in prepared_li {
+      self.apply_prepared_table_tier2(prepared);
     }
   }
 

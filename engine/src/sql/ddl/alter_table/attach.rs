@@ -311,12 +311,18 @@ pub(super) async fn attach_partition<B: KvClient>(
         match alloc_child_index_id(engine, auth, &child_embed.meta, min_next_id, budget).await {
           Ok((idx_id, pg_oid)) => {
             min_next_id = idx_id.get();
-            let mut remapped = remap_index_for_child(
+            let mut remapped = match remap_index_for_child(
               &parent_meta,
               &child_embed.meta,
               parent_idx,
               Some((idx_id, pg_oid)),
-            );
+            ) {
+              Ok(remapped) => remapped,
+              Err(err) => {
+                post_err = Some(err);
+                break;
+              }
+            };
             remapped.state = IndexState::Absent;
             missing_idx_li.push(remapped);
           }

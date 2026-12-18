@@ -133,6 +133,32 @@ impl<B: KvClient> EngineCtx<B> {
     if !self.incremental_still_current(org_id, db_id, plan.start_inv_gen) {
       return Ok(IncrementalOutcome::Applied);
     }
+    // Validate and build every refreshed table's Tier-2 state before any part
+    // of the batch is published, so a broken descriptor cannot leave a table
+    // whose writes silently skip index or partition maintenance.
+    let mut prepared_li = Vec::with_capacity(table_loaded_li.len());
+    for loaded_opt in &table_loaded_li {
+      let prepared = match loaded_opt {
+        Some(item) => Some(
+          Tier2State::<B>::prepare_table_tier2(
+            (org_id, db_id),
+            &item.table.meta,
+            item.part_entry.as_ref(),
+            &item.gin_li,
+            &item.hnsw_li,
+            |snapshot| restore_hnsw_index(self.kv_backend(), snapshot),
+          )
+          .map_err(|err| {
+            Error::Config(Box::new(format!(
+              "failed to restore table \"{}\" tier-2 state: {err}",
+              item.table.meta.name.as_str()
+            )))
+          })?,
+        ),
+        None => None,
+      };
+      prepared_li.push(prepared);
+    }
     if let Some((meta, read_ts)) = db_meta {
       self.record_db_created(org_id, db_id, read_ts);
       self
@@ -144,8 +170,21 @@ impl<B: KvClient> EngineCtx<B> {
     for (schema_id, loaded) in &schema_loaded_li {
       self.apply_loaded_schema(org_id, db_id, *schema_id, loaded)?;
     }
-    for ((schema_id, table_id), loaded_opt) in table_req_li.into_iter().zip(table_loaded_li) {
-      self.apply_loaded_table(org_id, db_id, schema_id, table_id, loaded_opt)?;
+    for (((schema_id, table_id), loaded_opt), prepared_opt) in table_req_li
+      .into_iter()
+      .zip(table_loaded_li)
+      .zip(prepared_li)
+    {
+      let loaded = match (loaded_opt, prepared_opt) {
+        (Some(item), Some(prepared)) => Some((item, prepared)),
+        (None, None) => None,
+        _ => {
+          return Err(Error::Config(Box::new(String::from(
+            "table tier-2 preparation mismatch",
+          ))));
+        }
+      };
+      self.apply_loaded_table(org_id, db_id, schema_id, table_id, loaded)?;
     }
     self.catalog.dir.borrow_mut().record_incremental_batch();
     let mut state = self.inval.db_state.borrow_mut();
@@ -367,7 +406,7 @@ impl<B: KvClient> EngineCtx<B> {
     db_id: DatabaseId,
     req_schema_id: SchemaId,
     table_id: TableId,
-    loaded: Option<LoadedTable>,
+    loaded: Option<(LoadedTable, PreparedTableTier2<B>)>,
   ) -> Result<()> {
     let old_table = self
       .catalog
@@ -378,20 +417,19 @@ impl<B: KvClient> EngineCtx<B> {
     self.catalog.table_store.borrow_mut().remove(&table_id);
     let table_id_raw = table_id.get();
     match loaded {
-      Some(mut item) => {
+      Some((mut item, prepared)) => {
         if let Some(old) = &old_table {
           item.table.policy_li = old.policy_li.clone();
         }
         self.tier2.drop_table_gin(table_id_raw);
         self.tier2.drop_table_hnsw(table_id_raw);
         let _ = self.tier2.drop_partition_scheme(org_id, db_id, table_id);
-        let scope_id = item.table.meta.scope_id;
         self
           .catalog
           .dir
           .borrow_mut()
           .apply_table_loaded(org_id, db_id, item.table.clone());
-        self.restore_loaded_table_tier2(org_id, db_id, table_id_raw, scope_id, &item);
+        self.tier2.apply_prepared_table_tier2(prepared);
       }
       None => {
         let matches_schema = old_table
@@ -412,62 +450,6 @@ impl<B: KvClient> EngineCtx<B> {
       }
     }
     Ok(())
-  }
-
-  /// Restores one table's partition, GIN and HNSW Tier-2 state after a point refresh.
-  pub(super) fn restore_loaded_table_tier2(
-    &self,
-    org_id: OrgId,
-    db_id: DatabaseId,
-    table_id: u64,
-    scope_id: Option<ScopeId>,
-    loaded: &LoadedTable,
-  ) {
-    if let Some(part) = &loaded.part_entry
-      && let Err(err) = self.tier2.restore_partition_snapshot(org_id, db_id, part)
-    {
-      log::warn!("failed to restore partition scheme {}: {err}", part.parent);
-    }
-    for gin in &loaded.gin_li {
-      let expression = self
-        .catalog
-        .dir
-        .borrow()
-        .table_by_id(org_id, db_id, TableId::new(gin.table_id))
-        .and_then(|table| table.meta.column(gin.col_id))
-        .is_none_or(|col| col.pg_type != SqlType::TsVector);
-      if let Err(err) = self.tier2.register_gin_named(GinSpec {
-        table_id: gin.table_id,
-        index_id: gin.index_id,
-        phys_table_id: gin.phys_table_id,
-        scope_id,
-        col_id: gin.col_id,
-        tokenizer: gin.tokenizer,
-        expression,
-        index_name: gin.index_name.clone(),
-      }) {
-        log::warn!("failed to restore GIN index {}: {err}", gin.index_name);
-      }
-    }
-    for hnsw in &loaded.hnsw_li {
-      let spec = KvHnsw {
-        phys_table_id: hnsw.phys_table_id,
-        index_id: IndexId::new(hnsw.index_id),
-        scope_id: hnsw.scope_id,
-      };
-      if let Ok(index) =
-        KvHnswIndex::new(HnswUsageKv::new(self.kv_backend()), spec, hnsw.metric, 4096)
-      {
-        self.tier2.register_hnsw_built(HnswBuiltReq {
-          table_id,
-          index_id: hnsw.index_id,
-          col_id: hnsw.col_id,
-          metric: hnsw.metric,
-          index_name: hnsw.index_name.clone(),
-          index,
-        });
-      }
-    }
   }
 
   /// Sequences of one schema that were removed or whose allocation spec changed.

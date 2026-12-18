@@ -34,8 +34,8 @@ use core::{
 use std::{env, fs as std_fs, path::PathBuf, process, rc::Rc, thread, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TierPolicy,
-  TimeoutBudget,
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId,
+  TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{GeneratedKind, TableMeta};
 use anydb_exec::AutoIdCache;
@@ -83,7 +83,7 @@ pub(crate) use routine_acl::{
   execute_grantee_li,
 };
 pub(crate) use routine_auth::{definer_identity, definer_identity_in, require_routine_owner};
-pub(crate) use search::RestoreHooks;
+pub(crate) use search::{PreparedTableTier2, RestoreHooks};
 pub use spill::*;
 pub(crate) use sql_routine::*;
 pub use state::*;

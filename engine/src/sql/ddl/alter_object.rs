@@ -433,7 +433,7 @@ pub(super) fn remap_index_for_child(
   child: &TableMeta,
   index: &IndexMeta,
   id_override: Option<(IndexId, u32)>,
-) -> IndexMeta {
+) -> PgResult<IndexMeta> {
   let mut out = index.clone();
   if let Some((index_id, pg_oid)) = id_override {
     out.index_id = index_id;
@@ -467,22 +467,22 @@ pub(super) fn remap_index_for_child(
   // is the single registrable definition.
   out.kind = match &index.kind {
     IndexKind::Gin { raw } => {
-      let tokenizer =
-        catalog_store::decode_gin_kind_raw(raw).map_or(TsConfig::Auto, |(_, tokenizer)| tokenizer);
+      catalog_store::decode_gin_kind_raw(raw)
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
       IndexKind::Gin {
-        raw: catalog_store::encode_gin_kind_raw(false, tokenizer),
+        raw: catalog_store::encode_gin_kind_raw(catalog_store::GinKindDecoded::NonRegistrable),
       }
     }
     IndexKind::Hnsw { raw } => {
-      let metric =
-        catalog_store::decode_hnsw_kind_raw(raw).map_or(VectorMetric::L2, |(_, metric)| metric);
+      catalog_store::decode_hnsw_kind_raw(raw)
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
       IndexKind::Hnsw {
-        raw: catalog_store::encode_hnsw_kind_raw(false, metric),
+        raw: catalog_store::encode_hnsw_kind_raw(catalog_store::HnswKindDecoded::NonRegistrable),
       }
     }
     IndexKind::BTree => IndexKind::BTree,
   };
-  out
+  Ok(out)
 }
 
 /// Copies a parent constraint onto a partition child under a fresh OID.

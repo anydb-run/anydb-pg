@@ -179,6 +179,20 @@ impl<B: KvClient> Tier2State<B> {
     db_id: DatabaseId,
     part: &PartEntrySnapshot,
   ) -> Result<(), String> {
+    let entry = Self::build_partition_entry(org_id, db_id, part)?;
+    self
+      .part_map
+      .borrow_mut()
+      .insert((org_id, db_id, TableId::new(part.root_table_id)), entry);
+    Ok(())
+  }
+
+  /// Builds the in-memory partition entry of one persisted snapshot.
+  pub(crate) fn build_partition_entry(
+    org_id: OrgId,
+    db_id: DatabaseId,
+    part: &PartEntrySnapshot,
+  ) -> Result<PartitionEntry, String> {
     let part_li: Vec<Partition> = part
       .child_li
       .iter()
@@ -195,22 +209,18 @@ impl<B: KvClient> Tier2State<B> {
     .with_key_kind_li(part.key_kind_li.clone());
     let mut scheme = PartitionScheme::new(cfg, part_li).map_err(|err| err.to_string())?;
     scheme.schema_epoch = part.schema_epoch;
-    self.part_map.borrow_mut().insert(
-      (org_id, db_id, TableId::new(part.root_table_id)),
-      PartitionEntry {
-        dir: PartitionDirectory::new(scheme),
-        org_id: org_id.get(),
-        db_id: db_id.get(),
-        parent: part.parent.clone(),
-        root_table_id: part.root_table_id,
-        root_phys_table_id: part.root_phys_table_id,
-        key_col_li: part.key_col_li.clone(),
-        key_kind_li: part.key_kind_li.clone(),
-        strategy: part.strategy,
-        child_li: part.child_li.clone(),
-      },
-    );
-    Ok(())
+    Ok(PartitionEntry {
+      dir: PartitionDirectory::new(scheme),
+      org_id: org_id.get(),
+      db_id: db_id.get(),
+      parent: part.parent.clone(),
+      root_table_id: part.root_table_id,
+      root_phys_table_id: part.root_phys_table_id,
+      key_col_li: part.key_col_li.clone(),
+      key_kind_li: part.key_kind_li.clone(),
+      strategy: part.strategy,
+      child_li: part.child_li.clone(),
+    })
   }
 
   /// Clones the routing directory of one registered partition scheme.

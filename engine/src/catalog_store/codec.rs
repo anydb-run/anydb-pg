@@ -4,8 +4,8 @@ use core::num::NonZeroU32;
 
 use anydb_base::{ColId, DatabaseId, Oid, RoleId, SchemaId, SqlType, TableId};
 use anydb_catalog::{
-  EnumLabelMeta, EnumTypeMeta, IndexKind, MetaObject, PartitionMeta, PgTableExt, TableExt,
-  TableExtList, TableMeta,
+  EnumLabelMeta, EnumTypeMeta, IndexKind, IndexMeta, MetaObject, PartitionMeta, PgTableExt,
+  TableExt, TableExtList, TableMeta,
 };
 use anydb_fts_core::TsConfig;
 use anydb_index::VectorMetric;
@@ -51,44 +51,84 @@ pub(crate) const HNSW_KIND_MAGIC: [u8; 4] = *b"HNS1";
 /// Fixed tag of a non-registrable HNSW kind payload (partition child).
 pub(crate) const HNSW_CHILD_MAGIC: [u8; 4] = *b"HNS0";
 
-/// Encodes the fixed kind bytes of one GIN index descriptor.
-pub(crate) fn encode_gin_kind_raw(registrable: bool, tokenizer: TsConfig) -> Vec<u8> {
-  if !registrable {
-    return GIN_OPAQUE_MAGIC.to_vec();
-  }
-  let mut raw = Vec::with_capacity(GIN_KIND_MAGIC.len() + 1);
-  raw.extend_from_slice(&GIN_KIND_MAGIC);
-  raw.push(ts_config_tag(tokenizer));
-  raw
+/// Decoded GIN descriptor family: a registrable text index, a valid
+/// non-registrable marker (`jsonb`, partition child), or a corrupt payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum GinKindDecoded {
+  /// Registrable text-search index carrying its tokenizer.
+  Registered(TsConfig),
+  /// Valid marker of an index the runtime never registers.
+  NonRegistrable,
 }
 
-/// Decodes GIN kind bytes into `(registrable, tokenizer)`.
-pub(crate) fn decode_gin_kind_raw(raw: &[u8]) -> Option<(bool, TsConfig)> {
-  match raw {
-    [b'G', b'I', b'N', b'1', tag] => ts_config_from_tag(*tag).ok().map(|cfg| (true, cfg)),
-    [b'G', b'I', b'N', b'0'] => Some((false, TsConfig::Auto)),
-    _ => None,
+/// Decoded HNSW descriptor family: a registrable vector index, a valid
+/// non-registrable marker (partition child), or a corrupt payload.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum HnswKindDecoded {
+  /// Registrable vector index carrying its distance metric.
+  Registered(VectorMetric),
+  /// Valid marker of an index the runtime never registers.
+  NonRegistrable,
+}
+
+/// Encodes the fixed kind bytes of one GIN index descriptor.
+pub(crate) fn encode_gin_kind_raw(kind: GinKindDecoded) -> Vec<u8> {
+  match kind {
+    GinKindDecoded::Registered(tokenizer) => {
+      let mut raw = Vec::with_capacity(GIN_KIND_MAGIC.len() + 1);
+      raw.extend_from_slice(&GIN_KIND_MAGIC);
+      raw.push(ts_config_tag(tokenizer));
+      raw
+    }
+    GinKindDecoded::NonRegistrable => GIN_OPAQUE_MAGIC.to_vec(),
   }
+}
+
+/// Decodes GIN kind bytes, distinguishing non-registrable markers from
+/// corrupt or truncated payloads.
+pub(crate) fn decode_gin_kind_raw(raw: &[u8]) -> Result<GinKindDecoded> {
+  if raw == GIN_OPAQUE_MAGIC {
+    return Ok(GinKindDecoded::NonRegistrable);
+  }
+  let Some(tail) = raw.strip_prefix(&GIN_KIND_MAGIC) else {
+    return Err(corrupt("invalid GIN index kind payload"));
+  };
+  let [tag] = tail else {
+    return Err(corrupt("invalid GIN index kind payload"));
+  };
+  ts_config_from_tag(*tag)
+    .map(GinKindDecoded::Registered)
+    .map_err(|_| corrupt("invalid GIN tokenizer tag"))
 }
 
 /// Encodes the fixed kind bytes of one HNSW index descriptor.
-pub(crate) fn encode_hnsw_kind_raw(registrable: bool, metric: VectorMetric) -> Vec<u8> {
-  if !registrable {
-    return HNSW_CHILD_MAGIC.to_vec();
+pub(crate) fn encode_hnsw_kind_raw(kind: HnswKindDecoded) -> Vec<u8> {
+  match kind {
+    HnswKindDecoded::Registered(metric) => {
+      let mut raw = Vec::with_capacity(HNSW_KIND_MAGIC.len() + 1);
+      raw.extend_from_slice(&HNSW_KIND_MAGIC);
+      raw.push(hnsw_metric_tag(metric));
+      raw
+    }
+    HnswKindDecoded::NonRegistrable => HNSW_CHILD_MAGIC.to_vec(),
   }
-  let mut raw = Vec::with_capacity(HNSW_KIND_MAGIC.len() + 1);
-  raw.extend_from_slice(&HNSW_KIND_MAGIC);
-  raw.push(hnsw_metric_tag(metric));
-  raw
 }
 
-/// Decodes HNSW kind bytes into `(registrable, metric)`.
-pub(crate) fn decode_hnsw_kind_raw(raw: &[u8]) -> Option<(bool, VectorMetric)> {
-  match raw {
-    [b'H', b'N', b'S', b'1', tag] => hnsw_metric_from_tag(*tag).map(|metric| (true, metric)),
-    [b'H', b'N', b'S', b'0'] => Some((false, VectorMetric::L2)),
-    _ => None,
+/// Decodes HNSW kind bytes, distinguishing non-registrable markers from
+/// corrupt or truncated payloads.
+pub(crate) fn decode_hnsw_kind_raw(raw: &[u8]) -> Result<HnswKindDecoded> {
+  if raw == HNSW_CHILD_MAGIC {
+    return Ok(HnswKindDecoded::NonRegistrable);
   }
+  let Some(tail) = raw.strip_prefix(&HNSW_KIND_MAGIC) else {
+    return Err(corrupt("invalid HNSW index kind payload"));
+  };
+  let [tag] = tail else {
+    return Err(corrupt("invalid HNSW index kind payload"));
+  };
+  hnsw_metric_from_tag(*tag)
+    .map(HnswKindDecoded::Registered)
+    .ok_or_else(|| corrupt("invalid HNSW metric tag"))
 }
 
 const fn hnsw_metric_tag(metric: VectorMetric) -> u8 {
@@ -232,6 +272,66 @@ pub(crate) fn encode_table_ext(
   TableExtList::new(ext_li)
 }
 
+/// Extracts the required key column of one registrable GIN index.
+fn gin_key_col(meta: &TableMeta, index: &IndexMeta) -> Result<ColId> {
+  let col_id = index
+    .key_col_li
+    .first()
+    .copied()
+    .ok_or_else(|| corrupt("GIN index descriptor is missing its key column"))?;
+  let col = meta
+    .column(col_id)
+    .ok_or_else(|| corrupt("GIN index descriptor references a missing key column"))?;
+  if col.dropped {
+    return Err(corrupt(
+      "GIN index descriptor references a dropped key column",
+    ));
+  }
+  Ok(col_id)
+}
+
+/// Extracts the required single vector key column of one registrable HNSW index.
+fn hnsw_key_col(meta: &TableMeta, index: &IndexMeta) -> Result<ColId> {
+  let [col_id] = index.key_col_li.as_slice() else {
+    return Err(corrupt(
+      "HNSW index descriptor requires exactly one key column",
+    ));
+  };
+  let col = meta
+    .column(*col_id)
+    .ok_or_else(|| corrupt("HNSW index descriptor references a missing key column"))?;
+  if col.dropped {
+    return Err(corrupt(
+      "HNSW index descriptor references a dropped key column",
+    ));
+  }
+  if col.pg_type != SqlType::Vector {
+    return Err(corrupt("HNSW key column is not a vector column"));
+  }
+  Ok(*col_id)
+}
+
+/// Validates one partition snapshot against its owning table columns.
+fn validate_partition_snapshot(meta: &TableMeta, part: &PartEntrySnapshot) -> Result<()> {
+  if part.root_table_id != meta.table_id.get() {
+    return Err(corrupt("partition snapshot root does not match its table"));
+  }
+  if part.key_col_li.len() != part.key_kind_li.len() {
+    return Err(corrupt("partition snapshot key column list mismatch"));
+  }
+  for &col_id in &part.key_col_li {
+    let col = meta
+      .column(col_id)
+      .ok_or_else(|| corrupt("partition snapshot references a missing key column"))?;
+    if col.dropped {
+      return Err(corrupt(
+        "partition snapshot references a dropped key column",
+      ));
+    }
+  }
+  Ok(())
+}
+
 pub(crate) fn decode_table_ext(meta: &TableMeta, ext_li: &TableExtList) -> Result<DecodedTableExt> {
   let mut decoded = DecodedTableExt::default();
   if let Some(pg) = ext_li.pg()
@@ -258,31 +358,37 @@ pub(crate) fn decode_table_ext(meta: &TableMeta, ext_li: &TableExtList) -> Resul
     }
     match &index.kind {
       IndexKind::Gin { raw } => {
-        let Some((true, tokenizer)) = decode_gin_kind_raw(raw) else {
-          continue;
-        };
-        decoded.gin_snapshot_li.push(GinEntrySnapshot {
-          table_id: meta.table_id.get(),
-          index_id: index.index_id.get(),
-          phys_table_id: meta.phys_table_id,
-          col_id: index.key_col_li.first().copied().unwrap_or(ColId::new(1)),
-          tokenizer,
-          index_name: index.name.as_str().to_owned(),
-        });
+        let col_id = gin_key_col(meta, index)?;
+        match decode_gin_kind_raw(raw)? {
+          GinKindDecoded::Registered(tokenizer) => {
+            decoded.gin_snapshot_li.push(GinEntrySnapshot {
+              table_id: meta.table_id.get(),
+              index_id: index.index_id.get(),
+              phys_table_id: meta.phys_table_id,
+              col_id,
+              tokenizer,
+              index_name: index.name.as_str().to_owned(),
+            });
+          }
+          GinKindDecoded::NonRegistrable => {}
+        }
       }
       IndexKind::Hnsw { raw } => {
-        let Some((true, metric)) = decode_hnsw_kind_raw(raw) else {
-          continue;
-        };
-        decoded.hnsw_snapshot_li.push(HnswEntrySnapshot {
-          table_id: meta.table_id.get(),
-          index_id: index.index_id.get(),
-          phys_table_id: meta.phys_table_id,
-          scope_id: meta.scope_id,
-          col_id: index.key_col_li.first().copied().unwrap_or(ColId::new(1)),
-          metric,
-          index_name: index.name.as_str().to_owned(),
-        });
+        let col_id = hnsw_key_col(meta, index)?;
+        match decode_hnsw_kind_raw(raw)? {
+          HnswKindDecoded::Registered(metric) => {
+            decoded.hnsw_snapshot_li.push(HnswEntrySnapshot {
+              table_id: meta.table_id.get(),
+              index_id: index.index_id.get(),
+              phys_table_id: meta.phys_table_id,
+              scope_id: meta.scope_id,
+              col_id,
+              metric,
+              index_name: index.name.as_str().to_owned(),
+            });
+          }
+          HnswKindDecoded::NonRegistrable => {}
+        }
       }
       IndexKind::BTree => {}
     }
@@ -292,6 +398,7 @@ pub(crate) fn decode_table_ext(meta: &TableMeta, ext_li: &TableExtList) -> Resul
     let mut entry = decode_part_snapshot(&mut r)?;
     r.finish()?;
     entry.schema_epoch = part.schema_epoch;
+    validate_partition_snapshot(meta, &entry)?;
     decoded.part_entry = Some(entry);
   }
   Ok(decoded)

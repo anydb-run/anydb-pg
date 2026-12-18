@@ -19,10 +19,17 @@ impl<B: KvClient> EngineCtx<B> {
       return Ok(false);
     }
     if let Some(plan) = self.begin_incremental_refresh(org_id, db_id) {
-      match self
+      let outcome = match self
         .apply_incremental_refresh(org_id, db_id, plan, budget)
-        .await?
+        .await
       {
+        Ok(outcome) => outcome,
+        Err(err) => {
+          self.mark_db_stale(org_id, db_id, 0, None);
+          return Err(err);
+        }
+      };
+      match outcome {
         IncrementalOutcome::Applied => return Ok(true),
         IncrementalOutcome::NeedsFull => {
           self.mark_db_stale(org_id, db_id, 0, None);
@@ -31,7 +38,13 @@ impl<B: KvClient> EngineCtx<B> {
     }
     let start_inv_gen = self.begin_db_load(org_id, db_id);
     let (loaded, read_ts) =
-      catalog_store::load_database(&self.catalog.kv, org_id, db_id, budget).await?;
+      match catalog_store::load_database(&self.catalog.kv, org_id, db_id, budget).await {
+        Ok(value) => value,
+        Err(err) => {
+          self.mark_db_stale(org_id, db_id, 0, None);
+          return Err(err);
+        }
+      };
     // Hand the core to concurrent tasks before publishing: an invalidation
     // delivered while this snapshot was in flight must be observed by the
     // generation fence instead of being overwritten by the stale read.
@@ -156,6 +169,17 @@ impl<B: KvClient> EngineCtx<B> {
     // Resolve the affected sequence keys against the outgoing resident view:
     // a removed or rebound sequence is no longer resolvable after the swap.
     let seq_invalidation_li = self.sequence_invalidation_li(org_id, db_id, &changed_seq_li);
+    let prepared_tier2 = match Tier2State::<B>::prepare_db_tier2(org_id, &loaded, |snapshot| {
+      restore_hnsw_index(self.kv_backend(), snapshot)
+    }) {
+      Ok(prepared) => prepared,
+      Err(err) => {
+        self.mark_db_stale(org_id, db_id, 0, None);
+        return Err(Error::Config(Box::new(format!(
+          "failed to restore database tier-2 state: {err}"
+        ))));
+      }
+    };
     {
       let mut dir = self.catalog.dir.borrow_mut();
       dir.apply_db_loaded(org_id, db_id, &loaded);
@@ -179,35 +203,15 @@ impl<B: KvClient> EngineCtx<B> {
     {
       let dir = self.catalog.dir.borrow();
       self.tier2.restore_db_state(
-        org_id,
-        db_id,
+        (org_id, db_id),
         &old_tier2_id_li,
         &loaded,
+        prepared_tier2,
         RestoreHooks {
           resolve_schema: |schema_id| {
             dir
               .schema_by_id(org_id, db_id, schema_id)
               .map_or_else(|| String::from("public"), |schema| schema.name.to_string())
-          },
-          expression_of: |table_id, col_id| {
-            dir
-              .table_by_id(org_id, db_id, TableId::new(table_id))
-              .and_then(|table| table.meta.column(col_id))
-              .is_none_or(|col| col.pg_type != SqlType::TsVector)
-          },
-          build_hnsw: |snapshot: &HnswEntrySnapshot| {
-            let spec = KvHnsw {
-              phys_table_id: snapshot.phys_table_id,
-              index_id: IndexId::new(snapshot.index_id),
-              scope_id: snapshot.scope_id,
-            };
-            KvHnswIndex::new(
-              HnswUsageKv::new(self.kv_backend()),
-              spec,
-              snapshot.metric,
-              4096,
-            )
-            .ok()
           },
         },
       );

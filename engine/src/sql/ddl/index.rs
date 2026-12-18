@@ -398,11 +398,17 @@ pub(super) async fn exec_create_index<B: KvClient>(
   // the matching backfill and DML maintenance sees a non-B-tree index.
   if is_hnsw {
     new_index.kind = IndexKind::Hnsw {
-      raw: catalog_store::encode_hnsw_kind_raw(true, hnsw_metric),
+      raw: catalog_store::encode_hnsw_kind_raw(catalog_store::HnswKindDecoded::Registered(
+        hnsw_metric,
+      )),
     };
   } else if is_gin {
     new_index.kind = IndexKind::Gin {
-      raw: catalog_store::encode_gin_kind_raw(gin_registrable, gin_cfg),
+      raw: catalog_store::encode_gin_kind_raw(if gin_registrable {
+        catalog_store::GinKindDecoded::Registered(gin_cfg)
+      } else {
+        catalog_store::GinKindDecoded::NonRegistrable
+      }),
     };
   }
 
@@ -523,7 +529,7 @@ pub(super) async fn exec_create_index<B: KvClient>(
         let target_idx = if target_meta.table_id == table_meta.table_id {
           new_index.clone()
         } else {
-          remap_index_for_child(&table_meta, target_meta, &new_index, None)
+          remap_index_for_child(&table_meta, target_meta, &new_index, None)?
         };
         let spec = compile_index_spec(target_meta, &target_idx)?;
         for (raw_key, val_li) in backfill_row_li {
@@ -634,7 +640,7 @@ pub(super) async fn exec_create_index<B: KvClient>(
         let target_idx = if target_meta.table_id == table_meta.table_id {
           new_index.clone()
         } else {
-          remap_index_for_child(&table_meta, target_meta, &new_index, None)
+          remap_index_for_child(&table_meta, target_meta, &new_index, None)?
         };
         let spec = compile_index_spec(target_meta, &target_idx)?;
         if let Some(txn_rc) = txn.as_ref() {
@@ -777,7 +783,7 @@ async fn publish_index_descriptor<B: KvClient>(req: IndexPublishReq<'_, B>) -> P
         target_meta,
         new_index,
         None,
-      ));
+      )?);
       child_embed.meta.index_li.sort_by_key(|idx| idx.index_id);
     }
     flush_alter_table_ext(engine, auth, &mut child_embed, budget).await?;

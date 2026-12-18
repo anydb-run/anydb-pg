@@ -19,13 +19,13 @@ use crate::engine::EngineCtx;
 pub(super) struct EmbedGinCfg {
   pub(super) phys_table_id: i64,
   pub(super) index_id: u64,
-  pub(super) tokenizer: TsConfig,
+  pub(super) tokenizer: Option<TsConfig>,
   pub(super) expression: bool,
   pub(super) org_id: u64,
   pub(super) db_id: u64,
   pub(super) scope_id: Option<ScopeId>,
   pub(super) registrable: bool,
-  pub(super) col_id: ColId,
+  pub(super) col_id: Option<ColId>,
   pub(super) now_ms: u64,
   /// Holder charged for newly created posting rows.
   pub(super) owner: Option<u64>,
@@ -34,12 +34,11 @@ pub(super) struct EmbedGinCfg {
 /// GIN build bound to one engine core and one document allocator.
 pub(super) struct EmbedGinHost<'a, A: GinDocAlloc, B: KvClient> {
   engine: &'a EngineCtx<B>,
-  gin: ShardedGin,
+  gin: Option<ShardedGin>,
   alloc: &'a A,
   org_id: u64,
   db_id: u64,
-  col_id: ColId,
-  tokenizer: TsConfig,
+  col_id: Option<ColId>,
   expression: bool,
   registrable: bool,
   now_ms: u64,
@@ -49,9 +48,27 @@ pub(super) struct EmbedGinHost<'a, A: GinDocAlloc, B: KvClient> {
 impl<'a, A: GinDocAlloc, B: KvClient> EmbedGinHost<'a, A, B> {
   /// Builds a host over one index definition.
   pub(super) fn new(engine: &'a EngineCtx<B>, cfg: EmbedGinCfg, alloc: &'a A) -> DdlResult<Self> {
-    let gin_cfg = GinConfig::new(cfg.phys_table_id, IndexId::new(cfg.index_id), cfg.scope_id)
-      .with_tokenizer(cfg.tokenizer);
-    let gin = ShardedGin::new(gin_cfg)?;
+    let index_id = IndexId::new(cfg.index_id);
+    let gin = match cfg.tokenizer {
+      Some(tokenizer) => Some(ShardedGin::new(
+        GinConfig::new(cfg.phys_table_id, index_id, cfg.scope_id).with_tokenizer(tokenizer),
+      )?),
+      None => {
+        if cfg.registrable {
+          return Err(DdlError::InvalidTable(
+            "registrable GIN index requires a tokenizer",
+          ));
+        }
+        anydb_index::index_prefix(cfg.phys_table_id, index_id, cfg.scope_id)
+          .map_err(|err| DdlError::Index(Box::new(err)))?;
+        None
+      }
+    };
+    if gin.is_some() && cfg.registrable && cfg.col_id.is_none() {
+      return Err(DdlError::InvalidTable(
+        "registrable GIN index requires a key column",
+      ));
+    }
     Ok(Self {
       engine,
       gin,
@@ -59,7 +76,6 @@ impl<'a, A: GinDocAlloc, B: KvClient> EmbedGinHost<'a, A, B> {
       org_id: cfg.org_id,
       db_id: cfg.db_id,
       col_id: cfg.col_id,
-      tokenizer: cfg.tokenizer,
       expression: cfg.expression,
       registrable: cfg.registrable,
       now_ms: cfg.now_ms,
@@ -96,6 +112,17 @@ impl<A: GinDocAlloc, B: KvClient> GinBackfillHost for EmbedGinHost<'_, A, B> {
     if !self.registrable {
       return Ok(page.row_li.len());
     }
+    let Some(gin) = &self.gin else {
+      return Err(DdlError::InvalidTable(
+        "registrable GIN index requires a tokenizer",
+      ));
+    };
+    let Some(col_id) = self.col_id else {
+      return Err(DdlError::InvalidTable(
+        "registrable GIN index requires a key column",
+      ));
+    };
+    let tokenizer = gin.config().tokenizer;
     let write = GinWriteKey::new(
       GinDocKey::new(OrgId::new(self.org_id), DatabaseId::new(self.db_id)),
       self.now_ms,
@@ -109,22 +136,21 @@ impl<A: GinDocAlloc, B: KvClient> GinBackfillHost for EmbedGinHost<'_, A, B> {
       .begin_aux_txn_with_owner(budget, self.owner)
       .await
       .map_err(embed_err)?;
-    txn.track_gin_sidecar_prefix(self.gin.key().prefix());
+    txn.track_gin_sidecar_prefix(gin.key().prefix());
     let mut store = TiKvGinStore::new(&mut txn);
     let mut applied = 0;
     for (key, value) in page.row_li {
       let handle = page.store.decode_row_handle(key)?;
-      let value_li = page.store.decode_projected(value, &[self.col_id])?;
+      let value_li = page.store.decode_projected(value, &[col_id])?;
       if let Some(OwnedDatum::Text(text)) = value_li.first() {
         // Expression indexes tokenize raw text; a stored `tsvector` column
         // already holds a serialized vector to parse.
         let vector = if self.expression {
-          TsVector::from_text(text.as_str(), self.tokenizer)
+          TsVector::from_text(text.as_str(), tokenizer)
         } else {
-          parse_or_tokenize_vector(text.as_str(), self.tokenizer)
+          parse_or_tokenize_vector(text.as_str(), tokenizer)
         };
-        self
-          .gin
+        gin
           .insert(&mut store, self.alloc, write, &handle, &vector)
           .await?;
       }

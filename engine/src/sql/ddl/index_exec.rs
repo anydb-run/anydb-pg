@@ -75,12 +75,17 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
       if target_meta.table_id == table_meta.table_id {
         continue;
       }
-      let target_idx = remap_index_for_child(table_meta, target_meta, new_index, None);
-      let gin_col_id = target_idx
-        .key_col_li
-        .first()
-        .copied()
-        .unwrap_or(ColId::new(1));
+      let target_idx = remap_index_for_child(table_meta, target_meta, new_index, None)?;
+      let gin_col_id = if is_gin {
+        Some(target_idx.key_col_li.first().copied().ok_or_else(|| {
+          pg_error(
+            SQLSTATE_INVALID_OBJECT_DEFINITION,
+            "GIN index requires at least one key column",
+          )
+        })?)
+      } else {
+        None
+      };
       let report = build_one(BuildReq {
         engine,
         auth,
@@ -98,12 +103,12 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
         gin_cfg: EmbedGinCfg {
           phys_table_id: table_meta.phys_table_id,
           index_id: new_index.index_id.get(),
-          tokenizer: gin_cfg,
+          tokenizer: (is_gin && gin_registrable).then_some(gin_cfg),
           expression: gin_expression,
           org_id: auth.org_id.get(),
           db_id: auth.db_id.get(),
           scope_id: table_meta.scope_id,
-          registrable: gin_registrable,
+          registrable: is_gin && gin_registrable,
           col_id: gin_col_id,
           now_ms: gin_now_ms,
           owner: auth.user_id.map(UserId::get),
@@ -241,11 +246,12 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
         gin_expression,
       )?;
     } else if is_hnsw {
-      let col_id = new_index
-        .key_col_li
-        .first()
-        .copied()
-        .unwrap_or(ColId::new(1));
+      let col_id = new_index.key_col_li.first().copied().ok_or_else(|| {
+        pg_error(
+          SQLSTATE_INVALID_OBJECT_DEFINITION,
+          "HNSW index requires a key column",
+        )
+      })?;
       let kv_spec = KvHnsw {
         phys_table_id: parent_embed.meta.phys_table_id,
         index_id: new_index.index_id,
@@ -282,17 +288,22 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
     gin_cfg: EmbedGinCfg {
       phys_table_id: table_meta.phys_table_id,
       index_id: new_index.index_id.get(),
-      tokenizer: gin_cfg,
+      tokenizer: (is_gin && gin_registrable).then_some(gin_cfg),
       expression: gin_expression,
       org_id: auth.org_id.get(),
       db_id: auth.db_id.get(),
       scope_id: table_meta.scope_id,
-      registrable: gin_registrable,
-      col_id: new_index
-        .key_col_li
-        .first()
-        .copied()
-        .unwrap_or(ColId::new(1)),
+      registrable: is_gin && gin_registrable,
+      col_id: if is_gin {
+        Some(new_index.key_col_li.first().copied().ok_or_else(|| {
+          pg_error(
+            SQLSTATE_INVALID_OBJECT_DEFINITION,
+            "GIN index requires at least one key column",
+          )
+        })?)
+      } else {
+        None
+      },
       now_ms: gin_now_ms,
       owner: auth.user_id.map(UserId::get),
     },
@@ -371,11 +382,12 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
       gin_expression,
     )?;
   } else if is_hnsw {
-    let col_id = new_index
-      .key_col_li
-      .first()
-      .copied()
-      .unwrap_or(ColId::new(1));
+    let col_id = new_index.key_col_li.first().copied().ok_or_else(|| {
+      pg_error(
+        SQLSTATE_INVALID_OBJECT_DEFINITION,
+        "HNSW index requires a key column",
+      )
+    })?;
     let kv_spec = KvHnsw {
       phys_table_id: report.meta.phys_table_id,
       index_id: new_index.index_id,

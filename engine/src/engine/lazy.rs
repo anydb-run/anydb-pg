@@ -8,17 +8,15 @@
 //! touched.
 
 use core::mem::take;
+use std::result::Result as StdResult;
 
-use anydb_base::ScopeId;
 use anydb_trigger::TriggerSet;
 
 use super::*;
 use crate::{
   catalog_store::{LoadedSchema, LoadedTable},
   sql::{ddl::sweep_stale_temp_tables, dml_host::replay_hnsw_intent_li},
-  tier2::{
-    GinSpec, HnswBuiltReq, HnswEntrySnapshot, HnswUsageKv, RestoreHooks, view_trigger_rel_id,
-  },
+  tier2::{HnswEntrySnapshot, HnswUsageKv, PreparedTableTier2, RestoreHooks, view_trigger_rel_id},
 };
 
 mod evict;
@@ -69,6 +67,20 @@ struct SchemaTier2Old {
 struct SchemaTier2Ref<'a> {
   schema_name: &'a str,
   old: SchemaTier2Old,
+}
+
+/// Builds one KV-backed HNSW index from its persisted descriptor.
+fn restore_hnsw_index<B: KvClient>(
+  backend: B,
+  snapshot: &HnswEntrySnapshot,
+) -> StdResult<KvHnswIndex<HnswUsageKv<B>>, String> {
+  let spec = KvHnsw {
+    phys_table_id: snapshot.phys_table_id,
+    index_id: IndexId::new(snapshot.index_id),
+    scope_id: snapshot.scope_id,
+  };
+  KvHnswIndex::new(HnswUsageKv::new(backend), spec, snapshot.metric, 4096)
+    .map_err(|err| err.to_string())
 }
 
 impl<B: KvClient> EngineCtx<B> {

@@ -33,6 +33,9 @@ mod r4c3b2b_hnsw_bind_wiring;
 #[cfg(feature = "pgvector")]
 #[path = "vector/r4c3b2b_hnsw_flush_wait.rs"]
 mod r4c3b2b_hnsw_flush_wait;
+#[cfg(feature = "pgvector")]
+#[path = "vector/r8p6_index_descriptor.rs"]
+mod r8p6_index_descriptor;
 mod support;
 #[cfg(feature = "pgvector")]
 #[path = "support/worker.rs"]

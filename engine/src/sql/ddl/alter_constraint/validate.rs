@@ -104,7 +104,7 @@ pub(super) async fn backfill_unique_index_in_txn<B: KvClient>(
     let target_idx = if target_meta.table_id == parent_meta.table_id {
       parent_index.clone()
     } else {
-      remap_index_for_child(parent_meta, target_meta, parent_index, None)
+      remap_index_for_child(parent_meta, target_meta, parent_index, None)?
     };
     validate_unique_index_row_li(
       target_meta,

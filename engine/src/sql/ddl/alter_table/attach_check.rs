@@ -271,7 +271,7 @@ pub(super) fn validate_attach_child_row_li<B: KvClient>(
       }) {
         continue;
       }
-      let remapped = remap_index_for_child(parent_meta, child_meta, parent_idx, None);
+      let remapped = remap_index_for_child(parent_meta, child_meta, parent_idx, None)?;
       validate_unique_index_row_li(
         child_meta,
         &old_store,
@@ -449,19 +449,24 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
     let mut child_gin_registrable = false;
     let report = match &child_idx.kind {
       IndexKind::Gin { raw } => {
-        let (registrable, tokenizer) =
-          catalog_store::decode_gin_kind_raw(raw).unwrap_or((false, TsConfig::Auto));
+        let (registrable, tokenizer) = match catalog_store::decode_gin_kind_raw(raw)
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
+        {
+          catalog_store::GinKindDecoded::Registered(tokenizer) => (true, Some(tokenizer)),
+          catalog_store::GinKindDecoded::NonRegistrable => (false, None),
+        };
         child_gin_registrable = registrable;
         let expression = child_idx
           .key_col_li
           .first()
           .and_then(|cid| meta_snapshot.column(*cid))
           .is_some_and(|col| col.pg_type != SqlType::TsVector);
-        let col_id = child_idx
-          .key_col_li
-          .first()
-          .copied()
-          .unwrap_or(ColId::new(1));
+        let col_id = child_idx.key_col_li.first().copied().ok_or_else(|| {
+          pg_error(
+            SQLSTATE_INVALID_OBJECT_DEFINITION,
+            "GIN index requires at least one key column",
+          )
+        })?;
         let alloc = gin_alloc
           .as_ref()
           .ok_or_else(|| internal("GIN backfill requires a document allocator"))?;
@@ -476,7 +481,7 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
             db_id: auth.db_id.get(),
             scope_id: parent_meta.scope_id,
             registrable: false,
-            col_id,
+            col_id: Some(col_id),
             now_ms: gin_now_ms,
             owner: auth.user_id.map(UserId::get),
           },
