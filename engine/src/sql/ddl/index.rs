@@ -1,15 +1,15 @@
 //! Index creation, including GIN and HNSW backfill.
 
-use anydb_base::UserId;
+use anydb_index::Error as IndexError;
 use anydb_kv::KvClient;
+use anydb_store::Error as StoreError;
 
 use super::{
   alter_col::flush_alter_table_ext,
   alter_object::remap_index_for_child,
   context::{DdlCtx, node_list_part_li, resolve_object_schema},
   index_build::{
-    backfill_one_index_entry, compile_index_spec, extract_index_col_name, gin_text_col,
-    index_row_from_val_li, ordered_parent_val_li, register_gin_index,
+    compile_index_spec, extract_index_col_name, gin_projection, gin_text_col, register_gin_index,
   },
   index_exec::{IndexExecReq, run_index_exec},
   index_expr::compile_index_expr_bytes,
@@ -17,7 +17,7 @@ use super::{
   parse_util::{collect_ident_list, node_list_name},
   prelude::*,
 };
-use crate::sql::dml_host::scan::scan_table_all;
+use crate::sql::dml_host::scan::TablePageCursor;
 
 /// Evicts a transaction-local GIN registration when the creating statement fails.
 ///
@@ -40,6 +40,17 @@ impl<B: KvClient> Drop for GinRegistrationGuard<'_, B> {
         .tier2
         .drop_gin_by_name(self.index_name, |tid| tid == self.table_id);
     }
+  }
+}
+
+/// Translates one store backfill failure into its PostgreSQL diagnostic.
+fn index_backfill_diag(err: StoreError, index_name: &str) -> Box<PgDiag> {
+  match err {
+    StoreError::Index(IndexError::UniqueViolation(_)) => pg_error(
+      SQLSTATE_UNIQUE_VIOLATION,
+      format!("could not create unique index \"{index_name}\""),
+    ),
+    other => store_diag(other),
   }
 }
 
@@ -480,6 +491,12 @@ pub(super) async fn exec_create_index<B: KvClient>(
     return Ok(());
   }
 
+  let Some(txn_rc) = txn else {
+    return Err(pg_error(
+      SQLSTATE_INTERNAL_ERROR,
+      "in-transaction index build requires a transaction",
+    ));
+  };
   let mut gin_guard = GinRegistrationGuard {
     engine,
     index_name: &index_name,
@@ -499,207 +516,14 @@ pub(super) async fn exec_create_index<B: KvClient>(
     None
   };
   let mut sidecar_marked = false;
-  // The online executor streams its own bounded backfill and validates unique
-  // keys batch by batch, so the in-memory scan below only serves the
-  // in-transaction path. Scanning first would pull every row of a large table
-  // into `scanned_target_li`.
-  if !target_meta_li.is_empty() {
-    let mut ephemeral_txn = if txn.is_none() {
-      let cfg = SqlTxnCfg::new()
-        .with_budget(budget)
-        .with_owner(auth.user_id.map(UserId::get));
-      let opened = SqlTxn::begin(engine.backend.clone(), cfg)
-        .await
-        .map_err(store_diag)?;
-      Some(opened)
-    } else {
-      None
-    };
-    if let Some(prefix) = sidecar_prefix.as_deref() {
-      if let Some(txn_rc) = txn.as_ref() {
-        let mut guard = txn_rc.lock().await;
-        guard
-          .mark_sidecar_prefix(prefix)
-          .map_err(store_diag)?;
-      } else if let Some(eph) = ephemeral_txn.as_mut() {
-        eph.mark_sidecar_prefix(prefix).map_err(store_diag)?;
-      }
-      sidecar_marked = true;
-    }
-
-    let mut scanned_target_li = Vec::with_capacity(target_meta_li.len());
-    for target_meta in &target_meta_li {
-      let target_handle = handle_col(target_meta);
-      let target_store = TableStore::new(target_meta.clone(), target_handle).map_err(store_diag)?;
-      let full_proj = target_store.full_projection();
-      let backfill_row_li = if let Some(txn_rc) = txn.as_ref() {
-        let mut guard = txn_rc.lock().await;
-        scan_table_all(&mut guard, &target_store, &full_proj).await?
-      } else if let Some(ref mut eph) = ephemeral_txn {
-        scan_table_all(eph, &target_store, &full_proj).await?
-      } else {
-        Vec::new()
-      };
-      scanned_target_li.push((target_meta.clone(), target_store, backfill_row_li));
-    }
-
-    if new_index.unique
-      && !is_gin
-      && (!new_index.key_col_li.is_empty() || new_index.expr_raw.is_some())
-    {
-      let mut seen_key_set: HashSet<Vec<u8>> = HashSet::default();
-      for (target_meta, target_store, backfill_row_li) in &scanned_target_li {
-        let target_idx = if target_meta.table_id == table_meta.table_id {
-          new_index.clone()
-        } else {
-          remap_index_for_child(&table_meta, target_meta, &new_index, None)?
-        };
-        let spec =
-          compile_index_spec(target_meta, &target_idx)?.with_handle_kind(target_meta.handle_kind());
-        for (raw_key, val_li) in backfill_row_li {
-          let h = target_store
-            .decode_row_handle(raw_key)
-            .map_err(store_diag)?;
-          let idx_row = index_row_from_val_li(val_li);
-          let Some(entry) = spec
-            .entry(&idx_row, &h)
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
-          else {
-            continue;
-          };
-          // The specification validates the declared layout and reports whether
-          // the value still enforces uniqueness, so a strict handle whose first
-          // byte equals a local tag is never mistaken for a demoted entry.
-          if !spec
-            .value_is_strict_unique(&entry.value)
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
-          {
-            continue;
-          }
-          if !seen_key_set.insert(entry.key) {
-            return Err(pg_error(
-              SQLSTATE_UNIQUE_VIOLATION,
-              format!("could not create unique index \"{index_name}\""),
-            ));
-          }
-        }
-      }
-    }
-
-    if is_gin && gin_registrable {
-      register_gin_index(
-        engine,
-        &table_meta,
-        &new_index,
-        &index_name,
-        gin_cfg,
-        gin_expression,
-      )?;
-      gin_guard.armed = true;
-      let col_pos_li: Vec<(ColId, usize)> = table_meta
-        .column_li
-        .iter()
-        .enumerate()
-        .map(|(ord, c)| (c.col_id, ord))
-        .collect();
-      let alloc = GinDocAllocator::new(engine.catalog.auto_id.as_ref());
-      // Align the allocator clock with the node TSO physical time so cache
-      // expiry never mixes wall-clock and transaction timestamps.
-      let tso_ms = tso_physical_ms(engine.store.tso.tso().await.map_err(store_diag)?);
-      let ctx = GinWriteCtx {
-        org_id: auth.org_id,
-        db_id: auth.db_id,
-        tso_ms,
-        budget,
-      };
-      if let Some(txn_rc) = txn.as_ref() {
-        let mut guard = txn_rc.lock().await;
-        engine.track_gin_sidecars(&mut guard, table_meta.table_id.get());
-        let mut store = TiKvGinStore::new(&mut guard);
-        for (target_meta, target_store, backfill_row_li) in &scanned_target_li {
-          for (raw_key, val_li) in backfill_row_li {
-            let h = target_store
-              .decode_row_handle(raw_key)
-              .map_err(store_diag)?;
-            let ord_val_li = ordered_parent_val_li(&table_meta, target_meta, val_li);
-            if let Some(op) =
-              engine
-                .tier2
-                .gin_op_upsert(table_meta.table_id.get(), &h, &ord_val_li, &col_pos_li)
-            {
-              engine
-                .tier2
-                .gin_apply_op_li(&mut store, &alloc, ctx, vec![op])
-                .await
-                .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
-            }
-          }
-        }
-      } else if let Some(ref mut eph) = ephemeral_txn {
-        engine.track_gin_sidecars(eph, table_meta.table_id.get());
-        let mut store = TiKvGinStore::new(eph);
-        for (target_meta, target_store, backfill_row_li) in &scanned_target_li {
-          for (raw_key, val_li) in backfill_row_li {
-            let h = target_store
-              .decode_row_handle(raw_key)
-              .map_err(store_diag)?;
-            let ord_val_li = ordered_parent_val_li(&table_meta, target_meta, val_li);
-            if let Some(op) =
-              engine
-                .tier2
-                .gin_op_upsert(table_meta.table_id.get(), &h, &ord_val_li, &col_pos_li)
-            {
-              engine
-                .tier2
-                .gin_apply_op_li(&mut store, &alloc, ctx, vec![op])
-                .await
-                .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
-            }
-          }
-        }
-      }
-    } else if !is_gin && (!new_index.key_col_li.is_empty() || new_index.expr_raw.is_some()) {
-      for (target_meta, target_store, backfill_row_li) in &scanned_target_li {
-        if backfill_row_li.is_empty() {
-          continue;
-        }
-        let target_idx = if target_meta.table_id == table_meta.table_id {
-          new_index.clone()
-        } else {
-          remap_index_for_child(&table_meta, target_meta, &new_index, None)?
-        };
-        let spec =
-          compile_index_spec(target_meta, &target_idx)?.with_handle_kind(target_meta.handle_kind());
-        if let Some(txn_rc) = txn.as_ref() {
-          let mut guard = txn_rc.lock().await;
-          for (raw_key, val_li) in backfill_row_li {
-            let h = target_store
-              .decode_row_handle(raw_key)
-              .map_err(store_diag)?;
-            backfill_one_index_entry(target_store, &mut guard, &spec, &h, val_li).await?;
-          }
-        } else if let Some(ref mut eph) = ephemeral_txn {
-          for (raw_key, val_li) in backfill_row_li {
-            let h = target_store
-              .decode_row_handle(raw_key)
-              .map_err(store_diag)?;
-            backfill_one_index_entry(target_store, eph, &spec, &h, val_li).await?;
-          }
-        }
-      }
-    }
-
-    if let Some(mut eph) = ephemeral_txn {
-      let outcome = eph.commit().await.map_err(store_diag)?;
-      engine.record_txn_usage(&outcome.usage, auth, outcome.commit_ts);
-    }
+  if !target_meta_li.is_empty()
+    && let Some(prefix) = sidecar_prefix.as_deref()
+  {
+    let mut guard = txn_rc.lock().await;
+    guard.mark_sidecar_prefix(prefix).map_err(store_diag)?;
+    sidecar_marked = true;
   }
-
-  // The in-transaction path keeps the in-memory backfill but publishes the
-  // descriptor through the same single `TableMeta::index_li` track. A target
-  // list that already ran the posting-list backfill registered its runtime
-  // index there, so this only covers an index with no leaf to backfill.
-  if is_gin && gin_registrable && target_meta_li.is_empty() {
+  if is_gin && gin_registrable {
     register_gin_index(
       engine,
       &table_meta,
@@ -710,6 +534,85 @@ pub(super) async fn exec_create_index<B: KvClient>(
     )?;
     gin_guard.armed = true;
   }
+  if is_gin && gin_registrable {
+    let alloc = GinDocAllocator::new(engine.catalog.auto_id.as_ref());
+    // Align the allocator clock with the node TSO physical time so cache
+    // expiry never mixes wall-clock and transaction timestamps.
+    let tso_ms = tso_physical_ms(engine.store.tso.tso().await.map_err(store_diag)?);
+    let ctx = GinWriteCtx {
+      org_id: auth.org_id,
+      db_id: auth.db_id,
+      tso_ms,
+      budget,
+    };
+    {
+      let mut guard = txn_rc.lock().await;
+      engine.track_gin_sidecars(&mut guard, table_meta.table_id.get());
+    }
+    let gin_col_li = engine.tier2.gin_col_id_li(table_meta.table_id.get());
+    for target_meta in &target_meta_li {
+      let target_store =
+        TableStore::new(target_meta.clone(), handle_col(target_meta)).map_err(store_diag)?;
+      let gin_proj = gin_projection(&table_meta, target_meta, &gin_col_li);
+      let mut cursor = TablePageCursor::new();
+      loop {
+        let mut guard = txn_rc.lock().await;
+        let Some(page) = cursor
+          .next_page(&mut guard, &target_store, &gin_proj.col_li)
+          .await?
+        else {
+          break;
+        };
+        let mut op_li = Vec::with_capacity(page.len());
+        for (handle, val_li) in page {
+          if let Some(op) = engine.tier2.gin_op_upsert(
+            table_meta.table_id.get(),
+            &handle,
+            &val_li,
+            &gin_proj.col_pos_li,
+          ) {
+            op_li.push(op);
+          }
+        }
+        if !op_li.is_empty() {
+          let mut store = TiKvGinStore::new(&mut guard);
+          engine
+            .tier2
+            .gin_apply_op_li(&mut store, &alloc, ctx, op_li)
+            .await
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
+        }
+      }
+    }
+  } else if !is_gin && (!new_index.key_col_li.is_empty() || new_index.expr_raw.is_some()) {
+    for target_meta in &target_meta_li {
+      let target_store =
+        TableStore::new(target_meta.clone(), handle_col(target_meta)).map_err(store_diag)?;
+      let target_idx = if target_meta.table_id == table_meta.table_id {
+        new_index.clone()
+      } else {
+        remap_index_for_child(&table_meta, target_meta, &new_index, None)?
+      };
+      let spec =
+        compile_index_spec(target_meta, &target_idx)?.with_handle_kind(target_meta.handle_kind());
+      let projection = spec.referenced_col_li();
+      let mut cursor = TablePageCursor::new();
+      loop {
+        let mut guard = txn_rc.lock().await;
+        let Some(page) = cursor
+          .next_page(&mut guard, &target_store, &projection)
+          .await?
+        else {
+          break;
+        };
+        target_store
+          .backfill_index_page(&mut guard, &spec, &projection, page)
+          .await
+          .map_err(|err| index_backfill_diag(err, &index_name))?;
+      }
+    }
+  }
+
   publish_index_descriptor(IndexPublishReq {
     engine,
     auth,

@@ -9,30 +9,48 @@ use super::{
   prelude::*,
 };
 
-/// Reorders a child row's values into the parent column order.
-pub(super) fn ordered_parent_val_li(
+/// Projects only the child columns that feed the table's GIN indexes.
+///
+/// The returned pairs map each parent column identifier to its ordinal in the
+/// projection, so a projected row feeds `gin_op_upsert` without cloning the
+/// unrelated columns of the parent row.
+pub(super) struct GinProjection {
+  pub(super) col_li: Vec<ColId>,
+  pub(super) col_pos_li: Vec<(ColId, usize)>,
+}
+
+pub(super) fn gin_projection(
   table_meta: &TableMeta,
   target_meta: &TableMeta,
-  val_li: &[(ColId, OwnedDatum)],
-) -> Vec<OwnedDatum> {
-  table_meta
-    .column_li
-    .iter()
-    .map(|pcol| {
-      let child_cid = if target_meta.table_id == table_meta.table_id {
-        Some(pcol.col_id)
-      } else {
+  parent_col_li: &[ColId],
+) -> GinProjection {
+  let mut projection = Vec::with_capacity(parent_col_li.len());
+  let mut col_pos_li = Vec::with_capacity(parent_col_li.len());
+  for &parent_col_id in parent_col_li {
+    let child_col_id = if target_meta.table_id == table_meta.table_id {
+      Some(parent_col_id)
+    } else {
+      table_meta.column(parent_col_id).and_then(|pcol| {
         target_meta
           .column_li
           .iter()
-          .find(|ccol| !ccol.dropped && ccol.name.as_str().eq_ignore_ascii_case(pcol.name.as_str()))
+          .find(|ccol| {
+            !ccol.dropped && ccol.name.as_str().eq_ignore_ascii_case(pcol.name.as_str())
+          })
           .map(|ccol| ccol.col_id)
-      };
-      child_cid
-        .and_then(|cid| val_li.iter().find(|(c, _)| *c == cid))
-        .map_or(OwnedDatum::Null, |(_, v)| v.clone())
-    })
-    .collect()
+      })
+    };
+    let Some(child_col_id) = child_col_id else {
+      continue;
+    };
+    let pos = projection.len();
+    projection.push(child_col_id);
+    col_pos_li.push((parent_col_id, pos));
+  }
+  GinProjection {
+    col_li: projection,
+    col_pos_li,
+  }
 }
 
 /// Registers a named GIN text-search index definition in `Tier2State`.
@@ -128,20 +146,6 @@ pub(super) fn compile_index_spec(meta: &TableMeta, index: &IndexMeta) -> PgResul
     expr,
   )
   .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
-}
-
-pub(super) async fn backfill_one_index_entry<B: KvClient>(
-  store: &anydb_store::TableStore,
-  txn: &mut SqlTxn<B>,
-  spec: &IndexSpec,
-  h: &Handle,
-  val_li: &[(ColId, OwnedDatum)],
-) -> PgResult<()> {
-  store
-    .backfill_index_entry(txn, spec, h, val_li)
-    .await
-    .map_err(store_diag)?;
-  Ok(())
 }
 
 pub(super) type IndexColCfg = (String, Option<TsConfig>);

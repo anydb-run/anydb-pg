@@ -113,6 +113,114 @@ pub(super) fn next_handle_start(store: &TableStore, raw_key: &[u8]) -> Option<Ve
   Some(next)
 }
 
+/// Fixed count budget of one raw scan request.
+const SCAN_FETCH_MAX: u32 = SCAN_PAGE;
+/// Decoded raw-byte budget of one backfill page.
+const SCAN_PAGE_BYTE: usize = 256 * 1024;
+
+/// Cursor that pages a table by both row count and captured raw bytes.
+///
+/// The first probe reads one row so the fetch width adapts to the observed
+/// row width before a wide relation can pull a large raw batch. A page always
+/// consumes at least one row and stops before the next row would exceed
+/// [`SCAN_PAGE_BYTE`], resuming from the last consumed handle suffix.
+pub(crate) struct TablePageCursor {
+  next: Option<Vec<u8>>,
+  done: bool,
+  fetch_cap: u32,
+  max_row_byte: usize,
+}
+
+impl TablePageCursor {
+  pub(crate) const fn new() -> Self {
+    Self {
+      next: None,
+      done: false,
+      fetch_cap: 1,
+      max_row_byte: 0,
+    }
+  }
+
+  fn observe_row(&mut self, row_byte: usize) {
+    if row_byte > self.max_row_byte {
+      self.max_row_byte = row_byte;
+    }
+    let fit = SCAN_PAGE_BYTE / self.max_row_byte.max(1);
+    let cap = fit.clamp(1, SCAN_FETCH_MAX as usize);
+    self.fetch_cap = u32::try_from(cap).unwrap_or(SCAN_FETCH_MAX);
+  }
+
+  /// Returns the next bounded page of decoded projection-order rows.
+  pub(crate) async fn next_page<B: KvClient>(
+    &mut self,
+    txn: &mut SqlTxn<B>,
+    store: &TableStore,
+    projection: &[ColId],
+  ) -> PgResult<Option<Vec<(Handle, Vec<OwnedDatum>)>>> {
+    if self.done {
+      return Ok(None);
+    }
+    let mut page = Vec::new();
+    let mut page_byte = 0_usize;
+    let mut last_raw_key: Option<Vec<u8>> = None;
+    loop {
+      let limit = self.fetch_cap.max(1);
+      let raw_li = store
+        .scan_raw_dir(txn, (self.next.as_deref(), None), limit, false)
+        .await
+        .map_err(store_error_diag)?;
+      let fetched = raw_li.len();
+      if fetched == 0 {
+        self.done = true;
+        self.next = None;
+        break;
+      }
+      let mut stopped = false;
+      for (raw_key, raw) in raw_li {
+        let row_byte = raw_key.len().saturating_add(raw.len());
+        if !page.is_empty() && page_byte.saturating_add(row_byte) > SCAN_PAGE_BYTE {
+          self.observe_row(row_byte);
+          self.next = last_raw_key
+            .as_deref()
+            .and_then(|key| next_handle_start(store, key));
+          if self.next.is_none() {
+            self.done = true;
+          }
+          stopped = true;
+          break;
+        }
+        let handle = store.decode_row_handle(&raw_key).map_err(store_error_diag)?;
+        let val_li = store
+          .decode_projected(&raw, projection)
+          .map_err(store_error_diag)?;
+        self.observe_row(row_byte);
+        page_byte = page_byte.saturating_add(row_byte);
+        page.push((handle, val_li));
+        last_raw_key = Some(raw_key);
+      }
+      if stopped {
+        break;
+      }
+      if fetched < limit as usize {
+        self.done = true;
+        self.next = None;
+        break;
+      }
+      self.next = last_raw_key
+        .as_deref()
+        .and_then(|key| next_handle_start(store, key));
+      if self.next.is_none() {
+        self.done = true;
+        break;
+      }
+      if page_byte >= SCAN_PAGE_BYTE {
+        break;
+      }
+    }
+    Ok((!page.is_empty()).then_some(page))
+  }
+}
+
 /// Reads every row of `store` through fixed-size pages.
 pub(crate) async fn scan_table_all<B: KvClient>(
   txn: &mut SqlTxn<B>,
