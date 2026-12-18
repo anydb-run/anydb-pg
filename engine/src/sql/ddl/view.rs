@@ -521,9 +521,11 @@ pub(super) async fn exec_refresh_matview<B: KvClient>(
     engine,
     auth,
     &backing_meta,
-    staging_phys_table_id,
+    StagingTarget {
+      phys_table_id: staging_phys_table_id,
+      fence: full_fence.as_ref(),
+    },
     row_li,
-    full_fence.as_ref(),
     budget,
   )
   .await
@@ -612,18 +614,27 @@ struct StagingGin {
   expression: bool,
 }
 
+/// Target physical table and optional refresh fence of a staged populate.
+struct StagingTarget<'a> {
+  phys_table_id: i64,
+  fence: Option<&'a catalog_store::ViewRefreshFence>,
+}
+
 async fn populate_staging_rows<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   backing_meta: &TableMeta,
-  staging_phys_table_id: i64,
+  target: StagingTarget<'_>,
   row_li: Vec<DataRow>,
-  fence: Option<&catalog_store::ViewRefreshFence>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   if row_li.is_empty() {
     return Ok(());
   }
+  let StagingTarget {
+    phys_table_id: staging_phys_table_id,
+    fence,
+  } = target;
   let mut staging_meta = backing_meta.clone();
   staging_meta.phys_table_id = staging_phys_table_id;
   staging_meta.scope_id = None;
