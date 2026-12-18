@@ -131,7 +131,7 @@ async fn execute_query_plan_rc_outer<B: KvClient>(
       let out = pinned(|| run_dml_cte(ctx, &plan_rc, cte_plan, &param_li, &cte_state)).await?;
       cte_state.insert(cte_plan, Rc::new(RefCell::new(Some(out.row_li))));
     }
-    let (plan_rc, _) = pinned(|| stats::optimize_query_plan(ctx, plan_rc)).await;
+    let (plan_rc, _) = pinned(|| stats::optimize_query_plan(ctx, plan_rc)).await?;
     let (sys_host, spi_cache) = {
       let plan_ref = PlanIr::as_ref(&plan_rc);
       pinned(|| prepare_exec_host(ctx, &plan_ref)).await?

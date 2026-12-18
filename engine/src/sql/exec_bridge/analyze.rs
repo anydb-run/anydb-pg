@@ -29,7 +29,14 @@ pub(crate) async fn execute_analyze<B: KvClient>(
   budget: TimeoutBudget,
   abort: &hio_sync::AbortToken,
 ) -> PgResult<()> {
-  let backend = engine.kv_backend();
+  // Reuse the core's shared coprocessor client across every target. A core
+  // without a real transport still builds one shared instance for this call
+  // instead of allocating a client per table.
+  let copr = engine
+    .store
+    .copr_client
+    .clone()
+    .unwrap_or_else(|| Rc::new(CoprClient::new(engine.kv_backend())));
   for target in target_li {
     let handle = handle_col(&target.meta);
     let store = TableStore::new(target.meta.clone(), handle).map_err(store_diag)?;
@@ -53,7 +60,7 @@ pub(crate) async fn execute_analyze<B: KvClient>(
     let mut exec = PhysExec::Analyze(Box::new(AnalyzeExec::new(
       store,
       Rc::clone(&txn),
-      CoprClient::new(backend.clone()),
+      Rc::clone(&copr),
       plan,
     )));
     let mut exec_ctx = ExecContext::<PgDialect, PgQueryProvider<B>, B>::new_in(budget)

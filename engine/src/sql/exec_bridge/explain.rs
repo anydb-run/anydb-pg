@@ -41,7 +41,7 @@ pub(crate) async fn execute_explain<B: KvClient>(
       inner_plan.stmt_kind = StmtKind::Select;
     }
     let _ = prune_columns(&mut inner_plan);
-    let stats_cat = stats::load_stats_catalog(ctx, &inner_plan).await;
+    let stats_cat = stats::load_stats_catalog(ctx, &inner_plan).await?;
     let reorder_report = if inner_plan.stmt_kind == StmtKind::Select {
       let report = OptimizerPipeline::reorder_join(&mut inner_plan, &stats_cat);
       if report.changed {

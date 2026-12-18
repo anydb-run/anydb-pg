@@ -6,8 +6,7 @@ use anydb_base::{DatabaseId, LeaseOwnerId, OrgId, SchemaId, TimeoutBudget, tso_p
 use anydb_catalog::{
   Catalog, MetaKind, MetaObject, ObjHeader, SchemaDiffKind, SchemaPublishReq, SchemaVerState,
   TableExtList, TableMeta, commit_mutation_li_at, db_key, gc_task_key, is_cas_conflict,
-  meta_object_key, obj_key, oid_key, oid_value, schema_epoch_key, schema_publish_li,
-  schema_ver_key,
+  meta_object_key, obj_key, oid_key, oid_value, schema_publish_li, schema_ver_key,
 };
 use anydb_ddl::GcTask;
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
@@ -372,7 +371,6 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
         table_key.clone(),
         view_key.clone(),
         ver_key.clone(),
-        schema_epoch_key(),
       ],
       ts: start_ts,
       mode: ReadMode::Leader,
@@ -386,7 +384,6 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
   let table_raw = raw_iter.next().flatten();
   let view_raw = raw_iter.next().flatten();
   let ver_raw = raw_iter.next().flatten();
-  let epoch_raw = raw_iter.next().flatten();
 
   // A dropped database removes its row before sweeping dependent objects; a
   // swap that observes it missing must not resurrect catalog rows.
@@ -438,10 +435,10 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
       ),
     ));
   }
-  // The publish entry plans the per-database version, the cluster epoch and
-  // the diff in one CAS-arbitrated batch, so the swap can never reuse an epoch
-  // another writer already took.
-  let state = SchemaVerState::decode(ver_raw.as_deref(), epoch_raw.as_deref())?;
+  // The publish entry plans the per-database version and the diff in one
+  // CAS-arbitrated batch, so the swap can never reuse a version another writer
+  // already took.
+  let state = SchemaVerState::decode(ver_raw.as_deref())?;
   let publish = schema_publish_li(SchemaPublishReq {
     org_id: next_meta.org_id,
     db_id: next_meta.db_id,

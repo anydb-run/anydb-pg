@@ -1,6 +1,9 @@
 //! `anydb_ddl::MatViewHost` implementation backed by `EngineCtx` and TiKV.
 
-use std::{cell::Cell, time::Instant};
+use std::{
+  cell::Cell,
+  time::{Duration, Instant},
+};
 
 use anydb_base::{
   DatabaseId, IndexId, LeaseOwnerId, OrgId, SchemaId, TimeoutBudget, UserId, strinc,
@@ -126,8 +129,7 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
     let Some(fence) = self.fence else {
       return Ok(());
     };
-    if self.last_renew.get().elapsed() < std::time::Duration::from_millis(MATVIEW_REFRESH_RENEW_MS)
-    {
+    if self.last_renew.get().elapsed() < Duration::from_millis(MATVIEW_REFRESH_RENEW_MS) {
       return Ok(());
     }
     let Some(_updated) = fence

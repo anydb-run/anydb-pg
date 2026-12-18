@@ -1,7 +1,5 @@
 //! View and materialized view DDL.
 
-use std::time::{Duration, Instant};
-
 use anydb_base::{LeaseOwnerId, UserId};
 use anydb_ddl::{
   MATVIEW_COMMIT_BATCH, MatView, UniqueIndex, refresh_concurrently, refresh_full,

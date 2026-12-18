@@ -1,6 +1,10 @@
 //! Single-column primary-key bound derivation.
 
-use super::{prelude::*, range::CompositeBound, *};
+use super::{
+  prelude::*,
+  range::{CompositeBound, prefix_next},
+  *,
+};
 
 pub(super) fn extract_single_pk_bound(
   meta: &TableMeta,
@@ -96,24 +100,46 @@ pub(super) fn extract_single_pk_bound(
       }
       continue;
     }
-    if is_text_pk
-      && let OwnedDatum::Text(text) = val
-      && text.len() >= 4
-      && !text.as_bytes().contains(&0)
-      && matches!(op, BinaryOp::Ge | BinaryOp::Gt)
-    {
+    if is_text_pk {
+      // Text primary keys are memcomparable CommonHandle keys, so inclusive
+      // bounds use the encoded handle directly and strict bounds advance to
+      // the next key in key order. A value that cannot be encoded or advanced
+      // leaves the scan open and keeps the residual Filter authoritative.
       let Ok(handle) = anydb_exec::pk_handle_of_value(val, pk_meta.pg_type) else {
         every_bound_exact = false;
         continue;
       };
-      has_range = true;
       let bound = handle.encode_handle();
-      if start.as_ref().is_none_or(|prev| bound > *prev) {
-        start = Some(bound);
+      let (is_start, bound) = match op {
+        BinaryOp::Ge => (true, bound),
+        BinaryOp::Gt => match prefix_next(&bound) {
+          Some(next) => (true, next),
+          None => {
+            every_bound_exact = false;
+            continue;
+          }
+        },
+        BinaryOp::Lt => (false, bound),
+        BinaryOp::Le => match prefix_next(&bound) {
+          Some(next) => (false, next),
+          None => {
+            every_bound_exact = false;
+            continue;
+          }
+        },
+        _ => {
+          every_bound_exact = false;
+          continue;
+        }
+      };
+      if is_start {
+        if start.as_ref().is_none_or(|prev| bound > *prev) {
+          start = Some(bound);
+        }
+      } else if stop.as_ref().is_none_or(|prev| bound < *prev) {
+        stop = Some(bound);
       }
-      if *op == BinaryOp::Gt {
-        every_bound_exact = false;
-      }
+      has_range = true;
       continue;
     }
     every_bound_exact = false;

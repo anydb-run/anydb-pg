@@ -1,25 +1,114 @@
 //! `SYS_STATS` loading and join-order optimization bridge.
 
-use std::rc::Rc;
+use core::fmt;
+use std::{any::Any, rc::{Rc, Weak}, time::Instant};
 
 use anydb_exec::{TABLE_STAT_COL, stats_key};
-use anydb_kv::KvClient;
-use anydb_plan::{StatsCatalog, StatsCatalogSpi, opt::ReorderReport};
+use anydb_kv::{GetReq, KvClient, KvError, ReadMode};
+use anydb_plan::{
+  StatsCatalog, StatsCatalogSpi,
+  opt::{ColumnStat, ReorderReport, TableStat},
+};
 
 use super::{prelude::*, *};
 
-/// Pending per-column `SYS_STATS` fetch entry `(table_idx, col_id, key)`.
-type MissingColKey = (usize, ColId, Vec<u8>);
+/// One cached table-level stats generation.
+struct CachedTable {
+  /// Catalog table version the decoded payload was built against.
+  table_version: u64,
+  /// Raw table-level payload, the table's statistics generation.
+  raw: Option<Vec<u8>>,
+  /// Decoded single-table catalog; `None` records a missing `SYS_STATS` row.
+  stats: Option<Rc<StatsCatalog>>,
+}
 
-/// Loads persisted `ANALYZE` statistics from `SYS_STATS` into [`StatsCatalog`]
-/// for every table referenced by `plan`.
+/// Per-core read-only cache of decoded `SYS_STATS` catalogs.
+struct StatsCache {
+  /// Identity of the engine core owning this cache.
+  owner: Weak<dyn Any>,
+  /// Cached tables keyed by the table-level `SYS_STATS` key.
+  table_map: HashMap<Vec<u8>, CachedTable>,
+}
+
+thread_local! {
+  /// Core-local statistics catalogs, one entry per live engine core on this thread.
+  static STATS_CACHE_LI: RefCell<Vec<StatsCache>> = const { RefCell::new(Vec::new()) };
+}
+
+/// Runs `f` over the cache of `engine_rc`, creating it on first use and
+/// dropping entries whose engine core has ended.
+fn with_engine_cache<B: KvClient, R>(
+  engine_rc: &Rc<EngineCtx<B>>,
+  f: impl FnOnce(&mut HashMap<Vec<u8>, CachedTable>) -> R,
+) -> R {
+  let any: Rc<dyn Any> = engine_rc.clone();
+  let owner = Rc::downgrade(&any);
+  STATS_CACHE_LI.with(|cell| {
+    let mut cache_li = cell.borrow_mut();
+    cache_li.retain(|cache| cache.owner.upgrade().is_some());
+    if let Some(pos) = cache_li
+      .iter()
+      .position(|cache| Weak::ptr_eq(&cache.owner, &owner))
+    {
+      return f(&mut cache_li[pos].table_map);
+    }
+    cache_li.push(StatsCache {
+      owner,
+      table_map: HashMap::new(),
+    });
+    let last = cache_li.len().saturating_sub(1);
+    f(&mut cache_li[last].table_map)
+  })
+}
+
+/// Decoded statistics view over the table catalogs of one query.
+#[derive(Default)]
+pub(super) struct LoadedStats {
+  table_catalog_map: HashMap<TableId, Rc<StatsCatalog>>,
+}
+
+impl StatsCatalogSpi for LoadedStats {
+  #[inline]
+  fn table_stat(&self, table_id: TableId) -> Option<&TableStat> {
+    self.table_catalog_map.get(&table_id)?.table_stat(table_id)
+  }
+
+  #[inline]
+  fn col_stat(&self, table_id: TableId, col_id: ColId) -> Option<&ColumnStat> {
+    self
+      .table_catalog_map
+      .get(&table_id)?
+      .col_stat(table_id, col_id)
+  }
+}
+
+/// Maps one `SYS_STATS` decode failure to a SQL diagnostic.
+fn stats_payload_err(meta: &TableMeta, message: impl fmt::Display) -> Box<PgDiag> {
+  pg_error(
+    SQLSTATE_INTERNAL_ERROR,
+    format!(
+      "corrupt SYS_STATS payload for table \"{}\": {message}",
+      meta.name.as_str()
+    ),
+  )
+}
+
+/// Maps one storage read failure to its PostgreSQL recovery class.
+fn kv_diag(err: KvError) -> Box<PgDiag> {
+  pg_error(err.sqlstate(), err.to_string())
+}
+
+/// Loads persisted `ANALYZE` statistics from `SYS_STATS` into a query-local
+/// view, reusing decoded per-table catalogs from the core-local cache.
 ///
-/// Missing or malformed rows are skipped so queries always fall back to default
-/// optimizer estimates without failing.
+/// A missing `SYS_STATS` row is normal and leaves default optimizer estimates;
+/// a storage failure or malformed payload fails planning instead of silently
+/// falling back. The latest table-level payload plus catalog table version is
+/// the per-table statistics generation used to validate each cache entry.
 pub(super) async fn load_stats_catalog<B: KvClient>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanIr,
-) -> StatsCatalog {
+) -> PgResult<LoadedStats> {
   let mut table_id_li: Vec<TableId> = Vec::new();
   for node in &plan.node_li {
     let tid = match node {
@@ -34,7 +123,7 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
     }
   }
   if table_id_li.is_empty() {
-    return StatsCatalog::new();
+    return Ok(LoadedStats::default());
   }
 
   let meta_li: Vec<TableMeta> = {
@@ -49,46 +138,88 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
       .collect()
   };
   if meta_li.is_empty() {
-    return StatsCatalog::new();
+    return Ok(LoadedStats::default());
   }
 
   let table_key_li: Vec<Vec<u8>> = meta_li
     .iter()
     .map(|meta| stats_key(meta.org_id, meta.db_id, meta.phys_table_id, TABLE_STAT_COL))
     .collect();
-  let val_li = {
-    let mut txn = ctx.txn.lock().await;
-    match txn.batch_get(&table_key_li).await {
-      Ok(li) => li,
-      Err(_) => return StatsCatalog::new(),
+  // Load from an independent snapshot instead of the user transaction so a
+  // cached catalog never inherits an older isolation snapshot or its overlay.
+  let backend = ctx.engine.kv_backend();
+  let ts = backend.tso().await.map_err(kv_diag)?;
+  let raw_li = backend
+    .get(GetReq {
+      key_li: table_key_li.clone(),
+      ts,
+      mode: ReadMode::Leader,
+      budget: ctx.budget,
+      now: Instant::now(),
+      request_source: Some("internal_stats".into()),
+    })
+    .await
+    .map_err(kv_diag)?;
+  let mut raw_opt_li: Vec<Option<Vec<u8>>> = raw_li;
+
+  let hit_li: Vec<Option<Option<Rc<StatsCatalog>>>> =
+    with_engine_cache(&ctx.engine_rc, |table_map| {
+      meta_li
+        .iter()
+        .zip(table_key_li.iter())
+        .enumerate()
+        .map(|(idx, (meta, key))| {
+          let entry = table_map.get(key)?;
+          if entry.table_version == meta.table_version
+            && entry.raw.as_ref() == raw_opt_li[idx].as_ref()
+          {
+            Some(entry.stats.clone())
+          } else {
+            None
+          }
+        })
+        .collect()
+    });
+
+  let mut loaded = LoadedStats::default();
+  let mut miss_catalog_li: Vec<Option<StatsCatalog>> =
+    (0..meta_li.len()).map(|_| None).collect();
+  let mut missing_col_req: Vec<(usize, Vec<u8>)> = Vec::new();
+  let mut update_li: Vec<(Vec<u8>, u64, Option<Vec<u8>>, Option<Rc<StatsCatalog>>)> =
+    Vec::new();
+
+  for (idx, (meta, key)) in meta_li.iter().zip(table_key_li.iter()).enumerate() {
+    if let Some(stats_opt) = &hit_li[idx] {
+      if let Some(stats) = stats_opt {
+        loaded
+          .table_catalog_map
+          .insert(meta.table_id, Rc::clone(stats));
+      }
+      continue;
     }
-  };
-
-  let mut catalog = StatsCatalog::new();
-  let mut missing_col_req: Vec<MissingColKey> = Vec::new();
-  let mut table_raw_li: Vec<Option<Vec<u8>>> = vec![None; meta_li.len()];
-
-  for (idx, (meta, val_opt)) in meta_li.iter().zip(val_li).enumerate() {
-    let Some(raw) = val_opt else {
+    let Some(raw) = raw_opt_li[idx].as_ref() else {
+      update_li.push((key.clone(), meta.table_version, None, None));
       continue;
     };
-    if matches!(
-      catalog.decode_sys_stats(meta.table_id, Some(meta), &[raw.as_slice()]),
-      Ok(true)
-    ) {
-      for col in meta.column_li.iter().filter(|c| !c.dropped) {
-        if catalog.col_stat(meta.table_id, col.col_id).is_none() {
-          let key = stats_key(
-            meta.org_id,
-            meta.db_id,
-            meta.phys_table_id,
-            i64::from(col.col_id.get()),
-          );
-          missing_col_req.push((idx, col.col_id, key));
-        }
-      }
-      table_raw_li[idx] = Some(raw);
+    let mut catalog = StatsCatalog::new();
+    let decoded = catalog
+      .decode_sys_stats(meta.table_id, Some(meta), &[raw.as_slice()])
+      .map_err(|err| stats_payload_err(meta, err))?;
+    if !decoded {
+      return Err(stats_payload_err(meta, "payload has no table statistics"));
     }
+    for col in meta.column_li.iter().filter(|c| !c.dropped) {
+      if catalog.col_stat(meta.table_id, col.col_id).is_none() {
+        let col_key = stats_key(
+          meta.org_id,
+          meta.db_id,
+          meta.phys_table_id,
+          i64::from(col.col_id.get()),
+        );
+        missing_col_req.push((idx, col_key));
+      }
+    }
+    miss_catalog_li[idx] = Some(catalog);
   }
 
   // When partial `ANALYZE t(c)` updated `TABLE_STAT_COL` with a subset of
@@ -96,36 +227,82 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
   if !missing_col_req.is_empty() {
     let col_key_li: Vec<Vec<u8>> = missing_col_req
       .iter()
-      .map(|(_, _, key)| key.clone())
+      .map(|(_, key)| key.clone())
       .collect();
-    if let Ok(col_val_li) = {
-      let mut txn = ctx.txn.lock().await;
-      txn.batch_get(&col_key_li).await
-    } {
-      let mut extra_by_table: Vec<Vec<Vec<u8>>> = vec![Vec::new(); meta_li.len()];
-      for ((idx, ..), val_opt) in missing_col_req.into_iter().zip(col_val_li) {
-        if let Some(raw) = val_opt {
-          extra_by_table[idx].push(raw);
-        }
+    let col_val_li = backend
+      .get(GetReq {
+        key_li: col_key_li,
+        ts,
+        mode: ReadMode::Leader,
+        budget: ctx.budget,
+        now: Instant::now(),
+        request_source: Some("internal_stats".into()),
+      })
+      .await
+      .map_err(kv_diag)?;
+    let mut extra_by_table: Vec<Vec<Vec<u8>>> =
+      (0..meta_li.len()).map(|_| Vec::new()).collect();
+    for ((idx, _), val_opt) in missing_col_req.into_iter().zip(col_val_li) {
+      if let Some(raw) = val_opt {
+        extra_by_table[idx].push(raw);
       }
-      for (idx, extra_li) in extra_by_table.into_iter().enumerate() {
-        if extra_li.is_empty() {
-          continue;
-        }
-        if let Some(table_raw) = &table_raw_li[idx] {
-          let meta = &meta_li[idx];
-          let mut slice_li: Vec<&[u8]> = Vec::with_capacity(1 + extra_li.len());
-          slice_li.push(table_raw.as_slice());
-          for raw in &extra_li {
-            slice_li.push(raw.as_slice());
-          }
-          let _ = catalog.decode_sys_stats(meta.table_id, Some(meta), &slice_li);
-        }
+    }
+    for (idx, extra_li) in extra_by_table.into_iter().enumerate() {
+      if extra_li.is_empty() {
+        continue;
+      }
+      let Some(raw) = raw_opt_li[idx].as_ref() else {
+        continue;
+      };
+      let Some(catalog) = miss_catalog_li[idx].as_mut() else {
+        continue;
+      };
+      let meta = &meta_li[idx];
+      let mut slice_li: Vec<&[u8]> = Vec::with_capacity(1 + extra_li.len());
+      slice_li.push(raw.as_slice());
+      for col_raw in &extra_li {
+        slice_li.push(col_raw.as_slice());
+      }
+      let decoded = catalog
+        .decode_sys_stats(meta.table_id, Some(meta), &slice_li)
+        .map_err(|err| stats_payload_err(meta, err))?;
+      if !decoded {
+        return Err(stats_payload_err(meta, "payload has no table statistics"));
       }
     }
   }
 
-  catalog
+  for (idx, catalog_opt) in miss_catalog_li.into_iter().enumerate() {
+    let Some(catalog) = catalog_opt else {
+      continue;
+    };
+    let meta = &meta_li[idx];
+    let stats = Rc::new(catalog);
+    update_li.push((
+      table_key_li[idx].clone(),
+      meta.table_version,
+      raw_opt_li[idx].take(),
+      Some(Rc::clone(&stats)),
+    ));
+    loaded.table_catalog_map.insert(meta.table_id, stats);
+  }
+
+  if !update_li.is_empty() {
+    with_engine_cache(&ctx.engine_rc, |table_map| {
+      for (key, table_version, raw, stats) in update_li {
+        table_map.insert(
+          key,
+          CachedTable {
+            table_version,
+            raw,
+            stats,
+          },
+        );
+      }
+    });
+  }
+
+  Ok(loaded)
 }
 
 /// Optimizes join order for `plan_rc` using persisted `SYS_STATS` when present.
@@ -134,22 +311,22 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
 pub(super) async fn optimize_query_plan<B: KvClient>(
   ctx: &BridgeCtx<'_, B>,
   plan_rc: Rc<PlanIr>,
-) -> (Rc<PlanIr>, ReorderReport) {
+) -> PgResult<(Rc<PlanIr>, ReorderReport)> {
   let has_join = plan_rc
     .node_li
     .iter()
     .any(|node| matches!(node, PlanNode::Join(_)));
   if !has_join {
-    return (plan_rc, ReorderReport::default());
+    return Ok((plan_rc, ReorderReport::default()));
   }
-  let stats = load_stats_catalog(ctx, &plan_rc).await;
+  let stats = load_stats_catalog(ctx, &plan_rc).await?;
   let mut opt_plan = (*plan_rc).clone();
   let report = OptimizerPipeline::reorder_join(&mut opt_plan, &stats);
   if report.changed {
     narrow_after_reorder(ctx, &mut opt_plan);
-    (Rc::new(opt_plan), report)
+    Ok((Rc::new(opt_plan), report))
   } else {
-    (plan_rc, report)
+    Ok((plan_rc, report))
   }
 }
 

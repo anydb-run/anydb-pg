@@ -443,3 +443,114 @@ fn sequence_start_and_cycle_survive_cold_reload() -> TestResult {
     Ok(())
   })
 }
+
+#[test]
+fn r9p9b_setval_keeps_start_and_restart_uses_start() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      "CREATE SEQUENCE s START WITH 10 MAXVALUE 12 CYCLE;",
+    )
+    .await?;
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT setval('s', 12)")
+        .await?
+        .as_deref(),
+      Some("12")
+    );
+    let schema_id = SchemaId::new(1);
+    {
+      let dir = f.engine.probe().dir.borrow();
+      let entry = dir.sequence_in(f.org_id, f.db_id, schema_id, "s").ok_or("s missing")?;
+      assert_eq!(entry.meta.start, 10, "setval must not overwrite start");
+      assert!(entry.meta.cycle, "setval must preserve cycle");
+    }
+    exec_all(&mut f.admin, "ALTER SEQUENCE s RESTART").await?;
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT nextval('s')")
+        .await?
+        .as_deref(),
+      Some("10"),
+      "RESTART without a value must rewind to start instead of min_value"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn r9p9b_alter_sequence_applies_cycle_start_cache_and_default_min() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      "CREATE SEQUENCE opt_seq START WITH 5 MAXVALUE 20 NO CYCLE;\
+       ALTER SEQUENCE opt_seq CYCLE;\
+       ALTER SEQUENCE opt_seq START WITH 10;\
+       ALTER SEQUENCE opt_seq CACHE 4;\
+       CREATE SEQUENCE min_seq MINVALUE 5 START WITH 5 MAXVALUE 20;\
+       ALTER SEQUENCE min_seq NO MINVALUE;\
+       ALTER SEQUENCE min_seq NO MAXVALUE;",
+    )
+    .await?;
+    let schema_id = SchemaId::new(1);
+    {
+      let dir = f.engine.probe().dir.borrow();
+      let opt = dir
+        .sequence_in(f.org_id, f.db_id, schema_id, "opt_seq")
+        .ok_or("opt_seq missing")?;
+      assert!(opt.meta.cycle, "CYCLE must update the sequence flag");
+      assert_eq!(opt.meta.start, 10, "START WITH must update start");
+      let min = dir
+        .sequence_in(f.org_id, f.db_id, schema_id, "min_seq")
+        .ok_or("min_seq missing")?;
+      assert_eq!(
+        min.meta.min_value, 1,
+        "NO MINVALUE on an ascending sequence must default to 1"
+      );
+      assert_eq!(min.meta.max_value, i64::MAX, "NO MAXVALUE must restore the default");
+    }
+    exec_all(&mut f.admin, "ALTER SEQUENCE opt_seq RESTART").await?;
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT nextval('opt_seq')")
+        .await?
+        .as_deref(),
+      Some("10"),
+      "updated START WITH must feed a following RESTART"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn r9p9b_alter_sequence_rejects_invalid_bounds_and_options() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      "CREATE SEQUENCE bad_seq START WITH 10 MAXVALUE 20;",
+    )
+    .await?;
+    for (sql, label) in [
+      ("ALTER SEQUENCE bad_seq MINVALUE 20 MAXVALUE 20", "equal bounds"),
+      ("ALTER SEQUENCE bad_seq MINVALUE 30", "min above max"),
+      ("ALTER SEQUENCE bad_seq START WITH 21", "start above max"),
+      ("ALTER SEQUENCE bad_seq START WITH 0", "start below min"),
+      ("ALTER SEQUENCE bad_seq RESTART WITH 21", "restart above max"),
+      ("ALTER SEQUENCE bad_seq RESTART WITH 0", "restart below min"),
+      ("ALTER SEQUENCE bad_seq CACHE 0", "zero cache"),
+      ("ALTER SEQUENCE bad_seq INCREMENT BY 0", "zero increment"),
+      ("ALTER SEQUENCE bad_seq INCREMENT BY -1", "negative increment"),
+    ] {
+      assert_eq!(
+        exec_err(&mut f.admin, sql).await?,
+        "22023",
+        "{label} must be rejected as an invalid parameter"
+      );
+    }
+    Ok(())
+  })
+}

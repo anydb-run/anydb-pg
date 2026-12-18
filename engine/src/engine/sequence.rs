@@ -226,7 +226,6 @@ impl<B: KvClient> SequenceRuntime<B> {
         req.value, req.name, entry.meta.min_value, entry.meta.max_value
       ))));
     }
-    entry.meta.start = req.value;
     entry.current_val = req.value;
     entry.called = req.is_called;
     catalog_store::persist_sequence_row(&self.catalog, req.org_id, req.db_id, &entry, budget)

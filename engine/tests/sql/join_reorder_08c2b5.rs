@@ -503,7 +503,7 @@ fn lateral_subquery_and_table_func_remap_outer_refs_without_crossing_boundary() 
 }
 
 #[test]
-fn missing_and_corrupt_sys_stats_fall_back_to_default_estimates() -> TestResult {
+fn missing_sys_stats_fall_back_and_corrupt_rows_error() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let mut db = TestDb::new().await?;
@@ -528,24 +528,26 @@ fn missing_and_corrupt_sys_stats_fall_back_to_default_estimates() -> TestResult 
       vec![vec![s("x"), s("ok")]]
     );
 
-    // Corrupt SYS_STATS row on m1 must not break planning or execution.
+    // A corrupt SYS_STATS row must fail planning instead of using defaults.
     let meta = db.table_meta("m1")?;
     let key = stats_key(db.org_id, db.db_id, meta.phys_table_id, TABLE_STAT_COL);
     let mut txn = db.engine.begin_aux_txn(TimeoutBudget::empty()).await?;
     txn.put(&key, b"BAD_PAYLOAD")?;
     txn.commit().await?;
 
-    let exp_corrupt = db
+    let corrupt = db
       .explain("SELECT m1.v, m2.w FROM m1, m2 WHERE m1.id = m2.m1_id")
-      .await?;
+      .await;
     assert!(
-      exp_corrupt.contains("Hash Join"),
-      "expected Hash Join: {exp_corrupt}"
+      corrupt.is_err(),
+      "corrupt SYS_STATS row must fail EXPLAIN: {corrupt:?}"
     );
-    assert_eq!(
-      db.rows("SELECT m1.v, m2.w FROM m1, m2 WHERE m1.id = m2.m1_id")
-        .await?,
-      vec![vec![s("x"), s("ok")]]
+    let corrupt = db
+      .rows("SELECT m1.v, m2.w FROM m1, m2 WHERE m1.id = m2.m1_id")
+      .await;
+    assert!(
+      corrupt.is_err(),
+      "corrupt SYS_STATS row must fail query: {corrupt:?}"
     );
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
