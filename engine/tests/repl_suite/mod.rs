@@ -89,4 +89,5 @@ mod pgadmin;
 mod publisher;
 
 mod r9p7b_hnsw_sync;
+mod r9p7_sub_state;
 mod repl_trigger;

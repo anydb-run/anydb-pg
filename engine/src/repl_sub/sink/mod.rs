@@ -7,6 +7,7 @@ use hio::sync::Mutex;
 use row::image_of_pairs;
 
 use super::*;
+use crate::engine::{SubTablePhase, SubscriptionSyncState};
 use crate::sql::dml_host::{
   HnswBuffer, HnswRowStage, HnswUsageCtx, ReplTriggerRunner, clear_hnsw_intent_li, flush_hnsw,
 };
@@ -28,6 +29,16 @@ struct TriggerCfg<B: KvClient> {
 pub struct InboundSinkStorage<B: KvClient = TiKvClient> {
   /// Storage backend of the target database.
   pub backend: B,
+}
+
+/// Durable subscription cursor and table phases bound to one inbound sink.
+struct SubSyncCtx {
+  /// Raw key of the persisted subscription sync row.
+  key: Vec<u8>,
+  /// Pending state advanced by the open transaction.
+  state: SubscriptionSyncState,
+  /// State already committed to storage.
+  committed: SubscriptionSyncState,
 }
 
 /// Applies replicated changes from a remote publisher straight into local
@@ -52,6 +63,8 @@ pub struct EmbedInboundSink<B: KvClient = TiKvClient> {
   trigger_cfg: Option<TriggerCfg<B>>,
   /// Trigger host of the active inbound transaction.
   trigger: Option<ReplTriggerRunner<B>>,
+  /// Durable subscription sync state updated atomically with inbound commits.
+  sub_sync: Option<SubSyncCtx>,
 }
 
 impl<B: KvClient> Drop for EmbedInboundSink<B> {
@@ -88,6 +101,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       repl_role: ReplRole::Origin,
       trigger_cfg: None,
       trigger: None,
+      sub_sync: None,
     }
   }
 
@@ -114,6 +128,115 @@ impl<B: KvClient> EmbedInboundSink<B> {
   /// Replaces the dynamic extension OID lookup table (seeded from `pg_type`).
   pub fn set_oid_map(&mut self, oid_map: DynamicOidMap) {
     self.oid_map = oid_map;
+  }
+
+  /// Binds durable subscription synchronization state to this sink.
+  ///
+  /// Every subsequent inbound commit persists `state` in the same TiKV
+  /// transaction as the replicated rows, so a committed apply can never lose
+  /// its subscription cursor or table phase.
+  #[must_use]
+  pub fn with_subscription_sync(mut self, key: Vec<u8>, state: SubscriptionSyncState) -> Self {
+    self.sub_sync = Some(SubSyncCtx {
+      key,
+      committed: state.clone(),
+      state,
+    });
+    self
+  }
+
+  /// Current subscription sync state bound to this sink.
+  #[must_use]
+  pub fn subscription_sync(&self) -> Option<&SubscriptionSyncState> {
+    self.sub_sync.as_ref().map(|ctx| &ctx.state)
+  }
+
+  /// Whether one table already completed its initial snapshot copy.
+  #[must_use]
+  pub fn is_table_copy_ready(&self, schema: &str, table: &str) -> bool {
+    self
+      .sub_sync
+      .as_ref()
+      .is_some_and(|ctx| ctx.state.is_table_ready(schema, table))
+  }
+
+  /// Marks one table as `DATA_COPY` before its snapshot copy starts.
+  pub fn begin_table_copy(&mut self, schema: &str, table: &str) {
+    if let Some(ctx) = self.sub_sync.as_mut() {
+      ctx
+        .state
+        .set_table_phase(schema, table, SubTablePhase::DataCopy);
+    }
+  }
+
+  /// Persists one table as `READY` after its snapshot copy completes.
+  ///
+  /// # Errors
+  ///
+  /// Returns the storage failure when the state row cannot be committed; the
+  /// in-memory state then reverts to the last committed snapshot.
+  pub async fn finish_table_copy(&mut self, schema: &str, table: &str) -> ReplResult<()> {
+    if let Some(ctx) = self.sub_sync.as_mut() {
+      ctx
+        .state
+        .set_table_phase(schema, table, SubTablePhase::Ready);
+    }
+    self.persist_subscription_sync().await
+  }
+
+  /// Advances the applied publisher LSN, never moving it backwards.
+  pub fn set_applied_lsn(&mut self, lsn: u64) {
+    if let Some(ctx) = self.sub_sync.as_mut() {
+      ctx.state.applied_lsn = ctx.state.applied_lsn.max(lsn);
+    }
+  }
+
+  /// Clears table phases and the cursor before a new slot snapshot starts.
+  pub fn reset_subscription_sync(&mut self) {
+    if let Some(ctx) = self.sub_sync.as_mut() {
+      ctx.state.applied_lsn = 0;
+      ctx.state.reset_phases();
+    }
+  }
+
+  /// Persists the current subscription sync state in its own transaction.
+  ///
+  /// # Errors
+  ///
+  /// Returns the storage failure when the state row cannot be committed.
+  pub async fn persist_subscription_sync(&mut self) -> ReplResult<()> {
+    let Some((key, encoded)) = self
+      .sub_sync
+      .as_ref()
+      .map(|ctx| (ctx.key.clone(), ctx.state.encode()))
+    else {
+      return Ok(());
+    };
+    let mut txn = self.begin_txn(self.txn_source).await?;
+    if let Err(err) = txn.put(&key, &encoded) {
+      let _ = txn.rollback().await;
+      self.restore_sync_state();
+      return Err(ReplError::Backend(err.to_string()));
+    }
+    match txn.commit().await {
+      Ok(_) => {
+        if let Some(ctx) = self.sub_sync.as_mut() {
+          ctx.committed = ctx.state.clone();
+        }
+        Ok(())
+      }
+      Err(err) => {
+        self.restore_sync_state();
+        Err(ReplError::Backend(err.to_string()))
+      }
+    }
+  }
+
+  /// Drops uncommitted sync advances back to the last committed snapshot.
+  fn restore_sync_state(&mut self) {
+    if let Some(ctx) = self.sub_sync.as_mut() {
+      ctx.state = ctx.committed.clone();
+    }
   }
 
   pub(crate) fn has_local_table(&self, name: &str) -> bool {
@@ -325,12 +448,14 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
     self.hnsw_pending.borrow_mut().clear();
     if let Some(prev) = self.active_txn.take() {
       let _ = prev.lock().await.rollback().await;
+      self.restore_sync_state();
     }
     let txn = Rc::new(Mutex::new(self.begin_txn(txn_source).await?));
     self.active_txn = Some(Rc::clone(&txn));
     if let Err(err) = self.start_trigger_runner(Rc::clone(&txn)).await {
       self.active_txn = None;
       let _ = txn.lock().await.rollback().await;
+      self.restore_sync_state();
       return Err(err);
     }
     Ok(())
@@ -347,6 +472,17 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
     if let Some(txn_rc) = self.active_txn.take() {
       let mut txn = txn_rc.lock().await;
       let start_ts = txn.start_ts();
+      if let Some(ctx) = self.sub_sync.as_ref() {
+        let key = ctx.key.clone();
+        let encoded = ctx.state.encode();
+        if let Err(err) = txn.put(&key, &encoded) {
+          let _ = txn.rollback().await;
+          drop(txn);
+          self.hnsw_pending.borrow_mut().clear();
+          self.restore_sync_state();
+          return Err(ReplError::Backend(err.to_string()));
+        }
+      }
       let hnsw_stage = {
         let pending = self.hnsw_pending.borrow();
         if pending.is_empty() {
@@ -361,15 +497,22 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
           let _ = txn.rollback().await;
           drop(txn);
           self.hnsw_pending.borrow_mut().clear();
+          self.restore_sync_state();
           return Err(ReplError::Backend(err.to_string()));
         }
       };
       let commit_res = txn.commit().await;
       drop(txn);
       let outcome = match commit_res {
-        Ok(outcome) => outcome,
+        Ok(outcome) => {
+          if let Some(ctx) = self.sub_sync.as_mut() {
+            ctx.committed = ctx.state.clone();
+          }
+          outcome
+        }
         Err(err) => {
           self.hnsw_pending.borrow_mut().clear();
+          self.restore_sync_state();
           return Err(ReplError::Backend(err.to_string()));
         }
       };
@@ -426,6 +569,7 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
         .await
         .map_err(|err| ReplError::Backend(err.to_string()))?;
     }
+    self.restore_sync_state();
     Ok(())
   }
 

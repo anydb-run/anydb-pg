@@ -1,0 +1,227 @@
+use anydb_base::{DatabaseId, OrgId};
+use anydb_pg_engine::engine::{
+  SubTablePhase, SubscriptionSyncState, subscription_state_key,
+};
+
+use super::*;
+use crate::support;
+
+fn sub_relation() -> InboundRelation {
+  InboundRelation {
+    rel_id: 801,
+    nspname: String::from("public"),
+    relname: String::from("r9p7_sub_tbl"),
+    replica_identity: b'd',
+    col_li: vec![
+      InboundColumn {
+        name: String::from("id"),
+        flag: COLUMN_FLAG_PART_OF_KEY,
+        remote_oid: 20,
+        type_modifier: -1,
+        sql_type: Some(SqlType::Int8),
+        elem_type: None,
+      },
+      InboundColumn {
+        name: String::from("v"),
+        flag: 0,
+        remote_oid: 20,
+        type_modifier: -1,
+        sql_type: Some(SqlType::Int8),
+        elem_type: None,
+      },
+    ],
+  }
+}
+
+fn sub_row(id: i64, v: i64) -> InboundRow {
+  InboundRow {
+    value_li: vec![
+      Some(id.to_string().into_bytes()),
+      Some(v.to_string().into_bytes()),
+    ],
+    binary_li: vec![false, false],
+  }
+}
+
+type TestResult2<T> = Result<T, Box<dyn error::Error>>;
+
+async fn load_sync_state(
+  engine: &EngineCtx<MockTiKvClient>,
+  key: &[u8],
+) -> TestResult2<Option<SubscriptionSyncState>> {
+  let raw = engine.probe().kv.get_raw(key, TimeoutBudget::empty()).await?;
+  raw
+    .map(|raw| SubscriptionSyncState::decode(&raw).map_err(|err| err.to_string().into()))
+    .transpose()
+}
+
+fn new_sink<'a>(
+  engine: &'a EngineCtx<MockTiKvClient>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  key: Vec<u8>,
+  state: SubscriptionSyncState,
+) -> EmbedInboundSink<MockTiKvClient> {
+  EmbedInboundSink::new(
+    InboundSinkStorage {
+      backend: engine.backend.clone(),
+    },
+    Rc::clone(engine.probe().dir),
+    org_id,
+    db_id,
+    Rc::clone(engine.probe().auto_id),
+  )
+  .with_tier2(engine.tier2.clone_repl_handle())
+  .with_subscription_sync(key, state)
+}
+
+#[test]
+fn r9p7_subscription_sync_state_persists_and_skips_ready_copy_after_restart() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (org, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(org.clone(), database.clone(), role)
+      .identity
+      .clone();
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+
+    run_sql(
+      &mut session,
+      "CREATE TABLE r9p7_sub_tbl (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE SUBSCRIPTION r9p7_sub CONNECTION 'host=127.0.0.1 port=59999 dbname=postgres' \
+       PUBLICATION pub_r9p7 WITH (enabled = false, create_slot = false, copy_data = true)",
+    )
+    .await?;
+    let entry = {
+      let dir = engine.probe().dir.borrow();
+      dir
+        .subscription_li(org.org_id, database.db_id)
+        .find(|entry| entry.name == "r9p7_sub")
+        .cloned()
+        .ok_or("missing r9p7 subscription entry")?
+    };
+    let state_key = subscription_state_key(org.org_id, database.db_id, entry.pg_oid);
+    let rel = sub_relation();
+
+    // First run: snapshot copy marks DATA_COPY in the same transaction as the
+    // copied rows, then READY once the table copy finishes.
+    let mut sink = new_sink(
+      &engine,
+      org.org_id,
+      database.db_id,
+      state_key.clone(),
+      SubscriptionSyncState::default(),
+    );
+    sink.relation(&rel).await?;
+    sink.begin_table_copy("public", "r9p7_sub_tbl");
+    sink.begin(1).await?;
+    sink.copy_row(b"1\t10\n2\t20\n").await?;
+    sink.commit().await?;
+    let in_copy = load_sync_state(&engine, &state_key)
+      .await?
+      .ok_or("sync state row was not persisted with the copy transaction")?;
+    assert_eq!(
+      in_copy.table_phase("public", "r9p7_sub_tbl"),
+      Some(SubTablePhase::DataCopy)
+    );
+    sink.finish_table_copy("public", "r9p7_sub_tbl").await?;
+    let ready = load_sync_state(&engine, &state_key)
+      .await?
+      .ok_or("sync state row missing after finish_table_copy")?;
+    assert_eq!(
+      ready.table_phase("public", "r9p7_sub_tbl"),
+      Some(SubTablePhase::Ready)
+    );
+
+    // Incremental commit advances the applied LSN in the same transaction.
+    sink.set_applied_lsn(0x21);
+    sink.begin(2).await?;
+    sink.insert(&rel, &sub_row(3, 30)).await?;
+    sink.commit().await?;
+    let after_inc = load_sync_state(&engine, &state_key)
+      .await?
+      .ok_or("sync state row missing after incremental commit")?;
+    assert_eq!(after_inc.applied_lsn, 0x21);
+    assert_eq!(
+      after_inc.table_phase("public", "r9p7_sub_tbl"),
+      Some(SubTablePhase::Ready)
+    );
+
+    // A rolled-back transaction leaves the persisted cursor untouched.
+    sink.set_applied_lsn(0x41);
+    sink.begin(3).await?;
+    sink.insert(&rel, &sub_row(9, 90)).await?;
+    sink.abort().await?;
+    let after_abort = load_sync_state(&engine, &state_key)
+      .await?
+      .ok_or("sync state row missing after abort")?;
+    assert_eq!(after_abort.applied_lsn, 0x21);
+
+    // Simulated restart: a fresh sink loads the durable row, skips the READY
+    // table and resumes incremental apply from the persisted LSN.
+    drop(sink);
+    let loaded = load_sync_state(&engine, &state_key)
+      .await?
+      .ok_or("persisted sync state missing after simulated restart")?;
+    assert_eq!(loaded.applied_lsn, 0x21);
+    assert!(loaded.is_table_ready("public", "r9p7_sub_tbl"));
+    let published = vec![(String::from("public"), String::from("r9p7_sub_tbl"))];
+    assert!(
+      loaded.pending_table_li(&published).is_empty(),
+      "READY table must be skipped after restart"
+    );
+
+    let mut resumed = new_sink(
+      &engine,
+      org.org_id,
+      database.db_id,
+      state_key.clone(),
+      loaded,
+    );
+    assert!(resumed.is_table_copy_ready("public", "r9p7_sub_tbl"));
+    assert_eq!(
+      resumed
+        .subscription_sync()
+        .map(|state| state.applied_lsn),
+      Some(0x21)
+    );
+    resumed.relation(&rel).await?;
+    resumed.set_applied_lsn(0x22);
+    resumed.begin(4).await?;
+    resumed.insert(&rel, &sub_row(4, 40)).await?;
+    resumed.commit().await?;
+
+    let rows = run_sql(
+      &mut session,
+      "SELECT string_agg(id::text, ',' ORDER BY id) FROM r9p7_sub_tbl",
+    )
+    .await?;
+    assert_eq!(cell_txt(&rows[0], 0), "1,2,3,4");
+    let final_state = load_sync_state(&engine, &state_key)
+      .await?
+      .ok_or("sync state row missing after resume")?;
+    assert_eq!(final_state.applied_lsn, 0x22);
+
+    // Wire codec round-trips every phase and rejects trailing bytes.
+    let mut state = SubscriptionSyncState {
+      applied_lsn: 0x1234_5678,
+      table_li: Vec::new(),
+    };
+    state.set_table_phase("public", "a", SubTablePhase::Init);
+    state.set_table_phase("public", "b", SubTablePhase::DataCopy);
+    state.set_table_phase("public", "c", SubTablePhase::Ready);
+    let mut raw = state.encode();
+    assert_eq!(SubscriptionSyncState::decode(&raw)?, state);
+    raw.push(0);
+    assert!(SubscriptionSyncState::decode(&raw).is_err());
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

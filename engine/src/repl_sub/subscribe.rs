@@ -1,8 +1,10 @@
 //! Subscription worker loop and initial copy replay.
 
-use anydb_base::ExpBackoff;
+use anydb_base::{ExpBackoff, TimeoutBudget};
+use anydb_catalog::Catalog;
 
 use super::*;
+use crate::engine::{SubscriptionSyncState, subscription_state_key};
 use crate::sql::pinned;
 
 /// Spawns one local inbound replication worker task for an enabled subscription.
@@ -41,13 +43,50 @@ pub(crate) fn spawn_subscription<B: KvClient>(
   }
   let sub_entry = entry.clone();
   let weak_sub = Rc::downgrade(&engine.cluster.sub_abort);
+  let catalog = Rc::clone(&engine.catalog.kv);
+  let sync_key = subscription_state_key(auth.org_id, auth.db_id, entry.pg_oid);
 
   spawn_local(pinned(|| async move {
-    run_subscription_loop(conn_spec, sub_entry, sink, abort).await;
+    if let Some(sync_state) = load_subscription_sync(&catalog, &sync_key, &abort).await {
+      sink = sink.with_subscription_sync(sync_key, sync_state);
+      run_subscription_loop(conn_spec, sub_entry, sink, abort).await;
+    }
     if let Some(sub_map) = weak_sub.upgrade() {
       sub_map.borrow_mut().retain(|_, (id, _)| *id != run_id);
     }
   }));
+}
+
+/// Loads the persisted subscription sync row, retrying transient storage errors.
+///
+/// Returns `None` when the subscription was stopped before the row could be
+/// read so the worker exits without touching storage.
+async fn load_subscription_sync<B: KvClient>(
+  catalog: &Catalog<B>,
+  key: &[u8],
+  abort: &AbortToken,
+) -> Option<SubscriptionSyncState> {
+  loop {
+    if abort.is_aborted() {
+      return None;
+    }
+    match catalog.get_raw(key, TimeoutBudget::empty()).await {
+      Ok(Some(raw)) => match SubscriptionSyncState::decode(&raw) {
+        Ok(state) => return Some(state),
+        Err(err) => {
+          warn!("subscription sync row is corrupt ({err}); restarting from INIT");
+          return Some(SubscriptionSyncState::default());
+        }
+      },
+      Ok(None) => return Some(SubscriptionSyncState::default()),
+      Err(err) => {
+        warn!("subscription sync row read failed: {err}");
+        if wait_or_abort(abort, Duration::from_millis(200)).await {
+          return None;
+        }
+      }
+    }
+  }
 }
 
 async fn run_subscription_loop<B: KvClient>(
@@ -73,7 +112,9 @@ async fn run_subscription_loop<B: KvClient>(
   let mut copy_pending = entry.copy_data;
   let mut create_slot_pending = entry.create_slot;
   let mut recreate_slot = false;
-  let mut start_lsn = 0_u64;
+  let mut start_lsn = sink
+    .subscription_sync()
+    .map_or(0, |state| state.applied_lsn);
   let mut init_fail_cnt = 0_u32;
   // Bounded jitter spreads reconnects of independent subscriptions instead of
   // waking every worker on the same fixed 200/250 ms edge.
@@ -156,8 +197,23 @@ async fn run_subscription_loop<B: KvClient>(
       match sub.create_replication_slot().await {
         Ok(created) => {
           create_slot_pending = false;
-          if start_lsn == 0 {
-            start_lsn = created.consistent_point;
+          start_lsn = created.consistent_point;
+          // A freshly created slot owns a new snapshot, so every table must
+          // recopy against its consistent point instead of an older slot's
+          // completed state.
+          sink.reset_subscription_sync();
+          sink.set_applied_lsn(start_lsn);
+          if let Err(err) = sink.persist_subscription_sync().await {
+            warn!(
+              "subscription `{}` sync state persist after slot creation failed: {err}",
+              entry.name
+            );
+            recreate_slot = true;
+            create_slot_pending = true;
+            if wait_or_abort(&abort, retry_backoff.next_delay()).await {
+              break;
+            }
+            continue;
           }
           exported_snapshot = created.snapshot_name;
         }
@@ -192,6 +248,13 @@ async fn run_subscription_loop<B: KvClient>(
                 recreate_slot = true;
                 create_slot_pending = true;
                 start_lsn = 0;
+                sink.reset_subscription_sync();
+                if let Err(persist_err) = sink.persist_subscription_sync().await {
+                  warn!(
+                    "subscription `{}` sync state reset failed: {persist_err}",
+                    entry.name
+                  );
+                }
               }
               if wait_or_abort(&abort, retry_backoff.next_delay()).await {
                 break;
@@ -213,6 +276,7 @@ async fn run_subscription_loop<B: KvClient>(
       }
     }
 
+    sub.resume_from(start_lsn);
     if let Err(err) = sub.start_replication(start_lsn).await {
       warn!(
         "subscription `{}` START_REPLICATION failed: {err}",
@@ -227,6 +291,13 @@ async fn run_subscription_loop<B: KvClient>(
     let res = sub.run(&mut sink, &abort).await;
     if sub.applied_lsn() > start_lsn {
       start_lsn = sub.applied_lsn();
+    }
+    sink.set_applied_lsn(start_lsn);
+    if let Err(err) = sink.persist_subscription_sync().await {
+      warn!(
+        "subscription `{}` applied LSN persist failed: {err}",
+        entry.name
+      );
     }
     if abort.is_aborted() {
       break;
@@ -251,7 +322,9 @@ async fn run_initial_copy<B: KvClient>(
 ) -> ReplResult<()> {
   let target_li: Vec<(String, String)> = table_li
     .into_iter()
-    .filter(|(_, t)| sink.has_local_table(t))
+    .filter(|(schema, table)| {
+      sink.has_local_table(table) && !sink.is_table_copy_ready(schema, table)
+    })
     .collect();
   if target_li.is_empty() {
     return Ok(());
@@ -286,7 +359,14 @@ async fn run_initial_copy<B: KvClient>(
   };
 
   for (schema, table) in &target_li {
+    sink.begin_table_copy(schema, table);
     if let Err(err) = sub.copy_initial_table(schema, table, sink).await {
+      if using_snapshot {
+        let _ = sub.exec_sql("ROLLBACK").await;
+      }
+      return Err(err);
+    }
+    if let Err(err) = sink.finish_table_copy(schema, table).await {
       if using_snapshot {
         let _ = sub.exec_sql("ROLLBACK").await;
       }
