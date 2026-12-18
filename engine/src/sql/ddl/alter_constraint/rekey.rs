@@ -128,34 +128,33 @@ pub(super) async fn apply_rekey_back_in_txn<B: KvClient>(
   sec_spec_li: &[(IndexSpec, IndexSpec)],
   txn: &mut SqlTxn<B>,
 ) -> PgResult<()> {
-  for ((raw_key, val_li), row_id) in row_li.iter().zip(row_id_li.iter().copied()) {
+  // Resolve all handles before touching storage so a malformed key cannot
+  // leave earlier rows deleted.
+  let mut handle_pair_li = Vec::with_capacity(row_li.len());
+  for ((raw_key, _), row_id) in row_li.iter().zip(row_id_li.iter().copied()) {
     let old_handle = pk_store.decode_row_handle(raw_key).map_err(store_diag)?;
-    let new_handle = Handle::Int(row_id);
-    let _ = pk_store
-      .delete(txn, &old_handle)
-      .await
-      .map_err(store_diag)?;
+    handle_pair_li.push((old_handle, Handle::Int(row_id)));
+  }
+  // Delete every old row and old index entry before writing any new one. The
+  // old and new physical tables can share the same `phys_table_id`, and the
+  // new row handle of one row may equal the old handle of another row (for
+  // example when primary keys cross the implicit row ids), so a single
+  // delete-then-insert loop would remove the row or index entry written for a
+  // previously processed row.
+  for ((_, val_li), (old_handle, _)) in row_li.iter().zip(&handle_pair_li) {
+    let _ = pk_store.delete(txn, old_handle).await.map_err(store_diag)?;
+    if !sec_spec_li.is_empty() {
+      let idx_row = index_row_from_val_li(val_li);
+      delete_sec_li(txn, &idx_row, old_handle, sec_spec_li)?;
+    }
+  }
+  for ((_, val_li), (_, new_handle)) in row_li.iter().zip(&handle_pair_li) {
     implicit_store
-      .insert(txn, &new_handle, val_li)
+      .insert(txn, new_handle, val_li)
       .map_err(store_diag)?;
     if !sec_spec_li.is_empty() {
       let idx_row = index_row_from_val_li(val_li);
-      for (old_spec, new_spec) in sec_spec_li {
-        if let Some(old_entry) = old_spec
-          .entry(&idx_row, &old_handle)
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
-        {
-          txn.delete(&old_entry.key).map_err(store_diag)?;
-        }
-        if let Some(new_entry) = new_spec
-          .entry(&idx_row, &new_handle)
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
-        {
-          txn
-            .put(&new_entry.key, &new_entry.value)
-            .map_err(store_diag)?;
-        }
-      }
+      put_sec_li(txn, &idx_row, new_handle, sec_spec_li)?;
     }
   }
   Ok(())
@@ -196,6 +195,12 @@ pub(super) async fn apply_rekey_in_txn<B: KvClient>(
     row_li,
     sec_spec_li,
   } = req;
+  // Resolve every old and new handle before mutating storage, then delete all
+  // source rows and index entries before inserting any destination row. A
+  // destination handle can collide with an unprocessed source handle on a
+  // shared `phys_table_id`; interleaving delete and insert would let a later
+  // delete remove the row or index entry written for an earlier row.
+  let mut handle_pair_li = Vec::with_capacity(row_li.len());
   for (raw_key, val_li) in row_li {
     let old_handle = old_store.decode_row_handle(raw_key).map_err(store_diag)?;
     let mut pk_val_li = Vec::with_capacity(pk_col_li.len());
@@ -219,31 +224,58 @@ pub(super) async fn apply_rekey_in_txn<B: KvClient>(
           "failed to encode primary key handle",
         )
       })?;
-    let _ = old_store
-      .delete(txn, &old_handle)
-      .await
-      .map_err(store_diag)?;
+    handle_pair_li.push((old_handle, new_handle));
+  }
+  for ((_, val_li), (old_handle, _)) in row_li.iter().zip(&handle_pair_li) {
+    let _ = old_store.delete(txn, old_handle).await.map_err(store_diag)?;
+    if !sec_spec_li.is_empty() {
+      let idx_row = index_row_from_val_li(val_li);
+      delete_sec_li(txn, &idx_row, old_handle, sec_spec_li)?;
+    }
+  }
+  for ((_, val_li), (_, new_handle)) in row_li.iter().zip(&handle_pair_li) {
     new_store
-      .insert(txn, &new_handle, val_li)
+      .insert(txn, new_handle, val_li)
       .map_err(store_diag)?;
     if !sec_spec_li.is_empty() {
       let idx_row = index_row_from_val_li(val_li);
-      for (old_spec, new_spec) in sec_spec_li {
-        if let Some(old_entry) = old_spec
-          .entry(&idx_row, &old_handle)
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
-        {
-          txn.delete(&old_entry.key).map_err(store_diag)?;
-        }
-        if let Some(new_entry) = new_spec
-          .entry(&idx_row, &new_handle)
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
-        {
-          txn
-            .put(&new_entry.key, &new_entry.value)
-            .map_err(store_diag)?;
-        }
-      }
+      put_sec_li(txn, &idx_row, new_handle, sec_spec_li)?;
+    }
+  }
+  Ok(())
+}
+
+fn delete_sec_li<B: KvClient>(
+  txn: &mut SqlTxn<B>,
+  idx_row: &IndexRow,
+  old_handle: &Handle,
+  sec_spec_li: &[(IndexSpec, IndexSpec)],
+) -> PgResult<()> {
+  for (old_spec, _) in sec_spec_li {
+    if let Some(old_entry) = old_spec
+      .entry(idx_row, old_handle)
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
+    {
+      txn.delete(&old_entry.key).map_err(store_diag)?;
+    }
+  }
+  Ok(())
+}
+
+fn put_sec_li<B: KvClient>(
+  txn: &mut SqlTxn<B>,
+  idx_row: &IndexRow,
+  new_handle: &Handle,
+  sec_spec_li: &[(IndexSpec, IndexSpec)],
+) -> PgResult<()> {
+  for (_, new_spec) in sec_spec_li {
+    if let Some(new_entry) = new_spec
+      .entry(idx_row, new_handle)
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
+    {
+      txn
+        .put(&new_entry.key, &new_entry.value)
+        .map_err(store_diag)?;
     }
   }
   Ok(())

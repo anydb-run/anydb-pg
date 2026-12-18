@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{ColId, DatabaseId, Oid, RoleId, SchemaId, SqlType, TableId};
+use anydb_base::{ColId, DatabaseId, LeaseOwnerId, Oid, RoleId, SchemaId, SqlType, TableId};
 use anydb_catalog::{
   EnumLabelMeta, EnumTypeMeta, IndexKind, IndexMeta, MetaObject, PartitionMeta, PgTableExt,
   TableExt, TableExtList, TableMeta,
@@ -35,6 +35,7 @@ use crate::{
   engine::{
     DefaultAclPayload, ObjAclPayload, ObjOwnerPayload, PublicationEntry, RoleDefaultPayload,
     SequenceEntry, SubscriptionEntry, TableAclGrant, TableAclPayload, ViewEntry,
+    ViewRefreshLease,
   },
   plugin_host::{PersistedCFunc, PersistedExtension},
   tier2::{GinEntrySnapshot, HnswEntrySnapshot, PartEntrySnapshot},
@@ -418,7 +419,15 @@ pub(crate) fn encode_view_payload(entry: &ViewEntry) -> Vec<u8> {
   put_opt_u64(&mut w, entry.backing_table.map(TableId::get));
   put_bool(&mut w, entry.populated);
   put_u64(&mut w, entry.refresh_epoch);
-  put_opt_u64(&mut w, entry.refresh_fence);
+  match entry.refresh_fence {
+    None => w.push(0),
+    Some(lease) => {
+      w.push(1);
+      w.extend_from_slice(lease.owner_id.as_bytes());
+      put_u64(&mut w, lease.expire_ms);
+      put_u64(&mut w, lease.fence_token);
+    }
+  }
   w
 }
 
@@ -440,10 +449,17 @@ pub(crate) fn decode_view_entry(obj: &MetaObject) -> Result<ViewEntry> {
   let query_sql = r.string()?;
   let materialized = r.bool()?;
   let backing_table = r.opt_u64()?.map(TableId::new);
-  let (populated, refresh_epoch, refresh_fence) = if r.remaining() > 0 {
-    (r.bool()?, r.u64()?, r.opt_u64()?)
+  let populated = r.bool()?;
+  let refresh_epoch = r.u64()?;
+  let refresh_fence = if r.bool()? {
+    let owner = r.take_fixed::<16>()?;
+    Some(ViewRefreshLease {
+      owner_id: LeaseOwnerId::new(owner),
+      expire_ms: r.u64()?,
+      fence_token: r.u64()?,
+    })
   } else {
-    (true, 0, None)
+    None
   };
   r.finish()?;
   let view_id = u32::try_from(obj.object_id).map_err(|_| corrupt("view_id overflow"))?;
@@ -464,16 +480,19 @@ pub(crate) fn decode_view_entry(obj: &MetaObject) -> Result<ViewEntry> {
 }
 
 pub(crate) fn encode_seq_payload(entry: &SequenceEntry) -> Vec<u8> {
-  // The version byte, four counters, the called flag, the one-byte owner flag
-  // and the column-binding flag fit exactly; an owner adds its `u64 + u32`
-  // pair, so the buffer is sized once and never reallocates.
-  let mut w = Vec::with_capacity(if entry.owned_by.is_some() { 48 } else { 36 });
+  // The version byte, three fixed counters, the start value, the called flag,
+  // the cycle flag, the one-byte owner flag and the column-binding flag fit
+  // exactly; an owner adds its `u64 + u32` pair, so the buffer is sized once
+  // and never reallocates.
+  let mut w = Vec::with_capacity(if entry.owned_by.is_some() { 57 } else { 45 });
   w.push(PAYLOAD_VER);
   put_i64(&mut w, entry.current_val);
+  put_i64(&mut w, entry.meta.start);
   put_i64(&mut w, entry.meta.increment);
   put_i64(&mut w, entry.meta.min_value);
   put_i64(&mut w, entry.meta.max_value);
   put_bool(&mut w, entry.called);
+  put_bool(&mut w, entry.meta.cycle);
   match entry.owned_by {
     Some((table_id, col_id)) => {
       w.push(1);
@@ -490,10 +509,12 @@ pub(crate) fn decode_seq_entry(obj: &MetaObject) -> Result<SequenceEntry> {
   let mut r = Reader::new(&obj.payload);
   expect_ver(&mut r)?;
   let current_val = r.i64()?;
+  let start = r.i64()?;
   let increment_by = r.i64()?;
   let min_value = r.i64()?;
   let max_value = r.i64()?;
   let called = r.bool()?;
+  let cycle = r.bool()?;
   let owned_by = match r.u8()? {
     0 => None,
     1 => Some((TableId::new(r.u64()?), ColId::new(r.u32()?))),
@@ -508,11 +529,11 @@ pub(crate) fn decode_seq_entry(obj: &MetaObject) -> Result<SequenceEntry> {
       pg_oid,
       schema_id: obj.schema_id,
       name: obj.name.clone(),
-      start: current_val,
+      start,
       increment: increment_by,
       min_value,
       max_value,
-      cycle: false,
+      cycle,
     },
     owned_by,
     binds_column_auto_id,

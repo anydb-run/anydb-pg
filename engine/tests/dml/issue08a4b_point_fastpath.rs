@@ -654,6 +654,70 @@ fn point_update_predicate_mismatch_updates_zero_rows() -> TestResult {
 }
 
 #[test]
+fn point_update_with_scalar_subquery_uses_the_generic_path() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+
+    sql(
+      session
+        .execute("CREATE TABLE subquery_update (id int4 PRIMARY KEY, v int4)")
+        .await,
+    )?;
+    sql(
+      session
+        .execute("INSERT INTO subquery_update VALUES (1, 1)")
+        .await,
+    )?;
+
+    // A scalar subquery in SET must be evaluated by the generic executor
+    // instead of being written as the unevaluated slot NULL.
+    let set_updated = sql(
+      session
+        .execute("UPDATE subquery_update SET v = (SELECT 99) WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(set_updated.tag, "UPDATE 1");
+    let row = sql(
+      session
+        .execute("SELECT v FROM subquery_update WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(cell(&row, 0, 0), "99");
+
+    // A scalar subquery in WHERE must be evaluated rather than treated as a
+    // false predicate that silently skips the row.
+    let where_updated = sql(
+      session
+        .execute("UPDATE subquery_update SET v = 7 WHERE id = 1 AND v = (SELECT 99)")
+        .await,
+    )?;
+    assert_eq!(where_updated.tag, "UPDATE 1");
+    let row = sql(
+      session
+        .execute("SELECT v FROM subquery_update WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(cell(&row, 0, 0), "7");
+
+    let skipped = sql(
+      session
+        .execute("UPDATE subquery_update SET v = 8 WHERE id = 1 AND v = (SELECT 10)")
+        .await,
+    )?;
+    assert_eq!(skipped.tag, "UPDATE 0");
+    let row = sql(
+      session
+        .execute("SELECT v FROM subquery_update WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(cell(&row, 0, 0), "7");
+    Ok(())
+  })
+}
+
+#[test]
 fn point_update_explicit_transaction_locks_and_commits() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

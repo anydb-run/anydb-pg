@@ -36,12 +36,10 @@ pub(super) fn range_key_suffix(meta: &TableMeta, int_handle: bool, key: &[u8]) -
   if !int_handle {
     return Some(suffix.to_vec());
   }
-  if let Some(rest) = suffix.strip_prefix(&[INT_TAG])
-    && rest.len() == INT_HANDLE_LEN
-  {
-    return Some(rest.to_vec());
-  }
-  (suffix.len() == INT_HANDLE_LEN).then(|| suffix.to_vec())
+  suffix
+    .strip_prefix(&[INT_TAG])
+    .filter(|rest| rest.len() == INT_HANDLE_LEN)
+    .map(<[u8]>::to_vec)
 }
 
 /// Converts one memcomparable key bound into an index key suffix.

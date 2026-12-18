@@ -396,3 +396,50 @@ fn alter_sequence_owned_by_rejects_a_missing_or_cross_schema_target() -> TestRes
     Ok(())
   })
 }
+
+#[test]
+fn sequence_start_and_cycle_survive_cold_reload() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      "CREATE SEQUENCE s START WITH 10 MAXVALUE 12 CYCLE;",
+    )
+    .await?;
+    let schema_id = SchemaId::new(1);
+    f.engine.mark_db_stale(f.org_id, f.db_id, 0, None);
+    f.engine
+      .ensure_db_loaded(f.org_id, f.db_id, TimeoutBudget::empty())
+      .await
+      .map_err(|e| e.to_string())?;
+    {
+      let dir = f.engine.probe().dir.borrow();
+      let entry = dir
+        .sequence_in(f.org_id, f.db_id, schema_id, "s")
+        .ok_or("s missing after cold reload")?;
+      assert_eq!(entry.meta.start, 10, "start must survive cold reload");
+      assert!(entry.meta.cycle, "cycle must survive cold reload");
+    }
+    for expected in ["10", "11", "12"] {
+      assert_eq!(
+        cell_str(&mut f.admin, "SELECT nextval('s')")
+          .await?
+          .as_deref(),
+        Some(expected)
+      );
+    }
+    f.engine.mark_db_stale(f.org_id, f.db_id, 0, None);
+    f.engine
+      .ensure_db_loaded(f.org_id, f.db_id, TimeoutBudget::empty())
+      .await
+      .map_err(|e| e.to_string())?;
+    let dir = f.engine.probe().dir.borrow();
+    let entry = dir
+      .sequence_in(f.org_id, f.db_id, schema_id, "s")
+      .ok_or("s missing after second cold reload")?;
+    assert_eq!(entry.meta.start, 10, "start must stay stable after nextval");
+    assert!(entry.meta.cycle, "cycle must stay set after nextval");
+    Ok(())
+  })
+}

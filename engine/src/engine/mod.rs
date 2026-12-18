@@ -114,6 +114,12 @@ use crate::{
 /// Lease lifetime granted to one advisory-lock holder, in milliseconds.
 pub(crate) const ADVISORY_LOCK_TTL_MS: u64 = 60_000;
 
+/// Lease lifetime granted to one materialized-view refresh holder, in milliseconds.
+pub(crate) const MATVIEW_REFRESH_LEASE_TTL_MS: u64 = 30_000;
+
+/// Renewal interval of a materialized-view refresh lease, in milliseconds.
+pub(crate) const MATVIEW_REFRESH_RENEW_MS: u64 = MATVIEW_REFRESH_LEASE_TTL_MS / 3;
+
 /// Lifetime of one locally verified descriptor proof, in milliseconds.
 ///
 /// The proof only skips the commit-time catalog read; it never weakens the
@@ -154,8 +160,19 @@ pub struct ViewEntry {
   pub populated: bool,
   /// Durable monotonic refresh epoch.
   pub refresh_epoch: u64,
-  /// Exclusive per-view refresh fence token while a concurrent refresh runs.
-  pub refresh_fence: Option<u64>,
+  /// Leased exclusive per-view refresh fence while a refresh runs.
+  pub refresh_fence: Option<ViewRefreshLease>,
+}
+
+/// Leased exclusive materialized-view refresh holder.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct ViewRefreshLease {
+  /// Process-unique owner nonce of the refreshing node.
+  pub owner_id: LeaseOwnerId,
+  /// PD TSO physical millisecond when the lease expires.
+  pub expire_ms: u64,
+  /// Unique fence token guarding one refresh generation.
+  pub fence_token: u64,
 }
 
 /// Sequence state registered in one database.

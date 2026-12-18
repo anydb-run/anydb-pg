@@ -180,50 +180,57 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
         self.cfg.db_id.get(),
       )
     });
-    let mut write_li = vec![ReplWrite::Put {
+    let state_raw = state.encode();
+    let snapshot_key_val = snapshot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name);
+    let snapshot_raw = snapshot.as_ref().map(SnapshotRecord::encode);
+    let mut write_li = Vec::with_capacity(1 + usize::from(snapshot_raw.is_some()));
+    write_li.push(ReplWrite::Put {
       key: key.clone(),
-      value: state.encode(),
-    }];
-    if let Some(record) = &snapshot {
+      value: state_raw.clone(),
+    });
+    if let Some(record) = &snapshot_raw {
       write_li.push(ReplWrite::Put {
-        key: snapshot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name),
-        value: record.encode(),
+        key: snapshot_key_val.clone(),
+        value: record.clone(),
       });
     }
-    let guard_li = [(key, None)];
+    let guard_li = [(key.clone(), None)];
     if !self.backend.write_atomic(&guard_li, &write_li).await? {
       return Err(Error::SlotExists(name.to_owned()));
     }
+    // Register the GC barrier for every snapshot mode: even `SNAPSHOT nothing`
+    // needs history from its creation point, and a missing barrier would let
+    // GC discard the rows the slot still has to decode.
+    let ttl_s = self
+      .cfg
+      .snapshot_ttl_ms
+      .div_ceil(1_000)
+      .max(1)
+      .min(i64::MAX as u64) as i64;
+    let service = service_id(self.backend.keyspace_id(), state.slot_id);
+    if let Err(err) = self
+      .backend
+      .update_service_safe_point(&service, safe_point(state.confirmed_commit_ts), ttl_s)
+      .await
+    {
+      // PD is not part of the TiKV transaction; remove exactly the rows this
+      // call wrote behind CAS guards so a concurrent new owner is never deleted.
+      let mut rollback_guard_li = vec![(key.clone(), Some(state_raw))];
+      let mut rollback_write_li = vec![ReplWrite::Delete { key }];
+      if let Some(record_raw) = snapshot_raw {
+        rollback_guard_li.push((snapshot_key_val.clone(), Some(record_raw)));
+        rollback_write_li.push(ReplWrite::Delete {
+          key: snapshot_key_val,
+        });
+      }
+      let _ = self
+        .backend
+        .write_atomic(&rollback_guard_li, &rollback_write_li)
+        .await;
+      return Err(err);
+    }
     if req.temporary {
       self.temporary_slot_li.push(name.to_owned());
-    }
-    if snapshot_ts != 0 {
-      // Round up so a sub-second TTL never disarms PD GC protection.
-      let ttl_s = self
-        .cfg
-        .snapshot_ttl_ms
-        .div_ceil(1_000)
-        .max(1)
-        .min(i64::MAX as u64) as i64;
-      let service = service_id(self.backend.keyspace_id(), state.slot_id);
-      if let Err(err) = self
-        .backend
-        .update_service_safe_point(&service, safe_point(snapshot_ts), ttl_s)
-        .await
-      {
-        // PD is not part of the TiKV transaction; remove the two rows so a
-        // failed guard install cannot orphan them.
-        let rollback_li = [
-          ReplWrite::Delete {
-            key: slot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name),
-          },
-          ReplWrite::Delete {
-            key: snapshot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name),
-          },
-        ];
-        let _ = self.backend.write_atomic(&[], &rollback_li).await;
-        return Err(err);
-      }
     }
 
     let consistent_point = lsn_text(state.confirmed_flush_lsn);
