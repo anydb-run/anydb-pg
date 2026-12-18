@@ -1,14 +1,16 @@
 //! Key range bounds and secondary-index selection.
 
-use anydb_base::next_key;
+use anydb_base::{next_key, strinc};
 use anydb_index::index_key_order_preserving;
 use anydb_plan::{
   SortKey,
-  opt::index::{
-    ExprProbe, IndexExprPredicate, IndexPredicate, IndexProbe, IndexSortKey, PredClass,
-    index_expression_matches,
+  opt::{
+    index::{
+      ExprProbe, IndexExprPredicate, IndexPredicate, IndexProbe, IndexSortKey, PredClass,
+      index_expression_matches,
+    },
+    keyrange::{ColumnRange, comparison_column_range, key_successor, prefix_key},
   },
-  opt::keyrange::{ColumnRange, comparison_column_range, key_successor, prefix_key},
 };
 use anydb_sql_ir::NullOrder;
 
@@ -50,8 +52,6 @@ pub(crate) struct DmlSecondaryIndex {
   pub start: Vec<u8>,
   pub stop: Vec<u8>,
 }
-
-pub(super) use anydb_base::strinc as prefix_next;
 
 pub(super) fn datum_to_i64(val: &OwnedDatum) -> Option<i64> {
   match val {
@@ -297,7 +297,7 @@ pub(super) fn build_composite_key_bound(
       s.push(0);
       Some(s)
     } else {
-      prefix_next(&prefix)
+      strinc(&prefix)
     };
     return CompositeBound {
       eq_prefix_len,
@@ -377,8 +377,7 @@ pub(super) fn build_composite_key_bound(
         s.push(0);
         Some(s)
       } else {
-        key_successor(next_ty, &col_key)
-          .map(|next| prefix_key(prefix.as_slice(), &next))
+        key_successor(next_ty, &col_key).map(|next| prefix_key(prefix.as_slice(), &next))
       };
       multi_li.push((Some(start_b), stop_b));
     }
@@ -396,7 +395,7 @@ pub(super) fn build_composite_key_bound(
   let prefix_stop = if prefix.is_empty() {
     None
   } else {
-    prefix_next(&prefix)
+    strinc(&prefix)
   };
   let start = match (prefix_start, local_start) {
     (Some(p), Some(l)) => Some(p.max(l)),

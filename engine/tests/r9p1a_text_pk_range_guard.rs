@@ -224,16 +224,6 @@ fn text_handle(text: &str) -> Vec<u8> {
   out
 }
 
-fn prefix_next(bytes: &[u8]) -> Vec<u8> {
-  let pos = bytes
-    .iter()
-    .rposition(|byte| *byte < u8::MAX)
-    .expect("text handle always has a successor");
-  let mut next = bytes[..=pos].to_vec();
-  next[pos] += 1;
-  next
-}
-
 impl Fixture {
   async fn new(copr: bool) -> Result<Self, Box<dyn error::Error>> {
     let cfg = AnyDbConfig::default();
@@ -398,14 +388,14 @@ fn short_and_nul_text_pk_bounds_match_local_and_dag() -> TestResult {
     assert!(!dag_full.is_empty(), "baseline DAG scan must hit TiKV");
 
     let eq_a = text_handle("a");
-    let gt_a = prefix_next(&eq_a);
+    let gt_a = strinc(&eq_a).expect("text handle always has a successor");
     let le_a0 = text_handle("a\0");
     let lt_aa = text_handle("aa");
     let ge_a0b = text_handle("a\0b");
-    let gt_a0b = prefix_next(&ge_a0b);
-    let le_aaa = prefix_next(&text_handle("aaa"));
+    let gt_a0b = strinc(&ge_a0b).expect("text handle always has a successor");
+    let le_aaa = strinc(&text_handle("aaa")).expect("text handle always has a successor");
     let ge_b = text_handle("b");
-    let gt_b = prefix_next(&ge_b);
+    let gt_b = strinc(&ge_b).expect("text handle always has a successor");
     let case_li = [
       Case {
         pred: "k = 'a'",
@@ -437,7 +427,7 @@ fn short_and_nul_text_pk_bounds_match_local_and_dag() -> TestResult {
         pred: "k <= 'a\0'",
         expected: &["", "a", "a\0"],
         start: None,
-        stop: Some(prefix_next(&le_a0)),
+        stop: Some(strinc(&le_a0).expect("text handle always has a successor")),
       },
       Case {
         pred: "k > 'a'",
