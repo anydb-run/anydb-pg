@@ -4,7 +4,7 @@
 //! completes the stream, fails a receive, sends a malformed `pgoutput` frame
 //! or leaves the connection open while the sink triggers cancellation.
 
-use std::{io, net::Ipv4Addr, rc::Rc, time::Duration};
+use std::{fmt, io, net::Ipv4Addr, rc::Rc, time::Duration};
 
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::{
@@ -22,7 +22,7 @@ const USER: &str = "replicator";
 const DATABASE: &str = "app";
 const PASSWORD: &str = "s3cret";
 
-fn io_err(err: impl core::fmt::Display) -> io::Error {
+fn io_err(err: impl fmt::Display) -> io::Error {
   io::Error::other(err.to_string())
 }
 
