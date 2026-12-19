@@ -166,7 +166,9 @@ fn select_expr_li(flat: &str) -> Vec<String> {
   out
 }
 
-fn metadata_col_li() -> Vec<(i16, &'static str, bool, i64)> {
+type MetaColumn = (i16, &'static str, bool, i64);
+
+fn metadata_col_li() -> Vec<MetaColumn> {
   // attnums 2 and 4 are dropped slots, leaving gaps; v (attnum 3) is unpublished.
   vec![(1, "id", true, 5), (3, "v", false, 9), (5, "w", false, 7)]
 }
@@ -214,10 +216,7 @@ fn attrs_reply(state: &ServerState, query: &str) -> Reply {
   if !query.contains("'pub_a'") || !query.contains("'pub_b'") {
     return error_reply("0A000", "attrs query must name every publication");
   }
-  let mut frames: Vec<FrameMsg> = rows
-    .iter()
-    .map(|row| (b'D', data_row(&[*row])))
-    .collect();
+  let mut frames: Vec<FrameMsg> = rows.iter().map(|row| (b'D', data_row(&[*row]))).collect();
   frames.push((b'Z', b"I".to_vec()));
   Reply::frames(frames)
 }
@@ -559,15 +558,24 @@ async fn run_filtered_case(scenario: Scenario) -> TestOutcome<Vec<(i64, i64, i64
     );
   }
   if scenario == Scenario::BinaryFiltered {
-    assert!(copy.contains("FORMAT binary"), "binary mode must reach COPY: {copy}");
+    assert!(
+      copy.contains("FORMAT binary"),
+      "binary mode must reach COPY: {copy}"
+    );
   }
   let log = state.borrow().log.clone();
   let attrs_idx = log
     .iter()
     .position(|query| query.contains("gpt.attrs"))
     .ok_or("missing publication attribute metadata query")?;
-  let copy_idx = log.iter().position(|query| query.starts_with("COPY ")).ok_or("missing COPY")?;
-  assert!(attrs_idx < copy_idx, "attribute metadata must be fetched before COPY");
+  let copy_idx = log
+    .iter()
+    .position(|query| query.starts_with("COPY "))
+    .ok_or("missing COPY")?;
+  assert!(
+    attrs_idx < copy_idx,
+    "attribute metadata must be fetched before COPY"
+  );
   Ok(
     rows
       .iter()
@@ -583,7 +591,8 @@ async fn run_filtered_case(scenario: Scenario) -> TestOutcome<Vec<(i64, i64, i64
 }
 
 #[hio::test]
-async fn r11p6_text_copy_skips_unpublished_column_with_gaps_and_reordered_attrs() -> io::Result<()> {
+async fn r11p6_text_copy_skips_unpublished_column_with_gaps_and_reordered_attrs() -> io::Result<()>
+{
   let body: TestResult = async {
     let rows = run_filtered_case(Scenario::TextFiltered).await?;
     assert_eq!(rows, vec![(5, 0, 7)]);
@@ -669,7 +678,11 @@ async fn r11p6_reconnect_keeps_default_of_unpublished_column() -> io::Result<()>
       }
       sleep(Duration::from_millis(10)).await;
     }
-    assert!(reconnected, "worker did not reconnect; log: {:?}", state.borrow().log);
+    assert!(
+      reconnected,
+      "worker did not reconnect; log: {:?}",
+      state.borrow().log
+    );
     assert_eq!(
       state.borrow().copy_cnt,
       1,
@@ -702,7 +715,11 @@ async fn r11p6_local_publisher_metadata_returns_requested_fields() -> io::Result
       "CREATE TABLE t_pub_col (id int8 PRIMARY KEY, v text)",
     )
     .await?;
-    run_sql(&mut session, "CREATE PUBLICATION pub_col FOR TABLE t_pub_col").await?;
+    run_sql(
+      &mut session,
+      "CREATE PUBLICATION pub_col FOR TABLE t_pub_col",
+    )
+    .await?;
 
     let pub_row_li = run_sql(
       &mut session,
@@ -713,11 +730,21 @@ async fn r11p6_local_publisher_metadata_returns_requested_fields() -> io::Result
     )
     .await?;
     assert_eq!(pub_row_li.len(), 1);
-    assert_eq!(pub_row_li[0].len(), 4, "attnames and rowfilter must be present");
+    assert_eq!(
+      pub_row_li[0].len(),
+      4,
+      "attnames and rowfilter must be present"
+    );
     assert_eq!(cell_txt(&pub_row_li[0], 0), "public");
     assert_eq!(cell_txt(&pub_row_li[0], 1), "t_pub_col");
-    assert!(pub_row_li[0][2].is_none(), "local publications have no column list");
-    assert!(pub_row_li[0][3].is_none(), "local publications have no filter");
+    assert!(
+      pub_row_li[0][2].is_none(),
+      "local publications have no column list"
+    );
+    assert!(
+      pub_row_li[0][3].is_none(),
+      "local publications have no filter"
+    );
 
     let meta_row_li = run_sql(
       &mut session,
@@ -752,8 +779,15 @@ async fn r11p6_local_publisher_metadata_returns_requested_fields() -> io::Result
       ),
     )
     .await?;
-    assert_eq!(attrs_row_li.len(), 1, "local publication must report all columns");
-    assert!(attrs_row_li[0][0].is_none(), "all-column description is NULL");
+    assert_eq!(
+      attrs_row_li.len(),
+      1,
+      "local publication must report all columns"
+    );
+    assert!(
+      attrs_row_li[0][0].is_none(),
+      "all-column description is NULL"
+    );
     Ok::<(), Box<dyn error::Error>>(())
   }
   .await;

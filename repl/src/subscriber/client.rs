@@ -554,43 +554,42 @@ impl PgReplSubscriber {
     // The publication attribute set and the remote column metadata are read
     // inside the same snapshot transaction. Both the source projection and the
     // relation descriptor are derived from this one ordered mapping.
-    let col_li: Vec<InboundColumn> =
-      match self.fetch_published_attnum_li(schema, table, rel_id).await? {
-        None => meta_col_li.into_iter().map(|(_, col)| col).collect(),
-        Some(attnum_li) => {
-          let mut seen = Vec::with_capacity(attnum_li.len());
-          for attnum in &attnum_li {
-            if seen.contains(attnum) {
-              return Err(Error::Protocol(format!(
-                "publication metadata for {schema}.{table} repeats attribute {attnum}"
-              )));
-            }
-            if !meta_col_li
-              .iter()
-              .any(|(meta_attnum, _)| meta_attnum == attnum)
-            {
-              return Err(Error::Protocol(format!(
-                "publication metadata for {schema}.{table} references missing attribute {attnum}"
-              )));
-            }
-            seen.push(*attnum);
+    let col_li: Vec<InboundColumn> = match self
+      .fetch_published_attnum_li(schema, table, rel_id)
+      .await?
+    {
+      None => meta_col_li.into_iter().map(|(_, col)| col).collect(),
+      Some(attnum_li) => {
+        let mut seen = Vec::with_capacity(attnum_li.len());
+        for attnum in &attnum_li {
+          if seen.contains(attnum) {
+            return Err(Error::Protocol(format!(
+              "publication metadata for {schema}.{table} repeats attribute {attnum}"
+            )));
           }
-          meta_col_li
-            .into_iter()
-            .filter(|(attnum, _)| attnum_li.contains(attnum))
-            .map(|(_, col)| col)
-            .collect()
+          if !meta_col_li
+            .iter()
+            .any(|(meta_attnum, _)| meta_attnum == attnum)
+          {
+            return Err(Error::Protocol(format!(
+              "publication metadata for {schema}.{table} references missing attribute {attnum}"
+            )));
+          }
+          seen.push(*attnum);
         }
-      };
+        meta_col_li
+          .into_iter()
+          .filter(|(attnum, _)| attnum_li.contains(attnum))
+          .map(|(_, col)| col)
+          .collect()
+      }
+    };
     if col_li.is_empty() {
       return Err(Error::Protocol(format!(
         "publication column list for {schema}.{table} is empty"
       )));
     }
-    let col_name_li: Vec<String> = col_li
-      .iter()
-      .map(|col| quote_ident(&col.name))
-      .collect();
+    let col_name_li: Vec<String> = col_li.iter().map(|col| quote_ident(&col.name)).collect();
     let relation = InboundRelation {
       rel_id,
       nspname: schema.to_owned(),

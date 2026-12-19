@@ -5,23 +5,57 @@
 mod support;
 #[path = "support/auth.rs"]
 mod auth;
-#[path = "support/pl_sql.rs"]
-mod pl_sql;
 
+use core::str::from_utf8;
 use std::rc::Rc;
 
-use anydb_base::TimeoutCeiling;
+use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
+use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
-use pl_sql::{cell_str, exec_all};
+use hio_sync::AbortSource;
 
 type TestResult = Result<(), String>;
 
+async fn exec_all(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> Result<(), String> {
+  let abort = AbortSource::new();
+  session
+    .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
+    .await
+    .map(|_| ())
+    .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))
+}
+
+async fn cell_str(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  query: &str,
+) -> Result<Option<String>, String> {
+  let abort = AbortSource::new();
+  let out = session
+    .execute_simple(query, TimeoutBudget::empty(), &abort.token())
+    .await
+    .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
+  let Some(ExecOutput::RowSet(batch)) = out.into_iter().last() else {
+    return Ok(None);
+  };
+  Ok(
+    batch
+      .row_li
+      .first()
+      .and_then(|row| row.first())
+      .and_then(|cell| cell.as_ref())
+      .and_then(|raw| from_utf8(raw).ok())
+      .map(str::to_owned),
+  )
+}
+
 async fn build() -> Result<EmbedSqlSession<MockTiKvClient>, String> {
-  let mut cfg = AnyDbConfig::default();
-  cfg.work_mem = 64 * 1024;
+  let cfg = AnyDbConfig {
+    work_mem: 64 * 1024,
+    ..AnyDbConfig::default()
+  };
   let engine = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
   engine
     .seed("exists_mem_org", "main_db", "admin", TimeoutCeiling::default())

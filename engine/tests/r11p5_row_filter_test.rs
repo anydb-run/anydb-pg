@@ -170,11 +170,9 @@ fn discovery_reply(state: &ServerState, query: &str) -> Reply {
     ]);
   }
   let rows: Vec<Vec<Option<&[u8]>>> = match state.scenario {
-    Scenario::SingleFilter | Scenario::InterruptThenRecover => vec![vec![
-      Some(b"public"),
-      Some(b"r11p5_t"),
-      Some(b"id = 1"),
-    ]],
+    Scenario::SingleFilter | Scenario::InterruptThenRecover => {
+      vec![vec![Some(b"public"), Some(b"r11p5_t"), Some(b"id = 1")]]
+    }
     Scenario::MultiFilterUnion => vec![
       vec![Some(b"public"), Some(b"r11p5_t"), Some(b"id = 1")],
       vec![Some(b"public"), Some(b"r11p5_t"), Some(b"id = 2")],
@@ -183,11 +181,7 @@ fn discovery_reply(state: &ServerState, query: &str) -> Reply {
       vec![Some(b"public"), Some(b"r11p5_t"), Some(b"id = 1")],
       vec![Some(b"public"), Some(b"r11p5_t"), None],
     ],
-    Scenario::NoMatch => vec![vec![
-      Some(b"public"),
-      Some(b"r11p5_t"),
-      Some(b"id = 999"),
-    ]],
+    Scenario::NoMatch => vec![vec![Some(b"public"), Some(b"r11p5_t"), Some(b"id = 999")]],
     Scenario::MissingMetadata => vec![vec![Some(b"public"), Some(b"r11p5_t")]],
   };
   let mut frames: Vec<FrameMsg> = rows.into_iter().map(|row| (b'D', data_row(&row))).collect();
@@ -201,13 +195,7 @@ fn copy_reply(state: &mut ServerState, query: &str) -> io::Result<Reply> {
     if state.copy_cnt == 1 {
       // Send one row of the filtered stream and drop the connection before
       // the COPY completes; the partial transaction must be rolled back.
-      return Ok(
-        Reply::frames(vec![
-          (b'H', vec![0, 0, 0]),
-          (b'd', b"1\t10\n".to_vec()),
-        ])
-        .close(),
-      );
+      return Ok(Reply::frames(vec![(b'H', vec![0, 0, 0]), (b'd', b"1\t10\n".to_vec())]).close());
     }
     return Ok(error_reply("08006", "simulated copy failure"));
   }
@@ -313,11 +301,7 @@ async fn serve(listener: Listener, state: Rc<RefCell<ServerState>>) -> io::Resul
         let mut state = state.borrow_mut();
         state.log.push(query.clone());
         let reply = build_reply(&mut state, &query)?;
-        if state.finished {
-          reply.close()
-        } else {
-          reply
-        }
+        if state.finished { reply.close() } else { reply }
       };
       for (tag, body) in &reply.frames {
         conn.write_frame(*tag, body).await?;
@@ -613,7 +597,9 @@ async fn r11p5_interrupted_copy_recovers_without_early_ready_or_duplicates() -> 
     sleep(Duration::from_millis(20)).await;
     let sync = load_sync_state(&engine, &sync_key).await?;
     assert_ne!(
-      sync.as_ref().and_then(|row| row.table_phase("public", "r11p5_t")),
+      sync
+        .as_ref()
+        .and_then(|row| row.table_phase("public", "r11p5_t")),
       Some(SubTablePhase::Ready),
       "an interrupted copy must not mark the table ready"
     );
@@ -662,7 +648,10 @@ async fn r11p5_local_publisher_metadata_describes_requested_fields() -> io::Resu
     assert_eq!(pub_row_li[0].len(), 3, "rowfilter column must be present");
     assert_eq!(cell_txt(&pub_row_li[0], 0), "public");
     assert_eq!(cell_txt(&pub_row_li[0], 1), "t_pub");
-    assert!(pub_row_li[0][2].is_none(), "local publications have no filter");
+    assert!(
+      pub_row_li[0][2].is_none(),
+      "local publications have no filter"
+    );
 
     let meta_row_li = run_sql(
       &mut session,

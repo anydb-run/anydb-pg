@@ -243,11 +243,7 @@ pub(crate) fn try_exec_repl_pub_query<B: KvClient>(
         .find(|(_, tbl)| tbl.meta.pg_oid == rel_id)
         .is_some_and(|(table_name, tbl)| {
           let schema = dir
-            .schema_by_id(
-              auth.org_id,
-              auth.db_id,
-              tbl.meta.schema_id,
-            )
+            .schema_by_id(auth.org_id, auth.db_id, tbl.meta.schema_id)
             .map_or_else(|| String::from("public"), |meta| meta.name.to_string());
           table_li
             .iter()
