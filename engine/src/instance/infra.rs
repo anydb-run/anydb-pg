@@ -73,10 +73,12 @@ async fn ssi_gc_table_li<B: KvClient>(
 /// Reclaims historical SSI epoch keys of every catalog table within budget.
 ///
 /// The caller must already hold the keyspace GC lease. The watermark is the
-/// minimum `oldest_active_start_ts` reported by live node leases; when no live
-/// transaction exists the current TSO bounds the sweep.
+/// fixed safety bound proven by one round: the round ceiling is captured before
+/// reading node leases, every live node incarnation generation is collected,
+/// and the bound is published and re-verified before any page deletes.
 pub(super) async fn gc_ssi_epoch_tick<B: KvClient>(
   engine: &EngineCtx<B>,
+  stamp: GcLeaseStamp,
   budget: TimeoutBudget,
 ) -> Result<usize> {
   let backend = engine.kv_backend();
@@ -84,9 +86,12 @@ pub(super) async fn gc_ssi_epoch_tick<B: KvClient>(
   if table_li.is_empty() {
     return Ok(0);
   }
-  let watermark = GcQueue::new()
-    .oldest_active_start_ts(&backend, budget)
-    .await?;
+  let Some(watermark) = GcQueue::new()
+    .ssi_gc_bound(&engine.catalog.kv, &backend, stamp, budget)
+    .await?
+  else {
+    return Ok(0);
+  };
   let cfg = SqlTxnCfg::new()
     .with_budget(budget)
     .with_request_source("internal_ssi_gc");
@@ -100,7 +105,7 @@ pub(super) async fn gc_ssi_epoch_tick<B: KvClient>(
     let mut cursor = Vec::new();
     loop {
       let (page_deleted, next) = txn
-        .gc_ssi_epoch_page(phys_table_id, None, watermark, &cursor)
+        .gc_ssi_epoch_page(phys_table_id, None, Some(watermark), &cursor)
         .await?;
       deleted = deleted.saturating_add(page_deleted);
       page_left = page_left.saturating_sub(1);
@@ -316,7 +321,12 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
           )
         })
         .await?;
-        if let Err(err) = pinned(|| gc_ssi_epoch_tick(&self.engine, gc_budget)).await {
+        let stamp = GcLeaseStamp {
+          keyspace_id,
+          owner_id: lease.owner_id.get(),
+          lease_epoch: lease.lease_epoch,
+        };
+        if let Err(err) = pinned(|| gc_ssi_epoch_tick(&self.engine, stamp, gc_budget)).await {
           log::warn!("anydb: infra SSI epoch GC failed: {err}");
         }
       }

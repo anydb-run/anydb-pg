@@ -47,6 +47,10 @@ impl<B: KvClient> EngineCtx<B> {
   /// Returns the catalog lease-store failure.
   pub async fn publish_node_lease(&self, budget: TimeoutBudget) -> Result<()> {
     let node_id = self.node_id;
+    // Bump the durable incarnation generation once per process lifetime, so a
+    // restart invalidates every lease or snapshot proof from the previous
+    // incarnation even though the deterministic node owner bytes are reused.
+    let _generation = self.ensure_node_generation(budget).await?;
     let template = NodeLease {
       node_id,
       owner_id: LeaseOwnerId::new(self.node_owner_raw()),

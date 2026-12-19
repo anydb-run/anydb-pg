@@ -4,9 +4,10 @@
 //! are coarse refill hints only. Durable ordering, CAS arbitration and lease
 //! expiry come from PD TSO timestamps, never from the caller's wall clock.
 
-use core::{future::ready, num::NonZeroU32};
+use core::{cell::Cell, future::ready, num::NonZeroU32};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
+use anydb_base::tso_physical_ms;
 use anydb_catalog::{AdvisoryKind, AdvisoryLockId, LockMode, LockReq};
 use anydb_pg_sysview::{
   AdvisoryCall, AdvisoryKey, AdvisoryOp, AdvisoryReply, Error as SysviewError, SequenceRefill,
@@ -18,6 +19,8 @@ use crate::sql::exec_bridge::EngineHooks;
 
 type NodeCoreMap = HashMap<(u64, u64), u64>;
 type NodeCoreGuard = MutexGuard<'static, NodeCoreMap>;
+type NodeSnapshotMap = HashMap<(u64, u64), Vec<(u64, u64)>>;
+type NodeSnapshotGuard = MutexGuard<'static, NodeSnapshotMap>;
 
 /// Consumed control-plane watermark of every core in this process.
 ///
@@ -30,6 +33,113 @@ type NodeCoreGuard = MutexGuard<'static, NodeCoreMap>;
 )]
 static NODE_CORE_APPLIED: LazyLock<Mutex<NodeCoreMap>> =
   LazyLock::new(|| Mutex::new(HashMap::default()));
+
+/// Active serializable snapshots of every core in this process.
+///
+/// The node lease reports the minimum across all cores instead of only the
+/// Infra core, so a worker core cannot start a snapshot the GC watermark never
+/// observes. Entries are keyed by core and carry a per-registration id so a
+/// dropped transaction releases exactly its own pin.
+#[expect(
+  clippy::disallowed_types,
+  reason = "node snapshot registry spans the pinned cores of one compute node"
+)]
+static NODE_CORE_SNAPSHOTS: LazyLock<Mutex<NodeSnapshotMap>> =
+  LazyLock::new(|| Mutex::new(HashMap::default()));
+
+/// Monotonic identifier of one snapshot registration inside this process.
+#[expect(
+  clippy::disallowed_types,
+  reason = "node snapshot registry spans the pinned cores of one compute node"
+)]
+static NEXT_SNAPSHOT_REG_ID: LazyLock<Mutex<u64>> = LazyLock::new(|| Mutex::new(1));
+
+/// Incarnation generation of every node owned by this process.
+///
+/// Every core of one node shares the same value; a new process starts with an
+/// empty table and bumps the durable generation on first publication.
+#[expect(
+  clippy::disallowed_types,
+  reason = "node generation registry spans the pinned cores of one compute node"
+)]
+static NODE_GENERATIONS: LazyLock<Mutex<HashMap<u64, u64>>> =
+  LazyLock::new(|| Mutex::new(HashMap::default()));
+
+/// Locks the per-core snapshot registry, recovering a poisoned lock.
+fn node_core_snapshots() -> NodeSnapshotGuard {
+  NODE_CORE_SNAPSHOTS
+    .lock()
+    .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Allocates one process-unique snapshot registration identifier.
+fn next_snapshot_reg_id() -> u64 {
+  let mut next = NEXT_SNAPSHOT_REG_ID
+    .lock()
+    .unwrap_or_else(PoisonError::into_inner);
+  let id = *next;
+  *next = next.saturating_add(1);
+  // Keep snapshot registrations disjoint from the 32-bit backend pid used for
+  // explicit transaction registrations on the same core.
+  (1_u64 << 63) | id
+}
+
+/// Locks the process-wide node incarnation table.
+fn node_generations() -> MutexGuard<'static, HashMap<u64, u64>> {
+  NODE_GENERATIONS
+    .lock()
+    .unwrap_or_else(PoisonError::into_inner)
+}
+
+/// Registration identity of one serializable snapshot before publication.
+struct SnapshotReg {
+  node_id: u64,
+  core_id: u64,
+  reg_id: u64,
+  owner_id: LeaseOwnerId,
+  start_ts: u64,
+}
+
+/// Registers one active serializable snapshot for one core of a node.
+pub(crate) fn register_node_snapshot(
+  node_id: u64,
+  core_id: u64,
+  reg_id: u64,
+  start_ts: u64,
+) {
+  let mut board = node_core_snapshots();
+  let entry_li = board.entry((node_id, core_id)).or_default();
+  if let Some(entry) = entry_li.iter_mut().find(|(id, _)| *id == reg_id) {
+    entry.1 = start_ts;
+  } else {
+    entry_li.push((reg_id, start_ts));
+  }
+}
+
+/// Releases one snapshot registration of one core.
+pub(crate) fn release_node_snapshot(node_id: u64, core_id: u64, reg_id: u64) {
+  let mut board = node_core_snapshots();
+  if let Some(entry_li) = board.get_mut(&(node_id, core_id)) {
+    entry_li.retain(|(id, _)| *id != reg_id);
+    if entry_li.is_empty() {
+      board.remove(&(node_id, core_id));
+    }
+  }
+}
+
+/// Drops every snapshot registration owned by one core.
+fn clear_core_snapshots(node_id: u64, core_id: u64) {
+  node_core_snapshots().remove(&(node_id, core_id));
+}
+
+/// Oldest active snapshot registered by any core of one node.
+pub(crate) fn node_oldest_snapshot_ts(node_id: u64) -> Option<u64> {
+  node_core_snapshots()
+    .iter()
+    .filter(|((node, _), _)| *node == node_id)
+    .flat_map(|(_, entry_li)| entry_li.iter().map(|(_, ts)| *ts))
+    .min()
+}
 
 /// Locks the per-core watermark registry, recovering a poisoned lock.
 fn node_core_applied() -> NodeCoreGuard {
@@ -71,10 +181,127 @@ pub(crate) struct NodeCoreSlot {
 impl Drop for NodeCoreSlot {
   fn drop(&mut self) {
     node_core_applied().remove(&(self.node_id, self.core_id));
+    clear_core_snapshots(self.node_id, self.core_id);
   }
 }
 
 impl<B: KvClient> EngineCtx<B> {
+  /// Returns the durable incarnation generation of this node for the process.
+  pub(crate) async fn ensure_node_generation(&self, budget: TimeoutBudget) -> Result<u64> {
+    let node_id = self.node_id.get();
+    let cached = node_generations().get(&node_id).copied();
+    if let Some(generation) = cached {
+      let ts = self
+        .store
+        .tso
+        .tso()
+        .await
+        .map_err(Error::from)?;
+      let durable = self
+        .catalog
+        .kv
+        .get_node_generation_at(node_id, ts, budget)
+        .await?;
+      if durable == generation {
+        return Ok(generation);
+      }
+    }
+    let bumped = self
+      .catalog
+      .kv
+      .bump_node_generation(node_id, budget)
+      .await?;
+    let mut map = node_generations();
+    let entry = map.entry(node_id).or_insert(bumped);
+    if bumped > *entry {
+      *entry = bumped;
+    }
+    Ok(*entry)
+  }
+
+  /// Registers and publishes one serializable snapshot before it may be used.
+  ///
+  /// Publishing synchronously is required: a periodic heartbeat would let the
+  /// GC scan an older node lease and reclaim epoch keys the new snapshot still
+  /// needs. The reader also checks the published safe point boundary and keeps
+  /// the returned proof alive until the transaction ends.
+  pub(crate) async fn attach_ssi_snapshot_proof(
+    &self,
+    txn: &mut SqlTxn<B>,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    let start_ts = txn.start_ts();
+    let node_id = self.node_id.get();
+    let core_id = self.cluster.core_id.get() as u64;
+    let reg_id = next_snapshot_reg_id();
+    let owner_id = LeaseOwnerId::new(self.node_owner_raw());
+    let reg = SnapshotReg {
+      node_id,
+      core_id,
+      reg_id,
+      owner_id,
+      start_ts,
+    };
+    register_node_snapshot(node_id, core_id, reg_id, start_ts);
+    let result = self
+      .finish_attach_ssi_snapshot_proof(txn, &reg, budget)
+      .await;
+    if result.is_err() {
+      release_node_snapshot(node_id, core_id, reg_id);
+    }
+    result
+  }
+
+  async fn finish_attach_ssi_snapshot_proof(
+    &self,
+    txn: &mut SqlTxn<B>,
+    reg: &SnapshotReg,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    self.publish_node_lease(budget).await?;
+    let generation = self.ensure_node_generation(budget).await?;
+    let ts = self
+      .store
+      .tso
+      .tso()
+      .await
+      .map_err(Error::from)?;
+    let now_ms = tso_physical_ms(ts);
+    let lease = self
+      .catalog
+      .kv
+      .get_node_lease(reg.node_id, budget)
+      .await?;
+    if !lease.is_some_and(|lease| {
+      lease.is_live(now_ms)
+        && lease.owner_id == reg.owner_id
+        && lease.oldest_active_start_ts != 0
+        && lease.oldest_active_start_ts <= reg.start_ts
+    }) {
+      return Err(Error::Store(Box::new(anydb_store::Error::Serialization(
+        "snapshot registration lost",
+      ))));
+    }
+    let keyspace_id = self.store.keyspace.id().get();
+    if self
+      .catalog
+      .kv
+      .get_ssi_safe_point(keyspace_id, budget)
+      .await?
+      > reg.start_ts
+    {
+      return Err(Error::Store(Box::new(anydb_store::Error::Serialization(
+        "snapshot below GC safe point",
+      ))));
+    }
+    txn.attach_ssi_snapshot_reg(
+      (reg.node_id, reg.core_id, reg.reg_id),
+      (generation, reg.owner_id, reg.start_ts),
+      release_node_snapshot as fn(u64, u64, u64),
+    );
+    Ok(())
+  }
+
   /// Control-plane CDC watermark applied by this core.
   ///
   /// This is the highest consumed CDC commit TSO, comparable across databases
@@ -131,6 +358,8 @@ impl<B: KvClient> EngineCtx<B> {
     }
     let node_id = self.node_id.get();
     let core_id = self.cluster.core_id.get() as u64;
+    let local_commit = Rc::new(Cell::new(self.applied_control_ts()));
+    let hook_commit = Rc::clone(&local_commit);
     let executor = Rc::new(
       DdlExecutor::new(
         self.backend.clone(),
@@ -138,8 +367,13 @@ impl<B: KvClient> EngineCtx<B> {
         self.applied_control_ts(),
       )?
       .with_sys_backend(self.store.sys_backend.clone())?
-      .with_commit_hook(move |ts| advance_registered_core(node_id, core_id, ts))
-      .with_local_watermark(node_id, move || registered_node_min(node_id)),
+      .with_commit_hook(move |ts| {
+        hook_commit.set(hook_commit.get().max(ts));
+        advance_registered_core(node_id, core_id, ts);
+      })
+      .with_local_watermark(node_id, move || {
+        registered_node_min(node_id).or_else(|| Some(local_commit.get()))
+      }),
     );
     *self.catalog.ddl_exec.borrow_mut() = Some(Rc::clone(&executor));
     Ok(executor)
@@ -663,6 +897,42 @@ mod tests {
         .await?
         .ok_or_else(|| anydb_runtime::Error::runtime("node lease missing"))?;
       assert_eq!(lease.applied_control_ts, 100);
+      Ok(())
+    })
+  }
+
+  #[test]
+  fn node_lease_publishes_oldest_snapshot_of_all_cores() -> anydb_runtime::Result<()> {
+    let rt = MockRuntime::new()
+      .map_err(|err| anydb_runtime::Error::runtime(err.to_string()))?;
+    rt.block_on(async {
+      let cluster = MockCluster::new();
+      let codec = cluster.codec("anydb")?;
+      let core0 = test_engine(&cluster, &codec, 77, 0)?;
+      let _core1 = test_engine(&cluster, &codec, 77, 1)?;
+      register_node_snapshot(77, 0, 1, 120);
+      register_node_snapshot(77, 1, 2, 80);
+      core0.publish_node_lease(TimeoutBudget::empty()).await?;
+      let lease = core0
+        .probe()
+        .kv
+        .get_node_lease(77, TimeoutBudget::empty())
+        .await?
+        .ok_or_else(|| anydb_runtime::Error::runtime("node lease missing"))?;
+      assert_eq!(
+        lease.oldest_active_start_ts, 80,
+        "the node lease must report the oldest snapshot across all cores"
+      );
+      release_node_snapshot(77, 1, 2);
+      core0.publish_node_lease(TimeoutBudget::empty()).await?;
+      let lease = core0
+        .probe()
+        .kv
+        .get_node_lease(77, TimeoutBudget::empty())
+        .await?
+        .ok_or_else(|| anydb_runtime::Error::runtime("node lease missing"))?;
+      assert_eq!(lease.oldest_active_start_ts, 120);
+      release_node_snapshot(77, 0, 1);
       Ok(())
     })
   }

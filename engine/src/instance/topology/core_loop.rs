@@ -264,6 +264,7 @@ where
   let mut last_usage_sweep_ms = 0_u64;
   let mut last_node_lease_ms = 0_u64;
   let mut last_node_lease_ver = 0_u64;
+  let mut last_node_lease_oldest = 0_u64;
   let mut cdc_backoff_ms = 0_u64;
   let mut cdc_retry_at_ms = 0_u64;
   let mut coalesced_li: Vec<(InvalidationKey, Tso)> = Vec::new();
@@ -459,12 +460,15 @@ where
     // convergence barriers poll the lease row, so waiting for the periodic
     // heartbeat would stall every local DDL for up to a third of the TTL.
     let applied_ver = engine.node_applied_control_ts();
+    let active_oldest = engine.oldest_active_start_ts();
     if last_node_lease_ms == 0
       || applied_ver > last_node_lease_ver
+      || active_oldest != last_node_lease_oldest
       || now_ms.saturating_sub(last_node_lease_ms) >= NODE_LEASE_TTL_MS / 3
     {
       last_node_lease_ms = now_ms;
       last_node_lease_ver = applied_ver;
+      last_node_lease_oldest = active_oldest;
       ran_rpc = true;
       if let Err(err) = engine.publish_node_lease(infra_rpc_budget()).await {
         log::warn!("anydb: infra node lease heartbeat failed: {err}");
@@ -534,8 +538,13 @@ where
             log::warn!("anydb: infra GC advance failed: {err}");
           }
         }
+        let stamp = GcLeaseStamp {
+          keyspace_id,
+          owner_id: lease.owner_id.get(),
+          lease_epoch: lease.lease_epoch,
+        };
         if ts.is_some()
-          && let Err(err) = pinned(|| gc_ssi_epoch_tick(&engine, gc_budget)).await
+          && let Err(err) = pinned(|| gc_ssi_epoch_tick(&engine, stamp, gc_budget)).await
         {
           log::warn!("anydb: infra SSI epoch GC failed: {err}");
         }

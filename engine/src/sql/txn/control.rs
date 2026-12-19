@@ -526,6 +526,13 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .await
       .map_err(store_diag)?;
     self.engine.attach_schema_validator(&mut txn);
+    if isolation.is_serializable() {
+      self
+        .engine
+        .attach_ssi_snapshot_proof(&mut txn, budget)
+        .await
+        .map_err(store_diag)?;
+    }
     Ok(txn)
   }
 }

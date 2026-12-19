@@ -852,12 +852,23 @@ impl<B: KvClient> EngineCtx<B> {
   /// Registers the start timestamp of one live explicit transaction.
   pub(crate) fn register_active_txn(&self, pid: u32, start_ts: u64) {
     if start_ts != 0 {
+      id::register_node_snapshot(
+        self.node_id.get(),
+        self.cluster.core_id.get() as u64,
+        u64::from(pid),
+        start_ts,
+      );
       self.lease.active_txn_ts.borrow_mut().insert(pid, start_ts);
     }
   }
 
   /// Forgets one transaction that committed or rolled back.
   pub(crate) fn release_active_txn(&self, pid: u32) {
+    id::release_node_snapshot(
+      self.node_id.get(),
+      self.cluster.core_id.get() as u64,
+      u64::from(pid),
+    );
     self.lease.active_txn_ts.borrow_mut().remove(&pid);
   }
 
@@ -867,14 +878,19 @@ impl<B: KvClient> EngineCtx<B> {
   /// the cluster safe point beyond the GC lifetime horizon.
   #[must_use]
   pub fn oldest_active_start_ts(&self) -> u64 {
-    self
+    let local = self
       .lease
       .active_txn_ts
       .borrow()
       .values()
       .copied()
-      .min()
-      .unwrap_or(0)
+      .min();
+    let node = id::node_oldest_snapshot_ts(self.node_id.get());
+    match (local, node) {
+      (Some(local), Some(node)) => local.min(node),
+      (Some(ts), None) | (None, Some(ts)) => ts,
+      (None, None) => 0,
+    }
   }
 
   /// Bound-plan cache shared by every session of this core.
