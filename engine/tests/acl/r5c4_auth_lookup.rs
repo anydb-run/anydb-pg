@@ -404,15 +404,17 @@ fn login_reads_and_copies_stay_constant_between_1_and_10000_dbs() -> TestResult 
     assert_eq!(one.pg_database_cached_read.scan_req_cnt, 0);
     assert_eq!(ten_k.pg_database_cached_read.scan_req_cnt, 0);
 
-    let zero = ReadStat {
-      get_req_cnt: 0,
-      get_key_cnt: 0,
+    // Warm login still verifies the frozen-account marker with one point get,
+    // while all directory and catalog state stays cached.
+    let frozen_check = ReadStat {
+      get_req_cnt: 1,
+      get_key_cnt: 1,
       scan_req_cnt: 0,
       scan_row_cnt: 0,
       read_byte_cnt: 0,
     };
-    assert_eq!(one.warm_read, zero);
-    assert_eq!(ten_k.warm_read, zero);
+    assert_eq!(one.warm_read, frozen_check);
+    assert_eq!(ten_k.warm_read, frozen_check);
 
     assert_eq!(one.pg_database_cnt, "1");
     assert_eq!(ten_k.pg_database_cnt, "10000");
