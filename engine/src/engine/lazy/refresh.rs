@@ -222,6 +222,9 @@ impl<B: KvClient> EngineCtx<B> {
     schema_id: SchemaId,
     loaded: &LoadedSchema,
   ) -> Result<()> {
+    // Views, policies, triggers and routines can change visibility without
+    // advancing any table version, so every bound plan must be rebound.
+    self.clear_plan_cache();
     if db_id.get() != 0 && schema_id.get() == 0 {
       self
         .catalog
@@ -416,6 +419,22 @@ impl<B: KvClient> EngineCtx<B> {
       .cloned();
     self.catalog.table_store.borrow_mut().remove(&table_id);
     let table_id_raw = table_id.get();
+    let (layout_changed, version_changed) = match &loaded {
+      Some((item, _)) => match &old_table {
+        Some(old) => (
+          old.meta.schema_id != item.table.meta.schema_id
+            || old.meta.name != item.table.meta.name,
+          old.meta.table_version != item.table.meta.table_version,
+        ),
+        None => (true, false),
+      },
+      None => (
+        old_table
+          .as_ref()
+          .is_some_and(|old| old.meta.schema_id == req_schema_id),
+        false,
+      ),
+    };
     match loaded {
       Some((mut item, prepared)) => {
         if let Some(old) = &old_table {
@@ -448,6 +467,11 @@ impl<B: KvClient> EngineCtx<B> {
             .detach_partition_child_parent(org_id, db_id, table_id);
         }
       }
+    }
+    if layout_changed {
+      self.clear_plan_cache();
+    } else if version_changed {
+      self.prune_plan_cache(org_id, db_id);
     }
     Ok(())
   }

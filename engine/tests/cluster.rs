@@ -42,6 +42,8 @@ mod pl_sql;
 mod poll;
 #[path = "cluster/provision.rs"]
 mod provision;
+#[path = "cluster/r10p9_plan_cache_invalidation.rs"]
+mod r10p9_plan_cache_invalidation;
 #[path = "cluster/r4e2b1_event_epoch.rs"]
 mod r4e2b1_event_epoch;
 #[path = "cluster/r5c3_database_name.rs"]

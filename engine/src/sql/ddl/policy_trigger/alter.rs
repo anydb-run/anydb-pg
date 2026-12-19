@@ -76,6 +76,7 @@ pub(crate) async fn exec_alter_trigger_state<B: KvClient>(
     .tier2
     .replace_trigger_set(rel_id, trig_li)
     .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
+  super::bump_table_version(engine, auth, TableId::new(rel_id), budget).await?;
   Ok(())
 }
 
@@ -165,5 +166,6 @@ pub(crate) async fn exec_alter_trigger<B: KvClient>(
     .tier2
     .replace_trigger_set(target.rel_id, trig_li)
     .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
+  super::bump_table_version(engine, auth, TableId::new(target.rel_id), budget).await?;
   Ok(())
 }

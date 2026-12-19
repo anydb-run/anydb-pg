@@ -1,6 +1,6 @@
 //! Bound plan cache and plan lookup over the shared `anydb_plan` cache.
 
-use anydb_base::{EngineKind, Oid, TableId};
+use anydb_base::{EngineKind, Oid, SchemaId, TableId};
 use anydb_exec::dialect_policy;
 use anydb_kv::KvClient;
 use anydb_pg_binder::Binder;
@@ -587,4 +587,30 @@ fn literal_param_li(normalized: &NormalizedSql, plan: &PlanIr) -> Option<Vec<Own
     out.push(OwnedDatum::from(datum));
   }
   Some(out)
+}
+
+/// Whether the live table layout adds, drops, renames or moves a table.
+///
+/// A pure in-place descriptor version bump can prune just the affected plans;
+/// any layout change can change name resolution, so every plan must be dropped.
+pub(super) fn table_layout_changed<'a, 'b, A, B>(prev: A, next: B) -> bool
+where
+  A: IntoIterator<Item = (TableId, SchemaId, &'a str)>,
+  B: IntoIterator<Item = (TableId, SchemaId, &'b str)>,
+{
+  let prev_li: Vec<(TableId, SchemaId, &'a str)> = prev.into_iter().collect();
+  let mut next_cnt = 0_usize;
+  for (table_id, schema_id, name) in next {
+    next_cnt = next_cnt.saturating_add(1);
+    let Some((_, prev_schema_id, prev_name)) = prev_li
+      .iter()
+      .find(|(prev_id, _, _)| *prev_id == table_id)
+    else {
+      return true;
+    };
+    if *prev_schema_id != schema_id || *prev_name != name {
+      return true;
+    }
+  }
+  next_cnt != prev_li.len()
 }

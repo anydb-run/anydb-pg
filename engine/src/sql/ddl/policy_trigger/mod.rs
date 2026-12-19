@@ -155,6 +155,52 @@ pub(super) async fn exec_create_policy<B: KvClient>(
     .tier2
     .record_policy_id(table_id.get(), &policy_name, pid);
   engine.tier2.store_policy(table_id.get(), pol);
+  bump_table_version(engine, auth, table_id, budget).await?;
+  Ok(())
+}
+
+/// Advances the durable and resident descriptor version of one table relation.
+///
+/// Policy and trigger DDL changes plan semantics on the owning table without
+/// rewriting its descriptor; bumping the version makes every cached plan that
+/// pins the table stale for local pruning and peer refresh.
+pub(super) async fn bump_table_version<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  table_id: TableId,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let Some(mut meta) = engine
+    .catalog
+    .dir
+    .borrow()
+    .table_by_id(auth.org_id, auth.db_id, table_id)
+    .map(|table| table.meta.clone())
+  else {
+    return Ok(());
+  };
+  meta.table_version = meta.table_version.saturating_add(1);
+  let part_entry = engine
+    .tier2
+    .part_snapshot_for_table(auth.org_id, auth.db_id, table_id.get());
+  engine
+    .persist_table_meta_with_part(
+      auth.org_id,
+      auth.db_id,
+      &meta,
+      part_entry.as_ref(),
+      budget,
+    )
+    .await
+    .map_err(store_diag)?;
+  if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
+    auth.org_id,
+    auth.db_id,
+    meta.schema_id,
+    meta.name.as_str(),
+  ) {
+    slot.meta.table_version = meta.table_version;
+  }
   Ok(())
 }
 

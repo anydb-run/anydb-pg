@@ -217,6 +217,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// For `SYS_AUTOID`, monotonic batch commits at or above the local window
   /// ceiling keep the core's disjoint cached range intact across self-echo.
   pub(crate) fn apply_cdc_invalidation(&self, key: InvalidationKey, commit_ts: Tso) {
+    self.note_control_ts(commit_ts);
     if let InvalidationKey::AutoId {
       org_id,
       db_id,
@@ -239,6 +240,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// never advances a peer database epoch and never touches a sibling org.
   pub fn apply_runtime_invalidation(&self, msg: RuntimeInvalidation) -> u64 {
     let ts = msg.commit_ts;
+    self.note_control_ts(ts);
     if let Some(revoke) = msg.user_revoke {
       self.revoke_user_sessions(revoke.org_id, revoke.user_id);
     }
@@ -269,9 +271,11 @@ impl<B: KvClient> EngineCtx<B> {
       InvalidationKey::Database { org_id, db_id } => {
         self.apply_catalog_invalidation(CatalogInvalidation::database(org_id.get(), db_id.get()));
         self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
+        self.clear_plan_cache();
         self.mark_database_pending(org_id, db_id)
       }
       InvalidationKey::DatabaseDropped { org_id, db_id } => {
+        self.clear_plan_cache();
         if self.is_stale_db_drop(org_id, db_id, ts) {
           return self.db_epoch(org_id, db_id);
         }
@@ -299,6 +303,7 @@ impl<B: KvClient> EngineCtx<B> {
         // A schema-scoped refresh replaces only one schema's non-table
         // objects at the next entry point while every resident object stays
         // readable meanwhile.
+        self.clear_plan_cache();
         self.mark_schema_pending(org_id, db_id, schema_id)
       }
       InvalidationKey::Org { org_id } | InvalidationKey::OrgRevoked { org_id, .. } => {
@@ -331,6 +336,7 @@ impl<B: KvClient> EngineCtx<B> {
         for db_id in db_li {
           self.mark_db_stale(org_id, db_id, 0, None);
         }
+        self.clear_plan_cache();
         self.invalidate_org_plane_li(OrgInvalidation::org(org_id, ts));
         self.cluster.lock_wake.signal();
         0
@@ -373,11 +379,13 @@ impl<B: KvClient> EngineCtx<B> {
           .borrow()
           .table_by_id(org_id, db_id, table_id)
           .map(|table| table.meta.schema_id);
-        if let Some(schema_id) = schema_id {
+        let next = if let Some(schema_id) = schema_id {
           self.mark_table_pending(org_id, db_id, (schema_id, table_id), 0, Some(table_id))
         } else {
           self.mark_db_stale(org_id, db_id, 0, Some(table_id))
-        }
+        };
+        self.clear_plan_cache();
+        next
       }
       InvalidationKey::Advisory => {
         // A peer released an advisory lease. No descriptor is stale, so the
@@ -402,6 +410,14 @@ impl<B: KvClient> EngineCtx<B> {
     self.cluster.lock_wake.signal();
   }
 
+  /// Advances this core's consumed control-plane CDC watermark monotonically.
+  fn note_control_ts(&self, ts: Tso) {
+    if ts.get() != 0 {
+      let current = self.lease.applied_control_ts.get();
+      self.lease.applied_control_ts.set(current.max(ts.get()));
+    }
+  }
+
   /// Advances the local schema proof with one committed invalidation.
   pub(crate) fn observe_schema_invalidation(&self, msg: CatalogInvalidation) {
     self.lease.schema_validator.apply_invalidation(msg);
@@ -424,6 +440,7 @@ impl<B: KvClient> EngineCtx<B> {
     self.catalog.dir.borrow_mut().clear_all_org_dbs_loaded();
     self.invalidate_org_plane_li(OrgInvalidation::all(commit_ts));
     self.clear_auto_id();
+    self.clear_plan_cache();
     self.cluster.lock_wake.signal();
   }
 

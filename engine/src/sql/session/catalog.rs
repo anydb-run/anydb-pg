@@ -96,10 +96,35 @@ impl<B: KvClient> EmbedSqlSession<B> {
     built.role_member_li = role_member_li;
     built.role_li = role_li;
     built.replication_slot_li = replication_slot_li;
+    let layout_changed = self.plan.cached_catalog.as_ref().is_some_and(|prev| {
+      super::super::plan_cache::table_layout_changed(
+        prev
+          .table_li
+          .iter()
+          .map(|table| {
+            (
+              table.meta.table_id,
+              table.meta.schema_id,
+              table.meta.name.as_str(),
+            )
+          }),
+        built.table_li.iter().map(|table| {
+          (
+            table.meta.table_id,
+            table.meta.schema_id,
+            table.meta.name.as_str(),
+          )
+        }),
+      )
+    });
     let built = Rc::new(built);
     self.plan.cached_epoch = built_epoch;
     self.plan.cached_catalog = Some(Rc::clone(&built));
-    self.engine.prune_plan_cache(org_id, db_id);
+    if layout_changed {
+      self.engine.clear_plan_cache();
+    } else {
+      self.engine.prune_plan_cache(org_id, db_id);
+    }
     Ok(built)
   }
 }

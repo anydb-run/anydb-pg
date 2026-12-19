@@ -223,26 +223,53 @@ impl<B: KvClient> EmbedSqlSession<B> {
                 .borrow()
                 .table_li(org_id, db_id)
                 .any(|(_, table)| table.temp_owner == Some(temp_owner));
-            let current_ver_li: Vec<(TableId, u64)> = self
-              .engine
-              .catalog
-              .dir
-              .borrow()
-              .table_li(org_id, db_id)
-              .map(|(_, table)| (table.meta.table_id, table.meta.table_version))
-              .collect();
-            let table_changed = current_ver_li.iter().any(|(table_id, version)| {
-              catalog
-                .table_by_id(*table_id)
-                .is_none_or(|old| old.meta.table_version != *version)
-            }) || catalog.table_li.iter().any(|old| {
-              !current_ver_li
-                .iter()
-                .any(|(id, _)| *id == old.meta.table_id)
-            });
-            if table_changed {
+            let temp_owner_valid = (temp_owner != 0).then_some(temp_owner);
+            let (layout_changed, version_changed) = {
+              let dir = self.engine.catalog.dir.borrow();
+              let layout_changed = super::super::plan_cache::table_layout_changed(
+                catalog
+                  .table_li
+                  .iter()
+                  .map(|table| {
+                    (
+                      table.meta.table_id,
+                      table.meta.schema_id,
+                      table.meta.name.as_str(),
+                    )
+                  }),
+                dir
+                  .table_li(org_id, db_id)
+                  .filter(|(_, table)| {
+                    table.temp_owner.is_none_or(|owner| Some(owner) == temp_owner_valid)
+                  })
+                  .map(|(_, table)| {
+                    (
+                      table.meta.table_id,
+                      table.meta.schema_id,
+                      table.meta.name.as_str(),
+                    )
+                  }),
+              );
+              let version_changed = dir
+                .table_li(org_id, db_id)
+                .filter(|(_, table)| {
+                  table.temp_owner.is_none_or(|owner| Some(owner) == temp_owner_valid)
+                })
+                .any(|(_, table)| {
+                  catalog.table_by_id(table.meta.table_id).is_some_and(|old| {
+                    old.meta.table_version != table.meta.table_version
+                  })
+                });
+              (layout_changed, version_changed)
+            };
+            if layout_changed {
+              self.engine.clear_plan_cache();
+            } else if version_changed {
               self.engine.prune_plan_cache(org_id, db_id);
             } else {
+              // Metadata-only DDL (policy, trigger, view, grant) leaves table
+              // versions untouched, so a generation bump is the only way to
+              // drop stale bound plans.
               self.engine.clear_plan_cache();
             }
             self.output.out_tag = tag;
