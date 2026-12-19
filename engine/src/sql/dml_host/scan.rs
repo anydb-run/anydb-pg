@@ -4,6 +4,7 @@ use anydb_exec::{PhysExec, ScanExec, TableScanExec};
 use anydb_kv::KvClient;
 
 use super::*;
+use crate::sql::ddl::compile_index_spec;
 
 /// Rows fetched by one storage page.
 ///
@@ -456,16 +457,7 @@ async fn load_dml_target_row_li_pushdown<B: KvClient>(
       .await
       .map_err(store_error_diag)?;
   }
-  let spec = IndexSpec::from_meta(
-    src_meta.org_id,
-    src_meta.phys_table_id,
-    src_meta.scope_id,
-    &idx_pick.index,
-    None,
-    None,
-  )
-  .map_err(error_diag)?
-  .with_handle_kind(src_meta.handle_kind());
+  let spec = compile_index_spec(src_meta, &idx_pick.index)?;
   let idx_pair_li = scan_key_range_all(txn, &idx_pick.start, &idx_pick.stop).await?;
   let mut handle_li = Vec::with_capacity(idx_pair_li.len());
   let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(idx_pair_li.len());

@@ -47,6 +47,7 @@ mod validate;
 
 pub(super) use add::exec_add_constraint;
 use rekey::rekey_back_to_implicit;
+pub(super) use rekey::{AttachRekeyReq, rekey_attached_rows_with_ctx};
 pub(super) use validate::exec_validate_constraint;
 
 /// Tracks flushed descriptor/index writes across `ALTER TABLE` actions so a

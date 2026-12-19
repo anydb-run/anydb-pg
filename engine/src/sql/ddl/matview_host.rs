@@ -22,6 +22,7 @@ use anydb_store::{TableStore, encode_row};
 use hipstr::LocalHipStr;
 
 use super::context::KeyPair;
+use super::compile_index_spec;
 use crate::{
   catalog_store,
   engine::{EngineCtx, MATVIEW_REFRESH_RENEW_MS, ViewEntry},
@@ -153,14 +154,7 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
     let idx_meta = meta
       .index(IndexId::new(target_id))
       .ok_or(DdlError::Host("concurrent unique index disappeared"))?;
-    Ok(IndexSpec::from_meta(
-      meta.org_id,
-      meta.phys_table_id,
-      meta.scope_id,
-      idx_meta,
-      None,
-      None,
-    )?)
+    compile_index_spec(meta, idx_meta).map_err(|err| DdlError::HostMsg(err.message.to_string()))
   }
 
   fn active_unique_index_id(&self) -> DdlResult<IndexId> {

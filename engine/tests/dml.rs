@@ -18,6 +18,8 @@ mod on_conflict_arbiter;
 mod outcome;
 #[path = "dml/point_fast_autocommit.rs"]
 mod point_fast_autocommit;
+#[path = "dml/r10p13_fk_probe_handle_kind.rs"]
+mod r10p13_fk_probe_handle_kind;
 #[path = "dml/r4c1r4_merge_copy_pred_unique.rs"]
 mod r4c1r4_merge_copy_pred_unique;
 #[path = "dml/r4e1c1r_fk_field_sync.rs"]

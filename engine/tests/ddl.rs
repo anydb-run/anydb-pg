@@ -42,6 +42,8 @@ mod partition_host_cas;
 mod pl_sql;
 #[path = "support/poll.rs"]
 mod poll;
+#[path = "ddl/r10p12_attach_partition_rekey.rs"]
+mod r10p12_attach_partition_rekey;
 #[path = "ddl/r7c12_trigger_ddl.rs"]
 mod r7c12_trigger_ddl;
 #[path = "ddl/r7c7_truncate_fk_cascade.rs"]

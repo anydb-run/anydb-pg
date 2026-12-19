@@ -4,7 +4,6 @@ use core::slice;
 
 use anydb_base::tso_physical_ms;
 use anydb_ddl::{DdlCall, HnswBuildCall, HnswBuildTarget, IndexBuildReq};
-use anydb_exec::encode_pk_handle_for_col_li;
 use anydb_kv::KvClient;
 use anydb_partition::{
   Error as PartError, PartBound, PartValue, PartitionDirectory, PartitionHost,

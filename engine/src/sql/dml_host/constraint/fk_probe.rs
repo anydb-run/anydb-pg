@@ -1,4 +1,5 @@
 use super::*;
+use crate::sql::ddl::compile_index_spec;
 
 /// Inputs for [`prefetch_fk_batch`].
 pub(in super::super) struct FkBatchPrefetchReq<'a> {
@@ -156,16 +157,7 @@ pub(in super::super) async fn prefetch_fk_batch<B: KvClient>(
         all_unique_idx = false;
         break;
       }
-      let spec = IndexSpec::from_meta(
-        leaf_meta.org_id,
-        leaf_meta.phys_table_id,
-        leaf_meta.scope_id,
-        index,
-        None,
-        None,
-      )
-      .map_err(error_diag)?
-      .with_handle_kind(leaf_meta.handle_kind());
+      let spec = compile_index_spec(leaf_meta, index)?;
       leaf_specs.push((leaf_idx, spec, child_col_li));
     }
     if all_unique_idx {
@@ -379,15 +371,7 @@ pub(in super::super) async fn ref_match<B: KvClient>(
     );
   }
   if let Some(index) = fk_index_of(child_meta, &child_col_li) {
-    let spec = IndexSpec::from_meta(
-      child_meta.org_id,
-      child_meta.phys_table_id,
-      child_meta.scope_id,
-      index,
-      None,
-      None,
-    )
-    .map_err(error_diag)?;
+    let spec = compile_index_spec(child_meta, index)?;
     let Some(start) = fk_index_probe_key(child_meta, &spec, &child_col_li, fk_val_li)? else {
       return Ok(None);
     };

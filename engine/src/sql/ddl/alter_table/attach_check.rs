@@ -291,7 +291,7 @@ pub(in super::super) fn validate_unique_index_row_li(
   label: &str,
   child_row_li: &[ChildRowPair],
 ) -> PgResult<()> {
-  let spec = compile_index_spec(child_meta, index)?.with_handle_kind(child_meta.handle_kind());
+  let spec = compile_index_spec(child_meta, index)?;
   let mut seen: HashSet<Vec<u8>> = HashSet::default();
   for (raw_key, val_li) in child_row_li {
     let h = child_store.decode_row_handle(raw_key).map_err(store_diag)?;
@@ -315,97 +315,6 @@ pub(in super::super) fn validate_unique_index_row_li(
       ));
     }
   }
-  Ok(())
-}
-
-pub(super) struct RekeyChildReq<'a, B: KvClient> {
-  pub(super) engine: &'a EngineCtx<B>,
-  pub(super) old_meta: &'a TableMeta,
-  pub(super) old_store: &'a TableStore,
-  pub(super) new_meta: &'a TableMeta,
-  pub(super) pk_col_li: &'a [ColId],
-  pub(super) child_row_li: &'a [ChildRowPair],
-  pub(super) budget: TimeoutBudget,
-}
-
-pub(super) async fn rekey_attached_child_row_li<B: KvClient>(
-  req: RekeyChildReq<'_, B>,
-) -> PgResult<()> {
-  let RekeyChildReq {
-    engine,
-    old_meta,
-    old_store,
-    new_meta,
-    pk_col_li,
-    child_row_li,
-    budget,
-  } = req;
-  let new_store = TableStore::new(new_meta.clone(), handle_col(new_meta)).map_err(store_diag)?;
-  let mut sec_spec_li = Vec::new();
-  for old_idx in &old_meta.index_li {
-    if !old_idx.is_btree() || (old_idx.key_col_li.is_empty() && old_idx.expr_raw.is_none()) {
-      continue;
-    }
-    if let Some(new_idx) = new_meta
-      .index_li
-      .iter()
-      .find(|idx| idx.index_id == old_idx.index_id)
-    {
-      sec_spec_li.push((
-        compile_index_spec(old_meta, old_idx)?,
-        compile_index_spec(new_meta, new_idx)?,
-      ));
-    }
-  }
-  let cfg = SqlTxnCfg::new().with_budget(budget);
-  let mut eph = SqlTxn::begin(engine.backend.clone(), cfg)
-    .await
-    .map_err(store_diag)?;
-  for (raw_key, val_li) in child_row_li {
-    let old_handle = old_store.decode_row_handle(raw_key).map_err(store_diag)?;
-    let mut pk_val_li = Vec::with_capacity(pk_col_li.len());
-    for cid in pk_col_li {
-      let val = val_li
-        .iter()
-        .find(|(id, _)| *id == *cid)
-        .map(|(_, datum)| datum)
-        .ok_or_else(|| internal("attached row is missing primary key column"))?;
-      pk_val_li.push(val);
-    }
-    let new_handle =
-      encode_pk_handle_for_col_li(new_meta, pk_col_li, &pk_val_li).map_err(|err| {
-        internal(&format!(
-          "failed to encode primary key handle for attached partition: {err}"
-        ))
-      })?;
-    let _ = old_store
-      .delete(&mut eph, &old_handle)
-      .await
-      .map_err(store_diag)?;
-    new_store
-      .insert(&mut eph, &new_handle, val_li)
-      .map_err(store_diag)?;
-    if !sec_spec_li.is_empty() {
-      let idx_row = index_row_from_val_li(val_li);
-      for (old_spec, new_spec) in &sec_spec_li {
-        if let Some(old_entry) = old_spec
-          .entry(&idx_row, &old_handle)
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
-        {
-          eph.delete(&old_entry.key).map_err(store_diag)?;
-        }
-        if let Some(new_entry) = new_spec
-          .entry(&idx_row, &new_handle)
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
-        {
-          eph
-            .put(&new_entry.key, &new_entry.value)
-            .map_err(store_diag)?;
-        }
-      }
-    }
-  }
-  eph.commit().await.map_err(store_diag)?;
   Ok(())
 }
 

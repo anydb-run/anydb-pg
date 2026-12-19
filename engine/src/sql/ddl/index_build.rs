@@ -102,7 +102,7 @@ pub(super) fn index_row_from_val_li(val_li: &[(ColId, OwnedDatum)]) -> IndexRow 
 /// Every stored key and predicate is a binary expression payload; descriptors
 /// still carrying SQL text are rejected instead of silently skipping the
 /// storage-layer maintenance path.
-pub(super) fn compile_index_spec(meta: &TableMeta, index: &IndexMeta) -> PgResult<IndexSpec> {
+pub(crate) fn compile_index_spec(meta: &TableMeta, index: &IndexMeta) -> PgResult<IndexSpec> {
   let slot_col_li: Vec<ColId> = meta
     .column_li
     .iter()
@@ -143,6 +143,7 @@ pub(super) fn compile_index_spec(meta: &TableMeta, index: &IndexMeta) -> PgResul
     pred,
     expr,
   )
+  .map(|spec| spec.with_handle_kind(meta.handle_kind()))
   .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
 }
 

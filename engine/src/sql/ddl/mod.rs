@@ -11,7 +11,7 @@ mod alter_object;
 mod alter_seq;
 mod alter_table;
 mod alter_table_util;
-mod context;
+pub(crate) mod context;
 mod database_role;
 mod db_clone;
 mod db_clone_acl;
@@ -45,6 +45,7 @@ mod view;
 
 pub(crate) use self::{
   context::PluginDdl,
+  index_build::compile_index_spec,
   dispatch::try_exec_ddl,
   preflight::preflight_ddl_li,
   routine::{

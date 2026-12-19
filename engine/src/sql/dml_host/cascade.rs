@@ -17,7 +17,7 @@ use anydb_exec::{
   cmp_datum,
 };
 use anydb_expr::EvalEffect;
-use anydb_index::{Handle, IndexEntry, IndexSpec};
+use anydb_index::{Handle, IndexEntry};
 use anydb_kv::KvClient;
 use anydb_pg_err::{PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR};
 use anydb_pg_proto::{PgResult, pg_error};
@@ -38,6 +38,7 @@ use super::{
 };
 use crate::{
   engine::{EmbedCatalog, EngineCtx, IncomingFk},
+  sql::ddl::compile_index_spec,
   pl_host::RoutineTrampoline,
   sql::diag::store_error_diag,
   tier2::{AfterTriggerState, GinPending},
@@ -439,16 +440,7 @@ async fn find_matching_child_rows<B: KvClient>(
   }
 
   if let Some(index) = fk_index_of(leaf_meta, &child_col_li) {
-    let spec = IndexSpec::from_meta(
-      leaf_meta.org_id,
-      leaf_meta.phys_table_id,
-      leaf_meta.scope_id,
-      index,
-      None,
-      None,
-    )
-    .map_err(error_diag)?
-    .with_handle_kind(leaf_meta.handle_kind());
+    let spec = compile_index_spec(leaf_meta, index)?;
     let Some(start) = fk_index_probe_key(leaf_meta, &spec, &child_col_li, old_val_li)? else {
       return Ok(Vec::new());
     };

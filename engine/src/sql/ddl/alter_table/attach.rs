@@ -2,12 +2,12 @@
 
 use super::{
   attach_check::{
-    AttachBoundReq, AttachIndexReq, AttachValidateReq, RekeyChildReq,
-    backfill_attached_child_index_li, rekey_attached_child_row_li, validate_attach_bound_row_li,
-    validate_attach_child_row_li,
+    AttachBoundReq, AttachIndexReq, AttachValidateReq, backfill_attached_child_index_li,
+    validate_attach_bound_row_li, validate_attach_child_row_li,
   },
   *,
 };
+use crate::sql::ddl::alter_constraint::{AttachRekeyReq, rekey_attached_rows_with_ctx};
 
 pub(super) async fn attach_partition<B: KvClient>(
   ctx: &DdlCtx<'_, '_, B>,
@@ -218,71 +218,20 @@ pub(super) async fn attach_partition<B: KvClient>(
     }
     engine.evict_table_store(&child_embed.meta);
 
-    let pk_changed = added_pk_col_li
-      .as_ref()
-      .is_some_and(|new_pk| old_pk_col_li.as_deref() != Some(new_pk.as_slice()));
     let mut post_err: Option<Box<PgDiag>> = None;
-    let mut rebuilt_non_btree_li: Vec<IndexMeta> = Vec::new();
-    if pk_changed && !child_row_li.is_empty() {
-      let non_btree_id_li: Vec<IndexId> = old_child_meta
-        .index_li
-        .iter()
-        .filter(|idx| !idx.is_btree())
-        .map(|idx| idx.index_id)
-        .collect();
-      if !non_btree_id_li.is_empty() {
-        match engine.ddl_executor() {
-          Ok(executor) => {
-            let abort_source = AbortSource::new();
-            let abort = abort_source.token();
-            let call = DdlCall {
-              budget,
-              abort: &abort,
-            };
-            for idx_id in non_btree_id_li {
-              match executor.drop_index(&child_embed.meta, idx_id, call).await {
-                Ok(report) => child_embed.meta = report.meta,
-                Err(err) => {
-                  post_err = Some(pg_error(err.sqlstate(), err.to_string()));
-                  break;
-                }
-              }
-            }
-          }
-          Err(err) => post_err = Some(pg_error(err.sqlstate(), err.to_string())),
-        }
-        let mut min_next_id = 0u64;
-        if post_err.is_none() {
-          for idx in old_child_meta.index_li.iter().filter(|idx| !idx.is_btree()) {
-            match alloc_child_index_id(engine, auth, &child_embed.meta, min_next_id, budget).await {
-              Ok((idx_id, pg_oid)) => {
-                min_next_id = idx_id.get();
-                let mut copy = idx.clone();
-                copy.index_id = idx_id;
-                copy.pg_oid = pg_oid;
-                copy.state = IndexState::Absent;
-                rebuilt_non_btree_li.push(copy);
-              }
-              Err(err) => {
-                post_err = Some(err);
-                break;
-              }
-            }
-          }
-        }
-      }
-    }
     if post_err.is_none()
       && let Some(new_pk_col_li) = added_pk_col_li
       && old_pk_col_li.as_deref() != Some(new_pk_col_li.as_slice())
       && !child_row_li.is_empty()
-      && let Err(err) = rekey_attached_child_row_li(RekeyChildReq {
+      && let Err(err) = rekey_attached_rows_with_ctx(AttachRekeyReq {
         engine,
+        auth,
+        bridge,
         old_meta: &old_child_meta,
         old_store: &old_child_store,
         new_meta: &child_embed.meta,
         pk_col_li: &new_pk_col_li,
-        child_row_li: &child_row_li,
+        row_li: &child_row_li,
         budget,
       })
       .await
@@ -290,12 +239,8 @@ pub(super) async fn attach_partition<B: KvClient>(
       post_err = Some(err);
     }
     if post_err.is_none() {
-      let mut min_next_id = rebuilt_non_btree_li
-        .iter()
-        .map(|idx| idx.index_id.get())
-        .max()
-        .unwrap_or(0);
-      let mut missing_idx_li: Vec<IndexMeta> = rebuilt_non_btree_li;
+      let mut min_next_id = 0;
+      let mut missing_idx_li: Vec<IndexMeta> = Vec::new();
       for parent_idx in &parent_meta.index_li {
         if child_embed.meta.index_li.iter().any(|c| {
           c.name

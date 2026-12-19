@@ -593,8 +593,7 @@ pub(super) async fn exec_create_index<B: KvClient>(
       } else {
         remap_index_for_child(&table_meta, target_meta, &new_index, None)?
       };
-      let spec =
-        compile_index_spec(target_meta, &target_idx)?.with_handle_kind(target_meta.handle_kind());
+      let spec = compile_index_spec(target_meta, &target_idx)?;
       let projection = spec.referenced_col_li();
       let mut cursor = TablePageCursor::new();
       loop {

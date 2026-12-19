@@ -243,6 +243,37 @@ async fn rekey_hnsw_after_commit<B: KvClient>(
   result
 }
 
+/// Inputs of one ATTACH PARTITION row rekey.
+pub(in super::super) struct AttachRekeyReq<'a, 'b, B: KvClient> {
+  pub(in super::super) engine: &'a EngineCtx<B>,
+  pub(in super::super) auth: &'a SessionIdentity,
+  pub(in super::super) bridge: Option<&'a BridgeCtx<'b, B>>,
+  pub(in super::super) old_meta: &'a TableMeta,
+  pub(in super::super) old_store: &'a TableStore,
+  pub(in super::super) new_meta: &'a TableMeta,
+  pub(in super::super) pk_col_li: &'a [ColId],
+  pub(in super::super) row_li: &'a [ChildRowPair],
+  pub(in super::super) budget: TimeoutBudget,
+}
+
+/// Rekeys attached partition rows through the shared two-phase path.
+pub(in super::super) async fn rekey_attached_rows_with_ctx<B: KvClient>(
+  req: AttachRekeyReq<'_, '_, B>,
+) -> PgResult<()> {
+  rekey_rows_with_ctx(RekeyRowsReq {
+    engine: req.engine,
+    auth: req.auth,
+    bridge: req.bridge,
+    old_meta: req.old_meta,
+    old_store: req.old_store,
+    new_meta: req.new_meta,
+    pk_col_li: req.pk_col_li,
+    row_li: req.row_li,
+    budget: req.budget,
+  })
+  .await
+}
+
 pub(super) async fn rekey_rows_with_ctx<B: KvClient>(req: RekeyRowsReq<'_, '_, B>) -> PgResult<()> {
   let RekeyRowsReq {
     engine,
