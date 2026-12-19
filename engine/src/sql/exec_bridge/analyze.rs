@@ -663,6 +663,26 @@ fn check_schema_usage_priv<B: KvClient>(
   ))
 }
 
+/// Test hook inserting one temporary schema owned by `owner_pid`.
+#[doc(hidden)]
+pub fn insert_temp_schema_for_test<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  owner_pid: u32,
+) -> SchemaId {
+  let schema_id = temp_schema_id(owner_pid);
+  engine.catalog.dir.borrow_mut().insert_schema(
+    auth.org_id,
+    anydb_plan::SchemaMeta {
+      schema_id,
+      db_id: auth.db_id,
+      name: hipstr::LocalHipStr::from(format!("pg_temp_{owner_pid}")),
+      owner_role_id: auth.role_id,
+    },
+  );
+  schema_id
+}
+
 /// Test hook for temp-schema USAGE authorization with an explicit backend pid.
 #[doc(hidden)]
 pub fn check_temp_schema_usage<B: KvClient>(

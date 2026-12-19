@@ -222,9 +222,9 @@ pub(super) fn build_view_scan_exec<B: KvClient>(
             let sub_rc = Rc::new(sub_plan);
             let sub_leaf = build_sub_leaf(SubLeafCfg {
               plan_rc: &sub_rc,
-              table_map: &table_map,
+              table_map,
               txn: Rc::clone(&txn),
-              param_owned: &param_owned,
+              param_owned,
               sys_host: sys_host.clone(),
             });
             let mut compiler =

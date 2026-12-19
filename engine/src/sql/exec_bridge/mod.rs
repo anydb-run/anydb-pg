@@ -74,9 +74,12 @@ use crate::{
 };
 
 #[doc(hidden)]
-pub mod analyze;
+pub use analyze::{check_temp_schema_usage, insert_temp_schema_for_test};
 #[doc(hidden)]
-pub mod ctx;
+pub use ctx::dag::compile_leaf_scan_dag;
+
+mod analyze;
+mod ctx;
 mod ctx_key;
 mod diag;
 mod dml_correlated;

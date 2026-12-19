@@ -17,20 +17,16 @@ use anydb_pg_err::SQLSTATE_INSUFFICIENT_PRIVILEGE;
 use anydb_pg_engine::{
   EngineCtx,
   auth::auth_lookup,
-  engine::temp_schema_id,
   sql::exec_bridge::{
-    analyze::check_temp_schema_usage,
-    ctx::dag::compile_leaf_scan_dag,
+    check_temp_schema_usage, compile_leaf_scan_dag, insert_temp_schema_for_test,
   },
 };
 use anydb_plan::{
-  ExprTy, PlanId, PlanIr, PlanNode, ScanNode, ScanRoute, SchemaMeta, Slot, SubqueryKind,
-  SubqueryRef,
+  ExprTy, PlanId, PlanIr, PlanNode, ScanNode, ScanRoute, Slot, SubqueryKind, SubqueryRef,
   opt::{PushdownPlan, REQ_TYPE_DAG, ReadStrategy, TiKvExec},
 };
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
-use hipstr::LocalHipStr;
 
 #[test]
 fn temp_schema_usage_allows_only_matching_backend_pid() {
@@ -54,16 +50,7 @@ fn temp_schema_usage_allows_only_matching_backend_pid() {
     let auth = auth_lookup(org, db, role).identity;
     let owner_pid = u32::try_from(auth.role_id.get()).unwrap_or(101);
     let other_pid = owner_pid.saturating_add(1);
-    let schema_id = temp_schema_id(owner_pid);
-    engine.catalog.dir.borrow_mut().insert_schema(
-      auth.org_id,
-      SchemaMeta {
-        schema_id,
-        db_id: auth.db_id,
-        name: LocalHipStr::from(format!("pg_temp_{owner_pid}")),
-        owner_role_id: auth.role_id,
-      },
-    );
+    let schema_id = insert_temp_schema_for_test(&engine, &auth, owner_pid);
     let role_id_li = [auth.role_id, RoleId::new(0)];
 
     let denied = check_temp_schema_usage(
