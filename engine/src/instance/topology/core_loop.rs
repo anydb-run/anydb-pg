@@ -1,5 +1,9 @@
 use super::*;
 use crate::{engine::drain_storage_rx, instance::renew};
+use anydb_usage::UsageTarget;
+
+/// Disk retention moves once per hour, so one sweep per hour is sufficient.
+const USAGE_SWEEP_INTERVAL_MS: u64 = HOUR_MS;
 
 /// Runs one SQL worker core.
 pub(super) async fn sql_core<B, Boot, Bf, W, Fut>(
@@ -220,6 +224,7 @@ where
   let usage_interval = Duration::from_millis(cfg.usage_flush_interval_ms.max(1));
   let mut last_prune_ms = unix_now_ms();
   let mut last_gc_ms = 0_u64;
+  let mut last_usage_sweep_ms = 0_u64;
   let mut last_node_lease_ms = 0_u64;
   let mut last_node_lease_ver = 0_u64;
   let mut cdc_backoff_ms = 0_u64;
@@ -478,6 +483,31 @@ where
             pinned(|| advance_gc_with_pd(engine.gc_queue(), &coord, pd, &backend, run)).await
           {
             log::warn!("anydb: infra GC advance failed: {err}");
+          }
+        }
+        // Only the lease holder prunes durable usage ledgers, so a follower
+        // core never races the leader's checkpoints and range deletes.
+        if last_usage_sweep_ms == 0
+          || now_ms.saturating_sub(last_usage_sweep_ms) >= USAGE_SWEEP_INTERVAL_MS
+        {
+          last_usage_sweep_ms = now_ms;
+          let min_hour = (now_ms / HOUR_MS)
+            .saturating_sub(u64::from(cfg.usage_hourly_retention_day).saturating_mul(24));
+          if min_hour > 0 {
+            let target_li = [UsageTarget::Sys, UsageTarget::Engine(EngineKind::Pg)];
+            if let Err(err) = pinned(|| {
+              usage_store.sweep_expired(
+                target_li,
+                0,
+                min_hour,
+                infra_rpc_budget(),
+                &usage_abort_tok,
+              )
+            })
+            .await
+            {
+              log::warn!("anydb: infra usage retention sweep failed: {err}");
+            }
           }
         }
       }
