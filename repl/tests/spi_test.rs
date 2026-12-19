@@ -787,3 +787,59 @@ fn cancelled_resumed_transaction_never_fabricates_a_commit() {
   );
   assert_eq!(sink.queued_cnt(), 0);
 }
+
+#[test]
+fn dropped_sink_cleanup_checks_the_creation_identity() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  let mut cfg = config();
+  cfg.owner_id = 11;
+  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  slot.temporary = true;
+  slot.session_id = 11;
+  slot.acquire(11, 1, 10_000_000).expect("acquire");
+  backend.seed_slot(&slot);
+  let sink = PgReplSink::new(backend.clone(), cfg, slot.clone(), setup());
+
+  // A replacement temporary slot reuses the name, session and lease epoch but
+  // carries a fresh creation generation.
+  let mut replaced = SlotState::new("slot_a", "pgoutput", 0);
+  replaced.temporary = true;
+  replaced.session_id = 11;
+  replaced.lease_epoch = slot.lease_epoch;
+  replaced.lease_owner = slot.lease_owner;
+  assert_ne!(replaced.creation_gen, slot.creation_gen);
+  backend.seed_slot(&replaced);
+  runtime.block_on(async {
+    drop(sink);
+    for _ in 0..8 {
+      hio::yield_now().await;
+    }
+  });
+  assert_eq!(backend.slot("slot_a"), replaced);
+  assert!(backend.delete_li().is_empty());
+}
+
+#[test]
+fn fenced_finish_checks_the_creation_identity() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  let mut cfg = config();
+  cfg.owner_id = 11;
+  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  slot.temporary = true;
+  slot.session_id = 11;
+  slot.acquire(11, 1, 10_000_000).expect("acquire");
+  backend.seed_slot(&slot);
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot.clone(), setup());
+
+  let mut replaced = SlotState::new("slot_a", "pgoutput", 0);
+  replaced.temporary = true;
+  replaced.session_id = 11;
+  replaced.lease_epoch = slot.lease_epoch;
+  replaced.lease_owner = slot.lease_owner;
+  backend.seed_slot(&replaced);
+  runtime.block_on(sink.persist_finish()).expect("finish");
+  assert_eq!(backend.slot("slot_a"), replaced);
+  assert!(backend.delete_li().is_empty());
+}

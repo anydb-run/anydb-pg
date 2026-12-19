@@ -15,16 +15,17 @@ use anydb_catalog::repl_slot_key;
 use ihash::hash64;
 
 use crate::{
+  backend::fresh_owner_id,
   error::{Error, Result},
   lsn::{LsnTsoCodec, lsn_text},
   reader::Reader,
 };
 
 /// Layout version of a persisted slot row.
-const SLOT_FORMAT: u8 = 1;
+const SLOT_FORMAT: u8 = 2;
 
 /// Fixed prefix before the variable-length slot name and plugin.
-const SLOT_FIXED_LEN: usize = 1 + 8 * 8 + 2 + 2 + 1;
+const SLOT_FIXED_LEN: usize = 1 + 8 * 10 + 2 + 2 + 1;
 
 /// PostgreSQL `NAMEDATALEN - 1` byte limit for a slot name.
 pub const MAX_IDENT_LEN: usize = 63;
@@ -38,6 +39,10 @@ pub struct SlotState {
   pub plugin: String,
   /// Stable 64-bit slot identity used by the catalog key.
   pub slot_id: u64,
+  /// Non-reusable creation generation persisted for stale cleanup fencing.
+  pub creation_gen: u64,
+  /// Owning session of a temporary slot; zero for persistent slots.
+  pub session_id: u64,
   /// Monotonic lease epoch; every acquisition increments it.
   pub lease_epoch: u64,
   /// Current lease owner, zero when released.
@@ -70,6 +75,8 @@ impl SlotState {
       name: name.to_owned(),
       plugin: plugin.to_owned(),
       slot_id: slot_id(name),
+      creation_gen: fresh_owner_id(),
+      session_id: 0,
       lease_epoch: 0,
       lease_owner: 0,
       lease_until_ms: 0,
@@ -160,6 +167,8 @@ impl SlotState {
     out.push(SLOT_FORMAT);
     for value in [
       self.slot_id,
+      self.creation_gen,
+      self.session_id,
       self.lease_epoch,
       self.lease_owner,
       self.lease_until_ms,
@@ -186,6 +195,8 @@ impl SlotState {
     }
     let next = |r: &mut Reader<'_>| r.u64().ok_or(Error::Corrupt("slot truncated"));
     let slot_id = next(&mut r)?;
+    let creation_gen = next(&mut r)?;
+    let session_id = next(&mut r)?;
     let lease_epoch = next(&mut r)?;
     let lease_owner = next(&mut r)?;
     let lease_until_ms = next(&mut r)?;
@@ -203,6 +214,8 @@ impl SlotState {
       name,
       plugin,
       slot_id,
+      creation_gen,
+      session_id,
       lease_epoch,
       lease_owner,
       lease_until_ms,
@@ -214,6 +227,44 @@ impl SlotState {
       failover: flag & 0x02 != 0,
       temporary: flag & 0x04 != 0,
     })
+  }
+}
+
+/// Durable identity of one slot creation, saved by cleanup lists and guards.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct SlotIdentity {
+  /// Slot name resolving the catalog key.
+  pub(crate) name: String,
+  /// Stable name hash stored in the row.
+  pub(crate) slot_id: u64,
+  /// Non-reusable creation generation.
+  pub(crate) creation_gen: u64,
+  /// Owning session of a temporary slot.
+  pub(crate) session_id: u64,
+  /// Whether the saved slot was temporary.
+  pub(crate) temporary: bool,
+}
+
+impl SlotIdentity {
+  /// Captures the identity of `state`.
+  pub(crate) fn of(state: &SlotState) -> Self {
+    Self {
+      name: state.name.clone(),
+      slot_id: state.slot_id,
+      creation_gen: state.creation_gen,
+      session_id: state.session_id,
+      temporary: state.temporary,
+    }
+  }
+
+  /// Whether `state` is still the exact slot creation this identity captured.
+  #[inline]
+  pub(crate) fn matches(&self, state: &SlotState) -> bool {
+    self.name == state.name
+      && self.slot_id == state.slot_id
+      && self.creation_gen == state.creation_gen
+      && self.session_id == state.session_id
+      && self.temporary == state.temporary
   }
 }
 

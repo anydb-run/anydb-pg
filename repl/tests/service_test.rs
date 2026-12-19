@@ -515,3 +515,277 @@ fn temp_slot_delete_keeps_safe_point_when_cas_loses() {
     assert_eq!(backend.del_safe_li().len(), 1);
   });
 }
+
+#[test]
+fn stale_cleanup_preserves_recreated_persistent_slot() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  backend.set_tso(1_000);
+  let mut first_cfg = config();
+  first_cfg.owner_id = 11;
+  let mut second_cfg = config();
+  second_cfg.owner_id = 22;
+  let mut first = PgReplService::new(backend.clone(), first_cfg);
+  let mut second = PgReplService::new(backend.clone(), second_cfg);
+  let session = session(true);
+  let abort = AbortSource::new().token();
+  let key = slot_key(1, 1, "slot_x");
+  let snapshot = snapshot_key(1, 1, "slot_x");
+  runtime.block_on(async {
+    first
+      .handle_command(
+        &session,
+        "CREATE_REPLICATION_SLOT \"slot_x\" TEMPORARY LOGICAL pgoutput (SNAPSHOT 'export')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("create temporary");
+    let old = SlotState::decode(&backend.stored(&key).expect("old slot")).expect("decode old");
+    assert!(old.temporary);
+    assert_eq!(old.session_id, 11);
+
+    backend.set_tso(2_000);
+    let outcome = second
+      .handle_command(
+        &session,
+        "DROP_REPLICATION_SLOT slot_x",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("drop temporary");
+    drop(outcome);
+    assert!(backend.stored(&key).is_none());
+
+    backend.set_tso(3_000);
+    let outcome = second
+      .handle_command(
+        &session,
+        "CREATE_REPLICATION_SLOT \"slot_x\" LOGICAL pgoutput (SNAPSHOT 'export')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("recreate persistent");
+    drop(outcome);
+    let recreated =
+      SlotState::decode(&backend.stored(&key).expect("recreated slot")).expect("decode new");
+    assert!(!recreated.temporary);
+    assert_eq!(recreated.session_id, 0);
+    assert_ne!(recreated.creation_gen, old.creation_gen);
+    let recreated_snapshot = backend.stored(&snapshot).expect("recreated snapshot");
+
+    let outcome = second
+      .handle_command(
+        &session,
+        "START_REPLICATION SLOT slot_x LOGICAL 0/0 (proto_version '4', origin 'none')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("start recreated");
+    let ReplOutcome::Stream(mut stream) = outcome else {
+      panic!("expected stream");
+    };
+    let leased_raw = backend.stored(&key).expect("leased slot");
+    let leased = SlotState::decode(&leased_raw).expect("decode leased");
+    assert_eq!(leased.lease_owner, 22);
+    assert_ne!(leased.lease_epoch, 0);
+
+    let safe_before = backend.safe_li();
+    let del_before = backend.del_safe_li();
+    first.cleanup().await;
+    assert_eq!(backend.stored(&key), Some(leased_raw));
+    assert_eq!(backend.stored(&snapshot), Some(recreated_snapshot));
+    let after = SlotState::decode(&backend.stored(&key).expect("slot survived")).expect("decode");
+    assert_eq!(after.lease_owner, 22);
+    assert_eq!(after.creation_gen, recreated.creation_gen);
+    assert_eq!(backend.safe_li(), safe_before);
+    assert_eq!(backend.del_safe_li(), del_before);
+    stream.finish(&abort).await.expect("finish");
+  });
+}
+
+#[test]
+fn stale_cleanup_preserves_recreated_temporary_slot() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  backend.set_tso(1_000);
+  let mut first_cfg = config();
+  first_cfg.owner_id = 11;
+  let mut second_cfg = config();
+  second_cfg.owner_id = 22;
+  let mut first = PgReplService::new(backend.clone(), first_cfg);
+  let mut second = PgReplService::new(backend.clone(), second_cfg);
+  let session = session(true);
+  let abort = AbortSource::new().token();
+  let key = slot_key(1, 1, "slot_y");
+  let snapshot = snapshot_key(1, 1, "slot_y");
+  runtime.block_on(async {
+    first
+      .handle_command(
+        &session,
+        "CREATE_REPLICATION_SLOT \"slot_y\" TEMPORARY LOGICAL pgoutput (SNAPSHOT 'export')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("create old temporary");
+    let old = SlotState::decode(&backend.stored(&key).expect("old slot")).expect("decode old");
+
+    backend.set_tso(2_000);
+    let outcome = second
+      .handle_command(
+        &session,
+        "DROP_REPLICATION_SLOT slot_y",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("drop old temporary");
+    drop(outcome);
+    backend.set_tso(3_000);
+    let outcome = second
+      .handle_command(
+        &session,
+        "CREATE_REPLICATION_SLOT \"slot_y\" TEMPORARY LOGICAL pgoutput (SNAPSHOT 'export')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("create new temporary");
+    drop(outcome);
+    let recreated =
+      SlotState::decode(&backend.stored(&key).expect("recreated slot")).expect("decode new");
+    assert!(recreated.temporary);
+    assert_eq!(recreated.session_id, 22);
+    assert_ne!(recreated.creation_gen, old.creation_gen);
+    let recreated_snapshot = backend.stored(&snapshot).expect("recreated snapshot");
+
+    let outcome = second
+      .handle_command(
+        &session,
+        "START_REPLICATION SLOT slot_y LOGICAL 0/0 (proto_version '4', origin 'none')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("start new temporary");
+    let ReplOutcome::Stream(mut stream) = outcome else {
+      panic!("expected stream");
+    };
+    let leased_raw = backend.stored(&key).expect("leased slot");
+    let leased = SlotState::decode(&leased_raw).expect("decode leased");
+    assert_eq!(leased.lease_owner, 22);
+
+    let safe_before = backend.safe_li();
+    let del_before = backend.del_safe_li();
+    first.cleanup().await;
+    assert_eq!(backend.stored(&key), Some(leased_raw));
+    assert_eq!(backend.stored(&snapshot), Some(recreated_snapshot));
+    let after = SlotState::decode(&backend.stored(&key).expect("slot survived")).expect("decode");
+    assert_eq!(after.lease_owner, 22);
+    assert_eq!(after.session_id, 22);
+    assert_eq!(backend.safe_li(), safe_before);
+    assert_eq!(backend.del_safe_li(), del_before);
+
+    stream.finish(&abort).await.expect("finish new temporary");
+    assert!(backend.stored(&key).is_none());
+    assert!(backend.stored(&snapshot).is_none());
+  });
+}
+
+#[test]
+fn disconnect_drops_only_own_temporary_slot() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  backend.set_tso(1_000);
+  let mut first_cfg = config();
+  first_cfg.owner_id = 11;
+  let mut second_cfg = config();
+  second_cfg.owner_id = 22;
+  let mut first = PgReplService::new(backend.clone(), first_cfg);
+  let mut second = PgReplService::new(backend.clone(), second_cfg);
+  let session = session(true);
+  let abort = AbortSource::new().token();
+  runtime.block_on(async {
+    first
+      .handle_command(
+        &session,
+        "CREATE_REPLICATION_SLOT \"slot_mine\" TEMPORARY LOGICAL pgoutput (SNAPSHOT 'export')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("create mine");
+    second
+      .handle_command(
+        &session,
+        "CREATE_REPLICATION_SLOT \"slot_other\" TEMPORARY LOGICAL pgoutput (SNAPSHOT 'export')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("create other");
+    first.cleanup().await;
+    assert!(backend.stored(&slot_key(1, 1, "slot_mine")).is_none());
+    assert!(backend.stored(&snapshot_key(1, 1, "slot_mine")).is_none());
+    assert!(backend.stored(&slot_key(1, 1, "slot_other")).is_some());
+    assert!(backend.stored(&snapshot_key(1, 1, "slot_other")).is_some());
+    second.cleanup().await;
+    assert!(backend.stored(&slot_key(1, 1, "slot_other")).is_none());
+    assert!(backend.stored(&snapshot_key(1, 1, "slot_other")).is_none());
+  });
+}
+
+#[test]
+fn another_session_cannot_take_over_temporary_slot() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  backend.set_tso(1_000);
+  let mut first_cfg = config();
+  first_cfg.owner_id = 11;
+  let mut second_cfg = config();
+  second_cfg.owner_id = 22;
+  let mut first = PgReplService::new(backend.clone(), first_cfg);
+  let mut second = PgReplService::new(backend.clone(), second_cfg);
+  let session = session(true);
+  let abort = AbortSource::new().token();
+  runtime.block_on(async {
+    first
+      .handle_command(
+        &session,
+        "CREATE_REPLICATION_SLOT \"slot_own\" TEMPORARY LOGICAL pgoutput (SNAPSHOT 'export')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("create own temporary");
+    assert!(
+      second
+        .handle_command(
+          &session,
+          "START_REPLICATION SLOT slot_own LOGICAL 0/0 (proto_version '4', origin 'none')",
+          TimeoutBudget::empty(),
+          &abort,
+        )
+        .await
+        .is_err()
+    );
+    let outcome = first
+      .handle_command(
+        &session,
+        "START_REPLICATION SLOT slot_own LOGICAL 0/0 (proto_version '4', origin 'none')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("own session starts temporary");
+    let ReplOutcome::Stream(mut stream) = outcome else {
+      panic!("expected stream");
+    };
+    assert_eq!(stream.slot().session_id, 11);
+    stream.finish(&abort).await.expect("finish");
+  });
+}

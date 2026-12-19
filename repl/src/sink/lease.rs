@@ -15,7 +15,7 @@ use crate::{
   error::{Error, Result},
   lsn::LsnTsoCodec,
   sink::{PgReplSink, ReplBackend, now_ms},
-  slot::{SlotState, safe_point},
+  slot::{SlotIdentity, SlotState, safe_point},
   snapshot::snapshot_key,
 };
 
@@ -81,7 +81,10 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
 
   /// Fails when another worker replaced this stream's lease.
   fn check_fence(&self, persisted: &SlotState) -> Result<()> {
-    if persisted.lease_epoch != self.slot.lease_epoch
+    if persisted.creation_gen != self.slot.creation_gen
+      || persisted.session_id != self.slot.session_id
+      || persisted.temporary != self.slot.temporary
+      || persisted.lease_epoch != self.slot.lease_epoch
       || persisted.lease_owner != self.slot.lease_owner
     {
       return Err(Error::LeaseFenced(
@@ -113,7 +116,10 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       return Ok(());
     };
     let persisted = SlotState::decode(&raw)?;
-    if persisted.lease_epoch != self.slot.lease_epoch
+    if persisted.creation_gen != self.slot.creation_gen
+      || persisted.session_id != self.slot.session_id
+      || persisted.temporary != self.slot.temporary
+      || persisted.lease_epoch != self.slot.lease_epoch
       || persisted.lease_owner != self.slot.lease_owner
     {
       self.release_lease();
@@ -221,6 +227,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
 pub(super) struct SlotLeaseGuard<B: ReplBackend + 'static> {
   backend: B,
   slot_key: Vec<u8>,
+  identity: SlotIdentity,
   lease_epoch: u64,
   lease_owner: u64,
   service_id: String,
@@ -240,6 +247,7 @@ impl<B: ReplBackend + 'static> SlotLeaseGuard<B> {
     super::owns_lease(slot).then(|| Self {
       backend: backend.clone(),
       slot_key: slot_key.to_vec(),
+      identity: SlotIdentity::of(slot),
       lease_epoch: slot.lease_epoch,
       lease_owner: slot.lease_owner,
       service_id: service_id.to_owned(),
@@ -269,6 +277,7 @@ impl<B: ReplBackend + 'static> Drop for SlotLeaseGuard<B> {
     }
     let backend = self.backend.clone();
     let key = self.slot_key.clone();
+    let identity = self.identity.clone();
     let lease_epoch = self.lease_epoch;
     let lease_owner = self.lease_owner;
     let service_id = self.service_id.clone();
@@ -280,7 +289,10 @@ impl<B: ReplBackend + 'static> Drop for SlotLeaseGuard<B> {
       let Ok(persisted) = SlotState::decode(&raw) else {
         return;
       };
-      if persisted.lease_epoch != lease_epoch || persisted.lease_owner != lease_owner {
+      if !identity.matches(&persisted)
+        || persisted.lease_epoch != lease_epoch
+        || persisted.lease_owner != lease_owner
+      {
         return;
       }
       if let Some(snapshot) = snapshot {

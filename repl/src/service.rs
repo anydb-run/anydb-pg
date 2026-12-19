@@ -22,7 +22,7 @@ use crate::{
   error::{Error, Result},
   lsn::{LsnTsoCodec, lsn_text, system_id},
   publisher::{PgReplStream, StreamSetup},
-  slot::{SlotState, safe_point, service_id, slot_key, validate_ident},
+  slot::{SlotIdentity, SlotState, safe_point, service_id, slot_key, validate_ident},
   snapshot::{SnapshotAction, SnapshotRecord, snapshot_key},
 };
 
@@ -34,8 +34,8 @@ pub struct PgReplService<B: ReplBackend + 'static> {
   backend: B,
   cfg: ReplConfig,
   row_li: Vec<Vec<Option<Vec<u8>>>>,
-  /// Temporary slots created by this connection, dropped on disconnect.
-  temporary_slot_li: Vec<String>,
+  /// Temporary slot creations of this connection, dropped on disconnect.
+  temporary_slot_li: Vec<SlotIdentity>,
 }
 
 impl<B: ReplBackend + 'static> PgReplService<B> {
@@ -52,20 +52,23 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
 
   /// Drops every temporary slot this connection created.
   pub async fn cleanup_temporary_slot_li(&mut self) {
-    let name_li = take(&mut self.temporary_slot_li);
-    for name in name_li {
-      let _ = self.delete_slot_row(&name).await;
+    let identity_li = take(&mut self.temporary_slot_li);
+    for identity in identity_li {
+      let _ = self.delete_temporary_slot(&identity).await;
     }
   }
 
-  /// Deletes one slot row and its snapshot without the liveness check.
-  async fn delete_slot_row(&mut self, name: &str) -> Result<()> {
-    let key = slot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name);
+  /// Deletes one temporary slot only while its saved creation identity lives.
+  async fn delete_temporary_slot(&mut self, identity: &SlotIdentity) -> Result<()> {
+    let key = slot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), &identity.name);
     let Some(raw) = self.backend.get(&key).await? else {
       return Ok(());
     };
     let state = SlotState::decode(&raw)?;
-    let snapshot = snapshot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name);
+    if !identity.matches(&state) {
+      return Ok(());
+    }
+    let snapshot = snapshot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), &identity.name);
     let write_li = [
       ReplWrite::Delete { key: key.clone() },
       ReplWrite::Delete { key: snapshot },
@@ -174,6 +177,7 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     state.two_phase = req.option.two_phase;
     state.failover = req.option.failover;
     state.temporary = req.temporary;
+    state.session_id = if req.temporary { self.cfg.owner_id } else { 0 };
     state.snapshot_ts = snapshot_ts;
 
     let snapshot = (req.option.snapshot == SnapshotAction::Export).then(|| {
@@ -240,7 +244,7 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
       return Err(err);
     }
     if req.temporary {
-      self.temporary_slot_li.push(name.to_owned());
+      self.temporary_slot_li.push(SlotIdentity::of(&state));
     }
 
     let consistent_point = lsn_text(state.confirmed_flush_lsn);
@@ -296,7 +300,9 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
       state.slot_id,
     );
     self.backend.delete_service_safe_point(&service).await?;
-    self.temporary_slot_li.retain(|saved| saved != name);
+    self
+      .temporary_slot_li
+      .retain(|saved| !saved.matches(&state));
     Ok(())
   }
 
@@ -345,6 +351,9 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     let mut acquired = None;
     for _ in 0..LEASE_ATTEMPT_CNT {
       let mut state = self.load_slot(name).await?;
+      if state.temporary && state.session_id != self.cfg.owner_id {
+        return Err(Error::SlotInUse(name.to_owned()));
+      }
       if req.option.two_phase && !state.two_phase {
         return Err(Error::Protocol(
           "two_phase requires a replication slot created with two_phase enabled".into(),
