@@ -370,7 +370,7 @@ async fn clone_table_li<B: KvClient>(
     .collect();
   let mut id_map = HashMap::with_capacity(table_li.len());
   let cfg = SqlTxnCfg::new().with_budget(budget);
-  let mut txn = open_ephemeral_txn(engine, cfg).await?;
+  let mut txn = open_ephemeral_txn(engine, org_id, dst_db_id, cfg).await?;
   for (table_name, embed) in table_li {
     let mut column_li = embed.meta.column_li.clone();
     for column in &mut column_li {
@@ -521,6 +521,12 @@ async fn copy_table_rows<B: KvClient>(
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   let projection = src_store.full_projection();
   let pair_li = scan_table_all(txn, &src_store, &projection).await?;
+  if !pair_li.is_empty() {
+    txn
+      .ensure_write_xid()
+      .await
+      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+  }
   for (_, value_li) in pair_li {
     let handle = row_handle_for_insert(engine, dst_meta, &value_li, budget).await?;
     dst_store
@@ -532,12 +538,15 @@ async fn copy_table_rows<B: KvClient>(
 
 async fn open_ephemeral_txn<B: KvClient>(
   engine: &EngineCtx<B>,
+  org_id: OrgId,
+  db_id: DatabaseId,
   cfg: SqlTxnCfg,
 ) -> PgResult<SqlTxn<B>> {
   let mut txn = SqlTxn::begin(engine.backend.clone(), cfg)
     .await
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   engine.attach_schema_validator(&mut txn);
+  engine.attach_txid_allocator(&mut txn, org_id, db_id);
   Ok(txn)
 }
 

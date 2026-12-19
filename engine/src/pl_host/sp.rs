@@ -288,6 +288,11 @@ impl<B: KvClient> EmbedRoutineHost<B> {
       .await
       .map_err(store_diag)?;
     self.engine.attach_schema_validator(&mut txn);
+    let (org_id, db_id) = {
+      let auth = self.auth.borrow();
+      (auth.org_id, auth.db_id)
+    };
+    self.engine.attach_txid_allocator(&mut txn, org_id, db_id);
     Ok(txn)
   }
 

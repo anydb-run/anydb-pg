@@ -108,6 +108,10 @@ impl<B: KvClient> EmbedInboundSink<B> {
       {
         let txn_rc = self.ensure_txn_rc().await?;
         let mut txn = txn_rc.lock().await;
+        txn
+          .ensure_write_xid()
+          .await
+          .map_err(|err| ReplError::Hook(err.to_string()))?;
         target_store
           .insert(&mut *txn, &write_handle, &target_val_li)
           .map_err(|err| ReplError::Hook(err.to_string()))?;
@@ -208,6 +212,10 @@ impl<B: KvClient> EmbedInboundSink<B> {
             )));
           }
         } else {
+          txn
+            .ensure_write_xid()
+            .await
+            .map_err(|err| ReplError::Hook(err.to_string()))?;
           let handle =
             Self::delete_locked_row(&mut *txn, &locked, &store, &leaf_li, &meta.name, "UPDATE")
               .await?;

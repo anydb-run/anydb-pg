@@ -8,7 +8,7 @@
 
 use anydb_autoid::AutoIdKey;
 use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, Tso, UserId};
-use anydb_catalog::CatalogInvalidation;
+use anydb_catalog::{AUTOID_KIND_TXID, CatalogInvalidation};
 use anydb_cdc::{CdcChange, InvalidationKey, WatchEvent, WatchPayload};
 use anydb_kv::KvClient;
 use anydb_org::{OrgInvalidation, OrgInvalidationTarget, UserRecord, parse_user_key};
@@ -223,13 +223,19 @@ impl<B: KvClient> EngineCtx<B> {
       kind,
       object_id,
       sub_id,
-      watermark: Some(watermark),
+      watermark,
     } = key
     {
-      let auto_key = AutoIdKey::from_raw(org_id.get(), db_id.get(), kind, object_id, sub_id);
-      self.invalidate_auto_id_seq_if_below(auto_key, watermark, commit_ts);
-      self.note_control_ts(commit_ts);
-      return;
+      if kind == AUTOID_KIND_TXID {
+        self.note_control_ts(commit_ts);
+        return;
+      }
+      if let Some(watermark) = watermark {
+        let auto_key = AutoIdKey::from_raw(org_id.get(), db_id.get(), kind, object_id, sub_id);
+        self.invalidate_auto_id_seq_if_below(auto_key, watermark, commit_ts);
+        self.note_control_ts(commit_ts);
+        return;
+      }
     }
     self.apply_runtime_invalidation(RuntimeInvalidation::from_key(key, commit_ts));
   }
@@ -353,12 +359,14 @@ impl<B: KvClient> EngineCtx<B> {
         sub_id,
         watermark,
       } => {
-        let auto_key = AutoIdKey::from_raw(org_id.get(), db_id.get(), kind, object_id, sub_id);
-        match watermark {
-          Some(wm) => {
-            self.invalidate_auto_id_seq_if_below(auto_key, wm, ts);
+        if kind != AUTOID_KIND_TXID {
+          let auto_key = AutoIdKey::from_raw(org_id.get(), db_id.get(), kind, object_id, sub_id);
+          match watermark {
+            Some(wm) => {
+              self.invalidate_auto_id_seq_if_below(auto_key, wm, ts);
+            }
+            None => self.invalidate_auto_id_seq(auto_key),
           }
-          None => self.invalidate_auto_id_seq(auto_key),
         }
         self.db_epoch(org_id, db_id)
       }

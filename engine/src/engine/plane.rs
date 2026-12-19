@@ -14,6 +14,9 @@ use hio::sync::Mutex;
 use super::*;
 use crate::sql::CachedPlanEntry;
 
+/// Core-local cache of durable write transaction-id allocators keyed by database.
+pub(crate) type TxIdAllocMap<B> = HashMap<(OrgId, DatabaseId), Rc<TxIdAllocator<B>>>;
+
 /// Resident catalog, allocators and open stores of one core.
 pub(crate) struct CatalogPlane<B: KvClient> {
   /// Catalog bound to this core's TiKV client.
@@ -26,6 +29,8 @@ pub(crate) struct CatalogPlane<B: KvClient> {
   pub(crate) auto_id: Rc<AutoIdCache<B>>,
   /// Cluster-global identifier allocator over `SYS_AUTOID`.
   pub(crate) sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<B>>>,
+  /// Per-database durable write transaction-id allocators cached on this core.
+  pub(crate) txid_alloc_map: RefCell<TxIdAllocMap<B>>,
   /// Table stores opened by DDL and DML of this core.
   pub(crate) table_store: RefCell<HashMap<TableId, TableStore>>,
   /// Shared online DDL executor of this core, created on first use.

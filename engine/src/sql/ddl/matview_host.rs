@@ -490,7 +490,12 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
     if !req.delete_key_li.is_empty() || !req.update_li.is_empty() || !req.insert_li.is_empty() {
       let mut txn = self
         .engine
-        .begin_aux_txn_with_owner(budget, self.auth.user_id.map(UserId::get))
+        .begin_aux_txn_for_db(
+          self.org_id,
+          self.db_id,
+          budget,
+          self.auth.user_id.map(UserId::get),
+        )
         .await
         .map_err(|err| embed_to_ddl(err, req.view_id, req.expected_refresh_epoch))?;
       for key_suffix in &req.delete_key_li {

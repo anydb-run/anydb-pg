@@ -707,7 +707,12 @@ async fn populate_staging_rows<B: KvClient>(
       last_renew = Instant::now();
     }
     let mut txn = engine
-      .begin_aux_txn_with_owner(budget, auth.user_id.map(UserId::get))
+      .begin_aux_txn_for_db(
+        auth.org_id,
+        auth.db_id,
+        budget,
+        auth.user_id.map(UserId::get),
+      )
       .await
       .map_err(store_diag)?;
     let mut staged_li = Vec::with_capacity(chunk.len());

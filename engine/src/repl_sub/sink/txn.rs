@@ -58,9 +58,11 @@ impl<B: KvClient> EmbedInboundSink<B> {
     let cfg = SqlTxnCfg::new()
       .with_txn_source(txn_source)
       .with_budget(TimeoutBudget::empty());
-    SqlTxn::begin(self.backend.clone(), cfg)
+    let mut txn = SqlTxn::begin(self.backend.clone(), cfg)
       .await
-      .map_err(|err| ReplError::Backend(err.to_string()))
+      .map_err(|err| ReplError::Backend(err.to_string()))?;
+    txn.attach_txid_allocator(Rc::clone(&self.txid_alloc));
+    Ok(txn)
   }
 
   async fn start_trigger_runner(&mut self, txn: Rc<Mutex<SqlTxn<B>>>) -> ReplResult<()> {

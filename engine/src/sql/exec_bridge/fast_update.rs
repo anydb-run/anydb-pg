@@ -488,6 +488,9 @@ async fn begin_fast_txn<B: KvClient>(ctx: &BridgeCtx<'_, B>) -> PgResult<SqlTxn<
     .await
     .map_err(store_error_diag)?;
   ctx.engine.attach_schema_validator(&mut txn);
+  ctx
+    .engine
+    .attach_txid_allocator(&mut txn, ctx.auth.org_id, ctx.auth.db_id);
   Ok(txn)
 }
 /// Evaluates the predicate and assignments against one decoded row.

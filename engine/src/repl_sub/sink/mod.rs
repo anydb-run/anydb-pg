@@ -2,6 +2,7 @@
 
 use anydb_autoid::{SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::TableId;
+use anydb_catalog::TxIdAllocator;
 use anydb_kv::KvClient;
 use anydb_trigger::RowImage;
 use hio::sync::Mutex;
@@ -41,6 +42,8 @@ pub struct EmbedInboundSink<B: KvClient = TiKvClient> {
   auto_id: Rc<AutoIdCache<B>>,
   /// Cluster-global allocator for synthetic row handles of primary-key-less tables.
   row_id_alloc: Option<Rc<SysIdAllocator<TiKvAutoIdStore<B>>>>,
+  /// Per-database durable write transaction-id allocator.
+  txid_alloc: Rc<TxIdAllocator<B>>,
   /// HNSW graph mutations staged until the inbound transaction commits.
   hnsw_pending: Rc<RefCell<HnswBuffer>>,
   /// Replication-role filter applied to inbound trigger firing.
@@ -79,6 +82,11 @@ impl<B: KvClient> EmbedInboundSink<B> {
     db_id: DatabaseId,
     auto_id: Rc<AutoIdCache<B>>,
   ) -> Self {
+    let txid_alloc = Rc::new(TxIdAllocator::new(
+      storage.backend.clone(),
+      org_id.get(),
+      db_id.get(),
+    ));
     Self {
       backend: storage.backend,
       dir,
@@ -91,6 +99,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       tier2: Tier2State::new(),
       auto_id,
       row_id_alloc: None,
+      txid_alloc,
       hnsw_pending: Rc::new(RefCell::new(HnswBuffer::default())),
       repl_role: ReplRole::Origin,
       trigger_cfg: None,
@@ -118,6 +127,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
   #[must_use]
   pub fn with_trigger_host(mut self, engine: Rc<EngineCtx<B>>, auth: SessionIdentity) -> Self {
     let session_id = engine.tier2.new_session();
+    self.txid_alloc = engine.txid_allocator(self.org_id, self.db_id);
     self.trigger_cfg = Some(TriggerCfg {
       engine,
       auth,

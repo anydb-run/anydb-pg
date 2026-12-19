@@ -321,6 +321,7 @@ pub(super) async fn rekey_rows_with_ctx<B: KvClient>(req: RekeyRowsReq<'_, '_, B
     let mut eph = SqlTxn::begin(engine.backend.clone(), cfg)
       .await
       .map_err(store_diag)?;
+    engine.attach_txid_allocator(&mut eph, new_meta.org_id, new_meta.db_id);
     let handle_pair_li = apply_rekey_in_txn(
       engine,
       auth,
@@ -408,6 +409,7 @@ pub(in crate::sql::ddl) async fn rekey_back_to_implicit<B: KvClient>(
     let mut eph = SqlTxn::begin(engine.backend.clone(), cfg)
       .await
       .map_err(store_diag)?;
+    engine.attach_txid_allocator(&mut eph, implicit_meta.org_id, implicit_meta.db_id);
     let handle_pair_li = apply_rekey_back_in_txn(
       ApplyRekeyBackReq {
         ctx: RekeyCtx {
@@ -477,6 +479,7 @@ pub(super) async fn apply_rekey_back_in_txn<B: KvClient>(
   // example when primary keys cross the implicit row ids), so a single
   // delete-then-insert loop would remove the row or index entry written for a
   // previously processed row.
+  txn.ensure_write_xid().await.map_err(store_diag)?;
   for ((_, val_li), (old_handle, _)) in row_li.iter().zip(&handle_pair_li) {
     let _ = pk_store.delete(txn, old_handle).await.map_err(store_diag)?;
     if !sec_spec_li.is_empty() {
@@ -566,6 +569,7 @@ pub(super) async fn apply_rekey_in_txn<B: KvClient>(
       })?;
     handle_pair_li.push((old_handle, new_handle));
   }
+  txn.ensure_write_xid().await.map_err(store_diag)?;
   for ((_, val_li), (old_handle, _)) in row_li.iter().zip(&handle_pair_li) {
     let _ = old_store
       .delete(txn, old_handle)

@@ -526,6 +526,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .await
       .map_err(store_diag)?;
     self.engine.attach_schema_validator(&mut txn);
+    self
+      .engine
+      .attach_txid_allocator(&mut txn, self.identity.auth.org_id, self.identity.auth.db_id);
     if isolation.is_serializable() {
       self
         .engine

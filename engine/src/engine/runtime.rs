@@ -185,6 +185,49 @@ impl<B: KvClient> EngineCtx<B> {
     Ok(txn)
   }
 
+  /// Opens one auxiliary write transaction bound to `(org_id, db_id)` with an
+  /// allocated durable write transaction identifier.
+  ///
+  /// # Errors
+  ///
+  /// Returns the transaction-begin or transaction-id allocation failure.
+  pub async fn begin_aux_txn_for_db(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+    owner: Option<u64>,
+  ) -> Result<SqlTxn<B>> {
+    let mut txn = self.begin_aux_txn_with_owner(budget, owner).await?;
+    self.attach_txid_allocator(&mut txn, org_id, db_id);
+    txn.ensure_write_xid().await?;
+    Ok(txn)
+  }
+
+  /// Returns this core's cached durable write-xid allocator for `(org_id, db_id)`.
+  pub(crate) fn txid_allocator(&self, org_id: OrgId, db_id: DatabaseId) -> Rc<TxIdAllocator<B>> {
+    let key = (org_id, db_id);
+    if let Some(alloc) = self.catalog.txid_alloc_map.borrow().get(&key) {
+      return Rc::clone(alloc);
+    }
+    let alloc = Rc::new(TxIdAllocator::new(
+      self.store.sys_backend.clone(),
+      org_id.get(),
+      db_id.get(),
+    ));
+    self
+      .catalog
+      .txid_alloc_map
+      .borrow_mut()
+      .insert(key, Rc::clone(&alloc));
+    alloc
+  }
+
+  /// Binds a transaction to the durable write-xid allocator of `(org_id, db_id)`.
+  pub(crate) fn attach_txid_allocator(&self, txn: &mut SqlTxn<B>, org_id: OrgId, db_id: DatabaseId) {
+    txn.attach_txid_allocator(self.txid_allocator(org_id, db_id));
+  }
+
   /// Replaces the core's plugin configuration from a Rust [`PluginSet`].
   ///
   /// # Errors
@@ -265,6 +308,7 @@ impl<B: KvClient> EngineCtx<B> {
       acl: RefCell::new(PgAclState::default()),
       auto_id,
       sys_id,
+      txid_alloc_map: RefCell::new(HashMap::default()),
       table_store: RefCell::new(HashMap::default()),
       ddl_exec: RefCell::new(None),
       sequence: Rc::new(RefCell::new(SequenceState::new())),
