@@ -1,8 +1,8 @@
 //! Compute-node lease heartbeats and cluster view refresh.
 
-use anydb_catalog::{CATALOG_SCAN_PAGE_ROW_MAX, scan_range_page_req};
+use anydb_catalog::{CATALOG_SCAN_PAGE_ROW_MAX, parse_repl_slot_key, scan_range_page_req};
 
-use super::{activity::parse_repl_slot_key, *};
+use super::*;
 
 impl<B: KvClient> EngineCtx<B> {
   /// Publishes this node's lease when its applied control watermark advanced.
@@ -19,7 +19,7 @@ impl<B: KvClient> EngineCtx<B> {
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let applied_ver = self.applied_control_ts();
+    let applied_ver = self.node_applied_control_ts();
     // A starting or ending explicit transaction must reach the cluster lease
     // promptly, otherwise the safe point can pass a snapshot still in use.
     let oldest = self.oldest_active_start_ts();
@@ -51,7 +51,7 @@ impl<B: KvClient> EngineCtx<B> {
       node_id,
       owner_id: LeaseOwnerId::new(self.node_owner_raw()),
       expire_ts_ms: 0,
-      applied_control_ts: self.applied_control_ts(),
+      applied_control_ts: self.node_applied_control_ts(),
       oldest_active_start_ts: self.oldest_active_start_ts(),
     };
     // Observe the TSO clock before the commit so the local proof checks can

@@ -1,7 +1,8 @@
 //! Slot persistence, lease fencing and safe-point naming.
 
 use anydb_pg_repl::{
-  LsnTsoCodec, SlotState, SnapshotRecord, TSO_ORDER_MASK, safe_point, service_id, slot_id, slot_key,
+  LsnTsoCodec, SlotState, SnapshotRecord, TSO_ORDER_MASK, safe_point, service_id, slot_key,
+  snapshot_key,
 };
 
 #[test]
@@ -53,9 +54,15 @@ fn service_identifier_is_keyspace_namespaced() {
   let name = service_id(3, 1, 2, 42, 7);
   assert_eq!(name, "anydb_ks3_pg_o1_d2_slot_42_gen_7");
   assert_ne!(service_id(3, 1, 2, 42, 7), service_id(3, 1, 2, 42, 8));
+  assert_eq!(slot_key(1, 2, "slot_a"), anydb_catalog::repl_slot_key(1, 2, "slot_a"));
+  assert_ne!(slot_key(1, 2, "slot_a"), slot_key(1, 2, "slot_a_"));
   assert_eq!(
-    slot_key(1, 2, "slot_a"),
-    anydb_catalog::repl_slot_key(1, 2, slot_id("slot_a"))
+    anydb_catalog::parse_repl_slot_key(&slot_key(1, 2, "slot_a")),
+    Some((1, 2, "slot_a"))
+  );
+  assert_eq!(
+    anydb_catalog::parse_repl_snapshot_key(&snapshot_key(1, 2, "slot_a")),
+    Some((1, 2, "slot_a"))
   );
   assert_eq!(safe_point(10), 9);
   assert_eq!(safe_point(0), 0);

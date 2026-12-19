@@ -247,16 +247,3 @@ fn replication_row(org_id: u64, db_id: u64, slot: &SlotState) -> ReplicationMeta
     reply_time: None,
   }
 }
-
-/// Parses one `SYS_REPL_SLOT` key into `(org, database, slot)`.
-pub(super) fn parse_repl_slot_key(key: &[u8]) -> Option<(u64, u64, u64)> {
-  let prefix = table_prefix_with(SYS_REPL_SLOT, 0);
-  let tail = key.strip_prefix(prefix.as_slice())?;
-  if tail.len() != 24 {
-    return None;
-  }
-  let org = u64::from_be_bytes(tail.get(..8)?.try_into().ok()?);
-  let db = u64::from_be_bytes(tail.get(8..16)?.try_into().ok()?);
-  let slot = u64::from_be_bytes(tail.get(16..24)?.try_into().ok()?);
-  Some((org, db, slot))
-}

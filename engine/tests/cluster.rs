@@ -44,6 +44,8 @@ mod poll;
 mod provision;
 #[path = "cluster/r10p9_plan_cache_invalidation.rs"]
 mod r10p9_plan_cache_invalidation;
+#[path = "cluster/r11p18_repl_slot_name_keys.rs"]
+mod r11p18_repl_slot_name_keys;
 #[path = "cluster/r4e2b1_event_epoch.rs"]
 mod r4e2b1_event_epoch;
 #[path = "cluster/r5c3_database_name.rs"]

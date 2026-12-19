@@ -858,6 +858,159 @@ fn stale_barrier_delete_preserves_recreated_slot_barrier() {
   });
 }
 
+fn config_for(org_id: u64, db_id: u64) -> ReplConfig {
+  ReplConfig::new(OrgId::new(org_id), DatabaseId::new(db_id), "app")
+}
+
+fn session_for(org_id: u64, db_id: u64) -> SessionIdentity {
+  let mut identity = session(true);
+  identity.org_id = OrgId::new(org_id);
+  identity.db_id = DatabaseId::new(db_id);
+  identity
+}
+
+#[test]
+fn distinct_slot_names_keep_distinct_rows_across_lifecycle() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  backend.set_tso(1_000);
+  let abort = AbortSource::new().token();
+  let max_name = "a".repeat(63);
+  let entry_li = [
+    (1_u64, 1_u64, String::from("slot_pref")),
+    (1, 1, String::from("slot_pref_x")),
+    (1, 1, max_name),
+    (2, 1, String::from("slot_pref")),
+    (1, 2, String::from("slot_pref")),
+  ];
+  runtime.block_on(async {
+    let mut key_li = Vec::new();
+    for &(org_id, db_id, ref name) in &entry_li {
+      let mut service = PgReplService::new(backend.clone(), config_for(org_id, db_id));
+      let sess = session_for(org_id, db_id);
+      let create = format!(
+        "CREATE_REPLICATION_SLOT \"{name}\" LOGICAL pgoutput (SNAPSHOT 'export')"
+      );
+      service
+        .handle_command(&sess, &create, TimeoutBudget::empty(), &abort)
+        .await
+        .expect("create");
+      let key = slot_key(org_id, db_id, name);
+      assert_eq!(
+        anydb_catalog::parse_repl_slot_key(&key),
+        Some((org_id, db_id, name.as_str()))
+      );
+      assert!(backend.stored(&key).is_some());
+      assert!(backend.stored(&snapshot_key(org_id, db_id, name)).is_some());
+      assert!(
+        key_li.iter().all(|seen| seen != &key),
+        "distinct names must never share a slot key"
+      );
+      key_li.push(key);
+    }
+
+    // Every row stays readable and streamable while the others coexist.
+    for &(org_id, db_id, ref name) in &entry_li {
+      let mut service = PgReplService::new(backend.clone(), config_for(org_id, db_id));
+      let sess = session_for(org_id, db_id);
+      let read = format!("READ_REPLICATION_SLOT {name}");
+      let outcome = service
+        .handle_command(&sess, &read, TimeoutBudget::empty(), &abort)
+        .await
+        .expect("read");
+      assert!(matches!(outcome, ReplOutcome::RowSet { .. }));
+      drop(outcome);
+
+      let start = format!(
+        "START_REPLICATION SLOT {name} LOGICAL 0/0 (proto_version '4', origin 'none')"
+      );
+      let outcome = service
+        .handle_command(&sess, &start, TimeoutBudget::empty(), &abort)
+        .await
+        .expect("start");
+      let ReplOutcome::Stream(mut stream) = outcome else {
+        panic!("expected stream");
+      };
+      assert_eq!(stream.slot().name, *name);
+      stream.finish(&abort).await.expect("finish");
+      drop(stream);
+    }
+
+    // A fresh handler over the same store sees every slot after a restart.
+    for &(org_id, db_id, ref name) in &entry_li {
+      let mut restarted = PgReplService::new(backend.clone(), config_for(org_id, db_id));
+      let sess = session_for(org_id, db_id);
+      let read = format!("READ_REPLICATION_SLOT {name}");
+      let outcome = restarted
+        .handle_command(&sess, &read, TimeoutBudget::empty(), &abort)
+        .await
+        .expect("read after restart");
+      assert!(matches!(outcome, ReplOutcome::RowSet { .. }));
+    }
+
+    // Dropping one row removes only that name's slot and snapshot rows.
+    for (idx, &(org_id, db_id, ref name)) in entry_li.iter().enumerate() {
+      let mut service = PgReplService::new(backend.clone(), config_for(org_id, db_id));
+      let sess = session_for(org_id, db_id);
+      let drop_cmd = format!("DROP_REPLICATION_SLOT {name}");
+      service
+        .handle_command(&sess, &drop_cmd, TimeoutBudget::empty(), &abort)
+        .await
+        .expect("drop");
+      assert!(backend.stored(&slot_key(org_id, db_id, name)).is_none());
+      assert!(backend
+        .stored(&snapshot_key(org_id, db_id, name))
+        .is_none());
+      for &(other_org, other_db, ref other_name) in &entry_li[idx + 1..] {
+        assert!(backend
+          .stored(&slot_key(other_org, other_db, other_name))
+          .is_some());
+        assert!(backend
+          .stored(&snapshot_key(other_org, other_db, other_name))
+          .is_some());
+      }
+    }
+  });
+}
+
+#[test]
+fn concurrent_same_name_creation_succeeds_once() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  backend.set_tso(1_000);
+  let abort = AbortSource::new().token();
+  let sess = session(true);
+  let mut first = PgReplService::new(backend.clone(), config());
+  let mut second = PgReplService::new(backend.clone(), config());
+  runtime.block_on(async {
+    let create = "CREATE_REPLICATION_SLOT \"slot_same\" LOGICAL pgoutput (SNAPSHOT 'export')";
+    first
+      .handle_command(&sess, create, TimeoutBudget::empty(), &abort)
+      .await
+      .expect("first create");
+    let key = slot_key(1, 1, "slot_same");
+    let original = backend.stored(&key).expect("first slot");
+    assert!(
+      second
+        .handle_command(&sess, create, TimeoutBudget::empty(), &abort)
+        .await
+        .is_err(),
+      "the second creation of the same name must fail"
+    );
+    assert_eq!(backend.stored(&key).as_deref(), Some(original.as_slice()));
+    assert_eq!(backend.safe_li().len(), 1);
+
+    // A distinct name with the same prefix still creates its own row.
+    let other = "CREATE_REPLICATION_SLOT \"slot_same_x\" LOGICAL pgoutput (SNAPSHOT 'export')";
+    second
+      .handle_command(&sess, other, TimeoutBudget::empty(), &abort)
+      .await
+      .expect("distinct create");
+    assert!(backend.stored(&slot_key(1, 1, "slot_same_x")).is_some());
+    assert_eq!(backend.stored(&key).as_deref(), Some(original.as_slice()));
+  });
+}
+
 #[test]
 fn another_session_cannot_take_over_temporary_slot() {
   let runtime = MockRuntime::new().expect("runtime");

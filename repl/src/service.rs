@@ -120,7 +120,7 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     };
     let state = SlotState::decode(&raw)?;
     if state.name != name {
-      return Err(Error::Corrupt("slot name hash collision"));
+      return Err(Error::Corrupt("slot name mismatch"));
     }
     Ok((state, raw))
   }

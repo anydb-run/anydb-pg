@@ -10,7 +10,6 @@ use anydb_catalog::repl_snapshot_key;
 use crate::{
   error::{Error, Result},
   reader::Reader,
-  slot::slot_id,
 };
 
 /// Layout version of a persisted snapshot row.
@@ -126,10 +125,10 @@ impl SnapshotRecord {
   }
 }
 
-/// Catalog key of one exported snapshot.
+/// Catalog key of one exported snapshot, located by its complete name.
 #[inline]
 pub fn snapshot_key(org_id: u64, db_id: u64, name: &str) -> Vec<u8> {
-  repl_snapshot_key(org_id, db_id, slot_id(name))
+  repl_snapshot_key(org_id, db_id, name)
 }
 
 /// Largest UTF-8 character boundary at or below `u16::MAX`.

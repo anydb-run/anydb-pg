@@ -1,7 +1,7 @@
 //! Cluster-wide outbound replication slot state and lease fencing.
 //!
 //! A slot row lives in `SYS_REPL_SLOT` under
-//! `repl_slot_key(org, database, slot_id)`. Every `StandbyStatusUpdate`
+//! `repl_slot_key(org, database, name)`. Every `StandbyStatusUpdate`
 //! rewrites `(confirmed_flush_lsn, confirmed_commit_ts, lease epoch)`, and a new
 //! worker may only publish after it bumps the epoch. An older worker whose
 //! socket survived a `SO_REUSEPORT` rebalance therefore fails the fence instead
@@ -28,7 +28,7 @@ const SLOT_FORMAT: u8 = 2;
 const SLOT_FIXED_LEN: usize = 1 + 8 * 10 + 2 + 2 + 1;
 
 /// PostgreSQL `NAMEDATALEN - 1` byte limit for a slot name.
-pub const MAX_IDENT_LEN: usize = 63;
+pub const MAX_IDENT_LEN: usize = anydb_catalog::REPL_NAME_MAX_LEN;
 
 /// Durable state of one logical replication slot.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -37,7 +37,7 @@ pub struct SlotState {
   pub name: String,
   /// Output plugin negotiated by `CREATE_REPLICATION_SLOT`.
   pub plugin: String,
-  /// Stable 64-bit slot identity used by the catalog key.
+  /// Stable 64-bit identity of the slot name, used by the PD barrier and pid.
   pub slot_id: u64,
   /// Non-reusable creation generation persisted for stale cleanup fencing.
   pub creation_gen: u64,
@@ -282,15 +282,18 @@ pub fn validate_ident(name: &str) -> Result<()> {
 }
 
 /// Stable slot identity hashed from its name.
+///
+/// The catalog key locates the row by the full name; this digest only names
+/// the PD barrier and the synthetic replication pid.
 #[inline]
 pub fn slot_id(name: &str) -> u64 {
   hash64(name.as_bytes())
 }
 
-/// Catalog key of one slot.
+/// Catalog key of one slot, located by its complete name.
 #[inline]
 pub fn slot_key(org_id: u64, db_id: u64, name: &str) -> Vec<u8> {
-  repl_slot_key(org_id, db_id, slot_id(name))
+  repl_slot_key(org_id, db_id, name)
 }
 
 /// Namespaced PD GC barrier identifier of one slot.
