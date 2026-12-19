@@ -191,7 +191,7 @@ fn static_generic_repl_safe_points_use_the_injected_gc() -> TestResult {
       Rc::new(cluster.clone()),
     );
     let keyspace_id = engine.probe().keyspace.id().get();
-    let barrier_id = service_id(keyspace_id, 1);
+    let barrier_id = service_id(keyspace_id, org_id, db_id, 1);
     backend
       .update_service_safe_point(&barrier_id, 42, 60)
       .await?;
@@ -285,7 +285,12 @@ fn static_generic_opener_opens_session_and_repl_over_injected_cdc_and_gc() -> Te
       .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
     // The barrier must reach the injected cluster through the opener ports.
     let keyspace_id = engine.probe().keyspace.id().get();
-    let barrier_id = service_id(keyspace_id, 2);
+    let barrier_id = service_id(
+      keyspace_id,
+      identity.org_id.get(),
+      identity.db_id.get(),
+      2,
+    );
     repl
       .backend()
       .update_service_safe_point(&barrier_id, 7, 30)
