@@ -244,7 +244,10 @@ fn standby_status_persists_the_slot_and_safe_point() {
   assert_eq!(decoded.confirmed_flush_lsn, 400);
   let safe_li = backend.safe_li();
   assert_eq!(safe_li.len(), 1);
-  assert_eq!(safe_li[0].0, service_id(3, slot_id("slot_a")).into_bytes());
+  assert_eq!(
+    safe_li[0].0,
+    service_id(3, 1, 1, slot_id("slot_a")).into_bytes()
+  );
   assert_eq!(safe_li[0].1, 199);
 }
 

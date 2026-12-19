@@ -77,7 +77,12 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     if !self.backend.write_atomic(&guard_li, &write_li).await? {
       return Err(Error::Corrupt("replication slot changed during delete"));
     }
-    let service = service_id(self.backend.keyspace_id(), state.slot_id);
+    let service = service_id(
+      self.backend.keyspace_id(),
+      self.cfg.org_id.get(),
+      self.cfg.db_id.get(),
+      state.slot_id,
+    );
     let _ = self.backend.delete_service_safe_point(&service).await;
     Ok(())
   }
@@ -207,7 +212,12 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
       .div_ceil(1_000)
       .max(1)
       .min(i64::MAX as u64) as i64;
-    let service = service_id(self.backend.keyspace_id(), state.slot_id);
+    let service = service_id(
+      self.backend.keyspace_id(),
+      self.cfg.org_id.get(),
+      self.cfg.db_id.get(),
+      state.slot_id,
+    );
     if let Err(err) = self
       .backend
       .update_service_safe_point(&service, safe_point(state.confirmed_commit_ts), ttl_s)
@@ -279,7 +289,12 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     if !self.backend.write_atomic(&guard_li, &write_li).await? {
       return Err(Error::SlotInUse(state.name.clone()));
     }
-    let service = service_id(self.backend.keyspace_id(), state.slot_id);
+    let service = service_id(
+      self.backend.keyspace_id(),
+      self.cfg.org_id.get(),
+      self.cfg.db_id.get(),
+      state.slot_id,
+    );
     self.backend.delete_service_safe_point(&service).await?;
     self.temporary_slot_li.retain(|saved| saved != name);
     Ok(())

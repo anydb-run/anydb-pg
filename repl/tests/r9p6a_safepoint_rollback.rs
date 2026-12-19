@@ -275,7 +275,10 @@ fn snapshot_nothing_registers_the_pd_safe_point() {
   assert!(backend.stored(&snapshot_key(1, 1, "slot_n")).is_none());
   let safe_li = backend.safe_li();
   assert_eq!(safe_li.len(), 1);
-  assert_eq!(safe_li[0].0, service_id(3, slot_id("slot_n")).into_bytes());
+  assert_eq!(
+    safe_li[0].0,
+    service_id(3, 1, 1, slot_id("slot_n")).into_bytes()
+  );
   assert_eq!(safe_li[0].1, safe_point(1_000));
   assert_eq!(safe_li[0].2, 3_600);
 }

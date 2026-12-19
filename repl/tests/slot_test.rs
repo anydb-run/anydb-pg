@@ -50,8 +50,8 @@ fn subscriber_acknowledgement_is_monotonic() {
 
 #[test]
 fn service_identifier_is_keyspace_namespaced() {
-  let name = service_id(3, 42);
-  assert_eq!(name, "anydb_ks3_pg_slot_42");
+  let name = service_id(3, 1, 2, 42);
+  assert_eq!(name, "anydb_ks3_pg_o1_d2_slot_42");
   assert_eq!(
     slot_key(1, 2, "slot_a"),
     anydb_catalog::repl_slot_key(1, 2, slot_id("slot_a"))

@@ -244,11 +244,14 @@ pub fn slot_key(org_id: u64, db_id: u64, name: &str) -> Vec<u8> {
 
 /// Namespaced PD GC barrier identifier of one slot.
 ///
-/// Delegates to the shared `engine/cdc` scheme so the keyspace and engine
-/// prefix keeps two keyspaces, or two engines of one keyspace, from
-/// overwriting each other's protected timestamp.
-pub fn service_id(keyspace_id: u32, slot_id: u64) -> String {
-  anydb_cdc::service_id_wide(keyspace_id, EngineKind::Pg, slot_id)
+/// The keyspace, engine, organisation and database prefixes keep two
+/// keyspaces, engines, organisations or databases with the same slot name
+/// from overwriting each other's protected timestamp.
+pub fn service_id(keyspace_id: u32, org_id: u64, db_id: u64, slot_id: u64) -> String {
+  format!(
+    "anydb_ks{keyspace_id}_{}_o{org_id}_d{db_id}_slot_{slot_id}",
+    EngineKind::Pg.as_str()
+  )
 }
 
 /// Safe point requested from PD for a confirmed flush position.

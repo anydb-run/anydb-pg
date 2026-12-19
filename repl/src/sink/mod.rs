@@ -14,8 +14,7 @@
 
 use std::{collections::VecDeque, rc::Rc};
 
-use anydb_base::{EngineKind, now_us};
-use anydb_cdc::service_id_wide;
+use anydb_base::now_us;
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalMutation};
 use anydb_kv::{CdcEvent, CdcOp};
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion};
@@ -28,7 +27,7 @@ use crate::{
   lsn::LsnTsoCodec,
   pgoutput::TypeAnnouncer,
   publisher::StreamSetup,
-  slot::{SlotState, slot_key},
+  slot::{SlotState, service_id, slot_key},
 };
 
 mod encode;
@@ -227,7 +226,12 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
   #[must_use]
   pub fn new(backend: B, cfg: ReplConfig, slot: SlotState, setup: StreamSetup) -> Self {
     let slot_key = slot_key(cfg.org_id.get(), cfg.db_id.get(), &slot.name);
-    let service_id = service_id_wide(backend.keyspace_id(), EngineKind::Pg, slot.slot_id);
+    let service_id = service_id(
+      backend.keyspace_id(),
+      cfg.org_id.get(),
+      cfg.db_id.get(),
+      slot.slot_id,
+    );
     let last_commit_ts = slot.confirmed_commit_ts;
     let lease = SlotLeaseGuard::new(&backend, &cfg, &slot, &slot_key, &service_id);
     Self {
