@@ -42,7 +42,8 @@ impl<B: KvClient> EngineCtx<B> {
       DEFAULT_DDL_SHARD_CNT,
       self.applied_control_ts(),
     )?
-    .with_sys_backend(self.store.sys_backend.clone())?);
+    .with_sys_backend(self.store.sys_backend.clone())?
+    .with_local_node_id(self.node_id.get()));
     *self.catalog.ddl_exec.borrow_mut() = Some(Rc::clone(&executor));
     Ok(executor)
   }

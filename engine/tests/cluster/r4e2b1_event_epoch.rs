@@ -6,8 +6,9 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_cdc::InvalidationKey;
+use anydb_pg_engine::{EmbedSqlSession, RuntimeInvalidation, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -50,7 +51,8 @@ fn replication_phys_index_resolves_tables() -> TestResult {
       .await?;
     let org_id = org.org_id;
     let db_id = db.db_id;
-    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut session =
+      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org.clone(), db, role).identity);
     exec(&mut session, "CREATE TABLE phys_idx (id int4 PRIMARY KEY);").await?;
     let dir = engine.probe().dir;
     let (phys, scope) = {
@@ -75,7 +77,7 @@ fn replication_phys_index_resolves_tables() -> TestResult {
 }
 
 #[test]
-fn node_lease_reports_global_schema_epoch_across_databases() -> TestResult {
+fn node_lease_reports_control_ts_across_databases() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
@@ -88,12 +90,22 @@ fn node_lease_reports_global_schema_epoch_across_databases() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut session =
+      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org.clone(), db, role).identity);
     exec(
       &mut session,
       "CREATE TABLE epoch_one (id int4 PRIMARY KEY);",
     )
     .await?;
+    // A DDL commit by this node advances its local schema state; the lease
+    // reports the control-plane CDC watermark this node consumed instead.
+    let ts1 = Tso::new(engine.probe().tso.tso().await?);
+    engine.apply_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::Org {
+        org_id: org.org_id,
+      },
+      ts1,
+    ));
     engine.publish_node_lease(TimeoutBudget::empty()).await?;
     let first = engine
       .probe()
@@ -102,10 +114,14 @@ fn node_lease_reports_global_schema_epoch_across_databases() -> TestResult {
       .await?
       .ok_or("node lease is missing")?
       .applied_control_ts;
-    assert!(first > 0, "a DDL must publish a nonzero applied epoch");
+    assert_eq!(
+      first,
+      ts1.get(),
+      "the node lease must report the consumed control-plane watermark"
+    );
 
-    // A second database on the same node must not lower the reported applied
-    // watermark; the node reports the highest resident database epoch.
+    // A second database on the same node must not lower the watermark: the
+    // control-plane CDC timestamp is globally monotonic across databases.
     let (org2, db2, role2) = engine
       .seed(
         "epoch_global",
@@ -115,12 +131,26 @@ fn node_lease_reports_global_schema_epoch_across_databases() -> TestResult {
       )
       .await?;
     let mut session2 =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org2, db2, role2).identity);
+      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org2.clone(), db2, role2).identity);
     exec(
       &mut session2,
       "CREATE TABLE epoch_two (id int4 PRIMARY KEY);",
     )
     .await?;
+    let ts2 = Tso::new(engine.probe().tso.tso().await?);
+    engine.apply_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::Org {
+        org_id: org2.org_id,
+      },
+      ts2,
+    ));
+    // A stale control event must not regress the reported watermark.
+    engine.apply_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::Org {
+        org_id: org2.org_id,
+      },
+      ts1,
+    ));
     engine.publish_node_lease(TimeoutBudget::empty()).await?;
     let second = engine
       .probe()
@@ -130,8 +160,8 @@ fn node_lease_reports_global_schema_epoch_across_databases() -> TestResult {
       .ok_or("node lease is missing")?
       .applied_control_ts;
     assert!(
-      second >= first,
-      "the applied watermark must not regress across databases, got {second} after {first}"
+      second >= first && second >= ts2.get(),
+      "the control-plane watermark must not regress across databases, got {second} after {first}"
     );
 
     // An idle infra tick must not park on a timer: the cooperative CDC drain
