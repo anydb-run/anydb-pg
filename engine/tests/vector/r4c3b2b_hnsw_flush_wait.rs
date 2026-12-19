@@ -273,3 +273,117 @@ fn dropped_index_intent_skips_without_error() -> TestResult {
     Ok(())
   })
 }
+
+/// A recovery replay larger than one `work_mem` page commits each page in its
+/// own bounded scan and clears every intent row.
+#[test]
+fn replay_intent_li_pages_beyond_work_mem() -> TestResult {
+  on_worker(|| {
+    let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+    rt.block_on(async {
+      let cfg = AnyDbConfig {
+        work_mem: 8 * 1024,
+        ..AnyDbConfig::default()
+      };
+      let (engine, cluster) = support::engine_parts(&cfg).map_err(|err| err.to_string())?;
+      let (org, database, role) = engine
+        .seed(
+          "r10k11replay",
+          "r10k11replay_db",
+          "r10k11replay_user",
+          TimeoutCeiling::default(),
+        )
+        .await
+        .map_err(|err| err.to_string())?;
+      let auth = auth_lookup(org.clone(), database.clone(), role)
+        .identity
+        .clone();
+      let engine = Rc::new(engine);
+      let mut session = EmbedSqlSession::new(engine.clone(), auth);
+      run_sql(&mut session, "CREATE EXTENSION IF NOT EXISTS vector").await?;
+      run_sql(
+        &mut session,
+        "CREATE TABLE it_paged (id int PRIMARY KEY, emb vector(3))",
+      )
+      .await?;
+      run_sql(
+        &mut session,
+        "CREATE INDEX it_paged_hnsw ON it_paged USING hnsw (emb vector_l2_ops)",
+      )
+      .await?;
+      let spec = index_spec(&mut session, "it_paged", "it_paged_hnsw", "i").await?;
+      let table_id = engine
+        .probe()
+        .dir
+        .borrow()
+        .table(org.org_id, database.db_id, "it_paged")
+        .ok_or("table it_paged is not resident")?
+        .meta
+        .table_id
+        .get();
+      let index_id = spec.index_id.get();
+      let codec = support::resolve_keyspace(&cluster, &cfg).map_err(|err| err.to_string())?;
+
+      let row_cnt = 120_i64;
+      let mut pair_li = Vec::with_capacity(row_cnt as usize);
+      for seq in 0..row_cnt {
+        let id = 1_000 + seq;
+        let mut intent = Vec::with_capacity(1 + 1 + 8 * 2 + 4 + 12 + 1 + 8);
+        intent.push(2_u8);
+        intent.push(1_u8);
+        intent.extend_from_slice(&table_id.to_be_bytes());
+        intent.extend_from_slice(&index_id.to_be_bytes());
+        intent.extend_from_slice(&3_u32.to_be_bytes());
+        for value in [seq as f32, 0.0_f32, 0.0_f32] {
+          intent.extend_from_slice(&value.to_le_bytes());
+        }
+        intent.push(0_u8);
+        intent.extend_from_slice(&id.to_be_bytes());
+        let key = anydb_catalog::hnsw_intent_key(
+          org.org_id.get(),
+          database.db_id.get(),
+          301,
+          seq as u64,
+        );
+        pair_li.push((key, intent));
+      }
+      raw_put_li(&cluster, &codec, pair_li)?;
+
+      let scan_before = cluster.scan_limit_li().len();
+      engine.mark_db_stale(org.org_id, database.db_id, 0, None);
+      run_sql(&mut session, "SELECT count(*) FROM it_paged").await?;
+      let scan_li = cluster.scan_limit_li()[scan_before..].to_vec();
+      assert!(
+        scan_li.iter().all(|&limit| limit != u32::MAX),
+        "replay used an unbounded scan: {scan_li:?}"
+      );
+      let paged_cnt = scan_li.iter().filter(|&&limit| limit <= 64).count();
+      assert!(
+        paged_cnt >= 2,
+        "replay must page by work_mem, saw {scan_li:?}"
+      );
+
+      let intent_begin =
+        anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
+      let intent_end = anydb_base::strinc(&intent_begin).ok_or("intent prefix has no end")?;
+      let packed = codec.pack_range(&intent_begin, &intent_end);
+      assert!(
+        cluster
+          .scan_range(&packed.start, &packed.end, cluster.tso_one(), 1_000)
+          .is_empty(),
+        "the paged replay kept its intent rows"
+      );
+      assert_eq!(
+        vector_of_node(&cluster, &codec, &spec, 1_000)?,
+        Some(vec![0.0, 0.0, 0.0])
+      );
+      assert_eq!(
+        vector_of_node(&cluster, &codec, &spec, 1_000 + row_cnt as u64 - 1)?,
+        Some(vec![119.0, 0.0, 0.0])
+      );
+      Ok::<(), Box<dyn error::Error>>(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}

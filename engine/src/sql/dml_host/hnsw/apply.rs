@@ -19,6 +19,9 @@ use crate::{
   tier2::HnswUsageKv,
 };
 
+/// Nodes merged per flush step so one post-commit merge stays bounded.
+const HNSW_FLUSH_BATCH: usize = 256;
+
 impl<B: KvClient> EmbedDmlHost<'_, B> {
   /// Stages one row against every HNSW index of the table.
   ///
@@ -239,7 +242,7 @@ async fn apply_hnsw_group<B: KvClient>(
     })
     .collect();
   index.put_and_enqueue_batch(&write_li, budget).await?;
-  while index.flush_delta(usize::MAX, budget).await? > 0 {}
+  while index.flush_delta(HNSW_FLUSH_BATCH, budget).await? > 0 {}
   Ok(())
 }
 
