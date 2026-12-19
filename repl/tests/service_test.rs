@@ -3,14 +3,16 @@
 use core::{cell::RefCell, mem::take};
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{
+  DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling, Tso,
+};
 use anydb_catalog::TableMeta;
 use anydb_engine_spi::SessionIdentity;
 use anydb_pg_proto::{PgOutputVersion, ReplHandlerSpi, ReplMsg, ReplOutcome, ReplStreamSpi};
 use anydb_pg_repl::{
-  ChangeBatch, LsnTsoCodec, Origin, PgReplService, PgReplStream, ReplBackend, ReplConfig,
-  ReplWrite, Result, SlotState, SnapshotRecord, StreamSetup, StreamingMode, service_id, slot_id,
-  slot_key, snapshot_key, system_id,
+  ChangeBatch, Error, LsnTsoCodec, Origin, PgReplService, PgReplSink, PgReplStream, ReplBackend,
+  ReplConfig, ReplWrite, Result, SlotState, SnapshotRecord, StreamSetup, StreamingMode, service_id,
+  slot_id, slot_key, snapshot_key, system_id,
 };
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -382,6 +384,74 @@ fn handler_serves_identify_create_read_start_and_drop() {
     assert!(matches!(outcome, ReplOutcome::Done { .. }));
     drop(outcome);
     assert!(backend.stored(&key).is_none());
+  });
+}
+
+#[test]
+fn restarted_stream_new_epoch_rejects_late_feedback() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  let mut old_cfg = config();
+  old_cfg.owner_id = 11;
+  old_cfg.lease_ttl_ms = 1_000;
+  let mut old_slot = SlotState::new("slot_a", "pgoutput", 0);
+  old_slot
+    .acquire(old_cfg.owner_id, 100, old_cfg.lease_ttl_ms)
+    .expect("acquire");
+  let old_epoch = old_slot.lease_epoch;
+  let key = slot_key(1, 1, "slot_a");
+  backend
+    .inner
+    .borrow_mut()
+    .row_map
+    .insert(key.clone(), old_slot.encode());
+  let mut old_sink = PgReplSink::new(backend.clone(), old_cfg, old_slot, stream_setup());
+  old_sink.begin_txn(300, 299, false).expect("begin");
+  old_sink.commit_txn(300).expect("commit");
+
+  backend.set_tso(Tso::compose(1_100, 0).expect("tso").get());
+  let mut new_cfg = config();
+  new_cfg.owner_id = 22;
+  new_cfg.lease_ttl_ms = 1_000;
+  let mut service = PgReplService::new(backend.clone(), new_cfg);
+  let session = session(true);
+  let abort = AbortSource::new().token();
+  let mut body = Vec::new();
+  let flush_lsn = LsnTsoCodec::commit_lsn(300);
+  ReplMsg::StandbyStatusUpdate {
+    write_lsn: flush_lsn,
+    flush_lsn,
+    apply_lsn: flush_lsn,
+    reply_time: 0,
+    reply_requested: false,
+  }
+  .encode(&mut body)
+  .expect("encode status");
+
+  runtime.block_on(async {
+    let outcome = service
+      .handle_command(
+        &session,
+        "START_REPLICATION SLOT slot_a LOGICAL 0/0 (proto_version '4', origin 'none')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("restart");
+    let ReplOutcome::Stream(mut stream) = outcome else {
+      panic!("expected stream");
+    };
+    let restarted_raw = backend.stored(&key).expect("restarted slot");
+    let restarted = SlotState::decode(&restarted_raw).expect("decode");
+    assert_eq!(restarted.lease_epoch, old_epoch + 1);
+    assert_eq!(restarted.lease_owner, 22);
+    assert_eq!(restarted.confirmed_flush_lsn, 0);
+    let safe_before = backend.safe_li();
+    let result = old_sink.on_standby_status(&body).await;
+    assert!(matches!(result, Err(Error::LeaseFenced(..))));
+    assert_eq!(backend.stored(&key), Some(restarted_raw));
+    assert_eq!(backend.safe_li(), safe_before);
+    stream.finish(&abort).await.expect("finish");
   });
 }
 

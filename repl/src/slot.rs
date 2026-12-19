@@ -108,10 +108,50 @@ impl SlotState {
     Ok(())
   }
 
-  /// Extends the lease of the current owner.
+  /// Extends the lease of the current owner without reviving an expired lease.
+  ///
+  /// An owner whose lease already reached its expiry at `now_ms` has lost the
+  /// slot even when no successor has bumped the epoch yet, so it must fail
+  /// instead of writing a later expiry that would keep the stale stream alive.
   pub fn renew(&mut self, epoch: u64, now_ms: u64, ttl_ms: u64) -> Result<()> {
     self.check_epoch(epoch)?;
+    if !self.is_live(now_ms) {
+      return Err(Error::LeaseFenced(
+        self.name.clone(),
+        epoch,
+        self.lease_epoch,
+      ));
+    }
     self.lease_until_ms = now_ms.saturating_add(ttl_ms);
+    Ok(())
+  }
+
+  /// Validates that the persisted row still belongs to this stream and holds a
+  /// live lease at `now_ms`.
+  ///
+  /// Both lease maintenance and subscriber feedback call this before building
+  /// a candidate row, so an expired owner cannot extend its lease or advance
+  /// the confirmed position in the window before another stream takes over.
+  pub(crate) fn check_lease(&self, persisted: &Self, now_ms: u64) -> Result<()> {
+    if persisted.creation_gen != self.creation_gen
+      || persisted.session_id != self.session_id
+      || persisted.temporary != self.temporary
+      || persisted.lease_epoch != self.lease_epoch
+      || persisted.lease_owner != self.lease_owner
+    {
+      return Err(Error::LeaseFenced(
+        self.name.clone(),
+        self.lease_epoch,
+        persisted.lease_epoch,
+      ));
+    }
+    if !persisted.is_live(now_ms) {
+      return Err(Error::LeaseFenced(
+        self.name.clone(),
+        self.lease_epoch,
+        persisted.lease_epoch,
+      ));
+    }
     Ok(())
   }
 

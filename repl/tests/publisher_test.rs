@@ -7,7 +7,7 @@ use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, TableMeta};
 use anydb_kv::CdcOp;
 use anydb_pg_proto::{OldTuple, PgOutputMsg, PgOutputVersion, ReplStreamSpi, TupleValue};
 use anydb_pg_repl::{
-  ChangeBatch, LsnTsoCodec, MetaEvent, PgReplStream, SlotState, StreamSetup, StreamingMode,
+  ChangeBatch, LsnTsoCodec, MetaEvent, PgReplStream, StreamSetup, StreamingMode,
   TRUNCATE_RESTART_IDENTITY,
 };
 use hio::MockRuntime;
@@ -45,7 +45,7 @@ fn start_lsn_skips_a_transaction_at_the_boundary() {
     meta_li: Vec::new(),
     resolved_ts: 101,
   });
-  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  let slot = owned_slot("slot_a");
   backend.seed_slot(&slot);
   let mut setup = stream_setup();
   setup.start_lsn = LsnTsoCodec::commit_lsn(100);
@@ -103,7 +103,7 @@ fn publisher_emits_type_relation_and_old_tuple() {
     resolved_ts: 300,
   });
 
-  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  let slot = owned_slot("slot_a");
   backend.seed_slot(&slot);
   let mut stream = PgReplStream::new(backend, config(), slot, stream_setup());
   let raw_li = collect_message(&runtime, &mut stream);
@@ -186,7 +186,7 @@ fn truncate_retires_the_old_scope_and_suppresses_delayed_delete() {
     resolved_ts: 500,
   });
 
-  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  let slot = owned_slot("slot_a");
   backend.seed_slot(&slot);
   let mut stream = PgReplStream::new(backend, config(), slot, stream_setup());
   let raw_li = collect_message(&runtime, &mut stream);
@@ -246,7 +246,7 @@ fn truncate_of_one_commit_follows_its_dml() {
     }],
     resolved_ts: 400,
   });
-  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  let slot = owned_slot("slot_a");
   backend.seed_slot(&slot);
   let mut stream = PgReplStream::new(backend, config(), slot, stream_setup());
   let raw_li = collect_message(&runtime, &mut stream);
@@ -279,7 +279,7 @@ fn missing_old_value_fails_instead_of_inserting() {
     meta_li: Vec::new(),
     resolved_ts: 100,
   });
-  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  let slot = owned_slot("slot_a");
   backend.seed_slot(&slot);
   let mut stream = PgReplStream::new(backend, config(), slot, stream_setup());
   runtime.block_on(async {
@@ -312,7 +312,7 @@ fn stream_buffer_bound_is_enforced() {
     meta_li: Vec::new(),
     resolved_ts: 100,
   });
-  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  let slot = owned_slot("slot_a");
   let mut cfg = config();
   cfg.max_buffer_len = 8;
   backend.seed_slot(&slot);
@@ -353,7 +353,7 @@ fn table_meta_key_second() -> TableMeta {
 
 #[test]
 fn stream_keeps_the_negotiated_options() {
-  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  let slot = owned_slot("slot_a");
   let setup = StreamSetup {
     streaming: StreamingMode::On,
     two_phase: true,
@@ -387,7 +387,7 @@ fn key_tuple_is_full_width_when_the_key_is_not_first() {
     meta_li: Vec::new(),
     resolved_ts: 100,
   });
-  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  let slot = owned_slot("slot_a");
   backend.seed_slot(&slot);
   let mut stream = PgReplStream::new(backend, config(), slot, stream_setup());
   let raw_li = collect_message(&runtime, &mut stream);
@@ -430,7 +430,7 @@ fn unresolved_batch_does_not_end_the_stream() {
     meta_li: Vec::new(),
     resolved_ts: 300,
   });
-  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  let slot = owned_slot("slot_a");
   backend.seed_slot(&slot);
   let mut stream = PgReplStream::new(backend, config(), slot, stream_setup());
   let raw_li = collect_message(&runtime, &mut stream);
@@ -462,7 +462,7 @@ fn poll_position_follows_the_resolved_watermark_only() {
     meta_li: Vec::new(),
     resolved_ts: 100,
   });
-  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  let slot = owned_slot("slot_a");
   backend.seed_slot(&slot);
   let mut stream = PgReplStream::new(backend.clone(), config(), slot, stream_setup());
   let raw_li = collect_message(&runtime, &mut stream);
@@ -491,7 +491,7 @@ fn truncate_of_a_foreign_org_is_ignored() {
     }],
     resolved_ts: 400,
   });
-  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  let slot = owned_slot("slot_a");
   backend.seed_slot(&slot);
   let mut stream = PgReplStream::new(backend, config(), slot, stream_setup());
   let raw_li = collect_message(&runtime, &mut stream);
@@ -519,7 +519,7 @@ fn publisher_skips_foreign_scope_and_unpublished_table() {
     meta_li: Vec::new(),
     resolved_ts: 200,
   });
-  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  let slot = owned_slot("slot_a");
   let setup = StreamSetup {
     publication_oid_li: Some(vec![1]),
     ..stream_setup()
@@ -564,7 +564,7 @@ fn unchanged_identity_key_omits_the_old_tuple() {
     meta_li: Vec::new(),
     resolved_ts: 200,
   });
-  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  let slot = owned_slot("slot_a");
   backend.seed_slot(&slot);
   let mut stream = PgReplStream::new(backend, config(), slot, stream_setup());
   let raw_li = collect_message(&runtime, &mut stream);
@@ -614,7 +614,7 @@ fn large_transaction_streams_each_change_with_the_transaction_id() {
     meta_li: Vec::new(),
     resolved_ts: 100,
   });
-  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  let slot = owned_slot("slot_a");
   backend.seed_slot(&slot);
   let setup = StreamSetup {
     streaming: StreamingMode::On,
@@ -690,7 +690,7 @@ fn streamed_update_with_unchanged_key_omits_the_old_tuple() {
     meta_li: Vec::new(),
     resolved_ts: 200,
   });
-  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  let slot = owned_slot("slot_a");
   backend.seed_slot(&slot);
   let setup = StreamSetup {
     streaming: StreamingMode::On,

@@ -312,7 +312,10 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
       database.db_id.get(),
       Rc::new(engine.sim_cluster().expect("mock engine")),
     );
-    let slot = SlotState::new("slot_loop_check", "pgoutput", 0);
+    let cfg = ReplConfig::new(org.org_id, database.db_id, "acme_db");
+    let mut slot = SlotState::new("slot_loop_check", "pgoutput", 0);
+    let now_ms = anydb_base::tso_physical_ms(repl_backend.current_tso().await?);
+    slot.acquire(cfg.owner_id, now_ms, cfg.lease_ttl_ms)?;
     repl_backend
       .put(
         &slot_key(org.org_id.get(), database.db_id.get(), "slot_loop_check"),
@@ -331,7 +334,7 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
     };
     let mut stream = PgReplStream::new(
       repl_backend,
-      ReplConfig::new(org.org_id, database.db_id, "acme_db"),
+      cfg,
       slot,
       setup,
     );

@@ -33,6 +33,19 @@ fn lease_fencing_rejects_a_second_live_owner() {
 }
 
 #[test]
+fn expired_lease_cannot_renew_its_own_epoch() {
+  let mut state = SlotState::new("slot_a", "pgoutput", 0);
+  state.acquire(1, 100, 50).expect("acquire");
+  state.renew(1, 149, 50).expect("renew before expiry");
+  assert_eq!(state.lease_until_ms, 199);
+  assert!(state.renew(1, 199, 50).is_err(), "expiry boundary");
+  assert!(state.renew(1, 200, 50).is_err(), "after expiry");
+  assert_eq!(state.lease_until_ms, 199);
+  assert_eq!(state.lease_epoch, 1);
+  assert_eq!(state.lease_owner, 1);
+}
+
+#[test]
 fn subscriber_acknowledgement_is_monotonic() {
   let mut state = SlotState::new("slot_a", "pgoutput", 0);
   state.acknowledge(LsnTsoCodec::end_lsn(20)).expect("ack");

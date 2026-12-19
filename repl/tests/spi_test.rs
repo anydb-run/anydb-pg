@@ -267,9 +267,13 @@ fn setup() -> StreamSetup {
 fn sink_encodes_a_logical_batch_and_arms_the_safe_point() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
-  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  let cfg = config();
+  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  slot
+    .acquire(cfg.owner_id, 1, cfg.lease_ttl_ms)
+    .expect("acquire");
   backend.seed_slot(&slot);
-  let mut sink = PgReplSink::new(backend.clone(), config(), slot, setup());
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
   let key = row_key();
   let value = encode_row(&[(ColId::new(1), OwnedDatum::Int8(7))]).expect("encode row");
   let mutation = LogicalMutation {
@@ -607,6 +611,92 @@ fn maintain_installs_the_pd_safe_point_after_the_slot_cas() {
   let safe_li = backend.safe_li();
   assert_eq!(safe_li.len(), 1);
   assert_eq!(safe_li[0].1, 199);
+}
+
+fn tso_at(physical_ms: u64) -> u64 {
+  Tso::compose(physical_ms, 0).expect("tso").get()
+}
+
+#[test]
+fn maintain_renews_a_lease_before_expiry() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  let mut cfg = config();
+  cfg.lease_ttl_ms = 1_000;
+  let owner = cfg.owner_id;
+  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  slot.acquire(owner, 100, cfg.lease_ttl_ms).expect("acquire");
+  backend.seed_slot(&slot);
+  backend.set_tso(tso_at(1_099));
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+  runtime.block_on(sink.maintain()).expect("renew before expiry");
+  let persisted = backend.slot("slot_a");
+  assert_eq!(persisted.lease_until_ms, 2_099);
+  assert_eq!(persisted.lease_epoch, 1);
+  assert_eq!(persisted.lease_owner, owner);
+  assert_eq!(backend.safe_cnt(), 1);
+}
+
+#[test]
+fn maintain_rejects_an_expired_lease_without_moving_progress() {
+  let runtime = MockRuntime::new().expect("runtime");
+  for expired_ms in [1_100_u64, 1_101] {
+    let backend = MockBackend::new();
+    let mut cfg = config();
+    cfg.lease_ttl_ms = 1_000;
+    let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+    slot
+      .acknowledge(LsnTsoCodec::commit_lsn(200))
+      .expect("confirmed");
+    slot.acquire(cfg.owner_id, 100, cfg.lease_ttl_ms).expect("acquire");
+    let original = slot.encode();
+    backend.seed_slot(&slot);
+    backend.set_tso(tso_at(expired_ms));
+    let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+    let result = runtime.block_on(sink.maintain());
+    assert!(
+      matches!(result, Err(Error::LeaseFenced(..))),
+      "maintain at {expired_ms}"
+    );
+    assert_eq!(backend.slot("slot_a").encode(), original);
+    assert_eq!(backend.safe_cnt(), 0);
+  }
+}
+
+#[test]
+fn feedback_rejects_an_expired_lease_without_moving_progress() {
+  let runtime = MockRuntime::new().expect("runtime");
+  for expired_ms in [1_100_u64, 1_101] {
+    let backend = MockBackend::new();
+    let mut cfg = config();
+    cfg.lease_ttl_ms = 1_000;
+    let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+    slot.acquire(cfg.owner_id, 100, cfg.lease_ttl_ms).expect("acquire");
+    let original = slot.encode();
+    backend.seed_slot(&slot);
+    backend.set_tso(tso_at(expired_ms));
+    let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+    sink.begin_txn(300, 299, false).expect("begin");
+    sink.commit_txn(300).expect("commit");
+    let mut body = Vec::new();
+    let flush_lsn = LsnTsoCodec::commit_lsn(300);
+    ReplMsg::StandbyStatusUpdate {
+      write_lsn: flush_lsn,
+      flush_lsn,
+      apply_lsn: flush_lsn,
+      reply_time: 0,
+      reply_requested: false,
+    }
+    .encode(&mut body)
+    .expect("encode status");
+    let result = runtime.block_on(sink.on_standby_status(&body));
+    assert!(
+      matches!(result, Err(Error::LeaseFenced(..))),
+      "feedback at {expired_ms}"
+    );
+    assert_eq!(backend.slot("slot_a").encode(), original);
+    assert_eq!(backend.safe_cnt(), 0);
+  }
 }
 
 #[test]

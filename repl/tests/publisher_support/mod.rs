@@ -249,6 +249,15 @@ pub fn cdc_event(
   }
 }
 
+pub fn owned_slot(name: &str) -> SlotState {
+  let cfg = config();
+  let mut slot = SlotState::new(name, "pgoutput", 0);
+  slot
+    .acquire(cfg.owner_id, 1, cfg.lease_ttl_ms)
+    .expect("acquire");
+  slot
+}
+
 pub fn stream_setup() -> StreamSetup {
   StreamSetup {
     version: PgOutputVersion::V4,

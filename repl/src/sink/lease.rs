@@ -34,16 +34,14 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     }
     let tso = self.backend.current_tso().await?;
     let ts_ms = tso_physical_ms(tso);
-    self.last_maintain_ms = wall_ms;
     let Some(raw) = self.backend.get(&self.slot_key).await? else {
       return Err(Error::SlotMissing(self.slot.name.clone()));
     };
     let persisted = SlotState::decode(&raw)?;
-    self.check_fence(&persisted)?;
-    self
-      .slot
-      .renew(self.slot.lease_epoch, ts_ms, self.cfg.lease_ttl_ms)?;
-    let encoded = self.slot.encode();
+    self.slot.check_lease(&persisted, ts_ms)?;
+    let mut candidate = persisted;
+    candidate.renew(self.slot.lease_epoch, ts_ms, self.cfg.lease_ttl_ms)?;
+    let encoded = candidate.encode();
     if !self
       .backend
       .compare_and_put(&self.slot_key, Some(&raw), &encoded)
@@ -51,6 +49,8 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     {
       return self.fenced_error().await;
     }
+    self.slot = candidate;
+    self.last_maintain_ms = wall_ms;
     self.arm_safe_point().await
   }
 
@@ -76,23 +76,6 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       .update_service_safe_point(&self.service_id, requested, self.cfg.safe_point_ttl_s)
       .await?;
     self.safe_point_ts = requested;
-    Ok(())
-  }
-
-  /// Fails when another worker replaced this stream's lease.
-  fn check_fence(&self, persisted: &SlotState) -> Result<()> {
-    if persisted.creation_gen != self.slot.creation_gen
-      || persisted.session_id != self.slot.session_id
-      || persisted.temporary != self.slot.temporary
-      || persisted.lease_epoch != self.slot.lease_epoch
-      || persisted.lease_owner != self.slot.lease_owner
-    {
-      return Err(Error::LeaseFenced(
-        self.slot.name.clone(),
-        self.slot.lease_epoch,
-        persisted.lease_epoch,
-      ));
-    }
     Ok(())
   }
 
@@ -190,23 +173,21 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       return Err(Error::SlotMissing(self.slot.name.clone()));
     };
     let persisted = SlotState::decode(&raw)?;
-    self.check_fence(&persisted)?;
+    // Lease expiry must follow the globally monotonic PD clock, not this
+    // node's wall clock, and is checked before any state progress is built.
+    let tso = self.backend.current_tso().await?;
+    let ts_ms = tso_physical_ms(tso);
+    self.slot.check_lease(&persisted, ts_ms)?;
     let flush_ts = LsnTsoCodec::lsn_to_commit_ts(flush_lsn)?;
     if flush_ts > self.last_commit_ts {
       return Err(Error::Protocol(
         "subscriber confirmed a position that was never sent".into(),
       ));
     }
-    self.slot.acknowledge(flush_lsn)?;
-    // Lease expiry must follow the globally monotonic PD clock, not this
-    // node's wall clock.
-    let tso = self.backend.current_tso().await?;
-    self.slot.renew(
-      self.slot.lease_epoch,
-      tso_physical_ms(tso),
-      self.cfg.lease_ttl_ms,
-    )?;
-    let encoded = self.slot.encode();
+    let mut candidate = persisted;
+    candidate.acknowledge(flush_lsn)?;
+    candidate.renew(self.slot.lease_epoch, ts_ms, self.cfg.lease_ttl_ms)?;
+    let encoded = candidate.encode();
     if !self
       .backend
       .compare_and_put(&self.slot_key, Some(&raw), &encoded)
@@ -214,6 +195,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     {
       return self.fenced_error().await;
     }
+    self.slot = candidate;
     self.arm_safe_point().await
   }
 }
