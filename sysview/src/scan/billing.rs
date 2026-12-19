@@ -121,13 +121,12 @@ pub(super) fn resolve_state<S: MetaSource>(
       row_li: billing_row_li(kind, source, ctx, scope_li),
       next: 0,
     },
-    RelSource::Admin(_) => State::Buffer {
-      row_li: ctx
-        .admin_row_map
-        .get(&spec.oid)
-        .cloned()
-        .unwrap_or_default(),
-      next: 0,
+    RelSource::Admin(_) => match ctx.admin_row_map.get(&spec.oid) {
+      Some(row_li) => State::Buffer {
+        row_li: row_li.clone(),
+        next: 0,
+      },
+      None => State::AdminRowsMissing(spec.oid),
     },
   }
 }

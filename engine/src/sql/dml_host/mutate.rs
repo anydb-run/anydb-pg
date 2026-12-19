@@ -23,11 +23,25 @@ async fn extra_input_exec<B: KvClient>(
   let Some(first) = plan_iter.next() else {
     return Ok(None);
   };
-  let mut acc =
-    compile_dml_input(ctx.bridge, ctx.plan, *first, ctx.param_li, ctx.cte_state).await?;
+  let mut acc = compile_dml_input(
+    ctx.bridge,
+    ctx.plan,
+    *first,
+    ctx.param_li,
+    ctx.cte_state,
+    ctx.sys_host.clone(),
+  )
+  .await?;
   for plan_id in plan_iter {
-    let next =
-      compile_dml_input(ctx.bridge, ctx.plan, *plan_id, ctx.param_li, ctx.cte_state).await?;
+    let next = compile_dml_input(
+      ctx.bridge,
+      ctx.plan,
+      *plan_id,
+      ctx.param_li,
+      ctx.cte_state,
+      ctx.sys_host.clone(),
+    )
+    .await?;
     let mut out_ty = acc.schema().to_vec();
     out_ty.extend_from_slice(next.schema());
     // `join_row` emits `probe || build`, so the accumulator stays on the left.

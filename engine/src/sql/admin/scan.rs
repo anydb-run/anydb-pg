@@ -9,13 +9,17 @@ use anydb_admin_core::{
 use anydb_base::{OrgId, OwnedDatum, TimeoutBudget};
 use anydb_exec::DataRow;
 use anydb_kv::KvClient;
-use anydb_pg_proto::PgResult;
+use anydb_pg_binder::bind_sql;
+use anydb_pg_proto::{PgResult, pg_error};
 use anydb_pg_sysview::{AdminKind, admin_kind_of, is_admin_view};
-use anydb_plan::{PlanNode, PlanRef};
-use ihash::{HashMap, HashMapExt};
+use anydb_plan::{BindContext, PlanIr, PlanNode, PlanRef, RoleContext, TableFunc};
+use ihash::{HashMap, HashMapExt, HashSet};
 
 use super::{AdminRowMap, admin_err_diag, admin_identity_of};
-use crate::sql::exec_bridge::BridgeCtx;
+use crate::{
+  sql::{exec_bridge::BridgeCtx, util},
+  tier2::SqlRoutine,
+};
 
 const ADMIN_SCAN_PAGE_LIMIT: usize = 256;
 
@@ -28,17 +32,117 @@ pub(crate) fn has_admin_view(plan: &PlanRef<'_>) -> bool {
     .any(|node| matches!(node, PlanNode::SysViewScan(scan) if is_admin_view(scan.view_id)))
 }
 
-fn collect_admin_view_li(plan: &PlanRef<'_>) -> Vec<u32> {
-  let mut view_li = Vec::new();
-  for node in plan.node_li {
-    if let PlanNode::SysViewScan(scan) = node
-      && is_admin_view(scan.view_id)
-      && !view_li.contains(&scan.view_id)
-    {
-      view_li.push(scan.view_id);
+/// Recursive collector of `anydb.*` relations reachable through views and SQL
+/// routine bodies, so indirect queries preload every relation they read.
+struct AdminViewCollector<'a, 'b, B: KvClient> {
+  ctx: &'a BridgeCtx<'b, B>,
+  routine_map: &'a HashMap<String, SqlRoutine>,
+  search_li: Vec<String>,
+  visited_view: HashSet<u32>,
+  visited_routine: HashSet<String>,
+  view_li: Vec<u32>,
+}
+
+impl<'a, 'b, B: KvClient> AdminViewCollector<'a, 'b, B> {
+  fn new(ctx: &'a BridgeCtx<'b, B>, routine_map: &'a HashMap<String, SqlRoutine>) -> Self {
+    Self {
+      ctx,
+      routine_map,
+      search_li: util::effective_search_path(Some(ctx.guc)),
+      visited_view: HashSet::default(),
+      visited_routine: HashSet::default(),
+      view_li: Vec::new(),
     }
   }
-  view_li
+
+  fn bind_sub(&self, sql: &str) -> PgResult<Option<PlanIr>> {
+    let Some(catalog) = self.ctx.catalog.as_ref() else {
+      return Ok(None);
+    };
+    let path_ref_li: Vec<&str> = self.search_li.iter().map(String::as_str).collect();
+    let bind_ctx = BindContext::new(
+      self.ctx.auth.org_id,
+      self.ctx.auth.db_id,
+      self.ctx.auth.db_name.as_str(),
+      self.ctx.auth.role_name.as_str(),
+    )
+    .with_search_path(&path_ref_li);
+    let role_ctx = RoleContext {
+      role_id: self.ctx.auth.role_id,
+      is_superuser: self.ctx.auth.is_superuser,
+      bypass_rls: self.ctx.bypass_rls,
+      scope: self.ctx.auth.scope,
+    };
+    bind_sql(catalog.as_ref(), bind_ctx, role_ctx, sql)
+      .map(Some)
+      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))
+  }
+
+  fn push_admin(&mut self, view_id: u32) {
+    if is_admin_view(view_id) && !self.view_li.contains(&view_id) {
+      self.view_li.push(view_id);
+    }
+  }
+
+  fn collect_plan(&mut self, plan: &PlanRef<'_>) -> PgResult<()> {
+    for node in plan.node_li {
+      match node {
+        PlanNode::SysViewScan(scan) => self.push_admin(scan.view_id),
+        PlanNode::ViewScan(view) => {
+          if !self.visited_view.insert(view.view_id) {
+            continue;
+          }
+          let entry = {
+            let dir = self.ctx.engine.catalog.dir.borrow();
+            dir
+              .view_li(self.ctx.auth.org_id, self.ctx.auth.db_id)
+              .find(|entry| entry.meta.view_id == view.view_id)
+              .cloned()
+          };
+          if let Some(entry) = entry
+            && !entry.materialized
+            && !entry.query_sql.is_empty()
+            && let Some(sub_plan) = self.bind_sub(&entry.query_sql)?
+          {
+            self.collect_plan(&sub_plan.as_ref())?;
+          }
+        }
+        PlanNode::TableFunc(func) => {
+          if func.func == TableFunc::ExtSrf
+            && let Some(name) = func.ext_func_name.as_ref().map(|name| name.as_str())
+          {
+            self.collect_routine(name)?;
+          }
+        }
+        _ => {}
+      }
+    }
+    for name_idx in plan.func_name_index.iter() {
+      let Some(name_idx) = name_idx else {
+        continue;
+      };
+      let Some(name) = plan.func_name_li.get(*name_idx as usize) else {
+        continue;
+      };
+      if name.as_str().starts_with("__sql_udf:") {
+        self.collect_routine(name.as_str())?;
+      }
+    }
+    Ok(())
+  }
+
+  fn collect_routine(&mut self, name: &str) -> PgResult<()> {
+    if !self.visited_routine.insert(name.to_owned()) {
+      return Ok(());
+    }
+    let Some(routine) = self.routine_map.get(name) else {
+      return Ok(());
+    };
+    if let Some(sub_plan) = self.bind_sub(&routine.exec_body)? {
+      self.collect_plan(&sub_plan.as_ref())?;
+    }
+    Ok(())
+  }
 }
 
 async fn load_org_li<B: KvClient + Clone + 'static>(
@@ -77,6 +181,7 @@ async fn load_org_rows<B: KvClient + Clone + 'static>(
     org_li
       .into_iter()
       .map(|org| {
+        let suspended = org.suspended;
         let status = org.status_str();
         vec![
           OwnedDatum::Int8(org.org_id as i64),
@@ -88,6 +193,7 @@ async fn load_org_rows<B: KvClient + Clone + 'static>(
             .map_or(OwnedDatum::Null, |v| OwnedDatum::Int8(v as i64)),
           OwnedDatum::Text(org.name.into()),
           OwnedDatum::Text(status.into()),
+          OwnedDatum::Bool(suspended),
         ]
       })
       .collect(),
@@ -122,6 +228,10 @@ async fn load_db_rows<B: KvClient + Clone + 'static>(
           OwnedDatum::Text(status.into()),
           db.default_user
             .map_or(OwnedDatum::Null, |v| OwnedDatum::Int8(v as i64)),
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
         ]);
       }
       if !more {
@@ -160,6 +270,11 @@ async fn load_user_rows<B: KvClient + Clone + 'static>(
           OwnedDatum::Text(user.name.into()),
           OwnedDatum::Bool(user.enabled),
           OwnedDatum::Bool(user.effective),
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
+          OwnedDatum::Null,
         ]);
       }
       if !more {
@@ -289,6 +404,7 @@ async fn load_frozen_rows<B: KvClient + Clone + 'static>(
       out.push(vec![
         OwnedDatum::Text(item.login.into()),
         OwnedDatum::Bool(true),
+        OwnedDatum::Null,
       ]);
     }
     let Some(next) = next else {
@@ -452,12 +568,40 @@ async fn load_payment_rows<B: KvClient + Clone + 'static>(
   Ok(out)
 }
 
+async fn load_org_weight_rows<B: KvClient + Clone + 'static>(
+  plane: &TiKvAdminPlane<B>,
+  org_li: &[OrgView],
+  budget: TimeoutBudget,
+) -> PgResult<Vec<DataRow>> {
+  let mut out = Vec::with_capacity(org_li.len());
+  for org in org_li {
+    let weight = plane
+      .effective_org_weight(OrgId::new(org.org_id), budget)
+      .await
+      .map_err(admin_err_diag)?;
+    out.push(vec![
+      OwnedDatum::Int8(org.org_id as i64),
+      OwnedDatum::Int4(i32::try_from(weight.get()).unwrap_or(i32::MAX)),
+    ]);
+  }
+  Ok(out)
+}
+
 /// Preloads any `anydb.*` relations referenced by `plan`, enforcing role permissions.
 pub(crate) async fn preload_admin_rows<B: KvClient + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanRef<'_>,
 ) -> PgResult<Option<Rc<AdminRowMap>>> {
-  let view_li = collect_admin_view_li(plan);
+  let routine_map: HashMap<String, SqlRoutine> = ctx
+    .engine
+    .tier2
+    .sql_function_li(ctx.auth.org_id, ctx.auth.db_id)
+    .into_iter()
+    .map(|routine| (routine.runtime_key(), routine))
+    .collect();
+  let mut collector = AdminViewCollector::new(ctx, &routine_map);
+  collector.collect_plan(plan)?;
+  let view_li = collector.view_li;
   if view_li.is_empty() {
     return Ok(None);
   }
@@ -479,6 +623,7 @@ pub(crate) async fn preload_admin_rows<B: KvClient + Clone + 'static>(
       | AdminKind::DbGrant
       | AdminKind::OrgCpuGroup
       | AdminKind::UserCpuGroup
+      | AdminKind::OrgWeight
       | AdminKind::Usage
       | AdminKind::Bill
       | AdminKind::Payment => {
@@ -499,6 +644,7 @@ pub(crate) async fn preload_admin_rows<B: KvClient + Clone + 'static>(
           AdminKind::Usage => load_usage_rows(&plane, &identity, org_li, ctx.budget).await?,
           AdminKind::Bill => load_bill_rows(&plane, &identity, org_li, ctx.budget).await?,
           AdminKind::Payment => load_payment_rows(&plane, &identity, org_li, ctx.budget).await?,
+          AdminKind::OrgWeight => load_org_weight_rows(&plane, org_li, ctx.budget).await?,
           AdminKind::Org | AdminKind::CpuGroup | AdminKind::AccountFrozen => Vec::new(),
         }
       }

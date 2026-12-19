@@ -281,6 +281,8 @@ pub enum AdminKind {
   Bill,
   /// `anydb.payment` (9311).
   Payment,
+  /// `anydb.org_weight` (9312).
+  OrgWeight,
 }
 
 /// Where the scanner gets rows from.
@@ -533,10 +535,12 @@ pub const ANYDB_USAGE_OID: u32 = 9_309;
 pub const ANYDB_BILL_OID: u32 = 9_310;
 /// Fixed OID of `anydb.payment`.
 pub const ANYDB_PAYMENT_OID: u32 = 9_311;
+/// Fixed OID of `anydb.org_weight`.
+pub const ANYDB_ORG_WEIGHT_OID: u32 = 9_312;
 
 /// Whether `oid` names a relation in the `anydb` control-plane schema.
 pub const fn is_admin_view(oid: u32) -> bool {
-  matches!(oid, ANYDB_ORG_OID..=ANYDB_PAYMENT_OID)
+  matches!(oid, ANYDB_ORG_OID..=ANYDB_ORG_WEIGHT_OID)
 }
 
 /// Maps an `anydb.*` relation OID to its [`AdminKind`].
@@ -553,6 +557,7 @@ pub const fn admin_kind_of(oid: u32) -> Option<AdminKind> {
     ANYDB_USAGE_OID => Some(AdminKind::Usage),
     ANYDB_BILL_OID => Some(AdminKind::Bill),
     ANYDB_PAYMENT_OID => Some(AdminKind::Payment),
+    ANYDB_ORG_WEIGHT_OID => Some(AdminKind::OrgWeight),
     _ => None,
   }
 }

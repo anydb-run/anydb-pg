@@ -95,7 +95,15 @@ pub(super) async fn run_copy<B: KvClient>(
   // subtree into the same pull pipeline the table scan uses, so no statement
   // materializes its rows before the first `CopyData` frame reaches the wire.
   let (col_cnt, input) = if let Some(query) = copy.query {
-    let input = compile_dml_input(bridge, plan, query, param_li, cte_state).await?;
+    let input = compile_dml_input(
+      bridge,
+      plan,
+      query,
+      param_li,
+      cte_state,
+      ctx.sys_host.clone(),
+    )
+    .await?;
     let col_cnt = input.schema().len().max(1);
     (col_cnt, input)
   } else if let Some(table_id) = copy.table_id {

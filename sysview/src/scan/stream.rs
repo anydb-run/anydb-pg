@@ -42,6 +42,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
       scope_li,
       lookup,
       state,
+      error: None,
       point,
       oid_map,
     }
@@ -88,6 +89,15 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
       let state = replace(&mut self.state, State::Done);
       let (row, next_state) = match state {
         State::Done => (None, State::Done),
+        State::AdminRowsMissing(oid) => {
+          if self.error.is_none() {
+            self.error = Some(Error::Backend {
+              sqlstate: anydb_base::SQLSTATE_INTERNAL_ERROR,
+              message: format!("preloaded rows for anydb relation oid {oid} are missing"),
+            });
+          }
+          (None, State::Done)
+        }
         State::Buffer { mut row_li, next } => {
           let row = row_li.get_mut(next).map(take);
           let next = next + 1;
@@ -610,6 +620,11 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
       row_li.push(row);
     }
     row_li
+  }
+
+  /// Returns the first scan error recorded while producing rows.
+  pub const fn error(&self) -> Option<&Error> {
+    self.error.as_ref()
   }
 
   pub(super) fn schema_name(&self, scope: Scope, schema_id: SchemaId) -> String {

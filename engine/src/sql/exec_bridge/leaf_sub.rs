@@ -11,6 +11,7 @@ pub(super) struct SubLeafCfg<'a, B: KvClient> {
   pub(super) table_map: &'a HashMap<TableId, TableMeta>,
   pub(super) txn: Rc<Mutex<SqlTxn<B>>>,
   pub(super) param_owned: &'a [OwnedDatum],
+  pub(super) sys_host: Option<Rc<PgQueryHost<B>>>,
 }
 
 pub(super) fn build_sub_leaf<B: KvClient>(
@@ -20,6 +21,7 @@ pub(super) fn build_sub_leaf<B: KvClient>(
   let txn = cfg.txn;
   let param_owned = cfg.param_owned.to_vec();
   let plan_for_leaf = Rc::clone(cfg.plan_rc);
+  let sys_host = cfg.sys_host;
   Rc::new(RefCell::new(move |plan: &PlanRef<'_>, id: PlanId| {
     let Some(node) = plan.node(id) else {
       return Ok(None);
@@ -75,7 +77,7 @@ pub(super) fn build_sub_leaf<B: KvClient>(
         effect: None,
         plan_rc: &plan_for_leaf,
         param_owned: &param_owned,
-        sys_host: None,
+        sys_host: sys_host.clone(),
         now_micro: 0,
       })
       .map(|exec| Some(Box::new(exec))),

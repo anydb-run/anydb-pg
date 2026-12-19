@@ -22,7 +22,7 @@ use crate::{
       host::EmbedDmlHost,
       mutate::{run_delete, run_merge, run_update},
     },
-    exec_bridge::PgQueryProvider,
+    exec_bridge::{PgQueryProvider, check_admin_privilege, check_billing_privilege},
   },
 };
 
@@ -190,6 +190,8 @@ async fn run_dml_inner<B: KvClient>(
   } = req;
   let plan: &PlanIr = plan_rc.as_ref();
   if root == plan.root() {
+    check_billing_privilege(plan, bridge.auth)?;
+    check_admin_privilege(plan, bridge.auth)?;
     super::super::exec_bridge::check_plan_table_priv_with_transition(
       bridge.engine,
       bridge.auth,

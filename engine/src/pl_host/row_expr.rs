@@ -23,7 +23,10 @@ use super::{EmbedRoutineHost, SqlUdfEval, SqlUdfReq, UdfHook};
 use crate::{
   engine::{EmbedCatalog, EngineCtx},
   sql::{
-    exec_bridge::{GucUpdateLi, PartSysHostReq, PgHost, PgHostProvider, build_sys_host_for_part},
+    exec_bridge::{
+      GucUpdateLi, PartSysHostReq, PgHost, PgHostProvider, build_sys_host_for_part,
+      check_admin_privilege, check_billing_privilege,
+    },
     util::effective_search_path,
   },
 };
@@ -101,6 +104,7 @@ pub(crate) struct RowEvalHost<B: KvClient = TiKvClient> {
 /// Synchronous row-expression evaluator bound to one session catalog.
 pub(crate) struct EmbedRowEval {
   catalog: Rc<EmbedCatalog>,
+  auth: SessionIdentity,
   bind_ctx: BindContext<PgDialect>,
   role_ctx: RoleContext,
   sys_host: Rc<PgHost>,
@@ -141,6 +145,7 @@ impl EmbedRowEval {
       backend_pid: req.backend_pid,
       now_micro: req.now_micro,
       abort: req.abort.clone(),
+      admin_rows: None,
     });
     udf_eval.set_budget(req.budget);
     let sys_host = build_sys_host_for_part(PartSysHostReq {
@@ -154,10 +159,12 @@ impl EmbedRowEval {
       listening_channel_li: &req.listening_channel_li,
       udf_eval: UdfHook::Strong(&udf_eval),
       abort: req.abort,
+      admin_rows: None,
     });
     sys_host.set_budget(req.budget);
     Self {
       catalog: req.catalog,
+      auth: req.auth,
       bind_ctx,
       role_ctx,
       sys_host,
@@ -345,13 +352,18 @@ impl EmbedRowEval {
   }
 
   fn bind(&self, sql: &str) -> PlResult<PlanIr> {
-    bind_sql(
+    let plan = bind_sql(
       self.catalog.as_ref(),
       self.bind_ctx.clone(),
       self.role_ctx,
       sql,
     )
-    .map_err(|err| PlError::raise(err.sqlstate(), err.to_string()))
+    .map_err(|err| PlError::raise(err.sqlstate(), err.to_string()))?;
+    check_billing_privilege(&plan, &self.auth)
+      .map_err(|diag| PlError::raise(diag.sqlstate, diag.message.to_string()))?;
+    check_admin_privilege(&plan, &self.auth)
+      .map_err(|diag| PlError::raise(diag.sqlstate, diag.message.to_string()))?;
+    Ok(plan)
   }
 
   /// Renders one ephemeral relation exposing `img` under `alias`.

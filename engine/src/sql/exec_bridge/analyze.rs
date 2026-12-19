@@ -88,7 +88,7 @@ use crate::{
 };
 
 /// Enforces AST/plan-based executor privilege guard for billing views.
-pub(super) fn check_billing_privilege(plan: &PlanIr, auth: &SessionIdentity) -> PgResult<()> {
+pub(crate) fn check_billing_privilege(plan: &PlanIr, auth: &SessionIdentity) -> PgResult<()> {
   if auth.is_superuser || !matches!(auth.scope, RoleScope::DatabaseScoped) {
     return Ok(());
   }
@@ -106,7 +106,7 @@ pub(super) fn check_billing_privilege(plan: &PlanIr, auth: &SessionIdentity) -> 
 }
 
 /// Rejects ordinary database-scoped sessions reading `anydb.*` control-plane relations.
-pub(super) fn check_admin_privilege(plan: &PlanIr, auth: &SessionIdentity) -> PgResult<()> {
+pub(crate) fn check_admin_privilege(plan: &PlanIr, auth: &SessionIdentity) -> PgResult<()> {
   if !has_admin_view(&PlanIr::as_ref(plan)) {
     return Ok(());
   }

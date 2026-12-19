@@ -7,7 +7,7 @@ use super::{parse_util::node_name, prelude::*};
 /// Encoded `(start, end)` key range of one index scope.
 pub(super) type KeyPair = (Vec<u8>, Vec<u8>);
 /// Schema names created with every database.
-pub(super) const SYSTEM_SCHEMA_NAME_LI: [&str; 2] = ["pg_catalog", "information_schema"];
+pub(super) const SYSTEM_SCHEMA_NAME_LI: [&str; 3] = ["pg_catalog", "information_schema", "anydb"];
 /// Splits a parsed object name into its dotted parts.
 pub(super) fn node_list_part_li(arena: &AstArena<'_>, node_li: NodeList) -> Vec<String> {
   arena
@@ -55,6 +55,8 @@ pub(super) fn resolve_create_schema<B: KvClient>(
       .get(parts.len() - 2)
       .map(String::as_str)
       .unwrap_or_default();
+    // Reserved system schemas can never host user-created objects.
+    check_schema_name(schema_name)?;
     let schema = dir
       .schema(auth.org_id, auth.db_id, schema_name)
       .ok_or_else(|| PgDiag::new("3F000", format!("schema \"{schema_name}\" does not exist")))?;

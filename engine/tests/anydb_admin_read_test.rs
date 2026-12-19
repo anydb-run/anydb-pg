@@ -54,6 +54,59 @@ fn platform_identity(org_id: OrgId) -> AdminIdentity {
   }
 }
 
+#[test]
+fn anydb_sysview_relations_cover_dml_columns() {
+  let required = [
+    (
+      "org",
+      &["org_id", "source", "binding", "status", "suspended"][..],
+    ),
+    (
+      "db",
+      &[
+        "org_id",
+        "namespace",
+        "engine",
+        "name",
+        "ticket",
+        "password",
+        "source",
+        "binding",
+      ][..],
+    ),
+    (
+      "org_user",
+      &[
+        "user_id",
+        "org_id",
+        "name",
+        "enabled",
+        "effective",
+        "dedicated_db",
+        "role_id",
+        "engine",
+        "password",
+        "verifier",
+      ][..],
+    ),
+    (
+      "account_frozen",
+      &["login", "frozen", "org_id"][..],
+    ),
+    ("org_weight", &["org_id", "weight"][..]),
+  ];
+  for (table, col_li) in required {
+    let spec = anydb_pg_sysview::relation_in("anydb", table)
+      .unwrap_or_else(|| panic!("anydb.{table} relation is missing"));
+    for col in col_li {
+      assert!(
+        spec.column(col).is_some(),
+        "anydb.{table} is missing column `{col}`"
+      );
+    }
+  }
+}
+
 async fn run_sql(
   session: &mut EmbedSqlSession<MockTiKvClient>,
   sql: &str,
@@ -95,6 +148,18 @@ async fn expect_denied(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str)
     .await
     .expect_err("expected insufficient privilege");
   assert_eq!(sqlstate, "42501", "unexpected error for `{sql}`: {msg}");
+  Ok(())
+}
+
+async fn expect_sqlstate(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  sql: &str,
+  expected: &str,
+) -> TestResult {
+  let (sqlstate, msg) = run_sql(session, sql)
+    .await
+    .expect_err("expected SQL error");
+  assert_eq!(sqlstate, expected, "unexpected error for `{sql}`: {msg}");
   Ok(())
 }
 
@@ -383,6 +448,9 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
         TimeoutBudget::empty(),
       )
       .await?;
+    plane
+      .set_org_weight(&plat, tenant_a_id, 2_500, TimeoutBudget::empty())
+      .await?;
 
     let plat_auth = auth_lookup(plat_org, plat_db, plat_root).identity.clone();
     let org_admin_auth = auth_lookup(tenant_a_meta.clone(), tenant_a_db.clone(), org_a_admin_role)
@@ -540,6 +608,7 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
       "usage",
       "bill",
       "payment",
+      "org_weight",
     ] {
       expect_denied(&mut user_sess, &format!("SELECT * FROM anydb.{table}")).await?;
     }
@@ -560,6 +629,94 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
       vec![vec![
         Some(String::from("7")),
         Some(String::from("public_ok"))
+      ]]
+    );
+
+    // E. Reserved `anydb` schema cannot be created or written by any session.
+    expect_sqlstate(&mut plat_sess, "CREATE SCHEMA anydb", "42939").await?;
+    expect_sqlstate(&mut user_sess, "CREATE SCHEMA anydb", "42939").await?;
+    expect_sqlstate(&mut plat_sess, "CREATE TABLE anydb.t(a int)", "42939").await?;
+    expect_sqlstate(&mut user_sess, "CREATE TABLE anydb.t(a int)", "42939").await?;
+
+    // F. Views over `anydb.*` enforce the same privileges and keep admin rows.
+    exec_ok(&mut org_sess, "CREATE SCHEMA t12").await?;
+    exec_ok(
+      &mut org_sess,
+      "CREATE VIEW t12.v_admin_org AS SELECT * FROM anydb.org",
+    )
+    .await?;
+    expect_denied(&mut user_sess, "SELECT * FROM t12.v_admin_org").await?;
+    let org_view_rows = exec_ok(&mut org_sess, "SELECT org_id FROM t12.v_admin_org").await?;
+    assert!(!org_view_rows.is_empty());
+    for row in &org_view_rows {
+      assert_eq!(row[0].as_deref(), Some(tenant_a_str.as_str()));
+    }
+
+    // G. `LANGUAGE sql` routines referencing `anydb.*` enforce privileges and rows.
+    exec_ok(
+      &mut org_sess,
+      "CREATE FUNCTION t12.f_admin_org() RETURNS SETOF anydb.org LANGUAGE sql \
+       AS 'SELECT * FROM anydb.org'",
+    )
+    .await?;
+    expect_denied(&mut user_sess, "SELECT * FROM t12.f_admin_org()").await?;
+    let fn_rows = exec_ok(&mut org_sess, "SELECT * FROM t12.f_admin_org()").await?;
+    assert!(!fn_rows.is_empty());
+    for row in &fn_rows {
+      assert_eq!(row[0].as_deref(), Some(tenant_a_str.as_str()));
+    }
+
+    // H. COPY and INSERT ... SELECT subqueries check privileges before reading.
+    expect_denied(
+      &mut user_sess,
+      "COPY (SELECT * FROM anydb.org) TO STDOUT",
+    )
+    .await?;
+    exec_ok(
+      &mut plat_sess,
+      "COPY (SELECT org_id FROM anydb.org) TO STDOUT",
+    )
+    .await?;
+    exec_ok(&mut org_sess, "CREATE TABLE t12.t_admin_copy(org_id int8)").await?;
+    expect_denied(
+      &mut user_sess,
+      "INSERT INTO t12.t_admin_copy SELECT org_id FROM anydb.org",
+    )
+    .await?;
+    exec_ok(
+      &mut org_sess,
+      "INSERT INTO t12.t_admin_copy SELECT org_id FROM anydb.org",
+    )
+    .await?;
+    let copied = exec_ok(&mut org_sess, "SELECT count(*) FROM t12.t_admin_copy").await?;
+    assert!(
+      copied
+        .first()
+        .and_then(|row| row.first())
+        .and_then(|value| value.as_deref())
+        .and_then(|value| value.parse::<usize>().ok())
+        .is_some_and(|count| count >= 1)
+    );
+
+    // I. `anydb.org_weight` exposes organization weights with tenant isolation.
+    let weight_rows = exec_ok(
+      &mut plat_sess,
+      "SELECT org_id, weight FROM anydb.org_weight ORDER BY org_id",
+    )
+    .await?;
+    assert!(weight_rows.iter().any(|row| {
+      row[0].as_deref() == Some(tenant_a_str.as_str()) && row[1].as_deref() == Some("2500")
+    }));
+    let org_weight_rows = exec_ok(
+      &mut org_sess,
+      "SELECT org_id, weight FROM anydb.org_weight",
+    )
+    .await?;
+    assert_eq!(
+      org_weight_rows,
+      vec![vec![
+        Some(tenant_a_str.clone()),
+        Some(String::from("2500"))
       ]]
     );
 

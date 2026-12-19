@@ -197,6 +197,11 @@ pub(super) fn make_leaf_fn<B: KvClient>(
       else {
         continue;
       };
+      if check_billing_privilege(&sub_plan, &auth).is_err()
+        || check_admin_privilege(&sub_plan, &auth).is_err()
+      {
+        continue;
+      }
       if check_plan_table_priv_with_transition_in(
         &engine_rc,
         &auth,
@@ -904,6 +909,8 @@ pub(super) fn make_leaf_fn<B: KvClient>(
             };
             let mut sub_plan = bind_sql(catalog.as_ref(), bind_ctx, role_ctx, &entry.query_sql)
               .map_err(|_err| ExecError::Unsupported("view definition could not bind"))?;
+            check_billing_privilege(&sub_plan, &auth).map_err(ExecError::Diag)?;
+            check_admin_privilege(&sub_plan, &auth).map_err(ExecError::Diag)?;
             // The view definition may read tables the statement never named, so
             // its freshly bound subplan is checked before it compiles or runs.
             check_plan_table_priv_with_transition_in(
@@ -926,6 +933,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
               table_map: &table_map,
               txn: Rc::clone(&txn),
               param_owned: &param_owned,
+              sys_host: sys_host.clone(),
             });
             let mut compiler =
               Compiler::<PgDialect, PgQueryProvider<B>, _, B>::new_rc(sub_rc, sub_leaf)

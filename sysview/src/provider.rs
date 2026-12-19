@@ -72,7 +72,14 @@ impl PgSysViewProvider {
       .ok_or_else(|| ExecError::UnknownRelation(view_id.to_string().into()))?;
     let lookup = attrelid.map_or_else(Lookup::none, Lookup::by_attrelid);
     let mut scan = VirtualSysTableScan::new(spec, &self.source, &self.ctx, lookup);
-    Ok(scan.collect())
+    let row_li = scan.collect();
+    if let Some(err) = scan.error() {
+      return Err(to_exec_error(Error::Backend {
+        sqlstate: err.sqlstate(),
+        message: err.to_string(),
+      }));
+    }
+    Ok(row_li)
   }
 }
 

@@ -274,7 +274,15 @@ async fn run_insert<B: KvClient>(
     let source = insert
       .source_plan
       .ok_or_else(|| internal("INSERT source plan is missing"))?;
-    compile_dml_input(bridge, ctx.plan, source, ctx.param_li, ctx.cte_state).await?
+    compile_dml_input(
+      bridge,
+      ctx.plan,
+      source,
+      ctx.param_li,
+      ctx.cte_state,
+      ctx.sys_host.clone(),
+    )
+    .await?
   } else {
     values_exec(input_type_li(&table, &cfg_col_li), input_row_li)
   };

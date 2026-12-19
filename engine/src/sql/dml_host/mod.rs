@@ -268,8 +268,15 @@ async fn dml_statement_slot<B: KvClient>(
   if corr_li.is_empty() {
     return Ok((statement_slot(ctx, expr_li, &[]).await?, None));
   }
-  let corr =
-    build_dml_correlated(ctx.bridge, ctx.plan, ctx.root, ctx.param_li, ctx.cte_state).await?;
+  let corr = build_dml_correlated(
+    ctx.bridge,
+    ctx.plan,
+    ctx.root,
+    ctx.param_li,
+    ctx.cte_state,
+    ctx.sys_host.clone(),
+  )
+  .await?;
   let skip_li: Vec<PlanId> = corr_li.iter().map(|reference| reference.plan).collect();
   let mut slot = statement_slot(ctx, expr_li, &skip_li).await?;
   if let Some(corr) = &corr {

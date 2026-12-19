@@ -108,6 +108,7 @@ pub(crate) fn plan_uses_ext(plan: &PlanRef<'_>) -> bool {
 pub(crate) fn plan_needs_sys_host(plan: &PlanRef<'_>) -> bool {
   plan.node_li.iter().any(|node| {
     matches!(node, PlanNode::SysViewScan(_))
+      || matches!(node, PlanNode::ViewScan(_))
       || matches!(node, PlanNode::TableFunc(tf) if matches!(tf.func, TableFunc::ExtSrf))
   }) || plan.expr.node_li().iter().any(|node| match node {
     ExprNode::FuncCall { id, .. } if id.is_sys_func() => true,
@@ -645,6 +646,8 @@ pub(crate) struct PartSysHostReq<'a, B: KvClient> {
   pub(crate) udf_eval: UdfHook<'a, B>,
   /// Cancellation token of the statement owning this host, if any.
   pub(crate) abort: Option<AbortToken>,
+  /// Preloaded control-plane rows inherited from an enclosing statement host.
+  pub(crate) admin_rows: Option<Rc<AdminRowMap>>,
 }
 
 /// Builds a system function host from explicit session inputs, without a `BridgeCtx`.
@@ -664,6 +667,7 @@ pub(crate) fn build_sys_host_for_part<B: KvClient>(req: PartSysHostReq<'_, B>) -
     listening_channel_li,
     udf_eval,
     abort,
+    admin_rows,
   } = req;
   let source = build_snapshot_source(engine, auth, catalog);
   let sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
@@ -690,10 +694,13 @@ pub(crate) fn build_sys_host_for_part<B: KvClient>(req: PartSysHostReq<'_, B>) -
   }
   // The synchronous routine host has no executor to drive a parked advisory
   // request, so it deliberately leaves the distributed facade unattached.
-  let sys_ctx = sys_ctx
+  let mut sys_ctx = sys_ctx
     .with_listening_channel_li(listening_channel_li.to_vec())
     .with_usage(UsageSnapshot::default())
     .with_sequence(Rc::clone(sequence));
+  if let Some(admin_rows) = admin_rows {
+    sys_ctx = sys_ctx.with_admin_row_map(admin_rows);
+  }
   let sys_ctx = match &guc_update_li {
     // `set_config` inside a synchronous routine body stages through the
     // owning session exactly like executor-hosted calls.
@@ -736,6 +743,7 @@ pub(super) fn build_sys_host_with_pl<B: KvClient>(
     backend_pid: ctx.backend_pid,
     now_micro: ctx.stmt_now_micro,
     abort: Some(ctx.abort.clone()),
+    admin_rows: admin_rows.clone(),
   });
   let plugin_reg = build_plugin_reg_for_query(
     ctx.engine,

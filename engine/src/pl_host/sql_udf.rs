@@ -31,8 +31,12 @@ use super::{
 };
 use crate::{
   engine::{EmbedCatalog, EngineCtx},
-  sql::exec_bridge::{
-    GucUpdateLi, PartSysHostReq, PgHost, PgHostProvider, build_sys_host_for_part,
+  sql::{
+    admin::AdminRowMap,
+    exec_bridge::{
+      GucUpdateLi, PartSysHostReq, PgHost, PgHostProvider, build_sys_host_for_part,
+      check_admin_privilege, check_billing_privilege,
+    },
   },
   tier2::{SqlRoutine, check_execute, definer_identity_in},
 };
@@ -72,6 +76,8 @@ pub(crate) struct SqlUdfReq<'a, B: KvClient = TiKvClient> {
   pub(crate) now_micro: i64,
   /// Cancellation token of the statement owning this evaluator.
   pub(crate) abort: Option<AbortToken>,
+  /// Preloaded control-plane rows inherited from the enclosing statement host.
+  pub(crate) admin_rows: Option<Rc<AdminRowMap>>,
 }
 
 /// One pre-bound `LANGUAGE sql` routine.
@@ -97,6 +103,7 @@ struct UdfHostSrc<B: KvClient> {
   listening_channel_li: Vec<String>,
   backend_pid: i32,
   abort: Option<AbortToken>,
+  admin_rows: Option<Rc<AdminRowMap>>,
 }
 
 /// Registry and evaluator of every `LANGUAGE sql` routine in one database.
@@ -130,6 +137,7 @@ impl<B: KvClient> SqlUdfEval<B> {
       backend_pid,
       now_micro,
       abort,
+      admin_rows,
     } = req;
     let caller = auth.clone();
     let bind_ctx = bind_context(auth, guc);
@@ -155,6 +163,7 @@ impl<B: KvClient> SqlUdfEval<B> {
       listening_channel_li,
       udf_eval: UdfHook::Weak(Rc::clone(&udf_slot)),
       abort: abort.clone(),
+      admin_rows: admin_rows.clone(),
     });
     let host_src = UdfHostSrc {
       engine: Rc::clone(&engine),
@@ -165,6 +174,7 @@ impl<B: KvClient> SqlUdfEval<B> {
       listening_channel_li: listening_channel_li.to_vec(),
       backend_pid,
       abort: abort.clone(),
+      admin_rows,
     };
     let snapshot = engine.cached_org_snapshot(auth.org_id);
     let role_li: &[OrgRole] = snapshot
@@ -271,6 +281,7 @@ impl<B: KvClient> SqlUdfEval<B> {
       listening_channel_li: &self.host_src.listening_channel_li,
       udf_eval: UdfHook::Weak(self_weak),
       abort: self.host_src.abort.clone(),
+      admin_rows: self.host_src.admin_rows.clone(),
     });
     if let Some(budget) = self.budget.get() {
       host.set_budget(budget);
@@ -320,6 +331,11 @@ impl<B: KvClient> SqlUdfEval<B> {
     if let Some((sqlstate, message)) = &def.definer_error {
       return Err(plugin_err(sqlstate, message.clone()));
     }
+    let check_auth = def.owner.as_ref().unwrap_or(&self.caller);
+    check_billing_privilege(&def.plan, check_auth)
+      .map_err(|diag| plugin_err(diag.sqlstate, diag.message.to_string()))?;
+    check_admin_privilege(&def.plan, check_auth)
+      .map_err(|diag| plugin_err(diag.sqlstate, diag.message.to_string()))?;
     // `EXECUTE` is checked against the caller before any definer identity is
     // assumed, so the owner's privileges never authorize the call itself.
     check_execute(&self.host_src.engine, &self.caller, &def.sig_text)

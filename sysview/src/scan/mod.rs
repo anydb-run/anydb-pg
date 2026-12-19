@@ -501,6 +501,8 @@ enum State {
   InfoRoleGrant(Box<InfoRoleGrantCursor>),
   /// `pg_stat_database` enumeration, one row per visible database.
   StatDatabase { scope: usize },
+  /// Preloaded control-plane rows of an `anydb.*` relation are missing.
+  AdminRowsMissing(u32),
   /// Nothing to emit.
   Done,
 }
@@ -630,6 +632,7 @@ pub struct VirtualSysTableScan<'s, S: MetaSource> {
   scope_li: Vec<Scope>,
   lookup: Lookup,
   state: State,
+  error: Option<Error>,
   point: bool,
   oid_map: Rc<DerivedOidMap>,
 }
