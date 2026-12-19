@@ -157,41 +157,42 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         .ok_or(Error::Internal("target column vanished"))?;
       let target = target_col.pg_type;
       let slot = u32::try_from(index).map_err(|_| Error::Internal("output slot exceeds u32"))?;
-      let expr =
-        if col.sql_type == SqlType::Unknown && self.constrain_source_param(plan, index, target) {
-          self.make_expr(
-            ExprNode::Column(slot),
-            ExprTy {
-              sql_type: target,
-              nullable: col.nullable,
-            },
-          )?
-        } else if col.sql_type == SqlType::Text && target != SqlType::AnyArray {
-          let mut source_li = Vec::new();
-          self.collect_source_item(plan, index, &mut source_li);
-          let expr = self.make_expr(
-            ExprNode::Column(slot),
-            ExprTy {
-              sql_type: col.sql_type,
-              nullable: col.nullable,
-            },
-          )?;
-          if !source_li.is_empty() && source_li.iter().all(|&id| self.is_text_literal_or_null(id)) {
-            let expr = self.cast_expr_mod(expr, target, target_col.typmod, CastContext::Explicit)?;
-            self.trim_stored_bpchar(expr, target)?
-          } else {
-            self.cast_dml_col_value(expr, target_col)?
-          }
+      let expr = if col.sql_type == SqlType::Unknown
+        && self.constrain_source_param(plan, index, target)
+      {
+        self.make_expr(
+          ExprNode::Column(slot),
+          ExprTy {
+            sql_type: target,
+            nullable: col.nullable,
+          },
+        )?
+      } else if col.sql_type == SqlType::Text && target != SqlType::AnyArray {
+        let mut source_li = Vec::new();
+        self.collect_source_item(plan, index, &mut source_li);
+        let expr = self.make_expr(
+          ExprNode::Column(slot),
+          ExprTy {
+            sql_type: col.sql_type,
+            nullable: col.nullable,
+          },
+        )?;
+        if !source_li.is_empty() && source_li.iter().all(|&id| self.is_text_literal_or_null(id)) {
+          let expr = self.cast_expr_mod(expr, target, target_col.typmod, CastContext::Explicit)?;
+          self.trim_stored_bpchar(expr, target)?
         } else {
-          let expr = self.make_expr(
-            ExprNode::Column(slot),
-            ExprTy {
-              sql_type: col.sql_type,
-              nullable: col.nullable,
-            },
-          )?;
           self.cast_dml_col_value(expr, target_col)?
-        };
+        }
+      } else {
+        let expr = self.make_expr(
+          ExprNode::Column(slot),
+          ExprTy {
+            sql_type: col.sql_type,
+            nullable: col.nullable,
+          },
+        )?;
+        self.cast_dml_col_value(expr, target_col)?
+      };
       self.plan.push_project_item(ProjectItem {
         expr,
         name_id: col.name_id,

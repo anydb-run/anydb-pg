@@ -3,7 +3,9 @@
 use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, CastContext, ExprId, ExprNode, FuncId, UnaryOp};
 use anydb_pg_parser::{AstArena, Expr, ExprAstId, Literal, NumKind, UnaryOp as AstUnaryOp};
-use anydb_plan::{Error, Result, catalog::CatalogView, common_type, ir::ExprTy};
+use anydb_plan::{
+  Error, Result, catalog::CatalogView, common_type, ir::ExprTy, shared::emit_bpchar_text,
+};
 use anydb_plugin_spi::PluginOpDef;
 
 use super::{Binder, OPERATOR_MAP};
@@ -284,8 +286,8 @@ impl<C: CatalogView> Binder<'_, C> {
           Some(SqlType::Text)
         };
         let (left, right, _) = self.unify_pair(left, right, CastContext::Implicit, fallback)?;
-        let left = anydb_plan::shared::emit_bpchar_text(self, left)?;
-        let right = anydb_plan::shared::emit_bpchar_text(self, right)?;
+        let left = emit_bpchar_text(self, left)?;
+        let right = emit_bpchar_text(self, right)?;
         let left_ty = self.ty_of(left);
         let right_ty = self.ty_of(right);
         let op = match lower {

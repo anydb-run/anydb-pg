@@ -7,6 +7,7 @@ use anydb_plan::{
   catalog::CatalogView,
   common_numeric_type,
   ir::{BoundValue, ExprTy, Slot},
+  shared::emit_bpchar_text,
 };
 
 use super::{Binder, is_oid_like, is_polymorphic};
@@ -64,7 +65,7 @@ impl<C: CatalogView> Binder<'_, C> {
     if target != SqlType::Bpchar {
       return Ok(expr);
     }
-    let trimmed = anydb_plan::shared::emit_bpchar_text(self, expr)?;
+    let trimmed = emit_bpchar_text(self, expr)?;
     self.cast_expr(trimmed, SqlType::Bpchar, CastContext::Implicit)
   }
 
@@ -86,9 +87,8 @@ impl<C: CatalogView> Binder<'_, C> {
           | SqlType::Name
           | SqlType::Cstring
           | SqlType::Clob
-      )
-    {
-      let trimmed = anydb_plan::shared::emit_bpchar_text(self, expr)?;
+      ) {
+      let trimmed = emit_bpchar_text(self, expr)?;
       if to == SqlType::Text && type_mod < 0 {
         return Ok(trimmed);
       }
