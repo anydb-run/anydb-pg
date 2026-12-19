@@ -403,7 +403,8 @@ impl EngineCtx {
     let pd = Rc::new(pd);
     let transport = connect_transport(Rc::clone(&pd), compression)
       .await
-      .map_err(Error::from)?;
+      .map_err(Error::from)?
+      .with_copr_cache_cfg(cfg.copr_cache_cfg());
     let (sys_codec, pg_codec) = match cfg.keyspace_id {
       // An explicit identifier pins every slot to one physical keyspace.
       Some(id) => {

@@ -2,7 +2,10 @@ use super::*;
 use anydb_kv::GcLeaseStamp;
 use crate::{
   engine::drain_storage_rx,
-  instance::{infra::gc_ssi_epoch_tick, renew},
+  instance::{
+    infra::{SsiGcCursor, gc_ssi_epoch_tick},
+    renew,
+  },
 };
 use anydb_usage::UsageTarget;
 
@@ -257,6 +260,7 @@ where
   };
   let mut done_cnt = 0_usize;
   let mut gc_epoch = 1_u64;
+  let mut ssi_gc_cursor = SsiGcCursor::default();
   let gc_owner_id = LeaseOwnerId::generate().map_err(|err| err.to_string())?;
   let usage_interval = Duration::from_millis(cfg.usage_flush_interval_ms.max(1));
   let mut last_prune_ms = unix_now_ms();
@@ -544,7 +548,8 @@ where
           lease_epoch: lease.lease_epoch,
         };
         if ts.is_some()
-          && let Err(err) = pinned(|| gc_ssi_epoch_tick(&engine, stamp, gc_budget)).await
+          && let Err(err) =
+            pinned(|| gc_ssi_epoch_tick(&engine, stamp, gc_budget, &mut ssi_gc_cursor)).await
         {
           log::warn!("anydb: infra SSI epoch GC failed: {err}");
         }

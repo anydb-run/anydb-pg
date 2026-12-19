@@ -2,7 +2,7 @@
 
 use anydb_base::{ColId, OwnedDatum, SqlType};
 use anydb_pg_repl::{encode_value_li, parse_event_key};
-use anydb_store::encode_row;
+use anydb_store::encode_row_xmin;
 use anydb_tuple::{TABLE_PREFIX, encode_i64, encode_scope_datum};
 
 fn row_key(phys_table_id: i64, scope_id: Option<u64>) -> Vec<u8> {
@@ -31,7 +31,7 @@ fn row_value_helper_round_trip_value() {
     (ColId::new(1), OwnedDatum::Int8(3)),
     (ColId::new(2), OwnedDatum::Text("value".into())),
   ];
-  let raw = encode_row(&value_li).expect("encode row");
+  let raw = encode_row_xmin(&value_li, 0).expect("encode row");
   let payload_li =
     encode_value_li(&value_li, &[SqlType::Int8, SqlType::Text], false).expect("values");
   assert!(!raw.is_empty());

@@ -154,33 +154,6 @@ pub trait InboundSink {
 
   /// Sets `session_replication_role = replica`.
   fn set_session_replication_role(&mut self, replica: bool) -> impl Future<Output = Result<()>>;
-
-  /// Prepares a two-phase transaction.
-  fn prepare(&mut self, _xid: u32, _gid: &str) -> impl Future<Output = Result<()>> {
-    async { Ok::<(), Error>(()) }
-  }
-
-  /// Commits a prepared transaction and advances the applied position to
-  /// `end_lsn`.
-  fn commit_prepared(
-    &mut self,
-    _xid: u32,
-    _gid: &str,
-    _end_lsn: u64,
-  ) -> impl Future<Output = Result<()>> {
-    async { Ok::<(), Error>(()) }
-  }
-
-  /// Rolls back a prepared transaction and advances the applied position to
-  /// `end_lsn`.
-  fn rollback_prepared(
-    &mut self,
-    _xid: u32,
-    _gid: &str,
-    _end_lsn: u64,
-  ) -> impl Future<Output = Result<()>> {
-    async { Ok::<(), Error>(()) }
-  }
 }
 
 /// Rejects a tuple whose column count does not match its relation.

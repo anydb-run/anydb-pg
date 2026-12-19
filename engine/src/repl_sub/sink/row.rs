@@ -113,24 +113,24 @@ fn decode_mapped_row<'a>(
 }
 
 /// Builds a catalog-order image from column-keyed row values.
-pub(super) fn image_of_pairs(meta: &TableMeta, val_li: &[(ColId, OwnedDatum)]) -> RowImage {
-  let mut values = Vec::with_capacity(meta.column_li.len());
+pub(super) fn image_of_pair_li(meta: &TableMeta, val_li: &[(ColId, OwnedDatum)]) -> RowImage {
+  let mut out_li = Vec::with_capacity(meta.column_li.len());
   for col in &meta.column_li {
     if col.dropped {
-      values.push(OwnedDatum::Null);
+      out_li.push(OwnedDatum::Null);
       continue;
     }
     let value = val_li
       .iter()
       .find(|(cid, _)| *cid == col.col_id)
       .map_or(OwnedDatum::Null, |(_, datum)| datum.clone());
-    values.push(value);
+    out_li.push(value);
   }
-  RowImage::new(values)
+  RowImage::new(out_li)
 }
 
 /// Writes a trigger-rewritten image back into column-keyed row values.
-pub(super) fn apply_image_to_pairs(
+pub(super) fn apply_image_to_pair_li(
   meta: &TableMeta,
   image: &RowImage,
   val_li: &mut Vec<(ColId, OwnedDatum)>,
@@ -255,9 +255,9 @@ impl<B: KvClient> EmbedInboundSink<B> {
         meta.name
       ))
     })?;
-    let pairs = self.identity_pairs(relation, row, meta)?;
+    let pair_li = self.identity_pair_li(relation, row, meta)?;
     for &cid in pk_col_li {
-      if !proof.identity_col_li.contains(&cid) || !pairs.iter().any(|(id, _)| *id == cid) {
+      if !proof.identity_col_li.contains(&cid) || !pair_li.iter().any(|(id, _)| *id == cid) {
         let name = meta
           .column(cid)
           .map_or("<unknown>", |column| column.name.as_str());
@@ -267,7 +267,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
         )));
       }
     }
-    inbound_handle(meta, &pairs)
+    inbound_handle(meta, &pair_li)
   }
 
   pub(super) fn target_table(&self, rel: &InboundRelation) -> ReplResult<(TableMeta, TableStore)> {
@@ -441,7 +441,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
   ///
   /// A full-width tuple is aligned with the relation columns; a key-width tuple
   /// carries only the relation's identity columns in identity order.
-  pub(super) fn identity_pairs(
+  pub(super) fn identity_pair_li(
     &self,
     relation: &InboundRelation,
     row: &InboundRow,
@@ -494,7 +494,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
   }
 
   /// Resolves the full inbound tuple into column values without encoding a handle.
-  pub(super) fn map_full_values(
+  pub(super) fn map_full_val_li(
     &self,
     relation: &InboundRelation,
     row: &InboundRow,
@@ -539,7 +539,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
   /// a column absent from the tuple keeps the stored value. Unchanged TOAST
   /// columns are already resolved by the subscriber before reaching the sink,
   /// so they arrive as stored payloads and overwrite with the same value.
-  pub(super) fn map_update_values(
+  pub(super) fn map_update_val_li(
     &self,
     relation: &InboundRelation,
     row: &InboundRow,

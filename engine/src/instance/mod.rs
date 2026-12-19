@@ -5,7 +5,7 @@ use cdc::CatalogFeed;
 mod builder;
 mod cdc;
 mod index_recovery;
-mod infra;
+pub mod infra;
 mod renew;
 mod session;
 mod sidecar_calibration;
@@ -229,6 +229,8 @@ pub struct AnyDbInstance<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: 
   gc: Rc<G>,
   /// Monotonic lease epoch held by the embedded coordinator.
   gc_lease_epoch: u64,
+  /// Streaming cursor retained across SSI epoch GC ticks.
+  gc_ssi_cursor: infra::SsiGcCursor,
   /// Process-unique GC lease holder nonce.
   gc_owner_id: LeaseOwnerId,
   /// Last timestamp (ms) when GC lease acquisition/drain ran.
@@ -384,6 +386,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       cdc,
       gc,
       gc_lease_epoch: 1,
+      gc_ssi_cursor: infra::SsiGcCursor::default(),
       gc_owner_id: LeaseOwnerId::generate()
         .map_err(|err| Error::Runtime(Box::new(err.to_string())))?,
       last_gc_ms: 0,

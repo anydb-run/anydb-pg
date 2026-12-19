@@ -5,7 +5,7 @@ use core::str::FromStr;
 use anydb_pg_net::Error as NetError;
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion, ReplMsg, TupleData, TupleValue};
 use anydb_pg_repl::{
-  InboundRelation, InboundRow, InboundSink, InboundState, Result, SslMode, SubscriberCfg,
+  Error, InboundRelation, InboundRow, InboundSink, InboundState, Result, SslMode, SubscriberCfg,
   standby_status,
 };
 use hio::MockRuntime;
@@ -41,9 +41,6 @@ fn subscriber_config_defaults_to_pgoutput_v4() {
 
 #[derive(Default)]
 struct TwoPhaseSink {
-  prepare_li: Vec<(u32, String)>,
-  commit_li: Vec<(u32, String)>,
-  rollback_li: Vec<(u32, String)>,
   begin_cnt: u32,
   commit_cnt: u32,
   abort_cnt: u32,
@@ -101,21 +98,6 @@ impl InboundSink for TwoPhaseSink {
   async fn set_session_replication_role(&mut self, _replica: bool) -> Result<()> {
     Ok(())
   }
-
-  async fn prepare(&mut self, xid: u32, gid: &str) -> Result<()> {
-    self.prepare_li.push((xid, gid.to_owned()));
-    Ok(())
-  }
-
-  async fn commit_prepared(&mut self, xid: u32, gid: &str, _end_lsn: u64) -> Result<()> {
-    self.commit_li.push((xid, gid.to_owned()));
-    Ok(())
-  }
-
-  async fn rollback_prepared(&mut self, xid: u32, gid: &str, _end_lsn: u64) -> Result<()> {
-    self.rollback_li.push((xid, gid.to_owned()));
-    Ok(())
-  }
 }
 
 fn encode(message: &PgOutputMsg<'_>) -> Vec<u8> {
@@ -126,59 +108,131 @@ fn encode(message: &PgOutputMsg<'_>) -> Vec<u8> {
   raw
 }
 
+fn prepared_frame_li() -> Vec<(&'static str, Vec<u8>)> {
+  vec![
+    (
+      "BeginPrepare",
+      encode(&PgOutputMsg::BeginPrepare {
+        final_lsn: 100,
+        end_lsn: 101,
+        prepare_time: 1,
+        xid: 7,
+        gid: "g1",
+      }),
+    ),
+    (
+      "Prepare",
+      encode(&PgOutputMsg::Prepare {
+        flag: 0,
+        prepare_lsn: 102,
+        end_lsn: 103,
+        prepare_time: 2,
+        xid: 7,
+        gid: "g1",
+      }),
+    ),
+    (
+      "StreamPrepare",
+      encode(&PgOutputMsg::StreamPrepare {
+        flag: 0,
+        prepare_lsn: 104,
+        end_lsn: 105,
+        prepare_time: 3,
+        xid: 7,
+        gid: "g1",
+      }),
+    ),
+    (
+      "CommitPrepared",
+      encode(&PgOutputMsg::CommitPrepared {
+        flag: 0,
+        commit_lsn: 106,
+        end_lsn: 107,
+        commit_time: 4,
+        xid: 7,
+        gid: "g1",
+      }),
+    ),
+    (
+      "RollbackPrepared",
+      encode(&PgOutputMsg::RollbackPrepared {
+        flag: 0,
+        prepare_end_lsn: 108,
+        rollback_end_lsn: 109,
+        prepare_time: 5,
+        rollback_time: 6,
+        xid: 8,
+        gid: "g2",
+      }),
+    ),
+  ]
+}
+
 #[test]
-fn two_phase_message_reaches_the_sink() {
+fn unnegotiated_prepared_messages_fail_when_idle_and_mid_txn() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
-    let mut state = InboundState::new(PgOutputVersion::V4);
+    // Idle stream: all five prepared messages fail without advancing LSN or
+    // touching the sink.
+    let mut state = InboundState::with_applied_lsn(PgOutputVersion::V4, 10);
     let mut sink = TwoPhaseSink::default();
+    for (kind, frame) in prepared_frame_li() {
+      let err = state
+        .apply(&frame, &mut sink)
+        .await
+        .expect_err("unnegotiated prepared message must fail when idle");
+      assert!(
+        matches!(err, Error::Protocol(ref msg) if msg.contains(kind)),
+        "expected protocol error naming {kind}, got {err}"
+      );
+      assert_eq!(state.applied_lsn(), 10);
+      assert_eq!(sink.begin_cnt, 0);
+      assert_eq!(sink.commit_cnt, 0);
+      assert_eq!(sink.abort_cnt, 0);
+    }
+
+    // Open ordinary transaction: all five prepared messages fail without
+    // advancing LSN or altering transaction counters, and the subsequent commit
+    // still advances applied_lsn.
     state
       .apply(
-        &encode(&PgOutputMsg::Prepare {
-          flag: 0,
-          prepare_lsn: 2,
-          end_lsn: 3,
-          prepare_time: 0,
-          xid: 7,
-          gid: "g1",
+        &encode(&PgOutputMsg::Begin {
+          final_lsn: 20,
+          commit_time: 10,
+          xid: 42,
         }),
         &mut sink,
       )
       .await
-      .expect("prepare");
+      .expect("begin");
+    for (kind, frame) in prepared_frame_li() {
+      let err = state
+        .apply(&frame, &mut sink)
+        .await
+        .expect_err("unnegotiated prepared message must fail mid-transaction");
+      assert!(
+        matches!(err, Error::Protocol(ref msg) if msg.contains(kind)),
+        "expected protocol error naming {kind}, got {err}"
+      );
+      assert_eq!(state.applied_lsn(), 10);
+      assert_eq!(sink.begin_cnt, 1);
+      assert_eq!(sink.commit_cnt, 0);
+      assert_eq!(sink.abort_cnt, 0);
+    }
     state
       .apply(
-        &encode(&PgOutputMsg::CommitPrepared {
+        &encode(&PgOutputMsg::Commit {
           flag: 0,
-          commit_lsn: 4,
-          end_lsn: 5,
-          commit_time: 0,
-          xid: 7,
-          gid: "g1",
+          commit_lsn: 20,
+          end_lsn: 21,
+          commit_time: 11,
         }),
         &mut sink,
       )
       .await
-      .expect("commit prepared");
-    state
-      .apply(
-        &encode(&PgOutputMsg::RollbackPrepared {
-          flag: 0,
-          prepare_end_lsn: 6,
-          rollback_end_lsn: 7,
-          prepare_time: 0,
-          rollback_time: 0,
-          xid: 8,
-          gid: "g2",
-        }),
-        &mut sink,
-      )
-      .await
-      .expect("rollback prepared");
-    assert_eq!(sink.prepare_li, vec![(7, "g1".into())]);
-    assert_eq!(sink.commit_li, vec![(7, "g1".into())]);
-    assert_eq!(sink.rollback_li, vec![(8, "g2".into())]);
-    assert_eq!(state.applied_lsn(), 7);
+      .expect("ordinary commit");
+    assert_eq!(sink.commit_cnt, 1);
+    assert_eq!(state.applied_lsn(), 21);
   });
 }
 

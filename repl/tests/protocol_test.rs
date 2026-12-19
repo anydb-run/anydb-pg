@@ -555,7 +555,7 @@ fn toast_marker_is_rejected_outside_an_update() {
 }
 
 #[test]
-fn begin_prepare_and_logical_message_are_consumed() {
+fn begin_prepare_rejected_and_logical_message_consumed() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
     let mut state = InboundState::new(PgOutputVersion::V4);
@@ -571,7 +571,7 @@ fn begin_prepare_and_logical_message_are_consumed() {
       .await
       .expect("origin");
     assert_eq!(state.last_origin(), Some((99, "peer-a")));
-    state
+    let begin_err = state
       .apply(
         &encode(&PgOutputMsg::BeginPrepare {
           final_lsn: 1,
@@ -583,8 +583,12 @@ fn begin_prepare_and_logical_message_are_consumed() {
         &mut sink,
       )
       .await
-      .expect("begin prepare");
-    assert_eq!(sink.begin_cnt, 1);
+      .expect_err("unnegotiated begin prepare must fail");
+    assert!(
+      matches!(begin_err, anydb_pg_repl::Error::Protocol(_)),
+      "unexpected error: {begin_err}"
+    );
+    assert_eq!(sink.begin_cnt, 0);
     state
       .apply(
         &encode(&PgOutputMsg::Message {
@@ -598,7 +602,7 @@ fn begin_prepare_and_logical_message_are_consumed() {
       )
       .await
       .expect("logical message");
-    state
+    let prepare_err = state
       .apply(
         &encode(&PgOutputMsg::Prepare {
           flag: 0,
@@ -611,7 +615,11 @@ fn begin_prepare_and_logical_message_are_consumed() {
         &mut sink,
       )
       .await
-      .expect("prepare");
+      .expect_err("unnegotiated prepare must fail");
+    assert!(
+      matches!(prepare_err, anydb_pg_repl::Error::Protocol(_)),
+      "unexpected error: {prepare_err}"
+    );
   });
 }
 

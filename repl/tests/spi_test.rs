@@ -17,7 +17,7 @@ use anydb_pg_repl::{
   PgOwnedReplSource, PgReplBatch, PgReplSink, PgReplSource, REPL_SOURCE_TAG, ReplBackend,
   ReplConfig, ReplWrite, Result, SlotState, StreamSetup, StreamingMode, slot_key,
 };
-use anydb_store::encode_row;
+use anydb_store::encode_row_xmin;
 use anydb_tuple::{TABLE_PREFIX, encode_i64};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -275,7 +275,7 @@ fn sink_encodes_a_logical_batch_and_arms_the_safe_point() {
   backend.seed_slot(&slot);
   let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
   let key = row_key();
-  let value = encode_row(&[(ColId::new(1), OwnedDatum::Int8(7))]).expect("encode row");
+  let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0).expect("encode row");
   let mutation = LogicalMutation {
     key: &key,
     change: MutationChange::Put(&value),
@@ -763,7 +763,7 @@ fn dropped_sink_preserves_advanced_confirmed_position() {
   backend.set_tso(1_000);
   let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
   let key = row_key();
-  let value = encode_row(&[(ColId::new(1), OwnedDatum::Int8(7))]).expect("encode row");
+  let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0).expect("encode row");
   let abort = AbortSource::new().token();
   let mut last_lsn = 0;
   for commit_ts in [100_u64, 200, 300] {
@@ -820,7 +820,7 @@ fn cancelled_resumed_transaction_never_fabricates_a_commit() {
   backend.seed_slot(&slot);
   let mut sink = PgReplSink::new(backend, config(), slot, setup());
   let key = row_key();
-  let value = encode_row(&[(ColId::new(1), OwnedDatum::Int8(7))]).expect("encode row");
+  let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0).expect("encode row");
   let mutation = LogicalMutation {
     key: &key,
     change: MutationChange::Put(&value),

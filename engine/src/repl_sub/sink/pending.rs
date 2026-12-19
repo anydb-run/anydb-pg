@@ -1,0 +1,376 @@
+//! Durable undetermined-commit record and recovery helpers for inbound apply.
+
+use core::{result::Result as StdResult, str::from_utf8};
+use std::time::Instant;
+
+use anydb_base::TimeoutBudget;
+use anydb_kv::{GetReq, KvClient, ReadMode};
+use log::warn;
+
+use super::{
+  EmbedInboundSink, ReplError, ReplResult, copy_cursor_key, decode_copy_cursor,
+};
+use crate::engine::SubscriptionSyncState;
+
+/// Key suffix of one subscription's durable undetermined-commit record.
+const PENDING_COMMIT_SUFFIX: &[u8] = b"pend";
+/// Wire version of the undetermined-commit record.
+const PENDING_COMMIT_WIRE_VER: u8 = 1;
+
+/// One table-copy batch that the undetermined commit may have advanced.
+#[derive(Debug, Clone)]
+pub(super) struct CopyCommitTarget {
+  /// Publisher schema name.
+  pub(super) schema: String,
+  /// Publisher table name.
+  pub(super) table: String,
+  /// Row cursor value written by the transaction.
+  pub(super) next: u64,
+}
+
+/// Identity and durable evidence of an inbound commit whose outcome is unknown.
+#[derive(Debug, Clone)]
+pub(super) struct PendingCommit {
+  /// Transaction start timestamp used to identify the commit attempt.
+  pub(super) start_ts: u64,
+  /// Persisted applied LSN before the transaction.
+  pub(super) before_lsn: u64,
+  /// Applied LSN the transaction wrote into the sync row.
+  pub(super) expected_lsn: u64,
+  /// Raw sync row before the transaction.
+  pub(super) before_raw: Option<Vec<u8>>,
+  /// Encoded sync row the transaction wrote.
+  pub(super) expected_raw: Vec<u8>,
+  /// Initial-copy batch cursor the transaction may have advanced.
+  pub(super) copy: Option<CopyCommitTarget>,
+  /// Whether the pending record is already durable in storage.
+  pub(super) persisted: bool,
+}
+
+impl PendingCommit {
+  /// Whether the durable sync row proves that the transaction committed.
+  pub(super) fn sync_confirmed(&self, raw: Option<&[u8]>) -> StdResult<bool, &'static str> {
+    let changed = raw != self.before_raw.as_deref();
+    if raw == Some(self.expected_raw.as_slice()) && changed {
+      return Ok(true);
+    }
+    match raw {
+      Some(bytes) => {
+        let state = SubscriptionSyncState::decode(bytes)?;
+        Ok(self.expected_lsn > self.before_lsn && state.applied_lsn >= self.expected_lsn)
+      }
+      None => Ok(false),
+    }
+  }
+
+  /// Serializes the pending commit record.
+  pub(super) fn encode(&self) -> Vec<u8> {
+    let mut out = Vec::with_capacity(49 + self.expected_raw.len());
+    out.push(PENDING_COMMIT_WIRE_VER);
+    out.extend_from_slice(&self.start_ts.to_be_bytes());
+    out.extend_from_slice(&self.before_lsn.to_be_bytes());
+    out.extend_from_slice(&self.expected_lsn.to_be_bytes());
+    match &self.before_raw {
+      Some(raw) => {
+        out.push(1);
+        out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+        out.extend_from_slice(raw);
+      }
+      None => out.push(0),
+    }
+    out.extend_from_slice(&(self.expected_raw.len() as u32).to_be_bytes());
+    out.extend_from_slice(&self.expected_raw);
+    match &self.copy {
+      Some(copy) => {
+        out.push(1);
+        for text in [copy.schema.as_str(), copy.table.as_str()] {
+          out.extend_from_slice(&(text.len() as u32).to_be_bytes());
+          out.extend_from_slice(text.as_bytes());
+        }
+        out.extend_from_slice(&copy.next.to_be_bytes());
+      }
+      None => out.push(0),
+    }
+    out
+  }
+
+  /// Decodes a pending commit record, rejecting truncated or trailing bytes.
+  pub(super) fn decode(raw: &[u8]) -> StdResult<Self, &'static str> {
+    let mut pos = 0_usize;
+    if next_pending_u8(raw, &mut pos)? != PENDING_COMMIT_WIRE_VER {
+      return Err("unsupported pending commit version");
+    }
+    let start_ts = next_pending_u64(raw, &mut pos)?;
+    let before_lsn = next_pending_u64(raw, &mut pos)?;
+    let expected_lsn = next_pending_u64(raw, &mut pos)?;
+    let before_raw = match next_pending_u8(raw, &mut pos)? {
+      0 => None,
+      1 => Some(next_pending_bytes(raw, &mut pos)?.to_vec()),
+      _ => return Err("invalid pending commit marker"),
+    };
+    let expected_raw = next_pending_bytes(raw, &mut pos)?.to_vec();
+    let copy = match next_pending_u8(raw, &mut pos)? {
+      0 => None,
+      1 => {
+        let schema = from_utf8(next_pending_bytes(raw, &mut pos)?)
+          .map_err(|_| "pending commit schema is not UTF-8")?
+          .to_owned();
+        let table = from_utf8(next_pending_bytes(raw, &mut pos)?)
+          .map_err(|_| "pending commit table is not UTF-8")?
+          .to_owned();
+        let next = next_pending_u64(raw, &mut pos)?;
+        Some(CopyCommitTarget {
+          schema,
+          table,
+          next,
+        })
+      }
+      _ => return Err("invalid pending copy marker"),
+    };
+    if pos != raw.len() {
+      return Err("trailing bytes in pending commit payload");
+    }
+    Ok(Self {
+      start_ts,
+      before_lsn,
+      expected_lsn,
+      before_raw,
+      expected_raw,
+      copy,
+      persisted: true,
+    })
+  }
+}
+
+/// Raw key of one subscription's durable undetermined-commit record.
+pub(super) fn pending_commit_key(sync_key: &[u8]) -> Vec<u8> {
+  let mut key = Vec::with_capacity(sync_key.len() + PENDING_COMMIT_SUFFIX.len());
+  key.extend_from_slice(sync_key);
+  key.extend_from_slice(PENDING_COMMIT_SUFFIX);
+  key
+}
+
+fn next_pending_u8(raw: &[u8], pos: &mut usize) -> StdResult<u8, &'static str> {
+  let byte = raw
+    .get(*pos)
+    .copied()
+    .ok_or("truncated pending commit payload")?;
+  *pos += 1;
+  Ok(byte)
+}
+
+fn next_pending_u32(raw: &[u8], pos: &mut usize) -> StdResult<u32, &'static str> {
+  let end = pos.checked_add(4).ok_or("pending commit length overflow")?;
+  let bytes = raw
+    .get(*pos..end)
+    .ok_or("truncated pending commit payload")?;
+  *pos = end;
+  Ok(u32::from_be_bytes([
+    bytes[0], bytes[1], bytes[2], bytes[3],
+  ]))
+}
+
+fn next_pending_u64(raw: &[u8], pos: &mut usize) -> StdResult<u64, &'static str> {
+  let end = pos.checked_add(8).ok_or("pending commit length overflow")?;
+  let bytes = raw
+    .get(*pos..end)
+    .ok_or("truncated pending commit payload")?;
+  *pos = end;
+  Ok(u64::from_be_bytes([
+    bytes[0], bytes[1], bytes[2], bytes[3], bytes[4], bytes[5], bytes[6], bytes[7],
+  ]))
+}
+
+fn next_pending_bytes<'a>(
+  raw: &'a [u8],
+  pos: &mut usize,
+) -> StdResult<&'a [u8], &'static str> {
+  let len = next_pending_u32(raw, pos)? as usize;
+  let end = pos.checked_add(len).ok_or("pending commit length overflow")?;
+  let bytes = raw
+    .get(*pos..end)
+    .ok_or("truncated pending commit payload")?;
+  *pos = end;
+  Ok(bytes)
+}
+
+impl<B: KvClient> EmbedInboundSink<B> {
+  /// Reads logical keys from the region leader at a fresh snapshot.
+  pub(super) async fn leader_get_li(&self, key_li: &[Vec<u8>]) -> ReplResult<Vec<Option<Vec<u8>>>> {
+    let ts = self
+      .backend
+      .tso()
+      .await
+      .map_err(|err| ReplError::Backend(err.to_string()))?;
+    self
+      .backend
+      .get(GetReq {
+        key_li: key_li.to_vec(),
+        ts,
+        mode: ReadMode::Leader,
+        budget: TimeoutBudget::empty(),
+        now: Instant::now(),
+        request_source: Some("repl_sync".into()),
+      })
+      .await
+      .map_err(|err| ReplError::Backend(err.to_string()))
+  }
+
+  /// Persists an unresolved commit identity so a restart can resume checking.
+  pub(super) async fn persist_pending_commit(&mut self) -> ReplResult<()> {
+    let Some(pending) = self.pending_commit.as_ref().cloned() else {
+      return Ok(());
+    };
+    let Some(sync_key) = self.sync_key() else {
+      return Ok(());
+    };
+    let key = pending_commit_key(&sync_key);
+    let raw = pending.encode();
+    let mut txn = self.begin_txn(self.txn_source).await?;
+    if let Err(err) = txn.put(&key, &raw) {
+      let _ = txn.rollback().await;
+      return Err(ReplError::Backend(err.to_string()));
+    }
+    txn
+      .commit()
+      .await
+      .map_err(|err| ReplError::Backend(err.to_string()))?;
+    if let Some(ctx) = self.pending_commit.as_mut() {
+      ctx.persisted = true;
+    }
+    Ok(())
+  }
+
+  /// Removes the durable unresolved-commit record once it is settled.
+  async fn clear_pending_commit_row(&self, sync_key: &[u8]) -> ReplResult<()> {
+    let key = pending_commit_key(sync_key);
+    let mut txn = self.begin_txn(self.txn_source).await?;
+    if let Err(err) = txn.delete(&key) {
+      let _ = txn.rollback().await;
+      return Err(ReplError::Backend(err.to_string()));
+    }
+    txn
+      .commit()
+      .await
+      .map_err(|err| ReplError::Backend(err.to_string()))?;
+    Ok(())
+  }
+
+  /// Loads a durable pending commit record left by an earlier worker.
+  pub(super) async fn ensure_pending_loaded(&mut self) -> ReplResult<()> {
+    if self.pending_checked {
+      return Ok(());
+    }
+    self.pending_checked = true;
+    if self.pending_commit.is_some() {
+      return Ok(());
+    }
+    let Some(sync_key) = self.sync_key() else {
+      return Ok(());
+    };
+    let key = pending_commit_key(&sync_key);
+    let raw = self
+      .leader_get_li(&[key])
+      .await?
+      .into_iter()
+      .next()
+      .flatten();
+    if let Some(raw) = raw {
+      let pending = PendingCommit::decode(&raw)
+        .map_err(|msg| ReplError::Hook(format!("corrupt pending commit row: {msg}")))?;
+      self.pending_commit = Some(pending);
+    }
+    Ok(())
+  }
+
+  /// Resolves one pending commit using a strongly consistent sync row read.
+  ///
+  /// Returns `Ok(true)` once the persisted sync row proves the commit landed
+  /// and the in-memory cursors are updated from that durable state.
+  pub(super) async fn resolve_pending_with_sync(
+    &mut self,
+    sync_raw: Option<&[u8]>,
+  ) -> ReplResult<bool> {
+    let Some(pending) = self.pending_commit.clone() else {
+      return Ok(true);
+    };
+    let Some(sync_key) = self.sync_key() else {
+      return Ok(true);
+    };
+    let sync_confirmed = pending
+      .sync_confirmed(sync_raw)
+      .map_err(|msg| ReplError::Hook(msg.to_owned()))?;
+    let mut copy_cursor = None;
+    // A copy cursor reaching `next` proves the transaction committed: the
+    // cursor advances atomically with the rows, while later copy batches
+    // leave the sync row bytes unchanged because `commit(0)` keeps the LSN.
+    let confirmed = if let Some(copy) = &pending.copy {
+      let cursor_key = copy_cursor_key(&sync_key, &copy.schema, &copy.table);
+      let raw = self
+        .leader_get_li(&[cursor_key])
+        .await?
+        .into_iter()
+        .next()
+        .flatten();
+      let cursor = match raw.as_deref() {
+        Some(bytes) => {
+          decode_copy_cursor(bytes).map_err(|msg| ReplError::Hook(msg.to_owned()))?
+        }
+        None => 0,
+      };
+      if cursor >= copy.next {
+        copy_cursor = Some(cursor);
+        true
+      } else {
+        false
+      }
+    } else {
+      sync_confirmed
+    };
+    if !confirmed {
+      return Ok(false);
+    }
+    let state = match sync_raw {
+      Some(raw) => SubscriptionSyncState::decode(raw)
+        .map_err(|msg| ReplError::Hook(format!("subscription sync row is corrupt: {msg}")))?,
+      None => SubscriptionSyncState::default(),
+    };
+    if let Some(ctx) = self.sub_sync.as_mut() {
+      ctx.state = state.clone();
+      ctx.committed = state;
+    }
+    if let Some(copy) = &pending.copy
+      && let Some(cursor) = copy_cursor
+      && let Some(ctx) = self.copy_ctx.as_mut()
+      && ctx.schema == copy.schema
+      && ctx.table == copy.table
+    {
+      ctx.committed = ctx.committed.max(cursor);
+      ctx.pending = 0;
+    }
+    // The durable sync row in this transaction proved the commit landed, so
+    // the undetermined transaction identity is no longer needed.
+    self.active_txn = None;
+    self.pending_commit = None;
+    if pending.persisted
+      && let Err(err) = self.clear_pending_commit_row(&sync_key).await
+    {
+      warn!("failed to clear pending subscription commit row: {err}");
+    }
+    Ok(true)
+  }
+
+  /// Attempts to resolve a pending commit without trusting an in-memory lsn.
+  pub(super) async fn try_resolve_pending_commit(&mut self) -> ReplResult<bool> {
+    let Some(sync_key) = self.sync_key() else {
+      return Ok(true);
+    };
+    let raw = self
+      .leader_get_li(&[sync_key])
+      .await?
+      .into_iter()
+      .next()
+      .flatten();
+    self.resolve_pending_with_sync(raw.as_deref()).await
+  }
+}

@@ -4,40 +4,256 @@ use super::*;
 use std::time::Instant;
 
 use anydb_base::{next_key, strinc};
-use anydb_catalog::{SYS_META_OBJ, TableMeta, table_boundary};
-use anydb_kv::{GcLeaseStamp, ReadMode, ScanReq};
+use anydb_catalog::{ObjHeader, SYS_META_OBJ, TableMeta, parse_obj_key, table_boundary};
+use anydb_kv::{GcLeaseStamp, GetReq, ReadMode, ScanReq};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 
 /// Upper bound of ready CDC batches drained by one infrastructure tick.
 const CDC_TICK_BATCH_CAP: usize = 64;
 /// Table descriptor rows read per catalog page of one SSI GC tick.
-const SSI_GC_TABLE_PAGE: u32 = 256;
-/// Maximum SSI epoch pages reclaimed by one infra GC tick.
+pub const SSI_GC_TABLE_PAGE: u32 = 256;
+/// Maximum combined catalog and SSI epoch pages processed by one infra GC tick.
 ///
 /// The tick also stops at the shared GC budget deadline, so one lease period
-/// never spends an unbounded time or transaction span deleting epoch keys.
-const SSI_GC_TICK_PAGE_MAX: usize = 256;
+/// never spends an unbounded time or transaction span scanning or deleting keys.
+pub const SSI_GC_TICK_PAGE_MAX: usize = 256;
 
-/// Lists every physical table descriptor in the catalog within `budget`.
-async fn ssi_gc_table_li<B: KvClient>(
+/// In-progress table sweep retained across budgeted SSI GC ticks.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SsiGcTableCursor {
+  /// Catalog key (`SYS_META_OBJ`) of the table currently being swept.
+  pub table_key: Vec<u8>,
+  /// Physical table identifier decoded from the catalog descriptor.
+  pub phys_table_id: i64,
+  /// Schema version recorded when this table sweep began.
+  pub table_version: u64,
+  /// Catalog epoch recorded when this table sweep began.
+  pub catalog_epoch: u64,
+  /// Next SSI epoch key cursor inside `phys_table_id` (`Vec::new()` at table head).
+  pub epoch_cursor: Vec<u8>,
+}
+
+/// Cross-tick streaming cursor of the Infra-core SSI epoch GC loop.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct SsiGcCursor {
+  /// GC lease epoch owning this cursor; any change resets the entire cursor.
+  pub lease_epoch: u64,
+  /// Next `SYS_META_OBJ` key to scan (`Vec::new()` at catalog head).
+  pub catalog_cursor: Vec<u8>,
+  /// Active table sweep paused at a tick boundary, if any.
+  pub active: Option<SsiGcTableCursor>,
+}
+
+impl SsiGcCursor {
+  /// Clears all streaming progress and binds the cursor to `lease_epoch`.
+  pub fn reset(&mut self, lease_epoch: u64) {
+    self.lease_epoch = lease_epoch;
+    self.catalog_cursor.clear();
+    self.active = None;
+  }
+}
+
+/// Encodes a raw KV key as lowercase hex for diagnostic error messages.
+fn format_key_hex(key: &[u8]) -> String {
+  const HEX: &[u8; 16] = b"0123456789abcdef";
+  let mut out = String::with_capacity(key.len().saturating_mul(2));
+  for &byte in key {
+    out.push(HEX[usize::from(byte >> 4)] as char);
+    out.push(HEX[usize::from(byte & 0x0f)] as char);
+  }
+  out
+}
+
+/// Validates a `SYS_META_OBJ` entry key and decodes its descriptor and epoch.
+///
+/// Any malformed catalog key or truncated/corrupt `TableMeta` aborts the tick
+/// with the offending key identity instead of silently skipping the entry.
+fn decode_obj_entry(key: &[u8], raw: &[u8]) -> Result<(TableMeta, u64)> {
+  let Some((org_id, db_id, schema_id, table_id)) = parse_obj_key(key) else {
+    return Err(Error::runtime(format!(
+      "malformed SYS_META_OBJ key in SSI GC: key={}",
+      format_key_hex(key)
+    )));
+  };
+  let meta = TableMeta::decode(raw).map_err(|err| {
+    Error::runtime(format!(
+      "corrupt TableMeta in SSI GC for obj=({org_id},{db_id},{schema_id},{table_id}) key={}: {err}",
+      format_key_hex(key)
+    ))
+  })?;
+  let header = ObjHeader::decode(raw).map_err(|err| {
+    Error::runtime(format!(
+      "corrupt ObjHeader in SSI GC for obj=({org_id},{db_id},{schema_id},{table_id}) key={}: {err}",
+      format_key_hex(key)
+    ))
+  })?;
+  Ok((meta, header.catalog_epoch))
+}
+
+/// Reclaims budgeted SSI epoch pages for `active`, updating `cursor.active`.
+///
+/// Returns `(deleted, completed)` where `completed` is `true` only after the
+/// entire epoch range of `active.phys_table_id` reached end-of-range.
+async fn sweep_active_table<B: KvClient>(
+  txn: &SqlTxn<B>,
+  watermark: u64,
+  budget: TimeoutBudget,
+  page_left: &mut usize,
+  cursor: &mut SsiGcCursor,
+  active: &mut SsiGcTableCursor,
+) -> Result<(usize, bool)> {
+  let mut deleted = 0_usize;
+  while *page_left > 0 && budget.expired_kind(Instant::now()).is_none() {
+    let (page_deleted, next) = txn
+      .gc_ssi_epoch_page(
+        active.phys_table_id,
+        None,
+        Some(watermark),
+        &active.epoch_cursor,
+      )
+      .await?;
+    deleted = deleted.saturating_add(page_deleted);
+    *page_left = page_left.saturating_sub(1);
+    match next {
+      Some(next_cursor) => {
+        active.epoch_cursor = next_cursor;
+        cursor.active = Some(active.clone());
+      }
+      None => {
+        cursor.active = None;
+        return Ok((deleted, true));
+      }
+    }
+  }
+  Ok((deleted, false))
+}
+
+/// Validates and refreshes the paused `active` table descriptor before resuming.
+///
+/// Returns `Ok(None)` when the table no longer exists so the caller moves on
+/// to `cursor.catalog_cursor`. A corrupt descriptor returns `Err` without
+/// mutating `cursor`.
+async fn refresh_active_table<B: KvClient>(
   backend: &B,
   budget: TimeoutBudget,
-) -> Result<Vec<i64>> {
-  let begin = table_boundary(SYS_META_OBJ);
-  let end = strinc(&begin).unwrap_or_else(|| vec![b'u']);
+  cursor: &mut SsiGcCursor,
+  active: &SsiGcTableCursor,
+) -> Result<Option<SsiGcTableCursor>> {
   let ts = backend.tso().await?;
-  let mut cursor = begin;
-  let mut phys_li = Vec::new();
-  loop {
-    if budget.expired_kind(Instant::now()).is_some() {
+  let value_li = backend
+    .get(GetReq {
+      key_li: vec![active.table_key.clone()],
+      ts,
+      mode: ReadMode::Leader,
+      budget,
+      now: Instant::now(),
+      request_source: Some("internal_ssi_gc".into()),
+    })
+    .await?;
+  let Some(raw) = value_li.into_iter().next().flatten() else {
+    cursor.active = None;
+    return Ok(None);
+  };
+  let (meta, catalog_epoch) = decode_obj_entry(&active.table_key, &raw)?;
+  if meta.phys_table_id == active.phys_table_id
+    && meta.table_version == active.table_version
+    && catalog_epoch == active.catalog_epoch
+  {
+    return Ok(Some(active.clone()));
+  }
+  let refreshed = SsiGcTableCursor {
+    table_key: active.table_key.clone(),
+    phys_table_id: meta.phys_table_id,
+    table_version: meta.table_version,
+    catalog_epoch,
+    epoch_cursor: Vec::new(),
+  };
+  cursor.active = Some(refreshed.clone());
+  Ok(Some(refreshed))
+}
+
+/// Reclaims historical SSI epoch keys across catalog tables within budget.
+///
+/// The caller must already hold the keyspace GC lease. The watermark is the
+/// fixed safety bound proven by one round: the round ceiling is captured before
+/// reading node leases, every live node incarnation generation is collected,
+/// and the bound is published and re-verified before any page deletes.
+pub async fn gc_ssi_epoch_tick<B: KvClient>(
+  engine: &EngineCtx<B>,
+  stamp: GcLeaseStamp,
+  budget: TimeoutBudget,
+  cursor: &mut SsiGcCursor,
+) -> Result<usize> {
+  gc_ssi_epoch_tick_with_page_max(engine, stamp, budget, SSI_GC_TICK_PAGE_MAX, cursor).await
+}
+
+/// Reclaims historical SSI epoch keys using an explicit shared page budget.
+///
+/// Catalog page scans and SSI epoch page sweeps share `page_max`. When the
+/// budget or deadline is reached, `cursor` is preserved at the exact next
+/// catalog key or table epoch page so the following round continues without
+/// rescanning the catalog head.
+pub async fn gc_ssi_epoch_tick_with_page_max<B: KvClient>(
+  engine: &EngineCtx<B>,
+  stamp: GcLeaseStamp,
+  budget: TimeoutBudget,
+  page_max: usize,
+  cursor: &mut SsiGcCursor,
+) -> Result<usize> {
+  // Never reuse a streaming cursor across a GC lease epoch transition: a new
+  // coordinator must rescan from the catalog head instead of acting on stale
+  // table identities left by the previous holder.
+  if cursor.lease_epoch != stamp.lease_epoch {
+    cursor.reset(stamp.lease_epoch);
+  }
+  let backend = engine.kv_backend();
+  let Some(watermark) = GcQueue::new()
+    .ssi_gc_bound(&engine.catalog.kv, &backend, stamp, budget)
+    .await?
+  else {
+    return Ok(0);
+  };
+  let mut page_left = page_max;
+  if page_left == 0 || budget.expired_kind(Instant::now()).is_some() {
+    return Ok(0);
+  }
+  let cfg = SqlTxnCfg::new()
+    .with_budget(budget)
+    .with_request_source("internal_ssi_gc");
+  let txn = SqlTxn::begin(backend.clone(), cfg).await?;
+  let mut deleted = 0_usize;
+
+  if let Some(prev_active) = cursor.active.clone()
+    && let Some(mut active) = refresh_active_table(&backend, budget, cursor, &prev_active).await?
+  {
+    let (swept, completed) =
+      sweep_active_table(&txn, watermark, budget, &mut page_left, cursor, &mut active).await?;
+    deleted = deleted.saturating_add(swept);
+    if !completed {
+      return Ok(deleted);
+    }
+  }
+
+  let catalog_begin = table_boundary(SYS_META_OBJ);
+  let catalog_end = strinc(&catalog_begin).unwrap_or_else(|| vec![b'u']);
+  while page_left > 0 && budget.expired_kind(Instant::now()).is_none() {
+    let scan_begin = if cursor.catalog_cursor.is_empty() {
+      catalog_begin.clone()
+    } else {
+      cursor.catalog_cursor.clone()
+    };
+    if !catalog_end.is_empty() && scan_begin.as_slice() >= catalog_end.as_slice() {
+      cursor.catalog_cursor.clear();
+      cursor.active = None;
       break;
     }
+    let meta_ts = backend.tso().await?;
     let pair_li = backend
       .scan(ScanReq {
-        begin: cursor.clone(),
-        end: end.clone(),
+        begin: scan_begin.clone(),
+        end: catalog_end.clone(),
         limit: SSI_GC_TABLE_PAGE,
-        ts,
+        ts: meta_ts,
         mode: ReadMode::Leader,
         busy_threshold_ms: 0,
         not_fill_cache: true,
@@ -46,76 +262,49 @@ async fn ssi_gc_table_li<B: KvClient>(
         now: Instant::now(),
       })
       .await?;
-    let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
+    page_left = page_left.saturating_sub(1);
+    if pair_li.is_empty() {
+      cursor.catalog_cursor.clear();
+      cursor.active = None;
       break;
-    };
+    }
     let full_page = pair_li.len() == SSI_GC_TABLE_PAGE as usize;
-    for (_, raw) in pair_li {
-      match TableMeta::decode(&raw) {
-        Ok(meta) => phys_li.push(meta.phys_table_id),
-        Err(err) => log::debug!("anydb: skipping non-table meta row in SSI GC: {err}"),
+    for (key, raw) in pair_li {
+      if budget.expired_kind(Instant::now()).is_some() {
+        return Ok(deleted);
       }
-    }
-    if !full_page {
-      break;
-    }
-    let next = next_key(&last);
-    if next <= cursor || (!end.is_empty() && next.as_slice() >= end.as_slice()) {
-      break;
-    }
-    cursor = next;
-  }
-  phys_li.sort_unstable();
-  phys_li.dedup();
-  Ok(phys_li)
-}
-
-/// Reclaims historical SSI epoch keys of every catalog table within budget.
-///
-/// The caller must already hold the keyspace GC lease. The watermark is the
-/// fixed safety bound proven by one round: the round ceiling is captured before
-/// reading node leases, every live node incarnation generation is collected,
-/// and the bound is published and re-verified before any page deletes.
-pub(super) async fn gc_ssi_epoch_tick<B: KvClient>(
-  engine: &EngineCtx<B>,
-  stamp: GcLeaseStamp,
-  budget: TimeoutBudget,
-) -> Result<usize> {
-  let backend = engine.kv_backend();
-  let table_li = ssi_gc_table_li(&backend, budget).await?;
-  if table_li.is_empty() {
-    return Ok(0);
-  }
-  let Some(watermark) = GcQueue::new()
-    .ssi_gc_bound(&engine.catalog.kv, &backend, stamp, budget)
-    .await?
-  else {
-    return Ok(0);
-  };
-  let cfg = SqlTxnCfg::new()
-    .with_budget(budget)
-    .with_request_source("internal_ssi_gc");
-  let txn = SqlTxn::begin(backend, cfg).await?;
-  let mut page_left = SSI_GC_TICK_PAGE_MAX;
-  let mut deleted = 0_usize;
-  for phys_table_id in table_li {
-    if page_left == 0 || budget.expired_kind(Instant::now()).is_some() {
-      break;
-    }
-    let mut cursor = Vec::new();
-    loop {
-      let (page_deleted, next) = txn
-        .gc_ssi_epoch_page(phys_table_id, None, Some(watermark), &cursor)
-        .await?;
-      deleted = deleted.saturating_add(page_deleted);
-      page_left = page_left.saturating_sub(1);
+      // Validate key format and descriptor before advancing the cursor so a
+      // corrupt row aborts at its exact position and retries after repair.
+      let (meta, catalog_epoch) = decode_obj_entry(&key, &raw)?;
+      cursor.catalog_cursor = next_key(&key);
+      let mut active = SsiGcTableCursor {
+        table_key: key,
+        phys_table_id: meta.phys_table_id,
+        table_version: meta.table_version,
+        catalog_epoch,
+        epoch_cursor: Vec::new(),
+      };
+      cursor.active = Some(active.clone());
+      if page_left == 0 {
+        return Ok(deleted);
+      }
+      let (swept, completed) =
+        sweep_active_table(&txn, watermark, budget, &mut page_left, cursor, &mut active).await?;
+      deleted = deleted.saturating_add(swept);
+      if !completed {
+        return Ok(deleted);
+      }
       if page_left == 0 || budget.expired_kind(Instant::now()).is_some() {
         return Ok(deleted);
       }
-      let Some(next) = next else {
-        break;
-      };
-      cursor = next;
+    }
+    if !full_page
+      || cursor.catalog_cursor <= scan_begin
+      || (!catalog_end.is_empty() && cursor.catalog_cursor.as_slice() >= catalog_end.as_slice())
+    {
+      cursor.catalog_cursor.clear();
+      cursor.active = None;
+      break;
     }
   }
   Ok(deleted)
@@ -326,7 +515,11 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
           owner_id: lease.owner_id.get(),
           lease_epoch: lease.lease_epoch,
         };
-        if let Err(err) = pinned(|| gc_ssi_epoch_tick(&self.engine, stamp, gc_budget)).await {
+        if let Err(err) = pinned(|| {
+          gc_ssi_epoch_tick(&self.engine, stamp, gc_budget, &mut self.gc_ssi_cursor)
+        })
+        .await
+        {
           log::warn!("anydb: infra SSI epoch GC failed: {err}");
         }
       }

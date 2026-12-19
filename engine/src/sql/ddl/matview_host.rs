@@ -18,7 +18,7 @@ use anydb_index::{Handle, IndexEntry, IndexSpec, index_prefix};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_runtime::Error as EmbedError;
-use anydb_store::{TableStore, encode_row};
+use anydb_store::{TableStore, decode_canonical_row, encode_canonical_row};
 use hipstr::LocalHipStr;
 
 use super::context::KeyPair;
@@ -442,9 +442,9 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
         "matview base row missing during snapshot scan",
       ))?;
       let val_li = store.decode(&raw, &full_proj)?;
-      // Canonical encoding omits `xmin`, so identical payloads across the live
-      // table and fresh staging table compare byte-equal.
-      let value = encode_row(&val_li)?;
+      // Canonical tail-less encoding omits the trailer and `xmin`, so identical
+      // payloads across the live table and fresh staging table compare byte-equal.
+      let value = encode_canonical_row(&val_li)?;
       row_li.push(SnapshotRow { key, value });
     }
     Ok(SnapshotPage { row_li, exhausted })
@@ -522,7 +522,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
           key: full_key,
           value: idx_val,
         })?;
-        let val_li = store.decode(&row.value, &full_proj)?;
+        let val_li = decode_canonical_row(&row.value, &full_proj, store.meta())?;
         if store.update(&mut txn, &decoded.handle, &val_li).await? {
           updated = updated.saturating_add(1);
         }
@@ -534,7 +534,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
           .await
           .map_err(|err| embed_to_ddl(err, req.view_id, req.expected_refresh_epoch))?;
         let handle = Handle::Int(row_id);
-        let val_li = store.decode(&row.value, &full_proj)?;
+        let val_li = decode_canonical_row(&row.value, &full_proj, store.meta())?;
         store.insert(&mut txn, &handle, &val_li)?;
         inserted = inserted.saturating_add(1);
       }

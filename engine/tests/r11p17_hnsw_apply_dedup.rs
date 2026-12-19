@@ -9,8 +9,8 @@
 //! multi-row statements, PL/pgSQL batches, multiple indexes, common handles
 //! sharing a long prefix, delete then reinsert, and a failed post-commit flush
 //! replayed from intent rows, each compared against the base table. Savepoint
-//! truncation is covered by the `HnswBuffer` unit test in `apply.rs` because
-//! the SQL layer rejects HNSW DML inside an explicit transaction block.
+//! truncation is covered through a PL/pgSQL exception block because the SQL
+//! layer rejects HNSW DML inside an explicit transaction block.
 
 #![cfg(feature = "pgvector")]
 
@@ -475,6 +475,7 @@ fn multi_index_savepoint_rollback_and_delete_reinsert_match_base_table() -> Test
                UPDATE r11p17_multi SET a = '[9,9,9]', b = '[9,9,9]' WHERE id = 1; \
                DELETE FROM r11p17_multi WHERE id = 2; \
                UPDATE r11p17_multi SET a = '[3,0,0]', b = '[0,0,3]' WHERE id = 3; \
+               INSERT INTO r11p17_multi VALUES (4, '[8,8,8]', '[8,8,8]'); \
                RAISE EXCEPTION 'r11p17 undo'; \
              EXCEPTION WHEN OTHERS THEN \
                NULL; \
@@ -499,6 +500,7 @@ fn multi_index_savepoint_rollback_and_delete_reinsert_match_base_table() -> Test
           "index b matches the base column after savepoint rollback and reinsert"
         );
         let base_a = int_base_map(&mut fx, "r11p17_multi", "a").await?;
+        assert_eq!(base_a.len(), 3, "rolled-back insert must not survive");
         assert_eq!(base_a.get(&1), Some(&vec![5.0, 0.0, 0.0]));
         assert_eq!(base_a.get(&2), Some(&vec![0.0, 5.0, 0.0]));
         assert_eq!(base_a.get(&3), Some(&vec![0.0, 0.0, 1.0]));
@@ -545,7 +547,7 @@ fn full_common_handles_sharing_long_prefix_stay_distinct() -> TestResult {
         .await?;
         let spec =
           index_spec(&mut fx.session, "r11p17_common", "r11p17_common_hnsw", "i").await?;
-        let prefix = "k".repeat(256);
+        let prefix = "k".repeat(512);
         let key_a = format!("{prefix}a");
         let key_b = format!("{prefix}b");
         run_sql(
@@ -560,7 +562,7 @@ fn full_common_handles_sharing_long_prefix_stay_distinct() -> TestResult {
           sorted_base_vectors(&mut fx, "r11p17_common", "emb").await?
         );
 
-        // Repeated common handles with a 256-byte shared prefix staged in one
+        // Repeated common handles with a 512-byte shared prefix staged in one
         // routine call: full handle comparison keeps both keys distinct and
         // keeps the last action.
         run_sql(
@@ -578,10 +580,11 @@ fn full_common_handles_sharing_long_prefix_stay_distinct() -> TestResult {
         run_sql(&mut fx, "SELECT r11p17_common_tx()").await?;
 
         let base = sorted_base_vectors(&mut fx, "r11p17_common", "emb").await?;
-        assert_eq!(base.len(), 2, "both long-prefix handles remain in the table");
+        let expected = vec![vec![4.0, 0.0, 0.0], vec![5.0, 0.0, 0.0]];
+        assert_eq!(base, expected, "both long-prefix handles keep their last vector");
         assert_eq!(
           sorted_live_vectors(&fx.cluster, &fx.codec, &spec)?,
-          base,
+          expected,
           "full common handle comparison keeps both nodes live with their final vector"
         );
         Ok::<(), TestError>(())
@@ -680,6 +683,63 @@ fn failed_flush_keeps_intents_and_replay_matches_base_table() -> TestResult {
           live_int_graph(&fx.cluster, &fx.codec, &spec)?,
           expected,
           "the replayed graph matches the committed base table"
+        );
+        Ok::<(), TestError>(())
+      })
+      .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
+fn composite_pk_handles_keep_distinct_last_action() -> TestResult {
+  on_worker(|| {
+    let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+    rt
+      .block_on(async {
+        let mut fx = fixture("r13p9comp").await?;
+        run_sql(&mut fx, "CREATE EXTENSION IF NOT EXISTS vector").await?;
+        run_sql(
+          &mut fx,
+          "CREATE TABLE r13p9_comp (k1 text NOT NULL, k2 int NOT NULL, emb vector(3), PRIMARY KEY (k1, k2))",
+        )
+        .await?;
+        run_sql(
+          &mut fx,
+          "CREATE INDEX r13p9_comp_hnsw ON r13p9_comp USING hnsw (emb vector_l2_ops)",
+        )
+        .await?;
+        let spec =
+          index_spec(&mut fx.session, "r13p9_comp", "r13p9_comp_hnsw", "i").await?;
+        run_sql(
+          &mut fx,
+          "INSERT INTO r13p9_comp VALUES \
+           ('a', 1, '[1,0,0]'), ('a', 2, '[2,0,0]'), ('b', 1, '[3,0,0]')",
+        )
+        .await?;
+        run_sql(
+          &mut fx,
+          "CREATE FUNCTION r13p9_comp_tx() RETURNS void LANGUAGE plpgsql AS $$ \
+           BEGIN \
+             UPDATE r13p9_comp SET emb = '[4,0,0]' WHERE k1 = 'a' AND k2 = 1; \
+             UPDATE r13p9_comp SET emb = '[5,0,0]' WHERE k1 = 'a' AND k2 = 2; \
+             UPDATE r13p9_comp SET emb = '[6,0,0]' WHERE k1 = 'b' AND k2 = 1; \
+             UPDATE r13p9_comp SET emb = '[7,0,0]' WHERE k1 = 'a' AND k2 = 1; \
+             UPDATE r13p9_comp SET emb = '[8,0,0]' WHERE k1 = 'b' AND k2 = 1; \
+           END $$",
+        )
+        .await?;
+        run_sql(&mut fx, "SELECT r13p9_comp_tx()").await?;
+
+        let expected = vec![
+          vec![5.0, 0.0, 0.0],
+          vec![7.0, 0.0, 0.0],
+          vec![8.0, 0.0, 0.0],
+        ];
+        assert_eq!(
+          sorted_live_vectors(&fx.cluster, &fx.codec, &spec)?,
+          expected,
+          "composite key handles stay distinct and keep only their last action"
         );
         Ok::<(), TestError>(())
       })

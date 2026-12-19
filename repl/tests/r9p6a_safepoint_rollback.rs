@@ -17,7 +17,7 @@ use anydb_pg_repl::{
   ReplWrite, Result, SlotState, StreamSetup, StreamingMode, safe_point, service_id, slot_id,
   slot_key, snapshot_key,
 };
-use anydb_store::encode_row;
+use anydb_store::encode_row_xmin;
 use anydb_tuple::{TABLE_PREFIX, encode_i64};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -352,7 +352,7 @@ fn apply_row_failure_discards_the_half_open_transaction() {
     .insert(slot_key(1, 1, "slot_e"), slot.encode());
   let mut sink = PgReplSink::new(backend, config(), slot, setup());
   let key = row_key();
-  let value = encode_row(&[(ColId::new(1), OwnedDatum::Int8(7))]).expect("encode row");
+  let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0).expect("encode row");
   let insert = LogicalMutation {
     key: &key,
     change: MutationChange::Put(&value),

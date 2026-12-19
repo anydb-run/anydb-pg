@@ -265,32 +265,13 @@ impl InboundState {
         sink.commit(end_lsn).await?;
         self.applied_lsn = self.applied_lsn.max(end_lsn).max(commit_lsn);
       }
-      // `BeginPrepare` opens the prepared transaction; `Prepare` closes it.
-      PgOutputMsg::BeginPrepare { .. } => {
-        sink.begin(txn_source).await?;
-      }
-      PgOutputMsg::Prepare { xid, gid, .. } => {
-        sink.prepare(xid, gid).await?;
-      }
-      PgOutputMsg::StreamPrepare { xid, gid, .. } => {
-        self.active_stream_xid = None;
-        self.in_segment = false;
-        sink.prepare(xid, gid).await?;
-      }
-      PgOutputMsg::CommitPrepared {
-        xid, gid, end_lsn, ..
-      } => {
-        sink.commit_prepared(xid, gid, end_lsn).await?;
-        self.applied_lsn = self.applied_lsn.max(end_lsn);
-      }
-      PgOutputMsg::RollbackPrepared {
-        xid,
-        gid,
-        rollback_end_lsn,
-        ..
-      } => {
-        sink.rollback_prepared(xid, gid, rollback_end_lsn).await?;
-        self.applied_lsn = self.applied_lsn.max(rollback_end_lsn);
+      // Two-phase prepared messages are not negotiated on this stream.
+      PgOutputMsg::BeginPrepare { .. } => return Err(unnegotiated_prepared("BeginPrepare")),
+      PgOutputMsg::Prepare { .. } => return Err(unnegotiated_prepared("Prepare")),
+      PgOutputMsg::StreamPrepare { .. } => return Err(unnegotiated_prepared("StreamPrepare")),
+      PgOutputMsg::CommitPrepared { .. } => return Err(unnegotiated_prepared("CommitPrepared")),
+      PgOutputMsg::RollbackPrepared { .. } => {
+        return Err(unnegotiated_prepared("RollbackPrepared"));
       }
     }
     Ok(())
@@ -366,4 +347,11 @@ fn old_tuple<'a, 'b>(old: &'a anydb_pg_proto::OldTuple<'b>) -> &'a TupleData<'b>
   match old {
     OldTuple::Key(tuple) | OldTuple::Full(tuple) => tuple,
   }
+}
+
+/// Rejects a two-phase message received without negotiating two-phase output.
+fn unnegotiated_prepared(kind: &str) -> Error {
+  Error::Protocol(format!(
+    "unnegotiated two-phase message {kind} is not supported"
+  ))
 }

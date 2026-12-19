@@ -8,7 +8,6 @@ use anydb_pg_err::{
   SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
 };
 use anydb_plan::numeric_bounds;
-use anydb_tuple::RowV2;
 
 use super::prelude::*;
 use crate::sql::dml_host::{
@@ -513,8 +512,6 @@ async fn validate_rewrite_rows<B: KvClient>(
   check: &RewriteCheck<'_>,
 ) -> PgResult<()> {
   let col_id = check.target.col_id;
-  let cell_id = i64::from(col_id.get());
-  let projection = [col_id];
   let row_prefix = store.row_prefix();
   let mut cursor: Option<Vec<u8>> = None;
   loop {
@@ -525,8 +522,8 @@ async fn validate_rewrite_rows<B: KvClient>(
     let short = page.len() < VALIDATE_SCAN_PAGE as usize;
     let last_key = page.last().map(|(key, _)| key.clone());
     for (_, raw) in &page {
-      let row = RowV2::parse(raw).map_err(store_diag)?;
-      let stored_non_null = row.get(cell_id).map_err(store_diag)?.is_some();
+      let prepared = store.prepare_row(raw).map_err(store_diag)?;
+      let stored_non_null = prepared.has_non_null(col_id).map_err(store_diag)?;
       if check.rewrite_required && (stored_non_null || check.dependent_storage) {
         return Err(pg_error(
           SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -537,12 +534,7 @@ async fn validate_rewrite_rows<B: KvClient>(
           ),
         ));
       }
-      let value = store
-        .decode(raw, &projection)
-        .map_err(store_diag)?
-        .into_iter()
-        .next()
-        .map_or(OwnedDatum::Null, |(_, value)| value);
+      let value = prepared.decode_col(col_id).map_err(store_diag)?;
       if value.is_null() {
         if check.check_not_null {
           return Err(Box::new(

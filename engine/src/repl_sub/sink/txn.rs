@@ -1,0 +1,459 @@
+//! Inbound transaction lifecycle, staged HNSW/GIN writes, triggers and savepoints.
+
+use anydb_base::{TimeoutBudget, UserId, now_ms};
+use anydb_kv::{KvClient, KvError};
+use anydb_store::Error as StoreError;
+use hio::sync::Mutex;
+use log::warn;
+
+use super::{
+  CopyCommitTarget, EmbedInboundSink, EngineCtx, GinDocAllocator, GinOp, GinWriteCtx, Handle,
+  PendingCommit, Rc, ReplError, ReplResult, SessionIdentity, SqlTxn, SqlTxnCfg,
+  TiKvGinStore, Tier2State, copy_cursor_key, tso_physical_ms,
+};
+use crate::{
+  engine::SubscriptionSyncState,
+  sql::dml_host::{HnswRowStage, HnswUsageCtx, ReplTriggerRunner, flush_hnsw},
+};
+
+/// Savepoint name covering one replicated row's staged index mutations.
+const ROW_SAVEPOINT: &str = "repl_row";
+
+/// Persistent trigger capability attached to one inbound sink.
+pub(super) struct TriggerCfg<B: KvClient> {
+  pub(super) engine: Rc<EngineCtx<B>>,
+  pub(super) auth: SessionIdentity,
+  pub(super) session_id: u64,
+}
+
+impl<B: KvClient> EmbedInboundSink<B> {
+  /// HNSW registry consulted for staged row mutations.
+  fn hnsw_tier2(&self) -> &Tier2State<B> {
+    match &self.trigger_cfg {
+      Some(cfg) => &cfg.engine.tier2,
+      None => &self.tier2,
+    }
+  }
+
+  /// Session holder charged for inbound HNSW sidecar rows.
+  pub(super) fn hnsw_owner(&self) -> Option<u64> {
+    self
+      .trigger_cfg
+      .as_ref()
+      .and_then(|cfg| cfg.auth.user_id.map(UserId::get))
+  }
+
+  /// Stages one row's HNSW mutations in the active inbound transaction buffer.
+  pub(super) fn stage_hnsw(&self, stage: HnswRowStage<'_>) {
+    let buffer = Rc::clone(&self.hnsw_pending);
+    buffer.borrow_mut().stage_row(self.hnsw_tier2(), stage);
+  }
+
+  pub(super) async fn begin_txn(&self, txn_source: u64) -> ReplResult<SqlTxn<B>> {
+    // The inbound transaction stays open for the whole source transaction, so
+    // a statement-scale deadline would abort a healthy apply that simply
+    // carried more work than the default allows. The subscriber apply loop owns
+    // progress and cancellation; the storage transaction itself gets no
+    // synthetic deadline.
+    let cfg = SqlTxnCfg::new()
+      .with_txn_source(txn_source)
+      .with_budget(TimeoutBudget::empty());
+    SqlTxn::begin(self.backend.clone(), cfg)
+      .await
+      .map_err(|err| ReplError::Backend(err.to_string()))
+  }
+
+  async fn start_trigger_runner(&mut self, txn: Rc<Mutex<SqlTxn<B>>>) -> ReplResult<()> {
+    let Some(cfg) = self.trigger_cfg.as_ref() else {
+      self.trigger = None;
+      return Ok(());
+    };
+    let engine = Rc::clone(&cfg.engine);
+    let auth = cfg.auth.clone();
+    let session_id = cfg.session_id;
+    let runner = ReplTriggerRunner::new(engine, auth, txn, self.repl_role, session_id)
+      .await
+      .map_err(ReplError::Hook)?;
+    self.trigger = Some(runner);
+    Ok(())
+  }
+
+  pub(super) async fn ensure_txn_rc(&mut self) -> ReplResult<Rc<Mutex<SqlTxn<B>>>> {
+    if self.active_txn.is_none() {
+      let txn = Rc::new(Mutex::new(self.begin_txn(self.txn_source).await?));
+      self.active_txn = Some(Rc::clone(&txn));
+      if let Err(err) = self.start_trigger_runner(Rc::clone(&txn)).await {
+        self.active_txn = None;
+        let _ = txn.lock().await.rollback().await;
+        return Err(err);
+      }
+    }
+    self
+      .active_txn
+      .as_ref()
+      .map(Rc::clone)
+      .ok_or_else(|| ReplError::Hook(String::from("missing inbound transaction")))
+  }
+
+  /// Applies one staged GIN mutation to the active inbound transaction.
+  pub(super) async fn apply_gin_op(&mut self, op: Option<GinOp>) -> ReplResult<()> {
+    let Some(op) = op else {
+      return Ok(());
+    };
+    self.apply_gin_op_li(vec![op]).await
+  }
+
+  /// Applies a batch of staged GIN mutations to the active inbound transaction.
+  pub(super) async fn apply_gin_op_li(&mut self, op_li: Vec<GinOp>) -> ReplResult<()> {
+    if op_li.is_empty() {
+      return Ok(());
+    }
+    let txn_rc = self.ensure_txn_rc().await?;
+    let ts = self
+      .backend
+      .tso()
+      .await
+      .map_err(|err| ReplError::Backend(err.to_string()))?;
+    let mut table_id_li = Vec::new();
+    for op in &op_li {
+      let table_id = match op {
+        GinOp::Upsert { table_id, .. } | GinOp::Delete { table_id, .. } => *table_id,
+      };
+      if !table_id_li.contains(&table_id) {
+        table_id_li.push(table_id);
+      }
+    }
+    let mut txn = txn_rc.lock().await;
+    if let Some(cfg) = &self.trigger_cfg {
+      for table_id in table_id_li {
+        cfg.engine.track_gin_sidecars(&mut txn, table_id);
+      }
+    }
+    let Self {
+      tier2,
+      auto_id,
+      org_id,
+      db_id,
+      ..
+    } = self;
+    let budget = txn.budget();
+    let mut store = TiKvGinStore::new(&mut *txn);
+    let alloc = GinDocAllocator::new(auto_id.as_ref());
+    let ctx = GinWriteCtx {
+      org_id: *org_id,
+      db_id: *db_id,
+      tso_ms: tso_physical_ms(ts),
+      budget,
+    };
+    tier2
+      .gin_apply_op_li(&mut store, &alloc, ctx, op_li)
+      .await
+      .map_err(ReplError::Hook)
+  }
+
+  /// Allocates one synthetic physical row handle for a primary-key-less insert.
+  pub(super) async fn alloc_row_id(&self) -> ReplResult<Handle> {
+    let budget = TimeoutBudget::empty();
+    let id = if let Some(alloc) = &self.row_id_alloc {
+      alloc
+        .next_row_id(self.org_id, self.db_id, now_ms(), budget)
+        .await
+        .map_err(|err| ReplError::Hook(err.to_string()))?
+    } else if let Some(cfg) = &self.trigger_cfg {
+      cfg
+        .engine
+        .alloc_row_id(self.org_id, self.db_id, budget)
+        .await
+        .map_err(|err| ReplError::Hook(err.to_string()))?
+    } else {
+      return Err(ReplError::Hook(String::from(
+        "inbound sink has no synthetic row id allocator",
+      )));
+    };
+    Ok(Handle::Int(id))
+  }
+
+  pub(super) async fn push_row_savepoint(
+    &mut self,
+    runner: &mut Option<ReplTriggerRunner<B>>,
+  ) -> ReplResult<bool> {
+    self.hnsw_pending.borrow_mut().savepoint(ROW_SAVEPOINT);
+    let Some(runner) = runner.as_mut() else {
+      return Ok(false);
+    };
+    if let Err(err) = runner.push_row_savepoint().await {
+      let mut pending = self.hnsw_pending.borrow_mut();
+      pending.rollback_to(ROW_SAVEPOINT);
+      pending.release(ROW_SAVEPOINT);
+      return Err(ReplError::Hook(err));
+    }
+    Ok(true)
+  }
+
+  pub(super) async fn finish_row_savepoint(
+    &mut self,
+    runner: &mut Option<ReplTriggerRunner<B>>,
+    saved: bool,
+    outcome: ReplResult<()>,
+  ) -> ReplResult<()> {
+    {
+      let mut pending = self.hnsw_pending.borrow_mut();
+      match &outcome {
+        Ok(()) => pending.release(ROW_SAVEPOINT),
+        Err(_) => {
+          pending.rollback_to(ROW_SAVEPOINT);
+          pending.release(ROW_SAVEPOINT);
+        }
+      }
+    }
+    if let Some(runner) = runner.as_mut()
+      && saved
+    {
+      match &outcome {
+        Ok(()) => {
+          runner
+            .release_row_savepoint()
+            .await
+            .map_err(ReplError::Hook)?;
+        }
+        Err(_) => {
+          let _ = runner.rollback_row_savepoint().await;
+        }
+      }
+    }
+    outcome
+  }
+
+  pub(super) async fn begin_inbound(&mut self, txn_source: u64) -> ReplResult<()> {
+    self.ensure_pending_loaded().await?;
+    if self.pending_commit.is_some() {
+      if self.try_resolve_pending_commit().await? {
+        // The durable sync row proved the previous commit landed.
+      } else {
+        return Err(ReplError::Protocol(
+          "previous inbound commit is undetermined".into(),
+        ));
+      }
+    }
+    if self.active_txn.is_some() {
+      return Err(ReplError::Protocol(
+        "inbound transaction started before the previous one committed".into(),
+      ));
+    }
+    self.txn_source = txn_source;
+    self.trigger = None;
+    self.hnsw_pending.borrow_mut().clear();
+    self.clear_copy_pending();
+    let txn = Rc::new(Mutex::new(self.begin_txn(txn_source).await?));
+    self.active_txn = Some(Rc::clone(&txn));
+    if let Err(err) = self.start_trigger_runner(Rc::clone(&txn)).await {
+      self.active_txn = None;
+      let _ = txn.lock().await.rollback().await;
+      self.restore_sync_state();
+      return Err(err);
+    }
+    Ok(())
+  }
+
+  pub(super) async fn commit_inbound(&mut self, end_lsn: u64) -> ReplResult<()> {
+    if let Some(mut runner) = self.trigger.take() {
+      runner.fire_deferred().await.map_err(ReplError::Hook)?;
+      let gin_li = runner.take_gin_pending();
+      if !gin_li.is_empty() {
+        self.apply_gin_op_li(gin_li).await?;
+      }
+    }
+    let txn_rc = match self.active_txn.take() {
+      Some(txn_rc) => txn_rc,
+      None => {
+        self.hnsw_pending.borrow_mut().clear();
+        return Err(ReplError::Protocol(
+          "commit without an open inbound transaction".into(),
+        ));
+      }
+    };
+    {
+      let mut txn = txn_rc.lock().await;
+      let start_ts = txn.start_ts();
+      let sync_before = self
+        .sub_sync
+        .as_ref()
+        .map(|ctx| (ctx.committed.applied_lsn, ctx.committed.encode()));
+      let put_res = if let Some(ctx) = self.sub_sync.as_mut() {
+        ctx.state.applied_lsn = ctx.state.applied_lsn.max(end_lsn);
+        let key = ctx.key.clone();
+        let encoded = ctx.state.encode();
+        txn.put(&key, &encoded)
+      } else {
+        Ok(())
+      };
+      let mut copy_commit = None;
+      let mut copy_target = None;
+      let copy_put_res = if let Some(ctx) = self.copy_ctx.as_ref()
+        && ctx.pending > 0
+      {
+        let next = ctx.committed.saturating_add(ctx.pending);
+        copy_commit = Some(next);
+        copy_target = Some(CopyCommitTarget {
+          schema: ctx.schema.clone(),
+          table: ctx.table.clone(),
+          next,
+        });
+        match self.sub_sync.as_ref() {
+          Some(sub) => {
+            let key = copy_cursor_key(&sub.key, &ctx.schema, &ctx.table);
+            txn.put(&key, &next.to_be_bytes())
+          }
+          None => Ok(()),
+        }
+      } else {
+        Ok(())
+      };
+      if let Err(err) = put_res.and(copy_put_res) {
+        let _ = txn.rollback().await;
+        drop(txn);
+        self.hnsw_pending.borrow_mut().clear();
+        self.restore_sync_state();
+        self.clear_copy_pending();
+        return Err(ReplError::Backend(err.to_string()));
+      }
+      let hnsw_stage = {
+        let pending = self.hnsw_pending.borrow();
+        if pending.is_empty() {
+          Ok(())
+        } else {
+          pending.stage_intent_li(&mut txn, self.org_id, self.db_id, start_ts)
+        }
+      };
+      if let Err(err) = hnsw_stage {
+        let _ = txn.rollback().await;
+        drop(txn);
+        self.hnsw_pending.borrow_mut().clear();
+        self.restore_sync_state();
+        self.clear_copy_pending();
+        return Err(ReplError::Backend(err.to_string()));
+      }
+      let commit_res = txn.commit().await;
+      let outcome = match commit_res {
+        Ok(outcome) => {
+          drop(txn);
+          if let Some(ctx) = self.sub_sync.as_mut() {
+            ctx.committed = ctx.state.clone();
+          }
+          if let Some(next) = copy_commit
+            && let Some(ctx) = self.copy_ctx.as_mut()
+          {
+            ctx.committed = next;
+            ctx.pending = 0;
+          }
+          outcome
+        }
+        Err(err) => {
+          let undetermined = matches!(
+            txn.commit().await,
+            Err(StoreError::Kv(KvError::RegionError(_)))
+          );
+          if undetermined {
+            let (before_lsn, before_raw) = match sync_before {
+              Some((lsn, raw)) => (lsn, Some(raw)),
+              None => (end_lsn, None),
+            };
+            let (expected_lsn, expected_raw) = match self.sub_sync.as_ref() {
+              Some(ctx) => (ctx.state.applied_lsn, ctx.state.encode()),
+              None => (end_lsn, SubscriptionSyncState::default().encode()),
+            };
+            drop(txn);
+            self.hnsw_pending.borrow_mut().clear();
+            self.restore_sync_state();
+            self.clear_copy_pending();
+            self.pending_commit = Some(PendingCommit {
+              start_ts,
+              before_lsn,
+              expected_lsn,
+              before_raw,
+              expected_raw,
+              copy: copy_target,
+              persisted: false,
+            });
+            // Keep the transaction handle so the undetermined identity stays
+            // pinned until the durable sync row proves its decision.
+            self.active_txn = Some(Rc::clone(&txn_rc));
+            drop(txn_rc);
+            match self.try_resolve_pending_commit().await {
+              Ok(true) => return Ok(()),
+              Ok(false) => {
+                if let Err(persist_err) = self.persist_pending_commit().await {
+                  warn!("subscription pending commit persist failed: {persist_err}");
+                }
+                return Err(ReplError::Backend(err.to_string()));
+              }
+              Err(resolve_err) => {
+                if let Err(persist_err) = self.persist_pending_commit().await {
+                  warn!("subscription pending commit persist failed: {persist_err}");
+                }
+                return Err(ReplError::Backend(resolve_err.to_string()));
+              }
+            }
+          }
+          // A failed commit may already have staged pessimistic row locks;
+          // roll back explicitly so a retry can acquire them again.
+          let _ = txn.rollback().await;
+          drop(txn);
+          self.hnsw_pending.borrow_mut().clear();
+          self.restore_sync_state();
+          self.clear_copy_pending();
+          return Err(ReplError::Backend(err.to_string()));
+        }
+      };
+      if let Some(cfg) = &self.trigger_cfg {
+        cfg
+          .engine
+          .record_txn_usage(&outcome.usage, &cfg.auth, outcome.commit_ts);
+        let usage = HnswUsageCtx {
+          org_id: cfg.auth.org_id,
+          db_id: cfg.auth.db_id,
+          owner: cfg.auth.user_id.map(UserId::get),
+          commit_ts: outcome.commit_ts,
+        };
+        let flush_res = flush_hnsw(
+          cfg.engine.as_ref(),
+          &self.hnsw_pending,
+          usage,
+          Some(start_ts),
+          TimeoutBudget::empty(),
+        )
+        .await;
+        self.hnsw_pending.borrow_mut().clear();
+        flush_res.map_err(|err| ReplError::Hook(err.message.to_string()))?;
+      } else {
+        self.hnsw_pending.borrow_mut().clear();
+      }
+    }
+    Ok(())
+  }
+
+  pub(super) async fn abort_inbound(&mut self) -> ReplResult<()> {
+    self.trigger = None;
+    self.hnsw_pending.borrow_mut().clear();
+    if self.pending_commit.is_some() {
+      // Never roll back an undetermined transaction: its primary may already
+      // have committed and rolling back secondaries would tear it apart.
+      self.restore_sync_state();
+      self.clear_copy_pending();
+      return Ok(());
+    }
+    let rollback_res = if let Some(txn_rc) = self.active_txn.take() {
+      txn_rc
+        .lock()
+        .await
+        .rollback()
+        .await
+        .map_err(|err| ReplError::Backend(err.to_string()))
+    } else {
+      Ok(())
+    };
+    self.restore_sync_state();
+    self.clear_copy_pending();
+    rollback_res
+  }
+}
