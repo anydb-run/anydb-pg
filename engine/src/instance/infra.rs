@@ -569,3 +569,153 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     out_li
   }
 }
+
+/// Active snapshot registrations of one core on a reactor thread.
+pub(crate) struct CoreSnapshotState {
+  /// `(reg_id, start_ts)` entries owned by this core.
+  pub(crate) entry_li: Vec<(u64, u64)>,
+  /// Engine client key owning `(node_id, core_id)` on this thread, if registered.
+  pub(crate) engine_key: Option<usize>,
+}
+
+/// Worker-side lock-free channel client to the Infra core.
+pub(crate) struct WorkerClient {
+  pub(crate) node_id: u64,
+  pub(crate) core_idx: usize,
+  pub(crate) last_applied: u64,
+  pub(crate) pending_watermark: Option<u64>,
+  pub(crate) pending_snapshot: bool,
+  pub(crate) pending_exit: bool,
+  pub(crate) snapshot_seq: u64,
+  pub(crate) local_snapshot_min: u64,
+  pub(crate) last_summary: topology::NodeWatermarkSummary,
+  pub(crate) report_tx: topology::CoreReportTx,
+  pub(crate) summary_rx: topology::SummaryRx,
+}
+
+impl WorkerClient {
+  /// Non-blockingly drains the summary inbox, retaining the newest snapshot.
+  pub(crate) fn drain_summary(&mut self) {
+    while let Ok(summary) = self.summary_rx.try_recv() {
+      self.last_summary = summary;
+    }
+  }
+
+  /// Updates the local consumed watermark and enqueues delivery to Infra.
+  pub(crate) fn set_applied(&mut self, ts: u64) {
+    if ts > self.last_applied {
+      self.last_applied = ts;
+      self.pending_watermark = Some(self.pending_watermark.map_or(ts, |old| old.max(ts)));
+    }
+    self.flush_pending();
+  }
+
+  /// Records the latest snapshot minimum of this core and enqueues delivery.
+  pub(crate) fn set_snapshot_min(&mut self, min_ts: u64) {
+    self.snapshot_seq = self.snapshot_seq.saturating_add(1);
+    if self.local_snapshot_min != min_ts {
+      self.local_snapshot_min = min_ts;
+      self.pending_snapshot = true;
+    }
+    self.flush_pending();
+  }
+
+  /// Flushes pending watermark, snapshot and exit events without dropping on full rings.
+  pub(crate) fn flush_pending(&mut self) {
+    use hio::chan::TrySendErr;
+    use topology::CoreReport;
+    self.drain_summary();
+    if let Some(ts) = self.pending_watermark {
+      match self.report_tx.try_send(CoreReport::Watermark {
+        core_idx: self.core_idx,
+        ts,
+      }) {
+        Ok(()) | Err(TrySendErr::Closed(_)) => self.pending_watermark = None,
+        Err(TrySendErr::Full(_)) => return,
+      }
+    }
+    if self.pending_snapshot {
+      match self.report_tx.try_send(CoreReport::SnapshotMin {
+        core_idx: self.core_idx,
+        min_ts: self.local_snapshot_min,
+      }) {
+        Ok(()) | Err(TrySendErr::Closed(_)) => self.pending_snapshot = false,
+        Err(TrySendErr::Full(_)) => return,
+      }
+    }
+    if self.pending_exit {
+      match self.report_tx.try_send(CoreReport::CoreExit {
+        core_idx: self.core_idx,
+      }) {
+        Ok(()) | Err(TrySendErr::Closed(_)) => self.pending_exit = false,
+        Err(TrySendErr::Full(_)) => {}
+      }
+    }
+  }
+}
+
+/// Infra-core handle reading and updating its owned coordinator directly.
+pub(crate) struct InfraClient {
+  pub(crate) node_id: u64,
+  pub(crate) last_applied: u64,
+  pub(crate) coord: Rc<RefCell<topology::NodeCoordinator>>,
+}
+
+/// Single-core embedded client registered without a cross-core topology.
+pub(crate) struct LocalClient {
+  pub(crate) node_id: u64,
+  pub(crate) last_applied: u64,
+  pub(crate) local_snapshot_min: u64,
+  pub(crate) generation: Option<u64>,
+}
+
+/// Per-engine client state owned by one reactor thread.
+pub(crate) enum CoreClient {
+  Worker(WorkerClient),
+  Infra(InfraClient),
+  Local(LocalClient),
+}
+
+impl CoreClient {
+  /// Node id bound to this client slot.
+  pub(crate) const fn node_id(&self) -> u64 {
+    match self {
+      Self::Worker(client) => client.node_id,
+      Self::Infra(client) => client.node_id,
+      Self::Local(client) => client.node_id,
+    }
+  }
+
+  /// Records a monotonically advanced consumed control watermark.
+  pub(crate) fn set_applied(&mut self, ts: u64) {
+    match self {
+      Self::Worker(client) => client.set_applied(ts),
+      Self::Infra(client) => {
+        if ts > client.last_applied {
+          client.last_applied = ts;
+        }
+        let mut coord = client.coord.borrow_mut();
+        coord.advance_watermark(0, ts);
+        coord.flush_summaries();
+      }
+      Self::Local(client) => {
+        if ts > client.last_applied {
+          client.last_applied = ts;
+        }
+      }
+    }
+  }
+
+  /// Records this core's latest active snapshot minimum (`0` = none).
+  pub(crate) fn set_snapshot_min(&mut self, min_ts: u64) {
+    match self {
+      Self::Worker(client) => client.set_snapshot_min(min_ts),
+      Self::Infra(client) => {
+        let mut coord = client.coord.borrow_mut();
+        coord.set_snapshot_min(0, min_ts);
+        coord.flush_summaries();
+      }
+      Self::Local(client) => client.local_snapshot_min = min_ts,
+    }
+  }
+}

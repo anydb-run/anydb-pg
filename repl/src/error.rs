@@ -81,6 +81,28 @@ pub enum Error {
   /// The subscriber-side apply hook failed.
   #[error("subscription apply hook failed: {0}")]
   Hook(String),
+
+  /// Both the stream/copy operation and the cleanup abort failed.
+  #[error("replication stream failed ({stream}); abort cleanup failed ({abort})")]
+  StreamAndAbort {
+    /// Primary stream or initial-copy failure.
+    stream: Box<Error>,
+    /// Failure returned while aborting the active sink transaction.
+    abort: Box<Error>,
+  },
+}
+
+impl Error {
+  /// Preserves the primary failure alongside any cleanup abort failure.
+  pub(crate) fn with_abort(stream: Self, abort_res: Result<()>) -> Self {
+    match abort_res {
+      Ok(()) => stream,
+      Err(abort) => Self::StreamAndAbort {
+        stream: Box::new(stream),
+        abort: Box::new(abort),
+      },
+    }
+  }
 }
 
 impl From<Error> for PgDiag {
@@ -96,7 +118,7 @@ impl From<Error> for PgDiag {
       Error::BufferOverflow(_) => SQLSTATE_PROGRAM_LIMIT_EXCEEDED,
       Error::Corrupt(_) => SQLSTATE_DATA_CORRUPTED,
       Error::Protocol(_) => SQLSTATE_PROTOCOL_VIOLATION,
-      Error::Backend(_) | Error::Hook(_) => SQLSTATE_INTERNAL_ERROR,
+      Error::Backend(_) | Error::Hook(_) | Error::StreamAndAbort { .. } => SQLSTATE_INTERNAL_ERROR,
     };
     PgDiag::new(sqlstate, err.to_string())
   }
@@ -123,7 +145,9 @@ impl From<Error> for BaseError {
       Error::TsoOverflow(_) => Self::Tso("commit timestamp exceeds the LSN window"),
       Error::BufferOverflow(_) => Self::LimitExceeded("replication buffer"),
       Error::Corrupt(_) => Self::Codec("corrupt replication state"),
-      Error::Backend(_) | Error::Hook(_) => Self::Internal("replication backend failure"),
+      Error::Backend(_) | Error::Hook(_) | Error::StreamAndAbort { .. } => {
+        Self::Internal("replication backend failure")
+      }
     }
   }
 }

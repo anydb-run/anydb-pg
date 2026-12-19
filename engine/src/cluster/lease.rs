@@ -1,8 +1,312 @@
-//! Compute-node lease heartbeats and cluster view refresh.
+//! Compute-node lease heartbeats, cluster view refresh and per-core channel registration.
+
+use core::result::Result as CoreResult;
+use std::cell::RefCell;
 
 use anydb_catalog::{CATALOG_SCAN_PAGE_ROW_MAX, parse_repl_slot_key, scan_range_page_req};
+use hio::chan::oneshot;
 
 use super::*;
+use crate::{
+  engine::NodeCoreSlot,
+  instance::{
+    bind_snapshot_slot, engine_key_of,
+    infra::{CoreClient, InfraClient, LocalClient, WorkerClient},
+    insert_core_client, local_node_min, report_client_applied,
+    topology::{CoreReport, CoreReportTx, NodeCoordinator, NodeWatermarkSummary, SummaryRx},
+    with_core_client_mut, with_standalone_gen,
+  },
+};
+
+impl<B: KvClient> EngineCtx<B> {
+  /// Registers this core as a single-core embedded instance without a topology.
+  pub(crate) fn register_applied_control_watermark(&self) -> NodeCoreSlot {
+    let engine_key = engine_key_of(self);
+    let node_id = self.node_id.get();
+    let core_id = self.cluster.core_id.get() as u64;
+    let initial = self.applied_control_ts();
+    let local_snapshot_min = bind_snapshot_slot(node_id, core_id, engine_key);
+    insert_core_client(
+      engine_key,
+      CoreClient::Local(LocalClient {
+        node_id,
+        last_applied: initial,
+        local_snapshot_min,
+        generation: None,
+      }),
+    );
+    NodeCoreSlot {
+      engine_key,
+      node_id,
+      core_id,
+    }
+  }
+
+  /// Registers the dedicated Infra core directly against its owned coordinator.
+  pub(crate) fn register_infra_node_core(
+    &self,
+    coord: Rc<RefCell<NodeCoordinator>>,
+  ) -> NodeCoreSlot {
+    let engine_key = engine_key_of(self);
+    let node_id = self.node_id.get();
+    let core_id = self.cluster.core_id.get() as u64;
+    let initial = self.applied_control_ts();
+    let local_snapshot_min = bind_snapshot_slot(node_id, core_id, engine_key);
+    {
+      let mut coord_mut = coord.borrow_mut();
+      coord_mut.advance_watermark(0, initial);
+      coord_mut.set_snapshot_min(0, local_snapshot_min);
+      coord_mut.flush_summaries();
+    }
+    insert_core_client(
+      engine_key,
+      CoreClient::Infra(InfraClient {
+        node_id,
+        last_applied: initial,
+        coord,
+      }),
+    );
+    NodeCoreSlot {
+      engine_key,
+      node_id,
+      core_id,
+    }
+  }
+
+  /// Registers a SQL worker core against its per-instance `hio::chan` endpoints.
+  pub(crate) fn register_worker_node_core(
+    &self,
+    core_idx: usize,
+    report_tx: CoreReportTx,
+    summary_rx: SummaryRx,
+  ) -> NodeCoreSlot {
+    let engine_key = engine_key_of(self);
+    let node_id = self.node_id.get();
+    let core_id = self.cluster.core_id.get() as u64;
+    let initial = self.applied_control_ts();
+    let local_snapshot_min = bind_snapshot_slot(node_id, core_id, engine_key);
+    let mut worker = WorkerClient {
+      node_id,
+      core_idx,
+      last_applied: initial,
+      pending_watermark: (initial != 0).then_some(initial),
+      pending_snapshot: local_snapshot_min != 0,
+      pending_exit: false,
+      snapshot_seq: 0,
+      local_snapshot_min,
+      last_summary: NodeWatermarkSummary {
+        min1: initial,
+        sole_min: None,
+        oldest_snapshot_ts: local_snapshot_min,
+        generation: None,
+      },
+      report_tx,
+      summary_rx,
+    };
+    worker.flush_pending();
+    insert_core_client(engine_key, CoreClient::Worker(worker));
+    NodeCoreSlot {
+      engine_key,
+      node_id,
+      core_id,
+    }
+  }
+
+  /// Reliably flushes any pending watermark, snapshot and exit event before drop.
+  pub(crate) async fn flush_core_exit(&self) {
+    let engine_key = engine_key_of(self);
+    let state = with_core_client_mut(engine_key, |slot| match slot {
+      Some(CoreClient::Worker(worker)) => {
+        worker.pending_exit = true;
+        Some((
+          worker.report_tx.clone(),
+          worker.core_idx,
+          worker.pending_watermark,
+          worker.pending_snapshot,
+          worker.local_snapshot_min,
+        ))
+      }
+      _ => None,
+    });
+    let Some((report_tx, core_idx, pending_wm, pending_snap, min_ts)) = state else {
+      return;
+    };
+    if let Some(ts) = pending_wm
+      && report_tx
+        .send(CoreReport::Watermark { core_idx, ts })
+        .await
+        .is_err()
+    {
+      return;
+    }
+    if pending_snap
+      && report_tx
+        .send(CoreReport::SnapshotMin { core_idx, min_ts })
+        .await
+        .is_err()
+    {
+      return;
+    }
+    let _ = report_tx.send(CoreReport::CoreExit { core_idx }).await;
+    with_core_client_mut(engine_key, |slot| {
+      if let Some(CoreClient::Worker(worker)) = slot {
+        worker.pending_watermark = None;
+        worker.pending_snapshot = false;
+        worker.pending_exit = false;
+      }
+    });
+  }
+
+  /// Reads the cached node incarnation generation from the coordinator or local state.
+  pub(crate) async fn cached_node_generation(&self) -> Option<u64> {
+    let engine_key = engine_key_of(self);
+    let node_id = self.node_id.get();
+    let remote: CoreResult<Option<u64>, CoreReportTx> =
+      with_core_client_mut(engine_key, |slot| match slot {
+        Some(CoreClient::Infra(infra)) => Ok(infra.coord.borrow().generation()),
+        Some(CoreClient::Worker(worker)) => {
+          worker.drain_summary();
+          worker
+            .last_summary
+            .generation
+            .map_or_else(|| Err(worker.report_tx.clone()), |val| Ok(Some(val)))
+        }
+        Some(CoreClient::Local(local)) => Ok(local.generation),
+        None => Ok(with_standalone_gen(|tbl| tbl.get(&node_id).copied())),
+      });
+    let report_tx = match remote {
+      Ok(val) => return val,
+      Err(tx) => tx,
+    };
+    let (ack_tx, ack_rx) = oneshot::channel::<Option<u64>>();
+    if report_tx
+      .send(CoreReport::GetGeneration { ack_tx })
+      .await
+      .is_err()
+    {
+      return None;
+    }
+    ack_rx.await.ok().flatten()
+  }
+
+  /// Stores and reconciles a bumped node incarnation generation with the coordinator.
+  pub(crate) async fn store_node_generation(&self, bumped: u64) -> u64 {
+    let engine_key = engine_key_of(self);
+    let node_id = self.node_id.get();
+    let remote: CoreResult<u64, CoreReportTx> =
+      with_core_client_mut(engine_key, |slot| match slot {
+        Some(CoreClient::Infra(infra)) => {
+          let mut coord = infra.coord.borrow_mut();
+          let value = coord.record_generation(bumped);
+          coord.flush_summaries();
+          Ok(value)
+        }
+        Some(CoreClient::Worker(worker)) => Err(worker.report_tx.clone()),
+        Some(CoreClient::Local(local)) => {
+          let next = local.generation.map_or(bumped, |cur| cur.max(bumped));
+          local.generation = Some(next);
+          Ok(next)
+        }
+        None => Ok(with_standalone_gen(|tbl| {
+          let entry = tbl.entry(node_id).or_insert(bumped);
+          *entry = (*entry).max(bumped);
+          *entry
+        })),
+      });
+    let report_tx = match remote {
+      Ok(val) => return val,
+      Err(tx) => tx,
+    };
+    let (ack_tx, ack_rx) = oneshot::channel::<u64>();
+    if report_tx
+      .send(CoreReport::SetGeneration {
+        generation: bumped,
+        ack_tx,
+      })
+      .await
+      .is_err()
+    {
+      return bumped;
+    }
+    let value = ack_rx.await.unwrap_or(bumped);
+    with_core_client_mut(engine_key, |slot| {
+      if let Some(CoreClient::Worker(worker)) = slot {
+        worker.last_summary.generation = Some(
+          worker
+            .last_summary
+            .generation
+            .map_or(value, |cur| cur.max(value)),
+        );
+      }
+    });
+    value
+  }
+
+  /// Synchronizes this worker's pending watermark and snapshot with the Infra core.
+  pub(crate) async fn sync_node_snapshot(&self) {
+    let engine_key = engine_key_of(self);
+    let req = with_core_client_mut(engine_key, |slot| match slot {
+      Some(CoreClient::Worker(worker)) => {
+        worker.drain_summary();
+        Some((
+          worker.report_tx.clone(),
+          worker.core_idx,
+          worker.pending_watermark,
+          worker.local_snapshot_min,
+          worker.snapshot_seq,
+        ))
+      }
+      _ => None,
+    });
+    let Some((report_tx, core_idx, pending_wm, min_ts, sent_seq)) = req else {
+      return;
+    };
+    if let Some(ts) = pending_wm
+      && report_tx
+        .send(CoreReport::Watermark { core_idx, ts })
+        .await
+        .is_err()
+    {
+      return;
+    }
+    let (ack_tx, ack_rx) = oneshot::channel::<Option<NodeWatermarkSummary>>();
+    if report_tx
+      .send(CoreReport::SyncSnapshot {
+        core_idx,
+        min_ts,
+        ack_tx,
+      })
+      .await
+      .is_err()
+    {
+      return;
+    }
+    let summary = ack_rx.await.ok().flatten();
+    with_core_client_mut(engine_key, |slot| {
+      if let Some(CoreClient::Worker(worker)) = slot {
+        if let Some(summary) = summary {
+          worker.last_summary = summary;
+        }
+        if pending_wm.is_some() && worker.pending_watermark == pending_wm {
+          worker.pending_watermark = None;
+        }
+        if worker.snapshot_seq == sent_seq {
+          worker.pending_snapshot = false;
+        }
+      }
+    });
+  }
+
+  /// Publishes this core's latest applied control watermark to its coordinator.
+  pub(crate) fn report_applied_control_ts(&self) {
+    report_client_applied(engine_key_of(self), self.applied_control_ts());
+  }
+
+  /// Node lease watermark: the minimum applied control TSO across all cores.
+  pub(crate) fn node_applied_control_ts(&self) -> u64 {
+    local_node_min(engine_key_of(self)).unwrap_or_else(|| self.applied_control_ts())
+  }
+}
 
 impl<B: KvClient> EngineCtx<B> {
   /// Publishes this node's lease when its applied control watermark advanced.

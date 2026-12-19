@@ -1,3 +1,5 @@
+use std::cell::RefCell;
+
 use super::*;
 use anydb_kv::GcLeaseStamp;
 use crate::{
@@ -31,6 +33,8 @@ where
   Fut: Future<Output = CoreResult<(), String>>,
 {
   let (endpoint_tx, endpoint_rx) = mpmc::bounded_async::<InvalidationRx>(1);
+  let (summary_tx, summary_rx) =
+    mpsc::bounded_async::<NodeWatermarkSummary>(WATERMARK_SUMMARY_CAP);
   if channel
     .wake
     .send((
@@ -38,6 +42,7 @@ where
       ctx.local_wake(),
       ctx.core_state().clone(),
       endpoint_tx,
+      summary_tx,
     ))
     .await
     .is_err()
@@ -70,9 +75,12 @@ where
       return Err(err.to_string());
     }
   };
+  let core_slot = engine.register_worker_node_core(ctx.core_idx, channel.report.clone(), summary_rx);
   engine.set_usage_sink(channel.usage.sink());
   engine.set_storage_transition_tx(channel.storage.clone());
   if let Err(err) = pinned(|| builder::bootstrap_default_catalog(&engine)).await {
+    engine.flush_core_exit().await;
+    drop(core_slot);
     if channel.done.send(()).await.is_err() {
       log::warn!("anydb: Infra core closed the done channel before worker completion");
     }
@@ -88,6 +96,8 @@ where
   let invalidation = match timeout(Duration::from_secs(5), endpoint_rx.recv()).await {
     Ok(Ok(endpoint)) => endpoint,
     Ok(Err(err)) => {
+      engine.flush_core_exit().await;
+      drop(core_slot);
       if channel.done.send(()).await.is_err() {
         log::warn!("anydb: Infra core closed the done channel before worker completion");
       }
@@ -96,6 +106,8 @@ where
       ));
     }
     Err(_) => {
+      engine.flush_core_exit().await;
+      drop(core_slot);
       if channel.done.send(()).await.is_err() {
         log::warn!("anydb: Infra core closed the done channel before worker completion");
       }
@@ -106,12 +118,11 @@ where
   };
   // Databases are loaded lazily by the first session that names them, at a TSO
   // at or after the feed's start timestamp, so no eager cluster scan is needed.
-  let core_slot = engine.register_applied_control_watermark();
   let report_abort = AbortSource::new();
   let report_token = report_abort.token();
   {
     // The worker applies invalidations inside its own loop, so mirror its
-    // watermark into the node board until this core exits.
+    // watermark into the Infra core until this core exits.
     let report_engine = Rc::clone(&engine);
     spawn_local(async move {
       loop {
@@ -128,8 +139,10 @@ where
       }
     });
   }
+  let exit_engine = Rc::clone(&engine);
   let outcome = worker(ctx.core_idx, engine, invalidation).await;
   report_abort.abort();
+  exit_engine.flush_core_exit().await;
   drop(core_slot);
   if channel.done.send(()).await.is_err() {
     log::warn!("anydb: Infra core closed the done channel before worker completion");
@@ -150,19 +163,19 @@ where
   Bf: Future<Output = Result<EngineCtx<B>>>,
 {
   let engine = boot(cfg.clone(), 0).await.map_err(|err| err.to_string())?;
-  let _core_slot = engine.register_applied_control_watermark();
   let mut reported_li: Vec<ReportedWake> = (0..input.worker_cnt).map(|_| None).collect();
   let mut reported_cnt = 0_usize;
   while reported_cnt < input.worker_cnt {
-    let (core, wake, state, endpoint_tx) = timeout(Duration::from_secs(5), input.wake_rx.recv())
-      .await
-      .map_err(|_| {
-        format!(
-          "SQL worker did not report its core state ({}/{})",
-          reported_cnt, input.worker_cnt
-        )
-      })?
-      .map_err(|err| err.to_string())?;
+    let (core, wake, state, endpoint_tx, summary_tx) =
+      timeout(Duration::from_secs(5), input.wake_rx.recv())
+        .await
+        .map_err(|_| {
+          format!(
+            "SQL worker did not report its core state ({}/{})",
+            reported_cnt, input.worker_cnt
+          )
+        })?
+        .map_err(|err| err.to_string())?;
     let slot = core
       .checked_sub(1)
       .and_then(|index| reported_li.get_mut(index))
@@ -170,18 +183,31 @@ where
     if slot.is_some() {
       return Err(format!("SQL core {core} reported its core state twice"));
     }
-    *slot = Some((wake, state, endpoint_tx));
+    *slot = Some((wake, state, endpoint_tx, summary_tx));
     reported_cnt = reported_cnt.saturating_add(1);
   }
   let mut endpoint_tx_li: Vec<EndpointTx> = Vec::with_capacity(input.worker_cnt);
+  let mut summary_tx_li: Vec<SummaryTx> = Vec::with_capacity(input.worker_cnt);
   let mut wake_state_li = Vec::with_capacity(input.worker_cnt + 1);
   wake_state_li.push((input.origin_wake.clone(), input.origin_state.clone()));
   for pair in reported_li {
-    let (wake, state, endpoint_tx) =
+    let (wake, state, endpoint_tx, summary_tx) =
       pair.ok_or_else(|| String::from("missing SQL worker core state"))?;
     wake_state_li.push((wake, state));
     endpoint_tx_li.push(endpoint_tx);
+    summary_tx_li.push(summary_tx);
   }
+  let mut report_rx = input
+    .report_recv
+    .try_recv()
+    .map_err(|_| String::from("node report receiver was not routed to the Infra core"))?;
+  let coordinator = Rc::new(RefCell::new(NodeCoordinator::new(
+    input.worker_cnt + 1,
+    summary_tx_li,
+  )));
+  let _core_slot = engine.register_infra_node_core(Rc::clone(&coordinator));
+  engine.report_applied_control_ts();
+  coordinator.borrow_mut().flush_summaries();
   let watcher = ChangeWatcher::new_with_state(0, wake_state_li, MESH_RING_CAP)
     .map_err(|err| format!("invalidation watcher: {err}"))?;
   let (mut watch, worker_li) = watcher
@@ -279,9 +305,10 @@ where
   if gc_pd.is_none() {
     log::warn!("anydb: infra GC control plane is unavailable; GC advance stays disabled");
   }
-  // A dropped source only wakes the loop once; the pending branch below keeps
-  // the core from busy-spinning on a permanently closed receiver.
+  // A dropped source or report channel wakes the loop once; pending keeps the
+  // core from busy-spinning on a permanently closed receiver.
   let mut source_open = true;
+  let mut report_open = true;
   // A feed body that reports nothing ready returns immediately, so only that
   // case caps the wait window; a parking feed wakes on its own branch.
   let mut cdc_idle = false;
@@ -295,9 +322,16 @@ where
     if done_cnt >= input.worker_cnt {
       break;
     }
-    // One select drives CDC, local DDL wakeups, shutdown, worker completion and
-    // the nearest lease/usage/GC deadline, so the core never runs two
-    // independent timers with their own jitter.
+    {
+      let mut coord = coordinator.borrow_mut();
+      while let Ok(report) = report_rx.try_recv() {
+        coord.apply_report(report);
+      }
+      coord.flush_summaries();
+    }
+    // One select drives CDC, local DDL wakeups, worker reports, shutdown,
+    // worker completion and the nearest lease/usage/GC deadline, so the core
+    // never runs two independent timers with their own jitter.
     let now_ms = unix_now_ms();
     let usage_wait = collector.flush_in(Instant::now(), usage_interval);
     let lease_due = if last_node_lease_ms == 0 {
@@ -314,6 +348,9 @@ where
       .min(gc_due)
       .saturating_sub(now_ms)
       .min(CORE_WATERMARK_SYNC_MS);
+    if coordinator.borrow().has_pending_summaries() {
+      wait_ms = wait_ms.min(1);
+    }
     // A saturated router ring must never park the core long enough to serve a
     // stale descriptor: keep pumping the pending mesh before the deadline.
     if watch.has_pending() {
@@ -332,6 +369,13 @@ where
         pending().await
       }
     };
+    let report_next = async {
+      if report_open {
+        report_rx.recv().await
+      } else {
+        pending().await
+      }
+    };
     // A feed body that already reported "nothing ready" is parked for the
     // bounded window instead of being polled again immediately.
     let cdc_next = async {
@@ -344,7 +388,10 @@ where
     let event = select(
       select(
         select(cdc_next, source_next),
-        select(input.stop.recv(), input.done_rx.recv()),
+        select(
+          input.stop.recv(),
+          select(input.done_rx.recv(), report_next),
+        ),
       ),
       select(
         sleep(
@@ -423,14 +470,25 @@ where
       },
       // A shutdown notice or a closed stop channel ends the loop.
       Either::Left(Either::Right(Either::Left(_))) => break,
-      Either::Left(Either::Right(Either::Right(done))) => match done {
+      Either::Left(Either::Right(Either::Right(Either::Left(done)))) => match done {
         Ok(()) => done_cnt = done_cnt.saturating_add(1),
         // No sender remains, so no further completion can arrive.
         Err(_) => break,
       },
+      Either::Left(Either::Right(Either::Right(Either::Right(report)))) => match report {
+        Ok(report) => coordinator.borrow_mut().apply_report(report),
+        Err(_) => report_open = false,
+      },
     }
     cdc::drain_source_invalidation(input.source, &engine, &mut watch)?;
     engine.report_applied_control_ts();
+    {
+      let mut coord = coordinator.borrow_mut();
+      while let Ok(report) = report_rx.try_recv() {
+        coord.apply_report(report);
+      }
+      coord.flush_summaries();
+    }
     collector.drain_limit_with(DEFAULT_FLUSH_DRAIN_LIMIT, &mut mirror);
     drain_storage_rx(&mut storage_rx, &mut collector.storage);
     let now_ms = unix_now_ms();

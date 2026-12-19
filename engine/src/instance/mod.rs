@@ -9,7 +9,7 @@ pub mod infra;
 mod renew;
 mod session;
 mod sidecar_calibration;
-mod topology;
+pub mod topology;
 mod watch;
 
 use core::cell::{Cell, RefCell};
@@ -43,6 +43,8 @@ use hio::{
 };
 use hio_mesh::{MeshError, MeshSpscMatrix};
 use hio_sync::AbortSource;
+use ihash::HashMap;
+use infra::{CoreClient, CoreSnapshotState};
 pub use session::{SessionHandle, own_output};
 use topology::{CONTROL_RING_CAP, MESH_RING_CAP, USAGE_RING_CAP, usage_flush_budget};
 pub use topology::{
@@ -528,3 +530,215 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> Drop for AnyDbInstance<B, S, G> {
 /// Builds the immutable facts of one seeded session.
 pub use builder::AnyDbBuilder;
 use builder::{select_core_li, session_auth};
+
+type CoreSnapshotMap = HashMap<(u64, u64), CoreSnapshotState>;
+
+thread_local! {
+  static CORE_CLIENT_MAP: RefCell<HashMap<usize, CoreClient>> = RefCell::new(HashMap::default());
+  static CORE_SNAPSHOT_MAP: RefCell<CoreSnapshotMap> = RefCell::new(HashMap::default());
+  static STANDALONE_GEN_MAP: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::default());
+  static NEXT_SNAPSHOT_SEQ: Cell<u64> = const { Cell::new(1) };
+}
+
+#[inline]
+pub(crate) fn engine_key_of<B: KvClient>(engine: &EngineCtx<B>) -> usize {
+  Rc::as_ptr(&engine.lease.schema_validator) as usize
+}
+
+#[inline]
+fn min_nonzero(left: u64, right: u64) -> Option<u64> {
+  match (left != 0, right != 0) {
+    (true, true) => Some(left.min(right)),
+    (true, false) => Some(left),
+    (false, true) => Some(right),
+    (false, false) => None,
+  }
+}
+
+/// Allocates a snapshot registration id disjoint from 32-bit backend pids.
+pub(crate) fn next_snapshot_reg_id(core_id: u64) -> u64 {
+  let seq = NEXT_SNAPSHOT_SEQ.with(|cell| {
+    let id = cell.get();
+    cell.set(id.saturating_add(1));
+    id
+  });
+  (1_u64 << 63) | ((core_id & 0x7fff) << 48) | (seq & 0x0000_ffff_ffff_ffff)
+}
+
+fn notify_snapshot_min(engine_key: Option<usize>, min_ts: u64) {
+  let Some(key) = engine_key else {
+    return;
+  };
+  CORE_CLIENT_MAP.with(|map| {
+    if let Some(client) = map.borrow_mut().get_mut(&key) {
+      client.set_snapshot_min(min_ts);
+    }
+  });
+}
+
+/// Registers one active serializable snapshot for one core of a node.
+pub(crate) fn register_node_snapshot(node_id: u64, core_id: u64, reg_id: u64, start_ts: u64) {
+  let (engine_key, min_ts) = CORE_SNAPSHOT_MAP.with(|map| {
+    let mut map = map.borrow_mut();
+    let state = map
+      .entry((node_id, core_id))
+      .or_insert_with(|| CoreSnapshotState {
+        entry_li: Vec::new(),
+        engine_key: None,
+      });
+    if let Some(entry) = state.entry_li.iter_mut().find(|(id, _)| *id == reg_id) {
+      entry.1 = start_ts;
+    } else {
+      state.entry_li.push((reg_id, start_ts));
+    }
+    let min_ts = state.entry_li.iter().map(|(_, ts)| *ts).min().unwrap_or(0);
+    (state.engine_key, min_ts)
+  });
+  notify_snapshot_min(engine_key, min_ts);
+}
+
+/// Releases one snapshot registration of one core.
+pub(crate) fn release_node_snapshot(node_id: u64, core_id: u64, reg_id: u64) {
+  let update = CORE_SNAPSHOT_MAP.with(|map| {
+    let mut map = map.borrow_mut();
+    let state = map.get_mut(&(node_id, core_id))?;
+    state.entry_li.retain(|(id, _)| *id != reg_id);
+    let min_ts = state.entry_li.iter().map(|(_, ts)| *ts).min().unwrap_or(0);
+    let engine_key = state.engine_key;
+    if state.entry_li.is_empty() && engine_key.is_none() {
+      map.remove(&(node_id, core_id));
+    }
+    Some((engine_key, min_ts))
+  });
+  if let Some((engine_key, min_ts)) = update {
+    notify_snapshot_min(engine_key, min_ts);
+  }
+}
+
+/// Oldest active snapshot registered by any core of one node.
+pub(crate) fn node_oldest_snapshot_ts(node_id: u64) -> Option<u64> {
+  let client_oldest = CORE_CLIENT_MAP.with(|map| {
+    let mut map = map.borrow_mut();
+    let client = map.values_mut().find(|client| client.node_id() == node_id)?;
+    match client {
+      CoreClient::Infra(infra) => Some(infra.coord.borrow().oldest_snapshot_ts()),
+      CoreClient::Worker(worker) => {
+        worker.drain_summary();
+        Some(min_nonzero(
+          worker.last_summary.oldest_snapshot_ts,
+          worker.local_snapshot_min,
+        ))
+      }
+      CoreClient::Local(local) => {
+        Some((local.local_snapshot_min != 0).then_some(local.local_snapshot_min))
+      }
+    }
+  });
+  if let Some(oldest) = client_oldest {
+    return oldest;
+  }
+  CORE_SNAPSHOT_MAP.with(|map| {
+    map
+      .borrow()
+      .iter()
+      .filter(|((node, _), _)| *node == node_id)
+      .flat_map(|(_, state)| state.entry_li.iter().map(|(_, ts)| *ts))
+      .min()
+  })
+}
+
+pub(crate) fn local_node_min(engine_key: usize) -> Option<u64> {
+  CORE_CLIENT_MAP.with(|map| {
+    let mut map = map.borrow_mut();
+    match map.get_mut(&engine_key)? {
+      CoreClient::Worker(worker) => {
+        worker.drain_summary();
+        Some(worker.last_summary.min1)
+      }
+      CoreClient::Infra(infra) => infra.coord.borrow().summary().map(|summary| summary.min1),
+      CoreClient::Local(local) => Some(local.last_applied),
+    }
+  })
+}
+
+pub(crate) fn local_node_min_with_commit(engine_key: usize, commit_ts: Option<u64>) -> Option<u64> {
+  CORE_CLIENT_MAP.with(|map| {
+    let mut map = map.borrow_mut();
+    let Some(client) = map.get_mut(&engine_key) else {
+      return commit_ts;
+    };
+    match client {
+      CoreClient::Worker(worker) => {
+        worker.drain_summary();
+        Some(worker.last_summary.min_with_commit(
+          worker.core_idx,
+          worker.last_applied,
+          commit_ts,
+        ))
+      }
+      CoreClient::Infra(infra) => infra
+        .coord
+        .borrow()
+        .summary()
+        .map(|summary| summary.min_with_commit(0, infra.last_applied, commit_ts)),
+      CoreClient::Local(local) => {
+        Some(commit_ts.map_or(local.last_applied, |floor| local.last_applied.max(floor)))
+      }
+    }
+  })
+}
+
+pub(crate) fn bind_snapshot_slot(node_id: u64, core_id: u64, engine_key: usize) -> u64 {
+  CORE_SNAPSHOT_MAP.with(|map| {
+    let mut map = map.borrow_mut();
+    let state = map
+      .entry((node_id, core_id))
+      .or_insert_with(|| CoreSnapshotState {
+        entry_li: Vec::new(),
+        engine_key: Some(engine_key),
+      });
+    state.engine_key = Some(engine_key);
+    state.entry_li.iter().map(|(_, ts)| *ts).min().unwrap_or(0)
+  })
+}
+
+pub(crate) fn with_core_client_mut<R>(
+  engine_key: usize,
+  f: impl FnOnce(Option<&mut CoreClient>) -> R,
+) -> R {
+  CORE_CLIENT_MAP.with(|map| f(map.borrow_mut().get_mut(&engine_key)))
+}
+
+pub(crate) fn with_standalone_gen<R>(f: impl FnOnce(&mut HashMap<u64, u64>) -> R) -> R {
+  STANDALONE_GEN_MAP.with(|tbl| f(&mut tbl.borrow_mut()))
+}
+
+pub(crate) fn insert_core_client(engine_key: usize, client: CoreClient) {
+  CORE_CLIENT_MAP.with(|map| {
+    map.borrow_mut().insert(engine_key, client);
+  });
+}
+
+pub(crate) fn report_client_applied(engine_key: usize, ts: u64) {
+  CORE_CLIENT_MAP.with(|map| {
+    if let Some(client) = map.borrow_mut().get_mut(&engine_key) {
+      client.set_applied(ts);
+    }
+  });
+}
+
+pub(crate) fn drop_core_client(engine_key: usize, node_id: u64, core_id: u64) {
+  let removed = CORE_CLIENT_MAP.with(|map| map.borrow_mut().remove(&engine_key));
+  if let Some(CoreClient::Worker(mut worker)) = removed {
+    worker.pending_exit = true;
+    worker.flush_pending();
+  }
+  CORE_SNAPSHOT_MAP.with(|map| {
+    let mut map = map.borrow_mut();
+    if let Some(state) = map.get(&(node_id, core_id))
+      && state.engine_key == Some(engine_key)
+    {
+      map.remove(&(node_id, core_id));
+    }
+  });
+}

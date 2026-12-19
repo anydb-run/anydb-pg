@@ -118,6 +118,7 @@ async fn run_subscription_loop<B: KvClient>(
   let mut recreate_slot = false;
   let mut start_lsn: u64;
   let mut init_fail_cnt = 0_u32;
+  let mut pending_err: Option<ReplError> = None;
   // Bounded jitter spreads reconnects of independent subscriptions instead of
   // waking every worker on the same fixed 200/250 ms edge.
   let mut retry_backoff = ExpBackoff::new(100_000, 5_000_000, 6).state();
@@ -126,6 +127,26 @@ async fn run_subscription_loop<B: KvClient>(
   // must be resumed once it returns, so every wait races the subscription's
   // abort token and only that token can end the loop.
   while !abort.is_aborted() {
+    // Confirm any previously open inbound transaction has finished rolling back
+    // before refreshing sync state, reconnecting, or starting replication.
+    if let Err(abort_err) = sink.abort().await {
+      if let Some(prev_err) = &pending_err {
+        warn!(
+          "subscription `{}` cleanup abort failed ({abort_err}) after ({prev_err}); deferring reconnect",
+          entry.name
+        );
+      } else {
+        warn!(
+          "subscription `{}` cleanup abort failed ({abort_err}); deferring reconnect",
+          entry.name
+        );
+      }
+      if wait_or_abort(&abort, retry_backoff.next_delay()).await {
+        break;
+      }
+      continue;
+    }
+    pending_err = None;
     // The durable sync row is the only source of truth for both the receive
     // cursor and the apply cursor. An unresolved commit yields `None` so the
     // worker neither requests a replay nor acknowledges new progress.
@@ -291,14 +312,17 @@ async fn run_subscription_loop<B: KvClient>(
           if entry.create_slot && !create_slot_pending {
             recreate_slot = true;
             create_slot_pending = true;
-            sink.reset_subscription_sync();
-            if let Err(persist_err) = sink.persist_subscription_sync().await {
-              warn!(
-                "subscription `{}` sync state reset failed: {persist_err}",
-                entry.name
-              );
+            if !sink.has_active_txn() {
+              sink.reset_subscription_sync();
+              if let Err(persist_err) = sink.persist_subscription_sync().await {
+                warn!(
+                  "subscription `{}` sync state reset failed: {persist_err}",
+                  entry.name
+                );
+              }
             }
           }
+          pending_err = Some(err);
           if wait_or_abort(&abort, retry_backoff.next_delay()).await {
             break;
           }
@@ -350,6 +374,7 @@ async fn run_subscription_loop<B: KvClient>(
         "subscription `{}` stream ended with error: {err}",
         entry.name
       );
+      pending_err = Some(err);
     }
     if wait_or_abort(&abort, retry_backoff.next_delay()).await {
       break;

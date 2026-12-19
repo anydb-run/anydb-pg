@@ -558,17 +558,6 @@ impl PgReplSubscriber {
     let mut batch = CopyBatch::begin(sink).await?;
     let mut body = copy_sql.into_bytes();
     body.push(0);
-    self
-      .client
-      .stream_mut()
-      .write_frame(b'Q', &body)
-      .await
-      .map_err(|err| Error::Backend(err.to_string()))?;
-    self
-      .client
-      .flush()
-      .await
-      .map_err(|err| Error::Backend(err.to_string()))?;
 
     let mut applied_cnt = 0_u64;
     let mut is_binary_stream = self.cfg.binary;
@@ -580,6 +569,17 @@ impl PgReplSubscriber {
 
     let mut err_msg: Option<String> = None;
     let copy_res: Result<()> = async {
+      self
+        .client
+        .stream_mut()
+        .write_frame(b'Q', &body)
+        .await
+        .map_err(|err| Error::Backend(err.to_string()))?;
+      self
+        .client
+        .flush()
+        .await
+        .map_err(|err| Error::Backend(err.to_string()))?;
       loop {
         let Some(frame) = self
           .client
@@ -651,10 +651,7 @@ impl PgReplSubscriber {
         batch.finish(sink).await?;
         Ok(applied_cnt)
       }
-      Err(err) => {
-        let _ = sink.abort().await;
-        Err(err)
-      }
+      Err(err) => Err(Error::with_abort(err, sink.abort().await)),
     }
   }
 
@@ -670,7 +667,7 @@ impl PgReplSubscriber {
     let abort_res = sink.abort().await;
     match stream_res {
       Ok(()) => abort_res,
-      Err(err) => Err(err),
+      Err(err) => Err(Error::with_abort(err, abort_res)),
     }
   }
 

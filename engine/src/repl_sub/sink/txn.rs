@@ -442,7 +442,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       self.clear_copy_pending();
       return Ok(());
     }
-    let rollback_res = if let Some(txn_rc) = self.active_txn.take() {
+    let rollback_res = if let Some(txn_rc) = self.active_txn.as_ref() {
       txn_rc
         .lock()
         .await
@@ -452,6 +452,11 @@ impl<B: KvClient> EmbedInboundSink<B> {
     } else {
       Ok(())
     };
+    if rollback_res.is_ok() {
+      // Release the handle only after rollback is confirmed so a retry before
+      // reconnect can drive rollback again on the same transaction.
+      let _ = self.active_txn.take();
+    }
     self.restore_sync_state();
     self.clear_copy_pending();
     rollback_res

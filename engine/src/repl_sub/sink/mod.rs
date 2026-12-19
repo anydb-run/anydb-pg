@@ -138,6 +138,12 @@ impl<B: KvClient> EmbedInboundSink<B> {
     self.oid_map = oid_map;
   }
 
+  /// Whether an uncommitted or unconfirmed inbound transaction handle is held.
+  #[must_use]
+  pub const fn has_active_txn(&self) -> bool {
+    self.active_txn.is_some()
+  }
+
   pub(crate) fn has_local_table(&self, schema: &str, table: &str) -> bool {
     let dir = self.dir.borrow();
     let Some(schema) = dir.schema(self.org_id, self.db_id, schema) else {
