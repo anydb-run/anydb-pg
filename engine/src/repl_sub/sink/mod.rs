@@ -7,7 +7,6 @@ use anydb_kv::{GetReq, KvClient, KvError, ReadMode};
 use anydb_store::Error as StoreError;
 use anydb_trigger::{Action, Event, RowImage, Timing};
 use hio::sync::Mutex;
-use row::image_of_pairs;
 use std::time::Instant;
 
 use super::*;
@@ -980,21 +979,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
       )));
     };
     Ok(Handle::Int(id))
-  }
-
-  async fn stored_image(
-    &mut self,
-    parent: &TableMeta,
-    store: &TableStore,
-    handle: &Handle,
-  ) -> ReplResult<Option<RowImage>> {
-    let txn_rc = self.ensure_txn_rc().await?;
-    let mut txn = txn_rc.lock().await;
-    let stored = store
-      .get(&mut *txn, handle, &store.full_projection())
-      .await
-      .map_err(|err| ReplError::Hook(err.to_string()))?;
-    Ok(stored.map(|pairs| image_of_pairs(parent, &pairs)))
   }
 
   async fn push_row_savepoint(

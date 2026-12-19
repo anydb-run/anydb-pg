@@ -22,16 +22,6 @@ enum OldRowLoc {
   },
 }
 
-/// Row located by replica identity for one replicated delete.
-struct DeleteTarget {
-  /// Leaf index for a partitioned delete, or `None` for a parent or non-partitioned table.
-  leaf_idx: Option<usize>,
-  /// Physical row handle of the matched row.
-  handle: Handle,
-  /// Stored row values when the match was found by identity scan.
-  pairs: Option<Vec<(ColId, OwnedDatum)>>,
-}
-
 /// Old target row fetched under a pessimistic row lock.
 struct LockedOldRow {
   loc: OldRowLoc,
@@ -125,9 +115,9 @@ impl<B: KvClient> EmbedInboundSink<B> {
     Ok(None)
   }
 
-  /// Locates and locks the target row of one replicated update by its old
-  /// replica identity before any trigger or index work runs.
-  async fn lock_update_target(
+  /// Locates and locks the target row of one replicated update or delete by
+  /// its replica identity before any trigger or index work runs.
+  async fn lock_target_row(
     &mut self,
     relation: &InboundRelation,
     parent: &TableMeta,
@@ -209,39 +199,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
       raw,
       pairs,
     }))
-  }
-
-  async fn delete_from_leaf_li(
-    &mut self,
-    relation: &InboundRelation,
-    key: &InboundRow,
-    parent_table_id: u64,
-    leaf_li: &[(TableMeta, TableStore)],
-  ) -> ReplResult<()> {
-    let handle_li: Vec<Handle> = leaf_li
-      .iter()
-      .map(|(leaf_meta, _)| self.extract_handle_from_row(relation, key, leaf_meta))
-      .collect::<ReplResult<_>>()?;
-    let mut gin_deleted = None;
-    {
-      let txn_rc = self.ensure_txn_rc().await?;
-      let mut txn = txn_rc.lock().await;
-      for ((_, leaf_store), leaf_handle) in leaf_li.iter().zip(handle_li) {
-        if leaf_store
-          .delete(&mut *txn, &leaf_handle)
-          .await
-          .map_err(|err| ReplError::Hook(err.to_string()))?
-        {
-          gin_deleted = Some((parent_table_id, leaf_handle));
-          break;
-        }
-      }
-    }
-    if let Some((table_id, handle)) = gin_deleted {
-      let op = self.tier2.gin_op_delete(table_id, &handle);
-      self.apply_gin_op(op).await?;
-    }
-    Ok(())
   }
 
   pub(super) async fn insert_inner(
@@ -329,7 +286,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
         Vec::new()
       };
       let Some(locked) = self
-        .lock_update_target(
+        .lock_target_row(
           relation,
           &meta,
           &store,
@@ -479,91 +436,30 @@ impl<B: KvClient> EmbedInboundSink<B> {
       } else {
         Vec::new()
       };
-      let has_pk = pk_col_li(&meta).is_some();
-      let wire_img = if key.value_li.len() == relation.col_li.len() {
-        let pairs = self.map_full_values(relation, key, &meta)?;
-        Some(image_of_pairs(&meta, &pairs))
-      } else {
-        None
+      let Some(locked) = self
+        .lock_target_row(
+          relation,
+          &meta,
+          &store,
+          key,
+          partitioned.then_some(leaf_li.as_slice()),
+        )
+        .await?
+      else {
+        warn!(
+          "skipped replication DELETE on \"{}.{}\": target row not found",
+          relation.nspname, relation.relname
+        );
+        return Ok(());
       };
-      let mut located: Option<DeleteTarget> = None;
-      if partitioned {
-        if has_pk {
-          let handle = self.extract_handle_from_row(relation, key, &meta)?;
-          located = Some(DeleteTarget {
-            leaf_idx: None,
-            handle,
-            pairs: None,
-          });
-        } else {
-          let txn_rc = self.ensure_txn_rc().await?;
-          let mut txn = txn_rc.lock().await;
-          for (idx, (leaf_meta, leaf_store)) in leaf_li.iter().enumerate() {
-            if let Some((handle, pairs)) = self
-              .find_identity_row(relation, key, leaf_meta, leaf_store, &mut txn)
-              .await?
-            {
-              located = Some(DeleteTarget {
-                leaf_idx: Some(idx),
-                handle,
-                pairs: Some(pairs),
-              });
-              break;
-            }
-          }
-        }
-      } else if has_pk {
-        let handle = self.extract_handle_from_row(relation, key, &meta)?;
-        located = Some(DeleteTarget {
-          leaf_idx: None,
-          handle,
-          pairs: None,
-        });
-      } else {
-        let txn_rc = self.ensure_txn_rc().await?;
-        let mut txn = txn_rc.lock().await;
-        if let Some((handle, pairs)) = self
-          .find_identity_row(relation, key, &meta, &store, &mut txn)
-          .await?
-        {
-          located = Some(DeleteTarget {
-            leaf_idx: None,
-            handle,
-            pairs: Some(pairs),
-          });
-        }
-      }
-      let old_img = match located.as_ref() {
-        Some(DeleteTarget {
-          leaf_idx: Some(idx),
-          pairs: Some(pairs),
-          ..
-        }) => {
-          let leaf_meta = &leaf_li[*idx].0;
-          let remapped = remap_row_if_needed(leaf_meta, &meta, pairs);
-          Some(image_of_pairs(&meta, &remapped))
-        }
-        Some(DeleteTarget {
-          leaf_idx: None,
-          pairs: Some(pairs),
-          ..
-        }) => Some(image_of_pairs(&meta, pairs)),
-        Some(DeleteTarget {
-          pairs: None,
-          handle,
-          ..
-        }) if !partitioned => match self.stored_image(&meta, &store, handle).await? {
-          Some(image) => Some(image),
-          None => wire_img,
-        },
-        _ => wire_img,
-      };
+      let old_pairs = remap_row_if_needed(&locked.meta, &meta, &locked.pairs);
+      let old_img = image_of_pairs(&meta, &old_pairs);
       if let Some(runner) = runner.as_mut() {
         let action = runner
           .before_row(
             &meta,
             Event::Delete,
-            old_img.as_ref(),
+            Some(&old_img),
             RowImage::new(Vec::new()),
             &[],
           )
@@ -573,55 +469,41 @@ impl<B: KvClient> EmbedInboundSink<B> {
           return Ok(());
         }
       }
-      let hnsw_handle = located.as_ref().map(|target| target.handle.clone());
-      let delete_res: ReplResult<bool> = async {
-        match located.as_ref() {
-          None => Ok(false),
-          Some(DeleteTarget {
-            leaf_idx: Some(idx),
-            handle,
-            ..
-          }) => {
-            let txn_rc = self.ensure_txn_rc().await?;
-            let mut txn = txn_rc.lock().await;
-            leaf_li[*idx]
-              .1
-              .delete(&mut *txn, handle)
-              .await
-              .map_err(|err| ReplError::Hook(err.to_string()))
-          }
-          Some(DeleteTarget { leaf_idx: None, .. }) if partitioned => {
-            self
-              .delete_from_leaf_li(relation, key, meta.table_id.get(), &leaf_li)
-              .await?;
-            Ok(true)
-          }
-          Some(DeleteTarget { handle, .. }) => {
-            let txn_rc = self.ensure_txn_rc().await?;
-            let mut txn = txn_rc.lock().await;
-            store
-              .delete(&mut *txn, handle)
-              .await
-              .map_err(|err| ReplError::Hook(err.to_string()))
-          }
+      let deleted_handle = {
+        let txn_rc = self.ensure_txn_rc().await?;
+        let mut txn = txn_rc.lock().await;
+        match &locked.loc {
+          OldRowLoc::Parent(handle) => store
+            .delete_with_old(&mut *txn, handle, Some(&locked.raw))
+            .await
+            .map_err(|err| ReplError::Hook(err.to_string()))?,
+          OldRowLoc::Leaf { idx, handle, .. } => leaf_li[*idx]
+            .1
+            .delete_with_old(&mut *txn, handle, Some(&locked.raw))
+            .await
+            .map_err(|err| ReplError::Hook(err.to_string()))?,
         }
+      };
+      if !deleted_handle {
+        return Err(ReplError::Hook(format!(
+          "replication DELETE target row of \"{}\" vanished after locking",
+          meta.name
+        )));
       }
-      .await;
-      if delete_res? && let Some(handle) = hnsw_handle.as_ref() {
-        let op = self.tier2.gin_op_delete(meta.table_id.get(), handle);
-        self.apply_gin_op(op).await?;
-      }
-      if let Some(hnsw_handle) = hnsw_handle {
-        self.stage_hnsw(HnswRowStage {
-          table_id: meta.table_id.get(),
-          handle: &hnsw_handle,
-          old_handle: None,
-          owner: self.hnsw_owner(),
-        });
-      }
+      let old_handle = match &locked.loc {
+        OldRowLoc::Parent(handle) | OldRowLoc::Leaf { handle, .. } => handle.clone(),
+      };
+      let op = self.tier2.gin_op_delete(meta.table_id.get(), &old_handle);
+      self.apply_gin_op(op).await?;
+      self.stage_hnsw(HnswRowStage {
+        table_id: meta.table_id.get(),
+        handle: &locked.parent_handle,
+        old_handle: None,
+        owner: self.hnsw_owner(),
+      });
       if let Some(runner) = runner.as_mut() {
         runner
-          .after_row(&meta, Event::Delete, old_img, None, &[])
+          .after_row(&meta, Event::Delete, Some(old_img), None, &[])
           .await
           .map_err(ReplError::Hook)?;
       }
