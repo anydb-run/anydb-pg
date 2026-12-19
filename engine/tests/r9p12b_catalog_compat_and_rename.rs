@@ -45,31 +45,35 @@ async fn exec(
     .map_err(|diag| boxed(format!("{} ({})", diag.message, diag.sqlstate)))
 }
 
+struct ExtensionSpec<'a> {
+  schema_id: SchemaId,
+  object_id: u64,
+  name: &'a str,
+  payload: Vec<u8>,
+}
+
 async fn put_extension(
   engine: &EngineCtx<MockTiKvClient>,
   org_id: anydb_base::OrgId,
   db_id: anydb_base::DatabaseId,
-  schema_id: SchemaId,
-  object_id: u64,
-  name: &str,
-  payload: Vec<u8>,
+  spec: ExtensionSpec<'_>,
 ) -> Result<(), Box<dyn error::Error>> {
   let key = meta_object_key(
     MetaKind::Extension.table_id(),
     org_id.get(),
     db_id.get(),
-    schema_id.get(),
-    object_id,
+    spec.schema_id.get(),
+    spec.object_id,
   );
   let obj = MetaObject {
     org_id,
     db_id,
-    schema_id,
-    object_id,
-    name: name.into(),
+    schema_id: spec.schema_id,
+    object_id: spec.object_id,
+    name: spec.name.into(),
     pg_oid: 0,
     version: 0,
-    payload,
+    payload: spec.payload,
   };
   engine
     .probe()
@@ -128,10 +132,12 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
         &engine,
         org.org_id,
         db.db_id,
-        SchemaId::new(0),
-        table_id.get(),
-        "acl:legacy",
-        payload,
+        ExtensionSpec {
+          schema_id: SchemaId::new(0),
+          object_id: table_id.get(),
+          name: "acl:legacy",
+          payload,
+        },
       )
       .await?;
       let node = Rc::new(engine.clone_core(&cfg)?);
@@ -228,10 +234,12 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
         &engine,
         org.org_id,
         db.db_id,
-        DEFAULT_SCHEMA_ID,
-        990_001,
-        "legacy_routine",
-        payload,
+        ExtensionSpec {
+          schema_id: DEFAULT_SCHEMA_ID,
+          object_id: 990_001,
+          name: "legacy_routine",
+          payload,
+        },
       )
       .await?;
       let node = Rc::new(engine.clone_core(&cfg)?);
@@ -265,10 +273,12 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
         &engine,
         org.org_id,
         db.db_id,
-        DEFAULT_SCHEMA_ID,
-        990_002,
-        "legacy_role_default",
-        payload,
+        ExtensionSpec {
+          schema_id: DEFAULT_SCHEMA_ID,
+          object_id: 990_002,
+          name: "legacy_role_default",
+          payload,
+        },
       )
       .await?;
       let node = Rc::new(engine.clone_core(&cfg)?);
