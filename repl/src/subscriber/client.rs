@@ -11,6 +11,7 @@ use crate::{
   error::{Error, Result},
   lsn::{LsnTsoCodec, lsn_text},
   repl_client::PgReplClient,
+  snapshot::SnapshotAction,
   source::{PgReplBatch, PgReplSource},
   subscriber::{
     cfg::SubscriberCfg,
@@ -46,8 +47,6 @@ pub struct SlotCreated {
   pub slot_name: String,
   /// Consistent point.
   pub consistent_point: u64,
-  /// Exported snapshot name, if any.
-  pub snapshot_name: Option<String>,
 }
 
 /// Live subscriber connection.
@@ -133,10 +132,16 @@ impl PgReplSubscriber {
   }
 
   /// Creates the logical slot and returns its consistent point.
-  pub async fn create_replication_slot(&mut self) -> Result<SlotCreated> {
+  ///
+  /// `SNAPSHOT 'use'` must run inside the read-only repeatable-read
+  /// transaction opened by [`Self::begin_snapshot_txn`], so the slot consistent
+  /// point and every initial `COPY` read the same snapshot without exporting
+  /// a snapshot name that the next command on this connection would discard.
+  pub async fn create_replication_slot(&mut self, snapshot: SnapshotAction) -> Result<SlotCreated> {
     let query = format!(
-      "CREATE_REPLICATION_SLOT {} LOGICAL pgoutput (SNAPSHOT 'export')",
-      quote_ident(&self.cfg.slot_name)
+      "CREATE_REPLICATION_SLOT {} LOGICAL pgoutput (SNAPSHOT '{}')",
+      quote_ident(&self.cfg.slot_name),
+      snapshot.as_str(),
     );
     let row_li = self.query(&query).await?;
     let row = row_li
@@ -148,10 +153,6 @@ impl PgReplSubscriber {
       consistent_point: PgLsn::from_str(&consistent_point)
         .map_err(|_| Error::Protocol("invalid consistent_point".into()))?
         .as_u64(),
-      snapshot_name: row
-        .get(2)
-        .and_then(Option::as_deref)
-        .map(|raw| String::from_utf8_lossy(raw).into_owned()),
     })
   }
 
@@ -256,9 +257,23 @@ impl PgReplSubscriber {
       .map_err(|err| Error::Backend(err.to_string()))
   }
 
-  /// Runs a simple SQL command without returning rows (for `BEGIN`/`SET`/`COMMIT`).
-  pub async fn exec_sql(&mut self, sql: &str) -> Result<()> {
-    self.query(sql).await.map(|_| ())
+  /// Opens the read-only repeatable-read transaction that pins a slot's
+  /// consistent snapshot during initial copy.
+  pub async fn begin_snapshot_txn(&mut self) -> Result<()> {
+    self
+      .query("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")
+      .await
+      .map(|_| ())
+  }
+
+  /// Commits the snapshot transaction, returning any publisher failure.
+  pub async fn commit_snapshot_txn(&mut self) -> Result<()> {
+    self.query("COMMIT").await.map(|_| ())
+  }
+
+  /// Rolls back the snapshot transaction.
+  pub async fn abort_snapshot_txn(&mut self) -> Result<()> {
+    self.query("ROLLBACK").await.map(|_| ())
   }
 
   /// Queries remote `pg_type` for `anydb_pgext` scalar and array OIDs and

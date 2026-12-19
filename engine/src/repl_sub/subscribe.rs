@@ -2,6 +2,7 @@
 
 use anydb_base::{ExpBackoff, TimeoutBudget};
 use anydb_catalog::Catalog;
+use anydb_pg_repl::SnapshotAction;
 
 use super::*;
 use crate::{
@@ -183,20 +184,37 @@ async fn run_subscription_loop<B: KvClient>(
             "subscription `{}` publication discovery failed: {err}",
             entry.name
           );
-          None
+          if wait_or_abort(&abort, retry_backoff.next_delay()).await {
+            break;
+          }
+          continue;
         }
       }
     } else {
       None
     };
 
-    let mut exported_snapshot: Option<String> = None;
+    let mut in_snapshot_txn = false;
     if create_slot_pending {
       if recreate_slot {
         let _ = sub.drop_replication_slot().await;
         recreate_slot = false;
       }
-      match sub.create_replication_slot().await {
+      // The slot's consistent point and every initial COPY must read the same
+      // snapshot. Opening the repeatable-read transaction first lets slot
+      // creation reuse that transaction snapshot with `SNAPSHOT 'use'`,
+      // instead of exporting a snapshot that the next command discards.
+      if let Err(err) = sub.begin_snapshot_txn().await {
+        warn!(
+          "subscription `{}` snapshot transaction failed: {err}",
+          entry.name
+        );
+        if wait_or_abort(&abort, retry_backoff.next_delay()).await {
+          break;
+        }
+        continue;
+      }
+      match sub.create_replication_slot(SnapshotAction::Use).await {
         Ok(created) => {
           create_slot_pending = false;
           start_lsn = created.consistent_point;
@@ -210,6 +228,7 @@ async fn run_subscription_loop<B: KvClient>(
               "subscription `{}` sync state persist after slot creation failed: {err}",
               entry.name
             );
+            let _ = sub.abort_snapshot_txn().await;
             recreate_slot = true;
             create_slot_pending = true;
             if wait_or_abort(&abort, retry_backoff.next_delay()).await {
@@ -217,65 +236,77 @@ async fn run_subscription_loop<B: KvClient>(
             }
             continue;
           }
-          exported_snapshot = created.snapshot_name;
+          in_snapshot_txn = true;
         }
         Err(err) => {
+          let _ = sub.abort_snapshot_txn().await;
           if slot_conflict(&err, &entry.slot_name) {
             // The slot of this subscription already exists on the publisher,
             // so creation is done and the stored start LSN applies.
             create_slot_pending = false;
           } else {
             warn!("subscription `{}` slot creation failed: {err}", entry.name);
+            if wait_or_abort(&abort, retry_backoff.next_delay()).await {
+              break;
+            }
+            continue;
           }
         }
       }
     }
 
-    if copy_pending {
-      let table_li = match discovered_table_li {
-        Some(list) => Ok(list),
-        None => sub.discover_publication_table_li().await,
-      };
-      match table_li {
-        Ok(tbl_li) => {
-          match run_initial_copy(&mut sub, &mut sink, exported_snapshot.as_deref(), tbl_li).await {
-            Ok(()) => {
-              sink.set_oid_map(sub.oid_map().clone());
-              copy_pending = false;
-            }
-            Err(err) => {
-              warn!("subscription `{}` initial copy failed: {err}", entry.name);
-              // Re-export a consistent snapshot on retry if this subscription owns the slot.
-              if entry.create_slot && !create_slot_pending {
-                recreate_slot = true;
-                create_slot_pending = true;
-                start_lsn = 0;
-                sink.reset_subscription_sync();
-                if let Err(persist_err) = sink.persist_subscription_sync().await {
-                  warn!(
-                    "subscription `{}` sync state reset failed: {persist_err}",
-                    entry.name
-                  );
-                }
-              }
-              if wait_or_abort(&abort, retry_backoff.next_delay()).await {
-                break;
-              }
-              continue;
-            }
-          }
+    if copy_pending && let Some(table_li) = discovered_table_li {
+      match run_initial_copy(&mut sub, &mut sink, in_snapshot_txn, table_li).await {
+        Ok(()) => {
+          in_snapshot_txn = false;
+          sink.set_oid_map(sub.oid_map().clone());
+          copy_pending = false;
         }
         Err(err) => {
-          warn!(
-            "subscription `{}` publication discovery failed: {err}",
-            entry.name
-          );
+          warn!("subscription `{}` initial copy failed: {err}", entry.name);
+          // Only a subscription that owns slot creation may reset its durable
+          // phases, clear the consistent point and recreate the slot.
+          if entry.create_slot && !create_slot_pending {
+            recreate_slot = true;
+            create_slot_pending = true;
+            start_lsn = 0;
+            sink.reset_subscription_sync();
+            if let Err(persist_err) = sink.persist_subscription_sync().await {
+              warn!(
+                "subscription `{}` sync state reset failed: {persist_err}",
+                entry.name
+              );
+            }
+          }
           if wait_or_abort(&abort, retry_backoff.next_delay()).await {
             break;
           }
           continue;
         }
       }
+    }
+
+    if in_snapshot_txn && let Err(err) = sub.commit_snapshot_txn().await {
+      warn!(
+        "subscription `{}` snapshot transaction commit failed: {err}",
+        entry.name
+      );
+      if entry.create_slot {
+        recreate_slot = true;
+        create_slot_pending = true;
+        start_lsn = 0;
+        sink.reset_subscription_sync();
+        if let Err(persist_err) = sink.persist_subscription_sync().await {
+          warn!(
+            "subscription `{}` sync state reset failed: {persist_err}",
+            entry.name
+          );
+        }
+      }
+      if wait_or_abort(&abort, retry_backoff.next_delay()).await {
+        break;
+      }
+      continue;
     }
 
     sub.resume_from(start_lsn);
@@ -312,7 +343,7 @@ async fn run_subscription_loop<B: KvClient>(
 async fn run_initial_copy<B: KvClient>(
   sub: &mut PgReplSubscriber,
   sink: &mut EmbedInboundSink<B>,
-  snapshot_name: Option<&str>,
+  snapshot_txn: bool,
   table_li: Vec<(String, String)>,
 ) -> ReplResult<()> {
   let target_li: Vec<(String, String)> = table_li
@@ -322,55 +353,35 @@ async fn run_initial_copy<B: KvClient>(
     })
     .collect();
   if target_li.is_empty() {
+    if snapshot_txn {
+      sub.commit_snapshot_txn().await?;
+    }
     return Ok(());
   }
-
-  let using_snapshot = if let Some(snap) = snapshot_name
-    && !snap.is_empty()
-  {
-    // The exported snapshot is what makes the copy consistent with the slot's
-    // start LSN, so a failed snapshot transaction aborts the whole copy and
-    // the caller retries with a fresh slot instead of silently copying a
-    // different point-in-time.
-    sub
-      .exec_sql("BEGIN READ ONLY ISOLATION LEVEL REPEATABLE READ")
-      .await
-      .map_err(|err| {
-        warn!("subscription snapshot transaction failed, aborting initial copy: {err}");
-        err
-      })?;
-    let snap_lit = snap.replace('\'', "''");
-    if let Err(err) = sub
-      .exec_sql(&format!("SET TRANSACTION SNAPSHOT '{snap_lit}'"))
-      .await
-    {
-      let _ = sub.exec_sql("ROLLBACK").await;
-      warn!("subscription snapshot export failed, aborting initial copy: {err}");
-      return Err(err);
-    }
-    true
-  } else {
-    false
-  };
 
   for (schema, table) in &target_li {
     sink.begin_table_copy(schema, table);
     if let Err(err) = sub.copy_initial_table(schema, table, sink).await {
-      if using_snapshot {
-        let _ = sub.exec_sql("ROLLBACK").await;
+      if snapshot_txn {
+        let _ = sub.abort_snapshot_txn().await;
       }
       return Err(err);
     }
     if let Err(err) = sink.finish_table_copy(schema, table).await {
-      if using_snapshot {
-        let _ = sub.exec_sql("ROLLBACK").await;
+      if snapshot_txn {
+        let _ = sub.abort_snapshot_txn().await;
       }
       return Err(err);
     }
   }
 
-  if using_snapshot {
-    let _ = sub.exec_sql("COMMIT").await;
+  if snapshot_txn {
+    // A failed remote COMMIT must abort the copy so the caller resets the
+    // durable phases instead of marking the tables complete.
+    sub.commit_snapshot_txn().await.map_err(|err| {
+      warn!("subscription snapshot transaction commit failed, aborting initial copy: {err}");
+      err
+    })?;
   }
   Ok(())
 }
