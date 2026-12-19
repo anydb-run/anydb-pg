@@ -267,6 +267,7 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
         ]))
       }
       "account_frozen" => {
+        identity.require_platform().map_err(admin_err_diag)?;
         let login = require_col(pair_li, "login")?.as_str()?;
         let frozen = match find_col(pair_li, "frozen") {
           Some(v) => v.as_bool()?,
@@ -276,7 +277,12 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
           .map(ScalarVal::as_u64)
           .transpose()?
           .map(OrgId::new)
-          .unwrap_or(identity.org_id);
+          .ok_or_else(|| {
+            pg_error(
+              SQLSTATE_INVALID_PARAMETER_VALUE,
+              "INSERT on anydb.account_frozen requires org_id",
+            )
+          })?;
         let changed = if frozen {
           plane
             .freeze_account(identity, login, org_id, budget)
@@ -284,7 +290,7 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
             .map_err(admin_err_diag)?
         } else {
           plane
-            .unfreeze_account(identity, login, budget)
+            .unfreeze_account(identity, login, org_id, budget)
             .await
             .map_err(admin_err_diag)?
         };
@@ -648,22 +654,26 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
         ]))
       }
       "account_frozen" => {
+        identity.require_platform().map_err(admin_err_diag)?;
         let login = require_col(where_pair_li, "login")?.as_str()?;
-        let frozen_org = plane
-          .get_frozen_org(identity, login, budget)
-          .await
-          .map_err(admin_err_diag)?
-          .map(OrgId::new);
+        let org_id = find_col(where_pair_li, "org_id")
+          .map(ScalarVal::as_u64)
+          .transpose()?
+          .map(OrgId::new)
+          .ok_or_else(|| {
+            pg_error(
+              SQLSTATE_INVALID_PARAMETER_VALUE,
+              "DELETE on anydb.account_frozen requires org_id",
+            )
+          })?;
         let removed = plane
-          .unfreeze_account(identity, login, budget)
+          .unfreeze_account(identity, login, org_id, budget)
           .await
           .map_err(admin_err_diag)?;
         if !removed {
           return Ok(None);
         }
-        if let Some(org_id) = frozen_org {
-          self.notify_admin_org(org_id, Tso::ZERO);
-        }
+        self.notify_admin_org(org_id, Tso::ZERO);
         Ok(Some(vec![
           OwnedDatum::Text(login.into()),
           OwnedDatum::Bool(false),

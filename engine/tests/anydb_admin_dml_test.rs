@@ -423,18 +423,20 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
     assert_eq!(frozen_ins[0][1].as_deref(), Some("t"));
     assert_eq!(
       external_plane
-        .get_frozen_org(&ext_plat, "bad_login", TimeoutBudget::empty())
+        .get_frozen_org(&ext_plat, "bad_login", tenant_org_id, TimeoutBudget::empty())
         .await?,
       Some(tenant_org_raw)
     );
     exec_ok(
       &mut plat_sess,
-      "DELETE FROM anydb.account_frozen WHERE login = 'bad_login'",
+      &format!(
+        "DELETE FROM anydb.account_frozen WHERE login = 'bad_login' AND org_id = {tenant_org_raw}"
+      ),
     )
     .await?;
     assert!(
       external_plane
-        .get_frozen_org(&ext_plat, "bad_login", TimeoutBudget::empty())
+        .get_frozen_org(&ext_plat, "bad_login", tenant_org_id, TimeoutBudget::empty())
         .await?
         .is_none()
     );
@@ -667,6 +669,134 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
     )
     .await?;
 
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r11a2_account_frozen_requires_org_and_scopes_unfreeze() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let (engine, _pg_client, _store) = admin_provision_engine(&cluster)?;
+    let (plat_org, plat_db, plat_root) = engine
+      .seed(DEFAULT_ORG, "sys_db", "plat_root", TimeoutCeiling::default())
+      .await?;
+    let plat = platform_identity(plat_org.org_id);
+    let mut plat_sess = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      auth_lookup(plat_org, plat_db, plat_root).identity,
+    );
+    let plane = engine.admin_plane();
+    let budget = TimeoutBudget::empty();
+
+    let org_a_row = exec_ok(
+      &mut plat_sess,
+      "INSERT INTO anydb.org (source, binding) VALUES (71, 1) RETURNING org_id",
+    )
+    .await?;
+    let org_a_raw: u64 = org_a_row[0][0].as_ref().expect("org a").parse()?;
+    let org_a = OrgId::new(org_a_raw);
+    let org_b_row = exec_ok(
+      &mut plat_sess,
+      "INSERT INTO anydb.org (source, binding) VALUES (71, 2) RETURNING org_id",
+    )
+    .await?;
+    let org_b_raw: u64 = org_b_row[0][0].as_ref().expect("org b").parse()?;
+    let org_b = OrgId::new(org_b_raw);
+
+    for org_raw in [org_a_raw, org_b_raw] {
+      exec_ok(
+        &mut plat_sess,
+        &format!(
+          "INSERT INTO anydb.account_frozen (login, frozen, org_id) VALUES ('shared', true, {org_raw})"
+        ),
+      )
+      .await?;
+    }
+    assert_eq!(
+      plane.get_frozen_org(&plat, "shared", org_a, budget).await?,
+      Some(org_a_raw)
+    );
+    assert_eq!(
+      plane.get_frozen_org(&plat, "shared", org_b, budget).await?,
+      Some(org_b_raw)
+    );
+
+    // Unfreezing one organization through INSERT must leave the other frozen.
+    let unfrozen = exec_ok(
+      &mut plat_sess,
+      &format!(
+        "INSERT INTO anydb.account_frozen (login, frozen, org_id) VALUES ('shared', false, {org_a_raw}) RETURNING frozen"
+      ),
+    )
+    .await?;
+    assert_eq!(unfrozen[0][0].as_deref(), Some("f"));
+    assert_eq!(
+      plane.get_frozen_org(&plat, "shared", org_a, budget).await?,
+      None
+    );
+    assert_eq!(
+      plane.get_frozen_org(&plat, "shared", org_b, budget).await?,
+      Some(org_b_raw)
+    );
+
+    exec_ok(
+      &mut plat_sess,
+      &format!(
+        "INSERT INTO anydb.account_frozen (login, frozen, org_id) VALUES ('shared', true, {org_a_raw})"
+      ),
+    )
+    .await?;
+    let (state, msg) = run_sql(
+      &mut plat_sess,
+      "DELETE FROM anydb.account_frozen WHERE login = 'shared'",
+    )
+    .await
+    .expect_err("DELETE without org_id must fail");
+    assert_eq!(state, "22023", "unexpected error: {msg}");
+    assert_eq!(
+      plane.get_frozen_org(&plat, "shared", org_a, budget).await?,
+      Some(org_a_raw)
+    );
+    assert_eq!(
+      plane.get_frozen_org(&plat, "shared", org_b, budget).await?,
+      Some(org_b_raw)
+    );
+
+    exec_ok(
+      &mut plat_sess,
+      &format!(
+        "DELETE FROM anydb.account_frozen WHERE login = 'shared' AND org_id = {org_a_raw}"
+      ),
+    )
+    .await?;
+    assert_eq!(
+      plane.get_frozen_org(&plat, "shared", org_a, budget).await?,
+      None
+    );
+    assert_eq!(
+      plane.get_frozen_org(&plat, "shared", org_b, budget).await?,
+      Some(org_b_raw)
+    );
+
+    for sql in [
+      "INSERT INTO anydb.account_frozen (login) VALUES ('ghost')",
+      "INSERT INTO anydb.account_frozen (login, frozen) VALUES ('ghost', false)",
+    ] {
+      let (state, msg) = run_sql(&mut plat_sess, sql)
+        .await
+        .expect_err("INSERT without org_id must fail");
+      assert_eq!(state, "22023", "unexpected error for `{sql}`: {msg}");
+    }
+    assert!(
+      plane
+        .scan_frozen_filtered(&plat, None, Some("ghost"), 16, budget)
+        .await?
+        .is_empty(),
+      "rejected INSERT must not write a frozen marker"
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

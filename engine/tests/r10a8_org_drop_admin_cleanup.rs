@@ -103,7 +103,7 @@ fn drop_org_clears_group_frozen_weight_admin_rows() -> TestResult {
     );
     assert_eq!(
       plane
-        .get_frozen_org(&plat, "victim_login", budget())
+        .get_frozen_org(&plat, "victim_login", victim.org_id, budget())
         .await?,
       None
     );

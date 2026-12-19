@@ -168,7 +168,7 @@ fn where_allowed(table: &str) -> &'static [&'static str] {
     "org_cpu_group" => &["org_id", "group_id"],
     "user_cpu_group" => &["org_id", "user_id", "group_id"],
     "db_grant" => &["org_id", "db_id", "user_id"],
-    "account_frozen" => &["login"],
+    "account_frozen" => &["login", "org_id"],
     "usage" => &["org_id", "month", "user_id", "field"],
     "bill" | "payment" => &["org_id", "month", "field"],
     _ => &[],
