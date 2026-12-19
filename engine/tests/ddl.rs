@@ -46,6 +46,8 @@ mod poll;
 mod r10p11_alter_drop_integrity;
 #[path = "ddl/r10p12_attach_partition_rekey.rs"]
 mod r10p12_attach_partition_rekey;
+#[path = "ddl/r11k3_lock_pending_cleanup.rs"]
+mod r11k3_lock_pending_cleanup;
 #[path = "ddl/r7c12_trigger_ddl.rs"]
 mod r7c12_trigger_ddl;
 #[path = "ddl/r7c7_truncate_fk_cascade.rs"]

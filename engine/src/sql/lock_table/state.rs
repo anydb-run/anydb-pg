@@ -271,9 +271,16 @@ impl<B: KvClient> EmbedSqlSession<B> {
       state.orphan = has_durable;
       (has_durable, active_li)
     });
-    if !active_li.is_empty() && try_current_driver().is_some() {
+    if !has_durable {
+      prune_session(engine_key, session);
+    }
+    let wake = Rc::clone(&self.engine.cluster.lock_wake);
+    if try_current_driver().is_some() {
+      // A live reactor drains active locks, durable rows and unconfirmed
+      // applications immediately so waiters wake without waiting for the next
+      // statement on this core.
       let catalog = Rc::clone(&self.engine.catalog.kv);
-      let wake = Rc::clone(&self.engine.cluster.lock_wake);
+      let owner = self.engine.cluster.advisory.owner_id();
       spawn_local(async move {
         for lock in active_li {
           if let Err(err) = catalog
@@ -283,30 +290,24 @@ impl<B: KvClient> EmbedSqlSession<B> {
             log::warn!("table active lock disconnect release failed: {}", err);
           }
         }
-        wake.signal();
-      });
-    }
-    if !has_durable {
-      prune_session(engine_key, session);
-      return;
-    }
-    let wake = Rc::clone(&self.engine.cluster.lock_wake);
-    if try_current_driver().is_some() {
-      // A live reactor drains the durable rows immediately so waiters wake
-      // without waiting for the next statement on this core.
-      let catalog = Rc::clone(&self.engine.catalog.kv);
-      let owner = self.engine.cluster.advisory.owner_id();
-      spawn_local(async move {
-        let (_, err) = reconcile_session(
-          catalog.as_ref(),
-          engine_key,
-          session,
-          owner,
-          TimeoutBudget::empty(),
-        )
-        .await;
-        if let Some(err) = err {
-          log::warn!("table lock disconnect release failed: {}", err.message);
+        if has_durable {
+          let (_, err) = reconcile_session(
+            catalog.as_ref(),
+            engine_key,
+            session,
+            owner,
+            TimeoutBudget::empty(),
+          )
+          .await;
+          if let Some(err) = err {
+            log::warn!("table lock disconnect release failed: {}", err.message);
+          }
+        }
+        if let Err(err) = catalog
+          .flush_table_lock_pending(TimeoutBudget::empty())
+          .await
+        {
+          log::warn!("table lock pending cleanup failed: {}", err);
         }
         wake.signal();
       });
@@ -314,7 +315,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
     }
     // Without a reactor the orphan entry is retried best-effort by the next
     // statement on this core and reclaimed by the node lease if none runs.
-    wake.signal();
+    if has_durable {
+      wake.signal();
+    }
   }
 
   /// Releases every held table lock durably at a transaction boundary.
@@ -333,7 +336,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
     });
     let owner = self.engine.cluster.advisory.owner_id();
-    let (touched, first_err) = reconcile_session(
+    let (mut touched, first_err) = reconcile_session(
       self.engine.catalog.kv.as_ref(),
       engine_key,
       session,
@@ -341,6 +344,17 @@ impl<B: KvClient> EmbedSqlSession<B> {
       budget,
     )
     .await;
+    match self
+      .engine
+      .catalog
+      .kv
+      .flush_table_lock_pending(budget)
+      .await
+    {
+      Ok(true) => touched = true,
+      Ok(false) => {}
+      Err(err) => log::warn!("table lock pending cleanup failed: {}", err),
+    }
     if touched {
       self.engine.cluster.lock_wake.signal();
     }
@@ -359,7 +373,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let engine_key = Rc::as_ptr(&self.engine) as usize;
     let session = self.advisory_session();
     let owner = self.engine.cluster.advisory.owner_id();
-    let (touched, first_err) = reconcile_session(
+    let (mut touched, first_err) = reconcile_session(
       self.engine.catalog.kv.as_ref(),
       engine_key,
       session,
@@ -367,6 +381,17 @@ impl<B: KvClient> EmbedSqlSession<B> {
       budget,
     )
     .await;
+    match self
+      .engine
+      .catalog
+      .kv
+      .flush_table_lock_pending(budget)
+      .await
+    {
+      Ok(true) => touched = true,
+      Ok(false) => {}
+      Err(err) => log::warn!("table lock pending cleanup failed: {}", err),
+    }
     if touched {
       self.engine.cluster.lock_wake.signal();
     }
@@ -488,7 +513,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
     });
     let owner = self.engine.cluster.advisory.owner_id();
-    let (_, first_err) = reconcile_session(
+    let (mut touched, first_err) = reconcile_session(
       self.engine.catalog.kv.as_ref(),
       engine_key,
       session,
@@ -496,7 +521,20 @@ impl<B: KvClient> EmbedSqlSession<B> {
       budget,
     )
     .await;
-    self.engine.cluster.lock_wake.signal();
+    match self
+      .engine
+      .catalog
+      .kv
+      .flush_table_lock_pending(budget)
+      .await
+    {
+      Ok(true) => touched = true,
+      Ok(false) => {}
+      Err(err) => log::warn!("table lock pending cleanup failed: {}", err),
+    }
+    if touched {
+      self.engine.cluster.lock_wake.signal();
+    }
     match first_err {
       Some(err) => Err(err),
       None => Ok(()),

@@ -493,8 +493,24 @@ impl PgReplSubscriber {
     }
   }
 
-  /// Applies `pgoutput` frames until the publisher closes the stream.
+  /// Applies `pgoutput` frames of one stream until the publisher closes it.
+  ///
+  /// Every stream owns its transaction context: stream end, receive failure,
+  /// decode failure and cancellation all roll back any uncommitted sink
+  /// transaction, clear its trigger and index staging, and reset the decoder's
+  /// streaming transaction state before the next connection starts.
   pub async fn run<S: InboundSink>(&mut self, sink: &mut S, abort: &AbortToken) -> Result<()> {
+    let stream_res = self.run_stream(sink, abort).await;
+    self.state.reset_stream();
+    let abort_res = sink.abort().await;
+    match stream_res {
+      Ok(()) => abort_res,
+      Err(err) => Err(err),
+    }
+  }
+
+  /// Applies frames until the stream ends, fails or is cancelled.
+  async fn run_stream<S: InboundSink>(&mut self, sink: &mut S, abort: &AbortToken) -> Result<()> {
     sink.set_session_replication_role(true).await?;
     let mut last_report = LsnTsoCodec::now_micro();
     loop {

@@ -587,16 +587,18 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
   async fn abort(&mut self) -> ReplResult<()> {
     self.trigger = None;
     self.hnsw_pending.borrow_mut().clear();
-    if let Some(txn_rc) = self.active_txn.take() {
+    let rollback_res = if let Some(txn_rc) = self.active_txn.take() {
       txn_rc
         .lock()
         .await
         .rollback()
         .await
-        .map_err(|err| ReplError::Backend(err.to_string()))?;
-    }
+        .map_err(|err| ReplError::Backend(err.to_string()))
+    } else {
+      Ok(())
+    };
     self.restore_sync_state();
-    Ok(())
+    rollback_res
   }
 
   async fn commit_prepared(&mut self, _xid: u32, _gid: &str, end_lsn: u64) -> ReplResult<()> {

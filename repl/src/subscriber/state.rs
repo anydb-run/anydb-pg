@@ -75,6 +75,12 @@ impl InboundState {
     state
   }
 
+  /// Clears the open streaming transaction and segment state at stream end.
+  pub fn reset_stream(&mut self) {
+    self.active_stream_xid = None;
+    self.in_segment = false;
+  }
+
   /// Registered relation, if any.
   #[inline]
   pub fn relation(&self, rel_id: u32) -> Option<&InboundRelation> {

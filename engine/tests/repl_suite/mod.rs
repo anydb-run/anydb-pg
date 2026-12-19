@@ -90,4 +90,5 @@ mod publisher;
 
 mod r9p7_sub_state;
 mod r9p7b_hnsw_sync;
+mod r11p3_stream_disconnect;
 mod repl_trigger;
