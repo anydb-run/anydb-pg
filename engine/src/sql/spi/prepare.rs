@@ -74,10 +74,12 @@ impl<B: KvClient> EmbedSqlSession<B> {
       return Ok(());
     }
 
-    let is_query_or_dml = if text.is_empty() {
-      false
+    let parsed_stmt = if text.is_empty() {
+      None
     } else {
-      let parsed = parse(text).map_err(|err| pg_error(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
+      Some(parse(text).map_err(|err| pg_error(SQLSTATE_SYNTAX_ERROR, err.to_string()))?)
+    };
+    let is_query_or_dml = parsed_stmt.as_ref().is_some_and(|parsed| {
       parsed.stmt_li.first().is_some_and(|&stmt_id| {
         matches!(
           parsed.stmt(stmt_id),
@@ -89,7 +91,32 @@ impl<B: KvClient> EmbedSqlSession<B> {
             | Stmt::Copy(_)
         )
       })
-    };
+    });
+    if let Some(parsed) = parsed_stmt.as_ref()
+      && let Some(&stmt_id) = parsed.stmt_li.first()
+      && let Some(desc) = self.describe_admin_stmt(parsed, stmt_id)?
+    {
+      let inferred = Rc::new(desc.param_oid_li);
+      let tymod_li = Rc::new(vec![-1; desc.col_ty_li.len()]);
+      let slot = Prepared {
+        trimmed_sql: Rc::from(text),
+        can_fast_exec: false,
+        from_sql: false,
+        needs_cluster_view,
+        param_oid_li: merge_param_oid_li(param_oid_li, &inferred),
+        cache_param_type_li: Vec::new(),
+        col_name_li: Rc::new(desc.col_name_li),
+        col_ty_li: Rc::new(desc.col_ty_li),
+        col_tymod_li: tymod_li,
+        cached_plan: None,
+      };
+      if let Some(existing) = self.plan.prepared.get_mut(name) {
+        *existing = slot;
+      } else {
+        self.plan.prepared.insert(name.to_owned(), slot);
+      }
+      return Ok(());
+    }
     let mut catalog = self.catalog_snapshot(timeout).await?;
     if let Some(desc) = self.pl_select_describe(text) {
       self.store_pl_select_prepared(name, text, needs_cluster_view, param_oid_li, desc);

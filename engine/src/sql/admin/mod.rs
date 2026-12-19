@@ -1,7 +1,13 @@
 //! Shared `<prefix>_sys` control-plane routing for the `anydb` SQL schema.
 
+use anydb_base::SqlType;
 use anydb_exec::DataRow;
+use anydb_kv::KvClient;
+use anydb_pg_parser::{Parsed, StmtId};
+use anydb_pg_proto::PgResult;
 use ihash::HashMap;
+
+use crate::sql::EmbedSqlSession;
 
 mod ast;
 mod dml;
@@ -19,3 +25,40 @@ pub(crate) use error::admin_err_diag;
 pub(crate) use func::AdminFuncReq;
 pub(crate) use identity::admin_identity_of;
 pub(crate) use scan::{has_admin_view, preload_admin_rows};
+
+/// Extended-protocol description of an `anydb.*` DML or recovery statement.
+pub(in crate::sql) struct AdminStmtDesc {
+  pub(in crate::sql) param_oid_li: Vec<u32>,
+  pub(in crate::sql) col_name_li: Vec<String>,
+  pub(in crate::sql) col_ty_li: Vec<SqlType>,
+}
+
+impl<B: KvClient> EmbedSqlSession<B> {
+  /// Whether the effective session configuration forbids write statements.
+  pub(in crate::sql) fn admin_read_only(&self) -> bool {
+    fn guc_on(raw: &str) -> bool {
+      matches!(
+        raw.trim().to_ascii_lowercase().as_str(),
+        "on" | "true" | "1" | "yes" | "t"
+      )
+    }
+    self.txn.read_only
+      || ["default_transaction_read_only", "transaction_read_only"]
+        .into_iter()
+        .any(|key| self.guc.map.get(key).is_some_and(|value| guc_on(value)))
+  }
+
+  /// Describes one `anydb.*` DML or recovery statement for extended protocol
+  /// `Parse`/`Describe`; returns `None` for every other statement.
+  pub(in crate::sql) fn describe_admin_stmt(
+    &self,
+    parsed: &Parsed<'_>,
+    stmt_id: StmtId,
+  ) -> PgResult<Option<AdminStmtDesc>> {
+    self.reject_admin_cte_write(parsed, stmt_id)?;
+    if let Some(desc) = self.describe_admin_dml(parsed, stmt_id)? {
+      return Ok(Some(desc));
+    }
+    func::describe_admin_func(parsed, stmt_id)
+  }
+}

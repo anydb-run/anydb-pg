@@ -286,18 +286,27 @@ impl<B: KvClient> EmbedSqlSession<B> {
       if matches!(
         parsed.stmt(stmt_id),
         Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
-      ) && pinned(|| {
-        self.try_exec_admin_dml(AdminDmlReq {
-          parsed,
-          stmt_id,
-          param_li: &param_li,
-          budget,
-          result_fmt_li,
+      ) {
+        let admin_res = pinned(|| {
+          self.try_exec_admin_dml(AdminDmlReq {
+            parsed,
+            stmt_id,
+            param_li: &param_li,
+            budget,
+            result_fmt_li,
+          })
         })
-      })
-      .await?
-      {
-        return Ok(());
+        .await;
+        match admin_res {
+          Ok(true) => return Ok(()),
+          Ok(false) => {}
+          Err(diag) => {
+            if self.txn.state == TransactionStatus::InTransaction {
+              let _ = pinned(|| self.abort_statement()).await;
+            }
+            return Err(diag);
+          }
+        }
       }
 
       if matches!(

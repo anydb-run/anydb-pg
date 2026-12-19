@@ -113,14 +113,15 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
 
       if let Some((parsed, stmt_id)) = stmt_entry {
-        if self.txn.read_only
-          && self.txn.state == TransactionStatus::InTransaction
-          && ast_writes(parsed, stmt_id)
-        {
-          return Err(pg_error(
+        if self.admin_read_only() && ast_writes(parsed, stmt_id) {
+          let diag = pg_error(
             "25006",
             "cannot execute a write statement in a read-only transaction",
-          ));
+          );
+          if self.txn.state == TransactionStatus::InTransaction {
+            let _ = pinned(|| self.abort_statement()).await;
+          }
+          return Err(diag);
         }
 
         match parsed.stmt(stmt_id) {
@@ -318,7 +319,14 @@ impl<B: KvClient> EmbedSqlSession<B> {
           }
         }
 
-        if pinned(|| {
+        if let Err(diag) = self.reject_admin_cte_write(parsed, stmt_id) {
+          if self.txn.state == TransactionStatus::InTransaction {
+            let _ = pinned(|| self.abort_statement()).await;
+          }
+          return Err(diag);
+        }
+
+        let admin_func_res = pinned(|| {
           self.try_exec_admin_func(AdminFuncReq {
             parsed,
             stmt_id,
@@ -328,9 +336,16 @@ impl<B: KvClient> EmbedSqlSession<B> {
             result_fmt_li,
           })
         })
-        .await?
-        {
-          return Ok(());
+        .await;
+        match admin_func_res {
+          Ok(true) => return Ok(()),
+          Ok(false) => {}
+          Err(diag) => {
+            if self.txn.state == TransactionStatus::InTransaction {
+              let _ = pinned(|| self.abort_statement()).await;
+            }
+            return Err(diag);
+          }
         }
 
         if let Some(res) = try_exec_repl_pub_query(&self.engine, &self.identity.auth, text) {

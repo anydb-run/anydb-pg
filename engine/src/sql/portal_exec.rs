@@ -582,7 +582,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
               .await
             }
           };
-          result?;
+          self.abort_if_in_txn(result).await?;
           let built = PortalCache {
             col_name_li: take(&mut self.output.col_name_li),
             col_ty_li: take(&mut self.output.col_ty_li),

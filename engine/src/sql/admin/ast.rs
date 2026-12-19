@@ -1,13 +1,16 @@
 //! AST extraction and `RETURNING` projection helpers for `anydb.*` DML and calls.
 
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_pg_err::{SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_UNDEFINED_COLUMN};
+use anydb_pg_err::{
+  OidMap, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_UNDEFINED_COLUMN,
+};
 use anydb_pg_parser::{
-  AstArena, Expr, ExprAstId, InsertSource, InsertStmt, Literal, Node, NodeList, Parsed, UnaryOp,
-  UpdateStmt,
+  AstArena, DeleteStmt, Expr, ExprAstId, InsertSource, InsertStmt, Literal, Node, NodeList, Parsed,
+  UnaryOp, UpdateStmt,
 };
 use anydb_pg_proto::{PgResult, pg_error};
-use anydb_pg_sysview::RelationSpec;
+use anydb_pg_sysview::{ANYDB_SCHEMA, RelationSpec, relation_in};
 
 /// Scalar constant evaluated from an AST expression or positional parameter.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -68,20 +71,49 @@ impl ScalarVal {
   }
 }
 
-/// Returns lowercased table name if `relation` explicitly targets `anydb.<table>`.
-pub(super) fn resolve_admin_relation(arena: &AstArena<'_>, relation: NodeList) -> Option<String> {
+/// Returns the lowercased table name when `relation` resolves to `anydb.<table>`.
+///
+/// Qualified names must name the `anydb` schema directly. Unqualified names
+/// walk `search_li` in order: a local table in an earlier schema shadows the
+/// admin schema through `shadowed`, matching PostgreSQL name resolution.
+pub(super) fn resolve_admin_relation(
+  arena: &AstArena<'_>,
+  relation: NodeList,
+  search_li: &[String],
+  mut shadowed: impl FnMut(&str, &str) -> bool,
+) -> Option<String> {
   let slice = arena.list_slice(relation);
-  if slice.len() != 2 {
-    return None;
+  match slice {
+    [schema_id, table_id] => {
+      let (Node::Ident(schema), Node::Ident(table)) =
+        (arena.node(*schema_id), arena.node(*table_id))
+      else {
+        return None;
+      };
+      if !schema.as_str().eq_ignore_ascii_case(ANYDB_SCHEMA) {
+        return None;
+      }
+      relation_in(ANYDB_SCHEMA, table.as_str())?;
+      Some(table.as_str().to_ascii_lowercase())
+    }
+    [table_id] => {
+      let Node::Ident(table) = arena.node(*table_id) else {
+        return None;
+      };
+      let name = table.as_str().to_ascii_lowercase();
+      relation_in(ANYDB_SCHEMA, &name)?;
+      for schema in search_li {
+        if schema.eq_ignore_ascii_case(ANYDB_SCHEMA) {
+          return Some(name);
+        }
+        if shadowed(schema.as_str(), &name) {
+          return None;
+        }
+      }
+      None
+    }
+    _ => None,
   }
-  let (Node::Ident(schema), Node::Ident(table)) = (arena.node(slice[0]), arena.node(slice[1]))
-  else {
-    return None;
-  };
-  schema
-    .as_str()
-    .eq_ignore_ascii_case("anydb")
-    .then(|| table.as_str().to_ascii_lowercase())
 }
 
 pub(super) fn eval_scalar(
@@ -121,7 +153,7 @@ pub(super) fn eval_scalar(
         },
         UnaryOp::Not => Ok(ScalarVal::Bool(!inner.as_bool()?)),
         UnaryOp::BitNot | UnaryOp::Other(_) => Err(pg_error(
-          SQLSTATE_INVALID_PARAMETER_VALUE,
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
           "unsupported unary operator in anydb DML",
         )),
       }
@@ -156,9 +188,69 @@ pub(super) fn eval_scalar(
     }
     Expr::Cast { expr, .. } => eval_scalar(parsed, *expr, param_li),
     _ => Err(pg_error(
-      SQLSTATE_INVALID_PARAMETER_VALUE,
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
       "anydb DML requires literal or parameter expressions",
     )),
+  }
+}
+
+/// Collects the inferred PostgreSQL OIDs of `$n` parameters in one admin statement.
+pub(super) struct ParamTyCollector {
+  slot_li: Vec<Option<SqlType>>,
+}
+
+impl ParamTyCollector {
+  pub(super) const fn new() -> Self {
+    Self { slot_li: Vec::new() }
+  }
+
+  /// Assigns `ty` to every parameter occurring inside `expr_id` and validates
+  /// that the expression is one of the scalar forms the admin path evaluates.
+  pub(super) fn assign(
+    &mut self,
+    parsed: &Parsed<'_>,
+    expr_id: ExprAstId,
+    ty: SqlType,
+  ) -> PgResult<()> {
+    match parsed.expr(expr_id) {
+      Expr::Literal { .. } => Ok(()),
+      Expr::Unary { op, expr, .. } => {
+        if matches!(op, UnaryOp::BitNot | UnaryOp::Other(_)) {
+          return Err(pg_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "unsupported unary operator in anydb DML",
+          ));
+        }
+        self.assign(parsed, *expr, ty)
+      }
+      Expr::Cast { expr, .. } => self.assign(parsed, *expr, ty),
+      Expr::Param { id, .. } => {
+        let idx = id
+          .checked_sub(1)
+          .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "invalid parameter index"))?
+          as usize;
+        if self.slot_li.len() <= idx {
+          self.slot_li.resize(idx + 1, None);
+        }
+        if self.slot_li[idx].is_none() {
+          self.slot_li[idx] = Some(ty);
+        }
+        Ok(())
+      }
+      _ => Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "anydb DML requires literal or parameter expressions",
+      )),
+    }
+  }
+
+  /// Finishes inference, defaulting untyped slots to `text`.
+  pub(super) fn finish(self) -> Vec<u32> {
+    self
+      .slot_li
+      .into_iter()
+      .map(|ty| OidMap::oid(ty.unwrap_or(SqlType::Text)).0)
+      .collect()
   }
 }
 
@@ -184,17 +276,22 @@ fn col_ref_name(parsed: &Parsed<'_>, expr_id: ExprAstId) -> PgResult<String> {
   Ok(ident.as_str().to_ascii_lowercase())
 }
 
-/// Columns and value tuples extracted from an `INSERT ... VALUES` AST.
-pub(super) type InsertValues = (Vec<String>, Vec<Vec<ScalarVal>>);
+/// A column name paired with its value expression.
+pub(super) type ExprPair = (String, ExprAstId);
+/// Columns and value expression tuples extracted from an `INSERT ... VALUES` AST.
+pub(super) type InsertShape = (Vec<String>, Vec<Vec<ExprAstId>>);
+/// `SET` and `WHERE` equality shapes extracted from an `UPDATE` AST.
+pub(super) type UpdateShape = (Vec<ExprPair>, Vec<ExprPair>);
+/// Column indices, output names and output types for a `RETURNING` projection.
+pub(super) type ReturningSchema = (Vec<usize>, Vec<String>, Vec<SqlType>);
 /// Output schema and materialized rows for a `RETURNING` projection.
 pub(super) type ReturningRows = (Vec<String>, Vec<SqlType>, Vec<Vec<OwnedDatum>>);
 
-pub(super) fn extract_insert_rows(
+pub(super) fn insert_shape(
   parsed: &Parsed<'_>,
   ins: &InsertStmt<'_>,
   default_col_li: &[&str],
-  param_li: &[OwnedDatum],
-) -> PgResult<InsertValues> {
+) -> PgResult<InsertShape> {
   let col_li: Vec<String> = if ins.column_li.is_empty() {
     default_col_li
       .iter()
@@ -238,20 +335,64 @@ pub(super) fn extract_insert_rows(
         "VALUES row length does not match column count",
       ));
     }
-    let mut row = Vec::with_capacity(elem_slice.len());
-    for &expr_node in elem_slice {
-      row.push(eval_scalar(parsed, ExprAstId(expr_node.0), param_li)?);
-    }
-    out_li.push(row);
+    out_li.push(
+      elem_slice
+        .iter()
+        .map(|&expr_node| ExprAstId(expr_node.0))
+        .collect(),
+    );
   }
   Ok((col_li, out_li))
 }
 
-pub(super) fn extract_update_sets(
+pub(super) fn eval_insert_row(
   parsed: &Parsed<'_>,
-  upd: &UpdateStmt<'_>,
+  expr_li: &[ExprAstId],
+  param_li: &[OwnedDatum],
+) -> PgResult<Vec<ScalarVal>> {
+  expr_li
+    .iter()
+    .map(|&expr_id| eval_scalar(parsed, expr_id, param_li))
+    .collect()
+}
+
+pub(super) fn eval_expr_pair_li(
+  parsed: &Parsed<'_>,
+  pairs: &[ExprPair],
   param_li: &[OwnedDatum],
 ) -> PgResult<Vec<(String, ScalarVal)>> {
+  pairs
+    .iter()
+    .map(|(col, expr_id)| Ok((col.clone(), eval_scalar(parsed, *expr_id, param_li)?)))
+    .collect()
+}
+
+fn push_unique_pair(
+  out: &mut Vec<ExprPair>,
+  col: String,
+  expr_id: ExprAstId,
+  clause: &str,
+) -> PgResult<()> {
+  if out.iter().any(|(name, _)| name == &col) {
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      format!("duplicate {clause} condition on column `{col}`"),
+    ));
+  }
+  out.push((col, expr_id));
+  Ok(())
+}
+
+pub(super) fn update_shape(
+  parsed: &Parsed<'_>,
+  upd: &UpdateStmt<'_>,
+) -> PgResult<UpdateShape> {
+  if !upd.from_li.is_empty() {
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "UPDATE ... FROM is not supported on anydb.*",
+    ));
+  }
   let mut out = Vec::with_capacity(upd.set_li.len());
   for &id in parsed.arena.list_slice(upd.set_li) {
     let Node::Assign(assign) = parsed.arena.node(id) else {
@@ -261,20 +402,32 @@ pub(super) fn extract_update_sets(
       ));
     };
     let col = col_ref_name(parsed, assign.target)?;
-    let val = eval_scalar(parsed, assign.value, param_li)?;
-    out.push((col, val));
+    push_unique_pair(&mut out, col, assign.value, "SET")?;
   }
-  Ok(out)
+  let where_li = where_shape(parsed, upd.where_clause)?;
+  Ok((out, where_li))
 }
 
-pub(super) fn extract_where_eq(
+pub(super) fn delete_where_shape(
+  parsed: &Parsed<'_>,
+  del: &DeleteStmt<'_>,
+) -> PgResult<Vec<ExprPair>> {
+  if !del.using_li.is_empty() {
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "DELETE ... USING is not supported on anydb.*",
+    ));
+  }
+  where_shape(parsed, del.where_clause)
+}
+
+pub(super) fn where_shape(
   parsed: &Parsed<'_>,
   where_opt: Option<ExprAstId>,
-  param_li: &[OwnedDatum],
-) -> PgResult<Vec<(String, ScalarVal)>> {
+) -> PgResult<Vec<ExprPair>> {
   let mut out = Vec::new();
   if let Some(expr_id) = where_opt {
-    collect_where_conjunct(parsed, expr_id, param_li, &mut out)?;
+    collect_where_conjunct(parsed, expr_id, &mut out)?;
   }
   Ok(out)
 }
@@ -282,35 +435,38 @@ pub(super) fn extract_where_eq(
 fn collect_where_conjunct(
   parsed: &Parsed<'_>,
   expr_id: ExprAstId,
-  param_li: &[OwnedDatum],
-  out: &mut Vec<(String, ScalarVal)>,
+  out: &mut Vec<ExprPair>,
 ) -> PgResult<()> {
   match parsed.expr(expr_id) {
     Expr::Binary {
       op, left, right, ..
     } if op.eq_ignore_ascii_case("AND") => {
-      collect_where_conjunct(parsed, *left, param_li, out)?;
-      collect_where_conjunct(parsed, *right, param_li, out)?;
+      collect_where_conjunct(parsed, *left, out)?;
+      collect_where_conjunct(parsed, *right, out)?;
       Ok(())
     }
     Expr::Binary {
       op, left, right, ..
     } if op.as_str() == "=" => {
       if let Ok(col) = col_ref_name(parsed, *left) {
-        out.push((col, eval_scalar(parsed, *right, param_li)?));
-        Ok(())
+        if col_ref_name(parsed, *right).is_ok() {
+          return Err(pg_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "WHERE condition in anydb DML must compare a column with a literal/parameter",
+          ));
+        }
+        push_unique_pair(out, col, *right, "WHERE")
       } else if let Ok(col) = col_ref_name(parsed, *right) {
-        out.push((col, eval_scalar(parsed, *left, param_li)?));
-        Ok(())
+        push_unique_pair(out, col, *left, "WHERE")
       } else {
         Err(pg_error(
-          SQLSTATE_INVALID_PARAMETER_VALUE,
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
           "WHERE condition in anydb DML must compare a column with a literal/parameter",
         ))
       }
     }
     _ => Err(pg_error(
-      SQLSTATE_INVALID_PARAMETER_VALUE,
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
       "anydb DML WHERE only supports equality conjuncts (`col = val AND ...`)",
     )),
   }
@@ -332,15 +488,11 @@ pub(super) fn require_col<'a>(
   })
 }
 
-pub(super) fn project_returning(
+pub(super) fn returning_col_li(
   parsed: &Parsed<'_>,
   spec: &RelationSpec,
   returning_li: NodeList,
-  row_li: Vec<Vec<OwnedDatum>>,
-) -> PgResult<ReturningRows> {
-  if returning_li.is_empty() {
-    return Ok((Vec::new(), Vec::new(), Vec::new()));
-  }
+) -> PgResult<ReturningSchema> {
   let mut col_idx_li = Vec::new();
   let mut name_li = Vec::new();
   let mut ty_li = Vec::new();
@@ -385,6 +537,19 @@ pub(super) fn project_returning(
     name_li.push(out_name);
     ty_li.push(spec.col_li[idx].sql_type);
   }
+  Ok((col_idx_li, name_li, ty_li))
+}
+
+pub(super) fn project_returning(
+  parsed: &Parsed<'_>,
+  spec: &RelationSpec,
+  returning_li: NodeList,
+  row_li: Vec<Vec<OwnedDatum>>,
+) -> PgResult<ReturningRows> {
+  if returning_li.is_empty() {
+    return Ok((Vec::new(), Vec::new(), Vec::new()));
+  }
+  let (col_idx_li, name_li, ty_li) = returning_col_li(parsed, spec, returning_li)?;
   let projected = row_li
     .into_iter()
     .map(|row| {

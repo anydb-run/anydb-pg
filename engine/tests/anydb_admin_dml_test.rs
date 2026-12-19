@@ -4,7 +4,7 @@ use anydb_base::{DatabaseId, UserId};
 #[path = "support/mod.rs"]
 mod support;
 
-use std::{error, rc::Rc};
+use std::{error, rc::Rc, str::from_utf8};
 
 use anydb_admin_core::{
   AdminIdentity, Bill, BillAdminSpi, BillStatus, Decimal, FrozenAdminSpi, GroupAdminSpi,
@@ -73,6 +73,15 @@ async fn exec_ok(
   run_sql(session, sql)
     .await
     .map(|(rows, _)| rows)
+    .map_err(|(state, msg)| format!("sql `{sql}` failed ({state}): {msg}").into())
+}
+
+async fn exec_with_tag(
+  session: &mut EmbedSqlSession<MockTiKvClient>,
+  sql: &str,
+) -> Result<(Vec<Vec<Option<String>>>, String), Box<dyn error::Error>> {
+  run_sql(session, sql)
+    .await
     .map_err(|(state, msg)| format!("sql `{sql}` failed ({state}): {msg}").into())
 }
 
@@ -675,16 +684,13 @@ use anydb_pg_proto::{
   ClientExchange, SCRAM_DEFAULT_ITERATION, ScramError, ServerExchange, ServerSecret,
 };
 
-fn admin_provision_engine(
-  cluster: &MockCluster,
-) -> Result<
-  (
-    Rc<EngineCtx<MockTiKvClient>>,
-    MockTiKvClient,
-    TiKvOrgStore<MockTiKvClient>,
-  ),
-  Box<dyn error::Error>,
-> {
+type ProvisionOut = (
+  Rc<EngineCtx<MockTiKvClient>>,
+  MockTiKvClient,
+  TiKvOrgStore<MockTiKvClient>,
+);
+
+fn admin_provision_engine(cluster: &MockCluster) -> Result<ProvisionOut, Box<dyn error::Error>> {
   let sys_cfg = AnyDbConfig {
     keyspace: String::from("anydb_sys_r10a10"),
     ..AnyDbConfig::default()
@@ -769,7 +775,7 @@ fn anydb_db_insert_provisions_real_pg_database_and_scram_login() -> TestResult {
       .expect("dedicated database role");
     assert_eq!(role.name.as_str(), format!("db_{db_raw}"));
     let verifier = role.scram_verifier().expect("scram verifier").to_vec();
-    let secret = ServerSecret::parse(std::str::from_utf8(&verifier)?)?;
+    let secret = ServerSecret::parse(from_utf8(&verifier)?)?;
     assert!(secret.iteration_count() >= SCRAM_DEFAULT_ITERATION);
 
     let mut server = ServerExchange::with_nonce_text(&secret, "server-nonce")?;
@@ -1231,7 +1237,7 @@ fn r10a11_admin_sql_txn_readonly_extended_and_dml_semantics() -> TestResult {
     assert!(rows.is_empty());
 
     // Zero-match UPDATE/DELETE report zero and never upsert a missing group.
-    let (rows, tag) = run_sql(
+    let (rows, tag) = exec_with_tag(
       &mut plat_sess,
       "UPDATE anydb.cpu_group SET cpu_ms = 1 WHERE group_id = 4242 RETURNING group_id",
     )
@@ -1239,7 +1245,7 @@ fn r10a11_admin_sql_txn_readonly_extended_and_dml_semantics() -> TestResult {
     assert_eq!(tag, "UPDATE 0");
     assert!(rows.is_empty());
     assert!(engine.admin_plane().get_group(4242, budget).await?.is_none());
-    let (rows, tag) = run_sql(
+    let (rows, tag) = exec_with_tag(
       &mut plat_sess,
       "DELETE FROM anydb.cpu_group WHERE group_id = 4242 RETURNING group_id",
     )
@@ -1319,7 +1325,7 @@ fn r10a11_admin_sql_txn_readonly_extended_and_dml_semantics() -> TestResult {
 
     // search_path = anydb routes unqualified DML to the admin plane.
     exec_ok(&mut plat_sess, "SET search_path = anydb").await?;
-    let (rows, tag) = run_sql(
+    let (rows, tag) = exec_with_tag(
       &mut plat_sess,
       "INSERT INTO cpu_group (group_id, cpu_ms) VALUES (51, 9000) RETURNING group_id",
     )
@@ -1335,7 +1341,7 @@ fn r10a11_admin_sql_txn_readonly_extended_and_dml_semantics() -> TestResult {
         .cpu_ms,
       9000
     );
-    let (_, tag) = run_sql(&mut plat_sess, "DELETE FROM cpu_group WHERE group_id = 51").await?;
+    let (_, tag) = exec_with_tag(&mut plat_sess, "DELETE FROM cpu_group WHERE group_id = 51").await?;
     assert_eq!(tag, "DELETE 1");
     exec_ok(&mut plat_sess, "RESET search_path").await?;
 
