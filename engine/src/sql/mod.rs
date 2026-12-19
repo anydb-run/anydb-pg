@@ -33,7 +33,7 @@ use std::{borrow::Cow, rc::Rc, time::Instant};
 
 pub(crate) use anydb_base::cold_pin as pinned;
 use anydb_base::{
-  ColId, DatabaseId, Datum, EffectiveTimeout, EngineKind, Oid, OrgId, OwnedDatum, RoleId,
+  ColId, Datum, EffectiveTimeout, EngineKind, Oid, OwnedDatum, RoleId,
   RoleScope, SchemaId, SqlType, TableId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind,
   Tso, UsageSlice,
   cpu::{self, CpuMeter},
@@ -100,7 +100,7 @@ use self::{
   repl_pub::try_exec_repl_pub_query,
 };
 use crate::{
-  engine::{EmbedCatalog, EngineCtx, OrgCatalog, SequenceEvalGuard},
+  engine::{EmbedCatalog, EngineCtx, SequenceEvalGuard},
   plugin_txn::{DbUndoOp, PluginTxnState},
   tier2::{AfterTriggerState, GinDocAllocator, GinOp, GinPending, GinWriteCtx, Tier2Error},
 };
