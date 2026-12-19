@@ -1,10 +1,11 @@
 use super::*;
+use super::copy_publisher::{CopyColumn, CopyPublisher, copy_initial_table, text_copy_frames};
 use crate::support;
+use std::io;
 
-#[test]
-fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+#[hio::test]
+async fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> io::Result<()> {
+  let body: TestResult = async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
@@ -86,12 +87,24 @@ fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestR
     )
     .with_tier2(engine.tier2.clone_repl_handle());
 
-    sink.relation(&rel).await?;
-    sink.begin(42).await?;
-    sink
-      .copy_row(b"5\thello\\tworld\\npart1\n150\t\\N\n")
-      .await?;
-    sink.commit(0).await?;
+    let applied = copy_initial_table(
+      &mut sink,
+      CopyPublisher {
+        rel_id: rel.rel_id,
+        schema: String::from("public"),
+        table: String::from("p_docs"),
+        replica_identity: b'd',
+        col_li: vec![
+          CopyColumn::new(1, "id", 20, true),
+          CopyColumn::new(2, "body", 25, false),
+        ],
+        dynamic_li: Vec::new(),
+        binary: false,
+        frames: text_copy_frames(&[b"5\thello\\tworld\\npart1\n150\t\\N\n"]),
+      },
+    )
+    .await?;
+    assert_eq!(applied, 2);
 
     let lo_row_li = run_sql(&mut session, "SELECT id, body FROM p_docs_lo ORDER BY id").await?;
     assert_eq!(
@@ -159,14 +172,14 @@ fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestR
         .is_empty()
     );
     Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
+  }
+  .await;
+  body.map_err(|err| io::Error::other(err.to_string()))
 }
 
-#[test]
-fn r10p16_truncate_pages_through_a_large_table() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+#[hio::test]
+async fn r10p16_truncate_pages_through_a_large_table() -> io::Result<()> {
+  let body: TestResult = async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
@@ -216,15 +229,28 @@ fn r10p16_truncate_pages_through_a_large_table() -> TestResult {
       Rc::clone(engine.probe().auto_id),
     )
     .with_tier2(engine.tier2.clone_repl_handle());
-    sink.relation(&rel).await?;
-
     let mut copy = String::new();
     for id in 1..=1100 {
       copy.push_str(&format!("{id}\t{id}\n"));
     }
-    sink.begin(1).await?;
-    sink.copy_row(copy.as_bytes()).await?;
-    sink.commit(0).await?;
+    let applied = copy_initial_table(
+      &mut sink,
+      CopyPublisher {
+        rel_id: rel.rel_id,
+        schema: String::from("public"),
+        table: String::from("r10p16_big"),
+        replica_identity: b'd',
+        col_li: vec![
+          CopyColumn::new(1, "id", 20, true),
+          CopyColumn::new(2, "v", 20, false),
+        ],
+        dynamic_li: Vec::new(),
+        binary: false,
+        frames: text_copy_frames(&[copy.as_bytes()]),
+      },
+    )
+    .await?;
+    assert_eq!(applied, 1100);
     let rows = run_sql(&mut session, "SELECT count(*) FROM r10p16_big").await?;
     assert_eq!(cell_txt(&rows[0], 0), "1100");
 
@@ -234,6 +260,7 @@ fn r10p16_truncate_pages_through_a_large_table() -> TestResult {
     let rows = run_sql(&mut session, "SELECT count(*) FROM r10p16_big").await?;
     assert_eq!(cell_txt(&rows[0], 0), "0");
     Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
+  }
+  .await;
+  body.map_err(|err| io::Error::other(err.to_string()))
 }

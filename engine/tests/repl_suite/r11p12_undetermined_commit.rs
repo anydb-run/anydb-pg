@@ -1,0 +1,222 @@
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
+use anydb_kv::KvError;
+use anydb_kv_mock::MockCluster;
+use anydb_pg_engine::engine::SubscriptionSyncState;
+
+use super::*;
+use crate::support::{self, SimEngine};
+
+fn sub_relation() -> InboundRelation {
+  InboundRelation {
+    rel_id: 812,
+    nspname: String::from("public"),
+    relname: String::from("r11p12_tbl"),
+    replica_identity: b'd',
+    col_li: vec![
+      InboundColumn {
+        name: String::from("id"),
+        flag: COLUMN_FLAG_PART_OF_KEY,
+        remote_oid: 20,
+        type_modifier: -1,
+        sql_type: Some(SqlType::Int8),
+        elem_type: None,
+      },
+      InboundColumn {
+        name: String::from("v"),
+        flag: 0,
+        remote_oid: 20,
+        type_modifier: -1,
+        sql_type: Some(SqlType::Int8),
+        elem_type: None,
+      },
+    ],
+  }
+}
+
+fn sub_row(id: i64, v: i64) -> InboundRow {
+  InboundRow {
+    value_li: vec![
+      Some(id.to_string().into_bytes()),
+      Some(v.to_string().into_bytes()),
+    ],
+    binary_li: vec![false, false],
+  }
+}
+
+type TestResult2<T> = Result<T, Box<dyn error::Error>>;
+
+async fn load_sync_state(
+  engine: &EngineCtx<MockTiKvClient>,
+  key: &[u8],
+) -> TestResult2<Option<SubscriptionSyncState>> {
+  let raw = engine
+    .probe()
+    .kv
+    .get_raw(key, TimeoutBudget::empty())
+    .await?;
+  raw
+    .map(|raw| SubscriptionSyncState::decode(&raw).map_err(|err| err.to_string().into()))
+    .transpose()
+}
+
+fn new_sink(
+  engine: &EngineCtx<MockTiKvClient>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  key: Vec<u8>,
+  state: SubscriptionSyncState,
+) -> EmbedInboundSink<MockTiKvClient> {
+  EmbedInboundSink::new(
+    InboundSinkStorage {
+      backend: engine.backend.clone(),
+    },
+    Rc::clone(engine.probe().dir),
+    org_id,
+    db_id,
+    Rc::clone(engine.probe().auto_id),
+  )
+  .with_tier2(engine.tier2.clone_repl_handle())
+  .with_subscription_sync(key, state)
+}
+
+async fn setup() -> TestResult2<(
+  Rc<EngineCtx<MockTiKvClient>>,
+  EmbedSqlSession<MockTiKvClient>,
+  OrgId,
+  DatabaseId,
+  MockCluster,
+)> {
+  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+  let (org, database, role) = engine
+    .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+    .await?;
+  let auth = auth_lookup(org.clone(), database.clone(), role)
+    .identity
+    .clone();
+  let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+  run_sql(
+    &mut session,
+    "CREATE TABLE r11p12_tbl (id int8 PRIMARY KEY, v int8)",
+  )
+  .await?;
+  let cluster = engine.sim_cluster().ok_or("missing mock cluster")?;
+  Ok((engine, session, org.org_id, database.db_id, cluster))
+}
+
+#[test]
+fn r11p12_committed_reply_loss_resumes_from_durable_position() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, mut session, org_id, db_id, cluster) = setup().await?;
+    cluster.set_one_pc(false);
+    let key = b"r11p12_committed_sync".to_vec();
+    let rel = sub_relation();
+    let mut sink = new_sink(
+      &engine,
+      org_id,
+      db_id,
+      key.clone(),
+      SubscriptionSyncState::default(),
+    );
+    sink.relation(&rel).await?;
+    sink.begin(1).await?;
+    sink.insert(&rel, &sub_row(1, 10)).await?;
+    cluster.inject_commit_reply_loss(KvError::RegionError("lost commit reply"));
+    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
+    sink.commit(0x20).await?;
+    sink.abort().await?;
+
+    let persisted = load_sync_state(&engine, &key)
+      .await?
+      .ok_or("sync row missing after confirmed commit")?;
+    assert_eq!(persisted.applied_lsn, 0x20);
+    assert_eq!(sink.refresh_subscription_sync().await?, Some(0x20));
+    let rows = run_sql(&mut session, "SELECT count(*) FROM r11p12_tbl").await?;
+    assert_eq!(cell_txt(&rows[0], 0), "1");
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r11p12_deterministic_failure_replays_once_and_succeeds() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, mut session, org_id, db_id, cluster) = setup().await?;
+    cluster.set_one_pc(false);
+    let key = b"r11p12_failed_sync".to_vec();
+    let rel = sub_relation();
+    let mut sink = new_sink(
+      &engine,
+      org_id,
+      db_id,
+      key.clone(),
+      SubscriptionSyncState::default(),
+    );
+    sink.relation(&rel).await?;
+    sink.begin(1).await?;
+    sink.insert(&rel, &sub_row(1, 10)).await?;
+    cluster.inject_prewrite_error(KvError::Conflict);
+    assert!(sink.commit(0x20).await.is_err());
+    sink.abort().await?;
+    assert!(load_sync_state(&engine, &key).await?.is_none());
+
+    let persisted = sink
+      .refresh_subscription_sync()
+      .await?
+      .ok_or("failed commit did not resume")?;
+    assert_eq!(persisted, 0);
+    sink.begin(1).await?;
+    sink.insert(&rel, &sub_row(1, 10)).await?;
+    sink.commit(0x20).await?;
+    let after = load_sync_state(&engine, &key)
+      .await?
+      .ok_or("sync row missing after replay commit")?;
+    assert_eq!(after.applied_lsn, 0x20);
+    let rows = run_sql(&mut session, "SELECT count(*) FROM r11p12_tbl").await?;
+    assert_eq!(cell_txt(&rows[0], 0), "1");
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r11p12_undetermined_commit_stops_replay_across_restart() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, _session, org_id, db_id, cluster) = setup().await?;
+    cluster.set_one_pc(false);
+    let key = b"r11p12_pending_sync".to_vec();
+    let rel = sub_relation();
+    let mut sink = new_sink(
+      &engine,
+      org_id,
+      db_id,
+      key.clone(),
+      SubscriptionSyncState::default(),
+    );
+    sink.relation(&rel).await?;
+    sink.begin(1).await?;
+    sink.insert(&rel, &sub_row(1, 10)).await?;
+    cluster.inject_prewrite_error(KvError::Undetermined);
+    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
+    assert!(sink.commit(0x20).await.is_err());
+    sink.abort().await?;
+    assert!(load_sync_state(&engine, &key).await?.is_none());
+    assert_eq!(sink.refresh_subscription_sync().await?, None);
+    assert!(sink.begin(1).await.is_err());
+
+    drop(sink);
+    let mut restarted = new_sink(
+      &engine,
+      org_id,
+      db_id,
+      key,
+      SubscriptionSyncState::default(),
+    );
+    assert_eq!(restarted.refresh_subscription_sync().await?, None);
+    assert!(restarted.begin(1).await.is_err());
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

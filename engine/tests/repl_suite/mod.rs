@@ -83,6 +83,7 @@ fn push_pgoutput_frame(msg: &PgOutputMsg<'_>) -> Vec<u8> {
 }
 
 mod backend;
+mod copy_publisher;
 mod inbound;
 mod partition;
 mod pgadmin;
@@ -91,4 +92,5 @@ mod publisher;
 mod r9p7_sub_state;
 mod r9p7b_hnsw_sync;
 mod r11p3_stream_disconnect;
+mod r11p12_undetermined_commit;
 mod repl_trigger;

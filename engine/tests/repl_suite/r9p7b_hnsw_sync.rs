@@ -1,5 +1,7 @@
 use super::*;
+use super::copy_publisher::{CopyColumn, CopyPublisher, copy_initial_table, text_copy_frames};
 use crate::support;
+use std::io;
 
 fn hnsw_relation() -> InboundRelation {
   InboundRelation {
@@ -55,10 +57,10 @@ async fn nearest_id(
   )
 }
 
-#[test]
-fn r9p7b_inbound_sink_syncs_hnsw_on_copy_incremental_and_failed_rollback() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+#[hio::test]
+async fn r9p7b_inbound_sink_syncs_hnsw_on_copy_incremental_and_failed_rollback()
+-> io::Result<()> {
+  let body: TestResult = async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
@@ -92,12 +94,26 @@ fn r9p7b_inbound_sink_syncs_hnsw_on_copy_incremental_and_failed_rollback() -> Te
     )
     .with_tier2(engine.tier2.clone_repl_handle())
     .with_trigger_host(Rc::clone(&engine), auth);
-    sink.relation(&rel).await?;
 
     // Initial COPY rows reach both the base table and the HNSW graph.
-    sink.begin(1).await?;
-    sink.copy_row(b"1\t[1,0,0]\n2\t[0,1,0]\n").await?;
-    sink.commit(0).await?;
+    let applied = copy_initial_table(
+      &mut sink,
+      CopyPublisher {
+        rel_id: rel.rel_id,
+        schema: String::from("public"),
+        table: String::from("r9p7b_vec"),
+        replica_identity: b'd',
+        col_li: vec![
+          CopyColumn::new(1, "id", 20, true),
+          CopyColumn::new(2, "emb", 9101, false),
+        ],
+        dynamic_li: vec![(9101, String::from("vector"))],
+        binary: false,
+        frames: text_copy_frames(&[b"1\t[1,0,0]\n2\t[0,1,0]\n"]),
+      },
+    )
+    .await?;
+    assert_eq!(applied, 2);
     assert_eq!(
       nearest_id(&mut session, "[1,0,0]").await?.as_deref(),
       Some("1")
@@ -197,6 +213,7 @@ fn r9p7b_inbound_sink_syncs_hnsw_on_copy_incremental_and_failed_rollback() -> Te
       Some("6")
     );
     Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
+  }
+  .await;
+  body.map_err(|err| io::Error::other(err.to_string()))
 }

@@ -226,68 +226,6 @@ impl PgReplSubscriber {
     self.query(&query).await.map(|_| ())
   }
 
-  /// Streams one initial `COPY` query into `sink`.
-  pub async fn copy_initial<S: InboundSink>(&mut self, query: &str, sink: &mut S) -> Result<()> {
-    sink.set_session_replication_role(true).await?;
-    let mut batch = CopyBatch::begin(sink).await?;
-    let mut body = query.as_bytes().to_vec();
-    body.push(0);
-    self
-      .client
-      .stream_mut()
-      .write_frame(b'Q', &body)
-      .await
-      .map_err(|err| Error::Backend(err.to_string()))?;
-    self
-      .client
-      .flush()
-      .await
-      .map_err(|err| Error::Backend(err.to_string()))?;
-    let mut err_msg: Option<String> = None;
-    let copy_res: Result<()> = async {
-      loop {
-        let Some(frame) = self
-          .client
-          .stream_mut()
-          .read_frame()
-          .await
-          .map_err(|err| Error::Backend(err.to_string()))?
-        else {
-          return Err(Error::Protocol("COPY stream ended unexpectedly".into()));
-        };
-        match frame.tag {
-          b'd' if err_msg.is_none() => {
-            sink.copy_row(frame.body).await?;
-            batch.account(sink, frame.body.len()).await?;
-          }
-          b'Z' => {
-            return match err_msg {
-              Some(msg) => Err(Error::Protocol(msg)),
-              None => Ok(()),
-            };
-          }
-          b'E' => err_msg = Some(error_text(frame.body)),
-          // CopyOutResponse, CommandComplete, RowDescription, DataRow,
-          // NoticeResponse and ParameterStatus carry no state for this path.
-          b'H' | b'C' | b'T' | b'N' | b'S' | b'A' => {}
-          tag => {
-            return Err(Error::Protocol(format!(
-              "unexpected message 0x{tag:02x} during COPY"
-            )));
-          }
-        }
-      }
-    }
-    .await;
-    match copy_res {
-      Ok(()) => batch.finish(sink).await,
-      Err(err) => {
-        let _ = sink.abort().await;
-        Err(err)
-      }
-    }
-  }
-
   /// Sends `START_REPLICATION ... LOGICAL` with `origin 'none'`.
   pub async fn start_replication(&mut self, start_lsn: u64) -> Result<()> {
     let publication = if self.cfg.publication_li.is_empty() {

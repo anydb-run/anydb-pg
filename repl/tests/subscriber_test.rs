@@ -98,10 +98,6 @@ impl InboundSink for TwoPhaseSink {
     Ok(None)
   }
 
-  async fn copy_row(&mut self, _raw: &[u8]) -> Result<()> {
-    Ok(())
-  }
-
   async fn set_session_replication_role(&mut self, _replica: bool) -> Result<()> {
     Ok(())
   }

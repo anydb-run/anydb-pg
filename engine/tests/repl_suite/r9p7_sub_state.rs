@@ -2,7 +2,9 @@ use anydb_base::{DatabaseId, OrgId};
 use anydb_pg_engine::engine::{SubTablePhase, SubscriptionSyncState, subscription_state_key};
 
 use super::*;
+use super::copy_publisher::{CopyColumn, CopyPublisher, copy_initial_table, text_copy_frames};
 use crate::support;
+use std::io;
 
 fn sub_relation() -> InboundRelation {
   InboundRelation {
@@ -77,10 +79,10 @@ fn new_sink(
   .with_subscription_sync(key, state)
 }
 
-#[test]
-fn r9p7_subscription_sync_state_persists_and_skips_ready_copy_after_restart() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
+#[hio::test]
+async fn r9p7_subscription_sync_state_persists_and_skips_ready_copy_after_restart()
+-> io::Result<()> {
+  let body: TestResult = async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
@@ -121,11 +123,25 @@ fn r9p7_subscription_sync_state_persists_and_skips_ready_copy_after_restart() ->
       state_key.clone(),
       SubscriptionSyncState::default(),
     );
-    sink.relation(&rel).await?;
     sink.begin_table_copy("public", "r9p7_sub_tbl");
-    sink.begin(1).await?;
-    sink.copy_row(b"1\t10\n2\t20\n").await?;
-    sink.commit(0).await?;
+    let applied = copy_initial_table(
+      &mut sink,
+      CopyPublisher {
+        rel_id: rel.rel_id,
+        schema: String::from("public"),
+        table: String::from("r9p7_sub_tbl"),
+        replica_identity: b'd',
+        col_li: vec![
+          CopyColumn::new(1, "id", 20, true),
+          CopyColumn::new(2, "v", 20, false),
+        ],
+        dynamic_li: Vec::new(),
+        binary: false,
+        frames: text_copy_frames(&[b"1\t10\n2\t20\n"]),
+      },
+    )
+    .await?;
+    assert_eq!(applied, 2);
     let in_copy = load_sync_state(&engine, &state_key)
       .await?
       .ok_or("sync state row was not persisted with the copy transaction")?;
@@ -220,8 +236,9 @@ fn r9p7_subscription_sync_state_persists_and_skips_ready_copy_after_restart() ->
     raw.push(0);
     assert!(SubscriptionSyncState::decode(&raw).is_err());
     Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
+  }
+  .await;
+  body.map_err(|err| io::Error::other(err.to_string()))
 }
 
 #[test]

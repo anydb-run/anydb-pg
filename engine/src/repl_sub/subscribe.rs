@@ -116,9 +116,7 @@ async fn run_subscription_loop<B: KvClient>(
   let mut copy_pending = entry.copy_data;
   let mut create_slot_pending = entry.create_slot;
   let mut recreate_slot = false;
-  let mut start_lsn = sink
-    .subscription_sync()
-    .map_or(0, |state| state.applied_lsn);
+  let mut start_lsn: u64;
   let mut init_fail_cnt = 0_u32;
   // Bounded jitter spreads reconnects of independent subscriptions instead of
   // waking every worker on the same fixed 200/250 ms edge.
@@ -128,6 +126,28 @@ async fn run_subscription_loop<B: KvClient>(
   // must be resumed once it returns, so every wait races the subscription's
   // abort token and only that token can end the loop.
   while !abort.is_aborted() {
+    // The durable sync row is the only source of truth for both the receive
+    // cursor and the apply cursor. An unresolved commit yields `None` so the
+    // worker neither requests a replay nor acknowledges new progress.
+    match sink.refresh_subscription_sync().await {
+      Ok(Some(lsn)) => start_lsn = lsn,
+      Ok(None) => {
+        if wait_or_abort(&abort, retry_backoff.next_delay()).await {
+          break;
+        }
+        continue;
+      }
+      Err(err) => {
+        warn!(
+          "subscription `{}` durable sync refresh failed: {err}",
+          entry.name
+        );
+        if wait_or_abort(&abort, retry_backoff.next_delay()).await {
+          break;
+        }
+        continue;
+      }
+    }
     let mut sub = match select(abort.aborted(), PgReplSubscriber::connect(cfg.clone())).await {
       Either::Left(()) => break,
       Either::Right(Ok(sub)) => {
@@ -271,7 +291,6 @@ async fn run_subscription_loop<B: KvClient>(
           if entry.create_slot && !create_slot_pending {
             recreate_slot = true;
             create_slot_pending = true;
-            start_lsn = 0;
             sink.reset_subscription_sync();
             if let Err(persist_err) = sink.persist_subscription_sync().await {
               warn!(
@@ -296,7 +315,6 @@ async fn run_subscription_loop<B: KvClient>(
       if entry.create_slot {
         recreate_slot = true;
         create_slot_pending = true;
-        start_lsn = 0;
         sink.reset_subscription_sync();
         if let Err(persist_err) = sink.persist_subscription_sync().await {
           warn!(
@@ -324,9 +342,6 @@ async fn run_subscription_loop<B: KvClient>(
     }
 
     let res = sub.run(&mut sink, &abort).await;
-    if sub.applied_lsn() > start_lsn {
-      start_lsn = sub.applied_lsn();
-    }
     if abort.is_aborted() {
       break;
     }

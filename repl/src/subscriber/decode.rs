@@ -152,9 +152,6 @@ pub trait InboundSink {
     key: &InboundRow,
   ) -> impl Future<Output = Result<Option<InboundRow>>>;
 
-  /// Applies one row of the initial `COPY` stream.
-  fn copy_row(&mut self, raw: &[u8]) -> impl Future<Output = Result<()>>;
-
   /// Sets `session_replication_role = replica`.
   fn set_session_replication_role(&mut self, replica: bool) -> impl Future<Output = Result<()>>;
 

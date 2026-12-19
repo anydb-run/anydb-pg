@@ -230,10 +230,6 @@ impl InboundSink for RecordingSink {
     Ok(self.existing.clone())
   }
 
-  async fn copy_row(&mut self, _raw: &[u8]) -> Result<()> {
-    Ok(())
-  }
-
   async fn set_session_replication_role(&mut self, replica: bool) -> Result<()> {
     self.role_replica = replica;
     Ok(())

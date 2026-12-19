@@ -19,7 +19,7 @@ use anydb_pg_proto::{DynamicOidMap, PgOutputVersion, encode_datum_text};
 use anydb_pg_repl::{
   Error as ReplError, InboundRelation, InboundRow, InboundSink, PgReplSubscriber,
   REPL_INBOUND_SOURCE, Result as ReplResult, SslMode, SubscriberCfg, TRUNCATE_CASCADE,
-  TRUNCATE_RESTART_IDENTITY, decode_inbound_row, parse_text_copy_line,
+  TRUNCATE_RESTART_IDENTITY, decode_inbound_row,
 };
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use anydb_trigger::ReplRole;
