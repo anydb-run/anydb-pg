@@ -378,13 +378,31 @@ fn update_overwrites_only_sent_columns_and_preserves_index() -> TestResult {
     );
     assert_eq!(update_log(&mut fx).await?.len(), 2);
 
-    // 4) A sent column whose tuple slot is absent keeps the stored value.
-    let missing_note_row = row_of(vec![
+    // 4) A wrong-width tuple is rejected before mapping and leaves the row
+    // untouched; a corrected retry still keeps the unpublished note value.
+    let wrong_width_row = row_of(vec![
       Some(b"1".to_vec()),
       Some(b"35".to_vec()),
     ]);
     sink.begin(40).await?;
-    sink.update(&rel_note, Some(&key_row(1)), &missing_note_row).await?;
+    assert!(
+      sink
+        .update(&rel_note, Some(&key_row(1)), &wrong_width_row)
+        .await
+        .is_err(),
+      "wrong-width update tuple must fail"
+    );
+    sink.abort().await?;
+    assert_eq!(
+      table_row(&mut fx, TABLE, 1).await?,
+      (String::from("30"), String::from("77"))
+    );
+    assert_eq!(
+      index_key_li(&fx.engine, fx.org_id, fx.db_id, TABLE, NOTE_INDEX).await?,
+      key_before
+    );
+    sink.begin(41).await?;
+    sink.update(&rel, Some(&key_row(1)), &full_row(1, 35)).await?;
     sink.commit(49).await?;
     assert_eq!(table_row(&mut fx, TABLE, 1).await?, (String::from("35"), String::from("77")));
     assert_eq!(

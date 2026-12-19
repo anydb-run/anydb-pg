@@ -74,6 +74,44 @@ fn target_column<'a>(
     })
 }
 
+/// One relation column resolved to its exact target column and decoded value.
+struct MappedValue<'a> {
+  /// Exact-match target column.
+  target: &'a anydb_catalog::ColumnMeta,
+  /// Decoded inbound value; `OwnedDatum::Null` represents an explicit SQL NULL.
+  datum: OwnedDatum,
+}
+
+/// Decodes one full-width inbound row and pairs every relation column
+/// descriptor with its exact-match target column and decoded value.
+fn decode_mapped_row<'a>(
+  meta: &'a TableMeta,
+  relation: &InboundRelation,
+  row: &InboundRow,
+  oid_map: &DynamicOidMap,
+) -> ReplResult<Vec<MappedValue<'a>>> {
+  let width = row.value_li.len();
+  if width != relation.col_li.len() {
+    return Err(ReplError::Protocol(format!(
+      "replica tuple width {width} does not match {} relation columns",
+      relation.col_li.len()
+    )));
+  }
+  let target_li = relation
+    .col_li
+    .iter()
+    .map(|col| target_column(meta, relation, &col.name))
+    .collect::<ReplResult<Vec<_>>>()?;
+  let decoded_li = decode_inbound_row(relation, row, oid_map)?;
+  Ok(
+    target_li
+      .into_iter()
+      .zip(decoded_li)
+      .map(|(target, datum)| MappedValue { target, datum })
+      .collect(),
+  )
+}
+
 /// Builds a catalog-order image from column-keyed row values.
 pub(super) fn image_of_pairs(meta: &TableMeta, val_li: &[(ColId, OwnedDatum)]) -> RowImage {
   let mut values = Vec::with_capacity(meta.column_li.len());
@@ -396,23 +434,20 @@ impl<B: KvClient> EmbedInboundSink<B> {
     row: &InboundRow,
     meta: &TableMeta,
   ) -> ReplResult<Vec<(ColId, OwnedDatum)>> {
-    let mut out = Vec::new();
+    let key_idx_li = relation.key_index_li();
     if row.value_li.len() == relation.col_li.len() {
-      let decoded_li = decode_inbound_row(relation, row, &self.oid_map)?;
-      for idx in relation.key_index_li() {
-        let rel_col = relation
-          .col_li
-          .get(idx)
-          .ok_or_else(|| ReplError::Protocol(String::from("missing identity column descriptor")))?;
-        let target = target_column(meta, relation, &rel_col.name)?;
-        let raw_datum = decoded_li.get(idx).cloned().unwrap_or(OwnedDatum::Null);
-        let coerced = coerce_for_column(target, raw_datum)
+      let mapped_li = decode_mapped_row(meta, relation, row, &self.oid_map)?;
+      let mut out = Vec::with_capacity(key_idx_li.len());
+      for idx in key_idx_li {
+        let mapped = mapped_li.get(idx).ok_or_else(|| {
+          ReplError::Protocol(String::from("missing identity column descriptor"))
+        })?;
+        let coerced = coerce_for_column(mapped.target, mapped.datum.clone())
           .map_err(|diag| ReplError::Hook(diag.message.to_string()))?;
-        out.push((target.col_id, coerced));
+        out.push((mapped.target.col_id, coerced));
       }
       return Ok(out);
     }
-    let key_idx_li = relation.key_index_li();
     if key_idx_li.len() != row.value_li.len() {
       return Err(ReplError::Protocol(format!(
         "replica key tuple width {} does not match {} key columns",
@@ -435,12 +470,12 @@ impl<B: KvClient> EmbedInboundSink<B> {
       replica_identity: relation.replica_identity,
       col_li: key_col_li,
     };
-    let decoded_li = decode_inbound_row(&key_rel, row, &self.oid_map)?;
-    for (key_col, datum) in key_rel.col_li.iter().zip(decoded_li) {
-      let target = target_column(meta, relation, &key_col.name)?;
-      let coerced = coerce_for_column(target, datum)
+    let mapped_li = decode_mapped_row(meta, &key_rel, row, &self.oid_map)?;
+    let mut out = Vec::with_capacity(mapped_li.len());
+    for mapped in mapped_li {
+      let coerced = coerce_for_column(mapped.target, mapped.datum)
         .map_err(|diag| ReplError::Hook(diag.message.to_string()))?;
-      out.push((target.col_id, coerced));
+      out.push((mapped.target.col_id, coerced));
     }
     Ok(out)
   }
@@ -452,10 +487,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
     row: &InboundRow,
     meta: &TableMeta,
   ) -> ReplResult<Vec<(ColId, OwnedDatum)>> {
-    for col in &relation.col_li {
-      target_column(meta, relation, &col.name)?;
-    }
-    let decoded_li = decode_inbound_row(relation, row, &self.oid_map)?;
+    let mapped_li = decode_mapped_row(meta, relation, row, &self.oid_map)?;
     let mut val_li: Vec<(ColId, OwnedDatum)> = Vec::with_capacity(meta.column_li.len());
     for col_meta in &meta.column_li {
       if col_meta.dropped {
@@ -467,13 +499,11 @@ impl<B: KvClient> EmbedInboundSink<B> {
         val_li.push((col_meta.col_id, OwnedDatum::Null));
         continue;
       }
-      let matched = relation
-        .col_li
+      let matched = mapped_li
         .iter()
-        .enumerate()
-        .find(|(_, c)| c.name == col_meta.name.as_str());
-      let datum = match matched.and_then(|(idx, _)| decoded_li.get(idx).cloned()) {
-        Some(raw_datum) => coerce_for_column(col_meta, raw_datum)
+        .find(|mapped| mapped.target.col_id == col_meta.col_id);
+      let datum = match matched {
+        Some(mapped) => coerce_for_column(col_meta, mapped.datum.clone())
           .map_err(|diag| ReplError::Hook(diag.message.to_string()))?,
         None => {
           // Catalog defaults are stored as SQL expression text; parse them into
@@ -503,10 +533,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
     meta: &TableMeta,
     old_li: &[(ColId, OwnedDatum)],
   ) -> ReplResult<Vec<(ColId, OwnedDatum)>> {
-    for col in &relation.col_li {
-      target_column(meta, relation, &col.name)?;
-    }
-    let decoded_li = decode_inbound_row(relation, row, &self.oid_map)?;
+    let mapped_li = decode_mapped_row(meta, relation, row, &self.oid_map)?;
     let mut val_li = Vec::with_capacity(meta.column_li.len());
     for col_meta in &meta.column_li {
       if col_meta.dropped {
@@ -517,19 +544,13 @@ impl<B: KvClient> EmbedInboundSink<B> {
         // overwrites this placeholder from the final updated row.
         col_value(old_li, col_meta.col_id)
       } else {
-        let matched = relation
-          .col_li
+        let matched = mapped_li
           .iter()
-          .enumerate()
-          .find(|(_, c)| c.name == col_meta.name.as_str());
-        match matched.map(|(idx, _)| (idx, row.value_li.get(idx))) {
-          Some((idx, Some(Some(_)))) => {
-            let raw_datum = decoded_li.get(idx).cloned().unwrap_or(OwnedDatum::Null);
-            coerce_for_column(col_meta, raw_datum)
-              .map_err(|diag| ReplError::Hook(diag.message.to_string()))?
-          }
-          Some((_, Some(None))) => OwnedDatum::Null,
-          Some((_, None)) | None => col_value(old_li, col_meta.col_id),
+          .find(|mapped| mapped.target.col_id == col_meta.col_id);
+        match matched {
+          Some(mapped) => coerce_for_column(col_meta, mapped.datum.clone())
+            .map_err(|diag| ReplError::Hook(diag.message.to_string()))?,
+          None => col_value(old_li, col_meta.col_id),
         }
       };
       val_li.push((col_meta.col_id, datum));
