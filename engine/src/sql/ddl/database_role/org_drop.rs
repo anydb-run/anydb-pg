@@ -86,6 +86,11 @@ pub(crate) async fn exec_drop_org<B: KvClient>(
       .mark_org_destroy_dbs_cleared(org_id, budget)
       .await
       .map_err(|err| engine_diag(err.into()))?;
+    engine
+      .admin_plane()
+      .purge_org_admin_rows(org_id, budget)
+      .await
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     // The database teardown above already finished this engine's cleanup. When
     // no runtime registered a PostgreSQL org-destroy hook on this thread (an
     // embedded engine without the module listener), install a local no-op hook
