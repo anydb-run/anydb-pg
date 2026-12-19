@@ -568,63 +568,97 @@ fn collect_scan_filters(plan: &PlanRef<'_>) -> HashMap<u32, AdminScanFilter> {
   out
 }
 
-async fn scan_org_id_li<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
-  identity: &AdminIdentity,
+/// Lazily yields organization ids one page at a time.
+///
+/// A filtered or non-platform request resolves at most one org id without
+/// scanning. A platform request without an org filter advances through the
+/// sorted org directory one bounded page at a time, so LIMIT can stop before
+/// the remaining organizations are ever read.
+struct OrgIdCursor<'a, B: KvClient + Clone + 'static> {
+  plane: &'a TiKvAdminPlane<B>,
+  identity: &'a AdminIdentity,
   org_filter: Option<u64>,
-  budget: TimeoutBudget,
-) -> PgResult<Vec<u64>> {
-  if let Some(raw) = org_filter {
-    let org_id = OrgId::new(raw);
-    if !identity.is_platform_admin() && raw != identity.org_id.get() {
-      return Ok(Vec::new());
-    }
-    let exists = plane
-      .org_store()
-      .get_org(org_id, budget)
-      .await
-      .map_err(org_err_diag)?
-      .is_some();
-    return Ok(if exists { vec![raw] } else { Vec::new() });
-  }
-  if !identity.is_platform_admin() {
-    let raw = identity.org_id.get();
-    let exists = plane
-      .org_store()
-      .get_org(identity.org_id, budget)
-      .await
-      .map_err(org_err_diag)?
-      .is_some();
-    return Ok(if exists { vec![raw] } else { Vec::new() });
-  }
-  let org_li = load_org_li(plane, identity, budget).await?;
-  Ok(org_li.into_iter().map(|org| org.org_id).collect())
+  fixed: Option<Vec<u64>>,
+  fixed_idx: usize,
+  after: Option<u64>,
+  page_li: Vec<u64>,
+  page_idx: usize,
+  page_done: bool,
 }
 
-async fn load_org_li<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
-  identity: &AdminIdentity,
-  budget: TimeoutBudget,
-) -> PgResult<Vec<OrgView>> {
-  let mut out = Vec::new();
-  let mut after = None;
-  loop {
-    let page = plane
-      .org_list_page(identity, after, ADMIN_SCAN_PAGE_LIMIT, budget)
-      .await
-      .map_err(admin_err_diag)?;
-    let more = page.next.is_some();
-    let last_id = page.item_li.last().map(|item| item.org_id);
-    out.extend(page.item_li);
-    if !more {
-      break;
-    }
-    after = last_id;
-    if after.is_none() {
-      break;
+impl<'a, B: KvClient + Clone + 'static> OrgIdCursor<'a, B> {
+  fn new(
+    plane: &'a TiKvAdminPlane<B>,
+    identity: &'a AdminIdentity,
+    org_filter: Option<u64>,
+  ) -> Self {
+    Self {
+      plane,
+      identity,
+      org_filter,
+      fixed: None,
+      fixed_idx: 0,
+      after: None,
+      page_li: Vec::new(),
+      page_idx: 0,
+      page_done: false,
     }
   }
-  Ok(out)
+
+  async fn next(&mut self, budget: TimeoutBudget) -> PgResult<Option<u64>> {
+    if self.fixed.is_none()
+      && (self.org_filter.is_some() || !self.identity.is_platform_admin())
+    {
+      let raw = self
+        .org_filter
+        .unwrap_or_else(|| self.identity.org_id.get());
+      if !self.identity.is_platform_admin() && raw != self.identity.org_id.get() {
+        self.fixed = Some(Vec::new());
+      } else {
+        let exists = self
+          .plane
+          .org_store()
+          .get_org(OrgId::new(raw), budget)
+          .await
+          .map_err(org_err_diag)?
+          .is_some();
+        self.fixed = Some(if exists { vec![raw] } else { Vec::new() });
+      }
+    }
+    if let Some(li) = &self.fixed {
+      let out = li.get(self.fixed_idx).copied();
+      if out.is_some() {
+        self.fixed_idx += 1;
+      }
+      return Ok(out);
+    }
+    loop {
+      if let Some(raw) = self.page_li.get(self.page_idx).copied() {
+        self.page_idx += 1;
+        return Ok(Some(raw));
+      }
+      if self.page_done {
+        return Ok(None);
+      }
+      let page = self
+        .plane
+        .org_list_page(self.identity, self.after, ADMIN_SCAN_PAGE_LIMIT, budget)
+        .await
+        .map_err(admin_err_diag)?;
+      let more = page.next.is_some();
+      self.page_li.clear();
+      self
+        .page_li
+        .extend(page.item_li.into_iter().map(|org| org.org_id));
+      self.page_idx = 0;
+      self.after = self.page_li.last().copied();
+      self.page_done = !more;
+      if self.page_li.is_empty() {
+        self.page_done = true;
+        return Ok(None);
+      }
+    }
+  }
 }
 
 fn org_view_row(org: OrgView) -> DataRow {
@@ -771,8 +805,8 @@ async fn load_db_rows<B: KvClient + Clone + 'static>(
     sink.push(db_view_row(DbView::from_entry(&entry, default_user)))?;
     return Ok(sink.into_vec());
   }
-  let org_id_li = scan_org_id_li(plane, identity, filter.org_id, budget).await?;
-  for org_raw in org_id_li {
+  let mut org_cursor = OrgIdCursor::new(plane, identity, filter.org_id);
+  while let Some(org_raw) = org_cursor.next(budget).await? {
     let oid = Some(OrgId::new(org_raw));
     let mut after = None;
     loop {
@@ -855,8 +889,8 @@ async fn load_user_rows<B: KvClient + Clone + 'static>(
     sink.push(user_view_row(view))?;
     return Ok(sink.into_vec());
   }
-  let org_id_li = scan_org_id_li(plane, identity, filter.org_id, budget).await?;
-  for org_raw in org_id_li {
+  let mut org_cursor = OrgIdCursor::new(plane, identity, filter.org_id);
+  while let Some(org_raw) = org_cursor.next(budget).await? {
     let oid = Some(OrgId::new(org_raw));
     let mut after = None;
     loop {
@@ -893,8 +927,8 @@ async fn load_grant_rows<B: KvClient + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> PgResult<Vec<DataRow>> {
   let mut sink = RowSink::new(filter.limit);
-  let org_id_li = scan_org_id_li(plane, identity, filter.org_id, budget).await?;
-  for org_raw in org_id_li {
+  let mut org_cursor = OrgIdCursor::new(plane, identity, filter.org_id);
+  while let Some(org_raw) = org_cursor.next(budget).await? {
     if sink.done() {
       break;
     }
@@ -1091,8 +1125,8 @@ async fn load_usage_rows<B: KvClient + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> PgResult<Vec<DataRow>> {
   let mut sink = RowSink::new(filter.limit);
-  let org_id_li = scan_org_id_li(plane, identity, filter.org_id, budget).await?;
-  for org_raw in org_id_li {
+  let mut org_cursor = OrgIdCursor::new(plane, identity, filter.org_id);
+  while let Some(org_raw) = org_cursor.next(budget).await? {
     let oid = Some(OrgId::new(org_raw));
     if filter.user_id.is_none() {
       let mut after: Option<Vec<u8>> = None;
@@ -1198,8 +1232,8 @@ async fn load_bill_rows<B: KvClient + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> PgResult<Vec<DataRow>> {
   let mut sink = RowSink::new(filter.limit);
-  let org_id_li = scan_org_id_li(plane, identity, filter.org_id, budget).await?;
-  for org_raw in org_id_li {
+  let mut org_cursor = OrgIdCursor::new(plane, identity, filter.org_id);
+  while let Some(org_raw) = org_cursor.next(budget).await? {
     let oid = Some(OrgId::new(org_raw));
     let mut after: Option<Vec<u8>> = None;
     loop {
@@ -1255,8 +1289,8 @@ async fn load_payment_rows<B: KvClient + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> PgResult<Vec<DataRow>> {
   let mut sink = RowSink::new(filter.limit);
-  let org_id_li = scan_org_id_li(plane, identity, filter.org_id, budget).await?;
-  for org_raw in org_id_li {
+  let mut org_cursor = OrgIdCursor::new(plane, identity, filter.org_id);
+  while let Some(org_raw) = org_cursor.next(budget).await? {
     let oid = Some(OrgId::new(org_raw));
     let mut after: Option<Vec<u8>> = None;
     loop {
@@ -1312,8 +1346,8 @@ async fn load_org_weight_rows<B: KvClient + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> PgResult<Vec<DataRow>> {
   let mut sink = RowSink::new(filter.limit);
-  let org_id_li = scan_org_id_li(plane, identity, filter.org_id, budget).await?;
-  for org_raw in org_id_li {
+  let mut org_cursor = OrgIdCursor::new(plane, identity, filter.org_id);
+  while let Some(org_raw) = org_cursor.next(budget).await? {
     if sink.done() {
       break;
     }
