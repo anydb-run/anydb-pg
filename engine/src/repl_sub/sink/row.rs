@@ -4,33 +4,18 @@ use crate::sql::dml_host::col_value;
 
 use super::*;
 
-type MappedRow = (Handle, Vec<(ColId, OwnedDatum)>);
-
-/// Encodes the handle of an inbound row from its handle column type.
+/// Encodes the declared primary key of one inbound row when the table has one.
 ///
-/// Replication must never address a row with a fabricated key: a value that
-/// cannot be encoded losslessly into the handle column type is a fault.
-fn replay_handle(meta: &TableMeta, hcol: ColId, row: &[(ColId, OwnedDatum)]) -> ReplResult<Handle> {
-  let col_ty = meta
-    .column(hcol)
-    .ok_or_else(|| ReplError::Hook(format!("missing handle column {}", hcol.get())))?
-    .pg_type;
-  let value = row
-    .iter()
-    .find(|(cid, _)| *cid == hcol)
-    .map_or(&OwnedDatum::Null, |(_, datum)| datum);
-  anydb_exec::pk_handle_of_value(value, col_ty)
-    .map_err(|err| ReplError::Hook(format!("handle encoding failed: {err}")))
-}
-
-/// Encodes the storage handle of one inbound row.
-///
-/// A declared primary key that cannot be encoded is a replication fault: the
-/// synthetic single-column fallback would address a row that never matches the
-/// source. Only a genuinely primary-key-less table uses that fallback.
-fn inbound_handle(meta: &TableMeta, val_li: &[(ColId, OwnedDatum)]) -> ReplResult<Handle> {
+/// A declared primary key that cannot be encoded is a replication fault: a
+/// synthetic fallback would address a row that never matches the source.
+/// Tables without a primary key store rows under allocated row handles, so
+/// they return `None` here and are addressed through replica identity lookup.
+pub(super) fn pk_handle_optional(
+  meta: &TableMeta,
+  val_li: &[(ColId, OwnedDatum)],
+) -> ReplResult<Option<Handle>> {
   if let Some(handle) = encode_pk_handle(meta, val_li) {
-    return Ok(handle);
+    return Ok(Some(handle));
   }
   if pk_col_li(meta).is_some() {
     return Err(ReplError::Hook(format!(
@@ -38,7 +23,35 @@ fn inbound_handle(meta: &TableMeta, val_li: &[(ColId, OwnedDatum)]) -> ReplResul
       meta.name
     )));
   }
-  replay_handle(meta, handle_col(meta), val_li)
+  Ok(None)
+}
+
+/// Encodes the declared primary-key handle of one inbound row.
+fn inbound_handle(meta: &TableMeta, val_li: &[(ColId, OwnedDatum)]) -> ReplResult<Handle> {
+  pk_handle_optional(meta, val_li)?.ok_or_else(|| {
+    ReplError::Hook(format!(
+      "table \"{}\" has no declarative primary key handle",
+      meta.name
+    ))
+  })
+}
+
+/// Finds one live target column by exact PostgreSQL identifier match.
+fn target_column<'a>(
+  meta: &'a TableMeta,
+  relation: &InboundRelation,
+  name: &str,
+) -> ReplResult<&'a anydb_catalog::ColumnMeta> {
+  meta
+    .column_li
+    .iter()
+    .find(|col| !col.dropped && col.name.as_str() == name)
+    .ok_or_else(|| {
+      ReplError::Hook(format!(
+        "target table \"{}.{}\" is missing replicated column \"{}\"",
+        relation.nspname, relation.relname, name
+      ))
+    })
 }
 
 /// Builds a catalog-order image from column-keyed row values.
@@ -65,7 +78,12 @@ pub(super) fn apply_image_to_pairs(
   val_li: &mut Vec<(ColId, OwnedDatum)>,
 ) {
   for (ord, col) in meta.column_li.iter().enumerate() {
-    if col.dropped || col.attgenerated != GeneratedKind::None {
+    if col.dropped {
+      continue;
+    }
+    // Generated column values are owned by local recomputation and are never
+    // taken from a trigger-rewritten image.
+    if col.attgenerated != GeneratedKind::None {
       continue;
     }
     let Some(value) = image.val_li.get(ord) else {
@@ -164,7 +182,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
     Ok(out)
   }
 
-  pub(super) fn resolve_write_target(
+  pub(super) fn resolve_routed_target(
     &self,
     parent: &TableMeta,
     val_li: &[(ColId, OwnedDatum)],
@@ -219,10 +237,9 @@ impl<B: KvClient> EmbedInboundSink<B> {
       cur_meta = child_meta;
     }
     let hcol = handle_col(&cur_meta);
-    let handle = inbound_handle(&cur_meta, &cur_row)?;
     let store =
       TableStore::new(cur_meta.clone(), hcol).map_err(|err| ReplError::Hook(err.to_string()))?;
-    Ok((cur_meta, store, handle, cur_row))
+    Ok((cur_meta, store, cur_row))
   }
 
   pub(super) fn ordered_parent_row(
@@ -249,19 +266,10 @@ impl<B: KvClient> EmbedInboundSink<B> {
     let mut value_li = Vec::with_capacity(relation.col_li.len());
     let mut binary_li = Vec::with_capacity(relation.col_li.len());
     for col in &relation.col_li {
-      let col_id = meta
-        .column_li
+      let target = target_column(meta, relation, &col.name)?;
+      let datum = stored
         .iter()
-        .find(|c| !c.dropped && c.name.as_str() == col.name)
-        .or_else(|| {
-          meta
-            .column_li
-            .iter()
-            .find(|c| !c.dropped && c.name.eq_ignore_ascii_case(&col.name))
-        })
-        .map(|c| c.col_id);
-      let datum = col_id
-        .and_then(|cid| stored.iter().find(|(id, _)| *id == cid))
+        .find(|(id, _)| *id == target.col_id)
         .map_or(&OwnedDatum::Null, |(_, d)| d);
       if datum.is_null() {
         value_li.push(None);
@@ -279,15 +287,63 @@ impl<B: KvClient> EmbedInboundSink<B> {
     })
   }
 
-  fn map_full_row(
+  /// Resolves the replica-identity columns of an inbound tuple to target values.
+  ///
+  /// A full-width tuple is aligned with the relation columns; a key-width tuple
+  /// carries only the relation's identity columns in identity order.
+  pub(super) fn identity_pairs(
     &self,
     relation: &InboundRelation,
     row: &InboundRow,
     meta: &TableMeta,
-  ) -> ReplResult<MappedRow> {
-    let val_li = self.map_full_values(relation, row, meta)?;
-    let handle = inbound_handle(meta, &val_li)?;
-    Ok((handle, val_li))
+  ) -> ReplResult<Vec<(ColId, OwnedDatum)>> {
+    let mut out = Vec::new();
+    if row.value_li.len() == relation.col_li.len() {
+      let decoded_li = decode_inbound_row(relation, row, &self.oid_map)?;
+      for idx in relation.key_index_li() {
+        let rel_col = relation
+          .col_li
+          .get(idx)
+          .ok_or_else(|| ReplError::Protocol(String::from("missing identity column descriptor")))?;
+        let target = target_column(meta, relation, &rel_col.name)?;
+        let raw_datum = decoded_li.get(idx).cloned().unwrap_or(OwnedDatum::Null);
+        let coerced = coerce_for_column(target, raw_datum)
+          .map_err(|diag| ReplError::Hook(diag.message.to_string()))?;
+        out.push((target.col_id, coerced));
+      }
+      return Ok(out);
+    }
+    let key_idx_li = relation.key_index_li();
+    if key_idx_li.len() != row.value_li.len() {
+      return Err(ReplError::Protocol(format!(
+        "replica key tuple width {} does not match {} key columns",
+        row.value_li.len(),
+        key_idx_li.len()
+      )));
+    }
+    let mut key_col_li = Vec::with_capacity(key_idx_li.len());
+    for idx in &key_idx_li {
+      let col = relation
+        .col_li
+        .get(*idx)
+        .ok_or_else(|| ReplError::Protocol(String::from("missing key column descriptor")))?;
+      key_col_li.push(col.clone());
+    }
+    let key_rel = InboundRelation {
+      rel_id: relation.rel_id,
+      nspname: relation.nspname.clone(),
+      relname: relation.relname.clone(),
+      replica_identity: relation.replica_identity,
+      col_li: key_col_li,
+    };
+    let decoded_li = decode_inbound_row(&key_rel, row, &self.oid_map)?;
+    for (key_col, datum) in key_rel.col_li.iter().zip(decoded_li) {
+      let target = target_column(meta, relation, &key_col.name)?;
+      let coerced = coerce_for_column(target, datum)
+        .map_err(|diag| ReplError::Hook(diag.message.to_string()))?;
+      out.push((target.col_id, coerced));
+    }
+    Ok(out)
   }
 
   /// Resolves the full inbound tuple into column values without encoding a handle.
@@ -297,24 +353,26 @@ impl<B: KvClient> EmbedInboundSink<B> {
     row: &InboundRow,
     meta: &TableMeta,
   ) -> ReplResult<Vec<(ColId, OwnedDatum)>> {
+    for col in &relation.col_li {
+      target_column(meta, relation, &col.name)?;
+    }
     let decoded_li = decode_inbound_row(relation, row, &self.oid_map)?;
     let mut val_li: Vec<(ColId, OwnedDatum)> = Vec::with_capacity(meta.column_li.len());
     for col_meta in &meta.column_li {
-      if col_meta.dropped || col_meta.attgenerated != GeneratedKind::None {
+      if col_meta.dropped {
+        continue;
+      }
+      if col_meta.attgenerated != GeneratedKind::None {
+        // Publisher values for generated columns are always ignored; the
+        // placeholder is overwritten by local recomputation before storage.
+        val_li.push((col_meta.col_id, OwnedDatum::Null));
         continue;
       }
       let matched = relation
         .col_li
         .iter()
         .enumerate()
-        .find(|(_, c)| c.name == col_meta.name.as_str())
-        .or_else(|| {
-          relation
-            .col_li
-            .iter()
-            .enumerate()
-            .find(|(_, c)| c.name.eq_ignore_ascii_case(col_meta.name.as_str()))
-        });
+        .find(|(_, c)| c.name == col_meta.name.as_str());
       let datum = match matched.and_then(|(idx, _)| decoded_li.get(idx).cloned()) {
         Some(raw_datum) => coerce_for_column(col_meta, raw_datum)
           .map_err(|diag| ReplError::Hook(diag.message.to_string()))?,
@@ -346,32 +404,34 @@ impl<B: KvClient> EmbedInboundSink<B> {
     meta: &TableMeta,
     old_li: &[(ColId, OwnedDatum)],
   ) -> ReplResult<Vec<(ColId, OwnedDatum)>> {
+    for col in &relation.col_li {
+      target_column(meta, relation, &col.name)?;
+    }
     let decoded_li = decode_inbound_row(relation, row, &self.oid_map)?;
     let mut val_li = Vec::with_capacity(meta.column_li.len());
     for col_meta in &meta.column_li {
       if col_meta.dropped {
         continue;
       }
-      let matched = relation
-        .col_li
-        .iter()
-        .enumerate()
-        .find(|(_, c)| c.name == col_meta.name.as_str())
-        .or_else(|| {
-          relation
-            .col_li
-            .iter()
-            .enumerate()
-            .find(|(_, c)| c.name.eq_ignore_ascii_case(col_meta.name.as_str()))
-        });
-      let datum = match matched.map(|(idx, _)| (idx, row.value_li.get(idx))) {
-        Some((idx, Some(Some(_)))) => {
-          let raw_datum = decoded_li.get(idx).cloned().unwrap_or(OwnedDatum::Null);
-          coerce_for_column(col_meta, raw_datum)
-            .map_err(|diag| ReplError::Hook(diag.message.to_string()))?
+      let datum = if col_meta.attgenerated != GeneratedKind::None {
+        // A publisher-sent generated value is ignored; local recomputation
+        // overwrites this placeholder from the final updated row.
+        col_value(old_li, col_meta.col_id)
+      } else {
+        let matched = relation
+          .col_li
+          .iter()
+          .enumerate()
+          .find(|(_, c)| c.name == col_meta.name.as_str());
+        match matched.map(|(idx, _)| (idx, row.value_li.get(idx))) {
+          Some((idx, Some(Some(_)))) => {
+            let raw_datum = decoded_li.get(idx).cloned().unwrap_or(OwnedDatum::Null);
+            coerce_for_column(col_meta, raw_datum)
+              .map_err(|diag| ReplError::Hook(diag.message.to_string()))?
+          }
+          Some((_, Some(None))) => OwnedDatum::Null,
+          Some((_, None)) | None => col_value(old_li, col_meta.col_id),
         }
-        Some((_, Some(None))) => OwnedDatum::Null,
-        Some((_, None)) | None => col_value(old_li, col_meta.col_id),
       };
       val_li.push((col_meta.col_id, datum));
     }
@@ -387,47 +447,10 @@ impl<B: KvClient> EmbedInboundSink<B> {
     // A full old row follows the same path as an insert, so composite primary
     // keys produce the same encoded handle on both sides of an UPDATE.
     if row.value_li.len() == relation.col_li.len() {
-      return self
-        .map_full_row(relation, row, meta)
-        .map(|(handle, _)| handle);
+      let val_li = self.map_full_values(relation, row, meta)?;
+      return inbound_handle(meta, &val_li);
     }
-    let key_idx_li = relation.key_index_li();
-    if key_idx_li.len() != row.value_li.len() {
-      return Err(ReplError::Protocol(format!(
-        "replica key tuple width {} does not match {} key columns",
-        row.value_li.len(),
-        key_idx_li.len()
-      )));
-    }
-    let mut key_col_li = Vec::with_capacity(key_idx_li.len());
-    for idx in &key_idx_li {
-      let col = relation
-        .col_li
-        .get(*idx)
-        .ok_or_else(|| ReplError::Protocol(String::from("missing key column descriptor")))?;
-      key_col_li.push(col.clone());
-    }
-    let key_rel = InboundRelation {
-      rel_id: relation.rel_id,
-      nspname: relation.nspname.clone(),
-      relname: relation.relname.clone(),
-      replica_identity: relation.replica_identity,
-      col_li: key_col_li,
-    };
-    let decoded_li = decode_inbound_row(&key_rel, row, &self.oid_map)?;
-    let mut val_li: Vec<(ColId, OwnedDatum)> = Vec::with_capacity(decoded_li.len());
-    for (key_col, datum) in key_rel.col_li.iter().zip(decoded_li) {
-      let Some(target) = meta
-        .column_li
-        .iter()
-        .find(|col| !col.dropped && col.name.eq_ignore_ascii_case(&key_col.name))
-      else {
-        continue;
-      };
-      let coerced = coerce_for_column(target, datum)
-        .map_err(|diag| ReplError::Hook(diag.message.to_string()))?;
-      val_li.push((target.col_id, coerced));
-    }
+    let val_li = self.identity_pairs(relation, row, meta)?;
     inbound_handle(meta, &val_li)
   }
 }

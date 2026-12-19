@@ -1,6 +1,7 @@
 //! Inbound apply sink backed by one core TiKV client.
 
-use anydb_base::{TableId, TimeoutBudget, UserId};
+use anydb_autoid::{SysIdAllocator, TiKvAutoIdStore};
+use anydb_base::{TableId, TimeoutBudget, UserId, now_ms};
 use anydb_kv::KvClient;
 use anydb_trigger::{Action, Event, RowImage, Timing};
 use hio::sync::Mutex;
@@ -89,6 +90,8 @@ pub struct EmbedInboundSink<B: KvClient = TiKvClient> {
   last_rel: Option<InboundRelation>,
   tier2: Tier2State<B>,
   auto_id: Rc<AutoIdCache<B>>,
+  /// Cluster-global allocator for synthetic row handles of primary-key-less tables.
+  row_id_alloc: Option<Rc<SysIdAllocator<TiKvAutoIdStore<B>>>>,
   /// HNSW graph mutations staged until the inbound transaction commits.
   hnsw_pending: Rc<RefCell<HnswBuffer>>,
   /// Replication-role filter applied to inbound trigger firing.
@@ -133,6 +136,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       last_rel: None,
       tier2: Tier2State::new(),
       auto_id,
+      row_id_alloc: None,
       hnsw_pending: Rc::new(RefCell::new(HnswBuffer::default())),
       repl_role: ReplRole::Origin,
       trigger_cfg: None,
@@ -140,6 +144,16 @@ impl<B: KvClient> EmbedInboundSink<B> {
       sub_sync: None,
       copy_ctx: None,
     }
+  }
+
+  /// Installs the cluster-global row handle allocator for primary-key-less targets.
+  #[must_use]
+  pub fn with_row_id_allocator(
+    mut self,
+    alloc: Rc<SysIdAllocator<TiKvAutoIdStore<B>>>,
+  ) -> Self {
+    self.row_id_alloc = Some(alloc);
+    self
   }
 
   /// Enables `ENABLE REPLICA`/`ENABLE ALWAYS`/`ENABLE ORIGIN` row triggers through
@@ -523,6 +537,28 @@ impl<B: KvClient> EmbedInboundSink<B> {
       .map_err(ReplError::Hook)
   }
 
+  /// Allocates one synthetic physical row handle for a primary-key-less insert.
+  pub(super) async fn alloc_row_id(&self) -> ReplResult<Handle> {
+    let budget = TimeoutBudget::empty();
+    let id = if let Some(alloc) = &self.row_id_alloc {
+      alloc
+        .next_row_id(self.org_id, self.db_id, now_ms(), budget)
+        .await
+        .map_err(|err| ReplError::Hook(err.to_string()))?
+    } else if let Some(cfg) = &self.trigger_cfg {
+      cfg
+        .engine
+        .alloc_row_id(self.org_id, self.db_id, budget)
+        .await
+        .map_err(|err| ReplError::Hook(err.to_string()))?
+    } else {
+      return Err(ReplError::Hook(String::from(
+        "inbound sink has no synthetic row id allocator",
+      )));
+    };
+    Ok(Handle::Int(id))
+  }
+
   async fn stored_image(
     &mut self,
     parent: &TableMeta,
@@ -681,9 +717,9 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
         return Err(ReplError::Backend(err.to_string()));
       }
       let commit_res = txn.commit().await;
-      drop(txn);
       let outcome = match commit_res {
         Ok(outcome) => {
+          drop(txn);
           if let Some(ctx) = self.sub_sync.as_mut() {
             ctx.committed = ctx.state.clone();
           }
@@ -696,6 +732,10 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
           outcome
         }
         Err(err) => {
+          // A failed commit may already have staged pessimistic row locks;
+          // roll back explicitly so a retry can acquire them again.
+          let _ = txn.rollback().await;
+          drop(txn);
           self.hnsw_pending.borrow_mut().clear();
           self.restore_sync_state();
           self.clear_copy_pending();
@@ -807,7 +847,22 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
     res
   }
 
-  async fn truncate(&mut self, rel_id_li: &[u32], _option: u8) -> ReplResult<()> {
+  async fn truncate(&mut self, rel_id_li: &[u32], option: u8) -> ReplResult<()> {
+    if option & !(TRUNCATE_CASCADE | TRUNCATE_RESTART_IDENTITY) != 0 {
+      return Err(ReplError::Protocol(format!(
+        "unknown TRUNCATE option bits {option:#04x}"
+      )));
+    }
+    if option & TRUNCATE_CASCADE != 0 {
+      return Err(ReplError::Unsupported(
+        "replicated TRUNCATE ... CASCADE",
+      ));
+    }
+    if option & TRUNCATE_RESTART_IDENTITY != 0 {
+      return Err(ReplError::Unsupported(
+        "replicated TRUNCATE ... RESTART IDENTITY",
+      ));
+    }
     if self.trigger_cfg.is_some() && self.active_txn.is_none() {
       let _ = self.ensure_txn_rc().await?;
     }
@@ -823,17 +878,31 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
     key: &InboundRow,
   ) -> ReplResult<Option<InboundRow>> {
     let (meta, store) = self.target_table(relation)?;
+    let has_pk = pk_col_li(&meta).is_some();
     if self
       .tier2
       .is_partitioned(self.org_id, self.db_id, meta.table_id)
     {
       let leaf_li = self.leaf_table_li(meta.table_id)?;
+      let txn_rc = self.ensure_txn_rc().await?;
+      let mut txn = txn_rc.lock().await;
+      if !has_pk {
+        for (leaf_meta, leaf_store) in &leaf_li {
+          if let Some((_, pairs)) = self
+            .find_identity_row(relation, key, leaf_meta, leaf_store, &mut txn)
+            .await?
+          {
+            return Ok(Some(Self::encode_inbound_row(
+              relation, leaf_meta, &pairs,
+            )?));
+          }
+        }
+        return Ok(None);
+      }
       let handle_li: Vec<Handle> = leaf_li
         .iter()
         .map(|(leaf_meta, _)| self.extract_handle_from_row(relation, key, leaf_meta))
         .collect::<ReplResult<_>>()?;
-      let txn_rc = self.ensure_txn_rc().await?;
-      let mut txn = txn_rc.lock().await;
       for ((leaf_meta, leaf_store), leaf_handle) in leaf_li.iter().zip(handle_li) {
         let proj = leaf_store.full_projection();
         if let Some(stored) = leaf_store
@@ -847,6 +916,17 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
         }
       }
       return Ok(None);
+    }
+    if !has_pk {
+      let txn_rc = self.ensure_txn_rc().await?;
+      let mut txn = txn_rc.lock().await;
+      let Some((_, pairs)) = self
+        .find_identity_row(relation, key, &meta, &store, &mut txn)
+        .await?
+      else {
+        return Ok(None);
+      };
+      return Ok(Some(Self::encode_inbound_row(relation, &meta, &pairs)?));
     }
     let handle = self.extract_handle_from_row(relation, key, &meta)?;
     let proj = store.full_projection();

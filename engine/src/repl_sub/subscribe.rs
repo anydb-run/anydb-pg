@@ -40,7 +40,8 @@ pub(crate) fn spawn_subscription<B: KvClient>(
     auth.db_id,
     Rc::clone(&engine.catalog.auto_id),
   )
-  .with_tier2(engine.tier2.clone_repl_handle());
+  .with_tier2(engine.tier2.clone_repl_handle())
+  .with_row_id_allocator(Rc::clone(&engine.catalog.sys_id));
   if let Some(engine_rc) = engine_rc {
     sink = sink.with_trigger_host(engine_rc, auth.clone());
   }

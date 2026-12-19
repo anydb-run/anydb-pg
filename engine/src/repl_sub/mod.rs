@@ -18,8 +18,8 @@ use anydb_partition::PartValue;
 use anydb_pg_proto::{DynamicOidMap, PgOutputVersion, encode_datum_text};
 use anydb_pg_repl::{
   Error as ReplError, InboundRelation, InboundRow, InboundSink, PgReplSubscriber,
-  REPL_INBOUND_SOURCE, Result as ReplResult, SslMode, SubscriberCfg, decode_inbound_row,
-  parse_text_copy_line,
+  REPL_INBOUND_SOURCE, Result as ReplResult, SslMode, SubscriberCfg, TRUNCATE_CASCADE,
+  TRUNCATE_RESTART_IDENTITY, decode_inbound_row, parse_text_copy_line,
 };
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use anydb_trigger::ReplRole;
@@ -37,7 +37,7 @@ use crate::{
   tier2::{GinDocAllocator, GinOp, GinWriteCtx, Tier2State, datum_to_part_value},
 };
 
-type WriteTarget = (TableMeta, TableStore, Handle, Vec<(ColId, OwnedDatum)>);
+type WriteTarget = (TableMeta, TableStore, Vec<(ColId, OwnedDatum)>);
 
 pub use conn::{ConnInfoSpec, parse_conninfo};
 pub use sink::{EmbedInboundSink, InboundSinkStorage};

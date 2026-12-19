@@ -4,7 +4,7 @@ use core::cell::RefCell;
 use std::rc::Rc;
 
 use anydb_base::{ColId, TimeoutBudget, now_us};
-use anydb_catalog::TableMeta;
+use anydb_catalog::{GeneratedKind, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_kv::KvClient;
 use anydb_pg_sysview::GucWrite;
@@ -20,7 +20,7 @@ use crate::{
   pl_host::{EmbedRoutineHost, HostReq, RoutineTrampoline},
   tier2::{
     AfterPhaseReq, AfterTriggerState, BeforeRowReq, DeferredFireReq, GinOp, GinPending, HioSpill,
-    StmtTriggerReq, Tier2Error,
+    StmtTriggerReq, Tier2Error, recompute_generated_with_host,
   },
 };
 
@@ -127,6 +127,23 @@ impl<B: KvClient> ReplTriggerRunner<B> {
       abort,
       work_mem,
     })
+  }
+
+  /// Recomputes every stored generated column of `image` through the inbound
+  /// routine host, matching local DML write semantics.
+  pub(crate) fn recompute_generated(
+    &mut self,
+    meta: &TableMeta,
+    image: &mut RowImage,
+  ) -> Result<(), String> {
+    if !meta
+      .column_li
+      .iter()
+      .any(|column| !column.dropped && column.attgenerated != GeneratedKind::None)
+    {
+      return Ok(());
+    }
+    recompute_generated_with_host(meta, image, &mut self.host).map_err(trigger_err)
   }
 
   /// Applies the effective replication role to trigger filtering and nested SQL.
