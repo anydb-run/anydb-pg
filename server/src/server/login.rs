@@ -186,12 +186,9 @@ where
       reject(&mut conn, &diag).await?;
       return Ok(None);
     }
-    // An expired `VALID UNTIL` or a missing verifier is reported exactly like
-    // a wrong password, so a client cannot enumerate roles.
-    let expired = lookup
-      .valid_until_us
-      .is_some_and(|valid_until| valid_until <= u64::try_from(now_us()).unwrap_or(0));
-    let Some(verifier) = lookup.scram_verifier().filter(|_| !expired) else {
+    // Expired roles are rejected by the unified auth layer against the
+    // cluster TSO clock; a missing verifier is reported like a wrong password.
+    let Some(verifier) = lookup.scram_verifier() else {
       reject(&mut conn, &auth::auth_failure(facts.user.as_str())).await?;
       return Ok(None);
     };

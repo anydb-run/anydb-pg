@@ -8,7 +8,7 @@ use anydb_pg_proto::{BeMessage, ClientExchange, FeMessage, SaslInitialResponse, 
 use anydb_pg_server::Server;
 use hio::{
   join,
-  time::{sleep, timeout},
+  time::{sleep, timeout, try_set_wall_clock_us},
 };
 use support::{
   ORG, PASSWORD, USER,
@@ -408,7 +408,7 @@ async fn newer_minor_negotiates_down_and_reports_pq_options() {
 }
 
 #[hio::test]
-async fn expired_valid_until_is_28p01() {
+async fn expired_valid_until_is_rejected() {
   let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
@@ -423,9 +423,37 @@ async fn expired_valid_until_is_28p01() {
       .await
       .expect("startup");
     let error = expect_tag(&mut client, b'E').await;
-    assert_eq!(error_response(&error).sqlstate.as_str(), "28P01");
+    assert_eq!(error_response(&error).sqlstate.as_str(), "28000");
   };
   hio::join(server, client).await;
+}
+
+#[hio::test]
+async fn expired_valid_until_is_rejected_despite_wall_clock_rollback() {
+  const HOUR_MS: u64 = 3_600_000;
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let mut auth = MockAuth::new();
+  let tso_us = 4 * HOUR_MS * 1_000;
+  auth.now_us.set(tso_us);
+  auth.role.valid_until_us = Some(3 * HOUR_MS * 1_000);
+  // Roll the host wall clock back behind the role expiry; the unified TSO
+  // clock must still reject the login.
+  try_set_wall_clock_us(2 * HOUR_MS * 1_000).expect("wall clock");
+  let server = Server::new(config.clone(), auth, None, NoHook).expect("server");
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .startup(&[("user", USER), ("database", "appdb")], 0x0003_0000)
+      .await
+      .expect("startup");
+    let error = expect_tag(&mut client, b'E').await;
+    assert_eq!(error_response(&error).sqlstate.as_str(), "28000");
+  };
+  hio::join(server, client).await;
+  try_set_wall_clock_us(tso_us).expect("wall clock");
 }
 
 #[hio::test]

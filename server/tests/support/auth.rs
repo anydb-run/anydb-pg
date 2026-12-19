@@ -36,6 +36,8 @@ pub struct MockAuth {
   pub role: OrgRole,
   /// Live connection count.
   pub live: Cell<u32>,
+  /// Unified authentication clock in Unix microseconds.
+  pub now_us: Cell<u64>,
   /// Rejection threshold; zero means unlimited.
   pub max_live: u32,
   /// Optional observation sink shared with the test.
@@ -95,6 +97,7 @@ impl MockAuth {
       database,
       role,
       live: Cell::new(0),
+      now_us: Cell::new(1_800_000_000_000_000),
       max_live: 0,
       probe: None,
     }
@@ -149,6 +152,13 @@ impl EngineAuthSpi for MockAuth {
       return Err(BaseError::Auth);
     };
     if org != ORG || resolved.role_name != USER {
+      return Err(BaseError::Auth);
+    }
+    if self
+      .role
+      .valid_until_us
+      .is_some_and(|until| until <= self.now_us.get())
+    {
       return Err(BaseError::Auth);
     }
     Ok(mock_lookup(&self.org, &self.database, &self.role))

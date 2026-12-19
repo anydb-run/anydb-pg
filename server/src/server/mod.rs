@@ -14,7 +14,7 @@ use core::{
 };
 use std::{borrow::Cow, io::Error as IoError, rc::Rc, time::Instant};
 
-use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind, now_us};
+use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, ResumedConn as NetResumedConn, SessionIdentity};
 use anydb_net::{
   CancelRegistry, CancelReq, CoreCfg, CoreServer, CoreStat, IoStream, PID_NODE_MASK,
