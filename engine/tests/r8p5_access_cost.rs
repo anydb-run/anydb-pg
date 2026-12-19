@@ -11,9 +11,9 @@ use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, SessionHandle, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
-use hio_sync::AbortSource;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
+use hio_sync::AbortSource;
 
 use crate::support::SimEngine as _;
 
@@ -249,17 +249,17 @@ async fn embed_row_li(
   )
 }
 
-async fn counter_session() -> Result<
-  (
-    EmbedSqlSession<MockTiKvClient>,
-    anydb_kv_mock::MockCluster,
-  ),
-  Box<dyn error::Error>,
-> {
+async fn counter_session()
+-> Result<(EmbedSqlSession<MockTiKvClient>, anydb_kv_mock::MockCluster), Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let cluster = engine.sim_cluster().ok_or("mock cluster is unavailable")?;
   let (org, db, role) = engine
-    .seed("r8p5_counter", "r8p5_db", "admin", TimeoutCeiling::default())
+    .seed(
+      "r8p5_counter",
+      "r8p5_db",
+      "admin",
+      TimeoutCeiling::default(),
+    )
     .await?;
   let auth = auth_lookup(org, db, role).identity;
   Ok((EmbedSqlSession::new(engine, auth), cluster))
@@ -293,7 +293,11 @@ fn r8p5_stage_counters_match_unique_covering_and_scan_paths() -> TestResult {
       "EXPLAIN SELECT b, payload FROM r8p5_m WHERE b = 1",
     )
     .await?;
-    let plan_text = plan.iter().map(|row| row[0].as_str()).collect::<Vec<_>>().join("\n");
+    let plan_text = plan
+      .iter()
+      .map(|row| row[0].as_str())
+      .collect::<Vec<_>>()
+      .join("\n");
     let before = cluster.user_scan_call_cnt();
     let covered = embed_row_li(&mut session, "SELECT b, payload FROM r8p5_m WHERE b = 1").await?;
     assert_eq!(covered[0][1], "ten");
@@ -302,7 +306,10 @@ fn r8p5_stage_counters_match_unique_covering_and_scan_paths() -> TestResult {
       plan_text.contains("Index Only Scan") && plan_text.contains("r8p5_m_cov"),
       "covering path must avoid base-table fetch: {plan_text}"
     );
-    assert!(delta >= 1, "covering lookup must issue at least one scan stage");
+    assert!(
+      delta >= 1,
+      "covering lookup must issue at least one scan stage"
+    );
 
     let before = cluster.user_scan_call_cnt();
     let full = embed_row_li(&mut session, "SELECT id FROM r8p5_m").await?;

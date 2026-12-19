@@ -104,7 +104,9 @@ fn has_typmod_cast(plan: &PlanRef<'_>, id: ExprId) -> bool {
     | ExprNode::And(left, right)
     | ExprNode::Or(left, right)
     | ExprNode::IsDistinct { left, right, .. }
-    | ExprNode::NullIf(left, right) => has_typmod_cast(plan, *left) || has_typmod_cast(plan, *right),
+    | ExprNode::NullIf(left, right) => {
+      has_typmod_cast(plan, *left) || has_typmod_cast(plan, *right)
+    }
     ExprNode::Case { when_li, default } => {
       plan
         .expr

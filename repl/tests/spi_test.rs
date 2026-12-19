@@ -693,25 +693,24 @@ fn dropped_sink_preserves_advanced_confirmed_position() {
       resolved_ts: Tso::new(commit_ts),
       mutation_li: slice::from_ref(&mutation),
     };
-    runtime
-      .block_on(async {
-        sink
-          .encode_batch(&batch, TimeoutBudget::empty(), &abort)
-          .await
-          .expect("encode batch");
-        last_lsn = LsnTsoCodec::end_lsn(commit_ts);
-        let mut body = Vec::new();
-        ReplMsg::StandbyStatusUpdate {
-          write_lsn: last_lsn,
-          flush_lsn: last_lsn,
-          apply_lsn: last_lsn,
-          reply_time: 0,
-          reply_requested: false,
-        }
-        .encode(&mut body)
-        .expect("encode status");
-        sink.on_standby_status(&body).await.expect("standby status");
-      });
+    runtime.block_on(async {
+      sink
+        .encode_batch(&batch, TimeoutBudget::empty(), &abort)
+        .await
+        .expect("encode batch");
+      last_lsn = LsnTsoCodec::end_lsn(commit_ts);
+      let mut body = Vec::new();
+      ReplMsg::StandbyStatusUpdate {
+        write_lsn: last_lsn,
+        flush_lsn: last_lsn,
+        apply_lsn: last_lsn,
+        reply_time: 0,
+        reply_requested: false,
+      }
+      .encode(&mut body)
+      .expect("encode status");
+      sink.on_standby_status(&body).await.expect("standby status");
+    });
   }
   assert_eq!(backend.slot("slot_a").confirmed_flush_lsn, last_lsn);
   runtime.block_on(async {

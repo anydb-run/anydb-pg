@@ -81,9 +81,12 @@ fn r9p4_cast_typmod_and_narrowing_match_pg() -> TestResult {
       "INSERT INTO narrow_t VALUES (1, 10), (100000, 20)",
     )
     .await?;
-    let err = run_row_li(&mut session, "SELECT v FROM narrow_t WHERE id::smallint = 1")
-      .await
-      .expect_err("narrowing cast must overflow big row");
+    let err = run_row_li(
+      &mut session,
+      "SELECT v FROM narrow_t WHERE id::smallint = 1",
+    )
+    .await
+    .expect_err("narrowing cast must overflow big row");
     assert!(err.to_string().contains("22003"), "err={err}");
 
     let rows = run_row_li(&mut session, "SELECT v FROM narrow_t WHERE id::bigint = 1").await?;

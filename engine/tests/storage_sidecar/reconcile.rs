@@ -149,7 +149,9 @@ fn gin_legacy_sidecar_calibrates_on_write_and_rebuild() -> TestResult {
     let holders = owner_holders(&cluster, &codec, &prefix)?;
     assert!(!holders.is_empty());
     assert!(
-      holders.iter().all(|owner| owner.is_none() || *owner == Some(102)),
+      holders
+        .iter()
+        .all(|owner| owner.is_none() || *owner == Some(102)),
       "legacy keys keep their calibrator or the touched writer: {holders:?}"
     );
     assert!(
@@ -335,7 +337,9 @@ fn hnsw_legacy_sidecar_calibrates_on_first_write_after_reload() -> TestResult {
     let holders = owner_holders(&cluster, &codec, &prefix)?;
     assert!(!holders.is_empty());
     assert!(
-      holders.iter().all(|owner| owner.is_none() || *owner == Some(102)),
+      holders
+        .iter()
+        .all(|owner| owner.is_none() || *owner == Some(102)),
       "legacy keys calibrate unassigned while touched keys keep the writer: {holders:?}"
     );
     assert!(

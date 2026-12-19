@@ -398,9 +398,7 @@ mod tests {
   use core::num::NonZeroU32;
   use std::rc::Rc;
 
-  use anydb_base::{
-    ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
-  };
+  use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy};
   use anydb_catalog::{
     ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta,
   };
@@ -527,9 +525,13 @@ mod tests {
       elem_ty: SqlType::Unknown,
     }));
     let plan_rc = Rc::new(plan);
-    let result =
-      compile_leaf_scan_dag(&plan_rc, &pushdown_with(vec![desc_table_scan()]), &meta(), &[])
-        .expect("a descending scan without an own sort must stay local");
+    let result = compile_leaf_scan_dag(
+      &plan_rc,
+      &pushdown_with(vec![desc_table_scan()]),
+      &meta(),
+      &[],
+    )
+    .expect("a descending scan without an own sort must stay local");
     assert!(
       result.is_none(),
       "an unrelated subquery sort must not rewrite the descending scan"
@@ -548,14 +550,21 @@ mod tests {
       ],
       PlanId(1),
     ));
-    let (_, compiled) =
-      compile_leaf_scan_dag(&plan_rc, &pushdown_with(vec![desc_table_scan()]), &meta(), &[])
-        .expect("compilation succeeds")
-        .expect("the local sort re-establishes the requested order");
+    let (_, compiled) = compile_leaf_scan_dag(
+      &plan_rc,
+      &pushdown_with(vec![desc_table_scan()]),
+      &meta(),
+      &[],
+    )
+    .expect("compilation succeeds")
+    .expect("the local sort re-establishes the requested order");
     let ExecNode::TableScan { desc, .. } = &compiled.plan.root else {
       panic!("expected a table scan root");
     };
-    assert!(!desc, "the DAG scan is rewritten to ascending below a local sort");
+    assert!(
+      !desc,
+      "the DAG scan is rewritten to ascending below a local sort"
+    );
   }
 
   #[test]
@@ -572,8 +581,7 @@ mod tests {
       },
     ]);
     let err = compile_leaf_scan_dag(&plan_rc, &pushdown, &meta(), &[])
-      .err()
-      .expect("a DAG compilation failure must surface instead of falling back");
+      .expect_err("a DAG compilation failure must surface instead of falling back");
     assert!(!err.message.is_empty());
   }
 }

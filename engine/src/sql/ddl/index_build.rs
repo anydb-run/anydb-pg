@@ -34,9 +34,7 @@ pub(super) fn gin_projection(
         target_meta
           .column_li
           .iter()
-          .find(|ccol| {
-            !ccol.dropped && ccol.name.as_str().eq_ignore_ascii_case(pcol.name.as_str())
-          })
+          .find(|ccol| !ccol.dropped && ccol.name.as_str().eq_ignore_ascii_case(pcol.name.as_str()))
           .map(|ccol| ccol.col_id)
       })
     };

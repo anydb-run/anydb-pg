@@ -252,10 +252,7 @@ impl PointSelectFastPlan {
     }
     // A function call could read session or cluster state that only the full
     // executor binds; keep those predicates on the generic path.
-    if !pred_li
-      .iter()
-      .all(|expr| plain_pred(&plan_ref, *expr, 0))
-    {
+    if !pred_li.iter().all(|expr| plain_pred(&plan_ref, *expr, 0)) {
       return None;
     }
     if !pred_li

@@ -56,10 +56,7 @@ fn rewrite_view_fence(
   let query_len = read_u32(payload, &mut pos)? as usize;
   skip(payload, &mut pos, query_len)?;
   skip(payload, &mut pos, 1)?;
-  let backing_tag = payload
-    .get(pos)
-    .copied()
-    .ok_or("truncated view payload")?;
+  let backing_tag = payload.get(pos).copied().ok_or("truncated view payload")?;
   pos += 1;
   match backing_tag {
     0 => {}
@@ -101,11 +98,7 @@ fn crashed_refresh_lease_expires_and_peer_takes_over() -> TestResult {
       "CREATE TABLE mv_lease_src (id int8 PRIMARY KEY, val text)",
     )
     .await?;
-    run(
-      &mut session,
-      "INSERT INTO mv_lease_src VALUES (1, 'one')",
-    )
-    .await?;
+    run(&mut session, "INSERT INTO mv_lease_src VALUES (1, 'one')").await?;
     run(
       &mut session,
       "CREATE MATERIALIZED VIEW mv_lease AS SELECT id, val FROM mv_lease_src",
@@ -136,17 +129,11 @@ fn crashed_refresh_lease_expires_and_peer_takes_over() -> TestResult {
     crashed.payload = rewrite_view_fence(&obj.payload, Some((owner, expire_ms, token)))?;
     engine.probe().kv.put_view(&crashed, budget).await?;
 
-    run(
-      &mut session,
-      "INSERT INTO mv_lease_src VALUES (2, 'two')",
-    )
-    .await?;
+    run(&mut session, "INSERT INTO mv_lease_src VALUES (2, 'two')").await?;
 
     let peer = Rc::new(engine.clone_node(&cfg)?);
     peer.mark_db_stale(org.org_id, db.db_id, 0, None);
-    peer
-      .ensure_db_loaded(org.org_id, db.db_id, budget)
-      .await?;
+    peer.ensure_db_loaded(org.org_id, db.db_id, budget).await?;
     let mut peer_session = EmbedSqlSession::new(Rc::clone(&peer), auth);
     let rejected = run_err(&mut peer_session, "REFRESH MATERIALIZED VIEW mv_lease").await?;
     assert_eq!(

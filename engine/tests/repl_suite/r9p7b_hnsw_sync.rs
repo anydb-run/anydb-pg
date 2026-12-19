@@ -47,10 +47,12 @@ async fn nearest_id(
     &format!("SELECT id::text FROM r9p7b_vec ORDER BY emb <-> '{probe}' LIMIT 1"),
   )
   .await?;
-  Ok(rows
-    .first()
-    .map(|row| cell_txt(row, 0))
-    .filter(|text| !text.is_empty()))
+  Ok(
+    rows
+      .first()
+      .map(|row| cell_txt(row, 0))
+      .filter(|text| !text.is_empty()),
+  )
 }
 
 #[test]
@@ -66,11 +68,7 @@ fn r9p7b_inbound_sink_syncs_hnsw_on_copy_incremental_and_failed_rollback() -> Te
       .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
 
-    run_sql(
-      &mut session,
-      "CREATE EXTENSION IF NOT EXISTS vector",
-    )
-    .await?;
+    run_sql(&mut session, "CREATE EXTENSION IF NOT EXISTS vector").await?;
     run_sql(
       &mut session,
       "CREATE TABLE r9p7b_vec (id int8 PRIMARY KEY, emb vector(3))",
@@ -98,9 +96,7 @@ fn r9p7b_inbound_sink_syncs_hnsw_on_copy_incremental_and_failed_rollback() -> Te
 
     // Initial COPY rows reach both the base table and the HNSW graph.
     sink.begin(1).await?;
-    sink
-      .copy_row(b"1\t[1,0,0]\n2\t[0,1,0]\n")
-      .await?;
+    sink.copy_row(b"1\t[1,0,0]\n2\t[0,1,0]\n").await?;
     sink.commit().await?;
     assert_eq!(
       nearest_id(&mut session, "[1,0,0]").await?.as_deref(),
@@ -113,15 +109,9 @@ fn r9p7b_inbound_sink_syncs_hnsw_on_copy_incremental_and_failed_rollback() -> Te
 
     // Incremental INSERT/UPDATE/DELETE update the graph at commit.
     sink.begin(2).await?;
+    sink.insert(&rel, &vec_row(3, "[0,0.5,0.5]")).await?;
     sink
-      .insert(&rel, &vec_row(3, "[0,0.5,0.5]"))
-      .await?;
-    sink
-      .update(
-        &rel,
-        Some(&vec_row(2, "[0,1,0]")),
-        &vec_row(2, "[1,0,0]"),
-      )
+      .update(&rel, Some(&vec_row(2, "[0,1,0]")), &vec_row(2, "[1,0,0]"))
       .await?;
     sink.delete(&rel, &vec_row(1, "[1,0,0]")).await?;
     sink.commit().await?;

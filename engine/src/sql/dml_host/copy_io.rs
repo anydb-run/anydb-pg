@@ -503,7 +503,10 @@ impl<B: KvClient> GinStore for CopyGinStore<'_, B> {
     assertion: Assertion,
     budget: TimeoutBudget,
   ) -> FtsResult<()> {
-    self.inner.delete_with_assertion(key, assertion, budget).await
+    self
+      .inner
+      .delete_with_assertion(key, assertion, budget)
+      .await
   }
 
   async fn scan(

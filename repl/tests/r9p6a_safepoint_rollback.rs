@@ -7,9 +7,7 @@ use anydb_base::{
   ColId, DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlType, TableId,
   TierPolicy, TimeoutBudget, TimeoutCeiling, Tso,
 };
-use anydb_catalog::{
-  ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta,
-};
+use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
 use anydb_engine_spi::{
   CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi, SessionIdentity,
 };

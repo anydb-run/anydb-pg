@@ -372,11 +372,12 @@ pub(super) async fn rekey_attached_child_row_li<B: KvClient>(
         .ok_or_else(|| internal("attached row is missing primary key column"))?;
       pk_val_li.push(val);
     }
-    let new_handle = encode_pk_handle_for_col_li(new_meta, pk_col_li, &pk_val_li).map_err(|err| {
-      internal(&format!(
-        "failed to encode primary key handle for attached partition: {err}"
-      ))
-    })?;
+    let new_handle =
+      encode_pk_handle_for_col_li(new_meta, pk_col_li, &pk_val_li).map_err(|err| {
+        internal(&format!(
+          "failed to encode primary key handle for attached partition: {err}"
+        ))
+      })?;
     let _ = old_store
       .delete(&mut eph, &old_handle)
       .await

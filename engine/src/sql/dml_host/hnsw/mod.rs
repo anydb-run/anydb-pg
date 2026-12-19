@@ -98,11 +98,7 @@ impl HnswBuffer {
   ///
   /// Shared by the main DML host and the inbound replication sink so both write
   /// the same nodes, tombstones and handle transitions.
-  pub(crate) fn stage_row<B: KvClient>(
-    &mut self,
-    tier2: &Tier2State<B>,
-    stage: HnswRowStage<'_>,
-  ) {
+  pub(crate) fn stage_row<B: KvClient>(&mut self, tier2: &Tier2State<B>, stage: HnswRowStage<'_>) {
     let HnswRowStage {
       table_id,
       event,

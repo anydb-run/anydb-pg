@@ -77,15 +77,17 @@ pub(super) fn resolve_ref_col_li_for_ddl(
   ref_col_name_li: &[LocalHipStr<'static>],
 ) -> PgResult<Vec<ColId>> {
   if ref_col_name_li.is_empty() {
-    return target_pk_col_li(ref_meta)?.map(<[ColId]>::to_vec).ok_or_else(|| {
-      pg_error(
-        "42830",
-        format!(
-          "there is no primary key for referenced table \"{}\"",
-          ref_meta.name.as_str()
-        ),
-      )
-    });
+    return target_pk_col_li(ref_meta)?
+      .map(<[ColId]>::to_vec)
+      .ok_or_else(|| {
+        pg_error(
+          "42830",
+          format!(
+            "there is no primary key for referenced table \"{}\"",
+            ref_meta.name.as_str()
+          ),
+        )
+      });
   }
   let mut out = Vec::with_capacity(ref_col_name_li.len());
   for name in ref_col_name_li {

@@ -192,15 +192,17 @@ pub(super) struct ResolvedIncomingFk {
 /// Resolves the parent columns referenced by `fk`.
 pub(super) fn resolve_ref_col_li(parent: &TableMeta, fk: &ForeignKey) -> PgResult<Vec<ColId>> {
   if fk.ref_col_name_li.is_empty() {
-    return target_pk_col_li(parent)?.map(<[ColId]>::to_vec).ok_or_else(|| {
-      pg_error(
-        SQLSTATE_UNDEFINED_OBJECT,
-        format!(
-          "foreign key \"{}\" references a table without a primary key",
-          fk.name.as_str()
-        ),
-      )
-    });
+    return target_pk_col_li(parent)?
+      .map(<[ColId]>::to_vec)
+      .ok_or_else(|| {
+        pg_error(
+          SQLSTATE_UNDEFINED_OBJECT,
+          format!(
+            "foreign key \"{}\" references a table without a primary key",
+            fk.name.as_str()
+          ),
+        )
+      });
   }
   fk.ref_col_name_li
     .iter()

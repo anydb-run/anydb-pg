@@ -143,7 +143,7 @@ impl<B: KvClient> EngineCtx<B> {
           now: Instant::now(),
         },
       )
-        .await?;
+      .await?;
       for (key, raw) in pair_li {
         let Some((org_id, db_id, _)) = parse_repl_slot_key(&key) else {
           continue;

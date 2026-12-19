@@ -4,7 +4,7 @@ mod support;
 
 use std::{error, rc::Rc};
 
-use anydb_base::{OrgId, DatabaseId, TimeoutBudget, TimeoutCeiling, UserId, strinc};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling, UserId, strinc};
 use anydb_catalog::TableMeta;
 use anydb_index::index_prefix;
 use anydb_kv::KeyspaceCodec;
@@ -23,7 +23,9 @@ type TestError = Box<dyn error::Error>;
 type TestResult = Result<(), TestError>;
 type RawRow = (Vec<u8>, Vec<u8>);
 
-fn engine_and_cluster(cfg: &AnyDbConfig) -> Result<(Rc<support::MockEngine>, MockCluster, KeyspaceCodec), TestError> {
+fn engine_and_cluster(
+  cfg: &AnyDbConfig,
+) -> Result<(Rc<support::MockEngine>, MockCluster, KeyspaceCodec), TestError> {
   let (engine, cluster) = support::engine_parts(cfg).map_err(|err| err.to_string())?;
   let codec = support::resolve_keyspace(&cluster, cfg).map_err(|err| err.to_string())?;
   Ok((Rc::new(engine), cluster, codec))
@@ -63,15 +65,12 @@ fn marker_present(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u8]) -
     .is_some_and(|raw| raw == USAGE_SIDECAR_MARKER_VALUE)
 }
 
-fn remove_ownership(
-  cluster: &MockCluster,
-  codec: &KeyspaceCodec,
-  prefix: &[u8],
-) -> TestResult {
-  let mut pair_li: Vec<(Vec<u8>, Option<Vec<u8>>)> = scan_raw(cluster, codec, &usage_owner_prefix(prefix))
-    .into_iter()
-    .map(|(key, _)| (codec.pack_key(&key), None))
-    .collect();
+fn remove_ownership(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u8]) -> TestResult {
+  let mut pair_li: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+    scan_raw(cluster, codec, &usage_owner_prefix(prefix))
+      .into_iter()
+      .map(|(key, _)| (codec.pack_key(&key), None))
+      .collect();
   pair_li.push((codec.pack_key(&usage_sidecar_marker_key(prefix)), None));
   let start_ts = cluster.tso_one();
   let commit_ts = cluster.tso_one();
@@ -140,7 +139,13 @@ fn r9k12d_gin_creation_marks_prefix_and_background_shards_are_idempotent() -> Te
     ] {
       run_sql(&mut session, stmt).await?;
     }
-    let (_, prefix) = index_target(&engine, org.org_id, db.db_id, "r9k12d_gin_t", "r9k12d_gin_body")?;
+    let (_, prefix) = index_target(
+      &engine,
+      org.org_id,
+      db.db_id,
+      "r9k12d_gin_t",
+      "r9k12d_gin_body",
+    )?;
     assert!(
       marker_present(&cluster, &codec, &prefix),
       "GIN index creation writes the zero-baseline calibration marker"
@@ -228,8 +233,13 @@ fn r9k12d_hnsw_creation_marks_prefix_and_background_shards_are_idempotent() -> T
     ] {
       run_sql(&mut session, stmt).await?;
     }
-    let (_, prefix) =
-      index_target(&engine, org.org_id, db.db_id, "r9k12d_hnsw_t", "r9k12d_hnsw_emb")?;
+    let (_, prefix) = index_target(
+      &engine,
+      org.org_id,
+      db.db_id,
+      "r9k12d_hnsw_t",
+      "r9k12d_hnsw_emb",
+    )?;
     assert!(
       marker_present(&cluster, &codec, &prefix),
       "HNSW index creation writes the calibration marker"
@@ -238,7 +248,8 @@ fn r9k12d_hnsw_creation_marks_prefix_and_background_shards_are_idempotent() -> T
     let sidecar_n = scan_raw(&cluster, &codec, &prefix)
       .into_iter()
       .filter(|(key, _)| {
-        key.strip_prefix(prefix.as_slice())
+        key
+          .strip_prefix(prefix.as_slice())
           .and_then(|suffix| suffix.first())
           .is_some_and(|tag| matches!(tag, b'a' | b'v' | b'd' | b'q' | b'm' | b's' | b'h' | b'r'))
       })

@@ -68,7 +68,7 @@ impl TestDb {
       .session
       .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
       .await
-      .map_err(|err| diag_box(err))?;
+      .map_err(diag_box)?;
     Ok(())
   }
 

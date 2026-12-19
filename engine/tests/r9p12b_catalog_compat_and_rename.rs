@@ -1,6 +1,7 @@
 //! r9p12b regression: legacy catalog payloads are rejected, table descriptor
 //! decode failures abort the update, and renames remove stale name keys.
 
+use std::io::Error;
 #[path = "support/mod.rs"]
 mod support;
 
@@ -12,9 +13,7 @@ use anydb_catalog::{
   obj_key,
 };
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID,
-};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -24,7 +23,7 @@ use support::{SimEngine, mock_engine};
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn boxed(message: impl Into<String>) -> Box<dyn error::Error> {
-  Box::new(std::io::Error::other(message.into()))
+  Box::new(Error::other(message.into()))
 }
 
 fn put_str(w: &mut Vec<u8>, s: &str) -> Result<(), Box<dyn error::Error>> {
@@ -138,7 +137,8 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
       let node = Rc::new(engine.clone_core(&cfg)?);
       node.mark_db_stale(org.org_id, db.db_id, 0, None);
       assert!(
-        node.ensure_db_loaded(org.org_id, db.db_id, budget)
+        node
+          .ensure_db_loaded(org.org_id, db.db_id, budget)
           .await
           .is_err(),
         "legacy v1 table ACL payload must be rejected"
@@ -202,7 +202,8 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
       let node = Rc::new(engine.clone_core(&cfg)?);
       node.mark_db_stale(org.org_id, db.db_id, 0, None);
       assert!(
-        node.ensure_db_loaded(org.org_id, db.db_id, budget)
+        node
+          .ensure_db_loaded(org.org_id, db.db_id, budget)
           .await
           .is_err(),
         "table extension without its trailing field must be rejected"
@@ -236,7 +237,8 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
       let node = Rc::new(engine.clone_core(&cfg)?);
       node.mark_db_stale(org.org_id, db.db_id, 0, None);
       assert!(
-        node.ensure_db_loaded(org.org_id, db.db_id, budget)
+        node
+          .ensure_db_loaded(org.org_id, db.db_id, budget)
           .await
           .is_err(),
         "routine payload without an owner tag must be rejected"
@@ -272,7 +274,8 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
       let node = Rc::new(engine.clone_core(&cfg)?);
       node.mark_db_stale(org.org_id, db.db_id, 0, None);
       assert!(
-        node.ensure_db_loaded(org.org_id, db.db_id, budget)
+        node
+          .ensure_db_loaded(org.org_id, db.db_id, budget)
           .await
           .is_err(),
         "role-default payload without its trailing option must be rejected"

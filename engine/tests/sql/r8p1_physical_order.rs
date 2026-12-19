@@ -1,6 +1,8 @@
 //! Physical scan ordering must bind to the chosen access path, keeping sort
 //! elimination and early limits consistent with the emitted row order.
 
+use core::cmp::Ordering;
+
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::EmbedSqlSession;
 use hio::MockRuntime;
@@ -54,16 +56,30 @@ fn r8p1_filter_index_does_not_change_order_and_limit() -> TestResult {
     ] {
       exec(&mut s, sql).await?;
     }
-    let plan = explain(&mut s, "EXPLAIN SELECT id FROM r WHERE k>=0 ORDER BY id LIMIT 1").await?;
-    assert!(!plan.contains("Sort"), "primary-key order should elide sort: {plan}");
+    let plan = explain(
+      &mut s,
+      "EXPLAIN SELECT id FROM r WHERE k>=0 ORDER BY id LIMIT 1",
+    )
+    .await?;
+    assert!(
+      !plan.contains("Sort"),
+      "primary-key order should elide sort: {plan}"
+    );
     assert_eq!(
       run(&mut s, "SELECT id FROM r WHERE k>=0 ORDER BY id LIMIT 1").await?,
       ["1"]
     );
 
     exec(&mut s, "CREATE INDEX r_k ON r(k)").await?;
-    let plan = explain(&mut s, "EXPLAIN SELECT id FROM r WHERE k>=0 ORDER BY id LIMIT 1").await?;
-    assert!(plan.contains("Sort"), "filter index reorders rows without sort: {plan}");
+    let plan = explain(
+      &mut s,
+      "EXPLAIN SELECT id FROM r WHERE k>=0 ORDER BY id LIMIT 1",
+    )
+    .await?;
+    assert!(
+      plan.contains("Sort"),
+      "filter index reorders rows without sort: {plan}"
+    );
     assert_eq!(
       run(&mut s, "SELECT id FROM r WHERE k>=0 ORDER BY id LIMIT 1").await?,
       ["1"]
@@ -73,21 +89,36 @@ fn r8p1_filter_index_does_not_change_order_and_limit() -> TestResult {
       ["1", "2"]
     );
 
-    let plan = explain(&mut s, "EXPLAIN SELECT id FROM r WHERE id>=1 ORDER BY k LIMIT 1").await?;
-    assert!(plan.contains("Sort"), "primary-key scan is not ordered by k: {plan}");
+    let plan = explain(
+      &mut s,
+      "EXPLAIN SELECT id FROM r WHERE id>=1 ORDER BY k LIMIT 1",
+    )
+    .await?;
+    assert!(
+      plan.contains("Sort"),
+      "primary-key scan is not ordered by k: {plan}"
+    );
     assert_eq!(
       run(&mut s, "SELECT id FROM r WHERE id>=1 ORDER BY k LIMIT 1").await?,
       ["2"]
     );
 
-    let plan = explain(&mut s, "EXPLAIN SELECT id FROM r WHERE k>=0 ORDER BY k LIMIT 1").await?;
+    let plan = explain(
+      &mut s,
+      "EXPLAIN SELECT id FROM r WHERE k>=0 ORDER BY k LIMIT 1",
+    )
+    .await?;
     assert!(!plan.contains("Sort"), "indexed order matches sort: {plan}");
     assert_eq!(
       run(&mut s, "SELECT id FROM r WHERE k>=0 ORDER BY k LIMIT 1").await?,
       ["2"]
     );
     assert_eq!(
-      run(&mut s, "SELECT id FROM r WHERE k>=0 ORDER BY k DESC LIMIT 1").await?,
+      run(
+        &mut s,
+        "SELECT id FROM r WHERE k>=0 ORDER BY k DESC LIMIT 1"
+      )
+      .await?,
       ["1"]
     );
     Ok::<(), String>(())
@@ -109,7 +140,10 @@ fn r8p1_directions_nulls_duplicates_and_offset() -> TestResult {
     }
     // PostgreSQL default ASC is NULLS LAST, opposite to the forward index order.
     let plan = explain(&mut s, "EXPLAIN SELECT id FROM t ORDER BY k, id LIMIT 3").await?;
-    assert!(plan.contains("Sort"), "null placement mismatch must sort: {plan}");
+    assert!(
+      plan.contains("Sort"),
+      "null placement mismatch must sort: {plan}"
+    );
     assert_eq!(
       run(&mut s, "SELECT id FROM t ORDER BY k, id LIMIT 3").await?,
       ["1", "2", "3"]
@@ -120,9 +154,16 @@ fn r8p1_directions_nulls_duplicates_and_offset() -> TestResult {
       "EXPLAIN SELECT id FROM t ORDER BY k ASC NULLS FIRST, id LIMIT 3",
     )
     .await?;
-    assert!(!plan.contains("Sort"), "forward index order matches: {plan}");
+    assert!(
+      !plan.contains("Sort"),
+      "forward index order matches: {plan}"
+    );
     assert_eq!(
-      run(&mut s, "SELECT id FROM t ORDER BY k ASC NULLS FIRST, id LIMIT 3").await?,
+      run(
+        &mut s,
+        "SELECT id FROM t ORDER BY k ASC NULLS FIRST, id LIMIT 3"
+      )
+      .await?,
       ["4", "5", "1"]
     );
 
@@ -131,9 +172,16 @@ fn r8p1_directions_nulls_duplicates_and_offset() -> TestResult {
       "EXPLAIN SELECT id FROM t ORDER BY k DESC NULLS LAST, id DESC LIMIT 3",
     )
     .await?;
-    assert!(!plan.contains("Sort"), "reverse index order matches: {plan}");
+    assert!(
+      !plan.contains("Sort"),
+      "reverse index order matches: {plan}"
+    );
     assert_eq!(
-      run(&mut s, "SELECT id FROM t ORDER BY k DESC NULLS LAST, id DESC LIMIT 3").await?,
+      run(
+        &mut s,
+        "SELECT id FROM t ORDER BY k DESC NULLS LAST, id DESC LIMIT 3"
+      )
+      .await?,
       ["3", "2", "1"]
     );
 
@@ -144,7 +192,11 @@ fn r8p1_directions_nulls_duplicates_and_offset() -> TestResult {
     .await?;
     assert!(!plan.contains("Sort"), "offset keeps ordered path: {plan}");
     assert_eq!(
-      run(&mut s, "SELECT id FROM t ORDER BY k ASC NULLS FIRST, id LIMIT 3 OFFSET 1").await?,
+      run(
+        &mut s,
+        "SELECT id FROM t ORDER BY k ASC NULLS FIRST, id LIMIT 3 OFFSET 1"
+      )
+      .await?,
       ["5", "1", "2"]
     );
 
@@ -153,9 +205,16 @@ fn r8p1_directions_nulls_duplicates_and_offset() -> TestResult {
       "EXPLAIN SELECT id FROM t ORDER BY k ASC NULLS LAST, id LIMIT 4",
     )
     .await?;
-    assert!(plan.contains("Sort"), "null placement mismatch must sort: {plan}");
+    assert!(
+      plan.contains("Sort"),
+      "null placement mismatch must sort: {plan}"
+    );
     assert_eq!(
-      run(&mut s, "SELECT id FROM t ORDER BY k ASC NULLS LAST, id LIMIT 4").await?,
+      run(
+        &mut s,
+        "SELECT id FROM t ORDER BY k ASC NULLS LAST, id LIMIT 4"
+      )
+      .await?,
       ["1", "2", "3", "4"]
     );
     Ok::<(), String>(())
@@ -180,9 +239,16 @@ fn r8p1_multirange_and_partition_order() -> TestResult {
       "EXPLAIN SELECT id FROM m WHERE id IN (4,1,3) ORDER BY id LIMIT 2",
     )
     .await?;
-    assert!(!plan.contains("Sort"), "sorted point ranges keep order: {plan}");
+    assert!(
+      !plan.contains("Sort"),
+      "sorted point ranges keep order: {plan}"
+    );
     assert_eq!(
-      run(&mut s, "SELECT id FROM m WHERE id IN (4,1,3) ORDER BY id LIMIT 2").await?,
+      run(
+        &mut s,
+        "SELECT id FROM m WHERE id IN (4,1,3) ORDER BY id LIMIT 2"
+      )
+      .await?,
       ["1", "3"]
     );
 
@@ -191,9 +257,16 @@ fn r8p1_multirange_and_partition_order() -> TestResult {
       "EXPLAIN SELECT id FROM m WHERE id IN (4,1,3) ORDER BY id DESC LIMIT 2",
     )
     .await?;
-    assert!(!plan.contains("Sort"), "reversed point ranges keep order: {plan}");
+    assert!(
+      !plan.contains("Sort"),
+      "reversed point ranges keep order: {plan}"
+    );
     assert_eq!(
-      run(&mut s, "SELECT id FROM m WHERE id IN (4,1,3) ORDER BY id DESC LIMIT 2").await?,
+      run(
+        &mut s,
+        "SELECT id FROM m WHERE id IN (4,1,3) ORDER BY id DESC LIMIT 2"
+      )
+      .await?,
       ["4", "3"]
     );
 
@@ -202,9 +275,16 @@ fn r8p1_multirange_and_partition_order() -> TestResult {
       "EXPLAIN SELECT id FROM m WHERE k IN (30,10) ORDER BY k LIMIT 2",
     )
     .await?;
-    assert!(!plan.contains("Sort"), "indexed multi-range keeps order: {plan}");
+    assert!(
+      !plan.contains("Sort"),
+      "indexed multi-range keeps order: {plan}"
+    );
     assert_eq!(
-      run(&mut s, "SELECT id FROM m WHERE k IN (30,10) ORDER BY k LIMIT 2").await?,
+      run(
+        &mut s,
+        "SELECT id FROM m WHERE k IN (30,10) ORDER BY k LIMIT 2"
+      )
+      .await?,
       ["2", "1"]
     );
 
@@ -213,9 +293,16 @@ fn r8p1_multirange_and_partition_order() -> TestResult {
       "EXPLAIN SELECT id FROM m WHERE k IN (30,10) ORDER BY k DESC LIMIT 2",
     )
     .await?;
-    assert!(!plan.contains("Sort"), "reversed indexed range keeps order: {plan}");
+    assert!(
+      !plan.contains("Sort"),
+      "reversed indexed range keeps order: {plan}"
+    );
     assert_eq!(
-      run(&mut s, "SELECT id FROM m WHERE k IN (30,10) ORDER BY k DESC LIMIT 2").await?,
+      run(
+        &mut s,
+        "SELECT id FROM m WHERE k IN (30,10) ORDER BY k DESC LIMIT 2"
+      )
+      .await?,
       ["1", "2"]
     );
 
@@ -258,25 +345,24 @@ fn r8p1_small_table_permutations_match_independent_sort() -> TestResult {
                          skip: usize,
                          take: usize|
      -> Vec<String> {
-      let mut rows: Vec<(i64, Option<i64>)> =
-        permutations[0].iter().copied().collect();
+      let mut rows: Vec<(i64, Option<i64>)> = permutations[0].to_vec();
       rows.sort_by(|a, b| {
         let ka = key(a);
         let kb = key(b);
         let ord = match (ka, kb) {
-          (None, None) => core::cmp::Ordering::Equal,
+          (None, None) => Ordering::Equal,
           (None, Some(_)) => {
             if nulls_first {
-              core::cmp::Ordering::Less
+              Ordering::Less
             } else {
-              core::cmp::Ordering::Greater
+              Ordering::Greater
             }
           }
           (Some(_), None) => {
             if nulls_first {
-              core::cmp::Ordering::Greater
+              Ordering::Greater
             } else {
-              core::cmp::Ordering::Less
+              Ordering::Less
             }
           }
           (Some(a), Some(b)) => {

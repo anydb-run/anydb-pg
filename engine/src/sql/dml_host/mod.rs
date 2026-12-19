@@ -111,8 +111,7 @@ pub(crate) use encode::{
 };
 pub(crate) use fk_cache::FkRefCache;
 pub(crate) use hnsw::{
-  HnswBuffer, HnswRowStage, HnswUsageCtx, clear_hnsw_intent_li, flush_hnsw,
-  replay_hnsw_intent_li,
+  HnswBuffer, HnswRowStage, HnswUsageCtx, clear_hnsw_intent_li, flush_hnsw, replay_hnsw_intent_li,
 };
 pub(crate) use repl_trigger::ReplTriggerRunner;
 pub(crate) use run::{

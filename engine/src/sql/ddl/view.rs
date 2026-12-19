@@ -19,9 +19,7 @@ use super::{
   prelude::*,
   storage::{drop_one_table_in, rebind_ext_after_truncate},
 };
-use crate::engine::{
-  MATVIEW_REFRESH_RENEW_MS, ObjAclKind, SidecarKeyReconcileReq, SidecarKind,
-};
+use crate::engine::{MATVIEW_REFRESH_RENEW_MS, ObjAclKind, SidecarKeyReconcileReq, SidecarKind};
 
 /// One staging HNSW index and its indexed column.
 type StagingHnswLi<B> = Vec<(KvHnswIndex<HnswUsageKv<B>>, ColId)>;

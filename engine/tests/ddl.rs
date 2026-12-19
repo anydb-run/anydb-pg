@@ -56,10 +56,6 @@ mod r7d13_no_scan_ddl;
 mod r7d21_validate_lock;
 #[path = "ddl/r7d6_ast_ddl.rs"]
 mod r7d6_ast_ddl;
-#[path = "ddl/r9p10_matview_refresh_lease.rs"]
-mod r9p10_matview_refresh_lease;
-#[path = "ddl/r9p2a_rekey_gin_hnsw.rs"]
-mod r9p2a_rekey_gin_hnsw;
 #[path = "ddl/r7e11_cross_core_lock.rs"]
 mod r7e11_cross_core_lock;
 #[path = "ddl/r7e15_ctas.rs"]
@@ -68,6 +64,10 @@ mod r7e15_ctas;
 mod r7e26_view_dml_lock_release;
 #[path = "ddl/r7e27_lock_pending_and_subquery.rs"]
 mod r7e27_lock_pending_and_subquery;
+#[path = "ddl/r9p10_matview_refresh_lease.rs"]
+mod r9p10_matview_refresh_lease;
+#[path = "ddl/r9p2a_rekey_gin_hnsw.rs"]
+mod r9p2a_rekey_gin_hnsw;
 #[path = "ddl/schema_enum.rs"]
 mod schema_enum;
 #[path = "ddl/seq_lifecycle.rs"]

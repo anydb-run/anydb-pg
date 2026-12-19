@@ -225,11 +225,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
 
   /// Verifies one page of cancel signals, reclaims them in bounded batches and
   /// applies the recorded side effects only after each reclaim commit.
-  async fn apply_signal_page(
-    &mut self,
-    row_li: Vec<RawPair>,
-    now_ms: u64,
-  ) -> ServerResult<bool> {
+  async fn apply_signal_page(&mut self, row_li: Vec<RawPair>, now_ms: u64) -> ServerResult<bool> {
     let mut delete_li = Vec::new();
     let mut action_li = Vec::new();
     let mut deleted = false;
@@ -244,11 +240,15 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
       if delete_li.len() < CANCEL_SIGNAL_DELETE_BATCH {
         continue;
       }
-      self.flush_signal_batch(&mut delete_li, &mut action_li).await?;
+      self
+        .flush_signal_batch(&mut delete_li, &mut action_li)
+        .await?;
       deleted = true;
     }
     if !delete_li.is_empty() {
-      self.flush_signal_batch(&mut delete_li, &mut action_li).await?;
+      self
+        .flush_signal_batch(&mut delete_li, &mut action_li)
+        .await?;
       deleted = true;
     }
     Ok(deleted)

@@ -26,7 +26,11 @@ const CALIBRATION_BUDGET_MS: u64 = 5_000;
 pub(crate) async fn run<B: KvClient>(engine: Rc<EngineCtx<B>>, stop: AbortToken) {
   loop {
     let calibrated = scan(&engine).await;
-    let pause = if calibrated > 0 { 0 } else { CALIBRATION_IDLE_MS };
+    let pause = if calibrated > 0 {
+      0
+    } else {
+      CALIBRATION_IDLE_MS
+    };
     match select(stop.aborted(), sleep(Duration::from_millis(pause))).await {
       Either::Left(_) => break,
       Either::Right(()) => {}
@@ -41,10 +45,7 @@ async fn scan<B: KvClient>(engine: &EngineCtx<B>) -> usize {
     None,
     None,
   );
-  match engine
-    .calibrate_resident_legacy_sidecar_li(budget)
-    .await
-  {
+  match engine.calibrate_resident_legacy_sidecar_li(budget).await {
     Ok(calibrated) => calibrated,
     Err(err) => {
       log::warn!("anydb: sidecar calibration pass failed: {err}");

@@ -7,9 +7,11 @@ use hio::sync::Mutex;
 use row::image_of_pairs;
 
 use super::*;
-use crate::engine::{SubTablePhase, SubscriptionSyncState};
-use crate::sql::dml_host::{
-  HnswBuffer, HnswRowStage, HnswUsageCtx, ReplTriggerRunner, clear_hnsw_intent_li, flush_hnsw,
+use crate::{
+  engine::{SubTablePhase, SubscriptionSyncState},
+  sql::dml_host::{
+    HnswBuffer, HnswRowStage, HnswUsageCtx, ReplTriggerRunner, clear_hnsw_intent_li, flush_hnsw,
+  },
 };
 
 mod apply;
@@ -390,10 +392,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
     &mut self,
     runner: &mut Option<ReplTriggerRunner<B>>,
   ) -> ReplResult<bool> {
-    self
-      .hnsw_pending
-      .borrow_mut()
-      .savepoint(ROW_SAVEPOINT);
+    self.hnsw_pending.borrow_mut().savepoint(ROW_SAVEPOINT);
     let Some(runner) = runner.as_mut() else {
       return Ok(false);
     };
@@ -535,12 +534,8 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
         .await;
         if flush_res.is_ok()
           && !hnsw_key_li.is_empty()
-          && let Err(err) = clear_hnsw_intent_li(
-            cfg.engine.as_ref(),
-            &hnsw_key_li,
-            TimeoutBudget::empty(),
-          )
-          .await
+          && let Err(err) =
+            clear_hnsw_intent_li(cfg.engine.as_ref(), &hnsw_key_li, TimeoutBudget::empty()).await
         {
           warn!(
             "hnsw intent cleanup failed, recovery will replay it: {}",

@@ -133,7 +133,11 @@ fn r8p8_explicit_txn_cross_page_key_update_and_uncommitted_row() -> TestResult {
       "INSERT INTO r8p8_upd VALUES (2000, 5000, repeat('u', 1024))",
     )
     .await?;
-    exec(&mut session, "CREATE UNIQUE INDEX r8p8_upd_k ON r8p8_upd(k)").await?;
+    exec(
+      &mut session,
+      "CREATE UNIQUE INDEX r8p8_upd_k ON r8p8_upd(k)",
+    )
+    .await?;
     exec(&mut session, "COMMIT").await?;
     assert_eq!(
       scalar(&mut session, "SELECT id FROM r8p8_upd WHERE k = 1100").await?,
@@ -174,9 +178,7 @@ fn r8p8_explicit_txn_partitioned_wide_columns_build() -> TestResult {
     ] {
       exec(
         &mut session,
-        &format!(
-          "CREATE TABLE {name} PARTITION OF r8p8_part FOR VALUES FROM ({from}) TO ({to})"
-        ),
+        &format!("CREATE TABLE {name} PARTITION OF r8p8_part FOR VALUES FROM ({from}) TO ({to})"),
       )
       .await?;
     }

@@ -4,8 +4,10 @@ use anydb_base::{ExpBackoff, TimeoutBudget};
 use anydb_catalog::Catalog;
 
 use super::*;
-use crate::engine::{SubscriptionSyncState, subscription_state_key};
-use crate::sql::pinned;
+use crate::{
+  engine::{SubscriptionSyncState, subscription_state_key},
+  sql::pinned,
+};
 
 /// Spawns one local inbound replication worker task for an enabled subscription.
 ///

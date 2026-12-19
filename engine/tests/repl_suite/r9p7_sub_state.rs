@@ -1,7 +1,5 @@
 use anydb_base::{DatabaseId, OrgId};
-use anydb_pg_engine::engine::{
-  SubTablePhase, SubscriptionSyncState, subscription_state_key,
-};
+use anydb_pg_engine::engine::{SubTablePhase, SubscriptionSyncState, subscription_state_key};
 
 use super::*;
 use crate::support;
@@ -49,14 +47,18 @@ async fn load_sync_state(
   engine: &EngineCtx<MockTiKvClient>,
   key: &[u8],
 ) -> TestResult2<Option<SubscriptionSyncState>> {
-  let raw = engine.probe().kv.get_raw(key, TimeoutBudget::empty()).await?;
+  let raw = engine
+    .probe()
+    .kv
+    .get_raw(key, TimeoutBudget::empty())
+    .await?;
   raw
     .map(|raw| SubscriptionSyncState::decode(&raw).map_err(|err| err.to_string().into()))
     .transpose()
 }
 
-fn new_sink<'a>(
-  engine: &'a EngineCtx<MockTiKvClient>,
+fn new_sink(
+  engine: &EngineCtx<MockTiKvClient>,
   org_id: OrgId,
   db_id: DatabaseId,
   key: Vec<u8>,
@@ -187,9 +189,7 @@ fn r9p7_subscription_sync_state_persists_and_skips_ready_copy_after_restart() ->
     );
     assert!(resumed.is_table_copy_ready("public", "r9p7_sub_tbl"));
     assert_eq!(
-      resumed
-        .subscription_sync()
-        .map(|state| state.applied_lsn),
+      resumed.subscription_sync().map(|state| state.applied_lsn),
       Some(0x21)
     );
     resumed.relation(&rel).await?;

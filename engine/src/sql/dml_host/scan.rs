@@ -189,7 +189,9 @@ impl TablePageCursor {
           stopped = true;
           break;
         }
-        let handle = store.decode_row_handle(&raw_key).map_err(store_error_diag)?;
+        let handle = store
+          .decode_row_handle(&raw_key)
+          .map_err(store_error_diag)?;
         let val_li = store
           .decode_projected(&raw, projection)
           .map_err(store_error_diag)?;

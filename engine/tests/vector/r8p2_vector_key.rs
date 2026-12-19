@@ -6,9 +6,11 @@ use std::error;
 use anydb_base::TimeoutBudget;
 use hio::MockRuntime;
 
-use crate::ddl::new_session;
-use crate::ddl_error::run_err;
-use crate::ddl_query::{cell, run};
+use crate::{
+  ddl::new_session,
+  ddl_error::run_err,
+  ddl_query::{cell, run},
+};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -17,7 +19,11 @@ async fn ids(
   sql: &str,
 ) -> Result<Vec<String>, Box<dyn error::Error>> {
   let out = run(session, sql).await?;
-  Ok((0..out.row_li.len()).map(|row| cell(&out, row, 0)).collect())
+  Ok(
+    (0..out.row_li.len())
+      .map(|row| cell(&out, row, 0))
+      .collect(),
+  )
 }
 
 #[test]
@@ -143,13 +149,21 @@ fn r8p2_vector_unique_zero_backfill_update_delete_and_reload() -> TestResult {
 
     run(&mut session, "UPDATE u SET v = '[-2]' WHERE id = 2").await?;
     assert_eq!(
-      ids(&mut session, "SELECT id FROM u ORDER BY v ASC NULLS FIRST, id").await?,
+      ids(
+        &mut session,
+        "SELECT id FROM u ORDER BY v ASC NULLS FIRST, id"
+      )
+      .await?,
       ["2", "1"]
     );
     run(&mut session, "DELETE FROM u WHERE id = 1").await?;
     run(&mut session, "INSERT INTO u VALUES (3,'[-0]')").await?;
     assert_eq!(
-      ids(&mut session, "SELECT id FROM u ORDER BY v ASC NULLS FIRST, id").await?,
+      ids(
+        &mut session,
+        "SELECT id FROM u ORDER BY v ASC NULLS FIRST, id"
+      )
+      .await?,
       ["2", "3"]
     );
 
@@ -158,7 +172,11 @@ fn r8p2_vector_unique_zero_backfill_update_delete_and_reload() -> TestResult {
       .ensure_db_loaded(org_id, db_id, TimeoutBudget::empty())
       .await?;
     assert_eq!(
-      ids(&mut session, "SELECT id FROM u ORDER BY v ASC NULLS FIRST, id").await?,
+      ids(
+        &mut session,
+        "SELECT id FROM u ORDER BY v ASC NULLS FIRST, id"
+      )
+      .await?,
       ["2", "3"]
     );
     let reload_conflict = run_err(&mut session, "INSERT INTO u VALUES (4,'[0]')").await?;

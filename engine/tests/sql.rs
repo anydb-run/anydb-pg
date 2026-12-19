@@ -72,28 +72,14 @@ mod r7d14_prepare;
 mod r7d17_expr_partial;
 #[path = "sql/r7d22_sorted_scan.rs"]
 mod r7d22_sorted_scan;
-#[path = "sql/r8p1_physical_order.rs"]
-mod r8p1_physical_order;
 #[path = "sql/r7d2e_gin_tso.rs"]
 mod r7d2e_gin_tso;
 #[path = "sql/r7d5c_r7d10_regress.rs"]
 mod r7d5c_r7d10_regress;
 #[path = "sql/r7e4_partition_prune.rs"]
 mod r7e4_partition_prune;
-#[path = "sql/r9p12_stats_cache_and_client.rs"]
-mod r9p12_stats_cache_and_client;
-#[path = "sql/r9p5b_dag_desc_fallback.rs"]
-mod r9p5b_dag_desc_fallback;
 #[path = "sql/r7e59_in_set.rs"]
 mod r7e59_in_set;
-#[path = "sql/r9p1_pk_range_strinc.rs"]
-mod r9p1_pk_range_strinc;
-#[path = "sql/r9p4_cast_keyrange.rs"]
-mod r9p4_cast_keyrange;
-#[path = "sql/r9p4a_jsonb_order.rs"]
-mod r9p4a_jsonb_order;
-#[path = "sql/r9p4b_keyrange_consolidation.rs"]
-mod r9p4b_keyrange_consolidation;
 #[path = "sql/r7e5_cte_materialized.rs"]
 mod r7e5_cte_materialized;
 #[path = "sql/r7e5a_decimal_literal.rs"]
@@ -104,6 +90,20 @@ mod r7e5e_nested_correlated;
 mod r7e5f_exists_residual;
 #[path = "sql/r7e5n_exists_prefix_lookup.rs"]
 mod r7e5n_exists_prefix_lookup;
+#[path = "sql/r8p1_physical_order.rs"]
+mod r8p1_physical_order;
+#[path = "sql/r9p12_stats_cache_and_client.rs"]
+mod r9p12_stats_cache_and_client;
+#[path = "sql/r9p1_pk_range_strinc.rs"]
+mod r9p1_pk_range_strinc;
+#[path = "sql/r9p4_cast_keyrange.rs"]
+mod r9p4_cast_keyrange;
+#[path = "sql/r9p4a_jsonb_order.rs"]
+mod r9p4a_jsonb_order;
+#[path = "sql/r9p4b_keyrange_consolidation.rs"]
+mod r9p4b_keyrange_consolidation;
+#[path = "sql/r9p5b_dag_desc_fallback.rs"]
+mod r9p5b_dag_desc_fallback;
 #[path = "sql/rc_lock_and_gin_cfg.rs"]
 mod rc_lock_and_gin_cfg;
 #[path = "support/review.rs"]

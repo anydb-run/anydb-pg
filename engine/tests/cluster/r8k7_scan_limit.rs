@@ -12,9 +12,7 @@ use anydb_catalog::{
 use anydb_kv::KvError;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_net::pid_node_id;
-use anydb_pg_engine::{
-  EngineCtx, cluster::EmbedCancelListener,
-};
+use anydb_pg_engine::{EngineCtx, cluster::EmbedCancelListener};
 use anydb_pg_repl::SlotState;
 use anydb_pg_server::cluster::CancelListenerSpi;
 use anydb_runtime::AnyDbConfig;
@@ -42,10 +40,7 @@ fn slot_row(org_id: u64, db_id: u64, idx: usize) -> (Vec<u8>, Vec<u8>) {
   let mut slot = SlotState::new(&name, "pgoutput", 1_000 + idx as u64);
   slot.lease_owner = 7;
   slot.lease_until_ms = u64::MAX;
-  (
-    repl_slot_key(org_id, db_id, slot.slot_id),
-    slot.encode(),
-  )
+  (repl_slot_key(org_id, db_id, slot.slot_id), slot.encode())
 }
 
 async fn put_pairs(
@@ -53,17 +48,12 @@ async fn put_pairs(
   pair_li: &[(Vec<u8>, Vec<u8>)],
 ) -> TestResult {
   for chunk in pair_li.chunks(200) {
-    catalog
-      .put_raw_li(chunk, TimeoutBudget::empty())
-      .await?;
+    catalog.put_raw_li(chunk, TimeoutBudget::empty()).await?;
   }
   Ok(())
 }
 
-async fn stage_wire_signals(
-  node: &EngineCtx<MockTiKvClient>,
-  cnt: usize,
-) -> TestResult<u64> {
+async fn stage_wire_signals(node: &EngineCtx<MockTiKvClient>, cnt: usize) -> TestResult<u64> {
   let ts = node.probe().tso.tso().await?;
   let target = u64::from(pid_node_id(node.node_pid_u32()));
   let auth = CancelAuth::wire_secret(b"r8k7").ok_or("wire secret")?;
@@ -80,16 +70,11 @@ async fn stage_wire_signals(
       reason: CancelReason::Cancel,
       auth,
     };
-    pair_li.push((
-      cancel_signal_key(target, pid),
-      signal.encode().to_vec(),
-    ));
+    pair_li.push((cancel_signal_key(target, pid), signal.encode().to_vec()));
   }
   let catalog = &node.probe().kv;
   for chunk in pair_li.chunks(200) {
-    catalog
-      .put_raw_li(chunk, TimeoutBudget::empty())
-      .await?;
+    catalog.put_raw_li(chunk, TimeoutBudget::empty()).await?;
   }
   Ok(target)
 }
@@ -105,8 +90,7 @@ fn r8k7_cancel_scan_pages_cleans_in_batches_and_keeps_bounded_requests() -> Test
       let target = stage_wire_signals(&node, 1_100).await?;
       let prewrite_before = cluster.prewrite_call_cnt();
 
-      let mut listener =
-        EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node)).await?;
+      let mut listener = EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node)).await?;
       listener.poll().await?;
       let wire_li = listener.take_wire_cancel_li();
       assert_eq!(wire_li.len(), 1_100);
@@ -140,8 +124,7 @@ fn r8k7_cancel_retry_after_delete_failure_delivers_each_signal_once() -> TestRes
       let node = Rc::new(support::mock_engine(&cfg)?);
       let cluster = node.sim_cluster().ok_or("mock cluster")?;
       let target = stage_wire_signals(&node, 3).await?;
-      let mut listener =
-        EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node)).await?;
+      let mut listener = EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node)).await?;
 
       cluster.inject_prewrite_error(KvError::DataNotReady);
       assert!(
@@ -189,7 +172,7 @@ fn r8k7_repl_slot_listing_pages_all_bounded_at_one_snapshot() -> TestResult {
       let node = Rc::new(support::mock_engine(&cfg)?);
       let cluster = node.sim_cluster().ok_or("mock cluster")?;
       let pair_li: Vec<_> = (0..1_100).map(|idx| slot_row(1, 2, idx)).collect();
-      put_pairs(&node.probe().kv, &pair_li).await?;
+      put_pairs(node.probe().kv, &pair_li).await?;
 
       let slot_li = node.repl_backend(1, 2).list_repl_slot_li().await?;
       assert_eq!(slot_li.len(), 1_100);
@@ -250,13 +233,19 @@ fn r8k7_cluster_refresh_pages_and_swaps_only_a_complete_view() -> TestResult {
       let old_slot_li = engine.probe().cluster_view.borrow().slot_li.clone();
       client.arm_fault_current(GatePoint::Scan);
       assert!(
-        engine.refresh_cluster_view(TimeoutBudget::empty()).await.is_err(),
+        engine
+          .refresh_cluster_view(TimeoutBudget::empty())
+          .await
+          .is_err(),
         "injected scan failure must surface"
       );
       {
         let view = engine.probe().cluster_view.borrow();
         assert_eq!(view.node_lease_li.len(), 1);
-        assert_eq!(view.slot_li, old_slot_li, "a failed refresh keeps the old view");
+        assert_eq!(
+          view.slot_li, old_slot_li,
+          "a failed refresh keeps the old view"
+        );
       }
 
       engine.refresh_cluster_view(TimeoutBudget::empty()).await?;

@@ -463,7 +463,9 @@ fn r9p9b_setval_keeps_start_and_restart_uses_start() -> TestResult {
     let schema_id = SchemaId::new(1);
     {
       let dir = f.engine.probe().dir.borrow();
-      let entry = dir.sequence_in(f.org_id, f.db_id, schema_id, "s").ok_or("s missing")?;
+      let entry = dir
+        .sequence_in(f.org_id, f.db_id, schema_id, "s")
+        .ok_or("s missing")?;
       assert_eq!(entry.meta.start, 10, "setval must not overwrite start");
       assert!(entry.meta.cycle, "setval must preserve cycle");
     }
@@ -510,7 +512,11 @@ fn r9p9b_alter_sequence_applies_cycle_start_cache_and_default_min() -> TestResul
         min.meta.min_value, 1,
         "NO MINVALUE on an ascending sequence must default to 1"
       );
-      assert_eq!(min.meta.max_value, i64::MAX, "NO MAXVALUE must restore the default");
+      assert_eq!(
+        min.meta.max_value,
+        i64::MAX,
+        "NO MAXVALUE must restore the default"
+      );
     }
     exec_all(&mut f.admin, "ALTER SEQUENCE opt_seq RESTART").await?;
     assert_eq!(
@@ -535,15 +541,24 @@ fn r9p9b_alter_sequence_rejects_invalid_bounds_and_options() -> TestResult {
     )
     .await?;
     for (sql, label) in [
-      ("ALTER SEQUENCE bad_seq MINVALUE 20 MAXVALUE 20", "equal bounds"),
+      (
+        "ALTER SEQUENCE bad_seq MINVALUE 20 MAXVALUE 20",
+        "equal bounds",
+      ),
       ("ALTER SEQUENCE bad_seq MINVALUE 30", "min above max"),
       ("ALTER SEQUENCE bad_seq START WITH 21", "start above max"),
       ("ALTER SEQUENCE bad_seq START WITH 0", "start below min"),
-      ("ALTER SEQUENCE bad_seq RESTART WITH 21", "restart above max"),
+      (
+        "ALTER SEQUENCE bad_seq RESTART WITH 21",
+        "restart above max",
+      ),
       ("ALTER SEQUENCE bad_seq RESTART WITH 0", "restart below min"),
       ("ALTER SEQUENCE bad_seq CACHE 0", "zero cache"),
       ("ALTER SEQUENCE bad_seq INCREMENT BY 0", "zero increment"),
-      ("ALTER SEQUENCE bad_seq INCREMENT BY -1", "negative increment"),
+      (
+        "ALTER SEQUENCE bad_seq INCREMENT BY -1",
+        "negative increment",
+      ),
     ] {
       assert_eq!(
         exec_err(&mut f.admin, sql).await?,

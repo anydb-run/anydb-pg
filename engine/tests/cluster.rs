@@ -56,10 +56,10 @@ mod r8k7_scan_limit;
 mod restart_catalog_epoch;
 #[path = "cluster/schema_fence_lease.rs"]
 mod schema_fence_lease;
-#[path = "support/simple.rs"]
-mod simple;
 #[path = "support/shared_mock.rs"]
 pub mod shared_mock;
+#[path = "support/simple.rs"]
+mod simple;
 #[path = "support/stack.rs"]
 mod stack;
 #[path = "support/statement.rs"]

@@ -456,15 +456,17 @@ pub(in super::super) async fn exec_validate_constraint<B: KvClient>(
       };
       let (ref_meta, ref_col_name_li) = ref_meta;
       let ref_col_li = if fk_meta.ref_col_li.is_empty() {
-        target_pk_col_li(&ref_meta)?.map(<[ColId]>::to_vec).ok_or_else(|| {
-          pg_error(
-            "42830",
-            format!(
-              "there is no primary key for referenced table \"{}\"",
-              ref_meta.name.as_str()
-            ),
-          )
-        })?
+        target_pk_col_li(&ref_meta)?
+          .map(<[ColId]>::to_vec)
+          .ok_or_else(|| {
+            pg_error(
+              "42830",
+              format!(
+                "there is no primary key for referenced table \"{}\"",
+                ref_meta.name.as_str()
+              ),
+            )
+          })?
       } else {
         fk_meta.ref_col_li.clone()
       };
