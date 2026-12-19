@@ -7,7 +7,9 @@ use anydb_plan::{
   Error, Result,
   catalog::CatalogView,
   ir::ExprTy,
-  shared::{BetweenExpr, emit_between, emit_in_subquery, emit_not, fold_bool_slice},
+  shared::{
+    BetweenExpr, emit_between, emit_bpchar_text, emit_in_subquery, emit_not, fold_bool_slice,
+  },
 };
 
 use super::{BetweenFlag, Binder, BoundRowLhs};
@@ -376,6 +378,8 @@ impl<C: CatalogView> Binder<'_, C> {
     op: BinaryOp,
   ) -> Result<ExprId> {
     let (left, right, _) = self.unify_pair(left, right, CastContext::Implicit, None)?;
+    let left = emit_bpchar_text(self, left)?;
+    let right = emit_bpchar_text(self, right)?;
     let left_ty = self.ty_of(left);
     let right_ty = self.ty_of(right);
     self.make_expr(

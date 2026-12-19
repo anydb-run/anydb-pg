@@ -83,6 +83,23 @@ fn trim_preserves_direction_and_argument_order() -> Result<(), Error> {
 }
 
 #[test]
+fn bpchar_operations_trim_trailing_spaces() -> Result<(), Error> {
+  let schema = SchemaSnapshot::from_ddl("CREATE TABLE bp (a char(5), b char(5));")?;
+  for sql in [
+    "SELECT a FROM bp WHERE a = 'x'",
+    "SELECT a FROM bp WHERE 'x' = a",
+    "SELECT a FROM bp WHERE a = b",
+    "SELECT a::text FROM bp",
+    "SELECT a FROM bp WHERE a LIKE 'x%'",
+    "SELECT a FROM bp WHERE a IN ('x', 'y')",
+  ] {
+    let plan = bind_sql(&schema, ctx(), RoleContext::role(RoleId::new(1)), sql)?;
+    assert!(func_call(&plan, FuncId::Rtrim).is_some(), "{sql}");
+  }
+  Ok(())
+}
+
+#[test]
 fn interval_literals_keep_their_trailing_unit() -> Result<(), Error> {
   let plan = bind("SELECT interval '5' day")?;
   let literal = plan

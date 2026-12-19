@@ -64,6 +64,26 @@ impl<C: CatalogView> Binder<'_, C> {
     context: CastContext,
   ) -> Result<ExprId> {
     let from = self.ty_of(expr);
+    let expr = if from.sql_type == SqlType::Bpchar
+      && matches!(
+        to,
+        SqlType::Text
+          | SqlType::Varchar
+          | SqlType::Char
+          | SqlType::Name
+          | SqlType::Cstring
+          | SqlType::Clob
+      )
+    {
+      let trimmed = anydb_plan::shared::emit_bpchar_text(self, expr)?;
+      if to == SqlType::Text && type_mod < 0 {
+        return Ok(trimmed);
+      }
+      trimmed
+    } else {
+      expr
+    };
+    let from = self.ty_of(expr);
     if from.sql_type == to && type_mod < 0 {
       return Ok(expr);
     }

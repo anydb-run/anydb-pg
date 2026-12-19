@@ -284,6 +284,8 @@ impl<C: CatalogView> Binder<'_, C> {
           Some(SqlType::Text)
         };
         let (left, right, _) = self.unify_pair(left, right, CastContext::Implicit, fallback)?;
+        let left = anydb_plan::shared::emit_bpchar_text(self, left)?;
+        let right = anydb_plan::shared::emit_bpchar_text(self, right)?;
         let left_ty = self.ty_of(left);
         let right_ty = self.ty_of(right);
         let op = match lower {
