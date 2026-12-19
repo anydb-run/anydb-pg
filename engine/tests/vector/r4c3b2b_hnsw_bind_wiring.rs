@@ -9,7 +9,7 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{IndexId, TimeoutBudget, TimeoutCeiling, unbiject64};
+use anydb_base::{IndexId, TimeoutBudget, TimeoutCeiling, strinc, unbiject64};
 use anydb_index::{
   HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, VectorMetric, decode_vector, hnsw_node_id,
 };
@@ -343,39 +343,51 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
         .map_err(|err| err.to_string())?;
       let budget = TimeoutBudget::empty();
 
-      // Stale layout: tag | table | index | node | vector, which starts with
-      // the put tag rather than the current layout byte.
-      let mut stale = Vec::with_capacity(1 + 8 * 3 + 12);
-      stale.push(1_u8);
-      stale.extend_from_slice(&table_id.to_be_bytes());
-      stale.extend_from_slice(&index_id.to_be_bytes());
-      stale.extend_from_slice(&77_u64.to_be_bytes());
-      stale.extend_from_slice(&1.0_f32.to_le_bytes());
-      stale.extend_from_slice(&0.0_f32.to_le_bytes());
-      stale.extend_from_slice(&0.0_f32.to_le_bytes());
-      // Bound layout: layout | tag | table | index | f32_n | vector | space |
-      // handle.
-      let mut bound = Vec::with_capacity(1 + 1 + 8 * 2 + 4 + 12 + 1 + 8);
-      bound.push(2_u8);
-      bound.push(1_u8);
-      bound.extend_from_slice(&table_id.to_be_bytes());
-      bound.extend_from_slice(&index_id.to_be_bytes());
-      bound.extend_from_slice(&3_u32.to_be_bytes());
-      bound.extend_from_slice(&0.0_f32.to_le_bytes());
-      bound.extend_from_slice(&1.0_f32.to_le_bytes());
-      bound.extend_from_slice(&0.0_f32.to_le_bytes());
-      bound.push(0_u8);
-      bound.extend_from_slice(&88_i64.to_be_bytes());
-      // Unknown layout: a magic byte outside every defined layout.
+      run_sql(&mut session, "INSERT INTO it_wired VALUES (88, '[0,1,0]')").await?;
+      let base_prefix = spec.base_prefix()?;
+      let base_end = strinc(&base_prefix).ok_or("index prefix has no end")?;
+      let packed_base = codec.pack_range(&base_prefix, &base_end);
+      let graph_key_li: Vec<Vec<u8>> = cluster
+        .scan_range(&packed_base.start, &packed_base.end, cluster.tso_one(), 10_000)
+        .into_iter()
+        .filter_map(|(key, _)| {
+          codec
+            .strip_key(&key)
+            .ok()
+            .map(|logical| logical.to_vec())
+        })
+        .collect();
+      raw_delete_li(&cluster, &codec, &graph_key_li)?;
+
+      let db_prefix =
+        anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
+      // Legacy `(start_ts, seq)` marker key with an old layout payload.
+      let mut legacy_key = db_prefix.clone();
+      legacy_key.extend_from_slice(&101_u64.to_be_bytes());
+      legacy_key.extend_from_slice(&0_u64.to_be_bytes());
+      let stale = vec![1_u8, 2, 3, 4];
+      // Valid key shape with a malformed version value.
+      let unknown_key = anydb_catalog::hnsw_intent_key(
+        org.org_id.get(),
+        database.db_id.get(),
+        table_id,
+        index_id,
+        0,
+        &Handle::Int(77).encode_handle(),
+      );
       let unknown = vec![9_u8, 1, 2, 3, 4];
-      let stale_key =
-        anydb_catalog::hnsw_intent_key(org.org_id.get(), database.db_id.get(), 101, 0);
-      let unknown_key =
-        anydb_catalog::hnsw_intent_key(org.org_id.get(), database.db_id.get(), 102, 0);
-      let bound_key =
-        anydb_catalog::hnsw_intent_key(org.org_id.get(), database.db_id.get(), 103, 0);
+      // Valid marker for row 88.
+      let bound_key = anydb_catalog::hnsw_intent_key(
+        org.org_id.get(),
+        database.db_id.get(),
+        table_id,
+        index_id,
+        0,
+        &Handle::Int(88).encode_handle(),
+      );
+      let bound = 103_u64.to_be_bytes().to_vec();
       let intent_li = [
-        (stale_key.clone(), stale),
+        (legacy_key.clone(), stale),
         (unknown_key.clone(), unknown),
         (bound_key, bound),
       ];
@@ -406,9 +418,8 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
       assert_eq!(probe.node_of_handle(&Handle::Int(77), budget).await?, None);
       assert_eq!(probe.node_of_handle(&Handle::Int(88), budget).await?, None);
 
-      // Removing the bad layouts lets the next reload replay only the bound
-      // intent; it applies the graph write and cleans all its rows.
-      raw_delete_li(&cluster, &codec, &[stale_key, unknown_key])?;
+      // Removing the bad rows lets the next reload apply the valid marker.
+      raw_delete_li(&cluster, &codec, &[legacy_key, unknown_key])?;
       engine.mark_db_stale(org.org_id, database.db_id, 0, None);
       run_sql(&mut session, "SELECT count(*) FROM it_wired").await?;
       assert!(
@@ -428,7 +439,7 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
         None
       );
       assert_eq!(probe.handle_of_node(77, budget).await?, None);
-      // The bound layout allocated through the mapping during the replay.
+      // The valid marker allocated through the mapping during the replay.
       assert_eq!(
         vector_of_node(&cluster, &codec, &spec, 88)?,
         Some(vec![0.0, 1.0, 0.0])

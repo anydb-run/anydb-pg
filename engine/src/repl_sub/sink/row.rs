@@ -105,8 +105,16 @@ impl<B: KvClient> EmbedInboundSink<B> {
   pub(super) fn target_table(&self, rel: &InboundRelation) -> ReplResult<(TableMeta, TableStore)> {
     let meta = {
       let dir = self.dir.borrow();
+      let schema = dir
+        .schema(self.org_id, self.db_id, &rel.nspname)
+        .ok_or_else(|| {
+          ReplError::Hook(format!(
+            "target schema \"{}\" not found in local database",
+            rel.nspname
+          ))
+        })?;
       dir
-        .table(self.org_id, self.db_id, &rel.relname)
+        .table_in(self.org_id, self.db_id, schema.schema_id, &rel.relname)
         .map(|embed| embed.meta.clone())
         .ok_or_else(|| {
           ReplError::Hook(format!(

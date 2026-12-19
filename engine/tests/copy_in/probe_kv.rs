@@ -3,7 +3,7 @@
 use core::cell::{Cell, RefCell};
 use std::time::Instant;
 
-use anydb_base::{AdaptiveWindow, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{AdaptiveWindow, DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::hnsw_intent_db_prefix;
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
@@ -84,10 +84,9 @@ impl ProbeKv {
     }
     let prefix = self.metric.intent_prefix.borrow();
     !prefix.is_empty()
-      && req
-        .mutation_li
-        .iter()
-        .all(|entry| entry.op == MutOp::Delete && entry.key.starts_with(prefix.as_slice()))
+      && req.mutation_li.iter().any(|entry| {
+        entry.op == MutOp::Delete && entry.key.starts_with(prefix.as_slice())
+      })
   }
 }
 
@@ -244,10 +243,13 @@ impl KvClient for ProbeKv {
 
 /// Engine, session, cluster and probe statistics of one HNSW test fixture.
 pub(crate) struct ProbeFixture {
+  pub(crate) engine: Rc<EngineCtx<ProbeKv>>,
   pub(crate) session: EmbedSqlSession<ProbeKv>,
   pub(crate) metric: Rc<ProbeMetric>,
   pub(crate) cluster: MockCluster,
   pub(crate) keyspace: KeyspaceCodec,
+  pub(crate) org_id: OrgId,
+  pub(crate) db_id: DatabaseId,
 }
 
 pub(crate) async fn new_probe_fixture(
@@ -262,16 +264,21 @@ pub(crate) async fn new_probe_fixture(
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
+  let org_id = org.org_id;
+  let db_id = database.db_id;
   *metric.intent_prefix.borrow_mut() =
-    hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
+    hnsw_intent_db_prefix(org_id.get(), db_id.get());
   metric.fail_cleanup.set(fail_cleanup);
   let auth = auth_lookup(org, database, role).identity;
   let session = EmbedSqlSession::new(Rc::clone(&engine), auth);
   Ok(ProbeFixture {
+    engine,
     session,
     metric,
     cluster,
     keyspace,
+    org_id,
+    db_id,
   })
 }
 

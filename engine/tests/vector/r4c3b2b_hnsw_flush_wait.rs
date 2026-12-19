@@ -128,11 +128,11 @@ fn flush_error_keeps_intents_for_replay() -> TestResult {
       let intent_end = anydb_base::strinc(&intent_begin).ok_or("intent prefix has no end")?;
       let packed = codec.pack_range(&intent_begin, &intent_end);
       let intent_li = cluster.scan_range(&packed.start, &packed.end, cluster.tso_one(), 100);
-      assert_eq!(intent_li.len(), 1, "the failed flush keeps its intent row");
+      assert_eq!(intent_li.len(), 1, "the failed flush keeps its marker row");
       assert_eq!(
-        intent_li[0].1.first(),
-        Some(&2_u8),
-        "the intent row is bound layout"
+        intent_li[0].1.len(),
+        8,
+        "the marker row holds one transaction version"
       );
 
       // Recovery: the forged row is gone, so the replay binds normally.
@@ -234,22 +234,17 @@ fn dropped_index_intent_skips_without_error() -> TestResult {
       let codec = support::resolve_keyspace(&cluster, &AnyDbConfig::default())
         .map_err(|err| err.to_string())?;
 
-      // A bound-layout intent addressed to the dropped identifier: the
-      // rebuilt index owns a different pair, so the registry entry the intent
-      // needs is absent while the table stays resident.
-      let mut intent = Vec::with_capacity(1 + 1 + 8 * 2 + 4 + 12 + 1 + 8);
-      intent.push(2_u8);
-      intent.push(1_u8);
-      intent.extend_from_slice(&table_id.to_be_bytes());
-      intent.extend_from_slice(&index_a.to_be_bytes());
-      intent.extend_from_slice(&3_u32.to_be_bytes());
-      intent.extend_from_slice(&1.0_f32.to_le_bytes());
-      intent.extend_from_slice(&0.0_f32.to_le_bytes());
-      intent.extend_from_slice(&0.0_f32.to_le_bytes());
-      intent.push(0_u8);
-      intent.extend_from_slice(&77_i64.to_be_bytes());
-      let intent_key =
-        anydb_catalog::hnsw_intent_key(org.org_id.get(), database.db_id.get(), 201, 0);
+      // A marker addressed to the dropped generation: the rebuilt index owns
+      // a different pair, so the old generation is dropped as an orphan.
+      let intent_key = anydb_catalog::hnsw_intent_key(
+        org.org_id.get(),
+        database.db_id.get(),
+        table_id,
+        index_a,
+        0,
+        &Handle::Int(77).encode_handle(),
+      );
+      let intent = 201_u64.to_be_bytes().to_vec();
       raw_put_li(&cluster, &codec, vec![(intent_key, intent)])?;
 
       // The cold load replays the batch: the flush drops the mutations of the
@@ -325,26 +320,27 @@ fn replay_intent_li_pages_beyond_work_mem() -> TestResult {
       let codec = support::resolve_keyspace(&cluster, &cfg).map_err(|err| err.to_string())?;
 
       let row_cnt = 120_i64;
+      let mut values = String::new();
+      for seq in 0..row_cnt {
+        if !values.is_empty() {
+          values.push(',');
+        }
+        values.push_str(&format!("({}, '[{seq},0,0]')", 1_000 + seq));
+      }
+      run_sql(&mut session, &format!("INSERT INTO it_paged VALUES {values}")).await?;
       let mut pair_li = Vec::with_capacity(row_cnt as usize);
       for seq in 0..row_cnt {
         let id = 1_000 + seq;
-        let mut intent = Vec::with_capacity(1 + 1 + 8 * 2 + 4 + 12 + 1 + 8);
-        intent.push(2_u8);
-        intent.push(1_u8);
-        intent.extend_from_slice(&table_id.to_be_bytes());
-        intent.extend_from_slice(&index_id.to_be_bytes());
-        intent.extend_from_slice(&3_u32.to_be_bytes());
-        for value in [seq as f32, 0.0_f32, 0.0_f32] {
-          intent.extend_from_slice(&value.to_le_bytes());
-        }
-        intent.push(0_u8);
-        intent.extend_from_slice(&id.to_be_bytes());
+        let handle = Handle::Int(id);
         let key = anydb_catalog::hnsw_intent_key(
           org.org_id.get(),
           database.db_id.get(),
-          301,
-          seq as u64,
+          table_id,
+          index_id,
+          0,
+          &handle.encode_handle(),
         );
+        let intent = 301_u64.to_be_bytes().to_vec();
         pair_li.push((key, intent));
       }
       raw_put_li(&cluster, &codec, pair_li)?;

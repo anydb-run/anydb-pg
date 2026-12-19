@@ -64,7 +64,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let hnsw_stage = {
       let pending = self.txn.hnsw_pending.borrow();
       if pending.is_empty() {
-        Ok(Vec::new())
+        Ok(())
       } else {
         pending.stage_intent_li(
           &mut txn,
@@ -74,16 +74,13 @@ impl<B: KvClient> EmbedSqlSession<B> {
         )
       }
     };
-    let hnsw_intent_key_li = match hnsw_stage {
-      Ok(key_li) => key_li,
-      Err(err) => {
-        if let Err(rollback_err) = txn.rollback().await {
-          log::warn!("hnsw intent staging rollback failed: {rollback_err}");
-        }
-        self.gin_discard();
-        return Err(store_error_diag(err));
+    if let Err(err) = hnsw_stage {
+      if let Err(rollback_err) = txn.rollback().await {
+        log::warn!("hnsw marker staging rollback failed: {rollback_err}");
       }
-    };
+      self.gin_discard();
+      return Err(store_error_diag(err));
+    }
     if hnsw_early {
       self.txn.hnsw_pending.borrow_mut().clear_pending();
     }
@@ -125,7 +122,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
       self.engine.as_ref(),
       &self.txn.hnsw_pending,
       (start_ts, hnsw_early),
-      &hnsw_intent_key_li,
       hnsw_usage,
       budget,
     ))

@@ -472,7 +472,7 @@ impl<B: KvClient> DmlHostSpi<B> for EmbedDmlHost<'_, B> {
       }
     }
     if self.has_hnsw {
-      self.maintain_hnsw(event, handle, old_handle, &new_img, &col_pos_li);
+      self.maintain_hnsw(handle, old_handle);
     }
     Ok(())
   }

@@ -355,13 +355,21 @@ async fn run_initial_copy<B: KvClient>(
       return Err(err);
     }
   };
-  let target_li: Vec<_> = table_li
-    .into_iter()
-    .filter(|published| {
-      sink.has_local_table(&published.table)
-        && !sink.is_table_copy_ready(&published.schema, &published.table)
-    })
-    .collect();
+  let mut target_li = Vec::new();
+  for published in table_li {
+    if !sink.has_local_table(&published.schema, &published.table) {
+      if snapshot_txn {
+        let _ = sub.abort_snapshot_txn().await;
+      }
+      return Err(ReplError::Hook(format!(
+        "target table \"{}.{}\" not found in local database",
+        published.schema, published.table
+      )));
+    }
+    if !sink.is_table_copy_ready(&published.schema, &published.table) {
+      target_li.push(published);
+    }
+  }
   if target_li.is_empty() {
     if snapshot_txn {
       sub.commit_snapshot_txn().await?;

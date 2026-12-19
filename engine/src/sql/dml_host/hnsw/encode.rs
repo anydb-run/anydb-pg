@@ -1,129 +1,90 @@
-//! Replayable HNSW intent row encoding.
+//! Pending HNSW sync-marker key and version codec.
 
+use anydb_catalog::hnsw_intent_key;
 use anydb_index::Handle;
-use anydb_store::Error;
+use anydb_tuple::decode_i64;
 
-use super::{HnswAction, HnswPending};
-
-/// Intent tag of one HNSW tombstone.
-const INTENT_TOMBSTONE: u8 = 0;
-/// Intent tag of one HNSW vector insertion.
-const INTENT_PUT: u8 = 1;
-/// Intent layout that addresses its node through the bind handle.
-const INTENT_BIND_LAYOUT: u8 = 2;
 /// Handle-space byte of an integer primary-key handle.
-const INTENT_SPACE_INT: u8 = 0;
+pub(super) const HANDLE_SPACE_INT: u8 = 0;
 /// Handle-space byte of a clustered common handle.
-const INTENT_SPACE_COMMON: u8 = 1;
+pub(super) const HANDLE_SPACE_COMMON: u8 = 1;
+/// Width of one marker version.
+pub(super) const MARKER_VERSION_LEN: usize = 8;
 
-/// Encodes one staged mutation as a replayable intent row.
-///
-/// Layout `2 | tag | table | index | f32_n | vector | space | tail`, where the
-/// tail names the node handle under the integer or common space byte.
-pub(super) fn encode_intent(pending: &HnswPending) -> Result<Vec<u8>, anydb_store::Error> {
-  let (tag, vector): (u8, &[f32]) = match &pending.action {
-    HnswAction::Tombstone => (INTENT_TOMBSTONE, &[]),
-    HnswAction::Put(vector) => (INTENT_PUT, vector.as_slice()),
+/// Decoded identity of one pending HNSW sync marker.
+pub(super) struct MarkerKey {
+  /// `(table_id, index_id)` index generation.
+  pub(super) key: (u64, u64),
+  /// Complete row handle the graph node is synchronized from.
+  pub(super) handle: Handle,
+}
+
+/// Builds the marker key of one index generation and row handle.
+pub(super) fn encode_marker_key(
+  org_id: u64,
+  db_id: u64,
+  key: (u64, u64),
+  handle: &Handle,
+) -> Vec<u8> {
+  let raw = handle.encode_handle();
+  let space = match handle {
+    Handle::Int(_) => HANDLE_SPACE_INT,
+    Handle::Common(_) => HANDLE_SPACE_COMMON,
   };
-  let vector_n =
-    u32::try_from(vector.len()).map_err(|_| Error::CorruptRow("hnsw intent vector too long"))?;
-  let mut out = Vec::with_capacity(1 + 8 * 2 + 4 + vector.len() * 4 + 1 + 8);
-  out.push(INTENT_BIND_LAYOUT);
-  out.push(tag);
-  out.extend_from_slice(&pending.key.0.to_be_bytes());
-  out.extend_from_slice(&pending.key.1.to_be_bytes());
-  out.extend_from_slice(&vector_n.to_be_bytes());
-  for value in vector {
-    out.extend_from_slice(&value.to_le_bytes());
-  }
-  match &pending.handle {
-    Handle::Int(value) => {
-      out.push(INTENT_SPACE_INT);
-      out.extend_from_slice(&value.to_be_bytes());
-    }
-    Handle::Common(raw) => {
-      out.push(INTENT_SPACE_COMMON);
-      out.extend_from_slice(raw);
-    }
-  }
-  Ok(out)
+  hnsw_intent_key(org_id, db_id, key.0, key.1, space, &raw)
 }
 
-/// Decodes one intent row, rejecting a stale layout or malformed payload.
-pub(super) fn decode_intent(raw: &[u8]) -> Result<HnswPending, &'static str> {
-  let (&layout, body) = raw.split_first().ok_or("empty hnsw intent row")?;
-  if layout != INTENT_BIND_LAYOUT {
-    return Err("unknown hnsw intent layout");
-  }
-  decode_bound_intent(body)
+/// Encodes one transaction version as a marker value.
+pub(super) fn encode_marker_version(version: u64) -> [u8; MARKER_VERSION_LEN] {
+  version.to_be_bytes()
 }
 
-/// Decodes one bound-layout intent body.
-fn decode_bound_intent(body: &[u8]) -> Result<HnswPending, &'static str> {
-  let (&tag, body) = body.split_first().ok_or("truncated hnsw intent body")?;
-  let (id_bytes, body) = body
-    .split_at_checked(8 * 2)
-    .ok_or("truncated hnsw intent ids")?;
-  let table_id = u64::from_be_bytes(
-    id_bytes
-      .get(..8)
-      .and_then(|raw| raw.try_into().ok())
-      .ok_or("truncated hnsw intent ids")?,
-  );
-  let index_id = u64::from_be_bytes(
-    id_bytes
-      .get(8..16)
-      .and_then(|raw| raw.try_into().ok())
-      .ok_or("truncated hnsw intent ids")?,
-  );
-  let (float_raw, body) = body
-    .split_at_checked(4)
-    .ok_or("truncated hnsw intent vector")?;
-  let float_n = usize::try_from(u32::from_be_bytes(
-    float_raw
-      .try_into()
-      .map_err(|_| "truncated hnsw intent vector")?,
-  ))
-  .map_err(|_| "invalid hnsw intent vector length")?;
-  let (vector_raw, body) = body
-    .split_at_checked(float_n * 4)
-    .ok_or("truncated hnsw intent vector")?;
-  let (&space, tail) = body.split_first().ok_or("truncated hnsw intent handle")?;
+/// Decodes one marker value, rejecting malformed or legacy intents.
+pub(super) fn decode_marker_version(raw: &[u8]) -> Result<u64, &'static str> {
+  let bytes: [u8; MARKER_VERSION_LEN] = raw.try_into().map_err(|_| "invalid hnsw marker version")?;
+  let version = u64::from_be_bytes(bytes);
+  if version == 0 {
+    return Err("invalid hnsw marker version");
+  }
+  Ok(version)
+}
+
+/// Decodes one marker key under the database prefix.
+///
+/// The tail is `table_id | index_id | space | handle`, so a legacy
+/// `(start_ts, seq)` intent key is rejected instead of being reinterpreted.
+pub(super) fn decode_marker_key(
+  db_prefix: &[u8],
+  raw: &[u8],
+) -> Result<MarkerKey, &'static str> {
+  let tail = raw
+    .strip_prefix(db_prefix)
+    .ok_or("foreign hnsw marker key")?;
+  let (table_raw, rest) = tail
+    .split_first_chunk::<8>()
+    .ok_or("truncated hnsw marker ids")?;
+  let (index_raw, rest) = rest
+    .split_first_chunk::<8>()
+    .ok_or("truncated hnsw marker ids")?;
+  let (&space, handle_raw) = rest
+    .split_first()
+    .ok_or("truncated hnsw marker handle")?;
   let handle = match space {
-    INTENT_SPACE_INT => {
-      let value = i64::from_be_bytes(
-        tail
-          .get(..8)
-          .and_then(|raw| raw.try_into().ok())
-          .ok_or("truncated hnsw intent handle")?,
-      );
+    HANDLE_SPACE_INT => {
+      if handle_raw.len() != 8 {
+        return Err("invalid hnsw marker integer handle");
+      }
+      let value = decode_i64(handle_raw).map_err(|_| "invalid hnsw marker integer handle")?;
       Handle::Int(value)
     }
-    INTENT_SPACE_COMMON if !tail.is_empty() => Handle::Common(tail.to_vec()),
-    _ => return Err("unknown hnsw intent handle space"),
+    HANDLE_SPACE_COMMON if !handle_raw.is_empty() => Handle::Common(handle_raw.to_vec()),
+    _ => return Err("invalid hnsw marker handle space"),
   };
-  Ok(HnswPending {
-    key: (table_id, index_id),
+  Ok(MarkerKey {
+    key: (
+      u64::from_be_bytes(*table_raw),
+      u64::from_be_bytes(*index_raw),
+    ),
     handle,
-    action: intent_action(tag, vector_raw).ok_or("invalid hnsw intent action")?,
-    owner: None,
-    seq: 0,
   })
-}
-
-/// Builds the action of one intent payload.
-fn intent_action(tag: u8, vector_raw: &[u8]) -> Option<HnswAction> {
-  match tag {
-    INTENT_TOMBSTONE => Some(HnswAction::Tombstone),
-    INTENT_PUT if vector_raw.len().is_multiple_of(4) => {
-      let vector = vector_raw
-        .as_chunks::<4>()
-        .0
-        .iter()
-        .map(|chunk| f32::from_le_bytes(*chunk))
-        .collect();
-      Some(HnswAction::Put(vector))
-    }
-    _ => None,
-  }
 }

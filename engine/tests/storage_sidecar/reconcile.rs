@@ -410,18 +410,16 @@ fn hnsw_replayed_intent_calibrates_legacy_ownership() -> TestResult {
     remove_sidecar_ownership(&cluster, &codec, &prefix)?;
     let _ = engine.take_storage_transition_pending();
 
-    let mut intent = Vec::new();
-    intent.push(2_u8);
-    intent.push(1_u8);
-    intent.extend_from_slice(&meta.table_id.get().to_be_bytes());
-    intent.extend_from_slice(&index.index_id.get().to_be_bytes());
-    intent.extend_from_slice(&3_u32.to_be_bytes());
-    for value in [0.0_f32, 1.0, 0.0] {
-      intent.extend_from_slice(&value.to_le_bytes());
-    }
-    intent.push(0_u8);
-    intent.extend_from_slice(&99_i64.to_be_bytes());
-    let intent_key = hnsw_intent_key(org.org_id.get(), db.db_id.get(), 777, 0);
+    let handle = anydb_index::Handle::Int(1);
+    let intent_key = hnsw_intent_key(
+      org.org_id.get(),
+      db.db_id.get(),
+      meta.table_id.get(),
+      index.index_id.get(),
+      0,
+      &handle.encode_handle(),
+    );
+    let intent = 777_u64.to_be_bytes().to_vec();
     raw_write(&cluster, &codec, vec![(intent_key, Some(intent))])?;
 
     // Reloading replays the intent; its flush accounts only the replayed graph

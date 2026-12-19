@@ -1,18 +1,25 @@
-//! Applying committed HNSW mutations to the graphs.
+//! Applying committed HNSW sync markers to the graphs.
 
 use core::cmp::Ordering;
 use std::{collections::BTreeMap, rc::Rc, time::Instant};
 
-use anydb_base::UserId;
-use anydb_index::{Error as HnswError, KvHnswIndex, NodeWrite};
-use anydb_kv::KvClient;
+use anydb_base::{
+  ColId, IndexId, OwnedDatum, TableId, TimeoutBudget, UserId, cas_backoff_wait,
+};
+use anydb_catalog::{handle_col, hnsw_intent_db_prefix, is_cas_conflict};
+use anydb_index::{Error as HnswError, Handle, KvHnswIndex, NodeWrite};
+use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
+use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{PgResult, pg_error};
+use anydb_store::TableStore;
+use hipstr::LocalHipStr;
 use hio::yield_now;
 
 use super::{
   super::{host::EmbedDmlHost, *},
-  HnswAction, HnswBuffer, HnswGroup, HnswKey, HnswPending, HnswRowStage, HnswUsageCtx,
+  HnswBuffer, HnswGroup, HnswKey, HnswPending, HnswRowStage, HnswUsageCtx,
+  encode::{decode_marker_version, encode_marker_key},
   intent::flush_hnsw_intent_ts,
 };
 use crate::{
@@ -22,22 +29,14 @@ use crate::{
 
 /// Nodes merged per flush step so one post-commit merge stays bounded.
 const HNSW_FLUSH_BATCH: usize = 256;
+/// Conditional-update attempts before one marker sync is reported failed.
+const MARKER_RETRY_MAX: u32 = 16;
+/// Metrics label of internal marker and main-row reads.
+const MARKER_READ_SOURCE: &str = "internal_hnsw";
 
 impl<B: KvClient> EmbedDmlHost<'_, B> {
   /// Stages one row against every HNSW index of the table.
-  ///
-  /// A graph node is keyed by the stored handle, matching the backfill used by
-  /// index build. Nothing reaches the graph here and no node is allocated: the
-  /// staged mutations allocate their nodes through the persisted mapping only
-  /// when they are applied after the owning transaction commits.
-  pub(crate) fn maintain_hnsw(
-    &mut self,
-    event: DmlEvent,
-    handle: &Handle,
-    old_handle: Option<&Handle>,
-    img: &RowImage,
-    col_pos_li: &[(ColId, usize)],
-  ) {
+  pub(crate) fn maintain_hnsw(&mut self, handle: &Handle, old_handle: Option<&Handle>) {
     let tier2 = &self.bridge.engine.tier2;
     let table_id = self.table.table_id.get();
     let buffer = Rc::clone(&self.bridge.hnsw_pending);
@@ -46,32 +45,26 @@ impl<B: KvClient> EmbedDmlHost<'_, B> {
       tier2,
       HnswRowStage {
         table_id,
-        event,
         handle,
         old_handle,
-        img,
-        col_pos_li,
         owner,
       },
     );
   }
 }
 
-/// Applies every staged HNSW mutation after the owning transaction committed.
+/// Applies every staged HNSW marker after the owning transaction committed.
 ///
 /// A failed graph write cannot roll back a durable base-table commit, so the
-/// failure is reported instead of silently leaving a divergence. A mutation
-/// whose index registry entry is held out of the map by a concurrent task (a
-/// sibling flush) is awaited until the holder returns, because the holder
-/// always re-inserts what it removed. Giving up is reserved for an index the
-/// resident directory no longer owns: its graph write is meaningless, so the
-/// mutations drop with a warning and the flush stays a success. Every other give-up — the wait budget of the statement
-/// expiring first — reports an error, which keeps the intent rows alive for
-/// the recovery replay instead of deleting the only record of the mutation.
+/// failure is reported instead of silently leaving a divergence. The marker
+/// row carries the committing transaction version; the graph write reads the
+/// current main row, atomically retires the marker with the same snapshot, and
+/// retries the whole read after any conflict.
 pub(crate) async fn flush_hnsw<B: KvClient>(
   engine: &EngineCtx<B>,
   pending: &Rc<RefCell<HnswBuffer>>,
   usage: HnswUsageCtx,
+  expected_version: Option<u64>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let staged_li = pending.borrow_mut().take();
@@ -79,6 +72,7 @@ pub(crate) async fn flush_hnsw<B: KvClient>(
     return Ok(());
   }
   let tier2 = &engine.tier2;
+  let marker_prefix = hnsw_intent_db_prefix(usage.org_id.get(), usage.db_id.get());
   let mut group_li = group_pending_li(staged_li);
   while !group_li.is_empty() {
     let mut retry_li = Vec::with_capacity(group_li.len());
@@ -94,24 +88,59 @@ pub(crate) async fn flush_hnsw<B: KvClient>(
         .find_map(|pending| pending.owner)
         .or(usage.owner);
       let result: PgResult<()> = async {
-        apply_hnsw_group(&mut entry.index, &group, budget)
-          .await
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-        let changed = entry.index.backend().drain_recorded();
-        if !changed.is_empty() {
-          engine
-            .reconcile_sidecar_key_li(SidecarKeyReconcileReq {
-              kind: SidecarKind::Hnsw,
-              prefix: &prefix,
-              key_li: &changed,
-              owner: group_owner,
-              org_id: usage.org_id,
-              db_id: usage.db_id,
-              commit_ts: usage.commit_ts,
-              budget,
-            })
+        let col_id = entry.col_id;
+        let sync_cx = MarkerSyncCx {
+          engine,
+          usage,
+          expected_version,
+          budget,
+        };
+        let mut need_flush = false;
+        for pending in dedup_pending_li(&group.pending_li) {
+          need_flush |= sync_cx
+            .sync(&mut entry.index, col_id, group.key, &pending.handle)
+            .await?;
+          let changed = sidecar_keys(entry.index.backend().drain_recorded(), &marker_prefix);
+          if !changed.is_empty() {
+            engine
+              .reconcile_sidecar_key_li(SidecarKeyReconcileReq {
+                kind: SidecarKind::Hnsw,
+                prefix: &prefix,
+                key_li: &changed,
+                owner: group_owner,
+                org_id: usage.org_id,
+                db_id: usage.db_id,
+                commit_ts: usage.commit_ts,
+                budget,
+              })
+              .await
+              .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+          }
+        }
+        if need_flush {
+          while entry
+            .index
+            .flush_delta(HNSW_FLUSH_BATCH, budget)
             .await
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
+            > 0
+          {}
+          let changed = sidecar_keys(entry.index.backend().drain_recorded(), &marker_prefix);
+          if !changed.is_empty() {
+            engine
+              .reconcile_sidecar_key_li(SidecarKeyReconcileReq {
+                kind: SidecarKind::Hnsw,
+                prefix: &prefix,
+                key_li: &changed,
+                owner: group_owner,
+                org_id: usage.org_id,
+                db_id: usage.db_id,
+                commit_ts: usage.commit_ts,
+                budget,
+              })
+              .await
+              .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+          }
         }
         Ok(())
       }
@@ -138,7 +167,7 @@ pub(crate) async fn flush_hnsw<B: KvClient>(
         held_li.push(group);
       } else {
         log::warn!(
-          "hnsw flush dropped staged mutations of table {} index {}: the index is dropped",
+          "hnsw flush dropped staged markers of table {} index {}: the index is dropped",
           group.key.0,
           group.key.1
         );
@@ -147,12 +176,12 @@ pub(crate) async fn flush_hnsw<B: KvClient>(
     if held_li.is_empty() {
       return Ok(());
     }
-    // Reporting the expiry instead of succeeding is what keeps the intent
-    // rows: both commit callers clear them only behind a flush success.
+    // Reporting the expiry instead of succeeding is what keeps the marker
+    // rows: both commit callers rely on the surviving marker for recovery.
     if let Some(kind) = budget.expired_kind(Instant::now()) {
       return Err(pg_error(
         SQLSTATE_INTERNAL_ERROR,
-        format!("hnsw flush wait budget expired ({kind:?}); intents stay for replay"),
+        format!("hnsw flush wait budget expired ({kind:?}); markers stay for replay"),
       ));
     }
     yield_now().await;
@@ -161,12 +190,172 @@ pub(crate) async fn flush_hnsw<B: KvClient>(
   Ok(())
 }
 
+/// Removes marker keys recorded by the graph backend wrapper from sidecar use.
+fn sidecar_keys(key_li: Vec<Vec<u8>>, marker_prefix: &[u8]) -> Vec<Vec<u8>> {
+  key_li
+    .into_iter()
+    .filter(|key| !key.starts_with(marker_prefix))
+    .collect()
+}
+
+/// Action derived from the current main row of one marker handle.
+enum MarkerAction {
+  Put(Vec<f32>),
+  Tombstone,
+}
+
+/// Shared context of one marker synchronization run.
+struct MarkerSyncCx<'a, B: KvClient> {
+  engine: &'a EngineCtx<B>,
+  usage: HnswUsageCtx,
+  expected_version: Option<u64>,
+  budget: TimeoutBudget,
+}
+
+impl<B: KvClient> MarkerSyncCx<'_, B> {
+  /// Synchronizes one marker from the current main row and atomically retires it.
+  async fn sync(
+    &self,
+    index: &mut KvHnswIndex<HnswUsageKv<B>>,
+    col_id: ColId,
+    key: HnswKey,
+    handle: &Handle,
+  ) -> PgResult<bool> {
+    let MarkerSyncCx {
+      engine,
+      usage,
+      expected_version,
+      budget,
+    } = *self;
+    let marker_key = encode_marker_key(usage.org_id.get(), usage.db_id.get(), key, handle);
+    for attempt in 0..MARKER_RETRY_MAX {
+      let start_ts = engine
+        .backend
+        .tso()
+        .await
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      let Some(marker_raw) = read_key_at(engine, &marker_key, start_ts, budget).await? else {
+        return Ok(false);
+      };
+      let version = decode_marker_version(&marker_raw).map_err(|err| {
+        pg_error(SQLSTATE_INTERNAL_ERROR, format!("invalid hnsw marker: {err}"))
+      })?;
+      if expected_version.is_some_and(|expected| expected != version) {
+        // A newer main transaction owns this marker; its flush or recovery
+        // synchronizes it from the newer row instead of this late flush.
+        return Ok(false);
+      }
+      let Some(meta) = engine
+        .catalog
+        .dir
+        .borrow()
+        .table_by_id_any(TableId::new(key.0))
+        .map(|table| table.meta.clone())
+      else {
+        return Ok(false);
+      };
+      let store = TableStore::new(meta.clone(), handle_col(&meta))
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      let row_key = store.row_key(handle);
+      let row_raw = read_key_at(engine, &row_key, start_ts, budget).await?;
+      let action = match row_raw {
+        Some(raw) => {
+          let projection = [col_id];
+          let value_li = store
+            .decode(&raw, &projection)
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+          match value_li.into_iter().next().map(|(_, value)| value) {
+            Some(OwnedDatum::Vector(vector)) => MarkerAction::Put(vector),
+            _ => MarkerAction::Tombstone,
+          }
+        }
+        None => MarkerAction::Tombstone,
+      };
+      let marker_mutation = MutationEntry::delete(&marker_key).with_assertion(Assertion::Exist);
+      let flush_after = matches!(&action, MarkerAction::Put(_));
+      let result = match action {
+        MarkerAction::Put(vector) => match index.bind_node_at(handle, start_ts, budget).await {
+          Ok(node) => {
+            let write_li = [NodeWrite {
+              node,
+              vector: vector.as_slice(),
+              neighbor_li: &[],
+            }];
+            index
+              .put_and_enqueue_batch_at(&write_li, vec![marker_mutation], start_ts, budget)
+              .await
+          }
+          Err(err) => Err(err),
+        },
+        MarkerAction::Tombstone => match index.node_of_handle_at(handle, start_ts, budget).await {
+          Ok(Some(node)) => {
+            index
+              .mark_tombstone_at(node, vec![marker_mutation], start_ts, budget)
+              .await
+          }
+          Ok(None) => {
+            index
+              .commit_marker_delete_at(&marker_key, start_ts, budget)
+              .await
+          }
+          Err(err) => Err(err),
+        },
+      };
+      match result {
+        Ok(()) => return Ok(flush_after),
+        Err(err) if is_marker_conflict(&err) && attempt + 1 < MARKER_RETRY_MAX => {
+          wait_marker_retry(attempt, budget).await?;
+        }
+        Err(err) => return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string())),
+      }
+    }
+    Err(pg_error(
+      SQLSTATE_INTERNAL_ERROR,
+      "hnsw marker sync retry budget exhausted",
+    ))
+  }
+}
+
+/// Whether one graph write failure is an optimistic conflict.
+fn is_marker_conflict(err: &HnswError) -> bool {
+  matches!(err, HnswError::Kv(inner) if is_cas_conflict(inner))
+}
+
+/// Sleeps one backoff delay before re-reading a conflicted marker.
+async fn wait_marker_retry(attempt: u32, budget: TimeoutBudget) -> PgResult<()> {
+  cas_backoff_wait(attempt, budget)
+    .await
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
+}
+
+/// Reads one row at an explicit snapshot timestamp.
+async fn read_key_at<B: KvClient>(
+  engine: &EngineCtx<B>,
+  key: &[u8],
+  ts: u64,
+  budget: TimeoutBudget,
+) -> PgResult<Option<Vec<u8>>> {
+  let value_li = engine
+    .backend
+    .get(GetReq {
+      key_li: vec![key.to_vec()],
+      ts,
+      mode: ReadMode::Leader,
+      budget,
+      now: Instant::now(),
+      request_source: Some(LocalHipStr::from(MARKER_READ_SOURCE)),
+    })
+    .await
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+  Ok(value_li.into_iter().next().flatten())
+}
+
 /// Whether the resident directory still owns one `(table, index)` pair.
 ///
 /// The registry entry of a live index can only be out of the registry map
 /// across another task's await window, so absence with the pair resident
 /// means wait, while absence with the pair gone means a committed drop.
-fn index_registered<B: KvClient>(engine: &EngineCtx<B>, key: HnswKey) -> bool {
+pub(super) fn index_registered<B: KvClient>(engine: &EngineCtx<B>, key: HnswKey) -> bool {
   engine
     .catalog
     .dir
@@ -240,7 +429,7 @@ impl Ord for HandleKey<'_> {
   }
 }
 
-/// Keeps the first position of each complete handle with its last action.
+/// Keeps the first position of each complete handle.
 ///
 /// The previous algorithm scanned the growing result vector for every staged
 /// mutation: `M` mutations of one group with `D` distinct handles performed
@@ -265,67 +454,10 @@ fn dedup_pending_li(pending_li: &[HnswPending]) -> Vec<&HnswPending> {
   final_li
 }
 
-/// Applies every staged mutation of one group and merges the touched nodes.
+/// Removes the marker rows of dropped-index orphans.
 ///
-/// Only the last mutation of one handle matters because the owning base
-/// transaction already committed its final row image. Tombstones run first,
-/// then every remaining vector is persisted and queued in one atomic batch
-/// transaction. A tombstone-only group leaves its queue row to the next
-/// vector-driven merge of the same index.
-async fn apply_hnsw_group<B: KvClient>(
-  index: &mut KvHnswIndex<HnswUsageKv<B>>,
-  group: &HnswGroup,
-  budget: TimeoutBudget,
-) -> Result<(), HnswError> {
-  let final_li = dedup_pending_li(&group.pending_li);
-  let mut put_li: Vec<(&Handle, &[f32])> = Vec::new();
-  for pending in final_li {
-    match &pending.action {
-      HnswAction::Tombstone => {
-        tombstone_handle(index, &pending.handle, budget).await?;
-      }
-      HnswAction::Put(vector) => put_li.push((&pending.handle, vector.as_slice())),
-    }
-  }
-  let mut node_li = Vec::with_capacity(put_li.len());
-  for (handle, vector) in put_li {
-    let node = index.bind_node(handle, budget).await?;
-    node_li.push((node, vector));
-  }
-  if node_li.is_empty() {
-    return Ok(());
-  }
-  let write_li: Vec<NodeWrite<'_>> = node_li
-    .iter()
-    .map(|(node, vector)| NodeWrite {
-      node: *node,
-      vector,
-      neighbor_li: &[],
-    })
-    .collect();
-  index.put_and_enqueue_batch(&write_li, budget).await?;
-  while index.flush_delta(HNSW_FLUSH_BATCH, budget).await? > 0 {}
-  Ok(())
-}
-
-/// Tombstones the graph node of one mapped handle without binding a new
-/// address. An unbound handle owns no graph node, so there is nothing to
-/// tombstone.
-async fn tombstone_handle<B: KvClient>(
-  index: &mut KvHnswIndex<HnswUsageKv<B>>,
-  handle: &Handle,
-  budget: TimeoutBudget,
-) -> Result<(), HnswError> {
-  if let Some(node) = index.node_of_handle(handle, budget).await? {
-    return index.mark_tombstone(node, budget).await;
-  }
-  Ok(())
-}
-
-/// Removes the intent rows of one batch whose graph writes already landed.
-///
-/// A failed delete is not fatal: the intents are idempotent and a later replay
-/// rewrites the same nodes without changing the graph.
+/// A marker whose index generation is no longer resident has no graph to
+/// synchronize, so it is dropped instead of blocking later scans.
 pub(crate) async fn clear_hnsw_intent_li<B: KvClient>(
   engine: &EngineCtx<B>,
   key_li: &[Vec<u8>],
@@ -351,31 +483,20 @@ pub(crate) async fn clear_hnsw_intent_li<B: KvClient>(
 }
 
 impl HnswBuffer {
-  /// Flushes the HNSW mutations of one finished commit.
+  /// Flushes the HNSW markers of one finished commit.
   pub(crate) async fn flush_commit<B: KvClient>(
     engine: &EngineCtx<B>,
     pending: &Rc<RefCell<Self>>,
     start_early: (u64, bool),
-    key_li: &[Vec<u8>],
     usage: HnswUsageCtx,
     budget: TimeoutBudget,
   ) -> PgResult<()> {
     let (start_ts, early) = start_early;
     let result = if early {
       let intent_byte = pending.borrow().intent_byte.get();
-      flush_hnsw_intent_ts(engine, usage, start_ts, intent_byte, budget).await
+      flush_hnsw_intent_ts(engine, usage, intent_byte, budget).await
     } else {
-      let result = flush_hnsw(engine, pending, usage, budget).await;
-      if result.is_ok()
-        && !key_li.is_empty()
-        && let Err(err) = clear_hnsw_intent_li(engine, key_li, budget).await
-      {
-        log::warn!(
-          "hnsw intent cleanup failed, recovery will replay it: {}",
-          err.message
-        );
-      }
-      result
+      flush_hnsw(engine, pending, usage, Some(start_ts), budget).await
     };
     pending.borrow_mut().clear();
     result
@@ -408,74 +529,44 @@ mod test_cmp {
 mod tests {
   use super::*;
 
-  fn pending(handle: Handle, action: HnswAction) -> HnswPending {
+  fn pending(handle: Handle) -> HnswPending {
     HnswPending {
       key: (1, 2),
       handle,
-      action,
       owner: None,
-      seq: 0,
-    }
-  }
-
-  fn put(pending: &HnswPending) -> Option<&[f32]> {
-    match &pending.action {
-      HnswAction::Put(vector) => Some(vector.as_slice()),
-      HnswAction::Tombstone => None,
     }
   }
 
   #[test]
-  fn dedup_keeps_first_position_and_last_action() {
+  fn dedup_keeps_first_position_of_each_handle() {
     let op_li = vec![
-      pending(Handle::Int(7), HnswAction::Put(vec![1.0])),
-      pending(
-        Handle::Common(b"long-shared-prefix-a".to_vec()),
-        HnswAction::Put(vec![2.0]),
-      ),
-      pending(Handle::Int(1), HnswAction::Tombstone),
-      pending(Handle::Int(7), HnswAction::Tombstone),
-      pending(
-        Handle::Common(b"long-shared-prefix-b".to_vec()),
-        HnswAction::Tombstone,
-      ),
-      pending(Handle::Int(1), HnswAction::Put(vec![3.0])),
-      pending(
-        Handle::Common(b"long-shared-prefix-a".to_vec()),
-        HnswAction::Put(vec![4.0]),
-      ),
+      pending(Handle::Int(7)),
+      pending(Handle::Common(b"long-shared-prefix-a".to_vec())),
+      pending(Handle::Int(1)),
+      pending(Handle::Int(7)),
+      pending(Handle::Common(b"long-shared-prefix-b".to_vec())),
+      pending(Handle::Int(1)),
+      pending(Handle::Common(b"long-shared-prefix-a".to_vec())),
     ];
     let final_li = dedup_pending_li(&op_li);
     assert_eq!(final_li.len(), 4, "distinct handles keep one entry each");
     assert_eq!(final_li[0].handle, Handle::Int(7));
-    assert_eq!(put(final_li[0]), None, "the later tombstone wins");
     assert_eq!(
       final_li[1].handle,
       Handle::Common(b"long-shared-prefix-a".to_vec())
     );
-    assert_eq!(
-      put(final_li[1]),
-      Some([4.0_f32].as_slice()),
-      "the last put of the common handle wins"
-    );
     assert_eq!(final_li[2].handle, Handle::Int(1));
-    assert_eq!(
-      put(final_li[2]),
-      Some([3.0_f32].as_slice()),
-      "a reinserted handle keeps its last put"
-    );
     assert_eq!(
       final_li[3].handle,
       Handle::Common(b"long-shared-prefix-b".to_vec())
     );
-    assert_eq!(put(final_li[3]), None);
   }
 
   #[test]
   fn dedup_comparisons_stay_subquadratic_for_distinct_handles() {
     let n = 64_usize;
     let op_li: Vec<HnswPending> = (0..n as i64)
-      .map(|id| pending(Handle::Int(id), HnswAction::Put(vec![id as f32])))
+      .map(|id| pending(Handle::Int(id)))
       .collect();
     let old_formula = n * (n - 1) / 2;
     test_cmp::reset();
@@ -500,10 +591,7 @@ mod tests {
     for suffix in [b'1', b'2', b'1'] {
       let mut raw = prefix.clone();
       raw.push(suffix);
-      op_li.push(pending(
-        Handle::Common(raw),
-        HnswAction::Put(vec![f32::from(suffix)]),
-      ));
+      op_li.push(pending(Handle::Common(raw)));
     }
     let final_li = dedup_pending_li(&op_li);
     assert_eq!(
@@ -511,26 +599,38 @@ mod tests {
       2,
       "handles sharing a long prefix stay distinct and equal prefixes merge"
     );
-    assert_eq!(put(final_li[0]), Some([b'1' as f32].as_slice()));
-    assert_eq!(put(final_li[1]), Some([b'2' as f32].as_slice()));
+    assert_eq!(
+      final_li[0].handle,
+      Handle::Common({
+        let mut raw = prefix.clone();
+        raw.push(b'1');
+        raw
+      })
+    );
+    assert_eq!(
+      final_li[1].handle,
+      Handle::Common({
+        let mut raw = prefix;
+        raw.push(b'2');
+        raw
+      })
+    );
   }
 
   #[test]
   fn savepoint_rollback_discards_only_later_mutations() {
     let mut buffer = HnswBuffer::default();
-    buffer.push(pending(Handle::Int(1), HnswAction::Put(vec![1.0])));
-    buffer.push(pending(Handle::Int(2), HnswAction::Put(vec![2.0])));
+    buffer.push(pending(Handle::Int(1)));
+    buffer.push(pending(Handle::Int(2)));
     buffer.savepoint("sp");
-    buffer.push(pending(Handle::Int(1), HnswAction::Tombstone));
-    buffer.push(pending(Handle::Int(3), HnswAction::Put(vec![3.0])));
+    buffer.push(pending(Handle::Int(1)));
+    buffer.push(pending(Handle::Int(3)));
     assert_eq!(buffer.len(), 4);
     buffer.rollback_to("sp");
     let op_li = buffer.take();
     let final_li = dedup_pending_li(&op_li);
     assert_eq!(final_li.len(), 2, "only pre-savepoint handles remain");
     assert_eq!(final_li[0].handle, Handle::Int(1));
-    assert_eq!(put(final_li[0]), Some([1.0_f32].as_slice()));
     assert_eq!(final_li[1].handle, Handle::Int(2));
-    assert_eq!(put(final_li[1]), Some([2.0_f32].as_slice()));
   }
 }

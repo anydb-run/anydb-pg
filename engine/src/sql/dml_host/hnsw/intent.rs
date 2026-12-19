@@ -1,44 +1,44 @@
-//! Intent-row flush, cleanup and recovery replay.
+//! Pending HNSW sync-marker flush and recovery scan.
 
 use core::cell::RefCell;
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, next_key, strinc};
-use anydb_catalog::{hnsw_intent_db_prefix, hnsw_intent_key};
+use anydb_catalog::hnsw_intent_db_prefix;
 use anydb_kv::KvClient;
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_store::SqlTxn;
 
-use super::{HnswBuffer, HnswUsageCtx, apply::flush_hnsw, encode::decode_intent};
+use super::{
+  super::clear_hnsw_intent_li,
+  HnswBuffer, HnswPending, HnswUsageCtx,
+  apply::{flush_hnsw, index_registered},
+  encode::{decode_marker_key, decode_marker_version},
+};
 use crate::engine::EngineCtx;
 
-/// Applies every committed HNSW intent of one transaction start timestamp.
+/// Applies every pending HNSW sync marker of one database.
 ///
-/// COPY batches stage their replayable intent rows into the SQL transaction
-/// as they run, so the graph is rebuilt from the durable rows after commit.
-/// The scan is paged by a `work_mem`-derived row budget and each page is
-/// applied and cleaned up in its own auxiliary transaction, so commit memory
-/// stays bounded regardless of the total COPied row count. A failed cleanup
-/// keeps the idempotent rows for recovery replay and does not turn an already
-/// durable commit into a client-visible failure.
+/// COPY batches stage their marker rows into the SQL transaction as they run,
+/// so the graph is synchronized from the current main rows after commit. The
+/// scan is paged by a `work_mem`-derived row budget. A failed marker sync keeps
+/// its marker for recovery and does not turn an already durable commit into a
+/// client-visible failure.
 pub(super) async fn flush_hnsw_intent_ts<B: KvClient>(
   engine: &EngineCtx<B>,
   usage: HnswUsageCtx,
-  start_ts: u64,
   intent_byte: usize,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let begin = hnsw_intent_key(usage.org_id.get(), usage.db_id.get(), start_ts, 0);
-  let mut prefix = hnsw_intent_db_prefix(usage.org_id.get(), usage.db_id.get());
-  prefix.extend_from_slice(&start_ts.to_be_bytes());
-  let Some(end) = strinc(&prefix) else {
+  let begin = hnsw_intent_db_prefix(usage.org_id.get(), usage.db_id.get());
+  let Some(end) = strinc(&begin) else {
     return Ok(());
   };
   let work_mem = engine.runtime.work_mem.max(1);
   let row_byte = intent_byte.max(1);
   if row_byte > work_mem {
-    log::warn!("hnsw intent row wider than work_mem {work_mem}: {row_byte} bytes");
+    log::warn!("hnsw marker row wider than work_mem {work_mem}: {row_byte} bytes");
   }
   flush_hnsw_intent_range(
     engine,
@@ -54,10 +54,10 @@ pub(super) async fn flush_hnsw_intent_ts<B: KvClient>(
   .await
 }
 
-/// Hard per-page row ceiling of the intent scan.
+/// Hard per-page row ceiling of the marker scan.
 const HNSW_INTENT_PAGE_MAX: usize = 1_024;
 
-/// Computes the intent scan page row limit from `work_mem` and one row width.
+/// Computes the marker scan page row limit from `work_mem` and one row width.
 fn hnsw_intent_page_row(work_mem: usize, row_byte: usize) -> u32 {
   (work_mem / row_byte).clamp(1, HNSW_INTENT_PAGE_MAX) as u32
 }
@@ -65,25 +65,11 @@ fn hnsw_intent_page_row(work_mem: usize, row_byte: usize) -> u32 {
 /// Rolls back a scan-only auxiliary transaction without hiding the real error.
 async fn rollback_aux<B: KvClient>(txn: &mut SqlTxn<B>) {
   if let Err(err) = txn.rollback().await {
-    log::warn!("hnsw intent auxiliary rollback failed: {err}");
+    log::warn!("hnsw marker auxiliary rollback failed: {err}");
   }
 }
 
-/// Deletes the intent rows whose graph mutations already landed.
-async fn cleanup_intent_page<B: KvClient>(txn: &mut SqlTxn<B>, key_li: &[Vec<u8>]) -> PgResult<()> {
-  for key in key_li {
-    txn
-      .delete(key)
-      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-  }
-  txn
-    .commit()
-    .await
-    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-  Ok(())
-}
-
-/// One intent prefix range to drain plus its page-budget parameters.
+/// One marker prefix range to drain plus its page-budget parameters.
 struct IntentPager {
   begin: Vec<u8>,
   end: Vec<u8>,
@@ -91,17 +77,16 @@ struct IntentPager {
   budget: TimeoutBudget,
   /// Measured row width from staging, or `None` to measure the first page.
   initial_row_byte: Option<usize>,
-  /// Whether a cleanup failure aborts instead of leaving rows for replay.
+  /// Whether an orphan-marker cleanup failure aborts instead of logging.
   cleanup_failure_fatal: bool,
 }
 
-/// Scans one intent key prefix in bounded pages and applies each page in its
-/// own auxiliary transaction.
+/// Scans one marker key prefix in bounded pages and synchronizes each marker
+/// from the current main row.
 ///
-/// Every page after the first reuses the widest row seen so a mixed-width
-/// intent stream stays within `work_mem`. Each page commits its graph
-/// mutations before deleting its intent rows, so the deletion is retryable and
-/// the cleanup transaction can never grow with the total intent count.
+/// Every marker is validated and retired inside its graph write transaction,
+/// so the scan never deletes a live marker outside the graph. A marker whose
+/// index generation is no longer resident is dropped as an orphan.
 async fn flush_hnsw_intent_range<B: KvClient>(
   engine: &EngineCtx<B>,
   pager: IntentPager,
@@ -116,7 +101,7 @@ async fn flush_hnsw_intent_range<B: KvClient>(
   } = pager;
   let work_mem = engine.runtime.work_mem.max(1);
   let mut row_byte = initial_row_byte.map(|width| width.max(1));
-  let mut cursor = begin;
+  let mut cursor = begin.clone();
   loop {
     let page_row = row_byte.map_or(1, |width| hnsw_intent_page_row(work_mem, width));
     let mut txn = engine
@@ -149,36 +134,46 @@ async fn flush_hnsw_intent_range<B: KvClient>(
     let page_len = pair_li.len();
     let last_key = pair_li.last().map(|(key, _)| key.clone());
     let mut buffer = HnswBuffer::default();
-    let mut key_li = Vec::with_capacity(page_len);
+    let mut orphan_key_li = Vec::new();
     for (key, raw) in pair_li {
-      let pending = match decode_intent(&raw) {
-        Ok(pending) => pending,
+      let marker = match decode_marker_key(&begin, &key) {
+        Ok(marker) => marker,
         Err(err) => {
           rollback_aux(&mut txn).await;
           return Err(pg_error(
             SQLSTATE_INTERNAL_ERROR,
-            format!("invalid hnsw intent row: {err}"),
+            format!("invalid hnsw marker key: {err}"),
           ));
         }
       };
-      buffer.push(pending);
-      key_li.push(key);
-    }
-    let buffer = Rc::new(RefCell::new(buffer));
-    if let Err(err) = flush_hnsw(engine, &buffer, usage, budget).await {
-      rollback_aux(&mut txn).await;
-      return Err(err);
-    }
-    if let Err(err) = cleanup_intent_page(&mut txn, &key_li).await {
-      if cleanup_failure_fatal {
+      if let Err(err) = decode_marker_version(&raw) {
         rollback_aux(&mut txn).await;
+        return Err(pg_error(
+          SQLSTATE_INTERNAL_ERROR,
+          format!("invalid hnsw marker: {err}"),
+        ));
+      }
+      if index_registered(engine, marker.key) {
+        buffer.push(HnswPending {
+          key: marker.key,
+          handle: marker.handle,
+          owner: usage.owner,
+        });
+      } else {
+        orphan_key_li.push(key);
+      }
+    }
+    rollback_aux(&mut txn).await;
+    let buffer = Rc::new(RefCell::new(buffer));
+    flush_hnsw(engine, &buffer, usage, None, budget).await?;
+    if let Err(err) = clear_hnsw_intent_li(engine, &orphan_key_li, budget).await {
+      if cleanup_failure_fatal {
         return Err(err);
       }
       log::warn!(
-        "hnsw intent cleanup failed, recovery will replay it: {}",
+        "hnsw orphan marker cleanup failed, recovery will retry it: {}",
         err.message
       );
-      rollback_aux(&mut txn).await;
     }
     let page_cap = page_row as usize;
     if page_len < page_cap {
@@ -194,12 +189,12 @@ async fn flush_hnsw_intent_range<B: KvClient>(
   }
 }
 
-/// Replays every pending HNSW intent of one database.
+/// Replays every pending HNSW sync marker of one database.
 ///
-/// Called after the database directory and its indexes are resident. Intents
-/// whose index no longer exists are dropped, and a decoded batch is applied in
-/// key order so a tombstone and its replacement keep their statement order.
-/// The shared page loop keeps memory and each auxiliary transaction bounded.
+/// Called after the database directory and its indexes are resident. Each
+/// marker is synchronized from the current main row and atomically retired in
+/// its graph write transaction, and a marker of a dropped index generation is
+/// removed without touching any graph.
 pub(crate) async fn replay_hnsw_intent_li<B: KvClient>(
   engine: &EngineCtx<B>,
   org_id: OrgId,

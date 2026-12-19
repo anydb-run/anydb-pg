@@ -1,7 +1,6 @@
 //! Inbound insert, update, delete and truncate apply paths.
 
 use anydb_base::{LockStrength, LockWait};
-use anydb_exec::DmlEvent;
 
 use super::{
   row::{apply_image_to_pairs, changed_col_li, image_of_pairs},
@@ -158,23 +157,14 @@ impl<B: KvClient> EmbedInboundSink<B> {
       {
         let txn_rc = self.ensure_txn_rc().await?;
         let mut txn = txn_rc.lock().await;
-        let updated = target_store
-          .update(&mut *txn, &write_handle, &target_val_li)
-          .await
+        target_store
+          .insert(&mut *txn, &write_handle, &target_val_li)
           .map_err(|err| ReplError::Hook(err.to_string()))?;
-        if !updated {
-          target_store
-            .insert(&mut *txn, &write_handle, &target_val_li)
-            .map_err(|err| ReplError::Hook(err.to_string()))?;
-        }
       }
       self.stage_hnsw(HnswRowStage {
         table_id: meta.table_id.get(),
-        event: DmlEvent::Insert,
         handle: &write_handle,
         old_handle: None,
-        img: &new_img,
-        col_pos_li: &col_pos,
         owner: self.hnsw_owner(),
       });
       let op = self
@@ -315,11 +305,8 @@ impl<B: KvClient> EmbedInboundSink<B> {
       }
       self.stage_hnsw(HnswRowStage {
         table_id: meta.table_id.get(),
-        event: DmlEvent::Update,
         handle: &new_handle,
         old_handle: Some(&locked.parent_handle),
-        img: &new_img,
-        col_pos_li: &col_pos,
         owner: self.hnsw_owner(),
       });
       let op = self
@@ -410,14 +397,10 @@ impl<B: KvClient> EmbedInboundSink<B> {
         self.apply_gin_op(op).await?;
       }
       if let Some(hnsw_handle) = hnsw_handle {
-        let empty = RowImage::new(Vec::new());
         self.stage_hnsw(HnswRowStage {
           table_id: meta.table_id.get(),
-          event: DmlEvent::Delete,
           handle: &hnsw_handle,
           old_handle: None,
-          img: &empty,
-          col_pos_li: &[],
           owner: self.hnsw_owner(),
         });
       }
@@ -464,7 +447,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
           vec![(meta.clone(), store)]
         };
         let txn_rc = self.ensure_txn_rc().await?;
-        let empty = RowImage::new(Vec::new());
         for (_, tstore) in target_li {
           let mut cursor = TablePageCursor::new();
           loop {
@@ -490,11 +472,8 @@ impl<B: KvClient> EmbedInboundSink<B> {
             for handle in &handle_li {
               self.stage_hnsw(HnswRowStage {
                 table_id: parent_table_id,
-                event: DmlEvent::Delete,
                 handle,
                 old_handle: None,
-                img: &empty,
-                col_pos_li: &[],
                 owner: self.hnsw_owner(),
               });
             }

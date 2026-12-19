@@ -10,7 +10,7 @@ use super::*;
 use crate::{
   engine::{SubTablePhase, SubscriptionSyncState},
   sql::dml_host::{
-    HnswBuffer, HnswRowStage, HnswUsageCtx, ReplTriggerRunner, clear_hnsw_intent_li, flush_hnsw,
+    HnswBuffer, HnswRowStage, HnswUsageCtx, ReplTriggerRunner, flush_hnsw,
   },
 };
 
@@ -19,6 +19,38 @@ mod row;
 
 /// Savepoint name covering one replicated row's staged index mutations.
 const ROW_SAVEPOINT: &str = "repl_row";
+/// Key suffix of one table's durable initial-copy batch cursor.
+const COPY_CURSOR_SUFFIX: &[u8] = b"copy";
+
+/// Durable state of one initial `COPY` table stream.
+struct CopyCtx {
+  /// Publisher schema name.
+  schema: String,
+  /// Publisher table name.
+  table: String,
+  /// Whether the committed cursor must be loaded from storage.
+  loaded: bool,
+  /// Rows consumed from the current `COPY` stream, 1-based.
+  stream_pos: u64,
+  /// Rows durably committed by completed batches of this table copy.
+  committed: u64,
+  /// Rows inserted by the currently open transaction.
+  pending: u64,
+}
+
+/// Raw key of one table's committed initial-copy row cursor.
+fn copy_cursor_key(sync_key: &[u8], schema: &str, table: &str) -> Vec<u8> {
+  let mut key = Vec::with_capacity(
+    sync_key.len() + COPY_CURSOR_SUFFIX.len() + 8 + schema.len() + table.len(),
+  );
+  key.extend_from_slice(sync_key);
+  key.extend_from_slice(COPY_CURSOR_SUFFIX);
+  key.extend_from_slice(&(schema.len() as u32).to_be_bytes());
+  key.extend_from_slice(schema.as_bytes());
+  key.extend_from_slice(&(table.len() as u32).to_be_bytes());
+  key.extend_from_slice(table.as_bytes());
+  key
+}
 
 /// Persistent trigger capability attached to one inbound sink.
 struct TriggerCfg<B: KvClient> {
@@ -67,6 +99,8 @@ pub struct EmbedInboundSink<B: KvClient = TiKvClient> {
   trigger: Option<ReplTriggerRunner<B>>,
   /// Durable subscription sync state updated atomically with inbound commits.
   sub_sync: Option<SubSyncCtx>,
+  /// Active initial-copy table stream and its committed batch cursor.
+  copy_ctx: Option<CopyCtx>,
 }
 
 impl<B: KvClient> Drop for EmbedInboundSink<B> {
@@ -104,6 +138,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       trigger_cfg: None,
       trigger: None,
       sub_sync: None,
+      copy_ctx: None,
     }
   }
 
@@ -164,11 +199,22 @@ impl<B: KvClient> EmbedInboundSink<B> {
 
   /// Marks one table as `DATA_COPY` before its snapshot copy starts.
   pub fn begin_table_copy(&mut self, schema: &str, table: &str) {
+    let resume = self.sub_sync.as_ref().is_some_and(|ctx| {
+      ctx.committed.table_phase(schema, table) == Some(SubTablePhase::DataCopy)
+    });
     if let Some(ctx) = self.sub_sync.as_mut() {
       ctx
         .state
         .set_table_phase(schema, table, SubTablePhase::DataCopy);
     }
+    self.copy_ctx = Some(CopyCtx {
+      schema: schema.to_owned(),
+      table: table.to_owned(),
+      loaded: !resume,
+      stream_pos: 0,
+      committed: 0,
+      pending: 0,
+    });
   }
 
   /// Persists one table as `READY` after its snapshot copy completes.
@@ -183,7 +229,11 @@ impl<B: KvClient> EmbedInboundSink<B> {
         .state
         .set_table_phase(schema, table, SubTablePhase::Ready);
     }
-    self.persist_subscription_sync().await
+    let res = self.persist_subscription_sync().await;
+    if res.is_ok() {
+      self.copy_ctx = None;
+    }
+    res
   }
 
   /// Advances the applied publisher LSN, never moving it backwards.
@@ -199,6 +249,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       ctx.state.applied_lsn = 0;
       ctx.state.reset_phases();
     }
+    self.copy_ctx = None;
   }
 
   /// Persists the current subscription sync state in its own transaction.
@@ -260,12 +311,92 @@ impl<B: KvClient> EmbedInboundSink<B> {
     Ok(())
   }
 
-  pub(crate) fn has_local_table(&self, name: &str) -> bool {
-    self
-      .dir
-      .borrow()
-      .table(self.org_id, self.db_id, name)
+  pub(crate) fn has_local_table(&self, schema: &str, table: &str) -> bool {
+    let dir = self.dir.borrow();
+    let Some(schema) = dir.schema(self.org_id, self.db_id, schema) else {
+      return false;
+    };
+    dir
+      .table_in(self.org_id, self.db_id, schema.schema_id, table)
       .is_some()
+  }
+
+  /// Loads the committed batch cursor of the active initial-copy table once.
+  async fn load_copy_cursor(&mut self) -> ReplResult<()> {
+    let need_load = self.copy_ctx.as_ref().is_some_and(|ctx| !ctx.loaded);
+    if !need_load {
+      return Ok(());
+    }
+    let key = {
+      let Some(ctx) = self.copy_ctx.as_ref() else {
+        return Ok(());
+      };
+      let Some(sub) = self.sub_sync.as_ref() else {
+        if let Some(ctx) = self.copy_ctx.as_mut() {
+          ctx.loaded = true;
+        }
+        return Ok(());
+      };
+      copy_cursor_key(&sub.key, &ctx.schema, &ctx.table)
+    };
+    let txn_rc = self.ensure_txn_rc().await?;
+    let raw = {
+      let mut txn = txn_rc.lock().await;
+      txn
+        .get(&key)
+        .await
+        .map_err(|err| ReplError::Hook(err.to_string()))?
+    };
+    let committed = match raw {
+      Some(bytes) => {
+        let raw: [u8; 8] = bytes.as_slice().try_into().map_err(|_| {
+          ReplError::Hook(String::from(
+            "corrupt initial-copy cursor: invalid payload length",
+          ))
+        })?;
+        u64::from_be_bytes(raw)
+      }
+      None => 0,
+    };
+    if let Some(ctx) = self.copy_ctx.as_mut() {
+      ctx.committed = committed;
+      ctx.loaded = true;
+    }
+    Ok(())
+  }
+
+  /// Advances the initial-copy cursor and reports whether this row belongs to
+  /// an already committed batch that must not be applied again.
+  async fn copy_row_committed(&mut self, relation: &InboundRelation) -> ReplResult<bool> {
+    let matches = self.copy_ctx.as_ref().is_some_and(|ctx| {
+      ctx.schema == relation.nspname && ctx.table == relation.relname
+    });
+    if !matches {
+      return Ok(false);
+    }
+    self.load_copy_cursor().await?;
+    let Some(ctx) = self.copy_ctx.as_mut() else {
+      return Ok(false);
+    };
+    ctx.stream_pos = ctx.stream_pos.saturating_add(1);
+    Ok(ctx.stream_pos <= ctx.committed)
+  }
+
+  /// Counts one applied initial-copy row in the open batch.
+  fn note_copy_row(&mut self, relation: &InboundRelation) {
+    if let Some(ctx) = self.copy_ctx.as_mut()
+      && ctx.schema == relation.nspname
+      && ctx.table == relation.relname
+    {
+      ctx.pending = ctx.pending.saturating_add(1);
+    }
+  }
+
+  /// Drops pending initial-copy rows when their batch rolls back.
+  fn clear_copy_pending(&mut self) {
+    if let Some(ctx) = self.copy_ctx.as_mut() {
+      ctx.pending = 0;
+    }
   }
 
   /// HNSW registry consulted for staged row mutations.
@@ -469,6 +600,7 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
     self.txn_source = txn_source;
     self.trigger = None;
     self.hnsw_pending.borrow_mut().clear();
+    self.clear_copy_pending();
     let txn = Rc::new(Mutex::new(self.begin_txn(txn_source).await?));
     self.active_txn = Some(Rc::clone(&txn));
     if let Err(err) = self.start_trigger_runner(Rc::clone(&txn)).await {
@@ -508,31 +640,46 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
       } else {
         Ok(())
       };
-      if let Err(err) = put_res {
+      let mut copy_commit = None;
+      let copy_put_res = if let Some(ctx) = self.copy_ctx.as_ref()
+        && ctx.pending > 0
+      {
+        let next = ctx.committed.saturating_add(ctx.pending);
+        copy_commit = Some(next);
+        match self.sub_sync.as_ref() {
+          Some(sub) => {
+            let key = copy_cursor_key(&sub.key, &ctx.schema, &ctx.table);
+            txn.put(&key, &next.to_be_bytes())
+          }
+          None => Ok(()),
+        }
+      } else {
+        Ok(())
+      };
+      if let Err(err) = put_res.and(copy_put_res) {
         let _ = txn.rollback().await;
         drop(txn);
         self.hnsw_pending.borrow_mut().clear();
         self.restore_sync_state();
+        self.clear_copy_pending();
         return Err(ReplError::Backend(err.to_string()));
       }
       let hnsw_stage = {
         let pending = self.hnsw_pending.borrow();
         if pending.is_empty() {
-          Ok(Vec::new())
+          Ok(())
         } else {
           pending.stage_intent_li(&mut txn, self.org_id, self.db_id, start_ts)
         }
       };
-      let hnsw_key_li = match hnsw_stage {
-        Ok(key_li) => key_li,
-        Err(err) => {
-          let _ = txn.rollback().await;
-          drop(txn);
-          self.hnsw_pending.borrow_mut().clear();
-          self.restore_sync_state();
-          return Err(ReplError::Backend(err.to_string()));
-        }
-      };
+      if let Err(err) = hnsw_stage {
+        let _ = txn.rollback().await;
+        drop(txn);
+        self.hnsw_pending.borrow_mut().clear();
+        self.restore_sync_state();
+        self.clear_copy_pending();
+        return Err(ReplError::Backend(err.to_string()));
+      }
       let commit_res = txn.commit().await;
       drop(txn);
       let outcome = match commit_res {
@@ -540,11 +687,18 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
           if let Some(ctx) = self.sub_sync.as_mut() {
             ctx.committed = ctx.state.clone();
           }
+          if let Some(next) = copy_commit
+            && let Some(ctx) = self.copy_ctx.as_mut()
+          {
+            ctx.committed = next;
+            ctx.pending = 0;
+          }
           outcome
         }
         Err(err) => {
           self.hnsw_pending.borrow_mut().clear();
           self.restore_sync_state();
+          self.clear_copy_pending();
           return Err(ReplError::Backend(err.to_string()));
         }
       };
@@ -562,19 +716,10 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
           cfg.engine.as_ref(),
           &self.hnsw_pending,
           usage,
+          Some(start_ts),
           TimeoutBudget::empty(),
         )
         .await;
-        if flush_res.is_ok()
-          && !hnsw_key_li.is_empty()
-          && let Err(err) =
-            clear_hnsw_intent_li(cfg.engine.as_ref(), &hnsw_key_li, TimeoutBudget::empty()).await
-        {
-          warn!(
-            "hnsw intent cleanup failed, recovery will replay it: {}",
-            err.message
-          );
-        }
         self.hnsw_pending.borrow_mut().clear();
         flush_res.map_err(|err| ReplError::Hook(err.message.to_string()))?;
       } else {
@@ -598,6 +743,7 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
       Ok(())
     };
     self.restore_sync_state();
+    self.clear_copy_pending();
     rollback_res
   }
 
@@ -621,12 +767,18 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
   }
 
   async fn insert(&mut self, relation: &InboundRelation, row: &InboundRow) -> ReplResult<()> {
+    if self.copy_row_committed(relation).await? {
+      return Ok(());
+    }
     if self.trigger_cfg.is_some() && self.active_txn.is_none() {
       let _ = self.ensure_txn_rc().await?;
     }
     let mut runner = self.trigger.take();
     let res = self.insert_inner(relation, row, &mut runner).await;
     self.trigger = runner;
+    if res.is_ok() {
+      self.note_copy_row(relation);
+    }
     res
   }
 

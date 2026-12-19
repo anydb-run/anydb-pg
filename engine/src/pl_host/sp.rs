@@ -16,7 +16,7 @@ use anydb_store::{SqlTxn, SqlTxnCfg};
 use super::host::{EmbedRoutineHost, sp_mark::SpMark};
 use crate::{
   sql::{
-    dml_host::{HnswUsageCtx, clear_hnsw_intent_li, flush_hnsw},
+    dml_host::{HnswUsageCtx, flush_hnsw},
     exec_bridge::store_diag,
   },
   tier2::{AfterTriggerState, DeferredFireReq, GinDocAllocator, GinOp, GinWriteCtx},
@@ -173,22 +173,19 @@ impl<B: KvClient> EmbedRoutineHost<B> {
       let hnsw_stage = {
         let pending = self.hnsw_pending.borrow();
         if pending.is_empty() {
-          Ok(Vec::new())
+          Ok(())
         } else {
           pending.stage_intent_li(&mut guard, org_id, db_id, start_ts)
         }
       };
-      let hnsw_intent_key_li = match hnsw_stage {
-        Ok(key_li) => key_li,
-        Err(err) => {
+      if let Err(err) = hnsw_stage {
           let _ = guard.rollback().await;
           self.gin_pending.borrow_mut().clear();
           self.hnsw_pending.borrow_mut().clear();
           return Err(store_pl(err));
-        }
-      };
+      }
       match guard.commit().await {
-        Ok(outcome) => (outcome, hnsw_intent_key_li, gin_applied),
+        Ok(outcome) => (outcome, start_ts, gin_applied),
         Err(err) => {
           self.gin_pending.borrow_mut().clear();
           self.hnsw_pending.borrow_mut().clear();
@@ -196,7 +193,7 @@ impl<B: KvClient> EmbedRoutineHost<B> {
         }
       }
     };
-    let (outcome, hnsw_intent_key_li, gin_applied) = outcome;
+    let (outcome, start_ts, gin_applied) = outcome;
     {
       let auth = self.auth.borrow();
       self
@@ -223,19 +220,10 @@ impl<B: KvClient> EmbedRoutineHost<B> {
       self.engine.as_ref(),
       &self.hnsw_pending,
       hnsw_usage,
+      Some(start_ts),
       self.budget,
     )
     .await;
-    if flush_res.is_ok()
-      && !hnsw_intent_key_li.is_empty()
-      && let Err(err) =
-        clear_hnsw_intent_li(self.engine.as_ref(), &hnsw_intent_key_li, self.budget).await
-    {
-      log::warn!(
-        "hnsw intent cleanup failed, recovery will replay it: {}",
-        err.message
-      );
-    }
     self.release_live_advisory(org_id, db_id).await;
     if !staged_li.is_empty() {
       self

@@ -34,6 +34,9 @@ mod r4c3b2b_hnsw_bind_wiring;
 #[path = "vector/r4c3b2b_hnsw_flush_wait.rs"]
 mod r4c3b2b_hnsw_flush_wait;
 #[cfg(feature = "pgvector")]
+#[path = "vector/r11p16_hnsw_marker_sync.rs"]
+mod r11p16_hnsw_marker_sync;
+#[cfg(feature = "pgvector")]
 #[path = "vector/r8p2_vector_key.rs"]
 mod r8p2_vector_key;
 #[cfg(feature = "pgvector")]

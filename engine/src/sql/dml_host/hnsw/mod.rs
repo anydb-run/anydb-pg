@@ -2,13 +2,10 @@
 
 use core::{cell::Cell, mem::take};
 
-use anydb_base::{ColId, DatabaseId, OrgId, OwnedDatum};
-use anydb_catalog::hnsw_intent_key;
-use anydb_exec::DmlEvent;
+use anydb_base::{DatabaseId, OrgId};
 use anydb_index::Handle;
 use anydb_kv::KvClient;
 use anydb_store::SqlTxn;
-use anydb_trigger::RowImage;
 
 use crate::tier2::Tier2State;
 
@@ -17,44 +14,28 @@ mod encode;
 mod intent;
 
 pub(crate) use apply::{clear_hnsw_intent_li, flush_hnsw};
-use encode::encode_intent;
+use encode::{encode_marker_key, encode_marker_version};
 pub(crate) use intent::replay_hnsw_intent_li;
 
 /// Per-row allocation overhead added to the intent payload width.
 const HNSW_INTENT_ROW_OVERHEAD: usize = 256;
 
-/// One HNSW graph mutation staged until the whole transaction succeeded.
-pub(crate) enum HnswAction {
-  Tombstone,
-  Put(Vec<f32>),
-}
-
 /// `(table_id, index_id)` key of one registered HNSW index.
 type HnswKey = (u64, u64);
 
-/// One staged HNSW mutation of a `(table, index)` pair.
-///
-/// The node identifier is not derived on the synchronous staging path: a staged
-/// mutation allocates its node through the persisted handle mapping only when it
-/// is applied after the owning transaction commits.
+/// One staged marker reference of a `(table, index)` pair and row handle.
 pub(crate) struct HnswPending {
   key: HnswKey,
   handle: Handle,
-  action: HnswAction,
   /// Session holder charged for newly created graph sidecar keys.
   owner: Option<u64>,
-  /// Statement-order sequence assigned when the mutation was staged.
-  seq: u64,
 }
 
 /// Row event staged against every HNSW index of one table.
 pub(crate) struct HnswRowStage<'a> {
   pub(crate) table_id: u64,
-  pub(crate) event: DmlEvent,
   pub(crate) handle: &'a Handle,
   pub(crate) old_handle: Option<&'a Handle>,
-  pub(crate) img: &'a RowImage,
-  pub(crate) col_pos_li: &'a [(ColId, usize)],
   pub(crate) owner: Option<u64>,
 }
 
@@ -84,8 +65,6 @@ pub(crate) struct HnswBuffer {
   op_li: Vec<HnswPending>,
   /// Savepoint name and operation length at creation.
   savepoint_li: Vec<(String, usize)>,
-  /// Next statement-order sequence number of this transaction.
-  next_seq: u64,
   /// Whether any COPY batch staged intents before commit.
   early: Cell<bool>,
   /// Widest intent row staged by this transaction in bytes.
@@ -101,28 +80,18 @@ impl HnswBuffer {
   pub(crate) fn stage_row<B: KvClient>(&mut self, tier2: &Tier2State<B>, stage: HnswRowStage<'_>) {
     let HnswRowStage {
       table_id,
-      event,
       handle,
       old_handle,
-      img,
-      col_pos_li,
       owner,
     } = stage;
-    let vector_li: Vec<(ColId, Vec<f32>)> = col_pos_li
-      .iter()
-      .filter_map(|(col_id, ord)| match img.val_li.get(*ord) {
-        Some(OwnedDatum::Vector(vector)) => Some((*col_id, vector.clone())),
-        _ => None,
-      })
-      .collect();
-    let entry_li: Vec<(HnswKey, ColId)> = tier2
+    let entry_li: Vec<HnswKey> = tier2
       .hnsw_map
       .borrow()
       .iter()
       .filter(|((tid, _), _)| *tid == table_id)
-      .map(|(key, entry)| (*key, entry.col_id))
+      .map(|(key, _)| *key)
       .collect();
-    for (key, col_id) in entry_li {
+    for key in entry_li {
       // A primary-key change writes a new node; the old node must be removed
       // or a later delete would only tombstone the new one.
       if let Some(old_handle) = old_handle
@@ -131,45 +100,22 @@ impl HnswBuffer {
         self.push(HnswPending {
           key,
           handle: old_handle.clone(),
-          action: HnswAction::Tombstone,
           owner,
-          seq: 0,
         });
       }
-      let action = match event {
-        DmlEvent::Delete => Some(HnswAction::Tombstone),
-        DmlEvent::Insert => vector_li
-          .iter()
-          .find(|(col, _)| *col == col_id)
-          .map(|(_, vector)| HnswAction::Put(vector.clone())),
-        // Clearing the vector removes the row from the graph without deleting
-        // the row itself.
-        DmlEvent::Update => Some(
-          vector_li
-            .iter()
-            .find(|(col, _)| *col == col_id)
-            .map_or(HnswAction::Tombstone, |(_, vector)| {
-              HnswAction::Put(vector.clone())
-            }),
-        ),
-      };
-      if let Some(action) = action {
-        self.push(HnswPending {
-          key,
-          handle: handle.clone(),
-          action,
-          owner,
-          seq: 0,
-        });
-      }
+      // Every non-delete row event synchronizes the current main row, so a
+      // delete marker and a vector marker share this single path.
+      self.push(HnswPending {
+        key,
+        handle: handle.clone(),
+        owner,
+      });
     }
   }
 
   /// Stages one mutation.
   #[inline]
-  pub(crate) fn push(&mut self, mut pending: HnswPending) {
-    pending.seq = self.next_seq;
-    self.next_seq = self.next_seq.saturating_add(1);
+  pub(crate) fn push(&mut self, pending: HnswPending) {
     self.op_li.push(pending);
   }
 
@@ -220,7 +166,6 @@ impl HnswBuffer {
   pub(crate) fn clear(&mut self) {
     self.clear_pending();
     self.savepoint_li.clear();
-    self.next_seq = 0;
     self.early.set(false);
     self.intent_byte.set(0);
   }
@@ -245,32 +190,30 @@ impl HnswBuffer {
   /// Takes every pending mutation, leaving the buffer empty.
   pub(crate) fn take(&mut self) -> Vec<HnswPending> {
     self.savepoint_li.clear();
-    self.next_seq = 0;
     self.early.set(false);
     take(&mut self.op_li)
   }
 
-  /// Writes a replayable intent row of every staged mutation into `txn`.
+  /// Writes a pending sync marker of every staged row into `txn`.
   ///
-  /// The graph itself cannot join the SQL transaction, so the intent rows
-  /// commit together with the base table and let recovery replay a mutation
-  /// whose post-commit graph write was lost.
+  /// The marker is keyed by the index generation and the complete row handle
+  /// and carries the transaction version as its value. The graph itself cannot
+  /// join the SQL transaction, so the marker commits with the base row and lets
+  /// the post-commit flush or recovery synchronize from the current main row.
   pub(crate) fn stage_intent_li<B: KvClient>(
     &self,
     txn: &mut SqlTxn<B>,
     org_id: OrgId,
     db_id: DatabaseId,
     start_ts: u64,
-  ) -> Result<Vec<Vec<u8>>, anydb_store::Error> {
-    let mut key_li = Vec::with_capacity(self.op_li.len());
+  ) -> Result<(), anydb_store::Error> {
+    let version = encode_marker_version(start_ts);
     for pending in &self.op_li {
-      let key = hnsw_intent_key(org_id.get(), db_id.get(), start_ts, pending.seq);
-      let raw = encode_intent(pending)?;
-      self.note_intent_byte(&key, &raw);
-      txn.put(&key, &raw)?;
-      key_li.push(key);
+      let key = encode_marker_key(org_id.get(), db_id.get(), pending.key, &pending.handle);
+      self.note_intent_byte(&key, &version);
+      txn.put(&key, &version)?;
     }
-    Ok(key_li)
+    Ok(())
   }
 
   /// Stages only mutations added after `start`, keeping them in the txn.
@@ -291,11 +234,11 @@ impl HnswBuffer {
     }
     let start = start.min(self.op_li.len());
     let tail = self.op_li.split_off(start);
+    let version = encode_marker_version(start_ts);
     for pending in &tail {
-      let key = hnsw_intent_key(org_id.get(), db_id.get(), start_ts, pending.seq);
-      let raw = encode_intent(pending)?;
-      self.note_intent_byte(&key, &raw);
-      txn.put(&key, &raw)?;
+      let key = encode_marker_key(org_id.get(), db_id.get(), pending.key, &pending.handle);
+      self.note_intent_byte(&key, &version);
+      txn.put(&key, &version)?;
     }
     self.early.set(true);
     Ok(tail.len())

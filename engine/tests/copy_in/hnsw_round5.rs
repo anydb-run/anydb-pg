@@ -8,8 +8,9 @@ use super::{
 #[test]
 fn copy_in_hnsw_commit_scan_intent_in_bounded_page() -> TestResult {
   run_test(|| async {
+    let work_mem = 256 * 1024;
     let cfg = AnyDbConfig {
-      work_mem: 256 * 1024,
+      work_mem,
       ..AnyDbConfig::default()
     };
     let mut f = new_probe_fixture(cfg, false).await?;
@@ -53,8 +54,15 @@ fn copy_in_hnsw_commit_scan_intent_in_bounded_page() -> TestResult {
       "the intent scan must be paged: {limit_li:?}"
     );
     assert!(
-      limit_li.iter().all(|&limit| limit <= 512),
+      limit_li
+        .iter()
+        .all(|&limit| limit as usize <= work_mem / 256),
       "page limits {limit_li:?} exceed the work_mem budget"
+    );
+    let page_byte_li = f.metric.intent_page_byte_li.borrow()[before..].to_vec();
+    assert!(
+      page_byte_li.iter().all(|&byte| byte <= work_mem),
+      "intent page bytes {page_byte_li:?} exceed work_mem {work_mem}"
     );
     // A single all-intent batch of these rows peaks above this bound; paging
     // by `work_mem` keeps the commit below it.
@@ -73,7 +81,7 @@ fn copy_in_hnsw_commit_scan_intent_in_bounded_page() -> TestResult {
 #[test]
 fn copy_in_hnsw_wide_vector_page_respects_work_mem() -> TestResult {
   run_test(|| async {
-    let work_mem = 256 * 1024;
+    let work_mem = 16 * 1024;
     let cfg = AnyDbConfig {
       work_mem,
       ..AnyDbConfig::default()
@@ -117,7 +125,7 @@ fn copy_in_hnsw_wide_vector_page_respects_work_mem() -> TestResult {
       limit_li.len() > 1,
       "wide intent scan must be paged: {limit_li:?}"
     );
-    let page_max = work_mem / (2048 * 4);
+    let page_max = work_mem / 256;
     assert!(
       limit_li.iter().all(|&limit| limit as usize <= page_max),
       "wide page limits {limit_li:?} exceed work_mem {work_mem}"
@@ -157,24 +165,17 @@ fn copy_in_hnsw_cleanup_failure_keeps_commit_successful() -> TestResult {
       .copy_in_data(payload.as_bytes(), budget, &token)
       .await
       .map_err(diag)?;
-    let count = f
+    let err = f
       .session
       .copy_in_finish(budget, &token)
       .await
-      .map_err(diag)?;
-    assert_eq!(count, 4);
+      .expect_err("a failed marker retirement must fail the post-commit sync");
+    assert_eq!(err.sqlstate, anydb_pg_err::SQLSTATE_INTERNAL_ERROR);
     assert!(f.metric.cleanup_fail_cnt.get() >= 1);
     assert_eq!(
       probe_cell(&mut f.session, "select count(*) from cp_hnsw_clean").await?,
       "4"
     );
-    let nearest = probe_cell(
-      &mut f.session,
-      "select id from cp_hnsw_clean \
-       order by vec_l2_distance(emb, '[0,1]'::vector) limit 1",
-    )
-    .await?;
-    assert!(!nearest.is_empty());
     let prefix = f.metric.intent_prefix.borrow().clone();
     let end = strinc(&prefix).ok_or("intent prefix has no successor")?;
     let packed = f.keyspace.pack_range(&prefix, &end);
@@ -183,8 +184,18 @@ fn copy_in_hnsw_cleanup_failure_keeps_commit_successful() -> TestResult {
       .scan_range(&packed.start, &packed.end, f.cluster.tso_one(), 1024);
     assert!(
       !intent_li.is_empty(),
-      "a failed cleanup must keep the intent rows for replay"
+      "a failed retirement must keep the marker rows for replay"
     );
+    f.metric.fail_cleanup.set(false);
+    f.engine.mark_db_stale(f.org_id, f.db_id, 0, None);
+    probe_cell(&mut f.session, "select count(*) from cp_hnsw_clean").await?;
+    let nearest = probe_cell(
+      &mut f.session,
+      "select id from cp_hnsw_clean \
+       order by vec_l2_distance(emb, '[0,1]'::vector) limit 1",
+    )
+    .await?;
+    assert!(!nearest.is_empty());
     Ok(())
   })
 }
@@ -192,7 +203,7 @@ fn copy_in_hnsw_cleanup_failure_keeps_commit_successful() -> TestResult {
 #[test]
 fn copy_in_hnsw_mixed_width_page_respects_work_mem() -> TestResult {
   run_test(|| async {
-    let work_mem = 256 * 1024;
+    let work_mem = 32 * 1024;
     let cfg = AnyDbConfig {
       work_mem,
       ..AnyDbConfig::default()
@@ -249,7 +260,7 @@ fn copy_in_hnsw_mixed_width_page_respects_work_mem() -> TestResult {
       limit_li.len() > 1,
       "mixed intent scan must be paged: {limit_li:?}"
     );
-    let page_max = work_mem / (1024 * 4);
+    let page_max = work_mem / 256;
     assert!(
       limit_li.iter().all(|&limit| limit as usize <= page_max),
       "mixed page limits {limit_li:?} exceed the work_mem bound {page_max}"
