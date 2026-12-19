@@ -176,6 +176,18 @@ where
     .try_recv()
     .map_err(|_| String::from("storage receiver was not routed to the Infra core"))?;
   let usage_store = engine.usage_store().map_err(|err| err.to_string())?;
+  {
+    use anydb_usage::UsageStore as _;
+    let cleanup_abort = AbortSource::new();
+    let cleanup_tok = cleanup_abort.token();
+    let range = anydb_usage::table_range(anydb_usage::SYS_USAGE_FLUSH_SEQ);
+    for target in [UsageTarget::Sys, UsageTarget::Engine(EngineKind::Pg)] {
+      usage_store
+        .delete_range(target, &range, TimeoutBudget::empty(), &cleanup_tok)
+        .await
+        .map_err(|err| err.to_string())?;
+    }
+  }
   let mirror_sink = input.usage_mirror.map(UsageSender::sink);
   let usage_abort = AbortSource::new();
   let usage_abort_tok = usage_abort.token();
