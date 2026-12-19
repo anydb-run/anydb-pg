@@ -90,7 +90,7 @@ Organization sources are resolved by priority:
 
 `EngineAuthSpi` returns org-isolated roles, databases, and timeout caps keyed by `(org_id, name)`; it then validates `min_nonzero(org.max_conn, database.max_conn, role.conn_limit)`, returning `53300` when the limit is exceeded.
 
-Authentication always uses SCRAM-SHA-256, with the verifier sourced from the role's `OrgRole.credential`. An expired `rolvaliduntil` (`OrgRole.valid_until_us`) is likewise rejected with `28P01`, so a client cannot distinguish a wrong password from an expired credential. On success, parameters are sent in PG 19 order: `server_version=19.0`, `server_version_num=190000`, encoding, `DateStyle`, `TimeZone`, `integer_datetimes`, `standard_conforming_strings`, and `is_superuser`, followed by `BackendKeyData` and the first `ReadyForQuery`.
+Authentication always uses SCRAM-SHA-256, with the verifier sourced from the role's `OrgRole.credential`. An expired `rolvaliduntil` (`OrgRole.valid_until_us`) is rejected with `28000`, while a wrong password remains `28P01`. On success, parameters are sent in PG 19 order: `server_version=19.0`, `server_version_num=190000`, encoding, `DateStyle`, `TimeZone`, `integer_datetimes`, `standard_conforming_strings`, and `is_superuser`, followed by `BackendKeyData` and the first `ReadyForQuery`.
 
 `SessionIdentity` is written once during authentication and shared between active and parked sessions as an `Rc<SessionIdentity>`. The database name it contains is a bare name, matching `pg_database.datname` in the catalog.
 
