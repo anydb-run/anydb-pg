@@ -87,12 +87,7 @@ pub(super) const fn mode_rank(mode: TableLockMode) -> u8 {
 }
 
 /// Whether this session already holds `mode` on `key`.
-pub(super) fn local_has_mode(
-  engine_key: usize,
-  session: u64,
-  key: TableLockKey,
-  mode: u8,
-) -> bool {
+pub(super) fn local_has_mode(engine_key: usize, session: u64, key: TableLockKey, mode: u8) -> bool {
   TABLE_LOCKS.with(|cell| {
     cell
       .borrow()
@@ -123,12 +118,7 @@ fn local_take_active(engine_key: usize, session: u64) -> Vec<ActiveTableLock> {
 }
 
 /// Records one acquired mode rank in the local session and durable-target state.
-pub(super) fn local_add_mode(
-  engine_key: usize,
-  session: u64,
-  key: TableLockKey,
-  mode: u8,
-) {
+pub(super) fn local_add_mode(engine_key: usize, session: u64, key: TableLockKey, mode: u8) {
   let bit = 1_u8 << mode;
   TABLE_LOCKS.with(|cell| {
     let mut map = cell.borrow_mut();

@@ -337,11 +337,13 @@ fn multi_mode_holder_union_blocks_third_party_conflicts() -> TestResult {
       for (want_rank, want) in MODES.iter().enumerate() {
         run(&mut s2, "BEGIN").await?;
         let sql = format!("LOCK TABLE t IN {want} MODE NOWAIT");
-        let expected =
-          CONFLICT[first_rank][want_rank] || CONFLICT[second_rank][want_rank];
+        let expected = CONFLICT[first_rank][want_rank] || CONFLICT[second_rank][want_rank];
         if expected {
           let err = run_err(&mut s2, &sql).await?;
-          assert_eq!(err.sqlstate, "55P03", "first={first_rank} second={second_rank} want={want}");
+          assert_eq!(
+            err.sqlstate, "55P03",
+            "first={first_rank} second={second_rank} want={want}"
+          );
         } else {
           run(&mut s2, &sql).await?;
         }
