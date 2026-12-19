@@ -193,6 +193,10 @@ impl<C: CatalogView> Binder<'_, C> {
           },
         )? {
           PreparedFuncCall::Done(expr_id) => expr_id,
+          PreparedFuncCall::Cast { expr, to } => {
+            let arg = self.bind_expr(arena, expr)?;
+            self.cast_expr(arg, to, CastContext::Explicit)?
+          }
           PreparedFuncCall::Coalesce(expr_li) => {
             if expr_li.is_empty() {
               self.finish_coalesce(Vec::new())?

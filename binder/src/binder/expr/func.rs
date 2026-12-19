@@ -26,6 +26,15 @@ use crate::binder::{
   sys_func::PgSysFunc,
 };
 
+/// PostgreSQL type-conversion functions that share the target type name.
+fn pg_cast_func_type(name: &str) -> Option<SqlType> {
+  match name {
+    "date" => Some(SqlType::Date),
+    "timestamp" => Some(SqlType::Timestamp),
+    _ => None,
+  }
+}
+
 pub(super) struct BuiltinFuncCall {
   pub(super) func: FuncId,
   pub(super) func_name: String,
@@ -51,6 +60,11 @@ pub(super) enum PreparedFuncCall<'a> {
   Plugin {
     call: PluginFuncCall<'a>,
     expr_arg_li: Vec<ExprAstId>,
+  },
+  /// PostgreSQL cast-style function such as `date(text)` or `timestamp(text)`.
+  Cast {
+    expr: ExprAstId,
+    to: SqlType,
   },
 }
 
@@ -129,6 +143,29 @@ impl<C: CatalogView> Binder<'_, C> {
     }
     if allow_builtin && func_name == "nullif" {
       return self.prepare_coalesce_or_nullif(arena, arg_li, "NULLIF", false);
+    }
+    if allow_builtin && let Some(to) = pg_cast_func_type(&func_name) {
+      let node_li = arena.list_slice(arg_li);
+      let [item_id] = node_li else {
+        return Err(Error::UndefinedFunction(Box::new(
+          anydb_plan::UndefinedFunctionError {
+            name: func_name.into(),
+            arg_li: self.arg_name_li(arena, arg_li).into(),
+          },
+        )));
+      };
+      let Node::Expr(_) = arena.node(*item_id) else {
+        return Err(Error::UndefinedFunction(Box::new(
+          anydb_plan::UndefinedFunctionError {
+            name: func_name.into(),
+            arg_li: self.arg_name_li(arena, arg_li).into(),
+          },
+        )));
+      };
+      return Ok(PreparedFuncCall::Cast {
+        expr: ExprAstId(item_id.0),
+        to,
+      });
     }
     if allow_builtin && func_name == "row_to_json" {
       // `row_to_json(alias)` converts one whole row into a JSON object.
