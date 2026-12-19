@@ -181,6 +181,16 @@ impl<B: KvClient> EngineCtx<B> {
         format!("role \"{}\" is not permitted to log in", auth.role_name),
       ));
     }
+    if self
+      .is_account_frozen(auth.org_id, auth.role_name.as_str(), budget)
+      .await
+      .map_err(engine_diag)?
+    {
+      return Err(pg_error(
+        SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+        "account is frozen",
+      ));
+    }
     if !database.allow_connections {
       return Err(pg_error(
         SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE,
@@ -298,6 +308,14 @@ impl<B: KvClient> EngineAuthSpi for PgOrgAuth<B> {
     let effective = self.effective_req(req);
     let org_lookup = self.plane.resolve_auth(&effective, timeout, abort).await?;
     let org_id = org_lookup.identity.org_id;
+    if self
+      .engine
+      .is_account_frozen(org_id, org_lookup.identity.role_name.as_str(), timeout)
+      .await
+      .map_err(resolve_auth_error)?
+    {
+      return Err(BaseError::Auth);
+    }
     let snapshot = self
       .engine
       .org_snapshot(org_id, timeout)

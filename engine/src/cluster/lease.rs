@@ -5,10 +5,10 @@ use anydb_catalog::{CATALOG_SCAN_PAGE_ROW_MAX, scan_range_page_req};
 use super::{activity::parse_repl_slot_key, *};
 
 impl<B: KvClient> EngineCtx<B> {
-  /// Publishes this node's lease when its applied catalog version advanced.
+  /// Publishes this node's lease when its applied control watermark advanced.
   ///
-  /// Schema-convergence barriers poll `SYS_NODE_LEASE.applied_schema_ver`, so
-  /// deferring a new version to the next periodic heartbeat would stall every
+  /// Schema-convergence barriers poll `SYS_NODE_LEASE.applied_control_ts`, so
+  /// deferring a new watermark to the next periodic heartbeat would stall every
   /// local DDL for up to a third of the lease TTL.
   ///
   /// # Errors
@@ -19,7 +19,7 @@ impl<B: KvClient> EngineCtx<B> {
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    let applied_ver = self.applied_schema_epoch();
+    let applied_ver = self.applied_control_ts();
     // A starting or ending explicit transaction must reach the cluster lease
     // promptly, otherwise the safe point can pass a snapshot still in use.
     let oldest = self.oldest_active_start_ts();
@@ -51,7 +51,7 @@ impl<B: KvClient> EngineCtx<B> {
       node_id,
       owner_id: LeaseOwnerId::new(self.node_owner_raw()),
       expire_ts_ms: 0,
-      applied_schema_ver: self.applied_schema_epoch(),
+      applied_control_ts: self.applied_control_ts(),
       oldest_active_start_ts: self.oldest_active_start_ts(),
     };
     // Observe the TSO clock before the commit so the local proof checks can

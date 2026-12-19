@@ -1,17 +1,46 @@
 //! Org, role, database and usage administration.
 
 use anydb_admin_core::TiKvAdminPlane;
-use anydb_org::seed_org_id;
+use anydb_org::{DEFAULT_ORG, seed_org_id};
 
 use super::*;
 use crate::{repl::EmbedReplSlotView, sql::pinned, tier2::view_trigger_rel_id};
 
 impl<B: KvClient> EngineCtx<B> {
   /// Opens the static `<prefix>_sys` control plane shared across engines.
+  ///
+  /// The platform organization is the bootstrapped default org, matching the
+  /// ledger and bootstrap paths. PostgreSQL is the only data-plane engine this
+  /// crate owns, so its backend is registered for usage gap recovery.
   #[must_use]
   pub fn admin_plane(&self) -> TiKvAdminPlane<B> {
-    TiKvAdminPlane::new(self.store.sys_backend.clone())
-      .with_engine(EngineKind::Pg, self.backend.clone())
+    TiKvAdminPlane::new(
+      self.store.sys_backend.clone(),
+      seed_org_id(DEFAULT_ORG),
+      DEFAULT_ORG,
+    )
+    .with_engine(EngineKind::Pg, self.backend.clone())
+  }
+
+  /// Whether `login` is frozen inside `org_id`.
+  ///
+  /// # Errors
+  ///
+  /// Returns the control-plane storage failure of the freeze marker read.
+  pub(crate) async fn is_account_frozen(
+    &self,
+    org_id: OrgId,
+    login: &str,
+    budget: TimeoutBudget,
+  ) -> Result<bool> {
+    self
+      .admin_plane()
+      .is_account_frozen(org_id, login, budget)
+      .await
+      .map_err(|err| match err {
+        anydb_admin_core::Error::Kv(err) => err.into(),
+        other => anydb_runtime::Error::Runtime(Box::new(other.to_string())),
+      })
   }
   /// Records a compacted billing usage slice into the per-core committed map.
   pub fn record_usage_compaction(&self, mut slice: UsageSlice) {

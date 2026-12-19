@@ -148,6 +148,8 @@ pub(crate) struct RuntimePlane {
 pub(crate) struct LeasePlane {
   /// Zero-RPC, lease-backed descriptor version proof of this node.
   pub(crate) schema_validator: Rc<SchemaValidator>,
+  /// Control-plane CDC watermark this core has applied, as a PD TSO.
+  pub(crate) applied_control_ts: Cell<u64>,
   /// Last wall-clock millisecond when the node lease was published.
   pub(crate) last_node_lease_ms: Cell<u64>,
   /// Applied catalog epoch carried by the last published node lease.

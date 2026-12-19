@@ -24,9 +24,11 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
     let cfg = AnyDbConfig::default();
     let mut instance = support::new_instance(cfg.clone()).await?;
     let engine = instance.engine_handle();
+    eprintln!("STEP seed");
     let (org, site0_db, role) = engine
       .seed("echo_t", "site0", "admin", TimeoutCeiling::default())
       .await?;
+    eprintln!("STEP create db tpl");
     let tpl_db = engine
       .create_database(org.org_id, "site_tpl", role.role_id)
       .await
@@ -35,18 +37,22 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
       Rc::clone(&engine),
       auth_lookup(org.clone(), tpl_db, role.clone()).identity,
     );
+    eprintln!("STEP create table");
     exec(
       &mut tpl_sess,
       "CREATE TABLE public.uid (id int8 GENERATED ALWAYS AS IDENTITY PRIMARY KEY, name text); CREATE SEQUENCE public.u_seq;",
     )
     .await?;
+    eprintln!("STEP drain1");
     drain_after_commit(&mut instance).await?;
 
     let mut site0_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
       auth_lookup(org.clone(), site0_db, role.clone()).identity,
     );
+    eprintln!("STEP clone db");
     exec(&mut site0_sess, "CREATE DATABASE site_dst TEMPLATE site_tpl").await?;
+    eprintln!("STEP list db");
     let dst_db = engine
       .probe().kv
       .list_database_li(org.org_id, TimeoutBudget::empty())
@@ -59,21 +65,27 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
       auth_lookup(org.clone(), dst_db.clone(), role.clone()).identity,
     );
     for expected in ["1", "2"] {
+      eprintln!("STEP insert {expected}");
       assert_eq!(
         scalar(&exec(&mut dst_sess, "INSERT INTO public.uid (name) VALUES ('a') RETURNING id").await?),
         expected
       );
+      eprintln!("STEP nextval {expected}");
       assert_eq!(scalar(&exec(&mut dst_sess, "SELECT nextval('u_seq')").await?), expected);
     }
 
+    eprintln!("STEP drain2");
     // Drain delayed CDC invalidations from `CREATE DATABASE site_dst TEMPLATE site_tpl`.
     drain_after_commit(&mut instance).await?;
+    eprintln!("STEP insert3");
     assert_eq!(
       scalar(&exec(&mut dst_sess, "INSERT INTO public.uid (name) VALUES ('c') RETURNING id").await?),
       "3"
     );
+    eprintln!("STEP nextval3");
     assert_eq!(scalar(&exec(&mut dst_sess, "SELECT nextval('u_seq')").await?), "3");
 
+    eprintln!("STEP nodeb");
     let node_b = Rc::new(engine.clone_core(&cfg)?);
     let mut node_b_sess = EmbedSqlSession::new(
       Rc::clone(&node_b),
@@ -91,7 +103,9 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
 
     drop(dst_sess);
     drop(node_b_sess);
+    eprintln!("STEP drop db");
     exec(&mut site0_sess, "DROP DATABASE site_dst").await?;
+    eprintln!("STEP drain3");
     let drop_event_li = drain_after_commit(&mut instance).await?;
     assert!(drop_event_li.iter().any(|(_, ev)| matches!(
       ev.invalidation(),
@@ -101,6 +115,7 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
       node_b.apply_invalidation(ev);
     }
     assert!(node_b.probe().auto_id.0.slot_of(seq_key).is_none());
+    eprintln!("STEP done");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

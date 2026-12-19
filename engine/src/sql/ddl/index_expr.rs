@@ -71,7 +71,7 @@ pub(super) fn compile_index_expr_bytes<B: KvClient>(
   {
     return None;
   }
-  let table_slot_col_li: Vec<ColId> = table
+  let table_col_id_li: Vec<ColId> = table
     .column_li
     .iter()
     .filter(|col| !col.dropped)
@@ -85,7 +85,7 @@ pub(super) fn compile_index_expr_bytes<B: KvClient>(
     arg_li: &plan.expr_arg_li,
     slot_li: &plan.slot_li,
     scan_col_li,
-    table_slot_col_li: &table_slot_col_li,
+    table_col_id_li: &table_col_id_li,
     param_li: Vec::new(),
     out_node_li: Vec::new(),
     out_arg_li: Vec::new(),
@@ -99,7 +99,7 @@ pub(super) fn compile_index_expr_bytes<B: KvClient>(
     &cloner.param_li,
   )
   .ok()?;
-  compile_expr(&raw, table_slot_col_li).ok()?;
+  compile_expr(&raw, table_col_id_li).ok()?;
   Some(raw)
 }
 
@@ -182,7 +182,7 @@ struct ExprCloner<'a> {
   arg_li: &'a [ExprId],
   slot_li: &'a [Slot],
   scan_col_li: &'a [ColId],
-  table_slot_col_li: &'a [ColId],
+  table_col_id_li: &'a [ColId],
   param_li: Vec<OwnedDatum>,
   out_node_li: Vec<ExprNode>,
   out_arg_li: Vec<ExprId>,
@@ -212,11 +212,10 @@ impl ExprCloner<'_> {
     Some(match node {
       ExprNode::Column(slot) => {
         let col_id = *self.scan_col_li.get(slot as usize)?;
-        let out_slot = self
-          .table_slot_col_li
-          .iter()
-          .position(|candidate| *candidate == col_id)?;
-        ExprNode::Column(u32::try_from(out_slot).ok()?)
+        if !self.table_col_id_li.contains(&col_id) {
+          return None;
+        }
+        ExprNode::Column(col_id.get())
       }
       ExprNode::Param(slot) => {
         let value = self.param_value(slot)?;

@@ -12,6 +12,7 @@ use anydb_admin_core::{
 };
 use anydb_base::{EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_org::{DEFAULT_ORG, seed_org_id};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -107,10 +108,10 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
       &pg_cfg,
     )?);
     // Independent TiKvAdminPlane representing another engine (e.g., Valkey) sharing `<prefix>_sys`.
-    let external_plane = TiKvAdminPlane::new(sys_client.clone());
+    let external_plane = TiKvAdminPlane::new(sys_client.clone(), seed_org_id(DEFAULT_ORG), DEFAULT_ORG);
 
     let (plat_org, plat_db, plat_root) = engine
-      .seed("platform_sys", "sys_db", "plat_root", TimeoutCeiling::default())
+      .seed(DEFAULT_ORG, "sys_db", "plat_root", TimeoutCeiling::default())
       .await?;
 
     let mut plat_sess = EmbedSqlSession::new(
@@ -510,6 +511,8 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
       .storage
       .record_gap(owner, 0, StorageGapKind::Rejected)?;
     try_set_wall_clock_us(HOUR_MS * 1000)?;
+    // The simulator TSO physical clock is independent of the wall clock.
+    sys_client.cluster().set_physical_ms(HOUR_MS);
     collector.finish_input(|_| {});
     collector
       .flush_metered(&usage_store, TimeoutBudget::empty(), &token, |_| {})

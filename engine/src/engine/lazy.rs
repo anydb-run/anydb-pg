@@ -218,7 +218,7 @@ impl<B: KvClient> EngineCtx<B> {
     if self.inval.inv_overflow.replace(false)
       && tx
         .try_send(CatalogInvalidation::All {
-          new_epoch: self.applied_schema_epoch(),
+          new_epoch: self.applied_control_ts(),
         })
         .is_err()
     {

@@ -7,7 +7,7 @@
 
 use std::{error, rc::Rc};
 
-use anydb_autoid::{AutoIdKey, AutoIdKind};
+use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, TiKvAutoIdStore};
 use anydb_base::{
   ColId, DatabaseId, EngineKind, Error, OrgId, RoleId, RoleScope, SchemaId, SqlType, TableId,
   TierPolicy, TimeoutBudget, TimeoutCeiling, Tso, now_ms,
@@ -1318,6 +1318,73 @@ fn disabled_user_rejects_queries_after_org_invalidation_only() -> TestResult {
       "1",
       "an unrelated user on the peer must remain usable"
     );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn dual_keyspace_sys_autoid_change_invalidates_peer_cache() -> TestResult {
+  rt()?.block_on(async {
+    let cluster = MockCluster::new();
+    cluster.add_keyspace("pg");
+    let sys = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
+    let pg = MockTiKvClient::new(cluster.clone(), cluster.codec("pg")?);
+    let cfg = AnyDbConfig::default();
+    let engine = support::MockEngine::from_backends(pg, sys, &cfg)?;
+    let cluster_b = cluster.clone();
+    let mut instance: support::MockInstance = AnyDbBuilder::new(cfg.clone())
+      .build_with_engine(engine, Tso::ZERO, Rc::new(cluster))
+      .await?;
+    let budget = TimeoutBudget::empty();
+    let _ = drain_after_commit(&mut instance).await?;
+    let sys_b = MockTiKvClient::new(cluster_b.clone(), cluster_b.codec("anydb")?);
+    let pg_b = MockTiKvClient::new(cluster_b.clone(), cluster_b.codec("pg")?);
+    let node_b = Rc::new(support::MockEngine::from_backends(pg_b, sys_b.clone(), &cfg)?);
+    let key = AutoIdKey::column(1, 2, 3, 4);
+    let store = TiKvAutoIdStore::new(sys_b);
+    store.rebase(key, 1000, i64::MAX, budget).await?;
+    let _ = drain_after_commit(&mut instance).await?;
+    let first = node_b
+      .probe()
+      .auto_id
+      .0
+      .alloc_one_budget(key, AutoIdKind::Int8, now_ms(), budget)
+      .await
+      .map_err(|err| err.to_string())?;
+    assert_eq!(first, 1001);
+    assert!(node_b.probe().auto_id.0.slot_of(key).is_some());
+
+    // Node A resets the durable watermark downward on the control-plane
+    // keyspace; node B must observe the `_sys` change through CatalogFeed.
+    store.reset(key, 500, i64::MAX, budget).await?;
+    let event_li = drain_after_commit(&mut instance).await?;
+    let mut seen = false;
+    for (_, event) in event_li {
+      if matches!(
+        event.invalidation(),
+        Some(InvalidationKey::AutoId {
+          watermark: Some(500),
+          ..
+        })
+      ) {
+        seen = true;
+      }
+      node_b.apply_invalidation(event);
+    }
+    assert!(seen, "SYS_AUTOID change on _sys must reach CatalogFeed");
+    assert!(
+      node_b.probe().auto_id.0.slot_of(key).is_none(),
+      "the peer auto-id window must be invalidated"
+    );
+    let next = node_b
+      .probe()
+      .auto_id
+      .0
+      .alloc_one_budget(key, AutoIdKind::Int8, now_ms(), budget)
+      .await
+      .map_err(|err| err.to_string())?;
+    assert!(next > 500, "next allocation {next} must exceed the new watermark");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

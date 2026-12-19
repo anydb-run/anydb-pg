@@ -278,27 +278,23 @@ async fn load_frozen_rows<B: KvClient + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> PgResult<Vec<DataRow>> {
   let mut out = Vec::new();
-  let mut after: Option<String> = None;
+  let mut after: Option<Vec<u8>> = None;
   loop {
     let page = plane
       .list_frozen_page(identity, after.as_deref(), ADMIN_SCAN_PAGE_LIMIT, budget)
       .await
       .map_err(admin_err_diag)?;
-    let more = page.next.is_some();
-    let last_login = page.item_li.last().map(|item| item.login.clone());
+    let next = page.next;
     for item in page.item_li {
       out.push(vec![
         OwnedDatum::Text(item.login.into()),
         OwnedDatum::Bool(true),
       ]);
     }
-    if !more {
+    let Some(next) = next else {
       break;
-    }
-    after = last_login;
-    if after.is_none() {
-      break;
-    }
+    };
+    after = Some(next);
   }
   Ok(out)
 }

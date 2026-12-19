@@ -9,7 +9,7 @@ use core::result::Result as CoreResult;
 use std::rc::Rc;
 
 use anydb_base::{KeyspaceSlot, Tso};
-use anydb_catalog::{CatalogInvalidation, table_boundary};
+use anydb_catalog::{CatalogInvalidation, SYS_AUTOID, table_boundary};
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, DEFAULT_PENDING_CAP, InvalidationKey, PipelineCfg, WatchRouter,
 };
@@ -111,7 +111,11 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
       None
     } else {
       let mut cfg = PipelineCfg::for_slot(KeyspaceSlot::Sys, sys_ts)
-        .with_key_range(table_boundary(SYS_ORG), table_boundary(ORG_TABLE_END));
+        .with_key_range(table_boundary(SYS_ORG), table_boundary(ORG_TABLE_END))
+        .with_key_range(
+          table_boundary(SYS_AUTOID),
+          table_boundary(SYS_AUTOID.saturating_add(1)),
+        );
       cfg.filter_loop = false;
       cfg.old_value = false;
       Some(S::open_with_wake(

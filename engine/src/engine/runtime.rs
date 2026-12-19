@@ -231,16 +231,12 @@ impl<B: KvClient> EngineCtx<B> {
       .ok_or_else(|| Error::Config(Box::new(String::from("node id must be non-zero"))))?;
     let keyspace = backend.keyspace().clone();
     let sys_backend = sys.unwrap_or_else(|| backend.clone());
-    // The online DDL executor writes catalog descriptors and user index rows
-    // through one backend, so the catalog stays on the data plane until that
-    // split exists; the org plane and every allocator already use `_sys`.
+    // The user auto-increment cache and the identifier allocators all share the
+    // control-plane keyspace, matching the online DDL executor's allocator.
     let catalog = Rc::new(Catalog::new(backend.clone())?);
     let auto_id = Rc::new(AutoIdCache::new(bounded_auto_id(sys_backend.clone(), cfg)?));
-    // The online DDL executor owns a second `SysIdAllocator` on the data plane
-    // for physical table and scope identifiers, so the engine allocator must
-    // read the same watermark keyspace until that executor accepts two clients.
     let sys_id = Rc::new(
-      SysIdAllocator::new(TiKvAutoIdStore::new(backend.clone()), cfg.autoid)
+      SysIdAllocator::new(TiKvAutoIdStore::new(sys_backend.clone()), cfg.autoid)
         .map_err(Error::from)?,
     );
     let real_transport = real.as_ref().map(|(transport, _)| transport.clone());
@@ -317,6 +313,7 @@ impl<B: KvClient> EngineCtx<B> {
     };
     let lease = LeasePlane {
       schema_validator,
+      applied_control_ts: Cell::new(0),
       last_node_lease_ms: Cell::new(0),
       last_node_lease_ver: Cell::new(0),
       last_node_lease_oldest: Cell::new(0),

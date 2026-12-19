@@ -204,7 +204,7 @@ fn r8k7_cluster_refresh_pages_and_swaps_only_a_complete_view() -> TestResult {
         node_id: NodeId::new(1).ok_or("node id")?,
         owner_id: LeaseOwnerId::new([1; 16]),
         expire_ts_ms: u64::MAX,
-        applied_schema_ver: 1,
+        applied_control_ts: 1,
         oldest_active_start_ts: 0,
       };
       let mut pair_li = vec![(node_lease_key(1), lease.encode().to_vec())];

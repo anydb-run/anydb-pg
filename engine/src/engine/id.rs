@@ -16,19 +16,12 @@ use super::*;
 use crate::sql::exec_bridge::EngineHooks;
 
 impl<B: KvClient> EngineCtx<B> {
-  /// Highest schema epoch applied by this core.
+  /// Control-plane CDC watermark applied by this core.
   ///
-  /// The catalog uses one global sequence, so the maximum of the resident
-  /// per-database epochs is the node watermark reported in `SYS_NODE_LEASE`.
-  pub(crate) fn applied_schema_epoch(&self) -> u64 {
-    self
-      .inval
-      .db_state
-      .borrow()
-      .values()
-      .map(|state| state.epoch)
-      .max()
-      .unwrap_or(0)
+  /// This is the highest consumed CDC commit TSO, comparable across databases
+  /// and reported in `SYS_NODE_LEASE.applied_control_ts`.
+  pub(crate) fn applied_control_ts(&self) -> u64 {
+    self.lease.applied_control_ts.get()
   }
 
   /// Shared online DDL executor of this core, created on first use.
@@ -47,8 +40,9 @@ impl<B: KvClient> EngineCtx<B> {
     let executor = Rc::new(DdlExecutor::new(
       self.backend.clone(),
       DEFAULT_DDL_SHARD_CNT,
-      self.applied_schema_epoch(),
-    )?);
+      self.applied_control_ts(),
+    )?
+    .with_sys_backend(self.store.sys_backend.clone())?);
     *self.catalog.ddl_exec.borrow_mut() = Some(Rc::clone(&executor));
     Ok(executor)
   }

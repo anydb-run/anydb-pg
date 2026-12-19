@@ -103,7 +103,7 @@ pub(super) fn index_row_from_val_li(val_li: &[(ColId, OwnedDatum)]) -> IndexRow 
 /// still carrying SQL text are rejected instead of silently skipping the
 /// storage-layer maintenance path.
 pub(crate) fn compile_index_spec(meta: &TableMeta, index: &IndexMeta) -> PgResult<IndexSpec> {
-  let slot_col_li: Vec<ColId> = meta
+  let live_col_id_li: Vec<ColId> = meta
     .column_li
     .iter()
     .filter(|col| !col.dropped)
@@ -112,7 +112,7 @@ pub(crate) fn compile_index_spec(meta: &TableMeta, index: &IndexMeta) -> PgResul
   let pred = match index.pred_raw.as_deref() {
     None => None,
     Some(raw) if is_binary_expr(raw) => Some(
-      compile_expr(raw, slot_col_li.clone())
+      compile_expr(raw, live_col_id_li.clone())
         .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?,
     ),
     Some(_) => {
@@ -125,7 +125,7 @@ pub(crate) fn compile_index_spec(meta: &TableMeta, index: &IndexMeta) -> PgResul
   let expr = match index.expr_raw.as_deref() {
     None => None,
     Some(raw) if is_binary_expr(raw) => Some(
-      compile_expr(raw, slot_col_li)
+      compile_expr(raw, live_col_id_li)
         .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?,
     ),
     Some(_) => {

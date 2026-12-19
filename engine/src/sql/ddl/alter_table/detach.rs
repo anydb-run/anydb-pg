@@ -59,15 +59,9 @@ pub(super) async fn detach_partition<B: KvClient>(
     auth.db_id.get(),
     embed.meta.table_id.get(),
   );
-  // The fence is compared against `SYS_NODE_LEASE.applied_schema_ver`, so
-  // it must be the published `SYS_SCHEMA_VER`, not the local cache epoch.
-  let fence_ts = engine
-    .catalog
-    .kv
-    .get_schema_ver(auth.org_id, auth.db_id, budget)
-    .await
-    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?
-    .map_or(0, |ver| ver.version);
+  // The convergence barrier fences on the pending-detach commit TSO, which the
+  // partition host records when it commits the transition.
+  let fence_ts = 0;
   let mut fsm = begin_detach(&mut host, &mut part_dir, &path, fence_ts, budget)
     .await
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;

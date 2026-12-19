@@ -101,7 +101,7 @@ fn node_lease_reports_global_schema_epoch_across_databases() -> TestResult {
       .get_node_lease(engine.node_id.get(), TimeoutBudget::empty())
       .await?
       .ok_or("node lease is missing")?
-      .applied_schema_ver;
+      .applied_control_ts;
     assert!(first > 0, "a DDL must publish a nonzero applied epoch");
 
     // A second database on the same node must not lower the reported applied
@@ -128,7 +128,7 @@ fn node_lease_reports_global_schema_epoch_across_databases() -> TestResult {
       .get_node_lease(engine.node_id.get(), TimeoutBudget::empty())
       .await?
       .ok_or("node lease is missing")?
-      .applied_schema_ver;
+      .applied_control_ts;
     assert!(
       second >= first,
       "the applied watermark must not regress across databases, got {second} after {first}"

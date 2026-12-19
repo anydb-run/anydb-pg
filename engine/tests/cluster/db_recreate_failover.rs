@@ -674,7 +674,7 @@ fn uncommitted_node_lease_does_not_fake_liveness() -> TestResult {
       node_id: NodeId::new(node_id).ok_or("zero node id")?,
       owner_id: LeaseOwnerId::new([0x5A; 16]),
       expire_ts_ms: tso_physical_ms(ts).saturating_add(60_000),
-      applied_schema_ver: 0,
+      applied_control_ts: 0,
       oldest_active_start_ts: 0,
     };
     engine
