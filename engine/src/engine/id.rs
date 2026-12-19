@@ -138,7 +138,8 @@ impl<B: KvClient> EngineCtx<B> {
         self.applied_control_ts(),
       )?
       .with_sys_backend(self.store.sys_backend.clone())?
-      .with_commit_hook(move |ts| advance_registered_core(node_id, core_id, ts)),
+      .with_commit_hook(move |ts| advance_registered_core(node_id, core_id, ts))
+      .with_local_watermark(node_id, move || registered_node_min(node_id)),
     );
     *self.catalog.ddl_exec.borrow_mut() = Some(Rc::clone(&executor));
     Ok(executor)

@@ -114,7 +114,8 @@ pub struct TopologyRuntime<'a, Boot> {
 use crate::{
   auth::{PgOrgAuth, auth_diag, session_identity},
   engine::{
-    EngineCtx, RuntimeInvalidation, StorageTransitionBatch, StorageTransitionRx, drain_storage_rx,
+    EngineCtx, NodeCoreSlot, RuntimeInvalidation, StorageTransitionBatch, StorageTransitionRx,
+    drain_storage_rx,
   },
   sql::{pinned, util::unix_now_ms},
 };
@@ -191,6 +192,8 @@ pub struct AnyDbInstance<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: 
   cfg: AnyDbConfig,
   core_li: Vec<CoreSpec>,
   engine: Rc<EngineCtx<B>>,
+  /// Registration guard of this core in the node watermark registry.
+  _node_core_slot: NodeCoreSlot,
   auth: PgOrgAuth<B>,
   default_auth: SessionIdentity,
   default_bypass_rls: bool,
@@ -290,6 +293,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     let guard = SingletonGuard::acquire()?;
     let core_li = select_core_li(&cfg)?;
     engine.apply_plugin_set(plugin_set)?;
+    let node_core_slot = engine.register_applied_control_watermark();
     let engine = Rc::new(engine);
     let (org, database, role) = pinned(|| {
       engine.seed(
@@ -359,6 +363,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       cfg: cfg.into_inner(),
       core_li,
       engine,
+      _node_core_slot: node_core_slot,
       auth,
       default_auth,
       default_bypass_rls,

@@ -31,6 +31,7 @@ use std::{
 };
 
 pub(crate) use acl::PgAclState;
+pub(crate) use id::NodeCoreSlot;
 pub(crate) use acl_types::{
   DefaultAclKey, DefaultAclPayload, LoadedAclState, ObjAclKind, ObjAclPayload, ObjAclTarget,
   ObjOwnerPayload, PRIV_ALL_TABLE, PRIV_DB_ALL, PRIV_DB_CONNECT, PRIV_DB_CREATE, PRIV_DB_TEMP,
