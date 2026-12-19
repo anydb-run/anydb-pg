@@ -59,6 +59,23 @@ async fn load_sync_state(
     .transpose()
 }
 
+fn copy_cursor_key(sync_key: &[u8], schema: &str, table: &str) -> Vec<u8> {
+  let mut key = Vec::new();
+  key.extend_from_slice(sync_key);
+  key.extend_from_slice(b"copy");
+  key.extend_from_slice(&(schema.len() as u32).to_be_bytes());
+  key.extend_from_slice(schema.as_bytes());
+  key.extend_from_slice(&(table.len() as u32).to_be_bytes());
+  key.extend_from_slice(table.as_bytes());
+  key
+}
+
+fn pending_commit_key(sync_key: &[u8]) -> Vec<u8> {
+  let mut key = sync_key.to_vec();
+  key.extend_from_slice(b"pend");
+  key
+}
+
 fn new_sink(
   engine: &EngineCtx<MockTiKvClient>,
   org_id: OrgId,
@@ -216,6 +233,67 @@ fn r11p12_undetermined_commit_stops_replay_across_restart() -> TestResult {
     );
     assert_eq!(restarted.refresh_subscription_sync().await?, None);
     assert!(restarted.begin(1).await.is_err());
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r11p12_undetermined_copy_batch_confirms_from_durable_cursor() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, mut session, org_id, db_id, cluster) = setup().await?;
+    cluster.set_one_pc(false);
+    let key = b"r11p12_copy_pending_sync".to_vec();
+    let rel = sub_relation();
+    let mut sink = new_sink(
+      &engine,
+      org_id,
+      db_id,
+      key.clone(),
+      SubscriptionSyncState::default(),
+    );
+    sink.relation(&rel).await?;
+    sink.begin_table_copy("public", "r11p12_tbl");
+    sink.begin(1).await?;
+    sink.insert(&rel, &sub_row(1, 10)).await?;
+    sink.commit(0).await?;
+
+    sink.begin(1).await?;
+    sink.insert(&rel, &sub_row(2, 20)).await?;
+    cluster.inject_prewrite_error(KvError::Undetermined);
+    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
+    assert!(sink.commit(0).await.is_err());
+    sink.abort().await?;
+    assert_eq!(sink.refresh_subscription_sync().await?, None);
+
+    let loaded = load_sync_state(&engine, &key)
+      .await?
+      .ok_or("sync row missing after first copy batch")?;
+    drop(sink);
+    let mut restarted = new_sink(&engine, org_id, db_id, key.clone(), loaded);
+    assert_eq!(restarted.refresh_subscription_sync().await?, None);
+
+    let cursor_key = copy_cursor_key(&key, "public", "r11p12_tbl");
+    engine
+      .probe()
+      .kv
+      .put_raw(&cursor_key, &2_u64.to_be_bytes(), TimeoutBudget::empty())
+      .await?;
+    assert_eq!(restarted.refresh_subscription_sync().await?, Some(0));
+    let pending_key = pending_commit_key(&key);
+    assert!(
+      engine
+        .probe()
+        .kv
+        .get_raw(&pending_key, TimeoutBudget::empty())
+        .await?
+        .is_none()
+    );
+    restarted.begin(1).await?;
+    restarted.abort().await?;
+    let rows = run_sql(&mut session, "SELECT count(*) FROM r11p12_tbl").await?;
+    assert_eq!(cell_txt(&rows[0], 0), "1");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

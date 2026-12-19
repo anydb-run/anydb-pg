@@ -1,6 +1,7 @@
 //! Inbound apply sink backed by one core TiKV client.
 
 use anydb_autoid::{SysIdAllocator, TiKvAutoIdStore};
+use core::{result::Result as StdResult, str::from_utf8};
 use anydb_base::{TableId, TimeoutBudget, UserId, now_ms};
 use anydb_kv::{GetReq, KvClient, KvError, ReadMode};
 use anydb_store::Error as StoreError;
@@ -61,7 +62,7 @@ struct PendingCommit {
 
 impl PendingCommit {
   /// Whether the durable sync row proves that the transaction committed.
-  fn sync_confirmed(&self, raw: Option<&[u8]>) -> core::result::Result<bool, &'static str> {
+  fn sync_confirmed(&self, raw: Option<&[u8]>) -> StdResult<bool, &'static str> {
     let changed = raw != self.before_raw.as_deref();
     if raw == Some(self.expected_raw.as_slice()) && changed {
       return Ok(true);
@@ -107,7 +108,7 @@ impl PendingCommit {
   }
 
   /// Decodes a pending commit record, rejecting truncated or trailing bytes.
-  fn decode(raw: &[u8]) -> core::result::Result<Self, &'static str> {
+  fn decode(raw: &[u8]) -> StdResult<Self, &'static str> {
     let mut pos = 0_usize;
     if next_pending_u8(raw, &mut pos)? != PENDING_COMMIT_WIRE_VER {
       return Err("unsupported pending commit version");
@@ -124,10 +125,10 @@ impl PendingCommit {
     let copy = match next_pending_u8(raw, &mut pos)? {
       0 => None,
       1 => {
-        let schema = core::str::from_utf8(next_pending_bytes(raw, &mut pos)?)
+        let schema = from_utf8(next_pending_bytes(raw, &mut pos)?)
           .map_err(|_| "pending commit schema is not UTF-8")?
           .to_owned();
-        let table = core::str::from_utf8(next_pending_bytes(raw, &mut pos)?)
+        let table = from_utf8(next_pending_bytes(raw, &mut pos)?)
           .map_err(|_| "pending commit table is not UTF-8")?
           .to_owned();
         let next = next_pending_u64(raw, &mut pos)?;
@@ -154,7 +155,7 @@ impl PendingCommit {
   }
 }
 
-fn next_pending_u8(raw: &[u8], pos: &mut usize) -> core::result::Result<u8, &'static str> {
+fn next_pending_u8(raw: &[u8], pos: &mut usize) -> StdResult<u8, &'static str> {
   let byte = raw
     .get(*pos)
     .copied()
@@ -163,7 +164,7 @@ fn next_pending_u8(raw: &[u8], pos: &mut usize) -> core::result::Result<u8, &'st
   Ok(byte)
 }
 
-fn next_pending_u32(raw: &[u8], pos: &mut usize) -> core::result::Result<u32, &'static str> {
+fn next_pending_u32(raw: &[u8], pos: &mut usize) -> StdResult<u32, &'static str> {
   let end = pos.checked_add(4).ok_or("pending commit length overflow")?;
   let bytes = raw
     .get(*pos..end)
@@ -174,7 +175,7 @@ fn next_pending_u32(raw: &[u8], pos: &mut usize) -> core::result::Result<u32, &'
   ]))
 }
 
-fn next_pending_u64(raw: &[u8], pos: &mut usize) -> core::result::Result<u64, &'static str> {
+fn next_pending_u64(raw: &[u8], pos: &mut usize) -> StdResult<u64, &'static str> {
   let end = pos.checked_add(8).ok_or("pending commit length overflow")?;
   let bytes = raw
     .get(*pos..end)
@@ -188,7 +189,7 @@ fn next_pending_u64(raw: &[u8], pos: &mut usize) -> core::result::Result<u64, &'
 fn next_pending_bytes<'a>(
   raw: &'a [u8],
   pos: &mut usize,
-) -> core::result::Result<&'a [u8], &'static str> {
+) -> StdResult<&'a [u8], &'static str> {
   let len = next_pending_u32(raw, pos)? as usize;
   let end = pos.checked_add(len).ok_or("pending commit length overflow")?;
   let bytes = raw
@@ -237,7 +238,7 @@ fn pending_commit_key(sync_key: &[u8]) -> Vec<u8> {
 }
 
 /// Decodes one persisted initial-copy row cursor.
-fn decode_copy_cursor(raw: &[u8]) -> core::result::Result<u64, &'static str> {
+fn decode_copy_cursor(raw: &[u8]) -> StdResult<u64, &'static str> {
   let bytes: [u8; 8] = raw
     .try_into()
     .map_err(|_| "corrupt initial-copy cursor: invalid payload length")?;
@@ -624,11 +625,14 @@ impl<B: KvClient> EmbedInboundSink<B> {
     let Some(sync_key) = self.sync_key() else {
       return Ok(true);
     };
-    let mut confirmed = pending
+    let sync_confirmed = pending
       .sync_confirmed(sync_raw)
       .map_err(|msg| ReplError::Hook(msg.to_owned()))?;
     let mut copy_cursor = None;
-    if confirmed && let Some(copy) = &pending.copy {
+    // A copy cursor reaching `next` proves the transaction committed: the
+    // cursor advances atomically with the rows, while later copy batches
+    // leave the sync row bytes unchanged because `commit(0)` keeps the LSN.
+    let confirmed = if let Some(copy) = &pending.copy {
       let cursor_key = copy_cursor_key(&sync_key, &copy.schema, &copy.table);
       let raw = self
         .leader_get_li(&[cursor_key])
@@ -644,10 +648,13 @@ impl<B: KvClient> EmbedInboundSink<B> {
       };
       if cursor >= copy.next {
         copy_cursor = Some(cursor);
+        true
       } else {
-        confirmed = false;
+        false
       }
-    }
+    } else {
+      sync_confirmed
+    };
     if !confirmed {
       return Ok(false);
     }
