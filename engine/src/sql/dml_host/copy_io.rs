@@ -518,10 +518,6 @@ impl<B: KvClient> GinStore for CopyGinStore<'_, B> {
   ) -> FtsResult<Vec<KvPair>> {
     self.inner.scan(begin, end, limit, budget).await
   }
-
-  fn scan_supported(&self) -> bool {
-    false
-  }
 }
 
 fn check_side_effect_limit<B: KvClient>(bridge: &BridgeCtx<'_, B>) -> PgResult<()> {
