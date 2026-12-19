@@ -78,7 +78,7 @@ pub(super) fn resolve_create_schema<B: KvClient>(
 
 /// Resolves an existing object through `search_path`.
 #[inline(never)]
-pub(super) fn resolve_object_schema<B: KvClient, F>(
+pub(crate) fn resolve_object_schema<B: KvClient, F>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   parts: &[String],

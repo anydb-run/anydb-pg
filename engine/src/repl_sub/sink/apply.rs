@@ -6,6 +6,7 @@ use super::{
   row::{apply_image_to_pairs, changed_col_li, image_of_pairs},
   *,
 };
+use crate::sql::dml_host::scan::TablePageCursor;
 
 impl<B: KvClient> EmbedInboundSink<B> {
   async fn delete_from_leaf_li(
@@ -369,43 +370,47 @@ impl<B: KvClient> EmbedInboundSink<B> {
         } else {
           vec![(meta.clone(), store)]
         };
-        let mut deleted_handle_li = Vec::new();
-        {
-          let txn_rc = self.ensure_txn_rc().await?;
-          let mut txn = txn_rc.lock().await;
-          for (_, tstore) in target_li {
-            let proj = tstore.full_projection();
-            let pair_li = tstore
-              .scan(&mut *txn, None, None, u32::MAX, &proj)
-              .await
-              .map_err(|err| ReplError::Hook(err.to_string()))?;
-            for (raw_key, _) in pair_li {
-              let handle = tstore
-                .decode_row_handle(&raw_key)
-                .map_err(|err| ReplError::Hook(err.to_string()))?;
-              let _ = tstore
-                .delete(&mut *txn, &handle)
-                .await
-                .map_err(|err| ReplError::Hook(err.to_string()))?;
-              deleted_handle_li.push(handle);
-            }
-          }
-        }
+        let txn_rc = self.ensure_txn_rc().await?;
         let empty = RowImage::new(Vec::new());
-        for handle in &deleted_handle_li {
-          self.stage_hnsw(HnswRowStage {
-            table_id: parent_table_id,
-            event: DmlEvent::Delete,
-            handle,
-            old_handle: None,
-            img: &empty,
-            col_pos_li: &[],
-            owner: self.hnsw_owner(),
-          });
-        }
-        for handle in deleted_handle_li {
-          let op = self.tier2.gin_op_delete(parent_table_id, &handle);
-          self.apply_gin_op(op).await?;
+        for (_, tstore) in target_li {
+          let mut cursor = TablePageCursor::new();
+          loop {
+            let handle_li = {
+              let mut txn = txn_rc.lock().await;
+              let Some(page) = cursor
+                .next_page(&mut *txn, &tstore, &[])
+                .await
+                .map_err(|err| ReplError::Hook(err.message.to_string()))?
+              else {
+                break;
+              };
+              let mut handle_li = Vec::with_capacity(page.len());
+              for (handle, _) in page {
+                let _ = tstore
+                  .delete(&mut *txn, &handle)
+                  .await
+                  .map_err(|err| ReplError::Hook(err.to_string()))?;
+                handle_li.push(handle);
+              }
+              handle_li
+            };
+            for handle in &handle_li {
+              self.stage_hnsw(HnswRowStage {
+                table_id: parent_table_id,
+                event: DmlEvent::Delete,
+                handle,
+                old_handle: None,
+                img: &empty,
+                col_pos_li: &[],
+                owner: self.hnsw_owner(),
+              });
+            }
+            let op_li: Vec<GinOp> = handle_li
+              .iter()
+              .filter_map(|handle| self.tier2.gin_op_delete(parent_table_id, handle))
+              .collect();
+            self.apply_gin_op_li(op_li).await?;
+          }
         }
         if let Some(runner) = runner.as_mut() {
           runner

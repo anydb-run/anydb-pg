@@ -104,10 +104,15 @@ impl InboundState {
     tag: u8,
   ) -> Result<()> {
     let txn_source = u64::from(tag);
-    let message = PgOutputMsg::parse_in_stream(self.version, self.active_stream_xid.is_some(), raw)
+    let message = PgOutputMsg::parse_in_stream(self.version, self.in_segment, raw)
       .map_err(|err| Error::Protocol(err.to_string()))?;
     match message {
       PgOutputMsg::Begin { .. } => {
+        if self.active_stream_xid.is_some() {
+          return Err(Error::Protocol(
+            "interleaved transaction started inside an open stream".into(),
+          ));
+        }
         sink.begin(txn_source).await?;
       }
       PgOutputMsg::Commit {
@@ -115,7 +120,7 @@ impl InboundState {
         end_lsn,
         ..
       } => {
-        sink.commit().await?;
+        sink.commit(end_lsn).await?;
         self.applied_lsn = self.applied_lsn.max(end_lsn).max(commit_lsn);
       }
       PgOutputMsg::Origin { origin_lsn, name } => {
@@ -247,7 +252,7 @@ impl InboundState {
       } => {
         self.active_stream_xid = None;
         self.in_segment = false;
-        sink.commit().await?;
+        sink.commit(end_lsn).await?;
         self.applied_lsn = self.applied_lsn.max(end_lsn).max(commit_lsn);
       }
       // `BeginPrepare` opens the prepared transaction; `Prepare` closes it.
@@ -265,7 +270,7 @@ impl InboundState {
       PgOutputMsg::CommitPrepared {
         xid, gid, end_lsn, ..
       } => {
-        sink.commit_prepared(xid, gid).await?;
+        sink.commit_prepared(xid, gid, end_lsn).await?;
         self.applied_lsn = self.applied_lsn.max(end_lsn);
       }
       PgOutputMsg::RollbackPrepared {
@@ -274,7 +279,7 @@ impl InboundState {
         rollback_end_lsn,
         ..
       } => {
-        sink.rollback_prepared(xid, gid).await?;
+        sink.rollback_prepared(xid, gid, rollback_end_lsn).await?;
         self.applied_lsn = self.applied_lsn.max(rollback_end_lsn);
       }
     }

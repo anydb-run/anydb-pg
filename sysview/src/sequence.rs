@@ -307,6 +307,11 @@ impl SequenceState {
     self.value_map.entry(key).or_default().value = value;
   }
 
+  /// Whether this session holds any `nextval`/`setval` counter state.
+  pub fn has_session_value(&self) -> bool {
+    !self.value_map.is_empty()
+  }
+
   /// Returns the last value handed to the caller, if any.
   pub fn last_val(
     &self,

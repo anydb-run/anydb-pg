@@ -125,7 +125,7 @@ fn r9p7_subscription_sync_state_persists_and_skips_ready_copy_after_restart() ->
     sink.begin_table_copy("public", "r9p7_sub_tbl");
     sink.begin(1).await?;
     sink.copy_row(b"1\t10\n2\t20\n").await?;
-    sink.commit().await?;
+    sink.commit(0).await?;
     let in_copy = load_sync_state(&engine, &state_key)
       .await?
       .ok_or("sync state row was not persisted with the copy transaction")?;
@@ -143,10 +143,9 @@ fn r9p7_subscription_sync_state_persists_and_skips_ready_copy_after_restart() ->
     );
 
     // Incremental commit advances the applied LSN in the same transaction.
-    sink.set_applied_lsn(0x21);
     sink.begin(2).await?;
     sink.insert(&rel, &sub_row(3, 30)).await?;
-    sink.commit().await?;
+    sink.commit(0x21).await?;
     let after_inc = load_sync_state(&engine, &state_key)
       .await?
       .ok_or("sync state row missing after incremental commit")?;
@@ -193,10 +192,9 @@ fn r9p7_subscription_sync_state_persists_and_skips_ready_copy_after_restart() ->
       Some(0x21)
     );
     resumed.relation(&rel).await?;
-    resumed.set_applied_lsn(0x22);
     resumed.begin(4).await?;
     resumed.insert(&rel, &sub_row(4, 40)).await?;
-    resumed.commit().await?;
+    resumed.commit(0x22).await?;
 
     let rows = run_sql(
       &mut session,
@@ -221,6 +219,226 @@ fn r9p7_subscription_sync_state_persists_and_skips_ready_copy_after_restart() ->
     assert_eq!(SubscriptionSyncState::decode(&raw)?, state);
     raw.push(0);
     assert!(SubscriptionSyncState::decode(&raw).is_err());
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r10p16_incremental_commit_persists_applied_lsn_without_manual_set() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (org, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(org.clone(), database.clone(), role)
+      .identity
+      .clone();
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+    run_sql(
+      &mut session,
+      "CREATE TABLE r10p16_sub_tbl (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
+
+    let key = b"r10p16_sub_sync".to_vec();
+    let mut sink = new_sink(
+      &engine,
+      org.org_id,
+      database.db_id,
+      key.clone(),
+      SubscriptionSyncState::default(),
+    );
+    let mut state = InboundState::new(PgOutputVersion::V4);
+    state
+      .apply(
+        &push_pgoutput_frame(&PgOutputMsg::Relation {
+          stream_xid: None,
+          rel_id: 801,
+          nspname: "public",
+          relname: "r10p16_sub_tbl",
+          replica_identity: b'd',
+          col_li: vec![
+            PgOutputColumn {
+              flag: COLUMN_FLAG_PART_OF_KEY,
+              name: "id",
+              data_type: 20,
+              type_modifier: -1,
+            },
+            PgOutputColumn {
+              flag: 0,
+              name: "v",
+              data_type: 20,
+              type_modifier: -1,
+            },
+          ],
+        }),
+        &mut sink,
+      )
+      .await?;
+
+    for (xid, id, commit_lsn, end_lsn) in [(10_u32, 1_i64, 100_u64, 110_u64), (11, 2, 200, 210)] {
+      state
+        .apply(
+          &push_pgoutput_frame(&PgOutputMsg::Begin {
+            final_lsn: commit_lsn,
+            commit_time: 1,
+            xid,
+          }),
+          &mut sink,
+        )
+        .await?;
+      state
+        .apply(
+          &push_pgoutput_frame(&PgOutputMsg::Insert {
+            stream_xid: None,
+            rel_id: 801,
+            tuple: TupleData {
+              col_li: vec![
+                TupleValue::Text(id.to_string().as_bytes()),
+                TupleValue::Text(b"7"),
+              ],
+            },
+          }),
+          &mut sink,
+        )
+        .await?;
+      state
+        .apply(
+          &push_pgoutput_frame(&PgOutputMsg::Commit {
+            flag: 0,
+            commit_lsn,
+            end_lsn,
+            commit_time: 1,
+          }),
+          &mut sink,
+        )
+        .await?;
+    }
+
+    assert_eq!(state.applied_lsn(), 210);
+    let persisted = load_sync_state(&engine, &key)
+      .await?
+      .ok_or("sync state row missing after incremental commits")?;
+    assert_eq!(persisted.applied_lsn, 210);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r10p16_interleaved_begin_inside_open_stream_is_rejected() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (org, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(org.clone(), database.clone(), role)
+      .identity
+      .clone();
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+    run_sql(
+      &mut session,
+      "CREATE TABLE r10p16_stream_tbl (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
+
+    let key = b"r10p16_stream_sync".to_vec();
+    let mut sink = new_sink(
+      &engine,
+      org.org_id,
+      database.db_id,
+      key.clone(),
+      SubscriptionSyncState::default(),
+    );
+    let mut state = InboundState::new(PgOutputVersion::V4);
+    state
+      .apply(
+        &push_pgoutput_frame(&PgOutputMsg::Relation {
+          stream_xid: None,
+          rel_id: 802,
+          nspname: "public",
+          relname: "r10p16_stream_tbl",
+          replica_identity: b'd',
+          col_li: vec![
+            PgOutputColumn {
+              flag: COLUMN_FLAG_PART_OF_KEY,
+              name: "id",
+              data_type: 20,
+              type_modifier: -1,
+            },
+            PgOutputColumn {
+              flag: 0,
+              name: "v",
+              data_type: 20,
+              type_modifier: -1,
+            },
+          ],
+        }),
+        &mut sink,
+      )
+      .await?;
+
+    state
+      .apply(
+        &push_pgoutput_frame(&PgOutputMsg::StreamStart {
+          xid: 10,
+          first_seg: 1,
+        }),
+        &mut sink,
+      )
+      .await?;
+    state
+      .apply(
+        &push_pgoutput_frame(&PgOutputMsg::Insert {
+          stream_xid: Some(10),
+          rel_id: 802,
+          tuple: TupleData {
+            col_li: vec![TupleValue::Text(b"1"), TupleValue::Text(b"1")],
+          },
+        }),
+        &mut sink,
+      )
+      .await?;
+    state
+      .apply(&push_pgoutput_frame(&PgOutputMsg::StreamStop), &mut sink)
+      .await?;
+
+    let err = state
+      .apply(
+        &push_pgoutput_frame(&PgOutputMsg::Begin {
+          final_lsn: 100,
+          commit_time: 1,
+          xid: 11,
+        }),
+        &mut sink,
+      )
+      .await
+      .expect_err("interleaved Begin inside an open stream must fail");
+    assert!(
+      err.to_string().contains("stream"),
+      "unexpected error: {err}"
+    );
+    assert_eq!(state.applied_lsn(), 0);
+
+    // The open stream transaction survived the reject and still commits.
+    state
+      .apply(
+        &push_pgoutput_frame(&PgOutputMsg::StreamCommit {
+          xid: 10,
+          flag: 0,
+          commit_lsn: 100,
+          end_lsn: 110,
+          commit_time: 1,
+        }),
+        &mut sink,
+      )
+      .await?;
+    assert_eq!(state.applied_lsn(), 110);
+    let rows = run_sql(&mut session, "SELECT id FROM r10p16_stream_tbl").await?;
+    assert_eq!(rows.len(), 1);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

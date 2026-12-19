@@ -241,6 +241,25 @@ impl<B: KvClient> EmbedInboundSink<B> {
     }
   }
 
+  /// Advances the persisted subscription cursor without an open transaction.
+  async fn persist_applied_lsn(&mut self, lsn: u64) -> ReplResult<()> {
+    let changed = if let Some(ctx) = self.sub_sync.as_mut() {
+      let next = ctx.state.applied_lsn.max(lsn);
+      if next == ctx.state.applied_lsn {
+        false
+      } else {
+        ctx.state.applied_lsn = next;
+        true
+      }
+    } else {
+      false
+    };
+    if changed {
+      self.persist_subscription_sync().await?;
+    }
+    Ok(())
+  }
+
   pub(crate) fn has_local_table(&self, name: &str) -> bool {
     self
       .dir
@@ -442,13 +461,14 @@ impl<B: KvClient> EmbedInboundSink<B> {
 
 impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
   async fn begin(&mut self, txn_source: u64) -> ReplResult<()> {
+    if self.active_txn.is_some() {
+      return Err(ReplError::Protocol(
+        "inbound transaction started before the previous one committed".into(),
+      ));
+    }
     self.txn_source = txn_source;
     self.trigger = None;
     self.hnsw_pending.borrow_mut().clear();
-    if let Some(prev) = self.active_txn.take() {
-      let _ = prev.lock().await.rollback().await;
-      self.restore_sync_state();
-    }
     let txn = Rc::new(Mutex::new(self.begin_txn(txn_source).await?));
     self.active_txn = Some(Rc::clone(&txn));
     if let Err(err) = self.start_trigger_runner(Rc::clone(&txn)).await {
@@ -460,7 +480,7 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
     Ok(())
   }
 
-  async fn commit(&mut self) -> ReplResult<()> {
+  async fn commit(&mut self, end_lsn: u64) -> ReplResult<()> {
     if let Some(mut runner) = self.trigger.take() {
       runner.fire_deferred().await.map_err(ReplError::Hook)?;
       let gin_li = runner.take_gin_pending();
@@ -468,19 +488,32 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
         self.apply_gin_op_li(gin_li).await?;
       }
     }
-    if let Some(txn_rc) = self.active_txn.take() {
+    let txn_rc = match self.active_txn.take() {
+      Some(txn_rc) => txn_rc,
+      None => {
+        self.hnsw_pending.borrow_mut().clear();
+        return Err(ReplError::Protocol(
+          "commit without an open inbound transaction".into(),
+        ));
+      }
+    };
+    {
       let mut txn = txn_rc.lock().await;
       let start_ts = txn.start_ts();
-      if let Some(ctx) = self.sub_sync.as_ref() {
+      let put_res = if let Some(ctx) = self.sub_sync.as_mut() {
+        ctx.state.applied_lsn = ctx.state.applied_lsn.max(end_lsn);
         let key = ctx.key.clone();
         let encoded = ctx.state.encode();
-        if let Err(err) = txn.put(&key, &encoded) {
-          let _ = txn.rollback().await;
-          drop(txn);
-          self.hnsw_pending.borrow_mut().clear();
-          self.restore_sync_state();
-          return Err(ReplError::Backend(err.to_string()));
-        }
+        txn.put(&key, &encoded)
+      } else {
+        Ok(())
+      };
+      if let Err(err) = put_res {
+        let _ = txn.rollback().await;
+        drop(txn);
+        self.hnsw_pending.borrow_mut().clear();
+        self.restore_sync_state();
+        return Err(ReplError::Backend(err.to_string()));
       }
       let hnsw_stage = {
         let pending = self.hnsw_pending.borrow();
@@ -547,8 +580,6 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
       } else {
         self.hnsw_pending.borrow_mut().clear();
       }
-    } else {
-      self.hnsw_pending.borrow_mut().clear();
     }
     Ok(())
   }
@@ -566,6 +597,19 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
     }
     self.restore_sync_state();
     Ok(())
+  }
+
+  async fn commit_prepared(&mut self, _xid: u32, _gid: &str, end_lsn: u64) -> ReplResult<()> {
+    if self.active_txn.is_some() {
+      self.commit(end_lsn).await
+    } else {
+      self.persist_applied_lsn(end_lsn).await
+    }
+  }
+
+  async fn rollback_prepared(&mut self, _xid: u32, _gid: &str, end_lsn: u64) -> ReplResult<()> {
+    self.abort().await?;
+    self.persist_applied_lsn(end_lsn).await
   }
 
   async fn relation(&mut self, relation: &InboundRelation) -> ReplResult<()> {

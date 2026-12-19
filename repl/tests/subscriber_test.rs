@@ -3,7 +3,7 @@
 use core::str::FromStr;
 
 use anydb_pg_net::Error as NetError;
-use anydb_pg_proto::{PgOutputMsg, PgOutputVersion, ReplMsg};
+use anydb_pg_proto::{PgOutputMsg, PgOutputVersion, ReplMsg, TupleData, TupleValue};
 use anydb_pg_repl::{
   InboundRelation, InboundRow, InboundSink, InboundState, Result, SslMode, SubscriberCfg,
   standby_status,
@@ -55,7 +55,7 @@ impl InboundSink for TwoPhaseSink {
     Ok(())
   }
 
-  async fn commit(&mut self) -> Result<()> {
+  async fn commit(&mut self, _end_lsn: u64) -> Result<()> {
     self.commit_cnt += 1;
     Ok(())
   }
@@ -111,12 +111,12 @@ impl InboundSink for TwoPhaseSink {
     Ok(())
   }
 
-  async fn commit_prepared(&mut self, xid: u32, gid: &str) -> Result<()> {
+  async fn commit_prepared(&mut self, xid: u32, gid: &str, _end_lsn: u64) -> Result<()> {
     self.commit_li.push((xid, gid.to_owned()));
     Ok(())
   }
 
-  async fn rollback_prepared(&mut self, xid: u32, gid: &str) -> Result<()> {
+  async fn rollback_prepared(&mut self, xid: u32, gid: &str, _end_lsn: u64) -> Result<()> {
     self.rollback_li.push((xid, gid.to_owned()));
     Ok(())
   }
@@ -373,4 +373,72 @@ fn inbound_state_can_resume_from_a_persisted_position() {
   assert_eq!(state.applied_lsn(), 41);
   state.set_applied_lsn(42);
   assert_eq!(state.applied_lsn(), 42);
+}
+
+#[test]
+fn interleaved_begin_inside_open_stream_is_rejected() {
+  let runtime = MockRuntime::new().expect("runtime");
+  runtime.block_on(async {
+    let mut state = InboundState::with_applied_lsn(PgOutputVersion::V4, 5);
+    let mut sink = TwoPhaseSink::default();
+    let relation = PgOutputMsg::Relation {
+      stream_xid: None,
+      rel_id: 1,
+      nspname: "public",
+      relname: "t",
+      replica_identity: b'd',
+      col_li: vec![anydb_pg_proto::PgOutputColumn {
+        flag: anydb_pg_proto::COLUMN_FLAG_PART_OF_KEY,
+        name: "id",
+        data_type: 20,
+        type_modifier: -1,
+      }],
+    };
+    state
+      .apply(&encode(&relation), &mut sink)
+      .await
+      .expect("relation");
+    state
+      .apply(
+        &encode(&PgOutputMsg::StreamStart {
+          xid: 10,
+          first_seg: 1,
+        }),
+        &mut sink,
+      )
+      .await
+      .expect("stream start");
+    state
+      .apply(
+        &encode(&PgOutputMsg::Insert {
+          stream_xid: Some(10),
+          rel_id: 1,
+          tuple: TupleData {
+            col_li: vec![TupleValue::Text(b"1")],
+          },
+        }),
+        &mut sink,
+      )
+      .await
+      .expect("insert");
+    state
+      .apply(&encode(&PgOutputMsg::StreamStop), &mut sink)
+      .await
+      .expect("stream stop");
+    let err = state
+      .apply(
+        &encode(&PgOutputMsg::Begin {
+          final_lsn: 100,
+          commit_time: 0,
+          xid: 11,
+        }),
+        &mut sink,
+      )
+      .await
+      .expect_err("interleaved Begin must fail");
+    assert!(err.to_string().contains("stream"));
+    assert_eq!(sink.begin_cnt, 1);
+    assert_eq!(sink.abort_cnt, 0);
+    assert_eq!(state.applied_lsn(), 5);
+  });
 }

@@ -64,42 +64,7 @@ pub(crate) fn table_meta_for<B: KvClient>(
     })
 }
 
-/// Primary key or leading column used as row handle.
-#[inline]
-pub(crate) fn handle_col(meta: &TableMeta) -> ColId {
-  let is_active = |cid: ColId| meta.column(cid).is_some_and(|col| !col.dropped);
-  meta
-    .pk_col_li()
-    .ok()
-    .flatten()
-    .and_then(<[ColId]>::first)
-    .copied()
-    .filter(|cid| is_active(*cid))
-    .or_else(|| {
-      meta
-        .constraint_li
-        .iter()
-        .find(|constraint| constraint.kind == ConstraintKind::Unique)
-        .and_then(|constraint| constraint.col_li.first().copied())
-        .filter(|cid| is_active(*cid))
-    })
-    .or_else(|| {
-      meta
-        .index_li
-        .iter()
-        .find(|index| index.unique)
-        .and_then(|index| index.key_col_li.first().copied())
-        .filter(|cid| is_active(*cid))
-    })
-    .or_else(|| {
-      meta
-        .column_li
-        .iter()
-        .find(|col| !col.dropped)
-        .map(|col| col.col_id)
-    })
-    .unwrap_or_else(|| ColId::new(1))
-}
+pub(crate) use anydb_catalog::handle_col;
 
 /// Active primary-key columns of `meta`, if a primary key is usable.
 pub(crate) use anydb_exec::pk_col_li;

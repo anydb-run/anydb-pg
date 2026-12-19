@@ -64,7 +64,7 @@ impl<B: KvClient> EngineCtx<B> {
       .borrow()
       .slot_li
       .iter()
-      .map(|(org_id, _, slot)| replication_row(*org_id, slot))
+      .map(|(org_id, db_id, slot)| replication_row(*org_id, *db_id, slot))
       .collect()
   }
 
@@ -147,8 +147,8 @@ fn node_activity(lease: &NodeLease, org: OrgId, db: DatabaseId) -> ActivityMeta 
     backend_xmin: None,
     query_id: None,
     query: format!(
-      "applied_schema_ver={} oldest_active_start_ts={}",
-      lease.applied_schema_ver, lease.oldest_active_start_ts
+      "applied_control_ts={} oldest_active_start_ts={}",
+      lease.applied_control_ts, lease.oldest_active_start_ts
     ),
     backend_type: String::from("compute node"),
   }
@@ -219,9 +219,10 @@ fn local_activity(pid: u32, activity: &SessionActivity) -> ActivityMeta {
 }
 
 /// One `pg_stat_replication` row per live slot lease.
-fn replication_row(org_id: u64, slot: &SlotState) -> ReplicationMeta {
+fn replication_row(org_id: u64, db_id: u64, slot: &SlotState) -> ReplicationMeta {
   ReplicationMeta {
     org_id: OrgId::new(org_id),
+    db_id: DatabaseId::new(db_id),
     pid: i32::try_from(slot.slot_id & 0x7fff_ffff)
       .unwrap_or(i32::MAX)
       .max(1),

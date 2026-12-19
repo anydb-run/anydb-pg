@@ -54,6 +54,8 @@ mod pl_sql;
 mod portal;
 #[path = "sql/portal.rs"]
 mod portal_test;
+#[path = "sql/r10k9_index_expr_col_id.rs"]
+mod r10k9_index_expr_col_id;
 #[path = "sql/r1j1_engine_consistency.rs"]
 mod r1j1_engine_consistency;
 #[path = "sql/r1j2_engine_hardening.rs"]

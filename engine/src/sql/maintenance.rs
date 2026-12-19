@@ -4,6 +4,7 @@ use anydb_kv::KvClient;
 use anydb_pg_parser::{AstArena, Node, NodeList, Stmt, parse};
 
 use super::*;
+use crate::sql::{ddl::context::resolve_object_schema, util::effective_search_path};
 
 impl<B: KvClient> EmbedSqlSession<B> {
   /// Collects statistics for `ANALYZE` / `ANALYSE`.
@@ -32,10 +33,20 @@ impl<B: KvClient> EmbedSqlSession<B> {
     };
     let spec_li = analyze_spec_li(&parsed.arena, analyze.table_li);
     let target_li = self.analyze_target_li(&spec_li)?;
-    if target_li.is_empty() {
-      self.output.out_tag = String::from("ANALYZE");
-      return Ok(());
+    if !target_li.is_empty() {
+      self.run_analyze_targets(&target_li, budget, abort).await?;
     }
+    self.output.out_tag = String::from("ANALYZE");
+    Ok(())
+  }
+
+  /// Runs statistics collection for resolved targets in one auxiliary transaction.
+  pub(super) async fn run_analyze_targets(
+    &self,
+    target_li: &[AnalyzeTarget],
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<()> {
     let txn_rc = Rc::new(Mutex::new(
       self
         .engine
@@ -43,13 +54,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .await
         .map_err(store_diag)?,
     ));
-    let outcome =
-      execute_analyze(&self.engine, Rc::clone(&txn_rc), &target_li, budget, abort).await;
-    match outcome {
+    match execute_analyze(&self.engine, Rc::clone(&txn_rc), target_li, budget, abort).await {
       Ok(()) => {
         let mut txn = txn_rc.lock().await;
         txn.commit().await.map_err(store_diag)?;
-        self.output.out_tag = String::from("ANALYZE");
         Ok(())
       }
       Err(err) => {
@@ -62,8 +70,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
 
   /// Resolves parsed `ANALYZE` targets against the session catalog.
   pub(super) fn analyze_target_li(&self, spec_li: &[AnalyzeSpec]) -> PgResult<Vec<AnalyzeTarget>> {
-    let dir = self.engine.catalog.dir.borrow();
     if spec_li.is_empty() {
+      let dir = self.engine.catalog.dir.borrow();
       let mut out = Vec::new();
       for (_, embed) in dir.table_li(self.identity.auth.org_id, self.identity.auth.db_id) {
         if self.identity.auth.is_superuser || embed.meta.owner == self.identity.auth.role_id {
@@ -72,32 +80,48 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
       return Ok(out);
     }
+    let search_li = effective_search_path(Some(&self.guc.map));
     let mut out = Vec::with_capacity(spec_li.len());
     for spec in spec_li {
-      let Some(embed) = analyze_relation(
-        &dir,
-        self.identity.auth.org_id,
-        self.identity.auth.db_id,
-        &spec.part_li,
-      ) else {
-        return Err(pg_error(
-          SQLSTATE_UNDEFINED_TABLE,
-          format!("relation \"{}\" does not exist", spec.part_li.join(".")),
-        ));
-      };
-      if !self.identity.auth.is_superuser && embed.meta.owner != self.identity.auth.role_id {
-        return Err(pg_error(
-          SQLSTATE_INSUFFICIENT_PRIVILEGE,
-          format!("must be owner of table {}", embed.meta.name.as_str()),
-        ));
-      }
-      out.push(analyze_target(embed.meta.clone(), &spec.col_li)?);
+      let meta = self.resolve_target_relation(spec, &search_li)?;
+      out.push(analyze_target(meta, &spec.col_li)?);
     }
     Ok(out)
   }
+
+  /// Validates relation targets for a maintenance command without analyzing them.
+  pub(super) fn validate_target_li(&self, spec_li: &[AnalyzeSpec]) -> PgResult<()> {
+    let search_li = effective_search_path(Some(&self.guc.map));
+    for spec in spec_li {
+      let _ = self.resolve_target_relation(spec, &search_li)?;
+    }
+    Ok(())
+  }
+
+  /// Resolves one target and enforces ownership.
+  fn resolve_target_relation(&self, spec: &AnalyzeSpec, search_li: &[String]) -> PgResult<TableMeta> {
+    let Some(meta) = resolve_relation_meta(
+      &self.engine,
+      &self.identity.auth,
+      &spec.part_li,
+      search_li,
+    ) else {
+      return Err(pg_error(
+        SQLSTATE_UNDEFINED_TABLE,
+        format!("relation \"{}\" does not exist", spec.part_li.join(".")),
+      ));
+    };
+    if !self.identity.auth.is_superuser && meta.owner != self.identity.auth.role_id {
+      return Err(pg_error(
+        SQLSTATE_INSUFFICIENT_PRIVILEGE,
+        format!("must be owner of table {}", meta.name.as_str()),
+      ));
+    }
+    Ok(meta)
+  }
 }
 
-/// One parsed `ANALYZE` relation target.
+/// One parsed relation target.
 pub(super) struct AnalyzeSpec {
   /// Identifier parts of the relation, outermost schema first.
   part_li: Vec<String>,
@@ -106,7 +130,7 @@ pub(super) struct AnalyzeSpec {
 }
 
 /// Extracts [`AnalyzeSpec`] entries from a parsed relation target list.
-fn analyze_spec_li(arena: &AstArena<'_>, table_li: NodeList) -> Vec<AnalyzeSpec> {
+pub(super) fn analyze_spec_li(arena: &AstArena<'_>, table_li: NodeList) -> Vec<AnalyzeSpec> {
   let mut out = Vec::new();
   for &id in arena.list_slice(table_li) {
     match arena.node(id) {
@@ -138,20 +162,27 @@ fn node_ident_li(arena: &AstArena<'_>, list: NodeList) -> Vec<String> {
     .collect()
 }
 
-/// Resolves one parsed relation path against the catalog directory.
-pub(super) fn analyze_relation<'a>(
-  dir: &'a OrgCatalog,
-  org_id: OrgId,
-  db_id: DatabaseId,
+/// Resolves one relation path through `search_path` against the catalog.
+pub(super) fn resolve_relation_meta<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
   part_li: &[String],
-) -> Option<&'a EmbedTable> {
-  let name = part_li.last()?;
-  if part_li.len() < 2 {
-    return dir.table(org_id, db_id, name);
-  }
-  let schema_name = part_li.get(part_li.len() - 2)?;
-  let schema = dir.schema(org_id, db_id, schema_name)?;
-  dir.table_in(org_id, db_id, schema.schema_id, name)
+  search_li: &[String],
+) -> Option<TableMeta> {
+  let (schema_id, name) = resolve_object_schema(engine, auth, part_li, search_li, |schema_id, name| {
+    engine
+      .catalog
+      .dir
+      .borrow()
+      .table_in(auth.org_id, auth.db_id, schema_id, name)
+      .is_some()
+  })?;
+  engine
+    .catalog
+    .dir
+    .borrow()
+    .table_in(auth.org_id, auth.db_id, schema_id, &name)
+    .map(|embed| embed.meta.clone())
 }
 
 /// Resolves one relation and its column names into an analyze target.

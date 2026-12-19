@@ -47,7 +47,7 @@ impl CopyBatch {
     self.row_cnt = self.row_cnt.saturating_add(1);
     self.byte_cnt = self.byte_cnt.saturating_add(bytes);
     if self.row_cnt >= COPY_TXN_ROW_MAX || self.byte_cnt >= COPY_TXN_BYTE_MAX {
-      sink.commit().await?;
+      sink.commit(0).await?;
       sink.begin(REPL_INBOUND_SOURCE).await?;
       self.row_cnt = 0;
       self.byte_cnt = 0;
@@ -57,7 +57,7 @@ impl CopyBatch {
 
   /// Commits the final chunk.
   pub(crate) async fn finish<S: InboundSink>(self, sink: &mut S) -> Result<()> {
-    sink.commit().await
+    sink.commit(0).await
   }
 }
 
@@ -204,9 +204,11 @@ impl BinaryCopyParser {
       applied += 1;
     }
     if self.pos > 0 {
-      buf.drain(..self.pos);
+      let pos = self.pos;
+      buf.drain(..pos);
       if let Some(partial) = self.partial.as_mut() {
-        partial.scan -= self.pos;
+        partial.scan -= pos;
+        partial.start -= pos;
       }
       self.pos = 0;
     }
@@ -294,5 +296,146 @@ impl TextCopyParser {
     sink.insert(relation, &row).await?;
     batch.account(sink, line.len()).await?;
     Ok(1)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+  use crate::subscriber::decode::InboundColumn;
+  use hio::MockRuntime;
+
+  #[derive(Default)]
+  struct ByteSink {
+    insert_cnt: u64,
+    commit_cnt: u32,
+    begin_cnt: u32,
+  }
+
+  impl InboundSink for ByteSink {
+    async fn begin(&mut self, _txn_source: u64) -> Result<()> {
+      self.begin_cnt += 1;
+      Ok(())
+    }
+
+    async fn commit(&mut self, _end_lsn: u64) -> Result<()> {
+      self.commit_cnt += 1;
+      Ok(())
+    }
+
+    async fn abort(&mut self) -> Result<()> {
+      Ok(())
+    }
+
+    async fn relation(&mut self, _relation: &InboundRelation) -> Result<()> {
+      Ok(())
+    }
+
+    async fn insert(&mut self, _relation: &InboundRelation, _row: &InboundRow) -> Result<()> {
+      self.insert_cnt += 1;
+      Ok(())
+    }
+
+    async fn update(
+      &mut self,
+      _relation: &InboundRelation,
+      _old: Option<&InboundRow>,
+      _row: &InboundRow,
+    ) -> Result<()> {
+      Ok(())
+    }
+
+    async fn delete(&mut self, _relation: &InboundRelation, _key: &InboundRow) -> Result<()> {
+      Ok(())
+    }
+
+    async fn truncate(&mut self, _rel_id_li: &[u32], _option: u8) -> Result<()> {
+      Ok(())
+    }
+
+    async fn read_row(
+      &mut self,
+      _relation: &InboundRelation,
+      _key: &InboundRow,
+    ) -> Result<Option<InboundRow>> {
+      Ok(None)
+    }
+
+    async fn copy_row(&mut self, _raw: &[u8]) -> Result<()> {
+      Ok(())
+    }
+
+    async fn set_session_replication_role(&mut self, _replica: bool) -> Result<()> {
+      Ok(())
+    }
+  }
+
+  fn relation() -> InboundRelation {
+    InboundRelation {
+      rel_id: 1,
+      nspname: String::from("public"),
+      relname: String::from("t"),
+      replica_identity: b'd',
+      col_li: vec![InboundColumn {
+        name: String::from("v"),
+        flag: 0,
+        remote_oid: 25,
+        type_modifier: -1,
+        sql_type: Some(anydb_base::SqlType::Text),
+        elem_type: None,
+      }],
+    }
+  }
+
+  fn push_row(buf: &mut Vec<u8>, payload: &[u8]) {
+    buf.extend_from_slice(&1_i16.to_be_bytes());
+    buf.extend_from_slice(&(payload.len() as i32).to_be_bytes());
+    buf.extend_from_slice(payload);
+  }
+
+  #[test]
+  fn large_row_split_across_frames_still_rotates_the_copy_batch() {
+    let runtime = MockRuntime::new().expect("runtime");
+    runtime.block_on(async {
+      let relation = relation();
+      let mut sink = ByteSink::default();
+      let mut batch = CopyBatch::begin(&mut sink).await.expect("begin");
+      let mut parser = BinaryCopyParser::new();
+
+      let mut buf = Vec::new();
+      buf.extend_from_slice(&PG_COPY_SIGNATURE);
+      buf.extend_from_slice(&0_u32.to_be_bytes());
+      buf.extend_from_slice(&0_u32.to_be_bytes());
+      push_row(&mut buf, b"a");
+
+      let big_len = COPY_TXN_BYTE_MAX + 10 - 6;
+      let big = vec![b'x'; big_len];
+      let big_start = buf.len();
+      buf.extend_from_slice(&1_i16.to_be_bytes());
+      buf.extend_from_slice(&(big_len as i32).to_be_bytes());
+      let prefix_len = 4096.min(big_len);
+      buf.extend_from_slice(&big[..prefix_len]);
+      let applied = parser
+        .drain(&mut buf, 1, &relation, &mut sink, &mut batch)
+        .await
+        .expect("drain prefix");
+      assert_eq!(applied, 1);
+      assert!(batch.byte_cnt > 0, "small row bytes must be accounted");
+      assert_eq!(sink.commit_cnt, 0);
+      assert_eq!(big_start, 19 + 7);
+
+      buf.extend_from_slice(&big[prefix_len..]);
+      let applied = parser
+        .drain(&mut buf, 1, &relation, &mut sink, &mut batch)
+        .await
+        .expect("drain large row");
+      assert_eq!(applied, 1);
+      assert_eq!(sink.insert_cnt, 2);
+      assert_eq!(
+        sink.commit_cnt, 1,
+        "the 4 MiB byte bound must rotate the COPY transaction"
+      );
+      assert!(parser.is_complete() || buf.is_empty());
+    });
   }
 }

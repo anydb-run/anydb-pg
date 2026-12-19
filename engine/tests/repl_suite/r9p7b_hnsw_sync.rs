@@ -97,7 +97,7 @@ fn r9p7b_inbound_sink_syncs_hnsw_on_copy_incremental_and_failed_rollback() -> Te
     // Initial COPY rows reach both the base table and the HNSW graph.
     sink.begin(1).await?;
     sink.copy_row(b"1\t[1,0,0]\n2\t[0,1,0]\n").await?;
-    sink.commit().await?;
+    sink.commit(0).await?;
     assert_eq!(
       nearest_id(&mut session, "[1,0,0]").await?.as_deref(),
       Some("1")
@@ -114,7 +114,7 @@ fn r9p7b_inbound_sink_syncs_hnsw_on_copy_incremental_and_failed_rollback() -> Te
       .update(&rel, Some(&vec_row(2, "[0,1,0]")), &vec_row(2, "[1,0,0]"))
       .await?;
     sink.delete(&rel, &vec_row(1, "[1,0,0]")).await?;
-    sink.commit().await?;
+    sink.commit(0).await?;
 
     let rows = run_sql(
       &mut session,
@@ -180,7 +180,7 @@ fn r9p7b_inbound_sink_syncs_hnsw_on_copy_incremental_and_failed_rollback() -> Te
     let rejected = sink.insert(&rel, &vec_row(5, "[1,0,0]")).await;
     assert!(rejected.is_err(), "the failing row must report an error");
     sink.insert(&rel, &vec_row(6, "[0,1,0]")).await?;
-    sink.commit().await?;
+    sink.commit(0).await?;
 
     let ids = run_sql(
       &mut session,

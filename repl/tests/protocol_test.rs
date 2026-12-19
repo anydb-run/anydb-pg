@@ -185,7 +185,7 @@ impl InboundSink for RecordingSink {
     Ok(())
   }
 
-  async fn commit(&mut self) -> Result<()> {
+  async fn commit(&mut self, _end_lsn: u64) -> Result<()> {
     self.commit_cnt += 1;
     Ok(())
   }

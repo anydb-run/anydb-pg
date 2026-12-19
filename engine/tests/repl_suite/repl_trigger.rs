@@ -136,7 +136,7 @@ fn inbound_sink_fires_replica_and_always_row_triggers() -> TestResult {
       .update(&rel, Some(&full_row(1, 10)), &full_row(1, 20))
       .await?;
     sink.delete(&rel, &full_row(1, 20)).await?;
-    sink.commit().await?;
+    sink.commit(0).await?;
 
     assert_eq!(
       log_names(&mut session).await?,
@@ -148,7 +148,7 @@ fn inbound_sink_fires_replica_and_always_row_triggers() -> TestResult {
     sink.set_session_replication_role(false).await?;
     sink.begin(42).await?;
     sink.insert(&rel, &full_row(2, 1)).await?;
-    sink.commit().await?;
+    sink.commit(0).await?;
     assert_eq!(
       log_names(&mut session).await?,
       "always_trg:DELETE,always_trg:INSERT,always_trg:INSERT,always_trg:UPDATE,\

@@ -91,7 +91,7 @@ fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestR
     sink
       .copy_row(b"5\thello\\tworld\\npart1\n150\t\\N\n")
       .await?;
-    sink.commit().await?;
+    sink.commit(0).await?;
 
     let lo_row_li = run_sql(&mut session, "SELECT id, body FROM p_docs_lo ORDER BY id").await?;
     assert_eq!(
@@ -119,7 +119,7 @@ fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestR
     };
     sink.begin(42).await?;
     sink.update(&rel, Some(&old_5), &new_155).await?;
-    sink.commit().await?;
+    sink.commit(0).await?;
 
     let lo_after = run_sql(&mut session, "SELECT count(*) FROM p_docs_lo").await?;
     assert_eq!(cell_txt(&lo_after[0], 0), "0");
@@ -149,7 +149,7 @@ fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestR
     sink.begin(42).await?;
     sink.delete(&rel, &key_150).await?;
     sink.truncate(&[99], 0).await?;
-    sink.commit().await?;
+    sink.commit(0).await?;
 
     let hi_final = run_sql(&mut session, "SELECT count(*) FROM p_docs_hi").await?;
     assert_eq!(cell_txt(&hi_final[0], 0), "0");
@@ -158,6 +158,81 @@ fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> TestR
         .await?
         .is_empty()
     );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r10p16_truncate_pages_through_a_large_table() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (org, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(org.clone(), database.clone(), role)
+      .identity
+      .clone();
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+    run_sql(
+      &mut session,
+      "CREATE TABLE r10p16_big (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
+
+    let rel = InboundRelation {
+      rel_id: 100,
+      nspname: String::from("public"),
+      relname: String::from("r10p16_big"),
+      replica_identity: b'd',
+      col_li: vec![
+        InboundColumn {
+          name: String::from("id"),
+          flag: COLUMN_FLAG_PART_OF_KEY,
+          remote_oid: 20,
+          type_modifier: -1,
+          sql_type: Some(SqlType::Int8),
+          elem_type: None,
+        },
+        InboundColumn {
+          name: String::from("v"),
+          flag: 0,
+          remote_oid: 20,
+          type_modifier: -1,
+          sql_type: Some(SqlType::Int8),
+          elem_type: None,
+        },
+      ],
+    };
+
+    let mut sink = EmbedInboundSink::new(
+      InboundSinkStorage {
+        backend: engine.backend.clone(),
+      },
+      Rc::clone(engine.probe().dir),
+      org.org_id,
+      database.db_id,
+      Rc::clone(engine.probe().auto_id),
+    )
+    .with_tier2(engine.tier2.clone_repl_handle());
+    sink.relation(&rel).await?;
+
+    let mut copy = String::new();
+    for id in 1..=1100 {
+      copy.push_str(&format!("{id}\t{id}\n"));
+    }
+    sink.begin(1).await?;
+    sink.copy_row(copy.as_bytes()).await?;
+    sink.commit(0).await?;
+    let rows = run_sql(&mut session, "SELECT count(*) FROM r10p16_big").await?;
+    assert_eq!(cell_txt(&rows[0], 0), "1100");
+
+    sink.begin(2).await?;
+    sink.truncate(&[100], 0).await?;
+    sink.commit(0).await?;
+    let rows = run_sql(&mut session, "SELECT count(*) FROM r10p16_big").await?;
+    assert_eq!(cell_txt(&rows[0], 0), "0");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

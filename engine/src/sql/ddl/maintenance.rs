@@ -7,17 +7,13 @@
 
 use anydb_kv::KvClient;
 use anydb_pg_err::SQLSTATE_UNDEFINED_DATABASE;
-use anydb_pg_parser::{ReindexKind, VacuumStmt};
+use anydb_pg_parser::ReindexKind;
 use hio_sync::AbortToken;
 
 use super::{context::resolve_object_schema, prelude::*};
 use crate::{
   engine::OrgCatalog,
-  sql::{
-    EmbedSqlSession,
-    exec_bridge::{AnalyzeTarget, execute_analyze},
-    maintenance::{analyze_relation, analyze_target},
-  },
+  sql::{EmbedSqlSession, maintenance::{analyze_spec_li, resolve_relation_meta}},
 };
 
 impl<B: KvClient> EmbedSqlSession<B> {
@@ -79,87 +75,16 @@ impl<B: KvClient> EmbedSqlSession<B> {
       return Ok(());
     };
     let analyze = has_analyze_option(&parsed.arena, vacuum.option_li);
-    let target_li = self.vacuum_target_li(&parsed.arena, vacuum, analyze)?;
-    if !analyze || target_li.is_empty() {
-      return Ok(());
+    let spec_li = analyze_spec_li(&parsed.arena, vacuum.table_li);
+    if analyze {
+      let target_li = self.analyze_target_li(&spec_li)?;
+      if !target_li.is_empty() {
+        self.run_analyze_targets(&target_li, budget, abort).await?;
+      }
+    } else if !spec_li.is_empty() {
+      self.validate_target_li(&spec_li)?;
     }
-    // Statistics are maintenance data, so they commit through an auxiliary
-    // transaction even inside an explicit transaction.
-    let txn_rc = Rc::new(Mutex::new(
-      self
-        .engine
-        .begin_aux_txn(budget)
-        .await
-        .map_err(store_diag)?,
-    ));
-    match execute_analyze(&self.engine, Rc::clone(&txn_rc), &target_li, budget, abort).await {
-      Ok(()) => {
-        let mut txn = txn_rc.lock().await;
-        txn.commit().await.map_err(store_diag)?;
-        Ok(())
-      }
-      Err(err) => {
-        let mut txn = txn_rc.lock().await;
-        let _ = txn.rollback().await;
-        Err(err)
-      }
-    }
-  }
-
-  /// Resolves the relations named by one `VACUUM`.
-  fn vacuum_target_li(
-    &self,
-    arena: &AstArena<'_>,
-    vacuum: &VacuumStmt,
-    analyze: bool,
-  ) -> PgResult<Vec<AnalyzeTarget>> {
-    let dir = self.engine.catalog.dir.borrow();
-    let node_li = arena.list_slice(vacuum.table_li);
-    if node_li.is_empty() {
-      if !analyze {
-        return Ok(Vec::new());
-      }
-      let mut out = Vec::new();
-      for (_, embed) in dir.table_li(self.identity.auth.org_id, self.identity.auth.db_id) {
-        if self.identity.auth.is_superuser || embed.meta.owner == self.identity.auth.role_id {
-          out.push(analyze_target(embed.meta.clone(), &[])?);
-        }
-      }
-      return Ok(out);
-    }
-    let mut out = Vec::with_capacity(node_li.len());
-    for &id in node_li {
-      let (part_li, col_li) = match arena.node(id) {
-        Node::RelationTarget {
-          part_li, col_li, ..
-        } => (
-          ident_name_li(arena, *part_li),
-          ident_name_li(arena, *col_li),
-        ),
-        _ => (name_part_li(arena, id), Vec::new()),
-      };
-      let Some(embed) = analyze_relation(
-        &dir,
-        self.identity.auth.org_id,
-        self.identity.auth.db_id,
-        &part_li,
-      ) else {
-        return Err(pg_error(
-          SQLSTATE_UNDEFINED_TABLE,
-          format!("relation \"{}\" does not exist", part_li.join(".")),
-        ));
-      };
-      if !self.identity.auth.is_superuser && embed.meta.owner != self.identity.auth.role_id {
-        return Err(pg_error(
-          SQLSTATE_INSUFFICIENT_PRIVILEGE,
-          format!("must be owner of table {}", embed.meta.name.as_str()),
-        ));
-      }
-      if analyze {
-        out.push(analyze_target(embed.meta.clone(), &col_li)?);
-      }
-    }
-    Ok(out)
+    Ok(())
   }
 
   /// Validates one `REINDEX` target.
@@ -195,19 +120,19 @@ impl<B: KvClient> EmbedSqlSession<B> {
     if part_li.is_empty() {
       return Ok(());
     }
-    let dir = self.engine.catalog.dir.borrow();
-    let Some(embed) = analyze_relation(
-      &dir,
-      self.identity.auth.org_id,
-      self.identity.auth.db_id,
+    let search_li = effective_search_path(Some(&self.guc.map));
+    let Some(meta) = resolve_relation_meta(
+      &self.engine,
+      &self.identity.auth,
       &part_li,
+      &search_li,
     ) else {
       return Err(pg_error(
         SQLSTATE_UNDEFINED_TABLE,
         format!("relation \"{}\" does not exist", part_li.join(".")),
       ));
     };
-    self.require_owner(&embed.meta)?;
+    self.require_owner(&meta)?;
     if let Some(index_list) = cluster.index {
       let index_part_li = ident_name_li(&parsed.arena, index_list);
       let index_name = index_part_li.last().map(String::as_str).unwrap_or_default();
@@ -217,8 +142,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           "CLUSTER index name is empty",
         ));
       }
-      let in_meta = embed
-        .meta
+      let in_meta = meta
         .index_li
         .iter()
         .any(|index| index.name.as_str().eq_ignore_ascii_case(index_name));
@@ -267,11 +191,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let dir = self.engine.catalog.dir.borrow();
     match kind.as_str() {
       "table" | "foreign table" => {
-        if analyze_relation(
-          &dir,
-          self.identity.auth.org_id,
-          self.identity.auth.db_id,
+        if resolve_relation_meta(
+          &self.engine,
+          &self.identity.auth,
           object_part_li,
+          &search_li,
         )
         .is_none()
         {
@@ -343,19 +267,18 @@ impl<B: KvClient> EmbedSqlSession<B> {
             "COMMENT column target is empty",
           ));
         };
-        let Some(embed) = analyze_relation(
-          &dir,
-          self.identity.auth.org_id,
-          self.identity.auth.db_id,
+        let Some(meta) = resolve_relation_meta(
+          &self.engine,
+          &self.identity.auth,
           table_part_li,
+          &search_li,
         ) else {
           return Err(pg_error(
             SQLSTATE_UNDEFINED_TABLE,
             format!("relation \"{}\" does not exist", table_part_li.join(".")),
           ));
         };
-        if !embed
-          .meta
+        if !meta
           .column_li
           .iter()
           .any(|col| !col.dropped && col.name.as_str().eq_ignore_ascii_case(column))
@@ -418,19 +341,19 @@ impl<B: KvClient> EmbedSqlSession<B> {
         format!("{command} table name is empty"),
       ));
     }
-    let dir = self.engine.catalog.dir.borrow();
-    let Some(embed) = analyze_relation(
-      &dir,
-      self.identity.auth.org_id,
-      self.identity.auth.db_id,
+    let search_li = effective_search_path(Some(&self.guc.map));
+    let Some(meta) = resolve_relation_meta(
+      &self.engine,
+      &self.identity.auth,
       part_li,
+      &search_li,
     ) else {
       return Err(pg_error(
         SQLSTATE_UNDEFINED_TABLE,
         format!("relation \"{}\" does not exist", part_li.join(".")),
       ));
     };
-    self.require_owner(&embed.meta)
+    self.require_owner(&meta)
   }
 
   /// Validates a `REINDEX INDEX` target.
@@ -493,17 +416,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
             .any(|index| index.name.as_str().eq_ignore_ascii_case(index_name))
       })
       .map(|(_, embed)| embed.meta.clone())
-  }
-}
-
-/// Splits one parsed name node into its identifier parts.
-fn name_part_li(arena: &AstArena<'_>, id: NodeId) -> Vec<String> {
-  match arena.node(id) {
-    Node::Ident(ident) => vec![ident.name.as_str().to_owned()],
-    Node::Name { part_li, .. } | Node::RelationTarget { part_li, .. } => {
-      ident_name_li(arena, *part_li)
-    }
-    _ => Vec::new(),
   }
 }
 

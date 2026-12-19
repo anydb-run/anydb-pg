@@ -683,6 +683,8 @@ pub struct ActivityMeta {
 pub struct ReplicationMeta {
   /// Org owning the sender.
   pub org_id: OrgId,
+  /// Database the sender replicates.
+  pub db_id: DatabaseId,
   /// WAL sender pid.
   pub pid: i32,
   /// `usesysid` of the replication role.

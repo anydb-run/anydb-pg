@@ -23,6 +23,9 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
       && self.plan.portal.is_empty()
       && !self.engine.tier2.is_listening(self.env.tier2_id)
       && self.plan.cursor.is_empty()
+      && !self.plan.has_temp_table
+      && !self.plan.prepared.values().any(|prepared| prepared.from_sql)
+      && !self.sequence.borrow().has_session_value()
       && !self.engine.cluster.advisory.session_holds(
         self.identity.auth.org_id.get(),
         self.identity.auth.db_id.get(),

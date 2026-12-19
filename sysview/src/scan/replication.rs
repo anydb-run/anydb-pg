@@ -38,24 +38,11 @@ pub(super) fn pg_lsn_text(lsn: u64) -> String {
 /// Cluster-wide `pg_stat_replication` rows visible to the session.
 pub(super) fn replication_row_li<S: MetaSource>(source: &S, ctx: &SysContext) -> Vec<Row> {
   let clamp = ctx.session.clamp();
-  // A WAL sender carries no database id of its own, so a database-scoped
-  // session resolves it through the live backend evidence of the same pid.
-  let activity_li = source.activity_li();
   source
     .replication_li()
     .into_iter()
     .filter(|item| clamp.org.is_none_or(|org| org == item.org_id))
-    .filter(|item| {
-      clamp.db.is_none_or(|db| {
-        // A sender without backend evidence cannot be attributed to another
-        // database, so it stays visible; one attached to a sibling database is
-        // hidden from a database-scoped session.
-        activity_li
-          .iter()
-          .find(|activity| activity.pid == item.pid)
-          .is_none_or(|activity| activity.db_id == db)
-      })
-    })
+    .filter(|item| clamp.db.is_none_or(|db| item.db_id == db))
     .map(replication_meta_row)
     .collect()
 }

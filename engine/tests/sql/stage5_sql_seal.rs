@@ -520,3 +520,99 @@ fn dag_scan_reapplies_row_security_predicate() -> TestResult {
   }))?;
   Ok(())
 }
+
+#[test]
+fn r10p23_analyze_resolves_target_through_search_path() -> TestResult {
+  fn seed_ids(
+    te: &TestEngine,
+    meta: &TableMeta,
+    cnt: i64,
+  ) -> Result<(), Box<dyn error::Error>> {
+    let prefix = anydb_store::row_prefix(meta.phys_table_id, meta.scope_id);
+    let mut row_li = Vec::new();
+    for id in 1..=cnt {
+      let mut handle = prefix.clone();
+      handle.extend_from_slice(&anydb_tuple::encode_i64(id));
+      row_li.push(CoprRow::new(handle, vec![CoprValue::Int(id)]));
+    }
+    te.engine
+      .sim_cluster()
+      .expect("mock engine")
+      .seed_table(meta.phys_table_id, row_li);
+    Ok(())
+  }
+
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let mut te = TestEngine::new_copr().await?;
+    for sql in [
+      "CREATE SCHEMA s1",
+      "CREATE SCHEMA s2",
+      "CREATE TABLE s1.t (id int8 PRIMARY KEY)",
+      "CREATE TABLE s2.t (id int8 PRIMARY KEY)",
+    ] {
+      exec_ok(&mut te.session, sql).await?;
+    }
+    let (s1_meta, s2_meta) = {
+      let dir = te.engine.probe().dir.borrow();
+      let s1 = dir
+        .schema(te.org_id, te.db_id, "s1")
+        .ok_or("missing schema s1")?
+        .schema_id;
+      let s2 = dir
+        .schema(te.org_id, te.db_id, "s2")
+        .ok_or("missing schema s2")?
+        .schema_id;
+      (
+        dir
+          .table_in(te.org_id, te.db_id, s1, "t")
+          .ok_or("missing table s1.t")?
+          .meta
+          .clone(),
+        dir
+          .table_in(te.org_id, te.db_id, s2, "t")
+          .ok_or("missing table s2.t")?
+          .meta
+          .clone(),
+      )
+    };
+    seed_ids(&te, &s1_meta, 1)?;
+    seed_ids(&te, &s2_meta, 3)?;
+    let s1_key = stats_key(te.org_id, te.db_id, s1_meta.phys_table_id, TABLE_STAT_COL);
+    let s2_key = stats_key(te.org_id, te.db_id, s2_meta.phys_table_id, TABLE_STAT_COL);
+
+    exec_ok(&mut te.session, "SET search_path = s2").await?;
+    exec_ok(&mut te.session, "ANALYZE t").await?;
+    let mut txn = te.engine.begin_aux_txn(TimeoutBudget::empty()).await?;
+    let raw = txn
+      .get(&s2_key)
+      .await?
+      .ok_or("ANALYZE did not publish s2.t statistics")?;
+    let stat = decode_analyze_resp(&raw).map_err(|err| err.to_string())?;
+    assert_eq!(stat.row_cnt, 3);
+    assert!(
+      txn.get(&s1_key).await?.is_none(),
+      "ANALYZE must not analyze s1.t"
+    );
+    let _ = txn.rollback().await;
+
+    exec_ok(&mut te.session, "SET search_path = s1").await?;
+    exec_ok(&mut te.session, "VACUUM ANALYZE t").await?;
+    let mut txn = te.engine.begin_aux_txn(TimeoutBudget::empty()).await?;
+    let raw = txn
+      .get(&s1_key)
+      .await?
+      .ok_or("VACUUM ANALYZE did not publish s1.t statistics")?;
+    let stat = decode_analyze_resp(&raw).map_err(|err| err.to_string())?;
+    assert_eq!(stat.row_cnt, 1);
+    let raw = txn
+      .get(&s2_key)
+      .await?
+      .ok_or("s2.t statistics disappeared")?;
+    let stat = decode_analyze_resp(&raw).map_err(|err| err.to_string())?;
+    assert_eq!(stat.row_cnt, 3);
+    let _ = txn.rollback().await;
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}

@@ -110,8 +110,9 @@ pub trait InboundSink {
   /// Starts one inbound transaction tagged with `txn_source`.
   fn begin(&mut self, txn_source: u64) -> impl Future<Output = Result<()>>;
 
-  /// Commits the current transaction.
-  fn commit(&mut self) -> impl Future<Output = Result<()>>;
+  /// Commits the current transaction and advances the applied position to
+  /// `end_lsn`, which is the publisher LSN after this transaction.
+  fn commit(&mut self, end_lsn: u64) -> impl Future<Output = Result<()>>;
 
   /// Rolls back the current transaction.
   fn abort(&mut self) -> impl Future<Output = Result<()>>;
@@ -162,13 +163,25 @@ pub trait InboundSink {
     async { Ok::<(), Error>(()) }
   }
 
-  /// Commits a prepared transaction.
-  fn commit_prepared(&mut self, _xid: u32, _gid: &str) -> impl Future<Output = Result<()>> {
+  /// Commits a prepared transaction and advances the applied position to
+  /// `end_lsn`.
+  fn commit_prepared(
+    &mut self,
+    _xid: u32,
+    _gid: &str,
+    _end_lsn: u64,
+  ) -> impl Future<Output = Result<()>> {
     async { Ok::<(), Error>(()) }
   }
 
-  /// Rolls back a prepared transaction.
-  fn rollback_prepared(&mut self, _xid: u32, _gid: &str) -> impl Future<Output = Result<()>> {
+  /// Rolls back a prepared transaction and advances the applied position to
+  /// `end_lsn`.
+  fn rollback_prepared(
+    &mut self,
+    _xid: u32,
+    _gid: &str,
+    _end_lsn: u64,
+  ) -> impl Future<Output = Result<()>> {
     async { Ok::<(), Error>(()) }
   }
 }

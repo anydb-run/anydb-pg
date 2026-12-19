@@ -294,13 +294,6 @@ async fn run_subscription_loop<B: KvClient>(
     if sub.applied_lsn() > start_lsn {
       start_lsn = sub.applied_lsn();
     }
-    sink.set_applied_lsn(start_lsn);
-    if let Err(err) = sink.persist_subscription_sync().await {
-      warn!(
-        "subscription `{}` applied LSN persist failed: {err}",
-        entry.name
-      );
-    }
     if abort.is_aborted() {
       break;
     }

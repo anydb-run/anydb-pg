@@ -343,7 +343,7 @@ impl InboundSink for RecordSink {
     Ok(())
   }
 
-  async fn commit(&mut self) -> Result<()> {
+  async fn commit(&mut self, _end_lsn: u64) -> Result<()> {
     self.commit_cnt += 1;
     if self.commit_cnt == self.fail_commit_at {
       return Err(Error::Protocol("injected commit failure".into()));

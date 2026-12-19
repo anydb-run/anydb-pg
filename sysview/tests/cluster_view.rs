@@ -43,9 +43,10 @@ fn activity(org: u64, db: u64, pid: i32, user: &str) -> ActivityMeta {
   }
 }
 
-fn replication(org: u64, pid: i32) -> ReplicationMeta {
+fn replication(org: u64, db: u64, pid: i32) -> ReplicationMeta {
   ReplicationMeta {
     org_id: OrgId::new(org),
+    db_id: DatabaseId::new(db),
     pid,
     usesysid: 10,
     usename: String::from("alice"),
@@ -128,7 +129,7 @@ fn pg_stat_activity_falls_back_to_this_backend() {
 #[test]
 fn pg_stat_replication_synthesizes_cluster_view() {
   let (source, ctx) = setup();
-  let source = source.with_replication_li(vec![replication(1, 7000), replication(2, 8000)]);
+  let source = source.with_replication_li(vec![replication(1, 1, 7000), replication(2, 2, 8000)]);
   let row_li = row_li_for(
     "pg_catalog",
     "pg_stat_replication",
@@ -143,6 +144,28 @@ fn pg_stat_replication_synthesizes_cluster_view() {
   assert_eq!(row_li[0][pid].as_i64(), Some(7000));
   assert_eq!(row_li[0][sent].as_text(), Some("10/20"));
   assert_eq!(row_li[0][lag].as_text(), Some("00:00:00.000500"));
+}
+
+#[test]
+fn pg_stat_replication_filters_sibling_databases_without_activity() {
+  let (source, ctx) = setup();
+  let source = source.with_replication_li(vec![
+    replication(1, 1, 7000),
+    replication(1, 2, 7100),
+  ]);
+  let row_li = row_li_for(
+    "pg_catalog",
+    "pg_stat_replication",
+    &source,
+    &ctx,
+    Lookup::none(),
+  );
+  let pid = column("pg_stat_replication", "pid");
+  let row_li: Vec<i64> = row_li
+    .iter()
+    .filter_map(|row| row[pid].as_i64())
+    .collect();
+  assert_eq!(row_li, vec![7000]);
 }
 
 #[test]
