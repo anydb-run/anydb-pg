@@ -210,22 +210,24 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
     }
     None => entry.meta.start,
   };
-  let restart = restart_opt.map(|value| {
-    let value = value.unwrap_or(start_value);
-    if value < min_value {
-      return Err(pg_error(
-        SQLSTATE_INVALID_PARAMETER_VALUE,
-        format!("RESTART value ({value}) cannot be less than MINVALUE ({min_value})"),
-      ));
-    }
-    if value > max_value {
-      return Err(pg_error(
-        SQLSTATE_INVALID_PARAMETER_VALUE,
-        format!("RESTART value ({value}) cannot be greater than MAXVALUE ({max_value})"),
-      ));
-    }
-    Ok(value)
-  }).transpose()?;
+  let restart = restart_opt
+    .map(|value| {
+      let value = value.unwrap_or(start_value);
+      if value < min_value {
+        return Err(pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          format!("RESTART value ({value}) cannot be less than MINVALUE ({min_value})"),
+        ));
+      }
+      if value > max_value {
+        return Err(pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          format!("RESTART value ({value}) cannot be greater than MAXVALUE ({max_value})"),
+        ));
+      }
+      Ok(value)
+    })
+    .transpose()?;
   if let Some(cache) = cache_opt
     && cache <= 0
   {
@@ -262,6 +264,7 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
     entry.binds_column_auto_id = false;
   }
   // Persist the updated options before mutating in-memory sequence state.
+  entry.revision = entry.revision.saturating_add(1);
   catalog_store::persist_sequence_row(&engine.catalog.kv, auth.org_id, auth.db_id, &entry, budget)
     .await
     .map_err(engine_diag)?;

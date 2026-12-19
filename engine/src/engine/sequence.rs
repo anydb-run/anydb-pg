@@ -228,6 +228,7 @@ impl<B: KvClient> SequenceRuntime<B> {
     }
     entry.current_val = req.value;
     entry.called = req.is_called;
+    entry.revision = entry.revision.saturating_add(1);
     catalog_store::persist_sequence_row(&self.catalog, req.org_id, req.db_id, &entry, budget)
       .await?;
     self

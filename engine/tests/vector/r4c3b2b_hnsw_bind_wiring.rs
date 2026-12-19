@@ -122,8 +122,8 @@ fn int_handle_node_id_matches_the_row_bit_pattern() -> TestResult {
 }
 
 /// Bound common handles keep their mapping across updates and deletes: every
-/// staged row owns one node at its zero-salt hint, an update reuses that bound
-/// node, and a delete tombstones only the node its mapping names.
+/// staged row owns one monotonically allocated node, an update reuses that
+/// bound node, and a delete tombstones only the node its mapping names.
 #[test]
 fn common_rows_keep_their_mapping_across_updates_and_deletes() -> TestResult {
   on_worker(|| {
@@ -159,14 +159,13 @@ fn common_rows_keep_their_mapping_across_updates_and_deletes() -> TestResult {
       let pair_li = mapping_pair_li(&cluster, &codec, &spec)?;
       assert_eq!(pair_li.len(), 2, "each bound row owns one mapping pair");
       // The staged rows are told apart by their own graph vectors, and each
-      // node must equal the salt-zero hint of its bound handle.
+      // common handle receives its own monotonic node id.
       let mut pair_of: [(u64, Vec<u8>); 2] = [(0, Vec::new()), (0, Vec::new())];
       for (node, space, raw) in &pair_li {
         assert_eq!(*space, 1, "a text primary key binds in the common space");
-        assert_eq!(
-          *node,
-          hnsw_node_id(&Handle::Common(raw.clone())),
-          "a clean bind lands on the zero-salt hint"
+        assert!(
+          (1..=pair_li.len() as u64).contains(node),
+          "a clean common bind receives a monotonic node id: {node}"
         );
         let slot = match vector_of_node(&cluster, &codec, &spec, *node)? {
           Some(vector) if vector == [1.0, 0.0, 0.0] => 0,
@@ -177,6 +176,7 @@ fn common_rows_keep_their_mapping_across_updates_and_deletes() -> TestResult {
       }
       let (node_r, raw_r) = pair_of[0].clone();
       let (node_q, raw_q) = pair_of[1].clone();
+      assert_ne!(node_r, node_q, "distinct handles must own distinct nodes");
 
       run_sql(
         &mut session,

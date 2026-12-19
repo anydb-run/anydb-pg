@@ -169,7 +169,12 @@ async fn scenario(
     };
     sql(session_b.execute_simple(stmt, budget, &token).await)?;
   }
-  cluster.advance_physical_ms(30 * MINUTE_MS);
+  let tail_ms = if after_write == AfterWrite::Idle {
+    HOUR_MS
+  } else {
+    30 * MINUTE_MS
+  };
+  cluster.advance_physical_ms(tail_ms);
   clock_ms(11 * HOUR_MS);
   instance.infra_tick().await?;
   let store = instance.engine().usage_store()?;
@@ -579,7 +584,12 @@ async fn matview_scenario(action: MatViewAction) -> Result<Outcome, Box<dyn erro
     };
     sql(session_b.execute_simple(stmt, budget, &token).await)?;
   }
-  cluster.advance_physical_ms(30 * MINUTE_MS);
+  let tail_ms = if action == MatViewAction::Idle {
+    HOUR_MS
+  } else {
+    30 * MINUTE_MS
+  };
+  cluster.advance_physical_ms(tail_ms);
   clock_ms(11 * HOUR_MS);
   instance.infra_tick().await?;
   let store = instance.engine().usage_store()?;
@@ -633,7 +643,8 @@ async fn rekey_scenario(rekey: bool) -> Result<Outcome, Box<dyn error::Error>> {
         .await,
     )?;
   }
-  cluster.advance_physical_ms(30 * MINUTE_MS);
+  let tail_ms = if rekey { 30 * MINUTE_MS } else { HOUR_MS };
+  cluster.advance_physical_ms(tail_ms);
   clock_ms(11 * HOUR_MS);
   instance.infra_tick().await?;
   let store = instance.engine().usage_store()?;
@@ -862,7 +873,12 @@ async fn db_drop_scenario(drop_at_half_hour: bool) -> Result<Outcome, Box<dyn er
         .await,
     )?;
   }
-  cluster.advance_physical_ms(30 * MINUTE_MS);
+  let tail_ms = if drop_at_half_hour {
+    30 * MINUTE_MS
+  } else {
+    HOUR_MS
+  };
+  cluster.advance_physical_ms(tail_ms);
   clock_ms(11 * HOUR_MS);
   instance.infra_tick().await?;
   let store = instance.engine().usage_store()?;

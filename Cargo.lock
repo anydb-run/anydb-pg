@@ -355,6 +355,7 @@ dependencies = [
  "anydb_kv",
  "anydb_kv_proto",
  "anydb_tuple",
+ "hio",
  "ihash",
  "prost",
  "smallvec",

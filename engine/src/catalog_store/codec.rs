@@ -34,8 +34,7 @@ use super::{
 use crate::{
   engine::{
     DefaultAclPayload, ObjAclPayload, ObjOwnerPayload, PublicationEntry, RoleDefaultPayload,
-    SequenceEntry, SubscriptionEntry, TableAclPayload, ViewEntry,
-    ViewRefreshLease,
+    SequenceEntry, SubscriptionEntry, TableAclPayload, ViewEntry, ViewRefreshLease,
   },
   plugin_host::{PersistedCFunc, PersistedExtension},
   tier2::{GinEntrySnapshot, HnswEntrySnapshot, PartEntrySnapshot},
@@ -481,7 +480,7 @@ pub(crate) fn encode_seq_payload(entry: &SequenceEntry) -> Vec<u8> {
   // the cycle flag, the one-byte owner flag and the column-binding flag fit
   // exactly; an owner adds its `u64 + u32` pair, so the buffer is sized once
   // and never reallocates.
-  let mut w = Vec::with_capacity(if entry.owned_by.is_some() { 57 } else { 45 });
+  let mut w = Vec::with_capacity(if entry.owned_by.is_some() { 65 } else { 53 });
   w.push(PAYLOAD_VER);
   put_i64(&mut w, entry.current_val);
   put_i64(&mut w, entry.meta.start);
@@ -499,6 +498,7 @@ pub(crate) fn encode_seq_payload(entry: &SequenceEntry) -> Vec<u8> {
     None => w.push(0),
   }
   put_bool(&mut w, entry.binds_column_auto_id);
+  put_u64(&mut w, entry.revision);
   w
 }
 
@@ -518,6 +518,7 @@ pub(crate) fn decode_seq_entry(obj: &MetaObject) -> Result<SequenceEntry> {
     _ => return Err(corrupt("invalid sequence owner flag")),
   };
   let binds_column_auto_id = r.bool()?;
+  let revision = r.u64()?;
   r.finish()?;
   let pg_oid =
     NonZeroU32::new(obj.pg_oid).ok_or_else(|| corrupt("sequence oid must be non-zero"))?;
@@ -536,6 +537,7 @@ pub(crate) fn decode_seq_entry(obj: &MetaObject) -> Result<SequenceEntry> {
     binds_column_auto_id,
     current_val,
     called,
+    revision,
   })
 }
 

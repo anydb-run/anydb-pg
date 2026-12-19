@@ -240,6 +240,7 @@ async fn wait_phase(
     if Instant::now() >= deadline {
       return Err(format!("phase {phase:?} was not observed").into());
     }
+    ctx.engine.backend.set_yield_each_call(false);
     let job = active_job(ctx).await?;
     let index = index_meta(ctx).await?;
     let observed = match phase {
@@ -260,9 +261,11 @@ async fn wait_phase(
             .is_some_and(|i| i.state == IndexState::Public)
       }
     };
+    ctx.engine.backend.set_yield_each_call(true);
     if observed {
       return Ok(());
     }
+    ctx.engine.backend.cluster().grant_yield_call();
     yield_now().await;
   }
 }
@@ -288,6 +291,7 @@ async fn wait_recovered(ctx: &Ctx) -> TestResult {
 
 async fn run_phase(phase: Phase) -> TestResult {
   let ctx = setup().await?;
+  ctx.engine.backend.set_yield_each_call(true);
   let auth = ctx.auth.clone();
   let (done_tx, mut done_rx) = oneshot::channel();
   let task_engine = Rc::clone(&ctx.engine);
@@ -311,6 +315,7 @@ async fn run_phase(phase: Phase) -> TestResult {
   for _ in 0..16 {
     yield_now().await;
   }
+  ctx.engine.backend.set_yield_each_call(false);
   expire_table_lease(&ctx).await?;
 
   let cluster = ctx.engine.backend.cluster().clone();

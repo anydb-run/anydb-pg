@@ -356,8 +356,17 @@ fn partition_top_n_disables_paging_and_keeps_stage_two() -> Result<(), Error> {
     .ok_or(Error::InvalidPlan("missing partition top-N"))?;
   assert!(!topn.partition_by.is_empty());
 
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
-    .split(plan.root())?;
+  let ctx = SplitterCtx {
+    col_hint_li: vec![
+      ColumnHint::new(SqlType::Int8).with_not_null(),
+      ColumnHint::new(SqlType::Text),
+      ColumnHint::new(SqlType::Int8),
+      ColumnHint::new(SqlType::Float8),
+      ColumnHint::new(SqlType::Vector),
+    ],
+    ..SplitterCtx::default()
+  };
+  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root())?;
   let pushed = split
     .exec_li
     .iter()
@@ -383,7 +392,7 @@ fn vector_top_n_pushes_without_paging() -> Result<(), Error> {
   let schema = plain_schema()?;
   let plan = bind(
     &schema,
-    "SELECT id FROM plain ORDER BY emb <-> $1 ASC LIMIT 5",
+    "SELECT id FROM plain ORDER BY emb <-> emb ASC NULLS FIRST LIMIT 5",
   )?;
   let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
     .split(plan.root())?;

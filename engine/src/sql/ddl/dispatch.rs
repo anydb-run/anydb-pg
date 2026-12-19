@@ -265,6 +265,7 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
             binds_column_auto_id: false,
             current_val: start_val,
             called: false,
+            revision: 0,
           };
           pinned(|| {
             catalog_store::persist_sequence_row(

@@ -354,6 +354,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
       binds_column_auto_id: true,
       current_val: 0,
       called: false,
+      revision: 0,
     };
     catalog_store::persist_sequence_row(
       &engine.catalog.kv,

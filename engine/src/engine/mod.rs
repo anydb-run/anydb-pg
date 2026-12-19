@@ -197,6 +197,8 @@ pub struct SequenceEntry {
   pub current_val: i64,
   /// Whether `nextval` has already advanced once.
   pub called: bool,
+  /// Persisted revision of the durable cursor and options.
+  pub revision: u64,
 }
 
 /// One incremental privilege update of a single role on one object.
@@ -380,10 +382,7 @@ impl SubscriptionSyncState {
 
   /// Tables of `table_li` that still need the initial snapshot copy.
   #[must_use]
-  pub fn pending_table_li(
-    &self,
-    table_li: &[(String, String)],
-  ) -> Vec<(String, String)> {
+  pub fn pending_table_li(&self, table_li: &[(String, String)]) -> Vec<(String, String)> {
     table_li
       .iter()
       .filter(|(schema, table)| !self.is_table_ready(schema, table))
@@ -457,7 +456,10 @@ impl SubscriptionSyncState {
 }
 
 fn next_u8(raw: &[u8], pos: &mut usize) -> StdResult<u8, &'static str> {
-  let byte = raw.get(*pos).copied().ok_or("truncated subscription sync payload")?;
+  let byte = raw
+    .get(*pos)
+    .copied()
+    .ok_or("truncated subscription sync payload")?;
   *pos += 1;
   Ok(byte)
 }
@@ -471,7 +473,9 @@ fn next_u32(raw: &[u8], pos: &mut usize) -> StdResult<u32, &'static str> {
     .ok_or("truncated subscription sync payload")?;
   *pos = end;
   Ok(u32::from_be_bytes(
-    slice.try_into().map_err(|_| "truncated subscription sync payload")?,
+    slice
+      .try_into()
+      .map_err(|_| "truncated subscription sync payload")?,
   ))
 }
 
@@ -484,7 +488,9 @@ fn next_u64(raw: &[u8], pos: &mut usize) -> StdResult<u64, &'static str> {
     .ok_or("truncated subscription sync payload")?;
   *pos = end;
   Ok(u64::from_be_bytes(
-    slice.try_into().map_err(|_| "truncated subscription sync payload")?,
+    slice
+      .try_into()
+      .map_err(|_| "truncated subscription sync payload")?,
   ))
 }
 
@@ -573,6 +579,7 @@ pub(crate) struct SequenceSpecSig {
   pub increment_by: i64,
   pub min_value: i64,
   pub max_value: i64,
+  pub revision: u64,
 }
 
 impl SequenceSpecSig {
@@ -583,6 +590,7 @@ impl SequenceSpecSig {
       increment_by: entry.meta.increment,
       min_value: entry.meta.min_value,
       max_value: entry.meta.max_value,
+      revision: entry.revision,
     }
   }
 }
