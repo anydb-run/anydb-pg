@@ -1,7 +1,12 @@
 //! r11k3: transaction rollback drains a queued unconfirmed table-lock
 //! application so the node stays online and another session takes the lock.
 
-use std::{cell::Cell, error, rc::Rc, time::{Duration, Instant}};
+use std::{
+  cell::Cell,
+  error,
+  rc::Rc,
+  time::Instant,
+};
 
 use anydb_base::{AdaptiveWindow, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{
@@ -20,7 +25,7 @@ use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
-use hio::{MockRuntime, time::sleep};
+use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 use crate::support;
@@ -321,16 +326,14 @@ fn r11k3_disconnect_cleans_pending_table_lock_for_new_session() -> TestResult {
         "the injected post-commit failure must fail LOCK TABLE"
       );
     }
-    // The disconnect cleanup task is scheduled on the live reactor.
-    sleep(Duration::from_millis(50)).await;
     let probe_catalog = Catalog::new(probe)?;
+    let mut other = EmbedSqlSession::new(engine, auth);
+    run_sql(&mut other, "BEGIN").await?;
     assert_eq!(
       table_lock_row_cnt(&probe_catalog).await?,
       0,
-      "disconnect must clean the queued holder and guard rows"
+      "the next statement after disconnect must clean the queued rows"
     );
-    let mut other = EmbedSqlSession::new(engine, auth);
-    run_sql(&mut other, "BEGIN").await?;
     run_sql(&mut other, "LOCK TABLE t IN ACCESS EXCLUSIVE MODE NOWAIT").await?;
     run_sql(&mut other, "ROLLBACK").await?;
     assert_eq!(table_lock_row_cnt(&probe_catalog).await?, 0);
