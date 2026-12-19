@@ -100,7 +100,7 @@ async fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() ->
         ],
         dynamic_li: Vec::new(),
         binary: false,
-        frames: text_copy_frames(&[b"5\thello\\tworld\\npart1\n150\t\\N\n"]),
+        frames: text_copy_frames(&[b"5\thello\\tworld\\n", b"part1\n150\t\\N\n"]),
       },
     )
     .await?;
