@@ -265,7 +265,7 @@ pub(crate) fn row_from_tuple(tuple: &TupleData<'_>) -> Result<InboundRow> {
 }
 
 /// Identity column indices, rejecting a relation that has no identity at all.
-fn identity_index_li(relation: &InboundRelation) -> Result<Vec<usize>> {
+pub(crate) fn identity_index_li(relation: &InboundRelation) -> Result<Vec<usize>> {
   let key_index_li = relation.key_index_li();
   if key_index_li.is_empty() {
     return Err(Error::Protocol(format!(
@@ -310,6 +310,10 @@ pub(crate) fn key_row_from_old(relation: &InboundRelation, row: &InboundRow) -> 
   if row.value_li.len() == relation.col_li.len() {
     key_row_from_row(relation, row)
   } else {
+    let key_index_li = identity_index_li(relation)?;
+    if row.value_li.len() != key_index_li.len() {
+      return Err(Error::Protocol("key tuple width mismatch".into()));
+    }
     Ok(row.clone())
   }
 }

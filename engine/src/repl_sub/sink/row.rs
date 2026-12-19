@@ -178,6 +178,18 @@ pub(super) fn changed_col_li(
 }
 
 impl<B: KvClient> EmbedInboundSink<B> {
+  /// Resolves the non-empty replica-identity column indices of a relation.
+  fn identity_index_li(relation: &InboundRelation) -> ReplResult<Vec<usize>> {
+    let key_index_li = relation.key_index_li();
+    if key_index_li.is_empty() {
+      return Err(ReplError::Protocol(format!(
+        "relation {} has no replica identity",
+        relation.rel_id
+      )));
+    }
+    Ok(key_index_li)
+  }
+
   /// Establishes the updatability proof of one relation against one target
   /// table generation, rejecting a local key column absent from the source
   /// replica identity.
@@ -192,8 +204,9 @@ impl<B: KvClient> EmbedInboundSink<B> {
     {
       return Ok(proof.clone());
     }
-    let mut identity_col_li = Vec::with_capacity(relation.key_index_li().len());
-    for idx in relation.key_index_li() {
+    let key_index_li = Self::identity_index_li(relation)?;
+    let mut identity_col_li = Vec::with_capacity(key_index_li.len());
+    for idx in key_index_li {
       let rel_col = relation
         .col_li
         .get(idx)
@@ -434,7 +447,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
     row: &InboundRow,
     meta: &TableMeta,
   ) -> ReplResult<Vec<(ColId, OwnedDatum)>> {
-    let key_idx_li = relation.key_index_li();
+    let key_idx_li = Self::identity_index_li(relation)?;
     if row.value_li.len() == relation.col_li.len() {
       let mapped_li = decode_mapped_row(meta, relation, row, &self.oid_map)?;
       let mut out = Vec::with_capacity(key_idx_li.len());

@@ -8,7 +8,8 @@ use crate::{
   source::REPL_SOURCE_TAG,
   subscriber::decode::{
     InboundRelation, InboundRow, InboundSink, InboundValue, check_old_width, check_width, key_row,
-    key_row_from_old, relation_column, row_from_tuple, row_from_value_li, tuple_value_li,
+    key_row_from_old, identity_index_li, relation_column, row_from_tuple, row_from_value_li,
+    tuple_value_li,
   },
 };
 
@@ -166,6 +167,9 @@ impl InboundState {
       } => {
         let relation = self.require_relation(rel_id)?;
         check_width(relation, &tuple)?;
+        // Validate the replica identity for every update, including updates
+        // that need no unchanged-TOAST lookup.
+        let _ = identity_index_li(relation)?;
         let old_row = match old.as_ref() {
           Some(old) => {
             let tuple = old_tuple(old);
