@@ -95,7 +95,6 @@ async fn gib_scenario() -> Result<Outcome, Box<dyn error::Error>> {
     begin_hour: 10,
     end_hour: 11,
     confirmed_until_hour: 11,
-    opening_byte: 0,
   };
   let first = store
     .storage_usage(owner(org.org_id, db.db_id, 101), period, budget, &token)
@@ -182,7 +181,6 @@ async fn scenario(
     begin_hour: 10,
     end_hour: 11,
     confirmed_until_hour: 11,
-    opening_byte: 0,
   };
   let first = store
     .storage_usage(owner(org.org_id, db.db_id, 101), period, budget, &token)
@@ -281,7 +279,6 @@ fn rollback_does_not_bill_storage() -> TestResult {
           begin_hour: 10,
           end_hour: 11,
           confirmed_until_hour: 11,
-          opening_byte: 0,
         },
         budget,
         &token,
@@ -373,7 +370,6 @@ fn multi_page_owner_records_are_cleared_by_drop_table() -> TestResult {
           begin_hour: 10,
           end_hour: 11,
           confirmed_until_hour: 11,
-          opening_byte: 0,
         },
         budget,
         &token,
@@ -446,7 +442,6 @@ fn restart_does_not_double_bill_storage() -> TestResult {
       begin_hour: 10,
       end_hour: 11,
       confirmed_until_hour: 11,
-      opening_byte: 0,
     };
     let before = instance
       .engine()
@@ -522,7 +517,6 @@ fn concurrent_read_committed_update_locks_owner_record() -> TestResult {
       begin_hour: 10,
       end_hour: 11,
       confirmed_until_hour: 11,
-      opening_byte: 0,
     };
     let usage_a = store
       .storage_usage(owner(org.org_id, db.db_id, 101), period, budget, &token)
@@ -597,7 +591,6 @@ async fn matview_scenario(action: MatViewAction) -> Result<Outcome, Box<dyn erro
     begin_hour: 10,
     end_hour: 11,
     confirmed_until_hour: 11,
-    opening_byte: 0,
   };
   let first = store
     .storage_usage(owner(org.org_id, db.db_id, 101), period, budget, &token)
@@ -652,7 +645,6 @@ async fn rekey_scenario(rekey: bool) -> Result<Outcome, Box<dyn error::Error>> {
     begin_hour: 10,
     end_hour: 11,
     confirmed_until_hour: 11,
-    opening_byte: 0,
   };
   let first = store
     .storage_usage(owner(org.org_id, db.db_id, 101), period, budget, &token)
@@ -744,7 +736,6 @@ async fn index_scenario(action: IndexAction) -> Result<Outcome, Box<dyn error::E
     begin_hour: 10,
     end_hour: 11,
     confirmed_until_hour: 11,
-    opening_byte: 0,
   };
   let first = store
     .storage_usage(owner(org.org_id, db.db_id, 101), period, budget, &token)
@@ -886,7 +877,6 @@ async fn db_drop_scenario(drop_at_half_hour: bool) -> Result<Outcome, Box<dyn er
     begin_hour: 10,
     end_hour: 11,
     confirmed_until_hour: 11,
-    opening_byte: 0,
   };
   let first = store
     .storage_usage(owner(org.org_id, db.db_id, 101), period, budget, &token)
