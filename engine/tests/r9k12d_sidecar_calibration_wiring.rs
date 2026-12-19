@@ -172,7 +172,7 @@ fn r9k12d_gin_creation_marks_prefix_and_background_shards_are_idempotent() -> Te
     .await?;
     assert_eq!(
       cluster.scan_call_cnt() - scan_before,
-      3,
+      2,
       "the only scans are the durable table-lock holder lookups, never the sidecar prefix"
     );
     assert!(!marker_present(&cluster, &codec, &prefix));

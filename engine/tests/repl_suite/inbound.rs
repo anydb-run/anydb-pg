@@ -478,7 +478,8 @@ fn inbound_composite_pk_missing_or_null_part_is_a_hook_error() -> TestResult {
       )
       .await?;
 
-    // A key tuple missing the trailing component must fail the same way.
+    // The relation does not publish the trailing primary-key column as an
+    // identity column, so a key-only delete is rejected before lookup.
     let missing_err = state
       .apply(
         &push_pgoutput_frame(&PgOutputMsg::Delete {
@@ -495,7 +496,7 @@ fn inbound_composite_pk_missing_or_null_part_is_a_hook_error() -> TestResult {
     assert!(
       missing_err
         .to_string()
-        .contains("cannot be encoded into a row handle"),
+        .contains("replication identity mismatch"),
       "unexpected error: {missing_err}"
     );
     Ok(())

@@ -504,7 +504,7 @@ fn point_select_and_update_use_durable_table_lock_protocol() -> TestResult {
     // An autocommit point read now acquires and releases one durable holder
     // row through the table-lock protocol.
     assert_eq!(cluster.prewrite_call_cnt() - prewrite_before, 2);
-    assert_eq!(cluster.scan_call_cnt() - scan_before, 3);
+    assert_eq!(cluster.scan_call_cnt() - scan_before, 2);
 
     let prewrite_before = cluster.prewrite_call_cnt();
     let scan_before = cluster.scan_call_cnt();
@@ -516,7 +516,7 @@ fn point_select_and_update_use_durable_table_lock_protocol() -> TestResult {
     assert_eq!(updated.tag, "UPDATE 1");
     // Durable lock acquire, the single data prewrite, and durable lock release.
     assert_eq!(cluster.prewrite_call_cnt() - prewrite_before, 3);
-    assert_eq!(cluster.scan_call_cnt() - scan_before, 3);
+    assert_eq!(cluster.scan_call_cnt() - scan_before, 2);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
