@@ -119,7 +119,8 @@ impl<B: KvClient> BridgeCtx<'_, B> {
   }
 }
 
-mod dag;
+#[doc(hidden)]
+pub mod dag;
 mod plan;
 mod transition;
 

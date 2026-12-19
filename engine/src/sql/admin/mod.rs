@@ -24,7 +24,7 @@ pub(crate) use dml::AdminDmlReq;
 pub(crate) use error::admin_err_diag;
 pub(crate) use func::AdminFuncReq;
 pub(crate) use identity::admin_identity_of;
-pub(crate) use scan::{has_admin_view, preload_admin_rows};
+pub(crate) use scan::{has_admin_view, preload_admin_row_map};
 
 /// Extended-protocol description of an `anydb.*` DML or recovery statement.
 pub(in crate::sql) struct AdminStmtDesc {

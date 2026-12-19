@@ -172,9 +172,9 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
     let end_hour = eval_scalar(parsed, ExprAstId(arg_slice[4].0), param_li)?.as_u64()?;
     let row_li = if let Some(&raw_node) = arg_slice.get(5) {
       let json_str = eval_scalar(parsed, ExprAstId(raw_node.0), param_li)?;
-      let parsed_rows: Vec<RawUsageRowJson> =
+      let parsed_row_li: Vec<RawUsageRowJson> =
         sonic_rs::from_str(json_str.as_str()?).map_err(|err| admin_err_diag(err.into()))?;
-      parsed_rows
+      parsed_row_li
         .into_iter()
         .map(|item| {
           let target = if item.control {
@@ -203,7 +203,7 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
       .await
       .map_err(admin_err_diag)?;
 
-    let mut rows = vec![vec![
+    let mut row_li = vec![vec![
       OwnedDatum::Text(report.engine.as_str().into()),
       OwnedDatum::Int8(report.node_id as i64),
       OwnedDatum::Int4(report.recovered_commit_chunk_cnt as i32),
@@ -211,7 +211,7 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
       OwnedDatum::Bool(report.already_confirmed),
     ]];
     self.encode_flat_row_li(
-      &mut rows,
+      &mut row_li,
       Rc::new(USAGE_GAP_COL_LI.iter().map(|name| (*name).to_owned()).collect()),
       Rc::new(USAGE_GAP_TY_LI.to_vec()),
       Rc::new(vec![-1; 5]),

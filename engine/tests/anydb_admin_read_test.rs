@@ -9,6 +9,7 @@ use anydb_admin_core::{
   AdminIdentity, Bill, BillAdminSpi, BillStatus, Decimal, FrozenAdminSpi, GroupAdminSpi,
   OrgAdminSpi, Payment, UsageAdminSpi, UsageReading, UsageVersion, UserAdminSpi, UserBill,
 };
+use anydb_admin_core::spi::{BillPublishReq, DbCreateReq, UsageVersionReq};
 use anydb_base::{
   AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
@@ -201,34 +202,34 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
     assert_ne!(tenant_a_id, tenant_b_id);
 
     let receipt_a = plane
-      .db_create(
-        &plat,
-        DbRequest {
+      .db_create(DbCreateReq {
+        identity: &plat,
+        req: DbRequest {
           source: 10,
           binding: 101,
           namespace: 1,
           ticket: 9001,
         },
-        &TestPgEngine,
-        "app_a",
-        b"SCRAM-SHA-256:a",
-        TimeoutBudget::empty(),
-      )
+        engine: &TestPgEngine,
+        name: "app_a",
+        verifier: b"SCRAM-SHA-256:a",
+        budget: TimeoutBudget::empty(),
+      })
       .await?;
     let receipt_b = plane
-      .db_create(
-        &plat,
-        DbRequest {
+      .db_create(DbCreateReq {
+        identity: &plat,
+        req: DbRequest {
           source: 10,
           binding: 202,
           namespace: 1,
           ticket: 9002,
         },
-        &TestPgEngine,
-        "app_b",
-        b"SCRAM-SHA-256:b",
-        TimeoutBudget::empty(),
-      )
+        engine: &TestPgEngine,
+        name: "app_b",
+        verifier: b"SCRAM-SHA-256:b",
+        budget: TimeoutBudget::empty(),
+      })
       .await?;
 
     // Prepare PG catalog & SQL sessions for tenant A (OrgAdmin + ordinary DatabaseScoped user).
@@ -351,34 +352,34 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
       .await?;
 
     let ver_a: UsageVersion = plane
-      .confirmed_usage_version(
-        &plat,
-        tenant_a_id,
+      .confirmed_usage_version(UsageVersionReq {
+        identity: &plat,
+        org_id: tenant_a_id,
         month,
-        EngineKind::Pg,
-        receipt_a.resource.db_id,
-        TimeoutBudget::empty(),
-      )
+        engine: EngineKind::Pg,
+        db_id: receipt_a.resource.db_id,
+        budget: TimeoutBudget::empty(),
+      })
       .await?;
     let ver_b: UsageVersion = plane
-      .confirmed_usage_version(
-        &plat,
-        tenant_b_id,
+      .confirmed_usage_version(UsageVersionReq {
+        identity: &plat,
+        org_id: tenant_b_id,
         month,
-        EngineKind::Pg,
-        receipt_b.resource.db_id,
-        TimeoutBudget::empty(),
-      )
+        engine: EngineKind::Pg,
+        db_id: receipt_b.resource.db_id,
+        budget: TimeoutBudget::empty(),
+      })
       .await?;
 
     plane
-      .publish_bill(
-        &plat,
-        tenant_a_id,
+      .publish_bill(BillPublishReq {
+        identity: &plat,
+        org_id: tenant_a_id,
         month,
-        EngineKind::Pg,
-        receipt_a.resource.db_id,
-        &Bill {
+        engine: EngineKind::Pg,
+        db_id: receipt_a.resource.db_id,
+        bill: &Bill {
           status: BillStatus::Priced,
           usage_as_of_ms: mid_ms,
           usage_version: ver_a,
@@ -393,17 +394,17 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
           upstream: None,
           downstream: None,
         },
-        TimeoutBudget::empty(),
-      )
+        budget: TimeoutBudget::empty(),
+      })
       .await?;
     plane
-      .publish_bill(
-        &plat,
-        tenant_b_id,
+      .publish_bill(BillPublishReq {
+        identity: &plat,
+        org_id: tenant_b_id,
         month,
-        EngineKind::Pg,
-        receipt_b.resource.db_id,
-        &Bill {
+        engine: EngineKind::Pg,
+        db_id: receipt_b.resource.db_id,
+        bill: &Bill {
           status: BillStatus::Priced,
           usage_as_of_ms: mid_ms,
           usage_version: ver_b,
@@ -418,8 +419,8 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
           upstream: None,
           downstream: None,
         },
-        TimeoutBudget::empty(),
-      )
+        budget: TimeoutBudget::empty(),
+      })
       .await?;
 
     plane

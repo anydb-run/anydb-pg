@@ -6,6 +6,7 @@ use anydb_admin_core::{
   AdminIdentity, FrozenAdminSpi, GroupAdminSpi, MutationCommit, OrgAdminSpi, TiKvAdminPlane,
   UserAdminSpi,
 };
+use anydb_admin_core::spi::{DbCreateReq, UserBindReq, UserRotateReq};
 use anydb_base::{
   DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, SqlType, TimeoutBudget, Tso, UserId,
 };
@@ -33,6 +34,8 @@ use super::{
 };
 use crate::sql::{EmbedSqlSession, util};
 
+mod write;
+
 /// Maximum accepted cleartext password length for provisioned database logins.
 const DB_PASSWORD_MAX_LEN: usize = 1024;
 
@@ -43,6 +46,16 @@ pub(crate) struct AdminDmlReq<'a> {
   pub(crate) param_li: &'a [OwnedDatum],
   pub(crate) budget: TimeoutBudget,
   pub(crate) result_fmt_li: &'a [FormatCode],
+}
+
+struct AdminUpdateReq<'a, B: KvClient + Clone + 'static> {
+  plane: &'a TiKvAdminPlane<B>,
+  identity: &'a AdminIdentity,
+  table: &'a str,
+  set_pair_li: &'a [(String, ScalarVal)],
+  where_pair_li: &'a [(String, ScalarVal)],
+  merged: &'a [(String, ScalarVal)],
+  budget: TimeoutBudget,
 }
 
 enum AdminWriteOp<'a> {
@@ -77,7 +90,7 @@ impl AdminWriteOp<'_> {
   }
 }
 
-fn merge_pairs(a: &[(String, ScalarVal)], b: &[(String, ScalarVal)]) -> Vec<(String, ScalarVal)> {
+fn merge_pair_li(a: &[(String, ScalarVal)], b: &[(String, ScalarVal)]) -> Vec<(String, ScalarVal)> {
   let mut out = a.to_vec();
   for (k, v) in b {
     if !out.iter().any(|(ok, _)| ok == k) {
@@ -291,15 +304,15 @@ fn analyze_insert(
     ));
   }
   let default_col_li: Vec<&str> = spec.col_li.iter().map(|col| col.name).collect();
-  let (col_li, rows) = insert_shape(parsed, ins, &default_col_li)?;
+  let (col_li, row_li) = insert_shape(parsed, ins, &default_col_li)?;
   validate_col_list(spec, table, &col_li, insert_allowed(table), "INSERT")?;
-  if rows.len() > 1 {
+  if row_li.len() > 1 {
     return Err(pg_error(
       SQLSTATE_FEATURE_NOT_SUPPORTED,
       format!("multi-row INSERT on anydb.{table} is not supported; issue one row per statement"),
     ));
   }
-  Ok((col_li, rows))
+  Ok((col_li, row_li))
 }
 
 fn analyze_update(
@@ -486,9 +499,9 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
         let Some(spec) = relation_in(ANYDB_SCHEMA, &table) else {
           return Ok(None);
         };
-        let (col_li, rows) = analyze_insert(parsed, ins, &table, spec)?;
+        let (col_li, row_li) = analyze_insert(parsed, ins, &table, spec)?;
         let mut params = ParamTyCollector::new();
-        for row in &rows {
+        for row in &row_li {
           for (col, expr_id) in col_li.iter().zip(row) {
             let ty = col_type(spec, &table, col).ok_or_else(|| {
               pg_error(
@@ -619,61 +632,61 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
     let plane = self.engine.admin_plane();
     let returning_li = op.returning_li();
 
-    let mut out_rows = Vec::new();
+    let mut out_row_li = Vec::new();
     match op {
       AdminWriteOp::Insert(ins) => {
-        let (col_li, rows) = analyze_insert(parsed, ins, &table_name, spec)?;
-        let Some(expr_row) = rows.first() else {
+        let (col_li, row_li) = analyze_insert(parsed, ins, &table_name, spec)?;
+        let Some(expr_row) = row_li.first() else {
           return Err(pg_error(
             SQLSTATE_INVALID_PARAMETER_VALUE,
             "anydb INSERT requires at least one VALUES row",
           ));
         };
         let val_row = eval_insert_row(parsed, expr_row, param_li)?;
-        let pairs: Vec<(String, ScalarVal)> = col_li.into_iter().zip(val_row).collect();
+        let pair_li: Vec<(String, ScalarVal)> = col_li.into_iter().zip(val_row).collect();
         if let Some(row) = self
-          .exec_admin_insert(&plane, &identity, &table_name, &pairs, budget)
+          .exec_admin_insert(&plane, &identity, &table_name, &pair_li, budget)
           .await?
         {
-          out_rows.push(row);
+          out_row_li.push(row);
         }
       }
       AdminWriteOp::Update(upd) => {
         let (set_shape, where_shape_li) = analyze_update(parsed, upd, &table_name, spec)?;
-        let set_pairs = eval_expr_pair_li(parsed, &set_shape, param_li)?;
-        let where_pairs = eval_expr_pair_li(parsed, &where_shape_li, param_li)?;
-        let merged = merge_pairs(&set_pairs, &where_pairs);
+        let set_pair_li = eval_expr_pair_li(parsed, &set_shape, param_li)?;
+        let where_pair_li = eval_expr_pair_li(parsed, &where_shape_li, param_li)?;
+        let merged = merge_pair_li(&set_pair_li, &where_pair_li);
         if let Some(row) = self
-          .exec_admin_update(
-            &plane,
-            &identity,
-            &table_name,
-            &set_pairs,
-            &where_pairs,
-            &merged,
+          .exec_admin_update(AdminUpdateReq {
+            plane: &plane,
+            identity: &identity,
+            table: &table_name,
+            set_pair_li: &set_pair_li,
+            where_pair_li: &where_pair_li,
+            merged: &merged,
             budget,
-          )
+          })
           .await?
         {
-          out_rows.push(row);
+          out_row_li.push(row);
         }
       }
       AdminWriteOp::Delete(del) => {
         let where_shape_li = analyze_delete(parsed, del, &table_name, spec)?;
-        let where_pairs = eval_expr_pair_li(parsed, &where_shape_li, param_li)?;
+        let where_pair_li = eval_expr_pair_li(parsed, &where_shape_li, param_li)?;
         if let Some(row) = self
-          .exec_admin_delete(&plane, &identity, &table_name, &where_pairs, budget)
+          .exec_admin_delete(&plane, &identity, &table_name, &where_pair_li, budget)
           .await?
         {
-          out_rows.push(row);
+          out_row_li.push(row);
         }
       }
     }
 
-    let affected = out_rows.len();
+    let affected = out_row_li.len();
     if !returning_li.is_empty() {
       let (name_li, ty_li, mut projected) =
-        project_returning(parsed, spec, returning_li, out_rows)?;
+        project_returning(parsed, spec, returning_li, out_row_li)?;
       let tymod_li = vec![-1; ty_li.len()];
       self.encode_flat_row_li(
         &mut projected,
@@ -690,667 +703,4 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
     Ok(true)
   }
 
-  async fn exec_admin_insert(
-    &self,
-    plane: &TiKvAdminPlane<B>,
-    identity: &AdminIdentity,
-    table: &str,
-    pairs: &[(String, ScalarVal)],
-    budget: TimeoutBudget,
-  ) -> PgResult<Option<Vec<OwnedDatum>>> {
-    match table {
-      "org" => {
-        let source = require_col(pairs, "source")?.as_u64()?;
-        let binding = require_col(pairs, "binding")?.as_u64()?;
-        let org_id = plane
-          .org_ensure(identity, source, binding, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        self.notify_admin_org(org_id, Tso::ZERO);
-        let view = plane
-          .org_view(identity, org_id, budget)
-          .await
-          .map_err(admin_err_diag)?
-          .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "created org not found"))?;
-        Ok(Some(vec![
-          OwnedDatum::Int8(view.org_id as i64),
-          view
-            .source
-            .map_or(OwnedDatum::Null, |v| OwnedDatum::Int8(v as i64)),
-          view
-            .binding
-            .map_or(OwnedDatum::Null, |v| OwnedDatum::Int8(v as i64)),
-          OwnedDatum::Text(view.name.clone().into()),
-          OwnedDatum::Text(view.status_str().into()),
-        ]))
-      }
-      "db" => {
-        let opt_org = find_col(pairs, "org_id")
-          .map(ScalarVal::as_opt_u64)
-          .transpose()?
-          .flatten()
-          .map(OrgId::new);
-        let target_org = identity.resolve_org(opt_org).map_err(admin_err_diag)?;
-        let org_view = plane
-          .org_view(identity, target_org, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        let source = find_col(pairs, "source")
-          .map(ScalarVal::as_u64)
-          .transpose()?
-          .or_else(|| org_view.as_ref().and_then(|o| o.source))
-          .ok_or_else(|| {
-            pg_error(
-              SQLSTATE_INVALID_PARAMETER_VALUE,
-              "organization lacks source/binding; specify `source` and `binding`",
-            )
-          })?;
-        let binding = find_col(pairs, "binding")
-          .map(ScalarVal::as_u64)
-          .transpose()?
-          .or_else(|| org_view.as_ref().and_then(|o| o.binding))
-          .ok_or_else(|| {
-            pg_error(
-              SQLSTATE_INVALID_PARAMETER_VALUE,
-              "organization lacks source/binding; specify `source` and `binding`",
-            )
-          })?;
-        let namespace = find_col(pairs, "namespace")
-          .map(ScalarVal::as_u64)
-          .transpose()?
-          .unwrap_or(1);
-        let ticket = match find_col(pairs, "ticket") {
-          Some(v) => {
-            let ticket = v.as_u64()?;
-            if ticket == 0 {
-              return Err(pg_error(
-                SQLSTATE_INVALID_PARAMETER_VALUE,
-                "database ticket must be positive",
-              ));
-            }
-            ticket
-          }
-          None => self
-            .engine
-            .store
-            .tso
-            .tso()
-            .await
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?,
-        };
-        let engine_kind = match find_col(pairs, "engine") {
-          Some(v) => EngineKind::from_name(v.as_str()?)
-            .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown engine name"))?,
-          None => EngineKind::Pg,
-        };
-        if engine_kind != EngineKind::Pg {
-          return Err(pg_error(
-            SQLSTATE_FEATURE_NOT_SUPPORTED,
-            format!(
-              "engine `{}` is not supported for database provisioning",
-              engine_kind.as_str()
-            ),
-          ));
-        }
-        let name = require_col(pairs, "name")?.as_str()?;
-        let password = require_col(pairs, "password")?.as_str()?;
-        if password.is_empty() || password.len() > DB_PASSWORD_MAX_LEN {
-          return Err(pg_error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
-            "database password must be 1..=1024 bytes",
-          ));
-        }
-        let req = DbRequest {
-          source,
-          binding,
-          namespace,
-          ticket,
-        };
-        let receipt = plane
-          .db_create(
-            identity,
-            req,
-            &self.engine.admin_pg_engine(),
-            name,
-            password.as_bytes(),
-            budget,
-          )
-          .await
-          .map_err(admin_err_diag)?;
-        let receipt_org = receipt.resource.reservation.org_id;
-        self.notify_admin_org(receipt_org, Tso::ZERO);
-        let view = plane
-          .db_view(identity, receipt.resource.db_id, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        match view {
-          Some(v) => Ok(Some(vec![
-            OwnedDatum::Int8(v.db_id as i64),
-            OwnedDatum::Int8(v.org_id as i64),
-            OwnedDatum::Int8(v.namespace as i64),
-            OwnedDatum::Text(v.engine.as_str().into()),
-            OwnedDatum::Text(v.name.clone().into()),
-            OwnedDatum::Text(v.status_str().into()),
-            v.default_user
-              .map_or(OwnedDatum::Null, |u| OwnedDatum::Int8(u as i64)),
-          ])),
-          None => Ok(Some(vec![
-            OwnedDatum::Int8(receipt.resource.db_id.get() as i64),
-            OwnedDatum::Int8(receipt_org.get() as i64),
-            OwnedDatum::Int8(namespace as i64),
-            OwnedDatum::Text(engine_kind.as_str().into()),
-            OwnedDatum::Text(name.into()),
-            OwnedDatum::Text("unpublished".into()),
-            OwnedDatum::Int8(receipt.resource.user_id.get() as i64),
-          ])),
-        }
-      }
-      "org_user" => {
-        let opt_org = find_col(pairs, "org_id")
-          .map(ScalarVal::as_opt_u64)
-          .transpose()?
-          .flatten()
-          .map(OrgId::new);
-        let dedicated_db = find_col(pairs, "dedicated_db")
-          .map(ScalarVal::as_opt_u64)
-          .transpose()?
-          .flatten()
-          .map(DatabaseId::new);
-        let name = require_col(pairs, "name")?.as_str()?;
-        let (uid, commit) = plane
-          .user_create(identity, opt_org, name, dedicated_db, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        self.notify_admin_commit(commit);
-        let view = plane
-          .user_view(identity, uid, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        match view {
-          Some(u) => Ok(Some(vec![
-            OwnedDatum::Int8(u.user_id as i64),
-            OwnedDatum::Int8(u.org_id as i64),
-            OwnedDatum::Text(u.name.into()),
-            OwnedDatum::Bool(u.enabled),
-            OwnedDatum::Bool(u.effective),
-          ])),
-          None => Ok(Some(vec![
-            OwnedDatum::Int8(uid.get() as i64),
-            OwnedDatum::Int8(commit.org_id.get() as i64),
-            OwnedDatum::Text(name.into()),
-            OwnedDatum::Bool(false),
-            OwnedDatum::Bool(false),
-          ])),
-        }
-      }
-      "db_grant" => {
-        let opt_org = find_col(pairs, "org_id")
-          .map(ScalarVal::as_opt_u64)
-          .transpose()?
-          .flatten()
-          .map(OrgId::new);
-        let db_id = DatabaseId::new(require_col(pairs, "db_id")?.as_u64()?);
-        let user_id = UserId::new(require_col(pairs, "user_id")?.as_u64()?);
-        let commit = plane
-          .db_grant(identity, opt_org, db_id, user_id, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        self.notify_admin_commit(commit);
-        Ok(Some(vec![
-          OwnedDatum::Int8(commit.org_id.get() as i64),
-          OwnedDatum::Int8(db_id.get() as i64),
-          OwnedDatum::Int8(user_id.get() as i64),
-        ]))
-      }
-      "cpu_group" => {
-        let group_id = require_col(pairs, "group_id")?.as_u32()?;
-        let cpu_ms = require_col(pairs, "cpu_ms")?.as_u32()?;
-        plane
-          .set_group(identity, group_id, cpu_ms, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        Ok(Some(vec![
-          OwnedDatum::Int4(group_id as i32),
-          OwnedDatum::Int4(cpu_ms as i32),
-        ]))
-      }
-      "org_cpu_group" => {
-        let org_id = OrgId::new(require_col(pairs, "org_id")?.as_u64()?);
-        let group_id = require_col(pairs, "group_id")?.as_u32()?;
-        let inserted = plane
-          .grant_org_group(identity, org_id, group_id, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        if !inserted {
-          return Ok(None);
-        }
-        self.notify_admin_org(org_id, Tso::ZERO);
-        Ok(Some(vec![
-          OwnedDatum::Int8(org_id.get() as i64),
-          OwnedDatum::Int4(group_id as i32),
-        ]))
-      }
-      "user_cpu_group" => {
-        let opt_org = find_col(pairs, "org_id")
-          .map(ScalarVal::as_opt_u64)
-          .transpose()?
-          .flatten()
-          .map(OrgId::new);
-        let target_org = identity.resolve_org(opt_org).map_err(admin_err_diag)?;
-        let user_id = UserId::new(require_col(pairs, "user_id")?.as_u64()?);
-        let group_id = require_col(pairs, "group_id")?.as_u32()?;
-        let added = plane
-          .add_user_group(identity, opt_org, user_id, group_id, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        if !added {
-          return Ok(None);
-        }
-        self.notify_admin_org(target_org, Tso::ZERO);
-        Ok(Some(vec![
-          OwnedDatum::Int8(target_org.get() as i64),
-          OwnedDatum::Int8(user_id.get() as i64),
-          OwnedDatum::Int4(group_id as i32),
-        ]))
-      }
-      "account_frozen" => {
-        let login = require_col(pairs, "login")?.as_str()?;
-        let frozen = match find_col(pairs, "frozen") {
-          Some(v) => v.as_bool()?,
-          None => true,
-        };
-        let org_id = find_col(pairs, "org_id")
-          .map(ScalarVal::as_u64)
-          .transpose()?
-          .map(OrgId::new)
-          .unwrap_or(identity.org_id);
-        let changed = if frozen {
-          plane
-            .freeze_account(identity, login, org_id, budget)
-            .await
-            .map_err(admin_err_diag)?
-        } else {
-          plane
-            .unfreeze_account(identity, login, budget)
-            .await
-            .map_err(admin_err_diag)?
-        };
-        if !changed {
-          return Ok(None);
-        }
-        self.notify_admin_org(org_id, Tso::ZERO);
-        Ok(Some(vec![
-          OwnedDatum::Text(login.into()),
-          OwnedDatum::Bool(frozen),
-        ]))
-      }
-      "usage" => exec_usage_write(plane, identity, pairs, budget)
-        .await
-        .map(Some),
-      "bill" => exec_bill_write(plane, identity, pairs, budget)
-        .await
-        .map(Some),
-      "payment" => exec_payment_write(plane, identity, pairs, budget)
-        .await
-        .map(Some),
-      _ => Err(pg_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
-        format!("INSERT on anydb.{table} is not supported"),
-      )),
-    }
-  }
-
-  #[allow(clippy::too_many_arguments)]
-  async fn exec_admin_update(
-    &self,
-    plane: &TiKvAdminPlane<B>,
-    identity: &AdminIdentity,
-    table: &str,
-    set_pairs: &[(String, ScalarVal)],
-    where_pairs: &[(String, ScalarVal)],
-    merged: &[(String, ScalarVal)],
-    budget: TimeoutBudget,
-  ) -> PgResult<Option<Vec<OwnedDatum>>> {
-    match table {
-      "org" => {
-        let status = require_col(set_pairs, "status")?.as_str()?;
-        let suspended = match status.to_ascii_lowercase().as_str() {
-          "suspended" => true,
-          "active" => false,
-          other => {
-            return Err(pg_error(
-              SQLSTATE_INVALID_PARAMETER_VALUE,
-              format!("unsupported org status `{other}`"),
-            ));
-          }
-        };
-        let (source, binding) = match (
-          find_col(where_pairs, "source"),
-          find_col(where_pairs, "binding"),
-        ) {
-          (Some(s), Some(b)) => {
-            let source = s.as_u64()?;
-            let binding = b.as_u64()?;
-            if plane
-              .org_get(identity, source, binding, budget)
-              .await
-              .map_err(admin_err_diag)?
-              .is_none()
-            {
-              return Ok(None);
-            }
-            (source, binding)
-          }
-          _ => {
-            let org_id = OrgId::new(require_col(where_pairs, "org_id")?.as_u64()?);
-            let Some(view) = plane
-              .org_view(identity, org_id, budget)
-              .await
-              .map_err(admin_err_diag)?
-            else {
-              return Ok(None);
-            };
-            (
-              view.source.ok_or_else(|| {
-                pg_error(
-                  SQLSTATE_INVALID_PARAMETER_VALUE,
-                  "organization has no source binding",
-                )
-              })?,
-              view.binding.ok_or_else(|| {
-                pg_error(
-                  SQLSTATE_INVALID_PARAMETER_VALUE,
-                  "organization has no binding id",
-                )
-              })?,
-            )
-          }
-        };
-        let commit = plane
-          .org_set_suspended(identity, source, binding, suspended, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        self.notify_admin_commit(commit);
-        let view = plane
-          .org_view(identity, commit.org_id, budget)
-          .await
-          .map_err(admin_err_diag)?
-          .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "organization not found"))?;
-        Ok(Some(vec![
-          OwnedDatum::Int8(view.org_id as i64),
-          view
-            .source
-            .map_or(OwnedDatum::Null, |v| OwnedDatum::Int8(v as i64)),
-          view
-            .binding
-            .map_or(OwnedDatum::Null, |v| OwnedDatum::Int8(v as i64)),
-          OwnedDatum::Text(view.name.clone().into()),
-          OwnedDatum::Text(view.status_str().into()),
-        ]))
-      }
-      "org_user" => {
-        let opt_org = find_col(merged, "org_id")
-          .map(ScalarVal::as_opt_u64)
-          .transpose()?
-          .flatten()
-          .map(OrgId::new);
-        let uid = UserId::new(require_col(where_pairs, "user_id")?.as_u64()?);
-        let engine_kind = match find_col(set_pairs, "engine") {
-          Some(v) => EngineKind::from_name(v.as_str()?)
-            .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown engine name"))?,
-          None => EngineKind::Pg,
-        };
-        let Some(view) = plane
-          .user_view(identity, uid, budget)
-          .await
-          .map_err(admin_err_diag)?
-        else {
-          return Ok(None);
-        };
-        if let Some(org) = opt_org
-          && view.org_id != org.get()
-        {
-          return Ok(None);
-        }
-        let org_scope = Some(opt_org.unwrap_or(OrgId::new(view.org_id)));
-        if let Some(enabled_val) = find_col(set_pairs, "enabled") {
-          let commit = plane
-            .user_set_disabled(identity, org_scope, uid, !enabled_val.as_bool()?, budget)
-            .await
-            .map_err(admin_err_diag)?;
-          self.notify_admin_commit(commit);
-        } else if let Some(bind_role) = find_col(set_pairs, "role_id") {
-          let rid = RoleId::new(bind_role.as_u64()?);
-          let commit = plane
-            .user_bind(identity, org_scope, uid, engine_kind, rid, budget)
-            .await
-            .map_err(admin_err_diag)?;
-          self.notify_admin_commit(commit);
-        } else if let Some(pw) =
-          find_col(set_pairs, "password").or_else(|| find_col(set_pairs, "verifier"))
-        {
-          if engine_kind != EngineKind::Pg {
-            return Err(pg_error(
-              SQLSTATE_FEATURE_NOT_SUPPORTED,
-              format!(
-                "engine `{}` is not supported for credential rotation",
-                engine_kind.as_str()
-              ),
-            ));
-          }
-          let password = pw.as_str()?;
-          if password.is_empty() || password.len() > DB_PASSWORD_MAX_LEN {
-            return Err(pg_error(
-              SQLSTATE_INVALID_PARAMETER_VALUE,
-              "database password must be 1..=1024 bytes",
-            ));
-          }
-          let target_org = identity
-            .resolve_org(org_scope)
-            .map_err(admin_err_diag)?;
-          let roles = plane
-            .org_store()
-            .list_role_li(target_org, budget)
-            .await
-            .map_err(|err| admin_err_diag(err.into()))?;
-          let mut matched = roles
-            .into_iter()
-            .filter(|role| role.user_id == Some(uid) && role.engine == engine_kind);
-          let role = matched.next().ok_or_else(|| {
-            pg_error(
-              SQLSTATE_INVALID_PARAMETER_VALUE,
-              "no bound role found for user credential rotation",
-            )
-          })?;
-          if matched.next().is_some() {
-            return Err(pg_error(
-              SQLSTATE_INVALID_PARAMETER_VALUE,
-              "multiple bound roles found for user credential rotation",
-            ));
-          }
-          let commit = plane
-            .user_rotate(
-              identity,
-              org_scope,
-              &self.engine.admin_pg_engine(),
-              RoleId::new(role.role_id.get()),
-              password.as_bytes(),
-              budget,
-            )
-            .await
-            .map_err(admin_err_diag)?;
-          self.notify_admin_commit(commit);
-        }
-        let updated = plane
-          .user_view(identity, uid, budget)
-          .await
-          .map_err(admin_err_diag)?
-          .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "user not found"))?;
-        Ok(Some(vec![
-          OwnedDatum::Int8(updated.user_id as i64),
-          OwnedDatum::Int8(updated.org_id as i64),
-          OwnedDatum::Text(updated.name.into()),
-          OwnedDatum::Bool(updated.enabled),
-          OwnedDatum::Bool(updated.effective),
-        ]))
-      }
-      "cpu_group" => {
-        let group_id = require_col(where_pairs, "group_id")?.as_u32()?;
-        let cpu_ms = require_col(set_pairs, "cpu_ms")?.as_u32()?;
-        if plane
-          .get_group(group_id, budget)
-          .await
-          .map_err(admin_err_diag)?
-          .is_none()
-        {
-          return Ok(None);
-        }
-        plane
-          .set_group(identity, group_id, cpu_ms, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        Ok(Some(vec![
-          OwnedDatum::Int4(group_id as i32),
-          OwnedDatum::Int4(cpu_ms as i32),
-        ]))
-      }
-      "user_cpu_group" => Err(pg_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
-        "UPDATE on anydb.user_cpu_group is not supported; use DELETE + INSERT",
-      )),
-      "usage" => exec_usage_write(plane, identity, merged, budget)
-        .await
-        .map(Some),
-      "bill" => exec_bill_write(plane, identity, merged, budget)
-        .await
-        .map(Some),
-      "payment" => exec_payment_write(plane, identity, merged, budget)
-        .await
-        .map(Some),
-      _ => Err(pg_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
-        format!("UPDATE on anydb.{table} is not supported"),
-      )),
-    }
-  }
-
-  async fn exec_admin_delete(
-    &self,
-    plane: &TiKvAdminPlane<B>,
-    identity: &AdminIdentity,
-    table: &str,
-    where_pairs: &[(String, ScalarVal)],
-    budget: TimeoutBudget,
-  ) -> PgResult<Option<Vec<OwnedDatum>>> {
-    match table {
-      "db_grant" => {
-        let opt_org = find_col(where_pairs, "org_id")
-          .map(ScalarVal::as_opt_u64)
-          .transpose()?
-          .flatten()
-          .map(OrgId::new);
-        let db_id = DatabaseId::new(require_col(where_pairs, "db_id")?.as_u64()?);
-        let user_id = UserId::new(require_col(where_pairs, "user_id")?.as_u64()?);
-        let grant_li = plane
-          .db_grant_list(identity, opt_org, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        if !grant_li
-          .iter()
-          .any(|grant| grant.db_id == db_id.get() && grant.user_id == user_id.get())
-        {
-          return Ok(None);
-        }
-        let commit = plane
-          .db_revoke(identity, opt_org, db_id, user_id, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        self.notify_admin_commit(commit);
-        Ok(Some(vec![
-          OwnedDatum::Int8(commit.org_id.get() as i64),
-          OwnedDatum::Int8(db_id.get() as i64),
-          OwnedDatum::Int8(user_id.get() as i64),
-        ]))
-      }
-      "cpu_group" => {
-        let group_id = require_col(where_pairs, "group_id")?.as_u32()?;
-        let deleted = plane
-          .delete_group(identity, group_id, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        if !deleted {
-          return Ok(None);
-        }
-        Ok(Some(vec![
-          OwnedDatum::Int4(group_id as i32),
-          OwnedDatum::Null,
-        ]))
-      }
-      "org_cpu_group" => {
-        let org_id = OrgId::new(require_col(where_pairs, "org_id")?.as_u64()?);
-        let group_id = require_col(where_pairs, "group_id")?.as_u32()?;
-        let revoked = plane
-          .revoke_org_group(identity, org_id, group_id, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        if !revoked {
-          return Ok(None);
-        }
-        self.notify_admin_org(org_id, Tso::ZERO);
-        Ok(Some(vec![
-          OwnedDatum::Int8(org_id.get() as i64),
-          OwnedDatum::Int4(group_id as i32),
-        ]))
-      }
-      "user_cpu_group" => {
-        let opt_org = find_col(where_pairs, "org_id")
-          .map(ScalarVal::as_opt_u64)
-          .transpose()?
-          .flatten()
-          .map(OrgId::new);
-        let target_org = identity.resolve_org(opt_org).map_err(admin_err_diag)?;
-        let user_id = UserId::new(require_col(where_pairs, "user_id")?.as_u64()?);
-        let group_id = require_col(where_pairs, "group_id")?.as_u32()?;
-        let removed = plane
-          .remove_user_group(identity, opt_org, user_id, group_id, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        if !removed {
-          return Ok(None);
-        }
-        self.notify_admin_org(target_org, Tso::ZERO);
-        Ok(Some(vec![
-          OwnedDatum::Int8(target_org.get() as i64),
-          OwnedDatum::Int8(user_id.get() as i64),
-          OwnedDatum::Int4(group_id as i32),
-        ]))
-      }
-      "account_frozen" => {
-        let login = require_col(where_pairs, "login")?.as_str()?;
-        let frozen_org = plane
-          .get_frozen_org(identity, login, budget)
-          .await
-          .map_err(admin_err_diag)?
-          .map(OrgId::new);
-        let removed = plane
-          .unfreeze_account(identity, login, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        if !removed {
-          return Ok(None);
-        }
-        if let Some(org_id) = frozen_org {
-          self.notify_admin_org(org_id, Tso::ZERO);
-        }
-        Ok(Some(vec![
-          OwnedDatum::Text(login.into()),
-          OwnedDatum::Bool(false),
-        ]))
-      }
-      _ => Err(pg_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
-        format!("DELETE on anydb.{table} is not supported"),
-      )),
-    }
-  }
 }

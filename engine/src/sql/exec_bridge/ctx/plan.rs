@@ -1,7 +1,7 @@
 //! Query plan compilation and execution.
 
 use super::{dag::build_scan_dag_map, *};
-use crate::sql::admin::preload_admin_rows;
+use crate::sql::admin::preload_admin_row_map;
 
 /// Compiles and pulls one query plan through `TiKvPushdownSplitter` + `anydb_exec`.
 pub(crate) async fn execute_query_plan<B: KvClient>(
@@ -86,8 +86,8 @@ pub(crate) async fn prepare_exec_host<B: KvClient>(
   } else {
     None
   };
-  let admin_rows = pinned(|| preload_admin_rows(ctx, plan)).await?;
-  let sys_host = build_sys_host_if_needed_with_pl(ctx, plan, spi_cache.clone(), admin_rows);
+  let admin_row_map = pinned(|| preload_admin_row_map(ctx, plan)).await?;
+  let sys_host = build_sys_host_if_needed_with_pl(ctx, plan, spi_cache.clone(), admin_row_map);
   Ok((sys_host, spi_cache))
 }
 /// Compiles and pulls a shared query plan without cloning [`PlanIr`].

@@ -4,6 +4,7 @@ use anydb_admin_core::{
   AdminIdentity, Bill, BillAdminSpi, OrgAdminSpi, Payment, TiKvAdminPlane, UsageAdminSpi,
   UsageField, UsageReading,
 };
+use anydb_admin_core::spi::{BillPublishReq, UsageKeyReq, UsagePendingReq};
 use anydb_base::{DatabaseId, EngineKind, OrgId, OwnedDatum, TimeoutBudget};
 use anydb_kv::KvClient;
 use anydb_org::{BillingResource, DbReceipt, DbRequest};
@@ -133,18 +134,18 @@ fn check_optional<T: Copy + PartialEq>(field: &str, given: Option<T>, trusted: T
 pub(super) async fn exec_usage_write<B: KvClient + Clone + 'static>(
   plane: &TiKvAdminPlane<B>,
   identity: &AdminIdentity,
-  pairs: &[(String, ScalarVal)],
+  pair_li: &[(String, ScalarVal)],
   budget: TimeoutBudget,
 ) -> PgResult<Vec<OwnedDatum>> {
-  let org_val = require_col(pairs, "org_id")?.as_u64()?;
+  let org_val = require_col(pair_li, "org_id")?.as_u64()?;
   let org_id = OrgId::new(org_val);
-  let month = require_col(pairs, "month")?.as_u32()?;
-  let user_col = find_col(pairs, "user_id").and_then(|v| match v {
+  let month = require_col(pair_li, "month")?.as_u32()?;
+  let user_col = find_col(pair_li, "user_id").and_then(|v| match v {
     ScalarVal::Null => None,
     _ => Some(v),
   });
-  let field_str = require_col(pairs, "field")?.as_str()?;
-  let value_str = require_col(pairs, "value")?.as_str()?;
+  let field_str = require_col(pair_li, "field")?.as_str()?;
+  let value_str = require_col(pair_li, "value")?.as_str()?;
   let uf = parse_field(field_str)?;
 
   if user_col.is_some() {
@@ -214,20 +215,20 @@ pub(super) async fn exec_usage_write<B: KvClient + Clone + 'static>(
       ));
     }
     plane
-      .publish_pending_usage(
+      .publish_pending_usage(UsagePendingReq {
         identity,
         org_id,
         month,
-        uf.engine,
-        uf.db_id,
+        engine: uf.engine,
+        db_id: uf.db_id,
         name,
         source,
         budget,
-      )
+      })
       .await
       .map_err(admin_err_diag)?;
   } else {
-    let mut shares = payload.share_li.ok_or_else(|| {
+    let mut share_li = payload.share_li.ok_or_else(|| {
       pg_error(
         SQLSTATE_INVALID_PARAMETER_VALUE,
         "confirmed usage payload requires `share_li`",
@@ -247,15 +248,22 @@ pub(super) async fn exec_usage_write<B: KvClient + Clone + 'static>(
     check_optional("binding", payload.binding, reservation.binding)?;
     check_optional("namespace", payload.namespace, reservation.namespace)?;
     check_optional("ticket", payload.ticket, reservation.ticket)?;
-    shares.sort_by_key(|(uid, _)| *uid);
+    share_li.sort_by_key(|(uid, _)| *uid);
     plane
-      .publish_database_usage(identity, &receipt, month, &shares, budget)
+      .publish_database_usage(identity, &receipt, month, &share_li, budget)
       .await
       .map_err(admin_err_diag)?;
   }
 
   let manifest = plane
-    .get_usage_manifest(identity, Some(org_id), month, uf.engine, uf.db_id, budget)
+    .get_usage_manifest(UsageKeyReq {
+      identity,
+      org_id: Some(org_id),
+      month,
+      engine: uf.engine,
+      db_id: uf.db_id,
+      budget,
+    })
     .await
     .map_err(admin_err_diag)?;
   let out_val = match manifest {
@@ -274,17 +282,25 @@ pub(super) async fn exec_usage_write<B: KvClient + Clone + 'static>(
 pub(super) async fn exec_bill_write<B: KvClient + Clone + 'static>(
   plane: &TiKvAdminPlane<B>,
   identity: &AdminIdentity,
-  pairs: &[(String, ScalarVal)],
+  pair_li: &[(String, ScalarVal)],
   budget: TimeoutBudget,
 ) -> PgResult<Vec<OwnedDatum>> {
-  let org_id = OrgId::new(require_col(pairs, "org_id")?.as_u64()?);
-  let month = require_col(pairs, "month")?.as_u32()?;
-  let field_str = require_col(pairs, "field")?.as_str()?;
-  let value_str = require_col(pairs, "value")?.as_str()?;
+  let org_id = OrgId::new(require_col(pair_li, "org_id")?.as_u64()?);
+  let month = require_col(pair_li, "month")?.as_u32()?;
+  let field_str = require_col(pair_li, "field")?.as_str()?;
+  let value_str = require_col(pair_li, "value")?.as_str()?;
   let uf = parse_field(field_str)?;
   let bill: Bill = sonic_rs::from_str(value_str).map_err(|err| admin_err_diag(err.into()))?;
   let _ = plane
-    .publish_bill(identity, org_id, month, uf.engine, uf.db_id, &bill, budget)
+    .publish_bill(BillPublishReq {
+      identity,
+      org_id,
+      month,
+      engine: uf.engine,
+      db_id: uf.db_id,
+      bill: &bill,
+      budget,
+    })
     .await
     .map_err(admin_err_diag)?;
   let encoded = sonic_rs::to_string(&bill).map_err(|err| admin_err_diag(err.into()))?;
@@ -299,13 +315,13 @@ pub(super) async fn exec_bill_write<B: KvClient + Clone + 'static>(
 pub(super) async fn exec_payment_write<B: KvClient + Clone + 'static>(
   plane: &TiKvAdminPlane<B>,
   identity: &AdminIdentity,
-  pairs: &[(String, ScalarVal)],
+  pair_li: &[(String, ScalarVal)],
   budget: TimeoutBudget,
 ) -> PgResult<Vec<OwnedDatum>> {
-  let org_id = OrgId::new(require_col(pairs, "org_id")?.as_u64()?);
-  let month = require_col(pairs, "month")?.as_u32()?;
-  let field_str = require_col(pairs, "field")?.as_str()?;
-  let value_str = require_col(pairs, "value")?.as_str()?;
+  let org_id = OrgId::new(require_col(pair_li, "org_id")?.as_u64()?);
+  let month = require_col(pair_li, "month")?.as_u32()?;
+  let field_str = require_col(pair_li, "field")?.as_str()?;
+  let value_str = require_col(pair_li, "value")?.as_str()?;
   let payment: Payment = sonic_rs::from_str(value_str).map_err(|err| admin_err_diag(err.into()))?;
   if payment.transaction != field_str {
     return Err(pg_error(

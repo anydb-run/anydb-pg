@@ -285,7 +285,7 @@ pub(super) type UpdateShape = (Vec<ExprPair>, Vec<ExprPair>);
 /// Column indices, output names and output types for a `RETURNING` projection.
 pub(super) type ReturningSchema = (Vec<usize>, Vec<String>, Vec<SqlType>);
 /// Output schema and materialized rows for a `RETURNING` projection.
-pub(super) type ReturningRows = (Vec<String>, Vec<SqlType>, Vec<Vec<OwnedDatum>>);
+pub(super) type ReturningRowLi = (Vec<String>, Vec<SqlType>, Vec<Vec<OwnedDatum>>);
 
 pub(super) fn insert_shape(
   parsed: &Parsed<'_>,
@@ -298,7 +298,7 @@ pub(super) fn insert_shape(
       .map(|name| (*name).to_owned())
       .collect()
   } else {
-    let mut cols = Vec::with_capacity(ins.column_li.len());
+    let mut col_li = Vec::with_capacity(ins.column_li.len());
     for &id in parsed.arena.list_slice(ins.column_li) {
       let name = match parsed.arena.node(id) {
         Node::Ident(ident) => ident.as_str().to_ascii_lowercase(),
@@ -310,18 +310,18 @@ pub(super) fn insert_shape(
           ));
         }
       };
-      cols.push(name);
+      col_li.push(name);
     }
-    cols
+    col_li
   };
-  let InsertSource::Values(val_rows) = &ins.source else {
+  let InsertSource::Values(val_row_node_li) = &ins.source else {
     return Err(pg_error(
       SQLSTATE_INVALID_PARAMETER_VALUE,
       "anydb DML only supports INSERT ... VALUES",
     ));
   };
-  let mut out_li = Vec::with_capacity(val_rows.len());
-  for &row_id in parsed.arena.list_slice(*val_rows) {
+  let mut out_li = Vec::with_capacity(val_row_node_li.len());
+  for &row_id in parsed.arena.list_slice(*val_row_node_li) {
     let Node::Expr(Expr::Row { element_li, .. }) = parsed.arena.node(row_id) else {
       return Err(pg_error(
         SQLSTATE_INVALID_PARAMETER_VALUE,
@@ -358,10 +358,10 @@ pub(super) fn eval_insert_row(
 
 pub(super) fn eval_expr_pair_li(
   parsed: &Parsed<'_>,
-  pairs: &[ExprPair],
+  pair_li: &[ExprPair],
   param_li: &[OwnedDatum],
 ) -> PgResult<Vec<(String, ScalarVal)>> {
-  pairs
+  pair_li
     .iter()
     .map(|(col, expr_id)| Ok((col.clone(), eval_scalar(parsed, *expr_id, param_li)?)))
     .collect()
@@ -472,15 +472,15 @@ fn collect_where_conjunct(
   }
 }
 
-pub(super) fn find_col<'a>(pairs: &'a [(String, ScalarVal)], key: &str) -> Option<&'a ScalarVal> {
-  pairs.iter().find(|(k, _)| k == key).map(|(_, v)| v)
+pub(super) fn find_col<'a>(pair_li: &'a [(String, ScalarVal)], key: &str) -> Option<&'a ScalarVal> {
+  pair_li.iter().find(|(k, _)| k == key).map(|(_, v)| v)
 }
 
 pub(super) fn require_col<'a>(
-  pairs: &'a [(String, ScalarVal)],
+  pair_li: &'a [(String, ScalarVal)],
   key: &str,
 ) -> PgResult<&'a ScalarVal> {
-  find_col(pairs, key).ok_or_else(|| {
+  find_col(pair_li, key).ok_or_else(|| {
     pg_error(
       SQLSTATE_INVALID_PARAMETER_VALUE,
       format!("missing required column `{key}`"),
@@ -545,7 +545,7 @@ pub(super) fn project_returning(
   spec: &RelationSpec,
   returning_li: NodeList,
   row_li: Vec<Vec<OwnedDatum>>,
-) -> PgResult<ReturningRows> {
+) -> PgResult<ReturningRowLi> {
   if returning_li.is_empty() {
     return Ok((Vec::new(), Vec::new(), Vec::new()));
   }

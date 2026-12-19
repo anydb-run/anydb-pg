@@ -10,6 +10,7 @@ use anydb_admin_core::{
   AdminIdentity, Bill, BillAdminSpi, BillStatus, Decimal, FrozenAdminSpi, GroupAdminSpi,
   OrgAdminSpi, Payment, TiKvAdminPlane, UsageReading, UserAdminSpi, UserBill,
 };
+use anydb_admin_core::spi::{UsageKeyReq, UsageVersionReq};
 use anydb_base::{EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_org::{DEFAULT_ORG, seed_org_id};
@@ -459,14 +460,14 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
     )
     .await?;
     let ver = external_plane
-      .confirmed_usage_version(
-        &ext_plat,
-        tenant_org_id,
+      .confirmed_usage_version(UsageVersionReq {
+        identity: &ext_plat,
+        org_id: tenant_org_id,
         month,
-        EngineKind::Pg,
-        DatabaseId::new(shop_db_raw),
-        TimeoutBudget::empty(),
-      )
+        engine: EngineKind::Pg,
+        db_id: DatabaseId::new(shop_db_raw),
+        budget: TimeoutBudget::empty(),
+      })
       .await?;
 
     let bill = Bill {
@@ -496,14 +497,14 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
     .await?;
     assert_eq!(
       external_plane
-        .get_bill(
-          &ext_plat,
-          Some(tenant_org_id),
+        .get_bill(UsageKeyReq {
+          identity: &ext_plat,
+          org_id: Some(tenant_org_id),
           month,
-          EngineKind::Pg,
-          DatabaseId::new(shop_db_raw),
-          TimeoutBudget::empty()
-        )
+          engine: EngineKind::Pg,
+          db_id: DatabaseId::new(shop_db_raw),
+          budget: TimeoutBudget::empty(),
+        })
         .await?,
       Some(bill.clone())
     );
@@ -959,7 +960,14 @@ fn anydb_usage_write_validates_receipt_and_pending_semantics() -> TestResult {
     );
     assert!(
       external_plane
-        .get_usage_manifest(&ext_plat, Some(org_a), month, EngineKind::Pg, DatabaseId::new(db_b_raw), budget)
+        .get_usage_manifest(UsageKeyReq {
+          identity: &ext_plat,
+          org_id: Some(org_a),
+          month,
+          engine: EngineKind::Pg,
+          db_id: DatabaseId::new(db_b_raw),
+          budget,
+        })
         .await?
         .is_none()
     );
@@ -999,7 +1007,14 @@ fn anydb_usage_write_validates_receipt_and_pending_semantics() -> TestResult {
     assert_eq!(state, "22023", "unexpected error: {msg}");
     assert!(
       external_plane
-        .get_usage_manifest(&ext_plat, Some(org_a), month, EngineKind::Pg, db_a, budget)
+        .get_usage_manifest(UsageKeyReq {
+          identity: &ext_plat,
+          org_id: Some(org_a),
+          month,
+          engine: EngineKind::Pg,
+          db_id: db_a,
+          budget,
+        })
         .await?
         .is_none()
     );
@@ -1020,7 +1035,14 @@ fn anydb_usage_write_validates_receipt_and_pending_semantics() -> TestResult {
     )
     .await?;
     let pending = external_plane
-      .get_usage_manifest(&ext_plat, Some(org_a), month, EngineKind::Pg, db_a, budget)
+      .get_usage_manifest(UsageKeyReq {
+        identity: &ext_plat,
+        org_id: Some(org_a),
+        month,
+        engine: EngineKind::Pg,
+        db_id: db_a,
+        budget,
+      })
       .await?
       .expect("pending manifest");
     assert!(pending.usage.is_none());
@@ -1041,7 +1063,14 @@ fn anydb_usage_write_validates_receipt_and_pending_semantics() -> TestResult {
     )
     .await?;
     let confirmed = external_plane
-      .get_usage_manifest(&ext_plat, Some(org_a), month, EngineKind::Pg, db_a, budget)
+      .get_usage_manifest(UsageKeyReq {
+        identity: &ext_plat,
+        org_id: Some(org_a),
+        month,
+        engine: EngineKind::Pg,
+        db_id: db_a,
+        budget,
+      })
       .await?
       .expect("confirmed manifest");
     assert!(confirmed.usage.is_some());

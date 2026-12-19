@@ -8,6 +8,7 @@ use std::{error, rc::Rc};
 use anydb_admin_core::{
   AdminIdentity, OrgAdminSpi, UsageAdminSpi, UsageReading, UserAdminSpi,
 };
+use anydb_admin_core::spi::DbCreateReq;
 use anydb_base::{
   AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
@@ -109,34 +110,34 @@ fn usage_point_query_scans_only_target_key_range() -> TestResult {
     let org_a = plane.org_ensure(&plat, 10, 101, budget).await?;
     let org_b = plane.org_ensure(&plat, 10, 202, budget).await?;
     let receipt_a = plane
-      .db_create(
-        &plat,
-        DbRequest {
+      .db_create(DbCreateReq {
+        identity: &plat,
+        req: DbRequest {
           source: 10,
           binding: 101,
           namespace: 1,
           ticket: 9_101,
         },
-        &TestPgEngine,
-        "app_a",
-        b"SCRAM-SHA-256:a",
+        engine: &TestPgEngine,
+        name: "app_a",
+        verifier: b"SCRAM-SHA-256:a",
         budget,
-      )
+      })
       .await?;
     let receipt_b = plane
-      .db_create(
-        &plat,
-        DbRequest {
+      .db_create(DbCreateReq {
+        identity: &plat,
+        req: DbRequest {
           source: 10,
           binding: 202,
           namespace: 1,
           ticket: 9_202,
         },
-        &TestPgEngine,
-        "app_b",
-        b"SCRAM-SHA-256:b",
+        engine: &TestPgEngine,
+        name: "app_b",
+        verifier: b"SCRAM-SHA-256:b",
         budget,
-      )
+      })
       .await?;
     let (extra_uid, _) = plane
       .user_create(&plat, Some(org_a), "alice_a", None, budget)
@@ -176,19 +177,19 @@ fn usage_point_query_scans_only_target_key_range() -> TestResult {
       let binding = 300 + idx;
       plane.org_ensure(&plat, 10, binding, budget).await?;
       let receipt = plane
-        .db_create(
-          &plat,
-          DbRequest {
+        .db_create(DbCreateReq {
+          identity: &plat,
+          req: DbRequest {
             source: 10,
             binding,
             namespace: 1,
             ticket: 9_300 + idx,
           },
-          &TestPgEngine,
-          &format!("app_x{idx}"),
-          b"SCRAM-SHA-256:x",
+          engine: &TestPgEngine,
+          name: &format!("app_x{idx}"),
+          verifier: b"SCRAM-SHA-256:x",
           budget,
-        )
+        })
         .await?;
       for (target_month, as_of) in [(month, mid_ms), (202_504, next_mid_ms)] {
         let share = [(

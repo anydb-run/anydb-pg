@@ -17,7 +17,8 @@ use crate::{
 pub(crate) mod admin;
 pub(crate) mod ddl;
 pub(crate) mod dml_host;
-pub(crate) mod exec_bridge;
+#[doc(hidden)]
+pub mod exec_bridge;
 mod portal_stream;
 mod repl_pub;
 pub(crate) use tier2::SessionStmtTriggerReq;

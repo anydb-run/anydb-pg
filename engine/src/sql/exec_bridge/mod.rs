@@ -73,8 +73,10 @@ use crate::{
   },
 };
 
-mod analyze;
-mod ctx;
+#[doc(hidden)]
+pub mod analyze;
+#[doc(hidden)]
+pub mod ctx;
 mod ctx_key;
 mod diag;
 mod dml_correlated;

@@ -663,6 +663,18 @@ fn check_schema_usage_priv<B: KvClient>(
   ))
 }
 
+/// Test hook for temp-schema USAGE authorization with an explicit backend pid.
+#[doc(hidden)]
+pub fn check_temp_schema_usage<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  schema_id: SchemaId,
+  role_id_li: &[RoleId],
+  backend_pid: Option<u32>,
+) -> PgResult<()> {
+  check_schema_usage_priv(engine, auth, None, schema_id, role_id_li, backend_pid)
+}
+
 fn caller_role_li_with_public<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
@@ -674,71 +686,4 @@ fn caller_role_li_with_public<B: KvClient>(
     auth.role_name.as_str(),
     catalog,
   )
-}
-
-#[cfg(test)]
-mod tests {
-  use std::rc::Rc;
-
-  use anydb_base::{KeyspaceId, TimeoutCeiling};
-  use anydb_kv::KeyspaceCodec;
-  use anydb_kv_mock::{MockCluster, MockTiKvClient};
-  use anydb_pg_err::SQLSTATE_INSUFFICIENT_PRIVILEGE;
-  use anydb_plan::SchemaMeta;
-  use anydb_runtime::AnyDbConfig;
-  use hio::MockRuntime;
-  use hipstr::LocalHipStr;
-
-  use super::*;
-  use crate::{auth::auth_lookup, engine::PUBLIC_ROLE_ID};
-
-  #[test]
-  fn temp_schema_usage_allows_only_matching_backend_pid() {
-    let rt = MockRuntime::new().expect("mock runtime");
-    rt.block_on(async {
-      let cfg = AnyDbConfig::default();
-      let cluster = MockCluster::new();
-      let ks = cluster.add_keyspace(&cfg.keyspace);
-      let keyspace_id = KeyspaceId::new(ks.id.expect("ks id").min(0x00FF_FFFF)).expect("ks");
-      let engine = Rc::new(
-        EngineCtx::from_backend(
-          MockTiKvClient::new(cluster, KeyspaceCodec::new(keyspace_id, &cfg.keyspace)),
-          &cfg,
-        )
-        .expect("engine"),
-      );
-      let (org, db, role) = engine
-        .seed("t_org", "t_db", "t_role", TimeoutCeiling::default())
-        .await
-        .expect("seed");
-      let auth = auth_lookup(org, db, role).identity;
-      let owner_pid = u32::try_from(auth.role_id.get()).unwrap_or(101);
-      let other_pid = owner_pid.saturating_add(1);
-      let schema_id = temp_schema_id(owner_pid);
-      engine.catalog.dir.borrow_mut().insert_schema(
-        auth.org_id,
-        SchemaMeta {
-          schema_id,
-          db_id: auth.db_id,
-          name: LocalHipStr::from(format!("pg_temp_{owner_pid}")),
-          owner_role_id: auth.role_id,
-        },
-      );
-      let roles = [auth.role_id, PUBLIC_ROLE_ID];
-
-      // A different session owned by the exact same role (whose `role_id` matches `owner_pid`)
-      // must be denied `USAGE` on another session's `pg_temp_<pid>` schema.
-      let denied =
-        check_schema_usage_priv(&engine, &auth, None, schema_id, &roles, Some(other_pid))
-          .expect_err("sibling session must be denied access to another session temp schema");
-      assert_eq!(denied.sqlstate, SQLSTATE_INSUFFICIENT_PRIVILEGE);
-
-      let denied_none = check_schema_usage_priv(&engine, &auth, None, schema_id, &roles, None)
-        .expect_err("missing backend_pid and catalog must be denied");
-      assert_eq!(denied_none.sqlstate, SQLSTATE_INSUFFICIENT_PRIVILEGE);
-
-      check_schema_usage_priv(&engine, &auth, None, schema_id, &roles, Some(owner_pid))
-        .expect("owning session backend_pid must be allowed");
-    });
-  }
 }
