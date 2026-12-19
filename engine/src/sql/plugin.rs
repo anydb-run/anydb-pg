@@ -123,7 +123,7 @@ pub(crate) async fn reconcile_plugin_undo<B: KvClient>(
           if let Some((next_schema, next_object)) = next
             && (*next_schema, *next_object) != (*schema_id, *object_id)
           {
-            catalog_store::delete_c_func_row(
+            catalog_store::delete_ext_row(
               &engine.catalog.kv,
               scope.org_id,
               scope.db_id,
@@ -137,7 +137,7 @@ pub(crate) async fn reconcile_plugin_undo<B: KvClient>(
         }
         None => {
           if let Some((schema_id, object_id)) = next {
-            catalog_store::delete_c_func_row(
+            catalog_store::delete_ext_row(
               &engine.catalog.kv,
               scope.org_id,
               scope.db_id,
