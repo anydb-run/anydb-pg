@@ -14,6 +14,8 @@ use support::SimEngine;
 use crate::{encoded::run_row_li, support};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+type RawRow = Vec<Option<Vec<u8>>>;
+type RawTable = Vec<RawRow>;
 type TextRow = (String, String);
 
 const ROW_LI: [(i64, i64); 9] = [
@@ -104,7 +106,7 @@ impl Fixture {
   }
 }
 
-fn text_row_li(row_li: &[Vec<Option<Vec<u8>>>]) -> Vec<TextRow> {
+fn text_row_li(row_li: &RawTable) -> Vec<TextRow> {
   row_li
     .iter()
     .map(|row| {

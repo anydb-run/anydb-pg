@@ -17,6 +17,8 @@ use crate::{hnsw, mapping, support, worker};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type TestError = Box<dyn error::Error>;
+type RawRow = (Vec<u8>, Vec<u8>);
+type HandleMapping = (u8, Vec<u8>);
 
 /// Engine, session and KV probe handles of one isolated database.
 struct Fx {
@@ -79,7 +81,7 @@ fn marker_key(
 }
 
 /// Every marker row of one database.
-fn marker_li(fx: &Fx) -> Vec<(Vec<u8>, Vec<u8>)> {
+fn marker_li(fx: &Fx) -> Vec<RawRow> {
   let begin = anydb_catalog::hnsw_intent_db_prefix(fx.org_id.get(), fx.db_id.get());
   let Some(end) = strinc(&begin) else {
     return Vec::new();
@@ -135,7 +137,7 @@ fn forward_mapping(
   fx: &Fx,
   spec: &KvHnsw,
   node: u64,
-) -> Result<Option<(u8, Vec<u8>)>, TestError> {
+) -> Result<Option<HandleMapping>, TestError> {
   let mut key = spec.base_prefix()?;
   key.push(HANDLE_TAG);
   key.extend_from_slice(&biject64(node).to_be_bytes());

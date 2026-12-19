@@ -588,7 +588,7 @@ mod tests {
   fn dedup_compares_full_common_handle_payload() {
     let prefix = vec![b'p'; 512];
     let mut op_li = Vec::new();
-    for suffix in [b'1', b'2', b'1'] {
+    for suffix in *b"121" {
       let mut raw = prefix.clone();
       raw.push(suffix);
       op_li.push(pending(Handle::Common(raw)));

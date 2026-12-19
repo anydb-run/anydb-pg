@@ -12,6 +12,8 @@ use hio::MockRuntime;
 use crate::{encoded::run_row_li, support};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+type RawRow = Vec<Option<Vec<u8>>>;
+type RawTable = Vec<RawRow>;
 
 async fn session_of() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
@@ -22,7 +24,7 @@ async fn session_of() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::
   Ok(EmbedSqlSession::new(engine, lookup.identity))
 }
 
-fn text_cell_li(row_li: &[Vec<Option<Vec<u8>>>]) -> Vec<String> {
+fn text_cell_li(row_li: &RawTable) -> Vec<String> {
   row_li
     .iter()
     .map(|row| {

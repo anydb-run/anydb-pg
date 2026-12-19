@@ -22,10 +22,12 @@ use hio_sync::AbortSource;
 type TestError = Box<dyn error::Error>;
 type TestResult = Result<(), TestError>;
 type RawRow = (Vec<u8>, Vec<u8>);
+type RawDelete = (Vec<u8>, Option<Vec<u8>>);
+type TestEngine = (Rc<support::MockEngine>, MockCluster, KeyspaceCodec);
 
 fn engine_and_cluster(
   cfg: &AnyDbConfig,
-) -> Result<(Rc<support::MockEngine>, MockCluster, KeyspaceCodec), TestError> {
+) -> Result<TestEngine, TestError> {
   let (engine, cluster) = support::engine_parts(cfg).map_err(|err| err.to_string())?;
   let codec = support::resolve_keyspace(&cluster, cfg).map_err(|err| err.to_string())?;
   Ok((Rc::new(engine), cluster, codec))
@@ -66,7 +68,7 @@ fn marker_present(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u8]) -
 }
 
 fn remove_ownership(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u8]) -> TestResult {
-  let mut pair_li: Vec<(Vec<u8>, Option<Vec<u8>>)> =
+  let mut pair_li: Vec<RawDelete> =
     scan_raw(cluster, codec, &usage_owner_prefix(prefix))
       .into_iter()
       .map(|(key, _)| (codec.pack_key(&key), None))

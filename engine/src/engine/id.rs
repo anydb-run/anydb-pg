@@ -5,7 +5,7 @@
 //! expiry come from PD TSO timestamps, never from the caller's wall clock.
 
 use core::{future::ready, num::NonZeroU32};
-use std::sync::LazyLock;
+use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use anydb_catalog::{AdvisoryKind, AdvisoryLockId, LockMode, LockReq};
 use anydb_pg_sysview::{
@@ -16,6 +16,9 @@ use hio::Either;
 use super::*;
 use crate::sql::exec_bridge::EngineHooks;
 
+type NodeCoreMap = HashMap<(u64, u64), u64>;
+type NodeCoreGuard = MutexGuard<'static, NodeCoreMap>;
+
 /// Consumed control-plane watermark of every core in this process.
 ///
 /// Cores of one compute node run on separate pinned threads, so the node lease
@@ -25,18 +28,14 @@ use crate::sql::exec_bridge::EngineHooks;
   clippy::disallowed_types,
   reason = "node watermark registry spans the pinned cores of one compute node"
 )]
-static NODE_CORE_APPLIED: LazyLock<std::sync::Mutex<HashMap<(u64, u64), u64>>> =
-  LazyLock::new(|| std::sync::Mutex::new(HashMap::default()));
+static NODE_CORE_APPLIED: LazyLock<Mutex<NodeCoreMap>> =
+  LazyLock::new(|| Mutex::new(HashMap::default()));
 
 /// Locks the per-core watermark registry, recovering a poisoned lock.
-#[expect(
-  clippy::disallowed_types,
-  reason = "node watermark registry spans the pinned cores of one compute node"
-)]
-fn node_core_applied() -> std::sync::MutexGuard<'static, HashMap<(u64, u64), u64>> {
+fn node_core_applied() -> NodeCoreGuard {
   NODE_CORE_APPLIED
     .lock()
-    .unwrap_or_else(std::sync::PoisonError::into_inner)
+    .unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Consumed control-plane watermark recorded for one core, or zero.

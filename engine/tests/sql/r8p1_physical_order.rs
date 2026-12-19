@@ -12,6 +12,8 @@ use row::row_li;
 use crate::{pl_sql, review, row};
 
 type TestResult = Result<(), String>;
+type PermRow = (i64, Option<i64>);
+type PermSet = [PermRow; 4];
 
 async fn build() -> Result<EmbedSqlSession<MockTiKvClient>, String> {
   review::build("r8p1", "r8p1_db").await
@@ -330,7 +332,7 @@ fn r8p1_small_table_permutations_match_independent_sort() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
     let mut s = build().await?;
-    let permutations: [[(i64, Option<i64>); 4]; 6] = [
+    let permutations: [PermSet; 6] = [
       [(1, Some(20)), (2, Some(10)), (3, None), (4, Some(10))],
       [(1, Some(20)), (2, Some(10)), (4, Some(10)), (3, None)],
       [(2, Some(10)), (1, Some(20)), (3, None), (4, Some(10))],
@@ -338,14 +340,14 @@ fn r8p1_small_table_permutations_match_independent_sort() -> TestResult {
       [(4, Some(10)), (3, None), (2, Some(10)), (1, Some(20))],
       [(3, None), (2, Some(10)), (4, Some(10)), (1, Some(20))],
     ];
-    let sort_expected = |key: fn(&(i64, Option<i64>)) -> Option<i64>,
+    let sort_expected = |key: fn(&PermRow) -> Option<i64>,
                          desc: bool,
                          nulls_first: bool,
                          id_desc: bool,
                          skip: usize,
                          take: usize|
      -> Vec<String> {
-      let mut rows: Vec<(i64, Option<i64>)> = permutations[0].to_vec();
+      let mut rows: Vec<PermRow> = permutations[0].to_vec();
       rows.sort_by(|a, b| {
         let ka = key(a);
         let kb = key(b);

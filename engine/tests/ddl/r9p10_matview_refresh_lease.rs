@@ -15,6 +15,7 @@ use crate::{
 };
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+type RefreshFence = ([u8; 16], u64, u64);
 
 fn read_u32(payload: &[u8], pos: &mut usize) -> Result<u32, String> {
   let end = pos.checked_add(4).ok_or("offset overflow")?;
@@ -39,7 +40,7 @@ fn skip(payload: &[u8], pos: &mut usize, len: usize) -> Result<(), String> {
 /// Rewrites the trailing refresh fence of an encoded `SYS_META_VIEW` payload.
 fn rewrite_view_fence(
   payload: &[u8],
-  fence: Option<([u8; 16], u64, u64)>,
+  fence: Option<RefreshFence>,
 ) -> Result<Vec<u8>, String> {
   let mut pos = 0_usize;
   if payload.get(pos) != Some(&1) {

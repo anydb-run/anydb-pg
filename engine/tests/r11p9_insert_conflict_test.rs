@@ -11,7 +11,7 @@ use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{
   EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage,
   auth::auth_lookup,
-  engine::{SubscriptionSyncState, subscription_state_key},
+  engine::{SubTablePhase, SubscriptionSyncState, subscription_state_key},
 };
 use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, ExecOutput, SqlSessionSpi};
 use anydb_pg_repl::{InboundColumn, InboundRelation, InboundRow, InboundSink};
@@ -346,7 +346,7 @@ fn initial_copy_retry_skips_committed_batches_without_duplicate_inserts() -> Tes
       .ok_or("missing persisted copy phase")?;
     assert_eq!(
       state.table_phase("public", "cp"),
-      Some(anydb_pg_engine::engine::SubTablePhase::DataCopy)
+      Some(SubTablePhase::DataCopy)
     );
     sink.abort().await?;
 

@@ -22,6 +22,7 @@ use hio::time::sleep;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
+type RowCells<'a> = Vec<Option<&'a [u8]>>;
 type TestOutcome<T> = Result<T, Box<dyn error::Error>>;
 type EngineHandle = Rc<EngineCtx<MockTiKvClient>>;
 type FrameMsg = (u8, Vec<u8>);
@@ -169,7 +170,7 @@ fn discovery_reply(state: &ServerState, query: &str) -> Reply {
       (b'Z', b"I".to_vec()),
     ]);
   }
-  let rows: Vec<Vec<Option<&[u8]>>> = match state.scenario {
+  let rows: Vec<RowCells<'_>> = match state.scenario {
     Scenario::SingleFilter | Scenario::InterruptThenRecover => {
       vec![vec![Some(b"public"), Some(b"r11p5_t"), Some(b"id = 1")]]
     }

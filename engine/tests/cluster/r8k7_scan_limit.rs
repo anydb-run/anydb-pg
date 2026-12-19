@@ -24,6 +24,7 @@ use support::SimEngine;
 use crate::{shared_mock, stack::on_test_stack, support};
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
+type RawPair = (Vec<u8>, Vec<u8>);
 
 fn assert_bounded(limit_li: &[u32], label: &str) {
   assert!(!limit_li.is_empty(), "{label}: no scan request recorded");
@@ -45,7 +46,7 @@ fn slot_row(org_id: u64, db_id: u64, idx: usize) -> (Vec<u8>, Vec<u8>) {
 
 async fn put_pairs(
   catalog: &Catalog<MockTiKvClient>,
-  pair_li: &[(Vec<u8>, Vec<u8>)],
+  pair_li: &[RawPair],
 ) -> TestResult {
   for chunk in pair_li.chunks(200) {
     catalog.put_raw_li(chunk, TimeoutBudget::empty()).await?;
