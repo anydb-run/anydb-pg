@@ -4,10 +4,13 @@ use anydb_base::SqlType;
 use anydb_exec::DataRow;
 use anydb_kv::KvClient;
 use anydb_pg_parser::{Parsed, StmtId};
-use anydb_pg_proto::PgResult;
+use anydb_pg_proto::{PgResult, pg_error};
+use anydb_plan::PlanIr;
 use ihash::HashMap;
 
 use crate::sql::EmbedSqlSession;
+
+use super::text::{ReadOnlyViolation, ast_read_only_violation, plan_read_only_violation};
 
 mod ast;
 mod dml;
@@ -46,6 +49,47 @@ impl<B: KvClient> EmbedSqlSession<B> {
       || ["default_transaction_read_only", "transaction_read_only"]
         .into_iter()
         .any(|key| self.guc.map.get(key).is_some_and(|value| guc_on(value)))
+  }
+
+  /// Rejects a parsed read-only statement before execution.
+  pub(in crate::sql) fn check_read_only_ast(
+    &self,
+    parsed: &Parsed<'_>,
+    stmt_id: StmtId,
+  ) -> PgResult<()> {
+    if !self.admin_read_only() {
+      return Ok(());
+    }
+    Self::read_only_diag(ast_read_only_violation(parsed, stmt_id))
+  }
+
+  /// Rejects a bound plan that writes, row-locks or advances a sequence while
+  /// the session is read-only.
+  pub(in crate::sql) fn check_read_only_plan(&self, plan: &PlanIr) -> PgResult<()> {
+    if !self.admin_read_only() {
+      return Ok(());
+    }
+    Self::read_only_diag(plan_read_only_violation(plan))
+  }
+
+  fn read_only_diag(violation: Option<ReadOnlyViolation>) -> PgResult<()> {
+    let Some(violation) = violation else {
+      return Ok(());
+    };
+    Err(match violation {
+      ReadOnlyViolation::Write => pg_error(
+        "25006",
+        "cannot execute a write statement in a read-only transaction",
+      ),
+      ReadOnlyViolation::RowLock => pg_error(
+        "25006",
+        "cannot execute row locking in a read-only transaction",
+      ),
+      ReadOnlyViolation::Sequence(name) => pg_error(
+        "25006",
+        format!("cannot execute {name}() in a read-only transaction"),
+      ),
+    })
   }
 
   /// Describes one `anydb.*` DML or recovery statement for extended protocol

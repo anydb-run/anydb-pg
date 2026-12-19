@@ -320,6 +320,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
               entry
             }
           };
+          let checked = self.check_read_only_plan(&entry.plan);
+          self.abort_if_in_txn(checked).await?;
           let plan = Rc::clone(&entry.plan);
           let point_fast = entry.point_fast.clone();
           let point_update = entry.point_update.clone();

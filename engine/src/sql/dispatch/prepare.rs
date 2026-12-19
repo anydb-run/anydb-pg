@@ -274,15 +274,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
       Err(diag) => return Err(diag),
     };
-    if self.txn.read_only
-      && self.txn.state == TransactionStatus::InTransaction
-      && !matches!(entry.plan.stmt_kind(), StmtKind::Select)
-    {
-      return Err(pg_error(
-        "25006",
-        "cannot execute a write statement in a read-only transaction",
-      ));
-    }
+    self.check_read_only_plan(&entry.plan)?;
     let mut param_li = Self::coerce_execute_params(&entry.plan, arg_datum_li)?;
     let retry_param_li = param_li.clone();
     let mut outcome = self
@@ -305,6 +297,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     if outcome.is_err() && self.take_stale_schema_retry() {
       catalog = pinned(|| self.refresh_stale_catalog(budget)).await?;
       entry = self.prepared_entry(&name, &catalog)?;
+      self.check_read_only_plan(&entry.plan)?;
       param_li = Self::coerce_execute_params(&entry.plan, retry_param_li)?;
       self.reset_output();
       outcome = self

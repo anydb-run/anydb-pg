@@ -3,7 +3,8 @@
 use anydb_pg_parser::{DiscardKind, TransactionKind};
 
 use super::{
-  admin::AdminFuncReq, lock_table::lock_savepoint_name, prelude::*, tier2::Tier2ExecReq, *,
+  admin::AdminFuncReq, lock_table::lock_savepoint_name, prelude::*,
+  text::transaction_mode_read_only, tier2::Tier2ExecReq, *,
 };
 use crate::engine::temp_schema_name;
 
@@ -124,11 +125,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
 
       if let Some((parsed, stmt_id)) = stmt_entry {
-        if self.admin_read_only() && ast_writes(parsed, stmt_id) {
-          let diag = pg_error(
-            "25006",
-            "cannot execute a write statement in a read-only transaction",
-          );
+        if let Err(diag) = self.check_read_only_ast(parsed, stmt_id) {
           if self.txn.state == TransactionStatus::InTransaction {
             let _ = pinned(|| self.abort_statement()).await;
           }
@@ -283,7 +280,14 @@ impl<B: KvClient> EmbedSqlSession<B> {
               TransactionKind::Begin | TransactionKind::Start
             ) =>
           {
-            return pinned(|| self.exec_begin(text, budget)).await;
+            let res = pinned(|| self.exec_begin(text, budget)).await;
+            if res.is_ok()
+              && let Some(read_only) =
+                transaction_mode_read_only(&parsed.arena, txn_stmt.mode_li)
+            {
+              self.txn.read_only = read_only;
+            }
+            return res;
           }
           Stmt::Transaction(txn_stmt) if txn_stmt.kind == TransactionKind::Savepoint => {
             let res = pinned(|| self.exec_savepoint(text)).await;
