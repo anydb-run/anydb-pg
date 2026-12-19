@@ -10,6 +10,7 @@ use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_plan::{
   BindContext, CatalogSnapshotView, NoStatsCatalog, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_ORG_ID,
   PlanIr, PlanNode, RoleContext, SchemaMeta, TableSnapshot,
+  ir::{BoundValue, Slot},
   opt::{
     LocalExec, SplitterCtx, TiKvExec, TiKvPushdownSplitter, factor_or_predicates, reorder_join,
   },
@@ -227,6 +228,28 @@ fn join_on_li(plan: &PlanIr) -> Vec<ExprId> {
     .collect()
 }
 
+fn text_literals(plan: &PlanIr, root: ExprId) -> Vec<String> {
+  let mut out = Vec::new();
+  walk_expr(plan, root, &mut |_, node| {
+    if let ExprNode::Param(slot) = node
+      && let Some(Slot::Literal(BoundValue::Text(text))) = plan.slot_li.get(*slot as usize)
+    {
+      out.push(text.clone());
+    }
+  });
+  out
+}
+
+fn has_or(plan: &PlanIr, root: ExprId) -> bool {
+  let mut found = false;
+  walk_expr(plan, root, &mut |_, node| {
+    if matches!(node, ExprNode::Or(..)) {
+      found = true;
+    }
+  });
+  found
+}
+
 fn find_pred(plan: &PlanIr) -> Result<ExprId, Box<dyn error::Error>> {
   for node in &plan.node_li {
     if let PlanNode::Filter { pred, .. } = node {
@@ -244,9 +267,22 @@ fn q19_or_common_predicates_reach_lineitem_tikv_selection() -> TestResult {
   assert!(report.changed, "reorder must rewrite the Q19 join");
 
   let on_li = join_on_li(&plan);
+  let on = on_li
+    .iter()
+    .copied()
+    .find(|&on| is_join_key(&plan, on))
+    .ok_or("Join.on must expose p_partkey = l_partkey as a join key")?;
+  assert!(has_or(&plan, on), "Join.on must keep the cross-table OR");
+  let on_text = text_literals(&plan, on);
   assert!(
-    on_li.iter().any(|&on| is_join_key(&plan, on)),
-    "Join.on must expose p_partkey = l_partkey as a join key"
+    on_text.iter().any(|text| text.starts_with("Brand#")),
+    "remaining cross-table OR must keep branch-specific brand filters: {on_text:?}"
+  );
+  assert!(
+    !on_text
+      .iter()
+      .any(|text| text == "DELIVER IN PERSON" || text == "AIR REG"),
+    "common lineitem predicates must leave the cross-table OR: {on_text:?}"
   );
 
   let splitter = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default());
@@ -270,6 +306,20 @@ fn q19_or_common_predicates_reach_lineitem_tikv_selection() -> TestResult {
       .any(|&pred| count_func(&plan, pred, |id| id == FuncId::Rtrim) > 0),
     "lineitem TiKV Selection must carry bpchar Rtrim predicates: {selection:?}"
   );
+  let mut selection_text = Vec::new();
+  for &pred in selection {
+    selection_text.extend(text_literals(&plan, pred));
+  }
+  assert!(
+    selection_text.iter().any(|text| text == "DELIVER IN PERSON")
+      && selection_text.iter().any(|text| text == "AIR")
+      && selection_text.iter().any(|text| text == "AIR REG"),
+    "lineitem TiKV Selection must carry the shared ship predicates: {selection_text:?}"
+  );
+  assert!(
+    !selection_text.iter().any(|text| text.starts_with("Brand#")),
+    "lineitem TiKV Selection must not carry part-side filters: {selection_text:?}"
+  );
   assert!(
     !lineitem
       .plan
@@ -278,20 +328,6 @@ fn q19_or_common_predicates_reach_lineitem_tikv_selection() -> TestResult {
       .any(|local| matches!(local, LocalExec::LocalFilter { .. })),
     "lineitem must not keep a local filter: {:?}",
     lineitem.plan.local_li
-  );
-  let root_split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
-    .split(plan.root())?;
-  let local_pred_li: Vec<ExprId> = root_split
-    .local_li
-    .iter()
-    .flat_map(|local| match local {
-      LocalExec::LocalFilter { pred_li } => pred_li.clone(),
-      _ => Vec::new(),
-    })
-    .collect();
-  assert!(
-    local_pred_li.iter().any(|&pred| matches!(plan.expr_ir().node(pred), Some(ExprNode::Or(..)))),
-    "residual local predicate must contain the cross-table OR: {local_pred_li:?}"
   );
   Ok(())
 }
