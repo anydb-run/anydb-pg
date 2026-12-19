@@ -5,8 +5,10 @@
 //! context, the GIN host and the parent/child descriptor fan-out.
 
 use anydb_base::UserId;
-use anydb_ddl::DdlExecutor;
-use anydb_kv::KvClient;
+use anydb_ddl::{DdlExecutor, SafePointReq};
+use anydb_kv::{
+  GcBarrier, GcPd, GcState, KvClient, KvError, KvResult, PdClient, TxnSafePointAdvance,
+};
 
 use super::{
   alter_col::flush_alter_table_ext,
@@ -16,6 +18,74 @@ use super::{
   prelude::*,
 };
 use crate::engine::{IndexUsageSyncReq, SidecarKind, SidecarReconcileReq};
+
+/// PD control plane of one online index build.
+///
+/// A real node installs PD during boot; an injected static engine owns its GC
+/// control plane and leaves the handle unset, so barrier calls stay inert
+/// instead of failing every local build.
+pub(super) struct EnginePd<'a> {
+  pd: Option<&'a PdClient>,
+}
+
+impl<B: KvClient> EngineCtx<B> {
+  /// PD handle protecting history while this core backfills an index.
+  pub(super) fn index_pd(&self) -> EnginePd<'_> {
+    EnginePd {
+      pd: self.runtime.gc.as_deref(),
+    }
+  }
+}
+
+impl GcPd for EnginePd<'_> {
+  async fn get_gc_state(&self, keyspace_id: u32) -> KvResult<GcState> {
+    match self.pd {
+      Some(pd) => pd.get_gc_state(keyspace_id).await,
+      None => Ok(GcState::default()),
+    }
+  }
+
+  async fn advance_txn_safe_point(
+    &self,
+    keyspace_id: u32,
+    target: u64,
+  ) -> KvResult<TxnSafePointAdvance> {
+    match self.pd {
+      Some(pd) => pd.advance_txn_safe_point(keyspace_id, target).await,
+      None => Err(KvError::RegionError(
+        "injected engine has no PD GC control plane",
+      )),
+    }
+  }
+
+  async fn set_gc_barrier(
+    &self,
+    keyspace_id: u32,
+    barrier_id: &str,
+    barrier_ts: u64,
+    ttl_second: i64,
+  ) -> KvResult<GcBarrier> {
+    match self.pd {
+      Some(pd) => {
+        pd
+          .set_gc_barrier(keyspace_id, barrier_id, barrier_ts, ttl_second)
+          .await
+      }
+      None => Ok(GcBarrier {
+        barrier_id: barrier_id.to_owned(),
+        barrier_ts,
+        ttl_second,
+      }),
+    }
+  }
+
+  async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<()> {
+    match self.pd {
+      Some(pd) => pd.delete_gc_barrier(keyspace_id, barrier_id).await,
+      None => Ok(()),
+    }
+  }
+}
 
 /// Inputs of one `CREATE INDEX` executor run.
 pub(super) struct IndexExecReq<'a, B: KvClient> {
@@ -424,6 +494,7 @@ async fn build_one<B: KvClient>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::Cre
     hnsw_target,
     is_gin,
   } = req;
+  let pd = engine.index_pd();
   let build = if is_gin {
     let alloc = gin_alloc.ok_or_else(|| {
       pg_error(
@@ -439,9 +510,12 @@ async fn build_one<B: KvClient>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::Cre
         index,
         handle_col(meta),
         1_024,
-        IndexBuildReq {
-          call,
-          gin: &mut host,
+        SafePointReq {
+          pd: &pd,
+          req: IndexBuildReq {
+            call,
+            gin: &mut host,
+          },
         },
       )
       .await
@@ -452,12 +526,21 @@ async fn build_one<B: KvClient>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::Cre
         index,
         handle_col(meta),
         1_024,
-        HnswBuildCall { call, target },
+        SafePointReq {
+          pd: &pd,
+          req: HnswBuildCall { call, target },
+        },
       )
       .await
   } else {
     executor
-      .create_index(meta, index, handle_col(meta), 1_024, call)
+      .create_index(
+        meta,
+        index,
+        handle_col(meta),
+        1_024,
+        SafePointReq { pd: &pd, req: call },
+      )
       .await
   };
   let report = match build {

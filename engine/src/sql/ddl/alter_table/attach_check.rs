@@ -1,6 +1,7 @@
 //! Partition attach validation, rekey and index backfill helpers.
 
 use anydb_base::UserId;
+use anydb_ddl::SafePointReq;
 
 use super::*;
 use crate::engine::{SidecarKind, SidecarReconcileReq};
@@ -343,6 +344,7 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   let abort_source = AbortSource::new();
   let abort = abort_source.token();
+  let pd = engine.index_pd();
   let call = DdlCall {
     budget,
     abort: &abort,
@@ -408,9 +410,12 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
             child_idx,
             handle_col(&meta_snapshot),
             1_024,
-            IndexBuildReq {
-              call,
-              gin: &mut host,
+            SafePointReq {
+              pd: &pd,
+              req: IndexBuildReq {
+                call,
+                gin: &mut host,
+              },
             },
           )
           .await
@@ -422,11 +427,14 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
             child_idx,
             handle_col(&meta_snapshot),
             1_024,
-            HnswBuildCall {
-              call,
-              target: HnswBuildTarget {
-                phys_table_id: parent_meta.phys_table_id,
-                scope_id: parent_meta.scope_id,
+            SafePointReq {
+              pd: &pd,
+              req: HnswBuildCall {
+                call,
+                target: HnswBuildTarget {
+                  phys_table_id: parent_meta.phys_table_id,
+                  scope_id: parent_meta.scope_id,
+                },
               },
             },
           )
@@ -439,7 +447,7 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
             child_idx,
             handle_col(&meta_snapshot),
             1_024,
-            call,
+            SafePointReq { pd: &pd, req: call },
           )
           .await
       }
