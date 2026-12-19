@@ -4,7 +4,7 @@ use anydb_base::{LockStrength, LockWait};
 
 use super::{
   row::{
-    apply_image_to_pairs, changed_col_li, image_of_pairs, pk_handle_optional,
+    IdentityProof, apply_image_to_pairs, changed_col_li, image_of_pairs, pk_handle_optional,
   },
   *,
 };
@@ -29,6 +29,16 @@ struct LockedOldRow {
   parent_handle: Handle,
   raw: Vec<u8>,
   pairs: Vec<(ColId, OwnedDatum)>,
+}
+
+/// Inputs of one locked old-row lookup under an established identity proof.
+struct TargetLookup<'a> {
+  relation: &'a InboundRelation,
+  parent: &'a TableMeta,
+  parent_proof: &'a IdentityProof,
+  store: &'a TableStore,
+  probe_row: &'a InboundRow,
+  leaf_li: Option<&'a [(TableMeta, TableStore)]>,
 }
 
 impl<B: KvClient> EmbedInboundSink<B> {
@@ -117,24 +127,27 @@ impl<B: KvClient> EmbedInboundSink<B> {
 
   /// Locates and locks the target row of one replicated update or delete by
   /// its replica identity before any trigger or index work runs.
-  async fn lock_target_row(
-    &mut self,
-    relation: &InboundRelation,
-    parent: &TableMeta,
-    store: &TableStore,
-    probe_row: &InboundRow,
-    leaf_li: Option<&[(TableMeta, TableStore)]>,
-  ) -> ReplResult<Option<LockedOldRow>> {
-    let has_pk = pk_col_li(parent).is_some();
-    let parent_handle_opt = has_pk
-      .then(|| self.extract_handle_from_row(relation, probe_row, parent))
-      .transpose()?;
+  async fn lock_target_row(&mut self, lookup: TargetLookup<'_>) -> ReplResult<Option<LockedOldRow>> {
+    let TargetLookup {
+      relation,
+      parent,
+      parent_proof,
+      store,
+      probe_row,
+      leaf_li,
+    } = lookup;
+    let parent_handle_opt = if parent_proof.has_pk() {
+      Some(self.identity_handle(relation, probe_row, parent, parent_proof)?)
+    } else {
+      None
+    };
     let txn_rc = self.ensure_txn_rc().await?;
     let mut txn = txn_rc.lock().await;
     if let Some(leaf_li) = leaf_li {
       for (idx, (leaf_meta, leaf_store)) in leaf_li.iter().enumerate() {
-        let handle = if has_pk {
-          self.extract_handle_from_row(relation, probe_row, leaf_meta)?
+        let leaf_proof = self.identity_proof(relation, leaf_meta)?;
+        let handle = if leaf_proof.has_pk() {
+          self.identity_handle(relation, probe_row, leaf_meta, &leaf_proof)?
         } else {
           let Some((handle, _)) = self
             .find_identity_row(relation, probe_row, leaf_meta, leaf_store, &mut txn)
@@ -277,6 +290,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
     let saved = self.push_row_savepoint(runner).await?;
     let outcome: ReplResult<()> = async {
       let (meta, store) = self.target_table(relation)?;
+      let proof = self.identity_proof(relation, &meta)?;
       let partitioned = self
         .tier2
         .is_partitioned(self.org_id, self.db_id, meta.table_id);
@@ -287,11 +301,14 @@ impl<B: KvClient> EmbedInboundSink<B> {
       };
       let Some(locked) = self
         .lock_target_row(
-          relation,
-          &meta,
-          &store,
-          old.unwrap_or(row),
-          partitioned.then_some(leaf_li.as_slice()),
+          TargetLookup {
+            relation,
+            parent: &meta,
+            parent_proof: &proof,
+            store: &store,
+            probe_row: old.unwrap_or(row),
+            leaf_li: partitioned.then_some(leaf_li.as_slice()),
+          },
         )
         .await?
       else {
@@ -428,6 +445,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
     let saved = self.push_row_savepoint(runner).await?;
     let outcome: ReplResult<()> = async {
       let (meta, store) = self.target_table(relation)?;
+      let proof = self.identity_proof(relation, &meta)?;
       let partitioned = self
         .tier2
         .is_partitioned(self.org_id, self.db_id, meta.table_id);
@@ -438,11 +456,14 @@ impl<B: KvClient> EmbedInboundSink<B> {
       };
       let Some(locked) = self
         .lock_target_row(
-          relation,
-          &meta,
-          &store,
-          key,
-          partitioned.then_some(leaf_li.as_slice()),
+          TargetLookup {
+            relation,
+            parent: &meta,
+            parent_proof: &proof,
+            store: &store,
+            probe_row: key,
+            leaf_li: partitioned.then_some(leaf_li.as_slice()),
+          },
         )
         .await?
       else {

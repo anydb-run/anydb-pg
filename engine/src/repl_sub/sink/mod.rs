@@ -298,6 +298,8 @@ pub struct EmbedInboundSink<B: KvClient = TiKvClient> {
   pending_commit: Option<PendingCommit>,
   /// Whether the durable pending record was checked by this sink.
   pending_checked: bool,
+  /// Updatability proofs keyed by `(relation OID, target table id)`.
+  identity_proof_map: HashMap<(u32, TableId), row::IdentityProof>,
 }
 
 impl<B: KvClient> Drop for EmbedInboundSink<B> {
@@ -338,6 +340,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       copy_ctx: None,
       pending_commit: None,
       pending_checked: false,
+      identity_proof_map: HashMap::default(),
     }
   }
 
@@ -1282,6 +1285,9 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
 
   async fn relation(&mut self, relation: &InboundRelation) -> ReplResult<()> {
     self.rel_table.insert(relation.rel_id, relation.clone());
+    self
+      .identity_proof_map
+      .retain(|(rel_id, _), _| *rel_id != relation.rel_id);
     Ok(())
   }
 
@@ -1357,16 +1363,20 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
     key: &InboundRow,
   ) -> ReplResult<Option<InboundRow>> {
     let (meta, store) = self.target_table(relation)?;
-    let has_pk = pk_col_li(&meta).is_some();
+    let proof = self.identity_proof(relation, &meta)?;
     if self
       .tier2
       .is_partitioned(self.org_id, self.db_id, meta.table_id)
     {
       let leaf_li = self.leaf_table_li(meta.table_id)?;
+      let mut leaf_proof_li = Vec::with_capacity(leaf_li.len());
+      for (leaf_meta, _) in &leaf_li {
+        leaf_proof_li.push(self.identity_proof(relation, leaf_meta)?);
+      }
       let txn_rc = self.ensure_txn_rc().await?;
       let mut txn = txn_rc.lock().await;
-      if !has_pk {
-        for (leaf_meta, leaf_store) in &leaf_li {
+      for ((leaf_meta, leaf_store), leaf_proof) in leaf_li.iter().zip(&leaf_proof_li) {
+        if !leaf_proof.has_pk() {
           if let Some((_, pairs)) = self
             .find_identity_row(relation, key, leaf_meta, leaf_store, &mut txn)
             .await?
@@ -1375,14 +1385,9 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
               relation, leaf_meta, &pairs,
             )?));
           }
+          continue;
         }
-        return Ok(None);
-      }
-      let handle_li: Vec<Handle> = leaf_li
-        .iter()
-        .map(|(leaf_meta, _)| self.extract_handle_from_row(relation, key, leaf_meta))
-        .collect::<ReplResult<_>>()?;
-      for ((leaf_meta, leaf_store), leaf_handle) in leaf_li.iter().zip(handle_li) {
+        let leaf_handle = self.identity_handle(relation, key, leaf_meta, leaf_proof)?;
         let proj = leaf_store.full_projection();
         if let Some(stored) = leaf_store
           .get(&mut *txn, &leaf_handle, &proj)
@@ -1396,7 +1401,7 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
       }
       return Ok(None);
     }
-    if !has_pk {
+    if !proof.has_pk() {
       let txn_rc = self.ensure_txn_rc().await?;
       let mut txn = txn_rc.lock().await;
       let Some((_, pairs)) = self
@@ -1407,7 +1412,7 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
       };
       return Ok(Some(Self::encode_inbound_row(relation, &meta, &pairs)?));
     }
-    let handle = self.extract_handle_from_row(relation, key, &meta)?;
+    let handle = self.identity_handle(relation, key, &meta, &proof)?;
     let proj = store.full_projection();
     let txn_rc = self.ensure_txn_rc().await?;
     let mut txn = txn_rc.lock().await;

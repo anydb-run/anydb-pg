@@ -4,6 +4,26 @@ use crate::sql::dml_host::col_value;
 
 use super::*;
 
+/// Proof that a source relation identity covers every local key column of a
+/// target table generation.
+#[derive(Debug, Clone)]
+pub(super) struct IdentityProof {
+  /// Target table schema generation the proof was established for.
+  pub(super) table_version: u64,
+  /// Target columns receiving the source replica-identity tuple.
+  pub(super) identity_col_li: Vec<ColId>,
+  /// Local primary-key columns, all covered by `identity_col_li`.
+  pub(super) pk_col_li: Option<Vec<ColId>>,
+}
+
+impl IdentityProof {
+  /// Whether the target table addresses rows by a declared primary key.
+  #[inline]
+  pub(super) fn has_pk(&self) -> bool {
+    self.pk_col_li.is_some()
+  }
+}
+
 /// Encodes the declared primary key of one inbound row when the table has one.
 ///
 /// A declared primary key that cannot be encoded is a replication fault: a
@@ -120,6 +140,85 @@ pub(super) fn changed_col_li(
 }
 
 impl<B: KvClient> EmbedInboundSink<B> {
+  /// Establishes the updatability proof of one relation against one target
+  /// table generation, rejecting a local key column absent from the source
+  /// replica identity.
+  pub(super) fn identity_proof(
+    &mut self,
+    relation: &InboundRelation,
+    meta: &TableMeta,
+  ) -> ReplResult<IdentityProof> {
+    let key = (relation.rel_id, meta.table_id);
+    if let Some(proof) = self.identity_proof_map.get(&key)
+      && proof.table_version == meta.table_version
+    {
+      return Ok(proof.clone());
+    }
+    let mut identity_col_li = Vec::with_capacity(relation.key_index_li().len());
+    for idx in relation.key_index_li() {
+      let rel_col = relation
+        .col_li
+        .get(idx)
+        .ok_or_else(|| ReplError::Protocol(String::from("missing identity column descriptor")))?;
+      let target = target_column(meta, relation, &rel_col.name)?;
+      identity_col_li.push(target.col_id);
+    }
+    let pk_col_li = pk_col_li(meta).map(<[ColId]>::to_vec);
+    if let Some(pk_li) = &pk_col_li {
+      for &cid in pk_li {
+        if !identity_col_li.contains(&cid) {
+          let name = meta
+            .column(cid)
+            .map_or("<unknown>", |column| column.name.as_str());
+          return Err(ReplError::Hook(format!(
+            "replication identity mismatch on \"{}\": local key column \"{}\" is not a source replica-identity column",
+            meta.name, name
+          )));
+        }
+      }
+    }
+    let proof = IdentityProof {
+      table_version: meta.table_version,
+      identity_col_li,
+      pk_col_li,
+    };
+    self.identity_proof_map.insert(key, proof.clone());
+    Ok(proof)
+  }
+
+  /// Encodes a local primary-key handle from an inbound identity tuple only.
+  ///
+  /// Full new tuples, catalog defaults and trigger-rewritten images are never
+  /// used to locate the old row, so a source identity that does not cover the
+  /// local key cannot silently address another row.
+  pub(super) fn identity_handle(
+    &self,
+    relation: &InboundRelation,
+    row: &InboundRow,
+    meta: &TableMeta,
+    proof: &IdentityProof,
+  ) -> ReplResult<Handle> {
+    let pk_col_li = proof.pk_col_li.as_ref().ok_or_else(|| {
+      ReplError::Hook(format!(
+        "table \"{}\" has no local primary-key identity for replication lookup",
+        meta.name
+      ))
+    })?;
+    let pairs = self.identity_pairs(relation, row, meta)?;
+    for &cid in pk_col_li {
+      if !proof.identity_col_li.contains(&cid) || !pairs.iter().any(|(id, _)| *id == cid) {
+        let name = meta
+          .column(cid)
+          .map_or("<unknown>", |column| column.name.as_str());
+        return Err(ReplError::Hook(format!(
+          "replication identity mismatch on \"{}\": local key column \"{}\" has no source identity value",
+          meta.name, name
+        )));
+      }
+    }
+    inbound_handle(meta, &pairs)
+  }
+
   pub(super) fn target_table(&self, rel: &InboundRelation) -> ReplResult<(TableMeta, TableStore)> {
     let meta = {
       let dir = self.dir.borrow();
@@ -438,19 +537,4 @@ impl<B: KvClient> EmbedInboundSink<B> {
     Ok(val_li)
   }
 
-  pub(super) fn extract_handle_from_row(
-    &self,
-    relation: &InboundRelation,
-    row: &InboundRow,
-    meta: &TableMeta,
-  ) -> ReplResult<Handle> {
-    // A full old row follows the same path as an insert, so composite primary
-    // keys produce the same encoded handle on both sides of an UPDATE.
-    if row.value_li.len() == relation.col_li.len() {
-      let val_li = self.map_full_values(relation, row, meta)?;
-      return inbound_handle(meta, &val_li);
-    }
-    let val_li = self.identity_pairs(relation, row, meta)?;
-    inbound_handle(meta, &val_li)
-  }
 }
