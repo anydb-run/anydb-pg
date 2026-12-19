@@ -357,7 +357,8 @@ impl<'c, C: CatalogView> Binder<'c, C> {
 
   /// Coerces one value to a target column, preserving its `bit(n)` modifier.
   pub(super) fn cast_dml_col_value(&mut self, value: ExprId, col: &ColumnMeta) -> Result<ExprId> {
-    self.cast_dml_value_mod(value, col.pg_type, col.typmod)
+    let value = self.cast_dml_value_mod(value, col.pg_type, col.typmod)?;
+    self.trim_stored_bpchar(value, col.pg_type)
   }
 
   fn cast_dml_value_mod(

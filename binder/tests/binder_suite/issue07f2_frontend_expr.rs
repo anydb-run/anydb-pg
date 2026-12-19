@@ -92,6 +92,7 @@ fn bpchar_operations_trim_trailing_spaces() -> Result<(), Error> {
     "SELECT a::text FROM bp",
     "SELECT a FROM bp WHERE a LIKE 'x%'",
     "SELECT a FROM bp WHERE a IN ('x', 'y')",
+    "INSERT INTO bp VALUES ('x', 'y')",
   ] {
     let plan = bind_sql(&schema, ctx(), RoleContext::role(RoleId::new(1)), sql)?;
     assert!(func_call(&plan, FuncId::Rtrim).is_some(), "{sql}");

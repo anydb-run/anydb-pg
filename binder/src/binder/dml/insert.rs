@@ -177,7 +177,8 @@ impl<'c, C: CatalogView> Binder<'c, C> {
             },
           )?;
           if !source_li.is_empty() && source_li.iter().all(|&id| self.is_text_literal_or_null(id)) {
-            self.cast_expr_mod(expr, target, target_col.typmod, CastContext::Explicit)?
+            let expr = self.cast_expr_mod(expr, target, target_col.typmod, CastContext::Explicit)?;
+            self.trim_stored_bpchar(expr, target)?
           } else {
             self.cast_dml_col_value(expr, target_col)?
           }

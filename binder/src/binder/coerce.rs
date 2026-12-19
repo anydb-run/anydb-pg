@@ -55,6 +55,19 @@ impl<C: CatalogView> Binder<'_, C> {
     self.cast_expr_mod(expr, to, -1, context)
   }
 
+  /// Stores blank-padded `character(n)` values without trailing spaces.
+  ///
+  /// The declared width is still enforced by the assignment cast; stripping
+  /// the padding keeps stored values aligned with the unpadded answer files
+  /// and avoids turning every comparison into a padded byte comparison.
+  pub(crate) fn trim_stored_bpchar(&mut self, expr: ExprId, target: SqlType) -> Result<ExprId> {
+    if target != SqlType::Bpchar {
+      return Ok(expr);
+    }
+    let trimmed = anydb_plan::shared::emit_bpchar_text(self, expr)?;
+    self.cast_expr(trimmed, SqlType::Bpchar, CastContext::Implicit)
+  }
+
   /// Coerces `expr` to `to`, preserving a type modifier such as `bit(8)`.
   pub(crate) fn cast_expr_mod(
     &mut self,
