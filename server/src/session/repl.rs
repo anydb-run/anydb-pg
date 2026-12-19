@@ -149,16 +149,27 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         self.conn.flush().await?;
       }
       if self.conn.stream.buffered_in() > 0 || self.conn.stream.io().has_buffered_read() {
-        let inbound = self.read_inbound().await?;
+        let driver_abort = self.driver_abort.clone();
+        let inbound = match select(
+          self.read_inbound(),
+          select(abort.aborted(), driver_abort.aborted()),
+        )
+        .await
+        {
+          Either::Left(res) => res?,
+          Either::Right(_) => {
+            let _ = stream.finish(abort).await;
+            return Ok(Control::Close);
+          }
+        };
         if let Some(control) = self.handle_repl_inbound(inbound, stream, abort).await? {
           return Ok(control);
         }
         continue;
       }
       // Only the pure readiness wait runs inside `select`. Once `wait_readable`
-      // signals (or bytes are already buffered), `read_inbound_ready` reads the
-      // complete frame unconditionally outside `select`, so `TransferGuard` can
-      // never be dropped mid-transfer.
+      // signals (or bytes are already buffered), the frame body still observes
+      // the abort tokens so a half-sent status frame cannot pin the stream.
       let driver_abort = self.driver_abort.clone();
       match select(
         self.conn.wait_readable(),
@@ -171,7 +182,13 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       {
         Either::Left(res) => {
           res?;
-          let inbound = self.read_inbound_ready().await?;
+          let inbound = match self.read_body_bounded(None, false).await? {
+            ReadWait::Frame(tag) => tag,
+            ReadWait::Deadline | ReadWait::Abort => {
+              let _ = stream.finish(abort).await;
+              return Ok(Control::Close);
+            }
+          };
           if let Some(control) = self.handle_repl_inbound(inbound, stream, abort).await? {
             return Ok(control);
           }
@@ -241,11 +258,6 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Reads one complete frontend frame of the replication stream.
   pub(super) async fn read_inbound(&mut self) -> Result<Option<u8>> {
     encode::read_payload_into(&mut self.conn, &mut self.read_buf).await
-  }
-
-  /// Completes reading one inbound replication frame after readiness was observed.
-  pub(super) async fn read_inbound_ready(&mut self) -> Result<Option<u8>> {
-    encode::read_payload_ready_into(&mut self.conn, &mut self.read_buf).await
   }
 
   /// Ends the copy session with `CopyDone` and the `COPY 0` tag.

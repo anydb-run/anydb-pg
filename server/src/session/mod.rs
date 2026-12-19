@@ -143,6 +143,52 @@ async fn metered<T>(meter: &mut CpuMeter, future: impl Future<Output = Result<T>
   }
 }
 
+/// Stop condition that interrupted an already-started frame body.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum BodyStop {
+  /// The session read deadline elapsed.
+  Deadline,
+  /// The cancel token or the driver shutdown token fired.
+  Abort,
+}
+
+/// Races an already-started frame body against its stop conditions.
+async fn race_body_stop(
+  abort: &AbortToken,
+  driver_abort: &AbortToken,
+  deadline: Option<Instant>,
+) -> BodyStop {
+  match deadline {
+    Some(deadline) => match select(
+      abort.aborted(),
+      select(sleep_until(deadline), driver_abort.aborted()),
+    )
+    .await
+    {
+      Either::Left(()) | Either::Right(Either::Right(())) => BodyStop::Abort,
+      Either::Right(Either::Left(())) => BodyStop::Deadline,
+    },
+    None => match select(abort.aborted(), driver_abort.aborted()).await {
+      Either::Left(()) | Either::Right(()) => BodyStop::Abort,
+    },
+  }
+}
+
+/// Re-arms the cancel registration after a statement-scoped cancel signal.
+fn rearm_registration(
+  registry: &CancelRegistry,
+  cancel: &mut ActiveCancel,
+  pid: u32,
+  conn_epoch: u64,
+  proto_ver: u32,
+) {
+  if !cancel.token.is_aborted() {
+    return;
+  }
+  registry.remove(pid);
+  cancel.token = reregister(registry, pid, conn_epoch, proto_ver, cancel.secret);
+}
+
 impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Builds a session after authentication.
   #[must_use]
@@ -517,8 +563,8 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         }
       };
       if matches!(out, ReadOut::Abort) && !self.abort_closes() {
-        // A late cancel raced the read: disarm it and keep waiting so the
-        // client keeps its connection.
+        // A late cancel raced the readiness wait: disarm it and keep waiting
+        // so the client keeps its connection.
         self.rearm_cancel();
         continue;
       }
@@ -528,9 +574,9 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
 
   /// Races one frame read against an optional deadline and the abort token.
   ///
-  /// Only the readiness wait is cancellable. Once the socket is readable the
-  /// complete frame is read outside the `select`, because dropping a partial
-  /// transfer poisons the channel and closes the connection.
+  /// Both the readiness wait and the frame body observe the stop conditions,
+  /// so a peer that sends only a frame prefix cannot pin a timeout or an
+  /// administrator terminate.
   async fn read_bounded(
     &mut self,
     deadline: Option<Instant>,
@@ -578,10 +624,55 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         }
       }
     }
-    // The readiness wait is over; finish the frame unconditionally.
-    encode::read_payload_ready_into(&mut self.conn, &mut self.read_buf)
-      .await
-      .map(ReadWait::Frame)
+    // The readiness wait is over; finish the frame while still observing the
+    // stop conditions in case the peer stalls inside the frame.
+    self.read_body_bounded(deadline, true).await
+  }
+
+  /// Completes one ready frame body while racing the stop conditions.
+  ///
+  /// `ignore_plain_cancel` keeps a statement-scoped cancel from dropping an
+  /// in-flight transfer: the cancel token is re-armed and the same read future
+  /// keeps running, so no buffered bytes are lost. Closing stops drop the read;
+  /// the caller then closes the connection.
+  async fn read_body_bounded(
+    &mut self,
+    deadline: Option<Instant>,
+    ignore_plain_cancel: bool,
+  ) -> Result<ReadWait> {
+    let Self {
+      conn,
+      read_buf,
+      session,
+      registry,
+      cancel,
+      pid,
+      conn_epoch,
+      proto_ver,
+      shutting_down,
+      driver_abort,
+      ..
+    } = self;
+    let (pid, conn_epoch, proto_ver) = (*pid, *conn_epoch, *proto_ver);
+    let mut body = pin!(encode::read_payload_ready_into(conn, read_buf));
+    loop {
+      let token = cancel.token.clone();
+      let stop = pin!(race_body_stop(&token, driver_abort, deadline));
+      match select(body.as_mut(), stop).await {
+        Either::Left(res) => return res.map(ReadWait::Frame),
+        Either::Right(BodyStop::Deadline) => return Ok(ReadWait::Deadline),
+        Either::Right(BodyStop::Abort) => {
+          if driver_abort.is_aborted() {
+            registry.abort(pid);
+            return Ok(ReadWait::Abort);
+          }
+          if !ignore_plain_cancel || session.is_terminated() || shutting_down.get() {
+            return Ok(ReadWait::Abort);
+          }
+          rearm_registration(registry, cancel, pid, conn_epoch, proto_ver);
+        }
+      }
+    }
   }
 
   /// Rolls back uncommitted work and releases pessimistic locks.
@@ -618,16 +709,12 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// A live registration is left untouched: re-arming it would drop a cancel
   /// that races the end of the previous statement.
   fn rearm_cancel(&mut self) {
-    if !self.cancel.token.is_aborted() {
-      return;
-    }
-    self.registry.remove(self.pid);
-    self.cancel.token = reregister(
+    rearm_registration(
       &self.registry,
+      &mut self.cancel,
       self.pid,
       self.conn_epoch,
       self.proto_ver,
-      self.cancel.secret,
     );
   }
 

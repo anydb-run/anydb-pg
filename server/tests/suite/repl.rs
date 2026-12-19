@@ -273,6 +273,75 @@ async fn client_copy_done_finishes_the_stream() {
 }
 
 #[hio::test]
+async fn cancel_during_a_partial_replication_frame_finishes_the_stream() {
+  let (hub, port_li) = CancelHub::new(1).expect("valid core count");
+  let cancel = CancelCfg {
+    hub,
+    port: port_li.into_iter().next(),
+    core: 0,
+  };
+  let config = cfg(false);
+  let listener = bind(&config, Some(&cancel)).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let stop = Shutdown::new();
+  let server_stop = stop.clone();
+  let gate = Rc::new(Cell::new(false));
+  let finish_cnt = Rc::new(Cell::new(0usize));
+  let server_gate = Rc::clone(&gate);
+  let server_finish = Rc::clone(&finish_cnt);
+  let server = Server::new(config, MockAuth::new(), Some(cancel), NoHook).expect("server");
+  let server_task = async move {
+    let open = GatedOpen {
+      gate: server_gate,
+      finish_cnt: server_finish,
+    };
+    server
+      .run(listener, server_stop, open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    let info = client
+      .login_with(
+        &[
+          ("user", USER),
+          ("database", "appdb"),
+          ("replication", "database"),
+        ],
+        PASSWORD,
+        0x0003_0000,
+      )
+      .await
+      .expect("replication login");
+    client
+      .query("START_REPLICATION SLOT s LOGICAL 0/0")
+      .await
+      .expect("start replication");
+    let start = frame_timeout(&mut client, Duration::from_secs(2))
+      .await
+      .expect("copy both");
+    assert_eq!(start.tag(), b'W');
+
+    // Send only the tag and half of the length field of a standby status.
+    client.write(&[b'd', 0, 0]).await.expect("partial status");
+    sleep(Duration::from_millis(20)).await;
+    Client::cancel(addr, info.pid, &info.secret)
+      .await
+      .expect("cancel request");
+    let ended = frame_timeout(&mut client, Duration::from_secs(2)).await;
+    match ended {
+      Err(err) => assert_eq!(err.kind(), ErrorKind::UnexpectedEof),
+      Ok(frame) => panic!("unexpected frame after cancel: {:#04x}", frame.tag()),
+    }
+    assert_eq!(finish_cnt.get(), 1, "finish must release the lease once");
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+}
+
+#[hio::test]
 async fn cancel_before_stream_loop_finishes_the_stream_once() {
   let (hub, port_li) = CancelHub::new(1).expect("valid core count");
   let cancel = CancelCfg {

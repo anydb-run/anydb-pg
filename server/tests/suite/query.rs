@@ -911,3 +911,38 @@ async fn unexpected_frame_marks_an_explicit_block_failed() {
     "unexpected frame in explicit block must mark txn failed"
   );
 }
+
+#[hio::test]
+async fn invalid_utf8_simple_query_reports_error_and_ready() {
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+
+    // A simple-query frame whose payload is not valid UTF-8.
+    let mut raw = vec![b'Q'];
+    raw.extend_from_slice(&6_u32.to_be_bytes());
+    raw.extend_from_slice(&[0xff, 0x00]);
+    client.write(&raw).await.expect("invalid query frame");
+    let error = expect_tag(&mut client, b'E').await;
+    assert_eq!(error_response(&error).sqlstate.as_str(), "22P02");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    // The failed simple query leaves the wire mode idle, so the next query is
+    // served normally instead of being discarded until a Sync.
+    client.query("SELECT 1").await.expect("select after error");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+  };
+  hio::join(server, client).await;
+}

@@ -43,12 +43,12 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   ) -> Result<Control> {
     let message = match meter.bill(|| encode::parse_fe_body(tag, payload, AuthKind::Password)) {
       Ok(Ok(message)) => message,
-      Ok(Err(err)) => return metered(meter, self.fail_to_sync(err.diag())).await,
+      Ok(Err(err)) => return metered(meter, self.fail_frame(tag, err.diag())).await,
       Err(_) => return Err(Error::State("thread CPU clock failed")),
     };
     if meter.check().is_err() {
       let diag = PgDiag::new(SQLSTATE_QUERY_CANCELED, "query CPU time limit exceeded");
-      return metered(meter, self.fail_to_sync(diag)).await;
+      return metered(meter, self.fail_frame(tag, diag)).await;
     }
     metered(meter, self.dispatch_fe_message(message)).await
   }
@@ -135,6 +135,25 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         let diag = PgDiag::new(SQLSTATE_PROTOCOL_VIOLATION, "unexpected frontend message");
         self.fail_to_sync(diag).await
       }
+    }
+  }
+
+  /// Reports a frame failure with the recovery its protocol mode requires.
+  ///
+  /// A simple query is a standalone request, so its failure must end with
+  /// `ReadyForQuery` and leave the wire mode idle. Extended-protocol frames
+  /// discard input until the next `Sync`.
+  async fn fail_frame(&mut self, tag: u8, diag: PgDiag) -> Result<Control> {
+    if self.mode.is_idle() && tag == b'Q' {
+      if self.txn != TransactionStatus::Idle {
+        self.mark_failed().await;
+      }
+      encode::send_error(&mut self.conn, &diag)?;
+      self.sync_txn();
+      encode::send_ready(&mut self.conn, self.txn)?;
+      Ok(Control::StopBatch)
+    } else {
+      self.fail_to_sync(diag).await
     }
   }
 

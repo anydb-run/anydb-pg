@@ -289,17 +289,17 @@ async fn extended_protocol_set_updates_the_budget() {
 }
 
 #[hio::test]
-async fn idle_session_timeout_never_aborts_a_partial_frame() {
-  let mut config = cfg(true);
-  config.idle_sweep = Duration::from_millis(10);
-  config.deep_idle = Duration::from_secs(30);
+async fn idle_in_transaction_timeout_aborts_a_partial_frame() {
+  let config = cfg(false);
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
+  let probe = Rc::new(RefCell::new(Probe::default()));
   let stop = Shutdown::new();
   let server_stop = stop.clone();
   let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
+  let probe_open = Rc::clone(&probe);
   let server_task = async move {
-    let open = support::repl::MockOpen;
+    let open = ProbeOpen { probe: probe_open };
     server
       .run(listener, server_stop, open)
       .await
@@ -313,35 +313,43 @@ async fn idle_session_timeout_never_aborts_a_partial_frame() {
       .await
       .expect("login");
     client
-      .query("SET idle_session_timeout = 100")
+      .query("SET idle_in_transaction_session_timeout = 50")
       .await
       .expect("set");
     assert_eq!(expect_command(&mut client).await, "SET");
     assert_eq!(expect_ready(&mut client).await, b'I');
-    client.query("SELECT 1").await.expect("select");
-    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
-    assert_eq!(expect_value(&mut client).await, "1");
-    assert_eq!(expect_command(&mut client).await, "SELECT 1");
-    assert_eq!(expect_ready(&mut client).await, b'I');
+    client.query("BEGIN").await.expect("begin");
+    assert_eq!(expect_command(&mut client).await, "BEGIN");
+    assert_eq!(expect_ready(&mut client).await, b'T');
 
-    sleep(Duration::from_millis(40)).await;
-    // A frame read that already started is not cancellable: dropping it would
-    // poison the channel. The idle deadline therefore waits for the frame to
-    // complete instead of closing a connection that is still making progress.
+    // Send only a frame tag and stall: the idle-in-transaction deadline must
+    // still close the connection and roll the block back.
     let mut raw = Vec::new();
     FeMessage::Query { query: "SELECT 1" }
       .encode(&mut raw)
       .expect("encode query");
-    client.write(&raw[..3]).await.expect("partial frame");
-    sleep(Duration::from_millis(200)).await;
-    client.write(&raw[3..]).await.expect("frame tail");
-    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
-    assert_eq!(expect_value(&mut client).await, "1");
-    assert_eq!(expect_command(&mut client).await, "SELECT 1");
-    assert_eq!(expect_ready(&mut client).await, b'I');
+    client.write(&raw[..1]).await.expect("partial frame");
+    match support::wire::frame_timeout(&mut client, Duration::from_secs(2)).await {
+      Ok(frame) => {
+        let response = error_response(&frame);
+        assert_eq!(response.sqlstate.as_str(), "25P03");
+        assert_eq!(response.severity.as_str(), "FATAL");
+      }
+      Err(err) => assert_eq!(err.kind(), ErrorKind::UnexpectedEof),
+    }
+    assert!(
+      support::wire::frame_timeout(&mut client, Duration::from_secs(2))
+        .await
+        .is_err(),
+      "the stalled connection must close"
+    );
     client_stop.trigger();
   };
   hio::join(server_task, client).await;
+  assert!(
+    probe.borrow().rollback_cnt >= 1,
+    "the timeout must roll back the transaction"
+  );
 }
 
 #[hio::test]

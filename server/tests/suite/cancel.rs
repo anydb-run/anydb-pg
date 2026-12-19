@@ -1,6 +1,6 @@
 //! Cancel-request routing for active and parked sessions.
 
-use std::{rc::Rc, time::Duration};
+use std::{io::ErrorKind, rc::Rc, time::Duration};
 
 use anydb_net::{CancelHub, Shutdown};
 use anydb_pg_proto::FeMessage;
@@ -257,8 +257,7 @@ async fn cancel_during_a_partial_frame_keeps_the_connection() {
       .encode(&mut raw)
       .expect("encode query");
     // Send only the head of the frame: the backend parks inside the frame
-    // body read, so the cancel can only land in the readiness wait it has
-    // already left.
+    // body read, so the cancel lands while that read is awaiting more bytes.
     let split = 6;
     client.write(&raw[..split]).await.expect("write head");
     sleep(Duration::from_millis(20)).await;
@@ -267,8 +266,8 @@ async fn cancel_during_a_partial_frame_keeps_the_connection() {
       .expect("cancel request");
     sleep(Duration::from_millis(20)).await;
     client.write(&raw[split..]).await.expect("write tail");
-    // The cancelled statement reports `57014`, but the half-read frame must
-    // not poison the channel.
+    // The statement-scoped cancel is disarmed, so the half-read frame must
+    // still complete without poisoning the channel.
     let frame_li = client.until_ready().await.expect("response frames");
     assert!(
       frame_li.iter().any(|frame| frame.tag() == b'Z'),
@@ -279,6 +278,59 @@ async fn cancel_during_a_partial_frame_keeps_the_connection() {
     assert_eq!(expect_value(&mut client).await, "1");
     assert_eq!(expect_command(&mut client).await, "SELECT 1");
     assert_eq!(expect_ready(&mut client).await, b'I');
+    client_stop.trigger();
+  };
+  hio::join(server_task, client).await;
+}
+
+#[hio::test]
+async fn terminate_during_a_partial_frame_closes_the_connection() {
+  let (cancel, stop, listener) = cancel_cfg();
+  let addr = listener.tcp_addr().expect("addr");
+  let config = cfg(false);
+  let server_stop = stop.clone();
+  let server = Server::new(config, MockAuth::new(), Some(cancel), NoHook).expect("server");
+  let server_task = async move {
+    let open = support::repl::TerminateOpen;
+    server
+      .run(listener, server_stop, open)
+      .await
+      .expect("server run");
+  };
+  let client_stop = stop.clone();
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    let info = client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    // Run one statement so the mock observes the token an administrator
+    // terminate aborts.
+    client.query("SELECT 1").await.expect("select");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "1");
+    assert_eq!(expect_command(&mut client).await, "SELECT 1");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    let mut raw = Vec::new();
+    FeMessage::Query { query: "SELECT 1" }
+      .encode(&mut raw)
+      .expect("encode query");
+    client.write(&raw[..1]).await.expect("partial frame");
+    sleep(Duration::from_millis(20)).await;
+    Client::cancel(addr, info.pid, &info.secret)
+      .await
+      .expect("terminate request");
+    match support::wire::frame_timeout(&mut client, Duration::from_secs(2)).await {
+      Ok(frame) => assert_eq!(error_response(&frame).sqlstate.as_str(), "57P01"),
+      Err(err) => assert_eq!(err.kind(), ErrorKind::UnexpectedEof),
+    }
+    assert!(
+      support::wire::frame_timeout(&mut client, Duration::from_secs(2))
+        .await
+        .is_err(),
+      "the terminated session must close"
+    );
     client_stop.trigger();
   };
   hio::join(server_task, client).await;
