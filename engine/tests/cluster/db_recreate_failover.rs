@@ -454,10 +454,10 @@ fn failed_rollback_keeps_the_existence_fence() -> TestResult {
       .tso()
       .await
       .map_err(|err| err.to_string())?;
-    // A foreign owner holds live locks on the org row and on the new
-    // database's schema-version row. The template clone hits the schema-version
-    // lock and fails, and the rollback deletion also hits it, so the
-    // descriptor row survives.
+    // A foreign owner holds live locks on the org row, the destination table
+    // name row and the new database's schema-version row. The template clone
+    // hits the table name lock and fails, and the rollback deletion also hits
+    // the schema-version lock, so the descriptor row survives.
     let lock_ts = engine
       .probe()
       .tso
@@ -469,9 +469,9 @@ fn failed_rollback_keeps_the_existence_fence() -> TestResult {
       meta_name_key(
         org_id.get(),
         db_id.get(),
-        0,
-        CatalogNameKind::Schema,
-        "public",
+        1,
+        CatalogNameKind::Table,
+        "tpl_t",
       ),
       schema_ver_key(org_id.get(), db_id.get()),
     ];
@@ -577,9 +577,9 @@ fn template_clone_failure_cleans_install_and_allocates_new_generation() -> TestR
     let key = meta_name_key(
       org_id.get(),
       db_id.get(),
-      0,
-      CatalogNameKind::Schema,
-      "public",
+      1,
+      CatalogNameKind::Table,
+      "tpl_fail_t",
     );
     {
       let client = engine.kv_backend();

@@ -1,6 +1,7 @@
 //! Database creation, point lookup, atomic rename and creation rollback.
 
 use anydb_catalog::MetaObject;
+use anydb_kv::KvError;
 use anydb_org::Error as OrgError;
 
 use super::*;
@@ -152,7 +153,7 @@ impl<B: KvClient> EngineCtx<B> {
         .await
       {
         Ok(ts) => break (meta, ts),
-        Err(CatalogError::Kv(err)) if is_cas_conflict(&err) && attempt < DB_CREATE_RETRY_CNT => {
+        Err(CatalogError::Kv(KvError::AlreadyExist)) if attempt < DB_CREATE_RETRY_CNT => {
           // A reused candidate id (renamed holder or a previous generation
           // fence) must never adopt the old generation. Allocate a fresh
           // identifier and retry the same atomic seed transaction.
