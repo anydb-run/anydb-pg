@@ -217,7 +217,6 @@ impl<B: KvClient> EngineCtx<B> {
   /// For `SYS_AUTOID`, monotonic batch commits at or above the local window
   /// ceiling keep the core's disjoint cached range intact across self-echo.
   pub(crate) fn apply_cdc_invalidation(&self, key: InvalidationKey, commit_ts: Tso) {
-    self.note_control_ts(commit_ts);
     if let InvalidationKey::AutoId {
       org_id,
       db_id,
@@ -229,6 +228,7 @@ impl<B: KvClient> EngineCtx<B> {
     {
       let auto_key = AutoIdKey::from_raw(org_id.get(), db_id.get(), kind, object_id, sub_id);
       self.invalidate_auto_id_seq_if_below(auto_key, watermark, commit_ts);
+      self.note_control_ts(commit_ts);
       return;
     }
     self.apply_runtime_invalidation(RuntimeInvalidation::from_key(key, commit_ts));
@@ -240,11 +240,10 @@ impl<B: KvClient> EngineCtx<B> {
   /// never advances a peer database epoch and never touches a sibling org.
   pub fn apply_runtime_invalidation(&self, msg: RuntimeInvalidation) -> u64 {
     let ts = msg.commit_ts;
-    self.note_control_ts(ts);
     if let Some(revoke) = msg.user_revoke {
       self.revoke_user_sessions(revoke.org_id, revoke.user_id);
     }
-    match msg.key {
+    let next = match msg.key {
       InvalidationKey::All => {
         self.clear_metadata(msg.new_epoch, ts);
         0
@@ -277,12 +276,13 @@ impl<B: KvClient> EngineCtx<B> {
       InvalidationKey::DatabaseDropped { org_id, db_id } => {
         self.clear_plan_cache();
         if self.is_stale_db_drop(org_id, db_id, ts) {
-          return self.db_epoch(org_id, db_id);
+          self.db_epoch(org_id, db_id)
+        } else {
+          self.apply_catalog_invalidation(CatalogInvalidation::database(org_id.get(), db_id.get()));
+          self.evict_db_scope_at(org_id, db_id, ts);
+          self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
+          self.advance_db_epoch(org_id, db_id, 0)
         }
-        self.apply_catalog_invalidation(CatalogInvalidation::database(org_id.get(), db_id.get()));
-        self.evict_db_scope_at(org_id, db_id, ts);
-        self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
-        self.advance_db_epoch(org_id, db_id, 0)
       }
       InvalidationKey::Schema {
         org_id,
@@ -393,7 +393,13 @@ impl<B: KvClient> EngineCtx<B> {
         self.cluster.lock_wake.signal();
         0
       }
+    };
+    // The separate user-revocation stream can overtake the ordered watch
+    // stream, so only the watch copy proves the contiguous consumed progress.
+    if msg.user_revoke.is_none() {
+      self.note_control_ts(ts);
     }
+    next
   }
 
   /// Applies one catalog invalidation to the L1 cache and the local proof.

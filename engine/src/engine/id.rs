@@ -4,7 +4,7 @@
 //! are coarse refill hints only. Durable ordering, CAS arbitration and lease
 //! expiry come from PD TSO timestamps, never from the caller's wall clock.
 
-use core::{cell::Cell, future::ready, num::NonZeroU32};
+use core::{future::ready, num::NonZeroU32};
 use std::sync::{LazyLock, Mutex, MutexGuard, PoisonError};
 
 use anydb_base::tso_physical_ms;
@@ -148,14 +148,6 @@ fn node_core_applied() -> NodeCoreGuard {
     .unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Consumed control-plane watermark recorded for one core, or zero.
-fn core_applied_ts(node_id: u64, core_id: u64) -> u64 {
-  node_core_applied()
-    .get(&(node_id, core_id))
-    .copied()
-    .unwrap_or(0)
-}
-
 /// Advances one registered core watermark without registering new entries.
 fn advance_registered_core(node_id: u64, core_id: u64, ts: u64) {
   if let Some(slot) = node_core_applied().get_mut(&(node_id, core_id)) {
@@ -170,6 +162,37 @@ fn registered_node_min(node_id: u64) -> Option<u64> {
     .filter(|((node, _), _)| *node == node_id)
     .map(|(_, ts)| *ts)
     .min()
+}
+
+/// Minimum consumed watermark of one node, raising only `core_id` to the
+/// exact commit it just published.
+fn registered_node_min_with_commit(
+  node_id: u64,
+  core_id: u64,
+  commit_ts: Option<u64>,
+) -> Option<u64> {
+  let board = node_core_applied();
+  let mut min = None;
+  let mut self_seen = false;
+  for ((node, core), ts) in board.iter() {
+    if *node != node_id {
+      continue;
+    }
+    let value = if *core == core_id {
+      self_seen = true;
+      commit_ts.map_or(*ts, |floor| (*ts).max(floor))
+    } else {
+      *ts
+    };
+    min = Some(min.map_or(value, |current: u64| current.min(value)));
+  }
+  if commit_ts.is_some() && !self_seen {
+    // A directly constructed engine never registers a core slot. It has no
+    // sibling core whose consumed watermark could be hidden, so its own exact
+    // commit proves only the fence it is waiting on.
+    return if min.is_none() { commit_ts } else { None };
+  }
+  min
 }
 
 /// Registration guard of one core in the node watermark registry.
@@ -305,19 +328,11 @@ impl<B: KvClient> EngineCtx<B> {
   /// Control-plane CDC watermark applied by this core.
   ///
   /// This is the highest consumed CDC commit TSO, comparable across databases
-  /// and reported in `SYS_NODE_LEASE.applied_control_ts`. A DDL phase this core
-  /// committed itself is applied locally, so its commit TSO advances this core
-  /// immediately instead of waiting for the echoed CDC row.
+  /// and reported in `SYS_NODE_LEASE.applied_control_ts`. Only applied
+  /// invalidations advance it; a local DDL commit proves one exact fence but
+  /// never raises the node's consumed watermark over earlier unseen changes.
   pub(crate) fn applied_control_ts(&self) -> u64 {
-    let local = self.lease.applied_control_ts.get();
-    let ddl = self
-      .catalog
-      .ddl_exec
-      .borrow()
-      .as_ref()
-      .map_or(0, |executor| executor.local_commit_watermark());
-    let slot = core_applied_ts(self.node_id.get(), self.cluster.core_id.get() as u64);
-    local.max(ddl).max(slot)
+    self.lease.applied_control_ts.get()
   }
 
   /// Registers this core for node-wide watermark aggregation.
@@ -358,8 +373,6 @@ impl<B: KvClient> EngineCtx<B> {
     }
     let node_id = self.node_id.get();
     let core_id = self.cluster.core_id.get() as u64;
-    let local_commit = Rc::new(Cell::new(self.applied_control_ts()));
-    let hook_commit = Rc::clone(&local_commit);
     let executor = Rc::new(
       DdlExecutor::new(
         self.backend.clone(),
@@ -367,12 +380,8 @@ impl<B: KvClient> EngineCtx<B> {
         self.applied_control_ts(),
       )?
       .with_sys_backend(self.store.sys_backend.clone())?
-      .with_commit_hook(move |ts| {
-        hook_commit.set(hook_commit.get().max(ts));
-        advance_registered_core(node_id, core_id, ts);
-      })
-      .with_local_watermark(node_id, move || {
-        registered_node_min(node_id).or_else(|| Some(local_commit.get()))
+      .with_local_watermark(node_id, move |commit_ts| {
+        registered_node_min_with_commit(node_id, core_id, commit_ts)
       }),
     );
     *self.catalog.ddl_exec.borrow_mut() = Some(Rc::clone(&executor));
@@ -819,7 +828,7 @@ fn advisory_error(err: anydb_catalog::Error) -> SysviewError {
 mod tests {
   use std::rc::Rc;
 
-  use anydb_base::{OrgId, TimeoutBudget, Tso};
+  use anydb_base::{OrgId, TimeoutBudget, Tso, UserId};
   use anydb_catalog::MeshLockWake;
   use anydb_cdc::InvalidationKey;
   use anydb_kv_mock::{MockCluster, MockTiKvClient};
@@ -933,6 +942,90 @@ mod tests {
         .ok_or_else(|| anydb_runtime::Error::runtime("node lease missing"))?;
       assert_eq!(lease.oldest_active_start_ts, 120);
       release_node_snapshot(77, 0, 1);
+      Ok(())
+    })
+  }
+
+  #[test]
+  fn local_commit_proof_raises_only_the_committing_core() -> anydb_runtime::Result<()> {
+    let rt = MockRuntime::new()
+      .map_err(|err| anydb_runtime::Error::runtime(err.to_string()))?;
+    rt.block_on(async {
+      let cluster = MockCluster::new();
+      let codec = cluster.codec("anydb")?;
+      let core0 = test_engine(&cluster, &codec, 707, 0)?;
+      let core1 = test_engine(&cluster, &codec, 707, 1)?;
+      let _slot0 = core0.register_applied_control_watermark();
+      let _slot1 = core1.register_applied_control_watermark();
+      advance(&core0, 80);
+      advance(&core1, 80);
+      let single = test_engine(&cluster, &codec, 708, 0)?;
+      let _single_slot = single.register_applied_control_watermark();
+      advance(&single, 80);
+
+      // The committing core proves its exact fence without moving the node's
+      // consumed watermark.
+      assert_eq!(registered_node_min_with_commit(707, 0, None), Some(80));
+      assert_eq!(registered_node_min_with_commit(707, 0, Some(110)), Some(80));
+      assert_eq!(registered_node_min_with_commit(708, 0, Some(110)), Some(110));
+      assert_eq!(registered_node_min_with_commit(710, 0, Some(110)), Some(110));
+      assert_eq!(registered_node_min_with_commit(710, 0, None), None);
+      assert_eq!(single.applied_control_ts(), 80);
+
+      // The node minimum stays bounded by the slowest sibling core.
+      advance(&core1, 100);
+      assert_eq!(
+        registered_node_min_with_commit(707, 0, Some(110)),
+        Some(100)
+      );
+      advance(&core0, 100);
+      assert_eq!(registered_node_min_with_commit(707, 0, Some(110)), Some(100));
+      Ok(())
+    })
+  }
+
+  #[test]
+  fn consumed_watermark_ignores_revocation_races_and_replayed_stale_events()
+  -> anydb_runtime::Result<()> {
+    let rt = MockRuntime::new()
+      .map_err(|err| anydb_runtime::Error::runtime(err.to_string()))?;
+    rt.block_on(async {
+      let cluster = MockCluster::new();
+      let codec = cluster.codec("anydb")?;
+      let core0 = test_engine(&cluster, &codec, 709, 0)?;
+      let _slot = core0.register_applied_control_watermark();
+      advance(&core0, 80);
+      assert_eq!(core0.applied_control_ts(), 80);
+
+      // A user revocation copy arrives on its own stream and may overtake the
+      // ordered watch event; it must not skip the unseen 100 change.
+      let revoke = RuntimeInvalidation::for_user_revoke(
+        UserRevoke {
+          org_id: OrgId::new(1),
+          user_id: UserId::new(2),
+        },
+        Tso::new(110),
+      );
+      let _ = core0.apply_invalidation(revoke);
+      core0.report_applied_control_ts();
+      assert_eq!(core0.applied_control_ts(), 80);
+
+      advance(&core0, 100);
+      assert_eq!(core0.applied_control_ts(), 100);
+      // A stale replay of an older event neither regresses nor inflates.
+      advance(&core0, 80);
+      assert_eq!(core0.applied_control_ts(), 100);
+
+      // A feed restart replaces the cache with a full mark at its checkpoint,
+      // which is a legitimate consumed bound; replaying older rows is ignored.
+      let _ = core0.apply_invalidation(RuntimeInvalidation::from_key(
+        InvalidationKey::All,
+        Tso::new(120),
+      ));
+      core0.report_applied_control_ts();
+      assert_eq!(core0.applied_control_ts(), 120);
+      advance(&core0, 110);
+      assert_eq!(core0.applied_control_ts(), 120);
       Ok(())
     })
   }
