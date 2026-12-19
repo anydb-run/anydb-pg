@@ -1,7 +1,7 @@
 //! r11k3: transaction rollback drains a queued unconfirmed table-lock
 //! application so the node stays online and another session takes the lock.
 
-use std::{cell::Cell, error, rc::Rc, time::Instant};
+use std::{cell::Cell, error, rc::Rc, time::{Duration, Instant}};
 
 use anydb_base::{AdaptiveWindow, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{
@@ -20,7 +20,7 @@ use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
-use hio::MockRuntime;
+use hio::{MockRuntime, time::sleep};
 use hio_sync::AbortSource;
 
 use crate::support;
@@ -61,7 +61,7 @@ impl HookClient {
       Fault::CommitLostCleanupFail => {
         self.fail_probe.set(true);
         self.fail_release_get.set(true);
-        Err(KvError::RegionError("injected commit response loss"))
+        Err(KvError::Undetermined)
       }
     }
   }
@@ -84,7 +84,9 @@ impl KvClient for HookClient {
 
   async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
     if self.fail_release_get.replace(false) {
-      return Err(KvError::RegionError("injected table-lock cleanup failure"));
+      return Err(KvError::InvalidKeyspace(
+        "injected table-lock cleanup failure",
+      ));
     }
     self.inner.get(req).await
   }
@@ -201,7 +203,7 @@ impl KvTxnRpc for HookClient {
 
   async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
     if self.fail_probe.replace(false) {
-      return Err(KvError::RegionError("injected commit probe failure"));
+      return Err(KvError::Undetermined);
     }
     self.inner.check_txn_status(req).await
   }
@@ -288,6 +290,50 @@ fn r11k3_rollback_cleans_pending_table_lock_for_new_session() -> TestResult {
       0,
       "the new session must not leave residual rows"
     );
+    Ok::<(), Box<dyn error::Error>>(())
+  })
+}
+
+#[test]
+fn r11k3_disconnect_cleans_pending_table_lock_for_new_session() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let cluster = MockCluster::new();
+    let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
+    let client = HookClient::new(&cluster, keyspace);
+    let probe = client.clone();
+    let fault = Rc::clone(&client.fault);
+    let engine = Rc::new(EngineCtx::from_backend(client, &cfg)?);
+    let (org, database, role) = engine
+      .seed("r11k3_disc_org", "r11k3_disc_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(org, database, role).identity;
+    {
+      let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
+      run_sql(&mut session, "CREATE TABLE t (id int4)").await?;
+      run_sql(&mut session, "BEGIN").await?;
+      fault.set(Fault::CommitLostCleanupFail);
+      assert!(
+        run_sql(&mut session, "LOCK TABLE t IN ACCESS EXCLUSIVE MODE")
+          .await
+          .is_err(),
+        "the injected post-commit failure must fail LOCK TABLE"
+      );
+    }
+    // The disconnect cleanup task is scheduled on the live reactor.
+    sleep(Duration::from_millis(50)).await;
+    let probe_catalog = Catalog::new(probe)?;
+    assert_eq!(
+      table_lock_row_cnt(&probe_catalog).await?,
+      0,
+      "disconnect must clean the queued holder and guard rows"
+    );
+    let mut other = EmbedSqlSession::new(engine, auth);
+    run_sql(&mut other, "BEGIN").await?;
+    run_sql(&mut other, "LOCK TABLE t IN ACCESS EXCLUSIVE MODE NOWAIT").await?;
+    run_sql(&mut other, "ROLLBACK").await?;
+    assert_eq!(table_lock_row_cnt(&probe_catalog).await?, 0);
     Ok::<(), Box<dyn error::Error>>(())
   })
 }
