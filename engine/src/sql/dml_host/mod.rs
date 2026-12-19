@@ -11,7 +11,7 @@ use core::{cell::RefCell, cmp::Ordering, fmt::Display, ops::Range, str::FromStr}
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, IndexId, LockStrength, LockWait, OwnedDatum, SqlArray, SqlArrayBuilder, SqlDecimal,
+  ColId, LockStrength, LockWait, OwnedDatum, SqlArray, SqlArrayBuilder, SqlDecimal,
   SqlType, TableId, TimeoutBudget, strinc,
 };
 use anydb_catalog::{
