@@ -6,12 +6,12 @@ use anydb_admin_core::{
   AdminIdentity, FrozenAdminSpi, GroupAdminSpi, MutationCommit, OrgAdminSpi, TiKvAdminPlane,
   UserAdminSpi,
 };
-use anydb_base::{
-  DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, TimeoutBudget, UserId, now_us,
-};
+use anydb_base::{DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, TimeoutBudget, UserId};
 use anydb_kv::KvClient;
 use anydb_org::{DbRequest, OrgInvalidation};
-use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INVALID_PARAMETER_VALUE};
+use anydb_pg_err::{
+  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
+};
 use anydb_pg_parser::{DeleteStmt, InsertStmt, NodeList, Parsed, Stmt, StmtId, UpdateStmt};
 use anydb_pg_proto::{FormatCode, PgResult, TransactionStatus, pg_error};
 use anydb_pg_sysview::{ANYDB_SCHEMA, relation_in};
@@ -19,12 +19,15 @@ use anydb_pg_sysview::{ANYDB_SCHEMA, relation_in};
 use super::{
   admin_err_diag, admin_identity_of,
   ast::{
-    AdminDbEngine, ScalarVal, extract_insert_rows, extract_update_sets, extract_where_eq, find_col,
+    ScalarVal, extract_insert_rows, extract_update_sets, extract_where_eq, find_col,
     project_returning, require_col, resolve_admin_relation,
   },
   dml_billing::{exec_bill_write, exec_payment_write, exec_usage_write},
 };
 use crate::sql::EmbedSqlSession;
+
+/// Maximum accepted cleartext password length for provisioned database logins.
+const DB_PASSWORD_MAX_LEN: usize = 1024;
 
 /// Execution inputs for intercepting an `anydb.*` DML statement.
 pub(crate) struct AdminDmlReq<'a> {
@@ -251,20 +254,47 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
           .map(ScalarVal::as_u64)
           .transpose()?
           .unwrap_or(1);
-        let ticket = find_col(pairs, "ticket")
-          .map(ScalarVal::as_u64)
-          .transpose()?
-          .unwrap_or_else(|| u64::try_from(now_us().max(1)).unwrap_or(1));
+        let ticket = match find_col(pairs, "ticket") {
+          Some(v) => {
+            let ticket = v.as_u64()?;
+            if ticket == 0 {
+              return Err(pg_error(
+                SQLSTATE_INVALID_PARAMETER_VALUE,
+                "database ticket must be positive",
+              ));
+            }
+            ticket
+          }
+          None => self
+            .engine
+            .store
+            .tso
+            .tso()
+            .await
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?,
+        };
         let engine_kind = match find_col(pairs, "engine") {
           Some(v) => EngineKind::from_name(v.as_str()?)
             .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown engine name"))?,
           None => EngineKind::Pg,
         };
+        if engine_kind != EngineKind::Pg {
+          return Err(pg_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!(
+              "engine `{}` is not supported for database provisioning",
+              engine_kind.as_str()
+            ),
+          ));
+        }
         let name = require_col(pairs, "name")?.as_str()?;
-        let verifier = match find_col(pairs, "password") {
-          Some(v) => v.as_str()?.as_bytes(),
-          None => b"SCRAM-SHA-256:anydb",
-        };
+        let password = require_col(pairs, "password")?.as_str()?;
+        if password.is_empty() || password.len() > DB_PASSWORD_MAX_LEN {
+          return Err(pg_error(
+            SQLSTATE_INVALID_PARAMETER_VALUE,
+            "database password must be 1..=1024 bytes",
+          ));
+        }
         let req = DbRequest {
           source,
           binding,
@@ -275,9 +305,9 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
           .db_create(
             identity,
             req,
-            &AdminDbEngine(engine_kind),
+            &self.engine.admin_pg_engine(),
             name,
-            verifier,
+            password.as_bytes(),
             budget,
           )
           .await
@@ -569,6 +599,22 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
         if let Some(pw) =
           find_col(set_pairs, "password").or_else(|| find_col(set_pairs, "verifier"))
         {
+          if engine_kind != EngineKind::Pg {
+            return Err(pg_error(
+              SQLSTATE_FEATURE_NOT_SUPPORTED,
+              format!(
+                "engine `{}` is not supported for credential rotation",
+                engine_kind.as_str()
+              ),
+            ));
+          }
+          let password = pw.as_str()?;
+          if password.is_empty() || password.len() > DB_PASSWORD_MAX_LEN {
+            return Err(pg_error(
+              SQLSTATE_INVALID_PARAMETER_VALUE,
+              "database password must be 1..=1024 bytes",
+            ));
+          }
           let resolved_rid = match role_id {
             Some(rid) => rid,
             None => {
@@ -604,9 +650,9 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
             .user_rotate(
               identity,
               opt_org,
-              &AdminDbEngine(engine_kind),
+              &self.engine.admin_pg_engine(),
               rid,
-              pw.as_str()?.as_bytes(),
+              password.as_bytes(),
               budget,
             )
             .await

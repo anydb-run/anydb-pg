@@ -3,10 +3,11 @@
 mod org_drop;
 mod rollback;
 
-use anydb_base::{DatabaseId, EngineKind, OrgId};
+use anydb_base::{AuthCredential, DatabaseId, EngineKind, KeyspaceId, OrgId};
 use anydb_catalog::{Error as CatalogError, OrgPolicy};
 use anydb_kv::KvClient;
 use anydb_net::pid_is_broadcast;
+use anydb_org::{DbEngine, DbInstall, InstallFuture, Result as OrgResult};
 use anydb_pg_proto::{ServerSecret, random_salt};
 use anydb_pg_sysview::{BackendSignal, BackendSignalKind};
 use anydb_runtime::Error as EmbedError;
@@ -26,9 +27,11 @@ use super::{
     sql_has_with_force,
   },
 };
-use crate::engine::normalize_db_name;
+use crate::engine::{PgProvision, normalize_db_name};
 
 const ROLE_PASSWORD_ITER: u32 = 4_096;
+/// Maximum accepted cleartext password length for provisioned database logins.
+const DB_PASSWORD_MAX_LEN: usize = 1024;
 /// Upper bound of the wait for terminated local sessions to unregister.
 const DB_SESSION_DRAIN_MS: u64 = 500;
 
@@ -665,4 +668,53 @@ fn password_verifier(raw: &[u8]) -> PgResult<Vec<u8>> {
       .encode()
       .into_bytes(),
   )
+}
+
+/// Real PostgreSQL [`DbEngine`] adapter backing `anydb.db` provisioning.
+///
+/// It reuses the same data keyspace, SCRAM-SHA-256 verifier generator and
+/// catalog database installer as standard `CREATE DATABASE` provisioning.
+pub(crate) struct PgAdminDbEngine<B: KvClient + 'static> {
+  provision: PgProvision<B>,
+}
+
+impl<B: KvClient + 'static> PgAdminDbEngine<B> {
+  fn new(client: B, keyspace: KeyspaceId) -> Self {
+    Self {
+      provision: PgProvision::new(client, keyspace),
+    }
+  }
+}
+
+impl<B: KvClient + 'static> DbEngine for PgAdminDbEngine<B> {
+  fn kind(&self) -> EngineKind {
+    EngineKind::Pg
+  }
+
+  fn keyspace_id(&self) -> u32 {
+    self.provision.keyspace_id()
+  }
+
+  fn credential(&self, password: &[u8]) -> OrgResult<AuthCredential> {
+    if password.is_empty() || password.len() > DB_PASSWORD_MAX_LEN {
+      return Err(anydb_org::Error::InvalidReservation);
+    }
+    let verifier = password_verifier(password).map_err(|_| anydb_org::Error::InvalidReservation)?;
+    self.provision.credential(&verifier)
+  }
+
+  fn valid_login(&self, credential: &AuthCredential) -> bool {
+    self.provision.valid_login(credential)
+  }
+
+  fn install<'a>(&'a self, job: &'a DbInstall, budget: TimeoutBudget) -> InstallFuture<'a> {
+    self.provision.install(job, budget)
+  }
+}
+
+impl<B: KvClient + 'static> EngineCtx<B> {
+  /// Builds the real PostgreSQL provisioning adapter for `anydb.db` DML.
+  pub(crate) fn admin_pg_engine(&self) -> PgAdminDbEngine<B> {
+    PgAdminDbEngine::new(self.backend.clone(), self.store.keyspace.id())
+  }
 }

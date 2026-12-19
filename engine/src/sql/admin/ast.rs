@@ -1,7 +1,6 @@
 //! AST extraction and `RETURNING` projection helpers for `anydb.*` DML and calls.
 
-use anydb_base::{AuthCredential, EngineKind, OwnedDatum, SqlType, TimeoutBudget};
-use anydb_org::{DbEngine, DbInstall, InstallFuture, Result as OrgResult};
+use anydb_base::{OwnedDatum, SqlType};
 use anydb_pg_err::{SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_UNDEFINED_COLUMN};
 use anydb_pg_parser::{
   AstArena, Expr, ExprAstId, InsertSource, InsertStmt, Literal, Node, NodeList, Parsed, UnaryOp,
@@ -9,38 +8,6 @@ use anydb_pg_parser::{
 };
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_pg_sysview::RelationSpec;
-use ihash::hash256;
-
-/// Minimal static [`DbEngine`] adapter for any configured protocol kind.
-pub(super) struct AdminDbEngine(pub(super) EngineKind);
-
-impl DbEngine for AdminDbEngine {
-  fn kind(&self) -> EngineKind {
-    self.0
-  }
-
-  fn keyspace_id(&self) -> u32 {
-    1
-  }
-
-  fn credential(&self, verifier: &[u8]) -> OrgResult<AuthCredential> {
-    let raw = if verifier.is_empty() {
-      b"SCRAM-SHA-256:anydb".as_slice()
-    } else {
-      verifier
-    };
-    match self.0 {
-      EngineKind::Valkey => Ok(AuthCredential::ValkeySha256(hash256(raw))),
-      EngineKind::Pg | EngineKind::MariaDb | EngineKind::Oracle => {
-        Ok(AuthCredential::ScramSha256(raw.to_vec()))
-      }
-    }
-  }
-
-  fn install<'a>(&'a self, _job: &'a DbInstall, _budget: TimeoutBudget) -> InstallFuture<'a> {
-    Box::pin(async { Ok(()) })
-  }
-}
 
 /// Scalar constant evaluated from an AST expression or positional parameter.
 #[derive(Clone, Debug, PartialEq, Eq)]

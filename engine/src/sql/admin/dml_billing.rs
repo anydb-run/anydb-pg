@@ -4,12 +4,11 @@ use anydb_admin_core::{
   AdminIdentity, Bill, BillAdminSpi, OrgAdminSpi, Payment, TiKvAdminPlane, UsageAdminSpi,
   UsageField, UsageReading,
 };
-use anydb_base::{OrgId, OwnedDatum, RoleId, TimeoutBudget, UserId};
+use anydb_base::{DatabaseId, EngineKind, OrgId, OwnedDatum, TimeoutBudget};
 use anydb_kv::KvClient;
-use anydb_org::{DbInstall, DbReceipt, DbReservation};
+use anydb_org::{BillingResource, DbReceipt, DbRequest};
 use anydb_pg_err::SQLSTATE_INVALID_PARAMETER_VALUE;
 use anydb_pg_proto::{PgResult, pg_error};
-use hipstr::LocalHipStr;
 use serde::Deserialize;
 
 use super::{
@@ -17,37 +16,21 @@ use super::{
   ast::{ScalarVal, find_col, require_col},
 };
 
+/// Page size used when scanning the trusted billing resource directory.
+const BILLING_PAGE_LIMIT: u32 = 256;
+
+/// Single parsed payload of an `anydb.usage` value.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
-struct PendingUsageJson {
-  name: String,
-  source: u64,
+struct UsageWriteJson {
   #[serde(default)]
   pending: bool,
-}
-
-#[derive(Deserialize)]
-#[serde(deny_unknown_fields)]
-struct ConfirmedUsageJson {
-  #[serde(default)]
   name: Option<String>,
-  #[serde(default)]
   source: Option<u64>,
-  #[serde(default)]
   binding: Option<u64>,
-  #[serde(default = "default_namespace")]
-  namespace: u64,
-  #[serde(default = "default_ticket")]
-  ticket: u64,
-  share_li: Vec<(u64, UsageReading)>,
-}
-
-const fn default_namespace() -> u64 {
-  1
-}
-
-const fn default_ticket() -> u64 {
-  1
+  namespace: Option<u64>,
+  ticket: Option<u64>,
+  share_li: Option<Vec<(u64, UsageReading)>>,
 }
 
 fn parse_field(raw: &str) -> PgResult<UsageField> {
@@ -57,6 +40,94 @@ fn parse_field(raw: &str) -> PgResult<UsageField> {
       format!("invalid usage/bill field `{raw}`; expected `<engine>:<db_id>`"),
     )
   })
+}
+
+/// Finds one persisted directory entry for the exact organization, engine and
+/// database identifiers.
+async fn find_billing_resource<B: KvClient + Clone + 'static>(
+  plane: &TiKvAdminPlane<B>,
+  org_id: OrgId,
+  engine_kind: EngineKind,
+  db_id: DatabaseId,
+  budget: TimeoutBudget,
+) -> PgResult<BillingResource> {
+  let mut after = None;
+  loop {
+    let page = plane
+      .org_store()
+      .list_billing_resource_li(after, BILLING_PAGE_LIMIT, budget)
+      .await
+      .map_err(|err| admin_err_diag(err.into()))?;
+    if let Some(entry) = page.entry_li.into_iter().find(|entry| {
+      entry.org_id == org_id && entry.db_id == db_id && entry.engine == engine_kind
+    }) {
+      return Ok(entry);
+    }
+    match page.next_after {
+      Some(cursor) => after = Some(cursor),
+      None => break,
+    }
+  }
+  Err(pg_error(
+    SQLSTATE_INVALID_PARAMETER_VALUE,
+    "database is not provisioned in the directory",
+  ))
+}
+
+/// Loads the authoritative persisted database receipt for usage publication.
+async fn trusted_db_receipt<B: KvClient + Clone + 'static>(
+  plane: &TiKvAdminPlane<B>,
+  identity: &AdminIdentity,
+  org_id: OrgId,
+  engine_kind: EngineKind,
+  db_id: DatabaseId,
+  budget: TimeoutBudget,
+) -> PgResult<DbReceipt> {
+  let entry = find_billing_resource(plane, org_id, engine_kind, db_id, budget).await?;
+  let req = DbRequest {
+    source: entry.source,
+    binding: entry.binding,
+    namespace: entry.namespace,
+    ticket: entry.ticket,
+  };
+  let receipt = plane
+    .db_get(identity, req, budget)
+    .await
+    .map_err(admin_err_diag)?
+    .ok_or_else(|| {
+      pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "database receipt is not published",
+      )
+    })?;
+  let reservation = &receipt.resource.reservation;
+  if receipt.resource.db_id != db_id
+    || reservation.org_id != org_id
+    || reservation.engine != engine_kind
+    || reservation.token != entry.generation
+    || reservation.source != entry.source
+    || reservation.binding != entry.binding
+    || reservation.namespace != entry.namespace
+    || reservation.ticket != entry.ticket
+  {
+    return Err(pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "database receipt does not match the directory",
+    ));
+  }
+  Ok(receipt)
+}
+
+fn check_optional<T: Copy + PartialEq>(field: &str, given: Option<T>, trusted: T) -> PgResult<()> {
+  if let Some(value) = given
+    && value != trusted
+  {
+    return Err(pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      format!("usage `{field}` does not match the database directory"),
+    ));
+  }
+  Ok(())
 }
 
 pub(super) async fn exec_usage_write<B: KvClient + Clone + 'static>(
@@ -82,100 +153,105 @@ pub(super) async fn exec_usage_write<B: KvClient + Clone + 'static>(
       "confirmed per-user details must be published at database scope (user_id NULL) via share_li",
     ));
   }
+  identity.require_platform().map_err(admin_err_diag)?;
 
-  if let Ok(pending) = sonic_rs::from_str::<PendingUsageJson>(value_str)
-    && pending.pending
-  {
-    let _ = plane
-      .publish_pending_usage(
-        identity,
-        org_id,
-        month,
-        uf.engine,
-        uf.db_id,
-        &pending.name,
-        pending.source,
-        budget,
+  let payload: UsageWriteJson =
+    sonic_rs::from_str(value_str).map_err(|err| admin_err_diag(err.into()))?;
+
+  let db_view = plane
+    .db_view(identity, uf.db_id, budget)
+    .await
+    .map_err(admin_err_diag)?
+    .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "database not found"))?;
+  if db_view.org_id != org_id.get() || db_view.engine != uf.engine {
+    return Err(pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "database does not belong to the target organization or engine",
+    ));
+  }
+
+  if payload.pending {
+    if payload.share_li.is_some()
+      || payload.binding.is_some()
+      || payload.namespace.is_some()
+      || payload.ticket.is_some()
+    {
+      return Err(pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "pending usage payload must not carry confirmed fields",
+      ));
+    }
+    let name = payload
+      .name
+      .as_deref()
+      .filter(|name| !name.is_empty())
+      .ok_or_else(|| {
+        pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          "pending usage payload requires database `name`",
+        )
+      })?;
+    if name != db_view.name {
+      return Err(pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "usage name does not match the database directory",
+      ));
+    }
+    let source = payload.source.filter(|source| *source != 0).ok_or_else(|| {
+      pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "pending usage payload requires a positive `source`",
       )
-      .await
-      .map_err(admin_err_diag)?;
-  } else if let Ok(confirmed) = sonic_rs::from_str::<ConfirmedUsageJson>(value_str) {
+    })?;
     let org_view = plane
       .org_view(identity, org_id, budget)
       .await
       .map_err(admin_err_diag)?;
-    let db_view = plane
-      .db_view(identity, uf.db_id, budget)
-      .await
-      .map_err(admin_err_diag)?;
-    let source = confirmed
-      .source
-      .or_else(|| org_view.as_ref().and_then(|o| o.source))
-      .unwrap_or(1);
-    let binding = confirmed
-      .binding
-      .or_else(|| org_view.as_ref().and_then(|o| o.binding))
-      .unwrap_or(org_id.get());
-    let name = confirmed
-      .name
-      .or_else(|| db_view.as_ref().map(|d| d.name.clone()))
-      .ok_or_else(|| {
-        pg_error(
-          SQLSTATE_INVALID_PARAMETER_VALUE,
-          "usage payload missing database `name`",
-        )
-      })?;
-    let org_name = org_view.map_or_else(|| format!("org_{}", org_id.get()), |o| o.name);
-    let role_id = RoleId::new(1);
-    let user_id = db_view
-      .and_then(|d| d.default_user)
-      .or_else(|| confirmed.share_li.first().map(|(uid, _)| *uid))
-      .unwrap_or(1);
-    let receipt = DbReceipt {
-      resource: DbInstall {
-        reservation: DbReservation {
-          org_id,
-          token: 1,
-          engine: uf.engine,
-          name: LocalHipStr::from(name),
-          source,
-          binding,
-          namespace: confirmed.namespace,
-          ticket: confirmed.ticket,
-        },
-        db_id: uf.db_id,
-        user_id: UserId::new(user_id),
-        role_id,
-        ready: true,
-      },
-      org_name: LocalHipStr::from(org_name),
-      login: LocalHipStr::from("anydb"),
-    };
-    let mut shares = confirmed.share_li;
-    shares.sort_by_key(|(uid, _)| *uid);
-    let _ = plane
-      .publish_database_usage(identity, &receipt, month, &shares, budget)
-      .await
-      .map_err(admin_err_diag)?;
-  } else if let Ok(pending) = sonic_rs::from_str::<PendingUsageJson>(value_str) {
-    let _ = plane
+    if org_view.and_then(|view| view.source) != Some(source) {
+      return Err(pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "usage source does not match the organization binding",
+      ));
+    }
+    plane
       .publish_pending_usage(
         identity,
         org_id,
         month,
         uf.engine,
         uf.db_id,
-        &pending.name,
-        pending.source,
+        name,
+        source,
         budget,
       )
       .await
       .map_err(admin_err_diag)?;
   } else {
-    return Err(pg_error(
-      SQLSTATE_INVALID_PARAMETER_VALUE,
-      "invalid usage JSON value",
-    ));
+    let mut shares = payload.share_li.ok_or_else(|| {
+      pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "confirmed usage payload requires `share_li`",
+      )
+    })?;
+    let receipt = trusted_db_receipt(plane, identity, org_id, uf.engine, uf.db_id, budget).await?;
+    let reservation = &receipt.resource.reservation;
+    if let Some(name) = payload.name.as_deref()
+      && name != reservation.name.as_str()
+    {
+      return Err(pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "usage name does not match the database directory",
+      ));
+    }
+    check_optional("source", payload.source, reservation.source)?;
+    check_optional("binding", payload.binding, reservation.binding)?;
+    check_optional("namespace", payload.namespace, reservation.namespace)?;
+    check_optional("ticket", payload.ticket, reservation.ticket)?;
+    shares.sort_by_key(|(uid, _)| *uid);
+    plane
+      .publish_database_usage(identity, &receipt, month, &shares, budget)
+      .await
+      .map_err(admin_err_diag)?;
   }
 
   let manifest = plane
