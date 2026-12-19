@@ -2,9 +2,9 @@
 
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
-  CompareOp, DeclareStmt, ExceptionWhen, FetchCursorStmt, ForStmt, HandlerKind, HostExpr, HostOp,
-  IfBranch, IfStmt, LogicalOp, LoopStmt, OpenCursorStmt, RoutineBlock, RoutineExpr, RoutinePlace,
-  RoutineStmt, SqlSource, SqlState, VarKind,
+  CompareOp, DeclareStmt, FetchCursorStmt, ForStmt, HostExpr, HostOp, IfBranch, IfStmt, LogicalOp,
+  LoopStmt, OpenCursorStmt, RoutineBlock, RoutineExpr, RoutinePlace, RoutineStmt, SqlSource,
+  SqlState, VarKind,
 };
 use hipstr::LocalHipStr;
 
@@ -252,33 +252,33 @@ impl Compiler {
       arg_li,
     })));
     let user_block = self.lower_stmt_li_block(stmt_li, None)?;
-    let handler = anydb_sql_vm::ExceptionHandler {
-      kind: HandlerKind::Exit,
-      when: ExceptionWhen::SqlState(SqlState::NO_DATA_FOUND),
-      body: Box::new(RoutineBlock {
-        label: None,
-        decl_li: Vec::new(),
-        body_li: vec![RoutineStmt::Exit {
-          label: Some(exit_label.clone()),
+    let mut loop_body = vec![
+      RoutineStmt::FetchCursor(Box::new(FetchCursorStmt {
+        name: cursor.clone(),
+        into_li,
+      })),
+      RoutineStmt::If(Box::new(IfStmt {
+        branch_li: vec![IfBranch {
+          condition: RoutineExpr::Not(Box::new(RoutineExpr::Found)),
+          body: Box::new(RoutineBlock {
+            label: None,
+            decl_li: Vec::new(),
+            body_li: vec![RoutineStmt::Exit {
+              label: Some(exit_label.clone()),
+            }],
+            handler_li: Vec::new(),
+          }),
         }],
-        handler_li: Vec::new(),
-      }),
-    };
+        else_block: None,
+      })),
+      assign_stmt(&rec_flag, RoutineExpr::Constant(OwnedDatum::Bool(true))),
+    ];
+    loop_body.extend(user_block.body_li);
     let loop_block = RoutineBlock {
       label: None,
       decl_li: user_block.decl_li,
-      body_li: {
-        let mut body_li = vec![
-          RoutineStmt::FetchCursor(Box::new(FetchCursorStmt {
-            name: cursor.clone(),
-            into_li,
-          })),
-          assign_stmt(&rec_flag, RoutineExpr::Constant(OwnedDatum::Bool(true))),
-        ];
-        body_li.extend(user_block.body_li);
-        body_li
-      },
-      handler_li: vec![handler],
+      body_li: loop_body,
+      handler_li: Vec::new(),
     };
     block_body.push(RoutineStmt::Loop(Box::new(LoopStmt {
       label: Some(exit_label),

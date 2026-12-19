@@ -86,6 +86,29 @@ fn normal_block_releases_savepoint() {
 }
 
 #[test]
+fn for_query_does_not_swallow_user_no_data_found() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION for_raise() RETURNS int LANGUAGE plpgsql AS $$
+    DECLARE
+      r record;
+    BEGIN
+      FOR r IN SELECT 1 AS n LOOP
+        RAISE EXCEPTION 'boom' USING ERRCODE = '02000';
+      END LOOP;
+      RETURN 0;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new().with_result(outcome(&["n"], vec![vec![int(1)]]));
+  let error = invoke(&func, &mut host, &[], CallCfg::nested()).expect_err("user 02000 propagates");
+  assert_eq!(error.sqlstate(), "02000");
+  assert_eq!(error.to_string(), "boom");
+  assert_eq!(host.push_cnt, 0);
+}
+
+#[test]
 fn nested_handler_rethrow_reaches_outer_handler() {
   let func = compile(
     r#"

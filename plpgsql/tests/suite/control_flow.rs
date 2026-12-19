@@ -139,6 +139,7 @@ fn for_record_in_select() {
   assert_eq!(result.scalar, Some(int(30)));
   assert_eq!(host.sql_li(), vec!["SELECT id , amount FROM ledger"]);
   assert_eq!(host.prepare_cnt, 1);
+  assert_eq!(host.push_cnt, 0);
 }
 
 #[test]
