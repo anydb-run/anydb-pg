@@ -1,5 +1,6 @@
 //! Preloads `anydb.*` relation rows from [`TiKvAdminPlane`] with row-level org isolation.
 
+use core::slice::from_ref;
 use std::rc::Rc;
 
 use anydb_admin_core::{
@@ -198,10 +199,6 @@ impl RowSink {
 
   fn cap(&self) -> usize {
     self.limit.unwrap_or(ADMIN_PRELOAD_MAX_ROWS)
-  }
-
-  fn len(&self) -> usize {
-    self.row_li.len()
   }
 
   fn done(&self) -> bool {
@@ -480,15 +477,15 @@ fn extract_scan_filter(
   let mut seen_limit = false;
   let mut residual_below_limit = false;
   let mut limit_candidate = None;
-  loop {
-    let Some(parent_id) = single_parent(plan, cur) else {
-      break;
-    };
+  if let Some(scan_filter) = scan.filter
+    && !apply_filter_conjunct_li(plan, scan_filter, &slot_map, spec, &mut filter)
+  {
+    residual_below_limit = true;
+  }
+  while let Some(parent_id) = single_parent(plan, cur) {
     match plan.node(parent_id)? {
       PlanNode::Filter { pred, .. } => {
-        if seen_limit {
-          residual_below_limit = true;
-        } else if !apply_filter_conjunct_li(plan, *pred, &slot_map, spec, &mut filter) {
+        if seen_limit || !apply_filter_conjunct_li(plan, *pred, &slot_map, spec, &mut filter) {
           residual_below_limit = true;
         }
       }
@@ -763,7 +760,7 @@ async fn load_db_rows<B: KvClient + Clone + 'static>(
     };
     let default_li = plane
       .org_store()
-      .default_user_li(core::slice::from_ref(&entry), budget)
+      .default_user_li(from_ref(&entry), budget)
       .await
       .map_err(org_err_diag)?;
     let default_user = default_li
