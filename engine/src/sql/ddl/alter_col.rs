@@ -1,12 +1,22 @@
 //! Online `ADD COLUMN` volatile-default backfill and descriptor CAS helpers.
 
+use anydb_base::SqlDecimal;
 use anydb_kv::{KvClient, ReadMode, ScanReq};
+use anydb_pg_err::{
+  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_NOT_NULL_VIOLATION,
+  SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, SQLSTATE_STRING_DATA_LENGTH_MISMATCH,
+  SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
+};
+use anydb_plan::numeric_bounds;
+use anydb_tuple::RowV2;
 
 use super::prelude::*;
 use crate::sql::dml_host::{
   any_expr_callable, coerce_for_column, nextval_name_li, pl_diag_err, prefetch_default_nextval_li,
-  scan::scan_table_all,
 };
+
+/// Rows fetched per page while validating a column rewrite.
+const VALIDATE_SCAN_PAGE: u32 = 1_024;
 
 const VOLATILE_DEFAULT_TOKEN_LI: [&str; 17] = [
   "nextval",
@@ -266,18 +276,316 @@ pub(super) struct ColumnRewriteReq<'a, 'b, B: KvClient> {
   pub(super) bridge: Option<&'a BridgeCtx<'b, B>>,
   /// Table descriptor as it existed before the `ALTER COLUMN` mutated it.
   pub(super) scan_meta: &'a TableMeta,
+  /// Column descriptor before the change, used to decode stored payloads.
+  pub(super) old_col: &'a ColumnMeta,
+  /// Column descriptor after the change.
   pub(super) target: &'a ColumnMeta,
   pub(super) check_not_null: bool,
+  /// Whether the type or type modifier changed and needs stored-row checks.
   pub(super) check_type: bool,
   pub(super) budget: TimeoutBudget,
+}
+
+/// Physical Row v2 payload and index-key equivalence class.
+///
+/// Mirrors `encode_v2_col` / `decode_v2_col` in `anydb_store::datum` and
+/// `key_datum` in `anydb_index::key`: types in one class encode the same
+/// value into identical row payload bytes and identical index key bytes.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StorageEncoding {
+  SignedInt,
+  UnsignedInt,
+  Float,
+  Text,
+}
+
+/// Classifies one scalar type by its physical storage encoding.
+fn storage_encoding(ty: SqlType) -> Option<StorageEncoding> {
+  match ty {
+    SqlType::Bool | SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Year => {
+      Some(StorageEncoding::SignedInt)
+    }
+    SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 => {
+      Some(StorageEncoding::UnsignedInt)
+    }
+    SqlType::Float4 | SqlType::Float8 => Some(StorageEncoding::Float),
+    SqlType::Text
+    | SqlType::Varchar
+    | SqlType::Char
+    | SqlType::Name
+    | SqlType::Clob
+    | SqlType::Unknown => Some(StorageEncoding::Text),
+    _ => None,
+  }
+}
+
+/// Order-preserving width rank inside one storage encoding class.
+fn encoding_width(ty: SqlType) -> u8 {
+  match ty {
+    SqlType::Bool => 0,
+    SqlType::Int1 | SqlType::Uint1 => 1,
+    SqlType::Int2 | SqlType::Year | SqlType::Uint2 => 2,
+    SqlType::Int4 | SqlType::Uint4 => 4,
+    SqlType::Int8 | SqlType::Uint8 => 8,
+    SqlType::Float4 => 4,
+    SqlType::Float8 => 8,
+    _ => 0,
+  }
+}
+
+/// Whether changing `old` to `new` requires rewriting stored rows and
+/// rebuilding dependent indexes.
+///
+/// Only same-class, non-narrowing changes keep Row v2 payloads and index keys
+/// byte-identical. A typmod change keeps the same pg_type and is validated
+/// separately against every stored value.
+fn type_change_needs_rewrite(old: &ColumnMeta, new: &ColumnMeta) -> bool {
+  if old.pg_type == new.pg_type {
+    if old.pg_type.is_array() || old.pg_type == SqlType::AnyArray {
+      return old.elem_type != new.elem_type;
+    }
+    // `enum_type_oid` only tags a text-backed enum; payload bytes are identical.
+    return false;
+  }
+  if old.elem_type != new.elem_type {
+    return true;
+  }
+  let (Some(old_encoding), Some(new_encoding)) = (
+    storage_encoding(old.pg_type),
+    storage_encoding(new.pg_type),
+  ) else {
+    return true;
+  };
+  if old_encoding != new_encoding {
+    return true;
+  }
+  match old_encoding {
+    StorageEncoding::Text => false,
+    StorageEncoding::SignedInt | StorageEncoding::UnsignedInt | StorageEncoding::Float => {
+      encoding_width(new.pg_type) < encoding_width(old.pg_type)
+    }
+  }
+}
+
+/// Whether any index or non-null constraint depends on `col_id`'s stored key.
+fn column_has_dependent_storage(meta: &TableMeta, col_id: ColId) -> bool {
+  let index_depends = meta.index_li.iter().any(|index| {
+    index.key_col_li.contains(&col_id)
+      || index.include_col_li.contains(&col_id)
+      || index.expr_raw.is_some()
+      || index.pred_raw.is_some()
+  });
+  let constraint_depends = meta.constraint_li.iter().any(|constraint| {
+    constraint.kind != ConstraintKind::NotNull && constraint.col_li.contains(&col_id)
+  });
+  index_depends || constraint_depends
+}
+
+/// Declared character width from a PostgreSQL `varchar`/`bpchar` typmod.
+fn character_width(typmod: i32) -> Option<usize> {
+  usize::try_from(typmod - 4).ok().filter(|width| *width > 0)
+}
+
+/// Declared bit width from `bit`/`varbit` typmod.
+fn bit_width(col: &ColumnMeta) -> Option<usize> {
+  match col.typmod {
+    width if width > 0 => Some(width as usize),
+    _ if col.pg_type == SqlType::Bit => Some(1),
+    _ => None,
+  }
+}
+
+/// Counts significant integer digits of one finite decimal value.
+fn integer_digit_count(value: &SqlDecimal) -> usize {
+  let mut raw = Vec::new();
+  value.write_text_bytes(&mut raw);
+  let raw = raw.strip_prefix(b"-").unwrap_or(&raw);
+  let integer = raw.split(|byte| *byte == b'.').next().unwrap_or(raw);
+  let first_significant = integer
+    .iter()
+    .position(|byte| *byte != b'0')
+    .unwrap_or(integer.len());
+  integer.len() - first_significant
+}
+
+/// Validates one stored value against a narrowed type modifier.
+fn validate_typmod_narrowing(
+  old: &ColumnMeta,
+  target: &ColumnMeta,
+  value: &OwnedDatum,
+) -> PgResult<()> {
+  match target.pg_type {
+    SqlType::Varchar | SqlType::Bpchar => {
+      let Some(width) = character_width(target.typmod) else {
+        return Ok(());
+      };
+      if character_width(old.typmod).is_some_and(|old_width| old_width <= width) {
+        return Ok(());
+      }
+      let OwnedDatum::Text(text) = value else {
+        return Ok(());
+      };
+      if text.as_str().chars().count() > width {
+        return Err(pg_error(
+          SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
+          format!(
+            "value too long for type {} (maximum {} characters)",
+            target.pg_type.name(),
+            width
+          ),
+        ));
+      }
+    }
+    SqlType::Numeric => {
+      let Some((precision, scale)) = numeric_bounds(target.typmod) else {
+        return Ok(());
+      };
+      if numeric_bounds(old.typmod)
+        .is_some_and(|(old_precision, old_scale)| precision >= old_precision && scale >= old_scale)
+      {
+        return Ok(());
+      }
+      let OwnedDatum::Numeric(decimal) = value else {
+        return Ok(());
+      };
+      if !decimal.is_finite() {
+        return Ok(());
+      }
+      let rounded = decimal.round(i64::from(scale));
+      if !rounded.eq(decimal) {
+        return Err(pg_error(
+          SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+          format!("numeric value requires more than {} fractional digits", scale),
+        ));
+      }
+      let max_integer_digits = usize::from(precision).saturating_sub(usize::from(scale));
+      if integer_digit_count(&rounded) > max_integer_digits {
+        return Err(pg_error(
+          SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+          format!("numeric field overflow for type numeric({precision},{scale})"),
+        ));
+      }
+    }
+    SqlType::Bit | SqlType::VarBit => {
+      let Some(width) = bit_width(target) else {
+        return Ok(());
+      };
+      if bit_width(old).is_some_and(|old_width| old_width <= width) {
+        return Ok(());
+      }
+      let OwnedDatum::Text(text) = value else {
+        return Ok(());
+      };
+      let len = text.as_str().len();
+      if target.pg_type == SqlType::Bit && len != width {
+        return Err(pg_error(
+          SQLSTATE_STRING_DATA_LENGTH_MISMATCH,
+          format!("bit string length {len} does not match type bit({width})"),
+        ));
+      }
+      if len > width {
+        return Err(pg_error(
+          SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
+          format!("bit string too long for type bit varying({width})"),
+        ));
+      }
+    }
+    _ => {}
+  }
+  Ok(())
+}
+
+/// Inputs of one stored-row validation scan.
+struct RewriteCheck<'a> {
+  old_col: &'a ColumnMeta,
+  target: &'a ColumnMeta,
+  table_name: &'a str,
+  check_not_null: bool,
+  check_type: bool,
+  rewrite_required: bool,
+  dependent_storage: bool,
+}
+
+/// Scans every row through the pre-ALTER descriptor and validates it.
+async fn validate_rewrite_rows<B: KvClient>(
+  txn: &mut SqlTxn<B>,
+  store: &TableStore,
+  check: &RewriteCheck<'_>,
+) -> PgResult<()> {
+  let col_id = check.target.col_id;
+  let cell_id = i64::from(col_id.get());
+  let projection = [col_id];
+  let row_prefix = store.row_prefix();
+  let mut cursor: Option<Vec<u8>> = None;
+  loop {
+    let page = store
+      .scan_raw_dir(txn, (cursor.as_deref(), None), VALIDATE_SCAN_PAGE, false)
+      .await
+      .map_err(store_diag)?;
+    let short = page.len() < VALIDATE_SCAN_PAGE as usize;
+    let last_key = page.last().map(|(key, _)| key.clone());
+    for (_, raw) in &page {
+      let row = RowV2::parse(raw).map_err(store_diag)?;
+      let stored_non_null = row.get(cell_id).map_err(store_diag)?.is_some();
+      if check.rewrite_required && (stored_non_null || check.dependent_storage) {
+        return Err(pg_error(
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
+          format!(
+            "cannot change type of column \"{}\" of relation \"{}\": changing storage encoding requires a table rewrite",
+            check.old_col.name.as_str(),
+            check.table_name
+          ),
+        ));
+      }
+      let value = store
+        .decode(raw, &projection)
+        .map_err(store_diag)?
+        .into_iter()
+        .next()
+        .map_or(OwnedDatum::Null, |(_, value)| value);
+      if value.is_null() {
+        if check.check_not_null {
+          return Err(Box::new(
+            PgDiag::new(
+              SQLSTATE_NOT_NULL_VIOLATION,
+              format!(
+                "column \"{}\" of relation \"{}\" contains null values",
+                check.target.name.as_str(),
+                check.table_name
+              ),
+            )
+            .with_table(check.table_name)
+            .with_column(check.target.name.as_str()),
+          ));
+        }
+        continue;
+      }
+      if check.check_type {
+        validate_typmod_narrowing(check.old_col, check.target, &value)?;
+      }
+    }
+    if short {
+      break;
+    }
+    let Some(last) = last_key else {
+      break;
+    };
+    let Some(handle) = last.strip_prefix(row_prefix.as_slice()) else {
+      break;
+    };
+    let mut next = handle.to_vec();
+    next.push(0);
+    cursor = Some(next);
+  }
+  Ok(())
 }
 
 /// Validates every stored row before a `SET NOT NULL` or type rewrite.
 ///
 /// The scan reads the table through its pre-`ALTER` descriptor, so a value is
 /// decoded with the type it was written under. A null value rejects
-/// `SET NOT NULL` with `23502`; a value the new type cannot accept aborts the
-/// statement before the descriptor is published.
+/// `SET NOT NULL` with `23502`; a type change whose Row v2 payload or index key
+/// encoding differs rejects with `0A000` before the descriptor is published.
 pub(super) async fn exec_validate_column_rewrite<B: KvClient>(
   req: ColumnRewriteReq<'_, '_, B>,
 ) -> PgResult<()> {
@@ -285,6 +593,7 @@ pub(super) async fn exec_validate_column_rewrite<B: KvClient>(
     engine,
     bridge,
     scan_meta,
+    old_col,
     target,
     check_not_null,
     check_type,
@@ -294,39 +603,24 @@ pub(super) async fn exec_validate_column_rewrite<B: KvClient>(
     return Ok(());
   }
   let store = TableStore::new(scan_meta.clone(), handle_col(scan_meta)).map_err(store_diag)?;
-  let projection = [target.col_id];
-  let row_li = if let Some(bridge) = bridge {
+  let rewrite_required = check_type && type_change_needs_rewrite(old_col, target);
+  let dependent_storage =
+    rewrite_required && column_has_dependent_storage(scan_meta, target.col_id);
+  let check = RewriteCheck {
+    old_col,
+    target,
+    table_name: scan_meta.name.as_str(),
+    check_not_null,
+    check_type,
+    rewrite_required,
+    dependent_storage,
+  };
+  if let Some(bridge) = bridge {
     let mut txn = bridge.txn.lock().await;
-    scan_table_all(&mut txn, &store, &projection).await?
+    validate_rewrite_rows(&mut txn, &store, &check).await?;
   } else {
     let mut txn = engine.begin_aux_txn(budget).await.map_err(engine_diag)?;
-    scan_table_all(&mut txn, &store, &projection).await?
-  };
-  for (_, value_li) in row_li {
-    let value = value_li
-      .iter()
-      .find(|(col, _)| *col == target.col_id)
-      .map_or(OwnedDatum::Null, |(_, value)| value.clone());
-    if value.is_null() {
-      if check_not_null {
-        return Err(Box::new(
-          PgDiag::new(
-            "23502",
-            format!(
-              "column \"{}\" of relation \"{}\" contains null values",
-              target.name.as_str(),
-              scan_meta.name.as_str()
-            ),
-          )
-          .with_table(scan_meta.name.as_str())
-          .with_column(target.name.as_str()),
-        ));
-      }
-      continue;
-    }
-    if check_type {
-      coerce_for_column(target, value)?;
-    }
+    validate_rewrite_rows(&mut txn, &store, &check).await?;
   }
   Ok(())
 }

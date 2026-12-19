@@ -57,44 +57,37 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
           "ALTER COLUMN requires a column name",
         ));
       }
-      let Some(col) = embed
+      let Some(col_idx) = embed
         .meta
         .column_li
-        .iter_mut()
-        .find(|col| !col.dropped && col.name.as_str().eq_ignore_ascii_case(&col_name))
+        .iter()
+        .position(|col| !col.dropped && col.name.as_str().eq_ignore_ascii_case(&col_name))
       else {
         return Err(pg_error(
           SQLSTATE_UNDEFINED_COLUMN,
           format!("column \"{col_name}\" of relation \"{table_name}\" does not exist"),
         ));
       };
-      let old_col = col.clone();
+      let old_col = embed.meta.column_li[col_idx].clone();
+      let mut new_col = old_col.clone();
       let mut set_not_null = false;
       let mut type_changed = false;
       match &action.detail {
         AlterActionDetail::SetDefault(expr) => {
           let default_sql = arena.expr(*expr).span().slice(sql);
-          col.default_val = Some(OwnedDatum::Text(LocalHipStr::from(default_sql)));
+          new_col.default_val = Some(OwnedDatum::Text(LocalHipStr::from(default_sql)));
         }
-        AlterActionDetail::DropDefault => col.default_val = None,
+        AlterActionDetail::DropDefault => new_col.default_val = None,
         AlterActionDetail::SetNotNull => {
           if !old_col.not_null {
-            col.not_null = true;
+            new_col.not_null = true;
             set_not_null = true;
           }
         }
-        AlterActionDetail::DropNotNull => col.not_null = false,
+        AlterActionDetail::DropNotNull => new_col.not_null = false,
         AlterActionDetail::None => {
-          if let Some(Node::Type(tn)) = action.definition.map(|id| arena.node(id)) {
-            let (ty, elem, enum_type_oid, typmod) =
-              resolve_column_type_node(engine, tn, arena, resolve_enum)?;
-            col.pg_type = ty;
-            col.elem_type = elem;
-            col.enum_type_oid = enum_type_oid;
-            col.typmod = typmod;
-            type_changed = col.pg_type != old_col.pg_type
-              || col.elem_type != old_col.elem_type
-              || col.enum_type_oid != old_col.enum_type_oid;
+          let resolved = if let Some(Node::Type(tn)) = action.definition.map(|id| arena.node(id)) {
+            Some(resolve_column_type_node(engine, tn, arena, resolve_enum)?)
           } else if let Some(rest) = strip_kw_prefix(&action.tail, &["set", "data", "type"]) {
             let synth = format!("ALTER TABLE _t ALTER COLUMN _c TYPE {rest}");
             if let Ok(parsed_ty) = parse(&synth)
@@ -105,34 +98,37 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
               && let Node::AlterAction(sub_act) = parsed_ty.arena.node(sub_act_id)
               && let Some(Node::Type(tn)) = sub_act.definition.map(|id| parsed_ty.arena.node(id))
             {
-              let (ty, elem, enum_type_oid, typmod) =
-                resolve_column_type_node(engine, tn, &parsed_ty.arena, resolve_enum)?;
-              col.pg_type = ty;
-              col.elem_type = elem;
-              col.enum_type_oid = enum_type_oid;
-              col.typmod = typmod;
-              type_changed = col.pg_type != old_col.pg_type
-                || col.elem_type != old_col.elem_type
-                || col.enum_type_oid != old_col.enum_type_oid;
+              Some(resolve_column_type_node(
+                engine,
+                tn,
+                &parsed_ty.arena,
+                resolve_enum,
+              )?)
+            } else {
+              None
             }
+          } else {
+            None
+          };
+          if let Some((ty, elem, enum_type_oid, typmod)) = resolved {
+            new_col.pg_type = ty;
+            new_col.elem_type = elem;
+            new_col.enum_type_oid = enum_type_oid;
+            new_col.typmod = typmod;
+            type_changed = new_col.pg_type != old_col.pg_type
+              || new_col.elem_type != old_col.elem_type
+              || new_col.enum_type_oid != old_col.enum_type_oid
+              || new_col.typmod != old_col.typmod;
           }
         }
         _ => {}
       }
-      let new_col = col.clone();
       if set_not_null || type_changed {
-        let mut scan_meta = embed.meta.clone();
-        if let Some(slot) = scan_meta
-          .column_li
-          .iter_mut()
-          .find(|column| column.col_id == old_col.col_id)
-        {
-          *slot = old_col;
-        }
         exec_validate_column_rewrite(ColumnRewriteReq {
           engine,
           bridge,
-          scan_meta: &scan_meta,
+          scan_meta: &embed.meta,
+          old_col: &old_col,
           target: &new_col,
           check_not_null: set_not_null,
           check_type: type_changed,
@@ -140,6 +136,7 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
         })
         .await?;
       }
+      embed.meta.column_li[col_idx] = new_col;
       *dirty = true;
     }
     AlterActionKind::AddColumn => {

@@ -183,10 +183,145 @@ fn alter_column_type_validates_stored_values() -> TestResult {
       "ALTER TABLE type_probe ALTER COLUMN v TYPE int8",
     )
     .await?;
-    assert!(
-      matches!(err.sqlstate, "22P02" | "42804" | "22023"),
-      "unexpected sqlstate {}",
-      err.sqlstate
+    assert_eq!(err.sqlstate, "0A000", "unexpected sqlstate {}", err.sqlstate);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn alter_column_type_rejects_storage_reencoding_on_stored_rows() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session, _org, _db) = new_session().await?;
+    for sql_text in [
+      "CREATE TABLE reencode_probe (id int8 PRIMARY KEY, v text, i int4)",
+      "CREATE INDEX reencode_probe_v_idx ON reencode_probe (v)",
+      "CREATE INDEX reencode_probe_i_idx ON reencode_probe (i)",
+      "INSERT INTO reencode_probe VALUES (1, '42', 7)",
+    ] {
+      run(&mut session, sql_text).await?;
+    }
+    for sql_text in [
+      "ALTER TABLE reencode_probe ALTER COLUMN v TYPE int4",
+      "ALTER TABLE reencode_probe ALTER COLUMN i TYPE text",
+      "ALTER TABLE reencode_probe ALTER COLUMN i TYPE float8",
+    ] {
+      let err = run_err(&mut session, sql_text).await?;
+      assert_eq!(err.sqlstate, "0A000", "{sql_text}");
+    }
+    assert_eq!(
+      scalar(&mut session, "SELECT v FROM reencode_probe WHERE id = 1").await?,
+      "42"
+    );
+    assert_eq!(
+      scalar(&mut session, "SELECT i FROM reencode_probe WHERE id = 1").await?,
+      "7"
+    );
+    assert_eq!(
+      scalar(
+        &mut session,
+        "SELECT id FROM reencode_probe WHERE v = '42'"
+      )
+      .await?,
+      "1"
+    );
+    assert_eq!(
+      scalar(&mut session, "SELECT id FROM reencode_probe WHERE i = 7").await?,
+      "1"
+    );
+    assert_eq!(
+      scalar(
+        &mut session,
+        "SELECT data_type FROM information_schema.columns \
+         WHERE table_name = 'reencode_probe' AND column_name = 'v'"
+      )
+      .await?,
+      "text"
+    );
+    assert_eq!(
+      scalar(
+        &mut session,
+        "SELECT data_type FROM information_schema.columns \
+         WHERE table_name = 'reencode_probe' AND column_name = 'i'"
+      )
+      .await?,
+      "integer"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn alter_column_type_typmod_narrowing_validates_stored_rows() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session, _org, _db) = new_session().await?;
+    for sql_text in [
+      "CREATE TABLE narrow_probe (id int8 PRIMARY KEY, s text, n numeric(10,2), w int4)",
+      "CREATE INDEX narrow_probe_w_idx ON narrow_probe (w)",
+      "INSERT INTO narrow_probe VALUES (1, 'abcdef', 1234.56, 7)",
+    ] {
+      run(&mut session, sql_text).await?;
+    }
+    assert_eq!(
+      run_err(
+        &mut session,
+        "ALTER TABLE narrow_probe ALTER COLUMN s TYPE varchar(2)"
+      )
+      .await?
+      .sqlstate,
+      "22001"
+    );
+    run(
+      &mut session,
+      "ALTER TABLE narrow_probe ALTER COLUMN s TYPE varchar(20)",
+    )
+    .await?;
+    assert_eq!(
+      run_err(
+        &mut session,
+        "ALTER TABLE narrow_probe ALTER COLUMN s TYPE varchar(2)"
+      )
+      .await?
+      .sqlstate,
+      "22001"
+    );
+    assert_eq!(
+      scalar(&mut session, "SELECT s FROM narrow_probe WHERE id = 1").await?,
+      "abcdef"
+    );
+    assert_eq!(
+      run_err(
+        &mut session,
+        "ALTER TABLE narrow_probe ALTER COLUMN n TYPE numeric(4,2)"
+      )
+      .await?
+      .sqlstate,
+      "22003"
+    );
+    assert_eq!(
+      scalar(&mut session, "SELECT n FROM narrow_probe WHERE id = 1").await?,
+      "1234.56"
+    );
+    // Widening int4 to int8 keeps the same Row v2 payload and index key bytes.
+    run(
+      &mut session,
+      "ALTER TABLE narrow_probe ALTER COLUMN w TYPE int8",
+    )
+    .await?;
+    assert_eq!(
+      scalar(&mut session, "SELECT w FROM narrow_probe WHERE id = 1").await?,
+      "7"
+    );
+    assert_eq!(
+      scalar(
+        &mut session,
+        "SELECT id FROM narrow_probe WHERE w = 7"
+      )
+      .await?,
+      "1"
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
