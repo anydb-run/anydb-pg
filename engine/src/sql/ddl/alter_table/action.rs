@@ -1,6 +1,67 @@
 //! ALTER TABLE non-partition action handlers.
 
+use anydb_index::compile_expr;
+
 use super::*;
+use crate::sql::ddl::alter_constraint::rekey_back_to_implicit;
+
+/// Whether an index expression or partial predicate references `col_id`.
+///
+/// Stored index expressions address permanent column identifiers, so compile
+/// the binary payload and inspect its referenced column list. Malformed
+/// payloads are treated as dependent so a broken index is never left behind.
+fn index_expr_refs_col(index: &IndexMeta, live_col_li: &[ColId], col_id: ColId) -> bool {
+  [index.expr_raw.as_deref(), index.pred_raw.as_deref()]
+    .into_iter()
+    .flatten()
+    .any(|raw| match compile_expr(raw, live_col_li.to_vec()) {
+      Ok(plan) => plan.referenced_col_li().contains(&col_id),
+      Err(_) => true,
+    })
+}
+
+/// Returns the first child constraint name whose foreign key targets the
+/// primary-key columns of `embed`.
+fn pk_incoming_fk_child<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  embed: &EmbedTable,
+  pk_col_li: &[ColId],
+) -> Option<String> {
+  let pk_name_li: Vec<&str> = pk_col_li
+    .iter()
+    .filter_map(|cid| embed.meta.column(*cid).map(|col| col.name.as_str()))
+    .collect();
+  let incoming = engine
+    .catalog
+    .dir
+    .borrow()
+    .incoming_fk_li(auth.org_id, auth.db_id, embed.meta.table_id);
+  incoming.into_iter().find_map(|item| {
+    let fk = &item.fk;
+    let targets_pk = fk.ref_col_name_li.is_empty()
+      || (fk.ref_col_name_li.len() == pk_name_li.len()
+        && fk.ref_col_name_li.iter().all(|name| {
+          pk_name_li
+            .iter()
+            .any(|pk| name.as_str().eq_ignore_ascii_case(pk))
+        }));
+    if !targets_pk {
+      return None;
+    }
+    // A self-referencing foreign key dropped earlier in the same ALTER TABLE
+    // is no longer present in the local descriptor.
+    if item.child.table_id == embed.meta.table_id
+      && !embed
+        .fk_li
+        .iter()
+        .any(|live| live.name.as_str().eq_ignore_ascii_case(fk.name.as_str()))
+    {
+      return None;
+    }
+    Some(item.child.name.to_string())
+  })
+}
 
 pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32>>(
   ctx: &DdlCtx<'_, '_, B>,
@@ -84,7 +145,20 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
             set_not_null = true;
           }
         }
-        AlterActionDetail::DropNotNull => new_col.not_null = false,
+        AlterActionDetail::DropNotNull => {
+          let in_pk = embed.meta.constraint_li.iter().any(|con| {
+            con.kind == ConstraintKind::PrimaryKey && con.col_li.contains(&old_col.col_id)
+          });
+          if in_pk {
+            return Err(pg_error(
+              "42P16",
+              format!(
+                "column \"{col_name}\" of relation \"{table_name}\" is in a primary key"
+              ),
+            ));
+          }
+          new_col.not_null = false;
+        }
         AlterActionDetail::None => {
           let resolved = if let Some(Node::Type(tn)) = action.definition.map(|id| arena.node(id)) {
             Some(resolve_column_type_node(engine, tn, arena, resolve_enum)?)
@@ -242,10 +316,34 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
         });
         let constraints_changed = embed.meta.constraint_li.len() != prev_constraint_len;
         let retained_constraint_li = embed.meta.constraint_li.clone();
+        let prev_fk_len = embed.fk_li.len();
+        let prev_fk_meta_len = embed.meta.foreign_key_li.len();
+        let retained_foreign_key_li: Vec<_> = embed
+          .meta
+          .foreign_key_li
+          .iter()
+          .filter(|fk| !fk.col_li.contains(&col_id))
+          .cloned()
+          .collect();
+        embed
+          .fk_li
+          .retain(|fk| !fk.col_li.contains(&col_id));
+        let fk_changed =
+          embed.fk_li.len() != prev_fk_len || retained_foreign_key_li.len() != prev_fk_meta_len;
 
+        let live_col_li: Vec<ColId> = embed
+          .meta
+          .column_li
+          .iter()
+          .filter(|col| !col.dropped)
+          .map(|col| col.col_id)
+          .collect();
         let mut dropped_index_id_li = Vec::new();
         for index in &embed.meta.index_li {
-          if index.key_col_li.contains(&col_id) || index.include_col_li.contains(&col_id) {
+          if index.key_col_li.contains(&col_id)
+            || index.include_col_li.contains(&col_id)
+            || index_expr_refs_col(index, &live_col_li, col_id)
+          {
             dropped_index_id_li.push(index.index_id);
             if !index.is_btree() {
               ext_index_drop_li.push((
@@ -292,6 +390,10 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
           embed.meta.constraint_li = retained_constraint_li;
           *dirty = true;
         }
+        if fk_changed {
+          embed.meta.foreign_key_li = retained_foreign_key_li;
+          *dirty = true;
+        }
         if embed.identity_col == Some(col_id) {
           embed.identity_col = None;
           embed.meta.identity_col = None;
@@ -309,20 +411,100 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
     }
     AlterActionKind::DropConstraint => {
       let cname = node_list_name(arena, action.name).unwrap_or_default();
-      let before = embed.meta.constraint_li.len();
-      embed
+      let Some(con_idx) = embed
         .meta
         .constraint_li
-        .retain(|c| !c.name.as_str().eq_ignore_ascii_case(&cname));
-      if embed.meta.constraint_li.len() == before
-        && !has_word_seq(action_name_prefix(arena, sql, action), &["if", "exists"])
-      {
+        .iter()
+        .position(|c| c.name.as_str().eq_ignore_ascii_case(&cname))
+      else {
+        if has_word_seq(action_name_prefix(arena, sql, action), &["if", "exists"]) {
+          return Ok(ActionFlow::Continue);
+        }
         return Err(pg_error(
           SQLSTATE_UNDEFINED_OBJECT,
           format!("constraint \"{cname}\" of relation \"{table_name}\" does not exist"),
         ));
+      };
+      let con = embed.meta.constraint_li[con_idx].clone();
+      match con.kind {
+        ConstraintKind::ForeignKey => {
+          embed.meta.constraint_li.remove(con_idx);
+          embed
+            .meta
+            .foreign_key_li
+            .retain(|fk| !fk.name.as_str().eq_ignore_ascii_case(&cname));
+          embed
+            .fk_li
+            .retain(|fk| !fk.name.as_str().eq_ignore_ascii_case(&cname));
+          *dirty = true;
+        }
+        ConstraintKind::Unique => {
+          let backing_index = embed
+            .meta
+            .index_li
+            .iter()
+            .find(|idx| idx.unique && idx.name.as_str().eq_ignore_ascii_case(&cname))
+            .cloned();
+          if let Some(index) = backing_index {
+            if *dirty {
+              flush_alter_table_ext(engine, auth, embed, budget).await?;
+              *dirty = false;
+            }
+            let executor = engine
+              .ddl_executor()
+              .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+            let abort_source = AbortSource::new();
+            let abort = abort_source.token();
+            let call = DdlCall {
+              budget,
+              abort: &abort,
+            };
+            let report = executor
+              .drop_index(&embed.meta, index.index_id, call)
+              .await
+              .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+            embed.meta = report.meta;
+            embed
+              .meta
+              .constraint_li
+              .retain(|c| !c.name.as_str().eq_ignore_ascii_case(&cname));
+            if !index.is_btree() {
+              ext_index_drop_li.push((
+                index.name.to_string(),
+                matches!(index.kind, IndexKind::Gin { .. }),
+              ));
+            }
+            engine.evict_table_store(&embed.meta);
+          } else {
+            embed.meta.constraint_li.remove(con_idx);
+          }
+          *dirty = true;
+        }
+        ConstraintKind::PrimaryKey => {
+          if let Some(child) = pk_incoming_fk_child(engine, auth, embed, &con.col_li) {
+            return Err(pg_error(
+              "2BP01",
+              format!(
+                "cannot drop constraint \"{cname}\" because table \"{child}\" depends on it"
+              ),
+            ));
+          }
+          if *dirty {
+            flush_alter_table_ext(engine, auth, embed, budget).await?;
+            *dirty = false;
+          }
+          let pk_meta = embed.meta.clone();
+          let mut implicit_meta = embed.meta.clone();
+          implicit_meta.constraint_li.remove(con_idx);
+          rekey_back_to_implicit(engine, auth, bridge, &pk_meta, &implicit_meta, budget).await?;
+          embed.meta = implicit_meta;
+          *dirty = true;
+        }
+        _ => {
+          embed.meta.constraint_li.remove(con_idx);
+          *dirty = true;
+        }
       }
-      *dirty = true;
     }
     AlterActionKind::Owner => {
       let AlterActionDetail::Owner(role_li) = &action.detail else {

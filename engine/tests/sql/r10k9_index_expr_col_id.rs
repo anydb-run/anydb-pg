@@ -37,9 +37,18 @@ fn dropped_prefix_column_keeps_partial_and_expression_indexes_stable() -> TestRe
       vec![vec![Some("1".into())], vec![Some("2".into())]],
       "rows after dropping a"
     );
+    // Dropping the predicate column must cascade to the dependent partial
+    // index instead of leaving it pointing at a missing column.
+    exec_all(&mut s, "ALTER TABLE t DROP COLUMN b").await?;
+    exec_all(&mut s, "INSERT INTO t VALUES (3, 200)").await?;
+    let rows = row_li(&mut s, "SELECT id FROM t ORDER BY id").await?;
     assert_eq!(
-      exec_err(&mut s, "ALTER TABLE t DROP COLUMN b").await?,
-      "42P17"
+      rows,
+      vec![
+        vec![Some("1".into())],
+        vec![Some("2".into())],
+        vec![Some("3".into())]
+      ]
     );
 
     exec_all(

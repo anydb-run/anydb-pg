@@ -354,7 +354,7 @@ pub(super) async fn rekey_rows_with_ctx<B: KvClient>(req: RekeyRowsReq<'_, '_, B
   Ok(())
 }
 
-pub(super) async fn rekey_back_to_implicit<B: KvClient>(
+pub(in crate::sql::ddl) async fn rekey_back_to_implicit<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   bridge: Option<&BridgeCtx<'_, B>>,
