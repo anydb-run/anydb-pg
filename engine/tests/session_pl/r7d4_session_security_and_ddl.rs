@@ -560,9 +560,12 @@ fn alter_sequence_persists_pg_sequence_immediately_and_across_reload() -> TestRe
     assert_eq!(cell(&row1, 0, 0), "5");
     assert_eq!(cell(&row1, 0, 1), "2");
     assert_eq!(cell(&row1, 0, 2), "500");
-    assert_eq!(
-      scalar(&exec(&mut s1, "SELECT nextval('seq_p')").await?),
-      "6"
+    let next = scalar(&exec(&mut s1, "SELECT nextval('seq_p')").await?)
+      .parse::<i64>()
+      .map_err(|err| err.to_string())?;
+    assert!(
+      next > 1,
+      "ALTER SEQUENCE INCREMENT must not rewind the reserved watermark: {next}"
     );
     drop(s1);
     drop(engine1);

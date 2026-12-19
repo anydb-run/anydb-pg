@@ -1,6 +1,7 @@
 //! `ALTER SEQUENCE` execution and sequence option/ownership helpers.
 
 use anydb_kv::KvClient;
+use anydb_pg_parser::SequenceSpec;
 
 use super::{
   acl_object::effective_obj_owner,
@@ -71,18 +72,9 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
   require_object_owner(auth, seq_owner, &name)?;
   let previous_owned_by = entry.owned_by;
   let previous_binds_column_auto_id = entry.binds_column_auto_id;
-  let previous_increment_by = entry.meta.increment;
-  let previous_min_value = entry.meta.min_value;
-  let previous_max_value = entry.meta.max_value;
-  let previous_start = entry.meta.start;
-  let previous_cycle = entry.meta.cycle;
-  let mut increment_opt = None;
-  let mut min_opt: Option<Option<i64>> = None;
-  let mut max_opt: Option<Option<i64>> = None;
-  let mut start_opt = None;
+  let base = SequenceParam::from_entry(&entry);
+  let mut option = SequenceOptionInput::default();
   let mut restart_opt: Option<Option<i64>> = None;
-  let mut cycle_opt = None;
-  let mut cache_opt = None;
   for &action_id in arena.list_slice(def.action_li) {
     let Node::AlterAction(action) = arena.node(action_id) else {
       continue;
@@ -121,28 +113,28 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
         };
       }
       AlterActionDetail::SequenceIncrement(expr) => {
-        increment_opt = Some(require_seq_i64(arena, *expr, "INCREMENT")?);
+        option.increment = Some(require_seq_i64(arena, *expr, "INCREMENT")?);
       }
       AlterActionDetail::SequenceMinValue(expr) => {
-        min_opt = Some(Some(require_seq_i64(arena, *expr, "MINVALUE")?));
+        option.min_value = Some(Some(require_seq_i64(arena, *expr, "MINVALUE")?));
       }
       AlterActionDetail::SequenceNoMinValue => {
-        min_opt = Some(None);
+        option.min_value = Some(None);
       }
       AlterActionDetail::SequenceMaxValue(expr) => {
-        max_opt = Some(Some(require_seq_i64(arena, *expr, "MAXVALUE")?));
+        option.max_value = Some(Some(require_seq_i64(arena, *expr, "MAXVALUE")?));
       }
       AlterActionDetail::SequenceNoMaxValue => {
-        max_opt = Some(None);
+        option.max_value = Some(None);
       }
       AlterActionDetail::SequenceStart(expr) => {
-        start_opt = Some(require_seq_i64(arena, *expr, "START")?);
+        option.start = Some(require_seq_i64(arena, *expr, "START")?);
       }
       AlterActionDetail::SequenceCache(expr) => {
-        cache_opt = Some(require_seq_i64(arena, *expr, "CACHE")?);
+        option.cache = Some(require_seq_i64(arena, *expr, "CACHE")?);
       }
       AlterActionDetail::SequenceCycle(cycle) => {
-        cycle_opt = Some(*cycle);
+        option.cycle = Some(*cycle);
       }
       AlterActionDetail::SequenceRestart(expr) => {
         let value = match expr {
@@ -161,88 +153,36 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
       }
     }
   }
-  let increment = increment_opt.unwrap_or(entry.meta.increment);
-  if increment == 0 {
-    return Err(pg_error(
-      SQLSTATE_INVALID_PARAMETER_VALUE,
-      "INCREMENT must not be zero",
-    ));
-  }
-  if increment < 0 {
-    return Err(pg_error(
-      SQLSTATE_INVALID_PARAMETER_VALUE,
-      "negative INCREMENT is not supported",
-    ));
-  }
-  let default_min = if increment > 0 { 1 } else { i64::MIN };
-  let default_max = if increment > 0 { i64::MAX } else { -1 };
-  let min_value = match min_opt {
-    Some(Some(value)) => value,
-    Some(None) => default_min,
-    None => entry.meta.min_value,
-  };
-  let max_value = match max_opt {
-    Some(Some(value)) => value,
-    Some(None) => default_max,
-    None => entry.meta.max_value,
-  };
-  if min_value >= max_value {
-    return Err(pg_error(
-      SQLSTATE_INVALID_PARAMETER_VALUE,
-      format!("MINVALUE ({min_value}) must be less than MAXVALUE ({max_value})"),
-    ));
-  }
-  let start_value = match start_opt {
-    Some(value) => {
-      if value < min_value {
-        return Err(pg_error(
-          SQLSTATE_INVALID_PARAMETER_VALUE,
-          format!("START value ({value}) cannot be less than MINVALUE ({min_value})"),
-        ));
-      }
-      if value > max_value {
-        return Err(pg_error(
-          SQLSTATE_INVALID_PARAMETER_VALUE,
-          format!("START value ({value}) cannot be greater than MAXVALUE ({max_value})"),
-        ));
-      }
-      value
-    }
-    None => entry.meta.start,
-  };
+  let param = resolve_sequence_option(option, base, false)?;
   let restart = restart_opt
     .map(|value| {
-      let value = value.unwrap_or(start_value);
-      if value < min_value {
+      let value = value.unwrap_or(param.start);
+      if value < param.min_value {
         return Err(pg_error(
           SQLSTATE_INVALID_PARAMETER_VALUE,
-          format!("RESTART value ({value}) cannot be less than MINVALUE ({min_value})"),
+          format!(
+            "RESTART value ({value}) cannot be less than MINVALUE ({})",
+            param.min_value
+          ),
         ));
       }
-      if value > max_value {
+      if value > param.max_value {
         return Err(pg_error(
           SQLSTATE_INVALID_PARAMETER_VALUE,
-          format!("RESTART value ({value}) cannot be greater than MAXVALUE ({max_value})"),
+          format!(
+            "RESTART value ({value}) cannot be greater than MAXVALUE ({})",
+            param.max_value
+          ),
         ));
       }
       Ok(value)
     })
     .transpose()?;
-  if let Some(cache) = cache_opt
-    && cache <= 0
-  {
-    return Err(pg_error(
-      SQLSTATE_INVALID_PARAMETER_VALUE,
-      format!("CACHE ({cache}) must be greater than zero"),
-    ));
-  }
-  entry.meta.increment = increment;
-  entry.meta.min_value = min_value;
-  entry.meta.max_value = max_value;
-  entry.meta.start = start_value;
-  if let Some(cycle) = cycle_opt {
-    entry.meta.cycle = cycle;
-  }
+  entry.meta.increment = param.increment;
+  entry.meta.min_value = param.min_value;
+  entry.meta.max_value = param.max_value;
+  entry.meta.start = param.start;
+  entry.meta.cycle = param.cycle;
   if let Some(value) = restart {
     entry.current_val = value;
     entry.called = false;
@@ -251,11 +191,7 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
   // Any option that changes how the next value is derived must drop the local
   // `AutoIdCache` window: a cached contiguous window was aligned for the old
   // increment or bounds and would otherwise keep serving old-step values.
-  let options_changed = entry.meta.increment != previous_increment_by
-    || entry.meta.min_value != previous_min_value
-    || entry.meta.max_value != previous_max_value
-    || entry.meta.start != previous_start
-    || entry.meta.cycle != previous_cycle;
+  let options_changed = param != base;
   // Rebinding a native `SERIAL`/identity sequence to another table or column,
   // or detaching it with `OWNED BY NONE`, severs the shared column watermark:
   // the sequence must allocate on its own `(0, pg_oid)` key and never rebase
@@ -273,38 +209,43 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
     .dir
     .borrow_mut()
     .insert_sequence(auth.org_id, auth.db_id, entry.clone());
-  let need_rebase = restart.is_some()
-    || options_changed
-    || (owned_changed && previous_binds_column_auto_id && (entry.called || entry.current_val != 0));
-  if need_rebase {
+  let owned_rebase =
+    owned_changed && previous_binds_column_auto_id && (entry.called || entry.current_val != 0);
+  if restart.is_some() || owned_rebase || options_changed {
     let (key, kind) = engine
       .sequence_auto_key(auth.org_id, auth.db_id, schema_id, &name, entry.meta.pg_oid)
       .map_err(engine_diag)?;
-    let base_val = if entry.called {
-      entry
-        .current_val
-        .saturating_add(entry.meta.increment.saturating_sub(1))
+    if restart.is_some() || owned_rebase {
+      let base_val = if entry.called {
+        entry
+          .current_val
+          .saturating_add(entry.meta.increment.saturating_sub(1))
+      } else {
+        entry.current_val.saturating_sub(1)
+      };
+      // Only an explicit RESTART rewrites the watermark downward; a plain
+      // option change may only advance it monotonically.
+      let watermark = if restart.is_some() {
+        engine
+          .catalog
+          .auto_id
+          .0
+          .reset_budget(key, kind, base_val, budget)
+          .await
+      } else {
+        engine
+          .catalog
+          .auto_id
+          .0
+          .force_rebase_budget(key, kind, base_val, budget)
+          .await
+      };
+      watermark.map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
     } else {
-      entry.current_val.saturating_sub(1)
-    };
-    let exact =
-      restart.is_some() || (options_changed && entry.called && !entry.binds_column_auto_id);
-    let watermark = if exact {
-      engine
-        .catalog
-        .auto_id
-        .0
-        .reset_budget(key, kind, base_val, budget)
-        .await
-    } else {
-      engine
-        .catalog
-        .auto_id
-        .0
-        .force_rebase_budget(key, kind, base_val, budget)
-        .await
-    };
-    watermark.map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+      // Option changes drop this core's cached window so the next allocation
+      // refills above the durable watermark instead of serving old-step values.
+      engine.catalog.auto_id.0.invalidate(key);
+    }
     engine
       .catalog
       .sequence
@@ -312,6 +253,169 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
       .invalidate_seq(auth.org_id, auth.db_id, schema_id, &name);
   }
   Ok(())
+}
+
+/// Unresolved sequence options parsed from `CREATE SEQUENCE` or `ALTER SEQUENCE`.
+#[derive(Default)]
+pub(super) struct SequenceOptionInput {
+  pub increment: Option<i64>,
+  pub min_value: Option<Option<i64>>,
+  pub max_value: Option<Option<i64>>,
+  pub start: Option<i64>,
+  pub cycle: Option<bool>,
+  pub cache: Option<i64>,
+}
+
+/// Resolved and validated sequence parameters shared by `CREATE` and `ALTER`.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct SequenceParam {
+  pub increment: i64,
+  pub min_value: i64,
+  pub max_value: i64,
+  pub start: i64,
+  pub cycle: bool,
+}
+
+impl SequenceParam {
+  /// Defaults of a new ascending sequence.
+  pub(super) const fn create_default() -> Self {
+    Self {
+      increment: 1,
+      min_value: 1,
+      max_value: i64::MAX,
+      start: 1,
+      cycle: false,
+    }
+  }
+
+  /// Existing options of one resident sequence entry.
+  pub(super) const fn from_entry(entry: &SequenceEntry) -> Self {
+    Self {
+      increment: entry.meta.increment,
+      min_value: entry.meta.min_value,
+      max_value: entry.meta.max_value,
+      start: entry.meta.start,
+      cycle: entry.meta.cycle,
+    }
+  }
+}
+
+/// Parses the structured options of one `CREATE SEQUENCE` statement.
+pub(super) fn sequence_option_from_spec(
+  arena: &AstArena<'_>,
+  spec: &SequenceSpec,
+) -> PgResult<SequenceOptionInput> {
+  let increment = spec
+    .increment
+    .map(|id| require_seq_i64(arena, id, "INCREMENT"))
+    .transpose()?;
+  let start = spec
+    .start
+    .map(|id| require_seq_i64(arena, id, "START"))
+    .transpose()?;
+  let cache = spec
+    .cache
+    .map(|id| require_seq_i64(arena, id, "CACHE"))
+    .transpose()?;
+  let min_value = if spec.no_min_value {
+    Some(None)
+  } else {
+    spec
+      .min_value
+      .map(|id| require_seq_i64(arena, id, "MINVALUE").map(Some))
+      .transpose()?
+  };
+  let max_value = if spec.no_max_value {
+    Some(None)
+  } else {
+    spec
+      .max_value
+      .map(|id| require_seq_i64(arena, id, "MAXVALUE").map(Some))
+      .transpose()?
+  };
+  Ok(SequenceOptionInput {
+    increment,
+    min_value,
+    max_value,
+    start,
+    cycle: spec.cycle,
+    cache,
+  })
+}
+
+/// Applies defaults and validates one set of sequence options.
+///
+/// `start_from_min` selects the `CREATE` default (`START` defaults to the
+/// effective `MINVALUE`); `ALTER` keeps the previous start unless it is set.
+pub(super) fn resolve_sequence_option(
+  option: SequenceOptionInput,
+  base: SequenceParam,
+  start_from_min: bool,
+) -> PgResult<SequenceParam> {
+  let increment = option.increment.unwrap_or(base.increment);
+  if increment == 0 {
+    return Err(pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "INCREMENT must not be zero",
+    ));
+  }
+  if increment < 0 {
+    return Err(pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "negative INCREMENT is not supported",
+    ));
+  }
+  // Only ascending sequences are supported; their default bounds are fixed.
+  let min_value = match option.min_value {
+    Some(Some(value)) => value,
+    Some(None) => 1,
+    None => base.min_value,
+  };
+  let max_value = match option.max_value {
+    Some(Some(value)) => value,
+    Some(None) => i64::MAX,
+    None => base.max_value,
+  };
+  if min_value >= max_value {
+    return Err(pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      format!("MINVALUE ({min_value}) must be less than MAXVALUE ({max_value})"),
+    ));
+  }
+  let start = match option.start {
+    Some(value) => {
+      if value < min_value {
+        return Err(pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          format!("START value ({value}) cannot be less than MINVALUE ({min_value})"),
+        ));
+      }
+      if value > max_value {
+        return Err(pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          format!("START value ({value}) cannot be greater than MAXVALUE ({max_value})"),
+        ));
+      }
+      value
+    }
+    None if start_from_min => min_value,
+    None => base.start,
+  };
+  if let Some(cache) = option.cache
+    && cache <= 0
+  {
+    return Err(pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      format!("CACHE ({cache}) must be greater than zero"),
+    ));
+  }
+  Ok(SequenceParam {
+    increment,
+    min_value,
+    max_value,
+    start,
+    cycle: option.cycle.unwrap_or(base.cycle),
+  })
 }
 
 /// Extracts one required integer expression for a sequence option.

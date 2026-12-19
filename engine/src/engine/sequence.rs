@@ -176,35 +176,51 @@ impl<B: KvClient> SequenceRuntime<B> {
     let count = u64::try_from(entry.meta.increment)
       .map_err(|_| Error::Session(Box::new(String::from("sequence increment is too large"))))?;
     // The wall clock only paces cache refills; the CAS allocator orders values.
-    let range = self
-      .auto_id
-      .alloc_batch_budget(key, kind, count, now_ms(), budget)
-      .await
-      .map_err(|err| Error::Session(Box::new(err.to_string())))?;
-    let value = *range.start();
-    if value < entry.meta.min_value || value > entry.meta.max_value {
-      return Err(Error::Session(Box::new(format!(
-        "sequence \"{name}\" exceeded its bounds"
-      ))));
-    }
-    if let Some(slot) = self
-      .dir
-      .borrow_mut()
-      .sequence_mut_in(org_id, db_id, schema_id, name)
-    {
-      slot.current_val = value;
-      slot.called = true;
-    }
-    self
-      .sequence
-      .borrow_mut()
-      .setval_local(org_id, db_id, schema_id, name, value);
-    if let Some(core) = &self.core_sequence {
-      core
+    let mut wrapped = false;
+    loop {
+      let range = self
+        .auto_id
+        .alloc_batch_budget(key, kind, count, now_ms(), budget)
+        .await
+        .map_err(|err| Error::Session(Box::new(err.to_string())))?;
+      let value = *range.start();
+      if value < entry.meta.min_value || value > entry.meta.max_value {
+        if entry.meta.cycle && !wrapped {
+          // A cyclic sequence wraps once to MINVALUE: rewrite the durable
+          // watermark to MINVALUE - 1 so the retried refill starts there.
+          let next_val = entry.meta.min_value.saturating_sub(1);
+          self
+            .auto_id
+            .0
+            .reset_budget(key, kind, next_val, budget)
+            .await
+            .map_err(|err| Error::Session(Box::new(err.to_string())))?;
+          wrapped = true;
+          continue;
+        }
+        return Err(Error::Session(Box::new(format!(
+          "sequence \"{name}\" exceeded its bounds"
+        ))));
+      }
+      if let Some(slot) = self
+        .dir
+        .borrow_mut()
+        .sequence_mut_in(org_id, db_id, schema_id, name)
+      {
+        slot.current_val = value;
+        slot.called = true;
+      }
+      self
+        .sequence
         .borrow_mut()
         .setval_local(org_id, db_id, schema_id, name, value);
+      if let Some(core) = &self.core_sequence {
+        core
+          .borrow_mut()
+          .setval_local(org_id, db_id, schema_id, name, value);
+      }
+      return Ok(value);
     }
-    Ok(value)
   }
 
   /// Persists and rebases a sequence watermark for `setval` or `RESTART IDENTITY`.

@@ -332,3 +332,56 @@ fn trigger_nextval_refills_without_duplicating_writes() -> TestResult {
     .map_err(|err| err.to_string())
   })
 }
+
+#[test]
+fn alter_sequence_without_restart_never_rewinds_shared_watermark() -> TestResult {
+  on_test_stack(|| {
+    let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+    rt.block_on(Box::pin(async {
+      let cfg = AnyDbConfig::default();
+      let node_a = Rc::new(support::mock_engine(&cfg)?);
+      let (org, db, role) = node_a
+        .seed("altrew_t", "altrew_db", "altrew_u", TimeoutCeiling::default())
+        .await?;
+      let node_b = Rc::new(node_a.clone_core(&cfg)?);
+      let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
+      let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
+      let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
+
+      exec(&mut sess_a, "CREATE SEQUENCE shared_seq").await?;
+      assert_eq!(
+        scalar(&exec(&mut sess_a, "SELECT nextval('shared_seq'::regclass)").await?),
+        "1"
+      );
+      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_b
+        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+        .await?;
+      let from_b = scalar(&exec(&mut sess_b, "SELECT nextval('shared_seq'::regclass)").await?)
+        .parse::<i64>()?;
+      assert!(from_b > 1, "second node did not advance: {from_b}");
+
+      // A non-RESTART option change must never rewind the global watermark.
+      exec(
+        &mut sess_a,
+        "ALTER SEQUENCE shared_seq MAXVALUE 100000",
+      )
+      .await?;
+      let after_a = scalar(&exec(&mut sess_a, "SELECT nextval('shared_seq'::regclass)").await?)
+        .parse::<i64>()?;
+      let after_b = scalar(&exec(&mut sess_b, "SELECT nextval('shared_seq'::regclass)").await?)
+        .parse::<i64>()?;
+      assert!(
+        after_a > from_b,
+        "ALTER SEQUENCE rewound the global watermark: from_b={from_b}, after_a={after_a}"
+      );
+      assert!(
+        after_b > from_b,
+        "peer allocation regressed after ALTER SEQUENCE: from_b={from_b}, after_b={after_b}"
+      );
+      assert_ne!(after_a, after_b, "both nodes handed out the same value");
+      Ok::<(), Box<dyn error::Error>>(())
+    }))
+    .map_err(|err| err.to_string())
+  })
+}

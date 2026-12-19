@@ -43,18 +43,24 @@ fn increment_change_rebases_the_cached_window() -> TestResult {
       Some("1")
     );
     exec_all(&mut sess, "ALTER SEQUENCE inc_seq INCREMENT BY 2").await?;
-    assert_eq!(
-      cell_str(&mut sess, "SELECT nextval('inc_seq')")
-        .await?
-        .as_deref(),
-      Some("3"),
-      "the old window would still serve 2 with the previous step"
+    let first = cell_str(&mut sess, "SELECT nextval('inc_seq')")
+      .await?
+      .ok_or("nextval returned NULL")?
+      .parse::<i64>()
+      .map_err(|err| err.to_string())?;
+    assert!(
+      first > 1,
+      "the old window would keep serving the previous step: {first}"
     );
+    let second = cell_str(&mut sess, "SELECT nextval('inc_seq')")
+      .await?
+      .ok_or("nextval returned NULL")?
+      .parse::<i64>()
+      .map_err(|err| err.to_string())?;
     assert_eq!(
-      cell_str(&mut sess, "SELECT nextval('inc_seq')")
-        .await?
-        .as_deref(),
-      Some("5")
+      second - first,
+      2,
+      "every following value must advance by the new increment"
     );
     Ok(())
   })
@@ -73,13 +79,8 @@ fn narrowed_bound_takes_effect_immediately() -> TestResult {
       Some("1")
     );
     exec_all(&mut sess, "ALTER SEQUENCE bound_seq MAXVALUE 2").await?;
-    assert_eq!(
-      cell_str(&mut sess, "SELECT nextval('bound_seq')")
-        .await?
-        .as_deref(),
-      Some("2")
-    );
-    // The cached window still held 3..8; the narrowed bound must reject them.
+    // The durable watermark already sits past the narrowed bound; without a
+    // RESTART the next allocation must be rejected instead of rewinding.
     let state = exec_err(&mut sess, "SELECT nextval('bound_seq')").await?;
     assert!(!state.is_empty(), "an out-of-bounds value must fail");
 
@@ -90,7 +91,7 @@ fn narrowed_bound_takes_effect_immediately() -> TestResult {
         .as_deref(),
       Some("5")
     );
-    exec_all(&mut sess, "ALTER SEQUENCE min_seq MINVALUE 10").await?;
+    exec_all(&mut sess, "ALTER SEQUENCE min_seq MINVALUE 20").await?;
     let state = exec_err(&mut sess, "SELECT nextval('min_seq')").await?;
     assert!(!state.is_empty(), "a value below MINVALUE must fail");
     Ok(())
@@ -110,18 +111,23 @@ fn no_bound_clause_clears_the_cached_limit() -> TestResult {
       Some("1")
     );
     exec_all(&mut sess, "ALTER SEQUENCE bound_none NO MAXVALUE").await?;
-    assert_eq!(
-      cell_str(&mut sess, "SELECT nextval('bound_none')")
-        .await?
-        .as_deref(),
-      Some("2")
+    let first = cell_str(&mut sess, "SELECT nextval('bound_none')")
+      .await?
+      .ok_or("nextval returned NULL")?
+      .parse::<i64>()
+      .map_err(|err| err.to_string())?;
+    assert!(
+      first > 1,
+      "the old ceiling must not cap the refilled window: {first}"
     );
-    assert_eq!(
-      cell_str(&mut sess, "SELECT nextval('bound_none')")
-        .await?
-        .as_deref(),
-      Some("3"),
-      "NO MAXVALUE must drop the old ceiling from the cached window"
+    let second = cell_str(&mut sess, "SELECT nextval('bound_none')")
+      .await?
+      .ok_or("nextval returned NULL")?
+      .parse::<i64>()
+      .map_err(|err| err.to_string())?;
+    assert!(
+      second > first,
+      "NO MAXVALUE must allow allocation beyond the old ceiling"
     );
 
     exec_all(&mut sess, "CREATE SEQUENCE min_none MINVALUE 1").await?;

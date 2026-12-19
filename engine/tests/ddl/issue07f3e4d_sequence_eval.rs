@@ -42,18 +42,23 @@ fn altered_increment_changes_every_following_value() -> TestResult {
       Some("1")
     );
     exec_all(&mut session, "ALTER SEQUENCE step_seq INCREMENT BY 3").await?;
-    assert_eq!(
-      cell_str(&mut session, "SELECT nextval('step_seq')")
-        .await?
-        .as_deref(),
-      Some("4"),
-      "the cached window must rebase onto the new step of three"
+    let first = cell_str(&mut session, "SELECT nextval('step_seq')")
+      .await?
+      .ok_or("nextval returned NULL")?
+      .parse::<i64>()
+      .map_err(|err| err.to_string())?;
+    assert!(
+      first > 1,
+      "the cached window must be dropped without rewinding the watermark: {first}"
     );
+    let second = cell_str(&mut session, "SELECT nextval('step_seq')")
+      .await?
+      .ok_or("nextval returned NULL")?
+      .parse::<i64>()
+      .map_err(|err| err.to_string())?;
     assert_eq!(
-      cell_str(&mut session, "SELECT nextval('step_seq')")
-        .await?
-        .as_deref(),
-      Some("7"),
+      second - first,
+      3,
       "every later value must advance by the new step"
     );
     Ok(())

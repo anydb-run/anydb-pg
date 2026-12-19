@@ -8,7 +8,9 @@ use super::{
   acl_owner::{exec_drop_owned, exec_grant_stmt, exec_reassign_owned},
   acl_owner_to::{exec_alter_routine_owner, exec_alter_schema_owner, persist_non_table_owner},
   alter_object::exec_alter_view,
-  alter_seq::exec_alter_sequence,
+  alter_seq::{
+    SequenceParam, exec_alter_sequence, resolve_sequence_option, sequence_option_from_spec,
+  },
   alter_table::exec_alter_table,
   context::{
     DdlCtx, PluginDdl, check_schema_name, node_list_part_li, resolve_create_schema,
@@ -216,37 +218,8 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
               format!("relation \"{name}\" already exists"),
             ));
           }
-          let spec = &def.spec;
-          let increment_by = int_of(arena, spec.increment).unwrap_or(1);
-          if increment_by == 0 {
-            return Err(pg_error(
-              SQLSTATE_INVALID_PARAMETER_VALUE,
-              "INCREMENT must not be zero",
-            ));
-          }
-          let min_value = if spec.no_min_value {
-            i64::MIN
-          } else {
-            int_of(arena, spec.min_value).unwrap_or(1)
-          };
-          let max_value = if spec.no_max_value {
-            i64::MAX
-          } else {
-            int_of(arena, spec.max_value).unwrap_or(i64::MAX)
-          };
-          let start_val = int_of(arena, spec.start).unwrap_or_else(|| {
-            if increment_by < 0 {
-              if spec.max_value.is_some() && !spec.no_max_value {
-                max_value
-              } else {
-                -1
-              }
-            } else if spec.min_value.is_some() && !spec.no_min_value {
-              min_value
-            } else {
-              1
-            }
-          });
+          let option = sequence_option_from_spec(arena, &def.spec)?;
+          let param = resolve_sequence_option(option, SequenceParam::create_default(), true)?;
           let pg_oid = pinned(|| engine.alloc_nonzero_oid(auth.org_id, auth.db_id, budget))
             .await
             .map_err(store_diag)?;
@@ -255,15 +228,15 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
               pg_oid,
               schema_id,
               name: LocalHipStr::from(name.as_str()),
-              start: start_val,
-              increment: increment_by,
-              min_value,
-              max_value,
-              cycle: spec.cycle.unwrap_or(false),
+              start: param.start,
+              increment: param.increment,
+              min_value: param.min_value,
+              max_value: param.max_value,
+              cycle: param.cycle,
             },
             owned_by: None,
             binds_column_auto_id: false,
-            current_val: start_val,
+            current_val: param.start,
             called: false,
             revision: 0,
           };
@@ -329,14 +302,14 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
               .borrow_mut()
               .set_obj_acl(target, &merged_li, !merged_li.is_empty());
           }
-          if start_val != 1 || increment_by != 1 {
+          if param.start != 1 || param.increment != 1 {
             let (key, kind) = engine
               .sequence_auto_key(auth.org_id, auth.db_id, schema_id, &name, pg_oid)
               .map_err(store_diag)?;
             engine
               .catalog
               .auto_id
-              .force_rebase_budget(key, kind, start_val.saturating_sub(1), budget)
+              .force_rebase_budget(key, kind, param.start.saturating_sub(1), budget)
               .await
               .map_err(store_diag)?;
           }
@@ -618,30 +591,4 @@ pub(crate) async fn try_exec_ddl<B: KvClient>(
     Ok(tag)
   })
   .await
-}
-
-fn int_of(arena: &AstArena<'_>, expr: Option<ExprAstId>) -> Option<i64> {
-  let id = expr?;
-  let (sign, text) = match arena.expr(id) {
-    Expr::Literal {
-      lit: Literal::Number { text, .. },
-      ..
-    } => (1_i64, *text),
-    Expr::Unary {
-      op: UnaryOp::Minus,
-      expr,
-      ..
-    } => {
-      let Expr::Literal {
-        lit: Literal::Number { text, .. },
-        ..
-      } = arena.expr(*expr)
-      else {
-        return None;
-      };
-      (-1_i64, *text)
-    }
-    _ => return None,
-  };
-  sign.checked_mul(text.parse::<i64>().ok()?)
 }

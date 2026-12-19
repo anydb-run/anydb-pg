@@ -569,3 +569,93 @@ fn r9p9b_alter_sequence_rejects_invalid_bounds_and_options() -> TestResult {
     Ok(())
   })
 }
+
+#[test]
+fn r10p14_create_sequence_rejects_invalid_options_and_defaults_min() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    for (sql, label) in [
+      (
+        "CREATE SEQUENCE bad_bounds MINVALUE 100 MAXVALUE 10",
+        "min above max",
+      ),
+      (
+        "CREATE SEQUENCE bad_equal MINVALUE 10 MAXVALUE 10",
+        "equal bounds",
+      ),
+      (
+        "CREATE SEQUENCE bad_start_low MINVALUE 10 START WITH 1",
+        "start below min",
+      ),
+      (
+        "CREATE SEQUENCE bad_start_high MAXVALUE 10 START WITH 11",
+        "start above max",
+      ),
+      ("CREATE SEQUENCE bad_cache CACHE 0", "zero cache"),
+      ("CREATE SEQUENCE bad_neg_cache CACHE -1", "negative cache"),
+      (
+        "CREATE SEQUENCE bad_increment INCREMENT BY -1",
+        "negative increment",
+      ),
+      (
+        "CREATE SEQUENCE bad_zero_increment INCREMENT BY 0",
+        "zero increment",
+      ),
+    ] {
+      assert_eq!(
+        exec_err(&mut f.admin, sql).await?,
+        "22023",
+        "{label} must be rejected as an invalid parameter"
+      );
+    }
+
+    exec_all(
+      &mut f.admin,
+      "CREATE SEQUENCE default_min_seq NO MINVALUE NO MAXVALUE;",
+    )
+    .await?;
+    let schema_id = SchemaId::new(1);
+    {
+      let dir = f.engine.probe().dir.borrow();
+      let entry = dir
+        .sequence_in(f.org_id, f.db_id, schema_id, "default_min_seq")
+        .ok_or("default_min_seq missing")?;
+      assert_eq!(
+        entry.meta.min_value, 1,
+        "an ascending NO MINVALUE sequence must default to 1"
+      );
+      assert_eq!(entry.meta.max_value, i64::MAX);
+    }
+    assert_eq!(
+      cell_str(&mut f.admin, "SELECT nextval('default_min_seq')")
+        .await?
+        .as_deref(),
+      Some("1")
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn r10p14_cycle_sequence_wraps_at_max_value() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut f = build().await?;
+    exec_all(
+      &mut f.admin,
+      "CREATE SEQUENCE cyc_seq START 1 MINVALUE 1 MAXVALUE 2 CYCLE;",
+    )
+    .await?;
+    for expected in ["1", "2", "1", "2"] {
+      assert_eq!(
+        cell_str(&mut f.admin, "SELECT nextval('cyc_seq')")
+          .await?
+          .as_deref(),
+        Some(expected),
+        "cyclic sequence must wrap to MINVALUE at MAXVALUE"
+      );
+    }
+    Ok(())
+  })
+}
