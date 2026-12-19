@@ -6,7 +6,7 @@ use anydb_kv::KvClient;
 use anydb_pg_binder::Binder;
 use anydb_plan::{
   opt::OptimizerPipeline,
-  plan_cache::{NormalizedSql, PlanKey, PlanScope, PlanScopeRef, normalize_sql},
+  plan_cache::{NormalizedSql, PlanKey, PlanScope, PlanScopeRef, normalize_sql, normalize_sql_key},
 };
 use anydb_sql_dialect::{MariaDbSqlMode, PgDialect, SQL_MODE_VAR};
 
@@ -372,6 +372,20 @@ impl<B: KvClient> EmbedSqlSession<B> {
         }
         let entry = self.bind_plan(catalog, sql, sql)?;
         self.cache_insert(sql, &[], &entry);
+        return Ok((entry, None));
+      }
+      let key_normalized = normalize_sql_key(sql);
+      if key_normalized.text != sql {
+        let key_sql = format!("\u{1}{}", key_normalized.text);
+        if let Some(hit) = self.lookup_plan_cache(&key_sql, &key_normalized.param_type_li) {
+          if hit.trimmed_sql.as_ref() == sql {
+            return Ok((hit, None));
+          }
+          let entry = self.bind_plan(catalog, sql, sql)?;
+          return Ok((entry, None));
+        }
+        let entry = self.bind_plan(catalog, sql, sql)?;
+        self.cache_insert(&key_sql, &key_normalized.param_type_li, &entry);
         return Ok((entry, None));
       }
     }
