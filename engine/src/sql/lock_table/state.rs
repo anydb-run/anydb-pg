@@ -213,13 +213,16 @@ fn record_durable_op(engine_key: usize, session: u64, op: TableLockOp) {
   });
 }
 
+/// One durable holder-row key and its encoded value for commit assertions.
+type HolderGuard = (Vec<u8>, Vec<u8>);
+
 /// Durable holder-row assertions that let a statement transaction detect a
 /// lost lock before it commits.
 fn local_guard_li(
   engine_key: usize,
   session: u64,
   owner: LeaseOwnerId,
-) -> Vec<(Vec<u8>, Vec<u8>)> {
+) -> Vec<HolderGuard> {
   TABLE_LOCKS.with(|cell| {
     let map = cell.borrow();
     let Some(state) = map.get(&(engine_key, session)) else {
@@ -235,7 +238,17 @@ fn local_guard_li(
           continue;
         };
         let key = table_lock_holder_key(
-          org_id, db_id, table_id, owner, session, mode, epoch,
+          TableLockScope {
+            org_id,
+            db_id,
+            table_id,
+          },
+          TableLockHolderId {
+            holder_id: session,
+            owner_id: owner,
+          },
+          mode,
+          epoch,
         );
         let row = TableLockHolder {
           owner_id: owner,

@@ -514,4 +514,23 @@ mod tests {
     assert_eq!(put(final_li[0]), Some([b'1' as f32].as_slice()));
     assert_eq!(put(final_li[1]), Some([b'2' as f32].as_slice()));
   }
+
+  #[test]
+  fn savepoint_rollback_discards_only_later_mutations() {
+    let mut buffer = HnswBuffer::default();
+    buffer.push(pending(Handle::Int(1), HnswAction::Put(vec![1.0])));
+    buffer.push(pending(Handle::Int(2), HnswAction::Put(vec![2.0])));
+    buffer.savepoint("sp");
+    buffer.push(pending(Handle::Int(1), HnswAction::Tombstone));
+    buffer.push(pending(Handle::Int(3), HnswAction::Put(vec![3.0])));
+    assert_eq!(buffer.len(), 4);
+    buffer.rollback_to("sp");
+    let op_li = buffer.take();
+    let final_li = dedup_pending_li(&op_li);
+    assert_eq!(final_li.len(), 2, "only pre-savepoint handles remain");
+    assert_eq!(final_li[0].handle, Handle::Int(1));
+    assert_eq!(put(final_li[0]), Some([1.0_f32].as_slice()));
+    assert_eq!(final_li[1].handle, Handle::Int(2));
+    assert_eq!(put(final_li[1]), Some([2.0_f32].as_slice()));
+  }
 }

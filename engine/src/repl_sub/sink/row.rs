@@ -308,7 +308,13 @@ impl<B: KvClient> EmbedInboundSink<B> {
       let datum = match matched.and_then(|(idx, _)| decoded_li.get(idx).cloned()) {
         Some(raw_datum) => coerce_for_column(col_meta, raw_datum)
           .map_err(|diag| ReplError::Hook(diag.message.to_string()))?,
-        None => col_meta.default_val.clone().unwrap_or(OwnedDatum::Null),
+        None => {
+          // Catalog defaults are stored as SQL expression text; parse them into
+          // the target column type so the row checksum matches the catalog type.
+          let raw_default = col_meta.default_val.clone().unwrap_or(OwnedDatum::Null);
+          coerce_for_column(col_meta, raw_default)
+            .map_err(|diag| ReplError::Hook(diag.message.to_string()))?
+        }
       };
       val_li.push((col_meta.col_id, datum));
     }

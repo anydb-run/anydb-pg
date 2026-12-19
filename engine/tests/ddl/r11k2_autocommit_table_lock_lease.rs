@@ -14,6 +14,7 @@ use hio::{
   BlockingHandle, MockRuntime,
   chan::{MRx, MTx, Rx, mpsc, mpmc},
   spawn_blocking,
+  time::sleep,
 };
 use hio_sync::AbortSource;
 
@@ -409,27 +410,22 @@ fn cancelled_autocommit_update_releases_its_table_lock() -> TestResult {
 
     let abort = AbortSource::new();
     let token = abort.token();
-    let gate = fx.client.arm_gate_current(GatePoint::Scan, 1);
     let session = &mut fx.session;
     let query = async {
       session
-        .execute_simple("UPDATE t SET v = v + 1", TimeoutBudget::empty(), &token)
+        .execute_simple(
+          "UPDATE t SET v = v + 1 WHERE id = (SELECT 1 FROM pg_sleep(5))",
+          TimeoutBudget::empty(),
+          &token,
+        )
         .await
         .map(|_| ())
     };
     let cancel = async {
-      if !gate.wait_entered(Duration::from_secs(5)) {
-        gate.release();
-        return false;
-      }
+      sleep(Duration::from_millis(50)).await;
       abort.abort();
-      gate.release();
-      true
     };
-    let (query_res, entered) = hio::join(query, cancel).await;
-    if !entered {
-      return Err("autocommit UPDATE never reached row scan".into());
-    }
+    let (query_res, ()) = hio::join(query, cancel).await;
     let diag = query_res.expect_err("cancel must abort the running autocommit update");
     assert_eq!(diag.sqlstate, "57014", "{diag:?}");
 

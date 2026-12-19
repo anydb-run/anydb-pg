@@ -1,6 +1,9 @@
 //! Live publisher connection and initial synchronization.
 
-use core::str::{FromStr, from_utf8};
+use core::{
+  result::Result as CoreResult,
+  str::{FromStr, from_utf8},
+};
 
 use anydb_engine_spi::{ReplSourceSpi, ReplicaTag};
 use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, DynamicOidMap, PgLsn, PgOutputVersion, ReplMsg};
@@ -422,6 +425,67 @@ impl PgReplSubscriber {
     Ok(out)
   }
 
+  /// Fetches the publication attribute set that governs initial copy of one table.
+  ///
+  /// The publisher normalizes a publication that lists every ordinary column to
+  /// SQL `NULL`. One row means every subscribed publication agrees on the same
+  /// column list; multiple rows mean the publications disagree and replication
+  /// must stop instead of guessing a union.
+  async fn fetch_published_attnum_li(
+    &mut self,
+    schema: &str,
+    table: &str,
+    rel_id: u32,
+  ) -> Result<Option<Vec<i16>>> {
+    let quoted_li: Vec<String> = self
+      .cfg
+      .publication_li
+      .iter()
+      .map(|name| format!("'{}'", name.replace('\'', "''")))
+      .collect();
+    let sql = format!(
+      "SELECT DISTINCT (CASE WHEN (array_length(gpt.attrs, 1) = c.relnatts) \
+       THEN NULL ELSE gpt.attrs END) \
+       FROM pg_get_publication_tables(ARRAY[{}], {rel_id}) gpt, \
+       pg_class c \
+       WHERE c.oid = gpt.relid",
+      quoted_li.join(", ")
+    );
+    let row_li = self.query(&sql).await?;
+    if row_li.is_empty() {
+      return Err(Error::Protocol(format!(
+        "publication metadata for {schema}.{table} returned no column list"
+      )));
+    }
+    if row_li.len() > 1 {
+      return Err(Error::Protocol(format!(
+        "cannot use different column lists for table \"{schema}.{table}\" in different publications"
+      )));
+    }
+    let row = &row_li[0];
+    let Some(field) = row.first() else {
+      return Err(Error::Protocol(format!(
+        "publication metadata for {schema}.{table} is missing attrs"
+      )));
+    };
+    match field {
+      None => Ok(None),
+      Some(raw) => {
+        let attnum_li = parse_int2vector(raw).map_err(|msg| {
+          Error::Protocol(format!(
+            "publication metadata for {schema}.{table} has invalid attrs: {msg}"
+          ))
+        })?;
+        if attnum_li.is_empty() {
+          return Err(Error::Protocol(format!(
+            "publication metadata for {schema}.{table} has an empty column list"
+          )));
+        }
+        Ok(Some(attnum_li))
+      }
+    }
+  }
+
   /// Performs initial snapshot `COPY` synchronization of one remote table into `sink`.
   ///
   /// The publication row filter is always explicit; an unrestricted table is
@@ -436,7 +500,7 @@ impl PgReplSubscriber {
     let schema_lit = schema.replace('\'', "''");
     let table_lit = table.replace('\'', "''");
     let meta_sql = format!(
-      "SELECT c.oid, c.relreplident, a.attname, a.atttypid, a.atttypmod, \
+      "SELECT c.oid, c.relreplident, a.attnum, a.attname, a.atttypid, a.atttypmod, \
               COALESCE(a.attnum = ANY(i.indkey), false) \
        FROM pg_catalog.pg_class c \
        JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
@@ -458,31 +522,75 @@ impl PgReplSubscriber {
       .and_then(Option::as_deref)
       .and_then(|raw| raw.first().copied())
       .unwrap_or(b'd');
-    let mut col_li = Vec::with_capacity(meta_row_li.len());
-    let mut col_name_li = Vec::with_capacity(meta_row_li.len());
+    let mut meta_col_li = Vec::with_capacity(meta_row_li.len());
     for row in &meta_row_li {
-      let name = text(row.get(2).and_then(Option::as_deref), "attname")?;
-      let remote_oid = text(row.get(3).and_then(Option::as_deref), "atttypid")?
+      let attnum = text(row.get(2).and_then(Option::as_deref), "attnum")?
+        .parse::<i16>()
+        .map_err(|_| Error::Protocol("invalid remote attnum".into()))?;
+      let name = text(row.get(3).and_then(Option::as_deref), "attname")?;
+      let remote_oid = text(row.get(4).and_then(Option::as_deref), "atttypid")?
         .parse::<u32>()
         .map_err(|_| Error::Protocol("invalid remote atttypid".into()))?;
-      let type_modifier = text(row.get(4).and_then(Option::as_deref), "atttypmod")?
+      let type_modifier = text(row.get(5).and_then(Option::as_deref), "atttypmod")?
         .parse::<i32>()
         .map_err(|_| Error::Protocol("invalid remote atttypmod".into()))?;
       let is_key = row
-        .get(5)
+        .get(6)
         .and_then(Option::as_deref)
         .is_some_and(|raw| raw == b"t" || raw == b"true");
       let (sql_type, elem_type) = resolve_wire_type(&self.state.oid_map, remote_oid);
-      col_name_li.push(quote_ident(&name));
-      col_li.push(InboundColumn {
-        name,
-        flag: if is_key { COLUMN_FLAG_PART_OF_KEY } else { 0 },
-        remote_oid,
-        type_modifier,
-        sql_type,
-        elem_type,
-      });
+      meta_col_li.push((
+        attnum,
+        InboundColumn {
+          name,
+          flag: if is_key { COLUMN_FLAG_PART_OF_KEY } else { 0 },
+          remote_oid,
+          type_modifier,
+          sql_type,
+          elem_type,
+        },
+      ));
     }
+    // The publication attribute set and the remote column metadata are read
+    // inside the same snapshot transaction. Both the source projection and the
+    // relation descriptor are derived from this one ordered mapping.
+    let col_li: Vec<InboundColumn> =
+      match self.fetch_published_attnum_li(schema, table, rel_id).await? {
+        None => meta_col_li.into_iter().map(|(_, col)| col).collect(),
+        Some(attnum_li) => {
+          let mut seen = Vec::with_capacity(attnum_li.len());
+          for attnum in &attnum_li {
+            if seen.contains(attnum) {
+              return Err(Error::Protocol(format!(
+                "publication metadata for {schema}.{table} repeats attribute {attnum}"
+              )));
+            }
+            if !meta_col_li
+              .iter()
+              .any(|(meta_attnum, _)| meta_attnum == attnum)
+            {
+              return Err(Error::Protocol(format!(
+                "publication metadata for {schema}.{table} references missing attribute {attnum}"
+              )));
+            }
+            seen.push(*attnum);
+          }
+          meta_col_li
+            .into_iter()
+            .filter(|(attnum, _)| attnum_li.contains(attnum))
+            .map(|(_, col)| col)
+            .collect()
+        }
+      };
+    if col_li.is_empty() {
+      return Err(Error::Protocol(format!(
+        "publication column list for {schema}.{table} is empty"
+      )));
+    }
+    let col_name_li: Vec<String> = col_li
+      .iter()
+      .map(|col| quote_ident(&col.name))
+      .collect();
     let relation = InboundRelation {
       rel_id,
       nspname: schema.to_owned(),
@@ -762,6 +870,30 @@ impl PgReplSubscriber {
       }
     }
   }
+}
+
+/// Parses an `int2vector` text value into attribute numbers.
+fn parse_int2vector(raw: &[u8]) -> CoreResult<Vec<i16>, String> {
+  let text = from_utf8(raw).map_err(|_| String::from("attrs is not UTF-8"))?;
+  let trimmed = text.trim();
+  let body = trimmed
+    .strip_prefix('{')
+    .and_then(|value| value.strip_suffix('}'))
+    .unwrap_or(trimmed);
+  let mut out = Vec::new();
+  for part in body.split(|ch: char| ch.is_whitespace() || ch == ',') {
+    if part.is_empty() {
+      continue;
+    }
+    let attnum = part
+      .parse::<i16>()
+      .map_err(|_| format!("invalid attribute number {part}"))?;
+    if attnum <= 0 {
+      return Err(format!("invalid attribute number {part}"));
+    }
+    out.push(attnum);
+  }
+  Ok(out)
 }
 
 /// Builds a `StandbyStatusUpdate` acknowledging only applied work.

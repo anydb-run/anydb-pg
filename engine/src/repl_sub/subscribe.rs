@@ -238,9 +238,28 @@ async fn run_subscription_loop<B: KvClient>(
     }
 
     if copy_pending {
-      match run_initial_copy(&mut sub, &mut sink, in_snapshot_txn).await {
+      // A pre-created slot has no slot-creation transaction to reuse, so open
+      // one explicitly: the attribute metadata and every table COPY must read
+      // one repeatable-read snapshot.
+      if !in_snapshot_txn {
+        if let Err(err) = sub.begin_snapshot_txn().await {
+          warn!(
+            "subscription `{}` snapshot transaction failed: {err}",
+            entry.name
+          );
+          if wait_or_abort(&abort, retry_backoff.next_delay()).await {
+            break;
+          }
+          continue;
+        }
+        in_snapshot_txn = true;
+      }
+      let copy_res = run_initial_copy(&mut sub, &mut sink, in_snapshot_txn).await;
+      // `run_initial_copy` commits or aborts the snapshot transaction before
+      // returning, so the next path starts without an open transaction.
+      in_snapshot_txn = false;
+      match copy_res {
         Ok(()) => {
-          in_snapshot_txn = false;
           sink.set_oid_map(sub.oid_map().clone());
           copy_pending = false;
         }

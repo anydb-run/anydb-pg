@@ -138,6 +138,7 @@ fn metadata_rows() -> Reply {
       data_row(&[
         Some(b"40001"),
         Some(b"d"),
+        Some(b"1"),
         Some(b"id"),
         Some(b"20"),
         Some(b"-1"),
@@ -149,6 +150,7 @@ fn metadata_rows() -> Reply {
       data_row(&[
         Some(b"40001"),
         Some(b"d"),
+        Some(b"2"),
         Some(b"v"),
         Some(b"20"),
         Some(b"-1"),
@@ -250,10 +252,22 @@ fn build_reply(state: &mut ServerState, query: &str) -> io::Result<Reply> {
   if trimmed.starts_with("SELECT t.oid, t.typname") {
     return Ok(ready_reply(b'I'));
   }
+  if trimmed.starts_with("BEGIN") {
+    return Ok(ready_reply(b'T'));
+  }
+  if trimmed.starts_with("ROLLBACK") || trimmed.starts_with("COMMIT") {
+    return Ok(ready_reply(b'I'));
+  }
   if trimmed.contains("pg_catalog.pg_publication_tables") {
     return Ok(discovery_reply(state, trimmed));
   }
-  if trimmed.starts_with("SELECT c.oid, c.relreplident, a.attname") {
+  if trimmed.contains("pg_get_publication_tables") && trimmed.contains("gpt.attrs") {
+    return Ok(Reply::frames(vec![
+      (b'D', data_row(&[None])),
+      (b'Z', b"I".to_vec()),
+    ]));
+  }
+  if trimmed.starts_with("SELECT c.oid, c.relreplident,") && trimmed.contains("a.attname") {
     return Ok(metadata_rows());
   }
   if trimmed.starts_with("COPY ") {

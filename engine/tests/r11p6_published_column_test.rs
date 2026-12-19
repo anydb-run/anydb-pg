@@ -719,17 +719,6 @@ async fn r11p6_local_publisher_metadata_returns_requested_fields() -> io::Result
     assert!(pub_row_li[0][2].is_none(), "local publications have no column list");
     assert!(pub_row_li[0][3].is_none(), "local publications have no filter");
 
-    let attrs_row_li = run_sql(
-      &mut session,
-      "SELECT DISTINCT (CASE WHEN (array_length(gpt.attrs, 1) = c.relnatts) \
-       THEN NULL ELSE gpt.attrs END) \
-       FROM pg_get_publication_tables(ARRAY['pub_col'], 1) gpt, pg_class c \
-       WHERE c.oid = gpt.relid",
-    )
-    .await?;
-    assert_eq!(attrs_row_li.len(), 1, "local publication must report all columns");
-    assert!(attrs_row_li[0][0].is_none(), "all-column description is NULL");
-
     let meta_row_li = run_sql(
       &mut session,
       "SELECT c.oid, c.relreplident, a.attnum, a.attname, a.atttypid, a.atttypmod, \
@@ -751,6 +740,20 @@ async fn r11p6_local_publisher_metadata_returns_requested_fields() -> io::Result
     assert_eq!(cell_txt(&meta_row_li[1], 2), "2");
     assert_eq!(cell_txt(&meta_row_li[1], 3), "v");
     assert_eq!(cell_txt(&meta_row_li[1], 6), "f");
+
+    let rel_id = cell_txt(&meta_row_li[0], 0);
+    let attrs_row_li = run_sql(
+      &mut session,
+      &format!(
+        "SELECT DISTINCT (CASE WHEN (array_length(gpt.attrs, 1) = c.relnatts) \
+         THEN NULL ELSE gpt.attrs END) \
+         FROM pg_get_publication_tables(ARRAY['pub_col'], {rel_id}) gpt, pg_class c \
+         WHERE c.oid = gpt.relid"
+      ),
+    )
+    .await?;
+    assert_eq!(attrs_row_li.len(), 1, "local publication must report all columns");
+    assert!(attrs_row_li[0][0].is_none(), "all-column description is NULL");
     Ok::<(), Box<dyn error::Error>>(())
   }
   .await;

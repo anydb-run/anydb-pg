@@ -319,13 +319,20 @@ fn build_reply(state: &mut ServerState, conn: &mut ConnState, query: &str) -> io
       &format!("snapshot \"{}\" does not exist", SLOT),
     ));
   }
-  if trimmed.starts_with("SELECT c.oid, c.relreplident, a.attname") {
+  if trimmed.contains("pg_get_publication_tables") && trimmed.contains("gpt.attrs") {
+    return Ok(Reply::frames(vec![
+      (b'D', data_row(&[None])),
+      (b'Z', b"I".to_vec()),
+    ]));
+  }
+  if trimmed.starts_with("SELECT c.oid, c.relreplident,") && trimmed.contains("a.attname") {
     return Ok(Reply::frames(vec![
       (
         b'D',
         data_row(&[
           Some(b"40000"),
           Some(b"d"),
+          Some(b"1"),
           Some(b"id"),
           Some(b"20"),
           Some(b"-1"),
@@ -337,6 +344,7 @@ fn build_reply(state: &mut ServerState, conn: &mut ConnState, query: &str) -> io
         data_row(&[
           Some(b"40000"),
           Some(b"d"),
+          Some(b"2"),
           Some(b"v"),
           Some(b"20"),
           Some(b"-1"),

@@ -132,33 +132,63 @@ pub(crate) fn try_exec_repl_pub_query<B: KvClient>(
   }
 
   // 4b. `PgReplSubscriber::discover_publication_tables`:
-  // `(schemaname, tablename[, rowfilter])`.
+  // `(schemaname, tablename[, attnames][, rowfilter][, pubgencols])`.
   if lower.contains("pg_catalog.pg_publication_tables")
     && lower.contains("schemaname")
     && lower.contains("tablename")
   {
-    let want_rowfilter = lower.contains("rowfilter");
+    let expr_li = select_expr_li(&flat);
+    let mut field_li = Vec::with_capacity(expr_li.len());
+    for expr in &expr_li {
+      let name = expr.rsplit('.').next().unwrap_or(expr).trim();
+      let kind = match name {
+        "schemaname" => PublishedTableField::Schema,
+        "tablename" => PublishedTableField::Table,
+        "attnames" => PublishedTableField::AttNames,
+        "rowfilter" => PublishedTableField::RowFilter,
+        "pubgencols" => PublishedTableField::PubGenCols,
+        _ => return None,
+      };
+      field_li.push(kind);
+    }
+    if field_li.is_empty() {
+      field_li.push(PublishedTableField::Schema);
+      field_li.push(PublishedTableField::Table);
+      if lower.contains("rowfilter") {
+        field_li.push(PublishedTableField::RowFilter);
+      }
+    }
     let req_li = extract_in_literal_li(&flat);
     let mut table_li = pub_included_table_li(engine, auth, &req_li);
     table_li.sort();
     let row_li: Vec<_> = table_li
       .into_iter()
       .map(|(schema, table_name)| {
-        let mut row = vec![Some(schema.into_bytes()), Some(table_name.into_bytes())];
-        if want_rowfilter {
-          // Local publications do not store row filters yet; `NULL` is the
-          // proven unrestricted value of `pg_publication_tables.rowfilter`.
-          row.push(None);
-        }
-        row
+        field_li
+          .iter()
+          .map(|field| match field {
+            PublishedTableField::Schema => Some(schema.as_bytes().to_vec()),
+            PublishedTableField::Table => Some(table_name.as_bytes().to_vec()),
+            // Local publications neither restrict columns nor carry filters.
+            PublishedTableField::AttNames | PublishedTableField::RowFilter => None,
+            PublishedTableField::PubGenCols => Some(b"n".to_vec()),
+          })
+          .collect()
       })
       .collect();
     let tag = format!("SELECT {}", row_li.len());
-    let mut col_name_li = vec![String::from("schemaname"), String::from("tablename")];
-    let mut col_ty_li = vec![SqlType::Text, SqlType::Text];
-    if want_rowfilter {
-      col_name_li.push(String::from("rowfilter"));
-      col_ty_li.push(SqlType::Text);
+    let mut col_name_li = Vec::with_capacity(field_li.len());
+    let mut col_ty_li = Vec::with_capacity(field_li.len());
+    for field in &field_li {
+      let (name, ty) = match field {
+        PublishedTableField::Schema => ("schemaname", SqlType::Text),
+        PublishedTableField::Table => ("tablename", SqlType::Text),
+        PublishedTableField::AttNames => ("attnames", SqlType::Text),
+        PublishedTableField::RowFilter => ("rowfilter", SqlType::Text),
+        PublishedTableField::PubGenCols => ("pubgencols", SqlType::Char),
+      };
+      col_name_li.push(String::from(name));
+      col_ty_li.push(ty);
     }
     let col_cnt = col_name_li.len();
     return Some(ReplPubResult {
@@ -199,28 +229,56 @@ pub(crate) fn try_exec_repl_pub_query<B: KvClient>(
     });
   }
 
-  // 6. `fetch_remote_table_info` step 2: publication column list filter -> `[NULL]` (all cols).
+  // 6. `fetch_remote_table_info` step 2: publication column list filter.
   if lower.contains("pg_get_publication_tables")
     && lower.contains("gpt.attrs")
     && lower.contains("c.relnatts")
   {
+    let (req_pub_li, rel_id_opt) = parse_attrs_request(&flat);
+    let included = rel_id_opt.is_some_and(|rel_id| {
+      let table_li = pub_included_table_li(engine, auth, &req_pub_li);
+      let dir = engine.catalog.dir.borrow();
+      dir
+        .table_li(auth.org_id, auth.db_id)
+        .find(|(_, tbl)| tbl.meta.pg_oid == rel_id)
+        .is_some_and(|(table_name, tbl)| {
+          let schema = dir
+            .schema_by_id(
+              auth.org_id,
+              auth.db_id,
+              tbl.meta.schema_id,
+            )
+            .map_or_else(|| String::from("public"), |meta| meta.name.to_string());
+          table_li
+            .iter()
+            .any(|(s, t)| s == &schema && t.as_str() == table_name)
+        })
+    });
+    // Local publications publish every ordinary column, so the normalized
+    // attribute description is SQL `NULL`. An unpublished relation has no row.
+    let row_li = if included {
+      vec![vec![None]]
+    } else {
+      Vec::new()
+    };
+    let tag = format!("SELECT {}", row_li.len());
     return Some(ReplPubResult {
       col_name_li: vec![String::from("attrs")],
       col_ty_li: vec![SqlType::Int2Vector],
       col_fmt_li: vec![FormatCode::Text],
-      row_li: vec![vec![None]],
-      tag: String::from("SELECT 1"),
+      row_li,
+      tag,
     });
   }
 
   // 7a. `PgReplSubscriber::copy_initial_table`:
-  // `(c.oid, c.relreplident, a.attname, a.atttypid[, a.atttypmod], is_key)`.
+  // `(c.oid, c.relreplident, a.attnum, a.attname, a.atttypid[, a.atttypmod], is_key)`.
   if lower.contains("pg_catalog.pg_attribute")
     && lower.contains("pg_get_replica_identity_index")
     && lower.contains("c.relreplident")
     && lower.contains("c.relname =")
   {
-    let want_typmod = lower.contains("atttypmod");
+    let field_li = metadata_field_li(&flat)?;
     let relname = extract_eq_literal(&flat, "c.relname =").unwrap_or_default();
     let dir = engine.catalog.dir.borrow();
     let mut row_li = Vec::new();
@@ -233,38 +291,41 @@ pub(crate) fn try_exec_repl_pub_query<B: KvClient>(
           continue;
         }
         let is_key = key_li.contains(&col.col_id);
-        let mut row = vec![
-          Some(oid_raw.clone()),
-          Some(replident_raw.clone()),
-          Some(col.name.as_str().as_bytes().to_vec()),
-          Some(
-            OidMap::wire_oid(col.pg_type, col.elem_type)
+        let mut row = Vec::with_capacity(field_li.len());
+        for field in &field_li {
+          let cell = match field {
+            MetadataField::Oid => oid_raw.clone(),
+            MetadataField::ReplIdent => replident_raw.clone(),
+            MetadataField::AttNum => col.col_id.get().to_string().into_bytes(),
+            MetadataField::AttName => col.name.as_str().as_bytes().to_vec(),
+            MetadataField::AttTypId => OidMap::wire_oid(col.pg_type, col.elem_type)
               .0
               .to_string()
               .into_bytes(),
-          ),
-        ];
-        if want_typmod {
-          row.push(Some(col.typmod.to_string().into_bytes()));
+            MetadataField::AttTypMod => col.typmod.to_string().into_bytes(),
+            MetadataField::IsKey => if is_key { b"t" } else { b"f" }.to_vec(),
+          };
+          row.push(Some(cell));
         }
-        row.push(Some(if is_key { b"t".to_vec() } else { b"f".to_vec() }));
         row_li.push(row);
       }
     }
     let tag = format!("SELECT {}", row_li.len());
-    let mut col_name_li = vec![
-      String::from("oid"),
-      String::from("relreplident"),
-      String::from("attname"),
-      String::from("atttypid"),
-    ];
-    let mut col_ty_li = vec![SqlType::Oid, SqlType::Char, SqlType::Text, SqlType::Oid];
-    if want_typmod {
-      col_name_li.push(String::from("atttypmod"));
-      col_ty_li.push(SqlType::Int4);
+    let mut col_name_li = Vec::with_capacity(field_li.len());
+    let mut col_ty_li = Vec::with_capacity(field_li.len());
+    for field in &field_li {
+      let (name, ty) = match field {
+        MetadataField::Oid => ("oid", SqlType::Oid),
+        MetadataField::ReplIdent => ("relreplident", SqlType::Char),
+        MetadataField::AttNum => ("attnum", SqlType::Int2),
+        MetadataField::AttName => ("attname", SqlType::Text),
+        MetadataField::AttTypId => ("atttypid", SqlType::Oid),
+        MetadataField::AttTypMod => ("atttypmod", SqlType::Int4),
+        MetadataField::IsKey => ("indkey", SqlType::Bool),
+      };
+      col_name_li.push(String::from(name));
+      col_ty_li.push(ty);
     }
-    col_name_li.push(String::from("indkey"));
-    col_ty_li.push(SqlType::Bool);
     let col_cnt = col_name_li.len();
     return Some(ReplPubResult {
       col_name_li,
@@ -407,6 +468,171 @@ fn replica_key_col_li(meta: &TableMeta) -> Vec<ColId> {
       })
       .unwrap_or_default(),
   }
+}
+
+/// Requested columns of one `pg_publication_tables` metadata query.
+enum PublishedTableField {
+  Schema,
+  Table,
+  AttNames,
+  RowFilter,
+  PubGenCols,
+}
+
+/// Requested columns of one initial-copy attribute metadata query.
+enum MetadataField {
+  Oid,
+  ReplIdent,
+  AttNum,
+  AttName,
+  AttTypId,
+  AttTypMod,
+  IsKey,
+}
+
+/// Splits the `SELECT [DISTINCT] ... FROM` projection on top-level commas.
+fn select_expr_li(flat: &str) -> Vec<String> {
+  let lower = flat.to_ascii_lowercase();
+  let Some(select_at) = lower.find("select") else {
+    return Vec::new();
+  };
+  let mut start = select_at + "select".len();
+  let after = flat[start..].trim_start();
+  if after
+    .as_bytes()
+    .get(..8)
+    .is_some_and(|head| head.eq_ignore_ascii_case(b"distinct"))
+  {
+    start = flat.len() - after.len() + 8;
+  }
+  let Some(from_rel) = flat[start..].to_ascii_lowercase().find(" from ") else {
+    return Vec::new();
+  };
+  split_top_level_comma(&flat[start..start + from_rel])
+}
+
+/// Splits a comma-separated text on commas outside parentheses.
+fn split_top_level_comma(body: &str) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut depth = 0_i32;
+  let mut begin = 0_usize;
+  for (idx, ch) in body.char_indices() {
+    match ch {
+      '(' => depth += 1,
+      ')' => depth -= 1,
+      ',' if depth == 0 => {
+        out.push(body[begin..idx].trim().to_owned());
+        begin = idx + 1;
+      }
+      _ => {}
+    }
+  }
+  let last = body[begin..].trim();
+  if !last.is_empty() {
+    out.push(last.to_owned());
+  }
+  out
+}
+
+/// Maps one attribute metadata projection to response fields in request order.
+fn metadata_field_li(flat: &str) -> Option<Vec<MetadataField>> {
+  let expr_li = select_expr_li(flat);
+  if expr_li.is_empty() {
+    return None;
+  }
+  let mut out = Vec::with_capacity(expr_li.len());
+  for expr in expr_li {
+    let low = expr.to_ascii_lowercase();
+    let field = if low.contains("indkey") {
+      MetadataField::IsKey
+    } else {
+      let name = low.rsplit('.').next().unwrap_or(&low).trim();
+      match name {
+        "oid" => MetadataField::Oid,
+        "relreplident" => MetadataField::ReplIdent,
+        "attnum" => MetadataField::AttNum,
+        "attname" => MetadataField::AttName,
+        "atttypid" => MetadataField::AttTypId,
+        "atttypmod" => MetadataField::AttTypMod,
+        _ => return None,
+      }
+    };
+    out.push(field);
+  }
+  Some(out)
+}
+
+/// Extracts the publication names and relation OID from the attrs query.
+fn parse_attrs_request(flat: &str) -> (Vec<String>, Option<u32>) {
+  let lower = flat.to_ascii_lowercase();
+  let mut pub_li = Vec::new();
+  let mut rel_id = None;
+  if let Some(name_pos) = lower.find("pg_get_publication_tables") {
+    let after_name = name_pos + "pg_get_publication_tables".len();
+    if let Some(open_rel) = flat[after_name..].find('(') {
+      let open = after_name + open_rel;
+      let mut depth = 0_i32;
+      let mut end = None;
+      for (off, ch) in flat[open..].char_indices() {
+        match ch {
+          '(' => depth += 1,
+          ')' => {
+            depth -= 1;
+            if depth == 0 {
+              end = Some(open + off);
+              break;
+            }
+          }
+          _ => {}
+        }
+      }
+      if let Some(end) = end {
+        let arg_li = split_top_level_comma(&flat[open + 1..end]);
+        if arg_li.len() >= 2 {
+          let first = &arg_li[0];
+          if let (Some(left), Some(right)) = (first.find('['), first.rfind(']')) {
+            pub_li = parse_quoted_literals(&first[left + 1..right]);
+          }
+          rel_id = arg_li[1..].join(",").trim().parse::<u32>().ok();
+        }
+      }
+    }
+  }
+  if rel_id.is_none() {
+    rel_id = extract_u32_after(&lower, "gpt.relid =");
+  }
+  if pub_li.is_empty() {
+    pub_li = extract_in_literal_li(flat);
+  }
+  (pub_li, rel_id)
+}
+
+/// Parses single-quoted SQL literals with doubled-quote escapes.
+fn parse_quoted_literals(rest: &str) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut iter = rest.char_indices();
+  while let Some((idx, ch)) = iter.next() {
+    if ch == '\'' {
+      let mut val = String::new();
+      while let Some((_, inner_ch)) = iter.next() {
+        if inner_ch == '\'' {
+          if let Some((_, next_ch)) = iter.clone().next()
+            && next_ch == '\''
+          {
+            let _ = iter.next();
+            val.push('\'');
+            continue;
+          }
+          break;
+        }
+        val.push(inner_ch);
+      }
+      out.push(val);
+    } else if idx > 4096 {
+      break;
+    }
+  }
+  out
 }
 
 fn extract_in_literal_li(sql: &str) -> Vec<String> {
