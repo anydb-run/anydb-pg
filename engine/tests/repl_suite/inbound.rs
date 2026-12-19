@@ -500,7 +500,7 @@ fn inbound_composite_pk_missing_or_null_part_is_a_hook_error() -> TestResult {
 }
 
 #[test]
-fn inbound_null_handle_column_is_a_hook_error() -> TestResult {
+fn inbound_null_first_column_allocates_synthetic_row_handle() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
@@ -510,7 +510,7 @@ fn inbound_null_handle_column_is_a_hook_error() -> TestResult {
     let auth = auth_lookup(org.clone(), database.clone(), role)
       .identity
       .clone();
-    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     run_sql(&mut session, "CREATE TABLE repl_nopk (id int8, v text)").await?;
 
     let mut sink = EmbedInboundSink::new(
@@ -521,7 +521,8 @@ fn inbound_null_handle_column_is_a_hook_error() -> TestResult {
       org.org_id,
       database.db_id,
       Rc::clone(engine.probe().auto_id),
-    );
+    )
+    .with_trigger_host(Rc::clone(&engine), auth);
     let mut state = InboundState::new(PgOutputVersion::V4);
     state
       .apply(
@@ -559,9 +560,9 @@ fn inbound_null_handle_column_is_a_hook_error() -> TestResult {
         &mut sink,
       )
       .await?;
-    // The handle column of a primary-key-less table cannot be a NULL value:
-    // replication must fail instead of addressing a fabricated key.
-    let err = state
+    // A primary-key-less insert allocates a synthetic physical handle; a NULL
+    // first column is ordinary data rather than a key.
+    state
       .apply(
         &push_pgoutput_frame(&PgOutputMsg::Insert {
           stream_xid: None,
@@ -572,12 +573,26 @@ fn inbound_null_handle_column_is_a_hook_error() -> TestResult {
         }),
         &mut sink,
       )
-      .await
-      .expect_err("a NULL handle column must fail");
-    assert!(
-      err.to_string().contains("handle encoding failed"),
-      "unexpected error: {err}"
-    );
+      .await?;
+    state
+      .apply(
+        &push_pgoutput_frame(&PgOutputMsg::Commit {
+          flag: 0,
+          commit_lsn: 100,
+          end_lsn: 100,
+          commit_time: 1,
+        }),
+        &mut sink,
+      )
+      .await?;
+    let rows = run_sql(
+      &mut session,
+      "SELECT count(*), count(*) FILTER (WHERE id IS NULL) FROM repl_nopk",
+    )
+    .await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(rows[0][0].as_deref(), Some(b"1".as_slice()));
+    assert_eq!(rows[0][1].as_deref(), Some(b"1".as_slice()));
     Ok(())
   })
 }
