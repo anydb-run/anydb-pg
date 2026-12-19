@@ -22,6 +22,16 @@ enum OldRowLoc {
   },
 }
 
+/// Row located by replica identity for one replicated delete.
+struct DeleteTarget {
+  /// Leaf index for a partitioned delete, or `None` for a parent or non-partitioned table.
+  leaf_idx: Option<usize>,
+  /// Physical row handle of the matched row.
+  handle: Handle,
+  /// Stored row values when the match was found by identity scan.
+  pairs: Option<Vec<(ColId, OwnedDatum)>>,
+}
+
 /// Old target row fetched under a pessimistic row lock.
 struct LockedOldRow {
   loc: OldRowLoc,
@@ -476,12 +486,15 @@ impl<B: KvClient> EmbedInboundSink<B> {
       } else {
         None
       };
-      // (leaf index, handle, matched stored pairs) of a row located by identity.
-      let mut located: Option<(Option<usize>, Handle, Option<Vec<(ColId, OwnedDatum)>>)> = None;
+      let mut located: Option<DeleteTarget> = None;
       if partitioned {
         if has_pk {
           let handle = self.extract_handle_from_row(relation, key, &meta)?;
-          located = Some((None, handle, None));
+          located = Some(DeleteTarget {
+            leaf_idx: None,
+            handle,
+            pairs: None,
+          });
         } else {
           let txn_rc = self.ensure_txn_rc().await?;
           let mut txn = txn_rc.lock().await;
@@ -490,14 +503,22 @@ impl<B: KvClient> EmbedInboundSink<B> {
               .find_identity_row(relation, key, leaf_meta, leaf_store, &mut txn)
               .await?
             {
-              located = Some((Some(idx), handle, Some(pairs)));
+              located = Some(DeleteTarget {
+                leaf_idx: Some(idx),
+                handle,
+                pairs: Some(pairs),
+              });
               break;
             }
           }
         }
       } else if has_pk {
         let handle = self.extract_handle_from_row(relation, key, &meta)?;
-        located = Some((None, handle, None));
+        located = Some(DeleteTarget {
+          leaf_idx: None,
+          handle,
+          pairs: None,
+        });
       } else {
         let txn_rc = self.ensure_txn_rc().await?;
         let mut txn = txn_rc.lock().await;
@@ -505,22 +526,36 @@ impl<B: KvClient> EmbedInboundSink<B> {
           .find_identity_row(relation, key, &meta, &store, &mut txn)
           .await?
         {
-          located = Some((None, handle, Some(pairs)));
+          located = Some(DeleteTarget {
+            leaf_idx: None,
+            handle,
+            pairs: Some(pairs),
+          });
         }
       }
       let old_img = match located.as_ref() {
-        Some((Some(idx), _, Some(pairs))) => {
+        Some(DeleteTarget {
+          leaf_idx: Some(idx),
+          pairs: Some(pairs),
+          ..
+        }) => {
           let leaf_meta = &leaf_li[*idx].0;
           let remapped = remap_row_if_needed(leaf_meta, &meta, pairs);
           Some(image_of_pairs(&meta, &remapped))
         }
-        Some((None, _, Some(pairs))) => Some(image_of_pairs(&meta, pairs)),
-        Some((_, handle, None)) if !partitioned => {
-          match self.stored_image(&meta, &store, handle).await? {
-            Some(image) => Some(image),
-            None => wire_img,
-          }
-        }
+        Some(DeleteTarget {
+          leaf_idx: None,
+          pairs: Some(pairs),
+          ..
+        }) => Some(image_of_pairs(&meta, pairs)),
+        Some(DeleteTarget {
+          pairs: None,
+          handle,
+          ..
+        }) if !partitioned => match self.stored_image(&meta, &store, handle).await? {
+          Some(image) => Some(image),
+          None => wire_img,
+        },
         _ => wire_img,
       };
       if let Some(runner) = runner.as_mut() {
@@ -538,11 +573,15 @@ impl<B: KvClient> EmbedInboundSink<B> {
           return Ok(());
         }
       }
-      let hnsw_handle = located.as_ref().map(|(_, handle, _)| handle.clone());
+      let hnsw_handle = located.as_ref().map(|target| target.handle.clone());
       let delete_res: ReplResult<bool> = async {
         match located.as_ref() {
           None => Ok(false),
-          Some((Some(idx), handle, _)) => {
+          Some(DeleteTarget {
+            leaf_idx: Some(idx),
+            handle,
+            ..
+          }) => {
             let txn_rc = self.ensure_txn_rc().await?;
             let mut txn = txn_rc.lock().await;
             leaf_li[*idx]
@@ -551,13 +590,13 @@ impl<B: KvClient> EmbedInboundSink<B> {
               .await
               .map_err(|err| ReplError::Hook(err.to_string()))
           }
-          Some((None, _, _)) if partitioned => {
+          Some(DeleteTarget { leaf_idx: None, .. }) if partitioned => {
             self
               .delete_from_leaf_li(relation, key, meta.table_id.get(), &leaf_li)
               .await?;
             Ok(true)
           }
-          Some((None, handle, _)) => {
+          Some(DeleteTarget { handle, .. }) => {
             let txn_rc = self.ensure_txn_rc().await?;
             let mut txn = txn_rc.lock().await;
             store
