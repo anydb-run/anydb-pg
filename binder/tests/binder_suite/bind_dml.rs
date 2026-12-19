@@ -5,6 +5,7 @@ use anydb_base::{
   SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_DATABASE, SchemaId, ScopeId, SqlType, TableId,
 };
 use anydb_catalog::ConstraintKind;
+use anydb_expr::{BinaryOp, ExprId, ExprNode};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   CatalogView, ConflictAction, Error, MergeActionPlan, PlanId, PlanIr, PlanNode, RoleContext,
@@ -12,6 +13,59 @@ use anydb_plan::{
 };
 
 use crate::bind_support::{bind, bind_with, ctx, mode_a_schema, schema};
+
+fn expr_contains(plan: &PlanIr, root: ExprId, mut matches: impl FnMut(&ExprNode) -> bool) -> bool {
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    let Some(node) = plan.expr_node_li.get(id.index()) else {
+      continue;
+    };
+    if matches(node) {
+      return true;
+    }
+    match node {
+      ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
+        stack.push(*arg);
+      }
+      ExprNode::Binary { left, right, .. }
+      | ExprNode::And(left, right)
+      | ExprNode::Or(left, right)
+      | ExprNode::NullIf(left, right)
+      | ExprNode::IsDistinct { left, right, .. } => {
+        stack.push(*left);
+        stack.push(*right);
+      }
+      ExprNode::Case { when_li, default } => {
+        stack.push(*default);
+        if let Some(arg_li) = plan
+          .expr_arg_li
+          .get(when_li.start as usize..when_li.end as usize)
+        {
+          stack.extend(arg_li.iter().copied());
+        }
+      }
+      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+        if let Some(arg_li) = plan.expr_arg_li.get(range.start as usize..range.end as usize) {
+          stack.extend(arg_li.iter().copied());
+        }
+      }
+      _ => {}
+    }
+  }
+  false
+}
+
+fn has_binary(plan: &PlanIr, root: ExprId, target: BinaryOp) -> bool {
+  expr_contains(plan, root, |node| {
+    matches!(node, ExprNode::Binary { op, .. } if *op == target)
+  })
+}
+
+fn has_column(plan: &PlanIr, root: ExprId, slot: u32) -> bool {
+  expr_contains(plan, root, |node| {
+    matches!(node, ExprNode::Column(found) if *found == slot)
+  })
+}
 
 fn find_window(plan: &PlanIr, id: PlanId) -> Option<&anydb_plan::WindowNode> {
   match plan.node(id)? {
@@ -377,6 +431,174 @@ fn merge_applies_row_security_using_and_check() -> Result<(), Error> {
     }
   }
   assert_eq!(check_cnt, 2, "UPDATE and INSERT both carry WITH CHECK");
+  Ok(())
+}
+
+#[test]
+fn dml_rls_barrier_precedes_user_where() -> Result<(), Error> {
+  let schema = SchemaSnapshot::from_ddl(
+    "CREATE TABLE secrets (id int8, owner text, pin int8);\
+     CREATE POLICY secrets_rw ON secrets USING (owner = current_user);\
+     ALTER TABLE secrets ENABLE ROW LEVEL SECURITY;",
+  )?;
+  let probe = "1 / (CASE WHEN pin = 1234 THEN 0 ELSE 1 END) = 0";
+  let update_sql = format!("UPDATE secrets SET pin = pin WHERE {probe}");
+  let plan = bind_sql(
+    &schema,
+    ctx(),
+    RoleContext::role(RoleId::new(2)),
+    &update_sql,
+  )?;
+  let Some(PlanNode::Update(update)) = plan.node(plan.root()) else {
+    return Err(Error::InvalidPlan("expected UPDATE"));
+  };
+  let filter = update.filter.ok_or(Error::InvalidPlan("missing UPDATE filter"))?;
+  let Some(ExprNode::And(rls, user)) = plan.expr_node_li.get(filter.index()) else {
+    return Err(Error::InvalidPlan("expected RLS barrier AND user WHERE"));
+  };
+  assert!(
+    !has_binary(&plan, *rls, BinaryOp::Div),
+    "user predicate must stay on the right side of the RLS barrier"
+  );
+  assert!(
+    has_binary(&plan, *user, BinaryOp::Div),
+    "user WHERE must be the right operand of the RLS barrier"
+  );
+
+  let delete_sql = format!("DELETE FROM secrets WHERE {probe}");
+  let plan = bind_sql(
+    &schema,
+    ctx(),
+    RoleContext::role(RoleId::new(2)),
+    &delete_sql,
+  )?;
+  let Some(PlanNode::Delete(delete)) = plan.node(plan.root()) else {
+    return Err(Error::InvalidPlan("expected DELETE"));
+  };
+  let filter = delete.filter.ok_or(Error::InvalidPlan("missing DELETE filter"))?;
+  let Some(ExprNode::And(rls, user)) = plan.expr_node_li.get(filter.index()) else {
+    return Err(Error::InvalidPlan("expected RLS barrier AND user WHERE"));
+  };
+  assert!(
+    !has_binary(&plan, *rls, BinaryOp::Div),
+    "user predicate must stay on the right side of the RLS barrier"
+  );
+  assert!(
+    has_binary(&plan, *user, BinaryOp::Div),
+    "user WHERE must be the right operand of the RLS barrier"
+  );
+  Ok(())
+}
+
+#[test]
+fn dml_returning_and_conflict_enforce_select_policy() -> Result<(), Error> {
+  let schema = SchemaSnapshot::from_ddl(
+    "CREATE TABLE t (id int8 PRIMARY KEY, owner text, secret text DEFAULT 'top_secret');\
+     CREATE POLICY t_ins ON t FOR INSERT WITH CHECK (true);\
+     CREATE POLICY t_upd ON t FOR UPDATE USING (id > 0) WITH CHECK (id > 0);\
+     CREATE POLICY t_sel ON t FOR SELECT USING (owner = current_user);\
+     ALTER TABLE t ENABLE ROW LEVEL SECURITY;",
+  )?;
+  let role = RoleContext::role(RoleId::new(2));
+  const OWNER_SLOT: u32 = 1;
+
+  let insert_sql = "INSERT INTO t (id, owner) VALUES (1, 'bob') RETURNING secret";
+  let plan = bind_sql(&schema, ctx(), role, insert_sql)?;
+  let Some(PlanNode::Insert(insert)) = plan.node(plan.root()) else {
+    return Err(Error::InvalidPlan("expected INSERT"));
+  };
+  let check = insert.check.ok_or(Error::InvalidPlan("missing INSERT check"))?;
+  assert!(
+    has_column(&plan, check, OWNER_SLOT),
+    "INSERT RETURNING must also enforce the SELECT policy"
+  );
+
+  let plan = bind_sql(
+    &schema,
+    ctx(),
+    role,
+    "INSERT INTO t (id, owner) VALUES (1, 'bob')",
+  )?;
+  let Some(PlanNode::Insert(insert)) = plan.node(plan.root()) else {
+    return Err(Error::InvalidPlan("expected INSERT"));
+  };
+  let check = insert.check.ok_or(Error::InvalidPlan("missing INSERT check"))?;
+  assert!(
+    !has_column(&plan, check, OWNER_SLOT),
+    "plain INSERT must not add the SELECT policy to its check"
+  );
+
+  let update_sql = "UPDATE t SET secret = 'x' WHERE id = 1 RETURNING secret";
+  let plan = bind_sql(&schema, ctx(), role, update_sql)?;
+  let Some(PlanNode::Update(update)) = plan.node(plan.root()) else {
+    return Err(Error::InvalidPlan("expected UPDATE"));
+  };
+  let check = update.check.ok_or(Error::InvalidPlan("missing UPDATE check"))?;
+  assert!(
+    has_column(&plan, check, OWNER_SLOT),
+    "UPDATE RETURNING must also enforce the SELECT policy"
+  );
+
+  let plan = bind_sql(
+    &schema,
+    ctx(),
+    role,
+    "UPDATE t SET secret = 'x' WHERE id = 1",
+  )?;
+  let Some(PlanNode::Update(update)) = plan.node(plan.root()) else {
+    return Err(Error::InvalidPlan("expected UPDATE"));
+  };
+  let check = update.check.ok_or(Error::InvalidPlan("missing UPDATE check"))?;
+  assert!(
+    !has_column(&plan, check, OWNER_SLOT),
+    "plain UPDATE must not add the SELECT policy to its check"
+  );
+
+  let merge_sql = "MERGE INTO t USING (SELECT 1 AS id) s ON t.id = s.id \
+                   WHEN MATCHED THEN UPDATE SET secret = 'x' \
+                   WHEN NOT MATCHED THEN INSERT (id, owner) VALUES (s.id, 'bob') \
+                   RETURNING secret";
+  let plan = bind_sql(&schema, ctx(), role, merge_sql)?;
+  let Some(PlanNode::Merge(merge)) = plan.node(plan.root()) else {
+    return Err(Error::InvalidPlan("expected MERGE"));
+  };
+  for index in merge.when_li.start..merge.when_li.end {
+    let when = plan
+      .as_ref()
+      .merge_when_li
+      .get(index as usize)
+      .ok_or(Error::InvalidPlan("missing MERGE clause"))?;
+    let check = when.check.ok_or(Error::InvalidPlan("missing MERGE check"))?;
+    assert!(
+      has_column(&plan, check, OWNER_SLOT),
+      "MERGE RETURNING must also enforce the SELECT policy"
+    );
+  }
+
+  let conflict_sql = "INSERT INTO t (id, owner) VALUES (1, 'bob') \
+                      ON CONFLICT (id) DO UPDATE SET secret = 'x' RETURNING secret";
+  let plan = bind_sql(&schema, ctx(), role, conflict_sql)?;
+  let Some(PlanNode::Insert(insert)) = plan.node(plan.root()) else {
+    return Err(Error::InvalidPlan("expected INSERT"));
+  };
+  let conflict = insert
+    .on_conflict
+    .as_ref()
+    .ok_or(Error::InvalidPlan("missing ON CONFLICT"))?;
+  let using_filter = conflict
+    .using_filter
+    .ok_or(Error::InvalidPlan("missing conflict USING filter"))?;
+  let check = conflict
+    .check
+    .ok_or(Error::InvalidPlan("missing conflict check"))?;
+  assert!(
+    has_column(&plan, using_filter, OWNER_SLOT),
+    "ON CONFLICT DO UPDATE must filter existing rows through the SELECT policy"
+  );
+  assert!(
+    has_column(&plan, check, OWNER_SLOT),
+    "ON CONFLICT DO UPDATE must check replacement rows with the SELECT policy"
+  );
   Ok(())
 }
 

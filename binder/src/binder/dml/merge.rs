@@ -65,7 +65,8 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let on = self.coerce_bool(on)?;
     // Scan-level RLS visibility for MERGE target rows follows `SELECT` policies;
     // branch-specific `UPDATE`/`DELETE` `USING` checks live on each `MergeWhenPlan`.
-    let using_filter = self.rls_using_pred(table, &target_bound_li, PolicyCommand::Select)?;
+    let select_using = self.rls_using_pred(table, &target_bound_li, PolicyCommand::Select)?;
+    let using_filter = select_using;
     let start = self.plan.mark_merge_when();
     for &when_id in arena.list_slice(merge.when_li) {
       let Node::MergeWhen(when) = arena.node(when_id) else {
@@ -151,7 +152,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         }
         MergeAction::Insert { .. } | MergeAction::DoNothing => None,
       };
-      let check = match &when.action {
+      let mut check = match &when.action {
         MergeAction::Update(_) => {
           self.rls_check_pred(table, &target_bound_li, PolicyCommand::Update)?
         }
@@ -160,6 +161,15 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         }
         MergeAction::Delete | MergeAction::DoNothing => None,
       };
+      // RETURNING must not expose a new row that the SELECT policy hides.
+      if !merge.returning_li.is_empty()
+        && matches!(
+          &when.action,
+          MergeAction::Update(_) | MergeAction::Insert { .. }
+        )
+      {
+        check = self.combine_and(check, select_using)?;
+      }
       self.plan.push_merge_when(MergeWhenPlan {
         matched: when.matched,
         condition,

@@ -45,20 +45,20 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       relation_li: relation_li.clone(),
       query_level: self.query_level,
     });
-    let mut filter = match update.where_clause {
+    let user_filter = match update.where_clause {
       Some(expr) => {
         let pred = self.bind_expr(arena, expr)?;
         Some(self.coerce_bool(pred)?)
       }
       None => None,
     };
-    if let Some(pred) = self.rls_using_pred(table, &target_bound_li, PolicyCommand::Update)? {
-      filter = Some(self.combine_and(filter, pred)?);
-    }
+    // Row-security predicates stay on the left so the security barrier
+    // short-circuits before any user predicate observes a protected row.
+    let rls_update = self.rls_using_pred(table, &target_bound_li, PolicyCommand::Update)?;
     // UPDATE reads every candidate row, so the SELECT policy also applies.
-    if let Some(pred) = self.rls_using_pred(table, &target_bound_li, PolicyCommand::Select)? {
-      filter = Some(self.combine_and(filter, pred)?);
-    }
+    let rls_select = self.rls_using_pred(table, &target_bound_li, PolicyCommand::Select)?;
+    let rls_filter = self.combine_and(rls_update, rls_select)?;
+    let filter = self.combine_and(rls_filter, user_filter)?;
     let start = self.plan.mark_assignment();
     for &node_id in arena.list_slice(update.set_li) {
       let Node::Assign(assign) = arena.node(node_id) else {
@@ -67,7 +67,11 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       self.bind_assignment(arena, assign, table)?;
     }
     let assignment_li = self.plan.assignment_range_tail(start)?;
-    let check = self.rls_check_pred(table, &target_bound_li, PolicyCommand::Update)?;
+    let mut check = self.rls_check_pred(table, &target_bound_li, PolicyCommand::Update)?;
+    if !update.returning_li.is_empty() {
+      let rls_select = self.rls_using_pred(table, &target_bound_li, PolicyCommand::Select)?;
+      check = self.combine_and(check, rls_select)?;
+    }
     self.pop_scope()?;
     let fk_li = self.collect_fk_scan(table)?;
     let returning = self.bind_returning(
@@ -136,20 +140,20 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       relation_li: relation_li.clone(),
       query_level: self.query_level,
     });
-    let mut filter = match delete.where_clause {
+    let user_filter = match delete.where_clause {
       Some(expr) => {
         let pred = self.bind_expr(arena, expr)?;
         Some(self.coerce_bool(pred)?)
       }
       None => None,
     };
-    if let Some(pred) = self.rls_using_pred(table, &target_bound_li, PolicyCommand::Delete)? {
-      filter = Some(self.combine_and(filter, pred)?);
-    }
+    // Row-security predicates stay on the left so the security barrier
+    // short-circuits before any user predicate observes a protected row.
+    let rls_delete = self.rls_using_pred(table, &target_bound_li, PolicyCommand::Delete)?;
     // DELETE reads every candidate row, so the SELECT policy also applies.
-    if let Some(pred) = self.rls_using_pred(table, &target_bound_li, PolicyCommand::Select)? {
-      filter = Some(self.combine_and(filter, pred)?);
-    }
+    let rls_select = self.rls_using_pred(table, &target_bound_li, PolicyCommand::Select)?;
+    let rls_filter = self.combine_and(rls_delete, rls_select)?;
+    let filter = self.combine_and(rls_filter, user_filter)?;
     self.pop_scope()?;
     let fk_li = self.collect_fk_scan(table)?;
     let returning = self.bind_returning(

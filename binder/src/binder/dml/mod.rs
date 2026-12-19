@@ -426,16 +426,20 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     (col_li, relation_li, plan_li)
   }
 
-  pub(super) fn combine_and(&mut self, left: Option<ExprId>, right: ExprId) -> Result<ExprId> {
-    match left {
-      Some(left) => self.make_expr(
+  pub(super) fn combine_and(
+    &mut self,
+    left: Option<ExprId>,
+    right: Option<ExprId>,
+  ) -> Result<Option<ExprId>> {
+    match (left, right) {
+      (Some(left), Some(right)) => Ok(Some(self.make_expr(
         ExprNode::And(left, right),
         ExprTy {
           sql_type: SqlType::Bool,
           nullable: true,
         },
-      ),
-      None => Ok(right),
+      )?)),
+      (left, right) => Ok(left.or(right)),
     }
   }
 }

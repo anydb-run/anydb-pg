@@ -312,7 +312,12 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       }
     }
     let source_li = self.plan.range_tail(source_start)?;
-    let check = self.rls_check_pred(table, &target_bound_li, PolicyCommand::Insert)?;
+    let mut check = self.rls_check_pred(table, &target_bound_li, PolicyCommand::Insert)?;
+    // RETURNING exposes the inserted row through the SELECT policy as well.
+    if !insert.returning_li.is_empty() {
+      let rls_select = self.rls_using_pred(table, &target_bound_li, PolicyCommand::Select)?;
+      check = self.combine_and(check, rls_select)?;
+    }
     let fk_li = self.collect_fk_scan(table)?;
     let mut target_relation = Self::target_relation(table, &alias);
     target_relation.col_len =

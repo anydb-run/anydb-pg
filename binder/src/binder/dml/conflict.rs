@@ -271,10 +271,16 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       }
     };
     let (using_filter, check) = match action {
-      ConflictAction::Update { .. } => (
-        self.rls_using_pred(table, &Self::table_col_li(table), PolicyCommand::Update)?,
-        self.rls_check_pred(table, &Self::table_col_li(table), PolicyCommand::Update)?,
-      ),
+      ConflictAction::Update { .. } => {
+        let col_li = Self::table_col_li(table);
+        let rls_select = self.rls_using_pred(table, &col_li, PolicyCommand::Select)?;
+        let rls_update = self.rls_using_pred(table, &col_li, PolicyCommand::Update)?;
+        let rls_check = self.rls_check_pred(table, &col_li, PolicyCommand::Update)?;
+        (
+          self.combine_and(rls_update, rls_select)?,
+          self.combine_and(rls_check, rls_select)?,
+        )
+      }
       ConflictAction::Select { .. } => (
         self.rls_using_pred(table, &Self::table_col_li(table), PolicyCommand::Select)?,
         None,
