@@ -8,8 +8,8 @@ use anydb_catalog::TableMeta;
 use anydb_engine_spi::SessionIdentity;
 use anydb_pg_proto::{ReplHandlerSpi, ReplMsg, ReplOutcome, ReplStreamSpi};
 use anydb_pg_repl::{
-  ChangeBatch, PgReplService, ReplBackend, ReplConfig, ReplWrite, Result, service_id, slot_id,
-  slot_key,
+  ChangeBatch, PgReplService, ReplBackend, ReplConfig, ReplWrite, Result, SlotState, service_id,
+  slot_id, slot_key,
 };
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -213,7 +213,9 @@ fn same_slot_name_keeps_org_and_db_safe_points_isolated() {
     let mut org1 = PgReplService::new(backend.clone(), config(1, 1));
     let sess1 = session(1, 1);
     create_slot(&mut org1, &sess1, "sub_main").await;
-    let service1 = service_id(KEYSPACE_ID, 1, 1, slot_id("sub_main"));
+    let slot1 = SlotState::decode(&backend.stored(&slot_key(1, 1, "sub_main")).expect("slot"))
+      .expect("decode");
+    let service1 = service_id(KEYSPACE_ID, 1, 1, slot_id("sub_main"), slot1.creation_gen);
     assert_eq!(backend.barrier(&service1), Some(99));
 
     for (org_id, db_id) in [(2, 1), (1, 2)] {
@@ -221,7 +223,16 @@ fn same_slot_name_keeps_org_and_db_safe_points_isolated() {
       let mut other = PgReplService::new(backend.clone(), config(org_id, db_id));
       let sess = session(org_id, db_id);
       create_slot(&mut other, &sess, "sub_main").await;
-      let service = service_id(KEYSPACE_ID, org_id, db_id, slot_id("sub_main"));
+      let slot =
+        SlotState::decode(&backend.stored(&slot_key(org_id, db_id, "sub_main")).expect("slot"))
+          .expect("decode");
+      let service = service_id(
+        KEYSPACE_ID,
+        org_id,
+        db_id,
+        slot_id("sub_main"),
+        slot.creation_gen,
+      );
       assert_ne!(service, service1);
       assert_eq!(backend.barrier(&service), Some(4_999));
 

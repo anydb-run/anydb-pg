@@ -1,6 +1,6 @@
 //! Command handler, slot failover and lease lifetime.
 
-use core::cell::RefCell;
+use core::{cell::RefCell, mem::take};
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
@@ -23,6 +23,9 @@ struct MockState {
   row_map: HashMap<Vec<u8>, Vec<u8>>,
   safe_li: Vec<SafePointRecord>,
   del_safe_li: Vec<String>,
+  barrier_map: HashMap<Vec<u8>, u64>,
+  pending_delete_li: Vec<String>,
+  hold_delete: bool,
   atomic_fail: bool,
   tso: u64,
 }
@@ -51,6 +54,28 @@ impl MockBackend {
 
   fn del_safe_li(&self) -> Vec<String> {
     self.inner.borrow().del_safe_li.clone()
+  }
+
+  fn barrier(&self, service_id: &str) -> Option<u64> {
+    self
+      .inner
+      .borrow()
+      .barrier_map
+      .get(service_id.as_bytes())
+      .copied()
+  }
+
+  fn hold_delete(&self) {
+    self.inner.borrow_mut().hold_delete = true;
+  }
+
+  fn release_delete(&self) {
+    let mut state = self.inner.borrow_mut();
+    state.hold_delete = false;
+    let pending_li = take(&mut state.pending_delete_li);
+    for service_id in pending_li {
+      state.barrier_map.remove(service_id.as_bytes());
+    }
   }
 
   fn fail_next_atomic(&self) {
@@ -144,20 +169,24 @@ impl ReplBackend for MockBackend {
     safe_point: u64,
     ttl: i64,
   ) -> Result<()> {
-    self
-      .inner
-      .borrow_mut()
+    let mut state = self.inner.borrow_mut();
+    state
       .safe_li
       .push((service_id.as_bytes().to_vec(), safe_point, ttl));
+    state
+      .barrier_map
+      .insert(service_id.as_bytes().to_vec(), safe_point);
     Ok(())
   }
 
   async fn delete_service_safe_point(&self, service_id: &str) -> Result<()> {
-    self
-      .inner
-      .borrow_mut()
-      .del_safe_li
-      .push(service_id.to_owned());
+    let mut state = self.inner.borrow_mut();
+    state.del_safe_li.push(service_id.to_owned());
+    if state.hold_delete {
+      state.pending_delete_li.push(service_id.to_owned());
+    } else {
+      state.barrier_map.remove(service_id.as_bytes());
+    }
     Ok(())
   }
 
@@ -213,6 +242,7 @@ fn standby_status_persists_the_slot_and_safe_point() {
     .acknowledge(LsnTsoCodec::commit_lsn(200))
     .expect("confirmed");
   slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
+  let creation_gen = slot.creation_gen;
   let key = slot_key(1, 1, "slot_a");
   backend
     .inner
@@ -246,7 +276,7 @@ fn standby_status_persists_the_slot_and_safe_point() {
   assert_eq!(safe_li.len(), 1);
   assert_eq!(
     safe_li[0].0,
-    service_id(3, 1, 1, slot_id("slot_a")).into_bytes()
+    service_id(3, 1, 1, slot_id("slot_a"), creation_gen).into_bytes()
   );
   assert_eq!(safe_li[0].1, 199);
 }
@@ -736,6 +766,95 @@ fn disconnect_drops_only_own_temporary_slot() {
     second.cleanup().await;
     assert!(backend.stored(&slot_key(1, 1, "slot_other")).is_none());
     assert!(backend.stored(&snapshot_key(1, 1, "slot_other")).is_none());
+  });
+}
+
+#[test]
+fn stale_barrier_delete_preserves_recreated_slot_barrier() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  backend.set_tso(1_000);
+  let mut service = PgReplService::new(backend.clone(), config());
+  let session = session(true);
+  let abort = AbortSource::new().token();
+  let key = slot_key(1, 1, "slot_r");
+  runtime.block_on(async {
+    service
+      .handle_command(
+        &session,
+        "CREATE_REPLICATION_SLOT \"slot_r\" LOGICAL pgoutput (SNAPSHOT 'export')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("create old");
+    let old = SlotState::decode(&backend.stored(&key).expect("old slot")).expect("decode old");
+    let old_service = service_id(3, 1, 1, old.slot_id, old.creation_gen);
+    assert_eq!(backend.barrier(&old_service), Some(999));
+
+    // The old slot row disappears while its barrier deletion is still blocked.
+    backend.hold_delete();
+    let outcome = service
+      .handle_command(
+        &session,
+        "DROP_REPLICATION_SLOT slot_r",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("drop old");
+    drop(outcome);
+    assert_eq!(backend.barrier(&old_service), Some(999));
+
+    backend.set_tso(3_000);
+    let outcome = service
+      .handle_command(
+        &session,
+        "CREATE_REPLICATION_SLOT \"slot_r\" LOGICAL pgoutput (SNAPSHOT 'export')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("recreate");
+    drop(outcome);
+    let new = SlotState::decode(&backend.stored(&key).expect("new slot")).expect("decode new");
+    assert_ne!(new.creation_gen, old.creation_gen);
+    let new_service = service_id(3, 1, 1, new.slot_id, new.creation_gen);
+    assert_ne!(new_service, old_service);
+    assert_eq!(backend.barrier(&new_service), Some(2_999));
+
+    // Releasing the blocked deletion clears only the old generation's barrier.
+    backend.release_delete();
+    assert_eq!(backend.barrier(&old_service), None);
+    assert_eq!(backend.barrier(&new_service), Some(2_999));
+
+    // A restarted handler redelivering the old deletion still keeps the new
+    // barrier, and dropping the new slot cleans its own generation.
+    let mut restarted = PgReplService::new(backend.clone(), config());
+    backend
+      .delete_service_safe_point(&old_service)
+      .await
+      .expect("replay stale delete");
+    assert_eq!(backend.barrier(&new_service), Some(2_999));
+    backend.set_tso(4_000);
+    let outcome = restarted
+      .handle_command(
+        &session,
+        "DROP_REPLICATION_SLOT slot_r",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect("drop new");
+    drop(outcome);
+    assert_eq!(backend.barrier(&new_service), None);
+    assert_eq!(backend.barrier(&old_service), None);
+    assert!(backend.stored(&key).is_none());
+    backend
+      .delete_service_safe_point(&old_service)
+      .await
+      .expect("replay stale delete after drop");
+    assert_eq!(backend.barrier(&new_service), None);
   });
 }
 

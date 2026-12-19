@@ -24,6 +24,7 @@ use hio_sync::AbortSource;
 use ihash::HashMap;
 
 type SafePointRecord = (Vec<u8>, u64, i64);
+type ConcurrentWrite = (Vec<u8>, Vec<u8>);
 
 #[derive(Default)]
 struct MockState {
@@ -31,7 +32,7 @@ struct MockState {
   safe_li: Vec<SafePointRecord>,
   tso: u64,
   safe_point_fail: bool,
-  concurrent_write: Option<(Vec<u8>, Vec<u8>)>,
+  concurrent_write: Option<ConcurrentWrite>,
 }
 
 #[derive(Clone, Default)]
@@ -56,7 +57,7 @@ impl MockBackend {
     self.inner.borrow().safe_li.clone()
   }
 
-  fn fail_safe_point(&self, concurrent: Option<(Vec<u8>, Vec<u8>)>) {
+  fn fail_safe_point(&self, concurrent: Option<ConcurrentWrite>) {
     let mut state = self.inner.borrow_mut();
     state.safe_point_fail = true;
     state.concurrent_write = concurrent;
@@ -278,7 +279,7 @@ fn snapshot_nothing_registers_the_pd_safe_point() {
   assert_eq!(safe_li.len(), 1);
   assert_eq!(
     safe_li[0].0,
-    service_id(3, 1, 1, slot_id("slot_n")).into_bytes()
+    service_id(3, 1, 1, slot_id("slot_n"), slot.creation_gen).into_bytes()
   );
   assert_eq!(safe_li[0].1, safe_point(1_000));
   assert_eq!(safe_li[0].2, 3_600);

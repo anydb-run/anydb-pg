@@ -317,6 +317,89 @@ fn cross_core_lock_matrix_blocks_nowait_for_every_mode() -> TestResult {
 }
 
 #[test]
+fn multi_mode_holder_union_blocks_third_party_conflicts() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_core_a, _core_b, mut s1, mut s2) = cross_core_pair().await?;
+    run(&mut s1, "CREATE TABLE t (id int4)").await?;
+    for (first_rank, second_rank) in [(2_usize, 4_usize), (4_usize, 2_usize)] {
+      run(&mut s1, "BEGIN").await?;
+      run(
+        &mut s1,
+        &format!("LOCK TABLE t IN {} MODE", MODES[first_rank]),
+      )
+      .await?;
+      run(
+        &mut s1,
+        &format!("LOCK TABLE t IN {} MODE", MODES[second_rank]),
+      )
+      .await?;
+      for (want_rank, want) in MODES.iter().enumerate() {
+        run(&mut s2, "BEGIN").await?;
+        let sql = format!("LOCK TABLE t IN {want} MODE NOWAIT");
+        let expected =
+          CONFLICT[first_rank][want_rank] || CONFLICT[second_rank][want_rank];
+        if expected {
+          let err = run_err(&mut s2, &sql).await?;
+          assert_eq!(err.sqlstate, "55P03", "first={first_rank} second={second_rank} want={want}");
+        } else {
+          run(&mut s2, &sql).await?;
+        }
+        run(&mut s2, "ROLLBACK").await?;
+      }
+      run(&mut s1, "COMMIT").await?;
+    }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn savepoint_rollback_removes_only_new_modes_from_holder_bitset() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_core_a, _core_b, mut s1, mut s2) = cross_core_pair().await?;
+    run(&mut s1, "CREATE TABLE t (id int4)").await?;
+    run(&mut s1, "BEGIN").await?;
+    run(&mut s1, "LOCK TABLE t IN ROW EXCLUSIVE MODE").await?;
+    run(&mut s1, "LOCK TABLE t IN SHARE MODE").await?;
+    run(&mut s1, "SAVEPOINT s").await?;
+    run(&mut s1, "LOCK TABLE t IN EXCLUSIVE MODE").await?;
+    run(&mut s1, "LOCK TABLE t IN ACCESS EXCLUSIVE MODE").await?;
+    run(&mut s1, "ROLLBACK TO SAVEPOINT s").await?;
+
+    run(&mut s2, "BEGIN").await?;
+    // ACCESS SHARE succeeds only after ACCESS EXCLUSIVE was dropped.
+    run(&mut s2, "LOCK TABLE t IN ACCESS SHARE MODE NOWAIT").await?;
+    // ROW SHARE succeeds only after EXCLUSIVE was dropped.
+    run(&mut s2, "LOCK TABLE t IN ROW SHARE MODE NOWAIT").await?;
+    // SHARE still conflicts with the outer ROW EXCLUSIVE and SHARE modes.
+    assert_eq!(
+      run_err(&mut s2, "LOCK TABLE t IN SHARE MODE NOWAIT")
+        .await?
+        .sqlstate,
+      "55P03"
+    );
+    run(&mut s2, "ROLLBACK").await?;
+    run(&mut s2, "BEGIN").await?;
+    assert_eq!(
+      run_err(&mut s2, "LOCK TABLE t IN ROW EXCLUSIVE MODE NOWAIT")
+        .await?
+        .sqlstate,
+      "55P03"
+    );
+    run(&mut s2, "ROLLBACK").await?;
+    run(&mut s1, "COMMIT").await?;
+
+    run(&mut s2, "BEGIN").await?;
+    run(&mut s2, "LOCK TABLE t IN ACCESS EXCLUSIVE MODE NOWAIT").await?;
+    run(&mut s2, "ROLLBACK").await?;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn cross_core_lock_wait_wakes_on_release() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

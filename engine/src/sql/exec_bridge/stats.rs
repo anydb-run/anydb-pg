@@ -96,6 +96,14 @@ impl StatsCatalogSpi for LoadedStats {
       .get(&table_id)?
       .col_stat(table_id, col_id)
   }
+
+  #[inline]
+  fn unique_key_li(&self, table_id: TableId) -> &[Vec<ColId>] {
+    self
+      .table_catalog_map
+      .get(&table_id)
+      .map_or(&[], |catalog| catalog.unique_key_li(table_id))
+  }
 }
 
 /// Maps one `SYS_STATS` decode failure to a SQL diagnostic.

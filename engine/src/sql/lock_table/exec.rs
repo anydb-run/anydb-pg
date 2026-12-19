@@ -18,8 +18,7 @@ use super::{
   super::{prelude::*, *},
   collect::statement_lock_reqs,
   state::{
-    ActiveTableLock, TableLockKey, local_has_mode, local_push_active, local_set_mode, mode_rank,
-    stronger_mode,
+    ActiveTableLock, TableLockKey, local_add_mode, local_has_mode, local_push_active, mode_rank,
   },
 };
 use crate::{
@@ -114,8 +113,8 @@ struct LockAcquireReq<'a> {
   session: u64,
   /// Table identifier.
   table_id: u64,
-  /// Requested lock mode.
-  mode: TableLockMode,
+  /// Requested lock mode rank.
+  mode: u8,
   /// Whether to fail instead of waiting.
   nowait: bool,
   /// Relation name for diagnostics.
@@ -163,7 +162,7 @@ async fn acquire_lock<B: KvClient>(
     let outcome = match engine
       .catalog
       .kv
-      .acquire_table_lock(scope, holder, mode_rank(mode), budget)
+      .acquire_table_lock(scope, holder, mode, budget)
       .await
     {
       Ok(outcome) => outcome,
@@ -176,7 +175,7 @@ async fn acquire_lock<B: KvClient>(
     };
     match outcome {
       TableLockAcquire::Acquired => {
-        local_set_mode(engine_key, session, key, mode);
+        local_add_mode(engine_key, session, key, mode);
         return Ok(());
       }
       TableLockAcquire::Conflict => {
@@ -200,8 +199,8 @@ struct WeakLockReq<'a> {
   scope: TableLockScope,
   /// Session identifier owning the ephemeral lock.
   session: u64,
-  /// Requested lock mode.
-  mode: TableLockMode,
+  /// Requested lock mode rank.
+  mode: u8,
   /// Relation name for diagnostics.
   rel_name: &'a str,
 }
@@ -224,7 +223,7 @@ async fn acquire_weak_lock<B: KvClient>(
     mode,
     rel_name,
   } = req;
-  let rank = mode_rank(mode);
+  let rank = mode;
   let owner = engine.cluster.advisory.owner_id();
   let wake = Rc::clone(&engine.cluster.lock_wake);
   let start_ts = engine
@@ -397,7 +396,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       return Ok(());
     }
     let search_li = util::effective_search_path(Some(&self.guc.map));
-    let mut req_map: HashMap<TableLockKey, (String, TableLockMode)> = HashMap::default();
+    let mut req_map: HashMap<TableLockKey, (String, u8)> = HashMap::default();
     for (parts, mode) in raw_li {
       let Ok(meta) = resolve_lock_table(&self.engine, &self.identity.auth, &parts, &search_li)
       else {
@@ -409,14 +408,15 @@ impl<B: KvClient> EmbedSqlSession<B> {
         meta.table_id.get(),
       );
       let name = meta.name.as_str().to_owned();
+      let bit = 1_u8 << mode_rank(mode);
       req_map
         .entry(key)
-        .and_modify(|(_, held)| *held = stronger_mode(*held, mode))
-        .or_insert((name, mode));
+        .and_modify(|(_, held)| *held |= bit)
+        .or_insert((name, bit));
     }
-    let mut req_li: Vec<(TableLockKey, String, TableLockMode)> = req_map
+    let mut req_li: Vec<(TableLockKey, String, u8)> = req_map
       .into_iter()
-      .map(|(key, (name, mode))| (key, name, mode))
+      .map(|(key, (name, mask))| (key, name, mask))
       .collect();
     req_li.sort_unstable_by_key(|(key, ..)| *key);
     let engine_key = Rc::as_ptr(&self.engine) as usize;
@@ -425,47 +425,51 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let lock_ms = self.effective_timeout().lock_ms;
     let budget = arm_lock_budget(budget, lock_ms);
     let autocommit = self.txn.state == TransactionStatus::Idle;
-    for ((org_id, db_id, table_id), name, mode) in req_li {
+    for ((org_id, db_id, table_id), name, mut mode_mask) in req_li {
       let key = (org_id, db_id, table_id);
-      if autocommit && mode_rank(mode) <= TABLE_LOCK_WEAK_MAX {
-        acquire_weak_lock(
-          self.engine.as_ref(),
-          WeakLockReq {
-            engine_key,
-            scope: TableLockScope {
-              org_id,
-              db_id,
-              table_id,
+      while mode_mask != 0 {
+        let rank = mode_mask.trailing_zeros() as u8;
+        mode_mask &= mode_mask - 1;
+        if autocommit && rank <= TABLE_LOCK_WEAK_MAX {
+          acquire_weak_lock(
+            self.engine.as_ref(),
+            WeakLockReq {
+              engine_key,
+              scope: TableLockScope {
+                org_id,
+                db_id,
+                table_id,
+              },
+              session,
+              mode: rank,
+              rel_name: &name,
             },
+            budget,
+            cancel.as_ref(),
+          )
+          .await?;
+          continue;
+        }
+        if local_has_mode(engine_key, session, key, rank) {
+          continue;
+        }
+        acquire_lock(
+          self.engine.as_ref(),
+          LockAcquireReq {
+            engine_key,
+            org_id,
+            db_id,
             session,
-            mode,
+            table_id,
+            mode: rank,
+            nowait: false,
             rel_name: &name,
           },
           budget,
           cancel.as_ref(),
         )
         .await?;
-        continue;
       }
-      if local_has_mode(engine_key, session, key, mode) {
-        continue;
-      }
-      acquire_lock(
-        self.engine.as_ref(),
-        LockAcquireReq {
-          engine_key,
-          org_id,
-          db_id,
-          session,
-          table_id,
-          mode,
-          nowait: false,
-          rel_name: &name,
-        },
-        budget,
-        cancel.as_ref(),
-      )
-      .await?;
     }
     Ok(())
   }
@@ -533,7 +537,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           db_id: self.identity.auth.db_id.get(),
           session,
           table_id,
-          mode,
+          mode: mode_rank(mode),
           nowait,
           rel_name: &name,
         },

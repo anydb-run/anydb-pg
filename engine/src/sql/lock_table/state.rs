@@ -16,8 +16,11 @@ pub(super) type TableLockKey = (u64, u64, u64);
 /// Session identity inside one engine core.
 type SessionKey = (usize, u64);
 
-/// Held table-lock modes of one session keyed by relation identity.
-type TableLockMap = HashMap<TableLockKey, TableLockMode>;
+/// Bitmask of table-lock mode ranks held on one relation.
+type TableLockMask = u8;
+
+/// Held table-lock mode masks of one session keyed by relation identity.
+type TableLockMap = HashMap<TableLockKey, TableLockMask>;
 
 /// One savepoint snapshot of a session's held table locks.
 type SavepointSnapshot = (String, TableLockMap);
@@ -33,8 +36,8 @@ pub(super) struct ActiveTableLock {
   pub(super) start_ts: u64,
 }
 
-/// One durable table-lock transition from the last persisted mode to the
-/// session's current desired mode.
+/// One durable table-lock transition from the persisted mode set to the
+/// session's desired mode set.
 #[derive(Debug, Clone, Copy)]
 enum TableLockOp {
   /// Delete one holder row.
@@ -46,27 +49,14 @@ enum TableLockOp {
     /// Mode rank stored in the row.
     mode: u8,
   },
-  /// Rewrite one holder row after a savepoint rollback.
-  SetMode {
-    /// Relation identity.
-    key: TableLockKey,
-    /// Session owning the row.
-    holder: u64,
-    /// Mode rank persisted in the row.
-    from: u8,
-    /// Mode rank restored by the savepoint.
-    to: u8,
-    /// Restored mode recorded after a successful transition.
-    to_mode: TableLockMode,
-  },
 }
 
 /// Held modes, durable modes and savepoint snapshots of one session on this core.
 #[derive(Default)]
 struct SessionTableLock {
-  /// Strongest mode currently desired per relation.
+  /// Mode bitmask currently desired per relation.
   held: TableLockMap,
-  /// Modes last confirmed in the durable holder rows.
+  /// Mode bitmask last confirmed in the durable holder rows.
   durable: TableLockMap,
   /// Snapshots pushed by `SAVEPOINT`, oldest first.
   savepoints: Vec<SavepointSnapshot>,
@@ -96,28 +86,19 @@ pub(super) const fn mode_rank(mode: TableLockMode) -> u8 {
   }
 }
 
-/// Highest of two modes, used to merge implicit and explicit requests.
-pub(super) fn stronger_mode(left: TableLockMode, right: TableLockMode) -> TableLockMode {
-  if mode_rank(left) >= mode_rank(right) {
-    left
-  } else {
-    right
-  }
-}
-
-/// Whether this session already holds at least `mode` on `key`.
+/// Whether this session already holds `mode` on `key`.
 pub(super) fn local_has_mode(
   engine_key: usize,
   session: u64,
   key: TableLockKey,
-  mode: TableLockMode,
+  mode: u8,
 ) -> bool {
   TABLE_LOCKS.with(|cell| {
     cell
       .borrow()
       .get(&(engine_key, session))
       .and_then(|state| state.held.get(&key))
-      .is_some_and(|held| mode_rank(*held) >= mode_rank(mode))
+      .is_some_and(|held| held & (1_u8 << mode) != 0)
   })
 }
 
@@ -141,26 +122,19 @@ fn local_take_active(engine_key: usize, session: u64) -> Vec<ActiveTableLock> {
   })
 }
 
-/// Records one acquired mode in the local session and durable-target state.
-pub(super) fn local_set_mode(
+/// Records one acquired mode rank in the local session and durable-target state.
+pub(super) fn local_add_mode(
   engine_key: usize,
   session: u64,
   key: TableLockKey,
-  mode: TableLockMode,
+  mode: u8,
 ) {
+  let bit = 1_u8 << mode;
   TABLE_LOCKS.with(|cell| {
     let mut map = cell.borrow_mut();
     let state = map.entry((engine_key, session)).or_default();
-    state
-      .held
-      .entry(key)
-      .and_modify(|held| *held = stronger_mode(*held, mode))
-      .or_insert(mode);
-    state
-      .durable
-      .entry(key)
-      .and_modify(|durable| *durable = stronger_mode(*durable, mode))
-      .or_insert(mode);
+    *state.held.entry(key).or_insert(0) |= bit;
+    *state.durable.entry(key).or_insert(0) |= bit;
   });
 }
 
@@ -190,20 +164,16 @@ fn build_durable_op_li(engine_key: usize, session: u64) -> Vec<TableLockOp> {
     };
     let mut op_li = Vec::new();
     for (&key, &durable) in &state.durable {
-      match state.held.get(&key).copied() {
-        None => op_li.push(TableLockOp::Release {
+      let held = state.held.get(&key).copied().unwrap_or(0);
+      let mut drop_mask = durable & !held;
+      while drop_mask != 0 {
+        let mode = drop_mask.trailing_zeros() as u8;
+        drop_mask &= drop_mask - 1;
+        op_li.push(TableLockOp::Release {
           key,
           holder: session,
-          mode: mode_rank(durable),
-        }),
-        Some(want) if want != durable => op_li.push(TableLockOp::SetMode {
-          key,
-          holder: session,
-          from: mode_rank(durable),
-          to: mode_rank(want),
-          to_mode: want,
-        }),
-        Some(_) => {}
+          mode,
+        });
       }
     }
     op_li
@@ -239,29 +209,6 @@ async fn apply_durable_op<B: KvClient>(
         )
         .await?;
     }
-    TableLockOp::SetMode {
-      key: (org_id, db_id, table_id),
-      holder,
-      from,
-      to,
-      ..
-    } => {
-      let _ = catalog
-        .set_table_lock_mode(
-          TableLockScope {
-            org_id,
-            db_id,
-            table_id,
-          },
-          TableLockHolderId {
-            holder_id: holder,
-            owner_id: owner,
-          },
-          (from, to),
-          budget,
-        )
-        .await?;
-    }
   }
   Ok(())
 }
@@ -274,11 +221,17 @@ fn record_durable_op(engine_key: usize, session: u64, op: TableLockOp) {
       return;
     };
     match op {
-      TableLockOp::Release { key, .. } => {
-        state.durable.remove(&key);
-      }
-      TableLockOp::SetMode { key, to_mode, .. } => {
-        state.durable.insert(key, to_mode);
+      TableLockOp::Release { key, mode, .. } => {
+        let empty = match state.durable.get_mut(&key) {
+          Some(mask) => {
+            *mask &= !(1_u8 << mode);
+            *mask == 0
+          }
+          None => false,
+        };
+        if empty {
+          state.durable.remove(&key);
+        }
       }
     }
   });

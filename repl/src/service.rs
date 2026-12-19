@@ -85,6 +85,7 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
       self.cfg.org_id.get(),
       self.cfg.db_id.get(),
       state.slot_id,
+      state.creation_gen,
     );
     let _ = self.backend.delete_service_safe_point(&service).await;
     Ok(())
@@ -221,6 +222,7 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
       self.cfg.org_id.get(),
       self.cfg.db_id.get(),
       state.slot_id,
+      state.creation_gen,
     );
     if let Err(err) = self
       .backend
@@ -298,6 +300,7 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
       self.cfg.org_id.get(),
       self.cfg.db_id.get(),
       state.slot_id,
+      state.creation_gen,
     );
     self.backend.delete_service_safe_point(&service).await?;
     self

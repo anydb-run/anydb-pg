@@ -297,10 +297,18 @@ pub fn slot_key(org_id: u64, db_id: u64, name: &str) -> Vec<u8> {
 ///
 /// The keyspace, engine, organisation and database prefixes keep two
 /// keyspaces, engines, organisations or databases with the same slot name
-/// from overwriting each other's protected timestamp.
-pub fn service_id(keyspace_id: u32, org_id: u64, db_id: u64, slot_id: u64) -> String {
+/// from overwriting each other's protected timestamp, and the creation
+/// generation keeps a rebuilt slot from sharing its barrier with a stale
+/// deletion.
+pub fn service_id(
+  keyspace_id: u32,
+  org_id: u64,
+  db_id: u64,
+  slot_id: u64,
+  creation_gen: u64,
+) -> String {
   format!(
-    "anydb_ks{keyspace_id}_{}_o{org_id}_d{db_id}_slot_{slot_id}",
+    "anydb_ks{keyspace_id}_{}_o{org_id}_d{db_id}_slot_{slot_id}_gen_{creation_gen}",
     EngineKind::Pg.as_str()
   )
 }

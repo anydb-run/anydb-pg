@@ -231,6 +231,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       cfg.org_id.get(),
       cfg.db_id.get(),
       slot.slot_id,
+      slot.creation_gen,
     );
     let last_commit_ts = slot.confirmed_commit_ts;
     let lease = SlotLeaseGuard::new(&backend, &cfg, &slot, &slot_key, &service_id);
