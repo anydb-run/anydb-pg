@@ -1,6 +1,7 @@
 //! Infra-core tick, usage flushing and shutdown.
 
 use super::*;
+use anydb_kv::GcLeaseStamp;
 
 /// Upper bound of ready CDC batches drained by one infrastructure tick.
 const CDC_TICK_BATCH_CAP: usize = 64;
@@ -161,7 +162,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     if self.last_gc_ms == 0 || now_ms.saturating_sub(self.last_gc_ms) >= GC_LEASE_RENEW_INTERVAL_MS
     {
       self.last_gc_ms = now_ms;
-      let lease_held = GcQueue::acquire_lease(
+      let lease = GcQueue::acquire_lease(
         &self.engine.catalog.kv,
         keyspace_id,
         self.gc_owner_id,
@@ -170,16 +171,20 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
         TimeoutBudget::empty(),
       )
       .await?;
-      if lease_held.is_some() {
-        self.gc_lease_epoch = self.gc_lease_epoch.saturating_add(1);
+      if let Some(lease) = lease {
+        self.gc_lease_epoch = lease.lease_epoch;
         let ts = self.engine.store.tso.tso().await?;
         let backend = self.engine.kv_backend();
         let coord = GcCoordinator::new(
           &self.engine.store.keyspace,
-          u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
+          anydb_catalog::SYS_GC_LEASE_TABLE,
         );
         let policy = GcAdvance {
-          lease_held: true,
+          stamp: GcLeaseStamp {
+            keyspace_id,
+            owner_id: lease.owner_id.get(),
+            lease_epoch: lease.lease_epoch,
+          },
           candidate: ts,
           ttl: GC_ADVANCE_TTL_SEC,
         };

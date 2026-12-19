@@ -6,7 +6,7 @@ use anydb_base::{KeyspaceSlot, LeaseOwnerId, TimeoutBudget};
 use anydb_catalog::{TableExtList, commit_mutation_li_at, gc_task_open_key, obj_key};
 use anydb_ddl::{GcAdvance, GcDrain, GcQueue, GcRun, GcTarget, GcTask, physical_range_li};
 use anydb_index::index_prefix;
-use anydb_kv::{GcLockCfg, KvClient, MutationEntry};
+use anydb_kv::{GcLeaseStamp, GcLockCfg, KvClient, MutationEntry};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_pg_engine::EmbedSqlSession;
@@ -347,6 +347,11 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
     )
     .await?
     .ok_or("gc lease must succeed")?;
+    let stamp = GcLeaseStamp {
+      keyspace_id: codec.id().get(),
+      owner_id: lease.owner_id.get(),
+      lease_epoch: lease.lease_epoch,
+    };
     let target = GcTarget::new(KeyspaceSlot::Sys, &backend);
     let abort_source = AbortSource::new();
     let abort = abort_source.token();
@@ -356,11 +361,10 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
       .advance_and_resolve_with_lease(
         &target,
         &cluster,
-        lease,
         GcLockCfg::default(),
         GcRun {
           policy: GcAdvance {
-            lease_held: true,
+            stamp,
             candidate: repaired.drop_ts,
             ttl: 600,
           },
@@ -374,10 +378,9 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
       .advance_gc_with_lease(
         &target,
         &cluster,
-        lease,
         &proof,
         GcDrain {
-          lease_held: true,
+          stamp,
           budget: TimeoutBudget::empty(),
           abort: &abort,
         },
@@ -389,7 +392,7 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
         &backend,
         bound,
         GcDrain {
-          lease_held: true,
+          stamp,
           budget: TimeoutBudget::empty(),
           abort: &abort,
         },

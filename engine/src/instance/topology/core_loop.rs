@@ -1,4 +1,5 @@
 use super::*;
+use anydb_kv::GcLeaseStamp;
 use crate::{engine::drain_storage_rx, instance::renew};
 use anydb_usage::UsageTarget;
 
@@ -414,7 +415,7 @@ where
     // Publish as soon as the applied catalog version advances: schema
     // convergence barriers poll the lease row, so waiting for the periodic
     // heartbeat would stall every local DDL for up to a third of the TTL.
-    let applied_ver = engine.applied_schema_epoch();
+    let applied_ver = engine.applied_control_ts();
     if last_node_lease_ms == 0
       || applied_ver > last_node_lease_ver
       || now_ms.saturating_sub(last_node_lease_ms) >= NODE_LEASE_TTL_MS / 3
@@ -437,7 +438,7 @@ where
     if last_gc_ms == 0 || now_ms.saturating_sub(last_gc_ms) >= GC_LEASE_RENEW_INTERVAL_MS {
       last_gc_ms = now_ms;
       ran_rpc = true;
-      let lease_held = match GcQueue::acquire_lease(
+      let lease = match GcQueue::acquire_lease(
         &engine.catalog.kv,
         keyspace_id,
         gc_owner_id,
@@ -447,14 +448,14 @@ where
       )
       .await
       {
-        Ok(lease) => lease.is_some(),
+        Ok(lease) => lease,
         Err(err) => {
           log::warn!("anydb: infra GC lease renewal failed: {err}");
-          false
+          None
         }
       };
-      if lease_held {
-        gc_epoch = gc_epoch.saturating_add(1);
+      if let Some(lease) = lease {
+        gc_epoch = lease.lease_epoch;
         let ts = match engine.store.tso.tso().await {
           Ok(ts) => Some(ts),
           Err(err) => {
@@ -466,13 +467,17 @@ where
           && let Some(pd) = gc_pd
         {
           let policy = GcAdvance {
-            lease_held: true,
+            stamp: GcLeaseStamp {
+              keyspace_id,
+              owner_id: lease.owner_id.get(),
+              lease_epoch: lease.lease_epoch,
+            },
             candidate: ts,
             ttl: GC_ADVANCE_TTL_SEC,
           };
           let coord = GcCoordinator::new(
             &engine.store.keyspace,
-            u16::try_from(anydb_catalog::SYS_GC_LEASE).unwrap_or(u16::MAX),
+            anydb_catalog::SYS_GC_LEASE_TABLE,
           );
           let run = GcRun {
             policy,
