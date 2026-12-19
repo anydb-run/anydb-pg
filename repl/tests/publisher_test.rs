@@ -7,7 +7,7 @@ use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, TableMeta};
 use anydb_kv::CdcOp;
 use anydb_pg_proto::{OldTuple, PgOutputMsg, PgOutputVersion, ReplStreamSpi, TupleValue};
 use anydb_pg_repl::{
-  ChangeBatch, MetaEvent, PgReplStream, SlotState, StreamSetup, StreamingMode,
+  ChangeBatch, LsnTsoCodec, MetaEvent, PgReplStream, SlotState, StreamSetup, StreamingMode,
   TRUNCATE_RESTART_IDENTITY,
 };
 use hio::MockRuntime;
@@ -16,6 +16,58 @@ use hio_sync::AbortSource;
 mod publisher_support;
 
 use publisher_support::*;
+
+#[test]
+fn start_lsn_skips_a_transaction_at_the_boundary() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  backend.insert_table(table_meta(None));
+  let key = row_key(2_048, None);
+  backend.push_batch(ChangeBatch {
+    event_li: vec![
+      cdc_event(
+        100,
+        10,
+        CdcOp::Insert,
+        key.clone(),
+        row_value(&[(ColId::new(1), OwnedDatum::Int8(1))]),
+        None,
+      ),
+      cdc_event(
+        101,
+        11,
+        CdcOp::Insert,
+        key,
+        row_value(&[(ColId::new(1), OwnedDatum::Int8(2))]),
+        None,
+      ),
+    ],
+    meta_li: Vec::new(),
+    resolved_ts: 101,
+  });
+  let slot = SlotState::new("slot_a", "pgoutput", 0);
+  backend.seed_slot(&slot);
+  let mut setup = stream_setup();
+  setup.start_lsn = LsnTsoCodec::commit_lsn(100);
+  let mut stream = PgReplStream::new(backend, config(), slot, setup);
+  let raw_li = collect_message(&runtime, &mut stream);
+  let message_li = message_li(&raw_li);
+  let begin_li: Vec<u64> = message_li
+    .iter()
+    .filter_map(|message| match message {
+      PgOutputMsg::Begin { final_lsn, .. } => Some(*final_lsn),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(begin_li, vec![LsnTsoCodec::commit_lsn(101)]);
+  assert_eq!(
+    message_li
+      .iter()
+      .filter(|message| matches!(message, PgOutputMsg::Insert { .. }))
+      .count(),
+    1
+  );
+}
 
 #[test]
 fn publisher_emits_type_relation_and_old_tuple() {

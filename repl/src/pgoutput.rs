@@ -80,9 +80,9 @@ pub fn key_col_li(meta: &TableMeta) -> Vec<ColId> {
       .map(|constraint| constraint.col_li.clone())
       .unwrap_or_default(),
     ReplicaIdentity::Index => meta
-      .index_li
-      .iter()
-      .find(|index| {
+      .replica_identity_index_id
+      .and_then(|index_id| meta.index(index_id))
+      .filter(|index| {
         index.unique
           && index.expr_raw.is_none()
           && index.pred_raw.is_none()

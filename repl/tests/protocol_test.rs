@@ -3,10 +3,11 @@
 use core::num::NonZeroU32;
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId,
+  TierPolicy,
 };
 use anydb_catalog::{
-  ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableKey, TableMeta,
+  ColumnMeta, ConstraintKind, ConstraintMeta, IndexMeta, ReplicaIdentity, TableKey, TableMeta,
 };
 use anydb_cdc::ResolvedHeap;
 use anydb_pg_proto::{
@@ -34,6 +35,7 @@ fn table_meta(scope_id: Option<u64>) -> TableMeta {
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
+    replica_identity_index_id: None,
     relallfrozen: 0,
     table_version: 1,
     identity_col: None,
@@ -90,6 +92,26 @@ fn relation_sets_only_the_key_flag() {
     assert_eq!(col_li[1].flag, 0);
     assert_eq!(col_li[2].flag, 0);
   }
+}
+
+#[test]
+fn replica_identity_uses_the_selected_unique_index() {
+  let mut meta = table_meta(None);
+  let uq_a = IndexId::new(11);
+  let uq_b = IndexId::new(12);
+  let mut index_a = IndexMeta::new(uq_a, "uq_a", 20_001, vec![ColId::new(1)]);
+  index_a.unique = true;
+  let mut index_b = IndexMeta::new(uq_b, "uq_b", 20_002, vec![ColId::new(3)]);
+  index_b.unique = true;
+  meta.index_li = vec![index_a, index_b];
+  meta.replica_identity = ReplicaIdentity::Index;
+  meta.replica_identity_index_id = Some(uq_b);
+  assert_eq!(key_col_li(&meta), vec![ColId::new(3)]);
+  let PgOutputMsg::Relation { col_li, .. } = relation(&meta, "public") else {
+    panic!("expected Relation");
+  };
+  assert_eq!(col_li[0].flag, 0);
+  assert_eq!(col_li[2].flag, COLUMN_FLAG_PART_OF_KEY);
 }
 
 #[test]
@@ -617,6 +639,7 @@ fn extension_types_and_arrays_round_trip_with_oid_collision() {
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
+    replica_identity_index_id: None,
     relallfrozen: 0,
     table_version: 1,
     identity_col: None,

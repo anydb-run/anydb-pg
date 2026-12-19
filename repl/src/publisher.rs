@@ -193,7 +193,7 @@ impl<B: ReplBackend + 'static> PgReplStream<B> {
         return false;
       };
       let commit_ts = first.commit_ts;
-      if commit_ts < self.start_commit_ts {
+      if commit_ts <= self.start_commit_ts {
         continue;
       }
       // Only the first item is materialized here. The remaining items of the

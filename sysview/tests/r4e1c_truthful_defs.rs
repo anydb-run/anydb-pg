@@ -35,6 +35,7 @@ fn sample_table() -> TableMeta {
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
+    replica_identity_index_id: None,
     relallfrozen: 0,
     table_version: 1,
     identity_col: None,
