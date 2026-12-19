@@ -177,3 +177,78 @@ fn dml_trigger_preserves_custom_sqlstate() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn pl_exception_loop_releases_live_savepoints() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+    sql(
+      session
+        .execute(
+          r#"
+          CREATE PROCEDURE sp_loop_exception() LANGUAGE plpgsql AS $$
+          DECLARE
+            n int := 0;
+          BEGIN
+            FOR i IN 1..70000 LOOP
+              BEGIN
+                RAISE EXCEPTION 'err';
+              EXCEPTION WHEN OTHERS THEN
+                n := n + 1;
+              END;
+            END LOOP;
+          END
+          $$;
+          "#,
+        )
+        .await,
+    )?;
+    sql(session.execute("CALL sp_loop_exception()").await)?;
+    let out = sql(session.execute("SELECT 1").await)?;
+    assert_eq!(out.row_li.len(), 1);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn pl_exception_rollback_discards_notify_and_local_guc() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+    sql(session.execute("LISTEN ch_rollback").await)?;
+    sql(
+      session
+        .execute(
+          r#"
+          CREATE PROCEDURE sp_tx_effects() LANGUAGE plpgsql AS $$
+          BEGIN
+            BEGIN
+              PERFORM pg_notify('ch_rollback', 'should_rollback');
+              PERFORM set_config('search_path', 'other_schema', true);
+              RAISE EXCEPTION 'abort';
+            EXCEPTION WHEN OTHERS THEN
+              NULL;
+            END;
+          END
+          $$;
+          "#,
+        )
+        .await,
+    )?;
+    let before = sql(session.execute("SHOW search_path").await)?.row_li[0][0].clone();
+    sql(session.execute("BEGIN").await)?;
+    sql(session.execute("CALL sp_tx_effects()").await)?;
+    let during = sql(session.execute("SHOW search_path").await)?;
+    assert_eq!(during.row_li[0][0], before);
+    sql(session.execute("COMMIT").await)?;
+    assert!(session.take_notification_li().is_empty());
+    let after = sql(session.execute("SHOW search_path").await)?;
+    assert_eq!(after.row_li[0][0], before);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

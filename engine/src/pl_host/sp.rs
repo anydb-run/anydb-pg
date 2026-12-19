@@ -37,10 +37,14 @@ impl<B: KvClient> EmbedRoutineHost<B> {
     self.fk_ref_cache.borrow_mut().savepoint(&name);
     self.after_trigger.borrow_mut().savepoint(&name);
     let notice_len = self.notice_li.borrow().len();
-    self
-      .savepoint_li
-      .borrow_mut()
-      .push(SpMark { name, notice_len });
+    let mark = SpMark {
+      name,
+      notice_len,
+      notify_len: self.effect.borrow().notify_li.len(),
+      guc_update_len: self.guc_update_li.borrow().len(),
+      guc: self.guc.borrow().clone(),
+    };
+    self.savepoint_li.borrow_mut().push(mark);
     Ok(())
   }
 
@@ -74,14 +78,28 @@ impl<B: KvClient> EmbedRoutineHost<B> {
         .rollback_to_savepoint(&mark.name)
         .await
         .map_err(store_pl)?;
+      guard.release_savepoint(&mark.name).map_err(store_pl)?;
     }
     self.gin_pending.borrow_mut().rollback_to(&mark.name);
+    self.gin_pending.borrow_mut().release(&mark.name);
     self.hnsw_pending.borrow_mut().rollback_to(&mark.name);
+    self.hnsw_pending.borrow_mut().release(&mark.name);
     self.fk_ref_cache.borrow_mut().rollback_to(&mark.name);
+    self.fk_ref_cache.borrow_mut().release(&mark.name);
     AfterTriggerState::rollback_to(&self.after_trigger, &mark.name)
       .await
       .map_err(|err| PlError::raise(err.sqlstate_code(), err.to_string()))?;
+    self
+      .after_trigger
+      .borrow_mut()
+      .release_savepoint(&mark.name);
     self.notice_li.borrow_mut().truncate(mark.notice_len);
+    self.effect.borrow_mut().notify_li.truncate(mark.notify_len);
+    self
+      .guc_update_li
+      .borrow_mut()
+      .truncate(mark.guc_update_len);
+    *self.guc.borrow_mut() = mark.guc;
     Ok(())
   }
 
