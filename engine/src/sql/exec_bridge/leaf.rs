@@ -41,6 +41,18 @@ pub(super) struct LeafPlan<'a> {
 /// Precompiled non-materialized view executors keyed by their `ViewScan` node.
 type ViewExecMap<B> = Rc<RefCell<HashMap<PlanId, PhysExec<B>>>>;
 
+/// Enables the client coprocessor cache on a pushed index-lookup executor.
+fn set_lookup_cop_cache<B: KvClient>(exec: &mut PhysExec<B>, pushdown: Option<&PushdownPlan>) {
+  if !pushdown.is_some_and(|pushdown| pushdown.read.is_cop_cache()) {
+    return;
+  }
+  if let PhysExec::Scan(scan) = exec
+    && let ScanExec::IndexLookUp(lookup) = scan.as_mut()
+  {
+    lookup.set_cop_cache(true);
+  }
+}
+
 pub(super) fn make_leaf_fn<B: KvClient>(
   ctx: &BridgeCtx<'_, B>,
   leaf_plan: LeafPlan<'_>,
@@ -439,7 +451,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
           {
             // `pushdown.range_li` holds primary-key bound derived from the scan
             // key slot, not bound of this locally chosen secondary index.
-            return Ok(Some(build_secondary_index_exec(SecondaryIndexExecCfg {
+            let mut exec = build_secondary_index_exec(SecondaryIndexExecCfg {
               store,
               txn: Rc::clone(&txn),
               copr_client: copr_client.as_ref(),
@@ -455,7 +467,9 @@ pub(super) fn make_leaf_fn<B: KvClient>(
               pushdown_range: None,
               hint: Some(idx_pick),
               residual,
-            })?));
+            })?;
+            set_lookup_cop_cache(&mut exec, pushdown_map.get(&id));
+            return Ok(Some(exec));
           }
 
           // 4. Real TiKV coprocessor DAG compiled once from the splitter output.
@@ -527,6 +541,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
             .with_read_mode(read_mode)
             .with_busy_threshold_ms(busy_ms)
             .with_paging_size(paging_size)
+            .with_cop_cache(pushdown.read.is_cop_cache())
             .with_numeric_scale_li(numeric_scale_li)
             .with_epoch(Rc::clone(&txn), meta.phys_table_id, meta.scope_id);
             if let Some(shared_copr) = &copr_client {
@@ -688,7 +703,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
             let hint = is_index_usable(&index)
               .then(|| build_index_lookup_hint(&hint_ctx, &index))
               .flatten();
-            return Ok(Some(build_secondary_index_exec(SecondaryIndexExecCfg {
+            let mut exec = build_secondary_index_exec(SecondaryIndexExecCfg {
               store,
               txn: Rc::clone(&txn),
               copr_client: copr_client.as_ref(),
@@ -704,7 +719,9 @@ pub(super) fn make_leaf_fn<B: KvClient>(
               pushdown_range,
               hint,
               residual,
-            })?));
+            })?;
+            set_lookup_cop_cache(&mut exec, pushdown_map.get(&id));
+            return Ok(Some(exec));
           }
           let proj_len = projection.len();
           let mut table_scan = TableScanExec::new(store, Rc::clone(&txn), projection, out_ty)
@@ -776,4 +793,3 @@ pub(super) fn make_leaf_fn<B: KvClient>(
     partial_agg_map,
   }))
 }
-

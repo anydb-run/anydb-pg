@@ -21,6 +21,7 @@ pub(super) fn build_splitter_ctx_for_leaf<B: KvClient>(
   param_value_li: &[OwnedDatum],
 ) -> SplitterCtx {
   let mut out = SplitterCtx {
+    cop_cache: ctx.engine.backend.copr_cache_enabled(),
     param_value_li: param_value_li.to_vec(),
     ..SplitterCtx::default()
   };
