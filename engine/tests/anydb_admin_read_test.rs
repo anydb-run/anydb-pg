@@ -9,7 +9,7 @@ use anydb_admin_core::{
   AdminIdentity, Bill, BillAdminSpi, BillStatus, Decimal, FrozenAdminSpi, GroupAdminSpi,
   OrgAdminSpi, Payment, UsageAdminSpi, UsageReading, UsageVersion, UserAdminSpi, UserBill,
 };
-use anydb_admin_core::spi::{BillPublishReq, DbCreateReq, UsageVersionReq};
+use anydb_admin_core::spi::{BillPublishReq, DbCreateReq, UsageVersionReq, UserBindReq};
 use anydb_base::{
   AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
@@ -56,23 +56,22 @@ fn platform_identity(org_id: OrgId) -> AdminIdentity {
 }
 
 #[test]
-fn anydb_sysview_relations_cover_dml_columns() {
-  let required = [
+fn anydb_sysview_relations_expose_readable_columns_only() {
+  let readable = [
     (
       "org",
-      &["org_id", "source", "binding", "status", "suspended"][..],
+      &["org_id", "source", "binding", "name", "status", "suspended"][..],
     ),
     (
       "db",
       &[
+        "db_id",
         "org_id",
         "namespace",
         "engine",
         "name",
-        "ticket",
-        "password",
-        "source",
-        "binding",
+        "status",
+        "default_user",
       ][..],
     ),
     (
@@ -85,18 +84,12 @@ fn anydb_sysview_relations_cover_dml_columns() {
         "effective",
         "dedicated_db",
         "role_id",
-        "engine",
-        "password",
-        "verifier",
       ][..],
     ),
-    (
-      "account_frozen",
-      &["login", "frozen", "org_id"][..],
-    ),
+    ("account_frozen", &["login", "frozen", "org_id"][..]),
     ("org_weight", &["org_id", "weight"][..]),
   ];
-  for (table, col_li) in required {
+  for (table, col_li) in readable {
     let spec = anydb_pg_sysview::relation_in("anydb", table)
       .unwrap_or_else(|| panic!("anydb.{table} relation is missing"));
     for col in col_li {
@@ -106,6 +99,26 @@ fn anydb_sysview_relations_cover_dml_columns() {
       );
     }
   }
+  let write_only = [
+    ("db", &["ticket", "password", "source", "binding"][..]),
+    ("org_user", &["engine", "password", "verifier"][..]),
+  ];
+  for (table, col_li) in write_only {
+    let spec = anydb_pg_sysview::relation_in("anydb", table)
+      .unwrap_or_else(|| panic!("anydb.{table} relation is missing"));
+    for col in col_li {
+      assert!(
+        spec.column(col).is_none(),
+        "write-only column `{col}` leaked into anydb.{table}"
+      );
+    }
+  }
+  assert!(
+    anydb_pg_sysview::relation_in("anydb", "account_frozen")
+      .and_then(|spec| spec.column("org_id"))
+      .is_some_and(|col| col.not_null),
+    "anydb.account_frozen.org_id must reject NULL"
+  );
 }
 
 async fn run_sql(
@@ -259,6 +272,15 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
         None,
       )
       .await?;
+    let bound_role = engine
+      .create_role(
+        tenant_a_id,
+        tenant_a_db.db_id,
+        "alpha_bound",
+        RoleScope::DatabaseScoped,
+        None,
+      )
+      .await?;
 
     // Seed org users, DB grants, CPU groups, frozen accounts, usage, bills & payments for both tenants.
     let (u_a, _) = plane
@@ -278,6 +300,25 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
         None,
         TimeoutBudget::empty(),
       )
+      .await?;
+    let (u_bound, _) = plane
+      .user_create(
+        &plat,
+        Some(tenant_a_id),
+        "bound_a",
+        Some(receipt_a.resource.db_id),
+        TimeoutBudget::empty(),
+      )
+      .await?;
+    plane
+      .user_bind(UserBindReq {
+        identity: &plat,
+        org_id: Some(tenant_a_id),
+        user_id: u_bound,
+        engine: EngineKind::Pg,
+        role_id: bound_role.role_id,
+        budget: TimeoutBudget::empty(),
+      })
       .await?;
     plane
       .db_grant(
@@ -533,6 +574,84 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
         vec![Some(String::from("freeze_b")), Some(String::from("t"))],
       ]
     );
+    let tenant_a_str = tenant_a_id.get().to_string();
+    assert_eq!(
+      exec_ok(
+        &mut plat_sess,
+        &format!(
+          "SELECT * FROM anydb.account_frozen WHERE org_id = {}",
+          tenant_a_id.get()
+        )
+      )
+      .await?,
+      vec![vec![
+        Some(String::from("freeze_a")),
+        Some(String::from("t")),
+        Some(tenant_a_str.clone()),
+      ]]
+    );
+    assert_eq!(
+      exec_ok(
+        &mut plat_sess,
+        "SELECT * FROM anydb.account_frozen WHERE login = 'freeze_a'",
+      )
+      .await?,
+      vec![vec![
+        Some(String::from("freeze_a")),
+        Some(String::from("t")),
+        Some(tenant_a_str.clone()),
+      ]]
+    );
+    let bound_db_str = receipt_a.resource.db_id.get().to_string();
+    let bound_role_str = bound_role.role_id.get().to_string();
+    let bound_rows = exec_ok(
+      &mut plat_sess,
+      &format!(
+        "SELECT * FROM anydb.org_user WHERE user_id = {}",
+        u_bound.get()
+      ),
+    )
+    .await?;
+    assert_eq!(bound_rows.len(), 1);
+    assert_eq!(
+      bound_rows[0].len(),
+      7,
+      "SELECT * on anydb.org_user must omit write-only columns"
+    );
+    assert_eq!(bound_rows[0][5].as_deref(), Some(bound_db_str.as_str()));
+    assert_eq!(bound_rows[0][6].as_deref(), Some(bound_role_str.as_str()));
+    let bound_user_str = u_bound.get().to_string();
+    let listed_rows = exec_ok(
+      &mut plat_sess,
+      &format!(
+        "SELECT * FROM anydb.org_user WHERE org_id = {}",
+        tenant_a_id.get()
+      ),
+    )
+    .await?;
+    let listed_bound = listed_rows
+      .iter()
+      .find(|row| row[0].as_deref() == Some(bound_user_str.as_str()))
+      .expect("bound user in org_user list");
+    assert_eq!(listed_bound.len(), 7);
+    assert_eq!(listed_bound[5].as_deref(), Some(bound_db_str.as_str()));
+    assert_eq!(listed_bound[6].as_deref(), Some(bound_role_str.as_str()));
+    let db_rows = exec_ok(
+      &mut plat_sess,
+      &format!(
+        "SELECT * FROM anydb.db WHERE db_id = {}",
+        receipt_a.resource.db_id.get()
+      ),
+    )
+    .await?;
+    assert_eq!(db_rows.len(), 1);
+    assert_eq!(
+      db_rows[0].len(),
+      7,
+      "SELECT * on anydb.db must omit write-only columns"
+    );
+    expect_sqlstate(&mut plat_sess, "SELECT password FROM anydb.org_user", "42703").await?;
+    expect_sqlstate(&mut plat_sess, "SELECT ticket FROM anydb.db", "42703").await?;
     // 2 manifests (user_id IS NULL) + 2 details (user_id IS NOT NULL) = 4 rows.
     assert_eq!(
       exec_ok(
@@ -563,7 +682,6 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
     );
 
     // B. Org admin sees ONLY tenant A rows across every org-scoped table.
-    let tenant_a_str = tenant_a_id.get().to_string();
     for sql in [
       "SELECT org_id FROM anydb.org",
       "SELECT org_id FROM anydb.db",
@@ -586,7 +704,21 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
       }
     }
     assert_eq!(
-      exec_ok(&mut org_sess, "SELECT login FROM anydb.account_frozen").await?,
+      exec_ok(&mut org_sess, "SELECT login, org_id FROM anydb.account_frozen").await?,
+      vec![vec![
+        Some(String::from("freeze_a")),
+        Some(tenant_a_str.clone())
+      ]]
+    );
+    assert_eq!(
+      exec_ok(
+        &mut org_sess,
+        &format!(
+          "SELECT login FROM anydb.account_frozen WHERE org_id = {}",
+          tenant_a_id.get()
+        )
+      )
+      .await?,
       vec![vec![Some(String::from("freeze_a"))]]
     );
     assert!(

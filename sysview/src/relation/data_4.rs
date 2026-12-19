@@ -31,10 +31,6 @@ pub(super) const RELATION_CHUNK_4: &[RelationSpec] = &[
       c!("name", Text),
       c!("status", Text),
       c!("default_user", Int8, null),
-      c!("ticket", Int8, null),
-      c!("password", Text, null),
-      c!("source", Int8, null),
-      c!("binding", Int8, null),
     ]
   ),
   rel!(
@@ -51,9 +47,6 @@ pub(super) const RELATION_CHUNK_4: &[RelationSpec] = &[
       c!("effective", Bool),
       c!("dedicated_db", Int8, null),
       c!("role_id", Int8, null),
-      c!("engine", Text, null),
-      c!("password", Text, null),
-      c!("verifier", Text, null),
     ]
   ),
   rel!(
@@ -98,7 +91,7 @@ pub(super) const RELATION_CHUNK_4: &[RelationSpec] = &[
     "account_frozen",
     Table,
     RelSource::Admin(AdminKind::AccountFrozen),
-    [c!("login", Text), c!("frozen", Bool), c!("org_id", Int8, null)]
+    [c!("login", Text), c!("frozen", Bool), c!("org_id", Int8)]
   ),
   rel!(
     9309,
