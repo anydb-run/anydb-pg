@@ -36,19 +36,30 @@ pub(in crate::sql) struct AdminStmtDesc {
   pub(in crate::sql) col_ty_li: Vec<SqlType>,
 }
 
+fn guc_bool_on(raw: &str) -> bool {
+  matches!(
+    raw.trim().to_ascii_lowercase().as_str(),
+    "on" | "true" | "1" | "yes" | "t"
+  )
+}
+
 impl<B: KvClient> EmbedSqlSession<B> {
-  /// Whether the effective session configuration forbids write statements.
+  /// Whether the session default starts new transactions read-only.
+  pub(in crate::sql) fn default_transaction_read_only(&self) -> bool {
+    self
+      .guc
+      .map
+      .get("default_transaction_read_only")
+      .is_some_and(|value| guc_bool_on(value))
+  }
+
+  /// Whether the current transaction forbids write statements.
   pub(in crate::sql) fn admin_read_only(&self) -> bool {
-    fn guc_on(raw: &str) -> bool {
-      matches!(
-        raw.trim().to_ascii_lowercase().as_str(),
-        "on" | "true" | "1" | "yes" | "t"
-      )
+    if self.txn.explicit {
+      self.txn.read_only
+    } else {
+      self.default_transaction_read_only()
     }
-    self.txn.read_only
-      || ["default_transaction_read_only", "transaction_read_only"]
-        .into_iter()
-        .any(|key| self.guc.map.get(key).is_some_and(|value| guc_on(value)))
   }
 
   /// Rejects a parsed read-only statement before execution.

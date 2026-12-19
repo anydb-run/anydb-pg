@@ -5,8 +5,8 @@ use std::rc::Rc;
 use anydb_admin_core::{
   AdminIdentity, FrozenAdminSpi, GroupAdminSpi, MutationCommit, OrgAdminSpi, TiKvAdminPlane,
   UserAdminSpi,
+  spi::{DbCreateReq, UserBindReq, UserRotateReq},
 };
-use anydb_admin_core::spi::{DbCreateReq, UserBindReq, UserRotateReq};
 use anydb_base::{
   DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, SqlType, TimeoutBudget, Tso, UserId,
 };
@@ -26,11 +26,14 @@ use anydb_pg_sysview::{ANYDB_SCHEMA, RelationSpec, relation_in};
 use super::{
   AdminStmtDesc, admin_err_diag, admin_identity_of,
   ast::{
-    ExprPair, InsertShape, ParamTyCollector, ScalarVal, UpdateShape, delete_where_shape,
+    ExprPair, InsertShape, ParamTyCollector, ScalarVal, delete_where_shape,
     eval_expr_pair_li, eval_insert_row, find_col, insert_shape, project_returning, require_col,
     resolve_admin_relation, returning_col_li, update_shape,
   },
-  dml_billing::{exec_bill_write, exec_payment_write, exec_usage_write},
+  dml_billing::{
+    exec_bill_update, exec_bill_write, exec_payment_update, exec_payment_write, exec_usage_update,
+    exec_usage_write,
+  },
 };
 use crate::sql::{EmbedSqlSession, util};
 
@@ -54,8 +57,22 @@ struct AdminUpdateReq<'a, B: KvClient + Clone + 'static> {
   table: &'a str,
   set_pair_li: &'a [(String, ScalarVal)],
   where_pair_li: &'a [(String, ScalarVal)],
-  merged: &'a [(String, ScalarVal)],
+  org_user_change: Option<OrgUserChange>,
   budget: TimeoutBudget,
+}
+
+/// Single validated mutation of one `anydb.org_user` row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum OrgUserChange {
+  Enabled,
+  RoleId,
+  Credential,
+}
+
+struct UpdatePlan {
+  set_li: Vec<ExprPair>,
+  where_li: Vec<ExprPair>,
+  org_user_change: Option<OrgUserChange>,
 }
 
 enum AdminWriteOp<'a> {
@@ -88,16 +105,6 @@ impl AdminWriteOp<'_> {
       Self::Delete(_) => "DELETE",
     }
   }
-}
-
-fn merge_pair_li(a: &[(String, ScalarVal)], b: &[(String, ScalarVal)]) -> Vec<(String, ScalarVal)> {
-  let mut out = a.to_vec();
-  for (k, v) in b {
-    if !out.iter().any(|(ok, _)| ok == k) {
-      out.push((k.clone(), v.clone()));
-    }
-  }
-  out
 }
 
 /// Returns the explicit `WITH` clause carried by `stmt`, if any.
@@ -135,7 +142,14 @@ fn insert_allowed(table: &str) -> &'static [&'static str] {
   match table {
     "org" => &["source", "binding"],
     "db" => &[
-      "org_id", "namespace", "engine", "name", "ticket", "password", "source", "binding",
+      "org_id",
+      "namespace",
+      "engine",
+      "name",
+      "ticket",
+      "password",
+      "source",
+      "binding",
     ],
     "org_user" => &["org_id", "name", "dedicated_db"],
     "db_grant" => &["org_id", "db_id", "user_id"],
@@ -154,8 +168,7 @@ fn update_allowed(table: &str) -> &'static [&'static str] {
     "org" => &["status"],
     "org_user" => &["enabled", "role_id", "password", "verifier", "engine"],
     "cpu_group" => &["cpu_ms"],
-    "usage" => &["org_id", "month", "user_id", "field", "value"],
-    "bill" | "payment" => &["org_id", "month", "field", "value"],
+    "usage" | "bill" | "payment" => &["value"],
     _ => &[],
   }
 }
@@ -210,11 +223,7 @@ fn validate_col_list(
   Ok(())
 }
 
-fn validate_where_shape(
-  spec: &RelationSpec,
-  table: &str,
-  where_li: &[ExprPair],
-) -> PgResult<()> {
+fn validate_where_shape(spec: &RelationSpec, table: &str, where_li: &[ExprPair]) -> PgResult<()> {
   let col_li: Vec<String> = where_li.iter().map(|(col, _)| col.clone()).collect();
   validate_col_list(spec, table, &col_li, where_allowed(table), "WHERE")?;
   let has = |name: &str| where_li.iter().any(|(col, _)| col == name);
@@ -278,9 +287,7 @@ fn validate_where_shape(
         "WHERE anydb.account_frozen requires login",
       ));
     }
-    "usage" | "bill" | "payment"
-      if !(has("org_id") && has("month") && has("field")) =>
-    {
+    "usage" | "bill" | "payment" if !(has("org_id") && has("month") && has("field")) => {
       return Err(pg_error(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
         format!("WHERE anydb.{table} requires org_id, month and field"),
@@ -320,12 +327,13 @@ fn analyze_update(
   upd: &UpdateStmt<'_>,
   table: &str,
   spec: &RelationSpec,
-) -> PgResult<UpdateShape> {
+) -> PgResult<UpdatePlan> {
   let (set_li, where_li) = update_shape(parsed, upd)?;
   let set_col_li: Vec<String> = set_li.iter().map(|(col, _)| col.clone()).collect();
   validate_col_list(spec, table, &set_col_li, update_allowed(table), "SET")?;
   validate_where_shape(spec, table, &where_li)?;
   let has_set = |name: &str| set_li.iter().any(|(col, _)| col == name);
+  let mut org_user_change = None;
   match table {
     "org" if !has_set("status") => {
       return Err(pg_error(
@@ -338,7 +346,14 @@ fn analyze_update(
       let mut password_seen = false;
       for (col, _) in &set_li {
         match col.as_str() {
-          "enabled" | "role_id" => mutation_cnt += 1,
+          "enabled" => {
+            mutation_cnt += 1;
+            org_user_change = Some(OrgUserChange::Enabled);
+          }
+          "role_id" => {
+            mutation_cnt += 1;
+            org_user_change = Some(OrgUserChange::RoleId);
+          }
           "password" | "verifier" => {
             if password_seen {
               return Err(pg_error(
@@ -348,9 +363,15 @@ fn analyze_update(
             }
             password_seen = true;
             mutation_cnt += 1;
+            org_user_change = Some(OrgUserChange::Credential);
           }
           "engine" => {}
-          _ => unreachable!("validated SET columns"),
+          _ => {
+            return Err(pg_error(
+              SQLSTATE_FEATURE_NOT_SUPPORTED,
+              format!("column `{col}` is not supported in SET on anydb.org_user"),
+            ));
+          }
         }
       }
       if mutation_cnt == 0 {
@@ -392,7 +413,11 @@ fn analyze_update(
       ));
     }
   }
-  Ok((set_li, where_li))
+  Ok(UpdatePlan {
+    set_li,
+    where_li,
+    org_user_change,
+  })
 }
 
 fn analyze_delete(
@@ -512,8 +537,7 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
             params.assign(parsed, *expr_id, ty)?;
           }
         }
-        let (_, col_name_li, col_ty_li) =
-          returning_col_li(parsed, spec, ins.returning_li)?;
+        let (_, col_name_li, col_ty_li) = returning_col_li(parsed, spec, ins.returning_li)?;
         Ok(Some(AdminStmtDesc {
           param_oid_li: params.finish(),
           col_name_li,
@@ -527,7 +551,9 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
         let Some(spec) = relation_in(ANYDB_SCHEMA, &table) else {
           return Ok(None);
         };
-        let (set_li, where_li) = analyze_update(parsed, upd, &table, spec)?;
+        let UpdatePlan {
+          set_li, where_li, ..
+        } = analyze_update(parsed, upd, &table, spec)?;
         let mut params = ParamTyCollector::new();
         for (col, expr_id) in set_li.iter().chain(where_li.iter()) {
           let ty = col_type(spec, &table, col).ok_or_else(|| {
@@ -538,8 +564,7 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
           })?;
           params.assign(parsed, *expr_id, ty)?;
         }
-        let (_, col_name_li, col_ty_li) =
-          returning_col_li(parsed, spec, upd.returning_li)?;
+        let (_, col_name_li, col_ty_li) = returning_col_li(parsed, spec, upd.returning_li)?;
         Ok(Some(AdminStmtDesc {
           param_oid_li: params.finish(),
           col_name_li,
@@ -564,8 +589,7 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
           })?;
           params.assign(parsed, *expr_id, ty)?;
         }
-        let (_, col_name_li, col_ty_li) =
-          returning_col_li(parsed, spec, del.returning_li)?;
+        let (_, col_name_li, col_ty_li) = returning_col_li(parsed, spec, del.returning_li)?;
         Ok(Some(AdminStmtDesc {
           param_oid_li: params.finish(),
           col_name_li,
@@ -582,9 +606,9 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
     self
       .engine
       .invalidate_org_plane_li(OrgInvalidation::org(org_id, commit_ts));
-    self
-      .engine
-      .forward_invalidation(CatalogInvalidation::Org { org_id: org_id.get() });
+    self.engine.forward_invalidation(CatalogInvalidation::Org {
+      org_id: org_id.get(),
+    });
   }
 
   fn notify_admin_commit(&self, commit: MutationCommit) {
@@ -652,10 +676,13 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
         }
       }
       AdminWriteOp::Update(upd) => {
-        let (set_shape, where_shape_li) = analyze_update(parsed, upd, &table_name, spec)?;
+        let UpdatePlan {
+          set_li: set_shape,
+          where_li: where_shape_li,
+          org_user_change,
+        } = analyze_update(parsed, upd, &table_name, spec)?;
         let set_pair_li = eval_expr_pair_li(parsed, &set_shape, param_li)?;
         let where_pair_li = eval_expr_pair_li(parsed, &where_shape_li, param_li)?;
-        let merged = merge_pair_li(&set_pair_li, &where_pair_li);
         if let Some(row) = self
           .exec_admin_update(AdminUpdateReq {
             plane: &plane,
@@ -663,7 +690,7 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
             table: &table_name,
             set_pair_li: &set_pair_li,
             where_pair_li: &where_pair_li,
-            merged: &merged,
+            org_user_change,
             budget,
           })
           .await?
@@ -702,5 +729,4 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
     };
     Ok(true)
   }
-
 }

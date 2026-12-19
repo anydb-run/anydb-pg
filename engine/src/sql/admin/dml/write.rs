@@ -329,7 +329,7 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
       table,
       set_pair_li,
       where_pair_li,
-      merged,
+      org_user_change,
       budget,
     } = req;
     match table {
@@ -410,7 +410,13 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
         ]))
       }
       "org_user" => {
-        let opt_org = find_col(merged, "org_id")
+        let Some(change) = org_user_change else {
+          return Err(pg_error(
+            SQLSTATE_INTERNAL_ERROR,
+            "UPDATE anydb.org_user missing validated change kind",
+          ));
+        };
+        let opt_org = find_col(where_pair_li, "org_id")
           .map(ScalarVal::as_opt_u64)
           .transpose()?
           .flatten()
@@ -434,80 +440,87 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
           return Ok(None);
         }
         let org_scope = Some(opt_org.unwrap_or(OrgId::new(view.org_id)));
-        if let Some(enabled_val) = find_col(set_pair_li, "enabled") {
-          let commit = plane
-            .user_set_disabled(identity, org_scope, uid, !enabled_val.as_bool()?, budget)
-            .await
-            .map_err(admin_err_diag)?;
-          self.notify_admin_commit(commit);
-        } else if let Some(bind_role) = find_col(set_pair_li, "role_id") {
-          let rid = RoleId::new(bind_role.as_u64()?);
-          let commit = plane
-            .user_bind(UserBindReq {
-              identity,
-              org_id: org_scope,
-              user_id: uid,
-              engine: engine_kind,
-              role_id: rid,
-              budget,
-            })
-            .await
-            .map_err(admin_err_diag)?;
-          self.notify_admin_commit(commit);
-        } else if let Some(pw) =
-          find_col(set_pair_li, "password").or_else(|| find_col(set_pair_li, "verifier"))
-        {
-          if engine_kind != EngineKind::Pg {
-            return Err(pg_error(
-              SQLSTATE_FEATURE_NOT_SUPPORTED,
-              format!(
-                "engine `{}` is not supported for credential rotation",
-                engine_kind.as_str()
-              ),
-            ));
+        match change {
+          OrgUserChange::Enabled => {
+            let enabled_val = find_col(set_pair_li, "enabled")
+              .ok_or_else(|| pg_error(SQLSTATE_INTERNAL_ERROR, "missing SET enabled value"))?;
+            let commit = plane
+              .user_set_disabled(identity, org_scope, uid, !enabled_val.as_bool()?, budget)
+              .await
+              .map_err(admin_err_diag)?;
+            self.notify_admin_commit(commit);
           }
-          let password = pw.as_str()?;
-          if password.is_empty() || password.len() > DB_PASSWORD_MAX_LEN {
-            return Err(pg_error(
-              SQLSTATE_INVALID_PARAMETER_VALUE,
-              "database password must be 1..=1024 bytes",
-            ));
+          OrgUserChange::RoleId => {
+            let bind_role = find_col(set_pair_li, "role_id")
+              .ok_or_else(|| pg_error(SQLSTATE_INTERNAL_ERROR, "missing SET role_id value"))?;
+            let rid = RoleId::new(bind_role.as_u64()?);
+            let commit = plane
+              .user_bind(UserBindReq {
+                identity,
+                org_id: org_scope,
+                user_id: uid,
+                engine: engine_kind,
+                role_id: rid,
+                budget,
+              })
+              .await
+              .map_err(admin_err_diag)?;
+            self.notify_admin_commit(commit);
           }
-          let target_org = identity
-            .resolve_org(org_scope)
-            .map_err(admin_err_diag)?;
-          let role_li = plane
-            .org_store()
-            .list_role_li(target_org, budget)
-            .await
-            .map_err(|err| admin_err_diag(err.into()))?;
-          let mut matched = role_li
-            .into_iter()
-            .filter(|role| role.user_id == Some(uid) && role.engine == engine_kind);
-          let role = matched.next().ok_or_else(|| {
-            pg_error(
-              SQLSTATE_INVALID_PARAMETER_VALUE,
-              "no bound role found for user credential rotation",
-            )
-          })?;
-          if matched.next().is_some() {
-            return Err(pg_error(
-              SQLSTATE_INVALID_PARAMETER_VALUE,
-              "multiple bound roles found for user credential rotation",
-            ));
+          OrgUserChange::Credential => {
+            let pw = find_col(set_pair_li, "password")
+              .or_else(|| find_col(set_pair_li, "verifier"))
+              .ok_or_else(|| pg_error(SQLSTATE_INTERNAL_ERROR, "missing SET credential value"))?;
+            if engine_kind != EngineKind::Pg {
+              return Err(pg_error(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                format!(
+                  "engine `{}` is not supported for credential rotation",
+                  engine_kind.as_str()
+                ),
+              ));
+            }
+            let password = pw.as_str()?;
+            if password.is_empty() || password.len() > DB_PASSWORD_MAX_LEN {
+              return Err(pg_error(
+                SQLSTATE_INVALID_PARAMETER_VALUE,
+                "database password must be 1..=1024 bytes",
+              ));
+            }
+            let target_org = identity.resolve_org(org_scope).map_err(admin_err_diag)?;
+            let role_li = plane
+              .org_store()
+              .list_role_li(target_org, budget)
+              .await
+              .map_err(|err| admin_err_diag(err.into()))?;
+            let mut matched = role_li
+              .into_iter()
+              .filter(|role| role.user_id == Some(uid) && role.engine == engine_kind);
+            let role = matched.next().ok_or_else(|| {
+              pg_error(
+                SQLSTATE_INVALID_PARAMETER_VALUE,
+                "no bound role found for user credential rotation",
+              )
+            })?;
+            if matched.next().is_some() {
+              return Err(pg_error(
+                SQLSTATE_INVALID_PARAMETER_VALUE,
+                "multiple bound roles found for user credential rotation",
+              ));
+            }
+            let commit = plane
+              .user_rotate(UserRotateReq {
+                identity,
+                org_id: org_scope,
+                engine: &self.engine.admin_pg_engine(),
+                role_id: RoleId::new(role.role_id.get()),
+                verifier: password.as_bytes(),
+                budget,
+              })
+              .await
+              .map_err(admin_err_diag)?;
+            self.notify_admin_commit(commit);
           }
-          let commit = plane
-            .user_rotate(UserRotateReq {
-              identity,
-              org_id: org_scope,
-              engine: &self.engine.admin_pg_engine(),
-              role_id: RoleId::new(role.role_id.get()),
-              verifier: password.as_bytes(),
-              budget,
-            })
-            .await
-            .map_err(admin_err_diag)?;
-          self.notify_admin_commit(commit);
         }
         let updated = plane
           .user_view(identity, uid, budget)
@@ -546,15 +559,9 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
         SQLSTATE_FEATURE_NOT_SUPPORTED,
         "UPDATE on anydb.user_cpu_group is not supported; use DELETE + INSERT",
       )),
-      "usage" => exec_usage_write(plane, identity, merged, budget)
-        .await
-        .map(Some),
-      "bill" => exec_bill_write(plane, identity, merged, budget)
-        .await
-        .map(Some),
-      "payment" => exec_payment_write(plane, identity, merged, budget)
-        .await
-        .map(Some),
+      "usage" => exec_usage_update(plane, identity, where_pair_li, set_pair_li, budget).await,
+      "bill" => exec_bill_update(plane, identity, where_pair_li, set_pair_li, budget).await,
+      "payment" => exec_payment_update(plane, identity, where_pair_li, set_pair_li, budget).await,
       _ => Err(pg_error(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
         format!("UPDATE on anydb.{table} is not supported"),

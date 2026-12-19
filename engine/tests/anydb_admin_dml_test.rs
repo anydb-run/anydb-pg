@@ -532,6 +532,144 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
       Some(payment)
     );
 
+    // UPDATE on billing tables accepts only SET value and never rewrites the
+    // WHERE key columns.
+    let (state, msg) = run_sql(
+      &mut plat_sess,
+      &format!(
+        "UPDATE anydb.usage SET org_id = {}, value = '{}' WHERE org_id = {tenant_org_raw} AND month = {month} AND field = '{}'",
+        tenant_org_raw + 1,
+        sq(&usage_payload),
+        sq(&field)
+      ),
+    )
+    .await
+    .expect_err("SET org_id must be rejected on anydb.usage");
+    assert_eq!(state, "0A000", "unexpected error: {msg}");
+
+    // A matching row updates its value and reports UPDATE 1.
+    let updated_ms = mid_ms + 60_000;
+    let updated_reading =
+      UsageReading::from_cumulative(updated_ms, 600_000, 8192, 86_400_000);
+    let updated_usage_payload = sonic_rs::to_string(&sonic_rs::json!({
+      "name": "shop_db",
+      "source": 55,
+      "binding": 1001,
+      "share_li": [[default_uid, updated_reading]]
+    }))?;
+    let (_, tag) = exec_with_tag(
+      &mut plat_sess,
+      &format!(
+        "UPDATE anydb.usage SET value = '{}' WHERE org_id = {tenant_org_raw} AND month = {month} AND field = '{}'",
+        sq(&updated_usage_payload),
+        sq(&field)
+      ),
+    )
+    .await?;
+    assert_eq!(tag, "UPDATE 1");
+    let manifest = external_plane
+      .get_usage_manifest(UsageKeyReq {
+        identity: &ext_plat,
+        org_id: Some(tenant_org_id),
+        month,
+        engine: EngineKind::Pg,
+        db_id: DatabaseId::new(shop_db_raw),
+        budget: TimeoutBudget::empty(),
+      })
+      .await?
+      .expect("updated usage manifest");
+    let updated_usage = manifest.usage.as_ref().expect("confirmed usage");
+    assert_eq!(updated_usage.cpu_us, 600);
+    let updated_ver = external_plane
+      .confirmed_usage_version(UsageVersionReq {
+        identity: &ext_plat,
+        org_id: tenant_org_id,
+        month,
+        engine: EngineKind::Pg,
+        db_id: DatabaseId::new(shop_db_raw),
+        budget: TimeoutBudget::empty(),
+      })
+      .await?;
+    assert_eq!(updated_ver.source, manifest.source);
+    assert_eq!(updated_ver.as_of_ms, updated_usage.as_of_ms);
+    assert_eq!(updated_ver.revision, manifest.revision);
+
+    let mut updated_bill = bill.clone();
+    updated_bill.settlement_version = 2;
+    updated_bill.usage_as_of_ms = updated_ms;
+    updated_bill.usage_version = updated_ver;
+    updated_bill.amount = Some(Decimal::new("29.99")?);
+    updated_bill.user_detail[0].amount = Decimal::new("29.99")?;
+    let updated_bill_json = sonic_rs::to_string(&updated_bill)?;
+    let (_, tag) = exec_with_tag(
+      &mut plat_sess,
+      &format!(
+        "UPDATE anydb.bill SET value = '{}' WHERE org_id = {tenant_org_raw} AND month = {month} AND field = '{}'",
+        sq(&updated_bill_json),
+        sq(&field)
+      ),
+    )
+    .await?;
+    assert_eq!(tag, "UPDATE 1");
+    assert_eq!(
+      external_plane
+        .get_bill(UsageKeyReq {
+          identity: &ext_plat,
+          org_id: Some(tenant_org_id),
+          month,
+          engine: EngineKind::Pg,
+          db_id: DatabaseId::new(shop_db_raw),
+          budget: TimeoutBudget::empty(),
+        })
+        .await?,
+      Some(updated_bill)
+    );
+
+    let (_, tag) = exec_with_tag(
+      &mut plat_sess,
+      &format!(
+        "UPDATE anydb.payment SET value = '{}' WHERE org_id = {tenant_org_raw} AND month = {month} AND field = 'tx_pg_99'",
+        sq(&pay_json)
+      ),
+    )
+    .await?;
+    assert_eq!(tag, "UPDATE 1");
+
+    // Missing target rows report UPDATE 0 and do not create new rows.
+    for sql in [
+      format!(
+        "UPDATE anydb.usage SET value = '{}' WHERE org_id = {tenant_org_raw} AND month = {} AND field = 'pg:999999'",
+        sq(&updated_usage_payload),
+        month + 1
+      ),
+      format!(
+        "UPDATE anydb.bill SET value = '{}' WHERE org_id = {tenant_org_raw} AND month = {} AND field = '{}'",
+        sq(&updated_bill_json),
+        month + 1,
+        sq(&field)
+      ),
+      format!(
+        "UPDATE anydb.payment SET value = '{}' WHERE org_id = {tenant_org_raw} AND month = {month} AND field = 'tx_missing'",
+        sq(&pay_json)
+      ),
+    ] {
+      let (_, tag) = exec_with_tag(&mut plat_sess, &sql).await?;
+      assert_eq!(tag, "UPDATE 0", "unexpected tag for `{sql}`");
+    }
+    assert!(
+      external_plane
+        .get_usage_manifest(UsageKeyReq {
+          identity: &ext_plat,
+          org_id: Some(tenant_org_id),
+          month: month + 1,
+          engine: EngineKind::Pg,
+          db_id: DatabaseId::new(999_999),
+          budget: TimeoutBudget::empty(),
+        })
+        .await?
+        .is_none()
+    );
+
     // 7. Reverse cross-DB write: another engine writes via TiKvAdminPlane into `<prefix>_sys` -> PG SQL reads immediately.
     let valkey_group_id = 44_u32;
     external_plane

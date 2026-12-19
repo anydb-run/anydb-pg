@@ -142,7 +142,26 @@ impl<B: KvClient> EmbedSqlSession<B> {
           }
           Stmt::Set(_) => return pinned(|| self.exec_set(text, budget)).await,
           Stmt::Reset(_) => return self.exec_reset(text),
-          Stmt::Show(_) => return self.exec_show(text),
+          Stmt::Show(_) => {
+            let value = if self.admin_read_only() { "on" } else { "off" };
+            let previous = self.guc.map.insert(
+              String::from("transaction_read_only"),
+              String::from(value),
+            );
+            let res = self.exec_show(text);
+            match previous {
+              Some(value) => {
+                self
+                  .guc
+                  .map
+                  .insert(String::from("transaction_read_only"), value);
+              }
+              None => {
+                self.guc.map.remove("transaction_read_only");
+              }
+            }
+            return res;
+          }
           Stmt::Prepare(_) => {
             let res = pinned(|| self.exec_sql_prepare(text, parsed, stmt_id, budget)).await;
             if res.is_err() && self.txn.state == TransactionStatus::InTransaction {
@@ -280,11 +299,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
               TransactionKind::Begin | TransactionKind::Start
             ) =>
           {
+            let starting_txn = self.txn.shared.is_none();
             let res = pinned(|| self.exec_begin(text, budget)).await;
-            if res.is_ok()
-              && let Some(read_only) =
-                transaction_mode_read_only(&parsed.arena, txn_stmt.mode_li)
-            {
+            if res.is_ok() && starting_txn {
+              let read_only = transaction_mode_read_only(&parsed.arena, txn_stmt.mode_li)
+                .unwrap_or_else(|| self.default_transaction_read_only());
               self.txn.read_only = read_only;
             }
             return res;

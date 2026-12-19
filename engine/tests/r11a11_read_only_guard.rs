@@ -183,3 +183,49 @@ fn read_only_rejects_row_locks_and_sequence_updates() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn explicit_read_write_overrides_default_read_only() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut session = new_session().await?;
+    exec(&mut session, "SET default_transaction_read_only = on").await?;
+    assert_eq!(scalar(&mut session, "SHOW transaction_read_only").await?, "on");
+
+    // A plain BEGIN inherits the session default and still rejects writes.
+    exec(&mut session, "BEGIN").await?;
+    assert_eq!(scalar(&mut session, "SHOW transaction_read_only").await?, "on");
+    expect_state(&mut session, "INSERT INTO t VALUES (4)", "25006").await?;
+    exec(&mut session, "ROLLBACK").await?;
+
+    // Explicit READ WRITE overrides the session default for this transaction.
+    exec(&mut session, "BEGIN READ WRITE").await?;
+    assert_eq!(scalar(&mut session, "SHOW transaction_read_only").await?, "off");
+    exec(&mut session, "INSERT INTO t VALUES (4)").await?;
+    exec(&mut session, "COMMIT").await?;
+    assert_eq!(scalar(&mut session, "SELECT count(*) FROM t").await?, "4");
+
+    // SET TRANSACTION READ WRITE also overrides the default.
+    exec(&mut session, "BEGIN").await?;
+    exec(&mut session, "SET TRANSACTION READ WRITE").await?;
+    assert_eq!(scalar(&mut session, "SHOW transaction_read_only").await?, "off");
+    exec(&mut session, "INSERT INTO t VALUES (5)").await?;
+    exec(&mut session, "COMMIT").await?;
+    assert_eq!(scalar(&mut session, "SELECT count(*) FROM t").await?, "5");
+
+    // SET TRANSACTION READ ONLY still takes effect inside a read-write block.
+    exec(&mut session, "BEGIN READ WRITE").await?;
+    exec(&mut session, "SET TRANSACTION READ ONLY").await?;
+    assert_eq!(scalar(&mut session, "SHOW transaction_read_only").await?, "on");
+    expect_state(&mut session, "INSERT INTO t VALUES (6)", "25006").await?;
+    exec(&mut session, "ROLLBACK").await?;
+
+    // Autocommit statements keep honoring the session default.
+    expect_state(&mut session, "INSERT INTO t VALUES (7)", "25006").await?;
+    exec(&mut session, "SET default_transaction_read_only = off").await?;
+    exec(&mut session, "INSERT INTO t VALUES (7)").await?;
+    assert_eq!(scalar(&mut session, "SELECT count(*) FROM t").await?, "6");
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
