@@ -22,13 +22,18 @@ impl<B: KvClient> EmbedSqlSession<B> {
     outcome: PgResult<()>,
   ) -> PgResult<()> {
     if self.txn.state == TransactionStatus::Idle {
+      if outcome.is_err() && self.txn.shared.is_some() {
+        let txn_rc = self.txn.shared.take();
+        if let Some(txn_rc) = txn_rc {
+          let _ = pinned(|| async { txn_rc.lock().await.rollback().await }).await;
+        }
+      }
       let release_budget = if outcome.is_ok() {
         budget
       } else {
         TimeoutBudget::empty()
       };
       let release = pinned(|| self.release_table_locks_durable(release_budget)).await;
-      pinned(|| self.release_table_active_locks(release_budget)).await;
       if outcome.is_ok() {
         release?;
       }
@@ -80,7 +85,13 @@ impl<B: KvClient> EmbedSqlSession<B> {
       {
         match txn_stmt.kind {
           TransactionKind::Commit | TransactionKind::CommitPrepared => {
-            let res = pinned(|| self.exec_commit(budget, abort)).await;
+            let res = match pinned(|| self.verify_table_lock_commit(budget)).await {
+              Ok(()) => pinned(|| self.exec_commit(budget, abort)).await,
+              Err(diag) => {
+                let _ = pinned(|| self.exec_rollback()).await;
+                Err(diag)
+              }
+            };
             let release = pinned(|| self.release_table_locks_durable(budget)).await;
             if res.is_ok() {
               release?;
@@ -364,6 +375,15 @@ impl<B: KvClient> EmbedSqlSession<B> {
           if self.txn.state == TransactionStatus::InTransaction {
             let _ = pinned(|| self.abort_statement()).await;
           }
+          return self
+            .finish_statement_locks(TimeoutBudget::empty(), Err(diag))
+            .await;
+        }
+        if self.txn.state == TransactionStatus::Idle
+          && ast_writes(parsed, stmt_id)
+          && !matches!(parsed.stmt(stmt_id), Stmt::Copy(_))
+          && let Err(diag) = pinned(|| self.guard_statement_table_locks(budget)).await
+        {
           return self
             .finish_statement_locks(TimeoutBudget::empty(), Err(diag))
             .await;

@@ -520,8 +520,8 @@ fn large_hnsw_flush_does_not_scan_the_whole_prefix() -> TestResult {
     assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Hnsw)?;
     let scan_delta = cluster.scan_call_cnt() - scans_before;
     assert!(
-      scan_delta <= 3,
-      "incremental reconcile must not scan the 4096-row graph prefix: {scan_delta} scans"
+      scan_delta <= 5,
+      "incremental reconcile plus the two durable table-lock lookups must not scan the 4096-row graph prefix: {scan_delta} scans"
     );
     Ok(())
   }))

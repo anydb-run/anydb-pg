@@ -1,13 +1,19 @@
 //! Session-local table-lock state, savepoint snapshots and durable transitions.
 
-use std::{cell::RefCell, mem, rc::Rc};
+use std::{cell::RefCell, rc::Rc};
 
 use anydb_base::LeaseOwnerId;
-use anydb_catalog::{Catalog, Error as CatalogError, TableLockHolderId, TableLockScope};
+use anydb_catalog::{
+  Catalog, Error as CatalogError, TableLockHolder, TableLockHolderId, TableLockScope,
+  table_lock_holder_key,
+};
 use anydb_kv::KvClient;
+use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_pg_parser::TableLockMode;
+use anydb_pg_proto::pg_error;
 use ihash::HashMap;
 
+use super::super::diag::{internal, store_error_diag};
 use super::super::*;
 
 /// Relation identity of one held table lock.
@@ -25,16 +31,8 @@ type TableLockMap = HashMap<TableLockKey, TableLockMask>;
 /// One savepoint snapshot of a session's held table locks.
 type SavepointSnapshot = (String, TableLockMap);
 
-/// One ephemeral active-statement table lock held until the statement ends.
-#[derive(Debug, Clone, Copy)]
-pub(super) struct ActiveTableLock {
-  /// Relation identity.
-  pub(super) scope: TableLockScope,
-  /// Mode rank whose shared active lock is held.
-  pub(super) mode: u8,
-  /// Pessimistic lock owner timestamp used to release it.
-  pub(super) start_ts: u64,
-}
+/// Acquisition generation of one held mode rank.
+type TableLockEpochMap = HashMap<(TableLockKey, u8), u64>;
 
 /// One durable table-lock transition from the persisted mode set to the
 /// session's desired mode set.
@@ -60,8 +58,8 @@ struct SessionTableLock {
   durable: TableLockMap,
   /// Snapshots pushed by `SAVEPOINT`, oldest first.
   savepoints: Vec<SavepointSnapshot>,
-  /// Ephemeral active-statement locks of the current autocommit statement.
-  active_li: Vec<ActiveTableLock>,
+  /// Acquisition generation of each held mode rank.
+  epoch: TableLockEpochMap,
   /// The owning session is gone; only durable cleanup remains.
   orphan: bool,
 }
@@ -97,34 +95,21 @@ pub(super) fn local_has_mode(engine_key: usize, session: u64, key: TableLockKey,
   })
 }
 
-/// Records one ephemeral active-statement lock of the current statement.
-pub(super) fn local_push_active(engine_key: usize, session: u64, lock: ActiveTableLock) {
-  TABLE_LOCKS.with(|cell| {
-    let mut map = cell.borrow_mut();
-    let state = map.entry((engine_key, session)).or_default();
-    state.active_li.push(lock);
-  });
-}
-
-/// Takes every ephemeral active-statement lock of this session.
-fn local_take_active(engine_key: usize, session: u64) -> Vec<ActiveTableLock> {
-  TABLE_LOCKS.with(|cell| {
-    let mut map = cell.borrow_mut();
-    map
-      .get_mut(&(engine_key, session))
-      .map(|state| mem::take(&mut state.active_li))
-      .unwrap_or_default()
-  })
-}
-
-/// Records one acquired mode rank in the local session and durable-target state.
-pub(super) fn local_add_mode(engine_key: usize, session: u64, key: TableLockKey, mode: u8) {
+/// Records one acquired mode rank and its generation in the local session.
+pub(super) fn local_add_mode(
+  engine_key: usize,
+  session: u64,
+  key: TableLockKey,
+  mode: u8,
+  epoch: u64,
+) {
   let bit = 1_u8 << mode;
   TABLE_LOCKS.with(|cell| {
     let mut map = cell.borrow_mut();
     let state = map.entry((engine_key, session)).or_default();
     *state.held.entry(key).or_insert(0) |= bit;
     *state.durable.entry(key).or_insert(0) |= bit;
+    state.epoch.insert((key, mode), epoch);
   });
 }
 
@@ -137,7 +122,7 @@ fn prune_session(engine_key: usize, session: u64) {
       state.held.is_empty()
         && state.durable.is_empty()
         && state.savepoints.is_empty()
-        && state.active_li.is_empty()
+        && state.epoch.is_empty()
     });
     if empty {
       map.remove(&key);
@@ -222,9 +207,85 @@ fn record_durable_op(engine_key: usize, session: u64, op: TableLockOp) {
         if empty {
           state.durable.remove(&key);
         }
+        state.epoch.remove(&(key, mode));
       }
     }
   });
+}
+
+/// Durable holder-row assertions that let a statement transaction detect a
+/// lost lock before it commits.
+fn local_guard_li(
+  engine_key: usize,
+  session: u64,
+  owner: LeaseOwnerId,
+) -> Vec<(Vec<u8>, Vec<u8>)> {
+  TABLE_LOCKS.with(|cell| {
+    let map = cell.borrow();
+    let Some(state) = map.get(&(engine_key, session)) else {
+      return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (&(org_id, db_id, table_id), &mask) in &state.held {
+      let mut bits = mask;
+      while bits != 0 {
+        let mode = bits.trailing_zeros() as u8;
+        bits &= bits - 1;
+        let Some(&epoch) = state.epoch.get(&((org_id, db_id, table_id), mode)) else {
+          continue;
+        };
+        let key = table_lock_holder_key(
+          org_id, db_id, table_id, owner, session, mode, epoch,
+        );
+        let row = TableLockHolder {
+          owner_id: owner,
+          mode,
+          epoch,
+        };
+        out.push((key, row.encode().to_vec()));
+      }
+    }
+    out
+  })
+}
+
+/// Durable holder rows of one session that a commit must still own.
+fn local_verify_li(
+  engine_key: usize,
+  session: u64,
+  owner: LeaseOwnerId,
+) -> Vec<(TableLockScope, TableLockHolderId, u8, u64)> {
+  TABLE_LOCKS.with(|cell| {
+    let map = cell.borrow();
+    let Some(state) = map.get(&(engine_key, session)) else {
+      return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (&(org_id, db_id, table_id), &mask) in &state.durable {
+      let mut bits = mask;
+      while bits != 0 {
+        let mode = bits.trailing_zeros() as u8;
+        bits &= bits - 1;
+        let Some(&epoch) = state.epoch.get(&((org_id, db_id, table_id), mode)) else {
+          continue;
+        };
+        out.push((
+          TableLockScope {
+            org_id,
+            db_id,
+            table_id,
+          },
+          TableLockHolderId {
+            holder_id: session,
+            owner_id: owner,
+          },
+          mode,
+          epoch,
+        ));
+      }
+    }
+    out
+  })
 }
 
 /// Reconciles one session's durable rows with its desired modes, keeping any
@@ -259,37 +320,29 @@ impl<B: KvClient> EmbedSqlSession<B> {
   pub(in crate::sql) fn release_table_locks(&self) {
     let engine_key = Rc::as_ptr(&self.engine) as usize;
     let session = self.advisory_session();
-    let (has_durable, active_li) = TABLE_LOCKS.with(|cell| {
+    let has_durable = TABLE_LOCKS.with(|cell| {
       let mut map = cell.borrow_mut();
       let Some(state) = map.get_mut(&(engine_key, session)) else {
-        return (false, Vec::new());
+        return false;
       };
       state.held.clear();
       state.savepoints.clear();
-      let active_li = mem::take(&mut state.active_li);
+      state.epoch.clear();
       let has_durable = !state.durable.is_empty();
       state.orphan = has_durable;
-      (has_durable, active_li)
+      has_durable
     });
     if !has_durable {
       prune_session(engine_key, session);
     }
     let wake = Rc::clone(&self.engine.cluster.lock_wake);
     if try_current_driver().is_some() {
-      // A live reactor drains active locks, durable rows and unconfirmed
-      // applications immediately so waiters wake without waiting for the next
-      // statement on this core.
+      // A live reactor drains durable rows and unconfirmed applications
+      // immediately so waiters wake without waiting for the next statement on
+      // this core.
       let catalog = Rc::clone(&self.engine.catalog.kv);
       let owner = self.engine.cluster.advisory.owner_id();
       spawn_local(async move {
-        for lock in active_li {
-          if let Err(err) = catalog
-            .release_table_active_lock(lock.scope, lock.mode, lock.start_ts, TimeoutBudget::empty())
-            .await
-          {
-            log::warn!("table active lock disconnect release failed: {}", err);
-          }
-        }
         if has_durable {
           let (_, err) = reconcile_session(
             catalog.as_ref(),
@@ -427,32 +480,57 @@ impl<B: KvClient> EmbedSqlSession<B> {
     }
   }
 
-  /// Releases the ephemeral active locks of the just-finished autocommit
-  /// statement and wakes any cross-core waiter blocked on them.
-  pub(in crate::sql) async fn release_table_active_locks(&self, budget: TimeoutBudget) {
+  /// Stages one prewrite assertion per held table-lock holder row into the
+  /// statement transaction, so a commit aborts if any row was reclaimed or
+  /// replaced after this transaction started.
+  pub(in crate::sql) async fn guard_statement_table_locks(
+    &mut self,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
     let engine_key = Rc::as_ptr(&self.engine) as usize;
     let session = self.advisory_session();
-    let active_li = local_take_active(engine_key, session);
-    if active_li.is_empty() {
-      prune_session(engine_key, session);
-      return;
+    let owner = self.engine.cluster.advisory.owner_id();
+    let guard_li = local_guard_li(engine_key, session, owner);
+    if guard_li.is_empty() || self.txn.shared.is_some() {
+      return Ok(());
     }
-    for lock in active_li {
-      if let Err(err) = self
+    let txn = self
+      .begin_txn_with(budget, self.default_isolation_level())
+      .await?;
+    self.txn.shared = Some(Rc::new(Mutex::new(txn)));
+    let Some(txn_rc) = self.txn.shared.clone() else {
+      return Err(internal("transaction was not started"));
+    };
+    let mut txn = txn_rc.lock().await;
+    for (key, value) in guard_li {
+      txn
+        .put_with_assertion(&key, &value, Assertion::Exist)
+        .map_err(store_error_diag)?;
+    }
+    Ok(())
+  }
+
+  /// Verifies every durable table-lock holder row before an explicit commit.
+  pub(in crate::sql) async fn verify_table_lock_commit(
+    &self,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
+    let engine_key = Rc::as_ptr(&self.engine) as usize;
+    let session = self.advisory_session();
+    let owner = self.engine.cluster.advisory.owner_id();
+    for (scope, holder, mode, epoch) in local_verify_li(engine_key, session, owner) {
+      let live = self
         .engine
         .catalog
         .kv
-        .release_table_active_lock(lock.scope, lock.mode, lock.start_ts, budget)
+        .verify_table_lock_grant(scope, holder, mode, epoch, budget)
         .await
-      {
-        log::warn!(
-          "table active lock release failed: {}",
-          store_diag(err).message
-        );
+        .map_err(store_diag)?;
+      if !live {
+        return Err(pg_error("40001", "table lock lost before commit"));
       }
     }
-    self.engine.cluster.lock_wake.signal();
-    prune_session(engine_key, session);
+    Ok(())
   }
 
   /// Records the current table-lock set at a savepoint.
@@ -509,6 +587,12 @@ impl<B: KvClient> EmbedSqlSession<B> {
       let mut map = cell.borrow_mut();
       if let Some(state) = map.get_mut(&(engine_key, session)) {
         state.held = snapshot;
+        state.epoch.retain(|(key, mode), _| {
+          state
+            .held
+            .get(key)
+            .is_some_and(|mask| mask & (1_u8 << mode) != 0)
+        });
         state.savepoints.truncate(pos + 1);
       }
     });

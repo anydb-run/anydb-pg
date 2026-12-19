@@ -571,8 +571,8 @@ fn gin_write_joins_the_base_table_commit() -> TestResult {
         let prewrite_after = engine.kv_backend().cluster().prewrite_call_cnt();
         assert_eq!(
           prewrite_after - prewrite_before,
-          1,
-          "a base row and its posting lists share one data prewrite batch and the weak table lock writes no durable row"
+          3,
+          "one durable table-lock acquire, one shared data prewrite batch for the base row and posting lists, and one lock release"
         );
         Ok::<(), Box<dyn error::Error>>(())
       }))?;

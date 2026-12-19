@@ -475,7 +475,7 @@ fn duplicate_insert_in_one_transaction_reports_unique_violation() -> TestResult 
 }
 
 #[test]
-fn point_select_and_update_avoid_durable_table_lock_io() -> TestResult {
+fn point_select_and_update_use_durable_table_lock_protocol() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let instance = support::new_instance(AnyDbConfig::default()).await?;
@@ -501,8 +501,10 @@ fn point_select_and_update_avoid_durable_table_lock_io() -> TestResult {
         .await,
     )?;
     assert_eq!(cell(&selected, 0, 0), "alpha");
-    assert_eq!(cluster.prewrite_call_cnt() - prewrite_before, 0);
-    assert_eq!(cluster.scan_call_cnt() - scan_before, 0);
+    // An autocommit point read now acquires and releases one durable holder
+    // row through the table-lock protocol.
+    assert_eq!(cluster.prewrite_call_cnt() - prewrite_before, 2);
+    assert_eq!(cluster.scan_call_cnt() - scan_before, 3);
 
     let prewrite_before = cluster.prewrite_call_cnt();
     let scan_before = cluster.scan_call_cnt();
@@ -512,8 +514,9 @@ fn point_select_and_update_avoid_durable_table_lock_io() -> TestResult {
         .await,
     )?;
     assert_eq!(updated.tag, "UPDATE 1");
-    assert_eq!(cluster.prewrite_call_cnt() - prewrite_before, 1);
-    assert_eq!(cluster.scan_call_cnt() - scan_before, 0);
+    // Durable lock acquire, the single data prewrite, and durable lock release.
+    assert_eq!(cluster.prewrite_call_cnt() - prewrite_before, 3);
+    assert_eq!(cluster.scan_call_cnt() - scan_before, 3);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -553,9 +556,8 @@ fn point_update_autocommit_commits_with_one_pc() -> TestResult {
         .await,
     )?;
     assert_eq!(updated.tag, "UPDATE 1");
-    // The weak autocommit fast path adds no durable lock prewrite: the
-    // statement keeps one shared active lock and one guard-summary point read,
-    // so only the single data prewrite remains.
+    // The durable table lock acquires and releases one holder row around the
+    // single one-phase data commit.
     assert_eq!(
       instance
         .engine()
@@ -563,7 +565,7 @@ fn point_update_autocommit_commits_with_one_pc() -> TestResult {
         .expect("mock engine")
         .prewrite_call_cnt()
         - prewrite_before,
-      1
+      3
     );
     assert_eq!(
       instance
@@ -788,14 +790,19 @@ fn point_update_retries_a_prewrite_conflict_pessimistically() -> TestResult {
         .await,
     )?;
     assert_eq!(updated.tag, "UPDATE 1");
-    // The injected optimistic data conflict and the pessimistic retry are the
-    // only prewrites; the weak table lock is an ephemeral shared lock.
+    // Durable lock acquire brackets the optimistic data conflict and the
+    // pessimistic retry, then durable lock release follows the commit.
     assert_eq!(
       client.take_phase_li(),
-      vec![PrewritePhase::Data, PrewritePhase::Data]
+      vec![
+        PrewritePhase::TableLock,
+        PrewritePhase::Data,
+        PrewritePhase::Data,
+        PrewritePhase::TableLock,
+      ]
     );
-    // One shared table-active lock plus one pessimistic row lock for the retry.
-    assert_eq!(cluster.lock_call_cnt() - lock_call_before, 2);
+    // One pessimistic row lock for the retry; the table lock is durable.
+    assert_eq!(cluster.lock_call_cnt() - lock_call_before, 1);
 
     let row = sql(
       session
@@ -888,19 +895,21 @@ async fn run_data_prewrite_retry(
       .await,
   )?;
   assert_eq!(updated.tag, "UPDATE 1");
-  // One failed optimistic data prewrite and three pessimistic data prewrites;
-  // the weak table lock adds no prewrite.
+  // Durable table-lock acquire and release bracket one failed optimistic data
+  // prewrite and three pessimistic data prewrites.
   assert_eq!(
     client.take_phase_li(),
     vec![
+      PrewritePhase::TableLock,
       PrewritePhase::Data,
       PrewritePhase::Data,
       PrewritePhase::Data,
       PrewritePhase::Data,
+      PrewritePhase::TableLock,
     ]
   );
-  // One shared table-active lock plus three pessimistic row locks.
-  assert_eq!(cluster.lock_call_cnt() - lock_call_before, 4);
+  // Three pessimistic row locks; the table lock is durable.
+  assert_eq!(cluster.lock_call_cnt() - lock_call_before, 3);
   assert_eq!(cluster.lock_cnt(), 0);
   Ok(())
 }

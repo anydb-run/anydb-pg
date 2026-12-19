@@ -1,6 +1,7 @@
 //! Applying committed HNSW mutations to the graphs.
 
-use std::{rc::Rc, time::Instant};
+use core::cmp::Ordering;
+use std::{collections::BTreeMap, rc::Rc, time::Instant};
 
 use anydb_base::UserId;
 use anydb_index::{Error as HnswError, KvHnswIndex, NodeWrite};
@@ -180,18 +181,88 @@ fn index_registered<B: KvClient>(engine: &EngineCtx<B>, key: HnswKey) -> bool {
 /// Group order decides nothing: two groups drive disjoint index prefixes, so
 /// only the order inside a group (a tombstone and its replacement of the same
 /// index) must survive.
+///
+/// The index-to-group lookup is an ordered position map instead of a per-item
+/// scan: `P` staged mutations over `G` indexes cost `O(P log G)` key
+/// comparisons, where one key is a fixed 16-byte `(table, index)` pair, rather
+/// than the `O(P * G)` group search.
 fn group_pending_li(pending_li: Vec<HnswPending>) -> Vec<HnswGroup> {
   let mut group_li: Vec<HnswGroup> = Vec::new();
+  let mut pos_of: BTreeMap<HnswKey, usize> = BTreeMap::new();
   for pending in pending_li {
-    match group_li.iter_mut().find(|group| group.key == pending.key) {
-      Some(group) => group.pending_li.push(pending),
-      None => group_li.push(HnswGroup {
-        key: pending.key,
-        pending_li: vec![pending],
-      }),
+    match pos_of.get(&pending.key) {
+      Some(&pos) => group_li[pos].pending_li.push(pending),
+      None => {
+        pos_of.insert(pending.key, group_li.len());
+        group_li.push(HnswGroup {
+          key: pending.key,
+          pending_li: vec![pending],
+        });
+      }
     }
   }
   group_li
+}
+
+/// Borrowed handle key ordered by the complete handle value.
+///
+/// A lookup costs one full handle comparison per tree level: `O(1)` for an
+/// integer handle and `O(H)` for a common handle whose payload is `H` bytes,
+/// including the shared prefix. Keeping a reference avoids copying handle
+/// bytes into the map.
+#[derive(Clone, Copy)]
+struct HandleKey<'a>(&'a Handle);
+
+impl PartialEq for HandleKey<'_> {
+  fn eq(&self, other: &Self) -> bool {
+    self.0 == other.0
+  }
+}
+
+impl Eq for HandleKey<'_> {}
+
+impl PartialOrd for HandleKey<'_> {
+  fn partial_cmp(&self, other: &Self) -> Option<Ordering> {
+    Some(self.cmp(other))
+  }
+}
+
+impl Ord for HandleKey<'_> {
+  fn cmp(&self, other: &Self) -> Ordering {
+    #[cfg(test)]
+    test_cmp::note_handle_cmp();
+    match (self.0, other.0) {
+      (Handle::Int(a), Handle::Int(b)) => a.cmp(b),
+      (Handle::Common(a), Handle::Common(b)) => a.cmp(b),
+      (Handle::Int(_), Handle::Common(_)) => Ordering::Less,
+      (Handle::Common(_), Handle::Int(_)) => Ordering::Greater,
+    }
+  }
+}
+
+/// Keeps the first position of each complete handle with its last action.
+///
+/// The previous algorithm scanned the growing result vector for every staged
+/// mutation: `M` mutations of one group with `D` distinct handles performed
+/// `M(M - 1) / 2` full handle comparisons when all handles were distinct.
+/// This ordered position map performs `O(M log D)` comparisons, each costing
+/// up to `H` handle bytes for common handles and `O(1)` for integer handles,
+/// so the time bound is `O(M log D * H)` and the space bound is `O(M + D)`
+/// without copying handle payloads.
+fn dedup_pending_li(pending_li: &[HnswPending]) -> Vec<&HnswPending> {
+  let mut final_li: Vec<&HnswPending> = Vec::with_capacity(pending_li.len());
+  let mut pos_of: BTreeMap<HandleKey<'_>, usize> = BTreeMap::new();
+  for pending in pending_li {
+    let key = HandleKey(&pending.handle);
+    match pos_of.get(&key) {
+      Some(&pos) => final_li[pos] = pending,
+      None => {
+        pos_of.insert(key, final_li.len());
+        final_li.push(pending);
+      }
+    }
+  }
+  final_li
 }
 
 /// Applies every staged mutation of one group and merges the touched nodes.
@@ -206,16 +277,7 @@ async fn apply_hnsw_group<B: KvClient>(
   group: &HnswGroup,
   budget: TimeoutBudget,
 ) -> Result<(), HnswError> {
-  let mut final_li: Vec<&HnswPending> = Vec::with_capacity(group.pending_li.len());
-  for pending in &group.pending_li {
-    match final_li
-      .iter_mut()
-      .find(|item| item.handle == pending.handle)
-    {
-      Some(slot) => *slot = pending,
-      None => final_li.push(pending),
-    }
-  }
+  let final_li = dedup_pending_li(&group.pending_li);
   let mut put_li: Vec<(&Handle, &[f32])> = Vec::new();
   for pending in final_li {
     match &pending.action {
@@ -317,5 +379,139 @@ impl HnswBuffer {
     };
     pending.borrow_mut().clear();
     result
+  }
+}
+
+/// Test-only handle comparison counter shared by the `apply` unit tests.
+#[cfg(test)]
+mod test_cmp {
+  use core::cell::Cell;
+
+  std::thread_local! {
+    static HANDLE_CMP_CNT: Cell<usize> = const { Cell::new(0) };
+  }
+
+  pub(super) fn note_handle_cmp() {
+    HANDLE_CMP_CNT.with(|cnt| cnt.set(cnt.get().saturating_add(1)));
+  }
+
+  pub(super) fn reset() {
+    HANDLE_CMP_CNT.with(|cnt| cnt.set(0));
+  }
+
+  pub(super) fn count() -> usize {
+    HANDLE_CMP_CNT.with(Cell::get)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  fn pending(handle: Handle, action: HnswAction) -> HnswPending {
+    HnswPending {
+      key: (1, 2),
+      handle,
+      action,
+      owner: None,
+      seq: 0,
+    }
+  }
+
+  fn put(pending: &HnswPending) -> Option<&[f32]> {
+    match &pending.action {
+      HnswAction::Put(vector) => Some(vector.as_slice()),
+      HnswAction::Tombstone => None,
+    }
+  }
+
+  #[test]
+  fn dedup_keeps_first_position_and_last_action() {
+    let op_li = vec![
+      pending(Handle::Int(7), HnswAction::Put(vec![1.0])),
+      pending(
+        Handle::Common(b"long-shared-prefix-a".to_vec()),
+        HnswAction::Put(vec![2.0]),
+      ),
+      pending(Handle::Int(1), HnswAction::Tombstone),
+      pending(Handle::Int(7), HnswAction::Tombstone),
+      pending(
+        Handle::Common(b"long-shared-prefix-b".to_vec()),
+        HnswAction::Tombstone,
+      ),
+      pending(Handle::Int(1), HnswAction::Put(vec![3.0])),
+      pending(
+        Handle::Common(b"long-shared-prefix-a".to_vec()),
+        HnswAction::Put(vec![4.0]),
+      ),
+    ];
+    let final_li = dedup_pending_li(&op_li);
+    assert_eq!(final_li.len(), 4, "distinct handles keep one entry each");
+    assert_eq!(final_li[0].handle, Handle::Int(7));
+    assert_eq!(put(final_li[0]), None, "the later tombstone wins");
+    assert_eq!(
+      final_li[1].handle,
+      Handle::Common(b"long-shared-prefix-a".to_vec())
+    );
+    assert_eq!(
+      put(final_li[1]),
+      Some([4.0_f32].as_slice()),
+      "the last put of the common handle wins"
+    );
+    assert_eq!(final_li[2].handle, Handle::Int(1));
+    assert_eq!(
+      put(final_li[2]),
+      Some([3.0_f32].as_slice()),
+      "a reinserted handle keeps its last put"
+    );
+    assert_eq!(
+      final_li[3].handle,
+      Handle::Common(b"long-shared-prefix-b".to_vec())
+    );
+    assert_eq!(put(final_li[3]), None);
+  }
+
+  #[test]
+  fn dedup_comparisons_stay_subquadratic_for_distinct_handles() {
+    let n = 64_usize;
+    let op_li: Vec<HnswPending> = (0..n as i64)
+      .map(|id| pending(Handle::Int(id), HnswAction::Put(vec![id as f32])))
+      .collect();
+    let old_formula = n * (n - 1) / 2;
+    test_cmp::reset();
+    let final_li = dedup_pending_li(&op_li);
+    let cmp = test_cmp::count();
+    assert_eq!(final_li.len(), n, "every distinct handle owns one entry");
+    assert_eq!(old_formula, 2016);
+    assert!(
+      cmp < old_formula,
+      "ordered lookup used {cmp} comparisons, expected below the old {old_formula}"
+    );
+    assert!(
+      cmp <= n * 24,
+      "ordered lookup must stay near O(N log N): {cmp} comparisons for {n} handles"
+    );
+  }
+
+  #[test]
+  fn dedup_compares_full_common_handle_payload() {
+    let prefix = vec![b'p'; 512];
+    let mut op_li = Vec::new();
+    for suffix in [b'1', b'2', b'1'] {
+      let mut raw = prefix.clone();
+      raw.push(suffix);
+      op_li.push(pending(
+        Handle::Common(raw),
+        HnswAction::Put(vec![f32::from(suffix)]),
+      ));
+    }
+    let final_li = dedup_pending_li(&op_li);
+    assert_eq!(
+      final_li.len(),
+      2,
+      "handles sharing a long prefix stay distinct and equal prefixes merge"
+    );
+    assert_eq!(put(final_li[0]), Some([b'1' as f32].as_slice()));
+    assert_eq!(put(final_li[1]), Some([b'2' as f32].as_slice()));
   }
 }

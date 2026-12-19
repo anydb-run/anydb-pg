@@ -17,9 +17,7 @@ use ihash::HashMap;
 use super::{
   super::{prelude::*, *},
   collect::statement_lock_reqs,
-  state::{
-    ActiveTableLock, TableLockKey, local_add_mode, local_has_mode, local_push_active, mode_rank,
-  },
+  state::{TableLockKey, local_add_mode, local_has_mode, mode_rank},
 };
 use crate::{
   engine::{
@@ -158,14 +156,14 @@ async fn acquire_lock<B: KvClient>(
     if let Some(kind) = budget.expired_kind(Instant::now()) {
       return Err(lock_timeout_diag(kind, rel_name));
     }
-    let epoch = wake.epoch();
-    let outcome = match engine
+    let lock_epoch = wake.epoch();
+    let (outcome, epoch) = match engine
       .catalog
       .kv
-      .acquire_table_lock(scope, holder, mode, budget)
+      .acquire_table_lock_grant(scope, holder, mode, budget)
       .await
     {
-      Ok(outcome) => outcome,
+      Ok(grant) => grant,
       Err(err) if err.is_retryable() && attempt < 16 => {
         attempt = attempt.saturating_add(1);
         hio::maybe_yield().await;
@@ -175,103 +173,14 @@ async fn acquire_lock<B: KvClient>(
     };
     match outcome {
       TableLockAcquire::Acquired => {
-        local_add_mode(engine_key, session, key, mode);
+        local_add_mode(engine_key, session, key, mode, epoch);
         return Ok(());
       }
       TableLockAcquire::Conflict => {
         if nowait {
           return Err(lock_not_available(rel_name));
         }
-        wait_for_wake(&wake, epoch, budget, cancel, rel_name).await?;
-      }
-    }
-  }
-}
-
-/// Highest mode rank that uses the weak autocommit fast path.
-const TABLE_LOCK_WEAK_MAX: u8 = 2;
-
-/// Parameters of one weak autocommit table lock acquisition.
-struct WeakLockReq<'a> {
-  /// Engine address used to isolate per-core local bookkeeping.
-  engine_key: usize,
-  /// Relation scope of the target.
-  scope: TableLockScope,
-  /// Session identifier owning the ephemeral lock.
-  session: u64,
-  /// Requested lock mode rank.
-  mode: u8,
-  /// Relation name for diagnostics.
-  rel_name: &'a str,
-}
-
-/// Acquires one weak autocommit table lock without a durable holder row.
-///
-/// The ephemeral shared active lock makes this statement visible to cross-core
-/// `LOCK TABLE` acquisitions whose mode conflicts, while the conflict check
-/// reads the durable guard summary with one point lookup.
-async fn acquire_weak_lock<B: KvClient>(
-  engine: &EngineCtx<B>,
-  req: WeakLockReq<'_>,
-  budget: TimeoutBudget,
-  cancel: Option<&AbortToken>,
-) -> PgResult<()> {
-  let WeakLockReq {
-    engine_key,
-    scope,
-    session,
-    mode,
-    rel_name,
-  } = req;
-  let rank = mode;
-  let owner = engine.cluster.advisory.owner_id();
-  let wake = Rc::clone(&engine.cluster.lock_wake);
-  let start_ts = engine
-    .catalog
-    .kv
-    .acquire_table_active_lock(scope, rank, budget)
-    .await
-    .map_err(store_diag)?;
-  local_push_active(
-    engine_key,
-    session,
-    ActiveTableLock {
-      scope,
-      mode: rank,
-      start_ts,
-    },
-  );
-  let holder = TableLockHolderId {
-    holder_id: session,
-    owner_id: owner,
-  };
-  let mut attempt = 0_u32;
-  loop {
-    if cancel.is_some_and(AbortToken::is_aborted) {
-      return Err(lock_cancel_diag());
-    }
-    if let Some(kind) = budget.expired_kind(Instant::now()) {
-      return Err(lock_timeout_diag(kind, rel_name));
-    }
-    let epoch = wake.epoch();
-    let outcome = match engine
-      .catalog
-      .kv
-      .check_table_lock_conflict(scope, holder, rank, budget)
-      .await
-    {
-      Ok(outcome) => outcome,
-      Err(err) if err.is_retryable() && attempt < 16 => {
-        attempt = attempt.saturating_add(1);
-        hio::maybe_yield().await;
-        continue;
-      }
-      Err(err) => return Err(store_diag(err)),
-    };
-    match outcome {
-      TableLockAcquire::Acquired => return Ok(()),
-      TableLockAcquire::Conflict => {
-        wait_for_wake(&wake, epoch, budget, cancel, rel_name).await?;
+        wait_for_wake(&wake, lock_epoch, budget, cancel, rel_name).await?;
       }
     }
   }
@@ -424,32 +333,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let cancel = self.cancel_token();
     let lock_ms = self.effective_timeout().lock_ms;
     let budget = arm_lock_budget(budget, lock_ms);
-    let autocommit = self.txn.state == TransactionStatus::Idle;
     for ((org_id, db_id, table_id), name, mut mode_mask) in req_li {
       let key = (org_id, db_id, table_id);
       while mode_mask != 0 {
         let rank = mode_mask.trailing_zeros() as u8;
         mode_mask &= mode_mask - 1;
-        if autocommit && rank <= TABLE_LOCK_WEAK_MAX {
-          acquire_weak_lock(
-            self.engine.as_ref(),
-            WeakLockReq {
-              engine_key,
-              scope: TableLockScope {
-                org_id,
-                db_id,
-                table_id,
-              },
-              session,
-              mode: rank,
-              rel_name: &name,
-            },
-            budget,
-            cancel.as_ref(),
-          )
-          .await?;
-          continue;
-        }
         if local_has_mode(engine_key, session, key, rank) {
           continue;
         }
