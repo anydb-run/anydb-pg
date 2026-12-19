@@ -203,8 +203,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
     let saved = self.push_row_savepoint(runner).await?;
     let outcome: ReplResult<()> = async {
       let (meta, store) = self.target_table(relation)?;
-      let mut val_li = self.map_full_values(relation, row, &meta)?;
-      let mut new_img = image_of_pairs(&meta, &val_li);
       let partitioned = self
         .tier2
         .is_partitioned(self.org_id, self.db_id, meta.table_id);
@@ -230,6 +228,8 @@ impl<B: KvClient> EmbedInboundSink<B> {
         return Ok(());
       };
       let old_pairs = remap_row_if_needed(&locked.meta, &meta, &locked.pairs);
+      let mut val_li = self.map_update_values(relation, row, &meta, &old_pairs)?;
+      let mut new_img = image_of_pairs(&meta, &val_li);
       let old_img = image_of_pairs(&meta, &old_pairs);
       let changed_li = changed_col_li(&meta, Some(&old_img), &new_img);
       if let Some(runner) = runner.as_mut() {

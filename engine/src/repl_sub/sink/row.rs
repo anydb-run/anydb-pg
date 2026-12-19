@@ -1,5 +1,7 @@
 //! Inbound row handle resolution, column mapping and trigger images.
 
+use crate::sql::dml_host::col_value;
+
 use super::*;
 
 type MappedRow = (Handle, Vec<(ColId, OwnedDatum)>);
@@ -315,6 +317,53 @@ impl<B: KvClient> EmbedInboundSink<B> {
           coerce_for_column(col_meta, raw_default)
             .map_err(|diag| ReplError::Hook(diag.message.to_string()))?
         }
+      };
+      val_li.push((col_meta.col_id, datum));
+    }
+    Ok(val_li)
+  }
+
+  /// Resolves an inbound UPDATE tuple over the locked target row.
+  ///
+  /// Only columns the publisher sent overwrite the stored row; target-only
+  /// columns keep their locked values instead of falling back to catalog
+  /// defaults. A sent column holding SQL `NULL` overwrites with `NULL`, while
+  /// a column absent from the tuple keeps the stored value. Unchanged TOAST
+  /// columns are already resolved by the subscriber before reaching the sink,
+  /// so they arrive as stored payloads and overwrite with the same value.
+  pub(super) fn map_update_values(
+    &self,
+    relation: &InboundRelation,
+    row: &InboundRow,
+    meta: &TableMeta,
+    old_li: &[(ColId, OwnedDatum)],
+  ) -> ReplResult<Vec<(ColId, OwnedDatum)>> {
+    let decoded_li = decode_inbound_row(relation, row, &self.oid_map)?;
+    let mut val_li = Vec::with_capacity(meta.column_li.len());
+    for col_meta in &meta.column_li {
+      if col_meta.dropped {
+        continue;
+      }
+      let matched = relation
+        .col_li
+        .iter()
+        .enumerate()
+        .find(|(_, c)| c.name == col_meta.name.as_str())
+        .or_else(|| {
+          relation
+            .col_li
+            .iter()
+            .enumerate()
+            .find(|(_, c)| c.name.eq_ignore_ascii_case(col_meta.name.as_str()))
+        });
+      let datum = match matched.map(|(idx, _)| (idx, row.value_li.get(idx))) {
+        Some((idx, Some(Some(_)))) => {
+          let raw_datum = decoded_li.get(idx).cloned().unwrap_or(OwnedDatum::Null);
+          coerce_for_column(col_meta, raw_datum)
+            .map_err(|diag| ReplError::Hook(diag.message.to_string()))?
+        }
+        Some((_, Some(None))) => OwnedDatum::Null,
+        Some((_, None)) | None => col_value(old_li, col_meta.col_id),
       };
       val_li.push((col_meta.col_id, datum));
     }
