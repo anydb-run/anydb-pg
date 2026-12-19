@@ -225,12 +225,12 @@ impl KvClient for ProbeKv {
     self.inner.window(store_id)
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region).await
+  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+    self.inner.warm_prefix(start, end, max_region, budget).await
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region).await
+  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+    self.inner.warm_suffix(lower, upper, max_region, budget).await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {

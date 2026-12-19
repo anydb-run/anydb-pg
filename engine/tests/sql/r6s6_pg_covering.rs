@@ -280,12 +280,12 @@ impl KvClient for RecordingClient {
     self.inner.region_cnt(key_li)
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region).await
+  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+    self.inner.warm_prefix(start, end, max_region, budget).await
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region).await
+  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+    self.inner.warm_suffix(lower, upper, max_region, budget).await
   }
 
   async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
