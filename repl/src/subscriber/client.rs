@@ -1,6 +1,6 @@
 //! Live publisher connection and initial synchronization.
 
-use core::str::FromStr;
+use core::str::{FromStr, from_utf8};
 
 use anydb_engine_spi::{ReplSourceSpi, ReplicaTag};
 use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, DynamicOidMap, PgLsn, PgOutputVersion, ReplMsg};
@@ -47,6 +47,67 @@ pub struct SlotCreated {
   pub slot_name: String,
   /// Consistent point.
   pub consistent_point: u64,
+}
+
+/// Row filter aggregated across every publication that includes one table.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PublishedRowFilter {
+  /// At least one publication has no row filter, so every row is copied.
+  Unrestricted,
+  /// Every publication restricts rows; a row must satisfy at least one expression.
+  Restricted(Vec<String>),
+}
+
+impl PublishedRowFilter {
+  /// Merges another publication's filter for the same source table.
+  fn merge(&mut self, other: Self) {
+    match (&mut *self, other) {
+      (Self::Unrestricted, _) | (_, Self::Unrestricted) => {
+        *self = Self::Unrestricted;
+      }
+      (Self::Restricted(expr_li), Self::Restricted(other_li)) => {
+        for expr in other_li {
+          if !expr_li.contains(&expr) {
+            expr_li.push(expr);
+          }
+        }
+      }
+    }
+  }
+
+  /// Builds the `WHERE` predicate for a filtered source query.
+  fn predicate(&self) -> Option<String> {
+    match self {
+      Self::Unrestricted => None,
+      Self::Restricted(expr_li) if expr_li.is_empty() => {
+        // A restricted table never falls back to a whole-table copy.
+        Some(String::from("false"))
+      }
+      Self::Restricted(expr_li) => {
+        let mut out = String::new();
+        for (idx, expr) in expr_li.iter().enumerate() {
+          if idx > 0 {
+            out.push_str(" OR ");
+          }
+          out.push('(');
+          out.push_str(expr);
+          out.push(')');
+        }
+        Some(out)
+      }
+    }
+  }
+}
+
+/// One published table and its effective row filter.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PublishedTable {
+  /// Schema name.
+  pub schema: String,
+  /// Table name.
+  pub table: String,
+  /// Effective row filter across the subscribed publications.
+  pub row_filter: PublishedRowFilter,
 }
 
 /// Live subscriber connection.
@@ -299,8 +360,12 @@ impl PgReplSubscriber {
     Ok(learned)
   }
 
-  /// Discovers `(schemaname, tablename)` pairs published by `self.cfg.publication_li`.
-  pub async fn discover_publication_table_li(&mut self) -> Result<Vec<(String, String)>> {
+  /// Discovers published tables and all of their publication row filters.
+  ///
+  /// Every row must carry the `rowfilter` field: SQL `NULL` proves the table
+  /// is published unrestricted by that publication, while a missing field is
+  /// rejected instead of falling back to a whole-table copy.
+  pub async fn discover_publication_table_li(&mut self) -> Result<Vec<PublishedTable>> {
     if self.cfg.publication_li.is_empty() {
       return Ok(Vec::new());
     }
@@ -311,27 +376,61 @@ impl PgReplSubscriber {
       .map(|name| format!("'{}'", name.replace('\'', "''")))
       .collect();
     let sql = format!(
-      "SELECT DISTINCT schemaname, tablename \
+      "SELECT DISTINCT schemaname, tablename, rowfilter \
        FROM pg_catalog.pg_publication_tables \
        WHERE pubname IN ({}) \
-       ORDER BY schemaname, tablename",
+       ORDER BY schemaname, tablename, rowfilter",
       quoted_li.join(", ")
     );
     let row_li = self.query(&sql).await?;
-    let mut out = Vec::with_capacity(row_li.len());
+    let mut out: Vec<PublishedTable> = Vec::with_capacity(row_li.len());
     for row in row_li {
       let schema = text(row.first().and_then(Option::as_deref), "schemaname")?;
       let table = text(row.get(1).and_then(Option::as_deref), "tablename")?;
-      out.push((schema, table));
+      let Some(filter_field) = row.get(2) else {
+        return Err(Error::Protocol(format!(
+          "publication metadata for {schema}.{table} is missing rowfilter"
+        )));
+      };
+      let filter = match filter_field {
+        None => PublishedRowFilter::Unrestricted,
+        Some(raw) => {
+          let expr = from_utf8(raw)
+            .map_err(|_| Error::Protocol("rowfilter is not UTF-8".into()))?
+            .trim();
+          if expr.is_empty() {
+            return Err(Error::Protocol(format!(
+              "publication metadata for {schema}.{table} has an empty rowfilter"
+            )));
+          }
+          PublishedRowFilter::Restricted(vec![expr.to_owned()])
+        }
+      };
+      if let Some(last) = out.last_mut()
+        && last.schema == schema
+        && last.table == table
+      {
+        last.row_filter.merge(filter);
+      } else {
+        out.push(PublishedTable {
+          schema,
+          table,
+          row_filter: filter,
+        });
+      }
     }
     Ok(out)
   }
 
   /// Performs initial snapshot `COPY` synchronization of one remote table into `sink`.
+  ///
+  /// The publication row filter is always explicit; an unrestricted table is
+  /// the only case that copies the relation without a `WHERE` clause.
   pub async fn copy_initial_table<S: InboundSink>(
     &mut self,
     schema: &str,
     table: &str,
+    row_filter: &PublishedRowFilter,
     sink: &mut S,
   ) -> Result<u64> {
     let schema_lit = schema.replace('\'', "''");
@@ -397,13 +496,19 @@ impl PgReplSubscriber {
     } else {
       ""
     };
-    let copy_sql = format!(
-      "COPY {}.{} ({}) TO STDOUT{}",
-      quote_ident(schema),
-      quote_ident(table),
-      col_name_li.join(", "),
-      fmt_opt,
-    );
+    let projection = col_name_li.join(", ");
+    let copy_sql = match row_filter.predicate() {
+      Some(where_sql) => format!(
+        "COPY (SELECT {projection} FROM {}.{} WHERE {where_sql}) TO STDOUT{fmt_opt}",
+        quote_ident(schema),
+        quote_ident(table),
+      ),
+      None => format!(
+        "COPY {}.{} ({projection}) TO STDOUT{fmt_opt}",
+        quote_ident(schema),
+        quote_ident(table),
+      ),
+    };
     sink.set_session_replication_role(true).await?;
     let mut batch = CopyBatch::begin(sink).await?;
     let mut body = copy_sql.into_bytes();

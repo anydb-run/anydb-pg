@@ -176,24 +176,6 @@ async fn run_subscription_loop<B: KvClient>(
     }
     sink.set_oid_map(sub.oid_map().clone());
 
-    let discovered_table_li = if copy_pending {
-      match sub.discover_publication_table_li().await {
-        Ok(table_li) => Some(table_li),
-        Err(err) => {
-          warn!(
-            "subscription `{}` publication discovery failed: {err}",
-            entry.name
-          );
-          if wait_or_abort(&abort, retry_backoff.next_delay()).await {
-            break;
-          }
-          continue;
-        }
-      }
-    } else {
-      None
-    };
-
     let mut in_snapshot_txn = false;
     if create_slot_pending {
       if recreate_slot {
@@ -255,8 +237,8 @@ async fn run_subscription_loop<B: KvClient>(
       }
     }
 
-    if copy_pending && let Some(table_li) = discovered_table_li {
-      match run_initial_copy(&mut sub, &mut sink, in_snapshot_txn, table_li).await {
+    if copy_pending {
+      match run_initial_copy(&mut sub, &mut sink, in_snapshot_txn).await {
         Ok(()) => {
           in_snapshot_txn = false;
           sink.set_oid_map(sub.oid_map().clone());
@@ -344,12 +326,21 @@ async fn run_initial_copy<B: KvClient>(
   sub: &mut PgReplSubscriber,
   sink: &mut EmbedInboundSink<B>,
   snapshot_txn: bool,
-  table_li: Vec<(String, String)>,
 ) -> ReplResult<()> {
-  let target_li: Vec<(String, String)> = table_li
+  let table_li = match sub.discover_publication_table_li().await {
+    Ok(table_li) => table_li,
+    Err(err) => {
+      if snapshot_txn {
+        let _ = sub.abort_snapshot_txn().await;
+      }
+      return Err(err);
+    }
+  };
+  let target_li: Vec<_> = table_li
     .into_iter()
-    .filter(|(schema, table)| {
-      sink.has_local_table(table) && !sink.is_table_copy_ready(schema, table)
+    .filter(|published| {
+      sink.has_local_table(&published.table)
+        && !sink.is_table_copy_ready(&published.schema, &published.table)
     })
     .collect();
   if target_li.is_empty() {
@@ -359,15 +350,26 @@ async fn run_initial_copy<B: KvClient>(
     return Ok(());
   }
 
-  for (schema, table) in &target_li {
-    sink.begin_table_copy(schema, table);
-    if let Err(err) = sub.copy_initial_table(schema, table, sink).await {
+  for published in &target_li {
+    sink.begin_table_copy(&published.schema, &published.table);
+    if let Err(err) = sub
+      .copy_initial_table(
+        &published.schema,
+        &published.table,
+        &published.row_filter,
+        sink,
+      )
+      .await
+    {
       if snapshot_txn {
         let _ = sub.abort_snapshot_txn().await;
       }
       return Err(err);
     }
-    if let Err(err) = sink.finish_table_copy(schema, table).await {
+    if let Err(err) = sink
+      .finish_table_copy(&published.schema, &published.table)
+      .await
+    {
       if snapshot_txn {
         let _ = sub.abort_snapshot_txn().await;
       }

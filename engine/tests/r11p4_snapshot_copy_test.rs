@@ -244,7 +244,7 @@ fn build_reply(state: &mut ServerState, conn: &mut ConnState, query: &str) -> io
   }
   if trimmed.starts_with("SELECT DISTINCT schemaname, tablename") {
     return Ok(Reply::frames(vec![
-      (b'D', data_row(&[Some(b"public"), Some(b"r11p4_t")])),
+      (b'D', data_row(&[Some(b"public"), Some(b"r11p4_t"), None])),
       (b'Z', b"I".to_vec()),
     ]));
   }

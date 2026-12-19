@@ -62,7 +62,10 @@ pub use source::{
 };
 pub use subscriber::{
   cfg::{SslMode, SubscriberCfg},
-  client::{PgReplSubscriber, SlotCreated, SystemIdentity, standby_status},
+  client::{
+    PgReplSubscriber, PublishedRowFilter, PublishedTable, SlotCreated, SystemIdentity,
+    standby_status,
+  },
   decode::{
     InboundColumn, InboundRelation, InboundRow, InboundSink, InboundValue, decode_inbound_row,
     parse_text_copy_line,

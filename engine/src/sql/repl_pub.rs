@@ -131,23 +131,40 @@ pub(crate) fn try_exec_repl_pub_query<B: KvClient>(
     });
   }
 
-  // 4b. `PgReplSubscriber::discover_publication_tables`: `(schemaname, tablename)`.
+  // 4b. `PgReplSubscriber::discover_publication_tables`:
+  // `(schemaname, tablename[, rowfilter])`.
   if lower.contains("pg_catalog.pg_publication_tables")
     && lower.contains("schemaname")
     && lower.contains("tablename")
   {
+    let want_rowfilter = lower.contains("rowfilter");
     let req_li = extract_in_literal_li(&flat);
     let mut table_li = pub_included_table_li(engine, auth, &req_li);
     table_li.sort();
     let row_li: Vec<_> = table_li
       .into_iter()
-      .map(|(schema, table_name)| vec![Some(schema.into_bytes()), Some(table_name.into_bytes())])
+      .map(|(schema, table_name)| {
+        let mut row = vec![Some(schema.into_bytes()), Some(table_name.into_bytes())];
+        if want_rowfilter {
+          // Local publications do not store row filters yet; `NULL` is the
+          // proven unrestricted value of `pg_publication_tables.rowfilter`.
+          row.push(None);
+        }
+        row
+      })
       .collect();
     let tag = format!("SELECT {}", row_li.len());
+    let mut col_name_li = vec![String::from("schemaname"), String::from("tablename")];
+    let mut col_ty_li = vec![SqlType::Text, SqlType::Text];
+    if want_rowfilter {
+      col_name_li.push(String::from("rowfilter"));
+      col_ty_li.push(SqlType::Text);
+    }
+    let col_cnt = col_name_li.len();
     return Some(ReplPubResult {
-      col_name_li: vec![String::from("schemaname"), String::from("tablename")],
-      col_ty_li: vec![SqlType::Text, SqlType::Text],
-      col_fmt_li: vec![FormatCode::Text; 2],
+      col_name_li,
+      col_ty_li,
+      col_fmt_li: vec![FormatCode::Text; col_cnt],
       row_li,
       tag,
     });
@@ -196,12 +213,14 @@ pub(crate) fn try_exec_repl_pub_query<B: KvClient>(
     });
   }
 
-  // 7a. `PgReplSubscriber::copy_initial_table`: `(c.oid, c.relreplident, a.attname, a.atttypid, is_key)`.
+  // 7a. `PgReplSubscriber::copy_initial_table`:
+  // `(c.oid, c.relreplident, a.attname, a.atttypid[, a.atttypmod], is_key)`.
   if lower.contains("pg_catalog.pg_attribute")
     && lower.contains("pg_get_replica_identity_index")
     && lower.contains("c.relreplident")
     && lower.contains("c.relname =")
   {
+    let want_typmod = lower.contains("atttypmod");
     let relname = extract_eq_literal(&flat, "c.relname =").unwrap_or_default();
     let dir = engine.catalog.dir.borrow();
     let mut row_li = Vec::new();
@@ -214,7 +233,7 @@ pub(crate) fn try_exec_repl_pub_query<B: KvClient>(
           continue;
         }
         let is_key = key_li.contains(&col.col_id);
-        row_li.push(vec![
+        let mut row = vec![
           Some(oid_raw.clone()),
           Some(replident_raw.clone()),
           Some(col.name.as_str().as_bytes().to_vec()),
@@ -224,27 +243,33 @@ pub(crate) fn try_exec_repl_pub_query<B: KvClient>(
               .to_string()
               .into_bytes(),
           ),
-          Some(if is_key { b"t".to_vec() } else { b"f".to_vec() }),
-        ]);
+        ];
+        if want_typmod {
+          row.push(Some(col.typmod.to_string().into_bytes()));
+        }
+        row.push(Some(if is_key { b"t".to_vec() } else { b"f".to_vec() }));
+        row_li.push(row);
       }
     }
     let tag = format!("SELECT {}", row_li.len());
+    let mut col_name_li = vec![
+      String::from("oid"),
+      String::from("relreplident"),
+      String::from("attname"),
+      String::from("atttypid"),
+    ];
+    let mut col_ty_li = vec![SqlType::Oid, SqlType::Char, SqlType::Text, SqlType::Oid];
+    if want_typmod {
+      col_name_li.push(String::from("atttypmod"));
+      col_ty_li.push(SqlType::Int4);
+    }
+    col_name_li.push(String::from("indkey"));
+    col_ty_li.push(SqlType::Bool);
+    let col_cnt = col_name_li.len();
     return Some(ReplPubResult {
-      col_name_li: vec![
-        String::from("oid"),
-        String::from("relreplident"),
-        String::from("attname"),
-        String::from("atttypid"),
-        String::from("indkey"),
-      ],
-      col_ty_li: vec![
-        SqlType::Oid,
-        SqlType::Char,
-        SqlType::Text,
-        SqlType::Oid,
-        SqlType::Bool,
-      ],
-      col_fmt_li: vec![FormatCode::Text; 5],
+      col_name_li,
+      col_ty_li,
+      col_fmt_li: vec![FormatCode::Text; col_cnt],
       row_li,
       tag,
     });
