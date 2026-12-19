@@ -5,6 +5,7 @@
 //! expiry come from PD TSO timestamps, never from the caller's wall clock.
 
 use core::{future::ready, num::NonZeroU32};
+use std::sync::LazyLock;
 
 use anydb_catalog::{AdvisoryKind, AdvisoryLockId, LockMode, LockReq};
 use anydb_pg_sysview::{
@@ -15,13 +16,105 @@ use hio::Either;
 use super::*;
 use crate::sql::exec_bridge::EngineHooks;
 
+/// Consumed control-plane watermark of every core in this process.
+///
+/// Cores of one compute node run on separate pinned threads, so the node lease
+/// publisher aggregates their watermarks here and reports the minimum instead
+/// of treating one core's consumption as the whole node's state.
+#[expect(
+  clippy::disallowed_types,
+  reason = "node watermark registry spans the pinned cores of one compute node"
+)]
+static NODE_CORE_APPLIED: LazyLock<std::sync::Mutex<HashMap<(u64, u64), u64>>> =
+  LazyLock::new(|| std::sync::Mutex::new(HashMap::default()));
+
+/// Locks the per-core watermark registry, recovering a poisoned lock.
+#[expect(
+  clippy::disallowed_types,
+  reason = "node watermark registry spans the pinned cores of one compute node"
+)]
+fn node_core_applied() -> std::sync::MutexGuard<'static, HashMap<(u64, u64), u64>> {
+  NODE_CORE_APPLIED
+    .lock()
+    .unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Consumed control-plane watermark recorded for one core, or zero.
+fn core_applied_ts(node_id: u64, core_id: u64) -> u64 {
+  node_core_applied()
+    .get(&(node_id, core_id))
+    .copied()
+    .unwrap_or(0)
+}
+
+/// Advances one registered core watermark without registering new entries.
+fn advance_registered_core(node_id: u64, core_id: u64, ts: u64) {
+  if let Some(slot) = node_core_applied().get_mut(&(node_id, core_id)) {
+    *slot = (*slot).max(ts);
+  }
+}
+
+/// Minimum watermark across every registered core of one node.
+fn registered_node_min(node_id: u64) -> Option<u64> {
+  node_core_applied()
+    .iter()
+    .filter(|((node, _), _)| *node == node_id)
+    .map(|(_, ts)| *ts)
+    .min()
+}
+
+/// Registration guard of one core in the node watermark registry.
+pub(crate) struct NodeCoreSlot {
+  node_id: u64,
+  core_id: u64,
+}
+
+impl Drop for NodeCoreSlot {
+  fn drop(&mut self) {
+    node_core_applied().remove(&(self.node_id, self.core_id));
+  }
+}
+
 impl<B: KvClient> EngineCtx<B> {
   /// Control-plane CDC watermark applied by this core.
   ///
   /// This is the highest consumed CDC commit TSO, comparable across databases
-  /// and reported in `SYS_NODE_LEASE.applied_control_ts`.
+  /// and reported in `SYS_NODE_LEASE.applied_control_ts`. A DDL phase this core
+  /// committed itself is applied locally, so its commit TSO advances this core
+  /// immediately instead of waiting for the echoed CDC row.
   pub(crate) fn applied_control_ts(&self) -> u64 {
-    self.lease.applied_control_ts.get()
+    let local = self.lease.applied_control_ts.get();
+    let ddl = self
+      .catalog
+      .ddl_exec
+      .borrow()
+      .as_ref()
+      .map_or(0, |executor| executor.local_commit_watermark());
+    let slot = core_applied_ts(self.node_id.get(), self.cluster.core_id.get() as u64);
+    local.max(ddl).max(slot)
+  }
+
+  /// Registers this core for node-wide watermark aggregation.
+  pub(crate) fn register_applied_control_watermark(&self) -> NodeCoreSlot {
+    let node_id = self.node_id.get();
+    let core_id = self.cluster.core_id.get() as u64;
+    let initial = self.applied_control_ts();
+    node_core_applied().insert((node_id, core_id), initial);
+    NodeCoreSlot { node_id, core_id }
+  }
+
+  /// Publishes this core's latest applied control watermark to the node board.
+  pub(crate) fn report_applied_control_ts(&self) {
+    let ts = self.applied_control_ts();
+    advance_registered_core(self.node_id.get(), self.cluster.core_id.get() as u64, ts);
+  }
+
+  /// Node lease watermark: the minimum applied control TSO across all cores.
+  ///
+  /// An unregistered engine (single-core direct construction) falls back to its
+  /// own applied watermark.
+  pub(crate) fn node_applied_control_ts(&self) -> u64 {
+    registered_node_min(self.node_id.get()).unwrap_or_else(|| self.applied_control_ts())
   }
 
   /// Shared online DDL executor of this core, created on first use.
@@ -37,13 +130,17 @@ impl<B: KvClient> EngineCtx<B> {
     if let Some(executor) = self.catalog.ddl_exec.borrow().clone() {
       return Ok(executor);
     }
-    let executor = Rc::new(DdlExecutor::new(
-      self.backend.clone(),
-      DEFAULT_DDL_SHARD_CNT,
-      self.applied_control_ts(),
-    )?
-    .with_sys_backend(self.store.sys_backend.clone())?
-    .with_local_node_id(self.node_id.get()));
+    let node_id = self.node_id.get();
+    let core_id = self.cluster.core_id.get() as u64;
+    let executor = Rc::new(
+      DdlExecutor::new(
+        self.backend.clone(),
+        DEFAULT_DDL_SHARD_CNT,
+        self.applied_control_ts(),
+      )?
+      .with_sys_backend(self.store.sys_backend.clone())?
+      .with_commit_hook(move |ts| advance_registered_core(node_id, core_id, ts)),
+    );
     *self.catalog.ddl_exec.borrow_mut() = Some(Rc::clone(&executor));
     Ok(executor)
   }
@@ -482,4 +579,91 @@ fn advisory_lock_id(key: anydb_pg_sysview::AdvisoryKey) -> anydb_catalog::Adviso
 /// Converts one catalog advisory failure into a sysview error.
 fn advisory_error(err: anydb_catalog::Error) -> SysviewError {
   SysviewError::Catalog(err)
+}
+
+#[cfg(test)]
+mod tests {
+  use std::rc::Rc;
+
+  use anydb_base::{OrgId, TimeoutBudget, Tso};
+  use anydb_catalog::MeshLockWake;
+  use anydb_cdc::InvalidationKey;
+  use anydb_kv_mock::{MockCluster, MockTiKvClient};
+  use anydb_runtime::AnyDbConfig;
+  use hio::MockRuntime;
+
+  use super::*;
+
+  fn test_engine(
+    cluster: &MockCluster,
+    codec: &anydb_kv::KeyspaceCodec,
+    node_id: u32,
+    core_id: usize,
+  ) -> anydb_runtime::Result<EngineCtx<MockTiKvClient>> {
+    let client = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let engine = EngineCtx::from_backend_with_wake(
+      client,
+      &AnyDbConfig::default(),
+      node_id,
+      Rc::new(MeshLockWake::new()?),
+    )?;
+    engine.set_core_id(core_id)?;
+    Ok(engine)
+  }
+
+  fn advance(engine: &EngineCtx<MockTiKvClient>, ts: u64) {
+    let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::Org {
+        org_id: OrgId::new(1),
+      },
+      Tso::new(ts),
+    ));
+    engine.report_applied_control_ts();
+  }
+
+  #[test]
+  fn node_lease_publishes_minimum_applied_watermark_of_all_cores() -> anydb_runtime::Result<()> {
+    let rt = MockRuntime::new()
+      .map_err(|err| anydb_runtime::Error::runtime(err.to_string()))?;
+    rt.block_on(async {
+      let cluster = MockCluster::new();
+      let codec = cluster.codec("anydb")?;
+      let core0 = test_engine(&cluster, &codec, 7, 0)?;
+      let core1 = test_engine(&cluster, &codec, 7, 1)?;
+      let core2 = test_engine(&cluster, &codec, 7, 2)?;
+      let _slot0 = core0.register_applied_control_watermark();
+      let _slot1 = core1.register_applied_control_watermark();
+      let _slot2 = core2.register_applied_control_watermark();
+
+      advance(&core0, 100);
+      advance(&core1, 50);
+      advance(&core2, 80);
+      assert_eq!(core0.node_applied_control_ts(), 50);
+      core0.publish_node_lease(TimeoutBudget::empty()).await?;
+      let lease = core0
+        .probe()
+        .kv
+        .get_node_lease(7, TimeoutBudget::empty())
+        .await?
+        .ok_or_else(|| anydb_runtime::Error::runtime("node lease missing"))?;
+      assert_eq!(
+        lease.applied_control_ts, 50,
+        "the node lease must report the slowest core's applied watermark"
+      );
+
+      // Advancing the two lagging cores lets the published watermark move.
+      advance(&core1, 120);
+      advance(&core2, 110);
+      assert_eq!(core0.node_applied_control_ts(), 100);
+      core0.publish_node_lease(TimeoutBudget::empty()).await?;
+      let lease = core0
+        .probe()
+        .kv
+        .get_node_lease(7, TimeoutBudget::empty())
+        .await?
+        .ok_or_else(|| anydb_runtime::Error::runtime("node lease missing"))?;
+      assert_eq!(lease.applied_control_ts, 100);
+      Ok(())
+    })
+  }
 }

@@ -1,10 +1,120 @@
 //! Infra-core tick, usage flushing and shutdown.
 
 use super::*;
-use anydb_kv::GcLeaseStamp;
+use std::time::Instant;
+
+use anydb_base::{next_key, strinc};
+use anydb_catalog::{SYS_META_OBJ, TableMeta, table_boundary};
+use anydb_kv::{GcLeaseStamp, ReadMode, ScanReq};
+use anydb_store::{SqlTxn, SqlTxnCfg};
 
 /// Upper bound of ready CDC batches drained by one infrastructure tick.
 const CDC_TICK_BATCH_CAP: usize = 64;
+/// Table descriptor rows read per catalog page of one SSI GC tick.
+const SSI_GC_TABLE_PAGE: u32 = 256;
+/// Maximum SSI epoch pages reclaimed by one infra GC tick.
+///
+/// The tick also stops at the shared GC budget deadline, so one lease period
+/// never spends an unbounded time or transaction span deleting epoch keys.
+const SSI_GC_TICK_PAGE_MAX: usize = 256;
+
+/// Lists every physical table descriptor in the catalog within `budget`.
+async fn ssi_gc_table_li<B: KvClient>(
+  backend: &B,
+  budget: TimeoutBudget,
+) -> Result<Vec<i64>> {
+  let begin = table_boundary(SYS_META_OBJ);
+  let end = strinc(&begin).unwrap_or_else(|| vec![b'u']);
+  let ts = backend.tso().await?;
+  let mut cursor = begin;
+  let mut phys_li = Vec::new();
+  loop {
+    if budget.expired_kind(Instant::now()).is_some() {
+      break;
+    }
+    let pair_li = backend
+      .scan(ScanReq {
+        begin: cursor.clone(),
+        end: end.clone(),
+        limit: SSI_GC_TABLE_PAGE,
+        ts,
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: true,
+        request_source: "internal_ssi_gc".into(),
+        budget,
+        now: Instant::now(),
+      })
+      .await?;
+    let Some(last) = pair_li.last().map(|(key, _)| key.clone()) else {
+      break;
+    };
+    let full_page = pair_li.len() == SSI_GC_TABLE_PAGE as usize;
+    for (_, raw) in pair_li {
+      match TableMeta::decode(&raw) {
+        Ok(meta) => phys_li.push(meta.phys_table_id),
+        Err(err) => log::debug!("anydb: skipping non-table meta row in SSI GC: {err}"),
+      }
+    }
+    if !full_page {
+      break;
+    }
+    let next = next_key(&last);
+    if next <= cursor || (!end.is_empty() && next.as_slice() >= end.as_slice()) {
+      break;
+    }
+    cursor = next;
+  }
+  phys_li.sort_unstable();
+  phys_li.dedup();
+  Ok(phys_li)
+}
+
+/// Reclaims historical SSI epoch keys of every catalog table within budget.
+///
+/// The caller must already hold the keyspace GC lease. The watermark is the
+/// minimum `oldest_active_start_ts` reported by live node leases; when no live
+/// transaction exists the current TSO bounds the sweep.
+pub(super) async fn gc_ssi_epoch_tick<B: KvClient>(
+  engine: &EngineCtx<B>,
+  budget: TimeoutBudget,
+) -> Result<usize> {
+  let backend = engine.kv_backend();
+  let table_li = ssi_gc_table_li(&backend, budget).await?;
+  if table_li.is_empty() {
+    return Ok(0);
+  }
+  let watermark = GcQueue::new()
+    .oldest_active_start_ts(&backend, budget)
+    .await?;
+  let cfg = SqlTxnCfg::new()
+    .with_budget(budget)
+    .with_request_source("internal_ssi_gc");
+  let txn = SqlTxn::begin(backend, cfg).await?;
+  let mut page_left = SSI_GC_TICK_PAGE_MAX;
+  let mut deleted = 0_usize;
+  for phys_table_id in table_li {
+    if page_left == 0 || budget.expired_kind(Instant::now()).is_some() {
+      break;
+    }
+    let mut cursor = Vec::new();
+    loop {
+      let (page_deleted, next) = txn
+        .gc_ssi_epoch_page(phys_table_id, None, watermark, &cursor)
+        .await?;
+      deleted = deleted.saturating_add(page_deleted);
+      page_left = page_left.saturating_sub(1);
+      if page_left == 0 || budget.expired_kind(Instant::now()).is_some() {
+        return Ok(deleted);
+      }
+      let Some(next) = next else {
+        break;
+      };
+      cursor = next;
+    }
+  }
+  Ok(deleted)
+}
 
 impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
   /// Whether a slow worker still owes an organization revocation.
@@ -129,6 +239,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
           }
           let _ = self.engine.apply_user_change_li(&batch.change_li);
           cdc::apply_node_lease_change_li(&self.engine, &batch.change_li);
+          self.engine.report_applied_control_ts();
           // Injected simulator feeds report an empty batch when idle, so an
           // empty result ends this tick without waiting for the heartbeat.
           if batch.change_li.is_empty() {
@@ -189,9 +300,10 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
           ttl: GC_ADVANCE_TTL_SEC,
         };
         let abort = self.usage_abort.token();
+        let gc_budget = infra_rpc_budget();
         let run = GcRun {
           policy,
-          budget: infra_rpc_budget(),
+          budget: gc_budget,
           abort: &abort,
         };
         pinned(|| {
@@ -204,6 +316,9 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
           )
         })
         .await?;
+        if let Err(err) = pinned(|| gc_ssi_epoch_tick(&self.engine, gc_budget)).await {
+          log::warn!("anydb: infra SSI epoch GC failed: {err}");
+        }
       }
     }
     Ok(sent)

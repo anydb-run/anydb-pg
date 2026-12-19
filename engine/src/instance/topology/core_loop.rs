@@ -1,10 +1,15 @@
 use super::*;
 use anydb_kv::GcLeaseStamp;
-use crate::{engine::drain_storage_rx, instance::renew};
+use crate::{
+  engine::drain_storage_rx,
+  instance::{infra::gc_ssi_epoch_tick, renew},
+};
 use anydb_usage::UsageTarget;
 
 /// Disk retention moves once per hour, so one sweep per hour is sufficient.
 const USAGE_SWEEP_INTERVAL_MS: u64 = HOUR_MS;
+/// Reporting and republishing period of per-core control-plane watermarks.
+const CORE_WATERMARK_SYNC_MS: u64 = 5;
 
 /// Runs one SQL worker core.
 pub(super) async fn sql_core<B, Boot, Bf, W, Fut>(
@@ -42,6 +47,12 @@ where
   let engine = match boot(cfg.clone(), ctx.core_idx).await {
     Ok(engine) => {
       if let Err(err) = engine.apply_plugin_set(plugin_set) {
+        if channel.done.send(()).await.is_err() {
+          log::warn!("anydb: Infra core closed the done channel before worker completion");
+        }
+        return Err(err.to_string());
+      }
+      if let Err(err) = engine.set_core_id(ctx.core_idx) {
         if channel.done.send(()).await.is_err() {
           log::warn!("anydb: Infra core closed the done channel before worker completion");
         }
@@ -92,7 +103,31 @@ where
   };
   // Databases are loaded lazily by the first session that names them, at a TSO
   // at or after the feed's start timestamp, so no eager cluster scan is needed.
+  let core_slot = engine.register_applied_control_watermark();
+  let report_abort = AbortSource::new();
+  let report_token = report_abort.token();
+  {
+    // The worker applies invalidations inside its own loop, so mirror its
+    // watermark into the node board until this core exits.
+    let report_engine = Rc::clone(&engine);
+    spawn_local(async move {
+      loop {
+        report_engine.report_applied_control_ts();
+        match select(
+          sleep(Duration::from_millis(CORE_WATERMARK_SYNC_MS)),
+          report_token.aborted(),
+        )
+        .await
+        {
+          Either::Left(()) => {}
+          Either::Right(()) => break,
+        }
+      }
+    });
+  }
   let outcome = worker(ctx.core_idx, engine, invalidation).await;
+  report_abort.abort();
+  drop(core_slot);
   if channel.done.send(()).await.is_err() {
     log::warn!("anydb: Infra core closed the done channel before worker completion");
   }
@@ -112,6 +147,7 @@ where
   Bf: Future<Output = Result<EngineCtx<B>>>,
 {
   let engine = boot(cfg.clone(), 0).await.map_err(|err| err.to_string())?;
+  let _core_slot = engine.register_applied_control_watermark();
   let mut reported_li: Vec<ReportedWake> = (0..input.worker_cnt).map(|_| None).collect();
   let mut reported_cnt = 0_usize;
   while reported_cnt < input.worker_cnt {
@@ -269,7 +305,10 @@ where
     } else {
       last_gc_ms.saturating_add(GC_LEASE_RENEW_INTERVAL_MS)
     };
-    let mut wait_ms = lease_due.min(gc_due).saturating_sub(now_ms);
+    let mut wait_ms = lease_due
+      .min(gc_due)
+      .saturating_sub(now_ms)
+      .min(CORE_WATERMARK_SYNC_MS);
     // A saturated router ring must never park the core long enough to serve a
     // stale descriptor: keep pumping the pending mesh before the deadline.
     if watch.has_pending() {
@@ -348,6 +387,7 @@ where
             }
           }
           cdc::apply_node_lease_change_li(&engine, &batch.change_li);
+          engine.report_applied_control_ts();
           cdc_idle = batch.change_li.is_empty();
           cdc_backoff_ms = 0;
           cdc_retry_at_ms = 0;
@@ -361,6 +401,7 @@ where
           engine.begin_cdc_gap(ts);
           engine.apply_invalidation(RuntimeInvalidation::from_key(InvalidationKey::All, ts));
           cdc::publish_invalidation(&mut watch, InvalidationKey::All, ts)?;
+          engine.report_applied_control_ts();
           cdc_idle = false;
           cdc_backoff_ms = cdc::next_backoff(cdc_backoff_ms);
           cdc_retry_at_ms = unix_now_ms().saturating_add(cdc_backoff_ms);
@@ -371,6 +412,7 @@ where
           let invalidation = RuntimeInvalidation::from(msg);
           engine.apply_invalidation(invalidation);
           cdc::publish_invalidation(&mut watch, invalidation.key, invalidation.commit_ts)?;
+          engine.report_applied_control_ts();
         }
         Err(_) => source_open = false,
       },
@@ -383,6 +425,7 @@ where
       },
     }
     cdc::drain_source_invalidation(input.source, &engine, &mut watch)?;
+    engine.report_applied_control_ts();
     collector.drain_limit_with(DEFAULT_FLUSH_DRAIN_LIMIT, &mut mirror);
     drain_storage_rx(&mut storage_rx, &mut collector.storage);
     let now_ms = unix_now_ms();
@@ -415,7 +458,7 @@ where
     // Publish as soon as the applied catalog version advances: schema
     // convergence barriers poll the lease row, so waiting for the periodic
     // heartbeat would stall every local DDL for up to a third of the TTL.
-    let applied_ver = engine.applied_control_ts();
+    let applied_ver = engine.node_applied_control_ts();
     if last_node_lease_ms == 0
       || applied_ver > last_node_lease_ver
       || now_ms.saturating_sub(last_node_lease_ms) >= NODE_LEASE_TTL_MS / 3
@@ -463,6 +506,7 @@ where
             None
           }
         };
+        let gc_budget = infra_rpc_budget();
         if let Some(ts) = ts
           && let Some(pd) = gc_pd
         {
@@ -481,7 +525,7 @@ where
           );
           let run = GcRun {
             policy,
-            budget: infra_rpc_budget(),
+            budget: gc_budget,
             abort: &usage_abort_tok,
           };
           if let Err(err) =
@@ -489,6 +533,11 @@ where
           {
             log::warn!("anydb: infra GC advance failed: {err}");
           }
+        }
+        if ts.is_some()
+          && let Err(err) = pinned(|| gc_ssi_epoch_tick(&engine, gc_budget)).await
+        {
+          log::warn!("anydb: infra SSI epoch GC failed: {err}");
         }
         // Only the lease holder prunes durable usage ledgers, so a follower
         // core never races the leader's checkpoints and range deletes.
