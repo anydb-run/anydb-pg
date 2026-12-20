@@ -621,56 +621,65 @@ impl<B: KvClient> Drop for EmbedSqlSession<B> {
     self.engine.release_active_txn(pid);
     self.engine.unregister_session(pid);
     self.release_table_locks();
-    let advisory = Rc::clone(&self.engine.cluster.advisory);
-    let wake = Rc::clone(&self.engine.cluster.lock_wake);
     let org = self.identity.auth.org_id;
     let db = self.identity.auth.db_id;
     let _ = self.engine.unpin_db(org, db);
     let session = self.advisory_session();
-    // Clear the local counts synchronously so a reconnecting client cannot
-    // observe the disconnected session's leases; the durable rows are flushed
-    // before the next advisory operation or on the reactor that owns this
-    // session.
-    let was_held = advisory.held_cnt() > 0;
-    advisory.stage_release_all(org.get(), db.get(), session);
-    // Only signal on the >0 -> 0 edge so unrelated disconnects never wake or
-    // perturb the renewal loop while other leases remain held.
-    if was_held && advisory.held_cnt() == 0 {
-      self.engine.cluster.advisory_activity.notify_one();
+    let has_adv = self.engine.take_advisory_on_drop(session);
+    if has_adv {
+      let advisory = Rc::clone(&self.engine.cluster.advisory);
+      let wake = Rc::clone(&self.engine.cluster.lock_wake);
+      // Clear the local counts synchronously so a reconnecting client cannot
+      // observe the disconnected session's leases; the durable rows are flushed
+      // before the next advisory operation or on the reactor that owns this
+      // session.
+      let was_held = advisory.held_cnt() > 0;
+      advisory.stage_release_all(org.get(), db.get(), session);
+      // Only signal on the >0 -> 0 edge so unrelated disconnects never wake or
+      // perturb the renewal loop while other leases remain held.
+      if was_held && advisory.held_cnt() == 0 {
+        self.engine.cluster.advisory_activity.notify_one();
+      }
+      if try_current_driver().is_some() {
+        spawn_local(async move {
+          let _ = advisory.flush_pending(TimeoutBudget::empty()).await;
+          wake.signal();
+        });
+      } else {
+        // Without a reactor the pending release is flushed by the next advisory
+        // operation on this core; still wake local waiters as table locks do.
+        wake.signal();
+      }
     }
     if try_current_driver().is_some() {
-      spawn_local(async move {
-        let _ = advisory.flush_pending(TimeoutBudget::empty()).await;
-        wake.signal();
-      });
-      let engine = Rc::clone(&self.engine);
-      let auth = self.identity.auth.clone();
-      let temp_owner = u32::try_from(self.advisory_session()).unwrap_or(0);
-      if temp_owner != 0 {
-        spawn_local(pinned(|| async move {
-          if let Err(err) =
-            drop_session_temp_tables(&engine, &auth, temp_owner, TimeoutBudget::empty()).await
-          {
-            log::warn!("temporary table cleanup failed: {}", err.message);
-          }
-        }));
+      if self.plan.has_temp_table {
+        let engine = Rc::clone(&self.engine);
+        let auth = self.identity.auth.clone();
+        let temp_owner = u32::try_from(session).unwrap_or(0);
+        if temp_owner != 0 {
+          spawn_local(pinned(|| async move {
+            if let Err(err) =
+              drop_session_temp_tables(&engine, &auth, temp_owner, TimeoutBudget::empty()).await
+            {
+              log::warn!("temporary table cleanup failed: {}", err.message);
+            }
+          }));
+        }
       }
       if let Some(txn_rc) = self.txn.shared.take() {
         spawn_local(async move {
           let _ = txn_rc.lock().await.rollback().await;
         });
       }
-    } else {
-      let owner = u32::try_from(self.advisory_session()).unwrap_or(0);
+    } else if self.plan.has_temp_table {
+      let owner = u32::try_from(session).unwrap_or(0);
       if owner != 0 {
-        let org_id = self.identity.auth.org_id;
-        let db_id = self.identity.auth.db_id;
         self
           .engine
           .catalog
           .dir
           .borrow_mut()
-          .remove_temp_table_li(org_id, db_id, owner);
+          .remove_temp_table_li(org, db, owner);
       }
     }
   }

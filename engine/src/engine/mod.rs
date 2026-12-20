@@ -594,7 +594,7 @@ impl<B: KvClient> EngineCtx<B> {
   }
 
   /// Current PD TSO physical millisecond projected from the wall clock.
-  fn lease_now_ms(&self) -> u64 {
+  pub(crate) fn lease_now_ms(&self) -> u64 {
     (now_ms() as i64 + self.lease.tso_wall_offset_ms.get()).max(0) as u64
   }
 
@@ -623,19 +623,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// the cluster safe point beyond the GC lifetime horizon.
   #[must_use]
   pub fn oldest_active_start_ts(&self) -> u64 {
-    let local = self
-      .lease
-      .active_txn_ts
-      .borrow()
-      .values()
-      .copied()
-      .min();
-    let node = id::node_oldest_snapshot_ts(engine_key_of(self));
-    match (local, node) {
-      (Some(local), Some(node)) => local.min(node),
-      (Some(ts), None) | (None, Some(ts)) => ts,
-      (None, None) => 0,
-    }
+    id::node_oldest_snapshot_ts(engine_key_of(self)).unwrap_or(0)
   }
 
   /// Bound-plan cache shared by every session of this core.

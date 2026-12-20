@@ -363,8 +363,9 @@ fn restart_advances_xmin_and_exhaustion_leaves_no_business_writes() -> TestResul
     let raw_client = MockTiKvClient::new(cluster, codec);
     let catalog = Catalog::new(raw_client.clone())?;
     let near_end = TxIdWatermark {
-      epoch: 10,
-      next_xid: u64::from(u32::MAX) - 10,
+      org_id,
+      db_id,
+      epoch: (u64::from(u32::MAX) + 1 - u64::from(FIRST_NORMAL_TXID)) / anydb_catalog::TXID_BATCH_SIZE,
     };
     catalog
       .put_raw(

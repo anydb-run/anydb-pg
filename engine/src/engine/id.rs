@@ -6,7 +6,6 @@
 
 use core::{future::ready, num::NonZeroU32};
 
-use anydb_base::tso_physical_ms;
 use anydb_catalog::{AdvisoryKind, AdvisoryLockId, LockMode, LockReq};
 use anydb_pg_sysview::{
   AdvisoryCall, AdvisoryKey, AdvisoryOp, AdvisoryReply, Error as SysviewError, SequenceRefill,
@@ -18,12 +17,61 @@ pub(crate) use crate::instance::{
   node_oldest_snapshot_ts, register_node_snapshot, release_node_snapshot,
 };
 use crate::{
+  cluster::NODE_LEASE_TTL_MS,
   instance::{
-    drop_core_client, engine_key_of, local_node_min_with_commit, next_snapshot_reg_id,
-    release_node_snapshot_proof,
+    cached_node_lease, drop_core_client, engine_key_of, local_node_min_with_commit,
+    next_snapshot_reg_id, release_node_snapshot_proof,
   },
   sql::exec_bridge::EngineHooks,
 };
+
+/// Minimum remaining TTL required to reuse a published lease proof for SSI.
+const SSI_LEASE_REUSE_MARGIN_MS: u64 = NODE_LEASE_TTL_MS / 3;
+/// Advisory lock bit for session-scoped acquisitions.
+const ADV_SESSION: u8 = 1;
+/// Advisory lock bit for transaction-scoped acquisitions.
+const ADV_XACT: u8 = 2;
+
+/// Per-core session key to advisory lock class bitmask (`ADV_SESSION` | `ADV_XACT`).
+type AdvisorySessionMap = HashMap<(usize, u64), u8>;
+
+thread_local! {
+  /// Sessions on this core holding at least one advisory lock (`ADV_SESSION` | `ADV_XACT`).
+  static ADVISORY_SESSIONS: RefCell<AdvisorySessionMap> =
+    RefCell::new(HashMap::default());
+}
+
+fn mark_advisory_held(engine_key: usize, session: u64, bit: u8) {
+  ADVISORY_SESSIONS.with(|cell| {
+    let mut map = cell.borrow_mut();
+    *map.entry((engine_key, session)).or_insert(0) |= bit;
+  });
+}
+
+fn clear_advisory_bit(engine_key: usize, session: u64, bit: u8) {
+  ADVISORY_SESSIONS.with(|cell| {
+    let mut map = cell.borrow_mut();
+    let key = (engine_key, session);
+    let empty = match map.get_mut(&key) {
+      Some(bits) => {
+        *bits &= !bit;
+        *bits == 0
+      }
+      None => false,
+    };
+    if empty {
+      map.remove(&key);
+    }
+  });
+}
+
+fn clear_advisory_all(engine_key: usize, session: u64) {
+  ADVISORY_SESSIONS.with(|cell| {
+    if !cell.borrow().is_empty() {
+      cell.borrow_mut().remove(&(engine_key, session));
+    }
+  });
+}
 
 /// Registration guard of one core in its per-instance watermark client table.
 pub(crate) struct NodeCoreSlot {
@@ -103,32 +151,38 @@ impl<B: KvClient> EngineCtx<B> {
     reg: &SnapshotReg,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    // Multi-core workers delegate lease publication to the Infra core; single-core
-    // embedded, Infra and Local clients publish directly inside this helper.
-    self.publish_worker_snapshot(budget).await?;
-    let generation = self.ensure_node_generation(budget).await?;
-    let ts = self
-      .store
-      .tso
-      .tso()
-      .await
-      .map_err(Error::from)?;
-    let now_ms = tso_physical_ms(ts);
-    let lease = self
-      .catalog
-      .kv
-      .get_node_lease(reg.node_id, budget)
-      .await?;
-    if !lease.is_some_and(|lease| {
-      lease.is_live(now_ms)
-        && lease.owner_id == reg.owner_id
-        && lease.oldest_active_start_ts != 0
-        && lease.oldest_active_start_ts <= reg.start_ts
-    }) {
-      return Err(Error::Store(Box::new(anydb_store::Error::Serialization(
-        "snapshot registration lost",
-      ))));
-    }
+    let generation = match cached_node_lease(reg.engine_key) {
+      Some((lease, generation))
+        if lease.node_id.get() == reg.node_id
+          && lease.owner_id == reg.owner_id
+          && lease.oldest_active_start_ts != 0
+          && lease.oldest_active_start_ts <= reg.start_ts
+          && lease.expire_ts_ms > self.lease_now_ms().saturating_add(SSI_LEASE_REUSE_MARGIN_MS) =>
+      {
+        generation
+      }
+      _ => {
+        // Multi-core workers delegate lease publication to the Infra core; single-core
+        // embedded, Infra and Local clients publish directly inside this helper.
+        let (committed, generation) = self.publish_worker_snapshot(budget).await?;
+        let Some(lease) = committed else {
+          return Err(Error::Store(Box::new(anydb_store::Error::Serialization(
+            "snapshot registration lost",
+          ))));
+        };
+        let now_ms = lease.expire_ts_ms.saturating_sub(NODE_LEASE_TTL_MS);
+        if !(lease.is_live(now_ms)
+          && lease.owner_id == reg.owner_id
+          && lease.oldest_active_start_ts != 0
+          && lease.oldest_active_start_ts <= reg.start_ts)
+        {
+          return Err(Error::Store(Box::new(anydb_store::Error::Serialization(
+            "snapshot registration lost",
+          ))));
+        }
+        generation
+      }
+    };
     let keyspace_id = self.store.keyspace.id().get();
     if self
       .catalog
@@ -147,6 +201,45 @@ impl<B: KvClient> EngineCtx<B> {
       release_node_snapshot_proof as fn(u64, u64, u64),
     );
     Ok(())
+  }
+
+  /// Whether `session` currently holds a transaction-scoped advisory lock.
+  #[inline]
+  pub(crate) fn has_xact_advisory_lock(&self, session: u64) -> bool {
+    if self.cluster.advisory.held_cnt() == 0 {
+      return false;
+    }
+    ADVISORY_SESSIONS.with(|cell| {
+      cell
+        .borrow()
+        .get(&(engine_key_of(self), session))
+        .is_some_and(|bits| bits & ADV_XACT != 0)
+    })
+  }
+
+  /// Clears transaction advisory tracking after a successful `release_transaction`.
+  pub(crate) fn finish_xact_advisory(&self, org: u64, db: u64, session: u64) {
+    let key = engine_key_of(self);
+    if !self.cluster.advisory.session_holds(org, db, session) {
+      clear_advisory_all(key, session);
+    } else {
+      clear_advisory_bit(key, session, ADV_XACT);
+    }
+  }
+
+  /// Takes whether `session` holds any advisory lock on disconnect.
+  pub(crate) fn take_advisory_on_drop(&self, session: u64) -> bool {
+    let key = engine_key_of(self);
+    if self.cluster.advisory.held_cnt() == 0 {
+      clear_advisory_all(key, session);
+      return false;
+    }
+    ADVISORY_SESSIONS.with(|cell| {
+      if cell.borrow().is_empty() {
+        return false;
+      }
+      cell.borrow_mut().remove(&(key, session)).is_some()
+    })
   }
 
   /// Control-plane CDC watermark applied by this core.
@@ -408,6 +501,7 @@ type SysResult<T> = anydb_pg_sysview::Result<T>;
 /// Session and namespace of one parked advisory request.
 #[derive(Debug, Clone, Copy)]
 struct AdvisoryScope {
+  engine_key: usize,
   org: OrgId,
   db: DatabaseId,
   session: u64,
@@ -433,6 +527,7 @@ impl<B: KvClient> EngineHooks for EngineCtx<B> {
         .ok()
         .and_then(|pid| self.session_cancel_token(pid)),
       scope: AdvisoryScope {
+        engine_key: engine_key_of(self),
         org,
         db,
         session,
@@ -564,6 +659,7 @@ async fn run_advisory<B: KvClient>(
           .map_err(advisory_error)?
       };
       Ok(if granted {
+        mark_advisory_held(scope.engine_key, scope.session, if xact { ADV_XACT } else { ADV_SESSION });
         // Only the 0 -> >0 edge needs to wake the idle renewal loop.
         if was_empty && manager.held_cnt() > 0 {
           activity.notify_one();
@@ -581,6 +677,9 @@ async fn run_advisory<B: KvClient>(
         .release(req, scope.budget)
         .await
         .map_err(advisory_error)?;
+      if !manager.session_holds(scope.org.get(), scope.db.get(), scope.session) {
+        clear_advisory_all(scope.engine_key, scope.session);
+      }
       wake.signal();
       // Only the >0 -> 0 edge needs to wake the renewal loop so it can park.
       if was_held && manager.held_cnt() == 0 {
@@ -594,6 +693,11 @@ async fn run_advisory<B: KvClient>(
         .release_session(scope.org.get(), scope.db.get(), scope.session, scope.budget)
         .await
         .map_err(advisory_error)?;
+      if !manager.session_holds(scope.org.get(), scope.db.get(), scope.session) {
+        clear_advisory_all(scope.engine_key, scope.session);
+      } else {
+        clear_advisory_bit(scope.engine_key, scope.session, ADV_SESSION);
+      }
       wake.signal();
       if was_held && manager.held_cnt() == 0 {
         activity.notify_one();

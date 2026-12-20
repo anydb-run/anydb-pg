@@ -165,17 +165,14 @@ pub fn parse_type_with(src: &str, opt: ParseOpt) -> Result<ParsedType<'_>> {
     return Err(Error::too_large(src));
   }
   let mut parser = Parser::new(src, opt)?;
-  let node = parser.parse_type_name()?;
+  let root = parser.parse_type_name_value()?;
   if parser.arena.over_budget() {
     return Err(Error::budget(src, parser.cur.span.start() as usize));
   }
   if parser.cur.tag() != Tag::Eof {
     return Err(parser.unexpected());
   }
-  Ok(ParsedType {
-    arena: parser.arena,
-    node,
-  })
+  Ok(ParsedType::new(parser.arena, root))
 }
 
 /// Parses a dot-separated SQL identifier chain such as `public."My ""Seq"""`.
@@ -527,14 +524,14 @@ impl<'a> Parser<'a> {
     Ok(self.arena.push_expr(Expr::Literal { lit, span }))
   }
 
-  /// Creates a type node and resolves its built-in name.
-  pub(crate) fn push_type(
-    &mut self,
+  /// Builds a [`TypeName`] with its resolved built-in SQL type tag.
+  fn build_type(
+    &self,
     name: NodeList,
     typmod_li: NodeList,
     array_dim: u16,
     span: Span,
-  ) -> NodeId {
+  ) -> TypeName {
     let part_li = self.arena.list_slice(name);
     let builtin = if let [id] = part_li {
       match self.arena.node(*id) {
@@ -556,22 +553,40 @@ impl<'a> Parser<'a> {
       }
       all_ident.then(|| resolve_type(&joined)).flatten()
     };
-    self.arena.push(Node::Type(TypeName {
+    TypeName {
       name,
       typmod_li,
       array_dim,
       builtin,
       span,
-    }))
+    }
+  }
+
+  /// Creates a type node and resolves its built-in name.
+  pub(crate) fn push_type(
+    &mut self,
+    name: NodeList,
+    typmod_li: NodeList,
+    array_dim: u16,
+    span: Span,
+  ) -> NodeId {
+    let ty = self.build_type(name, typmod_li, array_dim, span);
+    self.arena.push(Node::Type(ty))
+  }
+
+  /// Parses a type name directly into a [`TypeName`] value.
+  pub(crate) fn parse_type_name_value(&mut self) -> Result<TypeName> {
+    self.guard(|parser| parser.parse_type_name_inner())
   }
 
   /// Parses a type name such as `u64`, `varchar(10)` or `text[]`.
   pub(crate) fn parse_type_name(&mut self) -> Result<NodeId> {
-    self.guard(|parser| parser.parse_type_name_inner())
+    let ty = self.parse_type_name_value()?;
+    Ok(self.arena.push(Node::Type(ty)))
   }
 
   /// Parses a type name below the nesting-depth guard.
-  fn parse_type_name_inner(&mut self) -> Result<NodeId> {
+  fn parse_type_name_inner(&mut self) -> Result<TypeName> {
     let start = self.cur.span.start();
     let mut part_li: SmallVec<[NodeId; 4]> = SmallVec::new();
     let first = self.parse_ident_where(KeywordInfo::is_type_func_name)?;
@@ -618,7 +633,7 @@ impl<'a> Parser<'a> {
       array_dim = array_dim.saturating_add(1);
     }
     let name = self.arena.push_list(part_li);
-    Ok(self.push_type(name, typmod_li, array_dim, self.span_from(start)))
+    Ok(self.build_type(name, typmod_li, array_dim, self.span_from(start)))
   }
 
   /// Consumes multi-word type continuations such as `with time zone`.

@@ -454,23 +454,34 @@ impl<'a> Parsed<'a> {
   }
 }
 
-/// Parsed type name plus the arena that owns its nodes.
+/// Parsed type name plus the arena that owns its child nodes.
+///
+/// The root [`TypeName`] is stored directly and the arena stays encapsulated,
+/// so callers cannot construct a type root from an unrelated node id or hit a
+/// runtime kind mismatch.
 #[derive(Debug, Clone)]
 pub struct ParsedType<'a> {
-  /// Flat node pool.
-  pub arena: AstArena<'a>,
-  /// Root [`Node::Type`] handle.
-  pub node: NodeId,
+  arena: AstArena<'a>,
+  root: TypeName,
 }
 
-impl ParsedType<'_> {
+impl<'a> ParsedType<'a> {
+  /// Pairs a parsed [`TypeName`] root with the arena owning its children.
+  #[inline]
+  pub(crate) const fn new(arena: AstArena<'a>, root: TypeName) -> Self {
+    Self { arena, root }
+  }
+
+  /// Borrows the arena owning this type's identifier and modifier nodes.
+  #[inline]
+  pub const fn arena(&self) -> &AstArena<'a> {
+    &self.arena
+  }
+
   /// Borrows the parsed [`TypeName`].
   #[inline]
-  pub fn type_name(&self) -> &TypeName {
-    let Node::Type(ty) = self.arena.node(self.node) else {
-      unreachable!("ParsedType always points at Node::Type");
-    };
-    ty
+  pub const fn type_name(&self) -> &TypeName {
+    &self.root
   }
 }
 

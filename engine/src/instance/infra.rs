@@ -1,10 +1,10 @@
 //! Infra-core tick, usage flushing and shutdown.
 
 use super::*;
-use std::time::Instant;
+use std::{collections::BTreeMap, time::Instant};
 
 use anydb_base::{next_key, strinc};
-use anydb_catalog::{ObjHeader, SYS_META_OBJ, TableMeta, parse_obj_key, table_boundary};
+use anydb_catalog::{ObjHeader, NodeLease, SYS_META_OBJ, TableMeta, parse_obj_key, table_boundary};
 use anydb_kv::{GcLeaseStamp, GetReq, ReadMode, ScanReq};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 
@@ -580,10 +580,68 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
 
 /// Active snapshot registrations of one engine client on a reactor thread.
 pub(crate) struct CoreSnapshotState {
-  /// `(reg_id, start_ts)` entries owned by this engine client.
-  pub(crate) entry_li: Vec<(u64, u64)>,
+  /// `reg_id -> start_ts` entries owned by this engine client.
+  pub(crate) entry_map: HashMap<u64, u64>,
+  /// Reference-counted active `start_ts` multiset for O(1) minimum queries.
+  pub(crate) ts_cnt_map: BTreeMap<u64, u32>,
   /// Whether this slot is bound to a live `CoreClient`.
   pub(crate) bound: bool,
+}
+
+impl CoreSnapshotState {
+  pub(crate) fn new(bound: bool) -> Self {
+    Self {
+      entry_map: HashMap::default(),
+      ts_cnt_map: BTreeMap::new(),
+      bound,
+    }
+  }
+
+  pub(crate) fn insert(&mut self, reg_id: u64, start_ts: u64) -> u64 {
+    if let Some(prev) = self.entry_map.insert(reg_id, start_ts) {
+      if prev == start_ts {
+        return self.min_ts();
+      }
+      self.dec_ts(prev);
+    }
+    let cnt = self.ts_cnt_map.entry(start_ts).or_insert(0);
+    *cnt = cnt.saturating_add(1);
+    self.min_ts()
+  }
+
+  pub(crate) fn remove(&mut self, reg_id: u64) -> Option<u64> {
+    let prev = self.entry_map.remove(&reg_id)?;
+    self.dec_ts(prev);
+    Some(self.min_ts())
+  }
+
+  fn dec_ts(&mut self, ts: u64) {
+    let empty = match self.ts_cnt_map.get_mut(&ts) {
+      Some(cnt) => {
+        *cnt = cnt.saturating_sub(1);
+        *cnt == 0
+      }
+      None => false,
+    };
+    if empty {
+      self.ts_cnt_map.remove(&ts);
+    }
+  }
+
+  #[inline]
+  pub(crate) fn min_ts(&self) -> u64 {
+    self.ts_cnt_map.first_key_value().map_or(0, |(&ts, _)| ts)
+  }
+
+  #[inline]
+  pub(crate) fn min_ts_opt(&self) -> Option<u64> {
+    self.ts_cnt_map.first_key_value().map(|(&ts, _)| ts)
+  }
+
+  #[inline]
+  pub(crate) fn is_empty(&self) -> bool {
+    self.entry_map.is_empty()
+  }
 }
 
 /// Worker-side lock-free channel client to the Infra core.
@@ -596,6 +654,7 @@ pub(crate) struct WorkerClient {
   pub(crate) snapshot_seq: u64,
   pub(crate) local_snapshot_min: u64,
   pub(crate) last_summary: Option<topology::NodeWatermarkSummary>,
+  pub(crate) last_lease: Option<NodeLease>,
   pub(crate) report_tx: topology::CoreReportTx,
   pub(crate) summary_rx: topology::SummaryRx,
 }
@@ -664,6 +723,7 @@ impl WorkerClient {
 /// Infra-core handle reading and updating its owned coordinator directly.
 pub(crate) struct InfraClient {
   pub(crate) last_applied: u64,
+  pub(crate) last_lease: Option<NodeLease>,
   pub(crate) coord: Rc<RefCell<topology::NodeCoordinator>>,
 }
 
@@ -672,6 +732,7 @@ pub(crate) struct LocalClient {
   pub(crate) last_applied: u64,
   pub(crate) local_snapshot_min: u64,
   pub(crate) generation: Option<u64>,
+  pub(crate) last_lease: Option<NodeLease>,
 }
 
 /// Per-engine client state owned by one reactor thread.

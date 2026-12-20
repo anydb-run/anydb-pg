@@ -169,56 +169,62 @@ struct LeasePublishStamp {
   oldest: u64,
 }
 
-/// Applies one worker report, publishing `SYS_NODE_LEASE` asynchronously on `PublishSnapshot`.
-async fn handle_report<B: KvClient>(
-  engine: &EngineCtx<B>,
-  coordinator: &RefCell<NodeCoordinator>,
-  report: CoreReport,
-  lease_stamp: &mut LeasePublishStamp,
-) {
-  match report {
-    CoreReport::PublishSnapshot {
-      core_idx,
-      min_ts,
-      budget,
-      ack_tx,
-    } => {
-      {
-        let mut coord = coordinator.borrow_mut();
-        coord.set_snapshot_min(core_idx, min_ts);
-        coord.flush_summaries();
-      }
-      let result = engine.publish_node_lease(budget).await;
-      let reply = match result {
-        Ok(()) => {
-          lease_stamp.ms = unix_now_ms();
-          lease_stamp.ver = engine.node_applied_control_ts();
-          lease_stamp.oldest = engine.oldest_active_start_ts();
-          let mut coord = coordinator.borrow_mut();
-          coord.flush_summaries();
-          Ok(coord.summary())
-        }
-        Err(err) => Err(err),
-      };
-      let _ = ack_tx.send(reply);
-    }
-    other => {
-      coordinator.borrow_mut().apply_report(other);
-    }
-  }
-}
+type PublishWaiter = (TimeoutBudget, OneshotTx<Result<SnapshotPublishAck>>);
 
-/// Drains all queued worker reports in FIFO order without holding the coordinator borrow across awaits.
+/// Drains queued reports and group-commits pending `PublishSnapshot` waiters.
 async fn drain_report_li<B: KvClient>(
   report_rx: &CoreReportRx,
   engine: &EngineCtx<B>,
   coordinator: &RefCell<NodeCoordinator>,
   lease_stamp: &mut LeasePublishStamp,
+  initial: Option<CoreReport>,
 ) {
-  while let Ok(report) = report_rx.try_recv() {
-    handle_report(engine, coordinator, report, lease_stamp).await;
+  let mut publish_li: Vec<PublishWaiter> = Vec::new();
+  let mut pending_report = initial;
+  while let Some(report) = pending_report.take().or_else(|| report_rx.try_recv().ok()) {
+    match report {
+      CoreReport::PublishSnapshot { core_idx, min_ts, budget, ack_tx } => {
+        coordinator.borrow_mut().set_snapshot_min(core_idx, min_ts);
+        publish_li.push((budget, ack_tx));
+      }
+      other => coordinator.borrow_mut().apply_report(other),
+    }
   }
   coordinator.borrow_mut().flush_summaries();
+  if publish_li.is_empty() {
+    return;
+  }
+  let mut budget = publish_li[0].0;
+  for &(next, _) in &publish_li[1..] {
+    if next.effective_deadline().is_none()
+      || matches!((budget.effective_deadline(), next.effective_deadline()), (Some(c), Some(n)) if n > c)
+    {
+      budget = next;
+    }
+  }
+  match engine.publish_node_lease_returning(budget).await {
+    Ok((lease, generation)) => {
+      lease_stamp.ms = unix_now_ms();
+      lease_stamp.ver = engine.node_applied_control_ts();
+      lease_stamp.oldest = engine.oldest_active_start_ts();
+      let summary = {
+        let mut coord = coordinator.borrow_mut();
+        coord.record_generation(generation);
+        coord.flush_summaries();
+        coord.summary()
+      };
+      let ack = SnapshotPublishAck { summary, lease, generation };
+      for (_, ack_tx) in publish_li {
+        let _ = ack_tx.send(Ok(ack));
+      }
+    }
+    Err(err) => {
+      let msg = err.to_string();
+      for (_, ack_tx) in publish_li {
+        let _ = ack_tx.send(Err(Error::runtime(msg.clone())));
+      }
+    }
+  }
 }
 
 /// Runs the dedicated Infra core until the stop channel closes.
@@ -391,7 +397,7 @@ where
     if done_cnt >= input.worker_cnt {
       break;
     }
-    drain_report_li(&report_rx, &engine, &coordinator, &mut lease_stamp).await;
+    drain_report_li(&report_rx, &engine, &coordinator, &mut lease_stamp, None).await;
     // One select drives CDC, local DDL wakeups, worker reports, shutdown,
     // worker completion and the nearest lease/usage/GC deadline, so the core
     // never runs two independent timers with their own jitter.
@@ -558,14 +564,14 @@ where
       },
       Either::Left(Either::Right(Either::Right(Either::Right(report)))) => match report {
         Ok(report) => {
-          handle_report(&engine, &coordinator, report, &mut lease_stamp).await;
+          drain_report_li(&report_rx, &engine, &coordinator, &mut lease_stamp, Some(report)).await;
         }
         Err(_) => report_open = false,
       },
     }
     cdc::drain_source_invalidation(input.source, &engine, &mut watch)?;
     engine.report_applied_control_ts();
-    drain_report_li(&report_rx, &engine, &coordinator, &mut lease_stamp).await;
+    drain_report_li(&report_rx, &engine, &coordinator, &mut lease_stamp, None).await;
     collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
     drain_usage_batch_mux(&mut usage_batch_mux, &mut collector, &mut mirror);
     drain_storage_rx(&mut storage_rx, &mut collector.storage);

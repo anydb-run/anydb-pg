@@ -25,7 +25,7 @@ use std::{
 };
 
 use anydb_base::{EngineKind, Error as BaseError, LeaseOwnerId, TimeoutBudget, Tso, UsageSlice};
-use anydb_catalog::{CatalogInvalidation, DatabaseMeta};
+use anydb_catalog::{CatalogInvalidation, DatabaseMeta, NodeLease};
 use anydb_cdc::{InvalidationKey, WatchEvent, WatchKind, WatchPayload};
 use anydb_ddl::{GcAdvance, GcQueue, GcRun};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity, UsageSinkSpi};
@@ -535,6 +535,7 @@ thread_local! {
   static CORE_CLIENT_MAP: RefCell<HashMap<usize, CoreClient>> = RefCell::new(HashMap::default());
   static CORE_SNAPSHOT_MAP: RefCell<CoreSnapshotMap> = RefCell::new(HashMap::default());
   static STANDALONE_GEN_MAP: RefCell<HashMap<usize, u64>> = RefCell::new(HashMap::default());
+  static STANDALONE_LEASE_MAP: RefCell<HashMap<usize, NodeLease>> = RefCell::new(HashMap::default());
   static NEXT_SNAPSHOT_SEQ: Cell<u64> = const { Cell::new(1) };
 }
 
@@ -575,16 +576,10 @@ fn notify_snapshot_min(engine_key: usize, min_ts: u64) {
 pub(crate) fn register_node_snapshot(engine_key: usize, reg_id: u64, start_ts: u64) {
   let min_ts = CORE_SNAPSHOT_MAP.with(|map| {
     let mut map = map.borrow_mut();
-    let state = map.entry(engine_key).or_insert_with(|| CoreSnapshotState {
-      entry_li: Vec::new(),
-      bound: false,
-    });
-    if let Some(entry) = state.entry_li.iter_mut().find(|(id, _)| *id == reg_id) {
-      entry.1 = start_ts;
-    } else {
-      state.entry_li.push((reg_id, start_ts));
-    }
-    state.entry_li.iter().map(|(_, ts)| *ts).min().unwrap_or(0)
+    map
+      .entry(engine_key)
+      .or_insert_with(|| CoreSnapshotState::new(false))
+      .insert(reg_id, start_ts)
   });
   notify_snapshot_min(engine_key, min_ts);
 }
@@ -594,9 +589,8 @@ pub(crate) fn release_node_snapshot(engine_key: usize, reg_id: u64) {
   let min_ts = CORE_SNAPSHOT_MAP.with(|map| {
     let mut map = map.borrow_mut();
     let state = map.get_mut(&engine_key)?;
-    state.entry_li.retain(|(id, _)| *id != reg_id);
-    let min_ts = state.entry_li.iter().map(|(_, ts)| *ts).min().unwrap_or(0);
-    if state.entry_li.is_empty() && !state.bound {
+    let min_ts = state.remove(reg_id)?;
+    if state.is_empty() && !state.bound {
       map.remove(&engine_key);
     }
     Some(min_ts)
@@ -637,7 +631,7 @@ pub(crate) fn node_oldest_snapshot_ts(engine_key: usize) -> Option<u64> {
     map
       .borrow()
       .get(&engine_key)
-      .and_then(|state| state.entry_li.iter().map(|(_, ts)| *ts).min())
+      .and_then(CoreSnapshotState::min_ts_opt)
   })
 }
 
@@ -687,13 +681,66 @@ pub(crate) fn local_node_min_with_commit(engine_key: usize, commit_ts: Option<u6
 pub(crate) fn bind_snapshot_slot(engine_key: usize) -> u64 {
   CORE_SNAPSHOT_MAP.with(|map| {
     let mut map = map.borrow_mut();
-    let state = map.entry(engine_key).or_insert_with(|| CoreSnapshotState {
-      entry_li: Vec::new(),
-      bound: true,
-    });
+    let state = map
+      .entry(engine_key)
+      .or_insert_with(|| CoreSnapshotState::new(true));
     state.bound = true;
-    state.entry_li.iter().map(|(_, ts)| *ts).min().unwrap_or(0)
+    state.min_ts()
   })
+}
+
+/// Returns the cached committed `NodeLease` and generation for `engine_key`.
+pub(crate) fn cached_node_lease(engine_key: usize) -> Option<(NodeLease, u64)> {
+  let hit = CORE_CLIENT_MAP.with(|map| {
+    let mut map = map.borrow_mut();
+    let client = map.get_mut(&engine_key)?;
+    Some(match client {
+      CoreClient::Worker(worker) => {
+        if worker.report_tx.is_closed() {
+          return Some(None);
+        }
+        worker.drain_summary();
+        Some((worker.last_lease?, worker.last_summary?.generation?))
+      }
+      CoreClient::Infra(infra) => Some((infra.last_lease?, infra.coord.borrow().generation()?)),
+      CoreClient::Local(local) => Some((local.last_lease?, local.generation?)),
+    })
+  });
+  if let Some(result) = hit {
+    return result;
+  }
+  let lease = STANDALONE_LEASE_MAP.with(|map| map.borrow().get(&engine_key).copied())?;
+  let generation = STANDALONE_GEN_MAP.with(|map| map.borrow().get(&engine_key).copied())?;
+  Some((lease, generation))
+}
+
+/// Updates the cached committed `NodeLease` for `engine_key`.
+pub(crate) fn store_node_lease(engine_key: usize, lease: Option<NodeLease>) {
+  let stored = CORE_CLIENT_MAP.with(|map| {
+    let mut map = map.borrow_mut();
+    let Some(client) = map.get_mut(&engine_key) else {
+      return false;
+    };
+    match client {
+      CoreClient::Worker(worker) => worker.last_lease = lease,
+      CoreClient::Infra(infra) => infra.last_lease = lease,
+      CoreClient::Local(local) => local.last_lease = lease,
+    }
+    true
+  });
+  if !stored {
+    STANDALONE_LEASE_MAP.with(|map| {
+      let mut map = map.borrow_mut();
+      match lease {
+        Some(lease) => {
+          map.insert(engine_key, lease);
+        }
+        None => {
+          map.remove(&engine_key);
+        }
+      }
+    });
+  }
 }
 
 pub(crate) fn with_core_client_mut<R>(
@@ -731,6 +778,9 @@ pub(crate) fn drop_core_client(engine_key: usize) {
     map.borrow_mut().remove(&engine_key);
   });
   STANDALONE_GEN_MAP.with(|tbl| {
+    tbl.borrow_mut().remove(&engine_key);
+  });
+  STANDALONE_LEASE_MAP.with(|tbl| {
     tbl.borrow_mut().remove(&engine_key);
   });
 }

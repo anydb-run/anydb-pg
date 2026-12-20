@@ -8,7 +8,7 @@ use core::{
 use std::{env, rc::Rc, time::Instant};
 
 use anydb_base::{EngineKind, LeaseOwnerId, TimeoutBudget, Tso};
-use anydb_catalog::CatalogInvalidation;
+use anydb_catalog::{CatalogInvalidation, NodeLease};
 use anydb_cdc::{ChangeWatcher, InvalidationKey, WatchWorker};
 use anydb_ddl::{GcAdvance, GcRun};
 use anydb_engine_spi::UsageSinkSpi;
@@ -115,6 +115,14 @@ impl NodeWatermarkSummary {
   }
 }
 
+/// Committed lease and summary returned by a `PublishSnapshot` barrier.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SnapshotPublishAck {
+  pub summary: Option<NodeWatermarkSummary>,
+  pub lease: Option<NodeLease>,
+  pub generation: u64,
+}
+
 /// Worker-to-Infra report carrying watermark, snapshot, lifecycle or generation events.
 pub enum CoreReport {
   /// Consumed control-plane watermark update of one core.
@@ -126,7 +134,7 @@ pub enum CoreReport {
     core_idx: usize,
     min_ts: u64,
     budget: TimeoutBudget,
-    ack_tx: OneshotTx<Result<Option<NodeWatermarkSummary>>>,
+    ack_tx: OneshotTx<Result<SnapshotPublishAck>>,
   },
   /// Worker core exit notification.
   CoreExit { core_idx: usize },

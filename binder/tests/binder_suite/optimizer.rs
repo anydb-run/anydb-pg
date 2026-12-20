@@ -299,7 +299,7 @@ fn variance_stays_local_without_an_exact_wire_encoding() -> Result<(), Error> {
 fn blacklisted_aggregates_stay_local() -> Result<(), Error> {
   let schema = plain_schema()?;
   let case_li = [
-    "SELECT count(DISTINCT id) FROM plain",
+    "SELECT sum(DISTINCT id) FROM plain",
     "SELECT count(*) FILTER (WHERE id > 0) FROM plain",
     "SELECT string_agg(name, ',' ORDER BY id) FROM plain",
   ];

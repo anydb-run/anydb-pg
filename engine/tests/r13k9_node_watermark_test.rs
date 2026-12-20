@@ -12,7 +12,7 @@ use anydb_pg_engine::{
   engine::UserRevoke,
   instance::{
     InvalidationRx,
-    topology::{CoreReport, NodeCoordinator, NodeWatermarkSummary},
+    topology::{CoreReport, NodeCoordinator, NodeWatermarkSummary, SnapshotPublishAck},
   },
   run_topology_with_boot,
 };
@@ -133,7 +133,7 @@ fn coordinator_tracks_oldest_snapshot_and_generation_of_all_cores() -> RuntimeRe
     });
     assert_eq!(coord.oldest_snapshot_ts(), Some(80));
 
-    let (ack_tx, ack_rx) = oneshot::channel::<RuntimeResult<Option<NodeWatermarkSummary>>>();
+    let (ack_tx, ack_rx) = oneshot::channel::<RuntimeResult<SnapshotPublishAck>>();
     coord.apply_report(CoreReport::PublishSnapshot {
       core_idx: 1,
       min_ts: 0,

@@ -12,8 +12,10 @@ use crate::{
   instance::{
     bind_snapshot_slot, engine_key_of,
     infra::{CoreClient, InfraClient, LocalClient, WorkerClient, format_key_hex},
-    insert_core_client, local_node_min, report_client_applied,
-    topology::{CoreReport, CoreReportTx, NodeCoordinator, NodeWatermarkSummary, SummaryRx},
+    insert_core_client, local_node_min, report_client_applied, store_node_lease,
+    topology::{
+      CoreReport, CoreReportTx, NodeCoordinator, SnapshotPublishAck, SummaryRx,
+    },
     with_core_client_mut, with_standalone_gen,
   },
 };
@@ -30,6 +32,7 @@ impl<B: KvClient> EngineCtx<B> {
         last_applied: initial,
         local_snapshot_min,
         generation: None,
+        last_lease: None,
       }),
     );
     NodeCoreSlot { engine_key }
@@ -53,6 +56,7 @@ impl<B: KvClient> EngineCtx<B> {
       engine_key,
       CoreClient::Infra(InfraClient {
         last_applied: initial,
+        last_lease: None,
         coord,
       }),
     );
@@ -78,6 +82,7 @@ impl<B: KvClient> EngineCtx<B> {
       snapshot_seq: 0,
       local_snapshot_min,
       last_summary: None,
+      last_lease: None,
       report_tx,
       summary_rx,
     };
@@ -213,11 +218,17 @@ impl<B: KvClient> EngineCtx<B> {
 
   /// Requests the Infra core to merge this worker's snapshot and publish `SYS_NODE_LEASE`.
   ///
+  /// Returns the committed lease and incarnation generation so the caller can
+  /// verify the snapshot proof without issuing redundant TSO/Get RPCs.
+  ///
   /// # Errors
   ///
   /// Returns an error when the report channel is closed, the acknowledgement is
   /// dropped, or the Infra core fails to publish the lease.
-  pub(crate) async fn publish_worker_snapshot(&self, budget: TimeoutBudget) -> Result<()> {
+  pub(crate) async fn publish_worker_snapshot(
+    &self,
+    budget: TimeoutBudget,
+  ) -> Result<(Option<NodeLease>, u64)> {
     let engine_key = engine_key_of(self);
     let req = with_core_client_mut(engine_key, |slot| match slot {
       Some(CoreClient::Worker(worker)) => {
@@ -233,7 +244,7 @@ impl<B: KvClient> EngineCtx<B> {
       _ => None,
     });
     let Some((report_tx, core_idx, pending_wm, min_ts, sent_seq)) = req else {
-      return self.publish_node_lease(budget).await;
+      return self.publish_node_lease_returning(budget).await;
     };
     if let Some(ts) = pending_wm {
       report_tx
@@ -241,7 +252,7 @@ impl<B: KvClient> EngineCtx<B> {
         .await
         .map_err(|_| Error::runtime("node watermark report channel closed"))?;
     }
-    let (ack_tx, ack_rx) = oneshot::channel::<Result<Option<NodeWatermarkSummary>>>();
+    let (ack_tx, ack_rx) = oneshot::channel::<Result<SnapshotPublishAck>>();
     report_tx
       .send(CoreReport::PublishSnapshot {
         core_idx,
@@ -251,14 +262,26 @@ impl<B: KvClient> EngineCtx<B> {
       })
       .await
       .map_err(|_| Error::runtime("node snapshot publish channel closed"))?;
-    let summary = ack_rx
+    let ack = ack_rx
       .await
       .map_err(|_| Error::runtime("node snapshot publish ack channel closed"))??;
+    if let Some(lease) = ack.lease {
+      let tso_now = lease.expire_ts_ms.saturating_sub(NODE_LEASE_TTL_MS);
+      self
+        .lease
+        .tso_wall_offset_ms
+        .set(tso_now as i64 - now_ms() as i64);
+      let _ = self.lease.schema_validator.observe_lease(&lease, tso_now);
+    } else {
+      self.lease.schema_validator.expire_lease();
+    }
     with_core_client_mut(engine_key, |slot| {
       if let Some(CoreClient::Worker(worker)) = slot {
-        if let Some(summary) = summary {
+        if let Some(mut summary) = ack.summary {
+          summary.generation = Some(summary.generation.map_or(ack.generation, |cur| cur.max(ack.generation)));
           worker.last_summary = Some(summary);
         }
+        worker.last_lease = ack.lease;
         worker.drain_summary();
         if pending_wm.is_some() && worker.pending_watermark == pending_wm {
           worker.pending_watermark = None;
@@ -268,7 +291,7 @@ impl<B: KvClient> EngineCtx<B> {
         }
       }
     });
-    Ok(())
+    Ok((ack.lease, ack.generation))
   }
 
   /// Publishes this core's latest applied control watermark to its coordinator.
@@ -324,11 +347,19 @@ impl<B: KvClient> EngineCtx<B> {
   ///
   /// Returns the catalog lease-store failure.
   pub async fn publish_node_lease(&self, budget: TimeoutBudget) -> Result<()> {
+    self.publish_node_lease_returning(budget).await.map(|_| ())
+  }
+
+  /// Publishes `SYS_NODE_LEASE` and returns the committed row plus incarnation generation.
+  pub(crate) async fn publish_node_lease_returning(
+    &self,
+    budget: TimeoutBudget,
+  ) -> Result<(Option<NodeLease>, u64)> {
     let node_id = self.node_id;
     // Bump the durable incarnation generation once per process lifetime, so a
     // restart invalidates every lease or snapshot proof from the previous
     // incarnation even though the deterministic node owner bytes are reused.
-    let _generation = self.ensure_node_generation(budget).await?;
+    let generation = self.ensure_node_generation(budget).await?;
     let template = NodeLease {
       node_id,
       owner_id: LeaseOwnerId::new(self.node_owner_raw()),
@@ -341,6 +372,7 @@ impl<B: KvClient> EngineCtx<B> {
       .kv
       .upsert_node_lease(template, NODE_LEASE_TTL_MS, budget)
       .await?;
+    store_node_lease(engine_key_of(self), committed);
     let Some(lease) = committed else {
       // Another incarnation owns a live lease for this node id or the CAS lost
       // the race, so no heartbeat was committed. The zero-RPC proof must expire
@@ -353,7 +385,7 @@ impl<B: KvClient> EngineCtx<B> {
         .borrow_mut()
         .node_lease_li
         .retain(|lease| lease.node_id != node_id);
-      return Ok(());
+      return Ok((None, generation));
     };
     // Derive the TSO physical timestamp stamped onto `lease` without issuing a
     // second TSO RPC, keeping each heartbeat at 1 TSO + 1 Get + 1 CAS Put.
@@ -373,7 +405,7 @@ impl<B: KvClient> EngineCtx<B> {
       view.node_lease_li.retain(|lease| lease.node_id != node_id);
       view.node_lease_li.push(lease);
     }
-    Ok(())
+    Ok((Some(lease), generation))
   }
 
   /// Refreshes the coordination cache from `SYS_NODE_LEASE` and `SYS_REPL_SLOT`.

@@ -18,8 +18,8 @@ pub fn resolve_type_and_elem(text: &str) -> Option<(SqlType, Option<SqlType>)> {
   let parsed = parse_type(text).ok()?;
   let ty = parsed.type_name();
   let mut part_li = Vec::new();
-  for &id in parsed.arena.list_slice(ty.name) {
-    let Node::Ident(ident) = parsed.arena.node(id) else {
+  for &id in parsed.arena().list_slice(ty.name) {
+    let Node::Ident(ident) = parsed.arena().node(id) else {
       return None;
     };
     part_li.push(ident.as_str());

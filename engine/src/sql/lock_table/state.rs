@@ -334,20 +334,24 @@ impl<B: KvClient> EmbedSqlSession<B> {
   pub(in crate::sql) fn release_table_locks(&self) {
     let engine_key = Rc::as_ptr(&self.engine) as usize;
     let session = self.advisory_session();
-    let has_durable = TABLE_LOCKS.with(|cell| {
+    let (present, has_durable) = TABLE_LOCKS.with(|cell| {
       let mut map = cell.borrow_mut();
       let Some(state) = map.get_mut(&(engine_key, session)) else {
-        return false;
+        return (false, false);
       };
       state.held.clear();
       state.savepoints.clear();
       state.epoch.clear();
       let has_durable = !state.durable.is_empty();
-      state.orphan = has_durable;
-      has_durable
+      if has_durable {
+        state.orphan = true;
+      } else {
+        map.remove(&(engine_key, session));
+      }
+      (true, has_durable)
     });
-    if !has_durable {
-      prune_session(engine_key, session);
+    if !present || !has_durable {
+      return;
     }
     let wake = Rc::clone(&self.engine.cluster.lock_wake);
     if try_current_driver().is_some() {
@@ -357,18 +361,16 @@ impl<B: KvClient> EmbedSqlSession<B> {
       let catalog = Rc::clone(&self.engine.catalog.kv);
       let owner = self.engine.cluster.advisory.owner_id();
       spawn_local(async move {
-        if has_durable {
-          let (_, err) = reconcile_session(
-            catalog.as_ref(),
-            engine_key,
-            session,
-            owner,
-            TimeoutBudget::empty(),
-          )
-          .await;
-          if let Some(err) = err {
-            log::warn!("table lock disconnect release failed: {}", err.message);
-          }
+        let (_, err) = reconcile_session(
+          catalog.as_ref(),
+          engine_key,
+          session,
+          owner,
+          TimeoutBudget::empty(),
+        )
+        .await;
+        if let Some(err) = err {
+          log::warn!("table lock disconnect release failed: {}", err.message);
         }
         if let Err(err) = catalog
           .flush_table_lock_pending(TimeoutBudget::empty())
@@ -382,9 +384,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     }
     // Without a reactor the orphan entry is retried best-effort by the next
     // statement on this core and reclaimed by the node lease if none runs.
-    if has_durable {
-      wake.signal();
-    }
+    wake.signal();
   }
 
   /// Releases every held table lock durably at a transaction boundary.

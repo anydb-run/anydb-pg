@@ -12,21 +12,25 @@ use crate::tier2::{DeferredFireReq, SetConstraintsReq, parse_set_constraints_sql
 
 impl<B: KvClient> EmbedSqlSession<B> {
   pub(super) async fn release_xact_advisory(&self) {
-    if let Err(err) = self
+    let session = self.advisory_session();
+    if !self.engine.has_xact_advisory_lock(session) {
+      return;
+    }
+    let org = self.identity.auth.org_id.get();
+    let db = self.identity.auth.db_id.get();
+    match self
       .engine
       .cluster
       .advisory
-      .release_transaction(
-        self.identity.auth.org_id.get(),
-        self.identity.auth.db_id.get(),
-        self.advisory_session(),
-        TimeoutBudget::empty(),
-      )
+      .release_transaction(org, db, session, TimeoutBudget::empty())
       .await
     {
-      // Teardown must still wake local waiters; the durable rows are reaped by
-      // the advisory sweep when the release cannot reach storage.
-      log::warn!("transaction advisory release failed: {err}");
+      Ok(()) => self.engine.finish_xact_advisory(org, db, session),
+      Err(err) => {
+        // Teardown must still wake local waiters; the durable rows are reaped by
+        // the advisory sweep when the release cannot reach storage.
+        log::warn!("transaction advisory release failed: {err}");
+      }
     }
     self.engine.cluster.lock_wake.signal();
   }

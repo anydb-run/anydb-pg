@@ -16,8 +16,8 @@ pub(crate) fn resolve_exact_type_and_elem(raw: &str) -> Option<ResolvedType> {
   let parsed = anydb_pg_parser::parse_type(raw).ok()?;
   let ty = parsed.type_name();
   let mut part_li = Vec::new();
-  for &id in parsed.arena.list_slice(ty.name) {
-    let Node::Ident(ident) = parsed.arena.node(id) else {
+  for &id in parsed.arena().list_slice(ty.name) {
+    let Node::Ident(ident) = parsed.arena().node(id) else {
       return None;
     };
     part_li.push(ident.as_str());
