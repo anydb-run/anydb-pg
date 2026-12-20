@@ -1,7 +1,8 @@
 //! Org, role, database and usage administration.
 
-use anydb_admin_core::TiKvAdminPlane;
+use anydb_admin_core::{AdminIdentity, Error as AdminError, GroupAdminSpi, TiKvAdminPlane};
 use anydb_org::{DEFAULT_ORG, seed_org_id};
+use anydb_runtime::Error as RuntimeError;
 
 use super::*;
 use crate::{repl::EmbedReplSlotView, sql::pinned, tier2::view_trigger_rel_id};
@@ -20,6 +21,34 @@ impl<B: KvClient> EngineCtx<B> {
       DEFAULT_ORG,
     )
     .with_engine(EngineKind::Pg, self.backend.clone())
+  }
+
+  /// Idempotently seeds the built-in default CPU groups in `<prefix>_sys`.
+  ///
+  /// Existing operator-tuned limits are preserved. A retryable storage conflict
+  /// stays wrapped in `Error::Kv` so concurrent core boots can retry cleanly.
+  ///
+  /// # Errors
+  ///
+  /// Returns the control-plane storage or validation failure.
+  pub async fn init_default_cpu_groups(&self) -> Result<()> {
+    let identity = AdminIdentity {
+      org_id: seed_org_id(DEFAULT_ORG),
+      org_name: DEFAULT_ORG.to_owned(),
+      role_id: RoleId::new(1),
+      role_name: String::from("system"),
+      user_id: None,
+      scope: RoleScope::ClusterSuperuser,
+      platform: true,
+    };
+    self
+      .admin_plane()
+      .init_default_groups(&identity, TimeoutBudget::empty())
+      .await
+      .map_err(|err| match err {
+        AdminError::Kv(err) => err.into(),
+        other => RuntimeError::Runtime(Box::new(other.to_string())),
+      })
   }
 
   /// Whether `login` is frozen inside `org_id`.

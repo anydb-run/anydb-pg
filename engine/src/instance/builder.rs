@@ -183,6 +183,7 @@ pub(crate) async fn bootstrap_default_catalog<B: KvClient>(engine: &EngineCtx<B>
 /// same deterministic create race, so the retry observes its committed row.
 fn is_bootstrap_conflict(err: &Error) -> bool {
   match err {
+    Error::Kv(err) => err.is_retryable() || matches!(err.as_ref(), KvError::AlreadyExist),
     Error::Catalog(err) => match err.as_ref() {
       CatalogError::Kv(err) => err.is_retryable() || matches!(err, KvError::AlreadyExist),
       other => other.is_retryable(),
@@ -223,6 +224,7 @@ async fn seed_default_catalog<B: KvClient>(engine: &EngineCtx<B>) -> Result<()> 
     role.set_scram_verifier(Some(secret.encode().into_bytes()));
     engine.alter_role(&role).await?;
   }
+  pinned(|| engine.init_default_cpu_groups()).await?;
   Ok(())
 }
 

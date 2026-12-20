@@ -312,6 +312,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     // `/test` alongside the default org database.
     pinned(|| engine.ensure_database(org.org_id, DEFAULT_PG_DATABASE, role.role_id)).await?;
     pinned(|| engine.ensure_database(org.org_id, DEFAULT_TEST_DATABASE, role.role_id)).await?;
+    pinned(|| engine.init_default_cpu_groups()).await?;
     let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(DEFAULT_ORG))?;
     let default_auth = session_auth(&org, &database, &role);
     let default_bypass_rls = role.bypass_rls;
