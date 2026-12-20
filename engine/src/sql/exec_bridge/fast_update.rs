@@ -177,6 +177,7 @@ fn is_fast_update_retryable(err: &StoreError) -> bool {
     StoreError::Serialization(_)
       | StoreError::Kv(
         KvError::Conflict
+          | KvError::WriteConflict { .. }
           | KvError::KeyLocked(_)
           | KvError::Deadlock
           | KvError::CommitTsExpired
@@ -298,12 +299,9 @@ async fn execute_update_optimistic<B: KvClient>(
   if !txn.isolation().is_read_committed() {
     return Ok(None);
   }
-  let row_val_li = match fast
-    .store
-    .get_projected_row(&mut txn, handle, &fast.projection)
-    .await
-  {
-    Ok(row_val_li) => row_val_li,
+  let key = fast.store.row_key(handle);
+  let raw = match txn.get(&key).await {
+    Ok(raw) => raw,
     Err(err) if is_fast_update_retryable(&err) => {
       // A read conflict leaves no write behind; discard the snapshot and
       // replay against a fresh pessimistic transaction.
@@ -313,17 +311,29 @@ async fn execute_update_optimistic<B: KvClient>(
     }
     Err(err) => return Err(store_error_diag(err)),
   };
-  let Some(row_val_li) = row_val_li else {
+  let Some(raw) = raw else {
     return Ok(Some(PointUpdateOutcome::none(false)));
   };
+  let row_val_li = fast
+    .store
+    .decode_projected(&raw, &fast.projection)
+    .map_err(store_error_diag)?;
   let Some(new_value_li) = apply_assignments(ctx, fast, plan_ref, slot, row_val_li)? else {
     return Ok(Some(PointUpdateOutcome::none(false)));
   };
-  fast
+  // Pass the raw payload already read above to skip a redundant point read.
+  if let Err(err) = fast
     .store
-    .update(&mut txn, handle, &new_value_li)
+    .update_with_old(&mut txn, handle, &new_value_li, Some(&raw))
     .await
-    .map_err(store_error_diag)?;
+  {
+    if is_fast_update_retryable(&err) {
+      let _ = txn.rollback().await;
+      drop(txn);
+      return execute_update_pessimistic(ctx, fast, plan_ref, slot, handle, schema_fence).await;
+    }
+    return Err(store_error_diag(err));
+  }
   if let Err(err) = cpu::checkpoint() {
     let _ = txn.rollback().await;
     return Err(cpu_diag(err));
@@ -438,6 +448,11 @@ async fn execute_update_pessimistic<B: KvClient>(
       .await
     {
       let _ = txn.rollback().await;
+      if is_fast_update_retryable(&err) && attempt < MAX_FAST_UPDATE_RETRY {
+        sleep(fast_update_backoff(attempt)).await;
+        attempt += 1;
+        continue;
+      }
       return Err(store_error_diag(err));
     }
     if let Err(err) = cpu::checkpoint() {

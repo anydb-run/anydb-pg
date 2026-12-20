@@ -5,7 +5,7 @@
 //! lets a cache hit skip the splitter, the compiler and the generic row
 //! pipeline. An autocommit statement can even skip the transaction entirely.
 use anydb_exec::predicate_holds_env;
-use anydb_kv::{GetReq, KvClient};
+use anydb_kv::{GetReq, KvClient, KvError};
 use anydb_plan::{CatalogView, StmtKind};
 use anydb_sql_dialect::NoSysView;
 
@@ -468,25 +468,63 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
     return Ok(Some(Vec::new()));
   }
   let backend = engine.kv_backend();
-  let ts = backend
-    .tso()
-    .await
-    .map_err(|err| store_error_diag(err.into()))?;
-  // One snapshot round trip answers every key of an `IN` list.
-  let raw_li = backend
-    .get(GetReq {
-      key_li: handle_li
-        .iter()
-        .map(|handle| fast.store.row_key(handle))
-        .collect(),
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: None,
-    })
-    .await
-    .map_err(|err| store_error_diag(err.into()))?;
+  // A single-key leader point read skips PD TSO by probing at `u64::MAX`.
+  // When that key carries an active lock, `get_one` returns `KeyLocked`
+  // without invoking `CheckTxnStatus(u64::MAX)` so we fetch a real timestamp
+  // and retry through normal lock resolution.
+  let raw_li = if let [handle] = handle_li.as_slice() {
+    match backend
+      .get(GetReq {
+        key_li: vec![fast.store.row_key(handle)],
+        ts: u64::MAX,
+        mode: ReadMode::Leader,
+        budget,
+        now: Instant::now(),
+        request_source: None,
+      })
+      .await
+    {
+      Ok(raw_li) => raw_li,
+      Err(KvError::KeyLocked(_)) => {
+        let ts = backend
+          .tso()
+          .await
+          .map_err(|err| store_error_diag(err.into()))?;
+        backend
+          .get(GetReq {
+            key_li: vec![fast.store.row_key(handle)],
+            ts,
+            mode: ReadMode::Leader,
+            budget,
+            now: Instant::now(),
+            request_source: None,
+          })
+          .await
+          .map_err(|err| store_error_diag(err.into()))?
+      }
+      Err(err) => return Err(store_error_diag(err.into())),
+    }
+  } else {
+    let ts = backend
+      .tso()
+      .await
+      .map_err(|err| store_error_diag(err.into()))?;
+    // One snapshot round trip answers every key of an `IN` list.
+    backend
+      .get(GetReq {
+        key_li: handle_li
+          .iter()
+          .map(|handle| fast.store.row_key(handle))
+          .collect(),
+        ts,
+        mode: ReadMode::Leader,
+        budget,
+        now: Instant::now(),
+        request_source: None,
+      })
+      .await
+      .map_err(|err| store_error_diag(err.into()))?
+  };
   let env: EvalEnv<'_, NoSysView> = EvalEnv {
     host: None,
     policy: dialect_policy::<PgDialect>(),

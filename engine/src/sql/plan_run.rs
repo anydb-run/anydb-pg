@@ -254,6 +254,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
             ))
           }
           Some(PlanNode::Update(_)) => {
+            // An implicit extended-query pipeline sets `state = InTransaction`
+            // via `begin_simple_batch` while keeping `self.txn.explicit == false`.
+            // Only an explicit `BEGIN` block or a pipeline that already opened
+            // a transaction must lock rows and defer commit to `Sync`.
+            let locked_update = self.txn.explicit || !fresh_txn;
             let fast_out = match point_update.as_ref() {
               Some(fast) => {
                 execute_point_update_fast(
@@ -261,7 +266,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
                   fast,
                   &plan,
                   &param_li,
-                  explicit,
+                  locked_update,
                   FastFence {
                     fence: schema_fence,
                     armed: fence_armed,
@@ -481,6 +486,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
               }
             }
           } else {
+            // A standalone implicit extended-query point update commits in place;
+            // drop the completed handle so `Sync` does not commit it again.
+            if fast_committed.get() {
+              self.txn.shared = None;
+            }
             self.apply_guc_write_li(guc_write_li, budget).await?;
           }
           self.env.metric.record_request();
