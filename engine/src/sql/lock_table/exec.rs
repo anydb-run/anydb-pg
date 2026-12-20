@@ -19,7 +19,11 @@ use hio_sync::AbortToken;
 use ihash::HashMap;
 
 use super::{
-  super::{prelude::*, text::ast_writes, *},
+  super::{
+    prelude::*,
+    text::{ast_writes, is_ddl_stmt},
+    *,
+  },
   collect::statement_lock_reqs,
   state::{TableLockKey, local_add_mode, local_has_mode, mode_rank},
 };
@@ -417,10 +421,58 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let budget = arm_lock_budget(budget, lock_ms);
     let access_share_rank = mode_rank(TableLockMode::AccessShare);
     let access_share_mask = 1_u8 << access_share_rank;
-    let autocommit_read_only = self.txn.state == TransactionStatus::Idle
+    let weak_mode_mask = access_share_mask
+      | (1_u8 << mode_rank(TableLockMode::RowShare))
+      | (1_u8 << mode_rank(TableLockMode::RowExclusive));
+    let autocommit = self.txn.state == TransactionStatus::Idle
       && !self.txn.explicit
-      && !ast_writes(parsed, stmt_id)
-      && !select_has_into(parsed, stmt_id);
+      && !select_has_into(parsed, stmt_id)
+      && !is_ddl_stmt(parsed.stmt(stmt_id));
+    let autocommit_read_only = autocommit && !ast_writes(parsed, stmt_id);
+    if autocommit {
+      self.engine.sync_worker_lease_from_summary();
+    }
+    let autocommit_weak_clear = autocommit
+      && !req_li.is_empty()
+      && req_li.iter().all(|((org_id, db_id, table_id), _, mode_mask)| {
+        if *mode_mask & !weak_mode_mask != 0 {
+          return false;
+        }
+        let key = (*org_id, *db_id, *table_id);
+        let scope = TableLockScope {
+          org_id: *org_id,
+          db_id: *db_id,
+          table_id: *table_id,
+        };
+        let mut bits = *mode_mask;
+        while bits != 0 {
+          let rank = bits.trailing_zeros() as u8;
+          bits &= bits - 1;
+          if local_has_mode(engine_key, session, key, rank) {
+            continue;
+          }
+          if !self
+            .engine
+            .catalog
+            .kv
+            .can_skip_durable_weak_table_lock(scope, rank)
+          {
+            return false;
+          }
+        }
+        true
+      });
+    if autocommit_weak_clear {
+      if cancel.as_ref().is_some_and(AbortToken::is_aborted) {
+        return Err(lock_cancel_diag());
+      }
+      if let Some(kind) = budget.expired_kind(Instant::now())
+        && let Some((_, rel_name, _)) = req_li.first()
+      {
+        return Err(lock_timeout_diag(kind, rel_name));
+      }
+      return Ok(());
+    }
     for ((org_id, db_id, table_id), name, mut mode_mask) in req_li {
       let key = (org_id, db_id, table_id);
       if autocommit_read_only && mode_mask == access_share_mask {

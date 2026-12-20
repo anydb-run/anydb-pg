@@ -98,6 +98,8 @@ mod r7e5n_exists_prefix_lookup;
 mod r8p1_physical_order;
 #[path = "sql/r22p1_stats_zero_rpc.rs"]
 mod r22p1_stats_zero_rpc;
+#[path = "sql/r22p2_autocommit_weak_lock_1pc.rs"]
+mod r22p2_autocommit_weak_lock_1pc;
 #[path = "sql/r9p12_stats_cache_and_client.rs"]
 mod r9p12_stats_cache_and_client;
 #[path = "sql/r9p1_pk_range_strinc.rs"]
