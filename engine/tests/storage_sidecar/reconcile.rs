@@ -2,6 +2,30 @@
 
 use super::*;
 
+#[cfg(feature = "pgvector")]
+type SidecarValue = (Vec<u8>, Vec<u8>);
+
+#[cfg(feature = "pgvector")]
+async fn commit_sidecar_values(
+  engine: &support::MockEngine,
+  owner: u64,
+  prefix: &[u8],
+  value_li: &[SidecarValue],
+) -> Result<UsageDelta, TestError> {
+  let cfg = SqlTxnCfg::new()
+    .with_budget(TimeoutBudget::empty())
+    .with_owner(Some(owner));
+  let mut txn = SqlTxn::begin(engine.kv_backend(), cfg)
+    .await
+    .map_err(|err| err.to_string())?;
+  txn.track_sidecar_prefix(prefix);
+  for (key, value) in value_li {
+    txn.put(key, value).map_err(|err| err.to_string())?;
+  }
+  let outcome = txn.commit().await.map_err(|err| err.to_string())?;
+  Ok(outcome.usage)
+}
+
 #[test]
 fn gin_interleaved_transactions_keep_db_balance_and_zero_owner_keys() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {

@@ -9,7 +9,10 @@
 
 use std::time::Instant;
 
-use anydb_base::{ColId, DatabaseId, KeyBound, OrgId, TableId, TimeoutBudget, TimeoutKind};
+use anydb_base::{
+  ColId, DatabaseId, EngineKind, KeyBound, KeyspaceSlot, OrgId, TableId, TimeoutBudget,
+  TimeoutKind,
+};
 use anydb_catalog::TableMeta;
 use anydb_ddl::{Error as DdlError, GcQueue, GcTask, SchemaEpoch, physical_range_li};
 use anydb_engine_spi::DestroyHost;
@@ -120,7 +123,7 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
       None,
       physical_range_li(phys_table_id),
     );
-    task.stamp_keyspace(backend.keyspace());
+    task.stamp_keyspace(backend.keyspace(), KeyspaceSlot::Engine(EngineKind::Pg));
     // The queue is stateless; a local instance avoids holding the engine's
     // `RefCell` borrow across the storage round trip.
     let queue = GcQueue::new();

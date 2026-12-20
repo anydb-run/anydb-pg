@@ -552,6 +552,7 @@ async fn run_advisory<B: KvClient>(
       };
       let id = advisory_lock_id(key);
       let req = advisory_req(scope, id, mode, shared);
+      let was_empty = manager.held_cnt() == 0;
       let granted = if blocking {
         match cancel {
           Some(token) => {
@@ -573,8 +574,10 @@ async fn run_advisory<B: KvClient>(
           .map_err(advisory_error)?
       };
       Ok(if granted {
-        // A fresh hold is the only edge that needs the renewal loop to run.
-        activity.notify_one();
+        // Only the 0 -> >0 edge needs to wake the idle renewal loop.
+        if was_empty && manager.held_cnt() > 0 {
+          activity.notify_one();
+        }
         AdvisoryReply::Granted
       } else {
         AdvisoryReply::Denied
@@ -583,23 +586,28 @@ async fn run_advisory<B: KvClient>(
     AdvisoryOp::Unlock { key, shared } => {
       let id = advisory_lock_id(key);
       let req = advisory_req(scope, id, LockMode::Session, shared);
+      let was_held = manager.held_cnt() > 0;
       let released = manager
         .release(req, scope.budget)
         .await
         .map_err(advisory_error)?;
       wake.signal();
-      // A release may drop the held count back to zero, letting the renewal
-      // loop park instead of waking on a stale deadline.
-      activity.notify_one();
+      // Only the >0 -> 0 edge needs to wake the renewal loop so it can park.
+      if was_held && manager.held_cnt() == 0 {
+        activity.notify_one();
+      }
       Ok(AdvisoryReply::Unlocked(released))
     }
     AdvisoryOp::UnlockAll => {
+      let was_held = manager.held_cnt() > 0;
       manager
         .release_session(scope.org.get(), scope.db.get(), scope.session, scope.budget)
         .await
         .map_err(advisory_error)?;
       wake.signal();
-      activity.notify_one();
+      if was_held && manager.held_cnt() == 0 {
+        activity.notify_one();
+      }
       Ok(AdvisoryReply::Unlocked(true))
     }
   }

@@ -3,6 +3,7 @@
 use std::rc::Rc;
 
 use anydb_kv::KvClient;
+use anydb_pg_sysview::{CatalogKind, RelSource, RelationSpec};
 
 use super::{prelude::*, *};
 
@@ -209,10 +210,10 @@ pub(super) fn expr_is_const(plan: &PlanRef<'_>, id: ExprId) -> bool {
   }
 }
 
-pub(super) fn is_attrelid_col(ir: &ExprIr<'_>, mut expr_id: ExprId) -> bool {
+pub(super) fn is_sys_key_col(ir: &ExprIr<'_>, mut expr_id: ExprId, key_slot: u32) -> bool {
   while let Some(node) = ir.node(expr_id) {
     match node {
-      ExprNode::Column(0) => return true,
+      ExprNode::Column(slot) => return *slot == key_slot,
       ExprNode::Cast {
         arg,
         to:
@@ -228,6 +229,17 @@ pub(super) fn is_attrelid_col(ir: &ExprIr<'_>, mut expr_id: ExprId) -> bool {
     }
   }
   false
+}
+
+/// Returns the column slot supporting equality point lookup for a virtual
+/// relation, driven by [`RelationSpec`] metadata instead of hardcoded OIDs.
+fn sys_view_point_key_slot(spec: &RelationSpec) -> Option<u32> {
+  match spec.source {
+    RelSource::Catalog(CatalogKind::Attribute) => {
+      u32::try_from(spec.column_index("attrelid")?).ok()
+    }
+    _ => None,
+  }
 }
 
 pub(super) fn collect_scan_pred_li(
@@ -286,11 +298,12 @@ pub(super) fn collect_conjunct_li(ir: &ExprIr<'_>, pred_li: &[ExprId]) -> Vec<Ex
   out
 }
 
-/// Extracts an equality point lookup on the leading `attrelid` column.
-pub(super) fn extract_sys_attrelid<B: KvClient>(
+/// Extracts an equality point lookup on the metadata-declared key column slot.
+pub(super) fn extract_sys_key_u32<B: KvClient>(
   plan: &PlanRef<'_>,
   scan_id: PlanId,
   scan_filter: Option<ExprId>,
+  key_slot: u32,
   slot: &SlotValue,
   env: EvalEnv<'_, PgQueryProvider<B>>,
 ) -> Option<u32> {
@@ -304,9 +317,9 @@ pub(super) fn extract_sys_attrelid<B: KvClient>(
     else {
       continue;
     };
-    let val_expr = if is_attrelid_col(&plan.expr, *left) {
+    let val_expr = if is_sys_key_col(&plan.expr, *left, key_slot) {
       *right
-    } else if is_attrelid_col(&plan.expr, *right) {
+    } else if is_sys_key_col(&plan.expr, *right, key_slot) {
       *left
     } else {
       continue;
@@ -333,9 +346,7 @@ pub(super) fn build_sys_scan_exec<B: KvClient>(
   let Some(spec) = relation_by_oid(cfg.scan.view_id) else {
     return Err(ExecError::Invalid("virtual relation is not registered"));
   };
-  // `pg_attribute` supports an `attrelid` equality point lookup; every other
-  // virtual relation streams in full.
-  let attrelid = if cfg.scan.view_id == 1_249 {
+  let attrelid = if let Some(key_slot) = sys_view_point_key_slot(spec) {
     let plan_ref = PlanIr::as_ref(cfg.plan_rc);
     let eval_slot = SlotValue {
       param_li: cfg.param_owned.to_vec(),
@@ -349,7 +360,14 @@ pub(super) fn build_sys_scan_exec<B: KvClient>(
         .effect
         .or_else(|| cfg.sys_host.as_ref().and_then(|host| host.effect())),
     };
-    extract_sys_attrelid(&plan_ref, cfg.scan_id, cfg.scan.filter, &eval_slot, env)
+    extract_sys_key_u32(
+      &plan_ref,
+      cfg.scan_id,
+      cfg.scan.filter,
+      key_slot,
+      &eval_slot,
+      env,
+    )
   } else {
     None
   };

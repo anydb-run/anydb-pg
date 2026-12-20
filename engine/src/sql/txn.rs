@@ -118,8 +118,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
   /// Marks the backend active and applies the per-statement cluster hooks.
   ///
   /// Both simple and extended query execution go through this path, so
-  /// `pg_stat_activity`, advisory renewal and cancel delivery observe the same
-  /// state transitions.
+  /// `pg_stat_activity` and cancel delivery observe the same state transitions.
   pub(super) async fn begin_execution(
     &mut self,
     session_pid: u32,
@@ -169,15 +168,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
       self
         .engine
         .refresh_cluster_view(budget)
-        .await
-        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-    }
-    if self.engine.cluster.advisory.held_cnt() > 0 {
-      self
-        .engine
-        .cluster
-        .advisory
-        .renew_all(budget)
         .await
         .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     }

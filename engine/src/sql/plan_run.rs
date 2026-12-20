@@ -209,6 +209,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         && self.default_isolation_level().is_read_committed()
         && matches!(plan.node(plan.root()), Some(PlanNode::Project { .. }))
         && let Some(fast) = point_fast.as_ref()
+        && fast.lock.is_none()
       {
         check_plan_table_priv(
           &self.engine,
@@ -366,18 +367,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
         match plan.node(root) {
           Some(PlanNode::Ddl(_)) => Ok((Vec::new(), 0usize, String::new(), 0u64, None, None, None)),
           Some(PlanNode::Explain(node)) => {
-            let text =
-              pinned(|| execute_explain(&bridge, &plan, &node.option_li, node.input, param_li))
-                .await?;
-            Ok((
-              Vec::new(),
-              0usize,
-              String::from("EXPLAIN"),
-              0u64,
-              Some(text),
-              None,
-              None,
-            ))
+            let text = pinned(|| execute_explain(&bridge, &plan, &node.option_li, node.input, param_li.clone())).await?;
+            let text = PointSelectFastPlan::annotate_explain(&bridge, &plan, &node.option_li, node.input, &param_li, text);
+            Ok((Vec::new(), 0usize, String::from("EXPLAIN"), 0u64, Some(text), None, None))
           }
           Some(PlanNode::Update(_)) => {
             // An implicit extended-query pipeline sets `state = InTransaction`

@@ -644,6 +644,13 @@ impl<B: KvClient> EngineCtx<B> {
     &self.runtime.plan_cache
   }
 
+  /// Number of entries currently stored in the shared plan cache (test hook).
+  #[doc(hidden)]
+  #[inline]
+  pub fn plan_cache_len(&self) -> usize {
+    self.runtime.plan_cache.borrow().len()
+  }
+
   /// Generation counter incremented whenever the shared plan cache is cleared.
   #[inline]
   pub(crate) fn plan_cache_gen(&self) -> u64 {
@@ -667,7 +674,8 @@ impl<B: KvClient> EngineCtx<B> {
   }
 
   /// Drops every cached plan of this core.
-  pub(crate) fn clear_plan_cache(&self) {
+  #[doc(hidden)]
+  pub fn clear_plan_cache(&self) {
     self.runtime.plan_cache.borrow_mut().clear();
     self
       .runtime

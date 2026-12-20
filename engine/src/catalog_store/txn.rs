@@ -10,7 +10,7 @@
 
 use std::time::Instant;
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{EngineKind, KeyspaceSlot, TimeoutBudget};
 use anydb_catalog::{
   Catalog, CatalogNameKind, Error as AnydbCatalogError, ObjHeader, SchemaDiffKind,
   SchemaPublishReq, SchemaVerState, TableExtList, TableKey, TableMeta, commit_mutation_li_at,
@@ -245,7 +245,7 @@ pub(super) fn push_open_task(
   keyspace: &KeyspaceCodec,
   task: &mut GcTask,
 ) -> Result<()> {
-  task.stamp_keyspace(keyspace);
+  task.stamp_keyspace(keyspace, KeyspaceSlot::Engine(EngineKind::Pg));
   let key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
   mutation_li.push(MutationEntry::put(&key, &task.encode()?).with_assertion(Assertion::NotExist));
   Ok(())

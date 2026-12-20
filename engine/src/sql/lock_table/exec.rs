@@ -3,7 +3,9 @@
 use std::{rc::Rc, time::Duration};
 
 use anydb_base::TimeoutKind;
-use anydb_catalog::{LockWake, MeshLockWake, TableLockAcquire, TableLockHolderId, TableLockScope};
+use anydb_catalog::{
+  LeaseOwnerKind, LockWake, MeshLockWake, TableLockAcquire, TableLockHolderId, TableLockScope,
+};
 use anydb_kv::KvClient;
 use anydb_pg_err::{
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_QUERY_CANCELED,
@@ -162,7 +164,13 @@ async fn acquire_lock<B: KvClient>(
     let (outcome, epoch) = match engine
       .catalog
       .kv
-      .acquire_table_lock_grant(scope, holder, mode, budget)
+      .acquire_table_lock_grant_with_owner_kind(
+        scope,
+        holder,
+        LeaseOwnerKind::Node,
+        mode,
+        budget,
+      )
       .await
     {
       Ok(grant) => grant,

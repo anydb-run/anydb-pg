@@ -1,26 +1,28 @@
-//! Cached primary-key point read fast path.
-//!
-//! A point select is fully described by the bound plan and the catalog snapshot
-//! it was prepared against. Resolving the store and the projection slots once
-//! lets a cache hit skip the splitter, the compiler and the generic row
-//! pipeline. An autocommit statement can even skip the transaction entirely.
+//! Cached primary-key and unique-index point read fast path.
+use anydb_catalog::{IndexMeta, IndexState};
 use anydb_exec::predicate_holds_env;
+use anydb_index::{IndexKeyBuf, decode_unique_value, encode_key_col_into, index_key};
 use anydb_kv::{GetReq, KvClient, KvError};
 use anydb_plan::{CatalogView, StmtKind};
 use anydb_sql_dialect::NoSysView;
+use anydb_store::ReadShape;
 
 use super::{prelude::*, *};
-use crate::{engine::PRIV_SELECT, sql::diag::store_error_diag};
+use crate::{
+  engine::PRIV_SELECT,
+  sql::{diag::store_error_diag, dml_host::coerce_for_column},
+};
 
-/// Pre-resolved executor metadata of a single-table primary-key point select.
-///
-/// The binder output of `SELECT ... WHERE pk = ...` is stable for the whole
-/// catalog epoch, so the table store, the scan projection and the predicate
-/// list are resolved once at prepare time. A cache hit then reads the row and
-/// projects it without running the splitter, the compiler or a `PhysExec<B>` tree.
+/// Pre-resolved executor metadata of a single-table point select.
 pub(crate) struct PointSelectFastPlan {
   /// Store bound to the pinned table descriptor.
   pub store: TableStore,
+  /// Whether the table exposes a primary key usable for point probes.
+  pub has_pk: bool,
+  /// Eligible public, non-partial, non-expression unique B-tree secondary indexes.
+  pub unique_index_li: Vec<IndexMeta>,
+  /// Optional row lock (`FOR UPDATE` / `FOR NO KEY UPDATE` / `FOR SHARE` / `FOR KEY SHARE`).
+  pub lock: Option<(StoreLockStrength, LockWait)>,
   /// Scan and post-scan predicates, all of which must hold for the row.
   pub pred_li: Vec<ExprId>,
   /// Columns decoded from the stored row.
@@ -133,8 +135,127 @@ fn literal_nonneg(plan: &PlanRef<'_>, expr: ExprId) -> Option<u64> {
   }
 }
 
+const fn is_point_unique_key_type(ty: SqlType) -> bool {
+  use SqlType as T;
+  matches!(
+    ty,
+    T::Bool | T::Int1 | T::Int2 | T::Int4 | T::Int8 | T::Uint1 | T::Uint2 | T::Uint4 | T::Uint8
+      | T::Text | T::Varchar | T::Bytea | T::Uuid | T::Date | T::Time | T::Timestamp | T::TimestampTz | T::Oid
+  )
+}
+
+fn eligible_unique_index_li(meta: &TableMeta) -> Vec<IndexMeta> {
+  meta
+    .index_li
+    .iter()
+    .filter(|idx| {
+      idx.unique && idx.is_btree() && idx.state == IndexState::Public
+        && idx.expr_raw.is_none() && idx.pred_raw.is_none() && idx.key_attr_li.is_empty()
+        && !idx.key_col_li.is_empty()
+        && idx.key_col_li.iter().all(|cid| {
+          meta.column(*cid).is_some_and(|col| !col.dropped && is_point_unique_key_type(col.pg_type))
+        })
+    })
+    .cloned()
+    .collect()
+}
+
+/// Resolved point probe target for one execution of a cached fast plan.
+enum PointProbe<'a> {
+  Pk(Vec<Handle>),
+  UniqueIndex { index_name: &'a str, key: Vec<u8> },
+}
+
+struct UniqueEqCtx<'a> {
+  plan_ref: &'a PlanRef<'a>,
+  conjunct_li: &'a [ExprId],
+  meta: &'a TableMeta,
+  projection: &'a [ColId],
+  slot: &'a SlotValue,
+  now_micro: i64,
+}
+
+fn resolve_unique_eq_val(ctx: &UniqueEqCtx<'_>, key_col: ColId) -> Option<OwnedDatum> {
+  let UniqueEqCtx {
+    plan_ref,
+    conjunct_li,
+    meta,
+    projection,
+    slot,
+    now_micro,
+  } = ctx;
+  for &expr in *conjunct_li {
+    let Some(ExprNode::Binary { op: BinaryOp::Eq, left, right }) = plan_ref.expr.node(expr) else {
+      continue;
+    };
+    let (cid, val_expr) = if let Some(cid) = unwrap_same_family_col(plan_ref, *left, meta, Some(projection)) {
+      (cid, *right)
+    } else if let Some(cid) = unwrap_same_family_col(plan_ref, *right, meta, Some(projection)) {
+      (cid, *left)
+    } else {
+      continue;
+    };
+    if cid != key_col || !expr_is_const(plan_ref, val_expr) {
+      continue;
+    }
+    if let Some(val) = eval_const_expr(plan_ref, val_expr, slot, Some(*now_micro))
+      && !val.is_null()
+    {
+      return Some(val);
+    }
+  }
+  None
+}
+
+fn resolve_point_probe<'a>(
+  plan_ref: &PlanRef<'_>,
+  fast: &'a PointSelectFastPlan,
+  slot: &SlotValue,
+  now_micro: i64,
+) -> Option<PointProbe<'a>> {
+  let meta = fast.store.meta();
+  if fast.has_pk
+    && let Some(handle_li) = extract_pk_point_handle_li(
+      plan_ref, &fast.pred_li, meta, Some(&fast.projection), slot, Some(now_micro),
+    )
+  {
+    return Some(PointProbe::Pk(handle_li));
+  }
+  if fast.unique_index_li.is_empty() {
+    return None;
+  }
+  let conjunct_li = collect_conjunct_li(&plan_ref.expr, &fast.pred_li);
+  'idx: for idx in &fast.unique_index_li {
+    let mut encoded_col = IndexKeyBuf::new();
+    let eq_ctx = UniqueEqCtx {
+      plan_ref,
+      conjunct_li: &conjunct_li,
+      meta,
+      projection: &fast.projection,
+      slot,
+      now_micro,
+    };
+    for &key_col in &idx.key_col_li {
+      let Some(val) = resolve_unique_eq_val(&eq_ctx, key_col) else {
+        continue 'idx;
+      };
+      let Some(col_meta) = meta.column(key_col) else { continue 'idx; };
+      let Ok(coerced) = coerce_for_column(col_meta, val) else { continue 'idx; };
+      if coerced.is_null() || encode_key_col_into(coerced.as_datum(), &mut encoded_col).is_err() {
+        continue 'idx;
+      }
+    }
+    if let Ok(key) = index_key(
+      meta.phys_table_id, idx.index_id, meta.scope_id, encoded_col.as_slice(), None,
+    ) {
+      return Some(PointProbe::UniqueIndex { index_name: idx.name.as_str(), key });
+    }
+  }
+  None
+}
+
 impl PointSelectFastPlan {
-  /// Recognizes the single-table point-select shape and resolves its metadata.
+  /// Recognizes the reachable single-table point-select shape regardless of dead nodes.
   pub(crate) fn build<B: KvClient>(
     plan: &Rc<PlanIr>,
     catalog: &EmbedCatalog,
@@ -142,7 +263,6 @@ impl PointSelectFastPlan {
   ) -> Option<Rc<Self>> {
     if plan.stmt_kind() != StmtKind::Select
       || !plan.dml_cte_li.is_empty()
-      || !plan.lock_li.is_empty()
       || !plan.rls_scan_li.is_empty()
       || !plan.recursive_cte_li.is_empty()
       || !plan.hierarchy_li.is_empty()
@@ -153,8 +273,8 @@ impl PointSelectFastPlan {
     }
     let plan_ref = PlanIr::as_ref(plan);
     let root = plan.root();
-    // A constant `LIMIT`/`OFFSET` above the projection only truncates the
-    // matched rows; a parameterized or non-zero offset keeps the generic path.
+    // Walk only the reachable root chain so unreachable dead nodes never
+    // disqualify a valid point lookup.
     let (project_id, limit) = match plan.node(root)? {
       PlanNode::Limit {
         input,
@@ -178,29 +298,45 @@ impl PointSelectFastPlan {
       }
       _ => (root, None),
     };
-    let expected_node_cnt = if project_id == root { 3 } else { 4 };
-    if plan.node_li.len() != expected_node_cnt {
-      return None;
-    }
-    let PlanNode::Project {
-      input: filter_id,
-      item_li,
-    } = plan.node(project_id)?
-    else {
+    let PlanNode::Project { input, item_li } = plan.node(project_id)? else {
       return None;
     };
-    let PlanNode::Filter {
-      input: scan_id,
-      pred,
-    } = plan.node(*filter_id)?
-    else {
-      return None;
+    let mut cur_id = *input;
+    let mut pred_li = Vec::new();
+    let mut depth = 0_u32;
+    let (scan_id, scan) = loop {
+      if depth > 64 {
+        return None;
+      }
+      depth = depth.saturating_add(1);
+      match plan.node(cur_id)? {
+        PlanNode::Filter { input: next, pred } => {
+          pred_li.push(*pred);
+          cur_id = *next;
+        }
+        PlanNode::Scan(scan) => break (cur_id, scan),
+        _ => return None,
+      }
     };
-    let PlanNode::Scan(scan) = plan.node(*scan_id)? else {
-      return None;
+    let lock = match plan.lock_li.as_slice() {
+      [] => None,
+      [spec] if spec.plan == scan_id => {
+        let strength = match spec.strength {
+          AstLockStrength::Update => StoreLockStrength::Update,
+          AstLockStrength::NoKeyUpdate => StoreLockStrength::NoKeyUpdate,
+          AstLockStrength::Share => StoreLockStrength::Share,
+          AstLockStrength::KeyShare => StoreLockStrength::KeyShare,
+        };
+        let wait = match spec.wait {
+          AstLockWait::Block => LockWait::Block,
+          AstLockWait::NoWait => LockWait::NoWait,
+          AstLockWait::SkipLocked => LockWait::SkipLocked,
+        };
+        Some((strength, wait))
+      }
+      _ => return None,
     };
-    if !scan.sys_col_li.is_empty()
-      || scan.tier_policy != TierPolicy::HOT_ONLY
+    if scan.tier_policy != TierPolicy::HOT_ONLY
       || plan_has_tsvector_match(&plan_ref)
       || plan_uses_ext(&plan_ref)
     {
@@ -225,8 +361,6 @@ impl PointSelectFastPlan {
           }
           project_slot_li.push(slot);
         }
-        // A plain expression is evaluated against the decoded row, so a
-        // function call or a column outside the scan stays on the generic path.
         Some(_)
           if plain_pred(&plan_ref, item.expr, 0)
             && slots_within(&plan_ref.expr, item.expr, col_cnt, 0) =>
@@ -246,24 +380,18 @@ impl PointSelectFastPlan {
     } else {
       project_slot_li.clear();
     }
-    let mut pred_li = vec![*pred];
     if let Some(extra) = scan.filter {
       pred_li.push(extra);
     }
-    // A function call could read session or cluster state that only the full
-    // executor binds; keep those predicates on the generic path.
-    if !pred_li.iter().all(|expr| plain_pred(&plan_ref, *expr, 0)) {
-      return None;
-    }
-    if !pred_li
-      .iter()
-      .all(|expr| slots_within(&plan_ref.expr, *expr, col_cnt, 0))
+    if pred_li.is_empty()
+      || !pred_li.iter().all(|expr| plain_pred(&plan_ref, *expr, 0))
+      || !pred_li
+        .iter()
+        .all(|expr| slots_within(&plan_ref.expr, *expr, col_cnt, 0))
     {
       return None;
     }
     let meta = &catalog.table_by_id(scan.table_id)?.meta;
-    // A partitioned table stores its rows in child tables, so a point read of
-    // the parent's store would miss them; the generic path routes the key.
     if meta.tier_policy != TierPolicy::HOT_ONLY
       || engine
         .tier2
@@ -271,7 +399,11 @@ impl PointSelectFastPlan {
     {
       return None;
     }
-    pk_col_li(meta)?;
+    let has_pk = pk_col_li(meta).is_some();
+    let unique_index_li = eligible_unique_index_li(meta);
+    if !has_pk && unique_index_li.is_empty() {
+      return None;
+    }
     let store = TableStore::new(meta.clone(), handle_col(meta)).ok()?;
     let is_identity_project = project_slot_li.len() == col_cnt
       && project_slot_li
@@ -280,6 +412,9 @@ impl PointSelectFastPlan {
         .all(|(slot, &project)| slot == project);
     Some(Rc::new(Self {
       store,
+      has_pk,
+      unique_index_li,
+      lock,
       pred_li,
       projection,
       project_slot_li,
@@ -353,8 +488,35 @@ fn apply_limit(fast: &PointSelectFastPlan, mut row_li: Vec<DataRow>) -> Vec<Data
   row_li
 }
 
+fn filter_and_project_rows(
+  fast: &PointSelectFastPlan,
+  plan_ref: &PlanRef<'_>,
+  row_li: Vec<Option<DataRow>>,
+  slot: &SlotValue,
+  env: EvalEnv<'_, NoSysView>,
+  fallback_on_miss: bool,
+) -> PgResult<Option<Vec<DataRow>>> {
+  let mut out_li = Vec::with_capacity(row_li.len());
+  for row in row_li.into_iter().flatten() {
+    let mut held = true;
+    for pred in &fast.pred_li {
+      if !predicate_holds_env(plan_ref, *pred, &row, slot, env).map_err(exec_diag)? {
+        held = false;
+        break;
+      }
+    }
+    if held {
+      out_li.push(project_row(fast, plan_ref, row, slot, env)?);
+    } else if fallback_on_miss {
+      // A concurrent update may have moved the unique key onto another row.
+      return Ok(None);
+    }
+  }
+  Ok(Some(apply_limit(fast, out_li)))
+}
+
 /// Executes a cached point select, or returns `None` when its parameters do
-/// not resolve to a primary-key point set.
+/// not resolve to a primary-key or unique-index point set.
 pub(crate) async fn execute_point_select_fast<B: KvClient>(
   ctx: &BridgeCtx<'_, B>,
   fast: &PointSelectFastPlan,
@@ -362,63 +524,60 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
   param_li: &[OwnedDatum],
 ) -> PgResult<Option<Vec<DataRow>>> {
   super::analyze::check_one_table_priv_in(
-    ctx.engine,
-    ctx.auth,
-    ctx.catalog.as_deref(),
-    fast.store.meta(),
-    PRIV_SELECT,
-    ctx.backend_pid,
+    ctx.engine, ctx.auth, ctx.catalog.as_deref(), fast.store.meta(), PRIV_SELECT, ctx.backend_pid,
   )?;
   let plan_ref = PlanIr::as_ref(plan);
-  // The key predicate may cast a calendar value, so constant folding needs the
-  // session effect that carries the statement time zone.
-  let slot = SlotValue {
-    param_li: param_li.to_vec(),
-    effect: Some(Rc::clone(&ctx.effect)),
-    ..SlotValue::default()
-  };
-  let Some(handle_li) = extract_pk_point_handle_li(
-    &plan_ref,
-    &fast.pred_li,
-    fast.store.meta(),
-    Some(&fast.projection),
-    &slot,
-    Some(ctx.stmt_now_micro),
-  ) else {
+  let slot = SlotValue { param_li: param_li.to_vec(), effect: Some(Rc::clone(&ctx.effect)), ..SlotValue::default() };
+  let Some(probe) = resolve_point_probe(&plan_ref, fast, &slot, ctx.stmt_now_micro) else {
     return Ok(None);
   };
-  if handle_li.is_empty() {
-    return Ok(Some(Vec::new()));
-  }
-  // One batched fetch answers every key of an `IN` list in a single round trip.
-  let row_li = {
-    let mut txn = ctx.txn.lock().await;
-    fast
-      .store
-      .batch_get_projected_row_li(&mut txn, &handle_li, &fast.projection)
-      .await
-      .map_err(store_error_diag)?
+  let meta = fast.store.meta();
+  let (row_li, is_unique_probe) = match probe {
+    PointProbe::Pk(handle_li) => {
+      if handle_li.is_empty() { return Ok(Some(Vec::new())); }
+      let mut txn = ctx.txn.lock().await;
+      txn.track_read(ReadShape::Point, meta.phys_table_id, meta.scope_id).await.map_err(store_error_diag)?;
+      let row_li = if let Some((strength, policy)) = fast.lock {
+        let key_li: Vec<Vec<u8>> = handle_li.iter().map(|handle| fast.store.row_key(handle)).collect();
+        let raw_li = if let [key] = key_li.as_slice() {
+          vec![txn.get_for_update_row(key, strength, policy).await.map_err(store_error_diag)?]
+        } else {
+          txn.batch_get_for_update(&key_li, strength, policy).await.map_err(store_error_diag)?
+        };
+        let mut out = Vec::with_capacity(raw_li.len());
+        for raw in raw_li.into_iter().flatten() {
+          out.push(Some(fast.store.decode_projected(&raw, &fast.projection).map_err(store_error_diag)?));
+        }
+        out
+      } else {
+        fast.store.batch_get_projected_row_li(&mut txn, &handle_li, &fast.projection).await.map_err(store_error_diag)?
+      };
+      (row_li, false)
+    }
+    PointProbe::UniqueIndex { key, .. } => {
+      let mut txn = ctx.txn.lock().await;
+      txn.track_read(ReadShape::Predicate, meta.phys_table_id, meta.scope_id).await.map_err(store_error_diag)?;
+      let Some(idx_val) = txn.get(&key).await.map_err(store_error_diag)? else {
+        return Ok(Some(Vec::new()));
+      };
+      let handle = decode_unique_value(&idx_val, meta.handle_kind()).map_err(|err| store_error_diag(err.into()))?;
+      let row_key = fast.store.row_key(&handle);
+      let raw = if let Some((strength, policy)) = fast.lock {
+        txn.get_for_update_row(&row_key, strength, policy).await.map_err(store_error_diag)?
+      } else {
+        txn.get(&row_key).await.map_err(store_error_diag)?
+      };
+      let row = match raw {
+        Some(raw) => Some(fast.store.decode_projected(&raw, &fast.projection).map_err(store_error_diag)?),
+        None => None,
+      };
+      (vec![row], true)
+    }
   };
   let env: EvalEnv<'_, NoSysView> = EvalEnv {
-    host: None,
-    policy: dialect_policy::<PgDialect>(),
-    now_micro: Some(ctx.stmt_now_micro),
-    effect: Some(ctx.effect.as_ref()),
+    host: None, policy: dialect_policy::<PgDialect>(), now_micro: Some(ctx.stmt_now_micro), effect: Some(ctx.effect.as_ref()),
   };
-  let mut out_li = Vec::with_capacity(row_li.len());
-  for row in row_li.into_iter().flatten() {
-    let mut held = true;
-    for pred in &fast.pred_li {
-      if !predicate_holds_env(&plan_ref, *pred, &row, &slot, env).map_err(exec_diag)? {
-        held = false;
-        break;
-      }
-    }
-    if held {
-      out_li.push(project_row(fast, &plan_ref, row, &slot, env)?);
-    }
-  }
-  Ok(Some(apply_limit(fast, out_li)))
+  filter_and_project_rows(fast, &plan_ref, row_li, &slot, env, is_unique_probe && fast.lock.is_some())
 }
 
 /// Session facts the autocommit fast path needs before the bridge exists.
@@ -429,11 +588,28 @@ pub(crate) struct AutocommitSelectCtx<'a, B: KvClient = anydb_kv::TiKvClient> {
   pub time_zone: &'a str,
 }
 
-/// Executes a cached point select without opening a transaction.
-///
-/// Autocommit has no overlay and no commit, so one snapshot read at a fresh
-/// timestamp answers the statement. Every part of the fast plan was checked to
-/// be host-free at build time, so no session transaction is observable.
+/// Performs a single-key leader read at `u64::MAX`, falling back to a real TSO on `KeyLocked`.
+async fn autocommit_get_one<B: KvClient>(
+  backend: &B,
+  key: Vec<u8>,
+  budget: TimeoutBudget,
+) -> PgResult<Option<Vec<u8>>> {
+  let raw_li = match backend.get(GetReq {
+    key_li: vec![key.clone()], ts: u64::MAX, mode: ReadMode::Leader, budget, now: Instant::now(), request_source: None,
+  }).await {
+    Ok(raw_li) => raw_li,
+    Err(KvError::KeyLocked(_)) => {
+      let ts = backend.tso().await.map_err(|err| store_error_diag(err.into()))?;
+      backend.get(GetReq {
+        key_li: vec![key], ts, mode: ReadMode::Leader, budget, now: Instant::now(), request_source: None,
+      }).await.map_err(|err| store_error_diag(err.into()))?
+    }
+    Err(err) => return Err(store_error_diag(err.into())),
+  };
+  Ok(raw_li.into_iter().next().flatten())
+}
+
+/// Executes a cached unlocked point select without opening a transaction.
 pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
   ctx: AutocommitSelectCtx<'_, B>,
   fast: &PointSelectFastPlan,
@@ -442,111 +618,129 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
   stmt_now_micro: i64,
   budget: TimeoutBudget,
 ) -> PgResult<Option<Vec<DataRow>>> {
+  if fast.lock.is_some() { return Ok(None); }
   let AutocommitSelectCtx { engine, time_zone } = ctx;
   let plan_ref = PlanIr::as_ref(plan);
-  // The autocommit fast path runs before the bridge exists, so it rebuilds the
-  // session effect from the effective `timezone` for calendar predicates.
   let mut effect = EvalEffect::default();
   effect.set_time_zone_name(time_zone);
   let effect_cell = Rc::new(RefCell::new(effect));
+  let slot = SlotValue { param_li: param_li.to_vec(), effect: Some(Rc::clone(&effect_cell)), ..SlotValue::default() };
+  let Some(probe) = resolve_point_probe(&plan_ref, fast, &slot, stmt_now_micro) else { return Ok(None); };
+  let backend = engine.kv_backend();
+  let raw_li = match probe {
+    PointProbe::Pk(handle_li) => {
+      if handle_li.is_empty() { return Ok(Some(Vec::new())); }
+      if let [handle] = handle_li.as_slice() {
+        vec![autocommit_get_one(&backend, fast.store.row_key(handle), budget).await?]
+      } else {
+        let ts = backend.tso().await.map_err(|err| store_error_diag(err.into()))?;
+        backend.get(GetReq {
+          key_li: handle_li.iter().map(|handle| fast.store.row_key(handle)).collect(),
+          ts, mode: ReadMode::Leader, budget, now: Instant::now(), request_source: None,
+        }).await.map_err(|err| store_error_diag(err.into()))?
+      }
+    }
+    PointProbe::UniqueIndex { key, .. } => {
+      let Some(idx_val) = autocommit_get_one(&backend, key, budget).await? else { return Ok(Some(Vec::new())); };
+      let handle = decode_unique_value(&idx_val, fast.store.meta().handle_kind()).map_err(|err| store_error_diag(err.into()))?;
+      vec![autocommit_get_one(&backend, fast.store.row_key(&handle), budget).await?]
+    }
+  };
+  let mut row_li = Vec::with_capacity(raw_li.len());
+  for raw in raw_li.into_iter().flatten() {
+    row_li.push(Some(fast.store.decode_projected(&raw, &fast.projection).map_err(store_error_diag)?));
+  }
+  let env: EvalEnv<'_, NoSysView> = EvalEnv {
+    host: None, policy: dialect_policy::<PgDialect>(), now_micro: Some(stmt_now_micro), effect: Some(&effect_cell),
+  };
+  filter_and_project_rows(fast, &plan_ref, row_li, &slot, env, false)
+}
+
+fn lock_label(strength: StoreLockStrength) -> &'static str {
+  match strength {
+    StoreLockStrength::Update => " (FOR UPDATE)",
+    StoreLockStrength::NoKeyUpdate => " (FOR NO KEY UPDATE)",
+    StoreLockStrength::Share => " (FOR SHARE)",
+    StoreLockStrength::KeyShare => " (FOR KEY SHARE)",
+  }
+}
+
+type ExplainOptPair = (Box<str>, Box<str>);
+
+impl PointSelectFastPlan {
+  /// Annotates plain-text `EXPLAIN` output with `PointGet` / `BatchPointGet`
+  /// when the reachable plan qualifies for the point-access fast path.
+  pub(crate) fn annotate_explain<B: KvClient>(
+    ctx: &BridgeCtx<'_, B>,
+    plan: &PlanIr,
+    option_li: &[ExplainOptPair],
+    inner_root: PlanId,
+    param_li: &[OwnedDatum],
+    rendered: String,
+  ) -> String {
+    annotate_explain_point_access(ctx, plan, option_li, inner_root, param_li, rendered)
+  }
+}
+
+fn annotate_explain_point_access<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
+  plan: &PlanIr,
+  option_li: &[ExplainOptPair],
+  inner_root: PlanId,
+  param_li: &[OwnedDatum],
+  rendered: String,
+) -> String {
+  let is_text = !option_li.iter().any(|(name, value)| {
+    name.eq_ignore_ascii_case("format") && !value.eq_ignore_ascii_case("text")
+  });
+  let Some(catalog) = ctx.catalog.as_deref() else {
+    return rendered;
+  };
+  if !is_text {
+    return rendered;
+  }
+  let mut inner_plan = plan.clone().with_root(inner_root);
+  inner_plan.stmt_kind = StmtKind::Select;
+  let inner_rc = Rc::new(inner_plan);
+  let Some(fast) = PointSelectFastPlan::build(&inner_rc, catalog, ctx.engine) else {
+    return rendered;
+  };
+  let plan_ref = PlanIr::as_ref(&inner_rc);
   let slot = SlotValue {
     param_li: param_li.to_vec(),
-    effect: Some(Rc::clone(&effect_cell)),
+    effect: Some(Rc::clone(&ctx.effect)),
     ..SlotValue::default()
   };
-  let Some(handle_li) = extract_pk_point_handle_li(
-    &plan_ref,
-    &fast.pred_li,
-    fast.store.meta(),
-    Some(&fast.projection),
-    &slot,
-    Some(stmt_now_micro),
-  ) else {
-    return Ok(None);
+  let Some(probe) = resolve_point_probe(&plan_ref, &fast, &slot, ctx.stmt_now_micro) else {
+    return rendered;
   };
-  if handle_li.is_empty() {
-    return Ok(Some(Vec::new()));
-  }
-  let backend = engine.kv_backend();
-  // A single-key leader point read skips PD TSO by probing at `u64::MAX`.
-  // When that key carries an active lock, `get_one` returns `KeyLocked`
-  // without invoking `CheckTxnStatus(u64::MAX)` so we fetch a real timestamp
-  // and retry through normal lock resolution.
-  let raw_li = if let [handle] = handle_li.as_slice() {
-    match backend
-      .get(GetReq {
-        key_li: vec![fast.store.row_key(handle)],
-        ts: u64::MAX,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: None,
-      })
-      .await
-    {
-      Ok(raw_li) => raw_li,
-      Err(KvError::KeyLocked(_)) => {
-        let ts = backend
-          .tso()
-          .await
-          .map_err(|err| store_error_diag(err.into()))?;
-        backend
-          .get(GetReq {
-            key_li: vec![fast.store.row_key(handle)],
-            ts,
-            mode: ReadMode::Leader,
-            budget,
-            now: Instant::now(),
-            request_source: None,
-          })
-          .await
-          .map_err(|err| store_error_diag(err.into()))?
+  let table = fast.store.meta().name.as_str();
+  let suffix = fast.lock.map_or("", |(strength, _)| lock_label(strength));
+  let replacement = match probe {
+    PointProbe::Pk(handle_li) if handle_li.len() > 1 => {
+      format!("BatchPointGet on {table} (keys={}){suffix}", handle_li.len())
+    }
+    PointProbe::Pk(_) => format!("PointGet on {table}{suffix}"),
+    PointProbe::UniqueIndex { index_name, .. } => {
+      format!("PointGet on {table} using {index_name}{suffix}")
+    }
+  };
+  let seq_target = format!("Seq Scan on {table}");
+  let idx_prefix = format!("Index Scan on {table} using ");
+  let mut replaced = false;
+  let out_li: Vec<String> = rendered
+    .lines()
+    .map(|line| {
+      if !replaced && let Some(pos) = line.find(&seq_target) {
+        replaced = true;
+        return format!("{}{replacement}{}", &line[..pos], &line[pos + seq_target.len()..]);
       }
-      Err(err) => return Err(store_error_diag(err.into())),
-    }
-  } else {
-    let ts = backend
-      .tso()
-      .await
-      .map_err(|err| store_error_diag(err.into()))?;
-    // One snapshot round trip answers every key of an `IN` list.
-    backend
-      .get(GetReq {
-        key_li: handle_li
-          .iter()
-          .map(|handle| fast.store.row_key(handle))
-          .collect(),
-        ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: None,
-      })
-      .await
-      .map_err(|err| store_error_diag(err.into()))?
-  };
-  let env: EvalEnv<'_, NoSysView> = EvalEnv {
-    host: None,
-    policy: dialect_policy::<PgDialect>(),
-    now_micro: Some(stmt_now_micro),
-    effect: Some(&effect_cell),
-  };
-  let mut out_li = Vec::with_capacity(raw_li.len());
-  for raw in raw_li.into_iter().flatten() {
-    let row = fast
-      .store
-      .decode_projected(&raw, &fast.projection)
-      .map_err(store_error_diag)?;
-    let mut held = true;
-    for pred in &fast.pred_li {
-      if !predicate_holds_env(&plan_ref, *pred, &row, &slot, env).map_err(exec_diag)? {
-        held = false;
-        break;
+      if !replaced && let Some(pos) = line.find(&idx_prefix) {
+        replaced = true;
+        return format!("{}{replacement}", &line[..pos]);
       }
-    }
-    if held {
-      out_li.push(project_row(fast, &plan_ref, row, &slot, env)?);
-    }
-  }
-  Ok(Some(apply_limit(fast, out_li)))
+      line.to_owned()
+    })
+    .collect();
+  out_li.join("\n")
 }

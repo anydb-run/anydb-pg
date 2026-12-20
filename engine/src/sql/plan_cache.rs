@@ -353,6 +353,27 @@ impl<B: KvClient> EmbedSqlSession<B> {
     param_li: &[OwnedDatum],
   ) -> PgResult<PlannedEntry> {
     if param_li.is_empty() {
+      if !is_explain_sql(sql) {
+        let key_normalized = normalize_sql_key(sql);
+        if key_normalized.text != sql {
+          let key_sql = format!("\u{1}{}", key_normalized.text);
+          if let Some(hit) = self.lookup_plan_cache(&key_sql, &key_normalized.param_type_li)
+            && let Some(literal_li) = literal_param_li(&key_normalized, &hit.plan)
+          {
+            return Ok((hit, Some(literal_li)));
+          }
+          if let Some(hit) = self.lookup_plan_cache(sql, &[]) {
+            return Ok((hit, None));
+          }
+          if let Ok(entry) = self.bind_plan(catalog, &key_normalized.text, sql)
+            && entry.plan.stmt_kind() != StmtKind::Explain
+            && let Some(literal_li) = literal_param_li(&key_normalized, &entry.plan)
+          {
+            self.cache_insert(&key_sql, &key_normalized.param_type_li, &entry);
+            return Ok((entry, Some(literal_li)));
+          }
+        }
+      }
       let normalized = normalize_sql(sql);
       if normalized.text != sql {
         if let Some(hit) = self.lookup_plan_cache(&normalized.text, &normalized.param_type_li)
@@ -366,27 +387,13 @@ impl<B: KvClient> EmbedSqlSession<B> {
           self.cache_insert(&normalized.text, &normalized.param_type_li, &entry);
           return Ok((entry, Some(literal_li)));
         }
-        if let Some(hit) = self.lookup_plan_cache(sql, &[]) {
-          return Ok((hit, None));
-        }
-        let entry = self.bind_plan(catalog, sql, sql)?;
-        self.cache_insert(sql, &[], &entry);
-        return Ok((entry, None));
       }
-      let key_normalized = normalize_sql_key(sql);
-      if key_normalized.text != sql {
-        let key_sql = format!("\u{1}{}", key_normalized.text);
-        if let Some(hit) = self.lookup_plan_cache(&key_sql, &key_normalized.param_type_li) {
-          if hit.trimmed_sql.as_ref() == sql {
-            return Ok((hit, None));
-          }
-          let entry = self.bind_plan(catalog, sql, sql)?;
-          return Ok((entry, None));
-        }
-        let entry = self.bind_plan(catalog, sql, sql)?;
-        self.cache_insert(&key_sql, &key_normalized.param_type_li, &entry);
-        return Ok((entry, None));
+      if let Some(hit) = self.lookup_plan_cache(sql, &[]) {
+        return Ok((hit, None));
       }
+      let entry = self.bind_plan(catalog, sql, sql)?;
+      self.cache_insert(sql, &[], &entry);
+      return Ok((entry, None));
     }
     let param_type_li = param_datum_type_li(param_li);
     if let Some(hit) = self.lookup_plan_cache(sql, &param_type_li) {
@@ -503,6 +510,16 @@ pub(super) fn param_type_li_from_oid_li(param_oid_li: &[u32]) -> Vec<SqlType> {
     .iter()
     .map(|oid| OidMap::from_oid(Oid::new(*oid)).unwrap_or(SqlType::Unknown))
     .collect()
+}
+
+/// Whether `sql` starts with the `EXPLAIN` keyword so literal statistics remain intact.
+fn is_explain_sql(sql: &str) -> bool {
+  let trimmed = sql.trim_start();
+  let word = trimmed
+    .split(|ch: char| ch.is_whitespace() || ch == '(')
+    .next()
+    .unwrap_or("");
+  word.eq_ignore_ascii_case("EXPLAIN")
 }
 
 /// Real parameter types of already decoded bind parameters.

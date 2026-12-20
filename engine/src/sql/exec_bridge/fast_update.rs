@@ -2,7 +2,7 @@
 use core::time::Duration;
 
 use anydb_base::{AbortableBackoff, Error as BaseError, ExpBackoff, UserId, cpu};
-use anydb_catalog::{GeneratedKind, SchemaFence};
+use anydb_catalog::{GeneratedKind, IndexState, SchemaFence};
 use anydb_exec::predicate_holds_env;
 use anydb_kv::{KvClient, KvError};
 use anydb_pg_err::SQLSTATE_QUERY_CANCELED;
@@ -50,7 +50,6 @@ impl PointUpdateFastPlan {
     auth: &SessionIdentity,
   ) -> Option<Rc<Self>> {
     if plan.stmt_kind() != StmtKind::Update
-      || plan.node_li.len() != 1
       || !plan.dml_cte_li.is_empty()
       || !plan.lock_li.is_empty()
       || !plan.rls_scan_li.is_empty()
@@ -77,11 +76,10 @@ impl PointUpdateFastPlan {
     let meta = &catalog.table_by_id(update.table_id)?.meta;
     let pk_li = pk_col_li(meta)?;
     // These shapes need extra writes or validation the fast path cannot model.
-    if !meta.index_li.is_empty()
-      || meta
-        .column_li
-        .iter()
-        .any(|col| !col.dropped && col.attgenerated != GeneratedKind::None)
+    if meta
+      .column_li
+      .iter()
+      .any(|col| !col.dropped && col.attgenerated != GeneratedKind::None)
       || meta
         .constraint_li
         .iter()
@@ -108,6 +106,7 @@ impl PointUpdateFastPlan {
       .collect();
     let assignment_li = assignment_li(&plan_ref, update.assignment_li.clone()).ok()?;
     let mut assign_slot_li = Vec::with_capacity(assignment_li.len());
+    let mut assigned_col_li = Vec::with_capacity(assignment_li.len());
     for assignment in &assignment_li {
       // A primary-key change needs the generic delete/insert path, and a
       // composite key still supports point reads and updates.
@@ -120,7 +119,28 @@ impl PointUpdateFastPlan {
       if !plain_pred(&plan_ref, assignment.value, 0) {
         return None;
       }
+      assigned_col_li.push(assignment.col_id);
       assign_slot_li.push(slot);
+    }
+    // Only fall back when an assignment touches a secondary index key or
+    // INCLUDE column, or when the table has an expression, partial, non-B-tree,
+    // or non-public index whose maintenance cannot be skipped safely.
+    let touches_secondary_index = meta.index_li.iter().any(|index| {
+      !index.is_btree()
+        || index.state != IndexState::Public
+        || index.expr_raw.is_some()
+        || index.pred_raw.is_some()
+        || index
+          .key_col_li
+          .iter()
+          .any(|col_id| assigned_col_li.contains(col_id))
+        || index
+          .include_col_li
+          .iter()
+          .any(|col_id| assigned_col_li.contains(col_id))
+    });
+    if touches_secondary_index {
+      return None;
     }
     let col_cnt = projection.len();
     if !plain_pred(&plan_ref, filter, 0)

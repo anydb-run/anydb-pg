@@ -4,8 +4,8 @@ use std::{cell::RefCell, rc::Rc};
 
 use anydb_base::LeaseOwnerId;
 use anydb_catalog::{
-  Catalog, Error as CatalogError, TableLockHolder, TableLockHolderId, TableLockScope,
-  table_lock_holder_key,
+  Catalog, Error as CatalogError, LeaseOwnerKind, TableLockHolder, TableLockHolderId,
+  TableLockScope, table_lock_holder_key,
 };
 use anydb_kv::KvClient;
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -252,6 +252,7 @@ fn local_guard_li(
         );
         let row = TableLockHolder {
           owner_id: owner,
+          owner_kind: LeaseOwnerKind::Node,
           mode,
           epoch,
         };

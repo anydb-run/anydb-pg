@@ -6,7 +6,8 @@ use std::{
 };
 
 use anydb_base::{
-  DatabaseId, IndexId, LeaseOwnerId, OrgId, SchemaId, TimeoutBudget, UserId, strinc,
+  DatabaseId, EngineKind, IndexId, KeyspaceSlot, LeaseOwnerId, OrgId, SchemaId, TimeoutBudget,
+  UserId, strinc,
 };
 use anydb_catalog::{Error, TableKey, TableMeta, commit_mutation_li_at, gc_task_open_key};
 use anydb_ddl::{
@@ -183,7 +184,7 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
       None,
       range_li,
     );
-    task.stamp_keyspace(backend.keyspace());
+    task.stamp_keyspace(backend.keyspace(), KeyspaceSlot::Engine(EngineKind::Pg));
     let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
     let mutation_li =
       vec![MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist)];

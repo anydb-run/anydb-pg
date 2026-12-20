@@ -1,5 +1,7 @@
 //! Per-process engine instance and the `N + 1` core topology.
 
+use core::future::Future;
+
 use anydb_kv::GcCoordinator;
 use cdc::CatalogFeed;
 mod builder;
@@ -724,4 +726,14 @@ pub(crate) fn drop_core_client(engine_key: usize) {
   CORE_SNAPSHOT_MAP.with(|map| {
     map.borrow_mut().remove(&engine_key);
   });
+}
+
+/// Runs the advisory lease renewal loop with a caller-supplied period (test hook).
+#[doc(hidden)]
+pub async fn run_advisory_renewal_with_period<B: KvClient>(
+  engine: Rc<EngineCtx<B>>,
+  period: Duration,
+  stop: impl Future<Output = ()>,
+) {
+  renew::run_advisory_renewal_with_period(engine, period, stop).await;
 }

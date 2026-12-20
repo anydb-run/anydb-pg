@@ -631,9 +631,13 @@ impl<B: KvClient> Drop for EmbedSqlSession<B> {
     // observe the disconnected session's leases; the durable rows are flushed
     // before the next advisory operation or on the reactor that owns this
     // session.
+    let was_held = advisory.held_cnt() > 0;
     advisory.stage_release_all(org.get(), db.get(), session);
-    // A disconnect can clear the last lease, so let the renewal loop park.
-    self.engine.cluster.advisory_activity.notify_one();
+    // Only signal on the >0 -> 0 edge so unrelated disconnects never wake or
+    // perturb the renewal loop while other leases remain held.
+    if was_held && advisory.held_cnt() == 0 {
+      self.engine.cluster.advisory_activity.notify_one();
+    }
     if try_current_driver().is_some() {
       spawn_local(async move {
         let _ = advisory.flush_pending(TimeoutBudget::empty()).await;
