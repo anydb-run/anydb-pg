@@ -137,11 +137,15 @@ impl<A: GinDocAlloc, B: KvClient> GinBackfillHost for EmbedGinHost<'_, A, B> {
       .await
       .map_err(embed_err)?;
     txn.track_sidecar_prefix(gin.key().prefix());
+    let keyspace_id = txn.keyspace_id();
     let mut store = TiKvGinStore::new(&mut txn);
     let mut applied = 0;
     for (key, value) in page.row_li {
       let handle = page.store.decode_row_handle(key)?;
-      let value_li = page.store.decode_projected(value, &[col_id])?;
+      let value_li =
+        page
+          .store
+          .decode_projected(value, &[col_id], anydb_store::RowKeyAad::new(keyspace_id, key))?;
       if let Some(OwnedDatum::Text(text)) = value_li.first() {
         // Expression indexes tokenize raw text; a stored `tsvector` column
         // already holds a serialized vector to parse.

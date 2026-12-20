@@ -30,15 +30,15 @@ fn start_lsn_skips_a_transaction_at_the_boundary() {
         10,
         CdcOp::Insert,
         key.clone(),
-        row_value(&[(ColId::new(1), OwnedDatum::Int8(1))]),
+        row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]),
         None,
       ),
       cdc_event(
         101,
         11,
         CdcOp::Insert,
-        key,
-        row_value(&[(ColId::new(1), OwnedDatum::Int8(2))]),
+        key.clone(),
+        row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(2))]),
         None,
       ),
     ],
@@ -75,10 +75,10 @@ fn publisher_emits_type_relation_and_old_tuple() {
   let backend = MockBackend::new();
   backend.insert_table(table_meta(None));
   let key = row_key(2_048, None);
-  let insert_row = row_value(&[(ColId::new(1), OwnedDatum::Int8(1))]);
+  let insert_row = row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]);
   // A replica-identity key change is what makes PostgreSQL send a `'K'` tuple.
-  let update_row = row_value(&[(ColId::new(1), OwnedDatum::Int8(2))]);
-  let delete_row = row_value(&[(ColId::new(1), OwnedDatum::Int8(1))]);
+  let update_row = row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(2))]);
+  let delete_row = row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]);
   backend.push_batch(ChangeBatch {
     event_li: vec![
       cdc_event(
@@ -226,13 +226,14 @@ fn truncate_of_one_commit_follows_its_dml() {
   let backend = MockBackend::new();
   backend.insert_table(table_meta(Some(7)));
   backend.insert_table(table_meta(Some(8)));
+  let key = row_key(2_048, Some(7));
   backend.push_batch(ChangeBatch {
     event_li: vec![cdc_event(
       400,
       40,
       CdcOp::Insert,
-      row_key(2_048, Some(7)),
-      row_value(&[(ColId::new(1), OwnedDatum::Int8(1))]),
+      key.clone(),
+      row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]),
       None,
     )],
     meta_li: vec![MetaEvent::Truncate {
@@ -267,13 +268,14 @@ fn missing_old_value_fails_instead_of_inserting() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
   backend.insert_table(table_meta(None));
+  let key = row_key(2_048, None);
   backend.push_batch(ChangeBatch {
     event_li: vec![cdc_event(
       100,
       10,
       CdcOp::Update,
-      row_key(2_048, None),
-      row_value(&[(ColId::new(1), OwnedDatum::Int8(1))]),
+      key.clone(),
+      row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]),
       None,
     )],
     meta_li: Vec::new(),
@@ -300,13 +302,14 @@ fn stream_buffer_bound_is_enforced() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
   backend.insert_table(table_meta(None));
+  let key = row_key(2_048, None);
   backend.push_batch(ChangeBatch {
     event_li: vec![cdc_event(
       100,
       10,
       CdcOp::Insert,
-      row_key(2_048, None),
-      row_value(&[(ColId::new(1), OwnedDatum::Int8(1))]),
+      key.clone(),
+      row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]),
       None,
     )],
     meta_li: Vec::new(),
@@ -371,16 +374,20 @@ fn key_tuple_is_full_width_when_the_key_is_not_first() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
   backend.insert_table(table_meta_key_second());
-  let value = row_value(&[
-    (ColId::new(1), OwnedDatum::Text("payload".into())),
-    (ColId::new(2), OwnedDatum::Int8(1)),
-  ]);
+  let key = row_key(2_048, None);
+  let value = row_value(
+    &key,
+    &[
+      (ColId::new(1), OwnedDatum::Text("payload".into())),
+      (ColId::new(2), OwnedDatum::Int8(1)),
+    ],
+  );
   backend.push_batch(ChangeBatch {
     event_li: vec![cdc_event(
       100,
       10,
       CdcOp::Delete,
-      row_key(2_048, None),
+      key,
       Vec::new(),
       Some(value),
     )],
@@ -412,7 +419,7 @@ fn unresolved_batch_does_not_end_the_stream() {
   let backend = MockBackend::new();
   backend.insert_table(table_meta(None));
   let key = row_key(2_048, None);
-  let payload = row_value(&[(ColId::new(1), OwnedDatum::Int8(1))]);
+  let payload = row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]);
   backend.push_batch(ChangeBatch {
     event_li: vec![cdc_event(
       300,
@@ -450,13 +457,14 @@ fn poll_position_follows_the_resolved_watermark_only() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
   backend.insert_table(table_meta(None));
+  let key = row_key(2_048, None);
   backend.push_batch(ChangeBatch {
     event_li: vec![cdc_event(
       300,
       30,
       CdcOp::Insert,
-      row_key(2_048, None),
-      row_value(&[(ColId::new(1), OwnedDatum::Int8(1))]),
+      key.clone(),
+      row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]),
       None,
     )],
     meta_li: Vec::new(),
@@ -510,11 +518,24 @@ fn publisher_skips_foreign_scope_and_unpublished_table() {
   backend.set_publication(Some(vec![1]));
   let own_key = row_key(2_048, Some(7));
   let foreign_key = row_key(2_048, Some(9));
-  let payload = row_value(&[(ColId::new(1), OwnedDatum::Int8(1))]);
   backend.push_batch(ChangeBatch {
     event_li: vec![
-      cdc_event(100, 10, CdcOp::Insert, own_key, payload.clone(), None),
-      cdc_event(200, 20, CdcOp::Insert, foreign_key, payload, None),
+      cdc_event(
+        100,
+        10,
+        CdcOp::Insert,
+        own_key.clone(),
+        row_value(&own_key, &[(ColId::new(1), OwnedDatum::Int8(1))]),
+        None,
+      ),
+      cdc_event(
+        200,
+        20,
+        CdcOp::Insert,
+        foreign_key.clone(),
+        row_value(&foreign_key, &[(ColId::new(1), OwnedDatum::Int8(1))]),
+        None,
+      ),
     ],
     meta_li: Vec::new(),
     resolved_ts: 200,
@@ -541,14 +562,20 @@ fn unchanged_identity_key_omits_the_old_tuple() {
   let backend = MockBackend::new();
   backend.insert_table(table_meta(None));
   let key = row_key(2_048, None);
-  let insert_row = row_value(&[
-    (ColId::new(1), OwnedDatum::Int8(1)),
-    (ColId::new(2), OwnedDatum::Uint128(5_u128.into())),
-  ]);
-  let update_row = row_value(&[
-    (ColId::new(1), OwnedDatum::Int8(1)),
-    (ColId::new(2), OwnedDatum::Uint128(9_u128.into())),
-  ]);
+  let insert_row = row_value(
+    &key,
+    &[
+      (ColId::new(1), OwnedDatum::Int8(1)),
+      (ColId::new(2), OwnedDatum::Uint128(5_u128.into())),
+    ],
+  );
+  let update_row = row_value(
+    &key,
+    &[
+      (ColId::new(1), OwnedDatum::Int8(1)),
+      (ColId::new(2), OwnedDatum::Uint128(9_u128.into())),
+    ],
+  );
   backend.push_batch(ChangeBatch {
     event_li: vec![
       cdc_event(
@@ -604,7 +631,7 @@ fn large_transaction_streams_each_change_with_the_transaction_id() {
         10,
         CdcOp::Insert,
         key.clone(),
-        row_value(&[(ColId::new(1), OwnedDatum::Int8(index))]),
+        row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(index))]),
         None,
       )
     })
@@ -667,14 +694,20 @@ fn streamed_update_with_unchanged_key_omits_the_old_tuple() {
   let backend = MockBackend::new();
   backend.insert_table(table_meta(None));
   let key = row_key(2_048, None);
-  let insert_row = row_value(&[
-    (ColId::new(1), OwnedDatum::Int8(1)),
-    (ColId::new(2), OwnedDatum::Uint128(5_u128.into())),
-  ]);
-  let update_row = row_value(&[
-    (ColId::new(1), OwnedDatum::Int8(1)),
-    (ColId::new(2), OwnedDatum::Uint128(9_u128.into())),
-  ]);
+  let insert_row = row_value(
+    &key,
+    &[
+      (ColId::new(1), OwnedDatum::Int8(1)),
+      (ColId::new(2), OwnedDatum::Uint128(5_u128.into())),
+    ],
+  );
+  let update_row = row_value(
+    &key,
+    &[
+      (ColId::new(1), OwnedDatum::Int8(1)),
+      (ColId::new(2), OwnedDatum::Uint128(9_u128.into())),
+    ],
+  );
   backend.push_batch(ChangeBatch {
     event_li: vec![
       cdc_event(

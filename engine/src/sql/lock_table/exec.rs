@@ -233,6 +233,7 @@ async fn check_read_lock_conflict<B: KvClient>(
       return Err(lock_timeout_diag(kind, rel_name));
     }
     let lock_epoch = wake.epoch();
+    engine.sync_worker_lease_from_summary();
     let outcome = match engine
       .catalog
       .kv

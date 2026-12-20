@@ -20,8 +20,10 @@ use hio_sync::AbortToken;
 
 use crate::engine::EngineCtx;
 
-/// Pause between scans when the previous pass found no resumable job.
-const RECOVERY_IDLE_MS: u64 = 1_000;
+/// Initial pause between scans when the previous pass found no resumable job.
+const RECOVERY_IDLE_MIN_MS: u64 = 5_000;
+/// Upper bound of the idle scan backoff.
+const RECOVERY_IDLE_MAX_MS: u64 = 10_000;
 /// Deadline of one queue scan; a started job runs under its own abort, lease
 /// renewal and per-RPC timeout instead of this budget.
 const RECOVERY_SCAN_BUDGET_MS: u64 = 5_000;
@@ -89,6 +91,7 @@ impl GcPd for RecoveryPd<'_> {
 
 /// Drives durable index recovery until `stop` is aborted.
 pub(crate) async fn run<B: KvClient>(engine: Rc<EngineCtx<B>>, stop: AbortToken) {
+  let mut idle_ms = RECOVERY_IDLE_MIN_MS;
   loop {
     let pd = RecoveryPd::new(engine.runtime.gc.as_deref());
     let started = match engine.ddl_executor() {
@@ -98,7 +101,14 @@ pub(crate) async fn run<B: KvClient>(engine: Rc<EngineCtx<B>>, stop: AbortToken)
         0
       }
     };
-    let pause = if started > 0 { 0 } else { RECOVERY_IDLE_MS };
+    let pause = if started > 0 {
+      idle_ms = RECOVERY_IDLE_MIN_MS;
+      0
+    } else {
+      let current = idle_ms;
+      idle_ms = idle_ms.saturating_mul(2).min(RECOVERY_IDLE_MAX_MS);
+      current
+    };
     match select(stop.aborted(), sleep(Duration::from_millis(pause))).await {
       Either::Left(_) => break,
       Either::Right(()) => {}

@@ -433,6 +433,11 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
             self.engine.apply_cdc_invalidation(key, commit_ts);
             sent = sent.saturating_add(self.publish_key(key, commit_ts));
           }
+          cdc::extract_control_invalidation_li(&batch.change_li, &mut coalesced_li);
+          for &(key, commit_ts) in &coalesced_li {
+            self.engine.apply_cdc_invalidation(key, commit_ts);
+            sent = sent.saturating_add(self.publish_key(key, commit_ts));
+          }
           let _ = self.engine.apply_user_change_li(&batch.change_li);
           cdc::apply_node_lease_change_li(&self.engine, &batch.change_li);
           self.engine.report_applied_control_ts();
@@ -655,6 +660,7 @@ pub(crate) struct WorkerClient {
   pub(crate) local_snapshot_min: u64,
   pub(crate) last_summary: Option<topology::NodeWatermarkSummary>,
   pub(crate) last_lease: Option<NodeLease>,
+  pub(crate) last_synced_lease: Option<(NodeLease, i64)>,
   pub(crate) report_tx: topology::CoreReportTx,
   pub(crate) summary_rx: topology::SummaryRx,
 }
@@ -665,6 +671,17 @@ impl WorkerClient {
     while let Ok(summary) = self.summary_rx.try_recv() {
       self.last_summary = Some(summary);
     }
+  }
+
+  /// Drains summary updates and returns the new lease when Infra published one.
+  pub(crate) fn take_updated_lease(&mut self) -> Option<Option<(NodeLease, i64)>> {
+    self.drain_summary();
+    let next = self.last_summary.and_then(|summary| summary.lease);
+    if next != self.last_synced_lease {
+      self.last_synced_lease = next;
+      return Some(next);
+    }
+    None
   }
 
   /// Updates the local consumed watermark and enqueues delivery to Infra.
@@ -737,7 +754,7 @@ pub(crate) struct LocalClient {
 
 /// Per-engine client state owned by one reactor thread.
 pub(crate) enum CoreClient {
-  Worker(WorkerClient),
+  Worker(Box<WorkerClient>),
   Infra(InfraClient),
   Local(LocalClient),
 }

@@ -292,6 +292,7 @@ async fn execute_update_locked<B: KvClient>(
     return Ok(None);
   }
   let key = fast.store.row_key(handle);
+  let keyspace_id = txn.keyspace_id();
   let Some(raw) = txn
     .get_for_update_row(&key, StoreLockStrength::Update, LockWait::Block)
     .await
@@ -299,7 +300,8 @@ async fn execute_update_locked<B: KvClient>(
   else {
     return Ok(Some(PointUpdateOutcome::none(false)));
   };
-  let row_val_li = match fast.store.decode_projected(&raw, &fast.projection) {
+  let aad = anydb_store::RowKeyAad::new(keyspace_id, &key);
+  let row_val_li = match fast.store.decode_projected(&raw, &fast.projection, aad) {
     Ok(row_val_li) => row_val_li,
     Err(err) => return Err(store_error_diag(err)),
   };
@@ -335,6 +337,7 @@ async fn execute_update_optimistic<B: KvClient>(
     return Ok(None);
   }
   let key = fast.store.row_key(handle);
+  let keyspace_id = txn.keyspace_id();
   let raw = match txn.get(&key).await {
     Ok(raw) => raw,
     Err(err) if is_fast_update_retryable(&err) => {
@@ -349,9 +352,10 @@ async fn execute_update_optimistic<B: KvClient>(
   let Some(raw) = raw else {
     return Ok(Some(PointUpdateOutcome::none(false)));
   };
+  let aad = anydb_store::RowKeyAad::new(keyspace_id, &key);
   let row_val_li = fast
     .store
-    .decode_projected(&raw, &fast.projection)
+    .decode_projected(&raw, &fast.projection, aad)
     .map_err(store_error_diag)?;
   let Some(new_value_li) = apply_assignments(ctx, fast, plan_ref, slot, row_val_li)? else {
     return Ok(Some(PointUpdateOutcome::none(false)));
@@ -470,7 +474,8 @@ async fn execute_update_pessimistic<B: KvClient>(
         return Err(store_error_diag(err));
       }
     };
-    let row_val_li = match fast.store.decode_projected(&raw, &fast.projection) {
+    let aad = anydb_store::RowKeyAad::new(txn.keyspace_id(), &key);
+    let row_val_li = match fast.store.decode_projected(&raw, &fast.projection, aad) {
       Ok(row_val_li) => row_val_li,
       Err(err) => {
         let _ = txn.rollback().await;

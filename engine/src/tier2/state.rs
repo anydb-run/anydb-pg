@@ -360,10 +360,6 @@ impl RoutineCatalog {
 }
 
 /// Shared view of the unified routine catalog.
-///
-/// `Tier2Catalog` exposes two historical field names over one shared cell so
-/// existing trigger-resolution call sites keep their borrow discipline while
-/// every routine map stores a single copy of the state.
 pub(crate) struct RoutineView {
   inner: Rc<RefCell<RoutineCatalog>>,
 }
@@ -399,10 +395,8 @@ impl RoutineView {
 pub struct Tier2Catalog<B: KvClient = TiKvClient> {
   /// Listener sets and pending deliveries, keyed by session identifier.
   pub(crate) session_map: RefCell<HashMap<u64, SessionTier2>>,
-  /// Unified routine catalog view shared with [`Self::sql_func_map`].
+  /// Unified routine catalog storing both PL/pgSQL and SQL routines.
   pub(crate) func_map: RoutineView,
-  /// Alias view over the same unified routine catalog for trigger resolution.
-  pub(crate) sql_func_map: RoutineView,
   /// Memoized `pg_proc.prorettype` of PL function bodies, keyed by
   /// `(body digest, return shape)`.
   pub(crate) ret_oid_map: RefCell<RetOidMap>,
@@ -425,14 +419,9 @@ pub struct Tier2Catalog<B: KvClient = TiKvClient> {
 
 impl<B: KvClient> Default for Tier2Catalog<B> {
   fn default() -> Self {
-    let routine_view = RoutineView::default();
-    let sql_routine_view = RoutineView {
-      inner: Rc::clone(&routine_view.inner),
-    };
     Self {
       session_map: RefCell::new(HashMap::default()),
-      func_map: routine_view,
-      sql_func_map: sql_routine_view,
+      func_map: RoutineView::default(),
       ret_oid_map: RefCell::new(HashMap::default()),
       trigger_map: RefCell::new(HashMap::default()),
       policy_map: RefCell::new(HashMap::default()),

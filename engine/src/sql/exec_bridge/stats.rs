@@ -21,6 +21,8 @@ struct TableStatsUpdate {
   db_id: DatabaseId,
   /// Logical table identifier for targeted DDL invalidation.
   table_id: TableId,
+  /// Physical table identifier for targeted `SYS_STATS` CDC invalidation.
+  phys_table_id: i64,
   /// Table-level `SYS_STATS` key.
   key: Vec<u8>,
   /// Catalog table version of the decoded generation.
@@ -123,13 +125,38 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
     .iter()
     .map(|meta| stats_key(meta.org_id, meta.db_id, meta.phys_table_id, TABLE_STAT_COL))
     .collect();
+  let stats_cache = ctx.engine.stats_cache();
+  let lease_live = ctx.engine.is_node_lease_live();
+  let mut loaded = LoadedStats::default();
+  let mut miss_idx_li: Vec<usize> = Vec::new();
+  for (idx, (meta, key)) in meta_li.iter().zip(table_key_li.iter()).enumerate() {
+    if lease_live
+      && let Some(stats_opt) = stats_cache.get_if_version_fresh(key, meta.table_version)
+    {
+      if let Some(stats) = stats_opt {
+        loaded
+          .table_catalog_map
+          .insert(meta.table_id, stats);
+      }
+      continue;
+    }
+    miss_idx_li.push(idx);
+  }
+  if miss_idx_li.is_empty() {
+    return Ok(loaded);
+  }
+
+  let miss_key_li: Vec<Vec<u8>> = miss_idx_li
+    .iter()
+    .map(|&idx| table_key_li[idx].clone())
+    .collect();
   // Load from an independent snapshot instead of the user transaction so a
   // cached catalog never inherits an older isolation snapshot or its overlay.
   let backend = ctx.engine.kv_backend();
   let ts = backend.tso().await.map_err(kv_diag)?;
   let raw_li = backend
     .get(GetReq {
-      key_li: table_key_li.clone(),
+      key_li: miss_key_li,
       ts,
       mode: ReadMode::Leader,
       budget: ctx.budget,
@@ -138,40 +165,32 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
     })
     .await
     .map_err(kv_diag)?;
-  if raw_li.len() != meta_li.len() {
+  if raw_li.len() != miss_idx_li.len() {
     return Err(internal("SYS_STATS batch_get response count mismatch"));
   }
-  let mut raw_opt_li: Vec<Option<Vec<u8>>> = raw_li;
-
-  let stats_cache = ctx.engine.stats_cache();
-  let hit_li: Vec<Option<Option<Rc<StatsCatalog>>>> = meta_li
-    .iter()
-    .zip(table_key_li.iter())
-    .enumerate()
-    .map(|(idx, (meta, key))| {
-      stats_cache.get_if_fresh(key, meta.table_version, raw_opt_li[idx].as_deref())
-    })
-    .collect();
-
-  let mut loaded = LoadedStats::default();
+  let mut raw_opt_li: Vec<Option<Vec<u8>>> = (0..meta_li.len()).map(|_| None).collect();
   let mut miss_catalog_li: Vec<Option<StatsCatalog>> = (0..meta_li.len()).map(|_| None).collect();
   let mut missing_col_req: Vec<(usize, Vec<u8>)> = Vec::new();
   let mut update_li: Vec<TableStatsUpdate> = Vec::new();
 
-  for (idx, (meta, key)) in meta_li.iter().zip(table_key_li.iter()).enumerate() {
-    if let Some(stats_opt) = &hit_li[idx] {
+  for (idx, raw_opt) in miss_idx_li.iter().copied().zip(raw_li) {
+    let meta = &meta_li[idx];
+    let key = &table_key_li[idx];
+    if let Some(stats_opt) = stats_cache.get_if_fresh(key, meta.table_version, raw_opt.as_deref()) {
       if let Some(stats) = stats_opt {
         loaded
           .table_catalog_map
-          .insert(meta.table_id, Rc::clone(stats));
+          .insert(meta.table_id, stats);
       }
       continue;
     }
+    raw_opt_li[idx] = raw_opt;
     let Some(raw) = raw_opt_li[idx].as_ref() else {
       update_li.push(TableStatsUpdate {
         org_id: meta.org_id,
         db_id: meta.db_id,
         table_id: meta.table_id,
+        phys_table_id: meta.phys_table_id,
         key: key.clone(),
         table_version: meta.table_version,
         raw: None,
@@ -256,6 +275,7 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
       org_id: meta.org_id,
       db_id: meta.db_id,
       table_id: meta.table_id,
+      phys_table_id: meta.phys_table_id,
       key: table_key_li[idx].clone(),
       table_version: meta.table_version,
       raw: raw_opt_li[idx].take(),
@@ -271,6 +291,7 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
         org_id: update.org_id,
         db_id: update.db_id,
         table_id: update.table_id,
+        phys_table_id: update.phys_table_id,
         table_version: update.table_version,
         raw: update.raw,
         stats: update.stats,

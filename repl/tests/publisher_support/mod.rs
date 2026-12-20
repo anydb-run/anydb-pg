@@ -13,7 +13,7 @@ use anydb_pg_repl::{
   ChangeBatch, Origin, PgReplStream, ReplBackend, ReplConfig, ReplWrite, Result, SlotState,
   StreamSetup, StreamingMode, slot_key,
 };
-use anydb_store::encode_row_xmin;
+use anydb_store::{RowKeyAad, encode_row_xmin};
 use anydb_tuple::{TABLE_PREFIX, encode_i64, encode_scope_datum};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -226,8 +226,9 @@ pub fn row_key(phys_table_id: i64, scope_id: Option<u64>) -> Vec<u8> {
   key
 }
 
-pub fn row_value(value_li: &[(ColId, OwnedDatum)]) -> Vec<u8> {
-  encode_row_xmin(value_li, 0).expect("encode row")
+pub fn row_value(key: &[u8], value_li: &[(ColId, OwnedDatum)]) -> Vec<u8> {
+  let aad = RowKeyAad::new(anydb_base::KeyspaceId::new(3).expect("ks"), key);
+  encode_row_xmin(value_li, 0, aad).expect("encode row")
 }
 
 pub fn config() -> ReplConfig {

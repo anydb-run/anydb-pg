@@ -426,9 +426,10 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       suffix_li.push(suffix);
     }
 
+    let keyspace_id = backend.keyspace().id();
     let raw_row_li = backend
       .get(GetReq {
-        key_li: row_key_li,
+        key_li: row_key_li.clone(),
         ts: req.read_ts,
         mode: ReadMode::Leader,
         budget,
@@ -438,11 +439,15 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       .await?;
     let full_proj = store.full_projection();
     let mut row_li = Vec::with_capacity(suffix_li.len());
-    for (key, raw_opt) in suffix_li.into_iter().zip(raw_row_li) {
+    for ((key, row_key), raw_opt) in suffix_li.into_iter().zip(&row_key_li).zip(raw_row_li) {
       let raw = raw_opt.ok_or(DdlError::Host(
         "matview base row missing during snapshot scan",
       ))?;
-      let val_li = store.decode(&raw, &full_proj)?;
+      let val_li = store.decode(
+        &raw,
+        &full_proj,
+        anydb_store::RowKeyAad::new(keyspace_id, row_key),
+      )?;
       // Canonical tail-less encoding omits the trailer and `xmin`, so identical
       // payloads across the live table and fresh staging table compare byte-equal.
       let value = encode_canonical_row(&val_li)?;

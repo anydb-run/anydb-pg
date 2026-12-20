@@ -167,6 +167,7 @@ impl TablePageCursor {
     let mut last_raw_key: Option<Vec<u8>> = None;
     loop {
       let limit = self.fetch_cap.max(1);
+      let keyspace_id = txn.keyspace_id();
       let raw_li = store
         .scan_raw_dir(txn, (self.next.as_deref(), None), limit, false)
         .await
@@ -195,7 +196,11 @@ impl TablePageCursor {
           .decode_row_handle(&raw_key)
           .map_err(store_error_diag)?;
         let val_li = store
-          .decode_projected(&raw, projection)
+          .decode_projected(
+            &raw,
+            projection,
+            anydb_store::RowKeyAad::new(keyspace_id, &raw_key),
+          )
           .map_err(store_error_diag)?;
         self.observe_row(row_byte);
         page_byte = page_byte.saturating_add(row_byte);

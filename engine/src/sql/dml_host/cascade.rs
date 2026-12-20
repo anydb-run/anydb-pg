@@ -434,7 +434,11 @@ async fn find_matching_child_rows<B: KvClient>(
       return Ok(Vec::new());
     };
     let val_li = leaf_store
-      .decode(&raw, &leaf_full)
+      .decode(
+        &raw,
+        &leaf_full,
+        anydb_store::RowKeyAad::new(txn.keyspace_id(), &key),
+      )
       .map_err(store_error_diag)?;
     return Ok(vec![(handle, val_li)]);
   }

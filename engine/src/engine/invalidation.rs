@@ -8,7 +8,7 @@
 
 use anydb_autoid::AutoIdKey;
 use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, Tso, UserId};
-use anydb_catalog::{AUTOID_KIND_TXID, CatalogInvalidation};
+use anydb_catalog::{AUTOID_KIND_TXID, CatalogInvalidation, TableLockScope};
 use anydb_cdc::{CdcChange, InvalidationKey, WatchEvent, WatchPayload};
 use anydb_kv::KvClient;
 use anydb_org::{OrgInvalidation, OrgInvalidationTarget, UserRecord, parse_user_key};
@@ -422,11 +422,47 @@ impl<B: KvClient> EngineCtx<B> {
         self.cluster.lock_wake.signal();
         0
       }
+      InvalidationKey::Stats {
+        org_id,
+        db_id,
+        phys_table_id,
+      } => {
+        self
+          .catalog
+          .stats_cache
+          .evict_phys_table(org_id, db_id, phys_table_id);
+        self.clear_plan_cache();
+        0
+      }
+      InvalidationKey::TableLock {
+        org_id,
+        db_id,
+        table_id,
+        guard_mask,
+      } => {
+        self.catalog.kv.apply_table_lock_cdc(
+          TableLockScope {
+            org_id: org_id.get(),
+            db_id: db_id.get(),
+            table_id,
+          },
+          guard_mask,
+        );
+        self.cluster.lock_wake.signal();
+        0
+      }
+      InvalidationKey::NodeLease => {
+        if let Ok(executor) = self.ddl_executor() {
+          executor.wake_node_barrier();
+        }
+        0
+      }
     };
     // The separate user-revocation stream can overtake the ordered watch
     // stream, so only the watch copy proves the contiguous consumed progress.
     if msg.user_revoke.is_none() {
       self.note_control_ts(ts);
+      self.report_applied_control_ts();
     }
     next
   }
@@ -475,6 +511,7 @@ impl<B: KvClient> EngineCtx<B> {
     self.catalog.dir.borrow_mut().clear_all_org_dbs_loaded();
     self.catalog.stats_cache.clear();
     self.catalog.catalog_snap_cache.clear();
+    self.catalog.kv.clear_table_lock_empty();
     self.catalog.txid_alloc_map.borrow_mut().prune_dead_weak();
     self.trim_auxiliary_maps();
     self.invalidate_org_plane_li(OrgInvalidation::all(commit_ts));

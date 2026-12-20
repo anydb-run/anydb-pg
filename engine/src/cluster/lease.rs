@@ -83,11 +83,12 @@ impl<B: KvClient> EngineCtx<B> {
       local_snapshot_min,
       last_summary: None,
       last_lease: None,
+      last_synced_lease: None,
       report_tx,
       summary_rx,
     };
     worker.flush_pending();
-    insert_core_client(engine_key, CoreClient::Worker(worker));
+    insert_core_client(engine_key, CoreClient::Worker(Box::new(worker)));
     NodeCoreSlot { engine_key }
   }
 
@@ -265,16 +266,21 @@ impl<B: KvClient> EngineCtx<B> {
     let ack = ack_rx
       .await
       .map_err(|_| Error::runtime("node snapshot publish ack channel closed"))??;
-    if let Some(lease) = ack.lease {
+    let synced_lease = if let Some(lease) = ack.lease {
       let tso_now = lease.expire_ts_ms.saturating_sub(NODE_LEASE_TTL_MS);
-      self
-        .lease
-        .tso_wall_offset_ms
-        .set(tso_now as i64 - now_ms() as i64);
+      let offset = tso_now as i64 - now_ms() as i64;
+      self.lease.tso_wall_offset_ms.set(offset);
       let _ = self.lease.schema_validator.observe_lease(&lease, tso_now);
+      self
+        .catalog
+        .kv
+        .set_table_lock_snapshot_lease(lease.expire_ts_ms, offset);
+      Some((lease, offset))
     } else {
       self.lease.schema_validator.expire_lease();
-    }
+      self.catalog.kv.expire_table_lock_snapshot();
+      None
+    };
     with_core_client_mut(engine_key, |slot| {
       if let Some(CoreClient::Worker(worker)) = slot {
         if let Some(mut summary) = ack.summary {
@@ -282,6 +288,7 @@ impl<B: KvClient> EngineCtx<B> {
           worker.last_summary = Some(summary);
         }
         worker.last_lease = ack.lease;
+        worker.last_synced_lease = synced_lease;
         worker.drain_summary();
         if pending_wm.is_some() && worker.pending_watermark == pending_wm {
           worker.pending_watermark = None;
@@ -292,6 +299,31 @@ impl<B: KvClient> EngineCtx<B> {
       }
     });
     Ok((ack.lease, ack.generation))
+  }
+
+  /// Syncs this SQL worker core's local lease proofs from Infra's summary ring.
+  #[inline]
+  pub(crate) fn sync_worker_lease_from_summary(&self) {
+    let update = with_core_client_mut(engine_key_of(self), |slot| match slot {
+      Some(CoreClient::Worker(worker)) => worker.take_updated_lease(),
+      _ => None,
+    });
+    match update {
+      Some(Some((lease, offset))) => {
+        let tso_now = lease.expire_ts_ms.saturating_sub(NODE_LEASE_TTL_MS);
+        self.lease.tso_wall_offset_ms.set(offset);
+        let _ = self.lease.schema_validator.observe_lease(&lease, tso_now);
+        self
+          .catalog
+          .kv
+          .set_table_lock_snapshot_lease(lease.expire_ts_ms, offset);
+      }
+      Some(None) => {
+        self.lease.schema_validator.expire_lease();
+        self.catalog.kv.expire_table_lock_snapshot();
+      }
+      None => {}
+    }
   }
 
   /// Publishes this core's latest applied control watermark to its coordinator.
@@ -379,6 +411,7 @@ impl<B: KvClient> EngineCtx<B> {
       // and the cluster view must drop this node's stale observation instead of
       // fabricating liveness.
       self.lease.schema_validator.expire_lease();
+      self.catalog.kv.expire_table_lock_snapshot();
       self
         .cluster
         .cluster_view
@@ -390,15 +423,18 @@ impl<B: KvClient> EngineCtx<B> {
     // Derive the TSO physical timestamp stamped onto `lease` without issuing a
     // second TSO RPC, keeping each heartbeat at 1 TSO + 1 Get + 1 CAS Put.
     let tso_now = lease.expire_ts_ms.saturating_sub(NODE_LEASE_TTL_MS);
-    self
-      .lease
-      .tso_wall_offset_ms
-      .set(tso_now as i64 - now_ms() as i64);
+    let offset = tso_now as i64 - now_ms() as i64;
+    self.lease.tso_wall_offset_ms.set(offset);
     // A committed heartbeat is also the local lease observation: the zero-RPC
     // schema proof and the cluster view must see the value the store committed
     // without waiting for the next remote scan.
     if !self.lease.schema_validator.observe_lease(&lease, tso_now) {
       log::warn!("anydb: committed node lease was rejected by the local schema proof");
+    } else {
+      self
+        .catalog
+        .kv
+        .set_table_lock_snapshot_lease(lease.expire_ts_ms, offset);
     }
     {
       let mut view = self.cluster.cluster_view.borrow_mut();

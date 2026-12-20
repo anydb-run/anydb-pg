@@ -223,8 +223,12 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
       let Some(mut last_key) = pair_li.last().map(|(key, _)| key.clone()) else {
         break;
       };
-      for (_, raw) in pair_li {
-        let val_li = store.decode(&raw, &key_col_li)?;
+      for (key, raw) in pair_li {
+        let val_li = store.decode(
+          &raw,
+          &key_col_li,
+          anydb_store::RowKeyAad::new(txn.keyspace_id(), &key),
+        )?;
         let mut tuple = Vec::with_capacity(key_col_li.len());
         let mut complete = true;
         for col_id in &key_col_li {

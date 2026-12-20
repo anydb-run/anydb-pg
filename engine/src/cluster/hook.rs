@@ -1,5 +1,7 @@
 //! Node-level cluster hook assembled from the embedded engine.
 
+use hio::chan::{AsyncRx, spsc};
+
 use super::*;
 
 /// Node-level cluster hook assembled from the embedded engine.
@@ -9,6 +11,12 @@ pub struct EmbedClusterHook<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed> 
   cancel_core: Option<usize>,
   /// Whether this hook builds the notification pipeline of its engine.
   notify: bool,
+  /// Whether this hook builds the cancel-signal pipeline of its engine.
+  cancel: bool,
+  /// Optional lock-free notification fanout receiver from the Infra core.
+  notify_rx: Option<AsyncRx<spsc::Ring<NodeNotifyMsg>>>,
+  /// Optional lock-free cancel fanout receiver from the Infra core.
+  cancel_rx: Option<AsyncRx<spsc::Ring<NodeCancelMsg>>>,
   /// Static CDC feed body selected by this hook.
   cdc: PhantomData<S>,
 }
@@ -29,8 +37,35 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedClusterHook<B, S> {
       engine,
       cancel_core: None,
       notify: true,
+      cancel: true,
+      notify_rx: None,
+      cancel_rx: None,
       cdc: PhantomData,
     }
+  }
+
+  /// Uses the Infra core's lock-free notification fanout instead of opening a
+  /// per-worker `SYS_NOTIFY_LOG` CDC stream.
+  #[must_use]
+  pub fn with_fanout_notify(
+    mut self,
+    rx: AsyncRx<spsc::Ring<NodeNotifyMsg>>,
+  ) -> Self {
+    self.notify_rx = Some(rx);
+    self.notify = true;
+    self
+  }
+
+  /// Uses the Infra core's lock-free cancel fanout instead of opening a
+  /// per-listener `SYS_CANCEL_SIGNAL` CDC stream.
+  #[must_use]
+  pub fn with_fanout_cancel(
+    mut self,
+    rx: AsyncRx<spsc::Ring<NodeCancelMsg>>,
+  ) -> Self {
+    self.cancel_rx = Some(rx);
+    self.cancel = true;
+    self
   }
 
   /// Restricts the cancel listener to the rows of one cancel-hub core.
@@ -51,6 +86,13 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedClusterHook<B, S> {
     self.notify = false;
     self
   }
+
+  /// Leaves the node cancel-signal pipeline to the single node-level owner.
+  #[must_use]
+  pub fn without_cancel(mut self) -> Self {
+    self.cancel = false;
+    self
+  }
 }
 
 impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> ClusterHookSpi for EmbedClusterHook<B, S> {
@@ -61,12 +103,28 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> ClusterHookSpi for EmbedClusterHoo
     if !self.notify {
       return Ok(None);
     }
+    if let Some(rx) = self.notify_rx.take() {
+      return Ok(Some(EmbedNotifyListener::from_fanout(
+        Rc::clone(&self.engine),
+        rx,
+      )));
+    }
     EmbedNotifyListener::with_feed(Rc::clone(&self.engine))
       .await
       .map(Some)
   }
 
   async fn cancel_listener(&mut self) -> ServerResult<Option<Self::Cancel>> {
+    if !self.cancel {
+      return Ok(None);
+    }
+    if let Some(rx) = self.cancel_rx.take() {
+      let listener = EmbedCancelListener::from_fanout(Rc::clone(&self.engine), rx);
+      return Ok(Some(match self.cancel_core {
+        Some(core) => listener.with_core(core),
+        None => listener,
+      }));
+    }
     let listener = EmbedCancelListener::with_feed(Rc::clone(&self.engine)).await?;
     Ok(Some(match self.cancel_core {
       Some(core) => listener.with_core(core),

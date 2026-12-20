@@ -5,7 +5,11 @@ use anydb_net::PID_NODE_MASK;
 use anydb_pg_server::cluster::WireCancel;
 use anydb_runtime::runtime::reopen_feed;
 
-use super::*;
+use super::{
+  *,
+  fanout::{NodeCancelMsg, NodeNotifyMsg, apply_fanout_cancel, deliver_fanout_notify},
+};
+use hio::chan::{AsyncRx, spsc};
 
 /// Maximum reclaim writes committed by one cancel-signal cleanup batch.
 const CANCEL_SIGNAL_DELETE_BATCH: usize = 256;
@@ -40,6 +44,14 @@ fn cancel_cfg(start: Tso, local_node: u64) -> CdcResult<PipelineCfg> {
   Ok(cfg.with_key_range(begin, end))
 }
 
+/// Backing source of one [`EmbedCancelListener`].
+enum CancelSource<S: CdcFeedSpi> {
+  /// Dedicated `SYS_CANCEL_SIGNAL` CDC feed (single-loop mode).
+  Feed(RuntimeCdcFeed<S>),
+  /// Lock-free SPSC fanout fed by the Infra core's single CDC stream.
+  Fanout(AsyncRx<spsc::Ring<NodeCancelMsg>>),
+}
+
 /// One cross-node cancel-signal listener fed by `SYS_CANCEL_SIGNAL`.
 pub struct EmbedCancelListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed> {
   engine: Rc<EngineCtx<B>>,
@@ -52,8 +64,8 @@ pub struct EmbedCancelListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFee
   /// When set, a row is claimed only when its wire pid routes to this core, so
   /// sibling listener cores never race over each other's cancel signals.
   core_id: Option<usize>,
-  /// Ordered change stream of the local node prefix.
-  cdc: RuntimeCdcFeed<S>,
+  /// Ordered change stream or lock-free Infra fanout receiver.
+  source: CancelSource<S>,
   /// Last commit timestamp fully consumed from the stream.
   checkpoint: Tso,
   /// Whether a terminal stream failure still has to be rebuilt.
@@ -63,6 +75,24 @@ pub struct EmbedCancelListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFee
 }
 
 impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
+  /// Builds one listener consuming fanned-out events from the Infra core.
+  #[must_use]
+  pub fn from_fanout(
+    engine: Rc<EngineCtx<B>>,
+    rx: AsyncRx<spsc::Ring<NodeCancelMsg>>,
+  ) -> Self {
+    Self {
+      engine,
+      pid_li: Vec::new(),
+      wire_li: Vec::new(),
+      core_id: None,
+      source: CancelSource::Fanout(rx),
+      checkpoint: Tso::ZERO,
+      invalid: false,
+      started: true,
+    }
+  }
+
   /// Builds one listener over the selected static feed body.
   ///
   /// The ordered pipeline is opened eagerly, so a construction failure reaches
@@ -87,7 +117,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
       pid_li: Vec::new(),
       wire_li: Vec::new(),
       core_id: None,
-      cdc,
+      source: CancelSource::Feed(cdc),
       checkpoint: Tso::new(ts),
       invalid: false,
       started: false,
@@ -100,15 +130,20 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
   /// gRPC failure restarts from the same checkpoint the catalog feed uses and a
   /// signal committed during the outage is replayed instead of being lost.
   async fn rebuild(&mut self) -> ServerResult<()> {
+    if matches!(self.source, CancelSource::Fanout(_)) {
+      return Ok(());
+    }
     let cfg = cancel_cfg(self.checkpoint, local_node_id(&self.engine))
       .map_err(|_| AnydbPgServerError::State("cancel signal range failed"))?;
-    self.cdc = reopen_feed(
-      "cancel signal",
-      &self.engine.backend,
-      &self.engine.store.keyspace,
-      cfg,
-    )
-    .map_err(|_| AnydbPgServerError::State("cancel signal pipeline failed"))?;
+    self.source = CancelSource::Feed(
+      reopen_feed(
+        "cancel signal",
+        &self.engine.backend,
+        &self.engine.store.keyspace,
+        cfg,
+      )
+      .map_err(|_| AnydbPgServerError::State("cancel signal pipeline failed"))?,
+    );
     self.invalid = false;
     self.started = false;
     Ok(())
@@ -284,22 +319,28 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
   }
 
   /// Blocks on the next ordered change batch of the local node prefix.
+  ///
+  /// Filters matching non-empty `Put` rows before inspecting time and prefers
+  /// `batch.resolved_ts` so idle heartbeats issue zero PD TSO RPCs.
   async fn wait_batch(&mut self) -> ServerResult<()> {
-    let Some(batch) = self.cdc.next().await? else {
-      // The feed body ended: report the terminal state so the driver backs off
-      // and the next poll rebuilds from the last consumed checkpoint instead
-      // of treating the ended stream as a completed quiet poll.
-      return Err(AnydbPgServerError::State("cancel signal feed ended"));
+    let batch = match &mut self.source {
+      CancelSource::Fanout(rx) => {
+        let msg = rx
+          .recv()
+          .await
+          .map_err(|_| AnydbPgServerError::State("cancel fanout closed"))?;
+        apply_fanout_cancel(&self.engine, msg, &mut self.pid_li, &mut self.wire_li).await?;
+        while let Ok(msg) = rx.try_recv() {
+          apply_fanout_cancel(&self.engine, msg, &mut self.pid_li, &mut self.wire_li).await?;
+        }
+        return Ok(());
+      }
+      CancelSource::Feed(cdc) => cdc
+        .next()
+        .await?
+        .ok_or(AnydbPgServerError::State("cancel signal feed ended"))?,
     };
     self.checkpoint = self.checkpoint.max(batch.resolved_ts);
-    let ts = self
-      .engine
-      .store
-      .tso
-      .tso()
-      .await
-      .map_err(|_| AnydbPgServerError::State("cancel signal timestamp failed"))?;
-    let now_ms = tso_physical_ms(ts);
     let prefix = cancel_signal_prefix(local_node_id(&self.engine));
     let mut row_li = Vec::new();
     for change in &batch.change_li {
@@ -314,9 +355,22 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
       }
       row_li.push((change.key.clone(), value.to_vec()));
     }
-    if !row_li.is_empty() {
-      self.apply_signal_page(row_li, now_ms).await?;
+    if row_li.is_empty() {
+      return Ok(());
     }
+    let now_ms = if batch.resolved_ts.get() != 0 {
+      tso_physical_ms(batch.resolved_ts.get())
+    } else {
+      let ts = self
+        .engine
+        .store
+        .tso
+        .tso()
+        .await
+        .map_err(|_| AnydbPgServerError::State("cancel signal timestamp failed"))?;
+      tso_physical_ms(ts)
+    };
+    self.apply_signal_page(row_li, now_ms).await?;
     Ok(())
   }
 }
@@ -453,10 +507,18 @@ impl SessionCancel {
     *self = Self::register(engine, new_pid, activity);
   }
 }
+/// Backing source of one [`EmbedNotifyListener`].
+enum NotifySource<S: CdcFeedSpi> {
+  /// Dedicated `SYS_NOTIFY_LOG` CDC feed (single-loop mode).
+  Feed(RuntimeCdcFeed<S>),
+  /// Lock-free SPSC fanout fed by the Infra core's single CDC stream.
+  Fanout(AsyncRx<spsc::Ring<NodeNotifyMsg>>),
+}
+
 /// One node-level notification listener fed by the `SYS_NOTIFY_LOG` CDC stream.
 pub struct EmbedNotifyListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed> {
   engine: Rc<EngineCtx<B>>,
-  cdc: RuntimeCdcFeed<S>,
+  source: NotifySource<S>,
   /// Last commit timestamp fully consumed from the stream.
   checkpoint: Tso,
   /// Whether a terminal stream failure still has to be rebuilt.
@@ -464,6 +526,20 @@ pub struct EmbedNotifyListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFee
 }
 
 impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedNotifyListener<B, S> {
+  /// Builds one listener consuming fanned-out events from the Infra core.
+  #[must_use]
+  pub fn from_fanout(
+    engine: Rc<EngineCtx<B>>,
+    rx: AsyncRx<spsc::Ring<NodeNotifyMsg>>,
+  ) -> Self {
+    Self {
+      engine,
+      source: NotifySource::Fanout(rx),
+      checkpoint: Tso::ZERO,
+      invalid: false,
+    }
+  }
+
   /// Builds one listener over the selected static feed body.
   ///
   /// The ordered pipeline is opened eagerly, so a construction failure is
@@ -486,7 +562,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedNotifyListener<B, S> {
       .map_err(|_| AnydbPgServerError::State("notify pipeline failed"))?;
     Ok(Self {
       engine,
-      cdc,
+      source: NotifySource::Feed(cdc),
       checkpoint: start,
       invalid: false,
     })
@@ -494,13 +570,18 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedNotifyListener<B, S> {
 
   /// Reopens the dead notification stream from the last consumed checkpoint.
   async fn rebuild(&mut self) -> ServerResult<()> {
-    self.cdc = reopen_feed(
-      "notify",
-      &self.engine.backend,
-      &self.engine.store.keyspace,
-      notify_cfg(self.checkpoint),
-    )
-    .map_err(|_| AnydbPgServerError::State("notify pipeline failed"))?;
+    if matches!(self.source, NotifySource::Fanout(_)) {
+      return Ok(());
+    }
+    self.source = NotifySource::Feed(
+      reopen_feed(
+        "notify",
+        &self.engine.backend,
+        &self.engine.store.keyspace,
+        notify_cfg(self.checkpoint),
+      )
+      .map_err(|_| AnydbPgServerError::State("notify pipeline failed"))?,
+    );
     self.invalid = false;
     Ok(())
   }
@@ -511,22 +592,35 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> NotifyListenerSpi for EmbedNotifyL
     if self.invalid {
       self.rebuild().await?;
     }
-    let batch = match self.cdc.next().await {
-      Ok(Some(batch)) => batch,
-      // A feed body that yields `None` has ended (a real feed only parks until
-      // the next change or its own abort), so surface the state instead of
-      // swallowing it: the driver sees a failed poll, backs off, and the next
-      // poll rebuilds the stream from the last consumed checkpoint.
-      Ok(None) => {
-        self.invalid = true;
-        return Err(AnydbPgServerError::State("notify feed ended"));
+    let batch = match &mut self.source {
+      NotifySource::Fanout(rx) => {
+        let msg = rx
+          .recv()
+          .await
+          .map_err(|_| AnydbPgServerError::State("notify fanout closed"))?;
+        deliver_fanout_notify(&self.engine, msg);
+        while let Ok(msg) = rx.try_recv() {
+          deliver_fanout_notify(&self.engine, msg);
+        }
+        return Ok(());
       }
-      Err(err) => {
-        // The stream is terminal: mark the listener invalid so the next poll
-        // rebuilds it instead of waiting on a dead feed.
-        self.invalid = true;
-        return Err(err.into());
-      }
+      NotifySource::Feed(cdc) => match cdc.next().await {
+        Ok(Some(batch)) => batch,
+        // A feed body that yields `None` has ended (a real feed only parks until
+        // the next change or its own abort), so surface the state instead of
+        // swallowing it: the driver sees a failed poll, backs off, and the next
+        // poll rebuilds the stream from the last consumed checkpoint.
+        Ok(None) => {
+          self.invalid = true;
+          return Err(AnydbPgServerError::State("notify feed ended"));
+        }
+        Err(err) => {
+          // The stream is terminal: mark the listener invalid so the next poll
+          // rebuilds it instead of waiting on a dead feed.
+          self.invalid = true;
+          return Err(err.into());
+        }
+      },
     };
     self.checkpoint = self.checkpoint.max(batch.resolved_ts);
     for change in &batch.change_li {

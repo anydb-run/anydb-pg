@@ -551,6 +551,7 @@ async fn validate_rewrite_rows<B: KvClient>(
   let col_id = check.target.col_id;
   let row_prefix = store.row_prefix();
   let mut cursor: Option<Vec<u8>> = None;
+  let keyspace_id = txn.keyspace_id();
   loop {
     let page = store
       .scan_raw_dir(txn, (cursor.as_deref(), None), VALIDATE_SCAN_PAGE, false)
@@ -558,8 +559,10 @@ async fn validate_rewrite_rows<B: KvClient>(
       .map_err(store_diag)?;
     let short = page.len() < VALIDATE_SCAN_PAGE as usize;
     let last_key = page.last().map(|(key, _)| key.clone());
-    for (_, raw) in &page {
-      let prepared = store.prepare_row(raw).map_err(store_diag)?;
+    for (key, raw) in &page {
+      let prepared = store
+        .prepare_row(raw, anydb_store::RowKeyAad::new(keyspace_id, key))
+        .map_err(store_diag)?;
       let stored_non_null = prepared.has_non_null(col_id).map_err(store_diag)?;
       let missing_non_null = !stored_non_null
         && check

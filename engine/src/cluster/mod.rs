@@ -11,6 +11,7 @@
 mod activity;
 mod cancel;
 mod db_session;
+mod fanout;
 mod hook;
 mod lease;
 mod registry;
@@ -45,6 +46,8 @@ use anydb_runtime::{
 pub(crate) use cancel::SessionCancel;
 pub use cancel::{EmbedCancelListener, EmbedNotifyListener};
 pub use db_session::{IdleDbAction, LocalAbortHook, PeerDbHook, PeerDbReplyRx, PeerDbReq};
+pub use fanout::{NodeCancelMsg, NodeNotifyMsg, NodeSignalRx};
+pub(crate) use fanout::{NodeSignalTx, dispatch_infra_signal_li, signal_fanout_pair};
 use hio_sync::AbortSource;
 pub use hook::EmbedClusterHook;
 

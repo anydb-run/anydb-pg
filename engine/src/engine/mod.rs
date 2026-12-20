@@ -567,6 +567,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// The validator is zero-RPC: a live lease whose applied version equals the
   /// planned descriptor version skips the commit-time catalog read entirely.
   pub fn is_schema_fence_fresh(&self, fence: &SchemaFence, _now: Instant) -> bool {
+    self.sync_worker_lease_from_summary();
     self
       .lease
       .schema_validator
@@ -596,6 +597,13 @@ impl<B: KvClient> EngineCtx<B> {
   /// Current PD TSO physical millisecond projected from the wall clock.
   pub(crate) fn lease_now_ms(&self) -> u64 {
     (now_ms() as i64 + self.lease.tso_wall_offset_ms.get()).max(0) as u64
+  }
+
+  /// Whether this node's lease proof is currently valid for CDC-backed caches.
+  #[inline]
+  pub(crate) fn is_node_lease_live(&self) -> bool {
+    self.sync_worker_lease_from_summary();
+    self.lease.schema_validator.lease_live(self.lease_now_ms())
   }
 
   /// Attaches the current node-local fence proof to a transaction.

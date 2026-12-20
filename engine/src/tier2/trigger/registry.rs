@@ -56,7 +56,6 @@ impl<B: KvClient> Tier2State<B> {
     let lower_name = name.to_ascii_lowercase();
     let sig_li = self.func_sig_candidate_li(org_id, db_id, &lower_name);
     let func_map = self.func_map.borrow();
-    let sql_map = self.sql_func_map.borrow();
     let check_schema = |schema: &str| -> Option<TriggerFnRes> {
       let key = sig_li
         .iter()
@@ -70,7 +69,7 @@ impl<B: KvClient> Tier2State<B> {
           format!("function {name}() must return type trigger"),
         )));
       }
-      if sql_map.contains_key(&(org_id, db_id, key.clone())) {
+      if func_map.contains_key(&(org_id, db_id, key.clone())) {
         return Some(Err((
           "42P17",
           format!("function {name}() must return type trigger"),

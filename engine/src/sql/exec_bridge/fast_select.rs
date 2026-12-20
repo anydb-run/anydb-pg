@@ -536,6 +536,7 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
     PointProbe::Pk(handle_li) => {
       if handle_li.is_empty() { return Ok(Some(Vec::new())); }
       let mut txn = ctx.txn.lock().await;
+      let keyspace_id = txn.keyspace_id();
       txn.track_read(ReadShape::Point, meta.phys_table_id, meta.scope_id).await.map_err(store_error_diag)?;
       let row_li = if let Some((strength, policy)) = fast.lock {
         let key_li: Vec<Vec<u8>> = handle_li.iter().map(|handle| fast.store.row_key(handle)).collect();
@@ -545,8 +546,12 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
           txn.batch_get_for_update(&key_li, strength, policy).await.map_err(store_error_diag)?
         };
         let mut out = Vec::with_capacity(raw_li.len());
-        for raw in raw_li.into_iter().flatten() {
-          out.push(Some(fast.store.decode_projected(&raw, &fast.projection).map_err(store_error_diag)?));
+        for (key, raw) in key_li.iter().zip(raw_li) {
+          let Some(raw) = raw else {
+            continue;
+          };
+          let aad = anydb_store::RowKeyAad::new(keyspace_id, key);
+          out.push(Some(fast.store.decode_projected(&raw, &fast.projection, aad).map_err(store_error_diag)?));
         }
         out
       } else {
@@ -556,6 +561,7 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
     }
     PointProbe::UniqueIndex { key, .. } => {
       let mut txn = ctx.txn.lock().await;
+      let keyspace_id = txn.keyspace_id();
       txn.track_read(ReadShape::Predicate, meta.phys_table_id, meta.scope_id).await.map_err(store_error_diag)?;
       let Some(idx_val) = txn.get(&key).await.map_err(store_error_diag)? else {
         return Ok(Some(Vec::new()));
@@ -568,7 +574,10 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
         txn.get(&row_key).await.map_err(store_error_diag)?
       };
       let row = match raw {
-        Some(raw) => Some(fast.store.decode_projected(&raw, &fast.projection).map_err(store_error_diag)?),
+        Some(raw) => {
+          let aad = anydb_store::RowKeyAad::new(keyspace_id, &row_key);
+          Some(fast.store.decode_projected(&raw, &fast.projection, aad).map_err(store_error_diag)?)
+        }
         None => None,
       };
       (vec![row], true)
@@ -627,28 +636,37 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
   let slot = SlotValue { param_li: param_li.to_vec(), effect: Some(Rc::clone(&effect_cell)), ..SlotValue::default() };
   let Some(probe) = resolve_point_probe(&plan_ref, fast, &slot, stmt_now_micro) else { return Ok(None); };
   let backend = engine.kv_backend();
-  let raw_li = match probe {
+  let keyspace_id = backend.keyspace().id();
+  let (key_li, raw_li) = match probe {
     PointProbe::Pk(handle_li) => {
       if handle_li.is_empty() { return Ok(Some(Vec::new())); }
-      if let [handle] = handle_li.as_slice() {
-        vec![autocommit_get_one(&backend, fast.store.row_key(handle), budget).await?]
+      let key_li: Vec<Vec<u8>> = handle_li.iter().map(|handle| fast.store.row_key(handle)).collect();
+      let raw_li = if let [key] = key_li.as_slice() {
+        vec![autocommit_get_one(&backend, key.clone(), budget).await?]
       } else {
         let ts = backend.tso().await.map_err(|err| store_error_diag(err.into()))?;
         backend.get(GetReq {
-          key_li: handle_li.iter().map(|handle| fast.store.row_key(handle)).collect(),
+          key_li: key_li.clone(),
           ts, mode: ReadMode::Leader, budget, now: Instant::now(), request_source: None,
         }).await.map_err(|err| store_error_diag(err.into()))?
-      }
+      };
+      (key_li, raw_li)
     }
     PointProbe::UniqueIndex { key, .. } => {
       let Some(idx_val) = autocommit_get_one(&backend, key, budget).await? else { return Ok(Some(Vec::new())); };
       let handle = decode_unique_value(&idx_val, fast.store.meta().handle_kind()).map_err(|err| store_error_diag(err.into()))?;
-      vec![autocommit_get_one(&backend, fast.store.row_key(&handle), budget).await?]
+      let row_key = fast.store.row_key(&handle);
+      let raw = autocommit_get_one(&backend, row_key.clone(), budget).await?;
+      (vec![row_key], vec![raw])
     }
   };
   let mut row_li = Vec::with_capacity(raw_li.len());
-  for raw in raw_li.into_iter().flatten() {
-    row_li.push(Some(fast.store.decode_projected(&raw, &fast.projection).map_err(store_error_diag)?));
+  for (key, raw) in key_li.iter().zip(raw_li) {
+    let Some(raw) = raw else {
+      continue;
+    };
+    let aad = anydb_store::RowKeyAad::new(keyspace_id, key);
+    row_li.push(Some(fast.store.decode_projected(&raw, &fast.projection, aad).map_err(store_error_diag)?));
   }
   let env: EvalEnv<'_, NoSysView> = EvalEnv {
     host: None, policy: dialect_policy::<PgDialect>(), now_micro: Some(stmt_now_micro), effect: Some(&effect_cell),

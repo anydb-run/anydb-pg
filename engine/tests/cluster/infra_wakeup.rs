@@ -67,11 +67,17 @@ fn local_invalidation_wakes_the_infra_core_without_sleep_latency() -> TestResult
               .send(sample_msg())
               .await
               .map_err(|_| String::from("source closed"))?;
-            let event = inv.recv().await.map_err(|err| err.to_string())?;
-            let elapsed = start.elapsed();
-            let key = event.invalidation().ok_or("invalidation payload")?;
-            if key != expected_key() {
-              return Err(format!("unexpected key: {key:?}"));
+            let (event, elapsed) = loop {
+              let event = inv.recv().await.map_err(|err| err.to_string())?;
+              let elapsed = start.elapsed();
+              let key = event.invalidation().ok_or("invalidation payload")?;
+              if key == InvalidationKey::NodeLease {
+                continue;
+              }
+              break (key, elapsed);
+            };
+            if event != expected_key() {
+              return Err(format!("unexpected key: {event:?}"));
             }
             // Exclude the cold first round that still publishes the node lease.
             if round > 0 {

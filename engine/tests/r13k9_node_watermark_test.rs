@@ -180,6 +180,7 @@ fn local_commit_proof_raises_only_the_sole_slowest_core() {
     sole_min: None,
     oldest_snapshot_ts: 0,
     generation: None,
+    lease: None,
   };
   assert_eq!(tied.min_with_commit(0, 80, None), 80);
   assert_eq!(tied.min_with_commit(0, 80, Some(110)), 80);
@@ -189,6 +190,7 @@ fn local_commit_proof_raises_only_the_sole_slowest_core() {
     sole_min: Some((0, 100)),
     oldest_snapshot_ts: 0,
     generation: None,
+    lease: None,
   };
   assert_eq!(sole.min_with_commit(0, 80, None), 80);
   assert_eq!(sole.min_with_commit(0, 80, Some(95)), 95);
@@ -200,6 +202,7 @@ fn local_commit_proof_raises_only_the_sole_slowest_core() {
     sole_min: Some((0, u64::MAX)),
     oldest_snapshot_ts: 0,
     generation: None,
+    lease: None,
   };
   assert_eq!(single.min_with_commit(0, 80, Some(110)), 110);
   assert_eq!(single.min_with_commit(0, 80, Some(50)), 80);
@@ -420,6 +423,46 @@ fn consumed_watermark_ignores_revocation_races_and_replayed_stale_events() -> Ru
     assert_eq!(published(&core0).await?, 120);
     advance(&core0, 110);
     assert_eq!(published(&core0).await?, 120);
+    Ok(())
+  })
+}
+
+#[test]
+fn heartbeat_lease_propagates_to_worker_summary_without_publish_snapshot() -> RuntimeResult<()> {
+  use anydb_base::{LeaseOwnerId, NodeId};
+  use anydb_catalog::NodeLease;
+
+  let rt = MockRuntime::new().map_err(|err| RuntimeError::runtime(err.to_string()))?;
+  rt.block_on(async {
+    let (tx1, rx1) = spsc::bounded_async::<NodeWatermarkSummary>(2);
+    let mut coord = NodeCoordinator::new(2, vec![tx1]);
+    coord.flush_summaries();
+    let initial = rx1
+      .try_recv()
+      .map_err(|err| RuntimeError::runtime(format!("{err:?}")))?;
+    assert_eq!(initial.lease, None);
+
+    let lease = NodeLease {
+      node_id: NodeId::new(709).ok_or_else(|| RuntimeError::runtime("invalid node id"))?,
+      owner_id: LeaseOwnerId::new([1; 16]),
+      expire_ts_ms: 9_999_999_999_999,
+      applied_control_ts: 42,
+      oldest_active_start_ts: 0,
+    };
+    coord.record_lease(Some((lease, -12)));
+    coord.flush_summaries();
+    assert_eq!(coord.summary().and_then(|s| s.lease), Some((lease, -12)));
+    let updated = rx1
+      .try_recv()
+      .map_err(|err| RuntimeError::runtime(format!("{err:?}")))?;
+    assert_eq!(updated.lease, Some((lease, -12)));
+
+    coord.record_lease(None);
+    coord.flush_summaries();
+    let cleared = rx1
+      .try_recv()
+      .map_err(|err| RuntimeError::runtime(format!("{err:?}")))?;
+    assert_eq!(cleared.lease, None);
     Ok(())
   })
 }

@@ -23,6 +23,7 @@ pub(crate) struct CachedStatsEntry {
   pub(crate) org_id: OrgId,
   pub(crate) db_id: DatabaseId,
   pub(crate) table_id: TableId,
+  pub(crate) phys_table_id: i64,
   pub(crate) table_version: u64,
   pub(crate) raw: Option<Vec<u8>>,
   pub(crate) stats: Option<Rc<StatsCatalog>>,
@@ -77,6 +78,30 @@ impl StatsTableCache {
       .flatten()
   }
 
+  /// Returns `Some(stats_opt)` when `key` matches `table_version` and was not
+  /// invalidated since installation (zero-RPC hot path).
+  pub(crate) fn get_if_version_fresh(
+    &self,
+    key: &[u8],
+    table_version: u64,
+  ) -> Option<Option<Rc<StatsCatalog>>> {
+    let hash = WeightedSieve::<Vec<u8>, CachedStatsEntry>::hash_key(key);
+    self
+      .sieve
+      .touch_hashed(
+        hash,
+        |stored| stored.as_slice() == key,
+        |entry| {
+          if entry.table_version == table_version {
+            Some(entry.stats.clone())
+          } else {
+            None
+          }
+        },
+      )
+      .flatten()
+  }
+
   /// Stores one table statistics generation under byte and entry caps.
   pub(crate) fn insert(&self, key: Vec<u8>, entry: CachedStatsEntry) {
     let weight = entry.weight(key.len());
@@ -88,6 +113,13 @@ impl StatsTableCache {
     let evicted = self
       .sieve
       .remove_where(|_, e| e.org_id == org_id && e.db_id == db_id && e.table_id == table_id);
+    drop(evicted);
+  }
+
+  pub(crate) fn evict_phys_table(&self, org_id: OrgId, db_id: DatabaseId, phys_table_id: i64) {
+    let evicted = self.sieve.remove_where(|_, e| {
+      e.org_id == org_id && e.db_id == db_id && e.phys_table_id == phys_table_id
+    });
     drop(evicted);
   }
 

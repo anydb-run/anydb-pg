@@ -1,9 +1,10 @@
 //! Row-level change projection into `pgoutput` insert, update and delete
 //! messages.
 
+use anydb_base::KeyspaceId;
 use anydb_catalog::{ReplicaIdentity, TableMeta};
 use anydb_pg_proto::{OldTuple, PgOutputMsg};
-use anydb_store::decode_row;
+use anydb_store::{RowKeyAad, decode_row};
 
 use crate::{
   backend::{in_scope, parse_event_key},
@@ -54,6 +55,9 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       }
       RowOp::Update | RowOp::Delete => {}
     }
+    let keyspace_id =
+      KeyspaceId::new(self.backend.keyspace_id()).map_err(|err| Error::Backend(err.to_string()))?;
+    let aad = RowKeyAad::new(keyspace_id, change.key);
     let projection = &relation.projection_li;
     let new_payload = if change.op == RowOp::Delete {
       None
@@ -62,7 +66,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
         .value
         .ok_or_else(|| Error::Protocol("insert or update carries no after-image".into()))?;
       let value_li =
-        decode_row(raw, projection, meta).map_err(|err| Error::Backend(err.to_string()))?;
+        decode_row(raw, projection, meta, aad).map_err(|err| Error::Backend(err.to_string()))?;
       Some(pgoutput::encode_row_cell_with(
         &value_li,
         &relation.enc_type_li,
@@ -79,7 +83,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
           .old_value
           .ok_or_else(|| Error::Protocol("update is missing its previous row".into()))?;
         let value_li =
-          decode_row(raw, projection, meta).map_err(|err| Error::Backend(err.to_string()))?;
+          decode_row(raw, projection, meta, aad).map_err(|err| Error::Backend(err.to_string()))?;
         Some(pgoutput::encode_row_cell_with(
           &value_li,
           &relation.enc_type_li,

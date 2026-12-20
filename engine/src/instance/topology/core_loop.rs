@@ -21,8 +21,6 @@ use anydb_usage::UsageTarget;
 
 /// Disk retention moves once per hour, so one sweep per hour is sufficient.
 const USAGE_SWEEP_INTERVAL_MS: u64 = HOUR_MS;
-/// Reporting and republishing period of per-core control-plane watermarks.
-const CORE_WATERMARK_SYNC_MS: u64 = 5;
 /// Maximum time an idle catalog CDC feed may stay parked under heavy usage traffic.
 const CDC_IDLE_POLL_MS: u64 = 50;
 /// Minimum interval between lease writes triggered solely by `active_oldest` drift.
@@ -136,25 +134,9 @@ where
   let report_abort = AbortSource::new();
   let report_token = report_abort.token();
   spawn_local_usage_flusher(Rc::clone(&engine), report_token.clone());
-  {
-    // The worker applies invalidations inside its own loop, so mirror its
-    // watermark into the Infra core until this core exits.
-    let report_engine = Rc::clone(&engine);
-    spawn_local(async move {
-      loop {
-        report_engine.report_applied_control_ts();
-        match select(
-          sleep(Duration::from_millis(CORE_WATERMARK_SYNC_MS)),
-          report_token.aborted(),
-        )
-        .await
-        {
-          Either::Left(()) => {}
-          Either::Right(()) => break,
-        }
-      }
-    });
-  }
+  // Mirror initial control watermark once; subsequent updates are pushed
+  // event-driven after applying catalog invalidations.
+  engine.report_applied_control_ts();
   let exit_engine = Rc::clone(&engine);
   let outcome = worker(ctx.core_idx, engine, invalidation).await;
   report_abort.abort();
@@ -207,9 +189,11 @@ async fn drain_report_li<B: KvClient>(
       lease_stamp.ms = unix_now_ms();
       lease_stamp.ver = engine.node_applied_control_ts();
       lease_stamp.oldest = engine.oldest_active_start_ts();
+      let lease_pair = lease.map(|l| (l, engine.lease.tso_wall_offset_ms.get()));
       let summary = {
         let mut coord = coordinator.borrow_mut();
         coord.record_generation(generation);
+        coord.record_lease(lease_pair);
         coord.flush_summaries();
         coord.summary()
       };
@@ -328,16 +312,22 @@ where
   let mut collector = receiver.into_billing_collector(engine.node_id.get());
   let mut user_tx_li: Vec<Option<AsyncTx<spsc::Ring<RuntimeInvalidation>>>> =
     (0..input.worker_cnt).map(|_| None).collect();
+  let mut signal_tx_li: Vec<Option<NodeSignalTx>> =
+    (0..input.worker_cnt).map(|_| None).collect();
   for worker in worker_li {
     let core = worker.core();
     let tx = endpoint_tx_li
       .get_mut(core.saturating_sub(1))
       .ok_or_else(|| format!("missing invalidation endpoint for core {core}"))?;
     let (user_tx, user_rx) = spsc::bounded_async::<RuntimeInvalidation>(MESH_RING_CAP);
+    let (signal_tx, signal_rx) = signal_fanout_pair();
     *user_tx_li
       .get_mut(core.saturating_sub(1))
       .ok_or_else(|| format!("missing user invalidation slot for core {core}"))? = Some(user_tx);
-    tx.send(InvalidationRx::new(worker, user_rx))
+    *signal_tx_li
+      .get_mut(core.saturating_sub(1))
+      .ok_or_else(|| format!("missing signal fanout slot for core {core}"))? = Some(signal_tx);
+    tx.send(InvalidationRx::new(worker, user_rx).with_signal_rx(signal_rx))
       .await
       .map_err(|_| format!("SQL core {core} dropped its invalidation endpoint"))?;
   }
@@ -417,10 +407,7 @@ where
     } else {
       last_gc_ms.saturating_add(GC_LEASE_RENEW_INTERVAL_MS)
     };
-    let mut wait_ms = lease_due
-      .min(gc_due)
-      .saturating_sub(now_ms)
-      .min(CORE_WATERMARK_SYNC_MS);
+    let mut wait_ms = lease_due.min(gc_due).saturating_sub(now_ms);
     if cdc_idle {
       wait_ms = wait_ms.min(cdc_idle_until_ms.saturating_sub(now_ms));
     }
@@ -488,10 +475,12 @@ where
     )
     .await;
     match event {
-      // The deadline branch wakes the periodic block and re-arms the idle feed.
+      // Only clear `cdc_idle` once the idle backoff window has actually elapsed.
       Either::Right(Either::Left(())) => {
-        cdc_idle = false;
-        cdc_idle_until_ms = 0;
+        if unix_now_ms() >= cdc_idle_until_ms {
+          cdc_idle = false;
+          cdc_idle_until_ms = 0;
+        }
       }
       Either::Right(Either::Right(Ok(Some(slice)))) => {
         mirror(slice);
@@ -509,6 +498,11 @@ where
             engine.apply_cdc_invalidation(key, commit_ts);
             cdc::publish_invalidation(&mut watch, key, commit_ts)?;
           }
+          cdc::extract_control_invalidation_li(&batch.change_li, &mut coalesced_li);
+          for &(key, commit_ts) in &coalesced_li {
+            engine.apply_cdc_invalidation(key, commit_ts);
+            cdc::publish_invalidation(&mut watch, key, commit_ts)?;
+          }
           for (revoke, commit_ts) in engine.apply_user_change_li(&batch.change_li) {
             let invalidation = RuntimeInvalidation::for_user_revoke(revoke, commit_ts);
             for tx in user_tx_li.iter_mut().flatten() {
@@ -518,6 +512,8 @@ where
             }
           }
           cdc::apply_node_lease_change_li(&engine, &batch.change_li);
+          dispatch_infra_signal_li(&engine, &batch.change_li, batch.resolved_ts, &mut signal_tx_li)
+            .await;
           engine.report_applied_control_ts();
           cdc_idle = batch.change_li.is_empty();
           cdc_idle_until_ms = if cdc_idle {
@@ -616,8 +612,17 @@ where
       lease_stamp.ver = applied_ver;
       lease_stamp.oldest = active_oldest;
       ran_rpc = true;
-      if let Err(err) = engine.publish_node_lease(infra_rpc_budget()).await {
-        log::warn!("anydb: infra node lease heartbeat failed: {err}");
+      match engine.publish_node_lease_returning(infra_rpc_budget()).await {
+        Ok((lease, generation)) => {
+          let lease_pair = lease.map(|l| (l, engine.lease.tso_wall_offset_ms.get()));
+          let mut coord = coordinator.borrow_mut();
+          coord.record_generation(generation);
+          coord.record_lease(lease_pair);
+          coord.flush_summaries();
+        }
+        Err(err) => {
+          log::warn!("anydb: infra node lease heartbeat failed: {err}");
+        }
       }
       collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
     }

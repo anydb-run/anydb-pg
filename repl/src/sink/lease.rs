@@ -169,6 +169,20 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
 
   /// Persists a confirmed flush position and renews the PD safe point.
   pub(super) async fn confirm(&mut self, flush_lsn: u64) -> Result<()> {
+    let flush_ts = LsnTsoCodec::lsn_to_commit_ts(flush_lsn)?;
+    if flush_ts > self.last_commit_ts {
+      return Err(Error::Protocol(
+        "subscriber confirmed a position that was never sent".into(),
+      ));
+    }
+    let interval = (self.cfg.lease_ttl_ms / 3).max(1);
+    let wall_ms = now_ms();
+    if flush_lsn <= self.slot.confirmed_flush_lsn
+      && self.last_maintain_ms != 0
+      && wall_ms.saturating_sub(self.last_maintain_ms) < interval
+    {
+      return Ok(());
+    }
     let Some(raw) = self.backend.get(&self.slot_key).await? else {
       return Err(Error::SlotMissing(self.slot.name.clone()));
     };
@@ -178,12 +192,6 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     let tso = self.backend.current_tso().await?;
     let ts_ms = tso_physical_ms(tso);
     self.slot.check_lease(&persisted, ts_ms)?;
-    let flush_ts = LsnTsoCodec::lsn_to_commit_ts(flush_lsn)?;
-    if flush_ts > self.last_commit_ts {
-      return Err(Error::Protocol(
-        "subscriber confirmed a position that was never sent".into(),
-      ));
-    }
     let mut candidate = persisted;
     candidate.acknowledge(flush_lsn)?;
     candidate.renew(self.slot.lease_epoch, ts_ms, self.cfg.lease_ttl_ms)?;
@@ -196,6 +204,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       return self.fenced_error().await;
     }
     self.slot = candidate;
+    self.last_maintain_ms = wall_ms;
     self.arm_safe_point().await
   }
 }

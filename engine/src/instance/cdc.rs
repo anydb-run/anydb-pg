@@ -17,7 +17,11 @@ use anydb_admin_core::{
   },
 };
 use anydb_base::{KeyspaceSlot, OrgId, Tso, UserId, cpu::GroupCache};
-use anydb_catalog::{CatalogInvalidation, SYS_AUTOID, table_boundary, table_id_of};
+use anydb_catalog::{
+  CatalogInvalidation, SYS_AUTOID, SYS_NODE_LEASE, SYS_NOTIFY_LOG, SYS_STATS,
+  decode_table_lock_guard_mask, parse_table_lock_guard_key, parse_table_lock_holder_key,
+  table_boundary, table_id_of,
+};
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, DEFAULT_PENDING_CAP, InvalidationKey, PipelineCfg, WatchRouter,
 };
@@ -108,10 +112,20 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
   where
     S: CdcOpen<B>,
   {
+    let mut pg_cfg = sys_meta_cfg(pg_ts);
+    pg_cfg = pg_cfg
+      .with_key_range(
+        table_boundary(SYS_STATS),
+        table_boundary(SYS_STATS.saturating_add(1)),
+      )
+      .with_key_range(
+        table_boundary(SYS_NOTIFY_LOG),
+        table_boundary(SYS_NOTIFY_LOG.saturating_add(1)),
+      );
     let pg = S::open_with_wake(
       &engine.backend,
       &engine.store.keyspace,
-      sys_meta_cfg(pg_ts),
+      pg_cfg,
       Rc::clone(&wake),
     )?;
     let client = &engine.store.sys_backend;
@@ -244,6 +258,125 @@ pub(crate) fn drain_source_invalidation<B: KvClient>(
       .map_err(|err| format!("invalidation pump failed: {err}"))?;
   }
   Ok(())
+}
+
+/// Parses one `SYS_STATS` key into `(org_id, db_id, phys_table_id)`.
+fn parse_stats_key_table(key: &[u8]) -> Option<(OrgId, anydb_base::DatabaseId, i64)> {
+  // Layout: b't' (1) || encode_i64(SYS_STATS) (8) || b"_r" (2) || org (8) || db (8) || table (8) || col (8)
+  if key.len() != 43 || table_id_of(key) != Some(SYS_STATS) || key.get(9..11) != Some(b"_r") {
+    return None;
+  }
+  let org_raw: [u8; 8] = key.get(11..19)?.try_into().ok()?;
+  let db_raw: [u8; 8] = key.get(19..27)?.try_into().ok()?;
+  let table_raw: [u8; 8] = key.get(27..35)?.try_into().ok()?;
+  let phys_u64 = u64::from_be_bytes(table_raw);
+  let phys_table_id = i64::try_from(phys_u64).ok()?;
+  Some((
+    OrgId::new(u64::from_be_bytes(org_raw)),
+    anydb_base::DatabaseId::new(u64::from_be_bytes(db_raw)),
+    phys_table_id,
+  ))
+}
+
+/// Extracts `SYS_STATS`, table-lock and `SYS_NODE_LEASE` invalidations from one CDC batch.
+///
+/// Deduplicates within the batch so bulk `ANALYZE` or lease bursts emit a single
+/// compact message per table or node-lease wake.
+pub(crate) fn extract_control_invalidation_li(
+  change_li: &[CdcChange],
+  out_li: &mut Vec<(InvalidationKey, Tso)>,
+) {
+  out_li.clear();
+  let mut lease_ts: Option<Tso> = None;
+  for change in change_li {
+    if let Some((org_id, db_id, phys_table_id)) = parse_stats_key_table(&change.key) {
+      let key = InvalidationKey::Stats {
+        org_id,
+        db_id,
+        phys_table_id,
+      };
+      match out_li.iter_mut().find(|(seen, _)| *seen == key) {
+        Some((_, ts)) => *ts = (*ts).max(change.commit_ts),
+        None => out_li.push((key, change.commit_ts)),
+      }
+      continue;
+    }
+    if let Some((org_id, db_id, table_id)) = parse_table_lock_guard_key(&change.key) {
+      let guard_mask = match change.value.as_deref() {
+        None => Some(0),
+        Some(raw) => decode_table_lock_guard_mask(raw),
+      };
+      let key = InvalidationKey::TableLock {
+        org_id: OrgId::new(org_id),
+        db_id: anydb_base::DatabaseId::new(db_id),
+        table_id,
+        guard_mask,
+      };
+      if let Some((seen, ts)) = out_li.iter_mut().find(|(seen, _)| {
+        matches!(
+          seen,
+          InvalidationKey::TableLock {
+            org_id: s_org,
+            db_id: s_db,
+            table_id: s_tbl,
+            ..
+          } if s_org.get() == org_id && s_db.get() == db_id && *s_tbl == table_id
+        )
+      }) {
+        *seen = key;
+        *ts = (*ts).max(change.commit_ts);
+      } else {
+        out_li.push((key, change.commit_ts));
+      }
+      continue;
+    }
+    if let Some((org_id, db_id, table_id, _, _, _, _)) = parse_table_lock_holder_key(&change.key) {
+      // A holder Put without a guard row update in the same transaction
+      // conservatively forces TiKV verification so no lock bit can be missed.
+      if change.value.is_some() {
+        let found = out_li.iter_mut().find(|(seen, _)| {
+          matches!(
+            seen,
+            InvalidationKey::TableLock {
+              org_id: s_org,
+              db_id: s_db,
+              table_id: s_tbl,
+              ..
+            } if s_org.get() == org_id && s_db.get() == db_id && *s_tbl == table_id
+          )
+        });
+        match found {
+          Some((InvalidationKey::TableLock { guard_mask: Some(_), .. }, ts))
+            if *ts >= change.commit_ts => {}
+          Some((seen, ts)) => {
+            *seen = InvalidationKey::TableLock {
+              org_id: OrgId::new(org_id),
+              db_id: anydb_base::DatabaseId::new(db_id),
+              table_id,
+              guard_mask: None,
+            };
+            *ts = (*ts).max(change.commit_ts);
+          }
+          None => out_li.push((
+            InvalidationKey::TableLock {
+              org_id: OrgId::new(org_id),
+              db_id: anydb_base::DatabaseId::new(db_id),
+              table_id,
+              guard_mask: None,
+            },
+            change.commit_ts,
+          )),
+        }
+      }
+      continue;
+    }
+    if table_id_of(&change.key) == Some(SYS_NODE_LEASE) {
+      lease_ts = Some(lease_ts.map_or(change.commit_ts, |cur| cur.max(change.commit_ts)));
+    }
+  }
+  if let Some(ts) = lease_ts {
+    out_li.push((InvalidationKey::NodeLease, ts));
+  }
 }
 
 /// Feeds committed node-lease and admin control-plane rows (208..=211, 215)

@@ -21,6 +21,44 @@ fn maintain_installs_the_pd_safe_point_after_the_slot_cas() {
   assert_eq!(safe_li[0].1, 199);
 }
 
+#[test]
+fn confirm_skips_writes_when_flush_lsn_does_not_advance() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  let mut cfg = config();
+  cfg.lease_ttl_ms = 30_000;
+  let initial_lsn = LsnTsoCodec::commit_lsn(200);
+  let mut slot = SlotState::new("slot_r18c6", "pgoutput", 0);
+  slot.acknowledge(initial_lsn).expect("ack");
+  slot
+    .acquire(cfg.owner_id, 1, cfg.lease_ttl_ms)
+    .expect("acquire");
+  backend.seed_slot(&slot);
+  backend.set_tso(tso_at(100));
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+  runtime.block_on(sink.maintain()).expect("initial maintain");
+  let safe_after_maintain = backend.safe_cnt();
+  assert_eq!(safe_after_maintain, 1);
+
+  let mut frame = Vec::with_capacity(34);
+  frame.push(b'r');
+  frame.extend_from_slice(&initial_lsn.to_be_bytes());
+  frame.extend_from_slice(&initial_lsn.to_be_bytes());
+  frame.extend_from_slice(&initial_lsn.to_be_bytes());
+  frame.extend_from_slice(&0_i64.to_be_bytes());
+  frame.push(0);
+  for _ in 0..5 {
+    runtime
+      .block_on(sink.on_standby_status(&frame))
+      .expect("unchanged standby status");
+  }
+  assert_eq!(
+    backend.safe_cnt(),
+    safe_after_maintain,
+    "unchanged flush_lsn inside renewal window must not write PD safe point"
+  );
+}
+
 fn tso_at(physical_ms: u64) -> u64 {
   Tso::compose(physical_ms, 0).expect("tso").get()
 }
@@ -171,7 +209,8 @@ fn dropped_sink_preserves_advanced_confirmed_position() {
   backend.set_tso(1_000);
   let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
   let key = row_key();
-  let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0).expect("encode row");
+  let aad = anydb_store::RowKeyAad::new(anydb_base::KeyspaceId::new(3).expect("ks"), &key);
+  let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0, aad).expect("encode row");
   let abort = AbortSource::new().token();
   let mut last_lsn = 0;
   for commit_ts in [100_u64, 200, 300] {
@@ -228,7 +267,8 @@ fn cancelled_resumed_transaction_never_fabricates_a_commit() {
   backend.seed_slot(&slot);
   let mut sink = PgReplSink::new(backend, config(), slot, setup());
   let key = row_key();
-  let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0).expect("encode row");
+  let aad = anydb_store::RowKeyAad::new(anydb_base::KeyspaceId::new(3).expect("ks"), &key);
+  let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0, aad).expect("encode row");
   let mutation = LogicalMutation {
     key: &key,
     change: MutationChange::Put(&value),

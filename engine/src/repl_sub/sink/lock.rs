@@ -81,6 +81,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
     parent_handle: Handle,
   ) -> ReplResult<Option<LockedOldRow>> {
     let key = store.row_key(&handle);
+    let keyspace_id = txn.keyspace_id();
     let Some(raw) = txn
       .get_for_update_row(&key, LockStrength::Update, LockWait::Block)
       .await
@@ -89,7 +90,11 @@ impl<B: KvClient> EmbedInboundSink<B> {
       return Ok(None);
     };
     let pair_li = store
-      .decode(&raw, &store.full_projection())
+      .decode(
+        &raw,
+        &store.full_projection(),
+        anydb_store::RowKeyAad::new(keyspace_id, &key),
+      )
       .map_err(|err| ReplError::Hook(err.to_string()))?;
     Ok(Some(LockedOldRow {
       loc,

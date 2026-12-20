@@ -162,11 +162,16 @@ impl<B: KvClient> EngineCtx<B> {
           now: Instant::now(),
         })
         .await?;
+      let keyspace_id = self.kv_backend().keyspace().id();
       let full_page = page.len() == 1_024;
       let last = page.last().map(|(key, _)| key.clone());
       for (row_key, raw) in page {
         let handle = store.decode_row_handle(&row_key)?;
-        let value_li = store.decode(&raw, &projection)?;
+        let value_li = store.decode(
+          &raw,
+          &projection,
+          anydb_store::RowKeyAad::new(keyspace_id, &row_key),
+        )?;
         if let Some(entry_bytes) = store.index_entry_byte_size(index, &handle, &value_li)? {
           total_index_byte = total_index_byte.saturating_add(entry_bytes);
         }

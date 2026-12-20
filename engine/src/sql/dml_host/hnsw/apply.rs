@@ -265,7 +265,11 @@ impl<B: KvClient> MarkerSyncCx<'_, B> {
         Some(raw) => {
           let projection = [col_id];
           let value_li = store
-            .decode(&raw, &projection)
+            .decode(
+              &raw,
+              &projection,
+              anydb_store::RowKeyAad::new(engine.kv_backend().keyspace().id(), &row_key),
+            )
             .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
           match value_li.into_iter().next().map(|(_, value)| value) {
             Some(OwnedDatum::Vector(vector)) => MarkerAction::Put(vector),
