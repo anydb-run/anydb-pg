@@ -4,6 +4,7 @@ use anydb_kv::GcCoordinator;
 use cdc::CatalogFeed;
 mod builder;
 mod cdc;
+mod copr_cache;
 mod index_recovery;
 pub mod infra;
 mod renew;

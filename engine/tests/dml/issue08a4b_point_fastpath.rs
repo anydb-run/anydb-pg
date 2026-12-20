@@ -501,10 +501,23 @@ fn point_select_and_update_use_durable_table_lock_protocol() -> TestResult {
         .await,
     )?;
     assert_eq!(cell(&selected, 0, 0), "alpha");
-    // An autocommit point read now acquires and releases one durable holder
-    // row through the table-lock protocol.
-    assert_eq!(cluster.prewrite_call_cnt() - prewrite_before, 2);
-    assert_eq!(cluster.scan_call_cnt() - scan_before, 2);
+    // The preceding INSERT invalidated the empty table-lock range cache, so
+    // the first autocommit read-only SELECT performs one cold scan to refill
+    // it with zero durable table-lock prewrites.
+    assert_eq!(cluster.prewrite_call_cnt() - prewrite_before, 0);
+    assert_eq!(cluster.scan_call_cnt() - scan_before, 1);
+
+    let prewrite_before = cluster.prewrite_call_cnt();
+    let scan_before = cluster.scan_call_cnt();
+    let selected = sql(
+      session
+        .execute("SELECT v FROM lock_io_probe WHERE id = 1")
+        .await,
+    )?;
+    assert_eq!(cell(&selected, 0, 0), "alpha");
+    // On warm cache the second SELECT incurs zero prewrites and zero scans.
+    assert_eq!(cluster.prewrite_call_cnt() - prewrite_before, 0);
+    assert_eq!(cluster.scan_call_cnt() - scan_before, 0);
 
     let prewrite_before = cluster.prewrite_call_cnt();
     let scan_before = cluster.scan_call_cnt();

@@ -450,3 +450,104 @@ fn cancelled_autocommit_update_releases_its_table_lock() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn autocommit_select_skips_durable_lock_writes_and_blocks_on_exclusive() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut fx = thread_fixture().await?;
+    expect_ok(
+      exec_shared(&mut fx.session, "CREATE TABLE ro_t (id int4 PRIMARY KEY, v int4)").await,
+      "create ro_t",
+    );
+    expect_ok(
+      exec_shared(&mut fx.session, "INSERT INTO ro_t VALUES (1, 42)").await,
+      "seed ro_t",
+    );
+    expect_ok(fx.worker.exec("SET lock_timeout = '50ms'"), "worker timeout");
+    expect_ok(
+      exec_shared(&mut fx.session, "SET lock_timeout = '50ms'").await,
+      "main timeout",
+    );
+
+    // First autocommit SELECT writes zero durable lock rows (zero prewrite/commit).
+    let prewrite_before = fx.cluster.prewrite_call_cnt();
+    let commit_before = fx.cluster.commit_call_cnt();
+    assert_eq!(
+      query_cell(&mut fx.session, "SELECT v FROM ro_t WHERE id = 1").await?,
+      "42"
+    );
+    assert_eq!(fx.cluster.prewrite_call_cnt(), prewrite_before);
+    assert_eq!(fx.cluster.commit_call_cnt(), commit_before);
+
+    // Warm empty-scope cache avoids both durable writes and lock prefix scans.
+    let prewrite_before = fx.cluster.prewrite_call_cnt();
+    let commit_before = fx.cluster.commit_call_cnt();
+    let scan_before = fx.cluster.scan_call_cnt();
+    assert_eq!(
+      query_cell(&mut fx.session, "SELECT v FROM ro_t WHERE id = 1").await?,
+      "42"
+    );
+    assert_eq!(fx.cluster.prewrite_call_cnt(), prewrite_before);
+    assert_eq!(fx.cluster.commit_call_cnt(), commit_before);
+    assert_eq!(fx.cluster.scan_call_cnt(), scan_before);
+
+    // Concurrent ACCESS EXCLUSIVE held by the main session still blocks worker SELECT.
+    expect_ok(exec_shared(&mut fx.session, "BEGIN").await, "begin exclusive");
+    expect_ok(
+      exec_shared(&mut fx.session, "LOCK TABLE ro_t IN ACCESS EXCLUSIVE MODE").await,
+      "lock exclusive",
+    );
+    expect_sqlstate(
+      fx.worker.exec("SELECT v FROM ro_t WHERE id = 1"),
+      "55P03",
+      "autocommit SELECT must conflict with ACCESS EXCLUSIVE",
+    );
+    expect_ok(
+      exec_shared(&mut fx.session, "ROLLBACK").await,
+      "rollback exclusive",
+    );
+
+    // After release, autocommit SELECT succeeds with zero lock writes again.
+    let prewrite_before = fx.cluster.prewrite_call_cnt();
+    let commit_before = fx.cluster.commit_call_cnt();
+    assert_eq!(
+      query_cell(&mut fx.session, "SELECT v FROM ro_t WHERE id = 1").await?,
+      "42"
+    );
+    assert_eq!(fx.cluster.prewrite_call_cnt(), prewrite_before);
+    assert_eq!(fx.cluster.commit_call_cnt(), commit_before);
+
+    // Explicit transaction SELECT still acquires durable ACCESS SHARE blocking DDL/exclusive.
+    expect_ok(exec_shared(&mut fx.session, "BEGIN").await, "begin explicit ro");
+    assert_eq!(
+      query_cell(&mut fx.session, "SELECT v FROM ro_t WHERE id = 1").await?,
+      "42"
+    );
+    expect_ok(fx.worker.exec("BEGIN"), "worker begin");
+    expect_sqlstate(
+      fx.worker.exec("LOCK TABLE ro_t IN ACCESS EXCLUSIVE MODE NOWAIT"),
+      "55P03",
+      "explicit SELECT must still hold durable ACCESS SHARE",
+    );
+    expect_ok(fx.worker.exec("ROLLBACK"), "worker rollback");
+    expect_ok(
+      exec_shared(&mut fx.session, "ROLLBACK").await,
+      "rollback explicit ro",
+    );
+
+    // SELECT ... FOR UPDATE still writes durable lock rows.
+    let prewrite_before = fx.cluster.prewrite_call_cnt();
+    assert_eq!(
+      query_cell(
+        &mut fx.session,
+        "SELECT v FROM ro_t WHERE id = 1 FOR UPDATE",
+      )
+      .await?,
+      "42"
+    );
+    assert!(fx.cluster.prewrite_call_cnt() > prewrite_before);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

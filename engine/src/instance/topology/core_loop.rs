@@ -5,6 +5,7 @@ use anydb_kv::GcLeaseStamp;
 use crate::{
   engine::drain_storage_rx,
   instance::{
+    copr_cache,
     infra::{SsiGcCursor, gc_ssi_epoch_tick},
     renew,
   },
@@ -61,6 +62,7 @@ where
     send_done(&mut channel.done).await;
     return Err(String::from("Infra core closed the wake channel"));
   }
+  let _copr_guard = copr_cache::install(channel.copr_cache.take());
   let engine = match boot(cfg.clone(), ctx.core_idx).await {
     Ok(engine) => {
       if let Err(err) = engine.apply_plugin_set(plugin_set) {

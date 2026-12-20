@@ -527,6 +527,7 @@ struct SqlChannel<'a> {
   report: &'a CoreReportTx,
   wake: WakeTx,
   done: DoneTx,
+  copr_cache: Option<super::copr_cache::Installer>,
   /// Shutdown receiver observed by the core's background advisory renewal.
   stop: &'a StopRx,
 }
@@ -671,6 +672,7 @@ where
   let report_recv_rx = handoff_one(report_rx, "node report receiver routing failed")?;
   let (wake_mux_rx, wake_slot_li) = spsc_mux_slots::<WakePair>(worker_cnt, "wake")?;
   let (done_mux_rx, done_slot_li) = spsc_mux_slots::<()>(worker_cnt, "done")?;
+  let copr_slot_li = super::copr_cache::prepare_slots(cfg.copr_cache_cfg(), worker_cnt)?;
   let usage_mirror = runtime.usage_mirror.as_ref();
   let sql_poll_mode = sql_poll_mode_from_env();
   let result = hio::run_each_with(
@@ -693,6 +695,7 @@ where
       let report_tx = &report_tx;
       let wake_slot_li = &wake_slot_li;
       let done_slot_li = &done_slot_li;
+      let copr_slot_li = &copr_slot_li;
       let wake_mux_rx = &wake_mux_rx;
       let done_mux_rx = &done_mux_rx;
       let usage_recv_rx = &usage_recv_rx;
@@ -757,6 +760,7 @@ where
                 report: report_tx,
                 wake,
                 done,
+                copr_cache: copr_slot_li.get(slot_idx).and_then(|rx| rx.try_recv().ok()),
                 stop,
               };
               pinned(|| sql_core(cfg, runtime.plugin_set, &ctx, worker, &mut channel, boot_engine))

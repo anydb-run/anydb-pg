@@ -379,7 +379,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
             // via `begin_simple_batch` while keeping `self.txn.explicit == false`.
             // Only an explicit `BEGIN` block or a pipeline that already opened
             // a transaction must lock rows and defer commit to `Sync`.
-            let locked_update = self.txn.explicit || !fresh_txn;
+            let locked_update = self.txn.explicit
+              || (self.txn.state == TransactionStatus::InTransaction && !fresh_txn);
             let fast_out = match point_update.as_ref() {
               Some(fast) => {
                 execute_point_update_fast(

@@ -160,13 +160,31 @@ fn cross_thread_autocommit_holder_blocks_lock_table() -> TestResult {
     // Warm the worker catalog so the gate only sees the data scan.
     expect_ok(fx.worker.exec("SET lock_timeout = '50ms'"), "worker warmup");
 
-    // A running autocommit SELECT must register its ACCESS SHARE holder row.
-    let gate = fx.worker.arm_gate(GatePoint::Scan, 1);
-    let rx = fx.worker.start_exec("SELECT * FROM t");
-    if !gate.wait_entered(Duration::from_secs(5)) {
-      gate.release();
-      return Err("autocommit SELECT never reached scan".into());
-    }
+    // Autocommit read-only SELECT uses the conflict check without writing a
+    // durable holder row, so it must still reject when ACCESS EXCLUSIVE is held.
+    expect_ok(exec_shared(&mut fx.session, "BEGIN").await, "begin excl");
+    expect_ok(
+      exec_shared(
+        &mut fx.session,
+        "LOCK TABLE t IN ACCESS EXCLUSIVE MODE NOWAIT",
+      )
+      .await,
+      "hold excl",
+    );
+    expect_sqlstate(
+      fx.worker.exec("SELECT * FROM t"),
+      "55P03",
+      "autocommit select blocked by exclusive",
+    );
+    expect_ok(
+      exec_shared(&mut fx.session, "ROLLBACK").await,
+      "rollback excl",
+    );
+
+    // Explicit BEGIN; SELECT still holds a durable ACCESS SHARE row that blocks
+    // ACCESS EXCLUSIVE until the transaction ends.
+    expect_ok(fx.worker.exec("BEGIN"), "worker begin select");
+    expect_ok(fx.worker.exec("SELECT * FROM t"), "worker explicit select");
     expect_ok(exec_shared(&mut fx.session, "BEGIN").await, "begin select");
     let lock_res = exec_shared(
       &mut fx.session,
@@ -177,12 +195,8 @@ fn cross_thread_autocommit_holder_blocks_lock_table() -> TestResult {
       exec_shared(&mut fx.session, "ROLLBACK").await,
       "rollback select",
     );
-    gate.release();
-    let select_res = rx
-      .recv_timeout(Duration::from_secs(10))
-      .map_err(|err| format!("gated select timed out: {err}"))?;
-    expect_sqlstate(lock_res, "55P03", "lock blocks running autocommit select");
-    expect_ok(select_res, "gated select");
+    expect_sqlstate(lock_res, "55P03", "lock blocks explicit select holder");
+    expect_ok(fx.worker.exec("ROLLBACK"), "worker rollback select");
     expect_ok(
       exec_shared(&mut fx.session, "BEGIN").await,
       "begin select released",

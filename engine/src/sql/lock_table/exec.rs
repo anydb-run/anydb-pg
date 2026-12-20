@@ -9,13 +9,15 @@ use anydb_pg_err::{
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_QUERY_CANCELED,
   SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_TABLE,
 };
-use anydb_pg_parser::{AstArena, Node, NodeId, NodeList, Stmt, StmtId, TableLockMode};
+use anydb_pg_parser::{
+  AstArena, Node, NodeId, NodeList, SetExpr, Stmt, StmtId, TableLockMode,
+};
 use hio::{Either, select, time::timeout};
 use hio_sync::AbortToken;
 use ihash::HashMap;
 
 use super::{
-  super::{prelude::*, *},
+  super::{prelude::*, text::ast_writes, *},
   collect::statement_lock_reqs,
   state::{TableLockKey, local_add_mode, local_has_mode, mode_rank},
 };
@@ -186,6 +188,77 @@ async fn acquire_lock<B: KvClient>(
   }
 }
 
+/// Checks one autocommit read-only `ACCESS SHARE` request without writing a
+/// durable holder row, waiting for conflicting locks unless cancelled or timed out.
+async fn check_read_lock_conflict<B: KvClient>(
+  engine: &EngineCtx<B>,
+  req: LockAcquireReq<'_>,
+  budget: TimeoutBudget,
+  cancel: Option<&AbortToken>,
+) -> PgResult<()> {
+  let LockAcquireReq {
+    org_id,
+    db_id,
+    session,
+    table_id,
+    mode,
+    rel_name,
+    ..
+  } = req;
+  let owner = engine.cluster.advisory.owner_id();
+  let wake = Rc::clone(&engine.cluster.lock_wake);
+  let holder = TableLockHolderId {
+    holder_id: session,
+    owner_id: owner,
+  };
+  let scope = TableLockScope {
+    org_id,
+    db_id,
+    table_id,
+  };
+  let mut attempt = 0_u32;
+  loop {
+    if cancel.is_some_and(AbortToken::is_aborted) {
+      return Err(lock_cancel_diag());
+    }
+    if let Some(kind) = budget.expired_kind(Instant::now()) {
+      return Err(lock_timeout_diag(kind, rel_name));
+    }
+    let lock_epoch = wake.epoch();
+    let outcome = match engine
+      .catalog
+      .kv
+      .check_table_lock_conflict(scope, holder, mode, budget)
+      .await
+    {
+      Ok(outcome) => outcome,
+      Err(err) if err.is_retryable() && attempt < 16 => {
+        attempt = attempt.saturating_add(1);
+        hio::maybe_yield().await;
+        continue;
+      }
+      Err(err) => return Err(store_diag(err)),
+    };
+    match outcome {
+      TableLockAcquire::Acquired => return Ok(()),
+      TableLockAcquire::Conflict => {
+        wait_for_wake(&wake, lock_epoch, budget, cancel, rel_name).await?;
+      }
+    }
+  }
+}
+
+/// Whether `stmt_id` is a `SELECT ... INTO` statement that creates a relation.
+fn select_has_into(parsed: &Parsed<'_>, stmt_id: StmtId) -> bool {
+  let Stmt::Select(select) = parsed.stmt(stmt_id) else {
+    return false;
+  };
+  matches!(
+    parsed.arena.node(select.body),
+    Node::SetExpr(SetExpr::Select(core)) if core.into.is_some()
+  )
+}
+
 /// Returns whether a relation target was preceded by `ONLY`.
 fn lock_target_only(arena: &AstArena<'_>, node_id: NodeId) -> bool {
   match arena.node(node_id) {
@@ -333,8 +406,36 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let cancel = self.cancel_token();
     let lock_ms = self.effective_timeout().lock_ms;
     let budget = arm_lock_budget(budget, lock_ms);
+    let access_share_rank = mode_rank(TableLockMode::AccessShare);
+    let access_share_mask = 1_u8 << access_share_rank;
+    let autocommit_read_only = self.txn.state == TransactionStatus::Idle
+      && !self.txn.explicit
+      && !ast_writes(parsed, stmt_id)
+      && !select_has_into(parsed, stmt_id);
     for ((org_id, db_id, table_id), name, mut mode_mask) in req_li {
       let key = (org_id, db_id, table_id);
+      if autocommit_read_only && mode_mask == access_share_mask {
+        if local_has_mode(engine_key, session, key, access_share_rank) {
+          continue;
+        }
+        check_read_lock_conflict(
+          self.engine.as_ref(),
+          LockAcquireReq {
+            engine_key,
+            org_id,
+            db_id,
+            session,
+            table_id,
+            mode: access_share_rank,
+            nowait: false,
+            rel_name: &name,
+          },
+          budget,
+          cancel.as_ref(),
+        )
+        .await?;
+        continue;
+      }
       while mode_mask != 0 {
         let rank = mode_mask.trailing_zeros() as u8;
         mode_mask &= mode_mask - 1;
