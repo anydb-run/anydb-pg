@@ -108,12 +108,16 @@ pub(super) struct EnvPlane {
   pub(super) cancel: Option<SessionCancel>,
   /// Per-session timeout configuration.
   pub(super) session_timeout: TimeoutCfg,
-  /// Parent budget shared by the protocol frame and its statements.
+  /// Inline scalar CPU usage accumulated by the active request or batch.
+  pub(super) wire_budget_used_ns: u64,
+  /// Inline scalar CPU limit of the active request or batch (`u64::MAX` when unlimited).
+  pub(super) wire_budget_limit_ns: u64,
+  /// Shared parent meter materialized only while a child task shares the budget.
   ///
-  /// Retained only while a COPY stream or suspended portal still owns the
-  /// statement budget; a new frame otherwise starts a fresh budget.
+  /// Released immediately once no COPY stream, suspended portal or active batch
+  /// retains it, avoiding permanent `Rc<SharedBudget>` heap allocations.
   pub(super) wire_meter: Option<CpuMeter>,
-  /// Whether a frontend frame currently owns the wire budget.
+  /// Whether a frontend frame or batch currently owns the wire budget.
   pub(super) wire_meter_open: bool,
 }
 

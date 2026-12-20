@@ -37,6 +37,7 @@ pub(crate) async fn build_dml_correlated<B: KvClient>(
       pushdown_map: HashMap::default(),
       scan_dag_map: HashMap::default(),
       sql_srf,
+      stats: None,
     },
     param_li,
     sys_host.clone(),
@@ -88,6 +89,8 @@ pub(crate) async fn compile_dml_input<B: KvClient>(
     dag_stat: None,
     outer: None,
     sql_srf,
+    reorder_report: None,
+    stats: None,
   };
   let exec = compile_plan_rc_with_spi(ctx, plan_rc, param_li, cfg)?;
   Ok(Box::new(exec))

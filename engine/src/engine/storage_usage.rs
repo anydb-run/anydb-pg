@@ -9,12 +9,10 @@ use anydb_index::index_prefix;
 use anydb_kv::{KvClient, ReadMode, ScanReq};
 use anydb_store::{
   TableStore, USAGE_OWNER_PREFIX, USAGE_SIDECAR_MARKER_VALUE, UsageDelta, UsageHolder, UsageObject,
-  decode_usage_owner, encode_usage_owner, is_gin_sidecar_key, is_hnsw_sidecar_key, row_prefix,
-  sidecar_object_byte, usage_owner_key, usage_owner_prefix, usage_sidecar_marker_key,
+  decode_usage_owner, encode_usage_owner, row_prefix, sidecar_object_byte, usage_owner_key,
+  usage_owner_prefix, usage_sidecar_marker_key,
 };
-use anydb_usage::{
-  HOUR_MS, StorageBatch, StorageGapKind, StorageObject, StorageTransition, StorageTxn, UsageOwner,
-};
+use anydb_usage::{StorageBatch, StorageObject, StorageTransition, StorageTxn, UsageOwner};
 use hio::chan::{MAsyncRx, MAsyncTx, TrySendErr, mpmc};
 use hipstr::LocalHipStr;
 
@@ -71,14 +69,9 @@ pub(crate) struct SidecarReconcileReq<'a> {
   pub budget: TimeoutBudget,
 }
 
-/// Whether `key` is one encoded sidecar row of `kind` under `prefix`.
-pub(super) fn is_sidecar_key(kind: SidecarKind, prefix: &[u8], key: &[u8]) -> bool {
-  match kind {
-    // GIN shares its prefix with regular secondary entries, so the family
-    // layout must be checked instead of trusting a raw tag range.
-    SidecarKind::Gin => is_gin_sidecar_key(prefix, key),
-    SidecarKind::Hnsw => is_hnsw_sidecar_key(prefix, key),
-  }
+/// Whether `key` is one encoded sidecar row under `prefix`.
+pub(super) fn is_sidecar_key(_kind: SidecarKind, prefix: &[u8], key: &[u8]) -> bool {
+  key.starts_with(prefix)
 }
 
 /// Drains committed batches from one ring into the exact storage batch.
@@ -96,15 +89,6 @@ pub(crate) fn drain_storage_rx(rx: &mut StorageTransitionRx, batch: &mut Storage
       continue;
     }
     log::warn!("anydb: exact storage transition batch rejected");
-    for transition in transition_li {
-      if let Some(object) = transition.before.or(transition.after) {
-        let _ = batch.record_gap(
-          object.owner,
-          transition.at_ms / HOUR_MS,
-          StorageGapKind::Rejected,
-        );
-      }
-    }
   }
 }
 
@@ -155,6 +139,9 @@ impl<B: KvClient> EngineCtx<B> {
       budget,
       adding,
     } = req;
+    if !index.is_btree() {
+      return Ok(());
+    }
     let store = TableStore::new(meta.clone(), handle_col(meta))?;
     let projection = store.full_projection();
     let prefix = store.row_prefix();
@@ -243,7 +230,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// Registers every GIN sidecar prefix of a logical table on a SQL transaction.
   pub(crate) fn track_gin_sidecars(&self, txn: &mut anydb_store::SqlTxn<B>, table_id: u64) {
     for prefix in self.tier2.gin_prefix_li_for_table(table_id) {
-      txn.track_gin_sidecar_prefix(&prefix);
+      txn.track_sidecar_prefix(&prefix);
     }
   }
 

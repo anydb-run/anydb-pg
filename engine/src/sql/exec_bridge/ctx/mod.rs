@@ -5,6 +5,7 @@ use std::rc::Rc;
 
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_pg_sysview::{GucWrite, SequenceState};
+use anydb_plan::opt::ReorderReport;
 
 use super::{
   ctx_key::{index_key_suffix, range_key_suffix, table_has_int_handle},
@@ -144,6 +145,10 @@ pub(super) struct PlanCompileCfg<B: KvClient = TiKvClient> {
   pub(super) outer: Option<OuterRowCell>,
   /// Pre-evaluated async `LANGUAGE sql` SRF outputs keyed by `TableFunc` node ID.
   pub(super) sql_srf: SqlSrfMap,
+  /// Planner join-algorithm and runtime-filter decisions for this plan.
+  pub(super) reorder_report: Option<Rc<ReorderReport>>,
+  /// Preloaded `SYS_STATS` snapshot shared with secondary-index selection.
+  pub(super) stats: Option<Rc<stats::LoadedStats>>,
 }
 
 /// One executor pull result.

@@ -33,41 +33,45 @@ impl<B: KvClient> EmbedSqlSession<B> {
   }
 
   pub(super) async fn cpu_meter(&mut self) -> PgResult<CpuMeter> {
-    if self.env.wire_meter_open
-      && let Some(parent) = self.env.wire_meter.as_mut()
-    {
-      return Ok(parent.child());
+    if self.env.wire_meter_open {
+      if let Some(parent) = self.env.wire_meter.as_mut() {
+        return Ok(parent.child());
+      }
+      // Lazily allocate a shared parent only when a nested executor meter spawns.
+      let mut parent = CpuMeter::from_scalar(
+        self.env.wire_budget_used_ns,
+        self.env.wire_budget_limit_ns,
+      );
+      let child = parent.child();
+      self.env.wire_meter = Some(parent);
+      return Ok(child);
     }
     let limit = self.resolve_cpu_limit().await?;
     Ok(CpuMeter::new(limit))
   }
 
-  /// Opens a child meter for one protocol frame.
+  /// Opens a wire meter for one request or pipelined extended batch.
   ///
-  /// A retained parent keeps a COPY stream or suspended portal on the same
-  /// shared budget across frames.
+  /// Uses inline scalar tracking on steady connections and allocates
+  /// `Rc<SharedBudget>` only while a child meter shares the budget.
   pub(super) async fn open_wire_meter(&mut self) -> PgResult<CpuMeter> {
-    if self.wire_budget_retained()
-      && let Some(parent) = self.env.wire_meter.as_mut()
-    {
+    if self.wire_budget_retained() {
       self.env.wire_meter_open = true;
-      return Ok(parent.child());
+      if let Some(parent) = self.env.wire_meter.as_mut() {
+        return Ok(parent.child());
+      }
+      return Ok(CpuMeter::from_scalar(
+        self.env.wire_budget_used_ns,
+        self.env.wire_budget_limit_ns,
+      ));
     }
+    self.env.wire_meter = None;
     let limit = self.resolve_cpu_limit().await?;
-    match self.env.wire_meter.as_mut() {
-      Some(parent) => {
-        parent.reset(limit);
-        self.env.wire_meter_open = true;
-        Ok(parent.child())
-      }
-      None => {
-        let mut parent = CpuMeter::new(limit);
-        let child = parent.child();
-        self.env.wire_meter = Some(parent);
-        self.env.wire_meter_open = true;
-        Ok(child)
-      }
-    }
+    let limit_ns = limit.map_or(u64::MAX, |n| u64::from(n.get()) * 1_000_000);
+    self.env.wire_budget_used_ns = 0;
+    self.env.wire_budget_limit_ns = limit_ns;
+    self.env.wire_meter_open = true;
+    Ok(CpuMeter::from_scalar(0, limit_ns))
   }
 
   /// Whether an open COPY stream or suspended portal still owns the budget.
@@ -77,12 +81,41 @@ impl<B: KvClient> EmbedSqlSession<B> {
       || self.plan.portal.values().any(|portal| portal.cpu.is_some())
   }
 
-  /// Settles wire CPU into billing and leaves the reusable parent idle.
+  /// Settles wire CPU into billing and releases any idle shared budget handle.
   pub(super) fn close_wire_meter(&mut self, meter: CpuMeter) -> bool {
     let used = meter.used_ns();
+    let meter_shared = meter.has_shared();
+    let meter_total = meter.budget_used_ns();
+    let limit_ns = self.env.wire_budget_limit_ns;
     self.usage.cpu_ns = self.usage.cpu_ns.saturating_add(used);
     self.usage.accum.record_sql_cpu_ns(used);
-    let exhausted = meter.check().is_err();
+    let retained = self.wire_budget_retained();
+    let exhausted = if meter_shared {
+      let total = meter_total;
+      if retained {
+        self.env.wire_budget_used_ns = total;
+      }
+      total >= limit_ns
+    } else if let Some(parent) = self.env.wire_meter.as_mut() {
+      let total = parent.budget_used_ns().saturating_add(used);
+      if retained {
+        parent.charge_external(used);
+        self.env.wire_budget_used_ns = parent.budget_used_ns();
+      }
+      total >= limit_ns
+    } else {
+      let total = self.env.wire_budget_used_ns.saturating_add(used);
+      if retained {
+        self.env.wire_budget_used_ns = total;
+      }
+      total >= limit_ns
+    };
+    drop(meter);
+    if !retained {
+      // Release any `Rc<SharedBudget>` handle immediately when idle.
+      self.env.wire_meter = None;
+      self.env.wire_budget_used_ns = 0;
+    }
     if exhausted && self.txn.state == TransactionStatus::InTransaction {
       self.txn.state = TransactionStatus::FailedTransaction;
     }
@@ -229,6 +262,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
         metric,
         cancel,
         session_timeout: TimeoutCfg::default(),
+        wire_budget_used_ns: 0,
+        wire_budget_limit_ns: u64::MAX,
         wire_meter: None,
         wire_meter_open: false,
       },

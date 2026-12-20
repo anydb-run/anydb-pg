@@ -176,7 +176,7 @@ pub(super) async fn populate_staging_rows<B: KvClient>(
     }
     if !staging_gin_li.is_empty() {
       for staging in &staging_gin_li {
-        txn.track_gin_sidecar_prefix(staging.gin.key().prefix());
+        txn.track_sidecar_prefix(staging.gin.key().prefix());
       }
       let mut gin_store = TiKvGinStore::new(&mut txn);
       for (row_id, val_li) in &staged_li {

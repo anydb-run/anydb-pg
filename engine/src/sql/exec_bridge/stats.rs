@@ -326,14 +326,13 @@ pub(super) fn optimize_plan_with_stats<B: KvClient>(
 /// Optimizes `plan_rc` through the unified logical + stats pipeline before
 /// pushdown splitting.
 ///
-/// Single-table queries with `OR`/indexes, subqueries, CTEs or pushable
-/// filters run the full pipeline just like joins. Pure single-table OLTP
-/// queries without joins, `OR` index-merge candidates or remaining logical
-/// rewrites skip both `SYS_STATS` reads and plan cloning.
+/// Single-table queries with indexes or `OR` candidates, joins, subqueries,
+/// CTEs and pushable filters all reuse the local `SYS_STATS` cache instead of
+/// gating statistics loading behind `has_join`.
 pub(super) async fn optimize_query_plan<B: KvClient>(
   ctx: &BridgeCtx<'_, B>,
   plan_rc: Rc<PlanIr>,
-) -> PgResult<(Rc<PlanIr>, ReorderReport)> {
+) -> PgResult<(Rc<PlanIr>, ReorderReport, Option<Rc<LoadedStats>>)> {
   let has_join = plan_rc
     .node_li
     .iter()
@@ -343,32 +342,38 @@ pub(super) async fn optimize_query_plan<B: KvClient>(
     .iter()
     .any(|node| matches!(node, ExprNode::Or(..)));
   let has_logical = OptimizerPipeline::needs_logical_opt(&plan_rc);
-  if !has_join && !has_or && !has_logical {
-    return Ok((plan_rc, ReorderReport::default()));
+  let has_scan = plan_rc
+    .node_li
+    .iter()
+    .any(|node| matches!(node, PlanNode::Scan(_) | PlanNode::IndexScan(_)));
+  if !has_join && !has_or && !has_logical && !has_scan {
+    return Ok((plan_rc, ReorderReport::default(), None));
   }
-  let meta_map = if has_or {
+  let meta_map = if has_or || has_scan {
     collect_table_meta_map(ctx, &plan_rc)
   } else {
     HashMap::new()
   };
-  let has_index_merge_cand = has_or
-    && meta_map
-      .values()
-      .any(|meta| !meta.index_li.is_empty());
-  if !has_join && !has_index_merge_cand {
+  let has_indexed_scan = meta_map
+    .values()
+    .any(|meta| !meta.index_li.is_empty());
+  if !has_join && !has_indexed_scan {
+    if !has_logical {
+      return Ok((plan_rc, ReorderReport::default(), None));
+    }
     let mut opt_plan = (*plan_rc).clone();
     let changed =
       OptimizerPipeline::optimize_logical(&mut opt_plan, dialect_policy::<PgDialect>());
     return if changed {
-      Ok((Rc::new(opt_plan), ReorderReport::default()))
+      Ok((Rc::new(opt_plan), ReorderReport::default(), None))
     } else {
-      Ok((plan_rc, ReorderReport::default()))
+      Ok((plan_rc, ReorderReport::default(), None))
     };
   }
   let stats = load_stats_catalog(ctx, &plan_rc).await?;
   let mut opt_plan = (*plan_rc).clone();
   let report = optimize_plan_with_stats(ctx, &mut opt_plan, &stats, &meta_map);
-  Ok((Rc::new(opt_plan), report))
+  Ok((Rc::new(opt_plan), report, Some(Rc::new(stats))))
 }
 
 /// Trims predicate-only columns from filters produced by join reordering.

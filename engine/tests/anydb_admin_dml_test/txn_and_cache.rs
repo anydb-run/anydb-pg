@@ -75,20 +75,6 @@ fn r10a11_admin_sql_txn_readonly_extended_and_dml_semantics() -> TestResult {
       "aborted admin INSERT must not commit"
     );
 
-    exec_ok(&mut plat_sess, "BEGIN").await?;
-    let (state, msg) = run_sql(
-      &mut plat_sess,
-      "SELECT anydb.usage_gap_recover('pg', 1, 1, 1, 1)",
-    )
-    .await
-    .expect_err("usage_gap_recover inside BEGIN must fail");
-    assert_eq!(state, "25001", "unexpected error: {msg}");
-    let (state, _) = run_sql(&mut plat_sess, "SELECT 1")
-      .await
-      .expect_err("failed transaction must reject later statements");
-    assert_eq!(state, "25P02");
-    exec_ok(&mut plat_sess, "ROLLBACK").await?;
-
     // Read-only guard also applies to autocommit admin writes.
     exec_ok(&mut plat_sess, "SET default_transaction_read_only = on").await?;
     let (state, msg) = run_sql(
@@ -97,13 +83,6 @@ fn r10a11_admin_sql_txn_readonly_extended_and_dml_semantics() -> TestResult {
     )
     .await
     .expect_err("read-only autocommit INSERT must fail");
-    assert_eq!(state, "25006", "unexpected error: {msg}");
-    let (state, msg) = run_sql(
-      &mut plat_sess,
-      "SELECT anydb.usage_gap_recover('pg', 1, 1, 1, 1)",
-    )
-    .await
-    .expect_err("read-only usage_gap_recover must fail");
     assert_eq!(state, "25006", "unexpected error: {msg}");
     exec_ok(&mut plat_sess, "SET default_transaction_read_only = off").await?;
 

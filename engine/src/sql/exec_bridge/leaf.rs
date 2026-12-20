@@ -5,7 +5,7 @@ use std::rc::Rc;
 use anydb_exec::{Error as ExecError, PartialAggLayout, PkScanPart, Result as ExecResult};
 use anydb_kv::{ExecNode, KvClient};
 use anydb_partition::PartitionDirectory;
-use anydb_plan::opt::index::is_index_usable;
+use anydb_plan::{StatsCatalogSpi, opt::index::is_index_usable};
 use anydb_store::ReadShape;
 
 use super::{
@@ -72,6 +72,8 @@ pub(super) struct LeafPlan<'a> {
   pub(super) scan_dag_map: HashMap<PlanId, CompiledDag>,
   /// Pre-evaluated async `LANGUAGE sql` SRF outputs keyed by `TableFunc` node ID.
   pub(super) sql_srf: sql_srf::SqlSrfMap,
+  /// Preloaded `SYS_STATS` snapshot shared with secondary-index selection.
+  pub(super) stats: Option<Rc<stats::LoadedStats>>,
 }
 
 /// Precompiled non-materialized view executors keyed by their `ViewScan` node.
@@ -101,6 +103,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
     pushdown_map,
     scan_dag_map,
     sql_srf,
+    stats,
   } = leaf_plan;
   let dag_backend = Some(ctx.engine.kv_backend());
   let copr_client = ctx.engine.store.copr_client.clone();
@@ -208,7 +211,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
         ctx, Rc::new(sub_plan), param_li,
         PlanCompileCfg {
           sys_host: sys_host.clone(), cte_state: HashMap::default(), gin: GinPushdown::default(),
-          dag_stat: None, outer: None, sql_srf: HashMap::default(),
+          dag_stat: None, outer: None, sql_srf: HashMap::default(), reorder_report: None, stats: None,
         },
       ) else { continue; };
       view_exec_map.borrow_mut().insert(PlanId(index as u32), exec);
@@ -470,7 +473,13 @@ pub(super) fn make_leaf_fn<B: KvClient>(
             && !is_partitioned
             && scan.sys_col_li.is_empty()
             && scan_lock.is_none()
-            && let Some(idx_pick) = select_best_secondary_index(&hint_ctx, &range_hint)
+            && let Some(idx_pick) = select_best_secondary_index_with_stats(
+              &hint_ctx,
+              &range_hint,
+              stats
+                .as_deref()
+                .map(|s| s as &dyn StatsCatalogSpi),
+            )
           {
             // `pushdown.range_li` holds primary-key bound derived from the scan
             // key slot, not bound of this locally chosen secondary index.

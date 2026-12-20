@@ -1,4 +1,4 @@
-//! E2E DML, `usage_gap_recover`, permission enforcement, and cross-DB shared `<prefix>_sys` tests.
+//! E2E DML, permission enforcement, and cross-DB shared `<prefix>_sys` tests.
 
 use anydb_base::{DatabaseId, UserId};
 #[path = "support/mod.rs"]
@@ -17,11 +17,7 @@ use anydb_org::{DEFAULT_ORG, seed_org_id};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
-use anydb_usage::{
-  HOUR_MS, SYS_USAGE_STORAGE_GAP, StorageGapKind, TiKvUsageStore, UsageOwner, UsageStore as _,
-  UsageTarget, channel_pair, table_range,
-};
-use hio::{MockRuntime, time::try_set_wall_clock_us};
+use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;

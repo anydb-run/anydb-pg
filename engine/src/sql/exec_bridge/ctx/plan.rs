@@ -131,7 +131,9 @@ async fn execute_query_plan_rc_outer<B: KvClient>(
       let out = pinned(|| run_dml_cte(ctx, &plan_rc, cte_plan, &param_li, &cte_state)).await?;
       cte_state.insert(cte_plan, Rc::new(RefCell::new(Some(out.row_li))));
     }
-    let (plan_rc, _) = pinned(|| stats::optimize_query_plan(ctx, plan_rc)).await?;
+    let (plan_rc, reorder_report, loaded_stats) =
+      pinned(|| stats::optimize_query_plan(ctx, plan_rc)).await?;
+    let reorder_report = Rc::new(reorder_report);
     let (sys_host, spi_cache) = {
       let plan_ref = PlanIr::as_ref(&plan_rc);
       pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
@@ -162,6 +164,8 @@ async fn execute_query_plan_rc_outer<B: KvClient>(
         dag_stat: dag_stat.clone(),
         outer: outer.clone(),
         sql_srf: sql_srf.clone(),
+        reorder_report: Some(Rc::clone(&reorder_report)),
+        stats: loaded_stats.clone(),
       };
       let mut exec = compile_plan_rc_with_spi(ctx, Rc::clone(&plan_rc), &param_li, compile_cfg)?;
       let work_mem = ctx.engine.runtime.work_mem.max(MIN_WORK_MEM);
@@ -260,6 +264,8 @@ pub(crate) fn compile_plan_rc_with_spi<B: KvClient>(
     dag_stat,
     outer,
     sql_srf,
+    reorder_report,
+    stats,
   } = cfg;
   // A covering GIN index answers its expression predicate exactly, so drop
   // that conjunct from the residual filter before compilation.
@@ -289,6 +295,7 @@ pub(crate) fn compile_plan_rc_with_spi<B: KvClient>(
       pushdown_map,
       scan_dag_map,
       sql_srf,
+      stats,
     },
     param_li,
     sys_host.clone(),
@@ -308,6 +315,9 @@ pub(crate) fn compile_plan_rc_with_spi<B: KvClient>(
   }
   if let Some(stat) = dag_stat {
     compiler = compiler.with_dag_stat(stat);
+  }
+  if let Some(report) = reorder_report {
+    compiler = compiler.with_reorder_report(report);
   }
   compiler.build_root().map_err(exec_diag)
 }

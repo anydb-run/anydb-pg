@@ -36,8 +36,6 @@ pub(crate) struct SidecarKeyReconcileReq<'a> {
 
 /// Inputs of one bounded background calibration pass over a sidecar prefix.
 pub(crate) struct SidecarCalibrateReq<'a> {
-  /// Sidecar family encoded under `prefix`.
-  pub kind: SidecarKind,
   /// Physical index prefix owning the sidecar rows.
   pub prefix: &'a [u8],
   /// Holder charged for newly calibrated keys.
@@ -180,7 +178,6 @@ impl<B: KvClient> EngineCtx<B> {
     req: SidecarCalibrateReq<'_>,
   ) -> Result<usize> {
     let SidecarCalibrateReq {
-      kind,
       prefix,
       owner,
       org_id,
@@ -194,18 +191,9 @@ impl<B: KvClient> EngineCtx<B> {
     let mut shard_n = 0_usize;
     loop {
       let mut txn = self.begin_aux_txn_with_owner(budget, owner).await?;
-      let next = match kind {
-        SidecarKind::Gin => {
-          txn
-            .calibrate_gin_sidecar_prefix_shard(prefix, cursor.as_deref())
-            .await?
-        }
-        SidecarKind::Hnsw => {
-          txn
-            .calibrate_hnsw_sidecar_prefix_shard(prefix, cursor.as_deref())
-            .await?
-        }
-      };
+      let next = txn
+        .calibrate_sidecar_prefix_shard(prefix, cursor.as_deref())
+        .await?;
       let outcome = txn.commit().await?;
       shard_n += 1;
       if !outcome.usage.object_li.is_empty() {
@@ -249,10 +237,9 @@ impl<B: KvClient> EngineCtx<B> {
         .collect()
     };
     let mut calibrated_n = 0_usize;
-    for (kind, prefix) in target_li {
+    for (_, prefix) in target_li {
       if self
         .calibrate_sidecar_prefix(SidecarCalibrateReq {
-          kind,
           prefix: &prefix,
           owner: None,
           org_id,

@@ -3,7 +3,7 @@
 use anydb_pg_parser::{DiscardKind, TransactionKind};
 
 use super::{
-  admin::AdminFuncReq, lock_table::lock_savepoint_name, prelude::*,
+  lock_table::lock_savepoint_name, prelude::*,
   text::transaction_mode_read_only, tier2::Tier2ExecReq, *,
 };
 use crate::engine::temp_schema_name;
@@ -356,28 +356,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
             let _ = pinned(|| self.abort_statement()).await;
           }
           return Err(diag);
-        }
-
-        let admin_func_res = pinned(|| {
-          self.try_exec_admin_func(AdminFuncReq {
-            parsed,
-            stmt_id,
-            param_li: &param_li,
-            budget,
-            abort,
-            result_fmt_li,
-          })
-        })
-        .await;
-        match admin_func_res {
-          Ok(true) => return Ok(()),
-          Ok(false) => {}
-          Err(diag) => {
-            if self.txn.state == TransactionStatus::InTransaction {
-              let _ = pinned(|| self.abort_statement()).await;
-            }
-            return Err(diag);
-          }
         }
 
         if let Some(res) = try_exec_repl_pub_query(&self.engine, &self.identity.auth, text) {

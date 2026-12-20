@@ -318,17 +318,7 @@ where
   let mirror_sink = input.usage_mirror.map(UsageSender::sink);
   let usage_abort = AbortSource::new();
   let usage_abort_tok = usage_abort.token();
-  let writer = pinned(|| {
-    usage_store.register_writer(
-      EngineKind::Pg,
-      engine.node_id.get(),
-      usage_flush_budget(),
-      &usage_abort_tok,
-    )
-  })
-  .await
-  .map_err(|err| err.to_string())?;
-  let mut collector = receiver.into_metered(writer);
+  let mut collector = receiver.into_billing_collector(engine.node_id.get());
   let mut user_tx_li: Vec<Option<AsyncTx<spsc::Ring<RuntimeInvalidation>>>> =
     (0..input.worker_cnt).map(|_| None).collect();
   for worker in worker_li {
@@ -599,9 +589,6 @@ where
       })
       .await
       {
-        if collector.is_fenced() {
-          return Err(err.to_string());
-        }
         log::debug!("anydb: infra periodic usage flush failed: {err}");
       }
       collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
@@ -771,8 +758,8 @@ where
     drain_usage_batch_mux_shutdown(&mut usage_batch_mux, &mut collector, &mut mirror);
     collector.finish_input(&mut mirror);
   } else {
-    log::warn!("anydb: incomplete worker drain; keeping the last confirmed hour");
-    collector.interrupt_input();
+    log::warn!("anydb: incomplete worker drain; flushing collected tail");
+    collector.finish_input(&mut mirror);
   }
   let shutdown_res = pinned(|| {
     collector.flush_metered(

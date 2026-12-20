@@ -136,7 +136,7 @@ impl<A: GinDocAlloc, B: KvClient> GinBackfillHost for EmbedGinHost<'_, A, B> {
       .begin_aux_txn_with_owner(budget, self.owner)
       .await
       .map_err(embed_err)?;
-    txn.track_gin_sidecar_prefix(gin.key().prefix());
+    txn.track_sidecar_prefix(gin.key().prefix());
     let mut store = TiKvGinStore::new(&mut txn);
     let mut applied = 0;
     for (key, value) in page.row_li {

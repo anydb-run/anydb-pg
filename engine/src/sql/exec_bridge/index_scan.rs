@@ -2,9 +2,10 @@
 
 use std::rc::Rc;
 
+use anydb_base::ScopeId;
 use anydb_kv::{CoprClient, KvClient};
 use anydb_plan::{
-  IndexScanNode,
+  IndexScanNode, StatsCatalogSpi,
   opt::{
     index::{CoveringCheck, build_covering_scan_plan},
     order::index_order_li,
@@ -23,7 +24,7 @@ pub(super) struct SecondaryIndexExecCfg<'a, B: KvClient> {
   pub(super) copr_client: Option<&'a Rc<CoprClient<B>>>,
   pub(super) meta: &'a TableMeta,
   pub(super) index: IndexMeta,
-  pub(super) scan_scope_id: Option<anydb_base::ScopeId>,
+  pub(super) scan_scope_id: Option<ScopeId>,
   pub(super) projection: Vec<ColId>,
   pub(super) used_slot_li: Option<&'a [usize]>,
   pub(super) out_ty: Vec<SqlType>,
@@ -110,6 +111,7 @@ pub(super) fn annotate_explain_index_scans<B: KvClient>(
   ctx: &BridgeCtx<'_, B>,
   plan: &mut PlanIr,
   param_li: &[OwnedDatum],
+  stats: Option<&dyn StatsCatalogSpi>,
 ) {
   let snapshot = plan.clone();
   let plan_ref = PlanIr::as_ref(&snapshot);
@@ -187,7 +189,8 @@ pub(super) fn annotate_explain_index_scans<B: KvClient>(
         if range_hint.limit == Some(0) {
           continue;
         }
-        let Some(idx_pick) = select_best_secondary_index(&hint_ctx, &range_hint) else {
+        let Some(idx_pick) = select_best_secondary_index_with_stats(&hint_ctx, &range_hint, stats)
+        else {
           continue;
         };
         let index_only = build_covering_scan_plan(&CoveringCheck {

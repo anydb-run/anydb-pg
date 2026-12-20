@@ -14,7 +14,7 @@ use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
-use hio::MockRuntime;
+use hio::Runtime;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), String>;
@@ -69,7 +69,7 @@ async fn build() -> Result<EmbedSqlSession<MockTiKvClient>, String> {
 
 #[test]
 fn correlated_exists_partial_prefix_probe_survives_outer_batches_under_work_mem() -> TestResult {
-  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  let rt = Runtime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
     let mut session = build().await?;
     exec_all(

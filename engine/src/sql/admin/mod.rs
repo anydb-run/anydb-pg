@@ -16,7 +16,6 @@ mod ast;
 mod dml;
 mod dml_billing;
 mod error;
-mod func;
 mod identity;
 mod scan;
 
@@ -25,7 +24,6 @@ pub(crate) type AdminRowMap = HashMap<u32, Vec<DataRow>>;
 
 pub(crate) use dml::AdminDmlReq;
 pub(crate) use error::admin_err_diag;
-pub(crate) use func::AdminFuncReq;
 pub(crate) use identity::admin_identity_of;
 pub(crate) use scan::{has_admin_view, preload_admin_row_map};
 
@@ -103,7 +101,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     })
   }
 
-  /// Describes one `anydb.*` DML or recovery statement for extended protocol
+  /// Describes one `anydb.*` DML statement for extended protocol
   /// `Parse`/`Describe`; returns `None` for every other statement.
   pub(in crate::sql) fn describe_admin_stmt(
     &self,
@@ -111,9 +109,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
     stmt_id: StmtId,
   ) -> PgResult<Option<AdminStmtDesc>> {
     self.reject_admin_cte_write(parsed, stmt_id)?;
-    if let Some(desc) = self.describe_admin_dml(parsed, stmt_id)? {
-      return Ok(Some(desc));
-    }
-    func::describe_admin_func(parsed, stmt_id)
+    self.describe_admin_dml(parsed, stmt_id)
   }
 }

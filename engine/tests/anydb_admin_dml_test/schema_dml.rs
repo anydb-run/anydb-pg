@@ -541,90 +541,7 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
       vec![vec![Some(String::from("44")), Some(String::from("12000"))]]
     );
 
-    // 8. `SELECT anydb.usage_gap_recover(...)`: real interrupted gap repair + idempotent replay.
-    let abort = AbortSource::new();
-    let token = abort.token();
-    try_set_wall_clock_us(0)?;
-    let usage_store =
-      TiKvUsageStore::new(sys_client.clone()).with_engine(EngineKind::Pg, pg_client.clone());
-    let (_tx, rx) = channel_pair(8);
-    let mut collector = rx.into_metered(
-      usage_store
-        .register_writer(EngineKind::Pg, 1, TimeoutBudget::empty(), &token)
-        .await?,
-    );
-    let owner = UsageOwner {
-      org_id: tenant_org_id,
-      engine: EngineKind::Pg,
-      db_id: DatabaseId::new(shop_db_raw),
-      user_id: Some(UserId::new(default_uid)),
-    };
-    collector
-      .storage
-      .record_gap(owner, 0, StorageGapKind::Rejected)?;
-    try_set_wall_clock_us(HOUR_MS * 1000)?;
-    // The simulator TSO physical clock is independent of the wall clock.
-    sys_client.cluster().set_physical_ms(HOUR_MS);
-    collector.finish_input(|_| {});
-    collector
-      .flush_metered(&usage_store, TimeoutBudget::empty(), &token, |_| {})
-      .await?;
-    let source_li = usage_store
-      .source_progress(EngineKind::Pg, TimeoutBudget::empty(), &token)
-      .await?;
-    let source = source_li.first().ok_or("missing usage source")?;
-    let gap_rows = usage_store
-      .scan_range(
-        UsageTarget::Engine(EngineKind::Pg),
-        &table_range(SYS_USAGE_STORAGE_GAP),
-        TimeoutBudget::empty(),
-        &token,
-      )
-      .await?;
-    let rows_json = sonic_rs::to_string(
-      &gap_rows
-        .iter()
-        .map(|row| {
-          sonic_rs::json!({
-            "control": matches!(row.target, UsageTarget::Sys),
-            "key": row.key.as_slice(),
-            "value": row.value.as_slice()
-          })
-        })
-        .collect::<Vec<_>>(),
-    )?;
-    let rec_sql = format!(
-      "SELECT anydb.usage_gap_recover('pg', {}, {}, {}, 1, '{}')",
-      source.node_id,
-      source.boot_epoch,
-      source.seq,
-      sq(&rows_json)
-    );
-    let rec_out = exec_ok(&mut plat_sess, &rec_sql).await?;
-    assert_eq!(rec_out[0][0].as_deref(), Some("pg"));
-    assert_eq!(rec_out[0][4].as_deref(), Some("f"));
-    let replay_out = exec_ok(&mut plat_sess, &rec_sql).await?;
-    assert_eq!(replay_out[0][4].as_deref(), Some("t"));
-    let node_s = source.node_id.to_string();
-    let boot_s = source.boot_epoch.to_string();
-    let seq_s = source.seq.to_string();
-    let (ext_rows, ext_tag) = exec_extended_ok(
-      &mut plat_sess,
-      "SELECT anydb.usage_gap_recover($1, $2, $3, $4, 1, $5)",
-      &[
-        "pg",
-        node_s.as_str(),
-        boot_s.as_str(),
-        seq_s.as_str(),
-        rows_json.as_str(),
-      ],
-    )
-    .await?;
-    assert_eq!(ext_tag, "SELECT 1");
-    assert_eq!(ext_rows[0][0].as_deref(), Some("pg"));
-    assert_eq!(ext_rows[0][4].as_deref(), Some("t"));
-
-    // 9. Permission matrix: normal user & org admin cross-org / platform-only denials (42501).
+    // 8. Permission matrix: normal user & org admin cross-org / platform-only denials (42501).
     for denied_sql in [
       "INSERT INTO anydb.org (source, binding) VALUES (99, 1)",
       "INSERT INTO anydb.cpu_group (group_id, cpu_ms) VALUES (99, 100)",
@@ -644,7 +561,6 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
         "INSERT INTO anydb.payment (org_id, month, field, value) VALUES ({tenant_org_raw}, {month}, 'tx_pg_99', '{}')",
         sq(&pay_json)
       ),
-      &rec_sql,
     ] {
       expect_denied(&mut org_sess, denied_sql).await?;
       expect_denied(&mut user_sess, denied_sql).await?;

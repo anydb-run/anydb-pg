@@ -16,7 +16,7 @@ use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
 use anydb_store::{
   SqlTxn, SqlTxnCfg, USAGE_OWNER_PREFIX, UsageDelta, UsageHolder, decode_usage_owner,
-  is_gin_sidecar_key, usage_owner_key, usage_owner_prefix,
+  usage_owner_key, usage_owner_prefix,
 };
 use anydb_usage::StorageTransition;
 use hio::MockRuntime;
@@ -50,7 +50,7 @@ fn is_sidecar(kind: Sidecar, prefix: &[u8], key: &[u8]) -> bool {
     return false;
   };
   match kind {
-    Sidecar::Gin => is_gin_sidecar_key(prefix, key),
+    Sidecar::Gin => true,
     Sidecar::Hnsw => matches!(tag, b'a' | b'v' | b'd' | b'q' | b'm' | b's' | b'h' | b'r'),
   }
 }

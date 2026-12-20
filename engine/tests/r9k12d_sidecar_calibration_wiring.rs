@@ -179,7 +179,7 @@ fn r9k12d_gin_creation_marks_prefix_and_background_shards_are_idempotent() -> Te
     let owned = owner_record_cnt(&cluster, &codec, &prefix);
     let sidecar_n = scan_raw(&cluster, &codec, &prefix)
       .into_iter()
-      .filter(|(key, _)| anydb_store::is_gin_sidecar_key(&prefix, key))
+      .filter(|(key, _)| key.starts_with(&prefix))
       .count();
     assert!(
       owned < sidecar_n,

@@ -2,7 +2,61 @@
 
 use super::*;
 
+/// Outcome of serving one frame or a coalesced extended-protocol batch.
+pub(super) enum BatchEnd {
+  /// Finished cleanly with the last frame's control directive.
+  Done(Control),
+  /// A buffered `Terminate` frame ended the batch.
+  Terminate,
+  /// Peer closed the stream while draining buffered batch frames.
+  Eof,
+  /// Cancel or shutdown fired while draining buffered batch frames.
+  Abort,
+  /// Session timeout expired while draining buffered batch frames.
+  Deadline(TimeoutKind),
+}
+
+/// Whether `tag` belongs to a pipelined extended-query batch that may coalesce
+/// subsequent already-buffered frames into the same metering cycle.
+#[inline]
+fn is_extended_batch_tag(tag: u8) -> bool {
+  matches!(tag, b'P' | b'B' | b'D' | b'E' | b'C')
+}
+
 impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+  /// Serves one frame and coalesces already-buffered extended-protocol frames
+  /// (`Parse` / `Bind` / `Describe` / `Execute` / `Close` through `Sync` / `Flush`)
+  /// under one wire metering cycle.
+  pub(super) async fn serve_wire_batch(
+    &mut self,
+    first_tag: u8,
+    meter: &mut CpuMeter,
+  ) -> Result<BatchEnd> {
+    let mut cur_tag = first_tag;
+    loop {
+      let control = self.serve_frame(cur_tag, meter).await?;
+      if !matches!(control, Control::Continue)
+        || !is_extended_batch_tag(cur_tag)
+        || !self.mode.is_coalescing()
+        || meter.check().is_err()
+        || !self.conn.stream.has_buffered_input()
+      {
+        return Ok(BatchEnd::Done(control));
+      }
+      match self.read_frame().await? {
+        ReadOut::Frame(next_tag) => {
+          if next_tag == b'X' {
+            return Ok(BatchEnd::Terminate);
+          }
+          cur_tag = next_tag;
+        }
+        ReadOut::Eof => return Ok(BatchEnd::Eof),
+        ReadOut::Abort => return Ok(BatchEnd::Abort),
+        ReadOut::Deadline(kind) => return Ok(BatchEnd::Deadline(kind)),
+      }
+    }
+  }
+
   /// Handles one decoded frame plus its notification flush under the meter.
   pub(super) async fn serve_frame(&mut self, tag: u8, meter: &mut CpuMeter) -> Result<Control> {
     let control = self.handle_payload(tag, meter).await?;

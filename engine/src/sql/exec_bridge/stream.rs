@@ -98,6 +98,8 @@ pub(crate) async fn prepare_query_stream_rc<B: KvClient>(
     dag_stat: None,
     outer: None,
     sql_srf,
+    reorder_report: None,
+    stats: None,
   };
   let exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, compile_cfg)?;
   let work_mem = ctx.engine.runtime.work_mem.max(MIN_WORK_MEM);

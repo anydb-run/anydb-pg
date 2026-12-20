@@ -65,7 +65,7 @@ pub(crate) async fn execute_explain<B: KvClient>(
       (option.analyze && option.tikv).then(|| Rc::new(RefCell::new(DagRuntimeStat::default())));
 
     let mut explain_plan = inner_plan.clone();
-    annotate_explain_index_scans(ctx, &mut explain_plan, &param_li);
+    annotate_explain_index_scans(ctx, &mut explain_plan, &param_li, Some(&stats_cat));
     for node in &mut explain_plan.node_li {
       if let PlanNode::Scan(scan) = node
         && let Ok(meta) = ctx.table_meta(scan.table_id)

@@ -121,6 +121,7 @@ mod simple;
 pub(crate) mod text;
 pub(crate) mod wire_mode;
 
+use frame::BatchEnd;
 use meter::WireCpuSpi;
 use seed::{ActiveCancel, Control, LoopEnd, ReadOut, ReadWait, RunEnd, SessionSeed, pinned};
 use text::{
@@ -462,17 +463,17 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           // Meter frame decode, backend encoding and the real write CPU.
           // Waiting for socket readiness consumes no thread CPU, so the same
           // meter never charges network wait.
-          let (control, exhausted) =
+          let (batch_end, exhausted) =
             if tag == b'X' || (self.mode.skip_until_sync() && matches!(tag, b'S' | b'H')) {
               let mut meter = CpuMeter::new(None);
               let control = self.serve_frame(tag, &mut meter).await?;
-              (control, false)
+              (BatchEnd::Done(control), false)
             } else if self.mode.skip_until_sync() {
-              (Control::Continue, false)
+              (BatchEnd::Done(Control::Continue), false)
             } else {
               match self.session.begin_wire_meter().await {
                 Ok(mut meter) => {
-                  let served = self.serve_frame(tag, &mut meter).await;
+                  let served = self.serve_wire_batch(tag, &mut meter).await;
                   let exhausted = self.session.finish_wire_meter(meter);
                   (served?, exhausted)
                 }
@@ -492,7 +493,7 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
                   if self.conn.stream.buffered_in() == 0 {
                     self.conn.flush().await?;
                   }
-                  (control, false)
+                  (BatchEnd::Done(control), false)
                 }
               }
             };
@@ -512,10 +513,16 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           if self.read_buf.capacity() > BUF_HIGH_WATER {
             self.read_buf.shrink_to(BUF_LOW_WATER);
           }
-          match control {
-            Control::Continue => {}
-            Control::StopBatch => {}
-            Control::Close => return Ok(LoopEnd::Closed),
+          match batch_end {
+            BatchEnd::Done(Control::Continue | Control::StopBatch) => {}
+            BatchEnd::Done(Control::Close) | BatchEnd::Terminate | BatchEnd::Eof => {
+              return Ok(LoopEnd::Closed);
+            }
+            BatchEnd::Abort => {
+              self.shutdown_terminate().await?;
+              return Ok(LoopEnd::Closed);
+            }
+            BatchEnd::Deadline(kind) => return Ok(self.finish_deadline(kind).await),
           }
         }
         ReadOut::Eof => return Ok(LoopEnd::Closed),
@@ -527,24 +534,27 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           self.shutdown_terminate().await?;
           return Ok(LoopEnd::Closed);
         }
-        ReadOut::Deadline(kind) => {
-          // The deadline kills the statement before the rollback observes it,
-          // so an executor waiting on the token sees the abort too.
-          self.registry.abort(self.pid);
-          self.rollback().await;
-          // A deadline that fires while a partial frame is in flight drops the
-          // pending read, which poisons the channel. The diagnostic is then
-          // best effort: the connection closes either way.
-          let _ = encode::send_diag(
-            &mut self.conn,
-            &timeout::timeout_diag(kind),
-            timeout::timeout_severity(kind),
-          );
-          let _ = self.conn.flush().await;
-          return Ok(LoopEnd::Closed);
-        }
+        ReadOut::Deadline(kind) => return Ok(self.finish_deadline(kind).await),
       }
     }
+  }
+
+  /// Aborts in-flight work, rolls back, sends the timeout diagnostic and closes.
+  async fn finish_deadline(&mut self, kind: TimeoutKind) -> LoopEnd {
+    // The deadline kills the statement before the rollback observes it,
+    // so an executor waiting on the token sees the abort too.
+    self.registry.abort(self.pid);
+    self.rollback().await;
+    // A deadline that fires while a partial frame is in flight drops the
+    // pending read, which poisons the channel. The diagnostic is then
+    // best effort: the connection closes either way.
+    let _ = encode::send_diag(
+      &mut self.conn,
+      &timeout::timeout_diag(kind),
+      timeout::timeout_severity(kind),
+    );
+    let _ = self.conn.flush().await;
+    LoopEnd::Closed
   }
 
   /// Whether an abort wake means the connection must close.

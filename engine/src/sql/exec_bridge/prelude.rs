@@ -34,7 +34,7 @@ pub(super) use super::{
   range::{
     DmlIndexScore, DmlSecondaryIndex, RangeLimitHint, ScanHintCtx, build_composite_key_bound,
     build_index_lookup_hint, datum_to_i64, extract_pk_range_and_limit_ctx,
-    select_best_secondary_index,
+    select_best_secondary_index_with_stats,
   },
   row::{
     encode_pk_handle, extract_col_ref_li, extract_expr_ref_li, handle_col, pk_col_li,

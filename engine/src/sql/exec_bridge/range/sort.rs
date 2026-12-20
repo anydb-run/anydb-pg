@@ -1,5 +1,12 @@
 //! Sort-key probing and secondary-index candidate selection.
 
+use anydb_plan::{
+  StatsCatalogSpi,
+  opt::{
+    AccessPath, AccessProbe, DEFAULT_POINT_SELECTIVITY, DEFAULT_ROW_CNT, select_access_path,
+  },
+};
+
 use super::*;
 
 struct SortProbe {
@@ -196,9 +203,80 @@ fn collect_sort_probe(ctx: &ScanHintCtx<'_>) -> SortProbe {
   }
 }
 
-pub(in super::super) fn select_best_secondary_index(
+/// Default range selectivity when column statistics are unavailable.
+const DEFAULT_RANGE_SELECTIVITY: f64 = 0.25;
+
+fn estimate_scan_row_width(meta: &TableMeta, projection: &[ColId]) -> f64 {
+  let mut width = 0.0_f64;
+  for &col_id in projection {
+    let ty = meta.column(col_id).map_or(SqlType::Int8, |c| c.pg_type);
+    width += match ty {
+      SqlType::Bool | SqlType::Int1 | SqlType::Uint1 => 1.0,
+      SqlType::Int2 | SqlType::Uint2 => 2.0,
+      SqlType::Int4 | SqlType::Uint4 | SqlType::Float4 | SqlType::Date | SqlType::Oid => 4.0,
+      SqlType::Int8
+      | SqlType::Uint8
+      | SqlType::Float8
+      | SqlType::Timestamp
+      | SqlType::TimestampTz
+      | SqlType::Time => 8.0,
+      SqlType::Int128 | SqlType::Uint128 | SqlType::Uuid => 16.0,
+      _ => 32.0,
+    };
+  }
+  width.max(8.0)
+}
+
+fn estimate_access_selectivity(
+  meta: &TableMeta,
+  pred_li: &[IndexPredicate],
+  expr_pred_li: &[IndexExprPredicate<'_>],
+  limit: Option<u64>,
+  table_row_cnt: f64,
+  stats: Option<&dyn StatsCatalogSpi>,
+) -> (f64, f64) {
+  let rows = table_row_cnt.max(1.0);
+  let mut sel = 1.0_f64;
+  let mut corr = 0.0_f64;
+  let mut saw_corr = false;
+
+  for pred in pred_li {
+    let col_stat = stats.and_then(|s| s.col_stat(meta.table_id, pred.col_id));
+    if !saw_corr
+      && let Some(st) = col_stat
+    {
+      corr = st.correlation;
+      saw_corr = true;
+    }
+    let factor = match pred.class {
+      PredClass::Eq => col_stat
+        .and_then(|st| (st.ndv > 0).then_some(1.0 / (st.ndv as f64)))
+        .unwrap_or(DEFAULT_POINT_SELECTIVITY),
+      PredClass::Range => DEFAULT_RANGE_SELECTIVITY,
+    };
+    sel *= factor;
+  }
+
+  if pred_li.is_empty() && !expr_pred_li.is_empty() {
+    sel = if expr_pred_li.iter().any(|p| p.class == PredClass::Eq) {
+      DEFAULT_POINT_SELECTIVITY
+    } else {
+      DEFAULT_RANGE_SELECTIVITY
+    };
+  }
+
+  if let Some(lim) = limit {
+    let lim_sel = (lim.max(1) as f64) / rows;
+    sel = sel.min(lim_sel);
+  }
+
+  (sel.clamp(1.0 / rows, 1.0), corr)
+}
+
+pub(in super::super) fn select_best_secondary_index_with_stats(
   ctx: &ScanHintCtx<'_>,
   _pk_hint: &RangeLimitHint,
+  stats: Option<&dyn StatsCatalogSpi>,
 ) -> Option<SecondaryIndexPick> {
   let mut pred_li = Vec::with_capacity(ctx.pred_ctx.eq_li.len() + ctx.pred_ctx.range_li.len());
   for (col_id, _) in &ctx.pred_ctx.eq_li {
@@ -237,13 +315,29 @@ pub(in super::super) fn select_best_secondary_index(
     order_expr_li: &order_expr_li,
     sort_key_li: &sort_probe.key_li,
   };
-  let choice = OptimizerPipeline::select_scan_access_with_limit(
+  let table_row_cnt = stats.map_or(DEFAULT_ROW_CNT, |s| s.table_row_cnt(ctx.meta.table_id));
+  let (selectivity, correlation) = estimate_access_selectivity(
     ctx.meta,
-    &probe,
+    &pred_li,
+    &expr_pred_li,
     sort_probe.limit.map(u64::from),
-  )?;
-  let AccessSource::Index(index) = choice.source else {
+    table_row_cnt,
+    stats,
+  );
+  let row_width = estimate_scan_row_width(ctx.meta, ctx.projection);
+  let (path, choice_opt, _) = select_access_path(
+    ctx.meta,
+    &AccessProbe {
+      probe,
+      table_row_cnt,
+      selectivity,
+      correlation,
+      row_width,
+    },
+  );
+  if path == AccessPath::TableScan {
     return None;
-  };
-  materialize_index_pick(ctx, index, &adapt)
+  }
+  let choice = choice_opt?;
+  materialize_index_pick(ctx, choice.index, &adapt)
 }

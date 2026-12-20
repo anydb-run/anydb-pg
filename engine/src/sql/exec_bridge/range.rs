@@ -6,8 +6,8 @@ use anydb_plan::{
   SortKey,
   opt::{
     index::{
-      AccessSource, ExprProbe, IndexExprPredicate, IndexPredicate, IndexProbe, IndexSortKey,
-      PredClass, index_expression_matches,
+      ExprProbe, IndexExprPredicate, IndexPredicate, IndexProbe, IndexSortKey, PredClass,
+      index_expression_matches,
     },
     keyrange::{ColumnRange, comparison_column_range, key_successor, prefix_key},
     order::index_order_col_li,
@@ -26,7 +26,7 @@ pub(super) use bound::{
 };
 use bound::{collect_expr_adapt, materialize_index_pick};
 pub(super) use prune::prune_partition_phys_li;
-pub(super) use sort::select_best_secondary_index;
+pub(super) use sort::select_best_secondary_index_with_stats;
 
 #[derive(Default)]
 pub(super) struct RangeLimitHint {

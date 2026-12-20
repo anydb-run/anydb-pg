@@ -26,9 +26,9 @@ async fn begin_wire_meter_error_on_execute_reports_real_diag_and_recovers_on_syn
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
   let stop = Shutdown::new();
-  // Frame 1 is Parse, frame 2 is Bind, frame 3 is Execute.
+  // Extended protocol frames buffered together share one wire meter scope.
   let probe = Rc::new(RefCell::new(Probe {
-    wire_meter_fail_at: Some(3),
+    wire_meter_fail_at: Some(1),
     ..Probe::default()
   }));
   let open = ProbeOpen {
@@ -56,8 +56,6 @@ async fn begin_wire_meter_error_on_execute_reports_real_diag_and_recovers_on_syn
     pipeline.extend_from_slice(&sync_frame());
     client.write(&pipeline).await.expect("send pipeline");
 
-    assert_eq!(expect_tag(&mut client, b'1').await.tag(), b'1');
-    assert_eq!(expect_tag(&mut client, b'2').await.tag(), b'2');
     let err_frame = expect_tag(&mut client, b'E').await;
     let err = error_response(&err_frame);
     assert!(

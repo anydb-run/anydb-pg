@@ -22,8 +22,8 @@ use anydb_runtime::{
   AnyDbConfig, CdcFeedSpi, CdcOpen, Result as RuntimeResult, RuntimeCdcFeed,
 };
 use anydb_usage::{
-  HOUR_MS, StorageObject, StorageTransition, TiKvUsageStore, UsageOwner, UsageStore, UsageTarget,
-  channel_pair, table_range,
+  HOUR_MS, SETTLE_GRACE_MS, StorageObject, StorageTransition, TiKvUsageStore, UsageOwner,
+  UsageStore, UsageTarget, channel_with_id, table_range,
 };
 use hio::{MockRuntime, chan::mpmc, time::sleep};
 use hio_sync::AbortSource;
@@ -74,11 +74,8 @@ fn infra_lease_sweeps_expired_usage_ledgers() -> TestResult {
     let budget = TimeoutBudget::empty();
     let abort_source = AbortSource::new();
     let abort = abort_source.token();
-    let writer = seed_store
-      .register_writer(EngineKind::Pg, 1, budget, &abort)
-      .await?;
-    let (_tx, rx) = channel_pair(16);
-    let mut collector = rx.into_metered(writer);
+    let (_tx, collector) = channel_with_id(16, 1, 1);
+    let mut collector = collector.billing_only();
     let owner = UsageOwner {
       org_id: OrgId::new(5),
       engine: EngineKind::Pg,
@@ -106,8 +103,7 @@ fn infra_lease_sweeps_expired_usage_ledgers() -> TestResult {
       collector.ingest(slice);
       prev = next;
     }
-    collector.storage.advance(old_hour * HOUR_MS)?;
-    cluster.set_physical_ms(old_hour * HOUR_MS);
+    cluster.set_physical_ms(old_hour * HOUR_MS + SETTLE_GRACE_MS);
     collector
       .flush_metered(&seed_store, budget, &abort, |_| {})
       .await?;

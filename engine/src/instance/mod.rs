@@ -327,17 +327,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     let cdc = CatalogFeed::open(&engine, cdc_start_ts, cdc_start_ts)?;
     let usage_store = engine.usage_store()?;
     let usage_abort = AbortSource::new();
-    let usage_token = usage_abort.token();
-    let writer = pinned(|| {
-      usage_store.register_writer(
-        EngineKind::Pg,
-        engine.node_id.get(),
-        usage_flush_budget(),
-        &usage_token,
-      )
-    })
-    .await?;
-    let usage_collector = usage_receiver.into_metered(writer);
+    let usage_collector = usage_receiver.into_billing_collector(engine.node_id.get());
     let (control_tx, control_rx) = mpsc::bounded_async(CONTROL_RING_CAP);
     // Advisory leases outlive individual statements, so this core renews them
     // on the engine lifecycle instead of only at statement boundaries.
