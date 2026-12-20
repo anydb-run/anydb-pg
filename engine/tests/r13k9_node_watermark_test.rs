@@ -133,17 +133,20 @@ fn coordinator_tracks_oldest_snapshot_and_generation_of_all_cores() -> RuntimeRe
     });
     assert_eq!(coord.oldest_snapshot_ts(), Some(80));
 
-    let (ack_tx, ack_rx) = oneshot::channel::<Option<NodeWatermarkSummary>>();
-    coord.apply_report(CoreReport::SyncSnapshot {
+    let (ack_tx, ack_rx) = oneshot::channel::<RuntimeResult<Option<NodeWatermarkSummary>>>();
+    coord.apply_report(CoreReport::PublishSnapshot {
       core_idx: 1,
       min_ts: 0,
+      budget: TimeoutBudget::empty(),
       ack_tx,
     });
-    let acked = ack_rx
-      .await
-      .map_err(|_| RuntimeError::runtime("snapshot ack dropped"))?
-      .ok_or_else(|| RuntimeError::runtime("missing summary in snapshot ack"))?;
-    assert_eq!(acked.oldest_snapshot_ts, 120);
+    assert!(
+      ack_rx
+        .await
+        .map_err(|_| RuntimeError::runtime("snapshot ack dropped"))?
+        .is_err(),
+      "coordinator without Infra publisher must reject PublishSnapshot"
+    );
     assert_eq!(coord.oldest_snapshot_ts(), Some(120));
 
     let (gen_tx, gen_rx) = oneshot::channel::<u64>();

@@ -3,7 +3,7 @@
 use anydb_index::compile_expr;
 
 use super::*;
-use crate::sql::ddl::alter_constraint::rekey_back_to_implicit;
+use crate::sql::ddl::{alter_col::sync_missing_val_for_type, alter_constraint::rekey_back_to_implicit};
 
 /// Whether an index expression or partial predicate references `col_id`.
 ///
@@ -209,6 +209,9 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
           budget,
         })
         .await?;
+        if type_changed {
+          sync_missing_val_for_type(&old_col, &mut new_col)?;
+        }
       }
       embed.meta.column_li[col_idx] = new_col;
       *dirty = true;

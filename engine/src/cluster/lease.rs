@@ -22,24 +22,17 @@ impl<B: KvClient> EngineCtx<B> {
   /// Registers this core as a single-core embedded instance without a topology.
   pub(crate) fn register_applied_control_watermark(&self) -> NodeCoreSlot {
     let engine_key = engine_key_of(self);
-    let node_id = self.node_id.get();
-    let core_id = self.cluster.core_id.get() as u64;
     let initial = self.applied_control_ts();
-    let local_snapshot_min = bind_snapshot_slot(node_id, core_id, engine_key);
+    let local_snapshot_min = bind_snapshot_slot(engine_key);
     insert_core_client(
       engine_key,
       CoreClient::Local(LocalClient {
-        node_id,
         last_applied: initial,
         local_snapshot_min,
         generation: None,
       }),
     );
-    NodeCoreSlot {
-      engine_key,
-      node_id,
-      core_id,
-    }
+    NodeCoreSlot { engine_key }
   }
 
   /// Registers the dedicated Infra core directly against its owned coordinator.
@@ -48,10 +41,8 @@ impl<B: KvClient> EngineCtx<B> {
     coord: Rc<RefCell<NodeCoordinator>>,
   ) -> NodeCoreSlot {
     let engine_key = engine_key_of(self);
-    let node_id = self.node_id.get();
-    let core_id = self.cluster.core_id.get() as u64;
     let initial = self.applied_control_ts();
-    let local_snapshot_min = bind_snapshot_slot(node_id, core_id, engine_key);
+    let local_snapshot_min = bind_snapshot_slot(engine_key);
     {
       let mut coord_mut = coord.borrow_mut();
       coord_mut.advance_watermark(0, initial);
@@ -61,16 +52,11 @@ impl<B: KvClient> EngineCtx<B> {
     insert_core_client(
       engine_key,
       CoreClient::Infra(InfraClient {
-        node_id,
         last_applied: initial,
         coord,
       }),
     );
-    NodeCoreSlot {
-      engine_key,
-      node_id,
-      core_id,
-    }
+    NodeCoreSlot { engine_key }
   }
 
   /// Registers a SQL worker core against its per-instance `hio::chan` endpoints.
@@ -81,12 +67,9 @@ impl<B: KvClient> EngineCtx<B> {
     summary_rx: SummaryRx,
   ) -> NodeCoreSlot {
     let engine_key = engine_key_of(self);
-    let node_id = self.node_id.get();
-    let core_id = self.cluster.core_id.get() as u64;
     let initial = self.applied_control_ts();
-    let local_snapshot_min = bind_snapshot_slot(node_id, core_id, engine_key);
+    let local_snapshot_min = bind_snapshot_slot(engine_key);
     let mut worker = WorkerClient {
-      node_id,
       core_idx,
       last_applied: initial,
       pending_watermark: (initial != 0).then_some(initial),
@@ -94,22 +77,13 @@ impl<B: KvClient> EngineCtx<B> {
       pending_exit: false,
       snapshot_seq: 0,
       local_snapshot_min,
-      last_summary: NodeWatermarkSummary {
-        min1: initial,
-        sole_min: None,
-        oldest_snapshot_ts: local_snapshot_min,
-        generation: None,
-      },
+      last_summary: None,
       report_tx,
       summary_rx,
     };
     worker.flush_pending();
     insert_core_client(engine_key, CoreClient::Worker(worker));
-    NodeCoreSlot {
-      engine_key,
-      node_id,
-      core_id,
-    }
+    NodeCoreSlot { engine_key }
   }
 
   /// Reliably flushes any pending watermark, snapshot and exit event before drop.
@@ -168,7 +142,7 @@ impl<B: KvClient> EngineCtx<B> {
           worker.drain_summary();
           worker
             .last_summary
-            .generation
+            .and_then(|summary| summary.generation)
             .map_or_else(|| Err(worker.report_tx.clone()), |val| Ok(Some(val)))
         }
         Some(CoreClient::Local(local)) => Ok(local.generation),
@@ -230,20 +204,22 @@ impl<B: KvClient> EngineCtx<B> {
     }
     let value = ack_rx.await.unwrap_or(bumped);
     with_core_client_mut(engine_key, |slot| {
-      if let Some(CoreClient::Worker(worker)) = slot {
-        worker.last_summary.generation = Some(
-          worker
-            .last_summary
-            .generation
-            .map_or(value, |cur| cur.max(value)),
-        );
+      if let Some(CoreClient::Worker(worker)) = slot
+        && let Some(summary) = worker.last_summary.as_mut()
+      {
+        summary.generation = Some(summary.generation.map_or(value, |cur| cur.max(value)));
       }
     });
     value
   }
 
-  /// Synchronizes this worker's pending watermark and snapshot with the Infra core.
-  pub(crate) async fn sync_node_snapshot(&self) {
+  /// Requests the Infra core to merge this worker's snapshot and publish `SYS_NODE_LEASE`.
+  ///
+  /// # Errors
+  ///
+  /// Returns an error when the report channel is closed, the acknowledgement is
+  /// dropped, or the Infra core fails to publish the lease.
+  pub(crate) async fn publish_worker_snapshot(&self, budget: TimeoutBudget) -> Result<()> {
     let engine_key = engine_key_of(self);
     let req = with_core_client_mut(engine_key, |slot| match slot {
       Some(CoreClient::Worker(worker)) => {
@@ -259,34 +235,33 @@ impl<B: KvClient> EngineCtx<B> {
       _ => None,
     });
     let Some((report_tx, core_idx, pending_wm, min_ts, sent_seq)) = req else {
-      return;
+      return self.publish_node_lease(budget).await;
     };
-    if let Some(ts) = pending_wm
-      && report_tx
+    if let Some(ts) = pending_wm {
+      report_tx
         .send(CoreReport::Watermark { core_idx, ts })
         .await
-        .is_err()
-    {
-      return;
+        .map_err(|_| Error::runtime("node watermark report channel closed"))?;
     }
-    let (ack_tx, ack_rx) = oneshot::channel::<Option<NodeWatermarkSummary>>();
-    if report_tx
-      .send(CoreReport::SyncSnapshot {
+    let (ack_tx, ack_rx) = oneshot::channel::<Result<Option<NodeWatermarkSummary>>>();
+    report_tx
+      .send(CoreReport::PublishSnapshot {
         core_idx,
         min_ts,
+        budget,
         ack_tx,
       })
       .await
-      .is_err()
-    {
-      return;
-    }
-    let summary = ack_rx.await.ok().flatten();
+      .map_err(|_| Error::runtime("node snapshot publish channel closed"))?;
+    let summary = ack_rx
+      .await
+      .map_err(|_| Error::runtime("node snapshot publish ack channel closed"))??;
     with_core_client_mut(engine_key, |slot| {
       if let Some(CoreClient::Worker(worker)) = slot {
         if let Some(summary) = summary {
-          worker.last_summary = summary;
+          worker.last_summary = Some(summary);
         }
+        worker.drain_summary();
         if pending_wm.is_some() && worker.pending_watermark == pending_wm {
           worker.pending_watermark = None;
         }
@@ -295,6 +270,7 @@ impl<B: KvClient> EngineCtx<B> {
         }
       }
     });
+    Ok(())
   }
 
   /// Publishes this core's latest applied control watermark to its coordinator.

@@ -279,10 +279,19 @@ fn r4e1b_handoff_grant_distinguishes_role_vs_privilege_keyword_and_ast_names() -
       r#"
       CREATE SEQUENCE my_cycle_seq NO CYCLE NO MINVALUE;
       ALTER TABLE kw_t ADD COLUMN if_not_exists int4 DEFAULT 7;
-      ALTER TABLE kw_t ALTER COLUMN if_not_exists SET DATA TYPE varchar(16);
+      ALTER TABLE kw_t ALTER COLUMN if_not_exists SET DATA TYPE int8;
       "#,
     )
     .await?;
+    // Changing a column with a typed missing_val to a different storage encoding requires rewrite.
+    assert_eq!(
+      run_err(
+        &mut admin,
+        "ALTER TABLE kw_t ALTER COLUMN if_not_exists SET DATA TYPE varchar(16);"
+      )
+      .await?,
+      "0A000"
+    );
     // `DROP COLUMN if_exists` (no `IF EXISTS` clause) must still raise 42703!
     assert_eq!(
       run_err(&mut admin, "ALTER TABLE kw_t DROP COLUMN if_exists;").await?,

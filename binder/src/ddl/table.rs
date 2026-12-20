@@ -206,6 +206,7 @@ impl Builder {
             typmod,
             not_null,
             default_val: None,
+            missing_val: None,
             attgenerated,
             dropped: false,
             enum_type_oid,

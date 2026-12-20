@@ -32,6 +32,7 @@ use std::{
 
 pub(crate) use acl::PgAclState;
 pub(crate) use id::NodeCoreSlot;
+use crate::instance::engine_key_of;
 pub(crate) use acl_types::{
   DefaultAclKey, DefaultAclPayload, LoadedAclState, ObjAclKind, ObjAclPayload, ObjAclTarget,
   ObjOwnerPayload, PRIV_ALL_TABLE, PRIV_DB_ALL, PRIV_DB_CONNECT, PRIV_DB_CREATE, PRIV_DB_TEMP,
@@ -852,23 +853,14 @@ impl<B: KvClient> EngineCtx<B> {
   /// Registers the start timestamp of one live explicit transaction.
   pub(crate) fn register_active_txn(&self, pid: u32, start_ts: u64) {
     if start_ts != 0 {
-      id::register_node_snapshot(
-        self.node_id.get(),
-        self.cluster.core_id.get() as u64,
-        u64::from(pid),
-        start_ts,
-      );
+      id::register_node_snapshot(engine_key_of(self), u64::from(pid), start_ts);
       self.lease.active_txn_ts.borrow_mut().insert(pid, start_ts);
     }
   }
 
   /// Forgets one transaction that committed or rolled back.
   pub(crate) fn release_active_txn(&self, pid: u32) {
-    id::release_node_snapshot(
-      self.node_id.get(),
-      self.cluster.core_id.get() as u64,
-      u64::from(pid),
-    );
+    id::release_node_snapshot(engine_key_of(self), u64::from(pid));
     self.lease.active_txn_ts.borrow_mut().remove(&pid);
   }
 
@@ -885,7 +877,7 @@ impl<B: KvClient> EngineCtx<B> {
       .values()
       .copied()
       .min();
-    let node = id::node_oldest_snapshot_ts(self.node_id.get());
+    let node = id::node_oldest_snapshot_ts(engine_key_of(self));
     match (local, node) {
       (Some(local), Some(node)) => local.min(node),
       (Some(ts), None) | (None, Some(ts)) => ts,

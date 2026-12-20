@@ -18,27 +18,28 @@ pub(crate) use crate::instance::{
   node_oldest_snapshot_ts, register_node_snapshot, release_node_snapshot,
 };
 use crate::{
-  instance::{drop_core_client, engine_key_of, local_node_min_with_commit, next_snapshot_reg_id},
+  instance::{
+    drop_core_client, engine_key_of, local_node_min_with_commit, next_snapshot_reg_id,
+    release_node_snapshot_proof,
+  },
   sql::exec_bridge::EngineHooks,
 };
 
 /// Registration guard of one core in its per-instance watermark client table.
 pub(crate) struct NodeCoreSlot {
   pub(crate) engine_key: usize,
-  pub(crate) node_id: u64,
-  pub(crate) core_id: u64,
 }
 
 impl Drop for NodeCoreSlot {
   fn drop(&mut self) {
-    drop_core_client(self.engine_key, self.node_id, self.core_id);
+    drop_core_client(self.engine_key);
   }
 }
 
 /// Registration identity of one serializable snapshot before publication.
 struct SnapshotReg {
   node_id: u64,
-  core_id: u64,
+  engine_key: usize,
   reg_id: u64,
   owner_id: LeaseOwnerId,
   start_ts: u64,
@@ -85,22 +86,23 @@ impl<B: KvClient> EngineCtx<B> {
   ) -> Result<()> {
     let start_ts = txn.start_ts();
     let node_id = self.node_id.get();
+    let engine_key = engine_key_of(self);
     let core_id = self.cluster.core_id.get() as u64;
     let reg_id = next_snapshot_reg_id(core_id);
     let owner_id = LeaseOwnerId::new(self.node_owner_raw());
     let reg = SnapshotReg {
       node_id,
-      core_id,
+      engine_key,
       reg_id,
       owner_id,
       start_ts,
     };
-    register_node_snapshot(node_id, core_id, reg_id, start_ts);
+    register_node_snapshot(engine_key, reg_id, start_ts);
     let result = self
       .finish_attach_ssi_snapshot_proof(txn, &reg, budget)
       .await;
     if result.is_err() {
-      release_node_snapshot(node_id, core_id, reg_id);
+      release_node_snapshot(engine_key, reg_id);
     }
     result
   }
@@ -111,8 +113,9 @@ impl<B: KvClient> EngineCtx<B> {
     reg: &SnapshotReg,
     budget: TimeoutBudget,
   ) -> Result<()> {
-    self.sync_node_snapshot().await;
-    self.publish_node_lease(budget).await?;
+    // Multi-core workers delegate lease publication to the Infra core; single-core
+    // embedded, Infra and Local clients publish directly inside this helper.
+    self.publish_worker_snapshot(budget).await?;
     let generation = self.ensure_node_generation(budget).await?;
     let ts = self
       .store
@@ -149,9 +152,9 @@ impl<B: KvClient> EngineCtx<B> {
       ))));
     }
     txn.attach_ssi_snapshot_reg(
-      (reg.node_id, reg.core_id, reg.reg_id),
+      (reg.node_id, reg.engine_key as u64, reg.reg_id),
       (generation, reg.owner_id, reg.start_ts),
-      release_node_snapshot as fn(u64, u64, u64),
+      release_node_snapshot_proof as fn(u64, u64, u64),
     );
     Ok(())
   }

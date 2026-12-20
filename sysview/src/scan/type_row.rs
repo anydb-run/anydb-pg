@@ -573,7 +573,7 @@ pub(super) fn attribute_row<S: MetaSource>(
       datum::text(""),
       datum::boolean(column.not_null),
       datum::boolean(column.default_val.is_some()),
-      datum::boolean(false),
+      datum::boolean(column.missing_val.is_some()),
       datum::text(if is_identity { "d" } else { "" }),
       datum::text(generated),
       datum::boolean(column.dropped),

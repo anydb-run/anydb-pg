@@ -125,15 +125,34 @@ pub(super) async fn exec_add_column_online<B: KvClient>(
   auth: &SessionIdentity,
   bridge: Option<&BridgeCtx<'_, B>>,
   embed: &mut EmbedTable,
-  col_meta: ColumnMeta,
+  mut col_meta: ColumnMeta,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let volatile = col_meta.attgenerated == GeneratedKind::None
-    && matches!(
-      &col_meta.default_val,
-      Some(OwnedDatum::Text(expr)) if is_volatile_default(engine, auth, expr.as_str())
-    );
-  let orig_default = col_meta.default_val.clone();
+  let mut volatile = false;
+  if col_meta.attgenerated == GeneratedKind::None
+    && let Some(OwnedDatum::Text(expr)) = &col_meta.default_val
+  {
+    if is_volatile_default(engine, auth, expr.as_str()) {
+      volatile = true;
+      col_meta.missing_val = None;
+    } else {
+      let bridge_ctx = bridge.ok_or_else(|| {
+        internal("non-volatile ADD COLUMN DEFAULT requires a live execution context")
+      })?;
+      let pl_host = bridge_ctx
+        .routine_host()
+        .ok_or_else(|| internal("routine host unavailable for ADD COLUMN DEFAULT"))?;
+      let raw = pl_host
+        .eval_row_expr(&embed.meta, expr.as_str(), None, None)
+        .map_err(pl_diag_err)?;
+      let coerced = coerce_for_column(&col_meta, raw)?;
+      col_meta.missing_val = (!coerced.is_null()).then_some(coerced);
+    }
+  }
+  let default_sql = match &col_meta.default_val {
+    Some(OwnedDatum::Text(expr)) => expr.to_string(),
+    _ => String::new(),
+  };
   let orig_col = col_meta.clone();
 
   let executor = engine
@@ -157,19 +176,15 @@ pub(super) async fn exec_add_column_online<B: KvClient>(
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
 
   if let Some(job) = report.backfill {
-    let default_sql = match &orig_default {
-      Some(OwnedDatum::Text(expr)) => expr.as_str(),
-      _ => "",
-    };
     let bridge_ctx = bridge
       .ok_or_else(|| internal("volatile ADD COLUMN backfill requires a live execution context"))?;
     let pl_host = bridge_ctx
       .routine_host()
       .ok_or_else(|| internal("routine host unavailable for volatile ADD COLUMN backfill"))?;
-    if !nextval_name_li(default_sql).is_empty() {
+    if !nextval_name_li(&default_sql).is_empty() {
       let row_cnt = count_table_rows(engine, &job.table, budget).await?;
       for _ in 0..row_cnt {
-        prefetch_default_nextval_li(bridge_ctx, default_sql).await?;
+        prefetch_default_nextval_li(bridge_ctx, &default_sql).await?;
       }
     }
     let mut eval_err: Option<Box<PgDiag>> = None;
@@ -178,7 +193,7 @@ pub(super) async fn exec_add_column_online<B: KvClient>(
         if eval_err.is_some() {
           return OwnedDatum::Null;
         }
-        match pl_host.eval_row_expr(&job.table, default_sql, None, None) {
+        match pl_host.eval_row_expr(&job.table, &default_sql, None, None) {
           Ok(raw) => match coerce_for_column(&orig_col, raw) {
             Ok(coerced) => coerced,
             Err(diag) => {
@@ -197,21 +212,12 @@ pub(super) async fn exec_add_column_online<B: KvClient>(
     if let Some(err) = eval_err {
       return Err(err);
     }
-    let mut pub_meta = executor
+    // `add_column` keeps the declared volatile default in `default_val`, so
+    // publishing finishes directly without rewriting the descriptor.
+    embed.meta = executor
       .finish_add_column(&report.meta, orig_col.col_id, call)
       .await
       .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-    if let Some(col) = pub_meta
-      .column_li
-      .iter_mut()
-      .find(|col| col.col_id == orig_col.col_id)
-    {
-      col.default_val = orig_default;
-    }
-    embed.meta = pub_meta;
-    // Restore the declared volatile default in the catalog so future inserts
-    // keep evaluating it while existing rows retain their backfilled values.
-    flush_alter_table_ext(engine, auth, embed, budget).await?;
   } else {
     embed.meta = report.meta;
   }
@@ -505,6 +511,31 @@ struct RewriteCheck<'a> {
   dependent_storage: bool,
 }
 
+/// Keeps `missing_val` strictly aligned with `new_col.pg_type` after
+/// `ALTER COLUMN TYPE`.
+pub(super) fn sync_missing_val_for_type(
+  old_col: &ColumnMeta,
+  new_col: &mut ColumnMeta,
+) -> PgResult<()> {
+  let Some(existing) = new_col.missing_val.take() else {
+    return Ok(());
+  };
+  if type_change_needs_rewrite(old_col, new_col) {
+    // Validation already rejected any table that still has rows reading this
+    // missing value under the old encoding, so no row depends on it.
+    return Ok(());
+  }
+  let coerced = match (&existing, new_col.pg_type) {
+    (OwnedDatum::Bool(flag), ty) if ty.is_integer() => {
+      coerce_for_column(new_col, OwnedDatum::Int8(i64::from(*flag)))?
+    }
+    _ => coerce_for_column(new_col, existing)?,
+  };
+  validate_typmod_narrowing(old_col, new_col, &coerced)?;
+  new_col.missing_val = (!coerced.is_null()).then_some(coerced);
+  Ok(())
+}
+
 /// Scans every row through the pre-ALTER descriptor and validates it.
 async fn validate_rewrite_rows<B: KvClient>(
   txn: &mut SqlTxn<B>,
@@ -524,7 +555,14 @@ async fn validate_rewrite_rows<B: KvClient>(
     for (_, raw) in &page {
       let prepared = store.prepare_row(raw).map_err(store_diag)?;
       let stored_non_null = prepared.has_non_null(col_id).map_err(store_diag)?;
-      if check.rewrite_required && (stored_non_null || check.dependent_storage) {
+      let missing_non_null = !stored_non_null
+        && check
+          .old_col
+          .missing_val
+          .as_ref()
+          .is_some_and(|val| !val.is_null());
+      if check.rewrite_required && (stored_non_null || missing_non_null || check.dependent_storage)
+      {
         return Err(pg_error(
           SQLSTATE_FEATURE_NOT_SUPPORTED,
           format!(

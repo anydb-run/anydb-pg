@@ -115,11 +115,12 @@ pub enum CoreReport {
   Watermark { core_idx: usize, ts: u64 },
   /// Oldest active serializable snapshot start timestamp of one core (`0` = none).
   SnapshotMin { core_idx: usize, min_ts: u64 },
-  /// Synchronous snapshot publication barrier acknowledged with the latest summary.
-  SyncSnapshot {
+  /// Synchronous snapshot publication barrier executed by the Infra core.
+  PublishSnapshot {
     core_idx: usize,
     min_ts: u64,
-    ack_tx: OneshotTx<Option<NodeWatermarkSummary>>,
+    budget: TimeoutBudget,
+    ack_tx: OneshotTx<Result<Option<NodeWatermarkSummary>>>,
   },
   /// Worker core exit notification.
   CoreExit { core_idx: usize },
@@ -189,13 +190,16 @@ impl NodeCoordinator {
       CoreReport::SnapshotMin { core_idx, min_ts } => {
         self.set_snapshot_min(core_idx, min_ts);
       }
-      CoreReport::SyncSnapshot {
+      CoreReport::PublishSnapshot {
         core_idx,
         min_ts,
         ack_tx,
+        ..
       } => {
         self.set_snapshot_min(core_idx, min_ts);
-        let _ = ack_tx.send(self.last_summary);
+        let _ = ack_tx.send(Err(Error::runtime(
+          "PublishSnapshot requires the Infra core publisher",
+        )));
       }
       CoreReport::CoreExit { core_idx } => {
         self.mark_inactive(core_idx);

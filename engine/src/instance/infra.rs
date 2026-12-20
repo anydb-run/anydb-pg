@@ -570,17 +570,16 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
   }
 }
 
-/// Active snapshot registrations of one core on a reactor thread.
+/// Active snapshot registrations of one engine client on a reactor thread.
 pub(crate) struct CoreSnapshotState {
-  /// `(reg_id, start_ts)` entries owned by this core.
+  /// `(reg_id, start_ts)` entries owned by this engine client.
   pub(crate) entry_li: Vec<(u64, u64)>,
-  /// Engine client key owning `(node_id, core_id)` on this thread, if registered.
-  pub(crate) engine_key: Option<usize>,
+  /// Whether this slot is bound to a live `CoreClient`.
+  pub(crate) bound: bool,
 }
 
 /// Worker-side lock-free channel client to the Infra core.
 pub(crate) struct WorkerClient {
-  pub(crate) node_id: u64,
   pub(crate) core_idx: usize,
   pub(crate) last_applied: u64,
   pub(crate) pending_watermark: Option<u64>,
@@ -588,7 +587,7 @@ pub(crate) struct WorkerClient {
   pub(crate) pending_exit: bool,
   pub(crate) snapshot_seq: u64,
   pub(crate) local_snapshot_min: u64,
-  pub(crate) last_summary: topology::NodeWatermarkSummary,
+  pub(crate) last_summary: Option<topology::NodeWatermarkSummary>,
   pub(crate) report_tx: topology::CoreReportTx,
   pub(crate) summary_rx: topology::SummaryRx,
 }
@@ -597,7 +596,7 @@ impl WorkerClient {
   /// Non-blockingly drains the summary inbox, retaining the newest snapshot.
   pub(crate) fn drain_summary(&mut self) {
     while let Ok(summary) = self.summary_rx.try_recv() {
-      self.last_summary = summary;
+      self.last_summary = Some(summary);
     }
   }
 
@@ -656,14 +655,12 @@ impl WorkerClient {
 
 /// Infra-core handle reading and updating its owned coordinator directly.
 pub(crate) struct InfraClient {
-  pub(crate) node_id: u64,
   pub(crate) last_applied: u64,
   pub(crate) coord: Rc<RefCell<topology::NodeCoordinator>>,
 }
 
 /// Single-core embedded client registered without a cross-core topology.
 pub(crate) struct LocalClient {
-  pub(crate) node_id: u64,
   pub(crate) last_applied: u64,
   pub(crate) local_snapshot_min: u64,
   pub(crate) generation: Option<u64>,
@@ -677,15 +674,6 @@ pub(crate) enum CoreClient {
 }
 
 impl CoreClient {
-  /// Node id bound to this client slot.
-  pub(crate) const fn node_id(&self) -> u64 {
-    match self {
-      Self::Worker(client) => client.node_id,
-      Self::Infra(client) => client.node_id,
-      Self::Local(client) => client.node_id,
-    }
-  }
-
   /// Records a monotonically advanced consumed control watermark.
   pub(crate) fn set_applied(&mut self, ts: u64) {
     match self {

@@ -150,6 +150,65 @@ where
   outcome
 }
 
+/// Last published node-lease stamp tracked by the Infra core.
+struct LeasePublishStamp {
+  ms: u64,
+  ver: u64,
+  oldest: u64,
+}
+
+/// Applies one worker report, publishing `SYS_NODE_LEASE` asynchronously on `PublishSnapshot`.
+async fn handle_report<B: KvClient>(
+  engine: &EngineCtx<B>,
+  coordinator: &RefCell<NodeCoordinator>,
+  report: CoreReport,
+  lease_stamp: &mut LeasePublishStamp,
+) {
+  match report {
+    CoreReport::PublishSnapshot {
+      core_idx,
+      min_ts,
+      budget,
+      ack_tx,
+    } => {
+      {
+        let mut coord = coordinator.borrow_mut();
+        coord.set_snapshot_min(core_idx, min_ts);
+        coord.flush_summaries();
+      }
+      let result = engine.publish_node_lease(budget).await;
+      let reply = match result {
+        Ok(()) => {
+          lease_stamp.ms = unix_now_ms();
+          lease_stamp.ver = engine.node_applied_control_ts();
+          lease_stamp.oldest = engine.oldest_active_start_ts();
+          let mut coord = coordinator.borrow_mut();
+          coord.flush_summaries();
+          Ok(coord.summary())
+        }
+        Err(err) => Err(err),
+      };
+      let _ = ack_tx.send(reply);
+    }
+    other => {
+      coordinator.borrow_mut().apply_report(other);
+    }
+  }
+}
+
+/// Drains all queued worker reports in FIFO order without holding the coordinator borrow across awaits.
+async fn drain_report_li<B: KvClient>(
+  report_rx: &CoreReportRx,
+  engine: &EngineCtx<B>,
+  coordinator: &RefCell<NodeCoordinator>,
+  lease_stamp: &mut LeasePublishStamp,
+) {
+  while let Ok(report) = report_rx.try_recv() {
+    handle_report(engine, coordinator, report, lease_stamp).await;
+  }
+  coordinator.borrow_mut().flush_summaries();
+}
+
 /// Runs the dedicated Infra core until the stop channel closes.
 pub(super) async fn infra_core<B, S, Boot, Bf>(
   cfg: &AnyDbConfig,
@@ -292,9 +351,11 @@ where
   let mut last_prune_ms = unix_now_ms();
   let mut last_gc_ms = 0_u64;
   let mut last_usage_sweep_ms = 0_u64;
-  let mut last_node_lease_ms = 0_u64;
-  let mut last_node_lease_ver = 0_u64;
-  let mut last_node_lease_oldest = 0_u64;
+  let mut lease_stamp = LeasePublishStamp {
+    ms: 0,
+    ver: 0,
+    oldest: 0,
+  };
   let mut cdc_backoff_ms = 0_u64;
   let mut cdc_retry_at_ms = 0_u64;
   let mut coalesced_li: Vec<(InvalidationKey, Tso)> = Vec::new();
@@ -322,22 +383,16 @@ where
     if done_cnt >= input.worker_cnt {
       break;
     }
-    {
-      let mut coord = coordinator.borrow_mut();
-      while let Ok(report) = report_rx.try_recv() {
-        coord.apply_report(report);
-      }
-      coord.flush_summaries();
-    }
+    drain_report_li(&report_rx, &engine, &coordinator, &mut lease_stamp).await;
     // One select drives CDC, local DDL wakeups, worker reports, shutdown,
     // worker completion and the nearest lease/usage/GC deadline, so the core
     // never runs two independent timers with their own jitter.
     let now_ms = unix_now_ms();
     let usage_wait = collector.flush_in(Instant::now(), usage_interval);
-    let lease_due = if last_node_lease_ms == 0 {
+    let lease_due = if lease_stamp.ms == 0 {
       now_ms
     } else {
-      last_node_lease_ms.saturating_add(NODE_LEASE_TTL_MS / 3)
+      lease_stamp.ms.saturating_add(NODE_LEASE_TTL_MS / 3)
     };
     let gc_due = if last_gc_ms == 0 {
       now_ms
@@ -476,19 +531,15 @@ where
         Err(_) => break,
       },
       Either::Left(Either::Right(Either::Right(Either::Right(report)))) => match report {
-        Ok(report) => coordinator.borrow_mut().apply_report(report),
+        Ok(report) => {
+          handle_report(&engine, &coordinator, report, &mut lease_stamp).await;
+        }
         Err(_) => report_open = false,
       },
     }
     cdc::drain_source_invalidation(input.source, &engine, &mut watch)?;
     engine.report_applied_control_ts();
-    {
-      let mut coord = coordinator.borrow_mut();
-      while let Ok(report) = report_rx.try_recv() {
-        coord.apply_report(report);
-      }
-      coord.flush_summaries();
-    }
+    drain_report_li(&report_rx, &engine, &coordinator, &mut lease_stamp).await;
     collector.drain_limit_with(DEFAULT_FLUSH_DRAIN_LIMIT, &mut mirror);
     drain_storage_rx(&mut storage_rx, &mut collector.storage);
     let now_ms = unix_now_ms();
@@ -523,14 +574,14 @@ where
     // heartbeat would stall every local DDL for up to a third of the TTL.
     let applied_ver = engine.node_applied_control_ts();
     let active_oldest = engine.oldest_active_start_ts();
-    if last_node_lease_ms == 0
-      || applied_ver > last_node_lease_ver
-      || active_oldest != last_node_lease_oldest
-      || now_ms.saturating_sub(last_node_lease_ms) >= NODE_LEASE_TTL_MS / 3
+    if lease_stamp.ms == 0
+      || applied_ver > lease_stamp.ver
+      || active_oldest != lease_stamp.oldest
+      || now_ms.saturating_sub(lease_stamp.ms) >= NODE_LEASE_TTL_MS / 3
     {
-      last_node_lease_ms = now_ms;
-      last_node_lease_ver = applied_ver;
-      last_node_lease_oldest = active_oldest;
+      lease_stamp.ms = now_ms;
+      lease_stamp.ver = applied_ver;
+      lease_stamp.oldest = active_oldest;
       ran_rpc = true;
       if let Err(err) = engine.publish_node_lease(infra_rpc_budget()).await {
         log::warn!("anydb: infra node lease heartbeat failed: {err}");
@@ -642,6 +693,9 @@ where
       cdc::drain_source_invalidation(input.source, &engine, &mut watch)?;
     }
   }
+  // Release `report_rx` immediately so workers blocked on `ack_rx.await` or a
+  // full `report_tx.send().await` wake up instead of stalling until timeout.
+  drop(report_rx);
   // A clean shutdown drops the node heartbeat immediately instead of leaving
   // it to expire after the lease TTL; a failed release is reported because the
   // row then lingers until it expires.
