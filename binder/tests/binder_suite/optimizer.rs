@@ -360,9 +360,6 @@ fn partition_top_n_disables_paging_and_keeps_stage_two() -> Result<(), Error> {
     col_hint_li: vec![
       ColumnHint::new(SqlType::Int8).with_not_null(),
       ColumnHint::new(SqlType::Text),
-      ColumnHint::new(SqlType::Int8),
-      ColumnHint::new(SqlType::Float8),
-      ColumnHint::new(SqlType::Vector),
     ],
     ..SplitterCtx::default()
   };

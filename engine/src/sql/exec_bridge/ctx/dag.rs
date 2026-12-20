@@ -79,6 +79,11 @@ fn build_scan_dag<B: KvClient>(
   {
     return Ok(None);
   }
+  if matches!(pushdown.exec_li.first(), Some(TiKvExec::TableScan { .. }))
+    && !super::super::splitter_ctx::table_scan_pushdown_ok(&plan, scan, &meta)
+  {
+    return Ok(None);
+  }
   compile_leaf_scan_dag(plan_rc, pushdown, &meta, param_value_li)
 }
 

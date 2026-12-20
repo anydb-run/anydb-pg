@@ -2,14 +2,17 @@
 
 use core::ops::Range;
 
-use anydb_base::OwnedDatum;
-use anydb_catalog::TableMeta;
+use anydb_base::{ColId, HandleKind, OwnedDatum};
+use anydb_catalog::{ColumnMeta, ConstraintKind, TableMeta};
 use anydb_expr::ColumnHint;
 use anydb_kv::KvClient;
 use anydb_plan::{
   column_hint,
   ir::{IndexScanNode, ScanNode},
+  numeric_bounds,
+  opt::SCOPE_COL_ID,
 };
+use anydb_tuple::{encode_tikv_column_default, is_tikv_table_scan_wire};
 
 use super::*;
 
@@ -41,6 +44,7 @@ pub(super) fn build_splitter_ctx_for_leaf<B: KvClient>(
           out.tier_policy = meta.tier_policy;
           out.index_meta = meta.index_li.first().cloned();
           out.col_hint_li = scan_col_hint_li(plan, scan, &meta);
+          out.table_scan_pushdown_ok = table_scan_pushdown_ok(plan, scan, &meta);
         }
         break;
       }
@@ -61,6 +65,64 @@ pub(super) fn build_splitter_ctx_for_leaf<B: KvClient>(
     }
   }
   out
+}
+
+/// Whether a base table scan's columns and historical defaults match TiKV's
+/// Row v2 and `ColumnInfo.default_val` wire contract.
+pub(super) fn table_scan_pushdown_ok(
+  plan: &PlanRef<'_>,
+  scan: &ScanNode,
+  meta: &TableMeta,
+) -> bool {
+  let Some(col_ref_li) = plan
+    .col_ref_li
+    .get(scan.col_li.start as usize..scan.col_li.end as usize)
+  else {
+    return false;
+  };
+  if col_ref_li.is_empty() {
+    if meta.handle_kind() == HandleKind::IntHandle {
+      return true;
+    }
+    return scan_fallback_wire_ok(meta);
+  }
+  col_ref_li.iter().all(|&col_id| {
+    col_id == SCOPE_COL_ID || meta.column(col_id).is_some_and(column_wire_ok)
+  })
+}
+
+/// Whether a zero-column scan on a non-int-handle table has a pushable live
+/// fallback column matching `compile::dag::scan_fallback_col`.
+fn scan_fallback_wire_ok(table: &TableMeta) -> bool {
+  let live_ok = |col_id: ColId| table.column(col_id).is_some_and(column_wire_ok);
+  table
+    .constraint_li
+    .iter()
+    .filter(|constraint| {
+      matches!(
+        constraint.kind,
+        ConstraintKind::PrimaryKey | ConstraintKind::Unique
+      )
+    })
+    .find_map(|constraint| constraint.col_li.first().copied())
+    .is_some_and(live_ok)
+    || table.column_li.iter().any(column_wire_ok)
+}
+
+/// Whether one catalog column and its `missing_val` encode cleanly for TiKV.
+fn column_wire_ok(column: &ColumnMeta) -> bool {
+  if column.dropped {
+    return false;
+  }
+  let (prec, scale) = if column.pg_type == SqlType::Numeric {
+    numeric_bounds(column.typmod).unzip()
+  } else {
+    (None, None)
+  };
+  is_tikv_table_scan_wire(column.pg_type, prec, scale)
+    && column.missing_val.as_ref().is_none_or(|datum| {
+      encode_tikv_column_default(column.pg_type, prec, scale, datum).is_some()
+    })
 }
 
 /// Column hints of one scan, indexed by its output row slot.
