@@ -42,10 +42,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
     {
       return false;
     }
-    let explicit = self.txn.state == TransactionStatus::InTransaction;
     // Keep zero-txn single-row autocommit PK reads on their dedicated fast
     // path when no portal row limit forces incremental suspension.
-    let zero_txn_fast = !explicit
+    let zero_txn_fast = !self.txn.explicit
       && self.txn.shared.is_none()
       && max_row == 0
       && self.default_isolation_level().is_read_committed()
@@ -106,7 +105,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
       Some(catalog.as_ref()),
       &plan,
     )?;
-    if self.txn.shared.is_none() {
+    let fresh_txn = self.txn.shared.is_none();
+    if fresh_txn {
       self.txn.shared = Some(Rc::new(Mutex::new(
         self
           .begin_txn_with(budget, self.default_isolation_level())
@@ -125,7 +125,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           guard.set_schema_fence(*fence);
         }
       }
-      let snap = if explicit {
+      let snap = if explicit && !fresh_txn {
         guard.begin_stmt_snapshot().await
       } else {
         guard.pin_autocommit_snapshot()

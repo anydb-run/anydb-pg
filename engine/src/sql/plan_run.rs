@@ -83,7 +83,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       // state: one snapshot read answers it, so the statement can skip
       // `SqlTxn`, the bridge and the whole generic operator pipeline. A
       // serializable statement keeps its transaction for SSI validation.
-      if !explicit
+      if !self.txn.explicit
         && self.txn.shared.is_none()
         && self.default_isolation_level().is_read_committed()
         && matches!(plan.node(plan.root()), Some(PlanNode::Project { .. }))
@@ -144,7 +144,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
           }
         }
       }
-      if self.txn.shared.is_none() {
+      let fresh_txn = self.txn.shared.is_none();
+      if fresh_txn {
         self.txn.shared = Some(Rc::new(Mutex::new(
           self
             .begin_txn_with(budget, self.default_isolation_level())
@@ -164,10 +165,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
             guard.set_schema_fence(*fence);
           }
         }
-        // One statement reads one snapshot. An autocommit statement reuses the
-        // timestamp its transaction just opened at, while an explicit
-        // transaction refreshes the statement snapshot to the latest commit.
-        if explicit {
+        // One statement reads one snapshot. A freshly opened transaction or
+        // autocommit statement reuses the timestamp just opened, while a later
+        // statement in an explicit transaction refreshes to the latest commit.
+        if explicit && !fresh_txn {
           guard
             .begin_stmt_snapshot()
             .await
