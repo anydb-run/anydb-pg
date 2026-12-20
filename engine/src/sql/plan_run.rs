@@ -1,6 +1,6 @@
 //! Physical plan execution and result encoding.
 
-use core::cell::Cell;
+use core::{cell::Cell, future::Future};
 
 use anydb_base::{
   AbortableBackoff, Error as BaseError, ExpBackoff, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_IO_ERROR,
@@ -69,6 +69,19 @@ fn is_retryable_autocommit_insert_diag(diag: &PgDiag) -> bool {
   }
 }
 
+async fn run_with_budget<T>(budget: TimeoutBudget, fut: impl Future<Output = PgResult<T>>) -> PgResult<T> {
+  match budget.effective_deadline() {
+    Some(deadline) => match timeout_at(deadline, fut).await {
+      Ok(res) => res,
+      Err(_) => {
+        let kind = budget.expired_kind(Instant::now()).unwrap_or(TimeoutKind::Statement);
+        Err(pg_error(kind.sqlstate(), kind.message()))
+      }
+    },
+    None => fut.await,
+  }
+}
+
 impl<B: KvClient> EmbedSqlSession<B> {
   /// Runs one plan while honoring the session cancel token.
   pub(super) async fn run_plan_cancellable(&mut self, req: PlanRunReq<'_>) -> PgResult<()> {
@@ -80,7 +93,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           Err(self.remote_cancel_diag())
         }
       },
-      None => Box::pin(self.run_plan(req)).await,
+      None => self.run_plan(req).await,
     }
   }
 
@@ -144,131 +157,104 @@ impl<B: KvClient> EmbedSqlSession<B> {
   }
 
   async fn run_plan_once(&mut self, req: PlanRunReq<'_>) -> PgResult<()> {
-    Box::pin(async move {
-      let PlanRunReq {
-        sql: _sql,
-        plan,
-        point_fast,
-        point_update,
-        col_name_li,
-        col_ty_li,
-        col_tymod_li,
-        budget,
-        abort,
-        max_row,
-        param_li,
-        result_fmt_li,
-        catalog,
-      } = req;
-      // The previous statement may have recorded a fence hit; every run starts
-      // from a clean report of its own commit.
-      self.txn.stale_schema_hit = false;
-      cpu::checkpoint().map_err(diag::cpu_diag)?;
-      let stmt_kind = plan.stmt_kind();
-      // Keep the prepared column metadata behind its shared handle; the
-      // result-encoding branch materializes owned vectors only when needed.
-      let (name_li, col_ty_li, col_tymod_li) = match (col_name_li, col_ty_li, col_tymod_li) {
-        (Some(name_li), Some(ty_li), Some(mod_li)) => (name_li, ty_li, mod_li),
-        _ => {
-          let output_li = plan.output_li();
-          let name_li = output_li
-            .iter()
-            .map(|out| {
-              plan
-                .name_li()
-                .get(out.name_id as usize)
-                .map_or_else(String::new, |name| name.as_str().to_owned())
-            })
-            .collect();
-          let ty_li = output_li.iter().map(|out| out.sql_type).collect();
-          let mod_li = output_li.iter().map(|out| out.type_mod).collect();
-          (Rc::new(name_li), Rc::new(ty_li), Rc::new(mod_li))
-        }
-      };
-      let explicit = self.txn.state == TransactionStatus::InTransaction;
-      let stream_owns_txn = self.txn.state == TransactionStatus::Idle;
-      let fence_li = plan_schema_fence_li(&plan, catalog.as_ref());
-      let schema_fence = fence_li.first().copied();
-      // Every fence verified within the lease is re-armed only when it
-      // expired. An explicit transaction commits later, after the lease may
-      // have expired, so it always arms every fence and keeps the commit-time
-      // check for the whole read and write set.
-      let fence_armed = if explicit {
-        !fence_li.is_empty()
-      } else {
-        fence_li
-          .iter()
-          .any(|fence| !self.engine.is_schema_fence_fresh(fence, Instant::now()))
-      };
-      // A plain Read Committed primary-key point select needs no transaction
-      // state: one snapshot read answers it, so the statement can skip
-      // `SqlTxn`, the bridge and the whole generic operator pipeline. A
-      // serializable statement keeps its transaction for SSI validation.
-      if !self.txn.explicit
-        && self.txn.shared.is_none()
-        && self.default_isolation_level().is_read_committed()
-        && matches!(
-          plan.node(plan.root()),
-          Some(PlanNode::Project { .. } | PlanNode::Limit { .. })
-        )
-        && let Some(fast) = point_fast.as_ref()
+    // Clear the previous statement's fence-hit marker on every run.
+    self.txn.stale_schema_hit = false;
+    cpu::checkpoint().map_err(diag::cpu_diag)?;
+    let in_txn = self.txn.state == TransactionStatus::InTransaction;
+    let fence_li = plan_schema_fence_li(&req.plan, req.catalog.as_ref());
+    let schema_fence = fence_li.first().copied();
+    // Explicit transactions and already-open extended pipelines commit later,
+    // after the lease may have expired, so they always arm every fence.
+    // Single-statement implicit extended pipelines check lease freshness.
+    let must_arm_fence = self.txn.explicit || (in_txn && self.txn.shared.is_some());
+    let fence_armed = if must_arm_fence {
+      !fence_li.is_empty()
+    } else {
+      fence_li.iter().any(|fence| !self.engine.is_schema_fence_fresh(fence, Instant::now()))
+    };
+    if !self.txn.explicit
+      && self.txn.shared.is_none()
+      && self.default_isolation_level().is_read_committed()
+    {
+      let root_node = req.plan.node(req.plan.root());
+      if matches!(root_node, Some(PlanNode::Project { .. } | PlanNode::Limit { .. }))
+        && let Some(fast) = req.point_fast.as_ref()
         && fast.lock.is_none()
       {
-        check_plan_table_priv(
-          &self.engine,
-          &self.identity.auth,
-          Some(catalog.as_ref()),
-          &plan,
-        )?;
-        let time_zone = self.effective_time_zone();
+        check_plan_table_priv(&self.engine, &self.identity.auth, Some(req.catalog.as_ref()), &req.plan)?;
+        let time_zone = fast.needs_effect.then(|| self.effective_time_zone());
         let exec = execute_point_select_autocommit(
-          AutocommitSelectCtx {
-            engine: &self.engine,
-            time_zone: &time_zone,
-          },
-          fast,
-          &plan,
-          &param_li,
-          self.env.stmt_now_micro,
-          budget,
+          AutocommitSelectCtx { engine: &self.engine, time_zone: time_zone.as_deref().unwrap_or("") },
+          fast, &req.plan, &req.param_li, self.env.stmt_now_micro, req.budget,
         );
-        let outcome = match budget.effective_deadline() {
-          Some(deadline) => match timeout_at(deadline, exec).await {
-            Ok(res) => res,
-            Err(_) => {
-              let kind = budget
-                .expired_kind(Instant::now())
-                .unwrap_or(TimeoutKind::Statement);
-              Err(pg_error(kind.sqlstate(), kind.message()))
-            }
-          },
-          None => exec.await,
-        };
-        match outcome {
+        match run_with_budget(req.budget, exec).await {
           Ok(Some(mut row_li)) => {
+            let (name_li, col_ty_li, col_tymod_li) = resolve_output_cols(&req);
             cpu::checkpoint().map_err(diag::cpu_diag)?;
             let row_cnt = row_li.len();
             self.env.metric.record_request();
-            self.encode_flat_row_li(
-              &mut row_li,
-              name_li,
-              col_ty_li,
-              col_tymod_li,
-              result_fmt_li,
-            )?;
+            self.encode_flat_row_li(&mut row_li, name_li, col_ty_li, col_tymod_li, req.result_fmt_li)?;
             cpu::checkpoint().map_err(diag::cpu_diag)?;
             self.output.out_tag = command_tag("SELECT", row_cnt);
-            if let Some(limit) = max_row {
-              self.apply_portal_limit(limit);
-            }
+            if let Some(limit) = req.max_row { self.apply_portal_limit(limit); }
             return Ok(());
           }
           Ok(None) => {}
           Err(diag) => {
+            if in_txn { self.txn.state = TransactionStatus::FailedTransaction; }
+            return Err(diag);
+          }
+        }
+      } else if matches!(root_node, Some(PlanNode::Update(_)))
+        && let Some(fast) = req.point_update.as_ref()
+      {
+        let time_zone = fast.needs_effect.then(|| self.effective_time_zone());
+        let stale_schema = Cell::new(false);
+        let lock_ms = self.effective_timeout().lock_ms;
+        let backend_pid = self.backend_pid();
+        let exec = fast.execute_autocommit(
+          AutocommitSelectCtx { engine: &self.engine, time_zone: time_zone.as_deref().unwrap_or("") },
+          (&self.identity.auth, req.catalog.as_ref(), req.abort, &stale_schema),
+          (self.env.stmt_now_micro, req.budget, lock_ms, backend_pid),
+          (&req.plan, &req.param_li, FastFence { fence: schema_fence, armed: fence_armed }),
+        );
+        let outcome = run_with_budget(req.budget, exec).await;
+        if stale_schema.get() { self.txn.stale_schema_hit = true; }
+        match outcome {
+          Ok(Some(out)) => {
+            self.env.metric.record_request();
+            self.output.out_row_li.clear();
+            self.output.col_tymod_li.clear();
+            self.output.col_fmt_li.clear();
+            self.output.out_tag = command_tag("UPDATE", out.affected_cnt);
+            return Ok(());
+          }
+          Ok(None) => {}
+          Err(diag) => {
+            if in_txn { self.txn.state = TransactionStatus::FailedTransaction; }
             return Err(diag);
           }
         }
       }
+    }
+    Box::pin(self.run_plan_slow(req, fence_li, fence_armed)).await
+  }
+
+  async fn run_plan_slow(
+    &mut self,
+    req: PlanRunReq<'_>,
+    fence_li: Vec<SchemaFence>,
+    fence_armed: bool,
+  ) -> PgResult<()> {
+      let (name_li, col_ty_li, col_tymod_li) = resolve_output_cols(&req);
+      let PlanRunReq {
+        sql: _sql, plan, point_fast, point_update,
+        budget, abort, max_row, param_li, result_fmt_li, catalog, ..
+      } = req;
+      let stmt_kind = plan.stmt_kind();
+      let explicit = self.txn.state == TransactionStatus::InTransaction;
+      let stream_owns_txn = self.txn.state == TransactionStatus::Idle;
+      let schema_fence = fence_li.first().copied();
       let fresh_txn = self.txn.shared.is_none();
       if fresh_txn {
         self.txn.shared = Some(Rc::new(Mutex::new(
@@ -468,18 +454,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         }
       };
 
-      let outcome = match budget.effective_deadline() {
-        Some(deadline) => match timeout_at(deadline, exec_fut).await {
-          Ok(res) => res,
-          Err(_) => {
-            let kind = budget
-              .expired_kind(Instant::now())
-              .unwrap_or(TimeoutKind::Statement);
-            Err(pg_error(kind.sqlstate(), kind.message()))
-          }
-        },
-        None => exec_fut.await,
-      };
+      let outcome = run_with_budget(budget, exec_fut).await;
       // The fast update path reports its own commit fence hit through the
       // bridge; promote it to the session so an autocommit caller can replay.
       if bridge.stale_schema.get() {
@@ -744,8 +719,23 @@ impl<B: KvClient> EmbedSqlSession<B> {
           Err(diag)
         }
       }
-    })
-    .await
+  }
+}
+
+type OutputCols = (Rc<Vec<String>>, Rc<Vec<SqlType>>, Rc<Vec<i32>>);
+
+fn resolve_output_cols(req: &PlanRunReq<'_>) -> OutputCols {
+  match (&req.col_name_li, &req.col_ty_li, &req.col_tymod_li) {
+    (Some(name_li), Some(ty_li), Some(mod_li)) => (Rc::clone(name_li), Rc::clone(ty_li), Rc::clone(mod_li)),
+    _ => {
+      let output_li = req.plan.output_li();
+      let name_li = output_li.iter().map(|out| {
+        req.plan.name_li().get(out.name_id as usize).map_or_else(String::new, |name| name.as_str().to_owned())
+      }).collect();
+      let ty_li = output_li.iter().map(|out| out.sql_type).collect();
+      let mod_li = output_li.iter().map(|out| out.type_mod).collect();
+      (Rc::new(name_li), Rc::new(ty_li), Rc::new(mod_li))
+    }
   }
 }
 /// Sleeps for `sec` seconds while yielding to a cancel request.

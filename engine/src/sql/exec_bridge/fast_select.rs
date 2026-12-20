@@ -3,7 +3,7 @@ use anydb_catalog::{IndexMeta, IndexState};
 use anydb_exec::predicate_holds_env;
 use anydb_index::{IndexKeyBuf, decode_unique_value, encode_key_col_into, index_prefix_into};
 use anydb_kv::{GetReq, KvClient, KvError};
-use anydb_plan::{CatalogView, StmtKind};
+use anydb_plan::{BoundValue, CatalogView, StmtKind};
 use anydb_sql_dialect::NoSysView;
 use anydb_store::ReadShape;
 
@@ -15,10 +15,7 @@ use crate::{
 
 /// Constant or bound-parameter `LIMIT`/`OFFSET` operand.
 #[derive(Debug, Clone, Copy)]
-pub(crate) enum LimitArg {
-  Const(usize),
-  Param(usize),
-}
+pub(crate) enum LimitArg { Const(usize), Param(usize) }
 
 /// Pre-resolved executor metadata of a single-table point select.
 pub(crate) struct PointSelectFastPlan {
@@ -27,6 +24,7 @@ pub(crate) struct PointSelectFastPlan {
   pub projection: Vec<ColId>, pub project_slot_li: Vec<usize>,
   pub item_expr_li: Option<Vec<ExprId>>, pub is_identity_project: bool,
   pub limit: Option<LimitArg>, pub inner_limit: Option<LimitArg>, pub offset: Option<LimitArg>,
+  pub needs_effect: bool, pub has_param: bool,
 }
 
 impl fmt::Debug for PointSelectFastPlan {
@@ -44,9 +42,7 @@ impl fmt::Debug for PointSelectFastPlan {
 /// subquery, outer, aggregate or window slot is produced by the executor and
 /// reads as `NULL` when evaluated without its runtime host.
 pub(super) fn plain_pred(plan: &PlanRef<'_>, expr: ExprId, depth: u32) -> bool {
-  if depth > 64 {
-    return false;
-  }
+  if depth > 64 { return false; }
   match plan.expr.node(expr) {
     Some(
       ExprNode::Null | ExprNode::Bool(_) | ExprNode::Int1(_) | ExprNode::Uint1(_)
@@ -55,42 +51,59 @@ pub(super) fn plain_pred(plan: &PlanRef<'_>, expr: ExprId, depth: u32) -> bool {
       | ExprNode::Float4(_) | ExprNode::Float8(_) | ExprNode::Text(_) | ExprNode::Bytea(_)
       | ExprNode::Uuid(_) | ExprNode::Column(_),
     ) => true,
-    Some(ExprNode::Param(slot)) => matches!(
-      plan.slot_li.get(*slot as usize),
-      Some(Slot::Literal(_) | Slot::Param(_))
-    ),
+    Some(ExprNode::Param(slot)) => matches!(plan.slot_li.get(*slot as usize), Some(Slot::Literal(_) | Slot::Param(_))),
     Some(ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg)) => {
       plain_pred(plan, *arg, depth.saturating_add(1))
     }
-    Some(
-      ExprNode::Binary { left, right, .. }
-      | ExprNode::And(left, right)
-      | ExprNode::Or(left, right)
-      | ExprNode::IsDistinct { left, right, .. },
-    ) => {
-      plain_pred(plan, *left, depth.saturating_add(1))
-        && plain_pred(plan, *right, depth.saturating_add(1))
+    Some(ExprNode::Binary { left, right, .. } | ExprNode::And(left, right)
+      | ExprNode::Or(left, right) | ExprNode::IsDistinct { left, right, .. }) => {
+      plain_pred(plan, *left, depth.saturating_add(1)) && plain_pred(plan, *right, depth.saturating_add(1))
     }
     _ => false,
   }
 }
 
+const fn is_calendar_ty(ty: SqlType) -> bool {
+  matches!(ty, SqlType::Date | SqlType::Time | SqlType::TimeTz | SqlType::Timestamp | SqlType::TimestampTz | SqlType::Interval)
+}
+
+/// Whether evaluating `expr` can consult session time-zone or side effects.
+pub(super) fn expr_needs_effect(plan: &PlanRef<'_>, expr: ExprId, depth: u32) -> bool {
+  if depth > 64 { return true; }
+  if is_calendar_ty(plan.expr_ty(expr).sql_type) { return true; }
+  let Some(node) = plan.expr.node(expr) else { return false; };
+  let next = depth.saturating_add(1);
+  match node {
+    ExprNode::Cast { arg, to, .. } => is_calendar_ty(*to) || expr_needs_effect(plan, *arg, next),
+    ExprNode::Unary { arg, .. } | ExprNode::Not(arg) => expr_needs_effect(plan, *arg, next),
+    ExprNode::Binary { left, right, .. } | ExprNode::And(left, right)
+    | ExprNode::Or(left, right) | ExprNode::IsDistinct { left, right, .. } => {
+      expr_needs_effect(plan, *left, next) || expr_needs_effect(plan, *right, next)
+    }
+    ExprNode::Param(slot) => matches!(
+      plan.slot_li.get(*slot as usize),
+      Some(Slot::Literal(BoundValue::Date(_) | BoundValue::Timestamp(_) | BoundValue::Interval(_)))
+    ),
+    ExprNode::FuncCall { .. } => true,
+    _ => false,
+  }
+}
+
+/// Whether `plan` references any positional or named query parameter slot.
+pub(super) fn has_slot_param(plan: &PlanRef<'_>) -> bool {
+  plan.slot_li.iter().any(|slot| matches!(slot, Slot::Param(_)))
+}
+
 /// Whether every column reference of `expr` addresses the decoded row.
 pub(super) fn slots_within(ir: &ExprIr<'_>, expr: ExprId, col_cnt: usize, depth: u32) -> bool {
-  if depth > 64 {
-    return false;
-  }
+  if depth > 64 { return false; }
   match ir.node(expr) {
     Some(ExprNode::Column(slot)) => (*slot as usize) < col_cnt,
     Some(ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg)) => {
       slots_within(ir, *arg, col_cnt, depth.saturating_add(1))
     }
-    Some(
-      ExprNode::Binary { left, right, .. }
-      | ExprNode::And(left, right)
-      | ExprNode::Or(left, right)
-      | ExprNode::IsDistinct { left, right, .. },
-    ) => {
+    Some(ExprNode::Binary { left, right, .. } | ExprNode::And(left, right)
+      | ExprNode::Or(left, right) | ExprNode::IsDistinct { left, right, .. }) => {
       slots_within(ir, *left, col_cnt, depth.saturating_add(1))
         && slots_within(ir, *right, col_cnt, depth.saturating_add(1))
     }
@@ -371,7 +384,7 @@ impl PointSelectFastPlan {
         _ => return None,
       }
     }
-    let item_expr_li = if all_column {
+    let item_expr_li: Option<Vec<ExprId>> = if all_column {
       None
     } else {
       Some(item_li.iter().map(|item| item.expr).collect())
@@ -405,15 +418,16 @@ impl PointSelectFastPlan {
     if !has_pk && unique_index_li.is_empty() {
       return None;
     }
+    let needs_effect = pred_li.iter().any(|expr| expr_needs_effect(&plan_ref, *expr, 0))
+      || item_expr_li.as_ref().is_some_and(|li| li.iter().any(|expr| expr_needs_effect(&plan_ref, *expr, 0)));
+    let has_param = has_slot_param(&plan_ref);
     let store = TableStore::new(meta.clone(), handle_col(meta)).ok()?;
     let is_identity_project = project_slot_li.len() == col_cnt
-      && project_slot_li
-        .iter()
-        .enumerate()
-        .all(|(slot, &project)| slot == project);
+      && project_slot_li.iter().enumerate().all(|(slot, &project)| slot == project);
     Some(Rc::new(Self {
       store, has_pk, unique_index_li, lock, pred_li, projection,
       project_slot_li, item_expr_li, is_identity_project, limit, inner_limit, offset,
+      needs_effect, has_param,
     }))
   }
 }
@@ -485,10 +499,7 @@ fn filter_and_project_rows(
   for row in row_li.into_iter().flatten() {
     let mut held = true;
     for pred in &fast.pred_li {
-      if !predicate_holds_env(plan_ref, *pred, &row, slot, env).map_err(exec_diag)? {
-        held = false;
-        break;
-      }
+      if !predicate_holds_env(plan_ref, *pred, &row, slot, env).map_err(exec_diag)? { held = false; break; }
     }
     if held {
       out_li.push(project_row(fast, plan_ref, row, slot, env)?);
@@ -513,7 +524,9 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
   )?;
   let Some(resolved_limit) = resolve_fast_limit(fast, param_li) else { return Ok(None); };
   let plan_ref = PlanIr::as_ref(plan);
-  let slot = SlotValue { param_li: param_li.to_vec(), effect: Some(Rc::clone(&ctx.effect)), ..SlotValue::default() };
+  let param_vec = if fast.has_param && !param_li.is_empty() { param_li.to_vec() } else { Vec::new() };
+  let effect = fast.needs_effect.then(|| Rc::clone(&ctx.effect));
+  let slot = SlotValue { param_li: param_vec, effect, ..SlotValue::default() };
   let Some(probe) = resolve_point_probe(&plan_ref, fast, &slot, ctx.stmt_now_micro) else {
     return Ok(None);
   };
@@ -570,7 +583,8 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
     }
   };
   let env: EvalEnv<'_, NoSysView> = EvalEnv {
-    host: None, policy: dialect_policy::<PgDialect>(), now_micro: Some(ctx.stmt_now_micro), effect: Some(ctx.effect.as_ref()),
+    host: None, policy: dialect_policy::<PgDialect>(), now_micro: Some(ctx.stmt_now_micro),
+    effect: fast.needs_effect.then_some(ctx.effect.as_ref()),
   };
   let mut out = filter_and_project_rows(fast, &plan_ref, row_li, &slot, env, is_unique_probe && fast.lock.is_some())?;
   if let (Some(rows), Some(limit)) = (out.as_mut(), resolved_limit) { rows.truncate(limit); }
@@ -615,34 +629,19 @@ async fn autocommit_get_many<B: KvClient>(
 ) -> PgResult<Vec<Option<Vec<u8>>>> {
   let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
   if backend.region_cnt(&key_ref_li) == Some(1) {
-    match backend
-      .get(GetReq {
-        key_li: key_li.clone(),
-        ts: u64::MAX,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: None,
-      })
-      .await
-    {
+    match backend.get(GetReq {
+      key_li: key_li.clone(), ts: u64::MAX, mode: ReadMode::Leader,
+      budget, now: Instant::now(), request_source: None,
+    }).await {
       Ok(raw_li) => return Ok(raw_li),
       Err(KvError::KeyLocked(_)) => {}
       Err(err) => return Err(store_error_diag(err.into())),
     }
   }
   let ts = backend.tso().await.map_err(|err| store_error_diag(err.into()))?;
-  backend
-    .get(GetReq {
-      key_li,
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: None,
-    })
-    .await
-    .map_err(|err| store_error_diag(err.into()))
+  backend.get(GetReq {
+    key_li, ts, mode: ReadMode::Leader, budget, now: Instant::now(), request_source: None,
+  }).await.map_err(|err| store_error_diag(err.into()))
 }
 
 /// Executes a cached unlocked point select without opening a transaction.
@@ -659,10 +658,13 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
   if resolved_limit == Some(0) { return Ok(Some(Vec::new())); }
   let AutocommitSelectCtx { engine, time_zone } = ctx;
   let plan_ref = PlanIr::as_ref(plan);
-  let mut effect = EvalEffect::default();
-  effect.set_time_zone_name(time_zone);
-  let effect_cell = Rc::new(RefCell::new(effect));
-  let slot = SlotValue { param_li: param_li.to_vec(), effect: Some(Rc::clone(&effect_cell)), ..SlotValue::default() };
+  let effect_cell = fast.needs_effect.then(|| {
+    let mut effect = EvalEffect::default();
+    effect.set_time_zone_name(time_zone);
+    Rc::new(RefCell::new(effect))
+  });
+  let param_vec = if fast.has_param && !param_li.is_empty() { param_li.to_vec() } else { Vec::new() };
+  let slot = SlotValue { param_li: param_vec, effect: effect_cell.clone(), ..SlotValue::default() };
   let Some(probe) = resolve_point_probe(&plan_ref, fast, &slot, stmt_now_micro) else { return Ok(None); };
   let backend = engine.kv_backend();
   let keyspace_id = backend.keyspace().id();
@@ -687,14 +689,12 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
   };
   let mut row_li = Vec::with_capacity(raw_li.len());
   for (key, raw) in key_li.iter().zip(raw_li) {
-    let Some(raw) = raw else {
-      continue;
-    };
+    let Some(raw) = raw else { continue; };
     let aad = anydb_store::RowKeyAad::new(keyspace_id, key);
     row_li.push(Some(fast.store.decode_projected(&raw, &fast.projection, aad).map_err(store_error_diag)?));
   }
   let env: EvalEnv<'_, NoSysView> = EvalEnv {
-    host: None, policy: dialect_policy::<PgDialect>(), now_micro: Some(stmt_now_micro), effect: Some(&effect_cell),
+    host: None, policy: dialect_policy::<PgDialect>(), now_micro: Some(stmt_now_micro), effect: effect_cell.as_deref(),
   };
   let mut out = filter_and_project_rows(fast, &plan_ref, row_li, &slot, env, false)?;
   if let (Some(rows), Some(limit)) = (out.as_mut(), resolved_limit) { rows.truncate(limit); }
@@ -703,10 +703,8 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
 
 fn lock_label(strength: StoreLockStrength) -> &'static str {
   match strength {
-    StoreLockStrength::Update => " (FOR UPDATE)",
-    StoreLockStrength::NoKeyUpdate => " (FOR NO KEY UPDATE)",
-    StoreLockStrength::Share => " (FOR SHARE)",
-    StoreLockStrength::KeyShare => " (FOR KEY SHARE)",
+    StoreLockStrength::Update => " (FOR UPDATE)", StoreLockStrength::NoKeyUpdate => " (FOR NO KEY UPDATE)",
+    StoreLockStrength::Share => " (FOR SHARE)", StoreLockStrength::KeyShare => " (FOR KEY SHARE)",
   }
 }
 
@@ -751,11 +749,9 @@ fn annotate_explain_point_access<B: KvClient>(
     return rendered;
   };
   let plan_ref = PlanIr::as_ref(&inner_rc);
-  let slot = SlotValue {
-    param_li: param_li.to_vec(),
-    effect: Some(Rc::clone(&ctx.effect)),
-    ..SlotValue::default()
-  };
+  let param_vec = if fast.has_param && !param_li.is_empty() { param_li.to_vec() } else { Vec::new() };
+  let effect = fast.needs_effect.then(|| Rc::clone(&ctx.effect));
+  let slot = SlotValue { param_li: param_vec, effect, ..SlotValue::default() };
   let Some(probe) = resolve_point_probe(&plan_ref, &fast, &slot, ctx.stmt_now_micro) else {
     return rendered;
   };
