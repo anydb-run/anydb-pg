@@ -100,7 +100,7 @@ pub(super) fn table_scan_pushdown_ok(
     return false;
   };
   if col_ref_li.is_empty() {
-    if meta.handle_kind() == HandleKind::IntHandle {
+    if matches!(meta.try_handle_kind(), Ok(HandleKind::IntHandle)) {
       return true;
     }
     return scan_fallback_wire_ok(meta);

@@ -3,6 +3,7 @@
 use anydb_base::{RoleId, SchemaId};
 use anydb_kv::{CoprClient, KvClient};
 
+use anydb_catalog::try_handle_col;
 use super::{prelude::*, *};
 use crate::sql::dml_host::MIN_WORK_MEM;
 
@@ -38,7 +39,8 @@ pub(crate) async fn execute_analyze<B: KvClient>(
     .clone()
     .unwrap_or_else(|| Rc::new(CoprClient::new(engine.kv_backend())));
   for target in target_li {
-    let handle = handle_col(&target.meta);
+    let handle =
+      try_handle_col(&target.meta).map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
     let store = TableStore::new(target.meta.clone(), handle).map_err(store_diag)?;
     let out_field_li = target
       .column_id_li

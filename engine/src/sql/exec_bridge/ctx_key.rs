@@ -1,30 +1,21 @@
 //! Key-suffix helpers shared by the pushdown range builders.
 
-use anydb_base::SqlType;
-use anydb_catalog::TableMeta;
+use anydb_catalog::{HandleLayout, TableMeta};
 use anydb_plan::opt::scope_prefix;
 use anydb_tuple::{INT_HANDLE_LEN, INT_TAG};
 
-use super::prelude::handle_col;
-
 /// Whether the table row key stores a bare integer handle.
+///
+/// An invalid primary-key descriptor returns `false` so pushdown declines the
+/// optimization instead of interpreting a malformed table as an integer handle.
 pub(super) fn table_has_int_handle(meta: &TableMeta) -> bool {
   if meta.scope_id.is_some() {
     return false;
   }
-  let handle_col = handle_col(meta);
-  let int_type = meta.column(handle_col).is_some_and(|col| {
-    matches!(
-      col.pg_type,
-      SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Year
-    )
-  });
-  int_type
-    && meta
-      .pk_col_li()
-      .ok()
-      .flatten()
-      .is_none_or(|pk| pk.len() <= 1)
+  matches!(
+    meta.handle_layout(),
+    Ok(HandleLayout::RowId | HandleLayout::IntPk(_))
+  )
 }
 
 /// Converts one memcomparable key bound into a row handle suffix.

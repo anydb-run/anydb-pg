@@ -95,19 +95,14 @@ impl RoutineTrampoline {
       }
     }
 
+    // Keep the typed root future directly in the driver so its output is
+    // returned straight from `poll_fn` without a shared result slot. Declare
+    // `_guard` after `root_fut` so cancellation drains child frames LIFO
+    // before dropping the root.
+    let mut root_fut = fut;
     let _guard = ActiveGuard { trampoline: self };
-    let result: Rc<RefCell<Option<T>>> = Rc::new(RefCell::new(None));
-    let result_w = Rc::clone(&result);
-    let root_fut: TrampolineFrame = Box::pin(async move {
-      let out = fut.await;
-      *result_w.borrow_mut() = Some(out);
-    });
     {
       let mut inner = self.inner.borrow_mut();
-      inner.frame_li.push(Some(FrameEntry {
-        fut: root_fut,
-        cancelled: Rc::new(Cell::new(false)),
-      }));
       inner.pushed = false;
     }
 
@@ -133,15 +128,22 @@ impl RoutineTrampoline {
             next = Some((idx, entry));
             break;
           }
+          if next.is_none() {
+            inner.pushed = false;
+          }
           next
         };
 
         let Some((idx, mut entry)) = picked else {
-          let out = result
-            .borrow_mut()
-            .take()
-            .expect("routine trampoline root completed without output");
-          return Poll::Ready(out);
+          match root_fut.as_mut().poll(cx) {
+            Poll::Ready(out) => return Poll::Ready(out),
+            Poll::Pending => {
+              if !self.inner.borrow().pushed {
+                return Poll::Pending;
+              }
+              continue;
+            }
+          }
         };
 
         match entry.fut.as_mut().poll(cx) {

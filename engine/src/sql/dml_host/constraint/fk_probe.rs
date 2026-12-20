@@ -452,13 +452,7 @@ pub(in super::super) fn fk_index_probe_key(
     ref_pos.entry(*col).or_insert(pos);
   }
   let mut key_buf = IndexKeyBuf::new();
-  index_prefix_into(
-    spec.phys_table_id,
-    spec.index_id,
-    spec.scope_id,
-    &mut key_buf,
-  )
-  .map_err(error_diag)?;
+  spec.prefix_into(&mut key_buf).map_err(error_diag)?;
   for cid in &spec.key_col_li {
     let Some(pos) = ref_pos.get(cid).copied() else {
       return Ok(None);

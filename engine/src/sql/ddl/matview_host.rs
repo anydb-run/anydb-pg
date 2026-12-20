@@ -383,7 +383,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
 
     let spec = self.unique_spec_for(&snap_meta, req.index.index_id)?;
     let store = TableStore::new(snap_meta.clone(), handle_col(&snap_meta))?;
-    let idx_prefix = index_prefix(req.phys_table_id, spec.index_id, None)?;
+    let idx_prefix = index_prefix(req.phys_table_id, spec.index_id(), None)?;
     let idx_end = strinc(&idx_prefix).unwrap_or_default();
     let mut begin = Vec::with_capacity(idx_prefix.len() + req.cursor.len());
     begin.extend_from_slice(&idx_prefix);
@@ -487,7 +487,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
     let spec = self.unique_spec_for(&self.backing_meta, index_id_i64)?;
     let store = TableStore::new(self.backing_meta.clone(), handle_col(&self.backing_meta))?;
     let full_proj = store.full_projection();
-    let idx_prefix = index_prefix(self.backing_meta.phys_table_id, spec.index_id, None)?;
+    let idx_prefix = index_prefix(self.backing_meta.phys_table_id, spec.index_id(), None)?;
 
     let mut deleted = 0_u64;
     let mut updated = 0_u64;

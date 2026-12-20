@@ -24,9 +24,7 @@ use anydb_exec::{
   eval_expr_with_env, expr_subquery_li, plan_uses_outer,
 };
 use anydb_expr::{Error as AnyDbExprError, ExprId, ExprNode, FuncId};
-use anydb_index::{
-  Handle, IndexEntry, IndexKeyBuf, IndexSpec, encode_key_col_into, index_prefix_into,
-};
+use anydb_index::{Handle, IndexEntry, IndexKeyBuf, IndexSpec, encode_key_col_into};
 use anydb_kv::KvClient;
 use anydb_partition::PartValue;
 use anydb_pg_err::{

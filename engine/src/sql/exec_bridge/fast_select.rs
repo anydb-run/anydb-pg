@@ -1,7 +1,7 @@
 //! Cached primary-key and unique-index point read fast path.
 use anydb_catalog::{IndexMeta, IndexState};
 use anydb_exec::predicate_holds_env;
-use anydb_index::{IndexKeyBuf, decode_unique_value, encode_key_col_into, index_key};
+use anydb_index::{IndexKeyBuf, decode_unique_value, encode_key_col_into, index_prefix_into};
 use anydb_kv::{GetReq, KvClient, KvError};
 use anydb_plan::{CatalogView, StmtKind};
 use anydb_sql_dialect::NoSysView;
@@ -234,7 +234,10 @@ fn resolve_point_probe<'a>(
   }
   let conjunct_li = collect_conjunct_li(&plan_ref.expr, &fast.pred_li);
   'idx: for idx in &fast.unique_index_li {
-    let mut encoded_col = IndexKeyBuf::new();
+    let mut key_buf = IndexKeyBuf::new();
+    if index_prefix_into(meta.phys_table_id, idx.index_id, meta.scope_id, &mut key_buf).is_err() {
+      continue 'idx;
+    }
     let eq_ctx = UniqueEqCtx {
       plan_ref,
       conjunct_li: &conjunct_li,
@@ -249,15 +252,11 @@ fn resolve_point_probe<'a>(
       };
       let Some(col_meta) = meta.column(key_col) else { continue 'idx; };
       let Ok(coerced) = coerce_for_column(col_meta, val) else { continue 'idx; };
-      if coerced.is_null() || encode_key_col_into(coerced.as_datum(), &mut encoded_col).is_err() {
+      if coerced.is_null() || encode_key_col_into(coerced.as_datum(), &mut key_buf).is_err() {
         continue 'idx;
       }
     }
-    if let Ok(key) = index_key(
-      meta.phys_table_id, idx.index_id, meta.scope_id, encoded_col.as_slice(), None,
-    ) {
-      return Some(PointProbe::UniqueIndex { index_name: idx.name.as_str(), key });
-    }
+    return Some(PointProbe::UniqueIndex { index_name: idx.name.as_str(), key: key_buf.into_vec() });
   }
   None
 }
@@ -553,7 +552,7 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
       let Some(idx_val) = txn.get(&key).await.map_err(store_error_diag)? else {
         return Ok(Some(Vec::new()));
       };
-      let handle = decode_unique_value(&idx_val, meta.handle_kind()).map_err(|err| store_error_diag(err.into()))?;
+      let handle = decode_unique_value(&idx_val, fast.store.handle_layout().handle_kind()).map_err(|err| store_error_diag(err.into()))?;
       let row_key = fast.store.row_key(&handle);
       let raw = if let Some((strength, policy)) = fast.lock {
         txn.get_for_update_row(&row_key, strength, policy).await.map_err(store_error_diag)?
@@ -680,7 +679,7 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
     }
     PointProbe::UniqueIndex { key, .. } => {
       let Some(idx_val) = autocommit_get_one(&backend, key, budget).await? else { return Ok(Some(Vec::new())); };
-      let handle = decode_unique_value(&idx_val, fast.store.meta().handle_kind()).map_err(|err| store_error_diag(err.into()))?;
+      let handle = decode_unique_value(&idx_val, fast.store.handle_layout().handle_kind()).map_err(|err| store_error_diag(err.into()))?;
       let row_key = fast.store.row_key(&handle);
       let raw = autocommit_get_one(&backend, row_key.clone(), budget).await?;
       (vec![row_key], vec![raw])
