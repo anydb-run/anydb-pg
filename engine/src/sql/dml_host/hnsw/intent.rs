@@ -157,7 +157,6 @@ async fn flush_hnsw_intent_range<B: KvClient>(
         buffer.push(HnswPending {
           key: marker.key,
           handle: marker.handle,
-          owner: usage.owner,
         });
       } else {
         orphan_key_li.push(key);
@@ -218,7 +217,6 @@ pub(crate) async fn replay_hnsw_intent_li<B: KvClient>(
       usage: HnswUsageCtx {
         org_id,
         db_id,
-        owner: None,
         commit_ts,
       },
       budget,

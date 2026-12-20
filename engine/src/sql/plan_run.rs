@@ -357,6 +357,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
       // Set when the point-update fast path already committed the autocommit
       // transaction, so the generic commit below must not run again.
       let fast_committed = Cell::new(false);
+      let flat_encoded = Cell::new(false);
+      let time_zone_spec = TimeZoneSpec::parse(&self.effective_time_zone());
+      let flat_fmt_li = resolve_col_fmt_li(&col_ty_li, result_fmt_li);
+      let mut flat_buf = take(&mut self.output.out_flat_buf);
+      let mut flat_span_li = take(&mut self.output.out_flat_span_li);
       let exec_fut = async {
         match plan.node(root) {
           Some(PlanNode::Ddl(_)) => Ok((Vec::new(), 0usize, String::new(), 0u64, None, None, None)),
@@ -445,14 +450,25 @@ impl<B: KvClient> EmbedSqlSession<B> {
               Some(fast) => execute_point_select_fast(&bridge, fast, &plan, &param_li).await?,
               None => None,
             };
-            let row_li = match fast_row_opt {
-              Some(row_li) => row_li,
-              None => {
-                pinned(|| execute_query_plan_rc(&bridge, Rc::clone(&plan), param_li, None)).await?
-              }
-            };
-            let cnt = row_li.len();
-            Ok((row_li, cnt, String::new(), 0u64, None, None, None))
+            if let Some(row_li) = fast_row_opt {
+              let cnt = row_li.len();
+              Ok((row_li, cnt, String::new(), 0u64, None, None, None))
+            } else {
+              let mut stream_out = exec_bridge::FlatStreamOut {
+                buf: &mut flat_buf,
+                span_li: &mut flat_span_li,
+                row_cnt: 0,
+                col_ty_li: &col_ty_li,
+                col_fmt_li: &flat_fmt_li,
+                time_zone: time_zone_spec,
+              };
+              let (row_li, cnt, did_flat) = exec_bridge::execute_select_into_flat_or_rows(
+                &bridge, &plan, param_li, stmt_kind, &mut stream_out,
+              )
+              .await?;
+              flat_encoded.set(did_flat);
+              Ok((row_li, cnt, String::new(), 0u64, None, None, None))
+            }
           }
         }
       };
@@ -676,6 +692,15 @@ impl<B: KvClient> EmbedSqlSession<B> {
               .drain(..)
               .map(|row| row.iter().map(datum_text).collect())
               .collect();
+          } else if flat_encoded.get() {
+            self.output.col_name_li = Rc::unwrap_or_clone(name_li);
+            self.output.out_flat_buf = flat_buf;
+            self.output.out_flat_span_li = flat_span_li;
+            self.output.out_flat_row_cnt = row_cnt;
+            self.output.out_flat_col_cnt = col_ty_li.len();
+            self.output.col_ty_li = Rc::unwrap_or_clone(col_ty_li);
+            self.output.col_tymod_li = Rc::unwrap_or_clone(col_tymod_li);
+            self.output.col_fmt_li = flat_fmt_li;
           } else if !col_ty_li.is_empty() {
             self.encode_flat_row_li(
               &mut row_li,

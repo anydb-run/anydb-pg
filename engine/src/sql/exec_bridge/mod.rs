@@ -110,8 +110,9 @@ pub(crate) use self::{
     execute_analyze,
   },
   ctx::{
-    BridgeCtx, GucUpdateLi, PgHost, PgQueryHost, TransitionTableMap, execute_query_plan,
-    execute_query_plan_rc, execute_query_plan_with_cte, prepare_exec_host,
+    BridgeCtx, FlatStreamOut, GucUpdateLi, PgHost, PgQueryHost, TransitionTableMap,
+    exec_query_tracker, exec_spill_dir, execute_query_plan, execute_query_plan_rc,
+    execute_query_plan_with_cte, execute_select_into_flat_or_rows, prepare_exec_host,
   },
   diag::{engine_diag, exec_diag, internal, is_schema_fence_err, store_diag},
   dml_correlated::{build_dml_correlated, compile_dml_input},

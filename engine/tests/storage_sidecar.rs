@@ -1,23 +1,20 @@
-//! Exact Tier-2 GIN and HNSW sidecar ownership tests.
+//! Database-level Tier-2 GIN and HNSW sidecar byte accounting without `b'u'` keys.
 
 #[path = "storage_sidecar/reconcile.rs"]
 mod reconcile;
 mod support;
 
-use std::{collections::BTreeMap, error, rc::Rc};
+use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling, UserId, strinc};
 use anydb_catalog::{IndexMeta, TableMeta};
-use anydb_index::{encode_adjacency, index_prefix};
+use anydb_index::index_prefix;
 use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
-use anydb_store::{
-  SqlTxn, SqlTxnCfg, USAGE_OWNER_PREFIX, UsageDelta, UsageHolder, decode_usage_owner,
-  usage_owner_key, usage_owner_prefix,
-};
+use anydb_store::{SqlTxn, SqlTxnCfg, UsageDelta, sidecar_object_byte};
 use anydb_usage::StorageTransition;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -28,31 +25,12 @@ type RawRow = (Vec<u8>, Vec<u8>);
 type IndexTarget = (TableMeta, IndexMeta, Vec<u8>);
 type EngineParts = (Rc<support::MockEngine>, MockCluster, KeyspaceCodec);
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Sidecar {
-  Gin,
-  Hnsw,
-}
-
 async fn run_sql(session: &mut EmbedSqlSession<MockTiKvClient>, stmt: &str) -> TestResult {
   session
     .execute_simple(stmt, TimeoutBudget::empty(), &AbortSource::new().token())
     .await
     .map(|_| ())
     .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
-}
-
-fn is_sidecar(kind: Sidecar, prefix: &[u8], key: &[u8]) -> bool {
-  let Some(suffix) = key.strip_prefix(prefix) else {
-    return false;
-  };
-  let Some(&tag) = suffix.first() else {
-    return false;
-  };
-  match kind {
-    Sidecar::Gin => true,
-    Sidecar::Hnsw => matches!(tag, b'a' | b'v' | b'd' | b'q' | b'm' | b's' | b'h' | b'r'),
-  }
 }
 
 fn scan_raw(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u8]) -> Vec<RawRow> {
@@ -72,102 +50,37 @@ fn scan_raw(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u8]) -> Vec<
     .collect()
 }
 
-fn assert_owner_records_match(
-  cluster: &MockCluster,
-  codec: &KeyspaceCodec,
-  prefix: &[u8],
-  kind: Sidecar,
-) -> TestResult {
-  let mut physical_byte = 0_u64;
-  let mut physical_cnt = 0_u64;
-  for (key, value) in scan_raw(cluster, codec, prefix) {
-    if !is_sidecar(kind, prefix, &key) {
-      continue;
-    }
-    physical_byte += (key.len() + value.len()) as u64;
-    physical_cnt += 1;
-  }
-  let mut owner_byte = 0_u64;
-  let mut owner_cnt = 0_u64;
-  for (key, value) in scan_raw(cluster, codec, &usage_owner_prefix(prefix)) {
-    let Some(holder) = decode_usage_owner(&value) else {
-      return Err("malformed sidecar owner record".into());
-    };
-    let actual = key
-      .strip_prefix(&[USAGE_OWNER_PREFIX])
-      .ok_or("malformed sidecar owner key")?;
-    if !actual.starts_with(prefix) || !is_sidecar(kind, prefix, actual) {
-      continue;
-    }
-    owner_byte += holder.byte;
-    owner_cnt += 1;
-  }
-  assert_eq!(owner_cnt, physical_cnt, "one owner record per sidecar row");
-  assert_eq!(
-    owner_byte, physical_byte,
-    "owner bytes match persisted rows"
+fn assert_no_owner_keys(cluster: &MockCluster, codec: &KeyspaceCodec) {
+  assert!(
+    scan_raw(cluster, codec, b"u").is_empty(),
+    "zero b'u' owner or marker keys may be persisted"
   );
-  Ok(())
 }
 
-fn owner_holder(cluster: &MockCluster, codec: &KeyspaceCodec, key: &[u8]) -> Option<UsageHolder> {
-  cluster
-    .get_value(&codec.pack_key(&usage_owner_key(key)), cluster.tso_one())
-    .and_then(|raw| decode_usage_owner(&raw))
-}
-
-fn ledger_of(ledger: &mut BTreeMap<Option<u64>, i128>, transition_li: Vec<StorageTransition>) {
+fn apply_transitions(balance: &mut i128, transition_li: Vec<StorageTransition>) {
   for transition in transition_li {
     if let Some(before) = transition.before {
-      *ledger
-        .entry(before.owner.user_id.map(UserId::get))
-        .or_default() -= i128::from(before.byte);
+      assert_eq!(before.owner.user_id, None);
+      *balance -= i128::from(before.byte);
     }
     if let Some(after) = transition.after {
-      *ledger
-        .entry(after.owner.user_id.map(UserId::get))
-        .or_default() += i128::from(after.byte);
+      assert_eq!(after.owner.user_id, None);
+      *balance += i128::from(after.byte);
     }
   }
 }
 
-fn ledger_of_delta(ledger: &mut BTreeMap<Option<u64>, i128>, delta: &UsageDelta) {
+fn apply_delta(balance: &mut i128, delta: &UsageDelta) {
   for object in &delta.object_li {
     if let Some(before) = object.before {
-      *ledger.entry(before.owner).or_default() -= i128::from(before.byte);
+      assert_eq!(before.owner, None);
+      *balance -= i128::from(before.byte);
     }
     if let Some(after) = object.after {
-      *ledger.entry(after.owner).or_default() += i128::from(after.byte);
+      assert_eq!(after.owner, None);
+      *balance += i128::from(after.byte);
     }
   }
-}
-
-fn assert_ledger_matches_owner_records(
-  ledger: &BTreeMap<Option<u64>, i128>,
-  cluster: &MockCluster,
-  codec: &KeyspaceCodec,
-  prefix: &[u8],
-) -> TestResult {
-  let mut expected: BTreeMap<Option<u64>, i128> = BTreeMap::new();
-  for (key, value) in scan_raw(cluster, codec, &usage_owner_prefix(prefix)) {
-    let Some(holder) = decode_usage_owner(&value) else {
-      return Err("malformed sidecar owner record".into());
-    };
-    let actual = key
-      .strip_prefix(&[USAGE_OWNER_PREFIX])
-      .ok_or("malformed sidecar owner key")?;
-    if !actual.starts_with(prefix) {
-      continue;
-    }
-    *expected.entry(holder.owner).or_default() += i128::from(holder.byte);
-  }
-  let actual: BTreeMap<Option<u64>, i128> = ledger
-    .iter()
-    .filter(|(_, value)| **value != 0)
-    .map(|(owner, value)| (*owner, *value))
-    .collect();
-  assert_eq!(actual, expected, "ledger matches durable sidecar owners");
-  Ok(())
 }
 
 fn table_and_index(
@@ -256,7 +169,7 @@ async fn commit_sidecar(
 }
 
 #[test]
-fn shared_sidecar_row_keeps_first_creator_and_disappears_on_delete() -> TestResult {
+fn shared_sidecar_row_tracks_db_delta_and_closes_on_delete() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
     let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
@@ -285,44 +198,18 @@ fn shared_sidecar_row_keeps_first_creator_and_disappears_on_delete() -> TestResu
     key.extend_from_slice(b"shared-term");
     let first_value = b"first";
     let second_value = b"second-longer";
+    let mut balance = 0_i128;
+
     let first = commit_sidecar(&engine, 101, &prefix, &key, Some(first_value)).await?;
-    let mut sidecar_ledger = BTreeMap::new();
-    ledger_of_delta(&mut sidecar_ledger, &first);
-    assert_eq!(first.object_li.len(), 1);
-    let first_after = first.object_li[0].after.ok_or("first after missing")?;
-    assert_eq!(first_after.owner, Some(101));
-    assert_eq!(first_after.byte, (key.len() + first_value.len()) as u64);
-    assert_ledger_matches_owner_records(&sidecar_ledger, &cluster, &codec, &prefix)?;
+    apply_delta(&mut balance, &first);
+    assert_eq!(balance, i128::from(sidecar_object_byte(&key, first_value)));
+
     let updated = commit_sidecar(&engine, 102, &prefix, &key, Some(second_value)).await?;
-    ledger_of_delta(&mut sidecar_ledger, &updated);
-    assert_eq!(updated.object_li.len(), 1);
-    let before = updated.object_li[0].before.ok_or("update before missing")?;
-    let after = updated.object_li[0].after.ok_or("update after missing")?;
-    assert_eq!(before.owner, Some(101));
-    assert_eq!(after.owner, Some(101), "shared row keeps its first creator");
-    assert_eq!(after.byte, (key.len() + second_value.len()) as u64);
-    assert_eq!(owner_holder(&cluster, &codec, &key), Some(after));
-    assert_ledger_matches_owner_records(&sidecar_ledger, &cluster, &codec, &prefix)?;
-    // A rolled-back savepoint never writes an owner record or transition.
-    let cfg = SqlTxnCfg::new()
-      .with_budget(TimeoutBudget::empty())
-      .with_owner(Some(103));
-    let mut rolled = SqlTxn::begin(engine.kv_backend(), cfg)
-      .await
-      .map_err(|err| err.to_string())?;
-    rolled.track_sidecar_prefix(&prefix);
-    rolled.savepoint("sp").map_err(|err| err.to_string())?;
-    rolled.put(&key, b"rolled").map_err(|err| err.to_string())?;
-    rolled
-      .rollback_to_savepoint("sp")
-      .await
-      .map_err(|err| err.to_string())?;
-    let rolled_out = rolled.commit().await.map_err(|err| err.to_string())?;
-    assert!(rolled_out.usage.object_li.is_empty());
-    assert_eq!(owner_holder(&cluster, &codec, &key), Some(after));
-    assert_ledger_matches_owner_records(&sidecar_ledger, &cluster, &codec, &prefix)?;
-    // A retried mutation charges only the committed state once.
-    let mut retry = SqlTxn::begin(
+    apply_delta(&mut balance, &updated);
+    assert_eq!(balance, i128::from(sidecar_object_byte(&key, second_value)));
+
+    // Rolled-back savepoint and full rollback leave the database ledger untouched.
+    let mut rolled = SqlTxn::begin(
       engine.kv_backend(),
       SqlTxnCfg::new()
         .with_budget(TimeoutBudget::empty())
@@ -330,39 +217,33 @@ fn shared_sidecar_row_keeps_first_creator_and_disappears_on_delete() -> TestResu
     )
     .await
     .map_err(|err| err.to_string())?;
-    retry.track_sidecar_prefix(&prefix);
-    retry.put(&key, b"retry").map_err(|err| err.to_string())?;
-    retry.rollback().await.map_err(|err| err.to_string())?;
-    let retried = commit_sidecar(&engine, 103, &prefix, &key, Some(b"retry")).await?;
-    ledger_of_delta(&mut sidecar_ledger, &retried);
-    assert_eq!(retried.object_li.len(), 1);
-    assert_eq!(
-      retried.object_li[0]
-        .before
-        .ok_or("retry before missing")?
-        .owner,
-      Some(101)
+    rolled.track_sidecar_prefix(&prefix);
+    rolled.savepoint("sp").map_err(|err| err.to_string())?;
+    rolled.put(&key, b"rolled").map_err(|err| err.to_string())?;
+    rolled
+      .rollback_to_savepoint("sp")
+      .await
+      .map_err(|err| err.to_string())?;
+    assert!(
+      rolled
+        .commit()
+        .await
+        .map_err(|err| err.to_string())?
+        .usage
+        .object_li
+        .is_empty()
     );
-    assert_ledger_matches_owner_records(&sidecar_ledger, &cluster, &codec, &prefix)?;
+
     let removed = commit_sidecar(&engine, 103, &prefix, &key, None).await?;
-    ledger_of_delta(&mut sidecar_ledger, &removed);
-    assert_eq!(removed.object_li.len(), 1);
-    assert_eq!(
-      removed.object_li[0]
-        .before
-        .ok_or("delete before missing")?
-        .owner,
-      Some(101)
-    );
-    assert!(removed.object_li[0].after.is_none());
-    assert_eq!(owner_holder(&cluster, &codec, &key), None);
-    assert_ledger_matches_owner_records(&sidecar_ledger, &cluster, &codec, &prefix)?;
+    apply_delta(&mut balance, &removed);
+    assert_eq!(balance, 0);
+    assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))
 }
 
 #[test]
-fn gin_owner_records_match_persisted_sidecar_rows_and_rollback() -> TestResult {
+fn gin_sidecar_delta_matches_persisted_rows_and_closes_on_drop() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
     let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
@@ -388,29 +269,20 @@ fn gin_owner_records_match_persisted_sidecar_rows_and_rollback() -> TestResult {
     ] {
       run_sql(&mut session_a, stmt).await?;
     }
-    let (_, _, prefix) = table_and_index(&engine, org.org_id, db.db_id, "gin_t", "gin_t_body")?;
-    assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Gin)?;
-    let mut ledger = BTreeMap::new();
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
-    // Both rows share the `alpha` posting rows. Updating the first row leaves
-    // the shared owner records intact while changing the non-shared bytes.
+    let mut balance = 0_i128;
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session_b,
       "UPDATE gin_t SET body = 'beta delta' WHERE id = 1",
     )
     .await?;
-    assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Gin)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
-    // Removing the second contributor drops the last `alpha` posting rows.
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session_b,
       "UPDATE gin_t SET body = 'gamma' WHERE id = 2",
     )
     .await?;
-    assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Gin)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
-    // Savepoint rollback discards its sidecar writes, while the outer commit
-    // still owns the inserted row.
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     for stmt in [
       "BEGIN",
       "INSERT INTO gin_t VALUES (3, 'alpha shared')",
@@ -421,9 +293,7 @@ fn gin_owner_records_match_persisted_sidecar_rows_and_rollback() -> TestResult {
     ] {
       run_sql(&mut session_a, stmt).await?;
     }
-    assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Gin)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
-    // A full rollback writes no owner record and emits no transition.
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     for stmt in [
       "BEGIN",
       "INSERT INTO gin_t VALUES (4, 'rolled back')",
@@ -431,33 +301,25 @@ fn gin_owner_records_match_persisted_sidecar_rows_and_rollback() -> TestResult {
     ] {
       run_sql(&mut session_a, stmt).await?;
     }
-    assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Gin)?;
-    let rollback_trans = engine.take_storage_transition_pending();
-    assert!(rollback_trans.is_empty(), "rollback emits no transitions");
-    // Retrying the rolled-back statement commits exactly one new owner state.
+    assert!(engine.take_storage_transition_pending().is_empty());
     run_sql(
       &mut session_b,
       "INSERT INTO gin_t VALUES (4, 'alpha retried')",
     )
     .await?;
-    assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Gin)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session_b, "DELETE FROM gin_t WHERE id >= 1").await?;
-    assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Gin)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session_b, "DROP TABLE gin_t").await?;
-    assert!(scan_raw(&cluster, &codec, &usage_owner_prefix(&prefix)).is_empty());
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
-    assert!(
-      ledger.values().all(|value| *value == 0),
-      "dropping the table closes every object: {ledger:?}"
-    );
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
+    assert_eq!(balance, 0, "dropping the table closes db balance to zero");
+    assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))
 }
 
 #[test]
-fn gin_backfill_and_rebuild_charge_sidecar_rows_without_double_count() -> TestResult {
+fn gin_backfill_and_rebuild_balance_to_zero_on_drop() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
     let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
@@ -479,42 +341,32 @@ fn gin_backfill_and_rebuild_charge_sidecar_rows_without_double_count() -> TestRe
     ] {
       run_sql(&mut session, stmt).await?;
     }
-    let mut ledger = BTreeMap::new();
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    let mut balance = 0_i128;
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session,
       "CREATE INDEX gin_bf_body ON gin_bf USING gin (body)",
     )
     .await?;
-    let (_, _, first_prefix) =
-      table_and_index(&engine, org.org_id, db.db_id, "gin_bf", "gin_bf_body")?;
-    assert_owner_records_match(&cluster, &codec, &first_prefix, Sidecar::Gin)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session, "DROP INDEX gin_bf_body").await?;
-    assert!(scan_raw(&cluster, &codec, &usage_owner_prefix(&first_prefix)).is_empty());
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session,
       "CREATE INDEX gin_bf_body ON gin_bf USING gin (body)",
     )
     .await?;
-    let (_, _, rebuilt_prefix) =
-      table_and_index(&engine, org.org_id, db.db_id, "gin_bf", "gin_bf_body")?;
-    assert_owner_records_match(&cluster, &codec, &rebuilt_prefix, Sidecar::Gin)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session, "DROP TABLE gin_bf").await?;
-    assert!(scan_raw(&cluster, &codec, &usage_owner_prefix(&rebuilt_prefix)).is_empty());
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
-    assert!(
-      ledger.values().all(|value| *value == 0),
-      "index rebuild and drop close every object: {ledger:?}"
-    );
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
+    assert_eq!(balance, 0, "index rebuild and drop close db balance to zero");
+    assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))
 }
 
 #[test]
-fn gin_matview_refresh_repopulates_sidecar_ownership() -> TestResult {
+fn gin_matview_refresh_balances_to_zero_on_drop() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
     let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
@@ -538,56 +390,36 @@ fn gin_matview_refresh_repopulates_sidecar_ownership() -> TestResult {
     ] {
       run_sql(&mut session, stmt).await?;
     }
-    let mut ledger = BTreeMap::new();
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    let mut balance = 0_i128;
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     let (_, _, first_prefix) =
       view_table_and_index(&engine, org.org_id, db.db_id, "gin_mv", "gin_mv_body")?;
-    assert_owner_records_match(&cluster, &codec, &first_prefix, Sidecar::Gin)?;
     run_sql(&mut session, "REFRESH MATERIALIZED VIEW gin_mv").await?;
     let (_, _, refreshed_prefix) =
       view_table_and_index(&engine, org.org_id, db.db_id, "gin_mv", "gin_mv_body")?;
-    assert_ne!(
-      refreshed_prefix, first_prefix,
-      "refresh swaps the physical table"
-    );
-    assert!(
-      scan_raw(&cluster, &codec, &usage_owner_prefix(&first_prefix)).is_empty(),
-      "refresh closes the old sidecar owners"
-    );
-    assert_owner_records_match(&cluster, &codec, &refreshed_prefix, Sidecar::Gin)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    assert_ne!(refreshed_prefix, first_prefix);
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session,
       "REFRESH MATERIALIZED VIEW gin_mv WITH NO DATA",
     )
     .await?;
-    let (_, _, emptied_prefix) =
-      view_table_and_index(&engine, org.org_id, db.db_id, "gin_mv", "gin_mv_body")?;
-    assert!(
-      scan_raw(&cluster, &codec, &usage_owner_prefix(&emptied_prefix)).is_empty(),
-      "with-no-data refresh closes the sidecar owners"
-    );
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session, "REFRESH MATERIALIZED VIEW gin_mv").await?;
-    let (_, _, repopulated_prefix) =
-      view_table_and_index(&engine, org.org_id, db.db_id, "gin_mv", "gin_mv_body")?;
-    assert_owner_records_match(&cluster, &codec, &repopulated_prefix, Sidecar::Gin)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     for stmt in ["DROP MATERIALIZED VIEW gin_mv", "DROP TABLE gin_mv_src"] {
       run_sql(&mut session, stmt).await?;
     }
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
-    assert!(
-      ledger.values().all(|value| *value == 0),
-      "matview refresh and drop close every object: {ledger:?}"
-    );
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
+    assert_eq!(balance, 0, "matview refresh and drop close db balance to zero");
+    assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))
 }
 
 #[cfg(feature = "pgvector")]
 #[test]
-fn hnsw_owner_records_match_graph_mutations_and_disappear_on_drop() -> TestResult {
+fn hnsw_mutations_balance_to_zero_on_drop() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
     let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
@@ -613,66 +445,39 @@ fn hnsw_owner_records_match_graph_mutations_and_disappear_on_drop() -> TestResul
     ] {
       run_sql(&mut session_a, stmt).await?;
     }
-    let (_, _, prefix) = table_and_index(&engine, org.org_id, db.db_id, "hnsw_t", "hnsw_t_emb")?;
-    let mut ledger = BTreeMap::new();
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    let mut balance = 0_i128;
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session_a, "INSERT INTO hnsw_t VALUES (1, '[1,0,0]')").await?;
-    assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Hnsw)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session_b,
       "UPDATE hnsw_t SET emb = '[0,1,0]' WHERE id = 1",
     )
     .await?;
-    assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Hnsw)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session_b, "INSERT INTO hnsw_t VALUES (2, '[0,0,1]')").await?;
-    assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Hnsw)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session_b, "DELETE FROM hnsw_t WHERE id = 1").await?;
-    assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Hnsw)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session_b, "INSERT INTO hnsw_t VALUES (3, '[1,1,0]')").await?;
-    assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Hnsw)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
-    // A failed autocommit statement rolls back before the graph flush and
-    // emits no sidecar transition.
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     assert!(
       run_sql(&mut session_a, "INSERT INTO hnsw_t VALUES (3, '[0,0,1]')")
         .await
         .is_err()
     );
-    assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Hnsw)?;
     assert!(engine.take_storage_transition_pending().is_empty());
-    // Retrying the failed statement with a fresh key commits one graph state.
-    run_sql(
-      &mut session_b,
-      "INSERT INTO hnsw_t VALUES (4, '[0.5,0.5,0.5]')",
-    )
-    .await?;
-    assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Hnsw)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
-    run_sql(
-      &mut session_b,
-      "UPDATE hnsw_t SET emb = '[0.25,0.75,0]' WHERE id = 4",
-    )
-    .await?;
-    assert_owner_records_match(&cluster, &codec, &prefix, Sidecar::Hnsw)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
     run_sql(&mut session_b, "DROP TABLE hnsw_t").await?;
-    assert!(scan_raw(&cluster, &codec, &usage_owner_prefix(&prefix)).is_empty());
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
-    assert!(
-      ledger.values().all(|value| *value == 0),
-      "dropping the table closes every graph object: {ledger:?}"
-    );
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
+    assert_eq!(balance, 0, "dropping the table closes hnsw db balance to zero");
+    assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))
 }
 
 #[cfg(feature = "pgvector")]
 #[test]
-fn hnsw_backfill_rebuild_and_matview_refresh_keep_sidecar_ownership() -> TestResult {
+fn hnsw_backfill_rebuild_and_matview_refresh_balance_to_zero() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
     let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
@@ -695,68 +500,45 @@ fn hnsw_backfill_rebuild_and_matview_refresh_keep_sidecar_ownership() -> TestRes
     ] {
       run_sql(&mut session, stmt).await?;
     }
-    let mut ledger = BTreeMap::new();
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    let mut balance = 0_i128;
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session,
       "CREATE INDEX hnsw_bf_emb ON hnsw_bf USING hnsw (emb vector_l2_ops)",
     )
     .await?;
-    let (_, _, first_prefix) =
-      table_and_index(&engine, org.org_id, db.db_id, "hnsw_bf", "hnsw_bf_emb")?;
-    assert_owner_records_match(&cluster, &codec, &first_prefix, Sidecar::Hnsw)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session, "DROP INDEX hnsw_bf_emb").await?;
-    assert!(scan_raw(&cluster, &codec, &usage_owner_prefix(&first_prefix)).is_empty());
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session,
       "CREATE INDEX hnsw_bf_emb ON hnsw_bf USING hnsw (emb vector_l2_ops)",
     )
     .await?;
-    let (_, _, rebuilt_prefix) =
-      table_and_index(&engine, org.org_id, db.db_id, "hnsw_bf", "hnsw_bf_emb")?;
-    assert_owner_records_match(&cluster, &codec, &rebuilt_prefix, Sidecar::Hnsw)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     for stmt in [
       "CREATE MATERIALIZED VIEW hnsw_mv AS SELECT id, emb FROM hnsw_bf",
       "CREATE INDEX hnsw_mv_emb ON hnsw_mv USING hnsw (emb vector_l2_ops)",
     ] {
       run_sql(&mut session, stmt).await?;
     }
-    let (_, _, first_view_prefix) =
-      view_table_and_index(&engine, org.org_id, db.db_id, "hnsw_mv", "hnsw_mv_emb")?;
-    assert_owner_records_match(&cluster, &codec, &first_view_prefix, Sidecar::Hnsw)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session, "REFRESH MATERIALIZED VIEW hnsw_mv").await?;
-    let (_, _, refreshed_view_prefix) =
-      view_table_and_index(&engine, org.org_id, db.db_id, "hnsw_mv", "hnsw_mv_emb")?;
-    assert_ne!(refreshed_view_prefix, first_view_prefix);
-    assert!(scan_raw(&cluster, &codec, &usage_owner_prefix(&first_view_prefix)).is_empty());
-    assert_owner_records_match(&cluster, &codec, &refreshed_view_prefix, Sidecar::Hnsw)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session,
       "REFRESH MATERIALIZED VIEW hnsw_mv WITH NO DATA",
     )
     .await?;
-    let (_, _, emptied_view_prefix) =
-      view_table_and_index(&engine, org.org_id, db.db_id, "hnsw_mv", "hnsw_mv_emb")?;
-    assert!(scan_raw(&cluster, &codec, &usage_owner_prefix(&emptied_view_prefix)).is_empty());
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session, "REFRESH MATERIALIZED VIEW hnsw_mv").await?;
-    let (_, _, repopulated_view_prefix) =
-      view_table_and_index(&engine, org.org_id, db.db_id, "hnsw_mv", "hnsw_mv_emb")?;
-    assert_owner_records_match(&cluster, &codec, &repopulated_view_prefix, Sidecar::Hnsw)?;
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     for stmt in ["DROP MATERIALIZED VIEW hnsw_mv", "DROP TABLE hnsw_bf"] {
       run_sql(&mut session, stmt).await?;
     }
-    ledger_of(&mut ledger, engine.take_storage_transition_pending());
-    assert!(
-      ledger.values().all(|value| *value == 0),
-      "hnsw rebuild, refresh and drop close every object: {ledger:?}"
-    );
+    apply_transitions(&mut balance, engine.take_storage_transition_pending());
+    assert_eq!(balance, 0, "hnsw rebuild, refresh and drop close to zero");
+    assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))
 }

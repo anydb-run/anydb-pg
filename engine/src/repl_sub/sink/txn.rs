@@ -1,6 +1,6 @@
 //! Inbound transaction lifecycle, staged HNSW/GIN writes, triggers and savepoints.
 
-use anydb_base::{TimeoutBudget, UserId, now_ms};
+use anydb_base::{TimeoutBudget, now_ms};
 use anydb_kv::{KvClient, KvError};
 use anydb_store::Error as StoreError;
 use hio::sync::Mutex;
@@ -33,14 +33,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
       Some(cfg) => &cfg.engine.tier2,
       None => &self.tier2,
     }
-  }
-
-  /// Session holder charged for inbound HNSW sidecar rows.
-  pub(super) fn hnsw_owner(&self) -> Option<u64> {
-    self
-      .trigger_cfg
-      .as_ref()
-      .and_then(|cfg| cfg.auth.user_id.map(UserId::get))
   }
 
   /// Stages one row's HNSW mutations in the active inbound transaction buffer.
@@ -414,7 +406,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
         let usage = HnswUsageCtx {
           org_id: cfg.auth.org_id,
           db_id: cfg.auth.db_id,
-          owner: cfg.auth.user_id.map(UserId::get),
           commit_ts: outcome.commit_ts,
         };
         let flush_res = flush_hnsw(

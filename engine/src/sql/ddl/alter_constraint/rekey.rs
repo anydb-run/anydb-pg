@@ -147,7 +147,7 @@ async fn rekey_hnsw_after_commit<B: KvClient>(
       entry_li.push((key, entry));
     }
   }
-  let owner = auth.user_id.map(UserId::get);
+  let before_ts = engine.kv_backend().tso().await.map_err(store_diag)?;
   let result: PgResult<()> = async {
     for (_, entry) in &mut entry_li {
       for (old_handle, new_handle) in handle_pair_li {
@@ -220,9 +220,9 @@ async fn rekey_hnsw_after_commit<B: KvClient>(
           kind: SidecarKind::Hnsw,
           prefix: &prefix,
           key_li: &changed,
-          owner,
           org_id: auth.org_id,
           db_id: auth.db_id,
+          before_ts,
           commit_ts,
           budget,
         })

@@ -1,7 +1,11 @@
 //! Query plan compilation and execution.
 
+use anydb_pg_proto::{FormatCode, TimeZoneSpec};
+
 use super::{dag::build_scan_dag_map, *};
-use crate::sql::admin::preload_admin_row_map;
+use crate::sql::{
+  FLAT_NULL_START, admin::preload_admin_row_map, prelude::encode_row_cell_into,
+};
 
 /// Compiles and pulls one query plan through `TiKvPushdownSplitter` + `anydb_exec`.
 pub(crate) async fn execute_query_plan<B: KvClient>(
@@ -100,6 +104,164 @@ pub(crate) async fn execute_query_plan_rc<B: KvClient>(
   pinned(|| execute_query_plan_rc_outer(ctx, plan_rc, param_li, dag_stat, None, None)).await
 }
 
+/// Runs `plan` into flat wire buffers when eligible, otherwise returns owned rows.
+pub(crate) async fn execute_select_into_flat_or_rows<B: KvClient>(
+  bridge: &BridgeCtx<'_, B>,
+  plan: &Rc<PlanIr>,
+  param_li: Vec<OwnedDatum>,
+  stmt_kind: StmtKind,
+  out: &mut FlatStreamOut<'_>,
+) -> PgResult<(Vec<DataRow>, usize, bool)> {
+  if !out.col_ty_li.is_empty()
+    && stmt_kind != StmtKind::Copy
+    && !plan_uses_ext(&PlanIr::as_ref(plan))
+  {
+    out.buf.clear();
+    out.span_li.clear();
+    out.row_cnt = 0;
+    pinned(|| execute_query_plan_flat_rc(bridge, Rc::clone(plan), param_li, out)).await?;
+    return Ok((Vec::new(), out.row_cnt, true));
+  }
+  let row_li = pinned(|| execute_query_plan_rc(bridge, Rc::clone(plan), param_li, None)).await?;
+  let cnt = row_li.len();
+  Ok((row_li, cnt, false))
+}
+
+/// Target buffers for chunk-by-chunk flat wire encoding without `Vec<DataRow>`.
+pub(crate) struct FlatStreamOut<'a> {
+  pub(crate) buf: &'a mut Vec<u8>,
+  pub(crate) span_li: &'a mut Vec<(u32, u32)>,
+  pub(crate) row_cnt: usize,
+  pub(crate) col_ty_li: &'a [SqlType],
+  pub(crate) col_fmt_li: &'a [FormatCode],
+  pub(crate) time_zone: TimeZoneSpec,
+}
+
+/// Compiles and pulls a query plan, flat-encoding each `DataChunk` directly
+/// into `out` and dropping the chunk before pulling the next one.
+///
+/// Falls back to the caller if the plan uses extensions (which may trigger
+/// `SPI_execute` replay).
+pub(crate) async fn execute_query_plan_flat_rc<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
+  plan_rc: Rc<PlanIr>,
+  param_li: Vec<OwnedDatum>,
+  out: &mut FlatStreamOut<'_>,
+) -> PgResult<()> {
+  Box::pin(async move {
+    check_billing_privilege(&plan_rc, ctx.auth)?;
+    check_admin_privilege(&plan_rc, ctx.auth)?;
+    check_plan_table_priv_with_transition_in(
+      ctx.engine,
+      ctx.auth,
+      ctx.catalog.as_deref(),
+      &plan_rc,
+      ctx.transition_table_map.as_deref(),
+      ctx.backend_pid,
+    )?;
+    let mut cte_state = CteStateMap::default();
+    for (cte_plan, _) in plan_rc.dml_cte_li.clone() {
+      if cte_state.contains_key(&cte_plan) {
+        continue;
+      }
+      let dml_out = pinned(|| run_dml_cte(ctx, &plan_rc, cte_plan, &param_li, &cte_state)).await?;
+      cte_state.insert(cte_plan, Rc::new(RefCell::new(Some(dml_out.row_li))));
+    }
+    let (plan_rc, reorder_report, loaded_stats) =
+      pinned(|| stats::optimize_query_plan(ctx, plan_rc)).await?;
+    let reorder_report = Rc::new(reorder_report);
+    let (sys_host, _spi_cache) = {
+      let plan_ref = PlanIr::as_ref(&plan_rc);
+      pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
+    };
+    let sql_srf = pinned(|| eval_sql_srf_map(ctx, &plan_rc, &param_li, sys_host.as_ref())).await?;
+    let _seq_scope = SequenceEvalGuard::new(Rc::clone(&ctx.sequence));
+    let gin = {
+      let plan_ref = PlanIr::as_ref(&plan_rc);
+      if plan_has_tsvector_match(&plan_ref) {
+        pinned(|| build_gin_pushdown(ctx, &plan_ref, &param_li)).await
+      } else {
+        GinPushdown::default()
+      }
+    };
+    let compile_cfg = PlanCompileCfg {
+      sys_host: sys_host.clone(),
+      cte_state,
+      gin,
+      dag_stat: None,
+      outer: None,
+      sql_srf,
+      reorder_report: Some(reorder_report),
+      stats: loaded_stats,
+    };
+    let mut exec = compile_plan_rc_with_spi(ctx, Rc::clone(&plan_rc), &param_li, compile_cfg)?;
+    let work_mem = ctx.engine.runtime.work_mem.max(MIN_WORK_MEM);
+    let mut exec_ctx = ExecContext::<PgDialect, PgQueryProvider<B>, B>::new_in(ctx.budget)
+      .with_abort(ctx.abort.clone())
+      .with_effect(Rc::clone(&ctx.effect))
+      .with_work_mem(work_mem)
+      .with_spill_work_mem(work_mem)
+      .with_spill_dir(exec_spill_dir())
+      .with_query_tracker(exec_query_tracker(work_mem));
+    exec_ctx.now_micro = ctx.stmt_now_micro;
+    if let Some(host) = sys_host {
+      exec_ctx = exec_ctx.with_sys_host(host);
+    }
+    let out_col_cnt = out.col_ty_li.len();
+    let mut mem_guard = exec_ctx.reserve_mem(0).map_err(exec_diag)?;
+    while let Some(chunk) = next_chunk_fut(&mut exec, &mut exec_ctx)
+      .await
+      .map_err(exec_diag)?
+    {
+      let before_buf = out.buf.len();
+      let before_span = out.span_li.len();
+      out.span_li.reserve(chunk.row_len().saturating_mul(out_col_cnt));
+      for row in 0..chunk.row_len() {
+        for i in 0..out_col_cnt {
+          let Some(val) = chunk.datum(row, i).filter(|value| !value.is_null()) else {
+            out.span_li.push((FLAT_NULL_START, 0));
+            continue;
+          };
+          let ty = out.col_ty_li.get(i).copied().unwrap_or(SqlType::Unknown);
+          let fmt = out
+            .col_fmt_li
+            .get(i)
+            .copied()
+            .unwrap_or(FormatCode::Text);
+          let start = out.buf.len();
+          encode_row_cell_into(out.buf, val, ty, fmt, Some(&out.time_zone))?;
+          let len = out.buf.len() - start;
+          let start = u32::try_from(start)
+            .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat result exceeds 4 GiB"))?;
+          let len = u32::try_from(len)
+            .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat cell exceeds 4 GiB"))?;
+          out.span_li.push((start, len));
+        }
+        out.row_cnt = out.row_cnt.saturating_add(1);
+      }
+      let added = out
+        .buf
+        .len()
+        .saturating_sub(before_buf)
+        .saturating_add(
+          out
+            .span_li
+            .len()
+            .saturating_sub(before_span)
+            .saturating_mul(size_of::<(u32, u32)>()),
+        );
+      mem_guard
+        .grow(added)
+        .map_err(|_| exec_diag(ExecError::WorkMemExceeded))?;
+    }
+    drop(mem_guard);
+    drop(exec);
+    drop(exec_ctx);
+    Ok(())
+  })
+  .await
+}
+
 async fn execute_query_plan_rc_outer<B: KvClient>(
   ctx: &BridgeCtx<'_, B>,
   plan_rc: Rc<PlanIr>,
@@ -173,7 +335,9 @@ async fn execute_query_plan_rc_outer<B: KvClient>(
         .with_abort(ctx.abort.clone())
         .with_effect(Rc::clone(&ctx.effect))
         .with_work_mem(work_mem)
-        .with_spill_work_mem(work_mem);
+        .with_spill_work_mem(work_mem)
+        .with_spill_dir(exec_spill_dir())
+        .with_query_tracker(exec_query_tracker(work_mem));
       // Every operator of the statement observes the same `now()`.
       exec_ctx.now_micro = ctx.stmt_now_micro;
       if let Some(host) = sys_host.clone() {

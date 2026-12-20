@@ -63,10 +63,13 @@ pub(crate) async fn execute_analyze<B: KvClient>(
       Rc::clone(&copr),
       plan,
     )));
+    let work_mem = engine.runtime.work_mem.max(MIN_WORK_MEM);
     let mut exec_ctx = ExecContext::<PgDialect, PgQueryProvider<B>, B>::new_in(budget)
       .with_abort(abort.clone())
-      .with_work_mem(engine.runtime.work_mem.max(MIN_WORK_MEM))
-      .with_spill_work_mem(engine.runtime.work_mem.max(MIN_WORK_MEM));
+      .with_work_mem(work_mem)
+      .with_spill_work_mem(work_mem)
+      .with_spill_dir(super::ctx::exec_spill_dir())
+      .with_query_tracker(super::ctx::exec_query_tracker(work_mem));
     while exec
       .next_chunk(&mut exec_ctx)
       .await

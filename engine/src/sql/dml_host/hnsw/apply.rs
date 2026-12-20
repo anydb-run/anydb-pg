@@ -4,7 +4,7 @@ use core::cmp::Ordering;
 use std::{collections::BTreeMap, rc::Rc, time::Instant};
 
 use anydb_base::{
-  ColId, IndexId, OwnedDatum, TableId, TimeoutBudget, UserId, cas_backoff_wait,
+  ColId, IndexId, OwnedDatum, TableId, TimeoutBudget, cas_backoff_wait,
 };
 use anydb_catalog::{handle_col, hnsw_intent_db_prefix, is_cas_conflict};
 use anydb_index::{Error as HnswError, Handle, KvHnswIndex, NodeWrite};
@@ -40,14 +40,12 @@ impl<B: KvClient> EmbedDmlHost<'_, B> {
     let tier2 = &self.bridge.engine.tier2;
     let table_id = self.table.table_id.get();
     let buffer = Rc::clone(&self.bridge.hnsw_pending);
-    let owner = self.bridge.auth.user_id.map(UserId::get);
     buffer.borrow_mut().stage_row(
       tier2,
       HnswRowStage {
         table_id,
         handle,
         old_handle,
-        owner,
       },
     );
   }
@@ -82,11 +80,6 @@ pub(crate) async fn flush_hnsw<B: KvClient>(
         continue;
       };
       let prefix = entry.index.logical_prefix().to_vec();
-      let group_owner = group
-        .pending_li
-        .iter()
-        .find_map(|pending| pending.owner)
-        .or(usage.owner);
       let result: PgResult<()> = async {
         let col_id = entry.col_id;
         let sync_cx = MarkerSyncCx {
@@ -97,6 +90,11 @@ pub(crate) async fn flush_hnsw<B: KvClient>(
         };
         let mut need_flush = false;
         for pending in dedup_pending_li(&group.pending_li) {
+          let before_ts = engine
+            .backend
+            .tso()
+            .await
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
           need_flush |= sync_cx
             .sync(&mut entry.index, col_id, group.key, &pending.handle)
             .await?;
@@ -107,9 +105,9 @@ pub(crate) async fn flush_hnsw<B: KvClient>(
                 kind: SidecarKind::Hnsw,
                 prefix: &prefix,
                 key_li: &changed,
-                owner: group_owner,
                 org_id: usage.org_id,
                 db_id: usage.db_id,
+                before_ts,
                 commit_ts: usage.commit_ts,
                 budget,
               })
@@ -118,6 +116,11 @@ pub(crate) async fn flush_hnsw<B: KvClient>(
           }
         }
         if need_flush {
+          let before_ts = engine
+            .backend
+            .tso()
+            .await
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
           while entry
             .index
             .flush_delta(HNSW_FLUSH_BATCH, budget)
@@ -132,9 +135,9 @@ pub(crate) async fn flush_hnsw<B: KvClient>(
                 kind: SidecarKind::Hnsw,
                 prefix: &prefix,
                 key_li: &changed,
-                owner: group_owner,
                 org_id: usage.org_id,
                 db_id: usage.db_id,
+                before_ts,
                 commit_ts: usage.commit_ts,
                 budget,
               })

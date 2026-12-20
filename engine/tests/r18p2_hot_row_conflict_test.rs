@@ -134,9 +134,18 @@ impl KvIdentity for ConflictClient {
 
 impl KvTxnRpc for ConflictClient {
   async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    // Only user row writes include a `usage_owner_key` (`b'u'` prefix); this
-    // skips table-lock grant prewrites handled in `lock_table/exec.rs`.
-    let is_row_write = req.mutation_li.iter().any(|m| m.key.starts_with(b"u"));
+    // Only user table row writes (`t<phys_table_id>=1024+>_r...`) trigger
+    // injected conflicts; this skips table-lock grant prewrites handled in
+    // `lock_table/exec.rs`.
+    let is_row_write = req.mutation_li.iter().any(|m| {
+      if m.key.len() < 11 || m.key[0] != b't' || &m.key[9..11] != b"_r" {
+        return false;
+      }
+      let mut buf = [0_u8; 8];
+      buf.copy_from_slice(&m.key[1..9]);
+      let table_id = (u64::from_be_bytes(buf) ^ (1_u64 << 63)) as i64;
+      table_id >= 1024
+    });
     let inject = {
       let mut state = self.state.borrow_mut();
       if is_row_write {

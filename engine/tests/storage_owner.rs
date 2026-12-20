@@ -2,13 +2,12 @@
 
 mod support;
 
-use std::{error, rc::Rc};
+use std::{error, rc::Rc, thread, time::Duration};
 
 use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling, Tso, UserId};
 use anydb_pg_engine::{AnyDbBuilder, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
-use anydb_store::usage_owner_prefix;
 use anydb_usage::{HOUR_MS, StoragePeriod, StorageUsage, UsageOwner};
 use hio::{MockRuntime, time::try_set_wall_clock_us};
 use hio_sync::AbortSource;
@@ -20,6 +19,20 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 const MINUTE_MS: u64 = 60_000;
 const MOCK_BASE_MS: u64 = 1_000_000;
 
+fn test_cfg() -> AnyDbConfig {
+  AnyDbConfig {
+    usage_flush_interval_ms: 1,
+    ..AnyDbConfig::default()
+  }
+}
+
+async fn flush_tick(instance: &mut support::MockInstance) -> Result<(), Box<dyn error::Error>> {
+  instance.infra_tick().await?;
+  thread::sleep(Duration::from_millis(2));
+  instance.infra_tick().await?;
+  Ok(())
+}
+
 fn clock_ms(ms: u64) {
   try_set_wall_clock_us(ms * 1_000).expect("wall clock");
 }
@@ -28,7 +41,16 @@ fn sql<T>(out: PgResult<T>) -> Result<T, Box<dyn error::Error>> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 
-fn owner(org_id: anydb_base::OrgId, db_id: anydb_base::DatabaseId, user: u64) -> UsageOwner {
+fn db_owner(org_id: anydb_base::OrgId, db_id: anydb_base::DatabaseId) -> UsageOwner {
+  UsageOwner {
+    org_id,
+    engine: EngineKind::Pg,
+    db_id,
+    user_id: None,
+  }
+}
+
+fn user_owner(org_id: anydb_base::OrgId, db_id: anydb_base::DatabaseId, user: u64) -> UsageOwner {
   UsageOwner {
     org_id,
     engine: EngineKind::Pg,
@@ -52,7 +74,7 @@ struct Outcome {
 
 async fn gib_scenario() -> Result<Outcome, Box<dyn error::Error>> {
   clock_ms(10 * HOUR_MS);
-  let mut instance = support::new_instance(AnyDbConfig::default()).await?;
+  let mut instance = support::new_instance(test_cfg()).await?;
   let engine = instance.engine_handle();
   let cluster = engine.sim_cluster().ok_or("simulator cluster missing")?;
   cluster.advance_physical_ms(10 * HOUR_MS - MOCK_BASE_MS);
@@ -89,7 +111,7 @@ async fn gib_scenario() -> Result<Outcome, Box<dyn error::Error>> {
   )?;
   cluster.advance_physical_ms(30 * MINUTE_MS);
   clock_ms(11 * HOUR_MS);
-  instance.infra_tick().await?;
+  flush_tick(&mut instance).await?;
   let store = instance.engine().usage_store()?;
   let period = StoragePeriod {
     begin_hour: 10,
@@ -97,10 +119,10 @@ async fn gib_scenario() -> Result<Outcome, Box<dyn error::Error>> {
     confirmed_until_hour: 11,
   };
   let first = store
-    .storage_usage(owner(org.org_id, db.db_id, 101), period, budget, &token)
+    .storage_usage(db_owner(org.org_id, db.db_id), period, budget, &token)
     .await?;
   let second = store
-    .storage_usage(owner(org.org_id, db.db_id, 102), period, budget, &token)
+    .storage_usage(user_owner(org.org_id, db.db_id, 102), period, budget, &token)
     .await?;
   drop(session_a);
   drop(session_b);
@@ -113,7 +135,7 @@ async fn scenario(
   after_write: AfterWrite,
 ) -> Result<Outcome, Box<dyn error::Error>> {
   clock_ms(10 * HOUR_MS);
-  let mut instance = support::new_instance(AnyDbConfig::default()).await?;
+  let mut instance = support::new_instance(test_cfg()).await?;
   let engine = instance.engine_handle();
   let cluster = engine.sim_cluster().ok_or("simulator cluster missing")?;
   cluster.advance_physical_ms(10 * HOUR_MS - MOCK_BASE_MS);
@@ -175,7 +197,7 @@ async fn scenario(
   };
   cluster.advance_physical_ms(tail_ms);
   clock_ms(11 * HOUR_MS);
-  instance.infra_tick().await?;
+  flush_tick(&mut instance).await?;
   let store = instance.engine().usage_store()?;
   let period = StoragePeriod {
     begin_hour: 10,
@@ -183,16 +205,16 @@ async fn scenario(
     confirmed_until_hour: 11,
   };
   let first = store
-    .storage_usage(owner(org.org_id, db.db_id, 101), period, budget, &token)
+    .storage_usage(db_owner(org.org_id, db.db_id), period, budget, &token)
     .await?;
   let second = store
-    .storage_usage(owner(org.org_id, db.db_id, 102), period, budget, &token)
+    .storage_usage(user_owner(org.org_id, db.db_id, 102), period, budget, &token)
     .await?;
   // A second flush must not bill or replay the same transitions twice.
-  instance.infra_tick().await?;
+  flush_tick(&mut instance).await?;
   assert_eq!(
     store
-      .storage_usage(owner(org.org_id, db.db_id, 101), period, budget, &token)
+      .storage_usage(db_owner(org.org_id, db.db_id), period, budget, &token)
       .await?,
     first
   );
@@ -248,7 +270,7 @@ fn index_bytes_follow_the_row_owner() -> TestResult {
 fn rollback_does_not_bill_storage() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     clock_ms(10 * HOUR_MS);
-    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
+    let mut instance = support::new_instance(test_cfg()).await?;
     let engine = instance.engine_handle();
     let cluster = engine.sim_cluster().ok_or("simulator cluster missing")?;
     cluster.advance_physical_ms(10 * HOUR_MS - MOCK_BASE_MS);
@@ -270,11 +292,11 @@ fn rollback_does_not_bill_storage() -> TestResult {
     }
     cluster.advance_physical_ms(HOUR_MS);
     clock_ms(11 * HOUR_MS);
-    instance.infra_tick().await?;
+    flush_tick(&mut instance).await?;
     let store = instance.engine().usage_store()?;
     let usage = store
       .storage_usage(
-        owner(org.org_id, db.db_id, 101),
+        db_owner(org.org_id, db.db_id),
         StoragePeriod {
           begin_hour: 10,
           end_hour: 11,
@@ -312,7 +334,7 @@ fn truncate_and_drop_table_charge_the_original_owner() -> TestResult {
 fn multi_page_owner_records_are_cleared_by_drop_table() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     clock_ms(10 * HOUR_MS);
-    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
+    let mut instance = support::new_instance(test_cfg()).await?;
     let engine = instance.engine_handle();
     let cluster = engine.sim_cluster().ok_or("simulator cluster missing")?;
     cluster.advance_physical_ms(10 * HOUR_MS - MOCK_BASE_MS);
@@ -349,23 +371,22 @@ fn multi_page_owner_records_are_cleared_by_drop_table() -> TestResult {
         .await,
     )?;
     let codec = cluster.codec("anydb").map_err(|err| format!("{err}"))?;
-    let owner_prefix = codec.pack_key(&usage_owner_prefix(&[]));
-    let mut owner_end = owner_prefix.clone();
-    *owner_end.last_mut().ok_or("empty owner prefix")? += 1;
+    let owner_prefix = codec.pack_key(b"u");
+    let owner_end = codec.pack_key(b"v");
     let ts = cluster.tso_one();
     assert!(
       cluster
         .scan_range(&owner_prefix, &owner_end, ts, 1)
         .is_empty(),
-      "drop table must clear every owner record page"
+      "drop table and DML must write zero b'u' owner keys"
     );
     cluster.advance_physical_ms(30 * MINUTE_MS);
     clock_ms(11 * HOUR_MS);
-    instance.infra_tick().await?;
+    flush_tick(&mut instance).await?;
     let store = instance.engine().usage_store()?;
     let usage = store
       .storage_usage(
-        owner(org.org_id, db.db_id, 101),
+        db_owner(org.org_id, db.db_id),
         StoragePeriod {
           begin_hour: 10,
           end_hour: 11,
@@ -416,7 +437,7 @@ fn drop_database_charges_the_original_owner_until_drop() -> TestResult {
 fn restart_does_not_double_bill_storage() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     clock_ms(10 * HOUR_MS);
-    let cfg = AnyDbConfig::default();
+    let cfg = test_cfg();
     let mut instance = support::new_instance(cfg.clone()).await?;
     let engine = instance.engine_handle();
     let cluster = engine.sim_cluster().ok_or("simulator cluster missing")?;
@@ -437,7 +458,7 @@ fn restart_does_not_double_bill_storage() -> TestResult {
     }
     cluster.advance_physical_ms(HOUR_MS);
     clock_ms(11 * HOUR_MS);
-    instance.infra_tick().await?;
+    flush_tick(&mut instance).await?;
     let period = StoragePeriod {
       begin_hour: 10,
       end_hour: 11,
@@ -446,7 +467,7 @@ fn restart_does_not_double_bill_storage() -> TestResult {
     let before = instance
       .engine()
       .usage_store()?
-      .storage_usage(owner(org.org_id, db.db_id, 101), period, budget, &token)
+      .storage_usage(db_owner(org.org_id, db.db_id), period, budget, &token)
       .await?;
     drop(session);
     instance.shutdown().await?;
@@ -454,11 +475,11 @@ fn restart_does_not_double_bill_storage() -> TestResult {
     let mut restarted: support::MockInstance = AnyDbBuilder::new(cfg)
       .build_with_engine(engine2, Tso::ZERO, Rc::new(cluster))
       .await?;
-    restarted.infra_tick().await?;
+    flush_tick(&mut restarted).await?;
     let after = restarted
       .engine()
       .usage_store()?
-      .storage_usage(owner(org.org_id, db.db_id, 101), period, budget, &token)
+      .storage_usage(db_owner(org.org_id, db.db_id), period, budget, &token)
       .await?;
     assert_eq!(after, before);
     restarted.shutdown().await?;
@@ -469,7 +490,7 @@ fn restart_does_not_double_bill_storage() -> TestResult {
 
 async fn db_drop_scenario(drop_at_half_hour: bool) -> Result<Outcome, Box<dyn error::Error>> {
   clock_ms(10 * HOUR_MS);
-  let mut instance = support::new_instance(AnyDbConfig::default()).await?;
+  let mut instance = support::new_instance(test_cfg()).await?;
   let engine = instance.engine_handle();
   let cluster = engine.sim_cluster().ok_or("simulator cluster missing")?;
   cluster.advance_physical_ms(10 * HOUR_MS - MOCK_BASE_MS);
@@ -510,7 +531,7 @@ async fn db_drop_scenario(drop_at_half_hour: bool) -> Result<Outcome, Box<dyn er
   };
   cluster.advance_physical_ms(tail_ms);
   clock_ms(11 * HOUR_MS);
-  instance.infra_tick().await?;
+  flush_tick(&mut instance).await?;
   let store = instance.engine().usage_store()?;
   let period = StoragePeriod {
     begin_hour: 10,
@@ -518,10 +539,10 @@ async fn db_drop_scenario(drop_at_half_hour: bool) -> Result<Outcome, Box<dyn er
     confirmed_until_hour: 11,
   };
   let first = store
-    .storage_usage(owner(org.org_id, db.db_id, 101), period, budget, &token)
+    .storage_usage(db_owner(org.org_id, db.db_id), period, budget, &token)
     .await?;
   let second = store
-    .storage_usage(owner(org.org_id, db.db_id, 102), period, budget, &token)
+    .storage_usage(user_owner(org.org_id, db.db_id, 102), period, budget, &token)
     .await?;
   drop(session);
   drop(admin);

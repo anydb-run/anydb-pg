@@ -140,7 +140,6 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
     0
   };
   if is_partitioned {
-    let mut gin_commit_ts = None;
     for target_meta in target_meta_li {
       if target_meta.table_id == table_meta.table_id {
         continue;
@@ -155,6 +154,11 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
         })?)
       } else {
         None
+      };
+      let hnsw_before_ts = if is_hnsw {
+        engine.store.tso.tso().await.map_err(store_diag)?
+      } else {
+        0
       };
       let report = build_one(BuildReq {
         engine,
@@ -199,9 +203,6 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
           .await
           .map_err(store_diag)?;
       }
-      if is_gin && gin_registrable {
-        gin_commit_ts = Some(report.commit_ts);
-      }
       if is_hnsw {
         let prefix = anydb_index::index_prefix(
           table_meta.phys_table_id,
@@ -213,9 +214,9 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
           .reconcile_sidecar_usage(SidecarReconcileReq {
             kind: SidecarKind::Hnsw,
             prefix: &prefix,
-            owner: auth.user_id.map(UserId::get),
             org_id: auth.org_id,
             db_id: auth.db_id,
+            before_ts: hnsw_before_ts,
             commit_ts: report.commit_ts,
             budget,
           })
@@ -231,18 +232,6 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
         embed.meta = report.meta.clone();
       }
       engine.evict_table_store(&report.meta);
-    }
-    if gin_commit_ts.is_some() {
-      let prefix = anydb_index::index_prefix(
-        table_meta.phys_table_id,
-        new_index.index_id,
-        table_meta.scope_id,
-      )
-      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-      engine
-        .mark_sidecar_prefix_li(&[prefix], budget)
-        .await
-        .map_err(store_diag)?;
     }
     // The parent holds the registrable descriptor; children hold non-registrable
     // copies written by the executor above.
@@ -338,6 +327,11 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
     return Ok(());
   }
 
+  let hnsw_before_ts = if is_hnsw {
+    engine.store.tso.tso().await.map_err(store_diag)?
+  } else {
+    0
+  };
   let report = build_one(BuildReq {
     engine,
     auth,
@@ -396,24 +390,12 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
       .reconcile_sidecar_usage(SidecarReconcileReq {
         kind: SidecarKind::Hnsw,
         prefix: &prefix,
-        owner: auth.user_id.map(UserId::get),
         org_id: auth.org_id,
         db_id: auth.db_id,
+        before_ts: hnsw_before_ts,
         commit_ts: report.commit_ts,
         budget,
       })
-      .await
-      .map_err(store_diag)?;
-  }
-  if is_gin && gin_registrable {
-    let prefix = anydb_index::index_prefix(
-      report.meta.phys_table_id,
-      new_index.index_id,
-      report.meta.scope_id,
-    )
-    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-    engine
-      .mark_sidecar_prefix_li(&[prefix], budget)
       .await
       .map_err(store_diag)?;
   }

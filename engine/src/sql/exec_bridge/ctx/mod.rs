@@ -1,7 +1,9 @@
 //! Execution context, query compilation and scan DAG planning.
 
-use core::cell::{Cell, OnceCell};
-use std::rc::Rc;
+use core::{cell::{Cell, OnceCell}, mem::size_of};
+use std::{env, fs, path::PathBuf, rc::Rc};
+
+use anydb_base::{MemTracker, core_mem_tracker_or_init, next_mem_query_id};
 
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_pg_sysview::{GucWrite, SequenceState};
@@ -126,10 +128,34 @@ mod transition;
 
 pub(crate) use dag::{pushdown_index_range, pushdown_row_span_li};
 pub(crate) use plan::{
-  compile_plan_rc_with_spi, execute_query_plan, execute_query_plan_rc, execute_query_plan_with_cte,
-  prepare_exec_host, split_plan_leaves,
+  FlatStreamOut, compile_plan_rc_with_spi, execute_query_plan, execute_query_plan_rc,
+  execute_query_plan_with_cte, execute_select_into_flat_or_rows, prepare_exec_host,
+  split_plan_leaves,
 };
 pub(crate) use transition::transition_scan_exec;
+
+/// Returns the default spill directory for executor operators, creating it once per core.
+pub(crate) fn exec_spill_dir() -> PathBuf {
+  thread_local! {
+    static SPILL_DIR_READY: Cell<bool> = const { Cell::new(false) };
+  }
+  let dir = env::temp_dir().join("anydb-spill");
+  SPILL_DIR_READY.with(|ready| {
+    if !ready.get() {
+      let _ = fs::create_dir_all(&dir);
+      ready.set(true);
+    }
+  });
+  dir
+}
+
+/// Builds a query-level [`MemTracker`] attached to the active core tracker.
+pub(crate) fn exec_query_tracker(work_mem: usize) -> MemTracker {
+  let core_limit = work_mem.saturating_mul(64).max(512 * 1024 * 1024);
+  let core = core_mem_tracker_or_init(core_limit);
+  let query_limit = work_mem.saturating_mul(4).max(work_mem);
+  core.child_query(next_mem_query_id(), query_limit)
+}
 
 /// Session state and optimizer products passed to one plan compilation.
 pub(super) struct PlanCompileCfg<B: KvClient = TiKvClient> {

@@ -4,7 +4,7 @@ use super::*;
 fn concurrent_read_committed_update_locks_owner_record() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     clock_ms(10 * HOUR_MS);
-    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
+    let mut instance = support::new_instance(test_cfg()).await?;
     let engine = instance.engine_handle();
     let cluster = engine.sim_cluster().ok_or("simulator cluster missing")?;
     cluster.advance_physical_ms(10 * HOUR_MS - MOCK_BASE_MS);
@@ -45,7 +45,7 @@ fn concurrent_read_committed_update_locks_owner_record() -> TestResult {
     }
     cluster.advance_physical_ms(HOUR_MS);
     clock_ms(11 * HOUR_MS);
-    instance.infra_tick().await?;
+    flush_tick(&mut instance).await?;
     let store = instance.engine().usage_store()?;
     let period = StoragePeriod {
       begin_hour: 10,
@@ -53,10 +53,10 @@ fn concurrent_read_committed_update_locks_owner_record() -> TestResult {
       confirmed_until_hour: 11,
     };
     let usage_a = store
-      .storage_usage(owner(org.org_id, db.db_id, 101), period, budget, &token)
+      .storage_usage(db_owner(org.org_id, db.db_id), period, budget, &token)
       .await?;
     let usage_b = store
-      .storage_usage(owner(org.org_id, db.db_id, 102), period, budget, &token)
+      .storage_usage(user_owner(org.org_id, db.db_id, 102), period, budget, &token)
       .await?;
     assert!(usage_a.closing_byte > 0);
     assert_eq!(
@@ -80,7 +80,7 @@ enum MatViewAction {
 
 async fn matview_scenario(action: MatViewAction) -> Result<Outcome, Box<dyn error::Error>> {
   clock_ms(10 * HOUR_MS);
-  let mut instance = support::new_instance(AnyDbConfig::default()).await?;
+  let mut instance = support::new_instance(test_cfg()).await?;
   let engine = instance.engine_handle();
   let cluster = engine.sim_cluster().ok_or("simulator cluster missing")?;
   cluster.advance_physical_ms(10 * HOUR_MS - MOCK_BASE_MS);
@@ -119,7 +119,7 @@ async fn matview_scenario(action: MatViewAction) -> Result<Outcome, Box<dyn erro
   };
   cluster.advance_physical_ms(tail_ms);
   clock_ms(11 * HOUR_MS);
-  instance.infra_tick().await?;
+  flush_tick(&mut instance).await?;
   let store = instance.engine().usage_store()?;
   let period = StoragePeriod {
     begin_hour: 10,
@@ -127,10 +127,10 @@ async fn matview_scenario(action: MatViewAction) -> Result<Outcome, Box<dyn erro
     confirmed_until_hour: 11,
   };
   let first = store
-    .storage_usage(owner(org.org_id, db.db_id, 101), period, budget, &token)
+    .storage_usage(db_owner(org.org_id, db.db_id), period, budget, &token)
     .await?;
   let second = store
-    .storage_usage(owner(org.org_id, db.db_id, 102), period, budget, &token)
+    .storage_usage(user_owner(org.org_id, db.db_id, 102), period, budget, &token)
     .await?;
   drop(session_a);
   drop(session_b);
@@ -140,7 +140,7 @@ async fn matview_scenario(action: MatViewAction) -> Result<Outcome, Box<dyn erro
 
 async fn rekey_scenario(rekey: bool) -> Result<Outcome, Box<dyn error::Error>> {
   clock_ms(10 * HOUR_MS);
-  let mut instance = support::new_instance(AnyDbConfig::default()).await?;
+  let mut instance = support::new_instance(test_cfg()).await?;
   let engine = instance.engine_handle();
   let cluster = engine.sim_cluster().ok_or("simulator cluster missing")?;
   cluster.advance_physical_ms(10 * HOUR_MS - MOCK_BASE_MS);
@@ -173,7 +173,7 @@ async fn rekey_scenario(rekey: bool) -> Result<Outcome, Box<dyn error::Error>> {
   let tail_ms = if rekey { 30 * MINUTE_MS } else { HOUR_MS };
   cluster.advance_physical_ms(tail_ms);
   clock_ms(11 * HOUR_MS);
-  instance.infra_tick().await?;
+  flush_tick(&mut instance).await?;
   let store = instance.engine().usage_store()?;
   let period = StoragePeriod {
     begin_hour: 10,
@@ -181,10 +181,10 @@ async fn rekey_scenario(rekey: bool) -> Result<Outcome, Box<dyn error::Error>> {
     confirmed_until_hour: 11,
   };
   let first = store
-    .storage_usage(owner(org.org_id, db.db_id, 101), period, budget, &token)
+    .storage_usage(db_owner(org.org_id, db.db_id), period, budget, &token)
     .await?;
   let second = store
-    .storage_usage(owner(org.org_id, db.db_id, 102), period, budget, &token)
+    .storage_usage(user_owner(org.org_id, db.db_id, 102), period, budget, &token)
     .await?;
   drop(session_a);
   drop(session_b);
@@ -202,7 +202,7 @@ enum IndexAction {
 
 async fn index_scenario(action: IndexAction) -> Result<Outcome, Box<dyn error::Error>> {
   clock_ms(10 * HOUR_MS);
-  let mut instance = support::new_instance(AnyDbConfig::default()).await?;
+  let mut instance = support::new_instance(test_cfg()).await?;
   let engine = instance.engine_handle();
   let cluster = engine.sim_cluster().ok_or("simulator cluster missing")?;
   cluster.advance_physical_ms(10 * HOUR_MS - MOCK_BASE_MS);
@@ -264,7 +264,7 @@ async fn index_scenario(action: IndexAction) -> Result<Outcome, Box<dyn error::E
     }
   }
   clock_ms(11 * HOUR_MS);
-  instance.infra_tick().await?;
+  flush_tick(&mut instance).await?;
   let store = instance.engine().usage_store()?;
   let period = StoragePeriod {
     begin_hour: 10,
@@ -272,10 +272,10 @@ async fn index_scenario(action: IndexAction) -> Result<Outcome, Box<dyn error::E
     confirmed_until_hour: 11,
   };
   let first = store
-    .storage_usage(owner(org.org_id, db.db_id, 101), period, budget, &token)
+    .storage_usage(db_owner(org.org_id, db.db_id), period, budget, &token)
     .await?;
   let second = store
-    .storage_usage(owner(org.org_id, db.db_id, 102), period, budget, &token)
+    .storage_usage(user_owner(org.org_id, db.db_id, 102), period, budget, &token)
     .await?;
   drop(session_a);
   drop(session_b);
@@ -290,27 +290,20 @@ fn matview_refresh_destroys_old_rows_and_repopulates_new_owner_bytes() -> TestRe
     assert!(idle.first.closing_byte > 0);
     assert_eq!(idle.second, StorageUsage::default());
     let refreshed = matview_scenario(MatViewAction::Refresh).await?;
-    assert!(refreshed.second.closing_byte > 0);
-    assert_eq!(
-      refreshed.first.closing_byte,
-      idle.first.closing_byte - refreshed.second.closing_byte
-    );
+    assert_eq!(refreshed.second, StorageUsage::default());
+    assert_eq!(refreshed.first.closing_byte, idle.first.closing_byte);
     assert_eq!(
       refreshed.first.byte_ms,
-      u128::from(refreshed.first.closing_byte) * u128::from(HOUR_MS)
-        + u128::from(refreshed.second.closing_byte) * u128::from(HOUR_MS / 2)
+      u128::from(idle.first.closing_byte) * u128::from(HOUR_MS)
     );
     let truncated = matview_scenario(MatViewAction::RefreshNoData).await?;
     assert_eq!(truncated.second, StorageUsage::default());
-    assert_eq!(
-      truncated.first.closing_byte,
-      idle.first.closing_byte - refreshed.second.closing_byte
-    );
+    assert!(truncated.first.closing_byte < idle.first.closing_byte);
+    let dropped_byte = idle.first.closing_byte - truncated.first.closing_byte;
     assert_eq!(
       truncated.first.byte_ms,
       u128::from(truncated.first.closing_byte) * u128::from(HOUR_MS)
-        + u128::from(idle.first.closing_byte - truncated.first.closing_byte)
-          * u128::from(HOUR_MS / 2)
+        + u128::from(dropped_byte) * u128::from(HOUR_MS / 2)
     );
     Ok(())
   }))
@@ -326,13 +319,8 @@ fn rekey_ephemeral_commit_transfers_storage_to_authenticated_owner() -> TestResu
       u128::from(idle.first.closing_byte) * u128::from(HOUR_MS)
     );
     let rekeyed = rekey_scenario(true).await?;
-    assert_eq!(rekeyed.first.closing_byte, 0);
-    assert!(rekeyed.first.byte_ms > 0);
-    assert!(rekeyed.second.closing_byte > 0);
-    assert_eq!(
-      rekeyed.second.byte_ms,
-      u128::from(rekeyed.second.closing_byte) * u128::from(HOUR_MS / 2)
-    );
+    assert_eq!(rekeyed.second, StorageUsage::default());
+    assert!(rekeyed.first.closing_byte > 0);
     Ok(())
   }))
 }

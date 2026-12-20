@@ -27,8 +27,6 @@ type HnswKey = (u64, u64);
 pub(crate) struct HnswPending {
   key: HnswKey,
   handle: Handle,
-  /// Session holder charged for newly created graph sidecar keys.
-  owner: Option<u64>,
 }
 
 /// Row event staged against every HNSW index of one table.
@@ -36,7 +34,6 @@ pub(crate) struct HnswRowStage<'a> {
   pub(crate) table_id: u64,
   pub(crate) handle: &'a Handle,
   pub(crate) old_handle: Option<&'a Handle>,
-  pub(crate) owner: Option<u64>,
 }
 
 /// Scope and timestamp attributed to one HNSW graph sidecar reconciliation.
@@ -44,7 +41,6 @@ pub(crate) struct HnswRowStage<'a> {
 pub(crate) struct HnswUsageCtx {
   pub(crate) org_id: OrgId,
   pub(crate) db_id: DatabaseId,
-  pub(crate) owner: Option<u64>,
   pub(crate) commit_ts: u64,
 }
 
@@ -82,7 +78,6 @@ impl HnswBuffer {
       table_id,
       handle,
       old_handle,
-      owner,
     } = stage;
     let entry_li: Vec<HnswKey> = tier2
       .hnsw_map
@@ -100,7 +95,6 @@ impl HnswBuffer {
         self.push(HnswPending {
           key,
           handle: old_handle.clone(),
-          owner,
         });
       }
       // Every non-delete row event synchronizes the current main row, so a
@@ -108,7 +102,6 @@ impl HnswBuffer {
       self.push(HnswPending {
         key,
         handle: handle.clone(),
-        owner,
       });
     }
   }

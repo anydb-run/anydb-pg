@@ -108,7 +108,9 @@ pub(crate) async fn prepare_query_stream_rc<B: KvClient>(
     .with_effect(Rc::clone(&ctx.effect))
     .with_max_row(init.max_row)
     .with_work_mem(work_mem)
-    .with_spill_work_mem(work_mem);
+    .with_spill_work_mem(work_mem)
+    .with_spill_dir(ctx::exec_spill_dir())
+    .with_query_tracker(ctx::exec_query_tracker(work_mem));
   exec_ctx.now_micro = ctx.stmt_now_micro;
   if let Some(host) = sys_host {
     exec_ctx = exec_ctx.with_sys_host(host);

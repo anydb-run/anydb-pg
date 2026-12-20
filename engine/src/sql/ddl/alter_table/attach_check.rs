@@ -363,6 +363,11 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
     let child_index_id = child_idx.index_id;
     let child_is_hnsw = matches!(child_idx.kind, IndexKind::Hnsw { .. });
     let mut child_gin_registrable = false;
+    let hnsw_before_ts = if child_is_hnsw {
+      engine.store.tso.tso().await.map_err(store_diag)?
+    } else {
+      0
+    };
     let report = match &child_idx.kind {
       IndexKind::Gin { raw } => {
         let (registrable, tokenizer) = match catalog_store::decode_gin_kind_raw(raw)
@@ -462,31 +467,27 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
         return Err(pg_error(err.sqlstate(), err.to_string()));
       }
     };
-    if child_is_hnsw || child_gin_registrable {
+    if child_is_hnsw {
       let prefix = anydb_index::index_prefix(
         parent_meta.phys_table_id,
         child_index_id,
         parent_meta.scope_id,
       )
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-      let kind = if child_is_hnsw {
-        SidecarKind::Hnsw
-      } else {
-        SidecarKind::Gin
-      };
       engine
         .reconcile_sidecar_usage(SidecarReconcileReq {
-          kind,
+          kind: SidecarKind::Hnsw,
           prefix: &prefix,
-          owner: auth.user_id.map(UserId::get),
           org_id: auth.org_id,
           db_id: auth.db_id,
+          before_ts: hnsw_before_ts,
           commit_ts: report.commit_ts,
           budget,
         })
         .await
         .map_err(store_diag)?;
     }
+    let _ = child_gin_registrable;
     child_embed.meta = report.meta;
     if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
       auth.org_id,

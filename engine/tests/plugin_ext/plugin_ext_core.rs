@@ -23,7 +23,7 @@ use anydb_plugin_spi::{
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 
-use crate::{support, support::BuildMock as _};
+use crate::support::BuildMock as _;
 
 #[path = "../plugin_ext_suite/mod.rs"]
 mod plugin_ext_suite;

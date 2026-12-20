@@ -503,26 +503,6 @@ pub(super) async fn exec_create_index<B: KvClient>(
     table_id: table_meta.table_id.get(),
     armed: false,
   };
-  let sidecar_prefix = if is_gin && gin_registrable {
-    Some(
-      anydb_index::index_prefix(
-        table_meta.phys_table_id,
-        new_index.index_id,
-        table_meta.scope_id,
-      )
-      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?,
-    )
-  } else {
-    None
-  };
-  let mut sidecar_marked = false;
-  if !target_meta_li.is_empty()
-    && let Some(prefix) = sidecar_prefix.as_deref()
-  {
-    let mut guard = txn_rc.lock().await;
-    guard.mark_sidecar_prefix(prefix).map_err(store_diag)?;
-    sidecar_marked = true;
-  }
   if is_gin && gin_registrable {
     register_gin_index(
       engine,
@@ -623,14 +603,6 @@ pub(super) async fn exec_create_index<B: KvClient>(
   })
   .await?;
   gin_guard.armed = false;
-  if let Some(prefix) = sidecar_prefix
-    && !sidecar_marked
-  {
-    engine
-      .mark_sidecar_prefix_li(&[prefix], budget)
-      .await
-      .map_err(store_diag)?;
-  }
 
   Ok(())
 }

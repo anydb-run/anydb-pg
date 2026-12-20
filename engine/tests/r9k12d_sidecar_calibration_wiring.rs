@@ -1,4 +1,4 @@
-//! Creation-time sidecar calibration markers and background shard calibration.
+//! Zero `b'u'` owner/marker keys on GIN and HNSW creation and updates.
 
 mod support;
 
@@ -12,22 +12,15 @@ use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
-use anydb_store::{
-  USAGE_OWNER_PREFIX, USAGE_SIDECAR_MARKER_VALUE, decode_usage_owner, usage_owner_prefix,
-  usage_sidecar_marker_key,
-};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 type TestError = Box<dyn error::Error>;
 type TestResult = Result<(), TestError>;
 type RawRow = (Vec<u8>, Vec<u8>);
-type RawDelete = (Vec<u8>, Option<Vec<u8>>);
 type TestEngine = (Rc<support::MockEngine>, MockCluster, KeyspaceCodec);
 
-fn engine_and_cluster(
-  cfg: &AnyDbConfig,
-) -> Result<TestEngine, TestError> {
+fn engine_and_cluster(cfg: &AnyDbConfig) -> Result<TestEngine, TestError> {
   let (engine, cluster) = support::engine_parts(cfg).map_err(|err| err.to_string())?;
   let codec = support::resolve_keyspace(&cluster, cfg).map_err(|err| err.to_string())?;
   Ok((Rc::new(engine), cluster, codec))
@@ -58,26 +51,11 @@ fn scan_raw(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u8]) -> Vec<
     .collect()
 }
 
-fn marker_present(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u8]) -> bool {
-  cluster
-    .get_value(
-      &codec.pack_key(&usage_sidecar_marker_key(prefix)),
-      cluster.tso_one(),
-    )
-    .is_some_and(|raw| raw == USAGE_SIDECAR_MARKER_VALUE)
-}
-
-fn remove_ownership(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u8]) -> TestResult {
-  let mut pair_li: Vec<RawDelete> =
-    scan_raw(cluster, codec, &usage_owner_prefix(prefix))
-      .into_iter()
-      .map(|(key, _)| (codec.pack_key(&key), None))
-      .collect();
-  pair_li.push((codec.pack_key(&usage_sidecar_marker_key(prefix)), None));
-  let start_ts = cluster.tso_one();
-  let commit_ts = cluster.tso_one();
-  cluster.commit_write(pair_li, start_ts, commit_ts, 0);
-  Ok(())
+fn assert_no_owner_keys(cluster: &MockCluster, codec: &KeyspaceCodec) {
+  assert!(
+    scan_raw(cluster, codec, b"u").is_empty(),
+    "zero b'u' owner or marker keys may be persisted"
+  );
 }
 
 fn index_target(
@@ -105,20 +83,8 @@ fn index_target(
   Ok((meta, prefix))
 }
 
-fn owner_record_cnt(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u8]) -> usize {
-  scan_raw(cluster, codec, &usage_owner_prefix(prefix))
-    .into_iter()
-    .filter(|(key, value)| {
-      let Some(actual) = key.strip_prefix(&[USAGE_OWNER_PREFIX]) else {
-        return false;
-      };
-      actual.starts_with(prefix) && decode_usage_owner(value).is_some()
-    })
-    .count()
-}
-
 #[test]
-fn r9k12d_gin_creation_marks_prefix_and_background_shards_are_idempotent() -> TestResult {
+fn r9k12d_gin_creation_and_update_emit_zero_owner_keys_and_no_prefix_scan() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
     let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
@@ -148,22 +114,15 @@ fn r9k12d_gin_creation_marks_prefix_and_background_shards_are_idempotent() -> Te
       "r9k12d_gin_t",
       "r9k12d_gin_body",
     )?;
-    assert!(
-      marker_present(&cluster, &codec, &prefix),
-      "GIN index creation writes the zero-baseline calibration marker"
-    );
-    let owned = owner_record_cnt(&cluster, &codec, &prefix);
-    assert!(owned > 0);
+    assert_no_owner_keys(&cluster, &codec);
+    assert!(!scan_raw(&cluster, &codec, &prefix).is_empty());
     assert_eq!(
       engine
         .calibrate_legacy_sidecar_li(org.org_id, db.db_id, TimeoutBudget::empty())
         .await?,
-      0,
-      "a marked prefix needs no background calibration"
+      0
     );
 
-    let _ = engine.take_storage_transition_pending();
-    remove_ownership(&cluster, &codec, &prefix)?;
     let scan_before = cluster.scan_call_cnt();
     run_sql(
       &mut session,
@@ -175,43 +134,14 @@ fn r9k12d_gin_creation_marks_prefix_and_background_shards_are_idempotent() -> Te
       2,
       "the only scans are the durable table-lock holder lookups, never the sidecar prefix"
     );
-    assert!(!marker_present(&cluster, &codec, &prefix));
-    let owned = owner_record_cnt(&cluster, &codec, &prefix);
-    let sidecar_n = scan_raw(&cluster, &codec, &prefix)
-      .into_iter()
-      .filter(|(key, _)| key.starts_with(&prefix))
-      .count();
-    assert!(
-      owned < sidecar_n,
-      "only touched sidecar keys are owned before background calibration"
-    );
-
-    assert_eq!(
-      engine
-        .calibrate_legacy_sidecar_li(org.org_id, db.db_id, TimeoutBudget::empty())
-        .await?,
-      1
-    );
-    assert!(marker_present(&cluster, &codec, &prefix));
-    assert_eq!(
-      owner_record_cnt(&cluster, &codec, &prefix),
-      sidecar_n,
-      "background shards cover every legacy sidecar key"
-    );
-    assert_eq!(
-      engine
-        .calibrate_legacy_sidecar_li(org.org_id, db.db_id, TimeoutBudget::empty())
-        .await?,
-      0,
-      "repeating the background pass after the marker is durable is a no-op"
-    );
+    assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))
 }
 
 #[cfg(feature = "pgvector")]
 #[test]
-fn r9k12d_hnsw_creation_marks_prefix_and_background_shards_are_idempotent() -> TestResult {
+fn r9k12d_hnsw_creation_writes_zero_owner_keys() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
     let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
@@ -242,41 +172,8 @@ fn r9k12d_hnsw_creation_marks_prefix_and_background_shards_are_idempotent() -> T
       "r9k12d_hnsw_t",
       "r9k12d_hnsw_emb",
     )?;
-    assert!(
-      marker_present(&cluster, &codec, &prefix),
-      "HNSW index creation writes the calibration marker"
-    );
-    let owned = owner_record_cnt(&cluster, &codec, &prefix);
-    let sidecar_n = scan_raw(&cluster, &codec, &prefix)
-      .into_iter()
-      .filter(|(key, _)| {
-        key
-          .strip_prefix(prefix.as_slice())
-          .and_then(|suffix| suffix.first())
-          .is_some_and(|tag| matches!(tag, b'a' | b'v' | b'd' | b'q' | b'm' | b's' | b'h' | b'r'))
-      })
-      .count();
-    assert_eq!(owned, sidecar_n);
-    assert_eq!(
-      engine
-        .calibrate_legacy_sidecar_li(org.org_id, db.db_id, TimeoutBudget::empty())
-        .await?,
-      0
-    );
-
-    remove_ownership(&cluster, &codec, &prefix)?;
-    assert_eq!(
-      engine
-        .calibrate_legacy_sidecar_li(org.org_id, db.db_id, TimeoutBudget::empty())
-        .await?,
-      1
-    );
-    assert!(marker_present(&cluster, &codec, &prefix));
-    assert_eq!(
-      owner_record_cnt(&cluster, &codec, &prefix),
-      sidecar_n,
-      "background shards cover every legacy graph key"
-    );
+    assert_no_owner_keys(&cluster, &codec);
+    assert!(!scan_raw(&cluster, &codec, &prefix).is_empty());
     assert_eq!(
       engine
         .calibrate_legacy_sidecar_li(org.org_id, db.db_id, TimeoutBudget::empty())

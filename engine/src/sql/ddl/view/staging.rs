@@ -125,7 +125,8 @@ pub(super) async fn populate_staging_rows<B: KvClient>(
       staging_hnsw_li.push((index, hnsw.col_id));
     }
   }
-  let now_ms = tso_physical_ms(engine.store.tso.tso().await.map_err(store_diag)?);
+  let hnsw_before_ts = engine.store.tso.tso().await.map_err(store_diag)?;
+  let now_ms = tso_physical_ms(hnsw_before_ts);
   let alloc = GinDocAllocator::new(engine.catalog.auto_id.as_ref());
   let write = GinWriteKey::new(GinDocKey::new(auth.org_id, auth.db_id), now_ms, budget);
   let mut last_commit_ts = 0;
@@ -239,7 +240,6 @@ pub(super) async fn populate_staging_rows<B: KvClient>(
       > 0
     {}
   }
-  let staging_owner = auth.user_id.map(UserId::get);
   for (index, _) in &staging_hnsw_li {
     let changed = index.backend().drain_recorded();
     if changed.is_empty() {
@@ -250,9 +250,9 @@ pub(super) async fn populate_staging_rows<B: KvClient>(
         kind: SidecarKind::Hnsw,
         prefix: index.logical_prefix(),
         key_li: &changed,
-        owner: staging_owner,
         org_id: auth.org_id,
         db_id: auth.db_id,
+        before_ts: hnsw_before_ts,
         commit_ts: last_commit_ts,
         budget,
       })

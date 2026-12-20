@@ -23,6 +23,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
       };
       let mut first = Some(first);
       self.output.multi_out.clear();
+      if self.output.multi_out.capacity() > 16 {
+        self.output.multi_out.shrink_to(16);
+      }
       self.output.multi_out.reserve(stmt_li.len().max(1));
       for text in stmt_li {
         let mut meter = match first.take() {

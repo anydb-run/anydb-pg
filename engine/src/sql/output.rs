@@ -1,8 +1,44 @@
 //! Statement output buffers and portal row limits.
 
+use core::mem::size_of;
+
 use anydb_kv::KvClient;
 
 use super::{prelude::*, *};
+
+/// High-water mark for retaining session output buffer capacity (64 KiB).
+pub const OUTPUT_HIGH_WATER_BYTES: usize = 64 * 1024;
+
+/// Legacy rendered row list.
+pub type OutRowLi = Vec<Vec<Option<Vec<u8>>>>;
+
+/// Shrinks `buf` down to [`OUTPUT_HIGH_WATER_BYTES`] when its capacity exceeds it.
+#[inline]
+pub fn shrink_flat_buf(buf: &mut Vec<u8>) {
+  buf.clear();
+  if buf.capacity() > OUTPUT_HIGH_WATER_BYTES {
+    buf.shrink_to(OUTPUT_HIGH_WATER_BYTES);
+  }
+}
+
+/// Shrinks `span_li` down to the span count fitting in [`OUTPUT_HIGH_WATER_BYTES`].
+#[inline]
+pub fn shrink_flat_span_li(span_li: &mut Vec<(u32, u32)>) {
+  span_li.clear();
+  let cap = OUTPUT_HIGH_WATER_BYTES / size_of::<(u32, u32)>();
+  if span_li.capacity() > cap {
+    span_li.shrink_to(cap);
+  }
+}
+
+/// Shrinks legacy row buffers down to a bounded idle capacity.
+#[inline]
+pub fn shrink_out_row_li(row_li: &mut OutRowLi) {
+  row_li.clear();
+  if row_li.capacity() > 256 {
+    row_li.shrink_to(256);
+  }
+}
 
 impl<B: KvClient> EmbedSqlSession<B> {
   /// Flat-encodes statement rows into the output buffers.
@@ -122,9 +158,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
     self.output.col_ty_li.clear();
     self.output.col_tymod_li.clear();
     self.output.col_fmt_li.clear();
-    self.output.out_row_li.clear();
-    self.output.out_flat_buf.clear();
-    self.output.out_flat_span_li.clear();
+    shrink_out_row_li(&mut self.output.out_row_li);
+    shrink_flat_buf(&mut self.output.out_flat_buf);
+    shrink_flat_span_li(&mut self.output.out_flat_span_li);
     self.output.out_flat_row_cnt = 0;
     self.output.out_flat_col_cnt = 0;
     self.output.out_suspended = false;

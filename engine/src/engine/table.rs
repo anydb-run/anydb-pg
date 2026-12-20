@@ -1,7 +1,5 @@
 //! Table creation entry points.
 
-use anydb_catalog::IndexKind;
-
 use super::*;
 
 impl<B: KvClient> EngineCtx<B> {
@@ -86,17 +84,6 @@ impl<B: KvClient> EngineCtx<B> {
       .kv
       .register_table_with_ext(&meta, catalog_epoch, &ext_li, budget)
       .await?;
-    let prefix_li: Vec<Vec<u8>> = meta
-      .index_li
-      .iter()
-      .filter_map(|index| match &index.kind {
-        IndexKind::BTree => None,
-        IndexKind::Gin { .. } | IndexKind::Hnsw { .. } => {
-          anydb_index::index_prefix(meta.phys_table_id, index.index_id, meta.scope_id).ok()
-        }
-      })
-      .collect();
-    self.mark_sidecar_prefix_li(&prefix_li, budget).await?;
     Ok(meta)
   }
 

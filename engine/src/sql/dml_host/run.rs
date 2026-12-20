@@ -22,7 +22,10 @@ use crate::{
       host::EmbedDmlHost,
       mutate::{run_delete, run_merge, run_update},
     },
-    exec_bridge::{PgQueryProvider, check_admin_privilege, check_billing_privilege},
+    exec_bridge::{
+      PgQueryProvider, check_admin_privilege, check_billing_privilege, exec_query_tracker,
+      exec_spill_dir,
+    },
   },
 };
 
@@ -294,7 +297,9 @@ pub(super) fn exec_context<B: KvClient>(
     .with_abort(bridge.abort.clone())
     .with_effect(Rc::clone(&bridge.effect))
     .with_work_mem(work_mem)
-    .with_spill_work_mem(work_mem);
+    .with_spill_work_mem(work_mem)
+    .with_spill_dir(exec_spill_dir())
+    .with_query_tracker(exec_query_tracker(work_mem));
   ctx.now_micro = bridge.stmt_now_micro;
   if let Some(host) = sys_host {
     ctx = ctx.with_sys_host(Rc::clone(host));

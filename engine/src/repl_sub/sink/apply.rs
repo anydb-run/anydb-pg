@@ -120,7 +120,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
         table_id: meta.table_id.get(),
         handle: &write_handle,
         old_handle: None,
-        owner: self.hnsw_owner(),
       });
       let op = self
         .tier2
@@ -234,7 +233,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
         table_id: meta.table_id.get(),
         handle: &new_handle,
         old_handle: Some(&locked.parent_handle),
-        owner: self.hnsw_owner(),
       });
       let op = self
         .tier2
@@ -295,7 +293,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
         table_id: meta.table_id.get(),
         handle: &locked.parent_handle,
         old_handle: None,
-        owner: self.hnsw_owner(),
       });
       if let Some(runner) = runner.as_mut() {
         runner
@@ -377,7 +374,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
                 table_id: parent_table_id,
                 handle,
                 old_handle: None,
-                owner: self.hnsw_owner(),
               });
             }
             let op_li: Vec<GinOp> = handle_li
