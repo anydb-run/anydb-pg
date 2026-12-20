@@ -143,7 +143,7 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// A simple query is a standalone request, so its failure must end with
   /// `ReadyForQuery` and leave the wire mode idle. Extended-protocol frames
   /// discard input until the next `Sync`.
-  async fn fail_frame(&mut self, tag: u8, diag: PgDiag) -> Result<Control> {
+  pub(super) async fn fail_frame(&mut self, tag: u8, diag: PgDiag) -> Result<Control> {
     if self.mode.is_idle() && tag == b'Q' {
       if self.txn != TransactionStatus::Idle {
         self.mark_failed().await;

@@ -592,6 +592,7 @@ where
         }
         log::debug!("anydb: infra periodic usage flush failed: {err}");
       }
+      collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
     }
     // Publish as soon as the applied catalog version advances: schema
     // convergence barriers poll the lease row, so waiting for the periodic
@@ -611,6 +612,7 @@ where
       if let Err(err) = engine.publish_node_lease(infra_rpc_budget()).await {
         log::warn!("anydb: infra node lease heartbeat failed: {err}");
       }
+      collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
     }
     if now_ms.saturating_sub(last_prune_ms) >= USAGE_PRUNE_INTERVAL_MS {
       last_prune_ms = now_ms;
@@ -640,6 +642,7 @@ where
         }
       };
       if let Some(lease) = lease {
+        collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
         gc_epoch = lease.lease_epoch;
         let ts = match engine.store.tso.tso().await {
           Ok(ts) => Some(ts),
@@ -675,6 +678,7 @@ where
           {
             log::warn!("anydb: infra GC advance failed: {err}");
           }
+          collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
         }
         let stamp = GcLeaseStamp {
           keyspace_id,
@@ -687,6 +691,7 @@ where
         {
           log::warn!("anydb: infra SSI epoch GC failed: {err}");
         }
+        collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
         // Only the lease holder prunes durable usage ledgers, so a follower
         // core never races the leader's checkpoints and range deletes.
         if last_usage_sweep_ms == 0
@@ -710,12 +715,13 @@ where
             {
               log::warn!("anydb: infra usage retention sweep failed: {err}");
             }
+            collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
           }
         }
       }
+      collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
     }
     if ran_rpc {
-      collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
       cdc::drain_source_invalidation(input.source, &engine, &mut watch)?;
     }
   }

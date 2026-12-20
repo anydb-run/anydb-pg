@@ -46,6 +46,10 @@ pub struct Probe {
   pub wire_cpu_li: Vec<u64>,
   /// Frames whose wire budget was exhausted.
   pub wire_overrun_cnt: usize,
+  /// Optional 1-based `begin_wire_meter` call that fails after rolling back.
+  pub wire_meter_fail_at: Option<usize>,
+  /// Total `begin_wire_meter` calls observed.
+  pub wire_meter_call_cnt: usize,
 }
 
 thread_local! {
@@ -663,6 +667,19 @@ impl SqlSessionSpi for MockSession {
 
 impl WireCpuSpi for MockSession {
   async fn begin_wire_meter(&mut self) -> PgResult<CpuMeter> {
+    let fail = if let Some(probe) = &self.probe {
+      let mut probe = probe.borrow_mut();
+      probe.wire_meter_call_cnt += 1;
+      probe.wire_meter_fail_at == Some(probe.wire_meter_call_cnt)
+    } else {
+      false
+    };
+    if fail {
+      // Mirror `EmbedSqlSession::resolve_cpu_limit`, which rolls back and clears
+      // portals before returning the outage diagnostic.
+      self.abort_and_rollback().await?;
+      return Err(pg_error("53300", "usage queue full"));
+    }
     let limit = self
       .probe
       .as_ref()

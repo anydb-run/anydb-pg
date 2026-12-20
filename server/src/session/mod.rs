@@ -466,15 +466,40 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           // Meter frame decode, backend encoding and the real write CPU.
           // Waiting for socket readiness consumes no thread CPU, so the same
           // meter never charges network wait.
-          let mut meter = match self.session.begin_wire_meter().await {
-            Ok(meter) => meter,
-            // A policy outage is reported by the executor on the statement
-            // itself; decode still runs so the frame boundary is preserved.
-            Err(_) => CpuMeter::new(None),
-          };
-          let served = self.serve_frame(tag, &mut meter).await;
-          let exhausted = self.session.finish_wire_meter(meter);
-          let control = served?;
+          let (control, exhausted) =
+            if tag == b'X' || (self.mode.skip_until_sync() && matches!(tag, b'S' | b'H')) {
+              let mut meter = CpuMeter::new(None);
+              let control = self.serve_frame(tag, &mut meter).await?;
+              (control, false)
+            } else if self.mode.skip_until_sync() {
+              (Control::Continue, false)
+            } else {
+              match self.session.begin_wire_meter().await {
+                Ok(mut meter) => {
+                  let served = self.serve_frame(tag, &mut meter).await;
+                  let exhausted = self.session.finish_wire_meter(meter);
+                  (served?, exhausted)
+                }
+                Err(diag) => {
+                  self.sync_txn();
+                  if self.txn == TransactionStatus::Idle {
+                    self.portal_stmt.clear();
+                  }
+                  let control = if tag == b'S' {
+                    let _ = self.mode.take_sync();
+                    encode::send_error(&mut self.conn, &diag)?;
+                    encode::send_ready(&mut self.conn, self.txn)?;
+                    Control::StopBatch
+                  } else {
+                    self.fail_frame(tag, *diag).await?
+                  };
+                  if self.conn.stream.buffered_in() == 0 {
+                    self.conn.flush().await?;
+                  }
+                  (control, false)
+                }
+              }
+            };
           if exhausted {
             // Already encoded replies are flushed before this return, so
             // committed results stay visible while later writes stop.
