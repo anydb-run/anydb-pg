@@ -71,9 +71,10 @@ fn correlated_exists_probes_inner_pk_prefix_and_keeps_residual_semantics() -> Te
       .as_deref(),
       Some("1,2")
     );
-    // Decorrelation lowers EXISTS to a semi-join, so the inner table is scanned
-    // fewer times than one probe per outer row.
-    assert_eq!(cluster.user_scan_call_cnt() - before, 2);
+    // r25p1 lowers the semi-join to a composite-PK prefix lookup over the
+    // filtered outer keys (1 outer scan + 3 key probes via default scan_multi
+    // loop on MockTiKvClient), skipping row 3 and unmatched inner row 5.
+    assert_eq!(cluster.user_scan_call_cnt() - before, 4);
     assert_eq!(
       cell_str(
         &mut session,
