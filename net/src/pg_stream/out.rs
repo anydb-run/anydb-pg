@@ -4,7 +4,7 @@
 //! block and patches each length field in place, so an outbound response is
 //! never staged in a scratch vector first.
 
-use anydb_net::RecvBuf;
+use anydb_net::{ManagedFrameRead, RecvBuf};
 use anydb_pg_proto::{BeMessage, WireBuf};
 use hio::buf::{AsyncReadRent, AsyncWriteRentVec};
 
@@ -55,7 +55,7 @@ fn truncate_recv(buf: &mut RecvBuf, len: usize) {
   }
 }
 
-impl<S: AsyncReadRent + AsyncWriteRentVec> PgStream<S> {
+impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead> PgStream<S> {
   /// Encodes one backend message directly into the pending write segment.
   ///
   /// The message writes its tag, a four-byte placeholder and its body into the

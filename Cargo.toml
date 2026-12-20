@@ -224,7 +224,7 @@ version = "1.0.14"
 version = "0.4.4"
 
 [workspace.dependencies.hio]
-version = "0.2.0"
+version = "0.2.2"
 
 [workspace.dependencies.hio_buf]
 version = "0.2.1"
@@ -233,10 +233,10 @@ version = "0.2.1"
 version = "0.2.0"
 
 [workspace.dependencies.hio_mesh]
-version = "0.2.0"
+version = "0.2.1"
 
 [workspace.dependencies.hio_slab]
-version = "0.2.0"
+version = "0.2.1"
 
 [workspace.dependencies.hio_sync]
 version = "0.2.0"

@@ -27,7 +27,6 @@ use anydb_pg_proto::{
 use anydb_sql_dialect::{PgDialect, SessionVarStore};
 use hio::{
   Either,
-  net::AsyncReadable,
   select,
   sync::{AbortSource, AbortToken},
   time::{sleep_until, timeout},
@@ -329,8 +328,7 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     loop {
       if self.mode.is_idle()
         && self.txn == TransactionStatus::Idle
-        && self.conn.stream.buffered_in() == 0
-        && !self.conn.stream.io().has_buffered_read()
+        && !self.conn.stream.has_buffered_input()
         && self.session.has_listen()
       {
         if self.send_notification_li()? {
@@ -401,8 +399,7 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         && self.txn == TransactionStatus::Idle
         && self.mode.is_idle()
         && !self.session.has_listen()
-        && self.conn.stream.buffered_in() == 0
-        && !self.conn.stream.io().has_buffered_read()
+        && !self.conn.stream.has_buffered_input()
         && self.session.can_dehydrate()
         && !self
           .repl
@@ -462,7 +459,6 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       match self.read_frame().await? {
         ReadOut::Frame(tag) => {
           self.resumed = false;
-          self.last_activity = Instant::now();
           // Meter frame decode, backend encoding and the real write CPU.
           // Waiting for socket readiness consumes no thread CPU, so the same
           // meter never charges network wait.
@@ -506,8 +502,13 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
             return Ok(LoopEnd::Closed);
           }
           // Idle-in-transaction time is measured from the end of the response,
-          // not from the moment the request arrived.
-          self.last_activity = Instant::now();
+          // not from the moment the request arrived. Skip the clock read when
+          // neither idle timeout is configured.
+          if self.timeout.effective.idle_in_txn_ms > 0
+            || self.timeout.effective.idle_session_ms > 0
+          {
+            self.last_activity = Instant::now();
+          }
           if self.read_buf.capacity() > BUF_HIGH_WATER {
             self.read_buf.shrink_to(BUF_LOW_WATER);
           }

@@ -14,8 +14,8 @@ use std::{
 };
 
 use anydb_net::{
-  CancelHub, CancelPort, CancelRegistry, CancelReq, IoStream, Shutdown, TlsAcceptorSlot, TlsSource,
-  serve_cancel,
+  CancelHub, CancelPort, CancelRegistry, CancelReq, IoStream, ManagedFrameRead, Shutdown,
+  TlsAcceptorSlot, TlsSource, serve_cancel,
 };
 use anydb_pg_net::{Conn, Error, NetCfg, PgStream, StreamCfg, connect_tcp, connect_uds};
 use anydb_pg_server::Listener;
@@ -188,12 +188,14 @@ async fn echo_one(mut conn: Conn) -> anydb_pg_net::Result<()> {
 }
 
 /// Writes a startup packet through a framed client channel.
-async fn startup<S: AsyncReadRent + AsyncWriteRentVec>(stream: &mut PgStream<S>) -> io::Result<()> {
+async fn startup<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead>(
+  stream: &mut PgStream<S>,
+) -> io::Result<()> {
   send(stream.io_mut(), startup_message()).await
 }
 
 /// Sends one query frame and checks the echo.
-async fn query<S: AsyncReadRent + AsyncWriteRentVec + AsyncReadable>(
+async fn query<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead + AsyncReadable>(
   stream: &mut PgStream<S>,
   body: &[u8],
 ) -> io::Result<()> {

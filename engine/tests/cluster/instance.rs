@@ -564,7 +564,7 @@ fn topology_worker_receives_invalidation_through_the_watcher() -> TestResult {
     ..AnyDbConfig::default()
   };
   let boot_li =
-    support_topology::run_mock_topology(cfg, &stop, &src_rx, move |worker, engine, inv| {
+    support_topology::run_mock_topology(cfg, &stop, &src_rx, move |worker, engine, mut inv| {
       let got_tx = got_tx.clone();
       async move {
         assert_eq!(worker, 1);

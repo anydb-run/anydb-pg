@@ -21,7 +21,7 @@ use anydb_runtime::{AnyDbConfig, Error as RuntimeError, Result as RuntimeResult}
 use anydb_runtime_mock::MockCdcFeed;
 use hio::{
   MockRuntime,
-  chan::{mpmc, mpsc, oneshot},
+  chan::{mpmc, oneshot, spsc},
 };
 
 fn test_engine(
@@ -52,8 +52,8 @@ fn advance(engine: &EngineCtx<MockTiKvClient>, ts: u64) {
 
 #[test]
 fn coordinator_tracks_minimum_applied_watermark_of_all_cores() -> RuntimeResult<()> {
-  let (tx1, rx1) = mpsc::bounded_async::<NodeWatermarkSummary>(4);
-  let (tx2, rx2) = mpsc::bounded_async::<NodeWatermarkSummary>(4);
+  let (tx1, rx1) = spsc::bounded_async::<NodeWatermarkSummary>(4);
+  let (tx2, rx2) = spsc::bounded_async::<NodeWatermarkSummary>(4);
   let mut coord = NodeCoordinator::new(3, vec![tx1, tx2]);
 
   coord.apply_report(CoreReport::Watermark {
@@ -120,7 +120,7 @@ fn coordinator_tracks_minimum_applied_watermark_of_all_cores() -> RuntimeResult<
 fn coordinator_tracks_oldest_snapshot_and_generation_of_all_cores() -> RuntimeResult<()> {
   let rt = MockRuntime::new().map_err(|err| RuntimeError::runtime(err.to_string()))?;
   rt.block_on(async {
-    let (tx1, _rx1) = mpsc::bounded_async::<NodeWatermarkSummary>(4);
+    let (tx1, _rx1) = spsc::bounded_async::<NodeWatermarkSummary>(4);
     let mut coord = NodeCoordinator::new(2, vec![tx1]);
 
     coord.apply_report(CoreReport::SnapshotMin {
@@ -207,7 +207,7 @@ fn local_commit_proof_raises_only_the_sole_slowest_core() {
 
 #[test]
 fn summary_channel_backpressure_retains_latest_progress() -> RuntimeResult<()> {
-  let (tx1, rx1) = mpsc::bounded_async::<NodeWatermarkSummary>(1);
+  let (tx1, rx1) = spsc::bounded_async::<NodeWatermarkSummary>(1);
   let mut coord = NodeCoordinator::new(2, vec![tx1]);
 
   // First flush fills the single-slot ring.
@@ -257,8 +257,8 @@ fn summary_channel_backpressure_retains_latest_progress() -> RuntimeResult<()> {
 
 #[test]
 fn two_instances_with_identical_node_id_stay_isolated() -> RuntimeResult<()> {
-  let (a_tx1, a_rx1) = mpsc::bounded_async::<NodeWatermarkSummary>(4);
-  let (b_tx1, b_rx1) = mpsc::bounded_async::<NodeWatermarkSummary>(4);
+  let (a_tx1, a_rx1) = spsc::bounded_async::<NodeWatermarkSummary>(4);
+  let (b_tx1, b_rx1) = spsc::bounded_async::<NodeWatermarkSummary>(4);
   let mut inst_a = NodeCoordinator::new(2, vec![a_tx1]);
   let mut inst_b = NodeCoordinator::new(2, vec![b_tx1]);
 

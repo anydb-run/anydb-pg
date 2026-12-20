@@ -40,7 +40,7 @@ use anydb_runtime::{AnyDbConfig, CdcFeedSpi, CdcOpen, Result as RuntimeResult, R
 use anydb_usage::{UsageSender, channel_pair};
 use hio::{
   MockRuntime,
-  chan::{MAsyncRx, MRx, MTx, mpmc, mpsc},
+  chan::{MAsyncRx, MRx, MTx, mpmc, spsc},
   time::sleep,
 };
 use hio_sync::AbortSource;
@@ -455,8 +455,8 @@ fn closed_report_channel_aborts_serializable_publish_without_mutating_lease() ->
 fn concurrent_workers_keep_oldest_snapshot_and_monotonic_watermark() -> TestResult {
   // Coordinator-level exact check for snapshots 500 and 600 arriving in either order.
   for (first, second) in [((1, 500), (2, 600)), ((2, 600), (1, 500))] {
-    let (tx1, _rx1) = mpsc::bounded_async::<NodeWatermarkSummary>(4);
-    let (tx2, _rx2) = mpsc::bounded_async::<NodeWatermarkSummary>(4);
+    let (tx1, _rx1) = spsc::bounded_async::<NodeWatermarkSummary>(4);
+    let (tx2, _rx2) = spsc::bounded_async::<NodeWatermarkSummary>(4);
     let mut coord = NodeCoordinator::new(3, vec![tx1, tx2]);
     coord.apply_report(CoreReport::SnapshotMin {
       core_idx: first.0,

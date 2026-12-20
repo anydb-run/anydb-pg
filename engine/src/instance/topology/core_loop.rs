@@ -20,13 +20,20 @@ const CDC_IDLE_POLL_MS: u64 = 50;
 /// Minimum interval between lease writes triggered solely by `active_oldest` drift.
 const ACTIVE_OLDEST_SYNC_MS: u64 = 1_000;
 
+/// Notifies the Infra core that this SQL worker finished.
+async fn send_done(done: &mut DoneTx) {
+  if done.send(()).await.is_err() {
+    log::warn!("anydb: Infra core closed the done channel before worker completion");
+  }
+}
+
 /// Runs one SQL worker core.
 pub(super) async fn sql_core<B, Boot, Bf, W, Fut>(
   cfg: &AnyDbConfig,
   plugin_set: &PluginSet,
   ctx: &CoreCtx,
   worker: &W,
-  channel: &SqlChannel<'_>,
+  channel: &mut SqlChannel<'_>,
   boot: &Boot,
 ) -> CoreResult<(), String>
 where
@@ -36,9 +43,9 @@ where
   W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
   Fut: Future<Output = CoreResult<(), String>>,
 {
-  let (endpoint_tx, endpoint_rx) = mpmc::bounded_async::<InvalidationRx>(1);
+  let (endpoint_tx, endpoint_rx) = mpmc::one_async::<InvalidationRx>();
   let (summary_tx, summary_rx) =
-    mpsc::bounded_async::<NodeWatermarkSummary>(WATERMARK_SUMMARY_CAP);
+    spsc::bounded_async::<NodeWatermarkSummary>(WATERMARK_SUMMARY_CAP);
   if channel
     .wake
     .send((
@@ -51,31 +58,23 @@ where
     .await
     .is_err()
   {
-    if channel.done.send(()).await.is_err() {
-      log::warn!("anydb: Infra core closed the done channel before worker completion");
-    }
+    send_done(&mut channel.done).await;
     return Err(String::from("Infra core closed the wake channel"));
   }
   let engine = match boot(cfg.clone(), ctx.core_idx).await {
     Ok(engine) => {
       if let Err(err) = engine.apply_plugin_set(plugin_set) {
-        if channel.done.send(()).await.is_err() {
-          log::warn!("anydb: Infra core closed the done channel before worker completion");
-        }
+        send_done(&mut channel.done).await;
         return Err(err.to_string());
       }
       if let Err(err) = engine.set_core_id(ctx.core_idx) {
-        if channel.done.send(()).await.is_err() {
-          log::warn!("anydb: Infra core closed the done channel before worker completion");
-        }
+        send_done(&mut channel.done).await;
         return Err(err.to_string());
       }
       Rc::new(engine)
     }
     Err(err) => {
-      if channel.done.send(()).await.is_err() {
-        log::warn!("anydb: Infra core closed the done channel before worker completion");
-      }
+      send_done(&mut channel.done).await;
       return Err(err.to_string());
     }
   };
@@ -85,9 +84,7 @@ where
   if let Err(err) = pinned(|| builder::bootstrap_default_catalog(&engine)).await {
     engine.flush_core_exit().await;
     drop(core_slot);
-    if channel.done.send(()).await.is_err() {
-      log::warn!("anydb: Infra core closed the done channel before worker completion");
-    }
+    send_done(&mut channel.done).await;
     return Err(err.to_string());
   }
   {
@@ -102,9 +99,7 @@ where
     Ok(Err(err)) => {
       engine.flush_core_exit().await;
       drop(core_slot);
-      if channel.done.send(()).await.is_err() {
-        log::warn!("anydb: Infra core closed the done channel before worker completion");
-      }
+      send_done(&mut channel.done).await;
       return Err(format!(
         "Infra core closed the invalidation endpoint: {err}"
       ));
@@ -112,9 +107,7 @@ where
     Err(_) => {
       engine.flush_core_exit().await;
       drop(core_slot);
-      if channel.done.send(()).await.is_err() {
-        log::warn!("anydb: Infra core closed the done channel before worker completion");
-      }
+      send_done(&mut channel.done).await;
       return Err(String::from(
         "Infra core did not publish the invalidation endpoint",
       ));
@@ -148,9 +141,7 @@ where
   report_abort.abort();
   exit_engine.flush_core_exit().await;
   drop(core_slot);
-  if channel.done.send(()).await.is_err() {
-    log::warn!("anydb: Infra core closed the done channel before worker completion");
-  }
+  send_done(&mut channel.done).await;
   outcome
 }
 
@@ -216,7 +207,7 @@ async fn drain_report_li<B: KvClient>(
 /// Runs the dedicated Infra core until the stop channel closes.
 pub(super) async fn infra_core<B, S, Boot, Bf>(
   cfg: &AnyDbConfig,
-  input: &InfraInput<'_>,
+  input: &mut InfraInput<'_>,
   boot: &Boot,
 ) -> CoreResult<(), String>
 where
@@ -230,7 +221,7 @@ where
   let mut reported_cnt = 0_usize;
   while reported_cnt < input.worker_cnt {
     let (core, wake, state, endpoint_tx, summary_tx) =
-      timeout(Duration::from_secs(5), input.wake_rx.recv())
+      timeout(Duration::from_secs(5), input.wake_mux.recv_async())
         .await
         .map_err(|_| {
           format!(
@@ -318,14 +309,14 @@ where
   .await
   .map_err(|err| err.to_string())?;
   let mut collector = receiver.into_metered(writer);
-  let mut user_tx_li: Vec<Option<MAsyncTx<mpmc::Ring<RuntimeInvalidation>>>> =
+  let mut user_tx_li: Vec<Option<AsyncTx<spsc::Ring<RuntimeInvalidation>>>> =
     (0..input.worker_cnt).map(|_| None).collect();
   for worker in worker_li {
     let core = worker.core();
     let tx = endpoint_tx_li
       .get_mut(core.saturating_sub(1))
       .ok_or_else(|| format!("missing invalidation endpoint for core {core}"))?;
-    let (user_tx, user_rx) = mpmc::bounded_async::<RuntimeInvalidation>(MESH_RING_CAP);
+    let (user_tx, user_rx) = spsc::bounded_async::<RuntimeInvalidation>(MESH_RING_CAP);
     *user_tx_li
       .get_mut(core.saturating_sub(1))
       .ok_or_else(|| format!("missing user invalidation slot for core {core}"))? = Some(user_tx);
@@ -382,7 +373,7 @@ where
     if matches!(input.stop.try_recv(), Err(TryRecvErr::Closed)) {
       break;
     }
-    while input.done_rx.try_recv().is_ok() {
+    while input.done_mux.try_recv().is_ok() {
       done_cnt = done_cnt.saturating_add(1);
     }
     if done_cnt >= input.worker_cnt {
@@ -457,7 +448,7 @@ where
         select(cdc_next, source_next),
         select(
           input.stop.recv(),
-          select(input.done_rx.recv(), report_next),
+          select(input.done_mux.recv_async(), report_next),
         ),
       ),
       select(
@@ -502,7 +493,7 @@ where
           }
           for (revoke, commit_ts) in engine.apply_user_change_li(&batch.change_li) {
             let invalidation = RuntimeInvalidation::for_user_revoke(revoke, commit_ts);
-            for tx in user_tx_li.iter().flatten() {
+            for tx in user_tx_li.iter_mut().flatten() {
               tx.send(invalidation)
                 .await
                 .map_err(|_| String::from("SQL core dropped its user invalidation endpoint"))?;
@@ -742,7 +733,7 @@ where
   let drain = async {
     while done_cnt < input.worker_cnt {
       match select(
-        input.done_rx.recv(),
+        input.done_mux.recv_async(),
         collector.recv(TimeoutBudget::empty(), &shutdown_tok),
       )
       .await

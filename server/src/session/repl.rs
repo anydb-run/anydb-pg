@@ -30,7 +30,7 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
 
   /// Runs the command against one detached replication handler.
   async fn repl_command(&mut self, repl: &mut R, sql: &str) -> Result<Control> {
-    let budget = self.timeout.statement_budget(Instant::now());
+    let budget = self.timeout.statement_budget_now();
     let abort = self.cancel.token.clone();
     let raced = timeout::race(
       pinned(|| repl.handle_command(&self.auth, sql, budget, &abort)),
@@ -148,7 +148,7 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       if self.conn.stream.pending_out() > 0 {
         self.conn.flush().await?;
       }
-      if self.conn.stream.buffered_in() > 0 || self.conn.stream.io().has_buffered_read() {
+      if self.conn.stream.has_buffered_input() {
         let driver_abort = self.driver_abort.clone();
         let inbound = match select(
           self.read_inbound(),

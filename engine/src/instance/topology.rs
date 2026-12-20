@@ -5,7 +5,7 @@ use core::{
   result::Result as CoreResult,
   time::Duration,
 };
-use std::{rc::Rc, time::Instant};
+use std::{env, rc::Rc, time::Instant};
 
 use anydb_base::{EngineKind, LeaseOwnerId, TimeoutBudget, Tso};
 use anydb_catalog::CatalogInvalidation;
@@ -23,7 +23,11 @@ use anydb_usage::{
 };
 use hio::{
   CoreCtx, Either,
-  chan::{AsyncRx, MAsyncRx, MAsyncTx, OneshotTx, RecvErr, TryRecvErr, TrySendErr, mpmc, mpsc},
+  chan::{
+    AsyncRx, AsyncTx, MAsyncRx, MAsyncTx, Mux, OneshotTx, RecvErr, TryRecvErr, TrySendErr, mpmc,
+    mpsc, spsc,
+  },
+  r#trait::PollMode,
   rt::{PlatWake, tuning::CoreState},
   select, spawn_local,
   time::{sleep, timeout},
@@ -138,9 +142,9 @@ pub type CoreReportTx = MAsyncTx<mpsc::Ring<CoreReport>>;
 /// Infra report receiver type.
 pub type CoreReportRx = AsyncRx<mpsc::Ring<CoreReport>>;
 /// Infra summary sender type.
-pub type SummaryTx = MAsyncTx<mpsc::Ring<NodeWatermarkSummary>>;
+pub type SummaryTx = AsyncTx<spsc::Ring<NodeWatermarkSummary>>;
 /// Worker summary receiver type.
-pub type SummaryRx = AsyncRx<mpsc::Ring<NodeWatermarkSummary>>;
+pub type SummaryRx = AsyncRx<spsc::Ring<NodeWatermarkSummary>>;
 
 /// Per-instance coordinator state owned exclusively by the Infra core.
 ///
@@ -430,7 +434,7 @@ pub(crate) fn usage_flush_budget() -> TimeoutBudget {
 /// terminations through one ordered endpoint.
 pub struct InvalidationRx {
   watch: WatchWorker,
-  user_rx: MAsyncRx<mpmc::Ring<RuntimeInvalidation>>,
+  user_rx: AsyncRx<spsc::Ring<RuntimeInvalidation>>,
 }
 
 impl InvalidationRx {
@@ -438,7 +442,7 @@ impl InvalidationRx {
   #[must_use]
   pub(crate) const fn new(
     watch: WatchWorker,
-    user_rx: MAsyncRx<mpmc::Ring<RuntimeInvalidation>>,
+    user_rx: AsyncRx<spsc::Ring<RuntimeInvalidation>>,
   ) -> Self {
     Self { watch, user_rx }
   }
@@ -448,7 +452,7 @@ impl InvalidationRx {
   /// # Errors
   ///
   /// Returns the receive error only once both streams are closed.
-  pub async fn recv(&self) -> CoreResult<RuntimeInvalidation, RecvErr> {
+  pub async fn recv(&mut self) -> CoreResult<RuntimeInvalidation, RecvErr> {
     // User revocations are left-biased so a disabled user's termination is
     // applied before any queued cache invalidation from the same batch.
     match select(self.user_rx.recv(), self.watch.recv()).await {
@@ -461,33 +465,68 @@ impl InvalidationRx {
 }
 
 /// Completion sender of one worker invalidation endpoint.
-type EndpointTx = MAsyncTx<mpmc::Ring<InvalidationRx>>;
+type EndpointTx = MAsyncTx<mpmc::One<InvalidationRx>>;
 /// Live wake handle, executor state, invalidation endpoint sender and summary sender of one SQL core.
 type WakePair = (usize, PlatWake, CoreState, EndpointTx, SummaryTx);
-/// Wake-pair receiver of the Infra core.
-type WakeRx = MAsyncRx<mpmc::Ring<WakePair>>;
-/// Single-slot channel routing the usage receiver to the Infra core.
-type UsageRecvRx = MAsyncRx<mpmc::Ring<UsageReceiver>>;
-/// Single-slot channel routing the exact storage transition receiver to the Infra core.
-type StorageRecvRx = MAsyncRx<mpmc::Ring<StorageTransitionRx>>;
-/// Single-slot channel routing the node report receiver to the Infra core.
-type ReportRecvRx = MAsyncRx<mpmc::Ring<CoreReportRx>>;
-/// Completion sender of one SQL worker.
-type DoneTx = MAsyncTx<mpmc::Ring<()>>;
-/// Completion receiver of the Infra core.
-type DoneRx = MAsyncRx<mpmc::Ring<()>>;
+/// Per-worker SPSC sender into the Infra wake multiplexer.
+type WakeTx = AsyncTx<spsc::Ring<WakePair>>;
+/// Infra multiplexer receiving one startup wake pair per SQL worker.
+type WakeMux = Mux<spsc::Ring<WakePair>>;
+/// Single-slot handoff routing the usage receiver to the Infra core.
+type UsageRecvRx = MAsyncRx<mpmc::One<UsageReceiver>>;
+/// Single-slot handoff routing the exact storage transition receiver to the Infra core.
+type StorageRecvRx = MAsyncRx<mpmc::One<StorageTransitionRx>>;
+/// Single-slot handoff routing the node report receiver to the Infra core.
+type ReportRecvRx = MAsyncRx<mpmc::One<CoreReportRx>>;
+/// Per-worker SPSC sender into the Infra completion multiplexer.
+type DoneTx = AsyncTx<spsc::Ring<()>>;
+/// Infra multiplexer receiving one exit notice per SQL worker.
+type DoneMux = Mux<spsc::Ring<()>>;
 /// One worker core state reported to the Infra core, stored by dense core index.
 type ReportedWake = Option<(PlatWake, CoreState, EndpointTx, SummaryTx)>;
 /// Shutdown receiver paired with a `CloseHandle`.
 type StopRx = MAsyncRx<mpmc::Null>;
+
+type MuxSlotRx<T> = MAsyncRx<mpmc::One<Mux<spsc::Ring<T>>>>;
+type ChanSlotRx<T> = MAsyncRx<mpmc::One<AsyncTx<spsc::Ring<T>>>>;
+type MuxSlotPair<T> = (MuxSlotRx<T>, Vec<ChanSlotRx<T>>);
+
+fn handoff_one<T: Send>(val: T, err_msg: &'static str) -> Result<MAsyncRx<mpmc::One<T>>> {
+  let (tx, rx) = mpmc::one_async::<T>();
+  tx.try_send(val)
+    .map_err(|_| Error::Runtime(Box::new(String::from(err_msg))))?;
+  Ok(rx)
+}
+
+fn spsc_mux_slots<T: Send>(worker_cnt: usize, label: &str) -> Result<MuxSlotPair<T>> {
+  let mut mux = Mux::<spsc::Ring<T>>::new();
+  let mut slot_li = Vec::with_capacity(worker_cnt);
+  for _ in 0..worker_cnt {
+    let (slot_tx, slot_rx) = mpmc::one_async::<AsyncTx<spsc::Ring<T>>>();
+    slot_tx
+      .try_send(mux.bounded_async_tx(1))
+      .map_err(|_| Error::Runtime(Box::new(format!("{label} sender routing failed"))))?;
+    slot_li.push(slot_rx);
+  }
+  Ok((handoff_one(mux, "mux routing failed")?, slot_li))
+}
+
+/// Resolves the optional SQL-core busy-poll budget from `ANYDB_BUSY_POLL_US`.
+fn sql_poll_mode_from_env() -> PollMode {
+  env::var("ANYDB_BUSY_POLL_US")
+    .ok()
+    .and_then(|raw| raw.trim().parse::<u32>().ok())
+    .filter(|&us| us > 0)
+    .map_or(PollMode::Interrupt, |us| PollMode::BusyPoll { us })
+}
 
 /// Control channels handed to one SQL worker core.
 struct SqlChannel<'a> {
   usage: &'a UsageSender,
   storage: &'a StorageTransitionTx,
   report: &'a CoreReportTx,
-  wake: &'a MAsyncTx<mpmc::Ring<WakePair>>,
-  done: &'a DoneTx,
+  wake: WakeTx,
+  done: DoneTx,
   /// Shutdown receiver observed by the core's background advisory renewal.
   stop: &'a StopRx,
 }
@@ -497,17 +536,17 @@ struct InfraInput<'a> {
   stop: &'a StopRx,
   source: &'a MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
   worker_cnt: usize,
-  wake_rx: &'a WakeRx,
+  wake_mux: WakeMux,
   usage_recv: &'a UsageRecvRx,
   storage_recv: &'a StorageRecvRx,
   report_recv: &'a ReportRecvRx,
   usage_mirror: Option<&'a UsageSender>,
-  done_rx: &'a DoneRx,
+  done_mux: DoneMux,
   origin_wake: &'a PlatWake,
   origin_state: &'a CoreState,
 }
 
-/// Runs a real `worker_core_cnt + 1` pinned topology on `hio::run_each` with default plugins.
+/// Runs a real `worker_core_cnt + 1` pinned topology on `hio::run_each_with` with default plugins.
 ///
 /// Core zero owns the Infra loop: it drains invalidations and usage slices,
 /// wakes the SQL gates built from each worker's live [`CoreState`], and advances
@@ -621,82 +660,115 @@ where
   }
   let worker_cnt = core_cnt.saturating_sub(1);
   let (usage_sender, usage_receiver) = channel_pair(USAGE_RING_CAP);
-  let (usage_recv_tx, usage_recv_rx) = mpmc::bounded_async::<UsageReceiver>(1);
-  usage_recv_tx
-    .try_send(usage_receiver)
-    .map_err(|_| Error::Runtime(Box::new(String::from("usage receiver routing failed"))))?;
+  let usage_recv_rx = handoff_one(usage_receiver, "usage receiver routing failed")?;
+  // Retained on `mpmc::bounded_async`: `StorageTransitionTx` is defined in
+  // `engine/storage_usage.rs`, outside this change scope.
   let (storage_tx, storage_rx) = mpmc::bounded_async::<StorageTransitionBatch>(USAGE_RING_CAP);
-  let (storage_recv_tx, storage_recv_rx) = mpmc::bounded_async::<StorageTransitionRx>(1);
-  storage_recv_tx
-    .try_send(storage_rx)
-    .map_err(|_| Error::Runtime(Box::new(String::from("storage receiver routing failed"))))?;
+  let storage_recv_rx = handoff_one(storage_rx, "storage receiver routing failed")?;
+  // Retained on `mpsc::bounded_async`: `CoreReportTx` is cloned across tasks in
+  // `cluster/lease.rs`, outside this change scope.
   let (report_tx, report_rx) = mpsc::bounded_async::<CoreReport>(CORE_REPORT_CAP);
-  let (report_recv_tx, report_recv_rx) = mpmc::bounded_async::<CoreReportRx>(1);
-  report_recv_tx
-    .try_send(report_rx)
-    .map_err(|_| Error::Runtime(Box::new(String::from("node report receiver routing failed"))))?;
-  let (wake_tx, wake_rx) = mpmc::bounded_async::<WakePair>(core_cnt);
-  let (done_tx, done_rx) = mpmc::bounded_async::<()>(core_cnt);
+  let report_recv_rx = handoff_one(report_rx, "node report receiver routing failed")?;
+  let (wake_mux_rx, wake_slot_li) = spsc_mux_slots::<WakePair>(worker_cnt, "wake")?;
+  let (done_mux_rx, done_slot_li) = spsc_mux_slots::<()>(worker_cnt, "done")?;
   let usage_mirror = runtime.usage_mirror.as_ref();
-  let result = hio::run_each(core_cnt, place, |ctx| {
-    let cfg = &cfg;
-    let worker = &worker;
-    let runtime = &runtime;
-    let boot_engine = &runtime.boot;
-    let usage_sender = &usage_sender;
-    let storage_tx = &storage_tx;
-    let report_tx = &report_tx;
-    let wake_tx = &wake_tx;
-    let done_tx = &done_tx;
-    let done_rx = &done_rx;
-    let wake_rx = &wake_rx;
-    let usage_recv_rx = &usage_recv_rx;
-    let storage_recv_rx = &storage_recv_rx;
-    let report_recv_rx = &report_recv_rx;
-    async move {
-      let core_pinned = pin_verify(ctx.cpu.id);
-      let role = if ctx.core_idx == 0 {
-        CoreRole::Infra
+  let sql_poll_mode = sql_poll_mode_from_env();
+  let result = hio::run_each_with(
+    core_cnt,
+    place,
+    |core_idx, _cpu, builder| {
+      if core_idx == 0 {
+        builder.poll_mode(PollMode::Interrupt)
       } else {
-        CoreRole::Sql
-      };
-      let boot = CoreBoot {
-        core_idx: ctx.core_idx,
-        cpu_id: ctx.cpu.id,
-        pinned: core_pinned,
-        role,
-      };
-      let outcome = if role == CoreRole::Infra {
-        let origin_wake = ctx.local_wake();
-        let origin_state = ctx.core_state().clone();
-        let input = InfraInput {
-          stop,
-          source,
-          worker_cnt,
-          wake_rx,
-          usage_recv: usage_recv_rx,
-          storage_recv: storage_recv_rx,
-          report_recv: report_recv_rx,
-          usage_mirror,
-          done_rx,
-          origin_wake: &origin_wake,
-          origin_state: &origin_state,
+        builder.numa_local(true).poll_mode(sql_poll_mode)
+      }
+    },
+    |ctx| {
+      let cfg = &cfg;
+      let worker = &worker;
+      let runtime = &runtime;
+      let boot_engine = &runtime.boot;
+      let usage_sender = &usage_sender;
+      let storage_tx = &storage_tx;
+      let report_tx = &report_tx;
+      let wake_slot_li = &wake_slot_li;
+      let done_slot_li = &done_slot_li;
+      let wake_mux_rx = &wake_mux_rx;
+      let done_mux_rx = &done_mux_rx;
+      let usage_recv_rx = &usage_recv_rx;
+      let storage_recv_rx = &storage_recv_rx;
+      let report_recv_rx = &report_recv_rx;
+      async move {
+        let core_pinned = pin_verify(ctx.cpu.id);
+        let role = if ctx.core_idx == 0 {
+          CoreRole::Infra
+        } else {
+          CoreRole::Sql
         };
-        pinned(|| infra_core::<B, S, _, _>(cfg, &input, boot_engine)).await
-      } else {
-        let channel = SqlChannel {
-          usage: usage_sender,
-          storage: storage_tx,
-          report: report_tx,
-          wake: wake_tx,
-          done: done_tx,
-          stop,
+        let boot = CoreBoot {
+          core_idx: ctx.core_idx,
+          cpu_id: ctx.cpu.id,
+          pinned: core_pinned,
+          role,
         };
-        pinned(|| sql_core(cfg, runtime.plugin_set, &ctx, worker, &channel, boot_engine)).await
-      };
-      (boot, outcome)
-    }
-  })
+        let outcome = if role == CoreRole::Infra {
+          let wake_mux = wake_mux_rx
+            .try_recv()
+            .map_err(|_| String::from("wake mux was not routed to the Infra core"));
+          let done_mux = done_mux_rx
+            .try_recv()
+            .map_err(|_| String::from("done mux was not routed to the Infra core"));
+          match (wake_mux, done_mux) {
+            (Ok(wake_mux), Ok(done_mux)) => {
+              let origin_wake = ctx.local_wake();
+              let origin_state = ctx.core_state().clone();
+              let mut input = InfraInput {
+                stop,
+                source,
+                worker_cnt,
+                wake_mux,
+                usage_recv: usage_recv_rx,
+                storage_recv: storage_recv_rx,
+                report_recv: report_recv_rx,
+                usage_mirror,
+                done_mux,
+                origin_wake: &origin_wake,
+                origin_state: &origin_state,
+              };
+              pinned(|| infra_core::<B, S, _, _>(cfg, &mut input, boot_engine)).await
+            }
+            (Err(err), _) | (_, Err(err)) => Err(err),
+          }
+        } else {
+          let slot_idx = ctx.core_idx.saturating_sub(1);
+          let wake = wake_slot_li
+            .get(slot_idx)
+            .and_then(|rx| rx.try_recv().ok())
+            .ok_or_else(|| String::from("wake sender was not routed to the SQL core"));
+          let done = done_slot_li
+            .get(slot_idx)
+            .and_then(|rx| rx.try_recv().ok())
+            .ok_or_else(|| String::from("done sender was not routed to the SQL core"));
+          match (wake, done) {
+            (Ok(wake), Ok(done)) => {
+              let mut channel = SqlChannel {
+                usage: usage_sender,
+                storage: storage_tx,
+                report: report_tx,
+                wake,
+                done,
+                stop,
+              };
+              pinned(|| sql_core(cfg, runtime.plugin_set, &ctx, worker, &mut channel, boot_engine))
+                .await
+            }
+            (Err(err), _) | (_, Err(err)) => Err(err),
+          }
+        };
+        (boot, outcome)
+      }
+    },
+  )
   .map_err(|err| Error::Runtime(Box::new(format!("topology boot failed: {err}"))))?;
   if result.len() != core_cnt {
     return Err(Error::Runtime(Box::new(format!(

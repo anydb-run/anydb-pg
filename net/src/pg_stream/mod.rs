@@ -18,7 +18,9 @@ use core::{fmt, time::Duration};
 use std::rc::Rc;
 
 use anydb_engine_spi::IdleTls;
-use anydb_net::{FrameCfg, FrameCodec, FrameHead, FramedStream, IdleFramed, IoStream, RecvBuf};
+use anydb_net::{
+  FrameCfg, FrameCodec, FrameHead, FramedStream, IdleFramed, IoStream, ManagedFrameRead, RecvBuf,
+};
 use anydb_pg_proto::{MAX_STARTUP_PACKET_LEN, MAX_UNAUTH_FRAME_LEN, ProtoError, SSL_REQUEST_CODE};
 use hio::{
   buf::{AsyncReadRent, AsyncWriteRentVec, BufPool},
@@ -117,7 +119,7 @@ pub struct PgStream<S> {
   unauth: bool,
 }
 
-impl<S: AsyncReadRent + AsyncWriteRentVec> PgStream<S> {
+impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead> PgStream<S> {
   /// Builds a channel over the current core's shared pool.
   #[inline]
   pub fn new(io: S, cfg: StreamCfg) -> Self {
@@ -204,6 +206,16 @@ impl<S: AsyncReadRent + AsyncWriteRentVec> PgStream<S> {
   #[inline]
   pub fn pending_out(&self) -> usize {
     self.inner.pending_out()
+  }
+
+  /// Whether unread input sits in the staging block, unconsumed managed
+  /// window, or a non-managed transport buffer (such as decrypted TLS bytes).
+  #[inline]
+  pub fn has_buffered_input(&self) -> bool
+  where
+    S: AsyncReadable,
+  {
+    self.inner.has_buffered_input()
   }
 
   /// Write segments currently queued for the next flush.
@@ -485,7 +497,7 @@ impl PgStream<IoStream> {
   }
 }
 
-impl<S: AsyncReadRent + AsyncWriteRentVec> fmt::Debug for PgStream<S> {
+impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead> fmt::Debug for PgStream<S> {
   fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
     f.debug_struct("PgStream")
       .field("buffered_in", &self.buffered_in())

@@ -56,7 +56,7 @@ fn local_invalidation_wakes_the_infra_core_without_sleep_latency() -> TestResult
       ..AnyDbConfig::default()
     };
     let worker =
-      move |_worker: usize, _engine: Rc<EngineCtx<MockTiKvClient>>, inv: InvalidationRx| {
+      move |_worker: usize, _engine: Rc<EngineCtx<MockTiKvClient>>, mut inv: InvalidationRx| {
         let src_tx = src_tx.clone();
         let round_tx = round_tx.clone();
         async move {
