@@ -25,10 +25,40 @@ struct PortalRunMeter {
   is_ro_point: bool,
 }
 
+/// Prepared metadata shared by fast and slow portal execution arms.
+struct PortalExecCtx<'a> {
+  portal: &'a str,
+  catalog: &'a Rc<EmbedCatalog>,
+  trimmed_sql: &'a Rc<str>,
+  param_oid_li: &'a Rc<Vec<u32>>,
+  result_fmt_li: &'a [FormatCode],
+  budget: TimeoutBudget,
+  abort: &'a AbortToken,
+}
+
+/// Mutable output column metadata updated on a prepared-plan cache miss.
+struct PortalColMeta<'a> {
+  name_li: &'a mut Rc<Vec<String>>,
+  ty_li: &'a mut Rc<Vec<SqlType>>,
+  tymod_li: &'a mut Rc<Vec<i32>>,
+}
+
+/// Failed portal preparation facts passed to the cold cleanup helper.
+struct PortalPrepFail<'a, B: KvClient> {
+  engine: &'a Rc<EngineCtx<B>>,
+  portal: &'a str,
+  session_pid: u32,
+  timeout: TimeoutBudget,
+  meter: CpuMeter,
+  before: u64,
+  resumed: bool,
+  diag: Box<PgDiag>,
+}
+
 impl<B: KvClient> EmbedSqlSession<B> {
   pub(super) async fn abort_if_in_txn<T>(&mut self, res: PgResult<T>) -> PgResult<T> {
     if res.is_err() && self.txn.state == TransactionStatus::InTransaction {
-      let _ = self.abort_statement().await;
+      let _ = pinned(|| self.abort_statement()).await;
     }
     res
   }
@@ -200,13 +230,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .track(self.run_portal(portal, max_row, timeout, abort, is_ro_point))
       .await;
     let result = self.finish_cpu(&meter, before, result);
-    // Encoding a partial batch may itself exhaust the budget. Release the stream
-    // now, even when the client never sends another Execute.
-    if let Err(err) = meter.check()
-      && !matches!(result, Ok((_, _, false)))
-    {
+    if let Err(err) = meter.check() && !matches!(result, Ok((_, _, false))) {
       self.plan.active_portal.replace(None);
-      self.close_portal(portal).await?;
+      pinned(|| self.close_portal(portal)).await?;
       if self.txn.state == TransactionStatus::InTransaction {
         self.txn.state = TransactionStatus::FailedTransaction;
       }
@@ -214,32 +240,210 @@ impl<B: KvClient> EmbedSqlSession<B> {
     }
     let (offset, end, suspended) = match result {
       Ok(range) => range,
-      Err(diag) => {
-        self.plan.active_portal.replace(None);
-        return Err(diag);
-      }
+      Err(diag) => { self.plan.active_portal.replace(None); return Err(diag); }
     };
-    let copy_pending = self
-      .plan
-      .portal
-      .get(portal)
-      .and_then(|p| p.cache.as_ref())
+    let copy_pending = self.plan.portal.get(portal).and_then(|p| p.cache.as_ref())
       .is_some_and(|cache| cache.copy_out.is_some() || cache.copy_in.is_some());
     if copy_pending {
-      // COPY continues through later CopyData/CopyOut frames under the same
-      // statement budget instead of starting a fresh cursor budget.
       self.store_copy_meter(meter);
     } else if suspended && let Some(bound) = self.plan.portal.get_mut(portal) {
       bound.cpu = Some(meter);
     }
-    let cache = self
-      .plan
-      .portal
-      .get(portal)
-      .and_then(|p| p.cache.as_ref())
+    let cache = self.plan.portal.get(portal).and_then(|p| p.cache.as_ref())
       .ok_or_else(|| internal("portal cache is missing"))?;
     self.plan.active_portal.replace(None);
     Ok(cache.to_output(offset, end, suspended))
+  }
+
+  #[cold]
+  async fn run_portal_existing_stream(
+    &mut self,
+    portal: &str,
+    mut stream: PortalStream<B>,
+    max_row: u32,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<bool> {
+    let mut pull = match self.pull_portal_stream(&mut stream, max_row, budget, abort, true).await {
+      Ok(pull) => pull,
+      Err(diag) => {
+        let explicit = stream.explicit;
+        drop(stream);
+        if explicit { self.txn.state = TransactionStatus::FailedTransaction; }
+        else { self.discard_idle_txn(budget).await; }
+        return Err(diag);
+      }
+    };
+    let (col_name_li, col_ty_li, col_tymod_li) = (
+      Rc::clone(&stream.col_name_li), Rc::clone(&stream.col_ty_li), Rc::clone(&stream.col_tymod_li),
+    );
+    let result_fmt_li = self.plan.portal.get(portal)
+      .map_or_else(Vec::new, |bound| bound.result_format_li.clone());
+    self.reset_output();
+    let suspended = pull.suspended;
+    let (tag, kept_stream) = if pull.suspended {
+      (String::new(), Some(stream))
+    } else {
+      (self.finish_portal_stream(stream).await?, None)
+    };
+    let cache_res = self.build_stream_cache(
+      &mut pull,
+      StreamOutMeta { name_li: col_name_li, ty_li: col_ty_li, tymod_li: col_tymod_li, fmt_li: &result_fmt_li, tag },
+    );
+    let built = self.abort_if_in_txn(cache_res).await?;
+    cpu::checkpoint().map_err(diag::cpu_diag)?;
+    if let Some(bound) = self.plan.portal.get_mut(portal) {
+      bound.row_off = 0; bound.stream = kept_stream; bound.cache = Some(built);
+    }
+    Ok(suspended)
+  }
+
+  #[cold]
+  async fn bind_portal_miss(
+    &mut self,
+    portal: &str,
+    catalog: &Rc<EmbedCatalog>,
+    trimmed_sql: &Rc<str>,
+  ) -> PgResult<(Rc<CachedPlanEntry>, Rc<Vec<String>>, Rc<Vec<SqlType>>, Rc<Vec<i32>>)> {
+    let (stmt_name, cache_param_type_li) = {
+      let bound = self.plan.portal.get(portal)
+        .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+      let prepared = self.plan.prepared.get(&bound.stmt)
+        .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement"))?;
+      (bound.stmt.clone(), prepared.cache_param_type_li.clone())
+    };
+    let entry = {
+      let bound = self.bind_cached_typed(catalog, trimmed_sql, &cache_param_type_li);
+      self.abort_if_in_txn(bound).await?
+    };
+    let cached_plan = self.make_cached_plan(Rc::clone(&entry));
+    let (col_name_li, col_ty_li, col_tymod_li) = (
+      Rc::clone(&entry.col_name_li), Rc::clone(&entry.col_ty_li), Rc::clone(&entry.col_tymod_li),
+    );
+    if let Some(prepared) = self.plan.prepared.get_mut(&stmt_name) {
+      prepared.cached_plan = Some(cached_plan);
+      prepared.can_fast_exec = entry.can_fast_exec;
+      prepared.col_name_li = Rc::clone(&col_name_li);
+      prepared.col_ty_li = Rc::clone(&col_ty_li);
+      prepared.col_tymod_li = Rc::clone(&col_tymod_li);
+    }
+    Ok((entry, col_name_li, col_ty_li, col_tymod_li))
+  }
+
+  #[cold]
+  async fn run_portal_streamed(
+    &mut self,
+    portal: &str,
+    req: PlanRunReq<'_>,
+    max_row: u32,
+    param_oid_li: &Rc<Vec<u32>>,
+  ) -> PgResult<bool> {
+    let (trimmed_sql, budget, abort, result_fmt_li) = (req.sql, req.budget, req.abort, req.result_fmt_li);
+    let stream_res = async {
+      let mut stream = self.open_portal_stream(PlanRunReq {
+        sql: trimmed_sql, plan: Rc::clone(&req.plan), point_fast: req.point_fast,
+        point_update: req.point_update, col_name_li: req.col_name_li, col_ty_li: req.col_ty_li,
+        col_tymod_li: req.col_tymod_li, budget, abort, max_row: (max_row > 0).then_some(max_row as usize),
+        param_li: req.param_li, result_fmt_li, catalog: req.catalog,
+      }).await?;
+      match self.pull_portal_stream(&mut stream, max_row, budget, abort, false).await {
+        Ok(pull) => Ok((stream, pull)),
+        Err(diag) => {
+          let explicit = stream.explicit;
+          drop(stream);
+          if explicit { self.txn.state = TransactionStatus::FailedTransaction; }
+          else { self.discard_idle_txn(budget).await; }
+          Err(diag)
+        }
+      }
+    }.await;
+    let (stream, mut pull) = match stream_res {
+      Ok(ok) => ok,
+      Err(diag) => {
+        if !self.take_stale_schema_retry() { return Err(diag); }
+        let StaleRebindOut { entry, param_li, catalog } =
+          self.rebind_stale_portal(portal, trimmed_sql, param_oid_li, budget).await?;
+        let mut retry_stream = self.open_portal_stream(PlanRunReq {
+          sql: trimmed_sql, plan: Rc::clone(&entry.plan), point_fast: entry.point_fast.clone(),
+          point_update: entry.point_update.clone(), col_name_li: Some(Rc::clone(&entry.col_name_li)),
+          col_ty_li: Some(Rc::clone(&entry.col_ty_li)), col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
+          budget, abort, max_row: (max_row > 0).then_some(max_row as usize), param_li, result_fmt_li, catalog,
+        }).await?;
+        let pull = match self.pull_portal_stream(&mut retry_stream, max_row, budget, abort, false).await {
+          Ok(pull) => pull,
+          Err(err) => { drop(retry_stream); self.discard_idle_txn(budget).await; return Err(err); }
+        };
+        (retry_stream, pull)
+      }
+    };
+    let (out_name_li, out_ty_li, out_mod_li) = (
+      Rc::clone(&stream.col_name_li), Rc::clone(&stream.col_ty_li), Rc::clone(&stream.col_tymod_li),
+    );
+    let suspended = pull.suspended;
+    let (tag, kept_stream) = if pull.suspended {
+      (String::new(), Some(stream))
+    } else {
+      (self.finish_portal_stream(stream).await?, None)
+    };
+    let cache_res = self.build_stream_cache(
+      &mut pull,
+      StreamOutMeta { name_li: out_name_li, ty_li: out_ty_li, tymod_li: out_mod_li, fmt_li: result_fmt_li, tag },
+    );
+    let built = self.abort_if_in_txn(cache_res).await?;
+    cpu::checkpoint().map_err(diag::cpu_diag)?;
+    if let Some(bound) = self.plan.portal.get_mut(portal) {
+      bound.row_off = 0; bound.stream = kept_stream; bound.cache = Some(built);
+    }
+    Ok(suspended)
+  }
+
+  #[cold]
+  async fn rebind_and_run_plan(&mut self, ctx: &PortalExecCtx<'_>) -> PgResult<()> {
+    let StaleRebindOut { entry, param_li, catalog } =
+      self.rebind_stale_portal(ctx.portal, ctx.trimmed_sql, ctx.param_oid_li, ctx.budget).await?;
+    self.run_plan_cancellable(PlanRunReq {
+      sql: ctx.trimmed_sql, plan: Rc::clone(&entry.plan), point_fast: entry.point_fast.clone(),
+      point_update: entry.point_update.clone(), col_name_li: Some(Rc::clone(&entry.col_name_li)),
+      col_ty_li: Some(Rc::clone(&entry.col_ty_li)), col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
+      budget: ctx.budget, abort: ctx.abort, max_row: None, param_li, result_fmt_li: ctx.result_fmt_li, catalog,
+    }).await
+  }
+
+  #[cold]
+  async fn run_portal_slow_dispatch(
+    &mut self,
+    ctx: &PortalExecCtx<'_>,
+    cached_entry: Option<&Rc<CachedPlanEntry>>,
+  ) -> PgResult<()> {
+    let bound_entry = cached_entry.map(|hit| Rc::clone(&hit.plan)).or_else(|| {
+      let cache_param_type_li = self.plan.portal.get(ctx.portal)
+        .and_then(|bound| self.plan.prepared.get(&bound.stmt))
+        .map(|prepared| prepared.cache_param_type_li.clone())?;
+      self.bind_cached_typed(ctx.catalog, ctx.trimmed_sql, &cache_param_type_li).ok().map(|entry| Rc::clone(&entry.plan))
+    });
+    let decoded = self.decode_portal_param_li_borrowed(ctx.portal, ctx.catalog, bound_entry.as_deref(), ctx.param_oid_li);
+    let param_li = self.abort_if_in_txn(decoded).await?;
+    let result = match self.cancel_token() {
+      Some(token) => match select(
+        Box::pin(self.dispatch(DispatchReq {
+          sql: ctx.trimmed_sql, budget: ctx.budget, abort: ctx.abort, max_row: None, param_li, result_fmt_li: ctx.result_fmt_li,
+        })),
+        token.aborted(),
+      ).await {
+        Either::Left(result) => result,
+        Either::Right(()) => {
+          let _ = pinned(|| self.abort_statement()).await;
+          return Err(self.remote_cancel_diag());
+        }
+      },
+      None => Box::pin(self.dispatch(DispatchReq {
+        sql: ctx.trimmed_sql, budget: ctx.budget, abort: ctx.abort, max_row: None, param_li, result_fmt_li: ctx.result_fmt_li,
+      })).await,
+    };
+    self.abort_if_in_txn(result).await?;
+    let built = self.take_output_cache();
+    if let Some(bound) = self.plan.portal.get_mut(ctx.portal) { bound.row_off = 0; bound.cache = Some(built); }
+    Ok(())
   }
 
   async fn run_portal(
@@ -250,445 +454,132 @@ impl<B: KvClient> EmbedSqlSession<B> {
     abort: &AbortToken,
     is_ro_point: bool,
   ) -> PgResult<(usize, usize, bool)> {
-    Box::pin(async move {
-      // Publish the executing portal so a `COMMIT`/`ROLLBACK` issued through
-      // it never closes its own result set.
-      self.plan.active_portal.replace(Some(portal.to_owned()));
-      let budget = self.statement_budget(timeout);
-      if self.txn.state == TransactionStatus::FailedTransaction
-        && !self.portal_is_txn_control(portal)
-      {
-        return Err(failed_txn_diag());
-      }
-      // A cancel that arrived before the portal runs must win over both a
-      // fresh execution and a suspended-portal fetch.
-      if abort.is_aborted() {
-        let _ = self.abort_statement().await;
-        return Err(self.remote_cancel_diag());
-      }
-      self.sync_plugin_scope();
+    self.plan.active_portal.replace(Some(portal.to_owned()));
+    let budget = self.statement_budget(timeout);
+    if self.txn.state == TransactionStatus::FailedTransaction && !self.portal_is_txn_control(portal) {
+      return Err(failed_txn_diag());
+    }
+    if abort.is_aborted() {
+      let _ = pinned(|| self.abort_statement()).await;
+      return Err(self.remote_cancel_diag());
+    }
+    self.sync_plugin_scope();
 
-      let mut streamed_this_call = false;
-      let mut stream_suspended = false;
-      let existing_stream = self
-        .plan
-        .portal
-        .get_mut(portal)
-        .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?
-        .stream
-        .take();
+    let mut streamed_this_call = false;
+    let mut stream_suspended = false;
+    let mut need_checkpoint = false;
+    let existing_stream = self.plan.portal.get_mut(portal)
+      .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?
+      .stream.take();
 
-      if let Some(mut stream) = existing_stream {
-        let mut pull = match self
-          .pull_portal_stream(&mut stream, max_row, budget, abort, true)
-          .await
-        {
-          Ok(pull) => pull,
-          Err(diag) => {
-            let explicit = stream.explicit;
-            drop(stream);
-            if explicit {
-              self.txn.state = TransactionStatus::FailedTransaction;
-            } else {
-              self.discard_idle_txn(budget).await;
-            }
-            return Err(diag);
-          }
-        };
-        let col_name_li = Rc::clone(&stream.col_name_li);
-        let col_ty_li = Rc::clone(&stream.col_ty_li);
-        let col_tymod_li = Rc::clone(&stream.col_tymod_li);
-        let result_fmt_li = self
-          .plan
-          .portal
-          .get(portal)
-          .map_or_else(Vec::new, |bound| bound.result_format_li.clone());
-        self.reset_output();
-        stream_suspended = pull.suspended;
-        let (tag, kept_stream) = if pull.suspended {
-          (String::new(), Some(stream))
-        } else {
-          (self.finish_portal_stream(stream).await?, None)
-        };
-        let cache_res = self.build_stream_cache(
-          &mut pull,
-          StreamOutMeta {
-            name_li: col_name_li,
-            ty_li: col_ty_li,
-            tymod_li: col_tymod_li,
-            fmt_li: &result_fmt_li,
-            tag,
-          },
-        );
-        let built = self.abort_if_in_txn(cache_res).await?;
-        cpu::checkpoint().map_err(diag::cpu_diag)?;
-        if let Some(bound) = self.plan.portal.get_mut(portal) {
-          bound.row_off = 0;
-          bound.stream = kept_stream;
-          bound.cache = Some(built);
-        }
-        streamed_this_call = true;
-      } else if self
-        .plan
-        .portal
-        .get(portal)
-        .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?
-        .cache
-        .is_none()
-      {
-        let catalog = match self.try_reuse_point_catalog(is_ro_point) {
-          Some(cached) => cached,
-          None => {
-            let snap = self.catalog_snapshot(budget).await;
-            self.abort_if_in_txn(snap).await?
-          }
-        };
-        let (
-          trimmed_sql,
-          can_fast_exec,
-          cached_entry,
-          param_oid_li,
-          mut col_name_li,
-          mut col_ty_li,
-          mut col_tymod_li,
-          result_fmt_li,
-        ) = {
-          let bound = self
-            .plan
-            .portal
-            .get(portal)
-            .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
-          let prepared = self
-            .plan
-            .prepared
-            .get(&bound.stmt)
-            .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement"))?;
-          let hit = self.cached_plan_entry(prepared);
-          (
-            Rc::clone(&prepared.trimmed_sql),
-            prepared.can_fast_exec,
-            hit,
-            Rc::clone(&prepared.param_oid_li),
-            Rc::clone(&prepared.col_name_li),
-            Rc::clone(&prepared.col_ty_li),
-            Rc::clone(&prepared.col_tymod_li),
-            bound.result_format_li.clone(),
-          )
-        };
-
-        if can_fast_exec {
-          if self.txn.state == TransactionStatus::FailedTransaction {
-            return Err(failed_txn_diag());
-          }
-          self.reset_output();
-          let entry = match cached_entry {
-            Some(hit) => hit,
-            None => {
-              let (stmt_name, cache_param_type_li) = {
-                let bound = self
-                  .plan
-                  .portal
-                  .get(portal)
-                  .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
-                let prepared = self.plan.prepared.get(&bound.stmt).ok_or_else(|| {
-                  PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement")
-                })?;
-                (bound.stmt.clone(), prepared.cache_param_type_li.clone())
-              };
-              let entry = {
-                let bound = self.bind_cached_typed(&catalog, &trimmed_sql, &cache_param_type_li);
-                self.abort_if_in_txn(bound).await?
-              };
-              let cached_plan = self.make_cached_plan(Rc::clone(&entry));
-              col_name_li = Rc::clone(&entry.col_name_li);
-              col_ty_li = Rc::clone(&entry.col_ty_li);
-              col_tymod_li = Rc::clone(&entry.col_tymod_li);
-              if let Some(prepared) = self.plan.prepared.get_mut(&stmt_name) {
-                prepared.cached_plan = Some(cached_plan);
-                prepared.can_fast_exec = entry.can_fast_exec;
-                prepared.col_name_li = Rc::clone(&col_name_li);
-                prepared.col_ty_li = Rc::clone(&col_ty_li);
-                prepared.col_tymod_li = Rc::clone(&col_tymod_li);
-              }
-              entry
-            }
-          };
-          let checked = self.check_read_only_plan(&entry.plan);
-          self.abort_if_in_txn(checked).await?;
-          let plan = Rc::clone(&entry.plan);
-          let point_fast = entry.point_fast.clone();
-          let point_update = entry.point_update.clone();
-          let param_li = {
-            let decoded =
-              self.decode_portal_param_li_borrowed(portal, &catalog, Some(&plan), &param_oid_li);
-            self.abort_if_in_txn(decoded).await?
-          };
-
-          if self.is_streamable_select(&plan, point_fast.as_deref(), max_row) {
-            let stream_res = async {
-              let mut stream = self
-                .open_portal_stream(PlanRunReq {
-                  sql: &trimmed_sql,
-                  plan: Rc::clone(&plan),
-                  point_fast: point_fast.clone(),
-                  point_update: point_update.clone(),
-                  col_name_li: Some(Rc::clone(&col_name_li)),
-                  col_ty_li: Some(Rc::clone(&col_ty_li)),
-                  col_tymod_li: Some(Rc::clone(&col_tymod_li)),
-                  budget,
-                  abort,
-                  max_row: (max_row > 0).then_some(max_row as usize),
-                  param_li,
-                  result_fmt_li: &result_fmt_li,
-                  catalog,
-                })
-                .await?;
-              match self
-                .pull_portal_stream(&mut stream, max_row, budget, abort, false)
-                .await
-              {
-                Ok(pull) => Ok((stream, pull)),
-                Err(diag) => {
-                  let explicit = stream.explicit;
-                  drop(stream);
-                  if explicit {
-                    self.txn.state = TransactionStatus::FailedTransaction;
-                  } else {
-                    self.discard_idle_txn(budget).await;
-                  }
-                  Err(diag)
-                }
-              }
-            }
-            .await;
-
-            let (stream, mut pull) = match stream_res {
-              Ok(ok) => ok,
-              Err(diag) => {
-                if self.take_stale_schema_retry() {
-                  let StaleRebindOut {
-                    entry,
-                    param_li,
-                    catalog,
-                  } = self
-                    .rebind_stale_portal(portal, &trimmed_sql, &param_oid_li, budget)
-                    .await?;
-                  let mut retry_stream = self
-                    .open_portal_stream(PlanRunReq {
-                      sql: &trimmed_sql,
-                      plan: Rc::clone(&entry.plan),
-                      point_fast: entry.point_fast.clone(),
-                      point_update: entry.point_update.clone(),
-                      col_name_li: Some(Rc::clone(&entry.col_name_li)),
-                      col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
-                      col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
-                      budget,
-                      abort,
-                      max_row: (max_row > 0).then_some(max_row as usize),
-                      param_li,
-                      result_fmt_li: &result_fmt_li,
-                      catalog,
-                    })
-                    .await?;
-                  let pull = match self
-                    .pull_portal_stream(&mut retry_stream, max_row, budget, abort, false)
-                    .await
-                  {
-                    Ok(pull) => pull,
-                    Err(err) => {
-                      drop(retry_stream);
-                      self.discard_idle_txn(budget).await;
-                      return Err(err);
-                    }
-                  };
-                  (retry_stream, pull)
-                } else {
-                  return Err(diag);
-                }
-              }
-            };
-
-            let out_name_li = Rc::clone(&stream.col_name_li);
-            let out_ty_li = Rc::clone(&stream.col_ty_li);
-            let out_mod_li = Rc::clone(&stream.col_tymod_li);
-            stream_suspended = pull.suspended;
-            let (tag, kept_stream) = if pull.suspended {
-              (String::new(), Some(stream))
-            } else {
-              (self.finish_portal_stream(stream).await?, None)
-            };
-            let cache_res = self.build_stream_cache(
-              &mut pull,
-              StreamOutMeta {
-                name_li: out_name_li,
-                ty_li: out_ty_li,
-                tymod_li: out_mod_li,
-                fmt_li: &result_fmt_li,
-                tag,
-              },
-            );
-            let built = self.abort_if_in_txn(cache_res).await?;
-            cpu::checkpoint().map_err(diag::cpu_diag)?;
-            if let Some(bound) = self.plan.portal.get_mut(portal) {
-              bound.row_off = 0;
-              bound.stream = kept_stream;
-              bound.cache = Some(built);
-            }
-            streamed_this_call = true;
-          } else {
-            let outcome = self
-              .run_plan_cancellable(PlanRunReq {
-                sql: &trimmed_sql,
-                plan,
-                point_fast,
-                point_update,
-                col_name_li: Some(col_name_li),
-                col_ty_li: Some(col_ty_li),
-                col_tymod_li: Some(col_tymod_li),
-                budget,
-                abort,
-                max_row: None,
-                param_li,
-                result_fmt_li: &result_fmt_li,
-                catalog,
-              })
-              .await;
-            let outcome = if outcome.is_err() && self.take_stale_schema_retry() {
-              let StaleRebindOut {
-                entry,
-                param_li,
-                catalog,
-              } = self
-                .rebind_stale_portal(portal, &trimmed_sql, &param_oid_li, budget)
-                .await?;
-              self
-                .run_plan_cancellable(PlanRunReq {
-                  sql: &trimmed_sql,
-                  plan: Rc::clone(&entry.plan),
-                  point_fast: entry.point_fast.clone(),
-                  point_update: entry.point_update.clone(),
-                  col_name_li: Some(Rc::clone(&entry.col_name_li)),
-                  col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
-                  col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
-                  budget,
-                  abort,
-                  max_row: None,
-                  param_li,
-                  result_fmt_li: &result_fmt_li,
-                  catalog,
-                })
-                .await
-            } else {
-              outcome
-            };
-            if outcome.is_err() && self.txn.state == TransactionStatus::InTransaction {
-              let _ = self.abort_statement().await;
-            }
-            outcome?;
-            let built = self.take_output_cache();
-            if let Some(bound) = self.plan.portal.get_mut(portal) {
-              bound.row_off = 0;
-              bound.cache = Some(built);
-            }
-          }
-        } else {
-          let bound_entry = cached_entry
-            .as_ref()
-            .map(|hit| Rc::clone(&hit.plan))
-            .or_else(|| {
-              let cache_param_type_li = self
-                .plan
-                .portal
-                .get(portal)
-                .and_then(|bound| self.plan.prepared.get(&bound.stmt))
-                .map(|prepared| prepared.cache_param_type_li.clone())?;
-              self
-                .bind_cached_typed(&catalog, &trimmed_sql, &cache_param_type_li)
-                .ok()
-                .map(|entry| Rc::clone(&entry.plan))
-            });
-          let param_li = {
-            let decoded = self.decode_portal_param_li_borrowed(
-              portal,
-              &catalog,
-              bound_entry.as_deref(),
-              &param_oid_li,
-            );
-            self.abort_if_in_txn(decoded).await?
-          };
-          let result = match self.cancel_token() {
-            Some(token) => {
-              match select(
-                Box::pin(self.dispatch(DispatchReq {
-                  sql: &trimmed_sql,
-                  budget,
-                  abort,
-                  max_row: None,
-                  param_li,
-                  result_fmt_li: &result_fmt_li,
-                })),
-                token.aborted(),
-              )
-              .await
-              {
-                Either::Left(result) => result,
-                Either::Right(()) => {
-                  let _ = self.abort_statement().await;
-                  return Err(self.remote_cancel_diag());
-                }
-              }
-            }
-            None => {
-              Box::pin(self.dispatch(DispatchReq {
-                sql: &trimmed_sql,
-                budget,
-                abort,
-                max_row: None,
-                param_li,
-                result_fmt_li: &result_fmt_li,
-              }))
-              .await
-            }
-          };
-          self.abort_if_in_txn(result).await?;
-          let built = self.take_output_cache();
-          if let Some(bound) = self.plan.portal.get_mut(portal) {
-            bound.row_off = 0;
-            bound.cache = Some(built);
-          }
-        }
-      }
-
-      let (offset, total, end, suspended) = {
-        let bound = self
-          .plan
-          .portal
-          .get(portal)
-          .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
-        let Some(cache) = bound.cache.as_ref() else {
-          return Err(internal("portal cache is missing"));
-        };
-        let total = cache.row_cnt();
-        if streamed_this_call {
-          (0, total, total, stream_suspended)
-        } else {
-          let offset = bound.row_off;
-          let limit = if max_row == 0 {
-            total
-          } else {
-            max_row as usize
-          };
-          let end = offset.saturating_add(limit).min(total);
-          (offset, total, end, end < total)
+    if let Some(stream) = existing_stream {
+      stream_suspended = pinned(|| self.run_portal_existing_stream(portal, stream, max_row, budget, abort)).await?;
+      streamed_this_call = true;
+    } else if self.plan.portal.get(portal)
+      .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?
+      .cache.is_none()
+    {
+      let catalog = match self.try_reuse_point_catalog(is_ro_point) {
+        Some(cached) => cached,
+        None => {
+          let snap = pinned(|| self.catalog_snapshot(budget)).await;
+          self.abort_if_in_txn(snap).await?
         }
       };
-      if let Some(bound) = self.plan.portal.get_mut(portal) {
-        bound.row_off = end;
+      let (trimmed_sql, can_fast_exec, cached_entry, param_oid_li, mut col_name_li, mut col_ty_li, mut col_tymod_li) = {
+        let bound = self.plan.portal.get(portal)
+          .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+        let prepared = self.plan.prepared.get(&bound.stmt)
+          .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement"))?;
+        let hit = self.cached_plan_entry(prepared);
+        (
+          Rc::clone(&prepared.trimmed_sql), prepared.can_fast_exec, hit,
+          Rc::clone(&prepared.param_oid_li), Rc::clone(&prepared.col_name_li),
+          Rc::clone(&prepared.col_ty_li), Rc::clone(&prepared.col_tymod_li),
+        )
+      };
+      let result_fmt_li = self.plan.portal.get_mut(portal)
+        .map_or_else(Vec::new, |bound| take(&mut bound.result_format_li));
+      let ctx = PortalExecCtx {
+        portal, catalog: &catalog, trimmed_sql: &trimmed_sql, param_oid_li: &param_oid_li,
+        result_fmt_li: &result_fmt_li, budget, abort,
+      };
+      let exec_res = if can_fast_exec {
+        let cols = PortalColMeta { name_li: &mut col_name_li, ty_li: &mut col_ty_li, tymod_li: &mut col_tymod_li };
+        self.run_portal_fast(&ctx, cached_entry, cols, max_row).await
+      } else {
+        pinned(|| self.run_portal_slow_dispatch(&ctx, cached_entry.as_ref())).await.map(|()| None)
+      };
+      if let Some(bound) = self.plan.portal.get_mut(portal) { bound.result_format_li = result_fmt_li; }
+      if let Some(suspended) = exec_res? {
+        stream_suspended = suspended;
+        streamed_this_call = true;
       }
-      cpu::checkpoint().map_err(diag::cpu_diag)?;
-      Ok((offset.min(total), end, suspended))
-    })
-    .await
+    } else {
+      need_checkpoint = true;
+    }
+
+    let (offset, total, end, suspended) = {
+      let bound = self.plan.portal.get(portal)
+        .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+      let Some(cache) = bound.cache.as_ref() else { return Err(internal("portal cache is missing")); };
+      let total = cache.row_cnt();
+      if streamed_this_call { (0, total, total, stream_suspended) } else {
+        let offset = bound.row_off;
+        let limit = if max_row == 0 { total } else { max_row as usize };
+        let end = offset.saturating_add(limit).min(total);
+        (offset, total, end, end < total)
+      }
+    };
+    if let Some(bound) = self.plan.portal.get_mut(portal) { bound.row_off = end; }
+    if need_checkpoint { cpu::checkpoint().map_err(diag::cpu_diag)?; }
+    Ok((offset.min(total), end, suspended))
+  }
+
+  async fn run_portal_fast(
+    &mut self,
+    ctx: &PortalExecCtx<'_>,
+    cached_entry: Option<Rc<CachedPlanEntry>>,
+    cols: PortalColMeta<'_>,
+    max_row: u32,
+  ) -> PgResult<Option<bool>> {
+    if self.txn.state == TransactionStatus::FailedTransaction { return Err(failed_txn_diag()); }
+    self.reset_output();
+    let entry = match cached_entry {
+      Some(hit) => hit,
+      None => {
+        let (entry, name_li, ty_li, mod_li) = pinned(|| self.bind_portal_miss(ctx.portal, ctx.catalog, ctx.trimmed_sql)).await?;
+        *cols.name_li = name_li; *cols.ty_li = ty_li; *cols.tymod_li = mod_li;
+        entry
+      }
+    };
+    let checked = self.check_read_only_plan(&entry.plan);
+    self.abort_if_in_txn(checked).await?;
+    let plan = Rc::clone(&entry.plan);
+    let point_fast = entry.point_fast.clone();
+    let point_update = entry.point_update.clone();
+    let decoded = self.decode_portal_param_li_borrowed(ctx.portal, ctx.catalog, Some(&plan), ctx.param_oid_li);
+    let param_li = self.abort_if_in_txn(decoded).await?;
+    let req = PlanRunReq {
+      sql: ctx.trimmed_sql, plan, point_fast, point_update,
+      col_name_li: Some(Rc::clone(cols.name_li)), col_ty_li: Some(Rc::clone(cols.ty_li)),
+      col_tymod_li: Some(Rc::clone(cols.tymod_li)), budget: ctx.budget, abort: ctx.abort, max_row: None,
+      param_li, result_fmt_li: ctx.result_fmt_li, catalog: Rc::clone(ctx.catalog),
+    };
+    if self.is_streamable_select(&req.plan, req.point_fast.as_deref(), max_row) {
+      return Ok(Some(pinned(|| self.run_portal_streamed(ctx.portal, req, max_row, ctx.param_oid_li)).await?));
+    }
+    let outcome = self.run_plan_cancellable(req).await;
+    let outcome = if outcome.is_err() && self.take_stale_schema_retry() {
+      pinned(|| self.rebind_and_run_plan(ctx)).await
+    } else { outcome };
+    if outcome.is_err() && self.txn.state == TransactionStatus::InTransaction {
+      let _ = pinned(|| self.abort_statement()).await;
+    }
+    outcome?;
+    let built = self.take_output_cache();
+    if let Some(bound) = self.plan.portal.get_mut(ctx.portal) { bound.row_off = 0; bound.cache = Some(built); }
+    Ok(None)
   }
 
   /// Whether the portal runs a command that must still work in a failed block.
@@ -696,20 +587,31 @@ impl<B: KvClient> EmbedSqlSession<B> {
   /// `COMMIT`, `ROLLBACK` and `ROLLBACK TO SAVEPOINT` are the only statements
   /// PostgreSQL accepts after an error aborted the current transaction.
   fn portal_is_txn_control(&self, portal: &str) -> bool {
-    let Some(sql) = self
-      .plan
-      .portal
-      .get(portal)
+    let Some(sql) = self.plan.portal.get(portal)
       .and_then(|bound| self.plan.prepared.get(&bound.stmt))
       .map(|prepared| prepared.trimmed_sql.as_ref())
-    else {
-      return false;
-    };
-    let text = strip_comment(sql);
-    is_txn_control_sql(text.trim().trim_end_matches(';').trim())
+    else { return false; };
+    is_txn_control_sql(strip_comment(sql).trim().trim_end_matches(';').trim())
   }
 }
+
 impl<B: KvClient> EmbedSqlSession<B> {
+  #[cold]
+  async fn fail_portal_prep<'s>(&'s mut self, fail: PortalPrepFail<'_, B>) -> PgResult<ExecOutput<'s>> {
+    let PortalPrepFail { engine, portal, session_pid, timeout, meter, before, resumed, diag } = fail;
+    let _ = pinned(|| self.abort_statement()).await;
+    Self::finish_execution(engine, session_pid, timeout).await;
+    let outcome = self.finish_cpu(&meter, before, Ok(Err(diag)));
+    if meter.check().is_err() {
+      if let Err(err) = pinned(|| self.close_portal(portal)).await {
+        log::debug!("portal close after CPU limit failed: {err:?}");
+      }
+    } else if resumed && let Some(bound) = self.plan.portal.get_mut(portal) {
+      bound.cpu = Some(meter);
+    }
+    outcome
+  }
+
   /// Runs one extended-protocol portal under the statement CPU budget.
   pub(super) async fn execute_portal_metered<'s>(
     &'s mut self,
@@ -718,79 +620,45 @@ impl<B: KvClient> EmbedSqlSession<B> {
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<ExecOutput<'s>> {
-    Box::pin(async move {
-      self.env.stmt_now_micro = now_us();
-      self.drop_copy_meter();
-      // A suspended portal keeps the CPU meter of the execution that started
-      // it; a new Execute on a completed portal receives a fresh budget.
-      let saved_meter = self.plan.portal.get_mut(portal).and_then(|p| p.cpu.take());
-      let resumed = saved_meter.is_some();
-      let mut meter = match saved_meter {
-        Some(meter) => meter,
-        None => self.cpu_meter().await?,
-      };
-      let before = meter.used_ns();
-      let metric = Rc::clone(&self.env.metric);
-      let _active = metric.enter_active();
-      let engine = Rc::clone(&self.engine);
-      let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
-      let mut is_ro_point = false;
-      let prep = meter
-        .track(async {
-          // An abandoned `COPY TO STDOUT` cursor must not outlive the statement
-          // that started it; its scan and autocommit transaction end first.
-          self.reap_copy_out(timeout).await;
-          let (sql_text, needs_cluster_view, ro_point) = self.portal_exec_meta(portal, max_row);
-          is_ro_point = ro_point;
-          let sql = sql_text.as_deref().unwrap_or("");
-          self
-            .begin_execution_inner(session_pid, sql, needs_cluster_view, timeout, ro_point)
-            .await
-        })
-        .await;
-      let prep = match prep {
-        Ok(inner) => inner,
-        Err(err) => Err(diag::cpu_diag(err)),
-      };
-      if let Err(diag) = prep {
-        let _ = pinned(|| self.abort_statement()).await;
-        Self::finish_execution(&engine, session_pid, timeout).await;
-        let outcome = self.finish_cpu(&meter, before, Ok(Err(diag)));
-        if meter.check().is_err() {
-          if let Err(err) = self.close_portal(portal).await {
-            log::debug!("portal close after CPU limit failed: {err:?}");
-          }
-        } else if resumed && let Some(bound) = self.plan.portal.get_mut(portal) {
-          // A retry of the same suspended cursor keeps its original budget.
-          bound.cpu = Some(meter);
-        }
-        return outcome;
+    self.env.stmt_now_micro = now_us();
+    self.drop_copy_meter();
+    let saved_meter = self.plan.portal.get_mut(portal).and_then(|p| p.cpu.take());
+    let resumed = saved_meter.is_some();
+    let mut meter = match saved_meter {
+      Some(meter) => meter,
+      None => self.cpu_meter().await?,
+    };
+    let before = meter.used_ns();
+    let metric = Rc::clone(&self.env.metric);
+    let _active = metric.enter_active();
+    let engine = Rc::clone(&self.engine);
+    let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+    let mut is_ro_point = false;
+    let prep = meter.track(async {
+      if self.output.copy_out_stream.is_some() {
+        pinned(|| self.reap_copy_out(timeout)).await;
       }
-      if abort.is_aborted() {
-        let _ = pinned(|| self.abort_statement()).await;
-        Self::finish_execution(&engine, session_pid, timeout).await;
-        let outcome = self.finish_cpu(&meter, before, Ok(Err(self.remote_cancel_diag())));
-        if resumed
-          && meter.check().is_ok()
-          && let Some(bound) = self.plan.portal.get_mut(portal)
-        {
-          bound.cpu = Some(meter);
-        }
-        return outcome;
-      }
-      // Publish the executing portal so a `COMMIT`/`ROLLBACK` issued through it
-      // never closes its own result set.
-      let result = Box::pin(self.execute_portal_inner(
-        portal,
-        max_row,
-        timeout,
-        abort,
-        PortalRunMeter { meter, before, is_ro_point },
-      ))
-      .await;
-      Self::finish_execution(&engine, session_pid, timeout).await;
-      result
-    })
-    .await
+      let (sql_text, needs_cluster_view, ro_point) = self.portal_exec_meta(portal, max_row);
+      is_ro_point = ro_point;
+      let sql = sql_text.as_deref().unwrap_or("");
+      self.begin_execution_inner(session_pid, sql, needs_cluster_view, timeout, ro_point).await
+    }).await;
+    let prep = match prep { Ok(inner) => inner, Err(err) => Err(diag::cpu_diag(err)) };
+    if let Err(diag) = prep {
+      return pinned(|| self.fail_portal_prep(PortalPrepFail {
+        engine: &engine, portal, session_pid, timeout, meter, before, resumed, diag,
+      })).await;
+    }
+    if abort.is_aborted() {
+      let diag = self.remote_cancel_diag();
+      return pinned(|| self.fail_portal_prep(PortalPrepFail {
+        engine: &engine, portal, session_pid, timeout, meter, before, resumed, diag,
+      })).await;
+    }
+    let result = self.execute_portal_inner(
+      portal, max_row, timeout, abort, PortalRunMeter { meter, before, is_ro_point },
+    ).await;
+    Self::finish_execution(&engine, session_pid, timeout).await;
+    result
   }
 }

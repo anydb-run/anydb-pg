@@ -6,7 +6,7 @@
 //! dehydrates itself as soon as it reaches `ReadyForQuery('I')` with empty
 //! buffers.
 
-use core::{future::Future, mem::take, pin::pin, slice, time::Duration};
+use core::{mem::take, pin::pin, slice, time::Duration};
 use std::{borrow::Cow, cell::Cell, rc::Rc, time::Instant};
 
 use anydb_base::{
@@ -130,18 +130,6 @@ use text::{
 };
 use wire_mode::WireMode;
 
-/// Runs one executor future under the frame meter, mapping clock failures.
-async fn metered<T>(meter: &mut CpuMeter, future: impl Future<Output = Result<T>>) -> Result<T> {
-  // Once the request budget is exhausted, error encoding and the final
-  // flush still have to complete; they are no longer billed to the request.
-  if meter.check().is_err() {
-    return future.await;
-  }
-  match meter.track(future).await {
-    Ok(result) => result,
-    Err(_) => Err(Error::State("thread CPU clock failed")),
-  }
-}
 
 /// Stop condition that interrupted an already-started frame body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -721,11 +709,16 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Terminates the session with `FATAL 57P01` when shutdown already began.
   ///
   /// Returns `true` when the control flow must close the connection.
+  #[inline]
   async fn shutdown_terminate(&mut self) -> Result<bool> {
-    let terminated = self.session.is_terminated();
-    if !terminated && !self.shutting_down.get() && !self.driver_abort.is_aborted() {
+    if !self.session.is_terminated() && !self.shutting_down.get() && !self.driver_abort.is_aborted() {
       return Ok(false);
     }
+    pinned(|| self.shutdown_terminate_slow()).await
+  }
+
+  #[cold]
+  async fn shutdown_terminate_slow(&mut self) -> Result<bool> {
     self.rollback().await;
     let diag = PgDiag::new(SQLSTATE_ADMIN_SHUTDOWN, ADMIN_SHUTDOWN_MSG);
     let _ = encode::send_diag(&mut self.conn, &diag, Severity::Fatal);

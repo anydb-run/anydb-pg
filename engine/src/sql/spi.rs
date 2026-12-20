@@ -152,20 +152,23 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
       if self.txn.shared.is_some() && self.txn.after_trigger.borrow().has_pending_deferred() {
         let abort_source = AbortSource::new();
         let abort = abort_source.token();
-        if let Err(err) = self
-          .flush_deferred_triggers(self.txn.simple_batch_budget, &abort)
-          .await
+        if let Err(err) =
+          pinned(|| self.flush_deferred_triggers(self.txn.simple_batch_budget, &abort)).await
         {
           if let Some(txn_rc) = self.txn.shared.take() {
-            let _ = txn_rc.lock().await.rollback().await;
+            let _ = pinned(|| async { txn_rc.lock().await.rollback().await }).await;
           }
-          self.release_xact_advisory().await;
+          if self.engine.cluster.advisory.held_cnt() > 0 {
+            pinned(|| self.release_xact_advisory()).await;
+          }
           self.gin_discard();
           self.clear_pending_routine();
           self.txn.notify_buf.rollback();
-          AfterTriggerState::clear_all(&self.txn.after_trigger).await;
+          pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
           self.restore_local_guc();
-          if let Err(rollback_err) = self.rollback_plugin_txn(self.txn.simple_batch_budget).await {
+          if let Err(rollback_err) =
+            pinned(|| self.rollback_plugin_txn(self.txn.simple_batch_budget)).await
+          {
             log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
           }
           self.txn.read_only = false;
@@ -176,23 +179,29 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
           return Err(err);
         }
       }
-      AfterTriggerState::clear_all(&self.txn.after_trigger).await;
+      pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
       if let Some(txn_rc) = self.txn.shared.as_ref().map(Rc::clone) {
         let dirty = !self.txn.notify_buf.is_empty()
           || !self.txn.gin_pending.borrow().is_empty()
           || !self.txn.hnsw_pending.borrow().is_empty()
           || !self.txn.pending_routine_li.is_empty();
         let pristine = !dirty && txn_rc.lock().await.is_autocommit_read_pristine();
-        if !pristine && let Err(err) = self.commit_txn(txn_rc, self.txn.simple_batch_budget).await {
+        if !pristine
+          && let Err(err) = pinned(|| self.commit_txn(txn_rc, self.txn.simple_batch_budget)).await
+        {
           // Detach only after the failed commit settled; a cancelled commit
           // keeps the handle so the session Drop can still roll it back.
           self.txn.shared = None;
-          self.release_xact_advisory().await;
+          if self.engine.cluster.advisory.held_cnt() > 0 {
+            pinned(|| self.release_xact_advisory()).await;
+          }
           self.gin_discard();
           self.clear_pending_routine();
           self.txn.notify_buf.rollback();
           self.restore_local_guc();
-          if let Err(rollback_err) = self.rollback_plugin_txn(self.txn.simple_batch_budget).await {
+          if let Err(rollback_err) =
+            pinned(|| self.rollback_plugin_txn(self.txn.simple_batch_budget)).await
+          {
             log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
           }
           self.txn.read_only = false;
@@ -204,7 +213,9 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
         }
         self.txn.shared = None;
         if pristine {
-          if let Err(rollback_err) = self.rollback_plugin_txn(self.txn.simple_batch_budget).await {
+          if let Err(rollback_err) =
+            pinned(|| self.rollback_plugin_txn(self.txn.simple_batch_budget)).await
+          {
             log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
           }
         } else {
@@ -222,17 +233,21 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
       }
     } else {
       if let Some(txn_rc) = self.txn.shared.take() {
-        let _ = txn_rc.lock().await.rollback().await;
+        let _ = pinned(|| async { txn_rc.lock().await.rollback().await }).await;
       }
       self.gin_discard();
       self.clear_pending_routine();
       self.txn.notify_buf.rollback();
-      AfterTriggerState::clear_all(&self.txn.after_trigger).await;
-      if let Err(rollback_err) = self.rollback_plugin_txn(self.txn.simple_batch_budget).await {
+      pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
+      if let Err(rollback_err) =
+        pinned(|| self.rollback_plugin_txn(self.txn.simple_batch_budget)).await
+      {
         log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
       }
     }
-    self.release_xact_advisory().await;
+    if self.engine.cluster.advisory.held_cnt() > 0 {
+      pinned(|| self.release_xact_advisory()).await;
+    }
     self.restore_local_guc();
     self.txn.read_only = false;
     self.txn.explicit = false;
@@ -404,7 +419,7 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
       && !self.txn.explicit
       && self.txn.state == TransactionStatus::Idle
     {
-      self.discard_idle_txn(budget).await;
+      pinned(|| self.discard_idle_txn(budget)).await;
     }
     Ok(())
   }
@@ -417,7 +432,7 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
       let budget = stream.budget;
       drop(stream);
       if !explicit && !self.txn.explicit && self.txn.state == TransactionStatus::Idle {
-        self.discard_idle_txn(budget).await;
+        pinned(|| self.discard_idle_txn(budget)).await;
       }
     }
     Ok(())

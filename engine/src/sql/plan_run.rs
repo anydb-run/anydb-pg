@@ -1,12 +1,18 @@
 //! Physical plan execution and result encoding.
 
-use core::{cell::Cell, future::Future};
+use core::{
+  cell::Cell,
+  future::Future,
+  pin::Pin,
+  task::{Context, Poll},
+};
 
 use anydb_base::{
   AbortableBackoff, Error as BaseError, ExpBackoff, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_IO_ERROR,
   SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_SERIALIZATION_FAILURE,
 };
 use anydb_kv::KvClient;
+use hio::time::Elapsed;
 
 use super::{prelude::*, *};
 use crate::pl_host::RoutineTrampoline;
@@ -69,16 +75,43 @@ fn is_retryable_autocommit_insert_diag(diag: &PgDiag) -> bool {
   }
 }
 
-async fn run_with_budget<T>(budget: TimeoutBudget, fut: impl Future<Output = PgResult<T>>) -> PgResult<T> {
-  match budget.effective_deadline() {
-    Some(deadline) => match timeout_at(deadline, fut).await {
-      Ok(res) => res,
-      Err(_) => {
-        let kind = budget.expired_kind(Instant::now()).unwrap_or(TimeoutKind::Statement);
-        Err(pg_error(kind.sqlstate(), kind.message()))
+/// Single-storage budget wrapper so `fut` is never duplicated in coroutine state.
+enum BudgetFut<F, T> {
+  Plain(F),
+  Timed { fut: T, budget: TimeoutBudget },
+}
+
+impl<O, F: Future<Output = PgResult<O>>, T: Future<Output = Result<PgResult<O>, Elapsed>>> Future
+  for BudgetFut<F, T>
+{
+  type Output = PgResult<O>;
+
+  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
+    // SAFETY: `self` is pinned and each variant's inner future is never moved out.
+    let this = unsafe { self.get_unchecked_mut() };
+    match this {
+      // SAFETY: `fut` is structurally pinned inside `Self::Plain`.
+      Self::Plain(fut) => unsafe { Pin::new_unchecked(fut) }.poll(cx),
+      Self::Timed { fut, budget } => {
+        // SAFETY: `fut` is structurally pinned inside `Self::Timed`.
+        match unsafe { Pin::new_unchecked(fut) }.poll(cx) {
+          Poll::Pending => Poll::Pending,
+          Poll::Ready(Ok(res)) => Poll::Ready(res),
+          Poll::Ready(Err(_)) => {
+            let kind = budget.expired_kind(Instant::now()).unwrap_or(TimeoutKind::Statement);
+            Poll::Ready(Err(pg_error(kind.sqlstate(), kind.message())))
+          }
+        }
       }
-    },
-    None => fut.await,
+    }
+  }
+}
+
+#[inline]
+fn run_with_budget<O>(budget: TimeoutBudget, fut: impl Future<Output = PgResult<O>>) -> impl Future<Output = PgResult<O>> {
+  match budget.effective_deadline() {
+    Some(deadline) => BudgetFut::Timed { fut: timeout_at(deadline, fut), budget },
+    None => BudgetFut::Plain(fut),
   }
 }
 
@@ -88,65 +121,44 @@ impl<B: KvClient> EmbedSqlSession<B> {
     match self.cancel_token() {
       Some(token) => match select(Box::pin(self.run_plan(req)), token.aborted()).await {
         Either::Left(outcome) => outcome,
-        Either::Right(()) => {
-          let _ = self.abort_statement().await;
-          Err(self.remote_cancel_diag())
-        }
+        Either::Right(()) => { let _ = pinned(|| self.abort_statement()).await; Err(self.remote_cancel_diag()) }
       },
       None => self.run_plan(req).await,
     }
   }
 
   pub(super) async fn run_plan(&mut self, req: PlanRunReq<'_>) -> PgResult<()> {
-    // `dispatch` runs `guard_statement_table_locks` before `run_plan`, which
-    // may already open `self.txn.shared` while `state` stays `Idle` for a
-    // standalone autocommit `INSERT`. An extended pipeline sets `state` to
-    // `InTransaction` via `begin_simple_batch`, so checking `Idle` guarantees
-    // no prior user statement shares this transaction.
     let can_retry_insert = self.txn.state == TransactionStatus::Idle
       && !self.txn.explicit
       && is_retryable_autocommit_insert_plan(&self.engine, &req.catalog, &req.plan);
-    if !can_retry_insert {
-      return self.run_plan_once(req).await;
-    }
-    let budget = req.budget;
-    let abort = req.abort;
+    if !can_retry_insert { return self.run_plan_once(req).await; }
+    pinned(|| self.run_plan_insert_retry(req)).await
+  }
+
+  #[cold]
+  async fn run_plan_insert_retry(&mut self, req: PlanRunReq<'_>) -> PgResult<()> {
+    let (budget, abort) = (req.budget, req.abort);
     let mut backoff = AbortableBackoff::new(ExpBackoff::cas(), budget, abort);
     let mut attempt = 0_u32;
     loop {
-      if attempt > 0 && self.txn.shared.is_none() {
-        pinned(|| self.guard_statement_table_locks(budget)).await?;
-      }
+      if attempt > 0 && self.txn.shared.is_none() { pinned(|| self.guard_statement_table_locks(budget)).await?; }
       let attempt_req = PlanRunReq {
-        sql: req.sql,
-        plan: Rc::clone(&req.plan),
-        point_fast: req.point_fast.as_ref().map(Rc::clone),
-        point_update: req.point_update.as_ref().map(Rc::clone),
-        col_name_li: req.col_name_li.as_ref().map(Rc::clone),
-        col_ty_li: req.col_ty_li.as_ref().map(Rc::clone),
-        col_tymod_li: req.col_tymod_li.as_ref().map(Rc::clone),
-        budget: req.budget,
-        abort: req.abort,
-        max_row: req.max_row,
-        param_li: req.param_li.clone(),
-        result_fmt_li: req.result_fmt_li,
+        sql: req.sql, plan: Rc::clone(&req.plan),
+        point_fast: req.point_fast.as_ref().map(Rc::clone), point_update: req.point_update.as_ref().map(Rc::clone),
+        col_name_li: req.col_name_li.as_ref().map(Rc::clone), col_ty_li: req.col_ty_li.as_ref().map(Rc::clone),
+        col_tymod_li: req.col_tymod_li.as_ref().map(Rc::clone), budget: req.budget, abort: req.abort,
+        max_row: req.max_row, param_li: req.param_li.clone(), result_fmt_li: req.result_fmt_li,
         catalog: Rc::clone(&req.catalog),
       };
       match self.run_plan_once(attempt_req).await {
         Ok(()) => return Ok(()),
-        Err(diag)
-          if attempt < MAX_AUTOCOMMIT_INSERT_RETRY
-            && self.txn.state == TransactionStatus::Idle
-            && self.txn.shared.is_none()
-            && is_retryable_autocommit_insert_diag(&diag) =>
+        Err(diag) if attempt < MAX_AUTOCOMMIT_INSERT_RETRY && self.txn.state == TransactionStatus::Idle
+          && self.txn.shared.is_none() && is_retryable_autocommit_insert_diag(&diag) =>
         {
           attempt = attempt.saturating_add(1);
           self.reset_output();
           backoff.wait().await.map_err(|err| match err {
-            BaseError::Canceled => pg_error(
-              SQLSTATE_QUERY_CANCELED,
-              "canceling statement due to user request",
-            ),
+            BaseError::Canceled => pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement due to user request"),
             BaseError::Timeout(kind) => pg_error(kind.sqlstate(), kind.message()),
             other => pg_error(SQLSTATE_INTERNAL_ERROR, other.to_string()),
           })?;
@@ -157,29 +169,12 @@ impl<B: KvClient> EmbedSqlSession<B> {
   }
 
   async fn run_plan_once(&mut self, req: PlanRunReq<'_>) -> PgResult<()> {
-    // Clear the previous statement's fence-hit marker on every run.
     self.txn.stale_schema_hit = false;
-    cpu::checkpoint().map_err(diag::cpu_diag)?;
     let in_txn = self.txn.state == TransactionStatus::InTransaction;
-    let fence_li = plan_schema_fence_li(&req.plan, req.catalog.as_ref());
-    let schema_fence = fence_li.first().copied();
-    // Explicit transactions and already-open extended pipelines commit later,
-    // after the lease may have expired, so they always arm every fence.
-    // Single-statement implicit extended pipelines check lease freshness.
-    let must_arm_fence = self.txn.explicit || (in_txn && self.txn.shared.is_some());
-    let fence_armed = if must_arm_fence {
-      !fence_li.is_empty()
-    } else {
-      fence_li.iter().any(|fence| !self.engine.is_schema_fence_fresh(fence, Instant::now()))
-    };
-    if !self.txn.explicit
-      && self.txn.shared.is_none()
-      && self.default_isolation_level().is_read_committed()
-    {
+    if !self.txn.explicit && self.txn.shared.is_none() && self.default_isolation_level().is_read_committed() {
       let root_node = req.plan.node(req.plan.root());
       if matches!(root_node, Some(PlanNode::Project { .. } | PlanNode::Limit { .. }))
-        && let Some(fast) = req.point_fast.as_ref()
-        && fast.lock.is_none()
+        && let Some(fast) = req.point_fast.as_ref() && fast.lock.is_none()
       {
         check_plan_table_priv(&self.engine, &self.identity.auth, Some(req.catalog.as_ref()), &req.plan)?;
         let time_zone = fast.needs_effect.then(|| self.effective_time_zone());
@@ -190,8 +185,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
         match run_with_budget(req.budget, exec).await {
           Ok(Some(mut row_li)) => {
             let (name_li, col_ty_li, col_tymod_li) = resolve_output_cols(&req);
-            cpu::checkpoint().map_err(diag::cpu_diag)?;
             let row_cnt = row_li.len();
+            if row_cnt > 1 { cpu::checkpoint().map_err(diag::cpu_diag)?; }
             self.env.metric.record_request();
             self.encode_flat_row_li(&mut row_li, name_li, col_ty_li, col_tymod_li, req.result_fmt_li)?;
             cpu::checkpoint().map_err(diag::cpu_diag)?;
@@ -200,44 +195,47 @@ impl<B: KvClient> EmbedSqlSession<B> {
             return Ok(());
           }
           Ok(None) => {}
-          Err(diag) => {
-            if in_txn { self.txn.state = TransactionStatus::FailedTransaction; }
-            return Err(diag);
-          }
+          Err(diag) => { if in_txn { self.txn.state = TransactionStatus::FailedTransaction; } return Err(diag); }
         }
-      } else if matches!(root_node, Some(PlanNode::Update(_)))
-        && let Some(fast) = req.point_update.as_ref()
-      {
-        let time_zone = fast.needs_effect.then(|| self.effective_time_zone());
-        let stale_schema = Cell::new(false);
-        let lock_ms = self.effective_timeout().lock_ms;
-        let backend_pid = self.backend_pid();
-        let exec = fast.execute_autocommit(
-          AutocommitSelectCtx { engine: &self.engine, time_zone: time_zone.as_deref().unwrap_or("") },
-          (&self.identity.auth, req.catalog.as_ref(), req.abort, &stale_schema),
-          (self.env.stmt_now_micro, req.budget, lock_ms, backend_pid),
-          (&req.plan, &req.param_li, FastFence { fence: schema_fence, armed: fence_armed }),
-        );
-        let outcome = run_with_budget(req.budget, exec).await;
-        if stale_schema.get() { self.txn.stale_schema_hit = true; }
-        match outcome {
-          Ok(Some(out)) => {
-            self.env.metric.record_request();
-            self.output.out_row_li.clear();
-            self.output.col_tymod_li.clear();
-            self.output.col_fmt_li.clear();
-            self.output.out_tag = command_tag("UPDATE", out.affected_cnt);
-            return Ok(());
-          }
-          Ok(None) => {}
-          Err(diag) => {
-            if in_txn { self.txn.state = TransactionStatus::FailedTransaction; }
-            return Err(diag);
-          }
-        }
+      } else if matches!(root_node, Some(PlanNode::Update(_))) && let Some(fast) = req.point_update.clone() {
+        return Box::pin(self.run_plan_point_update(req, fast, in_txn)).await;
       }
     }
+    let fence_li = plan_schema_fence_li(&req.plan, req.catalog.as_ref());
+    let fence_armed = self.should_arm_fence(in_txn, &fence_li);
     Box::pin(self.run_plan_slow(req, fence_li, fence_armed)).await
+  }
+
+  fn should_arm_fence(&self, in_txn: bool, fence_li: &[SchemaFence]) -> bool {
+    if self.txn.explicit || (in_txn && self.txn.shared.is_some()) { !fence_li.is_empty() }
+    else { fence_li.iter().any(|fence| !self.engine.is_schema_fence_fresh(fence, Instant::now())) }
+  }
+
+  async fn run_plan_point_update(&mut self, req: PlanRunReq<'_>, fast: Rc<PointUpdateFastPlan>, in_txn: bool) -> PgResult<()> {
+    cpu::checkpoint().map_err(diag::cpu_diag)?;
+    let fence_li = plan_schema_fence_li(&req.plan, req.catalog.as_ref());
+    let fence_armed = self.should_arm_fence(in_txn, &fence_li);
+    let time_zone = fast.needs_effect.then(|| self.effective_time_zone());
+    let stale_schema = Cell::new(false);
+    let exec = fast.execute_autocommit(
+      AutocommitSelectCtx { engine: &self.engine, time_zone: time_zone.as_deref().unwrap_or("") },
+      (&self.identity.auth, req.catalog.as_ref(), req.abort, &stale_schema),
+      (self.env.stmt_now_micro, req.budget, self.effective_timeout().lock_ms, self.backend_pid()),
+      (&req.plan, &req.param_li, FastFence { fence: fence_li.first().copied(), armed: fence_armed }),
+    );
+    let outcome = run_with_budget(req.budget, exec).await;
+    if stale_schema.get() { self.txn.stale_schema_hit = true; }
+    match outcome {
+      Ok(Some(out)) => {
+        self.env.metric.record_request();
+        self.output.out_row_li.clear(); self.output.col_tymod_li.clear(); self.output.col_fmt_li.clear();
+        self.output.out_tag = command_tag("UPDATE", out.affected_cnt);
+        return Ok(());
+      }
+      Ok(None) => {}
+      Err(diag) => { if in_txn { self.txn.state = TransactionStatus::FailedTransaction; } return Err(diag); }
+    }
+    self.run_plan_slow(req, fence_li, fence_armed).await
   }
 
   async fn run_plan_slow(

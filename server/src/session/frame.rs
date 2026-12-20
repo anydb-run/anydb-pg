@@ -63,7 +63,14 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   pub(super) async fn serve_frame(&mut self, tag: u8, meter: &mut CpuMeter) -> Result<Control> {
     let over = meter.check().is_err();
     let payload = take(&mut self.read_buf);
-    let outcome = metered(meter, self.serve_payload_bytes(tag, &payload, over)).await;
+    let outcome = if over {
+      pinned(|| self.serve_payload_bytes(tag, &payload, true)).await
+    } else {
+      match meter.track(self.serve_payload_bytes(tag, &payload, false)).await {
+        Ok(res) => res,
+        Err(_) => Err(Error::State("thread CPU clock failed")),
+      }
+    };
     self.read_buf = payload;
     outcome
   }
@@ -95,7 +102,14 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     meter: &mut CpuMeter,
   ) -> Result<Control> {
     let over = meter.check().is_err();
-    metered(meter, self.dispatch_frame_bytes(tag, payload, over)).await
+    if over {
+      pinned(|| self.dispatch_frame_bytes(tag, payload, true)).await
+    } else {
+      match meter.track(self.dispatch_frame_bytes(tag, payload, false)).await {
+        Ok(res) => res,
+        Err(_) => Err(Error::State("thread CPU clock failed")),
+      }
+    }
   }
 
   /// Parses and dispatches one frontend frame inside the caller's active meter.

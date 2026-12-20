@@ -1,11 +1,14 @@
 //! Cached primary-key and unique-index point read fast path.
+use core::mem::replace;
+
+use anydb_base::KeyspaceId;
 use anydb_catalog::{IndexMeta, IndexState};
 use anydb_exec::predicate_holds_env;
 use anydb_index::{IndexKeyBuf, decode_unique_value, encode_key_col_into, index_prefix_into};
 use anydb_kv::{GetReq, KvClient, KvError};
 use anydb_plan::{BoundValue, CatalogView, StmtKind};
 use anydb_sql_dialect::NoSysView;
-use anydb_store::ReadShape;
+use anydb_store::{ReadShape, RowKeyAad};
 
 use super::{prelude::*, *};
 use crate::{
@@ -438,53 +441,49 @@ impl PointSelectFastPlan {
 /// out of the row; a repeated slot falls back to cloning because the earlier
 /// occurrence already consumed its value. A non-column item list is evaluated
 /// against the intact row.
-fn project_row(
-  fast: &PointSelectFastPlan,
-  plan: &PlanRef<'_>,
-  row: DataRow,
-  slot: &SlotValue,
-  env: EvalEnv<'_, NoSysView>,
-) -> PgResult<DataRow> {
+fn project_row(fast: &PointSelectFastPlan, plan: &PlanRef<'_>, mut row: DataRow, slot: &SlotValue, env: EvalEnv<'_, NoSysView>) -> PgResult<DataRow> {
   if let Some(expr_li) = &fast.item_expr_li {
     let mut out = Vec::with_capacity(expr_li.len());
-    for &expr in expr_li {
-      out.push(eval_expr_env(plan, expr, &row, slot, env).map_err(exec_diag)?);
-    }
+    for &expr in expr_li { out.push(eval_expr_env(plan, expr, &row, slot, env).map_err(exec_diag)?); }
     return Ok(out);
   }
-  if fast.is_identity_project {
-    return Ok(row);
-  }
-  let mut seen = vec![false; row.len()];
-  let mut distinct = true;
-  for &slot in &fast.project_slot_li {
-    match seen.get_mut(slot) {
-      Some(flag) if !*flag => *flag = true,
-      _ => {
-        distinct = false;
-        break;
-      }
-    }
-  }
-  Ok(if distinct {
-    let mut value_li: Vec<Option<OwnedDatum>> = row.into_iter().map(Some).collect();
-    fast
-      .project_slot_li
-      .iter()
-      .map(|&slot| {
-        value_li
-          .get_mut(slot)
-          .and_then(Option::take)
-          .unwrap_or(OwnedDatum::Null)
-      })
-      .collect()
+  if fast.is_identity_project { return Ok(row); }
+  let distinct = if row.len() <= 64 {
+    let mut bits = 0_u64;
+    fast.project_slot_li.iter().all(|&i| { let ok = i < row.len() && (bits & (1_u64 << i)) == 0; bits |= 1_u64 << (i & 63); ok })
   } else {
-    fast
-      .project_slot_li
-      .iter()
-      .map(|&slot| row.get(slot).cloned().unwrap_or(OwnedDatum::Null))
-      .collect()
-  })
+    let mut seen = vec![false; row.len()];
+    fast.project_slot_li.iter().all(|&i| seen.get_mut(i).is_some_and(|f| !replace(f, true)))
+  };
+  let mut out = Vec::with_capacity(fast.project_slot_li.len());
+  for &i in &fast.project_slot_li {
+    out.push(if distinct {
+      row.get_mut(i).map_or(OwnedDatum::Null, |c| replace(c, OwnedDatum::Null))
+    } else {
+      row.get(i).cloned().unwrap_or(OwnedDatum::Null)
+    });
+  }
+  Ok(out)
+}
+
+struct OneRowCtx<'a> {
+  keyspace_id: KeyspaceId,
+  slot: &'a SlotValue,
+  now_micro: i64,
+  effect: Option<&'a RefCell<EvalEffect>>,
+}
+
+fn decode_filter_project_one(
+  fast: &PointSelectFastPlan, plan_ref: &PlanRef<'_>, key: &[u8], raw: &[u8], ctx: OneRowCtx<'_>,
+) -> PgResult<Vec<DataRow>> {
+  let row = fast.store.decode_projected(raw, &fast.projection, RowKeyAad::new(ctx.keyspace_id, key)).map_err(store_error_diag)?;
+  let env: EvalEnv<'_, NoSysView> = EvalEnv {
+    host: None, policy: dialect_policy::<PgDialect>(), now_micro: Some(ctx.now_micro), effect: ctx.effect,
+  };
+  for pred in &fast.pred_li {
+    if !predicate_holds_env(plan_ref, *pred, &row, ctx.slot, env).map_err(exec_diag)? { return Ok(Vec::new()); }
+  }
+  Ok(vec![project_row(fast, plan_ref, row, ctx.slot, env)?])
 }
 
 fn filter_and_project_rows(
@@ -671,20 +670,23 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
   let (key_li, raw_li) = match probe {
     PointProbe::Pk(handle_li) => {
       if handle_li.is_empty() { return Ok(Some(Vec::new())); }
+      if let [handle] = handle_li.as_slice() {
+        let key = fast.store.row_key(handle);
+        let Some(raw) = autocommit_get_one(&backend, key.clone(), budget).await? else { return Ok(Some(Vec::new())); };
+        let one = OneRowCtx { keyspace_id, slot: &slot, now_micro: stmt_now_micro, effect: effect_cell.as_deref() };
+        return Ok(Some(decode_filter_project_one(fast, &plan_ref, &key, &raw, one)?));
+      }
       let key_li: Vec<Vec<u8>> = handle_li.iter().map(|handle| fast.store.row_key(handle)).collect();
-      let raw_li = if let [key] = key_li.as_slice() {
-        vec![autocommit_get_one(&backend, key.clone(), budget).await?]
-      } else {
-        autocommit_get_many(&backend, key_li.clone(), budget).await?
-      };
+      let raw_li = autocommit_get_many(&backend, key_li.clone(), budget).await?;
       (key_li, raw_li)
     }
     PointProbe::UniqueIndex { key, .. } => {
       let Some(idx_val) = autocommit_get_one(&backend, key, budget).await? else { return Ok(Some(Vec::new())); };
       let handle = decode_unique_value(&idx_val, fast.store.handle_layout().handle_kind()).map_err(|err| store_error_diag(err.into()))?;
       let row_key = fast.store.row_key(&handle);
-      let raw = autocommit_get_one(&backend, row_key.clone(), budget).await?;
-      (vec![row_key], vec![raw])
+      let Some(raw) = autocommit_get_one(&backend, row_key.clone(), budget).await? else { return Ok(Some(Vec::new())); };
+      let one = OneRowCtx { keyspace_id, slot: &slot, now_micro: stmt_now_micro, effect: effect_cell.as_deref() };
+      return Ok(Some(decode_filter_project_one(fast, &plan_ref, &row_key, &raw, one)?));
     }
   };
   let mut row_li = Vec::with_capacity(raw_li.len());

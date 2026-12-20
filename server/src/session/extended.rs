@@ -13,6 +13,30 @@ enum ParseOutcome {
   Close,
 }
 
+/// Streams remaining rows after a mid-batch flush threshold crossing.
+#[cold]
+async fn send_row_tail(
+  conn: &mut Conn,
+  rest_li: &[DataRowFieldList<'_>],
+  suspended: bool,
+  cmd_tag: &str,
+) -> Result<()> {
+  let threshold = conn.stream.cfg().flush_threshold;
+  conn.flush().await?;
+  for row in rest_li {
+    encode::send_be(conn, &BeMessage::DataRow(Cow::Borrowed(row.as_ref())))?;
+    if conn.stream.pending_out() >= threshold {
+      conn.flush().await?;
+    }
+  }
+  if suspended {
+    encode::send_be(conn, &BeMessage::PortalSuspended)?;
+  } else {
+    encode::send_command(conn, cmd_tag)?;
+  }
+  Ok(())
+}
+
 impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Opens the implicit transaction of a new extended-query pipeline.
   ///
@@ -395,7 +419,32 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     .await;
     match raced {
       timeout::Race::Done(Ok(out)) => {
-        encode::send_extended_output(&mut self.conn, &out).await?;
+        match &out {
+          ExecOutput::RowSet(batch)
+            if self.conn.stream.pending_out() < self.conn.stream.cfg().flush_threshold =>
+          {
+            let threshold = self.conn.stream.cfg().flush_threshold;
+            let mut flushed = false;
+            for (idx, row) in batch.row_li.iter().enumerate() {
+              encode::send_be(&mut self.conn, &BeMessage::DataRow(Cow::Borrowed(row.as_ref())))?;
+              if self.conn.stream.pending_out() >= threshold {
+                pinned(|| send_row_tail(&mut self.conn, &batch.row_li[idx + 1..], batch.suspended, &batch.cmd_tag)).await?;
+                flushed = true;
+                break;
+              }
+            }
+            if !flushed {
+              if batch.suspended {
+                encode::send_be(&mut self.conn, &BeMessage::PortalSuspended)?;
+              } else {
+                encode::send_command(&mut self.conn, &batch.cmd_tag)?;
+              }
+            }
+          }
+          _ => {
+            pinned(|| encode::send_extended_output(&mut self.conn, &out)).await?;
+          }
+        }
         let copy_out = match &out {
           ExecOutput::CopyIn { .. } => {
             self.mode.enter_copy_in(true);
