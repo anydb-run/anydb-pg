@@ -114,8 +114,9 @@ fn extended_point_select_uses_single_tso_and_preserves_pipeline_and_explicit_txn
     sql(session.sync(true).await)?;
 
     // 1. Implicit extended pipeline with a single PK point SELECT must take the
-    // zero-txn fast path (1 TSO total).
-    let before = cluster.tso_batch_cnt();
+    // zero-txn fast path (1 TSO total, 0 scans).
+    let scan_before = cluster.scan_call_cnt();
+    let ts_before = cluster.tso_one();
     sql(session.begin_simple_batch(budget, &abort).await)?;
     sql(
       session
@@ -131,10 +132,16 @@ fn extended_point_select_uses_single_tso_and_preserves_pipeline_and_explicit_txn
     let out = sql(session.execute_portal("p1", 0, budget, &abort).await)?;
     assert_eq!(first_cell_text(out).as_deref(), Some("v1"));
     sql(session.sync(true).await)?;
-    let fast_tso = cluster.tso_batch_cnt() - before;
+    let ts_after = cluster.tso_one();
+    let fast_tso = (ts_after & 0x3_ffff) - (ts_before & 0x3_ffff) - 1;
     assert_eq!(
       fast_tso, 1,
       "implicit extended point select should use exactly 1 TSO"
+    );
+    assert_eq!(
+      cluster.scan_call_cnt() - scan_before,
+      0,
+      "implicit extended point select should bypass table scan"
     );
 
     // 2. Multi-statement implicit extended pipeline (INSERT then SELECT before
@@ -172,7 +179,7 @@ fn extended_point_select_uses_single_tso_and_preserves_pipeline_and_explicit_txn
     // 3. Explicit BEGIN; SELECT ... WHERE k = $1; COMMIT; must return the row
     // and reuse the freshly opened transaction's start_ts (1 TSO, not 2).
     sql(session.execute_simple("BEGIN", budget, &abort).await)?;
-    let exp_before = cluster.tso_batch_cnt();
+    let exp_before = cluster.tso_one();
     sql(
       session
         .bind(BindReq {
@@ -186,7 +193,8 @@ fn extended_point_select_uses_single_tso_and_preserves_pipeline_and_explicit_txn
     )?;
     let exp_out = sql(session.execute_portal("pe", 0, budget, &abort).await)?;
     assert_eq!(first_cell_text(exp_out).as_deref(), Some("v2"));
-    let exp_tso = cluster.tso_batch_cnt() - exp_before;
+    let exp_after = cluster.tso_one();
+    let exp_tso = (exp_after & 0x3_ffff) - (exp_before & 0x3_ffff) - 1;
     assert_eq!(
       exp_tso, 1,
       "first select in a fresh explicit transaction should reuse start_ts"
