@@ -207,7 +207,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
       if !self.txn.explicit
         && self.txn.shared.is_none()
         && self.default_isolation_level().is_read_committed()
-        && matches!(plan.node(plan.root()), Some(PlanNode::Project { .. }))
+        && matches!(
+          plan.node(plan.root()),
+          Some(PlanNode::Project { .. } | PlanNode::Limit { .. })
+        )
         && let Some(fast) = point_fast.as_ref()
         && fast.lock.is_none()
       {

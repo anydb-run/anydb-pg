@@ -87,24 +87,35 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .any(|needle| contains_ascii_ci(bytes, needle))
   }
 
-  /// SQL text of one portal, used for the `pg_stat_activity` query column.
-  pub(super) fn portal_sql_text(&self, portal: &str) -> Rc<str> {
-    self
+  /// Looks up portal query text, cluster-view flag, and read-only point-select
+  /// eligibility in a single portal + prepared lookup.
+  pub(super) fn portal_exec_meta(&self, portal: &str, max_row: u32) -> (Option<Rc<str>>, bool, bool) {
+    let Some(prepared) = self
       .plan
       .portal
       .get(portal)
       .and_then(|bound| self.plan.prepared.get(&bound.stmt))
-      .map_or_else(|| Rc::from(""), |prepared| Rc::clone(&prepared.trimmed_sql))
-  }
-
-  /// Whether one portal reads cluster state that the cached view must refresh.
-  pub(super) fn portal_needs_cluster_view(&self, portal: &str) -> bool {
-    self
-      .plan
-      .portal
-      .get(portal)
-      .and_then(|bound| self.plan.prepared.get(&bound.stmt))
-      .is_some_and(|prepared| prepared.needs_cluster_view)
+    else {
+      return (None, false, false);
+    };
+    let is_ro_point = !self.txn.explicit
+      && self.txn.shared.is_none()
+      && max_row == 0
+      && self.default_isolation_level().is_read_committed()
+      && prepared.can_fast_exec
+      && self.engine.is_node_lease_live()
+      && self.cached_plan_entry(prepared).is_some_and(|entry| {
+        entry.point_fast.is_some()
+          && matches!(
+            entry.plan.node(entry.plan.root()),
+            Some(PlanNode::Project { .. } | PlanNode::Limit { .. })
+          )
+      });
+    (
+      Some(Rc::clone(&prepared.trimmed_sql)),
+      prepared.needs_cluster_view,
+      is_ro_point,
+    )
   }
 
   /// Diagnostic for a remote cancel or administrator terminate.
@@ -130,6 +141,21 @@ impl<B: KvClient> EmbedSqlSession<B> {
     needs_cluster_view: bool,
     budget: TimeoutBudget,
   ) -> PgResult<()> {
+    self
+      .begin_execution_inner(session_pid, sql, needs_cluster_view, budget, false)
+      .await
+  }
+
+  /// Marks the backend active, allowing a resident `_sys` snapshot peek when
+  /// `reuse_ro_snap` is enabled (live node lease on a read-only point select).
+  pub(super) async fn begin_execution_inner(
+    &mut self,
+    session_pid: u32,
+    sql: &str,
+    needs_cluster_view: bool,
+    budget: TimeoutBudget,
+    reuse_ro_snap: bool,
+  ) -> PgResult<()> {
     // A previous failed portal may not have reached its clear path.
     self.plan.active_portal.replace(None);
     let remote_cancel = self
@@ -142,11 +168,17 @@ impl<B: KvClient> EmbedSqlSession<B> {
     }
     if let Some(user_id) = self.identity.login_auth.user_id {
       let org_id = self.identity.login_auth.org_id;
-      let snapshot = self
-        .engine
-        .org_snapshot(org_id, budget)
-        .await
-        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      let cached = reuse_ro_snap
+        .then(|| self.engine.cached_org_snapshot(org_id))
+        .flatten();
+      let snapshot = match cached {
+        Some(snap) => snap,
+        None => self
+          .engine
+          .org_snapshot(org_id, budget)
+          .await
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?,
+      };
       let disabled = snapshot
         .user(user_id)
         .is_some_and(|user| user.org_id == org_id && user.disabled);
@@ -163,10 +195,18 @@ impl<B: KvClient> EmbedSqlSession<B> {
       return Err(pg_error(kind.sqlstate(), kind.message()));
     }
     self.engine.mark_session(session_pid, "active", sql);
-    if let Some(application_name) = self.guc.map.get("application_name") {
-      self
+    if !self.guc.map.is_empty()
+      && let Some(application_name) = self.guc.map.get("application_name")
+      && let Some(activity) = self
         .engine
-        .set_session_application(session_pid, application_name);
+        .cluster
+        .activity_map
+        .borrow_mut()
+        .get_mut(&session_pid)
+      && activity.application_name != application_name.as_str()
+    {
+      activity.application_name.clear();
+      activity.application_name.push_str(application_name);
     }
     if needs_cluster_view {
       self

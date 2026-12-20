@@ -1,5 +1,6 @@
 //! Extended-query portal execution.
 
+use anydb_base::DatabaseId;
 use anydb_kv::KvClient;
 
 use super::{
@@ -21,6 +22,7 @@ struct StreamOutMeta<'a> {
 struct PortalRunMeter {
   meter: CpuMeter,
   before: u64,
+  is_ro_point: bool,
 }
 
 impl<B: KvClient> EmbedSqlSession<B> {
@@ -29,6 +31,30 @@ impl<B: KvClient> EmbedSqlSession<B> {
       let _ = self.abort_statement().await;
     }
     res
+  }
+
+  /// Reuses the session's cached catalog for a live-lease autocommit point select
+  /// when the database epoch, residency, and org ACL state are unchanged.
+  fn try_reuse_point_catalog(&self, is_ro_point: bool) -> Option<Rc<EmbedCatalog>> {
+    if !is_ro_point || !self.engine.is_node_lease_live() {
+      return None;
+    }
+    let cached = self.plan.cached_catalog.as_ref()?;
+    let org_id = self.identity.auth.org_id;
+    let db_id = self.identity.auth.db_id;
+    if !self.engine.db_loaded(org_id, db_id)
+      || self.engine.db_epoch(org_id, db_id) != self.plan.cached_epoch
+      || !self.engine.catalog.dir.borrow().org_dbs_loaded(org_id)
+    {
+      return None;
+    }
+    let org_key = (org_id, DatabaseId::new(0));
+    if self.engine.inval.db_state.borrow().contains_key(&org_key)
+      && !self.engine.db_loaded(org_id, DatabaseId::new(0))
+    {
+      return None;
+    }
+    Some(Rc::clone(cached))
   }
 
   /// Decodes a portal's flat-buffered parameters without cloning raw byte buffers.
@@ -40,6 +66,28 @@ impl<B: KvClient> EmbedSqlSession<B> {
     param_oid_li: &[u32],
     param_fmt_li: &[FormatCode],
   ) -> PgResult<Vec<OwnedDatum>> {
+    self.decode_portal_param_li_inner(portal, catalog, plan, param_oid_li, Some(param_fmt_li))
+  }
+
+  /// Decodes a portal's flat-buffered parameters borrowing its stored format codes.
+  fn decode_portal_param_li_borrowed(
+    &self,
+    portal: &str,
+    catalog: &EmbedCatalog,
+    plan: Option<&PlanIr>,
+    param_oid_li: &[u32],
+  ) -> PgResult<Vec<OwnedDatum>> {
+    self.decode_portal_param_li_inner(portal, catalog, plan, param_oid_li, None)
+  }
+
+  fn decode_portal_param_li_inner(
+    &self,
+    portal: &str,
+    catalog: &EmbedCatalog,
+    plan: Option<&PlanIr>,
+    param_oid_li: &[u32],
+    param_fmt_override: Option<&[FormatCode]>,
+  ) -> PgResult<Vec<OwnedDatum>> {
     let bound = self
       .plan
       .portal
@@ -48,23 +96,68 @@ impl<B: KvClient> EmbedSqlSession<B> {
     if bound.param_span_li.is_empty() {
       return Ok(Vec::new());
     }
+    let fmt_li = param_fmt_override.unwrap_or(&bound.param_format_li);
     match plan {
       Some(plan) => Self::decode_param_li(
         catalog,
         plan,
         param_oid_li,
-        param_fmt_li,
+        fmt_li,
         &bound.param_buf,
         &bound.param_span_li,
       ),
       None => Self::decode_param_li_oid(
         catalog,
         param_oid_li,
-        param_fmt_li,
+        fmt_li,
         &bound.param_buf,
         &bound.param_span_li,
       ),
     }
+  }
+
+  /// Moves the session's materialized output buffers into a [`PortalCache`].
+  fn take_output_cache(&mut self) -> PortalCache {
+    PortalCache {
+      col_name_li: take(&mut self.output.col_name_li),
+      col_ty_li: take(&mut self.output.col_ty_li),
+      col_tymod_li: take(&mut self.output.col_tymod_li),
+      col_fmt_li: take(&mut self.output.col_fmt_li),
+      row_li: take(&mut self.output.out_row_li),
+      flat_buf: take(&mut self.output.out_flat_buf),
+      flat_span_li: take(&mut self.output.out_flat_span_li),
+      flat_row_cnt: take(&mut self.output.out_flat_row_cnt),
+      flat_col_cnt: take(&mut self.output.out_flat_col_cnt),
+      tag: take(&mut self.output.out_tag),
+      copy_out: take(&mut self.output.out_copy),
+      copy_in: take(&mut self.output.out_copy_in),
+    }
+  }
+
+  /// Rebinds one prepared statement after a stale-schema fence hit.
+  async fn rebind_stale_portal(
+    &mut self,
+    portal: &str,
+    trimmed_sql: &str,
+    param_oid_li: &[u32],
+    budget: TimeoutBudget,
+  ) -> PgResult<StaleRebindOut> {
+    let (stmt_name, param_fmt_li) = self
+      .plan
+      .portal
+      .get(portal)
+      .map(|b| (b.stmt.clone(), b.param_format_li.clone()))
+      .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+    self
+      .rebind_stale_prepared(StaleRebindReq {
+        stmt_name: &stmt_name,
+        sql: trimmed_sql,
+        portal,
+        param_oid_li,
+        param_fmt_li: &param_fmt_li,
+        budget,
+      })
+      .await
   }
 
   /// Stores one pulled streaming batch into `self`'s flat output buffers and `PortalCache`.
@@ -86,20 +179,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
       self.output.col_tymod_li.clear();
       self.output.col_fmt_li.clear();
     }
-    Ok(PortalCache {
-      col_name_li: take(&mut self.output.col_name_li),
-      col_ty_li: take(&mut self.output.col_ty_li),
-      col_tymod_li: take(&mut self.output.col_tymod_li),
-      col_fmt_li: take(&mut self.output.col_fmt_li),
-      row_li: take(&mut self.output.out_row_li),
-      flat_buf: take(&mut self.output.out_flat_buf),
-      flat_span_li: take(&mut self.output.out_flat_span_li),
-      flat_row_cnt: take(&mut self.output.out_flat_row_cnt),
-      flat_col_cnt: take(&mut self.output.out_flat_col_cnt),
-      tag: meta.tag,
-      copy_out: None,
-      copy_in: None,
-    })
+    let mut cache = self.take_output_cache();
+    cache.tag = meta.tag;
+    cache.copy_out = None;
+    cache.copy_in = None;
+    Ok(cache)
   }
 
   /// Runs or resumes one portal after [`Self::begin_execution`] marked it active.
@@ -111,9 +195,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
     abort: &AbortToken,
     run: PortalRunMeter,
   ) -> PgResult<ExecOutput<'s>> {
-    let PortalRunMeter { mut meter, before } = run;
+    let PortalRunMeter { mut meter, before, is_ro_point } = run;
     let result = meter
-      .track(self.run_portal(portal, max_row, timeout, abort))
+      .track(self.run_portal(portal, max_row, timeout, abort, is_ro_point))
       .await;
     let result = self.finish_cpu(&meter, before, result);
     // Encoding a partial batch may itself exhaust the budget. Release the stream
@@ -164,6 +248,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     max_row: u32,
     timeout: TimeoutBudget,
     abort: &AbortToken,
+    is_ro_point: bool,
   ) -> PgResult<(usize, usize, bool)> {
     Box::pin(async move {
       // Publish the executing portal so a `COMMIT`/`ROLLBACK` issued through
@@ -251,21 +336,21 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .cache
         .is_none()
       {
-        let catalog = {
-          let snap = self.catalog_snapshot(budget).await;
-          self.abort_if_in_txn(snap).await?
+        let catalog = match self.try_reuse_point_catalog(is_ro_point) {
+          Some(cached) => cached,
+          None => {
+            let snap = self.catalog_snapshot(budget).await;
+            self.abort_if_in_txn(snap).await?
+          }
         };
         let (
-          stmt_name,
           trimmed_sql,
           can_fast_exec,
           cached_entry,
           param_oid_li,
-          cache_param_type_li,
           mut col_name_li,
           mut col_ty_li,
           mut col_tymod_li,
-          param_fmt_li,
           result_fmt_li,
         ) = {
           let bound = self
@@ -280,16 +365,13 @@ impl<B: KvClient> EmbedSqlSession<B> {
             .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement"))?;
           let hit = self.cached_plan_entry(prepared);
           (
-            bound.stmt.clone(),
             Rc::clone(&prepared.trimmed_sql),
             prepared.can_fast_exec,
             hit,
             Rc::clone(&prepared.param_oid_li),
-            prepared.cache_param_type_li.clone(),
             Rc::clone(&prepared.col_name_li),
             Rc::clone(&prepared.col_ty_li),
             Rc::clone(&prepared.col_tymod_li),
-            bound.param_format_li.clone(),
             bound.result_format_li.clone(),
           )
         };
@@ -302,6 +384,17 @@ impl<B: KvClient> EmbedSqlSession<B> {
           let entry = match cached_entry {
             Some(hit) => hit,
             None => {
+              let (stmt_name, cache_param_type_li) = {
+                let bound = self
+                  .plan
+                  .portal
+                  .get(portal)
+                  .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+                let prepared = self.plan.prepared.get(&bound.stmt).ok_or_else(|| {
+                  PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement")
+                })?;
+                (bound.stmt.clone(), prepared.cache_param_type_li.clone())
+              };
               let entry = {
                 let bound = self.bind_cached_typed(&catalog, &trimmed_sql, &cache_param_type_li);
                 self.abort_if_in_txn(bound).await?
@@ -326,13 +419,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
           let point_fast = entry.point_fast.clone();
           let point_update = entry.point_update.clone();
           let param_li = {
-            let decoded = self.decode_bound_param_li(
-              portal,
-              &catalog,
-              Some(&plan),
-              &param_oid_li,
-              &param_fmt_li,
-            );
+            let decoded =
+              self.decode_portal_param_li_borrowed(portal, &catalog, Some(&plan), &param_oid_li);
             self.abort_if_in_txn(decoded).await?
           };
 
@@ -383,14 +471,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
                     param_li,
                     catalog,
                   } = self
-                    .rebind_stale_prepared(StaleRebindReq {
-                      stmt_name: &stmt_name,
-                      sql: &trimmed_sql,
-                      portal,
-                      param_oid_li: &param_oid_li,
-                      param_fmt_li: &param_fmt_li,
-                      budget,
-                    })
+                    .rebind_stale_portal(portal, &trimmed_sql, &param_oid_li, budget)
                     .await?;
                   let mut retry_stream = self
                     .open_portal_stream(PlanRunReq {
@@ -478,14 +559,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
                 param_li,
                 catalog,
               } = self
-                .rebind_stale_prepared(StaleRebindReq {
-                  stmt_name: &stmt_name,
-                  sql: &trimmed_sql,
-                  portal,
-                  param_oid_li: &param_oid_li,
-                  param_fmt_li: &param_fmt_li,
-                  budget,
-                })
+                .rebind_stale_portal(portal, &trimmed_sql, &param_oid_li, budget)
                 .await?;
               self
                 .run_plan_cancellable(PlanRunReq {
@@ -511,20 +585,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
               let _ = self.abort_statement().await;
             }
             outcome?;
-            let built = PortalCache {
-              col_name_li: take(&mut self.output.col_name_li),
-              col_ty_li: take(&mut self.output.col_ty_li),
-              col_tymod_li: take(&mut self.output.col_tymod_li),
-              col_fmt_li: take(&mut self.output.col_fmt_li),
-              row_li: take(&mut self.output.out_row_li),
-              flat_buf: take(&mut self.output.out_flat_buf),
-              flat_span_li: take(&mut self.output.out_flat_span_li),
-              flat_row_cnt: take(&mut self.output.out_flat_row_cnt),
-              flat_col_cnt: take(&mut self.output.out_flat_col_cnt),
-              tag: take(&mut self.output.out_tag),
-              copy_out: take(&mut self.output.out_copy),
-              copy_in: take(&mut self.output.out_copy_in),
-            };
+            let built = self.take_output_cache();
             if let Some(bound) = self.plan.portal.get_mut(portal) {
               bound.row_off = 0;
               bound.cache = Some(built);
@@ -535,18 +596,23 @@ impl<B: KvClient> EmbedSqlSession<B> {
             .as_ref()
             .map(|hit| Rc::clone(&hit.plan))
             .or_else(|| {
+              let cache_param_type_li = self
+                .plan
+                .portal
+                .get(portal)
+                .and_then(|bound| self.plan.prepared.get(&bound.stmt))
+                .map(|prepared| prepared.cache_param_type_li.clone())?;
               self
                 .bind_cached_typed(&catalog, &trimmed_sql, &cache_param_type_li)
                 .ok()
                 .map(|entry| Rc::clone(&entry.plan))
             });
           let param_li = {
-            let decoded = self.decode_bound_param_li(
+            let decoded = self.decode_portal_param_li_borrowed(
               portal,
               &catalog,
               bound_entry.as_deref(),
               &param_oid_li,
-              &param_fmt_li,
             );
             self.abort_if_in_txn(decoded).await?
           };
@@ -585,20 +651,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
             }
           };
           self.abort_if_in_txn(result).await?;
-          let built = PortalCache {
-            col_name_li: take(&mut self.output.col_name_li),
-            col_ty_li: take(&mut self.output.col_ty_li),
-            col_tymod_li: take(&mut self.output.col_tymod_li),
-            col_fmt_li: take(&mut self.output.col_fmt_li),
-            row_li: take(&mut self.output.out_row_li),
-            flat_buf: take(&mut self.output.out_flat_buf),
-            flat_span_li: take(&mut self.output.out_flat_span_li),
-            flat_row_cnt: take(&mut self.output.out_flat_row_cnt),
-            flat_col_cnt: take(&mut self.output.out_flat_col_cnt),
-            tag: take(&mut self.output.out_tag),
-            copy_out: take(&mut self.output.out_copy),
-            copy_in: take(&mut self.output.out_copy_in),
-          };
+          let built = self.take_output_cache();
           if let Some(bound) = self.plan.portal.get_mut(portal) {
             bound.row_off = 0;
             bound.cache = Some(built);
@@ -681,15 +734,17 @@ impl<B: KvClient> EmbedSqlSession<B> {
       let _active = metric.enter_active();
       let engine = Rc::clone(&self.engine);
       let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+      let mut is_ro_point = false;
       let prep = meter
         .track(async {
           // An abandoned `COPY TO STDOUT` cursor must not outlive the statement
           // that started it; its scan and autocommit transaction end first.
           self.reap_copy_out(timeout).await;
-          let sql_text = self.portal_sql_text(portal);
-          let needs_cluster_view = self.portal_needs_cluster_view(portal);
+          let (sql_text, needs_cluster_view, ro_point) = self.portal_exec_meta(portal, max_row);
+          is_ro_point = ro_point;
+          let sql = sql_text.as_deref().unwrap_or("");
           self
-            .begin_execution(session_pid, sql_text.as_ref(), needs_cluster_view, timeout)
+            .begin_execution_inner(session_pid, sql, needs_cluster_view, timeout, ro_point)
             .await
         })
         .await;
@@ -730,7 +785,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         max_row,
         timeout,
         abort,
-        PortalRunMeter { meter, before },
+        PortalRunMeter { meter, before, is_ro_point },
       ))
       .await;
       Self::finish_execution(&engine, session_pid, timeout).await;

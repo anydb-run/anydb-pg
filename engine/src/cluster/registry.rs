@@ -42,14 +42,6 @@ impl<B: KvClient> EngineCtx<B> {
     }
   }
 
-  /// Updates the client application name rendered for one local backend.
-  pub(crate) fn set_session_application(&self, pid: u32, application_name: &str) {
-    if let Some(activity) = self.cluster.activity_map.borrow_mut().get_mut(&pid) {
-      activity.application_name.clear();
-      activity.application_name.push_str(application_name);
-    }
-  }
-
   /// Aborts one local backend, or every local backend for this node's pid.
   pub fn cancel_backend(&self, pid: u32) -> bool {
     self.cancel_backend_with(pid, CancelReason::Cancel)

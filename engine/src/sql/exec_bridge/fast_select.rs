@@ -13,28 +13,20 @@ use crate::{
   sql::{diag::store_error_diag, dml_host::coerce_for_column},
 };
 
+/// Constant or bound-parameter `LIMIT`/`OFFSET` operand.
+#[derive(Debug, Clone, Copy)]
+pub(crate) enum LimitArg {
+  Const(usize),
+  Param(usize),
+}
+
 /// Pre-resolved executor metadata of a single-table point select.
 pub(crate) struct PointSelectFastPlan {
-  /// Store bound to the pinned table descriptor.
-  pub store: TableStore,
-  /// Whether the table exposes a primary key usable for point probes.
-  pub has_pk: bool,
-  /// Eligible public, non-partial, non-expression unique B-tree secondary indexes.
-  pub unique_index_li: Vec<IndexMeta>,
-  /// Optional row lock (`FOR UPDATE` / `FOR NO KEY UPDATE` / `FOR SHARE` / `FOR KEY SHARE`).
-  pub lock: Option<(StoreLockStrength, LockWait)>,
-  /// Scan and post-scan predicates, all of which must hold for the row.
-  pub pred_li: Vec<ExprId>,
-  /// Columns decoded from the stored row.
-  pub projection: Vec<ColId>,
-  /// Scan slots of the final projection, in output order.
-  pub project_slot_li: Vec<usize>,
-  /// Non-column projection expressions evaluated against the decoded row.
-  pub item_expr_li: Option<Vec<ExprId>>,
-  /// Whether the final projection is the decoded row in scan order.
-  pub is_identity_project: bool,
-  /// Constant `LIMIT`, applied after every matched row is projected.
-  pub limit: Option<usize>,
+  pub store: TableStore, pub has_pk: bool, pub unique_index_li: Vec<IndexMeta>,
+  pub lock: Option<(StoreLockStrength, LockWait)>, pub pred_li: Vec<ExprId>,
+  pub projection: Vec<ColId>, pub project_slot_li: Vec<usize>,
+  pub item_expr_li: Option<Vec<ExprId>>, pub is_identity_project: bool,
+  pub limit: Option<LimitArg>, pub inner_limit: Option<LimitArg>, pub offset: Option<LimitArg>,
 }
 
 impl fmt::Debug for PointSelectFastPlan {
@@ -57,24 +49,11 @@ pub(super) fn plain_pred(plan: &PlanRef<'_>, expr: ExprId, depth: u32) -> bool {
   }
   match plan.expr.node(expr) {
     Some(
-      ExprNode::Null
-      | ExprNode::Bool(_)
-      | ExprNode::Int1(_)
-      | ExprNode::Uint1(_)
-      | ExprNode::Int2(_)
-      | ExprNode::Uint2(_)
-      | ExprNode::Int4(_)
-      | ExprNode::Uint4(_)
-      | ExprNode::Int8(_)
-      | ExprNode::Uint8(_)
-      | ExprNode::Int128(_)
-      | ExprNode::Uint128(_)
-      | ExprNode::Float4(_)
-      | ExprNode::Float8(_)
-      | ExprNode::Text(_)
-      | ExprNode::Bytea(_)
-      | ExprNode::Uuid(_)
-      | ExprNode::Column(_),
+      ExprNode::Null | ExprNode::Bool(_) | ExprNode::Int1(_) | ExprNode::Uint1(_)
+      | ExprNode::Int2(_) | ExprNode::Uint2(_) | ExprNode::Int4(_) | ExprNode::Uint4(_)
+      | ExprNode::Int8(_) | ExprNode::Uint8(_) | ExprNode::Int128(_) | ExprNode::Uint128(_)
+      | ExprNode::Float4(_) | ExprNode::Float8(_) | ExprNode::Text(_) | ExprNode::Bytea(_)
+      | ExprNode::Uuid(_) | ExprNode::Column(_),
     ) => true,
     Some(ExprNode::Param(slot)) => matches!(
       plan.slot_li.get(*slot as usize),
@@ -119,20 +98,49 @@ pub(super) fn slots_within(ir: &ExprIr<'_>, expr: ExprId, col_cnt: usize, depth:
   }
 }
 
-/// Evaluates a non-negative integer literal, or returns `None` for any other
-/// expression so a parameterized `LIMIT`/`OFFSET` keeps the generic path.
-fn literal_nonneg(plan: &PlanRef<'_>, expr: ExprId) -> Option<u64> {
-  match plan.expr.node(expr)? {
-    ExprNode::Int1(value) => u64::try_from(*value).ok(),
-    ExprNode::Uint1(value) => Some(u64::from(*value)),
-    ExprNode::Int2(value) => u64::try_from(*value).ok(),
-    ExprNode::Uint2(value) => Some(u64::from(*value)),
-    ExprNode::Int4(value) => u64::try_from(*value).ok(),
-    ExprNode::Uint4(value) => Some(u64::from(*value)),
-    ExprNode::Int8(value) => u64::try_from(*value).ok(),
-    ExprNode::Uint8(value) => Some(*value),
-    _ => None,
+fn parse_limit_arg(plan: &PlanRef<'_>, mut expr: ExprId) -> Option<LimitArg> {
+  for _ in 0..8 {
+    match plan.expr.node(expr)? {
+      ExprNode::Cast { arg, .. } => expr = *arg,
+      ExprNode::Param(slot) => match plan.slot_li.get(*slot as usize)? {
+        Slot::Param(idx) => return Some(LimitArg::Param(*idx as usize)),
+        _ => return None,
+      },
+      ExprNode::Int1(v) => return usize::try_from(*v).ok().map(LimitArg::Const), ExprNode::Int2(v) => return usize::try_from(*v).ok().map(LimitArg::Const),
+      ExprNode::Int4(v) => return usize::try_from(*v).ok().map(LimitArg::Const), ExprNode::Int8(v) => return usize::try_from(*v).ok().map(LimitArg::Const),
+      ExprNode::Uint1(v) => return Some(LimitArg::Const(usize::from(*v))), ExprNode::Uint2(v) => return Some(LimitArg::Const(usize::from(*v))),
+      ExprNode::Uint4(v) => return usize::try_from(*v).ok().map(LimitArg::Const), ExprNode::Uint8(v) => return usize::try_from(*v).ok().map(LimitArg::Const),
+      _ => return None,
+    }
   }
+  None
+}
+
+fn datum_nonneg_limit(datum: &OwnedDatum) -> Option<Option<usize>> {
+  let n = match datum {
+    OwnedDatum::Null => return Some(None),
+    OwnedDatum::Int1(v) => usize::try_from(*v).ok()?,
+    OwnedDatum::Int2(v) => usize::try_from(*v).ok()?,
+    OwnedDatum::Int4(v) => usize::try_from(*v).ok()?,
+    OwnedDatum::Int8(v) => usize::try_from(*v).ok()?,
+    OwnedDatum::Uint1(v) => usize::from(*v),
+    OwnedDatum::Uint2(v) => usize::from(*v),
+    OwnedDatum::Uint4(v) => usize::try_from(*v).ok()?,
+    OwnedDatum::Uint8(v) => usize::try_from(*v).ok()?,
+    _ => return None,
+  };
+  Some(Some(n))
+}
+
+fn resolve_limit_arg(arg: LimitArg, param_li: &[OwnedDatum]) -> Option<Option<usize>> {
+  match arg { LimitArg::Const(n) => Some(Some(n)), LimitArg::Param(i) => datum_nonneg_limit(param_li.get(i)?) }
+}
+
+fn resolve_fast_limit(fast: &PointSelectFastPlan, param_li: &[OwnedDatum]) -> Option<Option<usize>> {
+  if let Some(off) = fast.offset && !matches!(resolve_limit_arg(off, param_li)?, None | Some(0)) { return None; }
+  let outer = match fast.limit { Some(lim) => resolve_limit_arg(lim, param_li)?, None => None };
+  let inner = match fast.inner_limit { Some(lim) => resolve_limit_arg(lim, param_li)?, None => None };
+  Some(match (outer, inner) { (Some(a), Some(b)) => Some(a.min(b)), (a, b) => a.or(b) })
 }
 
 const fn is_point_unique_key_type(ty: SqlType) -> bool {
@@ -275,33 +283,27 @@ impl PointSelectFastPlan {
     let root = plan.root();
     // Walk only the reachable root chain so unreachable dead nodes never
     // disqualify a valid point lookup.
-    let (project_id, limit) = match plan.node(root)? {
-      PlanNode::Limit {
-        input,
-        limit,
-        offset,
-        ties,
-      } => {
-        if ties.is_some() {
-          return None;
-        }
-        if let Some(offset) = offset
-          && literal_nonneg(&plan_ref, *offset) != Some(0)
-        {
-          return None;
-        }
-        let limit = match limit {
-          Some(expr) => Some(usize::try_from(literal_nonneg(&plan_ref, *expr)?).ok()?),
-          None => None,
-        };
-        (*input, limit)
+    let (project_id, limit, offset) = match plan.node(root)? {
+      PlanNode::Limit { input, limit, offset, ties } => {
+        if ties.is_some() { return None; }
+        let offset = match offset { Some(e) => Some(parse_limit_arg(&plan_ref, *e)?), None => None };
+        let limit = match limit { Some(e) => Some(parse_limit_arg(&plan_ref, *e)?), None => None };
+        (*input, limit, offset)
       }
-      _ => (root, None),
+      _ => (root, None, None),
     };
     let PlanNode::Project { input, item_li } = plan.node(project_id)? else {
       return None;
     };
-    let mut cur_id = *input;
+    let (mut cur_id, inner_limit) = match plan.node(*input)? {
+      PlanNode::Limit { input: next, limit: lim, offset: off, ties } => {
+        if ties.is_some() { return None; }
+        if let Some(e) = off && !matches!(parse_limit_arg(&plan_ref, *e)?, LimitArg::Const(0)) { return None; }
+        let inner = match lim { Some(e) => Some(parse_limit_arg(&plan_ref, *e)?), None => None };
+        (*next, inner)
+      }
+      _ => (*input, None),
+    };
     let mut pred_li = Vec::new();
     let mut depth = 0_u32;
     let (scan_id, scan) = loop {
@@ -411,16 +413,8 @@ impl PointSelectFastPlan {
         .enumerate()
         .all(|(slot, &project)| slot == project);
     Some(Rc::new(Self {
-      store,
-      has_pk,
-      unique_index_li,
-      lock,
-      pred_li,
-      projection,
-      project_slot_li,
-      item_expr_li,
-      is_identity_project,
-      limit,
+      store, has_pk, unique_index_li, lock, pred_li, projection,
+      project_slot_li, item_expr_li, is_identity_project, limit, inner_limit, offset,
     }))
   }
 }
@@ -480,14 +474,6 @@ fn project_row(
   })
 }
 
-/// Applies the constant `LIMIT` of a fast plan.
-fn apply_limit(fast: &PointSelectFastPlan, mut row_li: Vec<DataRow>) -> Vec<DataRow> {
-  if let Some(limit) = fast.limit {
-    row_li.truncate(limit);
-  }
-  row_li
-}
-
 fn filter_and_project_rows(
   fast: &PointSelectFastPlan,
   plan_ref: &PlanRef<'_>,
@@ -512,7 +498,7 @@ fn filter_and_project_rows(
       return Ok(None);
     }
   }
-  Ok(Some(apply_limit(fast, out_li)))
+  Ok(Some(out_li))
 }
 
 /// Executes a cached point select, or returns `None` when its parameters do
@@ -526,6 +512,7 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
   super::analyze::check_one_table_priv_in(
     ctx.engine, ctx.auth, ctx.catalog.as_deref(), fast.store.meta(), PRIV_SELECT, ctx.backend_pid,
   )?;
+  let Some(resolved_limit) = resolve_fast_limit(fast, param_li) else { return Ok(None); };
   let plan_ref = PlanIr::as_ref(plan);
   let slot = SlotValue { param_li: param_li.to_vec(), effect: Some(Rc::clone(&ctx.effect)), ..SlotValue::default() };
   let Some(probe) = resolve_point_probe(&plan_ref, fast, &slot, ctx.stmt_now_micro) else {
@@ -586,7 +573,9 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
   let env: EvalEnv<'_, NoSysView> = EvalEnv {
     host: None, policy: dialect_policy::<PgDialect>(), now_micro: Some(ctx.stmt_now_micro), effect: Some(ctx.effect.as_ref()),
   };
-  filter_and_project_rows(fast, &plan_ref, row_li, &slot, env, is_unique_probe && fast.lock.is_some())
+  let mut out = filter_and_project_rows(fast, &plan_ref, row_li, &slot, env, is_unique_probe && fast.lock.is_some())?;
+  if let (Some(rows), Some(limit)) = (out.as_mut(), resolved_limit) { rows.truncate(limit); }
+  Ok(out)
 }
 
 /// Session facts the autocommit fast path needs before the bridge exists.
@@ -618,6 +607,45 @@ async fn autocommit_get_one<B: KvClient>(
   Ok(raw_li.into_iter().next().flatten())
 }
 
+/// Performs a single-region multi-key leader read at `u64::MAX`, falling back
+/// to a real TSO on `KeyLocked` or when the keys are not known to share one region.
+async fn autocommit_get_many<B: KvClient>(
+  backend: &B,
+  key_li: Vec<Vec<u8>>,
+  budget: TimeoutBudget,
+) -> PgResult<Vec<Option<Vec<u8>>>> {
+  let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+  if backend.region_cnt(&key_ref_li) == Some(1) {
+    match backend
+      .get(GetReq {
+        key_li: key_li.clone(),
+        ts: u64::MAX,
+        mode: ReadMode::Leader,
+        budget,
+        now: Instant::now(),
+        request_source: None,
+      })
+      .await
+    {
+      Ok(raw_li) => return Ok(raw_li),
+      Err(KvError::KeyLocked(_)) => {}
+      Err(err) => return Err(store_error_diag(err.into())),
+    }
+  }
+  let ts = backend.tso().await.map_err(|err| store_error_diag(err.into()))?;
+  backend
+    .get(GetReq {
+      key_li,
+      ts,
+      mode: ReadMode::Leader,
+      budget,
+      now: Instant::now(),
+      request_source: None,
+    })
+    .await
+    .map_err(|err| store_error_diag(err.into()))
+}
+
 /// Executes a cached unlocked point select without opening a transaction.
 pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
   ctx: AutocommitSelectCtx<'_, B>,
@@ -628,6 +656,8 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
   budget: TimeoutBudget,
 ) -> PgResult<Option<Vec<DataRow>>> {
   if fast.lock.is_some() { return Ok(None); }
+  let Some(resolved_limit) = resolve_fast_limit(fast, param_li) else { return Ok(None); };
+  if resolved_limit == Some(0) { return Ok(Some(Vec::new())); }
   let AutocommitSelectCtx { engine, time_zone } = ctx;
   let plan_ref = PlanIr::as_ref(plan);
   let mut effect = EvalEffect::default();
@@ -644,11 +674,7 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
       let raw_li = if let [key] = key_li.as_slice() {
         vec![autocommit_get_one(&backend, key.clone(), budget).await?]
       } else {
-        let ts = backend.tso().await.map_err(|err| store_error_diag(err.into()))?;
-        backend.get(GetReq {
-          key_li: key_li.clone(),
-          ts, mode: ReadMode::Leader, budget, now: Instant::now(), request_source: None,
-        }).await.map_err(|err| store_error_diag(err.into()))?
+        autocommit_get_many(&backend, key_li.clone(), budget).await?
       };
       (key_li, raw_li)
     }
@@ -671,7 +697,9 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
   let env: EvalEnv<'_, NoSysView> = EvalEnv {
     host: None, policy: dialect_policy::<PgDialect>(), now_micro: Some(stmt_now_micro), effect: Some(&effect_cell),
   };
-  filter_and_project_rows(fast, &plan_ref, row_li, &slot, env, false)
+  let mut out = filter_and_project_rows(fast, &plan_ref, row_li, &slot, env, false)?;
+  if let (Some(rows), Some(limit)) = (out.as_mut(), resolved_limit) { rows.truncate(limit); }
+  Ok(out)
 }
 
 fn lock_label(strength: StoreLockStrength) -> &'static str {

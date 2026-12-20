@@ -1,12 +1,6 @@
 use std::cell::RefCell;
 
-use super::{
-  usage_batch::{
-    ShutdownDrain, drain_shutdown_workers, drain_usage_batch_mux, drain_usage_batch_mux_shutdown,
-    spawn_local_usage_flusher,
-  },
-  *,
-};
+use super::{usage_batch::*, *};
 use anydb_kv::GcLeaseStamp;
 use crate::{
   engine::drain_storage_rx,
@@ -17,7 +11,7 @@ use crate::{
     renew,
   },
 };
-use anydb_usage::UsageTarget;
+use anydb_usage::{UsageBgFlusher, UsageBgSweeper, UsageTarget};
 
 /// Disk retention moves once per hour, so one sweep per hour is sufficient.
 const USAGE_SWEEP_INTERVAL_MS: u64 = HOUR_MS;
@@ -305,11 +299,19 @@ where
     .storage_recv
     .try_recv()
     .map_err(|_| String::from("storage receiver was not routed to the Infra core"))?;
-  let usage_store = engine.usage_store().map_err(|err| err.to_string())?;
+  let usage_store = Rc::new(engine.usage_store().map_err(|err| err.to_string())?);
   let mirror_sink = input.usage_mirror.map(UsageSender::sink);
   let usage_abort = AbortSource::new();
   let usage_abort_tok = usage_abort.token();
   let mut collector = receiver.into_billing_collector(engine.node_id.get());
+  let usage_timeout = Duration::from_millis(USAGE_FLUSH_TIMEOUT_MS);
+  let mut bg_flusher = UsageBgFlusher::spawn(Rc::clone(&usage_store), usage_timeout, usage_abort_tok.clone());
+  let bg_sweeper = UsageBgSweeper::spawn(
+    Rc::clone(&usage_store),
+    [UsageTarget::Sys, UsageTarget::Engine(EngineKind::Pg)],
+    usage_timeout,
+    usage_abort_tok.clone(),
+  );
   let mut user_tx_li: Vec<Option<AsyncTx<spsc::Ring<RuntimeInvalidation>>>> =
     (0..input.worker_cnt).map(|_| None).collect();
   let mut signal_tx_li: Vec<Option<NodeSignalTx>> =
@@ -396,7 +398,19 @@ where
       cdc_idle = false;
       cdc_idle_until_ms = 0;
     }
-    let usage_wait = collector.flush_in(Instant::now(), usage_interval);
+    if let Some(done) = bg_flusher.try_recv()
+      && let Err(err) = collector.apply_flush_done(done)
+    {
+      log::debug!("anydb: infra periodic usage flush failed: {err}");
+    }
+    if let Some(Err(err)) = bg_sweeper.try_recv() {
+      log::warn!("anydb: infra usage retention sweep failed: {err}");
+    }
+    let usage_wait = if bg_flusher.inflight() {
+      None
+    } else {
+      collector.flush_in(Instant::now(), usage_interval)
+    };
     let lease_due = if lease_stamp.ms == 0 {
       now_ms
     } else {
@@ -462,7 +476,7 @@ where
             .unwrap_or(Duration::MAX)
             .min(Duration::from_millis(wait_ms)),
         ),
-        async {
+        select(bg_flusher.recv_if_inflight(), async {
           if collector.is_closed() || collector.backpressured() {
             pending().await
           } else {
@@ -470,7 +484,7 @@ where
               .recv(TimeoutBudget::empty(), &usage_abort_tok)
               .await
           }
-        },
+        }),
       ),
     )
     .await;
@@ -482,12 +496,18 @@ where
           cdc_idle_until_ms = 0;
         }
       }
-      Either::Right(Either::Right(Ok(Some(slice)))) => {
+      Either::Right(Either::Right(Either::Left(Some(done)))) => {
+        if let Err(err) = collector.apply_flush_done(done) {
+          log::debug!("anydb: infra periodic usage flush failed: {err}");
+        }
+      }
+      Either::Right(Either::Right(Either::Left(None))) => {}
+      Either::Right(Either::Right(Either::Right(Ok(Some(slice))))) => {
         mirror(slice);
         collector.ingest(slice);
       }
-      Either::Right(Either::Right(Ok(None))) => {}
-      Either::Right(Either::Right(Err(_))) => break,
+      Either::Right(Either::Right(Either::Right(Ok(None)))) => {}
+      Either::Right(Either::Right(Either::Right(Err(_)))) => break,
       Either::Left(Either::Left(Either::Left(batch))) => match batch {
         Ok(Some(batch)) => {
           // The feed delivered committed rows again, so the reconnect gap is
@@ -581,19 +601,13 @@ where
     // A slow RPC below must not hold a local DDL wakeup back, so the source is
     // drained again once the periodic block finishes.
     let mut ran_rpc = false;
-    if collector.flush_in(Instant::now(), usage_interval) == Some(Duration::ZERO) {
-      ran_rpc = true;
-      if let Err(err) = pinned(|| {
-        collector.flush_metered(
-          &usage_store,
-          usage_flush_budget(),
-          &usage_abort_tok,
-          &mut mirror,
-        )
-      })
-      .await
+    if !bg_flusher.inflight()
+      && collector.flush_in(Instant::now(), usage_interval) == Some(Duration::ZERO)
+    {
+      if let Some(job) = collector.prepare_flush(Instant::now())
+        && let Err(job) = bg_flusher.try_submit(job)
       {
-        log::debug!("anydb: infra periodic usage flush failed: {err}");
+        collector.restore_flush_job(*job);
       }
       collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
     }
@@ -715,23 +729,7 @@ where
           last_usage_sweep_ms = now_ms;
           let min_hour = (now_ms / HOUR_MS)
             .saturating_sub(u64::from(cfg.usage_hourly_retention_day).saturating_mul(24));
-          if min_hour > 0 {
-            let target_li = [UsageTarget::Sys, UsageTarget::Engine(EngineKind::Pg)];
-            if let Err(err) = pinned(|| {
-              usage_store.sweep_expired(
-                target_li,
-                0,
-                min_hour,
-                infra_rpc_budget(),
-                &usage_abort_tok,
-              )
-            })
-            .await
-            {
-              log::warn!("anydb: infra usage retention sweep failed: {err}");
-            }
-            collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
-          }
+          bg_sweeper.try_submit(min_hour);
         }
       }
       collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
@@ -750,6 +748,12 @@ where
     log::warn!("anydb: infra node lease release failed: {err}");
   }
   cdc.abort();
+  drop(bg_sweeper);
+  if let Some(done) = bg_flusher.finish(usage_timeout).await
+    && let Err(err) = collector.apply_flush_done(done)
+  {
+    log::debug!("anydb: infra inflight usage flush failed before shutdown: {err}");
+  }
   let shutdown_abort = AbortSource::new();
   let shutdown_tok = shutdown_abort.token();
   // The stop signal can precede the last worker handoff. Drain while waiting

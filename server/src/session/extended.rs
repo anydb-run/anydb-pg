@@ -85,7 +85,7 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// three-valued instead of a boolean that conflates "skip until Sync" with
   /// "close".
   async fn ensure_stmt_parsed(&mut self, stmt: &str) -> Result<ParseOutcome> {
-    if !self.pending_parse.contains(stmt) {
+    if self.pending_parse.is_empty() || !self.pending_parse.contains(stmt) {
       return Ok(ParseOutcome::Ready);
     }
     let Some((sql, param_oid_li)) = self
@@ -250,7 +250,7 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     }
     // Reject an over-limit portal before the executor inserts it, so the
     // reported error leaves no half-bound portal behind.
-    if !self.portal_stmt.contains_key(portal) && self.portal_stmt.len() >= PORTAL_LIMIT {
+    if self.portal_stmt.len() >= PORTAL_LIMIT && !self.portal_stmt.contains_key(portal) {
       let diag = PgDiag::new("54000", "too many portals in this session");
       return self.pipeline_error(Box::new(diag)).await;
     }
@@ -354,7 +354,13 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     if self.mode.skip_until_sync() {
       return Ok(Control::Continue);
     }
-    if let Some(stmt) = self.portal_stmt.get(portal).cloned() {
+    if !self.pending_parse.is_empty()
+      && let Some(stmt) = self
+        .portal_stmt
+        .get(portal)
+        .filter(|stmt| self.pending_parse.contains(stmt.as_str()))
+        .cloned()
+    {
       match self.ensure_stmt_parsed(stmt.as_str()).await? {
         ParseOutcome::Ready => {}
         ParseOutcome::ErrorSkip => return Ok(Control::Continue),
@@ -363,16 +369,17 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     }
     let budget = self.timeout.statement_budget_now();
     let abort = self.cancel.token.clone();
-    let maybe_guc = self
+    // Single portal+prepared lookup; `is_set_local` implies `sql_syncs_guc`,
+    // so non-GUC hot queries skip the `SET LOCAL` scan entirely.
+    let (maybe_guc, set_local) = self
       .portal_stmt
       .get(portal)
       .and_then(|stmt| self.prep.get(stmt.as_str()))
-      .is_some_and(|entry| sql_syncs_guc(&entry.sql));
-    let set_local = self
-      .portal_stmt
-      .get(portal)
-      .and_then(|stmt| self.prep.get(stmt.as_str()))
-      .is_some_and(|entry| is_set_local(&entry.sql));
+      .map_or((false, false), |entry| {
+        let syncs = sql_syncs_guc(&entry.sql);
+        let local = syncs && is_set_local(&entry.sql);
+        (syncs, local)
+      });
     if set_local && self.session.txn_status() == TransactionStatus::Idle {
       encode::send_diag(
         &mut self.conn,
@@ -511,7 +518,7 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       encode::send_error(&mut self.conn, &diag)?;
     }
     self.sync_txn();
-    if self.txn == TransactionStatus::Idle {
+    if self.txn == TransactionStatus::Idle && !self.portal_stmt.is_empty() {
       // Named portals end with their transaction, so the binding hints go too.
       self.portal_stmt.clear();
     }
