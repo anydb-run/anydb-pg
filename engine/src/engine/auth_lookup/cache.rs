@@ -14,8 +14,6 @@ use super::{
   },
   snapshot::OrgSnapshot,
 };
-#[cfg(test)]
-use crate::engine::OrgCacheStat;
 use crate::engine::{EngineCtx, PRIV_DB_CONNECT, PgDbAuth, PgRoleDefault};
 
 /// Bounded reload attempts when a concurrent invalidation lands across an await.
@@ -28,22 +26,6 @@ pub(crate) enum DbLookupKey<'a> {
   Id(DatabaseId),
 }
 impl<B: KvClient> EngineCtx<B> {
-  /// Updates the entry-count and byte-count limits of this core's `org_cache`.
-  #[cfg(test)]
-  pub(crate) fn set_org_cache_limit(&self, max_entry_cnt: usize, max_byte_cnt: usize) {
-    self
-      .inval
-      .org_cache
-      .borrow_mut()
-      .set_limit(max_entry_cnt, max_byte_cnt);
-  }
-
-  /// Returns sizing, eviction and domain-generation metrics of `org_cache`.
-  #[cfg(test)]
-  pub(crate) fn org_cache_stat(&self) -> OrgCacheStat {
-    self.inval.org_cache.borrow().stat()
-  }
-
   /// Returns the cached `_sys` role and membership snapshot of one org.
   ///
   /// # Errors

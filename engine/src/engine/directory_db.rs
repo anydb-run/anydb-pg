@@ -34,7 +34,6 @@ impl OrgCatalog {
     for entry in &img.sub_li {
       self.insert_subscription(org_id, db_id, entry.clone());
     }
-    self.full_load_cnt = self.full_load_cnt.saturating_add(1);
   }
 
   /// Drops every object row of one database, keeping its name and descriptor.
@@ -105,13 +104,11 @@ impl OrgCatalog {
   pub(crate) fn apply_table_loaded(&mut self, org_id: OrgId, db_id: DatabaseId, table: EmbedTable) {
     let name = table.meta.name.to_string();
     self.insert_table(org_id, db_id, name, table);
-    self.table_refresh_cnt = self.table_refresh_cnt.saturating_add(1);
   }
 
   /// Applies one point-refreshed database descriptor.
   pub(crate) fn apply_database_loaded(&mut self, org_id: OrgId, meta: DatabaseMeta) {
     self.insert_database_meta(org_id, meta);
-    self.database_refresh_cnt = self.database_refresh_cnt.saturating_add(1);
   }
 
   /// Replaces one schema and every non-table object it owns from a scoped load.
@@ -178,46 +175,5 @@ impl OrgCatalog {
         table.policy_li = policy_li;
       }
     }
-    self.schema_refresh_cnt = self.schema_refresh_cnt.saturating_add(1);
-  }
-
-  /// Records one completed incremental refresh batch.
-  pub(crate) fn record_incremental_batch(&mut self) {
-    self.incremental_refresh_cnt = self.incremental_refresh_cnt.saturating_add(1);
-  }
-
-  /// Number of whole-database loads applied by this core.
-  #[cfg(test)]
-  #[inline]
-  pub(crate) fn full_load_cnt(&self) -> u64 {
-    self.full_load_cnt
-  }
-
-  /// Number of incremental refresh batches applied by this core.
-  #[cfg(test)]
-  #[inline]
-  pub(crate) fn incremental_refresh_cnt(&self) -> u64 {
-    self.incremental_refresh_cnt
-  }
-
-  /// Number of single-table point refreshes applied by this core.
-  #[cfg(test)]
-  #[inline]
-  pub(crate) fn table_refresh_cnt(&self) -> u64 {
-    self.table_refresh_cnt
-  }
-
-  /// Number of schema-scoped refreshes applied by this core.
-  #[cfg(test)]
-  #[inline]
-  pub(crate) fn schema_refresh_cnt(&self) -> u64 {
-    self.schema_refresh_cnt
-  }
-
-  /// Number of database-row point refreshes applied by this core.
-  #[cfg(test)]
-  #[inline]
-  pub(crate) fn database_refresh_cnt(&self) -> u64 {
-    self.database_refresh_cnt
   }
 }

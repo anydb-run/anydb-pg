@@ -5,6 +5,8 @@ mod analytics;
 mod auth;
 #[path = "sql/compile_op.rs"]
 mod compile_op;
+#[path = "sql/dispatch_state.rs"]
+mod dispatch_state;
 #[path = "support/ddl.rs"]
 mod ddl;
 #[path = "support/ddl_error.rs"]

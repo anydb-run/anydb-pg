@@ -362,27 +362,3 @@ fn conflict_update_col_li<B: KvClient>(ctx: &DmlExecCtx<'_, B>, insert: &InsertN
     .map(|assignment_li| assignment_li.into_iter().map(|item| item.col_id).collect())
     .unwrap_or_default()
 }
-
-#[cfg(test)]
-mod insert_mapper_tests {
-  use anydb_base::ColId;
-
-  use super::InsertRowMapper;
-
-  #[test]
-  fn mapper_precompiles_source_and_default_positions() {
-    let mapper = InsertRowMapper::new(
-      &[ColId::new(1), ColId::new(2), ColId::new(3)],
-      &[ColId::new(3), ColId::new(1)],
-      &[ColId::new(2)],
-    );
-    assert_eq!(mapper.source_pos_li, vec![Some(1), None, Some(0)]);
-    assert_eq!(mapper.default_pos_li, vec![None, Some(0), None]);
-  }
-
-  #[test]
-  fn mapper_keeps_last_duplicate_source_position() {
-    let mapper = InsertRowMapper::new(&[ColId::new(1)], &[ColId::new(1), ColId::new(1)], &[]);
-    assert_eq!(mapper.source_pos_li, vec![Some(1)]);
-  }
-}

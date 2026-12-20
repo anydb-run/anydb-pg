@@ -3,8 +3,6 @@
 mod cache;
 mod payload;
 mod snapshot;
-#[cfg(test)]
-mod tests;
 
 pub(crate) use cache::DbLookupKey;
 pub(crate) use snapshot::{

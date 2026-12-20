@@ -3,6 +3,7 @@
 mod acl;
 mod acl_codec;
 mod codec;
+mod ext_codec;
 mod load;
 mod matview;
 mod tier2_codec;
@@ -20,11 +21,16 @@ use anydb_runtime::Result;
 use anydb_trigger::TriggerMeta;
 use hipstr::LocalHipStr;
 
-use self::codec::{
-  DecodedExtPayload, DecodedPolicy, DecodedTrigger, decode_ext_payload, decode_policy,
-  decode_seq_entry, decode_trigger, encode_c_func_payload, encode_enum_payload,
-  encode_extension_payload, encode_publication_payload, encode_routine_payload,
-  encode_schema_payload, encode_seq_payload, encode_subscription_payload, encode_view_payload,
+use self::{
+  codec::{
+    DecodedPolicy, DecodedTrigger, decode_policy, decode_seq_entry, decode_trigger,
+    encode_enum_payload, encode_publication_payload, encode_schema_payload, encode_seq_payload,
+    encode_subscription_payload, encode_view_payload,
+  },
+  ext_codec::{
+    DecodedExtPayload, decode_ext_payload, encode_c_func_payload, encode_extension_payload,
+    encode_routine_payload,
+  },
 };
 pub(crate) use self::{
   acl::{
@@ -32,10 +38,10 @@ pub(crate) use self::{
     persist_db_acl_strict, persist_default_acl, persist_obj_acl, persist_obj_owner,
     persist_role_default_role, persist_table_acl, strict_marker,
   },
-  codec::{
+  codec::{encode_policy_payload, encode_table_ext, encode_trigger_payload},
+  ext_codec::{
     GinKindDecoded, HnswKindDecoded, decode_gin_kind_raw, decode_hnsw_kind_raw,
-    encode_gin_kind_raw, encode_hnsw_kind_raw, encode_policy_payload, encode_table_ext,
-    encode_trigger_payload,
+    encode_gin_kind_raw, encode_hnsw_kind_raw,
   },
   load::{load_database, load_schema_point, load_table_point_li},
   matview::{

@@ -12,10 +12,11 @@ use super::{
   LoadedTrigger,
   acl::load_org_acl_li_at,
   codec::{
-    DecodedExtPayload, DecodedTableExt, decode_enum_meta, decode_ext_payload, decode_policy,
-    decode_publication_entry, decode_schema_meta, decode_seq_entry, decode_subscription_entry,
-    decode_table_ext, decode_trigger, decode_view_entry,
+    DecodedTableExt, decode_enum_meta, decode_policy, decode_publication_entry, decode_schema_meta,
+    decode_seq_entry, decode_subscription_entry, decode_table_ext, decode_trigger,
+    decode_view_entry,
   },
+  ext_codec::{DecodedExtPayload, decode_ext_payload},
 };
 use crate::sql::EmbedTable;
 

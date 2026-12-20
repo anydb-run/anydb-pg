@@ -13,7 +13,7 @@ use anydb_runtime::{Error, Result};
 
 use super::{
   MetaKey,
-  codec::{
+  ext_codec::{
     DecodedExtPayload, decode_ext_payload, encode_db_acl_strict_payload,
     encode_default_acl_payload, encode_obj_acl_payload, encode_obj_owner_payload,
     encode_role_default_payload, encode_table_acl_payload,

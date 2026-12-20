@@ -11,8 +11,6 @@ use crate::engine::temp_schema_name;
 mod ctas;
 mod locked;
 mod prepare;
-#[cfg(test)]
-mod tests;
 
 impl<B: KvClient> EmbedSqlSession<B> {
   /// Releases the autocommit statement's durable table locks on every exit

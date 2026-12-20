@@ -186,7 +186,6 @@ impl<B: KvClient> EngineCtx<B> {
       };
       self.apply_loaded_table(org_id, db_id, schema_id, table_id, loaded)?;
     }
-    self.catalog.dir.borrow_mut().record_incremental_batch();
     let mut state = self.inval.db_state.borrow_mut();
     if let Some(entry) = state.get_mut(&(org_id, db_id)) {
       entry.applied_inv_gen = Some(plan.start_inv_gen);

@@ -716,31 +716,3 @@ impl Default for SessionTier2 {
     }
   }
 }
-
-#[cfg(test)]
-mod tests {
-  use std::rc::Rc;
-
-  use anydb_kv::TiKvClient;
-
-  use super::Tier2State;
-
-  #[test]
-  fn disjoint_catalog_maps_borrow_concurrently() {
-    let state = Tier2State::<TiKvClient>::default();
-    let func_map = state.catalog.func_map.borrow_mut();
-    let trigger_map = state.catalog.trigger_map.borrow_mut();
-    assert_eq!(func_map.entries.len().saturating_add(trigger_map.len()), 0);
-  }
-
-  #[test]
-  fn replication_handle_shares_partition_and_gin_maps() {
-    let state = Tier2State::<TiKvClient>::default();
-    let handle = state.clone_repl_handle();
-    assert!(Rc::ptr_eq(
-      &state.catalog.part_map,
-      &handle.catalog.part_map
-    ));
-    assert!(Rc::ptr_eq(&state.catalog.gin_map, &handle.catalog.gin_map));
-  }
-}

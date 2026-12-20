@@ -25,30 +25,6 @@ pub const DEFAULT_ORG_CACHE_BYTE_CAP: usize = 64 * 1024 * 1024;
 /// Bound at which sparse per-org generation maps prune to prevent unbounded growth.
 const GEN_TRACK_BOUND: usize = 4_096;
 
-/// Observable sizing and eviction metrics of `org_cache`.
-#[cfg(test)]
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct OrgCacheStat {
-  /// Total cached entries across both `_sys` and `_pg` domains.
-  pub entry_cnt: usize,
-  /// Configured entry-count ceiling.
-  pub max_entry_cnt: usize,
-  /// Current estimated resident byte total.
-  pub byte_cnt: usize,
-  /// Configured total-byte ceiling.
-  pub max_byte_cnt: usize,
-  /// Cached `_sys` role/membership snapshot count.
-  pub sys_entry_cnt: usize,
-  /// Cached `_pg` database and startup-role entry count.
-  pub pg_entry_cnt: usize,
-  /// Entries evicted due to entry-count or byte-count limits.
-  pub evict_cnt: u64,
-  /// Global `_sys` clear generation.
-  pub sys_clear_gen: u64,
-  /// Global `_pg` clear generation.
-  pub pg_clear_gen: u64,
-}
-
 /// Cached `_pg` single-database descriptor and `CONNECT` privilege set.
 #[derive(Debug)]
 pub(crate) struct PgDbAuth {
@@ -157,9 +133,6 @@ pub(crate) struct OrgAuthCache {
   max_entry_cnt: usize,
   max_byte_cnt: usize,
   byte_cnt: usize,
-  sys_entry_cnt: usize,
-  pg_entry_cnt: usize,
-  evict_cnt: u64,
   sys_clear_gen: u64,
   pg_clear_gen: u64,
   sys_gen_map: HashMap<OrgId, u64>,
@@ -181,48 +154,10 @@ impl OrgAuthCache {
       max_entry_cnt,
       max_byte_cnt,
       byte_cnt: 0,
-      sys_entry_cnt: 0,
-      pg_entry_cnt: 0,
-      evict_cnt: 0,
       sys_clear_gen: 0,
       pg_clear_gen: 0,
       sys_gen_map: HashMap::default(),
       pg_gen_map: HashMap::default(),
-    }
-  }
-
-  /// Updates the entry-count and total-byte ceilings and evicts excess tail entries.
-  #[cfg(test)]
-  pub(crate) fn set_limit(&mut self, max_entry_cnt: usize, max_byte_cnt: usize) {
-    self.max_entry_cnt = max_entry_cnt;
-    self.max_byte_cnt = max_byte_cnt;
-    if max_entry_cnt > self.lru.capacity() {
-      let mut pair_li = Vec::with_capacity(self.lru.len());
-      self
-        .lru
-        .for_each(|k, v| pair_li.push((k.clone(), v.clone())));
-      let next_lru = BoundedLru::with_capacity_clamped(max_entry_cnt.max(1));
-      for (k, v) in pair_li.into_iter().rev() {
-        let _ = next_lru.insert(k, v);
-      }
-      self.lru = next_lru;
-    }
-    self.evict_to_fit(0, 0);
-  }
-
-  /// Returns current cache sizing, domain counts and generation counters.
-  #[cfg(test)]
-  pub(crate) fn stat(&self) -> OrgCacheStat {
-    OrgCacheStat {
-      entry_cnt: self.lru.len(),
-      max_entry_cnt: self.max_entry_cnt,
-      byte_cnt: self.byte_cnt,
-      max_byte_cnt: self.max_byte_cnt,
-      sys_entry_cnt: self.sys_entry_cnt,
-      pg_entry_cnt: self.pg_entry_cnt,
-      evict_cnt: self.evict_cnt,
-      sys_clear_gen: self.sys_clear_gen,
-      pg_clear_gen: self.pg_clear_gen,
     }
   }
 
@@ -394,7 +329,7 @@ impl OrgAuthCache {
       )
     });
     for (key, val) in removed_li {
-      self.unlink_entry(&key, &val, false);
+      self.unlink_entry(&key, &val);
     }
   }
 
@@ -407,8 +342,6 @@ impl OrgAuthCache {
     self.lru.clear();
     self.pg_name_index.clear();
     self.byte_cnt = 0;
-    self.sys_entry_cnt = 0;
-    self.pg_entry_cnt = 0;
   }
 
   /// Advances one domain's per-org generation, pruning the map when bounded.
@@ -438,22 +371,12 @@ impl OrgAuthCache {
     }
     self.evict_to_fit(1, add_bytes);
     if let Some((evicted_key, evicted_val)) = self.lru.insert(key.clone(), val.clone()) {
-      self.unlink_entry(&evicted_key, &evicted_val, true);
+      self.unlink_entry(&evicted_key, &evicted_val);
     }
     self.byte_cnt = self.byte_cnt.saturating_add(add_bytes);
-    match (&key, &val) {
-      (OrgCacheKey::SysOrg(_), _) => {
-        self.sys_entry_cnt = self.sys_entry_cnt.saturating_add(1);
-      }
-      (OrgCacheKey::PgDb(org_id, db_id), OrgCacheVal::PgDb(db)) => {
-        self.pg_entry_cnt = self.pg_entry_cnt.saturating_add(1);
-        let norm = LocalHipStr::from(normalize_db_name(db.meta.name.as_str()));
-        self.pg_name_index.insert((*org_id, norm), *db_id);
-      }
-      (OrgCacheKey::PgRoleDefault(..), _) => {
-        self.pg_entry_cnt = self.pg_entry_cnt.saturating_add(1);
-      }
-      _ => {}
+    if let (OrgCacheKey::PgDb(org_id, db_id), OrgCacheVal::PgDb(db)) = (&key, &val) {
+      let norm = LocalHipStr::from(normalize_db_name(db.meta.name.as_str()));
+      self.pg_name_index.insert((*org_id, norm), *db_id);
     }
   }
 
@@ -465,41 +388,28 @@ impl OrgAuthCache {
       let Some((evicted_key, evicted_val)) = self.lru.pop_tail() else {
         break;
       };
-      self.unlink_entry(&evicted_key, &evicted_val, true);
+      self.unlink_entry(&evicted_key, &evicted_val);
     }
   }
 
   /// Removes one explicit key without counting it as a capacity eviction.
   fn remove_key(&mut self, key: &OrgCacheKey) {
     if let Some(val) = self.lru.remove(key) {
-      self.unlink_entry(key, &val, false);
+      self.unlink_entry(key, &val);
     }
   }
 
-  /// Reconciles byte counters, domain counts and name index after entry removal.
-  fn unlink_entry(&mut self, key: &OrgCacheKey, val: &OrgCacheVal, count_evict: bool) {
+  /// Reconciles byte counters and name index after entry removal.
+  fn unlink_entry(&mut self, key: &OrgCacheKey, val: &OrgCacheVal) {
     self.byte_cnt = self.byte_cnt.saturating_sub(val.byte_cnt());
-    if count_evict {
-      self.evict_cnt = self.evict_cnt.saturating_add(1);
-    }
-    match (key, val) {
-      (OrgCacheKey::SysOrg(_), _) => {
-        self.sys_entry_cnt = self.sys_entry_cnt.saturating_sub(1);
+    if let (OrgCacheKey::PgDb(org_id, db_id), OrgCacheVal::PgDb(db)) = (key, val) {
+      let name_key = (
+        *org_id,
+        LocalHipStr::from(normalize_db_name(db.meta.name.as_str())),
+      );
+      if self.pg_name_index.get(&name_key) == Some(db_id) {
+        self.pg_name_index.remove(&name_key);
       }
-      (OrgCacheKey::PgDb(org_id, db_id), OrgCacheVal::PgDb(db)) => {
-        self.pg_entry_cnt = self.pg_entry_cnt.saturating_sub(1);
-        let name_key = (
-          *org_id,
-          LocalHipStr::from(normalize_db_name(db.meta.name.as_str())),
-        );
-        if self.pg_name_index.get(&name_key) == Some(db_id) {
-          self.pg_name_index.remove(&name_key);
-        }
-      }
-      (OrgCacheKey::PgRoleDefault(..), _) => {
-        self.pg_entry_cnt = self.pg_entry_cnt.saturating_sub(1);
-      }
-      _ => {}
     }
   }
 }
