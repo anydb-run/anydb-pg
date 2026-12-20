@@ -388,7 +388,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     };
     if returning.is_empty() {
       self.output.out_row_li.clear();
-      self.output.col_tymod_li.clear();
+      self.output.col_tymod_li = None;
       self.output.col_fmt_li.clear();
       return Ok(());
     }

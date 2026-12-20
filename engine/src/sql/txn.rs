@@ -173,9 +173,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .flatten();
       let snapshot = match cached {
         Some(snap) => snap,
-        None => self
-          .engine
-          .org_snapshot(org_id, budget)
+        None => pinned(|| self.engine.org_snapshot(org_id, budget))
           .await
           .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?,
       };
@@ -209,9 +207,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       activity.application_name.push_str(application_name);
     }
     if needs_cluster_view {
-      self
-        .engine
-        .refresh_cluster_view(budget)
+      pinned(|| self.engine.refresh_cluster_view(budget))
         .await
         .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     }
@@ -228,7 +224,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     budget: TimeoutBudget,
   ) {
     if !engine.cluster.signal_li.borrow().is_empty()
-      && let Err(err) = engine.flush_cancel_signal_li(budget).await
+      && let Err(err) = pinned(|| engine.flush_cancel_signal_li(budget)).await
     {
       // The statement result is already decided; keep the backend idle while
       // surfacing the failure instead of swallowing it.

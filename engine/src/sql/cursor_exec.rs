@@ -129,10 +129,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
       )
     };
     if !move_only {
+      let col_cnt = col_ty_li.as_deref().map_or(0, Vec::len);
       self.output.col_name_li = col_name_li;
       self.output.col_ty_li = col_ty_li;
       self.output.col_tymod_li = col_tymod_li;
-      self.output.col_fmt_li = vec![FormatCode::Text; self.output.col_ty_li.len()];
+      self.output.col_fmt_li = vec![FormatCode::Text; col_cnt];
       self.output.out_row_li = row_li;
     }
     let verb = if move_only { "MOVE" } else { "FETCH" };

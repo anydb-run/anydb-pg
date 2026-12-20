@@ -1,5 +1,7 @@
 //! Per-session catalog snapshot construction.
 
+use anydb_base::{DatabaseId, OrgId};
+
 use super::*;
 
 impl<B: KvClient> EmbedSqlSession<B> {
@@ -9,16 +11,16 @@ impl<B: KvClient> EmbedSqlSession<B> {
   ) -> PgResult<Rc<EmbedCatalog>> {
     let org_id = self.identity.auth.org_id;
     let db_id = self.identity.auth.db_id;
-    self
-      .engine
-      .ensure_db_loaded(org_id, db_id, budget)
+    pinned(|| self.engine.ensure_db_loaded(org_id, db_id, budget))
       .await
       .map_err(store_diag)?;
-    let db_list_refreshed = self
-      .engine
-      .ensure_org_dbs_loaded(org_id, budget)
-      .await
-      .map_err(store_diag)?;
+    let db_list_refreshed = if self.engine.catalog.dir.borrow().org_dbs_loaded(org_id) {
+      false
+    } else {
+      pinned(|| self.engine.ensure_org_dbs_loaded(org_id, budget))
+        .await
+        .map_err(store_diag)?
+    };
     let epoch = self.engine.db_epoch(org_id, db_id);
     if !db_list_refreshed
       && self.plan.cached_epoch == epoch
@@ -72,6 +74,18 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
       return Ok(shared);
     }
+    pinned(|| self.rebuild_catalog_snapshot(org_id, db_id, temp_owner, has_temp, budget)).await
+  }
+
+  #[cold]
+  async fn rebuild_catalog_snapshot(
+    &mut self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    temp_owner: Option<u32>,
+    has_temp: bool,
+    budget: TimeoutBudget,
+  ) -> PgResult<Rc<EmbedCatalog>> {
     let database = self
       .engine
       .catalog

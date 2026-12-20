@@ -449,9 +449,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .portal
         .insert(SIMPLE_STREAM_PORTAL.to_owned(), portal);
       let col_li = build_col_li(
-        &self.output.col_name_li,
-        &self.output.col_ty_li,
-        &self.output.col_tymod_li,
+        self.output.col_name_li.as_deref().map_or(&[][..], Vec::as_slice),
+        self.output.col_ty_li.as_deref().map_or(&[][..], Vec::as_slice),
+        self.output.col_tymod_li.as_deref().map_or(&[][..], Vec::as_slice),
         &self.output.col_fmt_li,
       );
       let first_row_li = build_flat_row_li(

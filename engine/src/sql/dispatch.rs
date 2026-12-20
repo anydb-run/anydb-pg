@@ -359,9 +359,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
         }
 
         if let Some(res) = try_exec_repl_pub_query(&self.engine, &self.identity.auth, text) {
-          self.output.col_name_li = res.col_name_li;
-          self.output.col_tymod_li = vec![-1; res.col_ty_li.len()];
-          self.output.col_ty_li = res.col_ty_li;
+          let col_cnt = res.col_ty_li.len();
+          self.output.col_name_li = Some(Rc::new(res.col_name_li));
+          self.output.col_tymod_li = Some(Rc::new(vec![-1; col_cnt]));
+          self.output.col_ty_li = Some(Rc::new(res.col_ty_li));
           self.output.col_fmt_li = res.col_fmt_li;
           self.output.out_row_li = res.row_li;
           self.output.out_tag = res.tag;

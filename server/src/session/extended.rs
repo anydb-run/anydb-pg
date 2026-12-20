@@ -69,35 +69,8 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         self.mode.arm_skip();
         self.sync_txn();
       }
-      timeout::Race::Abort => {
-        if self.shutdown_terminate().await? {
-          return Ok(Control::Close);
-        }
-        self.mark_failed().await;
-        self.rearm_cancel();
-        encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
-        self.mode.arm_skip();
-        self.sync_txn();
-      }
-      timeout::Race::Timeout(kind) => {
-        self.registry.abort(self.pid);
-        if kind.is_fatal() {
-          self.rollback().await;
-        } else {
-          self.mark_failed().await;
-        }
-        encode::send_diag(
-          &mut self.conn,
-          &timeout::timeout_diag(kind),
-          timeout::timeout_severity(kind),
-        )?;
-        if kind.is_fatal() {
-          return Ok(Control::Close);
-        }
-        self.rearm_cancel();
-        self.mode.arm_skip();
-        self.sync_txn();
-      }
+      timeout::Race::Abort => return pinned(|| self.finish_execute_abort()).await,
+      timeout::Race::Timeout(kind) => return pinned(|| self.finish_execute_timeout(kind)).await,
     }
     Ok(Control::Continue)
   }
@@ -210,48 +183,9 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         encode::send_be(&mut self.conn, &BeMessage::ParseComplete)?;
         Ok(Control::Continue)
       }
-      timeout::Race::Done(Err(diag)) => {
-        // An administrator terminate ends the connection with the
-        // administrator FATAL instead of an ordinary extended-query error.
-        if self.shutdown_terminate().await? {
-          return Ok(Control::Close);
-        }
-        // The executor may report a cancel as a plain parse error instead of
-        // the raced abort; disarm the token so the next read stays open.
-        self.rearm_cancel();
-        self.pipeline_error(diag).await
-      }
-      timeout::Race::Abort => {
-        if self.shutdown_terminate().await? {
-          return Ok(Control::Close);
-        }
-        self.mark_failed().await;
-        self.rearm_cancel();
-        encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
-        self.mode.arm_skip();
-        self.sync_txn();
-        Ok(Control::Continue)
-      }
-      timeout::Race::Timeout(kind) => {
-        self.registry.abort(self.pid);
-        if kind.is_fatal() {
-          self.rollback().await;
-        } else {
-          self.mark_failed().await;
-        }
-        encode::send_diag(
-          &mut self.conn,
-          &timeout::timeout_diag(kind),
-          timeout::timeout_severity(kind),
-        )?;
-        if kind.is_fatal() {
-          return Ok(Control::Close);
-        }
-        self.rearm_cancel();
-        self.mode.arm_skip();
-        self.sync_txn();
-        Ok(Control::Continue)
-      }
+      timeout::Race::Done(Err(diag)) => pinned(|| self.finish_execute_err(diag)).await,
+      timeout::Race::Abort => pinned(|| self.finish_execute_abort()).await,
+      timeout::Race::Timeout(kind) => pinned(|| self.finish_execute_timeout(kind)).await,
     }
   }
 
@@ -267,16 +201,18 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     if self.mode.skip_until_sync() {
       return Ok(Control::Continue);
     }
-    match self.ensure_stmt_parsed(stmt).await? {
-      ParseOutcome::Ready => {}
-      ParseOutcome::ErrorSkip => return Ok(Control::Continue),
-      ParseOutcome::Close => return Ok(Control::Close),
+    if !self.pending_parse.is_empty() && self.pending_parse.contains(stmt) {
+      match pinned(|| self.ensure_stmt_parsed(stmt)).await? {
+        ParseOutcome::Ready => {}
+        ParseOutcome::ErrorSkip => return Ok(Control::Continue),
+        ParseOutcome::Close => return Ok(Control::Close),
+      }
     }
     // Reject an over-limit portal before the executor inserts it, so the
     // reported error leaves no half-bound portal behind.
     if self.portal_stmt.len() >= PORTAL_LIMIT && !self.portal_stmt.contains_key(portal) {
       let diag = PgDiag::new("54000", "too many portals in this session");
-      return self.pipeline_error(Box::new(diag)).await;
+      return pinned(|| self.pipeline_error(Box::new(diag))).await;
     }
     let req = BindReq {
       portal,
@@ -298,7 +234,7 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         encode::send_be(&mut self.conn, &BeMessage::BindComplete)?;
         Ok(Control::Continue)
       }
-      Err(diag) => self.pipeline_error(diag).await,
+      Err(diag) => pinned(|| self.pipeline_error(diag)).await,
     }
   }
 
@@ -313,10 +249,12 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     }
     match target {
       StatementOrPortal::Statement => {
-        match self.ensure_stmt_parsed(name).await? {
-          ParseOutcome::Ready => {}
-          ParseOutcome::ErrorSkip => return Ok(Control::Continue),
-          ParseOutcome::Close => return Ok(Control::Close),
+        if !self.pending_parse.is_empty() && self.pending_parse.contains(name) {
+          match pinned(|| self.ensure_stmt_parsed(name)).await? {
+            ParseOutcome::Ready => {}
+            ParseOutcome::ErrorSkip => return Ok(Control::Continue),
+            ParseOutcome::Close => return Ok(Control::Close),
+          }
         }
         match self.session.describe_stmt(name).await {
           Ok(desc) => {
@@ -336,7 +274,7 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
               send_field_list(&mut self.conn, &field_li)
             }
           }
-          Err(diag) => self.pipeline_error(diag).await,
+          Err(diag) => pinned(|| self.pipeline_error(diag)).await,
         }
       }
       StatementOrPortal::Portal => match self.session.describe_portal(name).await {
@@ -352,7 +290,7 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
             send_field_list(&mut self.conn, &field_li)
           }
         }
-        Err(diag) => self.pipeline_error(diag).await,
+        Err(diag) => pinned(|| self.pipeline_error(diag)).await,
       },
     }
   }
@@ -385,7 +323,7 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         .filter(|stmt| self.pending_parse.contains(stmt.as_str()))
         .cloned()
     {
-      match self.ensure_stmt_parsed(stmt.as_str()).await? {
+      match pinned(|| self.ensure_stmt_parsed(stmt.as_str())).await? {
         ParseOutcome::Ready => {}
         ParseOutcome::ErrorSkip => return Ok(Control::Continue),
         ParseOutcome::Close => return Ok(Control::Close),
@@ -481,49 +419,58 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         self.sync_txn();
         Ok(Control::Continue)
       }
-      timeout::Race::Done(Err(diag)) => {
-        // An administrator terminate ends the connection with the
-        // administrator FATAL instead of an ordinary extended-query error.
-        if self.shutdown_terminate().await? {
-          return Ok(Control::Close);
-        }
-        // Disarm a cancel the executor reported as a plain execution error so
-        // the session does not look terminated on the next read.
-        self.rearm_cancel();
-        self.pipeline_error(diag).await
-      }
-      timeout::Race::Abort => {
-        if self.shutdown_terminate().await? {
-          return Ok(Control::Close);
-        }
-        self.mark_failed().await;
-        self.rearm_cancel();
-        encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
-        self.mode.arm_skip();
-        self.sync_txn();
-        Ok(Control::Continue)
-      }
-      timeout::Race::Timeout(kind) => {
-        self.registry.abort(self.pid);
-        if kind.is_fatal() {
-          self.rollback().await;
-        } else {
-          self.mark_failed().await;
-        }
-        encode::send_diag(
-          &mut self.conn,
-          &timeout::timeout_diag(kind),
-          timeout::timeout_severity(kind),
-        )?;
-        if kind.is_fatal() {
-          return Ok(Control::Close);
-        }
-        self.rearm_cancel();
-        self.mode.arm_skip();
-        self.sync_txn();
-        Ok(Control::Continue)
-      }
+      timeout::Race::Done(Err(diag)) => pinned(|| self.finish_execute_err(diag)).await,
+      timeout::Race::Abort => pinned(|| self.finish_execute_abort()).await,
+      timeout::Race::Timeout(kind) => pinned(|| self.finish_execute_timeout(kind)).await,
     }
+  }
+
+  #[cold]
+  async fn finish_execute_err(&mut self, diag: Box<PgDiag>) -> Result<Control> {
+    // An administrator terminate ends the connection with the
+    // administrator FATAL instead of an ordinary extended-query error.
+    if self.shutdown_terminate().await? {
+      return Ok(Control::Close);
+    }
+    // Disarm a cancel the executor reported as a plain execution error so
+    // the session does not look terminated on the next read.
+    self.rearm_cancel();
+    self.pipeline_error(diag).await
+  }
+
+  #[cold]
+  async fn finish_execute_abort(&mut self) -> Result<Control> {
+    if self.shutdown_terminate().await? {
+      return Ok(Control::Close);
+    }
+    self.mark_failed().await;
+    self.rearm_cancel();
+    encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
+    self.mode.arm_skip();
+    self.sync_txn();
+    Ok(Control::Continue)
+  }
+
+  #[cold]
+  async fn finish_execute_timeout(&mut self, kind: TimeoutKind) -> Result<Control> {
+    self.registry.abort(self.pid);
+    if kind.is_fatal() {
+      self.rollback().await;
+    } else {
+      self.mark_failed().await;
+    }
+    encode::send_diag(
+      &mut self.conn,
+      &timeout::timeout_diag(kind),
+      timeout::timeout_severity(kind),
+    )?;
+    if kind.is_fatal() {
+      return Ok(Control::Close);
+    }
+    self.rearm_cancel();
+    self.mode.arm_skip();
+    self.sync_txn();
+    Ok(Control::Continue)
   }
 
   /// Handles `Close`.

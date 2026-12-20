@@ -121,7 +121,7 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   ) -> Result<Control> {
     let message = match encode::parse_fe_body(tag, payload, AuthKind::Password) {
       Ok(message) => message,
-      Err(err) => return self.fail_frame(tag, err.diag()).await,
+      Err(err) => return pinned(|| self.fail_frame(tag, err.diag())).await,
     };
     let cpu_over = if over {
       true
@@ -134,7 +134,7 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     };
     if cpu_over {
       let diag = PgDiag::new(SQLSTATE_QUERY_CANCELED, "query CPU time limit exceeded");
-      return self.fail_frame(tag, diag).await;
+      return pinned(|| self.fail_frame(tag, diag)).await;
     }
     self.dispatch_fe_message(message).await
   }
@@ -148,17 +148,13 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       return match message {
         FeMessage::Sync => self.do_sync().await,
         FeMessage::Terminate => Ok(Control::Close),
-        FeMessage::Flush => {
-          self.conn.flush().await?;
-          Ok(Control::Continue)
-        }
+        FeMessage::Flush => pinned(|| self.flush_frame()).await,
         _ => Ok(Control::Continue),
       };
     }
     match message {
-      // Only the simple-query and `COPY` arms are boxed: they carry the large
-      // executor futures, while the extended-query pipeline must stay
-      // allocation-free in steady state.
+      // Cold arms are boxed out of `dispatch_fe_message` so the steady-state
+      // extended-query pipeline keeps both zero allocations and a minimal frame.
       FeMessage::Query { query } => pinned(|| self.simple_query(query)).await,
       FeMessage::Parse(parse) => {
         if let Control::Close = self.begin_pipeline().await? {
@@ -199,29 +195,41 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         self.mode.enter_pipeline();
         self.do_execute(execute.portal, execute.max_row).await
       }
-      FeMessage::Close(close) => {
-        if let Control::Close = self.begin_pipeline().await? {
-          return Ok(Control::Close);
-        }
-        self.mode.enter_pipeline();
-        self.do_close(close.target, close.name).await
-      }
+      FeMessage::Close(close) => pinned(|| self.do_close_frame(close.target, close.name)).await,
       FeMessage::Sync => self.do_sync().await,
-      FeMessage::Flush => {
-        self.conn.flush().await?;
-        Ok(Control::Continue)
-      }
+      FeMessage::Flush => pinned(|| self.flush_frame()).await,
       FeMessage::Terminate => Ok(Control::Close),
       FeMessage::CopyData(_)
       | FeMessage::CopyDone
       | FeMessage::CopyFail { .. }
       | FeMessage::PasswordMessage(_)
       | FeMessage::SaslInitialResponse(_)
-      | FeMessage::SaslResponse(_) => {
-        let diag = PgDiag::new(SQLSTATE_PROTOCOL_VIOLATION, "unexpected frontend message");
-        self.fail_to_sync(diag).await
-      }
+      | FeMessage::SaslResponse(_) => pinned(|| self.fail_unexpected_frame()).await,
     }
+  }
+
+  /// Flushes queued outbound frames off the hot dispatch future.
+  #[cold]
+  async fn flush_frame(&mut self) -> Result<Control> {
+    self.conn.flush().await?;
+    Ok(Control::Continue)
+  }
+
+  /// Reports an unexpected frontend frame off the hot dispatch future.
+  #[cold]
+  async fn fail_unexpected_frame(&mut self) -> Result<Control> {
+    let diag = PgDiag::new(SQLSTATE_PROTOCOL_VIOLATION, "unexpected frontend message");
+    self.fail_to_sync(diag).await
+  }
+
+  /// Opens the pipeline if needed and dispatches `Close`.
+  #[cold]
+  async fn do_close_frame(&mut self, target: StatementOrPortal, name: &str) -> Result<Control> {
+    if let Control::Close = self.begin_pipeline().await? {
+      return Ok(Control::Close);
+    }
+    self.mode.enter_pipeline();
+    self.do_close(target, name).await
   }
 
   /// Reports a frame failure with the recovery its protocol mode requires.

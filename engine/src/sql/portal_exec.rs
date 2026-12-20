@@ -206,7 +206,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       )?;
     } else {
       self.output.out_row_li.clear();
-      self.output.col_tymod_li.clear();
+      self.output.col_tymod_li = None;
       self.output.col_fmt_li.clear();
     }
     let mut cache = self.take_output_cache();

@@ -261,6 +261,15 @@ impl<B: KvClient> EmbedSqlSession<B> {
     if !self.txn.after_trigger.borrow().has_pending_deferred() {
       return Ok(());
     }
+    pinned(|| self.flush_deferred_triggers_slow(budget, abort)).await
+  }
+
+  #[cold]
+  async fn flush_deferred_triggers_slow(
+    &mut self,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<()> {
     let Some(txn_rc) = self.txn.shared.as_ref().map(Rc::clone) else {
       AfterTriggerState::clear_all(&self.txn.after_trigger).await;
       return Ok(());
@@ -322,13 +331,15 @@ impl<B: KvClient> EmbedSqlSession<B> {
       // Transaction-level advisory locks are released only after the rollback
       // completed, so a waiter never observes the lock before the abort.
       self.engine.release_active_txn(pid);
-      self.release_xact_advisory().await;
+      if self.engine.cluster.advisory.held_cnt() > 0 {
+        pinned(|| self.release_xact_advisory()).await;
+      }
       self.gin_discard();
       self.clear_pending_routine();
       self.txn.notify_buf.rollback();
-      AfterTriggerState::clear_all(&self.txn.after_trigger).await;
+      pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
       self.restore_local_guc();
-      if let Err(rollback_err) = self.rollback_plugin_txn(budget).await {
+      if let Err(rollback_err) = pinned(|| self.rollback_plugin_txn(budget)).await {
         log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
       }
       self.txn.read_only = false;
@@ -338,7 +349,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       return Ok(());
     }
     if self.txn.after_trigger.borrow().has_pending_deferred()
-      && let Err(err) = self.flush_deferred_triggers(budget, abort).await
+      && let Err(err) = pinned(|| self.flush_deferred_triggers(budget, abort)).await
     {
       if let Some(txn_rc) = self.txn.shared.take()
         && let Err(rollback_err) = txn_rc.lock().await.rollback().await
@@ -346,13 +357,15 @@ impl<B: KvClient> EmbedSqlSession<B> {
         log::warn!("transaction rollback failed: {rollback_err}");
       }
       self.engine.release_active_txn(pid);
-      self.release_xact_advisory().await;
+      if self.engine.cluster.advisory.held_cnt() > 0 {
+        pinned(|| self.release_xact_advisory()).await;
+      }
       self.gin_discard();
       self.clear_pending_routine();
       self.txn.notify_buf.rollback();
-      AfterTriggerState::clear_all(&self.txn.after_trigger).await;
+      pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
       self.restore_local_guc();
-      if let Err(rollback_err) = self.rollback_plugin_txn(budget).await {
+      if let Err(rollback_err) = pinned(|| self.rollback_plugin_txn(budget)).await {
         log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
       }
       self.txn.read_only = false;
@@ -360,20 +373,22 @@ impl<B: KvClient> EmbedSqlSession<B> {
       self.txn.state = TransactionStatus::Idle;
       return Err(err);
     }
-    AfterTriggerState::clear_all(&self.txn.after_trigger).await;
+    pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
     let mut routine_err = None;
     if let Some(txn_rc) = self.txn.shared.as_ref().map(Rc::clone) {
-      if let Err(err) = self.commit_txn_durable(txn_rc, budget).await {
+      if let Err(err) = pinned(|| self.commit_txn_durable(txn_rc, budget)).await {
         // Detach only after the failed commit settled; a cancelled commit
         // keeps the handle so the session Drop can still roll it back.
         self.txn.shared = None;
         self.engine.release_active_txn(pid);
-        self.release_xact_advisory().await;
+        if self.engine.cluster.advisory.held_cnt() > 0 {
+          pinned(|| self.release_xact_advisory()).await;
+        }
         self.gin_discard();
         self.clear_pending_routine();
         self.txn.notify_buf.rollback();
         self.restore_local_guc();
-        if let Err(rollback_err) = self.rollback_plugin_txn(budget).await {
+        if let Err(rollback_err) = pinned(|| self.rollback_plugin_txn(budget)).await {
           log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
         }
         self.txn.read_only = false;
@@ -384,12 +399,16 @@ impl<B: KvClient> EmbedSqlSession<B> {
       self.txn.shared = None;
       // The storage commit is durable: a routine registration failure must
       // not roll back the transaction nor discard committed session state.
-      routine_err = self.flush_pending_routine_li(budget).await.err();
+      if !self.txn.pending_routine_li.is_empty() {
+        routine_err = pinned(|| self.flush_pending_routine_li(budget)).await.err();
+      }
     }
     // The commit is durable before the transaction-level locks disappear, so
     // a waiter that acquires them observes this transaction's writes.
     self.engine.release_active_txn(pid);
-    self.release_xact_advisory().await;
+    if self.engine.cluster.advisory.held_cnt() > 0 {
+      pinned(|| self.release_xact_advisory()).await;
+    }
     self.commit_plugin_txn();
     self.restore_local_guc();
     self.txn.read_only = false;
@@ -485,9 +504,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
       self.gin_discard();
       self.clear_pending_routine();
       self.txn.notify_buf.rollback();
-      AfterTriggerState::clear_all(&self.txn.after_trigger).await;
+      pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
       self.restore_local_guc();
-      if let Err(rollback_err) = self.rollback_plugin_txn(TimeoutBudget::empty()).await {
+      if let Err(rollback_err) = pinned(|| self.rollback_plugin_txn(TimeoutBudget::empty())).await {
         log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
       }
       self.txn.read_only = false;
@@ -530,9 +549,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .engine
       .attach_txid_allocator(&mut txn, self.identity.auth.org_id, self.identity.auth.db_id);
     if isolation.is_serializable() {
-      self
-        .engine
-        .attach_ssi_snapshot_proof(&mut txn, budget)
+      pinned(|| self.engine.attach_ssi_snapshot_proof(&mut txn, budget))
         .await
         .map_err(store_diag)?;
     }

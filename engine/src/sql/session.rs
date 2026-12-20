@@ -284,9 +284,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
         cursor: HashMap::new(),
       },
       output: OutputPlane {
-        col_name_li: Vec::new(),
-        col_ty_li: Vec::new(),
-        col_tymod_li: Vec::new(),
+        col_name_li: None,
+        col_ty_li: None,
+        col_tymod_li: None,
         col_fmt_li: Vec::new(),
         out_row_li: Vec::new(),
         out_flat_buf: Vec::new(),

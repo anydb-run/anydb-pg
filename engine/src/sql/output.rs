@@ -40,6 +40,32 @@ pub fn shrink_out_row_li(row_li: &mut OutRowLi) {
   }
 }
 
+/// Whether a single column type may depend on the session `TimeZone` when formatted as text.
+#[inline]
+fn col_ty_needs_time_zone(ty: SqlType) -> bool {
+  const fn is_calendar_or_unknown(candidate: SqlType) -> bool {
+    matches!(
+      candidate,
+      SqlType::Date
+        | SqlType::Time
+        | SqlType::TimeTz
+        | SqlType::Timestamp
+        | SqlType::TimestampTz
+        | SqlType::Unknown
+    )
+  }
+  is_calendar_or_unknown(ty) || ty.array_element().is_some_and(is_calendar_or_unknown)
+}
+
+/// Whether any output column requires parsing the session `TimeZone`.
+#[inline]
+fn result_needs_time_zone(col_ty_li: &[SqlType], col_fmt_li: &[FormatCode]) -> bool {
+  col_ty_li
+    .iter()
+    .zip(col_fmt_li)
+    .any(|(&ty, &fmt)| fmt == FormatCode::Text && col_ty_needs_time_zone(ty))
+}
+
 impl<B: KvClient> EmbedSqlSession<B> {
   /// Flat-encodes statement rows into the output buffers.
   ///
@@ -55,8 +81,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
   ) -> PgResult<()> {
     let out_col_cnt = col_ty_li.len();
     let col_fmt_li = resolve_col_fmt_li(&col_ty_li, result_fmt_li);
-    let time_zone = TimeZoneSpec::parse(&self.effective_time_zone());
-    self.output.col_name_li = Rc::unwrap_or_clone(name_li);
+    let time_zone = result_needs_time_zone(&col_ty_li, &col_fmt_li)
+      .then(|| TimeZoneSpec::parse(&self.effective_time_zone()));
+    self.output.col_name_li = Some(name_li);
     self.output.out_flat_buf.clear();
     self.output.out_flat_span_li.clear();
     self
@@ -77,7 +104,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           val.as_datum(),
           ty,
           fmt,
-          Some(&time_zone),
+          time_zone.as_ref(),
         )?;
         let len = self.output.out_flat_buf.len() - start;
         let start = u32::try_from(start)
@@ -89,8 +116,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
       self.output.out_flat_row_cnt += 1;
     }
     self.output.out_flat_col_cnt = out_col_cnt;
-    self.output.col_ty_li = Rc::unwrap_or_clone(col_ty_li);
-    self.output.col_tymod_li = Rc::unwrap_or_clone(col_tymod_li);
+    self.output.col_ty_li = Some(col_ty_li);
+    self.output.col_tymod_li = Some(col_tymod_li);
     self.output.col_fmt_li = col_fmt_li;
     Ok(())
   }
@@ -110,8 +137,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
   ) -> PgResult<()> {
     let out_col_cnt = col_ty_li.len();
     let col_fmt_li = resolve_col_fmt_li(&col_ty_li, result_fmt_li);
-    let time_zone = TimeZoneSpec::parse(&self.effective_time_zone());
-    self.output.col_name_li = Rc::unwrap_or_clone(name_li);
+    let time_zone = result_needs_time_zone(&col_ty_li, &col_fmt_li)
+      .then(|| TimeZoneSpec::parse(&self.effective_time_zone()));
+    self.output.col_name_li = Some(name_li);
     self.output.out_flat_buf.clear();
     self.output.out_flat_span_li.clear();
     let row_cnt: usize = chunk_li.iter().map(DataChunk::row_len).sum();
@@ -134,7 +162,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
             val,
             ty,
             fmt,
-            Some(&time_zone),
+            time_zone.as_ref(),
           )?;
           let len = self.output.out_flat_buf.len() - start;
           let start = u32::try_from(start)
@@ -147,16 +175,16 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
     }
     self.output.out_flat_col_cnt = out_col_cnt;
-    self.output.col_ty_li = Rc::unwrap_or_clone(col_ty_li);
-    self.output.col_tymod_li = Rc::unwrap_or_clone(col_tymod_li);
+    self.output.col_ty_li = Some(col_ty_li);
+    self.output.col_tymod_li = Some(col_tymod_li);
     self.output.col_fmt_li = col_fmt_li;
     Ok(())
   }
 
   pub(super) fn reset_output(&mut self) {
-    self.output.col_name_li.clear();
-    self.output.col_ty_li.clear();
-    self.output.col_tymod_li.clear();
+    self.output.col_name_li = None;
+    self.output.col_ty_li = None;
+    self.output.col_tymod_li = None;
     self.output.col_fmt_li.clear();
     shrink_out_row_li(&mut self.output.out_row_li);
     shrink_flat_buf(&mut self.output.out_flat_buf);
@@ -193,9 +221,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
   }
 
   pub(super) fn set_single_text_column(&mut self, name: &str, value: &str) {
-    self.output.col_name_li = vec![name.to_owned()];
-    self.output.col_ty_li = vec![SqlType::Text];
-    self.output.col_tymod_li = vec![-1];
+    self.output.col_name_li = Some(Rc::new(vec![name.to_owned()]));
+    self.output.col_ty_li = Some(Rc::new(vec![SqlType::Text]));
+    self.output.col_tymod_li = Some(Rc::new(vec![-1]));
     self.output.col_fmt_li = vec![FormatCode::Text];
     self.output.out_row_li = vec![vec![Some(value.as_bytes().to_vec())]];
   }

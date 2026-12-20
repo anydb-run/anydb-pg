@@ -159,9 +159,9 @@ pub(super) struct PlanPlane<B: KvClient> {
 
 /// Column metadata and rendered rows of the running statement.
 pub(super) struct OutputPlane<B: KvClient> {
-  pub(super) col_name_li: Vec<String>,
-  pub(super) col_ty_li: Vec<SqlType>,
-  pub(super) col_tymod_li: Vec<i32>,
+  pub(super) col_name_li: Option<Rc<Vec<String>>>,
+  pub(super) col_ty_li: Option<Rc<Vec<SqlType>>>,
+  pub(super) col_tymod_li: Option<Rc<Vec<i32>>>,
   pub(super) col_fmt_li: Vec<FormatCode>,
   pub(super) out_row_li: Vec<Vec<Option<Vec<u8>>>>,
   pub(super) out_flat_buf: Vec<u8>,

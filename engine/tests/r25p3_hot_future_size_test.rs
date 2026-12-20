@@ -85,6 +85,16 @@ fn hot_path_future_sizes_stay_bounded() -> TestResult {
     let budget = TimeoutBudget::empty();
     let abort = AbortSource::new().token();
 
+    let bind_sz = {
+      let fut = session.bind(BindReq {
+        portal: "",
+        stmt: "",
+        param_format_li: &[],
+        param_val_li: &[],
+        result_format_li: &[],
+      });
+      size_of_val(&fut)
+    };
     let exec_sz = {
       let fut = session.execute_portal("", 0, budget, &abort);
       size_of_val(&fut)
@@ -107,24 +117,28 @@ fn hot_path_future_sizes_stay_bounded() -> TestResult {
     };
 
     assert!(
-      exec_sz <= 8_192,
-      "execute_portal future regressed: {exec_sz} bytes (limit 8192)"
+      bind_sz <= 1_536,
+      "bind future regressed: {bind_sz} bytes (limit 1536)"
     );
     assert!(
-      sync_sz <= 512,
-      "sync future regressed: {sync_sz} bytes (limit 512)"
+      exec_sz <= 5_632,
+      "execute_portal future regressed: {exec_sz} bytes (limit 5632)"
     );
     assert!(
-      end_batch_sz <= 512,
-      "end_simple_batch future regressed: {end_batch_sz} bytes (limit 512)"
+      sync_sz <= 256,
+      "sync future regressed: {sync_sz} bytes (limit 256)"
     );
     assert!(
-      close_sz <= 2_048,
-      "close_portal future regressed: {close_sz} bytes (limit 2048)"
+      end_batch_sz <= 256,
+      "end_simple_batch future regressed: {end_batch_sz} bytes (limit 256)"
     );
     assert!(
-      parse_sz <= 1_024,
-      "parse future regressed: {parse_sz} bytes (limit 1024)"
+      close_sz <= 1_536,
+      "close_portal future regressed: {close_sz} bytes (limit 1536)"
+    );
+    assert!(
+      parse_sz <= 640,
+      "parse future regressed: {parse_sz} bytes (limit 640)"
     );
     Ok(())
   }))
@@ -212,6 +226,142 @@ fn fast_select_projection_format_restore_and_expired_budget() -> TestResult {
       .err()
       .ok_or("expected timeout error")?;
     assert_eq!(err.sqlstate, "57014");
+    Ok(())
+  }))
+}
+
+#[test]
+fn encode_flat_row_timezone_and_shared_col_meta() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let (_instance, mut session) = setup_session().await?;
+    let budget = TimeoutBudget::empty();
+    let abort = AbortSource::new().token();
+    sql(
+      session
+        .execute_simple(
+          "CREATE TABLE tz_items (id INT PRIMARY KEY, label TEXT, ts TIMESTAMPTZ, d DATE); \
+           INSERT INTO tz_items VALUES (1, 'row1', '2025-01-01 00:00:00+00', '2025-01-02')",
+          budget,
+          &abort,
+        )
+        .await,
+    )?;
+
+    let text_fmt = [FormatCode::Text];
+    let params: [Option<&[u8]>; 1] = [Some(b"1")];
+
+    // Non-calendar point select under non-UTC timezone keeps exact shared metadata.
+    sql(session.execute_simple("SET TimeZone = '+05:30'", budget, &abort).await)?;
+    sql(
+      session
+        .parse(
+          "nc_sel",
+          "SELECT id, label FROM tz_items WHERE id = $1",
+          &[],
+          budget,
+          &abort,
+        )
+        .await,
+    )?;
+    for _ in 0..2 {
+      sql(
+        session
+          .bind(BindReq {
+            portal: "p_nc",
+            stmt: "nc_sel",
+            param_format_li: &text_fmt,
+            param_val_li: &params,
+            result_format_li: &text_fmt,
+          })
+          .await,
+      )?;
+      let out = sql(session.execute_portal("p_nc", 0, budget, &abort).await)?;
+      match out {
+        ExecOutput::RowSet(batch) => {
+          assert_eq!(batch.col_li.len(), 2);
+          assert_eq!(batch.col_li[0].name, "id");
+          assert_eq!(batch.col_li[1].name, "label");
+          assert_eq!(batch.row_li.len(), 1);
+          assert_eq!(batch.row_li[0][0], Some(&b"1"[..]));
+          assert_eq!(batch.row_li[0][1], Some(&b"row1"[..]));
+        }
+        _ => return Err("expected RowSet for non-calendar select".into()),
+      }
+    }
+
+    // Calendar select renders with session timezone offset in text mode and raw binary in binary mode.
+    sql(
+      session
+        .parse(
+          "cal_sel",
+          "SELECT ts, d FROM tz_items WHERE id = $1",
+          &[],
+          budget,
+          &abort,
+        )
+        .await,
+    )?;
+    sql(
+      session
+        .bind(BindReq {
+          portal: "p_cal_tz",
+          stmt: "cal_sel",
+          param_format_li: &text_fmt,
+          param_val_li: &params,
+          result_format_li: &text_fmt,
+        })
+        .await,
+    )?;
+    let rows_plus = row_text_li(sql(session.execute_portal("p_cal_tz", 0, budget, &abort).await)?);
+    let ts_plus = rows_plus[0][0].as_deref().ok_or("missing ts (+05:30)")?;
+    assert!(
+      ts_plus.contains("+05:30"),
+      "expected +05:30 offset in formatted timestamptz, got: {ts_plus}"
+    );
+    assert_eq!(rows_plus[0][1].as_deref(), Some("2025-01-02"));
+
+    // Binary format skips timezone formatting cleanly and still encodes 8-byte PG timestamptz.
+    let bin_fmt = [FormatCode::Binary, FormatCode::Binary];
+    sql(
+      session
+        .bind(BindReq {
+          portal: "p_cal_bin",
+          stmt: "cal_sel",
+          param_format_li: &text_fmt,
+          param_val_li: &params,
+          result_format_li: &bin_fmt,
+        })
+        .await,
+    )?;
+    let out_bin = sql(session.execute_portal("p_cal_bin", 0, budget, &abort).await)?;
+    match out_bin {
+      ExecOutput::RowSet(batch) => {
+        assert_eq!(batch.row_li.len(), 1);
+        assert_eq!(batch.row_li[0][0].map(<[u8]>::len), Some(8));
+        assert_eq!(batch.row_li[0][1].map(<[u8]>::len), Some(4));
+      }
+      _ => return Err("expected RowSet for binary calendar select".into()),
+    }
+
+    sql(session.execute_simple("SET TimeZone = 'UTC'", budget, &abort).await)?;
+    sql(
+      session
+        .bind(BindReq {
+          portal: "p_cal_utc",
+          stmt: "cal_sel",
+          param_format_li: &text_fmt,
+          param_val_li: &params,
+          result_format_li: &text_fmt,
+        })
+        .await,
+    )?;
+    let rows_utc = row_text_li(sql(session.execute_portal("p_cal_utc", 0, budget, &abort).await)?);
+    let ts_utc = rows_utc[0][0].as_deref().ok_or("missing ts (UTC)")?;
+    assert!(
+      ts_utc.ends_with("+00"),
+      "expected +00 offset in UTC timestamptz, got: {ts_utc}"
+    );
     Ok(())
   }))
 }

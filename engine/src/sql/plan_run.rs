@@ -228,7 +228,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
     match outcome {
       Ok(Some(out)) => {
         self.env.metric.record_request();
-        self.output.out_row_li.clear(); self.output.col_tymod_li.clear(); self.output.col_fmt_li.clear();
+        self.output.out_row_li.clear();
+        self.output.col_tymod_li = None;
+        self.output.col_fmt_li.clear();
         self.output.out_tag = command_tag("UPDATE", out.affected_cnt);
         return Ok(());
       }
@@ -631,14 +633,14 @@ impl<B: KvClient> EmbedSqlSession<B> {
             let document = text.trim_start();
             let single =
               document.starts_with('[') || document.starts_with('{') || document.starts_with('<');
-            self.output.col_name_li = vec![String::from("QUERY PLAN")];
+            self.output.col_name_li = Some(Rc::new(vec![String::from("QUERY PLAN")]));
             self.output.col_ty_li =
-              vec![if document.starts_with('[') || document.starts_with('{') {
+              Some(Rc::new(vec![if document.starts_with('[') || document.starts_with('{') {
                 SqlType::Json
               } else {
                 SqlType::Text
-              }];
-            self.output.col_tymod_li = vec![-1];
+              }]));
+            self.output.col_tymod_li = Some(Rc::new(vec![-1]));
             self.output.col_fmt_li = vec![FormatCode::Text];
             self.output.out_row_li = if single {
               vec![vec![Some(text.as_bytes().to_vec())]]
@@ -652,22 +654,22 @@ impl<B: KvClient> EmbedSqlSession<B> {
             return Ok(());
           }
           if stmt_kind == StmtKind::Copy {
-            self.output.col_name_li = vec![String::from("COPY")];
-            self.output.col_ty_li = vec![SqlType::Text];
-            self.output.col_tymod_li = vec![-1];
+            self.output.col_name_li = Some(Rc::new(vec![String::from("COPY")]));
+            self.output.col_ty_li = Some(Rc::new(vec![SqlType::Text]));
+            self.output.col_tymod_li = Some(Rc::new(vec![-1]));
             self.output.col_fmt_li = vec![FormatCode::Text];
             self.output.out_row_li = row_li
               .drain(..)
               .map(|row| row.iter().map(datum_text).collect())
               .collect();
           } else if flat_encoded.get() {
-            self.output.col_name_li = Rc::unwrap_or_clone(name_li);
+            self.output.col_name_li = Some(name_li);
             self.output.out_flat_buf = flat_buf;
             self.output.out_flat_span_li = flat_span_li;
             self.output.out_flat_row_cnt = row_cnt;
             self.output.out_flat_col_cnt = col_ty_li.len();
-            self.output.col_ty_li = Rc::unwrap_or_clone(col_ty_li);
-            self.output.col_tymod_li = Rc::unwrap_or_clone(col_tymod_li);
+            self.output.col_ty_li = Some(col_ty_li);
+            self.output.col_tymod_li = Some(col_tymod_li);
             self.output.col_fmt_li = flat_fmt_li;
           } else if !col_ty_li.is_empty() {
             self.encode_flat_row_li(
@@ -680,7 +682,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
             cpu::checkpoint().map_err(diag::cpu_diag)?;
           } else {
             self.output.out_row_li.clear();
-            self.output.col_tymod_li.clear();
+            self.output.col_tymod_li = None;
             self.output.col_fmt_li.clear();
           }
           self.output.out_tag = match stmt_kind {

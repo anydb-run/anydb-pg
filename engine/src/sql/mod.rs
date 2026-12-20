@@ -206,9 +206,9 @@ const FLAT_NULL_START: u32 = u32::MAX;
 /// Materialized output of one portal or multi-statement execution.
 #[derive(Debug, Clone, Default)]
 struct PortalCache {
-  col_name_li: Vec<String>,
-  col_ty_li: Vec<SqlType>,
-  col_tymod_li: Vec<i32>,
+  col_name_li: Option<Rc<Vec<String>>>,
+  col_ty_li: Option<Rc<Vec<SqlType>>>,
+  col_tymod_li: Option<Rc<Vec<i32>>>,
   col_fmt_li: Vec<FormatCode>,
   row_li: Vec<Vec<Option<Vec<u8>>>>,
   flat_buf: Vec<u8>,
@@ -263,20 +263,22 @@ fn render_output_slice<'a>(
     };
   }
   let total = out.row_cnt();
-  if out.col_name_li.is_empty() && total == 0 {
+  let col_name_li = out.col_name_li.as_deref().map_or(&[][..], Vec::as_slice);
+  let col_ty_li = out.col_ty_li.as_deref().map_or(&[][..], Vec::as_slice);
+  let col_tymod_li = out.col_tymod_li.as_deref().map_or(&[][..], Vec::as_slice);
+  if col_name_li.is_empty() && total == 0 {
     return ExecOutput::Command {
       cmd_tag: Cow::Borrowed(out.tag.as_str()),
     };
   }
-  let col_li = out
-    .col_name_li
+  let col_li = col_name_li
     .iter()
-    .zip(&out.col_ty_li)
+    .zip(col_ty_li)
     .enumerate()
     .map(|(i, (name, ty))| {
       let fmt = out.col_fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
       FieldDescription::new(name, *ty, fmt)
-        .with_type_mod(out.col_tymod_li.get(i).copied().unwrap_or(-1))
+        .with_type_mod(col_tymod_li.get(i).copied().unwrap_or(-1))
     })
     .collect();
   let start = start.min(total);
@@ -436,11 +438,11 @@ struct CopyInState {
 /// the requested slice back into the statement output.
 struct SqlCursor {
   /// Column names of the cursor query.
-  col_name_li: Vec<String>,
+  col_name_li: Option<Rc<Vec<String>>>,
   /// Column types of the cursor query.
-  col_ty_li: Vec<SqlType>,
+  col_ty_li: Option<Rc<Vec<SqlType>>>,
   /// Column type modifiers of the cursor query.
-  col_tymod_li: Vec<i32>,
+  col_tymod_li: Option<Rc<Vec<i32>>>,
   /// Text-encoded result cells.
   cell_li: Vec<Option<Vec<u8>>>,
   /// Cells per row.

@@ -143,7 +143,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         if explicit {
           self.txn.state = TransactionStatus::FailedTransaction;
         } else {
-          self.discard_idle_txn(budget).await;
+          pinned(|| self.discard_idle_txn(budget)).await;
         }
         return Err(store_error_diag(err));
       }
@@ -221,7 +221,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         if explicit {
           self.txn.state = TransactionStatus::FailedTransaction;
         } else {
-          self.discard_idle_txn(budget).await;
+          pinned(|| self.discard_idle_txn(budget)).await;
         }
         Err(diag)
       }
@@ -258,7 +258,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           {
             Either::Left(res) => res,
             Either::Right(()) => {
-              let _ = self.abort_statement().await;
+              let _ = pinned(|| self.abort_statement()).await;
               return Err(self.remote_cancel_diag());
             }
           }
@@ -315,22 +315,27 @@ impl<B: KvClient> EmbedSqlSession<B> {
       (self.stage_eval_notify(&effect), effect.sleep_sec)
     };
     let pre_commit_res = match staged {
-      Ok(()) => delay_abortable(sleep_sec, &abort, budget).await,
+      Ok(()) if sleep_sec.is_finite() && sleep_sec > 0.0 => {
+        pinned(|| delay_abortable(sleep_sec, &abort, budget)).await
+      }
+      Ok(()) => Ok(()),
       Err(err) => Err(err),
     };
     if let Err(err) = pre_commit_res {
       if explicit {
         self.txn.state = TransactionStatus::FailedTransaction;
       } else {
-        self.discard_idle_txn(budget).await;
+        pinned(|| self.discard_idle_txn(budget)).await;
       }
       return Err(err);
     }
     let mut guc_write_li = guc_update_li.borrow_mut().drain(..).collect::<Vec<_>>();
     if !explicit {
       guc_write_li.retain(|write| !write.is_local);
-      if let Err(err) = self.apply_guc_write_li(guc_write_li, budget).await {
-        self.discard_idle_txn(budget).await;
+      if !guc_write_li.is_empty()
+        && let Err(err) = pinned(|| self.apply_guc_write_li(guc_write_li, budget)).await
+      {
+        pinned(|| self.discard_idle_txn(budget)).await;
         return Err(err);
       }
       if let Some(txn_rc) = self.txn.shared.take() {
@@ -339,7 +344,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           || !self.txn.pending_routine_li.is_empty();
         let pristine = !dirty && txn_rc.lock().await.is_autocommit_read_pristine();
         if !pristine && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await {
-          self.discard_idle_txn(budget).await;
+          pinned(|| self.discard_idle_txn(budget)).await;
           return Err(err);
         }
         if fence_armed
@@ -352,7 +357,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         }
       }
       if self.engine.cluster.advisory.held_cnt() > 0 {
-        self.release_xact_advisory().await;
+        pinned(|| self.release_xact_advisory()).await;
       }
       if !self.txn.notify_buf.is_empty() {
         let committed = self.txn.notify_buf.commit();
@@ -365,7 +370,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
       self.txn.start = None;
       self.txn.state = TransactionStatus::Idle;
-    } else if let Err(err) = self.apply_guc_write_li(guc_write_li, budget).await {
+    } else if !guc_write_li.is_empty()
+      && let Err(err) = pinned(|| self.apply_guc_write_li(guc_write_li, budget)).await
+    {
       self.txn.state = TransactionStatus::FailedTransaction;
       return Err(err);
     }
@@ -476,7 +483,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
     }
     if let Err(err) = cpu::checkpoint() {
-      self.close_portal(portal).await?;
+      pinned(|| self.close_portal(portal)).await?;
       return Err(diag::cpu_diag(err));
     }
     bound.row_off = 0;
@@ -488,7 +495,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       let budget = stream.budget;
       drop(stream);
       if !explicit && !self.txn.explicit && self.txn.state == TransactionStatus::Idle {
-        self.discard_idle_txn(budget).await;
+        pinned(|| self.discard_idle_txn(budget)).await;
       }
     }
     Ok(())

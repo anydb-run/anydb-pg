@@ -9,7 +9,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
     budget: TimeoutBudget,
   ) -> PgResult<TxnOutcome> {
     let outcome = self.commit_txn_durable(txn_rc, budget).await?;
-    self.flush_pending_routine_li(budget).await?;
+    if !self.txn.pending_routine_li.is_empty() {
+      pinned(|| self.flush_pending_routine_li(budget)).await?;
+    }
     Ok(outcome)
   }
 
@@ -51,7 +53,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let gin_op_li = self.txn.gin_pending.borrow_mut().take();
     let gin_applied = !gin_op_li.is_empty();
     if !gin_op_li.is_empty()
-      && let Err(message) = self.apply_gin_ops_in_txn(&mut txn, gin_op_li, budget).await
+      && let Err(message) = pinned(|| self.apply_gin_ops_in_txn(&mut txn, gin_op_li, budget)).await
     {
       if let Err(rollback_err) = txn.rollback().await {
         log::warn!("gin staging rollback failed: {rollback_err}");
