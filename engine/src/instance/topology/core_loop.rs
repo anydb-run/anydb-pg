@@ -15,6 +15,8 @@ use anydb_usage::UsageTarget;
 const USAGE_SWEEP_INTERVAL_MS: u64 = HOUR_MS;
 /// Reporting and republishing period of per-core control-plane watermarks.
 const CORE_WATERMARK_SYNC_MS: u64 = 5;
+/// Maximum time an idle catalog CDC feed may stay parked under heavy usage traffic.
+const CDC_IDLE_POLL_MS: u64 = 50;
 
 /// Runs one SQL worker core.
 pub(super) async fn sql_core<B, Boot, Bf, W, Fut>(
@@ -373,6 +375,7 @@ where
   // A feed body that reports nothing ready returns immediately, so only that
   // case caps the wait window; a parking feed wakes on its own branch.
   let mut cdc_idle = false;
+  let mut cdc_idle_until_ms = 0_u64;
   loop {
     if matches!(input.stop.try_recv(), Err(TryRecvErr::Closed)) {
       break;
@@ -388,6 +391,10 @@ where
     // worker completion and the nearest lease/usage/GC deadline, so the core
     // never runs two independent timers with their own jitter.
     let now_ms = unix_now_ms();
+    if cdc_idle && now_ms >= cdc_idle_until_ms {
+      cdc_idle = false;
+      cdc_idle_until_ms = 0;
+    }
     let usage_wait = collector.flush_in(Instant::now(), usage_interval);
     let lease_due = if lease_stamp.ms == 0 {
       now_ms
@@ -403,6 +410,9 @@ where
       .min(gc_due)
       .saturating_sub(now_ms)
       .min(CORE_WATERMARK_SYNC_MS);
+    if cdc_idle {
+      wait_ms = wait_ms.min(cdc_idle_until_ms.saturating_sub(now_ms));
+    }
     if coordinator.borrow().has_pending_summaries() {
       wait_ms = wait_ms.min(1);
     }
@@ -468,7 +478,10 @@ where
     .await;
     match event {
       // The deadline branch wakes the periodic block and re-arms the idle feed.
-      Either::Right(Either::Left(())) => cdc_idle = false,
+      Either::Right(Either::Left(())) => {
+        cdc_idle = false;
+        cdc_idle_until_ms = 0;
+      }
       Either::Right(Either::Right(Ok(Some(slice)))) => {
         mirror(slice);
         collector.ingest(slice);
@@ -496,10 +509,18 @@ where
           cdc::apply_node_lease_change_li(&engine, &batch.change_li);
           engine.report_applied_control_ts();
           cdc_idle = batch.change_li.is_empty();
+          cdc_idle_until_ms = if cdc_idle {
+            unix_now_ms().saturating_add(CDC_IDLE_POLL_MS)
+          } else {
+            0
+          };
           cdc_backoff_ms = 0;
           cdc_retry_at_ms = 0;
         }
-        Ok(None) => cdc_idle = true,
+        Ok(None) => {
+          cdc_idle = true;
+          cdc_idle_until_ms = unix_now_ms().saturating_add(CDC_IDLE_POLL_MS);
+        }
         Err(err) => {
           let ts = cdc.checkpoint();
           cdc.restart(&engine).map_err(|err| err.to_string())?;
@@ -547,6 +568,7 @@ where
     // still resume when a periodic deadline passes.
     if now_ms >= lease_due.min(gc_due) {
       cdc_idle = false;
+      cdc_idle_until_ms = 0;
     }
     // A slow RPC below must not hold a local DDL wakeup back, so the source is
     // drained again once the periodic block finishes.

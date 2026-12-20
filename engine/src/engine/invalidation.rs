@@ -271,13 +271,20 @@ impl<B: KvClient> EngineCtx<B> {
         self.apply_catalog_invalidation(inv);
         // A dropped table (`new_epoch == 0`) must not keep minting identifiers.
         let drop_autoid = (new_epoch == 0).then_some(table_id);
-        self.mark_table_pending(org_id, db_id, (schema_id, table_id), new_epoch, drop_autoid)
+        if schema_id.get() == 0 {
+          self.mark_db_stale(org_id, db_id, new_epoch, drop_autoid)
+        } else {
+          self.mark_table_pending(org_id, db_id, (schema_id, table_id), new_epoch, drop_autoid)
+        }
       }
       InvalidationKey::Database { org_id, db_id } => {
         self.apply_catalog_invalidation(CatalogInvalidation::database(org_id.get(), db_id.get()));
         self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
         self.clear_plan_cache();
-        self.mark_database_pending(org_id, db_id)
+        // A database-scoped invalidation covers DDL that adds or removes
+        // tables, views, or sequences, so the next entry reloads the full DB
+        // snapshot atomically instead of refreshing only DatabaseMeta.
+        self.mark_db_stale(org_id, db_id, 0, None)
       }
       InvalidationKey::DatabaseDropped { org_id, db_id } => {
         self.clear_plan_cache();

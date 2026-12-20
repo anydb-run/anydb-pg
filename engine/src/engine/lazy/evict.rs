@@ -54,7 +54,6 @@ impl<B: KvClient> EngineCtx<B> {
       entry.needs_full = true;
       entry.pending_table.clear();
       entry.pending_schema.clear();
-      entry.pending_database = false;
       entry.epoch
     };
     self.sync_executor_epoch(org_id, db_id, epoch);
@@ -116,24 +115,6 @@ impl<B: KvClient> EngineCtx<B> {
       entry.loaded = false;
       if !entry.needs_full {
         entry.pending_schema.insert(schema_id);
-      }
-      entry.epoch
-    };
-    self.sync_executor_epoch(org_id, db_id, epoch);
-    self.cluster.lock_wake.signal();
-    epoch
-  }
-
-  /// Marks one database stale for a database-descriptor point refresh.
-  pub(crate) fn mark_database_pending(&self, org_id: OrgId, db_id: DatabaseId) -> u64 {
-    let epoch = {
-      let mut state = self.inval.db_state.borrow_mut();
-      let entry = state.entry((org_id, db_id)).or_default();
-      entry.inv_gen = entry.inv_gen.saturating_add(1);
-      entry.epoch = entry.epoch.saturating_add(1);
-      entry.loaded = false;
-      if !entry.needs_full {
-        entry.pending_database = true;
       }
       entry.epoch
     };
@@ -240,7 +221,6 @@ impl<B: KvClient> EngineCtx<B> {
       entry.needs_full = false;
       entry.pending_table.clear();
       entry.pending_schema.clear();
-      entry.pending_database = false;
       entry.applied_inv_gen = None;
       entry.evicted_inv_gen.unwrap_or(0)
     };

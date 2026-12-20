@@ -7,7 +7,6 @@
 //! atomically replaces it. Caches of sibling orgs and databases are never
 //! touched.
 
-use core::mem::take;
 use std::result::Result as StdResult;
 
 use anydb_trigger::TriggerSet;
@@ -45,7 +44,6 @@ struct IncrementalPlan {
   start_inv_gen: u64,
   tables: Vec<(SchemaId, TableId)>,
   schemas: Vec<SchemaId>,
-  database: bool,
 }
 
 /// Result of attempting one incremental refresh batch.
@@ -186,11 +184,18 @@ impl<B: KvClient> EngineCtx<B> {
     db_id: DatabaseId,
     table_id: Option<TableId>,
   ) -> u64 {
-    let msg = match table_id {
-      Some(table_id) => CatalogInvalidation::Table {
+    let msg = match table_id.and_then(|table_id| {
+      self
+        .catalog
+        .dir
+        .borrow()
+        .table_by_id(org_id, db_id, table_id)
+        .map(|table| (table.meta.schema_id, table_id))
+    }) {
+      Some((schema_id, table_id)) => CatalogInvalidation::Table {
         org_id: org_id.get(),
         db_id: db_id.get(),
-        schema_id: 0,
+        schema_id: schema_id.get(),
         table_id: table_id.get(),
         new_epoch: 0,
       },

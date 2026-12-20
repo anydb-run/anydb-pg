@@ -17,8 +17,7 @@ impl<B: KvClient> EngineCtx<B> {
     if entry.needs_full || entry.applied_inv_gen.is_none() {
       return None;
     }
-    if entry.pending_table.is_empty() && entry.pending_schema.is_empty() && !entry.pending_database
-    {
+    if entry.pending_table.is_empty() && entry.pending_schema.is_empty() {
       return None;
     }
     let tables = entry
@@ -31,7 +30,6 @@ impl<B: KvClient> EngineCtx<B> {
       start_inv_gen: entry.inv_gen,
       tables,
       schemas,
-      database: take(&mut entry.pending_database),
     })
   }
 
@@ -75,11 +73,7 @@ impl<B: KvClient> EngineCtx<B> {
       && entry.inv_gen == start_inv_gen
     {
       entry.pending_schema.remove(&SchemaId::new(0));
-      if entry.pending_schema.is_empty()
-        && entry.pending_table.is_empty()
-        && !entry.pending_database
-        && !entry.needs_full
-      {
+      if entry.pending_schema.is_empty() && entry.pending_table.is_empty() && !entry.needs_full {
         entry.loaded = true;
       }
     }
@@ -100,19 +94,6 @@ impl<B: KvClient> EngineCtx<B> {
     if !self.incremental_still_current(org_id, db_id, plan.start_inv_gen) {
       return Ok(IncrementalOutcome::Applied);
     }
-    let db_meta = if plan.database {
-      let (meta_opt, read_ts) = self
-        .catalog
-        .kv
-        .get_database_with_ts(org_id, db_id, budget)
-        .await?;
-      let Some(meta) = meta_opt else {
-        return Ok(IncrementalOutcome::NeedsFull);
-      };
-      Some((meta, read_ts))
-    } else {
-      None
-    };
     let table_req_li = plan.tables;
     let table_loaded_li = if table_req_li.is_empty() {
       Vec::new()
@@ -158,14 +139,6 @@ impl<B: KvClient> EngineCtx<B> {
         None => None,
       };
       prepared_li.push(prepared);
-    }
-    if let Some((meta, read_ts)) = db_meta {
-      self.record_db_created(org_id, db_id, read_ts);
-      self
-        .catalog
-        .dir
-        .borrow_mut()
-        .apply_database_loaded(org_id, meta);
     }
     for (schema_id, loaded) in &schema_loaded_li {
       self.apply_loaded_schema(org_id, db_id, *schema_id, loaded)?;

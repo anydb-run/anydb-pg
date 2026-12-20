@@ -247,7 +247,6 @@ impl<B: KvClient> EngineCtx<B> {
       entry.needs_full = false;
       entry.pending_table.clear();
       entry.pending_schema.clear();
-      entry.pending_database = false;
     }
     Ok(())
   }

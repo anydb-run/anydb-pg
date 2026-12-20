@@ -106,11 +106,6 @@ impl OrgCatalog {
     self.insert_table(org_id, db_id, name, table);
   }
 
-  /// Applies one point-refreshed database descriptor.
-  pub(crate) fn apply_database_loaded(&mut self, org_id: OrgId, meta: DatabaseMeta) {
-    self.insert_database_meta(org_id, meta);
-  }
-
   /// Replaces one schema and every non-table object it owns from a scoped load.
   ///
   /// Tables are refreshed by their own table-level events, so this only updates

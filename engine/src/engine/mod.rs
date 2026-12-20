@@ -515,8 +515,6 @@ pub(crate) struct DbState {
   pending_table: HashMap<(SchemaId, TableId), u64>,
   /// Pending schema-scoped refreshes.
   pending_schema: HashSet<SchemaId>,
-  /// Whether the database descriptor itself must be point-refreshed.
-  pending_database: bool,
 }
 
 /// One local backend registered for cross-node cancellation.
