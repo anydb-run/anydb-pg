@@ -2,10 +2,72 @@
 
 use core::cell::Cell;
 
+use anydb_base::{
+  AbortableBackoff, Error as BaseError, ExpBackoff, SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_IO_ERROR,
+  SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_SERIALIZATION_FAILURE,
+};
 use anydb_kv::KvClient;
 
 use super::{prelude::*, *};
 use crate::pl_host::RoutineTrampoline;
+
+/// Bounded retry cap for standalone autocommit `INSERT ... VALUES` statements
+/// hitting transient split/overload/conflict failures on newly created tables.
+const MAX_AUTOCOMMIT_INSERT_RETRY: u32 = 8;
+
+/// Whether a plan is a side-effect-free single-node `INSERT ... VALUES` that is
+/// safe to replay under autocommit after a rolled-back transient failure.
+fn is_retryable_autocommit_insert_plan<B: KvClient>(
+  engine: &EngineCtx<B>,
+  catalog: &EmbedCatalog,
+  plan: &PlanIr,
+) -> bool {
+  if !plan.dml_cte_li.is_empty()
+    || !plan.recursive_cte_li.is_empty()
+    || !plan.sequence_li.is_empty()
+    || plan.has_materialized_cte()
+  {
+    return false;
+  }
+  let Some(PlanNode::Insert(insert)) = plan.node(plan.root()) else {
+    return false;
+  };
+  if insert.source_plan.is_some()
+    || !insert.returning_li.is_empty()
+    || insert.on_conflict.is_some()
+    || engine.tier2.has_trigger(insert.table_id.get())
+  {
+    return false;
+  }
+  let Some(table) = catalog.table_by_id(insert.table_id) else {
+    return false;
+  };
+  let meta = &table.meta;
+  if meta.identity_col.is_some() {
+    return false;
+  }
+  // Skip retries if any column default may invoke `nextval(...)`.
+  !meta.column_li.iter().any(|col| {
+    matches!(
+      &col.default_val,
+      Some(OwnedDatum::Text(expr)) if expr.to_ascii_lowercase().contains("nextval")
+    )
+  })
+}
+
+/// Whether a rolled-back autocommit insert error is transient and replayable.
+///
+/// Explicitly excludes `Undetermined`, `AlreadyExist` (`23505`), and explicit
+/// lock timeouts (`55P03` messages containing `timeout`).
+fn is_retryable_autocommit_insert_diag(diag: &PgDiag) -> bool {
+  match diag.sqlstate {
+    SQLSTATE_SERIALIZATION_FAILURE | SQLSTATE_DEADLOCK_DETECTED => true,
+    SQLSTATE_LOCK_NOT_AVAILABLE => !diag.message.contains("timeout"),
+    SQLSTATE_PROGRAM_LIMIT_EXCEEDED => diag.message.contains("retry attempts exhausted"),
+    SQLSTATE_IO_ERROR => diag.message.starts_with("region error:"),
+    _ => false,
+  }
+}
 
 impl<B: KvClient> EmbedSqlSession<B> {
   /// Runs one plan while honoring the session cancel token.
@@ -23,6 +85,65 @@ impl<B: KvClient> EmbedSqlSession<B> {
   }
 
   pub(super) async fn run_plan(&mut self, req: PlanRunReq<'_>) -> PgResult<()> {
+    // `dispatch` runs `guard_statement_table_locks` before `run_plan`, which
+    // may already open `self.txn.shared` while `state` stays `Idle` for a
+    // standalone autocommit `INSERT`. An extended pipeline sets `state` to
+    // `InTransaction` via `begin_simple_batch`, so checking `Idle` guarantees
+    // no prior user statement shares this transaction.
+    let can_retry_insert = self.txn.state == TransactionStatus::Idle
+      && !self.txn.explicit
+      && is_retryable_autocommit_insert_plan(&self.engine, &req.catalog, &req.plan);
+    if !can_retry_insert {
+      return self.run_plan_once(req).await;
+    }
+    let budget = req.budget;
+    let abort = req.abort;
+    let mut backoff = AbortableBackoff::new(ExpBackoff::cas(), budget, abort);
+    let mut attempt = 0_u32;
+    loop {
+      if attempt > 0 && self.txn.shared.is_none() {
+        pinned(|| self.guard_statement_table_locks(budget)).await?;
+      }
+      let attempt_req = PlanRunReq {
+        sql: req.sql,
+        plan: Rc::clone(&req.plan),
+        point_fast: req.point_fast.as_ref().map(Rc::clone),
+        point_update: req.point_update.as_ref().map(Rc::clone),
+        col_name_li: req.col_name_li.as_ref().map(Rc::clone),
+        col_ty_li: req.col_ty_li.as_ref().map(Rc::clone),
+        col_tymod_li: req.col_tymod_li.as_ref().map(Rc::clone),
+        budget: req.budget,
+        abort: req.abort,
+        max_row: req.max_row,
+        param_li: req.param_li.clone(),
+        result_fmt_li: req.result_fmt_li,
+        catalog: Rc::clone(&req.catalog),
+      };
+      match self.run_plan_once(attempt_req).await {
+        Ok(()) => return Ok(()),
+        Err(diag)
+          if attempt < MAX_AUTOCOMMIT_INSERT_RETRY
+            && self.txn.state == TransactionStatus::Idle
+            && self.txn.shared.is_none()
+            && is_retryable_autocommit_insert_diag(&diag) =>
+        {
+          attempt = attempt.saturating_add(1);
+          self.reset_output();
+          backoff.wait().await.map_err(|err| match err {
+            BaseError::Canceled => pg_error(
+              SQLSTATE_QUERY_CANCELED,
+              "canceling statement due to user request",
+            ),
+            BaseError::Timeout(kind) => pg_error(kind.sqlstate(), kind.message()),
+            other => pg_error(SQLSTATE_INTERNAL_ERROR, other.to_string()),
+          })?;
+        }
+        Err(diag) => return Err(diag),
+      }
+    }
+  }
+
+  async fn run_plan_once(&mut self, req: PlanRunReq<'_>) -> PgResult<()> {
     Box::pin(async move {
       let PlanRunReq {
         sql: _sql,

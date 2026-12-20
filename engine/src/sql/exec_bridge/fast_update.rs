@@ -1,7 +1,7 @@
 //! Cached primary-key point update fast path.
 use core::time::Duration;
 
-use anydb_base::{UserId, cpu};
+use anydb_base::{AbortableBackoff, Error as BaseError, ExpBackoff, UserId, cpu};
 use anydb_catalog::{GeneratedKind, SchemaFence};
 use anydb_exec::predicate_holds_env;
 use anydb_kv::{KvClient, KvError};
@@ -9,7 +9,6 @@ use anydb_pg_err::SQLSTATE_QUERY_CANCELED;
 use anydb_plan::{CatalogView, StmtKind};
 use anydb_sql_dialect::NoSysView;
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxnCfg};
-use hio::time::sleep;
 
 use super::{
   fast_select::{plain_pred, slots_within},
@@ -169,12 +168,17 @@ pub(crate) struct FastFence {
   pub fence: Option<SchemaFence>,
   pub armed: bool,
 }
-const MAX_FAST_UPDATE_RETRY: u32 = 16;
+const MAX_FAST_UPDATE_RETRY: u32 = 64;
 /// Whether a failed fast update may be replayed against the latest row.
+///
+/// `SqlTxn::get_for_update_row` converts transient `KvError::KeyLocked` into
+/// `StoreError::LockUnavailable`, whereas explicit lock timeouts surface as
+/// `StoreError::Timeout(TimeoutKind::Lock)` and stay non-retryable.
 fn is_fast_update_retryable(err: &StoreError) -> bool {
   matches!(
     err,
     StoreError::Serialization(_)
+      | StoreError::LockUnavailable(_)
       | StoreError::Kv(
         KvError::Conflict
           | KvError::WriteConflict { .. }
@@ -187,8 +191,16 @@ fn is_fast_update_retryable(err: &StoreError) -> bool {
       )
   )
 }
-fn fast_update_backoff(attempt: u32) -> Duration {
-  Duration::from_millis(1u64 << attempt.min(3))
+/// Waits one fully jittered backoff step clamped to `budget` and `abort`.
+async fn wait_fast_update_retry(backoff: &mut AbortableBackoff<'_>) -> PgResult<()> {
+  backoff.wait().await.map(|_| ()).map_err(|err| match err {
+    BaseError::Canceled => pg_error(
+      SQLSTATE_QUERY_CANCELED,
+      "canceling statement due to user request",
+    ),
+    BaseError::Timeout(kind) => pg_error(kind.sqlstate(), kind.message()),
+    other => pg_error(SQLSTATE_INTERNAL_ERROR, other.to_string()),
+  })
 }
 /// Executes a cached point update inside the statement transaction.
 pub(crate) async fn execute_point_update_fast<B: KvClient>(
@@ -378,6 +390,16 @@ async fn execute_update_pessimistic<B: KvClient>(
   schema_fence: Option<SchemaFence>,
 ) -> PgResult<Option<PointUpdateOutcome>> {
   let key = fast.store.row_key(handle);
+  // Share one lock deadline across all conflict retries so an explicit
+  // `lock_timeout` is never multiplied by `MAX_FAST_UPDATE_RETRY`.
+  let retry_budget = if ctx.budget.lock_deadline.is_none() && ctx.lock_timeout_ms != 0 {
+    ctx
+      .budget
+      .with_lock_deadline(Instant::now().checked_add(Duration::from_millis(ctx.lock_timeout_ms)))
+  } else {
+    ctx.budget
+  };
+  let mut backoff = AbortableBackoff::new(ExpBackoff::cas(), retry_budget, ctx.abort);
   let mut attempt = 0u32;
   loop {
     if ctx.abort.is_aborted() {
@@ -386,8 +408,8 @@ async fn execute_update_pessimistic<B: KvClient>(
         "canceling statement due to user request",
       ));
     }
-    if ctx.budget.effective_deadline().is_some()
-      && let Some(kind) = ctx.budget.expired_kind(Instant::now())
+    if retry_budget.effective_deadline().is_some()
+      && let Some(kind) = retry_budget.expired_kind(Instant::now())
     {
       return Err(pg_error(kind.sqlstate(), kind.message()));
     }
@@ -395,8 +417,8 @@ async fn execute_update_pessimistic<B: KvClient>(
     // new transaction must verify the descriptor version at commit time.
     let fence_armed =
       schema_fence.is_some_and(|fence| !ctx.engine.is_schema_fence_fresh(&fence, Instant::now()));
-    let mut txn = begin_fast_txn(ctx).await?;
-    txn.set_budget(ctx.budget);
+    let mut txn = begin_fast_txn(ctx, retry_budget).await?;
+    txn.set_budget(retry_budget);
     txn.set_lock_wait_ms(ctx.lock_timeout_ms);
     if fence_armed && let Some(fence) = schema_fence {
       txn.set_schema_fence(fence);
@@ -413,7 +435,7 @@ async fn execute_update_pessimistic<B: KvClient>(
       Err(err) if is_fast_update_retryable(&err) => {
         let _ = txn.rollback().await;
         if attempt < MAX_FAST_UPDATE_RETRY {
-          sleep(fast_update_backoff(attempt)).await;
+          wait_fast_update_retry(&mut backoff).await?;
           attempt += 1;
           continue;
         }
@@ -449,7 +471,7 @@ async fn execute_update_pessimistic<B: KvClient>(
     {
       let _ = txn.rollback().await;
       if is_fast_update_retryable(&err) && attempt < MAX_FAST_UPDATE_RETRY {
-        sleep(fast_update_backoff(attempt)).await;
+        wait_fast_update_retry(&mut backoff).await?;
         attempt += 1;
         continue;
       }
@@ -474,7 +496,7 @@ async fn execute_update_pessimistic<B: KvClient>(
       Err(err) if is_fast_update_retryable(&err) => {
         let _ = txn.rollback().await;
         if attempt < MAX_FAST_UPDATE_RETRY {
-          sleep(fast_update_backoff(attempt)).await;
+          wait_fast_update_retry(&mut backoff).await?;
           attempt += 1;
           continue;
         }
@@ -491,9 +513,12 @@ async fn execute_update_pessimistic<B: KvClient>(
   }
 }
 /// Starts a fresh pessimistic transaction for a conflict retry.
-async fn begin_fast_txn<B: KvClient>(ctx: &BridgeCtx<'_, B>) -> PgResult<SqlTxn<B>> {
+async fn begin_fast_txn<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
+  budget: TimeoutBudget,
+) -> PgResult<SqlTxn<B>> {
   let cfg = SqlTxnCfg::new()
-    .with_budget(ctx.budget)
+    .with_budget(budget)
     .with_isolation(IsolationLevel::ReadCommitted)
     .with_lock_wait_ms(ctx.lock_timeout_ms)
     .with_rc_check_ts(ctx.engine.runtime.enable_rc_check_ts)

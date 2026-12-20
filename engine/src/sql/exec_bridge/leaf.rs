@@ -16,9 +16,11 @@ use super::{
   *,
 };
 
+mod exists_agg;
 mod op;
 mod scan;
 
+use exists_agg::{ExistsAggCfg, make_exists_partial_agg_fn};
 use op::LeafFn;
 use scan::{
   PointGetSpec, TableFuncReq, ViewScanReq, build_point_get_exec, build_table_func_exec,
@@ -68,6 +70,9 @@ pub(super) fn make_leaf_fn<B: KvClient>(
   } = leaf_plan;
   let dag_backend = Some(ctx.engine.kv_backend());
   let copr_client = ctx.engine.store.copr_client.clone();
+  let overlay_empty = ctx.overlay_empty;
+  let has_real_transport = ctx.engine.store.real_transport.is_some();
+  let cop_cache = ctx.engine.backend.copr_cache_enabled();
   let txn_start_ts = ctx.txn_start_ts;
   let txn = Rc::clone(&ctx.txn);
   let effect = Rc::clone(&ctx.effect);
@@ -127,14 +132,15 @@ pub(super) fn make_leaf_fn<B: KvClient>(
   } else {
     Vec::new()
   };
-  let table_map: HashMap<TableId, TableMeta> = {
+  let pushdown_map = Rc::new(pushdown_map);
+  let table_map: Rc<HashMap<TableId, TableMeta>> = Rc::new({
     let dir_borrow = dir.borrow();
     dir_borrow
       .table_li(auth.org_id, auth.db_id)
       .filter(|(_, embed)| has_view_or_sys_scan || ref_table_id_li.contains(&embed.meta.table_id))
       .map(|(_, embed)| (embed.meta.table_id, embed.meta.clone()))
       .collect()
-  };
+  });
   // Non-materialized views are bound and compiled once per ViewScan node up
   // front, so their subplans take the same constant folding and TiKV DAG
   // pushdown path as top-level queries. The leaf closure only moves the
@@ -252,7 +258,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
     })
     .collect();
   let pk_plan_cell = Rc::clone(&plan_cell);
-  let pk_table_map = table_map.clone();
+  let pk_table_map = Rc::clone(&table_map);
   let pk_txn = Rc::clone(&txn);
   let pk_param_owned = param_owned.clone();
   let pk_transition_table_map = transition_table_map.clone();
@@ -296,6 +302,13 @@ pub(super) fn make_leaf_fn<B: KvClient>(
       residual,
     }))
   };
+  let exists_agg_f = make_exists_partial_agg_fn(ExistsAggCfg {
+    overlay_empty, has_real_transport, cop_cache, dag_backend: dag_backend.clone(),
+    copr_client: copr_client.clone(), txn_start_ts, txn: Rc::clone(&txn), effect: Rc::clone(&effect),
+    stmt_now_micro, param_owned: param_owned.clone(), plan_cell: Rc::clone(&plan_cell),
+    table_map: Rc::clone(&table_map), transition_table_map: transition_table_map.clone(),
+    part_child_map: part_child_map.clone(), pushdown_map: Rc::clone(&pushdown_map),
+  });
   let leaf_fn =
     move |plan: &PlanRef<'_>, id: PlanId, outer: LeafOuter<'_>, plan_for_leaf: &Rc<PlanIr>| {
       let Some(node) = plan.node(id) else {
@@ -507,15 +520,10 @@ pub(super) fn make_leaf_fn<B: KvClient>(
                 Vec::new(),
               )))));
             }
-            // A pruned key range starts or ends on a row boundary. Paging
-            // resumes from a returned key, which would skip that boundary row,
-            // so only the full-table span keeps paging enabled.
-            let full_span = store.row_span(None, None);
-            let paging_size = if dag_range_li.len() == 1 && dag_range_li[0] == full_span {
-              compiled.paging_size()
-            } else {
-              0
-            };
+            // Multi-range `KeyRanges::split` paging (mirroring TiDB `calculateRemain`)
+            // safely resumes half-open pruned ranges without skipping boundary rows;
+            // `TiKvDagExec::paging_size()` still disables paging above TopN/Limit/Agg.
+            let paging_size = compiled.paging_size();
             let read_mode = dag_read_mode(pushdown.read);
             let busy_ms = u32::try_from(pushdown.read.busy_threshold_ms).unwrap_or(u32::MAX);
             let numeric_scale_li: Vec<Option<u16>> = if pushed_partial {
@@ -786,10 +794,5 @@ pub(super) fn make_leaf_fn<B: KvClient>(
         _ => Ok(None),
       }
     };
-  Rc::new(RefCell::new(LeafFn {
-    f: leaf_fn,
-    pk_f: pk_fn,
-    plan: plan_cell,
-    partial_agg_map,
-  }))
+  Rc::new(RefCell::new(LeafFn { f: leaf_fn, pk_f: pk_fn, exists_agg_f, plan: plan_cell, partial_agg_map }))
 }
