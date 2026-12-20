@@ -426,7 +426,12 @@ pub(crate) async fn execute_point_update_autocommit<B: KvClient>(
       None => return Ok(Some(PointUpdateOutcome::none(true))),
     },
     Err(err) if is_fast_update_kv_retryable(&err) => {
-      return execute_update_pessimistic(&exec_ctx, fast, &plan_ref, &slot, handle, fence.fence).await;
+      // Reuse the overlapped start_ts only for the initial read-stage KeyLocked
+      // fallback; commit-stage conflicts and later retries always fetch a new ts.
+      let reuse_ts = matches!(err, KvError::KeyLocked(_))
+        .then(|| tso_res.ok().filter(|&ts| ts != 0))
+        .flatten();
+      return execute_update_pessimistic(&exec_ctx, fast, &plan_ref, &slot, handle, (fence.fence, reuse_ts)).await;
     }
     Err(err) => return Err(store_error_diag(err.into())),
   };
@@ -450,7 +455,7 @@ pub(crate) async fn execute_point_update_autocommit<B: KvClient>(
   if fence.armed && let Some(schema_fence) = fence.fence { txn.set_schema_fence(schema_fence); }
   match finish_optimistic_update(&exec_ctx, fast, &mut txn, (handle, &new_value_li, &raw), fence).await? {
     Some(out) => Ok(Some(out)),
-    None => execute_update_pessimistic(&exec_ctx, fast, &plan_ref, &slot, handle, fence.fence).await,
+    None => execute_update_pessimistic(&exec_ctx, fast, &plan_ref, &slot, handle, (fence.fence, None)).await,
   }
 }
 
@@ -536,7 +541,7 @@ async fn execute_update_optimistic<B: KvClient>(
     Err(err) if is_fast_update_retryable(&err) => {
       let _ = txn.rollback().await;
       drop(txn);
-      return execute_update_pessimistic(exec_ctx, fast, plan_ref, slot, handle, fence.fence).await;
+      return execute_update_pessimistic(exec_ctx, fast, plan_ref, slot, handle, (fence.fence, None)).await;
     }
     Err(err) => return Err(store_error_diag(err)),
   };
@@ -551,7 +556,7 @@ async fn execute_update_optimistic<B: KvClient>(
     Some(out) => Ok(Some(out)),
     None => {
       drop(txn);
-      execute_update_pessimistic(exec_ctx, fast, plan_ref, slot, handle, fence.fence).await
+      execute_update_pessimistic(exec_ctx, fast, plan_ref, slot, handle, (fence.fence, None)).await
     }
   }
 }
@@ -562,8 +567,9 @@ async fn execute_update_pessimistic<B: KvClient>(
   plan_ref: &PlanRef<'_>,
   slot: &SlotValue,
   handle: &Handle,
-  schema_fence: Option<SchemaFence>,
+  init: (Option<SchemaFence>, Option<u64>),
 ) -> PgResult<Option<PointUpdateOutcome>> {
+  let (schema_fence, mut initial_start_ts) = init;
   let key = fast.store.row_key(handle);
   let retry_budget = if ctx.budget.lock_deadline.is_none() && ctx.lock_timeout_ms != 0 {
     ctx.budget.with_lock_deadline(Instant::now().checked_add(Duration::from_millis(ctx.lock_timeout_ms)))
@@ -581,7 +587,7 @@ async fn execute_update_pessimistic<B: KvClient>(
     }
     let fence_armed =
       schema_fence.is_some_and(|fence| !ctx.engine.is_schema_fence_fresh(&fence, Instant::now()));
-    let mut txn = begin_fast_txn(ctx, retry_budget).await?;
+    let mut txn = begin_fast_txn(ctx, retry_budget, initial_start_ts.take()).await?;
     txn.set_budget(retry_budget);
     txn.set_lock_wait_ms(ctx.lock_timeout_ms);
     if fence_armed && let Some(fence) = schema_fence { txn.set_schema_fence(fence); }
@@ -660,14 +666,22 @@ async fn execute_update_pessimistic<B: KvClient>(
     }
   }
 }
-/// Starts a fresh pessimistic transaction for a conflict retry.
-async fn begin_fast_txn<B: KvClient>(ctx: &UpdateExecCtx<'_, '_, B>, budget: TimeoutBudget) -> PgResult<SqlTxn<B>> {
+/// Starts a pessimistic transaction, optionally reusing a read-stage `start_ts`.
+async fn begin_fast_txn<B: KvClient>(
+  ctx: &UpdateExecCtx<'_, '_, B>,
+  budget: TimeoutBudget,
+  start_ts: Option<u64>,
+) -> PgResult<SqlTxn<B>> {
   let cfg = SqlTxnCfg::new().with_budget(budget).with_isolation(IsolationLevel::ReadCommitted)
     .with_lock_wait_ms(ctx.lock_timeout_ms).with_rc_check_ts(ctx.engine.runtime.enable_rc_check_ts)
     .with_owner(ctx.auth.user_id.map(UserId::get)).pessimistic();
-  let mut txn = SqlTxn::begin(ctx.engine.backend.clone(), cfg).await.map_err(store_error_diag)?;
+  let mut txn = match start_ts {
+    Some(ts) => SqlTxn::begin_with_start_ts(ctx.engine.backend.clone(), cfg, ts).await,
+    None => SqlTxn::begin(ctx.engine.backend.clone(), cfg).await,
+  }.map_err(store_error_diag)?;
   ctx.engine.attach_schema_validator(&mut txn);
   ctx.engine.attach_txid_allocator(&mut txn, ctx.auth.org_id, ctx.auth.db_id);
+  txn.pin_autocommit_snapshot().map_err(store_error_diag)?;
   Ok(txn)
 }
 /// Evaluates the predicate and assignments against one decoded row.

@@ -1,7 +1,6 @@
 //! PL/pgSQL and SQL routine registry.
 
 use anydb_kv::KvClient;
-use anydb_pg_plpgsql::Volatility;
 
 use super::*;
 
@@ -643,25 +642,5 @@ impl<B: KvClient> Tier2State<B> {
       .await
       .map_err(Tier2Error::from_pl)?;
     Ok(take(&mut *host.notice_li.borrow_mut()))
-  }
-
-  /// Whether any registered SQL or PL/pgSQL routine referenced by `expr_lower`
-  /// is declared `VOLATILE`.
-  pub(crate) fn has_volatile_routine_in(
-    &self,
-    org_id: OrgId,
-    db_id: DatabaseId,
-    ident_matches: impl Fn(&str) -> bool,
-  ) -> bool {
-    let catalog = self.func_map.borrow();
-    catalog.sig_li(org_id, db_id).iter().any(|key| {
-      catalog.entry(org_id, db_id, key).is_some_and(|entry| {
-        ident_matches(&key.name)
-          && match &entry.kind {
-            RoutineKind::Sql(routine) => routine.volatile == 'v',
-            RoutineKind::Pl(func) => func.volatility == Volatility::Volatile,
-          }
-      })
-    })
   }
 }

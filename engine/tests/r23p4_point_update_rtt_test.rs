@@ -537,7 +537,16 @@ fn point_update_fallbacks_and_multi_stmt_pipeline_atomicity() -> TestResult {
         .await,
     )?;
 
-    // 1. KeyLocked on u64::MAX Get falls back cleanly to pessimistic lock path.
+    // Warm plan cache, txid allocator, and schema-fence proof without mutating
+    // k1.v ("v1") or k1.n (1) asserted later in the test.
+    sql(
+      session
+        .execute_simple("UPDATE kv SET v = 'v1' WHERE k = 'k1'", budget, &abort)
+        .await,
+    )?;
+
+    // 1. KeyLocked on u64::MAX Get falls back cleanly to pessimistic lock path
+    // reusing the start_ts already allocated by the overlapped tso().
     trace.borrow_mut().reset_counters(false);
     trace.borrow_mut().lock_max_ts_once = true;
     let k1: [Option<&[u8]>; 1] = [Some(b"k1")];
@@ -545,15 +554,25 @@ fn point_update_fallbacks_and_multi_stmt_pipeline_atomicity() -> TestResult {
     let kl_tag = run_ext(&mut session, "p_kl", "inc", &k1, budget, &abort).await?;
     assert_eq!(kl_tag.as_deref(), Some("UPDATE 1"));
     sql(session.sync(true).await)?;
+    assert_eq!(
+      trace.borrow().tso_cnt,
+      1,
+      "KeyLocked fallback must reuse overlapped start_ts without an extra tso()"
+    );
     assert!(trace.borrow().pessimistic_cnt >= 1, "KeyLocked must trigger pessimistic fallback");
 
-    // 2. WriteConflict on optimistic 1PC prewrite falls back without lost update.
+    // 2. WriteConflict on optimistic 1PC prewrite falls back without lost update
+    // and fetches a fresh start_ts for the pessimistic retry.
     trace.borrow_mut().reset_counters(false);
     trace.borrow_mut().prewrite_write_conflict_once = true;
     sql(session.begin_simple_batch(budget, &abort).await)?;
     let tag = run_ext(&mut session, "p_wc", "inc", &k1, budget, &abort).await?;
     assert_eq!(tag.as_deref(), Some("UPDATE 1"));
     sql(session.sync(true).await)?;
+    assert!(
+      trace.borrow().tso_cnt >= 2,
+      "WriteConflict fallback must allocate a fresh start_ts"
+    );
     assert!(
       trace.borrow().pessimistic_cnt >= 1,
       "WriteConflict on 1PC prewrite must trigger pessimistic fallback"

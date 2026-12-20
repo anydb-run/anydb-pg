@@ -1,5 +1,7 @@
 //! Frame dispatch portion of the active session state machine.
 
+use anydb_base::{Error as BaseError, cpu};
+
 use super::*;
 
 /// Outcome of serving one frame or a coalesced extended-protocol batch.
@@ -57,35 +59,32 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     }
   }
 
-  /// Handles one decoded frame plus its notification flush under the meter.
+  /// Handles one decoded frame plus its notification flush under one meter segment.
   pub(super) async fn serve_frame(&mut self, tag: u8, meter: &mut CpuMeter) -> Result<Control> {
-    let control = self.handle_payload(tag, meter).await?;
-    let notified = match meter.bill(|| self.send_notification_li()) {
-      Ok(result) => result?,
-      Err(_) => return Err(Error::State("thread CPU clock failed")),
-    };
+    let over = meter.check().is_err();
+    let payload = take(&mut self.read_buf);
+    let outcome = metered(meter, self.serve_payload_bytes(tag, &payload, over)).await;
+    self.read_buf = payload;
+    outcome
+  }
+
+  /// Parses, dispatches, emits notifications, and flushes one frame inside a
+  /// single metering segment to avoid redundant clock samples per frame.
+  async fn serve_payload_bytes(
+    &mut self,
+    tag: u8,
+    payload: &[u8],
+    over: bool,
+  ) -> Result<Control> {
+    let control = self.dispatch_frame_bytes(tag, payload, over).await?;
+    let notified = self.send_notification_li()?;
     // A pipeline accumulates every response until `Sync`, `Flush` or the
     // write threshold, so a multi-statement batch leaves in one write.
     let coalesce = self.mode.is_coalescing() && self.conn.stream.pending_out() < RESULT_FLUSH_BYTES;
     if notified || (!coalesce && self.conn.stream.buffered_in() == 0) {
-      if meter.check().is_err() {
-        self.conn.flush().await?;
-        return Ok(control);
-      }
-      match meter.track(self.conn.flush()).await {
-        Ok(result) => result?,
-        Err(_) => return Err(Error::State("thread CPU clock failed")),
-      }
+      self.conn.flush().await?;
     }
     Ok(control)
-  }
-
-  /// Handles one complete frontend frame stored in `self.read_buf`.
-  async fn handle_payload(&mut self, tag: u8, meter: &mut CpuMeter) -> Result<Control> {
-    let payload = take(&mut self.read_buf);
-    let outcome = self.handle_frame_bytes(tag, &payload, meter).await;
-    self.read_buf = payload;
-    outcome
   }
 
   /// Parses and dispatches one frontend frame without reallocating `read_buf`.
@@ -95,16 +94,35 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     payload: &[u8],
     meter: &mut CpuMeter,
   ) -> Result<Control> {
-    let message = match meter.bill(|| encode::parse_fe_body(tag, payload, AuthKind::Password)) {
-      Ok(Ok(message)) => message,
-      Ok(Err(err)) => return metered(meter, self.fail_frame(tag, err.diag())).await,
-      Err(_) => return Err(Error::State("thread CPU clock failed")),
+    let over = meter.check().is_err();
+    metered(meter, self.dispatch_frame_bytes(tag, payload, over)).await
+  }
+
+  /// Parses and dispatches one frontend frame inside the caller's active meter.
+  async fn dispatch_frame_bytes(
+    &mut self,
+    tag: u8,
+    payload: &[u8],
+    over: bool,
+  ) -> Result<Control> {
+    let message = match encode::parse_fe_body(tag, payload, AuthKind::Password) {
+      Ok(message) => message,
+      Err(err) => return self.fail_frame(tag, err.diag()).await,
     };
-    if meter.check().is_err() {
+    let cpu_over = if over {
+      true
+    } else {
+      match cpu::checkpoint() {
+        Ok(()) => false,
+        Err(BaseError::CpuLimit) => true,
+        Err(_) => return Err(Error::State("thread CPU clock failed")),
+      }
+    };
+    if cpu_over {
       let diag = PgDiag::new(SQLSTATE_QUERY_CANCELED, "query CPU time limit exceeded");
-      return metered(meter, self.fail_frame(tag, diag)).await;
+      return self.fail_frame(tag, diag).await;
     }
-    metered(meter, self.dispatch_fe_message(message)).await
+    self.dispatch_fe_message(message).await
   }
 
   /// Dispatches one decoded frontend message to its handler.

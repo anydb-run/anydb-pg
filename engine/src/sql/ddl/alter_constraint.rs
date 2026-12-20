@@ -3,7 +3,7 @@
 use core::{mem::take, slice};
 
 use anydb_catalog::ForeignKeyMeta;
-use anydb_ddl::DdlCall;
+use anydb_ddl::{DdlCall, load_table};
 use anydb_exec::encode_pk_handle_for_col_li;
 use anydb_index::IndexSpec;
 use anydb_kv::KvClient;
@@ -46,8 +46,18 @@ mod resolve;
 mod validate;
 
 pub(super) use add::exec_add_constraint;
-pub(super) use rekey::rekey_back_to_implicit;
-pub(super) use rekey::{AttachRekeyReq, rekey_attached_rows_with_ctx};
+pub(super) use foreign_key::{
+  fk_types_compatible, ref_has_matching_unique, resolve_ref_col_li_for_ddl,
+  resolve_ref_meta_for_ddl,
+};
+pub(super) use rekey::{
+  AttachRekeyReq, apply_rekey_in_txn, collect_btree_sec_specs, rekey_attached_rows_with_ctx,
+  rekey_back_to_implicit,
+};
+pub(super) use resolve::{
+  alloc_parent_index_id, resolve_constraint_name, scan_rows_with_ctx,
+  validate_index_cols_supported,
+};
 pub(super) use validate::exec_validate_constraint;
 
 /// Tracks flushed descriptor/index writes across `ALTER TABLE` actions so a
@@ -57,6 +67,9 @@ pub(super) struct AlterRollbackState {
   pub(super) saved_child_li: Vec<EmbedTable>,
   pub(super) created_index_li: Vec<(TableId, IndexId)>,
   pub(super) rekeyed_li: Vec<(TableMeta, TableMeta)>,
+  /// Unfinished `ADD COLUMN` job ids staged by this statement and not yet
+  /// published; rollback aborts every one of them on failure or cancellation.
+  pub(super) staged_add_job_li: Vec<u64>,
   pub(super) flushed_kv: bool,
 }
 
@@ -67,6 +80,7 @@ impl AlterRollbackState {
       saved_child_li: Vec::new(),
       created_index_li: Vec::new(),
       rekeyed_li: Vec::new(),
+      staged_add_job_li: Vec::new(),
       flushed_kv: false,
     }
   }
@@ -104,8 +118,31 @@ impl AlterRollbackState {
     bridge: Option<&BridgeCtx<'_, B>>,
     budget: TimeoutBudget,
   ) {
-    if !self.flushed_kv && self.created_index_li.is_empty() && self.rekeyed_li.is_empty() {
+    if !self.flushed_kv
+      && self.created_index_li.is_empty()
+      && self.rekeyed_li.is_empty()
+      && self.staged_add_job_li.is_empty()
+    {
       return;
+    }
+    if !self.staged_add_job_li.is_empty()
+      && let Ok(executor) = engine.ddl_executor()
+    {
+      let abort_source = AbortSource::new();
+      let abort = abort_source.token();
+      let call = DdlCall {
+        budget,
+        abort: &abort,
+      };
+      for job_id in self.staged_add_job_li.drain(..).rev() {
+        if let Ok(updated) = executor
+          .abort_add_column_job(&self.saved_parent.meta, job_id, call)
+          .await
+        {
+          self.saved_parent.meta.table_version = updated.table_version;
+        }
+      }
+      engine.evict_table_store(&self.saved_parent.meta);
     }
     if !self.created_index_li.is_empty()
       && let Ok(executor) = engine.ddl_executor()
@@ -151,10 +188,33 @@ impl AlterRollbackState {
       });
     self.saved_parent.meta.table_version =
       current_parent_ver.max(self.saved_parent.meta.table_version);
-    if !self.flushed_kv
-      || flush_alter_table_ext(engine, auth, &mut self.saved_parent, budget)
+    if !self.flushed_kv {
+      // Only staged add-column jobs were aborted; refresh local cache from
+      // persisted metadata instead of overwriting concurrent DDL changes.
+      if let Ok(executor) = engine.ddl_executor()
+        && let Ok(Some(live)) = load_table(
+          executor.backend(),
+          auth.org_id.get(),
+          auth.db_id.get(),
+          self.saved_parent.meta.schema_id.get(),
+          self.saved_parent.meta.table_id.get(),
+          budget,
+        )
         .await
-        .is_ok()
+      {
+        self.saved_parent.meta = live;
+      }
+      let saved_name = self.saved_parent.meta.name.to_string();
+      engine.catalog.dir.borrow_mut().insert_table(
+        auth.org_id,
+        auth.db_id,
+        saved_name,
+        self.saved_parent.clone(),
+      );
+      engine.evict_table_store(&self.saved_parent.meta);
+    } else if flush_alter_table_ext(engine, auth, &mut self.saved_parent, budget)
+      .await
+      .is_ok()
     {
       let saved_name = self.saved_parent.meta.name.to_string();
       engine.catalog.dir.borrow_mut().insert_table(
@@ -291,11 +351,11 @@ struct ChildPkApplyReq<'a, B: KvClient> {
   budget: TimeoutBudget,
 }
 
-struct ApplyRekeyReq<'a> {
-  old_store: &'a TableStore,
-  new_meta: &'a TableMeta,
-  new_store: &'a TableStore,
-  pk_col_li: &'a [ColId],
-  row_li: &'a [ChildRowPair],
-  sec_spec_li: &'a [(IndexSpec, IndexSpec)],
+pub(in crate::sql::ddl) struct ApplyRekeyReq<'a> {
+  pub(in crate::sql::ddl) old_store: &'a TableStore,
+  pub(in crate::sql::ddl) new_meta: &'a TableMeta,
+  pub(in crate::sql::ddl) new_store: &'a TableStore,
+  pub(in crate::sql::ddl) pk_col_li: &'a [ColId],
+  pub(in crate::sql::ddl) row_li: &'a [ChildRowPair],
+  pub(in crate::sql::ddl) sec_spec_li: &'a [(IndexSpec, IndexSpec)],
 }

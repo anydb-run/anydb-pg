@@ -10,55 +10,19 @@ use anydb_pg_err::{
 use anydb_plan::numeric_bounds;
 
 use super::prelude::*;
-use crate::sql::dml_host::{any_expr_callable, coerce_for_column};
+use crate::sql::dml_host::coerce_for_column;
 
 mod add;
+mod constraints;
+mod volatility;
 
-pub(super) use add::exec_add_column_online;
+pub(super) use add::{
+  AddColCtx, AddColEnv, PreparedAddCol, exec_add_column_online, prepare_add_column,
+  stage_and_apply_add_column,
+};
 
 /// Rows fetched per page while validating a column rewrite.
 const VALIDATE_SCAN_PAGE: u32 = 1_024;
-
-const VOLATILE_DEFAULT_TOKEN_LI: [&str; 17] = [
-  "nextval",
-  "setval",
-  "random",
-  "gen_random_uuid",
-  "uuid_generate_v1",
-  "uuid_generate_v1mc",
-  "uuid_generate_v4",
-  "clock_timestamp",
-  "timeofday",
-  "txid_current",
-  "pg_current_xact_id",
-  "now",
-  "current_timestamp",
-  "current_date",
-  "current_time",
-  "statement_timestamp",
-  "transaction_timestamp",
-];
-
-/// Whether `default_sql` must be backfilled per existing row instead of being
-/// materialized lazily from the column descriptor.
-pub(super) fn is_volatile_default<B: KvClient>(
-  engine: &EngineCtx<B>,
-  auth: &SessionIdentity,
-  default_sql: &str,
-) -> bool {
-  if any_expr_callable(default_sql, |ident| {
-    VOLATILE_DEFAULT_TOKEN_LI
-      .iter()
-      .any(|tok| ident.eq_ignore_ascii_case(tok))
-  }) {
-    return true;
-  }
-  engine
-    .tier2
-    .has_volatile_routine_in(auth.org_id, auth.db_id, |name| {
-      any_expr_callable(default_sql, |ident| ident.eq_ignore_ascii_case(name))
-    })
-}
 
 /// Builds the canonical `23502` diagnostic for a column not-null violation.
 fn not_null_diag(table_name: &str, col_name: &str) -> Box<PgDiag> {

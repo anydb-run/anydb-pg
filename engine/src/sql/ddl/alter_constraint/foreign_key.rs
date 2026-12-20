@@ -5,7 +5,7 @@ use super::{
   *,
 };
 
-pub(super) fn resolve_ref_meta_for_ddl<B: KvClient>(
+pub(in crate::sql::ddl) fn resolve_ref_meta_for_ddl<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   self_meta: &TableMeta,
@@ -72,7 +72,7 @@ pub(super) fn resolve_ref_meta_for_ddl<B: KvClient>(
     })
 }
 
-pub(super) fn resolve_ref_col_li_for_ddl(
+pub(in crate::sql::ddl) fn resolve_ref_col_li_for_ddl(
   ref_meta: &TableMeta,
   ref_col_name_li: &[LocalHipStr<'static>],
 ) -> PgResult<Vec<ColId>> {
@@ -109,7 +109,7 @@ pub(super) fn resolve_ref_col_li_for_ddl(
   Ok(out)
 }
 
-pub(super) fn ref_has_matching_unique(ref_meta: &TableMeta, ref_col_li: &[ColId]) -> bool {
+pub(in crate::sql::ddl) fn ref_has_matching_unique(ref_meta: &TableMeta, ref_col_li: &[ColId]) -> bool {
   if ref_col_li.is_empty() {
     return false;
   }
@@ -148,7 +148,7 @@ pub(super) fn ref_has_matching_unique(ref_meta: &TableMeta, ref_col_li: &[ColId]
   })
 }
 
-pub(super) fn fk_types_compatible(child_ty: SqlType, ref_ty: SqlType) -> bool {
+pub(in crate::sql::ddl) fn fk_types_compatible(child_ty: SqlType, ref_ty: SqlType) -> bool {
   if child_ty == ref_ty {
     return true;
   }

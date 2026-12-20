@@ -103,7 +103,7 @@ fn error_diag(err: impl Display) -> Box<PgDiag> {
 pub(crate) use constraint::validate_fast_update_row;
 use copy_io::run_copy;
 pub(crate) use copy_io::{run_copy_from, split_record_li};
-pub(crate) use default::{any_expr_callable, nextval_name_li, prefetch_default_nextval_li};
+pub(crate) use default::{nextval_name_li, prefetch_default_nextval_li};
 pub(crate) use encode::{
   coerce_for_column, col_pos_map, col_value, remap_row_if_needed, same_col_set,
 };

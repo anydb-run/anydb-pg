@@ -3,12 +3,12 @@
 use anydb_base::{ColId, RoleId, SchemaId, ScopeId, TableId, TierPolicy};
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, Error as AnyDbCatalogError, FIRST_USER_OID, FkAction,
-  FkMatch, ForeignKeyMeta, GeneratedKind, ReplicaIdentity, SchemaState, TableMeta,
+  FkMatch, ForeignKeyMeta, ReplicaIdentity, SchemaState, TableMeta,
 };
 use anydb_pg_parser::{
   Constraint, Literal, Node, NodeList, Parsed, RefMatch, StmtOptionValue, TableConstraint, TableDef,
 };
-use anydb_plan::{DefaultValue, Error, ForeignKey, Result, TableSnapshot};
+use anydb_plan::{Error, ForeignKey, Result, TableSnapshot};
 use anydb_sql_ir::ReferentialAction;
 use hipstr::LocalHipStr;
 
@@ -23,7 +23,7 @@ struct ConstraintOut<'a> {
 }
 
 /// Converts the parser referential action to the catalog action.
-fn fk_action(action: Option<ReferentialAction>) -> FkAction {
+pub(super) fn fk_action(action: Option<ReferentialAction>) -> FkAction {
   match action {
     Some(ReferentialAction::Cascade) => FkAction::Cascade,
     Some(ReferentialAction::Restrict) => FkAction::Restrict,
@@ -34,7 +34,7 @@ fn fk_action(action: Option<ReferentialAction>) -> FkAction {
 }
 
 /// Converts the parser match type to the catalog match type.
-fn fk_match(kind: Option<RefMatch>) -> FkMatch {
+pub(super) fn fk_match(kind: Option<RefMatch>) -> FkMatch {
   match kind {
     Some(RefMatch::Full) => FkMatch::Full,
     Some(RefMatch::Partial) => FkMatch::Partial,
@@ -44,7 +44,7 @@ fn fk_match(kind: Option<RefMatch>) -> FkMatch {
 
 /// Schema qualifier of a `REFERENCES` target: `None` when unqualified, the
 /// leading part of `schema.table` and the middle part of `db.schema.table`.
-fn ref_schema_of(part_li: &[&str]) -> Option<LocalHipStr<'static>> {
+pub(super) fn ref_schema_of(part_li: &[&str]) -> Option<LocalHipStr<'static>> {
   match part_li {
     [schema, _] | [_, schema, _] => Some(hip(*schema)),
     _ => None,
@@ -52,23 +52,23 @@ fn ref_schema_of(part_li: &[&str]) -> Option<LocalHipStr<'static>> {
 }
 
 /// Deferred `REFERENCES` payload awaiting target resolution in the snapshot.
-struct FkMetaSpec {
+pub(super) struct FkMetaSpec {
   /// Referenced table name node.
-  target: NodeList,
+  pub(super) target: NodeList,
   /// Referenced column name node list.
-  ref_col_name_li: NodeList,
+  pub(super) ref_col_name_li: NodeList,
   /// Constraint name.
-  name: String,
+  pub(super) name: String,
   /// Constraint OID allocated for the matching declaration row.
-  pg_oid: u32,
+  pub(super) pg_oid: u32,
   /// Referencing columns.
-  col_li: Vec<ColId>,
+  pub(super) col_li: Vec<ColId>,
   /// Action applied when the referenced key changes.
-  on_update: FkAction,
+  pub(super) on_update: FkAction,
   /// Action applied when the referenced row is deleted.
-  on_delete: FkAction,
+  pub(super) on_delete: FkAction,
   /// Match type of a composite key.
-  match_type: FkMatch,
+  pub(super) match_type: FkMatch,
 }
 
 impl Builder {
@@ -101,90 +101,25 @@ impl Builder {
       match parsed.arena.node(element_id) {
         Node::Column(column) => {
           let col_id = ColId::new(u32::try_from(column_li.len() + 1).unwrap_or(u32::MAX));
-          let mut not_null = false;
-          let mut attgenerated = GeneratedKind::None;
-          let mut identity = false;
-          for &constraint_id in parsed.arena.list_slice(column.constraint_li) {
-            let Node::Constraint { node, .. } = parsed.arena.node(constraint_id) else {
-              continue;
-            };
-            match node {
-              Constraint::NotNull => not_null = true,
-              Constraint::PrimaryKey => {
-                not_null = true;
-                column_pk_li.push(col_id);
-              }
-              Constraint::Generated { stored, .. } => {
-                attgenerated = match stored {
-                  Some(false) => GeneratedKind::Virtual,
-                  _ => GeneratedKind::Stored,
-                };
-              }
-              Constraint::Identity { .. } => identity = true,
-              Constraint::Unique => constraint_li.push(ConstraintMeta {
-                name: hip(format!("{}_{}_key", table_name, column.name.as_str())),
-                pg_oid: self.alloc_oid()?,
-                kind: ConstraintKind::Unique,
-                conenforced: true,
-                conperiod: false,
-                convalidated: true,
-                col_li: vec![col_id],
-                expr_raw: None,
-              }),
-              Constraint::Default(_) => {
-                self.default_li.push(DefaultValue {
-                  table_id,
-                  col_id,
-                  expr: String::from("DEFAULT"),
-                });
-              }
-              Constraint::References {
-                table,
-                column_li,
-                match_type,
-                on_update,
-                on_delete,
-              } => {
-                let fk_name = format!("{}_fkey", column.name.as_str());
-                let fk_oid = self.alloc_oid()?;
-                let on_update = fk_action(*on_update);
-                let on_delete = fk_action(*on_delete);
-                let match_type = fk_match(*match_type);
-                constraint_li.push(ConstraintMeta {
-                  name: hip(&fk_name),
-                  pg_oid: fk_oid,
-                  kind: ConstraintKind::ForeignKey,
-                  conenforced: true,
-                  conperiod: false,
-                  convalidated: true,
-                  col_li: vec![col_id],
-                  expr_raw: None,
-                });
-                let ref_name_li = name_text(parsed, *table);
-                fk_li.push(ForeignKey {
-                  name: hip(&fk_name),
-                  col_li: vec![col_id],
-                  ref_table: hip(ref_name_li.last().copied().unwrap_or_default()),
-                  ref_schema: ref_schema_of(&ref_name_li),
-                  ref_col_name_li: name_text(parsed, *column_li).into_iter().map(hip).collect(),
-                  on_update,
-                  on_delete,
-                  match_type,
-                });
-                fk_spec_li.push(FkMetaSpec {
-                  target: *table,
-                  ref_col_name_li: *column_li,
-                  name: fk_name,
-                  pg_oid: fk_oid.get(),
-                  col_li: vec![col_id],
-                  on_update,
-                  on_delete,
-                  match_type,
-                });
-              }
-              _ => {}
-            }
+          let bound = self.bind_column_constraints(super::constraint::ColConstraintCtx {
+            parsed,
+            sql,
+            table_id,
+            table_name: &table_name,
+            col_id,
+            col_name: column.name.as_str(),
+            constraint_list: column.constraint_li,
+          })?;
+          let not_null = bound.not_null;
+          let attgenerated = bound.attgenerated;
+          let identity = bound.identity;
+          if bound.is_primary_key {
+            column_pk_li.push(col_id);
           }
+          constraint_li.extend(bound.constraint_li);
+          fk_li.extend(bound.fk_li);
+          fk_spec_li.extend(bound.fk_spec_li);
+          self.default_li.extend(bound.default_li);
           let serial = match parsed.arena.node(column.type_name) {
             Node::Type(ty) => matches!(
               type_text(parsed, ty).to_ascii_lowercase().as_str(),
@@ -394,7 +329,7 @@ impl Builder {
         let fk_oid = self.alloc_oid()?;
         let on_update = fk_action(*on_update);
         let on_delete = fk_action(*on_delete);
-        let match_type = fk_match(*match_type);
+        let match_type = super::constraint::checked_fk_match(*match_type)?;
         constraint_li.push(ConstraintMeta {
           name: hip(&name),
           pg_oid: fk_oid,
@@ -427,7 +362,31 @@ impl Builder {
           match_type,
         });
       }
-      _ => {}
+      Constraint::NotNull => {
+        for col in col_li.iter_mut() {
+          if col_id_li.contains(&col.col_id) {
+            col.not_null = true;
+          }
+        }
+        constraint_li.push(ConstraintMeta {
+          name: hip(&name),
+          pg_oid: self.alloc_oid()?,
+          kind: ConstraintKind::NotNull,
+          conenforced: true,
+          conperiod: false,
+          convalidated: true,
+          col_li: col_id_li,
+          expr_raw: None,
+        });
+      }
+      Constraint::Null
+      | Constraint::Default(_)
+      | Constraint::Generated { .. }
+      | Constraint::Identity { .. }
+      | Constraint::Collate(_)
+      | Constraint::Generic => {
+        return Err(Error::Unsupported("unsupported table constraint"));
+      }
     }
     Ok(())
   }

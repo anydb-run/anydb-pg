@@ -18,6 +18,7 @@ use hipstr::LocalHipStr;
 use crate::binder::parse_error;
 
 mod catalog;
+mod constraint;
 mod enum_type;
 mod index;
 mod modify;

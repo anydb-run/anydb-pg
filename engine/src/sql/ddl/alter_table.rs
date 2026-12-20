@@ -17,7 +17,9 @@ use anydb_trigger::RowImage;
 use super::{
   acl_owner_to::exec_alter_table_owner,
   alter_col::{
-    ColumnRewriteReq, exec_add_column_online, exec_validate_column_rewrite, flush_alter_table_ext,
+    AddColCtx, AddColEnv, ColumnRewriteReq, PreparedAddCol, exec_add_column_online,
+    exec_validate_column_rewrite, flush_alter_table_ext, prepare_add_column,
+    stage_and_apply_add_column,
   },
   alter_constraint::{
     AddConstraintReq, AlterRollbackState, ValidateConstraintReq, exec_add_constraint,
@@ -27,7 +29,7 @@ use super::{
     alloc_child_index_id, alter_table_rename, alter_table_set_schema, map_parent_col_id,
     remap_constraint_for_child, remap_index_for_child, rename_column_target, rename_to_target,
   },
-  alter_table_util::apply_column_constraint_li,
+  alter_table_util::bind_column_constraint_li,
   context::{DdlCtx, node_list_part_li, resolve_object_schema},
   database_role::require_table_owner,
   gin_host::{EmbedGinCfg, EmbedGinHost},
@@ -66,6 +68,8 @@ pub(super) struct ActionState<'a> {
   pub(super) dirty: &'a mut bool,
   pub(super) rollback: &'a mut AlterRollbackState,
   pub(super) ext_index_drop_li: &'a mut Vec<(String, bool)>,
+  pub(super) defer_publish: bool,
+  pub(super) prepared_add: Option<PreparedAddCol>,
 }
 
 /// Control flow returned by one ALTER TABLE action handler.
@@ -257,13 +261,115 @@ pub(super) async fn exec_alter_table<B: KvClient>(
       )
     })?;
   require_table_owner(auth, embed.meta.owner, &table_name, "alter table")?;
+  let action_slice = arena.list_slice(tbl.action_li);
+  let defer_publish = action_slice.len() > 1;
+  // Phase 1 (multi-action statements): validate every ADD COLUMN definition,
+  // bind/evaluate non-volatile defaults, and pre-check inline constraints
+  // before any catalog write or staging mutation runs.
+  let mut prepared_add_li: Vec<Option<PreparedAddCol>> = Vec::with_capacity(action_slice.len());
+  if defer_publish {
+    let mut pre_next_col_id = embed
+      .meta
+      .column_li
+      .iter()
+      .map(|c| c.col_id.get())
+      .max()
+      .unwrap_or(0);
+    let mut pre_names: Vec<String> = embed
+      .meta
+      .column_li
+      .iter()
+      .filter(|c| !c.dropped)
+      .map(|c| c.name.to_string())
+      .collect();
+    let mut pre_has_pk = embed
+      .meta
+      .constraint_li
+      .iter()
+      .any(|con| con.kind == ConstraintKind::PrimaryKey);
+    for &action_id in action_slice {
+      let Node::AlterAction(action) = arena.node(action_id) else {
+        prepared_add_li.push(None);
+        continue;
+      };
+      if action.kind != AlterActionKind::AddColumn {
+        prepared_add_li.push(None);
+        continue;
+      }
+      let Some(Node::Column(col_def)) = action.definition.map(|id| arena.node(id)) else {
+        prepared_add_li.push(None);
+        continue;
+      };
+      let col_name = col_def.name.as_str();
+      if col_name.is_empty() {
+        prepared_add_li.push(None);
+        continue;
+      }
+      let header = sql
+        .get(action.span.start() as usize..col_def.span.start() as usize)
+        .unwrap_or_default();
+      let exists = pre_names.iter().any(|existing| existing == col_name);
+      if exists && has_word_seq(header, &["if", "not", "exists"]) {
+        prepared_add_li.push(None);
+        continue;
+      }
+      if exists {
+        return Err(pg_error(
+          SQLSTATE_DUPLICATE_COLUMN,
+          format!("column \"{col_name}\" of relation \"{table_name}\" already exists"),
+        ));
+      }
+      pre_next_col_id = pre_next_col_id.saturating_add(1);
+      let (ty, elem_type, enum_type_oid, typmod) = match arena.node(col_def.type_name) {
+        Node::Type(tn) => resolve_column_type_node(engine, tn, arena, &resolve_enum)?,
+        _ => (SqlType::Text, None, None, -1),
+      };
+      let mut meta = ColumnMeta::new(ColId::new(pre_next_col_id), col_name, ty);
+      meta.typmod = typmod;
+      if let Some(elem) = elem_type {
+        meta = meta.with_elem_type(elem);
+      }
+      meta.enum_type_oid = enum_type_oid;
+      let bound = bind_column_constraint_li(arena, col_def.constraint_li, sql, &mut meta)?;
+      let adds_pk = bound
+        .pending_li
+        .iter()
+        .any(|c| matches!(c, super::alter_table_util::PendingColConstraint::PrimaryKey { .. }));
+      if adds_pk && pre_has_pk {
+        return Err(pg_error(
+          "42P16",
+          format!("multiple primary keys for table \"{table_name}\" are not allowed"),
+        ));
+      }
+      if adds_pk {
+        pre_has_pk = true;
+      }
+      let prepared = prepare_add_column(
+        AddColEnv {
+          engine,
+          auth,
+          bridge,
+          budget,
+        },
+        &embed.meta,
+        meta,
+        &bound.pending_li,
+        search_li,
+      )
+      .await?;
+      pre_names.push(col_name.to_owned());
+      prepared_add_li.push(Some(prepared));
+    }
+  } else {
+    prepared_add_li.resize_with(action_slice.len(), || None);
+  }
   let mut dirty = false;
   let mut rollback = AlterRollbackState::new(embed.clone());
   // GIN and HNSW definitions live in the Tier-2 extension as well, so a
   // dependent column drop must evict them after the descriptor commits.
   let mut ext_index_drop_li: Vec<(String, bool)> = Vec::new();
   let loop_res: PgResult<()> = async {
-    for &action_id in arena.list_slice(tbl.action_li) {
+    for (&action_id, prepared_add) in action_slice.iter().zip(prepared_add_li) {
       let Node::AlterAction(action) = arena.node(action_id) else {
         continue;
       };
@@ -282,6 +388,8 @@ pub(super) async fn exec_alter_table<B: KvClient>(
           dirty: &mut dirty,
           rollback: &mut rollback,
           ext_index_drop_li: &mut ext_index_drop_li,
+          defer_publish,
+          prepared_add,
         },
         &resolve_enum,
       )
@@ -291,8 +399,32 @@ pub(super) async fn exec_alter_table<B: KvClient>(
         ActionFlow::Stop => break,
       }
     }
-    if dirty {
-      flush_alter_table_ext(engine, auth, &mut embed, budget).await?;
+    if dirty || !rollback.staged_add_job_li.is_empty() {
+      let tid = embed.meta.table_id.get();
+      let part_entry = engine
+        .tier2
+        .part_snapshot_for_table(auth.org_id, auth.db_id, tid);
+      let ext_li = catalog_store::encode_table_ext(
+        embed.identity_col,
+        &embed.fk_li,
+        embed.temp_owner,
+        part_entry.as_ref(),
+      );
+      let executor = engine
+        .ddl_executor()
+        .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+      let abort_source = AbortSource::new();
+      let abort = bridge.map_or_else(|| abort_source.token(), |b| b.abort.clone());
+      let call = DdlCall {
+        budget,
+        abort: &abort,
+      };
+      embed.meta = executor
+        .publish_alter_table_batch(&embed.meta, &ext_li, &rollback.staged_add_job_li, call)
+        .await
+        .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+      rollback.staged_add_job_li.clear();
+      engine.evict_table_store(&embed.meta);
     }
     Ok(())
   }

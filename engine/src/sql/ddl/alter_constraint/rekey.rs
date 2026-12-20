@@ -500,7 +500,7 @@ pub(super) async fn apply_rekey_back_in_txn<B: KvClient>(
   Ok(handle_pair_li)
 }
 
-pub(super) fn collect_btree_sec_specs(
+pub(in crate::sql::ddl) fn collect_btree_sec_specs(
   old_meta: &TableMeta,
   new_meta: &TableMeta,
 ) -> PgResult<Vec<(IndexSpec, IndexSpec)>> {
@@ -523,7 +523,7 @@ pub(super) fn collect_btree_sec_specs(
   Ok(sec_spec_li)
 }
 
-pub(super) async fn apply_rekey_in_txn<B: KvClient>(
+pub(in crate::sql::ddl) async fn apply_rekey_in_txn<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   budget: TimeoutBudget,

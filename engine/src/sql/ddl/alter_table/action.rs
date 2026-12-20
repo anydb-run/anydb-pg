@@ -1,6 +1,5 @@
 //! ALTER TABLE non-partition action handlers.
 
-use anydb_catalog::SchemaState;
 use anydb_index::compile_expr;
 
 use super::*;
@@ -82,13 +81,15 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
     dirty,
     rollback,
     ext_index_drop_li,
+    defer_publish,
+    prepared_add,
   } = state;
   let DdlCtx {
     engine,
     auth,
     arena,
     sql,
-    search_li: _,
+    search_li,
     budget,
     temp_owner: _,
   } = *ctx;
@@ -236,42 +237,70 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
       if has_word_seq(header, &["if", "not", "exists"]) && existing_col.is_some() {
         return Ok(ActionFlow::Continue);
       }
-      // Reuse the slot of an unfinished online `ADD COLUMN` so retrying after a
-      // directory refresh or restart resumes instead of reporting a duplicate name.
-      let next_col_id = match existing_col {
-        Some((col_id, state)) if state != SchemaState::Public => col_id,
-        _ => ColId::new(
-          embed
-            .meta
-            .column_li
-            .iter()
-            .map(|c| c.col_id.get())
-            .max()
-            .unwrap_or(0)
-            .saturating_add(1),
-        ),
-      };
       if !col_name.is_empty() {
-        if *dirty {
+        if *dirty && !defer_publish {
           flush_alter_table_ext(engine, auth, embed, budget).await?;
           *dirty = false;
         }
-        let (ty, elem_type, enum_type_oid, typmod) = match arena.node(col_def.type_name) {
-          Node::Type(tn) => resolve_column_type_node(engine, tn, arena, resolve_enum)?,
-          _ => (SqlType::Text, None, None, -1),
+        let prepared = match prepared_add {
+          Some(p) => p,
+          None => {
+            let next_col_id = ColId::new(
+              embed
+                .meta
+                .column_li
+                .iter()
+                .map(|c| c.col_id.get())
+                .max()
+                .unwrap_or(0)
+                .saturating_add(1),
+            );
+            let (ty, elem_type, enum_type_oid, typmod) = match arena.node(col_def.type_name) {
+              Node::Type(tn) => resolve_column_type_node(engine, tn, arena, resolve_enum)?,
+              _ => (SqlType::Text, None, None, -1),
+            };
+            let mut meta = ColumnMeta::new(next_col_id, col_name, ty);
+            // Preserve the declared `bit(n)` / `varbit(n)` width so inserts and
+            // index predicate evaluation keep the full bit string.
+            meta.typmod = typmod;
+            if let Some(elem) = elem_type {
+              meta = meta.with_elem_type(elem);
+            }
+            meta.enum_type_oid = enum_type_oid;
+            // Explicitly bind every inline column constraint (rejecting
+            // unsupported clauses with `0A000` before any catalog write).
+            let bound = bind_column_constraint_li(arena, col_def.constraint_li, sql, &mut meta)?;
+            prepare_add_column(
+              AddColEnv {
+                engine,
+                auth,
+                bridge,
+                budget,
+              },
+              &embed.meta,
+              meta,
+              &bound.pending_li,
+              search_li,
+            )
+            .await?
+          }
         };
-        let mut meta = ColumnMeta::new(next_col_id, col_name, ty);
-        // Preserve the declared `bit(n)` / `varbit(n)` width so inserts and
-        // index predicate evaluation keep the full bit string.
-        meta.typmod = typmod;
-        if let Some(elem) = elem_type {
-          meta = meta.with_elem_type(elem);
+        let env = AddColEnv {
+          engine,
+          auth,
+          bridge,
+          budget,
+        };
+        let add_ctx = AddColCtx {
+          embed,
+          rollback,
+          dirty,
+        };
+        if defer_publish {
+          stage_and_apply_add_column(env, add_ctx, prepared).await?;
+        } else {
+          exec_add_column_online(env, add_ctx, prepared).await?;
         }
-        meta.enum_type_oid = enum_type_oid;
-        // Column constraints of the new definition carry the default and
-        // nullability that later inserts depend on.
-        apply_column_constraint_li(arena, col_def.constraint_li, sql, &mut meta);
-        exec_add_column_online(engine, auth, bridge, embed, meta, budget).await?;
       }
     }
     AlterActionKind::DropColumn => {
@@ -308,24 +337,46 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
         }
         // PostgreSQL drops every index and constraint that depends on the
         // dropped column; leaving them behind makes later inserts require a
-        // value for a column that no longer exists.
+        // value for a column that no longer exists, and leaving a primary key
+        // constraint referencing a dropped column violates descriptor layout.
+        let dropped_pk_con = embed
+          .meta
+          .constraint_li
+          .iter()
+          .find(|item| item.kind == ConstraintKind::PrimaryKey && item.col_li.contains(&col_id))
+          .cloned();
+        if let Some(pk_con) = &dropped_pk_con
+          && let Some(child) = pk_incoming_fk_child(engine, auth, embed, &pk_con.col_li)
+        {
+          return Err(pg_error(
+            "2BP01",
+            format!(
+              "cannot drop column \"{col_name}\" because table \"{child}\" depends on it"
+            ),
+          ));
+        }
         let prev_constraint_len = embed.meta.constraint_li.len();
-        embed.meta.constraint_li.retain(|item| {
-          if item.col_li.contains(&col_id) {
-            return false;
-          }
-          // Table-level CHECK constraints carry no column list, so detect
-          // references to the dropped column inside the stored expression.
-          if item.kind == ConstraintKind::Check
-            && let Some(raw) = item.expr_raw.as_deref()
-            && let Ok(expr) = from_utf8(raw)
-          {
-            return !ident_in_text(expr, &dropped_name);
-          }
-          true
-        });
-        let constraints_changed = embed.meta.constraint_li.len() != prev_constraint_len;
-        let retained_constraint_li = embed.meta.constraint_li.clone();
+        let retained_constraint_li: Vec<_> = embed
+          .meta
+          .constraint_li
+          .iter()
+          .filter(|item| {
+            if item.col_li.contains(&col_id) {
+              return false;
+            }
+            // Table-level CHECK constraints carry no column list, so detect
+            // references to the dropped column inside the stored expression.
+            if item.kind == ConstraintKind::Check
+              && let Some(raw) = item.expr_raw.as_deref()
+              && let Ok(expr) = from_utf8(raw)
+            {
+              return !ident_in_text(expr, &dropped_name);
+            }
+            true
+          })
+          .cloned()
+          .collect();
+        let constraints_changed = retained_constraint_li.len() != prev_constraint_len;
         let prev_fk_len = embed.fk_li.len();
         let prev_fk_meta_len = embed.meta.foreign_key_li.len();
         let retained_foreign_key_li: Vec<_> = embed
@@ -380,6 +431,22 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
             .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
           embed.meta = report.meta;
         }
+        // If the dropped column belongs to the primary key, rekey rows back to
+        // implicit handles before publishing the constraint removal so the
+        // physical layout and descriptor stay aligned.
+        if dropped_pk_con.is_some() {
+          let pk_meta = embed.meta.clone();
+          let mut implicit_meta = embed.meta.clone();
+          implicit_meta.constraint_li = retained_constraint_li.clone();
+          implicit_meta.foreign_key_li = retained_foreign_key_li.clone();
+          rekey_back_to_implicit(engine, auth, bridge, &pk_meta, &implicit_meta, budget).await?;
+          embed.meta = implicit_meta;
+          flush_alter_table_ext(engine, auth, embed, budget).await?;
+        } else if constraints_changed || fk_changed {
+          embed.meta.constraint_li = retained_constraint_li;
+          embed.meta.foreign_key_li = retained_foreign_key_li;
+          flush_alter_table_ext(engine, auth, embed, budget).await?;
+        }
         let report = executor
           .drop_column(&embed.meta, col_id, call)
           .await
@@ -396,14 +463,6 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
           .table_store
           .borrow_mut()
           .remove(&embed.meta.table_id);
-        if constraints_changed {
-          embed.meta.constraint_li = retained_constraint_li;
-          *dirty = true;
-        }
-        if fk_changed {
-          embed.meta.foreign_key_li = retained_foreign_key_li;
-          *dirty = true;
-        }
         if embed.identity_col == Some(col_id) {
           embed.identity_col = None;
           embed.meta.identity_col = None;

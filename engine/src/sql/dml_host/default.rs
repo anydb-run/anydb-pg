@@ -142,36 +142,6 @@ pub(crate) fn nextval_name_li(expr: &str) -> Vec<String> {
   out
 }
 
-/// Returns whether any AST function call or niladic reference in `expr` satisfies `pred`.
-pub(crate) fn any_expr_callable(expr: &str, mut pred: impl FnMut(&str) -> bool) -> bool {
-  let mut matched = false;
-  visit_parsed_expr(expr, |arena, node| {
-    if matched {
-      return;
-    }
-    match node {
-      Expr::Func { name, .. } => {
-        let part_li = ident_part_li(arena, *name);
-        if let Some(last) = part_li.last()
-          && pred(last)
-        {
-          matched = true;
-        }
-      }
-      Expr::ColumnRef { field_li, .. } => {
-        let part_li = ident_part_li(arena, *field_li);
-        if let [single] = part_li.as_slice()
-          && pred(single)
-        {
-          matched = true;
-        }
-      }
-      _ => {}
-    }
-  });
-  matched
-}
-
 /// Collects identifier strings from an AST identifier list.
 fn ident_part_li<'a>(arena: &'a AstArena<'a>, list: NodeList) -> Vec<&'a str> {
   arena

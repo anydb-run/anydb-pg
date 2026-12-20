@@ -27,7 +27,7 @@ pub(super) fn resolve_local_col_li(
   Ok(col_li)
 }
 
-pub(super) fn validate_index_cols_supported(meta: &TableMeta, col_li: &[ColId]) -> PgResult<()> {
+pub(in crate::sql::ddl) fn validate_index_cols_supported(meta: &TableMeta, col_li: &[ColId]) -> PgResult<()> {
   for cid in col_li {
     if let Some(col) = meta.column(*cid)
       && !index_key_supported(col.pg_type)
@@ -55,7 +55,7 @@ pub(super) fn default_col_constraint_name(
   }
 }
 
-pub(super) fn resolve_constraint_name<B: KvClient>(
+pub(in crate::sql::ddl) fn resolve_constraint_name<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   meta: &TableMeta,
@@ -141,7 +141,7 @@ pub(super) fn relation_or_index_exists<B: KvClient>(
   })
 }
 
-pub(super) async fn alloc_parent_index_id<B: KvClient>(
+pub(in crate::sql::ddl) async fn alloc_parent_index_id<B: KvClient>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   meta: &TableMeta,
@@ -195,7 +195,7 @@ pub(super) fn collect_target_meta_li<B: KvClient>(
   out_li
 }
 
-pub(super) async fn scan_rows_with_ctx<B: KvClient>(
+pub(in crate::sql::ddl) async fn scan_rows_with_ctx<B: KvClient>(
   engine: &EngineCtx<B>,
   bridge: Option<&BridgeCtx<'_, B>>,
   store: &TableStore,
