@@ -364,4 +364,38 @@ impl SequenceState {
     self.request_set.remove(&key);
     self.replay_map.remove(&key);
   }
+
+  /// Total number of pre-allocated distributed values waiting across all queues.
+  pub fn pending_len(&self) -> usize {
+    self
+      .value_map
+      .values()
+      .map(|entry| entry.pending.len())
+      .sum()
+  }
+
+  /// Drops queued unconsumed allocations and refill requests for one sequence
+  /// without rolling back its last observed value.
+  pub fn clear_pending_seq(
+    &mut self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+  ) {
+    let key = sequence_key(org_id, db_id, schema_id, name);
+    self.request_set.remove(&key);
+    if let Some(entry) = self.value_map.get_mut(&key) {
+      entry.pending.clear();
+    }
+  }
+
+  /// Drops all unconsumed allocations and refill requests without rolling back
+  /// any sequence's last observed value.
+  pub fn clear_pending(&mut self) {
+    self.request_set.clear();
+    for entry in self.value_map.values_mut() {
+      entry.pending.clear();
+    }
+  }
 }

@@ -1,5 +1,6 @@
 //! ALTER TABLE non-partition action handlers.
 
+use anydb_catalog::SchemaState;
 use anydb_index::compile_expr;
 
 use super::*;
@@ -220,30 +221,36 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
       let Some(Node::Column(col_def)) = action.definition.map(|id| arena.node(id)) else {
         return Ok(ActionFlow::Continue);
       };
-      let next_col_id = ColId::new(
-        embed
-          .meta
-          .column_li
-          .iter()
-          .map(|c| c.col_id.get())
-          .max()
-          .unwrap_or(0)
-          .saturating_add(1),
-      );
       let col_name = col_def.name.as_str();
       let header = sql
         .get(action.span.start() as usize..col_def.span.start() as usize)
         .unwrap_or_default();
-      // `ADD COLUMN IF NOT EXISTS` is a no-op when a live column already exists.
-      if has_word_seq(header, &["if", "not", "exists"])
-        && embed
-          .meta
-          .column_li
-          .iter()
-          .any(|col| !col.dropped && col.name.as_str().eq_ignore_ascii_case(col_name))
-      {
+      let existing_col = embed
+        .meta
+        .column_li
+        .iter()
+        .find(|col| !col.dropped && col.name.as_str() == col_name)
+        .map(|col| (col.col_id, col.state));
+      // `ADD COLUMN IF NOT EXISTS` is a no-op when a live column with the exact
+      // normalized identifier already exists.
+      if has_word_seq(header, &["if", "not", "exists"]) && existing_col.is_some() {
         return Ok(ActionFlow::Continue);
       }
+      // Reuse the slot of an unfinished online `ADD COLUMN` so retrying after a
+      // directory refresh or restart resumes instead of reporting a duplicate name.
+      let next_col_id = match existing_col {
+        Some((col_id, state)) if state != SchemaState::Public => col_id,
+        _ => ColId::new(
+          embed
+            .meta
+            .column_li
+            .iter()
+            .map(|c| c.col_id.get())
+            .max()
+            .unwrap_or(0)
+            .saturating_add(1),
+        ),
+      };
       if !col_name.is_empty() {
         if *dirty {
           flush_alter_table_ext(engine, auth, embed, budget).await?;

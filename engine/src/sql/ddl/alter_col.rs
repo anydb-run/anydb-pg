@@ -1,7 +1,7 @@
-//! Online `ADD COLUMN` volatile-default backfill and descriptor CAS helpers.
+//! Column rewrite validation, descriptor CAS helpers, and online `ADD COLUMN`.
 
 use anydb_base::SqlDecimal;
-use anydb_kv::{KvClient, ReadMode, ScanReq};
+use anydb_kv::KvClient;
 use anydb_pg_err::{
   SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_NOT_NULL_VIOLATION,
   SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, SQLSTATE_STRING_DATA_LENGTH_MISMATCH,
@@ -10,9 +10,11 @@ use anydb_pg_err::{
 use anydb_plan::numeric_bounds;
 
 use super::prelude::*;
-use crate::sql::dml_host::{
-  any_expr_callable, coerce_for_column, nextval_name_li, pl_diag_err, prefetch_default_nextval_li,
-};
+use crate::sql::dml_host::{any_expr_callable, coerce_for_column};
+
+mod add;
+
+pub(super) use add::exec_add_column_online;
 
 /// Rows fetched per page while validating a column rewrite.
 const VALIDATE_SCAN_PAGE: u32 = 1_024;
@@ -58,185 +60,16 @@ pub(super) fn is_volatile_default<B: KvClient>(
     })
 }
 
-/// Counts existing rows in `meta` with paginated key-only scans.
-async fn count_table_rows<B: KvClient>(
-  engine: &EngineCtx<B>,
-  meta: &TableMeta,
-  budget: TimeoutBudget,
-) -> PgResult<usize> {
-  let backend = engine.kv_backend();
-  let store = TableStore::new(meta.clone(), handle_col(meta)).map_err(store_diag)?;
-  let row_range = store.row_range();
-  let mut begin = match row_range.begin {
-    KeyBound::Included(key) => key,
-    KeyBound::Excluded(mut key) => {
-      key.push(0);
-      key
-    }
-    KeyBound::Unbounded => Vec::new(),
-  };
-  let end = match row_range.end {
-    KeyBound::Excluded(key) => key,
-    KeyBound::Included(mut key) => {
-      key.push(0);
-      key
-    }
-    KeyBound::Unbounded => Vec::new(),
-  };
-  let mut total = 0_usize;
-  loop {
-    let ts = backend.tso().await.map_err(store_diag)?;
-    let pair_li = backend
-      .scan(ScanReq {
-        begin: begin.clone(),
-        end: end.clone(),
-        limit: 1_024,
-        ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: LocalHipStr::borrowed("internal_ddl"),
-        budget,
-        now: Instant::now(),
-      })
-      .await
-      .map_err(store_diag)?;
-    total = total.saturating_add(pair_li.len());
-    if pair_li.len() < 1_024 {
-      break;
-    }
-    let Some((last, _)) = pair_li.last() else {
-      break;
-    };
-    begin.clear();
-    begin.extend_from_slice(last);
-    begin.push(0);
-    if !end.is_empty() && begin >= end {
-      break;
-    }
-  }
-  Ok(total)
-}
-
-/// Adds one column through `DdlExecutor`, running an online row backfill when
-/// the column carries a volatile default expression.
-pub(super) async fn exec_add_column_online<B: KvClient>(
-  engine: &EngineCtx<B>,
-  auth: &SessionIdentity,
-  bridge: Option<&BridgeCtx<'_, B>>,
-  embed: &mut EmbedTable,
-  mut col_meta: ColumnMeta,
-  budget: TimeoutBudget,
-) -> PgResult<()> {
-  let mut volatile = false;
-  if col_meta.attgenerated == GeneratedKind::None
-    && let Some(OwnedDatum::Text(expr)) = &col_meta.default_val
-  {
-    if is_volatile_default(engine, auth, expr.as_str()) {
-      volatile = true;
-      col_meta.missing_val = None;
-    } else {
-      let bridge_ctx = bridge.ok_or_else(|| {
-        internal("non-volatile ADD COLUMN DEFAULT requires a live execution context")
-      })?;
-      let pl_host = bridge_ctx
-        .routine_host()
-        .ok_or_else(|| internal("routine host unavailable for ADD COLUMN DEFAULT"))?;
-      let raw = pl_host
-        .eval_row_expr(&embed.meta, expr.as_str(), None, None)
-        .map_err(pl_diag_err)?;
-      let coerced = coerce_for_column(&col_meta, raw)?;
-      if matches!(&coerced, OwnedDatum::Numeric(dec) if !dec.is_finite()) {
-        col_meta.has_non_finite_numeric = true;
-      }
-      col_meta.missing_val = (!coerced.is_null()).then_some(coerced);
-    }
-  }
-  let default_sql = match &col_meta.default_val {
-    Some(OwnedDatum::Text(expr)) => expr.to_string(),
-    _ => String::new(),
-  };
-  let orig_col = col_meta.clone();
-
-  let executor = engine
-    .ddl_executor()
-    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-  let abort_source = AbortSource::new();
-  let abort = abort_source.token();
-  let call = DdlCall {
-    budget,
-    abort: &abort,
-  };
-  let report = executor
-    .add_column(
-      &embed.meta,
-      col_meta,
-      volatile,
-      handle_col(&embed.meta),
-      call,
+/// Builds the canonical `23502` diagnostic for a column not-null violation.
+fn not_null_diag(table_name: &str, col_name: &str) -> Box<PgDiag> {
+  Box::new(
+    PgDiag::new(
+      SQLSTATE_NOT_NULL_VIOLATION,
+      format!("column \"{col_name}\" of relation \"{table_name}\" contains null values"),
     )
-    .await
-    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-
-  if let Some(job) = report.backfill {
-    let bridge_ctx = bridge
-      .ok_or_else(|| internal("volatile ADD COLUMN backfill requires a live execution context"))?;
-    let pl_host = bridge_ctx
-      .routine_host()
-      .ok_or_else(|| internal("routine host unavailable for volatile ADD COLUMN backfill"))?;
-    if !nextval_name_li(&default_sql).is_empty() {
-      let row_cnt = count_table_rows(engine, &job.table, budget).await?;
-      for _ in 0..row_cnt {
-        prefetch_default_nextval_li(bridge_ctx, &default_sql).await?;
-      }
-    }
-    let mut eval_err: Option<Box<PgDiag>> = None;
-    executor
-      .run_backfill(&job, 1_024, call, |_idx| {
-        if eval_err.is_some() {
-          return OwnedDatum::Null;
-        }
-        match pl_host.eval_row_expr(&job.table, &default_sql, None, None) {
-          Ok(raw) => match coerce_for_column(&orig_col, raw) {
-            Ok(coerced) => coerced,
-            Err(diag) => {
-              eval_err = Some(diag);
-              OwnedDatum::Null
-            }
-          },
-          Err(err) => {
-            eval_err = Some(pl_diag_err(err));
-            OwnedDatum::Null
-          }
-        }
-      })
-      .await
-      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-    if let Some(err) = eval_err {
-      return Err(err);
-    }
-    // `add_column` keeps the declared volatile default in `default_val`, so
-    // publishing finishes directly without rewriting the descriptor.
-    embed.meta = executor
-      .finish_add_column(&report.meta, orig_col.col_id, call)
-      .await
-      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-  } else {
-    embed.meta = report.meta;
-  }
-
-  engine.catalog.kv.cache().remove(TableKey::new(
-    auth.org_id,
-    auth.db_id,
-    embed.meta.schema_id,
-    embed.meta.table_id,
-  ));
-  engine
-    .catalog
-    .table_store
-    .borrow_mut()
-    .remove(&embed.meta.table_id);
-  Ok(())
+    .with_table(table_name)
+    .with_column(col_name),
+  )
 }
 
 /// Persists `embed.meta` plus its dialect extensions through `DdlExecutor` CAS.
@@ -584,18 +417,7 @@ async fn validate_rewrite_rows<B: KvClient>(
       let value = prepared.decode_col(col_id).map_err(store_diag)?;
       if value.is_null() {
         if check.check_not_null {
-          return Err(Box::new(
-            PgDiag::new(
-              SQLSTATE_NOT_NULL_VIOLATION,
-              format!(
-                "column \"{}\" of relation \"{}\" contains null values",
-                check.target.name.as_str(),
-                check.table_name
-              ),
-            )
-            .with_table(check.table_name)
-            .with_column(check.target.name.as_str()),
-          ));
+          return Err(not_null_diag(check.table_name, check.target.name.as_str()));
         }
         continue;
       }

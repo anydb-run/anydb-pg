@@ -8,7 +8,7 @@ pub(super) use std::{
 };
 
 pub(super) use anydb_base::{
-  ColId, IndexId, KeyBound, OwnedDatum, RoleId, RoleScope, SchemaId, ScopeId, SqlType, TableId,
+  ColId, IndexId, OwnedDatum, RoleId, RoleScope, SchemaId, ScopeId, SqlType, TableId,
   TierPolicy, TimeoutBudget, TimeoutCeiling, TimeoutKind, tso_physical_ms,
 };
 pub(super) use anydb_catalog::{

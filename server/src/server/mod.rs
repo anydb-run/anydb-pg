@@ -32,9 +32,12 @@ use anydb_pg_proto::{
   SqlSessionSpi, TIME_ZONE, TransactionStatus,
 };
 use hio::{
-  Either, current_net_core, select, spawn_local,
+  Either, current_net_core,
+  rt::tuning::SchedGroup,
+  select,
   sync::{AbortSource, AbortToken},
   time::{sleep, timeout},
+  try_spawn_local_in,
 };
 use ihash::HashMap;
 
@@ -636,6 +639,15 @@ async fn drive_listener<L: ListenerTask>(mut task: L, stop: Shutdown) {
   }
 }
 
+/// Background scheduling group aligned with `anydb_grpc::sched::BACKGROUND_GROUP` (`id = 2`, share `1_000`).
+///
+/// `anydb_pg_server` does not depend on `anydb_grpc`; groups `3..=7` stay
+/// reserved for per-organization WFQ groups in `anydb_base::cpu::org`.
+const BACKGROUND_GROUP: SchedGroup = match SchedGroup::from_raw(2) {
+  Some(group) => group,
+  None => SchedGroup::DEFAULT,
+};
+
 /// Drives one optional node-level notification listener until shutdown.
 fn spawn_notify_listener<N>(listener: Option<N>, stop: Shutdown)
 where
@@ -644,7 +656,10 @@ where
   let Some(listener) = listener else {
     return;
   };
-  spawn_local(drive_listener(NotifyTask(listener), stop));
+  if let Err(err) = try_spawn_local_in(BACKGROUND_GROUP, drive_listener(NotifyTask(listener), stop))
+  {
+    log::debug!("anydb_pg_server: failed to spawn notify listener: {err}");
+  }
 }
 
 /// Drives one optional cross-node cancel listener and forwards its pids.
@@ -662,7 +677,12 @@ fn spawn_cancel_listener<S, R, A, H, C>(
   let Some(listener) = listener else {
     return;
   };
-  spawn_local(drive_listener(CancelTask { listener, server }, stop));
+  if let Err(err) = try_spawn_local_in(
+    BACKGROUND_GROUP,
+    drive_listener(CancelTask { listener, server }, stop),
+  ) {
+    log::debug!("anydb_pg_server: failed to spawn cancel listener: {err}");
+  }
 }
 
 /// Dispatches every cancel signal queued by the latest listener poll.
