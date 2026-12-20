@@ -17,6 +17,8 @@ const USAGE_SWEEP_INTERVAL_MS: u64 = HOUR_MS;
 const CORE_WATERMARK_SYNC_MS: u64 = 5;
 /// Maximum time an idle catalog CDC feed may stay parked under heavy usage traffic.
 const CDC_IDLE_POLL_MS: u64 = 50;
+/// Minimum interval between lease writes triggered solely by `active_oldest` drift.
+const ACTIVE_OLDEST_SYNC_MS: u64 = 1_000;
 
 /// Runs one SQL worker core.
 pub(super) async fn sql_core<B, Boot, Bf, W, Fut>(
@@ -561,7 +563,7 @@ where
     cdc::drain_source_invalidation(input.source, &engine, &mut watch)?;
     engine.report_applied_control_ts();
     drain_report_li(&report_rx, &engine, &coordinator, &mut lease_stamp).await;
-    collector.drain_limit_with(DEFAULT_FLUSH_DRAIN_LIMIT, &mut mirror);
+    collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
     drain_storage_rx(&mut storage_rx, &mut collector.storage);
     let now_ms = unix_now_ms();
     // A busy usage ring may win the select on every tick. The feed must
@@ -598,7 +600,8 @@ where
     let active_oldest = engine.oldest_active_start_ts();
     if lease_stamp.ms == 0
       || applied_ver > lease_stamp.ver
-      || active_oldest != lease_stamp.oldest
+      || (active_oldest != lease_stamp.oldest
+        && now_ms.saturating_sub(lease_stamp.ms) >= ACTIVE_OLDEST_SYNC_MS)
       || now_ms.saturating_sub(lease_stamp.ms) >= NODE_LEASE_TTL_MS / 3
     {
       lease_stamp.ms = now_ms;
@@ -712,6 +715,7 @@ where
       }
     }
     if ran_rpc {
+      collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
       cdc::drain_source_invalidation(input.source, &engine, &mut watch)?;
     }
   }

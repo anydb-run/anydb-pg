@@ -19,7 +19,7 @@ use anydb_runtime::{
   runtime::{CdcFeedSpi, CdcOpen, GrpcFeed, advance_gc_with_pd, coalesce_batch_invalidation_li},
 };
 use anydb_usage::{
-  DAY_MS, DEFAULT_FLUSH_DRAIN_LIMIT, HOUR_MS, UsageReceiver, UsageSender, channel_pair,
+  DAY_MS, HOUR_MS, UsageReceiver, UsageSender, channel_pair,
 };
 use hio::{
   CoreCtx, Either,
@@ -53,7 +53,7 @@ pub(crate) const MESH_RING_CAP: usize = 2048;
 /// Ring depth of the worker-to-Infra control queue.
 pub(crate) const CONTROL_RING_CAP: usize = 256;
 /// Depth of the worker usage flush queue.
-pub(crate) const USAGE_RING_CAP: usize = 8192;
+pub(crate) const USAGE_RING_CAP: usize = 65_536;
 /// Depth of the worker-to-Infra watermark/snapshot report ring.
 pub(crate) const CORE_REPORT_CAP: usize = 256;
 /// Depth of each Infra-to-worker watermark summary ring.
