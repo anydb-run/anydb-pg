@@ -274,16 +274,15 @@ impl<B: KvClient> EmbedSqlSession<B> {
     (ctx, role)
   }
 
-  /// Prunes, folds and caches one freshly bound plan.
+  /// Optimizes and caches one freshly bound plan through the unified logical
+  /// pipeline.
   fn finish_bind_plan(
     &self,
     catalog: &EmbedCatalog,
     original_sql: &str,
     mut raw_plan: PlanIr,
   ) -> Rc<CachedPlanEntry> {
-    let _ = prune_columns(&mut raw_plan);
-    let _ =
-      OptimizerPipeline::fold_constants_with_policy(&mut raw_plan, dialect_policy::<PgDialect>());
+    let _ = OptimizerPipeline::optimize_logical(&mut raw_plan, dialect_policy::<PgDialect>());
     let plan = Rc::new(raw_plan);
     let can_fast_exec = is_query_or_dml_plan(&plan)
       && super::tier2_lit::parse_routine_call_ast(original_sql, true).is_none()

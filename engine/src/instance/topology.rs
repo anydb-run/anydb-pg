@@ -40,14 +40,16 @@ use super::{
   TopologyRuntime, USAGE_PRUNE_INTERVAL_MS, builder, cdc, infra_rpc_budget,
 };
 mod core_loop;
+mod usage_batch;
 
 use core_loop::{infra_core, sql_core};
+use usage_batch::{UsageBatchMuxRx, handoff_one, spsc_batch_mux_slots, spsc_mux_slots};
 
 use crate::{
   cluster::NODE_LEASE_TTL_MS,
   engine::{
-    EngineCtx, RuntimeInvalidation, StorageTransitionBatch, StorageTransitionRx,
-    StorageTransitionTx,
+    EngineCtx, LOCAL_USAGE_BATCH_RING_CAP, LocalUsageTx, RuntimeInvalidation,
+    StorageTransitionBatch, StorageTransitionRx, StorageTransitionTx,
   },
   sql::{pinned, util::unix_now_ms},
 };
@@ -487,30 +489,6 @@ type ReportedWake = Option<(PlatWake, CoreState, EndpointTx, SummaryTx)>;
 /// Shutdown receiver paired with a `CloseHandle`.
 type StopRx = MAsyncRx<mpmc::Null>;
 
-type MuxSlotRx<T> = MAsyncRx<mpmc::One<Mux<spsc::Ring<T>>>>;
-type ChanSlotRx<T> = MAsyncRx<mpmc::One<AsyncTx<spsc::Ring<T>>>>;
-type MuxSlotPair<T> = (MuxSlotRx<T>, Vec<ChanSlotRx<T>>);
-
-fn handoff_one<T: Send>(val: T, err_msg: &'static str) -> Result<MAsyncRx<mpmc::One<T>>> {
-  let (tx, rx) = mpmc::one_async::<T>();
-  tx.try_send(val)
-    .map_err(|_| Error::Runtime(Box::new(String::from(err_msg))))?;
-  Ok(rx)
-}
-
-fn spsc_mux_slots<T: Send>(worker_cnt: usize, label: &str) -> Result<MuxSlotPair<T>> {
-  let mut mux = Mux::<spsc::Ring<T>>::new();
-  let mut slot_li = Vec::with_capacity(worker_cnt);
-  for _ in 0..worker_cnt {
-    let (slot_tx, slot_rx) = mpmc::one_async::<AsyncTx<spsc::Ring<T>>>();
-    slot_tx
-      .try_send(mux.bounded_async_tx(1))
-      .map_err(|_| Error::Runtime(Box::new(format!("{label} sender routing failed"))))?;
-    slot_li.push(slot_rx);
-  }
-  Ok((handoff_one(mux, "mux routing failed")?, slot_li))
-}
-
 /// Resolves the optional SQL-core busy-poll budget from `ANYDB_BUSY_POLL_US`.
 fn sql_poll_mode_from_env() -> PollMode {
   env::var("ANYDB_BUSY_POLL_US")
@@ -523,6 +501,7 @@ fn sql_poll_mode_from_env() -> PollMode {
 /// Control channels handed to one SQL worker core.
 struct SqlChannel<'a> {
   usage: &'a UsageSender,
+  usage_batch: Option<LocalUsageTx>,
   storage: &'a StorageTransitionTx,
   report: &'a CoreReportTx,
   wake: WakeTx,
@@ -539,6 +518,7 @@ struct InfraInput<'a> {
   worker_cnt: usize,
   wake_mux: WakeMux,
   usage_recv: &'a UsageRecvRx,
+  usage_batch_recv: &'a UsageBatchMuxRx,
   storage_recv: &'a StorageRecvRx,
   report_recv: &'a ReportRecvRx,
   usage_mirror: Option<&'a UsageSender>,
@@ -672,6 +652,8 @@ where
   let report_recv_rx = handoff_one(report_rx, "node report receiver routing failed")?;
   let (wake_mux_rx, wake_slot_li) = spsc_mux_slots::<WakePair>(worker_cnt, "wake")?;
   let (done_mux_rx, done_slot_li) = spsc_mux_slots::<()>(worker_cnt, "done")?;
+  let (usage_batch_mux_rx, usage_batch_slot_li) =
+    spsc_batch_mux_slots(worker_cnt, LOCAL_USAGE_BATCH_RING_CAP, "usage_batch")?;
   let copr_slot_li = super::copr_cache::prepare_slots(cfg.copr_cache_cfg(), worker_cnt)?;
   let usage_mirror = runtime.usage_mirror.as_ref();
   let sql_poll_mode = sql_poll_mode_from_env();
@@ -699,6 +681,8 @@ where
       let wake_mux_rx = &wake_mux_rx;
       let done_mux_rx = &done_mux_rx;
       let usage_recv_rx = &usage_recv_rx;
+      let usage_batch_mux_rx = &usage_batch_mux_rx;
+      let usage_batch_slot_li = &usage_batch_slot_li;
       let storage_recv_rx = &storage_recv_rx;
       let report_recv_rx = &report_recv_rx;
       async move {
@@ -731,6 +715,7 @@ where
                 worker_cnt,
                 wake_mux,
                 usage_recv: usage_recv_rx,
+                usage_batch_recv: usage_batch_mux_rx,
                 storage_recv: storage_recv_rx,
                 report_recv: report_recv_rx,
                 usage_mirror,
@@ -756,6 +741,7 @@ where
             (Ok(wake), Ok(done)) => {
               let mut channel = SqlChannel {
                 usage: usage_sender,
+                usage_batch: usage_batch_slot_li.get(slot_idx).and_then(|rx| rx.try_recv().ok()),
                 storage: storage_tx,
                 report: report_tx,
                 wake,

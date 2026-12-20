@@ -175,13 +175,11 @@ pub(super) struct OutputPlane<B: KvClient> {
   pub(super) multi_out: Vec<MultiOut>,
 }
 
-/// Billing accumulation forwarded to the Infra core.
+/// Billing accumulation forwarded to the worker-local usage table.
 pub(super) struct UsagePlane {
   /// Accumulated CPU, IO and byte deltas of the current window.
   pub(super) accum: UsageAccumulator,
   pub(super) cpu_ns: u64,
-  /// Retain the original timestamp while a full ring blocks handoff.
-  pub(super) retry_ms: Option<u64>,
   /// Durable auto-increment reservations issued by this session.
   pub(super) auto_id_fetch_cnt: u64,
 }

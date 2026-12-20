@@ -447,13 +447,13 @@ async fn find_matching_child_rows<B: KvClient>(
     let Some(stop) = strinc(&start) else {
       return Ok(Vec::new());
     };
-    if txn.isolation().is_serializable() {
-      txn
-        .track_range_epoch(leaf_meta.phys_table_id, leaf_meta.scope_id, &start, &stop)
-        .await
-        .map_err(store_error_diag)?;
-    }
-    let pair_li = super::scan::scan_key_range_all(txn, &start, &stop).await?;
+    let pair_li = super::scan::scan_key_range_all(
+      txn,
+      (leaf_meta.phys_table_id, leaf_meta.scope_id),
+      &start,
+      &stop,
+    )
+    .await?;
     let mut handle_li = Vec::with_capacity(pair_li.len());
     let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(pair_li.len());
     for (key, value) in pair_li {

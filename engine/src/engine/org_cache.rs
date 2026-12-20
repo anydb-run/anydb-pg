@@ -11,7 +11,7 @@
 use core::mem::size_of;
 use std::rc::Rc;
 
-use anydb_base::{BoundedLru, DatabaseId, OrgId, RoleId};
+use anydb_base::{BoundedLru, DatabaseId, OrgId, RoleId, SingleFlight};
 use anydb_catalog::DatabaseMeta;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
@@ -19,11 +19,20 @@ use ihash::{HashMap, HashSet};
 use super::{OrgSnapshot, TableAclGrant, normalize_db_name};
 
 /// Default maximum entry count retained in one worker core's `org_cache`.
-pub const DEFAULT_ORG_CACHE_ENTRY_CAP: usize = 1_024;
+pub const DEFAULT_ORG_CACHE_ENTRY_CAP: usize = 16_384;
 /// Default maximum estimated byte footprint of one worker core's `org_cache`.
 pub const DEFAULT_ORG_CACHE_BYTE_CAP: usize = 64 * 1024 * 1024;
+/// Maximum cached frozen-account login probes kept per worker core.
+const FROZEN_CACHE_CAP: usize = 65_536;
 /// Bound at which sparse per-org generation maps prune to prevent unbounded growth.
 const GEN_TRACK_BOUND: usize = 4_096;
+
+/// Cached frozen-account state fenced by the admin plane's local generation.
+#[derive(Debug, Clone, Copy)]
+struct FrozenEntry {
+  frozen: bool,
+  epoch: u64,
+}
 
 /// Cached `_pg` single-database descriptor and `CONNECT` privilege set.
 #[derive(Debug)]
@@ -126,9 +135,12 @@ impl OrgCacheVal {
   }
 }
 
-/// Bounded dual-limit cache for `_sys` role graphs and `_pg` single-database auth entries.
+/// Bounded dual-limit cache for `_sys` role graphs, `_pg` single-database auth entries,
+/// and frozen-account markers.
 pub(crate) struct OrgAuthCache {
   lru: BoundedLru<OrgCacheKey, OrgCacheVal>,
+  frozen_lru: BoundedLru<(OrgId, LocalHipStr<'static>), FrozenEntry>,
+  pub(crate) sys_flight: Rc<SingleFlight<OrgId>>,
   pg_name_index: HashMap<(OrgId, LocalHipStr<'static>), DatabaseId>,
   max_entry_cnt: usize,
   max_byte_cnt: usize,
@@ -150,6 +162,8 @@ impl OrgAuthCache {
   pub(crate) fn new(max_entry_cnt: usize, max_byte_cnt: usize) -> Self {
     Self {
       lru: BoundedLru::with_capacity_clamped(max_entry_cnt.max(1)),
+      frozen_lru: BoundedLru::with_const_cap::<FROZEN_CACHE_CAP>(),
+      sys_flight: Rc::new(SingleFlight::new()),
       pg_name_index: HashMap::default(),
       max_entry_cnt,
       max_byte_cnt,
@@ -159,6 +173,38 @@ impl OrgAuthCache {
       sys_gen_map: HashMap::default(),
       pg_gen_map: HashMap::default(),
     }
+  }
+
+  /// Reads a resident frozen-account entry when its generation matches `cur_gen`.
+  #[inline]
+  pub(crate) fn get_frozen(&self, org_id: OrgId, login: &str, cur_gen: u64) -> Option<bool> {
+    let key = (org_id, LocalHipStr::from(login));
+    let entry = self.frozen_lru.get(&key)?;
+    (entry.epoch == cur_gen).then_some(entry.frozen)
+  }
+
+  /// Stores a frozen-account probe only when no local freeze/unfreeze raced the read.
+  #[inline]
+  pub(crate) fn insert_frozen_if_fresh(
+    &self,
+    org_id: OrgId,
+    login: &str,
+    frozen: bool,
+    observed_gen: u64,
+    cur_gen: u64,
+  ) -> bool {
+    if observed_gen != cur_gen {
+      return false;
+    }
+    self.set_frozen(org_id, login, frozen, cur_gen);
+    true
+  }
+
+  /// Updates one cached frozen-account entry directly (e.g. from CDC).
+  #[inline]
+  pub(crate) fn set_frozen(&self, org_id: OrgId, login: &str, frozen: bool, cur_gen: u64) {
+    let key = (org_id, LocalHipStr::from(login));
+    let _ = self.frozen_lru.insert(key, FrozenEntry { frozen, epoch: cur_gen });
   }
 
   /// Captures the `_sys` generation of `org_id` prior to an async load.
@@ -340,6 +386,7 @@ impl OrgAuthCache {
     self.sys_gen_map.clear();
     self.pg_gen_map.clear();
     self.lru.clear();
+    self.frozen_lru.clear();
     self.pg_name_index.clear();
     self.byte_cnt = 0;
   }

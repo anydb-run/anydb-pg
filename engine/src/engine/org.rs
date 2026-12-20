@@ -53,6 +53,9 @@ impl<B: KvClient> EngineCtx<B> {
 
   /// Whether `login` is frozen inside `org_id`.
   ///
+  /// Warm lookups hit the per-core `org_cache` fenced by the admin plane's
+  /// local generation, performing zero TiKV reads and zero PD TSOs.
+  ///
   /// # Errors
   ///
   /// Returns the control-plane storage failure of the freeze marker read.
@@ -62,14 +65,42 @@ impl<B: KvClient> EngineCtx<B> {
     login: &str,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    self
+    let observed_gen = TiKvAdminPlane::<B>::frozen_gen();
+    if let Some(frozen) = self
+      .inval
+      .org_cache
+      .borrow()
+      .get_frozen(org_id, login, observed_gen)
+    {
+      return Ok(frozen);
+    }
+    let frozen = self
       .admin_plane()
       .is_account_frozen(org_id, login, budget)
       .await
       .map_err(|err| match err {
         anydb_admin_core::Error::Kv(err) => err.into(),
         other => anydb_runtime::Error::Runtime(Box::new(other.to_string())),
-      })
+      })?;
+    let cur_gen = TiKvAdminPlane::<B>::frozen_gen();
+    let cache = self.inval.org_cache.borrow();
+    if !cache.insert_frozen_if_fresh(org_id, login, frozen, observed_gen, cur_gen)
+      && let Some(fresh) = cache.get_frozen(org_id, login, cur_gen)
+    {
+      return Ok(fresh);
+    }
+    Ok(frozen)
+  }
+
+  /// Updates the cached frozen-account state from the ordered CDC stream.
+  #[inline]
+  pub(crate) fn set_account_frozen_cached(&self, org_id: OrgId, login: &str, frozen: bool) {
+    let cur_gen = TiKvAdminPlane::<B>::frozen_gen();
+    self
+      .inval
+      .org_cache
+      .borrow()
+      .set_frozen(org_id, login, frozen, cur_gen);
   }
   /// Records a compacted billing usage slice into the per-core committed map.
   pub fn record_usage_compaction(&self, mut slice: UsageSlice) {

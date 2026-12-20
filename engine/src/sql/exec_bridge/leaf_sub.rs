@@ -22,6 +22,29 @@ pub(super) fn build_sub_leaf<B: KvClient>(
   let param_owned = cfg.param_owned.to_vec();
   let plan_for_leaf = Rc::clone(cfg.plan_rc);
   let sys_host = cfg.sys_host;
+  // Route sub-plan scans through the unified `TiKvPushdownSplitter` pipeline
+  // so key ranges and pushdown decisions match top-level execution.
+  let mut pushdown_map: HashMap<PlanId, PushdownPlan> = HashMap::new();
+  {
+    let plan_ref = PlanIr::as_ref(&plan_for_leaf);
+    if let Ok(leaf_li) = TiKvPushdownSplitter::<PgDialect>::new(plan_ref, SplitterCtx::default())
+      .split_all_leaves_with(plan_for_leaf.root(), |leaf| {
+        splitter_ctx::build_splitter_ctx_from_lookup(
+          &plan_ref,
+          leaf,
+          &param_owned,
+          false,
+          |table_id| table_map.get(&table_id).cloned(),
+        )
+      })
+    {
+      for leaf in leaf_li {
+        if let Some(scan_id) = leaf.plan.scan_plan_id {
+          pushdown_map.insert(scan_id, leaf.plan);
+        }
+      }
+    }
+  }
   Rc::new(RefCell::new(move |plan: &PlanRef<'_>, id: PlanId| {
     let Some(node) = plan.node(id) else {
       return Ok(None);
@@ -47,6 +70,11 @@ pub(super) fn build_sub_leaf<B: KvClient>(
         }
         let mut table_scan = TableScanExec::new(store, Rc::clone(&txn), projection.clone(), out_ty)
           .with_sys_col_li(scan.sys_col_li.clone());
+        if let Some(pushdown) = pushdown_map.get(&id)
+          && let Some(range_li) = pushdown_handle_range_li(&meta, &pushdown.range_li)
+        {
+          table_scan = table_scan.with_range_li(range_li);
+        }
         if let Some(used_slot_li) = compute_scan_used_slot_li(
           plan,
           id,
@@ -84,6 +112,40 @@ pub(super) fn build_sub_leaf<B: KvClient>(
       _ => Ok(None),
     }
   }))
+}
+
+/// Half-open base-table handle boundaries passed to `TableScanExec::with_range_li`.
+type HandleRangeLi = Vec<(Option<Vec<u8>>, Option<Vec<u8>>)>;
+
+/// Converts splitter range bounds into base-table handle spans accepted by
+/// `TableScanExec::with_range_li`.
+fn pushdown_handle_range_li(meta: &TableMeta, range_li: &[KeyRange]) -> Option<HandleRangeLi> {
+  if range_li.is_empty() {
+    return None;
+  }
+  let int_handle = ctx_key::table_has_int_handle(meta);
+  let mut out = Vec::with_capacity(range_li.len());
+  for range in range_li {
+    if matches!(range.begin, KeyBound::Unbounded) && matches!(range.end, KeyBound::Unbounded) {
+      return None;
+    }
+    let begin = match &range.begin {
+      KeyBound::Unbounded => None,
+      KeyBound::Included(key) | KeyBound::Excluded(key) => {
+        Some(ctx_key::range_key_suffix(meta, int_handle, key)?)
+      }
+    };
+    let end = match &range.end {
+      KeyBound::Unbounded => None,
+      KeyBound::Excluded(key) => Some(ctx_key::range_key_suffix(meta, int_handle, key)?),
+      KeyBound::Included(key) => {
+        let suffix = ctx_key::range_key_suffix(meta, int_handle, key)?;
+        strinc(&suffix)
+      }
+    };
+    out.push((begin, end));
+  }
+  Some(out)
 }
 
 pub(super) struct SysScanCfg<'a, B: KvClient> {

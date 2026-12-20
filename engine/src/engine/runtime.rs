@@ -348,6 +348,8 @@ impl<B: KvClient> EngineCtx<B> {
       enable_rc_check_ts: cfg.enable_rc_check_ts,
       cpu_policy: GroupPolicy::default(),
       usage_sink: RefCell::new(None),
+      local_usage: RefCell::new(LocalUsageMap::new()),
+      local_usage_tx: RefCell::new(None),
       storage_tx: RefCell::new(None),
       storage_pending: RefCell::new(Vec::new()),
       sidecar_lock: Rc::new(Mutex::new(())),

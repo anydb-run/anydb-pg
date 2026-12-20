@@ -228,6 +228,24 @@ async fn execute_query_plan_rc_outer<B: KvClient>(
   .await
 }
 
+/// Splits `plan` across its main root and all reachable subqueries, CTE bodies
+/// and DML-CTE roots in a single post-order pass.
+///
+/// Shared by execution and `EXPLAIN (TIKV)` so both observe the exact same
+/// pushdown plan.
+pub(crate) fn split_plan_leaves<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
+  plan_ref: &PlanRef<'_>,
+  root: PlanId,
+  param_li: &[OwnedDatum],
+) -> PgResult<Vec<LeafPushdown>> {
+  TiKvPushdownSplitter::<PgDialect>::new(*plan_ref, SplitterCtx::default())
+    .split_all_leaves_with(root, |leaf| {
+      build_splitter_ctx_for_leaf(ctx, plan_ref, leaf, param_li)
+    })
+    .map_err(plan_diag_err)
+}
+
 /// Compiles `plan_rc` into a [`PhysExec<B>`] tree backed by live `EngineCtx` leaves.
 pub(crate) fn compile_plan_rc_with_spi<B: KvClient>(
   ctx: &BridgeCtx<'_, B>,
@@ -255,41 +273,7 @@ pub(crate) fn compile_plan_rc_with_spi<B: KvClient>(
     Rc::new(rewritten)
   };
   let plan_ref = PlanIr::as_ref(&plan_rc);
-  let mut leaf_li = TiKvPushdownSplitter::<PgDialect>::new(plan_ref, SplitterCtx::default())
-    .split_per_leaf_with(plan_rc.root(), |leaf| {
-      build_splitter_ctx_for_leaf(ctx, &plan_ref, leaf, param_li)
-    })
-    .map_err(plan_diag_err)?;
-  let mut sub_root_li: Vec<PlanId> = Vec::new();
-  for slot in &plan_rc.slot_li {
-    if let Slot::Subquery(reference) = slot
-      && reference.plan != plan_rc.root()
-      && !sub_root_li.contains(&reference.plan)
-    {
-      sub_root_li.push(reference.plan);
-    }
-  }
-  let mut seen_scan: HashSet<PlanId> = leaf_li
-    .iter()
-    .filter_map(|leaf| leaf.plan.scan_plan_id)
-    .collect();
-  for sub_root in sub_root_li {
-    let Ok(sub_leaf_li) = TiKvPushdownSplitter::<PgDialect>::new(plan_ref, SplitterCtx::default())
-      .split_per_leaf_with(sub_root, |leaf| {
-        build_splitter_ctx_for_leaf(ctx, &plan_ref, leaf, param_li)
-      })
-    else {
-      continue;
-    };
-    for leaf in sub_leaf_li {
-      let Some(scan_id) = leaf.plan.scan_plan_id else {
-        continue;
-      };
-      if seen_scan.insert(scan_id) {
-        leaf_li.push(leaf);
-      }
-    }
-  }
+  let leaf_li = split_plan_leaves(ctx, &plan_ref, plan_rc.root(), param_li)?;
   let mut pushdown_map = HashMap::with_capacity(leaf_li.len());
   for leaf in &leaf_li {
     if let Some(scan_id) = leaf.plan.scan_plan_id {

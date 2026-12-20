@@ -188,6 +188,8 @@ fn is_fast_update_retryable(err: &StoreError) -> bool {
           | KvError::TxnNotFound
           | KvError::TxnLockNotFound
           | KvError::PrimaryMismatch
+          | KvError::RegionError(_)
+          | KvError::DataNotReady
       )
   )
 }

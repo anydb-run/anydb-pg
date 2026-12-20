@@ -6,13 +6,201 @@
 //! runtime knobs and billing, the node lease proofs, the invalidation plumbing
 //! and the plugin registry.
 
-use core::cell::Cell;
+use core::{cell::Cell, time::Duration};
 
+use anydb_base::{UsageSlice, UserId};
 use anydb_plan::plan_cache::SharedPlanCache;
-use hio::sync::Mutex;
+use anydb_store::UsageDelta;
+use anydb_usage::{LocalUsageBatch, UsageOwner};
+use hio::{
+  chan::{AsyncTx, TrySendErr, spsc},
+  sync::Mutex,
+  time::timeout,
+};
 
 use super::*;
 use crate::sql::CachedPlanEntry;
+
+/// Depth of each worker-to-Infra local usage batch SPSC ring.
+pub(crate) const LOCAL_USAGE_BATCH_RING_CAP: usize = 64;
+/// Periodic local usage flush interval in milliseconds.
+pub(crate) const LOCAL_USAGE_FLUSH_INTERVAL_MS: u64 = 1_000;
+/// Per-worker SPSC sender carrying aggregated usage batches to the Infra core.
+pub(crate) type LocalUsageTx = AsyncTx<spsc::Ring<LocalUsageBatch>>;
+
+fn fold_usage_delta(
+  local: &mut LocalUsageMap,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  usage: &UsageDelta,
+  at_ms: u64,
+) {
+  let user_of = |owner: Option<u64>| owner.filter(|&id| id != 0).map(UserId::new);
+  for object in &usage.object_li {
+    if let Some(before) = object.before
+      && let Some(after) = object.after
+      && before.owner == after.owner
+    {
+      let net = i128::from(after.byte) - i128::from(before.byte);
+      local.record_storage_delta(
+        UsageOwner {
+          org_id,
+          engine: EngineKind::Pg,
+          db_id,
+          user_id: user_of(before.owner),
+        },
+        at_ms,
+        net,
+      );
+      continue;
+    }
+    if let Some(before) = object.before {
+      local.record_storage_delta(
+        UsageOwner {
+          org_id,
+          engine: EngineKind::Pg,
+          db_id,
+          user_id: user_of(before.owner),
+        },
+        at_ms,
+        -i128::from(before.byte),
+      );
+    }
+    if let Some(after) = object.after {
+      local.record_storage_delta(
+        UsageOwner {
+          org_id,
+          engine: EngineKind::Pg,
+          db_id,
+          user_id: user_of(after.owner),
+        },
+        at_ms,
+        i128::from(after.byte),
+      );
+    }
+  }
+}
+
+impl<B: KvClient> EngineCtx<B> {
+  /// Whether any worker-to-Infra usage output channel is installed.
+  #[inline]
+  pub(crate) fn has_usage_output(&self) -> bool {
+    self.runtime.local_usage_tx.borrow().is_some() || self.runtime.usage_sink.borrow().is_some()
+  }
+
+  /// Installs the per-worker SPSC sender for aggregated usage batches.
+  pub(crate) fn set_local_usage_tx(&self, tx: LocalUsageTx) {
+    *self.runtime.local_usage_tx.borrow_mut() = Some(tx);
+  }
+
+  /// Folds one session usage slice into the worker-local aggregation table.
+  pub(crate) fn record_local_usage_slice(&self, slice: UsageSlice) {
+    let (should_flush, dropped_cnt) = {
+      let mut map = self.runtime.local_usage.borrow_mut();
+      let ok = map.record_slice(slice);
+      let dropped = if ok { None } else { Some(map.dropped_cnt()) };
+      (map.should_flush(), dropped)
+    };
+    if let Some(dropped) = dropped_cnt
+      && (dropped == 1 || dropped.is_multiple_of(1_024))
+    {
+      log::warn!("anydb: local usage map reached hard cap; dropped_cnt={dropped}");
+    }
+    if should_flush {
+      self.flush_local_usage();
+    }
+  }
+
+  /// Folds committed storage deltas directly into the local map without
+  /// allocating a per-transaction transition vector.
+  pub(crate) fn record_local_storage_usage(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    usage: &UsageDelta,
+    at_ms: u64,
+  ) {
+    let should_flush = {
+      let mut map = self.runtime.local_usage.borrow_mut();
+      fold_usage_delta(&mut map, org_id, db_id, usage, at_ms);
+      map.should_flush()
+    };
+    if should_flush {
+      self.flush_local_usage();
+    }
+  }
+
+  /// Swaps out and attempts one non-blocking batch send to the Infra core.
+  pub fn flush_local_usage(&self) {
+    let batch = self.runtime.local_usage.borrow_mut().take_batch();
+    if batch.is_empty() {
+      return;
+    }
+    let unsent = if let Some(tx) = self.runtime.local_usage_tx.borrow().as_ref() {
+      match tx.try_send(batch) {
+        Ok(()) => return,
+        Err(TrySendErr::Full(batch) | TrySendErr::Closed(batch)) => batch,
+      }
+    } else if let Some(sink) = self.runtime.usage_sink.borrow().as_ref() {
+      match sink.try_send_batch(batch) {
+        Ok(()) => return,
+        Err(batch) => batch,
+      }
+    } else {
+      batch
+    };
+    self.restore_local_usage(unsent);
+  }
+
+  /// Drains pending local usage on graceful worker shutdown without hanging.
+  pub(crate) async fn flush_local_usage_shutdown(&self) {
+    let batch = self.runtime.local_usage.borrow_mut().take_batch();
+    if batch.is_empty() {
+      return;
+    }
+    let tx = self.runtime.local_usage_tx.borrow_mut().take();
+    if let Some(mut tx) = tx {
+      let wait = Duration::from_millis(LOCAL_USAGE_FLUSH_INTERVAL_MS * 2);
+      if !matches!(timeout(wait, tx.send(batch)).await, Ok(Ok(()))) {
+        log::warn!("anydb: shutdown local usage batch flush timed out or closed");
+      }
+      *self.runtime.local_usage_tx.borrow_mut() = Some(tx);
+      return;
+    }
+    if let Some(sink) = self.runtime.usage_sink.borrow().as_ref()
+      && let Err(unsent) = sink.try_send_batch(batch)
+    {
+      self.restore_local_usage(unsent);
+    }
+  }
+
+  fn restore_local_usage(&self, unsent: LocalUsageBatch) {
+    let dropped_cnt = {
+      let mut map = self.runtime.local_usage.borrow_mut();
+      let newly_dropped = map.restore_batch(unsent);
+      (newly_dropped > 0).then(|| map.dropped_cnt())
+    };
+    if let Some(dropped) = dropped_cnt
+      && (dropped == 1 || dropped.is_multiple_of(1_024))
+    {
+      log::warn!("anydb: local usage map reached hard cap during retry; dropped_cnt={dropped}");
+    }
+  }
+
+  /// Number of distinct aggregated buckets currently buffered on this core.
+  #[inline]
+  #[must_use]
+  pub fn local_usage_len(&self) -> usize {
+    self.runtime.local_usage.borrow().len()
+  }
+
+  /// Number of local usage deltas dropped at the hard memory cap.
+  #[inline]
+  #[must_use]
+  pub fn local_usage_dropped_cnt(&self) -> u64 {
+    self.runtime.local_usage.borrow().dropped_cnt()
+  }
+}
 
 /// Core-local cache of durable write transaction-id allocators keyed by database.
 pub(crate) type TxIdAllocMap<B> = HashMap<(OrgId, DatabaseId), Rc<TxIdAllocator<B>>>;
@@ -133,6 +321,10 @@ pub(crate) struct RuntimePlane {
   pub(crate) cpu_policy: GroupPolicy,
   /// Worker sink forwarding usage slices to the Infra core.
   pub(crate) usage_sink: RefCell<Option<UsageSink>>,
+  /// Worker-core local usage aggregation table flushed in low-frequency batches.
+  pub(crate) local_usage: RefCell<LocalUsageMap>,
+  /// Optional per-worker SPSC sender forwarding aggregated usage batches.
+  pub(crate) local_usage_tx: RefCell<Option<LocalUsageTx>>,
   /// Worker endpoint forwarding exact storage transitions to the Infra core.
   pub(crate) storage_tx: RefCell<Option<StorageTransitionTx>>,
   /// Exact transitions awaiting a free slot in the Infra-core ring.

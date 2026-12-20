@@ -1,9 +1,10 @@
 //! `EXPLAIN` rendering and runtime statistics.
 
+use anydb_gen::ExplainFormat;
 use anydb_kv::KvClient;
-use anydb_plan::opt::{JoinKindPlan, PlanCost, ReorderReport, order::elide_redundant_sort};
+use anydb_plan::opt::{JoinKindPlan, PlanCost, order::elide_redundant_sort};
 
-use super::{prelude::*, *};
+use super::{ctx::split_plan_leaves, prelude::*, *};
 
 pub(super) type ExplainOptionItem = (Box<str>, Box<str>);
 
@@ -40,23 +41,26 @@ pub(crate) async fn execute_explain<B: KvClient>(
     ) {
       inner_plan.stmt_kind = StmtKind::Select;
     }
-    let _ = prune_columns(&mut inner_plan);
     let stats_cat = stats::load_stats_catalog(ctx, &inner_plan).await?;
-    let reorder_report = if inner_plan.stmt_kind == StmtKind::Select {
-      let report = OptimizerPipeline::reorder_join(&mut inner_plan, &stats_cat);
-      if report.changed {
-        stats::narrow_after_reorder(ctx, &mut inner_plan);
-      }
-      report
-    } else {
-      ReorderReport::default()
-    };
+    let meta_map = stats::collect_table_meta_map(ctx, &inner_plan);
+    let reorder_report = stats::optimize_plan_with_stats(ctx, &mut inner_plan, &stats_cat, &meta_map);
     let opt_root = inner_plan.root();
     let inner_ref = PlanIr::as_ref(&inner_plan);
-    let split_ctx = build_splitter_ctx_for_leaf(ctx, &inner_ref, opt_root, &param_li);
-    let pushdown = TiKvPushdownSplitter::<PgDialect>::new(inner_ref, split_ctx)
-      .split(opt_root)
-      .map_err(plan_diag_err)?;
+    let leaf_li = split_plan_leaves(ctx, &inner_ref, opt_root, &param_li)?;
+    let fallback_pushdown = if leaf_li.is_empty() {
+      let split_ctx = build_splitter_ctx_for_leaf(ctx, &inner_ref, opt_root, &param_li);
+      Some(
+        TiKvPushdownSplitter::<PgDialect>::new(inner_ref, split_ctx)
+          .split(opt_root)
+          .map_err(plan_diag_err)?,
+      )
+    } else {
+      None
+    };
+    let pushdown = leaf_li
+      .first()
+      .map(|leaf| &leaf.plan)
+      .or(fallback_pushdown.as_ref());
     let dag_stat =
       (option.analyze && option.tikv).then(|| Rc::new(RefCell::new(DagRuntimeStat::default())));
 
@@ -119,16 +123,42 @@ pub(crate) async fn execute_explain<B: KvClient>(
     };
 
     let stat_guard = dag_stat.as_ref().map(|stat| stat.borrow());
-    let tikv_dag = TiKvDag::from_pushdown(&pushdown, stat_guard.as_deref());
+    let tikv_dag = pushdown.map(|push| TiKvDag::from_pushdown(push, stat_guard.as_deref()));
     let name_src = build_explain_name_src(ctx.engine, ctx.auth);
-    explain(
+    let mut rendered = explain(
       &explain_ref,
       &option,
       &name_src,
       &stat_src,
-      option.tikv.then_some(&tikv_dag),
+      option.tikv.then_some(tikv_dag.as_ref()).flatten(),
     )
-    .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err.to_string()))
+    .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err.to_string()))?;
+    if option.tikv && option.format == ExplainFormat::Text && leaf_li.len() > 1 {
+      for extra in &leaf_li[1..] {
+        let extra_dag = TiKvDag::from_pushdown(&extra.plan, None);
+        if extra_dag.operator_li.is_empty() {
+          continue;
+        }
+        let ops: Vec<String> = extra_dag
+          .operator_li
+          .iter()
+          .map(|op| {
+            if op.detail_li.is_empty() {
+              op.op.clone()
+            } else {
+              let detail: Vec<String> = op
+                .detail_li
+                .iter()
+                .map(|(k, v)| format!("{k}={v}"))
+                .collect();
+              format!("{}({})", op.op, detail.join(", "))
+            }
+          })
+          .collect();
+        rendered.push_str(&format!("\nTiKV Leaf DAG: {}", ops.join(" -> ")));
+      }
+    }
+    Ok(rendered)
   })
   .await
 }

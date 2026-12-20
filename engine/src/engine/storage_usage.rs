@@ -369,6 +369,10 @@ impl<B: KvClient> EngineCtx<B> {
     usage: &UsageDelta,
     commit_ts: u64,
   ) {
+    if self.has_usage_output() {
+      self.record_local_storage_usage(org_id, db_id, usage, tso_physical_ms(commit_ts));
+      return;
+    }
     let base = UsageOwner {
       org_id,
       engine: EngineKind::Pg,
@@ -523,30 +527,48 @@ impl<B: KvClient> EngineCtx<B> {
       let full_page = page.len() == 1_024;
       let last = page.last().map(|(key, _)| key.clone());
       let page_cnt = page.len();
+      let use_local = self.has_usage_output();
       let mut owner_key_li = Vec::with_capacity(page_cnt);
-      let mut transition_li = Vec::with_capacity(page_cnt);
+      let mut transition_li = Vec::with_capacity(if use_local { 0 } else { page_cnt });
       for (key, value) in page {
         let Some(holder) = decode_usage_owner(&value) else {
           return Err(Error::Config(Box::new(String::from(
             "malformed storage owner record",
           ))));
         };
-        transition_li.push(StorageTransition {
-          at_ms,
-          before: Some(StorageObject {
-            owner: UsageOwner {
+        if use_local {
+          self.runtime.local_usage.borrow_mut().record_storage_delta(
+            UsageOwner {
               user_id: holder.owner.map(UserId::new),
               ..*base
             },
-            byte: holder.byte,
-          }),
-          after: None,
-        });
+            at_ms,
+            -i128::from(holder.byte),
+          );
+        } else {
+          transition_li.push(StorageTransition {
+            at_ms,
+            before: Some(StorageObject {
+              owner: UsageOwner {
+                user_id: holder.owner.map(UserId::new),
+                ..*base
+              },
+              byte: holder.byte,
+            }),
+            after: None,
+          });
+        }
         owner_key_li.push(key);
       }
       if !owner_key_li.is_empty() {
         self.delete_owner_key_li(&owner_key_li, budget).await?;
-        self.submit_storage_transition_li(transition_li);
+        if use_local {
+          if self.runtime.local_usage.borrow().should_flush() {
+            self.flush_local_usage();
+          }
+        } else {
+          self.submit_storage_transition_li(transition_li);
+        }
       }
       if !full_page {
         break;
@@ -576,6 +598,15 @@ impl<B: KvClient> EngineCtx<B> {
     auth: &SessionIdentity,
     commit_ts: u64,
   ) {
+    if self.has_usage_output() {
+      self.record_local_storage_usage(
+        auth.org_id,
+        auth.db_id,
+        usage,
+        tso_physical_ms(commit_ts),
+      );
+      return;
+    }
     let base = UsageOwner {
       org_id: auth.org_id,
       engine: EngineKind::Pg,

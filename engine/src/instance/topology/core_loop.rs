@@ -1,6 +1,12 @@
 use std::cell::RefCell;
 
-use super::*;
+use super::{
+  usage_batch::{
+    ShutdownDrain, drain_shutdown_workers, drain_usage_batch_mux, drain_usage_batch_mux_shutdown,
+    spawn_local_usage_flusher,
+  },
+  *,
+};
 use anydb_kv::GcLeaseStamp;
 use crate::{
   engine::drain_storage_rx,
@@ -20,6 +26,18 @@ const CORE_WATERMARK_SYNC_MS: u64 = 5;
 const CDC_IDLE_POLL_MS: u64 = 50;
 /// Minimum interval between lease writes triggered solely by `active_oldest` drift.
 const ACTIVE_OLDEST_SYNC_MS: u64 = 1_000;
+
+/// Flushes local usage, node core state, and signals completion on exit.
+async fn finish_sql_core<B: KvClient>(
+  engine: &EngineCtx<B>,
+  core_slot: impl Sized,
+  done: &mut DoneTx,
+) {
+  engine.flush_local_usage_shutdown().await;
+  engine.flush_core_exit().await;
+  drop(core_slot);
+  send_done(done).await;
+}
 
 /// Notifies the Infra core that this SQL worker finished.
 async fn send_done(done: &mut DoneTx) {
@@ -82,11 +100,12 @@ where
   };
   let core_slot = engine.register_worker_node_core(ctx.core_idx, channel.report.clone(), summary_rx);
   engine.set_usage_sink(channel.usage.sink());
+  if let Some(batch_tx) = channel.usage_batch.take() {
+    engine.set_local_usage_tx(batch_tx);
+  }
   engine.set_storage_transition_tx(channel.storage.clone());
   if let Err(err) = pinned(|| builder::bootstrap_default_catalog(&engine)).await {
-    engine.flush_core_exit().await;
-    drop(core_slot);
-    send_done(&mut channel.done).await;
+    finish_sql_core(&engine, core_slot, &mut channel.done).await;
     return Err(err.to_string());
   }
   {
@@ -99,17 +118,13 @@ where
   let invalidation = match timeout(Duration::from_secs(5), endpoint_rx.recv()).await {
     Ok(Ok(endpoint)) => endpoint,
     Ok(Err(err)) => {
-      engine.flush_core_exit().await;
-      drop(core_slot);
-      send_done(&mut channel.done).await;
+      finish_sql_core(&engine, core_slot, &mut channel.done).await;
       return Err(format!(
         "Infra core closed the invalidation endpoint: {err}"
       ));
     }
     Err(_) => {
-      engine.flush_core_exit().await;
-      drop(core_slot);
-      send_done(&mut channel.done).await;
+      finish_sql_core(&engine, core_slot, &mut channel.done).await;
       return Err(String::from(
         "Infra core did not publish the invalidation endpoint",
       ));
@@ -119,6 +134,7 @@ where
   // at or after the feed's start timestamp, so no eager cluster scan is needed.
   let report_abort = AbortSource::new();
   let report_token = report_abort.token();
+  spawn_local_usage_flusher(Rc::clone(&engine), report_token.clone());
   {
     // The worker applies invalidations inside its own loop, so mirror its
     // watermark into the Infra core until this core exits.
@@ -141,9 +157,7 @@ where
   let exit_engine = Rc::clone(&engine);
   let outcome = worker(ctx.core_idx, engine, invalidation).await;
   report_abort.abort();
-  exit_engine.flush_core_exit().await;
-  drop(core_slot);
-  send_done(&mut channel.done).await;
+  finish_sql_core(&exit_engine, core_slot, &mut channel.done).await;
   outcome
 }
 
@@ -292,6 +306,10 @@ where
     .usage_recv
     .try_recv()
     .map_err(|_| String::from("usage receiver was not routed to the Infra core"))?;
+  let mut usage_batch_mux = input
+    .usage_batch_recv
+    .try_recv()
+    .map_err(|_| String::from("usage batch mux was not routed to the Infra core"))?;
   let mut storage_rx = input
     .storage_recv
     .try_recv()
@@ -557,6 +575,7 @@ where
     engine.report_applied_control_ts();
     drain_report_li(&report_rx, &engine, &coordinator, &mut lease_stamp).await;
     collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
+    drain_usage_batch_mux(&mut usage_batch_mux, &mut collector, &mut mirror);
     drain_storage_rx(&mut storage_rx, &mut collector.storage);
     let now_ms = unix_now_ms();
     // A busy usage ring may win the select on every tick. The feed must
@@ -732,43 +751,24 @@ where
   let shutdown_tok = shutdown_abort.token();
   // The stop signal can precede the last worker handoff. Drain while waiting
   // so a full ring cannot prevent the workers from completing.
-  let drain = async {
-    while done_cnt < input.worker_cnt {
-      match select(
-        input.done_mux.recv_async(),
-        collector.recv(TimeoutBudget::empty(), &shutdown_tok),
-      )
-      .await
-      {
-        Either::Left(Ok(())) => done_cnt += 1,
-        Either::Right(Ok(Some(slice))) => {
-          mirror(slice);
-          collector.ingest(slice);
-        }
-        Either::Right(Ok(None)) if !collector.is_closed() => {
-          if collector
-            .flush_with(
-              &usage_store,
-              usage_flush_budget(),
-              &shutdown_tok,
-              &mut mirror,
-            )
-            .await
-            .is_err()
-          {
-            return false;
-          }
-        }
-        _ => return false,
-      }
-    }
-    true
-  };
+  let drain = drain_shutdown_workers(
+    ShutdownDrain {
+      done_mux: &mut input.done_mux,
+      usage_batch_mux: &mut usage_batch_mux,
+      collector: &mut collector,
+      usage_store: &usage_store,
+      abort: &shutdown_tok,
+      done_cnt: &mut done_cnt,
+      worker_cnt: input.worker_cnt,
+    },
+    &mut mirror,
+  );
   if matches!(
     timeout(Duration::from_millis(USAGE_FLUSH_TIMEOUT_MS), drain).await,
     Ok(true)
   ) {
     drain_storage_rx(&mut storage_rx, &mut collector.storage);
+    drain_usage_batch_mux_shutdown(&mut usage_batch_mux, &mut collector, &mut mirror);
     collector.finish_input(&mut mirror);
   } else {
     log::warn!("anydb: incomplete worker drain; keeping the last confirmed hour");

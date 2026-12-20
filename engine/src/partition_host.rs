@@ -208,7 +208,14 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
     let (mut cursor, stop) = store.row_span(None, None);
     let mut matched = 0_u64;
     loop {
-      let pair_li = txn.scan(&cursor, &stop, MATCH_SCAN_PAGE).await?;
+      let pair_li = txn
+        .scan_scoped(
+          (meta.phys_table_id, meta.scope_id),
+          (&cursor, &stop),
+          MATCH_SCAN_PAGE,
+          false,
+        )
+        .await?;
       let page_len = pair_li.len();
       let Some(mut last_key) = pair_li.last().map(|(key, _)| key.clone()) else {
         break;

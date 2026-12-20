@@ -81,7 +81,7 @@ use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginRegistry, PluginSet, Pl
 use anydb_runtime::{AnyDbConfig, Error, Result, RuntimeMetric};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use anydb_trigger::{Event, Level, Timing};
-use anydb_usage::{TiKvUsageStore, UsageSink};
+use anydb_usage::{LocalUsageMap, TiKvUsageStore, UsageSink};
 pub(crate) use auth_lookup::{
   DbLookupKey, OrgSnapshot, StartupRoleReject, role_can_access_db, role_member_pair_li,
   startup_role_diag, validate_startup_role,
@@ -95,6 +95,9 @@ pub use invalidation::{RuntimeInvalidation, UserRevoke};
 pub(crate) use org_cache::{PgDbAuth, PgRoleDefault};
 pub use provision::PgProvision;
 pub(crate) use sidecar_reconcile::SidecarKeyReconcileReq;
+pub(crate) use plane::{
+  LOCAL_USAGE_BATCH_RING_CAP, LOCAL_USAGE_FLUSH_INTERVAL_MS, LocalUsageTx,
+};
 pub(crate) use storage_usage::{
   IndexUsageSyncReq, SidecarKind, SidecarReconcileReq, StorageTransitionBatch, StorageTransitionRx,
   StorageTransitionTx, drain_storage_rx,

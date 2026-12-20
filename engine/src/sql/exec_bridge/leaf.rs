@@ -203,8 +203,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
       if check_plan_table_priv_with_transition_in(
         &engine_rc, &auth, Some(catalog.as_ref()), &sub_plan, transition_table_map.as_deref(), backend_pid,
       ).is_err() { continue; }
-      let _ = prune_columns(&mut sub_plan);
-      let _ = OptimizerPipeline::fold_constants_with_policy(&mut sub_plan, dialect_policy::<PgDialect>());
+      let _ = OptimizerPipeline::optimize_logical(&mut sub_plan, dialect_policy::<PgDialect>());
       let Ok(exec) = compile_plan_rc_with_spi(
         ctx, Rc::new(sub_plan), param_li,
         PlanCompileCfg {

@@ -334,6 +334,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
   /// The return value counts billable slices; a non-billable internal delta is
   /// observed but never consumes the drain quota.
   pub fn compact_usage(&mut self) -> u64 {
+    self.engine.flush_local_usage();
     self.drain_storage_transitions();
     let engine = Rc::clone(&self.engine);
     let rollup = Rc::clone(&self.usage_rollup);
@@ -362,6 +363,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
   /// Persists every pending usage bucket while mirroring each freshly drained
   /// slice into the observable rollup and the per-core committed map.
   async fn flush_usage_store(&mut self, force: bool) -> Result<usize> {
+    self.engine.flush_local_usage();
     self.drain_storage_transitions();
     let engine = Rc::clone(&self.engine);
     let rollup = Rc::clone(&self.usage_rollup);

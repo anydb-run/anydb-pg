@@ -378,17 +378,16 @@ pub(in super::super) async fn ref_match<B: KvClient>(
     let Some(stop) = strinc(&start) else {
       return Ok(None);
     };
-    if txn.isolation().is_serializable() {
-      txn
-        .track_range_epoch(child_meta.phys_table_id, child_meta.scope_id, &start, &stop)
-        .await
-        .map_err(store_error_diag)?;
-    }
     // A row handle is unique inside a table, so at most one index entry can
     // match `exclude_handle`; requesting 2 entries finds any other child row.
     let limit = if exclude_handle.is_some() { 2 } else { 1 };
     let pair_li = txn
-      .scan(&start, &stop, limit)
+      .scan_scoped(
+        (child_meta.phys_table_id, child_meta.scope_id),
+        (&start, &stop),
+        limit,
+        false,
+      )
       .await
       .map_err(store_error_diag)?;
     for (key, value) in pair_li {

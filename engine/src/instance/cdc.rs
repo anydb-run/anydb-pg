@@ -8,8 +8,16 @@
 use core::result::Result as CoreResult;
 use std::rc::Rc;
 
-use anydb_base::{KeyspaceSlot, Tso};
-use anydb_catalog::{CatalogInvalidation, SYS_AUTOID, table_boundary};
+use anydb_admin_core::{
+  SYS_ADMIN_ACCOUNT_FROZEN, SYS_ADMIN_GROUP, SYS_ADMIN_GROUP_ORG, SYS_ADMIN_GROUP_USER,
+  SYS_ADMIN_ORG_WEIGHT, TiKvAdminPlane,
+  key::{
+    parse_frozen_key, parse_group_key, parse_group_org_key, parse_group_user_key,
+    parse_org_weight_key,
+  },
+};
+use anydb_base::{KeyspaceSlot, OrgId, Tso, UserId, cpu::GroupCache};
+use anydb_catalog::{CatalogInvalidation, SYS_AUTOID, table_boundary, table_id_of};
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, DEFAULT_PENDING_CAP, InvalidationKey, PipelineCfg, WatchRouter,
 };
@@ -115,6 +123,14 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
         .with_key_range(
           table_boundary(SYS_AUTOID),
           table_boundary(SYS_AUTOID.saturating_add(1)),
+        )
+        .with_key_range(
+          table_boundary(SYS_ADMIN_GROUP),
+          table_boundary(SYS_ADMIN_ACCOUNT_FROZEN.saturating_add(1)),
+        )
+        .with_key_range(
+          table_boundary(SYS_ADMIN_ORG_WEIGHT),
+          table_boundary(SYS_ADMIN_ORG_WEIGHT.saturating_add(1)),
         );
       cfg.filter_loop = false;
       cfg.old_value = false;
@@ -230,17 +246,64 @@ pub(crate) fn drain_source_invalidation<B: KvClient>(
   Ok(())
 }
 
-/// Feeds committed node-lease rows to the DDL convergence watchers.
+/// Feeds committed node-lease and admin control-plane rows (208..=211, 215)
+/// to local watchers and policy/frozen caches.
 pub(crate) fn apply_node_lease_change_li<B: KvClient>(
   engine: &EngineCtx<B>,
   change_li: &[CdcChange],
 ) {
+  apply_admin_change_li(engine, change_li);
   let Ok(executor) = engine.ddl_executor() else {
     return;
   };
   for change in change_li {
     if let Err(err) = executor.apply_node_lease_change(change) {
       log::warn!("anydb: node lease event apply failed: {err}");
+    }
+  }
+}
+
+/// Applies committed frozen-account (211) and CPU policy (208/209/210/215) CDC
+/// rows onto this core's caches.
+pub(crate) fn apply_admin_change_li<B: KvClient>(engine: &EngineCtx<B>, change_li: &[CdcChange]) {
+  for change in change_li {
+    let Some(table_id) = table_id_of(&change.key) else {
+      continue;
+    };
+    match table_id {
+      SYS_ADMIN_ACCOUNT_FROZEN => {
+        if let Some(part) = parse_frozen_key(&change.key) {
+          TiKvAdminPlane::<B>::invalidate_frozen_local();
+          engine.set_account_frozen_cached(
+            OrgId::new(part.org_id),
+            part.login,
+            change.value.is_some(),
+          );
+        }
+      }
+      SYS_ADMIN_GROUP => {
+        if let Some(group_id) = parse_group_key(&change.key) {
+          TiKvAdminPlane::<B>::invalidate_group_def_local(group_id);
+        } else {
+          TiKvAdminPlane::<B>::invalidate_group_defs_local();
+        }
+      }
+      SYS_ADMIN_GROUP_ORG => {
+        if let Some((org_id, _)) = parse_group_org_key(&change.key) {
+          GroupCache::invalidate_org_local(OrgId::new(org_id));
+        }
+      }
+      SYS_ADMIN_GROUP_USER => {
+        if let Some((org_id, user_id, _)) = parse_group_user_key(&change.key) {
+          GroupCache::invalidate_user_local(OrgId::new(org_id), UserId::new(user_id));
+        }
+      }
+      SYS_ADMIN_ORG_WEIGHT => {
+        if let Some(org_id) = parse_org_weight_key(&change.key) {
+          GroupCache::invalidate_org_local(OrgId::new(org_id));
+        }
+      }
+      _ => {}
     }
   }
 }

@@ -1,11 +1,23 @@
 //! Targeted `_sys` and `_pg` authentication cache lookups.
 
-use std::rc::Rc;
+use core::{
+  future::{Future, poll_fn},
+  pin::pin,
+  task::Poll,
+};
+use std::{rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, OrgId, RoleId, TimeoutBudget};
-use anydb_kv::KvClient;
-use anydb_runtime::Result as RuntimeResult;
+use anydb_base::{DatabaseId, EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, Tso};
+use anydb_kv::{GetReq, KvClient, ReadMode, ScanReq};
+use anydb_org::{
+  DbGrant, Error as OrgError, OrgMeta, OrgMetaRow, OrgRole, RoleMember, UserRecord,
+  grant_org_prefix, org_key, org_role_main_prefix, org_role_member_org_prefix,
+  org_role_member_rev_prefix, parse_grant_key, user_org_prefix,
+};
+use anydb_runtime::{Error as RuntimeError, Result as RuntimeResult};
+use anydb_tuple::PREFIX_LEN;
 use hipstr::LocalHipStr;
+use ihash::HashSet;
 
 use super::{
   payload::{
@@ -18,6 +30,16 @@ use crate::engine::{EngineCtx, PRIV_DB_CONNECT, PgDbAuth, PgRoleDefault};
 
 /// Bounded reload attempts when a concurrent invalidation lands across an await.
 const AUTH_RELOAD_RETRY: u32 = 3;
+/// Forward membership row tag inside `SYS_ORG_ROLE`.
+const ROLE_MEMBER_TAG: u8 = b'm';
+/// Reverse membership row tag inside `SYS_ORG_ROLE`.
+const ROLE_MEMBER_REV_TAG: u8 = b'x';
+/// Fixed byte length of a `(org, tag, engine, role, member)` key.
+const ROLE_MEMBER_KEY_LEN: usize = PREFIX_LEN + 8 + 1 + 1 + 8 + 8;
+/// Request source tag attached to `_sys` control-plane auth reads.
+const AUTH_READ_SOURCE: &str = "pg_org_auth";
+/// Maximum keys returned by one control-plane prefix scan.
+const AUTH_SCAN_LIMIT: u32 = u32::MAX;
 
 /// Targeted lookup key for a single `_pg` database.
 #[derive(Clone, Copy)]
@@ -25,8 +47,139 @@ pub(crate) enum DbLookupKey<'a> {
   Name(&'a str),
   Id(DatabaseId),
 }
+
+/// Polls five futures concurrently on the current task without spawning.
+async fn join5<T0, T1, T2, T3, T4, F0, F1, F2, F3, F4>(
+  f0: F0,
+  f1: F1,
+  f2: F2,
+  f3: F3,
+  f4: F4,
+) -> (T0, T1, T2, T3, T4)
+where
+  F0: Future<Output = T0>,
+  F1: Future<Output = T1>,
+  F2: Future<Output = T2>,
+  F3: Future<Output = T3>,
+  F4: Future<Output = T4>,
+{
+  let (mut f0, mut f1, mut f2, mut f3, mut f4) = (pin!(f0), pin!(f1), pin!(f2), pin!(f3), pin!(f4));
+  let (mut r0, mut r1, mut r2, mut r3, mut r4) = (None, None, None, None, None);
+  poll_fn(|cx| {
+    if r0.is_none()
+      && let Poll::Ready(v) = f0.as_mut().poll(cx)
+    {
+      r0 = Some(v);
+    }
+    if r1.is_none()
+      && let Poll::Ready(v) = f1.as_mut().poll(cx)
+    {
+      r1 = Some(v);
+    }
+    if r2.is_none()
+      && let Poll::Ready(v) = f2.as_mut().poll(cx)
+    {
+      r2 = Some(v);
+    }
+    if r3.is_none()
+      && let Poll::Ready(v) = f3.as_mut().poll(cx)
+    {
+      r3 = Some(v);
+    }
+    if r4.is_none()
+      && let Poll::Ready(v) = f4.as_mut().poll(cx)
+    {
+      r4 = Some(v);
+    }
+    if r0.is_some() && r1.is_some() && r2.is_some() && r3.is_some() && r4.is_some() {
+      match (r0.take(), r1.take(), r2.take(), r3.take(), r4.take()) {
+        (Some(v0), Some(v1), Some(v2), Some(v3), Some(v4)) => Poll::Ready((v0, v1, v2, v3, v4)),
+        _ => Poll::Pending,
+      }
+    } else {
+      Poll::Pending
+    }
+  })
+  .await
+}
+
+fn decode_u64_at(key: &[u8], off: usize) -> Option<u64> {
+  let raw: [u8; 8] = key.get(off..off + 8)?.try_into().ok()?;
+  Some(u64::from_be_bytes(raw))
+}
+
+fn parse_pg_member_edge(key: &[u8], expected_tag: u8) -> Option<(OrgId, RoleId, RoleId)> {
+  if key.len() != ROLE_MEMBER_KEY_LEN || key[PREFIX_LEN + 8] != expected_tag {
+    return None;
+  }
+  if EngineKind::from_tag(key[PREFIX_LEN + 9]) != Some(EngineKind::Pg) {
+    return None;
+  }
+  let org_id = OrgId::new(decode_u64_at(key, PREFIX_LEN)?);
+  let first = RoleId::new(decode_u64_at(key, PREFIX_LEN + 10)?);
+  let second = RoleId::new(decode_u64_at(key, PREFIX_LEN + 18)?);
+  Some((org_id, first, second))
+}
+
+async fn scan_sys_prefix<B: KvClient>(
+  backend: &B,
+  prefix: Vec<u8>,
+  ts: u64,
+  budget: TimeoutBudget,
+) -> RuntimeResult<Vec<(Vec<u8>, Vec<u8>)>> {
+  let (begin, end_opt) = PrefixRange::new(&prefix).into_bound();
+  let end = end_opt.unwrap_or_default();
+  Ok(
+    backend
+      .scan(ScanReq {
+        begin,
+        end,
+        limit: AUTH_SCAN_LIMIT,
+        ts,
+        mode: ReadMode::Leader,
+        busy_threshold_ms: 0,
+        not_fill_cache: false,
+        request_source: AUTH_READ_SOURCE.into(),
+        budget,
+        now: Instant::now(),
+      })
+      .await?,
+  )
+}
+
+async fn get_sys_org_meta<B: KvClient>(
+  backend: &B,
+  org_id: OrgId,
+  ts: u64,
+  budget: TimeoutBudget,
+) -> RuntimeResult<Option<OrgMeta>> {
+  let mut val_li = backend
+    .get(GetReq {
+      key_li: vec![org_key(org_id)],
+      ts,
+      mode: ReadMode::Leader,
+      budget,
+      now: Instant::now(),
+      request_source: Some(AUTH_READ_SOURCE.into()),
+    })
+    .await?;
+  match val_li.pop().flatten() {
+    Some(raw) => {
+      let meta = OrgMetaRow::decode(&raw)
+        .map_err(|err| RuntimeError::Org(Box::new(err)))?
+        .meta;
+      Ok(Some(meta))
+    }
+    None => Ok(None),
+  }
+}
+
 impl<B: KvClient> EngineCtx<B> {
   /// Returns the cached `_sys` role and membership snapshot of one org.
+  ///
+  /// Concurrent cold misses coalesce through `SingleFlight`, and each load
+  /// issues exactly one PD TSO followed by five concurrent `_sys` reads
+  /// scoped to `EngineKind::Pg` roles.
   ///
   /// # Errors
   ///
@@ -39,44 +192,153 @@ impl<B: KvClient> EngineCtx<B> {
     if let Some(snapshot) = self.inval.org_cache.borrow_mut().get_sys(org_id) {
       return Ok(snapshot);
     }
-    let store = self.org_store()?;
+    let flight = Rc::clone(&self.inval.org_cache.borrow().sys_flight);
     let mut latest = None;
     for _ in 0..AUTH_RELOAD_RETRY {
+      if let Some(snapshot) = self.inval.org_cache.borrow_mut().get_sys(org_id) {
+        return Ok(snapshot);
+      }
+      let Some(lead) = flight.enter(org_id) else {
+        flight.wait(&org_id).await;
+        if let Some(snapshot) = self.inval.org_cache.borrow_mut().get_sys(org_id) {
+          return Ok(snapshot);
+        }
+        continue;
+      };
       let observed = self.inval.org_cache.borrow().observe_sys(org_id);
-      let role_li = store.list_role_li(org_id, budget).await?;
-      let role_member_li = store.list_role_member_li(org_id, budget).await?;
-      let user_li = store.list_user_li(org_id, budget).await?;
-      let grant_li = store.list_grant_li(org_id, budget).await?;
-      let snapshot = Rc::new(OrgSnapshot::from_sys(
-        role_li,
-        role_member_li,
-        user_li,
-        grant_li,
-      ));
-      if self.inval.org_cache.borrow_mut().insert_sys_if_fresh(
+      let loaded = self.load_org_snapshot_once(org_id, budget).await;
+      let snapshot = match loaded {
+        Ok(snap) => Rc::new(snap),
+        Err(err) => {
+          drop(lead);
+          return Err(err);
+        }
+      };
+      let installed = self.inval.org_cache.borrow_mut().insert_sys_if_fresh(
         org_id,
         Rc::clone(&snapshot),
         observed,
-      ) {
+      );
+      drop(lead);
+      if installed {
         return Ok(snapshot);
       }
       latest = Some(snapshot);
     }
     match latest {
       Some(snapshot) => Ok(snapshot),
-      None => {
-        let role_li = store.list_role_li(org_id, budget).await?;
-        let role_member_li = store.list_role_member_li(org_id, budget).await?;
-        let user_li = store.list_user_li(org_id, budget).await?;
-        let grant_li = store.list_grant_li(org_id, budget).await?;
-        Ok(Rc::new(OrgSnapshot::from_sys(
-          role_li,
-          role_member_li,
-          user_li,
-          grant_li,
-        )))
+      None => Ok(Rc::new(self.load_org_snapshot_once(org_id, budget).await?)),
+    }
+  }
+
+  /// Loads one org's PG auth snapshot at a single PD TSO with concurrent scans.
+  async fn load_org_snapshot_once(
+    &self,
+    org_id: OrgId,
+    budget: TimeoutBudget,
+  ) -> RuntimeResult<OrgSnapshot> {
+    let backend = &self.store.sys_backend;
+    let read_ts = backend.tso().await?;
+    let (org_res, role_res, member_res, user_res, grant_res) = join5(
+      get_sys_org_meta(backend, org_id, read_ts, budget),
+      scan_sys_prefix(
+        backend,
+        org_role_main_prefix(org_id, EngineKind::Pg),
+        read_ts,
+        budget,
+      ),
+      scan_sys_prefix(backend, org_role_member_org_prefix(org_id), read_ts, budget),
+      scan_sys_prefix(backend, user_org_prefix(org_id), read_ts, budget),
+      scan_sys_prefix(backend, grant_org_prefix(org_id), read_ts, budget),
+    )
+    .await;
+    let org_meta = org_res?;
+    let mut role_li = Vec::new();
+    for (_, raw) in role_res? {
+      role_li.push(OrgRole::decode(&raw).map_err(|err| RuntimeError::Org(Box::new(err)))?);
+    }
+    let mut role_member_li = Vec::new();
+    for (key, raw) in member_res? {
+      let Some((key_org, role_id, member_id)) = parse_pg_member_edge(&key, ROLE_MEMBER_TAG) else {
+        continue;
+      };
+      if key_org != org_id {
+        return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
+      }
+      role_member_li.push(
+        RoleMember::decode_flag(key_org, EngineKind::Pg, role_id, member_id, &raw)
+          .map_err(|err| RuntimeError::Org(Box::new(err)))?,
+      );
+    }
+    let mut user_li = Vec::new();
+    for (_, raw) in user_res? {
+      user_li.push(UserRecord::decode(&raw).map_err(|err| RuntimeError::Org(Box::new(err)))?);
+    }
+    let mut grant_li = Vec::new();
+    for (key, raw) in grant_res? {
+      let Some((key_org, db_id, user_id)) = parse_grant_key(&key) else {
+        return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
+      };
+      if key_org != org_id || !raw.is_empty() {
+        return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
+      }
+      grant_li.push(DbGrant {
+        org_id,
+        db_id,
+        user_id,
+      });
+    }
+    grant_li.sort_unstable();
+    grant_li.dedup();
+    Ok(OrgSnapshot::from_sys(
+      org_meta,
+      Tso::new(read_ts),
+      role_li,
+      role_member_li,
+      user_li,
+      grant_li,
+    ))
+  }
+
+  /// Loads only the transitive PG role closure granted to `login_role_id`.
+  ///
+  /// Uses the reverse membership index `(org, 'x', pg, member, role)` at one
+  /// PD TSO so callers verifying a single login never scan unrelated roles.
+  ///
+  /// # Errors
+  ///
+  /// Returns the first `_sys` control-plane read failure.
+  pub async fn load_role_closure(
+    &self,
+    org_id: OrgId,
+    login_role_id: RoleId,
+    budget: TimeoutBudget,
+  ) -> RuntimeResult<HashSet<RoleId>> {
+    let backend = &self.store.sys_backend;
+    let read_ts = backend.tso().await?;
+    let mut visited = HashSet::default();
+    let mut queue = vec![login_role_id];
+    visited.insert(login_role_id);
+    while let Some(member_id) = queue.pop() {
+      let pair_li = scan_sys_prefix(
+        backend,
+        org_role_member_rev_prefix(org_id, EngineKind::Pg, member_id),
+        read_ts,
+        budget,
+      )
+      .await?;
+      for (key, _) in pair_li {
+        let Some((key_org, key_member, granted_id)) =
+          parse_pg_member_edge(&key, ROLE_MEMBER_REV_TAG)
+        else {
+          continue;
+        };
+        if key_org == org_id && key_member == member_id && visited.insert(granted_id) {
+          queue.push(granted_id);
+        }
       }
     }
+    Ok(visited)
   }
 
   /// Returns the resident `_sys` org snapshot without hitting storage.

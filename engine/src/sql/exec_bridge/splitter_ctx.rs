@@ -16,15 +16,17 @@ use anydb_tuple::{encode_tikv_column_default, is_tikv_table_scan_wire};
 
 use super::*;
 
-/// Builds the splitter context of one join leaf from the scan it contains.
-pub(super) fn build_splitter_ctx_for_leaf<B: KvClient>(
-  ctx: &BridgeCtx<'_, B>,
+/// Builds the splitter context of one leaf from the scan it contains using a
+/// catalog metadata lookup closure.
+pub(super) fn build_splitter_ctx_from_lookup(
   plan: &PlanRef<'_>,
   root: PlanId,
   param_value_li: &[OwnedDatum],
+  cop_cache: bool,
+  lookup: impl Fn(TableId) -> Option<TableMeta>,
 ) -> SplitterCtx {
   let mut out = SplitterCtx {
-    cop_cache: ctx.engine.backend.copr_cache_enabled(),
+    cop_cache,
     param_value_li: param_value_li.to_vec(),
     ..SplitterCtx::default()
   };
@@ -40,16 +42,17 @@ pub(super) fn build_splitter_ctx_for_leaf<B: KvClient>(
     *slot = true;
     match plan.node(id) {
       Some(PlanNode::Scan(scan)) => {
-        if let Ok(meta) = ctx.table_meta(scan.table_id) {
+        if let Some(meta) = lookup(scan.table_id) {
           out.tier_policy = meta.tier_policy;
-          out.index_meta = meta.index_li.first().cloned();
+          // A base-table scan carries no secondary index metadata.
+          out.index_meta = None;
           out.col_hint_li = scan_col_hint_li(plan, scan, &meta);
           out.table_scan_pushdown_ok = table_scan_pushdown_ok(plan, scan, &meta);
         }
         break;
       }
       Some(PlanNode::IndexScan(scan)) => {
-        if let Ok(meta) = ctx.table_meta(scan.table_id) {
+        if let Some(meta) = lookup(scan.table_id) {
           out.tier_policy = meta.tier_policy;
           out.index_meta = meta
             .index_li
@@ -65,6 +68,22 @@ pub(super) fn build_splitter_ctx_for_leaf<B: KvClient>(
     }
   }
   out
+}
+
+/// Builds the splitter context of one leaf from the scan it contains.
+pub(super) fn build_splitter_ctx_for_leaf<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
+  plan: &PlanRef<'_>,
+  root: PlanId,
+  param_value_li: &[OwnedDatum],
+) -> SplitterCtx {
+  build_splitter_ctx_from_lookup(
+    plan,
+    root,
+    param_value_li,
+    ctx.engine.backend.copr_cache_enabled(),
+    |table_id| ctx.table_meta(table_id).ok(),
+  )
 }
 
 /// Whether a base table scan's columns and historical defaults match TiKV's

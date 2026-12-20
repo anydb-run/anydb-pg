@@ -1,5 +1,6 @@
 //! DML target row discovery and partition remapping.
 
+use anydb_base::ScopeId;
 use anydb_exec::{PhysExec, ScanExec, TableScanExec};
 use anydb_kv::KvClient;
 
@@ -266,11 +267,12 @@ pub(crate) async fn scan_table_range_all<B: KvClient>(
   Ok(out)
 }
 
-/// Reads a raw key range through fixed-size pages.
+/// Reads a descriptor-scoped raw key range through fixed-size pages.
 ///
-/// `start` is inclusive and `stop` exclusive; an empty bound is unbounded.
+/// `start` is inclusive and `stop` exclusive.
 pub(crate) async fn scan_key_range_all<B: KvClient>(
   txn: &mut SqlTxn<B>,
+  target: (i64, Option<ScopeId>),
   start: &[u8],
   stop: &[u8],
 ) -> PgResult<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -278,7 +280,7 @@ pub(crate) async fn scan_key_range_all<B: KvClient>(
   let mut out = Vec::new();
   loop {
     let page_li = txn
-      .scan(&begin, stop, SCAN_PAGE)
+      .scan_scoped(target, (&begin, stop), SCAN_PAGE, false)
       .await
       .map_err(store_error_diag)?;
     let short = page_li.len() < SCAN_PAGE as usize;
@@ -446,19 +448,14 @@ async fn load_dml_target_row_li_pushdown<B: KvClient>(
   else {
     return Ok(None);
   };
-  if txn.isolation().is_serializable() {
-    txn
-      .track_range_epoch(
-        src_meta.phys_table_id,
-        src_meta.scope_id,
-        &idx_pick.start,
-        &idx_pick.stop,
-      )
-      .await
-      .map_err(store_error_diag)?;
-  }
   let spec = compile_index_spec(src_meta, &idx_pick.index)?;
-  let idx_pair_li = scan_key_range_all(txn, &idx_pick.start, &idx_pick.stop).await?;
+  let idx_pair_li = scan_key_range_all(
+    txn,
+    (src_meta.phys_table_id, src_meta.scope_id),
+    &idx_pick.start,
+    &idx_pick.stop,
+  )
+  .await?;
   let mut handle_li = Vec::with_capacity(idx_pair_li.len());
   let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(idx_pair_li.len());
   for (key, value) in idx_pair_li {

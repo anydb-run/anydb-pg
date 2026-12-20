@@ -126,7 +126,7 @@ mod transition;
 pub(crate) use dag::{pushdown_index_range, pushdown_row_span_li};
 pub(crate) use plan::{
   compile_plan_rc_with_spi, execute_query_plan, execute_query_plan_rc, execute_query_plan_with_cte,
-  prepare_exec_host,
+  prepare_exec_host, split_plan_leaves,
 };
 pub(crate) use transition::transition_scan_exec;
 

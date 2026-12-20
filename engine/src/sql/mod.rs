@@ -41,7 +41,7 @@ use anydb_base::{
   now_us,
 };
 use anydb_catalog::{SchemaFence, TableMeta};
-use anydb_engine_spi::{SessionIdentity, UsageSinkSpi};
+use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{DataChunk, UsageAccumulator};
 use anydb_expr::{EvalCtx, EvalEffect, cast_datum};
 use anydb_kv::{KvClient, TiKvClient};
@@ -70,8 +70,7 @@ use anydb_pg_server::notify::{
 use anydb_pg_sysview::{GucWrite, ReplicationSlotMeta, SequenceState};
 use anydb_plan::{
   BindContext, CatalogView, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta,
-  RoleContext, StmtKind, opt::prune_columns, plan_cache::normalize_sql, resolve_role_member,
-  rls::Cmd as RlsCmd,
+  RoleContext, StmtKind, plan_cache::normalize_sql, resolve_role_member, rls::Cmd as RlsCmd,
 };
 use anydb_plugin_spi::PluginScope;
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TxnOutcome};

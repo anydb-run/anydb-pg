@@ -31,7 +31,6 @@ use ihash::HashSet;
 
 pub(crate) use crate::engine::role_member_pair_li;
 use crate::{
-  catalog_store,
   engine::{
     DbLookupKey, EngineCtx, ObjAclKind, PRIV_DB_CONNECT, StartupRoleReject, normalize_db_name,
     role_can_access_db, startup_role_diag, validate_startup_role,
@@ -40,7 +39,7 @@ use crate::{
 };
 
 /// Org snapshots one worker core keeps resident in the org plane.
-const DEFAULT_ORG_CACHE_CAP: usize = 1_024;
+const DEFAULT_ORG_CACHE_CAP: usize = 16_384;
 
 /// Per-core org plane over the shared TiKV-backed `<prefix>_sys` store.
 pub type EmbedOrgPlane<B = TiKvClient> = OrgPlane<TiKvOrgStore<B>, TiKvOrgStore<B>>;
@@ -144,8 +143,6 @@ impl<B: KvClient> EngineCtx<B> {
     require_repl: bool,
     budget: TimeoutBudget,
   ) -> anydb_pg_proto::PgResult<Tso> {
-    // Keep the `catalog_store` re-export used without scanning all org DB ACLs.
-    let _ = catalog_store::load_org_acl_li_at::<B>;
     self
       .ensure_db_loaded(auth.org_id, auth.db_id, budget)
       .await
@@ -241,16 +238,13 @@ impl<B: KvClient> EngineCtx<B> {
       startup_role.as_ref().map(|(id, name)| (*id, name.as_str())),
     )
     .map_err(|reject| startup_role_diag(reject, auth.db_name.as_str()))?;
-    // SCRAM may span a suspension. Recheck once at admission, never per query.
-    let observed = self.inval.org_cache.borrow().observe_sys(auth.org_id);
-    let (org, admitted) = self
-      .org_store()
-      .map_err(engine_diag)?
-      .org_snapshot_at_read(auth.org_id, budget)
-      .await
-      .map_err(|err| engine_diag(err.into()))?;
-    if !self.inval.org_cache.borrow().is_sys_fresh(observed)
-      || org.is_none_or(|meta| meta.check_engine(EngineKind::Pg).is_err())
+    // Verify org engine access and revocation floor against the cached snapshot
+    // timestamp; CDC invalidation evicts `org_cache` before any revocation takes effect.
+    let admitted = snapshot.read_ts;
+    if snapshot
+      .org_meta
+      .as_ref()
+      .is_none_or(|meta| meta.check_engine(EngineKind::Pg).is_err())
       || !self.admission_allowed(auth.org_id, admitted)
     {
       return Err(pg_error(

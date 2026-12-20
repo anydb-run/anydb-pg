@@ -2,9 +2,9 @@
 
 use core::mem::size_of;
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, RoleScope, UserId};
+use anydb_base::{DatabaseId, EngineKind, RoleId, RoleScope, Tso, UserId};
 use anydb_catalog::DatabaseMeta;
-use anydb_org::{DbGrant, OrgRole, RoleMember, UserRecord};
+use anydb_org::{DbGrant, OrgMeta, OrgRole, RoleMember, UserRecord};
 use anydb_pg_err::{
   PgDiag, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_PARAMETER_VALUE,
   SQLSTATE_UNDEFINED_OBJECT,
@@ -23,6 +23,10 @@ use crate::engine::PUBLIC_ROLE_ID;
 /// lives exclusively in [`EngineCtx::ensure_org_dbs_loaded`] for `pg_database`.
 #[derive(Debug)]
 pub(crate) struct OrgSnapshot {
+  /// Organization metadata row observed at `read_ts`.
+  pub org_meta: Option<OrgMeta>,
+  /// Single PD TSO snapshot timestamp at which this entry was loaded.
+  pub read_ts: Tso,
   /// Live roles of the org.
   pub role_li: Vec<OrgRole>,
   /// Role membership edges of the org.
@@ -44,6 +48,8 @@ pub(crate) struct OrgSnapshot {
 impl OrgSnapshot {
   /// Builds one `_sys` role/membership snapshot and computes its byte footprint.
   pub(super) fn from_sys(
+    org_meta: Option<OrgMeta>,
+    read_ts: Tso,
     role_li: Vec<OrgRole>,
     role_member_li: Vec<RoleMember>,
     user_li: Vec<UserRecord>,
@@ -82,8 +88,17 @@ impl OrgSnapshot {
         ))
       })
       .collect();
-    let byte_cnt = snapshot_byte_cnt(&role_li, &role_member_li, &pg_pair_li, &user_li, &grant_li);
+    let byte_cnt = snapshot_byte_cnt(
+      org_meta.as_ref(),
+      &role_li,
+      &role_member_li,
+      &pg_pair_li,
+      &user_li,
+      &grant_li,
+    );
     Self {
+      org_meta,
+      read_ts,
       role_li,
       role_member_li,
       user_li,
@@ -132,6 +147,7 @@ impl OrgSnapshot {
 
 /// Estimates resident bytes of one `_sys` role/membership snapshot.
 fn snapshot_byte_cnt(
+  org_meta: Option<&OrgMeta>,
   role_li: &[OrgRole],
   role_member_li: &[RoleMember],
   pg_pair_li: &[(LocalHipStr<'static>, LocalHipStr<'static>)],
@@ -139,6 +155,9 @@ fn snapshot_byte_cnt(
   grant_li: &[DbGrant],
 ) -> usize {
   let mut total = size_of::<OrgSnapshot>();
+  if let Some(meta) = org_meta {
+    total += size_of::<OrgMeta>() + meta.name.len();
+  }
   for role in role_li {
     total += size_of::<OrgRole>()
       + role.name.len()

@@ -521,7 +521,7 @@ fn exact_storage_transition_tracks_commit_and_rollback() -> TestResult {
 }
 
 #[test]
-fn full_embedded_usage_ring_returns_control_to_the_consumer() -> TestResult {
+fn stalled_usage_ring_aggregates_locally_and_never_rejects_sql() -> TestResult {
   use anydb_usage::channel;
 
   MockRuntime::new()?.block_on(Box::pin(async {
@@ -529,27 +529,78 @@ fn full_embedded_usage_ring_returns_control_to_the_consumer() -> TestResult {
     let (org, db, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
+    let org_id = org.org_id;
+    let db_id = db.db_id;
+    let role_id = role.role_id;
     let (sink, mut collector) = channel(1);
+    let fill_sink = sink.clone_sink();
     engine.set_usage_sink(sink);
-    let mut session = EmbedSqlSession::new(engine, auth_lookup(org, db, role).identity);
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
     let budget = TimeoutBudget::empty();
     let abort = AbortSource::new().token();
-    for _ in 0..2 {
+    sql(
+      session
+        .execute_simple(
+          "CREATE TABLE usage_ok (id bigint primary key, v text)",
+          budget,
+          &abort,
+        )
+        .await,
+    )?;
+    for idx in 0..5_i64 {
       sql(session.execute_simple("SELECT 1", budget, &abort).await)?;
+      sql(
+        session
+          .execute_simple(
+            &format!("INSERT INTO usage_ok VALUES ({idx}, 'payload')"),
+            budget,
+            &abort,
+          )
+          .await,
+      )?;
     }
-    let err = session
-      .execute_simple("SELECT 2", budget, &abort)
-      .await
-      .err()
-      .ok_or("queue should be full")?;
-    assert!(err.message.contains("usage queue full"), "{err:?}");
-    let mut sent = 0;
-    collector.drain_limit_with(2, |s| sent += s.cpu_ns);
-    assert!(sent > 0);
-    sql(session.execute_simple("SELECT 3", budget, &abort).await)?;
-    let mut retried = 0;
-    collector.drain_limit_with(2, |s| retried += s.cpu_ns);
-    assert!(retried > 0);
+    // Fill the capacity-1 ring and verify subsequent SQL still succeeds with
+    // zero rollback and never returns "usage queue full".
+    let mut dummy = anydb_base::UsageSlice::new(
+      anydb_base::EngineKind::Pg,
+      1,
+      org_id,
+      db_id,
+      role_id,
+    );
+    dummy.sql_cpu_us = 1;
+    dummy.window_start_ms = 1_000;
+    assert!(anydb_engine_spi::UsageSinkSpi::record_slice(
+      &fill_sink, dummy
+    ));
+    let buffered_before = engine.local_usage_len();
+    assert!(buffered_before >= 1);
+    engine.flush_local_usage();
+    // Ring is full: batch stays buffered locally instead of failing SQL.
+    assert!(engine.local_usage_len() >= buffered_before);
+    sql(session.execute_simple("BEGIN", budget, &abort).await)?;
+    sql(
+      session
+        .execute_simple("INSERT INTO usage_ok VALUES (99, 'kept')", budget, &abort)
+        .await,
+    )?;
+    sql(session.execute_simple("COMMIT", budget, &abort).await)?;
+    sql(session.execute_simple("SELECT 2", budget, &abort).await)?;
+
+    // Drain the blocking slot, then flush once to observe batched totals.
+    let mut drained_cnt = 0_usize;
+    collector.drain_limit_with(1, |_| drained_cnt += 1);
+    assert_eq!(drained_cnt, 1);
+    engine.flush_local_usage();
+    assert_eq!(engine.local_usage_len(), 0);
+    let mut total_cpu_ns = 0_u64;
+    let mut batch_slice_cnt = 0_usize;
+    collector.drain_limit_with(8, |s| {
+      total_cpu_ns = total_cpu_ns.saturating_add(s.cpu_ns);
+      batch_slice_cnt += 1;
+    });
+    assert!(batch_slice_cnt >= 1);
+    assert!(total_cpu_ns > 0);
     Ok(())
   }))
 }

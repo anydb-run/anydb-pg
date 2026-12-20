@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{Error as BaseError, UserId};
+use anydb_base::UserId;
 use anydb_kv::KvClient;
 
 use super::{prelude::*, *};
@@ -14,17 +14,6 @@ mod guc;
 impl<B: KvClient> EmbedSqlSession<B> {
   /// Resolves the login's group CPU limit with the shared outage handling.
   async fn resolve_cpu_limit(&mut self) -> PgResult<Option<NonZeroU32>> {
-    // The embedded caller may drive the consumer on this same task. Never
-    // wait on its own full queue, and never mix the next hour into a retry.
-    if self.usage.retry_ms.is_some() && self.engine.runtime.usage_sink.borrow().is_some() {
-      self.take_usage(self.engine.node_id.get());
-      if self.usage.retry_ms.is_some() {
-        if self.txn.state != TransactionStatus::Idle {
-          pinned(|| self.abort_and_rollback()).await?;
-        }
-        return Err(diag::cpu_diag(BaseError::LimitExceeded("usage queue full")));
-      }
-    }
     let login = &self.identity.login_auth;
     let limit = self
       .engine
@@ -279,7 +268,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
       usage: UsagePlane {
         accum: UsageAccumulator::new(),
         cpu_ns: 0,
-        retry_ms: None,
         auto_id_fetch_cnt: 0,
       },
       sequence: Rc::new(RefCell::new(SequenceState::new())),
@@ -351,8 +339,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
     self.usage.auto_id_fetch_cnt
   }
 
-  /// Drains the billing slice accumulated since the previous call and reports
-  /// every non-zero delta through the worker sink.
+  /// Drains the billing slice accumulated since the previous call and folds
+  /// every non-zero delta into the worker core's local aggregation table.
   pub fn take_usage(&mut self, node_id: u64) -> UsageSlice {
     let delta = self
       .usage
@@ -372,22 +360,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
     slice.read_op_cnt = delta.processed_key_cnt;
     slice.processed_byte_cnt = delta.processed_byte_cnt;
     slice.write_byte_cnt = delta.write_byte_cnt;
-    // The reactor clock is cached. Long-idle sessions must not reuse the
-    // timestamp of their previous statement.
-    slice.window_start_ms = self.usage.retry_ms.unwrap_or_else(util::unix_now_ms);
-    if slice.is_zero()
-      || self
-        .engine
-        .runtime
-        .usage_sink
-        .borrow()
-        .as_ref()
-        .is_none_or(|sink| sink.record_slice(slice))
-    {
-      self.usage.cpu_ns = 0;
-      self.usage.retry_ms = None;
-    } else {
-      self.usage.retry_ms = Some(slice.window_start_ms);
+    slice.window_start_ms = util::unix_now_ms();
+    self.usage.cpu_ns = 0;
+    if !slice.is_zero() {
+      self.engine.record_local_usage_slice(slice);
     }
     self.env.metric.record_usage_flush();
     slice
@@ -439,7 +415,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
   }
 
   pub(super) fn flush_usage(&mut self) {
-    if self.engine.runtime.usage_sink.borrow().is_none() {
+    if !self.engine.has_usage_output() {
       return;
     }
     let _ = self.take_usage(self.engine.node_id.get());
