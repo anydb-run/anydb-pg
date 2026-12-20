@@ -114,22 +114,6 @@ pub fn compile_leaf_scan_dag(
   let mut prefix = pushdown.clone();
   prefix.exec_li = exec_li;
   prefix.output_offset_li = (0..u32::try_from(logical_cnt).unwrap_or(u32::MAX)).collect();
-  // A descending table scan has no TiKV DAG shape; an ascending scan is
-  // equivalent only when a `Sort` on this scan's unique consumption chain or
-  // a pushed `TopN` re-establishes the requested order.
-  let reordered = scan_has_sort_above(&plan, scan_id)
-    || prefix
-      .exec_li
-      .iter()
-      .any(|op| matches!(op, TiKvExec::TopN { .. }));
-  if let Some(TiKvExec::TableScan { desc, .. }) = prefix.exec_li.first_mut()
-    && *desc
-  {
-    if !reordered {
-      return Ok(None);
-    }
-    *desc = false;
-  }
   let compiled = compile_dag_plan::<PgDialect>(
     plan_rc.as_ref(),
     &prefix,
@@ -137,100 +121,6 @@ pub fn compile_leaf_scan_dag(
   )
   .map_err(exec_diag)?;
   Ok(Some((scan_id, compiled)))
-}
-
-/// Appends the child plans a query node consumes.
-fn push_plan_child_li(node: &PlanNode, out: &mut Vec<PlanId>) {
-  match node {
-    PlanNode::Join(join) => {
-      out.push(join.left);
-      out.push(join.right);
-    }
-    PlanNode::SetOp { left, right, .. } => {
-      out.push(*left);
-      out.push(*right);
-    }
-    PlanNode::Filter { input, .. }
-    | PlanNode::Project { input, .. }
-    | PlanNode::Sort { input, .. }
-    | PlanNode::Limit { input, .. }
-    | PlanNode::Distinct { input, .. }
-    | PlanNode::Lateral { input, .. }
-    | PlanNode::CteRef(input) => out.push(*input),
-    PlanNode::Aggregate(agg) => out.push(agg.input),
-    PlanNode::Window(window) => out.push(window.input),
-    _ => {}
-  }
-}
-
-/// Whether `scan_id` has a `Sort` ancestor on its unique consumption chain.
-///
-/// The walk starts at the main root and every subquery root, so an orphaned
-/// `Sort` left behind by sort elimination or an unrelated branch never
-/// qualifies. A shared or cyclic node stops the walk and reports `false`, so a
-/// descending scan is never rewritten on an unproven chain.
-fn scan_has_sort_above(plan: &PlanRef<'_>, scan_id: PlanId) -> bool {
-  let node_cnt = plan.node_li.len();
-  if scan_id.index() >= node_cnt {
-    return false;
-  }
-  let mut parent_of: Vec<Option<PlanId>> = vec![None; node_cnt];
-  let mut ambiguous = vec![false; node_cnt];
-  let mut seen = vec![false; node_cnt];
-  let mut stack: Vec<PlanId> = Vec::new();
-  let mut child_li: Vec<PlanId> = Vec::new();
-  let mut root_li: Vec<PlanId> = Vec::with_capacity(1 + plan.slot_li.len());
-  root_li.push(plan.root);
-  root_li.extend(plan.slot_li.iter().filter_map(|slot| match slot {
-    Slot::Subquery(reference) => Some(reference.plan),
-    _ => None,
-  }));
-  for root in root_li {
-    if root.index() >= node_cnt || seen[root.index()] {
-      continue;
-    }
-    stack.push(root);
-    while let Some(id) = stack.pop() {
-      if id.index() >= node_cnt || seen[id.index()] {
-        continue;
-      }
-      seen[id.index()] = true;
-      let Some(node) = plan.node(id) else {
-        continue;
-      };
-      child_li.clear();
-      push_plan_child_li(node, &mut child_li);
-      for &child in &child_li {
-        let index = child.index();
-        if index >= node_cnt {
-          continue;
-        }
-        match parent_of[index] {
-          None => parent_of[index] = Some(id),
-          Some(parent) if parent != id => ambiguous[index] = true,
-          Some(_) => {}
-        }
-        if !seen[index] {
-          stack.push(child);
-        }
-      }
-    }
-  }
-  let mut current = scan_id;
-  for _ in 0..node_cnt {
-    if ambiguous[current.index()] {
-      return false;
-    }
-    let Some(parent) = parent_of[current.index()] else {
-      return false;
-    };
-    match plan.node(parent) {
-      Some(PlanNode::Sort { .. }) => return true,
-      Some(_) => current = parent,
-      None => return false,
-    }
-  }
-  false
 }
 
 /// Builds the longest pushed prefix whose output shape matches the local scan.

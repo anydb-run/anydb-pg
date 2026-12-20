@@ -10,7 +10,7 @@ use std::{env, rc::Rc, time::Instant};
 use anydb_base::{EngineKind, LeaseOwnerId, TimeoutBudget, Tso};
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{ChangeWatcher, InvalidationKey, WatchWorker};
-use anydb_ddl::{GcAdvance, GcQueue, GcRun};
+use anydb_ddl::{GcAdvance, GcRun};
 use anydb_engine_spi::UsageSinkSpi;
 use anydb_kv::{GcCoordinator, KvClient, TiKvClient};
 use anydb_plugin_spi::PluginSet;

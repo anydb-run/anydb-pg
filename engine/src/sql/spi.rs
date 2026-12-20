@@ -3,6 +3,7 @@
 use core::cell::Cell;
 
 use anydb_kv::KvClient;
+use anydb_pg_proto::{SimpleStreamChunk, SimpleStreamStart};
 use anydb_pg_server::WireCpuSpi;
 use hio_sync::AbortSource;
 
@@ -10,6 +11,7 @@ use super::{prelude::*, tier2::PlSelectDesc, *};
 
 mod pl_select;
 mod prepare;
+mod simple_stream;
 
 impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
   fn txn_status(&self) -> TransactionStatus {
@@ -96,6 +98,27 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
       result
     })
     .await
+  }
+
+  async fn execute_simple_stream<'s>(
+    &'s mut self,
+    sql: &str,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<SimpleStreamStart<'s>> {
+    self.execute_simple_stream_inner(sql, timeout, abort).await
+  }
+
+  async fn next_simple_chunk<'s>(
+    &'s mut self,
+    timeout: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<SimpleStreamChunk<'s>> {
+    self.next_simple_chunk_inner(timeout, abort).await
+  }
+
+  async fn abort_simple_stream(&mut self) {
+    self.reap_simple_stream().await;
   }
 
   async fn begin_simple_batch(

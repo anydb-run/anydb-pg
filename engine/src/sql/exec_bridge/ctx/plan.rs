@@ -137,6 +137,51 @@ pub(crate) struct FlatStreamOut<'a> {
   pub(crate) time_zone: TimeZoneSpec,
 }
 
+/// Flat-encodes one [`DataChunk`] directly into `out`, returning the added heap bytes.
+pub(crate) fn encode_chunk_into_flat(
+  chunk: &DataChunk,
+  out: &mut FlatStreamOut<'_>,
+) -> PgResult<usize> {
+  let out_col_cnt = out.col_ty_li.len();
+  let before_buf = out.buf.len();
+  let before_span = out.span_li.len();
+  out
+    .span_li
+    .reserve(chunk.row_len().saturating_mul(out_col_cnt));
+  for row in 0..chunk.row_len() {
+    for i in 0..out_col_cnt {
+      let Some(val) = chunk.datum(row, i).filter(|value| !value.is_null()) else {
+        out.span_li.push((FLAT_NULL_START, 0));
+        continue;
+      };
+      let ty = out.col_ty_li.get(i).copied().unwrap_or(SqlType::Unknown);
+      let fmt = out.col_fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
+      let start = out.buf.len();
+      encode_row_cell_into(out.buf, val, ty, fmt, Some(&out.time_zone))?;
+      let len = out.buf.len() - start;
+      let start = u32::try_from(start)
+        .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat result exceeds 4 GiB"))?;
+      let len = u32::try_from(len)
+        .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat cell exceeds 4 GiB"))?;
+      out.span_li.push((start, len));
+    }
+    out.row_cnt = out.row_cnt.saturating_add(1);
+  }
+  Ok(
+    out
+      .buf
+      .len()
+      .saturating_sub(before_buf)
+      .saturating_add(
+        out
+          .span_li
+          .len()
+          .saturating_sub(before_span)
+          .saturating_mul(size_of::<(u32, u32)>()),
+      ),
+  )
+}
+
 /// Compiles and pulls a query plan, flat-encoding each `DataChunk` directly
 /// into `out` and dropping the chunk before pulling the next one.
 ///
@@ -207,49 +252,12 @@ pub(crate) async fn execute_query_plan_flat_rc<B: KvClient>(
     if let Some(host) = sys_host {
       exec_ctx = exec_ctx.with_sys_host(host);
     }
-    let out_col_cnt = out.col_ty_li.len();
     let mut mem_guard = exec_ctx.reserve_mem(0).map_err(exec_diag)?;
     while let Some(chunk) = next_chunk_fut(&mut exec, &mut exec_ctx)
       .await
       .map_err(exec_diag)?
     {
-      let before_buf = out.buf.len();
-      let before_span = out.span_li.len();
-      out.span_li.reserve(chunk.row_len().saturating_mul(out_col_cnt));
-      for row in 0..chunk.row_len() {
-        for i in 0..out_col_cnt {
-          let Some(val) = chunk.datum(row, i).filter(|value| !value.is_null()) else {
-            out.span_li.push((FLAT_NULL_START, 0));
-            continue;
-          };
-          let ty = out.col_ty_li.get(i).copied().unwrap_or(SqlType::Unknown);
-          let fmt = out
-            .col_fmt_li
-            .get(i)
-            .copied()
-            .unwrap_or(FormatCode::Text);
-          let start = out.buf.len();
-          encode_row_cell_into(out.buf, val, ty, fmt, Some(&out.time_zone))?;
-          let len = out.buf.len() - start;
-          let start = u32::try_from(start)
-            .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat result exceeds 4 GiB"))?;
-          let len = u32::try_from(len)
-            .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat cell exceeds 4 GiB"))?;
-          out.span_li.push((start, len));
-        }
-        out.row_cnt = out.row_cnt.saturating_add(1);
-      }
-      let added = out
-        .buf
-        .len()
-        .saturating_sub(before_buf)
-        .saturating_add(
-          out
-            .span_li
-            .len()
-            .saturating_sub(before_span)
-            .saturating_mul(size_of::<(u32, u32)>()),
-        );
+      let added = encode_chunk_into_flat(&chunk, out)?;
       mem_guard
         .grow(added)
         .map_err(|_| exec_diag(ExecError::WorkMemExceeded))?;

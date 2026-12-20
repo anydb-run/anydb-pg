@@ -47,24 +47,14 @@ struct SnapshotReg {
 
 impl<B: KvClient> EngineCtx<B> {
   /// Returns the durable incarnation generation of this node for the process.
+  ///
+  /// The generation is bumped once at process initialization and cached locally
+  /// thereafter so periodic lease heartbeats avoid extra TSO/Get round trips.
   pub(crate) async fn ensure_node_generation(&self, budget: TimeoutBudget) -> Result<u64> {
-    let node_id = self.node_id.get();
     if let Some(generation) = self.cached_node_generation().await {
-      let ts = self
-        .store
-        .tso
-        .tso()
-        .await
-        .map_err(Error::from)?;
-      let durable = self
-        .catalog
-        .kv
-        .get_node_generation_at(node_id, ts, budget)
-        .await?;
-      if durable == generation {
-        return Ok(generation);
-      }
+      return Ok(generation);
     }
+    let node_id = self.node_id.get();
     let bumped = self
       .catalog
       .kv

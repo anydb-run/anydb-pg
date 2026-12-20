@@ -1,5 +1,7 @@
 //! query portion of the active session state machine.
 
+use anydb_pg_proto::{SimpleStreamChunk, SimpleStreamStart};
+
 use super::{wire_mode::WireMode, *};
 
 /// Outcome of opening the implicit transaction of a simple batch.
@@ -223,18 +225,18 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     self.run_statement(sql, char_base).await
   }
 
-  /// Runs one SQL statement through the executor.
+  /// Runs one SQL statement through the executor, streaming large row sets chunk by chunk.
   pub(super) async fn run_statement(&mut self, sql: &str, char_base: u32) -> Result<Control> {
     let budget = self.timeout.statement_budget_now();
     let abort = self.cancel.token.clone();
     let raced = timeout::race(
-      self.session.execute_simple(sql, budget, &abort),
+      self.session.execute_simple_stream(sql, budget, &abort),
       budget,
       &abort,
     )
     .await;
     match raced {
-      timeout::Race::Done(Ok(out_li)) => {
+      timeout::Race::Done(Ok(SimpleStreamStart::Buffered(out_li))) => {
         let mut copy_out = false;
         let mut syncs_guc = false;
         for out in &out_li {
@@ -265,6 +267,25 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         self.refresh_timeout();
         self.sync_txn();
         Ok(Control::Continue)
+      }
+      timeout::Race::Done(Ok(SimpleStreamStart::Streaming {
+        col_li,
+        first_row_li,
+      })) => {
+        let sent_head = encode::send_row_description(&mut self.conn, &col_li);
+        drop(col_li);
+        if let Err(err) = sent_head {
+          drop(first_row_li);
+          self.session.abort_simple_stream().await;
+          return Err(err);
+        }
+        let sent_first = encode::send_row_stream(&mut self.conn, &first_row_li).await;
+        drop(first_row_li);
+        if let Err(err) = sent_first {
+          self.session.abort_simple_stream().await;
+          return Err(err);
+        }
+        self.stream_simple_tail(budget, &abort, char_base).await
       }
       timeout::Race::Done(Err(diag)) => {
         // During shutdown the executor's cooperative cancellation is reported
@@ -308,6 +329,88 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         self.rearm_cancel();
         self.sync_txn();
         Ok(Control::StopBatch)
+      }
+    }
+  }
+
+  /// Drains remaining chunks of an active simple-query stream.
+  ///
+  /// Any mid-stream failure aborts the server-side stream and emits a PG v3
+  /// `ErrorResponse` after the already transmitted `DataRow` frames.
+  async fn stream_simple_tail(
+    &mut self,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+    char_base: u32,
+  ) -> Result<Control> {
+    loop {
+      let raced = timeout::race(
+        self.session.next_simple_chunk(budget, abort),
+        budget,
+        abort,
+      )
+      .await;
+      match raced {
+        timeout::Race::Done(Ok(SimpleStreamChunk::Rows(row_li))) => {
+          let sent = encode::send_row_stream(&mut self.conn, &row_li).await;
+          drop(row_li);
+          if let Err(err) = sent {
+            self.session.abort_simple_stream().await;
+            return Err(err);
+          }
+        }
+        timeout::Race::Done(Ok(SimpleStreamChunk::End { row_li, cmd_tag })) => {
+          let sent_rows = encode::send_row_stream(&mut self.conn, &row_li).await;
+          let sent_cmd = sent_rows.and_then(|()| encode::send_command(&mut self.conn, &cmd_tag));
+          drop(row_li);
+          drop(cmd_tag);
+          sent_cmd?;
+          self.sync_guc_from_session()?;
+          self.refresh_timeout();
+          self.sync_txn();
+          return Ok(Control::Continue);
+        }
+        timeout::Race::Done(Err(diag)) => {
+          self.session.abort_simple_stream().await;
+          if self.shutdown_terminate().await? {
+            return Ok(Control::Close);
+          }
+          self.rearm_cancel();
+          encode::send_error(&mut self.conn, &query::offset_diag(*diag, char_base))?;
+          self.sync_txn();
+          return Ok(Control::StopBatch);
+        }
+        timeout::Race::Abort => {
+          self.session.abort_simple_stream().await;
+          if self.shutdown_terminate().await? {
+            return Ok(Control::Close);
+          }
+          self.mark_failed().await;
+          self.rearm_cancel();
+          encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
+          self.sync_txn();
+          return Ok(Control::StopBatch);
+        }
+        timeout::Race::Timeout(kind) => {
+          self.session.abort_simple_stream().await;
+          self.registry.abort(self.pid);
+          if kind.is_fatal() {
+            self.rollback().await;
+          } else {
+            self.mark_failed().await;
+          }
+          encode::send_diag(
+            &mut self.conn,
+            &timeout::timeout_diag(kind),
+            timeout::timeout_severity(kind),
+          )?;
+          if kind.is_fatal() {
+            return Ok(Control::Close);
+          }
+          self.rearm_cancel();
+          self.sync_txn();
+          return Ok(Control::StopBatch);
+        }
       }
     }
   }

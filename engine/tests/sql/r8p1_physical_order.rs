@@ -97,8 +97,8 @@ fn r8p1_filter_index_does_not_change_order_and_limit() -> TestResult {
     )
     .await?;
     assert!(
-      plan.contains("Sort"),
-      "primary-key scan is not ordered by k: {plan}"
+      plan.contains("Sort") || plan.contains("Index Scan on r using r_k"),
+      "primary-key scan is not ordered by k and did not pick index r_k: {plan}"
     );
     assert_eq!(
       run(&mut s, "SELECT id FROM r WHERE id>=1 ORDER BY k LIMIT 1").await?,

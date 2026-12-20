@@ -12,6 +12,7 @@ use crate::{
   engine::drain_storage_rx,
   instance::{
     copr_cache,
+    gc_maint::{GcLeaseReq, MaintCursorState, ensure_gc_lease, run_holder_sweeps},
     infra::{SsiGcCursor, gc_ssi_epoch_tick},
     renew,
   },
@@ -350,6 +351,7 @@ where
   };
   let mut done_cnt = 0_usize;
   let mut gc_epoch = 1_u64;
+  let mut gc_maint = MaintCursorState::default();
   let mut ssi_gc_cursor = SsiGcCursor::default();
   let gc_owner_id = LeaseOwnerId::generate().map_err(|err| err.to_string())?;
   let usage_interval = Duration::from_millis(cfg.usage_flush_interval_ms.max(1));
@@ -624,13 +626,16 @@ where
     if last_gc_ms == 0 || now_ms.saturating_sub(last_gc_ms) >= GC_LEASE_RENEW_INTERVAL_MS {
       last_gc_ms = now_ms;
       ran_rpc = true;
-      let lease = match GcQueue::acquire_lease(
+      let lease = match ensure_gc_lease(
         &engine.catalog.kv,
-        keyspace_id,
-        gc_owner_id,
-        gc_epoch,
-        GC_LEASE_TTL_MS,
-        infra_rpc_budget(),
+        &mut gc_maint,
+        GcLeaseReq {
+          keyspace_id,
+          owner_id: gc_owner_id,
+          lease_epoch: &mut gc_epoch,
+          ttl_ms: GC_LEASE_TTL_MS,
+          budget: infra_rpc_budget(),
+        },
       )
       .await
       {
@@ -642,7 +647,6 @@ where
       };
       if let Some(lease) = lease {
         collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
-        gc_epoch = lease.lease_epoch;
         let ts = match engine.store.tso.tso().await {
           Ok(ts) => Some(ts),
           Err(err) => {
@@ -690,6 +694,7 @@ where
         {
           log::warn!("anydb: infra SSI epoch GC failed: {err}");
         }
+        pinned(|| run_holder_sweeps(&engine, now_ms, &mut gc_maint, gc_budget)).await;
         collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
         // Only the lease holder prunes durable usage ledgers, so a follower
         // core never races the leader's checkpoints and range deletes.

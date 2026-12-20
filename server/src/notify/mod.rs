@@ -594,3 +594,61 @@ pub async fn gc_before_ts(
 ) -> Result<usize> {
   gc_before_bucket(store, org, db, notify_bucket(cutoff_ts)).await
 }
+
+/// Prefix covering every `(org, database)` row in `SYS_NOTIFY_LOG`.
+pub fn notify_log_prefix() -> Vec<u8> {
+  NOTIFY_CODE_PREFIX.to_vec()
+}
+
+/// Garbage-collects at most `page_limit` rows across all `(org, db)` logs whose
+/// time bucket is strictly below `cutoff_bucket`, resuming from `cursor`.
+///
+/// Once a live bucket is encountered inside one `(org, db)` prefix, the cursor
+/// jumps directly to the next `(org, db)` prefix instead of scanning live rows.
+/// Returns `(deleted_cnt, next_cursor)`; `next_cursor` is `None` at table end.
+pub async fn gc_expired_page(
+  store: &mut impl NotifyLogStore,
+  cutoff_bucket: u64,
+  cursor: Option<&[u8]>,
+  page_limit: u32,
+) -> Result<(usize, Option<Vec<u8>>)> {
+  let table_prefix = notify_log_prefix();
+  let table_end = strinc(&table_prefix).unwrap_or_default();
+  let cur = match cursor {
+    Some(c) if c > table_prefix.as_slice() => c.to_vec(),
+    _ => table_prefix,
+  };
+  if !table_end.is_empty() && cur >= table_end {
+    return Ok((0, None));
+  }
+  let limit = page_limit.max(1);
+  let page = store.scan(&cur, &table_end, limit).await?;
+  let Some((last_key, _)) = page.last() else {
+    return Ok((0, None));
+  };
+  let mut deleted = 0_usize;
+  for (key, _) in &page {
+    let Some(parsed) = parse_notify_log_key(key) else {
+      continue;
+    };
+    if parsed.bucket < cutoff_bucket {
+      store.delete(key).await?;
+      deleted = deleted.saturating_add(1);
+      continue;
+    }
+    let db_prefix = notify_db_prefix(parsed.org, parsed.db);
+    let next_cursor = strinc(&db_prefix).filter(|next| table_end.is_empty() || next < &table_end);
+    return Ok((deleted, next_cursor));
+  }
+  if page.len() < limit as usize {
+    return Ok((deleted, None));
+  }
+  let mut next = last_key.clone();
+  next.push(0);
+  let next_cursor = if !table_end.is_empty() && next >= table_end {
+    None
+  } else {
+    Some(next)
+  };
+  Ok((deleted, next_cursor))
+}

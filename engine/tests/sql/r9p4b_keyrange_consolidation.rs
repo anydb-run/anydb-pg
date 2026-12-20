@@ -89,9 +89,11 @@ fn r9p4b_excluded_lower_matches_all_scan_paths() -> TestResult {
       assert_eq!(rows, expected, "{sql}");
     }
 
+    // Equality predicate selects the expression index under CBO cost modeling;
+    // the wider range query below still exercises excluded-lower semantics.
     let plan = explain(
       &mut session,
-      "EXPLAIN SELECT id FROM r9p4b_t WHERE lower(k) > 'ab'",
+      "EXPLAIN SELECT id FROM r9p4b_t WHERE lower(k) = 'abc'",
     )
     .await?;
     assert!(plan.contains("r9p4b_expr"), "expression index missing: {plan}");

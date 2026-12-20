@@ -134,7 +134,6 @@ impl<B: KvClient> EngineCtx<B> {
   /// Reads the cached node incarnation generation from the coordinator or local state.
   pub(crate) async fn cached_node_generation(&self) -> Option<u64> {
     let engine_key = engine_key_of(self);
-    let node_id = self.node_id.get();
     let remote: CoreResult<Option<u64>, CoreReportTx> =
       with_core_client_mut(engine_key, |slot| match slot {
         Some(CoreClient::Infra(infra)) => Ok(infra.coord.borrow().generation()),
@@ -146,7 +145,7 @@ impl<B: KvClient> EngineCtx<B> {
             .map_or_else(|| Err(worker.report_tx.clone()), |val| Ok(Some(val)))
         }
         Some(CoreClient::Local(local)) => Ok(local.generation),
-        None => Ok(with_standalone_gen(|tbl| tbl.get(&node_id).copied())),
+        None => Ok(with_standalone_gen(|tbl| tbl.get(&engine_key).copied())),
       });
     let report_tx = match remote {
       Ok(val) => return val,
@@ -166,7 +165,6 @@ impl<B: KvClient> EngineCtx<B> {
   /// Stores and reconciles a bumped node incarnation generation with the coordinator.
   pub(crate) async fn store_node_generation(&self, bumped: u64) -> u64 {
     let engine_key = engine_key_of(self);
-    let node_id = self.node_id.get();
     let remote: CoreResult<u64, CoreReportTx> =
       with_core_client_mut(engine_key, |slot| match slot {
         Some(CoreClient::Infra(infra)) => {
@@ -182,7 +180,7 @@ impl<B: KvClient> EngineCtx<B> {
           Ok(next)
         }
         None => Ok(with_standalone_gen(|tbl| {
-          let entry = tbl.entry(node_id).or_insert(bumped);
+          let entry = tbl.entry(engine_key).or_insert(bumped);
           *entry = (*entry).max(bumped);
           *entry
         })),
@@ -338,31 +336,11 @@ impl<B: KvClient> EngineCtx<B> {
       applied_control_ts: self.node_applied_control_ts(),
       oldest_active_start_ts: self.oldest_active_start_ts(),
     };
-    // Observe the TSO clock before the commit so the local proof checks can
-    // translate their wall clock into the clock that stamped the lease.
-    let tso_now = tso_physical_ms(self.store.tso.tso().await.map_err(Error::from)?);
-    self
-      .lease
-      .tso_wall_offset_ms
-      .set(tso_now as i64 - now_ms() as i64);
-    let current = self
+    let committed = self
       .catalog
       .kv
-      .get_node_lease(node_id.get(), budget)
+      .upsert_node_lease(template, NODE_LEASE_TTL_MS, budget)
       .await?;
-    let committed = if current.is_some() {
-      self
-        .catalog
-        .kv
-        .renew_node_lease(template, NODE_LEASE_TTL_MS, budget)
-        .await?
-    } else {
-      self
-        .catalog
-        .kv
-        .acquire_node_lease(template, NODE_LEASE_TTL_MS, budget)
-        .await?
-    };
     let Some(lease) = committed else {
       // Another incarnation owns a live lease for this node id or the CAS lost
       // the race, so no heartbeat was committed. The zero-RPC proof must expire
@@ -377,6 +355,13 @@ impl<B: KvClient> EngineCtx<B> {
         .retain(|lease| lease.node_id != node_id);
       return Ok(());
     };
+    // Derive the TSO physical timestamp stamped onto `lease` without issuing a
+    // second TSO RPC, keeping each heartbeat at 1 TSO + 1 Get + 1 CAS Put.
+    let tso_now = lease.expire_ts_ms.saturating_sub(NODE_LEASE_TTL_MS);
+    self
+      .lease
+      .tso_wall_offset_ms
+      .set(tso_now as i64 - now_ms() as i64);
     // A committed heartbeat is also the local lease observation: the zero-RPC
     // schema proof and the cluster view must see the value the store committed
     // without waiting for the next remote scan.

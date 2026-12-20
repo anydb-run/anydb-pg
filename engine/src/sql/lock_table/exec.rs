@@ -257,7 +257,7 @@ async fn check_read_lock_conflict<B: KvClient>(
 }
 
 /// Whether `stmt_id` is a `SELECT ... INTO` statement that creates a relation.
-fn select_has_into(parsed: &Parsed<'_>, stmt_id: StmtId) -> bool {
+pub(in crate::sql) fn select_has_into(parsed: &Parsed<'_>, stmt_id: StmtId) -> bool {
   let Stmt::Select(select) = parsed.stmt(stmt_id) else {
     return false;
   };

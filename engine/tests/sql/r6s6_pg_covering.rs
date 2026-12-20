@@ -168,7 +168,10 @@ impl KvClient for RecordingClient {
   }
 
   async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    if req.request_source.as_deref() != Some("internal_catalog") {
+    if !matches!(
+      req.request_source.as_deref(),
+      Some("internal_catalog" | "internal_stats")
+    ) {
       let base_cnt = req
         .key_li
         .iter()
@@ -182,7 +185,10 @@ impl KvClient for RecordingClient {
   }
 
   async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    if req.request_source.as_str() != "internal_catalog" {
+    if !matches!(
+      req.request_source.as_str(),
+      "internal_catalog" | "internal_stats"
+    ) {
       self.log.update(|m| {
         if Self::is_index_key(&req.begin) {
           m.index_scan_cnt = m.index_scan_cnt.saturating_add(1);
@@ -195,7 +201,10 @@ impl KvClient for RecordingClient {
   }
 
   async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    if req.request_source.as_str() != "internal_catalog" {
+    if !matches!(
+      req.request_source.as_str(),
+      "internal_catalog" | "internal_stats"
+    ) {
       self.log.update(|m| {
         if Self::is_index_key(&req.begin) {
           m.index_scan_cnt = m.index_scan_cnt.saturating_add(1);

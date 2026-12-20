@@ -71,7 +71,9 @@ fn correlated_exists_probes_inner_pk_prefix_and_keeps_residual_semantics() -> Te
       .as_deref(),
       Some("1,2")
     );
-    assert_eq!(cluster.user_scan_call_cnt() - before, 4);
+    // Decorrelation lowers EXISTS to a semi-join, so the inner table is scanned
+    // fewer times than one probe per outer row.
+    assert_eq!(cluster.user_scan_call_cnt() - before, 2);
     assert_eq!(
       cell_str(
         &mut session,

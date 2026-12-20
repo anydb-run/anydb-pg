@@ -103,7 +103,10 @@ impl KvClient for RecordingClient {
   }
 
   async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    if req.request_source.as_deref() != Some("internal_catalog") {
+    if !matches!(
+      req.request_source.as_deref(),
+      Some("internal_catalog" | "internal_stats")
+    ) {
       self.log.last_read_ts.set(req.ts);
       self
         .log
@@ -114,7 +117,10 @@ impl KvClient for RecordingClient {
   }
 
   async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    if req.request_source.as_str() != "internal_catalog" {
+    if !matches!(
+      req.request_source.as_str(),
+      "internal_catalog" | "internal_stats"
+    ) {
       self.log.last_read_ts.set(req.ts);
       self
         .log
@@ -125,7 +131,10 @@ impl KvClient for RecordingClient {
   }
 
   async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    if req.request_source.as_str() != "internal_catalog" {
+    if !matches!(
+      req.request_source.as_str(),
+      "internal_catalog" | "internal_stats"
+    ) {
       self.log.last_read_ts.set(req.ts);
       self
         .log

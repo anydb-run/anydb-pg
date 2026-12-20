@@ -11,4 +11,4 @@ mod collect;
 mod exec;
 mod state;
 
-pub(super) use self::collect::lock_savepoint_name;
+pub(super) use self::{collect::lock_savepoint_name, exec::select_has_into};

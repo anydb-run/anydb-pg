@@ -7,6 +7,7 @@ use cdc::CatalogFeed;
 mod builder;
 mod cdc;
 mod copr_cache;
+mod gc_maint;
 mod index_recovery;
 pub mod infra;
 mod renew;
@@ -236,6 +237,8 @@ pub struct AnyDbInstance<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: 
   gc_lease_epoch: u64,
   /// Streaming cursor retained across SSI epoch GC ticks.
   gc_ssi_cursor: infra::SsiGcCursor,
+  /// Low-frequency GC lease state and resumable cleanup cursors.
+  gc_maint: gc_maint::MaintCursorState,
   /// Process-unique GC lease holder nonce.
   gc_owner_id: LeaseOwnerId,
   /// Last timestamp (ms) when GC lease acquisition/drain ran.
@@ -383,6 +386,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       gc,
       gc_lease_epoch: 1,
       gc_ssi_cursor: infra::SsiGcCursor::default(),
+      gc_maint: gc_maint::MaintCursorState::default(),
       gc_owner_id: LeaseOwnerId::generate()
         .map_err(|err| Error::Runtime(Box::new(err.to_string())))?,
       last_gc_ms: 0,
@@ -530,7 +534,7 @@ type CoreSnapshotMap = HashMap<usize, CoreSnapshotState>;
 thread_local! {
   static CORE_CLIENT_MAP: RefCell<HashMap<usize, CoreClient>> = RefCell::new(HashMap::default());
   static CORE_SNAPSHOT_MAP: RefCell<CoreSnapshotMap> = RefCell::new(HashMap::default());
-  static STANDALONE_GEN_MAP: RefCell<HashMap<u64, u64>> = RefCell::new(HashMap::default());
+  static STANDALONE_GEN_MAP: RefCell<HashMap<usize, u64>> = RefCell::new(HashMap::default());
   static NEXT_SNAPSHOT_SEQ: Cell<u64> = const { Cell::new(1) };
 }
 
@@ -699,7 +703,7 @@ pub(crate) fn with_core_client_mut<R>(
   CORE_CLIENT_MAP.with(|map| f(map.borrow_mut().get_mut(&engine_key)))
 }
 
-pub(crate) fn with_standalone_gen<R>(f: impl FnOnce(&mut HashMap<u64, u64>) -> R) -> R {
+pub(crate) fn with_standalone_gen<R>(f: impl FnOnce(&mut HashMap<usize, u64>) -> R) -> R {
   STANDALONE_GEN_MAP.with(|tbl| f(&mut tbl.borrow_mut()))
 }
 
@@ -725,6 +729,9 @@ pub(crate) fn drop_core_client(engine_key: usize) {
   }
   CORE_SNAPSHOT_MAP.with(|map| {
     map.borrow_mut().remove(&engine_key);
+  });
+  STANDALONE_GEN_MAP.with(|tbl| {
+    tbl.borrow_mut().remove(&engine_key);
   });
 }
 

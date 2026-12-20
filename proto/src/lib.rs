@@ -68,7 +68,8 @@ pub use spi::{
   AuthLookup, BindReq, CopyOutStart, CopyOutStep, ExecOutput, GucDelta, GucSetting,
   NotificationItem, PgResult, ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi, RowBatch,
   SessionCopySpi, SessionExecSpi, SessionGucSpi, SessionLifecycleSpi, SessionNotifySpi,
-  SqlSessionSpi, StmtDescription, conn_limit_exceeded, is_repl_cmd, pg_error,
+  SimpleStreamChunk, SimpleStreamStart, SqlSessionSpi, StmtDescription, conn_limit_exceeded,
+  is_repl_cmd, pg_error,
 };
 pub use sqlstate::SqlState;
 pub use startup::{

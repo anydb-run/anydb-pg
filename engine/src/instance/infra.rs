@@ -469,17 +469,19 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     if self.last_gc_ms == 0 || now_ms.saturating_sub(self.last_gc_ms) >= GC_LEASE_RENEW_INTERVAL_MS
     {
       self.last_gc_ms = now_ms;
-      let lease = GcQueue::acquire_lease(
+      let lease = gc_maint::ensure_gc_lease(
         &self.engine.catalog.kv,
-        keyspace_id,
-        self.gc_owner_id,
-        self.gc_lease_epoch,
-        GC_LEASE_TTL_MS,
-        TimeoutBudget::empty(),
+        &mut self.gc_maint,
+        gc_maint::GcLeaseReq {
+          keyspace_id,
+          owner_id: self.gc_owner_id,
+          lease_epoch: &mut self.gc_lease_epoch,
+          ttl_ms: GC_LEASE_TTL_MS,
+          budget: TimeoutBudget::empty(),
+        },
       )
       .await?;
       if let Some(lease) = lease {
-        self.gc_lease_epoch = lease.lease_epoch;
         let ts = self.engine.store.tso.tso().await?;
         let backend = self.engine.kv_backend();
         let coord = GcCoordinator::new(
@@ -524,6 +526,10 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
         {
           log::warn!("anydb: infra SSI epoch GC failed: {err}");
         }
+        pinned(|| {
+          gc_maint::run_holder_sweeps(&self.engine, now_ms, &mut self.gc_maint, gc_budget)
+        })
+        .await;
       }
     }
     Ok(sent)

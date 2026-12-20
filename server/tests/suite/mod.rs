@@ -8,6 +8,7 @@ mod issue07f3e4b_drain;
 mod listen;
 mod notify;
 mod query;
+mod r18m3b_simple_stream;
 mod repl;
 mod session;
 mod shutdown;

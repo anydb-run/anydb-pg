@@ -192,6 +192,8 @@ pub enum ExecOutput<'a> {
   },
 }
 
+include!("spi_stream.rs");
+
 /// One session-level GUC assignment.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GucSetting {
@@ -246,12 +248,24 @@ pub trait SqlSessionSpi {
   /// and calls this once per fragment, so every earlier fragment's output has
   /// already been sent before a later fragment can fail. The returned vector
   /// holds this fragment's outputs (normally one).
-  fn execute_simple<'s>(
-    &'s mut self,
-    sql: &str,
-    timeout: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> impl Future<Output = PgResult<Vec<ExecOutput<'s>>>>;
+  fn execute_simple<'s>(&'s mut self, sql: &str, timeout: TimeoutBudget, abort: &AbortToken)
+  -> impl Future<Output = PgResult<Vec<ExecOutput<'s>>>>;
+  /// Runs one simple-query fragment, streaming large row sets in chunks.
+  fn execute_simple_stream<'s>(&'s mut self, sql: &str, timeout: TimeoutBudget, abort: &AbortToken)
+  -> impl Future<Output = PgResult<SimpleStreamStart<'s>>> {
+    async move {
+      self.execute_simple(sql, timeout, abort).await.map(SimpleStreamStart::Buffered)
+    }
+  }
+  /// Pulls the next bounded chunk from an active simple-query stream.
+  fn next_simple_chunk<'s>(&'s mut self, _timeout: TimeoutBudget, _abort: &AbortToken)
+  -> impl Future<Output = PgResult<SimpleStreamChunk<'s>>> {
+    async { Ok(SimpleStreamChunk::End { row_li: Vec::new(), cmd_tag: Cow::Borrowed("") }) }
+  }
+  /// Aborts an active simple-query stream and releases its state.
+  fn abort_simple_stream(&mut self) -> impl Future<Output = ()> {
+    async {}
+  }
 
   /// Opens an implicit transaction that spans several simple-query fragments.
   ///
