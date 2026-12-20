@@ -48,7 +48,11 @@ impl MockBackend {
 
   fn seed_slot(&self, slot: &SlotState) {
     let key = slot_key(1, 1, &slot.name);
-    self.inner.borrow_mut().row_map.insert(key, slot.encode());
+    self
+      .inner
+      .borrow_mut()
+      .row_map
+      .insert(key, slot.encode().expect("encode slot"));
   }
 
   fn safe_cnt(&self) -> usize {
@@ -649,7 +653,7 @@ fn maintain_rejects_an_expired_lease_without_moving_progress() {
       .acknowledge(LsnTsoCodec::commit_lsn(200))
       .expect("confirmed");
     slot.acquire(cfg.owner_id, 100, cfg.lease_ttl_ms).expect("acquire");
-    let original = slot.encode();
+    let original = slot.encode().expect("encode slot");
     backend.seed_slot(&slot);
     backend.set_tso(tso_at(expired_ms));
     let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
@@ -658,7 +662,7 @@ fn maintain_rejects_an_expired_lease_without_moving_progress() {
       matches!(result, Err(Error::LeaseFenced(..))),
       "maintain at {expired_ms}"
     );
-    assert_eq!(backend.slot("slot_a").encode(), original);
+    assert_eq!(backend.slot("slot_a").encode().expect("encode slot"), original);
     assert_eq!(backend.safe_cnt(), 0);
   }
 }
@@ -672,7 +676,7 @@ fn feedback_rejects_an_expired_lease_without_moving_progress() {
     cfg.lease_ttl_ms = 1_000;
     let mut slot = SlotState::new("slot_a", "pgoutput", 0);
     slot.acquire(cfg.owner_id, 100, cfg.lease_ttl_ms).expect("acquire");
-    let original = slot.encode();
+    let original = slot.encode().expect("encode slot");
     backend.seed_slot(&slot);
     backend.set_tso(tso_at(expired_ms));
     let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
@@ -694,7 +698,7 @@ fn feedback_rejects_an_expired_lease_without_moving_progress() {
       matches!(result, Err(Error::LeaseFenced(..))),
       "feedback at {expired_ms}"
     );
-    assert_eq!(backend.slot("slot_a").encode(), original);
+    assert_eq!(backend.slot("slot_a").encode().expect("encode slot"), original);
     assert_eq!(backend.safe_cnt(), 0);
   }
 }

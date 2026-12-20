@@ -250,7 +250,7 @@ fn standby_status_persists_the_slot_and_safe_point() {
     .inner
     .borrow_mut()
     .row_map
-    .insert(key.clone(), slot.encode());
+    .insert(key.clone(), slot.encode().expect("encode slot"));
 
   let mut stream = PgReplStream::new(backend.clone(), cfg, slot, stream_setup());
   let mut body = Vec::new();
@@ -404,7 +404,7 @@ fn restarted_stream_new_epoch_rejects_late_feedback() {
     .inner
     .borrow_mut()
     .row_map
-    .insert(key.clone(), old_slot.encode());
+    .insert(key.clone(), old_slot.encode().expect("encode slot"));
   let mut old_sink = PgReplSink::new(backend.clone(), old_cfg, old_slot, stream_setup());
   old_sink.begin_txn(300, 299, false).expect("begin");
   old_sink.commit_txn(300).expect("commit");

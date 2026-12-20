@@ -319,7 +319,7 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
     repl_backend
       .put(
         &slot_key(org.org_id.get(), database.db_id.get(), "slot_loop_check"),
-        &slot.encode(),
+        &slot.encode()?,
       )
       .await?;
     let setup = StreamSetup {

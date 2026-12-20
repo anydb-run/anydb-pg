@@ -57,7 +57,11 @@ impl MockBackend {
 
   pub fn seed_slot(&self, slot: &SlotState) {
     let key = slot_key(1, 1, &slot.name);
-    self.inner.borrow_mut().row_map.insert(key, slot.encode());
+    self
+      .inner
+      .borrow_mut()
+      .row_map
+      .insert(key, slot.encode().expect("encode slot"));
   }
 
   pub fn checkpoint_li(&self) -> Vec<u64> {

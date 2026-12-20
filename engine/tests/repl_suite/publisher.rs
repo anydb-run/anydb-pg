@@ -96,7 +96,7 @@ fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResul
     backend
       .put(
         &snapshot_key(org.org_id.get(), database.db_id.get(), "slot_snap"),
-        &snap_rec.encode(),
+        &snap_rec.encode()?,
       )
       .await?;
     // Expiry is measured in PD TSO physical milliseconds: a record whose TTL
@@ -115,7 +115,7 @@ fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResul
           database.db_id.get(),
           "slot_expired",
         ),
-        &expired_rec.encode(),
+        &expired_rec.encode()?,
       )
       .await?;
     // Commit another row strictly AFTER `snap_ts`.

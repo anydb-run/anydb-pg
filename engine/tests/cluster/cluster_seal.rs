@@ -78,7 +78,7 @@ fn cluster_views_aggregate_node_leases_and_slots() -> TestResult {
         .kv
         .put_raw(
           &repl_slot_key(tid.get(), did.get(), &slot.name),
-          &slot.encode(),
+          &slot.encode()?,
           TimeoutBudget::empty(),
         )
         .await?;

@@ -10,6 +10,7 @@ use anydb_catalog::repl_snapshot_key;
 use crate::{
   error::{Error, Result},
   reader::Reader,
+  slot::push_len_str,
 };
 
 /// Layout version of a persisted snapshot row.
@@ -87,17 +88,17 @@ impl SnapshotRecord {
   }
 
   /// Encodes the row value.
-  pub fn encode(&self) -> Vec<u8> {
+  ///
+  /// Rejects a snapshot name longer than `u16::MAX` bytes instead of truncating it.
+  pub fn encode(&self) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(1 + 8 * 4 + 2 + self.name.len());
     out.push(SNAPSHOT_FORMAT);
     out.extend_from_slice(&self.snapshot_ts.to_be_bytes());
     out.extend_from_slice(&self.owner_lease.to_be_bytes());
     out.extend_from_slice(&self.ttl_ms.to_be_bytes());
     out.extend_from_slice(&self.db_id.to_be_bytes());
-    let len = u16::try_from(self.name.len()).unwrap_or_else(|_| floor_boundary(&self.name));
-    out.extend_from_slice(&len.to_be_bytes());
-    out.extend_from_slice(&self.name.as_bytes()[..usize::from(len)]);
-    out
+    push_len_str(&mut out, &self.name, "snapshot name")?;
+    Ok(out)
   }
 
   /// Decodes a persisted row value.
@@ -129,13 +130,4 @@ impl SnapshotRecord {
 #[inline]
 pub fn snapshot_key(org_id: u64, db_id: u64, name: &str) -> Vec<u8> {
   repl_snapshot_key(org_id, db_id, name)
-}
-
-/// Largest UTF-8 character boundary at or below `u16::MAX`.
-fn floor_boundary(text: &str) -> u16 {
-  let mut end = text.len().min(usize::from(u16::MAX));
-  while end > 0 && !text.is_char_boundary(end) {
-    end -= 1;
-  }
-  u16::try_from(end).unwrap_or(0)
 }

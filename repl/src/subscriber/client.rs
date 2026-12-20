@@ -455,11 +455,10 @@ impl PgReplSubscriber {
     let rel_id = text(meta_row_li[0].first().and_then(Option::as_deref), "c.oid")?
       .parse::<u32>()
       .map_err(|_| Error::Protocol("invalid remote relation oid".into()))?;
-    let replica_identity = meta_row_li[0]
-      .get(1)
-      .and_then(Option::as_deref)
-      .and_then(|raw| raw.first().copied())
-      .unwrap_or(b'd');
+    let replica_identity = match meta_row_li[0].get(1).and_then(Option::as_deref) {
+      Some([ident @ (b'd' | b'n' | b'f' | b'i')]) => *ident,
+      _ => return Err(Error::Protocol("invalid remote relreplident".into())),
+    };
     let mut meta_col_li = Vec::with_capacity(meta_row_li.len());
     for row in &meta_row_li {
       let attnum = text(row.get(2).and_then(Option::as_deref), "attnum")?

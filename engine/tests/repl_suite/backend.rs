@@ -134,7 +134,7 @@ fn replication_slot_listing_reads_persisted_slots() -> TestResult {
     backend
       .put(
         &slot_key(org.org_id.get(), database.db_id.get(), "slot_a"),
-        &slot.encode(),
+        &slot.encode()?,
       )
       .await?;
     let slot_li = backend.list_repl_slot_li().await?;

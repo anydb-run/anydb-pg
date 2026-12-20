@@ -54,7 +54,7 @@ impl SsiGcCursor {
 }
 
 /// Encodes a raw KV key as lowercase hex for diagnostic error messages.
-fn format_key_hex(key: &[u8]) -> String {
+pub(crate) fn format_key_hex(key: &[u8]) -> String {
   const HEX: &[u8; 16] = b"0123456789abcdef";
   let mut out = String::with_capacity(key.len().saturating_mul(2));
   for &byte in key {

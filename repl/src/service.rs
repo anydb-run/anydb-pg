@@ -190,9 +190,9 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
         self.cfg.db_id.get(),
       )
     });
-    let state_raw = state.encode();
+    let state_raw = state.encode()?;
     let snapshot_key_val = snapshot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name);
-    let snapshot_raw = snapshot.as_ref().map(SnapshotRecord::encode);
+    let snapshot_raw = snapshot.as_ref().map(SnapshotRecord::encode).transpose()?;
     let mut write_li = Vec::with_capacity(1 + usize::from(snapshot_raw.is_some()));
     write_li.push(ReplWrite::Put {
       key: key.clone(),
@@ -367,11 +367,11 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
       if state.is_live(now_ms) {
         return Err(Error::SlotInUse(name.to_owned()));
       }
-      let expected = state.encode();
+      let expected = state.encode()?;
       // Every START takes a new epoch, which fences a stream left behind by an
       // earlier connection even when the same worker owns the slot.
       state.acquire(self.cfg.owner_id, now_ms, self.cfg.lease_ttl_ms)?;
-      let encoded = state.encode();
+      let encoded = state.encode()?;
       if self
         .backend
         .compare_and_put(&key, Some(&expected), &encoded)

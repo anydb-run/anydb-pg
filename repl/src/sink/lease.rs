@@ -41,7 +41,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     self.slot.check_lease(&persisted, ts_ms)?;
     let mut candidate = persisted;
     candidate.renew(self.slot.lease_epoch, ts_ms, self.cfg.lease_ttl_ms)?;
-    let encoded = candidate.encode();
+    let encoded = candidate.encode()?;
     if !self
       .backend
       .compare_and_put(&self.slot_key, Some(&raw), &encoded)
@@ -133,7 +133,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       return Ok(());
     }
     self.slot.release();
-    let encoded = self.slot.encode();
+    let encoded = self.slot.encode()?;
     let _ = self
       .backend
       .compare_and_put(&self.slot_key, Some(&raw), &encoded)
@@ -187,7 +187,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     let mut candidate = persisted;
     candidate.acknowledge(flush_lsn)?;
     candidate.renew(self.slot.lease_epoch, ts_ms, self.cfg.lease_ttl_ms)?;
-    let encoded = candidate.encode();
+    let encoded = candidate.encode()?;
     if !self
       .backend
       .compare_and_put(&self.slot_key, Some(&raw), &encoded)
@@ -292,9 +292,9 @@ impl<B: ReplBackend + 'static> Drop for SlotLeaseGuard<B> {
         // by this stream is preserved instead of reverting to the stream start.
         let mut released = persisted;
         released.release();
-        let _ = backend
-          .compare_and_put(&key, Some(&raw), &released.encode())
-          .await;
+        if let Ok(encoded) = released.encode() {
+          let _ = backend.compare_and_put(&key, Some(&raw), &encoded).await;
+        }
       }
     });
   }

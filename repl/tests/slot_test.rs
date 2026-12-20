@@ -13,7 +13,7 @@ fn slot_state_round_trip_encoding() {
   state.failover = true;
   state.snapshot_ts = 55;
   state.acknowledge(LsnTsoCodec::end_lsn(9)).expect("ack");
-  let encoded = state.encode();
+  let encoded = state.encode().expect("encode slot");
   let decoded = SlotState::decode(&encoded).expect("decode");
   assert_eq!(decoded, state);
   assert_eq!(decoded.confirmed_commit_ts, 9);
@@ -86,6 +86,19 @@ fn snapshot_record_round_trip_and_expiry() {
   let record = SnapshotRecord::new("slot_a", 77, 3, 1_000, 5);
   assert!(record.is_live(999));
   assert!(!record.is_live(1_000));
-  let decoded = SnapshotRecord::decode(&record.encode()).expect("decode");
+  let decoded = SnapshotRecord::decode(&record.encode().expect("encode snapshot")).expect("decode");
   assert_eq!(decoded, record);
+}
+
+#[test]
+fn oversized_slot_plugin_and_snapshot_names_fail_encoding() {
+  let too_long = "x".repeat(usize::from(u16::MAX) + 1);
+  let bad_name = SlotState::new(&too_long, "pgoutput", 0);
+  assert!(bad_name.encode().is_err());
+
+  let bad_plugin = SlotState::new("slot_a", &too_long, 0);
+  assert!(bad_plugin.encode().is_err());
+
+  let bad_snapshot = SnapshotRecord::new(&too_long, 77, 3, 1_000, 5);
+  assert!(bad_snapshot.encode().is_err());
 }

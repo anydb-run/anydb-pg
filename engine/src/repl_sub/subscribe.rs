@@ -3,6 +3,7 @@
 use anydb_base::{ExpBackoff, TimeoutBudget};
 use anydb_catalog::Catalog;
 use anydb_pg_repl::SnapshotAction;
+use log::error;
 
 use super::*;
 use crate::{
@@ -51,9 +52,18 @@ pub(crate) fn spawn_subscription<B: KvClient>(
   let sync_key = subscription_state_key(auth.org_id, auth.db_id, entry.pg_oid);
 
   spawn_local(pinned(|| async move {
-    if let Some(sync_state) = load_subscription_sync(&catalog, &sync_key, &abort).await {
-      sink = sink.with_subscription_sync(sync_key, sync_state);
-      run_subscription_loop(conn_spec, sub_entry, sink, abort).await;
+    match load_subscription_sync(&catalog, &sync_key, &abort).await {
+      Ok(Some(sync_state)) => {
+        sink = sink.with_subscription_sync(sync_key, sync_state);
+        run_subscription_loop(conn_spec, sub_entry, sink, abort).await;
+      }
+      Ok(None) => {}
+      Err(err) => {
+        error!(
+          "subscription `{}` (oid={}) sync row is corrupt (key={sync_key:02x?}): {err}; refusing to start",
+          sub_entry.name, sub_entry.pg_oid
+        );
+      }
     }
     if let Some(sub_map) = weak_sub.upgrade() {
       sub_map.borrow_mut().retain(|_, (id, _)| *id != run_id);
@@ -63,30 +73,25 @@ pub(crate) fn spawn_subscription<B: KvClient>(
 
 /// Loads the persisted subscription sync row, retrying transient storage errors.
 ///
-/// Returns `None` when the subscription was stopped before the row could be
-/// read so the worker exits without touching storage.
+/// Returns `Ok(None)` when the subscription was stopped before the row could be
+/// read so the worker exits without touching storage. Returns `Err` when the
+/// persisted row is corrupt so the caller fails closed without overwriting it.
 async fn load_subscription_sync<B: KvClient>(
   catalog: &Catalog<B>,
   key: &[u8],
   abort: &AbortToken,
-) -> Option<SubscriptionSyncState> {
+) -> Result<Option<SubscriptionSyncState>, &'static str> {
   loop {
     if abort.is_aborted() {
-      return None;
+      return Ok(None);
     }
     match catalog.get_raw(key, TimeoutBudget::empty()).await {
-      Ok(Some(raw)) => match SubscriptionSyncState::decode(&raw) {
-        Ok(state) => return Some(state),
-        Err(err) => {
-          warn!("subscription sync row is corrupt ({err}); restarting from INIT");
-          return Some(SubscriptionSyncState::default());
-        }
-      },
-      Ok(None) => return Some(SubscriptionSyncState::default()),
+      Ok(Some(raw)) => return SubscriptionSyncState::decode(&raw).map(Some),
+      Ok(None) => return Ok(Some(SubscriptionSyncState::default())),
       Err(err) => {
         warn!("subscription sync row read failed: {err}");
         if wait_or_abort(abort, Duration::from_millis(200)).await {
-          return None;
+          return Ok(None);
         }
       }
     }

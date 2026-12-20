@@ -335,12 +335,28 @@ pub fn decode_inbound_row(
   let mut out = Vec::with_capacity(relation.col_li.len());
   let mut buf = DecodeBuf::new();
   for (index, col) in relation.col_li.iter().enumerate() {
+    let sql_type = col.sql_type.ok_or_else(|| {
+      Error::Protocol(format!(
+        "unknown remote type oid {} for column {}.{}",
+        col.remote_oid, relation.relname, col.name
+      ))
+    })?;
+    let elem_type = if sql_type == SqlType::AnyArray {
+      Some(col.elem_type.ok_or_else(|| {
+        Error::Protocol(format!(
+          "unknown remote array element type for oid {} column {}.{}",
+          col.remote_oid, relation.relname, col.name
+        ))
+      })?)
+    } else {
+      None
+    };
     let Some(raw) = row.value_li.get(index).and_then(Option::as_deref) else {
       out.push(OwnedDatum::Null);
       continue;
     };
     let is_bin = row.is_binary(index);
-    let datum = if col.sql_type == Some(SqlType::AnyArray) {
+    let datum = if let Some(elem_ty) = elem_type {
       let arr = if is_bin {
         decode_pg_array_binary_with(raw, |elem_oid| {
           oid_map
@@ -349,12 +365,11 @@ pub fn decode_inbound_row(
             .or_else(|| OidMap::from_oid(Oid(elem_oid)))
         })
       } else {
-        decode_pg_array_text(col.elem_type.unwrap_or(SqlType::Text), raw)
+        decode_pg_array_text(elem_ty, raw)
       }
       .map_err(|err| Error::Protocol(err.to_string()))?;
       OwnedDatum::Array(arr)
     } else {
-      let sql_type = col.sql_type.unwrap_or(SqlType::Text);
       let decoded = if is_bin {
         buf.decode_binary(sql_type, raw)
       } else {

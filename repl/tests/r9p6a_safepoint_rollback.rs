@@ -321,7 +321,7 @@ fn failed_safe_point_rollback_preserves_a_concurrent_owner() {
   new_owner.lease_owner = 77;
   new_owner.lease_until_ms = 9_999_999;
   new_owner.snapshot_ts = 1_000;
-  let new_owner_raw = new_owner.encode();
+  let new_owner_raw = new_owner.encode().expect("encode slot");
   backend.fail_safe_point(Some((key.clone(), new_owner_raw.clone())));
   let mut service = PgReplService::new(backend.clone(), config());
   let abort = AbortSource::new().token();
@@ -349,7 +349,7 @@ fn apply_row_failure_discards_the_half_open_transaction() {
     .inner
     .borrow_mut()
     .row_map
-    .insert(slot_key(1, 1, "slot_e"), slot.encode());
+    .insert(slot_key(1, 1, "slot_e"), slot.encode().expect("encode slot"));
   let mut sink = PgReplSink::new(backend, config(), slot, setup());
   let key = row_key();
   let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0).expect("encode row");

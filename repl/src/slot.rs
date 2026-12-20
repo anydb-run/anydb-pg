@@ -200,9 +200,9 @@ impl SlotState {
 
   /// Encodes the row value.
   ///
-  /// Names are validated to fit `u16` before encoding, so the encoder never has
-  /// to truncate a multi-byte UTF-8 sequence.
-  pub fn encode(&self) -> Vec<u8> {
+  /// Rejects a name or plugin longer than `u16::MAX` bytes instead of
+  /// truncating the UTF-8 sequence.
+  pub fn encode(&self) -> Result<Vec<u8>> {
     let mut out = Vec::with_capacity(SLOT_FIXED_LEN + self.name.len() + self.plugin.len());
     out.push(SLOT_FORMAT);
     for value in [
@@ -219,12 +219,12 @@ impl SlotState {
     ] {
       out.extend_from_slice(&value.to_be_bytes());
     }
-    push_str(&mut out, &self.name);
-    push_str(&mut out, &self.plugin);
+    push_len_str(&mut out, &self.name, "slot name")?;
+    push_len_str(&mut out, &self.plugin, "slot plugin")?;
     let flag =
       u8::from(self.two_phase) | (u8::from(self.failover) << 1) | (u8::from(self.temporary) << 2);
     out.push(flag);
-    out
+    Ok(out)
   }
 
   /// Decodes a persisted row value.
@@ -365,18 +365,11 @@ pub fn safe_point(confirmed_commit_ts: u64) -> u64 {
   confirmed_commit_ts.saturating_sub(1)
 }
 
-fn push_str(out: &mut Vec<u8>, text: &str) {
-  let len =
-    u16::try_from(text.len()).unwrap_or_else(|_| floor_boundary(text, usize::from(u16::MAX)));
+/// Appends a `u16`-length-prefixed UTF-8 string, rejecting values above `u16::MAX` bytes.
+pub(crate) fn push_len_str(out: &mut Vec<u8>, text: &str, label: &'static str) -> Result<()> {
+  let len = u16::try_from(text.len())
+    .map_err(|_| Error::Syntax(format!("{label} exceeds {} bytes", u16::MAX)))?;
   out.extend_from_slice(&len.to_be_bytes());
-  out.extend_from_slice(&text.as_bytes()[..usize::from(len)]);
-}
-
-/// Largest UTF-8 character boundary at or below `limit`.
-fn floor_boundary(text: &str, limit: usize) -> u16 {
-  let mut end = limit.min(text.len());
-  while end > 0 && !text.is_char_boundary(end) {
-    end -= 1;
-  }
-  u16::try_from(end).unwrap_or(0)
+  out.extend_from_slice(text.as_bytes());
+  Ok(())
 }

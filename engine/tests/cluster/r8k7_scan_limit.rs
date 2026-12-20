@@ -41,7 +41,10 @@ fn slot_row(org_id: u64, db_id: u64, idx: usize) -> (Vec<u8>, Vec<u8>) {
   let mut slot = SlotState::new(&name, "pgoutput", 1_000 + idx as u64);
   slot.lease_owner = 7;
   slot.lease_until_ms = u64::MAX;
-  (repl_slot_key(org_id, db_id, &slot.name), slot.encode())
+  (
+    repl_slot_key(org_id, db_id, &slot.name),
+    slot.encode().expect("encode slot"),
+  )
 }
 
 async fn put_pairs(

@@ -54,7 +54,7 @@ fn cluster_view_lists_distinct_slot_names_after_restart() -> TestResult {
           .kv
           .put_raw(
             &repl_slot_key(tid.get(), did.get(), name),
-            &slot.encode(),
+            &slot.encode()?,
             TimeoutBudget::empty(),
           )
           .await?;

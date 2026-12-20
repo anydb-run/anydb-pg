@@ -11,7 +11,7 @@ use crate::{
   engine::NodeCoreSlot,
   instance::{
     bind_snapshot_slot, engine_key_of,
-    infra::{CoreClient, InfraClient, LocalClient, WorkerClient},
+    infra::{CoreClient, InfraClient, LocalClient, WorkerClient, format_key_hex},
     insert_core_client, local_node_min, report_client_applied,
     topology::{CoreReport, CoreReportTx, NodeCoordinator, NodeWatermarkSummary, SummaryRx},
     with_core_client_mut, with_standalone_gen,
@@ -419,7 +419,8 @@ impl<B: KvClient> EngineCtx<B> {
   ///
   /// # Errors
   ///
-  /// Returns the TSO, catalog or backend scan failure.
+  /// Returns the TSO, catalog, backend scan or corrupt `SYS_REPL_SLOT` entry
+  /// failure.
   pub async fn refresh_cluster_view(&self, budget: TimeoutBudget) -> Result<()> {
     let ts = self.store.tso.tso().await.map_err(Error::from)?;
     let now_ms = tso_physical_ms(ts);
@@ -454,11 +455,17 @@ impl<B: KvClient> EngineCtx<B> {
       .await?;
       for (key, raw) in pair_li {
         let Some((org_id, db_id, _)) = parse_repl_slot_key(&key) else {
-          continue;
+          return Err(Error::runtime(format!(
+            "malformed SYS_REPL_SLOT key in cluster view refresh: key={}",
+            format_key_hex(&key)
+          )));
         };
-        let Ok(slot) = SlotState::decode(&raw) else {
-          continue;
-        };
+        let slot = SlotState::decode(&raw).map_err(|err| {
+          Error::runtime(format!(
+            "corrupt SlotState in cluster view refresh for scope=({org_id},{db_id}) key={}: {err}",
+            format_key_hex(&key)
+          ))
+        })?;
         if slot.is_live(now_ms) {
           slot_li.push((org_id, db_id, slot));
         }
