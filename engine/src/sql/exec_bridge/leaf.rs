@@ -315,7 +315,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
   let exists_agg_f = make_exists_partial_agg_fn(ExistsAggCfg {
     overlay_empty, has_real_transport, cop_cache, dag_backend: dag_backend.clone(),
     copr_client: copr_client.clone(), txn_start_ts, txn: Rc::clone(&txn), effect: Rc::clone(&effect),
-    stmt_now_micro, param_owned: param_owned.clone(), plan_cell: Rc::clone(&plan_cell),
+    stmt_now_micro, param_owned: param_owned.clone(),
     table_map: Rc::clone(&table_map), transition_table_map: transition_table_map.clone(),
     part_child_map: part_child_map.clone(), pushdown_map: Rc::clone(&pushdown_map),
   });

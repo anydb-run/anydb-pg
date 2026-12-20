@@ -94,17 +94,10 @@ impl<B: KvClient> PgOrgAuth<B> {
     self.plane.active_lease_cnt()
   }
 
-  /// Renews or re-fences every active durable lease slice.
-  ///
-  /// # Errors
-  ///
-  /// Returns the PD clock, `SYS_CONN_LEASE` or cancellation failure.
-  pub async fn renew_active_lease_li(
-    &self,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> anydb_org::Result<usize> {
-    self.plane.renew_active_lease_li(budget, abort).await
+  /// Number of quota scopes waiting for a disconnect-grace release.
+  #[inline]
+  pub fn pending_grace_cnt(&self) -> usize {
+    self.plane.pending_grace_cnt()
   }
 
   /// Releases every idle slice whose disconnect grace has elapsed.
@@ -118,6 +111,20 @@ impl<B: KvClient> PgOrgAuth<B> {
     abort: &AbortToken,
   ) -> anydb_org::Result<usize> {
     self.plane.flush_disconnect_grace(budget, abort).await
+  }
+
+  /// Stops the underlying org plane and returns every held durable slice.
+  ///
+  /// # Errors
+  ///
+  /// Returns the first `SYS_CONN_LEASE` release failure after attempting all
+  /// resident scopes.
+  pub async fn stop(
+    &self,
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> anydb_org::Result<usize> {
+    self.plane.stop(budget, abort).await
   }
 
   /// Fills the deployment default org into the routing request.

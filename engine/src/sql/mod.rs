@@ -117,8 +117,6 @@ pub const GUC_LOCK: &str = "lock_timeout";
 pub const GUC_IDLE_SESSION: &str = "idle_session_timeout";
 /// GUC holding the idle-in-transaction timeout.
 pub const GUC_IDLE_TXN: &str = "idle_in_transaction_session_timeout";
-/// Fixed capacity of the per-core bound plan cache.
-pub(crate) const PLAN_CACHE_CAP: usize = 256;
 /// Hard cap on named prepared statements per session.
 const PREPARED_CAP: usize = 1_024;
 /// Hard cap on open portals per session.
@@ -627,6 +625,7 @@ impl<B: KvClient> Drop for EmbedSqlSession<B> {
     let wake = Rc::clone(&self.engine.cluster.lock_wake);
     let org = self.identity.auth.org_id;
     let db = self.identity.auth.db_id;
+    let _ = self.engine.unpin_db(org, db);
     let session = self.advisory_session();
     // Clear the local counts synchronously so a reconnecting client cannot
     // observe the disconnected session's leases; the durable rows are flushed

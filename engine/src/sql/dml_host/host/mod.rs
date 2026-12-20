@@ -73,6 +73,8 @@ pub(super) struct EmbedDmlHost<'a, B: KvClient> {
   pub(super) has_hnsw: bool,
   has_generated: bool,
   has_check: bool,
+  /// Positions in `full_proj` of `numeric` columns still marked finite.
+  finite_numeric_pos_li: Vec<(usize, ColId)>,
   fk_li: Vec<ForeignKey>,
   fk_cache: Vec<Option<constraint::ResolvedFk>>,
   /// Foreign keys of other tables that reference this one.
@@ -165,6 +167,14 @@ impl<'a, B: KvClient> EmbedDmlHost<'a, B> {
     }
     let has_gin = bridge.engine.tier2.has_gin(table.table_id.get());
     let has_hnsw = bridge.engine.tier2.has_hnsw(table.table_id.get());
+    let finite_numeric_pos_li: Vec<(usize, ColId)> = full_proj
+      .iter()
+      .enumerate()
+      .filter_map(|(pos, &col_id)| {
+        let col = table.column(col_id)?;
+        (col.pg_type == SqlType::Numeric && !col.has_non_finite_numeric).then_some((pos, col_id))
+      })
+      .collect();
     let has_generated = table
       .column_li
       .iter()
@@ -218,6 +228,7 @@ impl<'a, B: KvClient> EmbedDmlHost<'a, B> {
       has_hnsw,
       has_generated,
       has_check,
+      finite_numeric_pos_li,
       fk_li,
       fk_cache,
       incoming_fk_li,

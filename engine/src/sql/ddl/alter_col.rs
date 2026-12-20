@@ -146,6 +146,9 @@ pub(super) async fn exec_add_column_online<B: KvClient>(
         .eval_row_expr(&embed.meta, expr.as_str(), None, None)
         .map_err(pl_diag_err)?;
       let coerced = coerce_for_column(&col_meta, raw)?;
+      if matches!(&coerced, OwnedDatum::Numeric(dec) if !dec.is_finite()) {
+        col_meta.has_non_finite_numeric = true;
+      }
       col_meta.missing_val = (!coerced.is_null()).then_some(coerced);
     }
   }
@@ -532,6 +535,9 @@ pub(super) fn sync_missing_val_for_type(
     _ => coerce_for_column(new_col, existing)?,
   };
   validate_typmod_narrowing(old_col, new_col, &coerced)?;
+  if matches!(&coerced, OwnedDatum::Numeric(dec) if !dec.is_finite()) {
+    new_col.has_non_finite_numeric = true;
+  }
   new_col.missing_val = (!coerced.is_null()).then_some(coerced);
   Ok(())
 }

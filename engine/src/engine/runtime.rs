@@ -2,17 +2,129 @@
 
 use core::cell::Cell;
 
-use anydb_base::KeyspaceLayout;
+use anydb_base::{BoundedLru, KeyspaceLayout};
 use anydb_kv::GcPd;
 use anydb_net::{PID_CORE_MAX, PID_NODE_MASK};
+use anydb_plan::plan_cache::shared_plan_cache_bytes;
 use anydb_runtime::{
   TrafficClass,
   runtime::{CdcOpen, compression_cfg, unique_node_id},
 };
 use hio::sync::Mutex;
 
-use super::*;
-use crate::sql::PLAN_CACHE_CAP;
+use super::{
+  plane::{
+    CatalogSnapCache, IDLE_DB_CACHE_CAP, IdleDbTracker, PLAN_CACHE_BYTE_CAP, StatsTableCache,
+  },
+  *,
+};
+use crate::sql::CachedPlanEntry;
+
+/// Maximum strong `TxIdAllocator` entries cached per core.
+pub(crate) const TXID_ALLOC_CACHE_CAP: usize = 1_024;
+/// Maximum weak `TxIdAllocator` handles retained for in-flight reuse per core.
+pub(crate) const TXID_ALLOC_WEAK_CAP: usize = 16_384;
+
+/// Generation tag fencing cached `TxIdAllocator` handles against drops and recreates.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) struct TxIdScopeGen {
+  pub(crate) evicted_inv_gen: Option<u64>,
+  pub(crate) dropped_ts: Tso,
+}
+
+type StrongTxIdEntry<B> = (TxIdScopeGen, Rc<TxIdAllocator<B>>);
+type WeakTxIdEntry<B> = (TxIdScopeGen, Weak<TxIdAllocator<B>>);
+
+/// Bounded two-tier cache of durable write-xid allocators.
+///
+/// Strong references live in a bounded LRU; eviction drops an entry immediately
+/// when no external `Rc` exists, or demotes a `Weak` handle while an in-flight
+/// transaction still owns it so concurrent callers reuse the same allocator.
+/// Each entry records [`TxIdScopeGen`] so a drop or same-name recreate never
+/// reuses or falsely evicts a mismatched generation.
+pub(crate) struct TxIdAllocCache<B: KvClient> {
+  hot: BoundedLru<(OrgId, DatabaseId), StrongTxIdEntry<B>>,
+  weak: BoundedLru<(OrgId, DatabaseId), WeakTxIdEntry<B>>,
+}
+
+impl<B: KvClient> TxIdAllocCache<B> {
+  pub(crate) fn new() -> Self {
+    Self::with_caps(TXID_ALLOC_CACHE_CAP, TXID_ALLOC_WEAK_CAP)
+  }
+
+  pub(crate) fn with_caps(hot_cap: usize, weak_cap: usize) -> Self {
+    Self {
+      hot: BoundedLru::with_capacity_clamped(hot_cap),
+      weak: BoundedLru::with_capacity_clamped(weak_cap),
+    }
+  }
+
+  /// Returns a live allocator matching `scope_gen`, or builds and caches one.
+  pub(crate) fn get_or_insert(
+    &mut self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    scope_gen: TxIdScopeGen,
+    build: impl FnOnce() -> Rc<TxIdAllocator<B>>,
+  ) -> Rc<TxIdAllocator<B>> {
+    let key = (org_id, db_id);
+    if let Some((entry_gen, alloc)) = self.hot.remove(&key) {
+      if entry_gen == scope_gen {
+        self.insert_hot(key, entry_gen, Rc::clone(&alloc));
+        return alloc;
+      }
+      drop(alloc);
+    }
+    if let Some((entry_gen, weak)) = self.weak.remove(&key)
+      && entry_gen == scope_gen
+      && let Some(alloc) = weak.upgrade()
+    {
+      self.insert_hot(key, entry_gen, Rc::clone(&alloc));
+      return alloc;
+    }
+    let alloc = build();
+    self.insert_hot(key, scope_gen, Rc::clone(&alloc));
+    alloc
+  }
+
+  fn insert_hot(
+    &mut self,
+    key: (OrgId, DatabaseId),
+    scope_gen: TxIdScopeGen,
+    alloc: Rc<TxIdAllocator<B>>,
+  ) {
+    self.weak.remove(&key);
+    if let Some((old_key, (old_gen, old_alloc))) = self.hot.insert(key, (scope_gen, alloc))
+      && Rc::strong_count(&old_alloc) > 1
+    {
+      self
+        .weak
+        .insert(old_key, (old_gen, Rc::downgrade(&old_alloc)));
+    }
+  }
+
+  /// Removes any strong or weak handle of `(org_id, db_id)`.
+  pub(crate) fn evict_db(&mut self, org_id: OrgId, db_id: DatabaseId) {
+    let key = (org_id, db_id);
+    self.hot.remove(&key);
+    self.weak.remove(&key);
+  }
+
+  /// Drops weak entries whose external strong references have all ended.
+  pub(crate) fn prune_dead_weak(&mut self) {
+    let _ = self.weak.remove_where(|_, (_, weak)| weak.strong_count() == 0);
+  }
+
+  #[inline]
+  pub(crate) fn strong_len(&self) -> usize {
+    self.hot.len()
+  }
+
+  #[inline]
+  pub(crate) fn weak_len(&self) -> usize {
+    self.weak.len()
+  }
+}
 
 /// Optional storage planes bound to one engine context.
 struct Planes<B: KvClient> {
@@ -206,21 +318,14 @@ impl<B: KvClient> EngineCtx<B> {
 
   /// Returns this core's cached durable write-xid allocator for `(org_id, db_id)`.
   pub(crate) fn txid_allocator(&self, org_id: OrgId, db_id: DatabaseId) -> Rc<TxIdAllocator<B>> {
-    let key = (org_id, db_id);
-    if let Some(alloc) = self.catalog.txid_alloc_map.borrow().get(&key) {
-      return Rc::clone(alloc);
-    }
-    let alloc = Rc::new(TxIdAllocator::new(
-      self.store.sys_backend.clone(),
-      org_id.get(),
-      db_id.get(),
-    ));
-    self
-      .catalog
-      .txid_alloc_map
-      .borrow_mut()
-      .insert(key, Rc::clone(&alloc));
-    alloc
+    let scope_gen = self.txid_scope_gen(org_id, db_id);
+    let backend = self.store.sys_backend.clone();
+    self.catalog.txid_alloc_map.borrow_mut().get_or_insert(
+      org_id,
+      db_id,
+      scope_gen,
+      || Rc::new(TxIdAllocator::new(backend, org_id.get(), db_id.get())),
+    )
   }
 
   /// Binds a transaction to the durable write-xid allocator of `(org_id, db_id)`.
@@ -308,7 +413,9 @@ impl<B: KvClient> EngineCtx<B> {
       acl: RefCell::new(PgAclState::default()),
       auto_id,
       sys_id,
-      txid_alloc_map: RefCell::new(HashMap::default()),
+      txid_alloc_map: RefCell::new(TxIdAllocCache::new()),
+      stats_cache: StatsTableCache::new(),
+      catalog_snap_cache: CatalogSnapCache::new(),
       table_store: RefCell::new(HashMap::default()),
       ddl_exec: RefCell::new(None),
       sequence: Rc::new(RefCell::new(SequenceState::new())),
@@ -340,7 +447,7 @@ impl<B: KvClient> EngineCtx<B> {
       revoke_gap_open: Cell::new(false),
     };
     let runtime = RuntimePlane {
-      plan_cache: shared_plan_cache(PLAN_CACHE_CAP),
+      plan_cache: shared_plan_cache_bytes(PLAN_CACHE_BYTE_CAP, CachedPlanEntry::heap_bytes),
       plan_cache_gen: Cell::new(0),
       work_mem: cfg.work_mem,
       default_org_timeout: cfg.default_org_timeout,
@@ -370,6 +477,7 @@ impl<B: KvClient> EngineCtx<B> {
       inv_tx: RefCell::new(None),
       inv_overflow: Cell::new(false),
       db_state: RefCell::new(HashMap::default()),
+      idle_db: RefCell::new(IdleDbTracker::new(IDLE_DB_CACHE_CAP)),
       org_cache: RefCell::new(org_cache::OrgAuthCache::default()),
       org_plane_li: RefCell::new(Vec::new()),
       next_sub_id: Cell::new(0),

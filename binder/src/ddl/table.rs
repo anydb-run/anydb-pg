@@ -211,6 +211,7 @@ impl Builder {
             dropped: false,
             enum_type_oid,
             state: SchemaState::Public,
+            has_non_finite_numeric: false,
           });
         }
         Node::TableConstraint(table) => {

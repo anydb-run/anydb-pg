@@ -2,7 +2,205 @@
 
 use core::cmp::Ordering;
 
+use anydb_base::WeightedSieve;
+use anydb_plan::StatsCatalog;
+
 use super::*;
+
+/// Maximum table statistics entries retained per core.
+pub(crate) const STATS_CACHE_ENTRY_CAP: usize = 8_192;
+/// Maximum table statistics bytes retained per core (16 MiB).
+pub(crate) const STATS_CACHE_BYTE_CAP: usize = 16 * 1024 * 1024;
+/// Maximum shared `EmbedCatalog` snapshots retained per core.
+pub(crate) const CATALOG_SNAP_ENTRY_CAP: usize = 1_024;
+/// Maximum shared `EmbedCatalog` snapshot bytes retained per core (32 MiB).
+pub(crate) const CATALOG_SNAP_BYTE_CAP: usize = 32 * 1024 * 1024;
+/// Approximate decoded heap bytes charged for one cached table `StatsCatalog`.
+const STATS_CATALOG_OVERHEAD_BYTES: usize = 512;
+
+/// One cached table-level `SYS_STATS` entry.
+pub(crate) struct CachedStatsEntry {
+  pub(crate) org_id: OrgId,
+  pub(crate) db_id: DatabaseId,
+  pub(crate) table_id: TableId,
+  pub(crate) table_version: u64,
+  pub(crate) raw: Option<Vec<u8>>,
+  pub(crate) stats: Option<Rc<StatsCatalog>>,
+}
+
+impl CachedStatsEntry {
+  fn weight(&self, key_len: usize) -> usize {
+    key_len
+      .saturating_add(size_of::<Self>())
+      .saturating_add(self.raw.as_ref().map_or(0, Vec::capacity))
+      .saturating_add(usize::from(self.stats.is_some()) * STATS_CATALOG_OVERHEAD_BYTES)
+  }
+}
+
+/// Byte-weighted SIEVE cache of decoded `SYS_STATS` catalogs owned by one core.
+pub(crate) struct StatsTableCache {
+  sieve: WeightedSieve<Vec<u8>, CachedStatsEntry>,
+}
+
+impl StatsTableCache {
+  pub(crate) fn new() -> Self {
+    Self::with_limits(STATS_CACHE_ENTRY_CAP, STATS_CACHE_BYTE_CAP)
+  }
+
+  pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+    Self {
+      sieve: WeightedSieve::with_limits_clamped(max_entries, max_bytes),
+    }
+  }
+
+  /// Returns `Some(stats_opt)` when `key` matches both version and raw payload.
+  pub(crate) fn get_if_fresh(
+    &self,
+    key: &[u8],
+    table_version: u64,
+    raw: Option<&[u8]>,
+  ) -> Option<Option<Rc<StatsCatalog>>> {
+    let hash = WeightedSieve::<Vec<u8>, CachedStatsEntry>::hash_key(key);
+    self
+      .sieve
+      .touch_hashed(
+        hash,
+        |stored| stored.as_slice() == key,
+        |entry| {
+          if entry.table_version == table_version && entry.raw.as_deref() == raw {
+            Some(entry.stats.clone())
+          } else {
+            None
+          }
+        },
+      )
+      .flatten()
+  }
+
+  /// Stores one table statistics generation under byte and entry caps.
+  pub(crate) fn insert(&self, key: Vec<u8>, entry: CachedStatsEntry) {
+    let weight = entry.weight(key.len());
+    let evicted = self.sieve.insert(key, entry, weight);
+    drop(evicted);
+  }
+
+  pub(crate) fn evict_table(&self, org_id: OrgId, db_id: DatabaseId, table_id: TableId) {
+    let evicted = self
+      .sieve
+      .remove_where(|_, e| e.org_id == org_id && e.db_id == db_id && e.table_id == table_id);
+    drop(evicted);
+  }
+
+  pub(crate) fn evict_db(&self, org_id: OrgId, db_id: DatabaseId) {
+    let evicted = self
+      .sieve
+      .remove_where(|_, e| e.org_id == org_id && e.db_id == db_id);
+    drop(evicted);
+  }
+
+  pub(crate) fn evict_org(&self, org_id: OrgId) {
+    let evicted = self.sieve.remove_where(|_, e| e.org_id == org_id);
+    drop(evicted);
+  }
+
+  pub(crate) fn clear(&self) {
+    self.sieve.clear();
+  }
+
+  #[inline]
+  pub(crate) fn len(&self) -> usize {
+    self.sieve.len()
+  }
+
+  #[inline]
+  pub(crate) fn size_bytes(&self) -> usize {
+    self.sieve.size_bytes()
+  }
+}
+
+/// Key identifying one shared binder catalog snapshot.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct CatalogSnapKey {
+  pub(crate) org_id: OrgId,
+  pub(crate) db_id: DatabaseId,
+  pub(crate) epoch: u64,
+}
+
+/// Byte-weighted SIEVE cache sharing base `Rc<EmbedCatalog>` snapshots across sessions.
+pub(crate) struct CatalogSnapCache {
+  sieve: WeightedSieve<CatalogSnapKey, Rc<EmbedCatalog>>,
+}
+
+impl CatalogSnapCache {
+  pub(crate) fn new() -> Self {
+    Self::with_limits(CATALOG_SNAP_ENTRY_CAP, CATALOG_SNAP_BYTE_CAP)
+  }
+
+  pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
+    Self {
+      sieve: WeightedSieve::with_limits_clamped(max_entries, max_bytes),
+    }
+  }
+
+  pub(crate) fn get(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    epoch: u64,
+  ) -> Option<Rc<EmbedCatalog>> {
+    self.sieve.get(&CatalogSnapKey {
+      org_id,
+      db_id,
+      epoch,
+    })
+  }
+
+  pub(crate) fn insert(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    epoch: u64,
+    catalog: Rc<EmbedCatalog>,
+  ) {
+    let weight = catalog.approx_bytes();
+    let evicted = self.sieve.insert(
+      CatalogSnapKey {
+        org_id,
+        db_id,
+        epoch,
+      },
+      catalog,
+      weight,
+    );
+    drop(evicted);
+  }
+
+  pub(crate) fn evict_db(&self, org_id: OrgId, db_id: DatabaseId) {
+    let evicted = self
+      .sieve
+      .remove_where(|k, _| k.org_id == org_id && k.db_id == db_id);
+    drop(evicted);
+  }
+
+  pub(crate) fn evict_org(&self, org_id: OrgId) {
+    let evicted = self.sieve.remove_where(|k, _| k.org_id == org_id);
+    drop(evicted);
+  }
+
+  pub(crate) fn clear(&self) {
+    self.sieve.clear();
+  }
+
+  #[inline]
+  pub(crate) fn len(&self) -> usize {
+    self.sieve.len()
+  }
+
+  #[inline]
+  pub(crate) fn size_bytes(&self) -> usize {
+    self.sieve.size_bytes()
+  }
+}
 
 /// Binder catalog snapshot over one core's directory.
 #[derive(Debug, Clone, Default)]
@@ -21,6 +219,44 @@ pub(crate) struct EmbedCatalog {
   pub replication_slot_li: Vec<ReplicationSlotMeta>,
   pub plugin_reg: Option<Rc<RefCell<PluginRegistry>>>,
   pub sql_func_li: Vec<SqlRoutine>,
+}
+
+impl EmbedCatalog {
+  /// Estimated heap and inline bytes occupied by this catalog snapshot.
+  pub(crate) fn approx_bytes(&self) -> usize {
+    use core::mem::size_of;
+
+    let mut bytes = size_of::<Self>()
+      .saturating_add(self.db_li.capacity() * size_of::<DatabaseMeta>())
+      .saturating_add(self.schema_li.capacity() * size_of::<SchemaMeta>())
+      .saturating_add(self.table_li.capacity() * size_of::<TableSnapshot>())
+      .saturating_add(self.view_li.capacity() * size_of::<ViewMeta>())
+      .saturating_add(self.sequence_li.capacity() * size_of::<SequenceMeta>())
+      .saturating_add(self.enum_li.capacity() * size_of::<EnumTypeMeta>())
+      .saturating_add(self.role_li.capacity() * size_of::<OrgRole>())
+      .saturating_add(
+        self.role_member_li.capacity() * size_of::<(LocalHipStr<'static>, LocalHipStr<'static>)>(),
+      )
+      .saturating_add(self.trigger_li.capacity() * size_of::<TriggerMeta>())
+      .saturating_add(self.publication_li.capacity() * size_of::<PublicationMeta>())
+      .saturating_add(self.subscription_li.capacity() * size_of::<SubscriptionMeta>())
+      .saturating_add(self.replication_slot_li.capacity() * size_of::<ReplicationSlotMeta>())
+      .saturating_add(self.sql_func_li.capacity() * size_of::<SqlRoutine>());
+    for table in &self.table_li {
+      bytes = bytes
+        .saturating_add(table.meta.name.len())
+        .saturating_add(table.meta.column_li.capacity() * size_of::<ColumnMeta>())
+        .saturating_add(table.meta.index_li.capacity() * size_of::<IndexMeta>())
+        .saturating_add(table.meta.constraint_li.capacity() * size_of::<ConstraintMeta>());
+    }
+    for db in &self.db_li {
+      bytes = bytes.saturating_add(db.name.len());
+    }
+    for schema in &self.schema_li {
+      bytes = bytes.saturating_add(schema.name.len());
+    }
+    bytes.max(1)
+  }
 }
 
 impl CatalogView for EmbedCatalog {

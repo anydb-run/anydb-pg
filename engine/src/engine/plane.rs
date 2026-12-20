@@ -8,7 +8,7 @@
 
 use core::{cell::Cell, time::Duration};
 
-use anydb_base::{UsageSlice, UserId};
+use anydb_base::{BoundedLru, UsageSlice, UserId};
 use anydb_plan::plan_cache::SharedPlanCache;
 use anydb_store::UsageDelta;
 use anydb_usage::{LocalUsageBatch, UsageOwner};
@@ -18,13 +18,44 @@ use hio::{
   time::timeout,
 };
 
+pub(crate) use super::catalog_view::{CatalogSnapCache, StatsTableCache};
+pub(crate) use super::runtime::{TxIdAllocCache, TxIdScopeGen};
+
+/// Snapshot of bounded per-core metadata cache occupancy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct MetadataCacheStats {
+  /// Strong entries resident in `txid_alloc_map`.
+  pub txid_strong_len: usize,
+  /// Weak entries still referenced by live transactions.
+  pub txid_weak_len: usize,
+  /// Cached table statistics entries.
+  pub stats_len: usize,
+  /// Estimated bytes occupied by cached table statistics.
+  pub stats_bytes: usize,
+  /// Shared base catalog snapshots resident on this core.
+  pub catalog_snap_len: usize,
+  /// Estimated bytes occupied by shared base catalog snapshots.
+  pub catalog_snap_bytes: usize,
+  /// Unpinned idle databases currently tracked by the LRU.
+  pub idle_db_len: usize,
+  /// Committed usage mirror entries on this core.
+  pub usage_committed_len: usize,
+}
 use super::*;
-use crate::sql::CachedPlanEntry;
+use crate::{sql::CachedPlanEntry, tier2::view_trigger_rel_id};
 
 /// Depth of each worker-to-Infra local usage batch SPSC ring.
 pub(crate) const LOCAL_USAGE_BATCH_RING_CAP: usize = 64;
 /// Periodic local usage flush interval in milliseconds.
 pub(crate) const LOCAL_USAGE_FLUSH_INTERVAL_MS: u64 = 1_000;
+/// Maximum idle databases kept warm per core before LRU eviction reclaims them.
+pub(crate) const IDLE_DB_CACHE_CAP: usize = 1_024;
+/// Maximum entries kept in the committed usage mirror per core.
+pub(crate) const USAGE_COMMITTED_CAP: usize = 16_384;
+/// Maximum entries kept in the revocation watermark maps per core.
+pub(crate) const REVOKE_COMMITTED_CAP: usize = 16_384;
+/// Byte budget of the per-core shared plan cache (32 MiB).
+pub(crate) const PLAN_CACHE_BYTE_CAP: usize = 32 * 1024 * 1024;
 /// Per-worker SPSC sender carrying aggregated usage batches to the Infra core.
 pub(crate) type LocalUsageTx = AsyncTx<spsc::Ring<LocalUsageBatch>>;
 
@@ -202,8 +233,256 @@ impl<B: KvClient> EngineCtx<B> {
   }
 }
 
-/// Core-local cache of durable write transaction-id allocators keyed by database.
-pub(crate) type TxIdAllocMap<B> = HashMap<(OrgId, DatabaseId), Rc<TxIdAllocator<B>>>;
+/// Reference-counted idle database LRU tracker.
+///
+/// Pinned databases stay out of the eviction queue until their last holder
+/// unpins them; unpinned databases compete in a bounded LRU whose overflow
+/// triggers immediate per-DB cache reclamation.
+pub(crate) struct IdleDbTracker {
+  idle: BoundedLru<(OrgId, DatabaseId), ()>,
+  pin_map: HashMap<(OrgId, DatabaseId), u32>,
+}
+
+impl IdleDbTracker {
+  pub(crate) fn new(cap: usize) -> Self {
+    Self {
+      idle: BoundedLru::with_capacity_clamped(cap),
+      pin_map: HashMap::default(),
+    }
+  }
+
+  pub(crate) fn pin(&mut self, org_id: OrgId, db_id: DatabaseId) {
+    let key = (org_id, db_id);
+    self.idle.remove(&key);
+    let slot = self.pin_map.entry(key).or_insert(0);
+    *slot = slot.saturating_add(1);
+  }
+
+  pub(crate) fn unpin(&mut self, org_id: OrgId, db_id: DatabaseId) -> Option<(OrgId, DatabaseId)> {
+    let key = (org_id, db_id);
+    let cnt = self.pin_map.get_mut(&key)?;
+    *cnt = cnt.saturating_sub(1);
+    if *cnt > 0 {
+      return None;
+    }
+    self.pin_map.remove(&key);
+    self.idle.insert(key, ()).map(|(evicted, ())| evicted)
+  }
+
+  pub(crate) fn touch(&mut self, org_id: OrgId, db_id: DatabaseId) -> Option<(OrgId, DatabaseId)> {
+    let key = (org_id, db_id);
+    if self.pin_map.contains_key(&key) {
+      return None;
+    }
+    self.idle.insert(key, ()).map(|(evicted, ())| evicted)
+  }
+
+  pub(crate) fn remove(&mut self, org_id: OrgId, db_id: DatabaseId) {
+    self.idle.remove(&(org_id, db_id));
+  }
+
+  pub(crate) fn pop_idle(&mut self) -> Option<(OrgId, DatabaseId)> {
+    self.idle.pop_tail().map(|(key, ())| key)
+  }
+
+  #[inline]
+  pub(crate) fn is_pinned(&self, org_id: OrgId, db_id: DatabaseId) -> bool {
+    self.pin_map.contains_key(&(org_id, db_id))
+  }
+
+  #[inline]
+  pub(crate) fn idle_len(&self) -> usize {
+    self.idle.len()
+  }
+}
+
+impl<B: KvClient> EngineCtx<B> {
+  /// Captures the current drop/eviction generation of `(org_id, db_id)`.
+  pub(crate) fn txid_scope_gen(&self, org_id: OrgId, db_id: DatabaseId) -> TxIdScopeGen {
+    self
+      .inval
+      .db_state
+      .borrow()
+      .get(&(org_id, db_id))
+      .map_or_else(TxIdScopeGen::default, |state| TxIdScopeGen {
+        evicted_inv_gen: state.evicted_inv_gen,
+        dropped_ts: state.dropped_ts,
+      })
+  }
+
+  /// Core-local byte-weighted statistics cache.
+  #[inline]
+  pub(crate) fn stats_cache(&self) -> &StatsTableCache {
+    &self.catalog.stats_cache
+  }
+
+  /// Looks up a shared base catalog snapshot for `(org_id, db_id, epoch)`.
+  #[inline]
+  pub(crate) fn shared_catalog_snapshot(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    epoch: u64,
+  ) -> Option<Rc<EmbedCatalog>> {
+    self.catalog.catalog_snap_cache.get(org_id, db_id, epoch)
+  }
+
+  /// Publishes a shared base catalog snapshot for `(org_id, db_id, epoch)`.
+  #[inline]
+  pub(crate) fn cache_catalog_snapshot(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    epoch: u64,
+    catalog: Rc<EmbedCatalog>,
+  ) {
+    self
+      .catalog
+      .catalog_snap_cache
+      .insert(org_id, db_id, epoch, catalog);
+  }
+
+  /// Pins `(org_id, db_id)` so idle LRU eviction skips it while active.
+  pub fn pin_db(&self, org_id: OrgId, db_id: DatabaseId) {
+    self.inval.idle_db.borrow_mut().pin(org_id, db_id);
+  }
+
+  /// Releases one pin on `(org_id, db_id)`, reclaiming any evicted cold DB.
+  pub fn unpin_db(&self, org_id: OrgId, db_id: DatabaseId) -> Option<(OrgId, DatabaseId)> {
+    let evicted = self.inval.idle_db.borrow_mut().unpin(org_id, db_id);
+    if let Some((ev_org, ev_db)) = evicted {
+      self.reclaim_idle_db(ev_org, ev_db);
+    }
+    evicted
+  }
+
+  /// Marks an unpinned database recently used, reclaiming any LRU overflow.
+  pub fn touch_idle_db(&self, org_id: OrgId, db_id: DatabaseId) -> Option<(OrgId, DatabaseId)> {
+    let evicted = self.inval.idle_db.borrow_mut().touch(org_id, db_id);
+    if let Some((ev_org, ev_db)) = evicted {
+      self.reclaim_idle_db(ev_org, ev_db);
+    }
+    evicted
+  }
+
+  /// Reclaims every resident per-database cache for an unpinned database.
+  pub fn reclaim_idle_db(&self, org_id: OrgId, db_id: DatabaseId) -> bool {
+    if self.inval.idle_db.borrow().is_pinned(org_id, db_id) {
+      return false;
+    }
+    self.inval.idle_db.borrow_mut().remove(org_id, db_id);
+    self.catalog.kv.cache().remove_db(org_id.get(), db_id.get());
+    let (table_id_li, view_rel_id_li) = {
+      let dir = self.catalog.dir.borrow();
+      let table_id_li = dir.table_id_li(org_id, db_id);
+      let view_rel_id_li: Vec<u64> = dir
+        .view_li(org_id, db_id)
+        .map(|view| view_trigger_rel_id(org_id, db_id, view.meta.view_id))
+        .collect();
+      (table_id_li, view_rel_id_li)
+    };
+    self.catalog.dir.borrow_mut().evict_db(org_id, db_id);
+    self.catalog.acl.borrow_mut().clear_db(org_id, db_id);
+    self.invalidate_pg_db_cache(org_id, db_id);
+    {
+      let mut store = self.catalog.table_store.borrow_mut();
+      for table_id in &table_id_li {
+        store.remove(table_id);
+      }
+    }
+    self.catalog.sequence.borrow_mut().clear_db(org_id, db_id);
+    self.tier2.evict_db_scope(org_id, db_id);
+    for table_id in &table_id_li {
+      self.tier2.evict_table(org_id, db_id, table_id.get());
+    }
+    for rel_id in &view_rel_id_li {
+      self.tier2.evict_table(org_id, db_id, *rel_id);
+    }
+    {
+      let mut reg = self.plugin.reg.borrow_mut();
+      self.plugin.host.clear_db_ext_scope(org_id, db_id, &mut reg);
+    }
+    self.plugin.host.clear_db_gen(org_id, db_id);
+    self.catalog.txid_alloc_map.borrow_mut().evict_db(org_id, db_id);
+    self.catalog.stats_cache.evict_db(org_id, db_id);
+    self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
+    self.catalog.auto_id.0.invalidate_db(org_id.get(), db_id.get());
+    let _ = self.catalog.sys_id.invalidate_db(org_id.get(), db_id.get());
+    {
+      let mut state = self.inval.db_state.borrow_mut();
+      let keep_tombstone = state
+        .get(&(org_id, db_id))
+        .is_some_and(|s| !s.loaded && s.exist_ts == Tso::ZERO && s.dropped_ts > Tso::ZERO);
+      if !keep_tombstone {
+        state.remove(&(org_id, db_id));
+      }
+    }
+    true
+  }
+
+  /// Evicts idle databases until at most `target_idle` remain warm.
+  pub fn evict_idle_dbs_to(&self, target_idle: usize) -> usize {
+    let mut evicted = 0_usize;
+    while self.inval.idle_db.borrow().idle_len() > target_idle {
+      let Some((org_id, db_id)) = self.inval.idle_db.borrow_mut().pop_idle() else {
+        break;
+      };
+      if self.reclaim_idle_db(org_id, db_id) {
+        evicted = evicted.saturating_add(1);
+      }
+    }
+    evicted
+  }
+
+  /// Bounds auxiliary per-core maps (`usage_committed`, `revoke_*_tso`).
+  pub fn trim_auxiliary_maps(&self) {
+    {
+      let mut usage = self.runtime.usage_committed.borrow_mut();
+      while usage.len() > USAGE_COMMITTED_CAP {
+        if usage.pop_first().is_none() {
+          break;
+        }
+      }
+    }
+    trim_tso_map(
+      &mut self.cluster.revoke_committed_tso.borrow_mut(),
+      REVOKE_COMMITTED_CAP,
+    );
+    trim_tso_map(
+      &mut self.cluster.revoke_disconnected_tso.borrow_mut(),
+      REVOKE_COMMITTED_CAP,
+    );
+  }
+
+  /// Snapshot of bounded per-core metadata cache occupancy.
+  #[must_use]
+  pub fn metadata_cache_stats(&self) -> MetadataCacheStats {
+    let txid = self.catalog.txid_alloc_map.borrow();
+    MetadataCacheStats {
+      txid_strong_len: txid.strong_len(),
+      txid_weak_len: txid.weak_len(),
+      stats_len: self.catalog.stats_cache.len(),
+      stats_bytes: self.catalog.stats_cache.size_bytes(),
+      catalog_snap_len: self.catalog.catalog_snap_cache.len(),
+      catalog_snap_bytes: self.catalog.catalog_snap_cache.size_bytes(),
+      idle_db_len: self.inval.idle_db.borrow().idle_len(),
+      usage_committed_len: self.runtime.usage_committed.borrow().len(),
+    }
+  }
+}
+
+/// Drops the oldest-timestamp entries once an org revocation map exceeds `cap`.
+fn trim_tso_map(map: &mut HashMap<OrgId, Tso>, cap: usize) {
+  if map.len() <= cap {
+    return;
+  }
+  let mut entry_li: Vec<(OrgId, Tso)> = map.iter().map(|(&org, &ts)| (org, ts)).collect();
+  entry_li.sort_unstable_by_key(|&(_, ts)| ts);
+  let drop_cnt = map.len().saturating_sub(cap);
+  for (org, _) in entry_li.into_iter().take(drop_cnt) {
+    map.remove(&org);
+  }
+}
 
 /// Resident catalog, allocators and open stores of one core.
 pub(crate) struct CatalogPlane<B: KvClient> {
@@ -217,8 +496,12 @@ pub(crate) struct CatalogPlane<B: KvClient> {
   pub(crate) auto_id: Rc<AutoIdCache<B>>,
   /// Cluster-global identifier allocator over `SYS_AUTOID`.
   pub(crate) sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<B>>>,
-  /// Per-database durable write transaction-id allocators cached on this core.
-  pub(crate) txid_alloc_map: RefCell<TxIdAllocMap<B>>,
+  /// Bounded strong+weak cache of per-database durable write-xid allocators.
+  pub(crate) txid_alloc_map: RefCell<TxIdAllocCache<B>>,
+  /// Byte-weighted SIEVE cache of decoded `SYS_STATS` catalogs.
+  pub(crate) stats_cache: StatsTableCache,
+  /// Byte-weighted SIEVE cache of shared base `EmbedCatalog` snapshots.
+  pub(crate) catalog_snap_cache: CatalogSnapCache,
   /// Table stores opened by DDL and DML of this core.
   pub(crate) table_store: RefCell<HashMap<TableId, TableStore>>,
   /// Shared online DDL executor of this core, created on first use.
@@ -377,6 +660,8 @@ pub(crate) struct InvalPlane<B: KvClient> {
   pub(crate) inv_overflow: Cell<bool>,
   /// Per-database lazy load state and invalidation epochs.
   pub(crate) db_state: RefCell<DbStateMap>,
+  /// Reference-counted idle database LRU tracker.
+  pub(crate) idle_db: RefCell<IdleDbTracker>,
   /// Bounded dual-limit cache for `_sys` role graphs and `_pg` single-database auth entries.
   pub(crate) org_cache: RefCell<org_cache::OrgAuthCache>,
   /// Weak handles of every org plane registered on this core.

@@ -286,6 +286,7 @@ async fn execute_update_locked<B: KvClient>(
   let Some(new_value_li) = apply_assignments(ctx, fast, plan_ref, slot, row_val_li)? else {
     return Ok(Some(PointUpdateOutcome::none(false)));
   };
+  mark_non_finite_numeric_if_needed(ctx, fast.store.meta(), &new_value_li).await?;
   fast
     .store
     .update_with_old(&mut txn, handle, &new_value_li, Some(&raw))
@@ -335,6 +336,7 @@ async fn execute_update_optimistic<B: KvClient>(
   let Some(new_value_li) = apply_assignments(ctx, fast, plan_ref, slot, row_val_li)? else {
     return Ok(Some(PointUpdateOutcome::none(false)));
   };
+  mark_non_finite_numeric_if_needed(ctx, fast.store.meta(), &new_value_li).await?;
   // Pass the raw payload already read above to skip a redundant point read.
   if let Err(err) = fast
     .store
@@ -466,6 +468,12 @@ async fn execute_update_pessimistic<B: KvClient>(
         return Err(err);
       }
     };
+    if let Err(err) =
+      mark_non_finite_numeric_if_needed(ctx, fast.store.meta(), &new_value_li).await
+    {
+      let _ = txn.rollback().await;
+      return Err(err);
+    }
     if let Err(err) = fast
       .store
       .update_with_old(&mut txn, handle, &new_value_li, Some(&raw))
@@ -575,4 +583,30 @@ fn apply_assignments<B: KvClient>(
   let new_value_li: RowValueLi = fast.projection.iter().copied().zip(row_val_li).collect();
   validate_fast_update_row(ctx, meta, &new_value_li)?;
   Ok(Some(new_value_li))
+}
+
+async fn mark_non_finite_numeric_if_needed<B: KvClient>(
+  ctx: &BridgeCtx<'_, B>,
+  meta: &TableMeta,
+  new_value_li: &[(ColId, OwnedDatum)],
+) -> PgResult<()> {
+  let dirty_col_li: Vec<ColId> = new_value_li
+    .iter()
+    .filter_map(|(col_id, datum)| {
+      let col = meta.column(*col_id)?;
+      (col.pg_type == SqlType::Numeric
+        && !col.has_non_finite_numeric
+        && matches!(datum, OwnedDatum::Numeric(dec) if !dec.is_finite()))
+      .then_some(*col_id)
+    })
+    .collect();
+  if dirty_col_li.is_empty() {
+    return Ok(());
+  }
+  ctx
+    .engine
+    .mark_columns_non_finite_numeric(meta, &dirty_col_li, ctx.budget)
+    .await
+    .map_err(store_diag)?;
+  Ok(())
 }

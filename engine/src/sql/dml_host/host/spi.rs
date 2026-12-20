@@ -1,4 +1,5 @@
 use super::*;
+use crate::sql::store_diag;
 
 impl<B: KvClient> DmlHostSpi<B> for EmbedDmlHost<'_, B> {
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
@@ -430,6 +431,71 @@ impl<B: KvClient> DmlHostSpi<B> for EmbedDmlHost<'_, B> {
     _old_row: Option<&[OwnedDatum]>,
     new_row: &[OwnedDatum],
   ) -> ExecResult<()> {
+    if event != DmlEvent::Delete {
+      let meta = store.meta();
+      if meta.table_id == self.table.table_id {
+        if !self.finite_numeric_pos_li.is_empty() {
+          let dirty_col_li: Vec<ColId> = self
+            .finite_numeric_pos_li
+            .iter()
+            .filter_map(|&(pos, col_id)| {
+              matches!(new_row.get(pos), Some(OwnedDatum::Numeric(dec)) if !dec.is_finite())
+                .then_some(col_id)
+            })
+            .collect();
+          if !dirty_col_li.is_empty() {
+            self
+              .bridge
+              .engine
+              .mark_columns_non_finite_numeric(meta, &dirty_col_li, self.bridge.budget)
+              .await
+              .map_err(|err| ExecError::Diag(store_diag(err)))?;
+            self
+              .finite_numeric_pos_li
+              .retain(|&(_, col_id)| !dirty_col_li.contains(&col_id));
+          }
+        }
+      } else {
+        let child_proj = store.full_projection();
+        let dirty_col_li: Vec<ColId> = child_proj
+          .iter()
+          .enumerate()
+          .filter_map(|(pos, &col_id)| {
+            let col = meta.column(col_id)?;
+            (col.pg_type == SqlType::Numeric
+              && !col.has_non_finite_numeric
+              && matches!(new_row.get(pos), Some(OwnedDatum::Numeric(dec)) if !dec.is_finite()))
+            .then_some(col_id)
+          })
+          .collect();
+        if !dirty_col_li.is_empty() {
+          self
+            .bridge
+            .engine
+            .mark_columns_non_finite_numeric(meta, &dirty_col_li, self.bridge.budget)
+            .await
+            .map_err(|err| ExecError::Diag(store_diag(err)))?;
+          let parent_dirty_li: Vec<ColId> = dirty_col_li
+            .iter()
+            .copied()
+            .filter(|col_id| {
+              self
+                .table
+                .column(*col_id)
+                .is_some_and(|c| c.pg_type == SqlType::Numeric && !c.has_non_finite_numeric)
+            })
+            .collect();
+          if !parent_dirty_li.is_empty() {
+            self
+              .bridge
+              .engine
+              .mark_columns_non_finite_numeric(&self.table, &parent_dirty_li, self.bridge.budget)
+              .await
+              .map_err(|err| ExecError::Diag(store_diag(err)))?;
+          }
+        }
+      }
+    }
     if !self.has_gin && !self.has_hnsw {
       return Ok(());
     }

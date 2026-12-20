@@ -138,9 +138,10 @@ fn column_wire_ok(column: &ColumnMeta) -> bool {
   } else {
     (None, None)
   };
-  is_tikv_table_scan_wire(column.pg_type, prec, scale)
+  let numeric_finite = !column.has_non_finite_numeric;
+  is_tikv_table_scan_wire(column.pg_type, prec, scale, numeric_finite)
     && column.missing_val.as_ref().is_none_or(|datum| {
-      encode_tikv_column_default(column.pg_type, prec, scale, datum).is_some()
+      encode_tikv_column_default(column.pg_type, prec, scale, numeric_finite, datum).is_some()
     })
 }
 

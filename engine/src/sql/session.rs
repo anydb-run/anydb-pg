@@ -191,6 +191,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
     }
     let after_work_mem = engine.runtime.work_mem;
+    engine.pin_db(effective_auth.org_id, effective_auth.db_id);
     Self {
       engine,
       identity: IdentityPlane {

@@ -384,6 +384,10 @@ fn write_join_at(
     JoinKind::Right => " RIGHT JOIN ",
     JoinKind::Full => " FULL JOIN ",
     JoinKind::Cross => " CROSS JOIN ",
+    JoinKind::Semi => " SEMI JOIN ",
+    JoinKind::AntiSemi => " ANTI SEMI JOIN ",
+    JoinKind::LeftOuterSemi => " LEFT OUTER SEMI JOIN ",
+    JoinKind::AntiLeftOuterSemi => " ANTI LEFT OUTER SEMI JOIN ",
   });
   if let Node::From(right) = arena.node(join.right) {
     write_from_item_at(arena, right, out, depth.saturating_add(1))?;

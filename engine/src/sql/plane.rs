@@ -183,3 +183,25 @@ pub(super) struct UsagePlane {
   /// Durable auto-increment reservations issued by this session.
   pub(super) auto_id_fetch_cnt: u64,
 }
+
+impl super::CachedPlanEntry {
+  /// Approximate heap bytes owned by this compiled plan entry.
+  pub(crate) fn heap_bytes(&self) -> usize {
+    use core::mem::size_of;
+
+    use anydb_base::TableId;
+    use anydb_plan::plan_cache::plan_ir_heap_bytes;
+
+    let col_name_bytes: usize = self.col_name_li.iter().map(String::capacity).sum();
+    self
+      .trimmed_sql
+      .len()
+      .saturating_add(plan_ir_heap_bytes(&self.plan))
+      .saturating_add(col_name_bytes)
+      .saturating_add(self.col_name_li.capacity() * size_of::<String>())
+      .saturating_add(self.col_ty_li.capacity() * size_of::<SqlType>())
+      .saturating_add(self.col_tymod_li.capacity() * size_of::<i32>())
+      .saturating_add(self.inferred_param_li.capacity() * size_of::<u32>())
+      .saturating_add(self.table_ver_li.capacity() * size_of::<(TableId, u64)>())
+  }
+}

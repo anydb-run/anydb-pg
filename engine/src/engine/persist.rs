@@ -186,6 +186,81 @@ impl<B: KvClient> EngineCtx<B> {
     Ok(outcome.commit_ts)
   }
 
+  /// Monotonically marks numeric columns as containing non-finite sentinels
+  /// (`NaN`, `±Infinity`), persisting the flag and invalidating local caches.
+  ///
+  /// Returns `Ok(true)` when at least one column transitioned from finite to
+  /// non-finite and the table version was bumped.
+  pub(crate) async fn mark_columns_non_finite_numeric(
+    &self,
+    table: &TableMeta,
+    col_id_li: &[ColId],
+    budget: TimeoutBudget,
+  ) -> Result<bool> {
+    if col_id_li.is_empty() {
+      return Ok(false);
+    }
+    let Some(mut embed) = self
+      .catalog
+      .dir
+      .borrow()
+      .table_by_id(table.org_id, table.db_id, table.table_id)
+      .cloned()
+    else {
+      return Ok(false);
+    };
+    let mut changed = false;
+    for &col_id in col_id_li {
+      if let Some(col) = embed.meta.column_li.iter_mut().find(|c| c.col_id == col_id)
+        && col.pg_type == SqlType::Numeric
+        && !col.has_non_finite_numeric
+      {
+        col.has_non_finite_numeric = true;
+        changed = true;
+      }
+    }
+    if !changed {
+      return Ok(false);
+    }
+    let expected_ver = embed.meta.table_version;
+    embed.meta.table_version = expected_ver.saturating_add(1);
+    if !embed.meta.temporary {
+      let part_entry = self
+        .tier2
+        .part_snapshot_for_table(table.org_id, table.db_id, table.table_id.get());
+      let ext_li = catalog_store::encode_table_ext(
+        embed.identity_col,
+        &embed.fk_li,
+        embed.temp_owner,
+        part_entry.as_ref(),
+      );
+      self
+        .persist_table_ext_with_gc(
+          &embed.meta,
+          &ext_li,
+          Some(expected_ver),
+          Vec::new(),
+          budget,
+        )
+        .await?;
+    } else {
+      self.advance_db_epoch(table.org_id, table.db_id, 0);
+    }
+    let name = embed.meta.name.to_string();
+    self
+      .catalog
+      .dir
+      .borrow_mut()
+      .insert_table(table.org_id, table.db_id, name, embed.clone());
+    self.evict_table_store(&embed.meta);
+    self
+      .catalog
+      .catalog_snap_cache
+      .evict_db(table.org_id, table.db_id);
+    self.prune_plan_cache(table.org_id, table.db_id);
+    Ok(true)
+  }
+
   /// Moves one table across schemas in `SYS_META_OBJ`, `SYS_META_OID`, `SYS_META_POLICY`, and `SYS_META_TRIGGER`.
   pub(crate) async fn move_table_persisted(
     &self,

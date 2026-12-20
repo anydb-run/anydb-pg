@@ -1,11 +1,7 @@
 //! `SYS_STATS` loading and join-order optimization bridge.
 
 use core::fmt;
-use std::{
-  any::Any,
-  rc::{Rc, Weak},
-  time::Instant,
-};
+use std::{rc::Rc, time::Instant};
 
 use anydb_exec::{TABLE_STAT_COL, stats_key};
 use anydb_kv::{GetReq, KvClient, KvError, ReadMode};
@@ -15,19 +11,16 @@ use anydb_plan::{
 };
 
 use super::{prelude::*, *};
-
-/// One cached table-level stats generation.
-struct CachedTable {
-  /// Catalog table version the decoded payload was built against.
-  table_version: u64,
-  /// Raw table-level payload, the table's statistics generation.
-  raw: Option<Vec<u8>>,
-  /// Decoded single-table catalog; `None` records a missing `SYS_STATS` row.
-  stats: Option<Rc<StatsCatalog>>,
-}
+use crate::engine::CachedStatsEntry;
 
 /// One table cache entry waiting to be written back after a lookup.
 struct TableStatsUpdate {
+  /// Owning organization.
+  org_id: OrgId,
+  /// Owning database.
+  db_id: DatabaseId,
+  /// Logical table identifier for targeted DDL invalidation.
+  table_id: TableId,
   /// Table-level `SYS_STATS` key.
   key: Vec<u8>,
   /// Catalog table version of the decoded generation.
@@ -36,45 +29,6 @@ struct TableStatsUpdate {
   raw: Option<Vec<u8>>,
   /// Decoded single-table catalog.
   stats: Option<Rc<StatsCatalog>>,
-}
-
-/// Per-core read-only cache of decoded `SYS_STATS` catalogs.
-struct StatsCache {
-  /// Identity of the engine core owning this cache.
-  owner: Weak<dyn Any>,
-  /// Cached tables keyed by the table-level `SYS_STATS` key.
-  table_map: HashMap<Vec<u8>, CachedTable>,
-}
-
-thread_local! {
-  /// Core-local statistics catalogs, one entry per live engine core on this thread.
-  static STATS_CACHE_LI: RefCell<Vec<StatsCache>> = const { RefCell::new(Vec::new()) };
-}
-
-/// Runs `f` over the cache of `engine_rc`, creating it on first use and
-/// dropping entries whose engine core has ended.
-fn with_engine_cache<B: KvClient, R>(
-  engine_rc: &Rc<EngineCtx<B>>,
-  f: impl FnOnce(&mut HashMap<Vec<u8>, CachedTable>) -> R,
-) -> R {
-  let any: Rc<dyn Any> = engine_rc.clone();
-  let owner = Rc::downgrade(&any);
-  STATS_CACHE_LI.with(|cell| {
-    let mut cache_li = cell.borrow_mut();
-    cache_li.retain(|cache| cache.owner.upgrade().is_some());
-    if let Some(pos) = cache_li
-      .iter()
-      .position(|cache| Weak::ptr_eq(&cache.owner, &owner))
-    {
-      return f(&mut cache_li[pos].table_map);
-    }
-    cache_li.push(StatsCache {
-      owner,
-      table_map: HashMap::new(),
-    });
-    let last = cache_li.len().saturating_sub(1);
-    f(&mut cache_li[last].table_map)
-  })
 }
 
 /// Decoded statistics view over the table catalogs of one query.
@@ -189,24 +143,15 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
   }
   let mut raw_opt_li: Vec<Option<Vec<u8>>> = raw_li;
 
-  let hit_li: Vec<Option<Option<Rc<StatsCatalog>>>> =
-    with_engine_cache(&ctx.engine_rc, |table_map| {
-      meta_li
-        .iter()
-        .zip(table_key_li.iter())
-        .enumerate()
-        .map(|(idx, (meta, key))| {
-          let entry = table_map.get(key)?;
-          if entry.table_version == meta.table_version
-            && entry.raw.as_ref() == raw_opt_li[idx].as_ref()
-          {
-            Some(entry.stats.clone())
-          } else {
-            None
-          }
-        })
-        .collect()
-    });
+  let stats_cache = ctx.engine.stats_cache();
+  let hit_li: Vec<Option<Option<Rc<StatsCatalog>>>> = meta_li
+    .iter()
+    .zip(table_key_li.iter())
+    .enumerate()
+    .map(|(idx, (meta, key))| {
+      stats_cache.get_if_fresh(key, meta.table_version, raw_opt_li[idx].as_deref())
+    })
+    .collect();
 
   let mut loaded = LoadedStats::default();
   let mut miss_catalog_li: Vec<Option<StatsCatalog>> = (0..meta_li.len()).map(|_| None).collect();
@@ -224,6 +169,9 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
     }
     let Some(raw) = raw_opt_li[idx].as_ref() else {
       update_li.push(TableStatsUpdate {
+        org_id: meta.org_id,
+        db_id: meta.db_id,
+        table_id: meta.table_id,
         key: key.clone(),
         table_version: meta.table_version,
         raw: None,
@@ -305,6 +253,9 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
     let meta = &meta_li[idx];
     let stats = Rc::new(catalog);
     update_li.push(TableStatsUpdate {
+      org_id: meta.org_id,
+      db_id: meta.db_id,
+      table_id: meta.table_id,
       key: table_key_li[idx].clone(),
       table_version: meta.table_version,
       raw: raw_opt_li[idx].take(),
@@ -313,19 +264,18 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
     loaded.table_catalog_map.insert(meta.table_id, stats);
   }
 
-  if !update_li.is_empty() {
-    with_engine_cache(&ctx.engine_rc, |table_map| {
-      for update in update_li {
-        table_map.insert(
-          update.key,
-          CachedTable {
-            table_version: update.table_version,
-            raw: update.raw,
-            stats: update.stats,
-          },
-        );
-      }
-    });
+  for update in update_li {
+    stats_cache.insert(
+      update.key,
+      CachedStatsEntry {
+        org_id: update.org_id,
+        db_id: update.db_id,
+        table_id: update.table_id,
+        table_version: update.table_version,
+        raw: update.raw,
+        stats: update.stats,
+      },
+    );
   }
 
   Ok(loaded)

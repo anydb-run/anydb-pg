@@ -250,6 +250,6 @@ impl<B: KvClient> EngineCtx<B> {
         .db_state
         .borrow()
         .get(&(org_id, db_id))
-        .is_some_and(|state| state.exist_ts >= drop_ts)
+        .is_some_and(|state| state.exist_ts >= drop_ts || state.dropped_ts > drop_ts)
   }
 }

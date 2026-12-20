@@ -33,7 +33,7 @@ pub mod tier2;
 
 pub use auth::{EmbedOrgPlane, PgOrgAuth, auth_diag, session_identity};
 pub use cluster::RevokeStatus;
-pub use engine::{EngineCtx, OrgCatalog, RuntimeInvalidation};
+pub use engine::{EngineCtx, MetadataCacheStats, OrgCatalog, RuntimeInvalidation};
 pub use instance::{
   AnyDbBuilder, AnyDbInstance, CoreBoot, CoreRole, CoreSpec, SessionHandle, TopologyRuntime,
   WorkerReq, own_output, run_topology, run_topology_with_boot, run_topology_with_plugin_set,

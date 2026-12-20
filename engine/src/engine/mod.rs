@@ -74,7 +74,7 @@ use anydb_pg_sysview::{
 };
 use anydb_plan::{
   CatalogView, ForeignKey, SchemaMeta, SequenceMeta, SharedPlanCache, TableSnapshot, ViewMeta,
-  plan_cache::shared_plan_cache, resolve_role_member,
+  resolve_role_member,
 };
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginRegistry, PluginSet, PluginTypeDef};
@@ -86,7 +86,7 @@ pub(crate) use auth_lookup::{
   DbLookupKey, OrgSnapshot, StartupRoleReject, role_can_access_db, role_member_pair_li,
   startup_role_diag, validate_startup_role,
 };
-pub(crate) use catalog_view::EmbedCatalog;
+pub(crate) use catalog_view::{CachedStatsEntry, EmbedCatalog};
 use hio::chan::{MAsyncTx, mpmc};
 use hio_sync::{AbortSource, AbortToken, Notify};
 use hipstr::LocalHipStr;
@@ -95,6 +95,7 @@ pub use invalidation::{RuntimeInvalidation, UserRevoke};
 pub(crate) use org_cache::{PgDbAuth, PgRoleDefault};
 pub use provision::PgProvision;
 pub(crate) use sidecar_reconcile::SidecarKeyReconcileReq;
+pub use plane::MetadataCacheStats;
 pub(crate) use plane::{
   LOCAL_USAGE_BATCH_RING_CAP, LOCAL_USAGE_FLUSH_INTERVAL_MS, LocalUsageTx,
 };

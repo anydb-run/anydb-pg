@@ -392,7 +392,7 @@ fn add_column_default_encodes_column_info_default_val_and_matches_local() -> Tes
     assert_eq!(c_col.missing_val, Some(OwnedDatum::Int4(42)));
 
     let expected_default =
-      encode_tikv_column_default(SqlType::Int4, None, None, &OwnedDatum::Int4(42))
+      encode_tikv_column_default(SqlType::Int4, None, None, true, &OwnedDatum::Int4(42))
         .ok_or("expected encoded Int4(42) default")?;
     assert!(!expected_default.is_empty());
 
@@ -469,6 +469,58 @@ fn add_column_default_encodes_column_info_default_val_and_matches_local() -> Tes
       backend.dag_cnt(),
       0,
       "unencodable missing_val must stay local without error"
+    );
+
+    // Bounded NUMERIC(10, 2) stays pushable while finite, then flips its
+    // monotonic metadata flag off TiKV TableScan once NaN/±Infinity is stored.
+    // (`MockCluster::eval_node` does not project `TableScan` decimal payloads
+    // by `column_id`, so check the DAG dispatch here and exact rows after the
+    // column falls back to the local scan path.)
+    exec_ok(
+      &mut dag_session,
+      "CREATE TABLE t_nf (id int8 PRIMARY KEY, v numeric(10, 2))",
+    )
+    .await?;
+    exec_ok(&mut dag_session, "INSERT INTO t_nf VALUES (1, 1.25)").await?;
+    backend.reset_dag_cnt();
+    let _ = run_row_li(&mut dag_session, "SELECT id, v FROM t_nf ORDER BY id").await?;
+    assert!(
+      backend.dag_cnt() > 0,
+      "finite bounded NUMERIC(10, 2) must keep TiKV TableScan pushdown"
+    );
+    exec_ok(
+      &mut dag_session,
+      "INSERT INTO t_nf VALUES (2, 'NaN'), (3, 'Infinity'), (4, '-Infinity')",
+    )
+    .await?;
+    backend.reset_dag_cnt();
+    let nf_row_li = run_row_li(&mut dag_session, "SELECT id, v FROM t_nf ORDER BY id").await?;
+    assert_eq!(
+      nf_row_li,
+      vec![
+        vec![Some(b"1".to_vec()), Some(b"1.25".to_vec())],
+        vec![Some(b"2".to_vec()), Some(b"NaN".to_vec())],
+        vec![Some(b"3".to_vec()), Some(b"Infinity".to_vec())],
+        vec![Some(b"4".to_vec()), Some(b"-Infinity".to_vec())],
+      ]
+    );
+    assert_eq!(
+      backend.dag_cnt(),
+      0,
+      "column holding non-finite numeric must stay local"
+    );
+    backend.reset_dag_cnt();
+    let nf_cnt_li = run_row_li(&mut dag_session, "SELECT COUNT(v) FROM t_nf").await?;
+    assert_eq!(nf_cnt_li, vec![vec![Some(b"4".to_vec())]]);
+    assert_eq!(
+      backend.dag_cnt(),
+      0,
+      "COUNT(v) over non-finite numeric must stay local"
+    );
+    let sum_err = run_row_li(&mut dag_session, "SELECT SUM(v) FROM t_nf").await;
+    assert!(
+      sum_err.is_err(),
+      "local SUM on non-finite numeric must report 22000 instead of TiKV corruption"
     );
     Ok(())
   }))

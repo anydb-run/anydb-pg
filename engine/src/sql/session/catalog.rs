@@ -26,6 +26,52 @@ impl<B: KvClient> EmbedSqlSession<B> {
     {
       return Ok(Rc::clone(cached));
     }
+    if db_list_refreshed {
+      self.engine.catalog.catalog_snap_cache.evict_db(org_id, db_id);
+    }
+    let temp_owner = u32::try_from(self.backend_pid())
+      .ok()
+      .filter(|pid| *pid != 0);
+    let has_temp = temp_owner.is_some_and(|owner| {
+      self
+        .engine
+        .catalog
+        .dir
+        .borrow()
+        .table_li(org_id, db_id)
+        .any(|(_, table)| table.temp_owner == Some(owner))
+    });
+    if !has_temp
+      && !db_list_refreshed
+      && let Some(shared) = self.engine.shared_catalog_snapshot(org_id, db_id, epoch)
+    {
+      let layout_changed = self.plan.cached_catalog.as_ref().is_some_and(|prev| {
+        super::super::plan_cache::table_layout_changed(
+          prev.table_li.iter().map(|table| {
+            (
+              table.meta.table_id,
+              table.meta.schema_id,
+              table.meta.name.as_str(),
+            )
+          }),
+          shared.table_li.iter().map(|table| {
+            (
+              table.meta.table_id,
+              table.meta.schema_id,
+              table.meta.name.as_str(),
+            )
+          }),
+        )
+      });
+      self.plan.cached_epoch = epoch;
+      self.plan.cached_catalog = Some(Rc::clone(&shared));
+      if layout_changed {
+        self.engine.clear_plan_cache();
+      } else {
+        self.engine.prune_plan_cache(org_id, db_id);
+      }
+      return Ok(shared);
+    }
     let database = self
       .engine
       .catalog
@@ -89,9 +135,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       db_id,
       database,
       self.identity.auth.role_id,
-      u32::try_from(self.backend_pid())
-        .ok()
-        .filter(|pid| *pid != 0),
+      temp_owner,
     );
     built.role_member_li = role_member_li;
     built.role_li = role_li;
@@ -118,6 +162,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
       )
     });
     let built = Rc::new(built);
+    if !has_temp {
+      self
+        .engine
+        .cache_catalog_snapshot(org_id, db_id, built_epoch, Rc::clone(&built));
+    }
     self.plan.cached_epoch = built_epoch;
     self.plan.cached_catalog = Some(Rc::clone(&built));
     if layout_changed {

@@ -270,6 +270,8 @@ impl<B: KvClient> EngineCtx<B> {
         };
         self.apply_catalog_invalidation(inv);
         // A dropped table (`new_epoch == 0`) must not keep minting identifiers.
+        self.catalog.stats_cache.evict_table(org_id, db_id, table_id);
+        self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
         let drop_autoid = (new_epoch == 0).then_some(table_id);
         if schema_id.get() == 0 {
           self.mark_db_stale(org_id, db_id, new_epoch, drop_autoid)
@@ -280,11 +282,15 @@ impl<B: KvClient> EngineCtx<B> {
       InvalidationKey::Database { org_id, db_id } => {
         self.apply_catalog_invalidation(CatalogInvalidation::database(org_id.get(), db_id.get()));
         self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
+        self.catalog.stats_cache.evict_db(org_id, db_id);
+        self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
         self.clear_plan_cache();
         // A database-scoped invalidation covers DDL that adds or removes
         // tables, views, or sequences, so the next entry reloads the full DB
         // snapshot atomically instead of refreshing only DatabaseMeta.
-        self.mark_db_stale(org_id, db_id, 0, None)
+        let next = self.mark_db_stale(org_id, db_id, 0, None);
+        self.touch_idle_db(org_id, db_id);
+        next
       }
       InvalidationKey::DatabaseDropped { org_id, db_id } => {
         self.clear_plan_cache();
@@ -293,6 +299,10 @@ impl<B: KvClient> EngineCtx<B> {
         } else {
           self.apply_catalog_invalidation(CatalogInvalidation::database(org_id.get(), db_id.get()));
           self.evict_db_scope_at(org_id, db_id, ts);
+          self.catalog.txid_alloc_map.borrow_mut().evict_db(org_id, db_id);
+          self.catalog.stats_cache.evict_db(org_id, db_id);
+          self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
+          self.inval.idle_db.borrow_mut().remove(org_id, db_id);
           self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
           self.advance_db_epoch(org_id, db_id, 0)
         }
@@ -316,6 +326,7 @@ impl<B: KvClient> EngineCtx<B> {
         // A schema-scoped refresh replaces only one schema's non-table
         // objects at the next entry point while every resident object stays
         // readable meanwhile.
+        self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
         self.clear_plan_cache();
         self.mark_schema_pending(org_id, db_id, schema_id)
       }
@@ -349,6 +360,9 @@ impl<B: KvClient> EngineCtx<B> {
         for db_id in db_li {
           self.mark_db_stale(org_id, db_id, 0, None);
         }
+        self.catalog.stats_cache.evict_org(org_id);
+        self.catalog.catalog_snap_cache.evict_org(org_id);
+        self.trim_auxiliary_maps();
         self.clear_plan_cache();
         self.invalidate_org_plane_li(OrgInvalidation::org(org_id, ts));
         self.cluster.lock_wake.signal();
@@ -459,6 +473,10 @@ impl<B: KvClient> EngineCtx<B> {
     self.inval.org_cache.borrow_mut().clear_all();
     self.catalog.acl.borrow_mut().clear_role_closure();
     self.catalog.dir.borrow_mut().clear_all_org_dbs_loaded();
+    self.catalog.stats_cache.clear();
+    self.catalog.catalog_snap_cache.clear();
+    self.catalog.txid_alloc_map.borrow_mut().prune_dead_weak();
+    self.trim_auxiliary_maps();
     self.invalidate_org_plane_li(OrgInvalidation::all(commit_ts));
     self.clear_auto_id();
     self.clear_plan_cache();

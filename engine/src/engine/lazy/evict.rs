@@ -193,6 +193,10 @@ impl<B: KvClient> EngineCtx<B> {
       let mut reg = self.plugin.reg.borrow_mut();
       self.plugin.host.clear_db_ext_scope(org_id, db_id, &mut reg);
     }
+    self.catalog.txid_alloc_map.borrow_mut().evict_db(org_id, db_id);
+    self.catalog.stats_cache.evict_db(org_id, db_id);
+    self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
+    self.inval.idle_db.borrow_mut().remove(org_id, db_id);
     self
       .catalog
       .auto_id
