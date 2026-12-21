@@ -41,7 +41,7 @@ impl<B: KvClient> EngineCtx<B> {
       .await
       .map_err(Error::from)?;
     let phys_table_id = self
-      .alloc_database_phys_table_id(org_id, db_id, now, budget)
+      .reserve_database_phys_table_id(org_id, db_id, now, budget)
       .await?;
     let pg_oid = self
       .catalog
@@ -89,40 +89,37 @@ impl<B: KvClient> EngineCtx<B> {
   }
 
   /// Allocates the next physical table id from the database-owned extent list.
-  pub(crate) async fn alloc_database_phys_table_id(
+  ///
+  /// Delegates the read-modify-write to the single atomic CAS entry point on
+  /// [`anydb_catalog::Catalog`] and publishes any newly appended extent to PD.
+  pub(crate) async fn reserve_database_phys_table_id(
     &self,
     org_id: OrgId,
     db_id: DatabaseId,
     now_ms: u64,
     budget: TimeoutBudget,
   ) -> Result<i64> {
-    let mut meta = self
+    let alloc = self
       .catalog
       .kv
-      .get_database(org_id, db_id, budget)
-      .await?
-      .ok_or_else(|| Error::runtime("parent database is not published"))?;
-    let mut appended = None;
-    let phys_table_id = loop {
-      if let Some(id) = meta.take_phys_table_id() {
-        break id;
-      }
-      let extent = self
-        .catalog
-        .sys_id
-        .next_phys_extent(now_ms, budget)
-        .await
-        .map_err(Error::from)?;
-      if !meta.append_phys_extent(extent) {
-        return Err(Error::runtime("database physical extent allocation overflow"));
-      }
-      appended = Some(extent);
-    };
-    self
-      .catalog
-      .kv
-      .update_database(org_id, &meta, None, budget)
-      .await?;
+      .alloc_database_phys_table_id(org_id, db_id, budget, || async {
+        self
+          .catalog
+          .sys_id
+          .next_phys_extent(now_ms, budget)
+          .await
+          .map_err(Error::from)
+      })
+      .await
+      .map_err(|err| match err {
+        Error::Catalog(inner) if matches!(*inner, CatalogError::DatabaseNotFound { .. }) => {
+          Error::runtime("parent database is not published")
+        }
+        other => other,
+      })?;
+    let meta = alloc.meta;
+    let phys_table_id = alloc.phys_table_id;
+    let appended = alloc.appended_extent;
     self
       .catalog
       .dir

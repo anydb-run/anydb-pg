@@ -1,11 +1,5 @@
 //! Subscription worker loop and initial copy replay.
 
-use core::{
-  cell::Cell,
-  ops::{Deref, DerefMut},
-};
-use std::time::Instant;
-
 use anydb_autoid::{SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{ExpBackoff, LeaseOwnerId, TimeoutBudget, UserId};
 use anydb_catalog::{Catalog, SubLease};
@@ -18,201 +12,94 @@ use crate::{
   sql::pinned,
 };
 
-/// Lifetime of one distributed subscription owner lease, in milliseconds.
-const SUB_LEASE_TTL_MS: u64 = 30_000;
-/// Renewal cadence of a live subscription owner lease.
-const SUB_LEASE_RENEW_MS: u64 = SUB_LEASE_TTL_MS / 3;
-/// Delay between attempts to acquire an owned subscription lease.
-const SUB_LEASE_WAIT_MS: u64 = 200;
+mod copy;
+mod lease;
 
-/// Why one lease-bound subscriber session ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum SessionEnd {
-  /// The subscription was stopped, disabled, removed, or its engine dropped.
-  Stop,
-  /// The distributed owner lease was lost and must be reacquired.
-  LeaseLost,
+use self::{
+  copy::{reset_and_pin_slot_snapshot, run_initial_copy},
+  lease::{
+    LeaseGatedSink, LeaseScope, SUB_LEASE_TTL_MS, SUB_LEASE_WAIT_MS, SessionEnd,
+    SubscriptionLeaseGuard, acquire_subscription_lease, renew_subscription_lease,
+    wait_lease_or_abort, wait_or_abort,
+  },
+};
+
+/// Shared resources for spawning an inbound subscription worker.
+pub(crate) struct SubscribeCtx<B: KvClient> {
+  pub(crate) backend: B,
+  pub(crate) catalog: Rc<Catalog<B>>,
+  pub(crate) dir: Rc<RefCell<OrgCatalog>>,
+  pub(crate) auto_id: Rc<AutoIdCache<B>>,
+  pub(crate) sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<B>>>,
+  pub(crate) tier2: Tier2State<B>,
+  pub(crate) engine_rc: Option<Rc<EngineCtx<B>>>,
+  pub(crate) auth: Option<SessionIdentity>,
 }
 
-/// Local lease and directory gate bound to one subscription worker.
-struct SubscriptionLeaseGuard {
-  origin: Instant,
-  expire_ms: Cell<u64>,
-  valid: Cell<bool>,
-  abort: AbortToken,
-  lease_stop: AbortToken,
+/// Per-run identity, entry and lifecycle hooks of one subscription worker.
+pub(crate) struct SubscribeRun {
+  pub(crate) owner_id: LeaseOwnerId,
+  pub(crate) org_id: OrgId,
+  pub(crate) db_id: DatabaseId,
+  pub(crate) entry: SubscriptionEntry,
+  pub(crate) run_id: u64,
+  pub(crate) abort: AbortToken,
+  pub(crate) on_exit: Rc<dyn Fn(u64)>,
+}
+
+/// State owned by one running subscription worker across lease generations.
+struct SubscriptionWorkerCtx<B: KvClient> {
+  catalog: Rc<Catalog<B>>,
   dir: Rc<RefCell<OrgCatalog>>,
+  conn_spec: ConnInfoSpec,
+  entry: SubscriptionEntry,
+  sink: EmbedInboundSink<B>,
+  abort: AbortToken,
+  owner_id: LeaseOwnerId,
   org_id: OrgId,
   db_id: DatabaseId,
-  pg_oid: u32,
 }
 
-impl SubscriptionLeaseGuard {
-  fn new(
-    abort: AbortToken,
-    lease_stop: AbortToken,
-    dir: Rc<RefCell<OrgCatalog>>,
-    org_id: OrgId,
-    db_id: DatabaseId,
-    pg_oid: u32,
-    ttl_ms: u64,
-  ) -> Self {
-    Self {
-      origin: Instant::now(),
-      expire_ms: Cell::new(ttl_ms),
-      valid: Cell::new(true),
-      abort,
-      lease_stop,
-      dir,
-      org_id,
-      db_id,
-      pg_oid,
-    }
-  }
-
-  fn elapsed_ms(&self) -> u64 {
-    u64::try_from(self.origin.elapsed().as_millis()).unwrap_or(u64::MAX)
-  }
-
-  fn renew(&self, ttl_ms: u64) {
-    if self.valid.get() {
-      self.expire_ms.set(self.elapsed_ms().saturating_add(ttl_ms));
-    }
-  }
-
-  fn invalidate(&self) {
-    self.valid.set(false);
-  }
-
-  fn is_live(&self) -> bool {
-    self.valid.get() && self.elapsed_ms() < self.expire_ms.get()
-  }
-
-  fn check(&self) -> ReplResult<()> {
-    if self.abort.is_aborted() {
-      return Err(ReplError::Hook(String::from(
-        "subscription worker was stopped",
-      )));
-    }
-    if self.lease_stop.is_aborted() || !self.is_live() {
-      self.valid.set(false);
-      return Err(ReplError::Hook(String::from(
-        "subscription owner lease was lost",
-      )));
-    }
-    if !self
-      .dir
-      .borrow()
-      .subscription_enabled_by_oid(self.org_id, self.db_id, self.pg_oid)
-    {
-      return Err(ReplError::Hook(String::from(
-        "subscription is no longer enabled in the local directory",
-      )));
-    }
-    Ok(())
-  }
-}
-
-/// Sink wrapper that fences every replicated write on live lease ownership.
-struct LeaseGatedSink<'a, B: KvClient> {
-  inner: &'a mut EmbedInboundSink<B>,
-  guard: Rc<SubscriptionLeaseGuard>,
-}
-
-impl<'a, B: KvClient> Deref for LeaseGatedSink<'a, B> {
-  type Target = EmbedInboundSink<B>;
-
-  fn deref(&self) -> &Self::Target {
-    self.inner
-  }
-}
-
-impl<'a, B: KvClient> DerefMut for LeaseGatedSink<'a, B> {
-  fn deref_mut(&mut self) -> &mut Self::Target {
-    self.inner
-  }
-}
-
-impl<'a, B: KvClient> InboundSink for LeaseGatedSink<'a, B> {
-  async fn begin(&mut self, txn_source: u64) -> ReplResult<()> {
-    self.guard.check()?;
-    self.inner.begin(txn_source).await
-  }
-
-  async fn commit(&mut self, end_lsn: u64) -> ReplResult<()> {
-    self.guard.check()?;
-    self.inner.commit(end_lsn).await
-  }
-
-  async fn abort(&mut self) -> ReplResult<()> {
-    self.inner.abort().await
-  }
-
-  async fn relation(&mut self, relation: &InboundRelation) -> ReplResult<()> {
-    self.inner.relation(relation).await
-  }
-
-  async fn insert(&mut self, relation: &InboundRelation, row: &InboundRow) -> ReplResult<()> {
-    self.guard.check()?;
-    self.inner.insert(relation, row).await
-  }
-
-  async fn update(
-    &mut self,
-    relation: &InboundRelation,
-    old: Option<&InboundRow>,
-    row: &InboundRow,
-  ) -> ReplResult<()> {
-    self.guard.check()?;
-    self.inner.update(relation, old, row).await
-  }
-
-  async fn delete(&mut self, relation: &InboundRelation, key: &InboundRow) -> ReplResult<()> {
-    self.guard.check()?;
-    self.inner.delete(relation, key).await
-  }
-
-  async fn truncate(&mut self, rel_id_li: &[u32], option: u8) -> ReplResult<()> {
-    self.guard.check()?;
-    self.inner.truncate(rel_id_li, option).await
-  }
-
-  async fn read_row(
-    &mut self,
-    relation: &InboundRelation,
-    key: &InboundRow,
-  ) -> ReplResult<Option<InboundRow>> {
-    self.guard.check()?;
-    self.inner.read_row(relation, key).await
-  }
-
-  async fn set_session_replication_role(&mut self, replica: bool) -> ReplResult<()> {
-    self.inner.set_session_replication_role(replica).await
-  }
+/// Inputs for one lease-gated replication session attempt.
+struct SubscriptionSessionCtx<'a, B: KvClient> {
+  conn_spec: &'a ConnInfoSpec,
+  entry: &'a SubscriptionEntry,
+  sink: &'a mut EmbedInboundSink<B>,
+  abort: &'a AbortToken,
+  guard: &'a Rc<SubscriptionLeaseGuard>,
+  lease_stop: &'a AbortToken,
+  dir: &'a Rc<RefCell<OrgCatalog>>,
+  org_id: OrgId,
+  db_id: DatabaseId,
 }
 
 /// Spawns one local inbound replication worker task for an enabled subscription.
 ///
 /// The task acquires the distributed KV lease keyed by `(org, db, pg_oid)` and
 /// exits whenever its registration is aborted or its generation disappears.
-#[allow(clippy::too_many_arguments)]
 pub(crate) fn spawn_subscription<B: KvClient>(
-  backend: B,
-  catalog: Rc<Catalog<B>>,
-  dir: Rc<RefCell<OrgCatalog>>,
-  auto_id: Rc<AutoIdCache<B>>,
-  sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<B>>>,
-  tier2: Tier2State<B>,
-  owner_id: LeaseOwnerId,
-  org_id: OrgId,
-  db_id: DatabaseId,
-  entry: SubscriptionEntry,
-  run_id: u64,
-  abort: AbortToken,
-  on_exit: Rc<dyn Fn(u64)>,
-  engine_rc: Option<Rc<EngineCtx<B>>>,
-  auth: Option<SessionIdentity>,
+  ctx: SubscribeCtx<B>,
+  run: SubscribeRun,
 ) {
+  let SubscribeCtx {
+    backend,
+    catalog,
+    dir,
+    auto_id,
+    sys_id,
+    tier2,
+    engine_rc,
+    auth,
+  } = ctx;
+  let SubscribeRun {
+    owner_id,
+    org_id,
+    db_id,
+    entry,
+    run_id,
+    abort,
+    on_exit,
+  } = run;
   if !entry.enabled || entry.conninfo.trim().is_empty() {
     on_exit(run_id);
     return;
@@ -252,9 +139,17 @@ pub(crate) fn spawn_subscription<B: KvClient>(
     match load_subscription_sync(&catalog, &sync_key, &abort).await {
       Ok(Some(sync_state)) => {
         sink = sink.with_subscription_sync(sync_key, sync_state);
-        run_subscription_worker(
-          catalog, dir, conn_spec, sub_entry, sink, abort, owner_id, org_id, db_id,
-        )
+        run_subscription_worker(SubscriptionWorkerCtx {
+          catalog,
+          dir,
+          conn_spec,
+          entry: sub_entry,
+          sink,
+          abort,
+          owner_id,
+          org_id,
+          db_id,
+        })
         .await;
       }
       Ok(None) => {}
@@ -297,18 +192,20 @@ async fn load_subscription_sync<B: KvClient>(
 }
 
 /// Runs one worker across acquired lease generations until stopped.
-#[allow(clippy::too_many_arguments)]
 async fn run_subscription_worker<B: KvClient>(
-  catalog: Rc<Catalog<B>>,
-  dir: Rc<RefCell<OrgCatalog>>,
-  conn_spec: ConnInfoSpec,
-  entry: SubscriptionEntry,
-  mut sink: EmbedInboundSink<B>,
-  abort: AbortToken,
-  owner_id: LeaseOwnerId,
-  org_id: OrgId,
-  db_id: DatabaseId,
+  ctx: SubscriptionWorkerCtx<B>,
 ) {
+  let SubscriptionWorkerCtx {
+    catalog,
+    dir,
+    conn_spec,
+    entry,
+    mut sink,
+    abort,
+    owner_id,
+    org_id,
+    db_id,
+  } = ctx;
   let slot_id = u64::from(entry.pg_oid);
   loop {
     if abort.is_aborted() {
@@ -331,9 +228,12 @@ async fn run_subscription_worker<B: KvClient>(
       abort.clone(),
       lease_token.clone(),
       Rc::clone(&dir),
-      org_id,
-      db_id,
-      entry.pg_oid,
+      LeaseScope {
+        org_id,
+        db_id,
+        pg_oid: entry.pg_oid,
+        owner_id,
+      },
       SUB_LEASE_TTL_MS,
     ));
     let renew_guard = Rc::clone(&guard);
@@ -357,17 +257,17 @@ async fn run_subscription_worker<B: KvClient>(
       )
       .await;
     }));
-    let end = run_subscription_session(
-      &conn_spec,
-      &entry,
-      &mut sink,
-      &abort,
-      &guard,
-      &lease_token,
-      &dir,
+    let end = run_subscription_session(SubscriptionSessionCtx {
+      conn_spec: &conn_spec,
+      entry: &entry,
+      sink: &mut sink,
+      abort: &abort,
+      guard: &guard,
+      lease_stop: &lease_token,
+      dir: &dir,
       org_id,
       db_id,
-    )
+    })
     .await;
     lease_stop.abort();
     let _ = catalog
@@ -387,128 +287,20 @@ async fn run_subscription_worker<B: KvClient>(
     }
   }
 }
-
-/// Acquires or waits for the distributed owner lease of one subscription.
-async fn acquire_subscription_lease<B: KvClient>(
-  catalog: &Catalog<B>,
-  org_id: OrgId,
-  db_id: DatabaseId,
-  owner_id: LeaseOwnerId,
-  slot_id: u64,
-  abort: &AbortToken,
-) -> Option<SubLease> {
-  let template = SubLease {
-    owner_id,
-    expire_ts_ms: 0,
-    slot_id,
-  };
-  loop {
-    if abort.is_aborted() {
-      return None;
-    }
-    match catalog
-      .acquire_sub_lease(
-        org_id.get(),
-        db_id.get(),
-        template,
-        SUB_LEASE_TTL_MS,
-        TimeoutBudget::empty(),
-      )
-      .await
-    {
-      Ok(Some(lease)) => return Some(lease),
-      Ok(None) => {
-        if wait_or_abort(abort, Duration::from_millis(SUB_LEASE_WAIT_MS)).await {
-          return None;
-        }
-      }
-      Err(err) => {
-        warn!(
-          "subscription lease acquire failed for org={} db={} oid={slot_id}: {err}",
-          org_id.get(),
-          db_id.get()
-        );
-        if wait_or_abort(abort, Duration::from_millis(SUB_LEASE_WAIT_MS)).await {
-          return None;
-        }
-      }
-    }
-  }
-}
-
-/// Renews the owner lease until stopped, losing ownership, or expiry.
-async fn renew_subscription_lease<B: KvClient>(
-  catalog: &Catalog<B>,
-  org_id: OrgId,
-  db_id: DatabaseId,
-  template: SubLease,
-  abort: AbortToken,
-  lease_stop: Rc<AbortSource>,
-  guard: Rc<SubscriptionLeaseGuard>,
-) {
-  let lease_token = lease_stop.token();
-  let interval = Duration::from_millis(SUB_LEASE_RENEW_MS.max(1));
-  loop {
-    if abort.is_aborted() || lease_stop.is_aborted() {
-      return;
-    }
-    let slept = select(
-      abort.aborted(),
-      select(lease_stop.aborted(), sleep(interval)),
-    )
-    .await;
-    if !matches!(slept, Either::Right(Either::Right(()))) {
-      return;
-    }
-    match catalog
-      .renew_sub_lease(
-        org_id.get(),
-        db_id.get(),
-        template,
-        SUB_LEASE_TTL_MS,
-        TimeoutBudget::empty(),
-      )
-      .await
-    {
-      Ok(Some(_lease)) => guard.renew(SUB_LEASE_TTL_MS),
-      Ok(None) => {
-        warn!(
-          "subscription `{}` lost its distributed lease during renewal",
-          template.slot_id
-        );
-        guard.invalidate();
-        lease_stop.abort();
-        return;
-      }
-      Err(err) => {
-        warn!(
-          "subscription lease renew failed for org={} db={} oid={}: {err}",
-          org_id.get(),
-          db_id.get(),
-          template.slot_id
-        );
-        if !guard.is_live() || lease_token.is_aborted() {
-          guard.invalidate();
-          lease_stop.abort();
-          return;
-        }
-      }
-    }
-  }
-}
-
-#[allow(clippy::too_many_arguments)]
 async fn run_subscription_session<B: KvClient>(
-  conn_spec: &ConnInfoSpec,
-  entry: &SubscriptionEntry,
-  sink: &mut EmbedInboundSink<B>,
-  abort: &AbortToken,
-  guard: &Rc<SubscriptionLeaseGuard>,
-  lease_stop: &AbortToken,
-  dir: &Rc<RefCell<OrgCatalog>>,
-  org_id: OrgId,
-  db_id: DatabaseId,
+  ctx: SubscriptionSessionCtx<'_, B>,
 ) -> SessionEnd {
+  let SubscriptionSessionCtx {
+    conn_spec,
+    entry,
+    sink,
+    abort,
+    guard,
+    lease_stop,
+    dir,
+    org_id,
+    db_id,
+  } = ctx;
   let mut sink = LeaseGatedSink {
     inner: sink,
     guard: Rc::clone(guard),
@@ -573,7 +365,19 @@ async fn run_subscription_session<B: KvClient>(
     // cursor and the apply cursor. An unresolved commit yields `None` so the
     // worker neither requests a replay nor acknowledges new progress.
     match sink.refresh_subscription_sync().await {
-      Ok(Some(lsn)) => start_lsn = lsn,
+      Ok(Some(lsn)) => {
+        if let Err(err) = sink.settle_pending_commit_recovery().await {
+          warn!(
+            "subscription `{}` pending recovery settle failed: {err}",
+            entry.name
+          );
+          if wait_lease_or_abort(abort, lease_stop, retry_backoff.next_delay()).await {
+            break;
+          }
+          continue;
+        }
+        start_lsn = lsn;
+      }
       Ok(None) => {
         if wait_lease_or_abort(abort, lease_stop, retry_backoff.next_delay()).await {
           break;
@@ -722,14 +526,7 @@ async fn run_subscription_session<B: KvClient>(
             // snapshot while keeping unordered stream offsets.
             create_slot_pending = false;
             if copy_pending && sink.initial_copy_needs_reset() {
-              match reset_and_pin_slot_snapshot(
-                &mut sub,
-                &mut sink,
-                &entry,
-                &mut start_lsn,
-              )
-              .await
-              {
+              match reset_and_pin_slot_snapshot(&mut sub, &mut sink, entry, &mut start_lsn).await {
                 Ok(()) => in_snapshot_txn = true,
                 Err(snap_err) => {
                   warn!(
@@ -766,14 +563,7 @@ async fn run_subscription_session<B: KvClient>(
       // repeatable-read COPY snapshot.
       if !in_snapshot_txn {
         if sink.initial_copy_needs_reset() {
-          match reset_and_pin_slot_snapshot(
-            &mut sub,
-            &mut sink,
-            &entry,
-            &mut start_lsn,
-          )
-          .await
-          {
+          match reset_and_pin_slot_snapshot(&mut sub, &mut sink, entry, &mut start_lsn).await {
             Ok(()) => in_snapshot_txn = true,
             Err(err) => {
               warn!(
@@ -816,13 +606,14 @@ async fn run_subscription_session<B: KvClient>(
           if entry.create_slot && !create_slot_pending {
             recreate_slot = true;
             create_slot_pending = true;
-            if !sink.has_active_txn() && guard.check().is_ok() {
-              if let Err(reset_err) = sink.reset_initial_copy().await {
-                warn!(
-                  "subscription `{}` initial copy reset failed: {reset_err}",
-                  entry.name
-                );
-              }
+            if !sink.has_active_txn()
+              && guard.check().is_ok()
+              && let Err(reset_err) = sink.reset_initial_copy().await
+            {
+              warn!(
+                "subscription `{}` initial copy reset failed: {reset_err}",
+                entry.name
+              );
             }
           }
           pending_err = Some(err);
@@ -843,7 +634,9 @@ async fn run_subscription_session<B: KvClient>(
         recreate_slot = true;
         create_slot_pending = true;
       }
-      if guard.check().is_ok() && let Err(reset_err) = sink.reset_initial_copy().await {
+      if guard.check().is_ok()
+        && let Err(reset_err) = sink.reset_initial_copy().await
+      {
         warn!(
           "subscription `{}` initial copy reset failed: {reset_err}",
           entry.name
@@ -905,133 +698,6 @@ async fn run_subscription_session<B: KvClient>(
     SessionEnd::Stop
   }
 }
-
-async fn run_initial_copy<B: KvClient>(
-  sub: &mut PgReplSubscriber,
-  sink: &mut LeaseGatedSink<'_, B>,
-  snapshot_txn: bool,
-) -> ReplResult<()> {
-  sink.guard.check()?;
-  let table_li = match sub.discover_publication_table_li().await {
-    Ok(table_li) => table_li,
-    Err(err) => {
-      if snapshot_txn {
-        let _ = sub.abort_snapshot_txn().await;
-      }
-      return Err(err);
-    }
-  };
-  let mut target_li = Vec::new();
-  for published in table_li {
-    if !sink.has_local_table(&published.schema, &published.table) {
-      if snapshot_txn {
-        let _ = sub.abort_snapshot_txn().await;
-      }
-      return Err(ReplError::Hook(format!(
-        "target table \"{}.{}\" not found in local database",
-        published.schema, published.table
-      )));
-    }
-    if !sink.is_table_copy_ready(&published.schema, &published.table) {
-      target_li.push(published);
-    }
-  }
-  if target_li.is_empty() {
-    if snapshot_txn {
-      sink.guard.check()?;
-      sub.commit_snapshot_txn().await?;
-    }
-    return Ok(());
-  }
-
-  for published in &target_li {
-    sink.guard.check()?;
-    sink.begin_table_copy(&published.schema, &published.table);
-    if let Err(err) = sub
-      .copy_initial_table(
-        &published.schema,
-        &published.table,
-        &published.row_filter,
-        &mut *sink,
-      )
-      .await
-    {
-      if snapshot_txn {
-        let _ = sub.abort_snapshot_txn().await;
-      }
-      return Err(err);
-    }
-    sink.guard.check()?;
-    if let Err(err) = sink
-      .finish_table_copy(&published.schema, &published.table)
-      .await
-    {
-      if snapshot_txn {
-        let _ = sub.abort_snapshot_txn().await;
-      }
-      return Err(err);
-    }
-  }
-
-  if snapshot_txn {
-    // A failed remote COMMIT must abort the copy so the caller resets the
-    // durable phases instead of marking the tables complete.
-    sink.guard.check()?;
-    sub.commit_snapshot_txn().await.map_err(|err| {
-      warn!("subscription snapshot transaction commit failed, aborting initial copy: {err}");
-      err
-    })?;
-  }
-  Ok(())
-}
-
-async fn reset_and_pin_slot_snapshot<B: KvClient>(
-  sub: &mut PgReplSubscriber,
-  sink: &mut LeaseGatedSink<'_, B>,
-  entry: &SubscriptionEntry,
-  start_lsn: &mut u64,
-) -> ReplResult<()> {
-  let (consistent_point, snapshot_opt) = sub.read_slot_snapshot(&entry.slot_name).await?;
-  let Some(snapshot_name) = snapshot_opt else {
-    return Err(ReplError::Protocol(format!(
-      "replication slot \"{}\" has no reusable exported snapshot",
-      entry.slot_name
-    )));
-  };
-  sub.begin_imported_snapshot_txn(&snapshot_name).await?;
-  let result: ReplResult<()> = async {
-    sink.guard.check()?;
-    sink.inner.reset_initial_copy().await?;
-    sink.inner.set_applied_lsn(consistent_point);
-    sink.inner.persist_subscription_sync().await?;
-    Ok(())
-  }
-  .await;
-  if let Err(err) = result {
-    let _ = sub.abort_snapshot_txn().await;
-    return Err(err);
-  }
-  *start_lsn = consistent_point;
-  Ok(())
-}
-
-async fn wait_or_abort(abort: &AbortToken, dur: Duration) -> bool {
-  if abort.is_aborted() {
-    return true;
-  }
-  matches!(select(abort.aborted(), sleep(dur)).await, Either::Left(()))
-}
-
-async fn wait_lease_or_abort(abort: &AbortToken, lease: &AbortToken, dur: Duration) -> bool {
-  if abort.is_aborted() || lease.is_aborted() {
-    return true;
-  }
-  matches!(
-    select(abort.aborted(), select(lease.aborted(), sleep(dur))).await,
-    Either::Left(()) | Either::Right(Either::Left(()))
-  )
-}
-
 /// Whether one slot-creation failure is the duplicate-object conflict
 /// (`SQLSTATE 42710`).
 ///

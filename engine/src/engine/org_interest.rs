@@ -3,13 +3,13 @@
 //! A worker must register interest before it takes the first catalog snapshot
 //! timestamp for an organization. The Infra core only acknowledges after its
 //! routing bitmap includes this core, so any committed metadata change at or
-//! after the snapshot timestamp is delivered here. Interest is cleared once the
-//! last resident database or org-list cache entry of that organization is gone
-//! and no cold load remains in flight.
+//! after the snapshot timestamp is delivered here. Interest is cleared only
+//! after every resident cache entry and active session of that organization
+//! has been removed and no cold load remains in flight.
 
-use std::collections::VecDeque;
-
-use anydb_base::OrgId;
+use anydb_base::{OrgId, Tso};
+use anydb_catalog::CatalogInvalidation;
+use anydb_org::OrgInvalidation;
 use hio::chan::{TrySendErr, oneshot};
 use ihash::{HashMap, HashSet};
 
@@ -17,21 +17,24 @@ use super::*;
 use crate::instance::topology::{CoreReport, CoreReportTx};
 
 /// Per-core interest tracking and optional Infra report sender.
+#[derive(Default)]
 pub(crate) struct OrgInterestState {
   reporter: Option<OrgInterestReporter>,
-  active: HashSet<OrgId>,
+  /// Organizations for which this core claims invalidation interest.
+  claimed: HashSet<OrgId>,
+  /// Organizations whose active interest bit has been acknowledged by Infra.
+  confirmed: HashSet<OrgId>,
+  /// In-flight cold-load counters preventing premature interest release.
   loading: HashMap<OrgId, usize>,
-  pending_li: VecDeque<(OrgId, bool)>,
+  /// Deduplicated organizations awaiting non-blocking sync of their current desired state.
+  dirty_set: HashSet<OrgId>,
 }
 
-impl Default for OrgInterestState {
-  fn default() -> Self {
-    Self {
-      reporter: None,
-      active: HashSet::default(),
-      loading: HashMap::default(),
-      pending_li: VecDeque::new(),
-    }
+impl OrgInterestState {
+  /// Authoritative desired interest bit sent to the Infra routing bitmap.
+  #[inline]
+  fn desired_interest(&self, org_id: OrgId) -> bool {
+    self.claimed.contains(&org_id) || self.loading.get(&org_id).copied().unwrap_or(0) > 0
   }
 }
 
@@ -61,32 +64,44 @@ impl<B: KvClient> EngineCtx<B> {
 
   /// Registers one cold-load attempt and waits until the Infra core confirms it.
   pub(crate) async fn begin_org_load(&self, org_id: OrgId) -> Result<OrgInterestLoadGuard<'_, B>> {
+    let (guard, _) = self.begin_org_load_cold(org_id).await?;
+    Ok(guard)
+  }
+
+  /// Registers one cold-load attempt and reports whether interest transitioned from inactive.
+  pub(crate) async fn begin_org_load_cold(
+    &self,
+    org_id: OrgId,
+  ) -> Result<(OrgInterestLoadGuard<'_, B>, bool)> {
     {
       let mut state = self.inval.org_interest.borrow_mut();
       let count = state.loading.entry(org_id).or_insert(0);
       *count = count.saturating_add(1);
     }
-    if let Err(err) = self.ensure_org_interest_active(org_id).await {
-      self.decrement_org_load(org_id);
-      return Err(err);
-    }
-    Ok(OrgInterestLoadGuard {
+    // Construct the guard before any await so cancellation always decrements `loading`.
+    let guard = OrgInterestLoadGuard {
       engine: self,
       org_id,
-    })
+    };
+    let newly_activated = self.ensure_org_interest_active(org_id).await?;
+    Ok((guard, newly_activated))
   }
 
-  /// Sends a registration if this core does not yet report interest for `org_id`.
-  async fn ensure_org_interest_active(&self, org_id: OrgId) -> Result<()> {
-    let already = self.inval.org_interest.borrow().active.contains(&org_id);
-    if already {
-      return Ok(());
-    }
-    self.flush_org_interest_pending();
-    let reporter = self.inval.org_interest.borrow().reporter.clone();
+  /// Sends a registration if this core does not yet hold confirmed interest for `org_id`.
+  async fn ensure_org_interest_active(&self, org_id: OrgId) -> Result<bool> {
+    let reporter = {
+      let mut state = self.inval.org_interest.borrow_mut();
+      if state.confirmed.contains(&org_id) && !state.dirty_set.contains(&org_id) {
+        return Ok(false);
+      }
+      state.dirty_set.remove(&org_id);
+      state.claimed.insert(org_id);
+      state.reporter.clone()
+    };
+    self.flush_org_interest_dirty();
     let Some(reporter) = reporter else {
-      self.inval.org_interest.borrow_mut().active.insert(org_id);
-      return Ok(());
+      self.inval.org_interest.borrow_mut().confirmed.insert(org_id);
+      return Ok(true);
     };
     reporter
       .tx
@@ -106,8 +121,11 @@ impl<B: KvClient> EngineCtx<B> {
     ack_rx
       .await
       .map_err(|_| Error::runtime("org cache interest acknowledgement closed"))?;
-    self.inval.org_interest.borrow_mut().active.insert(org_id);
-    Ok(())
+    let mut state = self.inval.org_interest.borrow_mut();
+    if state.claimed.contains(&org_id) {
+      state.confirmed.insert(org_id);
+    }
+    Ok(true)
   }
 
   /// Decrements one in-flight cold-load count and releases unused interest.
@@ -129,77 +147,89 @@ impl<B: KvClient> EngineCtx<B> {
     }
   }
 
-  /// Drops the interest bit when no resident cache or in-flight load remains.
+  /// Drops the interest bit when no resident cache, session, or in-flight load remains.
   pub(crate) fn maybe_release_org_interest(&self, org_id: OrgId) {
     {
       let state = self.inval.org_interest.borrow();
-      if state.loading.get(&org_id).copied().unwrap_or(0) > 0 || !state.active.contains(&org_id) {
+      if state.loading.get(&org_id).copied().unwrap_or(0) > 0 || !state.claimed.contains(&org_id) {
         return;
       }
     }
     if self.org_has_resident_cache(org_id) {
       return;
     }
-    let removed = self.inval.org_interest.borrow_mut().active.remove(&org_id);
-    if !removed {
-      return;
+    // Purge every per-core cache of this org before clearing interest so no
+    // unsubscribed stale entry can survive a release.
+    self.purge_org_caches(org_id);
+    {
+      let mut state = self.inval.org_interest.borrow_mut();
+      if state.loading.get(&org_id).copied().unwrap_or(0) > 0 || !state.claimed.remove(&org_id) {
+        return;
+      }
+      state.confirmed.remove(&org_id);
+      state.dirty_set.insert(org_id);
     }
-    self.send_org_interest_try(org_id, false);
+    self.flush_org_interest_dirty();
+  }
+
+  /// Removes every per-core cached state entry owned by `org_id`.
+  fn purge_org_caches(&self, org_id: OrgId) {
+    self.catalog.dir.borrow_mut().evict_org(org_id);
+    self.inval.org_cache.borrow_mut().evict_org_all(org_id);
+    self.clear_role_snapshot_cache_org(org_id);
+    self.invalidate_org_plane_li(OrgInvalidation::org(org_id, Tso::ZERO));
+    self
+      .catalog
+      .kv
+      .cache()
+      .apply_invalidation(CatalogInvalidation::org(org_id.get()));
+    self.catalog.acl.borrow_mut().clear_org(org_id);
+    self.catalog.auto_id.0.invalidate_org(org_id.get());
+    let _ = self.catalog.sys_id.invalidate_org(org_id.get());
+    self.catalog.stats_cache.evict_org(org_id);
+    self.catalog.catalog_snap_cache.evict_org(org_id);
+    self.catalog.kv.invalidate_table_lock_org(org_id.get());
   }
 
   fn org_has_resident_cache(&self, org_id: OrgId) -> bool {
-    if self.catalog.dir.borrow().org_dbs_loaded(org_id) {
+    if self.inval.idle_db.borrow().has_pinned_org(org_id) {
       return true;
     }
-    self
-      .inval
-      .db_state
-      .borrow()
-      .iter()
-      .any(|((org, _), state)| *org == org_id && state.loaded)
+    if self.catalog.dir.borrow().has_org_resident(org_id) {
+      return true;
+    }
+    self.inval.db_state.borrow().iter().any(|((org, _), state)| {
+      *org == org_id
+        && (state.loaded
+          || state.exist_ts > Tso::ZERO
+          || state.needs_full
+          || !state.pending_table.is_empty()
+          || !state.pending_schema.is_empty())
+    })
   }
 
-  fn send_org_interest_try(&self, org_id: OrgId, active: bool) {
-    self.flush_org_interest_pending();
-    let reporter = self.inval.org_interest.borrow().reporter.clone();
-    let Some(reporter) = reporter else {
+  /// Flushes pending interest updates using the current authoritative desired state.
+  pub(crate) fn flush_org_interest_dirty(&self) {
+    let mut state = self.inval.org_interest.borrow_mut();
+    let Some(reporter) = state.reporter.clone() else {
+      state.dirty_set.clear();
       return;
     };
-    match reporter.tx.try_send(CoreReport::OrgCacheInterest {
-      core_idx: reporter.core_idx,
-      org_id,
-      active,
-    }) {
-      Ok(()) | Err(TrySendErr::Closed(_)) => {}
-      Err(TrySendErr::Full(_)) => {
-        self
-          .inval
-          .org_interest
-          .borrow_mut()
-          .pending_li
-          .push_back((org_id, active));
-      }
-    }
-  }
-
-  fn flush_org_interest_pending(&self) {
-    let mut state = self.inval.org_interest.borrow_mut();
-    while let Some(&(org_id, active)) = state.pending_li.front() {
-      let Some(reporter) = state.reporter.clone() else {
-        state.pending_li.clear();
-        break;
-      };
+    let org_li: Vec<OrgId> = state.dirty_set.iter().copied().collect();
+    for org_id in org_li {
+      let desired = state.desired_interest(org_id);
       match reporter.tx.try_send(CoreReport::OrgCacheInterest {
         core_idx: reporter.core_idx,
         org_id,
-        active,
+        active: desired,
       }) {
         Ok(()) => {
-          let _ = state.pending_li.pop_front();
+          state.dirty_set.remove(&org_id);
         }
         Err(TrySendErr::Full(_)) => break,
         Err(TrySendErr::Closed(_)) => {
-          let _ = state.pending_li.pop_front();
+          state.dirty_set.clear();
+          break;
         }
       }
     }

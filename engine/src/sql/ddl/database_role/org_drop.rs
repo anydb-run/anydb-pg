@@ -5,7 +5,7 @@ use anydb_kv::{KvClient, PdClient};
 use anydb_org::{
   OrgDestroySpi, has_org_destroy_handler, register_org_destroy_handler, unregister_org_destroy_hook,
 };
-use anydb_usage::{HOUR_MS, UsageTarget};
+use anydb_usage::{HOUR_MS, UsageCtx, UsageTarget};
 
 use super::{drain_db_session_li, require_superuser, terminate_db_session_li};
 use crate::{
@@ -190,7 +190,7 @@ pub(crate) async fn drop_database_by_id<B: KvClient>(
     drop_table_tree(engine, &db_auth, *schema_id, *table_id, table_name, budget).await?;
   }
 
-  let _ = catalog_store::delete_obj_acl(
+  catalog_store::delete_obj_acl(
     &engine.catalog.kv,
     auth.org_id,
     db_id,
@@ -198,7 +198,8 @@ pub(crate) async fn drop_database_by_id<B: KvClient>(
     db_id.get(),
     budget,
   )
-  .await;
+  .await
+  .map_err(engine_diag)?;
   engine.catalog.acl.borrow_mut().drop_obj_acl(
     auth.org_id,
     db_id,
@@ -424,17 +425,16 @@ async fn retire_database_usage<B: KvClient>(
   let at_hour = tso_physical_ms(at_ts) / HOUR_MS;
   let abort_source = AbortSource::new();
   let abort = abort_source.token();
+  let ctx = UsageCtx {
+    target: UsageTarget::Engine(EngineKind::Pg),
+    org_id,
+    budget,
+    abort: &abort,
+  };
   engine
     .usage_store()
     .map_err(engine_diag)?
-    .retire_db_summary(
-      UsageTarget::Engine(EngineKind::Pg),
-      org_id,
-      db_id,
-      at_hour,
-      budget,
-      &abort,
-    )
+    .retire_db_summary(ctx, db_id, at_hour)
     .await
     .map_err(store_diag)?;
   Ok(())

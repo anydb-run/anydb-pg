@@ -1,6 +1,9 @@
 //! Lock-free per-instance node watermark, snapshot and generation coordination tests.
 
-use std::rc::Rc;
+use std::{
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb_base::{OrgId, TimeoutBudget, Tso, UserId};
 use anydb_catalog::{CatalogInvalidation, MeshLockWake};
@@ -22,6 +25,7 @@ use anydb_runtime_mock::MockCdcFeed;
 use hio::{
   MockRuntime,
   chan::{mpmc, oneshot, spsc},
+  time::sleep,
 };
 
 fn test_engine(
@@ -181,6 +185,7 @@ fn local_commit_proof_raises_only_the_sole_slowest_core() {
     oldest_snapshot_ts: 0,
     generation: None,
     lease: None,
+    gc_lease_held: false,
   };
   assert_eq!(tied.min_with_commit(0, 80, None), 80);
   assert_eq!(tied.min_with_commit(0, 80, Some(110)), 80);
@@ -191,6 +196,7 @@ fn local_commit_proof_raises_only_the_sole_slowest_core() {
     oldest_snapshot_ts: 0,
     generation: None,
     lease: None,
+    gc_lease_held: false,
   };
   assert_eq!(sole.min_with_commit(0, 80, None), 80);
   assert_eq!(sole.min_with_commit(0, 80, Some(95)), 95);
@@ -203,9 +209,87 @@ fn local_commit_proof_raises_only_the_sole_slowest_core() {
     oldest_snapshot_ts: 0,
     generation: None,
     lease: None,
+    gc_lease_held: false,
   };
   assert_eq!(single.min_with_commit(0, 80, Some(110)), 110);
   assert_eq!(single.min_with_commit(0, 80, Some(50)), 80);
+}
+
+#[test]
+fn gc_lease_leadership_is_published_to_worker_summaries() -> RuntimeResult<()> {
+  let (tx1, rx1) = spsc::bounded_async::<NodeWatermarkSummary>(4);
+  let mut coord = NodeCoordinator::new(2, vec![tx1]);
+  coord.apply_report(CoreReport::Watermark {
+    core_idx: 1,
+    ts: 40,
+  });
+  coord.flush_summaries();
+  let initial = rx1
+    .try_recv()
+    .map_err(|_| RuntimeError::runtime("expected initial summary"))?;
+  assert!(!initial.gc_lease_held);
+
+  coord.record_gc_lease_held(true);
+  coord.flush_summaries();
+  let leader = rx1
+    .try_recv()
+    .map_err(|_| RuntimeError::runtime("expected leadership summary"))?;
+  assert!(leader.gc_lease_held);
+  assert!(coord.summary().is_some_and(|summary| summary.gc_lease_held));
+
+  coord.record_gc_lease_held(false);
+  coord.flush_summaries();
+  let follower = rx1
+    .try_recv()
+    .map_err(|_| RuntimeError::runtime("expected follower summary"))?;
+  assert!(!follower.gc_lease_held);
+  Ok(())
+}
+
+#[test]
+fn worker_observes_gc_lease_leadership_from_summary() -> RuntimeResult<()> {
+  let rt = MockRuntime::new().map_err(|err| RuntimeError::runtime(err.to_string()))?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig {
+      node_id: Some(78),
+      worker_core_cnt: 1,
+      ..AnyDbConfig::default()
+    };
+    let plugin_set = PluginSet::new();
+    let (stop_tx, stop_rx) = mpmc::null_async();
+    let (_source_tx, source_rx) = mpmc::bounded_async::<CatalogInvalidation>(4);
+    let _boot_li = run_topology_with_boot::<MockTiKvClient, MockCdcFeed, _, _, _, _>(
+      cfg,
+      TopologyRuntime {
+        plugin_set: &plugin_set,
+        boot: |cfg, _core| async move {
+          let cluster = MockCluster::new();
+          let codec = cluster.codec("anydb")?;
+          let client = MockTiKvClient::new(cluster, codec);
+          EngineCtx::from_backend_with_wake(client, &cfg, 78, Rc::new(MeshLockWake::new()?))
+        },
+      },
+      &stop_rx,
+      &source_rx,
+      move |_core, engine, _invalidation: InvalidationRx| {
+        let stop_tx = stop_tx.clone();
+        async move {
+          let deadline = Instant::now() + Duration::from_secs(5);
+          while engine.gc_lease_held_summary() != Some(true) {
+            if Instant::now() >= deadline {
+              return Err(String::from(
+                "worker did not observe GC lease leadership in its summary",
+              ));
+            }
+            sleep(Duration::from_millis(10)).await;
+          }
+          drop(stop_tx);
+          Ok(())
+        }
+      },
+    )?;
+    Ok(())
+  })
 }
 
 #[test]
@@ -323,16 +407,11 @@ fn two_instances_with_identical_node_id_stay_isolated() -> RuntimeResult<()> {
       cfg,
       TopologyRuntime {
         plugin_set: &plugin_set,
-          boot: |cfg, _core| async move {
+        boot: |cfg, _core| async move {
           let cluster = MockCluster::new();
           let codec = cluster.codec("anydb")?;
           let client = MockTiKvClient::new(cluster, codec);
-          EngineCtx::from_backend_with_wake(
-            client,
-            &cfg,
-            77,
-            Rc::new(MeshLockWake::new()?),
-          )
+          EngineCtx::from_backend_with_wake(client, &cfg, 77, Rc::new(MeshLockWake::new()?))
         },
       },
       &stop_rx,

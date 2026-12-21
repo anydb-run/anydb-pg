@@ -4,11 +4,12 @@ use core::cell::RefCell;
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, next_key, strinc};
-use anydb_catalog::hnsw_intent_db_prefix;
+use anydb_catalog::{IndexKind, hnsw_intent_db_prefix};
 use anydb_kv::KvClient;
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_store::SqlTxn;
+use ihash::HashSet;
 
 use super::{
   super::clear_hnsw_intent_li,
@@ -140,6 +141,7 @@ async fn flush_hnsw_intent_range<B: KvClient>(
     let last_key = pair_li.last().map(|(key, _)| key.clone());
     let mut buffer = HnswBuffer::default();
     let mut orphan_key_li = Vec::new();
+    let mut unresolved_li = Vec::new();
     for (key, raw) in pair_li {
       let marker = match decode_marker_key(&begin, &key) {
         Ok(marker) => marker,
@@ -173,7 +175,9 @@ async fn flush_hnsw_intent_range<B: KvClient>(
           handle: marker.handle,
         });
       } else if cleanup_failure_fatal {
-        orphan_key_li.push(key);
+        // Never treat a lagging local directory as proof of deletion; verify
+        // against the authoritative TiKV catalog before clearing any marker.
+        unresolved_li.push((key, marker));
       } else {
         // The full database directory is not authoritative during an early
         // flush; keep the marker for authoritative recovery instead of
@@ -186,6 +190,59 @@ async fn flush_hnsw_intent_range<B: KvClient>(
       }
     }
     rollback_aux(&mut txn).await;
+    if !unresolved_li.is_empty() {
+      let auth_table_li = engine
+        .catalog
+        .kv
+        .list_table_li(usage.org_id, usage.db_id, budget)
+        .await
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      let mut auth_live: HashSet<(u64, u64)> = HashSet::default();
+      for table in &auth_table_li {
+        for index in &table.index_li {
+          if matches!(index.kind, IndexKind::Hnsw { .. }) {
+            auth_live.insert((table.table_id.get(), index.index_id.get()));
+          }
+        }
+      }
+      let mut live_deferred_li = Vec::new();
+      for (key, marker) in unresolved_li {
+        if auth_live.contains(&marker.key) {
+          live_deferred_li.push(marker);
+        } else {
+          orphan_key_li.push(key);
+        }
+      }
+      if !live_deferred_li.is_empty() {
+        match engine
+          .refresh_db_snapshot_without_hnsw_replay(usage.org_id, usage.db_id, budget)
+          .await
+        {
+          Ok(_) => {
+            for marker in live_deferred_li {
+              if index_registered(engine, marker.key) {
+                buffer.push(HnswPending {
+                  key: marker.key,
+                  handle: marker.handle,
+                });
+              } else {
+                log::debug!(
+                  "keeping live hnsw marker pending index registration for table {} index {}",
+                  marker.key.0,
+                  marker.key.1
+                );
+              }
+            }
+          }
+          Err(err) => {
+            log::warn!(
+              "keeping live hnsw markers after catalog refresh failed: {}",
+              err
+            );
+          }
+        }
+      }
+    }
     let buffer = Rc::new(RefCell::new(buffer));
     flush_hnsw(engine, &buffer, usage, None, budget).await?;
     if let Err(err) = clear_hnsw_intent_li(engine, &orphan_key_li, budget).await {

@@ -433,6 +433,10 @@ pub struct PartitionChild {
 
 /// Pre-built KV HNSW index registration.
 pub(crate) struct HnswBuiltReq<B: KvClient = TiKvClient> {
+  /// Owning organization.
+  pub org_id: OrgId,
+  /// Owning database.
+  pub db_id: DatabaseId,
   /// Owning table id.
   pub table_id: u64,
   /// Owning index id.
@@ -444,7 +448,7 @@ pub(crate) struct HnswBuiltReq<B: KvClient = TiKvClient> {
   /// Index name.
   pub index_name: String,
   /// Built index instance.
-  pub index: KvHnswIndex<HnswUsageKv<B>>,
+  pub index: KvHnswIndex<HnswGraphConn<B>>,
 }
 
 /// One GIN index lookup.

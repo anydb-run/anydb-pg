@@ -308,23 +308,28 @@ impl<B: KvClient> EmbedSqlSession<B> {
       self.check_read_only_plan(&entry.plan)?;
       param_li = Self::coerce_execute_params(&entry.plan, retry_param_li)?;
       self.reset_output();
-      outcome = self
-        .run_plan_cancellable(PlanRunReq {
-          sql: &entry.trimmed_sql,
-          plan: Rc::clone(&entry.plan),
-          point_fast: entry.point_fast.clone(),
-          point_update: entry.point_update.clone(),
-          col_name_li: Some(Rc::clone(&entry.col_name_li)),
-          col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
-          col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
-          budget,
-          abort,
-          max_row: None,
-          param_li,
-          result_fmt_li: &[],
-          catalog,
-        })
-        .await;
+      outcome = match pinned(|| self.guard_statement_table_locks(budget)).await {
+        Ok(()) => {
+          self
+            .run_plan_cancellable(PlanRunReq {
+              sql: &entry.trimmed_sql,
+              plan: Rc::clone(&entry.plan),
+              point_fast: entry.point_fast.clone(),
+              point_update: entry.point_update.clone(),
+              col_name_li: Some(Rc::clone(&entry.col_name_li)),
+              col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
+              col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
+              budget,
+              abort,
+              max_row: None,
+              param_li,
+              result_fmt_li: &[],
+              catalog,
+            })
+            .await
+        }
+        Err(diag) => Err(diag),
+      };
     }
     self.finish_statement_locks(budget, outcome).await
   }

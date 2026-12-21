@@ -8,6 +8,8 @@ use crate::{auth::role_member_pair_li, engine::temp_schema_name, sql::dml_host::
 
 mod catalog;
 mod guc;
+#[doc(hidden)]
+pub use catalog::sql_reads_replication_slots;
 
 impl<B: KvClient> EmbedSqlSession<B> {
   /// Opens a session for one authenticated login.

@@ -310,7 +310,6 @@ impl<B: KvClient> EngineCtx<B> {
         // tables, views, or sequences, so the next entry reloads the full DB
         // snapshot atomically instead of refreshing only DatabaseMeta.
         let next = self.mark_db_stale(org_id, db_id, 0, None);
-        self.stop_db_subscriptions(org_id, db_id);
         self.schedule_subscription_reconcile(org_id, db_id);
         self.touch_idle_db(org_id, db_id);
         next
@@ -356,7 +355,6 @@ impl<B: KvClient> EngineCtx<B> {
         // objects at the next entry point while every resident object stays
         // readable meanwhile.
         if schema_id == DEFAULT_SCHEMA_ID {
-          self.stop_db_subscriptions(org_id, db_id);
           self.schedule_subscription_reconcile(org_id, db_id);
         }
         self.catalog.catalog_snap_cache.evict_db(org_id, db_id);

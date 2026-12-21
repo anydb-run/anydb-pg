@@ -436,43 +436,33 @@ pub(super) async fn exec_refresh_matview<B: KvClient>(
     // must rebind them to the fresh physical id even though no rows remain.
     rebind_ext_after_truncate(engine, auth, &backing_meta)?;
 
-    let mut next_entry = entry;
-    next_entry.populated = false;
-    next_entry.refresh_epoch = next_entry.refresh_epoch.saturating_add(1);
-    next_entry.refresh_fence = None;
-    let still_owned =
-      catalog_store::verify_view_refresh_fence(&engine.catalog.kv, fence, budget)
-        .await
-        .map_err(store_diag)?;
-    if !still_owned {
-      // The lease was lost after truncation committed; report the fence
-      // conflict and let the new owner decide the visible view state.
-      if let Err(abort) =
-        catalog_store::abort_view_refresh(&engine.catalog.kv, fence, true, budget).await
-      {
-        log::warn!("failed to release matview refresh fence: {abort}");
+    let finish_res =
+      catalog_store::finish_view_refresh(&engine.catalog.kv, fence, false, Vec::new(), budget)
+        .await;
+    let next_entry = match finish_res {
+      Ok(Some((next_entry, _, _))) => next_entry,
+      Ok(None) => {
+        // The lease was lost after truncation committed; report the fence
+        // conflict and let the new owner decide the visible view state.
+        if let Err(abort) =
+          catalog_store::abort_view_refresh(&engine.catalog.kv, fence, true, budget).await
+        {
+          log::warn!("failed to release matview refresh fence: {abort}");
+        }
+        return Err(pg_error(
+          SQLSTATE_T_R_SERIALIZATION_FAILURE,
+          "materialized view refresh epoch changed",
+        ));
       }
-      return Err(pg_error(
-        SQLSTATE_T_R_SERIALIZATION_FAILURE,
-        "materialized view refresh epoch changed",
-      ));
-    }
-    if let Err(err) = catalog_store::persist_view_row(
-      &engine.catalog.kv,
-      auth.org_id,
-      auth.db_id,
-      &next_entry,
-      budget,
-    )
-    .await
-    {
-      if let Err(abort) =
-        catalog_store::abort_view_refresh(&engine.catalog.kv, fence, true, budget).await
-      {
-        log::warn!("failed to release matview refresh fence: {abort}");
+      Err(err) => {
+        if let Err(abort) =
+          catalog_store::abort_view_refresh(&engine.catalog.kv, fence, true, budget).await
+        {
+          log::warn!("failed to release matview refresh fence: {abort}");
+        }
+        return Err(store_diag(err));
       }
-      return Err(store_diag(err));
-    }
+    };
     let mut dir = engine.catalog.dir.borrow_mut();
     if let Some(slot) = dir.table_mut_in(
       auth.org_id,
@@ -517,7 +507,7 @@ pub(super) async fn exec_refresh_matview<B: KvClient>(
 
   let now_ms = tso_physical_ms(engine.store.tso.tso().await.map_err(store_diag)?);
   let staging_phys_table_id = engine
-    .alloc_database_phys_table_id(auth.org_id, auth.db_id, now_ms, budget)
+    .reserve_database_phys_table_id(auth.org_id, auth.db_id, now_ms, budget)
     .await
     .map_err(store_diag)?;
   let unique_index_id = matview

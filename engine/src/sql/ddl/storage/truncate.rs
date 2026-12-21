@@ -1,5 +1,7 @@
 //! TRUNCATE target resolution, physical swap and extension rebinding.
 
+use core::str::from_utf8;
+
 use anydb_exec::AnalyzeResp;
 use anydb_kv::KvClient;
 use anydb_pg_sysview::SetvalRequest;
@@ -85,7 +87,7 @@ async fn prune_truncate_markers<B: KvClient>(
       let Some(raw) = key.get(prefix.len()..) else {
         continue;
       };
-      let Ok(version) = core::str::from_utf8(raw).unwrap_or("").parse::<u64>() else {
+      let Ok(version) = from_utf8(raw).unwrap_or("").parse::<u64>() else {
         continue;
       };
       if version.saturating_add(TRUNCATE_MARKER_KEEP) <= new_version {
@@ -696,7 +698,7 @@ pub(crate) fn rebind_ext_after_truncate<B: KvClient>(
         table_id: tid,
         index_id: gin.index_id,
         phys_table_id: meta.phys_table_id,
-          col_id: gin.col_id,
+        col_id: gin.col_id,
         tokenizer: gin.tokenizer,
         expression,
         index_name: gin.index_name,
@@ -709,9 +711,11 @@ pub(crate) fn rebind_ext_after_truncate<B: KvClient>(
       phys_table_id: meta.phys_table_id,
       index_id: IndexId::new(hnsw.index_id),
     };
-    let index = KvHnswIndex::new(HnswUsageKv::new(backend), kv_spec, hnsw.metric, 4096)
+    let index = KvHnswIndex::new(HnswGraphConn::new(backend), kv_spec, hnsw.metric, 4096)
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     engine.tier2.register_hnsw_built(HnswBuiltReq {
+      org_id: auth.org_id,
+      db_id: auth.db_id,
       table_id: tid,
       index_id: hnsw.index_id,
       col_id: hnsw.col_id,

@@ -254,79 +254,45 @@ impl HnswBuffer {
   }
 }
 
-#[cfg(test)]
-mod tests {
-  use anydb_base::{DatabaseId, IndexId, OrgId, RoleId, SchemaId, TableId, TierPolicy};
-  use anydb_catalog::{IndexKind, IndexMeta, IndexState, ReplicaIdentity};
+/// Minimal staging wrapper for integration tests, forwarding to [`HnswBuffer`].
+#[doc(hidden)]
+#[derive(Default)]
+pub struct HnswBufferForTest(HnswBuffer);
 
-  use super::*;
-
-  fn table_with_indexes() -> TableMeta {
-    let hnsw = |index_id: u64, state: IndexState| {
-      let mut index = IndexMeta::new(IndexId::new(index_id), "h", index_id as u32, Vec::new())
-        .with_kind(IndexKind::Hnsw { raw: Vec::new() });
-      index.state = state;
-      index
-    };
-    let mut btree = IndexMeta::new(IndexId::new(11), "b", 11, Vec::new());
-    btree.state = IndexState::Public;
-    TableMeta {
-      org_id: OrgId::new(1),
-      db_id: DatabaseId::new(2),
-      schema_id: SchemaId::new(3),
-      table_id: TableId::new(4),
-      name: "t".into(),
-      pg_oid: 100,
-      phys_table_id: 1024,
-      temporary: false,
-      unlogged: false,
-      replica_identity: ReplicaIdentity::Default,
-      replica_identity_index_id: None,
-      relallfrozen: 0,
-      table_version: 1,
-      identity_col: None,
-      column_li: Vec::new(),
-      constraint_li: Vec::new(),
-      foreign_key_li: Vec::new(),
-      index_li: vec![
-        hnsw(7, IndexState::Public),
-        hnsw(8, IndexState::WriteReorg),
-        hnsw(9, IndexState::DeleteOnly),
-        hnsw(10, IndexState::Absent),
-        btree,
-      ],
-      tier_policy: TierPolicy::HOT_ONLY,
-      rls: false,
-      force_rls: false,
-      owner: RoleId::new(1),
-    }
+impl HnswBufferForTest {
+  /// Creates an empty staging buffer.
+  #[doc(hidden)]
+  pub fn new() -> Self {
+    Self(HnswBuffer::default())
   }
 
-  #[test]
-  fn stage_row_for_table_uses_write_maintained_hnsw_metadata() {
-    let table = table_with_indexes();
-    let mut buffer = HnswBuffer::default();
-    let handle = Handle::Int(1);
-    buffer.stage_row_for_table(
-      &table,
+  /// Stages one row event against the HNSW indexes of `table`.
+  #[doc(hidden)]
+  pub fn stage_row_for_table(
+    &mut self,
+    table: &TableMeta,
+    handle: &Handle,
+    old_handle: Option<&Handle>,
+  ) {
+    self.0.stage_row_for_table(
+      table,
       HnswRowStage {
         table_id: table.table_id.get(),
-        handle: &handle,
-        old_handle: None,
+        handle,
+        old_handle,
       },
     );
-    let key_li: Vec<HnswKey> = buffer.op_li.iter().map(|pending| pending.key).collect();
-    assert_eq!(key_li, vec![(4, 7), (4, 8)]);
+  }
 
-    let old_handle = Handle::Int(2);
-    buffer.stage_row_for_table(
-      &table,
-      HnswRowStage {
-        table_id: table.table_id.get(),
-        handle: &handle,
-        old_handle: Some(&old_handle),
-      },
-    );
-    assert_eq!(buffer.len(), 6);
+  /// Returns the staged `(table_id, index_id)` keys in statement order.
+  #[doc(hidden)]
+  pub fn staged_key_li(&self) -> Vec<(u64, u64)> {
+    self.0.op_li.iter().map(|pending| pending.key).collect()
+  }
+
+  /// Number of staged mutations.
+  #[doc(hidden)]
+  pub fn len_for_test(&self) -> usize {
+    self.0.len()
   }
 }

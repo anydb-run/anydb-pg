@@ -5,12 +5,18 @@ use anydb_sql_dialect::NoSysView;
 use super::{prelude::*, *};
 
 #[derive(Default)]
-pub(super) struct ScanPredContext {
-  pub(super) eq_li: Vec<(ColId, OwnedDatum)>,
-  pub(super) range_li: Vec<(ColId, BinaryOp, OwnedDatum)>,
-  pub(super) in_eq_li: Vec<(ColId, Vec<OwnedDatum>)>,
-  pub(super) direct_pred_li: Vec<ExprId>,
-  pub(super) crossed_join: bool,
+#[doc(hidden)]
+pub struct ScanPredContext {
+  #[doc(hidden)]
+  pub eq_li: Vec<(ColId, OwnedDatum)>,
+  #[doc(hidden)]
+  pub range_li: Vec<(ColId, BinaryOp, OwnedDatum)>,
+  #[doc(hidden)]
+  pub in_eq_li: Vec<(ColId, Vec<OwnedDatum>)>,
+  #[doc(hidden)]
+  pub direct_pred_li: Vec<ExprId>,
+  #[doc(hidden)]
+  pub crossed_join: bool,
 }
 
 pub(super) fn plan_node_width(plan: &PlanRef<'_>, id: PlanId) -> Option<usize> {

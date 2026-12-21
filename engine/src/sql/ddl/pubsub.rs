@@ -2,6 +2,10 @@
 
 use anydb_kv::KvClient;
 
+use crate::engine::{
+  SubTablePhase, SubTableSyncState, SubscriptionSyncState, subscription_state_key,
+};
+
 use super::{
   context::DdlCtx,
   parse_util::{
@@ -246,6 +250,137 @@ pub(super) async fn exec_alter_publication<B: KvClient>(
   Ok(())
 }
 
+
+/// Raw key of one subscription table's durable initial-copy row cursor.
+fn copy_cursor_key(sync_key: &[u8], schema: &str, table: &str) -> Vec<u8> {
+  let mut key = Vec::with_capacity(
+    sync_key.len() + 4 + 8 + schema.len() + table.len(),
+  );
+  key.extend_from_slice(sync_key);
+  key.extend_from_slice(b"copy");
+  let schema_len = u32::try_from(schema.len()).unwrap_or(u32::MAX);
+  key.extend_from_slice(&schema_len.to_be_bytes());
+  key.extend_from_slice(schema.as_bytes());
+  let table_len = u32::try_from(table.len()).unwrap_or(u32::MAX);
+  key.extend_from_slice(&table_len.to_be_bytes());
+  key.extend_from_slice(table.as_bytes());
+  key
+}
+
+/// Fetches the publisher relation list and reconciles the subscription sync row.
+async fn refresh_subscription_relation<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  entry: &SubscriptionEntry,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let spec = crate::parse_conninfo(&entry.conninfo)
+    .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err))?;
+  let mut cfg = anydb_pg_repl::SubscriberCfg::new(
+    &spec.host,
+    spec.port,
+    &spec.user,
+    &spec.database,
+    &spec.password,
+    &entry.slot_name,
+  );
+  cfg.ssl_mode = spec.ssl_mode;
+  cfg.application_name = spec.application_name;
+  cfg.proto_version = anydb_pg_proto::PgOutputVersion::V4;
+  cfg.publication_li = entry.pub_li.clone();
+  cfg.binary = entry.binary;
+  let mut sub = anydb_pg_repl::PgReplSubscriber::connect(cfg)
+    .await
+    .map_err(store_diag)?;
+  let published_li = sub
+    .discover_publication_table_li()
+    .await
+    .map_err(store_diag)?;
+  let published: Vec<(String, String)> = published_li
+    .into_iter()
+    .map(|table| (table.schema, table.table))
+    .collect();
+  engine
+    .stop_subscription_and_wait(auth.org_id, auth.db_id, &entry.name, budget)
+    .await
+    .map_err(store_diag)?;
+  let sync_key = subscription_state_key(auth.org_id, auth.db_id, entry.pg_oid);
+  let raw = engine
+    .catalog
+    .kv
+    .get_raw(&sync_key, budget)
+    .await
+    .map_err(store_diag)?;
+  let mut state = match raw {
+    Some(raw) => {
+      SubscriptionSyncState::decode(&raw).map_err(internal)?
+    }
+    None => SubscriptionSyncState::default(),
+  };
+  let mut delete_key_li = Vec::new();
+  state.table_li.retain(|old| {
+    let keep = published
+      .iter()
+      .any(|(schema, table)| schema == &old.schema && table == &old.table);
+    if !keep {
+      delete_key_li.push(copy_cursor_key(&sync_key, &old.schema, &old.table));
+    }
+    keep
+  });
+  let mut new_copy_li = Vec::new();
+  for (schema, table) in &published {
+    if state
+      .table_li
+      .iter()
+      .any(|old| old.schema == *schema && old.table == *table)
+    {
+      continue;
+    }
+    let phase = if entry.copy_data {
+      new_copy_li.push((schema.clone(), table.clone()));
+      SubTablePhase::Init
+    } else {
+      SubTablePhase::Ready
+    };
+    state.table_li.push(SubTableSyncState {
+      schema: schema.clone(),
+      table: table.clone(),
+      phase,
+    });
+  }
+  // Preserve order stable across refreshes for the same publisher list.
+  state.table_li.sort_by(|left, right| {
+    left
+      .schema
+      .cmp(&right.schema)
+      .then_with(|| left.table.cmp(&right.table))
+  });
+  if !delete_key_li.is_empty() {
+    engine
+      .catalog
+      .kv
+      .delete_raw_li(&delete_key_li, budget)
+      .await
+      .map_err(store_diag)?;
+  }
+  for (schema, table) in new_copy_li {
+    let key = copy_cursor_key(&sync_key, &schema, &table);
+    engine
+      .catalog
+      .kv
+      .put_raw(&key, &0_u64.to_be_bytes(), budget)
+      .await
+      .map_err(store_diag)?;
+  }
+  engine
+    .catalog
+    .kv
+    .put_raw(&sync_key, &state.encode(), budget)
+    .await
+    .map_err(store_diag)?;
+  Ok(())
+}
+
 /// Applies one `ALTER SUBSCRIPTION` action to the stored row and its worker.
 pub(super) async fn exec_alter_subscription<B: KvClient>(
   ctx: &DdlCtx<'_, '_, B>,
@@ -341,6 +476,9 @@ pub(super) async fn exec_alter_subscription<B: KvClient>(
     if entry.name != name {
       engine.rename_subscription_abort(auth.org_id, auth.db_id, &name, &entry.name);
     }
+    if matches!(def.action, SubscriptionAction::RefreshPublication) {
+      refresh_subscription_relation(engine, auth, &entry, budget).await?;
+    }
     match def.action {
       SubscriptionAction::Disable => {
         engine.stop_subscription(auth.org_id, auth.db_id, &entry.name);
@@ -348,7 +486,8 @@ pub(super) async fn exec_alter_subscription<B: KvClient>(
       SubscriptionAction::Enable
       | SubscriptionAction::SetPublication
       | SubscriptionAction::Connection
-      | SubscriptionAction::SetOption => {
+      | SubscriptionAction::SetOption
+      | SubscriptionAction::RefreshPublication => {
         if entry.enabled {
           engine.launch_subscription(engine_rc.clone(), auth, &entry);
         } else {

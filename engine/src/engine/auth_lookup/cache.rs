@@ -5,11 +5,7 @@ use core::{
   pin::pin,
   task::Poll,
 };
-use std::{
-  cell::RefCell,
-  rc::Rc,
-  time::Instant,
-};
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, Tso};
 use anydb_kv::{GetReq, KvClient, ReadMode, ScanReq};
@@ -22,7 +18,7 @@ use anydb_org::{
 use anydb_runtime::{Error as RuntimeError, Result as RuntimeResult};
 use anydb_tuple::PREFIX_LEN;
 use hipstr::LocalHipStr;
-use ihash::{HashMap, HashSet};
+use ihash::HashSet;
 
 use super::{
   payload::{
@@ -45,24 +41,6 @@ const ROLE_MEMBER_KEY_LEN: usize = PREFIX_LEN + 8 + 1 + 1 + 8 + 8;
 const AUTH_READ_SOURCE: &str = "pg_org_auth";
 /// Maximum keys returned by one control-plane prefix scan.
 const AUTH_SCAN_LIMIT: u32 = u32::MAX;
-/// Maximum scoped role snapshots kept by the per-core lookup cache.
-const ROLE_SNAPSHOT_CACHE_CAP: usize = 256;
-
-/// Key of one cached scoped role snapshot.
-type RoleSnapshotKey = ([u8; 16], OrgId, RoleId);
-
-/// One cached scoped role snapshot fenced by its `_sys` observation.
-struct RoleSnapshotEntry {
-  clear_gen: u64,
-  org_gen: u64,
-  snapshot: Rc<OrgSnapshot>,
-}
-
-thread_local! {
-  /// Scoped role snapshots shared by every warm login on this worker core.
-  static ROLE_SNAPSHOT_CACHE: RefCell<HashMap<RoleSnapshotKey, RoleSnapshotEntry>> =
-    RefCell::new(HashMap::default());
-}
 
 /// Targeted lookup key for a single `_pg` database.
 #[derive(Clone, Copy)]
@@ -215,6 +193,7 @@ impl<B: KvClient> EngineCtx<B> {
     if let Some(snapshot) = self.inval.org_cache.borrow_mut().get_sys(org_id) {
       return Ok(snapshot);
     }
+    let _interest = self.begin_org_load(org_id).await?;
     let flight = Rc::clone(&self.inval.org_cache.borrow().sys_flight);
     let mut latest = None;
     for _ in 0..AUTH_RELOAD_RETRY {
@@ -519,48 +498,6 @@ impl<B: KvClient> EngineCtx<B> {
     )))
   }
 
-  /// Returns the cached scoped snapshot of one PG role when still fresh.
-  fn cached_pg_role_snapshot(
-    &self,
-    key: RoleSnapshotKey,
-    org_id: OrgId,
-  ) -> Option<Rc<OrgSnapshot>> {
-    let observed = self.inval.org_cache.borrow().observe_sys(org_id);
-    ROLE_SNAPSHOT_CACHE.with(|cell| {
-      let cache = cell.borrow();
-      let entry = cache.get(&key)?;
-      (entry.clear_gen == observed.clear_gen && entry.org_gen == observed.org_gen)
-        .then(|| Rc::clone(&entry.snapshot))
-    })
-  }
-
-  /// Stores one scoped role snapshot fenced by its pre-load observation.
-  fn store_pg_role_snapshot(
-    &self,
-    key: RoleSnapshotKey,
-    clear_gen: u64,
-    org_gen: u64,
-    snapshot: Rc<OrgSnapshot>,
-  ) {
-    ROLE_SNAPSHOT_CACHE.with(|cell| {
-      let mut cache = cell.borrow_mut();
-      if cache.len() >= ROLE_SNAPSHOT_CACHE_CAP
-        && !cache.contains_key(&key)
-        && let Some(oldest) = cache.keys().next().copied()
-      {
-        cache.remove(&oldest);
-      }
-      cache.insert(
-        key,
-        RoleSnapshotEntry {
-          clear_gen,
-          org_gen,
-          snapshot,
-        },
-      );
-    });
-  }
-
   /// Loads or reuses the scoped `_sys` snapshot of one PG role.
   ///
   /// A warm entry needs no storage read; concurrent misses on the same org
@@ -572,6 +509,13 @@ impl<B: KvClient> EngineCtx<B> {
     budget: TimeoutBudget,
   ) -> RuntimeResult<Option<Rc<OrgSnapshot>>> {
     let key = (self.cluster.advisory.owner_id().get(), org_id, role_id);
+    if let Some(snapshot) = self.cached_pg_role_snapshot(key, org_id) {
+      return Ok(Some(snapshot));
+    }
+    if let Some(snapshot) = self.inval.org_cache.borrow().get_sys(org_id) {
+      return Ok(Some(snapshot));
+    }
+    let _interest = self.begin_org_load(org_id).await?;
     let flight = Rc::clone(&self.inval.org_cache.borrow().sys_flight);
     let mut latest = None;
     for _ in 0..AUTH_RELOAD_RETRY {
@@ -647,6 +591,7 @@ impl<B: KvClient> EngineCtx<B> {
         return Ok(Some(entry));
       }
     }
+    let _interest = self.begin_org_load(org_id).await?;
     let mut latest: Option<Rc<PgDbAuth>> = None;
     for _ in 0..AUTH_RELOAD_RETRY {
       let observed = self.inval.org_cache.borrow().observe_pg(org_id, 0);
@@ -738,6 +683,7 @@ impl<B: KvClient> EngineCtx<B> {
       );
       return Ok(cached.target.clone());
     }
+    let _interest = self.begin_org_load(org_id).await?;
     let mut latest = None;
     for _ in 0..AUTH_RELOAD_RETRY {
       let acl_gen = self.catalog.acl.borrow().role_default_gen(org_id);

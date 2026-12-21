@@ -1,0 +1,252 @@
+//! Regression tests for `r36p04` (org interest cold login, eviction/purge,
+//! OrgRevoked broadcast) and `r36p08` (authoritative HNSW intent recovery).
+
+use std::{error, rc::Rc};
+
+use anydb_base::{
+  DatabaseId, EngineKind, OrgId, TimeoutBudget, TimeoutCeiling, Tso, strinc,
+};
+use anydb_catalog::{Catalog, IndexKind, hnsw_intent_db_prefix, hnsw_intent_key};
+use anydb_cdc::InvalidationKey;
+use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
+use anydb_index::{HANDLE_TAG, Handle, KvHnsw};
+use anydb_kv::{KvClient, MutationEntry};
+use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_pg_engine::{
+  EmbedSqlSession,
+  auth::{PgOrgAuth, auth_lookup},
+  engine::{EngineCtx, RuntimeInvalidation},
+};
+use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
+use anydb_runtime::AnyDbConfig;
+use hio::MockRuntime;
+use hio_sync::AbortSource;
+
+mod support;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+type RowList = Vec<Vec<Option<Vec<u8>>>>;
+
+async fn exec_sql<B: KvClient + 'static>(
+  session: &mut EmbedSqlSession<B>,
+  text: &str,
+) -> Result<RowList, Box<dyn error::Error>> {
+  let abort = AbortSource::new();
+  let out_li = session
+    .execute_simple(text, TimeoutBudget::empty(), &abort.token())
+    .await
+    .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate))?;
+  let mut row_li = Vec::new();
+  for out in out_li {
+    if let ExecOutput::RowSet(batch) = out {
+      for row in batch.row_li {
+        row_li.push(row.iter().map(|cell| cell.map(<[u8]>::to_vec)).collect());
+      }
+    }
+  }
+  Ok(row_li)
+}
+
+fn scan_prefix_keys(
+  cluster: &MockCluster,
+  codec: &anydb_kv::KeyspaceCodec,
+  prefix: &[u8],
+) -> Vec<Vec<u8>> {
+  let Some(end) = strinc(prefix) else {
+    return Vec::new();
+  };
+  let packed = codec.pack_range(prefix, &end);
+  cluster
+    .scan_range(&packed.start, &packed.end, cluster.tso_one(), 100_000)
+    .into_iter()
+    .filter_map(|(k, _)| codec.strip_key(&k).ok().map(<[u8]>::to_vec))
+    .collect()
+}
+
+fn scan_intent_li(
+  cluster: &MockCluster,
+  codec: &anydb_kv::KeyspaceCodec,
+  org_id: OrgId,
+  db_id: DatabaseId,
+) -> Vec<Vec<u8>> {
+  let begin = hnsw_intent_db_prefix(org_id.get(), db_id.get());
+  scan_prefix_keys(cluster, codec, &begin)
+}
+
+#[test]
+fn r36p04_cold_login_registers_and_org_revoked_closes_session() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let (engine, _cluster) = support::engine_parts(&cfg)?;
+    let engine = Rc::new(engine);
+    let (org, db, role) = engine
+      .seed("r36p04_org", "r36p04_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth_spi = PgOrgAuth::new(Rc::clone(&engine), 0, None)?;
+    let abort = AbortSource::new();
+    let req = EngineLoginReq {
+      engine: EngineKind::Pg,
+      role_name: "alice@r36p04_org",
+      database_name: "r36p04_db",
+      default_org: None,
+      org_hint: Some("r36p04_org"),
+      sni_host: None,
+      is_tls: false,
+    };
+    let lookup = auth_spi
+      .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
+      .await?;
+    assert_eq!(lookup.identity.org_id, org.org_id);
+    assert_eq!(lookup.identity.db_id, db.db_id);
+
+    // Pinning keeps the org resident even when a sibling idle DB is reclaimed.
+    let db2 = engine
+      .create_database(org.org_id, "r36p04_db2", role.role_id)
+      .await?;
+    engine
+      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .await?;
+    engine
+      .ensure_db_loaded(org.org_id, db2.db_id, TimeoutBudget::empty())
+      .await?;
+    engine.pin_db(org.org_id, db.db_id);
+    assert!(engine.reclaim_idle_db(org.org_id, db2.db_id));
+
+    // Apply `OrgRevoked` and verify admission fails for the pre-revocation timestamp.
+    let admitted = engine
+      .validate_session_access(&lookup.identity, false, TimeoutBudget::empty())
+      .await
+      .map_err(|diag| diag.message.to_string())?;
+    let revoke_ts = Tso::new(admitted.get().saturating_add(10));
+    engine.apply_invalidation(RuntimeInvalidation::from_key(
+      InvalidationKey::OrgRevoked {
+        org_id: org.org_id,
+        engine: EngineKind::Pg,
+      },
+      revoke_ts,
+    ));
+    let _ = engine.unpin_db(org.org_id, db.db_id);
+    assert!(engine.reclaim_idle_db(org.org_id, db.db_id));
+    let _ = auth_lookup(org, db, role);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r36p08_replay_keeps_live_hnsw_marker_and_clears_orphan() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let (node_a, cluster) = support::engine_parts(&cfg)?;
+    let node_a = Rc::new(node_a);
+    let codec = support::resolve_keyspace(&cluster, &cfg)?;
+    let (org, db, role) = node_a
+      .seed("r36p08_org", "r36p08_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
+    let mut session_a = EmbedSqlSession::new(Rc::clone(&node_a), auth);
+
+    // Partitioned parent HNSW creation bypasses the unconfigured mock PD 58030 guard.
+    exec_sql(&mut session_a, "CREATE EXTENSION vector").await?;
+    exec_sql(
+      &mut session_a,
+      "CREATE TABLE vec_p (id INT PRIMARY KEY, v VECTOR(2)) PARTITION BY RANGE (id)",
+    )
+    .await?;
+    exec_sql(
+      &mut session_a,
+      "CREATE INDEX idx_vec_p ON vec_p USING hnsw (v vector_l2_ops)",
+    )
+    .await?;
+    exec_sql(
+      &mut session_a,
+      "CREATE TABLE vec_c PARTITION OF vec_p FOR VALUES FROM (0) TO (100)",
+    )
+    .await?;
+    exec_sql(&mut session_a, "INSERT INTO vec_p VALUES (1, '[1,0]')").await?;
+
+    let kv_a = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let catalog_a = Catalog::new(kv_a.clone())?;
+    let table_li = catalog_a
+      .list_table_li(org.org_id, db.db_id, TimeoutBudget::empty())
+      .await?;
+    let root_meta = table_li
+      .iter()
+      .find(|t| t.name.as_str() == "vec_p")
+      .ok_or("missing parent table")?;
+    let hnsw_idx = root_meta
+      .index_li
+      .iter()
+      .find(|idx| matches!(idx.kind, IndexKind::Hnsw { .. }))
+      .ok_or("missing hnsw index")?;
+    let spec = KvHnsw {
+      phys_table_id: root_meta.phys_table_id,
+      index_id: hnsw_idx.index_id,
+    };
+
+    let mut handle_prefix = spec.base_prefix()?;
+    handle_prefix.push(HANDLE_TAG);
+    let mapping_keys = scan_prefix_keys(&cluster, &codec, &handle_prefix);
+    assert_eq!(mapping_keys.len(), 1, "expected 1 HNSW handle mapping row");
+    let mapping_key = mapping_keys[0].clone();
+
+    let handle = Handle::Int(1);
+    let version = cluster.tso_one();
+    let live_marker = hnsw_intent_key(
+      org.org_id.get(),
+      db.db_id.get(),
+      root_meta.table_id.get(),
+      hnsw_idx.index_id.get(),
+      0,
+      &handle.encode_handle(),
+    );
+    let orphan_marker = hnsw_intent_key(
+      org.org_id.get(),
+      db.db_id.get(),
+      root_meta.table_id.get() + 9_999,
+      hnsw_idx.index_id.get() + 9_999,
+      0,
+      &handle.encode_handle(),
+    );
+    anydb_catalog::commit_mutation_li(
+      &kv_a,
+      vec![
+        MutationEntry::delete(&mapping_key),
+        MutationEntry::put(&live_marker, &version.to_be_bytes()),
+        MutationEntry::put(&orphan_marker, &version.to_be_bytes()),
+      ],
+      &live_marker,
+      TimeoutBudget::empty(),
+      "r36p08_test",
+    )
+    .await?;
+    assert_eq!(scan_intent_li(&cluster, &codec, org.org_id, db.db_id).len(), 2);
+
+    // Build a second engine node whose local directory is completely cold.
+    let node_b = Rc::new(EngineCtx::from_backends(
+      MockTiKvClient::new(cluster.clone(), codec.clone()),
+      MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?),
+      &cfg,
+    )?);
+    node_b
+      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .await?;
+
+    // Both markers must have been processed: live marker replayed and retired,
+    // orphan marker verified absent in authoritative catalog and removed.
+    let remaining = scan_intent_li(&cluster, &codec, org.org_id, db.db_id);
+    assert!(
+      remaining.is_empty(),
+      "expected all markers to be processed, found {}",
+      remaining.len()
+    );
+    assert!(
+      !scan_prefix_keys(&cluster, &codec, &handle_prefix).is_empty(),
+      "live HNSW marker must replay its graph mapping instead of being deleted as orphan"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

@@ -197,20 +197,44 @@ impl Compiler {
       stmt_li,
     } = spec;
     self.push_scope();
-    let rec_var = super::scope::vm_name(rec);
     let mut temp_li = Vec::new();
-    temp_li.push(DeclareStmt {
-      name: rec_var.clone(),
-      kind: VarKind::Record {
-        field_li: self.record_decl_field_li(rec),
-      },
-      value: None,
-      constant: false,
-      not_null: false,
-    });
-    self.bind(rec, rec_var.clone(), Ty::Record, false)?;
-    let rec_flag = self.fresh_flag(&mut temp_li, false);
-    self.set_record_flag(rec_var.as_str().to_owned(), rec_flag.clone())?;
+    let (rec_var, rec_flag) = if let Some((vm_name, constant)) = self
+      .lookup(rec)
+      .filter(|bind| matches!(bind.ty, Ty::Record))
+      .map(|bind| (bind.vm_name.clone(), bind.constant))
+    {
+      if constant {
+        self.pop_scope();
+        return Err(Error::raise(
+          "42601",
+          format!("loop variable \"{rec}\" is declared CONSTANT"),
+        ));
+      }
+      let flag = match self.record_flag_li.get(vm_name.as_str()).cloned() {
+        Some(flag) => flag,
+        None => {
+          let flag = self.fresh_flag(&mut temp_li, false);
+          self.set_record_flag(vm_name.as_str().to_owned(), flag.clone())?;
+          flag
+        }
+      };
+      (vm_name, flag)
+    } else {
+      let rec_var = super::scope::vm_name(rec);
+      temp_li.push(DeclareStmt {
+        name: rec_var.clone(),
+        kind: VarKind::Record {
+          field_li: self.record_decl_field_li(rec),
+        },
+        value: None,
+        constant: false,
+        not_null: false,
+      });
+      self.bind(rec, rec_var.clone(), Ty::Record, false)?;
+      let rec_flag = self.fresh_flag(&mut temp_li, false);
+      self.set_record_flag(rec_var.as_str().to_owned(), rec_flag.clone())?;
+      (rec_var, rec_flag)
+    };
     let cursor = self.fresh_cursor();
     let generated_label = self.fresh_label();
     let exit_label = label.map(LocalHipStr::from).unwrap_or(generated_label);
@@ -246,6 +270,10 @@ impl Compiler {
         field: field.clone(),
       })
       .collect::<Vec<_>>();
+    block_body.push(assign_stmt(
+      &rec_flag,
+      RoutineExpr::Constant(OwnedDatum::Bool(false)),
+    ));
     block_body.push(RoutineStmt::OpenCursor(Box::new(OpenCursorStmt {
       name: cursor.clone(),
       source,

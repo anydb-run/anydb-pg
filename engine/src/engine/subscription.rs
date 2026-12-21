@@ -1,11 +1,14 @@
 //! Distributed inbound subscription ownership and lifecycle coordination.
 
-use core::{cell::Cell, time::Duration};
-use std::{rc::Rc, time::Instant};
+use core::{any::Any, cell::Cell, time::Duration};
+use std::{
+  rc::{Rc, Weak},
+  time::Instant,
+};
 
 use anydb_autoid::{SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{KeyRange, LeaseOwnerId};
-use anydb_catalog::Catalog;
+use anydb_catalog::{Catalog, CatalogInvalidation};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::AutoIdCache;
 use anydb_kv::KvClient;
@@ -13,17 +16,22 @@ use hio::spawn_local;
 use hipstr::LocalHipStr;
 
 use super::*;
-use crate::{catalog_store::load_schema_point, sql::pinned, tier2::Tier2State};
+use crate::{
+  catalog_store::load_schema_point,
+  instance::engine_key_of,
+  repl_sub::{SubscribeCtx, SubscribeRun, spawn_subscription},
+  sql::pinned,
+  tier2::Tier2State,
+};
 
-/// Marker suffix of one subscription's durable undetermined-commit record.
-///
-/// Mirrors the sink key layout so dropping a subscription removes the whole
-/// state family even when the original worker is already gone.
-const PENDING_COMMIT_SUFFIX: &[u8] = b"pend";
-/// Marker suffix prefix of one subscription's initial-copy cursor rows.
-const COPY_CURSOR_SUFFIX: &[u8] = b"copy";
 /// Maximum number of rows deleted by one subscription-state cleanup batch.
 const CLEANUP_SCAN_LIMIT: u32 = 1_024;
+
+#[derive(Default)]
+struct EngineRegistration {
+  weak: Weak<dyn Any>,
+  auth_li: HashMap<(OrgId, DatabaseId), SessionIdentity>,
+}
 
 thread_local! {
   /// Monotonic run sequence packed into every worker registration id.
@@ -31,9 +39,127 @@ thread_local! {
   /// Completion flags of live local subscription workers keyed by run id.
   static SUB_RUN_DONE: RefCell<HashMap<u64, Rc<Cell<bool>>>> =
     RefCell::new(HashMap::default());
-  /// Latest storage-reconciliation generation per engine scope and database.
-  static SUB_RECONCILE_GEN: RefCell<HashMap<([u8; 16], OrgId, DatabaseId), u64>> =
+  /// Weak latest reconciliation generation shared by handles of one engine.
+  static SUB_RECONCILE_SHARED: RefCell<HashMap<usize, Weak<Cell<u64>>>> =
     RefCell::new(HashMap::default());
+  /// Weak engine context and authenticated identities used for worker rebuilds.
+  static SUB_ENGINE_REG: RefCell<HashMap<usize, EngineRegistration>> =
+    RefCell::new(HashMap::default());
+  /// Weak abort maps of local engine workers for same-core shutdown notice.
+  static SUB_ABORT_MAPS: RefCell<Vec<(usize, Weak<RefCell<SubAbortMap>>)>> =
+    RefCell::new(Vec::new());
+}
+
+fn reconcile_shared_for<B: KvClient>(engine: &EngineCtx<B>) -> Rc<Cell<u64>> {
+  let key = engine_key_of(engine);
+  SUB_RECONCILE_SHARED.with(|shared| {
+    let mut shared = shared.borrow_mut();
+    shared.retain(|_, weak| weak.strong_count() > 0);
+    if let Some(cell) = shared.get(&key).and_then(Weak::upgrade) {
+      return cell;
+    }
+    let cell = Rc::new(Cell::new(0));
+    shared.insert(key, Rc::downgrade(&cell));
+    cell
+  })
+}
+
+fn register_engine_rc<B: KvClient>(engine_rc: &Rc<EngineCtx<B>>, auth: &SessionIdentity) {
+  let key = engine_key_of(engine_rc.as_ref());
+  let erased: Rc<dyn Any> = engine_rc.clone();
+  let weak = Rc::downgrade(&erased);
+  SUB_ENGINE_REG.with(|reg| {
+    let mut reg = reg.borrow_mut();
+    reg.retain(|_, entry| entry.weak.strong_count() > 0);
+    let entry = reg.entry(key).or_default();
+    entry.weak = weak;
+    entry.auth_li.insert((auth.org_id, auth.db_id), auth.clone());
+  });
+}
+
+fn lookup_engine_rc<B: KvClient>(
+  engine_key: usize,
+  org_id: OrgId,
+  db_id: DatabaseId,
+) -> (Option<Rc<EngineCtx<B>>>, Option<SessionIdentity>) {
+  SUB_ENGINE_REG.with(|reg| {
+    let mut reg = reg.borrow_mut();
+    let Some(entry) = reg.get(&engine_key) else {
+      return (None, None);
+    };
+    let Some(any) = entry.weak.upgrade() else {
+      reg.remove(&engine_key);
+      return (None, None);
+    };
+    let Ok(engine_rc) = any.downcast::<EngineCtx<B>>() else {
+      return (None, None);
+    };
+    let auth = entry.auth_li.get(&(org_id, db_id)).cloned();
+    (Some(engine_rc), auth)
+  })
+}
+
+fn register_abort_map<B: KvClient>(engine: &EngineCtx<B>) {
+  let engine_key = engine_key_of(engine);
+  let map = Rc::clone(&engine.cluster.sub_abort);
+  SUB_ABORT_MAPS.with(|reg| {
+    let mut reg = reg.borrow_mut();
+    reg.retain(|(_, existing)| existing.strong_count() > 0);
+    if reg.iter().any(|(key, existing)| {
+      *key == engine_key && existing.upgrade().is_some_and(|m| Rc::ptr_eq(&m, &map))
+    }) {
+      return;
+    }
+    reg.push((engine_key, Rc::downgrade(&map)));
+  });
+}
+
+fn stop_registered_workers<F>(mut matches: F) -> Vec<Rc<Cell<bool>>>
+where
+  F: FnMut(OrgId, DatabaseId, &str, u32) -> bool,
+{
+  let mut map_li = Vec::new();
+  SUB_ABORT_MAPS.with(|reg| {
+    reg.borrow_mut().retain(|(_, weak)| {
+      let Some(map) = weak.upgrade() else {
+        return false;
+      };
+      map_li.push(map);
+      true
+    });
+  });
+  let mut done_li = Vec::new();
+  for map in map_li {
+    let removed: Vec<(u64, AbortSource)> = {
+      let mut map = map.borrow_mut();
+      let keys: Vec<_> = map
+        .iter()
+        .filter_map(|(key, (run_id, _))| {
+          matches(key.0, key.1, key.2.as_str(), subscription_run_oid(*run_id)).then(|| key.clone())
+        })
+        .collect();
+      keys
+        .into_iter()
+        .filter_map(|key| map.remove(&key))
+        .collect()
+    };
+    for (run_id, source) in removed {
+      source.abort();
+      if let Some(done) = SUB_RUN_DONE.with(|done_map| done_map.borrow().get(&run_id).cloned()) {
+        done_li.push(done);
+      }
+    }
+  }
+  done_li
+}
+
+fn cleanup_engine_registries(engine_key: usize) {
+  SUB_RECONCILE_SHARED.with(|shared| shared.borrow_mut().remove(&engine_key));
+  SUB_ENGINE_REG.with(|reg| reg.borrow_mut().remove(&engine_key));
+  SUB_ABORT_MAPS.with(|reg| {
+    let mut reg = reg.borrow_mut();
+    reg.retain(|(key, weak)| *key != engine_key && weak.strong_count() > 0);
+  });
 }
 
 /// Packs one subscription generation and run sequence into a registration id.
@@ -120,10 +246,13 @@ struct SubscriptionHandles<B: KvClient> {
   tier2: Tier2State<B>,
   sub_abort: Rc<RefCell<SubAbortMap>>,
   owner_base: [u8; 16],
+  engine_key: usize,
+  reconcile_gen: Rc<Cell<u64>>,
 }
 
 impl<B: KvClient> SubscriptionHandles<B> {
   fn from_engine(engine: &EngineCtx<B>) -> Self {
+    register_abort_map(engine);
     Self {
       backend: engine.backend.clone(),
       catalog: Rc::clone(&engine.catalog.kv),
@@ -133,6 +262,8 @@ impl<B: KvClient> SubscriptionHandles<B> {
       tier2: engine.tier2.clone_repl_handle(),
       sub_abort: Rc::clone(&engine.cluster.sub_abort),
       owner_base: subscription_owner_raw(engine),
+      engine_key: engine_key_of(engine),
+      reconcile_gen: reconcile_shared_for(engine),
     }
   }
 
@@ -155,19 +286,14 @@ impl<B: KvClient> SubscriptionHandles<B> {
     LeaseOwnerId::new(raw)
   }
 
-  fn next_reconcile_gen(&self, org_id: OrgId, db_id: DatabaseId) -> u64 {
-    let key = (self.owner_base, org_id, db_id);
-    SUB_RECONCILE_GEN.with(|map| {
-      let mut map = map.borrow_mut();
-      let next = map.get(&key).copied().unwrap_or(0).saturating_add(1);
-      map.insert(key, next);
-      next
-    })
+  fn next_reconcile_gen(&self) -> u64 {
+    let next = self.reconcile_gen.get().saturating_add(1);
+    self.reconcile_gen.set(next);
+    next
   }
 
-  fn is_reconcile_current(&self, org_id: OrgId, db_id: DatabaseId, generation: u64) -> bool {
-    let key = (self.owner_base, org_id, db_id);
-    SUB_RECONCILE_GEN.with(|map| map.borrow().get(&key).copied() == Some(generation))
+  fn is_reconcile_current(&self, generation: u64) -> bool {
+    self.reconcile_gen.get() == generation
   }
 
   fn is_running(&self, org_id: OrgId, db_id: DatabaseId, entry: &SubscriptionEntry) -> bool {
@@ -208,22 +334,26 @@ impl<B: KvClient> SubscriptionHandles<B> {
         }
       }
     });
-    crate::repl_sub::spawn_subscription(
-      self.backend.clone(),
-      Rc::clone(&self.catalog),
-      Rc::clone(&self.dir),
-      Rc::clone(&self.auto_id),
-      Rc::clone(&self.sys_id),
-      self.tier2.clone_repl_handle(),
-      owner_id,
-      org_id,
-      db_id,
-      entry.clone(),
-      run_id,
-      abort,
-      on_exit,
-      engine_rc,
-      auth,
+    spawn_subscription(
+      SubscribeCtx {
+        backend: self.backend.clone(),
+        catalog: Rc::clone(&self.catalog),
+        dir: Rc::clone(&self.dir),
+        auto_id: Rc::clone(&self.auto_id),
+        sys_id: Rc::clone(&self.sys_id),
+        tier2: self.tier2.clone_repl_handle(),
+        engine_rc,
+        auth,
+      },
+      SubscribeRun {
+        owner_id,
+        org_id,
+        db_id,
+        entry: entry.clone(),
+        run_id,
+        abort,
+        on_exit,
+      },
     );
   }
 
@@ -289,12 +419,14 @@ impl<B: KvClient> SubscriptionHandles<B> {
   }
 
   fn launch_enabled(&self, org_id: OrgId, db_id: DatabaseId, entries: &[SubscriptionEntry]) {
+    let (engine_rc, auth): (Option<Rc<EngineCtx<B>>>, Option<SessionIdentity>) =
+      lookup_engine_rc(self.engine_key, org_id, db_id);
     for entry in entries {
       if !entry.enabled || entry.conninfo.trim().is_empty() || self.is_running(org_id, db_id, entry)
       {
         continue;
       }
-      self.launch(org_id, db_id, entry, None, None);
+      self.launch(org_id, db_id, entry, engine_rc.clone(), auth.clone());
     }
   }
 
@@ -371,7 +503,7 @@ impl<B: KvClient> SubscriptionHandles<B> {
     )
     .await?;
     let entry_li = loaded.sub_li;
-    if !self.is_reconcile_current(org_id, db_id, generation) {
+    if !self.is_reconcile_current(generation) {
       return Ok(());
     }
     if !self
@@ -397,12 +529,8 @@ async fn cleanup_subscription_state_in_catalog<B: KvClient>(
   budget: TimeoutBudget,
 ) -> Result<()> {
   let sync_key = subscription_state_key(org_id, db_id, pg_oid);
-  let mut pending_key = sync_key.clone();
-  pending_key.extend_from_slice(PENDING_COMMIT_SUFFIX);
-  let mut copy_prefix = sync_key.clone();
-  copy_prefix.extend_from_slice(COPY_CURSOR_SUFFIX);
-  let mut key_li = vec![sync_key, pending_key];
-  let range = KeyRange::prefix_range(&copy_prefix);
+  let mut key_li = Vec::new();
+  let range = KeyRange::prefix_range(&sync_key);
   let (begin, end) = range.to_kv_bounds();
   let mut cursor = begin;
   let ts = catalog.backend().tso().await.map_err(CatalogError::Kv)?;
@@ -422,7 +550,9 @@ async fn cleanup_subscription_state_in_catalog<B: KvClient>(
     }
     cursor = next;
   }
-  catalog.delete_raw_li(&key_li, budget).await?;
+  if !key_li.is_empty() {
+    catalog.delete_raw_li(&key_li, budget).await?;
+  }
   Ok(())
 }
 
@@ -479,20 +609,29 @@ impl<B: KvClient> EngineCtx<B> {
     name: &str,
     budget: TimeoutBudget,
   ) -> Result<()> {
+    let mut done_li = Vec::new();
     let target = {
       let mut map = self.cluster.sub_abort.borrow_mut();
-      map.remove(&(org_id, db_id, LocalHipStr::from(name))).map(
-        |(run_id, source)| {
+      map
+        .remove(&(org_id, db_id, LocalHipStr::from(name)))
+        .map(|(run_id, source)| {
           let done = SUB_RUN_DONE.with(|done_map| done_map.borrow().get(&run_id).cloned());
           source.abort();
           done
-        },
-      )
+        })
     };
-    if let Some(Some(done)) = target {
-      wait_worker_done(&done, budget).await?;
-    } else if target.is_some() {
+    let had_target = target.is_some();
+    if let Some(done) = target.flatten() {
+      done_li.push(done);
+    }
+    done_li.extend(stop_registered_workers(|org, db, worker_name, _| {
+      org == org_id && db == db_id && worker_name == name
+    }));
+    if done_li.is_empty() && had_target {
       hio::yield_now().await;
+    }
+    for done in &done_li {
+      wait_worker_done(done, budget).await?;
     }
     Ok(())
   }
@@ -518,6 +657,9 @@ impl<B: KvClient> EngineCtx<B> {
     auth: &SessionIdentity,
     entry: &SubscriptionEntry,
   ) {
+    if let Some(rc) = engine_rc.as_ref() {
+      register_engine_rc(rc, auth);
+    }
     if !entry.enabled || entry.conninfo.trim().is_empty() {
       return;
     }
@@ -546,14 +688,14 @@ impl<B: KvClient> EngineCtx<B> {
       .cloned()
       .collect();
     let handles = SubscriptionHandles::from_engine(self);
-    let _ = handles.next_reconcile_gen(org_id, db_id);
+    let _ = handles.next_reconcile_gen();
     handles.reconcile_entries_sync(org_id, db_id, &entries);
   }
 
   /// Schedules one asynchronous storage-backed subscription reconciliation.
   pub(crate) fn schedule_subscription_reconcile(&self, org_id: OrgId, db_id: DatabaseId) {
     let handles = Rc::new(SubscriptionHandles::from_engine(self));
-    let generation = handles.next_reconcile_gen(org_id, db_id);
+    let generation = handles.next_reconcile_gen();
     spawn_local(pinned(|| async move {
       if let Err(err) = handles
         .reconcile_db_from_storage(org_id, db_id, generation)
@@ -576,6 +718,11 @@ impl<B: KvClient> EngineCtx<B> {
     pg_oid: u32,
     budget: TimeoutBudget,
   ) -> Result<()> {
+    // Notify sibling workers of the node before deleting their durable state;
+    // workers on other threads are additionally fenced by the lease assertion.
+    self.forward_invalidation(CatalogInvalidation::database(org_id.get(), db_id.get()));
+    let _ =
+      stop_registered_workers(|org, db, _, oid| org == org_id && db == db_id && oid == pg_oid);
     let done_li: Vec<_> = SUB_RUN_DONE.with(|done_map| {
       done_map
         .borrow()
@@ -651,5 +798,6 @@ impl<B: KvClient> EngineCtx<B> {
 impl<B: KvClient> Drop for EngineCtx<B> {
   fn drop(&mut self) {
     self.stop_all_subscription();
+    cleanup_engine_registries(engine_key_of(self));
   }
 }

@@ -1,11 +1,12 @@
-//! KV wrapper recording the physical HNSW sidecar keys touched by one core.
+//! HNSW graph connection and storage byte metering helpers.
 
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, TimeoutBudget};
+use anydb_base::{AdaptiveWindow, DatabaseId, OrgId, RawUsageDelta, TimeoutBudget};
+use anydb_index::{KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
 use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult,
-  Route, ScanLockReq, ScanLockResp, ScanReq, TxnHeartbeatHub,
+  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, Route,
+  ScanLockReq, ScanLockResp, ScanReq, TxnHeartbeatHub,
   rpc::{
     BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
     CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
@@ -13,20 +14,107 @@ use anydb_kv::{
   },
 };
 
-/// KV client wrapper used by HNSW graph indexes.
+use crate::engine::EngineCtx;
+
+/// Connection adapter for internal HNSW graph transactions.
+///
+/// Graph writes run in short internal transactions that must not register with
+/// the background transaction heartbeat hub, so `heartbeat_hub` deliberately
+/// stays `None`.
 #[derive(Clone)]
-pub(crate) struct HnswUsageKv<B: KvClient> {
+pub(crate) struct HnswGraphConn<B: KvClient> {
   inner: B,
 }
 
-impl<B: KvClient> HnswUsageKv<B> {
-  /// Wraps one backend for HNSW graph writes.
+impl<B: KvClient> HnswGraphConn<B> {
+  /// Wraps one backend for internal HNSW graph transactions.
   pub(crate) fn new(inner: B) -> Self {
     Self { inner }
   }
 }
 
-impl<B: KvClient> KvIdentity for HnswUsageKv<B> {
+/// Moves one index's buffered graph byte delta into the database usage ledger.
+pub(crate) fn record_hnsw_index_usage<B: KvClient, I: KvClient>(
+  engine: &EngineCtx<B>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  index: &KvHnswIndex<I>,
+) {
+  let (delta, commit_ts) = index.take_usage_delta();
+  if delta == 0 {
+    return;
+  }
+  engine.record_sidecar_usage(org_id, db_id, &RawUsageDelta::new(0, 0, delta), commit_ts);
+}
+
+/// Reports whether the mock backend exposes a heartbeat hub while the internal
+/// graph connection hides it, as observed by the migrated integration tests.
+#[doc(hidden)]
+#[must_use]
+pub fn graph_conn_hides_heartbeat_hub_for_test<B: KvClient>(backend: B) -> (bool, bool) {
+  let backend_has_hub = backend.heartbeat_hub().is_some();
+  let conn = HnswGraphConn::new(backend);
+  (backend_has_hub, conn.heartbeat_hub().is_none())
+}
+
+/// Minimal graph index wrapper used by the HNSW usage metering integration test.
+#[doc(hidden)]
+pub struct HnswUsageIndexForTest<B: KvClient> {
+  index: KvHnswIndex<HnswGraphConn<B>>,
+}
+
+impl<B: KvClient> HnswUsageIndexForTest<B> {
+  /// Creates an index connected through the internal graph adapter.
+  pub fn new(
+    backend: B,
+    spec: KvHnsw,
+    metric: VectorMetric,
+    max_conn: usize,
+  ) -> anydb_index::Result<Self> {
+    let index = KvHnswIndex::new(HnswGraphConn::new(backend), spec, metric, max_conn)?;
+    Ok(Self { index })
+  }
+
+  /// Persists and queues a batch of nodes.
+  pub async fn put_and_enqueue_batch(
+    &mut self,
+    node_li: &[NodeWrite<'_>],
+    budget: TimeoutBudget,
+  ) -> anydb_index::Result<()> {
+    self.index.put_and_enqueue_batch(node_li, budget).await
+  }
+
+  /// Drains up to `limit` queued nodes into the graph.
+  pub async fn flush_delta(
+    &mut self,
+    limit: usize,
+    budget: TimeoutBudget,
+  ) -> anydb_index::Result<usize> {
+    self.index.flush_delta(limit, budget).await
+  }
+
+  /// Marks one graph node as a tombstone.
+  pub async fn mark_tombstone(
+    &mut self,
+    node: u64,
+    budget: TimeoutBudget,
+  ) -> anydb_index::Result<()> {
+    self.index.mark_tombstone(node, budget).await
+  }
+
+  /// Moves the buffered graph delta into the engine usage ledger.
+  pub fn record_usage(&self, engine: &EngineCtx<B>, org_id: OrgId, db_id: DatabaseId) {
+    record_hnsw_index_usage(engine, org_id, db_id, &self.index);
+  }
+
+  /// Takes the pending graph usage delta and its commit timestamp.
+  #[must_use]
+  pub fn take_usage_delta(&self) -> (i64, u64) {
+    self.index.take_usage_delta()
+  }
+}
+
+impl<B: KvClient> KvIdentity for HnswGraphConn<B> {
   fn keyspace(&self) -> &KeyspaceCodec {
     self.inner.keyspace()
   }
@@ -36,7 +124,7 @@ impl<B: KvClient> KvIdentity for HnswUsageKv<B> {
   }
 }
 
-impl<B: KvClient> KvTxnRpc for HnswUsageKv<B> {
+impl<B: KvClient> KvTxnRpc for HnswGraphConn<B> {
   async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
     self.inner.prewrite(req).await
   }
@@ -82,7 +170,7 @@ impl<B: KvClient> KvTxnRpc for HnswUsageKv<B> {
   }
 }
 
-impl<B: KvClient> KvClient for HnswUsageKv<B> {
+impl<B: KvClient> KvClient for HnswGraphConn<B> {
   async fn tso(&self) -> KvResult<u64> {
     self.inner.tso().await
   }
@@ -145,12 +233,27 @@ impl<B: KvClient> KvClient for HnswUsageKv<B> {
     self.inner.route_suffix(lower, upper, max_region)
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+  async fn warm_prefix(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
     self.inner.warm_prefix(start, end, max_region, budget).await
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+  async fn warm_suffix(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {

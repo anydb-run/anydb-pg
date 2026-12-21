@@ -11,14 +11,14 @@ use anydb_plan::{
   ir::{IndexScanNode, ScanNode},
   opt::{
     LocalExec, SplitterCtx, TiKvExec, TiKvPushdownSplitter, analyze_aggregate,
-    detect_partition_top_n, normalize, prune_scan,
+    detect_partition_top_n, normalize,
   },
 };
 use anydb_sql_dialect::PgDialect;
 use hipstr::LocalHipStr;
 
 use crate::{
-  optimizer_support::{bind, filter_pred, first_node, plain_schema},
+  optimizer_support::{bind, first_node, plain_schema},
   support::{SharedTableSpec, shared_table},
 };
 
@@ -113,8 +113,7 @@ fn projectless_index_scan_reports_handle_and_offset() -> Result<(), Error> {
     .iter()
     .find_map(|exec| match exec {
       TiKvExec::IndexScan {
-        primary_col_id_len,
-        ..
+        primary_col_id_len, ..
       } => Some(*primary_col_id_len),
       _ => None,
     })

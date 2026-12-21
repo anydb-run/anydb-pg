@@ -592,6 +592,13 @@ impl PgAclState {
     self.role_closure_sig.remove(&org_id);
   }
 
+  /// Drops every cached ACL domain, role default and role closure owned by `org_id`.
+  pub(crate) fn clear_org(&mut self, org_id: OrgId) {
+    self.domain_map.retain(|(org, _), _| *org != org_id);
+    self.clear_org_role_default(org_id);
+    self.invalidate_role_closure(org_id);
+  }
+
   /// Drops every cached role closure after a full invalidation.
   pub(crate) fn clear_role_closure(&mut self) {
     self.role_closure.clear();

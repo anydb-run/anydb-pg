@@ -15,7 +15,9 @@ use super::*;
 use crate::{
   catalog_store::{LoadedSchema, LoadedTable},
   sql::{ddl::sweep_stale_temp_tables, dml_host::replay_hnsw_intent_li},
-  tier2::{HnswEntrySnapshot, HnswUsageKv, PreparedTableTier2, RestoreHooks, view_trigger_rel_id},
+  tier2::{
+    HnswEntrySnapshot, HnswGraphConn, PreparedTableTier2, RestoreHooks, view_trigger_rel_id,
+  },
 };
 
 mod evict;
@@ -71,12 +73,12 @@ struct SchemaTier2Ref<'a> {
 fn restore_hnsw_index<B: KvClient>(
   backend: B,
   snapshot: &HnswEntrySnapshot,
-) -> StdResult<KvHnswIndex<HnswUsageKv<B>>, String> {
+) -> StdResult<KvHnswIndex<HnswGraphConn<B>>, String> {
   let spec = KvHnsw {
     phys_table_id: snapshot.phys_table_id,
     index_id: IndexId::new(snapshot.index_id),
   };
-  KvHnswIndex::new(HnswUsageKv::new(backend), spec, snapshot.metric, 4096)
+  KvHnswIndex::new(HnswGraphConn::new(backend), spec, snapshot.metric, 4096)
     .map_err(|err| err.to_string())
 }
 

@@ -5,6 +5,7 @@ use core::cell::Cell;
 use anydb_base::{BoundedLru, KeyspaceLayout};
 use anydb_exec::parallel::ParallelClient;
 use anydb_kv::GcPd;
+use anydb_kv_proto::pdpb::ServiceMode;
 use anydb_net::{PID_CORE_MAX, PID_NODE_MASK};
 use anydb_plan::plan_cache::shared_plan_cache_bytes;
 use anydb_usage::LocalMetaUsageMap;
@@ -592,6 +593,10 @@ impl EngineCtx {
     )
     .await
     .map_err(Error::from)?;
+    if pd.service_mode() == ServiceMode::ApiSvcMode {
+      pd.set_keyspace_id(pg_codec.id().get());
+      pd.refresh_tso_primary().await.map_err(Error::from)?;
+    }
     transport.register_keyspace(KeyspaceSlot::Sys, sys_codec.clone());
     transport.register_keyspace(KeyspaceSlot::Engine(EngineKind::Pg), pg_codec.clone());
     let client = transport

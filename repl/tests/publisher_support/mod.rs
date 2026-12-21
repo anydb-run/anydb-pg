@@ -43,7 +43,11 @@ impl MockBackend {
   }
 
   pub fn insert_table(&self, meta: TableMeta) {
-    self.inner.borrow_mut().table_map.insert(meta.phys_table_id, meta);
+    self
+      .inner
+      .borrow_mut()
+      .table_map
+      .insert(meta.phys_table_id, meta);
   }
 
   pub fn push_batch(&self, batch: ChangeBatch) {

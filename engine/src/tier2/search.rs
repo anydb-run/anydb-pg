@@ -29,8 +29,8 @@ pub(crate) struct PreparedTableTier2<B: KvClient> {
 
 /// Builds one GIN registry entry from its validated descriptor.
 fn build_gin_entry(spec: GinSpec) -> Result<(GinKey, GinEntry), String> {
-  let cfg = GinConfig::new(spec.phys_table_id, IndexId::new(spec.index_id))
-    .with_tokenizer(spec.tokenizer);
+  let cfg =
+    GinConfig::new(spec.phys_table_id, IndexId::new(spec.index_id)).with_tokenizer(spec.tokenizer);
   let gin = Rc::new(ShardedGin::new(cfg).map_err(|err| err.to_string())?);
   let key = (spec.table_id, spec.index_id);
   let entry = GinEntry {
@@ -50,6 +50,8 @@ fn build_hnsw_entry<B: KvClient>(req: HnswBuiltReq<B>) -> (GinKey, HnswEntry<B>)
   let phys_table_id = req.index.spec().phys_table_id;
   let entry = HnswEntry {
     index: Rc::new(hio_sync::Mutex::new(req.index)),
+    org_id: req.org_id,
+    db_id: req.db_id,
     phys_table_id,
     col_id: req.col_id,
     metric: req.metric,
@@ -71,7 +73,7 @@ impl<B: KvClient> Tier2State<B> {
   where
     IG: IntoIterator<Item = &'a GinEntrySnapshot>,
     IH: IntoIterator<Item = &'a HnswEntrySnapshot>,
-    BH: Fn(&HnswEntrySnapshot) -> Result<KvHnswIndex<HnswUsageKv<B>>, String>,
+    BH: Fn(&HnswEntrySnapshot) -> Result<KvHnswIndex<HnswGraphConn<B>>, String>,
   {
     let (org_id, db_id) = scope;
     let table_id = table.table_id.get();
@@ -151,6 +153,8 @@ impl<B: KvClient> Tier2State<B> {
         )
       })?;
       hnsw_li.push(build_hnsw_entry(HnswBuiltReq {
+        org_id,
+        db_id,
         table_id,
         index_id: hnsw.index_id,
         col_id: hnsw.col_id,
@@ -176,7 +180,7 @@ impl<B: KvClient> Tier2State<B> {
     build_hnsw: BH,
   ) -> Result<Vec<PreparedTableTier2<B>>, String>
   where
-    BH: Fn(&HnswEntrySnapshot) -> Result<KvHnswIndex<HnswUsageKv<B>>, String>,
+    BH: Fn(&HnswEntrySnapshot) -> Result<KvHnswIndex<HnswGraphConn<B>>, String>,
   {
     let table_id_set: HashSet<u64> = state
       .table_li
@@ -720,8 +724,6 @@ impl<B: KvClient> Tier2State<B> {
     let Some(gin) = gin else {
       return Ok(None);
     };
-    Ok(Some(
-      gin.search_handle_li(store, query, budget).await?,
-    ))
+    Ok(Some(gin.search_handle_li(store, query, budget).await?))
   }
 }

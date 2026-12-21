@@ -3,6 +3,7 @@
 use anydb_kv::KvClient;
 
 use super::super::{parse_table::ParsedTable, parse_util::collect_ident_list, prelude::*};
+use crate::sql::dml_host::require_persistable_column_type;
 
 /// Parameters of one `CREATE TABLE ... AS SELECT` column derivation.
 pub(super) struct CtasParseReq<'a, 'ast, B: KvClient> {
@@ -113,6 +114,7 @@ pub(super) fn ctas_parsed_table<B: KvClient>(
     {
       sql_type = elem.array_of();
     }
+    require_persistable_column_type(sql_type, elem_type)?;
     let mut meta = ColumnMeta::new(col_id, name, sql_type);
     meta.typmod = out.type_mod;
     if let Some(elem) = elem_type {

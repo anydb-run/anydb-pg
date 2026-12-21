@@ -143,6 +143,31 @@ fn for_record_in_select() {
 }
 
 #[test]
+fn r36p20_for_query_updates_outer_record_and_resets_on_empty() {
+  let func = compile(
+    r#"
+    CREATE FUNCTION outer_rec() RETURNS int LANGUAGE plpgsql AS $$
+    DECLARE
+      r record;
+    BEGIN
+      FOR r IN SELECT 42 AS v LOOP
+        NULL;
+      END LOOP;
+      RETURN r.v;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new().with_result(outcome(&["v"], vec![vec![int(42)]]));
+  let result = invoke(&func, &mut host, &[], CallCfg::nested()).expect("runs");
+  assert_eq!(result.scalar, Some(int(42)));
+
+  let mut empty_host = MockHost::new().with_result(outcome(&["v"], vec![]));
+  let err = invoke(&func, &mut empty_host, &[], CallCfg::nested()).expect_err("must raise 42703");
+  assert_eq!(err.sqlstate(), "42703");
+}
+
+#[test]
 fn numeric_for_with_step_and_by_zero_error() {
   let func = compile(
     r#"

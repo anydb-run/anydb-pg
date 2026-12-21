@@ -23,7 +23,11 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
       && !self.engine.tier2.is_listening(self.env.tier2_id)
       && self.plan.cursor.is_empty()
       && !self.plan.has_temp_table
-      && !self.plan.prepared.values().any(|prepared| prepared.from_sql)
+      && !self
+        .plan
+        .prepared
+        .values()
+        .any(|prepared| prepared.from_sql)
       && !self.sequence.borrow().has_session_value()
       && !self.engine.cluster.advisory.session_holds(
         self.identity.auth.org_id.get(),
@@ -156,6 +160,11 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
           self.plan.cursor.clear();
           self.txn.start = None;
           self.txn.state = TransactionStatus::Idle;
+          if let Err(release_err) =
+            pinned(|| self.release_table_locks_durable(TimeoutBudget::empty())).await
+          {
+            log::warn!("table lock release after simple batch failure failed: {release_err:?}");
+          }
           return Err(err);
         }
       }
@@ -166,30 +175,65 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
           || !self.txn.hnsw_pending.borrow().is_empty()
           || !self.txn.pending_routine_li.is_empty();
         let pristine = !dirty && txn_rc.lock().await.is_autocommit_read_pristine();
-        if !pristine
-          && let Err(err) = pinned(|| self.commit_txn(txn_rc, self.txn.simple_batch_budget)).await
-        {
-          // Detach only after the failed commit settled; a cancelled commit
-          // keeps the handle so the session Drop can still roll it back.
-          self.txn.shared = None;
-          if self.engine.cluster.advisory.held_cnt() > 0 {
-            pinned(|| self.release_xact_advisory()).await;
-          }
-          self.gin_discard();
-          self.clear_pending_routine();
-          self.txn.notify_buf.rollback();
-          self.restore_local_guc();
-          if let Err(rollback_err) =
-            pinned(|| self.rollback_plugin_txn(self.txn.simple_batch_budget)).await
+        if !pristine {
+          if let Err(err) =
+            pinned(|| self.guard_statement_table_locks(self.txn.simple_batch_budget)).await
           {
-            log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
+            if let Some(txn_rc) = self.txn.shared.take() {
+              let _ = pinned(|| async { txn_rc.lock().await.rollback().await }).await;
+            }
+            if self.engine.cluster.advisory.held_cnt() > 0 {
+              pinned(|| self.release_xact_advisory()).await;
+            }
+            self.gin_discard();
+            self.clear_pending_routine();
+            self.txn.notify_buf.rollback();
+            self.restore_local_guc();
+            if let Err(rollback_err) =
+              pinned(|| self.rollback_plugin_txn(self.txn.simple_batch_budget)).await
+            {
+              log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
+            }
+            self.txn.read_only = false;
+            self.txn.explicit = false;
+            self.plan.cursor.clear();
+            self.txn.start = None;
+            self.txn.state = TransactionStatus::Idle;
+            if let Err(release_err) =
+              pinned(|| self.release_table_locks_durable(TimeoutBudget::empty())).await
+            {
+              log::warn!("table lock release after simple batch guard failed: {release_err:?}");
+            }
+            return Err(err);
           }
-          self.txn.read_only = false;
-          self.txn.explicit = false;
-          self.plan.cursor.clear();
-          self.txn.start = None;
-          self.txn.state = TransactionStatus::Idle;
-          return Err(err);
+          if let Err(err) = pinned(|| self.commit_txn(txn_rc, self.txn.simple_batch_budget)).await {
+            // Detach only after the failed commit settled; a cancelled commit
+            // keeps the handle so the session Drop can still roll it back.
+            self.txn.shared = None;
+            if self.engine.cluster.advisory.held_cnt() > 0 {
+              pinned(|| self.release_xact_advisory()).await;
+            }
+            self.gin_discard();
+            self.clear_pending_routine();
+            self.txn.notify_buf.rollback();
+            self.restore_local_guc();
+            if let Err(rollback_err) =
+              pinned(|| self.rollback_plugin_txn(self.txn.simple_batch_budget)).await
+            {
+              log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
+            }
+            self.txn.read_only = false;
+            self.txn.explicit = false;
+            self.plan.cursor.clear();
+            self.txn.start = None;
+            self.txn.state = TransactionStatus::Idle;
+            if let Err(release_err) =
+              pinned(|| self.release_table_locks_durable(TimeoutBudget::empty())).await
+            {
+              log::warn!("table lock release after simple batch commit failed: {release_err:?}");
+            }
+            return Err(err);
+          }
         }
         self.txn.shared = None;
         if pristine {
@@ -234,6 +278,7 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
     self.plan.cursor.clear();
     self.txn.start = None;
     self.txn.state = TransactionStatus::Idle;
+    pinned(|| self.release_table_locks_durable(self.txn.simple_batch_budget)).await?;
     Ok(())
   }
 
@@ -317,9 +362,7 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<ExecOutput<'s>> {
-    self
-      .execute_portal(portal, max_row, timeout, abort)
-      .await
+    self.execute_portal(portal, max_row, timeout, abort).await
   }
 
   async fn wait_notification(&mut self, abort: &AbortToken) {

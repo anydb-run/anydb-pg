@@ -73,8 +73,7 @@ fn build_col_li<'a>(
     .enumerate()
     .map(|(i, (name, ty))| {
       let fmt = fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
-      FieldDescription::new(name, *ty, fmt)
-        .with_type_mod(tymod_li.get(i).copied().unwrap_or(-1))
+      FieldDescription::new(name, *ty, fmt).with_type_mod(tymod_li.get(i).copied().unwrap_or(-1))
     })
     .collect()
 }
@@ -132,8 +131,14 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let zero_txn_pk = !self.txn.explicit
       && self.txn.shared.is_none()
       && self.default_isolation_level().is_read_committed()
-      && matches!(entry.plan.node(entry.plan.root()), Some(PlanNode::Project { .. }))
-      && entry.point_fast.as_ref().is_some_and(|fast| fast.lock.is_none());
+      && matches!(
+        entry.plan.node(entry.plan.root()),
+        Some(PlanNode::Project { .. })
+      )
+      && entry
+        .point_fast
+        .as_ref()
+        .is_some_and(|fast| fast.lock.is_none());
     !zero_txn_pk
   }
 
@@ -231,7 +236,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
           .map(SimpleStreamStart::Buffered);
       }
       let stmt_li = split_statement(sql);
-      if stmt_li.len() != 1 || self.output.copy_out_stream.is_some() || self.output.copy_in_state.is_some()
+      if stmt_li.len() != 1
+        || self.output.copy_out_stream.is_some()
+        || self.output.copy_in_state.is_some()
       {
         return self
           .execute_simple(sql, timeout, abort)
@@ -447,9 +454,21 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .portal
         .insert(SIMPLE_STREAM_PORTAL.to_owned(), portal);
       let col_li = build_col_li(
-        self.output.col_name_li.as_deref().map_or(&[][..], Vec::as_slice),
-        self.output.col_ty_li.as_deref().map_or(&[][..], Vec::as_slice),
-        self.output.col_tymod_li.as_deref().map_or(&[][..], Vec::as_slice),
+        self
+          .output
+          .col_name_li
+          .as_deref()
+          .map_or(&[][..], Vec::as_slice),
+        self
+          .output
+          .col_ty_li
+          .as_deref()
+          .map_or(&[][..], Vec::as_slice),
+        self
+          .output
+          .col_tymod_li
+          .as_deref()
+          .map_or(&[][..], Vec::as_slice),
         &self.output.col_fmt_li,
       );
       let first_row_li = build_flat_row_li(

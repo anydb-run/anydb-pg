@@ -5,10 +5,11 @@
 //! the byte-level negotiation; this module turns the resulting parameters into
 //! the login request the org router consumes.
 
-use core::{iter::from_fn, str::from_utf8, time::Duration};
+use core::time::Duration;
 
 use anydb_net::TlsMode;
 use anydb_pg_net::{DEFAULT_STARTUP_TIMEOUT, NetCfg};
+pub use anydb_pg_proto::StartupParam;
 use anydb_pg_proto::{PROTOCOL_VERSION_3, PROTOCOL_VERSION_3_2, ProtocolVersion};
 use hipstr::LocalHipStr;
 
@@ -94,82 +95,6 @@ impl ServerCfg {
   #[inline]
   pub const fn requires_tls(&self) -> bool {
     matches!(self.tls_mode, TlsMode::Require)
-  }
-}
-
-/// Startup parameters as `name\0value` pairs.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct StartupParam<'a> {
-  /// Validated parameter text without the final NUL.
-  raw: &'a str,
-}
-
-impl<'a> StartupParam<'a> {
-  /// Parses the body of a `StartupMessage`.
-  ///
-  /// # Errors
-  ///
-  /// Returns [`Error::Startup`] when the body is not UTF-8, lacks the final NUL
-  /// or holds an odd number of components.
-  pub fn parse(body: &'a [u8]) -> Result<Self> {
-    let Some((&0, head)) = body.split_last() else {
-      return Err(Error::Startup("startup packet is not NUL terminated"));
-    };
-    let raw = from_utf8(head).map_err(|_| Error::Startup("startup packet is not UTF-8"))?;
-    let mut part_iter = raw.split_terminator('\0');
-    loop {
-      match (part_iter.next(), part_iter.next()) {
-        (None, None) => break,
-        (Some(""), Some(_)) => return Err(Error::Startup("empty startup parameter name")),
-        (Some(_), Some(_)) => {}
-        _ => return Err(Error::Startup("startup parameters are incomplete")),
-      }
-    }
-    Ok(Self { raw })
-  }
-
-  /// Iterates the parameters in wire order.
-  pub fn iter(&self) -> impl Iterator<Item = (&'a str, &'a str)> + '_ {
-    let mut part_iter = self.raw.split_terminator('\0');
-    from_fn(move || Some((part_iter.next()?, part_iter.next()?)))
-  }
-
-  /// First value named `name`.
-  #[inline]
-  pub fn get(&self, name: &str) -> Option<&'a str> {
-    self
-      .iter()
-      .find_map(|(key, value)| (key == name).then_some(value))
-  }
-
-  /// Login user.
-  #[inline]
-  pub fn user(&self) -> Option<&'a str> {
-    self.get("user")
-  }
-
-  /// Requested database; PostgreSQL falls back to the user name.
-  #[inline]
-  pub fn database(&self) -> Option<&'a str> {
-    self.get("database")
-  }
-
-  /// libpq option string.
-  #[inline]
-  pub fn option_text(&self) -> Option<&'a str> {
-    self.get("options")
-  }
-
-  /// Explicit org startup parameter.
-  #[inline]
-  pub fn org(&self) -> Option<&'a str> {
-    self.get("org")
-  }
-
-  /// Replication mode requested by `pg_recvlogical` or a logical worker.
-  #[inline]
-  pub fn replication(&self) -> Option<&'a str> {
-    self.get("replication")
   }
 }
 
@@ -330,12 +255,13 @@ impl<'a> StartupReq<'a> {
     } else {
       code
     };
-    let param = StartupParam::parse(body)?;
+    let param = StartupParam::parse(body)
+      .map_err(|_| Error::Startup("invalid startup parameters"))?;
     let unrecognized_option_li: Vec<&'a str> = param
       .iter()
       .filter_map(|(name, _)| name.starts_with("_pq_.").then_some(name))
       .collect();
-    let opt = StartupOption::parse(param.option_text().unwrap_or(""));
+    let opt = StartupOption::parse(param.option().unwrap_or(""));
     Ok(Self {
       param,
       opt,

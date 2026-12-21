@@ -701,6 +701,14 @@ mod dispatch;
 mod format;
 mod guc;
 mod lock_table;
+#[doc(hidden)]
+pub use dml_host::is_persistable_type;
+#[doc(hidden)]
+pub use dml_host::HnswBufferForTest;
+#[doc(hidden)]
+pub use lock_table::{LockTargetKind, statement_lock_reqs};
+#[doc(hidden)]
+pub use session::sql_reads_replication_slots;
 pub(crate) use lock_table::flush_engine_table_locks;
 mod maintenance;
 mod notify;

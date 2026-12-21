@@ -72,6 +72,34 @@ impl<B: KvClient> EngineCtx<B> {
     Ok(true)
   }
 
+  /// Refreshes one database snapshot without re-entering `replay_hnsw_intent_li`.
+  ///
+  /// Called by HNSW intent recovery when the authoritative catalog still owns
+  /// an index that this core's local directory has not yet observed.
+  pub(crate) async fn refresh_db_snapshot_without_hnsw_replay(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> Result<bool> {
+    let _interest = self.begin_org_load(org_id).await?;
+    let start_inv_gen = self.begin_db_load(org_id, db_id);
+    let (loaded, read_ts) =
+      match catalog_store::load_database(&self.catalog.kv, org_id, db_id, budget).await {
+        Ok(value) => value,
+        Err(err) => {
+          self.mark_db_stale(org_id, db_id, 0, None);
+          return Err(err);
+        }
+      };
+    let Some(loaded) = loaded else {
+      self.finish_missing_db(org_id, db_id, start_inv_gen, read_ts);
+      return Ok(false);
+    };
+    self.apply_loaded_db(org_id, db_id, loaded, start_inv_gen)?;
+    Ok(true)
+  }
+
   /// Evicts a scope whose storage read found no database row.
   ///
   /// A drop that happened across the read already evicted the scope and

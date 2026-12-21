@@ -20,7 +20,10 @@ use super::{
   encode::{decode_marker_version, encode_marker_key},
   intent::flush_hnsw_intent_ts,
 };
-use crate::{engine::EngineCtx, tier2::HnswUsageKv};
+use crate::{
+  engine::EngineCtx,
+  tier2::{HnswGraphConn, record_hnsw_index_usage},
+};
 
 /// Nodes merged per flush step so one post-commit merge stays bounded.
 const HNSW_FLUSH_BATCH: usize = 256;
@@ -148,6 +151,7 @@ pub(crate) async fn flush_hnsw<B: KvClient>(
         Ok(())
       }
       .await;
+      record_hnsw_index_usage(engine, usage.org_id, usage.db_id, &*index);
       result?;
     }
     if retry_li.is_empty() {
@@ -191,6 +195,9 @@ enum MarkerAction {
   Tombstone,
 }
 
+/// Owning leaf row resolved for one marker handle.
+type ResolvedMarkerRow = (TableStore, Vec<u8>, Vec<u8>, ColId);
+
 /// Shared context of one marker synchronization run.
 struct MarkerSyncCx<'a, B: KvClient> {
   engine: &'a EngineCtx<B>,
@@ -203,7 +210,7 @@ impl<B: KvClient> MarkerSyncCx<'_, B> {
   /// Synchronizes one marker from the current main row and atomically retires it.
   async fn sync(
     &self,
-    index: &mut KvHnswIndex<HnswUsageKv<B>>,
+    index: &mut KvHnswIndex<HnswGraphConn<B>>,
     col_id: ColId,
     key: HnswKey,
     handle: &Handle,
@@ -247,7 +254,7 @@ impl<B: KvClient> MarkerSyncCx<'_, B> {
       // A partitioned family stores every leaf row under the leaf physical
       // table while the graph entry is keyed by the root table. Resolve the
       // owning leaf from the marker handle before deciding Tombstone.
-      let mut resolved: Option<(TableStore, Vec<u8>, Vec<u8>, ColId)> = None;
+      let mut resolved: Option<ResolvedMarkerRow> = None;
       for meta in marker_target_meta_li(engine, &root_meta) {
         let store = TableStore::new(meta.clone(), handle_col(&meta))
           .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
@@ -484,6 +491,19 @@ pub(crate) async fn clear_hnsw_intent_li<B: KvClient>(
     .commit()
     .await
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+  // Indexes written outside the marker transaction, such as a rekeyed graph,
+  // keep their committed graph byte delta until the next drain point.
+  let index_li = engine
+    .tier2
+    .hnsw_map
+    .borrow()
+    .values()
+    .map(|entry| (entry.org_id, entry.db_id, Rc::clone(&entry.index)))
+    .collect::<Vec<_>>();
+  for (org_id, db_id, index) in index_li {
+    let index = index.lock().await;
+    record_hnsw_index_usage(engine, org_id, db_id, &*index);
+  }
   Ok(())
 }
 

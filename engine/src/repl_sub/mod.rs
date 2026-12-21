@@ -41,4 +41,4 @@ type WriteTarget = (TableMeta, TableStore, Vec<(ColId, OwnedDatum)>);
 
 pub use conn::{ConnInfoSpec, parse_conninfo};
 pub use sink::{EmbedInboundSink, InboundSinkStorage};
-pub(crate) use subscribe::spawn_subscription;
+pub(crate) use subscribe::{SubscribeCtx, SubscribeRun, spawn_subscription};

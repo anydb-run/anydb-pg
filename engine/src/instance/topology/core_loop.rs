@@ -1,25 +1,57 @@
 use std::cell::RefCell;
 
-use anydb_base::OrgId;
-use anydb_cdc::WatchRouter;
+use anydb_cdc::{DEFAULT_PENDING_CAP, WatchRouter};
 use anydb_exec::parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker};
 use anydb_kv::GcLeaseStamp;
 use anydb_usage::{
   SETTLE_GRACE_MS, UsageStore, UsageTarget, meta_retention_range, raw_retention_range,
   settleable_hour_from_ms,
 };
-use hio::rt::PlatWake;
 
 use super::{usage_batch::*, *};
 use crate::{
   engine::LOCAL_USAGE_FLUSH_INTERVAL_MS,
   instance::{
-    copr_cache,
+    copr_cache, engine_key_of,
     gc_maint::{GcLeaseReq, MaintCursorState, ensure_gc_lease, run_holder_sweeps},
-    infra::{SsiGcCursor, gc_ssi_epoch_tick},
-    renew,
+    index_recovery,
+    infra::{CoreClient, SsiGcCursor, finish_node_shutdown, gc_ssi_epoch_tick},
+    renew, with_core_client_mut,
   },
+  sql::flush_engine_table_locks,
 };
+
+mod report;
+
+use self::report::{LeasePublishStamp, drain_report_li};
+
+impl<B: KvClient> EngineCtx<B> {
+  /// Latest GC lease leadership published by the Infra core.
+  ///
+  /// Returns `Some` for a multi-core worker or Infra engine, and `None` for a
+  /// single-core local engine that has no cross-core summary ring.
+  #[must_use]
+  pub fn gc_lease_held_summary(&self) -> Option<bool> {
+    with_core_client_mut(engine_key_of(self), |slot| match slot {
+      Some(CoreClient::Worker(worker)) => {
+        worker.drain_summary();
+        Some(
+          worker
+            .last_summary
+            .is_some_and(|summary| summary.gc_lease_held),
+        )
+      }
+      Some(CoreClient::Infra(infra)) => Some(
+        infra
+          .coord
+          .borrow()
+          .summary()
+          .is_some_and(|summary| summary.gc_lease_held),
+      ),
+      Some(CoreClient::Local(_)) | None => None,
+    })
+  }
+}
 
 /// Disk retention moves once per hour, so one sweep per hour is sufficient.
 const USAGE_SWEEP_INTERVAL_MS: u64 = HOUR_MS;
@@ -28,6 +60,46 @@ const CDC_IDLE_POLL_MS: u64 = 50;
 /// Minimum interval between lease writes triggered solely by `active_oldest` drift.
 const ACTIVE_OLDEST_SYNC_MS: u64 = 1_000;
 
+/// Records one published invalidation against the cores it was routed to.
+fn record_published_invalidation(
+  coordinator: &RefCell<NodeCoordinator>,
+  key: InvalidationKey,
+  ts: u64,
+) {
+  let mut coord = coordinator.borrow_mut();
+  if let Some(org_id) = key.routing_org_id() {
+    coord.advance_filtered_org_watermark(org_id, ts);
+  } else {
+    coord.record_broadcast_dispatched(ts);
+  }
+}
+
+/// Drains locally submitted invalidations and records their routed targets.
+fn drain_source_invalidation<B: KvClient>(
+  source: &MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
+  engine: &EngineCtx<B>,
+  watch: &mut WatchRouter<PlatWake>,
+  coordinator: &RefCell<NodeCoordinator>,
+) -> CoreResult<(), String> {
+  let mut processed = false;
+  while let Ok(msg) = source.try_recv() {
+    processed = true;
+    let invalidation = RuntimeInvalidation::from(msg);
+    engine.apply_invalidation(invalidation);
+    cdc::publish_invalidation(watch, invalidation.key, invalidation.commit_ts)?;
+    record_published_invalidation(coordinator, invalidation.key, invalidation.commit_ts.get());
+  }
+  if !processed {
+    return cdc::drain_source_invalidation(source, engine, watch);
+  }
+  if watch.has_pending() {
+    watch
+      .pump(DEFAULT_PENDING_CAP)
+      .map_err(|err| format!("invalidation pump failed: {err}"))?;
+  }
+  Ok(())
+}
+
 /// Flushes local usage, node core state, and signals completion on exit.
 async fn finish_sql_core<B: KvClient>(
   engine: &Rc<EngineCtx<B>>,
@@ -35,10 +107,11 @@ async fn finish_sql_core<B: KvClient>(
   done: &mut DoneTx,
 ) {
   engine.flush_local_usage_shutdown().await;
-  if let Err(err) =
-    crate::sql::flush_engine_table_locks(engine, TimeoutBudget::empty()).await
-  {
-    log::warn!("anydb: worker table lock shutdown cleanup failed: {}", err.message);
+  if let Err(err) = flush_engine_table_locks(engine, TimeoutBudget::empty()).await {
+    log::warn!(
+      "anydb: worker table lock shutdown cleanup failed: {}",
+      err.message
+    );
   }
   engine.flush_core_exit().await;
   drop(core_slot);
@@ -158,164 +231,6 @@ where
   outcome
 }
 
-/// PostgreSQL org-destroy hook owned by the Infra core thread.
-///
-/// Worker threads install their own hook for interactive `DROP ORG`; recovery
-/// runs on the Infra core, so the same idempotent teardown must be registered
-/// on this thread before the GC lease holder scans durable tasks.
-struct InfraPgOrgDestroy<B: KvClient> {
-  engine: Rc<EngineCtx<B>>,
-  store: anydb_org::TiKvOrgStore<B>,
-}
-
-impl<B: KvClient> InfraPgOrgDestroy<B> {
-  async fn finish_db_teardown(
-    &self,
-    org_id: OrgId,
-    budget: TimeoutBudget,
-  ) -> core::result::Result<(), anydb_org::OrgDestroyError> {
-    let task = self
-      .store
-      .get_org_destroy_task(org_id, budget)
-      .await
-      .map_err(anydb_org::OrgDestroyError::new)?
-      .ok_or_else(|| anydb_org::OrgDestroyError::new("pg org destroy task is missing"))?;
-    self
-      .engine
-      .admin_plane()
-      .purge_org_admin_rows(org_id, budget)
-      .await
-      .map_err(anydb_org::OrgDestroyError::new)?;
-    if task.dbs_cleared {
-      return Ok(());
-    }
-    self
-      .engine
-      .recover_org_destroy(org_id, budget)
-      .await
-      .map_err(|err| {
-        anydb_org::OrgDestroyError::new(format!("{} ({})", err.message, err.sqlstate))
-      })?;
-    self
-      .store
-      .mark_org_destroy_dbs_cleared(org_id, budget)
-      .await
-      .map_err(anydb_org::OrgDestroyError::new)
-  }
-}
-
-impl<B: KvClient> anydb_org::OrgDestroySpi for InfraPgOrgDestroy<B> {
-  type Error = anydb_org::OrgDestroyError;
-
-  async fn prepare_org_destroy(
-    &self,
-    org_id: OrgId,
-    budget: TimeoutBudget,
-  ) -> core::result::Result<u64, Self::Error> {
-    self.finish_db_teardown(org_id, budget).await?;
-    Ok(0)
-  }
-
-  async fn finish_org_destroy(
-    &self,
-    org_id: OrgId,
-    _reclaim_token: u64,
-    budget: TimeoutBudget,
-  ) -> core::result::Result<(), Self::Error> {
-    self.finish_db_teardown(org_id, budget).await
-  }
-}
-
-/// Last published node-lease stamp tracked by the Infra core.
-struct LeasePublishStamp {
-  ms: u64,
-  ver: u64,
-  oldest: u64,
-}
-
-type PublishWaiter = (TimeoutBudget, OneshotTx<Result<SnapshotPublishAck>>);
-
-/// Drains queued reports and group-commits pending `PublishSnapshot` waiters.
-async fn drain_report_li<B: KvClient>(
-  report_rx: &CoreReportRx,
-  engine: &EngineCtx<B>,
-  coordinator: &RefCell<NodeCoordinator>,
-  watch: &mut WatchRouter<PlatWake>,
-  lease_stamp: &mut LeasePublishStamp,
-  initial: Option<CoreReport>,
-) {
-  let mut publish_li: Vec<PublishWaiter> = Vec::new();
-  let mut pending_report = initial;
-  while let Some(report) = pending_report.take().or_else(|| report_rx.try_recv().ok()) {
-    match report {
-      CoreReport::PublishSnapshot {
-        core_idx,
-        min_ts,
-        budget,
-        ack_tx,
-      } => {
-        coordinator.borrow_mut().set_snapshot_min(core_idx, min_ts);
-        publish_li.push((budget, ack_tx));
-      }
-      CoreReport::OrgCacheInterest {
-        core_idx,
-        org_id,
-        active,
-      } => {
-        coordinator
-          .borrow_mut()
-          .set_org_interest(core_idx, org_id, active);
-        watch.set_org_interest(core_idx, org_id, active);
-      }
-      CoreReport::OrgCacheInterestSync { ack_tx } => {
-        let _ = ack_tx.send(());
-      }
-      other => coordinator.borrow_mut().apply_report(other),
-    }
-  }
-  coordinator.borrow_mut().flush_summaries();
-  if publish_li.is_empty() {
-    return;
-  }
-  let mut budget = publish_li[0].0;
-  for &(next, _) in &publish_li[1..] {
-    if next.effective_deadline().is_none()
-      || matches!((budget.effective_deadline(), next.effective_deadline()), (Some(c), Some(n)) if n > c)
-    {
-      budget = next;
-    }
-  }
-  match engine.publish_node_lease_returning(budget).await {
-    Ok((lease, generation)) => {
-      lease_stamp.ms = unix_now_ms();
-      lease_stamp.ver = engine.node_applied_control_ts();
-      lease_stamp.oldest = engine.oldest_active_start_ts();
-      let lease_pair = lease.map(|l| (l, engine.lease.tso_wall_offset_ms.get()));
-      let summary = {
-        let mut coord = coordinator.borrow_mut();
-        coord.record_generation(generation);
-        coord.record_lease(lease_pair);
-        coord.flush_summaries();
-        coord.summary()
-      };
-      let ack = SnapshotPublishAck {
-        summary,
-        lease,
-        generation,
-      };
-      for (_, ack_tx) in publish_li {
-        let _ = ack_tx.send(Ok(ack));
-      }
-    }
-    Err(err) => {
-      let msg = err.to_string();
-      for (_, ack_tx) in publish_li {
-        let _ = ack_tx.send(Err(Error::runtime(msg.clone())));
-      }
-    }
-  }
-}
-
 /// Runs the dedicated Infra core until the stop channel closes.
 pub(super) async fn infra_core<B, S, Boot, Bf>(
   cfg: &AnyDbConfig,
@@ -347,14 +262,6 @@ where
       drop(region);
     }
   }
-  let recovery_store = engine.org_store().map_err(|err| err.to_string())?;
-  anydb_org::register_org_destroy_handler(
-    EngineKind::Pg,
-    Rc::new(InfraPgOrgDestroy {
-      engine: Rc::clone(&engine),
-      store: recovery_store,
-    }),
-  );
   let mut reported_li: Vec<ReportedWake> = (0..input.worker_cnt).map(|_| None).collect();
   let mut reported_cnt = 0_usize;
   while reported_cnt < input.worker_cnt {
@@ -489,6 +396,12 @@ where
   let usage_interval = Duration::from_millis(cfg.usage_flush_interval_ms.max(1));
   let mut last_gc_ms = 0_u64;
   let mut last_usage_sweep_ms = 0_u64;
+  // Recovery runs only on the GC lease holder; the task is started after the
+  // first successful acquisition so a follower core never polls DDL rows.
+  let mut recovery_abort: Option<AbortSource> = None;
+  // Publish GC lease leadership changes through the worker summary ring so a
+  // follower worker never probes SYS_GC_LEASE on its own.
+  let mut gc_lease_published = false;
   let mut lease_stamp = LeasePublishStamp {
     ms: 0,
     ver: 0,
@@ -625,21 +538,13 @@ where
           for &(key, commit_ts) in &coalesced_li {
             engine.apply_cdc_invalidation(key, commit_ts);
             cdc::publish_invalidation(&mut watch, key, commit_ts)?;
-            if let Some(org_id) = key.routing_org_id() {
-              coordinator
-                .borrow_mut()
-                .advance_filtered_org_watermark(org_id, commit_ts.get());
-            }
+            record_published_invalidation(&coordinator, key, commit_ts.get());
           }
           cdc::extract_control_invalidation_li(&batch.change_li, &mut coalesced_li);
           for &(key, commit_ts) in &coalesced_li {
             engine.apply_cdc_invalidation(key, commit_ts);
             cdc::publish_invalidation(&mut watch, key, commit_ts)?;
-            if let Some(org_id) = key.routing_org_id() {
-              coordinator
-                .borrow_mut()
-                .advance_filtered_org_watermark(org_id, commit_ts.get());
-            }
+            record_published_invalidation(&coordinator, key, commit_ts.get());
           }
           for (revoke, commit_ts) in engine.apply_user_change_li(&batch.change_li) {
             let invalidation = RuntimeInvalidation::for_user_revoke(revoke, commit_ts);
@@ -679,6 +584,7 @@ where
           engine.begin_cdc_gap(ts);
           engine.apply_invalidation(RuntimeInvalidation::from_key(InvalidationKey::All, ts));
           cdc::publish_invalidation(&mut watch, InvalidationKey::All, ts)?;
+          record_published_invalidation(&coordinator, InvalidationKey::All, ts.get());
           engine.report_applied_control_ts();
           cdc_idle = false;
           cdc_backoff_ms = cdc::next_backoff(cdc_backoff_ms);
@@ -690,11 +596,11 @@ where
           let invalidation = RuntimeInvalidation::from(msg);
           engine.apply_invalidation(invalidation);
           cdc::publish_invalidation(&mut watch, invalidation.key, invalidation.commit_ts)?;
-          if let Some(org_id) = invalidation.key.routing_org_id() {
-            coordinator
-              .borrow_mut()
-              .advance_filtered_org_watermark(org_id, invalidation.commit_ts.get());
-          }
+          record_published_invalidation(
+            &coordinator,
+            invalidation.key,
+            invalidation.commit_ts.get(),
+          );
           engine.report_applied_control_ts();
         }
         Err(_) => source_open = false,
@@ -721,7 +627,7 @@ where
         Err(_) => report_open = false,
       },
     }
-    cdc::drain_source_invalidation(input.source, &engine, &mut watch)?;
+    drain_source_invalidation(input.source, &engine, &mut watch, &coordinator)?;
     engine.report_applied_control_ts();
     drain_report_li(
       &report_rx,
@@ -807,7 +713,26 @@ where
           None
         }
       };
+      let gc_lease_held = gc_maint.gc_lease_held;
+      if gc_lease_held != gc_lease_published {
+        gc_lease_published = gc_lease_held;
+        let mut coord = coordinator.borrow_mut();
+        coord.record_gc_lease_held(gc_lease_held);
+        coord.flush_summaries();
+      }
+      if !gc_lease_held && let Some(abort) = recovery_abort.take() {
+        abort.abort();
+      }
       if let Some(lease) = lease {
+        if recovery_abort.is_none() {
+          let abort = AbortSource::new();
+          let recovery_stop = abort.token();
+          let recovery_engine = Rc::clone(&engine);
+          spawn_local(pinned(|| {
+            index_recovery::run(recovery_engine, recovery_stop)
+          }));
+          recovery_abort = Some(abort);
+        }
         collector.drain_limit(USAGE_RING_CAP);
         let ts = match engine.store.tso.tso().await {
           Ok(ts) => Some(ts),
@@ -888,8 +813,11 @@ where
       collector.drain_limit(USAGE_RING_CAP);
     }
     if ran_rpc {
-      cdc::drain_source_invalidation(input.source, &engine, &mut watch)?;
+      drain_source_invalidation(input.source, &engine, &mut watch, &coordinator)?;
     }
+  }
+  if let Some(abort) = recovery_abort.take() {
+    abort.abort();
   }
   // Release `report_rx` immediately so workers blocked on `ack_rx.await` or a
   // full `report_tx.send().await` wake up instead of stalling until timeout.
@@ -919,7 +847,7 @@ where
   // Wait for worker exit and session table-lock releases before deleting the
   // node heartbeat, so an in-flight holder cannot commit after the lease is
   // already gone.
-  crate::instance::infra::finish_node_shutdown(&engine).await;
+  finish_node_shutdown(&engine).await;
   let shutdown_res = collector
     .flush(&usage_store, usage_flush_budget(), &shutdown_tok)
     .await

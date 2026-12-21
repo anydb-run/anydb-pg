@@ -177,7 +177,7 @@ fn truncate_of_one_commit_follows_its_dml() {
       phys_table_id: 2_048,
       pg_oid: 20_000,
       cascade: false,
-      restart_identity: false,
+      restart_identity: true,
     }],
     resolved_ts: 400,
   });
@@ -195,6 +195,10 @@ fn truncate_of_one_commit_follows_its_dml() {
     .position(|message| matches!(message, PgOutputMsg::Truncate { .. }))
     .expect("truncate");
   assert!(insert_index < truncate_index);
+  let Some(PgOutputMsg::Truncate { opt, .. }) = message_li.get(truncate_index) else {
+    panic!("expected truncate");
+  };
+  assert_ne!(opt & TRUNCATE_RESTART_IDENTITY, 0);
 }
 
 #[test]

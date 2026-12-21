@@ -128,7 +128,6 @@ fn r11a2_account_frozen_requires_org_and_scopes_unfreeze() -> TestResult {
   Ok(())
 }
 
-
 #[test]
 fn anydb_db_insert_provisions_real_pg_database_and_scram_login() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -136,7 +135,12 @@ fn anydb_db_insert_provisions_real_pg_database_and_scram_login() -> TestResult {
     let cluster = MockCluster::new();
     let (engine, pg_client, store) = admin_provision_engine(&cluster)?;
     let (plat_org, plat_db, plat_root) = engine
-      .seed(DEFAULT_ORG, "sys_db", "plat_root", TimeoutCeiling::default())
+      .seed(
+        DEFAULT_ORG,
+        "sys_db",
+        "plat_root",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let mut plat_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
@@ -181,9 +185,7 @@ fn anydb_db_insert_provisions_real_pg_database_and_scram_login() -> TestResult {
       .list_role_li(tenant_org, budget)
       .await?
       .into_iter()
-      .find(|role| {
-        role.engine == EngineKind::Pg && role.user_id == Some(default_uid)
-      })
+      .find(|role| role.engine == EngineKind::Pg && role.user_id == Some(default_uid))
       .expect("dedicated database role");
     assert_eq!(role.name.as_str(), format!("db_{db_raw}"));
     let verifier = role.scram_verifier().expect("scram verifier").to_vec();
@@ -191,7 +193,8 @@ fn anydb_db_insert_provisions_real_pg_database_and_scram_login() -> TestResult {
     assert!(secret.iteration_count() >= SCRAM_DEFAULT_ITERATION);
 
     let mut server = ServerExchange::with_nonce_text(&secret, "server-nonce")?;
-    let mut client = ClientExchange::with_nonce_text(role.name.as_str(), "secret123", "client-nonce")?;
+    let mut client =
+      ClientExchange::with_nonce_text(role.name.as_str(), "secret123", "client-nonce")?;
     let server_first = server.client_first(&client.first())?;
     let client_final = client.final_message(&server_first)?;
     let server_final = server.client_final(&client_final)?;
@@ -513,3 +516,137 @@ fn anydb_usage_write_validates_receipt_and_pending_semantics() -> TestResult {
   Ok(())
 }
 
+#[test]
+fn r35p01_usage_snapshot_preserves_current_unsealed_hour() -> TestResult {
+  use anydb_base::RawUsageDelta;
+  use anydb_usage::{
+    HOUR_MS, RawUsageKey, UsageCtx, UsageRow, UsageStore, UsageTarget, encode_raw_delta,
+    month_of_hour, raw_hour_range, raw_hourly_key,
+  };
+
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockCluster::new();
+    let (engine, _pg_client, _store) = admin_provision_engine(&cluster)?;
+    let (org, db, root) = engine
+      .seed(
+        DEFAULT_ORG,
+        "sys_db",
+        "plat_root",
+        TimeoutCeiling::default(),
+      )
+      .await?;
+    let mut sess = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      auth_lookup(org.clone(), db.clone(), root).identity,
+    );
+    let store = engine.usage_store()?;
+    let target = UsageTarget::Engine(EngineKind::Pg);
+    let budget = TimeoutBudget::empty();
+    let abort_source = AbortSource::new();
+    let abort = abort_source.token();
+    let current_hour = anydb_base::now_ms() / HOUR_MS;
+    let month = month_of_hour(current_hour);
+    let org_id = org.org_id;
+    let db_id = db.db_id;
+    let user_id = 7_u64;
+
+    let raw_key = |node_id: u64| {
+      raw_hourly_key(&RawUsageKey {
+        hour: current_hour,
+        org_id: org_id.get(),
+        db_id: db_id.get(),
+        user_id,
+        node_id,
+        boot_epoch: 1,
+      })
+    };
+    let first_key = raw_key(1);
+    let rows = [UsageRow::from_parts(
+      target,
+      first_key.as_slice(),
+      &encode_raw_delta(RawUsageDelta::new(2, 3, 4_096).with_io_byte(100, 200)),
+    )];
+    store.write_target(target, &rows, budget, &abort).await?;
+
+    let query = format!(
+      "SELECT read_row_cnt, write_row_cnt FROM pg_stat_org_usage WHERE org_id = {}",
+      org_id.get()
+    );
+    for _ in 0..2 {
+      let row_li = exec_ok(&mut sess, &query).await?;
+      assert_eq!(row_li.len(), 1);
+      assert_eq!(row_li[0][0].as_deref(), Some("0"));
+      assert_eq!(row_li[0][1].as_deref(), Some("0"));
+      // The management read must not fold and retire the in-flight hour.
+      assert!(
+        store
+          .read_org_month(
+            UsageCtx {
+              target,
+              org_id,
+              budget,
+              abort: &abort,
+            },
+            month,
+            current_hour,
+          )
+          .await?
+          .is_none()
+      );
+      assert_eq!(
+        store
+          .scan_range(
+            target,
+            &raw_hour_range(current_hour, current_hour + 1),
+            budget,
+            &abort
+          )
+          .await?
+          .len(),
+        1
+      );
+    }
+
+    // A worker appends another row to the same hour after the reads.
+    let second_key = raw_key(2);
+    let late = [UsageRow::from_parts(
+      target,
+      second_key.as_slice(),
+      &encode_raw_delta(RawUsageDelta::new(1, 4, 2_048).with_io_byte(10, 20)),
+    )];
+    store.write_target(target, &late, budget, &abort).await?;
+
+    let before_space = store.read_org_space(target, org_id, budget, &abort).await?;
+    let total_before = before_space.map_or(0, |space| space.total_byte());
+    assert_eq!(total_before, 0, "seed must not fold usage bytes");
+
+    // Sealing the hour merges both same-hour writes and accrues the integral.
+    assert_eq!(
+      store
+        .fold_sealed_hours([target], current_hour + 1, budget, &abort)
+        .await?,
+      2
+    );
+    let summary = store
+      .read_org_month(
+        UsageCtx {
+          target,
+          org_id,
+          budget,
+          abort: &abort,
+        },
+        month,
+        current_hour + 1,
+      )
+      .await?
+      .ok_or("folded org month summary")?;
+    assert_eq!(summary.read_row_cnt, 3);
+    assert_eq!(summary.write_row_cnt, 7);
+    assert_eq!(summary.read_byte, 110);
+    assert_eq!(summary.write_byte, 220);
+    assert_eq!(summary.settled_byte_hour, 6_144);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

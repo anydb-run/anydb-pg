@@ -25,6 +25,7 @@ mod be;
 mod buf;
 mod error;
 mod fe;
+mod ident;
 mod limit;
 mod oid;
 mod repl;
@@ -46,6 +47,7 @@ pub use fe::{
   FeMessage, ParseBody, ParseMessage, PasswordMessage, SaslInitialResponse, SaslResponse,
   StatementOrPortal,
 };
+pub use ident::quote_ident;
 pub use limit::{
   MAX_ARRAY_LEN, MAX_FIELD_COUNT, MAX_FRAME_LEN, MAX_PARAM_COUNT, MAX_SASL_METHOD,
   MAX_STARTUP_PACKET_LEN, MAX_UNAUTH_FRAME_LEN,

@@ -77,6 +77,10 @@ use crate::{
 pub use analyze::{check_temp_schema_usage, insert_temp_schema_for_test};
 #[doc(hidden)]
 pub use ctx::dag::compile_leaf_scan_dag;
+#[doc(hidden)]
+pub use pred::ScanPredContext as ScanPredContextForTest;
+#[doc(hidden)]
+pub use range::build_composite_key_bound as build_composite_key_bound_for_test;
 
 mod analyze;
 mod ctx;

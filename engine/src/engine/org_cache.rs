@@ -379,6 +379,25 @@ impl OrgAuthCache {
     }
   }
 
+  /// Drops every `_sys`, `_pg`, and frozen-account cache entry owned by `org_id`.
+  pub(crate) fn evict_org_all(&mut self, org_id: OrgId) {
+    Self::bump_gen_map(&mut self.sys_gen_map, &mut self.sys_clear_gen, org_id);
+    Self::bump_gen_map(&mut self.pg_gen_map, &mut self.pg_clear_gen, org_id);
+    let removed_li = self.lru.remove_where(|key, _| {
+      matches!(
+        key,
+        OrgCacheKey::SysOrg(tid)
+          | OrgCacheKey::PgDb(tid, _)
+          | OrgCacheKey::PgRoleDefault(tid, _, _)
+          if *tid == org_id
+      )
+    });
+    for (key, val) in removed_li {
+      self.unlink_entry(&key, &val);
+    }
+    let _ = self.frozen_lru.remove_where(|(tid, _), _| *tid == org_id);
+  }
+
   /// Drops every entry across both domains and advances both clear generations.
   pub(crate) fn clear_all(&mut self) {
     self.sys_clear_gen = self.sys_clear_gen.saturating_add(1);

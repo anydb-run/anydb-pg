@@ -2,6 +2,7 @@
 
 mod org_drop;
 mod rollback;
+mod usage_owner;
 
 use anydb_base::{AuthCredential, DatabaseId, EngineKind, KeyspaceId, OrgId};
 use anydb_catalog::{Error as CatalogError, OrgPolicy};
@@ -14,6 +15,9 @@ use anydb_runtime::Error as EmbedError;
 use hio::{Either, select};
 pub(super) use org_drop::{drop_database_by_id, exec_drop_org};
 use rollback::rollback_created_database;
+use usage_owner::{
+  register_database_usage_owner, resolve_role_owner_user, sync_database_owner_usage,
+};
 
 use super::{
   acl_owner::resolve_owner_target,
@@ -123,6 +127,9 @@ pub(super) async fn exec_create_database<B: KvClient>(
     None => None,
   };
 
+  let owner_user_id = owner_role
+    .as_ref()
+    .map_or(auth.user_id, |role| role.user_id);
   let created = pinned(|| engine.create_database_budget(auth.org_id, &name, owner_role_id, budget))
     .await
     .map_err(|err| map_database_err(err, &name))?;
@@ -138,6 +145,14 @@ pub(super) async fn exec_create_database<B: KvClient>(
     .await
   {
     // A failed clone must not leave a half-populated database behind.
+    rollback_created_database(engine, auth, created.db_id, budget).await;
+    return Err(err);
+  }
+  if let Some(owner_user_id) = owner_user_id
+    && owner_user_id.get() != 0
+    && let Err(err) =
+      register_database_usage_owner(engine, auth.org_id, created.db_id, owner_user_id, budget).await
+  {
     rollback_created_database(engine, auth, created.db_id, budget).await;
     return Err(err);
   }
@@ -201,9 +216,16 @@ pub(super) async fn exec_alter_database<B: KvClient>(
       format!("database \"{name}\" does not exist"),
     ));
   };
+  let old_owner_role_id = db_meta.owner_role_id;
+  let mut new_owner_user_id = None;
   if let Some(owner_li) = def.owner {
     let owner_name = node_list_name(arena, owner_li)?;
     let new_owner = resolve_owner_target(engine, auth, &owner_name, budget).await?;
+    let fallback = (new_owner == auth.role_id)
+      .then_some(auth.user_id)
+      .flatten();
+    new_owner_user_id =
+      Some(resolve_role_owner_user(engine, auth.org_id, new_owner, fallback, budget).await?);
     db_meta.owner_role_id = new_owner;
   }
   if let Some(val) = parse_db_bool_opt(sql, "is_template") {
@@ -231,6 +253,18 @@ pub(super) async fn exec_alter_database<B: KvClient>(
     .dir
     .borrow_mut()
     .insert_database_meta(auth.org_id, db_meta.clone());
+  if db_meta.owner_role_id != old_owner_role_id
+    && let Some(new_owner_user_id) = new_owner_user_id
+  {
+    sync_database_owner_usage(
+      engine,
+      auth.org_id,
+      db_meta.db_id,
+      new_owner_user_id,
+      budget,
+    )
+    .await?;
+  }
   engine.bump_catalog_epoch(auth.org_id, db_meta.db_id, None);
   engine.invalidate_org_cache(auth.org_id);
   Ok(())

@@ -1,41 +1,55 @@
 //! Low-level bounded binary reader and writer primitives for catalog objects.
+//!
+//! The byte layout is owned by `anydb_base::wire`; this module only adapts the
+//! catalog spellings (`Reader::finish`, bounded-length checks and local string
+//! helpers) over [`anydb_base::WireReader`] and [`anydb_base::WireWriter`].
 
-use core::str::from_utf8;
+use core::{mem, str};
 
+use anydb_base::{WireReader, WireWriter};
 use anydb_runtime::{Error, Result};
 use hipstr::LocalHipStr;
 
 /// Payload format version across all object tables.
-pub(crate) const PAYLOAD_VER: u8 = 1;
+pub const PAYLOAD_VER: u8 = 1;
 
 pub(crate) fn corrupt(reason: &'static str) -> Error {
   Error::Config(Box::new(String::from(reason)))
 }
 
-pub(crate) fn expect_ver(r: &mut Reader<'_>) -> Result<()> {
+pub fn expect_ver(r: &mut Reader<'_>) -> Result<()> {
   if r.u8()? != PAYLOAD_VER {
     return Err(corrupt("unsupported catalog object payload version"));
   }
   Ok(())
 }
 
-pub(crate) fn put_bool(w: &mut Vec<u8>, val: bool) {
-  w.push(u8::from(val));
+fn with_writer<T>(w: &mut Vec<u8>, write: impl FnOnce(&mut WireWriter) -> T) -> T {
+  let mut writer = WireWriter {
+    buf: mem::take(w),
+  };
+  let out = write(&mut writer);
+  *w = writer.buf;
+  out
 }
 
-pub(crate) fn put_u32(w: &mut Vec<u8>, val: u32) {
-  w.extend_from_slice(&val.to_be_bytes());
+pub fn put_bool(w: &mut Vec<u8>, val: bool) {
+  with_writer(w, |w| w.bool(val));
 }
 
-pub(crate) fn put_u64(w: &mut Vec<u8>, val: u64) {
-  w.extend_from_slice(&val.to_be_bytes());
+pub fn put_u32(w: &mut Vec<u8>, val: u32) {
+  with_writer(w, |w| w.u32(val));
+}
+
+pub fn put_u64(w: &mut Vec<u8>, val: u64) {
+  with_writer(w, |w| w.u64(val));
 }
 
 pub(crate) fn put_i64(w: &mut Vec<u8>, val: i64) {
-  w.extend_from_slice(&val.to_be_bytes());
+  with_writer(w, |w| w.i64(val));
 }
 
-pub(crate) fn put_len(w: &mut Vec<u8>, len: usize) {
+pub fn put_len(w: &mut Vec<u8>, len: usize) {
   match u32::try_from(len) {
     Ok(encoded) => put_u32(w, encoded),
     Err(_) => {
@@ -48,60 +62,52 @@ pub(crate) fn put_len(w: &mut Vec<u8>, len: usize) {
   }
 }
 
-pub(crate) fn put_str(w: &mut Vec<u8>, s: &str) {
+pub fn put_str(w: &mut Vec<u8>, s: &str) {
   put_raw_buf(w, s.as_bytes());
 }
 
-pub(crate) fn put_opt_str(w: &mut Vec<u8>, s: Option<&str>) {
-  match s {
-    None => w.push(0),
-    Some(inner) => {
-      w.push(1);
-      put_str(w, inner);
-    }
-  }
+pub fn put_opt_str(w: &mut Vec<u8>, s: Option<&str>) {
+  with_writer(w, |w| {
+    let _ = w.opt_text(s);
+  });
 }
 
 pub(crate) fn put_opt_u32(w: &mut Vec<u8>, v: Option<u32>) {
-  match v {
-    None => w.push(0),
-    Some(inner) => {
-      w.push(1);
-      put_u32(w, inner);
-    }
-  }
+  with_writer(w, |w| {
+    let _ = w.opt_u32(v);
+  });
 }
 
 pub(crate) fn put_opt_u64(w: &mut Vec<u8>, v: Option<u64>) {
-  match v {
-    None => w.push(0),
-    Some(inner) => {
-      w.push(1);
-      put_u64(w, inner);
-    }
-  }
+  with_writer(w, |w| {
+    let _ = w.opt_u64(v);
+  });
 }
 
 pub(crate) fn put_raw_buf(w: &mut Vec<u8>, raw: &[u8]) {
-  put_len(w, raw.len());
-  w.extend_from_slice(raw);
+  with_writer(w, |w| {
+    if w.raw(raw).is_err() {
+      w.buf.clear();
+      w.u32(u32::MAX);
+    }
+  });
 }
 
-pub(crate) struct Reader<'a> {
-  buf: &'a [u8],
-}
+/// Bounds-checked reader with the catalog payload error spellings.
+#[derive(Debug, Clone, Copy)]
+pub struct Reader<'a>(WireReader<'a>);
 
 impl<'a> Reader<'a> {
-  pub(crate) fn new(buf: &'a [u8]) -> Self {
-    Self { buf }
+  pub const fn new(buf: &'a [u8]) -> Self {
+    Self(WireReader::new(buf))
   }
 
   pub(crate) fn remaining(&self) -> usize {
-    self.buf.len()
+    self.0.remaining()
   }
 
-  pub(crate) fn finish(&self) -> Result<()> {
-    if self.buf.is_empty() {
+  pub fn finish(&self) -> Result<()> {
+    if self.0.is_empty() {
       Ok(())
     } else {
       Err(corrupt("trailing bytes in catalog object payload"))
@@ -109,51 +115,57 @@ impl<'a> Reader<'a> {
   }
 
   pub(crate) fn take(&mut self, len: usize) -> Result<&'a [u8]> {
-    let (head, tail) = self
-      .buf
-      .split_at_checked(len)
-      .ok_or_else(|| corrupt("truncated catalog object payload"))?;
-    self.buf = tail;
-    Ok(head)
+    self
+      .0
+      .take(len)
+      .map_err(|_| corrupt("truncated catalog object payload"))
   }
 
   pub(crate) fn take_fixed<const N: usize>(&mut self) -> Result<[u8; N]> {
-    let raw = self.take(N)?;
-    raw
+    self
+      .take(N)?
       .try_into()
       .map_err(|_| corrupt("catalog object slice mismatch"))
   }
 
   pub(crate) fn u8(&mut self) -> Result<u8> {
-    Ok(self.take_fixed::<1>()?[0])
+    self
+      .0
+      .u8()
+      .map_err(|_| corrupt("truncated catalog object payload"))
   }
 
-  pub(crate) fn bool(&mut self) -> Result<bool> {
-    match self.u8()? {
-      0 => Ok(false),
-      1 => Ok(true),
-      _ => Err(corrupt("invalid bool tag")),
-    }
+  pub fn bool(&mut self) -> Result<bool> {
+    self.0.bool().map_err(|_| corrupt("invalid bool tag"))
   }
 
-  pub(crate) fn u32(&mut self) -> Result<u32> {
-    Ok(u32::from_be_bytes(self.take_fixed::<4>()?))
+  pub fn u32(&mut self) -> Result<u32> {
+    self
+      .0
+      .u32()
+      .map_err(|_| corrupt("truncated catalog object payload"))
   }
 
-  pub(crate) fn bounded_len(&mut self, min_wire: usize) -> Result<usize> {
+  pub fn bounded_len(&mut self, min_wire: usize) -> Result<usize> {
     let cnt = self.u32()? as usize;
-    if cnt > self.buf.len() / min_wire.max(1) {
+    if cnt > self.0.remaining() / min_wire.max(1) {
       return Err(corrupt("catalog object length exceeds remaining bytes"));
     }
     Ok(cnt)
   }
 
-  pub(crate) fn u64(&mut self) -> Result<u64> {
-    Ok(u64::from_be_bytes(self.take_fixed::<8>()?))
+  pub fn u64(&mut self) -> Result<u64> {
+    self
+      .0
+      .u64()
+      .map_err(|_| corrupt("truncated catalog object payload"))
   }
 
   pub(crate) fn i64(&mut self) -> Result<i64> {
-    Ok(i64::from_be_bytes(self.take_fixed::<8>()?))
+    self
+      .0
+      .i64()
+      .map_err(|_| corrupt("truncated catalog object payload"))
   }
 
   pub(crate) fn raw_buf(&mut self) -> Result<&'a [u8]> {
@@ -161,9 +173,9 @@ impl<'a> Reader<'a> {
     self.take(len)
   }
 
-  pub(crate) fn string(&mut self) -> Result<String> {
+  pub fn string(&mut self) -> Result<String> {
     let raw = self.raw_buf()?;
-    from_utf8(raw)
+    str::from_utf8(raw)
       .map(str::to_owned)
       .map_err(|_| corrupt("invalid utf-8 in catalog object payload"))
   }
@@ -173,27 +185,26 @@ impl<'a> Reader<'a> {
     Ok(LocalHipStr::from(s))
   }
 
-  pub(crate) fn opt_hip(&mut self) -> Result<Option<LocalHipStr<'static>>> {
-    match self.u8()? {
-      0 => Ok(None),
-      1 => Ok(Some(self.hip()?)),
-      _ => Err(corrupt("invalid opt string tag")),
+  pub fn opt_hip(&mut self) -> Result<Option<LocalHipStr<'static>>> {
+    match self.0.opt_raw().map_err(|_| corrupt("invalid opt string tag"))? {
+      None => Ok(None),
+      Some(raw) => str::from_utf8(raw)
+        .map(|s| Some(LocalHipStr::from(s.to_owned())))
+        .map_err(|_| corrupt("invalid utf-8 in catalog object payload")),
     }
   }
 
   pub(crate) fn opt_u32(&mut self) -> Result<Option<u32>> {
-    match self.u8()? {
-      0 => Ok(None),
-      1 => Ok(Some(self.u32()?)),
-      _ => Err(corrupt("invalid opt u32 tag")),
-    }
+    self
+      .0
+      .opt_u32()
+      .map_err(|_| corrupt("invalid opt u32 tag"))
   }
 
   pub(crate) fn opt_u64(&mut self) -> Result<Option<u64>> {
-    match self.u8()? {
-      0 => Ok(None),
-      1 => Ok(Some(self.u64()?)),
-      _ => Err(corrupt("invalid opt u64 tag")),
-    }
+    self
+      .0
+      .opt_u64()
+      .map_err(|_| corrupt("invalid opt u64 tag"))
   }
 }

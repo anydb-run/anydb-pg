@@ -142,3 +142,62 @@ fn r31p28_all_tables_publishes_table_created_after_stream_start() -> TestResult 
   })?;
   Ok(())
 }
+
+#[test]
+fn r36p12_drop_publication_with_old_value_stops_delivery() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (org, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(org.clone(), database.clone(), role).identity.clone();
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+    run_sql(
+      &mut session,
+      "CREATE TABLE t_pub_drop (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE PUBLICATION pub_drop FOR TABLE t_pub_drop",
+    )
+    .await?;
+
+    let mut backend = engine.repl_backend_with::<MockCdcFeed, _>(
+      org.org_id.get(),
+      database.db_id.get(),
+      Rc::new(engine.sim_cluster().ok_or("missing mock cluster")?),
+    );
+    backend
+      .set_publication_name_li(&[String::from("pub_drop")])
+      .await?;
+    let checkpoint = backend.current_tso().await?;
+    run_sql(&mut session, "DROP PUBLICATION pub_drop").await?;
+    run_sql(
+      &mut session,
+      "INSERT INTO t_pub_drop (id, v) VALUES (1, 10)",
+    )
+    .await?;
+    let phys = {
+      let dir = engine.probe().dir.borrow();
+      dir
+        .table(org.org_id, database.db_id, "t_pub_drop")
+        .map(|table| table.meta.phys_table_id)
+        .ok_or("missing publication table")?
+    };
+    let batch = backend
+      .poll(checkpoint)
+      .await?
+      .ok_or("change batch missing after drop publication")?;
+    let delivered = batch.event_li.iter().any(|event| {
+      parse_event_key(&event.key).is_some_and(|key| key.phys_table_id == phys)
+    });
+    assert!(
+      !delivered,
+      "DROP PUBLICATION carries old_value but must stop subsequent delivery"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

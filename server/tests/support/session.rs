@@ -428,8 +428,15 @@ impl SqlSessionSpi for MockSession {
     let Some((sql, _)) = self.parse_li.get(&stmt).cloned() else {
       return Err(pg_error("26000", "prepared statement does not exist"));
     };
-    if sql.trim().to_ascii_uppercase().starts_with("SET ") {
+    let upper = sql.trim().to_ascii_uppercase();
+    if upper.starts_with("SET ") {
       self.apply_set(sql.trim());
+    }
+    if upper.starts_with("COPY") && upper.contains("FROM STDIN") {
+      return Ok(ExecOutput::CopyIn {
+        binary: false,
+        col_format_li: Cow::Owned(Vec::new()),
+      });
     }
     let many = sql.contains("many");
     let pos = *self.portal_pos.get(portal).unwrap_or(&0);

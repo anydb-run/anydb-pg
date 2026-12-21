@@ -14,6 +14,8 @@ use anydb_pg_err::{
 use anydb_pg_parser::{AlterAction, AlterActionDetail, RlsToggle, parse};
 use anydb_trigger::RowImage;
 
+use crate::sql::dml_host::require_persistable_column_type;
+
 use super::{
   acl_owner_to::exec_alter_table_owner,
   alter_col::{
@@ -476,6 +478,7 @@ pub(super) fn resolve_column_type_node<B: KvClient>(
     let (base, elem, _) = column_type(arena, tn, Some(&plugin_reg))?;
     (base, elem)
   };
+  require_persistable_column_type(base, elem)?;
   Ok((base, elem, enum_type_oid, column_typmod(arena, tn, base)?))
 }
 

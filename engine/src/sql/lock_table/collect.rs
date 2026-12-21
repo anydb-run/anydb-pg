@@ -10,7 +10,8 @@ use super::exec::{lock_parts, node_list_parts};
 
 /// Kind of physical target an implicit lock request resolves to.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum LockTargetKind {
+#[doc(hidden)]
+pub enum LockTargetKind {
   Relation,
   MaterializedView,
   Index,
@@ -777,7 +778,8 @@ fn collect_stmt(arena: &AstArena<'_>, stmt: &Stmt<'_>, out_li: &mut Vec<Implicit
 }
 
 /// Collects implicit table locks required by one statement.
-pub(super) fn statement_lock_reqs(
+#[doc(hidden)]
+pub fn statement_lock_reqs(
   arena: &AstArena<'_>,
   stmt_id: StmtId,
   out_li: &mut Vec<ImplicitLockReq>,

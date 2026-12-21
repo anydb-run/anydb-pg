@@ -329,6 +329,11 @@ impl IdleDbTracker {
   }
 
   #[inline]
+  pub(crate) fn has_pinned_org(&self, org_id: OrgId) -> bool {
+    self.pin_map.keys().any(|(org, _)| *org == org_id)
+  }
+
+  #[inline]
   pub(crate) fn idle_len(&self) -> usize {
     self.idle.len()
   }

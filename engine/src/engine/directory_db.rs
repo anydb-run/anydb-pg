@@ -117,6 +117,12 @@ impl OrgCatalog {
     self.mark_org_dbs_loaded(org_id);
   }
 
+  /// Whether this directory still holds the org database list or any database entry.
+  #[inline]
+  pub(crate) fn has_org_resident(&self, org_id: OrgId) -> bool {
+    self.org_dbs_loaded(org_id) || self.db_map.keys().any(|(org, _)| *org == org_id)
+  }
+
   /// Drops the org name mapping and the database-list residency mark.
   ///
   /// Resident database descriptors and object rows stay untouched: an org

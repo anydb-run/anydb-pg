@@ -2,7 +2,7 @@
 
 use anydb_gen::ExplainFormat;
 use anydb_kv::KvClient;
-use anydb_plan::opt::{JoinKindPlan, PlanCost, order::elide_redundant_sort};
+use anydb_plan::opt::{JoinKindPlan, PlanCost, order::resolve_sort};
 
 use super::{ctx::split_plan_leaves, prelude::*, *};
 
@@ -77,7 +77,7 @@ pub(crate) async fn execute_explain<B: KvClient>(
         scan.order_li.clear();
       }
     }
-    elide_redundant_sort(&mut explain_plan, |dir| {
+    elide_explain_redundant_sort(&mut explain_plan, |dir| {
       anydb_exec::default_null_order::<PgDialect>(dir)
     });
     let explain_ref = PlanIr::as_ref(&explain_plan);
@@ -161,6 +161,121 @@ pub(crate) async fn execute_explain<B: KvClient>(
     Ok(rendered)
   })
   .await
+}
+
+/// Whether `input` already provides the ordering required by a `Sort`, using
+/// the retained physical-order contract resolution API.
+fn explain_input_sorted(
+  plan: &PlanRef<'_>,
+  input: PlanId,
+  key_slice: &[anydb_plan::ir::SortKey],
+  resolve_null: &impl Fn(anydb_sql_ir::SortDir) -> anydb_sql_ir::NullOrder,
+) -> bool {
+  let Some(contract) = resolve_sort(plan, input, key_slice, resolve_null) else {
+    return false;
+  };
+  if contract.is_guaranteed() {
+    return true;
+  }
+  let Some(leaf) = contract.leaf_opt() else {
+    return false;
+  };
+  match plan.node(leaf) {
+    Some(PlanNode::Scan(scan)) => contract.accepts_any(&scan.order_li),
+    Some(PlanNode::IndexScan(scan)) => contract.accepts_any(&scan.order_li),
+    _ => false,
+  }
+}
+
+/// Removes redundant `Sort` nodes from a clone used only for `EXPLAIN`
+/// rendering and cost display.
+fn elide_explain_redundant_sort(
+  plan: &mut PlanIr,
+  resolve_null: impl Fn(anydb_sql_ir::SortDir) -> anydb_sql_ir::NullOrder,
+) {
+  let node_cnt = plan.node_li.len();
+  let (mut elided, mut bypass) = (vec![false; node_cnt], vec![None; node_cnt]);
+  loop {
+    let mut changed = false;
+    {
+      let view = plan.as_ref();
+      for idx in 0..node_cnt {
+        if elided[idx] {
+          continue;
+        }
+        let Some(PlanNode::Sort { input, key_li }) = view.node(PlanId(idx as u32)) else {
+          continue;
+        };
+        let Some(key_slice) = view
+          .sort_key_li
+          .get(key_li.start as usize..key_li.end as usize)
+        else {
+          continue;
+        };
+        if explain_input_sorted(&view, *input, key_slice, &resolve_null) {
+          elided[idx] = true;
+          bypass[idx] = Some(*input);
+          changed = true;
+        }
+      }
+    }
+    if !changed {
+      break;
+    }
+    apply_explain_sort_bypass(plan, node_cnt, &elided, &bypass);
+  }
+}
+
+fn explain_canonical_sort_id(
+  mut id: PlanId,
+  elided: &[bool],
+  bypass: &[Option<PlanId>],
+) -> PlanId {
+  for _ in 0..elided.len().max(1) {
+    let idx = id.index();
+    if !elided.get(idx).copied().unwrap_or(false) {
+      break;
+    }
+    let Some(next) = bypass.get(idx).copied().flatten() else {
+      break;
+    };
+    id = next;
+  }
+  id
+}
+
+fn apply_explain_sort_bypass(
+  plan: &mut PlanIr,
+  node_cnt: usize,
+  elided: &[bool],
+  bypass: &[Option<PlanId>],
+) {
+  let canonical = |id: PlanId| explain_canonical_sort_id(id, elided, bypass);
+  for node in plan.node_li.iter_mut().take(node_cnt) {
+    match node {
+      PlanNode::Filter { input, .. }
+      | PlanNode::Project { input, .. }
+      | PlanNode::Sort { input, .. }
+      | PlanNode::Limit { input, .. }
+      | PlanNode::Distinct { input, .. }
+      | PlanNode::Lateral { input, .. } => *input = canonical(*input),
+      PlanNode::CteRef(input) => *input = canonical(*input),
+      PlanNode::Aggregate(agg) => agg.input = canonical(agg.input),
+      PlanNode::Window(win) => win.input = canonical(win.input),
+      PlanNode::Join(join) => {
+        join.left = canonical(join.left);
+        join.right = canonical(join.right);
+      }
+      PlanNode::SetOp { left, right, .. } => {
+        *left = canonical(*left);
+        *right = canonical(*right);
+      }
+      PlanNode::Explain(exp) => exp.input = canonical(exp.input),
+      _ => {}
+    }
+  }
+  plan.node_li.truncate(node_cnt);
+  plan.root = canonical(plan.root);
 }
 
 pub(super) fn build_explain_name_src<B: KvClient>(

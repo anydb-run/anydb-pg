@@ -28,23 +28,31 @@ const RECOVERY_IDLE_MAX_MS: u64 = 10_000;
 /// renewal and per-RPC timeout instead of this budget.
 const RECOVERY_SCAN_BUDGET_MS: u64 = 5_000;
 
-/// PD control plane protecting one recovered index build.
-struct RecoveryPd<'a> {
+/// Fail-closed PD control plane protecting one recovered index build.
+///
+/// A node that reaches recovery without a configured PD control plane must not
+/// treat missing history protection as success. The adapter mirrors
+/// `EnginePd` so every GC barrier operation is rejected until a PD source is
+/// installed, while a job that needs no barrier can still archive normally.
+struct IndexPd<'a> {
   pd: Option<&'a PdClient>,
 }
 
-impl<'a> RecoveryPd<'a> {
+impl<'a> IndexPd<'a> {
   fn new(pd: Option<&'a PdClient>) -> Self {
     Self { pd }
   }
+
+  fn require(&self) -> KvResult<&PdClient> {
+    self.pd.ok_or(KvError::RegionError(
+      "PD GC control plane is not configured",
+    ))
+  }
 }
 
-impl GcPd for RecoveryPd<'_> {
+impl GcPd for IndexPd<'_> {
   async fn get_gc_state(&self, keyspace_id: u32) -> KvResult<GcState> {
-    match self.pd {
-      Some(pd) => pd.get_gc_state(keyspace_id).await,
-      None => Ok(GcState::default()),
-    }
+    self.require()?.get_gc_state(keyspace_id).await
   }
 
   async fn advance_txn_safe_point(
@@ -52,12 +60,10 @@ impl GcPd for RecoveryPd<'_> {
     keyspace_id: u32,
     target: u64,
   ) -> KvResult<TxnSafePointAdvance> {
-    match self.pd {
-      Some(pd) => pd.advance_txn_safe_point(keyspace_id, target).await,
-      None => Err(KvError::RegionError(
-        "injected engine has no PD GC control plane",
-      )),
-    }
+    self
+      .require()?
+      .advance_txn_safe_point(keyspace_id, target)
+      .await
   }
 
   async fn set_gc_barrier(
@@ -67,25 +73,17 @@ impl GcPd for RecoveryPd<'_> {
     barrier_ts: u64,
     ttl_second: i64,
   ) -> KvResult<GcBarrier> {
-    match self.pd {
-      Some(pd) => {
-        pd
-          .set_gc_barrier(keyspace_id, barrier_id, barrier_ts, ttl_second)
-          .await
-      }
-      None => Ok(GcBarrier {
-        barrier_id: barrier_id.to_owned(),
-        barrier_ts,
-        ttl_second,
-      }),
-    }
+    self
+      .require()?
+      .set_gc_barrier(keyspace_id, barrier_id, barrier_ts, ttl_second)
+      .await
   }
 
   async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<()> {
-    match self.pd {
-      Some(pd) => pd.delete_gc_barrier(keyspace_id, barrier_id).await,
-      None => Ok(()),
-    }
+    self
+      .require()?
+      .delete_gc_barrier(keyspace_id, barrier_id)
+      .await
   }
 }
 
@@ -93,7 +91,7 @@ impl GcPd for RecoveryPd<'_> {
 pub(crate) async fn run<B: KvClient>(engine: Rc<EngineCtx<B>>, stop: AbortToken) {
   let mut idle_ms = RECOVERY_IDLE_MIN_MS;
   loop {
-    let pd = RecoveryPd::new(engine.runtime.gc.as_deref());
+    let pd = IndexPd::new(engine.runtime.gc.as_deref());
     let started = match engine.ddl_executor() {
       Ok(executor) => scan(&executor, &pd, &stop).await,
       Err(err) => {
@@ -117,11 +115,7 @@ pub(crate) async fn run<B: KvClient>(engine: Rc<EngineCtx<B>>, stop: AbortToken)
 }
 
 /// Runs one bounded scan with a fresh budget.
-async fn scan<B: KvClient, P: GcPd>(
-  executor: &DdlExecutor<B>,
-  pd: &P,
-  stop: &AbortToken,
-) -> usize {
+async fn scan<B: KvClient, P: GcPd>(executor: &DdlExecutor<B>, pd: &P, stop: &AbortToken) -> usize {
   let budget = TimeoutBudget::new(
     Some(Instant::now() + Duration::from_millis(RECOVERY_SCAN_BUDGET_MS)),
     None,
@@ -136,5 +130,37 @@ async fn scan<B: KvClient, P: GcPd>(
       log::warn!("anydb: DDL index recovery scan failed: {err}");
       0
     }
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use anydb_kv::KvError;
+  use hio::MockRuntime;
+
+  use super::*;
+
+  #[test]
+  fn missing_pd_rejects_every_gc_barrier_operation() {
+    let rt = MockRuntime::new().expect("mock runtime");
+    rt.block_on(async {
+      let pd = IndexPd::new(None);
+      assert!(matches!(
+        pd.get_gc_state(1).await,
+        Err(KvError::RegionError(_))
+      ));
+      assert!(matches!(
+        pd.advance_txn_safe_point(1, 10).await,
+        Err(KvError::RegionError(_))
+      ));
+      assert!(matches!(
+        pd.set_gc_barrier(1, "barrier", 10, 60).await,
+        Err(KvError::RegionError(_))
+      ));
+      assert!(matches!(
+        pd.delete_gc_barrier(1, "barrier").await,
+        Err(KvError::RegionError(_))
+      ));
+    });
   }
 }

@@ -38,7 +38,55 @@ pub(crate) struct IndexUsageSyncReq<'a> {
   pub adding: bool,
 }
 
+/// Inputs of one durable paged usage-accounting task.
+struct UsageTaskReq<'a> {
+  /// Physical table whose range is being accounted.
+  phys_table_id: i64,
+  /// Authenticated session that committed the DDL.
+  auth: &'a SessionIdentity,
+  /// Commit timestamp of the accounting DDL.
+  commit_ts: u64,
+  /// Whether the bytes are added or removed.
+  adding: bool,
+  /// Ranges left after the synchronous page cap.
+  range_li: Vec<GcRange>,
+  /// Statement deadline inherited by the accounting task.
+  budget: TimeoutBudget,
+}
+
 impl<B: KvClient> EngineCtx<B> {
+  /// Records the encoded entry bytes newly written by an online index backfill.
+  pub(crate) fn record_index_backfill_storage_usage(
+    &self,
+    auth: &SessionIdentity,
+    commit_ts: u64,
+    byte_cnt: u64,
+  ) {
+    if byte_cnt == 0 {
+      return;
+    }
+    let signed = i64::try_from(byte_cnt).unwrap_or(i64::MAX);
+    let delta = RawUsageDelta::new(0, 0, signed);
+    self.record_local_usage_delta(
+      auth.org_id,
+      auth.db_id,
+      UserId::new(0),
+      tso_physical_ms(commit_ts) / HOUR_MS,
+      delta,
+    );
+  }
+
+  /// Records online index backfill bytes for integration tests.
+  #[doc(hidden)]
+  pub fn record_index_backfill_usage_for_test(
+    &self,
+    auth: &SessionIdentity,
+    commit_ts: u64,
+    byte_cnt: u64,
+  ) {
+    self.record_index_backfill_storage_usage(auth, commit_ts, byte_cnt);
+  }
+
   /// Emits one database-level storage delta for the encoded entry bytes of a
   /// B-tree index after its build or drop has committed.
   pub(crate) async fn adjust_table_index_storage_usage(
@@ -77,7 +125,14 @@ impl<B: KvClient> EngineCtx<B> {
     }
     if let Some(range) = remaining {
       self
-        .queue_usage_task(meta.phys_table_id, auth, commit_ts, adding, vec![range], budget)
+        .queue_usage_task(UsageTaskReq {
+          phys_table_id: meta.phys_table_id,
+          auth,
+          commit_ts,
+          adding,
+          range_li: vec![range],
+          budget,
+        })
         .await?;
     }
     Ok(())
@@ -114,7 +169,14 @@ impl<B: KvClient> EngineCtx<B> {
     }
     if let Some(range) = remaining {
       self
-        .queue_usage_task(phys_table_id, auth, commit_ts, false, vec![range], budget)
+        .queue_usage_task(UsageTaskReq {
+          phys_table_id,
+          auth,
+          commit_ts,
+          adding: false,
+          range_li: vec![range],
+          budget,
+        })
         .await?;
     }
     Ok(())
@@ -176,14 +238,14 @@ impl<B: KvClient> EngineCtx<B> {
     }
     if !remaining.is_empty() {
       self
-        .queue_usage_task(
-          meta.phys_table_id,
+        .queue_usage_task(UsageTaskReq {
+          phys_table_id: meta.phys_table_id,
           auth,
           commit_ts,
-          false,
-          remaining,
+          adding: false,
+          range_li: remaining,
           budget,
-        )
+        })
         .await?;
     }
     Ok(())
@@ -286,30 +348,30 @@ impl<B: KvClient> EngineCtx<B> {
   }
 
   /// Queues one durable paged accounting task for ranges left by the sync cap.
-  async fn queue_usage_task(
-    &self,
-    phys_table_id: i64,
-    auth: &SessionIdentity,
-    commit_ts: u64,
-    adding: bool,
-    range_li: Vec<GcRange>,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
+  async fn queue_usage_task(&self, req: UsageTaskReq<'_>) -> Result<()> {
+    let UsageTaskReq {
+      phys_table_id,
+      auth,
+      commit_ts,
+      adding,
+      range_li,
+      budget,
+    } = req;
     if range_li.is_empty() {
       return Ok(());
     }
     let task_id = self.kv_backend().tso().await?;
     let at_hour = tso_physical_ms(commit_ts) / HOUR_MS;
-    let mut task = GcTask::usage(
+    let mut task = GcTask::usage(anydb_ddl::GcTaskCtx {
       task_id,
-      auth.org_id.get(),
-      commit_ts,
+      org_id: auth.org_id.get(),
+      drop_start_ts: commit_ts,
       phys_table_id,
-      auth.db_id.get(),
+      db_id: auth.db_id.get(),
       at_hour,
       adding,
       range_li,
-    );
+    });
     // Accounting scans the pre-drop snapshot and never destroys data, so it
     // can run before the table's real GC task becomes safe-point eligible.
     task.drop_ts = 1;

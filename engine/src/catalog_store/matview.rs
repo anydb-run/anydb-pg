@@ -207,10 +207,11 @@ pub(crate) async fn verify_view_refresh_fence<B: KvClient>(
 }
 
 /// Atomically verifies the refresh fence, advances `refresh_epoch`, clears the
-/// fence, marks `populated = true`, and records open `GcTask`s.
+/// fence, sets `populated`, and records open `GcTask`s.
 pub(crate) async fn finish_view_refresh<B: KvClient>(
   catalog: &Catalog<B>,
   fence: ViewRefreshFence,
+  populated: bool,
   mut task_li: Vec<GcTask>,
   budget: TimeoutBudget,
 ) -> Result<Option<(ViewEntry, Vec<GcTask>, u64)>> {
@@ -226,7 +227,7 @@ pub(crate) async fn finish_view_refresh<B: KvClient>(
   }
   live.refresh_epoch = live.refresh_epoch.saturating_add(1);
   live.refresh_fence = None;
-  live.populated = true;
+  live.populated = populated;
   let next_obj = fence.meta_obj(&live);
   let mut mutation_li = Vec::with_capacity(1 + task_li.len());
   mutation_li

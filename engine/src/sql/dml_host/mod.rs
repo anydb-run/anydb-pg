@@ -104,8 +104,13 @@ pub(crate) use constraint::validate_fast_update_row;
 use copy_io::run_copy;
 pub(crate) use copy_io::{run_copy_from, split_record_li};
 pub(crate) use default::{nextval_name_li, prefetch_default_nextval_li};
+#[doc(hidden)]
+pub use encode::is_persistable_type;
+#[doc(hidden)]
+pub use hnsw::HnswBufferForTest;
 pub(crate) use encode::{
-  coerce_for_column, col_pos_map, col_value, is_persistable_type, remap_row_if_needed, same_col_set,
+  coerce_for_column, col_pos_map, col_value, remap_row_if_needed,
+  require_persistable_column_type, same_col_set,
 };
 pub(crate) use fk_cache::FkRefCache;
 pub(crate) use hnsw::{

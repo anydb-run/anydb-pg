@@ -25,6 +25,8 @@ pub struct NodeWatermarkSummary {
   pub generation: Option<u64>,
   /// Latest committed node lease and TSO-wall offset published by the Infra core.
   pub lease: Option<(NodeLease, i64)>,
+  /// Whether the Infra core currently holds the live keyspace GC lease.
+  pub gc_lease_held: bool,
 }
 
 impl NodeWatermarkSummary {
@@ -113,10 +115,13 @@ pub type SummaryRx = AsyncRx<spsc::Ring<NodeWatermarkSummary>>;
 /// locks or global registries.
 pub struct NodeCoordinator {
   watermark_li: Vec<u64>,
+  last_dispatched_ts: Vec<u64>,
+  pending_filtered_ts: Vec<u64>,
   active_li: Vec<bool>,
   snapshot_li: Vec<u64>,
   generation: Option<u64>,
   lease: Option<(NodeLease, i64)>,
+  gc_lease_held: bool,
   summary_tx_li: Vec<Option<SummaryTx>>,
   summary_dirty_li: Vec<bool>,
   last_summary: Option<NodeWatermarkSummary>,
@@ -137,10 +142,13 @@ impl NodeCoordinator {
     }
     let mut coord = Self {
       watermark_li: vec![0; core_cnt],
+      last_dispatched_ts: vec![0; core_cnt],
+      pending_filtered_ts: vec![0; core_cnt],
       active_li: vec![true; core_cnt],
       snapshot_li: vec![0; core_cnt],
       generation: None,
       lease: None,
+      gc_lease_held: false,
       summary_tx_li,
       summary_dirty_li: vec![false; core_cnt],
       last_summary: None,
@@ -198,12 +206,42 @@ impl NodeCoordinator {
     let Some(slot) = self.watermark_li.get_mut(core_idx) else {
       return false;
     };
-    if ts > *slot {
+    let old = *slot;
+    if ts > old {
       *slot = ts;
-      self.recompute_and_mark();
-      return true;
     }
-    false
+    let mut changed = *slot != old;
+    if self.settle_pending(core_idx) {
+      changed = true;
+    }
+    if changed {
+      self.recompute_and_mark();
+    }
+    changed
+  }
+
+  /// Catches one core up to staged filtered events once its dispatched prefix
+  /// is fully acknowledged.
+  fn settle_pending(&mut self, core_idx: usize) -> bool {
+    let Some(&slot) = self.watermark_li.get(core_idx) else {
+      return false;
+    };
+    let dispatched = self.last_dispatched_ts.get(core_idx).copied().unwrap_or(0);
+    if slot < dispatched {
+      return false;
+    }
+    let pending = self.pending_filtered_ts.get(core_idx).copied().unwrap_or(0);
+    if pending == 0 {
+      return false;
+    }
+    let changed = pending > slot;
+    if changed && let Some(slot_mut) = self.watermark_li.get_mut(core_idx) {
+      *slot_mut = pending;
+    }
+    if let Some(pending_mut) = self.pending_filtered_ts.get_mut(core_idx) {
+      *pending_mut = 0;
+    }
+    changed
   }
 
   /// Updates one core's oldest active serializable snapshot (`0` = none).
@@ -294,14 +332,15 @@ impl NodeCoordinator {
   /// Metadata changes for an organization that no core cached cannot affect
   /// another core's resident descriptors, so those cores are already consumed
   /// up to `ts`. Interested cores still prove progress through their normal
-  /// invalidation delivery and report path.
+  /// invalidation delivery and report path. Filtered advancement never jumps
+  /// over an earlier invalidation already dispatched to that core.
   pub fn advance_filtered_org_watermark(&mut self, org_id: OrgId, ts: u64) {
     if ts == 0 {
       return;
     }
     let mask = self.org_interest.get(&org_id).cloned();
     let mut changed = false;
-    for (idx, slot) in self.watermark_li.iter_mut().enumerate() {
+    for idx in 0..self.watermark_li.len() {
       if !self.active_li.get(idx).copied().unwrap_or(false) {
         continue;
       }
@@ -310,8 +349,56 @@ impl NodeCoordinator {
           .get(idx / 64)
           .is_some_and(|word| *word & (1_u64 << (idx % 64)) != 0)
       });
-      if !interested && ts > *slot {
-        *slot = ts;
+      if interested {
+        if let Some(dispatched) = self.last_dispatched_ts.get_mut(idx)
+          && ts > *dispatched
+        {
+          *dispatched = ts;
+        }
+        if self.settle_pending(idx) {
+          changed = true;
+        }
+        continue;
+      }
+      let dispatched = self.last_dispatched_ts.get(idx).copied().unwrap_or(0);
+      if self.watermark_li[idx] < dispatched {
+        if ts > self.pending_filtered_ts[idx] {
+          self.pending_filtered_ts[idx] = ts;
+        }
+        continue;
+      }
+      if ts > self.watermark_li[idx] {
+        self.watermark_li[idx] = ts;
+        changed = true;
+      }
+      if self.settle_pending(idx) {
+        changed = true;
+      }
+    }
+    if changed {
+      self.recompute_and_mark();
+    }
+  }
+
+  /// Records one broadcast invalidation dispatched to every active core.
+  ///
+  /// A broadcast event creates a hole on every core until that core reports its
+  /// applied watermark, so later filtered org events must not overtake it.
+  pub fn record_broadcast_dispatched(&mut self, ts: u64) {
+    if ts == 0 {
+      return;
+    }
+    let mut changed = false;
+    for idx in 0..self.last_dispatched_ts.len() {
+      if !self.active_li.get(idx).copied().unwrap_or(false) {
+        continue;
+      }
+      if let Some(dispatched) = self.last_dispatched_ts.get_mut(idx)
+        && ts > *dispatched
+      {
+        *dispatched = ts;
+      }
+      if self.settle_pending(idx) {
         changed = true;
       }
     }
@@ -348,6 +435,14 @@ impl NodeCoordinator {
   pub fn record_lease(&mut self, lease: Option<(NodeLease, i64)>) {
     if self.lease != lease {
       self.lease = lease;
+      self.recompute_and_mark();
+    }
+  }
+
+  /// Records whether the Infra core currently holds the live keyspace GC lease.
+  pub fn record_gc_lease_held(&mut self, held: bool) {
+    if self.gc_lease_held != held {
+      self.gc_lease_held = held;
       self.recompute_and_mark();
     }
   }
@@ -390,6 +485,7 @@ impl NodeCoordinator {
       &self.snapshot_li,
       self.generation,
       self.lease,
+      self.gc_lease_held,
     );
     if next != self.last_summary {
       self.last_summary = next;
@@ -445,6 +541,7 @@ fn compute_watermark_summary(
   snapshot_li: &[u64],
   generation: Option<u64>,
   lease: Option<(NodeLease, i64)>,
+  gc_lease_held: bool,
 ) -> Option<NodeWatermarkSummary> {
   let mut min1: Option<u64> = None;
   let mut min1_idx = 0_usize;
@@ -495,5 +592,6 @@ fn compute_watermark_summary(
     oldest_snapshot_ts: oldest_snapshot.unwrap_or(0),
     generation,
     lease,
+    gc_lease_held,
   })
 }

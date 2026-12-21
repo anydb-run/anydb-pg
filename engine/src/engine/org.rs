@@ -45,6 +45,7 @@ impl<B: KvClient> EngineCtx<B> {
     {
       return Ok(frozen);
     }
+    let _interest = self.begin_org_load(org_id).await?;
     let frozen = self
       .admin_plane()
       .is_account_frozen(org_id, login, budget)

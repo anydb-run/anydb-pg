@@ -80,7 +80,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
       return Err(diag);
     }
-    if self.txn.state == TransactionStatus::Idle
+    if (self.txn.state == TransactionStatus::Idle || implicit_read)
       && !matches!(parsed.stmt(stmt_id), Stmt::Copy(_))
       && let Err(diag) = pinned(|| self.guard_statement_table_locks(budget)).await
     {
@@ -282,7 +282,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
         return Err(diag);
       }
     };
-    let cache = self.plan.portal.get(portal).and_then(|p| p.cache.as_ref())
+    let cache = self
+      .plan
+      .portal
+      .get(portal)
+      .and_then(|p| p.cache.as_ref())
       .ok_or_else(|| internal("portal cache is missing"))?;
     self.plan.active_portal.replace(None);
     Ok(cache.to_output(offset, end, suspended))
@@ -297,23 +301,37 @@ impl<B: KvClient> EmbedSqlSession<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<bool> {
-    let mut pull = match self.pull_portal_stream(&mut stream, max_row, budget, abort, true).await {
+    let mut pull = match self
+      .pull_portal_stream(&mut stream, max_row, budget, abort, true)
+      .await
+    {
       Ok(pull) => pull,
       Err(diag) => {
         let explicit = stream.explicit;
         drop(stream);
-        if explicit { self.txn.state = TransactionStatus::FailedTransaction; }
-        else { self.discard_idle_txn(budget).await; }
+        if explicit {
+          self.txn.state = TransactionStatus::FailedTransaction;
+        } else {
+          self.discard_idle_txn(budget).await;
+        }
         if explicit {
           return Err(diag);
         }
-        return self.finish_autocommit_locks(TimeoutBudget::empty(), Err(diag)).await.map(|()| false);
+        return self
+          .finish_autocommit_locks(TimeoutBudget::empty(), Err(diag))
+          .await
+          .map(|()| false);
       }
     };
     let (col_name_li, col_ty_li, col_tymod_li) = (
-      Rc::clone(&stream.col_name_li), Rc::clone(&stream.col_ty_li), Rc::clone(&stream.col_tymod_li),
+      Rc::clone(&stream.col_name_li),
+      Rc::clone(&stream.col_ty_li),
+      Rc::clone(&stream.col_tymod_li),
     );
-    let result_fmt_li = self.plan.portal.get(portal)
+    let result_fmt_li = self
+      .plan
+      .portal
+      .get(portal)
       .map_or_else(Vec::new, |bound| bound.result_format_li.clone());
     self.reset_output();
     let suspended = pull.suspended;
@@ -323,7 +341,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
       let tag = match self.finish_portal_stream(stream).await {
         Ok(tag) => tag,
         Err(diag) => {
-          return self.finish_autocommit_locks(TimeoutBudget::empty(), Err(diag)).await.map(|()| false);
+          return self
+            .finish_autocommit_locks(TimeoutBudget::empty(), Err(diag))
+            .await
+            .map(|()| false);
         }
       };
       self.finish_autocommit_locks(budget, Ok(())).await?;
@@ -331,12 +352,20 @@ impl<B: KvClient> EmbedSqlSession<B> {
     };
     let cache_res = self.build_stream_cache(
       &mut pull,
-      StreamOutMeta { name_li: col_name_li, ty_li: col_ty_li, tymod_li: col_tymod_li, fmt_li: &result_fmt_li, tag },
+      StreamOutMeta {
+        name_li: col_name_li,
+        ty_li: col_ty_li,
+        tymod_li: col_tymod_li,
+        fmt_li: &result_fmt_li,
+        tag,
+      },
     );
     let built = self.abort_if_in_txn(cache_res).await?;
     diag::check_deadline(budget)?;
     if let Some(bound) = self.plan.portal.get_mut(portal) {
-      bound.row_off = 0; bound.stream = kept_stream; bound.cache = Some(built);
+      bound.row_off = 0;
+      bound.stream = kept_stream;
+      bound.cache = Some(built);
     }
     Ok(suspended)
   }
@@ -347,11 +376,22 @@ impl<B: KvClient> EmbedSqlSession<B> {
     portal: &str,
     catalog: &Rc<EmbedCatalog>,
     trimmed_sql: &Rc<str>,
-  ) -> PgResult<(Rc<CachedPlanEntry>, Rc<Vec<String>>, Rc<Vec<SqlType>>, Rc<Vec<i32>>)> {
+  ) -> PgResult<(
+    Rc<CachedPlanEntry>,
+    Rc<Vec<String>>,
+    Rc<Vec<SqlType>>,
+    Rc<Vec<i32>>,
+  )> {
     let (stmt_name, cache_param_type_li) = {
-      let bound = self.plan.portal.get(portal)
+      let bound = self
+        .plan
+        .portal
+        .get(portal)
         .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
-      let prepared = self.plan.prepared.get(&bound.stmt)
+      let prepared = self
+        .plan
+        .prepared
+        .get(&bound.stmt)
         .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement"))?;
       (bound.stmt.clone(), prepared.cache_param_type_li.clone())
     };
@@ -361,7 +401,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
     };
     let cached_plan = self.make_cached_plan(Rc::clone(&entry));
     let (col_name_li, col_ty_li, col_tymod_li) = (
-      Rc::clone(&entry.col_name_li), Rc::clone(&entry.col_ty_li), Rc::clone(&entry.col_tymod_li),
+      Rc::clone(&entry.col_name_li),
+      Rc::clone(&entry.col_ty_li),
+      Rc::clone(&entry.col_tymod_li),
     );
     if let Some(prepared) = self.plan.prepared.get_mut(&stmt_name) {
       prepared.cached_plan = Some(cached_plan);
@@ -381,46 +423,92 @@ impl<B: KvClient> EmbedSqlSession<B> {
     max_row: u32,
     param_oid_li: &Rc<Vec<u32>>,
   ) -> PgResult<bool> {
-    let (trimmed_sql, budget, abort, result_fmt_li) = (req.sql, req.budget, req.abort, req.result_fmt_li);
+    let (trimmed_sql, budget, abort, result_fmt_li) =
+      (req.sql, req.budget, req.abort, req.result_fmt_li);
     let stream_res = async {
-      let mut stream = self.open_portal_stream(PlanRunReq {
-        sql: trimmed_sql, plan: Rc::clone(&req.plan), point_fast: req.point_fast,
-        point_update: req.point_update, col_name_li: req.col_name_li, col_ty_li: req.col_ty_li,
-        col_tymod_li: req.col_tymod_li, budget, abort, max_row: (max_row > 0).then_some(max_row as usize),
-        param_li: req.param_li, result_fmt_li, catalog: req.catalog,
-      }).await?;
-      match self.pull_portal_stream(&mut stream, max_row, budget, abort, false).await {
+      let mut stream = self
+        .open_portal_stream(PlanRunReq {
+          sql: trimmed_sql,
+          plan: Rc::clone(&req.plan),
+          point_fast: req.point_fast,
+          point_update: req.point_update,
+          col_name_li: req.col_name_li,
+          col_ty_li: req.col_ty_li,
+          col_tymod_li: req.col_tymod_li,
+          budget,
+          abort,
+          max_row: (max_row > 0).then_some(max_row as usize),
+          param_li: req.param_li,
+          result_fmt_li,
+          catalog: req.catalog,
+        })
+        .await?;
+      match self
+        .pull_portal_stream(&mut stream, max_row, budget, abort, false)
+        .await
+      {
         Ok(pull) => Ok((stream, pull)),
         Err(diag) => {
           let explicit = stream.explicit;
           drop(stream);
-          if explicit { self.txn.state = TransactionStatus::FailedTransaction; }
-          else { self.discard_idle_txn(budget).await; }
+          if explicit {
+            self.txn.state = TransactionStatus::FailedTransaction;
+          } else {
+            self.discard_idle_txn(budget).await;
+          }
           Err(diag)
         }
       }
-    }.await;
+    }
+    .await;
     let (stream, mut pull) = match stream_res {
       Ok(ok) => ok,
       Err(diag) => {
-        if !self.take_stale_schema_retry() { return Err(diag); }
-        let StaleRebindOut { entry, param_li, catalog } =
-          self.rebind_stale_portal(portal, trimmed_sql, param_oid_li, budget).await?;
-        let mut retry_stream = self.open_portal_stream(PlanRunReq {
-          sql: trimmed_sql, plan: Rc::clone(&entry.plan), point_fast: entry.point_fast.clone(),
-          point_update: entry.point_update.clone(), col_name_li: Some(Rc::clone(&entry.col_name_li)),
-          col_ty_li: Some(Rc::clone(&entry.col_ty_li)), col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
-          budget, abort, max_row: (max_row > 0).then_some(max_row as usize), param_li, result_fmt_li, catalog,
-        }).await?;
-        let pull = match self.pull_portal_stream(&mut retry_stream, max_row, budget, abort, false).await {
+        if !self.take_stale_schema_retry() {
+          return Err(diag);
+        }
+        let StaleRebindOut {
+          entry,
+          param_li,
+          catalog,
+        } = self
+          .rebind_stale_portal(portal, trimmed_sql, param_oid_li, budget)
+          .await?;
+        let mut retry_stream = self
+          .open_portal_stream(PlanRunReq {
+            sql: trimmed_sql,
+            plan: Rc::clone(&entry.plan),
+            point_fast: entry.point_fast.clone(),
+            point_update: entry.point_update.clone(),
+            col_name_li: Some(Rc::clone(&entry.col_name_li)),
+            col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
+            col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
+            budget,
+            abort,
+            max_row: (max_row > 0).then_some(max_row as usize),
+            param_li,
+            result_fmt_li,
+            catalog,
+          })
+          .await?;
+        let pull = match self
+          .pull_portal_stream(&mut retry_stream, max_row, budget, abort, false)
+          .await
+        {
           Ok(pull) => pull,
-          Err(err) => { drop(retry_stream); self.discard_idle_txn(budget).await; return Err(err); }
+          Err(err) => {
+            drop(retry_stream);
+            self.discard_idle_txn(budget).await;
+            return Err(err);
+          }
         };
         (retry_stream, pull)
       }
     };
     let (out_name_li, out_ty_li, out_mod_li) = (
-      Rc::clone(&stream.col_name_li), Rc::clone(&stream.col_ty_li), Rc::clone(&stream.col_tymod_li),
+      Rc::clone(&stream.col_name_li),
+      Rc::clone(&stream.col_ty_li),
+      Rc::clone(&stream.col_tymod_li),
     );
     let suspended = pull.suspended;
     let (tag, kept_stream) = if pull.suspended {
@@ -430,26 +518,53 @@ impl<B: KvClient> EmbedSqlSession<B> {
     };
     let cache_res = self.build_stream_cache(
       &mut pull,
-      StreamOutMeta { name_li: out_name_li, ty_li: out_ty_li, tymod_li: out_mod_li, fmt_li: result_fmt_li, tag },
+      StreamOutMeta {
+        name_li: out_name_li,
+        ty_li: out_ty_li,
+        tymod_li: out_mod_li,
+        fmt_li: result_fmt_li,
+        tag,
+      },
     );
     let built = self.abort_if_in_txn(cache_res).await?;
     diag::check_deadline(budget)?;
     if let Some(bound) = self.plan.portal.get_mut(portal) {
-      bound.row_off = 0; bound.stream = kept_stream; bound.cache = Some(built);
+      bound.row_off = 0;
+      bound.stream = kept_stream;
+      bound.cache = Some(built);
     }
     Ok(suspended)
   }
 
   #[cold]
   async fn rebind_and_run_plan(&mut self, ctx: &PortalExecCtx<'_>) -> PgResult<()> {
-    let StaleRebindOut { entry, param_li, catalog } =
-      self.rebind_stale_portal(ctx.portal, ctx.trimmed_sql, ctx.param_oid_li, ctx.budget).await?;
-    self.run_plan_cancellable(PlanRunReq {
-      sql: ctx.trimmed_sql, plan: Rc::clone(&entry.plan), point_fast: entry.point_fast.clone(),
-      point_update: entry.point_update.clone(), col_name_li: Some(Rc::clone(&entry.col_name_li)),
-      col_ty_li: Some(Rc::clone(&entry.col_ty_li)), col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
-      budget: ctx.budget, abort: ctx.abort, max_row: None, param_li, result_fmt_li: ctx.result_fmt_li, catalog,
-    }).await
+    let StaleRebindOut {
+      entry,
+      param_li,
+      catalog,
+    } = self
+      .rebind_stale_portal(ctx.portal, ctx.trimmed_sql, ctx.param_oid_li, ctx.budget)
+      .await?;
+    // The failed attempt rolled its transaction back, so reload the durable
+    // table-lock assertions before replaying the plan in the new transaction.
+    pinned(|| self.guard_statement_table_locks(ctx.budget)).await?;
+    self
+      .run_plan_cancellable(PlanRunReq {
+        sql: ctx.trimmed_sql,
+        plan: Rc::clone(&entry.plan),
+        point_fast: entry.point_fast.clone(),
+        point_update: entry.point_update.clone(),
+        col_name_li: Some(Rc::clone(&entry.col_name_li)),
+        col_ty_li: Some(Rc::clone(&entry.col_ty_li)),
+        col_tymod_li: Some(Rc::clone(&entry.col_tymod_li)),
+        budget: ctx.budget,
+        abort: ctx.abort,
+        max_row: None,
+        param_li,
+        result_fmt_li: ctx.result_fmt_li,
+        catalog,
+      })
+      .await
   }
 
   #[cold]
@@ -459,33 +574,62 @@ impl<B: KvClient> EmbedSqlSession<B> {
     cached_entry: Option<&Rc<CachedPlanEntry>>,
   ) -> PgResult<()> {
     let bound_entry = cached_entry.map(|hit| Rc::clone(&hit.plan)).or_else(|| {
-      let cache_param_type_li = self.plan.portal.get(ctx.portal)
+      let cache_param_type_li = self
+        .plan
+        .portal
+        .get(ctx.portal)
         .and_then(|bound| self.plan.prepared.get(&bound.stmt))
         .map(|prepared| prepared.cache_param_type_li.clone())?;
-      self.bind_cached_typed(ctx.catalog, ctx.trimmed_sql, &cache_param_type_li).ok().map(|entry| Rc::clone(&entry.plan))
+      self
+        .bind_cached_typed(ctx.catalog, ctx.trimmed_sql, &cache_param_type_li)
+        .ok()
+        .map(|entry| Rc::clone(&entry.plan))
     });
-    let decoded = self.decode_portal_param_li_borrowed(ctx.portal, ctx.catalog, bound_entry.as_deref(), ctx.param_oid_li);
+    let decoded = self.decode_portal_param_li_borrowed(
+      ctx.portal,
+      ctx.catalog,
+      bound_entry.as_deref(),
+      ctx.param_oid_li,
+    );
     let param_li = self.abort_if_in_txn(decoded).await?;
     let result = match self.cancel_token() {
       Some(token) => match select(
         Box::pin(self.dispatch(DispatchReq {
-          sql: ctx.trimmed_sql, budget: ctx.budget, abort: ctx.abort, max_row: None, param_li, result_fmt_li: ctx.result_fmt_li,
+          sql: ctx.trimmed_sql,
+          budget: ctx.budget,
+          abort: ctx.abort,
+          max_row: None,
+          param_li,
+          result_fmt_li: ctx.result_fmt_li,
         })),
         token.aborted(),
-      ).await {
+      )
+      .await
+      {
         Either::Left(result) => result,
         Either::Right(()) => {
           let _ = pinned(|| self.abort_statement()).await;
           return Err(self.remote_cancel_diag());
         }
       },
-      None => Box::pin(self.dispatch(DispatchReq {
-        sql: ctx.trimmed_sql, budget: ctx.budget, abort: ctx.abort, max_row: None, param_li, result_fmt_li: ctx.result_fmt_li,
-      })).await,
+      None => {
+        Box::pin(self.dispatch(DispatchReq {
+          sql: ctx.trimmed_sql,
+          budget: ctx.budget,
+          abort: ctx.abort,
+          max_row: None,
+          param_li,
+          result_fmt_li: ctx.result_fmt_li,
+        }))
+        .await
+      }
     };
     self.abort_if_in_txn(result).await?;
     let built = self.take_output_cache();
-    if let Some(bound) = self.plan.portal.get_mut(ctx.portal) { bound.row_off = 0; bound.cache = Some(built); }
+    if let Some(bound) = self.plan.portal.get_mut(ctx.portal) {
+      bound.row_off = 0;
+      bound.cache = Some(built);
+    }
     Ok(())
   }
 
@@ -499,7 +643,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
   ) -> PgResult<(usize, usize, bool)> {
     self.plan.active_portal.replace(Some(portal.to_owned()));
     let budget = self.statement_budget(timeout);
-    if self.txn.state == TransactionStatus::FailedTransaction && !self.portal_is_txn_control(portal) {
+    if self.txn.state == TransactionStatus::FailedTransaction && !self.portal_is_txn_control(portal)
+    {
       return Err(failed_txn_diag());
     }
     if abort.is_aborted() {
@@ -510,16 +655,25 @@ impl<B: KvClient> EmbedSqlSession<B> {
 
     let mut streamed_this_call = false;
     let mut stream_suspended = false;
-    let existing_stream = self.plan.portal.get_mut(portal)
+    let existing_stream = self
+      .plan
+      .portal
+      .get_mut(portal)
       .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?
-      .stream.take();
+      .stream
+      .take();
 
     if let Some(stream) = existing_stream {
-      stream_suspended = pinned(|| self.run_portal_existing_stream(portal, stream, max_row, budget, abort)).await?;
+      stream_suspended =
+        pinned(|| self.run_portal_existing_stream(portal, stream, max_row, budget, abort)).await?;
       streamed_this_call = true;
-    } else if self.plan.portal.get(portal)
+    } else if self
+      .plan
+      .portal
+      .get(portal)
       .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?
-      .cache.is_none()
+      .cache
+      .is_none()
     {
       let catalog = match self.try_reuse_point_catalog(is_ro_point) {
         Some(cached) => cached,
@@ -528,31 +682,67 @@ impl<B: KvClient> EmbedSqlSession<B> {
           self.abort_if_in_txn(snap).await?
         }
       };
-      let (trimmed_sql, can_fast_exec, cached_entry, param_oid_li, mut col_name_li, mut col_ty_li, mut col_tymod_li) = {
-        let bound = self.plan.portal.get(portal)
+      let (
+        trimmed_sql,
+        can_fast_exec,
+        cached_entry,
+        param_oid_li,
+        mut col_name_li,
+        mut col_ty_li,
+        mut col_tymod_li,
+      ) = {
+        let bound = self
+          .plan
+          .portal
+          .get(portal)
           .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
-        let prepared = self.plan.prepared.get(&bound.stmt)
+        let prepared = self
+          .plan
+          .prepared
+          .get(&bound.stmt)
           .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown statement"))?;
         let hit = self.cached_plan_entry(prepared);
         (
-          Rc::clone(&prepared.trimmed_sql), prepared.can_fast_exec, hit,
-          Rc::clone(&prepared.param_oid_li), Rc::clone(&prepared.col_name_li),
-          Rc::clone(&prepared.col_ty_li), Rc::clone(&prepared.col_tymod_li),
+          Rc::clone(&prepared.trimmed_sql),
+          prepared.can_fast_exec,
+          hit,
+          Rc::clone(&prepared.param_oid_li),
+          Rc::clone(&prepared.col_name_li),
+          Rc::clone(&prepared.col_ty_li),
+          Rc::clone(&prepared.col_tymod_li),
         )
       };
-      let result_fmt_li = self.plan.portal.get_mut(portal)
+      let result_fmt_li = self
+        .plan
+        .portal
+        .get_mut(portal)
         .map_or_else(Vec::new, |bound| take(&mut bound.result_format_li));
       let ctx = PortalExecCtx {
-        portal, catalog: &catalog, trimmed_sql: &trimmed_sql, param_oid_li: &param_oid_li,
-        result_fmt_li: &result_fmt_li, budget, abort,
+        portal,
+        catalog: &catalog,
+        trimmed_sql: &trimmed_sql,
+        param_oid_li: &param_oid_li,
+        result_fmt_li: &result_fmt_li,
+        budget,
+        abort,
       };
       let exec_res = if can_fast_exec {
-        let cols = PortalColMeta { name_li: &mut col_name_li, ty_li: &mut col_ty_li, tymod_li: &mut col_tymod_li };
-        self.run_portal_fast(&ctx, cached_entry, cols, max_row).await
+        let cols = PortalColMeta {
+          name_li: &mut col_name_li,
+          ty_li: &mut col_ty_li,
+          tymod_li: &mut col_tymod_li,
+        };
+        self
+          .run_portal_fast(&ctx, cached_entry, cols, max_row)
+          .await
       } else {
-        pinned(|| self.run_portal_slow_dispatch(&ctx, cached_entry.as_ref())).await.map(|()| None)
+        pinned(|| self.run_portal_slow_dispatch(&ctx, cached_entry.as_ref()))
+          .await
+          .map(|()| None)
       };
-      if let Some(bound) = self.plan.portal.get_mut(portal) { bound.result_format_li = result_fmt_li; }
+      if let Some(bound) = self.plan.portal.get_mut(portal) {
+        bound.result_format_li = result_fmt_li;
+      }
       if let Some(suspended) = exec_res? {
         stream_suspended = suspended;
         streamed_this_call = true;
@@ -560,18 +750,31 @@ impl<B: KvClient> EmbedSqlSession<B> {
     }
 
     let (offset, total, end, suspended) = {
-      let bound = self.plan.portal.get(portal)
+      let bound = self
+        .plan
+        .portal
+        .get(portal)
         .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
-      let Some(cache) = bound.cache.as_ref() else { return Err(internal("portal cache is missing")); };
+      let Some(cache) = bound.cache.as_ref() else {
+        return Err(internal("portal cache is missing"));
+      };
       let total = cache.row_cnt();
-      if streamed_this_call { (0, total, total, stream_suspended) } else {
+      if streamed_this_call {
+        (0, total, total, stream_suspended)
+      } else {
         let offset = bound.row_off;
-        let limit = if max_row == 0 { total } else { max_row as usize };
+        let limit = if max_row == 0 {
+          total
+        } else {
+          max_row as usize
+        };
         let end = offset.saturating_add(limit).min(total);
         (offset, total, end, end < total)
       }
     };
-    if let Some(bound) = self.plan.portal.get_mut(portal) { bound.row_off = end; }
+    if let Some(bound) = self.plan.portal.get_mut(portal) {
+      bound.row_off = end;
+    }
     diag::check_deadline(budget)?;
     Ok((offset.min(total), end, suspended))
   }
@@ -583,13 +786,18 @@ impl<B: KvClient> EmbedSqlSession<B> {
     cols: PortalColMeta<'_>,
     max_row: u32,
   ) -> PgResult<Option<bool>> {
-    if self.txn.state == TransactionStatus::FailedTransaction { return Err(failed_txn_diag()); }
+    if self.txn.state == TransactionStatus::FailedTransaction {
+      return Err(failed_txn_diag());
+    }
     self.reset_output();
     let entry = match cached_entry {
       Some(hit) => hit,
       None => {
-        let (entry, name_li, ty_li, mod_li) = pinned(|| self.bind_portal_miss(ctx.portal, ctx.catalog, ctx.trimmed_sql)).await?;
-        *cols.name_li = name_li; *cols.ty_li = ty_li; *cols.tymod_li = mod_li;
+        let (entry, name_li, ty_li, mod_li) =
+          pinned(|| self.bind_portal_miss(ctx.portal, ctx.catalog, ctx.trimmed_sql)).await?;
+        *cols.name_li = name_li;
+        *cols.ty_li = ty_li;
+        *cols.tymod_li = mod_li;
         entry
       }
     };
@@ -598,7 +806,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let plan = Rc::clone(&entry.plan);
     let point_fast = entry.point_fast.clone();
     let point_update = entry.point_update.clone();
-    let decoded = self.decode_portal_param_li_borrowed(ctx.portal, ctx.catalog, Some(&plan), ctx.param_oid_li);
+    let decoded =
+      self.decode_portal_param_li_borrowed(ctx.portal, ctx.catalog, Some(&plan), ctx.param_oid_li);
     let param_li = self.abort_if_in_txn(decoded).await?;
     if let Err(diag) = pinned(|| self.acquire_sql_table_locks(ctx.trimmed_sql, ctx.budget)).await {
       return self
@@ -607,13 +816,23 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .map(|()| None);
     }
     let req = PlanRunReq {
-      sql: ctx.trimmed_sql, plan, point_fast, point_update,
-      col_name_li: Some(Rc::clone(cols.name_li)), col_ty_li: Some(Rc::clone(cols.ty_li)),
-      col_tymod_li: Some(Rc::clone(cols.tymod_li)), budget: ctx.budget, abort: ctx.abort, max_row: None,
-      param_li, result_fmt_li: ctx.result_fmt_li, catalog: Rc::clone(ctx.catalog),
+      sql: ctx.trimmed_sql,
+      plan,
+      point_fast,
+      point_update,
+      col_name_li: Some(Rc::clone(cols.name_li)),
+      col_ty_li: Some(Rc::clone(cols.ty_li)),
+      col_tymod_li: Some(Rc::clone(cols.tymod_li)),
+      budget: ctx.budget,
+      abort: ctx.abort,
+      max_row: None,
+      param_li,
+      result_fmt_li: ctx.result_fmt_li,
+      catalog: Rc::clone(ctx.catalog),
     };
     if self.is_streamable_select(&req.plan, req.point_fast.as_deref(), max_row) {
-      let streamed = pinned(|| self.run_portal_streamed(ctx.portal, req, max_row, ctx.param_oid_li)).await;
+      let streamed =
+        pinned(|| self.run_portal_streamed(ctx.portal, req, max_row, ctx.param_oid_li)).await;
       return match streamed {
         Ok(true) => Ok(Some(true)),
         Ok(false) => {
@@ -629,13 +848,18 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let outcome = self.run_plan_cancellable(req).await;
     let outcome = if outcome.is_err() && self.take_stale_schema_retry() {
       pinned(|| self.rebind_and_run_plan(ctx)).await
-    } else { outcome };
+    } else {
+      outcome
+    };
     if outcome.is_err() && self.txn.state == TransactionStatus::InTransaction {
       let _ = pinned(|| self.abort_statement()).await;
     }
     self.finish_autocommit_locks(ctx.budget, outcome).await?;
     let built = self.take_output_cache();
-    if let Some(bound) = self.plan.portal.get_mut(ctx.portal) { bound.row_off = 0; bound.cache = Some(built); }
+    if let Some(bound) = self.plan.portal.get_mut(ctx.portal) {
+      bound.row_off = 0;
+      bound.cache = Some(built);
+    }
     Ok(None)
   }
 
@@ -644,10 +868,15 @@ impl<B: KvClient> EmbedSqlSession<B> {
   /// `COMMIT`, `ROLLBACK` and `ROLLBACK TO SAVEPOINT` are the only statements
   /// PostgreSQL accepts after an error aborted the current transaction.
   fn portal_is_txn_control(&self, portal: &str) -> bool {
-    let Some(sql) = self.plan.portal.get(portal)
+    let Some(sql) = self
+      .plan
+      .portal
+      .get(portal)
       .and_then(|bound| self.plan.prepared.get(&bound.stmt))
       .map(|prepared| prepared.trimmed_sql.as_ref())
-    else { return false; };
+    else {
+      return false;
+    };
     is_txn_control_sql(strip_comment(sql).trim().trim_end_matches(';').trim())
   }
 }
@@ -669,11 +898,26 @@ impl<B: KvClient> EmbedSqlSession<B> {
     if self.output.copy_out_stream.is_some() {
       pinned(|| self.reap_copy_out(timeout)).await;
     }
+    pinned(|| self.flush_table_lock_releases(timeout)).await?;
+    if self.txn.state == TransactionStatus::Idle {
+      pinned(|| self.release_table_locks_durable(timeout)).await?;
+    }
     let (sql_text, needs_cluster_view, ro_point) = self.portal_exec_meta(portal, max_row);
     let sql = sql_text.as_deref().unwrap_or("");
-    let prep = match self.try_begin_execution_fast(session_pid, sql, needs_cluster_view, timeout, ro_point) {
+    let prep = match self.try_begin_execution_fast(
+      session_pid,
+      sql,
+      needs_cluster_view,
+      timeout,
+      ro_point,
+    ) {
       Some(res) => res,
-      None => pinned(|| self.begin_execution_inner(session_pid, sql, needs_cluster_view, timeout, ro_point)).await,
+      None => {
+        pinned(|| {
+          self.begin_execution_inner(session_pid, sql, needs_cluster_view, timeout, ro_point)
+        })
+        .await
+      }
     };
     drop(sql_text);
     if let Err(diag) = prep {
@@ -686,7 +930,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
       Self::finish_execution(&engine, session_pid, timeout).await;
       return Err(self.remote_cancel_diag());
     }
-    let run_result = self.run_portal(portal, max_row, timeout, abort, ro_point).await;
+    let run_result = self
+      .run_portal(portal, max_row, timeout, abort, ro_point)
+      .await;
     let result = self.finish_portal_run(portal, run_result).await;
     Self::finish_execution(&engine, session_pid, timeout).await;
     result

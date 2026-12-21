@@ -15,6 +15,8 @@ use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, engine::DEFAULT_SCHEMA
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
 use anydb_store::{SqlTxn, SqlTxnCfg, sidecar_object_byte};
+#[cfg(feature = "pgvector")]
+use anydb_store::row_prefix;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -85,8 +87,7 @@ fn table_and_index(
     .find(|index| index.name.as_str() == index_name)
     .cloned()
     .ok_or("index not resident")?;
-  let prefix = index_prefix(meta.phys_table_id, index.index_id)
-    .map_err(|err| err.to_string())?;
+  let prefix = index_prefix(meta.phys_table_id, index.index_id).map_err(|err| err.to_string())?;
   Ok((meta, index, prefix))
 }
 
@@ -116,8 +117,7 @@ fn view_table_and_index(
       .ok_or("index not resident")?;
     (meta, index)
   };
-  let prefix = index_prefix(meta.phys_table_id, index.index_id)
-    .map_err(|err| err.to_string())?;
+  let prefix = index_prefix(meta.phys_table_id, index.index_id).map_err(|err| err.to_string())?;
   Ok((meta, index, prefix))
 }
 
@@ -125,6 +125,59 @@ fn engine_and_cluster(cfg: &AnyDbConfig) -> Result<EngineParts, TestError> {
   let (engine, cluster) = support::engine_parts(cfg).map_err(|err| err.to_string())?;
   let codec = support::resolve_keyspace(&cluster, cfg).map_err(|err| err.to_string())?;
   Ok((Rc::new(engine), cluster, codec))
+}
+
+#[cfg(feature = "pgvector")]
+fn prefix_byte(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u8]) -> u64 {
+  scan_raw(cluster, codec, prefix)
+    .iter()
+    .map(|(key, value)| sidecar_object_byte(key, value))
+    .sum()
+}
+
+#[cfg(feature = "pgvector")]
+fn table_physical_byte(
+  engine: &Rc<support::MockEngine>,
+  cluster: &MockCluster,
+  codec: &KeyspaceCodec,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  table_name: &str,
+) -> Result<u64, TestError> {
+  let meta = engine
+    .probe()
+    .dir
+    .borrow()
+    .table(org_id, db_id, table_name)
+    .ok_or("table not resident")?
+    .meta
+    .clone();
+  let mut total = prefix_byte(cluster, codec, &row_prefix(meta.phys_table_id));
+  for index in &meta.index_li {
+    let prefix = index_prefix(meta.phys_table_id, index.index_id).map_err(|err| err.to_string())?;
+    total = total.saturating_add(prefix_byte(cluster, codec, &prefix));
+  }
+  Ok(total)
+}
+
+#[cfg(feature = "pgvector")]
+fn assert_physical_closed(
+  engine: &Rc<support::MockEngine>,
+  cluster: &MockCluster,
+  codec: &KeyspaceCodec,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  table_name: &str,
+) -> TestResult {
+  let expected = table_physical_byte(engine, cluster, codec, org_id, db_id, table_name)?;
+  let balance = storage_balance(engine, org_id, db_id);
+  assert_eq!(
+    balance,
+    i128::from(expected),
+    "DbSummary data_byte must equal table and index key+value bytes"
+  );
+  assert!(balance >= 0, "HNSW sidecar balance must never go negative");
+  Ok(())
 }
 
 async fn commit_sidecar(
@@ -277,7 +330,10 @@ fn gin_sidecar_delta_matches_persisted_rows_and_closes_on_drop() -> TestResult {
     ] {
       run_sql(&mut session_a, stmt).await?;
     }
-    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), before_rollback);
+    assert_eq!(
+      storage_balance(&engine, org.org_id, db.db_id),
+      before_rollback
+    );
     run_sql(
       &mut session_b,
       "INSERT INTO gin_t VALUES (4, 'alpha retried')",
@@ -285,7 +341,11 @@ fn gin_sidecar_delta_matches_persisted_rows_and_closes_on_drop() -> TestResult {
     .await?;
     run_sql(&mut session_b, "DELETE FROM gin_t WHERE id >= 1").await?;
     run_sql(&mut session_b, "DROP TABLE gin_t").await?;
-    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), 0, "dropping the table closes db balance to zero");
+    assert_eq!(
+      storage_balance(&engine, org.org_id, db.db_id),
+      0,
+      "dropping the table closes db balance to zero"
+    );
     assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))
@@ -326,7 +386,11 @@ fn gin_backfill_and_rebuild_balance_to_zero_on_drop() -> TestResult {
     )
     .await?;
     run_sql(&mut session, "DROP TABLE gin_bf").await?;
-    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), 0, "index rebuild and drop close db balance to zero");
+    assert_eq!(
+      storage_balance(&engine, org.org_id, db.db_id),
+      0,
+      "index rebuild and drop close db balance to zero"
+    );
     assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))
@@ -372,7 +436,11 @@ fn gin_matview_refresh_balances_to_zero_on_drop() -> TestResult {
     for stmt in ["DROP MATERIALIZED VIEW gin_mv", "DROP TABLE gin_mv_src"] {
       run_sql(&mut session, stmt).await?;
     }
-    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), 0, "matview refresh and drop close db balance to zero");
+    assert_eq!(
+      storage_balance(&engine, org.org_id, db.db_id),
+      0,
+      "matview refresh and drop close db balance to zero"
+    );
     assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))
@@ -421,9 +489,16 @@ fn hnsw_mutations_balance_to_zero_on_drop() -> TestResult {
         .await
         .is_err()
     );
-    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), before_duplicate);
+    assert_eq!(
+      storage_balance(&engine, org.org_id, db.db_id),
+      before_duplicate
+    );
     run_sql(&mut session_b, "DROP TABLE hnsw_t").await?;
-    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), 0, "dropping the table closes hnsw db balance to zero");
+    assert_eq!(
+      storage_balance(&engine, org.org_id, db.db_id),
+      0,
+      "dropping the table closes hnsw db balance to zero"
+    );
     assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))
@@ -481,7 +556,117 @@ fn hnsw_backfill_rebuild_and_matview_refresh_balance_to_zero() -> TestResult {
     for stmt in ["DROP MATERIALIZED VIEW hnsw_mv", "DROP TABLE hnsw_bf"] {
       run_sql(&mut session, stmt).await?;
     }
-    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), 0, "hnsw rebuild, refresh and drop close to zero");
+    assert_eq!(
+      storage_balance(&engine, org.org_id, db.db_id),
+      0,
+      "hnsw rebuild, refresh and drop close to zero"
+    );
+    assert_no_owner_keys(&cluster, &codec);
+    Ok(())
+  }))
+}
+
+#[cfg(feature = "pgvector")]
+#[test]
+fn hnsw_graph_rows_close_data_byte_across_dml_truncate_and_drop() -> TestResult {
+  MockRuntime::new()?.block_on(Box::pin(async {
+    let cfg = AnyDbConfig::default();
+    let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
+    let (org, db, role) = engine
+      .seed(
+        "hnsw_ledger",
+        "hnsw_ledger_db",
+        "alice",
+        TimeoutCeiling::default(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+    let mut auth = auth_lookup(org.clone(), db.clone(), role).identity;
+    auth.user_id = Some(UserId::new(101));
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+    for stmt in [
+      "CREATE EXTENSION IF NOT EXISTS vector",
+      "CREATE TABLE hnsw_ledger (id bigint primary key, emb vector(3))",
+      "CREATE INDEX hnsw_ledger_emb ON hnsw_ledger USING hnsw (emb vector_l2_ops)",
+    ] {
+      run_sql(&mut session, stmt).await?;
+    }
+    run_sql(
+      &mut session,
+      "INSERT INTO hnsw_ledger VALUES (1, '[1,0,0]')",
+    )
+    .await?;
+    let (_, _, prefix) = table_and_index(
+      &engine,
+      org.org_id,
+      db.db_id,
+      "hnsw_ledger",
+      "hnsw_ledger_emb",
+    )?;
+    let index_byte: u64 = prefix_byte(&cluster, &codec, &prefix);
+    assert!(
+      index_byte > 0,
+      "HNSW graph rows must be persisted after flush"
+    );
+    assert_physical_closed(
+      &engine,
+      &cluster,
+      &codec,
+      org.org_id,
+      db.db_id,
+      "hnsw_ledger",
+    )?;
+    run_sql(
+      &mut session,
+      "UPDATE hnsw_ledger SET emb = '[0,1,0]' WHERE id = 1",
+    )
+    .await?;
+    assert_physical_closed(
+      &engine,
+      &cluster,
+      &codec,
+      org.org_id,
+      db.db_id,
+      "hnsw_ledger",
+    )?;
+    run_sql(
+      &mut session,
+      "INSERT INTO hnsw_ledger VALUES (2, '[0,0,1]')",
+    )
+    .await?;
+    run_sql(&mut session, "DELETE FROM hnsw_ledger WHERE id = 2").await?;
+    assert_physical_closed(
+      &engine,
+      &cluster,
+      &codec,
+      org.org_id,
+      db.db_id,
+      "hnsw_ledger",
+    )?;
+    run_sql(&mut session, "TRUNCATE hnsw_ledger").await?;
+    assert_physical_closed(
+      &engine,
+      &cluster,
+      &codec,
+      org.org_id,
+      db.db_id,
+      "hnsw_ledger",
+    )?;
+    run_sql(
+      &mut session,
+      "INSERT INTO hnsw_ledger VALUES (3, '[1,1,0]')",
+    )
+    .await?;
+    assert_physical_closed(
+      &engine,
+      &cluster,
+      &codec,
+      org.org_id,
+      db.db_id,
+      "hnsw_ledger",
+    )?;
+    run_sql(&mut session, "DROP TABLE hnsw_ledger").await?;
+    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), 0);
     assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))

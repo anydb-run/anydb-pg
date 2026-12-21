@@ -643,7 +643,9 @@ impl<B: KvClient> GinDocAlloc for GinDocAllocator<'_, B> {
 
 /// Registered KV HNSW vector index runtime entry.
 pub(crate) struct HnswEntry<B: KvClient = TiKvClient> {
-  pub(crate) index: Rc<hio_sync::Mutex<KvHnswIndex<HnswUsageKv<B>>>>,
+  pub(crate) index: Rc<hio_sync::Mutex<KvHnswIndex<HnswGraphConn<B>>>>,
+  pub(crate) org_id: OrgId,
+  pub(crate) db_id: DatabaseId,
   pub(crate) phys_table_id: i64,
   pub(crate) col_id: ColId,
   pub(crate) metric: VectorMetric,

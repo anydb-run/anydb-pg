@@ -16,7 +16,8 @@ use anydb_catalog::{DatabaseMeta, Error as CatalogError};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_org::{
-  AuthLookup as OrgAuthLookup, Error as OrgError, OrgMeta, OrgPlane, OrgRole, TiKvOrgStore,
+  AuthLookup as OrgAuthLookup, Error as OrgError, OrgInvalidation, OrgMeta, OrgPlane, OrgRole,
+  TiKvOrgStore,
 };
 use anydb_pg_err::{
   PgDiag, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
@@ -313,7 +314,21 @@ impl<B: KvClient> EngineAuthSpi for PgOrgAuth<B> {
       return Err(BaseError::Canceled);
     }
     let effective = self.effective_req(req);
-    let org_lookup = self.plane.resolve_auth(&effective, timeout, abort).await?;
+    let mut org_lookup = self.plane.resolve_auth(&effective, timeout, abort).await?;
+    let org_id = org_lookup.identity.org_id;
+    let (_interest, newly_activated) = self
+      .engine
+      .begin_org_load_cold(org_id)
+      .await
+      .map_err(resolve_auth_error)?;
+    if newly_activated {
+      // Drop the pre-registration plane snapshot and reload once after Infra
+      // confirms this core's invalidation interest bit.
+      self
+        .plane
+        .apply_invalidation(OrgInvalidation::org(org_id, Tso::ZERO));
+      org_lookup = self.plane.resolve_auth(&effective, timeout, abort).await?;
+    }
     let org_id = org_lookup.identity.org_id;
     if self
       .engine

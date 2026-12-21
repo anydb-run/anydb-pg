@@ -34,8 +34,8 @@ use core::{
 use std::{env, fs as std_fs, path::PathBuf, process, rc::Rc, thread, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
-  TierPolicy, TimeoutBudget,
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  TimeoutBudget,
 };
 use anydb_catalog::{GeneratedKind, TableMeta};
 use anydb_exec::AutoIdCache;
@@ -72,7 +72,9 @@ use anydb_trigger::{
 use hio::fs as hio_fs;
 use hio_sync::{AbortToken, Notify};
 use hipstr::LocalHipStr;
-pub(crate) use hnsw_usage::HnswUsageKv;
+pub(crate) use hnsw_usage::{HnswGraphConn, record_hnsw_index_usage};
+#[doc(hidden)]
+pub use hnsw_usage::{HnswUsageIndexForTest, graph_conn_hides_heartbeat_hub_for_test};
 use ihash::{HashMap, HashSet};
 use itoa::Buffer as ItoaBuffer;
 pub use model::*;

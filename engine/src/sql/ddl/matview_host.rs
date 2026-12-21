@@ -668,7 +668,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
         ));
       }
       let Some((next_entry, committed_tasks, commit_ts)) =
-        catalog_store::finish_view_refresh(&self.engine.catalog.kv, fence, task_li, budget)
+        catalog_store::finish_view_refresh(&self.engine.catalog.kv, fence, true, task_li, budget)
           .await
           .map_err(|err| embed_to_ddl(err, req.view_id, req.expected_refresh_epoch))?
       else {

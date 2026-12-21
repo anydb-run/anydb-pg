@@ -4,7 +4,7 @@ use std::{cell::RefCell, mem, rc::Rc};
 
 use anydb_base::{DatabaseId, LeaseOwnerId, OrgId, TableId};
 use anydb_catalog::{
-  Catalog, CatalogInvalidation, Error as CatalogError, SchemaFence, TableLockHolderId,
+  Catalog, Error as CatalogError, SchemaFence, TableLockHolderId,
   TableLockScope, check_schema_fence, table_lock_holder_key,
 };
 use anydb_kv::KvClient;
@@ -562,6 +562,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let owner = self.engine.cluster.advisory.owner_id();
     let guard_li = local_guard_li(engine_key, session, owner);
     let weak_key_li = take_weak_guard_li(engine_key, session);
+    let now = Instant::now();
     for (org_id, db_id, table_id) in weak_key_li {
       let Some(meta) = self
         .engine
@@ -578,23 +579,15 @@ impl<B: KvClient> EmbedSqlSession<B> {
         continue;
       };
       let fence = SchemaFence::from_meta(&meta);
-      // The weak fast path skipped durable holder rows, so verify the table
-      // version against authoritative storage before the statement runs and
-      // drop the local proof so planning arms its own commit fence.
+      if self.engine.is_schema_fence_fresh(&fence, now) {
+        continue;
+      }
+      // Re-verify against authoritative storage only when the node lease proof
+      // is missing or stale, then refresh the local proof instead of wiping it.
       check_schema_fence(&self.engine.backend, &fence, budget)
         .await
         .map_err(|err| pg_error("40001", err.to_string()))?;
-      self
-        .engine
-        .lease
-        .schema_validator
-        .apply_invalidation(CatalogInvalidation::Table {
-          org_id,
-          db_id,
-          schema_id: meta.schema_id.get(),
-          table_id,
-          new_epoch: 0,
-        });
+      self.engine.record_schema_fence_verified(&fence, now);
     }
     if guard_li.is_empty() {
       return Ok(());

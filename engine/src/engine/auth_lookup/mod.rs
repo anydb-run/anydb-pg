@@ -2,6 +2,7 @@
 
 mod cache;
 mod payload;
+mod role_cache;
 mod snapshot;
 
 pub(crate) use cache::DbLookupKey;

@@ -4,7 +4,7 @@
 //! cursor and family-specific paging. This module only binds the embed
 //! context, the GIN host and the parent/child descriptor fan-out.
 
-use anydb_base::UserId;
+use anydb_base::{RawUsageDelta, UserId};
 use anydb_ddl::{DdlExecutor, SafePointReq};
 use anydb_kv::{
   GcBarrier, GcPd, GcState, KvClient, KvError, KvResult, PdClient, TxnSafePointAdvance,
@@ -17,7 +17,7 @@ use super::{
   index_build::register_gin_index,
   prelude::*,
 };
-use crate::engine::IndexUsageSyncReq;
+use crate::tier2::HnswGraphConn;
 
 /// Evicts one early GIN/HNSW registration when the build fails.
 struct FamilyRegistrationGuard<'a, B: KvClient> {
@@ -48,6 +48,41 @@ impl<B: KvClient> Drop for FamilyRegistrationGuard<'_, B> {
   }
 }
 
+/// Buffered committed graph byte deltas drained by the build guard.
+type HnswBuildUsageLi = Rc<RefCell<Vec<(i64, u64)>>>;
+
+/// Accounts the graph bytes written by one online HNSW build.
+///
+/// The DDL executor constructs its own HNSW index instance, so the build path
+/// installs an ambient usage sink keyed by the index prefix. The sink only
+/// records committed byte deltas; the guard drains them into the database
+/// usage ledger on success, failure and cancellation.
+struct HnswBuildUsageGuard<'a, B: KvClient> {
+  engine: &'a EngineCtx<B>,
+  auth: &'a SessionIdentity,
+  sink_id: Option<u64>,
+  usage_li: HnswBuildUsageLi,
+}
+
+impl<B: KvClient> Drop for HnswBuildUsageGuard<'_, B> {
+  fn drop(&mut self) {
+    if let Some(sink_id) = self.sink_id.take() {
+      KvHnswIndex::<B>::unregister_usage_sink(sink_id);
+    }
+    let usage_li = self.usage_li.borrow_mut().split_off(0);
+    for (delta, commit_ts) in usage_li {
+      if delta != 0 {
+        self.engine.record_sidecar_usage(
+          self.auth.org_id,
+          self.auth.db_id,
+          &RawUsageDelta::new(0, 0, delta),
+          commit_ts,
+        );
+      }
+    }
+  }
+}
+
 /// PD control plane of one online index build.
 ///
 /// Every online backfill must be protected by a live GC barrier. A node that
@@ -68,9 +103,9 @@ impl<B: KvClient> EngineCtx<B> {
 
 impl EnginePd<'_> {
   fn require(&self) -> KvResult<&PdClient> {
-    self
-      .pd
-      .ok_or(KvError::RegionError("PD GC control plane is not configured"))
+    self.pd.ok_or(KvError::RegionError(
+      "PD GC control plane is not configured",
+    ))
   }
 }
 
@@ -84,7 +119,10 @@ impl GcPd for EnginePd<'_> {
     keyspace_id: u32,
     target: u64,
   ) -> KvResult<TxnSafePointAdvance> {
-    self.require()?.advance_txn_safe_point(keyspace_id, target).await
+    self
+      .require()?
+      .advance_txn_safe_point(keyspace_id, target)
+      .await
   }
 
   async fn set_gc_barrier(
@@ -101,7 +139,10 @@ impl GcPd for EnginePd<'_> {
   }
 
   async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<()> {
-    self.require()?.delete_gc_barrier(keyspace_id, barrier_id).await
+    self
+      .require()?
+      .delete_gc_barrier(keyspace_id, barrier_id)
+      .await
   }
 }
 
@@ -184,13 +225,15 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
       index_id: new_index.index_id,
     };
     let hnsw = KvHnswIndex::new(
-      HnswUsageKv::new(engine.kv_backend()),
+      HnswGraphConn::new(engine.kv_backend()),
       kv_spec,
       hnsw_metric,
       4096,
     )
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     engine.tier2.register_hnsw_built(HnswBuiltReq {
+      org_id: auth.org_id,
+      db_id: auth.db_id,
       table_id: table_meta.table_id.get(),
       index_id: new_index.index_id.get(),
       col_id,
@@ -200,6 +243,28 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
     });
     registration.armed = true;
   }
+  let _hnsw_usage = if is_hnsw {
+    let prefix = KvHnsw {
+      phys_table_id: table_meta.phys_table_id,
+      index_id: new_index.index_id,
+    }
+    .base_prefix()
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    let usage_li: HnswBuildUsageLi = Rc::new(RefCell::new(Vec::new()));
+    let sink_li = Rc::clone(&usage_li);
+    let sink = Rc::new(move |delta: i64, commit_ts: u64| {
+      sink_li.borrow_mut().push((delta, commit_ts));
+    });
+    let sink_id = KvHnswIndex::<B>::register_usage_sink(prefix, sink);
+    Some(HnswBuildUsageGuard {
+      engine,
+      auth,
+      sink_id: Some(sink_id),
+      usage_li,
+    })
+  } else {
+    None
+  };
   let gin_alloc = is_gin.then(|| GinDocAllocator::new(engine.catalog.auto_id.as_ref()));
   let gin_now_ms = if is_gin && gin_registrable {
     tso_physical_ms(engine.store.tso.tso().await.map_err(store_diag)?)
@@ -250,19 +315,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
         is_gin,
       })
       .await?;
-      if let Some(index_meta) = report.meta.index(new_index.index_id).cloned() {
-        engine
-          .adjust_table_index_storage_usage(IndexUsageSyncReq {
-            meta: &report.meta,
-            index: &index_meta,
-            auth,
-            commit_ts: report.commit_ts,
-            budget,
-            adding: true,
-          })
-          .await
-          .map_err(store_diag)?;
-      }
+      engine.record_index_backfill_storage_usage(auth, report.commit_ts, report.backfilled_byte);
       if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
         auth.org_id,
         auth.db_id,
@@ -364,19 +417,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
     is_gin,
   })
   .await?;
-  if let Some(index_meta) = report.meta.index(new_index.index_id).cloned() {
-    engine
-      .adjust_table_index_storage_usage(IndexUsageSyncReq {
-        meta: &report.meta,
-        index: &index_meta,
-        auth,
-        commit_ts: report.commit_ts,
-        budget,
-        adding: true,
-      })
-      .await
-      .map_err(store_diag)?;
-  }
+  engine.record_index_backfill_storage_usage(auth, report.commit_ts, report.backfilled_byte);
   if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
     auth.org_id,
     auth.db_id,

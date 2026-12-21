@@ -14,9 +14,8 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, TimeoutBudget, Tso, strinc};
 use anydb_catalog::{
-  CATALOG_SCAN_PAGE_ROW_MAX, Catalog, MetaKind, MetaObject, MetaStream, TableMeta,
-  is_cas_conflict, parse_meta_object_key, parse_obj_key, repl_slot_prefix, repl_snapshot_key,
-  scan_range_page,
+  CATALOG_SCAN_PAGE_ROW_MAX, Catalog, MetaKind, MetaObject, MetaStream, TableMeta, is_cas_conflict,
+  parse_meta_object_key, parse_obj_key, repl_slot_prefix, repl_snapshot_key, scan_range_page,
 };
 use anydb_cdc::{CdcChangeBatch, PipelineCfg};
 use anydb_engine_spi::ChangeOp;
@@ -37,6 +36,10 @@ use crate::{
   catalog_store::codec::decode_publication_entry,
   engine::{DEFAULT_SCHEMA_ID, OrgCatalog, PublicationEntry},
 };
+
+mod pub_state;
+
+use self::pub_state::{FeedGuard, PublicationState};
 
 /// Builds the ordered `engine/cdc` pipeline configuration of one publisher.
 ///
@@ -95,144 +98,6 @@ pub struct EmbedReplBackend<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, 
   pub_state: Rc<RefCell<PublicationState>>,
   /// Last observed table version and physical identity per logical table.
   seen_table: HashMap<u64, (u64, i64)>,
-}
-
-/// Published table names captured at one point of the CDC stream.
-#[derive(Clone)]
-struct PublishedTable {
-  name: String,
-  qualified: String,
-}
-
-/// Event-ordered publication definitions and historical physical identities.
-#[derive(Default)]
-struct PublicationState {
-  initialized: bool,
-  pubs: HashMap<u32, PublicationEntry>,
-  tables: HashMap<u32, PublishedTable>,
-  phys_to_pg: HashMap<i64, u32>,
-  meta_by_table: HashMap<u64, TableMeta>,
-}
-
-impl PublicationState {
-  fn load_from_dir(&mut self, dir: &OrgCatalog, org: OrgId, db: DatabaseId) {
-    self.pubs.clear();
-    self.tables.clear();
-    self.phys_to_pg.clear();
-    self.meta_by_table.clear();
-    for entry in dir.publication_li(org, db) {
-      self.pubs.insert(entry.pg_oid, entry.clone());
-    }
-    for (_, table) in dir.table_li(org, db) {
-      let schema = dir
-        .schema_by_id(org, db, table.meta.schema_id)
-        .map_or_else(|| String::from("public"), |meta| meta.name.to_string());
-      self.record_table(&table.meta, &schema);
-    }
-    self.initialized = true;
-  }
-
-  fn record_table(&mut self, meta: &TableMeta, schema: &str) {
-    self.meta_by_table.insert(meta.table_id.get(), meta.clone());
-    let name = meta.name.as_str().to_ascii_lowercase();
-    let qualified = format!("{}.{}", schema.to_ascii_lowercase(), name);
-    self.tables.insert(
-      meta.pg_oid,
-      PublishedTable {
-        name,
-        qualified,
-      },
-    );
-    self.phys_to_pg.insert(meta.phys_table_id, meta.pg_oid);
-  }
-
-  fn oid_set(&self, name_li: &[String]) -> Option<HashSet<u32>> {
-    if name_li.is_empty() {
-      return None;
-    }
-    let requested: HashSet<String> = name_li
-      .iter()
-      .map(|name| name.to_ascii_lowercase())
-      .collect();
-    let matched_li: Vec<_> = self
-      .pubs
-      .values()
-      .filter(|entry| requested.contains(&entry.name.to_ascii_lowercase()))
-      .collect();
-    let mut wanted = HashSet::default();
-    if !matched_li.is_empty() {
-      let mut all_tables = false;
-      for entry in matched_li {
-        all_tables |= entry.all_table;
-        for table_name in &entry.table_name_li {
-          wanted.insert(table_name.to_ascii_lowercase());
-        }
-      }
-      if all_tables {
-        return None;
-      }
-    } else {
-      wanted = requested;
-    }
-    let mut out = HashSet::default();
-    for (oid, table) in &self.tables {
-      if wanted.contains(&table.qualified) || wanted.contains(&table.name) {
-        out.insert(*oid);
-      }
-    }
-    Some(out)
-  }
-
-  fn pg_oid_for_event(&self, key: &[u8]) -> Option<u32> {
-    let event_key = parse_event_key(key)?;
-    self.phys_to_pg.get(&event_key.phys_table_id).copied()
-  }
-}
-
-/// Temporarily owns the shared replication feed and restores it on drop.
-///
-/// A canceled `poll` drops the guard before its explicit put-back line runs, so
-/// an inbound `StandbyStatusUpdate` that wins the outer readiness race no
-/// longer destroys and re-subscribes the ordered pipeline.
-struct FeedGuard<'a, S: CdcFeedSpi> {
-  slot: &'a RefCell<Option<RuntimeCdcFeed<S>>>,
-  feed: Option<RuntimeCdcFeed<S>>,
-}
-
-impl<'a, S: CdcFeedSpi> FeedGuard<'a, S> {
-  fn take(slot: &'a RefCell<Option<RuntimeCdcFeed<S>>>) -> Option<Self> {
-    slot.borrow_mut().take().map(|feed| Self {
-      slot,
-      feed: Some(feed),
-    })
-  }
-
-  async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
-    let Some(feed) = self.feed.as_mut() else {
-      return Ok(None);
-    };
-    let result = feed.next().await;
-    if result.is_err() {
-      // The feed is unusable after a failure. Dropping it here leaves the slot
-      // empty, so the next `poll` rebuilds the stream from its checkpoint
-      // instead of reusing the broken one forever.
-      self.feed = None;
-    }
-    result
-  }
-}
-
-impl<S: CdcFeedSpi> Drop for FeedGuard<'_, S> {
-  fn drop(&mut self) {
-    if let Some(feed) = self.feed.take() {
-      let mut slot = self.slot.borrow_mut();
-      // A concurrent poll of a sibling stream may already have restored a
-      // newer pipeline; never replace it with this older handle.
-      if slot.is_none() {
-        *slot = Some(feed);
-      }
-    }
-  }
 }
 
 /// Empty change batch that keeps an idle live stream's keepalive and lease.
@@ -439,12 +304,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> EmbedReplBackend<B, S, G> {
 const TRUNCATE_MARKER_PREFIX: &str = "__anydb_truncate__";
 
 /// Raw catalog key of one table truncate marker for a specific table version.
-fn truncate_marker_key(
-  org_id: u64,
-  db_id: u64,
-  table_id: u64,
-  table_version: u64,
-) -> Vec<u8> {
+fn truncate_marker_key(org_id: u64, db_id: u64, table_id: u64, table_version: u64) -> Vec<u8> {
   repl_snapshot_key(
     org_id,
     db_id,
@@ -497,23 +357,19 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> EmbedReplBackend<B, S, G>
     if org != self.org_id || db != self.db_id {
       return;
     }
-    let raw = match event.op {
-      CdcOp::Delete => event.old_value.as_deref(),
-      _ => Some(event.value.as_slice()),
-    };
-    if let Some(raw) = raw
-      && let Ok(obj) = MetaObject::decode(raw)
-      && let Ok(entry) = decode_publication_entry(&obj)
-    {
-      self
-        .pub_state
-        .borrow_mut()
-        .pubs
-        .insert(entry.pg_oid, entry);
-    } else if matches!(event.op, CdcOp::Delete)
-      && let Ok(pg_oid) = u32::try_from(object_id)
-    {
-      self.pub_state.borrow_mut().pubs.remove(&pg_oid);
+    match event.op {
+      CdcOp::Delete => {
+        if let Ok(pg_oid) = u32::try_from(object_id) {
+          self.pub_state.borrow_mut().pubs.remove(&pg_oid);
+        }
+      }
+      _ => {
+        if let Ok(obj) = MetaObject::decode(&event.value)
+          && let Ok(entry) = decode_publication_entry(&obj)
+        {
+          self.pub_state.borrow_mut().pubs.insert(entry.pg_oid, entry);
+        }
+      }
     }
   }
 
@@ -529,9 +385,10 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> EmbedReplBackend<B, S, G>
     };
     if parse_event_key(&event.key).is_some() {
       let oid = state.pg_oid_for_event(&event.key).or_else(|| {
-        self.dir.as_ref().and_then(|dir| {
-          event_pg_oid(&dir.borrow(), self.org(), self.database(), &event.key)
-        })
+        self
+          .dir
+          .as_ref()
+          .and_then(|dir| event_pg_oid(&dir.borrow(), self.org(), self.database(), &event.key))
       });
       return oid.is_some_and(|oid| oid_set.contains(&oid));
     }
@@ -598,7 +455,13 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> EmbedReplBackend<B, S, G>
     if org_id != self.org_id || db_id != self.db_id {
       return None;
     }
-    if let Some(meta) = self.pub_state.borrow().meta_by_table.get(&table_id).cloned() {
+    if let Some(meta) = self
+      .pub_state
+      .borrow()
+      .meta_by_table
+      .get(&table_id)
+      .cloned()
+    {
       return Some((table_id, meta));
     }
     self.dir.as_ref().and_then(|dir| {
@@ -746,8 +609,8 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedRepl
       };
       let new_phys = meta.phys_table_id;
       let previous = self.seen_table.get(&table_id).copied();
-      let same_identity = previous
-        .is_some_and(|(version, phys)| version == meta.table_version && phys == new_phys);
+      let same_identity =
+        previous.is_some_and(|(version, phys)| version == meta.table_version && phys == new_phys);
       let flags = if same_identity {
         None
       } else {

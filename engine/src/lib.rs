@@ -17,6 +17,8 @@
 
 pub mod auth;
 mod catalog_store;
+#[doc(hidden)]
+pub use catalog_store::wire_for_test as catalog_wire_for_test;
 pub mod cluster;
 pub mod engine;
 pub mod instance;

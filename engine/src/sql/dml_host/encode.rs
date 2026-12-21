@@ -46,13 +46,15 @@ const fn is_text_payload_type(ty: SqlType) -> bool {
 /// Unsupported geometric, range and pseudo types must be rejected before a
 /// table or write reaches storage; accepting one would make every later read
 /// fail row decoding.
-pub(crate) const fn is_persistable_type(ty: SqlType) -> bool {
+#[doc(hidden)]
+pub const fn is_persistable_type(ty: SqlType) -> bool {
   match ty {
     SqlType::Bool
     | SqlType::Bytea
     | SqlType::Char
     | SqlType::Name
     | SqlType::Int8
+    | SqlType::Int4
     | SqlType::Int2
     | SqlType::Regproc
     | SqlType::Regprocedure
@@ -159,6 +161,39 @@ pub(crate) const fn is_persistable_type(ty: SqlType) -> bool {
     _ => false,
   }
 }
+/// Whether a column type and its optional element type have a symmetric Row
+/// v2 codec.
+pub(crate) const fn is_persistable_column_type(ty: SqlType, elem: Option<SqlType>) -> bool {
+  if !is_persistable_type(ty) {
+    return false;
+  }
+  match elem {
+    Some(inner) => is_persistable_type(inner),
+    None => true,
+  }
+}
+
+/// Rejects column types without a symmetric Row v2 storage codec.
+pub(crate) fn require_persistable_column_type(
+  ty: SqlType,
+  elem: Option<SqlType>,
+) -> PgResult<()> {
+  if is_persistable_column_type(ty, elem) {
+    return Ok(());
+  }
+  let unsupported = match elem {
+    Some(inner) if !is_persistable_type(inner) => inner,
+    _ => ty,
+  };
+  Err(pg_error(
+    SQLSTATE_FEATURE_NOT_SUPPORTED,
+    format!(
+      "column type \"{}\" is not supported for storage",
+      unsupported.name()
+    ),
+  ))
+}
+
 /// Coerces one value to the storage representation of `col`.
 pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult<OwnedDatum> {
   if !is_persistable_type(col.pg_type) {
@@ -476,45 +511,6 @@ fn numeric_from_float(value: f64) -> PgResult<OwnedDatum> {
       SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
       format!("numeric value {value} is out of range"),
     )),
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use super::*;
-
-  #[test]
-  fn cidr_and_anyarray_are_persistable() {
-    assert!(is_persistable_type(SqlType::Cidr));
-    assert!(is_persistable_type(SqlType::AnyArray));
-  }
-
-  #[test]
-  fn persistable_arrays_have_persistable_element_types() {
-    for ty in SqlType::list() {
-      if !ty.is_array() || !is_persistable_type(ty) {
-        continue;
-      }
-      let elem = ty.array_element().expect("array type has element");
-      assert_ne!(elem, SqlType::AnyArray);
-      assert!(
-        is_persistable_type(elem),
-        "persistable array {ty:?} has unsupported element {elem:?}"
-      );
-    }
-  }
-
-  #[test]
-  fn unsupported_families_stay_rejected() {
-    for ty in [
-      SqlType::Point,
-      SqlType::AnyRange,
-      SqlType::Int4Range,
-      SqlType::Int4MultiRange,
-      SqlType::Int2Vector,
-    ] {
-      assert!(!is_persistable_type(ty), "{ty:?} must be rejected");
-    }
   }
 }
 

@@ -148,6 +148,12 @@ pub struct StartupParam<'a> {
 }
 
 impl<'a> StartupParam<'a> {
+  /// Parses and validates a NUL-terminated `StartupMessage` parameter body.
+  #[inline]
+  pub fn parse(body: &'a [u8]) -> Result<Self> {
+    parse_param(body)
+  }
+
   /// Iterates over parameters in wire order.
   pub fn iter(&self) -> impl Iterator<Item = (&'a str, &'a str)> + '_ {
     let mut part_iter = self.raw.split_terminator('\0');
@@ -187,6 +193,18 @@ impl<'a> StartupParam<'a> {
   #[inline]
   pub fn application_name(&self) -> Option<&'a str> {
     self.get("application_name")
+  }
+
+  /// Explicit `org` startup parameter.
+  #[inline]
+  pub fn org(&self) -> Option<&'a str> {
+    self.get("org")
+  }
+
+  /// `replication` mode requested by `pg_recvlogical` or a logical worker.
+  #[inline]
+  pub fn replication(&self) -> Option<&'a str> {
+    self.get("replication")
   }
 
   /// Whether no parameters are present.

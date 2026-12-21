@@ -1,6 +1,9 @@
 //! Cross-core invalidation fallback and bounded tombstone retention.
 
-use std::{error, time::{Duration, Instant}};
+use std::{
+  error,
+  time::{Duration, Instant},
+};
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::{CatalogInvalidation, SchemaFence};
@@ -14,11 +17,11 @@ use anydb_pg_engine::{
 use anydb_runtime::AnyDbConfig;
 use hio::{
   MockRuntime,
-  chan::{MAsyncRx, mpmc},
+  chan::{MAsyncRx, mpmc, oneshot},
   time::timeout,
 };
 
-use crate::support;
+use crate::{support, topology::run_mock_topology};
 
 type TestResult = Result<(), String>;
 
@@ -375,8 +378,67 @@ fn cold_org_filter_advances_node_watermark_without_stalling_active_cores() -> Te
   assert_eq!(coord.summary().map(|summary| summary.min1), Some(700));
   coord.set_org_interest(2, org_b, false);
   assert!(!coord.has_org_interest(2, org_b));
-  let (ack_tx, _ack_rx) = hio::chan::oneshot::channel::<()>();
+  let (ack_tx, _ack_rx) = oneshot::channel::<()>();
   coord.apply_report(CoreReport::OrgCacheInterestSync { ack_tx });
+  Ok(())
+}
+
+#[test]
+fn filtered_org_event_cannot_overtake_unconsumed_dispatched_invalidation() -> TestResult {
+  let mut coord = NodeCoordinator::new(4, Vec::new());
+  let org_a = OrgId::new(1);
+  let org_b = OrgId::new(2);
+  coord.set_org_interest(1, org_a, true);
+  assert_eq!(coord.summary().map(|summary| summary.min1), Some(0));
+
+  // Core 1 lags behind while the other cores have already consumed earlier
+  // control changes.
+  for core_idx in [0, 2, 3] {
+    coord.advance_watermark(core_idx, 50);
+  }
+  coord.advance_watermark(1, 50);
+
+  // org_a@100 is actually dispatched to interested core 1 but not consumed yet.
+  coord.advance_filtered_org_watermark(org_a, 100);
+  assert_eq!(
+    coord.summary().map(|summary| summary.min1),
+    Some(50),
+    "the interested core must ack the dispatched event itself"
+  );
+
+  // An unrelated cold-org event at 101 must not jump over core 1's hole at 100.
+  coord.advance_filtered_org_watermark(org_b, 101);
+  assert_eq!(
+    coord.summary().map(|summary| summary.min1),
+    Some(50),
+    "filtered advancement must preserve the dispatched prefix"
+  );
+
+  // A partial ack below the dispatched timestamp still leaves the hole open.
+  coord.advance_watermark(1, 99);
+  assert_eq!(coord.summary().map(|summary| summary.min1), Some(99));
+
+  // Acknowledging the dispatched prefix lets the staged filtered event apply.
+  coord.advance_watermark(1, 100);
+  assert_eq!(coord.summary().map(|summary| summary.min1), Some(101));
+  Ok(())
+}
+
+#[test]
+fn broadcast_dispatch_blocks_filtered_org_advancement_until_acked() -> TestResult {
+  let mut coord = NodeCoordinator::new(3, Vec::new());
+  let org_a = OrgId::new(1);
+  let org_b = OrgId::new(2);
+  coord.set_org_interest(1, org_a, true);
+  for core_idx in [0, 2] {
+    coord.advance_watermark(core_idx, 100);
+  }
+  coord.advance_watermark(1, 50);
+  coord.record_broadcast_dispatched(100);
+  coord.advance_filtered_org_watermark(org_b, 101);
+  assert_eq!(coord.summary().map(|summary| summary.min1), Some(50));
+  coord.advance_watermark(1, 100);
+  assert_eq!(coord.summary().map(|summary| summary.min1), Some(101));
   Ok(())
 }
 
@@ -396,7 +458,7 @@ fn four_core_org_routing_drops_cold_orgs_and_hits_only_active_cores() -> TestRes
     let source_tx = source_tx.clone();
     let ready_rx = ready_rx.clone();
     let ready_tx = ready_tx.clone();
-    let _boot_li = crate::topology::run_mock_topology(
+    let _boot_li = run_mock_topology(
       cfg,
       &stop_rx,
       &source_rx,

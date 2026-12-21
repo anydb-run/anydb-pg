@@ -135,6 +135,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         self.conn.flush().await?;
         Ok(Control::Continue)
       }
+      FeMessage::Sync => Ok(Control::Continue),
       FeMessage::Terminate => Ok(Control::Close),
       _ => {
         let diag = PgDiag::new(
