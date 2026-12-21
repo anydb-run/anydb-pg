@@ -86,9 +86,13 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let control = self.dispatch_frame_bytes(tag, payload, over).await?;
     let notified = self.send_notification_li()?;
     // A pipeline accumulates every response until `Sync`, `Flush` or the
-    // write threshold, so a multi-statement batch leaves in one write.
-    let coalesce = self.mode.is_coalescing() && self.conn.stream.pending_out() < RESULT_FLUSH_BYTES;
-    if notified || (!coalesce && self.conn.stream.buffered_in() == 0) {
+    // write threshold, so a multi-statement batch leaves in one write. Sync
+    // boundaries, error windows, copy transitions and a buffered-in fragment
+    // too short to hold a frame header must flush unconditionally.
+    let coalesce = self.mode.is_coalescing()
+      && self.conn.stream.pending_out() < RESULT_FLUSH_BYTES
+      && self.conn.stream.buffered_in() >= 5;
+    if notified || !coalesce {
       self.conn.flush().await?;
     }
     Ok(control)

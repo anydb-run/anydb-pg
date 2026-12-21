@@ -20,38 +20,61 @@ pub(super) struct PartitionBySpec {
 
 /// Converts a parsed `PARTITION BY` clause into its engine representation.
 ///
-/// Returns `None` when a key is an expression the partition scheme cannot
-/// model, matching the previous fallback that kept the table unpartitioned.
+/// Expression keys are rejected instead of silently degrading the table into
+/// an unpartitioned one.
 pub(super) fn partition_by_spec(
   arena: &AstArena<'_>,
   part: &PartitionBy,
-) -> Option<PartitionBySpec> {
+) -> PgResult<PartitionBySpec> {
   let strategy = match arena
     .list_slice(part.strategy)
     .first()
     .map(|&id| arena.node(id))
   {
     Some(Node::Ident(ident)) => ident.name.as_str().to_ascii_uppercase(),
-    _ => return None,
+    _ => {
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "partition key strategy is not supported",
+      ));
+    }
   };
+  if !matches!(strategy.as_str(), "RANGE" | "LIST" | "HASH") {
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      format!("partition strategy \"{strategy}\" is not supported"),
+    ));
+  }
   let mut key_name_li = Vec::with_capacity(part.key_li.len());
   for &node_id in arena.list_slice(part.key_li) {
     let Expr::ColumnRef { field_li, .. } = arena.expr(ExprAstId(node_id.0)) else {
-      return None;
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "partition key expressions are not supported",
+      ));
     };
     let [ident_id] = arena.list_slice(*field_li) else {
-      return None;
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "partition key expressions are not supported",
+      ));
     };
     let Node::Ident(ident) = arena.node(*ident_id) else {
-      return None;
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "partition key expressions are not supported",
+      ));
     };
     key_name_li.push(ident.name.as_str().to_owned());
   }
   if key_name_li.is_empty() {
-    return None;
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "partition key list is empty",
+    ));
   }
   let modulus = part.modulus.and_then(|expr| expr_u32(arena, expr));
-  Some(PartitionBySpec {
+  Ok(PartitionBySpec {
     strategy,
     key_name_li,
     modulus,

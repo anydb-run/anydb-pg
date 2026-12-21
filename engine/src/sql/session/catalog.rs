@@ -1,8 +1,17 @@
 //! Per-session catalog snapshot construction.
 
-use anydb_base::{DatabaseId, OrgId};
+use anydb_base::{DatabaseId, OrgId, tso_physical_ms};
 
 use super::*;
+
+/// Whether the active statement text mentions `pg_replication_slots`.
+fn sql_reads_replication_slots(sql: &str) -> bool {
+  const NEEDLE: &[u8] = b"pg_replication_slots";
+  sql
+    .as_bytes()
+    .windows(NEEDLE.len())
+    .any(|window| window.eq_ignore_ascii_case(NEEDLE))
+}
 
 impl<B: KvClient> EmbedSqlSession<B> {
   pub(crate) async fn catalog_snapshot(
@@ -120,29 +129,51 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .collect();
     let db_oid = database.pg_oid;
     let db_name = database.name.to_string();
-    let replication_slot_li = self
-      .engine
-      .repl_backend(org_id.get(), db_id.get())
-      .list_repl_slot_li()
-      .await
-      .map_err(store_diag)?
-      .into_iter()
-      .map(|slot| ReplicationSlotMeta {
-        name: slot.name,
-        plugin: slot.plugin,
-        slot_type: String::from("logical"),
-        datoid: db_oid,
-        database: Some(db_name.clone()),
-        temporary: slot.temporary,
-        active: slot.lease_owner != 0,
-        active_pid: None,
-        restart_lsn: slot.restart_lsn,
-        confirmed_flush_lsn: slot.confirmed_flush_lsn,
-        two_phase: slot.two_phase,
-        failover: slot.failover,
-        inactive_since: None,
-      })
-      .collect();
+    // Slot rows live in a separate keyspace, so ordinary catalog rebuilds
+    // must not pay a TSO plus scan for them. Only materialize them when the
+    // active statement actually reads `pg_replication_slots`.
+    let needs_slots = {
+      let pid = u32::try_from(self.backend_pid()).unwrap_or(0);
+      self
+        .engine
+        .cluster
+        .activity_map
+        .borrow()
+        .get(&pid)
+        .is_some_and(|activity| sql_reads_replication_slots(activity.query.as_str()))
+    };
+    let replication_slot_li = if needs_slots {
+      let slot_li = self
+        .engine
+        .repl_backend(org_id.get(), db_id.get())
+        .list_repl_slot_li()
+        .await
+        .map_err(store_diag)?;
+      let now_ms = tso_physical_ms(self.engine.store.tso.tso().await.map_err(store_diag)?);
+      slot_li
+        .into_iter()
+        .map(|slot| {
+          let active = slot.is_live(now_ms);
+          ReplicationSlotMeta {
+            name: slot.name,
+            plugin: slot.plugin,
+            slot_type: String::from("logical"),
+            datoid: db_oid,
+            database: Some(db_name.clone()),
+            temporary: slot.temporary,
+            active,
+            active_pid: None,
+            restart_lsn: slot.restart_lsn,
+            confirmed_flush_lsn: slot.confirmed_flush_lsn,
+            two_phase: slot.two_phase,
+            failover: slot.failover,
+            inactive_since: None,
+          }
+        })
+        .collect()
+    } else {
+      Vec::new()
+    };
     let built_epoch = self.engine.db_epoch(org_id, db_id);
     let mut built = self.engine.build_catalog_snapshot(
       org_id,
@@ -189,5 +220,21 @@ impl<B: KvClient> EmbedSqlSession<B> {
       self.engine.prune_plan_cache(org_id, db_id);
     }
     Ok(built)
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::sql_reads_replication_slots;
+
+  #[test]
+  fn replication_slot_needle_is_case_insensitive() {
+    assert!(sql_reads_replication_slots(
+      "SELECT * FROM PG_CATALOG.pg_replication_slots"
+    ));
+    assert!(!sql_reads_replication_slots("SELECT 1"));
+    assert!(!sql_reads_replication_slots(
+      "SELECT * FROM pg_replication_slot"
+    ));
   }
 }

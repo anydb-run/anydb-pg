@@ -276,6 +276,14 @@ impl<B: KvClient> EmbedSqlSession<B> {
     };
     self.check_read_only_plan(&entry.plan)?;
     let mut param_li = Self::coerce_execute_params(&entry.plan, arg_datum_li)?;
+    if let Err(diag) = pinned(|| self.acquire_sql_table_locks(&entry.trimmed_sql, budget)).await {
+      if self.txn.state == TransactionStatus::InTransaction {
+        let _ = pinned(|| self.abort_statement()).await;
+      }
+      return self
+        .finish_statement_locks(TimeoutBudget::empty(), Err(diag))
+        .await;
+    }
     let retry_param_li = param_li.clone();
     let mut outcome = self
       .run_plan_cancellable(PlanRunReq {
@@ -318,7 +326,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         })
         .await;
     }
-    outcome
+    self.finish_statement_locks(budget, outcome).await
   }
 
   /// Drops the named portal entries and any streaming cursors they hold.

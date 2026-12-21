@@ -14,6 +14,24 @@ use crate::{
   tier2::{HioSpill, StmtTriggerReq},
 };
 
+/// Synthetic snapshot-row namespace of one table's pending truncate flags.
+const TRUNCATE_MARKER_PREFIX: &str = "__anydb_truncate__";
+
+/// Raw catalog key carrying the latest truncate flags of one logical table.
+pub(crate) fn truncate_marker_key(org_id: u64, db_id: u64, table_id: u64) -> Vec<u8> {
+  anydb_catalog::repl_snapshot_key(
+    org_id,
+    db_id,
+    &format!("{TRUNCATE_MARKER_PREFIX}{table_id}"),
+  )
+}
+
+/// Encodes the cascade and restart-identity flags of one truncate.
+pub(crate) fn encode_truncate_marker(cascade: bool, restart_identity: bool) -> [u8; 2] {
+  let flags = u8::from(cascade) | (u8::from(restart_identity) << 1);
+  [1, flags]
+}
+
 /// One logical relation participating in a `TRUNCATE` target set.
 struct TruncateTarget {
   meta: TableMeta,
@@ -330,8 +348,22 @@ pub(crate) async fn exec_truncate<B: KvClient>(
     .ddl_executor()
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   let mut updated_meta_li = Vec::with_capacity(exec_li.len());
+  let marker = encode_truncate_marker(trunc.cascade, trunc.restart_identity);
   for meta in exec_li {
     let old_meta = meta.clone();
+    // Publish the truncate flags before the descriptor swap so a publisher
+    // observing the new physical identity never races the marker write.
+    let marker_key = truncate_marker_key(
+      auth.org_id.get(),
+      auth.db_id.get(),
+      meta.table_id.get(),
+    );
+    engine
+      .catalog
+      .kv
+      .put_raw(&marker_key, &marker, budget)
+      .await
+      .map_err(store_diag)?;
     let outcome = executor
       .truncate_table(&meta, budget)
       .await

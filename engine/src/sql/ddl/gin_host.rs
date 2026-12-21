@@ -5,7 +5,10 @@
 //! them on a dedicated auxiliary transaction before the executor marks the
 //! descriptor `Public`.
 
-use anydb_base::{ColId, DatabaseId, IndexId, OrgId, OwnedDatum, ScopeId, TimeoutKind};
+use anydb_base::{
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, ScopeId, TimeoutKind, cas_backoff_wait,
+};
+use anydb_catalog::is_cas_conflict;
 use anydb_ddl::{Error as DdlError, GinBackfillHost, GinPage, Result as DdlResult};
 use anydb_fts::{GinConfig, GinDocAlloc, GinDocKey, GinWriteKey, ShardedGin, TiKvGinStore};
 use anydb_fts_core::{TsConfig, TsVector, parse_or_tokenize_vector};
@@ -14,6 +17,9 @@ use anydb_runtime::Error as EmbedError;
 use hio::sync::AbortToken;
 
 use crate::engine::EngineCtx;
+
+/// Conditional-update attempts of one GIN page against concurrent DML.
+const GIN_PAGE_RETRY_MAX: u32 = 16;
 
 /// Catalog and clock facts of one GIN build.
 pub(super) struct EmbedGinCfg {
@@ -93,6 +99,18 @@ fn embed_err(err: EmbedError) -> DdlError {
   }
 }
 
+/// Whether one DDL host error is an optimistic conflict.
+fn gin_conflict(err: &DdlError) -> bool {
+  match err {
+    DdlError::Kv(kv) => is_cas_conflict(kv),
+    DdlError::Store(store) => matches!(
+      store.as_ref(),
+      anydb_store::Error::Kv(kv) if is_cas_conflict(kv)
+    ),
+    _ => false,
+  }
+}
+
 impl<A: GinDocAlloc, B: KvClient> GinBackfillHost for EmbedGinHost<'_, A, B> {
   fn validate(&self) -> DdlResult<()> {
     // A non-registrable GIN family (`jsonb`, partition child) has no text
@@ -131,42 +149,77 @@ impl<A: GinDocAlloc, B: KvClient> GinBackfillHost for EmbedGinHost<'_, A, B> {
     // Postings must be durable before the executor publishes `Public`, so the
     // host owns and commits its own transaction instead of borrowing the
     // statement one.
-    let mut txn = self
-      .engine
-      .begin_aux_txn_with_owner(budget, self.owner)
-      .await
-      .map_err(embed_err)?;
-    txn.track_sidecar_prefix(gin.key().prefix());
-    let keyspace_id = txn.keyspace_id();
-    let mut store = TiKvGinStore::new(&mut txn);
-    let mut applied = 0;
-    for (key, value) in page.row_li {
-      let handle = page.store.decode_row_handle(key)?;
-      let value_li =
-        page
-          .store
-          .decode_projected(value, &[col_id], anydb_store::RowKeyAad::new(keyspace_id, key))?;
-      if let Some(OwnedDatum::Text(text)) = value_li.first() {
-        // Expression indexes tokenize raw text; a stored `tsvector` column
-        // already holds a serialized vector to parse.
-        let vector = if self.expression {
-          TsVector::from_text(text.as_str(), tokenizer)
-        } else {
-          parse_or_tokenize_vector(text.as_str(), tokenizer)
-        };
-        gin
-          .insert(&mut store, self.alloc, write, &handle, &vector)
-          .await?;
+    let mut attempt = 0_u32;
+    loop {
+      let result: DdlResult<()> = async {
+        let mut txn = self
+          .engine
+          .begin_aux_txn_with_owner(budget, self.owner)
+          .await
+          .map_err(embed_err)?;
+        txn.track_sidecar_prefix(gin.key().prefix());
+        let keyspace_id = txn.keyspace_id();
+        let mut row_li = Vec::with_capacity(page.row_li.len());
+        for (key, snapshot) in page.row_li {
+          // Validate the main row at this transaction's snapshot and stage a
+          // same-value write as a conflict fence: either a concurrent DML
+          // commits before us (write conflict, retried) or observes our
+          // commit and maintains the index from the newer row.
+          let Some(current) = txn.get(key).await? else {
+            continue;
+          };
+          if current.as_slice() != snapshot.as_slice() {
+            continue;
+          }
+          let handle = page.store.decode_row_handle(key)?;
+          let value_li = page.store.decode_projected(
+            &current,
+            &[col_id],
+            anydb_store::RowKeyAad::new(keyspace_id, key),
+          )?;
+          let vector = match value_li.first() {
+            Some(OwnedDatum::Text(text)) => {
+              // Expression indexes tokenize raw text; a stored `tsvector`
+              // column already holds a serialized vector to parse.
+              Some(if self.expression {
+                TsVector::from_text(text.as_str(), tokenizer)
+              } else {
+                parse_or_tokenize_vector(text.as_str(), tokenizer)
+              })
+            }
+            _ => None,
+          };
+          if let Some(vector) = vector {
+            row_li.push((handle, vector));
+            txn.put(key, &current)?;
+          }
+        }
+        {
+          let mut store = TiKvGinStore::new(&mut txn);
+          for (handle, vector) in &row_li {
+            gin
+              .insert(&mut store, self.alloc, write, handle, vector)
+              .await?;
+          }
+        }
+        let outcome = txn.commit().await?;
+        self.engine.record_sidecar_usage(
+          OrgId::new(self.org_id),
+          DatabaseId::new(self.db_id),
+          &outcome.usage,
+          outcome.commit_ts,
+        );
+        Ok(())
       }
-      applied += 1;
+      .await;
+      match result {
+        Ok(()) => return Ok(page.row_li.len()),
+        Err(err) if gin_conflict(&err) && attempt + 1 < GIN_PAGE_RETRY_MAX => {
+          cas_backoff_wait(attempt, budget).await?;
+          attempt = attempt.saturating_add(1);
+        }
+        Err(err) => return Err(err),
+      }
     }
-    let outcome = txn.commit().await?;
-    self.engine.record_sidecar_usage(
-      OrgId::new(self.org_id),
-      DatabaseId::new(self.db_id),
-      &outcome.usage,
-      outcome.commit_ts,
-    );
-    Ok(applied)
   }
 }

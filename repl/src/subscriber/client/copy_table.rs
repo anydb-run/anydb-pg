@@ -4,16 +4,36 @@ use core::{result::Result as CoreResult, str::from_utf8};
 
 use anydb_pg_proto::COLUMN_FLAG_PART_OF_KEY;
 
-use super::{PgReplSubscriber, PublishedRowFilter, PublishedTable};
+use super::{PgReplSubscriber, PublishedRowFilter, PublishedTable, SlotCreated};
 use crate::{
   error::{Error, Result},
+  snapshot::SnapshotAction,
   subscriber::{
     copy::{BinaryCopyParser, CopyBatch, TextCopyParser},
     decode::{InboundColumn, InboundRelation, InboundSink, error_text, quote_ident, resolve_wire_type, text},
   },
 };
 
+
 impl PgReplSubscriber {
+  /// Creates the remote logical slot with an exported snapshot and imports
+  /// that exact snapshot into the already-open snapshot transaction.
+  ///
+  /// The slot's consistent point and every initial `COPY` then read the same
+  /// timestamp `T2`, so rows committed between `BEGIN` and slot creation are
+  /// neither lost nor replayed twice.
+  pub async fn create_exported_slot_use_snapshot(
+    &mut self,
+    slot_name: &str,
+  ) -> Result<SlotCreated> {
+    let created = self.create_replication_slot(SnapshotAction::Export).await?;
+    let escaped = slot_name.replace('\'', "''");
+    self
+      .query(&format!("SET TRANSACTION SNAPSHOT '{escaped}'"))
+      .await?;
+    Ok(created)
+  }
+
   /// Discovers published tables and all of their publication row filters.
   ///
   /// Every row must carry the `rowfilter` field: SQL `NULL` proves the table

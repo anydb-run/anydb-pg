@@ -597,8 +597,7 @@ pub(super) const fn needs_derived_oid(kind: CatalogKind) -> bool {
 pub(super) fn is_table_catalog(kind: CatalogKind) -> bool {
   matches!(
     kind,
-    CatalogKind::Attribute
-      | CatalogKind::Index
+    CatalogKind::Index
       | CatalogKind::IndexView
       | CatalogKind::Constraint
       | CatalogKind::AttrDef

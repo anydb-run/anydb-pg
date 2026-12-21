@@ -17,6 +17,7 @@ use anydb_pg_err::{SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN};
 use anydb_pg_parser::{Alias, Expr, ExprAstId, Node, NodeList, Parsed, Stmt, StmtId};
 use anydb_pg_proto::{FormatCode, TransactionStatus};
 use anydb_plan::ViewMeta;
+use anydb_sql_dialect::PgDialect;
 use anydb_trigger::{Event, Level, RowImage, Timing, TriggerSet};
 use hio::sync::Mutex;
 use hio_sync::AbortToken;
@@ -442,8 +443,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let from_sql = if query_sql.is_empty() || entry.meta.col_li.is_empty() {
       format!(
         "{}.{}",
-        quote_ident(&schema_name),
-        quote_ident(entry.meta.name.as_str())
+        anydb_gen::quote_ident::<PgDialect>(&schema_name),
+        anydb_gen::quote_ident::<PgDialect>(entry.meta.name.as_str())
       )
     } else {
       // Read rows through the view definition so the internal row fetch does
@@ -453,10 +454,13 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .meta
         .col_li
         .iter()
-        .map(|col| quote_ident(col.name.as_str()))
+        .map(|col| anydb_gen::quote_ident::<PgDialect>(col.name.as_str()))
         .collect::<Vec<_>>()
         .join(", ");
-      format!("({query_sql}) AS {}({col_sql})", quote_ident(alias_name))
+      format!(
+        "({query_sql}) AS {}({col_sql})",
+        anydb_gen::quote_ident::<PgDialect>(alias_name)
+      )
     };
     Some(ResolvedView {
       entry_meta: entry.meta.clone(),
@@ -523,20 +527,6 @@ fn view_table_meta(
     force_rls: false,
     owner,
   }
-}
-
-/// Quotes one identifier for generated SQL.
-fn quote_ident(name: &str) -> String {
-  let mut out = String::with_capacity(name.len() + 2);
-  out.push('"');
-  for ch in name.chars() {
-    if ch == '"' {
-      out.push('"');
-    }
-    out.push(ch);
-  }
-  out.push('"');
-  out
 }
 
 /// Collects identifier parts from a qualified relation list.

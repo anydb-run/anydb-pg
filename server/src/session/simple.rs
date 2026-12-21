@@ -2,7 +2,7 @@
 
 use anydb_pg_proto::{SimpleStreamChunk, SimpleStreamStart};
 
-use super::{wire_mode::WireMode, *};
+use super::*;
 
 /// Outcome of opening the implicit transaction of a simple batch.
 enum BatchStart {
@@ -17,7 +17,13 @@ enum BatchStart {
 impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Executes one `SimpleQuery` message.
   pub(super) async fn simple_query(&mut self, sql: &str) -> Result<Control> {
-    self.mode = WireMode::Idle;
+    let sync = self.mode.take_sync();
+    if sync.batch {
+      if let Err(diag) = self.session.sync(sync.commit).await {
+        encode::send_error(&mut self.conn, &diag)?;
+      }
+      self.sync_txn();
+    }
     let mut split = query::SimpleSplitter::new(sql);
     let first = match split.next_fragment() {
       Ok(frag) => frag,
@@ -246,6 +252,7 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
             ExecOutput::CopyIn { .. } => {
               self.mode.enter_copy_in(false);
               self.copy_budget = Some(budget);
+              self.conn.flush().await?;
               self.refresh_timeout();
               self.sync_txn();
               return Ok(Control::StopBatch);

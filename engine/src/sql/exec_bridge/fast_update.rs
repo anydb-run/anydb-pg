@@ -120,6 +120,10 @@ impl PointUpdateFastPlan {
         .tier2
         .is_partitioned(meta.org_id, meta.db_id, meta.table_id)
       || engine
+        .tier2
+        .parent_of_child(auth.org_id, auth.db_id, meta.table_id)
+        .is_some()
+      || engine
         .catalog
         .dir
         .borrow()

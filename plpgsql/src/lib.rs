@@ -16,12 +16,10 @@
 //! routine path.
 
 mod ast;
-mod cache;
 mod call;
 mod compile;
 mod error;
 mod host;
-mod inline;
 mod ir;
 mod lex;
 mod parse;
@@ -32,12 +30,10 @@ pub use ast::{
   BlockAst, ExprAst, ExprKind, FunctionAst, FunctionKind, ParamAst, ParamMode, RaiseLevel,
   RaiseOption, ReturnAst, SqlAst, SqlPiece, Stmt, Volatility,
 };
-pub use cache::{FnCache, key_for_oid, key_for_source};
 pub use call::{CallCfg, CallResult, Record, TriggerCtx};
 pub use compile::compile_function;
 pub use error::{Error, Result, condition_sqlstate, is_txn_failure, sqlstate_match};
 pub use host::{Notice, NoticeLevel, notice_level};
-pub use inline::{CallGraph, FnProfile, InlineBlocker, InlineEligibility};
 pub use ir::{CompiledFunction, OutCol, ParamDef, RetKind};
 pub use parse::{parse_body, parse_do, parse_function};
 pub use run::{invoke_async, invoke_do_async, invoke_trigger_async};

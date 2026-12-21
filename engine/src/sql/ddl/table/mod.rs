@@ -104,7 +104,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
     resolved
   };
   let part_clause = match &def.partition {
-    Some(TablePartition::By(part_by)) => partition_by_spec(arena, part_by),
+    Some(TablePartition::By(part_by)) => Some(partition_by_spec(arena, part_by)?),
     _ => None,
   };
   let mut parsed = if def.query.is_some() {

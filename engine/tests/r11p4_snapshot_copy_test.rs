@@ -608,19 +608,21 @@ async fn r11p4_initial_copy_reuses_slot_transaction_snapshot() -> io::Result<()>
       "copy must complete before the snapshot transaction commits"
     );
     assert!(
-      log[create_idx].contains("SNAPSHOT 'use'"),
-      "self-created slot must reuse the transaction snapshot: {}",
+      log[create_idx].contains("SNAPSHOT 'export'"),
+      "slot creation must export the snapshot for the copy transaction: {}",
       log[create_idx]
     );
+    let snapshot_idx = log
+      .iter()
+      .position(|query| query.starts_with("SET TRANSACTION SNAPSHOT"))
+      .ok_or_else(|| io::Error::other("missing snapshot import"))?;
     assert!(
-      !log.iter().any(|query| query.contains("SNAPSHOT 'export'")),
-      "exported snapshots are invalidated by the next command on the connection"
+      create_idx < snapshot_idx && snapshot_idx < copy_idx,
+      "the copy transaction must import the slot snapshot before COPY"
     );
     assert!(
-      !log
-        .iter()
-        .any(|query| query.contains("SET TRANSACTION SNAPSHOT")),
-      "snapshot must not be re-imported on the same connection"
+      !log.iter().any(|query| query.contains("SNAPSHOT 'use'")),
+      "SNAPSHOT 'use' cannot read the publisher session snapshot"
     );
     Ok::<(), Box<dyn error::Error>>(())
   }

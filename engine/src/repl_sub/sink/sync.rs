@@ -3,11 +3,19 @@
 use core::result::Result as StdResult;
 
 use anydb_kv::KvClient;
+use anydb_store::TableStore;
 
 use super::{
   EmbedInboundSink, InboundRelation, PendingCommit, ReplError, ReplResult, pending_commit_key,
 };
-use crate::engine::{SubTablePhase, SubscriptionSyncState};
+use super::pending::PendingResolution;
+use crate::{
+  engine::{SubTablePhase, SubscriptionSyncState},
+  sql::{
+    dml_host::scan::TablePageCursor,
+    exec_bridge::handle_col,
+  },
+};
 
 /// Key suffix of one table's durable initial-copy batch cursor.
 const COPY_CURSOR_SUFFIX: &[u8] = b"copy";
@@ -215,7 +223,9 @@ impl<B: KvClient> EmbedInboundSink<B> {
       );
     }
     if self.pending_commit.is_some() {
-      if !self.resolve_pending_with_sync(sync_raw.as_deref()).await? {
+      if self.resolve_pending_with_sync(sync_raw.as_deref()).await?
+        == PendingResolution::Undetermined
+      {
         return Ok(None);
       }
       return Ok(Some(
@@ -306,6 +316,87 @@ impl<B: KvClient> EmbedInboundSink<B> {
     {
       ctx.pending = ctx.pending.saturating_add(1);
     }
+  }
+
+  /// Clears every partially copied table and its durable cursor before recopy.
+  ///
+  /// A failed initial copy may have committed earlier batches durably. Recreating
+  /// the slot without removing those rows makes the retry collide on primary
+  /// keys, so the reset and the cursor deletion commit in one transaction.
+  pub async fn reset_initial_copy(&mut self) -> ReplResult<()> {
+    let mut target_li: Vec<(String, String)> = self
+      .sub_sync
+      .as_ref()
+      .map(|ctx| {
+        ctx
+          .committed
+          .table_li
+          .iter()
+          .map(|entry| (entry.schema.clone(), entry.table.clone()))
+          .collect()
+      })
+      .unwrap_or_default();
+    if let Some(copy) = &self.copy_ctx
+      && !target_li
+        .iter()
+        .any(|(schema, table)| schema == &copy.schema && table == &copy.table)
+    {
+      target_li.push((copy.schema.clone(), copy.table.clone()));
+    }
+    let sync_key = self.sync_key();
+    let mut txn = self.begin_txn(self.txn_source).await?;
+    let outcome: ReplResult<()> = async {
+      for (schema, table) in &target_li {
+        if let Some(key) = &sync_key {
+          let cursor_key = copy_cursor_key(key, schema, table);
+          txn
+            .delete(&cursor_key)
+            .map_err(|err| ReplError::Backend(err.to_string()))?;
+        }
+        let meta = {
+          let dir = self.dir.borrow();
+          let Some(schema_entry) = dir.schema(self.org_id, self.db_id, schema) else {
+            continue;
+          };
+          dir
+            .table_in(self.org_id, self.db_id, schema_entry.schema_id, table)
+            .map(|entry| entry.meta.clone())
+        };
+        let Some(meta) = meta else {
+          continue;
+        };
+        let store = TableStore::new(meta.clone(), handle_col(&meta))
+          .map_err(|err| ReplError::Hook(err.to_string()))?;
+        let mut cursor = TablePageCursor::new();
+        loop {
+          let Some(page) = cursor
+            .next_page(&mut txn, &store, &[])
+            .await
+            .map_err(|err| ReplError::Hook(err.message.to_string()))?
+          else {
+            break;
+          };
+          for (handle, _) in page {
+            store
+              .delete(&mut txn, &handle)
+              .await
+              .map_err(|err| ReplError::Hook(err.to_string()))?;
+          }
+        }
+      }
+      Ok(())
+    }
+    .await;
+    if let Err(err) = outcome {
+      let _ = txn.rollback().await;
+      return Err(err);
+    }
+    txn
+      .commit()
+      .await
+      .map_err(|err| ReplError::Backend(err.to_string()))?;
+    self.reset_subscription_sync();
+    Ok(())
   }
 
   /// Drops pending initial-copy rows when their batch rolls back.

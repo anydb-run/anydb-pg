@@ -8,7 +8,8 @@ use anydb_pg_server::{
   notify::{
     KvPair, NOTIFY_CHANNEL_MAX, NOTIFY_PAYLOAD_MAX, Notification, NotifyBuffer, NotifyLogStore,
     NotifyLogWrite, NotifySender, commit_buffer, decode_notification_tag,
-    encode_notification_tagged, gc_before_bucket, notify_log_key, notify_scan_bound,
+    encode_notification_tagged, gc_before_bucket, gc_expired_page, notify_log_key,
+    notify_scan_bound,
     parse_notify_log_key,
   },
 };
@@ -35,11 +36,17 @@ const fn sender(pid: u32) -> NotifySender {
 #[derive(Default)]
 struct MemLog {
   map: BTreeMap<Vec<u8>, Vec<u8>>,
+  page_cap: Option<usize>,
 }
 
 impl MemLog {
   fn new() -> Self {
     Self::default()
+  }
+
+  fn with_page_cap(mut self, page_cap: usize) -> Self {
+    self.page_cap = Some(page_cap);
+    self
   }
 
   fn len(&self) -> usize {
@@ -69,6 +76,7 @@ impl NotifyLogStore for MemLog {
       return Ok(Vec::new());
     }
     let take = limit as usize;
+    let take = self.page_cap.map_or(take, |cap| take.min(cap));
     let row_li = if end.is_empty() {
       self
         .map
@@ -260,6 +268,60 @@ fn durable_log_is_isolated_by_org_and_database() -> Result<(), Box<dyn StdError>
     assert_eq!(parsed.bucket, 2);
     Ok::<(), Box<dyn StdError>>(())
   })
+}
+
+#[test]
+fn gc_short_pages_do_not_truncate_notify_log() {
+  let rt = MockRuntime::new().expect("mock runtime");
+  rt.block_on(async {
+    let mut buffer = NotifyBuffer::new();
+    let mut log = MemLog::new().with_page_cap(1);
+    for bucket in 1..=3_u64 {
+      buffer.notify("chan", "old").expect("old");
+      commit_buffer(
+        &mut buffer,
+        &mut log,
+        ORG,
+        DB,
+        tso(bucket * 60_000),
+        sender(1),
+      )
+      .expect("commit");
+    }
+    assert_eq!(
+      gc_before_bucket(&mut log, ORG, DB, 4).await.expect("gc"),
+      3
+    );
+    assert!(log.is_empty());
+
+    let mut log = MemLog::new().with_page_cap(1);
+    for bucket in 1..=3_u64 {
+      buffer.notify("chan", "old").expect("old");
+      commit_buffer(
+        &mut buffer,
+        &mut log,
+        ORG,
+        DB,
+        tso(bucket * 60_000),
+        sender(1),
+      )
+      .expect("commit");
+    }
+    let mut cursor = None;
+    let mut deleted = 0_usize;
+    loop {
+      let (page_deleted, next) = gc_expired_page(&mut log, 4, cursor.as_deref(), 4)
+        .await
+        .expect("expired page");
+      deleted += page_deleted;
+      if next.is_none() {
+        break;
+      }
+      cursor = next;
+    }
+    assert_eq!(deleted, 3);
+    assert!(log.is_empty());
+  });
 }
 
 #[test]

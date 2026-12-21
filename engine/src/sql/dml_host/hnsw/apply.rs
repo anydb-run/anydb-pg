@@ -279,7 +279,8 @@ impl<B: KvClient> MarkerSyncCx<'_, B> {
         None => MarkerAction::Tombstone,
       };
       let marker_mutation = MutationEntry::delete(&marker_key).with_assertion(Assertion::Exist);
-      let flush_after = matches!(&action, MarkerAction::Put(_));
+      // A tombstone must also flush the merge queue so deleted graph rows and
+      // their mappings are retired instead of lingering forever.
       let result = match action {
         MarkerAction::Put(vector) => match index.bind_node_at(handle, start_ts, budget).await {
           Ok(node) => {
@@ -309,7 +310,7 @@ impl<B: KvClient> MarkerSyncCx<'_, B> {
         },
       };
       match result {
-        Ok(()) => return Ok(flush_after),
+        Ok(()) => return Ok(true),
         Err(err) if is_marker_conflict(&err) && attempt + 1 < MARKER_RETRY_MAX => {
           wait_marker_retry(attempt, budget).await?;
         }
@@ -499,7 +500,7 @@ impl HnswBuffer {
     let (start_ts, early) = start_early;
     let result = if early {
       let intent_byte = pending.borrow().intent_byte.get();
-      flush_hnsw_intent_ts(engine, usage, intent_byte, budget).await
+      flush_hnsw_intent_ts(engine, usage, intent_byte, start_ts, budget).await
     } else {
       flush_hnsw(engine, pending, usage, Some(start_ts), budget).await
     };

@@ -166,7 +166,12 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
     let now_ms = tso_physical_ms(tso);
     let snapshot_ts = match req.option.snapshot {
       SnapshotAction::Nothing => 0,
-      SnapshotAction::Use | SnapshotAction::Export => tso,
+      SnapshotAction::Use => {
+        return Err(Error::Unsupported(
+          "SNAPSHOT 'use' is unavailable on this connection; use SNAPSHOT 'export' with SET TRANSACTION SNAPSHOT",
+        ));
+      }
+      SnapshotAction::Export => tso,
     };
     let key = slot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name);
     let mut state = SlotState::new(name, req.plugin.as_ref(), LsnTsoCodec::end_lsn(tso));
@@ -315,16 +320,19 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
       .slot_name
       .as_deref()
       .ok_or_else(|| Error::Syntax("START_REPLICATION requires SLOT".into()))?;
+    let publication_name_li = req
+      .option
+      .publication_li
+      .iter()
+      .map(|name| name.as_ref().to_owned())
+      .collect::<Vec<_>>();
+    self
+      .backend
+      .set_publication_name_li(&publication_name_li)
+      .await?;
     let publication_oid_li = self
       .backend
-      .publication_oid_li(
-        &req
-          .option
-          .publication_li
-          .iter()
-          .map(|name| name.as_ref().to_owned())
-          .collect::<Vec<_>>(),
-      )
+      .publication_oid_li(&publication_name_li)
       .await?;
     let version = req.option.proto_version;
     // `pgoutput` gates each optional message family on the negotiated version.

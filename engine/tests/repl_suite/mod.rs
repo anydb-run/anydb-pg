@@ -93,4 +93,5 @@ mod r9p7_sub_state;
 mod r9p7b_hnsw_sync;
 mod r11p3_stream_disconnect;
 mod r11p12_undetermined_commit;
+mod r31p28_publisher;
 mod repl_trigger;

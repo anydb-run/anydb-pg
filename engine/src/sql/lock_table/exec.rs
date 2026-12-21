@@ -25,7 +25,7 @@ use super::{
     *,
   },
   collect::statement_lock_reqs,
-  state::{TableLockKey, local_add_mode, local_has_mode, mode_rank},
+  state::{TableLockKey, local_add_mode, local_has_mode, local_record_weak_lock, mode_rank},
 };
 use crate::{
   engine::{
@@ -188,6 +188,9 @@ async fn acquire_lock<B: KvClient>(
     match outcome {
       TableLockAcquire::Acquired => {
         local_add_mode(engine_key, session, key, mode, epoch);
+        if mode >= mode_rank(TableLockMode::Share) {
+          bump_strong_lock_version(engine, org_id, db_id, table_id, budget).await?;
+        }
         return Ok(());
       }
       TableLockAcquire::Conflict => {
@@ -196,6 +199,66 @@ async fn acquire_lock<B: KvClient>(
         }
         wait_for_wake(&wake, lock_epoch, budget, cancel, rel_name).await?;
       }
+    }
+  }
+}
+
+/// Advances the target table descriptor version and waits for cluster
+/// convergence before a strong table lock is granted.
+async fn bump_strong_lock_version<B: KvClient>(
+  engine: &EngineCtx<B>,
+  org_id: u64,
+  db_id: u64,
+  table_id: u64,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let meta = engine
+    .catalog
+    .dir
+    .borrow()
+    .table_by_id(
+      anydb_base::OrgId::new(org_id),
+      anydb_base::DatabaseId::new(db_id),
+      anydb_base::TableId::new(table_id),
+    )
+    .map(|entry| entry.meta.clone());
+  let Some(meta) = meta else {
+    return Ok(());
+  };
+  if meta.temporary {
+    return Ok(());
+  }
+  let Ok(executor) = engine.ddl_executor() else {
+    return Ok(());
+  };
+  match executor.alter_table(&meta, budget).await {
+    Ok(outcome) => {
+      if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
+        meta.org_id,
+        meta.db_id,
+        meta.schema_id,
+        meta.name.as_str(),
+      ) {
+        slot.meta.table_version = outcome.table_version;
+      }
+      engine.evict_table_store(&meta);
+      engine
+        .lease
+        .schema_validator
+        .apply_invalidation(anydb_catalog::CatalogInvalidation::Table {
+          org_id,
+          db_id,
+          schema_id: meta.schema_id.get(),
+          table_id,
+          new_epoch: outcome.commit_ts,
+        });
+      Ok(())
+    }
+    // A stale local descriptor means another writer already advanced the
+    // version, which already fences stale weak-lock transactions.
+    Err(err) => {
+      log::debug!("strong table lock version bump skipped: {err}");
+      Ok(())
     }
   }
 }
@@ -470,6 +533,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
         && let Some((_, rel_name, _)) = req_li.first()
       {
         return Err(lock_timeout_diag(kind, rel_name));
+      }
+      if !autocommit_read_only {
+        for (key, _, _) in &req_li {
+          local_record_weak_lock(engine_key, session, *key);
+        }
       }
       return Ok(());
     }

@@ -131,6 +131,10 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         self.sync_txn();
         self.finish_copy_in_error(extended)
       }
+      FeMessage::Flush => {
+        self.conn.flush().await?;
+        Ok(Control::Continue)
+      }
       FeMessage::Terminate => Ok(Control::Close),
       _ => {
         let diag = PgDiag::new(

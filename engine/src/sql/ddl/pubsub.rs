@@ -6,6 +6,7 @@ use super::{
   context::DdlCtx,
   parse_util::{
     apply_subscription_opt, collect_ident_list, collect_pub_table_name_li, node_list_name,
+    reject_publication_clause,
   },
   prelude::*,
 };
@@ -23,7 +24,8 @@ pub(super) async fn exec_create_publication<B: KvClient>(
     ..
   } = *ctx;
   let name = node_list_name(arena, def.name)?;
-  let table_name_li = collect_pub_table_name_li(arena, def.table_li);
+  reject_publication_clause(def.schema_li, def.except_li, def.option_li)?;
+  let table_name_li = collect_pub_table_name_li(arena, def.table_li)?;
   let exists_in_dir = engine
     .catalog
     .dir
@@ -150,7 +152,7 @@ pub(super) async fn exec_create_subscription<B: KvClient>(
     copy_data: true,
     create_slot: true,
   };
-  apply_subscription_opt(arena, def.option_li, &mut entry);
+  apply_subscription_opt(arena, def.option_li, &mut entry)?;
   pinned(|| {
     catalog_store::persist_subscription_row(
       &engine.catalog.kv,
@@ -184,7 +186,8 @@ pub(super) async fn exec_alter_publication<B: KvClient>(
     ..
   } = *ctx;
   let name = node_list_name(arena, def.name)?;
-  let table_li = collect_pub_table_name_li(arena, def.table_li);
+  reject_publication_clause(def.schema_li, def.except_li, def.option_li)?;
+  let table_li = collect_pub_table_name_li(arena, def.table_li)?;
   // Build the target row on a clone; storage commits before any in-memory
   // directory mutation.
   let persisted = {
@@ -273,42 +276,46 @@ pub(super) async fn exec_alter_subscription<B: KvClient>(
   // directory mutation.
   let updated_entry = {
     let dir = engine.catalog.dir.borrow();
-    dir
+    let Some(mut entry) = dir
       .subscription_li(auth.org_id, auth.db_id)
       .find(|entry| entry.name == name)
       .cloned()
-      .map(|mut entry| {
-        match def.action {
-          SubscriptionAction::Enable => entry.enabled = true,
-          SubscriptionAction::Disable => entry.enabled = false,
-          SubscriptionAction::SetPublication => {
-            entry.pub_li = collect_ident_list(arena, def.publication_li);
-            apply_subscription_opt(arena, def.option_li, &mut entry);
-          }
-          SubscriptionAction::Connection => {
-            if let Some(expr) = def.conninfo {
-              entry.conninfo = arena
-                .expr(expr)
-                .span()
-                .slice(sql)
-                .trim_matches('\'')
-                .replace("''", "'");
-            }
-          }
-          SubscriptionAction::SetOption => {
-            apply_subscription_opt(arena, def.option_li, &mut entry);
-          }
-          SubscriptionAction::Rename => {
-            if let Some(new_node) = def.new_name
-              && let Ok(new_name) = node_list_name(arena, new_node)
-            {
-              entry.name = new_name;
-            }
-          }
-          _ => {}
+    else {
+      return Ok(());
+    };
+    match def.action {
+      SubscriptionAction::Enable => entry.enabled = true,
+      SubscriptionAction::Disable => entry.enabled = false,
+      SubscriptionAction::SetPublication => {
+        entry.pub_li = collect_ident_list(arena, def.publication_li);
+        apply_subscription_opt(arena, def.option_li, &mut entry)?;
+      }
+      SubscriptionAction::Connection => {
+        if let Some(expr) = def.conninfo {
+          entry.conninfo = arena
+            .expr(expr)
+            .span()
+            .slice(sql)
+            .trim_matches('\'')
+            .replace("''", "'");
         }
-        entry
-      })
+      }
+      SubscriptionAction::SetOption => {
+        apply_subscription_opt(arena, def.option_li, &mut entry)?;
+      }
+      SubscriptionAction::RefreshPublication => {
+        apply_subscription_opt(arena, def.option_li, &mut entry)?;
+      }
+      SubscriptionAction::Rename => {
+        if let Some(new_node) = def.new_name
+          && let Ok(new_name) = node_list_name(arena, new_node)
+        {
+          entry.name = new_name;
+        }
+      }
+      _ => {}
+    }
+    Some(entry)
   };
   if let Some(entry) = updated_entry {
     pinned(|| {

@@ -1,10 +1,175 @@
 //! Row encoding, column remapping and value coercion shared by every DML path.
 
 use super::*;
+
+/// Whether a scalar type is one of the PostgreSQL OID-alias register types.
+const fn is_reg_type(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Regproc
+      | SqlType::Regprocedure
+      | SqlType::Regoper
+      | SqlType::Regoperator
+      | SqlType::Regclass
+      | SqlType::Regtype
+      | SqlType::Regconfig
+      | SqlType::Regdictionary
+      | SqlType::Regnamespace
+      | SqlType::Regrole
+      | SqlType::Regcollation
+  )
+}
+
+/// Whether text is stored verbatim for `ty` without a numeric or temporal parse.
+const fn is_text_payload_type(ty: SqlType) -> bool {
+  matches!(
+    ty,
+    SqlType::Text
+      | SqlType::Varchar
+      | SqlType::Bpchar
+      | SqlType::Char
+      | SqlType::Name
+      | SqlType::Cstring
+      | SqlType::Unknown
+      | SqlType::Json
+      | SqlType::Xml
+      | SqlType::MacAddr
+      | SqlType::MacAddr8
+      | SqlType::TsVector
+      | SqlType::TsQuery
+      | SqlType::Clob
+  )
+}
+
+/// Single source of truth for column types with a symmetric Row v2 codec.
+///
+/// Unsupported geometric, range and pseudo types must be rejected before a
+/// table or write reaches storage; accepting one would make every later read
+/// fail row decoding.
+pub(crate) const fn is_persistable_type(ty: SqlType) -> bool {
+  match ty {
+    SqlType::Bool
+    | SqlType::Bytea
+    | SqlType::Char
+    | SqlType::Name
+    | SqlType::Int8
+    | SqlType::Int2
+    | SqlType::Regproc
+    | SqlType::Regprocedure
+    | SqlType::Regoper
+    | SqlType::Regoperator
+    | SqlType::Text
+    | SqlType::Oid
+    | SqlType::Xid
+    | SqlType::Cid
+    | SqlType::Json
+    | SqlType::Xml
+    | SqlType::Float4
+    | SqlType::Float8
+    | SqlType::MacAddr8
+    | SqlType::Money
+    | SqlType::MacAddr
+    | SqlType::Inet
+    | SqlType::Bpchar
+    | SqlType::Varchar
+    | SqlType::Date
+    | SqlType::Time
+    | SqlType::Timestamp
+    | SqlType::TimestampTz
+    | SqlType::Interval
+    | SqlType::TimeTz
+    | SqlType::Bit
+    | SqlType::VarBit
+    | SqlType::Numeric
+    | SqlType::Regclass
+    | SqlType::Regtype
+    | SqlType::Cstring
+    | SqlType::Uuid
+    | SqlType::PgLsn
+    | SqlType::TsVector
+    | SqlType::TsQuery
+    | SqlType::Regconfig
+    | SqlType::Regdictionary
+    | SqlType::Jsonb
+    | SqlType::Regnamespace
+    | SqlType::Regrole
+    | SqlType::Regcollation
+    | SqlType::Xid8
+    | SqlType::Int1
+    | SqlType::Uint1
+    | SqlType::Uint2
+    | SqlType::Uint4
+    | SqlType::Uint8
+    | SqlType::Int128
+    | SqlType::Uint128
+    | SqlType::Vector
+    | SqlType::Year
+    | SqlType::Set64
+    | SqlType::BinaryFloat
+    | SqlType::BinaryDouble
+    | SqlType::Raw
+    | SqlType::Blob
+    | SqlType::Clob
+    | SqlType::Unknown => true,
+    ty if ty.is_array() && !matches!(ty, SqlType::Int2Vector | SqlType::OidVector) => {
+      matches!(
+        ty.array_element(),
+        Some(
+          SqlType::Bool
+            | SqlType::Bytea
+            | SqlType::Char
+            | SqlType::Name
+            | SqlType::Int2
+            | SqlType::Int4
+            | SqlType::Text
+            | SqlType::Oid
+            | SqlType::Xid
+            | SqlType::Cid
+            | SqlType::Bpchar
+            | SqlType::Varchar
+            | SqlType::Int8
+            | SqlType::Float4
+            | SqlType::Float8
+            | SqlType::Inet
+            | SqlType::Cidr
+            | SqlType::Timestamp
+            | SqlType::Date
+            | SqlType::Time
+            | SqlType::TimestampTz
+            | SqlType::Interval
+            | SqlType::Numeric
+            | SqlType::Json
+            | SqlType::Jsonb
+            | SqlType::Bit
+            | SqlType::VarBit
+            | SqlType::Uuid
+            | SqlType::Int1
+            | SqlType::Uint1
+            | SqlType::Uint2
+            | SqlType::Uint4
+            | SqlType::Uint8
+            | SqlType::Int128
+            | SqlType::Uint128
+            | SqlType::Vector
+        )
+      )
+    }
+    _ => false,
+  }
+}
 /// Coerces one value to the storage representation of `col`.
 pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult<OwnedDatum> {
   if value.is_null() {
     return Ok(OwnedDatum::Null);
+  }
+  if !is_persistable_type(col.pg_type) {
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      format!(
+        "column type \"{}\" is not supported for storage",
+        col.pg_type.name()
+      ),
+    ));
   }
   if col.pg_type == SqlType::AnyArray {
     return match value {
@@ -97,12 +262,43 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
   if matches!(col.pg_type, SqlType::Bit | SqlType::VarBit) {
     return coerce_bit_datum(col, value);
   }
+  if col.pg_type == SqlType::Bpchar {
+    let OwnedDatum::Text(text) = &value else {
+      return Ok(value);
+    };
+    let trimmed = text.as_str().trim_end_matches(' ');
+    if let Some(width) = bpchar_width(col.typmod)
+      && trimmed.chars().count() > width
+    {
+      return Err(pg_error(
+        SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
+        format!(
+          "value too long for type character({width})"
+        ),
+      ));
+    }
+    return Ok(OwnedDatum::Text(trimmed.into()));
+  }
   if col.pg_type.is_integer() {
     return coerce_integer_datum(col.pg_type, value);
   }
   if matches!(col.pg_type, SqlType::Numeric | SqlType::Money) {
     if matches!(&value, OwnedDatum::Numeric(_)) {
       return Ok(value);
+    }
+    if let OwnedDatum::Text(text) = &value {
+      let numeric = text
+        .as_str()
+        .trim_ascii()
+        .parse::<SqlDecimal>()
+        .map(|parsed| OwnedDatum::Numeric(parsed))
+        .map_err(|_| {
+          pg_error(
+            SQLSTATE_INVALID_PARAMETER_VALUE,
+            format!("invalid input syntax for type numeric: \"{}\"", text.as_str()),
+          )
+        })?;
+      return Ok(numeric);
     }
     let numeric = match &value {
       OwnedDatum::Int1(v) => Some(OwnedDatum::Numeric(SqlDecimal::small(i128::from(*v), 0))),
@@ -129,25 +325,120 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
       return Ok(numeric);
     }
   }
-  if let OwnedDatum::Text(text) = &value
-    && !matches!(
+  if is_reg_type(col.pg_type) {
+    let raw = match &value {
+      OwnedDatum::Oid(value) => u64::from(*value),
+      OwnedDatum::Uint1(value) => u64::from(*value),
+      OwnedDatum::Uint2(value) => u64::from(*value),
+      OwnedDatum::Uint4(value) => u64::from(*value),
+      OwnedDatum::Uint8(value) => *value,
+      OwnedDatum::Int1(value) => u64::try_from(*value).map_err(|_| reg_range_error(col.pg_type))?,
+      OwnedDatum::Int2(value) => u64::try_from(*value).map_err(|_| reg_range_error(col.pg_type))?,
+      OwnedDatum::Int4(value) => u64::try_from(*value).map_err(|_| reg_range_error(col.pg_type))?,
+      OwnedDatum::Int8(value) => u64::try_from(*value).map_err(|_| reg_range_error(col.pg_type))?,
+      OwnedDatum::Text(text) => text
+        .as_str()
+        .trim_ascii()
+        .parse::<u64>()
+        .map_err(|_| {
+          pg_error(
+            SQLSTATE_INVALID_PARAMETER_VALUE,
+            format!("invalid input syntax for type {}: \"{}\"", col.pg_type.name(), text.as_str()),
+          )
+        })?,
+      _ => return Ok(value),
+    };
+    return u32::try_from(raw)
+      .map(|oid| OwnedDatum::Oid(oid))
+      .map_err(|_| reg_range_error(col.pg_type));
+  }
+  if col.pg_type == SqlType::Xid8 {
+    let raw = match &value {
+      OwnedDatum::Uint8(value) => *value,
+      OwnedDatum::Uint4(value) => u64::from(*value),
+      OwnedDatum::Uint2(value) => u64::from(*value),
+      OwnedDatum::Uint1(value) => u64::from(*value),
+      OwnedDatum::Int8(value) => u64::try_from(*value).map_err(|_| reg_range_error(SqlType::Xid8))?,
+      OwnedDatum::Int4(value) => u64::try_from(*value).map_err(|_| reg_range_error(SqlType::Xid8))?,
+      OwnedDatum::Int2(value) => u64::try_from(*value).map_err(|_| reg_range_error(SqlType::Xid8))?,
+      OwnedDatum::Int1(value) => u64::try_from(*value).map_err(|_| reg_range_error(SqlType::Xid8))?,
+      OwnedDatum::Text(text) => text
+        .as_str()
+        .trim_ascii()
+        .parse::<u64>()
+        .map_err(|_| {
+          pg_error(
+            SQLSTATE_INVALID_PARAMETER_VALUE,
+            format!("invalid input syntax for type xid8: \"{}\"", text.as_str()),
+          )
+        })?,
+      _ => return Ok(value),
+    };
+    return Ok(OwnedDatum::Uint8(raw));
+  }
+  if matches!(col.pg_type, SqlType::BinaryFloat | SqlType::BinaryDouble) {
+    if matches!(
       col.pg_type,
-      SqlType::Text
-        | SqlType::Varchar
-        | SqlType::Bpchar
-        | SqlType::Char
-        | SqlType::Name
-        | SqlType::Cstring
-        | SqlType::Unknown
-    )
+      SqlType::BinaryFloat
+    ) && let OwnedDatum::Text(text) = &value
+    {
+      let parsed = text
+        .as_str()
+        .trim_ascii()
+        .parse::<f32>()
+        .map_err(|_| {
+          pg_error(
+            SQLSTATE_INVALID_PARAMETER_VALUE,
+            format!("invalid input syntax for type real: \"{}\"", text.as_str()),
+          )
+        })?;
+      return Ok(OwnedDatum::Float4(parsed));
+    }
+    if col.pg_type == SqlType::BinaryDouble
+      && let OwnedDatum::Text(text) = &value
+    {
+      let parsed = text
+        .as_str()
+        .trim_ascii()
+        .parse::<f64>()
+        .map_err(|_| {
+          pg_error(
+            SQLSTATE_INVALID_PARAMETER_VALUE,
+            format!("invalid input syntax for type double precision: \"{}\"", text.as_str()),
+          )
+        })?;
+      return Ok(OwnedDatum::Float8(parsed));
+    }
+  }
+  if matches!(col.pg_type, SqlType::Raw | SqlType::Blob)
+    && let OwnedDatum::Text(text) = &value
+  {
+    return Ok(OwnedDatum::Bytea(text.as_bytes().to_vec().into()));
+  }
+  if col.pg_type == SqlType::Set64
+    && !matches!(value, OwnedDatum::Uint8(_))
+    && let OwnedDatum::Text(text) = &value
+  {
+    let parsed = text
+      .as_str()
+      .trim_ascii()
+      .parse::<u64>()
+      .map_err(|_| {
+        pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          format!("invalid input syntax for type set64: \"{}\"", text.as_str()),
+        )
+      })?;
+    return Ok(OwnedDatum::Uint8(parsed));
+  }
+  if let OwnedDatum::Text(text) = &value
+    && !is_text_payload_type(col.pg_type)
   {
     // A textual assignment to a non-text column must parse. Passing the raw
     // text through would store a value the column cannot represent.
     let mut buf = DecodeBuf::new();
     return match buf.decode_text(col.pg_type, text.as_bytes()) {
       Ok(datum) => Ok(OwnedDatum::from(datum)),
-      // A custom or otherwise unsupported type keeps its textual payload; only
-      // a value the declared scalar type rejects is an input error.
       Err(err) if err.sqlstate() == "22P02" => Err(pg_error(
         "22P02",
         format!(
@@ -156,10 +447,29 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
           text.as_str()
         ),
       )),
-      Err(_) => Ok(value),
+      Err(err) => Err(pg_error(
+        err.sqlstate(),
+        format!(
+          "invalid input for type {}: {err}",
+          col.pg_type.name()
+        ),
+      )),
     };
   }
   Ok(value)
+}
+
+/// Range diagnostic for an out-of-range register or transaction id.
+fn reg_range_error(ty: SqlType) -> Box<PgDiag> {
+  pg_error(
+    SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+    format!("value is out of range for type {}", ty.name()),
+  )
+}
+
+/// Declared `character(n)` width from a PostgreSQL `bpchar` typmod.
+fn bpchar_width(typmod: i32) -> Option<usize> {
+  usize::try_from(typmod.checked_sub(4)?).ok().filter(|width| *width > 0)
 }
 
 /// Converts one finite float into a numeric, rejecting non-finite values.

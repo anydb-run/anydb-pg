@@ -12,7 +12,7 @@
 //! from `FIRST_USER_OID` upward, and the snapshot also reserves every derived
 //! value, so neither a stored object nor another derived row reuses one.
 
-use std::rc::Rc;
+use std::{cell::RefCell, rc::Rc};
 
 use anydb_base::{DatabaseId, OrgId};
 use anydb_catalog::ConstraintKind;
@@ -22,6 +22,15 @@ use crate::{
   scan::SysContext,
   source::{MetaSource, schema_pg_oid},
 };
+
+/// Maximum derived-OID maps retained across statements on one worker core.
+const SHARED_OID_CACHE_CAP: usize = 8;
+
+thread_local! {
+  /// Derived-OID maps shared by statements of the same catalog epoch.
+  static SHARED_OID_CACHE: RefCell<HashMap<u64, Rc<DerivedOidMap>>> =
+    RefCell::new(HashMap::default());
+}
 
 /// First identifier handed to a derived catalog object.
 pub const OID_START: u32 = 16_384;
@@ -168,15 +177,26 @@ pub fn snapshot_oid_map<S: MetaSource>(source: &S, ctx: &SysContext) -> DerivedO
 /// advances the source epoch and invalidates the cached map.
 pub(crate) fn cached_oid_map<S: MetaSource>(ctx: &SysContext, source: &S) -> Rc<DerivedOidMap> {
   let key = oid_cache_key(ctx, source);
+  if let Some((cached, map)) = ctx.oid_cache.borrow().as_ref()
+    && *cached == key
   {
-    let cache = ctx.oid_cache.borrow();
-    if let Some((cached, map)) = cache.as_ref()
-      && *cached == key
-    {
-      return Rc::clone(map);
-    }
+    return Rc::clone(map);
+  }
+  if let Some(map) = SHARED_OID_CACHE.with(|cell| cell.borrow().get(&key).cloned()) {
+    *ctx.oid_cache.borrow_mut() = Some((key, Rc::clone(&map)));
+    return map;
   }
   let map = Rc::new(snapshot_oid_map(source, ctx));
+  SHARED_OID_CACHE.with(|cell| {
+    let mut cache = cell.borrow_mut();
+    if cache.len() >= SHARED_OID_CACHE_CAP
+      && !cache.contains_key(&key)
+      && let Some(oldest) = cache.keys().next().copied()
+    {
+      cache.remove(&oldest);
+    }
+    cache.insert(key, Rc::clone(&map));
+  });
   *ctx.oid_cache.borrow_mut() = Some((key, Rc::clone(&map)));
   map
 }
@@ -224,13 +244,21 @@ fn reserve_stored_oid_li<S: MetaSource>(
   scope_li: &[(OrgId, DatabaseId)],
 ) -> HashSet<u32> {
   let mut used: HashSet<u32> = HashSet::new();
+  let mut seen_org: HashSet<OrgId> = HashSet::new();
   for (org, db) in scope_li {
     let org = *org;
     let db = *db;
-    let mut db_index = 0;
-    while let Some(database) = source.database_at(org, db_index) {
-      used.insert(database.pg_oid);
-      db_index += 1;
+    // Organization-wide rows are shared by every visible database of one
+    // organization, so scan them once instead of once per database.
+    if seen_org.insert(org) {
+      let mut db_index = 0;
+      while let Some(database) = source.database_at(org, db_index) {
+        used.insert(database.pg_oid);
+        db_index += 1;
+      }
+      for role in source.role_li(org) {
+        used.insert(role.pg_oid);
+      }
     }
     let mut schema_index = 0;
     while let Some(schema) = source.schema_at(org, db, schema_index) {
@@ -266,9 +294,6 @@ fn reserve_stored_oid_li<S: MetaSource>(
         used.insert(label.pg_oid);
       }
       enum_index += 1;
-    }
-    for role in source.role_li(org) {
-      used.insert(role.pg_oid);
     }
     for trigger in source.trigger_li(org, db) {
       used.insert(trigger.oid);

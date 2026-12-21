@@ -1,63 +1,24 @@
 //! Index creation, including GIN and HNSW backfill.
 
-use anydb_index::Error as IndexError;
 use anydb_kv::KvClient;
-use anydb_store::Error as StoreError;
+use anydb_sql_ir::{NullOrder, SortDir};
 
 use super::{
   alter_col::flush_alter_table_ext,
   alter_object::remap_index_for_child,
   context::{DdlCtx, node_list_part_li, resolve_object_schema},
-  index_build::{
-    compile_index_spec, extract_index_col_name, gin_projection, gin_text_col, register_gin_index,
-  },
+  index_build::{extract_index_col_name, gin_text_col},
   index_exec::{IndexExecReq, run_index_exec},
   index_expr::compile_index_expr_bytes,
   parse_table::{index_key_supported, unsupported_unique_key},
   parse_util::{collect_ident_list, node_list_name},
   prelude::*,
 };
-use crate::sql::dml_host::scan::TablePageCursor;
-
-/// Evicts a transaction-local GIN registration when the creating statement fails.
-///
-/// The posting-list backfill resolves its index through the runtime registry,
-/// so the entry exists before the descriptor is durable. Disarming after a
-/// successful publish keeps a failed statement from leaking it into a later
-/// transaction.
-struct GinRegistrationGuard<'a, B: KvClient> {
-  engine: &'a EngineCtx<B>,
-  index_name: &'a str,
-  table_id: u64,
-  armed: bool,
-}
-
-impl<B: KvClient> Drop for GinRegistrationGuard<'_, B> {
-  fn drop(&mut self) {
-    if self.armed {
-      let _removed: Option<u64> = self
-        .engine
-        .tier2
-        .drop_gin_by_name(self.index_name, |tid| tid == self.table_id);
-    }
-  }
-}
-
-/// Translates one store backfill failure into its PostgreSQL diagnostic.
-fn index_backfill_diag(err: StoreError, index_name: &str) -> Box<PgDiag> {
-  match err {
-    StoreError::Index(IndexError::UniqueViolation(_)) => pg_error(
-      SQLSTATE_UNIQUE_VIOLATION,
-      format!("could not create unique index \"{index_name}\""),
-    ),
-    other => store_diag(other),
-  }
-}
 
 pub(super) async fn exec_create_index<B: KvClient>(
   ctx: &DdlCtx<'_, '_, B>,
   catalog: &EmbedCatalog,
-  txn: Option<Rc<Mutex<SqlTxn<B>>>>,
+  _txn: Option<Rc<Mutex<SqlTxn<B>>>>,
   def: &IndexDef,
   explicit_txn: bool,
 ) -> PgResult<()> {
@@ -139,6 +100,14 @@ pub(super) async fn exec_create_index<B: KvClient>(
   let mut expr_sql_li = Vec::new();
   for &eid in arena.list_slice(def.element_li) {
     if let Node::IndexElem(elem) = arena.node(eid) {
+      // Direction and null-order key encoding are not implemented, so the
+      // index would silently build in the default order if accepted.
+      if elem.dir == SortDir::Desc || elem.null_order != NullOrder::Default {
+        return Err(pg_error(
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
+          "index column direction and null ordering are not supported",
+        ));
+      }
       if let Some((cname, cfg_opt)) = extract_index_col_name(arena, elem.expr, is_gin)? {
         if let Some(cfg) = cfg_opt {
           gin_cfg = cfg;
@@ -332,14 +301,15 @@ pub(super) async fn exec_create_index<B: KvClient>(
       ));
     }
   }
-  // `KvHnswIndex` writes graph nodes outside the caller's `SqlTxn`, so a user
-  // `ROLLBACK` could not undo a partially built graph. Reject the build inside
-  // an explicit transaction block instead of leaving orphaned metadata. The
-  // `IF NOT EXISTS` no-op above still returns before this check.
-  if is_hnsw && explicit_txn {
+  // Publishing the Public descriptor commits its own catalog transaction and
+  // the online builder commits backfill batches independently, so a user
+  // `ROLLBACK` could not undo a build started inside an explicit transaction
+  // block. Reject every real build there. The `IF NOT EXISTS` no-op above and
+  // `ON ONLY` descriptor publishing still run before this check.
+  if explicit_txn && !is_only_part {
     return Err(pg_error(
       SQLSTATE_ACTIVE_SQL_TRANSACTION,
-      "CREATE INDEX USING hnsw cannot run inside a transaction block",
+      "CREATE INDEX cannot run inside a transaction block",
     ));
   }
   let idx_oid = engine
@@ -466,144 +436,25 @@ pub(super) async fn exec_create_index<B: KvClient>(
   } else {
     vec![table_meta.clone()]
   };
-  // In autocommit mode the rows are committed, so every index family and every
-  // partition leaf runs the canonical five-state online build. Inside an
-  // explicit transaction the uncommitted rows are visible only to the caller,
-  // so B-tree and GIN keep the in-transaction backfill; HNSW was rejected above.
-  if !explicit_txn {
-    run_index_exec(IndexExecReq {
-      engine,
-      auth,
-      budget,
-      table_meta: &table_meta,
-      target_meta_li: &target_meta_li,
-      new_index: &new_index,
-      index_name: &index_name,
-      gin_cfg,
-      gin_expression,
-      gin_registrable,
-      is_gin,
-      is_hnsw,
-      hnsw_metric,
-      is_partitioned,
-    })
-    .await?;
-    return Ok(());
-  }
-
-  let Some(txn_rc) = txn else {
-    return Err(pg_error(
-      SQLSTATE_INTERNAL_ERROR,
-      "in-transaction index build requires a transaction",
-    ));
-  };
-  let mut gin_guard = GinRegistrationGuard {
-    engine,
-    index_name: &index_name,
-    table_id: table_meta.table_id.get(),
-    armed: false,
-  };
-  if is_gin && gin_registrable {
-    register_gin_index(
-      engine,
-      &table_meta,
-      &new_index,
-      &index_name,
-      gin_cfg,
-      gin_expression,
-    )?;
-    gin_guard.armed = true;
-  }
-  if is_gin && gin_registrable {
-    let alloc = GinDocAllocator::new(engine.catalog.auto_id.as_ref());
-    // Align the allocator clock with the node TSO physical time so cache
-    // expiry never mixes wall-clock and transaction timestamps.
-    let tso_ms = tso_physical_ms(engine.store.tso.tso().await.map_err(store_diag)?);
-    let ctx = GinWriteCtx {
-      org_id: auth.org_id,
-      db_id: auth.db_id,
-      tso_ms,
-      budget,
-    };
-    {
-      let mut guard = txn_rc.lock().await;
-      engine.track_gin_sidecars(&mut guard, table_meta.table_id.get());
-    }
-    let gin_col_li = engine.tier2.gin_col_id_li(table_meta.table_id.get());
-    for target_meta in &target_meta_li {
-      let target_store =
-        TableStore::new(target_meta.clone(), handle_col(target_meta)).map_err(store_diag)?;
-      let gin_proj = gin_projection(&table_meta, target_meta, &gin_col_li);
-      let mut cursor = TablePageCursor::new();
-      loop {
-        let mut guard = txn_rc.lock().await;
-        let Some(page) = cursor
-          .next_page(&mut guard, &target_store, &gin_proj.col_li)
-          .await?
-        else {
-          break;
-        };
-        let mut op_li = Vec::with_capacity(page.len());
-        for (handle, val_li) in page {
-          if let Some(op) = engine.tier2.gin_op_upsert(
-            table_meta.table_id.get(),
-            &handle,
-            &val_li,
-            &gin_proj.col_pos_li,
-          ) {
-            op_li.push(op);
-          }
-        }
-        if !op_li.is_empty() {
-          let mut store = TiKvGinStore::new(&mut guard);
-          engine
-            .tier2
-            .gin_apply_op_li(&mut store, &alloc, ctx, op_li)
-            .await
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
-        }
-      }
-    }
-  } else if !is_gin && (!new_index.key_col_li.is_empty() || new_index.expr_raw.is_some()) {
-    for target_meta in &target_meta_li {
-      let target_store =
-        TableStore::new(target_meta.clone(), handle_col(target_meta)).map_err(store_diag)?;
-      let target_idx = if target_meta.table_id == table_meta.table_id {
-        new_index.clone()
-      } else {
-        remap_index_for_child(&table_meta, target_meta, &new_index, None)?
-      };
-      let spec = compile_index_spec(target_meta, &target_idx)?;
-      let projection = spec.referenced_col_li();
-      let mut cursor = TablePageCursor::new();
-      loop {
-        let mut guard = txn_rc.lock().await;
-        let Some(page) = cursor
-          .next_page(&mut guard, &target_store, &projection)
-          .await?
-        else {
-          break;
-        };
-        target_store
-          .backfill_index_page(&mut guard, &spec, &projection, page)
-          .await
-          .map_err(|err| index_backfill_diag(err, &index_name))?;
-      }
-    }
-  }
-
-  publish_index_descriptor(IndexPublishReq {
+  // Rows are committed in autocommit mode, so every index family and every
+  // partition leaf runs the canonical five-state online build.
+  run_index_exec(IndexExecReq {
     engine,
     auth,
+    budget,
     table_meta: &table_meta,
     target_meta_li: &target_meta_li,
     new_index: &new_index,
+    index_name: &index_name,
+    gin_cfg,
+    gin_expression,
+    gin_registrable,
+    is_gin,
+    is_hnsw,
+    hnsw_metric,
     is_partitioned,
-    budget,
   })
   .await?;
-  gin_guard.armed = false;
-
   Ok(())
 }
 

@@ -19,6 +19,35 @@ use super::{
 };
 use crate::engine::{IndexUsageSyncReq, SidecarKind, SidecarReconcileReq};
 
+/// Evicts one early GIN/HNSW registration when the build fails.
+struct FamilyRegistrationGuard<'a, B: KvClient> {
+  engine: &'a EngineCtx<B>,
+  table_id: u64,
+  index_name: &'a str,
+  is_gin: bool,
+  is_hnsw: bool,
+  armed: bool,
+}
+
+impl<B: KvClient> Drop for FamilyRegistrationGuard<'_, B> {
+  fn drop(&mut self) {
+    if !self.armed {
+      return;
+    }
+    if self.is_gin {
+      let _removed = self
+        .engine
+        .tier2
+        .drop_gin_by_name(self.index_name, |tid| tid == self.table_id);
+    } else if self.is_hnsw {
+      let _removed = self
+        .engine
+        .tier2
+        .drop_hnsw_by_name(self.index_name, |tid| tid == self.table_id);
+    }
+  }
+}
+
 /// PD control plane of one online index build.
 ///
 /// A real node installs PD during boot; an injected static engine owns its GC
@@ -133,6 +162,56 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
     budget,
     abort: &abort,
   };
+  // Register the runtime handle before the online build advances through the
+  // state machine so DML during backfill maintains the new family instead of
+  // silently skipping it while the descriptor is not yet Public.
+  let mut registration = FamilyRegistrationGuard {
+    engine,
+    table_id: table_meta.table_id.get(),
+    index_name,
+    is_gin,
+    is_hnsw,
+    armed: false,
+  };
+  if is_gin && gin_registrable {
+    register_gin_index(
+      engine,
+      table_meta,
+      new_index,
+      index_name,
+      gin_cfg,
+      gin_expression,
+    )?;
+    registration.armed = true;
+  } else if is_hnsw {
+    let col_id = new_index.key_col_li.first().copied().ok_or_else(|| {
+      pg_error(
+        SQLSTATE_INVALID_OBJECT_DEFINITION,
+        "HNSW index requires a key column",
+      )
+    })?;
+    let kv_spec = KvHnsw {
+      phys_table_id: table_meta.phys_table_id,
+      index_id: new_index.index_id,
+      scope_id: table_meta.scope_id,
+    };
+    let hnsw = KvHnswIndex::new(
+      HnswUsageKv::new(engine.kv_backend()),
+      kv_spec,
+      hnsw_metric,
+      4096,
+    )
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    engine.tier2.register_hnsw_built(HnswBuiltReq {
+      table_id: table_meta.table_id.get(),
+      index_id: new_index.index_id.get(),
+      col_id,
+      metric: hnsw_metric,
+      index_name: index_name.to_owned(),
+      index: hnsw,
+    });
+    registration.armed = true;
+  }
   let gin_alloc = is_gin.then(|| GinDocAllocator::new(engine.catalog.auto_id.as_ref()));
   let gin_now_ms = if is_gin && gin_registrable {
     tso_physical_ms(engine.store.tso.tso().await.map_err(store_diag)?)
@@ -287,43 +366,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
       embed.meta = parent_embed.meta.clone();
     }
     engine.evict_table_store(&parent_embed.meta);
-    if is_gin && gin_registrable {
-      register_gin_index(
-        engine,
-        &parent_embed.meta,
-        new_index,
-        index_name,
-        gin_cfg,
-        gin_expression,
-      )?;
-    } else if is_hnsw {
-      let col_id = new_index.key_col_li.first().copied().ok_or_else(|| {
-        pg_error(
-          SQLSTATE_INVALID_OBJECT_DEFINITION,
-          "HNSW index requires a key column",
-        )
-      })?;
-      let kv_spec = KvHnsw {
-        phys_table_id: parent_embed.meta.phys_table_id,
-        index_id: new_index.index_id,
-        scope_id: parent_embed.meta.scope_id,
-      };
-      let hnsw = KvHnswIndex::new(
-        HnswUsageKv::new(engine.kv_backend()),
-        kv_spec,
-        hnsw_metric,
-        4096,
-      )
-      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-      engine.tier2.register_hnsw_built(HnswBuiltReq {
-        table_id: parent_embed.meta.table_id.get(),
-        index_id: new_index.index_id.get(),
-        col_id,
-        metric: hnsw_metric,
-        index_name: index_name.to_owned(),
-        index: hnsw,
-      });
-    }
+    registration.armed = false;
     return Ok(());
   }
 
@@ -408,43 +451,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
     embed.meta = report.meta.clone();
   }
   engine.evict_table_store(&report.meta);
-  if is_gin && gin_registrable {
-    register_gin_index(
-      engine,
-      &report.meta,
-      new_index,
-      index_name,
-      gin_cfg,
-      gin_expression,
-    )?;
-  } else if is_hnsw {
-    let col_id = new_index.key_col_li.first().copied().ok_or_else(|| {
-      pg_error(
-        SQLSTATE_INVALID_OBJECT_DEFINITION,
-        "HNSW index requires a key column",
-      )
-    })?;
-    let kv_spec = KvHnsw {
-      phys_table_id: report.meta.phys_table_id,
-      index_id: new_index.index_id,
-      scope_id: report.meta.scope_id,
-    };
-    let hnsw = KvHnswIndex::new(
-      HnswUsageKv::new(engine.kv_backend()),
-      kv_spec,
-      hnsw_metric,
-      4096,
-    )
-    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-    engine.tier2.register_hnsw_built(HnswBuiltReq {
-      table_id: report.meta.table_id.get(),
-      index_id: new_index.index_id.get(),
-      col_id,
-      metric: hnsw_metric,
-      index_name: index_name.to_owned(),
-      index: hnsw,
-    });
-  }
+  registration.armed = false;
   Ok(())
 }
 

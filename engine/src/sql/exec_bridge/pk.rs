@@ -1,5 +1,6 @@
 //! Primary-key point and range extraction.
 
+use anydb_base::{KeyBound, KeyRange, next_key};
 use anydb_plan::opt::index::{ExprProbe, IndexExprPredicate, index_expression_matches};
 
 use super::{
@@ -189,37 +190,29 @@ pub(super) struct OrRangeCtx<'a> {
   pub(super) base_ctx: &'a ScanPredContext,
 }
 
-pub(super) fn merge_key_range_li(mut range_li: TableRangeLi) -> TableRangeLi {
-  range_li.retain(|(start, stop)| match (start, stop) {
-    (Some(s), Some(e)) => s < e,
-    _ => true,
+pub(super) fn merge_key_range_li(range_li: TableRangeLi) -> TableRangeLi {
+  let core_li = range_li.into_iter().map(|(start, stop)| {
+    KeyRange::with_bound(
+      start.map_or(KeyBound::Unbounded, KeyBound::Included),
+      stop.map_or(KeyBound::Unbounded, KeyBound::Excluded),
+    )
   });
-  range_li.sort_by(|(sa, ea), (sb, eb)| {
-    sa.cmp(sb).then_with(|| match (ea, eb) {
-      (None, None) => Ordering::Equal,
-      (None, Some(_)) => Ordering::Greater,
-      (Some(_), None) => Ordering::Less,
-      (Some(a), Some(b)) => a.cmp(b),
-    })
-  });
-  let mut merged: TableRangeLi = Vec::with_capacity(range_li.len());
-  for (start, stop) in range_li {
-    if let Some((_, prev_stop)) = merged.last_mut() {
-      let overlap = match (prev_stop.as_ref(), start.as_ref()) {
-        (None, _) | (Some(_), None) => true,
-        (Some(ps), Some(s)) => s.as_slice() <= ps.as_slice(),
+  KeyRange::merge_li(core_li.collect())
+    .into_iter()
+    .map(|range| {
+      let start = match range.begin {
+        KeyBound::Unbounded => None,
+        KeyBound::Included(key) => Some(key),
+        KeyBound::Excluded(key) => Some(next_key(&key)),
       };
-      if overlap {
-        *prev_stop = match (prev_stop.take(), stop) {
-          (None, _) | (_, None) => None,
-          (Some(ps), Some(e)) => Some(if ps >= e { ps } else { e }),
-        };
-        continue;
-      }
-    }
-    merged.push((start, stop));
-  }
-  merged
+      let stop = match range.end {
+        KeyBound::Unbounded => None,
+        KeyBound::Excluded(key) => Some(key),
+        KeyBound::Included(key) => Some(next_key(&key)),
+      };
+      (start, stop)
+    })
+    .collect()
 }
 
 pub(super) fn collect_binary_pred_into(

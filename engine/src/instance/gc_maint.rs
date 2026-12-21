@@ -1,8 +1,11 @@
 //! Low-frequency GC lease renewal and expired-state sweeps for the Infra core.
 
+use std::rc::Rc;
+
 use anydb_base::{LeaseOwnerId, TimeoutBudget};
 use anydb_catalog::{Catalog, GcLease};
 use anydb_ddl::GcQueue;
+use anydb_fts::{ShardedGin, TiKvGinStore};
 use anydb_kv::KvClient;
 use anydb_pg_server::{
   Error as ServerError, Result as ServerResult,
@@ -10,6 +13,7 @@ use anydb_pg_server::{
 };
 use anydb_runtime::{Error, Result};
 use anydb_store::{SqlTxn, SqlTxnCfg};
+use ihash::HashMap;
 
 use crate::engine::EngineCtx;
 
@@ -21,6 +25,12 @@ pub(crate) const NOTIFY_SWEEP_INTERVAL_MS: u64 = 60_000;
 pub(crate) const ADVISORY_SWEEP_PAGE_LIMIT: u32 = 128;
 /// Maximum notification log rows inspected per low-frequency cleanup tick.
 pub(crate) const NOTIFY_SWEEP_PAGE_LIMIT: u32 = 256;
+/// Interval between GIN delta compaction ticks on the GC lease holder.
+pub(crate) const GIN_COMPACT_INTERVAL_MS: u64 = 10_000;
+/// Delta pages merged by one GIN compaction transaction.
+const GIN_COMPACT_PAGE_MAX: u32 = 1;
+/// Maximum GIN indexes advanced by one low-frequency tick.
+const GIN_COMPACT_INDEX_MAX: usize = 4;
 
 /// Persistent GC-lease-holder state retained across Infra core ticks.
 #[derive(Debug, Clone, Default)]
@@ -35,6 +45,12 @@ pub(crate) struct MaintCursorState {
   pub(crate) last_holder_sweep_ms: u64,
   /// Last timestamp (ms) when a notification-log cleanup page ran.
   pub(crate) last_notify_sweep_ms: u64,
+  /// Resumable delta-scan cursors keyed by `(table_id, index_id)`.
+  pub(crate) gin_cursor_map: HashMap<(u64, u64), Vec<u8>>,
+  /// Last timestamp (ms) when a GIN delta compaction tick ran.
+  pub(crate) last_gin_compact_ms: u64,
+  /// Last GIN index key advanced, so ticks rotate across every index.
+  pub(crate) gin_index_cursor: Option<(u64, u64)>,
 }
 
 /// Inputs needed to renew or acquire `SYS_GC_LEASE` for one Infra tick.
@@ -134,7 +150,11 @@ struct TxnNotifyStore<'a, B: KvClient> {
 
 impl<B: KvClient> NotifyLogStore for TxnNotifyStore<'_, B> {
   async fn scan(&mut self, begin: &[u8], end: &[u8], limit: u32) -> ServerResult<Vec<KvPair>> {
-    self.txn.scan(begin, end, limit).await.map_err(ServerError::from)
+    self
+      .txn
+      .scan(begin, end, limit)
+      .await
+      .map_err(ServerError::from)
   }
 
   async fn delete(&mut self, key: &[u8]) -> ServerResult<()> {
@@ -185,6 +205,81 @@ pub(crate) async fn sweep_expired_notify_tick<B: KvClient>(
   Ok(deleted)
 }
 
+/// Merges one bounded page of closed GIN delta generations per selected index.
+///
+/// The task only runs on the core holding `SYS_GC_LEASE` and commits each index
+/// in its own transaction, so a slow index never holds the lease or another
+/// index's mutations.
+async fn sweep_gin_delta_tick<B: KvClient>(
+  engine: &EngineCtx<B>,
+  now_ms: u64,
+  state: &mut MaintCursorState,
+  budget: TimeoutBudget,
+) -> Result<usize> {
+  if !state.gc_lease_held {
+    return Ok(0);
+  }
+  if state.last_gin_compact_ms != 0
+    && state.gin_cursor_map.is_empty()
+    && now_ms.saturating_sub(state.last_gin_compact_ms) < GIN_COMPACT_INTERVAL_MS
+  {
+    return Ok(0);
+  }
+  let mut gin_li: Vec<((u64, u64), Rc<ShardedGin>)> = {
+    let map = engine.tier2.gin_map.borrow();
+    map
+      .iter()
+      .map(|(key, entry)| (*key, Rc::clone(&entry.gin)))
+      .collect()
+  };
+  state
+    .gin_cursor_map
+    .retain(|key, _| gin_li.iter().any(|(present, _)| present == key));
+  if gin_li.is_empty() {
+    state.last_gin_compact_ms = now_ms;
+    return Ok(0);
+  }
+  gin_li.sort_unstable_by_key(|(key, _)| *key);
+  let start = state
+    .gin_index_cursor
+    .and_then(|cursor| gin_li.iter().position(|(key, _)| *key > cursor))
+    .unwrap_or(0);
+  let count = gin_li.len().min(GIN_COMPACT_INDEX_MAX);
+  let mut merged = 0_usize;
+  for step in 0..count {
+    let index = (start + step) % gin_li.len();
+    let (key, gin) = &gin_li[index];
+    let mut cursor = state.gin_cursor_map.remove(key);
+    let cfg = SqlTxnCfg::new()
+      .with_budget(budget)
+      .with_request_source("internal_gin_compact");
+    let mut txn = SqlTxn::begin(engine.kv_backend(), cfg).await?;
+    let report = {
+      let mut store = TiKvGinStore::new(&mut txn);
+      gin
+        .compact_scheduled(
+          &mut store,
+          now_ms,
+          GIN_COMPACT_PAGE_MAX,
+          &mut cursor,
+          budget,
+        )
+        .await
+        .map_err(|err| Error::runtime(format!("gin compaction failed: {err}")))?
+    };
+    if report.delta_cnt > 0 {
+      txn.commit().await?;
+    }
+    merged = merged.saturating_add(report.delta_cnt);
+    if let Some(next) = cursor {
+      state.gin_cursor_map.insert(*key, next);
+    }
+    state.gin_index_cursor = Some(*key);
+  }
+  state.last_gin_compact_ms = now_ms;
+  Ok(merged)
+}
+
 /// Runs both low-frequency GC-lease-holder sweeps and logs transient failures.
 pub(crate) async fn run_holder_sweeps<B: KvClient>(
   engine: &EngineCtx<B>,
@@ -198,5 +293,8 @@ pub(crate) async fn run_holder_sweeps<B: KvClient>(
   let cutoff_ts = engine.gc_queue().borrow().last_safe_point();
   if let Err(err) = sweep_expired_notify_tick(engine, now_ms, cutoff_ts, state, budget).await {
     log::warn!("anydb: infra notify log GC failed: {err}");
+  }
+  if let Err(err) = sweep_gin_delta_tick(engine, now_ms, state, budget).await {
+    log::warn!("anydb: infra GIN delta compaction failed: {err}");
   }
 }

@@ -6,7 +6,7 @@
 //! so a committed object or control-plane change never leaves one of those
 //! caches serving a stale descriptor.
 
-use anydb_autoid::AutoIdKey;
+use anydb_autoid::{AutoIdKey, AutoIdSlot};
 use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, Tso, UserId};
 use anydb_catalog::{AUTOID_KIND_TXID, CatalogInvalidation, TableLockScope};
 use anydb_cdc::{CdcChange, InvalidationKey, WatchEvent, WatchPayload};
@@ -226,6 +226,18 @@ impl<B: KvClient> EngineCtx<B> {
       watermark,
     } = key
     {
+      if sub_id & AutoIdSlot::RESET_MARKER_BIT != 0 {
+        let auto_key = AutoIdKey::from_raw(
+          org_id.get(),
+          db_id.get(),
+          kind,
+          object_id,
+          sub_id & !AutoIdSlot::RESET_MARKER_BIT,
+        );
+        self.invalidate_auto_id_seq(auto_key);
+        self.note_control_ts(commit_ts);
+        return;
+      }
       if kind == AUTOID_KIND_TXID {
         self.note_control_ts(commit_ts);
         return;
@@ -270,7 +282,10 @@ impl<B: KvClient> EngineCtx<B> {
         };
         self.apply_catalog_invalidation(inv);
         // A dropped table (`new_epoch == 0`) must not keep minting identifiers.
-        self.catalog.stats_cache.evict_table(org_id, db_id, table_id);
+        self
+          .catalog
+          .stats_cache
+          .evict_table(org_id, db_id, table_id);
         self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
         let drop_autoid = (new_epoch == 0).then_some(table_id);
         if schema_id.get() == 0 {
@@ -299,7 +314,11 @@ impl<B: KvClient> EngineCtx<B> {
         } else {
           self.apply_catalog_invalidation(CatalogInvalidation::database(org_id.get(), db_id.get()));
           self.evict_db_scope_at(org_id, db_id, ts);
-          self.catalog.txid_alloc_map.borrow_mut().evict_db(org_id, db_id);
+          self
+            .catalog
+            .txid_alloc_map
+            .borrow_mut()
+            .evict_db(org_id, db_id);
           self.catalog.stats_cache.evict_db(org_id, db_id);
           self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
           self.inval.idle_db.borrow_mut().remove(org_id, db_id);
@@ -380,7 +399,16 @@ impl<B: KvClient> EngineCtx<B> {
         sub_id,
         watermark,
       } => {
-        if kind != AUTOID_KIND_TXID {
+        if sub_id & AutoIdSlot::RESET_MARKER_BIT != 0 {
+          let auto_key = AutoIdKey::from_raw(
+            org_id.get(),
+            db_id.get(),
+            kind,
+            object_id,
+            sub_id & !AutoIdSlot::RESET_MARKER_BIT,
+          );
+          self.invalidate_auto_id_seq(auto_key);
+        } else if kind != AUTOID_KIND_TXID {
           let auto_key = AutoIdKey::from_raw(org_id.get(), db_id.get(), kind, object_id, sub_id);
           match watermark {
             Some(wm) => {

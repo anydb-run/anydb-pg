@@ -167,9 +167,15 @@ impl<B: KvClient> EngineCtx<B> {
         )
       })?;
     let snapshot = self
-      .org_snapshot(auth.org_id, budget)
+      .pg_role_snapshot(auth.org_id, auth.role_id, budget)
       .await
-      .map_err(engine_diag)?;
+      .map_err(engine_diag)?
+      .ok_or_else(|| {
+        pg_error(
+          SQLSTATE_UNDEFINED_OBJECT,
+          format!("role \"{}\" does not exist", auth.role_name),
+        )
+      })?;
     let role = snapshot
       .pg_role_of(auth.role_id)
       .filter(|r| r.org_id == auth.org_id)
@@ -319,9 +325,10 @@ impl<B: KvClient> EngineAuthSpi for PgOrgAuth<B> {
     }
     let snapshot = self
       .engine
-      .org_snapshot(org_id, timeout)
+      .pg_role_snapshot(org_id, org_lookup.identity.role_id, timeout)
       .await
-      .map_err(resolve_auth_error)?;
+      .map_err(resolve_auth_error)?
+      .ok_or(BaseError::Auth)?;
     // The role row must belong to the resolved org; an identifier owned by
     // another org never authorizes this session.
     let role = snapshot

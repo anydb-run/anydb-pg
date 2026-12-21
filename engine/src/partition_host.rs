@@ -78,8 +78,8 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
       .find(|meta| meta.phys_table_id == phys_table_id)
   }
 
-  /// Partition key columns of the scheme owning `phys_table_id`.
-  fn key_col_li_of(&self, phys_table_id: i64) -> Option<Vec<ColId>> {
+  /// Partition parent descriptor and key columns of the scheme owning `phys_table_id`.
+  fn key_col_li_of(&self, phys_table_id: i64) -> Option<(TableMeta, Vec<ColId>)> {
     let org = OrgId::new(self.org_id);
     let db = DatabaseId::new(self.db_id);
     let mut stack = vec![self.root_table_id];
@@ -98,7 +98,14 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
           .iter()
           .any(|(_, meta, _)| meta.phys_table_id == phys_table_id)
       {
-        return Some(snapshot.key_col_li);
+        let parent_meta = self
+          .engine
+          .catalog
+          .dir
+          .borrow()
+          .table_by_id(org, db, TableId::new(snapshot.root_table_id))
+          .map(|embed| embed.meta.clone())?;
+        return Some((parent_meta, snapshot.key_col_li));
       }
       for (_, meta, _) in snapshot.child_li {
         stack.push(meta.table_id);
@@ -198,13 +205,48 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
     budget: TimeoutBudget,
   ) -> Result<u64> {
     let Some(meta) = self.table_by_phys(phys_table_id) else {
-      return Ok(0);
+      return Err(Error::Session(Box::new(format!(
+        "default partition physical table {phys_table_id} disappeared"
+      ))));
     };
-    let Some(key_col_li) = self.key_col_li_of(phys_table_id) else {
-      return Ok(0);
+    let Some((parent_meta, parent_key_col_li)) = self.key_col_li_of(phys_table_id) else {
+      return Err(Error::Session(Box::new(format!(
+        "default partition physical table {phys_table_id} has no partition key metadata"
+      ))));
     };
-    if key_col_li.is_empty() {
-      return Ok(0);
+    if parent_key_col_li.is_empty() {
+      return Err(Error::Session(Box::new(format!(
+        "default partition physical table {phys_table_id} has an empty partition key"
+      ))));
+    }
+    // Parent and attached child descriptors keep independent ColId spaces, and
+    // ATTACH allows a different column order, so resolve every key column by
+    // name before decoding child rows.
+    let mut key_col_li = Vec::with_capacity(parent_key_col_li.len());
+    for parent_col_id in parent_key_col_li {
+      let parent_col = parent_meta.column(parent_col_id).ok_or_else(|| {
+        Error::Session(Box::new(format!(
+          "partition key column {parent_col_id:?} is missing from parent table"
+        )))
+      })?;
+      let child_col = meta
+        .column_li
+        .iter()
+        .find(|column| {
+          !column.dropped
+            && column
+              .name
+              .as_str()
+              .eq_ignore_ascii_case(parent_col.name.as_str())
+        })
+        .ok_or_else(|| {
+          Error::Session(Box::new(format!(
+            "default partition \"{}\" is missing partition key column \"{}\"",
+            meta.name.as_str(),
+            parent_col.name.as_str()
+          )))
+        })?;
+      key_col_li.push(child_col.col_id);
     }
     let store = TableStore::new(meta.clone(), handle_col(&meta))?;
     let mut txn = self.engine.begin_aux_txn(budget).await?;

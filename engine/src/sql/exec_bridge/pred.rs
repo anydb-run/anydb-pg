@@ -198,10 +198,11 @@ pub(super) fn collect_scan_context_pred(req: &ScanPredReq<'_>) -> ScanPredContex
   let mut cur = scan_id;
   let mut cur_offset = 0usize;
   let mut crossed_join = false;
+  let mut direct_chain = true;
   while let Some(parent_id) = unique_plan_parent(plan, cur) {
     match plan.node(parent_id) {
       Some(PlanNode::Filter { pred, .. }) => {
-        if cur == scan_id {
+        if direct_chain {
           direct_pred_li.push(*pred);
         }
         frame_li.push((vec![*pred], cur_offset));
@@ -221,6 +222,7 @@ pub(super) fn collect_scan_context_pred(req: &ScanPredReq<'_>) -> ScanPredContex
           frame_li.push((vec![on], cur_offset));
         }
         crossed_join = true;
+        direct_chain = false;
         cur = parent_id;
       }
       _ => break,

@@ -8,6 +8,7 @@ use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_index::{compile_expr, encode_expr_with_params, remap_expr_slots};
 use anydb_kv::KvClient;
 use anydb_plan::{BoundValue, PlanNode, Slot};
+use anydb_sql_dialect::PgDialect;
 use hipstr::{LocalHipByt, LocalHipStr};
 
 use super::prelude::*;
@@ -33,8 +34,8 @@ pub(super) fn compile_index_expr_bytes<B: KvClient>(
     .map_or_else(|| String::from("public"), |schema| schema.name.to_string());
   let sql = format!(
     "SELECT ({expr_sql}) FROM {}.{}",
-    quote_ident(&schema_name),
-    quote_ident(table.name.as_str())
+    anydb_gen::quote_ident::<PgDialect>(&schema_name),
+    anydb_gen::quote_ident::<PgDialect>(table.name.as_str())
   );
   let bind_ctx = BindContext::new(
     auth.org_id,
@@ -138,20 +139,6 @@ fn active_col_li(table: &TableMeta) -> Vec<ColId> {
     .filter(|col| !col.dropped)
     .map(|col| col.col_id)
     .collect()
-}
-
-/// Quotes one PostgreSQL identifier, doubling embedded quotes.
-fn quote_ident(name: &str) -> String {
-  let mut out = String::with_capacity(name.len() + 2);
-  out.push('"');
-  for ch in name.chars() {
-    if ch == '"' {
-      out.push('"');
-    }
-    out.push(ch);
-  }
-  out.push('"');
-  out
 }
 
 /// Whether a built-in function is volatile and cannot key an index.

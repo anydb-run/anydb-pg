@@ -265,12 +265,26 @@ pub(super) fn validate_attach_child_row_li<B: KvClient>(
       {
         continue;
       }
+      if child_meta
+        .index_li
+        .iter()
+        .any(|c| index_signature_matches(parent_meta, child_meta, parent_idx, c))
+      {
+        continue;
+      }
       if child_meta.index_li.iter().any(|c| {
         c.name
           .as_str()
           .eq_ignore_ascii_case(parent_idx.name.as_str())
       }) {
-        continue;
+        return Err(pg_error(
+          SQLSTATE_INVALID_OBJECT_DEFINITION,
+          format!(
+            "index \"{}\" on child table \"{}\" does not match the parent index definition",
+            parent_idx.name.as_str(),
+            child_meta.name.as_str()
+          ),
+        ));
       }
       let remapped = remap_index_for_child(parent_meta, child_meta, parent_idx, None)?;
       validate_unique_index_row_li(
@@ -283,6 +297,36 @@ pub(super) fn validate_attach_child_row_li<B: KvClient>(
     }
   }
   Ok(())
+}
+
+/// Whether one child index is the inherited copy of a parent index.
+///
+/// Names alone are not a definition: uniqueness, key/include column mappings,
+/// expression keys, partial predicates, operator classes and NULLS NOT
+/// DISTINCT must all agree before an existing child index can be reused.
+pub(super) fn index_signature_matches(
+  parent_meta: &TableMeta,
+  child_meta: &TableMeta,
+  parent_idx: &IndexMeta,
+  child_idx: &IndexMeta,
+) -> bool {
+  if !child_idx
+    .name
+    .as_str()
+    .eq_ignore_ascii_case(parent_idx.name.as_str())
+    || parent_idx.unique != child_idx.unique
+    || parent_idx.nulls_not_distinct != child_idx.nulls_not_distinct
+    || parent_idx.key_attr_li != child_idx.key_attr_li
+  {
+    return false;
+  }
+  let Ok(remapped) = remap_index_for_child(parent_meta, child_meta, parent_idx, None) else {
+    return false;
+  };
+  remapped.key_col_li == child_idx.key_col_li
+    && remapped.include_col_li == child_idx.include_col_li
+    && remapped.expr_raw == child_idx.expr_raw
+    && remapped.pred_raw == child_idx.pred_raw
 }
 
 pub(in super::super) fn validate_unique_index_row_li(

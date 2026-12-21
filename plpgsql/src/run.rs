@@ -11,8 +11,7 @@ use anydb_base::{Datum, OwnedDatum, SqlArray, SqlArrayBuilder, SqlType};
 use anydb_pg_err::OidMap;
 use anydb_sql_dialect::{PgDialect, SqlDialect};
 use anydb_sql_vm::{
-  Diagnostic, Error as VmError, HostOp, RecordValue, Result as VmResult, RoutineHostSpi,
-  RoutineOutput, RoutineVm, SqlState, VarValue,
+  Error as VmError, RecordValue, RoutineHostSpi, RoutineOutput, RoutineVm, SqlState, VarValue,
 };
 use hipstr::LocalHipStr;
 
@@ -23,82 +22,6 @@ use crate::{
   error::{Error, Result},
   ir::{CompiledFunction, RetKind},
 };
-
-/// Borrowing adapter so the caller keeps ownership of its async host.
-pub(crate) struct HostBorrow<'a, H>(pub(crate) &'a mut H);
-
-impl<H: RoutineHostSpi> RoutineHostSpi for HostBorrow<'_, H> {
-  type Cursor = H::Cursor;
-  type Plan = H::Plan;
-
-  async fn prepare(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> VmResult<Self::Plan> {
-    self.0.prepare(sql, arg_li).await
-  }
-
-  async fn exec_plan(&mut self, plan: &Self::Plan) -> VmResult<u64> {
-    self.0.exec_plan(plan).await
-  }
-
-  async fn open_cursor_plan(&mut self, plan: Self::Plan) -> VmResult<Self::Cursor> {
-    self.0.open_cursor_plan(plan).await
-  }
-
-  async fn exec_sql(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> VmResult<u64> {
-    self.0.exec_sql(sql, arg_li).await
-  }
-
-  async fn open_cursor(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> VmResult<Self::Cursor> {
-    self.0.open_cursor(sql, arg_li).await
-  }
-
-  async fn close_cursor(&mut self, cursor: Self::Cursor) -> VmResult<()> {
-    self.0.close_cursor(cursor).await
-  }
-
-  async fn eval_host_op(&mut self, op: &HostOp, arg_li: &[OwnedDatum]) -> VmResult<OwnedDatum> {
-    self.0.eval_host_op(op, arg_li).await
-  }
-
-  async fn exec_host_op(
-    &mut self,
-    op: &HostOp,
-    arg_li: &[OwnedDatum],
-  ) -> VmResult<Vec<OwnedDatum>> {
-    self.0.exec_host_op(op, arg_li).await
-  }
-
-  async fn push_savepoint(&mut self) -> VmResult<()> {
-    self.0.push_savepoint().await
-  }
-
-  async fn release_savepoint(&mut self) -> VmResult<()> {
-    self.0.release_savepoint().await
-  }
-
-  async fn rollback_savepoint(&mut self) -> VmResult<()> {
-    self.0.rollback_savepoint().await
-  }
-
-  fn savepoint_depth(&self) -> usize {
-    self.0.savepoint_depth()
-  }
-
-  async fn commit(&mut self) -> VmResult<()> {
-    self.0.commit().await
-  }
-
-  async fn rollback(&mut self) -> VmResult<()> {
-    self.0.rollback().await
-  }
-
-  async fn emit_notice(&mut self, diagnostic: Diagnostic) -> VmResult<()> {
-    self.0.emit_notice(diagnostic).await
-  }
-
-  async fn checkpoint(&mut self) -> VmResult<()> {
-    self.0.checkpoint().await
-  }
-}
 
 /// Runs one routine through the shared VM.
 pub async fn invoke_async<H: RoutineHostSpi>(
@@ -197,8 +120,8 @@ fn build_vm<'h, H: RoutineHostSpi>(
   arg_li: &[OwnedDatum],
   cfg: CallCfg,
   trigger: Option<TriggerBind<'_>>,
-) -> Result<RoutineVm<HostBorrow<'h, H>, PgDialect>> {
-  let mut vm = RoutineVm::<HostBorrow<'h, H>, PgDialect>::with_dialect(HostBorrow(host));
+) -> Result<RoutineVm<&'h mut H, PgDialect>> {
+  let mut vm = RoutineVm::<&'h mut H, PgDialect>::with_dialect(host);
   let argc = i32::try_from(arg_li.len()).unwrap_or(i32::MAX);
   declare(
     &mut vm,

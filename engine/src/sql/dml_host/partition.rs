@@ -159,3 +159,81 @@ pub(super) fn resolve_target_partition<B: KvClient>(
     return Ok((child_meta, child_store));
   }
 }
+
+/// Rejects a direct DML row that does not belong to the target leaf partition.
+///
+/// A direct write to a leaf cannot rely on `route_target`, because the leaf has
+/// no child scheme of its own. Every ancestor partition must route the same
+/// row back down to this exact physical table, otherwise the row would be
+/// invisible to parent scans and could duplicate another leaf's key.
+pub(super) fn validate_partition_boundary<B: KvClient>(
+  bridge: &BridgeCtx<'_, B>,
+  table: &TableMeta,
+  projection: &[ColId],
+  row: &[OwnedDatum],
+) -> PgResult<()> {
+  let mut child_id = table.table_id;
+  let mut depth = 0_u32;
+  while let Some(parent_id) =
+    bridge
+      .engine
+      .tier2
+      .parent_of_child(bridge.auth.org_id, bridge.auth.db_id, child_id)
+  {
+    depth = depth.saturating_add(1);
+    if depth > 64 {
+      return Err(pg_error(
+        SQLSTATE_INTERNAL_ERROR,
+        "partition ancestor chain is too deep",
+      ));
+    }
+    let parent_meta = bridge
+      .engine
+      .catalog
+      .dir
+      .borrow()
+      .table_by_id(bridge.auth.org_id, bridge.auth.db_id, parent_id)
+      .map(|embed| embed.meta.clone())
+      .ok_or_else(|| {
+        pg_error(
+          SQLSTATE_UNDEFINED_TABLE,
+          format!("partition ancestor \"{parent_id:?}\" does not exist"),
+        )
+      })?;
+    // Rebuild the ancestor-order row directly from the leaf table descriptor,
+    // matching columns by name so arbitrary nested ColId layouts stay aligned.
+    let ancestor_img = image::image_of(&parent_meta, table, projection, row);
+    let pair_li: Vec<(ColId, OwnedDatum)> = parent_meta
+      .column_li
+      .iter()
+      .enumerate()
+      .filter(|(_, column)| !column.dropped)
+      .map(|(ord, column)| {
+        (
+          column.col_id,
+          ancestor_img
+            .val_li
+            .get(ord)
+            .cloned()
+            .unwrap_or(OwnedDatum::Null),
+        )
+      })
+      .collect();
+    let (routed_meta, _) = resolve_target_partition(bridge, &parent_meta, &pair_li)?;
+    if routed_meta.phys_table_id != table.phys_table_id {
+      return Err(Box::new(
+        PgDiag::new(
+          SQLSTATE_CHECK_VIOLATION,
+          format!(
+            "new row for relation \"{}\" does not satisfy partition bound of relation \"{}\"",
+            table.name.as_str(),
+            parent_meta.name.as_str()
+          ),
+        )
+        .with_table(table.name.as_str()),
+      ));
+    }
+    child_id = parent_id;
+  }
+  Ok(())
+}

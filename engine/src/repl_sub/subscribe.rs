@@ -2,7 +2,6 @@
 
 use anydb_base::{ExpBackoff, TimeoutBudget};
 use anydb_catalog::Catalog;
-use anydb_pg_repl::SnapshotAction;
 use log::error;
 
 use super::*;
@@ -243,14 +242,27 @@ async fn run_subscription_loop<B: KvClient>(
         }
         continue;
       }
-      match sub.create_replication_slot(SnapshotAction::Use).await {
+      match sub.create_exported_slot_use_snapshot(&entry.slot_name).await {
         Ok(created) => {
           create_slot_pending = false;
           start_lsn = created.consistent_point;
           // A freshly created slot owns a new snapshot, so every table must
           // recopy against its consistent point instead of an older slot's
-          // completed state.
-          sink.reset_subscription_sync();
+          // completed state. Partially applied rows and copy cursors from a
+          // failed attempt are cleared in the same reset.
+          if let Err(err) = sink.reset_initial_copy().await {
+            warn!(
+              "subscription `{}` initial copy reset after slot creation failed: {err}",
+              entry.name
+            );
+            let _ = sub.abort_snapshot_txn().await;
+            recreate_slot = true;
+            create_slot_pending = true;
+            if wait_or_abort(&abort, retry_backoff.next_delay()).await {
+              break;
+            }
+            continue;
+          }
           sink.set_applied_lsn(start_lsn);
           if let Err(err) = sink.persist_subscription_sync().await {
             warn!(
@@ -318,7 +330,12 @@ async fn run_subscription_loop<B: KvClient>(
             recreate_slot = true;
             create_slot_pending = true;
             if !sink.has_active_txn() {
-              sink.reset_subscription_sync();
+              if let Err(reset_err) = sink.reset_initial_copy().await {
+                warn!(
+                  "subscription `{}` initial copy reset failed: {reset_err}",
+                  entry.name
+                );
+              }
               if let Err(persist_err) = sink.persist_subscription_sync().await {
                 warn!(
                   "subscription `{}` sync state reset failed: {persist_err}",
@@ -344,7 +361,12 @@ async fn run_subscription_loop<B: KvClient>(
       if entry.create_slot {
         recreate_slot = true;
         create_slot_pending = true;
-        sink.reset_subscription_sync();
+        if let Err(reset_err) = sink.reset_initial_copy().await {
+          warn!(
+            "subscription `{}` initial copy reset failed: {reset_err}",
+            entry.name
+          );
+        }
         if let Err(persist_err) = sink.persist_subscription_sync().await {
           warn!(
             "subscription `{}` sync state reset failed: {persist_err}",

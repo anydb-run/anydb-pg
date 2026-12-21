@@ -4,6 +4,7 @@ use anydb_base::UserId;
 use anydb_ddl::{MATVIEW_COMMIT_BATCH, MatView, UniqueIndex};
 use anydb_fts::gin::{GinConfig, GinDocKey, GinWriteKey, ShardedGin};
 use anydb_fts_core::{TsVector, parse_or_tokenize_vector};
+use anydb_index::NodeWrite;
 use anydb_kv::KvClient;
 
 use super::super::prelude::*;
@@ -11,6 +12,9 @@ use crate::engine::{MATVIEW_REFRESH_RENEW_MS, SidecarKeyReconcileReq, SidecarKin
 
 /// One staging HNSW index and its indexed column.
 type StagingHnswLi<B> = Vec<(KvHnswIndex<HnswUsageKv<B>>, ColId)>;
+
+/// Nodes merged per bounded staging HNSW flush step.
+const HNSW_FLUSH_BATCH: usize = 256;
 
 /// One GIN index rebound to a staging physical table during refresh.
 struct StagingGin {
@@ -220,12 +224,13 @@ pub(super) async fn populate_staging_rows<B: KvClient>(
             .bind_node(&Handle::Int(*row_id), budget)
             .await
             .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+          let write_li = [NodeWrite {
+            node: node_id,
+            vector,
+            neighbor_li: &[],
+          }];
           index
-            .put_node(node_id, vector, &[], budget)
-            .await
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-          index
-            .enqueue(node_id, budget)
+            .put_and_enqueue_batch(&write_li, budget)
             .await
             .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
         }
@@ -234,7 +239,7 @@ pub(super) async fn populate_staging_rows<B: KvClient>(
   }
   for (index, _) in &mut staging_hnsw_li {
     while index
-      .flush_delta(usize::MAX, budget)
+      .flush_delta(HNSW_FLUSH_BATCH, budget)
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
       > 0

@@ -8,9 +8,10 @@ use log::warn;
 
 use super::{
   CopyCommitTarget, EmbedInboundSink, EngineCtx, GinDocAllocator, GinOp, GinWriteCtx, Handle,
-  PendingCommit, Rc, ReplError, ReplResult, SessionIdentity, SqlTxn, SqlTxnCfg,
-  TiKvGinStore, Tier2State, copy_cursor_key, tso_physical_ms,
+  PendingCommit, Rc, ReplError, ReplResult, SessionIdentity, SqlTxn,
+  SqlTxnCfg, TiKvGinStore, Tier2State, copy_cursor_key, tso_physical_ms,
 };
+use super::pending::PendingResolution;
 use crate::{
   engine::SubscriptionSyncState,
   sql::dml_host::{HnswRowStage, HnswUsageCtx, ReplTriggerRunner, flush_hnsw},
@@ -18,6 +19,23 @@ use crate::{
 
 /// Savepoint name covering one replicated row's staged index mutations.
 const ROW_SAVEPOINT: &str = "repl_row";
+
+/// Whether a failed commit may still have landed and must be probed.
+fn commit_outcome_unknown(err: &StoreError) -> bool {
+  match err {
+    StoreError::Kv(
+      KvError::Timeout(_)
+      | KvError::Undetermined
+      | KvError::RegionError(_)
+      | KvError::Grpc(_)
+      | KvError::Flow(_)
+      | KvError::Base(_),
+    )
+    | StoreError::Timeout(_)
+    | StoreError::Base(_) => true,
+    _ => false,
+  }
+}
 
 /// Persistent trigger capability attached to one inbound sink.
 pub(super) struct TriggerCfg<B: KvClient> {
@@ -220,14 +238,12 @@ impl<B: KvClient> EmbedInboundSink<B> {
 
   pub(super) async fn begin_inbound(&mut self, txn_source: u64) -> ReplResult<()> {
     self.ensure_pending_loaded().await?;
-    if self.pending_commit.is_some() {
-      if self.try_resolve_pending_commit().await? {
-        // The durable sync row proved the previous commit landed.
-      } else {
-        return Err(ReplError::Protocol(
-          "previous inbound commit is undetermined".into(),
-        ));
-      }
+    if self.pending_commit.is_some()
+      && self.try_resolve_pending_commit().await? == PendingResolution::Undetermined
+    {
+      return Err(ReplError::Protocol(
+        "previous inbound commit is undetermined".into(),
+      ));
     }
     if self.active_txn.is_some() {
       return Err(ReplError::Protocol(
@@ -238,7 +254,17 @@ impl<B: KvClient> EmbedInboundSink<B> {
     self.trigger = None;
     self.hnsw_pending.borrow_mut().clear();
     self.clear_copy_pending();
-    let txn = Rc::new(Mutex::new(self.begin_txn(txn_source).await?));
+    let mut txn = self.begin_txn(txn_source).await?;
+    if let Some(ctx) = self.sub_sync.as_ref() {
+      // The subscription sync row is the fixed primary lock of every inbound
+      // transaction, so an undetermined commit can always be probed through it.
+      let key = ctx.key.clone();
+      let encoded = ctx.committed.encode();
+      txn
+        .put(&key, &encoded)
+        .map_err(|err| ReplError::Backend(err.to_string()))?;
+    }
+    let txn = Rc::new(Mutex::new(txn));
     self.active_txn = Some(Rc::clone(&txn));
     if let Err(err) = self.start_trigger_runner(Rc::clone(&txn)).await {
       self.active_txn = None;
@@ -343,10 +369,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
           outcome
         }
         Err(err) => {
-          let undetermined = matches!(
-            txn.commit().await,
-            Err(StoreError::Kv(KvError::RegionError(_)))
-          );
+          let undetermined = commit_outcome_unknown(&err);
           if undetermined {
             let (before_lsn, before_raw) = match sync_before {
               Some((lsn, raw)) => (lsn, Some(raw)),
@@ -374,8 +397,11 @@ impl<B: KvClient> EmbedInboundSink<B> {
             self.active_txn = Some(Rc::clone(&txn_rc));
             drop(txn_rc);
             match self.try_resolve_pending_commit().await {
-              Ok(true) => return Ok(()),
-              Ok(false) => {
+              Ok(PendingResolution::Committed) => return Ok(()),
+              Ok(PendingResolution::RolledBack) => {
+                return Err(ReplError::Backend(err.to_string()));
+              }
+              Ok(PendingResolution::Undetermined) => {
                 if let Err(persist_err) = self.persist_pending_commit().await {
                   warn!("subscription pending commit persist failed: {persist_err}");
                 }

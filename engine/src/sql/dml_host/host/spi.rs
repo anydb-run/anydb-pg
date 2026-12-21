@@ -3,6 +3,8 @@ use crate::sql::store_diag;
 
 impl<B: KvClient> DmlHostSpi<B> for EmbedDmlHost<'_, B> {
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
+    partition::validate_partition_boundary(self.bridge, &self.table, projection, row)
+      .map_err(ExecError::Diag)?;
     constraint::validate_enum_not_null(self.bridge, &self.table, projection, row)
       .map_err(ExecError::Diag)
   }

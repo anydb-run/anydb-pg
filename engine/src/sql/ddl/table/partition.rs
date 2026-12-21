@@ -1,6 +1,10 @@
 //! Partition scheme registration and partition child creation.
 
+use core::slice;
+
 use anydb_kv::KvClient;
+use anydb_partition::{Error as PartError, PartitionHost};
+use anydb_pg_err::SQLSTATE_CHECK_VIOLATION;
 
 use super::{
   super::{
@@ -46,11 +50,20 @@ pub(super) async fn register_partition_scheme<B: KvClient>(
     })
     .collect();
   if key_col_li.len() != key_name_li.len() {
-    // PostgreSQL allows arbitrary expressions in a partition key. AnyDB does
-    // not model expression partitioning, so keep the table unpartitioned:
-    // rows and query results stay correct and the parent relation keeps all
-    // data instead of rejecting an otherwise valid CREATE TABLE.
-    return Ok(());
+    let missing = key_name_li
+      .iter()
+      .find(|name| {
+        !meta
+          .column_li
+          .iter()
+          .any(|c| !c.dropped && c.name.as_str().eq_ignore_ascii_case(name))
+      })
+      .map(String::as_str)
+      .unwrap_or_default();
+    return Err(pg_error(
+      SQLSTATE_UNDEFINED_COLUMN,
+      format!("column \"{missing}\" named in partition key does not exist"),
+    ));
   }
   if strategy_name.eq_ignore_ascii_case("HASH") && modulus.is_some() {
     let part_cnt = modulus.unwrap_or(4);
@@ -241,13 +254,76 @@ pub(super) async fn create_partition_child<B: KvClient>(
         ),
       )
     })?;
-  let sub_part = subpartition.and_then(|part_by| partition_by_spec(arena, part_by));
+  let exists_in_dir = engine
+    .catalog
+    .dir
+    .borrow()
+    .table_in(auth.org_id, auth.db_id, child_schema_id, child_name)
+    .is_some();
+  let live_exists = !exists_in_dir
+    && engine
+      .catalog
+      .kv
+      .table_exists_by_name(auth.org_id, auth.db_id, child_schema_id, child_name, budget)
+      .await
+      .map_err(store_diag)?;
+  if exists_in_dir || live_exists {
+    return Err(pg_error(
+      SQLSTATE_DUPLICATE_TABLE,
+      format!("relation \"{child_name}\" already exists"),
+    ));
+  }
+  let sub_part = subpartition
+    .map(|part_by| partition_by_spec(arena, part_by))
+    .transpose()?;
+  let part_dir = engine
+    .tier2
+    .partition_directory(auth.org_id, auth.db_id, parent_meta.table_id)
+    .ok_or_else(|| {
+      pg_error(
+        SQLSTATE_INVALID_OBJECT_DEFINITION,
+        format!("table \"{}\" is not partitioned", parent_meta.name),
+      )
+    })?;
   let key_kind_li = engine
     .tier2
     .part_snapshot_for_table(auth.org_id, auth.db_id, parent_meta.table_id.get())
     .map(|snap| snap.key_kind_li)
     .unwrap_or_default();
   let bound = part_bound_from_ast(arena, bound, &key_kind_li)?;
+  let candidate = Partition::new(
+    PartitionMeta::new(child_name.to_owned(), 0, 0).with_tier_policy(TierPolicy::HOT_ONLY),
+    bound.clone(),
+  );
+  part_dir
+    .validate_attach(&[], &candidate)
+    .map_err(partition_diag)?;
+  if !bound.is_default()
+    && let Some(default_part) = part_dir.root().default_part()
+  {
+    let host = EmbedPartitionHost::new(
+      engine,
+      auth.org_id.get(),
+      auth.db_id.get(),
+      parent_meta.table_id.get(),
+    );
+    if host
+      .scan_matching_any(
+        default_part.meta.phys_table_id,
+        slice::from_ref(&bound),
+        budget,
+      )
+      .await
+      .map_err(partition_diag)?
+      != 0
+    {
+      let err = PartError::PartitionOverlap {
+        existing: default_part.meta.name.clone(),
+        incoming: LocalHipStr::from(child_name),
+      };
+      return Err(partition_diag(err));
+    }
+  }
   let child_meta = create_table_from_parent(
     engine,
     auth,
@@ -300,4 +376,14 @@ pub(super) async fn create_partition_child<B: KvClient>(
   }
   apply_default_table_acl(engine, auth, &child_meta, budget).await?;
   Ok(())
+}
+
+/// Translates one partition failure into its PostgreSQL diagnostic.
+fn partition_diag(err: PartError) -> Box<PgDiag> {
+  match err {
+    err @ (PartError::PartitionOverlap { .. } | PartError::DuplicateDefault(_)) => {
+      pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string())
+    }
+    other => pg_error(other.sqlstate(), other.to_string()),
+  }
 }

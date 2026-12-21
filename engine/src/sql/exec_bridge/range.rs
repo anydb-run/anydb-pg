@@ -98,6 +98,45 @@ pub(super) struct ScanHintCtx<'a> {
 
 pub(super) type DmlIndexScore = (usize, bool);
 
+/// Whether any expression node in the subtree rooted at `root` is set-returning.
+fn expr_has_srf(plan: &PlanRef<'_>, root: ExprId) -> bool {
+  let mut stack = vec![root];
+  while let Some(id) = stack.pop() {
+    if plan.is_set_returning(id) {
+      return true;
+    }
+    let Some(node) = plan.expr.node(id) else {
+      continue;
+    };
+    match node {
+      ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
+        stack.push(*arg);
+      }
+      ExprNode::Binary { left, right, .. }
+      | ExprNode::And(left, right)
+      | ExprNode::Or(left, right)
+      | ExprNode::IsDistinct { left, right, .. }
+      | ExprNode::NullIf(left, right) => {
+        stack.push(*left);
+        stack.push(*right);
+      }
+      ExprNode::Case { when_li, default } => {
+        stack.push(*default);
+        if let Some(arg_li) = plan.expr.arg_slice(when_li.clone()) {
+          stack.extend(arg_li.iter().copied());
+        }
+      }
+      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
+        if let Some(arg_li) = plan.expr.arg_slice(range.clone()) {
+          stack.extend(arg_li.iter().copied());
+        }
+      }
+      _ => {}
+    }
+  }
+  false
+}
+
 fn resolve_sort_nulls_first(key: &SortKey) -> bool {
   let resolved = if key.null_order == NullOrder::Default {
     anydb_exec::default_null_order::<PgDialect>(key.dir)
@@ -127,6 +166,7 @@ pub(super) fn resolve_scan_order_limit(
   let mut sort_matched: Option<bool> = None;
   let mut has_unmatched_sort = false;
   let mut limit_val: Option<u32> = None;
+  let mut saw_project = false;
 
   loop {
     let consumer_li = node_consumer_li(plan, cur);
@@ -135,6 +175,9 @@ pub(super) fn resolve_scan_order_limit(
     };
     match plan.node(*next_id) {
       Some(PlanNode::Filter { .. }) => {
+        if saw_project {
+          break;
+        }
         cur = *next_id;
       }
       Some(PlanNode::Project { item_li, .. }) => {
@@ -144,6 +187,13 @@ pub(super) fn resolve_scan_order_limit(
         else {
           break;
         };
+        if slice
+          .iter()
+          .any(|item| expr_has_srf(plan, item.expr))
+        {
+          break;
+        }
+        saw_project = true;
         let mut next_map = Vec::with_capacity(slice.len());
         for item in slice {
           let mapped = unwrap_same_family_slot(plan, item.expr)
@@ -360,6 +410,11 @@ pub(super) fn build_composite_key_bound(
   }
 
   let mut multi_li: TableRangeLi = Vec::new();
+  let prefix_stop = if prefix.is_empty() {
+    None
+  } else {
+    strinc(&prefix)
+  };
   if !has_range && let Some((_, val_li)) = pred_ctx.in_eq_li.iter().find(|(c, _)| *c == next_cid) {
     let last_col = eq_prefix_len + 1 == key_col_li.len();
     for val in val_li {
@@ -375,7 +430,16 @@ pub(super) fn build_composite_key_bound(
         s.push(0);
         Some(s)
       } else {
-        key_successor(next_ty, &col_key).map(|next| prefix_key(prefix.as_slice(), &next))
+        match key_successor(next_ty, &col_key) {
+          Some(next) => Some(prefix_key(prefix.as_slice(), &next)),
+          None => match &prefix_stop {
+            Some(stop) => Some(stop.clone()),
+            None => {
+              every_bound_exact = false;
+              None
+            }
+          },
+        }
       };
       multi_li.push((Some(start_b), stop_b));
     }
@@ -390,11 +454,6 @@ pub(super) fn build_composite_key_bound(
     && local_stop.is_some()
     && meta.column(next_cid).is_none_or(|c| !c.not_null);
   let prefix_start = (!prefix.is_empty()).then(|| prefix.to_vec());
-  let prefix_stop = if prefix.is_empty() {
-    None
-  } else {
-    strinc(&prefix)
-  };
   let start = match (prefix_start, local_start) {
     (Some(p), Some(l)) => Some(p.max(l)),
     (Some(p), None) => Some(p),
@@ -475,4 +534,68 @@ pub(super) fn build_index_lookup_hint(
 ) -> Option<SecondaryIndexPick> {
   let adapt = collect_expr_adapt(ctx);
   materialize_index_pick(ctx, index, &adapt)
+}
+
+#[cfg(test)]
+mod r31p19_tests {
+  use super::*;
+  use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TableId, TierPolicy};
+  use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+
+  fn table_meta() -> TableMeta {
+    let column_li = vec![
+      ColumnMeta::new(ColId::new(1), "p", SqlType::Int4),
+      ColumnMeta::new(ColId::new(2), "a", SqlType::Int4),
+      ColumnMeta::new(ColId::new(3), "b", SqlType::Int4),
+    ];
+    TableMeta {
+      org_id: OrgId::new(1),
+      db_id: DatabaseId::new(1),
+      schema_id: SchemaId::new(1),
+      table_id: TableId::new(1),
+      name: "t".into(),
+      pg_oid: FIRST_USER_OID,
+      phys_table_id: 1024,
+      scope_id: None,
+      temporary: false,
+      unlogged: false,
+      replica_identity: ReplicaIdentity::Default,
+      replica_identity_index_id: None,
+      relallfrozen: 0,
+      table_version: 1,
+      identity_col: None,
+      column_li,
+      constraint_li: Vec::new(),
+      foreign_key_li: Vec::new(),
+      index_li: Vec::new(),
+      tier_policy: TierPolicy::HOT_ONLY,
+      rls: false,
+      force_rls: false,
+      owner: RoleId::new(1),
+    }
+  }
+
+  #[test]
+  fn composite_in_hits_column_max_and_clamps_to_prefix_stop() {
+    let meta = table_meta();
+    let mut pred_ctx = ScanPredContext::default();
+    pred_ctx.eq_li.push((ColId::new(1), OwnedDatum::Int4(1)));
+    pred_ctx.in_eq_li.push((
+      ColId::new(2),
+      vec![OwnedDatum::Int4(10), OwnedDatum::Int4(i32::MAX)],
+    ));
+    let bound = build_composite_key_bound(
+      &[],
+      &[ColId::new(1), ColId::new(2), ColId::new(3)],
+      &meta,
+      &pred_ctx,
+      true,
+    );
+    let mut prefix = IndexKeyBuf::new();
+    anydb_exec::encode_pk_col_bytes(&OwnedDatum::Int4(1), SqlType::Int4, &mut prefix)
+      .expect("prefix key");
+    let expected = strinc(&prefix).expect("prefix successor");
+    assert_eq!(bound.range_li.len(), 2);
+    assert_eq!(bound.range_li[1].1.as_deref(), Some(expected.as_slice()));
+  }
 }

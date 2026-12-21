@@ -232,6 +232,13 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
           .0
           .reset_budget(key, kind, base_val, budget)
           .await
+          .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+        engine
+          .catalog
+          .auto_id
+          .0
+          .invalidate_cluster_budget(key, budget)
+          .await
       } else {
         engine
           .catalog
@@ -239,12 +246,25 @@ pub(super) async fn exec_alter_sequence<B: KvClient>(
           .0
           .force_rebase_budget(key, kind, base_val, budget)
           .await
+          .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+        engine
+          .catalog
+          .auto_id
+          .0
+          .invalidate_cluster_budget(key, budget)
+          .await
       };
       watermark.map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
     } else {
-      // Option changes drop this core's cached window so the next allocation
-      // refills above the durable watermark instead of serving old-step values.
-      engine.catalog.auto_id.0.invalidate(key);
+      // Every peer core must abandon windows reserved under the old options,
+      // so the change writes a reset marker in addition to evicting locally.
+      engine
+        .catalog
+        .auto_id
+        .0
+        .invalidate_cluster_budget(key, budget)
+        .await
+        .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
     }
     engine
       .catalog
@@ -380,6 +400,12 @@ pub(super) fn resolve_sequence_option(
     return Err(pg_error(
       SQLSTATE_INVALID_PARAMETER_VALUE,
       format!("MINVALUE ({min_value}) must be less than MAXVALUE ({max_value})"),
+    ));
+  }
+  if min_value <= 0 {
+    return Err(pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "negative sequence values are not supported",
     ));
   }
   let start = match option.start {

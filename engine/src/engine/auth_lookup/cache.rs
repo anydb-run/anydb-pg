@@ -5,19 +5,24 @@ use core::{
   pin::pin,
   task::Poll,
 };
-use std::{rc::Rc, time::Instant};
+use std::{
+  cell::RefCell,
+  rc::Rc,
+  time::Instant,
+};
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, Tso};
 use anydb_kv::{GetReq, KvClient, ReadMode, ScanReq};
 use anydb_org::{
   DbGrant, Error as OrgError, OrgMeta, OrgMetaRow, OrgRole, RoleMember, UserRecord,
-  grant_org_prefix, org_key, org_role_main_prefix, org_role_member_org_prefix,
-  org_role_member_rev_prefix, parse_grant_key, user_org_prefix,
+  grant_org_prefix, grant_user_prefix, org_key, org_role_key, org_role_main_prefix,
+  org_role_member_org_prefix, org_role_member_rev_prefix, parse_grant_key, parse_grant_rev_key,
+  user_key, user_org_prefix,
 };
 use anydb_runtime::{Error as RuntimeError, Result as RuntimeResult};
 use anydb_tuple::PREFIX_LEN;
 use hipstr::LocalHipStr;
-use ihash::HashSet;
+use ihash::{HashMap, HashSet};
 
 use super::{
   payload::{
@@ -40,6 +45,24 @@ const ROLE_MEMBER_KEY_LEN: usize = PREFIX_LEN + 8 + 1 + 1 + 8 + 8;
 const AUTH_READ_SOURCE: &str = "pg_org_auth";
 /// Maximum keys returned by one control-plane prefix scan.
 const AUTH_SCAN_LIMIT: u32 = u32::MAX;
+/// Maximum scoped role snapshots kept by the per-core lookup cache.
+const ROLE_SNAPSHOT_CACHE_CAP: usize = 256;
+
+/// Key of one cached scoped role snapshot.
+type RoleSnapshotKey = ([u8; 16], OrgId, RoleId);
+
+/// One cached scoped role snapshot fenced by its `_sys` observation.
+struct RoleSnapshotEntry {
+  clear_gen: u64,
+  org_gen: u64,
+  snapshot: Rc<OrgSnapshot>,
+}
+
+thread_local! {
+  /// Scoped role snapshots shared by every warm login on this worker core.
+  static ROLE_SNAPSHOT_CACHE: RefCell<HashMap<RoleSnapshotKey, RoleSnapshotEntry>> =
+    RefCell::new(HashMap::default());
+}
 
 /// Targeted lookup key for a single `_pg` database.
 #[derive(Clone, Copy)]
@@ -316,7 +339,23 @@ impl<B: KvClient> EngineCtx<B> {
   ) -> RuntimeResult<HashSet<RoleId>> {
     let backend = &self.store.sys_backend;
     let read_ts = backend.tso().await?;
+    let (visited, _) = self
+      .load_role_closure_at(org_id, login_role_id, read_ts, budget)
+      .await?;
+    Ok(visited)
+  }
+
+  /// Scans the transitive reverse membership closure at one fixed timestamp.
+  async fn load_role_closure_at(
+    &self,
+    org_id: OrgId,
+    login_role_id: RoleId,
+    read_ts: u64,
+    budget: TimeoutBudget,
+  ) -> RuntimeResult<(HashSet<RoleId>, Vec<RoleMember>)> {
+    let backend = &self.store.sys_backend;
     let mut visited = HashSet::default();
+    let mut edge_li = Vec::new();
     let mut queue = vec![login_role_id];
     visited.insert(login_role_id);
     while let Some(member_id) = queue.pop() {
@@ -327,18 +366,261 @@ impl<B: KvClient> EngineCtx<B> {
         budget,
       )
       .await?;
-      for (key, _) in pair_li {
+      for (key, raw) in pair_li {
         let Some((key_org, key_member, granted_id)) =
           parse_pg_member_edge(&key, ROLE_MEMBER_REV_TAG)
         else {
           continue;
         };
-        if key_org == org_id && key_member == member_id && visited.insert(granted_id) {
+        if key_org != org_id || key_member != member_id {
+          continue;
+        }
+        let edge = RoleMember::decode_flag(
+          key_org,
+          EngineKind::Pg,
+          granted_id,
+          member_id,
+          &raw,
+        )
+        .map_err(|err| RuntimeError::Org(Box::new(err)))?;
+        edge_li.push(edge);
+        if visited.insert(granted_id) {
           queue.push(granted_id);
         }
       }
     }
-    Ok(visited)
+    Ok((visited, edge_li))
+  }
+
+  /// Loads only the rows needed to authorize one PG role.
+  async fn load_pg_role_snapshot_once(
+    &self,
+    org_id: OrgId,
+    role_id: RoleId,
+    budget: TimeoutBudget,
+  ) -> RuntimeResult<Option<OrgSnapshot>> {
+    let backend = &self.store.sys_backend;
+    let read_ts = backend.tso().await?;
+    let val_li = backend
+      .get(GetReq {
+        key_li: vec![
+          org_key(org_id),
+          org_role_key(org_id, EngineKind::Pg, role_id),
+        ],
+        ts: read_ts,
+        mode: ReadMode::Leader,
+        budget,
+        now: Instant::now(),
+        request_source: Some(AUTH_READ_SOURCE.into()),
+      })
+      .await?;
+    let org_meta = match val_li.first().and_then(|value| value.as_ref()) {
+      Some(raw) => Some(
+        OrgMetaRow::decode(raw)
+          .map_err(|err| RuntimeError::Org(Box::new(err)))?
+          .meta,
+      ),
+      None => None,
+    };
+    let Some(role_raw) = val_li.get(1).and_then(|value| value.as_ref()) else {
+      return Ok(None);
+    };
+    let role = OrgRole::decode(role_raw).map_err(|err| RuntimeError::Org(Box::new(err)))?;
+    if role.org_id != org_id || role.engine != EngineKind::Pg || role.role_id != role_id {
+      return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
+    }
+    let (visited, role_member_li) = self
+      .load_role_closure_at(org_id, role_id, read_ts, budget)
+      .await?;
+    let mut extra_id_li: Vec<RoleId> = visited
+      .iter()
+      .copied()
+      .filter(|granted| *granted != role_id)
+      .collect();
+    extra_id_li.sort_unstable();
+    let mut role_li = Vec::with_capacity(extra_id_li.len().saturating_add(1));
+    role_li.push(role);
+    if !extra_id_li.is_empty() {
+      let key_li = extra_id_li
+        .iter()
+        .map(|granted| org_role_key(org_id, EngineKind::Pg, *granted))
+        .collect();
+      let extra_li = backend
+        .get(GetReq {
+          key_li,
+          ts: read_ts,
+          mode: ReadMode::Leader,
+          budget,
+          now: Instant::now(),
+          request_source: Some(AUTH_READ_SOURCE.into()),
+        })
+        .await?;
+      for raw in extra_li.into_iter().flatten() {
+        let extra = OrgRole::decode(&raw).map_err(|err| RuntimeError::Org(Box::new(err)))?;
+        if extra.org_id != org_id || extra.engine != EngineKind::Pg {
+          return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
+        }
+        role_li.push(extra);
+      }
+    }
+    let mut user_li = Vec::new();
+    let mut grant_li = Vec::new();
+    if let Some(user_id) = role_li
+      .first()
+      .and_then(|login| login.user_id)
+    {
+      let user_val_li = backend
+        .get(GetReq {
+          key_li: vec![user_key(org_id, user_id)],
+          ts: read_ts,
+          mode: ReadMode::Leader,
+          budget,
+          now: Instant::now(),
+          request_source: Some(AUTH_READ_SOURCE.into()),
+        })
+        .await?;
+      if let Some(raw) = user_val_li.into_iter().next().flatten() {
+        let user = UserRecord::decode(&raw).map_err(|err| RuntimeError::Org(Box::new(err)))?;
+        if user.org_id != org_id || user.user_id != user_id {
+          return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
+        }
+        user_li.push(user);
+      }
+      let pair_li = scan_sys_prefix(
+        backend,
+        grant_user_prefix(org_id, user_id),
+        read_ts,
+        budget,
+      )
+      .await?;
+      for (rev_key, rev_raw) in pair_li {
+        let Some((key_org, key_user, db_id)) = parse_grant_rev_key(&rev_key) else {
+          return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
+        };
+        if key_org != org_id || key_user != user_id || !rev_raw.is_empty() {
+          return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
+        }
+        grant_li.push(DbGrant {
+          org_id,
+          db_id,
+          user_id,
+        });
+      }
+    }
+    Ok(Some(OrgSnapshot::from_sys(
+      org_meta,
+      Tso::new(read_ts),
+      role_li,
+      role_member_li,
+      user_li,
+      grant_li,
+    )))
+  }
+
+  /// Returns the cached scoped snapshot of one PG role when still fresh.
+  fn cached_pg_role_snapshot(
+    &self,
+    key: RoleSnapshotKey,
+    org_id: OrgId,
+  ) -> Option<Rc<OrgSnapshot>> {
+    let observed = self.inval.org_cache.borrow().observe_sys(org_id);
+    ROLE_SNAPSHOT_CACHE.with(|cell| {
+      let cache = cell.borrow();
+      let entry = cache.get(&key)?;
+      (entry.clear_gen == observed.clear_gen && entry.org_gen == observed.org_gen)
+        .then(|| Rc::clone(&entry.snapshot))
+    })
+  }
+
+  /// Stores one scoped role snapshot fenced by its pre-load observation.
+  fn store_pg_role_snapshot(
+    &self,
+    key: RoleSnapshotKey,
+    clear_gen: u64,
+    org_gen: u64,
+    snapshot: Rc<OrgSnapshot>,
+  ) {
+    ROLE_SNAPSHOT_CACHE.with(|cell| {
+      let mut cache = cell.borrow_mut();
+      if cache.len() >= ROLE_SNAPSHOT_CACHE_CAP
+        && !cache.contains_key(&key)
+        && let Some(oldest) = cache.keys().next().copied()
+      {
+        cache.remove(&oldest);
+      }
+      cache.insert(
+        key,
+        RoleSnapshotEntry {
+          clear_gen,
+          org_gen,
+          snapshot,
+        },
+      );
+    });
+  }
+
+  /// Loads or reuses the scoped `_sys` snapshot of one PG role.
+  ///
+  /// A warm entry needs no storage read; concurrent misses on the same org
+  /// coalesce through the `_sys` single-flight table.
+  pub(crate) async fn pg_role_snapshot(
+    &self,
+    org_id: OrgId,
+    role_id: RoleId,
+    budget: TimeoutBudget,
+  ) -> RuntimeResult<Option<Rc<OrgSnapshot>>> {
+    let key = (self.cluster.advisory.owner_id().get(), org_id, role_id);
+    let flight = Rc::clone(&self.inval.org_cache.borrow().sys_flight);
+    let mut latest = None;
+    for _ in 0..AUTH_RELOAD_RETRY {
+      if let Some(snapshot) = self.cached_pg_role_snapshot(key, org_id) {
+        return Ok(Some(snapshot));
+      }
+      if let Some(snapshot) = self.inval.org_cache.borrow().get_sys(org_id) {
+        return Ok(Some(snapshot));
+      }
+      let observed = self.inval.org_cache.borrow().observe_sys(org_id);
+      let Some(lead) = flight.enter(org_id) else {
+        flight.wait(&org_id).await;
+        continue;
+      };
+      let loaded = self
+        .load_pg_role_snapshot_once(org_id, role_id, budget)
+        .await;
+      let snapshot = match loaded {
+        Ok(Some(snapshot)) => snapshot,
+        Ok(None) => {
+          drop(lead);
+          return Ok(None);
+        }
+        Err(err) => {
+          drop(lead);
+          return Err(err);
+        }
+      };
+      drop(lead);
+      if !self.inval.org_cache.borrow().is_sys_fresh(observed) {
+        latest = Some(snapshot);
+        continue;
+      }
+      let snapshot = Rc::new(snapshot);
+      self.store_pg_role_snapshot(
+        key,
+        observed.clear_gen,
+        observed.org_gen,
+        Rc::clone(&snapshot),
+      );
+      return Ok(Some(snapshot));
+    }
+    match latest {
+      Some(snapshot) => Ok(Some(Rc::new(snapshot))),
+      None => Ok(
+        self
+          .load_pg_role_snapshot_once(org_id, role_id, budget)
+          .await?
+          .map(Rc::new),
+      ),
+    }
   }
 
   /// Returns the resident `_sys` org snapshot without hitting storage.

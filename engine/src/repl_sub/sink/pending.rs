@@ -4,7 +4,8 @@ use core::{result::Result as StdResult, str::from_utf8};
 use std::time::Instant;
 
 use anydb_base::TimeoutBudget;
-use anydb_kv::{GetReq, KvClient, ReadMode};
+use anydb_kv::{GetReq, KvClient, ReadMode, rpc::CheckTxnStatusReq};
+use anydb_kv_proto::kvrpcpb::Action;
 use log::warn;
 
 use super::{
@@ -26,6 +27,17 @@ pub(super) struct CopyCommitTarget {
   pub(super) table: String,
   /// Row cursor value written by the transaction.
   pub(super) next: u64,
+}
+
+/// Durable decision reached for one undetermined inbound commit.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum PendingResolution {
+  /// The commit record proves the transaction durably landed.
+  Committed,
+  /// The transaction is proven rolled back, missing or expired.
+  RolledBack,
+  /// The primary lock is still alive or the probe failed transiently.
+  Undetermined,
 }
 
 /// Identity and durable evidence of an inbound commit whose outcome is unknown.
@@ -290,12 +302,12 @@ impl<B: KvClient> EmbedInboundSink<B> {
   pub(super) async fn resolve_pending_with_sync(
     &mut self,
     sync_raw: Option<&[u8]>,
-  ) -> ReplResult<bool> {
+  ) -> ReplResult<PendingResolution> {
     let Some(pending) = self.pending_commit.clone() else {
-      return Ok(true);
+      return Ok(PendingResolution::Committed);
     };
     let Some(sync_key) = self.sync_key() else {
-      return Ok(true);
+      return Ok(PendingResolution::Committed);
     };
     let sync_confirmed = pending
       .sync_confirmed(sync_raw)
@@ -328,7 +340,91 @@ impl<B: KvClient> EmbedInboundSink<B> {
       sync_confirmed
     };
     if !confirmed {
-      return Ok(false);
+      // The durable rows cannot prove the outcome. Probe the primary key of
+      // the inbound transaction, which is always the subscription sync key.
+      let current_ts = self
+        .backend
+        .tso()
+        .await
+        .map_err(|err| ReplError::Backend(err.to_string()))?
+        .max(pending.start_ts.saturating_add(1));
+      let primary = self.backend.keyspace().pack_key(&sync_key);
+      let resp = self
+        .backend
+        .check_txn_status(CheckTxnStatusReq {
+          primary,
+          lock_ts: pending.start_ts,
+          caller_start_ts: current_ts,
+          current_ts,
+          rollback_if_not_exist: true,
+          resolving_pessimistic_lock: false,
+          verify_is_primary: true,
+          force_sync_commit: true,
+          budget: TimeoutBudget::empty(),
+          now: Instant::now(),
+        })
+        .await
+        .map_err(|err| ReplError::Backend(err.to_string()))?;
+      let rolled_back = matches!(
+        resp.action,
+        action
+          if action == Action::TtlExpireRollback as i32
+            || action == Action::LockNotExistRollback as i32
+            || action == Action::LockNotExistDoNothing as i32
+            || action == Action::TtlExpirePessimisticRollback as i32
+      );
+      if resp.commit_ts == 0 && !rolled_back {
+        return Ok(PendingResolution::Undetermined);
+      }
+      if resp.commit_ts != 0 {
+        // The commit landed. Refresh the durable sync row so the in-memory
+        // cursor and applied LSN catch up before acknowledging progress.
+        let fresh = self
+          .leader_get_li(&[sync_key.clone()])
+          .await?
+          .into_iter()
+          .next()
+          .flatten();
+        let state = match fresh.as_deref() {
+          Some(raw) => SubscriptionSyncState::decode(raw)
+            .map_err(|msg| ReplError::Hook(format!("subscription sync row is corrupt: {msg}")))?,
+          None => SubscriptionSyncState::default(),
+        };
+        if let Some(ctx) = self.sub_sync.as_mut() {
+          ctx.state = state.clone();
+          ctx.committed = state;
+        }
+        self.active_txn = None;
+        self.pending_commit = None;
+        if pending.persisted
+          && let Err(err) = self.clear_pending_commit_row(&sync_key).await
+        {
+          warn!("failed to clear pending subscription commit row: {err}");
+        }
+        return Ok(PendingResolution::Committed);
+      }
+      // The primary proved the transaction rolled back or expired. Discard
+      // the pending row and restore the pre-transaction cursor so the caller
+      // replays from `before_lsn`.
+      let state = match sync_raw {
+        Some(raw) => SubscriptionSyncState::decode(raw).map_err(|msg| {
+          ReplError::Hook(format!("subscription sync row is corrupt: {msg}"))
+        })?,
+        None => SubscriptionSyncState::default(),
+      };
+      if let Some(ctx) = self.sub_sync.as_mut() {
+        ctx.state = state.clone();
+        ctx.committed = state;
+      }
+      self.active_txn = None;
+      self.pending_commit = None;
+      self.copy_ctx = None;
+      if pending.persisted
+        && let Err(err) = self.clear_pending_commit_row(&sync_key).await
+      {
+        warn!("failed to clear pending subscription commit row: {err}");
+      }
+      return Ok(PendingResolution::RolledBack);
     }
     let state = match sync_raw {
       Some(raw) => SubscriptionSyncState::decode(raw)
@@ -357,13 +453,13 @@ impl<B: KvClient> EmbedInboundSink<B> {
     {
       warn!("failed to clear pending subscription commit row: {err}");
     }
-    Ok(true)
+    Ok(PendingResolution::Committed)
   }
 
   /// Attempts to resolve a pending commit without trusting an in-memory lsn.
-  pub(super) async fn try_resolve_pending_commit(&mut self) -> ReplResult<bool> {
+  pub(super) async fn try_resolve_pending_commit(&mut self) -> ReplResult<PendingResolution> {
     let Some(sync_key) = self.sync_key() else {
-      return Ok(true);
+      return Ok(PendingResolution::Committed);
     };
     let raw = self
       .leader_get_li(&[sync_key])

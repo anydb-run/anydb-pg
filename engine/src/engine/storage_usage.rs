@@ -2,7 +2,7 @@
 
 use std::{collections::BTreeMap, mem::take, time::Instant};
 
-use anydb_base::{DatabaseId, KeyRange, OrgId, TimeoutBudget, next_key, tso_physical_ms};
+use anydb_base::{DatabaseId, KeyRange, OrgId, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_index::index_prefix;
@@ -142,7 +142,8 @@ impl<B: KvClient> EngineCtx<B> {
     let store = TableStore::new(meta.clone(), handle_col(meta))?;
     let projection = store.full_projection();
     let prefix = store.row_prefix();
-    let (begin, end) = KeyRange::prefix_range(&prefix).to_kv_bounds();
+    let range = KeyRange::prefix_range(&prefix);
+    let (begin, end) = range.to_kv_bounds();
     let ts = self.snapshot_ts_before(commit_ts).await?;
     let mut cursor = begin;
     let mut total_index_byte = 0_u64;
@@ -162,9 +163,11 @@ impl<B: KvClient> EngineCtx<B> {
           now: Instant::now(),
         })
         .await?;
+      let Some((last_key, _)) = page.last() else {
+        break;
+      };
+      let last_key = last_key.clone();
       let keyspace_id = self.kv_backend().keyspace().id();
-      let full_page = page.len() == 1_024;
-      let last = page.last().map(|(key, _)| key.clone());
       for (row_key, raw) in page {
         let handle = store.decode_row_handle(&row_key)?;
         let value_li = store.decode(
@@ -176,16 +179,9 @@ impl<B: KvClient> EngineCtx<B> {
           total_index_byte = total_index_byte.saturating_add(entry_bytes);
         }
       }
-      if !full_page {
-        break;
-      }
-      let Some(last) = last else {
+      let Some(next) = range.next_page_cursor(&cursor, &last_key) else {
         break;
       };
-      let next = next_key(&last);
-      if (!end.is_empty() && next >= end) || next <= cursor {
-        break;
-      }
       cursor = next;
     }
     if total_index_byte == 0 {
@@ -465,7 +461,8 @@ impl<B: KvClient> EngineCtx<B> {
     ts: u64,
     budget: TimeoutBudget,
   ) -> Result<Vec<(Vec<u8>, u64)>> {
-    let (begin, end) = KeyRange::prefix_range(prefix).to_kv_bounds();
+    let range = KeyRange::prefix_range(prefix);
+    let (begin, end) = range.to_kv_bounds();
     let mut cursor = begin;
     let mut out = Vec::new();
     loop {
@@ -484,8 +481,10 @@ impl<B: KvClient> EngineCtx<B> {
           now: Instant::now(),
         })
         .await?;
-      let full_page = page.len() == 1_024;
-      let last = page.last().map(|(key, _)| key.clone());
+      let Some((last_key, _)) = page.last() else {
+        break;
+      };
+      let last_key = last_key.clone();
       for (key, value) in page {
         if !is_sidecar_key(kind, prefix, &key) {
           continue;
@@ -493,16 +492,9 @@ impl<B: KvClient> EngineCtx<B> {
         let byte = sidecar_object_byte(&key, &value);
         out.push((key, byte));
       }
-      if !full_page {
-        break;
-      }
-      let Some(last) = last else {
+      let Some(next) = range.next_page_cursor(&cursor, &last_key) else {
         break;
       };
-      let next = next_key(&last);
-      if (!end.is_empty() && next >= end) || next <= cursor {
-        break;
-      }
       cursor = next;
     }
     Ok(out)
@@ -516,7 +508,8 @@ impl<B: KvClient> EngineCtx<B> {
     include_key: bool,
     budget: TimeoutBudget,
   ) -> Result<u64> {
-    let (begin, end) = KeyRange::prefix_range(prefix).to_kv_bounds();
+    let range = KeyRange::prefix_range(prefix);
+    let (begin, end) = range.to_kv_bounds();
     let mut cursor = begin;
     let mut total = 0_u64;
     loop {
@@ -535,8 +528,10 @@ impl<B: KvClient> EngineCtx<B> {
           now: Instant::now(),
         })
         .await?;
-      let full_page = page.len() == 1_024;
-      let last = page.last().map(|(key, _)| key.clone());
+      let Some((last_key, _)) = page.last() else {
+        break;
+      };
+      let last_key = last_key.clone();
       for (key, value) in page {
         let entry_byte = if include_key {
           sidecar_object_byte(&key, &value)
@@ -545,16 +540,9 @@ impl<B: KvClient> EngineCtx<B> {
         };
         total = total.saturating_add(entry_byte);
       }
-      if !full_page {
-        break;
-      }
-      let Some(last) = last else {
+      let Some(next) = range.next_page_cursor(&cursor, &last_key) else {
         break;
       };
-      let next = next_key(&last);
-      if (!end.is_empty() && next >= end) || next <= cursor {
-        break;
-      }
       cursor = next;
     }
     Ok(total)

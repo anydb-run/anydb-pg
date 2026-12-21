@@ -1,11 +1,11 @@
 //! Session-local table-lock state, savepoint snapshots and durable transitions.
 
-use std::{cell::RefCell, rc::Rc};
+use std::{cell::RefCell, mem, rc::Rc};
 
-use anydb_base::LeaseOwnerId;
+use anydb_base::{DatabaseId, LeaseOwnerId, OrgId, TableId};
 use anydb_catalog::{
-  Catalog, Error as CatalogError, LeaseOwnerKind, TableLockHolder, TableLockHolderId,
-  TableLockScope, table_lock_holder_key,
+  Catalog, CatalogInvalidation, Error as CatalogError, LeaseOwnerKind, SchemaFence,
+  TableLockHolder, TableLockHolderId, TableLockScope, check_schema_fence, table_lock_holder_key,
 };
 use anydb_kv::KvClient;
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -62,6 +62,31 @@ struct SessionTableLock {
   epoch: TableLockEpochMap,
   /// The owning session is gone; only durable cleanup remains.
   orphan: bool,
+  /// Tables whose autocommit statement used the weak fast path and still need
+  /// a descriptor-version fence before that statement commits.
+  weak_guard_li: Vec<TableLockKey>,
+}
+
+/// Records one table whose autocommit weak-lock fast path skipped holder rows.
+pub(super) fn local_record_weak_lock(engine_key: usize, session: u64, key: TableLockKey) {
+  TABLE_LOCKS.with(|cell| {
+    let mut map = cell.borrow_mut();
+    let state = map.entry((engine_key, session)).or_default();
+    if !state.weak_guard_li.contains(&key) {
+      state.weak_guard_li.push(key);
+    }
+  });
+}
+
+/// Drains the weak fast-path tables of one session that need a commit fence.
+fn take_weak_guard_li(engine_key: usize, session: u64) -> Vec<TableLockKey> {
+  TABLE_LOCKS.with(|cell| {
+    let mut map = cell.borrow_mut();
+    let Some(state) = map.get_mut(&(engine_key, session)) else {
+      return Vec::new();
+    };
+    mem::take(&mut state.weak_guard_li)
+  })
 }
 
 thread_local! {
@@ -342,6 +367,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       state.held.clear();
       state.savepoints.clear();
       state.epoch.clear();
+      state.weak_guard_li.clear();
       let has_durable = !state.durable.is_empty();
       if has_durable {
         state.orphan = true;
@@ -399,6 +425,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       if let Some(state) = map.get_mut(&(engine_key, session)) {
         state.held.clear();
         state.savepoints.clear();
+        state.weak_guard_li.clear();
         state.orphan = false;
       }
     });
@@ -505,17 +532,56 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let session = self.advisory_session();
     let owner = self.engine.cluster.advisory.owner_id();
     let guard_li = local_guard_li(engine_key, session, owner);
-    if guard_li.is_empty() || self.txn.shared.is_some() {
+    let weak_key_li = take_weak_guard_li(engine_key, session);
+    if guard_li.is_empty() && weak_key_li.is_empty() {
       return Ok(());
     }
-    let txn = self
-      .begin_txn_with(budget, self.default_isolation_level())
-      .await?;
-    self.txn.shared = Some(Rc::new(Mutex::new(txn)));
+    if self.txn.shared.is_none() {
+      let txn = self
+        .begin_txn_with(budget, self.default_isolation_level())
+        .await?;
+      self.txn.shared = Some(Rc::new(Mutex::new(txn)));
+    }
     let Some(txn_rc) = self.txn.shared.clone() else {
       return Err(internal("transaction was not started"));
     };
     let mut txn = txn_rc.lock().await;
+    let mut fence_li = Vec::with_capacity(weak_key_li.len());
+    for (org_id, db_id, table_id) in weak_key_li {
+      let Some(meta) = self
+        .engine
+        .catalog
+        .dir
+        .borrow()
+        .table_by_id(OrgId::new(org_id), DatabaseId::new(db_id), TableId::new(table_id))
+        .map(|entry| entry.meta.clone())
+      else {
+        continue;
+      };
+      let fence = SchemaFence::from_meta(&meta);
+      // The weak fast path skipped durable holder rows, so verify the table
+      // version against authoritative storage before the statement runs and
+      // force the commit fence to re-check it instead of trusting a stale
+      // node-local proof.
+      check_schema_fence(&self.engine.backend, &fence, budget)
+        .await
+        .map_err(|err| pg_error("40001", err.to_string()))?;
+      self
+        .engine
+        .lease
+        .schema_validator
+        .apply_invalidation(CatalogInvalidation::Table {
+          org_id,
+          db_id,
+          schema_id: meta.schema_id.get(),
+          table_id,
+          new_epoch: 0,
+        });
+      fence_li.push(fence);
+    }
+    for fence in fence_li {
+      txn.set_schema_fence(fence);
+    }
     for (key, value) in guard_li {
       txn
         .put_with_assertion(&key, &value, Assertion::Exist)

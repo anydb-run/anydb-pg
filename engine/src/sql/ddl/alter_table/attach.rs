@@ -3,7 +3,7 @@
 use super::{
   attach_check::{
     AttachBoundReq, AttachIndexReq, AttachValidateReq, backfill_attached_child_index_li,
-    validate_attach_bound_row_li, validate_attach_child_row_li,
+    index_signature_matches, validate_attach_bound_row_li, validate_attach_child_row_li,
   },
   *,
 };
@@ -150,6 +150,24 @@ pub(super) async fn attach_partition<B: KvClient>(
       }
     }
     let old_child_meta = child_embed.meta.clone();
+    for parent_idx in &parent_meta.index_li {
+      if let Some(existing) = child_embed.meta.index_li.iter().find(|child_idx| {
+        child_idx
+          .name
+          .as_str()
+          .eq_ignore_ascii_case(parent_idx.name.as_str())
+      }) && !index_signature_matches(&parent_meta, &child_embed.meta, parent_idx, existing)
+      {
+        return Err(pg_error(
+          SQLSTATE_INVALID_OBJECT_DEFINITION,
+          format!(
+            "index \"{}\" on child table \"{}\" does not match the parent index definition",
+            parent_idx.name.as_str(),
+            child_embed.meta.name.as_str()
+          ),
+        ));
+      }
+    }
     let old_child_store =
       TableStore::new(old_child_meta.clone(), handle_col(&old_child_meta)).map_err(store_diag)?;
     let child_row_li = {
@@ -243,9 +261,7 @@ pub(super) async fn attach_partition<B: KvClient>(
       let mut missing_idx_li: Vec<IndexMeta> = Vec::new();
       for parent_idx in &parent_meta.index_li {
         if child_embed.meta.index_li.iter().any(|c| {
-          c.name
-            .as_str()
-            .eq_ignore_ascii_case(parent_idx.name.as_str())
+          index_signature_matches(&parent_meta, &child_embed.meta, parent_idx, c)
         }) || missing_idx_li.iter().any(|r| {
           r.name
             .as_str()

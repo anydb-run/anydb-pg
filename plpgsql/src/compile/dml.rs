@@ -2,8 +2,8 @@
 
 use anydb_base::OwnedDatum;
 use anydb_sql_vm::{
-  AssignStmt, CompareOp, DeclareStmt, DiagField, ExecuteStmt, GetDiagStmt, IfBranch, IfStmt,
-  RoutineBlock, RoutineExpr, RoutinePlace, RoutineStmt, SqlSource, SqlState, TruthValue,
+  CompareOp, DeclareStmt, DiagField, ExecuteStmt, GetDiagStmt, IfBranch, IfStmt, RoutineBlock,
+  RoutineExpr, RoutinePlace, RoutineStmt, SqlSource, SqlState,
 };
 use hipstr::LocalHipStr;
 
@@ -145,35 +145,13 @@ impl Compiler {
       }
       return Ok(());
     }
-    if !into.strict {
-      for place in &into_li {
-        body.push(assign_stmt_place(
-          place.clone(),
-          RoutineExpr::Constant(OwnedDatum::Null),
-        ));
-      }
-    }
     body.push(RoutineStmt::Execute(Box::new(ExecuteStmt {
       source,
       arg_li,
       into_li,
-      strict: false,
+      strict: into.strict,
     })));
     if into.strict {
-      body.push(RoutineStmt::If(Box::new(IfStmt {
-        branch_li: vec![IfBranch {
-          condition: RoutineExpr::IsTruth {
-            expr: Box::new(RoutineExpr::Found),
-            expected: TruthValue::True,
-            negated: true,
-          },
-          body: Box::new(raise_block(
-            SqlState::STRICT_NO_ROW,
-            "query returned no rows for SELECT INTO STRICT",
-          )),
-        }],
-        else_block: None,
-      })));
       for flag in record_flag_li {
         body.push(assign_stmt(
           &flag,
@@ -321,10 +299,6 @@ impl Compiler {
     })));
     Ok(())
   }
-}
-
-fn assign_stmt_place(place: RoutinePlace, value: RoutineExpr) -> RoutineStmt {
-  RoutineStmt::Assign(Box::new(AssignStmt { place, value }))
 }
 
 /// Compares the row count reported by `GET DIAGNOSTICS ROW_COUNT`.

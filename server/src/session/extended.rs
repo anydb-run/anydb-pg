@@ -387,6 +387,7 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           ExecOutput::CopyIn { .. } => {
             self.mode.enter_copy_in(true);
             self.copy_budget = Some(budget);
+            self.conn.flush().await?;
             false
           }
           ExecOutput::CopyOut(_) => true,

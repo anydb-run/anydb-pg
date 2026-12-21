@@ -244,6 +244,19 @@ pub trait ReplBackend: Clone {
     &self,
     name_li: &[String],
   ) -> impl Future<Output = Result<Option<Vec<u32>>>>;
+
+  /// Binds the publication names of the stream that will poll this backend.
+  ///
+  /// Backends that filter rows against a live publication set use this to
+  /// recompute membership on every catalog invalidation instead of freezing
+  /// the table OIDs when `START_REPLICATION` arrives.
+  fn set_publication_name_li(
+    &mut self,
+    name_li: &[String],
+  ) -> impl Future<Output = Result<()>> {
+    let _ = name_li;
+    core::future::ready(Ok(()))
+  }
 }
 
 /// Engine tuning shared by every replication stream of one session.

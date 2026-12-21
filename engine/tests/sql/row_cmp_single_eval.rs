@@ -430,3 +430,28 @@ fn expression_index_row_key_deparses_without_internal_name() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn reserved_keyword_partial_index_deparses_to_valid_sql() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let mut session = build().await?;
+    exec_all(
+      &mut session,
+      "CREATE TABLE rc_reserved (id int4, \"order\" int4);\
+       CREATE INDEX rc_reserved_open ON rc_reserved (id) WHERE \"order\" > 0;",
+    )
+    .await?;
+    let def = cell_str(
+      &mut session,
+      "SELECT pg_get_indexdef(i.indexrelid) FROM pg_index i \
+       JOIN pg_class c ON c.oid = i.indexrelid WHERE c.relname = 'rc_reserved_open'",
+    )
+    .await?
+    .ok_or("missing index definition")?;
+    assert!(def.contains("\"order\""), "{def}");
+    assert!(!def.contains("WHERE order"), "{def}");
+    Ok::<(), String>(())
+  })?;
+  Ok(())
+}

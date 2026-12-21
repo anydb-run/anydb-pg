@@ -29,6 +29,7 @@ pub(super) async fn flush_hnsw_intent_ts<B: KvClient>(
   engine: &EngineCtx<B>,
   usage: HnswUsageCtx,
   intent_byte: usize,
+  expected_version: u64,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let begin = hnsw_intent_db_prefix(usage.org_id.get(), usage.db_id.get());
@@ -49,6 +50,7 @@ pub(super) async fn flush_hnsw_intent_ts<B: KvClient>(
       budget,
       initial_row_byte: Some(row_byte),
       cleanup_failure_fatal: false,
+      expected_version: Some(expected_version),
     },
   )
   .await
@@ -79,6 +81,8 @@ struct IntentPager {
   initial_row_byte: Option<usize>,
   /// Whether an orphan-marker cleanup failure aborts instead of logging.
   cleanup_failure_fatal: bool,
+  /// Only markers written by this transaction version are own mutations.
+  expected_version: Option<u64>,
 }
 
 /// Scans one marker key prefix in bounded pages and synchronizes each marker
@@ -98,6 +102,7 @@ async fn flush_hnsw_intent_range<B: KvClient>(
     budget,
     initial_row_byte,
     cleanup_failure_fatal,
+    expected_version,
   } = pager;
   let work_mem = engine.runtime.work_mem.max(1);
   let mut row_byte = initial_row_byte.map(|width| width.max(1));
@@ -146,20 +151,38 @@ async fn flush_hnsw_intent_range<B: KvClient>(
           ));
         }
       };
-      if let Err(err) = decode_marker_version(&raw) {
-        rollback_aux(&mut txn).await;
-        return Err(pg_error(
-          SQLSTATE_INTERNAL_ERROR,
-          format!("invalid hnsw marker: {err}"),
-        ));
+      let version = match decode_marker_version(&raw) {
+        Ok(version) => version,
+        Err(err) => {
+          rollback_aux(&mut txn).await;
+          return Err(pg_error(
+            SQLSTATE_INTERNAL_ERROR,
+            format!("invalid hnsw marker: {err}"),
+          ));
+        }
+      };
+      if expected_version.is_some_and(|expected| expected != version) {
+        // A marker owned by another transaction is never touched by this
+        // flush. Treating it as an orphan would destroy another node's
+        // pending synchronizations from a lagging local directory cache.
+        continue;
       }
       if index_registered(engine, marker.key) {
         buffer.push(HnswPending {
           key: marker.key,
           handle: marker.handle,
         });
-      } else {
+      } else if cleanup_failure_fatal {
         orphan_key_li.push(key);
+      } else {
+        // The full database directory is not authoritative during an early
+        // flush; keep the marker for authoritative recovery instead of
+        // deleting a possibly live index synchronization.
+        log::debug!(
+          "keeping unregistered hnsw marker for table {} index {}",
+          marker.key.0,
+          marker.key.1
+        );
       }
     }
     rollback_aux(&mut txn).await;
@@ -222,6 +245,7 @@ pub(crate) async fn replay_hnsw_intent_li<B: KvClient>(
       budget,
       initial_row_byte: None,
       cleanup_failure_fatal: true,
+      expected_version: None,
     },
   )
   .await

@@ -689,6 +689,19 @@ fn collect_stmt(arena: &AstArena<'_>, stmt: &Stmt<'_>, out_li: &mut Vec<Implicit
         }
       }
     }
+    Stmt::RefreshMaterializedView(refresh) => {
+      let parts = node_list_parts(arena, refresh.name);
+      if !parts.is_empty() {
+        // A concurrent refresh only changes row contents, while a full
+        // refresh swaps the physical backing table and needs full exclusion.
+        let mode = if refresh.concurrently {
+          TableLockMode::ShareUpdateExclusive
+        } else {
+          TableLockMode::AccessExclusive
+        };
+        out_li.push((parts, mode));
+      }
+    }
     Stmt::Create(create) => match &create.object {
       CreateObject::Table(def) => {
         if let Some(TablePartition::Of(of)) = &def.partition {

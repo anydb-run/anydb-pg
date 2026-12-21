@@ -1,12 +1,18 @@
 //! Row rekeying for primary-key backfills.
 
-use anydb_base::UserId;
+use anydb_base::{DatabaseId, OrgId, UserId};
+use anydb_catalog::hnsw_intent_key;
+use anydb_index::NodeWrite;
 
 use super::{resolve::scan_rows_with_ctx, *};
 use crate::{
   engine::{SidecarKeyReconcileReq, SidecarKind},
+  sql::dml_host::clear_hnsw_intent_li,
   tier2::GinOp,
 };
+
+/// Nodes merged per bounded post-commit HNSW flush step.
+const HNSW_FLUSH_BATCH: usize = 256;
 
 /// Shared engine, session and table context of one rekey operation.
 struct RekeyCtx<'a, B: KvClient> {
@@ -31,6 +37,78 @@ fn has_hnsw(engine: &EngineCtx<impl KvClient>, meta: &TableMeta) -> bool {
       .index_li
       .iter()
       .any(|idx| matches!(idx.kind, IndexKind::Hnsw { .. }))
+}
+
+/// HNSW index identities owned by one table descriptor.
+fn hnsw_index_id_li(meta: &TableMeta) -> Vec<u64> {
+  meta
+    .index_li
+    .iter()
+    .filter(|idx| matches!(idx.kind, IndexKind::Hnsw { .. }))
+    .map(|idx| idx.index_id.get())
+    .collect()
+}
+
+/// Marker key of one `(table, index, handle)` HNSW synchronization intent.
+fn hnsw_marker_key(
+  org_id: OrgId,
+  db_id: DatabaseId,
+  table_id: u64,
+  index_id: u64,
+  handle: &Handle,
+) -> Vec<u8> {
+  let space = match handle {
+    Handle::Int(_) => 0_u8,
+    Handle::Common(_) => 1_u8,
+  };
+  let raw = handle.encode_handle();
+  hnsw_intent_key(org_id.get(), db_id.get(), table_id, index_id, space, &raw)
+}
+
+/// All marker keys of one rekey across the table's HNSW indexes.
+fn hnsw_rekey_marker_li(
+  org_id: OrgId,
+  db_id: DatabaseId,
+  meta: &TableMeta,
+  handle_pair_li: &[(Handle, Handle)],
+) -> Vec<Vec<u8>> {
+  let table_id = meta.table_id.get();
+  let index_id_li = hnsw_index_id_li(meta);
+  let mut out = Vec::new();
+  for index_id in index_id_li {
+    for (old_handle, new_handle) in handle_pair_li {
+      if old_handle == new_handle {
+        continue;
+      }
+      out.push(hnsw_marker_key(
+        org_id, db_id, table_id, index_id, old_handle,
+      ));
+      out.push(hnsw_marker_key(
+        org_id, db_id, table_id, index_id, new_handle,
+      ));
+    }
+  }
+  out
+}
+
+/// Stages rekey recovery intents inside the main-table commit transaction.
+fn stage_rekey_hnsw_intent_li<B: KvClient>(
+  engine: &EngineCtx<B>,
+  txn: &mut SqlTxn<B>,
+  auth: &SessionIdentity,
+  meta: &TableMeta,
+  handle_pair_li: &[(Handle, Handle)],
+) -> PgResult<()> {
+  let marker_li = hnsw_rekey_marker_li(auth.org_id, auth.db_id, meta, handle_pair_li);
+  if marker_li.is_empty() {
+    return Ok(());
+  }
+  let version = txn.start_ts().to_be_bytes();
+  for key in marker_li {
+    txn.put(&key, &version).map_err(store_diag)?;
+  }
+  let _ = engine;
+  Ok(())
 }
 
 /// Rebuilds one GIN document's handle after a primary-key change.
@@ -124,18 +202,13 @@ async fn rekey_hnsw_after_commit<B: KvClient>(
     budget,
   } = ctx;
   let table_id = meta.table_id.get();
+  let target_set: HashSet<u64> = hnsw_index_id_li(meta).into_iter().collect();
   let key_li: Vec<(u64, u64)> = engine
     .tier2
     .hnsw_map
     .borrow()
     .iter()
-    .filter(|((tid, iid), entry)| {
-      *tid == table_id
-        || meta.index_li.iter().any(|idx| {
-          matches!(idx.kind, IndexKind::Hnsw { .. })
-            && (idx.index_id.get() == *iid || idx.name.as_str() == entry.index_name)
-        })
-    })
+    .filter(|((tid, iid), _)| *tid == table_id && target_set.contains(iid))
     .map(|(key, _)| *key)
     .collect();
   if key_li.is_empty() {
@@ -190,14 +263,14 @@ async fn rekey_hnsw_after_commit<B: KvClient>(
           .bind_node(new_handle, budget)
           .await
           .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        let write_li = [NodeWrite {
+          node,
+          vector,
+          neighbor_li: &[],
+        }];
         entry
           .index
-          .put_node(node, vector, &[], budget)
-          .await
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-        entry
-          .index
-          .enqueue(node, budget)
+          .put_and_enqueue_batch(&write_li, budget)
           .await
           .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
       }
@@ -205,7 +278,7 @@ async fn rekey_hnsw_after_commit<B: KvClient>(
     for (_, entry) in &mut entry_li {
       while entry
         .index
-        .flush_delta(usize::MAX, budget)
+        .flush_delta(HNSW_FLUSH_BATCH, budget)
         .await
         .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
         > 0
@@ -239,6 +312,10 @@ async fn rekey_hnsw_after_commit<B: KvClient>(
       .borrow_mut()
       .entry(key)
       .or_insert(entry);
+  }
+  if result.is_ok() {
+    let marker_li = hnsw_rekey_marker_li(auth.org_id, auth.db_id, meta, handle_pair_li);
+    clear_hnsw_intent_li(engine, &marker_li, budget).await?;
   }
   result
 }
@@ -337,6 +414,7 @@ pub(super) async fn rekey_rows_with_ctx<B: KvClient>(req: RekeyRowsReq<'_, '_, B
       &mut eph,
     )
     .await?;
+    stage_rekey_hnsw_intent_li(engine, &mut eph, auth, new_meta, &handle_pair_li)?;
     let outcome = eph.commit().await.map_err(store_diag)?;
     engine.record_txn_usage(&outcome.usage, auth, outcome.commit_ts);
     rekey_hnsw_after_commit(
@@ -427,6 +505,7 @@ pub(in crate::sql::ddl) async fn rekey_back_to_implicit<B: KvClient>(
       &mut eph,
     )
     .await?;
+    stage_rekey_hnsw_intent_li(engine, &mut eph, auth, pk_meta, &handle_pair_li)?;
     let outcome = eph.commit().await.map_err(store_diag)?;
     engine.record_txn_usage(&outcome.usage, auth, outcome.commit_ts);
     rekey_hnsw_after_commit(

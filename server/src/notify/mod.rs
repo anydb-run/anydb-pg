@@ -562,25 +562,23 @@ pub async fn gc_before_bucket(
   cutoff_bucket: u64,
 ) -> Result<usize> {
   let range = notify_gc_range(org, db, cutoff_bucket);
-  let begin = range.begin.as_key().unwrap_or(&[]).to_vec();
-  let end = range.end.as_key().unwrap_or(&[]).to_vec();
+  let (begin, end) = range.to_kv_bounds();
   let mut cnt = 0;
   let mut cursor = begin;
   loop {
-    if !end.is_empty() && cursor >= end {
-      break;
-    }
     let page = store.scan(&cursor, &end, NOTIFY_SCAN_PAGE).await?;
     let Some((last_key, _)) = page.last() else {
       break;
     };
-    let mut next = last_key.clone();
-    next.push(0);
-    cursor = next;
+    let last_key = last_key.clone();
     cnt += page.len();
     for (key, _) in page {
       store.delete(&key).await?;
     }
+    let Some(next) = range.next_page_cursor(&cursor, &last_key) else {
+      break;
+    };
+    cursor = next;
   }
   Ok(cnt)
 }
@@ -614,6 +612,7 @@ pub async fn gc_expired_page(
 ) -> Result<(usize, Option<Vec<u8>>)> {
   let table_prefix = notify_log_prefix();
   let table_end = strinc(&table_prefix).unwrap_or_default();
+  let table_range = KeyRange::prefix_range(&table_prefix);
   let cur = match cursor {
     Some(c) if c > table_prefix.as_slice() => c.to_vec(),
     _ => table_prefix,
@@ -640,15 +639,6 @@ pub async fn gc_expired_page(
     let next_cursor = strinc(&db_prefix).filter(|next| table_end.is_empty() || next < &table_end);
     return Ok((deleted, next_cursor));
   }
-  if page.len() < limit as usize {
-    return Ok((deleted, None));
-  }
-  let mut next = last_key.clone();
-  next.push(0);
-  let next_cursor = if !table_end.is_empty() && next >= table_end {
-    None
-  } else {
-    Some(next)
-  };
+  let next_cursor = table_range.next_page_cursor(&cur, last_key);
   Ok((deleted, next_cursor))
 }

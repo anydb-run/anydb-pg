@@ -298,3 +298,52 @@ fn r11p12_undetermined_copy_batch_confirms_from_durable_cursor() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn r31p16_undetermined_commit_rolls_back_and_replays_once() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, mut session, org_id, db_id, cluster) = setup().await?;
+    cluster.set_one_pc(false);
+    let key = b"r31p16_rollback_sync".to_vec();
+    let rel = sub_relation();
+    let mut sink = new_sink(
+      &engine,
+      org_id,
+      db_id,
+      key.clone(),
+      SubscriptionSyncState::default(),
+    );
+    sink.relation(&rel).await?;
+    sink.begin(1).await?;
+    sink.insert(&rel, &sub_row(1, 10)).await?;
+    // The transaction fails before writing any lock, so the primary probe
+    // proves it never committed and the worker may replay it safely.
+    cluster.inject_prewrite_error(KvError::Undetermined);
+    assert!(sink.commit(0x20).await.is_err());
+    sink.abort().await?;
+    assert_eq!(sink.refresh_subscription_sync().await?, Some(0));
+    let pending_key = pending_commit_key(&key);
+    assert!(
+      engine
+        .probe()
+        .kv
+        .get_raw(&pending_key, TimeoutBudget::empty())
+        .await?
+        .is_none(),
+      "rolled-back pending commit must be cleared"
+    );
+
+    sink.begin(1).await?;
+    sink.insert(&rel, &sub_row(1, 10)).await?;
+    sink.commit(0x20).await?;
+    let after = load_sync_state(&engine, &key)
+      .await?
+      .ok_or("sync row missing after replay commit")?;
+    assert_eq!(after.applied_lsn, 0x20);
+    let rows = run_sql(&mut session, "SELECT count(*) FROM r11p12_tbl").await?;
+    assert_eq!(cell_txt(&rows[0], 0), "1");
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

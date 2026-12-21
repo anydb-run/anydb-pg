@@ -250,7 +250,8 @@ pub(super) fn build_snapshot_source<B: KvClient>(
     catalog.table_li.clone(),
     catalog.view_li.clone(),
     catalog.sequence_li.clone(),
-  );
+  )
+  .with_catalog_epoch(engine.db_epoch(auth.org_id, auth.db_id));
   let role_member_li: Vec<(String, String)> = catalog
     .role_member_li
     .iter()

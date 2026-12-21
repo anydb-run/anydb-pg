@@ -74,11 +74,15 @@ impl<B: KvClient> Tier2State<B> {
       .ok_or_else(|| format!("table \"{parent}\" is not partitioned"))?;
     let meta = PartitionMeta::new(child_name.clone(), child_table_id, child_phys_table_id)
       .with_tier_policy(TierPolicy::HOT_ONLY);
-    entry
-      .child_li
-      .retain(|(_, existing, _)| existing.table_id != child_table_id);
-    entry.child_li.push((child_name, meta, bound));
-    rebuild_partition_dir(entry)
+    let mut child_li = entry.child_li.clone();
+    child_li.retain(|(_, existing, _)| existing.table_id != child_table_id);
+    child_li.push((child_name, meta, bound));
+    // Build the replacement directory before mutating the entry so a rejected
+    // candidate leaves both the child list and the routing directory intact.
+    let dir = build_partition_dir(entry, &entry.parent, &child_li)?;
+    entry.child_li = child_li;
+    entry.dir = dir;
+    Ok(())
   }
 
   /// Detaches a dropped child partition from any parent scheme referencing it.
@@ -96,28 +100,33 @@ impl<B: KvClient> Tier2State<B> {
   ) -> Option<u64> {
     let mut map = self.part_map.borrow_mut();
     let mut touched = Vec::new();
-    let mut parent_id = None;
-    for (&(tid, db, key_table_id), entry) in map.iter_mut() {
+    for (&(tid, db, key_table_id), entry) in map.iter() {
       if tid != org_id || db != db_id {
         continue;
       }
-      let before = entry.child_li.len();
-      entry
+      if !entry
         .child_li
-        .retain(|(_, meta, _)| meta.table_id != child_table_id.get());
-      if entry.child_li.len() != before {
-        parent_id = Some(entry.root_table_id);
-        touched.push(key_table_id);
-      }
-    }
-    for key_table_id in touched {
-      if let Some(entry) = map.get_mut(&(org_id, db_id, key_table_id))
-        && let Err(err) = rebuild_partition_dir(entry)
+        .iter()
+        .any(|(_, meta, _)| meta.table_id == child_table_id.get())
       {
-        log::warn!(
+        continue;
+      }
+      let mut child_li = entry.child_li.clone();
+      child_li.retain(|(_, meta, _)| meta.table_id != child_table_id.get());
+      match build_partition_dir(entry, &entry.parent, &child_li) {
+        Ok(dir) => touched.push((tid, db, key_table_id, child_li, dir)),
+        Err(err) => log::warn!(
           "failed to rebuild partition directory for {}: {err}",
           entry.parent
-        );
+        ),
+      }
+    }
+    let mut parent_id = None;
+    for (tid, db, key_table_id, child_li, dir) in touched {
+      if let Some(entry) = map.get_mut(&(tid, db, key_table_id)) {
+        entry.child_li = child_li;
+        entry.dir = dir;
+        parent_id = Some(entry.root_table_id);
       }
     }
     let _ = map.remove(&(org_id, db_id, child_table_id));
@@ -133,22 +142,19 @@ impl<B: KvClient> Tier2State<B> {
     new_name: &str,
   ) {
     let mut map = self.part_map.borrow_mut();
-    if let Some(entry) = map.get_mut(&(org_id, db_id, table_id)) {
-      entry.parent = new_name.to_owned();
-      if let Err(err) = rebuild_partition_dir(entry) {
-        log::warn!(
-          "failed to rebuild partition directory for {}: {err}",
-          entry.parent
-        );
-      }
-    }
     let mut touched = Vec::new();
-    for (&(tid, db, key_table_id), entry) in map.iter_mut() {
+    for (&(tid, db, key_table_id), entry) in map.iter() {
       if tid != org_id || db != db_id {
         continue;
       }
+      let mut parent = entry.parent.clone();
       let mut changed = false;
-      for (cname, meta, _) in &mut entry.child_li {
+      if key_table_id == table_id {
+        parent = new_name.to_owned();
+        changed = true;
+      }
+      let mut child_li = entry.child_li.clone();
+      for (cname, meta, _) in &mut child_li {
         if meta.table_id == table_id.get() {
           *cname = new_name.to_owned();
           meta.name = LocalHipStr::from(new_name);
@@ -156,17 +162,20 @@ impl<B: KvClient> Tier2State<B> {
         }
       }
       if changed {
-        touched.push(key_table_id);
+        match build_partition_dir(entry, &parent, &child_li) {
+          Ok(dir) => touched.push((tid, db, key_table_id, parent, child_li, dir)),
+          Err(err) => log::warn!(
+            "failed to rebuild partition directory for {}: {err}",
+            entry.parent
+          ),
+        }
       }
     }
-    for key_table_id in touched {
-      if let Some(entry) = map.get_mut(&(org_id, db_id, key_table_id))
-        && let Err(err) = rebuild_partition_dir(entry)
-      {
-        log::warn!(
-          "failed to rebuild partition directory for {}: {err}",
-          entry.parent
-        );
+    for (tid, db, key_table_id, parent, child_li, dir) in touched {
+      if let Some(entry) = map.get_mut(&(tid, db, key_table_id)) {
+        entry.parent = parent;
+        entry.child_li = child_li;
+        entry.dir = dir;
       }
     }
   }
@@ -447,15 +456,18 @@ impl<B: KvClient> Tier2State<B> {
   }
 }
 
-fn rebuild_partition_dir(entry: &mut PartitionEntry) -> Result<(), String> {
+fn build_partition_dir(
+  entry: &PartitionEntry,
+  parent: &str,
+  child_li: &[(String, PartitionMeta, PartBound)],
+) -> Result<PartitionDirectory, String> {
   let epoch = entry.dir.root().schema_epoch;
-  let part_li: Vec<Partition> = entry
-    .child_li
+  let part_li: Vec<Partition> = child_li
     .iter()
     .map(|(_, m, b)| Partition::new(m.clone(), b.clone()))
     .collect();
   let cfg = SchemeCfg::new(
-    entry.parent.as_str(),
+    parent,
     entry.root_table_id,
     entry.root_phys_table_id,
     entry.key_col_li.clone(),
@@ -465,8 +477,7 @@ fn rebuild_partition_dir(entry: &mut PartitionEntry) -> Result<(), String> {
   .with_key_kind_li(entry.key_kind_li.clone());
   let mut scheme = PartitionScheme::new(cfg, part_li).map_err(|err| err.to_string())?;
   scheme.schema_epoch = epoch;
-  entry.dir = PartitionDirectory::new(scheme);
-  Ok(())
+  Ok(PartitionDirectory::new(scheme))
 }
 
 /// Declared value family of every partition key column.

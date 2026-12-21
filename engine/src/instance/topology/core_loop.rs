@@ -760,6 +760,23 @@ where
   // Release `report_rx` immediately so workers blocked on `ack_rx.await` or a
   // full `report_tx.send().await` wake up instead of stalling until timeout.
   drop(report_rx);
+  // Let detached table-lock releases finish their pending cleanup before the
+  // node lease disappears, so waiters do not observe half-released holders.
+  for _ in 0..8 {
+    match engine
+      .catalog
+      .kv
+      .flush_table_lock_pending(TimeoutBudget::empty())
+      .await
+    {
+      Ok(true) => hio::maybe_yield().await,
+      Ok(false) => break,
+      Err(err) => {
+        log::warn!("anydb: table lock shutdown cleanup failed: {err}");
+        break;
+      }
+    }
+  }
   // A clean shutdown drops the node heartbeat immediately instead of leaving
   // it to expire after the lease TTL; a failed release is reported because the
   // row then lingers until it expires.

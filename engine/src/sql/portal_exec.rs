@@ -71,6 +71,65 @@ impl<B: KvClient> EmbedSqlSession<B> {
     res
   }
 
+  /// Acquires the implicit table locks of a planned statement given its SQL.
+  ///
+  /// Portal and `EXECUTE` fast paths bypass `dispatch`, so they parse the
+  /// inner statement here to reuse the same lock collection and autocommit
+  /// prewrite guard as simple statements.
+  pub(in crate::sql) async fn acquire_sql_table_locks(
+    &mut self,
+    sql: &str,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
+    let Ok(parsed) = parse(sql) else {
+      return Ok(());
+    };
+    let Some(&stmt_id) = parsed.stmt_li.first() else {
+      return Ok(());
+    };
+    if let Err(diag) = pinned(|| self.acquire_statement_table_locks(&parsed, stmt_id, budget)).await
+    {
+      if self.txn.state == TransactionStatus::InTransaction {
+        let _ = pinned(|| self.abort_statement()).await;
+      }
+      return Err(diag);
+    }
+    if self.txn.state == TransactionStatus::Idle
+      && ast_writes(&parsed, stmt_id)
+      && !matches!(parsed.stmt(stmt_id), Stmt::Copy(_))
+      && let Err(diag) = pinned(|| self.guard_statement_table_locks(budget)).await
+    {
+      return Err(diag);
+    }
+    Ok(())
+  }
+
+  /// Releases autocommit table locks after one portal or `EXECUTE` run.
+  async fn finish_autocommit_locks(
+    &mut self,
+    budget: TimeoutBudget,
+    outcome: PgResult<()>,
+  ) -> PgResult<()> {
+    if self.txn.state == TransactionStatus::Idle {
+      if outcome.is_err() && self.txn.shared.is_some() {
+        let txn_rc = self.txn.shared.take();
+        if let Some(txn_rc) = txn_rc {
+          let _ = pinned(|| async { txn_rc.lock().await.rollback().await }).await;
+        }
+      }
+      let release_budget = if outcome.is_ok() {
+        budget
+      } else {
+        TimeoutBudget::empty()
+      };
+      let release = pinned(|| self.release_table_locks_durable(release_budget)).await;
+      if outcome.is_ok() {
+        release?;
+      }
+    }
+    outcome
+  }
+
   /// Reuses the session's cached catalog for a live-lease autocommit point select
   /// when the database epoch, residency, and org ACL state are unchanged.
   fn try_reuse_point_catalog(&self, is_ro_point: bool) -> Option<Rc<EmbedCatalog>> {
@@ -274,7 +333,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
         drop(stream);
         if explicit { self.txn.state = TransactionStatus::FailedTransaction; }
         else { self.discard_idle_txn(budget).await; }
-        return Err(diag);
+        if explicit {
+          return Err(diag);
+        }
+        return self.finish_autocommit_locks(TimeoutBudget::empty(), Err(diag)).await.map(|()| false);
       }
     };
     let (col_name_li, col_ty_li, col_tymod_li) = (
@@ -287,7 +349,14 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let (tag, kept_stream) = if pull.suspended {
       (String::new(), Some(stream))
     } else {
-      (self.finish_portal_stream(stream).await?, None)
+      let tag = match self.finish_portal_stream(stream).await {
+        Ok(tag) => tag,
+        Err(diag) => {
+          return self.finish_autocommit_locks(TimeoutBudget::empty(), Err(diag)).await.map(|()| false);
+        }
+      };
+      self.finish_autocommit_locks(budget, Ok(())).await?;
+      (tag, None)
     };
     let cache_res = self.build_stream_cache(
       &mut pull,
@@ -563,6 +632,12 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let point_update = entry.point_update.clone();
     let decoded = self.decode_portal_param_li_borrowed(ctx.portal, ctx.catalog, Some(&plan), ctx.param_oid_li);
     let param_li = self.abort_if_in_txn(decoded).await?;
+    if let Err(diag) = pinned(|| self.acquire_sql_table_locks(ctx.trimmed_sql, ctx.budget)).await {
+      return self
+        .finish_autocommit_locks(TimeoutBudget::empty(), Err(diag))
+        .await
+        .map(|()| None);
+    }
     let req = PlanRunReq {
       sql: ctx.trimmed_sql, plan, point_fast, point_update,
       col_name_li: Some(Rc::clone(cols.name_li)), col_ty_li: Some(Rc::clone(cols.ty_li)),
@@ -570,7 +645,18 @@ impl<B: KvClient> EmbedSqlSession<B> {
       param_li, result_fmt_li: ctx.result_fmt_li, catalog: Rc::clone(ctx.catalog),
     };
     if self.is_streamable_select(&req.plan, req.point_fast.as_deref(), max_row) {
-      return Ok(Some(pinned(|| self.run_portal_streamed(ctx.portal, req, max_row, ctx.param_oid_li)).await?));
+      let streamed = pinned(|| self.run_portal_streamed(ctx.portal, req, max_row, ctx.param_oid_li)).await;
+      return match streamed {
+        Ok(true) => Ok(Some(true)),
+        Ok(false) => {
+          self.finish_autocommit_locks(ctx.budget, Ok(())).await?;
+          Ok(Some(false))
+        }
+        Err(diag) => self
+          .finish_autocommit_locks(TimeoutBudget::empty(), Err(diag))
+          .await
+          .map(|()| Some(false)),
+      };
     }
     let outcome = self.run_plan_cancellable(req).await;
     let outcome = if outcome.is_err() && self.take_stale_schema_retry() {
@@ -579,7 +665,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     if outcome.is_err() && self.txn.state == TransactionStatus::InTransaction {
       let _ = pinned(|| self.abort_statement()).await;
     }
-    outcome?;
+    self.finish_autocommit_locks(ctx.budget, outcome).await?;
     let built = self.take_output_cache();
     if let Some(bound) = self.plan.portal.get_mut(ctx.portal) { bound.row_off = 0; bound.cache = Some(built); }
     Ok(None)

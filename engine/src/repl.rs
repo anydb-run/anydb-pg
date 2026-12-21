@@ -15,20 +15,22 @@ use std::{rc::Rc, time::Instant};
 use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, TimeoutBudget, Tso, strinc};
 use anydb_catalog::{
   CATALOG_SCAN_PAGE_ROW_MAX, Catalog, MetaStream, TableMeta, is_cas_conflict, parse_obj_key,
-  repl_slot_prefix, scan_range_page,
+  repl_slot_prefix, repl_snapshot_key, scan_range_page,
 };
 use anydb_cdc::{CdcChangeBatch, PipelineCfg};
 use anydb_engine_spi::ChangeOp;
 use anydb_kv::{
   CdcEvent, CdcOp, GcPd, GetReq, KeyspaceCodec, KvClient, PdClient, ReadMode, TiKvClient,
 };
-use anydb_pg_repl::{ChangeBatch, Error, MetaEvent, ReplBackend, ReplWrite, Result, SlotState};
+use anydb_pg_repl::{
+  ChangeBatch, Error, MetaEvent, ReplBackend, ReplWrite, Result, SlotState, parse_event_key,
+};
 use anydb_runtime::runtime::{
   CdcFeedSpi, CdcOpen, GrpcFeed, RuntimeCdcFeed, delete_gc_barrier, set_gc_barrier,
 };
 use anydb_store::{Error as AnydbStoreError, SqlTxn, SqlTxnCfg};
 use hio::{Either, select, time::sleep};
-use ihash::HashSet;
+use ihash::{HashMap, HashSet};
 
 use crate::engine::{DEFAULT_SCHEMA_ID, OrgCatalog};
 
@@ -83,6 +85,10 @@ pub struct EmbedReplBackend<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, 
   cdc_checkpoint: Rc<Cell<u64>>,
   last_tso: Rc<Cell<u64>>,
   idle_poll: Option<Duration>,
+  /// Publication names bound by the active `START_REPLICATION`.
+  pub_name_li: Rc<RefCell<Vec<String>>>,
+  /// Last physical identity observed per logical table for truncate detection.
+  seen_table: HashMap<u64, (i64, Option<u64>)>,
 }
 
 /// Temporarily owns the shared replication feed and restores it on drop.
@@ -229,6 +235,8 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> Clone for EmbedReplBackend<B, S, G> {
       cdc_checkpoint: Rc::clone(&self.cdc_checkpoint),
       last_tso: Rc::clone(&self.last_tso),
       idle_poll: self.idle_poll,
+      pub_name_li: Rc::clone(&self.pub_name_li),
+      seen_table: self.seen_table.clone(),
     }
   }
 }
@@ -256,6 +264,8 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> EmbedReplBackend<B, S, G> {
       cdc_checkpoint: Rc::new(Cell::new(0)),
       last_tso: Rc::new(Cell::new(0)),
       idle_poll: None,
+      pub_name_li: Rc::new(RefCell::new(Vec::new())),
+      seen_table: HashMap::default(),
     }
   }
 
@@ -322,6 +332,121 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> EmbedReplBackend<B, S, G> {
   {
     S::open(&self.backend, &self.keyspace, repl_pipeline_cfg(start_ts))
       .map_err(|err| Error::Backend(err.to_string()))
+  }
+}
+
+/// Snapshot-row namespace carrying one table's latest truncate flags.
+const TRUNCATE_MARKER_PREFIX: &str = "__anydb_truncate__";
+
+/// Raw catalog key of one table's truncate flag marker.
+fn truncate_marker_key(org_id: u64, db_id: u64, table_id: u64) -> Vec<u8> {
+  repl_snapshot_key(
+    org_id,
+    db_id,
+    &format!("{TRUNCATE_MARKER_PREFIX}{table_id}"),
+  )
+}
+
+/// Resolves the publication names bound to a stream against the live directory.
+///
+/// `None` means every table of the database, including tables created after
+/// `START_REPLICATION`; `Some(set)` is recomputed on every poll so table
+/// additions and removals take effect without restarting the stream.
+fn publication_oid_set(
+  dir: &OrgCatalog,
+  org: OrgId,
+  db: DatabaseId,
+  name_li: &[String],
+) -> Option<HashSet<u32>> {
+  if name_li.is_empty() {
+    return None;
+  }
+  let mut table_li = Vec::new();
+  for (_, table) in dir.table_li(org, db) {
+    let schema = dir
+      .schema_by_id(org, db, table.meta.schema_id)
+      .map_or_else(|| String::from("public"), |meta| meta.name.to_string());
+    table_li.push((
+      table.meta.pg_oid,
+      table.meta.name.as_str().to_ascii_lowercase(),
+      format!("{schema}.{}", table.meta.name).to_ascii_lowercase(),
+    ));
+  }
+  let requested: HashSet<String> = name_li
+    .iter()
+    .map(|name| name.to_ascii_lowercase())
+    .collect();
+  let matched_pub_li: Vec<_> = dir
+    .publication_li(org, db)
+    .filter(|pub_entry| requested.contains(&pub_entry.name.to_ascii_lowercase()))
+    .collect();
+  let mut out = HashSet::default();
+  if !matched_pub_li.is_empty() {
+    let mut all_tables = false;
+    let mut wanted = HashSet::default();
+    for pub_entry in matched_pub_li {
+      all_tables |= pub_entry.all_table;
+      for table_name in &pub_entry.table_name_li {
+        wanted.insert(table_name.to_ascii_lowercase());
+      }
+    }
+    if all_tables {
+      return None;
+    }
+    for (oid, name, qualified) in &table_li {
+      if wanted.contains(qualified) || wanted.contains(name) {
+        out.insert(*oid);
+      }
+    }
+    return Some(out);
+  }
+  for (oid, name, qualified) in &table_li {
+    if requested.contains(qualified) || requested.contains(name) {
+      out.insert(*oid);
+    }
+  }
+  Some(out)
+}
+
+/// Resolves the publication OID of one CDC row key through the live directory.
+fn event_pg_oid(dir: &OrgCatalog, org: OrgId, db: DatabaseId, key: &[u8]) -> Option<u32> {
+  let event_key = parse_event_key(key)?;
+  if let Some(table) =
+    dir.table_by_phys_id(org, db, event_key.phys_table_id, event_key.scope_id)
+  {
+    return Some(table.meta.pg_oid);
+  }
+  if event_key.scope_id.is_some()
+    && let Some(table) = dir.table_by_phys_id(org, db, event_key.phys_table_id, None)
+  {
+    return Some(table.meta.pg_oid);
+  }
+  None
+}
+
+impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> EmbedReplBackend<B, S, G> {
+  /// Recomputes the current publication table set of the bound stream.
+  fn current_publication_oid_set(&self) -> Option<HashSet<u32>> {
+    let name_li = self.pub_name_li.borrow();
+    if name_li.is_empty() {
+      return None;
+    }
+    let Some(dir) = &self.dir else {
+      return Some(HashSet::default());
+    };
+    publication_oid_set(&dir.borrow(), self.org(), self.database(), &name_li)
+  }
+
+  /// Reads the truncate flags written by the DDL that swapped one table.
+  async fn truncate_flags(&self, table_id: u64) -> Result<(bool, bool)> {
+    let key = truncate_marker_key(self.org_id, self.db_id, table_id);
+    let Some(raw) = self.get(&key).await? else {
+      return Ok((false, false));
+    };
+    if raw.len() != 2 || raw[0] != 1 {
+      return Ok((false, false));
+    }
+    Ok((raw[1] & 1 != 0, raw[1] & 2 != 0))
   }
 }
 
@@ -444,43 +569,85 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedRepl
         return Ok(None);
       }
     }
+    let pub_set = self.current_publication_oid_set();
+    let mut event_li = Vec::with_capacity(batch.event_li.len());
+    for event in batch.event_li {
+      let published = match &pub_set {
+        None => true,
+        Some(oid_set) => self
+          .dir
+          .as_ref()
+          .is_none_or(|dir| {
+            event_pg_oid(&dir.borrow(), self.org(), self.database(), &event.key)
+              .is_none_or(|oid| oid_set.contains(&oid))
+          }),
+      };
+      if published {
+        event_li.push(event);
+      }
+    }
     let mut meta_li = Vec::new();
-    for event in &batch.event_li {
-      if let Some(inv) = MetaStream::invalidation(event)
+    for event in &event_li {
+      let table = if let Some(inv) = MetaStream::invalidation(event)
         && let Some(key) = inv.table_key()
         && key.org_id == self.org_id
         && key.db_id == self.db_id
         && let Some(dir) = &self.dir
-        && let Some(table) = dir.borrow().table_by_id(
+      {
+        dir.borrow().table_by_id(
           OrgId::new(key.org_id),
           DatabaseId::new(key.db_id),
           TableId::new(key.table_id),
-        )
-      {
-        meta_li.push(MetaEvent::Relation {
-          commit_ts: event.commit_ts,
-          phys_table_id: table.meta.phys_table_id,
-          scope_id: table.meta.scope_id.map(|s| s.get()),
-        });
+        ).map(|table| (key.table_id, table.meta.clone()))
       } else if let Some((t_id, d_id, _, tbl_id)) = parse_obj_key(&event.key)
         && t_id == self.org_id
         && d_id == self.db_id
         && let Some(dir) = &self.dir
-        && let Some(tbl) = dir.borrow().table_by_id(
+      {
+        dir.borrow().table_by_id(
           OrgId::new(t_id),
           DatabaseId::new(d_id),
           TableId::new(tbl_id),
-        )
-      {
-        meta_li.push(MetaEvent::Relation {
+        ).map(|tbl| (tbl_id, tbl.meta.clone()))
+      } else {
+        None
+      };
+      let Some((table_id, meta)) = table else {
+        continue;
+      };
+      let new_phys = meta.phys_table_id;
+      let new_scope = meta.scope_id.map(|scope| scope.get());
+      let previous = self.seen_table.insert(table_id, (new_phys, new_scope));
+      let meta_event = match previous {
+        Some((old_phys, old_scope))
+          if old_phys != new_phys || old_scope != new_scope =>
+        {
+          let (cascade, restart_identity) = self.truncate_flags(table_id).await?;
+          MetaEvent::Truncate {
+            commit_ts: event.commit_ts,
+            phys_table_id: new_phys,
+            pg_oid: meta.pg_oid,
+            old_scope_id: old_scope,
+            new_scope_id: new_scope,
+            cascade,
+            restart_identity,
+          }
+        }
+        _ => MetaEvent::Relation {
           commit_ts: event.commit_ts,
-          phys_table_id: tbl.meta.phys_table_id,
-          scope_id: tbl.meta.scope_id.map(|s| s.get()),
-        });
+          phys_table_id: new_phys,
+          scope_id: new_scope,
+        },
+      };
+      let published = pub_set
+        .as_ref()
+        .is_none_or(|oid_set| oid_set.contains(&meta.pg_oid));
+      if published {
+        meta_li.push(meta_event);
       }
     }
     Ok(Some(ChangeBatch {
-      event_li: batch.event_li,
+      event_li,
       meta_li,
       resolved_ts: batch.resolved_ts,
     }))
@@ -570,61 +737,31 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedRepl
       .map_err(|err| Error::Backend(err.to_string()))
   }
 
-  async fn publication_oid_li(&self, name_li: &[String]) -> Result<Option<Vec<u32>>> {
-    if name_li.is_empty() {
-      return Ok(None);
-    }
-    let Some(dir) = &self.dir else {
-      return Ok(Some(Vec::new()));
-    };
-    let dir = dir.borrow();
-    // Lower-case and qualify every table once: both the publication match and
-    // the fallback then reuse one lookup table instead of formatting a
-    // `schema.name` string inside a per-publication nested loop.
-    let mut table_li = Vec::new();
-    for (_, table) in dir.table_li(self.org(), self.database()) {
-      let schema = dir
-        .schema_by_id(self.org(), self.database(), table.meta.schema_id)
-        .map_or_else(|| String::from("public"), |meta| meta.name.to_string());
-      table_li.push((
-        table.meta.pg_oid,
-        table.meta.name.as_str().to_ascii_lowercase(),
-        format!("{schema}.{}", table.meta.name).to_ascii_lowercase(),
-      ));
-    }
-    let requested: HashSet<String> = name_li
-      .iter()
-      .map(|name| name.to_ascii_lowercase())
-      .collect();
-    let matched_pub_li: Vec<_> = dir
-      .publication_li(self.org(), self.database())
-      .filter(|pub_entry| requested.contains(&pub_entry.name.to_ascii_lowercase()))
-      .collect();
-    let mut out = Vec::new();
-    let mut seen = HashSet::default();
-    if !matched_pub_li.is_empty() {
-      let mut all_tables = false;
-      let mut wanted = HashSet::default();
-      for pub_entry in matched_pub_li {
-        all_tables |= pub_entry.all_table;
-        for table_name in &pub_entry.table_name_li {
-          wanted.insert(table_name.to_ascii_lowercase());
-        }
-      }
-      for (oid, name, qualified) in &table_li {
-        if (all_tables || wanted.contains(qualified) || wanted.contains(name)) && seen.insert(*oid)
-        {
-          out.push(*oid);
-        }
-      }
-      return Ok(Some(out));
-    }
-    for (oid, name, qualified) in &table_li {
-      if (requested.contains(qualified) || requested.contains(name)) && seen.insert(*oid) {
-        out.push(*oid);
+  async fn publication_oid_li(&self, _name_li: &[String]) -> Result<Option<Vec<u32>>> {
+    // The live publication set is applied to every polled batch, so the sink
+    // must not freeze a static OID list at stream start.
+    Ok(None)
+  }
+
+  async fn set_publication_name_li(&mut self, name_li: &[String]) -> Result<()> {
+    *self.pub_name_li.borrow_mut() = name_li.to_vec();
+    // Capture the descriptors that already exist when the stream starts so a
+    // later truncate is recognized as an identity swap instead of a new table.
+    if self.seen_table.is_empty()
+      && let Some(dir) = &self.dir
+    {
+      let dir = dir.borrow();
+      for (_, table) in dir.table_li(self.org(), self.database()) {
+        self.seen_table.insert(
+          table.meta.table_id.get(),
+          (
+            table.meta.phys_table_id,
+            table.meta.scope_id.map(|scope| scope.get()),
+          ),
+        );
       }
     }
-    Ok(Some(out))
+    Ok(())
   }
 }
 

@@ -98,7 +98,7 @@ pub(super) fn apply_subscription_opt(
   arena: &AstArena<'_>,
   option_li: NodeList,
   entry: &mut SubscriptionEntry,
-) {
+) -> PgResult<()> {
   for &id in arena.list_slice(option_li) {
     let Node::Option(opt) = arena.node(id) else {
       continue;
@@ -136,16 +136,40 @@ pub(super) fn apply_subscription_opt(
         }
         _ => {}
       },
-      _ => {}
+      // Accepted by PostgreSQL for subscription creation; this embedded
+      // publisher/subscriber pair creates the remote slot itself.
+      "connect" => {}
+      other => {
+        return Err(pg_error(
+          SQLSTATE_FEATURE_NOT_SUPPORTED,
+          format!("subscription option \"{other}\" is not supported"),
+        ));
+      }
     }
   }
+  Ok(())
 }
 
-pub(super) fn collect_pub_table_name_li(arena: &AstArena<'_>, list: NodeList) -> Vec<String> {
+pub(super) fn collect_pub_table_name_li(
+  arena: &AstArena<'_>,
+  list: NodeList,
+) -> PgResult<Vec<String>> {
   let mut out = Vec::new();
   for &id in arena.list_slice(list) {
     match arena.node(id) {
       Node::PublicationTable(pt) => {
+        if !pt.column_li.is_empty() {
+          return Err(pg_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "publication column lists are not supported",
+          ));
+        }
+        if pt.where_clause.is_some() {
+          return Err(pg_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            "publication row filters are not supported",
+          ));
+        }
         // Keep the schema qualifier so the publisher can answer the
         // subscriber's relation list with `nspname.relname`.
         let part_li = node_list_part_li(arena, pt.table);
@@ -162,7 +186,33 @@ pub(super) fn collect_pub_table_name_li(arena: &AstArena<'_>, list: NodeList) ->
       _ => {}
     }
   }
-  out
+  Ok(out)
+}
+
+pub(super) fn reject_publication_clause(
+  schema_li: NodeList,
+  except_li: NodeList,
+  option_li: NodeList,
+) -> PgResult<()> {
+  if !schema_li.is_empty() {
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "publication TABLES IN SCHEMA is not supported",
+    ));
+  }
+  if !except_li.is_empty() {
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "publication EXCEPT clause is not supported",
+    ));
+  }
+  if !option_li.is_empty() {
+    return Err(pg_error(
+      SQLSTATE_FEATURE_NOT_SUPPORTED,
+      "publication options are not supported",
+    ));
+  }
+  Ok(())
 }
 
 /// Resolved column type: base type, array element type and serial flag.
