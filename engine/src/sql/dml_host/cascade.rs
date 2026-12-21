@@ -446,13 +446,8 @@ async fn find_matching_child_rows<B: KvClient>(
     let Some(stop) = strinc(&start) else {
       return Ok(Vec::new());
     };
-    let pair_li = super::scan::scan_key_range_all(
-      txn,
-      leaf_meta.phys_table_id,
-      &start,
-      &stop,
-    )
-    .await?;
+    let pair_li =
+      super::scan::scan_key_range_all(txn, leaf_meta.phys_table_id, &start, &stop).await?;
     let mut handle_li = Vec::with_capacity(pair_li.len());
     let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(pair_li.len());
     for (key, value) in pair_li {

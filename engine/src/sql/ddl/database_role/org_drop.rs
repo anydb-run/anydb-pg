@@ -10,9 +10,7 @@ use anydb_usage::{HOUR_MS, UsageCtx, UsageTarget};
 use super::{drain_db_session_li, require_superuser, terminate_db_session_li};
 use crate::{
   engine::ObjAclKind,
-  sql::ddl::{
-    context::node_id_part_li, prelude::*, storage::{drop_one_table_in_no_gc},
-  },
+  sql::ddl::{context::node_id_part_li, prelude::*, storage::drop_one_table_in_no_gc},
 };
 
 /// Maximum root table trees physically dropped by one retirement cleanup call.
@@ -209,7 +207,9 @@ pub(crate) async fn drop_database_by_id<B: KvClient>(
   if let Some(meta) = db_meta.as_ref()
     && !meta.phys_extent_li.is_empty()
   {
-    let executor = engine.ddl_executor().map_err(|err| engine_diag(err.into()))?;
+    let executor = engine
+      .ddl_executor()
+      .map_err(|err| engine_diag(err.into()))?;
     executor
       .enqueue_phys_extent_li(auth.org_id, &meta.phys_extent_li, budget)
       .await
@@ -217,8 +217,7 @@ pub(crate) async fn drop_database_by_id<B: KvClient>(
     if meta.phys_extent_li.len() >= 2
       && let Some(pd) = engine.runtime.gc.as_deref()
     {
-      let group_id =
-        PdClient::database_affinity_group_id(auth.org_id.get(), db_id.get());
+      let group_id = PdClient::database_affinity_group_id(auth.org_id.get(), db_id.get());
       if let Err(err) = pd.delete_affinity_group(&group_id, true, budget).await {
         log::warn!("affinity group {group_id} stayed after database drop: {err}");
       }
@@ -253,7 +252,10 @@ async fn drop_table_tree<B: KvClient>(
     .partition_child_li(auth.org_id, auth.db_id, table_id);
   while let Some(route) = stack.pop() {
     let child_id = TableId::new(route.table_id);
-    if engine.tier2.is_partitioned(auth.org_id, auth.db_id, child_id) {
+    if engine
+      .tier2
+      .is_partitioned(auth.org_id, auth.db_id, child_id)
+    {
       stack.extend(
         engine
           .tier2

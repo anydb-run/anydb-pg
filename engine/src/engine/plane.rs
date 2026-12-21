@@ -6,18 +6,17 @@
 //! runtime knobs and billing, the node lease proofs, the invalidation plumbing
 //! and the plugin registry.
 
-use core::{cell::Cell, time::Duration};
-use std::rc::Rc;
+use core::{any::Any, cell::Cell, result::Result as CoreResult, time::Duration};
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
-  BoundedLru, DatabaseId, MetaUsageDelta, OrgId, RawUsageDelta, UserId, now_ms,
-  set_meta_usage_sink,
+  BoundedLru, DatabaseId, MetaUsageCtx, MetaUsageDelta, OrgId, RawUsageDelta, UserId, now_ms,
 };
 use anydb_plan::plan_cache::SharedPlanCache;
 use anydb_usage::{HOUR_MS, LocalMetaUsageBatch, LocalMetaUsageMap, LocalUsageBatch};
 use hio::{
   chan::{AsyncTx, TrySendErr, spsc},
-  time::timeout,
+  time::{sleep, timeout},
 };
 
 pub(crate) use super::{
@@ -63,6 +62,27 @@ pub(crate) const PLAN_CACHE_BYTE_CAP: usize = 32 * 1024 * 1024;
 /// Per-worker SPSC sender carrying aggregated usage batches to the Infra core.
 pub(crate) type LocalUsageTx = AsyncTx<spsc::Ring<LocalUsageBatch>>;
 
+/// Retries one metadata batch until the shared ring accepts it or the bounded
+/// shutdown wait expires.
+async fn send_meta_batch_backpressure(
+  sink: &UsageSink,
+  batch: LocalMetaUsageBatch,
+  wait: Duration,
+) -> CoreResult<(), LocalMetaUsageBatch> {
+  let start = Instant::now();
+  let mut pending = batch;
+  loop {
+    match sink.try_send_meta_batch(pending) {
+      Ok(()) => return Ok(()),
+      Err(batch) => pending = batch,
+    }
+    if sink.is_closed() || start.elapsed() >= wait {
+      return Err(pending);
+    }
+    sleep(Duration::from_millis(1)).await;
+  }
+}
+
 impl<B: KvClient> EngineCtx<B> {
   /// Whether any worker-to-Infra usage output channel is installed.
   #[inline]
@@ -75,14 +95,11 @@ impl<B: KvClient> EngineCtx<B> {
     *self.runtime.local_usage_tx.borrow_mut() = Some(tx);
   }
 
-  /// Installs the catalog and org metadata callback bound to this core.
-  pub(crate) fn install_meta_usage_sink(self: &Rc<Self>) {
-    let weak = Rc::downgrade(self);
-    set_meta_usage_sink(Some(Rc::new(move |org_id, db_id, delta| {
-      if let Some(engine) = weak.upgrade() {
-        engine.record_local_meta_delta(org_id, db_id, delta);
-      }
-    })));
+  /// Drains explicit metadata deltas from this core's writers into the local map.
+  fn drain_local_meta_usage(&self) {
+    for (org_id, db_id, delta) in self.runtime.meta_usage.take() {
+      self.record_local_meta_delta(org_id, db_id, delta);
+    }
   }
 
   /// Folds one committed metadata delta into the worker-local metadata map.
@@ -147,10 +164,17 @@ impl<B: KvClient> EngineCtx<B> {
     }
   }
 
-  /// Reads and clears the backend core's raw read-row counter.
+  /// Reads and clears the backend core's raw read counters.
+  ///
+  /// The real TiKV client records both processed rows and processed version
+  /// bytes. Injected test clients without the concrete counter surface fall
+  /// back to the injected read-row hook and report zero read bytes.
   #[inline]
-  pub(crate) fn take_read_row_cnt(&self) -> u64 {
-    (self.read_row_take_fn)(&self.backend)
+  pub(crate) fn take_read_usage(&self) -> (u64, u64) {
+    if let Some(client) = (&self.backend as &dyn Any).downcast_ref::<TiKvClient>() {
+      return client.take_read_usage();
+    }
+    ((self.read_row_take_fn)(&self.backend), 0)
   }
 
   /// Swaps out and attempts one non-blocking batch send to the Infra core.
@@ -178,7 +202,7 @@ impl<B: KvClient> EngineCtx<B> {
 
   /// Drains pending local usage on graceful worker shutdown without hanging.
   pub(crate) async fn flush_local_usage_shutdown(&self) {
-    self.flush_local_meta_usage();
+    self.flush_local_meta_usage_shutdown().await;
     let batch = self.runtime.local_usage.borrow_mut().take_batch();
     if batch.is_empty() {
       return;
@@ -211,8 +235,41 @@ impl<B: KvClient> EngineCtx<B> {
     }
   }
 
+  /// Swaps out and waits for one pending metadata batch to drain into the
+  /// Infra core during graceful shutdown.
+  ///
+  /// The data path already awaits a bounded send. Metadata shares the same
+  /// global sink ring, so shutdown must apply the same backpressure instead
+  /// of restoring the batch onto a core that is about to be destroyed.
+  async fn flush_local_meta_usage_shutdown(&self) {
+    self.drain_local_meta_usage();
+    let batch = self.runtime.local_meta.borrow_mut().take_batch();
+    if batch.is_empty() {
+      return;
+    }
+    let sink = self
+      .runtime
+      .usage_sink
+      .borrow()
+      .as_ref()
+      .map(UsageSink::clone_sink);
+    let wait = Duration::from_millis(LOCAL_USAGE_FLUSH_INTERVAL_MS * 2);
+    if let Some(sink) = sink.as_ref() {
+      match send_meta_batch_backpressure(sink, batch, wait).await {
+        Ok(()) => return,
+        Err(batch) => {
+          log::warn!("anydb: shutdown local metadata batch flush timed out or closed");
+          self.restore_local_meta(batch);
+          return;
+        }
+      }
+    }
+    self.restore_local_meta(batch);
+  }
+
   /// Swaps out and sends one pending metadata batch to the Infra core.
   pub fn flush_local_meta_usage(&self) {
+    self.drain_local_meta_usage();
     let batch = self.runtime.local_meta.borrow_mut().take_batch();
     if batch.is_empty() {
       return;
@@ -659,6 +716,8 @@ pub(crate) struct RuntimePlane {
   pub(crate) local_usage: RefCell<LocalUsageMap>,
   /// Worker-core local metadata aggregation table flushed independently.
   pub(crate) local_meta: RefCell<LocalMetaUsageMap>,
+  /// Explicit metadata usage context shared by this core's catalog and org writers.
+  pub(crate) meta_usage: MetaUsageCtx,
   /// Optional per-worker SPSC sender forwarding aggregated usage batches.
   pub(crate) local_usage_tx: RefCell<Option<LocalUsageTx>>,
   /// Compacted usage totals indexed by `(org_id, db_id)`.

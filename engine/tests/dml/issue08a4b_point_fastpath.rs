@@ -193,12 +193,27 @@ impl KvClient for FaultClient {
     self.inner.route_suffix(lower, upper, max_region)
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+  async fn warm_prefix(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
     self.inner.warm_prefix(start, end, max_region, budget).await
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+  async fn warm_suffix(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -600,7 +615,6 @@ fn point_update_autocommit_commits_with_one_pc() -> TestResult {
   })
 }
 
-
 async fn run_data_prewrite_retry(
   client: &FaultClient,
   cluster: &MockCluster,
@@ -639,7 +653,6 @@ async fn run_data_prewrite_retry(
   assert_eq!(cluster.lock_cnt(), 0);
   Ok(())
 }
-
 
 #[path = "issue08a4b_point_fastpath/write_retry.rs"]
 mod write_retry;

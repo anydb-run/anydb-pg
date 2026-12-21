@@ -19,6 +19,7 @@ impl<B: KvClient> EngineCtx<B> {
       seed_org_id(DEFAULT_ORG),
       DEFAULT_ORG,
     )
+    .with_meta_usage(self.runtime.meta_usage.clone())
     .with_engine(EngineKind::Pg, self.backend.clone())
   }
 
@@ -412,8 +413,11 @@ impl<B: KvClient> EngineCtx<B> {
   /// # Errors
   ///
   /// Returns a configuration failure when no KV backend is reachable.
-  pub fn org_store(&self) -> Result<TiKvOrgStore<B>> {
-    Ok(TiKvOrgStore::new(self.store.sys_backend.clone()))
+  pub fn org_store(&self) -> Result<EmbedOrgStore<B>> {
+    Ok(TiKvOrgStore::with_meta_usage(
+      self.store.sys_backend.clone(),
+      self.runtime.meta_usage.clone(),
+    ))
   }
 
   /// Forwards one org control-plane change to every sibling worker core.

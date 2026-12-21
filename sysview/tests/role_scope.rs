@@ -249,3 +249,24 @@ fn role_of_another_org_is_dropped() {
   assert_eq!(source.role_li(OrgId::new(1)).len(), 1);
   assert!(source.role_by_oid(OrgId::new(1), 1_010).is_some());
 }
+
+#[test]
+fn role_views_stream_one_row_chunks_without_reordering() {
+  let source = multi_db_source().with_role_li(vec![
+    role(10, 1_010, "alice"),
+    role(11, 1_011, "bob"),
+    role(12, 1_012, "carol"),
+  ]);
+  let ctx = superuser_ctx();
+  for name in ["pg_roles", "pg_user", "pg_authid"] {
+    let spec = relation(name).expect("role view");
+    let materialized = VirtualSysTableScan::new(spec, &source, &ctx, Lookup::none()).collect();
+    let mut scan = VirtualSysTableScan::new(spec, &source, &ctx, Lookup::none());
+    let mut streamed = Vec::new();
+    while let Some(chunk) = scan.next_chunk(1) {
+      assert_eq!(chunk.len(), 1, "{name} emits one row per chunk");
+      streamed.extend(chunk);
+    }
+    assert_eq!(streamed, materialized, "{name} preserves row order");
+  }
+}

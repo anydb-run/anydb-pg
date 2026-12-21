@@ -435,11 +435,7 @@ impl Builder {
   }
 }
 
-pub(super) fn table_layout(
-  parsed: &Parsed<'_>,
-  def: &TableDef,
-  table_id: TableId,
-) -> Result<i64> {
+pub(super) fn table_layout(parsed: &Parsed<'_>, def: &TableDef, table_id: TableId) -> Result<i64> {
   let mut phys_table_id = None;
   for &option_id in parsed.arena.list_slice(def.option_li) {
     let Node::Option(option) = parsed.arena.node(option_id) else {

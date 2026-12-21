@@ -24,8 +24,13 @@ type RowList = Vec<Vec<Option<Vec<u8>>>>;
 
 async fn new_session_on(
   cluster: &MockCluster,
-) -> Result<(Rc<EngineCtx<MockTiKvClient>>, EmbedSqlSession<MockTiKvClient>), Box<dyn error::Error>>
-{
+) -> Result<
+  (
+    Rc<EngineCtx<MockTiKvClient>>,
+    EmbedSqlSession<MockTiKvClient>,
+  ),
+  Box<dyn error::Error>,
+> {
   let cfg = AnyDbConfig::default();
   let keyspace = support::resolve_keyspace(cluster, &cfg)?;
   let engine = Rc::new(EngineCtx::from_backend(
@@ -39,9 +44,14 @@ async fn new_session_on(
   Ok((engine.clone(), EmbedSqlSession::new(engine, auth)))
 }
 
-async fn new_session()
--> Result<(MockCluster, Rc<EngineCtx<MockTiKvClient>>, EmbedSqlSession<MockTiKvClient>), Box<dyn error::Error>>
-{
+async fn new_session() -> Result<
+  (
+    MockCluster,
+    Rc<EngineCtx<MockTiKvClient>>,
+    EmbedSqlSession<MockTiKvClient>,
+  ),
+  Box<dyn error::Error>,
+> {
   let cluster = MockCluster::new();
   let (engine, session) = new_session_on(&cluster).await?;
   Ok((cluster, engine, session))
@@ -106,7 +116,7 @@ async fn load_persisted_table_meta(
     })
     .await?;
   for (_key, raw) in page {
-    if let Ok((meta, _, _)) = TableMeta::decode_with_ext_epoch(&raw)
+    if let Ok((meta, ..)) = TableMeta::decode_with_ext_epoch(&raw)
       && meta.name.as_str() == table_name
     {
       return Ok(meta);
@@ -129,12 +139,7 @@ async fn column_names(
     ),
   )
   .await?;
-  Ok(
-    rows
-      .iter()
-      .filter_map(|row| cell_text(row, 0))
-      .collect(),
-  )
+  Ok(rows.iter().filter_map(|row| cell_text(row, 0)).collect())
 }
 
 #[test]
@@ -175,8 +180,14 @@ fn r17p11_stable_defaults_skip_backfill_and_volatile_uses_bound_identity() -> Te
     // Value persists identically across restart.
     let (_e2, mut restarted) = new_session_on(&cluster).await?;
     let restarted_rows = run_sql(&mut restarted, "SELECT id, t FROM a ORDER BY id").await?;
-    assert_eq!(cell_text(&restarted_rows[0], 1).as_deref(), Some(t1.as_str()));
-    assert_eq!(cell_text(&restarted_rows[1], 1).as_deref(), Some(t1.as_str()));
+    assert_eq!(
+      cell_text(&restarted_rows[0], 1).as_deref(),
+      Some(t1.as_str())
+    );
+    assert_eq!(
+      cell_text(&restarted_rows[1], 1).as_deref(),
+      Some(t1.as_str())
+    );
 
     // Schema-qualified same-name volatile function still runs backfill.
     run_sql(&mut restarted, "CREATE SCHEMA alt_s").await?;
@@ -279,11 +290,7 @@ fn r17p3_add_column_enforces_unique_pk_check_fk_and_rejects_unsupported() -> Tes
 
     // PRIMARY KEY on keyless table rejects duplicates (23505) and NULL (23502).
     run_sql(&mut restarted, "CREATE TABLE p (id int)").await?;
-    run_sql(
-      &mut restarted,
-      "ALTER TABLE p ADD COLUMN k int PRIMARY KEY",
-    )
-    .await?;
+    run_sql(&mut restarted, "ALTER TABLE p ADD COLUMN k int PRIMARY KEY").await?;
     run_sql(&mut restarted, "INSERT INTO p VALUES (1, 7)").await?;
     let pk_dup = exec_sql(&mut restarted, "INSERT INTO p VALUES (2, 7)")
       .await
@@ -319,16 +326,8 @@ fn r17p3_add_column_enforces_unique_pk_check_fk_and_rejects_unsupported() -> Tes
     assert_eq!(column_names(&mut restarted, "u2").await?, vec!["id"]);
 
     // REFERENCES enforces parent existence with 23503.
-    run_sql(
-      &mut restarted,
-      "CREATE TABLE parent (id int PRIMARY KEY)",
-    )
-    .await?;
-    run_sql(
-      &mut restarted,
-      "CREATE TABLE child (id int PRIMARY KEY)",
-    )
-    .await?;
+    run_sql(&mut restarted, "CREATE TABLE parent (id int PRIMARY KEY)").await?;
+    run_sql(&mut restarted, "CREATE TABLE child (id int PRIMARY KEY)").await?;
     run_sql(
       &mut restarted,
       "ALTER TABLE child ADD COLUMN parent_id int REFERENCES parent(id)",
@@ -438,7 +437,11 @@ fn r17p5_heterogeneous_retry_conflicts_and_succeeds_after_abort() -> TestResult 
       "ALTER TABLE a ADD COLUMN v text DEFAULT 'good'",
     )
     .await?;
-    let rows = run_sql(&mut restarted, "SELECT id, v, pg_typeof(v) FROM a ORDER BY id").await?;
+    let rows = run_sql(
+      &mut restarted,
+      "SELECT id, v, pg_typeof(v) FROM a ORDER BY id",
+    )
+    .await?;
     assert_eq!(rows.len(), 2);
     assert_eq!(cell_text(&rows[0], 1).as_deref(), Some("good"));
     assert_eq!(cell_text(&rows[1], 1).as_deref(), Some("good"));
@@ -473,7 +476,11 @@ fn r17p8_multi_action_alter_is_atomic_on_failure_and_success() -> TestResult {
       "ALTER TABLE x ADD COLUMN c text DEFAULT 't'",
     )
     .await?;
-    let rows = run_sql(&mut restarted, "SELECT id, c, pg_typeof(c) FROM x ORDER BY id").await?;
+    let rows = run_sql(
+      &mut restarted,
+      "SELECT id, c, pg_typeof(c) FROM x ORDER BY id",
+    )
+    .await?;
     assert_eq!(cell_text(&rows[0], 1).as_deref(), Some("t"));
     assert_eq!(cell_text(&rows[0], 2).as_deref(), Some("text"));
 
@@ -504,15 +511,22 @@ fn r17p8_multi_action_alter_is_atomic_on_failure_and_success() -> TestResult {
 
     // Success control: both columns become visible together in one version bump.
     run_sql(&mut restarted2, "CREATE TABLE x3 (id int PRIMARY KEY)").await?;
-    let ver_before = load_persisted_table_meta(&cluster, "x3").await?.table_version;
+    let ver_before = load_persisted_table_meta(&cluster, "x3")
+      .await?
+      .table_version;
     run_sql(
       &mut restarted2,
       "ALTER TABLE x3 ADD COLUMN c1 int DEFAULT 10, ADD COLUMN c2 int DEFAULT 20",
     )
     .await?;
-    let ver_after = load_persisted_table_meta(&cluster, "x3").await?.table_version;
+    let ver_after = load_persisted_table_meta(&cluster, "x3")
+      .await?
+      .table_version;
     assert_eq!(ver_after, ver_before + 1);
-    assert_eq!(column_names(&mut restarted2, "x3").await?, vec!["id", "c1", "c2"]);
+    assert_eq!(
+      column_names(&mut restarted2, "x3").await?,
+      vec!["id", "c1", "c2"]
+    );
     Ok(())
   })
 }

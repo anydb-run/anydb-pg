@@ -9,8 +9,7 @@ use anydb_pg_server::{
     KvPair, NOTIFY_CHANNEL_MAX, NOTIFY_PAYLOAD_MAX, Notification, NotifyBuffer, NotifyLogStore,
     NotifyLogWrite, NotifySender, commit_buffer, decode_notification_tag,
     encode_notification_tagged, gc_before_bucket, gc_expired_page, notify_log_key,
-    notify_scan_bound,
-    parse_notify_log_key,
+    notify_scan_bound, parse_notify_log_key,
   },
 };
 use hio::MockRuntime;
@@ -288,10 +287,7 @@ fn gc_short_pages_do_not_truncate_notify_log() {
       )
       .expect("commit");
     }
-    assert_eq!(
-      gc_before_bucket(&mut log, ORG, DB, 4).await.expect("gc"),
-      3
-    );
+    assert_eq!(gc_before_bucket(&mut log, ORG, DB, 4).await.expect("gc"), 3);
     assert!(log.is_empty());
 
     let mut log = MemLog::new().with_page_cap(1);

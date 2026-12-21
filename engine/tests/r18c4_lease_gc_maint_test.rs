@@ -5,9 +5,7 @@ mod support;
 
 use std::{cell::Cell, error, rc::Rc, time::Instant};
 
-use anydb_base::{
-  AdaptiveWindow, DatabaseId, NodeId, OrgId, TimeoutBudget, Tso, tso_physical_ms,
-};
+use anydb_base::{AdaptiveWindow, DatabaseId, NodeId, OrgId, TimeoutBudget, Tso, tso_physical_ms};
 use anydb_catalog::{
   AdvisoryKind, AdvisoryLockId, AdvisoryLockManager, Catalog, LockMode, LockReq, MeshLockWake,
   advisory_owner_raw,
@@ -188,7 +186,10 @@ impl KvClient for CountingKv {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -310,7 +311,8 @@ fn infra_tick_reclaims_dead_advisory_lock_and_expired_notify_bucket() -> TestRes
         .is_none(),
       "infra_tick must reclaim advisory lock from dead node"
     );
-    let mut read_txn = SqlTxn::begin(check_client.clone(), SqlTxnCfg::new().with_budget(budget)).await?;
+    let mut read_txn =
+      SqlTxn::begin(check_client.clone(), SqlTxnCfg::new().with_budget(budget)).await?;
     assert!(
       read_txn.get(&expired_key).await?.is_none(),
       "infra_tick must purge expired SYS_NOTIFY_LOG bucket"

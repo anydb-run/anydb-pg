@@ -55,8 +55,7 @@ pub(super) use rekey::{
   rekey_back_to_implicit,
 };
 pub(super) use resolve::{
-  alloc_parent_index_id, resolve_constraint_name, scan_rows_with_ctx,
-  validate_index_cols_supported,
+  alloc_parent_index_id, resolve_constraint_name, scan_rows_with_ctx, validate_index_cols_supported,
 };
 pub(super) use validate::exec_validate_constraint;
 

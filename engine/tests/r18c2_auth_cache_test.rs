@@ -23,8 +23,8 @@ use anydb_kv::{
   },
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_org::RoleMember;
-use anydb_pg_engine::{EngineCtx, PgOrgAuth};
+use anydb_org::{RoleMember, org_role_member_rev_key};
+use anydb_pg_engine::{EngineCtx, PgOrgAuth, session_identity};
 use anydb_runtime::AnyDbConfig;
 use hio::{MockRuntime, spawn_local, sync::Notify, time::timeout};
 use hio_sync::AbortSource;
@@ -136,7 +136,10 @@ impl KvClient for CountingClient {
     budget: TimeoutBudget,
     now: Instant,
   ) -> KvResult<u64> {
-    self.inner.get_store_safe_ts(store_id, start, end, budget, now).await
+    self
+      .inner
+      .get_store_safe_ts(store_id, start, end, budget, now)
+      .await
   }
   async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
     self.inner.coprocessor(req).await
@@ -172,7 +175,10 @@ impl KvClient for CountingClient {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
     self.inner.region_cnt(key_li)
@@ -182,7 +188,12 @@ impl KvClient for CountingClient {
   }
 }
 
-type TestSetup = (Rc<EngineCtx<CountingClient>>, CountingClient);
+type TestSetup = (
+  Rc<EngineCtx<CountingClient>>,
+  CountingClient,
+  MockCluster,
+  KeyspaceCodec,
+);
 
 fn setup() -> Result<TestSetup, Box<dyn error::Error>> {
   let cluster = MockCluster::new();
@@ -190,9 +201,9 @@ fn setup() -> Result<TestSetup, Box<dyn error::Error>> {
   let codec = cluster.add_keyspace(&cfg.keyspace);
   let id = KeyspaceId::new(codec.id.unwrap_or(1).min(0x00FF_FFFF))?;
   let keyspace = KeyspaceCodec::new(id, &codec.name);
-  let client = CountingClient::new(MockTiKvClient::new(cluster, keyspace));
+  let client = CountingClient::new(MockTiKvClient::new(cluster.clone(), keyspace.clone()));
   let engine = Rc::new(EngineCtx::from_backend(client.clone(), &cfg)?);
-  Ok((engine, client))
+  Ok((engine, client, cluster, keyspace))
 }
 
 fn platform_identity(org_id: anydb_base::OrgId) -> AdminIdentity {
@@ -211,7 +222,7 @@ fn platform_identity(org_id: anydb_base::OrgId) -> AdminIdentity {
 fn warm_pg_login_performs_zero_kv_reads_and_zero_tso() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let (engine, client) = setup()?;
+    let (engine, client, _cluster, _codec) = setup()?;
     let (org, db, _role) = engine
       .seed("warm_org", "warm_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -249,8 +260,16 @@ fn warm_pg_login_performs_zero_kv_reads_and_zero_tso() -> TestResult {
         .map_err(|d| d.message.to_string())?;
     }
     assert_eq!(client.tso_cnt.get(), 0, "warm login must consume 0 PD TSOs");
-    assert_eq!(client.get_cnt.get(), 0, "warm login must consume 0 TiKV Gets");
-    assert_eq!(client.scan_cnt.get(), 0, "warm login must consume 0 TiKV Scans");
+    assert_eq!(
+      client.get_cnt.get(),
+      0,
+      "warm login must consume 0 TiKV Gets"
+    );
+    assert_eq!(
+      client.scan_cnt.get(),
+      0,
+      "warm login must consume 0 TiKV Scans"
+    );
     Ok(())
   }))
 }
@@ -259,7 +278,7 @@ fn warm_pg_login_performs_zero_kv_reads_and_zero_tso() -> TestResult {
 fn frozen_account_invalidation_rejects_and_restores_login() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let (engine, client) = setup()?;
+    let (engine, client, _cluster, _codec) = setup()?;
     let (org, db, role) = engine
       .seed("frz_org", "frz_db", "bob", TimeoutCeiling::default())
       .await?;
@@ -278,7 +297,9 @@ fn frozen_account_invalidation_rejects_and_restores_login() -> TestResult {
     let abort = AbortSource::new();
     let token = abort.token();
 
-    let lookup = auth.resolve_auth(&req, TimeoutBudget::empty(), &token).await?;
+    let lookup = auth
+      .resolve_auth(&req, TimeoutBudget::empty(), &token)
+      .await?;
     engine
       .validate_session_access(&lookup.identity, false, TimeoutBudget::empty())
       .await
@@ -286,10 +307,20 @@ fn frozen_account_invalidation_rejects_and_restores_login() -> TestResult {
 
     assert!(
       plane
-        .freeze_account(&plat, role.name.as_str(), org.org_id, TimeoutBudget::empty())
+        .freeze_account(
+          &plat,
+          role.name.as_str(),
+          org.org_id,
+          TimeoutBudget::empty()
+        )
         .await?
     );
-    assert!(auth.resolve_auth(&req, TimeoutBudget::empty(), &token).await.is_err());
+    assert!(
+      auth
+        .resolve_auth(&req, TimeoutBudget::empty(), &token)
+        .await
+        .is_err()
+    );
     assert!(
       engine
         .validate_session_access(&lookup.identity, false, TimeoutBudget::empty())
@@ -299,11 +330,18 @@ fn frozen_account_invalidation_rejects_and_restores_login() -> TestResult {
 
     assert!(
       plane
-        .unfreeze_account(&plat, role.name.as_str(), org.org_id, TimeoutBudget::empty())
+        .unfreeze_account(
+          &plat,
+          role.name.as_str(),
+          org.org_id,
+          TimeoutBudget::empty()
+        )
         .await?
     );
     client.reset();
-    let restored = auth.resolve_auth(&req, TimeoutBudget::empty(), &token).await?;
+    let restored = auth
+      .resolve_auth(&req, TimeoutBudget::empty(), &token)
+      .await?;
     engine
       .validate_session_access(&restored.identity, false, TimeoutBudget::empty())
       .await
@@ -316,7 +354,7 @@ fn frozen_account_invalidation_rejects_and_restores_login() -> TestResult {
 fn single_flight_coalesces_concurrent_cold_org_snapshot_loads_to_one_tso() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let (engine, client) = setup()?;
+    let (engine, client, _cluster, _codec) = setup()?;
     let (org, db, alice) = engine
       .seed("sf_org", "sf_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -352,7 +390,11 @@ fn single_flight_coalesces_concurrent_cold_org_snapshot_loads_to_one_tso() -> Te
       .await?;
     assert!(closure.contains(&alice.role_id));
     assert!(closure.contains(&team.role_id));
-    assert_eq!(client.tso_cnt.get(), 1, "load_role_closure uses a single PD TSO");
+    assert_eq!(
+      client.tso_cnt.get(),
+      1,
+      "load_role_closure uses a single PD TSO"
+    );
 
     // Now test concurrent `validate_session_access` coalescing through `org_snapshot`.
     let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("sf_org"))?;
@@ -383,7 +425,8 @@ fn single_flight_coalesces_concurrent_cold_org_snapshot_loads_to_one_tso() -> Te
       let eng = Rc::clone(&engine);
       let id = lookup.identity.clone();
       auth_handles.push(spawn_local(async move {
-        eng.validate_session_access(&id, false, TimeoutBudget::empty())
+        eng
+          .validate_session_access(&id, false, TimeoutBudget::empty())
           .await
       }));
     }
@@ -396,6 +439,204 @@ fn single_flight_coalesces_concurrent_cold_org_snapshot_loads_to_one_tso() -> Te
       client.tso_cnt.get(),
       1,
       "concurrent cold org_snapshot loads must coalesce onto a single PD TSO"
+    );
+    Ok(())
+  }))
+}
+
+#[test]
+fn role_closure_cold_load_uses_inline_reverse_flags_without_get() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let (engine, client, _cluster, _codec) = setup()?;
+    let (org, db, alice) = engine
+      .seed("flag_org", "flag_db", "alice", TimeoutCeiling::default())
+      .await?;
+    for index in 0..20_u64 {
+      let granted = engine
+        .create_role(
+          org.org_id,
+          db.db_id,
+          &format!("granted_{index}"),
+          RoleScope::DatabaseScoped,
+          None,
+        )
+        .await?;
+      engine
+        .grant_role_member(
+          &RoleMember {
+            org_id: org.org_id,
+            engine: EngineKind::Pg,
+            role_id: granted.role_id,
+            member_id: alice.role_id,
+            admin_option: false,
+            inherit_option: true,
+            set_option: true,
+          },
+          TimeoutBudget::empty(),
+        )
+        .await?;
+    }
+    engine.invalidate_org_cache(org.org_id);
+    client.reset();
+    let closure = engine
+      .load_role_closure(org.org_id, alice.role_id, TimeoutBudget::empty())
+      .await?;
+    assert_eq!(closure.len(), 21);
+    assert_eq!(client.tso_cnt.get(), 1, "closure load uses one PD TSO");
+    assert_eq!(
+      client.get_cnt.get(),
+      0,
+      "inline reverse flags must not issue fallback Gets"
+    );
+    Ok(())
+  }))
+}
+
+#[test]
+fn legacy_empty_reverse_flags_batch_into_one_get() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let (engine, client, cluster, codec) = setup()?;
+    let (org, db, alice) = engine
+      .seed(
+        "legacy_org",
+        "legacy_db",
+        "alice",
+        TimeoutCeiling::default(),
+      )
+      .await?;
+    let mut granted_li = Vec::new();
+    for index in 0..20_u64 {
+      let granted = engine
+        .create_role(
+          org.org_id,
+          db.db_id,
+          &format!("legacy_{index}"),
+          RoleScope::DatabaseScoped,
+          None,
+        )
+        .await?;
+      engine
+        .grant_role_member(
+          &RoleMember {
+            org_id: org.org_id,
+            engine: EngineKind::Pg,
+            role_id: granted.role_id,
+            member_id: alice.role_id,
+            admin_option: false,
+            inherit_option: true,
+            set_option: true,
+          },
+          TimeoutBudget::empty(),
+        )
+        .await?;
+      granted_li.push(granted.role_id);
+    }
+    for granted_id in granted_li {
+      let reverse = org_role_member_rev_key(org.org_id, EngineKind::Pg, alice.role_id, granted_id);
+      let physical = codec.pack_key(&reverse);
+      let start_ts = cluster.tso_one();
+      let commit_ts = cluster.tso_one();
+      cluster.commit_write(vec![(physical, Some(Vec::new()))], start_ts, commit_ts, 0);
+    }
+    client.reset();
+    let closure = engine
+      .load_role_closure(org.org_id, alice.role_id, TimeoutBudget::empty())
+      .await?;
+    assert_eq!(closure.len(), 21);
+    assert_eq!(
+      client.get_cnt.get(),
+      1,
+      "legacy empty reverse flags must coalesce into one batch Get"
+    );
+    Ok(())
+  }))
+}
+
+#[test]
+fn different_roles_of_same_org_do_not_block_cold_role_snapshot_load() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let (engine, client, _cluster, _codec) = setup()?;
+    let (org, db, alice) = engine
+      .seed(
+        "role_sf_org",
+        "role_sf_db",
+        "alice",
+        TimeoutCeiling::default(),
+      )
+      .await?;
+    let bob = engine
+      .create_role(org.org_id, db.db_id, "bob", RoleScope::DatabaseScoped, None)
+      .await?;
+    let alice_id = session_identity(&org, &db, &alice);
+    let bob_id = session_identity(&org, &db, &bob);
+    engine
+      .validate_session_access(&alice_id, false, TimeoutBudget::empty())
+      .await
+      .map_err(|diag| diag.message.to_string())?;
+    engine.alter_role(&alice).await?;
+    client.reset();
+    client.gate_active.set(true);
+    let first = spawn_local({
+      let engine = Rc::clone(&engine);
+      let alice_id = alice_id.clone();
+      async move {
+        engine
+          .validate_session_access(&alice_id, false, TimeoutBudget::empty())
+          .await
+      }
+    });
+    timeout(Duration::from_millis(200), client.entered.notified()).await?;
+    let second = timeout(
+      Duration::from_millis(200),
+      engine.validate_session_access(&bob_id, false, TimeoutBudget::empty()),
+    )
+    .await?;
+    assert!(
+      second.is_ok(),
+      "another role of the same org must not wait on alice's role load"
+    );
+    client.resume.notify_one();
+    assert!(first.await?.is_ok());
+    Ok(())
+  }))
+}
+
+#[test]
+fn over_budget_role_snapshot_insert_is_rejected_but_session_access_succeeds() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let (engine, _client, _cluster, _codec) = setup()?;
+    let (org, db, alice) = engine
+      .seed(
+        "role_budget_org",
+        "role_budget_db",
+        "alice",
+        TimeoutCeiling::default(),
+      )
+      .await?;
+    let alice_id = session_identity(&org, &db, &alice);
+
+    engine.set_org_cache_limits_for_test(0, usize::MAX);
+    engine
+      .validate_session_access(&alice_id, false, TimeoutBudget::empty())
+      .await
+      .map_err(|diag| diag.message.to_string())?;
+    assert!(
+      !engine.has_pg_role_snapshot_for_test(org.org_id, alice.role_id),
+      "a zero-entry cache must not report an installed snapshot"
+    );
+
+    engine.set_org_cache_limits_for_test(usize::MAX, 1);
+    engine
+      .validate_session_access(&alice_id, false, TimeoutBudget::empty())
+      .await
+      .map_err(|diag| diag.message.to_string())?;
+    assert!(
+      !engine.has_pg_role_snapshot_for_test(org.org_id, alice.role_id),
+      "an over-budget snapshot must not be reported as installed"
     );
     Ok(())
   }))

@@ -8,9 +8,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{
-  AdaptiveWindow, KeyspaceId, TimeoutBudget, TimeoutCeiling,
-};
+use anydb_base::{AdaptiveWindow, KeyspaceId, TimeoutBudget, TimeoutCeiling};
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, Route,
   ScanReq,
@@ -159,10 +157,7 @@ impl KvClient for WriteCountingClient {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self
-      .inner
-      .warm_prefix(start, end, max_region, budget)
-      .await
+    self.inner.warm_prefix(start, end, max_region, budget).await
   }
   async fn warm_suffix(
     &self,

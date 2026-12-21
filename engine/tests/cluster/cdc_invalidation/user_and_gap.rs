@@ -60,7 +60,6 @@ fn cdc_poll_gap_fences_old_sessions_until_the_feed_recovers() -> TestResult {
   Ok(())
 }
 
-
 #[test]
 fn disabled_user_terminates_pg_sessions_and_keeps_other_users() -> TestResult {
   rt()?.block_on(async {
@@ -205,7 +204,11 @@ fn dual_keyspace_sys_autoid_change_invalidates_peer_cache() -> TestResult {
     let _ = drain_after_commit(&mut instance).await?;
     let sys_b = MockTiKvClient::new(cluster_b.clone(), cluster_b.codec("anydb")?);
     let pg_b = MockTiKvClient::new(cluster_b.clone(), cluster_b.codec("pg")?);
-    let node_b = Rc::new(support::MockEngine::from_backends(pg_b, sys_b.clone(), &cfg)?);
+    let node_b = Rc::new(support::MockEngine::from_backends(
+      pg_b,
+      sys_b.clone(),
+      &cfg,
+    )?);
     let key = AutoIdKey::column(1, 2, 3, 4);
     let store = TiKvAutoIdStore::new(sys_b);
     store.rebase(key, 1000, i64::MAX, budget).await?;
@@ -249,7 +252,10 @@ fn dual_keyspace_sys_autoid_change_invalidates_peer_cache() -> TestResult {
       .alloc_one_budget(key, AutoIdKind::Int8, now_ms(), budget)
       .await
       .map_err(|err| err.to_string())?;
-    assert!(next > 500, "next allocation {next} must exceed the new watermark");
+    assert!(
+      next > 500,
+      "next allocation {next} must exceed the new watermark"
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

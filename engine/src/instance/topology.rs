@@ -22,14 +22,13 @@ use anydb_usage::{HOUR_MS, UsageReceiver, UsageSender, channel_pair};
 use hio::{
   CoreCtx, Either,
   chan::{
-    AsyncRx, AsyncTx, MAsyncRx, MAsyncTx, Mux, OneshotTx, RecvErr, TryRecvErr, mpmc,
-    mpsc, spsc,
+    AsyncRx, AsyncTx, MAsyncRx, MAsyncTx, Mux, OneshotTx, RecvErr, TryRecvErr, mpmc, mpsc, spsc,
   },
-  r#trait::PollMode,
   rt::{PlatWake, tuning::CoreState},
   select, spawn_local,
   time::{sleep, timeout},
   topo::{Placement, Topology, pin_verify, probe},
+  r#trait::PollMode,
 };
 use hio_sync::{AbortSource, AbortToken};
 
@@ -49,7 +48,9 @@ use core_loop::{infra_core, sql_core};
 use usage_batch::{UsageBatchMuxRx, handoff_one, spsc_batch_mux_slots, spsc_mux_slots};
 
 use crate::{
-  cluster::{NODE_LEASE_TTL_MS, NodeSignalRx, NodeSignalTx, dispatch_infra_signal_li, signal_fanout_pair},
+  cluster::{
+    NODE_LEASE_TTL_MS, NodeSignalRx, NodeSignalTx, dispatch_infra_signal_li, signal_fanout_pair,
+  },
   engine::{EngineCtx, LOCAL_USAGE_BATCH_RING_CAP, LocalUsageTx, RuntimeInvalidation},
   sql::{pinned, util::unix_now_ms},
 };
@@ -240,8 +241,7 @@ pub(super) fn install_node_mesh(
 /// Routes a service starter into a single-slot handoff receiver.
 fn route_starter(starter: MeshStarter, label: &'static str) -> Result<MeshStarterSlot> {
   let (tx, rx) = mpmc::one_async::<MeshStarter>();
-  tx
-    .try_send(starter)
+  tx.try_send(starter)
     .map_err(|_| Error::Runtime(Box::new(format!("{label} service routing failed"))))?;
   Ok(rx)
 }
@@ -254,8 +254,7 @@ fn route_installers(
   let mut slot_li = Vec::with_capacity(installer_li.len());
   for installer in installer_li {
     let (tx, rx) = mpmc::one_async::<MeshInstaller>();
-    tx
-      .try_send(installer)
+    tx.try_send(installer)
       .map_err(|_| Error::Runtime(Box::new(format!("{label} installer routing failed"))))?;
     slot_li.push(rx);
   }
@@ -461,17 +460,30 @@ where
             (Ok(wake), Ok(done)) => {
               let mut channel = SqlChannel {
                 usage: usage_sender,
-                usage_batch: usage_batch_slot_li.get(slot_idx).and_then(|rx| rx.try_recv().ok()),
+                usage_batch: usage_batch_slot_li
+                  .get(slot_idx)
+                  .and_then(|rx| rx.try_recv().ok()),
                 report: report_tx,
                 wake,
                 done,
                 copr_cache: copr_slot_li.get(slot_idx).and_then(|rx| rx.try_recv().ok()),
                 tso_mesh: tso_slot_li.get(slot_idx).and_then(|rx| rx.try_recv().ok()),
-                region_mesh: region_slot_li.get(slot_idx).and_then(|rx| rx.try_recv().ok()),
+                region_mesh: region_slot_li
+                  .get(slot_idx)
+                  .and_then(|rx| rx.try_recv().ok()),
                 stop,
               };
-              pinned(|| sql_core(cfg, runtime.plugin_set, &ctx, worker, &mut channel, boot_engine))
-                .await
+              pinned(|| {
+                sql_core(
+                  cfg,
+                  runtime.plugin_set,
+                  &ctx,
+                  worker,
+                  &mut channel,
+                  boot_engine,
+                )
+              })
+              .await
             }
             (Err(err), _) | (_, Err(err)) => Err(err),
           }

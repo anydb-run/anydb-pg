@@ -1,17 +1,19 @@
 //! `r31p08`: partitioned GIN/HNSW families stay consistent across parent DML,
 //! child DML, ATTACH, DETACH and single-partition TRUNCATE.
 
-use std::{error, rc::Rc};
+use std::{error, rc::Rc, time::Duration};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_fts::{GinConfig, GinKeySpace};
 use anydb_index::{HANDLE_TAG, KvHnsw};
 use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_partition::PartitionHost;
+use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, partition_host::EmbedPartitionHost};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
-use hio::MockRuntime;
+use hio::{MockRuntime, time::sleep};
 use hio_sync::AbortSource;
+use support::SimEngine;
 
 mod support;
 
@@ -371,6 +373,238 @@ fn detach_purge_keeps_sibling_with_same_implicit_handle() -> TestResult {
       "1",
       "detaching one child must not delete a sibling posting with the same implicit handle"
     );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn detach_purge_pages_large_children_and_keeps_sibling_rows() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let engine = instance.engine_handle();
+    let (org, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let mut session = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      auth_lookup(org, database, role).identity,
+    );
+    exec_sql(
+      &mut session,
+      "CREATE TABLE p08pages (id int, k int, body text) PARTITION BY RANGE (k)",
+    )
+    .await?;
+    exec_sql(
+      &mut session,
+      "CREATE INDEX p08pages_gin ON p08pages USING gin (to_tsvector('simple', body))",
+    )
+    .await?;
+    exec_sql(
+      &mut session,
+      "CREATE TABLE p08pages_c1 PARTITION OF p08pages FOR VALUES FROM (0) TO (10); \
+       CREATE TABLE p08pages_c2 PARTITION OF p08pages FOR VALUES FROM (10) TO (20)",
+    )
+    .await?;
+    exec_sql(
+      &mut session,
+      "INSERT INTO p08pages_c1 \
+         SELECT g, 5, 'c1tok' || g::text FROM generate_series(1, 1500) AS g; \
+       INSERT INTO p08pages_c2 \
+         SELECT g, 15, 'c2tok' || g::text FROM generate_series(1, 700) AS g",
+    )
+    .await?;
+    exec_sql(
+      &mut session,
+      "ALTER TABLE p08pages DETACH PARTITION p08pages_c1",
+    )
+    .await?;
+    assert_eq!(
+      scalar(
+        &mut session,
+        "SELECT count(*)::text FROM p08pages \
+         WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 'c1tok1500')",
+      )
+      .await?,
+      "0",
+      "paged purge must remove a unique target handle past the first scan batch"
+    );
+    assert_eq!(
+      scalar(
+        &mut session,
+        "SELECT count(*)::text FROM p08pages \
+         WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 'c2tok700')",
+      )
+      .await?,
+      "1",
+      "paged sibling probes must keep a sibling row with the same implicit handle"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn child_truncate_pages_large_target_and_keeps_sibling_rows() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let engine = instance.engine_handle();
+    let (org, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let mut session = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      auth_lookup(org, database, role).identity,
+    );
+    exec_sql(
+      &mut session,
+      "CREATE TABLE p08trunc (id int, k int, body text) PARTITION BY RANGE (k)",
+    )
+    .await?;
+    exec_sql(
+      &mut session,
+      "CREATE INDEX p08trunc_gin ON p08trunc USING gin (to_tsvector('simple', body))",
+    )
+    .await?;
+    exec_sql(
+      &mut session,
+      "CREATE TABLE p08trunc_c1 PARTITION OF p08trunc FOR VALUES FROM (0) TO (10); \
+       CREATE TABLE p08trunc_c2 PARTITION OF p08trunc FOR VALUES FROM (10) TO (20)",
+    )
+    .await?;
+    exec_sql(
+      &mut session,
+      "INSERT INTO p08trunc_c1 \
+         SELECT g, 5, 't1tok' || g::text FROM generate_series(1, 1100) AS g; \
+       INSERT INTO p08trunc_c2 \
+         SELECT g, 15, 't2tok' || g::text FROM generate_series(1, 600) AS g",
+    )
+    .await?;
+    exec_sql(&mut session, "TRUNCATE p08trunc_c1").await?;
+    assert_eq!(
+      scalar(
+        &mut session,
+        "SELECT count(*)::text FROM p08trunc \
+         WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 't1tok1100')",
+      )
+      .await?,
+      "0",
+      "paged truncate purge must remove a unique target handle past one scan batch"
+    );
+    assert_eq!(
+      scalar(
+        &mut session,
+        "SELECT count(*)::text FROM p08trunc \
+         WHERE to_tsvector('simple', body) @@ to_tsquery('simple', 't2tok600')",
+      )
+      .await?,
+      "1",
+      "paged truncate sibling probes must keep a sibling row with the same handle"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn detach_purge_pages_large_hnsw_children_and_keeps_sibling_rows() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (org, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let mut session = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      auth_lookup(org.clone(), database.clone(), role).identity,
+    );
+    exec_sql(&mut session, "CREATE EXTENSION vector").await?;
+    exec_sql(
+      &mut session,
+      "CREATE TABLE p08h (id int, k int, emb vector(3)) PARTITION BY RANGE (k)",
+    )
+    .await?;
+    exec_sql(
+      &mut session,
+      "CREATE INDEX p08h_hnsw ON p08h USING hnsw (emb vector_l2_ops)",
+    )
+    .await?;
+    exec_sql(
+      &mut session,
+      "CREATE TABLE p08h_c1 PARTITION OF p08h FOR VALUES FROM (0) TO (10); \
+       CREATE TABLE p08h_c2 PARTITION OF p08h FOR VALUES FROM (10) TO (20)",
+    )
+    .await?;
+    exec_sql(
+      &mut session,
+      "INSERT INTO p08h_c1 \
+         SELECT g, 5, '[1,0,0]' FROM generate_series(1, 1500) AS g; \
+       INSERT INTO p08h_c2 \
+         SELECT g, 15, '[1,0,0]' FROM generate_series(1, 700) AS g",
+    )
+    .await?;
+    let hnsw_handle_prefix = {
+      let dir = engine.probe().dir.borrow();
+      let table = dir
+        .table(org.org_id, database.db_id, "p08h")
+        .ok_or("missing p08h metadata")?;
+      let hnsw_idx = table
+        .meta
+        .index_li
+        .iter()
+        .find(|index| index.name.as_str() == "p08h_hnsw")
+        .ok_or("missing p08h_hnsw metadata")?;
+      let hnsw = KvHnsw {
+        phys_table_id: table.meta.phys_table_id,
+        index_id: hnsw_idx.index_id,
+      };
+      let mut prefix = hnsw.base_prefix()?;
+      prefix.push(HANDLE_TAG);
+      prefix
+    };
+    assert!(raw_key_cnt(&engine, &hnsw_handle_prefix)? > 1_024);
+    exec_sql(&mut session, "ALTER TABLE p08h DETACH PARTITION p08h_c1").await?;
+    assert_eq!(
+      raw_key_cnt(&engine, &hnsw_handle_prefix)?,
+      700,
+      "paged HNSW purge must remove only target-only handle mappings"
+    );
+    assert_eq!(
+      scalar(&mut session, "SELECT count(*)::text FROM p08h").await?,
+      "700"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn partition_host_barrier_expires_lagging_node_lease() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let engine = Rc::new(support::mock_engine(&cfg)?);
+    let peer = Rc::new(engine.clone_node(&cfg)?);
+    peer.publish_node_lease(TimeoutBudget::empty()).await?;
+    let cluster = engine.sim_cluster().ok_or("missing mock cluster")?;
+    let host = EmbedPartitionHost::new(&engine, 1, 2, 3);
+    let barrier = async {
+      host
+        .schema_barrier(1, TimeoutBudget::empty())
+        .await
+        .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?;
+      Ok::<(), Box<dyn error::Error>>(())
+    };
+    let expire = async {
+      sleep(Duration::from_millis(20)).await;
+      cluster.advance_physical_ms(60_001);
+      Ok::<(), Box<dyn error::Error>>(())
+    };
+    let (barrier_res, expire_res) = hio::join(barrier, expire).await;
+    barrier_res?;
+    expire_res?;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

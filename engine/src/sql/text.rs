@@ -375,8 +375,7 @@ pub(super) fn ast_writes(parsed: &Parsed<'_>, stmt_id: StmtId) -> bool {
         })
     }
     Stmt::Explain(explain) => {
-      explain_analyzes(&parsed.arena, explain.option_li)
-        && ast_writes(parsed, explain.query)
+      explain_analyzes(&parsed.arena, explain.option_li) && ast_writes(parsed, explain.query)
     }
     _ => false,
   }
@@ -463,10 +462,7 @@ pub(super) fn mode_word_li(arena: &AstArena<'_>, list: NodeList) -> Vec<String> 
 }
 
 /// Extracts the read-only flag from parsed transaction-mode words.
-pub(super) fn transaction_mode_read_only(
-  arena: &AstArena<'_>,
-  mode_li: NodeList,
-) -> Option<bool> {
+pub(super) fn transaction_mode_read_only(arena: &AstArena<'_>, mode_li: NodeList) -> Option<bool> {
   let words = mode_word_li(arena, mode_li);
   words.windows(2).find_map(|win| {
     if !win[0].eq_ignore_ascii_case("read") {

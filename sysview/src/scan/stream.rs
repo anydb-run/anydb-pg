@@ -1,5 +1,44 @@
 use super::*;
 
+mod owned;
+
+/// Computes the scope list, initial cursor state and derived-OID map of one scan.
+fn scan_parts<S: MetaSource>(
+  spec: &'static RelationSpec,
+  source: &S,
+  ctx: &SysContext,
+  lookup: Lookup,
+) -> (Vec<Scope>, bool, State, Rc<DerivedOidMap>) {
+  // `information_schema` reflects one database, like PostgreSQL; catalog
+  // and billing views follow the full session clamp.
+  let scope_li = if matches!(spec.source, RelSource::Information(_)) {
+    let scope = Scope {
+      org: ctx.session.org_id,
+      db: ctx.session.db_id,
+    };
+    if ctx.session.admits(scope.org, scope.db) {
+      vec![scope]
+    } else {
+      Vec::new()
+    }
+  } else {
+    ctx
+      .scope_li(source)
+      .into_iter()
+      .map(|(org, db)| Scope { org, db })
+      .collect::<Vec<Scope>>()
+  };
+  let point = lookup.is_point();
+  let state = resolve_state(spec, source, ctx, &scope_li, &lookup);
+  // A point lookup resolves its own derived OIDs on demand; building the
+  // whole snapshot map here would cost four full catalog sweeps per query.
+  let oid_map = match spec.source {
+    RelSource::Catalog(kind) if needs_derived_oid(kind) && !point => cached_oid_map(ctx, source),
+    _ => Rc::new(DerivedOidMap::default()),
+  };
+  (scope_li, point, state, oid_map)
+}
+
 impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
   /// Builds a scan for `spec`.
   pub fn new(
@@ -8,33 +47,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
     ctx: &'s SysContext,
     lookup: Lookup,
   ) -> Self {
-    // `information_schema` reflects one database, like PostgreSQL; catalog
-    // and billing views follow the full session clamp.
-    let scope_li = if matches!(spec.source, RelSource::Information(_)) {
-      let scope = Scope {
-        org: ctx.session.org_id,
-        db: ctx.session.db_id,
-      };
-      if ctx.session.admits(scope.org, scope.db) {
-        vec![scope]
-      } else {
-        Vec::new()
-      }
-    } else {
-      ctx
-        .scope_li(source)
-        .into_iter()
-        .map(|(org, db)| Scope { org, db })
-        .collect::<Vec<Scope>>()
-    };
-    let point = lookup.is_point();
-    let state = resolve_state(spec, source, ctx, &scope_li, &lookup);
-    // A point lookup resolves its own derived OIDs on demand; building the
-    // whole snapshot map here would cost four full catalog sweeps per query.
-    let oid_map = match spec.source {
-      RelSource::Catalog(kind) if needs_derived_oid(kind) && !point => cached_oid_map(ctx, source),
-      _ => Rc::new(DerivedOidMap::default()),
-    };
+    let (scope_li, point, state, oid_map) = scan_parts(spec, source, ctx, lookup.clone());
     Self {
       source,
       ctx,
@@ -201,7 +214,16 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
           index,
           table,
           inner,
-        } => self.step_table(kind, scope, index, table, inner),
+        } => match self.spec.source {
+          RelSource::Billing(billing) => self.step_billing(billing, scope, index, inner),
+          RelSource::Catalog(kind @ (CatalogKind::Role | CatalogKind::AuthId | CatalogKind::AuthMember)) => {
+            self.step_role(kind, scope, index)
+          }
+          RelSource::Catalog(CatalogKind::DbRoleSetting) => {
+            self.step_db_role_setting(scope, index, inner)
+          }
+          _ => self.step_table(kind, scope, index, table, inner),
+        },
         State::View { kind, scope, index } => {
           let pos = self.scope_li.get(scope).copied()?;
           match self.source.view_at(pos.org, pos.db, index) {

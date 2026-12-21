@@ -13,7 +13,10 @@ use hio_sync::AbortToken;
 use super::{context::resolve_object_schema, prelude::*};
 use crate::{
   engine::OrgCatalog,
-  sql::{EmbedSqlSession, maintenance::{analyze_spec_li, resolve_relation_meta}},
+  sql::{
+    EmbedSqlSession,
+    maintenance::{analyze_spec_li, resolve_relation_meta},
+  },
 };
 
 impl<B: KvClient> EmbedSqlSession<B> {
@@ -121,12 +124,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
       return Ok(());
     }
     let search_li = effective_search_path(Some(&self.guc.map));
-    let Some(meta) = resolve_relation_meta(
-      &self.engine,
-      &self.identity.auth,
-      &part_li,
-      &search_li,
-    ) else {
+    let Some(meta) = resolve_relation_meta(&self.engine, &self.identity.auth, &part_li, &search_li)
+    else {
       return Err(pg_error(
         SQLSTATE_UNDEFINED_TABLE,
         format!("relation \"{}\" does not exist", part_li.join(".")),
@@ -267,12 +266,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
             "COMMENT column target is empty",
           ));
         };
-        let Some(meta) = resolve_relation_meta(
-          &self.engine,
-          &self.identity.auth,
-          table_part_li,
-          &search_li,
-        ) else {
+        let Some(meta) =
+          resolve_relation_meta(&self.engine, &self.identity.auth, table_part_li, &search_li)
+        else {
           return Err(pg_error(
             SQLSTATE_UNDEFINED_TABLE,
             format!("relation \"{}\" does not exist", table_part_li.join(".")),
@@ -342,12 +338,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
       ));
     }
     let search_li = effective_search_path(Some(&self.guc.map));
-    let Some(meta) = resolve_relation_meta(
-      &self.engine,
-      &self.identity.auth,
-      part_li,
-      &search_li,
-    ) else {
+    let Some(meta) = resolve_relation_meta(&self.engine, &self.identity.auth, part_li, &search_li)
+    else {
       return Err(pg_error(
         SQLSTATE_UNDEFINED_TABLE,
         format!("relation \"{}\" does not exist", part_li.join(".")),

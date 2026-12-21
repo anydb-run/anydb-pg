@@ -5,9 +5,7 @@
 //! them on a dedicated auxiliary transaction before the executor marks the
 //! descriptor `Public`.
 
-use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, TimeoutKind, cas_backoff_wait,
-};
+use anydb_base::{ColId, DatabaseId, IndexId, OrgId, OwnedDatum, TimeoutKind, cas_backoff_wait};
 use anydb_catalog::is_cas_conflict;
 use anydb_ddl::{Error as DdlError, GinBackfillHost, GinPage, Result as DdlResult};
 use anydb_fts::{GinConfig, GinDocAlloc, GinDocKey, GinWriteKey, ShardedGin, TiKvGinStore};

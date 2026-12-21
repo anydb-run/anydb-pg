@@ -34,12 +34,13 @@ const RECOVERY_SCAN_BUDGET_MS: u64 = 5_000;
 /// treat missing history protection as success. The adapter mirrors
 /// `EnginePd` so every GC barrier operation is rejected until a PD source is
 /// installed, while a job that needs no barrier can still archive normally.
-struct IndexPd<'a> {
+#[doc(hidden)]
+pub struct IndexPd<'a> {
   pd: Option<&'a PdClient>,
 }
 
 impl<'a> IndexPd<'a> {
-  fn new(pd: Option<&'a PdClient>) -> Self {
+  pub fn new(pd: Option<&'a PdClient>) -> Self {
     Self { pd }
   }
 
@@ -130,37 +131,5 @@ async fn scan<B: KvClient, P: GcPd>(executor: &DdlExecutor<B>, pd: &P, stop: &Ab
       log::warn!("anydb: DDL index recovery scan failed: {err}");
       0
     }
-  }
-}
-
-#[cfg(test)]
-mod tests {
-  use anydb_kv::KvError;
-  use hio::MockRuntime;
-
-  use super::*;
-
-  #[test]
-  fn missing_pd_rejects_every_gc_barrier_operation() {
-    let rt = MockRuntime::new().expect("mock runtime");
-    rt.block_on(async {
-      let pd = IndexPd::new(None);
-      assert!(matches!(
-        pd.get_gc_state(1).await,
-        Err(KvError::RegionError(_))
-      ));
-      assert!(matches!(
-        pd.advance_txn_safe_point(1, 10).await,
-        Err(KvError::RegionError(_))
-      ));
-      assert!(matches!(
-        pd.set_gc_barrier(1, "barrier", 10, 60).await,
-        Err(KvError::RegionError(_))
-      ));
-      assert!(matches!(
-        pd.delete_gc_barrier(1, "barrier").await,
-        Err(KvError::RegionError(_))
-      ));
-    });
   }
 }

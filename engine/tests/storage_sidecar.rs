@@ -14,9 +14,9 @@ use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
-use anydb_store::{SqlTxn, SqlTxnCfg, sidecar_object_byte};
 #[cfg(feature = "pgvector")]
 use anydb_store::row_prefix;
+use anydb_store::{SqlTxn, SqlTxnCfg, sidecar_object_byte};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 

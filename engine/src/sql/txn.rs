@@ -89,7 +89,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
 
   /// Looks up portal query text, cluster-view flag, and read-only point-select
   /// eligibility in a single portal + prepared lookup.
-  pub(super) fn portal_exec_meta(&self, portal: &str, max_row: u32) -> (Option<Rc<str>>, bool, bool) {
+  pub(super) fn portal_exec_meta(
+    &self,
+    portal: &str,
+    max_row: u32,
+  ) -> (Option<Rc<str>>, bool, bool) {
     let Some(prepared) = self
       .plan
       .portal

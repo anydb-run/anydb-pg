@@ -18,10 +18,7 @@ use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn exec(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
-  sql: &str,
-) -> TestResult {
+async fn exec(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> TestResult {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -62,8 +59,10 @@ fn infra_tick_reclaims_historical_ssi_epochs_and_keeps_active_window() -> TestRe
     let (org, db, role) = engine
       .seed("ssi_gc", "ssi_gc_db", "admin", TimeoutCeiling::default())
       .await?;
-    let mut session =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org.clone(), db.clone(), role).identity);
+    let mut session = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      auth_lookup(org.clone(), db.clone(), role).identity,
+    );
     exec(
       &mut session,
       "CREATE TABLE ssi_gc_t (id int8 PRIMARY KEY, v int8)",
@@ -107,11 +106,7 @@ fn infra_tick_reclaims_historical_ssi_epochs_and_keeps_active_window() -> TestRe
       oldest_active_start_ts: watermark.get(),
     };
     catalog
-      .put_raw(
-        &node_lease_key(99),
-        &lease.encode(),
-        TimeoutBudget::empty(),
-      )
+      .put_raw(&node_lease_key(99), &lease.encode(), TimeoutBudget::empty())
       .await?;
     drop(session);
     let engine = Rc::try_unwrap(engine).map_err(|_| "engine still shared")?;

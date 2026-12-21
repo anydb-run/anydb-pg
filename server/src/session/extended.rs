@@ -364,9 +364,20 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
             let threshold = self.conn.stream.cfg().flush_threshold;
             let mut flushed = false;
             for (idx, row) in batch.row_li.iter().enumerate() {
-              encode::send_be(&mut self.conn, &BeMessage::DataRow(Cow::Borrowed(row.as_ref())))?;
+              encode::send_be(
+                &mut self.conn,
+                &BeMessage::DataRow(Cow::Borrowed(row.as_ref())),
+              )?;
               if self.conn.stream.pending_out() >= threshold {
-                pinned(|| send_row_tail(&mut self.conn, &batch.row_li[idx + 1..], batch.suspended, &batch.cmd_tag)).await?;
+                pinned(|| {
+                  send_row_tail(
+                    &mut self.conn,
+                    &batch.row_li[idx + 1..],
+                    batch.suspended,
+                    &batch.cmd_tag,
+                  )
+                })
+                .await?;
                 flushed = true;
                 break;
               }

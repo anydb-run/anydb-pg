@@ -38,10 +38,7 @@ fn skip(payload: &[u8], pos: &mut usize, len: usize) -> Result<(), String> {
 }
 
 /// Rewrites the trailing refresh fence of an encoded `SYS_META_VIEW` payload.
-fn rewrite_view_fence(
-  payload: &[u8],
-  fence: Option<RefreshFence>,
-) -> Result<Vec<u8>, String> {
+fn rewrite_view_fence(payload: &[u8], fence: Option<RefreshFence>) -> Result<Vec<u8>, String> {
   let mut pos = 0_usize;
   if payload.get(pos) != Some(&1) {
     return Err(String::from("unsupported view payload version"));
@@ -164,6 +161,62 @@ fn crashed_refresh_lease_expires_and_peer_takes_over() -> TestResult {
       .ok_or("missing refreshed mv_lease")?;
     assert!(after.refresh_fence.is_none());
     assert_eq!(after.refresh_epoch, epoch_before + 1);
+    Ok(())
+  })
+}
+
+#[test]
+fn standalone_refresh_does_not_wait_for_schema_barrier() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let engine = Rc::new(support::mock_engine(&cfg)?);
+    let (org, db, role) = engine
+      .seed(
+        "r9p10_standalone_org",
+        "r9p10_standalone_db",
+        "r9p10_standalone_admin",
+        TimeoutCeiling::default(),
+      )
+      .await?;
+    let auth = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
+    run(
+      &mut session,
+      "CREATE TABLE mv_standalone_src (id int8 PRIMARY KEY, val text)",
+    )
+    .await?;
+    run(
+      &mut session,
+      "INSERT INTO mv_standalone_src VALUES (1, 'one')",
+    )
+    .await?;
+    run(
+      &mut session,
+      "CREATE MATERIALIZED VIEW mv_standalone AS SELECT id, val FROM mv_standalone_src",
+    )
+    .await?;
+    run(
+      &mut session,
+      "INSERT INTO mv_standalone_src VALUES (2, 'two')",
+    )
+    .await?;
+
+    let peer = Rc::new(engine.clone_node(&cfg)?);
+    peer.mark_db_stale(org.org_id, db.db_id, 0, None);
+    peer
+      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .await?;
+    let mut peer_session = EmbedSqlSession::new(Rc::clone(&peer), auth);
+    run(&mut peer_session, "REFRESH MATERIALIZED VIEW mv_standalone").await?;
+
+    let rows = run(
+      &mut peer_session,
+      "SELECT id, val FROM mv_standalone ORDER BY id",
+    )
+    .await?;
+    assert_eq!(rows.row_li.len(), 2);
+    assert_eq!(cell(&rows, 1, 1), "two");
     Ok(())
   })
 }

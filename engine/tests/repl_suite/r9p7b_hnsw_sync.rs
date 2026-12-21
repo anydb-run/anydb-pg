@@ -1,7 +1,10 @@
-use super::*;
-use super::copy_publisher::{CopyColumn, CopyPublisher, copy_initial_table, text_copy_frames};
-use crate::support;
 use std::io;
+
+use super::{
+  copy_publisher::{CopyColumn, CopyPublisher, copy_initial_table, text_copy_frames},
+  *,
+};
+use crate::support;
 
 fn hnsw_relation() -> InboundRelation {
   InboundRelation {
@@ -58,8 +61,7 @@ async fn nearest_id(
 }
 
 #[hio::test]
-async fn r9p7b_inbound_sink_syncs_hnsw_on_copy_incremental_and_failed_rollback()
--> io::Result<()> {
+async fn r9p7b_inbound_sink_syncs_hnsw_on_copy_incremental_and_failed_rollback() -> io::Result<()> {
   let body: TestResult = async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (org, database, role) = engine

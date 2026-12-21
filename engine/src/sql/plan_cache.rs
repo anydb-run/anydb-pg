@@ -618,9 +618,8 @@ where
   let mut next_cnt = 0_usize;
   for (table_id, schema_id, name) in next {
     next_cnt = next_cnt.saturating_add(1);
-    let Some((_, prev_schema_id, prev_name)) = prev_li
-      .iter()
-      .find(|(prev_id, _, _)| *prev_id == table_id)
+    let Some((_, prev_schema_id, prev_name)) =
+      prev_li.iter().find(|(prev_id, ..)| *prev_id == table_id)
     else {
       return true;
     };

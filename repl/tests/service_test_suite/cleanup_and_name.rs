@@ -395,9 +395,8 @@ fn distinct_slot_names_keep_distinct_rows_across_lifecycle() {
     for &(org_id, db_id, ref name) in &entry_li {
       let mut service = PgReplService::new(backend.clone(), config_for(org_id, db_id));
       let sess = session_for(org_id, db_id);
-      let create = format!(
-        "CREATE_REPLICATION_SLOT \"{name}\" LOGICAL pgoutput (SNAPSHOT 'export')"
-      );
+      let create =
+        format!("CREATE_REPLICATION_SLOT \"{name}\" LOGICAL pgoutput (SNAPSHOT 'export')");
       service
         .handle_command(&sess, &create, TimeoutBudget::empty(), &abort)
         .await
@@ -428,9 +427,8 @@ fn distinct_slot_names_keep_distinct_rows_across_lifecycle() {
       assert!(matches!(outcome, ReplOutcome::RowSet { .. }));
       drop(outcome);
 
-      let start = format!(
-        "START_REPLICATION SLOT {name} LOGICAL 0/0 (proto_version '4', origin 'none')"
-      );
+      let start =
+        format!("START_REPLICATION SLOT {name} LOGICAL 0/0 (proto_version '4', origin 'none')");
       let outcome = service
         .handle_command(&sess, &start, TimeoutBudget::empty(), &abort)
         .await
@@ -465,16 +463,18 @@ fn distinct_slot_names_keep_distinct_rows_across_lifecycle() {
         .await
         .expect("drop");
       assert!(backend.stored(&slot_key(org_id, db_id, name)).is_none());
-      assert!(backend
-        .stored(&snapshot_key(org_id, db_id, name))
-        .is_none());
+      assert!(backend.stored(&snapshot_key(org_id, db_id, name)).is_none());
       for &(other_org, other_db, ref other_name) in &entry_li[idx + 1..] {
-        assert!(backend
-          .stored(&slot_key(other_org, other_db, other_name))
-          .is_some());
-        assert!(backend
-          .stored(&snapshot_key(other_org, other_db, other_name))
-          .is_some());
+        assert!(
+          backend
+            .stored(&slot_key(other_org, other_db, other_name))
+            .is_some()
+        );
+        assert!(
+          backend
+            .stored(&snapshot_key(other_org, other_db, other_name))
+            .is_some()
+        );
       }
     }
   });

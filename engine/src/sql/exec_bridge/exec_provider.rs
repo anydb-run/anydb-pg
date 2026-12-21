@@ -186,6 +186,8 @@ impl<B: KvClient, A: 'static, Q: 'static> SysViewProviderSpi for PgExecProvider<
 impl<B: KvClient, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static> SysViewHostSpi
   for PgExecProvider<B, A, Q>
 {
+  type ScanCursor = <PgSysViewProvider as SysViewHostSpi>::ScanCursor;
+
   fn eval_builtin(&self, name: &str, arg_li: &[OwnedDatum]) -> anydb_exec::Result<OwnedDatum> {
     if name.eq_ignore_ascii_case("aclexplode") {
       let row_li =
@@ -330,12 +332,20 @@ impl<B: KvClient, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static> SysVie
     self.inner.setting(name)
   }
 
-  fn materialize_scan(
+  fn open_scan(
     &self,
     view_id: u32,
     key_opt: Option<u32>,
-  ) -> anydb_exec::Result<Vec<DataRow>> {
-    self.inner.materialize_scan(view_id, key_opt)
+  ) -> anydb_exec::Result<Self::ScanCursor> {
+    self.inner.open_scan(view_id, key_opt)
+  }
+
+  fn next_scan_chunk(
+    &self,
+    scan: &mut Self::ScanCursor,
+    limit: usize,
+  ) -> anydb_exec::Result<Option<Vec<DataRow>>> {
+    self.inner.next_scan_chunk(scan, limit)
   }
 
   fn exec_spi(

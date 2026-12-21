@@ -6,10 +6,9 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
-use anydb_base::PgDiag;
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -113,15 +112,19 @@ fn add_column_missing_val_and_alter_default() -> TestResult {
     }
 
     // Mutating or dropping defaults affects only newly inserted rows.
-    run_sql(&mut session, "ALTER TABLE r15p1_t ALTER COLUMN c SET DEFAULT 99").await?;
-    run_sql(&mut session, "ALTER TABLE r15p1_t ALTER COLUMN s DROP DEFAULT").await?;
-    run_sql(&mut session, "INSERT INTO r15p1_t (id) VALUES (2)").await?;
-
-    let row_li = run_sql(
+    run_sql(
       &mut session,
-      "SELECT id, c, s, k FROM r15p1_t ORDER BY id",
+      "ALTER TABLE r15p1_t ALTER COLUMN c SET DEFAULT 99",
     )
     .await?;
+    run_sql(
+      &mut session,
+      "ALTER TABLE r15p1_t ALTER COLUMN s DROP DEFAULT",
+    )
+    .await?;
+    run_sql(&mut session, "INSERT INTO r15p1_t (id) VALUES (2)").await?;
+
+    let row_li = run_sql(&mut session, "SELECT id, c, s, k FROM r15p1_t ORDER BY id").await?;
     assert_eq!(row_li.len(), 2);
     assert_eq!(cell_text(&row_li[0], 1).as_deref(), Some("42"));
     assert_eq!(cell_text(&row_li[0], 2).as_deref(), Some("hello"));
@@ -131,12 +134,12 @@ fn add_column_missing_val_and_alter_default() -> TestResult {
     assert_eq!(cell_text(&row_li[1], 3).as_deref(), Some("3"));
 
     // Same-encoding type widening keeps `missing_val` aligned with the new type.
-    run_sql(&mut session, "ALTER TABLE r15p1_t ALTER COLUMN c TYPE bigint").await?;
-    let widened_li = run_sql(
+    run_sql(
       &mut session,
-      "SELECT id, c, c + 1 FROM r15p1_t ORDER BY id",
+      "ALTER TABLE r15p1_t ALTER COLUMN c TYPE bigint",
     )
     .await?;
+    let widened_li = run_sql(&mut session, "SELECT id, c, c + 1 FROM r15p1_t ORDER BY id").await?;
     assert_eq!(widened_li.len(), 2);
     assert_eq!(cell_text(&widened_li[0], 1).as_deref(), Some("42"));
     assert_eq!(cell_text(&widened_li[0], 2).as_deref(), Some("43"));
@@ -159,11 +162,7 @@ fn add_column_missing_val_and_alter_default() -> TestResult {
     .await?;
     run_sql(&mut session, "INSERT INTO r15p1_t (id) VALUES (3)").await?;
 
-    let seq_li = run_sql(
-      &mut session,
-      "SELECT id, seq_col FROM r15p1_t ORDER BY id",
-    )
-    .await?;
+    let seq_li = run_sql(&mut session, "SELECT id, seq_col FROM r15p1_t ORDER BY id").await?;
     assert_eq!(seq_li.len(), 3);
     let seq_1: i64 = cell_text(&seq_li[0], 1)
       .ok_or("missing seq_col for row 1")?

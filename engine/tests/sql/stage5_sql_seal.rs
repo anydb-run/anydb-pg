@@ -523,11 +523,7 @@ fn dag_scan_reapplies_row_security_predicate() -> TestResult {
 
 #[test]
 fn r10p23_analyze_resolves_target_through_search_path() -> TestResult {
-  fn seed_ids(
-    te: &TestEngine,
-    meta: &TableMeta,
-    cnt: i64,
-  ) -> Result<(), Box<dyn error::Error>> {
+  fn seed_ids(te: &TestEngine, meta: &TableMeta, cnt: i64) -> Result<(), Box<dyn error::Error>> {
     let prefix = anydb_store::row_prefix(meta.phys_table_id);
     let mut row_li = Vec::new();
     for id in 1..=cnt {

@@ -9,6 +9,8 @@ mod cdc;
 mod copr_cache;
 mod gc_maint;
 mod index_recovery;
+#[doc(hidden)]
+pub use index_recovery::IndexPd as IndexRecoveryPd;
 pub mod infra;
 mod renew;
 mod session;

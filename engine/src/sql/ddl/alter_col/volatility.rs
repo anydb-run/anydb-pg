@@ -14,10 +14,7 @@ use anydb_plugin_spi::PluginVolatility;
 use anydb_sql_dialect::PgDialect;
 use ihash::HashSetExt;
 
-use crate::{
-  sql::ddl::prelude::*,
-  tier2::RoutineKind,
-};
+use crate::{sql::ddl::prelude::*, tier2::RoutineKind};
 
 /// Result of binding and checking a column default expression.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,7 +57,13 @@ pub(super) fn classify_default_expr<B: KvClient>(
   // A bare SQL `NULL` literal has no indeterminate function call and always
   // evaluates non-volatilely under the target column's type.
   if let Ok((arena, root)) = parse_expression(expr_sql)
-    && matches!(arena.expr(root), Expr::Literal { lit: Literal::Null, .. })
+    && matches!(
+      arena.expr(root),
+      Expr::Literal {
+        lit: Literal::Null,
+        ..
+      }
+    )
   {
     return Ok(DefaultExprInfo { volatile: false });
   }

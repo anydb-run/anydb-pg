@@ -8,7 +8,9 @@
 use core::result::Result as CoreResult;
 use std::rc::Rc;
 
-use anydb_admin_core::{SYS_ADMIN_ACCOUNT_FROZEN, SYS_ADMIN_USAGE_PUB, TiKvAdminPlane, key::parse_frozen_key};
+use anydb_admin_core::{
+  SYS_ADMIN_ACCOUNT_FROZEN, SYS_ADMIN_USAGE_PUB, TiKvAdminPlane, key::parse_frozen_key,
+};
 use anydb_base::{KeyspaceSlot, OrgId, Tso};
 use anydb_catalog::{
   CatalogInvalidation, SYS_AUTOID, SYS_NODE_LEASE, SYS_NOTIFY_LOG, SYS_STATS,
@@ -319,7 +321,7 @@ pub(crate) fn extract_control_invalidation_li(
       }
       continue;
     }
-    if let Some((org_id, db_id, table_id, _, _, _, _)) = parse_table_lock_holder_key(&change.key) {
+    if let Some((org_id, db_id, table_id, ..)) = parse_table_lock_holder_key(&change.key) {
       // A holder Put without a guard row update in the same transaction
       // conservatively forces TiKV verification so no lock bit can be missed.
       if change.value.is_some() {
@@ -335,8 +337,13 @@ pub(crate) fn extract_control_invalidation_li(
           )
         });
         match found {
-          Some((InvalidationKey::TableLock { guard_mask: Some(_), .. }, ts))
-            if *ts >= change.commit_ts => {}
+          Some((
+            InvalidationKey::TableLock {
+              guard_mask: Some(_),
+              ..
+            },
+            ts,
+          )) if *ts >= change.commit_ts => {}
           Some((seen, ts)) => {
             *seen = InvalidationKey::TableLock {
               org_id: OrgId::new(org_id),
@@ -395,11 +402,7 @@ pub(crate) fn apply_admin_change_li<B: KvClient>(engine: &EngineCtx<B>, change_l
       && let Some(part) = parse_frozen_key(&change.key)
     {
       TiKvAdminPlane::<B>::invalidate_frozen_local();
-      engine.set_account_frozen_cached(
-        OrgId::new(part.org_id),
-        part.login,
-        change.value.is_some(),
-      );
+      engine.set_account_frozen_cached(OrgId::new(part.org_id), part.login, change.value.is_some());
     }
   }
 }

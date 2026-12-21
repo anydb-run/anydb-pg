@@ -8,9 +8,7 @@ use core::{
 };
 use std::{alloc::System, borrow::Cow, io, net::Ipv4Addr, rc::Rc};
 
-use anydb_base::{
-  EngineKind, Error as BaseError, Oid, SqlType, TimeoutBudget, TimeoutCfg,
-};
+use anydb_base::{EngineKind, Error as BaseError, Oid, SqlType, TimeoutBudget, TimeoutCfg};
 use anydb_engine_spi::{
   DehydratedOverlay, EngineAuthSpi, EngineLoginReq, HandshakeOutcome, IdleParkReq, IdleSessionSpi,
   IdleTls, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,

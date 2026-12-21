@@ -18,11 +18,13 @@ mod lease;
 use self::{
   copy::{reset_and_pin_slot_snapshot, run_initial_copy},
   lease::{
-    LeaseGatedSink, LeaseScope, SUB_LEASE_TTL_MS, SUB_LEASE_WAIT_MS, SessionEnd,
+    LeaseGatedSink, LeaseScope, RenewReq, SUB_LEASE_TTL_MS, SUB_LEASE_WAIT_MS, SessionEnd,
     SubscriptionLeaseGuard, acquire_subscription_lease, renew_subscription_lease,
     wait_lease_or_abort, wait_or_abort,
   },
 };
+
+type ExitHook = Rc<dyn Fn(u64)>;
 
 /// Shared resources for spawning an inbound subscription worker.
 pub(crate) struct SubscribeCtx<B: KvClient> {
@@ -44,7 +46,21 @@ pub(crate) struct SubscribeRun {
   pub(crate) entry: SubscriptionEntry,
   pub(crate) run_id: u64,
   pub(crate) abort: AbortToken,
-  pub(crate) on_exit: Rc<dyn Fn(u64)>,
+  pub(crate) on_exit: ExitHook,
+}
+
+/// Runs the worker exit hook even when the task future is dropped on unwind.
+struct ExitGuard {
+  run_id: u64,
+  on_exit: Option<ExitHook>,
+}
+
+impl Drop for ExitGuard {
+  fn drop(&mut self) {
+    if let Some(on_exit) = self.on_exit.take() {
+      on_exit(self.run_id);
+    }
+  }
 }
 
 /// State owned by one running subscription worker across lease generations.
@@ -77,10 +93,7 @@ struct SubscriptionSessionCtx<'a, B: KvClient> {
 ///
 /// The task acquires the distributed KV lease keyed by `(org, db, pg_oid)` and
 /// exits whenever its registration is aborted or its generation disappears.
-pub(crate) fn spawn_subscription<B: KvClient>(
-  ctx: SubscribeCtx<B>,
-  run: SubscribeRun,
-) {
+pub(crate) fn spawn_subscription<B: KvClient>(ctx: SubscribeCtx<B>, run: SubscribeRun) {
   let SubscribeCtx {
     backend,
     catalog,
@@ -134,8 +147,13 @@ pub(crate) fn spawn_subscription<B: KvClient>(
   }
   let sub_entry = entry.clone();
   let sync_key = subscription_state_key(org_id, db_id, entry.pg_oid);
+  let exit_guard = ExitGuard {
+    run_id,
+    on_exit: Some(on_exit),
+  };
 
   spawn_local(pinned(|| async move {
+    let _exit_guard = exit_guard;
     match load_subscription_sync(&catalog, &sync_key, &abort).await {
       Ok(Some(sync_state)) => {
         sink = sink.with_subscription_sync(sync_key, sync_state);
@@ -160,7 +178,6 @@ pub(crate) fn spawn_subscription<B: KvClient>(
         );
       }
     }
-    on_exit(run_id);
   }));
 }
 
@@ -192,9 +209,7 @@ async fn load_subscription_sync<B: KvClient>(
 }
 
 /// Runs one worker across acquired lease generations until stopped.
-async fn run_subscription_worker<B: KvClient>(
-  ctx: SubscriptionWorkerCtx<B>,
-) {
+async fn run_subscription_worker<B: KvClient>(ctx: SubscriptionWorkerCtx<B>) {
   let SubscriptionWorkerCtx {
     catalog,
     dir,
@@ -237,7 +252,6 @@ async fn run_subscription_worker<B: KvClient>(
       SUB_LEASE_TTL_MS,
     ));
     let renew_guard = Rc::clone(&guard);
-    let renew_catalog = Rc::clone(&catalog);
     let renew_abort = abort.clone();
     let renew_lease_stop = Rc::clone(&lease_stop);
     let template = SubLease {
@@ -245,12 +259,15 @@ async fn run_subscription_worker<B: KvClient>(
       expire_ts_ms: lease.expire_ts_ms,
       slot_id,
     };
+    let renew_req = RenewReq {
+      catalog: Rc::clone(&catalog),
+      org_id,
+      db_id,
+      template,
+    };
     spawn_local(pinned(|| async move {
       renew_subscription_lease(
-        &renew_catalog,
-        org_id,
-        db_id,
-        template,
+        renew_req,
         renew_abort,
         Rc::clone(&renew_lease_stop),
         renew_guard,
@@ -287,9 +304,7 @@ async fn run_subscription_worker<B: KvClient>(
     }
   }
 }
-async fn run_subscription_session<B: KvClient>(
-  ctx: SubscriptionSessionCtx<'_, B>,
-) -> SessionEnd {
+async fn run_subscription_session<B: KvClient>(ctx: SubscriptionSessionCtx<'_, B>) -> SessionEnd {
   let SubscriptionSessionCtx {
     conn_spec,
     entry,

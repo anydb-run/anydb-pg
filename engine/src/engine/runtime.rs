@@ -2,17 +2,17 @@
 
 use core::cell::Cell;
 
-use anydb_base::{BoundedLru, KeyspaceLayout};
+use anydb_base::{BoundedLru, KeyspaceLayout, MetaUsageCtx};
 use anydb_exec::parallel::ParallelClient;
 use anydb_kv::GcPd;
 use anydb_kv_proto::pdpb::ServiceMode;
 use anydb_net::{PID_CORE_MAX, PID_NODE_MASK};
 use anydb_plan::plan_cache::shared_plan_cache_bytes;
-use anydb_usage::LocalMetaUsageMap;
 use anydb_runtime::{
   TrafficClass,
   runtime::{CdcOpen, compression_cfg, unique_node_id},
 };
+use anydb_usage::LocalMetaUsageMap;
 
 use super::{
   plane::{
@@ -391,7 +391,11 @@ impl<B: KvClient> EngineCtx<B> {
     let sys_backend = sys.unwrap_or_else(|| backend.clone());
     // The user auto-increment cache and the identifier allocators all share the
     // control-plane keyspace, matching the online DDL executor's allocator.
-    let catalog = Rc::new(Catalog::new(backend.clone())?);
+    let meta_usage = MetaUsageCtx::new();
+    let catalog = Rc::new(Catalog::with_meta_usage(
+      backend.clone(),
+      meta_usage.clone(),
+    )?);
     let auto_id = Rc::new(AutoIdCache::new(bounded_auto_id(sys_backend.clone(), cfg)?));
     let sys_id = Rc::new(
       SysIdAllocator::new(TiKvAutoIdStore::new(sys_backend.clone()), cfg.autoid)
@@ -466,6 +470,7 @@ impl<B: KvClient> EngineCtx<B> {
       usage_sink: RefCell::new(None),
       local_usage: RefCell::new(LocalUsageMap::new()),
       local_meta: RefCell::new(LocalMetaUsageMap::new()),
+      meta_usage,
       local_usage_tx: RefCell::new(None),
       usage_committed: RefCell::new(BTreeMap::new()),
       gc_queue: RefCell::new(GcQueue::new()),
@@ -502,6 +507,7 @@ impl<B: KvClient> EngineCtx<B> {
       inval,
       plugin,
       parallel: RefCell::new(None),
+      sub_reconcile_gen: Rc::new(Cell::new(0)),
       read_row_take_fn: |_| 0,
     })
   }

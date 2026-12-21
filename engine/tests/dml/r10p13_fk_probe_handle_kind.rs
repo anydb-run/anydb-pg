@@ -17,7 +17,12 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 async fn setup_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (org, db, role) = engine
-    .seed("r10p13_org", "r10p13_db", "r10p13_user", TimeoutCeiling::default())
+    .seed(
+      "r10p13_org",
+      "r10p13_db",
+      "r10p13_user",
+      TimeoutCeiling::default(),
+    )
     .await?;
   let auth = auth_lookup(org, db, role).identity.clone();
   Ok(EmbedSqlSession::new(engine, auth))
@@ -75,7 +80,11 @@ fn r10p13_composite_primary_key_fk_probe() -> TestResult {
       .await
       .expect_err("deleting a referenced composite-key parent must fail with 23503");
     assert_eq!(err.sqlstate, "23503");
-    exec(&mut sess, "UPDATE cc SET pcode = 100 WHERE a = 'c' AND b = 'd';").await?;
+    exec(
+      &mut sess,
+      "UPDATE cc SET pcode = 100 WHERE a = 'c' AND b = 'd';",
+    )
+    .await?;
 
     exec(&mut sess, "DELETE FROM cc WHERE a = 'c' AND b = 'd';").await?;
     exec(&mut sess, "DELETE FROM pc WHERE a = 'a' AND b = 'b';").await?;

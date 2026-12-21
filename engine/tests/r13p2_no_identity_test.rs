@@ -18,9 +18,7 @@ use anydb_pg_proto::{
   COLUMN_FLAG_PART_OF_KEY, ExecOutput, OldTuple, PgOutputColumn, PgOutputMsg, PgOutputVersion,
   SqlSessionSpi, TupleData, TupleValue,
 };
-use anydb_pg_repl::{
-  InboundColumn, InboundRelation, InboundRow, InboundSink, InboundState,
-};
+use anydb_pg_repl::{InboundColumn, InboundRelation, InboundRow, InboundSink, InboundState};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -92,10 +90,7 @@ fn new_sink(
   )
   .with_tier2(fx.engine.tier2.clone_repl_handle())
   .with_trigger_host(Rc::clone(&fx.engine), fx.auth.clone())
-  .with_subscription_sync(
-    subscription_state_key(fx.org_id, fx.db_id, rel_id),
-    state,
-  )
+  .with_subscription_sync(subscription_state_key(fx.org_id, fx.db_id, rel_id), state)
 }
 
 async fn load_sync(
@@ -196,10 +191,7 @@ fn inbound_relation(identity: u8, key: bool) -> InboundRelation {
 
 fn inbound_row(a: &str, b: &str) -> InboundRow {
   InboundRow {
-    value_li: vec![
-      Some(a.as_bytes().to_vec()),
-      Some(b.as_bytes().to_vec()),
-    ],
+    value_li: vec![Some(a.as_bytes().to_vec()), Some(b.as_bytes().to_vec())],
     binary_li: vec![false, false],
   }
 }
@@ -250,7 +242,10 @@ fn zero_identity_frames_are_rejected_before_scan() -> TestResult {
     assert_eq!(state.applied_lsn(), 0);
     sink.abort().await?;
     assert_two_rows(&mut fx).await?;
-    assert_eq!(load_sync(&fx, rel_id).await?.map(|sync| sync.applied_lsn), None);
+    assert_eq!(
+      load_sync(&fx, rel_id).await?.map(|sync| sync.applied_lsn),
+      None
+    );
 
     state.apply(&begin_frame(101, 2), &mut sink).await?;
     let err = state
@@ -271,7 +266,10 @@ fn zero_identity_frames_are_rejected_before_scan() -> TestResult {
     assert_eq!(state.applied_lsn(), 0);
     sink.abort().await?;
     assert_two_rows(&mut fx).await?;
-    assert_eq!(load_sync(&fx, rel_id).await?.map(|sync| sync.applied_lsn), None);
+    assert_eq!(
+      load_sync(&fx, rel_id).await?.map(|sync| sync.applied_lsn),
+      None
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -321,7 +319,10 @@ fn engine_rejects_zero_identity_update_delete_and_read() -> TestResult {
       "unexpected rejection reason: {err}"
     );
     assert_two_rows(&mut fx).await?;
-    assert_eq!(load_sync(&fx, rel_id).await?.map(|sync| sync.applied_lsn), None);
+    assert_eq!(
+      load_sync(&fx, rel_id).await?.map(|sync| sync.applied_lsn),
+      None
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

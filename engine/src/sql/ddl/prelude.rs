@@ -8,8 +8,8 @@ pub(super) use std::{
 };
 
 pub(super) use anydb_base::{
-  ColId, IndexId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlType, TableId,
-  TierPolicy, TimeoutBudget, TimeoutCeiling, TimeoutKind, tso_physical_ms,
+  ColId, IndexId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlType, TableId, TierPolicy,
+  TimeoutBudget, TimeoutCeiling, TimeoutKind, tso_physical_ms,
 };
 pub(super) use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, EnumLabelMeta, EnumTypeMeta, GeneratedKind,

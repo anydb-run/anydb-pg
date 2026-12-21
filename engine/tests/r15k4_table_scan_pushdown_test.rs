@@ -288,7 +288,10 @@ fn seed_default_rows(cluster: &MockCluster, meta: &TableMeta) {
   for id in [1_i64, 2_i64] {
     let mut handle = prefix.clone();
     handle.extend_from_slice(&encode_i64(id));
-    row_li.push(CoprRow::new(handle, vec![CoprValue::Int(id), CoprValue::Int(42)]));
+    row_li.push(CoprRow::new(
+      handle,
+      vec![CoprValue::Int(id), CoprValue::Int(42)],
+    ));
   }
   cluster.seed_table(meta.phys_table_id, row_li);
 }
@@ -353,8 +356,10 @@ fn add_column_default_encodes_column_info_default_val_and_matches_local() -> Tes
       .await?;
     let org_id = org.org_id;
     let db_id = database.db_id;
-    let mut dag_session =
-      EmbedSqlSession::new(Rc::clone(&dag_engine), auth_lookup(org, database, role).identity);
+    let mut dag_session = EmbedSqlSession::new(
+      Rc::clone(&dag_engine),
+      auth_lookup(org, database, role).identity,
+    );
 
     let local_engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (lorg, ldb, lrole) = local_engine
@@ -433,7 +438,10 @@ fn add_column_default_encodes_column_info_default_val_and_matches_local() -> Tes
     let _ = run_row_li(&mut dag_session, "SELECT SUM(c) FROM t").await?;
     let local_sum_li = run_row_li(&mut local_session, "SELECT SUM(c) FROM t").await?;
     assert_eq!(local_sum_li, vec![vec![Some(b"84".to_vec())]]);
-    assert!(backend.dag_cnt() > 0, "expected DAG pushdown for SELECT SUM(c) FROM t");
+    assert!(
+      backend.dag_cnt() > 0,
+      "expected DAG pushdown for SELECT SUM(c) FROM t"
+    );
     assert!(
       backend.last_dag_contains(&field_needle),
       "expected encoded default_val in DagRequest for SELECT SUM(c) FROM t"

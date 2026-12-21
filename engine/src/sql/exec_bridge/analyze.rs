@@ -1,9 +1,9 @@
 //! `ANALYZE` execution over table stores.
 
-use anydb_base::{RoleId, SchemaId};
+use anydb_base::{MetaUsageCtx, RoleId, SchemaId};
+use anydb_catalog::try_handle_col;
 use anydb_kv::{CoprClient, KvClient};
 
-use anydb_catalog::try_handle_col;
 use super::{prelude::*, *};
 use crate::sql::dml_host::MIN_WORK_MEM;
 
@@ -29,7 +29,7 @@ pub(crate) async fn execute_analyze<B: KvClient>(
   target_li: &[AnalyzeTarget],
   budget: TimeoutBudget,
   abort: &hio_sync::AbortToken,
-) -> PgResult<()> {
+) -> PgResult<MetaUsageCtx> {
   // Reuse the core's shared coprocessor client across every target. A core
   // without a real transport still builds one shared instance for this call
   // instead of allocating a client per table.
@@ -38,6 +38,9 @@ pub(crate) async fn execute_analyze<B: KvClient>(
     .copr_client
     .clone()
     .unwrap_or_else(|| Rc::new(CoprClient::new(engine.kv_backend())));
+  // The caller merges this local context only after the auxiliary transaction
+  // commits, so a failed statement never leaks metadata deltas into the engine.
+  let meta_usage = MetaUsageCtx::new();
   for target in target_li {
     let handle =
       try_handle_col(&target.meta).map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
@@ -59,12 +62,10 @@ pub(crate) async fn execute_analyze<B: KvClient>(
       ANALYZE_SAMPLE_ROW_CNT,
       out_field_li,
     );
-    let mut exec = PhysExec::Analyze(Box::new(AnalyzeExec::new(
-      store,
-      Rc::clone(&txn),
-      Rc::clone(&copr),
-      plan,
-    )));
+    let mut exec = PhysExec::Analyze(Box::new(
+      AnalyzeExec::new(store, Rc::clone(&txn), Rc::clone(&copr), plan)
+        .with_meta_usage(meta_usage.clone()),
+    ));
     let work_mem = engine.runtime.work_mem.max(MIN_WORK_MEM);
     let mut exec_ctx = ExecContext::<PgDialect, PgQueryProvider<B>, B>::new_in(budget)
       .with_abort(abort.clone())
@@ -79,7 +80,7 @@ pub(crate) async fn execute_analyze<B: KvClient>(
       .is_some()
     {}
   }
-  Ok(())
+  Ok(meta_usage)
 }
 
 use anydb_plan::ConflictAction;
@@ -102,8 +103,7 @@ pub(crate) fn check_billing_privilege(plan: &PlanIr, auth: &SessionIdentity) -> 
       && is_billing_view(scan.view_id)
       && !matches!(
         scan.view_id,
-        anydb_pg_sysview::BILLING_USER_USAGE_OID
-          | anydb_pg_sysview::BILLING_DATABASE_USAGE_OID
+        anydb_pg_sysview::BILLING_USER_USAGE_OID | anydb_pg_sysview::BILLING_DATABASE_USAGE_OID
       )
     {
       return Err(pg_error(

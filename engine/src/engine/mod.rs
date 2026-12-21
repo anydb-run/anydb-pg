@@ -24,7 +24,7 @@ mod subscription;
 mod table;
 mod util;
 
-use core::cell::RefCell;
+use core::cell::{Cell, RefCell};
 use std::{
   collections::BTreeMap,
   rc::{Rc, Weak},
@@ -32,8 +32,6 @@ use std::{
 };
 
 pub(crate) use acl::PgAclState;
-pub(crate) use id::NodeCoreSlot;
-use crate::instance::engine_key_of;
 pub(crate) use acl_types::{
   DefaultAclKey, DefaultAclPayload, LoadedAclState, ObjAclKind, ObjAclPayload, ObjAclTarget,
   ObjOwnerPayload, PRIV_ALL_TABLE, PRIV_DB_ALL, PRIV_DB_CONNECT, PRIV_DB_CREATE, PRIV_DB_TEMP,
@@ -47,8 +45,8 @@ use anydb_autoid::{
 };
 use anydb_base::{
   AuthCredential, ColId, DatabaseId, EngineKind, IndexId, KeyspaceSlot, LeaseOwnerId, NodeId,
-  OrgId, RawUsageDelta, RoleId, RoleScope, RootScope, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
-  TimeoutCeiling, Tso, now_ms,
+  OrgId, RawUsageDelta, RoleId, RoleScope, RootScope, SchemaId, SqlType, TableId, TierPolicy,
+  TimeoutBudget, TimeoutCeiling, Tso, now_ms,
 };
 use anydb_catalog::{
   AdvisoryLockManager, CancelReason, Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta,
@@ -90,14 +88,13 @@ pub(crate) use catalog_view::{CachedStatsEntry, EmbedCatalog};
 use hio::chan::{MAsyncTx, mpmc};
 use hio_sync::{AbortSource, AbortToken, Notify};
 use hipstr::LocalHipStr;
+pub(crate) use id::NodeCoreSlot;
 use ihash::{HashMap, HashSet, hash64};
 pub use invalidation::{RuntimeInvalidation, UserRevoke};
 pub(crate) use org_cache::{PgDbAuth, PgRoleDefault};
-pub use provision::PgProvision;
 pub use plane::MetadataCacheStats;
-pub(crate) use plane::{
-  LOCAL_USAGE_BATCH_RING_CAP, LOCAL_USAGE_FLUSH_INTERVAL_MS, LocalUsageTx,
-};
+pub(crate) use plane::{LOCAL_USAGE_BATCH_RING_CAP, LOCAL_USAGE_FLUSH_INTERVAL_MS, LocalUsageTx};
+pub use provision::PgProvision;
 pub(crate) use storage_usage::IndexUsageSyncReq;
 pub use sub_sync::{
   SubTablePhase, SubTableSyncState, SubscriptionSyncState, subscription_state_key,
@@ -107,8 +104,10 @@ pub(crate) use util::{overload_match_score, seed_oid};
 
 use crate::{
   auth::EmbedOrgPlane,
+  auth::EmbedOrgStore,
   catalog_store::{self, LoadedDb},
   cluster::{ClusterViewState, LocalAbortHook, PeerDbHook, SessionActivity},
+  instance::engine_key_of,
   plugin_host::EmbedPluginHost,
   repl::EmbedReplBackend,
   sql::{CachedPlanEntry, EmbedTable},
@@ -550,6 +549,8 @@ pub struct EngineCtx<B: KvClient = TiKvClient> {
   pub(crate) plugin: PluginPlane,
   /// Cross-core query scheduler client installed by the topology boot.
   pub(crate) parallel: RefCell<Option<Rc<ParallelClient>>>,
+  /// Monotonic generation of subscription reconciliation scheduled on this core.
+  pub(crate) sub_reconcile_gen: Rc<Cell<u64>>,
   /// Reads and clears the backend core's accumulated read-row counter.
   pub(crate) read_row_take_fn: fn(&B) -> u64,
 }

@@ -344,7 +344,10 @@ fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-async fn run_row_li(session: &mut EmbedSqlSession<CachedKv>, sql: &str) -> TestResult<Vec<EncodedRow>> {
+async fn run_row_li(
+  session: &mut EmbedSqlSession<CachedKv>,
+  sql: &str,
+) -> TestResult<Vec<EncodedRow>> {
   let abort = AbortSource::new();
   let out = session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())

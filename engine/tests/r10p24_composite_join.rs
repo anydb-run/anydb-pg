@@ -181,7 +181,8 @@ fn composite_primary_key_join_estimates_unique_side_rows_and_executes() -> TestR
       &[(1, 200_000, &[]), (2, 10_000, &[]), (3, 1_000, &[])],
     )
     .await?;
-    db.put_sys_stats("part", 200_000, &[(1, 200_000, &[]), (2, 50, &[])]).await?;
+    db.put_sys_stats("part", 200_000, &[(1, 200_000, &[]), (2, 50, &[])])
+      .await?;
 
     let sql = "\
       SELECT l_partkey, ps_suppkey, p_size \
@@ -197,7 +198,10 @@ fn composite_primary_key_join_estimates_unique_side_rows_and_executes() -> TestR
       ]
     );
     let explain = db.explain(sql).await?;
-    assert!(explain.contains("Hash Join"), "missing hash join: {explain}");
+    assert!(
+      explain.contains("Hash Join"),
+      "missing hash join: {explain}"
+    );
     let rows = root_rows(&explain).ok_or("missing root rows estimate")?;
     assert!(
       rows > 50_000.0 && rows < 200_000.0,
@@ -219,17 +223,16 @@ fn composite_unique_index_join_estimates_unique_side_rows() -> TestResult {
     db.exec("INSERT INTO uk VALUES (1, 1), (2, 2)").await?;
     db.exec("INSERT INTO probe VALUES (1, 1), (1, 2), (2, 2)")
       .await?;
-    db.put_sys_stats("uk", 1_000, &[(1, 100, &[]), (2, 100, &[])]).await?;
-    db.put_sys_stats("probe", 10_000, &[(1, 100, &[]), (2, 100, &[])]).await?;
+    db.put_sys_stats("uk", 1_000, &[(1, 100, &[]), (2, 100, &[])])
+      .await?;
+    db.put_sys_stats("probe", 10_000, &[(1, 100, &[]), (2, 100, &[])])
+      .await?;
 
     let sql = "SELECT uk.x, uk.y FROM uk, probe WHERE uk.x = probe.x AND uk.y = probe.y \
                ORDER BY uk.x, uk.y";
     assert_eq!(
       db.rows(sql).await?,
-      vec![
-        vec![s("1"), s("1")],
-        vec![s("2"), s("2")],
-      ]
+      vec![vec![s("1"), s("1")], vec![s("2"), s("2")],]
     );
     let explain = db.explain(sql).await?;
     let rows = root_rows(&explain).ok_or("missing root rows estimate")?;

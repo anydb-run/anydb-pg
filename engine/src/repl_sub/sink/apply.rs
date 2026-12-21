@@ -42,11 +42,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       if column.dropped || column.attgenerated == GeneratedKind::None {
         continue;
       }
-      let value = image
-        .val_li
-        .get(ord)
-        .cloned()
-        .unwrap_or(OwnedDatum::Null);
+      let value = image.val_li.get(ord).cloned().unwrap_or(OwnedDatum::Null);
       if let Some(entry) = val_li.iter_mut().find(|(cid, _)| *cid == column.col_id) {
         entry.1 = value;
       } else {
@@ -160,13 +156,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       let changed_li = changed_col_li(&meta, Some(&old_img), &new_img);
       if let Some(runner) = runner.as_mut() {
         let action = runner
-          .before_row(
-            &meta,
-            Event::Update,
-            Some(&old_img),
-            new_img,
-            &changed_li,
-          )
+          .before_row(&meta, Event::Update, Some(&old_img), new_img, &changed_li)
           .await
           .map_err(ReplError::Hook)?;
         match action {
@@ -190,9 +180,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       let same_target = match &locked.loc {
         OldRowLoc::Parent(handle) => *handle == new_handle,
         OldRowLoc::Leaf {
-          table_id,
-          handle,
-          ..
+          table_id, handle, ..
         } => *table_id == target_meta.table_id.get() && *handle == new_handle,
       };
       let old_deleted_handle = {
@@ -240,7 +228,13 @@ impl<B: KvClient> EmbedInboundSink<B> {
       self.apply_gin_op(op).await?;
       if let Some(runner) = runner.as_mut() {
         runner
-          .after_row(&meta, Event::Update, Some(old_img), Some(new_img), &changed_li)
+          .after_row(
+            &meta,
+            Event::Update,
+            Some(old_img),
+            Some(new_img),
+            &changed_li,
+          )
           .await
           .map_err(ReplError::Hook)?;
       }
@@ -317,9 +311,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
         .iter()
         .map(|id| {
           self.rel_table.get(id).cloned().ok_or_else(|| {
-            ReplError::Protocol(format!(
-              "unknown relation {id} in replicated TRUNCATE"
-            ))
+            ReplError::Protocol(format!("unknown relation {id} in replicated TRUNCATE"))
           })
         })
         .collect::<ReplResult<_>>()?;

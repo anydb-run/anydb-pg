@@ -209,7 +209,11 @@ impl KvClient for CachedKv {
       connection_id: 0,
       connection_alias: String::new(),
     };
-    let probe = self.state.borrow_mut().cache.prepare(&mut wire_req, region_id);
+    let probe = self
+      .state
+      .borrow_mut()
+      .cache
+      .prepare(&mut wire_req, region_id);
     if wire_req.is_cache_enabled && wire_req.cache_if_match_version == 1 {
       let mut resp = coprocessor::Response {
         is_cache_hit: true,
@@ -318,7 +322,10 @@ fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-async fn run_row_li(session: &mut EmbedSqlSession<CachedKv>, sql: &str) -> TestResult<Vec<EncodedRow>> {
+async fn run_row_li(
+  session: &mut EmbedSqlSession<CachedKv>,
+  sql: &str,
+) -> TestResult<Vec<EncodedRow>> {
   let abort = AbortSource::new();
   let out = session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -392,7 +399,11 @@ async fn build_engine(cfg: &ValidatedConfig) -> TestResult<(CachedKv, EmbedSqlSe
   let db_id = database.db_id;
   let lookup = auth_lookup(org, database, role);
   let mut session = EmbedSqlSession::new(Rc::clone(&engine), lookup.identity);
-  exec_ok(&mut session, "CREATE TABLE items (id int8 PRIMARY KEY, val int4)").await?;
+  exec_ok(
+    &mut session,
+    "CREATE TABLE items (id int8 PRIMARY KEY, val int4)",
+  )
+  .await?;
   exec_ok(&mut session, "INSERT INTO items VALUES (1, 42)").await?;
   let meta = engine
     .probe()

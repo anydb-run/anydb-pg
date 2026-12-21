@@ -181,7 +181,10 @@ impl KvClient for FailDeleteKv {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -210,8 +213,7 @@ fn drop_database_propagates_acl_delete_failure() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let mut session =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
     session
       .execute_simple(
         "CREATE DATABASE victim",

@@ -323,7 +323,12 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
       7,
       "SELECT * on anydb.db must omit write-only columns"
     );
-    expect_sqlstate(&mut plat_sess, "SELECT password FROM anydb.org_user", "42703").await?;
+    expect_sqlstate(
+      &mut plat_sess,
+      "SELECT password FROM anydb.org_user",
+      "42703",
+    )
+    .await?;
     expect_sqlstate(&mut plat_sess, "SELECT ticket FROM anydb.db", "42703").await?;
     // 2 manifests (user_id IS NULL) + 2 details (user_id IS NOT NULL) = 4 rows.
     assert_eq!(
@@ -355,7 +360,11 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
       }
     }
     assert_eq!(
-      exec_ok(&mut org_sess, "SELECT login, org_id FROM anydb.account_frozen").await?,
+      exec_ok(
+        &mut org_sess,
+        "SELECT login, org_id FROM anydb.account_frozen"
+      )
+      .await?,
       vec![vec![
         Some(String::from("freeze_a")),
         Some(tenant_a_str.clone())
@@ -438,11 +447,7 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
     }
 
     // H. COPY and INSERT ... SELECT subqueries check privileges before reading.
-    expect_denied(
-      &mut user_sess,
-      "COPY (SELECT * FROM anydb.org) TO STDOUT",
-    )
-    .await?;
+    expect_denied(&mut user_sess, "COPY (SELECT * FROM anydb.org) TO STDOUT").await?;
     exec_ok(
       &mut plat_sess,
       "COPY (SELECT org_id FROM anydb.org) TO STDOUT",

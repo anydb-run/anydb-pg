@@ -105,10 +105,7 @@ pub(super) async fn load_db_row_li<B: KvClient + Clone + 'static>(
     if !identity.is_platform_admin() && owner != identity.org_id {
       return Ok(sink.into_vec());
     }
-    if filter
-      .org_id
-      .is_some_and(|org_id| org_id != owner.get())
-    {
+    if filter.org_id.is_some_and(|org_id| org_id != owner.get()) {
       return Ok(sink.into_vec());
     }
     let Some(entry) = plane
@@ -183,10 +180,7 @@ pub(super) async fn load_user_row_li<B: KvClient + Clone + 'static>(
     if !identity.is_platform_admin() && owner != identity.org_id {
       return Ok(sink.into_vec());
     }
-    if filter
-      .org_id
-      .is_some_and(|org_id| org_id != owner.get())
-    {
+    if filter.org_id.is_some_and(|org_id| org_id != owner.get()) {
       return Ok(sink.into_vec());
     }
     let Some(record) = plane
@@ -207,11 +201,7 @@ pub(super) async fn load_user_row_li<B: KvClient + Clone + 'static>(
       .list_role_li(owner, budget)
       .await
       .map_err(org_err_diag)?;
-    let now_us = plane
-      .org_store()
-      .tso_us()
-      .await
-      .map_err(org_err_diag)?;
+    let now_us = plane.org_store().tso_us().await.map_err(org_err_diag)?;
     let view = UserView::from_record(&record, &role_li, meta.as_ref(), now_us);
     let dedicated_db = record.dedicated_db_id.map(|db| db.get());
     let role_id = bound_role_id(&role_li, record.user_id);
@@ -293,7 +283,10 @@ pub(super) async fn load_grant_row_li<B: KvClient + Clone + 'static>(
       if filter.db_id.is_some_and(|db_id| grant.db_id != db_id) {
         continue;
       }
-      if filter.user_id.is_some_and(|user_id| grant.user_id != user_id) {
+      if filter
+        .user_id
+        .is_some_and(|user_id| grant.user_id != user_id)
+      {
         continue;
       }
       let row = vec![
@@ -381,8 +374,7 @@ pub(super) async fn load_usage_row_li<B: KvClient + Clone + 'static>(
             field,
             manifest,
           } = row;
-          let encoded =
-            sonic_rs::to_string(&manifest).map_err(|err| admin_err_diag(err.into()))?;
+          let encoded = sonic_rs::to_string(&manifest).map_err(|err| admin_err_diag(err.into()))?;
           let row = vec![
             OwnedDatum::Int8(org_id as i64),
             OwnedDatum::Int4(month as i32),

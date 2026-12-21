@@ -1,18 +1,19 @@
 //! Consolidated `sql` integration test suite.
+#![recursion_limit = "256"]
 
 mod analytics;
 #[path = "support/auth.rs"]
 mod auth;
 #[path = "sql/compile_op.rs"]
 mod compile_op;
-#[path = "sql/dispatch_state.rs"]
-mod dispatch_state;
 #[path = "support/ddl.rs"]
 mod ddl;
 #[path = "support/ddl_error.rs"]
 mod ddl_error;
 #[path = "support/ddl_query.rs"]
 mod ddl_query;
+#[path = "sql/dispatch_state.rs"]
+mod dispatch_state;
 #[path = "support/encoded.rs"]
 mod encoded;
 #[path = "sql/exec_bridge_review.rs"]
@@ -62,6 +63,12 @@ mod r10k9_index_expr_col_id;
 mod r1j1_engine_consistency;
 #[path = "sql/r1j2_engine_hardening.rs"]
 mod r1j2_engine_hardening;
+#[path = "sql/r22h1_point_reuse.rs"]
+mod r22h1_point_reuse;
+#[path = "sql/r22p1_stats_zero_rpc.rs"]
+mod r22p1_stats_zero_rpc;
+#[path = "sql/r22p2_autocommit_weak_lock_1pc.rs"]
+mod r22p2_autocommit_weak_lock_1pc;
 #[path = "sql/r5s1_stmt_snapshot.rs"]
 mod r5s1_stmt_snapshot;
 #[path = "sql/r5s2_index_overlay.rs"]
@@ -96,12 +103,6 @@ mod r7e5f_exists_residual;
 mod r7e5n_exists_prefix_lookup;
 #[path = "sql/r8p1_physical_order.rs"]
 mod r8p1_physical_order;
-#[path = "sql/r22h1_point_reuse.rs"]
-mod r22h1_point_reuse;
-#[path = "sql/r22p1_stats_zero_rpc.rs"]
-mod r22p1_stats_zero_rpc;
-#[path = "sql/r22p2_autocommit_weak_lock_1pc.rs"]
-mod r22p2_autocommit_weak_lock_1pc;
 #[path = "sql/r9p12_stats_cache_and_client.rs"]
 mod r9p12_stats_cache_and_client;
 #[path = "sql/r9p1_pk_range_strinc.rs"]

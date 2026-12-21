@@ -235,7 +235,8 @@ fn simple_stream_runs_stats_opt_and_enforces_txn_guards() -> TestResult {
       .map_err(diag)?;
 
     // 1. Multi-table join produces correct results through `execute_simple_stream`.
-    let join_sql = "SELECT ss_a.val, ss_b.id FROM ss_a JOIN ss_b ON ss_a.id = ss_b.a_id ORDER BY ss_a.id";
+    let join_sql =
+      "SELECT ss_a.val, ss_b.id FROM ss_a JOIN ss_b ON ss_a.id = ss_b.a_id ORDER BY ss_a.id";
     let joined = session
       .execute_simple_stream(join_sql, TimeoutBudget::empty(), &token)
       .await

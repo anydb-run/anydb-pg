@@ -77,7 +77,12 @@ fn frozen_account_is_rejected_by_pg_login_and_restored_after_unfreeze() -> TestR
 
     assert!(
       plane
-        .freeze_account(&plat, role.name.as_str(), org.org_id, TimeoutBudget::empty())
+        .freeze_account(
+          &plat,
+          role.name.as_str(),
+          org.org_id,
+          TimeoutBudget::empty()
+        )
         .await?
     );
     assert!(
@@ -90,7 +95,12 @@ fn frozen_account_is_rejected_by_pg_login_and_restored_after_unfreeze() -> TestR
 
     assert!(
       plane
-        .unfreeze_account(&plat, role.name.as_str(), org.org_id, TimeoutBudget::empty())
+        .unfreeze_account(
+          &plat,
+          role.name.as_str(),
+          org.org_id,
+          TimeoutBudget::empty()
+        )
         .await?
     );
     assert!(

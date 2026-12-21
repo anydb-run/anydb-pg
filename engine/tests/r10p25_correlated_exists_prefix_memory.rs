@@ -1,10 +1,10 @@
 //! r10p25: correlated EXISTS over a partial primary-key prefix stays within
 //! `work_mem` when an outer local filter and multiple outer batches are used.
 
-#[path = "support/mod.rs"]
-mod support;
 #[path = "support/auth.rs"]
 mod auth;
+#[path = "support/mod.rs"]
+mod support;
 
 use core::str::from_utf8;
 use std::rc::Rc;
@@ -58,7 +58,12 @@ async fn build() -> Result<EmbedSqlSession<MockTiKvClient>, String> {
   };
   let engine = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
   engine
-    .seed("exists_mem_org", "main_db", "admin", TimeoutCeiling::default())
+    .seed(
+      "exists_mem_org",
+      "main_db",
+      "admin",
+      TimeoutCeiling::default(),
+    )
     .await
     .map_err(|e| e.to_string())?;
   let auth =

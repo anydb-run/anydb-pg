@@ -99,10 +99,17 @@ impl KvClient for ScriptedTsoClient {
   async fn tso(&self) -> KvResult<u64> {
     let next = if let Some(ts) = self.queue.borrow_mut().pop_front() {
       let prev = self.last_ts.get();
-      assert!(ts > prev, "scripted TSO must strictly increase: {ts} <= {prev}");
+      assert!(
+        ts > prev,
+        "scripted TSO must strictly increase: {ts} <= {prev}"
+      );
       ts
     } else {
-      self.inner.tso().await?.max(self.last_ts.get().saturating_add(1))
+      self
+        .inner
+        .tso()
+        .await?
+        .max(self.last_ts.get().saturating_add(1))
     };
     self.last_ts.set(next);
     Ok(next)
@@ -175,7 +182,10 @@ impl KvClient for ScriptedTsoClient {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -248,7 +258,11 @@ fn colliding_low32_tso_and_reserved_low32_get_distinct_normal_xmin() -> TestResu
     let auth = auth_lookup(org, db, role).identity.clone();
     let mut session = EmbedSqlSession::new(engine, auth);
 
-    run_sql(&mut session, "CREATE TABLE r14p1_t (id int8 PRIMARY KEY, v int8)").await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE r14p1_t (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
 
     // Verify exact low-32 collision across a 16384 ms physical jump.
     let ts_a = compose_tso(1_700_000_000_000, 3);
@@ -338,7 +352,11 @@ fn restart_advances_xmin_and_exhaustion_leaves_no_business_writes() -> TestResul
     let db_id = db.db_id.get();
     let auth = auth_lookup(org, db, role).identity.clone();
     let mut sess_a = EmbedSqlSession::new(Rc::clone(&engine_a), auth.clone());
-    run_sql(&mut sess_a, "CREATE TABLE r14p1_r (id int8 PRIMARY KEY, v int8)").await?;
+    run_sql(
+      &mut sess_a,
+      "CREATE TABLE r14p1_r (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
     run_sql(&mut sess_a, "INSERT INTO r14p1_r VALUES (1, 10)").await?;
     let before = run_sql(&mut sess_a, "SELECT xmin FROM r14p1_r WHERE id = 1").await?;
     let xmin_before = cell_u32(&before[0], 0)?;
@@ -365,7 +383,8 @@ fn restart_advances_xmin_and_exhaustion_leaves_no_business_writes() -> TestResul
     let near_end = TxIdWatermark {
       org_id,
       db_id,
-      epoch: (u64::from(u32::MAX) + 1 - u64::from(FIRST_NORMAL_TXID)) / anydb_catalog::TXID_BATCH_SIZE,
+      epoch: (u64::from(u32::MAX) + 1 - u64::from(FIRST_NORMAL_TXID))
+        / anydb_catalog::TXID_BATCH_SIZE,
     };
     catalog
       .put_raw(
@@ -397,7 +416,11 @@ fn matview_create_and_refresh_use_durable_write_xid() -> TestResult {
     let auth = auth_lookup(org, db, role).identity.clone();
     let mut session = EmbedSqlSession::new(engine, auth);
 
-    run_sql(&mut session, "CREATE TABLE r14p1_mv_src (id int8 PRIMARY KEY, v int8)").await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE r14p1_mv_src (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
     run_sql(&mut session, "INSERT INTO r14p1_mv_src VALUES (1, 10)").await?;
     run_sql(
       &mut session,

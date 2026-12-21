@@ -1,10 +1,13 @@
+use std::io;
+
 use anydb_base::{DatabaseId, OrgId};
 use anydb_pg_engine::engine::{SubTablePhase, SubscriptionSyncState, subscription_state_key};
 
-use super::*;
-use super::copy_publisher::{CopyColumn, CopyPublisher, copy_initial_table, text_copy_frames};
+use super::{
+  copy_publisher::{CopyColumn, CopyPublisher, copy_initial_table, text_copy_frames},
+  *,
+};
 use crate::support;
-use std::io;
 
 fn sub_relation() -> InboundRelation {
   InboundRelation {
@@ -80,8 +83,8 @@ fn new_sink(
 }
 
 #[hio::test]
-async fn r9p7_subscription_sync_state_persists_and_skips_ready_copy_after_restart()
--> io::Result<()> {
+async fn r9p7_subscription_sync_state_persists_and_skips_ready_copy_after_restart() -> io::Result<()>
+{
   let body: TestResult = async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (org, database, role) = engine

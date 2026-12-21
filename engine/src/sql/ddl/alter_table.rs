@@ -14,8 +14,6 @@ use anydb_pg_err::{
 use anydb_pg_parser::{AlterAction, AlterActionDetail, RlsToggle, parse};
 use anydb_trigger::RowImage;
 
-use crate::sql::dml_host::require_persistable_column_type;
-
 use super::{
   acl_owner_to::exec_alter_table_owner,
   alter_col::{
@@ -44,7 +42,7 @@ use super::{
   storage::drop_owned_sequence_li,
 };
 use crate::{
-  sql::dml_host::{pl_diag_err, scan::scan_table_all},
+  sql::dml_host::{pl_diag_err, require_persistable_column_type, scan::scan_table_all},
   tier2::{GinDocAllocator, datum_to_part_value},
 };
 
@@ -333,10 +331,12 @@ pub(super) async fn exec_alter_table<B: KvClient>(
       }
       meta.enum_type_oid = enum_type_oid;
       let bound = bind_column_constraint_li(arena, col_def.constraint_li, sql, &mut meta)?;
-      let adds_pk = bound
-        .pending_li
-        .iter()
-        .any(|c| matches!(c, super::alter_table_util::PendingColConstraint::PrimaryKey { .. }));
+      let adds_pk = bound.pending_li.iter().any(|c| {
+        matches!(
+          c,
+          super::alter_table_util::PendingColConstraint::PrimaryKey { .. }
+        )
+      });
       if adds_pk && pre_has_pk {
         return Err(pg_error(
           "42P16",

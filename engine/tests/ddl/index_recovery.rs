@@ -18,10 +18,11 @@ use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor, DdlJobState, DdlKind, RECOVERY_MAX_JOBS,
   SafePointReq, load_table, table_lock_key,
 };
-use anydb_kv::{GetReq, KeyspaceCodec, KvClient, MutationEntry, ReadMode, ScanReq};
+use anydb_kv::{GcPd, GetReq, KeyspaceCodec, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, TopologyRuntime, auth::auth_lookup, run_topology_with_boot,
+  EmbedSqlSession, EngineCtx, TopologyRuntime, auth::auth_lookup, instance::IndexRecoveryPd,
+  run_topology_with_boot,
 };
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{AnyDbConfig, CdcFeedSpi, CdcOpen, RuntimeCdcFeed};
@@ -516,6 +517,32 @@ fn multi_core_topology_takes_over_published_index_job() -> TestResult {
     drop(shared);
     wait_recovered(&ctx).await?;
     assert_terminal_job(&ctx, Phase::Published).await?;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn missing_pd_rejects_every_gc_barrier_operation() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let pd = IndexRecoveryPd::new(None);
+    assert!(matches!(
+      pd.get_gc_state(1).await,
+      Err(KvError::RegionError(_))
+    ));
+    assert!(matches!(
+      pd.advance_txn_safe_point(1, 10).await,
+      Err(KvError::RegionError(_))
+    ));
+    assert!(matches!(
+      pd.set_gc_barrier(1, "barrier", 10, 60).await,
+      Err(KvError::RegionError(_))
+    ));
+    assert!(matches!(
+      pd.delete_gc_barrier(1, "barrier").await,
+      Err(KvError::RegionError(_))
+    ));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

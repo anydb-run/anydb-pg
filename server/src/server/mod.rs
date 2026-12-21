@@ -642,7 +642,6 @@ async fn drive_listener<L: ListenerTask>(mut task: L, stop: Shutdown) {
 /// Background scheduling group aligned with `anydb_grpc::sched::BACKGROUND_GROUP` (`id = 2`, share `1_000`).
 ///
 /// `anydb_pg_server` does not depend on `anydb_grpc`; groups `3..=7` stay
-
 const BACKGROUND_GROUP: SchedGroup = match SchedGroup::from_raw(2) {
   Some(group) => group,
   None => SchedGroup::DEFAULT,

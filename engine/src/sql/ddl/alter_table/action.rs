@@ -3,7 +3,9 @@
 use anydb_index::compile_expr;
 
 use super::*;
-use crate::sql::ddl::{alter_col::sync_missing_val_for_type, alter_constraint::rekey_back_to_implicit};
+use crate::sql::ddl::{
+  alter_col::sync_missing_val_for_type, alter_constraint::rekey_back_to_implicit,
+};
 
 /// Whether an index expression or partial predicate references `col_id`.
 ///
@@ -32,11 +34,12 @@ fn pk_incoming_fk_child<B: KvClient>(
     .iter()
     .filter_map(|cid| embed.meta.column(*cid).map(|col| col.name.as_str()))
     .collect();
-  let incoming = engine
-    .catalog
-    .dir
-    .borrow()
-    .incoming_fk_li(auth.org_id, auth.db_id, embed.meta.table_id);
+  let incoming =
+    engine
+      .catalog
+      .dir
+      .borrow()
+      .incoming_fk_li(auth.org_id, auth.db_id, embed.meta.table_id);
   incoming.into_iter().find_map(|item| {
     let fk = &item.fk;
     let targets_pk = fk.ref_col_name_li.is_empty()
@@ -154,9 +157,7 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
           if in_pk {
             return Err(pg_error(
               "42P16",
-              format!(
-                "column \"{col_name}\" of relation \"{table_name}\" is in a primary key"
-              ),
+              format!("column \"{col_name}\" of relation \"{table_name}\" is in a primary key"),
             ));
           }
           new_col.not_null = false;
@@ -350,9 +351,7 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
         {
           return Err(pg_error(
             "2BP01",
-            format!(
-              "cannot drop column \"{col_name}\" because table \"{child}\" depends on it"
-            ),
+            format!("cannot drop column \"{col_name}\" because table \"{child}\" depends on it"),
           ));
         }
         let prev_constraint_len = embed.meta.constraint_li.len();
@@ -386,9 +385,7 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
           .filter(|fk| !fk.col_li.contains(&col_id))
           .cloned()
           .collect();
-        embed
-          .fk_li
-          .retain(|fk| !fk.col_li.contains(&col_id));
+        embed.fk_li.retain(|fk| !fk.col_li.contains(&col_id));
         let fk_changed =
           embed.fk_li.len() != prev_fk_len || retained_foreign_key_li.len() != prev_fk_meta_len;
 
@@ -553,9 +550,7 @@ pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32
           if let Some(child) = pk_incoming_fk_child(engine, auth, embed, &con.col_li) {
             return Err(pg_error(
               "2BP01",
-              format!(
-                "cannot drop constraint \"{cname}\" because table \"{child}\" depends on it"
-              ),
+              format!("cannot drop constraint \"{cname}\" because table \"{child}\" depends on it"),
             ));
           }
           if *dirty {

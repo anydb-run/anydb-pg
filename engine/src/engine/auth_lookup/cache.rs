@@ -122,6 +122,13 @@ fn parse_pg_member_edge(key: &[u8], expected_tag: u8) -> Option<(OrgId, RoleId, 
   Some((org_id, first, second))
 }
 
+/// One parsed reverse membership edge before its flag value is resolved.
+struct RawRoleEdge {
+  granted_id: RoleId,
+  member_id: RoleId,
+  raw: Vec<u8>,
+}
+
 async fn scan_sys_prefix<B: KvClient>(
   backend: &B,
   prefix: Vec<u8>,
@@ -318,7 +325,9 @@ impl<B: KvClient> EngineCtx<B> {
   ) -> RuntimeResult<HashSet<RoleId>> {
     let backend = &self.store.sys_backend;
     let read_ts = backend.tso().await?;
-    let (visited, _) = self.load_role_closure_at(org_id, login_role_id, read_ts, budget).await?;
+    let (visited, _) = self
+      .load_role_closure_at(org_id, login_role_id, read_ts, budget)
+      .await?;
     Ok(visited)
   }
 
@@ -332,7 +341,9 @@ impl<B: KvClient> EngineCtx<B> {
   ) -> RuntimeResult<(HashSet<RoleId>, Vec<RoleMember>)> {
     let backend = &self.store.sys_backend;
     let mut visited = HashSet::default();
-    let mut edge_li = Vec::new();
+    let mut raw_edge_li = Vec::new();
+    let mut missing_idx_li = Vec::new();
+    let mut missing_key_li = Vec::new();
     let mut queue = vec![login_role_id];
     visited.insert(login_role_id);
     while let Some(member_id) = queue.pop() {
@@ -352,23 +363,56 @@ impl<B: KvClient> EngineCtx<B> {
         if key_org != org_id || key_member != member_id {
           continue;
         }
-        let flag_raw = if raw.is_empty() {
-          let forward = org_role_member_key(org_id, EngineKind::Pg, granted_id, member_id);
-          backend.get(GetReq {
-            key_li: vec![forward], ts: read_ts, mode: ReadMode::Leader, budget,
-            now: Instant::now(), request_source: Some(AUTH_READ_SOURCE.into()),
-          }).await?.into_iter().next().flatten()
-            .ok_or_else(|| RuntimeError::Org(Box::new(OrgError::CorruptKey)))?
-        } else {
-          raw
-        };
-        let edge = RoleMember::decode_flag(key_org, EngineKind::Pg, granted_id, member_id, &flag_raw)
-          .map_err(|err| RuntimeError::Org(Box::new(err)))?;
-        edge_li.push(edge);
+        if raw.is_empty() {
+          missing_idx_li.push(raw_edge_li.len());
+          missing_key_li.push(org_role_member_key(
+            org_id,
+            EngineKind::Pg,
+            granted_id,
+            member_id,
+          ));
+        }
+        raw_edge_li.push(RawRoleEdge {
+          granted_id,
+          member_id,
+          raw,
+        });
         if visited.insert(granted_id) {
           queue.push(granted_id);
         }
       }
+    }
+    if !missing_key_li.is_empty() {
+      let val_li = backend
+        .get(GetReq {
+          key_li: missing_key_li,
+          ts: read_ts,
+          mode: ReadMode::Leader,
+          budget,
+          now: Instant::now(),
+          request_source: Some(AUTH_READ_SOURCE.into()),
+        })
+        .await?;
+      if val_li.len() != missing_idx_li.len() {
+        return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
+      }
+      for (idx, raw_opt) in missing_idx_li.into_iter().zip(val_li) {
+        let raw = raw_opt.ok_or_else(|| RuntimeError::Org(Box::new(OrgError::CorruptKey)))?;
+        raw_edge_li[idx].raw = raw;
+      }
+    }
+    let mut edge_li = Vec::with_capacity(raw_edge_li.len());
+    for edge in raw_edge_li {
+      edge_li.push(
+        RoleMember::decode_flag(
+          org_id,
+          EngineKind::Pg,
+          edge.granted_id,
+          edge.member_id,
+          &edge.raw,
+        )
+        .map_err(|err| RuntimeError::Org(Box::new(err)))?,
+      );
     }
     Ok((visited, edge_li))
   }
@@ -446,10 +490,7 @@ impl<B: KvClient> EngineCtx<B> {
     }
     let mut user_li = Vec::new();
     let mut grant_li = Vec::new();
-    if let Some(user_id) = role_li
-      .first()
-      .and_then(|login| login.user_id)
-    {
+    if let Some(user_id) = role_li.first().and_then(|login| login.user_id) {
       let user_val_li = backend
         .get(GetReq {
           key_li: vec![user_key(org_id, user_id)],
@@ -467,13 +508,8 @@ impl<B: KvClient> EngineCtx<B> {
         }
         user_li.push(user);
       }
-      let pair_li = scan_sys_prefix(
-        backend,
-        grant_user_prefix(org_id, user_id),
-        read_ts,
-        budget,
-      )
-      .await?;
+      let pair_li =
+        scan_sys_prefix(backend, grant_user_prefix(org_id, user_id), read_ts, budget).await?;
       for (rev_key, rev_raw) in pair_li {
         let Some((key_org, key_user, db_id)) = parse_grant_rev_key(&rev_key) else {
           return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
@@ -508,26 +544,26 @@ impl<B: KvClient> EngineCtx<B> {
     role_id: RoleId,
     budget: TimeoutBudget,
   ) -> RuntimeResult<Option<Rc<OrgSnapshot>>> {
-    let key = (self.cluster.advisory.owner_id().get(), org_id, role_id);
-    if let Some(snapshot) = self.cached_pg_role_snapshot(key, org_id) {
+    if let Some(snapshot) = self.cached_pg_role_snapshot(org_id, role_id) {
       return Ok(Some(snapshot));
     }
     if let Some(snapshot) = self.inval.org_cache.borrow().get_sys(org_id) {
       return Ok(Some(snapshot));
     }
     let _interest = self.begin_org_load(org_id).await?;
-    let flight = Rc::clone(&self.inval.org_cache.borrow().sys_flight);
-    let mut latest = None;
+    let flight = Rc::clone(&self.inval.org_cache.borrow().role_flight);
+    let flight_key = (org_id, role_id);
+    let mut latest: Option<Rc<OrgSnapshot>> = None;
     for _ in 0..AUTH_RELOAD_RETRY {
-      if let Some(snapshot) = self.cached_pg_role_snapshot(key, org_id) {
+      if let Some(snapshot) = self.cached_pg_role_snapshot(org_id, role_id) {
         return Ok(Some(snapshot));
       }
       if let Some(snapshot) = self.inval.org_cache.borrow().get_sys(org_id) {
         return Ok(Some(snapshot));
       }
       let observed = self.inval.org_cache.borrow().observe_sys(org_id);
-      let Some(lead) = flight.enter(org_id) else {
-        flight.wait(&org_id).await;
+      let Some(lead) = flight.enter(flight_key) else {
+        flight.wait(&flight_key).await;
         continue;
       };
       let loaded = self
@@ -545,21 +581,15 @@ impl<B: KvClient> EngineCtx<B> {
         }
       };
       drop(lead);
-      if !self.inval.org_cache.borrow().is_sys_fresh(observed) {
+      let snapshot = Rc::new(snapshot);
+      if !self.store_pg_role_snapshot(org_id, role_id, Rc::clone(&snapshot), observed) {
         latest = Some(snapshot);
         continue;
       }
-      let snapshot = Rc::new(snapshot);
-      self.store_pg_role_snapshot(
-        key,
-        observed.clear_gen,
-        observed.org_gen,
-        Rc::clone(&snapshot),
-      );
       return Ok(Some(snapshot));
     }
     match latest {
-      Some(snapshot) => Ok(Some(Rc::new(snapshot))),
+      Some(snapshot) => Ok(Some(snapshot)),
       None => Ok(
         self
           .load_pg_role_snapshot_once(org_id, role_id, budget)

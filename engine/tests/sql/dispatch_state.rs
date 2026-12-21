@@ -39,7 +39,11 @@ fn discard_all_and_sequences_clear_session_sequence_state() -> TestResult {
 
     assert!(sess.can_dehydrate());
     sess
-      .execute_simple("CREATE SEQUENCE seq_u; SELECT nextval('seq_u');", budget, &token)
+      .execute_simple(
+        "CREATE SEQUENCE seq_u; SELECT nextval('seq_u');",
+        budget,
+        &token,
+      )
       .await
       .map_err(|d| format!("{} ({})", d.message, d.sqlstate))?;
     assert!(

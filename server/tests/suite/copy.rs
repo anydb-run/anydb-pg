@@ -130,7 +130,10 @@ async fn r36p14_extended_copy_in_ignores_sync() {
   let server_stop = stop.clone();
   let server_task = async move {
     let open = ImmediateCopyOpen { probe: open_probe };
-    server.run(listener, server_stop, open).await.expect("server run");
+    server
+      .run(listener, server_stop, open)
+      .await
+      .expect("server run");
   };
   let client_stop = stop.clone();
   let client = async move {

@@ -221,7 +221,10 @@ impl KvClient for GateKv {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -245,12 +248,7 @@ fn marker_keys(
     cluster
       .scan_range(&packed.start, &packed.end, cluster.tso_one(), 1_000)
       .into_iter()
-      .filter_map(|(key, _)| {
-        codec
-          .strip_key(&key)
-          .ok()
-          .map(|logical| logical.to_vec())
-      })
+      .filter_map(|(key, _)| codec.strip_key(&key).ok().map(|logical| logical.to_vec()))
       .collect(),
   )
 }
@@ -272,7 +270,12 @@ fn concurrent_insert_stages_marker_while_flush_holds_index_lock() -> TestResult 
       engine.install_copr_client(Rc::new(CoprClient::new(backend)));
       let engine = Rc::new(engine);
       let (org, database, role) = engine
-        .seed("r31p07", "r31p07_db", "r31p07_user", TimeoutCeiling::default())
+        .seed(
+          "r31p07",
+          "r31p07_db",
+          "r31p07_user",
+          TimeoutCeiling::default(),
+        )
         .await
         .map_err(|err| err.to_string())?;
       let org_id = org.org_id;
@@ -306,9 +309,10 @@ fn concurrent_insert_stages_marker_while_flush_holds_index_lock() -> TestResult 
 
       let mut session_a = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
       let mut session_b = EmbedSqlSession::new(Rc::clone(&engine), auth);
-      let insert_a = spawn_local(async move {
-        run_sql(&mut session_a, "INSERT INTO t VALUES (1, '[1,0,0]')").await
-      });
+      let insert_a =
+        spawn_local(
+          async move { run_sql(&mut session_a, "INSERT INTO t VALUES (1, '[1,0,0]')").await },
+        );
       let mut reached = false;
       for _ in 0..2_000 {
         if gate.entered.get() {
@@ -319,9 +323,10 @@ fn concurrent_insert_stages_marker_while_flush_holds_index_lock() -> TestResult 
       }
       assert!(reached, "flush did not reach its marker read");
 
-      let insert_b = spawn_local(async move {
-        run_sql(&mut session_b, "INSERT INTO t VALUES (2, '[0,1,0]')").await
-      });
+      let insert_b =
+        spawn_local(
+          async move { run_sql(&mut session_b, "INSERT INTO t VALUES (2, '[0,1,0]')").await },
+        );
       let marker_b = anydb_catalog::hnsw_intent_key(
         org_id.get(),
         db_id.get(),
@@ -350,7 +355,10 @@ fn concurrent_insert_stages_marker_while_flush_holds_index_lock() -> TestResult 
         marker_keys(&cluster, &codec, &intent_prefix)?.is_empty(),
         "both flush waiters must retire their markers"
       );
-      assert_eq!(scalar_text(&mut setup, "SELECT count(*) FROM t").await?, "2");
+      assert_eq!(
+        scalar_text(&mut setup, "SELECT count(*) FROM t").await?,
+        "2"
+      );
       let probe = KvHnswIndex::new(engine.kv_backend(), spec, VectorMetric::L2, 16)
         .map_err(|err| err.to_string())?;
       let budget = TimeoutBudget::empty();

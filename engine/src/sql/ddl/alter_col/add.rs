@@ -113,13 +113,15 @@ fn clear_backfill_pending<B: KvClient>(
       .filter_map(|raw| {
         let part_li = anydb_pg_parser::parse_qualified_name(raw).ok()?;
         match part_li.as_slice() {
-          [schema_name, seq_name] => dir
-            .schema(auth.org_id, auth.db_id, schema_name)
-            .and_then(|schema| {
-              dir
-                .sequence_in(auth.org_id, auth.db_id, schema.schema_id, seq_name)
-                .map(|entry| (schema.schema_id, entry.meta.name.to_string()))
-            }),
+          [schema_name, seq_name] => {
+            dir
+              .schema(auth.org_id, auth.db_id, schema_name)
+              .and_then(|schema| {
+                dir
+                  .sequence_in(auth.org_id, auth.db_id, schema.schema_id, seq_name)
+                  .map(|entry| (schema.schema_id, entry.meta.name.to_string()))
+              })
+          }
           [seq_name] => dir
             .sequence_in(auth.org_id, auth.db_id, DEFAULT_SCHEMA_ID, seq_name)
             .or_else(|| {
@@ -295,7 +297,8 @@ pub(in crate::sql::ddl) async fn exec_add_column_online<B: KvClient>(
     let mut col = prepared.col_meta.clone();
     col.state = SchemaState::Public;
     ctx.embed.meta.column_li.push(col.clone());
-    ctx.embed
+    ctx
+      .embed
       .meta
       .column_li
       .sort_by_key(|item| item.col_id.get());
@@ -351,7 +354,8 @@ pub(in crate::sql::ddl) async fn stage_and_apply_add_column<B: KvClient>(
     let mut col = prepared.col_meta.clone();
     col.state = SchemaState::Public;
     ctx.embed.meta.column_li.push(col.clone());
-    ctx.embed
+    ctx
+      .embed
       .meta
       .column_li
       .sort_by_key(|item| item.col_id.get());
@@ -547,9 +551,14 @@ async fn run_add_column_with_task<B: KvClient>(
     if !constraint_li.is_empty() {
       let mut staged_embed = ctx.embed.clone();
       staged_embed.meta = report.meta.clone();
-      if let Err(diag) =
-        materialize_col_constraints(env, &mut staged_embed, &job_col, &constraint_li, ctx.rollback)
-          .await
+      if let Err(diag) = materialize_col_constraints(
+        env,
+        &mut staged_embed,
+        &job_col,
+        &constraint_li,
+        ctx.rollback,
+      )
+      .await
       {
         if let Some(jid) = job_id {
           let cleanup_abort = AbortSource::new();
@@ -641,7 +650,8 @@ async fn run_add_column_with_task<B: KvClient>(
     ctx.embed.meta.schema_id,
     ctx.embed.meta.table_id,
   ));
-  env.engine
+  env
+    .engine
     .catalog
     .table_store
     .borrow_mut()

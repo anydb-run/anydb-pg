@@ -6,10 +6,10 @@ use std::{error::Error as StdError, io::Error as IoError, rc::Rc};
 use anydb_base::{EngineKind, OrgId, TimeoutBudget};
 use anydb_kv_mock::MockTiKvClient;
 use anydb_org::{
-  OrgDestroyPhase, OrgDestroySpi, OrgLoader, TiKvOrgStore, register_org_destroy_handler,
+  OrgDestroyPhase, OrgDestroySpi, OrgLoader, register_org_destroy_handler,
   unregister_org_destroy_hook,
 };
-use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
+use anydb_pg_engine::{EmbedOrgStore, EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -120,7 +120,7 @@ fn drop_org_invokes_registered_engine_cleanup_hooks() -> TestResult {
 
 struct PgRecoveryHandler {
   engine: Rc<MockEngine>,
-  store: TiKvOrgStore<MockTiKvClient>,
+  store: EmbedOrgStore<MockTiKvClient>,
 }
 
 impl PgRecoveryHandler {

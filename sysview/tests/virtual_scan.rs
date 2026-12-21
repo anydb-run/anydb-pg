@@ -9,7 +9,7 @@ use anydb_catalog::{ColumnMeta, ConstraintMeta, ReplicaIdentity, TableMeta};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_sysview::{
   ANYDB_SCHEMA, Lookup, MetaSource, OID_START, SnapshotSource, SysContext, SysPredicate,
-  UsageCounter, UsageSnapshot, VirtualSysTableScan, relation, relation_in,
+  UsageCounter, UsageDbSummary, UsageSnapshot, VirtualSysTableScan, relation, relation_in,
 };
 use anydb_plan::{SchemaSnapshot, TableSnapshot};
 use hipstr::LocalHipStr;
@@ -317,6 +317,12 @@ fn billing_view_reports_raw_counters() {
   let (source, mut ctx) = setup();
   ctx.now_ts = 1_700_000_000;
   ctx.usage = UsageSnapshot {
+    db_summary_li: vec![UsageDbSummary {
+      org_id: OrgId::new(1),
+      db_id: DatabaseId::new(1),
+      data_byte: 1_000_000,
+      ..UsageDbSummary::default()
+    }],
     current_li: vec![UsageCounter {
       org_id: OrgId::new(1),
       db_id: DatabaseId::new(1),

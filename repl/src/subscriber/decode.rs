@@ -4,11 +4,11 @@ use core::future::Future;
 
 use anydb_base::{Oid, OwnedDatum, SqlType};
 use anydb_pg_err::OidMap;
+pub(crate) use anydb_pg_proto::quote_ident;
 use anydb_pg_proto::{
   COLUMN_FLAG_PART_OF_KEY, DecodeBuf, DynamicOidMap, PgOutputColumn, TupleData, TupleValue,
   decode_pg_array_binary_with, decode_pg_array_text,
 };
-pub(crate) use anydb_pg_proto::quote_ident;
 
 use crate::{
   error::{Error, Result},
@@ -540,4 +540,3 @@ pub(crate) fn text(raw: Option<&[u8]>, what: &str) -> Result<String> {
   let raw = raw.ok_or_else(|| Error::Protocol(format!("{what} is null")))?;
   String::from_utf8(raw.to_vec()).map_err(|_| Error::Protocol(format!("{what} is not UTF-8")))
 }
-

@@ -426,6 +426,5 @@ fn notify_expression_evaluates_in_projection_filter_and_cte() -> TestResult {
   Ok(())
 }
 
-
 #[path = "tier2/notify_and_trigger.rs"]
 mod notify_and_trigger;

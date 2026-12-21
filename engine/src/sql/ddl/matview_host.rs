@@ -7,12 +7,11 @@ use std::{
 
 use anydb_base::{
   DatabaseId, EngineKind, IndexId, KeyspaceSlot, LeaseOwnerId, LockStrength, LockWait, OrgId,
-  SchemaId, TimeoutBudget, Tso, UserId, strinc,
+  SchemaId, TimeoutBudget, UserId, strinc,
 };
 use anydb_catalog::{
   Error, MetaKind, TableKey, TableMeta, commit_mutation_li_at, gc_task_open_key, meta_object_key,
 };
-use anydb_cdc::SafePointRegistration;
 use anydb_ddl::{
   DiffOutcome, DiffReq, Error as DdlError, GcQueue, GcTask, MatViewHost, Result as DdlResult,
   SnapshotPage, SnapshotPageReq, SnapshotRow, SwapPhysReq, physical_range_li,
@@ -25,65 +24,16 @@ use anydb_runtime::Error as EmbedError;
 use anydb_store::{TableStore, decode_canonical_row, encode_canonical_row};
 use hipstr::LocalHipStr;
 
-use super::context::KeyPair;
-use super::compile_index_spec;
+use super::{compile_index_spec, context::KeyPair};
 use crate::{
   catalog_store,
   engine::{EngineCtx, MATVIEW_REFRESH_RENEW_MS, ViewEntry},
   sql::exec_bridge::handle_col,
 };
 
-/// GC safe-point TTL pinning history while a concurrent refresh scans.
-const MATVIEW_GC_BARRIER_TTL_S: i64 = 600;
-/// Age at which a long-running concurrent refresh renews its GC barrier.
-const MATVIEW_GC_BARRIER_RENEW_SEC: u64 = 300;
-/// PD GC barrier protecting the snapshot timestamps of one refresh.
-struct RefreshGcBarrier {
-  reg: SafePointRegistration,
-  ts: Tso,
-  last: Cell<Instant>,
-}
-impl RefreshGcBarrier {
-  async fn arm<B: KvClient>(engine: &EngineCtx<B>, ts: u64, view: u32) -> DdlResult<Self> {
-    let reg = SafePointRegistration::new(
-      engine.kv_backend().keyspace(), KeyspaceSlot::Engine(EngineKind::Pg),
-      u64::from(view), ts,
-    );
-    let pd = engine.index_pd();
-    reg
-      .arm(&pd, Tso::new(ts), MATVIEW_GC_BARRIER_TTL_S)
-      .await
-      .map_err(|err| DdlError::HostMsg(err.to_string()))?;
-    Ok(Self {
-      reg,
-      ts: Tso::new(ts),
-      last: Cell::new(Instant::now()),
-    })
-  }
+mod barrier;
 
-  async fn renew_if_due<B: KvClient>(&self, engine: &EngineCtx<B>) -> DdlResult<()> {
-    if self.last.get().elapsed() < Duration::from_secs(MATVIEW_GC_BARRIER_RENEW_SEC) {
-      return Ok(());
-    }
-    let pd = engine.index_pd();
-    self
-      .reg
-      .arm(&pd, self.ts, MATVIEW_GC_BARRIER_TTL_S)
-      .await
-      .map_err(|err| DdlError::HostMsg(err.to_string()))?;
-    self.last.set(Instant::now());
-    Ok(())
-  }
-  async fn release<B: KvClient>(self, engine: &EngineCtx<B>) -> DdlResult<()> {
-    let pd = engine.index_pd();
-    self
-      .reg
-      .release(&pd)
-      .await
-      .map_err(|err| DdlError::HostMsg(err.to_string()))?;
-    Ok(())
-  }
-}
+use self::barrier::RefreshGcBarrier;
 
 /// Maps an embedded engine error into a DDL host error, preserving CAS races.
 fn embed_to_ddl(err: EmbedError, view_id: u64, expected_epoch: u64) -> DdlError {
@@ -213,7 +163,9 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
   }
 
   async fn release_barrier(&mut self) {
-    let Some(barrier) = self.barrier.take() else { return };
+    let Some(barrier) = self.barrier.take() else {
+      return;
+    };
     if let Err(err) = barrier.release(self.engine).await {
       log::warn!("matview refresh GC barrier stayed registered until TTL: {err}");
     }
@@ -246,7 +198,13 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
     let backend = self.engine.kv_backend();
     let task_id = self.engine.store.tso.tso().await?;
     let start_ts = self.engine.store.tso.tso().await?;
-    let mut task = GcTask::new(task_id, self.org_id.get(), start_ts, phys_table_id, range_li);
+    let mut task = GcTask::new(
+      task_id,
+      self.org_id.get(),
+      start_ts,
+      phys_table_id,
+      range_li,
+    );
     task.stamp_keyspace(backend.keyspace(), KeyspaceSlot::Engine(EngineKind::Pg));
     let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
     let mutation_li =
@@ -568,15 +526,17 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       // Lock the view row in this write transaction and re-verify the fence
       // under the lock so a stale chunk cannot overwrite a new owner.
       let view_key = meta_object_key(
-        MetaKind::View.table_id(), self.org_id.get(), self.db_id.get(),
-        self.schema_id.get(), u64::from(self.view_id),
+        MetaKind::View.table_id(),
+        self.org_id.get(),
+        self.db_id.get(),
+        self.schema_id.get(),
+        u64::from(self.view_id),
       );
       let locked = txn
         .get_for_update_row(&view_key, LockStrength::Update, LockWait::Block)
         .await?;
       let valid = if locked.is_some() {
-        match catalog_store::verify_view_refresh_fence(&self.engine.catalog.kv, fence, budget)
-          .await
+        match catalog_store::verify_view_refresh_fence(&self.engine.catalog.kv, fence, budget).await
         {
           Ok(valid) => valid,
           Err(err) => {
@@ -739,9 +699,9 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
     let barrier = match RefreshGcBarrier::arm(self.engine, token, self.view_id).await {
       Ok(barrier) => barrier,
       Err(err) => {
-        if let Err(abort) = catalog_store::abort_view_refresh(
-          &self.engine.catalog.kv, fence, false, budget,
-        ).await {
+        if let Err(abort) =
+          catalog_store::abort_view_refresh(&self.engine.catalog.kv, fence, false, budget).await
+        {
           log::warn!("failed to release matview refresh fence: {abort}");
         }
         return Err(err);
@@ -771,15 +731,24 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       return Ok(());
     };
     let result = if fence.expected_epoch != expected_refresh_epoch {
-      Err(DdlError::RefreshEpochChanged { view_id, expected: expected_refresh_epoch })
+      Err(DdlError::RefreshEpochChanged {
+        view_id,
+        expected: expected_refresh_epoch,
+      })
     } else {
-      catalog_store::abort_view_refresh(
-        &self.engine.catalog.kv, fence, published_chunk, budget,
-      ).await.map(|updated| {
-        if let Some(updated) = updated {
-          self.engine.catalog.dir.borrow_mut().insert_view(self.org_id, self.db_id, updated);
-        }
-      }).map_err(|err| embed_to_ddl(err, view_id, expected_refresh_epoch))
+      catalog_store::abort_view_refresh(&self.engine.catalog.kv, fence, published_chunk, budget)
+        .await
+        .map(|updated| {
+          if let Some(updated) = updated {
+            self
+              .engine
+              .catalog
+              .dir
+              .borrow_mut()
+              .insert_view(self.org_id, self.db_id, updated);
+          }
+        })
+        .map_err(|err| embed_to_ddl(err, view_id, expected_refresh_epoch))
     };
     self.release_barrier().await;
     result

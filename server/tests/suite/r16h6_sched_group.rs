@@ -111,7 +111,11 @@ impl SessionOpenSpi for RecordingOpen {
   type Session = MockSession;
   type Repl = MockRepl;
 
-  async fn open_session(&self, _auth: &SessionIdentity, _bypass_rls: bool) -> PgResult<MockSession> {
+  async fn open_session(
+    &self,
+    _auth: &SessionIdentity,
+    _bypass_rls: bool,
+  ) -> PgResult<MockSession> {
     self.session_group.set(Some(sched_group().as_u8()));
     Ok(MockSession::new())
   }

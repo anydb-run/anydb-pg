@@ -1,7 +1,10 @@
-use super::*;
-use super::copy_publisher::{CopyColumn, CopyPublisher, copy_initial_table, text_copy_frames};
-use crate::support;
 use std::io;
+
+use super::{
+  copy_publisher::{CopyColumn, CopyPublisher, copy_initial_table, text_copy_frames},
+  *,
+};
+use crate::support;
 
 #[hio::test]
 async fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() -> io::Result<()> {

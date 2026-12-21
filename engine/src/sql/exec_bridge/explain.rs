@@ -2,7 +2,10 @@
 
 use anydb_gen::ExplainFormat;
 use anydb_kv::KvClient;
-use anydb_plan::opt::{JoinKindPlan, PlanCost, order::resolve_sort};
+use anydb_plan::{
+  ir::SortKey,
+  opt::{JoinKindPlan, PlanCost, order::resolve_sort},
+};
 
 use super::{ctx::split_plan_leaves, prelude::*, *};
 
@@ -43,7 +46,8 @@ pub(crate) async fn execute_explain<B: KvClient>(
     }
     let stats_cat = stats::load_stats_catalog(ctx, &inner_plan).await?;
     let meta_map = stats::collect_table_meta_map(ctx, &inner_plan);
-    let reorder_report = stats::optimize_plan_with_stats(ctx, &mut inner_plan, &stats_cat, &meta_map);
+    let reorder_report =
+      stats::optimize_plan_with_stats(ctx, &mut inner_plan, &stats_cat, &meta_map);
     let opt_root = inner_plan.root();
     let inner_ref = PlanIr::as_ref(&inner_plan);
     let leaf_li = split_plan_leaves(ctx, &inner_ref, opt_root, &param_li)?;
@@ -168,7 +172,7 @@ pub(crate) async fn execute_explain<B: KvClient>(
 fn explain_input_sorted(
   plan: &PlanRef<'_>,
   input: PlanId,
-  key_slice: &[anydb_plan::ir::SortKey],
+  key_slice: &[SortKey],
   resolve_null: &impl Fn(anydb_sql_ir::SortDir) -> anydb_sql_ir::NullOrder,
 ) -> bool {
   let Some(contract) = resolve_sort(plan, input, key_slice, resolve_null) else {
@@ -226,11 +230,7 @@ fn elide_explain_redundant_sort(
   }
 }
 
-fn explain_canonical_sort_id(
-  mut id: PlanId,
-  elided: &[bool],
-  bypass: &[Option<PlanId>],
-) -> PlanId {
+fn explain_canonical_sort_id(mut id: PlanId, elided: &[bool], bypass: &[Option<PlanId>]) -> PlanId {
   for _ in 0..elided.len().max(1) {
     let idx = id.index();
     if !elided.get(idx).copied().unwrap_or(false) {

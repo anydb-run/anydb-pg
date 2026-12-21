@@ -12,7 +12,7 @@ use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::{
   BlockingHandle, MockRuntime,
-  chan::{MRx, MTx, Rx, mpsc, mpmc},
+  chan::{MRx, MTx, Rx, mpmc, mpsc},
   spawn_blocking,
   time::sleep,
 };
@@ -91,8 +91,7 @@ impl WorkerPeer {
       .expect("worker closed")
       .send(WorkerCmd::ArmGate(point, skip, tx))
       .expect("worker send failed");
-    rx
-      .recv_timeout(Duration::from_secs(5))
+    rx.recv_timeout(Duration::from_secs(5))
       .expect("worker gate ack timed out")
   }
 }
@@ -125,8 +124,10 @@ async fn exec_shared(session: &mut SharedSession, sql: &str) -> SqlResult {
   }
 }
 
-
-async fn query_cell(session: &mut SharedSession, sql: &str) -> Result<String, Box<dyn error::Error>> {
+async fn query_cell(
+  session: &mut SharedSession,
+  sql: &str,
+) -> Result<String, Box<dyn error::Error>> {
   let abort = AbortSource::new();
   let out = session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -173,8 +174,9 @@ fn spawn_worker(client: SharedMockClient, cfg: AnyDbConfig) -> WorkerPeer {
     rt.block_on(async move {
       let setup: Result<SharedSession, String> = async {
         let wake = MeshLockWake::new().map_err(|err| err.to_string())?;
-        let engine = EngineCtx::from_backend_with_wake(client.clone(), &cfg, WORKER_NODE, Rc::new(wake))
-          .map_err(|err| err.to_string())?;
+        let engine =
+          EngineCtx::from_backend_with_wake(client.clone(), &cfg, WORKER_NODE, Rc::new(wake))
+            .map_err(|err| err.to_string())?;
         let engine = Rc::new(engine);
         let (org, db, role) = engine
           .seed("r11k2_org", "r11k2_db", "alice", TimeoutCeiling::default())
@@ -373,7 +375,10 @@ fn lost_lease_aborts_old_holder_and_publishes_no_write() -> TestResult {
       update_res.is_err(),
       "old holder must abort after losing its table lock lease"
     );
-    expect_ok(exec_shared(&mut fx.session, "ROLLBACK").await, "peer release");
+    expect_ok(
+      exec_shared(&mut fx.session, "ROLLBACK").await,
+      "peer release",
+    );
     // After release the exclusive lock is available and the stale write is absent.
     expect_ok(exec_shared(&mut fx.session, "BEGIN").await, "begin after");
     expect_ok(
@@ -384,7 +389,10 @@ fn lost_lease_aborts_old_holder_and_publishes_no_write() -> TestResult {
       .await,
       "exclusive available after release",
     );
-    expect_ok(exec_shared(&mut fx.session, "ROLLBACK").await, "rollback after");
+    expect_ok(
+      exec_shared(&mut fx.session, "ROLLBACK").await,
+      "rollback after",
+    );
     assert_eq!(
       query_cell(&mut fx.session, "SELECT v FROM t WHERE id = 1").await?,
       "10"
@@ -433,7 +441,10 @@ fn cancelled_autocommit_update_releases_its_table_lock() -> TestResult {
       query_cell(&mut fx.session, "SELECT v FROM t WHERE id = 1").await?,
       "10"
     );
-    expect_ok(exec_shared(&mut fx.session, "BEGIN").await, "begin after cancel");
+    expect_ok(
+      exec_shared(&mut fx.session, "BEGIN").await,
+      "begin after cancel",
+    );
     expect_ok(
       exec_shared(
         &mut fx.session,
@@ -457,14 +468,21 @@ fn autocommit_select_skips_durable_lock_writes_and_blocks_on_exclusive() -> Test
   rt.block_on(async {
     let mut fx = thread_fixture().await?;
     expect_ok(
-      exec_shared(&mut fx.session, "CREATE TABLE ro_t (id int4 PRIMARY KEY, v int4)").await,
+      exec_shared(
+        &mut fx.session,
+        "CREATE TABLE ro_t (id int4 PRIMARY KEY, v int4)",
+      )
+      .await,
       "create ro_t",
     );
     expect_ok(
       exec_shared(&mut fx.session, "INSERT INTO ro_t VALUES (1, 42)").await,
       "seed ro_t",
     );
-    expect_ok(fx.worker.exec("SET lock_timeout = '50ms'"), "worker timeout");
+    expect_ok(
+      fx.worker.exec("SET lock_timeout = '50ms'"),
+      "worker timeout",
+    );
     expect_ok(
       exec_shared(&mut fx.session, "SET lock_timeout = '50ms'").await,
       "main timeout",
@@ -493,7 +511,10 @@ fn autocommit_select_skips_durable_lock_writes_and_blocks_on_exclusive() -> Test
     assert_eq!(fx.cluster.scan_call_cnt(), scan_before);
 
     // Concurrent ACCESS EXCLUSIVE held by the main session still blocks worker SELECT.
-    expect_ok(exec_shared(&mut fx.session, "BEGIN").await, "begin exclusive");
+    expect_ok(
+      exec_shared(&mut fx.session, "BEGIN").await,
+      "begin exclusive",
+    );
     expect_ok(
       exec_shared(&mut fx.session, "LOCK TABLE ro_t IN ACCESS EXCLUSIVE MODE").await,
       "lock exclusive",
@@ -519,14 +540,18 @@ fn autocommit_select_skips_durable_lock_writes_and_blocks_on_exclusive() -> Test
     assert_eq!(fx.cluster.commit_call_cnt(), commit_before);
 
     // Explicit transaction SELECT still acquires durable ACCESS SHARE blocking DDL/exclusive.
-    expect_ok(exec_shared(&mut fx.session, "BEGIN").await, "begin explicit ro");
+    expect_ok(
+      exec_shared(&mut fx.session, "BEGIN").await,
+      "begin explicit ro",
+    );
     assert_eq!(
       query_cell(&mut fx.session, "SELECT v FROM ro_t WHERE id = 1").await?,
       "42"
     );
     expect_ok(fx.worker.exec("BEGIN"), "worker begin");
     expect_sqlstate(
-      fx.worker.exec("LOCK TABLE ro_t IN ACCESS EXCLUSIVE MODE NOWAIT"),
+      fx.worker
+        .exec("LOCK TABLE ro_t IN ACCESS EXCLUSIVE MODE NOWAIT"),
       "55P03",
       "explicit SELECT must still hold durable ACCESS SHARE",
     );

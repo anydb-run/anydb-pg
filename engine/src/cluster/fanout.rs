@@ -154,7 +154,8 @@ pub(crate) async fn dispatch_infra_signal_li<B: KvClient>(
   }
   let node_pid = engine.node_pid_u32();
   let cancel_prefix = cancel_signal_prefix(super::node_id_of_pid(node_pid));
-  let mut cached_now_ms: Option<u64> = (resolved_ts.get() != 0).then(|| tso_physical_ms(resolved_ts.get()));
+  let mut cached_now_ms: Option<u64> =
+    (resolved_ts.get() != 0).then(|| tso_physical_ms(resolved_ts.get()));
   let mut delete_li: Vec<Vec<u8>> = Vec::new();
   let mut cancel_out_li: Vec<NodeCancelMsg> = Vec::new();
 

@@ -60,7 +60,12 @@ fn refresh_cluster_view_rejects_malformed_slot_key() -> TestResult {
     let cfg = AnyDbConfig::default();
     let engine = Rc::new(support::mock_engine(&cfg)?);
     let (org, db, role) = engine
-      .seed("r15p4_k_t", "r15p4_k_db", "r15p4_k_u", TimeoutCeiling::default())
+      .seed(
+        "r15p4_k_t",
+        "r15p4_k_db",
+        "r15p4_k_u",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let org_id = org.org_id.get();
     let db_id = db.db_id.get();
@@ -141,7 +146,12 @@ fn refresh_cluster_view_rejects_corrupt_slot_state() -> TestResult {
     let cfg = AnyDbConfig::default();
     let engine = Rc::new(support::mock_engine(&cfg)?);
     let (org, db, role) = engine
-      .seed("r15p4_v_t", "r15p4_v_db", "r15p4_v_u", TimeoutCeiling::default())
+      .seed(
+        "r15p4_v_t",
+        "r15p4_v_db",
+        "r15p4_v_u",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let org_id = org.org_id.get();
     let db_id = db.db_id.get();

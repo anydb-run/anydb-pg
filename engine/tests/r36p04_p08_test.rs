@@ -3,9 +3,7 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{
-  DatabaseId, EngineKind, OrgId, TimeoutBudget, TimeoutCeiling, Tso, strinc,
-};
+use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget, TimeoutCeiling, Tso, strinc};
 use anydb_catalog::{Catalog, IndexKind, hnsw_intent_db_prefix, hnsw_intent_key};
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
@@ -81,7 +79,12 @@ fn r36p04_cold_login_registers_and_org_revoked_closes_session() -> TestResult {
     let (engine, _cluster) = support::engine_parts(&cfg)?;
     let engine = Rc::new(engine);
     let (org, db, role) = engine
-      .seed("r36p04_org", "r36p04_db", "alice", TimeoutCeiling::default())
+      .seed(
+        "r36p04_org",
+        "r36p04_db",
+        "alice",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let auth_spi = PgOrgAuth::new(Rc::clone(&engine), 0, None)?;
     let abort = AbortSource::new();
@@ -143,7 +146,12 @@ fn r36p08_replay_keeps_live_hnsw_marker_and_clears_orphan() -> TestResult {
     let node_a = Rc::new(node_a);
     let codec = support::resolve_keyspace(&cluster, &cfg)?;
     let (org, db, role) = node_a
-      .seed("r36p08_org", "r36p08_db", "alice", TimeoutCeiling::default())
+      .seed(
+        "r36p08_org",
+        "r36p08_db",
+        "alice",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let auth = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
     let mut session_a = EmbedSqlSession::new(Rc::clone(&node_a), auth);
@@ -222,7 +230,10 @@ fn r36p08_replay_keeps_live_hnsw_marker_and_clears_orphan() -> TestResult {
       "r36p08_test",
     )
     .await?;
-    assert_eq!(scan_intent_li(&cluster, &codec, org.org_id, db.db_id).len(), 2);
+    assert_eq!(
+      scan_intent_li(&cluster, &codec, org.org_id, db.db_id).len(),
+      2
+    );
 
     // Build a second engine node whose local directory is completely cold.
     let node_b = Rc::new(EngineCtx::from_backends(

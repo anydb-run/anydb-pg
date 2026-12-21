@@ -48,41 +48,6 @@ impl<B: KvClient> Drop for FamilyRegistrationGuard<'_, B> {
   }
 }
 
-/// Buffered committed graph byte deltas drained by the build guard.
-type HnswBuildUsageLi = Rc<RefCell<Vec<(i64, u64)>>>;
-
-/// Accounts the graph bytes written by one online HNSW build.
-///
-/// The DDL executor constructs its own HNSW index instance, so the build path
-/// installs an ambient usage sink keyed by the index prefix. The sink only
-/// records committed byte deltas; the guard drains them into the database
-/// usage ledger on success, failure and cancellation.
-struct HnswBuildUsageGuard<'a, B: KvClient> {
-  engine: &'a EngineCtx<B>,
-  auth: &'a SessionIdentity,
-  sink_id: Option<u64>,
-  usage_li: HnswBuildUsageLi,
-}
-
-impl<B: KvClient> Drop for HnswBuildUsageGuard<'_, B> {
-  fn drop(&mut self) {
-    if let Some(sink_id) = self.sink_id.take() {
-      KvHnswIndex::<B>::unregister_usage_sink(sink_id);
-    }
-    let usage_li = self.usage_li.borrow_mut().split_off(0);
-    for (delta, commit_ts) in usage_li {
-      if delta != 0 {
-        self.engine.record_sidecar_usage(
-          self.auth.org_id,
-          self.auth.db_id,
-          &RawUsageDelta::new(0, 0, delta),
-          commit_ts,
-        );
-      }
-    }
-  }
-}
-
 /// PD control plane of one online index build.
 ///
 /// Every online backfill must be protected by a live GC barrier. A node that
@@ -243,28 +208,6 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
     });
     registration.armed = true;
   }
-  let _hnsw_usage = if is_hnsw {
-    let prefix = KvHnsw {
-      phys_table_id: table_meta.phys_table_id,
-      index_id: new_index.index_id,
-    }
-    .base_prefix()
-    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-    let usage_li: HnswBuildUsageLi = Rc::new(RefCell::new(Vec::new()));
-    let sink_li = Rc::clone(&usage_li);
-    let sink = Rc::new(move |delta: i64, commit_ts: u64| {
-      sink_li.borrow_mut().push((delta, commit_ts));
-    });
-    let sink_id = KvHnswIndex::<B>::register_usage_sink(prefix, sink);
-    Some(HnswBuildUsageGuard {
-      engine,
-      auth,
-      sink_id: Some(sink_id),
-      usage_li,
-    })
-  } else {
-    None
-  };
   let gin_alloc = is_gin.then(|| GinDocAllocator::new(engine.catalog.auto_id.as_ref()));
   let gin_now_ms = if is_gin && gin_registrable {
     tso_physical_ms(engine.store.tso.tso().await.map_err(store_diag)?)
@@ -392,7 +335,9 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
     call,
     meta: table_meta,
     index: new_index.clone(),
-    hnsw_target: None,
+    hnsw_target: is_hnsw.then_some(HnswBuildTarget {
+      phys_table_id: table_meta.phys_table_id,
+    }),
     gin_cfg: EmbedGinCfg {
       phys_table_id: table_meta.phys_table_id,
       index_id: new_index.index_id.get(),
@@ -460,6 +405,7 @@ async fn build_one<B: KvClient>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::Cre
     is_gin,
   } = req;
   let pd = engine.index_pd();
+  let usage_log = Rc::new(RefCell::new(Vec::new()));
   let build = if is_gin {
     let alloc = gin_alloc.ok_or_else(|| {
       pg_error(
@@ -486,15 +432,14 @@ async fn build_one<B: KvClient>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::Cre
       .await
   } else if let Some(target) = hnsw_target {
     executor
-      .create_index_hnsw(
+      .create_index_hnsw_observed(
         meta,
         index,
-        handle_col(meta),
-        1_024,
         SafePointReq {
           pd: &pd,
           req: HnswBuildCall { call, target },
         },
+        &usage_log,
       )
       .await
   } else {
@@ -508,9 +453,20 @@ async fn build_one<B: KvClient>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::Cre
       )
       .await
   };
+  let usage_li = usage_log.borrow_mut().split_off(0);
   let report = match build {
-    Ok(report) => report,
+    Ok(mut report) => {
+      let signed_total = usage_li
+        .iter()
+        .fold(0_i128, |total, (delta, _)| total + i128::from(*delta));
+      if signed_total < 0 {
+        record_hnsw_usage_entries(engine, auth, usage_li);
+        report.backfilled_byte = 0;
+      }
+      report
+    }
     Err(err) => {
+      record_hnsw_usage_entries(engine, auth, usage_li);
       // A failed online build may have persisted an intermediate state and
       // bumped the descriptor version before rolling back. Mark the scope
       // stale so the next entry point installs one fresh snapshot and a retry
@@ -523,4 +479,22 @@ async fn build_one<B: KvClient>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::Cre
     }
   };
   Ok(report)
+}
+
+/// Records committed HNSW graph deltas from a failed or shrunk build.
+fn record_hnsw_usage_entries<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  usage_li: Vec<(i64, u64)>,
+) {
+  for (delta, commit_ts) in usage_li {
+    if delta != 0 {
+      engine.record_sidecar_usage(
+        auth.org_id,
+        auth.db_id,
+        &RawUsageDelta::new(0, 0, delta),
+        commit_ts,
+      );
+    }
+  }
 }

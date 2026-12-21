@@ -10,8 +10,7 @@
 use std::time::Instant;
 
 use anydb_base::{
-  ColId, DatabaseId, EngineKind, KeyBound, KeyspaceSlot, OrgId, TableId, TimeoutBudget,
-  TimeoutKind,
+  ColId, DatabaseId, EngineKind, KeyBound, KeyspaceSlot, OrgId, TableId, TimeoutBudget, TimeoutKind,
 };
 use anydb_catalog::TableMeta;
 use anydb_ddl::{Error as DdlError, GcQueue, GcTask, SchemaEpoch, physical_range_li};
@@ -23,7 +22,7 @@ use anydb_partition::{
 };
 use anydb_runtime::{Error, Result};
 use anydb_store::{Error as StoreError, TableStore};
-use hio_sync::AbortSource;
+use hio_sync::{AbortSource, AbortToken};
 use hipstr::LocalHipStr;
 
 use crate::{engine::EngineCtx, sql::exec_bridge::handle_col, tier2::datum_to_part_value};
@@ -37,6 +36,7 @@ pub struct EmbedPartitionHost<'a, B: KvClient = TiKvClient> {
   org_id: u64,
   db_id: u64,
   root_table_id: u64,
+  abort: Option<AbortToken>,
 }
 
 impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
@@ -47,7 +47,14 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
       org_id,
       db_id,
       root_table_id,
+      abort: None,
     }
+  }
+
+  /// Binds a statement cancellation token to this host.
+  pub fn with_abort(mut self, abort: AbortToken) -> Self {
+    self.abort = Some(abort);
+    self
   }
 
   /// Current descriptor of the root table.
@@ -122,7 +129,12 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
   ) -> Result<()> {
     let backend = self.engine.kv_backend();
     let task_id = self.engine.store.tso.tso().await?;
-    let mut task = GcTask::new(task_id, self.org_id, 0, phys_table_id, physical_range_li(phys_table_id),
+    let mut task = GcTask::new(
+      task_id,
+      self.org_id,
+      0,
+      phys_table_id,
+      physical_range_li(phys_table_id),
     );
     task.stamp_keyspace(backend.keyspace(), KeyspaceSlot::Engine(EngineKind::Pg));
     // The queue is stateless; a local instance avoids holding the engine's
@@ -248,12 +260,7 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
     let mut matched = 0_u64;
     loop {
       let pair_li = txn
-        .scan_scoped(
-          meta.phys_table_id,
-          (&cursor, &stop),
-          MATCH_SCAN_PAGE,
-          false,
-        )
+        .scan_scoped(meta.phys_table_id, (&cursor, &stop), MATCH_SCAN_PAGE, false)
         .await?;
       let page_len = pair_li.len();
       let Some(mut last_key) = pair_li.last().map(|(key, _)| key.clone()) else {
@@ -296,26 +303,25 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
 
   /// Waits until every live node applied `schema_ver`.
   ///
-  /// The DDL executor seeds one `NodeLeaseWatch` per live node and blocks on
-  /// the aggregated lease wake (fed by the CDC consumer) instead of counting
-  /// leases on a 10 ms poll. A lagging node only keeps the barrier alive until
-  /// its lease expires, so a stopped node never stalls a detach.
+  /// The pending-detach transition was committed by this node, so the local
+  /// core may prove that exact fence without raising the node's consumed
+  /// control watermark. Peer nodes must still report a consumed watermark at or
+  /// above the fence through their durable leases; a lagging node only keeps
+  /// the barrier alive until its lease expires.
   async fn schema_barrier_inner(&self, schema_ver: u64, budget: TimeoutBudget) -> Result<u64> {
     let executor = self
       .engine
       .ddl_executor()
       .map_err(|err| Error::Ddl(Box::new(err)))?;
-    let abort = AbortSource::new();
+    let fence = SchemaEpoch {
+      org_id: OrgId::new(self.org_id),
+      db_id: DatabaseId::new(self.db_id),
+      epoch: schema_ver,
+    };
+    let detached = AbortSource::new().token();
+    let abort = self.abort.as_ref().unwrap_or(&detached);
     executor
-      .schema_barrier(
-        SchemaEpoch {
-          org_id: OrgId::new(self.org_id),
-          db_id: DatabaseId::new(self.db_id),
-          epoch: schema_ver,
-        },
-        budget,
-        &abort.token(),
-      )
+      .schema_barrier_with_local_commit(fence, budget, abort)
       .await
       .map_err(|err| Error::Ddl(Box::new(err)))?;
     Ok(0)

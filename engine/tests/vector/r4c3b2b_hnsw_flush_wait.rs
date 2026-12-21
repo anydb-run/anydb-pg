@@ -327,7 +327,11 @@ fn replay_intent_li_pages_beyond_work_mem() -> TestResult {
         }
         values.push_str(&format!("({}, '[{seq},0,0]')", 1_000 + seq));
       }
-      run_sql(&mut session, &format!("INSERT INTO it_paged VALUES {values}")).await?;
+      run_sql(
+        &mut session,
+        &format!("INSERT INTO it_paged VALUES {values}"),
+      )
+      .await?;
       let mut pair_li = Vec::with_capacity(row_cnt as usize);
       for seq in 0..row_cnt {
         let id = 1_000 + seq;

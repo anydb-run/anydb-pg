@@ -45,8 +45,8 @@ mod view;
 
 pub(crate) use self::{
   context::PluginDdl,
-  index_build::compile_index_spec,
   dispatch::try_exec_ddl,
+  index_build::compile_index_spec,
   preflight::preflight_ddl_li,
   routine::{
     default_routine_schema, persist_routine_obj, require_routine_replace_owner,

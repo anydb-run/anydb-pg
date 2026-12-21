@@ -218,7 +218,6 @@ fn copy_in_large_record_across_chunk_scan_once_and_decode() -> TestResult {
   })
 }
 
-
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use hio::time::sleep;
 

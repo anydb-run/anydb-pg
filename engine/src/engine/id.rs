@@ -277,6 +277,7 @@ impl<B: KvClient> EngineCtx<B> {
         self.applied_control_ts(),
       )?
       .with_keyspace_slot(KeyspaceSlot::Engine(EngineKind::Pg))
+      .with_meta_usage(self.runtime.meta_usage.clone())
       .with_sys_backend(self.store.sys_backend.clone())?
       .with_local_watermark(node_id, move |commit_ts| {
         local_node_min_with_commit(engine_key, commit_ts)

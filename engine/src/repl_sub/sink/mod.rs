@@ -121,10 +121,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
 
   /// Installs the cluster-global row handle allocator for primary-key-less targets.
   #[must_use]
-  pub fn with_row_id_allocator(
-    mut self,
-    alloc: Rc<SysIdAllocator<TiKvAutoIdStore<B>>>,
-  ) -> Self {
+  pub fn with_row_id_allocator(mut self, alloc: Rc<SysIdAllocator<TiKvAutoIdStore<B>>>) -> Self {
     self.row_id_alloc = Some(alloc);
     self
   }
@@ -245,9 +242,7 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
       )));
     }
     if option & TRUNCATE_CASCADE != 0 {
-      return Err(ReplError::Unsupported(
-        "replicated TRUNCATE ... CASCADE",
-      ));
+      return Err(ReplError::Unsupported("replicated TRUNCATE ... CASCADE"));
     }
     if option & TRUNCATE_RESTART_IDENTITY != 0 {
       return Err(ReplError::Unsupported(

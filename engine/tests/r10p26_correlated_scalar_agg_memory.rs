@@ -1,10 +1,10 @@
 //! r10p26: Q20-style correlated scalar aggregate over a large inner table
 //! stays within `work_mem` when the outer filter selects only a few keys.
 
-#[path = "support/mod.rs"]
-mod support;
 #[path = "support/auth.rs"]
 mod auth;
+#[path = "support/mod.rs"]
+mod support;
 
 use core::str::from_utf8;
 use std::rc::Rc;
@@ -58,7 +58,12 @@ async fn build() -> Result<EmbedSqlSession<MockTiKvClient>, String> {
   };
   let engine = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
   engine
-    .seed("scalar_mem_org", "main_db", "admin", TimeoutCeiling::default())
+    .seed(
+      "scalar_mem_org",
+      "main_db",
+      "admin",
+      TimeoutCeiling::default(),
+    )
     .await
     .map_err(|e| e.to_string())?;
   let auth =

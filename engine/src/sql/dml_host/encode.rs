@@ -174,10 +174,7 @@ pub(crate) const fn is_persistable_column_type(ty: SqlType, elem: Option<SqlType
 }
 
 /// Rejects column types without a symmetric Row v2 storage codec.
-pub(crate) fn require_persistable_column_type(
-  ty: SqlType,
-  elem: Option<SqlType>,
-) -> PgResult<()> {
+pub(crate) fn require_persistable_column_type(ty: SqlType, elem: Option<SqlType>) -> PgResult<()> {
   if is_persistable_column_type(ty, elem) {
     return Ok(());
   }

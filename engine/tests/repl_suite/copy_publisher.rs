@@ -1,8 +1,6 @@
 use std::{error, io, net::Ipv4Addr};
 
-use anydb_pg_repl::{
-  InboundSink, PgReplSubscriber, PublishedRowFilter, SslMode, SubscriberCfg,
-};
+use anydb_pg_repl::{InboundSink, PgReplSubscriber, PublishedRowFilter, SslMode, SubscriberCfg};
 use anydb_pg_server::{Incoming, Listener};
 
 type FrameMsg = (u8, Vec<u8>);
@@ -163,10 +161,7 @@ fn build_reply(cfg: &CopyPublisher, query: &str) -> io::Result<Vec<FrameMsg>> {
     return Ok(frames);
   }
   if trimmed.contains("pg_get_publication_tables") && trimmed.contains("gpt.attrs") {
-    return Ok(vec![
-      (b'D', data_row(&[None])),
-      (b'Z', b"I".to_vec()),
-    ]);
+    return Ok(vec![(b'D', data_row(&[None])), (b'Z', b"I".to_vec())]);
   }
   if trimmed.starts_with("COPY ") {
     return Ok(cfg.frames.clone());

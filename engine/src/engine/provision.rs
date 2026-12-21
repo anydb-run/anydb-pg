@@ -2,7 +2,7 @@
 //! a SCRAM verifier, never a cleartext password.
 use std::str::from_utf8;
 
-use anydb_base::{AuthCredential, EngineKind, KeyspaceId, TimeoutBudget};
+use anydb_base::{AuthCredential, EngineKind, KeyspaceId, MetaUsageCtx, TimeoutBudget};
 use anydb_catalog::{Catalog, Error as CatalogError, is_cas_conflict};
 use anydb_kv::KvClient;
 use anydb_org::{DbEngine, DbInstall, Error, InstallFuture, Result};
@@ -13,11 +13,23 @@ use super::database::database_seed;
 pub struct PgProvision<B: KvClient> {
   client: B,
   keyspace: KeyspaceId,
+  meta_usage: MetaUsageCtx,
 }
 
 impl<B: KvClient> PgProvision<B> {
   pub fn new(client: B, keyspace: KeyspaceId) -> Self {
-    Self { client, keyspace }
+    Self {
+      client,
+      keyspace,
+      meta_usage: MetaUsageCtx::new(),
+    }
+  }
+
+  /// Routes provisioned catalog deltas into an explicit metadata context.
+  #[must_use]
+  pub fn with_meta_usage(mut self, meta_usage: MetaUsageCtx) -> Self {
+    self.meta_usage = meta_usage;
+    self
   }
 }
 
@@ -50,7 +62,12 @@ impl<B: KvClient + 'static> DbEngine for PgProvision<B> {
 
   fn install<'a>(&'a self, job: &'a DbInstall, budget: TimeoutBudget) -> InstallFuture<'a> {
     Box::pin(async move {
-      let catalog = Catalog::with_capacity(self.client.clone(), 1).map_err(catalog_error)?;
+      let catalog = Catalog::with_capacity_and_meta_usage(
+        self.client.clone(),
+        1,
+        self.meta_usage.clone(),
+      )
+      .map_err(catalog_error)?;
       let org = job.reservation.org_id;
       let name = job.physical_name();
       let (db, schema, marker) = database_seed(org, &name, job.db_id, job.role_id);

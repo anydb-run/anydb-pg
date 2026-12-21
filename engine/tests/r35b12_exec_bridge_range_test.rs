@@ -6,7 +6,8 @@ use anydb_base::{
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_index::IndexKeyBuf;
 use anydb_pg_engine::sql::exec_bridge::{
-  ScanPredContextForTest as ScanPredContext, build_composite_key_bound_for_test as build_composite_key_bound,
+  ScanPredContextForTest as ScanPredContext,
+  build_composite_key_bound_for_test as build_composite_key_bound,
 };
 
 fn table_meta() -> TableMeta {
@@ -45,9 +46,7 @@ fn table_meta() -> TableMeta {
 fn composite_in_hits_column_max_and_clamps_to_prefix_stop() {
   let meta = table_meta();
   let mut pred_ctx = ScanPredContext::default();
-  pred_ctx
-    .eq_li
-    .push((ColId::new(1), OwnedDatum::Int4(1)));
+  pred_ctx.eq_li.push((ColId::new(1), OwnedDatum::Int4(1)));
   pred_ctx.in_eq_li.push((
     ColId::new(2),
     vec![OwnedDatum::Int4(10), OwnedDatum::Int4(i32::MAX)],
@@ -64,8 +63,5 @@ fn composite_in_hits_column_max_and_clamps_to_prefix_stop() {
     .expect("prefix key");
   let expected = strinc(&prefix).expect("prefix successor");
   assert_eq!(bound.range_li.len(), 2);
-  assert_eq!(
-    bound.range_li[1].1.as_deref(),
-    Some(expected.as_slice())
-  );
+  assert_eq!(bound.range_li[1].1.as_deref(), Some(expected.as_slice()));
 }

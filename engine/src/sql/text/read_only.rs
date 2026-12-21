@@ -217,11 +217,10 @@ fn node_sequence_fn(arena: &AstArena<'_>, id: NodeId) -> Option<&'static str> {
       GroupingSet::Empty(_) => None,
     },
     Node::NamedArg(arg) => expr_sequence_fn(arena, arg.value),
-    Node::Assign(assign) => expr_sequence_fn(arena, assign.target)
-      .or_else(|| expr_sequence_fn(arena, assign.value)),
-    Node::FuncArg(arg) => arg
-      .default
-      .and_then(|expr| expr_sequence_fn(arena, expr)),
+    Node::Assign(assign) => {
+      expr_sequence_fn(arena, assign.target).or_else(|| expr_sequence_fn(arena, assign.value))
+    }
+    Node::FuncArg(arg) => arg.default.and_then(|expr| expr_sequence_fn(arena, expr)),
     Node::Cte(cte) => stmt_sequence_fn(arena, cte.query),
     _ => None,
   }
@@ -249,8 +248,9 @@ fn set_sequence_fn(arena: &AstArena<'_>, set: &SetExpr) -> Option<&'static str> 
       .or_else(|| core.having.and_then(|expr| expr_sequence_fn(arena, expr)))
       .or_else(|| node_list_sequence_fn(arena, core.window_li))
       .or_else(|| core.qualify.and_then(|expr| expr_sequence_fn(arena, expr))),
-    SetExpr::SetOp { left, right, .. } => node_sequence_fn(arena, *left)
-      .or_else(|| node_sequence_fn(arena, *right)),
+    SetExpr::SetOp { left, right, .. } => {
+      node_sequence_fn(arena, *left).or_else(|| node_sequence_fn(arena, *right))
+    }
     SetExpr::Values { row_li, .. } => node_list_sequence_fn(arena, *row_li),
     SetExpr::Paren { query, .. } => stmt_sequence_fn(arena, *query),
   }
@@ -356,8 +356,9 @@ fn expr_sequence_fn(arena: &AstArena<'_>, id: ExprAstId) -> Option<&'static str>
       .or_else(|| query.and_then(|stmt_id| stmt_sequence_fn(arena, stmt_id))),
     Expr::Row { element_li, .. } => node_list_sequence_fn(arena, *element_li),
     Expr::Subquery { query, .. } | Expr::Exists { query, .. } => stmt_sequence_fn(arena, *query),
-    Expr::AtTimeZone { expr, zone, .. } => expr_sequence_fn(arena, *expr)
-      .or_else(|| zone.and_then(|expr| expr_sequence_fn(arena, expr))),
+    Expr::AtTimeZone { expr, zone, .. } => {
+      expr_sequence_fn(arena, *expr).or_else(|| zone.and_then(|expr| expr_sequence_fn(arena, expr)))
+    }
   }
 }
 

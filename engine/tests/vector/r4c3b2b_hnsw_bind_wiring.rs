@@ -347,19 +347,18 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
       let base_end = strinc(&base_prefix).ok_or("index prefix has no end")?;
       let packed_base = codec.pack_range(&base_prefix, &base_end);
       let graph_key_li: Vec<Vec<u8>> = cluster
-        .scan_range(&packed_base.start, &packed_base.end, cluster.tso_one(), 10_000)
+        .scan_range(
+          &packed_base.start,
+          &packed_base.end,
+          cluster.tso_one(),
+          10_000,
+        )
         .into_iter()
-        .filter_map(|(key, _)| {
-          codec
-            .strip_key(&key)
-            .ok()
-            .map(|logical| logical.to_vec())
-        })
+        .filter_map(|(key, _)| codec.strip_key(&key).ok().map(|logical| logical.to_vec()))
         .collect();
       raw_delete_li(&cluster, &codec, &graph_key_li)?;
 
-      let db_prefix =
-        anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
+      let db_prefix = anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
       // Legacy `(start_ts, seq)` marker key with an old layout payload.
       let mut legacy_key = db_prefix.clone();
       legacy_key.extend_from_slice(&101_u64.to_be_bytes());

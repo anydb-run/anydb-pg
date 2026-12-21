@@ -7,9 +7,9 @@ use crate::{
   error::{Error, Result},
   source::REPL_SOURCE_TAG,
   subscriber::decode::{
-    InboundRelation, InboundRow, InboundSink, InboundValue, check_old_width, check_width, key_row,
-    key_row_from_old, identity_index_li, relation_column, row_from_tuple, row_from_value_li,
-    tuple_value_li,
+    InboundRelation, InboundRow, InboundSink, InboundValue, check_old_width, check_width,
+    identity_index_li, key_row, key_row_from_old, relation_column, row_from_tuple,
+    row_from_value_li, tuple_value_li,
   },
 };
 

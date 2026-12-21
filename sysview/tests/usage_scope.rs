@@ -2,7 +2,8 @@
 
 use anydb_base::{DatabaseId, OrgId, OwnedDatum};
 use anydb_pg_sysview::{
-  MetaSource, UsageBucket, UsageCounter, UsageOrgSummary, UsageSnapshot, UsageUserSummary,
+  Lookup, MetaSource, UsageBucket, UsageCounter, UsageDbSummary, UsageOrgSummary, UsageSnapshot,
+  UsageUserSummary, VirtualSysTableScan, relation_in,
 };
 use ihash::HashMap;
 
@@ -12,7 +13,7 @@ mod scope_base;
 use scope_base::{DatumExt, column, multi_db_source, org_admin_ctx, row_li_for};
 
 #[test]
-fn org_usage_aggregates_every_database() {
+fn org_usage_consumes_materialized_summary_only() {
   let source = multi_db_source();
   let mut ctx = org_admin_ctx();
   ctx.usage = UsageSnapshot {
@@ -20,20 +21,29 @@ fn org_usage_aggregates_every_database() {
       UsageCounter {
         org_id: OrgId::new(1),
         db_id: DatabaseId::new(1),
-        storage_byte: 1_000_000,
-        read_row_cnt: 10,
-        write_row_cnt: 3,
+        storage_byte: 9_999_999,
+        read_row_cnt: 999,
+        write_row_cnt: 999,
         ..UsageCounter::default()
       },
       UsageCounter {
         org_id: OrgId::new(1),
         db_id: DatabaseId::new(2),
-        storage_byte: 2_000_000,
-        read_row_cnt: 20,
-        write_row_cnt: 4,
+        storage_byte: 9_999_999,
         ..UsageCounter::default()
       },
     ],
+    org_summary_li: vec![UsageOrgSummary {
+      org_id: OrgId::new(1),
+      db_cnt: 2,
+      table_cnt: 2,
+      data_byte: 2_500_000,
+      meta_byte: 400_000,
+      org_meta_byte: 100_000,
+      read_row_cnt: 30,
+      write_row_cnt: 7,
+      ..UsageOrgSummary::default()
+    }],
     ..UsageSnapshot::default()
   };
   let row_li = row_li_for("pg_catalog", "pg_stat_org_usage", &source, &ctx);
@@ -53,6 +63,18 @@ fn org_usage_aggregates_every_database() {
   );
   assert_eq!(
     row[column("pg_catalog", "pg_stat_org_usage", "storage_byte")],
+    OwnedDatum::Int8(2_500_000)
+  );
+  assert_eq!(
+    row[column("pg_catalog", "pg_stat_org_usage", "data_bytes")],
+    OwnedDatum::Int8(2_500_000)
+  );
+  assert_eq!(
+    row[column("pg_catalog", "pg_stat_org_usage", "meta_bytes")],
+    OwnedDatum::Int8(400_000)
+  );
+  assert_eq!(
+    row[column("pg_catalog", "pg_stat_org_usage", "total_bytes")],
     OwnedDatum::Int8(3_000_000)
   );
   assert_eq!(
@@ -149,6 +171,22 @@ fn current_view_reports_raw_counters_for_scoped_database() {
   let source = multi_db_source();
   let mut ctx = org_admin_ctx();
   ctx.usage = UsageSnapshot {
+    db_summary_li: vec![
+      UsageDbSummary {
+        org_id: OrgId::new(1),
+        db_id: DatabaseId::new(1),
+        data_byte: 600_000,
+        meta_byte: 400_000,
+        ..UsageDbSummary::default()
+      },
+      UsageDbSummary {
+        org_id: OrgId::new(2),
+        db_id: DatabaseId::new(1),
+        data_byte: 800_000,
+        meta_byte: 200_000,
+        ..UsageDbSummary::default()
+      },
+    ],
     current_li: vec![
       UsageCounter {
         org_id: OrgId::new(1),
@@ -172,11 +210,104 @@ fn current_view_reports_raw_counters_for_scoped_database() {
   let row_li = row_li_for("pg_catalog", "pg_billing_current", &source, &ctx);
   assert_eq!(row_li.len(), 2);
   let storage = column("pg_catalog", "pg_billing_current", "storage_byte");
+  let total = column("pg_catalog", "pg_billing_current", "total_bytes");
   let read_cnt = column("pg_catalog", "pg_billing_current", "read_row_cnt");
   let write_cnt = column("pg_catalog", "pg_billing_current", "write_row_cnt");
-  assert_eq!(row_li[0][storage], OwnedDatum::Int8(1_000_000));
+  assert_eq!(row_li[0][storage], OwnedDatum::Int8(600_000));
+  assert_eq!(row_li[0][total], OwnedDatum::Int8(1_000_000));
   assert_eq!(row_li[0][read_cnt], OwnedDatum::Int8(7));
   assert_eq!(row_li[0][write_cnt], OwnedDatum::Int8(3));
+}
+
+#[test]
+fn user_usage_month_hours_follow_calendar_month() {
+  let source = multi_db_source();
+  let mut ctx = org_admin_ctx();
+  for (now_ts, month_hours) in [(1_739_577_600_i64, 672_i64), (1_741_996_800_i64, 744_i64)] {
+    ctx.now_ts = now_ts;
+    ctx.usage = UsageSnapshot {
+      user_summary_li: vec![UsageUserSummary {
+        org_id: OrgId::new(1),
+        user_id: 7,
+        user_name: String::from("alice"),
+        data_byte: 1_073_741_824,
+        byte_hour: u128::from(1_073_741_824_u64) * u128::from(month_hours as u64),
+        ..UsageUserSummary::default()
+      }],
+      ..UsageSnapshot::default()
+    };
+    let row = &row_li_for("pg_catalog", "pg_stat_user_usage", &source, &ctx)[0];
+    let gib = &row[column("pg_catalog", "pg_stat_user_usage", "storage_gib_month")];
+    let OwnedDatum::Float8(gib) = gib else {
+      panic!("storage_gib_month must be float8");
+    };
+    assert!((gib - 1.0).abs() < 1e-12, "expected 1 GiB month, got {gib}");
+  }
+}
+
+#[test]
+fn billing_views_stream_one_row_chunks() {
+  let source = multi_db_source();
+  let now: i64 = 1_700_000_000;
+  let day = now.div_euclid(86_400) * 86_400;
+  let mut ctx = org_admin_ctx();
+  ctx.usage = UsageSnapshot {
+    current_li: vec![UsageCounter {
+      org_id: OrgId::new(1),
+      db_id: DatabaseId::new(1),
+      storage_byte: 1_000_000,
+      read_row_cnt: 7,
+      write_row_cnt: 3,
+      ..UsageCounter::default()
+    }],
+    bucket_li: vec![
+      UsageBucket {
+        org_id: OrgId::new(1),
+        db_id: DatabaseId::new(1),
+        bucket_start: day,
+        storage_byte: 11,
+        read_row_cnt: 1,
+        write_row_cnt: 5,
+        ..UsageBucket::default()
+      },
+      UsageBucket {
+        org_id: OrgId::new(1),
+        db_id: DatabaseId::new(1),
+        bucket_start: day + 3_600,
+        storage_byte: 12,
+        read_row_cnt: 2,
+        write_row_cnt: 6,
+        ..UsageBucket::default()
+      },
+      UsageBucket {
+        org_id: OrgId::new(1),
+        db_id: DatabaseId::new(2),
+        bucket_start: day,
+        storage_byte: 21,
+        read_row_cnt: 3,
+        write_row_cnt: 7,
+        ..UsageBucket::default()
+      },
+    ],
+    ..UsageSnapshot::default()
+  };
+  for name in [
+    "pg_stat_org_usage",
+    "pg_stat_database_usage",
+    "pg_billing_current",
+    "pg_billing_usage_hourly",
+    "pg_billing_usage_daily",
+  ] {
+    let spec = relation_in("pg_catalog", name).expect("billing view");
+    let materialized = VirtualSysTableScan::new(spec, &source, &ctx, Lookup::none()).collect();
+    let mut scan = VirtualSysTableScan::new(spec, &source, &ctx, Lookup::none());
+    let mut streamed = Vec::new();
+    while let Some(chunk) = scan.next_chunk(1) {
+      assert_eq!(chunk.len(), 1, "{name} emits one row per chunk");
+      streamed.extend(chunk);
+    }
+    assert_eq!(streamed, materialized, "{name} preserves row order");
+  }
 }
 
 #[test]
@@ -238,7 +369,10 @@ fn user_usage_hides_other_users_for_database_scope() {
   let source = multi_db_source();
   let mut ctx = org_admin_ctx();
   ctx.session = ctx.session.clone().with_user_id(7);
-  ctx.session = ctx.session.clone().with_scope(anydb_base::RoleScope::DatabaseScoped);
+  ctx.session = ctx
+    .session
+    .clone()
+    .with_scope(anydb_base::RoleScope::DatabaseScoped);
   ctx.usage = UsageSnapshot {
     user_summary_li: vec![
       UsageUserSummary {

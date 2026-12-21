@@ -13,10 +13,11 @@ use std::rc::Rc;
 
 use anydb_base::{BoundedLru, DatabaseId, OrgId, RoleId, SingleFlight};
 use anydb_catalog::DatabaseMeta;
+use anydb_kv::KvClient;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
 
-use super::{OrgSnapshot, TableAclGrant, normalize_db_name};
+use super::{EngineCtx, OrgSnapshot, TableAclGrant, normalize_db_name};
 
 /// Default maximum entry count retained in one worker core's `org_cache`.
 pub const DEFAULT_ORG_CACHE_ENTRY_CAP: usize = 16_384;
@@ -112,6 +113,7 @@ pub(crate) struct PgObserved {
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 enum OrgCacheKey {
   SysOrg(OrgId),
+  PgRoleSnapshot(OrgId, RoleId),
   PgDb(OrgId, DatabaseId),
   PgRoleDefault(OrgId, RoleId, Option<DatabaseId>),
 }
@@ -120,6 +122,7 @@ enum OrgCacheKey {
 #[derive(Clone)]
 enum OrgCacheVal {
   SysOrg(Rc<OrgSnapshot>),
+  PgRoleSnapshot(Rc<OrgSnapshot>),
   PgDb(Rc<PgDbAuth>),
   PgRoleDefault(Rc<PgRoleDefault>),
 }
@@ -129,6 +132,7 @@ impl OrgCacheVal {
   fn byte_cnt(&self) -> usize {
     match self {
       Self::SysOrg(snapshot) => snapshot.byte_cnt(),
+      Self::PgRoleSnapshot(snapshot) => snapshot.byte_cnt(),
       Self::PgDb(db) => db.byte_cnt,
       Self::PgRoleDefault(entry) => entry.byte_cnt,
     }
@@ -141,6 +145,7 @@ pub(crate) struct OrgAuthCache {
   lru: BoundedLru<OrgCacheKey, OrgCacheVal>,
   frozen_lru: BoundedLru<(OrgId, LocalHipStr<'static>), FrozenEntry>,
   pub(crate) sys_flight: Rc<SingleFlight<OrgId>>,
+  pub(crate) role_flight: Rc<SingleFlight<(OrgId, RoleId)>>,
   pg_name_index: HashMap<(OrgId, LocalHipStr<'static>), DatabaseId>,
   max_entry_cnt: usize,
   max_byte_cnt: usize,
@@ -164,6 +169,7 @@ impl OrgAuthCache {
       lru: BoundedLru::with_capacity_clamped(max_entry_cnt.max(1)),
       frozen_lru: BoundedLru::with_const_cap::<FROZEN_CACHE_CAP>(),
       sys_flight: Rc::new(SingleFlight::new()),
+      role_flight: Rc::new(SingleFlight::new()),
       pg_name_index: HashMap::default(),
       max_entry_cnt,
       max_byte_cnt,
@@ -204,7 +210,13 @@ impl OrgAuthCache {
   #[inline]
   pub(crate) fn set_frozen(&self, org_id: OrgId, login: &str, frozen: bool, cur_gen: u64) {
     let key = (org_id, LocalHipStr::from(login));
-    let _ = self.frozen_lru.insert(key, FrozenEntry { frozen, epoch: cur_gen });
+    let _ = self.frozen_lru.insert(
+      key,
+      FrozenEntry {
+        frozen,
+        epoch: cur_gen,
+      },
+    );
   }
 
   /// Captures the `_sys` generation of `org_id` prior to an async load.
@@ -264,6 +276,21 @@ impl OrgAuthCache {
     }
   }
 
+  /// Reads a resident scoped PG role snapshot and refreshes LRU recency.
+  pub(crate) fn get_pg_role_snapshot(
+    &self,
+    org_id: OrgId,
+    role_id: RoleId,
+  ) -> Option<Rc<OrgSnapshot>> {
+    match self
+      .lru
+      .get(&OrgCacheKey::PgRoleSnapshot(org_id, role_id))?
+    {
+      OrgCacheVal::PgRoleSnapshot(snapshot) => Some(snapshot),
+      _ => None,
+    }
+  }
+
   /// Reads a resident `_pg` single-database entry by identifier and refreshes recency.
   pub(crate) fn get_pg_db_by_id(&self, org_id: OrgId, db_id: DatabaseId) -> Option<Rc<PgDbAuth>> {
     match self.lru.get(&OrgCacheKey::PgDb(org_id, db_id))? {
@@ -315,8 +342,24 @@ impl OrgAuthCache {
     if !self.is_sys_fresh(observed) {
       return false;
     }
-    self.insert_entry(OrgCacheKey::SysOrg(org_id), OrgCacheVal::SysOrg(snapshot));
-    true
+    self.insert_entry(OrgCacheKey::SysOrg(org_id), OrgCacheVal::SysOrg(snapshot))
+  }
+
+  /// Installs a scoped PG role snapshot if its pre-read observation is current.
+  pub(crate) fn insert_pg_role_snapshot_if_fresh(
+    &mut self,
+    org_id: OrgId,
+    role_id: RoleId,
+    snapshot: Rc<OrgSnapshot>,
+    observed: SysObserved,
+  ) -> bool {
+    if !self.is_sys_fresh(observed) {
+      return false;
+    }
+    self.insert_entry(
+      OrgCacheKey::PgRoleSnapshot(org_id, role_id),
+      OrgCacheVal::PgRoleSnapshot(snapshot),
+    )
   }
 
   /// Installs a `_pg` database entry if its pre-read observation is still current.
@@ -330,8 +373,7 @@ impl OrgAuthCache {
       return false;
     }
     let db_id = entry.meta.db_id;
-    self.insert_entry(OrgCacheKey::PgDb(org_id, db_id), OrgCacheVal::PgDb(entry));
-    true
+    self.insert_entry(OrgCacheKey::PgDb(org_id, db_id), OrgCacheVal::PgDb(entry))
   }
 
   /// Installs a `_pg` startup-role entry if its pre-read observation is still current.
@@ -349,14 +391,31 @@ impl OrgAuthCache {
     self.insert_entry(
       OrgCacheKey::PgRoleDefault(observed.org_id, role_id, scope_db),
       OrgCacheVal::PgRoleDefault(entry),
-    );
-    true
+    )
   }
 
   /// Invalidates only the `_sys` domain of `org_id`, leaving `_pg` entries intact.
   pub(crate) fn invalidate_sys_org(&mut self, org_id: OrgId) {
     Self::bump_gen_map(&mut self.sys_gen_map, &mut self.sys_clear_gen, org_id);
-    self.remove_key(&OrgCacheKey::SysOrg(org_id));
+    let removed_li = self.lru.remove_where(|key, _| {
+      matches!(
+        key,
+        OrgCacheKey::SysOrg(tid) | OrgCacheKey::PgRoleSnapshot(tid, _) if *tid == org_id
+      )
+    });
+    for (key, val) in removed_li {
+      self.unlink_entry(&key, &val);
+    }
+  }
+
+  /// Drops every cached scoped PG role snapshot of `org_id`, leaving `_sys` intact.
+  pub(crate) fn evict_pg_role_snapshots_org(&mut self, org_id: OrgId) {
+    let removed_li = self
+      .lru
+      .remove_where(|key, _| matches!(key, OrgCacheKey::PgRoleSnapshot(tid, _) if *tid == org_id));
+    for (key, val) in removed_li {
+      self.unlink_entry(&key, &val);
+    }
   }
 
   /// Invalidates only one `_pg` database of `org_id`, leaving `_sys` intact.
@@ -387,6 +446,7 @@ impl OrgAuthCache {
       matches!(
         key,
         OrgCacheKey::SysOrg(tid)
+          | OrgCacheKey::PgRoleSnapshot(tid, _)
           | OrgCacheKey::PgDb(tid, _)
           | OrgCacheKey::PgRoleDefault(tid, _, _)
           if *tid == org_id
@@ -420,8 +480,17 @@ impl OrgAuthCache {
     *epoch = epoch.saturating_add(1);
   }
 
+  /// Replaces cache limits after clearing all entries for a regression test.
+  pub(crate) fn replace_limits_for_test(&mut self, max_entry_cnt: usize, max_byte_cnt: usize) {
+    self.clear_all();
+    self.max_entry_cnt = max_entry_cnt;
+    self.max_byte_cnt = max_byte_cnt;
+  }
+
   /// Inserts one entry while enforcing both `max_entry_cnt` and `max_byte_cnt`.
-  fn insert_entry(&mut self, key: OrgCacheKey, val: OrgCacheVal) {
+  ///
+  /// Returns whether the entry is resident after the insert attempt.
+  fn insert_entry(&mut self, key: OrgCacheKey, val: OrgCacheVal) -> bool {
     self.remove_key(&key);
     if let (OrgCacheKey::PgDb(org_id, db_id), OrgCacheVal::PgDb(db)) = (&key, &val) {
       let norm = LocalHipStr::from(normalize_db_name(db.meta.name.as_str()));
@@ -433,7 +502,7 @@ impl OrgAuthCache {
     }
     let add_bytes = val.byte_cnt();
     if self.max_entry_cnt == 0 || add_bytes > self.max_byte_cnt {
-      return;
+      return false;
     }
     self.evict_to_fit(1, add_bytes);
     if let Some((evicted_key, evicted_val)) = self.lru.insert(key.clone(), val.clone()) {
@@ -444,6 +513,7 @@ impl OrgAuthCache {
       let norm = LocalHipStr::from(normalize_db_name(db.meta.name.as_str()));
       self.pg_name_index.insert((*org_id, norm), *db_id);
     }
+    true
   }
 
   /// Evicts LRU tail entries until adding `(add_entry, add_bytes)` fits both limits.
@@ -477,5 +547,28 @@ impl OrgAuthCache {
         self.pg_name_index.remove(&name_key);
       }
     }
+  }
+}
+
+impl<B: KvClient> EngineCtx<B> {
+  /// Overrides the org auth cache limits for integration tests.
+  #[doc(hidden)]
+  pub fn set_org_cache_limits_for_test(&self, max_entry_cnt: usize, max_byte_cnt: usize) {
+    self
+      .inval
+      .org_cache
+      .borrow_mut()
+      .replace_limits_for_test(max_entry_cnt, max_byte_cnt);
+  }
+
+  /// Reports whether one scoped role snapshot is resident in the org cache.
+  #[doc(hidden)]
+  pub fn has_pg_role_snapshot_for_test(&self, org_id: OrgId, role_id: RoleId) -> bool {
+    self
+      .inval
+      .org_cache
+      .borrow()
+      .get_pg_role_snapshot(org_id, role_id)
+      .is_some()
   }
 }

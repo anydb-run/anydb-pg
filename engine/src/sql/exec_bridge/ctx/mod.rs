@@ -1,10 +1,12 @@
 //! Execution context, query compilation and scan DAG planning.
 
-use core::{cell::{Cell, OnceCell}, mem::size_of};
+use core::{
+  cell::{Cell, OnceCell},
+  mem::size_of,
+};
 use std::{env, fs, path::PathBuf, rc::Rc};
 
 use anydb_base::{MemTracker, core_mem_tracker_or_init, next_mem_query_id};
-
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_pg_sysview::{GucWrite, SequenceState};
 use anydb_plan::opt::ReorderReport;

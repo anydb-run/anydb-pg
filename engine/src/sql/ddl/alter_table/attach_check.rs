@@ -406,7 +406,10 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
     // GIN and HNSW families are shared by physical prefix on the parent, so a
     // child index descriptor must carry the parent index id that owns those
     // rows instead of the freshly allocated child-only id.
-    if matches!(child_idx.kind, IndexKind::Gin { .. } | IndexKind::Hnsw { .. }) {
+    if matches!(
+      child_idx.kind,
+      IndexKind::Gin { .. } | IndexKind::Hnsw { .. }
+    ) {
       let Some(parent_idx) = parent_meta.index_li.iter().find(|parent_idx| {
         index_signature_matches(parent_meta, &meta_snapshot, parent_idx, &child_idx)
       }) else {
@@ -490,7 +493,7 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
                 call,
                 target: HnswBuildTarget {
                   phys_table_id: parent_meta.phys_table_id,
-                      },
+                },
               },
             },
           )

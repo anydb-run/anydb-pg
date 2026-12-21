@@ -5,11 +5,7 @@
 //! matching decoder turns each `CopyData` payload into typed rows as it
 //! arrives, keeping only a partial record across messages.
 
-use core::{
-  cell::RefCell,
-  future::Future,
-  mem::size_of,
-};
+use core::{cell::RefCell, future::Future, mem::size_of};
 use std::{collections::VecDeque, rc::Rc, time::Instant};
 
 use anydb_base::{Datum, OwnedDatum, SqlDecimal};

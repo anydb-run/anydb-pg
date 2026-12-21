@@ -46,8 +46,12 @@ pub(in crate::sql::ddl) struct ValidatedRefSpec {
 /// Validated inline constraint ready to run row checks and attach to metadata.
 #[derive(Clone)]
 pub(in crate::sql::ddl) enum ValidatedColConstraint {
-  Unique { name: Option<String> },
-  PrimaryKey { name: Option<String> },
+  Unique {
+    name: Option<String>,
+  },
+  PrimaryKey {
+    name: Option<String>,
+  },
   Check {
     name: Option<String>,
     expr_sql: String,
@@ -189,7 +193,13 @@ pub(super) async fn precheck_metadata_col_constraints<B: KvClient>(
         }
       }
       ValidatedColConstraint::PrimaryKey { name } => {
-        check_pk_rows(&synth_meta, &synth_store, col, name.as_deref(), &row_with_col_li)?;
+        check_pk_rows(
+          &synth_meta,
+          &synth_store,
+          col,
+          name.as_deref(),
+          &row_with_col_li,
+        )?;
       }
       ValidatedColConstraint::Check { name, expr_sql } => {
         check_expr_rows(
@@ -259,14 +269,8 @@ pub(super) async fn materialize_col_constraints<B: KvClient>(
         new_index.unique = true;
         new_index.state = IndexState::Public;
         if !row_with_col_li.is_empty() {
-          backfill_inline_unique_index(
-            env,
-            &embed.meta,
-            &store,
-            &new_index,
-            &row_with_col_li,
-          )
-          .await?;
+          backfill_inline_unique_index(env, &embed.meta, &store, &new_index, &row_with_col_li)
+            .await?;
           rollback
             .created_index_li
             .push((embed.meta.table_id, new_index.index_id));
@@ -309,7 +313,11 @@ pub(super) async fn materialize_col_constraints<B: KvClient>(
             env.auth,
             &embed.meta,
             None,
-            &format!("{}_{}_not_null", embed.meta.name.as_str(), col.name.as_str()),
+            &format!(
+              "{}_{}_not_null",
+              embed.meta.name.as_str(),
+              col.name.as_str()
+            ),
             false,
           )?;
           let nn_oid = env
@@ -343,7 +351,15 @@ pub(super) async fn materialize_col_constraints<B: KvClient>(
               c.state = SchemaState::Public;
             }
           });
-          rekey_for_new_pk(env, &old_meta, &store, &new_meta, col.col_id, &row_with_col_li).await?;
+          rekey_for_new_pk(
+            env,
+            &old_meta,
+            &store,
+            &new_meta,
+            col.col_id,
+            &row_with_col_li,
+          )
+          .await?;
           rollback.rekeyed_li.push((old_meta, new_meta));
         } else {
           embed.meta.constraint_li.push(pk_con);
@@ -623,7 +639,8 @@ async fn backfill_inline_unique_index<B: KvClient>(
   let mut txn = SqlTxn::begin(env.engine.backend.clone(), cfg)
     .await
     .map_err(store_diag)?;
-  env.engine
+  env
+    .engine
     .attach_txid_allocator(&mut txn, meta.org_id, meta.db_id);
   for (raw_key, val_li) in row_li {
     let handle = store.decode_row_handle(raw_key).map_err(store_diag)?;
@@ -632,13 +649,12 @@ async fn backfill_inline_unique_index<B: KvClient>(
       .entry(&idx_row, &handle)
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
     {
-      txn
-        .put(&entry.key, &entry.value)
-        .map_err(store_diag)?;
+      txn.put(&entry.key, &entry.value).map_err(store_diag)?;
     }
   }
   let outcome = txn.commit().await.map_err(store_diag)?;
-  env.engine
+  env
+    .engine
     .record_txn_usage(&outcome.usage, env.auth, outcome.commit_ts);
   Ok(())
 }
@@ -659,7 +675,8 @@ async fn rekey_for_new_pk<B: KvClient>(
   let mut txn = SqlTxn::begin(env.engine.backend.clone(), cfg)
     .await
     .map_err(store_diag)?;
-  env.engine
+  env
+    .engine
     .attach_txid_allocator(&mut txn, new_meta.org_id, new_meta.db_id);
   let _ = apply_rekey_in_txn(
     env.engine,
@@ -677,7 +694,8 @@ async fn rekey_for_new_pk<B: KvClient>(
   )
   .await?;
   let outcome = txn.commit().await.map_err(store_diag)?;
-  env.engine
+  env
+    .engine
     .record_txn_usage(&outcome.usage, env.auth, outcome.commit_ts);
   Ok(())
 }

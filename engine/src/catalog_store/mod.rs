@@ -29,17 +29,6 @@ use anydb_runtime::Result;
 use anydb_trigger::TriggerMeta;
 use hipstr::LocalHipStr;
 
-use self::{
-  codec::{
-    DecodedPolicy, DecodedTrigger, decode_policy, decode_seq_entry, decode_trigger,
-    encode_enum_payload, encode_publication_payload,
-    encode_schema_payload, encode_seq_payload, encode_subscription_payload, encode_view_payload,
-  },
-  ext_codec::{
-    DecodedExtPayload, decode_ext_payload, encode_c_func_payload, encode_extension_payload,
-    encode_routine_payload,
-  },
-};
 pub(crate) use self::{
   acl::{
     delete_obj_acl, delete_obj_owner, delete_table_acl_li, load_org_acl_li_at,
@@ -57,6 +46,17 @@ pub(crate) use self::{
     swap_matview_atomic, verify_view_refresh_fence,
   },
   txn::{PutTableGcReq, put_table_with_gc},
+};
+use self::{
+  codec::{
+    DecodedPolicy, DecodedTrigger, decode_policy, decode_seq_entry, decode_trigger,
+    encode_enum_payload, encode_publication_payload, encode_schema_payload, encode_seq_payload,
+    encode_subscription_payload, encode_view_payload,
+  },
+  ext_codec::{
+    DecodedExtPayload, decode_ext_payload, encode_c_func_payload, encode_extension_payload,
+    encode_routine_payload,
+  },
 };
 use crate::{
   engine::{

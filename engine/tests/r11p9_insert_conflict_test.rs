@@ -109,7 +109,11 @@ fn row(value_li: &[i64]) -> InboundRow {
   }
 }
 
-fn new_sink(fx: &Fixture, sync_key: Vec<u8>, state: SubscriptionSyncState) -> EmbedInboundSink<MockTiKvClient> {
+fn new_sink(
+  fx: &Fixture,
+  sync_key: Vec<u8>,
+  state: SubscriptionSyncState,
+) -> EmbedInboundSink<MockTiKvClient> {
   EmbedInboundSink::new(
     InboundSinkStorage {
       backend: fx.engine.backend.clone(),
@@ -139,10 +143,7 @@ async fn load_sync(
     .transpose()
 }
 
-async fn count_rows(
-  fx: &mut Fixture,
-  sql: &str,
-) -> Result<String, Box<dyn error::Error>> {
+async fn count_rows(fx: &mut Fixture, sql: &str) -> Result<String, Box<dyn error::Error>> {
   let rows = run_sql(&mut fx.session, sql).await?;
   Ok(cell_txt(&rows[0], 0))
 }
@@ -203,7 +204,10 @@ fn primary_key_conflict_aborts_without_side_effects_and_retries_once() -> TestRe
       count_rows(&mut fx, "SELECT count(*) FROM t WHERE v = 20").await?,
       "0"
     );
-    assert_eq!(count_rows(&mut fx, "SELECT count(*) FROM t_log").await?, "0");
+    assert_eq!(
+      count_rows(&mut fx, "SELECT count(*) FROM t_log").await?,
+      "0"
+    );
     assert_eq!(
       load_sync(&fx, &key).await?.map(|state| state.applied_lsn),
       None,
@@ -228,7 +232,10 @@ fn primary_key_conflict_aborts_without_side_effects_and_retries_once() -> TestRe
       count_rows(&mut fx, "SELECT count(*) FROM t WHERE v = 10").await?,
       "0"
     );
-    assert_eq!(count_rows(&mut fx, "SELECT count(*) FROM t_log").await?, "1");
+    assert_eq!(
+      count_rows(&mut fx, "SELECT count(*) FROM t_log").await?,
+      "1"
+    );
     assert_eq!(
       load_sync(&fx, &key).await?.map(|state| state.applied_lsn),
       Some(0x20)

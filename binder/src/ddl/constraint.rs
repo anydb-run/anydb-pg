@@ -7,7 +7,10 @@ use anydb_pg_parser::{Constraint, Node, NodeList, Parsed, RefMatch};
 use anydb_plan::{DefaultValue, Error, ForeignKey, Result};
 use hipstr::LocalHipStr;
 
-use super::{Builder, hip, name_text, table::{FkMetaSpec, fk_action, fk_match, ref_schema_of}};
+use super::{
+  Builder, hip, name_text,
+  table::{FkMetaSpec, fk_action, fk_match, ref_schema_of},
+};
 
 /// Result of binding one column's inline constraint list.
 pub(super) struct BoundColumnConstraints {

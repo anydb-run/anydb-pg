@@ -67,7 +67,10 @@ fn service_identifier_is_keyspace_namespaced() {
   let name = service_id(3, 1, 2, 42, 7);
   assert_eq!(name, "anydb_ks3_pg_o1_d2_slot_42_gen_7");
   assert_ne!(service_id(3, 1, 2, 42, 7), service_id(3, 1, 2, 42, 8));
-  assert_eq!(slot_key(1, 2, "slot_a"), anydb_catalog::repl_slot_key(1, 2, "slot_a"));
+  assert_eq!(
+    slot_key(1, 2, "slot_a"),
+    anydb_catalog::repl_slot_key(1, 2, "slot_a")
+  );
   assert_ne!(slot_key(1, 2, "slot_a"), slot_key(1, 2, "slot_a_"));
   assert_eq!(
     anydb_catalog::parse_repl_slot_key(&slot_key(1, 2, "slot_a")),

@@ -1,6 +1,6 @@
 //! DETACH PARTITION action handler.
 
-use anydb_base::{TimeoutBudget, tso_physical_ms};
+use anydb_base::{TimeoutBudget, next_key, tso_physical_ms};
 use anydb_engine_spi::SessionIdentity;
 use anydb_fts::{ShardedGin, TiKvGinStore};
 use anydb_index::Handle;
@@ -9,18 +9,17 @@ use anydb_store::TableStore;
 use super::*;
 use crate::{
   engine::EngineCtx,
-  sql::{
-    dml_host::scan::scan_table_all,
-    exec_bridge::{engine_diag, handle_col, store_diag},
-  },
+  sql::exec_bridge::{engine_diag, handle_col, store_diag},
 };
 
 /// Nodes merged per bounded HNSW cleanup step.
 const HNSW_CLEANUP_FLUSH_BATCH: usize = 256;
+/// Handles scanned and probed per bounded partition purge batch.
+const PURGE_HANDLE_BATCH: u32 = 1_024;
 
 pub(super) async fn detach_partition<B: KvClient>(
   ctx: &DdlCtx<'_, '_, B>,
-  _bridge: Option<&BridgeCtx<'_, B>>,
+  bridge: Option<&BridgeCtx<'_, B>>,
   action: &AlterAction,
   table_name: &str,
   embed: &mut EmbedTable,
@@ -70,30 +69,50 @@ pub(super) async fn detach_partition<B: KvClient>(
   };
   let path = vec![idx];
   let child_table_id = part_dir.root().part_li()[idx].meta.table_id;
-  let child_meta = engine
-    .catalog
-    .dir
-    .borrow()
-    .table_by_id(auth.org_id, auth.db_id, TableId::new(child_table_id))
-    .map(|embed| embed.meta.clone());
-  let mut purge_plan = None;
-  if let Some(child_meta) = &child_meta {
-    purge_plan = engine
-      .prepare_partition_child_shared_purge(auth, child_meta, budget)
-      .await?;
-  }
   let mut host = EmbedPartitionHost::new(
     engine,
     auth.org_id.get(),
     auth.db_id.get(),
     embed.meta.table_id.get(),
   );
+  if let Some(bridge) = bridge {
+    host = host.with_abort(bridge.abort.clone());
+  }
   // The convergence barrier fences on the pending-detach commit TSO, which the
   // partition host records when it commits the transition.
   let fence_ts = 0;
   let mut fsm = begin_detach(&mut host, &mut part_dir, &path, fence_ts, budget)
     .await
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+  match fsm
+    .poll(&host, budget)
+    .await
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?
+  {
+    DetachPoll::Detached => {}
+    DetachPoll::Draining { .. } => {
+      return Err(pg_error(
+        SQLSTATE_LOCK_NOT_AVAILABLE,
+        "partition detach did not converge",
+      ));
+    }
+  }
+  // The fence is effective and every live node has drained. Scan the shared
+  // index handles only now, so rows committed before the fence are included
+  // and later target writes are rejected by PendingDetach.
+  let child_meta = engine
+    .catalog
+    .dir
+    .borrow()
+    .table_by_id(auth.org_id, auth.db_id, TableId::new(child_table_id))
+    .map(|embed| embed.meta.clone());
+  let purge_plan = if let Some(child_meta) = &child_meta {
+    engine
+      .prepare_partition_child_shared_purge(auth, child_meta, budget)
+      .await?
+  } else {
+    None
+  };
   match poll_detach(&mut host, &mut part_dir, &mut fsm, budget)
     .await
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?
@@ -115,9 +134,6 @@ pub(super) async fn detach_partition<B: KvClient>(
       "partition detach did not reach the detached phase",
     ));
   }
-  engine
-    .tier2
-    .store_partition_directory(auth.org_id, auth.db_id, embed.meta.table_id, part_dir);
   // A detached child no longer participates in the parent shared GIN/HNSW
   // families, so its transient child-keyed GIN alias must not keep writing to
   // the parent physical prefix.
@@ -186,22 +202,14 @@ impl<B: KvClient> EngineCtx<B> {
       return Ok(None);
     }
     let target_leaf_li = partition_leaf_meta_li(self, auth, child);
-    let mut handle_li = collect_leaf_handle_li(self, auth, &target_leaf_li, budget).await?;
-    if handle_li.is_empty() {
-      return Ok(None);
-    }
+    let target_ids: ihash::HashSet<TableId> =
+      target_leaf_li.iter().map(|leaf| leaf.table_id).collect();
     let sibling_leaf_li: Vec<TableMeta> = partition_leaf_meta_li(self, auth, &root_meta)
       .into_iter()
-      .filter(|leaf| {
-        !target_leaf_li
-          .iter()
-          .any(|target| target.table_id == leaf.table_id)
-      })
+      .filter(|leaf| !target_ids.contains(&leaf.table_id))
       .collect();
-    if !sibling_leaf_li.is_empty() {
-      let sibling_handle_li = collect_leaf_handle_li(self, auth, &sibling_leaf_li, budget).await?;
-      handle_li.retain(|handle| !sibling_handle_li.contains(handle));
-    }
+    let handle_li =
+      collect_survivor_handle_li(self, &target_leaf_li, &sibling_leaf_li, budget).await?;
     if handle_li.is_empty() {
       return Ok(None);
     }
@@ -337,21 +345,78 @@ fn partition_leaf_meta_li<B: KvClient>(
   out
 }
 
-/// Scans all row handles of the given leaf descriptors.
-async fn collect_leaf_handle_li<B: KvClient>(
+/// Scans target leaf handles in bounded pages and drops handles also present in
+/// any sibling leaf, probing only the current page against sibling row keys.
+async fn collect_survivor_handle_li<B: KvClient>(
   engine: &EngineCtx<B>,
-  _auth: &SessionIdentity,
-  leaf_li: &[TableMeta],
+  target_leaf_li: &[TableMeta],
+  sibling_leaf_li: &[TableMeta],
   budget: TimeoutBudget,
 ) -> PgResult<Vec<Handle>> {
-  let mut handle_li = Vec::new();
-  for leaf in leaf_li {
+  let mut sibling_store_li = Vec::with_capacity(sibling_leaf_li.len());
+  for sibling in sibling_leaf_li {
+    sibling_store_li
+      .push(TableStore::new(sibling.clone(), handle_col(sibling)).map_err(store_diag)?);
+  }
+  let mut seen: HashSet<Handle> = HashSet::default();
+  let mut survivor_li = Vec::new();
+  for leaf in target_leaf_li {
     let store = TableStore::new(leaf.clone(), handle_col(leaf)).map_err(store_diag)?;
-    let mut txn = engine.begin_aux_txn(budget).await.map_err(engine_diag)?;
-    let row_li = scan_table_all(&mut txn, &store, &[]).await?;
-    for (raw_key, _) in row_li {
-      handle_li.push(store.decode_row_handle(&raw_key).map_err(store_diag)?);
+    let prefix = store.row_prefix();
+    let mut cursor = None;
+    loop {
+      let mut txn = engine.begin_aux_txn(budget).await.map_err(engine_diag)?;
+      let page_li = store
+        .scan_raw_dir(
+          &mut txn,
+          (cursor.as_deref(), None),
+          PURGE_HANDLE_BATCH,
+          false,
+        )
+        .await
+        .map_err(store_diag)?;
+      let page_len = page_li.len();
+      let mut page_handle_li = Vec::with_capacity(page_len);
+      for (raw_key, _) in &page_li {
+        page_handle_li.push(store.decode_row_handle(raw_key).map_err(store_diag)?);
+      }
+      for sibling in &sibling_store_li {
+        if page_handle_li.is_empty() {
+          break;
+        }
+        let key_li: Vec<Vec<u8>> = page_handle_li
+          .iter()
+          .map(|handle| sibling.row_key(handle))
+          .collect();
+        let raw_li = txn.batch_get(&key_li).await.map_err(store_diag)?;
+        let mut keep_li = Vec::with_capacity(page_handle_li.len());
+        for (handle, raw_opt) in page_handle_li.into_iter().zip(raw_li) {
+          if raw_opt.is_none() {
+            keep_li.push(handle);
+          }
+        }
+        page_handle_li = keep_li;
+      }
+      for handle in page_handle_li {
+        if seen.insert(handle.clone()) {
+          survivor_li.push(handle);
+        }
+      }
+      drop(txn);
+      if page_len < PURGE_HANDLE_BATCH as usize {
+        break;
+      }
+      let Some((last_key, _)) = page_li.last() else {
+        break;
+      };
+      let Some(handle_suffix) = last_key.strip_prefix(prefix.as_slice()) else {
+        return Err(pg_error(
+          SQLSTATE_INTERNAL_ERROR,
+          "partition purge row key prefix mismatch",
+        ));
+      };
+      cursor = Some(next_key(handle_suffix));
     }
   }
-  Ok(handle_li)
+  Ok(survivor_li)
 }

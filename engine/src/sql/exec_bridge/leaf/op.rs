@@ -8,7 +8,6 @@ use super::*;
 /// Closure-backed builder that forwards the correlated outer stack.
 pub(super) struct LeafFn<F, G, H> {
   // Fields are shared with the parent leaf module constructor.
-
   pub(super) f: F,
   pub(super) pk_f: G,
   pub(super) exists_agg_f: H,
@@ -21,7 +20,11 @@ where
   F: FnMut(&PlanRef<'_>, PlanId, LeafOuter<'_>, &Rc<PlanIr>) -> ExecResult<Option<Box<PhysExec<B>>>>
     + 'static,
   G: FnMut(&PlanRef<'_>, PlanId) -> ExecResult<Option<PkScanPart<B>>> + 'static,
-  H: FnMut(&PlanRef<'_>, PlanId, &ExistsPartialAggSpec) -> ExecResult<Option<ExistsPartialAggLeaf<B>>>
+  H: FnMut(
+      &PlanRef<'_>,
+      PlanId,
+      &ExistsPartialAggSpec,
+    ) -> ExecResult<Option<ExistsPartialAggLeaf<B>>>
     + 'static,
 {
   fn build_leaf(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<Box<PhysExec<B>>>> {

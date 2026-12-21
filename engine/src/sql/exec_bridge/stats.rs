@@ -130,13 +130,10 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
   let mut loaded = LoadedStats::default();
   let mut miss_idx_li: Vec<usize> = Vec::new();
   for (idx, (meta, key)) in meta_li.iter().zip(table_key_li.iter()).enumerate() {
-    if lease_live
-      && let Some(stats_opt) = stats_cache.get_if_version_fresh(key, meta.table_version)
+    if lease_live && let Some(stats_opt) = stats_cache.get_if_version_fresh(key, meta.table_version)
     {
       if let Some(stats) = stats_opt {
-        loaded
-          .table_catalog_map
-          .insert(meta.table_id, stats);
+        loaded.table_catalog_map.insert(meta.table_id, stats);
       }
       continue;
     }
@@ -178,9 +175,7 @@ pub(super) async fn load_stats_catalog<B: KvClient>(
     let key = &table_key_li[idx];
     if let Some(stats_opt) = stats_cache.get_if_fresh(key, meta.table_version, raw_opt.as_deref()) {
       if let Some(stats) = stats_opt {
-        loaded
-          .table_catalog_map
-          .insert(meta.table_id, stats);
+        loaded.table_catalog_map.insert(meta.table_id, stats);
       }
       continue;
     }
@@ -332,12 +327,8 @@ pub(super) fn optimize_plan_with_stats<B: KvClient>(
   stats: &LoadedStats,
   meta_map: &HashMap<TableId, TableMeta>,
 ) -> ReorderReport {
-  let report = OptimizerPipeline::optimize_full(
-    plan,
-    dialect_policy::<PgDialect>(),
-    stats,
-    Some(meta_map),
-  );
+  let report =
+    OptimizerPipeline::optimize_full(plan, dialect_policy::<PgDialect>(), stats, Some(meta_map));
   if report.changed {
     narrow_after_reorder(ctx, plan);
   }
@@ -375,16 +366,13 @@ pub(super) async fn optimize_query_plan<B: KvClient>(
   } else {
     HashMap::new()
   };
-  let has_indexed_scan = meta_map
-    .values()
-    .any(|meta| !meta.index_li.is_empty());
+  let has_indexed_scan = meta_map.values().any(|meta| !meta.index_li.is_empty());
   if !has_join && !has_indexed_scan {
     if !has_logical {
       return Ok((plan_rc, ReorderReport::default(), None));
     }
     let mut opt_plan = (*plan_rc).clone();
-    let changed =
-      OptimizerPipeline::optimize_logical(&mut opt_plan, dialect_policy::<PgDialect>());
+    let changed = OptimizerPipeline::optimize_logical(&mut opt_plan, dialect_policy::<PgDialect>());
     return if changed {
       Ok((Rc::new(opt_plan), ReorderReport::default(), None))
     } else {

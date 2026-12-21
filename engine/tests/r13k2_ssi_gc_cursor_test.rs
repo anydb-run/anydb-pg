@@ -20,8 +20,8 @@ use anydb_kv::{
   KvResult, ReadMode, Route, ScanReq,
   rpc::{
     BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq,
-    PessimisticResp, PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
+    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
+    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
   },
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient, PairLi, ValueLi};
@@ -191,7 +191,10 @@ impl KvClient for TraceKvClient {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -272,16 +275,16 @@ async fn write_epoch_key(
   Ok(key)
 }
 
-async fn template_table_meta(
-  cfg: &AnyDbConfig,
-) -> Result<TableMeta, Box<dyn error::Error>> {
+async fn template_table_meta(cfg: &AnyDbConfig) -> Result<TableMeta, Box<dyn error::Error>> {
   let (engine, _) = support::engine_parts(cfg)?;
   let engine = Rc::new(engine);
   let (org, db, role) = engine
     .seed("tmpl", "tmpl_db", "admin", TimeoutCeiling::default())
     .await?;
-  let mut session =
-    EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org.clone(), db.clone(), role).identity);
+  let mut session = EmbedSqlSession::new(
+    Rc::clone(&engine),
+    auth_lookup(org.clone(), db.clone(), role).identity,
+  );
   let abort = AbortSource::new();
   session
     .execute_simple(
@@ -427,7 +430,10 @@ fn single_large_table_spans_ticks_without_rescanning() -> TestResult {
       .epoch_cursor
       .clone();
     assert!(!paused_epoch.is_empty());
-    assert_eq!(scans_1.iter().filter(|key| key.starts_with(&head)).count(), 1);
+    assert_eq!(
+      scans_1.iter().filter(|key| key.starts_with(&head)).count(),
+      1
+    );
 
     // Tick 2: resumes active table directly with 0 catalog scans and deletes the rest (256 + 38).
     let del_2 =
@@ -436,7 +442,10 @@ fn single_large_table_spans_ticks_without_rescanning() -> TestResult {
     let scans_2 = client.take_scan_begin_li();
     assert_eq!(del_2, 294);
     assert!(cursor.active.is_none());
-    assert_eq!(scans_2.iter().filter(|key| key.starts_with(&head)).count(), 0);
+    assert_eq!(
+      scans_2.iter().filter(|key| key.starts_with(&head)).count(),
+      0
+    );
     let phys_prefix = table_boundary(phys_id);
     let epoch_scans_2: Vec<&Vec<u8>> = scans_2
       .iter()

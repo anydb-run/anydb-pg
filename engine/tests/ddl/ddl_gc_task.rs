@@ -326,7 +326,12 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
     // the deletion and the open task share one catalog transaction.
     let start_ts = backend.tso().await?;
     let task_id = backend.tso().await?;
-    let mut task = GcTask::new(task_id, org.get(), start_ts, table.phys_table_id, physical_range_li(table.phys_table_id),
+    let mut task = GcTask::new(
+      task_id,
+      org.get(),
+      start_ts,
+      table.phys_table_id,
+      physical_range_li(table.phys_table_id),
     );
     task.stamp_keyspace(
       engine.probe().keyspace,

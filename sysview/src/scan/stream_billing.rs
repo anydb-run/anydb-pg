@@ -1,5 +1,7 @@
 //! Usage-view row synthesis.
 
+use crate::UsageUserSummary;
+
 use super::*;
 
 pub(super) fn billing_row_li<S: MetaSource>(
@@ -16,7 +18,7 @@ pub(super) fn billing_row_li<S: MetaSource>(
         if !ctx.session.admits(scope.org, scope.db) || !seen.insert(scope.org) {
           continue;
         }
-        row_li.push(org_usage_row(source, ctx, scope.org, scope_li));
+        row_li.push(org_usage_row(source, ctx, scope.org));
       }
       row_li
     }
@@ -82,94 +84,29 @@ pub(super) fn org_usage_row<S: MetaSource>(
   source: &S,
   ctx: &SysContext,
   org: OrgId,
-  scope_li: &[Scope],
 ) -> Row {
-  let summary = ctx.usage.org_summary_for(org).cloned();
-  let (
-    db_cnt,
-    table_cnt,
-    data_bytes,
-    meta_bytes,
-    org_meta_bytes,
-    total_bytes,
-    read_row_cnt,
-    write_row_cnt,
-    read_bytes,
-    write_bytes,
-  ) = if let Some(summary) = summary {
-    (
-      summary.db_cnt,
-      summary.table_cnt,
-      summary.data_byte,
-      summary.meta_byte,
-      summary.org_meta_byte,
-      summary.total_byte(),
-      summary.read_row_cnt,
-      summary.write_row_cnt,
-      summary.read_byte,
-      summary.write_byte,
-    )
-  } else {
-    let legacy = legacy_org_usage(source, ctx, org, scope_li);
-    (
-      legacy.0,
-      legacy.1,
-      u64::try_from(legacy.2).unwrap_or(0),
-      0,
-      0,
-      u64::try_from(legacy.2).unwrap_or(0),
-      legacy.3,
-      legacy.4,
-      0,
-      0,
-    )
-  };
+  let summary = ctx.usage.org_summary_for(org).cloned().unwrap_or_default();
+  let data_bytes = summary.data_byte;
+  let meta_bytes = summary.meta_byte;
+  let org_meta_bytes = summary.org_meta_byte;
+  let total_bytes = summary.total_byte();
   vec![
     datum::int(org.get() as i64),
     datum::text(org_name(source, &ctx.session, org)),
-    datum::int(db_cnt as i64),
-    datum::int(table_cnt as i64),
-    datum::int(total_bytes as i64),
+    datum::int(summary.db_cnt as i64),
+    datum::int(summary.table_cnt as i64),
+    datum::int(data_bytes as i64),
     datum::int(data_bytes as i64),
     datum::int(meta_bytes as i64),
     datum::int(org_meta_bytes as i64),
     datum::int(total_bytes as i64),
-    datum::int(read_row_cnt as i64),
-    datum::int(write_row_cnt as i64),
-    datum::int(read_bytes as i64),
-    datum::int(write_bytes as i64),
+    datum::int(summary.read_row_cnt as i64),
+    datum::int(summary.write_row_cnt as i64),
+    datum::int(summary.read_byte as i64),
+    datum::int(summary.write_byte as i64),
     datum::int(period_start_ts(ctx.now_ts)),
     datum::int(sec_micros(ctx.now_ts)),
   ]
-}
-
-/// Legacy snapshot aggregation kept for snapshots without materialized rows.
-fn legacy_org_usage<S: MetaSource>(
-  source: &S,
-  ctx: &SysContext,
-  org: OrgId,
-  _scope_li: &[Scope],
-) -> (u64, u64, i64, u64, u64) {
-  let mut db_cnt = 0_u64;
-  let mut table_cnt = 0_u64;
-  let mut storage_byte = 0_i64;
-  let mut read_row_cnt = 0_u64;
-  let mut write_row_cnt = 0_u64;
-  let mut seen = HashSet::default();
-  for counter in &ctx.usage.current_li {
-    if counter.org_id != org
-      || !ctx.session.admits(org, counter.db_id)
-      || !seen.insert(counter.db_id)
-    {
-      continue;
-    }
-    db_cnt = db_cnt.saturating_add(1);
-    table_cnt = table_cnt.saturating_add(table_count(source, org, counter.db_id));
-    storage_byte = storage_byte.saturating_add(counter.storage_byte);
-    read_row_cnt = read_row_cnt.saturating_add(counter.read_row_cnt);
-    write_row_cnt = write_row_cnt.saturating_add(counter.write_row_cnt);
-  }
-  (db_cnt, table_cnt, storage_byte, read_row_cnt, write_row_cnt)
 }
 
 /// Builds one per-database raw usage row with that database's own name.
@@ -177,27 +114,20 @@ pub(super) fn database_usage_row<S: MetaSource>(source: &S, ctx: &SysContext, sc
   let counter = ctx
     .usage
     .current_for(&ctx.session, scope.org, scope.db, ctx.now_ts);
-  let summary = ctx.usage.db_summary_for(scope.org, scope.db);
-  let (table_cnt, data_bytes, meta_bytes, total_bytes) = match summary {
-    Some(summary) => (
-      summary.table_cnt,
-      summary.data_byte,
-      summary.meta_byte,
-      summary.total_byte(),
-    ),
-    None => (
-      table_count(source, scope.org, scope.db),
-      u64::try_from(counter.storage_byte).unwrap_or(0),
-      0,
-      u64::try_from(counter.storage_byte).unwrap_or(0),
-    ),
-  };
+  let summary = ctx
+    .usage
+    .db_summary_for(scope.org, scope.db)
+    .cloned()
+    .unwrap_or_default();
+  let data_bytes = summary.data_byte;
+  let meta_bytes = summary.meta_byte;
+  let total_bytes = summary.total_byte();
   vec![
     datum::int(scope.org.get() as i64),
     datum::int(scope.db.get() as i64),
     datum::text(database_name(source, scope)),
-    datum::int(table_cnt as i64),
-    datum::int(counter.storage_byte),
+    datum::int(summary.table_cnt as i64),
+    datum::int(data_bytes as i64),
     datum::int(data_bytes as i64),
     datum::int(meta_bytes as i64),
     datum::int(total_bytes as i64),
@@ -215,24 +145,19 @@ pub(super) fn current_row(ctx: &SysContext, scope: Scope) -> Row {
   let counter = ctx
     .usage
     .current_for(&ctx.session, scope.org, scope.db, ctx.now_ts);
-  let summary = ctx.usage.db_summary_for(scope.org, scope.db);
-  let (data_bytes, meta_bytes, total_bytes) = match summary {
-    Some(summary) => (
-      summary.data_byte,
-      summary.meta_byte,
-      summary.total_byte(),
-    ),
-    None => (
-      u64::try_from(counter.storage_byte).unwrap_or(0),
-      0,
-      u64::try_from(counter.storage_byte).unwrap_or(0),
-    ),
-  };
+  let summary = ctx
+    .usage
+    .db_summary_for(scope.org, scope.db)
+    .cloned()
+    .unwrap_or_default();
+  let data_bytes = summary.data_byte;
+  let meta_bytes = summary.meta_byte;
+  let total_bytes = summary.total_byte();
   vec![
     datum::int(scope.org.get() as i64),
     datum::int(scope.db.get() as i64),
     datum::int(period_start_day(ctx.now_ts)),
-    datum::int(total_bytes as i64),
+    datum::int(data_bytes as i64),
     datum::int(data_bytes as i64),
     datum::int(meta_bytes as i64),
     datum::int(total_bytes as i64),
@@ -245,7 +170,6 @@ pub(super) fn current_row(ctx: &SysContext, scope: Scope) -> Row {
 
 /// Builds the per-user usage rows visible to the current session.
 fn user_usage_row_li(ctx: &SysContext) -> Vec<Row> {
-  const HOURS_PER_MONTH: f64 = 720.0;
   let session = &ctx.session;
   let mut row_li = Vec::new();
   for summary in &ctx.usage.user_summary_li {
@@ -256,34 +180,56 @@ fn user_usage_row_li(ctx: &SysContext) -> Vec<Row> {
       continue;
     }
     if session.scope == RoleScope::DatabaseScoped
-      && session.user_id.is_some_and(|user_id| user_id != summary.user_id)
+      && session
+        .user_id
+        .is_some_and(|user_id| user_id != summary.user_id)
     {
       continue;
     }
-    let total_bytes = summary.total_byte();
-    let gb_month = summary.byte_hour as f64 / (1_000_000_000.0 * HOURS_PER_MONTH);
-    let gib_month = summary.byte_hour as f64 / (1_073_741_824.0 * HOURS_PER_MONTH);
-    row_li.push(vec![
-      datum::int(summary.org_id.get() as i64),
-      datum::int(summary.user_id as i64),
-      datum::text(&summary.user_name),
-      datum::int(summary.db_cnt as i64),
-      datum::int(summary.table_cnt as i64),
-      datum::int(summary.obj_cnt as i64),
-      datum::int(summary.data_byte as i64),
-      datum::int(summary.meta_byte as i64),
-      datum::int(total_bytes as i64),
-      datum::int(summary.read_row_cnt as i64),
-      datum::int(summary.write_row_cnt as i64),
-      datum::int(summary.read_byte as i64),
-      datum::int(summary.write_byte as i64),
-      datum::float(gb_month),
-      datum::float(gib_month),
-      datum::int(period_start_ts(ctx.now_ts)),
-      datum::int(sec_micros(ctx.now_ts)),
-    ]);
+    row_li.push(user_usage_row(summary, ctx.now_ts));
   }
   row_li
+}
+
+/// Real number of hours in the calendar month containing `now_ts`.
+fn month_hours(now_ts: i64) -> f64 {
+  let day = now_ts.div_euclid(86_400);
+  let (year, month, _) = civil_from_days(day);
+  let start = days_from_civil(year, month, 1);
+  let (next_year, next_month) = if month == 12 {
+    (year + 1, 1)
+  } else {
+    (year, month + 1)
+  };
+  let end = days_from_civil(next_year, next_month, 1);
+  ((end - start) * 24) as f64
+}
+
+/// Builds one user usage row with calendar-month normalized capacity.
+pub(super) fn user_usage_row(summary: &UsageUserSummary, now_ts: i64) -> Row {
+  let total_bytes = summary.total_byte();
+  let hours = month_hours(now_ts);
+  let gb_month = summary.byte_hour as f64 / (1_000_000_000.0 * hours);
+  let gib_month = summary.byte_hour as f64 / (1_073_741_824.0 * hours);
+  vec![
+    datum::int(summary.org_id.get() as i64),
+    datum::int(summary.user_id as i64),
+    datum::text(&summary.user_name),
+    datum::int(summary.db_cnt as i64),
+    datum::int(summary.table_cnt as i64),
+    datum::int(summary.obj_cnt as i64),
+    datum::int(summary.data_byte as i64),
+    datum::int(summary.meta_byte as i64),
+    datum::int(total_bytes as i64),
+    datum::int(summary.read_row_cnt as i64),
+    datum::int(summary.write_row_cnt as i64),
+    datum::int(summary.read_byte as i64),
+    datum::int(summary.write_byte as i64),
+    datum::float(gb_month),
+    datum::float(gib_month),
+    datum::int(period_start_ts(now_ts)),
+    datum::int(sec_micros(now_ts)),
+  ]
 }
 
 pub(super) fn hourly_row(bucket: &UsageBucket) -> Row {

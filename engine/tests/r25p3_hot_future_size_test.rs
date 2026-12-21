@@ -4,7 +4,7 @@ use core::mem::size_of_val;
 use std::{error, rc::Rc, time::Instant};
 
 use anydb_base::{KeyspaceId, TimeoutBudget, TimeoutCeiling, Tso};
-use anydb_kv::{KeyspaceCodec};
+use anydb_kv::KeyspaceCodec;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgResult, SqlSessionSpi};
@@ -27,7 +27,11 @@ fn row_text_li(out: ExecOutput<'_>) -> Vec<Vec<Option<String>>> {
       .map(|row| {
         row
           .iter()
-          .map(|cell| cell.as_ref().map(|raw| String::from_utf8_lossy(raw).into_owned()))
+          .map(|cell| {
+            cell
+              .as_ref()
+              .map(|raw| String::from_utf8_lossy(raw).into_owned())
+          })
           .collect()
       })
       .collect(),
@@ -48,14 +52,8 @@ async fn setup_session() -> Result<
   let id = KeyspaceId::new(codec.id.unwrap_or(1).min(0x00FF_FFFF))?;
   let keyspace = KeyspaceCodec::new(id, &codec.name);
   let engine = EngineCtx::from_backend(MockTiKvClient::new(cluster.clone(), keyspace), &cfg)?;
-  let instance = AnyDbInstance::from_engine(
-    cfg,
-    engine,
-    &PluginSet::new(),
-    Tso::ZERO,
-    Rc::new(cluster),
-  )
-  .await?;
+  let instance =
+    AnyDbInstance::from_engine(cfg, engine, &PluginSet::new(), Tso::ZERO, Rc::new(cluster)).await?;
   let engine = instance.engine_handle();
   let (org, db, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
@@ -155,8 +153,28 @@ fn fast_select_projection_format_restore_and_expired_budget() -> TestResult {
     let params: [Option<&[u8]>; 1] = [Some(b"1")];
 
     // Non-identity distinct projection and repeated-slot projection.
-    sql(session.parse("distinct_proj", "SELECT c, a FROM items WHERE id = $1", &[], budget, &abort).await)?;
-    sql(session.parse("dup_proj", "SELECT a, a, c FROM items WHERE id = $1", &[], budget, &abort).await)?;
+    sql(
+      session
+        .parse(
+          "distinct_proj",
+          "SELECT c, a FROM items WHERE id = $1",
+          &[],
+          budget,
+          &abort,
+        )
+        .await,
+    )?;
+    sql(
+      session
+        .parse(
+          "dup_proj",
+          "SELECT a, a, c FROM items WHERE id = $1",
+          &[],
+          budget,
+          &abort,
+        )
+        .await,
+    )?;
 
     let bin_fmt = [FormatCode::Binary, FormatCode::Text];
     sql(
@@ -197,7 +215,9 @@ fn fast_select_projection_format_restore_and_expired_budget() -> TestResult {
         })
         .await,
     )?;
-    let rows = row_text_li(sql(session.execute_portal("p_dup", 0, budget, &abort).await)?);
+    let rows = row_text_li(sql(
+      session.execute_portal("p_dup", 0, budget, &abort).await,
+    )?);
     assert_eq!(
       rows,
       vec![vec![
@@ -252,7 +272,11 @@ fn encode_flat_row_timezone_and_shared_col_meta() -> TestResult {
     let params: [Option<&[u8]>; 1] = [Some(b"1")];
 
     // Non-calendar point select under non-UTC timezone keeps exact shared metadata.
-    sql(session.execute_simple("SET TimeZone = '+05:30'", budget, &abort).await)?;
+    sql(
+      session
+        .execute_simple("SET TimeZone = '+05:30'", budget, &abort)
+        .await,
+    )?;
     sql(
       session
         .parse(
@@ -313,7 +337,9 @@ fn encode_flat_row_timezone_and_shared_col_meta() -> TestResult {
         })
         .await,
     )?;
-    let rows_plus = row_text_li(sql(session.execute_portal("p_cal_tz", 0, budget, &abort).await)?);
+    let rows_plus = row_text_li(sql(
+      session.execute_portal("p_cal_tz", 0, budget, &abort).await,
+    )?);
     let ts_plus = rows_plus[0][0].as_deref().ok_or("missing ts (+05:30)")?;
     assert!(
       ts_plus.contains("+05:30"),
@@ -344,7 +370,11 @@ fn encode_flat_row_timezone_and_shared_col_meta() -> TestResult {
       _ => return Err("expected RowSet for binary calendar select".into()),
     }
 
-    sql(session.execute_simple("SET TimeZone = 'UTC'", budget, &abort).await)?;
+    sql(
+      session
+        .execute_simple("SET TimeZone = 'UTC'", budget, &abort)
+        .await,
+    )?;
     sql(
       session
         .bind(BindReq {
@@ -356,7 +386,9 @@ fn encode_flat_row_timezone_and_shared_col_meta() -> TestResult {
         })
         .await,
     )?;
-    let rows_utc = row_text_li(sql(session.execute_portal("p_cal_utc", 0, budget, &abort).await)?);
+    let rows_utc = row_text_li(sql(
+      session.execute_portal("p_cal_utc", 0, budget, &abort).await,
+    )?);
     let ts_utc = rows_utc[0][0].as_deref().ok_or("missing ts (UTC)")?;
     assert!(
       ts_utc.ends_with("+00"),

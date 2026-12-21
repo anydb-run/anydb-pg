@@ -25,54 +25,54 @@ pub(super) fn build_table_func_exec<B: KvClient>(
     outer,
     sql_srf,
   } = req;
-          let expr_li = extract_expr_ref_li(plan, func.arg_li.clone())?;
-          let slot = SlotValue {
-            param_li: param_owned.to_vec(),
-            outer_shared: outer.cloned(),
-            ..SlotValue::default()
-          };
-          let arg_li = expr_li
-            .iter()
-            .map(|expr| {
-              ScalarExpr::Bound(Box::new(anydb_exec::BoundScalar {
-                plan: Rc::clone(plan_for_leaf),
-                expr: *expr,
-                slot: Rc::new(slot.clone()),
-              }))
-            })
-            .collect();
-          let outcome = sql_srf.get(&id);
-          let out_ty = match outcome {
-            Some(outcome) => ext_srf_out_ty(
-              func.col_len as usize,
-              func.ordinality,
-              &outcome.out_col_ty_li,
-              outcome.ret_ty,
-            ),
-            None => table_func_out_ty(plan, func),
-          };
-          let sql_srf_row_li = outcome.map(|outcome| outcome.row_li.clone());
-          let col_def_li = func
-            .col_def_li
-            .iter()
-            .map(|(name, ty)| (name.as_str().to_owned(), *ty))
-            .collect();
-          let ext_name = func
-            .ext_func_name
-            .as_ref()
-            .map(|name| name.as_str().to_owned());
-          Ok(Some(Box::new(PhysExec::TableFunc(Box::new(
-            TableFuncExec::new(TableFuncSpec {
-              func: func.func,
-              arg_li,
-              col_def_li,
-              ordinality: func.ordinality,
-              col_len: func.col_len as usize,
-              out_ty,
-              ext_name,
-              sql_srf_row_li,
-            }),
-          )))))
+  let expr_li = extract_expr_ref_li(plan, func.arg_li.clone())?;
+  let slot = SlotValue {
+    param_li: param_owned.to_vec(),
+    outer_shared: outer.cloned(),
+    ..SlotValue::default()
+  };
+  let arg_li = expr_li
+    .iter()
+    .map(|expr| {
+      ScalarExpr::Bound(Box::new(anydb_exec::BoundScalar {
+        plan: Rc::clone(plan_for_leaf),
+        expr: *expr,
+        slot: Rc::new(slot.clone()),
+      }))
+    })
+    .collect();
+  let outcome = sql_srf.get(&id);
+  let out_ty = match outcome {
+    Some(outcome) => ext_srf_out_ty(
+      func.col_len as usize,
+      func.ordinality,
+      &outcome.out_col_ty_li,
+      outcome.ret_ty,
+    ),
+    None => table_func_out_ty(plan, func),
+  };
+  let sql_srf_row_li = outcome.map(|outcome| outcome.row_li.clone());
+  let col_def_li = func
+    .col_def_li
+    .iter()
+    .map(|(name, ty)| (name.as_str().to_owned(), *ty))
+    .collect();
+  let ext_name = func
+    .ext_func_name
+    .as_ref()
+    .map(|name| name.as_str().to_owned());
+  Ok(Some(Box::new(PhysExec::TableFunc(Box::new(
+    TableFuncExec::new(TableFuncSpec {
+      func: func.func,
+      arg_li,
+      col_def_li,
+      ordinality: func.ordinality,
+      col_len: func.col_len as usize,
+      out_ty,
+      ext_name,
+      sql_srf_row_li,
+    }),
+  )))))
 }
 
 /// Inputs to build one non-materialized or materialized view scan.
@@ -118,139 +118,136 @@ pub(super) fn build_view_scan_exec<B: KvClient>(
     sys_host,
     param_owned,
   } = req;
-          if let Some(exec) = view_exec_map.borrow_mut().remove(&id) {
-            let mut base_exec = exec;
-            if let Some(filter) = view.filter {
-              let schema = base_exec.schema().to_vec();
-              let pred = Predicate::Bound(ScalarExpr::Bound(Box::new(anydb_exec::BoundScalar {
-                plan: Rc::clone(plan_for_leaf),
-                expr: filter,
-                slot: Rc::new(SlotValue {
-                  param_li: param_owned.to_vec(),
-                  ..SlotValue::default()
-                }),
-              })));
-              base_exec = PhysExec::Filter(FilterExec::new(Box::new(base_exec), pred, schema));
-            }
-            return Ok(Some(Box::new(base_exec)));
-          }
-          let Some(entry) = view_li
-            .iter()
-            .find(|item| item.meta.view_id == view.view_id)
-          else {
-            return Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
-              Vec::new(),
-              Vec::new(),
-            )))));
-          };
-          let out_ty: Vec<SqlType> = entry.meta.col_li.iter().map(|col| col.sql_type).collect();
-          if entry.materialized && !entry.populated {
-            return Err(ExecError::Diag(Box::new(SqlDiag::new(
-              "55000",
-              format!(
-                "materialized view \"{}\" has not been populated",
-                entry.meta.name.as_str()
-              ),
-            ))));
-          }
-          let mut base_exec = if entry.materialized
-            && let Some(backing_id) = entry.backing_table
-            && let Some(backing_meta) = table_map.get(&backing_id).cloned()
-          {
-            check_view_select_priv_in(
-              &engine_rc,
-              auth,
-              catalog_opt.as_deref(),
-              entry.meta.view_id,
-              backend_pid,
-            )
-            .map_err(ExecError::Diag)?;
-            let store = TableStore::new(backing_meta.clone(), handle_col(&backing_meta))
-              .map_err(ExecError::from)?;
-            let projection = store.full_projection();
-            let col_ty: Vec<SqlType> = projection
-              .iter()
-              .map(|cid| {
-                backing_meta
-                  .column(*cid)
-                  .map_or(SqlType::Unknown, |c| c.pg_type)
-              })
-              .collect();
-            PhysExec::Scan(Box::new(ScanExec::Table(TableScanExec::new(
-              store,
-              Rc::clone(&txn),
-              projection,
-              col_ty,
-            ))))
-          } else if !entry.query_sql.is_empty()
-            && let Some(catalog) = catalog_opt.as_ref()
-          {
-            let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
-            let bind_ctx = BindContext::new(
-              auth.org_id,
-              auth.db_id,
-              auth.db_name.as_str(),
-              auth.role_name.as_str(),
-            )
-            .with_search_path(&path_ref_li);
-            let role_ctx = RoleContext {
-              role_id: auth.role_id,
-              is_superuser: auth.is_superuser,
-              bypass_rls,
-              scope: auth.scope,
-            };
-            let mut sub_plan = bind_sql(catalog.as_ref(), bind_ctx, role_ctx, &entry.query_sql)
-              .map_err(|_err| ExecError::Unsupported("view definition could not bind"))?;
-            check_billing_privilege(&sub_plan, auth).map_err(ExecError::Diag)?;
-            check_admin_privilege(&sub_plan, auth).map_err(ExecError::Diag)?;
-            // The view definition may read tables the statement never named, so
-            // its freshly bound subplan is checked before it compiles or runs.
-            check_plan_table_priv_with_transition_in(
-              &engine_rc,
-              auth,
-              catalog_opt.as_deref(),
-              &sub_plan,
-              transition_table_map.as_deref(),
-              backend_pid,
-            )
-            .map_err(ExecError::Diag)?;
-            let _ = prune_columns(&mut sub_plan);
-            let _ = OptimizerPipeline::fold_constants_with_policy(
-              &mut sub_plan,
-              dialect_policy::<PgDialect>(),
-            );
-            let sub_rc = Rc::new(sub_plan);
-            let sub_leaf = build_sub_leaf(SubLeafCfg {
-              plan_rc: &sub_rc,
-              table_map,
-              txn: Rc::clone(&txn),
-              param_owned,
-              sys_host: sys_host.clone(),
-            });
-            let mut compiler =
-              Compiler::<PgDialect, PgQueryProvider<B>, _, B>::new_rc(sub_rc, sub_leaf)
-                .with_param_li(param_owned.to_vec())
-                .with_effect(Rc::clone(&effect));
-            if let Some(host) = sys_host.as_ref() {
-              compiler = compiler.with_sys_host(Rc::clone(host));
-            }
-            compiler.build_root()?
-          } else {
-            PhysExec::Values(ValuesExec::new(out_ty.clone(), Vec::new()))
-          };
-          if let Some(filter) = view.filter {
-            let schema = base_exec.schema().to_vec();
-            let pred = Predicate::Bound(ScalarExpr::Bound(Box::new(anydb_exec::BoundScalar {
-              plan: Rc::clone(plan_for_leaf),
-              expr: filter,
-              slot: Rc::new(SlotValue {
-                param_li: param_owned.to_vec(),
-                ..SlotValue::default()
-              }),
-            })));
-            base_exec = PhysExec::Filter(FilterExec::new(Box::new(base_exec), pred, schema));
-          }
-          Ok(Some(Box::new(base_exec)))
+  if let Some(exec) = view_exec_map.borrow_mut().remove(&id) {
+    let mut base_exec = exec;
+    if let Some(filter) = view.filter {
+      let schema = base_exec.schema().to_vec();
+      let pred = Predicate::Bound(ScalarExpr::Bound(Box::new(anydb_exec::BoundScalar {
+        plan: Rc::clone(plan_for_leaf),
+        expr: filter,
+        slot: Rc::new(SlotValue {
+          param_li: param_owned.to_vec(),
+          ..SlotValue::default()
+        }),
+      })));
+      base_exec = PhysExec::Filter(FilterExec::new(Box::new(base_exec), pred, schema));
+    }
+    return Ok(Some(Box::new(base_exec)));
+  }
+  let Some(entry) = view_li
+    .iter()
+    .find(|item| item.meta.view_id == view.view_id)
+  else {
+    return Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
+      Vec::new(),
+      Vec::new(),
+    )))));
+  };
+  let out_ty: Vec<SqlType> = entry.meta.col_li.iter().map(|col| col.sql_type).collect();
+  if entry.materialized && !entry.populated {
+    return Err(ExecError::Diag(Box::new(SqlDiag::new(
+      "55000",
+      format!(
+        "materialized view \"{}\" has not been populated",
+        entry.meta.name.as_str()
+      ),
+    ))));
+  }
+  let mut base_exec = if entry.materialized
+    && let Some(backing_id) = entry.backing_table
+    && let Some(backing_meta) = table_map.get(&backing_id).cloned()
+  {
+    check_view_select_priv_in(
+      &engine_rc,
+      auth,
+      catalog_opt.as_deref(),
+      entry.meta.view_id,
+      backend_pid,
+    )
+    .map_err(ExecError::Diag)?;
+    let store =
+      TableStore::new(backing_meta.clone(), handle_col(&backing_meta)).map_err(ExecError::from)?;
+    let projection = store.full_projection();
+    let col_ty: Vec<SqlType> = projection
+      .iter()
+      .map(|cid| {
+        backing_meta
+          .column(*cid)
+          .map_or(SqlType::Unknown, |c| c.pg_type)
+      })
+      .collect();
+    PhysExec::Scan(Box::new(ScanExec::Table(TableScanExec::new(
+      store,
+      Rc::clone(&txn),
+      projection,
+      col_ty,
+    ))))
+  } else if !entry.query_sql.is_empty()
+    && let Some(catalog) = catalog_opt.as_ref()
+  {
+    let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
+    let bind_ctx = BindContext::new(
+      auth.org_id,
+      auth.db_id,
+      auth.db_name.as_str(),
+      auth.role_name.as_str(),
+    )
+    .with_search_path(&path_ref_li);
+    let role_ctx = RoleContext {
+      role_id: auth.role_id,
+      is_superuser: auth.is_superuser,
+      bypass_rls,
+      scope: auth.scope,
+    };
+    let mut sub_plan = bind_sql(catalog.as_ref(), bind_ctx, role_ctx, &entry.query_sql)
+      .map_err(|_err| ExecError::Unsupported("view definition could not bind"))?;
+    check_billing_privilege(&sub_plan, auth).map_err(ExecError::Diag)?;
+    check_admin_privilege(&sub_plan, auth).map_err(ExecError::Diag)?;
+    // The view definition may read tables the statement never named, so
+    // its freshly bound subplan is checked before it compiles or runs.
+    check_plan_table_priv_with_transition_in(
+      &engine_rc,
+      auth,
+      catalog_opt.as_deref(),
+      &sub_plan,
+      transition_table_map.as_deref(),
+      backend_pid,
+    )
+    .map_err(ExecError::Diag)?;
+    let _ = prune_columns(&mut sub_plan);
+    let _ =
+      OptimizerPipeline::fold_constants_with_policy(&mut sub_plan, dialect_policy::<PgDialect>());
+    let sub_rc = Rc::new(sub_plan);
+    let sub_leaf = build_sub_leaf(SubLeafCfg {
+      plan_rc: &sub_rc,
+      table_map,
+      txn: Rc::clone(&txn),
+      param_owned,
+      sys_host: sys_host.clone(),
+    });
+    let mut compiler = Compiler::<PgDialect, PgQueryProvider<B>, _, B>::new_rc(sub_rc, sub_leaf)
+      .with_param_li(param_owned.to_vec())
+      .with_effect(Rc::clone(&effect));
+    if let Some(host) = sys_host.as_ref() {
+      compiler = compiler.with_sys_host(Rc::clone(host));
+    }
+    compiler.build_root()?
+  } else {
+    PhysExec::Values(ValuesExec::new(out_ty.clone(), Vec::new()))
+  };
+  if let Some(filter) = view.filter {
+    let schema = base_exec.schema().to_vec();
+    let pred = Predicate::Bound(ScalarExpr::Bound(Box::new(anydb_exec::BoundScalar {
+      plan: Rc::clone(plan_for_leaf),
+      expr: filter,
+      slot: Rc::new(SlotValue {
+        param_li: param_owned.to_vec(),
+        ..SlotValue::default()
+      }),
+    })));
+    base_exec = PhysExec::Filter(FilterExec::new(Box::new(base_exec), pred, schema));
+  }
+  Ok(Some(Box::new(base_exec)))
 }
 
 /// Inputs used to assemble a [`PointGetExec`] scan node.

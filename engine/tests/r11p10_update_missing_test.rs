@@ -59,7 +59,8 @@ async fn run_sql(
 }
 
 fn cell_txt(row: &[Option<Vec<u8>>], idx: usize) -> String {
-  row.get(idx)
+  row
+    .get(idx)
     .and_then(|cell| cell.as_deref())
     .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
     .unwrap_or_default()
@@ -112,11 +113,7 @@ async fn setup() -> Result<Fixture, Box<dyn error::Error>> {
     "CREATE INDEX r11p10_gin ON r11p10_t USING gin (body)",
   )
   .await?;
-  run_sql(
-    &mut session,
-    "CREATE TABLE r11p10_log (msg text, rid int8)",
-  )
-  .await?;
+  run_sql(&mut session, "CREATE TABLE r11p10_log (msg text, rid int8)").await?;
   run_sql(
     &mut session,
     "CREATE FUNCTION r11p10_log_fn() RETURNS trigger LANGUAGE plpgsql AS $$ \
@@ -210,7 +207,11 @@ fn new_sink(fx: &Fixture) -> EmbedInboundSink<MockTiKvClient> {
 }
 
 async fn update_log(fx: &mut Fixture) -> Result<Vec<(String, String)>, Box<dyn error::Error>> {
-  let rows = run_sql(&mut fx.session, "SELECT msg, rid FROM r11p10_log ORDER BY msg, rid").await?;
+  let rows = run_sql(
+    &mut fx.session,
+    "SELECT msg, rid FROM r11p10_log ORDER BY msg, rid",
+  )
+  .await?;
   Ok(
     rows
       .iter()
@@ -243,9 +244,7 @@ fn no_old_tuple_missing_target_skips_without_row_index_or_trigger() -> TestResul
     sink
       .update(&fx.rel, None, &full_row(1, 20, "miss_token"))
       .await?;
-    sink
-      .insert(&fx.rel, &full_row(2, 30, "ok_token"))
-      .await?;
+    sink.insert(&fx.rel, &full_row(2, 30, "ok_token")).await?;
     sink.commit(19).await?;
 
     assert_eq!(count_rows(&mut fx, 1).await?, "0");

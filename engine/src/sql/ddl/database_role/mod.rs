@@ -4,7 +4,7 @@ mod org_drop;
 mod rollback;
 mod usage_owner;
 
-use anydb_base::{AuthCredential, DatabaseId, EngineKind, KeyspaceId, OrgId};
+use anydb_base::{AuthCredential, DatabaseId, EngineKind, KeyspaceId, MetaUsageCtx, OrgId};
 use anydb_catalog::{Error as CatalogError, OrgPolicy};
 use anydb_kv::KvClient;
 use anydb_net::pid_is_broadcast;
@@ -713,9 +713,9 @@ pub(crate) struct PgAdminDbEngine<B: KvClient + 'static> {
 }
 
 impl<B: KvClient + 'static> PgAdminDbEngine<B> {
-  fn new(client: B, keyspace: KeyspaceId) -> Self {
+  fn new(client: B, keyspace: KeyspaceId, meta_usage: MetaUsageCtx) -> Self {
     Self {
-      provision: PgProvision::new(client, keyspace),
+      provision: PgProvision::new(client, keyspace).with_meta_usage(meta_usage),
     }
   }
 }
@@ -749,6 +749,10 @@ impl<B: KvClient + 'static> DbEngine for PgAdminDbEngine<B> {
 impl<B: KvClient + 'static> EngineCtx<B> {
   /// Builds the real PostgreSQL provisioning adapter for `anydb.db` DML.
   pub(crate) fn admin_pg_engine(&self) -> PgAdminDbEngine<B> {
-    PgAdminDbEngine::new(self.backend.clone(), self.store.keyspace.id())
+    PgAdminDbEngine::new(
+      self.backend.clone(),
+      self.store.keyspace.id(),
+      self.runtime.meta_usage.clone(),
+    )
   }
 }

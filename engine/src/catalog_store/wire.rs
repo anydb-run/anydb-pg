@@ -25,9 +25,7 @@ pub fn expect_ver(r: &mut Reader<'_>) -> Result<()> {
 }
 
 fn with_writer<T>(w: &mut Vec<u8>, write: impl FnOnce(&mut WireWriter) -> T) -> T {
-  let mut writer = WireWriter {
-    buf: mem::take(w),
-  };
+  let mut writer = WireWriter { buf: mem::take(w) };
   let out = write(&mut writer);
   *w = writer.buf;
   out
@@ -186,7 +184,11 @@ impl<'a> Reader<'a> {
   }
 
   pub fn opt_hip(&mut self) -> Result<Option<LocalHipStr<'static>>> {
-    match self.0.opt_raw().map_err(|_| corrupt("invalid opt string tag"))? {
+    match self
+      .0
+      .opt_raw()
+      .map_err(|_| corrupt("invalid opt string tag"))?
+    {
       None => Ok(None),
       Some(raw) => str::from_utf8(raw)
         .map(|s| Some(LocalHipStr::from(s.to_owned())))
@@ -195,16 +197,10 @@ impl<'a> Reader<'a> {
   }
 
   pub(crate) fn opt_u32(&mut self) -> Result<Option<u32>> {
-    self
-      .0
-      .opt_u32()
-      .map_err(|_| corrupt("invalid opt u32 tag"))
+    self.0.opt_u32().map_err(|_| corrupt("invalid opt u32 tag"))
   }
 
   pub(crate) fn opt_u64(&mut self) -> Result<Option<u64>> {
-    self
-      .0
-      .opt_u64()
-      .map_err(|_| corrupt("invalid opt u64 tag"))
+    self.0.opt_u64().map_err(|_| corrupt("invalid opt u64 tag"))
   }
 }

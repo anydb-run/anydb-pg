@@ -4,8 +4,8 @@ use std::{cell::RefCell, mem, rc::Rc};
 
 use anydb_base::{DatabaseId, LeaseOwnerId, OrgId, TableId};
 use anydb_catalog::{
-  Catalog, Error as CatalogError, SchemaFence, TableLockHolderId,
-  TableLockScope, check_schema_fence, table_lock_holder_key,
+  Catalog, Error as CatalogError, SchemaFence, TableLockHolderId, TableLockScope,
+  check_schema_fence, table_lock_holder_key,
 };
 use anydb_kv::KvClient;
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -13,8 +13,10 @@ use anydb_pg_parser::TableLockMode;
 use anydb_pg_proto::pg_error;
 use ihash::HashMap;
 
-use super::super::diag::{internal, store_error_diag};
-use super::super::*;
+use super::super::{
+  diag::{internal, store_error_diag},
+  *,
+};
 
 /// Relation identity of one held table lock.
 pub(super) type TableLockKey = (u64, u64, u64);
@@ -240,11 +242,7 @@ fn record_durable_op(engine_key: usize, session: u64, op: TableLockOp) {
 
 /// Durable holder-row assertions that let a statement transaction detect a
 /// lost lock before it commits.
-fn local_guard_li(
-  engine_key: usize,
-  session: u64,
-  owner: LeaseOwnerId,
-) -> Vec<Vec<u8>> {
+fn local_guard_li(engine_key: usize, session: u64, owner: LeaseOwnerId) -> Vec<Vec<u8>> {
   TABLE_LOCKS.with(|cell| {
     let map = cell.borrow();
     let Some(state) = map.get(&(engine_key, session)) else {
@@ -306,15 +304,26 @@ async fn reconcile_session<B: KvClient>(
 }
 
 /// Drops one newly acquired local mode and releases its durable holder row.
-pub(super) async fn release_acquired_mode<B: KvClient>(
-  catalog: &Catalog<B>,
-  engine_key: usize,
-  session: u64,
-  owner: LeaseOwnerId,
-  key: TableLockKey,
-  mode: u8,
-  budget: TimeoutBudget,
-) -> PgResult<()> {
+pub(super) struct ReleaseModeReq<'a, B: KvClient> {
+  pub(super) catalog: &'a Catalog<B>,
+  pub(super) engine_key: usize,
+  pub(super) session: u64,
+  pub(super) owner: LeaseOwnerId,
+  pub(super) key: TableLockKey,
+  pub(super) mode: u8,
+  pub(super) budget: TimeoutBudget,
+}
+
+pub(super) async fn release_acquired_mode<B: KvClient>(req: ReleaseModeReq<'_, B>) -> PgResult<()> {
+  let ReleaseModeReq {
+    catalog,
+    engine_key,
+    session,
+    owner,
+    key,
+    mode,
+    budget,
+  } = req;
   TABLE_LOCKS.with(|cell| {
     let mut map = cell.borrow_mut();
     let Some(state) = map.get_mut(&(engine_key, session)) else {

@@ -3,9 +3,8 @@
 use anydb_base::SqlDecimal;
 use anydb_kv::KvClient;
 use anydb_pg_err::{
-  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_NOT_NULL_VIOLATION,
-  SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, SQLSTATE_STRING_DATA_LENGTH_MISMATCH,
-  SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
+  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_NOT_NULL_VIOLATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+  SQLSTATE_STRING_DATA_LENGTH_MISMATCH, SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
 };
 use anydb_plan::numeric_bounds;
 
@@ -107,9 +106,12 @@ enum StorageEncoding {
 /// Classifies one scalar type by its physical storage encoding.
 fn storage_encoding(ty: SqlType) -> Option<StorageEncoding> {
   match ty {
-    SqlType::Bool | SqlType::Int1 | SqlType::Int2 | SqlType::Int4 | SqlType::Int8 | SqlType::Year => {
-      Some(StorageEncoding::SignedInt)
-    }
+    SqlType::Bool
+    | SqlType::Int1
+    | SqlType::Int2
+    | SqlType::Int4
+    | SqlType::Int8
+    | SqlType::Year => Some(StorageEncoding::SignedInt),
     SqlType::Uint1 | SqlType::Uint2 | SqlType::Uint4 | SqlType::Uint8 => {
       Some(StorageEncoding::UnsignedInt)
     }
@@ -155,10 +157,9 @@ fn type_change_needs_rewrite(old: &ColumnMeta, new: &ColumnMeta) -> bool {
   if old.elem_type != new.elem_type {
     return true;
   }
-  let (Some(old_encoding), Some(new_encoding)) = (
-    storage_encoding(old.pg_type),
-    storage_encoding(new.pg_type),
-  ) else {
+  let (Some(old_encoding), Some(new_encoding)) =
+    (storage_encoding(old.pg_type), storage_encoding(new.pg_type))
+  else {
     return true;
   };
   if old_encoding != new_encoding {
@@ -260,7 +261,10 @@ fn validate_typmod_narrowing(
       if !rounded.eq(decimal) {
         return Err(pg_error(
           SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
-          format!("numeric value requires more than {} fractional digits", scale),
+          format!(
+            "numeric value requires more than {} fractional digits",
+            scale
+          ),
         ));
       }
       let max_integer_digits = usize::from(precision).saturating_sub(usize::from(scale));

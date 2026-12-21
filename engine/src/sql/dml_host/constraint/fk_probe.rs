@@ -382,12 +382,7 @@ pub(in super::super) async fn ref_match<B: KvClient>(
     // match `exclude_handle`; requesting 2 entries finds any other child row.
     let limit = if exclude_handle.is_some() { 2 } else { 1 };
     let pair_li = txn
-      .scan_scoped(
-        child_meta.phys_table_id,
-        (&start, &stop),
-        limit,
-        false,
-      )
+      .scan_scoped(child_meta.phys_table_id, (&start, &stop), limit, false)
       .await
       .map_err(store_error_diag)?;
     for (key, value) in pair_li {

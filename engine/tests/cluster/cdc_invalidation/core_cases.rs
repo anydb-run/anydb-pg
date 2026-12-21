@@ -496,4 +496,3 @@ fn runtime_invalidation_fences_the_catalog_epoch() -> TestResult {
   })?;
   Ok(())
 }
-

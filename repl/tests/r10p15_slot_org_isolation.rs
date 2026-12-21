@@ -43,7 +43,12 @@ impl MockBackend {
   }
 
   fn barrier(&self, service_id: &str) -> Option<u64> {
-    self.inner.borrow().barrier_map.get(service_id.as_bytes()).copied()
+    self
+      .inner
+      .borrow()
+      .barrier_map
+      .get(service_id.as_bytes())
+      .copied()
   }
 }
 
@@ -223,9 +228,12 @@ fn same_slot_name_keeps_org_and_db_safe_points_isolated() {
       let mut other = PgReplService::new(backend.clone(), config(org_id, db_id));
       let sess = session(org_id, db_id);
       create_slot(&mut other, &sess, "sub_main").await;
-      let slot =
-        SlotState::decode(&backend.stored(&slot_key(org_id, db_id, "sub_main")).expect("slot"))
-          .expect("decode");
+      let slot = SlotState::decode(
+        &backend
+          .stored(&slot_key(org_id, db_id, "sub_main"))
+          .expect("slot"),
+      )
+      .expect("decode");
       let service = service_id(
         KEYSPACE_ID,
         org_id,
@@ -271,7 +279,11 @@ fn same_slot_name_keeps_org_and_db_safe_points_isolated() {
       drop(outcome);
       assert_eq!(backend.barrier(&service), None);
       assert_eq!(backend.barrier(&service1), Some(99));
-      assert!(backend.stored(&slot_key(org_id, db_id, "sub_main")).is_none());
+      assert!(
+        backend
+          .stored(&slot_key(org_id, db_id, "sub_main"))
+          .is_none()
+      );
       assert!(backend.stored(&slot_key(1, 1, "sub_main")).is_some());
     }
   });

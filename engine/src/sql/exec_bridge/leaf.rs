@@ -22,7 +22,10 @@ mod scan;
 
 use exists_agg::{ExistsAggCfg, make_exists_partial_agg_fn};
 use op::LeafFn;
-use scan::{PointGetSpec, TableFuncReq, ViewScanReq, build_point_get_exec, build_table_func_exec, build_view_scan_exec};
+use scan::{
+  PointGetSpec, TableFuncReq, ViewScanReq, build_point_get_exec, build_table_func_exec,
+  build_view_scan_exec,
+};
 
 /// Whether a compiled DAG scans an index in descending order.
 fn dag_scan_is_desc(node: &ExecNode) -> bool {
@@ -43,7 +46,9 @@ type KeySpan = (Vec<u8>, Vec<u8>);
 /// Whether key spans are non-empty, strictly ascending and mutually disjoint.
 fn dag_spans_strict_asc(spans: &[KeySpan]) -> bool {
   spans.iter().all(|(s, e)| e.is_empty() || s < e)
-    && spans.windows(2).all(|w| !w[0].1.is_empty() && w[0].1 <= w[1].0)
+    && spans
+      .windows(2)
+      .all(|w| !w[0].1.is_empty() && w[0].1 <= w[1].0)
 }
 
 /// Sorts and merges overlapping or adjacent spans into strictly ascending order.
@@ -51,9 +56,15 @@ fn normalize_dag_spans(mut spans: Vec<KeySpan>) -> Vec<KeySpan> {
   spans.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
   let mut out: Vec<KeySpan> = Vec::with_capacity(spans.len());
   for (s, e) in spans {
-    if !e.is_empty() && s >= e { continue; }
-    if let Some(last) = out.last_mut() && (last.1.is_empty() || s <= last.1) {
-      if e.is_empty() || (!last.1.is_empty() && e > last.1) { last.1 = e; }
+    if !e.is_empty() && s >= e {
+      continue;
+    }
+    if let Some(last) = out.last_mut()
+      && (last.1.is_empty() || s <= last.1)
+    {
+      if e.is_empty() || (!last.1.is_empty() && e > last.1) {
+        last.1 = e;
+      }
       continue;
     }
     out.push((s, e));
@@ -198,23 +209,61 @@ pub(super) fn make_leaf_fn<B: KvClient>(
       if entry.materialized || entry.query_sql.is_empty() {
         continue;
       }
-      let bind_ctx = BindContext::new(auth.org_id, auth.db_id, auth.db_name.as_str(), auth.role_name.as_str())
-        .with_search_path(&path_ref_li);
-      let role_ctx = RoleContext { role_id: auth.role_id, is_superuser: auth.is_superuser, bypass_rls, scope: auth.scope };
-      let Ok(mut sub_plan) = bind_sql(catalog.as_ref(), bind_ctx, role_ctx, &entry.query_sql) else { continue; };
-      if check_billing_privilege(&sub_plan, &auth).is_err() || check_admin_privilege(&sub_plan, &auth).is_err() { continue; }
+      let bind_ctx = BindContext::new(
+        auth.org_id,
+        auth.db_id,
+        auth.db_name.as_str(),
+        auth.role_name.as_str(),
+      )
+      .with_search_path(&path_ref_li);
+      let role_ctx = RoleContext {
+        role_id: auth.role_id,
+        is_superuser: auth.is_superuser,
+        bypass_rls,
+        scope: auth.scope,
+      };
+      let Ok(mut sub_plan) = bind_sql(catalog.as_ref(), bind_ctx, role_ctx, &entry.query_sql)
+      else {
+        continue;
+      };
+      if check_billing_privilege(&sub_plan, &auth).is_err()
+        || check_admin_privilege(&sub_plan, &auth).is_err()
+      {
+        continue;
+      }
       if check_plan_table_priv_with_transition_in(
-        &engine_rc, &auth, Some(catalog.as_ref()), &sub_plan, transition_table_map.as_deref(), backend_pid,
-      ).is_err() { continue; }
+        &engine_rc,
+        &auth,
+        Some(catalog.as_ref()),
+        &sub_plan,
+        transition_table_map.as_deref(),
+        backend_pid,
+      )
+      .is_err()
+      {
+        continue;
+      }
       let _ = OptimizerPipeline::optimize_logical(&mut sub_plan, dialect_policy::<PgDialect>());
       let Ok(exec) = compile_plan_rc_with_spi(
-        ctx, Rc::new(sub_plan), param_li,
+        ctx,
+        Rc::new(sub_plan),
+        param_li,
         PlanCompileCfg {
-          sys_host: sys_host.clone(), cte_state: HashMap::default(), gin: GinPushdown::default(),
-          dag_stat: None, outer: None, sql_srf: HashMap::default(), reorder_report: None, stats: None,
+          sys_host: sys_host.clone(),
+          cte_state: HashMap::default(),
+          gin: GinPushdown::default(),
+          dag_stat: None,
+          outer: None,
+          sql_srf: HashMap::default(),
+          reorder_report: None,
+          stats: None,
         },
-      ) else { continue; };
-      view_exec_map.borrow_mut().insert(PlanId(index as u32), exec);
+      ) else {
+        continue;
+      };
+      view_exec_map
+        .borrow_mut()
+        .insert(PlanId(index as u32), exec);
     }
   }
   // Pre-collect partition child maps per scan node in this query.
@@ -254,16 +303,20 @@ pub(super) fn make_leaf_fn<B: KvClient>(
       if layout.streamed {
         layout.streamed = !dag_scan_is_desc(&compiled.plan.root)
           && plan_ref_scan.node(*scan_id).is_some_and(|node| match node {
-            PlanNode::Scan(scan) => !part_child_map.contains_key(&scan.table_id)
-              && scan_lock_of(&plan_ref_scan, *scan_id).is_none()
-              && table_map.get(&scan.table_id).is_some_and(|meta| {
-                let Ok(store) = TableStore::new(meta.clone(), handle_col(meta)) else { return false; };
-                pushdown_map.get(scan_id).is_some_and(|pd| {
-                  pd.range_li.is_empty()
-                    || pushdown_row_span_li(&store, meta, &pd.range_li)
-                      .is_some_and(|spans| !spans.is_empty() && dag_spans_strict_asc(&spans))
+            PlanNode::Scan(scan) => {
+              !part_child_map.contains_key(&scan.table_id)
+                && scan_lock_of(&plan_ref_scan, *scan_id).is_none()
+                && table_map.get(&scan.table_id).is_some_and(|meta| {
+                  let Ok(store) = TableStore::new(meta.clone(), handle_col(meta)) else {
+                    return false;
+                  };
+                  pushdown_map.get(scan_id).is_some_and(|pd| {
+                    pd.range_li.is_empty()
+                      || pushdown_row_span_li(&store, meta, &pd.range_li)
+                        .is_some_and(|spans| !spans.is_empty() && dag_spans_strict_asc(&spans))
+                  })
                 })
-              }),
+            }
             _ => false,
           });
       }
@@ -316,11 +369,20 @@ pub(super) fn make_leaf_fn<B: KvClient>(
     }))
   };
   let exists_agg_f = make_exists_partial_agg_fn(ExistsAggCfg {
-    overlay_empty, has_real_transport, cop_cache, dag_backend: dag_backend.clone(),
-    copr_client: copr_client.clone(), txn_start_ts, txn: Rc::clone(&txn), effect: Rc::clone(&effect),
-    stmt_now_micro, param_owned: param_owned.clone(),
-    table_map: Rc::clone(&table_map), transition_table_map: transition_table_map.clone(),
-    part_child_map: part_child_map.clone(), pushdown_map: Rc::clone(&pushdown_map),
+    overlay_empty,
+    has_real_transport,
+    cop_cache,
+    dag_backend: dag_backend.clone(),
+    copr_client: copr_client.clone(),
+    txn_start_ts,
+    txn: Rc::clone(&txn),
+    effect: Rc::clone(&effect),
+    stmt_now_micro,
+    param_owned: param_owned.clone(),
+    table_map: Rc::clone(&table_map),
+    transition_table_map: transition_table_map.clone(),
+    part_child_map: part_child_map.clone(),
+    pushdown_map: Rc::clone(&pushdown_map),
   });
   let leaf_fn =
     move |plan: &PlanRef<'_>, id: PlanId, outer: LeafOuter<'_>, plan_for_leaf: &Rc<PlanIr>| {
@@ -476,9 +538,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
             && let Some(idx_pick) = select_best_secondary_index_with_stats(
               &hint_ctx,
               &range_hint,
-              stats
-                .as_deref()
-                .map(|s| s as &dyn StatsCatalogSpi),
+              stats.as_deref().map(|s| s as &dyn StatsCatalogSpi),
             )
           {
             // `pushdown.range_li` holds primary-key bound derived from the scan
@@ -515,20 +575,33 @@ pub(super) fn make_leaf_fn<B: KvClient>(
               Some(range_li) if !range_li.is_empty() => range_li,
               _ => {
                 if !range_hint.range_li.is_empty() {
-                  range_hint.range_li.iter()
+                  range_hint
+                    .range_li
+                    .iter()
                     .map(|(s, e)| store.row_span(s.as_deref(), e.as_deref()))
                     .filter(|(s, e)| e.is_empty() || s < e)
                     .collect()
                 } else {
-                  let (s, e) = store.row_span(range_hint.start.as_deref(), range_hint.stop.as_deref());
-                  if e.is_empty() || s < e { vec![(s, e)] } else { Vec::new() }
+                  let (s, e) =
+                    store.row_span(range_hint.start.as_deref(), range_hint.stop.as_deref());
+                  if e.is_empty() || s < e {
+                    vec![(s, e)]
+                  } else {
+                    Vec::new()
+                  }
                 }
               }
             };
             if dag_range_li.is_empty() {
-              return Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(dag_out_ty, Vec::new())))));
+              return Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
+                dag_out_ty,
+                Vec::new(),
+              )))));
             }
-            if pushed_partial && compiled.partial_agg.as_ref().is_some_and(|l| l.streamed) && !dag_spans_strict_asc(&dag_range_li) {
+            if pushed_partial
+              && compiled.partial_agg.as_ref().is_some_and(|l| l.streamed)
+              && !dag_spans_strict_asc(&dag_range_li)
+            {
               dag_range_li = normalize_dag_spans(dag_range_li);
             }
             // Multi-range `KeyRanges::split` paging (mirroring TiDB `calculateRemain`)
@@ -581,20 +654,33 @@ pub(super) fn make_leaf_fn<B: KvClient>(
             }
             return Ok(Some(exec));
           }
-          let mut table_scan = TableScanExec::new(store, Rc::clone(&txn), projection.clone(), out_ty)
-            .with_sys_col_li(scan.sys_col_li.clone());
-          if let Some((strength, policy)) = scan_lock { table_scan = table_scan.with_lock(strength, policy); }
-          if let Some(used_slot_li) = used_slot_li && used_slot_li.len() < projection.len().saturating_add(scan.sys_col_li.len()) {
+          let mut table_scan =
+            TableScanExec::new(store, Rc::clone(&txn), projection.clone(), out_ty)
+              .with_sys_col_li(scan.sys_col_li.clone());
+          if let Some((strength, policy)) = scan_lock {
+            table_scan = table_scan.with_lock(strength, policy);
+          }
+          if let Some(used_slot_li) = used_slot_li
+            && used_slot_li.len() < projection.len().saturating_add(scan.sys_col_li.len())
+          {
             table_scan = table_scan.with_decode_slot_li(used_slot_li);
           }
           if !range_hint.range_li.is_empty() {
             table_scan = table_scan.with_range_li(range_hint.range_li);
           } else {
-            if let Some(start) = range_hint.start { table_scan = table_scan.with_start(start); }
-            if let Some(stop) = range_hint.stop { table_scan = table_scan.with_stop(stop); }
+            if let Some(start) = range_hint.start {
+              table_scan = table_scan.with_start(start);
+            }
+            if let Some(stop) = range_hint.stop {
+              table_scan = table_scan.with_stop(stop);
+            }
           }
-          if range_hint.reverse { table_scan = table_scan.with_reverse(true); }
-          if let Some(limit) = range_hint.limit { table_scan = table_scan.with_limit(limit); }
+          if range_hint.reverse {
+            table_scan = table_scan.with_reverse(true);
+          }
+          if let Some(limit) = range_hint.limit {
+            table_scan = table_scan.with_limit(limit);
+          }
           if let Some(child_meta_li) = child_meta_li {
             let pruned_phys_li = part_dir_map.get(&scan.table_id).and_then(|part_dir| {
               prune_partition_phys_li(
@@ -791,5 +877,11 @@ pub(super) fn make_leaf_fn<B: KvClient>(
         _ => Ok(None),
       }
     };
-  Rc::new(RefCell::new(LeafFn { f: leaf_fn, pk_f: pk_fn, exists_agg_f, plan: plan_cell, partial_agg_map }))
+  Rc::new(RefCell::new(LeafFn {
+    f: leaf_fn,
+    pk_f: pk_fn,
+    exists_agg_f,
+    plan: plan_cell,
+    partial_agg_map,
+  }))
 }

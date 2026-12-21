@@ -453,13 +453,8 @@ async fn load_dml_target_row_li_pushdown<B: KvClient>(
     return Ok(None);
   };
   let spec = compile_index_spec(src_meta, &idx_pick.index)?;
-  let idx_pair_li = scan_key_range_all(
-    txn,
-    src_meta.phys_table_id,
-    &idx_pick.start,
-    &idx_pick.stop,
-  )
-  .await?;
+  let idx_pair_li =
+    scan_key_range_all(txn, src_meta.phys_table_id, &idx_pick.start, &idx_pick.stop).await?;
   let mut handle_li = Vec::with_capacity(idx_pair_li.len());
   let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(idx_pair_li.len());
   for (key, value) in idx_pair_li {

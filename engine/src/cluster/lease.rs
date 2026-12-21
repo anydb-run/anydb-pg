@@ -13,9 +13,7 @@ use crate::{
     bind_snapshot_slot, engine_key_of,
     infra::{CoreClient, InfraClient, LocalClient, WorkerClient, format_key_hex},
     insert_core_client, local_node_min, report_client_applied, store_node_lease,
-    topology::{
-      CoreReport, CoreReportTx, NodeCoordinator, SnapshotPublishAck, SummaryRx,
-    },
+    topology::{CoreReport, CoreReportTx, NodeCoordinator, SnapshotPublishAck, SummaryRx},
     with_core_client_mut, with_standalone_gen,
   },
 };
@@ -284,7 +282,11 @@ impl<B: KvClient> EngineCtx<B> {
     with_core_client_mut(engine_key, |slot| {
       if let Some(CoreClient::Worker(worker)) = slot {
         if let Some(mut summary) = ack.summary {
-          summary.generation = Some(summary.generation.map_or(ack.generation, |cur| cur.max(ack.generation)));
+          summary.generation = Some(
+            summary
+              .generation
+              .map_or(ack.generation, |cur| cur.max(ack.generation)),
+          );
           worker.last_summary = Some(summary);
         }
         worker.last_lease = ack.lease;

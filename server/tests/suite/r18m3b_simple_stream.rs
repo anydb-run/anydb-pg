@@ -1,7 +1,5 @@
 //! Wire-level tests for chunk-streaming simple queries and mid-stream errors.
 
-use crate::support;
-
 use core::cell::Cell;
 use std::{borrow::Cow, rc::Rc};
 
@@ -22,8 +20,12 @@ use support::{
   harness::{bind, cfg},
   hook::NoHook,
   repl::MockRepl,
-  wire::{error_response, expect_command, expect_ready, expect_row_description, expect_tag, expect_value},
+  wire::{
+    error_response, expect_command, expect_ready, expect_row_description, expect_tag, expect_value,
+  },
 };
+
+use crate::support;
 
 struct StreamOpen {
   total_chunk: usize,
@@ -160,7 +162,14 @@ impl SqlSessionSpi for StreamSession {
   async fn sync(&mut self, _: bool) -> PgResult<()> {
     Ok(())
   }
-  async fn parse(&mut self, _: &str, _: &str, _: &[Oid], _: TimeoutBudget, _: &AbortToken) -> PgResult<()> {
+  async fn parse(
+    &mut self,
+    _: &str,
+    _: &str,
+    _: &[Oid],
+    _: TimeoutBudget,
+    _: &AbortToken,
+  ) -> PgResult<()> {
     Ok(())
   }
   async fn bind(&mut self, _: BindReq<'_>) -> PgResult<()> {
@@ -172,7 +181,13 @@ impl SqlSessionSpi for StreamSession {
   async fn describe_portal<'s>(&'s self, _: &str) -> PgResult<Vec<FieldDescription<'s>>> {
     Err(pg_error("34000", "unknown portal"))
   }
-  async fn execute_portal<'s>(&'s mut self, _: &str, _: u32, _: TimeoutBudget, _: &AbortToken) -> PgResult<ExecOutput<'s>> {
+  async fn execute_portal<'s>(
+    &'s mut self,
+    _: &str,
+    _: u32,
+    _: TimeoutBudget,
+    _: &AbortToken,
+  ) -> PgResult<ExecOutput<'s>> {
     Err(pg_error("34000", "unknown portal"))
   }
   async fn next_copy_out(&mut self, _: TimeoutBudget, _: &AbortToken) -> PgResult<CopyOutStep> {
@@ -251,12 +266,18 @@ async fn simple_query_streams_multiple_chunks_end_to_end() {
   };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
-    client.login(USER, PASSWORD, 0x0003_0000).await.expect("login");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
     client.query("SELECT v FROM big").await.expect("query");
     assert_eq!(expect_row_description(&mut client).await, 1);
     for chunk in 0..3 {
       for row in 0..4 {
-        assert_eq!(expect_value(&mut client).await, format!("chunk-{chunk}-row-{row}"));
+        assert_eq!(
+          expect_value(&mut client).await,
+          format!("chunk-{chunk}-row-{row}")
+        );
       }
     }
     assert_eq!(expect_command(&mut client).await, "SELECT 12");
@@ -292,11 +313,17 @@ async fn simple_query_mid_stream_error_sends_error_after_data_rows() {
   };
   let client = async move {
     let mut client = Client::dial(addr).await.expect("dial");
-    client.login(USER, PASSWORD, 0x0003_0000).await.expect("login");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
     client.query("SELECT v FROM big").await.expect("query");
     assert_eq!(expect_row_description(&mut client).await, 1);
     for row in 0..4 {
-      assert_eq!(expect_value(&mut client).await, format!("chunk-0-row-{row}"));
+      assert_eq!(
+        expect_value(&mut client).await,
+        format!("chunk-0-row-{row}")
+      );
     }
     let frame = expect_tag(&mut client, b'E').await;
     let err = error_response(&frame);

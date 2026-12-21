@@ -124,7 +124,10 @@ pub(super) fn bind_column_constraint_li(
         let on_delete = fk_action(*on_delete);
         let part_li = node_list_part_li(arena, *table);
         let Some(ref_tbl) = part_li.last().filter(|part| !part.is_empty()) else {
-          return Err(pg_error(SQLSTATE_SYNTAX_ERROR, "missing referenced table name"));
+          return Err(pg_error(
+            SQLSTATE_SYNTAX_ERROR,
+            "missing referenced table name",
+          ));
         };
         let ref_schema = match part_li.as_slice() {
           [schema, _] | [_, schema, _] => Some(LocalHipStr::from(schema.as_str())),

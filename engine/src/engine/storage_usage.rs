@@ -3,8 +3,8 @@
 use std::time::Instant;
 
 use anydb_base::{
-  DatabaseId, EngineKind, KeyRange, KeyspaceSlot, OrgId, RawUsageDelta, TimeoutBudget,
-  UserId, tso_physical_ms,
+  DatabaseId, EngineKind, KeyRange, KeyspaceSlot, OrgId, RawUsageDelta, TimeoutBudget, UserId,
+  tso_physical_ms,
 };
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_ddl::{GcQueue, GcRange, GcTask};
@@ -281,13 +281,7 @@ impl<B: KvClient> EngineCtx<B> {
   }
 
   /// Emits one database-level storage deduction into the local raw map.
-  fn record_storage_deduction(
-    &self,
-    org_id: OrgId,
-    db_id: DatabaseId,
-    commit_ts: u64,
-    byte: u64,
-  ) {
+  fn record_storage_deduction(&self, org_id: OrgId, db_id: DatabaseId, commit_ts: u64, byte: u64) {
     let signed = i64::try_from(byte).unwrap_or(i64::MAX);
     self.record_local_usage_delta(
       org_id,
@@ -380,9 +374,7 @@ impl<B: KvClient> EngineCtx<B> {
       KeyspaceSlot::Engine(EngineKind::Pg),
     );
     let backend = self.kv_backend();
-    GcQueue::new()
-      .persist(&backend, &task, budget)
-      .await?;
+    GcQueue::new().persist(&backend, &task, budget).await?;
     Ok(())
   }
 }

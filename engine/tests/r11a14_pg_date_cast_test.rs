@@ -1,9 +1,9 @@
 //! r11a14: PostgreSQL date(text) and timestamp(text) cast-style functions.
 
-#[path = "support/mod.rs"]
-mod support;
 #[path = "support/auth.rs"]
 mod auth;
+#[path = "support/mod.rs"]
+mod support;
 
 use core::str::from_utf8;
 use std::rc::Rc;
@@ -42,7 +42,12 @@ async fn cell_str(
 async fn build() -> Result<EmbedSqlSession<MockTiKvClient>, String> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
   engine
-    .seed("date_cast_org", "main_db", "admin", TimeoutCeiling::default())
+    .seed(
+      "date_cast_org",
+      "main_db",
+      "admin",
+      TimeoutCeiling::default(),
+    )
     .await
     .map_err(|e| e.to_string())?;
   let auth =
@@ -61,11 +66,7 @@ fn pg_date_and_timestamp_cast_functions() -> Result<(), String> {
       Some(String::from("1994-01-01"))
     );
     assert_eq!(
-      cell_str(
-        &mut session,
-        "SELECT timestamp('1994-01-01 12:00:00')"
-      )
-      .await?,
+      cell_str(&mut session, "SELECT timestamp('1994-01-01 12:00:00')").await?,
       Some(String::from("1994-01-01 12:00:00"))
     );
     assert_eq!(

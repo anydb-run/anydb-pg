@@ -87,13 +87,11 @@ fn marker_li(fx: &Fx) -> Vec<RawRow> {
     return Vec::new();
   };
   let packed = fx.codec.pack_range(&begin, &end);
-  fx
-    .cluster
+  fx.cluster
     .scan_range(&packed.start, &packed.end, fx.cluster.tso_one(), 100_000)
     .into_iter()
     .filter_map(|(key, value)| {
-      fx
-        .codec
+      fx.codec
         .strip_key(&key)
         .ok()
         .map(|logical| (logical.to_vec(), value))
@@ -103,7 +101,10 @@ fn marker_li(fx: &Fx) -> Vec<RawRow> {
 
 /// Reads one raw row inside the test cluster.
 fn raw_value(fx: &Fx, key: &[u8]) -> Result<Option<Vec<u8>>, TestError> {
-  Ok(fx.cluster.get_value(&fx.codec.pack_key(key), fx.cluster.tso_one()))
+  Ok(
+    fx.cluster
+      .get_value(&fx.codec.pack_key(key), fx.cluster.tso_one()),
+  )
 }
 
 /// Deletes every graph row under `prefix`.
@@ -115,8 +116,7 @@ fn clear_prefix(fx: &Fx, prefix: &[u8]) -> Result<(), TestError> {
     .scan_range(&packed.start, &packed.end, fx.cluster.tso_one(), 100_000)
     .into_iter()
     .filter_map(|(key, _)| {
-      fx
-        .codec
+      fx.codec
         .strip_key(&key)
         .ok()
         .map(|logical| logical.to_vec())
@@ -133,11 +133,7 @@ fn node_vector(fx: &Fx, spec: &KvHnsw, node: u64) -> Result<Option<Vec<f32>>, Te
 }
 
 /// Forward handle mapping of one node: `(space, handle bytes)`.
-fn forward_mapping(
-  fx: &Fx,
-  spec: &KvHnsw,
-  node: u64,
-) -> Result<Option<HandleMapping>, TestError> {
+fn forward_mapping(fx: &Fx, spec: &KvHnsw, node: u64) -> Result<Option<HandleMapping>, TestError> {
   let mut key = spec.base_prefix()?;
   key.push(HANDLE_TAG);
   key.extend_from_slice(&biject64(node).to_be_bytes());
@@ -163,7 +159,10 @@ fn reverse_node(
     return Ok(None);
   };
   Ok(Some(u64::from_be_bytes(
-    raw.as_slice().try_into().map_err(|_| "reverse node width")?,
+    raw
+      .as_slice()
+      .try_into()
+      .map_err(|_| "reverse node width")?,
   )))
 }
 
@@ -252,10 +251,7 @@ fn old_marker_replays_current_main_row_across_two_cold_loads() -> TestResult {
         );
         assert_eq!(node_vector(&fx, &spec, 1)?, Some(vec![0.0, 1.0, 0.0]));
         let raw = Handle::Int(1).encode_handle();
-        assert_eq!(
-          forward_mapping(&fx, &spec, 1)?,
-          Some((0, raw.clone()))
-        );
+        assert_eq!(forward_mapping(&fx, &spec, 1)?, Some((0, raw.clone())));
         assert_eq!(reverse_node(&fx, &spec, 0, &raw)?, Some(1));
         assert_eq!(main_row_vector(&mut fx, 1).await?, vec![0.0, 1.0, 0.0]);
       }
@@ -351,7 +347,10 @@ fn same_name_index_rebuild_drops_old_generation_marker() -> TestResult {
       )
       .await?;
       let new = index_spec(&mut fx.session, "t", "t_hnsw", "i").await?;
-      assert_ne!(old.index_id, new.index_id, "a rebuilt index owns a new generation");
+      assert_ne!(
+        old.index_id, new.index_id,
+        "a rebuilt index owns a new generation"
+      );
       let table_id = table_id(&fx)?;
       let marker = marker_key(
         fx.org_id,
@@ -367,7 +366,10 @@ fn same_name_index_rebuild_drops_old_generation_marker() -> TestResult {
       )?;
       fx.engine.mark_db_stale(fx.org_id, fx.db_id, 0, None);
       run_sql(&mut fx.session, "SELECT count(*) FROM t").await?;
-      assert!(marker_li(&fx).is_empty(), "the old generation marker is dropped");
+      assert!(
+        marker_li(&fx).is_empty(),
+        "the old generation marker is dropped"
+      );
       assert_eq!(node_vector(&fx, &new, 77)?, None);
       Ok::<(), TestError>(())
     })
@@ -417,7 +419,10 @@ fn retirement_failure_keeps_marker_until_next_recovery() -> TestResult {
       raw_delete_li(&fx.cluster, &fx.codec, &[forged_key])?;
       fx.engine.mark_db_stale(fx.org_id, fx.db_id, 0, None);
       run_sql(&mut fx.session, "SELECT count(*) FROM t").await?;
-      assert!(marker_li(&fx).is_empty(), "the retried sync retires its marker");
+      assert!(
+        marker_li(&fx).is_empty(),
+        "the retried sync retires its marker"
+      );
       assert_eq!(node_vector(&fx, &spec, 1)?, Some(vec![1.0, 0.0, 0.0]));
       Ok::<(), TestError>(())
     })
@@ -433,17 +438,10 @@ fn marker_scan_rejects_legacy_intent_layout() -> TestResult {
     rt.block_on(async {
       let mut fx = fixture("r11p16f").await?;
       let _ = setup_table(&mut fx).await?;
-      let legacy = anydb_catalog::hnsw_intent_key(
-        fx.org_id.get(),
-        fx.db_id.get(),
-        1,
-        2,
-        0,
-        &[3; 8],
-      );
+      let legacy =
+        anydb_catalog::hnsw_intent_key(fx.org_id.get(), fx.db_id.get(), 1, 2, 0, &[3; 8]);
       // Rewrite the tail into the legacy `(start_ts, seq)` two-field shape.
-      let db_prefix =
-        anydb_catalog::hnsw_intent_db_prefix(fx.org_id.get(), fx.db_id.get());
+      let db_prefix = anydb_catalog::hnsw_intent_db_prefix(fx.org_id.get(), fx.db_id.get());
       let mut legacy_key = db_prefix;
       legacy_key.extend_from_slice(&777_u64.to_be_bytes());
       legacy_key.extend_from_slice(&0_u64.to_be_bytes());

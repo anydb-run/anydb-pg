@@ -489,4 +489,3 @@ fn user_create_and_delete_never_revoke_the_org() -> TestResult {
   })?;
   Ok(())
 }
-

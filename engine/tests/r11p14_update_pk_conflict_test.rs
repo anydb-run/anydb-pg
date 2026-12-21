@@ -101,7 +101,11 @@ fn row(value_li: &[i64]) -> InboundRow {
   }
 }
 
-fn new_sink(fx: &Fixture, rel_id: u32, state: SubscriptionSyncState) -> EmbedInboundSink<MockTiKvClient> {
+fn new_sink(
+  fx: &Fixture,
+  rel_id: u32,
+  state: SubscriptionSyncState,
+) -> EmbedInboundSink<MockTiKvClient> {
   EmbedInboundSink::new(
     InboundSinkStorage {
       backend: fx.engine.backend.clone(),
@@ -113,10 +117,7 @@ fn new_sink(fx: &Fixture, rel_id: u32, state: SubscriptionSyncState) -> EmbedInb
   )
   .with_tier2(fx.engine.tier2.clone_repl_handle())
   .with_trigger_host(Rc::clone(&fx.engine), fx.auth.clone())
-  .with_subscription_sync(
-    subscription_state_key(fx.org_id, fx.db_id, rel_id),
-    state,
-  )
+  .with_subscription_sync(subscription_state_key(fx.org_id, fx.db_id, rel_id), state)
 }
 
 async fn load_sync(
@@ -160,9 +161,7 @@ fn pk_change_conflict_rolls_back_and_retries_once() -> TestResult {
     sink.relation(&rel).await?;
 
     sink.begin(1).await?;
-    sink
-      .update(&rel, Some(&row(&[1])), &row(&[2, 20]))
-      .await?;
+    sink.update(&rel, Some(&row(&[1])), &row(&[2, 20])).await?;
     assert!(
       sink.commit(0x10).await.is_err(),
       "migration onto an occupied primary key must fail"
@@ -183,9 +182,7 @@ fn pk_change_conflict_rolls_back_and_retries_once() -> TestResult {
 
     run_sql(&mut fx.session, "DELETE FROM t WHERE id = 2").await?;
     sink.begin(1).await?;
-    sink
-      .update(&rel, Some(&row(&[1])), &row(&[2, 20]))
-      .await?;
+    sink.update(&rel, Some(&row(&[1])), &row(&[2, 20])).await?;
     sink.commit(0x20).await?;
     let rows = run_sql(&mut fx.session, "SELECT id, v FROM t ORDER BY id").await?;
     assert_eq!(rows.len(), 1);
@@ -210,7 +207,11 @@ fn composite_pk_migration_checks_free_and_conflicting_new_keys() -> TestResult {
       "CREATE TABLE c (a int8, b int8, v int8, PRIMARY KEY (a, b))",
     )
     .await?;
-    run_sql(&mut fx.session, "INSERT INTO c VALUES (1, 1, 10), (1, 2, 20)").await?;
+    run_sql(
+      &mut fx.session,
+      "INSERT INTO c VALUES (1, 1, 10), (1, 2, 20)",
+    )
+    .await?;
     let rel = relation(
       815,
       "c",

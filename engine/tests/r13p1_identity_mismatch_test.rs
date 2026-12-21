@@ -116,10 +116,7 @@ fn new_sink(
   )
   .with_tier2(fx.engine.tier2.clone_repl_handle())
   .with_trigger_host(Rc::clone(&fx.engine), fx.auth.clone())
-  .with_subscription_sync(
-    subscription_state_key(fx.org_id, fx.db_id, rel_id),
-    state,
-  )
+  .with_subscription_sync(subscription_state_key(fx.org_id, fx.db_id, rel_id), state)
 }
 
 async fn load_sync(
@@ -146,11 +143,7 @@ fn cell_txt(row: &[Option<Vec<u8>>], idx: usize) -> String {
     .unwrap_or_default()
 }
 
-fn relation_frame<'a>(
-  rel_id: u32,
-  table: &'a str,
-  col_li: Vec<PgOutputColumn<'a>>,
-) -> Vec<u8> {
+fn relation_frame<'a>(rel_id: u32, table: &'a str, col_li: Vec<PgOutputColumn<'a>>) -> Vec<u8> {
   push_frame(&PgOutputMsg::Relation {
     stream_xid: None,
     rel_id,
@@ -195,16 +188,10 @@ fn update_delete_and_toast_read_reject_uncovered_local_key() -> TestResult {
     sink.set_session_replication_role(true).await?;
     let mut state = InboundState::new(PgOutputVersion::V4);
 
-    state
-      .apply(&begin_frame(100, 1), &mut sink)
-      .await?;
+    state.apply(&begin_frame(100, 1), &mut sink).await?;
     state
       .apply(
-        &relation_frame(
-          rel_id,
-          "t",
-          vec![col("a", true, 20), col("b", false, 20)],
-        ),
+        &relation_frame(rel_id, "t", vec![col("a", true, 20), col("b", false, 20)]),
         &mut sink,
       )
       .await?;
@@ -232,11 +219,12 @@ fn update_delete_and_toast_read_reject_uncovered_local_key() -> TestResult {
     assert_eq!(cell_txt(&rows[0], 1), "10");
     assert_eq!(cell_txt(&rows[1], 0), "2");
     assert_eq!(cell_txt(&rows[1], 1), "20");
-    assert_eq!(load_sync(&fx, rel_id).await?.map(|sync| sync.applied_lsn), None);
+    assert_eq!(
+      load_sync(&fx, rel_id).await?.map(|sync| sync.applied_lsn),
+      None
+    );
 
-    state
-      .apply(&begin_frame(200, 2), &mut sink)
-      .await?;
+    state.apply(&begin_frame(200, 2), &mut sink).await?;
     let err = state
       .apply(
         &push_frame(&PgOutputMsg::Delete {
@@ -265,13 +253,15 @@ fn update_delete_and_toast_read_reject_uncovered_local_key() -> TestResult {
       "CREATE TABLE tt (a int8, b int8, note text, CONSTRAINT tt_pk_b PRIMARY KEY (b))",
     )
     .await?;
-    run_sql(&mut fx.session, "INSERT INTO tt VALUES (1, 10, 'old'), (2, 20, 'keep')").await?;
+    run_sql(
+      &mut fx.session,
+      "INSERT INTO tt VALUES (1, 10, 'old'), (2, 20, 'keep')",
+    )
+    .await?;
     let toast_rel_id = 1302;
     let mut toast_sink = new_sink(&fx, toast_rel_id, SubscriptionSyncState::default());
     toast_sink.set_session_replication_role(true).await?;
-    state
-      .apply(&begin_frame(300, 3), &mut toast_sink)
-      .await?;
+    state.apply(&begin_frame(300, 3), &mut toast_sink).await?;
     state
       .apply(
         &relation_frame(
@@ -330,7 +320,11 @@ fn matching_key_updates_without_old_tuple_and_redefinition_replay() -> TestResul
       "CREATE TABLE same_pk (a int8 PRIMARY KEY, b int8)",
     )
     .await?;
-    run_sql(&mut fx.session, "INSERT INTO same_pk VALUES (1, 10), (2, 20)").await?;
+    run_sql(
+      &mut fx.session,
+      "INSERT INTO same_pk VALUES (1, 10), (2, 20)",
+    )
+    .await?;
 
     let rel_id = 1310;
     let mut sink = new_sink(&fx, rel_id, SubscriptionSyncState::default());
@@ -401,11 +395,7 @@ fn matching_key_updates_without_old_tuple_and_redefinition_replay() -> TestResul
     );
     sink.abort().await?;
 
-    run_sql(
-      &mut fx.session,
-      "ALTER TABLE t DROP CONSTRAINT t_pk_b",
-    )
-    .await?;
+    run_sql(&mut fx.session, "ALTER TABLE t DROP CONSTRAINT t_pk_b").await?;
     run_sql(
       &mut fx.session,
       "ALTER TABLE t ADD CONSTRAINT t_pk_a PRIMARY KEY (a)",

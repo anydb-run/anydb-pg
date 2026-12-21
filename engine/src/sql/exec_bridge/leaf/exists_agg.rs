@@ -88,8 +88,7 @@ pub(super) fn make_exists_partial_agg_fn<B: KvClient>(
       },
       |pushdown| pushdown.read,
     );
-    let Some((prefix, layout)) =
-      compile_exists_partial_dag(&cfg, plan, scan, &meta, spec, read)
+    let Some((prefix, layout)) = compile_exists_partial_dag(&cfg, plan, scan, &meta, spec, read)
     else {
       return Ok(None);
     };
@@ -184,9 +183,10 @@ fn compile_exists_partial_dag<B: KvClient>(
   let col_hint_li: Vec<anydb_expr::ColumnHint> = col_slice
     .iter()
     .map(|&col_id| {
-      meta
-        .column(col_id)
-        .map_or_else(|| anydb_expr::ColumnHint::new(SqlType::Unknown), column_hint)
+      meta.column(col_id).map_or_else(
+        || anydb_expr::ColumnHint::new(SqlType::Unknown),
+        column_hint,
+      )
     })
     .collect();
   let primary_col_id_li = pk_col_li(meta).map(<[_]>::to_vec).unwrap_or_default();

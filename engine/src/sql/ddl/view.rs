@@ -440,7 +440,7 @@ pub(super) async fn exec_refresh_matview<B: KvClient>(
       catalog_store::finish_view_refresh(&engine.catalog.kv, fence, false, Vec::new(), budget)
         .await;
     let next_entry = match finish_res {
-      Ok(Some((next_entry, _, _))) => next_entry,
+      Ok(Some((next_entry, ..))) => next_entry,
       Ok(None) => {
         // The lease was lost after truncation committed; report the fence
         // conflict and let the new owner decide the visible view state.

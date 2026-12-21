@@ -8,9 +8,8 @@ use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::PlanIr;
 use ihash::HashMap;
 
-use crate::sql::EmbedSqlSession;
-
 use super::text::{ReadOnlyViolation, ast_read_only_violation, plan_read_only_violation};
+use crate::sql::EmbedSqlSession;
 
 mod ast;
 mod dml;

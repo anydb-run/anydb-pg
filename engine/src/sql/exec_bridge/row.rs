@@ -49,7 +49,6 @@ pub(crate) fn table_meta_for<B: KvClient>(
 }
 
 pub(crate) use anydb_catalog::handle_col;
-
 /// Active primary-key columns of `meta`, if a primary key is usable.
 pub(crate) use anydb_exec::pk_col_li;
 

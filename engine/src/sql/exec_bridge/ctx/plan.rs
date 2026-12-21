@@ -3,9 +3,7 @@
 use anydb_pg_proto::{FormatCode, TimeZoneSpec};
 
 use super::{dag::build_scan_dag_map, *};
-use crate::sql::{
-  FLAT_NULL_START, admin::preload_admin_row_map, prelude::encode_row_cell_into,
-};
+use crate::sql::{FLAT_NULL_START, admin::preload_admin_row_map, prelude::encode_row_cell_into};
 
 /// Compiles and pulls one query plan through `TiKvPushdownSplitter` + `anydb_exec`.
 pub(crate) async fn execute_query_plan<B: KvClient>(
@@ -168,17 +166,13 @@ pub(crate) fn encode_chunk_into_flat(
     out.row_cnt = out.row_cnt.saturating_add(1);
   }
   Ok(
-    out
-      .buf
-      .len()
-      .saturating_sub(before_buf)
-      .saturating_add(
-        out
-          .span_li
-          .len()
-          .saturating_sub(before_span)
-          .saturating_mul(size_of::<(u32, u32)>()),
-      ),
+    out.buf.len().saturating_sub(before_buf).saturating_add(
+      out
+        .span_li
+        .len()
+        .saturating_sub(before_span)
+        .saturating_mul(size_of::<(u32, u32)>()),
+    ),
   )
 }
 

@@ -5,12 +5,12 @@
 //! builtin evaluation and relation materialization lives on [`PgSysViewProvider`]
 //! through [`SysViewHostSpi`], so the executor never names a PostgreSQL type.
 
-use std::rc::Rc;
+use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{OwnedDatum, SchemaId, SqlType};
 use anydb_exec::{
-  DataRow, Error as ExecError, PluginResult, PluginSqlResult, Result as ExecResult, SysViewHostSpi,
-  plugin_feature_not_supported,
+  DEFAULT_CHUNK_ROW_CNT, DataRow, Error as ExecError, PluginResult, PluginSqlResult,
+  Result as ExecResult, RowChunkSource, SysViewHostSpi, plugin_feature_not_supported,
 };
 use anydb_sql_dialect::SysViewProviderSpi;
 use hio::sync::Notify;
@@ -66,20 +66,39 @@ impl PgSysViewProvider {
     self.ctx.advisory_remote = remote;
   }
 
-  /// Materializes one virtual relation with the pushed `attrelid` point lookup.
-  pub fn scan_row_attrelid(&self, view_id: u32, attrelid: Option<u32>) -> ExecResult<Vec<DataRow>> {
-    let spec = relation_by_oid(view_id)
-      .ok_or_else(|| ExecError::UnknownRelation(view_id.to_string().into()))?;
-    let lookup = attrelid.map_or_else(Lookup::none, Lookup::by_attrelid);
-    let mut scan = VirtualSysTableScan::new(spec, &self.source, &self.ctx, lookup);
-    let row_li = scan.collect();
-    if let Some(err) = scan.error() {
-      return Err(to_exec_error(Error::Backend {
-        sqlstate: err.sqlstate(),
-        message: err.to_string(),
-      }));
+}
+
+/// Streaming cursor over one PostgreSQL virtual relation.
+pub struct PgSysViewScan {
+  inner: Box<dyn RowChunkSource>,
+  pending: VecDeque<DataRow>,
+}
+
+impl PgSysViewScan {
+  fn next_chunk_limit(&mut self, limit: usize) -> ExecResult<Option<Vec<DataRow>>> {
+    let cap = limit.max(1);
+    let mut out = Vec::with_capacity(cap);
+    while out.len() < cap {
+      if self.pending.is_empty() {
+        match self.inner.next_chunk()? {
+          Some(row_li) => self.pending.extend(row_li),
+          None => break,
+        }
+      }
+      let take = (cap - out.len()).min(self.pending.len());
+      out.extend(self.pending.drain(..take));
     }
-    Ok(row_li)
+    if out.is_empty() {
+      Ok(None)
+    } else {
+      Ok(Some(out))
+    }
+  }
+}
+
+impl RowChunkSource for PgSysViewScan {
+  fn next_chunk(&mut self) -> ExecResult<Option<Vec<DataRow>>> {
+    self.next_chunk_limit(DEFAULT_CHUNK_ROW_CNT)
   }
 }
 
@@ -150,6 +169,8 @@ impl SysViewProviderSpi for PgSysViewProvider {
 }
 
 impl SysViewHostSpi for PgSysViewProvider {
+  type ScanCursor = PgSysViewScan;
+
   fn eval_builtin(&self, name: &str, arg_li: &[OwnedDatum]) -> ExecResult<OwnedDatum> {
     let mut eval = SysFuncEval::new(&self.ctx, &self.source);
     eval.eval(name, arg_li).map_err(to_exec_error)
@@ -199,8 +220,28 @@ impl SysViewHostSpi for PgSysViewProvider {
     guc.get(name).map(str::to_owned)
   }
 
-  fn materialize_scan(&self, view_id: u32, key_opt: Option<u32>) -> ExecResult<Vec<DataRow>> {
-    self.scan_row_attrelid(view_id, key_opt)
+  fn open_scan(&self, view_id: u32, key_opt: Option<u32>) -> ExecResult<Self::ScanCursor> {
+    let spec = relation_by_oid(view_id)
+      .ok_or_else(|| ExecError::UnknownRelation(view_id.to_string().into()))?;
+    let lookup = key_opt.map_or_else(Lookup::none, Lookup::by_attrelid);
+    let inner = VirtualSysTableScan::open_owned(
+      spec,
+      self.source.clone(),
+      self.ctx.clone(),
+      lookup,
+    );
+    Ok(PgSysViewScan {
+      inner: Box::new(inner),
+      pending: VecDeque::new(),
+    })
+  }
+
+  fn next_scan_chunk(
+    &self,
+    scan: &mut Self::ScanCursor,
+    limit: usize,
+  ) -> ExecResult<Option<Vec<DataRow>>> {
+    scan.next_chunk_limit(limit)
   }
 
   fn exec_spi(&self, _sql: &str, _read_only: bool, _max_row: u64) -> PluginResult<PluginSqlResult> {

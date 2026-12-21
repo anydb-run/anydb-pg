@@ -1,8 +1,6 @@
 //! Test-only helpers shared by the binder integration tests.
 
-use anydb_base::{
-  ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
-};
+use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_expr::{ExprNode, FuncId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};

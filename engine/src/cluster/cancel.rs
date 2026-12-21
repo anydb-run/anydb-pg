@@ -4,12 +4,12 @@ use anydb_catalog::{CATALOG_SCAN_PAGE_ROW_MAX, RawPair};
 use anydb_net::PID_NODE_MASK;
 use anydb_pg_server::cluster::WireCancel;
 use anydb_runtime::runtime::reopen_feed;
+use hio::chan::{AsyncRx, spsc};
 
 use super::{
-  *,
   fanout::{NodeCancelMsg, NodeNotifyMsg, apply_fanout_cancel, deliver_fanout_notify},
+  *,
 };
-use hio::chan::{AsyncRx, spsc};
 
 /// Maximum reclaim writes committed by one cancel-signal cleanup batch.
 const CANCEL_SIGNAL_DELETE_BATCH: usize = 256;
@@ -77,10 +77,7 @@ pub struct EmbedCancelListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFee
 impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
   /// Builds one listener consuming fanned-out events from the Infra core.
   #[must_use]
-  pub fn from_fanout(
-    engine: Rc<EngineCtx<B>>,
-    rx: AsyncRx<spsc::Ring<NodeCancelMsg>>,
-  ) -> Self {
+  pub fn from_fanout(engine: Rc<EngineCtx<B>>, rx: AsyncRx<spsc::Ring<NodeCancelMsg>>) -> Self {
     Self {
       engine,
       pid_li: Vec::new(),
@@ -528,10 +525,7 @@ pub struct EmbedNotifyListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFee
 impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedNotifyListener<B, S> {
   /// Builds one listener consuming fanned-out events from the Infra core.
   #[must_use]
-  pub fn from_fanout(
-    engine: Rc<EngineCtx<B>>,
-    rx: AsyncRx<spsc::Ring<NodeNotifyMsg>>,
-  ) -> Self {
+  pub fn from_fanout(engine: Rc<EngineCtx<B>>, rx: AsyncRx<spsc::Ring<NodeNotifyMsg>>) -> Self {
     Self {
       engine,
       source: NotifySource::Fanout(rx),

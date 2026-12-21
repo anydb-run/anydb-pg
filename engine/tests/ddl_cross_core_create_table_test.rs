@@ -21,10 +21,7 @@ fn diag(error: Box<PgDiag>) -> String {
   format!("{} ({})", error.message, error.sqlstate)
 }
 
-fn core_on(
-  cluster: &MockCluster,
-  cfg: &AnyDbConfig,
-) -> Result<MockEngine, Box<dyn error::Error>> {
+fn core_on(cluster: &MockCluster, cfg: &AnyDbConfig) -> Result<MockEngine, Box<dyn error::Error>> {
   let codec = cluster.codec(&cfg.keyspace).expect("keyspace");
   let id = KeyspaceId::new(codec.id().get().min(0x00FF_FFFF))?;
   let keyspace = KeyspaceCodec::new(id, codec.name());

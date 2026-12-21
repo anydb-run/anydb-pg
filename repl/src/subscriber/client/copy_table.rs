@@ -1,6 +1,9 @@
 //! Publication table discovery and initial snapshot `COPY` synchronization.
 
-use core::{result::Result as CoreResult, str::FromStr, str::from_utf8};
+use core::{
+  result::Result as CoreResult,
+  str::{FromStr, from_utf8},
+};
 
 use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, PgLsn};
 
@@ -10,8 +13,7 @@ use crate::{
   subscriber::{
     copy::{BinaryCopyParser, CopyBatch, TextCopyParser},
     decode::{
-      InboundColumn, InboundRelation, InboundSink, error_text, quote_ident, resolve_wire_type,
-      text,
+      InboundColumn, InboundRelation, InboundSink, error_text, quote_ident, resolve_wire_type, text,
     },
   },
 };
@@ -29,12 +31,10 @@ impl PgReplSubscriber {
     let row = row_li
       .first()
       .ok_or_else(|| Error::Protocol("READ_REPLICATION_SLOT returned no row".into()))?;
-    let consistent_point = PgLsn::from_str(&text(
-      row.get(1).and_then(Option::as_deref),
-      "restart_lsn",
-    )?)
-    .map_err(|_| Error::Protocol("invalid restart_lsn".into()))?
-    .as_u64();
+    let consistent_point =
+      PgLsn::from_str(&text(row.get(1).and_then(Option::as_deref), "restart_lsn")?)
+        .map_err(|_| Error::Protocol("invalid restart_lsn".into()))?
+        .as_u64();
     let snapshot_name = match row.get(3) {
       Some(Some(raw)) => Some(text(Some(raw), "snapshot_name")?),
       _ => None,

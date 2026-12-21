@@ -64,9 +64,12 @@ fn current_for_rejects_unscoped_org() {
     ..UsageSnapshot::default()
   };
   let total = snapshot.current_for(&session(), OrgId::new(2), DatabaseId::new(1), 1_700_000_000);
-  assert_eq!(total, UsageCounter {
-    org_id: OrgId::new(2),
-    db_id: DatabaseId::new(1),
-    ..UsageCounter::default()
-  });
+  assert_eq!(
+    total,
+    UsageCounter {
+      org_id: OrgId::new(2),
+      db_id: DatabaseId::new(1),
+      ..UsageCounter::default()
+    }
+  );
 }

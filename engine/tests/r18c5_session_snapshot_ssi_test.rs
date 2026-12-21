@@ -11,9 +11,7 @@ use std::{
 };
 
 use anydb_base::{AdaptiveWindow, TimeoutBudget, TimeoutCeiling, WindowCfg};
-use anydb_catalog::{
-  Catalog, CatalogInvalidation, LockWake, MeshLockWake, node_lease_key,
-};
+use anydb_catalog::{Catalog, CatalogInvalidation, LockWake, MeshLockWake, node_lease_key};
 use anydb_cdc::{CdcChangeBatch, PipelineCfg};
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
@@ -95,21 +93,48 @@ impl KvIdentity for CountingKv {
 impl KvTxnRpc for CountingKv {
   async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
     self.cnt.prewrite_cnt.set(self.cnt.prewrite_cnt.get() + 1);
-    if req.mutation_li.iter().any(|m| is_node_lease_key(&m.key, &self.lease_key)) {
-      self.cnt.lease_prewrite_cnt.set(self.cnt.lease_prewrite_cnt.get() + 1);
+    if req
+      .mutation_li
+      .iter()
+      .any(|m| is_node_lease_key(&m.key, &self.lease_key))
+    {
+      self
+        .cnt
+        .lease_prewrite_cnt
+        .set(self.cnt.lease_prewrite_cnt.get() + 1);
     }
     self.inner.prewrite(req).await
   }
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> { self.inner.commit(req).await }
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> { self.inner.rollback(req).await }
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> { self.inner.pessimistic_lock(req).await }
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> { self.inner.pessimistic_rollback(req).await }
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> { self.inner.check_secondary_lock(req).await }
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> { self.inner.check_txn_status(req).await }
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> { self.inner.resolve_lock(req).await }
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> { self.inner.heartbeat(req).await }
-  async fn flush(&self, req: FlushReq) -> KvResult<()> { self.inner.flush(req).await }
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> { self.inner.buffer_get(req).await }
+  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
+    self.inner.commit(req).await
+  }
+  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
+    self.inner.rollback(req).await
+  }
+  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
+    self.inner.pessimistic_lock(req).await
+  }
+  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
+    self.inner.pessimistic_rollback(req).await
+  }
+  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
+    self.inner.check_secondary_lock(req).await
+  }
+  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
+    self.inner.check_txn_status(req).await
+  }
+  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
+    self.inner.resolve_lock(req).await
+  }
+  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
+    self.inner.heartbeat(req).await
+  }
+  async fn flush(&self, req: FlushReq) -> KvResult<()> {
+    self.inner.flush(req).await
+  }
+  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.buffer_get(req).await
+  }
 }
 
 impl KvClient for CountingKv {
@@ -119,7 +144,11 @@ impl KvClient for CountingKv {
   }
   async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.cnt.get_cnt.set(self.cnt.get_cnt.get() + 1);
-    if req.key_li.iter().any(|k| is_node_lease_key(k, &self.lease_key)) {
+    if req
+      .key_li
+      .iter()
+      .any(|k| is_node_lease_key(k, &self.lease_key))
+    {
       self.cnt.lease_get_cnt.set(self.cnt.lease_get_cnt.get() + 1);
     }
     self.inner.get(req).await
@@ -136,20 +165,64 @@ impl KvClient for CountingKv {
     self.cnt.scan_cnt.set(self.cnt.scan_cnt.get() + 1);
     self.inner.scan_byte(req, byte_max).await
   }
-  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> { self.inner.scan_lock(req).await }
-  async fn get_store_safe_ts(&self, s: u64, b: &[u8], e: &[u8], bg: TimeoutBudget, now: Instant) -> KvResult<u64> {
+  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
+    self.inner.scan_lock(req).await
+  }
+  async fn get_store_safe_ts(
+    &self,
+    s: u64,
+    b: &[u8],
+    e: &[u8],
+    bg: TimeoutBudget,
+    now: Instant,
+  ) -> KvResult<u64> {
     self.inner.get_store_safe_ts(s, b, e, bg, now).await
   }
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> { self.inner.coprocessor(req).await }
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> { self.inner.destroy_range(req).await }
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> { self.inner.route(start, end) }
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> { self.inner.window(store_id) }
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> { self.inner.route_prefix(start, end, max_region) }
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> { self.inner.route_suffix(lower, upper, max_region) }
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> { self.inner.warm_prefix(start, end, max_region, budget).await }
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> { self.inner.warm_suffix(lower, upper, max_region, budget).await }
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> { self.inner.region_cnt(key_li) }
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> { self.inner.warm_region_cnt(key_li).await }
+  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
+    self.inner.coprocessor(req).await
+  }
+  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
+    self.inner.destroy_range(req).await
+  }
+  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
+    self.inner.route(start, end)
+  }
+  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
+    self.inner.window(store_id)
+  }
+  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
+    self.inner.route_prefix(start, end, max_region)
+  }
+  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
+    self.inner.route_suffix(lower, upper, max_region)
+  }
+  async fn warm_prefix(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self.inner.warm_prefix(start, end, max_region, budget).await
+  }
+  async fn warm_suffix(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
+  }
+  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
+    self.inner.region_cnt(key_li)
+  }
+  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
+    self.inner.warm_region_cnt(key_li).await
+  }
 }
 
 async fn exec<B: KvClient>(session: &mut EmbedSqlSession<B>, sql: &str) -> Result<(), String> {
@@ -307,7 +380,12 @@ fn serializable_reuses_published_lease_without_redundant_get_node_lease() -> Tes
       Rc::new(MeshLockWake::new()?),
     )?);
     let (org, db, role) = engine
-      .seed("r18c5_ssi", "r18c5_ssi_db", "admin", TimeoutCeiling::default())
+      .seed(
+        "r18c5_ssi",
+        "r18c5_ssi_db",
+        "admin",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let auth = auth_lookup(org, db, role).identity;
     let mut s_pin = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
@@ -389,7 +467,12 @@ fn many_concurrent_serializable_snapshots_track_exact_min_in_order() -> TestResu
     let (engine, _cluster) = support::engine_parts(&cfg)?;
     let engine = Rc::new(engine);
     let (org, db, role) = engine
-      .seed("r18c5_min", "r18c5_min_db", "admin", TimeoutCeiling::default())
+      .seed(
+        "r18c5_min",
+        "r18c5_min_db",
+        "admin",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let auth = auth_lookup(org, db, role).identity;
     let mut setup = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
@@ -532,10 +615,18 @@ impl KvTxnRpc for SharedClient {
     self.lock_client()?.as_client()?.pessimistic_lock(req).await
   }
   async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.lock_client()?.as_client()?.pessimistic_rollback(req).await
+    self
+      .lock_client()?
+      .as_client()?
+      .pessimistic_rollback(req)
+      .await
   }
   async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.lock_client()?.as_client()?.check_secondary_lock(req).await
+    self
+      .lock_client()?
+      .as_client()?
+      .check_secondary_lock(req)
+      .await
   }
   async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
     self.lock_client()?.as_client()?.check_txn_status(req).await
@@ -576,7 +667,11 @@ impl KvClient for SharedClient {
     self.lock_client()?.as_client()?.scan_reverse(req).await
   }
   async fn scan_byte(&self, req: ScanReq, byte_max: usize) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.lock_client()?.as_client()?.scan_byte(req, byte_max).await
+    self
+      .lock_client()?
+      .as_client()?
+      .scan_byte(req, byte_max)
+      .await
   }
   async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
     self.lock_client()?.as_client()?.scan_lock(req).await
@@ -589,7 +684,11 @@ impl KvClient for SharedClient {
     bg: TimeoutBudget,
     now: Instant,
   ) -> KvResult<u64> {
-    self.lock_client()?.as_client()?.get_store_safe_ts(s, b, e, bg, now).await
+    self
+      .lock_client()?
+      .as_client()?
+      .get_store_safe_ts(s, b, e, bg, now)
+      .await
   }
   async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
     self.lock_client()?.as_client()?.coprocessor(req).await
@@ -598,7 +697,11 @@ impl KvClient for SharedClient {
     self.lock_client()?.as_client()?.destroy_range(req).await
   }
   fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.lock_client().ok().and_then(|g| g.as_client().ok().map(|c| c.route(start, end))).unwrap_or_default()
+    self
+      .lock_client()
+      .ok()
+      .and_then(|g| g.as_client().ok().map(|c| c.route(start, end)))
+      .unwrap_or_default()
   }
   fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
     WINDOW_LI.with(|cell| {
@@ -612,22 +715,65 @@ impl KvClient for SharedClient {
     })
   }
   fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.lock_client().ok().and_then(|g| g.as_client().ok().map(|c| c.route_prefix(start, end, max_region))).unwrap_or_default()
+    self
+      .lock_client()
+      .ok()
+      .and_then(|g| {
+        g.as_client()
+          .ok()
+          .map(|c| c.route_prefix(start, end, max_region))
+      })
+      .unwrap_or_default()
   }
   fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.lock_client().ok().and_then(|g| g.as_client().ok().map(|c| c.route_suffix(lower, upper, max_region))).unwrap_or_default()
+    self
+      .lock_client()
+      .ok()
+      .and_then(|g| {
+        g.as_client()
+          .ok()
+          .map(|c| c.route_suffix(lower, upper, max_region))
+      })
+      .unwrap_or_default()
   }
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.lock_client()?.as_client()?.warm_prefix(start, end, max_region, budget).await
+  async fn warm_prefix(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self
+      .lock_client()?
+      .as_client()?
+      .warm_prefix(start, end, max_region, budget)
+      .await
   }
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.lock_client()?.as_client()?.warm_suffix(lower, upper, max_region, budget).await
+  async fn warm_suffix(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self
+      .lock_client()?
+      .as_client()?
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.lock_client().ok().and_then(|g| g.as_client().ok().and_then(|c| c.region_cnt(key_li)))
+    self
+      .lock_client()
+      .ok()
+      .and_then(|g| g.as_client().ok().and_then(|c| c.region_cnt(key_li)))
   }
   async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.lock_client()?.as_client()?.warm_region_cnt(key_li).await
+    self
+      .lock_client()?
+      .as_client()?
+      .warm_region_cnt(key_li)
+      .await
   }
 }
 
@@ -674,7 +820,9 @@ fn multicore_workers_publish_and_reuse_snapshot_lease() -> TestResult {
       plugin_set: &plugin_set,
       boot: move |cfg, _core| {
         let client = shared.clone();
-        async move { EngineCtx::from_backend_with_wake(client, &cfg, node_id, Rc::new(MeshLockWake::new()?)) }
+        async move {
+          EngineCtx::from_backend_with_wake(client, &cfg, node_id, Rc::new(MeshLockWake::new()?))
+        }
       },
     },
     &stop_rx,
@@ -711,16 +859,30 @@ fn multicore_workers_publish_and_reuse_snapshot_lease() -> TestResult {
           .map_err(|err| err.to_string())?
           .ok_or_else(|| String::from("node lease missing after multicore SSI burst"))?;
         if lease.oldest_active_start_ts == 0 {
-          return Err(String::from("published node lease must record oldest_active_start_ts"));
+          return Err(String::from(
+            "published node lease must record oldest_active_start_ts",
+          ));
         }
         if core == 1 {
-          w1_done_tx.send(()).await.map_err(|_| String::from("w1 signal failed"))?;
-          w2_done_rx.recv().await.map_err(|_| String::from("w2 dropped"))?;
+          w1_done_tx
+            .send(())
+            .await
+            .map_err(|_| String::from("w1 signal failed"))?;
+          w2_done_rx
+            .recv()
+            .await
+            .map_err(|_| String::from("w2 dropped"))?;
           sleep(Duration::from_millis(5)).await;
           drop(stop_tx);
         } else {
-          w2_done_tx.send(()).await.map_err(|_| String::from("w2 signal failed"))?;
-          w1_done_rx.recv().await.map_err(|_| String::from("w1 dropped"))?;
+          w2_done_tx
+            .send(())
+            .await
+            .map_err(|_| String::from("w2 signal failed"))?;
+          w1_done_rx
+            .recv()
+            .await
+            .map_err(|_| String::from("w1 dropped"))?;
         }
         Ok(())
       }

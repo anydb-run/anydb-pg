@@ -104,9 +104,9 @@ pub(super) fn table_scan_pushdown_ok(
     }
     return scan_fallback_wire_ok(meta);
   }
-  col_ref_li.iter().all(|&col_id| {
-    meta.column(col_id).is_some_and(column_wire_ok)
-  })
+  col_ref_li
+    .iter()
+    .all(|&col_id| meta.column(col_id).is_some_and(column_wire_ok))
 }
 
 /// Whether a zero-column scan on a non-int-handle table has a pushable live

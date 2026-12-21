@@ -372,4 +372,3 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
   })?;
   Ok(())
 }
-

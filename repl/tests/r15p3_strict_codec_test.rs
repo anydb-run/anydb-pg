@@ -95,12 +95,9 @@ fn decode_rejects_unknown_type_and_array_elem_oid() {
       .expect_err("unknown scalar type must fail");
     assert!(matches!(scalar_err, Error::Protocol(_)));
 
-    let array_err = decode_inbound_row(
-      &rel_with_col(Some(SqlType::AnyArray), None),
-      &row,
-      &oid_map,
-    )
-    .expect_err("unknown array element type must fail");
+    let array_err =
+      decode_inbound_row(&rel_with_col(Some(SqlType::AnyArray), None), &row, &oid_map)
+        .expect_err("unknown array element type must fail");
     assert!(matches!(array_err, Error::Protocol(_)));
 
     let null_row = InboundRow {
@@ -137,7 +134,9 @@ fn data_row(field_li: &[Option<&[u8]>]) -> Vec<u8> {
   out
 }
 
-async fn run_copy_with_relreplident(relreplident: Option<&'static [u8]>) -> io::Result<Result<u64>> {
+async fn run_copy_with_relreplident(
+  relreplident: Option<&'static [u8]>,
+) -> io::Result<Result<u64>> {
   let listener = Listener::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),

@@ -5,7 +5,7 @@ use std::rc::Rc;
 use anydb_base::{LeaseOwnerId, TimeoutBudget};
 use anydb_catalog::{Catalog, GcLease};
 use anydb_ddl::GcQueue;
-use anydb_fts::{ShardedGin, TiKvGinStore};
+use anydb_fts::TiKvGinStore;
 use anydb_kv::KvClient;
 use anydb_pg_server::{
   Error as ServerError, Result as ServerResult,
@@ -225,7 +225,7 @@ async fn sweep_gin_delta_tick<B: KvClient>(
   {
     return Ok(0);
   }
-  let mut gin_li: Vec<((u64, u64), Rc<ShardedGin>)> = {
+  let mut gin_li: Vec<_> = {
     let map = engine.tier2.gin_map.borrow();
     map
       .iter()

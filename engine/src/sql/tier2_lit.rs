@@ -676,7 +676,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
 impl<B: KvClient> EmbedSqlSession<B> {
   /// Converts the first row left by [`Self::eval_routine_arg_li`] into datums.
   pub(super) fn take_eval_output(&mut self) -> Vec<OwnedDatum> {
-    let col_ty_li = self.output.col_ty_li.as_deref().map_or(&[][..], Vec::as_slice);
+    let col_ty_li = self
+      .output
+      .col_ty_li
+      .as_deref()
+      .map_or(&[][..], Vec::as_slice);
     let col_cnt = col_ty_li.len();
     let mut out = Vec::with_capacity(col_cnt);
     for idx in 0..col_cnt {

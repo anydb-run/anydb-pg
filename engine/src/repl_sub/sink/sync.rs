@@ -6,9 +6,9 @@ use anydb_kv::KvClient;
 use anydb_store::TableStore;
 
 use super::{
-  EmbedInboundSink, InboundRelation, PendingCommit, ReplError, ReplResult, pending_commit_key,
+  EmbedInboundSink, InboundRelation, PendingCommit, ReplError, ReplResult,
+  pending::PendingResolution, pending_commit_key,
 };
-use super::pending::PendingResolution;
 use crate::{
   engine::{SubTablePhase, SubscriptionSyncState},
   sql::{
@@ -44,9 +44,8 @@ pub(super) struct SubSyncCtx {
 
 /// Raw key of one table's committed initial-copy row cursor.
 pub(super) fn copy_cursor_key(sync_key: &[u8], schema: &str, table: &str) -> Vec<u8> {
-  let mut key = Vec::with_capacity(
-    sync_key.len() + COPY_CURSOR_SUFFIX.len() + 8 + schema.len() + table.len(),
-  );
+  let mut key =
+    Vec::with_capacity(sync_key.len() + COPY_CURSOR_SUFFIX.len() + 8 + schema.len() + table.len());
   key.extend_from_slice(sync_key);
   key.extend_from_slice(COPY_CURSOR_SUFFIX);
   key.extend_from_slice(&(schema.len() as u32).to_be_bytes());
@@ -218,9 +217,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
     };
     self.pending_checked = true;
     let pending_key = pending_commit_key(&sync_key);
-    let raw_li = self
-      .leader_get_li(&[sync_key.clone(), pending_key])
-      .await?;
+    let raw_li = self.leader_get_li(&[sync_key.clone(), pending_key]).await?;
     let sync_raw = raw_li.first().cloned().flatten();
     if self.pending_commit.is_none()
       && let Some(raw) = raw_li.get(1).cloned().flatten()
@@ -323,7 +320,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
           .map_err(|err| ReplError::Backend(err.to_string()))?;
       }
     }
-    for (meta, _, _) in target_meta_li {
+    for (meta, ..) in target_meta_li {
       let Some(meta) = meta else {
         continue;
       };

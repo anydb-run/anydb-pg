@@ -229,7 +229,7 @@ impl<C: CatalogView> Binder<'_, C> {
       None => self.make_node(PlanNode::Scan(Box::new(ScanNode {
         table_id: table.meta.table_id,
         schema_sig: table.meta.table_version,
-          col_li: col_range,
+        col_li: col_range,
         key_slot,
         sys_col_li,
         filter,

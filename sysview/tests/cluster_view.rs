@@ -149,10 +149,7 @@ fn pg_stat_replication_synthesizes_cluster_view() {
 #[test]
 fn pg_stat_replication_filters_sibling_databases_without_activity() {
   let (source, ctx) = setup();
-  let source = source.with_replication_li(vec![
-    replication(1, 1, 7000),
-    replication(1, 2, 7100),
-  ]);
+  let source = source.with_replication_li(vec![replication(1, 1, 7000), replication(1, 2, 7100)]);
   let row_li = row_li_for(
     "pg_catalog",
     "pg_stat_replication",
@@ -161,10 +158,7 @@ fn pg_stat_replication_filters_sibling_databases_without_activity() {
     Lookup::none(),
   );
   let pid = column("pg_stat_replication", "pid");
-  let row_li: Vec<i64> = row_li
-    .iter()
-    .filter_map(|row| row[pid].as_i64())
-    .collect();
+  let row_li: Vec<i64> = row_li.iter().filter_map(|row| row[pid].as_i64()).collect();
   assert_eq!(row_li, vec![7000]);
 }
 

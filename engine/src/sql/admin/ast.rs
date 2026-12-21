@@ -201,7 +201,9 @@ pub(super) struct ParamTyCollector {
 
 impl ParamTyCollector {
   pub(super) const fn new() -> Self {
-    Self { slot_li: Vec::new() }
+    Self {
+      slot_li: Vec::new(),
+    }
   }
 
   /// Assigns `ty` to every parameter occurring inside `expr_id` and validates
@@ -383,10 +385,7 @@ fn push_unique_pair(
   Ok(())
 }
 
-pub(super) fn update_shape(
-  parsed: &Parsed<'_>,
-  upd: &UpdateStmt<'_>,
-) -> PgResult<UpdateShape> {
+pub(super) fn update_shape(parsed: &Parsed<'_>, upd: &UpdateStmt<'_>) -> PgResult<UpdateShape> {
   if !upd.from_li.is_empty() {
     return Err(pg_error(
       SQLSTATE_FEATURE_NOT_SUPPORTED,

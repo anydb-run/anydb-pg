@@ -24,8 +24,7 @@ use anydb_pg_proto::{
 };
 use anydb_sql_dialect::{PgDialect, SessionVarStore};
 use hio::{
-  Either,
-  select,
+  Either, select,
   sync::{AbortSource, AbortToken},
   time::{sleep_until, timeout},
 };
@@ -125,7 +124,6 @@ use text::{
   show_setting_key, sql_is_batchable, sql_syncs_guc,
 };
 use wire_mode::WireMode;
-
 
 /// Stop condition that interrupted an already-started frame body.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -454,8 +452,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           // Idle-in-transaction time is measured from the end of the response,
           // not from the moment the request arrived. Skip the clock read when
           // neither idle timeout is configured.
-          if self.timeout.effective.idle_in_txn_ms > 0
-            || self.timeout.effective.idle_session_ms > 0
+          if self.timeout.effective.idle_in_txn_ms > 0 || self.timeout.effective.idle_session_ms > 0
           {
             self.last_activity = Instant::now();
           }
@@ -672,7 +669,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Returns `true` when the control flow must close the connection.
   #[inline]
   async fn shutdown_terminate(&mut self) -> Result<bool> {
-    if !self.session.is_terminated() && !self.shutting_down.get() && !self.driver_abort.is_aborted() {
+    if !self.session.is_terminated() && !self.shutting_down.get() && !self.driver_abort.is_aborted()
+    {
       return Ok(false);
     }
     pinned(|| self.shutdown_terminate_slow()).await

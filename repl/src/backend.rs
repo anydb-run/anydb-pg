@@ -5,7 +5,7 @@
 //! and the PD safe-point client. Keeping the boundary narrow is what lets
 //! `pg/repl` stay below `pg/server` without a dependency cycle.
 
-use core::future::Future;
+use core::future::{Future, ready};
 
 use anydb_base::OrgId;
 use anydb_catalog::TableMeta;
@@ -214,12 +214,9 @@ pub trait ReplBackend: Clone {
   /// Backends that filter rows against a live publication set use this to
   /// recompute membership on every catalog invalidation instead of freezing
   /// the table OIDs when `START_REPLICATION` arrives.
-  fn set_publication_name_li(
-    &mut self,
-    name_li: &[String],
-  ) -> impl Future<Output = Result<()>> {
+  fn set_publication_name_li(&mut self, name_li: &[String]) -> impl Future<Output = Result<()>> {
     let _ = name_li;
-    core::future::ready(Ok(()))
+    ready(Ok(()))
   }
 }
 

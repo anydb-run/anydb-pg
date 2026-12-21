@@ -149,10 +149,7 @@ fn gin_corrupt_row_returns_data_corrupted() -> TestResult {
         .iter()
         .find(|index| index.name.as_str() == "p22_bad_gin")
         .ok_or("missing GIN index metadata")?;
-      GinConfig::new(
-        table.meta.phys_table_id,
-        index.index_id,
-      )
+      GinConfig::new(table.meta.phys_table_id, index.index_id)
     };
     let key_space = GinKeySpace::new(space)?;
     let mut corrupt_key = key_space.delta_lexeme_span("alpha").begin;

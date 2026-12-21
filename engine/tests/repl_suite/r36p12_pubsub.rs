@@ -28,14 +28,8 @@ fn build_reply(log: &RefCell<Vec<String>>, query: &str) -> Vec<FrameMsg> {
   let trimmed = query.trim_start();
   if trimmed.starts_with("SELECT DISTINCT schemaname, tablename") {
     return vec![
-      (
-        b'D',
-        data_row(&[Some(b"public"), Some(b"r36p12_t1"), None]),
-      ),
-      (
-        b'D',
-        data_row(&[Some(b"public"), Some(b"r36p12_t2"), None]),
-      ),
+      (b'D', data_row(&[Some(b"public"), Some(b"r36p12_t1"), None])),
+      (b'D', data_row(&[Some(b"public"), Some(b"r36p12_t2"), None])),
       (b'Z', b"I".to_vec()),
     ];
   }
@@ -83,7 +77,11 @@ fn copy_cursor_key(sync_key: &[u8], schema: &str, table: &str) -> Vec<u8> {
   let mut key = Vec::new();
   key.extend_from_slice(sync_key);
   key.extend_from_slice(b"copy");
-  key.extend_from_slice(&u32::try_from(schema.len()).unwrap_or(u32::MAX).to_be_bytes());
+  key.extend_from_slice(
+    &u32::try_from(schema.len())
+      .unwrap_or(u32::MAX)
+      .to_be_bytes(),
+  );
   key.extend_from_slice(schema.as_bytes());
   key.extend_from_slice(&u32::try_from(table.len()).unwrap_or(u32::MAX).to_be_bytes());
   key.extend_from_slice(table.as_bytes());
@@ -180,7 +178,8 @@ async fn r36p12_refresh_publication_reconciles_relations_and_cursors() -> io::Re
       .await
       .map_err(|err| io::Error::other(err.to_string()))?
       .ok_or("missing reconciled sync row")?;
-    let loaded = SubscriptionSyncState::decode(&raw).map_err(|err| io::Error::other(err.to_string()))?;
+    let loaded =
+      SubscriptionSyncState::decode(&raw).map_err(|err| io::Error::other(err.to_string()))?;
     assert_eq!(loaded.applied_lsn, 77);
     assert_eq!(
       loaded.table_phase("public", "r36p12_t1"),
@@ -194,7 +193,10 @@ async fn r36p12_refresh_publication_reconciles_relations_and_cursors() -> io::Re
     let fresh_cursor = engine
       .probe()
       .kv
-      .get_raw(&copy_cursor_key(&sync_key, "public", "r36p12_t2"), TimeoutBudget::empty())
+      .get_raw(
+        &copy_cursor_key(&sync_key, "public", "r36p12_t2"),
+        TimeoutBudget::empty(),
+      )
       .await
       .map_err(|err| io::Error::other(err.to_string()))?;
     assert_eq!(fresh_cursor.as_deref(), Some([0_u8; 8].as_slice()));
@@ -204,7 +206,10 @@ async fn r36p12_refresh_publication_reconciles_relations_and_cursors() -> io::Re
       .get_raw(&stale_cursor, TimeoutBudget::empty())
       .await
       .map_err(|err| io::Error::other(err.to_string()))?;
-    assert!(stale_row.is_none(), "removed relation cursor must be deleted");
+    assert!(
+      stale_row.is_none(),
+      "removed relation cursor must be deleted"
+    );
     assert!(
       log
         .borrow()

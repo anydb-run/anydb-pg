@@ -2,11 +2,13 @@
 
 use anydb_admin_core::{
   AdminIdentity, OrgAdminSpi, TiKvAdminPlane, UsageAdminSpi, UsageField, UsageReading,
+  spi::{UsageKeyReq, UsagePendingReq},
 };
-use anydb_admin_core::spi::{UsageKeyReq, UsagePendingReq};
 use anydb_base::{DatabaseId, EngineKind, OrgId, OwnedDatum, TimeoutBudget};
 use anydb_kv::KvClient;
-use anydb_org::{BillingResource, DbReceipt, DbRequest};
+use anydb_org::{
+  BillingResource, DbInstall, DbReceipt, DbReservation, Error as OrgError,
+};
 use anydb_pg_err::{PgDiag, SQLSTATE_INVALID_PARAMETER_VALUE};
 use anydb_pg_proto::{PgResult, pg_error};
 use serde::Deserialize;
@@ -15,9 +17,6 @@ use super::{
   admin_err_diag,
   ast::{ScalarVal, find_col, require_col},
 };
-
-/// Page size used when scanning the trusted billing resource directory.
-const BILLING_PAGE_LIMIT: u32 = 256;
 
 /// Single parsed payload of an `anydb.usage` value.
 #[derive(Deserialize)]
@@ -49,8 +48,33 @@ struct BillingTarget<'a> {
   uf: &'a UsageField,
 }
 
+/// Maps one org directory point-lookup failure to the SQL validation surface
+/// expected by `anydb.usage` writes.
+fn billing_resource_err(err: OrgError) -> Box<PgDiag> {
+  match err {
+    OrgError::ProvisionPending => pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "database install record is pending or malformed",
+    ),
+    OrgError::CorruptValue => pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "database install record does not match the directory",
+    ),
+    OrgError::CorruptKey => pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "database binding does not match the organization",
+    ),
+    OrgError::UnknownOrg => pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "organization is not present in the directory",
+    ),
+    OrgError::Retired => pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "database is retired"),
+    other => admin_err_diag(other.into()),
+  }
+}
+
 /// Finds one persisted directory entry for the exact organization, engine and
-/// database identifiers.
+/// database identifiers using one anydb_org snapshot point lookup.
 async fn find_billing_resource<B: KvClient + Clone + 'static>(
   plane: &TiKvAdminPlane<B>,
   org_id: OrgId,
@@ -58,71 +82,71 @@ async fn find_billing_resource<B: KvClient + Clone + 'static>(
   db_id: DatabaseId,
   budget: TimeoutBudget,
 ) -> PgResult<BillingResource> {
-  let mut after = None;
-  loop {
-    let page = plane
-      .org_store()
-      .list_billing_resource_li(after, BILLING_PAGE_LIMIT, budget)
-      .await
-      .map_err(|err| admin_err_diag(err.into()))?;
-    if let Some(entry) = page.entry_li.into_iter().find(|entry| {
-      entry.org_id == org_id && entry.db_id == db_id && entry.engine == engine_kind
-    }) {
-      return Ok(entry);
-    }
-    match page.next_after {
-      Some(cursor) => after = Some(cursor),
-      None => break,
-    }
-  }
-  Err(pg_error(
-    SQLSTATE_INVALID_PARAMETER_VALUE,
-    "database is not provisioned in the directory",
-  ))
-}
-
-/// Loads the authoritative persisted database receipt for usage publication.
-async fn trusted_db_receipt<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
-  identity: &AdminIdentity,
-  org_id: OrgId,
-  engine_kind: EngineKind,
-  db_id: DatabaseId,
-  budget: TimeoutBudget,
-) -> PgResult<DbReceipt> {
-  let entry = find_billing_resource(plane, org_id, engine_kind, db_id, budget).await?;
-  let req = DbRequest {
-    source: entry.source,
-    binding: entry.binding,
-    namespace: entry.namespace,
-    ticket: entry.ticket,
-  };
-  let receipt = plane
-    .db_get(identity, req, budget)
+  let resource = plane
+    .org_store()
+    .get_billing_resource(org_id, db_id, budget)
     .await
-    .map_err(admin_err_diag)?
+    .map_err(billing_resource_err)?
     .ok_or_else(|| {
       pg_error(
         SQLSTATE_INVALID_PARAMETER_VALUE,
-        "database receipt is not published",
+        "database is not provisioned in the directory",
       )
     })?;
-  let reservation = &receipt.resource.reservation;
-  if receipt.resource.db_id != db_id
-    || reservation.org_id != org_id
-    || reservation.engine != engine_kind
-    || reservation.token != entry.generation
-    || reservation.source != entry.source
-    || reservation.binding != entry.binding
-    || reservation.namespace != entry.namespace
-    || reservation.ticket != entry.ticket
-  {
+  if resource.engine != engine_kind {
     return Err(pg_error(
       SQLSTATE_INVALID_PARAMETER_VALUE,
-      "database receipt does not match the directory",
+      "database does not belong to the requested engine",
     ));
   }
-  Ok(receipt)
+  if resource.retired {
+    return Err(pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "database is retired",
+    ));
+  }
+  Ok(resource)
+}
+
+/// Rebuilds the trusted database receipt from one verified billing resource.
+fn billing_receipt(resource: BillingResource) -> DbReceipt {
+  let BillingResource {
+    org_id,
+    org_name,
+    db_id,
+    engine,
+    name,
+    namespace,
+    source,
+    binding,
+    ticket,
+    generation,
+    user_id,
+    role_id,
+    retired: _,
+  } = resource;
+  let job = DbInstall {
+    reservation: DbReservation {
+      org_id,
+      token: generation,
+      engine,
+      name,
+      source,
+      binding,
+      namespace,
+      ticket,
+    },
+    db_id,
+    user_id,
+    role_id,
+    ready: true,
+  };
+  let login = job.physical_name();
+  DbReceipt {
+    resource: job,
+    org_name,
+    login,
+  }
 }
 
 fn check_optional<T: Copy + PartialEq>(field: &str, given: Option<T>, trusted: T) -> PgResult<()> {
@@ -247,19 +271,18 @@ async fn write_usage<B: KvClient + Clone + 'static>(
   let payload: UsageWriteJson =
     sonic_rs::from_str(value_str).map_err(|err| admin_err_diag(err.into()))?;
 
-  let db_view = plane
-    .db_view(identity, uf.db_id, budget)
-    .await
-    .map_err(admin_err_diag)?
-    .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "database not found"))?;
-  if db_view.org_id != org_id.get() || db_view.engine != uf.engine {
-    return Err(pg_error(
-      SQLSTATE_INVALID_PARAMETER_VALUE,
-      "database does not belong to the target organization or engine",
-    ));
-  }
-
   if payload.pending {
+    let db_view = plane
+      .db_view(identity, uf.db_id, budget)
+      .await
+      .map_err(admin_err_diag)?
+      .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "database not found"))?;
+    if db_view.org_id != org_id.get() || db_view.engine != uf.engine {
+      return Err(pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "database does not belong to the target organization or engine",
+      ));
+    }
     if payload.share_li.is_some()
       || payload.binding.is_some()
       || payload.namespace.is_some()
@@ -286,12 +309,15 @@ async fn write_usage<B: KvClient + Clone + 'static>(
         "usage name does not match the database directory",
       ));
     }
-    let source = payload.source.filter(|source| *source != 0).ok_or_else(|| {
-      pg_error(
-        SQLSTATE_INVALID_PARAMETER_VALUE,
-        "pending usage payload requires a positive `source`",
-      )
-    })?;
+    let source = payload
+      .source
+      .filter(|source| *source != 0)
+      .ok_or_else(|| {
+        pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          "pending usage payload requires a positive `source`",
+        )
+      })?;
     let org_view = plane
       .org_view(identity, org_id, budget)
       .await
@@ -322,16 +348,17 @@ async fn write_usage<B: KvClient + Clone + 'static>(
         "confirmed usage payload requires `share_li`",
       )
     })?;
-    let receipt = trusted_db_receipt(plane, identity, org_id, uf.engine, uf.db_id, budget).await?;
-    let reservation = &receipt.resource.reservation;
+    let resource = find_billing_resource(plane, org_id, uf.engine, uf.db_id, budget).await?;
     if let Some(name) = payload.name.as_deref()
-      && name != reservation.name.as_str()
+      && name != resource.name.as_str()
     {
       return Err(pg_error(
         SQLSTATE_INVALID_PARAMETER_VALUE,
         "usage name does not match the database directory",
       ));
     }
+    let receipt = billing_receipt(resource);
+    let reservation = &receipt.resource.reservation;
     check_optional("source", payload.source, reservation.source)?;
     check_optional("binding", payload.binding, reservation.binding)?;
     check_optional("namespace", payload.namespace, reservation.namespace)?;

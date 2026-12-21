@@ -54,18 +54,23 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .await
         .map_err(store_diag)?,
     ));
-    match execute_analyze(&self.engine, Rc::clone(&txn_rc), target_li, budget, abort).await {
-      Ok(()) => {
-        let mut txn = txn_rc.lock().await;
-        txn.commit().await.map_err(store_diag)?;
-        Ok(())
-      }
-      Err(err) => {
-        let mut txn = txn_rc.lock().await;
-        let _ = txn.rollback().await;
-        Err(err)
-      }
+    let pending =
+      match execute_analyze(&self.engine, Rc::clone(&txn_rc), target_li, budget, abort).await {
+        Ok(pending) => pending,
+        Err(err) => {
+          let mut txn = txn_rc.lock().await;
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
+      };
+    {
+      let mut txn = txn_rc.lock().await;
+      txn.commit().await.map_err(store_diag)?;
     }
+    for (org_id, db_id, delta) in pending.take() {
+      self.engine.runtime.meta_usage.record(org_id, db_id, delta);
+    }
+    Ok(())
   }
 
   /// Resolves parsed `ANALYZE` targets against the session catalog.

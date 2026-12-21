@@ -225,9 +225,10 @@ impl<B: KvClient> EngineCtx<B> {
     let expected_ver = embed.meta.table_version;
     embed.meta.table_version = expected_ver.saturating_add(1);
     if !embed.meta.temporary {
-      let part_entry = self
-        .tier2
-        .part_snapshot_for_table(table.org_id, table.db_id, table.table_id.get());
+      let part_entry =
+        self
+          .tier2
+          .part_snapshot_for_table(table.org_id, table.db_id, table.table_id.get());
       let ext_li = catalog_store::encode_table_ext(
         embed.identity_col,
         &embed.fk_li,
@@ -235,13 +236,7 @@ impl<B: KvClient> EngineCtx<B> {
         part_entry.as_ref(),
       );
       self
-        .persist_table_ext_with_gc(
-          &embed.meta,
-          &ext_li,
-          Some(expected_ver),
-          Vec::new(),
-          budget,
-        )
+        .persist_table_ext_with_gc(&embed.meta, &ext_li, Some(expected_ver), Vec::new(), budget)
         .await?;
     } else {
       self.advance_db_epoch(table.org_id, table.db_id, 0);

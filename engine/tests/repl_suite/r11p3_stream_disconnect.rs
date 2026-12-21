@@ -42,7 +42,10 @@ fn new_sink(
   .with_subscription_sync(key, state)
 }
 
-async fn apply_relation(state: &mut InboundState, sink: &mut EmbedInboundSink<MockTiKvClient>) -> TestResult2<()> {
+async fn apply_relation(
+  state: &mut InboundState,
+  sink: &mut EmbedInboundSink<MockTiKvClient>,
+) -> TestResult2<()> {
   state
     .apply(
       &push_pgoutput_frame(&PgOutputMsg::Relation {

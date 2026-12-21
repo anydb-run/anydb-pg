@@ -1,0 +1,213 @@
+//! Per-core subscription run registry and worker coordination helpers.
+
+use core::{any::Any, cell::Cell, time::Duration};
+use std::{
+  rc::{Rc, Weak},
+  time::Instant,
+};
+
+use anydb_engine_spi::SessionIdentity;
+use anydb_kv::KvClient;
+use hio::{time::sleep, yield_now};
+use hipstr::LocalHipStr;
+
+use super::*;
+
+pub(super) struct EngineRegistration {
+  pub(super) weak: Weak<dyn Any>,
+  pub(super) auth_li: HashMap<(OrgId, DatabaseId), SessionIdentity>,
+}
+
+pub(super) type DoneFlag = Rc<Cell<bool>>;
+type RunDoneMap = HashMap<u64, DoneFlag>;
+type AbortMapRegistry = Vec<(usize, Weak<RefCell<SubAbortMap>>)>;
+pub(super) type EngineLookup<B> = (Option<Rc<EngineCtx<B>>>, Option<SessionIdentity>);
+pub(super) type StoppedRuns = (Vec<u32>, Vec<DoneFlag>);
+pub(super) type LaunchTarget<'a> = (OrgId, DatabaseId, &'a SubscriptionEntry);
+pub(super) type WorkerRun = (u64, AbortToken, DoneFlag);
+
+thread_local! {
+  static NEXT_SUB_RUN_SEQ: Cell<u32> = const { Cell::new(0) };
+  pub(super) static SUB_RUN_DONE: RefCell<RunDoneMap> =
+    RefCell::new(HashMap::default());
+  pub(super) static SUB_ENGINE_REG: RefCell<HashMap<usize, EngineRegistration>> =
+    RefCell::new(HashMap::default());
+  static SUB_ABORT_MAPS: RefCell<AbortMapRegistry> =
+    const { RefCell::new(Vec::new()) };
+}
+
+pub(super) fn register_engine_rc<B: KvClient>(
+  engine_rc: &Rc<EngineCtx<B>>,
+  auth: &SessionIdentity,
+) {
+  let key = engine_key_of(engine_rc.as_ref());
+  let erased: Rc<dyn Any> = engine_rc.clone();
+  let weak = Rc::downgrade(&erased);
+  SUB_ENGINE_REG.with(|reg| {
+    let mut reg = reg.borrow_mut();
+    reg.retain(|_, entry| entry.weak.strong_count() > 0);
+    let entry = reg.entry(key).or_insert_with(|| EngineRegistration {
+      weak: weak.clone(),
+      auth_li: HashMap::default(),
+    });
+    entry.weak = weak;
+    let auth_key = (auth.org_id, auth.db_id);
+    entry.auth_li.insert(auth_key, auth.clone());
+  });
+}
+
+pub(super) fn lookup_engine_rc<B: KvClient>(
+  engine_key: usize,
+  org_id: OrgId,
+  db_id: DatabaseId,
+) -> EngineLookup<B> {
+  SUB_ENGINE_REG.with(|reg| {
+    let mut reg = reg.borrow_mut();
+    let Some(entry) = reg.get(&engine_key) else {
+      return (None, None);
+    };
+    let Some(any) = entry.weak.upgrade() else {
+      reg.remove(&engine_key);
+      return (None, None);
+    };
+    let Ok(engine_rc) = any.downcast::<EngineCtx<B>>() else {
+      return (None, None);
+    };
+    let auth = entry.auth_li.get(&(org_id, db_id)).cloned();
+    (Some(engine_rc), auth)
+  })
+}
+
+pub(super) fn register_abort_map<B: KvClient>(engine: &EngineCtx<B>) {
+  let engine_key = engine_key_of(engine);
+  let map = Rc::clone(&engine.cluster.sub_abort);
+  SUB_ABORT_MAPS.with(|reg| {
+    let mut reg = reg.borrow_mut();
+    reg.retain(|(_, existing)| existing.strong_count() > 0);
+    if reg.iter().any(|(key, existing)| {
+      *key == engine_key && existing.upgrade().is_some_and(|m| Rc::ptr_eq(&m, &map))
+    }) {
+      return;
+    }
+    reg.push((engine_key, Rc::downgrade(&map)));
+  });
+}
+
+pub(super) fn stop_registered_workers<F>(mut matches: F) -> Vec<Rc<Cell<bool>>>
+where
+  F: FnMut(OrgId, DatabaseId, &str, u32) -> bool,
+{
+  let mut map_li = Vec::new();
+  SUB_ABORT_MAPS.with(|reg| {
+    reg.borrow_mut().retain(|(_, weak)| {
+      let Some(map) = weak.upgrade() else {
+        return false;
+      };
+      map_li.push(map);
+      true
+    });
+  });
+  let mut done_li = Vec::new();
+  for map in map_li {
+    let removed: Vec<(u64, AbortSource)> = {
+      let mut map = map.borrow_mut();
+      let keys: Vec<_> = map
+        .iter()
+        .filter(|(key, (run_id, _))| {
+          matches(key.0, key.1, key.2.as_str(), subscription_run_oid(*run_id))
+        })
+        .map(|(key, _)| key.clone())
+        .collect();
+      keys
+        .into_iter()
+        .filter_map(|key| map.remove(&key))
+        .collect()
+    };
+    for (run_id, source) in removed {
+      source.abort();
+      if let Some(done) = SUB_RUN_DONE.with(|done_map| done_map.borrow().get(&run_id).cloned()) {
+        done_li.push(done);
+      }
+    }
+  }
+  done_li
+}
+
+pub(super) fn cleanup_engine_registries(engine_key: usize) {
+  SUB_ENGINE_REG.with(|reg| reg.borrow_mut().remove(&engine_key));
+  SUB_ABORT_MAPS.with(|reg| {
+    let mut reg = reg.borrow_mut();
+    reg.retain(|(key, weak)| *key != engine_key && weak.strong_count() > 0);
+  });
+}
+
+/// Packs one subscription generation and run sequence into a registration id.
+fn next_sub_run_id(pg_oid: u32) -> u64 {
+  let seq = NEXT_SUB_RUN_SEQ.with(|cell| {
+    let next = cell.get().wrapping_add(1).max(1);
+    cell.set(next);
+    next
+  });
+  (u64::from(pg_oid) << 32) | u64::from(seq)
+}
+
+/// Generation stored in the high half of a worker registration id.
+pub(super) fn subscription_run_oid(run_id: u64) -> u32 {
+  (run_id >> 32) as u32
+}
+
+/// Per-core lease owner base derived from node and worker core ids.
+pub(super) fn subscription_owner_raw(engine: &EngineCtx<impl KvClient>) -> [u8; 16] {
+  let mut raw = engine.node_owner_raw();
+  let core_id = u32::try_from(engine.cluster.core_id.get()).unwrap_or(u32::MAX);
+  raw[4..8].copy_from_slice(&core_id.to_be_bytes());
+  raw
+}
+
+/// Registers one worker generation in the local abort map.
+pub(super) fn register_in_map(
+  map: &Rc<RefCell<SubAbortMap>>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  pg_oid: u32,
+  name: &str,
+) -> (u64, AbortToken, Rc<Cell<bool>>) {
+  let key = (org_id, db_id, LocalHipStr::from(name));
+  let mut map = map.borrow_mut();
+  if let Some((_, prev)) = map.remove(&key) {
+    prev.abort();
+  }
+  let run_id = next_sub_run_id(pg_oid);
+  let source = AbortSource::new();
+  let token = source.token();
+  let done = Rc::new(Cell::new(false));
+  SUB_RUN_DONE.with(|done_map| {
+    done_map.borrow_mut().insert(run_id, Rc::clone(&done));
+  });
+  map.insert(key, (run_id, source));
+  (run_id, token, done)
+}
+
+/// Waits until one aborted local subscription worker has observed its stop and
+/// left its transaction/cleanup paths.
+pub(super) async fn wait_worker_done(done: &Rc<Cell<bool>>, budget: TimeoutBudget) -> Result<()> {
+  for _ in 0..5_000 {
+    if done.get() {
+      return Ok(());
+    }
+    if budget.expired_kind(Instant::now()).is_some() {
+      return Err(Error::Config(Box::new(String::from(
+        "timed out waiting for subscription worker to stop",
+      ))));
+    }
+    yield_now().await;
+    sleep(Duration::from_millis(1)).await;
+  }
+  if done.get() {
+    Ok(())
+  } else {
+    Err(Error::Config(Box::new(String::from(
+      "timed out waiting for subscription worker to stop",
+    ))))
+  }
+}

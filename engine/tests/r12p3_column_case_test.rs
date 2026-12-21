@@ -132,11 +132,7 @@ fn case_mismatched_publisher_column_fails_instead_of_mapping_to_other_column() -
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let mut fx = setup().await?;
-    run_sql(
-      &mut fx.session,
-      "CREATE TABLE t (id int8 PRIMARY KEY)",
-    )
-    .await?;
+    run_sql(&mut fx.session, "CREATE TABLE t (id int8 PRIMARY KEY)").await?;
     let rel = relation(1231, "t", vec![col("Id", true)]);
     let mut sink = new_sink(&fx, 1231);
     sink.set_session_replication_role(true).await?;
@@ -165,11 +161,7 @@ fn distinct_quoted_and_unquoted_columns_receive_their_own_values() -> TestResult
       r#"CREATE TABLE m (id int8 PRIMARY KEY, "Id" int8)"#,
     )
     .await?;
-    let rel = relation(
-      1232,
-      "m",
-      vec![col("Id", false), col("id", true)],
-    );
+    let rel = relation(1232, "m", vec![col("Id", false), col("id", true)]);
     let mut sink = new_sink(&fx, 1232);
     sink.set_session_replication_role(true).await?;
     sink.relation(&rel).await?;
@@ -203,7 +195,10 @@ fn update_rejects_missing_case_mismatched_column() -> TestResult {
 
     sink.begin(1).await?;
     assert!(
-      sink.update(&rel, Some(&row(&[1])), &row(&[1, 99])).await.is_err(),
+      sink
+        .update(&rel, Some(&row(&[1])), &row(&[1, 99]))
+        .await
+        .is_err(),
       "missing quoted target column must fail update"
     );
     sink.abort().await?;

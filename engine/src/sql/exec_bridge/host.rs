@@ -52,9 +52,7 @@ impl<B: KvClient> BridgeCtx<'_, B> {
     });
     let usage = self
       .usage_snapshot
-      .get_or_init(|| {
-        build_usage_snapshot(self.engine, self.auth.org_id, self.auth.db_id)
-      })
+      .get_or_init(|| build_usage_snapshot(self.engine, self.auth.org_id, self.auth.db_id))
       .clone();
     base
       .with_listening_channel_li(self.listening_channel_li.clone())

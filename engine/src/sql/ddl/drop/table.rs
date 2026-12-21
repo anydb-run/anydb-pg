@@ -361,9 +361,8 @@ pub(super) async fn drop_index_li<B: KvClient>(req: DropLiReq<'_, B>) -> PgResul
             .await
             .map_err(store_diag)?;
           if !index_meta.is_btree() {
-            let prefix =
-              anydb_index::index_prefix(meta.phys_table_id, index_meta.index_id)
-                .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+            let prefix = anydb_index::index_prefix(meta.phys_table_id, index_meta.index_id)
+              .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
             engine
               .delete_sidecar_storage_usage(
                 meta.phys_table_id,

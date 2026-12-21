@@ -50,9 +50,9 @@ pub(super) fn resolve_col_fmt_li_into(
   match req {
     [] => out.resize(col_ty_li.len(), FormatCode::Text),
     [single] => out.resize(col_ty_li.len(), *single),
-    many => out.extend(
-      (0..col_ty_li.len()).map(|i| many.get(i).copied().unwrap_or(FormatCode::Text)),
-    ),
+    many => {
+      out.extend((0..col_ty_li.len()).map(|i| many.get(i).copied().unwrap_or(FormatCode::Text)))
+    }
   }
 }
 

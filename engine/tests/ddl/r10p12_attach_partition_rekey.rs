@@ -34,11 +34,8 @@ async fn index_entry_count<B: KvClient>(
     .iter()
     .find(|idx| idx.name.as_str() == index)
     .ok_or("index missing")?;
-  let (begin, end) = index_range(
-    meta.phys_table_id,
-    i64::try_from(idx.index_id.get())?,
-  )
-  .to_kv_bounds();
+  let (begin, end) =
+    index_range(meta.phys_table_id, i64::try_from(idx.index_id.get())?).to_kv_bounds();
   Ok(
     engine
       .kv_backend()

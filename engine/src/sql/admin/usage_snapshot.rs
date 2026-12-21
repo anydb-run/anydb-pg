@@ -1,21 +1,33 @@
 //! Preloads materialized usage summaries for billing views.
 
-use anydb_admin_core::{OrgAdminSpi, UserAdminSpi};
-use anydb_base::{EngineKind, OrgId, UserId};
+use std::collections::BTreeMap;
+
+use anydb_admin_core::{AdminIdentity, TiKvAdminPlane};
+use anydb_base::{
+  DatabaseId, EngineKind, KeyBound, KeyRange, OrgId, PrefixRange, RoleScope, UserId, next_key,
+  now_ms,
+};
+use anydb_catalog::table_prefix_with;
 use anydb_kv::KvClient;
+use anydb_org::{SYS_ORG, UserRecord, parse_org_key, parse_user_key, user_org_prefix};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_pg_sysview::{
-  BillingKind, RelSource, UsageDbSummary, UsageOrgSummary, UsageSnapshot, UsageUserSummary,
-  relation_by_oid,
+  BillingKind, RelSource, UsageBucket, UsageDbSummary, UsageOrgSummary, UsageSnapshot,
+  UsageUserSummary, relation_by_oid,
 };
 use anydb_plan::{PlanNode, PlanRef};
+use anydb_tuple::ID_LEN;
 use anydb_usage::{
-  MonthSummary, OrgSpaceSummary, SETTLE_GRACE_MS, TiKvUsageStore, UsageCtx, UsageTarget,
-  UserSpaceSummary, month_of_hour, month_start_hour, settleable_hour_from_ms,
+  DbSummary, Error as UsageError, HOUR_MS, MonthSummary, OrgSpaceSummary, SETTLE_GRACE_MS,
+  SYS_USAGE_DB_SUMMARY,
+  SYS_USAGE_ORG_SUMMARY, SYS_USAGE_USER_SUMMARY, TiKvUsageStore, UsageTarget, UserSpaceSummary,
+  decode_db_summary_key, decode_org_summary_key, decode_raw_delta, decode_raw_hourly_key,
+  decode_user_summary_key, month_of_hour, month_start_hour, raw_hour_range,
+  settleable_hour_from_ms, table_range,
 };
 
-use super::identity::admin_identity_of;
+use super::{admin_err_diag, identity::admin_identity_of};
 use crate::sql::exec_bridge::{BridgeCtx, build_usage_snapshot};
 
 #[derive(Default)]
@@ -23,14 +35,16 @@ struct NeededViews {
   org: bool,
   user: bool,
   database: bool,
+  hourly: bool,
+  daily: bool,
 }
 
 /// Shared state for preloading one statement's materialized usage snapshot.
 struct UsageSnapshotCtx<'a, 'b, B: KvClient + Clone + 'static> {
   store: &'a TiKvUsageStore<B>,
   target: UsageTarget,
-  plane: &'a anydb_admin_core::TiKvAdminPlane<B>,
-  identity: &'a anydb_admin_core::AdminIdentity,
+  plane: &'a TiKvAdminPlane<B>,
+  identity: &'a AdminIdentity,
   bridge: &'a BridgeCtx<'b, B>,
   snapshot: &'a mut UsageSnapshot,
 }
@@ -45,6 +59,8 @@ struct UserSummaryInput {
   now_hour: u64,
   month: u32,
 }
+
+type OrgSummaryAcc = (Option<OrgSpaceSummary>, Option<MonthSummary>);
 
 fn needed_views(plan: &PlanRef<'_>) -> NeededViews {
   let mut needed = NeededViews::default();
@@ -62,14 +78,70 @@ fn needed_views(plan: &PlanRef<'_>) -> NeededViews {
       BillingKind::OrgUsage => needed.org = true,
       BillingKind::UserUsage => needed.user = true,
       BillingKind::DatabaseUsage | BillingKind::Current => needed.database = true,
-      BillingKind::UsageHourly | BillingKind::UsageDaily => {}
+      BillingKind::UsageHourly => needed.hourly = true,
+      BillingKind::UsageDaily => needed.daily = true,
     }
   }
   needed
 }
 
-fn usage_diag(err: anydb_usage::Error) -> Box<PgDiag> {
+fn usage_diag(err: UsageError) -> Box<PgDiag> {
   pg_error("58000", format!("usage summary read failed: {err}"))
+}
+
+fn summary_range(table_id: i64, org: Option<OrgId>) -> KeyRange {
+  match org {
+    Some(org) => {
+      let mut prefix = table_prefix_with(table_id, ID_LEN);
+      prefix.extend_from_slice(&org.get().to_be_bytes());
+      KeyRange::prefix_range(&prefix)
+    }
+    None => table_range(table_id),
+  }
+}
+
+/// Paginates one control-plane key prefix at a single snapshot timestamp.
+async fn scan_control_prefix<B: KvClient + Clone + 'static>(
+  plane: &TiKvAdminPlane<B>,
+  prefix: &[u8],
+  ctx: &BridgeCtx<'_, B>,
+  mut on_pair: impl FnMut(&[u8], &[u8]) -> PgResult<()>,
+) -> PgResult<()> {
+  const PAGE_CNT: u32 = 256;
+  let ts = plane
+    .control()
+    .tso()
+    .await
+    .map_err(|err| admin_err_diag(err.into()))?;
+  let end = PrefixRange::new(prefix).end().map(<[u8]>::to_vec);
+  let mut begin = prefix.to_vec();
+  loop {
+    let range = match &end {
+      Some(end) => KeyRange::new(&begin, end),
+      None => KeyRange::with_bound(KeyBound::Included(begin.clone()), KeyBound::Unbounded),
+    };
+    let pair_li = plane
+      .scan_range_at(range, PAGE_CNT, ts, ctx.budget)
+      .await
+      .map_err(admin_err_diag)?;
+    let page_cnt = pair_li.len();
+    let Some(last_key) = pair_li.last().map(|(key, _)| key.clone()) else {
+      break;
+    };
+    for (key, raw) in &pair_li {
+      on_pair(key, raw)?;
+    }
+    if page_cnt < PAGE_CNT as usize {
+      break;
+    }
+    begin = next_key(&last_key);
+    if let Some(end) = &end
+      && begin.as_slice() >= end.as_slice()
+    {
+      break;
+    }
+  }
+  Ok(())
 }
 
 /// Loads materialized usage summaries into `ctx.usage_snapshot` when a billing
@@ -79,7 +151,7 @@ pub(crate) async fn preload_usage_snapshot<B: KvClient + Clone + 'static>(
   plan: &PlanRef<'_>,
 ) -> PgResult<()> {
   let needed = needed_views(plan);
-  if !needed.org && !needed.user && !needed.database {
+  if !needed.org && !needed.user && !needed.database && !needed.hourly && !needed.daily {
     return Ok(());
   }
   if ctx.usage_snapshot.get().is_some() {
@@ -90,29 +162,47 @@ pub(crate) async fn preload_usage_snapshot<B: KvClient + Clone + 'static>(
     .usage_store()
     .map_err(|err| pg_error("58000", format!("usage store unavailable: {err}")))?;
   let target = UsageTarget::Engine(EngineKind::Pg);
-  let now_ms = anydb_base::now_ms();
-  let now_hour = now_ms / anydb_usage::HOUR_MS;
+  let now_ms = now_ms();
+  let now_hour = now_ms / HOUR_MS;
   let month = month_of_hour(now_hour);
   // Management reads must never seal the in-flight hour: they fold only hours
   // already covered by the shared settle grace and expose the current hour
   // through bounded read-only pending accrual instead.
   let sealed_hour = settleable_hour_from_ms(now_ms, SETTLE_GRACE_MS);
+  let identity = admin_identity_of(ctx.auth);
+  let plane = ctx.engine.admin_plane();
+  let mut snapshot = build_usage_snapshot(ctx.engine, ctx.auth.org_id, ctx.auth.db_id);
+  // Read raw hourly buckets before folding retires sealed rows. The snapshot
+  // then keeps both already-settled history and the unsealed current hour,
+  // while the summaries loaded below observe the post-fold state.
+  if needed.hourly || needed.daily {
+    let mut bucket_ctx = UsageSnapshotCtx {
+      store: &store,
+      target,
+      plane: &plane,
+      identity: &identity,
+      bridge: ctx,
+      snapshot: &mut snapshot,
+    };
+    load_buckets(&mut bucket_ctx, month, now_hour, sealed_hour).await?;
+  }
   store
     .fold_sealed_hours([target], sealed_hour, ctx.budget, ctx.abort)
     .await
     .map_err(usage_diag)?;
-  let identity = admin_identity_of(ctx.auth);
-  let plane = ctx.engine.admin_plane();
-  let mut snapshot = build_usage_snapshot(ctx.engine, ctx.auth.org_id, ctx.auth.db_id);
-
-  let mut org_id_li = if identity.is_platform_admin() {
-    load_org_id_li(&plane, &identity, ctx).await?
+  let org_id_li = if needed.org {
+    let mut org_id_li = if identity.is_platform_admin() {
+      load_org_id_li(&plane, ctx).await?
+    } else {
+      vec![ctx.auth.org_id]
+    };
+    if !org_id_li.contains(&ctx.auth.org_id) {
+      org_id_li.push(ctx.auth.org_id);
+    }
+    org_id_li
   } else {
-    vec![ctx.auth.org_id]
+    Vec::new()
   };
-  if !org_id_li.contains(&ctx.auth.org_id) {
-    org_id_li.push(ctx.auth.org_id);
-  }
   {
     let mut load_ctx = UsageSnapshotCtx {
       store: &store,
@@ -122,10 +212,11 @@ pub(crate) async fn preload_usage_snapshot<B: KvClient + Clone + 'static>(
       bridge: ctx,
       snapshot: &mut snapshot,
     };
-    if needed.org || needed.user {
-      for org_id in &org_id_li {
-        load_org_and_users(&mut load_ctx, *org_id, month, now_hour, needed.user).await?;
-      }
+    if needed.org {
+      load_org_summaries(&mut load_ctx, &org_id_li, month, now_hour).await?;
+    }
+    if needed.user {
+      load_user_summaries(&mut load_ctx, month, now_hour).await?;
     }
     if needed.database {
       load_db_summaries(&mut load_ctx).await?;
@@ -136,85 +227,279 @@ pub(crate) async fn preload_usage_snapshot<B: KvClient + Clone + 'static>(
 }
 
 async fn load_org_id_li<B: KvClient + Clone + 'static>(
-  plane: &anydb_admin_core::TiKvAdminPlane<B>,
-  identity: &anydb_admin_core::AdminIdentity,
+  plane: &TiKvAdminPlane<B>,
   ctx: &BridgeCtx<'_, B>,
 ) -> PgResult<Vec<OrgId>> {
+  let mut prefix = table_prefix_with(SYS_ORG, 1);
+  prefix.push(b'r');
   let mut out = Vec::new();
-  let mut after = None;
-  loop {
-    let page = plane
-      .org_list_page(identity, after, 256, ctx.budget)
-      .await
-      .map_err(super::admin_err_diag)?;
-    let last = page.item_li.last().map(|org| org.org_id);
-    for org in page.item_li {
-      out.push(OrgId::new(org.org_id));
+  scan_control_prefix(plane, &prefix, ctx, |key, _raw| {
+    if let Some(org) = parse_org_key(key) {
+      out.push(org);
     }
-    if page.next.is_none() || last.is_none() {
-      break;
-    }
-    after = last;
-  }
+    Ok(())
+  })
+  .await?;
   Ok(out)
 }
 
-async fn load_org_and_users<B: KvClient + Clone + 'static>(
+async fn load_org_summaries<B: KvClient + Clone + 'static>(
   ctx: &mut UsageSnapshotCtx<'_, '_, B>,
-  org_id: OrgId,
+  org_id_li: &[OrgId],
   month: u32,
   now_hour: u64,
-  need_users: bool,
 ) -> PgResult<()> {
-  let usage_ctx = UsageCtx {
-    target: ctx.target,
-    org_id,
-    budget: ctx.bridge.budget,
-    abort: ctx.bridge.abort,
-  };
-  let org_space = ctx
-    .store
-    .read_org_space(usage_ctx.target, org_id, usage_ctx.budget, usage_ctx.abort)
-    .await
-    .map_err(usage_diag)?;
-  let org_month = ctx
-    .store
-    .read_org_month(usage_ctx, month, now_hour)
-    .await
-    .map_err(usage_diag)?;
-  let org_summary = build_org_summary(org_id, org_space, org_month, now_hour, month);
-  ctx.snapshot.org_summary_li.push(org_summary);
-  if !need_users {
+  if org_id_li.is_empty() {
     return Ok(());
   }
-  for (user_id, user_name) in user_target_li(ctx, org_id).await? {
-    let space = ctx
-      .store
-      .read_user_space(
-        usage_ctx.target,
-        org_id,
-        user_id,
-        usage_ctx.budget,
-        usage_ctx.abort,
-      )
-      .await
-      .map_err(usage_diag)?;
-    let user_month = ctx
-      .store
-      .read_user_month(usage_ctx, user_id, month, now_hour)
-      .await
-      .map_err(usage_diag)?;
-    let summary = build_user_summary(UserSummaryInput {
-      org_id,
-      user_id,
-      user_name,
+  let mut map: BTreeMap<u64, OrgSummaryAcc> = BTreeMap::new();
+  for org in org_id_li {
+    map.insert(org.get(), (None, None));
+  }
+  let range = if org_id_li.len() == 1 {
+    summary_range(SYS_USAGE_ORG_SUMMARY, Some(org_id_li[0]))
+  } else {
+    table_range(SYS_USAGE_ORG_SUMMARY)
+  };
+  let store = ctx.store;
+  let target = ctx.target;
+  let budget = ctx.bridge.budget;
+  let abort = ctx.bridge.abort;
+  store
+    .scan_stream(target, &range, budget, abort, |row| {
+      let Some((org_id, row_month)) = decode_org_summary_key(&row.key) else {
+        return Err(UsageError::CorruptValue);
+      };
+      let Some(entry) = map.get_mut(&org_id) else {
+        return Ok(());
+      };
+      if row_month == 0 {
+        entry.0 = Some(OrgSpaceSummary::decode(&row.value)?);
+      } else if row_month == month {
+        entry.1 = Some(MonthSummary::decode(&row.value)?);
+      }
+      Ok(())
+    })
+    .await
+    .map_err(usage_diag)?;
+  for (org_raw, (space, month_summary)) in map {
+    ctx.snapshot.org_summary_li.push(build_org_summary(
+      OrgId::new(org_raw),
       space,
-      month_summary: user_month,
+      month_summary,
       now_hour,
       month,
-    });
-    ctx.snapshot.user_summary_li.push(summary);
+    ));
   }
+  Ok(())
+}
+
+async fn load_user_name_map<B: KvClient + Clone + 'static>(
+  ctx: &UsageSnapshotCtx<'_, '_, B>,
+) -> PgResult<BTreeMap<(u64, u64), String>> {
+  let mut map = BTreeMap::new();
+  let scope = ctx.bridge.auth.scope;
+  let auth_org = ctx.bridge.auth.org_id;
+  if scope == RoleScope::DatabaseScoped {
+    if let Some(user_id) = ctx.bridge.auth.user_id {
+      map.insert(
+        (auth_org.get(), user_id.get()),
+        ctx.bridge.auth.role_name.to_string(),
+      );
+    }
+    return Ok(map);
+  }
+  let platform = ctx.identity.is_platform_admin();
+  let prefix = if platform {
+    let mut prefix = table_prefix_with(SYS_ORG, 1);
+    prefix.push(b'u');
+    prefix
+  } else {
+    user_org_prefix(auth_org)
+  };
+  let org_filter = (!platform).then_some(auth_org);
+  scan_control_prefix(ctx.plane, &prefix, ctx.bridge, |key, raw| {
+    let Some((org, user_id)) = parse_user_key(key) else {
+      return Ok(());
+    };
+    if org_filter.is_some_and(|filter| org != filter) {
+      return Ok(());
+    }
+    let record = UserRecord::decode(raw).map_err(|err| {
+      pg_error("58000", format!("usage directory decode failed: {err}"))
+    })?;
+    if record.org_id == org && record.user_id == user_id {
+      map.insert((org.get(), user_id.get()), record.name.to_string());
+    }
+    Ok(())
+  })
+  .await?;
+  Ok(map)
+}
+
+async fn load_user_summaries<B: KvClient + Clone + 'static>(
+  ctx: &mut UsageSnapshotCtx<'_, '_, B>,
+  month: u32,
+  now_hour: u64,
+) -> PgResult<()> {
+  let scope = ctx.bridge.auth.scope;
+  let auth_org = ctx.bridge.auth.org_id;
+  let auth_user = ctx.bridge.auth.user_id;
+  if scope == RoleScope::DatabaseScoped && auth_user.is_none() {
+    return Ok(());
+  }
+  let name_map = load_user_name_map(ctx).await?;
+  let mut space_map: BTreeMap<(u64, u64), UserSpaceSummary> = BTreeMap::new();
+  let mut month_map: BTreeMap<(u64, u64), MonthSummary> = BTreeMap::new();
+  let org_scope = (!ctx.identity.is_platform_admin()).then_some(auth_org);
+  let range = summary_range(SYS_USAGE_USER_SUMMARY, org_scope);
+  let store = ctx.store;
+  let target = ctx.target;
+  let budget = ctx.bridge.budget;
+  let abort = ctx.bridge.abort;
+  store
+    .scan_stream(target, &range, budget, abort, |row| {
+      let Some((org, user_id, row_month)) = decode_user_summary_key(&row.key) else {
+        return Err(UsageError::CorruptValue);
+      };
+      if org_scope.is_some_and(|filter| org != filter.get()) {
+        return Ok(());
+      }
+      if scope == RoleScope::DatabaseScoped
+        && auth_user.is_some_and(|user| user_id != user.get())
+      {
+        return Ok(());
+      }
+      if row_month == 0 {
+        space_map.insert((org, user_id), UserSpaceSummary::decode(&row.value)?);
+      } else if row_month == month {
+        month_map.insert((org, user_id), MonthSummary::decode(&row.value)?);
+      }
+      Ok(())
+    })
+    .await
+    .map_err(usage_diag)?;
+  for ((org, user_id), user_name) in name_map {
+    let space = space_map.get(&(org, user_id)).copied();
+    let month_summary = month_map.get(&(org, user_id)).copied();
+    ctx.snapshot.user_summary_li.push(build_user_summary(UserSummaryInput {
+      org_id: OrgId::new(org),
+      user_id: UserId::new(user_id),
+      user_name,
+      space,
+      month_summary,
+      now_hour,
+      month,
+    }));
+  }
+  Ok(())
+}
+
+async fn load_db_summaries<B: KvClient + Clone + 'static>(
+  ctx: &mut UsageSnapshotCtx<'_, '_, B>,
+) -> PgResult<()> {
+  let scope = ctx.bridge.auth.scope;
+  let auth_org = ctx.bridge.auth.org_id;
+  let auth_db = ctx.bridge.auth.db_id;
+  let org_scope = (!ctx.identity.is_platform_admin()).then_some(auth_org);
+  let single_db = (scope == RoleScope::DatabaseScoped).then_some(auth_db);
+  let range = summary_range(SYS_USAGE_DB_SUMMARY, org_scope);
+  let mut map: BTreeMap<(u64, u64), UsageDbSummary> = BTreeMap::new();
+  let store = ctx.store;
+  let target = ctx.target;
+  let budget = ctx.bridge.budget;
+  let abort = ctx.bridge.abort;
+  store
+    .scan_stream(target, &range, budget, abort, |row| {
+      let Some((org, db)) = decode_db_summary_key(&row.key) else {
+        return Err(UsageError::CorruptValue);
+      };
+      if org_scope.is_some_and(|filter| org != filter.get()) {
+        return Ok(());
+      }
+      if single_db.is_some_and(|db_id| db != db_id.get()) {
+        return Ok(());
+      }
+      let summary = DbSummary::decode(&row.value)?;
+      if summary.is_retired() {
+        return Ok(());
+      }
+      map.insert(
+        (org, db),
+        UsageDbSummary {
+          org_id: OrgId::new(org),
+          db_id: DatabaseId::new(db),
+          owner_user_id: summary.owner_user_id,
+          as_of_hour: summary.as_of_hour,
+          data_byte: summary.data_byte,
+          meta_byte: summary.meta_byte,
+          table_cnt: summary.table_cnt,
+          obj_cnt: summary.obj_cnt,
+        },
+      );
+      Ok(())
+    })
+    .await
+    .map_err(usage_diag)?;
+  ctx.snapshot.db_summary_li.extend(map.into_values());
+  Ok(())
+}
+
+async fn load_buckets<B: KvClient + Clone + 'static>(
+  ctx: &mut UsageSnapshotCtx<'_, '_, B>,
+  month: u32,
+  now_hour: u64,
+  sealed_hour: u64,
+) -> PgResult<()> {
+  let scope = ctx.bridge.auth.scope;
+  let auth_org = ctx.bridge.auth.org_id;
+  let auth_db = ctx.bridge.auth.db_id;
+  let platform = ctx.identity.is_platform_admin();
+  // Raw keys are hour-first, so a non-platform scan cannot be narrowed to one
+  // organization in a contiguous KV range. Bound it to the active billing
+  // month, plus the single sealed boundary hour when the grace window crosses
+  // into the new month.
+  let range = if platform {
+    raw_hour_range(0, now_hour.saturating_add(1))
+  } else {
+    let begin_hour = sealed_hour.min(month_start_hour(month));
+    raw_hour_range(begin_hour, now_hour.saturating_add(1))
+  };
+  let mut map: BTreeMap<(u64, u64, u64), UsageBucket> = BTreeMap::new();
+  let store = ctx.store;
+  let target = ctx.target;
+  let budget = ctx.bridge.budget;
+  let abort = ctx.bridge.abort;
+  store
+    .scan_stream(target, &range, budget, abort, |row| {
+      let Some(key) = decode_raw_hourly_key(&row.key) else {
+        return Err(UsageError::CorruptValue);
+      };
+      if !platform && key.org_id != auth_org.get() {
+        return Ok(());
+      }
+      if scope == RoleScope::DatabaseScoped && key.db_id != auth_db.get() {
+        return Ok(());
+      }
+      let delta = decode_raw_delta(&row.value)?;
+      let bucket = map
+        .entry((key.org_id, key.db_id, key.hour))
+        .or_insert_with(|| UsageBucket {
+          org_id: OrgId::new(key.org_id),
+          db_id: DatabaseId::new(key.db_id),
+          bucket_start: i64::try_from(key.hour)
+            .unwrap_or(i64::MAX)
+            .saturating_mul(3_600),
+          ..UsageBucket::default()
+        });
+      bucket.storage_byte = bucket.storage_byte.saturating_add(delta.storage_byte_delta);
+      bucket.read_row_cnt = bucket.read_row_cnt.saturating_add(delta.read_row_cnt);
+      bucket.write_row_cnt = bucket.write_row_cnt.saturating_add(delta.write_row_cnt);
+      Ok(())
+    })
+    .await
+    .map_err(usage_diag)?;
+  ctx.snapshot.bucket_li.extend(map.into_values());
   Ok(())
 }
 
@@ -284,118 +569,4 @@ fn build_user_summary(input: UserSummaryInput) -> UsageUserSummary {
     write_byte: traffic.write_byte,
     byte_hour,
   }
-}
-
-async fn user_target_li<B: KvClient + Clone + 'static>(
-  ctx: &UsageSnapshotCtx<'_, '_, B>,
-  org_id: OrgId,
-) -> PgResult<Vec<(UserId, String)>> {
-  if ctx.bridge.auth.scope == anydb_base::RoleScope::DatabaseScoped {
-    let Some(user_id) = ctx.bridge.auth.user_id else {
-      return Ok(Vec::new());
-    };
-    return Ok(vec![(
-      user_id,
-      ctx.bridge.auth.role_name.to_string(),
-    )]);
-  }
-  let mut out = Vec::new();
-  let mut after = None;
-  let org_filter = (!ctx.identity.is_platform_admin()).then_some(org_id);
-  loop {
-    let page = ctx
-      .plane
-      .user_list_page(
-        ctx.identity,
-        org_filter,
-        after,
-        256,
-        ctx.bridge.budget,
-      )
-      .await
-      .map_err(super::admin_err_diag)?;
-    let last = page.item_li.last().map(|user| user.user_id);
-    for user in page.item_li {
-      if user.org_id == org_id.get() {
-        out.push((UserId::new(user.user_id), user.name));
-      }
-    }
-    if page.next.is_none() || last.is_none() {
-      break;
-    }
-    after = last;
-  }
-  Ok(out)
-}
-
-async fn load_db_summaries<B: KvClient + Clone + 'static>(
-  ctx: &mut UsageSnapshotCtx<'_, '_, B>,
-) -> PgResult<()> {
-  let auth_org_id = ctx.bridge.auth.org_id;
-  let auth_db_id = ctx.bridge.auth.db_id;
-  if ctx.bridge.auth.scope == anydb_base::RoleScope::DatabaseScoped {
-    load_one_db_summary(ctx, auth_org_id, auth_db_id).await?;
-    return Ok(());
-  }
-  let mut after = None;
-  let org_filter = (!ctx.identity.is_platform_admin()).then_some(auth_org_id);
-  loop {
-    let page = ctx
-      .plane
-      .db_list_page(
-        ctx.identity,
-        org_filter,
-        after,
-        256,
-        ctx.bridge.budget,
-      )
-      .await
-      .map_err(super::admin_err_diag)?;
-    let last = page.item_li.last().map(|db| db.db_id);
-    for db in page.item_li {
-      load_one_db_summary(
-        ctx,
-        OrgId::new(db.org_id),
-        anydb_base::DatabaseId::new(db.db_id),
-      )
-      .await?;
-    }
-    if page.next.is_none() || last.is_none() {
-      break;
-    }
-    after = last;
-  }
-  Ok(())
-}
-
-async fn load_one_db_summary<B: KvClient + Clone + 'static>(
-  ctx: &mut UsageSnapshotCtx<'_, '_, B>,
-  org_id: OrgId,
-  db_id: anydb_base::DatabaseId,
-) -> PgResult<()> {
-  let Some(summary) = ctx
-    .store
-    .read_db_summary(
-      ctx.target,
-      org_id,
-      db_id,
-      ctx.bridge.budget,
-      ctx.bridge.abort,
-    )
-    .await
-    .map_err(usage_diag)?
-  else {
-    return Ok(());
-  };
-  ctx.snapshot.db_summary_li.push(UsageDbSummary {
-    org_id,
-    db_id,
-    owner_user_id: summary.owner_user_id,
-    as_of_hour: summary.as_of_hour,
-    data_byte: summary.data_byte,
-    meta_byte: summary.meta_byte,
-    table_cnt: summary.table_cnt,
-    obj_cnt: summary.obj_cnt,
-  });
-  Ok(())
 }

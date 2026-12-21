@@ -17,9 +17,14 @@ mod support;
 type TestResult = Result<(), Box<dyn error::Error>>;
 type RowList = Vec<Vec<Option<Vec<u8>>>>;
 
-async fn new_session()
--> Result<(MockCluster, Rc<EngineCtx<MockTiKvClient>>, EmbedSqlSession<MockTiKvClient>), Box<dyn error::Error>>
-{
+async fn new_session() -> Result<
+  (
+    MockCluster,
+    Rc<EngineCtx<MockTiKvClient>>,
+    EmbedSqlSession<MockTiKvClient>,
+  ),
+  Box<dyn error::Error>,
+> {
   let cluster = MockCluster::new();
   let cfg = AnyDbConfig::default();
   let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
@@ -110,7 +115,11 @@ fn r17p7_no_prescan_across_page_boundaries_and_bounded_queue() -> TestResult {
     ] {
       let tbl = format!("p7_t_{row_cnt}");
       let seq = format!("p7_s_{row_cnt}");
-      run_sql(&mut session, &format!("CREATE TABLE {tbl} (id int PRIMARY KEY)")).await?;
+      run_sql(
+        &mut session,
+        &format!("CREATE TABLE {tbl} (id int PRIMARY KEY)"),
+      )
+      .await?;
       insert_ids(&mut session, &tbl, row_cnt).await?;
       run_sql(&mut session, &format!("CREATE SEQUENCE {seq} START 1")).await?;
 
@@ -138,8 +147,14 @@ fn r17p7_no_prescan_across_page_boundaries_and_bounded_queue() -> TestResult {
         &format!("SELECT COUNT(*), COUNT(DISTINCT v) FROM {tbl}"),
       )
       .await?;
-      assert_eq!(cell_text(&check[0], 0).as_deref(), Some(row_cnt.to_string().as_str()));
-      assert_eq!(cell_text(&check[0], 1).as_deref(), Some(row_cnt.to_string().as_str()));
+      assert_eq!(
+        cell_text(&check[0], 0).as_deref(),
+        Some(row_cnt.to_string().as_str())
+      );
+      assert_eq!(
+        cell_text(&check[0], 1).as_deref(),
+        Some(row_cnt.to_string().as_str())
+      );
       let next = run_sql(&mut session, &format!("SELECT nextval('{seq}')")).await?;
       assert_eq!(
         cell_text(&next[0], 0).as_deref(),

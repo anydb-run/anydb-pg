@@ -1,10 +1,7 @@
 //! Distributed inbound subscription ownership and lifecycle coordination.
 
-use core::{any::Any, cell::Cell, time::Duration};
-use std::{
-  rc::{Rc, Weak},
-  time::Instant,
-};
+use core::{any::Any, cell::Cell};
+use std::rc::Rc;
 
 use anydb_autoid::{SysIdAllocator, TiKvAutoIdStore};
 use anydb_base::{KeyRange, LeaseOwnerId};
@@ -12,7 +9,7 @@ use anydb_catalog::{Catalog, CatalogInvalidation};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::AutoIdCache;
 use anydb_kv::KvClient;
-use hio::spawn_local;
+use hio::{spawn_local, yield_now};
 use hipstr::LocalHipStr;
 
 use super::*;
@@ -24,211 +21,10 @@ use crate::{
   tier2::Tier2State,
 };
 
-/// Maximum number of rows deleted by one subscription-state cleanup batch.
 const CLEANUP_SCAN_LIMIT: u32 = 1_024;
 
-#[derive(Default)]
-struct EngineRegistration {
-  weak: Weak<dyn Any>,
-  auth_li: HashMap<(OrgId, DatabaseId), SessionIdentity>,
-}
-
-thread_local! {
-  /// Monotonic run sequence packed into every worker registration id.
-  static NEXT_SUB_RUN_SEQ: Cell<u32> = const { Cell::new(0) };
-  /// Completion flags of live local subscription workers keyed by run id.
-  static SUB_RUN_DONE: RefCell<HashMap<u64, Rc<Cell<bool>>>> =
-    RefCell::new(HashMap::default());
-  /// Weak latest reconciliation generation shared by handles of one engine.
-  static SUB_RECONCILE_SHARED: RefCell<HashMap<usize, Weak<Cell<u64>>>> =
-    RefCell::new(HashMap::default());
-  /// Weak engine context and authenticated identities used for worker rebuilds.
-  static SUB_ENGINE_REG: RefCell<HashMap<usize, EngineRegistration>> =
-    RefCell::new(HashMap::default());
-  /// Weak abort maps of local engine workers for same-core shutdown notice.
-  static SUB_ABORT_MAPS: RefCell<Vec<(usize, Weak<RefCell<SubAbortMap>>)>> =
-    RefCell::new(Vec::new());
-}
-
-fn reconcile_shared_for<B: KvClient>(engine: &EngineCtx<B>) -> Rc<Cell<u64>> {
-  let key = engine_key_of(engine);
-  SUB_RECONCILE_SHARED.with(|shared| {
-    let mut shared = shared.borrow_mut();
-    shared.retain(|_, weak| weak.strong_count() > 0);
-    if let Some(cell) = shared.get(&key).and_then(Weak::upgrade) {
-      return cell;
-    }
-    let cell = Rc::new(Cell::new(0));
-    shared.insert(key, Rc::downgrade(&cell));
-    cell
-  })
-}
-fn register_engine_rc<B: KvClient>(engine_rc: &Rc<EngineCtx<B>>, auth: &SessionIdentity) {
-  let key = engine_key_of(engine_rc.as_ref());
-  let erased: Rc<dyn Any> = engine_rc.clone();
-  let weak = Rc::downgrade(&erased);
-  SUB_ENGINE_REG.with(|reg| {
-    let mut reg = reg.borrow_mut();
-    reg.retain(|_, entry| entry.weak.strong_count() > 0);
-    let entry = reg.entry(key).or_default();
-    entry.weak = weak;
-    entry
-      .auth_li
-      .insert((auth.org_id, auth.db_id), auth.clone());
-  });
-}
-fn lookup_engine_rc<B: KvClient>(
-  engine_key: usize,
-  org_id: OrgId,
-  db_id: DatabaseId,
-) -> (Option<Rc<EngineCtx<B>>>, Option<SessionIdentity>) {
-  SUB_ENGINE_REG.with(|reg| {
-    let mut reg = reg.borrow_mut();
-    let Some(entry) = reg.get(&engine_key) else {
-      return (None, None);
-    };
-    let Some(any) = entry.weak.upgrade() else {
-      reg.remove(&engine_key);
-      return (None, None);
-    };
-    let Ok(engine_rc) = any.downcast::<EngineCtx<B>>() else {
-      return (None, None);
-    };
-    let auth = entry.auth_li.get(&(org_id, db_id)).cloned();
-    (Some(engine_rc), auth)
-  })
-}
-fn register_abort_map<B: KvClient>(engine: &EngineCtx<B>) {
-  let engine_key = engine_key_of(engine);
-  let map = Rc::clone(&engine.cluster.sub_abort);
-  SUB_ABORT_MAPS.with(|reg| {
-    let mut reg = reg.borrow_mut();
-    reg.retain(|(_, existing)| existing.strong_count() > 0);
-    if reg.iter().any(|(key, existing)| {
-      *key == engine_key && existing.upgrade().is_some_and(|m| Rc::ptr_eq(&m, &map))
-    }) {
-      return;
-    }
-    reg.push((engine_key, Rc::downgrade(&map)));
-  });
-}
-fn stop_registered_workers<F>(mut matches: F) -> Vec<Rc<Cell<bool>>>
-where
-  F: FnMut(OrgId, DatabaseId, &str, u32) -> bool,
-{
-  let mut map_li = Vec::new();
-  SUB_ABORT_MAPS.with(|reg| {
-    reg.borrow_mut().retain(|(_, weak)| {
-      let Some(map) = weak.upgrade() else {
-        return false;
-      };
-      map_li.push(map);
-      true
-    });
-  });
-  let mut done_li = Vec::new();
-  for map in map_li {
-    let removed: Vec<(u64, AbortSource)> = {
-      let mut map = map.borrow_mut();
-      let keys: Vec<_> = map
-        .iter()
-        .filter_map(|(key, (run_id, _))| {
-          matches(key.0, key.1, key.2.as_str(), subscription_run_oid(*run_id)).then(|| key.clone())
-        })
-        .collect();
-      keys
-        .into_iter()
-        .filter_map(|key| map.remove(&key))
-        .collect()
-    };
-    for (run_id, source) in removed {
-      source.abort();
-      if let Some(done) = SUB_RUN_DONE.with(|done_map| done_map.borrow().get(&run_id).cloned()) {
-        done_li.push(done);
-      }
-    }
-  }
-  done_li
-}
-fn cleanup_engine_registries(engine_key: usize) {
-  SUB_RECONCILE_SHARED.with(|shared| shared.borrow_mut().remove(&engine_key));
-  SUB_ENGINE_REG.with(|reg| reg.borrow_mut().remove(&engine_key));
-  SUB_ABORT_MAPS.with(|reg| {
-    let mut reg = reg.borrow_mut();
-    reg.retain(|(key, weak)| *key != engine_key && weak.strong_count() > 0);
-  });
-}
-
-/// Packs one subscription generation and run sequence into a registration id.
-fn next_sub_run_id(pg_oid: u32) -> u64 {
-  let seq = NEXT_SUB_RUN_SEQ.with(|cell| {
-    let next = cell.get().wrapping_add(1).max(1);
-    cell.set(next);
-    next
-  });
-  (u64::from(pg_oid) << 32) | u64::from(seq)
-}
-
-/// Generation stored in the high half of a worker registration id.
-fn subscription_run_oid(run_id: u64) -> u32 {
-  (run_id >> 32) as u32
-}
-
-/// Per-core lease owner base derived from node and worker core ids.
-fn subscription_owner_raw(engine: &EngineCtx<impl KvClient>) -> [u8; 16] {
-  let mut raw = engine.node_owner_raw();
-  let core_id = u32::try_from(engine.cluster.core_id.get()).unwrap_or(u32::MAX);
-  raw[4..8].copy_from_slice(&core_id.to_be_bytes());
-  raw
-}
-
-/// Registers one worker generation in the local abort map.
-fn register_in_map(
-  map: &Rc<RefCell<SubAbortMap>>,
-  org_id: OrgId,
-  db_id: DatabaseId,
-  pg_oid: u32,
-  name: &str,
-) -> (u64, AbortToken, Rc<Cell<bool>>) {
-  let key = (org_id, db_id, LocalHipStr::from(name));
-  let mut map = map.borrow_mut();
-  if let Some((_, prev)) = map.remove(&key) {
-    prev.abort();
-  }
-  let run_id = next_sub_run_id(pg_oid);
-  let source = AbortSource::new();
-  let token = source.token();
-  let done = Rc::new(Cell::new(false));
-  SUB_RUN_DONE.with(|done_map| {
-    done_map.borrow_mut().insert(run_id, Rc::clone(&done));
-  });
-  map.insert(key, (run_id, source));
-  (run_id, token, done)
-}
-
-/// Waits until one aborted local subscription worker has observed its stop and
-/// left its transaction/cleanup paths.
-async fn wait_worker_done(done: &Rc<Cell<bool>>, budget: TimeoutBudget) -> Result<()> {
-  for _ in 0..5_000 {
-    if done.get() {
-      return Ok(());
-    }
-    if budget.expired_kind(Instant::now()).is_some() {
-      return Err(Error::Config(Box::new(String::from(
-        "timed out waiting for subscription worker to stop",
-      ))));
-    }
-    hio::yield_now().await;
-    hio::time::sleep(Duration::from_millis(1)).await;
-  }
-  if done.get() {
-    Ok(())
-  } else {
-    Err(Error::Config(Box::new(String::from(
-      "timed out waiting for subscription worker to stop",
-    ))))
-  }
-}
+mod registry;
+use registry::*;
 
 /// Owned handles needed to launch and reconcile inbound subscription workers.
 ///
@@ -260,7 +56,7 @@ impl<B: KvClient> SubscriptionHandles<B> {
       sub_abort: Rc::clone(&engine.cluster.sub_abort),
       owner_base: subscription_owner_raw(engine),
       engine_key: engine_key_of(engine),
-      reconcile_gen: reconcile_shared_for(engine),
+      reconcile_gen: Rc::clone(&engine.sub_reconcile_gen),
     }
   }
 
@@ -304,15 +100,13 @@ impl<B: KvClient> SubscriptionHandles<B> {
 
   fn launch_registered(
     &self,
-    org_id: OrgId,
-    db_id: DatabaseId,
-    entry: &SubscriptionEntry,
-    run_id: u64,
-    abort: AbortToken,
-    done: Rc<Cell<bool>>,
+    target: LaunchTarget<'_>,
+    run: WorkerRun,
     engine_rc: Option<Rc<EngineCtx<B>>>,
     auth: Option<SessionIdentity>,
   ) {
+    let (org_id, db_id, entry) = target;
+    let (run_id, abort, done) = run;
     let weak_sub = Rc::downgrade(&self.sub_abort);
     let owner_id = self.owner_for_run(run_id);
     let on_exit: Rc<dyn Fn(u64)> = Rc::new(move |run_id| {
@@ -364,7 +158,12 @@ impl<B: KvClient> SubscriptionHandles<B> {
   ) {
     let (run_id, abort, done) =
       register_in_map(&self.sub_abort, org_id, db_id, entry.pg_oid, &entry.name);
-    self.launch_registered(org_id, db_id, entry, run_id, abort, done, engine_rc, auth);
+    self.launch_registered(
+      (org_id, db_id, entry),
+      (run_id, abort, done),
+      engine_rc,
+      auth,
+    );
   }
 
   /// Stops workers of one database whose generation disappeared or disabled,
@@ -374,7 +173,7 @@ impl<B: KvClient> SubscriptionHandles<B> {
     org_id: OrgId,
     db_id: DatabaseId,
     entries: &[SubscriptionEntry],
-  ) -> (Vec<u32>, Vec<Rc<Cell<bool>>>) {
+  ) -> StoppedRuns {
     let candidates: Vec<_> = {
       let map = self.sub_abort.borrow();
       map
@@ -416,8 +215,7 @@ impl<B: KvClient> SubscriptionHandles<B> {
   }
 
   fn launch_enabled(&self, org_id: OrgId, db_id: DatabaseId, entries: &[SubscriptionEntry]) {
-    let (engine_rc, auth): (Option<Rc<EngineCtx<B>>>, Option<SessionIdentity>) =
-      lookup_engine_rc(self.engine_key, org_id, db_id);
+    let (engine_rc, auth) = lookup_engine_rc(self.engine_key, org_id, db_id);
     for entry in entries {
       if !entry.enabled || entry.conninfo.trim().is_empty() || self.is_running(org_id, db_id, entry)
       {
@@ -459,7 +257,7 @@ impl<B: KvClient> SubscriptionHandles<B> {
     if dropped_li.is_empty() {
       return;
     }
-    hio::yield_now().await;
+    yield_now().await;
     for pg_oid in dropped_li {
       if let Err(err) = cleanup_subscription_state_in_catalog(
         &self.catalog,
@@ -517,7 +315,6 @@ impl<B: KvClient> SubscriptionHandles<B> {
   }
 }
 
-/// Deletes every durable state row owned by one dropped subscription.
 async fn cleanup_subscription_state_in_catalog<B: KvClient>(
   catalog: &Catalog<B>,
   org_id: OrgId,
@@ -625,7 +422,7 @@ impl<B: KvClient> EngineCtx<B> {
       org == org_id && db == db_id && worker_name == name
     }));
     if done_li.is_empty() && had_target {
-      hio::yield_now().await;
+      yield_now().await;
     }
     for done in &done_li {
       wait_worker_done(done, budget).await?;
@@ -664,12 +461,8 @@ impl<B: KvClient> EngineCtx<B> {
     let (run_id, abort, done) =
       self.register_subscription_abort(auth.org_id, auth.db_id, entry.pg_oid, &entry.name);
     handles.launch_registered(
-      auth.org_id,
-      auth.db_id,
-      entry,
-      run_id,
-      abort,
-      done,
+      (auth.org_id, auth.db_id, entry),
+      (run_id, abort, done),
       engine_rc,
       Some(auth.clone()),
     );
@@ -721,18 +514,17 @@ impl<B: KvClient> EngineCtx<B> {
     let _ =
       stop_registered_workers(|org, db, _, oid| org == org_id && db == db_id && oid == pg_oid);
     let done_li: Vec<_> = SUB_RUN_DONE.with(|done_map| {
+      let done_map = done_map.borrow();
       done_map
-        .borrow()
         .iter()
-        .filter_map(|(run_id, done)| {
-          (subscription_run_oid(*run_id) == pg_oid).then(|| Rc::clone(done))
-        })
+        .filter(|&(run_id, _)| subscription_run_oid(*run_id) == pg_oid)
+        .map(|(_, done)| Rc::clone(done))
         .collect()
     });
     for done in &done_li {
       wait_worker_done(done, budget).await?;
     }
-    hio::yield_now().await;
+    yield_now().await;
     // Clear durable state before releasing the lease so a successor cannot
     // acquire and write between key deletion and lease release.
     cleanup_subscription_state_in_catalog(&self.catalog.kv, org_id, db_id, pg_oid, budget).await?;
@@ -789,6 +581,39 @@ impl<B: KvClient> EngineCtx<B> {
     for (_, (_, source)) in self.cluster.sub_abort.borrow_mut().drain() {
       source.abort();
     }
+  }
+
+  /// Seeds a stale weak engine registration under `new`'s key (test hook).
+  #[doc(hidden)]
+  pub fn seed_stale_subscription_engine_for_test(old: &Rc<Self>, new: &Rc<Self>) {
+    let key = engine_key_of(new.as_ref());
+    let old_any: Rc<dyn Any> = old.clone();
+    let old_weak = Rc::downgrade(&old_any);
+    SUB_ENGINE_REG.with(|reg| {
+      reg.borrow_mut().insert(
+        key,
+        EngineRegistration {
+          weak: old_weak,
+          auth_li: HashMap::default(),
+        },
+      );
+    });
+  }
+
+  /// Registers `engine_rc` in the per-core subscription registry (test hook).
+  #[doc(hidden)]
+  pub fn register_subscription_engine_for_test(engine_rc: &Rc<Self>, auth: &SessionIdentity) {
+    register_engine_rc(engine_rc, auth);
+  }
+
+  /// Looks up the subscription engine and auth registered for this core (test hook).
+  #[doc(hidden)]
+  pub fn lookup_subscription_engine_for_test(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+  ) -> EngineLookup<B> {
+    lookup_engine_rc(engine_key_of(self), org_id, db_id)
   }
 }
 

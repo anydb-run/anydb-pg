@@ -307,17 +307,28 @@ fn r11p12_undetermined_copy_batch_confirms_from_durable_cursor() -> TestResult {
   Ok(())
 }
 
-
-fn encode_pending_copy_commit(
+struct PendingCopyCommit<'a> {
   start_ts: u64,
   before_lsn: u64,
   expected_lsn: u64,
-  before_raw: Option<&[u8]>,
-  expected_raw: &[u8],
-  schema: &str,
-  table: &str,
+  before_raw: Option<&'a [u8]>,
+  expected_raw: &'a [u8],
+  schema: &'a str,
+  table: &'a str,
   next: u64,
-) -> Vec<u8> {
+}
+
+fn encode_pending_copy_commit(req: PendingCopyCommit<'_>) -> Vec<u8> {
+  let PendingCopyCommit {
+    start_ts,
+    before_lsn,
+    expected_lsn,
+    before_raw,
+    expected_raw,
+    schema,
+    table,
+    next,
+  } = req;
   let mut out = Vec::new();
   out.push(1_u8);
   out.extend_from_slice(&start_ts.to_be_bytes());
@@ -410,21 +421,22 @@ fn r31p16_copy_probe_advances_in_memory_cursor_before_next_batch() -> TestResult
     let committed_raw = committed_state.encode();
     let mut txn = engine.begin_aux_txn(TimeoutBudget::empty()).await?;
     let start_ts = txn.start_ts();
-    txn.put(&key, &committed_raw)
+    txn
+      .put(&key, &committed_raw)
       .map_err(|err| err.to_string())?;
     txn.commit().await.map_err(|err| err.to_string())?;
 
     let pending_key = pending_commit_key(&key);
-    let pending = encode_pending_copy_commit(
+    let pending = encode_pending_copy_commit(PendingCopyCommit {
       start_ts,
-      0,
-      0,
-      Some(&committed_raw),
-      &committed_raw,
-      "public",
-      "r11p12_tbl",
-      5,
-    );
+      before_lsn: 0,
+      expected_lsn: 0,
+      before_raw: Some(&committed_raw),
+      expected_raw: &committed_raw,
+      schema: "public",
+      table: "r11p12_tbl",
+      next: 5,
+    });
     engine
       .probe()
       .kv

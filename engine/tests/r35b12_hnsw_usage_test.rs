@@ -59,12 +59,7 @@ fn hnsw_usage_delta_closes_against_physical_rows() -> Result<(), Box<dyn std::er
       index_id: IndexId::new(7),
     };
     let prefix = spec.base_prefix()?;
-    let mut index = HnswUsageIndexForTest::new(
-      engine.kv_backend(),
-      spec,
-      VectorMetric::L2,
-      16,
-    )?;
+    let mut index = HnswUsageIndexForTest::new(engine.kv_backend(), spec, VectorMetric::L2, 16)?;
     let org_id = OrgId::new(1);
     let db_id = DatabaseId::new(2);
     let budget = TimeoutBudget::empty();

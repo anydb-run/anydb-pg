@@ -8,12 +8,12 @@ use std::{error, rc::Rc, str::from_utf8};
 
 use anydb_admin_core::{
   AdminIdentity, FrozenAdminSpi, OrgAdminSpi, TiKvAdminPlane, UsageReading, UserAdminSpi,
+  spi::UsageKeyReq,
 };
-use anydb_admin_core::spi::UsageKeyReq;
 use anydb_base::{EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_org::{DEFAULT_ORG, seed_org_id};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{EmbedOrgStore, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -89,7 +89,6 @@ async fn expect_denied(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str)
   Ok(())
 }
 
-
 async fn exec_extended_ok(
   session: &mut EmbedSqlSession<MockTiKvClient>,
   sql: &str,
@@ -139,11 +138,9 @@ fn sq(text: &str) -> String {
   text.replace('\'', "''")
 }
 
-
 use anydb_admin_core::UsageAdminSpi as _;
 use anydb_catalog::Catalog;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_org::TiKvOrgStore;
 use anydb_pg_engine::PgOrgAuth;
 use anydb_pg_proto::{
   ClientExchange, SCRAM_DEFAULT_ITERATION, ScramError, ServerExchange, ServerSecret,
@@ -152,7 +149,7 @@ use anydb_pg_proto::{
 type ProvisionOut = (
   Rc<EngineCtx<MockTiKvClient>>,
   MockTiKvClient,
-  TiKvOrgStore<MockTiKvClient>,
+  EmbedOrgStore<MockTiKvClient>,
 );
 
 fn admin_provision_engine(cluster: &MockCluster) -> Result<ProvisionOut, Box<dyn error::Error>> {
@@ -182,10 +179,11 @@ fn admin_provision_engine(cluster: &MockCluster) -> Result<ProvisionOut, Box<dyn
   Ok((engine, pg_client, store))
 }
 
-
-#[path = "anydb_admin_dml_test/schema_dml.rs"]
-mod schema_dml;
 #[path = "anydb_admin_dml_test/org_and_usage.rs"]
 mod org_and_usage;
+#[path = "anydb_admin_dml_test/r36p17_billing_views.rs"]
+mod r36p17_billing_views;
+#[path = "anydb_admin_dml_test/schema_dml.rs"]
+mod schema_dml;
 #[path = "anydb_admin_dml_test/txn_and_cache.rs"]
 mod txn_and_cache;

@@ -106,7 +106,6 @@ async fn run_sql(
     .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 
-
 fn expired_budget() -> TimeoutBudget {
   let past = Instant::now() - Duration::from_millis(1);
   TimeoutBudget::new(Some(past), None, None)

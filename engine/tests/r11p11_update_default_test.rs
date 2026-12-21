@@ -2,7 +2,11 @@
 //! target-only column keeps its stored value and secondary index entry instead
 //! of falling back to its catalog default.
 
-use std::{error, rc::Rc, time::{Duration, Instant}};
+use std::{
+  error,
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb_base::{DatabaseId, OrgId, SqlType, TableId, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::SessionIdentity;
@@ -191,11 +195,8 @@ async fn index_keys_of<B: KvClient>(
   let Some(idx) = meta.index_li.iter().find(|idx| idx.name.as_str() == index) else {
     return Ok(Vec::new());
   };
-  let (begin, end) = index_range(
-    meta.phys_table_id,
-    i64::try_from(idx.index_id.get())?,
-  )
-  .to_kv_bounds();
+  let (begin, end) =
+    index_range(meta.phys_table_id, i64::try_from(idx.index_id.get())?).to_kv_bounds();
   Ok(
     engine
       .kv_backend()
@@ -329,9 +330,14 @@ fn update_overwrites_only_sent_columns_and_preserves_index() -> TestResult {
     // 1) Update with an old tuple: target-only note stays 77 in row, trigger
     // images and the secondary index key.
     sink.begin(11).await?;
-    sink.update(&rel, Some(&full_row(1, 10)), &full_row(1, 20)).await?;
+    sink
+      .update(&rel, Some(&full_row(1, 10)), &full_row(1, 20))
+      .await?;
     sink.commit(19).await?;
-    assert_eq!(table_row(&mut fx, TABLE, 1).await?, (String::from("20"), String::from("77")));
+    assert_eq!(
+      table_row(&mut fx, TABLE, 1).await?,
+      (String::from("20"), String::from("77"))
+    );
     assert_eq!(
       index_key_li(&fx.engine, fx.org_id, fx.db_id, TABLE, NOTE_INDEX).await?,
       key_before
@@ -341,7 +347,10 @@ fn update_overwrites_only_sent_columns_and_preserves_index() -> TestResult {
     sink.begin(20).await?;
     sink.update(&rel, None, &full_row(1, 30)).await?;
     sink.commit(29).await?;
-    assert_eq!(table_row(&mut fx, TABLE, 1).await?, (String::from("30"), String::from("77")));
+    assert_eq!(
+      table_row(&mut fx, TABLE, 1).await?,
+      (String::from("30"), String::from("77"))
+    );
     assert_eq!(
       index_key_li(&fx.engine, fx.org_id, fx.db_id, TABLE, NOTE_INDEX).await?,
       key_before
@@ -368,9 +377,14 @@ fn update_overwrites_only_sent_columns_and_preserves_index() -> TestResult {
 
     // 3) A rolled-back update leaves the row, log and index untouched.
     sink.begin(30).await?;
-    sink.update(&rel, Some(&full_row(1, 30)), &full_row(1, 99)).await?;
+    sink
+      .update(&rel, Some(&full_row(1, 30)), &full_row(1, 99))
+      .await?;
     sink.abort().await?;
-    assert_eq!(table_row(&mut fx, TABLE, 1).await?, (String::from("30"), String::from("77")));
+    assert_eq!(
+      table_row(&mut fx, TABLE, 1).await?,
+      (String::from("30"), String::from("77"))
+    );
     assert_eq!(
       index_key_li(&fx.engine, fx.org_id, fx.db_id, TABLE, NOTE_INDEX).await?,
       key_before
@@ -379,10 +393,7 @@ fn update_overwrites_only_sent_columns_and_preserves_index() -> TestResult {
 
     // 4) A wrong-width tuple is rejected before mapping and leaves the row
     // untouched; a corrected retry still keeps the unpublished note value.
-    let wrong_width_row = row_of(vec![
-      Some(b"1".to_vec()),
-      Some(b"35".to_vec()),
-    ]);
+    let wrong_width_row = row_of(vec![Some(b"1".to_vec()), Some(b"35".to_vec())]);
     sink.begin(40).await?;
     assert!(
       sink
@@ -401,9 +412,14 @@ fn update_overwrites_only_sent_columns_and_preserves_index() -> TestResult {
       key_before
     );
     sink.begin(41).await?;
-    sink.update(&rel, Some(&key_row(1)), &full_row(1, 35)).await?;
+    sink
+      .update(&rel, Some(&key_row(1)), &full_row(1, 35))
+      .await?;
     sink.commit(49).await?;
-    assert_eq!(table_row(&mut fx, TABLE, 1).await?, (String::from("35"), String::from("77")));
+    assert_eq!(
+      table_row(&mut fx, TABLE, 1).await?,
+      (String::from("35"), String::from("77"))
+    );
     assert_eq!(
       index_key_li(&fx.engine, fx.org_id, fx.db_id, TABLE, NOTE_INDEX).await?,
       key_before
@@ -420,11 +436,18 @@ fn update_overwrites_only_sent_columns_and_preserves_index() -> TestResult {
       )
       .await?;
     sink.commit(59).await?;
-    assert_eq!(table_row(&mut fx, TABLE, 1).await?, (String::from("45"), String::new()));
+    assert_eq!(
+      table_row(&mut fx, TABLE, 1).await?,
+      (String::from("45"), String::new())
+    );
     let key_after = index_key_li(&fx.engine, fx.org_id, fx.db_id, TABLE, NOTE_INDEX).await?;
     assert_eq!(key_after.len(), 1);
     assert_ne!(key_after, key_before);
-    let hit_null = run_sql(&mut fx.session, "SELECT id FROM r11p11_t WHERE note IS NULL").await?;
+    let hit_null = run_sql(
+      &mut fx.session,
+      "SELECT id FROM r11p11_t WHERE note IS NULL",
+    )
+    .await?;
     assert_eq!(hit_null.len(), 1);
     let hit_old = run_sql(&mut fx.session, "SELECT id FROM r11p11_t WHERE note = 77").await?;
     assert!(hit_old.is_empty());
@@ -472,7 +495,14 @@ fn cross_partition_update_preserves_target_only_column_and_index() -> TestResult
     .await?;
     run_sql(&mut fx.session, "INSERT INTO r11p11_p VALUES (5, 10, 77)").await?;
 
-    let key_before = index_key_li(&fx.engine, fx.org_id, fx.db_id, "r11p11_p", "r11p11_p_note_idx").await?;
+    let key_before = index_key_li(
+      &fx.engine,
+      fx.org_id,
+      fx.db_id,
+      "r11p11_p",
+      "r11p11_p_note_idx",
+    )
+    .await?;
     assert_eq!(key_before.len(), 1, "parent or leaf index key missing");
 
     let rel = relation("r11p11_p", false);
@@ -484,19 +514,32 @@ fn cross_partition_update_preserves_target_only_column_and_index() -> TestResult
     sink.begin(10).await?;
     sink.update(&rel, None, &full_row(5, 12)).await?;
     sink.commit(19).await?;
-    let rows = run_sql(&mut fx.session, "SELECT v, note FROM r11p11_p_lo WHERE id = 5").await?;
+    let rows = run_sql(
+      &mut fx.session,
+      "SELECT v, note FROM r11p11_p_lo WHERE id = 5",
+    )
+    .await?;
     assert_eq!(rows.len(), 1);
     assert_eq!(cell_txt(&rows[0], 0), "12");
     assert_eq!(cell_txt(&rows[0], 1), "77");
     assert_eq!(
-      index_key_li(&fx.engine, fx.org_id, fx.db_id, "r11p11_p", "r11p11_p_note_idx").await?,
+      index_key_li(
+        &fx.engine,
+        fx.org_id,
+        fx.db_id,
+        "r11p11_p",
+        "r11p11_p_note_idx"
+      )
+      .await?,
       key_before
     );
 
     // Cross-partition update with a key old tuple preserves note 77 and moves
     // the index entry with the primary key.
     sink.begin(20).await?;
-    sink.update(&rel, Some(&key_row(5)), &full_row(155, 20)).await?;
+    sink
+      .update(&rel, Some(&key_row(5)), &full_row(155, 20))
+      .await?;
     sink.commit(29).await?;
     let lo = run_sql(&mut fx.session, "SELECT count(*) FROM r11p11_p_lo").await?;
     assert_eq!(cell_txt(&lo[0], 0), "0");
@@ -505,7 +548,14 @@ fn cross_partition_update_preserves_target_only_column_and_index() -> TestResult
     assert_eq!(cell_txt(&hi[0], 0), "155");
     assert_eq!(cell_txt(&hi[0], 1), "20");
     assert_eq!(cell_txt(&hi[0], 2), "77");
-    let key_after = index_key_li(&fx.engine, fx.org_id, fx.db_id, "r11p11_p", "r11p11_p_note_idx").await?;
+    let key_after = index_key_li(
+      &fx.engine,
+      fx.org_id,
+      fx.db_id,
+      "r11p11_p",
+      "r11p11_p_note_idx",
+    )
+    .await?;
     assert_eq!(key_after.len(), 1);
     assert_ne!(key_after, key_before);
     let hit_77 = run_sql(&mut fx.session, "SELECT id FROM r11p11_p WHERE note = 77").await?;
@@ -517,14 +567,23 @@ fn cross_partition_update_preserves_target_only_column_and_index() -> TestResult
     // Rolling back a cross-partition update restores the original partition
     // and index entry.
     sink.begin(30).await?;
-    sink.update(&rel, Some(&key_row(155)), &full_row(50, 30)).await?;
+    sink
+      .update(&rel, Some(&key_row(155)), &full_row(50, 30))
+      .await?;
     sink.abort().await?;
     let hi_after_abort = run_sql(&mut fx.session, "SELECT id, note FROM r11p11_p_hi").await?;
     assert_eq!(hi_after_abort.len(), 1);
     assert_eq!(cell_txt(&hi_after_abort[0], 0), "155");
     assert_eq!(cell_txt(&hi_after_abort[0], 1), "77");
     assert_eq!(
-      index_key_li(&fx.engine, fx.org_id, fx.db_id, "r11p11_p", "r11p11_p_note_idx").await?,
+      index_key_li(
+        &fx.engine,
+        fx.org_id,
+        fx.db_id,
+        "r11p11_p",
+        "r11p11_p_note_idx"
+      )
+      .await?,
       key_after
     );
     Ok::<(), Box<dyn error::Error>>(())
@@ -548,8 +607,14 @@ fn preserved_target_only_value_survives_restart() -> TestResult {
     )
     .await?;
     run_sql(&mut fx.session, "INSERT INTO r11p11_r VALUES (1, 10, 77)").await?;
-    let key_before =
-      index_key_li(&fx.engine, fx.org_id, fx.db_id, "r11p11_r", "r11p11_r_note_idx").await?;
+    let key_before = index_key_li(
+      &fx.engine,
+      fx.org_id,
+      fx.db_id,
+      "r11p11_r",
+      "r11p11_r_note_idx",
+    )
+    .await?;
     assert_eq!(key_before.len(), 1);
 
     let rel = relation("r11p11_r", false);
@@ -567,7 +632,9 @@ fn preserved_target_only_value_survives_restart() -> TestResult {
       sink.set_session_replication_role(true).await?;
       sink.relation(&rel).await?;
       sink.begin(11).await?;
-      sink.update(&rel, Some(&full_row(1, 10)), &full_row(1, 20)).await?;
+      sink
+        .update(&rel, Some(&full_row(1, 10)), &full_row(1, 20))
+        .await?;
       sink.commit(19).await?;
     }
     assert_eq!(

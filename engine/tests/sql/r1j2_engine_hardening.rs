@@ -183,7 +183,11 @@ fn alter_column_type_validates_stored_values() -> TestResult {
       "ALTER TABLE type_probe ALTER COLUMN v TYPE int8",
     )
     .await?;
-    assert_eq!(err.sqlstate, "0A000", "unexpected sqlstate {}", err.sqlstate);
+    assert_eq!(
+      err.sqlstate, "0A000",
+      "unexpected sqlstate {}",
+      err.sqlstate
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -219,11 +223,7 @@ fn alter_column_type_rejects_storage_reencoding_on_stored_rows() -> TestResult {
       "7"
     );
     assert_eq!(
-      scalar(
-        &mut session,
-        "SELECT id FROM reencode_probe WHERE v = '42'"
-      )
-      .await?,
+      scalar(&mut session, "SELECT id FROM reencode_probe WHERE v = '42'").await?,
       "1"
     );
     assert_eq!(
@@ -316,11 +316,7 @@ fn alter_column_type_typmod_narrowing_validates_stored_rows() -> TestResult {
       "7"
     );
     assert_eq!(
-      scalar(
-        &mut session,
-        "SELECT id FROM narrow_probe WHERE w = 7"
-      )
-      .await?,
+      scalar(&mut session, "SELECT id FROM narrow_probe WHERE w = 7").await?,
       "1"
     );
     Ok::<(), Box<dyn error::Error>>(())

@@ -55,8 +55,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       .map_err(|err| ReplError::Hook(err.message.to_string()))?
     {
       for (handle, value_li) in page {
-        let pair_li: Vec<(ColId, OwnedDatum)> =
-          projection.iter().copied().zip(value_li).collect();
+        let pair_li: Vec<(ColId, OwnedDatum)> = projection.iter().copied().zip(value_li).collect();
         if identity.iter().all(|(cid, expected)| {
           pair_li
             .iter()
@@ -107,7 +106,10 @@ impl<B: KvClient> EmbedInboundSink<B> {
 
   /// Locates and locks the target row of one replicated update or delete by
   /// its replica identity before any trigger or index work runs.
-  async fn lock_target_row(&mut self, lookup: TargetLookup<'_>) -> ReplResult<Option<LockedOldRow>> {
+  async fn lock_target_row(
+    &mut self,
+    lookup: TargetLookup<'_>,
+  ) -> ReplResult<Option<LockedOldRow>> {
     let TargetLookup {
       relation,
       parent,

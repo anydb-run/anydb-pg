@@ -45,7 +45,10 @@ fn expr_contains(plan: &PlanIr, root: ExprId, mut matches: impl FnMut(&ExprNode)
         }
       }
       ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
-        if let Some(arg_li) = plan.expr_arg_li.get(range.start as usize..range.end as usize) {
+        if let Some(arg_li) = plan
+          .expr_arg_li
+          .get(range.start as usize..range.end as usize)
+        {
           stack.extend(arg_li.iter().copied());
         }
       }
@@ -56,15 +59,19 @@ fn expr_contains(plan: &PlanIr, root: ExprId, mut matches: impl FnMut(&ExprNode)
 }
 
 fn has_binary(plan: &PlanIr, root: ExprId, target: BinaryOp) -> bool {
-  expr_contains(plan, root, |node| {
-    matches!(node, ExprNode::Binary { op, .. } if *op == target)
-  })
+  expr_contains(
+    plan,
+    root,
+    |node| matches!(node, ExprNode::Binary { op, .. } if *op == target),
+  )
 }
 
 fn has_column(plan: &PlanIr, root: ExprId, slot: u32) -> bool {
-  expr_contains(plan, root, |node| {
-    matches!(node, ExprNode::Column(found) if *found == slot)
-  })
+  expr_contains(
+    plan,
+    root,
+    |node| matches!(node, ExprNode::Column(found) if *found == slot),
+  )
 }
 
 fn find_window(plan: &PlanIr, id: PlanId) -> Option<&anydb_plan::WindowNode> {
@@ -451,7 +458,9 @@ fn dml_rls_barrier_precedes_user_where() -> Result<(), Error> {
   let Some(PlanNode::Update(update)) = plan.node(plan.root()) else {
     return Err(Error::InvalidPlan("expected UPDATE"));
   };
-  let filter = update.filter.ok_or(Error::InvalidPlan("missing UPDATE filter"))?;
+  let filter = update
+    .filter
+    .ok_or(Error::InvalidPlan("missing UPDATE filter"))?;
   let Some(ExprNode::And(rls, user)) = plan.expr_node_li.get(filter.index()) else {
     return Err(Error::InvalidPlan("expected RLS barrier AND user WHERE"));
   };
@@ -474,7 +483,9 @@ fn dml_rls_barrier_precedes_user_where() -> Result<(), Error> {
   let Some(PlanNode::Delete(delete)) = plan.node(plan.root()) else {
     return Err(Error::InvalidPlan("expected DELETE"));
   };
-  let filter = delete.filter.ok_or(Error::InvalidPlan("missing DELETE filter"))?;
+  let filter = delete
+    .filter
+    .ok_or(Error::InvalidPlan("missing DELETE filter"))?;
   let Some(ExprNode::And(rls, user)) = plan.expr_node_li.get(filter.index()) else {
     return Err(Error::InvalidPlan("expected RLS barrier AND user WHERE"));
   };
@@ -506,7 +517,9 @@ fn dml_returning_and_conflict_enforce_select_policy() -> Result<(), Error> {
   let Some(PlanNode::Insert(insert)) = plan.node(plan.root()) else {
     return Err(Error::InvalidPlan("expected INSERT"));
   };
-  let check = insert.check.ok_or(Error::InvalidPlan("missing INSERT check"))?;
+  let check = insert
+    .check
+    .ok_or(Error::InvalidPlan("missing INSERT check"))?;
   assert!(
     has_column(&plan, check, OWNER_SLOT),
     "INSERT RETURNING must also enforce the SELECT policy"
@@ -521,7 +534,9 @@ fn dml_returning_and_conflict_enforce_select_policy() -> Result<(), Error> {
   let Some(PlanNode::Insert(insert)) = plan.node(plan.root()) else {
     return Err(Error::InvalidPlan("expected INSERT"));
   };
-  let check = insert.check.ok_or(Error::InvalidPlan("missing INSERT check"))?;
+  let check = insert
+    .check
+    .ok_or(Error::InvalidPlan("missing INSERT check"))?;
   assert!(
     !has_column(&plan, check, OWNER_SLOT),
     "plain INSERT must not add the SELECT policy to its check"
@@ -532,7 +547,9 @@ fn dml_returning_and_conflict_enforce_select_policy() -> Result<(), Error> {
   let Some(PlanNode::Update(update)) = plan.node(plan.root()) else {
     return Err(Error::InvalidPlan("expected UPDATE"));
   };
-  let check = update.check.ok_or(Error::InvalidPlan("missing UPDATE check"))?;
+  let check = update
+    .check
+    .ok_or(Error::InvalidPlan("missing UPDATE check"))?;
   assert!(
     has_column(&plan, check, OWNER_SLOT),
     "UPDATE RETURNING must also enforce the SELECT policy"
@@ -547,7 +564,9 @@ fn dml_returning_and_conflict_enforce_select_policy() -> Result<(), Error> {
   let Some(PlanNode::Update(update)) = plan.node(plan.root()) else {
     return Err(Error::InvalidPlan("expected UPDATE"));
   };
-  let check = update.check.ok_or(Error::InvalidPlan("missing UPDATE check"))?;
+  let check = update
+    .check
+    .ok_or(Error::InvalidPlan("missing UPDATE check"))?;
   assert!(
     !has_column(&plan, check, OWNER_SLOT),
     "plain UPDATE must not add the SELECT policy to its check"
@@ -567,7 +586,9 @@ fn dml_returning_and_conflict_enforce_select_policy() -> Result<(), Error> {
       .merge_when_li
       .get(index as usize)
       .ok_or(Error::InvalidPlan("missing MERGE clause"))?;
-    let check = when.check.ok_or(Error::InvalidPlan("missing MERGE check"))?;
+    let check = when
+      .check
+      .ok_or(Error::InvalidPlan("missing MERGE check"))?;
     assert!(
       has_column(&plan, check, OWNER_SLOT),
       "MERGE RETURNING must also enforce the SELECT policy"

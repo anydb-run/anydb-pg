@@ -2,10 +2,6 @@
 
 use anydb_kv::KvClient;
 
-use crate::engine::{
-  SubTablePhase, SubTableSyncState, SubscriptionSyncState, subscription_state_key,
-};
-
 use super::{
   context::DdlCtx,
   parse_util::{
@@ -13,6 +9,9 @@ use super::{
     reject_publication_clause,
   },
   prelude::*,
+};
+use crate::engine::{
+  SubTablePhase, SubTableSyncState, SubscriptionSyncState, subscription_state_key,
 };
 
 /// Creates one publication row and registers it in the directory.
@@ -250,12 +249,9 @@ pub(super) async fn exec_alter_publication<B: KvClient>(
   Ok(())
 }
 
-
 /// Raw key of one subscription table's durable initial-copy row cursor.
 fn copy_cursor_key(sync_key: &[u8], schema: &str, table: &str) -> Vec<u8> {
-  let mut key = Vec::with_capacity(
-    sync_key.len() + 4 + 8 + schema.len() + table.len(),
-  );
+  let mut key = Vec::with_capacity(sync_key.len() + 4 + 8 + schema.len() + table.len());
   key.extend_from_slice(sync_key);
   key.extend_from_slice(b"copy");
   let schema_len = u32::try_from(schema.len()).unwrap_or(u32::MAX);
@@ -312,9 +308,7 @@ async fn refresh_subscription_relation<B: KvClient>(
     .await
     .map_err(store_diag)?;
   let mut state = match raw {
-    Some(raw) => {
-      SubscriptionSyncState::decode(&raw).map_err(internal)?
-    }
+    Some(raw) => SubscriptionSyncState::decode(&raw).map_err(internal)?,
     None => SubscriptionSyncState::default(),
   };
   let mut delete_key_li = Vec::new();

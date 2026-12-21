@@ -3,8 +3,8 @@
 use anydb_pg_parser::{DiscardKind, TransactionKind};
 
 use super::{
-  lock_table::lock_savepoint_name, prelude::*,
-  text::transaction_mode_read_only, tier2::Tier2ExecReq, *,
+  lock_table::lock_savepoint_name, prelude::*, text::transaction_mode_read_only,
+  tier2::Tier2ExecReq, *,
 };
 use crate::engine::temp_schema_name;
 
@@ -148,10 +148,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
           Stmt::Reset(_) => return self.exec_reset(text),
           Stmt::Show(_) => {
             let value = if self.admin_read_only() { "on" } else { "off" };
-            let previous = self.guc.map.insert(
-              String::from("transaction_read_only"),
-              String::from(value),
-            );
+            let previous = self
+              .guc
+              .map
+              .insert(String::from("transaction_read_only"), String::from(value));
             let res = self.exec_show(text);
             match previous {
               Some(value) => {

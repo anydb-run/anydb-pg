@@ -4,9 +4,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{Oid, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
-use anydb_pg_engine::{
-  AnyDbInstance, EmbedSqlSession, RuntimeInvalidation, auth::auth_lookup,
-};
+use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, RuntimeInvalidation, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;

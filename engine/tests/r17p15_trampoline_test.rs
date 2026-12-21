@@ -58,11 +58,7 @@ fn recurse_sum(
 
 type StepResultFut = Pin<Box<dyn Future<Output = Result<usize, &'static str>> + 'static>>;
 
-fn recurse_fail(
-  trampoline: RoutineTrampoline,
-  depth: usize,
-  fail_at: usize,
-) -> StepResultFut {
+fn recurse_fail(trampoline: RoutineTrampoline, depth: usize, fail_at: usize) -> StepResultFut {
   Box::pin(async move {
     if depth == fail_at {
       return Err("nested boom");

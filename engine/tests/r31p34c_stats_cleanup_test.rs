@@ -86,10 +86,7 @@ fn table_keys(fx: &Fixture, table_id: i64, meta: &TableMeta) -> Vec<Vec<u8>> {
   out
 }
 
-async fn seed_keys(
-  fx: &Fixture,
-  key_li: &[Vec<u8>],
-) -> Result<(), Box<dyn error::Error>> {
+async fn seed_keys(fx: &Fixture, key_li: &[Vec<u8>]) -> Result<(), Box<dyn error::Error>> {
   let catalog = fx.engine.probe().kv;
   for key in key_li {
     catalog
@@ -99,10 +96,7 @@ async fn seed_keys(
   Ok(())
 }
 
-async fn key_exists(
-  fx: &Fixture,
-  key: &[u8],
-) -> Result<bool, Box<dyn error::Error>> {
+async fn key_exists(fx: &Fixture, key: &[u8]) -> Result<bool, Box<dyn error::Error>> {
   Ok(
     fx.engine
       .probe()
@@ -113,11 +107,7 @@ async fn key_exists(
   )
 }
 
-async fn assert_present(
-  fx: &Fixture,
-  key_li: &[Vec<u8>],
-  label: &str,
-) -> TestResult {
+async fn assert_present(fx: &Fixture, key_li: &[Vec<u8>], label: &str) -> TestResult {
   for key in key_li {
     if !key_exists(fx, key).await? {
       return Err(format!("{label} key disappeared: {key:?}").into());

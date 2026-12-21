@@ -28,7 +28,10 @@ pub(super) type ChanSlotRx<T> = MAsyncRx<mpmc::One<AsyncTx<spsc::Ring<T>>>>;
 pub(super) type MuxSlotPair<T> = (MuxSlotRx<T>, Vec<ChanSlotRx<T>>);
 
 /// Hands one value through a single-slot async channel.
-pub(super) fn handoff_one<T: Send>(val: T, err_msg: &'static str) -> Result<MAsyncRx<mpmc::One<T>>> {
+pub(super) fn handoff_one<T: Send>(
+  val: T,
+  err_msg: &'static str,
+) -> Result<MAsyncRx<mpmc::One<T>>> {
   let (tx, rx) = mpmc::one_async::<T>();
   tx.try_send(val)
     .map_err(|_| Error::Runtime(Box::new(String::from(err_msg))))?;
@@ -142,7 +145,7 @@ pub(super) async fn drain_shutdown_workers(drain: ShutdownDrain<'_>) -> bool {
       }
       Either::Right(Err(_)) => {
         // A closed mux cannot deliver more batches; keep waiting for done notices.
-        if let Err(_) = done_mux.recv_async().await {
+        if done_mux.recv_async().await.is_err() {
           return false;
         }
         *done_cnt = done_cnt.saturating_add(1);

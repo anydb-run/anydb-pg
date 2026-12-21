@@ -75,7 +75,9 @@ fn maintain_renews_a_lease_before_expiry() {
   backend.seed_slot(&slot);
   backend.set_tso(tso_at(1_099));
   let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
-  runtime.block_on(sink.maintain()).expect("renew before expiry");
+  runtime
+    .block_on(sink.maintain())
+    .expect("renew before expiry");
   let persisted = backend.slot("slot_a");
   assert_eq!(persisted.lease_until_ms, 2_099);
   assert_eq!(persisted.lease_epoch, 1);
@@ -94,7 +96,9 @@ fn maintain_rejects_an_expired_lease_without_moving_progress() {
     slot
       .acknowledge(LsnTsoCodec::commit_lsn(200))
       .expect("confirmed");
-    slot.acquire(cfg.owner_id, 100, cfg.lease_ttl_ms).expect("acquire");
+    slot
+      .acquire(cfg.owner_id, 100, cfg.lease_ttl_ms)
+      .expect("acquire");
     let original = slot.encode().expect("encode slot");
     backend.seed_slot(&slot);
     backend.set_tso(tso_at(expired_ms));
@@ -104,7 +108,10 @@ fn maintain_rejects_an_expired_lease_without_moving_progress() {
       matches!(result, Err(Error::LeaseFenced(..))),
       "maintain at {expired_ms}"
     );
-    assert_eq!(backend.slot("slot_a").encode().expect("encode slot"), original);
+    assert_eq!(
+      backend.slot("slot_a").encode().expect("encode slot"),
+      original
+    );
     assert_eq!(backend.safe_cnt(), 0);
   }
 }
@@ -117,7 +124,9 @@ fn feedback_rejects_an_expired_lease_without_moving_progress() {
     let mut cfg = config();
     cfg.lease_ttl_ms = 1_000;
     let mut slot = SlotState::new("slot_a", "pgoutput", 0);
-    slot.acquire(cfg.owner_id, 100, cfg.lease_ttl_ms).expect("acquire");
+    slot
+      .acquire(cfg.owner_id, 100, cfg.lease_ttl_ms)
+      .expect("acquire");
     let original = slot.encode().expect("encode slot");
     backend.seed_slot(&slot);
     backend.set_tso(tso_at(expired_ms));
@@ -140,7 +149,10 @@ fn feedback_rejects_an_expired_lease_without_moving_progress() {
       matches!(result, Err(Error::LeaseFenced(..))),
       "feedback at {expired_ms}"
     );
-    assert_eq!(backend.slot("slot_a").encode().expect("encode slot"), original);
+    assert_eq!(
+      backend.slot("slot_a").encode().expect("encode slot"),
+      original
+    );
     assert_eq!(backend.safe_cnt(), 0);
   }
 }

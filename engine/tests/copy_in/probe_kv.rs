@@ -84,9 +84,10 @@ impl ProbeKv {
     }
     let prefix = self.metric.intent_prefix.borrow();
     !prefix.is_empty()
-      && req.mutation_li.iter().any(|entry| {
-        entry.op == MutOp::Delete && entry.key.starts_with(prefix.as_slice())
-      })
+      && req
+        .mutation_li
+        .iter()
+        .any(|entry| entry.op == MutOp::Delete && entry.key.starts_with(prefix.as_slice()))
   }
 }
 
@@ -224,12 +225,27 @@ impl KvClient for ProbeKv {
     self.inner.window(store_id)
   }
 
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
+  async fn warm_prefix(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
     self.inner.warm_prefix(start, end, max_region, budget).await
   }
 
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+  async fn warm_suffix(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -266,8 +282,7 @@ pub(crate) async fn new_probe_fixture(
     .await?;
   let org_id = org.org_id;
   let db_id = database.db_id;
-  *metric.intent_prefix.borrow_mut() =
-    hnsw_intent_db_prefix(org_id.get(), db_id.get());
+  *metric.intent_prefix.borrow_mut() = hnsw_intent_db_prefix(org_id.get(), db_id.get());
   metric.fail_cleanup.set(fail_cleanup);
   let auth = auth_lookup(org, database, role).identity;
   let session = EmbedSqlSession::new(Rc::clone(&engine), auth);

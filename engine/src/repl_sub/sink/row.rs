@@ -1,8 +1,7 @@
 //! Inbound row handle resolution, column mapping and trigger images.
 
-use crate::sql::dml_host::col_value;
-
 use super::*;
+use crate::sql::dml_host::col_value;
 
 /// Proof that a source relation identity covers every local key column of a
 /// target table generation.
@@ -452,9 +451,9 @@ impl<B: KvClient> EmbedInboundSink<B> {
       let mapped_li = decode_mapped_row(meta, relation, row, &self.oid_map)?;
       let mut out = Vec::with_capacity(key_idx_li.len());
       for idx in key_idx_li {
-        let mapped = mapped_li.get(idx).ok_or_else(|| {
-          ReplError::Protocol(String::from("missing identity column descriptor"))
-        })?;
+        let mapped = mapped_li
+          .get(idx)
+          .ok_or_else(|| ReplError::Protocol(String::from("missing identity column descriptor")))?;
         let coerced = coerce_for_column(mapped.target, mapped.datum.clone())
           .map_err(|diag| ReplError::Hook(diag.message.to_string()))?;
         out.push((mapped.target.col_id, coerced));
@@ -570,5 +569,4 @@ impl<B: KvClient> EmbedInboundSink<B> {
     }
     Ok(val_li)
   }
-
 }

@@ -549,6 +549,5 @@ fn lock_timeout_reports_lock_not_available() -> TestResult {
   Ok(())
 }
 
-
 #[path = "r7e11_cross_core_lock/cross_thread.rs"]
 mod cross_thread;

@@ -1,9 +1,7 @@
 use super::{stream::system_schema_row, *};
-use crate::oid::{cached_oid_map, derived_rel_type};
 
-pub(super) fn table_count<S: MetaSource>(source: &S, org: OrgId, db: DatabaseId) -> u64 {
-  source.table_count(org, db)
-}
+mod stream;
+use crate::oid::{cached_oid_map, derived_rel_type};
 
 pub(super) fn resolve_state<S: MetaSource>(
   spec: &'static RelationSpec,
@@ -32,9 +30,12 @@ pub(super) fn resolve_state<S: MetaSource>(
         None => State::Dict { row_li, index: 0 },
       }
     }
-    RelSource::Catalog(CatalogKind::DbRoleSetting) => State::Buffer {
-      row_li: db_role_setting_row_li(source, ctx, scope_li),
-      next: 0,
+    RelSource::Catalog(CatalogKind::DbRoleSetting) => State::Table {
+      kind: CatalogKind::DbRoleSetting,
+      scope: 0,
+      index: 0,
+      table: None,
+      inner: 0,
     },
     RelSource::Catalog(kind)
       if matches!(
@@ -42,9 +43,12 @@ pub(super) fn resolve_state<S: MetaSource>(
         CatalogKind::Role | CatalogKind::AuthId | CatalogKind::AuthMember
       ) =>
     {
-      State::Buffer {
-        row_li: role_row_li(kind, spec.name, ctx, lookup, source, scope_li),
-        next: 0,
+      State::Table {
+        kind,
+        scope: 0,
+        index: 0,
+        table: None,
+        inner: 0,
       }
     }
     RelSource::Catalog(kind) => resolve_catalog_state(kind, source, ctx, scope_li, lookup),
@@ -117,9 +121,12 @@ pub(super) fn resolve_state<S: MetaSource>(
         inner: 0,
       },
     },
-    RelSource::Billing(kind) => State::Buffer {
-      row_li: billing_row_li(kind, source, ctx, scope_li),
-      next: 0,
+    RelSource::Billing(_) => State::Table {
+      kind: CatalogKind::Class,
+      scope: 0,
+      index: 0,
+      table: None,
+      inner: 0,
     },
     RelSource::Admin(_) => match ctx.admin_row_map.get(&spec.oid) {
       Some(row_li) => State::Buffer {

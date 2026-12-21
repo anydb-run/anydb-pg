@@ -144,16 +144,16 @@ impl<B: KvClient> EngineCtx<B> {
         .collect();
       let group_id = PdClient::database_affinity_group_id(org_id.get(), db_id.get());
       let result = if meta.phys_extent_li.len() == 2 {
-        pd
-          .create_affinity_group(&group_id, &range_li, budget)
-          .await
+        pd.create_affinity_group(&group_id, &range_li, budget).await
       } else {
-        pd
-          .update_affinity_group_ranges(&group_id, &range_li, budget)
+        pd.update_affinity_group_ranges(&group_id, &range_li, budget)
           .await
       };
       if let Err(err) = result {
-        log::warn!("affinity group for database {} stayed stale: {err}", db_id.get());
+        log::warn!(
+          "affinity group for database {} stayed stale: {err}",
+          db_id.get()
+        );
       }
     }
     Ok(phys_table_id)

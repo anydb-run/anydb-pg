@@ -341,7 +341,12 @@ fn alter_sequence_without_restart_never_rewinds_shared_watermark() -> TestResult
       let cfg = AnyDbConfig::default();
       let node_a = Rc::new(support::mock_engine(&cfg)?);
       let (org, db, role) = node_a
-        .seed("altrew_t", "altrew_db", "altrew_u", TimeoutCeiling::default())
+        .seed(
+          "altrew_t",
+          "altrew_db",
+          "altrew_u",
+          TimeoutCeiling::default(),
+        )
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
       let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
@@ -362,11 +367,7 @@ fn alter_sequence_without_restart_never_rewinds_shared_watermark() -> TestResult
       assert!(from_b > 1, "second node did not advance: {from_b}");
 
       // A non-RESTART option change must never rewind the global watermark.
-      exec(
-        &mut sess_a,
-        "ALTER SEQUENCE shared_seq MAXVALUE 100000",
-      )
-      .await?;
+      exec(&mut sess_a, "ALTER SEQUENCE shared_seq MAXVALUE 100000").await?;
       let after_a = scalar(&exec(&mut sess_a, "SELECT nextval('shared_seq'::regclass)").await?)
         .parse::<i64>()?;
       let after_b = scalar(&exec(&mut sess_b, "SELECT nextval('shared_seq'::regclass)").await?)

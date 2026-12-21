@@ -2,7 +2,9 @@
 
 use std::{rc::Rc, time::Duration};
 
-use anydb_base::{DatabaseId, OrgId, TableId, TimeoutBudget, TimeoutKind};
+use anydb_base::{
+  DatabaseId, LeaseOwnerId, OrgId, TableId, TimeoutBudget, TimeoutKind, tso_physical_ms,
+};
 use anydb_catalog::{
   LeaseOwnerKind, LockWake, MeshLockWake, TableLockAcquire, TableLockHolderId, TableLockScope,
 };
@@ -10,7 +12,7 @@ use anydb_ddl::Error as DdlError;
 use anydb_kv::KvClient;
 use anydb_pg_err::{
   SQLSTATE_INTERNAL_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_QUERY_CANCELED,
-  SQLSTATE_UNDEFINED_TABLE,
+  SQLSTATE_T_R_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_parser::TableLockMode;
 use hio::{Either, select, time::timeout};
@@ -18,7 +20,7 @@ use hio_sync::AbortToken;
 
 use super::super::{
   super::*,
-  state::{local_add_mode, local_has_mode, mode_rank, release_acquired_mode},
+  state::{ReleaseModeReq, local_add_mode, local_has_mode, mode_rank, release_acquired_mode},
 };
 
 /// Builds the `55P03` diagnostic of an unavailable relation lock.
@@ -64,6 +66,10 @@ pub(super) fn arm_lock_budget(budget: TimeoutBudget, lock_ms: u64) -> TimeoutBud
 /// lease even when `lock_timeout` is unlimited, while a real release still
 /// wakes the waiter immediately through the generation-guarded edge.
 const TABLE_LOCK_WAIT_SLICE: Duration = Duration::from_millis(250);
+/// Fallback bound for a strong-lock schema barrier when the caller has no
+/// deadline. It matches the node lease TTL so a crashed lagging node can
+/// expire before the guard fails instead of spinning forever on a frozen clock.
+const STRONG_LOCK_BARRIER_MAX_WAIT: Duration = Duration::from_secs(30);
 
 /// Waits for a table-lock change, one bounded re-probe slice, or the statement
 /// deadline / cancel signal.
@@ -187,6 +193,28 @@ pub(super) async fn acquire_lock<B: KvClient>(
     if let Some(kind) = budget.expired_kind(Instant::now()) {
       return Err(lock_timeout_diag(kind, rel_name));
     }
+    let refresh_fence = if mode >= mode_rank(TableLockMode::Share) {
+      let dir = engine.catalog.dir.borrow();
+      dir
+        .view_li(OrgId::new(org_id), DatabaseId::new(db_id))
+        .find(|entry| entry.materialized && entry.backing_table == Some(TableId::new(table_id)))
+        .map(|entry| entry.refresh_fence)
+    } else {
+      None
+    };
+    let matview_backing = refresh_fence.is_some();
+    if let Some(Some(fence)) = refresh_fence {
+      let own_owner = LeaseOwnerId::new(engine.node_owner_raw());
+      if fence.owner_id != own_owner {
+        let ts = engine.backend.tso().await.map_err(store_diag)?;
+        if fence.expire_ms > tso_physical_ms(ts) {
+          return Err(pg_error(
+            SQLSTATE_T_R_SERIALIZATION_FAILURE,
+            "materialized view refresh epoch changed",
+          ));
+        }
+      }
+    }
     ensure_table_lock_lease(engine, budget).await?;
     let lock_epoch = wake.epoch();
     let (outcome, epoch) = match engine
@@ -207,26 +235,27 @@ pub(super) async fn acquire_lock<B: KvClient>(
       TableLockAcquire::Acquired => {
         let already_held = local_has_mode(engine_key, session, key, mode);
         local_add_mode(engine_key, session, key, mode, epoch);
-        if mode >= mode_rank(TableLockMode::Share) {
-          if let Err(diag) = bump_strong_lock_version(engine, org_id, db_id, table_id, budget).await
+        if mode >= mode_rank(TableLockMode::Share)
+          && !matview_backing
+          && let Err(diag) =
+            bump_strong_lock_version(engine, org_id, db_id, table_id, budget, cancel).await
+        {
+          if !already_held
+            && let Err(release_err) = release_acquired_mode(ReleaseModeReq {
+              catalog: engine.catalog.kv.as_ref(),
+              engine_key,
+              session,
+              owner,
+              key,
+              mode,
+              budget,
+            })
+            .await
           {
-            if !already_held
-              && let Err(release_err) = release_acquired_mode(
-                engine.catalog.kv.as_ref(),
-                engine_key,
-                session,
-                owner,
-                key,
-                mode,
-                budget,
-              )
-              .await
-            {
-              log::warn!("strong table lock rollback failed: {}", release_err.message);
-            }
-            wake.signal();
-            return Err(diag);
+            log::warn!("strong table lock rollback failed: {}", release_err.message);
           }
+          wake.signal();
+          return Err(diag);
         }
         return Ok(());
       }
@@ -248,7 +277,17 @@ async fn bump_strong_lock_version<B: KvClient>(
   db_id: u64,
   table_id: u64,
   budget: TimeoutBudget,
+  cancel: Option<&AbortToken>,
 ) -> PgResult<()> {
+  if cancel.is_some_and(AbortToken::is_aborted) {
+    return Err(lock_cancel_diag());
+  }
+  let budget = if budget.effective_deadline().is_some() {
+    budget
+  } else {
+    let deadline = Instant::now().checked_add(STRONG_LOCK_BARRIER_MAX_WAIT);
+    budget.with_lock_deadline(deadline)
+  };
   let Some(mut meta) = engine
     .catalog
     .dir
@@ -273,8 +312,11 @@ async fn bump_strong_lock_version<B: KvClient>(
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   let mut retried = false;
   let outcome = loop {
-    match executor.alter_table(&meta, budget).await {
+    match executor.alter_table_with_abort(&meta, budget, cancel).await {
       Ok(outcome) => break outcome,
+      Err(_) if cancel.is_some_and(AbortToken::is_aborted) => {
+        return Err(lock_cancel_diag());
+      }
       Err(DdlError::InvalidTable(_)) if !retried => {
         retried = true;
         let Some(fresh) = anydb_ddl::load_table(
@@ -286,7 +328,13 @@ async fn bump_strong_lock_version<B: KvClient>(
           budget,
         )
         .await
-        .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?
+        .map_err(|err| {
+          if cancel.is_some_and(AbortToken::is_aborted) {
+            lock_cancel_diag()
+          } else {
+            pg_error(err.sqlstate(), err.to_string())
+          }
+        })?
         else {
           return Err(pg_error(
             SQLSTATE_UNDEFINED_TABLE,

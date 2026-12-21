@@ -100,9 +100,7 @@ impl InboundSink for CleanupSink {
 
 fn encode_output(msg: &PgOutputMsg<'_>) -> io::Result<Vec<u8>> {
   let mut out = Vec::new();
-  msg
-    .encode(PgOutputVersion::V4, &mut out)
-    .map_err(io_err)?;
+  msg.encode(PgOutputVersion::V4, &mut out).map_err(io_err)?;
   Ok(out)
 }
 
@@ -148,11 +146,7 @@ fn insert() -> io::Result<Vec<u8>> {
   })
 }
 
-async fn send_xlog(
-  conn: &mut anydb_pg_net::Conn,
-  payload: &[u8],
-  wal_end: u64,
-) -> io::Result<()> {
+async fn send_xlog(conn: &mut anydb_pg_net::Conn, payload: &[u8], wal_end: u64) -> io::Result<()> {
   let message = ReplMsg::XLogData {
     wal_start: 0,
     wal_end,
@@ -278,7 +272,10 @@ async fn stream_end_rolls_back_the_open_transaction() -> io::Result<()> {
   assert_eq!(sink.begin_cnt, 1);
   assert_eq!(sink.insert_cnt, 1);
   assert_eq!(sink.commit_cnt, 0);
-  assert_eq!(sink.abort_cnt, 1, "open transaction must roll back at stream end");
+  assert_eq!(
+    sink.abort_cnt, 1,
+    "open transaction must roll back at stream end"
+  );
   assert_eq!(sub.applied_lsn(), 0);
   Ok(())
 }
@@ -290,7 +287,10 @@ async fn receive_failure_rolls_back_the_open_transaction() -> io::Result<()> {
   assert_eq!(sink.begin_cnt, 1);
   assert_eq!(sink.insert_cnt, 1);
   assert_eq!(sink.commit_cnt, 0);
-  assert_eq!(sink.abort_cnt, 1, "open transaction must roll back on receive failure");
+  assert_eq!(
+    sink.abort_cnt, 1,
+    "open transaction must roll back on receive failure"
+  );
   assert_eq!(sub.applied_lsn(), 0);
   Ok(())
 }
@@ -301,7 +301,10 @@ async fn decode_failure_rolls_back_the_open_transaction() -> io::Result<()> {
   assert!(res.is_err(), "the malformed frame must fail decoding");
   assert_eq!(sink.begin_cnt, 1);
   assert_eq!(sink.commit_cnt, 0);
-  assert_eq!(sink.abort_cnt, 1, "open transaction must roll back on decode failure");
+  assert_eq!(
+    sink.abort_cnt, 1,
+    "open transaction must roll back on decode failure"
+  );
   assert_eq!(sub.applied_lsn(), 0);
   Ok(())
 }
@@ -313,7 +316,10 @@ async fn cancellation_rolls_back_the_open_transaction() -> io::Result<()> {
   assert_eq!(sink.begin_cnt, 1);
   assert_eq!(sink.insert_cnt, 1);
   assert_eq!(sink.commit_cnt, 0);
-  assert_eq!(sink.abort_cnt, 1, "open transaction must roll back on cancellation");
+  assert_eq!(
+    sink.abort_cnt, 1,
+    "open transaction must roll back on cancellation"
+  );
   assert_eq!(sub.applied_lsn(), 0);
   Ok(())
 }
@@ -433,12 +439,17 @@ async fn run_copy_case(
 
 #[hio::test]
 async fn stream_and_abort_failure_reports_both_errors() -> io::Result<()> {
-  let (sub, sink, res) =
-    run_case_with_abort_err(Scenario::DecodeFailure, false, Some("injected rollback failure"))
-      .await?;
+  let (sub, sink, res) = run_case_with_abort_err(
+    Scenario::DecodeFailure,
+    false,
+    Some("injected rollback failure"),
+  )
+  .await?;
   assert_eq!(sink.abort_cnt, 1);
   assert_eq!(sub.applied_lsn(), 0);
-  let err = res.err().ok_or_else(|| io::Error::other("expected error"))?;
+  let err = res
+    .err()
+    .ok_or_else(|| io::Error::other("expected error"))?;
   let display = err.to_string();
   match err {
     ReplError::StreamAndAbort { stream, abort } => {
@@ -447,7 +458,11 @@ async fn stream_and_abort_failure_reports_both_errors() -> io::Result<()> {
       assert!(display.contains(&stream.to_string()));
       assert!(display.contains("injected rollback failure"));
     }
-    other => return Err(io::Error::other(format!("expected StreamAndAbort, got {other:?}"))),
+    other => {
+      return Err(io::Error::other(format!(
+        "expected StreamAndAbort, got {other:?}"
+      )));
+    }
   }
   Ok(())
 }
@@ -460,7 +475,11 @@ async fn stream_end_with_abort_failure_reports_abort_error() -> io::Result<()> {
   assert_eq!(sub.applied_lsn(), 0);
   match res {
     Err(ReplError::Backend(msg)) => assert_eq!(msg, "end cleanup failure"),
-    other => return Err(io::Error::other(format!("expected Backend abort error, got {other:?}"))),
+    other => {
+      return Err(io::Error::other(format!(
+        "expected Backend abort error, got {other:?}"
+      )));
+    }
   }
   Ok(())
 }
@@ -471,16 +490,26 @@ async fn initial_copy_and_abort_failure_reports_both_errors() -> io::Result<()> 
   assert_eq!(sink.begin_cnt, 1);
   assert_eq!(sink.abort_cnt, 1);
   assert_eq!(sub.applied_lsn(), 0);
-  let err = res.err().ok_or_else(|| io::Error::other("expected error"))?;
+  let err = res
+    .err()
+    .ok_or_else(|| io::Error::other("expected error"))?;
   let display = err.to_string();
   match err {
     ReplError::StreamAndAbort { stream, abort } => {
-      assert!(matches!(&*stream, ReplError::Protocol(msg) if msg == "injected copy stream failure"));
-      assert!(matches!(&*abort, ReplError::Backend(msg) if msg == "injected copy rollback failure"));
+      assert!(
+        matches!(&*stream, ReplError::Protocol(msg) if msg == "injected copy stream failure")
+      );
+      assert!(
+        matches!(&*abort, ReplError::Backend(msg) if msg == "injected copy rollback failure")
+      );
       assert!(display.contains("injected copy stream failure"));
       assert!(display.contains("injected copy rollback failure"));
     }
-    other => return Err(io::Error::other(format!("expected StreamAndAbort, got {other:?}"))),
+    other => {
+      return Err(io::Error::other(format!(
+        "expected StreamAndAbort, got {other:?}"
+      )));
+    }
   }
   Ok(())
 }
@@ -493,7 +522,11 @@ async fn initial_copy_single_failure_keeps_primary_error() -> io::Result<()> {
   assert_eq!(sub.applied_lsn(), 0);
   match res {
     Err(ReplError::Protocol(msg)) => assert_eq!(msg, "injected copy stream failure"),
-    other => return Err(io::Error::other(format!("expected Protocol error, got {other:?}"))),
+    other => {
+      return Err(io::Error::other(format!(
+        "expected Protocol error, got {other:?}"
+      )));
+    }
   }
   Ok(())
 }

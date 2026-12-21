@@ -5,10 +5,7 @@ use anydb_catalog::hnsw_intent_key;
 use anydb_index::NodeWrite;
 
 use super::{resolve::scan_rows_with_ctx, *};
-use crate::{
-  sql::dml_host::clear_hnsw_intent_li,
-  tier2::GinOp,
-};
+use crate::{sql::dml_host::clear_hnsw_intent_li, tier2::GinOp};
 
 /// Nodes merged per bounded post-commit HNSW flush step.
 const HNSW_FLUSH_BATCH: usize = 256;
@@ -68,9 +65,10 @@ fn root_col_for_leaf(meta: &TableMeta, root: &TableMeta, col_id: ColId) -> Optio
 /// Whether the table or its owning partition root carries an HNSW index.
 fn has_hnsw(engine: &EngineCtx<impl KvClient>, meta: &TableMeta) -> bool {
   let root = hnsw_root_meta(engine, meta);
-  root.index_li.iter().any(|idx| {
-    matches!(idx.kind, IndexKind::Hnsw { .. }) && idx.state.maintains_write()
-  })
+  root
+    .index_li
+    .iter()
+    .any(|idx| matches!(idx.kind, IndexKind::Hnsw { .. }) && idx.state.maintains_write())
 }
 
 /// Rejects primary-key rekeys on HNSW-indexed tables inside explicit transactions.

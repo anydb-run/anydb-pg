@@ -203,7 +203,10 @@ impl KvClient for FailRollbackClient {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -525,7 +528,11 @@ async fn direct_stream_and_abort_retains_handle_until_retry_succeeds() -> TestRe
     Ok::<_, Box<dyn error::Error>>((sub, res))
   };
   let (_, (sub, res)) = hio::try_join(
-    async { server.await.map_err(|err| Box::new(err) as Box<dyn error::Error>) },
+    async {
+      server
+        .await
+        .map_err(|err| Box::new(err) as Box<dyn error::Error>)
+    },
     client_fut,
   )
   .await?;
@@ -537,7 +544,9 @@ async fn direct_stream_and_abort_retains_handle_until_retry_succeeds() -> TestRe
     ReplError::StreamAndAbort { stream, abort } => {
       assert!(display.contains(&stream.to_string()));
       assert!(display.contains("injected rollback failure"));
-      assert!(matches!(abort.as_ref(), ReplError::Backend(msg) if msg.contains("injected rollback failure")));
+      assert!(
+        matches!(abort.as_ref(), ReplError::Backend(msg) if msg.contains("injected rollback failure"))
+      );
     }
     other => return Err(format!("expected StreamAndAbort, got {other:?}").into()),
   }

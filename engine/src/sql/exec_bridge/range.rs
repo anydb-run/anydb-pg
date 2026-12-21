@@ -502,4 +502,3 @@ pub(super) fn build_index_lookup_hint(
   let adapt = collect_expr_adapt(ctx);
   materialize_index_pick(ctx, index, &adapt)
 }
-

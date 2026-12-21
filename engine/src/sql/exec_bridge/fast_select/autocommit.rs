@@ -11,9 +11,7 @@ use anydb_pg_proto::{FormatCode, TimeZoneSpec, pg_error};
 use anydb_sql_dialect::NoSysView;
 use anydb_store::RowKeyAad;
 
-use super::{
-  PointProbe, PointSelectFastPlan, resolve_fast_limit, resolve_point_probe,
-};
+use super::{PointProbe, PointSelectFastPlan, resolve_fast_limit, resolve_point_probe};
 use crate::sql::{
   FLAT_NULL_START,
   diag::store_error_diag,
@@ -42,15 +40,23 @@ fn encode_flat_datum(out: &mut FastFlatOut<'_>, val: &OwnedDatum, col_idx: usize
     out.span_li.push((FLAT_NULL_START, 0));
     return Ok(());
   }
-  let ty = out.col_ty_li.get(col_idx).copied().unwrap_or(SqlType::Unknown);
-  let fmt = out.col_fmt_li.get(col_idx).copied().unwrap_or(FormatCode::Text);
+  let ty = out
+    .col_ty_li
+    .get(col_idx)
+    .copied()
+    .unwrap_or(SqlType::Unknown);
+  let fmt = out
+    .col_fmt_li
+    .get(col_idx)
+    .copied()
+    .unwrap_or(FormatCode::Text);
   let start = out.buf.len();
   encode_row_cell_into(out.buf, val.as_datum(), ty, fmt, out.time_zone)?;
   let len = out.buf.len() - start;
   let start = u32::try_from(start)
     .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat result exceeds 4 GiB"))?;
-  let len = u32::try_from(len)
-    .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat cell exceeds 4 GiB"))?;
+  let len =
+    u32::try_from(len).map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat cell exceeds 4 GiB"))?;
   out.span_li.push((start, len));
   Ok(())
 }

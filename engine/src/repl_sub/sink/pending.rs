@@ -1,22 +1,30 @@
 //! Durable undetermined-commit record and recovery helpers for inbound apply.
 
-use core::{result::Result as StdResult, str::from_utf8};
+use core::{result::Result as StdResult, slice::from_ref, str::from_utf8};
 use std::time::Instant;
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{RawUsageDelta, TimeoutBudget};
 use anydb_kv::{GetReq, KvClient, ReadMode, rpc::CheckTxnStatusReq};
 use anydb_kv_proto::kvrpcpb::Action;
 use log::warn;
 
 use super::{
-  EmbedInboundSink, ReplError, ReplResult, copy_cursor_key, decode_copy_cursor,
+  EmbedInboundSink, Rc, ReplError, ReplResult, copy_cursor_key, decode_copy_cursor,
+  tso_physical_ms,
 };
-use crate::engine::SubscriptionSyncState;
+use crate::{
+  engine::SubscriptionSyncState,
+  sql::dml_host::{HnswUsageCtx, flush_hnsw, replay_hnsw_intent_li},
+};
 
 /// Key suffix of one subscription's durable undetermined-commit record.
 const PENDING_COMMIT_SUFFIX: &[u8] = b"pend";
 /// Wire version of the undetermined-commit record.
 const PENDING_COMMIT_WIRE_VER: u8 = 1;
+/// Key suffix of the durable side-effect record of an undetermined commit.
+const PENDING_RECOVERY_SUFFIX: &[u8] = b"pusg";
+/// Wire version of the durable pending side-effect record.
+const PENDING_RECOVERY_WIRE_VER: u8 = 1;
 
 /// One table-copy batch that the undetermined commit may have advanced.
 #[derive(Debug, Clone)]
@@ -162,6 +170,78 @@ pub(super) fn pending_commit_key(sync_key: &[u8]) -> Vec<u8> {
   key
 }
 
+/// Usage and HNSW flush context applied once an undetermined commit landed.
+pub(super) struct PendingRecovery {
+  pub(super) pending: PendingCommit,
+  usage: RawUsageDelta,
+  had_hnsw: bool,
+}
+
+pub(super) fn pending_recovery_key(sync_key: &[u8]) -> Vec<u8> {
+  let mut key = Vec::with_capacity(sync_key.len() + PENDING_RECOVERY_SUFFIX.len());
+  key.extend_from_slice(sync_key);
+  key.extend_from_slice(PENDING_RECOVERY_SUFFIX);
+  key
+}
+
+impl PendingRecovery {
+  fn encode(&self) -> Vec<u8> {
+    let pending = self.pending.encode();
+    let mut out = Vec::with_capacity(5 + pending.len() + 41);
+    out.push(PENDING_RECOVERY_WIRE_VER);
+    out.extend_from_slice(&(pending.len() as u32).to_be_bytes());
+    out.extend_from_slice(&pending);
+    out.extend_from_slice(&self.usage.read_row_cnt.to_be_bytes());
+    out.extend_from_slice(&self.usage.write_row_cnt.to_be_bytes());
+    out.extend_from_slice(&self.usage.storage_byte_delta.to_be_bytes());
+    out.extend_from_slice(&self.usage.read_byte.to_be_bytes());
+    out.extend_from_slice(&self.usage.write_byte.to_be_bytes());
+    out.push(u8::from(self.had_hnsw));
+    out
+  }
+
+  pub(super) fn decode(raw: &[u8]) -> Result<Self, &'static str> {
+    if raw.first().copied() != Some(PENDING_RECOVERY_WIRE_VER) {
+      return Err("unsupported pending recovery version");
+    }
+    let len = raw
+      .get(1..5)
+      .and_then(|bytes| bytes.try_into().ok())
+      .map(u32::from_be_bytes)
+      .ok_or("truncated pending recovery length")? as usize;
+    let pending_end = 5_usize
+      .checked_add(len)
+      .ok_or("pending recovery length overflow")?;
+    let pending_raw = raw
+      .get(5..pending_end)
+      .ok_or("truncated pending recovery payload")?;
+    let pending = PendingCommit::decode(pending_raw)?;
+    let tail = raw
+      .get(pending_end..)
+      .ok_or("truncated pending recovery payload")?;
+    if tail.len() != 41 {
+      return Err("invalid pending recovery payload length");
+    }
+    let usage = RawUsageDelta {
+      read_row_cnt: u64::from_be_bytes(tail[0..8].try_into().map_err(|_| "usage width")?),
+      write_row_cnt: u64::from_be_bytes(tail[8..16].try_into().map_err(|_| "usage width")?),
+      storage_byte_delta: i64::from_be_bytes(tail[16..24].try_into().map_err(|_| "usage width")?),
+      read_byte: u64::from_be_bytes(tail[24..32].try_into().map_err(|_| "usage width")?),
+      write_byte: u64::from_be_bytes(tail[32..40].try_into().map_err(|_| "usage width")?),
+    };
+    let had_hnsw = match tail[40] {
+      0 => false,
+      1 => true,
+      _ => return Err("invalid pending recovery HNSW marker"),
+    };
+    Ok(Self {
+      pending,
+      usage,
+      had_hnsw,
+    })
+  }
+}
+
 fn next_pending_u8(raw: &[u8], pos: &mut usize) -> StdResult<u8, &'static str> {
   let byte = raw
     .get(*pos)
@@ -177,9 +257,7 @@ fn next_pending_u32(raw: &[u8], pos: &mut usize) -> StdResult<u32, &'static str>
     .get(*pos..end)
     .ok_or("truncated pending commit payload")?;
   *pos = end;
-  Ok(u32::from_be_bytes([
-    bytes[0], bytes[1], bytes[2], bytes[3],
-  ]))
+  Ok(u32::from_be_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]))
 }
 
 fn next_pending_u64(raw: &[u8], pos: &mut usize) -> StdResult<u64, &'static str> {
@@ -193,12 +271,11 @@ fn next_pending_u64(raw: &[u8], pos: &mut usize) -> StdResult<u64, &'static str>
   ]))
 }
 
-fn next_pending_bytes<'a>(
-  raw: &'a [u8],
-  pos: &mut usize,
-) -> StdResult<&'a [u8], &'static str> {
+fn next_pending_bytes<'a>(raw: &'a [u8], pos: &mut usize) -> StdResult<&'a [u8], &'static str> {
   let len = next_pending_u32(raw, pos)? as usize;
-  let end = pos.checked_add(len).ok_or("pending commit length overflow")?;
+  let end = pos
+    .checked_add(len)
+    .ok_or("pending commit length overflow")?;
   let bytes = raw
     .get(*pos..end)
     .ok_or("truncated pending commit payload")?;
@@ -207,6 +284,213 @@ fn next_pending_bytes<'a>(
 }
 
 impl<B: KvClient> EmbedInboundSink<B> {
+  pub(super) async fn apply_pending_side_effects(
+    &mut self,
+    start_ts: u64,
+    usage_delta: RawUsageDelta,
+    had_hnsw: bool,
+  ) -> ReplResult<()> {
+    let trigger = self
+      .trigger_cfg
+      .as_ref()
+      .map(|cfg| (Rc::clone(&cfg.engine), cfg.auth.org_id, cfg.auth.db_id));
+    let Some((engine, org_id, db_id)) = trigger else {
+      self.hnsw_pending.borrow_mut().clear();
+      self.record_pending_usage(start_ts, usage_delta);
+      return Ok(());
+    };
+    let flush_res = if self.hnsw_pending.borrow().is_empty() {
+      if had_hnsw {
+        replay_hnsw_intent_li(engine.as_ref(), org_id, db_id, TimeoutBudget::empty())
+          .await
+          .map(|_| ())
+          .map_err(|err| ReplError::Hook(err.message.to_string()))
+      } else {
+        Ok(())
+      }
+    } else {
+      let usage = HnswUsageCtx { org_id, db_id };
+      flush_hnsw(
+        engine.as_ref(),
+        &self.hnsw_pending,
+        usage,
+        Some(start_ts),
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map(|_| ())
+      .map_err(|err| ReplError::Hook(err.message.to_string()))
+    };
+    self.hnsw_pending.borrow_mut().clear();
+    flush_res?;
+    self.record_pending_usage(start_ts, usage_delta);
+    Ok(())
+  }
+
+  fn record_pending_usage(&self, start_ts: u64, usage_delta: RawUsageDelta) {
+    if let Some(meter) = self.usage_meter.as_ref() {
+      meter(
+        self.org_id,
+        self.db_id,
+        tso_physical_ms(start_ts) / anydb_usage::HOUR_MS,
+        usage_delta,
+      );
+      return;
+    }
+    if let Some(cfg) = self.trigger_cfg.as_ref() {
+      cfg
+        .engine
+        .record_txn_usage(&usage_delta, &cfg.auth, start_ts);
+    }
+  }
+
+  pub(super) async fn persist_pending_recovery(
+    &mut self,
+    usage_delta: RawUsageDelta,
+    had_hnsw: bool,
+  ) -> ReplResult<bool> {
+    let Some(sync_key) = self.sync_key() else {
+      return Ok(false);
+    };
+    let Some(pending) = self.pending_commit.as_ref() else {
+      return Ok(false);
+    };
+    let recovery = PendingRecovery {
+      pending: pending.clone(),
+      usage: usage_delta,
+      had_hnsw,
+    };
+    let pending_key = pending_commit_key(&sync_key);
+    let pending_raw = pending.encode();
+    let key = pending_recovery_key(&sync_key);
+    let raw = recovery.encode();
+    let mut txn = self.begin_txn(self.txn_source).await?;
+    if let Err(err) = txn.put(&pending_key, &pending_raw) {
+      let _ = txn.rollback().await;
+      return Err(ReplError::Backend(err.to_string()));
+    }
+    if let Err(err) = txn.put(&key, &raw) {
+      let _ = txn.rollback().await;
+      return Err(ReplError::Backend(err.to_string()));
+    }
+    txn
+      .commit()
+      .await
+      .map_err(|err| ReplError::Backend(err.to_string()))?;
+    if let Some(ctx) = self.pending_commit.as_mut() {
+      ctx.persisted = true;
+    }
+    Ok(true)
+  }
+
+  async fn restore_pending_recovery_row(&self, key: &[u8], raw: &[u8]) -> ReplResult<()> {
+    let mut txn = self.begin_txn(self.txn_source).await?;
+    if let Err(err) = txn.put(key, raw) {
+      let _ = txn.rollback().await;
+      return Err(ReplError::Backend(err.to_string()));
+    }
+    txn
+      .commit()
+      .await
+      .map_err(|err| ReplError::Backend(err.to_string()))?;
+    Ok(())
+  }
+
+  async fn clear_pending_recovery_row(&self, key: &[u8]) -> ReplResult<()> {
+    let mut txn = self.begin_txn(self.txn_source).await?;
+    if let Err(err) = txn.delete(key) {
+      let _ = txn.rollback().await;
+      return Err(ReplError::Backend(err.to_string()));
+    }
+    txn
+      .commit()
+      .await
+      .map_err(|err| ReplError::Backend(err.to_string()))?;
+    Ok(())
+  }
+
+  async fn recovery_confirmed(
+    &self,
+    sync_key: &[u8],
+    recovery: &PendingRecovery,
+  ) -> ReplResult<bool> {
+    if let Some(copy) = &recovery.pending.copy {
+      let cursor_key = copy_cursor_key(sync_key, &copy.schema, &copy.table);
+      let raw = self
+        .leader_get_li(&[cursor_key])
+        .await?
+        .into_iter()
+        .next()
+        .flatten();
+      let cursor = match raw.as_deref() {
+        Some(bytes) => decode_copy_cursor(bytes).map_err(|msg| ReplError::Hook(msg.to_owned()))?,
+        None => 0,
+      };
+      if cursor >= copy.next {
+        return Ok(true);
+      }
+    }
+    let sync_raw = self
+      .leader_get_li(&[sync_key.to_vec()])
+      .await?
+      .into_iter()
+      .next()
+      .flatten();
+    recovery
+      .pending
+      .sync_confirmed(sync_raw.as_deref())
+      .map_err(|msg| ReplError::Hook(msg.to_owned()))
+  }
+
+  pub(crate) async fn settle_pending_commit_recovery(&mut self) -> ReplResult<bool> {
+    self.settle_pending_commit_recovery_with(None).await
+  }
+
+  pub(super) async fn settle_pending_commit_recovery_with(
+    &mut self,
+    confirmed_override: Option<bool>,
+  ) -> ReplResult<bool> {
+    let Some(sync_key) = self.sync_key() else {
+      return Ok(false);
+    };
+    let key = pending_recovery_key(&sync_key);
+    let raw = self
+      .leader_get_li(from_ref(&key))
+      .await?
+      .into_iter()
+      .next()
+      .flatten();
+    let Some(raw) = raw else {
+      return Ok(false);
+    };
+    let recovery = PendingRecovery::decode(&raw)
+      .map_err(|msg| ReplError::Hook(format!("corrupt pending recovery row: {msg}")))?;
+    let confirmed = match confirmed_override {
+      Some(confirmed) => confirmed,
+      None => self.recovery_confirmed(&sync_key, &recovery).await?,
+    };
+    if !confirmed {
+      self.hnsw_pending.borrow_mut().clear();
+      self.clear_pending_recovery_row(&key).await?;
+      return Ok(false);
+    }
+    // Remove the durable recovery record before applying side effects so a
+    // failed delete can be retried without replaying them.
+    self.clear_pending_recovery_row(&key).await?;
+    if let Err(err) = self
+      .apply_pending_side_effects(recovery.pending.start_ts, recovery.usage, recovery.had_hnsw)
+      .await
+    {
+      if let Err(restore_err) = self.restore_pending_recovery_row(&key, &raw).await {
+        warn!(
+          "failed to restore subscription pending recovery row after apply failure: {restore_err}"
+        );
+      }
+      return Err(err);
+    }
+    Ok(true)
+  }
+
   /// Reads logical keys from the region leader at a fresh snapshot.
   pub(super) async fn leader_get_li(&self, key_li: &[Vec<u8>]) -> ReplResult<Vec<Option<Vec<u8>>>> {
     let ts = self
@@ -226,31 +510,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
       })
       .await
       .map_err(|err| ReplError::Backend(err.to_string()))
-  }
-
-  /// Persists an unresolved commit identity so a restart can resume checking.
-  pub(super) async fn persist_pending_commit(&mut self) -> ReplResult<()> {
-    let Some(pending) = self.pending_commit.as_ref().cloned() else {
-      return Ok(());
-    };
-    let Some(sync_key) = self.sync_key() else {
-      return Ok(());
-    };
-    let key = pending_commit_key(&sync_key);
-    let raw = pending.encode();
-    let mut txn = self.begin_txn(self.txn_source).await?;
-    if let Err(err) = txn.put(&key, &raw) {
-      let _ = txn.rollback().await;
-      return Err(ReplError::Backend(err.to_string()));
-    }
-    txn
-      .commit()
-      .await
-      .map_err(|err| ReplError::Backend(err.to_string()))?;
-    if let Some(ctx) = self.pending_commit.as_mut() {
-      ctx.persisted = true;
-    }
-    Ok(())
   }
 
   /// Removes the durable unresolved-commit record once it is settled.
@@ -273,25 +532,32 @@ impl<B: KvClient> EmbedInboundSink<B> {
     if self.pending_checked {
       return Ok(());
     }
-    self.pending_checked = true;
     if self.pending_commit.is_some() {
+      self.pending_checked = true;
       return Ok(());
     }
     let Some(sync_key) = self.sync_key() else {
+      self.pending_checked = true;
       return Ok(());
     };
-    let key = pending_commit_key(&sync_key);
-    let raw = self
-      .leader_get_li(&[key])
+    let pending_key = pending_commit_key(&sync_key);
+    let recovery_key = pending_recovery_key(&sync_key);
+    let mut raw_li = self
+      .leader_get_li(&[pending_key, recovery_key])
       .await?
-      .into_iter()
-      .next()
-      .flatten();
-    if let Some(raw) = raw {
+      .into_iter();
+    let pending_raw = raw_li.next().flatten();
+    let recovery_raw = raw_li.next().flatten();
+    if let Some(raw) = pending_raw {
       let pending = PendingCommit::decode(&raw)
         .map_err(|msg| ReplError::Hook(format!("corrupt pending commit row: {msg}")))?;
       self.pending_commit = Some(pending);
+    } else if let Some(raw) = recovery_raw {
+      let recovery = PendingRecovery::decode(&raw)
+        .map_err(|msg| ReplError::Hook(format!("corrupt pending recovery row: {msg}")))?;
+      self.pending_commit = Some(recovery.pending);
     }
+    self.pending_checked = true;
     Ok(())
   }
 
@@ -305,11 +571,24 @@ impl<B: KvClient> EmbedInboundSink<B> {
     &mut self,
     sync_raw: Option<&[u8]>,
   ) -> ReplResult<PendingResolution> {
+    self
+      .resolve_pending_with_sync_detail(sync_raw)
+      .await
+      .map(|(resolution, _)| resolution)
+  }
+
+  /// Resolves one pending commit and reports whether recovery side effects ran.
+  async fn resolve_pending_with_sync_detail(
+    &mut self,
+    sync_raw: Option<&[u8]>,
+  ) -> ReplResult<(PendingResolution, bool)> {
     let Some(pending) = self.pending_commit.clone() else {
-      return Ok(PendingResolution::Committed);
+      return Ok((PendingResolution::Committed, false));
     };
     let Some(sync_key) = self.sync_key() else {
-      return Ok(PendingResolution::Committed);
+      self.active_txn = None;
+      self.pending_commit = None;
+      return Ok((PendingResolution::Committed, false));
     };
     let sync_confirmed = pending
       .sync_confirmed(sync_raw)
@@ -327,9 +606,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
         .next()
         .flatten();
       let cursor = match raw.as_deref() {
-        Some(bytes) => {
-          decode_copy_cursor(bytes).map_err(|msg| ReplError::Hook(msg.to_owned()))?
-        }
+        Some(bytes) => decode_copy_cursor(bytes).map_err(|msg| ReplError::Hook(msg.to_owned()))?,
         None => 0,
       };
       if cursor >= copy.next {
@@ -348,7 +625,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
         Ok(ts) => ts.max(pending.start_ts.saturating_add(1)),
         Err(err) => {
           warn!("subscription commit probe could not allocate a timestamp: {err}");
-          return Ok(PendingResolution::Undetermined);
+          return Ok((PendingResolution::Undetermined, false));
         }
       };
       let primary = self.backend.keyspace().pack_key(&sync_key);
@@ -371,7 +648,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
         Ok(resp) => resp,
         Err(err) => {
           warn!("subscription commit probe failed: {err}");
-          return Ok(PendingResolution::Undetermined);
+          return Ok((PendingResolution::Undetermined, false));
         }
       };
       let proven_rollback = resp.commit_ts == 0
@@ -379,18 +656,16 @@ impl<B: KvClient> EmbedInboundSink<B> {
         && resp.lock.is_none()
         && matches!(
           Action::try_from(resp.action),
-          Ok(
-            Action::NoAction | Action::TtlExpireRollback | Action::LockNotExistRollback
-          )
+          Ok(Action::NoAction | Action::TtlExpireRollback | Action::LockNotExistRollback)
         );
       if resp.commit_ts == 0 && !proven_rollback {
-        return Ok(PendingResolution::Undetermined);
+        return Ok((PendingResolution::Undetermined, false));
       }
       if resp.commit_ts != 0 {
         // The commit landed. Refresh the durable sync row so the in-memory
         // cursor and applied LSN catch up before acknowledging progress.
         let fresh = self
-          .leader_get_li(&[sync_key.clone()])
+          .leader_get_li(from_ref(&sync_key))
           .await?
           .into_iter()
           .next()
@@ -417,20 +692,22 @@ impl<B: KvClient> EmbedInboundSink<B> {
         }
         self.active_txn = None;
         self.pending_commit = None;
+        let applied = self
+          .settle_pending_commit_recovery_with(Some(true))
+          .await?;
         if pending.persisted
           && let Err(err) = self.clear_pending_commit_row(&sync_key).await
         {
           warn!("failed to clear pending subscription commit row: {err}");
         }
-        return Ok(PendingResolution::Committed);
+        return Ok((PendingResolution::Committed, applied));
       }
       // The primary proved the transaction rolled back or expired. Discard
       // the pending row and restore the pre-transaction cursor so the caller
       // replays from `before_lsn`.
       let state = match sync_raw {
-        Some(raw) => SubscriptionSyncState::decode(raw).map_err(|msg| {
-          ReplError::Hook(format!("subscription sync row is corrupt: {msg}"))
-        })?,
+        Some(raw) => SubscriptionSyncState::decode(raw)
+          .map_err(|msg| ReplError::Hook(format!("subscription sync row is corrupt: {msg}")))?,
         None => SubscriptionSyncState::default(),
       };
       if let Some(ctx) = self.sub_sync.as_mut() {
@@ -440,12 +717,15 @@ impl<B: KvClient> EmbedInboundSink<B> {
       self.active_txn = None;
       self.pending_commit = None;
       self.copy_ctx = None;
+      let applied = self
+        .settle_pending_commit_recovery_with(Some(false))
+        .await?;
       if pending.persisted
         && let Err(err) = self.clear_pending_commit_row(&sync_key).await
       {
         warn!("failed to clear pending subscription commit row: {err}");
       }
-      return Ok(PendingResolution::RolledBack);
+      return Ok((PendingResolution::RolledBack, applied));
     }
     let state = match sync_raw {
       Some(raw) => SubscriptionSyncState::decode(raw)
@@ -469,18 +749,33 @@ impl<B: KvClient> EmbedInboundSink<B> {
     // the undetermined transaction identity is no longer needed.
     self.active_txn = None;
     self.pending_commit = None;
+    let applied = self
+      .settle_pending_commit_recovery_with(Some(true))
+      .await?;
     if pending.persisted
       && let Err(err) = self.clear_pending_commit_row(&sync_key).await
     {
       warn!("failed to clear pending subscription commit row: {err}");
     }
-    Ok(PendingResolution::Committed)
+    Ok((PendingResolution::Committed, applied))
   }
 
   /// Attempts to resolve a pending commit without trusting an in-memory lsn.
   pub(super) async fn try_resolve_pending_commit(&mut self) -> ReplResult<PendingResolution> {
+    self
+      .try_resolve_pending_commit_detail()
+      .await
+      .map(|(resolution, _)| resolution)
+  }
+
+  /// Attempts to resolve a pending commit and reports whether recovery applied.
+  pub(super) async fn try_resolve_pending_commit_detail(
+    &mut self,
+  ) -> ReplResult<(PendingResolution, bool)> {
     let Some(sync_key) = self.sync_key() else {
-      return Ok(PendingResolution::Committed);
+      self.active_txn = None;
+      self.pending_commit = None;
+      return Ok((PendingResolution::Committed, false));
     };
     let raw = self
       .leader_get_li(&[sync_key])
@@ -488,6 +783,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
       .into_iter()
       .next()
       .flatten();
-    self.resolve_pending_with_sync(raw.as_deref()).await
+    self.resolve_pending_with_sync_detail(raw.as_deref()).await
   }
 }

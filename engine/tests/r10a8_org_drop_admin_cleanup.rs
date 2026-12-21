@@ -45,7 +45,12 @@ fn drop_org_clears_frozen_admin_rows() -> TestResult {
       .seed("org_admin", "admin_db", "admin", TimeoutCeiling::default())
       .await?;
     let (victim, _victim_db, _victim_role) = engine
-      .seed("org_victim", "victim_db", "victim", TimeoutCeiling::default())
+      .seed(
+        "org_victim",
+        "victim_db",
+        "victim",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let plane = engine.admin_plane();
     let plat = platform_identity(admin_org.org_id);

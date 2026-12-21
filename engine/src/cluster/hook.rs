@@ -47,10 +47,7 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedClusterHook<B, S> {
   /// Uses the Infra core's lock-free notification fanout instead of opening a
   /// per-worker `SYS_NOTIFY_LOG` CDC stream.
   #[must_use]
-  pub fn with_fanout_notify(
-    mut self,
-    rx: AsyncRx<spsc::Ring<NodeNotifyMsg>>,
-  ) -> Self {
+  pub fn with_fanout_notify(mut self, rx: AsyncRx<spsc::Ring<NodeNotifyMsg>>) -> Self {
     self.notify_rx = Some(rx);
     self.notify = true;
     self
@@ -59,10 +56,7 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedClusterHook<B, S> {
   /// Uses the Infra core's lock-free cancel fanout instead of opening a
   /// per-listener `SYS_CANCEL_SIGNAL` CDC stream.
   #[must_use]
-  pub fn with_fanout_cancel(
-    mut self,
-    rx: AsyncRx<spsc::Ring<NodeCancelMsg>>,
-  ) -> Self {
+  pub fn with_fanout_cancel(mut self, rx: AsyncRx<spsc::Ring<NodeCancelMsg>>) -> Self {
     self.cancel_rx = Some(rx);
     self.cancel = true;
     self

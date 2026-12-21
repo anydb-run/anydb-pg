@@ -6,8 +6,8 @@ use std::rc::Rc;
 use anydb_admin_core::{
   AdminIdentity, DbView, OrgAdminSpi, OrgView, TiKvAdminPlane, UsageAdminSpi, UsageDetailRow,
   UsageManifestRow, UserAdminSpi, UserView,
+  spi::{AdminScanReq, UsageDetailScanReq},
 };
-use anydb_admin_core::spi::{AdminScanReq, UsageDetailScanReq};
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, TimeoutBudget, UserId};
 use anydb_exec::DataRow;
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
@@ -15,12 +15,10 @@ use anydb_kv::KvClient;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{PgResult, pg_error};
-use anydb_pg_sysview::{
-  AdminKind, RelationSpec, admin_kind_of, is_admin_view, relation_by_oid,
-};
-use anydb_plan::opt::keyrange::{literal_text, strip_lossless_cast};
+use anydb_pg_sysview::{AdminKind, RelationSpec, admin_kind_of, is_admin_view, relation_by_oid};
 use anydb_plan::{
   BindContext, BoundValue, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, Slot, TableFunc,
+  opt::keyrange::{literal_text, strip_lossless_cast},
 };
 use ihash::{HashMap, HashMapExt, HashSet};
 
@@ -33,8 +31,8 @@ use crate::{
 mod loader;
 
 use loader::{
-  load_org_row_li, load_db_row_li, load_user_row_li, load_grant_row_li, load_frozen_row_li,
-  load_usage_row_li,
+  load_db_row_li, load_frozen_row_li, load_grant_row_li, load_org_row_li, load_usage_row_li,
+  load_user_row_li,
 };
 
 const ADMIN_SCAN_PAGE_LIMIT: usize = 256;
@@ -510,7 +508,8 @@ fn extract_scan_filter(
         let Ok(value) = usize::try_from(raw_limit) else {
           break;
         };
-        limit_candidate = Some(limit_candidate.map_or(value, |previous: usize| previous.min(value)));
+        limit_candidate =
+          Some(limit_candidate.map_or(value, |previous: usize| previous.min(value)));
         seen_limit = true;
       }
       _ => break,
@@ -529,7 +528,8 @@ fn collect_scan_filters(plan: &PlanRef<'_>) -> HashMap<u32, AdminScanFilter> {
     .iter()
     .any(|node| matches!(node, PlanNode::ViewScan(_) | PlanNode::TableFunc(_)))
     || plan.func_name_index.iter().any(|idx| {
-      idx.and_then(|idx| plan.func_name_li.get(idx as usize))
+      idx
+        .and_then(|idx| plan.func_name_li.get(idx as usize))
         .is_some_and(|name| name.as_str().starts_with("__sql_udf:"))
     });
   if has_indirect {
@@ -599,9 +599,7 @@ impl<'a, B: KvClient + Clone + 'static> OrgIdCursor<'a, B> {
   }
 
   async fn next(&mut self, budget: TimeoutBudget) -> PgResult<Option<u64>> {
-    if self.fixed.is_none()
-      && (self.org_filter.is_some() || !self.identity.is_platform_admin())
-    {
+    if self.fixed.is_none() && (self.org_filter.is_some() || !self.identity.is_platform_admin()) {
       let raw = self
         .org_filter
         .unwrap_or_else(|| self.identity.org_id.get());
@@ -761,15 +759,14 @@ pub(crate) async fn preload_admin_row_map<B: KvClient + Clone + 'static>(
           usage_filter.org_id = Some(ctx.auth.org_id.get());
           usage_filter.user_id = Some(user_id.get());
         }
-        let mut row_li =
-          load_usage_row_li(&plane, &identity, &usage_filter, ctx.budget).await?;
+        let mut row_li = load_usage_row_li(&plane, &identity, &usage_filter, ctx.budget).await?;
         if ctx.auth.scope == anydb_base::RoleScope::DatabaseScoped
           && let Some(user_id) = ctx.auth.user_id
         {
           let own_user = user_id.get() as i64;
-          row_li.retain(|row| {
-            matches!(row.get(2), Some(OwnedDatum::Int8(value)) if *value == own_user)
-          });
+          row_li.retain(
+            |row| matches!(row.get(2), Some(OwnedDatum::Int8(value)) if *value == own_user),
+          );
         }
         row_li
       }

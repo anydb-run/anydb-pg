@@ -89,12 +89,12 @@ mod partition;
 mod pgadmin;
 mod publisher;
 
-mod r9p7_sub_state;
-mod r9p7b_hnsw_sync;
-mod r11p3_stream_disconnect;
 mod r11p12_undetermined_commit;
+mod r11p3_stream_disconnect;
+mod r31p18_lifecycle;
 mod r31p28_publisher;
 mod r36p12_pubsub;
 mod r36p13_sub_rebuild;
-mod r31p18_lifecycle;
+mod r9p7_sub_state;
+mod r9p7b_hnsw_sync;
 mod repl_trigger;

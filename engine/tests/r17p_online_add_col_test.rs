@@ -22,8 +22,13 @@ type RowList = Vec<Vec<Option<Vec<u8>>>>;
 
 async fn new_session_on(
   cluster: &MockCluster,
-) -> Result<(Rc<EngineCtx<MockTiKvClient>>, EmbedSqlSession<MockTiKvClient>), Box<dyn error::Error>>
-{
+) -> Result<
+  (
+    Rc<EngineCtx<MockTiKvClient>>,
+    EmbedSqlSession<MockTiKvClient>,
+  ),
+  Box<dyn error::Error>,
+> {
   let cfg = AnyDbConfig::default();
   let keyspace = support::resolve_keyspace(cluster, &cfg)?;
   let engine = Rc::new(EngineCtx::from_backend(
@@ -37,9 +42,14 @@ async fn new_session_on(
   Ok((engine.clone(), EmbedSqlSession::new(engine, auth)))
 }
 
-async fn new_session()
--> Result<(MockCluster, Rc<EngineCtx<MockTiKvClient>>, EmbedSqlSession<MockTiKvClient>), Box<dyn error::Error>>
-{
+async fn new_session() -> Result<
+  (
+    MockCluster,
+    Rc<EngineCtx<MockTiKvClient>>,
+    EmbedSqlSession<MockTiKvClient>,
+  ),
+  Box<dyn error::Error>,
+> {
   let cluster = MockCluster::new();
   let (engine, session) = new_session_on(&cluster).await?;
   Ok((cluster, engine, session))
@@ -104,7 +114,7 @@ async fn load_persisted_table_meta(
     })
     .await?;
   for (_key, raw) in page {
-    if let Ok((meta, _, _)) = TableMeta::decode_with_ext_epoch(&raw)
+    if let Ok((meta, ..)) = TableMeta::decode_with_ext_epoch(&raw)
       && meta.name.as_str() == table_name
     {
       return Ok(meta);
@@ -321,11 +331,7 @@ fn r17p1_not_null_add_column_validates_old_rows() -> TestResult {
       .err()
       .ok_or("expected 23502 when inserting null into new NOT NULL column")?;
     assert_eq!(ins_err.sqlstate, "23502");
-    run_sql(
-      &mut restarted,
-      "INSERT INTO empty_t (id, n) VALUES (1, 9)",
-    )
-    .await?;
+    run_sql(&mut restarted, "INSERT INTO empty_t (id, n) VALUES (1, 9)").await?;
     let empty_rows = run_sql(&mut restarted, "SELECT id, n FROM empty_t").await?;
     assert_eq!(cell_text(&empty_rows[0], 1).as_deref(), Some("9"));
     Ok(())
@@ -351,7 +357,9 @@ fn r17p6_if_not_exists_respects_quoted_identifier_case() -> TestResult {
     assert_eq!(cell_text(&rows[0], 0).as_deref(), Some("1"));
     assert_eq!(cell_text(&rows[0], 1).as_deref(), Some("2"));
 
-    let version_before = load_persisted_table_meta(&cluster, "o").await?.table_version;
+    let version_before = load_persisted_table_meta(&cluster, "o")
+      .await?
+      .table_version;
 
     // Duplicate IF NOT EXISTS (exact quoted and unquoted folded) leaves version unchanged.
     run_sql(
@@ -364,7 +372,9 @@ fn r17p6_if_not_exists_respects_quoted_identifier_case() -> TestResult {
       "ALTER TABLE o ADD COLUMN IF NOT EXISTS A int DEFAULT 9",
     )
     .await?;
-    let version_after = load_persisted_table_meta(&cluster, "o").await?.table_version;
+    let version_after = load_persisted_table_meta(&cluster, "o")
+      .await?
+      .table_version;
     assert_eq!(version_before, version_after);
 
     // Unconditional duplicate name must fail.

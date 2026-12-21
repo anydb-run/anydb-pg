@@ -10,8 +10,8 @@ use std::{
 
 use anydb_base::{AdaptiveWindow, TimeoutBudget, TimeoutCeiling};
 use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError,
-  KvIdentity, KvResult, LockedKey, Route, ScanReq,
+  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
+  LockedKey, Route, ScanReq,
   rpc::{
     BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
     CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
@@ -202,7 +202,10 @@ impl KvClient for ProbeClient {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -218,7 +221,10 @@ fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-async fn run_rows(session: &mut EmbedSqlSession<ProbeClient>, sql: &str) -> TestResult<Vec<Vec<String>>> {
+async fn run_rows(
+  session: &mut EmbedSqlSession<ProbeClient>,
+  sql: &str,
+) -> TestResult<Vec<Vec<String>>> {
   let abort = AbortSource::new();
   let out = session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -280,7 +286,11 @@ fn limit_point_select_and_batch_point_get_zero_tso_with_lock_fallback() -> TestR
     probe.reset();
     let r1 = run_rows(&mut session, "SELECT note FROM items WHERE id = 1 LIMIT 1").await?;
     assert_eq!(r1, vec![vec![String::from("one")]]);
-    assert_eq!(probe.tso_cnt.get(), 0, "LIMIT 1 point select must emit 0 TSOs");
+    assert_eq!(
+      probe.tso_cnt.get(),
+      0,
+      "LIMIT 1 point select must emit 0 TSOs"
+    );
     assert_eq!(*probe.get_log_li.borrow(), vec![(1, u64::MAX)]);
 
     // 2. `WHERE pk = lit LIMIT 1 OFFSET 0` and `LIMIT 0` also stay on zero-TSO path.
@@ -301,8 +311,15 @@ fn limit_point_select_and_batch_point_get_zero_tso_with_lock_fallback() -> TestR
     probe.reset();
     let mut b_rows = run_rows(&mut session, "SELECT note FROM items WHERE id IN (1, 2)").await?;
     b_rows.sort();
-    assert_eq!(b_rows, vec![vec![String::from("one")], vec![String::from("two")]]);
-    assert_eq!(probe.tso_cnt.get(), 0, "unlocked single-region IN must emit 0 TSOs");
+    assert_eq!(
+      b_rows,
+      vec![vec![String::from("one")], vec![String::from("two")]]
+    );
+    assert_eq!(
+      probe.tso_cnt.get(),
+      0,
+      "unlocked single-region IN must emit 0 TSOs"
+    );
     assert_eq!(*probe.get_log_li.borrow(), vec![(2, u64::MAX)]);
 
     // 4. `IN (...)` encountering a lock on `u64::MAX` falls back to one real TSO read.
@@ -310,8 +327,15 @@ fn limit_point_select_and_batch_point_get_zero_tso_with_lock_fallback() -> TestR
     probe.lock_next_max_batch.set(true);
     let mut fb_rows = run_rows(&mut session, "SELECT note FROM items WHERE id IN (1, 2)").await?;
     fb_rows.sort();
-    assert_eq!(fb_rows, vec![vec![String::from("one")], vec![String::from("two")]]);
-    assert_eq!(probe.tso_cnt.get(), 1, "locked batch read must fall back to 1 TSO");
+    assert_eq!(
+      fb_rows,
+      vec![vec![String::from("one")], vec![String::from("two")]]
+    );
+    assert_eq!(
+      probe.tso_cnt.get(),
+      1,
+      "locked batch read must fall back to 1 TSO"
+    );
     {
       let log = probe.get_log_li.borrow();
       assert_eq!(log.len(), 2);
@@ -334,9 +358,13 @@ fn limit_point_select_and_batch_point_get_zero_tso_with_lock_fallback() -> TestR
       "expected region split between row keys to succeed"
     );
     probe.reset();
-    let mut multi_rows = run_rows(&mut session, "SELECT note FROM items WHERE id IN (1, 2)").await?;
+    let mut multi_rows =
+      run_rows(&mut session, "SELECT note FROM items WHERE id IN (1, 2)").await?;
     multi_rows.sort();
-    assert_eq!(multi_rows, vec![vec![String::from("one")], vec![String::from("two")]]);
+    assert_eq!(
+      multi_rows,
+      vec![vec![String::from("one")], vec![String::from("two")]]
+    );
     let multi_log = probe.get_log_li.borrow();
     assert!(
       probe.tso_cnt.get() >= 1,

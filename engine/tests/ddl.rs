@@ -46,10 +46,16 @@ mod poll;
 mod r10p11_alter_drop_integrity;
 #[path = "ddl/r10p12_attach_partition_rekey.rs"]
 mod r10p12_attach_partition_rekey;
-#[path = "ddl/r11k3_lock_pending_cleanup.rs"]
-mod r11k3_lock_pending_cleanup;
 #[path = "ddl/r11k2_autocommit_table_lock_lease.rs"]
 mod r11k2_autocommit_table_lock_lease;
+#[path = "ddl/r11k3_lock_pending_cleanup.rs"]
+mod r11k3_lock_pending_cleanup;
+#[path = "ddl/r32b03_phys_extent.rs"]
+mod r32b03_phys_extent;
+#[path = "ddl/r35b01_database_owner_usage.rs"]
+mod r35b01_database_owner_usage;
+#[path = "ddl/r36p21_drop_database_acl_error.rs"]
+mod r36p21_drop_database_acl_error;
 #[path = "ddl/r7c12_trigger_ddl.rs"]
 mod r7c12_trigger_ddl;
 #[path = "ddl/r7c7_truncate_fk_cascade.rs"]
@@ -62,12 +68,6 @@ mod r7d12_ctas;
 mod r7d13_no_scan_ddl;
 #[path = "ddl/r7d21_validate_lock.rs"]
 mod r7d21_validate_lock;
-#[path = "ddl/r32b03_phys_extent.rs"]
-mod r32b03_phys_extent;
-#[path = "ddl/r35b01_database_owner_usage.rs"]
-mod r35b01_database_owner_usage;
-#[path = "ddl/r36p21_drop_database_acl_error.rs"]
-mod r36p21_drop_database_acl_error;
 #[path = "ddl/r7d6_ast_ddl.rs"]
 mod r7d6_ast_ddl;
 #[path = "ddl/r7e11_cross_core_lock.rs"]

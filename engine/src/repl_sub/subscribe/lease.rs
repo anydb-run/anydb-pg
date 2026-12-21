@@ -37,6 +37,14 @@ pub(super) struct LeaseScope {
   pub(super) owner_id: LeaseOwnerId,
 }
 
+/// Durable target and lease template of one subscription renewal loop.
+pub(super) struct RenewReq<B: KvClient> {
+  pub(super) catalog: Rc<Catalog<B>>,
+  pub(super) org_id: OrgId,
+  pub(super) db_id: DatabaseId,
+  pub(super) template: SubLease,
+}
+
 /// Local lease and directory gate bound to one subscription worker.
 pub(super) struct SubscriptionLeaseGuard {
   origin: Instant,
@@ -254,14 +262,18 @@ pub(super) async fn acquire_subscription_lease<B: KvClient>(
 
 /// Renews the owner lease until stopped, losing ownership, or expiry.
 pub(super) async fn renew_subscription_lease<B: KvClient>(
-  catalog: &Catalog<B>,
-  org_id: OrgId,
-  db_id: DatabaseId,
-  template: SubLease,
+  req: RenewReq<B>,
   abort: AbortToken,
   lease_stop: Rc<AbortSource>,
   guard: Rc<SubscriptionLeaseGuard>,
 ) {
+  let RenewReq {
+    catalog,
+    org_id,
+    db_id,
+    template,
+  } = req;
+  let catalog = catalog.as_ref();
   let lease_token = lease_stop.token();
   let interval = Duration::from_millis(SUB_LEASE_RENEW_MS.max(1));
   loop {

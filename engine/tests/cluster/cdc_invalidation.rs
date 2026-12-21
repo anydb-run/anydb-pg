@@ -37,7 +37,6 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 /// Worker cores needed to prove per-core invalidation delivery.
 const WORKER_CORE_CNT: usize = 3;
 
-
 fn partition_table(
   org_id: u64,
   db_id: u64,
@@ -70,7 +69,6 @@ fn partition_table(
   }
 }
 
-
 async fn lookup(
   auth: &anydb_pg_engine::PgOrgAuth<MockTiKvClient>,
   role: &str,
@@ -96,7 +94,6 @@ async fn lookup(
     )
     .await
 }
-
 
 async fn bind_disabled_user_session(
   engine: &Rc<support::MockEngine>,
@@ -149,7 +146,6 @@ async fn bind_disabled_user_session(
   exec(&mut session, "SELECT 1").await?;
   Ok((user.user_id, session))
 }
-
 
 #[path = "cdc_invalidation/core_cases.rs"]
 mod core_cases;

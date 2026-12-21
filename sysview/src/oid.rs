@@ -12,7 +12,7 @@
 //! from `FIRST_USER_OID` upward, and the snapshot also reserves every derived
 //! value, so neither a stored object nor another derived row reuses one.
 
-use std::{cell::RefCell, rc::Rc};
+use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId};
 use anydb_catalog::ConstraintKind;
@@ -23,15 +23,6 @@ use crate::{
   source::{MetaSource, schema_pg_oid},
 };
 
-/// Maximum derived-OID maps retained across statements on one worker core.
-const SHARED_OID_CACHE_CAP: usize = 8;
-
-thread_local! {
-  /// Derived-OID maps shared by statements of the same catalog epoch.
-  static SHARED_OID_CACHE: RefCell<HashMap<u64, Rc<DerivedOidMap>>> =
-    RefCell::new(HashMap::default());
-}
-
 /// First identifier handed to a derived catalog object.
 pub const OID_START: u32 = 16_384;
 
@@ -40,8 +31,17 @@ type EntityKey = (u64, u64, u32, u32);
 /// `(org, database, table OID)`.
 type TableKey = (u64, u64, u32);
 
+/// Exact cache key of one derived-OID snapshot.
+///
+/// Every visible `(org_id, db_id, catalog_epoch)` triple participates in the
+/// key, so equality validates the key instead of trusting a lossy hash.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct OidCacheKey {
+  scope_epoch_li: Vec<(u64, u64, u64)>,
+}
+
 /// Catalog epoch cached together with its derived OID map.
-pub(crate) type EpochOidMap = (u64, Rc<DerivedOidMap>);
+pub(crate) type EpochOidMap = (OidCacheKey, Rc<DerivedOidMap>);
 
 /// Derived OIDs keyed by their full entity identity.
 #[derive(Debug, Clone, Default)]
@@ -97,6 +97,15 @@ impl DerivedOidMap {
   /// OID of the synthetic `_RETURN` rule attached to a view.
   pub fn rule(&self, view_id: u32) -> Option<u32> {
     self.rule.get(&view_id).copied()
+  }
+
+  /// Returns the cached derived-OID map for cache identity tests.
+  #[doc(hidden)]
+  pub fn cached_oid_map_for_test<S: MetaSource>(
+    ctx: &SysContext,
+    source: &S,
+  ) -> Rc<DerivedOidMap> {
+    cached_oid_map(ctx, source)
   }
 }
 
@@ -182,42 +191,19 @@ pub(crate) fn cached_oid_map<S: MetaSource>(ctx: &SysContext, source: &S) -> Rc<
   {
     return Rc::clone(map);
   }
-  if let Some(map) = SHARED_OID_CACHE.with(|cell| cell.borrow().get(&key).cloned()) {
-    *ctx.oid_cache.borrow_mut() = Some((key, Rc::clone(&map)));
-    return map;
-  }
   let map = Rc::new(snapshot_oid_map(source, ctx));
-  SHARED_OID_CACHE.with(|cell| {
-    let mut cache = cell.borrow_mut();
-    if cache.len() >= SHARED_OID_CACHE_CAP
-      && !cache.contains_key(&key)
-      && let Some(oldest) = cache.keys().next().copied()
-    {
-      cache.remove(&oldest);
-    }
-    cache.insert(key, Rc::clone(&map));
-  });
   *ctx.oid_cache.borrow_mut() = Some((key, Rc::clone(&map)));
   map
 }
 
-/// Hashes the visible scopes and their catalog epochs.
-fn oid_cache_key<S: MetaSource>(ctx: &SysContext, source: &S) -> u64 {
-  let mut key: u64 = 0xcbf2_9ce4_8422_2325;
-  for (org, db) in ctx.scope_li(source) {
-    key = mix_u64(key, org.get());
-    key = mix_u64(key, db.get());
-    key = mix_u64(key, source.catalog_epoch(org, db));
-  }
-  key
-}
-
-fn mix_u64(mut key: u64, value: u64) -> u64 {
-  for byte in value.to_le_bytes() {
-    key ^= u64::from(byte);
-    key = key.wrapping_mul(0x0000_0100_0000_01b3);
-  }
-  key
+/// Builds the exact deterministic `(org_id, db_id, catalog_epoch)` cache key.
+fn oid_cache_key<S: MetaSource>(ctx: &SysContext, source: &S) -> OidCacheKey {
+  let scope_epoch_li = ctx
+    .scope_li(source)
+    .into_iter()
+    .map(|(org, db)| (org.get(), db.get(), source.catalog_epoch(org, db)))
+    .collect();
+  OidCacheKey { scope_epoch_li }
 }
 
 /// Composite type OID of a table or view row (`pg_class.reltype`).

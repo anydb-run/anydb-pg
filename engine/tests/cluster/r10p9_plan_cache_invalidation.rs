@@ -148,24 +148,19 @@ fn revoke_role_cdc_invalidates_cached_plan_on_peer() -> TestResult {
     let mut instance = support::new_instance(cfg.clone()).await?;
     let node_a = instance.engine_handle();
     let (org, db, admin_role) = node_a
-      .seed("r10p9_rev", "r10p9_rev_db", "admin", TimeoutCeiling::default())
+      .seed(
+        "r10p9_rev",
+        "r10p9_rev_db",
+        "admin",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let admin_auth = auth_lookup(org.clone(), db.clone(), admin_role).identity;
     let mut admin_a = EmbedSqlSession::new(Rc::clone(&node_a), admin_auth);
 
-    exec(
-      &mut admin_a,
-      "CREATE ROLE reader_group NOLOGIN;",
-    )
-    .await?;
+    exec(&mut admin_a, "CREATE ROLE reader_group NOLOGIN;").await?;
     let bob_role = node_a
-      .create_role(
-        org.org_id,
-        db.db_id,
-        "bob",
-        RoleScope::DatabaseScoped,
-        None,
-      )
+      .create_role(org.org_id, db.db_id, "bob", RoleScope::DatabaseScoped, None)
       .await?;
     let bob_auth = auth_lookup(org.clone(), db.clone(), bob_role).identity;
     exec(
@@ -206,7 +201,12 @@ fn search_path_shadow_table_invalidates_cached_select_and_prepare() -> TestResul
     let cfg = AnyDbConfig::default();
     let node = Rc::new(support::mock_engine(&cfg)?);
     let (org, db, role) = node
-      .seed("r10p9_shadow", "r10p9_shadow_db", "admin", TimeoutCeiling::default())
+      .seed(
+        "r10p9_shadow",
+        "r10p9_shadow_db",
+        "admin",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let auth = auth_lookup(org, db, role).identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&node), auth);

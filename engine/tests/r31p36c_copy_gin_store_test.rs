@@ -49,8 +49,10 @@ fn copy_into_gin_table_maintains_direct_store_index() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut session =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, database, role).identity);
+    let mut session = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      auth_lookup(org, database, role).identity,
+    );
     exec_sql(
       &mut session,
       "CREATE TABLE cp_gin (id int PRIMARY KEY, tag text)",

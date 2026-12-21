@@ -16,15 +16,11 @@ use anydb_runtime::AnyDbConfig;
 use anydb_store::{SqlTxn, SqlTxnCfg, row_prefix, ssi_write_key};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
-
 use support::SimEngine;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn exec(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
-  sql: &str,
-) -> TestResult {
+async fn exec(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> TestResult {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -51,15 +47,9 @@ async fn raw_get(
   Ok(value_li.into_iter().next().flatten())
 }
 
-async fn raw_put(
-  client: &MockTiKvClient,
-  key: &[u8],
-  value: &[u8],
-) -> TestResult {
+async fn raw_put(client: &MockTiKvClient, key: &[u8], value: &[u8]) -> TestResult {
   let catalog = Catalog::new(client.clone())?;
-  catalog
-    .put_raw(key, value, TimeoutBudget::empty())
-    .await?;
+  catalog.put_raw(key, value, TimeoutBudget::empty()).await?;
   Ok(())
 }
 
@@ -83,7 +73,12 @@ async fn fixture(node_id: u32, cfg: AnyDbConfig) -> Result<Fixture, Box<dyn erro
     Rc::new(MeshLockWake::new()?),
   )?);
   let (org, db, role) = engine
-    .seed("ssi_gc_proof", "ssi_gc_proof_db", "admin", TimeoutCeiling::default())
+    .seed(
+      "ssi_gc_proof",
+      "ssi_gc_proof_db",
+      "admin",
+      TimeoutCeiling::default(),
+    )
     .await?;
   let mut session = EmbedSqlSession::new(
     Rc::clone(&engine),
@@ -114,13 +109,7 @@ async fn run_ssi_gc(
   let keyspace_id = codec.id().get();
   let owner_id = LeaseOwnerId::new([9; 16]);
   let lease = catalog
-    .acquire_gc_lease(
-      keyspace_id,
-      owner_id,
-      1,
-      60_000,
-      TimeoutBudget::empty(),
-    )
+    .acquire_gc_lease(keyspace_id, owner_id, 1, 60_000, TimeoutBudget::empty())
     .await?
     .ok_or("gc lease must be acquired")?;
   let stamp = GcLeaseStamp {
@@ -165,10 +154,18 @@ fn no_active_reader_reclaims_history_and_rejects_stale_new_reader() -> TestResul
       auth_lookup(f.org.clone(), f.db.clone(), f.role.clone()).identity,
     );
     exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
-    exec(&mut session, "INSERT INTO ssi_proof_t (id, v) VALUES (1, 1)").await?;
+    exec(
+      &mut session,
+      "INSERT INTO ssi_proof_t (id, v) VALUES (1, 1)",
+    )
+    .await?;
     exec(&mut session, "COMMIT").await?;
     exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
-    exec(&mut session, "INSERT INTO ssi_proof_t (id, v) VALUES (2, 2)").await?;
+    exec(
+      &mut session,
+      "INSERT INTO ssi_proof_t (id, v) VALUES (2, 2)",
+    )
+    .await?;
     exec(&mut session, "COMMIT").await?;
     let phys = {
       let dir = f.engine.probe().dir.borrow();
@@ -191,19 +188,14 @@ fn no_active_reader_reclaims_history_and_rejects_stale_new_reader() -> TestResul
     // timestamp and delete a reader-visible epoch key.
     let no_proof_cfg = SqlTxnCfg::new().with_budget(TimeoutBudget::empty());
     let no_proof = SqlTxn::begin(check.clone(), no_proof_cfg).await?;
-    let (deleted, _) = no_proof
-      .gc_ssi_epoch_page(phys, None, &[])
-      .await?;
+    let (deleted, _) = no_proof.gc_ssi_epoch_page(phys, None, &[]).await?;
     assert_eq!(deleted, 0);
     assert!(raw_get(&check, &old_key).await?.is_some());
     assert!(raw_get(&check, &new_key).await?.is_some());
     drop(session);
     // Republish the idle node lease so the proof scan observes zero active
     // snapshots before the round runs.
-    f
-      .engine
-      .publish_node_lease(TimeoutBudget::empty())
-      .await?;
+    f.engine.publish_node_lease(TimeoutBudget::empty()).await?;
     let bound = run_ssi_gc(&f.cluster, &f.codec, phys).await?;
     assert!(bound.is_some(), "GC round must obtain a safety bound");
     let check = MockTiKvClient::new(f.cluster.clone(), f.codec.clone());
@@ -232,7 +224,9 @@ fn no_active_reader_reclaims_history_and_rejects_stale_new_reader() -> TestResul
       auth_lookup(f.org.clone(), f.db.clone(), f.role.clone()).identity,
     );
     assert!(
-      exec(&mut stale, "BEGIN ISOLATION LEVEL SERIALIZABLE").await.is_err(),
+      exec(&mut stale, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+        .await
+        .is_err(),
       "a reader below the published GC safe point must be rejected"
     );
     Ok::<(), Box<dyn error::Error>>(())
@@ -268,7 +262,11 @@ fn lost_registration_blocks_commit_without_business_residue() -> TestResult {
     };
     let check = MockTiKvClient::new(f.cluster.clone(), f.codec.clone());
     exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
-    exec(&mut session, "INSERT INTO ssi_proof_t (id, v) VALUES (1, 1)").await?;
+    exec(
+      &mut session,
+      "INSERT INTO ssi_proof_t (id, v) VALUES (1, 1)",
+    )
+    .await?;
     // A node restart bumps the durable incarnation generation.
     let node_id = f.engine.node_id.get();
     let generation = Catalog::new(check.clone())?
@@ -289,7 +287,11 @@ fn lost_registration_blocks_commit_without_business_residue() -> TestResult {
       "a rejected commit must leave no business row"
     );
     exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
-    exec(&mut session, "INSERT INTO ssi_proof_t (id, v) VALUES (2, 2)").await?;
+    exec(
+      &mut session,
+      "INSERT INTO ssi_proof_t (id, v) VALUES (2, 2)",
+    )
+    .await?;
     exec(&mut session, "ROLLBACK").await?;
     assert!(
       raw_get(&check, &row_key(2)).await?.is_none(),
@@ -328,7 +330,11 @@ fn expired_node_lease_blocks_commit_without_business_residue() -> TestResult {
     };
     let check = MockTiKvClient::new(f.cluster.clone(), f.codec.clone());
     exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
-    exec(&mut session, "INSERT INTO ssi_proof_t (id, v) VALUES (1, 1)").await?;
+    exec(
+      &mut session,
+      "INSERT INTO ssi_proof_t (id, v) VALUES (1, 1)",
+    )
+    .await?;
     let node_id = f.engine.node_id.get();
     let lease_raw = raw_get(&check, &node_lease_key(node_id))
       .await?

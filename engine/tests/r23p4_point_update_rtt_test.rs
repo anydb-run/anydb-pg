@@ -1,7 +1,12 @@
 //! Regression tests for concurrent first-RTT autocommit point updates,
 //! conflict fallbacks, hot-lease fence suppression, and pipeline atomicity.
 
-use std::{cell::RefCell, error, rc::Rc, time::{Duration, Instant}};
+use std::{
+  cell::RefCell,
+  error,
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb_base::{AdaptiveWindow, KeyspaceId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::{CdcChangeBatch, PipelineCfg};
@@ -127,7 +132,9 @@ impl KvTxnRpc for TraceClient {
   async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
     let inject = {
       let mut state = self.state.borrow_mut();
-      state.prewrite_li.push((req.try_one_pc, req.mutation_li.len()));
+      state
+        .prewrite_li
+        .push((req.try_one_pc, req.mutation_li.len()));
       if state.prewrite_write_conflict_once {
         state.prewrite_write_conflict_once = false;
         Some(KvError::WriteConflict {
@@ -312,7 +319,10 @@ impl KvClient for TraceClient {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -370,14 +380,8 @@ async fn setup() -> Result<
   let keyspace = KeyspaceCodec::new(id, &codec.name);
   let (client, trace) = TraceClient::new(MockTiKvClient::new(cluster.clone(), keyspace));
   let engine = EngineCtx::from_backend(client, &cfg)?;
-  let instance = AnyDbInstance::from_engine(
-    cfg,
-    engine,
-    &PluginSet::new(),
-    Tso::ZERO,
-    Rc::new(cluster),
-  )
-  .await?;
+  let instance =
+    AnyDbInstance::from_engine(cfg, engine, &PluginSet::new(), Tso::ZERO, Rc::new(cluster)).await?;
   let engine = instance.engine_handle();
   let (org, db, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
@@ -437,7 +441,13 @@ fn point_update_overlaps_tso_and_max_ts_read_with_one_pc_and_hot_lease() -> Test
     instance.engine_handle().publish_node_lease(budget).await?;
     sql(
       session
-        .parse("upd", "UPDATE kv SET v = $1 WHERE k = $2", &[], budget, &abort)
+        .parse(
+          "upd",
+          "UPDATE kv SET v = $1 WHERE k = $2",
+          &[],
+          budget,
+          &abort,
+        )
         .await,
     )?;
 
@@ -462,10 +472,20 @@ fn point_update_overlaps_tso_and_max_ts_read_with_one_pc_and_hot_lease() -> Test
     sql(session.sync(true).await)?;
     {
       let st = trace.borrow();
-      assert_eq!(st.tso_cnt, 1, "single-stmt extended UPDATE must allocate exactly 1 TSO");
+      assert_eq!(
+        st.tso_cnt, 1,
+        "single-stmt extended UPDATE must allocate exactly 1 TSO"
+      );
       assert_eq!(st.get_li, vec![(u64::MAX, ReadMode::Leader, 1)]);
-      assert_eq!(st.max_round1_inflight, 2, "tso() and u64::MAX Get must overlap concurrently");
-      assert_eq!(st.prewrite_li, vec![(true, 1)], "must commit via single-mutation 1PC prewrite");
+      assert_eq!(
+        st.max_round1_inflight, 2,
+        "tso() and u64::MAX Get must overlap concurrently"
+      );
+      assert_eq!(
+        st.prewrite_li,
+        vec![(true, 1)],
+        "must commit via single-mutation 1PC prewrite"
+      );
       assert_eq!(st.commit_cnt, 0);
       assert_eq!(st.pessimistic_cnt, 0);
     }
@@ -480,10 +500,20 @@ fn point_update_overlaps_tso_and_max_ts_read_with_one_pc_and_hot_lease() -> Test
     sql(session.sync(true).await)?;
     {
       let st = trace.borrow();
-      assert_eq!(st.tso_cnt, 1, "hot-lease extended UPDATE must allocate exactly 1 TSO");
+      assert_eq!(
+        st.tso_cnt, 1,
+        "hot-lease extended UPDATE must allocate exactly 1 TSO"
+      );
       assert_eq!(st.get_li, vec![(u64::MAX, ReadMode::Leader, 1)]);
-      assert_eq!(st.max_round1_inflight, 2, "tso() and u64::MAX Get must overlap concurrently");
-      assert_eq!(st.prewrite_li, vec![(true, 1)], "must commit via single-mutation 1PC prewrite");
+      assert_eq!(
+        st.max_round1_inflight, 2,
+        "tso() and u64::MAX Get must overlap concurrently"
+      );
+      assert_eq!(
+        st.prewrite_li,
+        vec![(true, 1)],
+        "must commit via single-mutation 1PC prewrite"
+      );
       assert_eq!(st.commit_cnt, 0);
       assert_eq!(st.pessimistic_cnt, 0);
     }
@@ -502,8 +532,15 @@ fn point_update_overlaps_tso_and_max_ts_read_with_one_pc_and_hot_lease() -> Test
       assert_eq!(st.pessimistic_cnt, 0);
     }
 
-    let got = sql(peer.execute_simple("SELECT v FROM kv WHERE k = 'k1'", budget, &abort).await)?;
-    assert_eq!(got.into_iter().next().and_then(first_cell_text).as_deref(), Some("ext2"));
+    let got = sql(
+      peer
+        .execute_simple("SELECT v FROM kv WHERE k = 'k1'", budget, &abort)
+        .await,
+    )?;
+    assert_eq!(
+      got.into_iter().next().and_then(first_cell_text).as_deref(),
+      Some("ext2")
+    );
 
     instance.shutdown().await?;
     Ok::<(), Box<dyn error::Error>>(())
@@ -520,7 +557,13 @@ fn point_update_fallbacks_and_multi_stmt_pipeline_atomicity() -> TestResult {
 
     sql(
       session
-        .parse("inc", "UPDATE kv SET n = n + 1 WHERE k = $1", &[], budget, &abort)
+        .parse(
+          "inc",
+          "UPDATE kv SET n = n + 1 WHERE k = $1",
+          &[],
+          budget,
+          &abort,
+        )
         .await,
     )?;
     // Publish a live node lease, then warm plan cache, txid allocator, and
@@ -528,12 +571,24 @@ fn point_update_fallbacks_and_multi_stmt_pipeline_atomicity() -> TestResult {
     instance.engine_handle().publish_node_lease(budget).await?;
     sql(
       session
-        .parse("upd", "UPDATE kv SET v = $1 WHERE k = $2", &[], budget, &abort)
+        .parse(
+          "upd",
+          "UPDATE kv SET v = $1 WHERE k = $2",
+          &[],
+          budget,
+          &abort,
+        )
         .await,
     )?;
     sql(
       session
-        .parse("bulk_upd", "UPDATE kv SET n = n + 100 WHERE k IN ($1, $2)", &[], budget, &abort)
+        .parse(
+          "bulk_upd",
+          "UPDATE kv SET n = n + 100 WHERE k IN ($1, $2)",
+          &[],
+          budget,
+          &abort,
+        )
         .await,
     )?;
 
@@ -559,7 +614,10 @@ fn point_update_fallbacks_and_multi_stmt_pipeline_atomicity() -> TestResult {
       1,
       "KeyLocked fallback must reuse overlapped start_ts without an extra tso()"
     );
-    assert!(trace.borrow().pessimistic_cnt >= 1, "KeyLocked must trigger pessimistic fallback");
+    assert!(
+      trace.borrow().pessimistic_cnt >= 1,
+      "KeyLocked must trigger pessimistic fallback"
+    );
 
     // 2. WriteConflict on optimistic 1PC prewrite falls back without lost update
     // and fetches a fresh start_ts for the pessimistic retry.
@@ -577,8 +635,19 @@ fn point_update_fallbacks_and_multi_stmt_pipeline_atomicity() -> TestResult {
       trace.borrow().pessimistic_cnt >= 1,
       "WriteConflict on 1PC prewrite must trigger pessimistic fallback"
     );
-    let got_n = sql(peer.execute_simple("SELECT n FROM kv WHERE k = 'k1'", budget, &abort).await)?;
-    assert_eq!(got_n.into_iter().next().and_then(first_cell_text).as_deref(), Some("3"));
+    let got_n = sql(
+      peer
+        .execute_simple("SELECT n FROM kv WHERE k = 'k1'", budget, &abort)
+        .await,
+    )?;
+    assert_eq!(
+      got_n
+        .into_iter()
+        .next()
+        .and_then(first_cell_text)
+        .as_deref(),
+      Some("3")
+    );
 
     // 3. Multi-statement implicit extended pipeline (2 UPDATEs) rolls back atomically on sync(false).
     let both_k: [Option<&[u8]>; 2] = [Some(b"k1"), Some(b"k2")];
@@ -587,10 +656,32 @@ fn point_update_fallbacks_and_multi_stmt_pipeline_atomicity() -> TestResult {
     let _ = run_ext(&mut session, "b1", "bulk_upd", &both_k, budget, &abort).await?;
     let _ = run_ext(&mut session, "b2", "upd", &upd_k2, budget, &abort).await?;
     sql(session.sync(false).await)?;
-    let after_rb_n = sql(peer.execute_simple("SELECT n FROM kv WHERE k = 'k1'", budget, &abort).await)?;
-    assert_eq!(after_rb_n.into_iter().next().and_then(first_cell_text).as_deref(), Some("3"));
-    let after_rb_v = sql(peer.execute_simple("SELECT v FROM kv WHERE k = 'k2'", budget, &abort).await)?;
-    assert_eq!(after_rb_v.into_iter().next().and_then(first_cell_text).as_deref(), Some("v2"));
+    let after_rb_n = sql(
+      peer
+        .execute_simple("SELECT n FROM kv WHERE k = 'k1'", budget, &abort)
+        .await,
+    )?;
+    assert_eq!(
+      after_rb_n
+        .into_iter()
+        .next()
+        .and_then(first_cell_text)
+        .as_deref(),
+      Some("3")
+    );
+    let after_rb_v = sql(
+      peer
+        .execute_simple("SELECT v FROM kv WHERE k = 'k2'", budget, &abort)
+        .await,
+    )?;
+    assert_eq!(
+      after_rb_v
+        .into_iter()
+        .next()
+        .and_then(first_cell_text)
+        .as_deref(),
+      Some("v2")
+    );
 
     // 4. Multi-statement implicit extended pipeline commits both UPDATEs atomically on sync(true).
     let upd_k2_ok: [Option<&[u8]>; 2] = [Some(b"committed"), Some(b"k2")];
@@ -598,13 +689,46 @@ fn point_update_fallbacks_and_multi_stmt_pipeline_atomicity() -> TestResult {
     let _ = run_ext(&mut session, "c1", "bulk_upd", &both_k, budget, &abort).await?;
     let _ = run_ext(&mut session, "c2", "upd", &upd_k2_ok, budget, &abort).await?;
     // Peer must not observe partial updates before Sync.
-    let before_sync = sql(peer.execute_simple("SELECT v FROM kv WHERE k = 'k2'", budget, &abort).await)?;
-    assert_eq!(before_sync.into_iter().next().and_then(first_cell_text).as_deref(), Some("v2"));
+    let before_sync = sql(
+      peer
+        .execute_simple("SELECT v FROM kv WHERE k = 'k2'", budget, &abort)
+        .await,
+    )?;
+    assert_eq!(
+      before_sync
+        .into_iter()
+        .next()
+        .and_then(first_cell_text)
+        .as_deref(),
+      Some("v2")
+    );
     sql(session.sync(true).await)?;
-    let after_sync_n = sql(peer.execute_simple("SELECT n FROM kv WHERE k = 'k1'", budget, &abort).await)?;
-    assert_eq!(after_sync_n.into_iter().next().and_then(first_cell_text).as_deref(), Some("103"));
-    let after_sync_v = sql(peer.execute_simple("SELECT v FROM kv WHERE k = 'k2'", budget, &abort).await)?;
-    assert_eq!(after_sync_v.into_iter().next().and_then(first_cell_text).as_deref(), Some("committed"));
+    let after_sync_n = sql(
+      peer
+        .execute_simple("SELECT n FROM kv WHERE k = 'k1'", budget, &abort)
+        .await,
+    )?;
+    assert_eq!(
+      after_sync_n
+        .into_iter()
+        .next()
+        .and_then(first_cell_text)
+        .as_deref(),
+      Some("103")
+    );
+    let after_sync_v = sql(
+      peer
+        .execute_simple("SELECT v FROM kv WHERE k = 'k2'", budget, &abort)
+        .await,
+    )?;
+    assert_eq!(
+      after_sync_v
+        .into_iter()
+        .next()
+        .and_then(first_cell_text)
+        .as_deref(),
+      Some("committed")
+    );
 
     // 5. Explicit BEGIN with 2 point UPDATEs keeps both uncommitted until COMMIT.
     let e1: [Option<&[u8]>; 2] = [Some(b"exp1"), Some(b"k1")];
@@ -612,13 +736,34 @@ fn point_update_fallbacks_and_multi_stmt_pipeline_atomicity() -> TestResult {
     sql(session.execute_simple("BEGIN", budget, &abort).await)?;
     let _ = run_ext(&mut session, "e1", "upd", &e1, budget, &abort).await?;
     let _ = run_ext(&mut session, "e2", "upd", &e2, budget, &abort).await?;
-    let mid = sql(peer.execute_simple("SELECT v FROM kv WHERE k = 'k1'", budget, &abort).await)?;
-    assert_eq!(mid.into_iter().next().and_then(first_cell_text).as_deref(), Some("v1"));
+    let mid = sql(
+      peer
+        .execute_simple("SELECT v FROM kv WHERE k = 'k1'", budget, &abort)
+        .await,
+    )?;
+    assert_eq!(
+      mid.into_iter().next().and_then(first_cell_text).as_deref(),
+      Some("v1")
+    );
     sql(session.execute_simple("COMMIT", budget, &abort).await)?;
-    let end1 = sql(peer.execute_simple("SELECT v FROM kv WHERE k = 'k1'", budget, &abort).await)?;
-    assert_eq!(end1.into_iter().next().and_then(first_cell_text).as_deref(), Some("exp1"));
-    let end2 = sql(peer.execute_simple("SELECT v FROM kv WHERE k = 'k2'", budget, &abort).await)?;
-    assert_eq!(end2.into_iter().next().and_then(first_cell_text).as_deref(), Some("exp2"));
+    let end1 = sql(
+      peer
+        .execute_simple("SELECT v FROM kv WHERE k = 'k1'", budget, &abort)
+        .await,
+    )?;
+    assert_eq!(
+      end1.into_iter().next().and_then(first_cell_text).as_deref(),
+      Some("exp1")
+    );
+    let end2 = sql(
+      peer
+        .execute_simple("SELECT v FROM kv WHERE k = 'k2'", budget, &abort)
+        .await,
+    )?;
+    assert_eq!(
+      end2.into_iter().next().and_then(first_cell_text).as_deref(),
+      Some("exp2")
+    );
 
     instance.shutdown().await?;
     Ok::<(), Box<dyn error::Error>>(())

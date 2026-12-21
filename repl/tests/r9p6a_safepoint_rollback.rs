@@ -344,11 +344,10 @@ fn apply_row_failure_discards_the_half_open_transaction() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
   let slot = SlotState::new("slot_e", "pgoutput", 0);
-  backend
-    .inner
-    .borrow_mut()
-    .row_map
-    .insert(slot_key(1, 1, "slot_e"), slot.encode().expect("encode slot"));
+  backend.inner.borrow_mut().row_map.insert(
+    slot_key(1, 1, "slot_e"),
+    slot.encode().expect("encode slot"),
+  );
   let mut sink = PgReplSink::new(backend, config(), slot, setup());
   let key = row_key();
   let aad = anydb_store::RowKeyAad::new(anydb_base::KeyspaceId::new(3).expect("ks"), &key);

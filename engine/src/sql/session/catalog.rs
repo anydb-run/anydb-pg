@@ -54,7 +54,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
       return Ok(Rc::clone(cached));
     }
     if db_list_refreshed {
-      self.engine.catalog.catalog_snap_cache.evict_db(org_id, db_id);
+      self
+        .engine
+        .catalog
+        .catalog_snap_cache
+        .evict_db(org_id, db_id);
     }
     let temp_owner = u32::try_from(self.backend_pid())
       .ok()
@@ -194,16 +198,13 @@ impl<B: KvClient> EmbedSqlSession<B> {
     built.replication_slot_li = replication_slot_li;
     let layout_changed = self.plan.cached_catalog.as_ref().is_some_and(|prev| {
       super::super::plan_cache::table_layout_changed(
-        prev
-          .table_li
-          .iter()
-          .map(|table| {
-            (
-              table.meta.table_id,
-              table.meta.schema_id,
-              table.meta.name.as_str(),
-            )
-          }),
+        prev.table_li.iter().map(|table| {
+          (
+            table.meta.table_id,
+            table.meta.schema_id,
+            table.meta.name.as_str(),
+          )
+        }),
         built.table_li.iter().map(|table| {
           (
             table.meta.table_id,
@@ -229,4 +230,3 @@ impl<B: KvClient> EmbedSqlSession<B> {
     Ok(built)
   }
 }
-

@@ -47,10 +47,7 @@ fn slot_row(org_id: u64, db_id: u64, idx: usize) -> (Vec<u8>, Vec<u8>) {
   )
 }
 
-async fn put_pairs(
-  catalog: &Catalog<MockTiKvClient>,
-  pair_li: &[RawPair],
-) -> TestResult {
+async fn put_pairs(catalog: &Catalog<MockTiKvClient>, pair_li: &[RawPair]) -> TestResult {
   for chunk in pair_li.chunks(200) {
     catalog.put_raw_li(chunk, TimeoutBudget::empty()).await?;
   }

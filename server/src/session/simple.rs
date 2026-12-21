@@ -351,12 +351,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     char_base: u32,
   ) -> Result<Control> {
     loop {
-      let raced = timeout::race(
-        self.session.next_simple_chunk(budget, abort),
-        budget,
-        abort,
-      )
-      .await;
+      let raced = timeout::race(self.session.next_simple_chunk(budget, abort), budget, abort).await;
       match raced {
         timeout::Race::Done(Ok(SimpleStreamChunk::Rows(row_li))) => {
           let sent = encode::send_row_stream(&mut self.conn, &row_li).await;

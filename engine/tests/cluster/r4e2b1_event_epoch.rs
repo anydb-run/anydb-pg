@@ -51,8 +51,10 @@ fn replication_phys_index_resolves_tables() -> TestResult {
       .await?;
     let org_id = org.org_id;
     let db_id = db.db_id;
-    let mut session =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org.clone(), db, role).identity);
+    let mut session = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      auth_lookup(org.clone(), db, role).identity,
+    );
     exec(&mut session, "CREATE TABLE phys_idx (id int4 PRIMARY KEY);").await?;
     let dir = engine.probe().dir;
     let phys = {
@@ -87,8 +89,10 @@ fn node_lease_reports_control_ts_across_databases() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let mut session =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org.clone(), db, role).identity);
+    let mut session = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      auth_lookup(org.clone(), db, role).identity,
+    );
     exec(
       &mut session,
       "CREATE TABLE epoch_one (id int4 PRIMARY KEY);",
@@ -98,9 +102,7 @@ fn node_lease_reports_control_ts_across_databases() -> TestResult {
     // reports the control-plane CDC watermark this node consumed instead.
     let ts1 = Tso::new(engine.probe().tso.tso().await?);
     engine.apply_invalidation(RuntimeInvalidation::from_key(
-      InvalidationKey::Org {
-        org_id: org.org_id,
-      },
+      InvalidationKey::Org { org_id: org.org_id },
       ts1,
     ));
     engine.publish_node_lease(TimeoutBudget::empty()).await?;
@@ -127,8 +129,10 @@ fn node_lease_reports_control_ts_across_databases() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let mut session2 =
-      EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org2.clone(), db2, role2).identity);
+    let mut session2 = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      auth_lookup(org2.clone(), db2, role2).identity,
+    );
     exec(
       &mut session2,
       "CREATE TABLE epoch_two (id int4 PRIMARY KEY);",

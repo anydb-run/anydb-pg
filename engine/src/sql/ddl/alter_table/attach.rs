@@ -260,13 +260,17 @@ pub(super) async fn attach_partition<B: KvClient>(
       let mut min_next_id = 0;
       let mut missing_idx_li: Vec<IndexMeta> = Vec::new();
       for parent_idx in &parent_meta.index_li {
-        if child_embed.meta.index_li.iter().any(|c| {
-          index_signature_matches(&parent_meta, &child_embed.meta, parent_idx, c)
-        }) || missing_idx_li.iter().any(|r| {
-          r.name
-            .as_str()
-            .eq_ignore_ascii_case(parent_idx.name.as_str())
-        }) {
+        if child_embed
+          .meta
+          .index_li
+          .iter()
+          .any(|c| index_signature_matches(&parent_meta, &child_embed.meta, parent_idx, c))
+          || missing_idx_li.iter().any(|r| {
+            r.name
+              .as_str()
+              .eq_ignore_ascii_case(parent_idx.name.as_str())
+          })
+        {
           continue;
         }
         match alloc_child_index_id(engine, auth, &child_embed.meta, min_next_id, budget).await {

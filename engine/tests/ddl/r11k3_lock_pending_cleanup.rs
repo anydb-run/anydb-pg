@@ -1,17 +1,10 @@
 //! r11k3: transaction rollback drains a queued unconfirmed table-lock
 //! application so the node stays online and another session takes the lock.
 
-use std::{
-  cell::Cell,
-  error,
-  rc::Rc,
-  time::Instant,
-};
+use std::{cell::Cell, error, rc::Rc, time::Instant};
 
 use anydb_base::{AdaptiveWindow, TimeoutBudget, TimeoutCeiling};
-use anydb_catalog::{
-  Catalog, SYS_ADVISORY_LOCK, table_boundary, table_prefix_with,
-};
+use anydb_catalog::{Catalog, SYS_ADVISORY_LOCK, table_boundary, table_prefix_with};
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
   Route, ScanLockReq, ScanLockResp, ScanReq,
@@ -163,7 +156,10 @@ impl KvClient for HookClient {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -311,7 +307,12 @@ fn r11k3_disconnect_cleans_pending_table_lock_for_new_session() -> TestResult {
     let fault = Rc::clone(&client.fault);
     let engine = Rc::new(EngineCtx::from_backend(client, &cfg)?);
     let (org, database, role) = engine
-      .seed("r11k3_disc_org", "r11k3_disc_db", "alice", TimeoutCeiling::default())
+      .seed(
+        "r11k3_disc_org",
+        "r11k3_disc_db",
+        "alice",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let auth = auth_lookup(org, database, role).identity;
     {

@@ -1,11 +1,5 @@
 //! Cached primary-key point update fast path.
-use core::{
-  cell::Cell,
-  future::poll_fn,
-  pin::pin,
-  task::Poll,
-  time::Duration,
-};
+use core::{cell::Cell, future::poll_fn, pin::pin, task::Poll, time::Duration};
 
 use anydb_base::{AbortableBackoff, Error as BaseError, ExpBackoff, UserId};
 use anydb_catalog::{EnumTypeMeta, GeneratedKind, IndexState, SchemaFence};
@@ -36,19 +30,27 @@ async fn join2<A: Future, B: Future>(a: A, b: B) -> (A::Output, B::Output) {
   let (mut a, mut b) = (Some(pin!(a)), Some(pin!(b)));
   let (mut a_out, mut b_out) = (None, None);
   poll_fn(|cx| {
-    if let Some(fut) = a.as_mut() && let Poll::Ready(out) = fut.as_mut().poll(cx) {
+    if let Some(fut) = a.as_mut()
+      && let Poll::Ready(out) = fut.as_mut().poll(cx)
+    {
       a = None;
       a_out = Some(out);
     }
-    if let Some(fut) = b.as_mut() && let Poll::Ready(out) = fut.as_mut().poll(cx) {
+    if let Some(fut) = b.as_mut()
+      && let Poll::Ready(out) = fut.as_mut().poll(cx)
+    {
       b = None;
       b_out = Some(out);
     }
-    if a.is_none() && b.is_none() && let (Some(oa), Some(ob)) = (a_out.take(), b_out.take()) {
+    if a.is_none()
+      && b.is_none()
+      && let (Some(oa), Some(ob)) = (a_out.take(), b_out.take())
+    {
       return Poll::Ready((oa, ob));
     }
     Poll::Pending
-  }).await
+  })
+  .await
 }
 
 /// Pre-resolved executor metadata of a single-table primary-key point update.
@@ -216,11 +218,23 @@ impl PointUpdateFastPlan {
     let (plan, param_li, fence) = stmt;
     execute_point_update_autocommit(
       AutocommitUpdateCtx {
-        engine: ctx.engine, auth, catalog, time_zone: ctx.time_zone,
-        stmt_now_micro, budget, lock_timeout_ms, abort, backend_pid, stale_schema,
+        engine: ctx.engine,
+        auth,
+        catalog,
+        time_zone: ctx.time_zone,
+        stmt_now_micro,
+        budget,
+        lock_timeout_ms,
+        abort,
+        backend_pid,
+        stale_schema,
       },
-      self, plan, param_li, fence,
-    ).await
+      self,
+      plan,
+      param_li,
+      fence,
+    )
+    .await
   }
 }
 
@@ -315,15 +329,22 @@ async fn apply_store_update<B: KvClient>(
   raw: &[u8],
 ) -> anydb_store::Result<bool> {
   if store.has_maintained_indexes() {
-    store.update_with_old(txn, handle, new_value_li, Some(raw)).await
+    store
+      .update_with_old(txn, handle, new_value_li, Some(raw))
+      .await
   } else {
-    store.update_with_verified_old(txn, handle, new_value_li, raw.len()).await
+    store
+      .update_with_verified_old(txn, handle, new_value_li, raw.len())
+      .await
   }
 }
 
 fn check_abort(abort: &AbortToken) -> PgResult<()> {
   if abort.is_aborted() {
-    return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement due to user request"));
+    return Err(pg_error(
+      SQLSTATE_QUERY_CANCELED,
+      "canceling statement due to user request",
+    ));
   }
   Ok(())
 }
@@ -333,14 +354,25 @@ fn build_slot(
   param_li: &[OwnedDatum],
   effect: Option<Rc<RefCell<EvalEffect>>>,
 ) -> SlotValue {
-  let param_vec = if has_param && !param_li.is_empty() { param_li.to_vec() } else { Vec::new() };
-  SlotValue { param_li: param_vec, effect, ..SlotValue::default() }
+  let param_vec = if has_param && !param_li.is_empty() {
+    param_li.to_vec()
+  } else {
+    Vec::new()
+  };
+  SlotValue {
+    param_li: param_vec,
+    effect,
+    ..SlotValue::default()
+  }
 }
 
 /// Waits one fully jittered backoff step clamped to `budget` and `abort`.
 async fn wait_fast_update_retry(backoff: &mut AbortableBackoff<'_>) -> PgResult<()> {
   backoff.wait().await.map(|_| ()).map_err(|err| match err {
-    BaseError::Canceled => pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement due to user request"),
+    BaseError::Canceled => pg_error(
+      SQLSTATE_QUERY_CANCELED,
+      "canceling statement due to user request",
+    ),
     BaseError::Timeout(kind) => pg_error(kind.sqlstate(), kind.message()),
     other => pg_error(SQLSTATE_INTERNAL_ERROR, other.to_string()),
   })
@@ -356,10 +388,17 @@ async fn finish_optimistic_update<B: KvClient>(
   fence: FastFence,
 ) -> PgResult<Option<PointUpdateOutcome>> {
   let (handle, new_value_li, raw) = row;
-  let FastFence { fence: schema_fence, armed: fence_armed } = fence;
+  let FastFence {
+    fence: schema_fence,
+    armed: fence_armed,
+  } = fence;
   if let Err(err) = apply_store_update(&fast.store, txn, handle, new_value_li, raw).await {
     let _ = txn.rollback().await;
-    return if is_fast_update_retryable(&err) { Ok(None) } else { Err(store_error_diag(err)) };
+    return if is_fast_update_retryable(&err) {
+      Ok(None)
+    } else {
+      Err(store_error_diag(err))
+    };
   }
   if let Err(err) = check_abort(exec_ctx.abort).and_then(|()| check_deadline(exec_ctx.budget)) {
     let _ = txn.rollback().await;
@@ -367,9 +406,13 @@ async fn finish_optimistic_update<B: KvClient>(
   }
   match txn.commit().await {
     Ok(outcome) => {
-      exec_ctx.engine.record_txn_usage(&outcome.usage, exec_ctx.auth, outcome.commit_ts);
+      exec_ctx
+        .engine
+        .record_txn_usage(&outcome.usage, exec_ctx.auth, outcome.commit_ts);
       if fence_armed && let Some(fence) = schema_fence {
-        exec_ctx.engine.record_schema_fence_verified(&fence, Instant::now());
+        exec_ctx
+          .engine
+          .record_schema_fence_verified(&fence, Instant::now());
       }
       Ok(Some(PointUpdateOutcome::one(true)))
     }
@@ -379,7 +422,9 @@ async fn finish_optimistic_update<B: KvClient>(
     }
     Err(err) => {
       let _ = txn.rollback().await;
-      if is_schema_fence_err(&err) { exec_ctx.stale_schema.set(true); }
+      if is_schema_fence_err(&err) {
+        exec_ctx.stale_schema.set(true);
+      }
       Err(store_error_diag(err))
     }
   }
@@ -396,7 +441,12 @@ pub(crate) async fn execute_point_update_autocommit<B: KvClient>(
 ) -> PgResult<Option<PointUpdateOutcome>> {
   check_abort(ctx.abort)?;
   super::analyze::check_one_table_priv_in(
-    ctx.engine, ctx.auth, Some(ctx.catalog), fast.store.meta(), PRIV_UPDATE | PRIV_SELECT, ctx.backend_pid,
+    ctx.engine,
+    ctx.auth,
+    Some(ctx.catalog),
+    fast.store.meta(),
+    PRIV_UPDATE | PRIV_SELECT,
+    ctx.backend_pid,
   )?;
   let plan_ref = PlanIr::as_ref(plan);
   let effect_cell = fast.needs_effect.then(|| {
@@ -406,13 +456,28 @@ pub(crate) async fn execute_point_update_autocommit<B: KvClient>(
   });
   let slot = build_slot(fast.has_param, param_li, effect_cell.clone());
   let Some(handle_li) = extract_pk_point_handle_li(
-    &plan_ref, &[fast.filter], fast.store.meta(), None, &slot, Some(ctx.stmt_now_micro),
-  ) else { return Ok(None); };
-  let [handle] = handle_li.as_slice() else { return Ok(None); };
+    &plan_ref,
+    &[fast.filter],
+    fast.store.meta(),
+    None,
+    &slot,
+    Some(ctx.stmt_now_micro),
+  ) else {
+    return Ok(None);
+  };
+  let [handle] = handle_li.as_slice() else {
+    return Ok(None);
+  };
   let exec_ctx = UpdateExecCtx {
-    engine: ctx.engine, auth: ctx.auth, bridge: None, stmt_now_micro: ctx.stmt_now_micro,
-    budget: ctx.budget, lock_timeout_ms: ctx.lock_timeout_ms, abort: ctx.abort,
-    effect: effect_cell.as_deref(), stale_schema: ctx.stale_schema,
+    engine: ctx.engine,
+    auth: ctx.auth,
+    bridge: None,
+    stmt_now_micro: ctx.stmt_now_micro,
+    budget: ctx.budget,
+    lock_timeout_ms: ctx.lock_timeout_ms,
+    abort: ctx.abort,
+    effect: effect_cell.as_deref(),
+    stale_schema: ctx.stale_schema,
   };
   let key = fast.store.row_key(handle);
   let backend = ctx.engine.kv_backend();
@@ -420,11 +485,15 @@ pub(crate) async fn execute_point_update_autocommit<B: KvClient>(
   let (tso_res, get_res) = join2(
     backend.tso(),
     backend.get(GetReq {
-      key_li: vec![key.clone()], ts: u64::MAX, mode: ReadMode::Leader,
-      budget: ctx.budget, now: Instant::now(),
+      key_li: vec![key.clone()],
+      ts: u64::MAX,
+      mode: ReadMode::Leader,
+      budget: ctx.budget,
+      now: Instant::now(),
       request_source: Some(KeyspaceCodec::SOURCE_OLTP_HIGH.into()),
     }),
-  ).await;
+  )
+  .await;
   let raw = match get_res {
     Ok(raw_li) => match raw_li.into_iter().next().flatten() {
       Some(raw) => raw,
@@ -436,31 +505,70 @@ pub(crate) async fn execute_point_update_autocommit<B: KvClient>(
       let reuse_ts = matches!(err, KvError::KeyLocked(_))
         .then(|| tso_res.ok().filter(|&ts| ts != 0))
         .flatten();
-      return execute_update_pessimistic(&exec_ctx, fast, &plan_ref, &slot, handle, (fence.fence, reuse_ts)).await;
+      return execute_update_pessimistic(
+        &exec_ctx,
+        fast,
+        &plan_ref,
+        &slot,
+        handle,
+        (fence.fence, reuse_ts),
+      )
+      .await;
     }
     Err(err) => return Err(store_error_diag(err.into())),
   };
   let start_ts = tso_res.map_err(|err| store_error_diag(err.into()))?;
   let aad = RowKeyAad::new(keyspace_id, &key);
-  let row_val_li = fast.store.decode_projected(&raw, &fast.projection, aad).map_err(store_error_diag)?;
+  let row_val_li = fast
+    .store
+    .decode_projected(&raw, &fast.projection, aad)
+    .map_err(store_error_diag)?;
   let Some(new_value_li) = apply_assignments(&exec_ctx, fast, &plan_ref, &slot, row_val_li)? else {
     return Ok(Some(PointUpdateOutcome::none(true)));
   };
-  mark_non_finite_numeric_if_needed(ctx.engine, fast.store.meta(), &new_value_li, ctx.budget).await?;
+  mark_non_finite_numeric_if_needed(ctx.engine, fast.store.meta(), &new_value_li, ctx.budget)
+    .await?;
   let cfg = SqlTxnCfg::new()
-    .with_budget(ctx.budget).with_isolation(IsolationLevel::ReadCommitted)
-    .with_lock_wait_ms(ctx.lock_timeout_ms).with_rc_check_ts(ctx.engine.runtime.enable_rc_check_ts)
+    .with_budget(ctx.budget)
+    .with_isolation(IsolationLevel::ReadCommitted)
+    .with_lock_wait_ms(ctx.lock_timeout_ms)
+    .with_rc_check_ts(ctx.engine.runtime.enable_rc_check_ts)
     .with_owner(ctx.auth.user_id.map(UserId::get));
   let mut txn = SqlTxn::begin_with_start_ts(ctx.engine.backend.clone(), cfg, start_ts)
-    .await.map_err(store_error_diag)?;
+    .await
+    .map_err(store_error_diag)?;
   ctx.engine.attach_schema_validator(&mut txn);
-  ctx.engine.attach_txid_allocator(&mut txn, ctx.auth.org_id, ctx.auth.db_id);
+  ctx
+    .engine
+    .attach_txid_allocator(&mut txn, ctx.auth.org_id, ctx.auth.db_id);
   txn.set_budget(ctx.budget);
   txn.set_lock_wait_ms(ctx.lock_timeout_ms);
-  if fence.armed && let Some(schema_fence) = fence.fence { txn.set_schema_fence(schema_fence); }
-  match finish_optimistic_update(&exec_ctx, fast, &mut txn, (handle, &new_value_li, &raw), fence).await? {
+  if fence.armed
+    && let Some(schema_fence) = fence.fence
+  {
+    txn.set_schema_fence(schema_fence);
+  }
+  match finish_optimistic_update(
+    &exec_ctx,
+    fast,
+    &mut txn,
+    (handle, &new_value_li, &raw),
+    fence,
+  )
+  .await?
+  {
     Some(out) => Ok(Some(out)),
-    None => execute_update_pessimistic(&exec_ctx, fast, &plan_ref, &slot, handle, (fence.fence, None)).await,
+    None => {
+      execute_update_pessimistic(
+        &exec_ctx,
+        fast,
+        &plan_ref,
+        &slot,
+        handle,
+        (fence.fence, None),
+      )
+      .await
+    }
   }
 }
 
@@ -476,23 +584,43 @@ pub(crate) async fn execute_point_update_fast<B: KvClient>(
   check_abort(ctx.abort)?;
   // A staged GUC write must reach the transaction before its commit, so the
   // generic path owns that ordering.
-  if !ctx.guc_update_li.borrow().is_empty() { return Ok(None); }
+  if !ctx.guc_update_li.borrow().is_empty() {
+    return Ok(None);
+  }
   super::analyze::check_one_table_priv_in(
-    ctx.engine, ctx.auth, ctx.catalog.as_deref(), fast.store.meta(), PRIV_UPDATE | PRIV_SELECT, ctx.backend_pid,
+    ctx.engine,
+    ctx.auth,
+    ctx.catalog.as_deref(),
+    fast.store.meta(),
+    PRIV_UPDATE | PRIV_SELECT,
+    ctx.backend_pid,
   )?;
   let plan_ref = PlanIr::as_ref(plan);
   let effect = fast.needs_effect.then(|| Rc::clone(&ctx.effect));
   let slot = build_slot(fast.has_param, param_li, effect);
   let Some(handle_li) = extract_pk_point_handle_li(
-    &plan_ref, &[fast.filter], fast.store.meta(), None, &slot, Some(ctx.stmt_now_micro),
+    &plan_ref,
+    &[fast.filter],
+    fast.store.meta(),
+    None,
+    &slot,
+    Some(ctx.stmt_now_micro),
   ) else {
     return Ok(None);
   };
-  let [handle] = handle_li.as_slice() else { return Ok(None); };
+  let [handle] = handle_li.as_slice() else {
+    return Ok(None);
+  };
   let exec_ctx = UpdateExecCtx {
-    engine: ctx.engine, auth: ctx.auth, bridge: Some(ctx), stmt_now_micro: ctx.stmt_now_micro,
-    budget: ctx.budget, lock_timeout_ms: ctx.lock_timeout_ms, abort: ctx.abort,
-    effect: fast.needs_effect.then_some(ctx.effect.as_ref()), stale_schema: &ctx.stale_schema,
+    engine: ctx.engine,
+    auth: ctx.auth,
+    bridge: Some(ctx),
+    stmt_now_micro: ctx.stmt_now_micro,
+    budget: ctx.budget,
+    lock_timeout_ms: ctx.lock_timeout_ms,
+    abort: ctx.abort,
+    effect: fast.needs_effect.then_some(ctx.effect.as_ref()),
+    stale_schema: &ctx.stale_schema,
   };
   if explicit {
     execute_update_locked(ctx, &exec_ctx, fast, &plan_ref, &slot, handle).await
@@ -510,21 +638,36 @@ async fn execute_update_locked<B: KvClient>(
   handle: &Handle,
 ) -> PgResult<Option<PointUpdateOutcome>> {
   let mut txn = ctx.txn.lock().await;
-  if !txn.isolation().is_read_committed() { return Ok(None); }
+  if !txn.isolation().is_read_committed() {
+    return Ok(None);
+  }
   let key = fast.store.row_key(handle);
   let keyspace_id = txn.keyspace_id();
-  let Some(raw) = txn.get_for_update_row(&key, StoreLockStrength::Update, LockWait::Block)
-    .await.map_err(store_error_diag)?
+  let Some(raw) = txn
+    .get_for_update_row(&key, StoreLockStrength::Update, LockWait::Block)
+    .await
+    .map_err(store_error_diag)?
   else {
     return Ok(Some(PointUpdateOutcome::none(false)));
   };
   let aad = RowKeyAad::new(keyspace_id, &key);
-  let row_val_li = fast.store.decode_projected(&raw, &fast.projection, aad).map_err(store_error_diag)?;
+  let row_val_li = fast
+    .store
+    .decode_projected(&raw, &fast.projection, aad)
+    .map_err(store_error_diag)?;
   let Some(new_value_li) = apply_assignments(exec_ctx, fast, plan_ref, slot, row_val_li)? else {
     return Ok(Some(PointUpdateOutcome::none(false)));
   };
-  mark_non_finite_numeric_if_needed(exec_ctx.engine, fast.store.meta(), &new_value_li, exec_ctx.budget).await?;
-  apply_store_update(&fast.store, &mut txn, handle, &new_value_li, &raw).await.map_err(store_error_diag)?;
+  mark_non_finite_numeric_if_needed(
+    exec_ctx.engine,
+    fast.store.meta(),
+    &new_value_li,
+    exec_ctx.budget,
+  )
+  .await?;
+  apply_store_update(&fast.store, &mut txn, handle, &new_value_li, &raw)
+    .await
+    .map_err(store_error_diag)?;
   Ok(Some(PointUpdateOutcome::one(false)))
 }
 /// Reads without a lock, writes the row and commits with one-phase commit.
@@ -536,9 +679,13 @@ async fn execute_update_optimistic<B: KvClient>(
   handle: &Handle,
   fence: FastFence,
 ) -> PgResult<Option<PointUpdateOutcome>> {
-  let Some(ctx) = exec_ctx.bridge else { return Ok(None); };
+  let Some(ctx) = exec_ctx.bridge else {
+    return Ok(None);
+  };
   let mut txn = ctx.txn.lock().await;
-  if !txn.isolation().is_read_committed() { return Ok(None); }
+  if !txn.isolation().is_read_committed() {
+    return Ok(None);
+  }
   let key = fast.store.row_key(handle);
   let keyspace_id = txn.keyspace_id();
   let raw = match txn.get(&key).await {
@@ -546,18 +693,45 @@ async fn execute_update_optimistic<B: KvClient>(
     Err(err) if is_fast_update_retryable(&err) => {
       let _ = txn.rollback().await;
       drop(txn);
-      return execute_update_pessimistic(exec_ctx, fast, plan_ref, slot, handle, (fence.fence, None)).await;
+      return execute_update_pessimistic(
+        exec_ctx,
+        fast,
+        plan_ref,
+        slot,
+        handle,
+        (fence.fence, None),
+      )
+      .await;
     }
     Err(err) => return Err(store_error_diag(err)),
   };
-  let Some(raw) = raw else { return Ok(Some(PointUpdateOutcome::none(false))); };
+  let Some(raw) = raw else {
+    return Ok(Some(PointUpdateOutcome::none(false)));
+  };
   let aad = RowKeyAad::new(keyspace_id, &key);
-  let row_val_li = fast.store.decode_projected(&raw, &fast.projection, aad).map_err(store_error_diag)?;
+  let row_val_li = fast
+    .store
+    .decode_projected(&raw, &fast.projection, aad)
+    .map_err(store_error_diag)?;
   let Some(new_value_li) = apply_assignments(exec_ctx, fast, plan_ref, slot, row_val_li)? else {
     return Ok(Some(PointUpdateOutcome::none(false)));
   };
-  mark_non_finite_numeric_if_needed(exec_ctx.engine, fast.store.meta(), &new_value_li, exec_ctx.budget).await?;
-  match finish_optimistic_update(exec_ctx, fast, &mut txn, (handle, &new_value_li, &raw), fence).await? {
+  mark_non_finite_numeric_if_needed(
+    exec_ctx.engine,
+    fast.store.meta(),
+    &new_value_li,
+    exec_ctx.budget,
+  )
+  .await?;
+  match finish_optimistic_update(
+    exec_ctx,
+    fast,
+    &mut txn,
+    (handle, &new_value_li, &raw),
+    fence,
+  )
+  .await?
+  {
     Some(out) => Ok(Some(out)),
     None => {
       drop(txn);
@@ -577,7 +751,9 @@ async fn execute_update_pessimistic<B: KvClient>(
   let (schema_fence, mut initial_start_ts) = init;
   let key = fast.store.row_key(handle);
   let retry_budget = if ctx.budget.lock_deadline.is_none() && ctx.lock_timeout_ms != 0 {
-    ctx.budget.with_lock_deadline(Instant::now().checked_add(Duration::from_millis(ctx.lock_timeout_ms)))
+    ctx
+      .budget
+      .with_lock_deadline(Instant::now().checked_add(Duration::from_millis(ctx.lock_timeout_ms)))
   } else {
     ctx.budget
   };
@@ -595,8 +771,13 @@ async fn execute_update_pessimistic<B: KvClient>(
     let mut txn = begin_fast_txn(ctx, retry_budget, initial_start_ts.take()).await?;
     txn.set_budget(retry_budget);
     txn.set_lock_wait_ms(ctx.lock_timeout_ms);
-    if fence_armed && let Some(fence) = schema_fence { txn.set_schema_fence(fence); }
-    let raw = match txn.get_for_update_row(&key, StoreLockStrength::Update, LockWait::Block).await {
+    if fence_armed && let Some(fence) = schema_fence {
+      txn.set_schema_fence(fence);
+    }
+    let raw = match txn
+      .get_for_update_row(&key, StoreLockStrength::Update, LockWait::Block)
+      .await
+    {
       Ok(Some(raw)) => raw,
       Ok(None) => {
         let _ = txn.rollback().await;
@@ -632,7 +813,10 @@ async fn execute_update_pessimistic<B: KvClient>(
         return Err(err);
       }
     };
-    if let Err(err) = mark_non_finite_numeric_if_needed(ctx.engine, fast.store.meta(), &new_value_li, ctx.budget).await {
+    if let Err(err) =
+      mark_non_finite_numeric_if_needed(ctx.engine, fast.store.meta(), &new_value_li, ctx.budget)
+        .await
+    {
       let _ = txn.rollback().await;
       return Err(err);
     }
@@ -651,9 +835,13 @@ async fn execute_update_pessimistic<B: KvClient>(
     }
     match txn.commit().await {
       Ok(outcome) => {
-        ctx.engine.record_txn_usage(&outcome.usage, ctx.auth, outcome.commit_ts);
+        ctx
+          .engine
+          .record_txn_usage(&outcome.usage, ctx.auth, outcome.commit_ts);
         if fence_armed && let Some(fence) = schema_fence {
-          ctx.engine.record_schema_fence_verified(&fence, Instant::now());
+          ctx
+            .engine
+            .record_schema_fence_verified(&fence, Instant::now());
         }
         return Ok(Some(PointUpdateOutcome::one(true)));
       }
@@ -665,7 +853,9 @@ async fn execute_update_pessimistic<B: KvClient>(
       }
       Err(err) => {
         let _ = txn.rollback().await;
-        if is_schema_fence_err(&err) { ctx.stale_schema.set(true); }
+        if is_schema_fence_err(&err) {
+          ctx.stale_schema.set(true);
+        }
         return Err(store_error_diag(err));
       }
     }
@@ -677,15 +867,22 @@ async fn begin_fast_txn<B: KvClient>(
   budget: TimeoutBudget,
   start_ts: Option<u64>,
 ) -> PgResult<SqlTxn<B>> {
-  let cfg = SqlTxnCfg::new().with_budget(budget).with_isolation(IsolationLevel::ReadCommitted)
-    .with_lock_wait_ms(ctx.lock_timeout_ms).with_rc_check_ts(ctx.engine.runtime.enable_rc_check_ts)
-    .with_owner(ctx.auth.user_id.map(UserId::get)).pessimistic();
+  let cfg = SqlTxnCfg::new()
+    .with_budget(budget)
+    .with_isolation(IsolationLevel::ReadCommitted)
+    .with_lock_wait_ms(ctx.lock_timeout_ms)
+    .with_rc_check_ts(ctx.engine.runtime.enable_rc_check_ts)
+    .with_owner(ctx.auth.user_id.map(UserId::get))
+    .pessimistic();
   let mut txn = match start_ts {
     Some(ts) => SqlTxn::begin_with_start_ts(ctx.engine.backend.clone(), cfg, ts).await,
     None => SqlTxn::begin(ctx.engine.backend.clone(), cfg).await,
-  }.map_err(store_error_diag)?;
+  }
+  .map_err(store_error_diag)?;
   ctx.engine.attach_schema_validator(&mut txn);
-  ctx.engine.attach_txid_allocator(&mut txn, ctx.auth.org_id, ctx.auth.db_id);
+  ctx
+    .engine
+    .attach_txid_allocator(&mut txn, ctx.auth.org_id, ctx.auth.db_id);
   txn.pin_autocommit_snapshot().map_err(store_error_diag)?;
   Ok(txn)
 }
@@ -698,7 +895,10 @@ fn apply_assignments<B: KvClient>(
   mut row_val_li: Vec<OwnedDatum>,
 ) -> PgResult<Option<RowValueLi>> {
   let env: EvalEnv<'_, NoSysView> = EvalEnv {
-    host: None, policy: dialect_policy::<PgDialect>(), now_micro: Some(ctx.stmt_now_micro), effect: ctx.effect,
+    host: None,
+    policy: dialect_policy::<PgDialect>(),
+    now_micro: Some(ctx.stmt_now_micro),
+    effect: ctx.effect,
   };
   if !predicate_holds_env(plan_ref, fast.filter, &row_val_li, slot, env).map_err(exec_diag)? {
     return Ok(None);
@@ -706,12 +906,17 @@ fn apply_assignments<B: KvClient>(
   let meta = fast.store.meta();
   let mut assign_li: Vec<(usize, OwnedDatum)> = Vec::with_capacity(fast.assignment_li.len());
   for (assignment, &slot_idx) in fast.assignment_li.iter().zip(&fast.assign_slot_li) {
-    let value = eval_expr_env(plan_ref, assignment.value, &row_val_li, slot, env).map_err(exec_diag)?;
-    let col_meta = meta.column(assignment.col_id).ok_or_else(|| internal("assignment column is missing"))?;
+    let value =
+      eval_expr_env(plan_ref, assignment.value, &row_val_li, slot, env).map_err(exec_diag)?;
+    let col_meta = meta
+      .column(assignment.col_id)
+      .ok_or_else(|| internal("assignment column is missing"))?;
     assign_li.push((slot_idx, coerce_for_column(col_meta, value)?));
   }
   for (slot_idx, value) in assign_li {
-    if let Some(cell) = row_val_li.get_mut(slot_idx) { *cell = value; }
+    if let Some(cell) = row_val_li.get_mut(slot_idx) {
+      *cell = value;
+    }
   }
   let new_value_li: RowValueLi = fast.projection.iter().copied().zip(row_val_li).collect();
   match ctx.bridge {
@@ -724,11 +929,18 @@ fn apply_assignments<B: KvClient>(
 fn check_enum_label(item: &EnumTypeMeta, value: &OwnedDatum) -> PgResult<()> {
   match value {
     OwnedDatum::Text(text) if !item.has_label(text.as_str()) => Err(pg_error(
-      "22P02", format!("invalid input value for enum {}: \"{}\"", item.name.as_str(), text.as_str()),
+      "22P02",
+      format!(
+        "invalid input value for enum {}: \"{}\"",
+        item.name.as_str(),
+        text.as_str()
+      ),
     )),
     OwnedDatum::Array(array) => {
       let raw = array.as_ref();
-      for index in 0..raw.len() { check_enum_label(item, &raw.get_owned(index).unwrap_or(OwnedDatum::Null))?; }
+      for index in 0..raw.len() {
+        check_enum_label(item, &raw.get_owned(index).unwrap_or(OwnedDatum::Null))?;
+      }
       Ok(())
     }
     _ => Ok(()),
@@ -741,11 +953,18 @@ fn validate_fast_update_row_direct<B: KvClient>(
   table: &TableMeta,
   row: &[(ColId, OwnedDatum)],
 ) -> PgResult<()> {
-  let has_enum = table.column_li.iter().any(|col| col.enum_type_oid.is_some());
+  let has_enum = table
+    .column_li
+    .iter()
+    .any(|col| col.enum_type_oid.is_some());
   let dir = has_enum.then(|| engine.catalog.dir.borrow());
   for (col_id, value) in row {
-    let Some(column) = table.column(*col_id) else { continue; };
-    if column.dropped { continue; }
+    let Some(column) = table.column(*col_id) else {
+      continue;
+    };
+    if column.dropped {
+      continue;
+    }
     if let Some(dir) = dir.as_deref()
       && let Some(oid) = column.enum_type_oid
       && let Some(item) = dir.enum_by_oid(auth.org_id, auth.db_id, oid)
@@ -754,20 +973,41 @@ fn validate_fast_update_row_direct<B: KvClient>(
     }
     if column.not_null && value.is_null() {
       return Err(Box::new(
-        PgDiag::new(SQLSTATE_NOT_NULL_VIOLATION, format!("null value in column \"{}\" violates not-null constraint", column.name.as_str()))
-          .with_table(table.name.as_str()).with_column(column.name.as_str()),
+        PgDiag::new(
+          SQLSTATE_NOT_NULL_VIOLATION,
+          format!(
+            "null value in column \"{}\" violates not-null constraint",
+            column.name.as_str()
+          ),
+        )
+        .with_table(table.name.as_str())
+        .with_column(column.name.as_str()),
       ));
     }
   }
   for constraint in &table.constraint_li {
-    if constraint.kind != ConstraintKind::NotNull { continue; }
+    if constraint.kind != ConstraintKind::NotNull {
+      continue;
+    }
     for cid in &constraint.col_li {
-      let Some((_, value)) = row.iter().find(|(col, _)| col == cid) else { continue; };
-      let Some(column) = table.column(*cid) else { continue; };
+      let Some((_, value)) = row.iter().find(|(col, _)| col == cid) else {
+        continue;
+      };
+      let Some(column) = table.column(*cid) else {
+        continue;
+      };
       if !column.dropped && value.is_null() {
         return Err(Box::new(
-          PgDiag::new(SQLSTATE_NOT_NULL_VIOLATION, format!("null value in column \"{}\" violates not-null constraint", column.name.as_str()))
-            .with_table(table.name.as_str()).with_column(column.name.as_str()).with_constraint(constraint.name.as_str()),
+          PgDiag::new(
+            SQLSTATE_NOT_NULL_VIOLATION,
+            format!(
+              "null value in column \"{}\" violates not-null constraint",
+              column.name.as_str()
+            ),
+          )
+          .with_table(table.name.as_str())
+          .with_column(column.name.as_str())
+          .with_constraint(constraint.name.as_str()),
         ));
       }
     }
@@ -781,12 +1021,22 @@ async fn mark_non_finite_numeric_if_needed<B: KvClient>(
   new_value_li: &[(ColId, OwnedDatum)],
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let dirty_col_li: Vec<ColId> = new_value_li.iter().filter_map(|(col_id, datum)| {
-    let col = meta.column(*col_id)?;
-    (col.pg_type == SqlType::Numeric && !col.has_non_finite_numeric
-      && matches!(datum, OwnedDatum::Numeric(dec) if !dec.is_finite())).then_some(*col_id)
-  }).collect();
-  if dirty_col_li.is_empty() { return Ok(()); }
-  engine.mark_columns_non_finite_numeric(meta, &dirty_col_li, budget).await.map_err(store_diag)?;
+  let dirty_col_li: Vec<ColId> = new_value_li
+    .iter()
+    .filter_map(|(col_id, datum)| {
+      let col = meta.column(*col_id)?;
+      (col.pg_type == SqlType::Numeric
+        && !col.has_non_finite_numeric
+        && matches!(datum, OwnedDatum::Numeric(dec) if !dec.is_finite()))
+      .then_some(*col_id)
+    })
+    .collect();
+  if dirty_col_li.is_empty() {
+    return Ok(());
+  }
+  engine
+    .mark_columns_non_finite_numeric(meta, &dirty_col_li, budget)
+    .await
+    .map_err(store_diag)?;
   Ok(())
 }

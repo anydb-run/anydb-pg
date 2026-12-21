@@ -82,11 +82,7 @@ fn col(name: &str, key: bool) -> InboundColumn {
 }
 
 fn relation(rel_id: u32, table: &str, with_generated: bool) -> InboundRelation {
-  let mut col_li = vec![
-    col("id", true),
-    col("a", false),
-    col("c", false),
-  ];
+  let mut col_li = vec![col("id", true), col("a", false), col("c", false)];
   if with_generated {
     col_li.push(col("b", false));
   }
@@ -135,10 +131,7 @@ fn cell_txt(row: &[Option<Vec<u8>>], idx: usize) -> String {
     .unwrap_or_default()
 }
 
-async fn single_cell(
-  fx: &mut Fixture,
-  sql: &str,
-) -> Result<String, Box<dyn error::Error>> {
+async fn single_cell(fx: &mut Fixture, sql: &str) -> Result<String, Box<dyn error::Error>> {
   let rows = run_sql(&mut fx.session, sql).await?;
   Ok(cell_txt(&rows[0], 0))
 }
@@ -206,11 +199,7 @@ fn replicated_insert_and_update_recompute_stored_generated_column() -> TestResul
     );
     sink.begin(5).await?;
     sink
-      .update(
-        &rel_with_gen,
-        Some(&row(&[2])),
-        &row(&[2, 8, 1, 999]),
-      )
+      .update(&rel_with_gen, Some(&row(&[2])), &row(&[2, 8, 1, 999]))
       .await?;
     sink.commit(0x14).await?;
     assert_eq!(

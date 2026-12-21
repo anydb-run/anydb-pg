@@ -184,13 +184,7 @@ pub(super) async fn bump_table_version<B: KvClient>(
     .tier2
     .part_snapshot_for_table(auth.org_id, auth.db_id, table_id.get());
   engine
-    .persist_table_meta_with_part(
-      auth.org_id,
-      auth.db_id,
-      &meta,
-      part_entry.as_ref(),
-      budget,
-    )
+    .persist_table_meta_with_part(auth.org_id, auth.db_id, &meta, part_entry.as_ref(), budget)
     .await
     .map_err(store_diag)?;
   if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(

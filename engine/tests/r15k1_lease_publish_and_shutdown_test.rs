@@ -159,10 +159,18 @@ impl KvTxnRpc for SharedClient {
     self.lock_client()?.as_client()?.pessimistic_lock(req).await
   }
   async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.lock_client()?.as_client()?.pessimistic_rollback(req).await
+    self
+      .lock_client()?
+      .as_client()?
+      .pessimistic_rollback(req)
+      .await
   }
   async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.lock_client()?.as_client()?.check_secondary_lock(req).await
+    self
+      .lock_client()?
+      .as_client()?
+      .check_secondary_lock(req)
+      .await
   }
   async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
     self.lock_client()?.as_client()?.check_txn_status(req).await
@@ -203,13 +211,28 @@ impl KvClient for SharedClient {
     self.lock_client()?.as_client()?.scan_reverse(req).await
   }
   async fn scan_byte(&self, req: ScanReq, byte_max: usize) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.lock_client()?.as_client()?.scan_byte(req, byte_max).await
+    self
+      .lock_client()?
+      .as_client()?
+      .scan_byte(req, byte_max)
+      .await
   }
   async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
     self.lock_client()?.as_client()?.scan_lock(req).await
   }
-  async fn get_store_safe_ts(&self, s: u64, b: &[u8], e: &[u8], bg: TimeoutBudget, now: Instant) -> KvResult<u64> {
-    self.lock_client()?.as_client()?.get_store_safe_ts(s, b, e, bg, now).await
+  async fn get_store_safe_ts(
+    &self,
+    s: u64,
+    b: &[u8],
+    e: &[u8],
+    bg: TimeoutBudget,
+    now: Instant,
+  ) -> KvResult<u64> {
+    self
+      .lock_client()?
+      .as_client()?
+      .get_store_safe_ts(s, b, e, bg, now)
+      .await
   }
   async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
     self.lock_client()?.as_client()?.coprocessor(req).await
@@ -218,7 +241,11 @@ impl KvClient for SharedClient {
     self.lock_client()?.as_client()?.destroy_range(req).await
   }
   fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.lock_client().ok().and_then(|g| g.as_client().ok().map(|c| c.route(start, end))).unwrap_or_default()
+    self
+      .lock_client()
+      .ok()
+      .and_then(|g| g.as_client().ok().map(|c| c.route(start, end)))
+      .unwrap_or_default()
   }
   fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
     WINDOW_LI.with(|cell| {
@@ -235,27 +262,62 @@ impl KvClient for SharedClient {
     self
       .lock_client()
       .ok()
-      .and_then(|g| g.as_client().ok().map(|c| c.route_prefix(start, end, max_region)))
+      .and_then(|g| {
+        g.as_client()
+          .ok()
+          .map(|c| c.route_prefix(start, end, max_region))
+      })
       .unwrap_or_default()
   }
   fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
     self
       .lock_client()
       .ok()
-      .and_then(|g| g.as_client().ok().map(|c| c.route_suffix(lower, upper, max_region)))
+      .and_then(|g| {
+        g.as_client()
+          .ok()
+          .map(|c| c.route_suffix(lower, upper, max_region))
+      })
       .unwrap_or_default()
   }
-  async fn warm_prefix(&self, start: &[u8], end: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.lock_client()?.as_client()?.warm_prefix(start, end, max_region, budget).await
+  async fn warm_prefix(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self
+      .lock_client()?
+      .as_client()?
+      .warm_prefix(start, end, max_region, budget)
+      .await
   }
-  async fn warm_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize, budget: TimeoutBudget) -> KvResult<()> {
-    self.lock_client()?.as_client()?.warm_suffix(lower, upper, max_region, budget).await
+  async fn warm_suffix(
+    &self,
+    lower: &[u8],
+    upper: &[u8],
+    max_region: usize,
+    budget: TimeoutBudget,
+  ) -> KvResult<()> {
+    self
+      .lock_client()?
+      .as_client()?
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.lock_client().ok().and_then(|g| g.as_client().ok().and_then(|c| c.region_cnt(key_li)))
+    self
+      .lock_client()
+      .ok()
+      .and_then(|g| g.as_client().ok().and_then(|c| c.region_cnt(key_li)))
   }
   async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.lock_client()?.as_client()?.warm_region_cnt(key_li).await
+    self
+      .lock_client()?
+      .as_client()?
+      .warm_region_cnt(key_li)
+      .await
   }
 }
 
@@ -269,7 +331,11 @@ impl CdcFeedSpi for SharedCdcFeed {
 }
 
 impl CdcOpen<SharedClient> for SharedCdcFeed {
-  fn open(_client: &SharedClient, _keyspace: &KeyspaceCodec, _cfg: PipelineCfg) -> RuntimeResult<RuntimeCdcFeed<Self>> {
+  fn open(
+    _client: &SharedClient,
+    _keyspace: &KeyspaceCodec,
+    _cfg: PipelineCfg,
+  ) -> RuntimeResult<RuntimeCdcFeed<Self>> {
     Ok(RuntimeCdcFeed::new(Self))
   }
 }
@@ -295,7 +361,11 @@ async fn seed_table<B: KvClient>(
     .map_err(|err| err.to_string())?;
   let identity = auth_lookup(org, db, role).identity;
   let mut session = EmbedSqlSession::new(Rc::clone(engine), identity.clone());
-  exec(&mut session, &format!("CREATE TABLE {table_name} (id int8 PRIMARY KEY)")).await?;
+  exec(
+    &mut session,
+    &format!("CREATE TABLE {table_name} (id int8 PRIMARY KEY)"),
+  )
+  .await?;
   Ok((session, identity))
 }
 
@@ -336,7 +406,9 @@ where
       plugin_set: &plugin_set,
       boot: move |cfg, _core| {
         let client = shared.clone();
-        async move { EngineCtx::from_backend_with_wake(client, &cfg, node_id, Rc::new(MeshLockWake::new()?)) }
+        async move {
+          EngineCtx::from_backend_with_wake(client, &cfg, node_id, Rc::new(MeshLockWake::new()?))
+        }
       },
     },
     stop_rx,
@@ -346,7 +418,11 @@ where
   Ok(())
 }
 
-fn boot_local(cluster: &MockCluster, cfg: &AnyDbConfig, node_id: u32) -> RuntimeResult<EngineCtx<MockTiKvClient>> {
+fn boot_local(
+  cluster: &MockCluster,
+  cfg: &AnyDbConfig,
+  node_id: u32,
+) -> RuntimeResult<EngineCtx<MockTiKvClient>> {
   let codec = support::resolve_keyspace(cluster, cfg)?;
   let client = MockTiKvClient::new(cluster.clone(), codec);
   EngineCtx::from_backend_with_wake(client, cfg, node_id, Rc::new(MeshLockWake::new()?))
@@ -378,75 +454,82 @@ fn closed_report_channel_aborts_serializable_publish_without_mutating_lease() ->
     shared,
     &stop_rx,
     move |_core, engine, _| {
-    let hand_rx = hand_rx.clone();
-    let check = check.clone();
-    async move {
-      let stop_tx = hand_rx
-        .recv()
-        .await
-        .map_err(|_| String::from("stop sender handoff closed"))?;
-      let (mut session, identity) =
-        seed_table(&engine, "r15k1_closed", "r15k1_closed_db", "r15k1_closed_t").await?;
-      exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
-      exec(&mut session, "SELECT id FROM r15k1_closed_t").await?;
-      exec(&mut session, "COMMIT").await?;
+      let hand_rx = hand_rx.clone();
+      let check = check.clone();
+      async move {
+        let stop_tx = hand_rx
+          .recv()
+          .await
+          .map_err(|_| String::from("stop sender handoff closed"))?;
+        let (mut session, identity) =
+          seed_table(&engine, "r15k1_closed", "r15k1_closed_db", "r15k1_closed_t").await?;
+        exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
+        exec(&mut session, "SELECT id FROM r15k1_closed_t").await?;
+        exec(&mut session, "COMMIT").await?;
 
-      // Stop Infra and wait until the lease is released, proving `report_rx` was dropped.
-      drop(stop_tx);
-      let catalog = Catalog::new(check).map_err(|err| err.to_string())?;
-      let mut released = false;
-      for _ in 0..100 {
-        if catalog
+        // Stop Infra and wait until the lease is released, proving `report_rx` was dropped.
+        drop(stop_tx);
+        let catalog = Catalog::new(check).map_err(|err| err.to_string())?;
+        let mut released = false;
+        for _ in 0..100 {
+          if catalog
+            .get_node_lease(u64::from(node_id), TimeoutBudget::empty())
+            .await
+            .map_err(|err| err.to_string())?
+            .is_none()
+          {
+            released = true;
+            break;
+          }
+          sleep(Duration::from_millis(5)).await;
+        }
+        if !released {
+          return Err(String::from(
+            "Infra core did not release node lease on stop",
+          ));
+        }
+
+        let sentinel = NodeLease {
+          node_id: NodeId::new(u64::from(node_id))
+            .ok_or_else(|| String::from("invalid node id"))?,
+          owner_id: LeaseOwnerId::generate().map_err(|err| err.to_string())?,
+          expire_ts_ms: 0,
+          applied_control_ts: 999,
+          oldest_active_start_ts: 12_345,
+        };
+        let _ = catalog
+          .acquire_node_lease(sentinel, LEASE_TTL_MS, TimeoutBudget::empty())
+          .await
+          .map_err(|err| err.to_string())?;
+
+        let mut failing = EmbedSqlSession::new(Rc::clone(&engine), identity);
+        let begin_ok = exec(&mut failing, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+          .await
+          .is_ok();
+        let select_ok = begin_ok
+          && exec(&mut failing, "SELECT id FROM r15k1_closed_t")
+            .await
+            .is_ok();
+        if select_ok {
+          return Err(String::from(
+            "expected closed report channel to fail serializable snapshot attach",
+          ));
+        }
+        let stored = catalog
           .get_node_lease(u64::from(node_id), TimeoutBudget::empty())
           .await
           .map_err(|err| err.to_string())?
-          .is_none()
-        {
-          released = true;
-          break;
+          .ok_or_else(|| String::from("sentinel node lease disappeared"))?;
+        if stored.applied_control_ts != 999 || stored.oldest_active_start_ts != 12_345 {
+          return Err(format!(
+            "sentinel node lease was modified: applied={}, oldest={}",
+            stored.applied_control_ts, stored.oldest_active_start_ts
+          ));
         }
-        sleep(Duration::from_millis(5)).await;
+        Ok(())
       }
-      if !released {
-        return Err(String::from("Infra core did not release node lease on stop"));
-      }
-
-      let sentinel = NodeLease {
-        node_id: NodeId::new(u64::from(node_id)).ok_or_else(|| String::from("invalid node id"))?,
-        owner_id: LeaseOwnerId::generate().map_err(|err| err.to_string())?,
-        expire_ts_ms: 0,
-        applied_control_ts: 999,
-        oldest_active_start_ts: 12_345,
-      };
-      let _ = catalog
-        .acquire_node_lease(sentinel, LEASE_TTL_MS, TimeoutBudget::empty())
-        .await
-        .map_err(|err| err.to_string())?;
-
-      let mut failing = EmbedSqlSession::new(Rc::clone(&engine), identity);
-      let begin_ok = exec(&mut failing, "BEGIN ISOLATION LEVEL SERIALIZABLE")
-        .await
-        .is_ok();
-      let select_ok = begin_ok && exec(&mut failing, "SELECT id FROM r15k1_closed_t").await.is_ok();
-      if select_ok {
-        return Err(String::from(
-          "expected closed report channel to fail serializable snapshot attach",
-        ));
-      }
-      let stored = catalog
-        .get_node_lease(u64::from(node_id), TimeoutBudget::empty())
-        .await
-        .map_err(|err| err.to_string())?
-        .ok_or_else(|| String::from("sentinel node lease disappeared"))?;
-      if stored.applied_control_ts != 999 || stored.oldest_active_start_ts != 12_345 {
-        return Err(format!(
-          "sentinel node lease was modified: applied={}, oldest={}",
-          stored.applied_control_ts, stored.oldest_active_start_ts
-        ));
-      }
-      Ok(())
-    }
-  })
+    },
+  )
 }
 
 #[test]
@@ -487,98 +570,109 @@ fn concurrent_workers_keep_oldest_snapshot_and_monotonic_watermark() -> TestResu
     shared,
     &stop_rx,
     move |core, engine, _| {
-    let stop_tx = stop_tx.clone();
-    let check = check.clone();
-    let w1_ready_tx = w1_ready_tx.clone();
-    let w1_ready_rx = w1_ready_rx.clone();
-    let w2_done_tx = w2_done_tx.clone();
-    let w2_done_rx = w2_done_rx.clone();
-    async move {
-      if core == 1 {
-        let (mut session, _) =
-          seed_table(&engine, "r15k1_conc_w1", "r15k1_conc_w1_db", "r15k1_conc_w1_t").await?;
-        let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
-          InvalidationKey::Org {
-            org_id: OrgId::new(1),
-          },
-          Tso::new(300),
-        ));
-        exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
-        exec(&mut session, "SELECT id FROM r15k1_conc_w1_t").await?;
-        let ts1 = engine.oldest_active_start_ts();
-        if ts1 == 0 {
-          return Err(String::from("worker 1 snapshot timestamp must be nonzero"));
-        }
-        w1_ready_tx
-          .send(ts1)
-          .await
-          .map_err(|_| String::from("failed to notify worker 2"))?;
-        w2_done_rx
-          .recv()
-          .await
-          .map_err(|_| String::from("worker 2 dropped before verification"))?;
-        exec(&mut session, "COMMIT").await?;
-        drop(stop_tx);
-        Ok(())
-      } else {
-        let ts1 = w1_ready_rx
-          .recv()
-          .await
-          .map_err(|_| String::from("worker 1 dropped before pinning snapshot"))?;
-        let (mut session, _) =
-          seed_table(&engine, "r15k1_conc_w2", "r15k1_conc_w2_db", "r15k1_conc_w2_t").await?;
-        let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
-          InvalidationKey::Org {
-            org_id: OrgId::new(1),
-          },
-          Tso::new(100),
-        ));
-        exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
-        exec(&mut session, "SELECT id FROM r15k1_conc_w2_t").await?;
+      let stop_tx = stop_tx.clone();
+      let check = check.clone();
+      let w1_ready_tx = w1_ready_tx.clone();
+      let w1_ready_rx = w1_ready_rx.clone();
+      let w2_done_tx = w2_done_tx.clone();
+      let w2_done_rx = w2_done_rx.clone();
+      async move {
+        if core == 1 {
+          let (mut session, _) = seed_table(
+            &engine,
+            "r15k1_conc_w1",
+            "r15k1_conc_w1_db",
+            "r15k1_conc_w1_t",
+          )
+          .await?;
+          let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
+            InvalidationKey::Org {
+              org_id: OrgId::new(1),
+            },
+            Tso::new(300),
+          ));
+          exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
+          exec(&mut session, "SELECT id FROM r15k1_conc_w1_t").await?;
+          let ts1 = engine.oldest_active_start_ts();
+          if ts1 == 0 {
+            return Err(String::from("worker 1 snapshot timestamp must be nonzero"));
+          }
+          w1_ready_tx
+            .send(ts1)
+            .await
+            .map_err(|_| String::from("failed to notify worker 2"))?;
+          w2_done_rx
+            .recv()
+            .await
+            .map_err(|_| String::from("worker 2 dropped before verification"))?;
+          exec(&mut session, "COMMIT").await?;
+          drop(stop_tx);
+          Ok(())
+        } else {
+          let ts1 = w1_ready_rx
+            .recv()
+            .await
+            .map_err(|_| String::from("worker 1 dropped before pinning snapshot"))?;
+          let (mut session, _) = seed_table(
+            &engine,
+            "r15k1_conc_w2",
+            "r15k1_conc_w2_db",
+            "r15k1_conc_w2_t",
+          )
+          .await?;
+          let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
+            InvalidationKey::Org {
+              org_id: OrgId::new(1),
+            },
+            Tso::new(100),
+          ));
+          exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
+          exec(&mut session, "SELECT id FROM r15k1_conc_w2_t").await?;
 
-        let catalog = Catalog::new(check).map_err(|err| err.to_string())?;
-        let first_lease = catalog
-          .get_node_lease(u64::from(node_id), TimeoutBudget::empty())
-          .await
-          .map_err(|err| err.to_string())?
-          .ok_or_else(|| String::from("node lease missing after worker 2 publish"))?;
-        if first_lease.oldest_active_start_ts != ts1 {
-          return Err(format!(
-            "worker 2 overwrote worker 1 snapshot: expected {ts1}, got {}",
-            first_lease.oldest_active_start_ts
-          ));
-        }
-        let prev = first_lease.applied_control_ts;
-        exec(&mut session, "COMMIT").await?;
+          let catalog = Catalog::new(check).map_err(|err| err.to_string())?;
+          let first_lease = catalog
+            .get_node_lease(u64::from(node_id), TimeoutBudget::empty())
+            .await
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| String::from("node lease missing after worker 2 publish"))?;
+          if first_lease.oldest_active_start_ts != ts1 {
+            return Err(format!(
+              "worker 2 overwrote worker 1 snapshot: expected {ts1}, got {}",
+              first_lease.oldest_active_start_ts
+            ));
+          }
+          let prev = first_lease.applied_control_ts;
+          exec(&mut session, "COMMIT").await?;
 
-        exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
-        exec(&mut session, "SELECT id FROM r15k1_conc_w2_t").await?;
-        let second_lease = catalog
-          .get_node_lease(u64::from(node_id), TimeoutBudget::empty())
-          .await
-          .map_err(|err| err.to_string())?
-          .ok_or_else(|| String::from("node lease missing after second publish"))?;
-        if second_lease.applied_control_ts < prev {
-          return Err(format!(
-            "applied_control_ts regressed from {prev} to {}",
-            second_lease.applied_control_ts
-          ));
+          exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
+          exec(&mut session, "SELECT id FROM r15k1_conc_w2_t").await?;
+          let second_lease = catalog
+            .get_node_lease(u64::from(node_id), TimeoutBudget::empty())
+            .await
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| String::from("node lease missing after second publish"))?;
+          if second_lease.applied_control_ts < prev {
+            return Err(format!(
+              "applied_control_ts regressed from {prev} to {}",
+              second_lease.applied_control_ts
+            ));
+          }
+          if second_lease.oldest_active_start_ts != ts1 {
+            return Err(format!(
+              "oldest_active_start_ts drifted from {ts1} to {}",
+              second_lease.oldest_active_start_ts
+            ));
+          }
+          exec(&mut session, "COMMIT").await?;
+          w2_done_tx
+            .send(())
+            .await
+            .map_err(|_| String::from("failed to notify worker 1"))?;
+          Ok(())
         }
-        if second_lease.oldest_active_start_ts != ts1 {
-          return Err(format!(
-            "oldest_active_start_ts drifted from {ts1} to {}",
-            second_lease.oldest_active_start_ts
-          ));
-        }
-        exec(&mut session, "COMMIT").await?;
-        w2_done_tx
-          .send(())
-          .await
-          .map_err(|_| String::from("failed to notify worker 1"))?;
-        Ok(())
       }
-    }
-  })
+    },
+  )
 }
 
 #[test]
@@ -642,35 +736,36 @@ fn worker_local_watermark_does_not_masquerade_as_node_watermark() -> TestResult 
     shared,
     &stop_rx,
     move |_core, engine, _| {
-    let stop_tx = stop_tx.clone();
-    let check = check.clone();
-    async move {
-      let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
-        InvalidationKey::Org {
-          org_id: OrgId::new(1),
-        },
-        Tso::new(500),
-      ));
-      let (mut session, _) = seed_table(&engine, "r15k1_wm", "r15k1_wm_db", "r15k1_wm_t").await?;
-      exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
-      exec(&mut session, "SELECT id FROM r15k1_wm_t").await?;
-      exec(&mut session, "COMMIT").await?;
-      let catalog = Catalog::new(check).map_err(|err| err.to_string())?;
-      let lease = catalog
-        .get_node_lease(u64::from(node_id), TimeoutBudget::empty())
-        .await
-        .map_err(|err| err.to_string())?
-        .ok_or_else(|| String::from("node lease missing"))?;
-      if lease.applied_control_ts != 0 {
-        return Err(format!(
-          "worker watermark leaked into node lease: expected 0, got {}",
-          lease.applied_control_ts
+      let stop_tx = stop_tx.clone();
+      let check = check.clone();
+      async move {
+        let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
+          InvalidationKey::Org {
+            org_id: OrgId::new(1),
+          },
+          Tso::new(500),
         ));
+        let (mut session, _) = seed_table(&engine, "r15k1_wm", "r15k1_wm_db", "r15k1_wm_t").await?;
+        exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
+        exec(&mut session, "SELECT id FROM r15k1_wm_t").await?;
+        exec(&mut session, "COMMIT").await?;
+        let catalog = Catalog::new(check).map_err(|err| err.to_string())?;
+        let lease = catalog
+          .get_node_lease(u64::from(node_id), TimeoutBudget::empty())
+          .await
+          .map_err(|err| err.to_string())?
+          .ok_or_else(|| String::from("node lease missing"))?;
+        if lease.applied_control_ts != 0 {
+          return Err(format!(
+            "worker watermark leaked into node lease: expected 0, got {}",
+            lease.applied_control_ts
+          ));
+        }
+        drop(stop_tx);
+        Ok(())
       }
-      drop(stop_tx);
-      Ok(())
-    }
-  })
+    },
+  )
 }
 
 #[test]
@@ -715,7 +810,10 @@ fn shutdown_with_pending_snapshot_rpc_drains_fast_and_flushes_usage() -> TestRes
         drop(stop_tx);
         for _ in 0..8 {
           let _ = exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await;
-          if exec(&mut session, "SELECT id FROM r15k1_stop_t").await.is_err() {
+          if exec(&mut session, "SELECT id FROM r15k1_stop_t")
+            .await
+            .is_err()
+          {
             let _ = exec(&mut session, "ROLLBACK").await;
             break;
           }
@@ -738,9 +836,13 @@ fn shutdown_with_pending_snapshot_rpc_drains_fast_and_flushes_usage() -> TestRes
   let rt = MockRuntime::new()?;
   let row_li = rt.block_on(async {
     let abort = AbortSource::new();
-    let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(500)), None, None);
-    let store = TiKvUsageStore::new(verify_client.clone())
-      .with_engine(EngineKind::Pg, verify_client);
+    let budget = TimeoutBudget::new(
+      Some(Instant::now() + Duration::from_millis(500)),
+      None,
+      None,
+    );
+    let store =
+      TiKvUsageStore::new(verify_client.clone()).with_engine(EngineKind::Pg, verify_client);
     store
       .scan_range(
         UsageTarget::Engine(EngineKind::Pg),
@@ -750,6 +852,9 @@ fn shutdown_with_pending_snapshot_rpc_drains_fast_and_flushes_usage() -> TestRes
       )
       .await
   })?;
-  assert!(!row_li.is_empty(), "expected final raw usage rows to be flushed");
+  assert!(
+    !row_li.is_empty(),
+    "expected final raw usage rows to be flushed"
+  );
   Ok(())
 }

@@ -2,11 +2,10 @@
 
 use std::error;
 
-use anydb_base::{
-  ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
-};
+use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_expr::{ExprId, ExprNode, FuncId};
+use anydb_pg_binder::bind_sql;
 use anydb_plan::{
   BindContext, CatalogSnapshotView, NoStatsCatalog, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_ORG_ID,
   PlanIr, PlanNode, RoleContext, SchemaMeta, TableSnapshot,
@@ -15,7 +14,6 @@ use anydb_plan::{
     LocalExec, SplitterCtx, TiKvExec, TiKvPushdownSplitter, factor_or_predicates, reorder_join,
   },
 };
-use anydb_pg_binder::bind_sql;
 use anydb_sql_dialect::PgDialect;
 use hipstr::LocalHipStr;
 
@@ -104,7 +102,8 @@ fn fixture_table(table_id: TableId, name: &str, col_li: &[(&str, SqlType)]) -> T
 }
 
 fn bind(fixture: &Fixture, sql: &str) -> Result<PlanIr, Box<dyn error::Error>> {
-  let ctx = BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "alice");
+  let ctx =
+    BindContext::<PgDialect>::new(OrgId::new(1), DatabaseId::new(1), OFFLINE_DB_NAME, "alice");
   let view = fixture.view();
   let plan = bind_sql(&view, ctx, RoleContext::role(RoleId::new(1)), sql)?;
   Ok(plan)
@@ -310,7 +309,9 @@ fn q19_or_common_predicates_reach_lineitem_tikv_selection() -> TestResult {
     selection_text.extend(text_literals(&plan, pred));
   }
   assert!(
-    selection_text.iter().any(|text| text == "DELIVER IN PERSON")
+    selection_text
+      .iter()
+      .any(|text| text == "DELIVER IN PERSON")
       && selection_text.iter().any(|text| text == "AIR")
       && selection_text.iter().any(|text| text == "AIR REG"),
     "lineitem TiKV Selection must carry the shared ship predicates: {selection_text:?}"
@@ -336,10 +337,7 @@ fn volatile_and_throwing_functions_are_not_factored_out_of_or() -> TestResult {
   let fixture = Fixture::new();
   let mut plan = bind(&fixture, REJECT_SQL)?;
   let pred = find_pred(&plan)?;
-  assert_eq!(
-    count_func(&plan, pred, |id| id == FuncId::RegexpReplace),
-    2
-  );
+  assert_eq!(count_func(&plan, pred, |id| id == FuncId::RegexpReplace), 2);
   assert_eq!(count_func(&plan, pred, |id| id == FuncId::Random), 2);
 
   assert!(!factor_or_predicates(&mut plan));
@@ -348,10 +346,7 @@ fn volatile_and_throwing_functions_are_not_factored_out_of_or() -> TestResult {
     matches!(plan.expr_ir().node(pred), Some(ExprNode::Or(..))),
     "rejected calls must keep the OR at the top level"
   );
-  assert_eq!(
-    count_func(&plan, pred, |id| id == FuncId::RegexpReplace),
-    2
-  );
+  assert_eq!(count_func(&plan, pred, |id| id == FuncId::RegexpReplace), 2);
   assert_eq!(count_func(&plan, pred, |id| id == FuncId::Random), 2);
   Ok(())
 }

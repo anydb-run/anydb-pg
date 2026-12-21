@@ -4,6 +4,7 @@
 use std::{cell::RefCell, error, rc::Rc, time::Instant};
 
 use anydb_base::{AdaptiveWindow, KeyspaceId, TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_cdc::{CdcChangeBatch, PipelineCfg};
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyLi, KeyspaceCodec, KvClient, KvError, KvIdentity,
   KvResult, LockedKey, ReadMode, Route, ScanLockReq, ScanLockResp, ScanReq, TxnHeartbeatHub,
@@ -14,7 +15,6 @@ use anydb_kv::{
   },
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient, PairLi, ValueLi};
-use anydb_cdc::{CdcChangeBatch, PipelineCfg};
 use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgResult, SqlSessionSpi};
 use anydb_plugin_spi::PluginSet;
@@ -102,7 +102,13 @@ fn extended_point_select_uses_single_tso_and_preserves_pipeline_and_explicit_txn
     )?;
     sql(
       session
-        .parse("ins", "INSERT INTO kv (k, v) VALUES ($1, $2)", &[], budget, &abort)
+        .parse(
+          "ins",
+          "INSERT INTO kv (k, v) VALUES ($1, $2)",
+          &[],
+          budget,
+          &abort,
+        )
         .await,
     )?;
 
@@ -465,7 +471,10 @@ impl KvClient for FaultClient {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -523,14 +532,8 @@ async fn setup_fault_kv() -> Result<
   let keyspace = KeyspaceCodec::new(id, &codec.name);
   let (client, fault_state) = FaultClient::new(MockTiKvClient::new(cluster.clone(), keyspace));
   let engine = EngineCtx::from_backend(client, &cfg)?;
-  let instance = AnyDbInstance::from_engine(
-    cfg,
-    engine,
-    &PluginSet::new(),
-    Tso::ZERO,
-    Rc::new(cluster),
-  )
-  .await?;
+  let instance =
+    AnyDbInstance::from_engine(cfg, engine, &PluginSet::new(), Tso::ZERO, Rc::new(cluster)).await?;
   let engine = instance.engine_handle();
   let (org, db, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
@@ -630,7 +633,13 @@ fn implicit_extended_point_update_retries_conflicts_and_preserves_pipeline_seman
 
     sql(
       session
-        .parse("upd", "UPDATE kv SET v = $1 WHERE k = $2", &[], budget, &abort)
+        .parse(
+          "upd",
+          "UPDATE kv SET v = $1 WHERE k = $2",
+          &[],
+          budget,
+          &abort,
+        )
         .await,
     )?;
     sql(
@@ -685,7 +694,10 @@ fn implicit_extended_point_update_retries_conflicts_and_preserves_pipeline_seman
         .execute_simple("SELECT v FROM kv WHERE k = 'k1'", budget, &abort)
         .await,
     )?;
-    assert_eq!(got.into_iter().next().and_then(first_cell_text).as_deref(), Some("vb"));
+    assert_eq!(
+      got.into_iter().next().and_then(first_cell_text).as_deref(),
+      Some("vb")
+    );
 
     // 3. Conflict on optimistic read and prewrite retries without losing update.
     sql(
@@ -707,7 +719,14 @@ fn implicit_extended_point_update_retries_conflicts_and_preserves_pipeline_seman
         .execute_simple("SELECT n FROM kv WHERE k = 'k1'", budget, &abort)
         .await,
     )?;
-    assert_eq!(got_n.into_iter().next().and_then(first_cell_text).as_deref(), Some("4"));
+    assert_eq!(
+      got_n
+        .into_iter()
+        .next()
+        .and_then(first_cell_text)
+        .as_deref(),
+      Some("4")
+    );
 
     // 4. Multi-statement implicit pipeline (INSERT then UPDATE before Sync)
     // stays uncommitted until Sync and commits both atomically.
@@ -721,14 +740,24 @@ fn implicit_extended_point_update_retries_conflicts_and_preserves_pipeline_seman
         .execute_simple("SELECT v FROM kv WHERE k = 'k2'", budget, &abort)
         .await,
     )?;
-    assert_eq!(before_sync.into_iter().next().and_then(first_cell_text), None);
+    assert_eq!(
+      before_sync.into_iter().next().and_then(first_cell_text),
+      None
+    );
     sql(session.sync(true).await)?;
     let after_sync = sql(
       peer
         .execute_simple("SELECT v FROM kv WHERE k = 'k2'", budget, &abort)
         .await,
     )?;
-    assert_eq!(after_sync.into_iter().next().and_then(first_cell_text).as_deref(), Some("v2"));
+    assert_eq!(
+      after_sync
+        .into_iter()
+        .next()
+        .and_then(first_cell_text)
+        .as_deref(),
+      Some("v2")
+    );
 
     // 5. Explicit BEGIN; UPDATE; COMMIT; stays locked until COMMIT.
     let upd_exp: [Option<&[u8]>; 2] = [Some(b"ve"), Some(b"k2")];
@@ -739,14 +768,28 @@ fn implicit_extended_point_update_retries_conflicts_and_preserves_pipeline_seman
         .execute_simple("SELECT v FROM kv WHERE k = 'k2'", budget, &abort)
         .await,
     )?;
-    assert_eq!(before_commit.into_iter().next().and_then(first_cell_text).as_deref(), Some("v2"));
+    assert_eq!(
+      before_commit
+        .into_iter()
+        .next()
+        .and_then(first_cell_text)
+        .as_deref(),
+      Some("v2")
+    );
     sql(session.execute_simple("COMMIT", budget, &abort).await)?;
     let after_commit = sql(
       peer
         .execute_simple("SELECT v FROM kv WHERE k = 'k2'", budget, &abort)
         .await,
     )?;
-    assert_eq!(after_commit.into_iter().next().and_then(first_cell_text).as_deref(), Some("ve"));
+    assert_eq!(
+      after_commit
+        .into_iter()
+        .next()
+        .and_then(first_cell_text)
+        .as_deref(),
+      Some("ve")
+    );
 
     instance.shutdown().await?;
     Ok::<(), Box<dyn error::Error>>(())

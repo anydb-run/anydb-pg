@@ -15,9 +15,15 @@ fn r31p28_unimplemented_publication_clauses_are_rejected() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), database.clone(), role).identity.clone();
+    let auth = auth_lookup(org.clone(), database.clone(), role)
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
-    run_sql(&mut session, "CREATE TABLE t_filter (id int8 PRIMARY KEY, v int8)").await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE t_filter (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
 
     for sql in [
       "CREATE PUBLICATION pub_where FOR TABLE t_filter WHERE (id > 0)",
@@ -56,9 +62,15 @@ fn r31p28_truncate_emits_metadata_event_with_restart_identity() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), database.clone(), role).identity.clone();
+    let auth = auth_lookup(org.clone(), database.clone(), role)
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
-    run_sql(&mut session, "CREATE TABLE t_trunc (id int8 PRIMARY KEY, v int8)").await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE t_trunc (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
     run_sql(&mut session, "CREATE PUBLICATION pub_all FOR ALL TABLES").await?;
 
     let mut backend = engine.repl_backend_with::<MockCdcFeed, _>(
@@ -66,7 +78,9 @@ fn r31p28_truncate_emits_metadata_event_with_restart_identity() -> TestResult {
       database.db_id.get(),
       Rc::new(engine.sim_cluster().ok_or("missing mock cluster")?),
     );
-    backend.set_publication_name_li(&[String::from("pub_all")]).await?;
+    backend
+      .set_publication_name_li(&[String::from("pub_all")])
+      .await?;
     let checkpoint = backend.current_tso().await?;
     run_sql(&mut session, "TRUNCATE TABLE t_trunc RESTART IDENTITY").await?;
     let meta = {
@@ -107,7 +121,9 @@ fn r31p28_all_tables_publishes_table_created_after_stream_start() -> TestResult 
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), database.clone(), role).identity.clone();
+    let auth = auth_lookup(org.clone(), database.clone(), role)
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     run_sql(&mut session, "CREATE PUBLICATION pub_all FOR ALL TABLES").await?;
 
@@ -116,9 +132,15 @@ fn r31p28_all_tables_publishes_table_created_after_stream_start() -> TestResult 
       database.db_id.get(),
       Rc::new(engine.sim_cluster().ok_or("missing mock cluster")?),
     );
-    backend.set_publication_name_li(&[String::from("pub_all")]).await?;
+    backend
+      .set_publication_name_li(&[String::from("pub_all")])
+      .await?;
     let checkpoint = backend.current_tso().await?;
-    run_sql(&mut session, "CREATE TABLE t_late (id int8 PRIMARY KEY, v int8)").await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE t_late (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
     run_sql(&mut session, "INSERT INTO t_late (id, v) VALUES (1, 10)").await?;
     let late_phys = {
       let dir = engine.probe().dir.borrow();
@@ -131,9 +153,10 @@ fn r31p28_all_tables_publishes_table_created_after_stream_start() -> TestResult 
       .poll(checkpoint)
       .await?
       .ok_or("late table change batch missing")?;
-    let published_row = batch.event_li.iter().any(|event| {
-      parse_event_key(&event.key).is_some_and(|key| key.phys_table_id == late_phys)
-    });
+    let published_row = batch
+      .event_li
+      .iter()
+      .any(|event| parse_event_key(&event.key).is_some_and(|key| key.phys_table_id == late_phys));
     assert!(
       published_row,
       "a table created after START_REPLICATION must enter the ALL TABLES publication"
@@ -151,7 +174,9 @@ fn r36p12_drop_publication_with_old_value_stops_delivery() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org.clone(), database.clone(), role).identity.clone();
+    let auth = auth_lookup(org.clone(), database.clone(), role)
+      .identity
+      .clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     run_sql(
       &mut session,
@@ -190,9 +215,10 @@ fn r36p12_drop_publication_with_old_value_stops_delivery() -> TestResult {
       .poll(checkpoint)
       .await?
       .ok_or("change batch missing after drop publication")?;
-    let delivered = batch.event_li.iter().any(|event| {
-      parse_event_key(&event.key).is_some_and(|key| key.phys_table_id == phys)
-    });
+    let delivered = batch
+      .event_li
+      .iter()
+      .any(|event| parse_event_key(&event.key).is_some_and(|key| key.phys_table_id == phys));
     assert!(
       !delivered,
       "DROP PUBLICATION carries old_value but must stop subsequent delivery"

@@ -3,8 +3,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{
-  DatabaseId, OrgId, RoleId, RoleScope, SchemaId, TableId, TimeoutBudget,
-  TimeoutCeiling,
+  DatabaseId, OrgId, RoleId, RoleScope, SchemaId, TableId, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{ChangeWatcher, InvalidationKey};

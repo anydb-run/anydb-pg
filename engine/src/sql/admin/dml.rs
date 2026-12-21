@@ -3,8 +3,7 @@
 use std::rc::Rc;
 
 use anydb_admin_core::{
-  AdminIdentity, FrozenAdminSpi, MutationCommit, OrgAdminSpi, TiKvAdminPlane,
-  UserAdminSpi,
+  AdminIdentity, FrozenAdminSpi, MutationCommit, OrgAdminSpi, TiKvAdminPlane, UserAdminSpi,
   spi::{DbCreateReq, UserBindReq, UserRotateReq},
 };
 use anydb_base::{
@@ -26,8 +25,8 @@ use anydb_pg_sysview::{ANYDB_SCHEMA, RelationSpec, relation_in};
 use super::{
   AdminStmtDesc, admin_err_diag, admin_identity_of,
   ast::{
-    ExprPair, InsertShape, ParamTyCollector, ScalarVal, delete_where_shape,
-    eval_expr_pair_li, eval_insert_row, find_col, insert_shape, project_returning, require_col,
+    ExprPair, InsertShape, ParamTyCollector, ScalarVal, delete_where_shape, eval_expr_pair_li,
+    eval_insert_row, find_col, insert_shape, project_returning, require_col,
     resolve_admin_relation, returning_col_li, update_shape,
   },
   dml_billing::{exec_usage_update, exec_usage_write},
@@ -385,10 +384,7 @@ fn analyze_delete(
   spec: &RelationSpec,
 ) -> PgResult<Vec<ExprPair>> {
   let where_li = delete_where_shape(parsed, del)?;
-  if !matches!(
-    table,
-    "db_grant" | "account_frozen"
-  ) {
+  if !matches!(table, "db_grant" | "account_frozen") {
     return Err(pg_error(
       SQLSTATE_FEATURE_NOT_SUPPORTED,
       format!("DELETE on anydb.{table} is not supported"),

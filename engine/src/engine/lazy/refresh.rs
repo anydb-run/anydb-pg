@@ -394,8 +394,7 @@ impl<B: KvClient> EngineCtx<B> {
     let (layout_changed, version_changed) = match &loaded {
       Some((item, _)) => match &old_table {
         Some(old) => (
-          old.meta.schema_id != item.table.meta.schema_id
-            || old.meta.name != item.table.meta.name,
+          old.meta.schema_id != item.table.meta.schema_id || old.meta.name != item.table.meta.name,
           old.meta.table_version != item.table.meta.table_version,
         ),
         None => (true, false),

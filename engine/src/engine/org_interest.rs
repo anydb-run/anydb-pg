@@ -100,7 +100,12 @@ impl<B: KvClient> EngineCtx<B> {
     };
     self.flush_org_interest_dirty();
     let Some(reporter) = reporter else {
-      self.inval.org_interest.borrow_mut().confirmed.insert(org_id);
+      self
+        .inval
+        .org_interest
+        .borrow_mut()
+        .confirmed
+        .insert(org_id);
       return Ok(true);
     };
     reporter
@@ -198,14 +203,19 @@ impl<B: KvClient> EngineCtx<B> {
     if self.catalog.dir.borrow().has_org_resident(org_id) {
       return true;
     }
-    self.inval.db_state.borrow().iter().any(|((org, _), state)| {
-      *org == org_id
-        && (state.loaded
-          || state.exist_ts > Tso::ZERO
-          || state.needs_full
-          || !state.pending_table.is_empty()
-          || !state.pending_schema.is_empty())
-    })
+    self
+      .inval
+      .db_state
+      .borrow()
+      .iter()
+      .any(|((org, _), state)| {
+        *org == org_id
+          && (state.loaded
+            || state.exist_ts > Tso::ZERO
+            || state.needs_full
+            || !state.pending_table.is_empty()
+            || !state.pending_schema.is_empty())
+      })
   }
 
   /// Flushes pending interest updates using the current authoritative desired state.

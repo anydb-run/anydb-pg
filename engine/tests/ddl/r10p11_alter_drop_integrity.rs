@@ -198,15 +198,13 @@ fn r10p11_drop_column_drops_expr_and_partial_indexes() -> TestResult {
       "CREATE TABLE tk (id int PRIMARY KEY, a int, b int)",
     )
     .await?;
-    run(
-      &mut session,
-      "CREATE UNIQUE INDEX tk_expr ON tk ((a + 1))",
-    )
-    .await?;
+    run(&mut session, "CREATE UNIQUE INDEX tk_expr ON tk ((a + 1))").await?;
     run(&mut session, "INSERT INTO tk VALUES (1, 5, 10)").await?;
     run(&mut session, "ALTER TABLE tk DROP COLUMN b").await?;
     assert_eq!(
-      run_err(&mut session, "INSERT INTO tk VALUES (2, 5)").await?.sqlstate,
+      run_err(&mut session, "INSERT INTO tk VALUES (2, 5)")
+        .await?
+        .sqlstate,
       "23505"
     );
     Ok::<(), Box<dyn error::Error>>(())
@@ -225,12 +223,9 @@ fn r10p11_drop_not_null_rejects_primary_key_column() -> TestResult {
     )
     .await?;
     assert_eq!(
-      run_err(
-        &mut session,
-        "ALTER TABLE tn ALTER COLUMN id DROP NOT NULL"
-      )
-      .await?
-      .sqlstate,
+      run_err(&mut session, "ALTER TABLE tn ALTER COLUMN id DROP NOT NULL")
+        .await?
+        .sqlstate,
       "42P16"
     );
     run(&mut session, "ALTER TABLE tn ALTER COLUMN v DROP NOT NULL").await?;

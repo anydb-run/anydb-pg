@@ -13,14 +13,12 @@ use anydb_catalog::{
 use anydb_expr::{ExprId, ExprNode};
 use anydb_kv::{ExecNode, KeyspaceCodec};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_pg_err::SQLSTATE_INSUFFICIENT_PRIVILEGE;
 use anydb_pg_engine::{
   EngineCtx,
   auth::auth_lookup,
-  sql::exec_bridge::{
-    check_temp_schema_usage, compile_leaf_scan_dag, insert_temp_schema_for_test,
-  },
+  sql::exec_bridge::{check_temp_schema_usage, compile_leaf_scan_dag, insert_temp_schema_for_test},
 };
+use anydb_pg_err::SQLSTATE_INSUFFICIENT_PRIVILEGE;
 use anydb_plan::{
   ExprTy, PlanId, PlanIr, PlanNode, ScanNode, ScanRoute, Slot, SubqueryKind, SubqueryRef,
   opt::{PushdownPlan, REQ_TYPE_DAG, ReadStrategy, TiKvExec},
@@ -53,14 +51,8 @@ fn temp_schema_usage_allows_only_matching_backend_pid() {
     let schema_id = insert_temp_schema_for_test(&engine, &auth, owner_pid);
     let role_id_li = [auth.role_id, RoleId::new(0)];
 
-    let denied = check_temp_schema_usage(
-      &engine,
-      &auth,
-      schema_id,
-      &role_id_li,
-      Some(other_pid),
-    )
-    .expect_err("sibling session must be denied access to another session temp schema");
+    let denied = check_temp_schema_usage(&engine, &auth, schema_id, &role_id_li, Some(other_pid))
+      .expect_err("sibling session must be denied access to another session temp schema");
     assert_eq!(denied.sqlstate, SQLSTATE_INSUFFICIENT_PRIVILEGE);
 
     let denied_none = check_temp_schema_usage(&engine, &auth, schema_id, &role_id_li, None)

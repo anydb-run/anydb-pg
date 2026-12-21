@@ -34,9 +34,8 @@ use std::{borrow::Cow, rc::Rc, time::Instant};
 
 pub(crate) use anydb_base::cold_pin as pinned;
 use anydb_base::{
-  ColId, Datum, EffectiveTimeout, EngineKind, Oid, OwnedDatum, RoleId,
-  RoleScope, SchemaId, SqlType, TableId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind,
-  Tso, now_us,
+  ColId, Datum, EffectiveTimeout, EngineKind, Oid, OwnedDatum, RoleId, RoleScope, SchemaId,
+  SqlType, TableId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, Tso, now_us,
 };
 use anydb_catalog::{SchemaFence, TableMeta};
 use anydb_engine_spi::SessionIdentity;
@@ -92,8 +91,8 @@ use self::{
     AnalyzeTarget, AutocommitSelectCtx, BridgeCtx, FastFence, FastFlatOut, PointSelectFastPlan,
     PointUpdateFastPlan, PortalStream, StreamInit, check_plan_table_priv, execute_analyze,
     execute_explain, execute_point_select_autocommit, execute_point_select_fast,
-    execute_point_update_fast, is_schema_fence_err, prepare_query_stream_rc,
-    pull_portal_fut, store_diag,
+    execute_point_update_fast, is_schema_fence_err, prepare_query_stream_rc, pull_portal_fut,
+    store_diag,
   },
   repl_pub::try_exec_repl_pub_query,
 };
@@ -702,14 +701,14 @@ mod format;
 mod guc;
 mod lock_table;
 #[doc(hidden)]
-pub use dml_host::is_persistable_type;
-#[doc(hidden)]
 pub use dml_host::HnswBufferForTest;
+#[doc(hidden)]
+pub use dml_host::is_persistable_type;
+pub(crate) use lock_table::flush_engine_table_locks;
 #[doc(hidden)]
 pub use lock_table::{LockTargetKind, statement_lock_reqs};
 #[doc(hidden)]
 pub use session::sql_reads_replication_slots;
-pub(crate) use lock_table::flush_engine_table_locks;
 mod maintenance;
 mod notify;
 mod output;

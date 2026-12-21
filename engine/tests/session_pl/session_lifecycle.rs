@@ -149,11 +149,7 @@ fn dehydration_blocks_a_session_with_sql_prepare() -> TestResult {
 
     sql(
       session
-        .execute_simple(
-          "PREPARE p1 AS SELECT 1",
-          TimeoutBudget::empty(),
-          &token,
-        )
+        .execute_simple("PREPARE p1 AS SELECT 1", TimeoutBudget::empty(), &token)
         .await,
     )?;
     assert!(
@@ -187,20 +183,12 @@ fn dehydration_blocks_a_session_with_sequence_currval() -> TestResult {
 
     sql(
       session
-        .execute_simple(
-          "CREATE SEQUENCE seq_a",
-          TimeoutBudget::empty(),
-          &token,
-        )
+        .execute_simple("CREATE SEQUENCE seq_a", TimeoutBudget::empty(), &token)
         .await,
     )?;
     sql(
       session
-        .execute_simple(
-          "SELECT nextval('seq_a')",
-          TimeoutBudget::empty(),
-          &token,
-        )
+        .execute_simple("SELECT nextval('seq_a')", TimeoutBudget::empty(), &token)
         .await,
     )?;
     assert!(
@@ -211,11 +199,7 @@ fn dehydration_blocks_a_session_with_sequence_currval() -> TestResult {
     // call continues from the previously allocated value.
     let rows = sql(
       session
-        .execute_simple(
-          "SELECT nextval('seq_a')",
-          TimeoutBudget::empty(),
-          &token,
-        )
+        .execute_simple("SELECT nextval('seq_a')", TimeoutBudget::empty(), &token)
         .await,
     )?;
     assert!(matches!(rows.first(), Some(ExecOutput::RowSet(_))));

@@ -12,8 +12,8 @@ use anydb_pg_engine::{
   engine::{SubscriptionSyncState, subscription_state_key},
 };
 use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, ExecOutput, SqlSessionSpi};
-use anydb_pg_server::{Incoming, Listener};
 use anydb_pg_repl::{InboundColumn, InboundRelation, InboundRow, InboundSink};
+use anydb_pg_server::{Incoming, Listener};
 use anydb_runtime::AnyDbConfig;
 use hio::{MockRuntime, time::sleep};
 use hio_sync::AbortSource;
@@ -119,7 +119,11 @@ fn key(id: i64) -> InboundRow {
   }
 }
 
-fn new_sink(fx: &Fixture, sync_key: Vec<u8>, state: SubscriptionSyncState) -> EmbedInboundSink<MockTiKvClient> {
+fn new_sink(
+  fx: &Fixture,
+  sync_key: Vec<u8>,
+  state: SubscriptionSyncState,
+) -> EmbedInboundSink<MockTiKvClient> {
   EmbedInboundSink::new(
     InboundSinkStorage {
       backend: fx.engine.backend.clone(),
@@ -232,7 +236,11 @@ async fn run_schema_case(public_first: bool) -> TestResult {
 
   // Secondary indexes follow the qualified tables: querying public.t must not
   // observe sales.t values and vice versa.
-  let public_by_v = run_sql(&mut fx.session, "SELECT count(*) FROM public.t WHERE v = 11").await?;
+  let public_by_v = run_sql(
+    &mut fx.session,
+    "SELECT count(*) FROM public.t WHERE v = 11",
+  )
+  .await?;
   assert_eq!(cell_txt(&public_by_v[0], 0), "0");
   let sales_by_v = run_sql(&mut fx.session, "SELECT count(*) FROM sales.t WHERE v = 11").await?;
   assert_eq!(cell_txt(&sales_by_v[0], 0), "1");
@@ -310,7 +318,6 @@ fn schema_resolution_targets_same_named_table_across_creation_orders() -> TestRe
   Ok(())
 }
 
-
 type FrameMsg = (u8, Vec<u8>);
 
 struct PublisherState {
@@ -387,10 +394,7 @@ fn build_reply(state: &mut PublisherState, query: &str) -> Reply {
     ]);
   }
   if trimmed.contains("pg_get_publication_tables") && trimmed.contains("gpt.attrs") {
-    return Reply::frames(vec![
-      (b'D', data_row(&[None])),
-      (b'Z', b"I".to_vec()),
-    ]);
+    return Reply::frames(vec![(b'D', data_row(&[None])), (b'Z', b"I".to_vec())]);
   }
   if trimmed.starts_with("SELECT c.oid, c.relreplident,") && trimmed.contains("a.attname") {
     return Reply::frames(vec![
@@ -485,8 +489,8 @@ async fn serve(listener: Listener, state: Rc<RefCell<PublisherState>>) -> io::Re
 }
 
 #[hio::test]
-async fn subscription_initial_copy_missing_schema_reports_and_resumes_after_create() -> io::Result<()>
-{
+async fn subscription_initial_copy_missing_schema_reports_and_resumes_after_create()
+-> io::Result<()> {
   let body: TestResult = async {
     let listener = Listener::bind_tcp(
       hio::current_net_core(),

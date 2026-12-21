@@ -96,8 +96,8 @@ pub(crate) fn compile_index_spec(meta: &TableMeta, index: &IndexMeta) -> PgResul
     .try_handle_kind()
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   IndexSpec::from_meta(meta.org_id, meta.phys_table_id, index, pred, expr)
-  .map(|spec| spec.with_handle_kind(handle_kind))
-  .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
+    .map(|spec| spec.with_handle_kind(handle_kind))
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
 }
 
 pub(super) type IndexColCfg = (String, Option<TsConfig>);

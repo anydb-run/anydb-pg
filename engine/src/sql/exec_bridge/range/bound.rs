@@ -34,8 +34,7 @@ pub(in super::super) fn extract_pk_range_and_limit_ctx(ctx: &ScanHintCtx<'_>) ->
     && let Ok(slot) = u32::try_from(slot)
   {
     for filter in &ctx.pred_ctx.direct_pred_li {
-      if let Ok(pruned) =
-        OptimizerPipeline::scan_range(ctx.plan, Some(*filter), slot)
+      if let Ok(pruned) = OptimizerPipeline::scan_range(ctx.plan, Some(*filter), slot)
         && pruned.full
         && pruned.range_li.is_empty()
       {

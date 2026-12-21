@@ -149,10 +149,7 @@ async fn serve(listener: Listener, state: Rc<RefCell<ServerState>>) -> io::Resul
   }
 }
 
-async fn run_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
-  sql: &str,
-) -> TestOutcome<()> {
+async fn run_sql(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> TestOutcome<()> {
   let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
   let abort = AbortSource::new().token();
   let _ = session
@@ -286,7 +283,10 @@ async fn r15p2_missing_sync_row_initializes_default_init_state() -> io::Result<(
       .kv
       .get_raw(&sync_key, TimeoutBudget::empty())
       .await?;
-    assert!(initial.is_none(), "new subscription must start with no sync row");
+    assert!(
+      initial.is_none(),
+      "new subscription must start with no sync row"
+    );
 
     run_sql(&mut session, "ALTER SUBSCRIPTION r15p2_init ENABLE").await?;
     let start_query = wait_for_start_repl(&state)

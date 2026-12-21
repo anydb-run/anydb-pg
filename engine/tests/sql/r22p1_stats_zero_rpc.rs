@@ -17,9 +17,7 @@ use anydb_kv::{
   },
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup,
-};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -173,7 +171,10 @@ impl KvClient for CountingClient {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -285,7 +286,11 @@ fn warm_stats_and_invalidation_zero_rpc_under_live_lease() -> TestResult {
       .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
       .await
       .map_err(|e| format!("{} ({})", e.message, e.sqlstate))?;
-    assert_eq!(log.stats_get_cnt.get(), 1, "cold query loads SYS_STATS once");
+    assert_eq!(
+      log.stats_get_cnt.get(),
+      1,
+      "cold query loads SYS_STATS once"
+    );
 
     // Repeated warm query under live lease emits zero internal_stats RPCs.
     log.stats_get_cnt.set(0);

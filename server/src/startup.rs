@@ -255,8 +255,8 @@ impl<'a> StartupReq<'a> {
     } else {
       code
     };
-    let param = StartupParam::parse(body)
-      .map_err(|_| Error::Startup("invalid startup parameters"))?;
+    let param =
+      StartupParam::parse(body).map_err(|_| Error::Startup("invalid startup parameters"))?;
     let unrecognized_option_li: Vec<&'a str> = param
       .iter()
       .filter_map(|(name, _)| name.starts_with("_pq_.").then_some(name))

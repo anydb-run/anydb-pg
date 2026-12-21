@@ -499,6 +499,5 @@ fn attach_partition_validates_constraints_and_backfills_indexes() -> TestResult 
   })
 }
 
-
 #[path = "r7d4_session_security_and_ddl/partition_and_cache.rs"]
 mod partition_and_cache;

@@ -435,11 +435,8 @@ fn add_primary_key_rekeys_crossed_handles_without_row_or_index_loss() -> TestRes
         .iter()
         .find(|index| index.name.as_str() == index_name)
         .ok_or("index missing")?;
-      let (begin, end) = index_range(
-        meta.phys_table_id,
-        i64::try_from(index.index_id.get())?,
-      )
-      .to_kv_bounds();
+      let (begin, end) =
+        index_range(meta.phys_table_id, i64::try_from(index.index_id.get())?).to_kv_bounds();
       let count = engine
         .kv_backend()
         .scan(ScanReq {

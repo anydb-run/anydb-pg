@@ -37,7 +37,12 @@ fn cluster_view_lists_distinct_slot_names_after_restart() -> TestResult {
       let node = Rc::new(support::mock_engine(&cfg)?);
       let peer = Rc::new(node.clone_core(&cfg)?);
       let (org, db, role) = node
-        .seed("r11p18_t", "r11p18_db", "r11p18_u", TimeoutCeiling::default())
+        .seed(
+          "r11p18_t",
+          "r11p18_db",
+          "r11p18_u",
+          TimeoutCeiling::default(),
+        )
         .await?;
       let tid = org.org_id;
       let did = db.db_id;
@@ -50,7 +55,8 @@ fn cluster_view_lists_distinct_slot_names_after_restart() -> TestResult {
       for name in name_li {
         let mut slot = SlotState::new(name, "pgoutput", 0x1000);
         slot.acquire(7, now_ms, 60_000)?;
-        node.probe()
+        node
+          .probe()
           .kv
           .put_raw(
             &repl_slot_key(tid.get(), did.get(), name),
@@ -69,7 +75,10 @@ fn cluster_view_lists_distinct_slot_names_after_restart() -> TestResult {
         "SELECT application_name FROM pg_stat_replication",
       )
       .await?;
-      let mut want = name_li.iter().map(|name| (*name).to_owned()).collect::<Vec<_>>();
+      let mut want = name_li
+        .iter()
+        .map(|name| (*name).to_owned())
+        .collect::<Vec<_>>();
       want.sort();
       assert_eq!(slot_names(&out), want);
 

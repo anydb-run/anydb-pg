@@ -1,6 +1,6 @@
 //! Inbound transaction lifecycle, staged HNSW/GIN writes, triggers and savepoints.
 
-use anydb_base::{LeaseOwnerId, RawUsageDelta, TimeoutBudget, now_ms};
+use anydb_base::{LeaseOwnerId, TimeoutBudget, now_ms};
 use anydb_catalog::{SubLease, sub_lease_key};
 use anydb_kv::{KvClient, KvError};
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -11,109 +11,34 @@ use log::warn;
 use super::{
   CopyCommitTarget, EmbedInboundSink, EngineCtx, GinDocAllocator, GinOp, GinWriteCtx, Handle,
   PendingCommit, Rc, ReplError, ReplResult, SessionIdentity, SqlTxn, SqlTxnCfg, TiKvGinStore,
-  Tier2State, copy_cursor_key, decode_copy_cursor, pending::PendingResolution, tso_physical_ms,
+  Tier2State, copy_cursor_key,
+  pending::PendingResolution,
+  tso_physical_ms,
 };
 use crate::{
   engine::SubscriptionSyncState,
   sql::dml_host::{
-    HnswRowStage, HnswUsageCtx, ReplTriggerRunner, flush_hnsw, replay_hnsw_intent_li,
+    HnswRowStage, HnswUsageCtx, ReplTriggerRunner, flush_hnsw,
   },
 };
 
 /// Savepoint name covering one replicated row's staged index mutations.
 const ROW_SAVEPOINT: &str = "repl_row";
-/// Key suffix of the durable side-effect record of an undetermined commit.
-const PENDING_RECOVERY_SUFFIX: &[u8] = b"pusg";
-/// Wire version of the durable pending side-effect record.
-const PENDING_RECOVERY_WIRE_VER: u8 = 1;
-
-/// Usage and HNSW flush context applied once an undetermined commit landed.
-struct PendingRecovery {
-  pending: PendingCommit,
-  usage: RawUsageDelta,
-  had_hnsw: bool,
-}
-
-fn pending_recovery_key(sync_key: &[u8]) -> Vec<u8> {
-  let mut key = Vec::with_capacity(sync_key.len() + PENDING_RECOVERY_SUFFIX.len());
-  key.extend_from_slice(sync_key);
-  key.extend_from_slice(PENDING_RECOVERY_SUFFIX);
-  key
-}
-
-impl PendingRecovery {
-  fn encode(&self) -> Vec<u8> {
-    let pending = self.pending.encode();
-    let mut out = Vec::with_capacity(5 + pending.len() + 41);
-    out.push(PENDING_RECOVERY_WIRE_VER);
-    out.extend_from_slice(&(pending.len() as u32).to_be_bytes());
-    out.extend_from_slice(&pending);
-    out.extend_from_slice(&self.usage.read_row_cnt.to_be_bytes());
-    out.extend_from_slice(&self.usage.write_row_cnt.to_be_bytes());
-    out.extend_from_slice(&self.usage.storage_byte_delta.to_be_bytes());
-    out.extend_from_slice(&self.usage.read_byte.to_be_bytes());
-    out.extend_from_slice(&self.usage.write_byte.to_be_bytes());
-    out.push(u8::from(self.had_hnsw));
-    out
-  }
-
-  fn decode(raw: &[u8]) -> Result<Self, &'static str> {
-    if raw.first().copied() != Some(PENDING_RECOVERY_WIRE_VER) {
-      return Err("unsupported pending recovery version");
-    }
-    let len = raw
-      .get(1..5)
-      .and_then(|bytes| bytes.try_into().ok())
-      .map(u32::from_be_bytes)
-      .ok_or("truncated pending recovery length")? as usize;
-    let pending_end = 5_usize
-      .checked_add(len)
-      .ok_or("pending recovery length overflow")?;
-    let pending_raw = raw
-      .get(5..pending_end)
-      .ok_or("truncated pending recovery payload")?;
-    let pending = PendingCommit::decode(pending_raw)?;
-    let tail = raw
-      .get(pending_end..)
-      .ok_or("truncated pending recovery payload")?;
-    if tail.len() != 41 {
-      return Err("invalid pending recovery payload length");
-    }
-    let usage = RawUsageDelta {
-      read_row_cnt: u64::from_be_bytes(tail[0..8].try_into().map_err(|_| "usage width")?),
-      write_row_cnt: u64::from_be_bytes(tail[8..16].try_into().map_err(|_| "usage width")?),
-      storage_byte_delta: i64::from_be_bytes(tail[16..24].try_into().map_err(|_| "usage width")?),
-      read_byte: u64::from_be_bytes(tail[24..32].try_into().map_err(|_| "usage width")?),
-      write_byte: u64::from_be_bytes(tail[32..40].try_into().map_err(|_| "usage width")?),
-    };
-    let had_hnsw = match tail[40] {
-      0 => false,
-      1 => true,
-      _ => return Err("invalid pending recovery HNSW marker"),
-    };
-    Ok(Self {
-      pending,
-      usage,
-      had_hnsw,
-    })
-  }
-}
 
 /// Whether a failed commit may still have landed and must be probed.
 fn commit_outcome_unknown(err: &StoreError) -> bool {
-  match err {
+  matches!(
+    err,
     StoreError::Kv(
       KvError::Timeout(_)
-      | KvError::Undetermined
-      | KvError::RegionError(_)
-      | KvError::Grpc(_)
-      | KvError::Flow(_)
-      | KvError::Base(_),
-    )
-    | StoreError::Timeout(_)
-    | StoreError::Base(_) => true,
-    _ => false,
-  }
+        | KvError::Undetermined
+        | KvError::RegionError(_)
+        | KvError::Grpc(_)
+        | KvError::Flow(_)
+        | KvError::Base(_),
+    ) | StoreError::Timeout(_)
+      | StoreError::Base(_)
+  )
 }
 
 /// Persistent trigger capability attached to one inbound sink.
@@ -403,159 +328,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
     res
   }
 
-  async fn apply_pending_side_effects(
-    &mut self,
-    start_ts: u64,
-    usage_delta: RawUsageDelta,
-    had_hnsw: bool,
-  ) -> ReplResult<()> {
-    if let Some(meter) = self.usage_meter.as_ref() {
-      meter(
-        self.org_id,
-        self.db_id,
-        tso_physical_ms(start_ts) / anydb_usage::HOUR_MS,
-        usage_delta,
-      );
-    }
-    let trigger = self.trigger_cfg.as_ref().map(|cfg| {
-      if self.usage_meter.is_none() {
-        cfg
-          .engine
-          .record_txn_usage(&usage_delta, &cfg.auth, start_ts);
-      }
-      (Rc::clone(&cfg.engine), cfg.auth.org_id, cfg.auth.db_id)
-    });
-    let Some((engine, org_id, db_id)) = trigger else {
-      self.hnsw_pending.borrow_mut().clear();
-      return Ok(());
-    };
-    if self.hnsw_pending.borrow().is_empty() {
-      if had_hnsw {
-        replay_hnsw_intent_li(engine.as_ref(), org_id, db_id, TimeoutBudget::empty())
-          .await
-          .map_err(|err| ReplError::Hook(err.message.to_string()))?;
-      }
-      return Ok(());
-    }
-    let usage = HnswUsageCtx { org_id, db_id };
-    let flush_res = flush_hnsw(
-      engine.as_ref(),
-      &self.hnsw_pending,
-      usage,
-      Some(start_ts),
-      TimeoutBudget::empty(),
-    )
-    .await;
-    self.hnsw_pending.borrow_mut().clear();
-    flush_res.map_err(|err| ReplError::Hook(err.message.to_string()))
-  }
-
-  async fn persist_pending_recovery(
-    &self,
-    usage_delta: RawUsageDelta,
-    had_hnsw: bool,
-  ) -> ReplResult<()> {
-    let Some(sync_key) = self.sync_key() else {
-      return Ok(());
-    };
-    let Some(pending) = self.pending_commit.as_ref() else {
-      return Ok(());
-    };
-    let recovery = PendingRecovery {
-      pending: pending.clone(),
-      usage: usage_delta,
-      had_hnsw,
-    };
-    let key = pending_recovery_key(&sync_key);
-    let raw = recovery.encode();
-    let mut txn = self.begin_txn(self.txn_source).await?;
-    if let Err(err) = txn.put(&key, &raw) {
-      let _ = txn.rollback().await;
-      return Err(ReplError::Backend(err.to_string()));
-    }
-    txn
-      .commit()
-      .await
-      .map_err(|err| ReplError::Backend(err.to_string()))?;
-    Ok(())
-  }
-
-  async fn clear_pending_recovery_row(&self, key: &[u8]) -> ReplResult<()> {
-    let mut txn = self.begin_txn(self.txn_source).await?;
-    if let Err(err) = txn.delete(key) {
-      let _ = txn.rollback().await;
-      return Err(ReplError::Backend(err.to_string()));
-    }
-    txn
-      .commit()
-      .await
-      .map_err(|err| ReplError::Backend(err.to_string()))?;
-    Ok(())
-  }
-
-  async fn recovery_confirmed(
-    &self,
-    sync_key: &[u8],
-    recovery: &PendingRecovery,
-  ) -> ReplResult<bool> {
-    if let Some(copy) = &recovery.pending.copy {
-      let cursor_key = copy_cursor_key(sync_key, &copy.schema, &copy.table);
-      let raw = self
-        .leader_get_li(&[cursor_key])
-        .await?
-        .into_iter()
-        .next()
-        .flatten();
-      let cursor = match raw.as_deref() {
-        Some(bytes) => decode_copy_cursor(bytes).map_err(|msg| ReplError::Hook(msg.to_owned()))?,
-        None => 0,
-      };
-      if cursor >= copy.next {
-        return Ok(true);
-      }
-    }
-    let sync_raw = self
-      .leader_get_li(&[sync_key.to_vec()])
-      .await?
-      .into_iter()
-      .next()
-      .flatten();
-    recovery
-      .pending
-      .sync_confirmed(sync_raw.as_deref())
-      .map_err(|msg| ReplError::Hook(msg.to_owned()))
-  }
-
-  pub(crate) async fn settle_pending_commit_recovery(&mut self) -> ReplResult<()> {
-    let Some(sync_key) = self.sync_key() else {
-      return Ok(());
-    };
-    let key = pending_recovery_key(&sync_key);
-    let raw = self
-      .leader_get_li(&[key.clone()])
-      .await?
-      .into_iter()
-      .next()
-      .flatten();
-    let Some(raw) = raw else {
-      return Ok(());
-    };
-    let recovery = PendingRecovery::decode(&raw)
-      .map_err(|msg| ReplError::Hook(format!("corrupt pending recovery row: {msg}")))?;
-    if self.recovery_confirmed(&sync_key, &recovery).await? {
-      if let Err(err) = self
-        .apply_pending_side_effects(recovery.pending.start_ts, recovery.usage, recovery.had_hnsw)
-        .await
-      {
-        return Err(err);
-      }
-    } else {
-      self.hnsw_pending.borrow_mut().clear();
-    }
-    self.clear_pending_recovery_row(&key).await?;
-    Ok(())
-  }
-
   pub(super) async fn commit_inbound(&mut self, end_lsn: u64) -> ReplResult<()> {
     if let Some(mut runner) = self.trigger.take() {
       runner.fire_deferred().await.map_err(ReplError::Hook)?;
@@ -678,47 +450,36 @@ impl<B: KvClient> EmbedInboundSink<B> {
             // pinned until the durable sync row proves its decision.
             self.active_txn = Some(Rc::clone(&txn_rc));
             drop(txn_rc);
-            match self.try_resolve_pending_commit().await {
-              Ok(PendingResolution::Committed) => {
-                self
-                  .apply_pending_side_effects(start_ts, pending_usage, had_hnsw)
-                  .await?;
+            let recovery_persisted = match self
+              .persist_pending_recovery(pending_usage, had_hnsw)
+              .await
+            {
+              Ok(persisted) => persisted,
+              Err(persist_err) => {
+                warn!("subscription pending recovery persist failed: {persist_err}");
+                false
+              }
+            };
+            match self.try_resolve_pending_commit_detail().await {
+              Ok((PendingResolution::Committed, recovery_applied)) => {
+                if !(recovery_persisted && recovery_applied) {
+                  self
+                    .apply_pending_side_effects(start_ts, pending_usage, had_hnsw)
+                    .await?;
+                }
                 return Ok(());
               }
-              Ok(PendingResolution::RolledBack) => {
+              Ok((PendingResolution::RolledBack, _)) => {
                 self.hnsw_pending.borrow_mut().clear();
                 return Err(ReplError::Backend(err.to_string()));
               }
-              Ok(PendingResolution::Undetermined) => {
-                match self.persist_pending_commit().await {
-                  Ok(()) => {
-                    if let Err(persist_err) =
-                      self.persist_pending_recovery(pending_usage, had_hnsw).await
-                    {
-                      warn!("subscription pending recovery persist failed: {persist_err}");
-                    }
-                  }
-                  Err(persist_err) => {
-                    warn!("subscription pending commit persist failed: {persist_err}");
-                  }
-                }
+              Ok((PendingResolution::Undetermined, _)) => {
                 self.hnsw_pending.borrow_mut().clear();
                 return Err(ReplError::Backend(err.to_string()));
               }
               Err(resolve_err) => {
-                match self.persist_pending_commit().await {
-                  Ok(()) => {
-                    if let Err(persist_err) =
-                      self.persist_pending_recovery(pending_usage, had_hnsw).await
-                    {
-                      warn!("subscription pending recovery persist failed: {persist_err}");
-                    }
-                  }
-                  Err(persist_err) => {
-                    warn!("subscription pending commit persist failed: {persist_err}");
-                  }
-                }
                 self.hnsw_pending.borrow_mut().clear();
+                self.pending_checked = false;
                 return Err(ReplError::Backend(resolve_err.to_string()));
               }
             }

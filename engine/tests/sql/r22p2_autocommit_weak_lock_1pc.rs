@@ -17,9 +17,7 @@ use anydb_kv::{
   },
 };
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup,
-};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -212,7 +210,10 @@ impl KvClient for CountingClient {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -438,7 +439,10 @@ fn warm_autocommit_dml_skips_table_lock_writes_and_keeps_one_pc() -> TestResult 
     .await?;
     run_ok(&mut locker, "BEGIN").await?;
     let code = run_sqlstate(&mut locker, "LOCK TABLE weak_1pc IN SHARE MODE NOWAIT").await?;
-    assert_eq!(code, "55P03", "explicit UPDATE must hold durable ROW EXCLUSIVE");
+    assert_eq!(
+      code, "55P03",
+      "explicit UPDATE must hold durable ROW EXCLUSIVE"
+    );
     run_ok(&mut locker, "ROLLBACK").await?;
     run_ok(&mut session, "COMMIT").await?;
     Ok::<(), Box<dyn error::Error>>(())

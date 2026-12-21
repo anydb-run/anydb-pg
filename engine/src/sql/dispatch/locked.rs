@@ -82,7 +82,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
             lock_timeout_ms: self.effective_timeout().lock_ms,
             abort,
             backend_pid: self.backend_pid(),
-                usage_snapshot: OnceCell::new(),
+            usage_snapshot: OnceCell::new(),
             effect: ddl_effect,
             stale_schema: Cell::new(false),
             listening_channel_li: self.engine.tier2.listening_channel_li(
@@ -226,20 +226,19 @@ impl<B: KvClient> EmbedSqlSession<B> {
             let (layout_changed, version_changed) = {
               let dir = self.engine.catalog.dir.borrow();
               let layout_changed = super::super::plan_cache::table_layout_changed(
-                catalog
-                  .table_li
-                  .iter()
-                  .map(|table| {
-                    (
-                      table.meta.table_id,
-                      table.meta.schema_id,
-                      table.meta.name.as_str(),
-                    )
-                  }),
+                catalog.table_li.iter().map(|table| {
+                  (
+                    table.meta.table_id,
+                    table.meta.schema_id,
+                    table.meta.name.as_str(),
+                  )
+                }),
                 dir
                   .table_li(org_id, db_id)
                   .filter(|(_, table)| {
-                    table.temp_owner.is_none_or(|owner| Some(owner) == temp_owner_valid)
+                    table
+                      .temp_owner
+                      .is_none_or(|owner| Some(owner) == temp_owner_valid)
                   })
                   .map(|(_, table)| {
                     (
@@ -252,12 +251,14 @@ impl<B: KvClient> EmbedSqlSession<B> {
               let version_changed = dir
                 .table_li(org_id, db_id)
                 .filter(|(_, table)| {
-                  table.temp_owner.is_none_or(|owner| Some(owner) == temp_owner_valid)
+                  table
+                    .temp_owner
+                    .is_none_or(|owner| Some(owner) == temp_owner_valid)
                 })
                 .any(|(_, table)| {
-                  catalog.table_by_id(table.meta.table_id).is_some_and(|old| {
-                    old.meta.table_version != table.meta.table_version
-                  })
+                  catalog
+                    .table_by_id(table.meta.table_id)
+                    .is_some_and(|old| old.meta.table_version != table.meta.table_version)
                 });
               (layout_changed, version_changed)
             };

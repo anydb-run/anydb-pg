@@ -10,7 +10,8 @@
 use std::{io, rc::Rc};
 
 use anydb_base::{
-  AuthCredential, EngineKind, Error as BaseError, LeaseOwnerId, RoleScope, TimeoutBudget, Tso,
+  AuthCredential, EngineKind, Error as BaseError, LeaseOwnerId, MetaUsageCtx, RoleScope,
+  TimeoutBudget, Tso,
 };
 use anydb_catalog::{DatabaseMeta, Error as CatalogError};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
@@ -42,8 +43,11 @@ use crate::{
 /// Org snapshots one worker core keeps resident in the org plane.
 const DEFAULT_ORG_CACHE_CAP: usize = 16_384;
 
+/// Per-core org control-plane store sharing the engine core's metadata context.
+pub type EmbedOrgStore<B = TiKvClient> = TiKvOrgStore<B, MetaUsageCtx>;
+
 /// Per-core org plane over the shared TiKV-backed `<prefix>_sys` store.
-pub type EmbedOrgPlane<B = TiKvClient> = OrgPlane<TiKvOrgStore<B>, TiKvOrgStore<B>>;
+pub type EmbedOrgPlane<B = TiKvClient> = OrgPlane<EmbedOrgStore<B>, EmbedOrgStore<B>>;
 
 /// PostgreSQL authentication adapter over one worker core's org plane.
 #[derive(Clone)]
@@ -120,11 +124,7 @@ impl<B: KvClient> PgOrgAuth<B> {
   ///
   /// Returns the first `SYS_CONN_LEASE` release failure after attempting all
   /// resident scopes.
-  pub async fn stop(
-    &self,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-  ) -> anydb_org::Result<usize> {
+  pub async fn stop(&self, budget: TimeoutBudget, abort: &AbortToken) -> anydb_org::Result<usize> {
     self.plane.stop(budget, abort).await
   }
 

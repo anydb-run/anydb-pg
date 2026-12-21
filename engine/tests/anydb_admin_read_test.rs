@@ -7,8 +7,8 @@ use std::{error, rc::Rc};
 
 use anydb_admin_core::{
   AdminIdentity, FrozenAdminSpi, OrgAdminSpi, UsageAdminSpi, UsageReading, UserAdminSpi,
+  spi::{DbCreateReq, UserBindReq},
 };
-use anydb_admin_core::spi::{DbCreateReq, UserBindReq};
 use anydb_base::{
   AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
@@ -168,13 +168,10 @@ async fn expect_sqlstate(
   sql: &str,
   expected: &str,
 ) -> TestResult {
-  let (sqlstate, msg) = run_sql(session, sql)
-    .await
-    .expect_err("expected SQL error");
+  let (sqlstate, msg) = run_sql(session, sql).await.expect_err("expected SQL error");
   assert_eq!(sqlstate, expected, "unexpected error for `{sql}`: {msg}");
   Ok(())
 }
-
 
 #[path = "anydb_admin_read_test/org_isolation.rs"]
 mod org_isolation;

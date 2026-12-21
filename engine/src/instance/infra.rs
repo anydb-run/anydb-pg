@@ -1,12 +1,14 @@
 //! Infra-core tick, usage flushing and shutdown.
 
-use super::*;
 use std::{collections::BTreeMap, time::Instant};
 
 use anydb_base::{DatabaseId, OrgId, RawUsageDelta, UserId, next_key, strinc};
-use anydb_catalog::{ObjHeader, NodeLease, SYS_META_OBJ, TableMeta, parse_obj_key, table_boundary};
+use anydb_catalog::{NodeLease, ObjHeader, SYS_META_OBJ, TableMeta, parse_obj_key, table_boundary};
 use anydb_kv::{GcLeaseStamp, GetReq, ReadMode, ScanReq};
 use anydb_store::{SqlTxn, SqlTxnCfg};
+
+use super::*;
+use crate::sql::flush_engine_table_locks;
 
 /// Upper bound of ready CDC batches drained by one infrastructure tick.
 const CDC_TICK_BATCH_CAP: usize = 64;
@@ -70,9 +72,7 @@ pub(crate) fn format_key_hex(key: &[u8]) -> String {
 /// workers stopped and sessions released, so the lease never disappears while
 /// local holders are still expected to exist.
 pub(crate) async fn finish_node_shutdown<B: KvClient>(engine: &Rc<EngineCtx<B>>) {
-  if let Err(err) =
-    crate::sql::flush_engine_table_locks(engine, TimeoutBudget::empty()).await
-  {
+  if let Err(err) = flush_engine_table_locks(engine, TimeoutBudget::empty()).await {
     log::warn!("anydb: table lock shutdown cleanup failed: {}", err.message);
   }
   for _ in 0..8 {
@@ -356,15 +356,13 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     delta: RawUsageDelta,
     at_ms: u64,
   ) -> bool {
-    self
-      .engine
-      .record_local_usage_delta(
-        org_id,
-        db_id,
-        UserId::new(0),
-        at_ms / anydb_usage::HOUR_MS,
-        delta,
-      );
+    self.engine.record_local_usage_delta(
+      org_id,
+      db_id,
+      UserId::new(0),
+      at_ms / anydb_usage::HOUR_MS,
+      delta,
+    );
     true
   }
 
@@ -529,17 +527,14 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
           owner_id: lease.owner_id.get(),
           lease_epoch: lease.lease_epoch,
         };
-        if let Err(err) = pinned(|| {
-          gc_ssi_epoch_tick(&self.engine, stamp, gc_budget, &mut self.gc_ssi_cursor)
-        })
-        .await
+        if let Err(err) =
+          pinned(|| gc_ssi_epoch_tick(&self.engine, stamp, gc_budget, &mut self.gc_ssi_cursor))
+            .await
         {
           log::warn!("anydb: infra SSI epoch GC failed: {err}");
         }
-        pinned(|| {
-          gc_maint::run_holder_sweeps(&self.engine, now_ms, &mut self.gc_maint, gc_budget)
-        })
-        .await;
+        pinned(|| gc_maint::run_holder_sweeps(&self.engine, now_ms, &mut self.gc_maint, gc_budget))
+          .await;
       }
     }
     Ok(sent)

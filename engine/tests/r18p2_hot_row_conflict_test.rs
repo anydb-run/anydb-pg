@@ -311,7 +311,10 @@ impl KvClient for ConflictClient {
     max_region: usize,
     budget: TimeoutBudget,
   ) -> KvResult<()> {
-    self.inner.warm_suffix(lower, upper, max_region, budget).await
+    self
+      .inner
+      .warm_suffix(lower, upper, max_region, budget)
+      .await
   }
 
   fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
@@ -351,14 +354,8 @@ async fn setup_conflict_instance() -> Result<
   let keyspace = KeyspaceCodec::new(id, &codec.name);
   let (client, state) = ConflictClient::new(MockTiKvClient::new(cluster.clone(), keyspace));
   let engine = EngineCtx::from_backend(client, &cfg)?;
-  let instance = AnyDbInstance::from_engine(
-    cfg,
-    engine,
-    &PluginSet::new(),
-    Tso::ZERO,
-    Rc::new(cluster),
-  )
-  .await?;
+  let instance =
+    AnyDbInstance::from_engine(cfg, engine, &PluginSet::new(), Tso::ZERO, Rc::new(cluster)).await?;
   let engine = instance.engine_handle();
   let (org, db, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
@@ -394,14 +391,8 @@ async fn setup_mock_instance() -> Result<
   let id = KeyspaceId::new(codec.id.unwrap_or(1).min(0x00FF_FFFF))?;
   let keyspace = KeyspaceCodec::new(id, &codec.name);
   let engine = EngineCtx::from_backend(MockTiKvClient::new(cluster.clone(), keyspace), &cfg)?;
-  let instance = AnyDbInstance::from_engine(
-    cfg,
-    engine,
-    &PluginSet::new(),
-    Tso::ZERO,
-    Rc::new(cluster),
-  )
-  .await?;
+  let instance =
+    AnyDbInstance::from_engine(cfg, engine, &PluginSet::new(), Tso::ZERO, Rc::new(cluster)).await?;
   let engine = instance.engine_handle();
   let (org, db, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
@@ -506,7 +497,10 @@ fn fast_update_retries_lock_unavailable_and_shares_lock_deadline() -> TestResult
     let err = run_extended_stmt(&mut session, "p2", "upd", &[Some(b"hot")], budget, &abort)
       .await
       .expect_err("persistent lock under lock_timeout must fail");
-    assert!(err.starts_with("55P03:"), "expected 55P03 lock timeout, got {err}");
+    assert!(
+      err.starts_with("55P03:"),
+      "expected 55P03 lock timeout, got {err}"
+    );
     assert!(
       started.elapsed() < Duration::from_secs(1),
       "retry loop must share one lock deadline"
@@ -548,7 +542,15 @@ fn concurrent_32_hot_row_updates_and_inserts_succeed_zero_error() -> TestResult 
         for round in 0..3u32 {
           let portal = format!("u_{worker}_{round}");
           sql(session.begin_simple_batch(budget, &abort).await)?;
-          run_extended_stmt(&mut session, &portal, "upd", &[Some(b"hot")], budget, &abort).await?;
+          run_extended_stmt(
+            &mut session,
+            &portal,
+            "upd",
+            &[Some(b"hot")],
+            budget,
+            &abort,
+          )
+          .await?;
           sql(session.sync(true).await)?;
           ok_cnt.set(ok_cnt.get().saturating_add(1));
         }
@@ -644,7 +646,10 @@ fn autocommit_insert_retries_transient_errors_but_not_unique_or_undetermined() -
         .await,
     )
     .expect_err("duplicate PK must not be retried");
-    assert!(dup_err.starts_with("23505:"), "expected 23505, got {dup_err}");
+    assert!(
+      dup_err.starts_with("23505:"),
+      "expected 23505, got {dup_err}"
+    );
     assert_eq!(state.borrow().prewrite_call_cnt - before, 1);
 
     // `Undetermined` must never be replayed blindly.

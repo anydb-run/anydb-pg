@@ -10,6 +10,8 @@ use std::{rc::Rc, time::Instant};
 /// Enclosing-row stack forwarded to a leaf builder.
 pub(super) type LeafOuter<'a> = Option<&'a OuterRowCell>;
 
+#[doc(hidden)]
+pub use analyze::{check_temp_schema_usage, insert_temp_schema_for_test};
 use anydb_base::{
   ColId, DatabaseId, Error, IndexId, KeyBound, KeyRange, LockStrength as AstLockStrength,
   LockStrength as StoreLockStrength, LockWait as AstLockWait, LockWait, OrgId, OwnedDatum,
@@ -60,9 +62,15 @@ use anydb_plugin_spi::{PluginFuncDef, PluginRegistry, PluginScope, PluginVolatil
 use anydb_sql_dialect::{PgDialect, SqlDialect};
 use anydb_sql_ir::{JoinKind as AstJoinKind, SortDir};
 use anydb_store::{SqlTxn, TableStore};
+#[doc(hidden)]
+pub use ctx::dag::compile_leaf_scan_dag;
 use hio::sync::Mutex;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+#[doc(hidden)]
+pub use pred::ScanPredContext as ScanPredContextForTest;
+#[doc(hidden)]
+pub use range::build_composite_key_bound as build_composite_key_bound_for_test;
 
 use super::{pinned, resolve_exact_type_and_elem, util, util::pg_config_name};
 use crate::{
@@ -72,15 +80,6 @@ use crate::{
     type_pg_oid,
   },
 };
-
-#[doc(hidden)]
-pub use analyze::{check_temp_schema_usage, insert_temp_schema_for_test};
-#[doc(hidden)]
-pub use ctx::dag::compile_leaf_scan_dag;
-#[doc(hidden)]
-pub use pred::ScanPredContext as ScanPredContextForTest;
-#[doc(hidden)]
-pub use range::build_composite_key_bound as build_composite_key_bound_for_test;
 
 mod analyze;
 mod ctx;
@@ -109,8 +108,8 @@ mod stream;
 
 pub(crate) use self::{
   analyze::{
-    AnalyzeTarget, ObjPrivReq, check_obj_priv, check_one_table_priv, check_plan_table_priv,
-    check_plan_table_priv_with_transition, check_admin_privilege, check_billing_privilege,
+    AnalyzeTarget, ObjPrivReq, check_admin_privilege, check_billing_privilege, check_obj_priv,
+    check_one_table_priv, check_plan_table_priv, check_plan_table_priv_with_transition,
     execute_analyze,
   },
   ctx::{
