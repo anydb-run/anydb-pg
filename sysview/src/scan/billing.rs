@@ -259,6 +259,7 @@ pub(super) fn catalog_oid_state<S: MetaSource>(
         11 => 0,
         13_207 => 1,
         13_208 => 2,
+        13_209 => 3,
         _ => usize::MAX,
       }) {
         return State::Buffer {

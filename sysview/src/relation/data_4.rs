@@ -79,4 +79,41 @@ pub(super) const RELATION_CHUNK_4: &[RelationSpec] = &[
       c!("value", Text),
     ]
   ),
+  rel!(
+    9311,
+    CRON_SCHEMA,
+    "job",
+    View,
+    RelSource::Admin(AdminKind::CronJob),
+    [
+      c!("jobid", Int8),
+      c!("schedule", Text),
+      c!("command", Text),
+      c!("nodename", Text),
+      c!("nodeport", Int4),
+      c!("database", Text),
+      c!("username", Text),
+      c!("active", Bool),
+      c!("jobname", Text),
+    ]
+  ),
+  rel!(
+    9312,
+    CRON_SCHEMA,
+    "job_run_details",
+    View,
+    RelSource::Admin(AdminKind::CronJobRunDetails),
+    [
+      c!("jobid", Int8),
+      c!("runid", Int8),
+      c!("job_pid", Int4),
+      c!("database", Text),
+      c!("username", Text),
+      c!("command", Text),
+      c!("status", Text),
+      c!("return_message", Text, null),
+      c!("start_time", Int8),
+      c!("end_time", Int8),
+    ]
+  ),
 ];

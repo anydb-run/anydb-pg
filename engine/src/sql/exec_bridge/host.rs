@@ -203,6 +203,9 @@ impl SchemaOidMap {
     if name.eq_ignore_ascii_case("anydb") {
       return ANYDB_SCHEMA_OID;
     }
+    if name.eq_ignore_ascii_case("cron") {
+      return CRON_SCHEMA_OID;
+    }
     self
       .oid_by_name
       .get(&name.to_ascii_lowercase())
@@ -217,13 +220,16 @@ const PG_CATALOG_OID: u32 = 11;
 const INFORMATION_SCHEMA_OID: u32 = 13_207;
 /// `anydb` schema OID.
 const ANYDB_SCHEMA_OID: u32 = 13_208;
+/// `cron` schema OID.
+const CRON_SCHEMA_OID: u32 = 13_209;
 /// Fallback OID reported for an unresolved schema name.
 const PUBLIC_FALLBACK_OID: u32 = 2_200;
 /// Fixed `(name, oid)` pairs of the system schemas.
-const SYSTEM_SCHEMA_OID_LI: [(&str, u32); 3] = [
+const SYSTEM_SCHEMA_OID_LI: [(&str, u32); 4] = [
   ("pg_catalog", PG_CATALOG_OID),
   ("information_schema", INFORMATION_SCHEMA_OID),
   ("anydb", ANYDB_SCHEMA_OID),
+  ("cron", CRON_SCHEMA_OID),
 ];
 
 pub(super) fn build_snapshot_source<B: KvClient>(

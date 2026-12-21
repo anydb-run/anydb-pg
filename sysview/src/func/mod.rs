@@ -33,8 +33,9 @@ use crate::{
   error::{Error, Result},
   oid::cached_oid_map,
   relation::{
-    ANYDB_SCHEMA, ANYDB_SCHEMA_ID, ANYDB_SCHEMA_OID, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID,
-    PG_CATALOG, PG_CATALOG_SCHEMA_ID, relation_by_oid, relation_in,
+    ANYDB_SCHEMA, ANYDB_SCHEMA_ID, ANYDB_SCHEMA_OID, CRON_SCHEMA, CRON_SCHEMA_ID,
+    INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, PG_CATALOG, PG_CATALOG_SCHEMA_ID, relation_by_oid,
+    relation_in,
   },
   scan::{GucWrite, Scope, SysContext, effective_index_li},
   source::{ActivityMeta, BackendSignal, BackendSignalKind, MetaSource, schema_pg_oid},

@@ -12,6 +12,8 @@ pub const PG_CATALOG: &str = "pg_catalog";
 pub const INFORMATION_SCHEMA: &str = "information_schema";
 /// Dedicated AnyDB control-plane schema.
 pub const ANYDB_SCHEMA: &str = "anydb";
+/// Built-in `pg_cron`-compatible scheduler schema.
+pub const CRON_SCHEMA: &str = "cron";
 
 /// Relation kind shown in ``pg_class.relkind``.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -273,6 +275,10 @@ pub enum AdminKind {
   AccountFrozen,
   /// `anydb.usage` (9309).
   Usage,
+  /// `cron.job` (9311).
+  CronJob,
+  /// `cron.job_run_details` (9312).
+  CronJobRunDetails,
 }
 
 /// Where the scanner gets rows from.
@@ -407,10 +413,12 @@ const fn concat_relation(
   let _ = copy_relation_into(&mut out, at, chunk_4);
   out
 }
-/// Looks up a relation by unqualified name, preferring `pg_catalog` and skipping `anydb`.
+/// Looks up a relation by unqualified name, preferring `pg_catalog` and skipping `anydb`/`cron`.
 pub fn relation(name: &str) -> Option<&'static RelationSpec> {
   RELATION_LI.iter().find(|rel| {
-    !rel.schema.eq_ignore_ascii_case(ANYDB_SCHEMA) && rel.name.eq_ignore_ascii_case(name)
+    !rel.schema.eq_ignore_ascii_case(ANYDB_SCHEMA)
+      && !rel.schema.eq_ignore_ascii_case(CRON_SCHEMA)
+      && rel.name.eq_ignore_ascii_case(name)
   })
 }
 
@@ -429,6 +437,10 @@ pub const INFORMATION_SCHEMA_ID: SchemaId = SchemaId::new(u64::MAX);
 pub const ANYDB_SCHEMA_ID: SchemaId = SchemaId::new(u64::MAX - 1);
 /// Fixed `pg_namespace.oid` of `anydb`.
 pub const ANYDB_SCHEMA_OID: u32 = 13_208;
+/// Synthetic schema id of `cron`.
+pub const CRON_SCHEMA_ID: SchemaId = SchemaId::new(u64::MAX - 2);
+/// Fixed `pg_namespace.oid` of `cron`.
+pub const CRON_SCHEMA_OID: u32 = 13_209;
 /// First OID PostgreSQL reserves for user objects.
 pub const FIRST_NORMAL_OBJECT_ID: u32 = 16_384;
 
@@ -437,6 +449,7 @@ pub fn is_system_schema(schema: &str) -> bool {
   schema.eq_ignore_ascii_case(PG_CATALOG)
     || schema.eq_ignore_ascii_case(INFORMATION_SCHEMA)
     || schema.eq_ignore_ascii_case(ANYDB_SCHEMA)
+    || schema.eq_ignore_ascii_case(CRON_SCHEMA)
 }
 
 /// Synthetic identifier of `schema` when it is a system schema.
@@ -447,6 +460,8 @@ pub const fn system_schema_of(schema: &str) -> Option<SchemaId> {
     Some(INFORMATION_SCHEMA_ID)
   } else if eq_ignore_ascii_case_const(schema, ANYDB_SCHEMA) {
     Some(ANYDB_SCHEMA_ID)
+  } else if eq_ignore_ascii_case_const(schema, CRON_SCHEMA) {
+    Some(CRON_SCHEMA_ID)
   } else {
     None
   }
@@ -517,8 +532,12 @@ pub const ANYDB_DB_GRANT_OID: u32 = 9_304;
 pub const ANYDB_ACCOUNT_FROZEN_OID: u32 = 9_308;
 /// Fixed OID of `anydb.usage`.
 pub const ANYDB_USAGE_OID: u32 = 9_309;
+/// Fixed OID of `cron.job`.
+pub const CRON_JOB_OID: u32 = 9_311;
+/// Fixed OID of `cron.job_run_details`.
+pub const CRON_JOB_RUN_DETAILS_OID: u32 = 9_312;
 
-/// Whether `oid` names a relation in the `anydb` control-plane schema.
+/// Whether `oid` names a relation in the `anydb` control-plane or `cron` schema.
 pub const fn is_admin_view(oid: u32) -> bool {
   matches!(
     oid,
@@ -528,10 +547,12 @@ pub const fn is_admin_view(oid: u32) -> bool {
       | ANYDB_DB_GRANT_OID
       | ANYDB_ACCOUNT_FROZEN_OID
       | ANYDB_USAGE_OID
+      | CRON_JOB_OID
+      | CRON_JOB_RUN_DETAILS_OID
   )
 }
 
-/// Maps an `anydb.*` relation OID to its [`AdminKind`].
+/// Maps an `anydb.*` or `cron.*` relation OID to its [`AdminKind`].
 pub const fn admin_kind_of(oid: u32) -> Option<AdminKind> {
   match oid {
     ANYDB_ORG_OID => Some(AdminKind::Org),
@@ -540,6 +561,8 @@ pub const fn admin_kind_of(oid: u32) -> Option<AdminKind> {
     ANYDB_DB_GRANT_OID => Some(AdminKind::DbGrant),
     ANYDB_ACCOUNT_FROZEN_OID => Some(AdminKind::AccountFrozen),
     ANYDB_USAGE_OID => Some(AdminKind::Usage),
+    CRON_JOB_OID => Some(AdminKind::CronJob),
+    CRON_JOB_RUN_DETAILS_OID => Some(AdminKind::CronJobRunDetails),
     _ => None,
   }
 }

@@ -38,9 +38,9 @@ use crate::{
   guc::GucState,
   oid::{DerivedOidMap, EpochOidMap, cached_oid_map},
   relation::{
-    ANYDB_SCHEMA, ANYDB_SCHEMA_ID, BillingKind, CatalogKind, DictKind, FIRST_NORMAL_OBJECT_ID,
-    INFORMATION_SCHEMA, InfoKind, PG_CATALOG, RELATION_LI, RelKind, RelSource, RelationSpec,
-    relation, relation_by_oid, relation_in,
+    ANYDB_SCHEMA, ANYDB_SCHEMA_ID, BillingKind, CRON_SCHEMA, CRON_SCHEMA_ID, CatalogKind, DictKind,
+    FIRST_NORMAL_OBJECT_ID, INFORMATION_SCHEMA, InfoKind, PG_CATALOG, RELATION_LI, RelKind,
+    RelSource, RelationSpec, relation, relation_by_oid, relation_in,
   },
   source::{
     ActivityMeta, DefaultAclMeta, ExtensionMeta, MetaSource, OBJ_ACL_DB, OBJ_ACL_SCHEMA,

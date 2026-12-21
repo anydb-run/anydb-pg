@@ -24,7 +24,11 @@ use ihash::{HashMap, HashMapExt, HashSet};
 
 use super::{AdminRowMap, admin_err_diag, admin_identity_of};
 use crate::{
-  sql::{exec_bridge::BridgeCtx, util},
+  sql::{
+    cron::{load_job_row_li, load_run_row_li},
+    exec_bridge::BridgeCtx,
+    util,
+  },
   tier2::SqlRoutine,
 };
 
@@ -722,14 +726,17 @@ pub(crate) async fn preload_admin_row_map<B: KvClient + Clone + 'static>(
     return Ok(None);
   }
   let identity = admin_identity_of(ctx.auth);
-  if let Err(err) = identity.require_viewer() {
-    let usage_only = ctx.auth.scope == anydb_base::RoleScope::DatabaseScoped
-      && view_li
-        .iter()
-        .all(|view_id| matches!(admin_kind_of(*view_id), Some(AdminKind::Usage)));
-    if !usage_only {
-      return Err(admin_err_diag(err));
-    }
+  let self_scoped = view_li.iter().all(|view_id| {
+    matches!(
+      admin_kind_of(*view_id),
+      Some(AdminKind::CronJob | AdminKind::CronJobRunDetails)
+    ) || (ctx.auth.scope == anydb_base::RoleScope::DatabaseScoped
+      && matches!(admin_kind_of(*view_id), Some(AdminKind::Usage)))
+  });
+  if let Err(err) = identity.require_viewer()
+    && !self_scoped
+  {
+    return Err(admin_err_diag(err));
   }
   let plane = ctx.engine.admin_plane();
   let filter_map = collect_scan_filters(plan);
@@ -769,6 +776,12 @@ pub(crate) async fn preload_admin_row_map<B: KvClient + Clone + 'static>(
           );
         }
         row_li
+      }
+      AdminKind::CronJob => {
+        load_job_row_li(ctx.engine.kv_backend(), ctx.auth.org_id.get(), ctx.budget).await?
+      }
+      AdminKind::CronJobRunDetails => {
+        load_run_row_li(ctx.engine.kv_backend(), ctx.auth.org_id.get(), ctx.budget).await?
       }
     };
     map.insert(view_id, row_li);

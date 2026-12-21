@@ -137,6 +137,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
         }
 
         match parsed.stmt(stmt_id) {
+          Stmt::Select(_) => {
+            if pinned(|| self.try_exec_cron_select(parsed, stmt_id, budget)).await? {
+              return Ok(());
+            }
+          }
           Stmt::SetConstraints(_) => {
             let res = pinned(|| self.exec_set_constraints(text, budget, abort)).await;
             if res.is_err() && self.txn.state == TransactionStatus::InTransaction {

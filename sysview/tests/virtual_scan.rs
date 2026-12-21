@@ -8,7 +8,7 @@ use anydb_base::{
 use anydb_catalog::{ColumnMeta, ConstraintMeta, ReplicaIdentity, TableMeta};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_sysview::{
-  ANYDB_SCHEMA, Lookup, MetaSource, OID_START, SnapshotSource, SysContext, SysPredicate,
+  ANYDB_SCHEMA, CRON_SCHEMA, Lookup, MetaSource, OID_START, SnapshotSource, SysContext, SysPredicate,
   UsageCounter, UsageDbSummary, UsageSnapshot, VirtualSysTableScan, relation, relation_in,
 };
 use anydb_plan::{SchemaSnapshot, TableSnapshot};
@@ -35,7 +35,11 @@ fn user_class_row_li(source: &SnapshotSource, ctx: &SysContext) -> Vec<Vec<Owned
     .filter(|row| {
       row[name_col]
         .as_text()
-        .is_none_or(|name| relation(name).is_none() && relation_in(ANYDB_SCHEMA, name).is_none())
+        .is_none_or(|name| {
+          relation(name).is_none()
+            && relation_in(ANYDB_SCHEMA, name).is_none()
+            && relation_in(CRON_SCHEMA, name).is_none()
+        })
     })
     .collect()
 }

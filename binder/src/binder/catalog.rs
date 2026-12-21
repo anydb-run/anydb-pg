@@ -2,8 +2,9 @@
 
 use anydb_base::{DatabaseId, SchemaId};
 use anydb_pg_sysview::{
-  ANYDB_SCHEMA, ANYDB_SCHEMA_ID, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, PG_CATALOG,
-  PG_CATALOG_SCHEMA_ID, is_system_schema, system_schema_of, virtual_relation,
+  ANYDB_SCHEMA, ANYDB_SCHEMA_ID, CRON_SCHEMA, CRON_SCHEMA_ID, INFORMATION_SCHEMA,
+  INFORMATION_SCHEMA_ID, PG_CATALOG, PG_CATALOG_SCHEMA_ID, is_system_schema, system_schema_of,
+  virtual_relation,
 };
 use anydb_plan::{Error, Result, catalog::CatalogView};
 
@@ -103,6 +104,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     if relation.schema_id == PG_CATALOG_SCHEMA_ID
       || relation.schema_id == INFORMATION_SCHEMA_ID
       || relation.schema_id == ANYDB_SCHEMA_ID
+      || relation.schema_id == CRON_SCHEMA_ID
       || is_system_schema(
         self
           .catalog
@@ -115,6 +117,8 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         PG_CATALOG
       } else if relation.schema_id == INFORMATION_SCHEMA_ID {
         INFORMATION_SCHEMA
+      } else if relation.schema_id == CRON_SCHEMA_ID {
+        CRON_SCHEMA
       } else {
         ANYDB_SCHEMA
       };

@@ -15,6 +15,7 @@ use crate::{
   cluster::{SessionActivity, SessionCancel, embedded_pid},
 };
 pub(crate) mod admin;
+pub mod cron;
 pub(crate) mod ddl;
 pub(crate) mod dml_host;
 #[doc(hidden)]

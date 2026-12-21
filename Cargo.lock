@@ -144,6 +144,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_cron_spi"
+version = "0.1.0"
+dependencies = [
+ "anydb_worker_spi",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_ddl"
 version = "0.1.2"
 dependencies = [
@@ -466,6 +474,7 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_cdc",
+ "anydb_cron_spi",
  "anydb_ddl",
  "anydb_engine_spi",
  "anydb_exec",
@@ -850,6 +859,14 @@ dependencies = [
  "itoa",
  "thiserror",
  "zerocopy",
+]
+
+[[package]]
+name = "anydb_worker_spi"
+version = "0.1.0"
+dependencies = [
+ "anydb_kv_spi",
+ "thiserror",
 ]
 
 [[package]]

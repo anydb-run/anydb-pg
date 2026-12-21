@@ -184,7 +184,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
           // database catalog stores no row for them. Emit them once per scan,
           // ahead of the first scope, so a multi-database clamp never repeats
           // them.
-          let sys_offset = if scope == 0 { 3 } else { 0 };
+          let sys_offset = if scope == 0 { 4 } else { 0 };
           if scope == 0
             && let Some(row) = system_schema_row(index)
           {
@@ -297,7 +297,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
             .source
             .role_by_oid(pos.org, 10)
             .map_or_else(String::new, |role| role.name.as_str().to_owned());
-          let sys_offset = if scope == 0 { 3 } else { 0 };
+          let sys_offset = if scope == 0 { 4 } else { 0 };
           if scope == 0
             && let Some(name) = system_schema_name(index)
           {
@@ -683,6 +683,7 @@ pub(super) fn system_schema_row(index: usize) -> Option<Row> {
     0 => 11,
     1 => 13_207,
     2 => 13_208,
+    3 => 13_209,
     _ => return None,
   };
   Some(vec![
@@ -699,6 +700,7 @@ fn system_schema_name(index: usize) -> Option<&'static str> {
     0 => Some(PG_CATALOG),
     1 => Some(INFORMATION_SCHEMA),
     2 => Some(ANYDB_SCHEMA),
+    3 => Some(CRON_SCHEMA),
     _ => None,
   }
 }
