@@ -117,28 +117,28 @@ fn hot_path_future_sizes_stay_bounded() -> TestResult {
     };
 
     assert!(
-      bind_sz <= 1_536,
-      "bind future regressed: {bind_sz} bytes (limit 1536)"
+      bind_sz <= 1_344,
+      "bind future regressed: {bind_sz} bytes (limit 1344)"
     );
     assert!(
-      exec_sz <= 5_632,
-      "execute_portal future regressed: {exec_sz} bytes (limit 5632)"
+      exec_sz <= 4_608,
+      "execute_portal future regressed: {exec_sz} bytes (limit 4608)"
     );
     assert!(
-      sync_sz <= 256,
-      "sync future regressed: {sync_sz} bytes (limit 256)"
+      sync_sz <= 208,
+      "sync future regressed: {sync_sz} bytes (limit 208)"
     );
     assert!(
-      end_batch_sz <= 256,
-      "end_simple_batch future regressed: {end_batch_sz} bytes (limit 256)"
+      end_batch_sz <= 192,
+      "end_simple_batch future regressed: {end_batch_sz} bytes (limit 192)"
     );
     assert!(
-      close_sz <= 1_536,
-      "close_portal future regressed: {close_sz} bytes (limit 1536)"
+      close_sz <= 1_472,
+      "close_portal future regressed: {close_sz} bytes (limit 1472)"
     );
     assert!(
-      parse_sz <= 640,
-      "parse future regressed: {parse_sz} bytes (limit 640)"
+      parse_sz <= 528,
+      "parse future regressed: {parse_sz} bytes (limit 528)"
     );
     Ok(())
   }))

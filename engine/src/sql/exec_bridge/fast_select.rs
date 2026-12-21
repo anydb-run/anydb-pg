@@ -468,25 +468,40 @@ fn project_row(fast: &PointSelectFastPlan, plan: &PlanRef<'_>, mut row: DataRow,
   Ok(out)
 }
 
+/// Filter verdict of one decoded row.
+enum RowVerdict {
+  Keep(DataRow),
+  Drop,
+  Fallback,
+}
+
+fn filter_project_one(
+  fast: &PointSelectFastPlan,
+  plan_ref: &PlanRef<'_>,
+  row: DataRow,
+  slot: &SlotValue,
+  env: EvalEnv<'_, NoSysView>,
+  fallback_on_miss: bool,
+) -> PgResult<RowVerdict> {
+  for pred in &fast.pred_li {
+    if !predicate_holds_env(plan_ref, *pred, &row, slot, env).map_err(exec_diag)? {
+      return Ok(if fallback_on_miss { RowVerdict::Fallback } else { RowVerdict::Drop });
+    }
+  }
+  Ok(RowVerdict::Keep(project_row(fast, plan_ref, row, slot, env)?))
+}
+
 fn filter_and_project_rows(
   fast: &PointSelectFastPlan,
   plan_ref: &PlanRef<'_>,
   row_li: Vec<Option<DataRow>>,
   slot: &SlotValue,
   env: EvalEnv<'_, NoSysView>,
-  fallback_on_miss: bool,
 ) -> PgResult<Option<Vec<DataRow>>> {
   let mut out_li = Vec::with_capacity(row_li.len());
   for row in row_li.into_iter().flatten() {
-    let mut held = true;
-    for pred in &fast.pred_li {
-      if !predicate_holds_env(plan_ref, *pred, &row, slot, env).map_err(exec_diag)? { held = false; break; }
-    }
-    if held {
-      out_li.push(project_row(fast, plan_ref, row, slot, env)?);
-    } else if fallback_on_miss {
-      // A concurrent update may have moved the unique key onto another row.
-      return Ok(None);
+    if let RowVerdict::Keep(row) = filter_project_one(fast, plan_ref, row, slot, env, false)? {
+      out_li.push(row);
     }
   }
   Ok(Some(out_li))
@@ -512,13 +527,17 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
     return Ok(None);
   };
   let meta = fast.store.meta();
-  let (row_li, is_unique_probe) = match probe {
+  let env: EvalEnv<'_, NoSysView> = EvalEnv {
+    host: None, policy: dialect_policy::<PgDialect>(), now_micro: Some(ctx.stmt_now_micro),
+    effect: fast.needs_effect.then_some(ctx.effect.as_ref()),
+  };
+  let row_li = match probe {
     PointProbe::Pk(handle_li) => {
       if handle_li.is_empty() { return Ok(Some(Vec::new())); }
       let mut txn = ctx.txn.lock().await;
       let keyspace_id = txn.keyspace_id();
       txn.track_read(ReadShape::Point, meta.phys_table_id, meta.scope_id).await.map_err(store_error_diag)?;
-      let row_li = if let Some((strength, policy)) = fast.lock {
+      if let Some((strength, policy)) = fast.lock {
         let key_li: Vec<Vec<u8>> = handle_li.iter().map(|handle| fast.store.row_key(handle)).collect();
         let raw_li = if let [key] = key_li.as_slice() {
           vec![txn.get_for_update_row(key, strength, policy).await.map_err(store_error_diag)?]
@@ -536,8 +555,7 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
         out
       } else {
         fast.store.batch_get_projected_row_li(&mut txn, &handle_li, &fast.projection).await.map_err(store_error_diag)?
-      };
-      (row_li, false)
+      }
     }
     PointProbe::UniqueIndex { key, .. } => {
       let mut txn = ctx.txn.lock().await;
@@ -553,21 +571,21 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
       } else {
         txn.get(&row_key).await.map_err(store_error_diag)?
       };
-      let row = match raw {
-        Some(raw) => {
-          let aad = anydb_store::RowKeyAad::new(keyspace_id, &row_key);
-          Some(fast.store.decode_projected(&raw, &fast.projection, aad).map_err(store_error_diag)?)
-        }
-        None => None,
+      drop(txn);
+      let Some(raw) = raw else { return Ok(Some(Vec::new())); };
+      let aad = anydb_store::RowKeyAad::new(keyspace_id, &row_key);
+      let row = fast.store.decode_projected(&raw, &fast.projection, aad).map_err(store_error_diag)?;
+      // A concurrent update may have moved the unique key onto another row.
+      let mut out_li = match filter_project_one(fast, &plan_ref, row, &slot, env, fast.lock.is_some())? {
+        RowVerdict::Keep(row) => vec![row],
+        RowVerdict::Drop => Vec::new(),
+        RowVerdict::Fallback => return Ok(None),
       };
-      (vec![row], true)
+      if let Some(limit) = resolved_limit { out_li.truncate(limit); }
+      return Ok(Some(out_li));
     }
   };
-  let env: EvalEnv<'_, NoSysView> = EvalEnv {
-    host: None, policy: dialect_policy::<PgDialect>(), now_micro: Some(ctx.stmt_now_micro),
-    effect: fast.needs_effect.then_some(ctx.effect.as_ref()),
-  };
-  let mut out = filter_and_project_rows(fast, &plan_ref, row_li, &slot, env, is_unique_probe && fast.lock.is_some())?;
+  let mut out = filter_and_project_rows(fast, &plan_ref, row_li, &slot, env)?;
   if let (Some(rows), Some(limit)) = (out.as_mut(), resolved_limit) { rows.truncate(limit); }
   Ok(out)
 }

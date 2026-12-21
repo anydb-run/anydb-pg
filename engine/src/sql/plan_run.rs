@@ -191,7 +191,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         };
         let exec = execute_point_select_autocommit(
           AutocommitSelectCtx { engine: &self.engine, time_zone: tz_name.as_deref().unwrap_or("") },
-          fast, &req.plan, &mut req.param_li, self.env.stmt_now_micro, req.budget, &mut flat_out,
+          fast, &req.plan, &mut req.param_li, (self.env.stmt_now_micro, req.budget), &mut flat_out,
         );
         match run_with_budget(req.budget, exec).await {
           Ok(Some(row_cnt)) => {

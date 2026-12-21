@@ -153,13 +153,12 @@ async fn autocommit_get_one_tso<B: KvClient>(
 /// Performs a single-key leader read at `u64::MAX`, falling back to a real TSO on `KeyLocked`.
 async fn autocommit_get_one<B: KvClient>(
   backend: &B,
-  key: Vec<u8>,
+  key: &[u8],
   budget: TimeoutBudget,
-  fallback_key: impl FnOnce() -> Vec<u8>,
 ) -> PgResult<Option<Vec<u8>>> {
   match backend
     .get(GetReq {
-      key_li: vec![key],
+      key_li: vec![key.to_vec()],
       ts: u64::MAX,
       mode: ReadMode::Leader,
       budget,
@@ -170,7 +169,7 @@ async fn autocommit_get_one<B: KvClient>(
   {
     Ok(raw_li) => Ok(raw_li.into_iter().next().flatten()),
     Err(KvError::KeyLocked(_)) => {
-      pinned(|| autocommit_get_one_tso(backend, fallback_key(), budget)).await
+      pinned(|| autocommit_get_one_tso(backend, key.to_vec(), budget)).await
     }
     Err(err) => Err(store_error_diag(err.into())),
   }
@@ -180,14 +179,14 @@ async fn autocommit_get_one<B: KvClient>(
 /// to a real TSO on `KeyLocked` or when the keys are not known to share one region.
 async fn autocommit_get_many<B: KvClient>(
   backend: &B,
-  key_li: Vec<Vec<u8>>,
+  key_li: &[Vec<u8>],
   budget: TimeoutBudget,
 ) -> PgResult<Vec<Option<Vec<u8>>>> {
   let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
   if backend.region_cnt(&key_ref_li) == Some(1) {
     match backend
       .get(GetReq {
-        key_li: key_li.clone(),
+        key_li: key_li.to_vec(),
         ts: u64::MAX,
         mode: ReadMode::Leader,
         budget,
@@ -207,7 +206,7 @@ async fn autocommit_get_many<B: KvClient>(
     .map_err(|err| store_error_diag(err.into()))?;
   backend
     .get(GetReq {
-      key_li,
+      key_li: key_li.to_vec(),
       ts,
       mode: ReadMode::Leader,
       budget,
@@ -239,7 +238,7 @@ async fn execute_autocommit_many<B: KvClient>(
     .iter()
     .map(|h| req.fast.store.row_key(h))
     .collect();
-  let raw_li = autocommit_get_many(req.backend, key_li.clone(), req.budget).await?;
+  let raw_li = autocommit_get_many(req.backend, &key_li, req.budget).await?;
   let plan_ref = PlanIr::as_ref(req.plan);
   let env: EvalEnv<'_, NoSysView> = EvalEnv {
     host: None,
@@ -279,17 +278,13 @@ async fn execute_autocommit_unique<B: KvClient>(
   key: Vec<u8>,
   out: &mut FastFlatOut<'_>,
 ) -> PgResult<Option<usize>> {
-  let idx_fallback = key.clone();
-  let Some(idx_val) = autocommit_get_one(req.backend, key, req.budget, || idx_fallback).await?
-  else {
+  let Some(idx_val) = autocommit_get_one(req.backend, &key, req.budget).await? else {
     return Ok(Some(0));
   };
   let handle = decode_unique_value(&idx_val, req.fast.store.handle_layout().handle_kind())
     .map_err(|err| store_error_diag(err.into()))?;
   let row_key = req.fast.store.row_key(&handle);
-  let Some(raw) =
-    autocommit_get_one(req.backend, row_key.clone(), req.budget, || row_key.clone()).await?
-  else {
+  let Some(raw) = autocommit_get_one(req.backend, &row_key, req.budget).await? else {
     return Ok(Some(0));
   };
   let one = OneRowCtx {
@@ -315,10 +310,10 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
   fast: &PointSelectFastPlan,
   plan: &Rc<PlanIr>,
   param_li: &mut Vec<OwnedDatum>,
-  stmt_now_micro: i64,
-  budget: TimeoutBudget,
+  timing: (i64, TimeoutBudget),
   out: &mut FastFlatOut<'_>,
 ) -> PgResult<Option<usize>> {
+  let (stmt_now_micro, budget) = timing;
   if fast.lock.is_some() {
     return Ok(None);
   }
@@ -360,9 +355,7 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
       }
       if let [handle] = handle_li.as_slice() {
         let key = fast.store.row_key(handle);
-        let Some(raw) =
-          autocommit_get_one(&backend, key.clone(), budget, || key.clone()).await?
-        else {
+        let Some(raw) = autocommit_get_one(&backend, &key, budget).await? else {
           return Ok(Some(0));
         };
         let one = OneRowCtx {

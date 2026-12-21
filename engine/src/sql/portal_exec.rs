@@ -48,6 +48,9 @@ enum PortalRunErr {
   Run(Box<PgDiag>),
 }
 
+/// CPU-metered outcome of [`EmbedSqlSession::run_portal`].
+type PortalRunOut = anydb_base::Result<PgResult<(usize, usize, bool)>>;
+
 /// Failed portal preparation facts passed to the cold cleanup helper.
 struct PortalPrepFail<'a, B: KvClient> {
   engine: &'a Rc<EngineCtx<B>>,
@@ -226,7 +229,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     &'s mut self,
     portal: &str,
     run: PortalRunMeter,
-    result: anydb_base::Result<PgResult<(usize, usize, bool)>>,
+    result: PortalRunOut,
   ) -> PgResult<ExecOutput<'s>> {
     let PortalRunMeter { meter, before } = run;
     let result = self.finish_cpu(&meter, before, result);
