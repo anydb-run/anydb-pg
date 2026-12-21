@@ -248,6 +248,9 @@ pub(crate) async fn execute_query_plan_flat_rc<B: KvClient>(
       .with_spill_work_mem(work_mem)
       .with_spill_dir(exec_spill_dir())
       .with_query_tracker(exec_query_tracker(work_mem));
+    if let Some(client) = ctx.engine_rc.parallel_client() {
+      exec_ctx = exec_ctx.with_parallel(client);
+    }
     exec_ctx.now_micro = ctx.stmt_now_micro;
     if let Some(host) = sys_host {
       exec_ctx = exec_ctx.with_sys_host(host);
@@ -346,6 +349,9 @@ async fn execute_query_plan_rc_outer<B: KvClient>(
         .with_spill_work_mem(work_mem)
         .with_spill_dir(exec_spill_dir())
         .with_query_tracker(exec_query_tracker(work_mem));
+      if let Some(client) = ctx.engine_rc.parallel_client() {
+        exec_ctx = exec_ctx.with_parallel(client);
+      }
       // Every operator of the statement observes the same `now()`.
       exec_ctx.now_micro = ctx.stmt_now_micro;
       if let Some(host) = sys_host.clone() {

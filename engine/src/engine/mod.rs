@@ -57,7 +57,7 @@ use anydb_catalog::{
   TableExtList, TableMeta, TxIdAllocator,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask};
-use anydb_exec::AutoIdCache;
+use anydb_exec::{AutoIdCache, parallel::ParallelClient};
 use anydb_expr::{CastContext, can_cast};
 use anydb_index::{KvHnsw, KvHnswIndex};
 use anydb_kv::{
@@ -552,6 +552,8 @@ pub struct EngineCtx<B: KvClient = TiKvClient> {
   pub(crate) inval: InvalPlane<B>,
   /// Plugin registry and native host of this core.
   pub(crate) plugin: PluginPlane,
+  /// Cross-core query scheduler client installed by the topology boot.
+  pub(crate) parallel: RefCell<Option<Rc<ParallelClient>>>,
 }
 
 /// Full 32-bit compute-node ID. The PID encoder applies the wire mask.

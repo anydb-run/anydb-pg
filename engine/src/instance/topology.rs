@@ -12,6 +12,7 @@ use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{ChangeWatcher, InvalidationKey, WatchWorker};
 use anydb_ddl::{GcAdvance, GcRun};
 use anydb_engine_spi::UsageSinkSpi;
+use anydb_exec::parallel::ParallelEndpoint;
 use anydb_kv::{GcCoordinator, KvClient, TiKvClient};
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{
@@ -86,6 +87,7 @@ pub struct InvalidationRx {
   watch: WatchWorker,
   user_rx: AsyncRx<spsc::Ring<RuntimeInvalidation>>,
   signal_rx: Option<NodeSignalRx>,
+  parallel: Option<ParallelEndpoint>,
 }
 
 impl InvalidationRx {
@@ -95,7 +97,12 @@ impl InvalidationRx {
     watch: WatchWorker,
     user_rx: AsyncRx<spsc::Ring<RuntimeInvalidation>>,
   ) -> Self {
-    Self { watch, user_rx, signal_rx: None }
+    Self {
+      watch,
+      user_rx,
+      signal_rx: None,
+      parallel: None,
+    }
   }
 
   /// Attaches the Infra core's lock-free notify/cancel fanout receiver.
@@ -105,9 +112,21 @@ impl InvalidationRx {
     self
   }
 
+  /// Attaches this SQL core's cross-core parallel scheduling endpoint.
+  #[must_use]
+  pub(crate) fn with_parallel_endpoint(mut self, endpoint: ParallelEndpoint) -> Self {
+    self.parallel = Some(endpoint);
+    self
+  }
+
   /// Takes the Infra core's lock-free notify/cancel fanout receiver once.
   pub fn take_signal_rx(&mut self) -> Option<NodeSignalRx> {
     self.signal_rx.take()
+  }
+
+  /// Takes the cross-core parallel scheduling endpoint once.
+  pub fn take_parallel_endpoint(&mut self) -> Option<ParallelEndpoint> {
+    self.parallel.take()
   }
 
   /// Receives the next invalidation or targeted user revocation.

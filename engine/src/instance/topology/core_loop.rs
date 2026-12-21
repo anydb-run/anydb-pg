@@ -1,6 +1,7 @@
 use std::cell::RefCell;
 
 use super::{usage_batch::*, *};
+use anydb_exec::parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker};
 use anydb_kv::GcLeaseStamp;
 use crate::{
   engine::drain_storage_rx,
@@ -108,7 +109,7 @@ where
       let _ = renew_stop.recv().await;
     }));
   }
-  let invalidation = match timeout(Duration::from_secs(5), endpoint_rx.recv()).await {
+  let mut invalidation = match timeout(Duration::from_secs(5), endpoint_rx.recv()).await {
     Ok(Ok(endpoint)) => endpoint,
     Ok(Err(err)) => {
       finish_sql_core(&engine, core_slot, &mut channel.done).await;
@@ -123,6 +124,11 @@ where
       ));
     }
   };
+  if let Some(endpoint) = invalidation.take_parallel_endpoint() {
+    let (client, worker_service) = endpoint.split();
+    engine.install_parallel_client(Rc::new(client));
+    spawn_worker(worker_service);
+  }
   // Databases are loaded lazily by the first session that names them, at a TSO
   // at or after the feed's start timestamp, so no eager cluster scan is needed.
   let report_abort = AbortSource::new();
@@ -316,6 +322,11 @@ where
     (0..input.worker_cnt).map(|_| None).collect();
   let mut signal_tx_li: Vec<Option<NodeSignalTx>> =
     (0..input.worker_cnt).map(|_| None).collect();
+  let mut parallel_ep_li: Vec<Option<ParallelEndpoint>> =
+    ParallelEndpoint::build(input.worker_cnt, PARALLEL_QUEUE_CAP)
+      .into_iter()
+      .map(Some)
+      .collect();
   for worker in worker_li {
     let core = worker.core();
     let tx = endpoint_tx_li
@@ -329,7 +340,15 @@ where
     *signal_tx_li
       .get_mut(core.saturating_sub(1))
       .ok_or_else(|| format!("missing signal fanout slot for core {core}"))? = Some(signal_tx);
-    tx.send(InvalidationRx::new(worker, user_rx).with_signal_rx(signal_rx))
+    let mut endpoint = InvalidationRx::new(worker, user_rx).with_signal_rx(signal_rx);
+    if let Some(parallel) = core
+      .checked_sub(1)
+      .and_then(|index| parallel_ep_li.get_mut(index))
+      .and_then(Option::take)
+    {
+      endpoint = endpoint.with_parallel_endpoint(parallel);
+    }
+    tx.send(endpoint)
       .await
       .map_err(|_| format!("SQL core {core} dropped its invalidation endpoint"))?;
   }

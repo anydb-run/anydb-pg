@@ -3,6 +3,7 @@
 use core::cell::Cell;
 
 use anydb_base::{BoundedLru, KeyspaceLayout};
+use anydb_exec::parallel::ParallelClient;
 use anydb_kv::GcPd;
 use anydb_net::{PID_CORE_MAX, PID_NODE_MASK};
 use anydb_plan::plan_cache::shared_plan_cache_bytes;
@@ -494,7 +495,19 @@ impl<B: KvClient> EngineCtx<B> {
       lease,
       inval,
       plugin,
+      parallel: RefCell::new(None),
     })
+  }
+
+  /// Installs this core's cross-core query scheduler client.
+  pub fn install_parallel_client(&self, client: Rc<ParallelClient>) {
+    *self.parallel.borrow_mut() = Some(client);
+  }
+
+  /// Borrows this core's cross-core query scheduler client, when present.
+  #[inline]
+  pub fn parallel_client(&self) -> Option<Rc<ParallelClient>> {
+    self.parallel.borrow().as_ref().cloned()
   }
 }
 
