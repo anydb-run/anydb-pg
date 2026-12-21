@@ -2,7 +2,7 @@
 
 use core::ops::Range;
 
-use anydb_base::{ColId, PrivFlag, ScopeId, SqlType, TableId};
+use anydb_base::{ColId, PrivFlag, SqlType, TableId};
 use anydb_catalog::ColumnMeta;
 use anydb_expr::{CastContext, ExprId, ExprNode};
 use anydb_pg_parser::{Assign, AstArena, Expr, ExprAstId, IndexElem, Literal, Node, NodeList};
@@ -28,8 +28,8 @@ mod merge;
 mod returning;
 mod update;
 
-/// Referenced table and scope of one foreign key.
-type FkTarget = Option<(TableId, Option<ScopeId>)>;
+/// Referenced table of one foreign key.
+type FkTarget = Option<TableId>;
 
 /// Inputs for validating an `ON CONFLICT` arbiter against a table's unique constraints/indexes.
 struct ArbiterSpec<'a> {
@@ -317,7 +317,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     })
   }
 
-  /// Resolves one foreign key's referenced relation to its table and scope.
+  /// Resolves one foreign key's referenced relation to its table.
   fn resolve_fk_target(&self, fk: &ForeignKey) -> Result<FkTarget> {
     let ref_name = fk.ref_table.as_str();
     let mut part_li = Vec::new();
@@ -329,11 +329,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let ResolvedRelation::Table(ref_table) = self.relation_of(&relation)? else {
       return Err(Error::Unsupported("foreign key target is not a base table"));
     };
-    Ok(Some((ref_table.meta.table_id, ref_table.meta.scope_id)))
-  }
-
-  pub(super) fn node_scope(table: &TableSnapshot) -> Option<ScopeId> {
-    table.meta.scope_id
+    Ok(Some(ref_table.meta.table_id))
   }
 
   pub(super) fn is_text_literal_or_null(&self, expr: ExprId) -> bool {

@@ -5,6 +5,7 @@ use anydb_kv::{KvClient, PdClient};
 use anydb_org::{
   OrgDestroySpi, has_org_destroy_handler, register_org_destroy_handler, unregister_org_destroy_hook,
 };
+use anydb_usage::{HOUR_MS, UsageTarget};
 
 use super::{drain_db_session_li, require_superuser, terminate_db_session_li};
 use crate::{
@@ -228,6 +229,7 @@ pub(crate) async fn drop_database_by_id<B: KvClient>(
     .delete_database_ts(auth.org_id, db_id, budget)
     .await
     .map_err(|err| engine_diag(err.into()))?;
+  retire_database_usage(engine, auth.org_id, db_id, drop_ts.0, budget).await?;
   // A concurrent recreate may have advanced the existence fence across the
   // delete await; its local objects must not be evicted by this older drop.
   super::rollback::evict_dropped_db(engine, auth.org_id, db_id, drop_ts);
@@ -316,6 +318,8 @@ impl<B: KvClient> EngineCtx<B> {
     terminate_db_session_li(self, org_id, db_id, budget).await;
     drain_db_session_li(self, org_id, db_id, budget).await;
     self.flush_local_usage();
+    let now_ts = self.kv_backend().tso().await.map_err(store_diag)?;
+    retire_database_usage(self, org_id, db_id, now_ts, budget).await?;
     Ok(())
   }
 
@@ -402,4 +406,36 @@ impl<B: KvClient> EngineCtx<B> {
     }
     Ok(())
   }
+}
+
+/// Retires one database's materialized summary and owner/org space in O(1).
+async fn retire_database_usage<B: KvClient>(
+  engine: &EngineCtx<B>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  at_ts: u64,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let at_ts = if at_ts == 0 {
+    engine.kv_backend().tso().await.map_err(store_diag)?
+  } else {
+    at_ts
+  };
+  let at_hour = tso_physical_ms(at_ts) / HOUR_MS;
+  let abort_source = AbortSource::new();
+  let abort = abort_source.token();
+  engine
+    .usage_store()
+    .map_err(engine_diag)?
+    .retire_db_summary(
+      UsageTarget::Engine(EngineKind::Pg),
+      org_id,
+      db_id,
+      at_hour,
+      budget,
+      &abort,
+    )
+    .await
+    .map_err(store_diag)?;
+  Ok(())
 }

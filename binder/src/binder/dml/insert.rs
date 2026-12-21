@@ -377,7 +377,6 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let plan = self.make_node(PlanNode::Insert(Box::new(InsertNode {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
-      scope_id: Self::node_scope(table),
       col_li: target_col_range,
       source_plan,
       source_li,

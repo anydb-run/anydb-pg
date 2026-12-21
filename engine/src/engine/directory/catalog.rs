@@ -244,10 +244,9 @@ impl OrgCatalog {
     org_id: OrgId,
     db_id: DatabaseId,
     phys_table_id: i64,
-    scope_id: Option<u64>,
   ) -> Option<&EmbedTable> {
     let domain = self.domain(org_id, db_id)?;
-    let table_id = *domain.table_phys_index.get(&(phys_table_id, scope_id))?;
+    let table_id = *domain.table_phys_index.get(&phys_table_id)?;
     domain.table_by_id_of(table_id)
   }
 

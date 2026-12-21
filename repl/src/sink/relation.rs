@@ -1,7 +1,7 @@
 //! Relation descriptor cache and metadata event handling.
 //!
-//! A physical table template resolves to one [`CachedRelation`] per scope. The
-//! cache keeps the projected column order, the replica-identity key indexes and
+//! A physical table template resolves to one [`CachedRelation`]. The cache
+//! keeps the projected column order, the replica-identity key indexes and
 //! the extension-array flags so a row never rescans the catalog.
 
 use std::rc::Rc;
@@ -13,7 +13,7 @@ use anydb_pg_err::OidMap;
 use crate::{
   backend::{MetaEvent, in_scope},
   pgoutput,
-  sink::{CACHE_LIMIT, NO_SCOPE, PgReplSink, ReplBackend, Result},
+  sink::{CACHE_LIMIT, PgReplSink, ReplBackend, Result},
 };
 
 /// One cached relation descriptor with its schema and projections.
@@ -31,25 +31,17 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
   /// Applies one metadata change.
   pub async fn apply_meta(&mut self, commit_ts: u64, meta: &MetaEvent) -> Result<()> {
     match meta {
-      MetaEvent::Relation {
-        phys_table_id,
-        scope_id,
-        ..
-      } => {
-        let key = (*phys_table_id, scope_id.unwrap_or(NO_SCOPE));
-        self.relation_map.remove(&key);
-        self.relation_sent.remove(&key);
+      MetaEvent::Relation { phys_table_id, .. } => {
+        self.relation_map.remove(phys_table_id);
+        self.relation_sent.remove(phys_table_id);
       }
       MetaEvent::Truncate {
         phys_table_id,
-        old_scope_id,
-        new_scope_id,
         cascade,
         restart_identity,
         ..
       } => {
-        let target_scope = new_scope_id.or(*old_scope_id);
-        let Some(relation) = self.relation(*phys_table_id, target_scope).await? else {
+        let Some(relation) = self.relation(*phys_table_id).await? else {
           return Ok(());
         };
         if !in_scope(&relation.meta, self.cfg.org_id, self.cfg.db_id)
@@ -58,14 +50,9 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
           return Ok(());
         }
         self.ensure_begin(commit_ts)?;
-        if let Some(scope_id) = old_scope_id {
-          self.retire_scope(*phys_table_id, *scope_id, commit_ts);
-          let key = (*phys_table_id, *scope_id);
-          self.relation_map.remove(&key);
-          self.relation_sent.remove(&key);
-        }
-        let scope = target_scope.unwrap_or(NO_SCOPE);
-        self.ensure_relation(commit_ts, *phys_table_id, scope, &relation)?;
+        self.relation_map.remove(phys_table_id);
+        self.relation_sent.remove(phys_table_id);
+        self.ensure_relation(commit_ts, *phys_table_id, &relation)?;
         self.queue_msg(
           commit_ts,
           pgoutput::truncate(&[relation.meta.pg_oid], *cascade, *restart_identity),
@@ -75,50 +62,20 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     Ok(())
   }
 
-  /// Resolves a row key to its scope and descriptor, distinguishing Mode A and
-  /// Mode B through the catalog rather than the first handle byte alone.
+  /// Resolves a row key to its descriptor.
   pub(super) async fn resolve_event(
     &mut self,
     phys_table_id: i64,
-    scope_candidate: Option<u64>,
-  ) -> Result<Option<(u64, Rc<CachedRelation>)>> {
-    if let Some(shared) = self.mode_map.get(&phys_table_id).copied() {
-      if shared {
-        let Some(scope) = scope_candidate else {
-          return Ok(None);
-        };
-        let Some(relation) = self.relation(phys_table_id, Some(scope)).await? else {
-          return Ok(None);
-        };
-        return Ok(Some((scope, relation)));
-      }
-      let Some(relation) = self.relation(phys_table_id, None).await? else {
-        return Ok(None);
-      };
-      return Ok(Some((NO_SCOPE, relation)));
-    }
-    if let Some(scope) = scope_candidate
-      && let Some(relation) = self.relation(phys_table_id, Some(scope)).await?
-    {
-      return Ok(Some((scope, relation)));
-    }
-    if let Some(relation) = self.relation(phys_table_id, None).await? {
-      return Ok(Some((NO_SCOPE, relation)));
-    }
-    Ok(None)
+  ) -> Result<Option<Rc<CachedRelation>>> {
+    self.relation(phys_table_id).await
   }
 
-  /// Loads a relation descriptor, caching it per `(table, scope)`.
-  async fn relation(
-    &mut self,
-    phys_table_id: i64,
-    scope_id: Option<u64>,
-  ) -> Result<Option<Rc<CachedRelation>>> {
-    let key = (phys_table_id, scope_id.unwrap_or(NO_SCOPE));
-    if let Some(relation) = self.relation_map.get(&key) {
+  /// Loads a relation descriptor, caching it per physical table.
+  async fn relation(&mut self, phys_table_id: i64) -> Result<Option<Rc<CachedRelation>>> {
+    if let Some(relation) = self.relation_map.get(&phys_table_id) {
       return Ok(Some(Rc::clone(relation)));
     }
-    let Some(meta) = self.backend.table(phys_table_id, scope_id).await? else {
+    let Some(meta) = self.backend.table(phys_table_id).await? else {
       return Ok(None);
     };
     let schema_id = meta.schema_id.get();
@@ -165,12 +122,9 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     if self.relation_map.len() >= CACHE_LIMIT {
       self.relation_map.clear();
     }
-    self.relation_map.insert(key, Rc::clone(&relation));
-    let shared = scope_id.is_some();
-    if self.mode_map.len() >= CACHE_LIMIT {
-      self.mode_map.clear();
-    }
-    self.mode_map.insert(phys_table_id, shared);
+    self
+      .relation_map
+      .insert(phys_table_id, Rc::clone(&relation));
     Ok(Some(relation))
   }
 
@@ -179,17 +133,15 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     &mut self,
     commit_ts: u64,
     phys_table_id: i64,
-    scope: u64,
     relation: &CachedRelation,
   ) -> Result<()> {
-    let key = (phys_table_id, scope);
-    if self.relation_sent.contains(&key) {
+    if self.relation_sent.contains(&phys_table_id) {
       return Ok(());
     }
     if self.relation_sent.len() >= CACHE_LIMIT {
       self.relation_sent.clear();
     }
-    self.relation_sent.insert(key);
+    self.relation_sent.insert(phys_table_id);
     let announce_li = self.type_cache.announce_table(&relation.meta);
     for message in announce_li {
       self.queue_msg(commit_ts, message)?;
@@ -204,23 +156,5 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       .publication_oid_li
       .as_ref()
       .is_none_or(|oid_li| oid_li.contains(&pg_oid))
-  }
-
-  /// Records a retired Mode A scope.
-  fn retire_scope(&mut self, phys_table_id: i64, scope_id: u64, truncate_ts: u64) {
-    if self.retired_map.len() >= CACHE_LIMIT {
-      self.retired_map.clear();
-    }
-    self
-      .retired_map
-      .insert((phys_table_id, scope_id), truncate_ts);
-  }
-
-  /// Whether an event targets a scope already retired by truncate.
-  pub(super) fn is_retired(&self, phys_table_id: i64, scope_id: u64, commit_ts: u64) -> bool {
-    self
-      .retired_map
-      .get(&(phys_table_id, scope_id))
-      .is_some_and(|truncate_ts| commit_ts >= *truncate_ts)
   }
 }

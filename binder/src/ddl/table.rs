@@ -1,6 +1,6 @@
 //! `CREATE TABLE` materialization.
 
-use anydb_base::{ColId, RoleId, SchemaId, ScopeId, TableId, TierPolicy};
+use anydb_base::{ColId, RoleId, SchemaId, TableId, TierPolicy};
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, Error as AnyDbCatalogError, FIRST_USER_OID, FkAction,
   FkMatch, ForeignKeyMeta, ReplicaIdentity, SchemaState, TableMeta,
@@ -208,7 +208,7 @@ impl Builder {
         ));
       }
     }
-    let (scope_id, phys_table_id) = table_layout(parsed, def, table_id)?;
+    let phys_table_id = table_layout(parsed, def, table_id)?;
     let meta = TableMeta {
       org_id: self.org_id,
       db_id: self.db_id,
@@ -217,7 +217,6 @@ impl Builder {
       name: hip(&table_name),
       pg_oid,
       phys_table_id,
-      scope_id,
       temporary: def.temporary,
       unlogged: def.unlogged,
       replica_identity: ReplicaIdentity::Default,
@@ -440,8 +439,7 @@ pub(super) fn table_layout(
   parsed: &Parsed<'_>,
   def: &TableDef,
   table_id: TableId,
-) -> Result<(Option<ScopeId>, i64)> {
-  let mut scope_id = None;
+) -> Result<i64> {
   let mut phys_table_id = None;
   for &option_id in parsed.arena.list_slice(def.option_li) {
     let Node::Option(option) = parsed.arena.node(option_id) else {
@@ -460,12 +458,10 @@ pub(super) fn table_layout(
       .trim_matches('\'')
       .parse()
       .map_err(|_| Error::InvalidParameter("invalid table storage option"))?;
-    if name == "scope_id" || name == "scope" {
-      scope_id = Some(ScopeId::new(raw.max(0) as u64));
-    } else if name == "phys_table_id" || name == "phys" {
+    if name == "phys_table_id" || name == "phys" {
       phys_table_id = Some(raw);
     }
   }
   let phys = phys_table_id.unwrap_or(1_024 + table_id.get() as i64);
-  Ok((scope_id, phys))
+  Ok(phys)
 }

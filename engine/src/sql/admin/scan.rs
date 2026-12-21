@@ -709,6 +709,7 @@ pub(crate) async fn preload_admin_row_map<B: KvClient + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanRef<'_>,
 ) -> PgResult<Option<Rc<AdminRowMap>>> {
+  super::usage_snapshot::preload_usage_snapshot(ctx, plan).await?;
   let routine_map: HashMap<String, SqlRoutine> = ctx
     .engine
     .tier2
@@ -723,7 +724,15 @@ pub(crate) async fn preload_admin_row_map<B: KvClient + Clone + 'static>(
     return Ok(None);
   }
   let identity = admin_identity_of(ctx.auth);
-  identity.require_viewer().map_err(admin_err_diag)?;
+  if let Err(err) = identity.require_viewer() {
+    let usage_only = ctx.auth.scope == anydb_base::RoleScope::DatabaseScoped
+      && view_li
+        .iter()
+        .all(|view_id| matches!(admin_kind_of(*view_id), Some(AdminKind::Usage)));
+    if !usage_only {
+      return Err(admin_err_diag(err));
+    }
+  }
   let plane = ctx.engine.admin_plane();
   let filter_map = collect_scan_filters(plan);
   let mut map = HashMap::with_capacity(view_li.len());
@@ -744,7 +753,26 @@ pub(crate) async fn preload_admin_row_map<B: KvClient + Clone + 'static>(
       AdminKind::Db => load_db_row_li(&plane, &identity, &filter, ctx.budget).await?,
       AdminKind::OrgUser => load_user_row_li(&plane, &identity, &filter, ctx.budget).await?,
       AdminKind::DbGrant => load_grant_row_li(&plane, &identity, &filter, ctx.budget).await?,
-      AdminKind::Usage => load_usage_row_li(&plane, &identity, &filter, ctx.budget).await?,
+      AdminKind::Usage => {
+        let mut usage_filter = filter.clone();
+        if ctx.auth.scope == anydb_base::RoleScope::DatabaseScoped
+          && let Some(user_id) = ctx.auth.user_id
+        {
+          usage_filter.org_id = Some(ctx.auth.org_id.get());
+          usage_filter.user_id = Some(user_id.get());
+        }
+        let mut row_li =
+          load_usage_row_li(&plane, &identity, &usage_filter, ctx.budget).await?;
+        if ctx.auth.scope == anydb_base::RoleScope::DatabaseScoped
+          && let Some(user_id) = ctx.auth.user_id
+        {
+          let own_user = user_id.get() as i64;
+          row_li.retain(|row| {
+            matches!(row.get(2), Some(OwnedDatum::Int8(value)) if *value == own_user)
+          });
+        }
+        row_li
+      }
     };
     map.insert(view_id, row_li);
   }

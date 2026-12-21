@@ -122,6 +122,19 @@ fn r31p18_restart_reconciles_enabled_subscriptions_and_acquires_lease() -> TestR
       wait_sub_lease(&engine, org_id, db_id, pg_oid).await?,
       "the first engine must acquire the subscription lease"
     );
+    let old_owner = engine
+      .probe()
+      .kv
+      .get_sub_lease(
+        org_id.get(),
+        db_id.get(),
+        u64::from(pg_oid),
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|err| err.to_string())?
+      .ok_or("missing first subscription lease")?
+      .owner_id;
 
     engine.stop_all_subscription();
     assert!(
@@ -144,6 +157,50 @@ fn r31p18_restart_reconciles_enabled_subscriptions_and_acquires_lease() -> TestR
       wait_sub_lease(&restarted, org_id, db_id, pg_oid).await?,
       "the restarted engine must auto-start the subscription worker"
     );
+    let new_lease = restarted
+      .probe()
+      .kv
+      .get_sub_lease(
+        org_id.get(),
+        db_id.get(),
+        u64::from(pg_oid),
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|err| err.to_string())?
+      .ok_or("missing restarted subscription lease")?;
+    assert_ne!(
+      new_lease.owner_id, old_owner,
+      "each worker run must acquire a new lease generation"
+    );
+    assert!(
+      !restarted
+        .probe()
+        .kv
+        .release_sub_lease(
+          org_id.get(),
+          db_id.get(),
+          u64::from(pg_oid),
+          old_owner,
+          TimeoutBudget::empty(),
+        )
+        .await
+        .map_err(|err| err.to_string())?,
+      "an old lease owner must not release its successor generation"
+    );
+    let still_live = restarted
+      .probe()
+      .kv
+      .get_sub_lease(
+        org_id.get(),
+        db_id.get(),
+        u64::from(pg_oid),
+        TimeoutBudget::empty(),
+      )
+      .await
+      .map_err(|err| err.to_string())?
+      .ok_or("successor lease must survive stale release")?;
+    assert_eq!(still_live.owner_id, new_lease.owner_id);
     Ok(())
   })
 }

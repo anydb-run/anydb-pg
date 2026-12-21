@@ -66,7 +66,6 @@ pub fn virtual_relation(schema: &str, name: &str) -> Option<TableSnapshot> {
     name: spec.name.into(),
     pg_oid: spec.oid,
     phys_table_id: table_id.get() as i64,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

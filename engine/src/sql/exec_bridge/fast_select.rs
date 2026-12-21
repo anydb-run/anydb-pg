@@ -253,7 +253,7 @@ fn resolve_point_probe<'a>(
   let conjunct_li = collect_conjunct_li(&plan_ref.expr, &fast.pred_li);
   'idx: for idx in &fast.unique_index_li {
     let mut key_buf = IndexKeyBuf::new();
-    if index_prefix_into(meta.phys_table_id, idx.index_id, meta.scope_id, &mut key_buf).is_err() {
+    if index_prefix_into(meta.phys_table_id, idx.index_id, &mut key_buf).is_err() {
       continue 'idx;
     }
     let eq_ctx = UniqueEqCtx {
@@ -536,7 +536,7 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
       if handle_li.is_empty() { return Ok(Some(Vec::new())); }
       let mut txn = ctx.txn.lock().await;
       let keyspace_id = txn.keyspace_id();
-      txn.track_read(ReadShape::Point, meta.phys_table_id, meta.scope_id).await.map_err(store_error_diag)?;
+      txn.track_read(ReadShape::Point, meta.phys_table_id).await.map_err(store_error_diag)?;
       if let Some((strength, policy)) = fast.lock {
         let key_li: Vec<Vec<u8>> = handle_li.iter().map(|handle| fast.store.row_key(handle)).collect();
         let raw_li = if let [key] = key_li.as_slice() {
@@ -560,7 +560,7 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
     PointProbe::UniqueIndex { key, .. } => {
       let mut txn = ctx.txn.lock().await;
       let keyspace_id = txn.keyspace_id();
-      txn.track_read(ReadShape::Predicate, meta.phys_table_id, meta.scope_id).await.map_err(store_error_diag)?;
+      txn.track_read(ReadShape::Predicate, meta.phys_table_id).await.map_err(store_error_diag)?;
       let Some(idx_val) = txn.get(&key).await.map_err(store_error_diag)? else {
         return Ok(Some(Vec::new()));
       };

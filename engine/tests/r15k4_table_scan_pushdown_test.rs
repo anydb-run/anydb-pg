@@ -283,7 +283,7 @@ async fn exec_ok<B: KvClient>(session: &mut EmbedSqlSession<B>, sql: &str) -> Te
 }
 
 fn seed_default_rows(cluster: &MockCluster, meta: &TableMeta) {
-  let prefix = row_prefix(meta.phys_table_id, meta.scope_id);
+  let prefix = row_prefix(meta.phys_table_id);
   let mut row_li = Vec::with_capacity(2);
   for id in [1_i64, 2_i64] {
     let mut handle = prefix.clone();
@@ -301,7 +301,6 @@ fn table_scan_dag_for_cols(meta: &TableMeta, col_li: &[ColId]) -> TestResult<any
   let scan = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: meta.table_id,
     schema_sig: 1,
-    scope_id: meta.scope_id,
     col_li: start..end,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -314,13 +313,11 @@ fn table_scan_dag_for_cols(meta: &TableMeta, col_li: &[ColId]) -> TestResult<any
     exec_li: vec![TiKvExec::TableScan {
       desc: false,
       primary_col_id_li: vec![ColId::new(1)],
-      scope_id: meta.scope_id,
     }],
     local_li: Vec::new(),
     read: ReadStrategy::default(),
     range_li: Vec::new(),
     paging_size: 0,
-    scope_id: meta.scope_id,
     has_join: false,
     runtime_filter: None,
     output_offset_li: (0..u32::try_from(col_li.len())?).collect(),

@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{ColId, OrgId, OwnedDatum, ScopeId, SqlType};
+use anydb_base::{ColId, OrgId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta};
 use anydb_pg_sysview::{
   INT4_ARRAY, Lookup, SnapshotSource, VirtualSysTableScan, proc_by_name, proc_by_oid, relation,
@@ -122,14 +122,13 @@ fn check_and_key_column_usage_skip_non_matching_constraint() {
 
 #[test]
 fn pg_class_user_relation_is_not_shared() {
-  let mut table = table_meta(
+  let table = table_meta(
     1,
     11,
     "t",
     vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)],
     Vec::new(),
   );
-  table.meta.scope_id = Some(ScopeId::new(3));
   let source = SnapshotSource::new(
     OrgId::new(1),
     vec![db_meta(1, "alpha", 7)],

@@ -21,8 +21,8 @@ use publisher_support::*;
 fn start_lsn_skips_a_transaction_at_the_boundary() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
-  backend.insert_table(table_meta(None));
-  let key = row_key(2_048, None);
+  backend.insert_table(table_meta());
+  let key = row_key(2_048);
   backend.push_batch(ChangeBatch {
     event_li: vec![
       cdc_event(
@@ -73,8 +73,8 @@ fn start_lsn_skips_a_transaction_at_the_boundary() {
 fn publisher_emits_type_relation_and_old_tuple() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
-  backend.insert_table(table_meta(None));
-  let key = row_key(2_048, None);
+  backend.insert_table(table_meta());
+  let key = row_key(2_048);
   let insert_row = row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]);
   // A replica-identity key change is what makes PostgreSQL send a `'K'` tuple.
   let update_row = row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(2))]);
@@ -157,76 +157,12 @@ fn publisher_emits_type_relation_and_old_tuple() {
 }
 
 #[test]
-fn truncate_retires_the_old_scope_and_suppresses_delayed_delete() {
-  let runtime = MockRuntime::new().expect("runtime");
-  let backend = MockBackend::new();
-  backend.insert_table(table_meta(Some(7)));
-  // The truncate installs scope 8, and the stream resolves its descriptor
-  // before emitting `Relation` and `Truncate`.
-  backend.insert_table(table_meta(Some(8)));
-  let key = row_key(2_048, Some(7));
-  backend.push_batch(ChangeBatch {
-    event_li: vec![cdc_event(
-      500,
-      50,
-      CdcOp::Delete,
-      key,
-      Vec::new(),
-      Some(Vec::new()),
-    )],
-    meta_li: vec![MetaEvent::Truncate {
-      commit_ts: 400,
-      phys_table_id: 2_048,
-      pg_oid: 20_000,
-      old_scope_id: Some(7),
-      new_scope_id: Some(8),
-      cascade: false,
-      restart_identity: true,
-    }],
-    resolved_ts: 500,
-  });
-
-  let slot = owned_slot("slot_a");
-  backend.seed_slot(&slot);
-  let mut stream = PgReplStream::new(backend, config(), slot, stream_setup());
-  let raw_li = collect_message(&runtime, &mut stream);
-  let message_li = message_li(&raw_li);
-
-  let truncate_cnt = message_li
-    .iter()
-    .filter(|message| matches!(message, PgOutputMsg::Truncate { .. }))
-    .count();
-  let delete_cnt = message_li
-    .iter()
-    .filter(|message| matches!(message, PgOutputMsg::Delete { .. }))
-    .count();
-  assert_eq!(truncate_cnt, 1);
-  assert_eq!(delete_cnt, 0);
-  let relation_index = message_li
-    .iter()
-    .position(|message| matches!(message, PgOutputMsg::Relation { .. }))
-    .expect("relation");
-  let truncate_index = message_li
-    .iter()
-    .position(|message| matches!(message, PgOutputMsg::Truncate { .. }))
-    .expect("truncate");
-  assert!(relation_index < truncate_index);
-  let Some(PgOutputMsg::Truncate { opt, .. }) = message_li
-    .iter()
-    .find(|message| matches!(message, PgOutputMsg::Truncate { .. }))
-  else {
-    panic!("expected truncate");
-  };
-  assert_eq!(*opt, TRUNCATE_RESTART_IDENTITY);
-}
-
-#[test]
 fn truncate_of_one_commit_follows_its_dml() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
-  backend.insert_table(table_meta(Some(7)));
-  backend.insert_table(table_meta(Some(8)));
-  let key = row_key(2_048, Some(7));
+  backend.insert_table(table_meta());
+  backend.insert_table(table_meta());
+  let key = row_key(2_048);
   backend.push_batch(ChangeBatch {
     event_li: vec![cdc_event(
       400,
@@ -240,8 +176,6 @@ fn truncate_of_one_commit_follows_its_dml() {
       commit_ts: 400,
       phys_table_id: 2_048,
       pg_oid: 20_000,
-      old_scope_id: Some(7),
-      new_scope_id: Some(8),
       cascade: false,
       restart_identity: false,
     }],
@@ -267,8 +201,8 @@ fn truncate_of_one_commit_follows_its_dml() {
 fn missing_old_value_fails_instead_of_inserting() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
-  backend.insert_table(table_meta(None));
-  let key = row_key(2_048, None);
+  backend.insert_table(table_meta());
+  let key = row_key(2_048);
   backend.push_batch(ChangeBatch {
     event_li: vec![cdc_event(
       100,
@@ -301,8 +235,8 @@ fn missing_old_value_fails_instead_of_inserting() {
 fn stream_buffer_bound_is_enforced() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
-  backend.insert_table(table_meta(None));
-  let key = row_key(2_048, None);
+  backend.insert_table(table_meta());
+  let key = row_key(2_048);
   backend.push_batch(ChangeBatch {
     event_li: vec![cdc_event(
       100,
@@ -336,7 +270,7 @@ fn stream_buffer_bound_is_enforced() {
 /// Table whose replica-identity column is the second projected column.
 fn table_meta_key_second() -> TableMeta {
   let key_col = ColId::new(2);
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   meta.column_li = vec![
     ColumnMeta::new(ColId::new(1), "payload", SqlType::Text),
     ColumnMeta::new(key_col, "id", SqlType::Int8),
@@ -374,7 +308,7 @@ fn key_tuple_is_full_width_when_the_key_is_not_first() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
   backend.insert_table(table_meta_key_second());
-  let key = row_key(2_048, None);
+  let key = row_key(2_048);
   let value = row_value(
     &key,
     &[
@@ -417,8 +351,8 @@ fn key_tuple_is_full_width_when_the_key_is_not_first() {
 fn unresolved_batch_does_not_end_the_stream() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
-  backend.insert_table(table_meta(None));
-  let key = row_key(2_048, None);
+  backend.insert_table(table_meta());
+  let key = row_key(2_048);
   let payload = row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]);
   backend.push_batch(ChangeBatch {
     event_li: vec![cdc_event(
@@ -456,8 +390,8 @@ fn unresolved_batch_does_not_end_the_stream() {
 fn poll_position_follows_the_resolved_watermark_only() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
-  backend.insert_table(table_meta(None));
-  let key = row_key(2_048, None);
+  backend.insert_table(table_meta());
+  let key = row_key(2_048);
   backend.push_batch(ChangeBatch {
     event_li: vec![cdc_event(
       300,
@@ -483,7 +417,7 @@ fn poll_position_follows_the_resolved_watermark_only() {
 fn truncate_of_a_foreign_org_is_ignored() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
-  let mut foreign = table_meta(Some(8));
+  let mut foreign = table_meta();
   foreign.org_id = OrgId::new(2);
   backend.insert_table(foreign);
   backend.push_batch(ChangeBatch {
@@ -492,8 +426,6 @@ fn truncate_of_a_foreign_org_is_ignored() {
       commit_ts: 400,
       phys_table_id: 2_048,
       pg_oid: 20_000,
-      old_scope_id: Some(7),
-      new_scope_id: Some(8),
       cascade: false,
       restart_identity: false,
     }],
@@ -511,32 +443,21 @@ fn truncate_of_a_foreign_org_is_ignored() {
 }
 
 #[test]
-fn publisher_skips_foreign_scope_and_unpublished_table() {
+fn publisher_skips_unpublished_table() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
-  backend.insert_table(table_meta(Some(7)));
+  backend.insert_table(table_meta());
   backend.set_publication(Some(vec![1]));
-  let own_key = row_key(2_048, Some(7));
-  let foreign_key = row_key(2_048, Some(9));
+  let key = row_key(2_048);
   backend.push_batch(ChangeBatch {
-    event_li: vec![
-      cdc_event(
-        100,
-        10,
-        CdcOp::Insert,
-        own_key.clone(),
-        row_value(&own_key, &[(ColId::new(1), OwnedDatum::Int8(1))]),
-        None,
-      ),
-      cdc_event(
-        200,
-        20,
-        CdcOp::Insert,
-        foreign_key.clone(),
-        row_value(&foreign_key, &[(ColId::new(1), OwnedDatum::Int8(1))]),
-        None,
-      ),
-    ],
+    event_li: vec![cdc_event(
+      200,
+      20,
+      CdcOp::Insert,
+      key.clone(),
+      row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]),
+      None,
+    )],
     meta_li: Vec::new(),
     resolved_ts: 200,
   });
@@ -560,8 +481,8 @@ fn publisher_skips_foreign_scope_and_unpublished_table() {
 fn unchanged_identity_key_omits_the_old_tuple() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
-  backend.insert_table(table_meta(None));
-  let key = row_key(2_048, None);
+  backend.insert_table(table_meta());
+  let key = row_key(2_048);
   let insert_row = row_value(
     &key,
     &[
@@ -622,8 +543,8 @@ fn streaming_message_li(raw_li: &[Vec<u8>]) -> Vec<PgOutputMsg<'_>> {
 fn large_transaction_streams_each_change_with_the_transaction_id() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
-  backend.insert_table(table_meta(None));
-  let key = row_key(2_048, None);
+  backend.insert_table(table_meta());
+  let key = row_key(2_048);
   let event_li = (0..64)
     .map(|index| {
       cdc_event(
@@ -692,8 +613,8 @@ fn large_transaction_streams_each_change_with_the_transaction_id() {
 fn streamed_update_with_unchanged_key_omits_the_old_tuple() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
-  backend.insert_table(table_meta(None));
-  let key = row_key(2_048, None);
+  backend.insert_table(table_meta());
+  let key = row_key(2_048);
   let insert_row = row_value(
     &key,
     &[

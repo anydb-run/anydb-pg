@@ -55,19 +55,16 @@ fn replication_phys_index_resolves_tables() -> TestResult {
       EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org.clone(), db, role).identity);
     exec(&mut session, "CREATE TABLE phys_idx (id int4 PRIMARY KEY);").await?;
     let dir = engine.probe().dir;
-    let (phys, scope) = {
+    let phys = {
       let dir = dir.borrow();
       let table = dir
         .table(org_id, db_id, "phys_idx")
         .ok_or("created table is missing from the directory")?;
-      (
-        table.meta.phys_table_id,
-        table.meta.scope_id.map(|value| value.get()),
-      )
+      table.meta.phys_table_id
     };
     let dir = dir.borrow();
     let found = dir
-      .table_by_phys_id(org_id, db_id, phys, scope)
+      .table_by_phys_id(org_id, db_id, phys)
       .ok_or("physical table index did not resolve the created table")?;
     assert_eq!(found.meta.phys_table_id, phys);
     assert_eq!(found.meta.name.as_str(), "phys_idx");

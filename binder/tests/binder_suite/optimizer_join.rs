@@ -274,7 +274,7 @@ fn memcomparable_ranges_order_numerically() -> Result<(), Error> {
     })
     .ok_or(Error::InvalidPlan("missing scan"))?;
   let key_slot = scan.key_slot.unwrap_or(0);
-  let pruned = prune_scan(&reference, Some(pred), key_slot, None)?;
+  let pruned = prune_scan(&reference, Some(pred), key_slot)?;
   let range = pruned
     .range_li
     .first()

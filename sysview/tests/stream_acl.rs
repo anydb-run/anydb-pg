@@ -60,7 +60,6 @@ fn table_meta(db: u64, table_id: u64, name: &str, column_li: Vec<ColumnMeta>) ->
     name: hip(name),
     pg_oid: 16_400 + table_id as u32,
     phys_table_id: 1024 + table_id as i64,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

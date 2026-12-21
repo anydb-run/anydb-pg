@@ -200,7 +200,6 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let plan = self.make_node(PlanNode::Merge(Box::new(MergeNode {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
-      scope_id: Self::node_scope(table),
       source: source_plan,
       on,
       using_filter,

@@ -2,7 +2,7 @@
 
 use anydb_base::{
   ColId, DatabaseId, LockStrength, LockWait, PrivFlag, RoleId, SQLSTATE_DATATYPE_MISMATCH,
-  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_DATABASE, SchemaId, ScopeId, SqlType, TableId,
+  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_DATABASE, SchemaId, SqlType, TableId,
 };
 use anydb_catalog::ConstraintKind;
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
@@ -346,7 +346,7 @@ fn merge_uses_source_alias_and_casts_insert_values() -> Result<(), Error> {
 }
 
 #[test]
-fn table_snapshot_supports_mode_a_helpers() -> Result<(), Error> {
+fn table_snapshot_exposes_active_columns() -> Result<(), Error> {
   let snapshot = mode_a_schema()?;
   let table: &TableSnapshot =
     snapshot
@@ -354,7 +354,6 @@ fn table_snapshot_supports_mode_a_helpers() -> Result<(), Error> {
       .ok_or(Error::UndefinedTable {
         name: String::from("shared").into(),
       })?;
-  assert_eq!(table.scope_id(), Some(ScopeId::new(7)));
   assert_eq!(table.active_col_li().count(), 2);
   Ok(())
 }

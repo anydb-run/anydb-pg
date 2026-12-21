@@ -152,7 +152,6 @@ fn gin_corrupt_row_returns_data_corrupted() -> TestResult {
       GinConfig::new(
         table.meta.phys_table_id,
         index.index_id,
-        table.meta.scope_id,
       )
     };
     let key_space = GinKeySpace::new(space)?;

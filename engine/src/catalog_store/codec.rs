@@ -238,7 +238,6 @@ pub(crate) fn decode_table_ext(meta: &TableMeta, ext_li: &TableExtList) -> Resul
               table_id: meta.table_id.get(),
               index_id: index.index_id.get(),
               phys_table_id: meta.phys_table_id,
-              scope_id: meta.scope_id,
               col_id,
               metric,
               index_name: index.name.as_str().to_owned(),

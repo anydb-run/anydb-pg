@@ -332,6 +332,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
         index_recovery::run(recovery_engine, recovery_stop)
       }));
     }
+    let gc_owner_id = engine.gc_lease_owner_id();
     Ok(Self {
       cfg: cfg.into_inner(),
       core_li,
@@ -355,7 +356,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       gc_lease_epoch: 1,
       gc_ssi_cursor: infra::SsiGcCursor::default(),
       gc_maint: gc_maint::MaintCursorState::default(),
-      gc_owner_id: engine.gc_lease_owner_id(),
+      gc_owner_id,
       last_gc_ms: 0,
       shutdown: false,
       _guard: guard,

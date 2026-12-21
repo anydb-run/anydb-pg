@@ -442,7 +442,7 @@ fn exists_partial_agg_wires_dedupe_and_minmax_and_falls_back() -> TestResult {
       .table(org_id, db_id, "p")
       .map(|entry| entry.meta.clone())
       .ok_or("missing parent table metadata")?;
-    let p_prefix = row_prefix(p_meta.phys_table_id, p_meta.scope_id);
+    let p_prefix = row_prefix(p_meta.phys_table_id);
     let p_rows: Vec<CoprRow> = [(1_i64, 10_i64), (2, 20), (3, 30), (4, 40), (5, 50)]
       .into_iter()
       .map(|(id, tag)| {
@@ -461,7 +461,7 @@ fn exists_partial_agg_wires_dedupe_and_minmax_and_falls_back() -> TestResult {
       .table(org_id, db_id, "c")
       .map(|entry| entry.meta.clone())
       .ok_or("missing child table metadata")?;
-    let prefix = row_prefix(meta.phys_table_id, meta.scope_id);
+    let prefix = row_prefix(meta.phys_table_id);
     let seed = [
       (1_i64, Some(1_i64), Some(10_i64)),
       (2, Some(1), Some(10)),

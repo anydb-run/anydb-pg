@@ -263,9 +263,9 @@ async fn write_epoch_key(
   handle_id: i64,
   epoch: u64,
 ) -> Result<Vec<u8>, Box<dyn error::Error>> {
-  let mut row = row_prefix(phys_table_id, None);
+  let mut row = row_prefix(phys_table_id);
   row.extend_from_slice(&Handle::Int(handle_id).encode_handle());
-  let key = ssi_write_key(phys_table_id, None, &row);
+  let key = ssi_write_key(phys_table_id, &row);
   catalog
     .put_raw(&key, &epoch.to_be_bytes(), TimeoutBudget::empty())
     .await?;
@@ -314,7 +314,6 @@ fn synthetic_meta(
   meta.schema_id = SchemaId::new(1);
   meta.table_id = TableId::new(table_id);
   meta.phys_table_id = phys_table_id;
-  meta.scope_id = None;
   meta.table_version = table_version;
   meta.pg_oid = u32::try_from(20_000 + table_id)?;
   meta.name = format!("t_{table_id}").into();

@@ -2,7 +2,7 @@
 
 use anydb_base::{
   RoleId, SQLSTATE_AMBIGUOUS_COLUMN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_UNDEFINED_COLUMN,
-  SQLSTATE_UNDEFINED_DATABASE, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_TABLE, ScopeId,
+  SQLSTATE_UNDEFINED_DATABASE, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_TABLE,
   SqlType, TableId,
 };
 use anydb_expr::{ExprNode, FuncId};
@@ -12,7 +12,7 @@ use anydb_plan::{
   CatalogView, Error, PlanId, PlanIr, PlanNode, RoleContext, SchemaSnapshot, ir::SystemColumn,
 };
 
-use crate::bind_support::{bind, bind_with, ctx, mode_a_schema, schema};
+use crate::bind_support::{bind, bind_with, ctx, schema};
 
 fn table_id(schema: &SchemaSnapshot, schema_name: &str, name: &str) -> Option<TableId> {
   schema
@@ -209,57 +209,6 @@ fn parameter_numbers_obey_protocol_limits() -> Result<(), Error> {
     assert_eq!(err.sqlstate(), "22023", "{sql}");
   }
   bind(&schema, "SELECT $65535")?;
-  Ok(())
-}
-
-#[test]
-fn mode_a_scope_is_bound_on_reads_and_writes() -> Result<(), Error> {
-  let schema = mode_a_schema()?;
-
-  let plan = bind(&schema, "SELECT id FROM shared")?;
-  let scan = find_scan(&plan, plan.root()).ok_or(Error::UndefinedTable {
-    name: String::from("scan").into(),
-  })?;
-  assert_eq!(scan.scope_id, Some(ScopeId::new(7)));
-  assert_eq!(plan.source_li()[0].scope_id, Some(ScopeId::new(7)));
-
-  let plan = bind(&schema, "INSERT INTO child (id, sid) VALUES (1, 2)")?;
-  let Some(PlanNode::Insert(insert)) = plan.node(plan.root()) else {
-    return Err(Error::Internal("expected INSERT"));
-  };
-  assert_eq!(insert.scope_id, Some(ScopeId::new(8)));
-  let fk = plan
-    .as_ref()
-    .fk_scan_li
-    .first()
-    .ok_or(Error::InvalidPlan("missing FK scan"))?;
-  assert_eq!(fk.scope_id, Some(ScopeId::new(7)));
-  assert_eq!(fk.table_id, TableId::new(100));
-
-  let plan = bind(&schema, "UPDATE child SET sid = 3 WHERE id = 1")?;
-  let Some(PlanNode::Update(update)) = plan.node(plan.root()) else {
-    return Err(Error::Internal("expected UPDATE"));
-  };
-  assert_eq!(update.scope_id, Some(ScopeId::new(8)));
-  assert!(update.fk_li.end > update.fk_li.start);
-
-  let plan = bind(&schema, "DELETE FROM child WHERE id = 1")?;
-  let Some(PlanNode::Delete(delete)) = plan.node(plan.root()) else {
-    return Err(Error::Internal("expected DELETE"));
-  };
-  assert_eq!(delete.scope_id, Some(ScopeId::new(8)));
-  assert!(delete.fk_li.end > delete.fk_li.start);
-  Ok(())
-}
-
-#[test]
-fn mode_b_tables_leave_scope_empty() -> Result<(), Error> {
-  let schema = schema()?;
-  let plan = bind(&schema, "SELECT id FROM plain")?;
-  let scan = find_scan(&plan, plan.root()).ok_or(Error::UndefinedTable {
-    name: String::from("scan").into(),
-  })?;
-  assert_eq!(scan.scope_id, None);
   Ok(())
 }
 

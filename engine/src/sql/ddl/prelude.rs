@@ -8,7 +8,7 @@ pub(super) use std::{
 };
 
 pub(super) use anydb_base::{
-  ColId, IndexId, OwnedDatum, RoleId, RoleScope, SchemaId, ScopeId, SqlType, TableId,
+  ColId, IndexId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlType, TableId,
   TierPolicy, TimeoutBudget, TimeoutCeiling, TimeoutKind, tso_physical_ms,
 };
 pub(super) use anydb_catalog::{
@@ -86,7 +86,6 @@ pub(super) use crate::{
   partition_host::EmbedPartitionHost,
   plugin_host::{PersistedCFunc, PersistedExtension},
   plugin_txn::{CFuncLoadReq, DbUndoOp, PluginTxnState},
-  repl_sub::spawn_subscription,
   sql::{
     EmbedTable, clean_ident,
     exec_bridge::{BridgeCtx, engine_diag, execute_query_plan, handle_col, internal, store_diag},

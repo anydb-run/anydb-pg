@@ -5,7 +5,7 @@ use std::{error, time::Instant};
 
 use anydb_base::TimeoutBudget;
 use anydb_kv::{KvClient, ReadMode, ScanReq};
-use anydb_store::index_scope_range;
+use anydb_store::index_range;
 use ddl::new_session;
 use ddl_query::{cell, run};
 use hio::MockRuntime;
@@ -34,10 +34,9 @@ async fn index_entry_count<B: KvClient>(
     .iter()
     .find(|idx| idx.name.as_str() == index)
     .ok_or("index missing")?;
-  let (begin, end) = index_scope_range(
+  let (begin, end) = index_range(
     meta.phys_table_id,
     i64::try_from(idx.index_id.get())?,
-    meta.scope_id,
   )
   .to_kv_bounds();
   Ok(

@@ -489,7 +489,6 @@ pub(super) fn make_leaf_fn<B: KvClient>(
               copr_client: copr_client.as_ref(),
               meta: &meta,
               index: idx_pick.index.clone(),
-              scan_scope_id: scan.scope_id,
               projection,
               used_slot_li: used_slot_li.as_deref(),
               out_ty,
@@ -563,7 +562,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
             .with_paging_size(paging_size)
             .with_cop_cache(pushdown.read.is_cop_cache())
             .with_numeric_scale_li(numeric_scale_li)
-            .with_epoch(Rc::clone(&txn), meta.phys_table_id, meta.scope_id);
+            .with_epoch(Rc::clone(&txn), meta.phys_table_id);
             if let Some(shared_copr) = &copr_client {
               dag = dag.with_client(Rc::clone(shared_copr));
             }
@@ -716,7 +715,6 @@ pub(super) fn make_leaf_fn<B: KvClient>(
               copr_client: copr_client.as_ref(),
               meta: &meta,
               index,
-              scan_scope_id: scan.scope_id,
               projection,
               used_slot_li: used_slot_li.as_deref(),
               out_ty,

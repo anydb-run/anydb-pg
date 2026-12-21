@@ -153,7 +153,6 @@ fn ensure_partition_gin_alias<B: KvClient>(
           table_id: child.table_id.get(),
           index_id: *index_id,
           phys_table_id: entry.phys_table_id,
-          scope_id: root.scope_id,
           col_id: child_col.col_id,
           tokenizer: entry.tokenizer,
           expression: entry.expression,

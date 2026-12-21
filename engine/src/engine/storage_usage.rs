@@ -3,18 +3,24 @@
 use std::time::Instant;
 
 use anydb_base::{
-  DatabaseId, KeyRange, OrgId, RawUsageDelta, TimeoutBudget, tso_physical_ms,
+  DatabaseId, EngineKind, KeyRange, KeyspaceSlot, OrgId, RawUsageDelta, TimeoutBudget,
+  UserId, tso_physical_ms,
 };
 use anydb_catalog::{IndexMeta, TableMeta};
+use anydb_ddl::{GcQueue, GcRange, GcTask};
 use anydb_engine_spi::SessionIdentity;
 use anydb_index::index_prefix;
 use anydb_kv::{KvClient, ReadMode, ScanReq};
-use anydb_store::{TableStore, row_prefix, sidecar_object_byte};
+use anydb_store::{row_prefix, sidecar_object_byte};
 use anydb_usage::HOUR_MS;
 use hipstr::LocalHipStr;
 
 use super::*;
-use crate::sql::exec_bridge::handle_col;
+
+/// Maximum synchronous DDL pages spent accounting one drop or truncate.
+const SYNC_USAGE_PAGE_LIMIT: u32 = 16;
+/// Fixed rows read by one synchronous usage-accounting page.
+const SYNC_USAGE_PAGE_SIZE: u32 = 1_024;
 
 /// One existing-row index byte adjustment after index build or drop.
 pub(crate) struct IndexUsageSyncReq<'a> {
@@ -50,57 +56,30 @@ impl<B: KvClient> EngineCtx<B> {
     if !index.is_btree() {
       return Ok(());
     }
-    let store = TableStore::new(meta.clone(), handle_col(meta))?;
-    let projection = store.full_projection();
-    let prefix = store.row_prefix();
-    let range = KeyRange::prefix_range(&prefix);
-    let (begin, end) = range.to_kv_bounds();
+    let prefix = index_prefix(meta.phys_table_id, index.index_id)
+      .map_err(|err| Error::Config(Box::new(err.to_string())))?;
+    let (begin, end) = KeyRange::prefix_range(&prefix).to_kv_bounds();
     let ts = self.snapshot_ts_before(commit_ts).await?;
-    let mut cursor = begin;
-    let mut total_index_byte = 0_u64;
-    loop {
-      let page = self
-        .kv_backend()
-        .scan(ScanReq {
-          begin: cursor.clone(),
-          end: end.clone(),
-          limit: 1_024,
-          ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: LocalHipStr::from("internal_usage"),
-          budget,
-          now: Instant::now(),
-        })
+    let mut page_left = SYNC_USAGE_PAGE_LIMIT;
+    let (total_byte, remaining) = self
+      .scan_range_byte_total(begin, end, ts, budget, &mut page_left)
+      .await?;
+    if total_byte > 0 {
+      let signed = i64::try_from(total_byte).unwrap_or(i64::MAX);
+      let delta = RawUsageDelta::new(0, 0, if adding { signed } else { -signed });
+      self.record_local_usage_delta(
+        auth.org_id,
+        auth.db_id,
+        UserId::new(0),
+        tso_physical_ms(commit_ts) / HOUR_MS,
+        delta,
+      );
+    }
+    if let Some(range) = remaining {
+      self
+        .queue_usage_task(meta.phys_table_id, auth, commit_ts, adding, vec![range], budget)
         .await?;
-      let Some((last_key, _)) = page.last() else {
-        break;
-      };
-      let last_key = last_key.clone();
-      let keyspace_id = self.kv_backend().keyspace().id();
-      for (row_key, raw) in page {
-        let handle = store.decode_row_handle(&row_key)?;
-        let value_li = store.decode(
-          &raw,
-          &projection,
-          anydb_store::RowKeyAad::new(keyspace_id, &row_key),
-        )?;
-        if let Some(entry_bytes) = store.index_entry_byte_size(index, &handle, &value_li)? {
-          total_index_byte = total_index_byte.saturating_add(entry_bytes);
-        }
-      }
-      let Some(next) = range.next_page_cursor(&cursor, &last_key) else {
-        break;
-      };
-      cursor = next;
     }
-    if total_index_byte == 0 {
-      return Ok(());
-    }
-    let signed = i64::try_from(total_index_byte).unwrap_or(i64::MAX);
-    let delta = RawUsageDelta::new(0, 0, if adding { signed } else { -signed });
-    self.record_txn_usage(&delta, auth, commit_ts);
     Ok(())
   }
 
@@ -115,6 +94,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// under `prefix` immediately before `commit_ts`.
   pub(crate) async fn delete_sidecar_storage_usage(
     &self,
+    phys_table_id: i64,
     prefix: &[u8],
     auth: &SessionIdentity,
     commit_ts: u64,
@@ -124,11 +104,19 @@ impl<B: KvClient> EngineCtx<B> {
       return Ok(());
     }
     let ts = self.snapshot_ts_before(commit_ts).await?;
-    let total_byte = self.scan_prefix_byte_total(prefix, ts, true, budget).await?;
-    if total_byte == 0 {
-      return Ok(());
+    let (begin, end) = KeyRange::prefix_range(prefix).to_kv_bounds();
+    let mut page_left = SYNC_USAGE_PAGE_LIMIT;
+    let (total_byte, remaining) = self
+      .scan_range_byte_total(begin, end, ts, budget, &mut page_left)
+      .await?;
+    if total_byte > 0 {
+      self.record_storage_deduction(auth.org_id, auth.db_id, commit_ts, total_byte);
     }
-    self.record_storage_deduction(auth.org_id, auth.db_id, commit_ts, total_byte);
+    if let Some(range) = remaining {
+      self
+        .queue_usage_task(phys_table_id, auth, commit_ts, false, vec![range], budget)
+        .await?;
+    }
     Ok(())
   }
 
@@ -143,13 +131,14 @@ impl<B: KvClient> EngineCtx<B> {
     self.record_local_usage_delta(
       org_id,
       db_id,
+      UserId::new(0),
       tso_physical_ms(commit_ts) / HOUR_MS,
       *usage,
     );
   }
 
   /// Emits a database-level deduction for one table scope by summing main row
-  /// value bytes and every index prefix's key+value bytes before `commit_ts`.
+  /// and every index prefix's key+value bytes before `commit_ts`.
   pub(crate) async fn delete_table_storage_usage(
     &self,
     meta: &TableMeta,
@@ -158,22 +147,45 @@ impl<B: KvClient> EngineCtx<B> {
     budget: TimeoutBudget,
   ) -> Result<()> {
     let ts = self.snapshot_ts_before(commit_ts).await?;
-    let row_pfx = row_prefix(meta.phys_table_id, meta.scope_id);
-    let mut total_byte = self
-      .scan_prefix_byte_total(&row_pfx, ts, false, budget)
+    let mut page_left = SYNC_USAGE_PAGE_LIMIT;
+    let mut total_byte = 0_u64;
+    let mut remaining = Vec::new();
+    let row_pfx = row_prefix(meta.phys_table_id);
+    let (begin, end) = KeyRange::prefix_range(&row_pfx).to_kv_bounds();
+    let (row_byte, row_remaining) = self
+      .scan_range_byte_total(begin, end, ts, budget, &mut page_left)
       .await?;
+    total_byte = total_byte.saturating_add(row_byte);
+    if let Some(range) = row_remaining {
+      remaining.push(range);
+    }
     for index in &meta.index_li {
-      let prefix = index_prefix(meta.phys_table_id, index.index_id, meta.scope_id)
+      let prefix = index_prefix(meta.phys_table_id, index.index_id)
         .map_err(|err| Error::Config(Box::new(err.to_string())))?;
-      let index_byte = self
-        .scan_prefix_byte_total(&prefix, ts, true, budget)
+      let (begin, end) = KeyRange::prefix_range(&prefix).to_kv_bounds();
+      let (index_byte, index_remaining) = self
+        .scan_range_byte_total(begin, end, ts, budget, &mut page_left)
         .await?;
       total_byte = total_byte.saturating_add(index_byte);
+      if let Some(range) = index_remaining {
+        remaining.push(range);
+      }
     }
-    if total_byte == 0 {
-      return Ok(());
+    if total_byte > 0 {
+      self.record_storage_deduction(auth.org_id, auth.db_id, commit_ts, total_byte);
     }
-    self.record_storage_deduction(auth.org_id, auth.db_id, commit_ts, total_byte);
+    if !remaining.is_empty() {
+      self
+        .queue_usage_task(
+          meta.phys_table_id,
+          auth,
+          commit_ts,
+          false,
+          remaining,
+          budget,
+        )
+        .await?;
+    }
     Ok(())
   }
 
@@ -187,9 +199,11 @@ impl<B: KvClient> EngineCtx<B> {
     if usage.is_zero() {
       return;
     }
+    let user = auth.user_id.unwrap_or_else(|| UserId::new(0));
     self.record_local_usage_delta(
       auth.org_id,
       auth.db_id,
+      user,
       tso_physical_ms(commit_ts) / HOUR_MS,
       *usage,
     );
@@ -216,30 +230,38 @@ impl<B: KvClient> EngineCtx<B> {
     self.record_local_usage_delta(
       org_id,
       db_id,
+      UserId::new(0),
       tso_physical_ms(commit_ts) / HOUR_MS,
       RawUsageDelta::new(0, 0, -signed),
     );
   }
 
-  /// Sums encoded bytes under one physical prefix at `ts`.
-  async fn scan_prefix_byte_total(
+  /// Sums encoded key+value bytes in one range until the page budget ends.
+  ///
+  /// Returns the remaining half-open range when the scan stopped early so the
+  /// caller can hand it to a durable asynchronous accounting task.
+  async fn scan_range_byte_total(
     &self,
-    prefix: &[u8],
+    begin: Vec<u8>,
+    end: Vec<u8>,
     ts: u64,
-    include_key: bool,
     budget: TimeoutBudget,
-  ) -> Result<u64> {
-    let range = KeyRange::prefix_range(prefix);
-    let (begin, end) = range.to_kv_bounds();
+    page_left: &mut u32,
+  ) -> Result<(u64, Option<GcRange>)> {
+    let range = KeyRange::new(&begin, &end);
     let mut cursor = begin;
     let mut total = 0_u64;
     loop {
+      if *page_left == 0 || budget.expired_kind(Instant::now()).is_some() {
+        return Ok((total, Some((cursor, end))));
+      }
+      *page_left = page_left.saturating_sub(1);
       let page = self
         .kv_backend()
         .scan(ScanReq {
           begin: cursor.clone(),
           end: end.clone(),
-          limit: 1_024,
+          limit: SYNC_USAGE_PAGE_SIZE,
           ts,
           mode: ReadMode::Leader,
           busy_threshold_ms: 0,
@@ -250,22 +272,55 @@ impl<B: KvClient> EngineCtx<B> {
         })
         .await?;
       let Some((last_key, _)) = page.last() else {
-        break;
+        return Ok((total, None));
       };
       let last_key = last_key.clone();
       for (key, value) in page {
-        let entry_byte = if include_key {
-          sidecar_object_byte(&key, &value)
-        } else {
-          u64::try_from(value.len()).unwrap_or(u64::MAX)
-        };
-        total = total.saturating_add(entry_byte);
+        total = total.saturating_add(sidecar_object_byte(&key, &value));
       }
       let Some(next) = range.next_page_cursor(&cursor, &last_key) else {
-        break;
+        return Ok((total, None));
       };
       cursor = next;
     }
-    Ok(total)
+  }
+
+  /// Queues one durable paged accounting task for ranges left by the sync cap.
+  async fn queue_usage_task(
+    &self,
+    phys_table_id: i64,
+    auth: &SessionIdentity,
+    commit_ts: u64,
+    adding: bool,
+    range_li: Vec<GcRange>,
+    budget: TimeoutBudget,
+  ) -> Result<()> {
+    if range_li.is_empty() {
+      return Ok(());
+    }
+    let task_id = self.kv_backend().tso().await?;
+    let at_hour = tso_physical_ms(commit_ts) / HOUR_MS;
+    let mut task = GcTask::usage(
+      task_id,
+      auth.org_id.get(),
+      commit_ts,
+      phys_table_id,
+      auth.db_id.get(),
+      at_hour,
+      adding,
+      range_li,
+    );
+    // Accounting scans the pre-drop snapshot and never destroys data, so it
+    // can run before the table's real GC task becomes safe-point eligible.
+    task.drop_ts = 1;
+    task.stamp_keyspace(
+      self.kv_backend().keyspace(),
+      KeyspaceSlot::Engine(EngineKind::Pg),
+    );
+    let backend = self.kv_backend();
+    GcQueue::new()
+      .persist(&backend, &task, budget)
+      .await?;
+    Ok(())
   }
 }

@@ -13,11 +13,8 @@ fn fold_name(name: &str) -> LocalHipStr<'static> {
 
 /// Builds the physical-table index key of one resident table.
 #[inline]
-fn phys_key(table: &EmbedTable) -> (i64, Option<u64>) {
-  (
-    table.meta.phys_table_id,
-    table.meta.scope_id.map(|scope| scope.get()),
-  )
+fn phys_key(table: &EmbedTable) -> i64 {
+  table.meta.phys_table_id
 }
 
 impl DbCatalogDomain {

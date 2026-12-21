@@ -215,7 +215,6 @@ impl<C: CatalogView> Binder<'_, C> {
     self.plan.push_source(SourceRef {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
-      scope_id: table.meta.scope_id,
     });
     let col_len = u32::try_from(col_li.len()).unwrap_or(u32::MAX);
     let plan = match view_id {
@@ -230,8 +229,7 @@ impl<C: CatalogView> Binder<'_, C> {
       None => self.make_node(PlanNode::Scan(Box::new(ScanNode {
         table_id: table.meta.table_id,
         schema_sig: table.meta.table_version,
-        scope_id: table.meta.scope_id,
-        col_li: col_range,
+          col_li: col_range,
         key_slot,
         sys_col_li,
         filter,

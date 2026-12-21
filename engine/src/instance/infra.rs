@@ -3,7 +3,7 @@
 use super::*;
 use std::{collections::BTreeMap, time::Instant};
 
-use anydb_base::{DatabaseId, OrgId, RawUsageDelta, next_key, strinc};
+use anydb_base::{DatabaseId, OrgId, RawUsageDelta, UserId, next_key, strinc};
 use anydb_catalog::{ObjHeader, NodeLease, SYS_META_OBJ, TableMeta, parse_obj_key, table_boundary};
 use anydb_kv::{GcLeaseStamp, GetReq, ReadMode, ScanReq};
 use anydb_store::{SqlTxn, SqlTxnCfg};
@@ -139,12 +139,7 @@ async fn sweep_active_table<B: KvClient>(
   let mut deleted = 0_usize;
   while *page_left > 0 && budget.expired_kind(Instant::now()).is_none() {
     let (page_deleted, next) = txn
-      .gc_ssi_epoch_page(
-        active.phys_table_id,
-        None,
-        Some(watermark),
-        &active.epoch_cursor,
-      )
+      .gc_ssi_epoch_page(active.phys_table_id, Some(watermark), &active.epoch_cursor)
       .await?;
     deleted = deleted.saturating_add(page_deleted);
     *page_left = page_left.saturating_sub(1);
@@ -363,7 +358,13 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
   ) -> bool {
     self
       .engine
-      .record_local_usage_delta(org_id, db_id, at_ms / anydb_usage::HOUR_MS, delta);
+      .record_local_usage_delta(
+        org_id,
+        db_id,
+        UserId::new(0),
+        at_ms / anydb_usage::HOUR_MS,
+        delta,
+      );
     true
   }
 

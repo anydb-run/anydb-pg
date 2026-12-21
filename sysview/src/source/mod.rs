@@ -26,8 +26,9 @@ mod backend;
 mod contract;
 mod model;
 mod snapshot;
+mod usage_summary;
 
-pub use self::{acl::*, contract::*, model::*, snapshot::*};
+pub use self::{acl::*, contract::*, model::*, snapshot::*, usage_summary::*};
 
 /// PostgreSQL `pg_namespace.oid` of one schema identifier.
 ///

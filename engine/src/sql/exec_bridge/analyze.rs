@@ -100,6 +100,11 @@ pub(crate) fn check_billing_privilege(plan: &PlanIr, auth: &SessionIdentity) -> 
   for node in PlanIr::as_ref(plan).node_li {
     if let PlanNode::SysViewScan(scan) = node
       && is_billing_view(scan.view_id)
+      && !matches!(
+        scan.view_id,
+        anydb_pg_sysview::BILLING_USER_USAGE_OID
+          | anydb_pg_sysview::BILLING_DATABASE_USAGE_OID
+      )
     {
       return Err(pg_error(
         SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -114,6 +119,20 @@ pub(crate) fn check_billing_privilege(plan: &PlanIr, auth: &SessionIdentity) -> 
 pub(crate) fn check_admin_privilege(plan: &PlanIr, auth: &SessionIdentity) -> PgResult<()> {
   if !has_admin_view(&PlanIr::as_ref(plan)) {
     return Ok(());
+  }
+  if auth.scope == RoleScope::DatabaseScoped && auth.user_id.is_some() {
+    let usage_only = PlanIr::as_ref(plan).node_li.iter().all(|node| {
+      !matches!(
+        node,
+        PlanNode::SysViewScan(scan)
+          if anydb_pg_sysview::is_admin_view(scan.view_id)
+            && anydb_pg_sysview::admin_kind_of(scan.view_id)
+              != Some(anydb_pg_sysview::AdminKind::Usage)
+      )
+    });
+    if usage_only {
+      return Ok(());
+    }
   }
   admin_identity_of(auth)
     .require_viewer()

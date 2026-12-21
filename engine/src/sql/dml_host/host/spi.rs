@@ -83,7 +83,7 @@ impl<B: KvClient> DmlHostSpi<B> for EmbedDmlHost<'_, B> {
     // A partial unique predicate is table-wide: the probe has no narrow key
     // range, so the whole scope epoch must stay tracked.
     txn
-      .track_range_epoch(meta.phys_table_id, meta.scope_id, &[], &[])
+      .track_range_epoch(meta.phys_table_id, &[], &[])
       .await
       .map_err(|err| ExecError::Diag(store_error_diag(err)))?;
     Ok(())

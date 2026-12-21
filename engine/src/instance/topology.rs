@@ -7,12 +7,12 @@ use core::{
 };
 use std::{env, rc::Rc, time::Instant};
 
-use anydb_base::{EngineKind, LeaseOwnerId, TimeoutBudget, Tso};
+use anydb_base::{EngineKind, TimeoutBudget, Tso};
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{ChangeWatcher, InvalidationKey, WatchWorker};
 use anydb_ddl::{GcAdvance, GcRun};
 use anydb_exec::parallel::ParallelEndpoint;
-use anydb_kv::{GcCoordinator, KvClient, TiKvClient};
+use anydb_kv::{GcCoordinator, KvClient, PdClient, TiKvClient, TiKvTransport};
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{
   AnyDbConfig, Error, Result,
@@ -31,7 +31,7 @@ use hio::{
   time::{sleep, timeout},
   topo::{Placement, Topology, pin_verify, probe},
 };
-use hio_sync::AbortSource;
+use hio_sync::{AbortSource, AbortToken};
 
 use super::{
   CoreBoot, CoreRole, GC_ADVANCE_TTL_SEC, GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS,
@@ -170,6 +170,15 @@ fn sql_poll_mode_from_env() -> PollMode {
     .map_or(PollMode::Interrupt, |us| PollMode::BusyPoll { us })
 }
 
+/// Node-level mesh service starter run on the Infra core.
+type MeshStarter = Box<dyn FnOnce(Rc<PdClient>, AbortToken) + Send>;
+/// Single-slot handoff delivering one mesh service starter to the Infra core.
+type MeshStarterSlot = MAsyncRx<mpmc::One<MeshStarter>>;
+/// One worker core's mesh endpoint installer closure.
+type MeshInstaller = Box<dyn FnOnce() + Send>;
+/// Single-slot handoff delivering one mesh installer to a SQL worker core.
+type MeshInstallerSlot = MAsyncRx<mpmc::One<MeshInstaller>>;
+
 /// Control channels handed to one SQL worker core.
 struct SqlChannel<'a> {
   usage: &'a UsageSender,
@@ -178,6 +187,10 @@ struct SqlChannel<'a> {
   wake: WakeTx,
   done: DoneTx,
   copr_cache: Option<super::copr_cache::Installer>,
+  /// Node-level TSO mesh endpoint installer for this SQL core.
+  tso_mesh: Option<MeshInstaller>,
+  /// Node-level region route mesh endpoint installer for this SQL core.
+  region_mesh: Option<MeshInstaller>,
   /// Shutdown receiver observed by the core's background advisory renewal.
   stop: &'a StopRx,
 }
@@ -192,8 +205,61 @@ struct InfraInput<'a> {
   usage_batch_recv: &'a UsageBatchMuxRx,
   report_recv: &'a ReportRecvRx,
   done_mux: DoneMux,
+  tso_service: &'a MeshStarterSlot,
+  region_service: &'a MeshStarterSlot,
   origin_wake: &'a PlatWake,
   origin_state: &'a CoreState,
+}
+
+/// RAII guard clearing this SQL core's installed node mesh endpoints.
+pub(super) struct NodeMeshGuard {
+  active: bool,
+}
+
+impl Drop for NodeMeshGuard {
+  fn drop(&mut self) {
+    if self.active {
+      TiKvTransport::clear_node_meshes();
+    }
+  }
+}
+
+/// Installs both node mesh endpoints on the current SQL core before boot.
+pub(super) fn install_node_mesh(
+  tso: Option<MeshInstaller>,
+  region: Option<MeshInstaller>,
+) -> NodeMeshGuard {
+  let mut active = false;
+  for install in [tso, region].into_iter().flatten() {
+    install();
+    active = true;
+  }
+  NodeMeshGuard { active }
+}
+
+/// Routes a service starter into a single-slot handoff receiver.
+fn route_starter(starter: MeshStarter, label: &'static str) -> Result<MeshStarterSlot> {
+  let (tx, rx) = mpmc::one_async::<MeshStarter>();
+  tx
+    .try_send(starter)
+    .map_err(|_| Error::Runtime(Box::new(format!("{label} service routing failed"))))?;
+  Ok(rx)
+}
+
+/// Routes one installer slot per SQL worker core.
+fn route_installers(
+  installer_li: Vec<MeshInstaller>,
+  label: &'static str,
+) -> Result<Vec<MeshInstallerSlot>> {
+  let mut slot_li = Vec::with_capacity(installer_li.len());
+  for installer in installer_li {
+    let (tx, rx) = mpmc::one_async::<MeshInstaller>();
+    tx
+      .try_send(installer)
+      .map_err(|_| Error::Runtime(Box::new(format!("{label} installer routing failed"))))?;
+    slot_li.push(rx);
+  }
+  Ok(slot_li)
 }
 
 /// Runs a real `worker_core_cnt + 1` pinned topology on `hio::run_each_with` with default plugins.
@@ -299,6 +365,15 @@ where
   let (usage_batch_mux_rx, usage_batch_slot_li) =
     spsc_batch_mux_slots(worker_cnt, LOCAL_USAGE_BATCH_RING_CAP, "usage_batch")?;
   let copr_slot_li = super::copr_cache::prepare_slots(cfg.copr_cache_cfg(), worker_cnt)?;
+  let (tso_starter, tso_installer_li) =
+    TiKvTransport::build_tso_mesh(worker_cnt, TiKvTransport::tso_mesh_ring_cap())
+      .map_err(|err| Error::Runtime(Box::new(format!("tso mesh init failed: {err}"))))?;
+  let (region_starter, region_installer_li) = TiKvTransport::build_region_mesh(worker_cnt)
+    .map_err(|err| Error::Runtime(Box::new(format!("region mesh init failed: {err}"))))?;
+  let tso_service_rx = route_starter(tso_starter, "tso mesh")?;
+  let region_service_rx = route_starter(region_starter, "region mesh")?;
+  let tso_slot_li = route_installers(tso_installer_li, "tso mesh")?;
+  let region_slot_li = route_installers(region_installer_li, "region mesh")?;
   let sql_poll_mode = sql_poll_mode_from_env();
   let result = hio::run_each_with(
     core_cnt,
@@ -320,6 +395,10 @@ where
       let wake_slot_li = &wake_slot_li;
       let done_slot_li = &done_slot_li;
       let copr_slot_li = &copr_slot_li;
+      let tso_slot_li = &tso_slot_li;
+      let region_slot_li = &region_slot_li;
+      let tso_service_rx = &tso_service_rx;
+      let region_service_rx = &region_service_rx;
       let wake_mux_rx = &wake_mux_rx;
       let done_mux_rx = &done_mux_rx;
       let usage_recv_rx = &usage_recv_rx;
@@ -359,6 +438,8 @@ where
                 usage_batch_recv: usage_batch_mux_rx,
                 report_recv: report_recv_rx,
                 done_mux,
+                tso_service: tso_service_rx,
+                region_service: region_service_rx,
                 origin_wake: &origin_wake,
                 origin_state: &origin_state,
               };
@@ -385,6 +466,8 @@ where
                 wake,
                 done,
                 copr_cache: copr_slot_li.get(slot_idx).and_then(|rx| rx.try_recv().ok()),
+                tso_mesh: tso_slot_li.get(slot_idx).and_then(|rx| rx.try_recv().ok()),
+                region_mesh: region_slot_li.get(slot_idx).and_then(|rx| rx.try_recv().ok()),
                 stop,
               };
               pinned(|| sql_core(cfg, runtime.plugin_set, &ctx, worker, &mut channel, boot_engine))

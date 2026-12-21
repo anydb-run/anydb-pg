@@ -66,7 +66,6 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let need_col_name = !from_stdin || has_force;
     let mut table_id = None;
     let mut schema_sig = 0;
-    let mut scope_id = None;
     let mut col_range = 0..0;
     let mut col_name_li: Vec<String> = Vec::new();
     if let Some(name_li) = copy.relation {
@@ -81,7 +80,6 @@ impl<'c, C: CatalogView> Binder<'c, C> {
           }
           table_id = Some(table.meta.table_id);
           schema_sig = table.meta.table_version;
-          scope_id = table.meta.scope_id;
           push_table_source(&mut self.plan, table)?;
           let col_start = self.plan.mark_col_ref();
           if copy.column_li.is_empty() {
@@ -148,7 +146,6 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let plan = self.make_node(PlanNode::Copy(Box::new(CopyNode {
       table_id,
       schema_sig,
-      scope_id,
       col_li: col_range,
       query,
       from_stdin,

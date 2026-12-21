@@ -139,7 +139,7 @@ async fn run_ssi_gc(
     let mut cursor = Vec::new();
     loop {
       let (_, next) = txn
-        .gc_ssi_epoch_page(phys_table_id, None, Some(watermark), &cursor)
+        .gc_ssi_epoch_page(phys_table_id, Some(watermark), &cursor)
         .await?;
       let Some(next) = next else {
         break;
@@ -170,17 +170,17 @@ fn no_active_reader_reclaims_history_and_rejects_stale_new_reader() -> TestResul
     exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
     exec(&mut session, "INSERT INTO ssi_proof_t (id, v) VALUES (2, 2)").await?;
     exec(&mut session, "COMMIT").await?;
-    let (phys, scope) = {
+    let phys = {
       let dir = f.engine.probe().dir.borrow();
       let table = dir
         .table(f.org.org_id, f.db.db_id, "ssi_proof_t")
         .ok_or("created table is missing")?;
-      (table.meta.phys_table_id, table.meta.scope_id)
+      table.meta.phys_table_id
     };
     let epoch_key = |id: i64| {
-      let mut row = row_prefix(phys, scope);
+      let mut row = row_prefix(phys);
       row.extend_from_slice(&Handle::Int(id).encode_handle());
-      ssi_write_key(phys, scope, &row)
+      ssi_write_key(phys, &row)
     };
     let old_key = epoch_key(1);
     let new_key = epoch_key(2);
@@ -192,7 +192,7 @@ fn no_active_reader_reclaims_history_and_rejects_stale_new_reader() -> TestResul
     let no_proof_cfg = SqlTxnCfg::new().with_budget(TimeoutBudget::empty());
     let no_proof = SqlTxn::begin(check.clone(), no_proof_cfg).await?;
     let (deleted, _) = no_proof
-      .gc_ssi_epoch_page(phys, None, None, &[])
+      .gc_ssi_epoch_page(phys, None, &[])
       .await?;
     assert_eq!(deleted, 0);
     assert!(raw_get(&check, &old_key).await?.is_some());
@@ -254,15 +254,15 @@ fn lost_registration_blocks_commit_without_business_residue() -> TestResult {
       Rc::clone(&f.engine),
       auth_lookup(f.org.clone(), f.db.clone(), f.role.clone()).identity,
     );
-    let (phys, scope) = {
+    let phys = {
       let dir = f.engine.probe().dir.borrow();
       let table = dir
         .table(f.org.org_id, f.db.db_id, "ssi_proof_t")
         .ok_or("created table is missing")?;
-      (table.meta.phys_table_id, table.meta.scope_id)
+      table.meta.phys_table_id
     };
     let row_key = |id: i64| {
-      let mut row = row_prefix(phys, scope);
+      let mut row = row_prefix(phys);
       row.extend_from_slice(&Handle::Int(id).encode_handle());
       row
     };
@@ -314,15 +314,15 @@ fn expired_node_lease_blocks_commit_without_business_residue() -> TestResult {
       Rc::clone(&f.engine),
       auth_lookup(f.org.clone(), f.db.clone(), f.role.clone()).identity,
     );
-    let (phys, scope) = {
+    let phys = {
       let dir = f.engine.probe().dir.borrow();
       let table = dir
         .table(f.org.org_id, f.db.db_id, "ssi_proof_t")
         .ok_or("created table is missing")?;
-      (table.meta.phys_table_id, table.meta.scope_id)
+      table.meta.phys_table_id
     };
     let row_key = |id: i64| {
-      let mut key = row_prefix(phys, scope);
+      let mut key = row_prefix(phys);
       key.extend_from_slice(&Handle::Int(id).encode_handle());
       key
     };
@@ -372,17 +372,17 @@ fn two_nodes_keep_later_epoch_and_fail_write_skew() -> TestResult {
       Rc::clone(&peer),
       auth_lookup(f.org.clone(), f.db.clone(), f.role.clone()).identity,
     );
-    let (phys, scope) = {
+    let phys = {
       let dir = f.engine.probe().dir.borrow();
       let table = dir
         .table(f.org.org_id, f.db.db_id, "ssi_proof_t")
         .ok_or("created table is missing")?;
-      (table.meta.phys_table_id, table.meta.scope_id)
+      table.meta.phys_table_id
     };
     let epoch_key = |id: i64| {
-      let mut row = row_prefix(phys, scope);
+      let mut row = row_prefix(phys);
       row.extend_from_slice(&Handle::Int(id).encode_handle());
-      ssi_write_key(phys, scope, &row)
+      ssi_write_key(phys, &row)
     };
     exec(&mut node_a, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
     exec(&mut node_a, "SELECT count(*) FROM ssi_proof_t").await?;

@@ -28,9 +28,6 @@ pub type MockInstance = AnyDbInstance<MockTiKvClient, MockCdcFeed, MockCluster>;
 /// disabled or archived is reported instead of being silently re-created under
 /// a fresh identifier.
 pub fn resolve_keyspace(cluster: &MockCluster, cfg: &AnyDbConfig) -> Result<KeyspaceCodec> {
-  if let Some(id) = cfg.keyspace_id {
-    return Ok(KeyspaceCodec::new(id, &cfg.keyspace));
-  }
   match cluster.codec(&cfg.keyspace) {
     Ok(codec) => Ok(codec),
     Err(err) if cfg.auto_create_keyspace => {

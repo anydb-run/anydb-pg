@@ -416,9 +416,6 @@ pub(super) async fn exec_refresh_matview<B: KvClient>(
     if let Some(new_phys) = outcome.new_phys_table_id {
       backing_meta.phys_table_id = new_phys;
     }
-    if let Some(new_scope) = outcome.new_scope_id {
-      backing_meta.scope_id = Some(ScopeId::new(new_scope));
-    }
     engine.catalog.kv.cache().remove(TableKey::new(
       auth.org_id,
       auth.db_id,

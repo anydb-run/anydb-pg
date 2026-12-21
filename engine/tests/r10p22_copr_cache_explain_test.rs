@@ -385,7 +385,7 @@ fn text_li(row_li: &[EncodedRow]) -> Vec<String> {
 }
 
 fn seed_sales(cluster: &MockCluster, meta: &TableMeta) {
-  let prefix = row_prefix(meta.phys_table_id, meta.scope_id);
+  let prefix = row_prefix(meta.phys_table_id);
   let mut row_li = Vec::with_capacity(3);
   for (id, grp, amount) in [(1_i64, "a", 10_i64), (2, "b", 20), (3, "c", 30)] {
     let mut handle = prefix.clone();

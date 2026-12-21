@@ -453,7 +453,6 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
             expression,
             org_id: auth.org_id.get(),
             db_id: auth.db_id.get(),
-            scope_id: parent_meta.scope_id,
             registrable: child_gin_registrable,
             col_id: Some(col_id),
             now_ms: gin_now_ms,
@@ -491,8 +490,7 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
                 call,
                 target: HnswBuildTarget {
                   phys_table_id: parent_meta.phys_table_id,
-                  scope_id: parent_meta.scope_id,
-                },
+                      },
               },
             },
           )

@@ -19,9 +19,12 @@ pub(crate) fn build_usage_snapshot<B: KvClient>(
       storage_byte: committed.storage_byte_delta,
       read_row_cnt: committed.read_row_cnt,
       write_row_cnt: committed.write_row_cnt,
+      read_byte: committed.read_byte,
+      write_byte: committed.write_byte,
     }],
     bucket_li: Vec::new(),
     table_li: Vec::new(),
+    ..UsageSnapshot::default()
   }
 }
 

@@ -2,7 +2,7 @@
 
 mod acl;
 mod acl_codec;
-mod codec;
+pub(crate) mod codec;
 mod ext_codec;
 mod load;
 mod matview;
@@ -24,7 +24,7 @@ use hipstr::LocalHipStr;
 use self::{
   codec::{
     DecodedPolicy, DecodedTrigger, decode_policy, decode_seq_entry, decode_trigger,
-    decode_publication_entry, encode_enum_payload, encode_publication_payload,
+    encode_enum_payload, encode_publication_payload,
     encode_schema_payload, encode_seq_payload, encode_subscription_payload, encode_view_payload,
   },
   ext_codec::{

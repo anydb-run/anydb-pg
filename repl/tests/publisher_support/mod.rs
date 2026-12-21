@@ -4,7 +4,7 @@ use core::{cell::RefCell, num::NonZeroU32};
 use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
 use anydb_kv::{CdcEvent, CdcOp};
@@ -14,7 +14,7 @@ use anydb_pg_repl::{
   StreamSetup, StreamingMode, slot_key,
 };
 use anydb_store::{RowKeyAad, encode_row_xmin};
-use anydb_tuple::{TABLE_PREFIX, encode_i64, encode_scope_datum};
+use anydb_tuple::{TABLE_PREFIX, encode_i64};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use ihash::HashMap;
@@ -24,7 +24,7 @@ pub type SafePointRecord = (Vec<u8>, u64, i64);
 #[derive(Default)]
 pub struct MockState {
   row_map: HashMap<Vec<u8>, Vec<u8>>,
-  table_map: HashMap<(i64, u64), TableMeta>,
+  table_map: HashMap<i64, TableMeta>,
   batch_li: VecDeque<ChangeBatch>,
   checkpoint_li: Vec<u64>,
   safe_li: Vec<SafePointRecord>,
@@ -43,8 +43,7 @@ impl MockBackend {
   }
 
   pub fn insert_table(&self, meta: TableMeta) {
-    let key = (meta.phys_table_id, meta.scope_id.map_or(0, ScopeId::get));
-    self.inner.borrow_mut().table_map.insert(key, meta);
+    self.inner.borrow_mut().table_map.insert(meta.phys_table_id, meta);
   }
 
   pub fn push_batch(&self, batch: ChangeBatch) {
@@ -142,9 +141,8 @@ impl ReplBackend for MockBackend {
     Ok(state.batch_li.pop_front())
   }
 
-  async fn table(&self, phys_table_id: i64, scope_id: Option<u64>) -> Result<Option<TableMeta>> {
-    let key = (phys_table_id, scope_id.unwrap_or(0));
-    Ok(self.inner.borrow().table_map.get(&key).cloned())
+  async fn table(&self, phys_table_id: i64) -> Result<Option<TableMeta>> {
+    Ok(self.inner.borrow().table_map.get(&phys_table_id).cloned())
   }
 
   async fn schema_name(&self, _schema_id: u64) -> Result<String> {
@@ -174,7 +172,7 @@ impl ReplBackend for MockBackend {
   }
 }
 
-pub fn table_meta(scope_id: Option<u64>) -> TableMeta {
+pub fn table_meta() -> TableMeta {
   let id = ColId::new(1);
   TableMeta {
     org_id: OrgId::new(1),
@@ -184,7 +182,6 @@ pub fn table_meta(scope_id: Option<u64>) -> TableMeta {
     name: "orders".into(),
     pg_oid: 20_000,
     phys_table_id: 2_048,
-    scope_id: scope_id.map(ScopeId::new),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -215,13 +212,10 @@ pub fn table_meta(scope_id: Option<u64>) -> TableMeta {
   }
 }
 
-pub fn row_key(phys_table_id: i64, scope_id: Option<u64>) -> Vec<u8> {
+pub fn row_key(phys_table_id: i64) -> Vec<u8> {
   let mut key = vec![TABLE_PREFIX];
   key.extend_from_slice(&encode_i64(phys_table_id));
   key.extend_from_slice(b"_r");
-  if let Some(scope_id) = scope_id {
-    key.extend_from_slice(&encode_scope_datum(scope_id));
-  }
   key.extend_from_slice(b"\x00\x00\x00\x00\x00\x00\x00\x01");
   key
 }

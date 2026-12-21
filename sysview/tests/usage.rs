@@ -1,14 +1,7 @@
-//! Billing arithmetic helpers.
+//! Raw usage snapshot aggregation and display helpers.
 
 use anydb_base::{DatabaseId, OrgId, RoleId};
-use anydb_pg_sysview::{
-  SessionAuth, UsageCounter, UsageSnapshot, carried_byte_sec, pg_size_pretty,
-};
-
-#[test]
-fn carry_forward_multiplies_idle_size() {
-  assert_eq!(carried_byte_sec(1_000, 10, 1_000, 1_060), 60_010);
-}
+use anydb_pg_sysview::{SessionAuth, UsageCounter, UsageSnapshot, pg_size_pretty};
 
 #[test]
 fn size_pretty_unit_li() {
@@ -29,49 +22,51 @@ fn session() -> SessionAuth {
 }
 
 #[test]
-fn heterogeneous_rollup_timestamps_carry_each_node_independently() {
-  let now = 1_700_000_000;
+fn current_for_sums_raw_counters_across_nodes() {
   let snapshot = UsageSnapshot {
     current_li: vec![
       UsageCounter {
         org_id: OrgId::new(1),
         db_id: DatabaseId::new(1),
         storage_byte: 1_000,
-        last_rollup_ts: now - 10,
+        read_row_cnt: 3,
+        write_row_cnt: 5,
         ..UsageCounter::default()
       },
       UsageCounter {
         org_id: OrgId::new(1),
         db_id: DatabaseId::new(1),
         storage_byte: 2_000,
-        last_rollup_ts: now - 5,
+        read_row_cnt: 4,
+        write_row_cnt: 6,
         ..UsageCounter::default()
       },
     ],
     ..UsageSnapshot::default()
   };
-  let total = snapshot.current_for(&session(), OrgId::new(1), DatabaseId::new(1), now);
+  let total = snapshot.current_for(&session(), OrgId::new(1), DatabaseId::new(1), 1_700_000_000);
   assert_eq!(total.storage_byte, 3_000);
-  assert_eq!(
-    total.storage_byte_sec, 20_000,
-    "each node carries its own idle interval"
-  );
+  assert_eq!(total.read_row_cnt, 7);
+  assert_eq!(total.write_row_cnt, 11);
 }
 
 #[test]
-fn never_rolled_counter_does_not_bill_its_whole_lifetime() {
-  let now = 1_700_000_000;
+fn current_for_rejects_unscoped_org() {
   let snapshot = UsageSnapshot {
     current_li: vec![UsageCounter {
-      org_id: OrgId::new(1),
+      org_id: OrgId::new(2),
       db_id: DatabaseId::new(1),
       storage_byte: 1_000,
-      storage_byte_sec: 500,
-      last_rollup_ts: 0,
+      read_row_cnt: 3,
+      write_row_cnt: 5,
       ..UsageCounter::default()
     }],
     ..UsageSnapshot::default()
   };
-  let total = snapshot.current_for(&session(), OrgId::new(1), DatabaseId::new(1), now);
-  assert_eq!(total.storage_byte_sec, 500);
+  let total = snapshot.current_for(&session(), OrgId::new(2), DatabaseId::new(1), 1_700_000_000);
+  assert_eq!(total, UsageCounter {
+    org_id: OrgId::new(2),
+    db_id: DatabaseId::new(1),
+    ..UsageCounter::default()
+  });
 }

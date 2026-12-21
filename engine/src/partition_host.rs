@@ -122,13 +122,7 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
   ) -> Result<()> {
     let backend = self.engine.kv_backend();
     let task_id = self.engine.store.tso.tso().await?;
-    let mut task = GcTask::new(
-      task_id,
-      self.org_id,
-      0,
-      phys_table_id,
-      None,
-      physical_range_li(phys_table_id),
+    let mut task = GcTask::new(task_id, self.org_id, 0, phys_table_id, physical_range_li(phys_table_id),
     );
     task.stamp_keyspace(backend.keyspace(), KeyspaceSlot::Engine(EngineKind::Pg));
     // The queue is stateless; a local instance avoids holding the engine's
@@ -255,7 +249,7 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
     loop {
       let pair_li = txn
         .scan_scoped(
-          (meta.phys_table_id, meta.scope_id),
+          meta.phys_table_id,
           (&cursor, &stop),
           MATCH_SCAN_PAGE,
           false,
@@ -411,7 +405,6 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
         self.org_id,
         0,
         *phys,
-        None,
         physical_range_li(*phys),
       ));
     }

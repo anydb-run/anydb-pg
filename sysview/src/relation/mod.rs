@@ -254,6 +254,8 @@ pub enum BillingKind {
   UsageDaily,
   /// `pg_billing_current` (9005).
   Current,
+  /// `pg_stat_user_usage` (9006).
+  UserUsage,
 }
 
 /// Shared control-plane relation under the `anydb` schema.
@@ -490,10 +492,12 @@ pub const BILLING_USAGE_HOURLY_OID: u32 = 9003;
 pub const BILLING_USAGE_DAILY_OID: u32 = 9004;
 /// Fixed OID of `pg_billing_current`.
 pub const BILLING_CURRENT_OID: u32 = 9005;
+/// Fixed OID of `pg_stat_user_usage`.
+pub const BILLING_USER_USAGE_OID: u32 = 9006;
 
 /// Whether `oid` names a read-only billing view.
 pub fn is_billing_view(oid: u32) -> bool {
-  matches!(oid, BILLING_ORG_USAGE_OID..=BILLING_CURRENT_OID)
+  matches!(oid, BILLING_ORG_USAGE_OID..=BILLING_USER_USAGE_OID)
 }
 
 /// Whether `oid` names an org-wide metering view.

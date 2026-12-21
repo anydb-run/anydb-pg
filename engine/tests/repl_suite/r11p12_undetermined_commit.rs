@@ -1,7 +1,7 @@
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_kv::KvError;
 use anydb_kv_mock::MockCluster;
-use anydb_pg_engine::engine::SubscriptionSyncState;
+use anydb_pg_engine::engine::{SubTablePhase, SubscriptionSyncState};
 
 use super::*;
 use crate::support::{self, SimEngine};
@@ -307,6 +307,41 @@ fn r11p12_undetermined_copy_batch_confirms_from_durable_cursor() -> TestResult {
   Ok(())
 }
 
+
+fn encode_pending_copy_commit(
+  start_ts: u64,
+  before_lsn: u64,
+  expected_lsn: u64,
+  before_raw: Option<&[u8]>,
+  expected_raw: &[u8],
+  schema: &str,
+  table: &str,
+  next: u64,
+) -> Vec<u8> {
+  let mut out = Vec::new();
+  out.push(1_u8);
+  out.extend_from_slice(&start_ts.to_be_bytes());
+  out.extend_from_slice(&before_lsn.to_be_bytes());
+  out.extend_from_slice(&expected_lsn.to_be_bytes());
+  match before_raw {
+    Some(raw) => {
+      out.push(1);
+      out.extend_from_slice(&(raw.len() as u32).to_be_bytes());
+      out.extend_from_slice(raw);
+    }
+    None => out.push(0),
+  }
+  out.extend_from_slice(&(expected_raw.len() as u32).to_be_bytes());
+  out.extend_from_slice(expected_raw);
+  out.push(1);
+  for text in [schema, table] {
+    out.extend_from_slice(&(text.len() as u32).to_be_bytes());
+    out.extend_from_slice(text.as_bytes());
+  }
+  out.extend_from_slice(&next.to_be_bytes());
+  out
+}
+
 #[test]
 fn r31p16_undetermined_commit_rolls_back_and_replays_once() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -354,6 +389,87 @@ fn r31p16_undetermined_commit_rolls_back_and_replays_once() -> TestResult {
     assert_eq!(after.applied_lsn, 0x20);
     let rows = run_sql(&mut session, "SELECT count(*) FROM r11p12_tbl").await?;
     assert_eq!(cell_txt(&rows[0], 0), "1");
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r31p16_copy_probe_advances_in_memory_cursor_before_next_batch() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, _session, org_id, db_id, cluster) = setup().await?;
+    cluster.set_one_pc(false);
+    let key = b"r31p16_copy_probe_sync".to_vec();
+    let rel = sub_relation();
+    let committed_state = {
+      let mut state = SubscriptionSyncState::default();
+      state.set_table_phase("public", "r11p12_tbl", SubTablePhase::DataCopy);
+      state
+    };
+    let committed_raw = committed_state.encode();
+    let mut txn = engine.begin_aux_txn(TimeoutBudget::empty()).await?;
+    let start_ts = txn.start_ts();
+    txn.put(&key, &committed_raw)
+      .map_err(|err| err.to_string())?;
+    txn.commit().await.map_err(|err| err.to_string())?;
+
+    let pending_key = pending_commit_key(&key);
+    let pending = encode_pending_copy_commit(
+      start_ts,
+      0,
+      0,
+      Some(&committed_raw),
+      &committed_raw,
+      "public",
+      "r11p12_tbl",
+      5,
+    );
+    engine
+      .probe()
+      .kv
+      .put_raw(&pending_key, &pending, TimeoutBudget::empty())
+      .await?;
+    let cursor_key = copy_cursor_key(&key, "public", "r11p12_tbl");
+    engine
+      .probe()
+      .kv
+      .put_raw(&cursor_key, &2_u64.to_be_bytes(), TimeoutBudget::empty())
+      .await?;
+
+    let mut sink = new_sink(
+      &engine,
+      org_id,
+      db_id,
+      key.clone(),
+      SubscriptionSyncState::default(),
+    );
+    sink.begin_table_copy("public", "r11p12_tbl");
+    assert_eq!(sink.refresh_subscription_sync().await?, Some(0));
+    assert!(
+      engine
+        .probe()
+        .kv
+        .get_raw(&pending_key, TimeoutBudget::empty())
+        .await?
+        .is_none(),
+      "probe-confirmed pending commit must be cleared"
+    );
+
+    sink.begin(1).await?;
+    sink.insert(&rel, &sub_row(3, 30)).await?;
+    sink.commit(0).await?;
+    let raw = engine
+      .probe()
+      .kv
+      .get_raw(&cursor_key, TimeoutBudget::empty())
+      .await?
+      .ok_or("copy cursor missing after next batch")?;
+    assert_eq!(
+      u64::from_be_bytes(raw.try_into().map_err(|_| "bad cursor width")?),
+      6,
+      "next COPY batch must advance from the probe-confirmed cursor"
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

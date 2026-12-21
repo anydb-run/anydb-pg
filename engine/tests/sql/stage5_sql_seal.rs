@@ -149,7 +149,7 @@ impl TestEngine {
 
 /// Seeds the mock coprocessor with the rows the table already holds.
 fn seed_metrics(engine: &TestEngine, meta: &TableMeta) -> Result<(), Box<dyn error::Error>> {
-  let prefix = anydb_store::row_prefix(meta.phys_table_id, meta.scope_id);
+  let prefix = anydb_store::row_prefix(meta.phys_table_id);
   let mut row_li = Vec::with_capacity(3);
   for (id, name, score) in [(1_i64, "a", 10_i64), (2, "b", 20), (3, "c", 30)] {
     let mut handle = prefix.clone();
@@ -497,7 +497,7 @@ fn dag_scan_reapplies_row_security_predicate() -> TestResult {
       exec_ok(&mut te.session, sql).await?;
     }
     let meta = te.table_meta("rls_gate")?;
-    let prefix = anydb_store::row_prefix(meta.phys_table_id, meta.scope_id);
+    let prefix = anydb_store::row_prefix(meta.phys_table_id);
     let mut row_li = Vec::new();
     for (id, owner) in [(1_i64, "alice"), (2, "bob"), (3, "bob")] {
       let mut handle = prefix.clone();
@@ -528,7 +528,7 @@ fn r10p23_analyze_resolves_target_through_search_path() -> TestResult {
     meta: &TableMeta,
     cnt: i64,
   ) -> Result<(), Box<dyn error::Error>> {
-    let prefix = anydb_store::row_prefix(meta.phys_table_id, meta.scope_id);
+    let prefix = anydb_store::row_prefix(meta.phys_table_id);
     let mut row_li = Vec::new();
     for id in 1..=cnt {
       let mut handle = prefix.clone();

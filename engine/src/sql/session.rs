@@ -1,6 +1,6 @@
 //! Session construction, timeouts and usage accounting.
 
-use anydb_base::RawUsageDelta;
+use anydb_base::{RawUsageDelta, UserId};
 use anydb_kv::KvClient;
 
 use super::{prelude::*, *};
@@ -17,6 +17,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
   }
 
   pub(crate) fn admitted(engine: Rc<EngineCtx<B>>, auth: SessionIdentity, admitted: Tso) -> Self {
+    engine.install_meta_usage_sink();
     let defer_autoid = engine.runtime.on_conflict_defer_autoid;
     let metric = Rc::clone(&engine.metric);
     let tier2_id = engine.tier2.new_session();
@@ -302,6 +303,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       self.usage.pending_read_rows = 0;
       self.usage.stmt_since_flush = 0;
       let _ = self.engine.take_read_row_cnt();
+      self.engine.flush_local_meta_usage();
       return;
     }
     let rows = self
@@ -310,16 +312,18 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .saturating_add(self.engine.take_read_row_cnt());
     self.usage.pending_read_rows = 0;
     self.usage.stmt_since_flush = 0;
-    if rows == 0 {
-      return;
+    if rows > 0 {
+      let hour = anydb_base::now_ms() / anydb_usage::HOUR_MS;
+      let user = self.identity.auth.user_id.unwrap_or_else(|| UserId::new(0));
+      self.engine.record_local_usage_delta(
+        self.identity.auth.org_id,
+        self.identity.auth.db_id,
+        user,
+        hour,
+        RawUsageDelta::new(rows, 0, 0),
+      );
+      self.env.metric.record_usage_flush();
     }
-    let hour = anydb_base::now_ms() / anydb_usage::HOUR_MS;
-    self.engine.record_local_usage_delta(
-      self.identity.auth.org_id,
-      self.identity.auth.db_id,
-      hour,
-      RawUsageDelta::new(rows, 0, 0),
-    );
-    self.env.metric.record_usage_flush();
+    self.engine.flush_local_meta_usage();
   }
 }

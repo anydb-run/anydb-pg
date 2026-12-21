@@ -258,7 +258,7 @@ pub(crate) fn pushdown_index_range(
   if matches!(range.begin, KeyBound::Unbounded) && matches!(range.end, KeyBound::Unbounded) {
     return None;
   }
-  let prefix = index_prefix(meta.phys_table_id, index.index_id, meta.scope_id).ok()?;
+  let prefix = index_prefix(meta.phys_table_id, index.index_id).ok()?;
   let start = match &range.begin {
     KeyBound::Unbounded => Vec::new(),
     KeyBound::Included(key) | KeyBound::Excluded(key) => {

@@ -168,7 +168,6 @@ pub(crate) struct HnswEntrySnapshot {
   pub table_id: u64,
   pub index_id: u64,
   pub phys_table_id: i64,
-  pub scope_id: Option<ScopeId>,
   pub col_id: ColId,
   pub metric: VectorMetric,
   pub index_name: String,

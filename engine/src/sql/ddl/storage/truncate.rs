@@ -11,7 +11,7 @@ use super::super::{
 use crate::{
   auth::role_member_pair_li,
   engine::PRIV_TRUNCATE,
-  sql::exec_bridge::check_one_table_priv,
+  sql::{exec_bridge::check_one_table_priv, util::unix_now_ms},
   tier2::{HioSpill, StmtTriggerReq},
 };
 
@@ -486,7 +486,7 @@ pub(crate) async fn exec_truncate<B: KvClient>(
     )
     .await
     {
-      log::debug!("stale truncate marker cleanup failed: {err}");
+      log::debug!("stale truncate marker cleanup failed: {}", err.message);
     }
     if let Some((root_id, handle_li)) = purge_plan {
       engine
@@ -516,9 +516,6 @@ pub(crate) async fn exec_truncate<B: KvClient>(
     next_meta.table_version = outcome.table_version;
     if let Some(new_phys) = outcome.new_phys_table_id {
       next_meta.phys_table_id = new_phys;
-    }
-    if let Some(new_scope) = outcome.new_scope_id {
-      next_meta.scope_id = Some(ScopeId::new(new_scope));
     }
     engine.catalog.kv.cache().remove(TableKey::new(
       auth.org_id,
@@ -699,8 +696,7 @@ pub(crate) fn rebind_ext_after_truncate<B: KvClient>(
         table_id: tid,
         index_id: gin.index_id,
         phys_table_id: meta.phys_table_id,
-        scope_id: meta.scope_id,
-        col_id: gin.col_id,
+          col_id: gin.col_id,
         tokenizer: gin.tokenizer,
         expression,
         index_name: gin.index_name,
@@ -712,7 +708,6 @@ pub(crate) fn rebind_ext_after_truncate<B: KvClient>(
     let kv_spec = KvHnsw {
       phys_table_id: meta.phys_table_id,
       index_id: IndexId::new(hnsw.index_id),
-      scope_id: meta.scope_id,
     };
     let index = KvHnswIndex::new(HnswUsageKv::new(backend), kv_spec, hnsw.metric, 4096)
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;

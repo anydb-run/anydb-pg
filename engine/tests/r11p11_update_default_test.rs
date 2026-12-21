@@ -14,7 +14,7 @@ use anydb_pg_engine::{
 use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, ExecOutput, SqlSessionSpi};
 use anydb_pg_repl::{InboundColumn, InboundRelation, InboundRow, InboundSink};
 use anydb_runtime::AnyDbConfig;
-use anydb_store::index_scope_range;
+use anydb_store::index_range;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -191,10 +191,9 @@ async fn index_keys_of<B: KvClient>(
   let Some(idx) = meta.index_li.iter().find(|idx| idx.name.as_str() == index) else {
     return Ok(Vec::new());
   };
-  let (begin, end) = index_scope_range(
+  let (begin, end) = index_range(
     meta.phys_table_id,
     i64::try_from(idx.index_id.get())?,
-    meta.scope_id,
   )
   .to_kv_bounds();
   Ok(

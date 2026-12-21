@@ -57,7 +57,6 @@ impl<B: KvClient> EngineCtx<B> {
       name: LocalHipStr::from(name.as_str()),
       pg_oid,
       phys_table_id,
-      scope_id: None,
       temporary,
       unlogged,
       replica_identity: ReplicaIdentity::Default,

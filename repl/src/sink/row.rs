@@ -10,7 +10,7 @@ use crate::{
   backend::{in_scope, parse_event_key},
   command::Origin,
   pgoutput,
-  sink::{Error, NO_SCOPE, PgReplSink, ReplBackend, Result, RowChange, RowOp},
+  sink::{Error, PgReplSink, ReplBackend, Result, RowChange, RowOp},
 };
 
 impl<B: ReplBackend + 'static> PgReplSink<B> {
@@ -22,23 +22,11 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     let Some(event_key) = parse_event_key(change.key) else {
       return Ok(());
     };
-    let Some((scope, relation)) = self
-      .resolve_event(event_key.phys_table_id, event_key.scope_id)
-      .await?
-    else {
+    let Some(relation) = self.resolve_event(event_key.phys_table_id).await? else {
       return Ok(());
     };
     let meta = &relation.meta;
     if !in_scope(meta, self.cfg.org_id, self.cfg.db_id) || !self.is_published(meta.pg_oid) {
-      return Ok(());
-    }
-    let expected_scope = (scope != NO_SCOPE).then_some(scope);
-    if meta.scope_id.map(|scope| scope.get()) != expected_scope {
-      // A Mode A table belongs to exactly one scope; events from another org
-      // share the physical template but never its publication.
-      return Ok(());
-    }
-    if self.is_retired(event_key.phys_table_id, scope, commit_ts) {
       return Ok(());
     }
     match change.op {
@@ -93,7 +81,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       }
     };
     self.ensure_begin(commit_ts)?;
-    self.ensure_relation(commit_ts, event_key.phys_table_id, scope, &relation)?;
+    self.ensure_relation(commit_ts, event_key.phys_table_id, &relation)?;
     let old_payload = old_payload.unwrap_or_default();
     let new_payload = new_payload.unwrap_or_default();
     // Key payloads are kept alive here because the wire view borrows them for

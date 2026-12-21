@@ -21,7 +21,7 @@ use anydb_kv_mock::MockTiKvClient;
 use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
-use anydb_store::index_scope_range;
+use anydb_store::index_range;
 use ddl_run::run;
 use hio::{MockRuntime, chan::oneshot, time::sleep, yield_now};
 use hio_sync::AbortSource;
@@ -163,10 +163,9 @@ async fn index_entry_cnt(ctx: &Ctx) -> Result<usize, Box<dyn error::Error>> {
   )
   .await?
   .ok_or("table is missing")?;
-  let range = index_scope_range(
+  let range = index_range(
     meta.phys_table_id,
     i64::try_from(index.index_id.get())?,
-    meta.scope_id,
   )
   .to_kv_bounds();
   Ok(

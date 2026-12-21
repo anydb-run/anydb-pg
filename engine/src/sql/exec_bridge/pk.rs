@@ -451,12 +451,7 @@ pub(crate) fn select_dml_secondary_index(
     .iter()
     .find(|index| index.index_id == index_id)?;
   let phys_index = physical_index(phys_meta, meta, logical_index)?;
-  let base_prefix = index_prefix(
-    phys_meta.phys_table_id,
-    phys_index.index_id,
-    phys_meta.scope_id,
-  )
-  .ok()?;
+  let base_prefix = index_prefix(phys_meta.phys_table_id, phys_index.index_id).ok()?;
   if expr_selected {
     let entry = adapt.bound_li.iter().find(|entry| {
       let probe = expr_probe(plan.expr, &slot_col_li, &adapt.param_li, entry.root);

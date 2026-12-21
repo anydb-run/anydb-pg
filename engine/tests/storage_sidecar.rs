@@ -85,7 +85,7 @@ fn table_and_index(
     .find(|index| index.name.as_str() == index_name)
     .cloned()
     .ok_or("index not resident")?;
-  let prefix = index_prefix(meta.phys_table_id, index.index_id, meta.scope_id)
+  let prefix = index_prefix(meta.phys_table_id, index.index_id)
     .map_err(|err| err.to_string())?;
   Ok((meta, index, prefix))
 }
@@ -116,7 +116,7 @@ fn view_table_and_index(
       .ok_or("index not resident")?;
     (meta, index)
   };
-  let prefix = index_prefix(meta.phys_table_id, index.index_id, meta.scope_id)
+  let prefix = index_prefix(meta.phys_table_id, index.index_id)
     .map_err(|err| err.to_string())?;
   Ok((meta, index, prefix))
 }

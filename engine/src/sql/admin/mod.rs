@@ -18,6 +18,7 @@ mod dml_billing;
 mod error;
 mod identity;
 mod scan;
+mod usage_snapshot;
 
 /// Preloaded `anydb.*` rows keyed by system relation OID.
 pub(crate) type AdminRowMap = HashMap<u32, Vec<DataRow>>;

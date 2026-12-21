@@ -17,7 +17,7 @@ use crate::{
 
 impl<B: KvClient> BridgeCtx<'_, B> {
   pub fn sys_context(&self, now_ts: i64) -> SysContext {
-    let sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
+    let mut sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
       self.auth.org_id,
       self.auth.db_id,
       self.auth.role_id,
@@ -28,6 +28,9 @@ impl<B: KvClient> BridgeCtx<'_, B> {
     .with_scope(self.auth.scope)
     .with_superuser(self.auth.is_superuser)
     .with_login_user(self.login_role_name);
+    if let Some(user_id) = self.auth.user_id {
+      sys_auth = sys_auth.with_user_id(user_id.get());
+    }
     let mut base = SysContext::new(sys_auth, now_ts, self.backend_pid);
     for (key, value) in self.guc {
       if let Some(entry) = base

@@ -3,7 +3,7 @@
 use core::num::NonZeroU32;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId,
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
   TierPolicy,
 };
 use anydb_catalog::{
@@ -20,7 +20,7 @@ use anydb_pg_repl::{
 };
 use hio::MockRuntime;
 
-fn table_meta(scope_id: Option<u64>) -> TableMeta {
+fn table_meta() -> TableMeta {
   let id = ColId::new(1);
   let payload = ColId::new(2);
   TableMeta {
@@ -31,7 +31,6 @@ fn table_meta(scope_id: Option<u64>) -> TableMeta {
     name: "orders".into(),
     pg_oid: 20_000,
     phys_table_id: 2_048,
-    scope_id: scope_id.map(ScopeId::new),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -81,22 +80,19 @@ fn heap_release_only_resolved_transaction() {
 
 #[test]
 fn relation_sets_only_the_key_flag() {
-  let meta = table_meta(None);
+  let meta = table_meta();
   assert_eq!(key_col_li(&meta), vec![ColId::new(1)]);
-  for scope_id in [None, Some(7)] {
-    let meta = table_meta(scope_id);
-    let PgOutputMsg::Relation { col_li, .. } = relation(&meta, "public") else {
-      panic!("expected Relation");
-    };
-    assert_eq!(col_li[0].flag, COLUMN_FLAG_PART_OF_KEY);
-    assert_eq!(col_li[1].flag, 0);
-    assert_eq!(col_li[2].flag, 0);
-  }
+  let PgOutputMsg::Relation { col_li, .. } = relation(&meta, "public") else {
+    panic!("expected Relation");
+  };
+  assert_eq!(col_li[0].flag, COLUMN_FLAG_PART_OF_KEY);
+  assert_eq!(col_li[1].flag, 0);
+  assert_eq!(col_li[2].flag, 0);
 }
 
 #[test]
 fn replica_identity_uses_the_selected_unique_index() {
-  let mut meta = table_meta(None);
+  let mut meta = table_meta();
   let uq_a = IndexId::new(11);
   let uq_b = IndexId::new(12);
   let mut index_a = IndexMeta::new(uq_a, "uq_a", 20_001, vec![ColId::new(1)]);
@@ -116,7 +112,7 @@ fn replica_identity_uses_the_selected_unique_index() {
 
 #[test]
 fn extension_type_is_announced_once_before_relation() {
-  let meta = table_meta(None);
+  let meta = table_meta();
   let mut announcer = TypeAnnouncer::new();
   let first = announcer.announce_table(&meta);
   assert_eq!(first.len(), 2);
@@ -639,7 +635,6 @@ fn extension_types_and_arrays_round_trip_with_oid_collision() {
     name: "ext_sync".into(),
     pg_oid: 21_000,
     phys_table_id: 2_000,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

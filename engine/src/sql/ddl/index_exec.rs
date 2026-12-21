@@ -182,7 +182,6 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
     let kv_spec = KvHnsw {
       phys_table_id: table_meta.phys_table_id,
       index_id: new_index.index_id,
-      scope_id: table_meta.scope_id,
     };
     let hnsw = KvHnswIndex::new(
       HnswUsageKv::new(engine.kv_backend()),
@@ -235,7 +234,6 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
         // parent physical table, so every leaf build shares that key space.
         hnsw_target: is_hnsw.then_some(HnswBuildTarget {
           phys_table_id: table_meta.phys_table_id,
-          scope_id: table_meta.scope_id,
         }),
         gin_cfg: EmbedGinCfg {
           phys_table_id: table_meta.phys_table_id,
@@ -244,7 +242,6 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
           expression: gin_expression,
           org_id: auth.org_id.get(),
           db_id: auth.db_id.get(),
-          scope_id: table_meta.scope_id,
           registrable: is_gin && gin_registrable,
           col_id: gin_col_id,
           now_ms: gin_now_ms,
@@ -350,7 +347,6 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
       expression: gin_expression,
       org_id: auth.org_id.get(),
       db_id: auth.db_id.get(),
-      scope_id: table_meta.scope_id,
       registrable: is_gin && gin_registrable,
       col_id: if is_gin {
         Some(new_index.key_col_li.first().copied().ok_or_else(|| {

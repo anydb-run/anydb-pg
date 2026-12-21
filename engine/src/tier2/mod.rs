@@ -34,7 +34,7 @@ use core::{
 use std::{env, fs as std_fs, path::PathBuf, process, rc::Rc, thread, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, ScopeId, SqlType, TableId,
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
   TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{GeneratedKind, TableMeta};

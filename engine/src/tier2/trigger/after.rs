@@ -139,7 +139,7 @@ impl AfterTriggerState {
       .push(
         &mut spill,
         AfterEvent {
-          scope_id: 0,
+          queue_scope: 0,
           event,
           target_col_li_idx,
           old,
@@ -227,18 +227,18 @@ impl AfterTriggerState {
       trigger.oid,
       trigger.name.as_str().to_ascii_lowercase(),
     );
-    if let Some(&scope_id) = self.scope_index_map.get(&key) {
-      return scope_id;
+    if let Some(&queue_scope) = self.scope_index_map.get(&key) {
+      return queue_scope;
     }
-    let scope_id = u32::try_from(self.deferred_scope_li.len()).unwrap_or(u32::MAX);
+    let queue_scope = u32::try_from(self.deferred_scope_li.len()).unwrap_or(u32::MAX);
     self.deferred_scope_li.push(DeferredScope {
       table_id,
       table_meta: Rc::clone(table_meta),
       trigger_set: Rc::clone(trigger_set),
       trigger: trigger.clone(),
     });
-    self.scope_index_map.insert(key, scope_id);
-    scope_id
+    self.scope_index_map.insert(key, queue_scope);
+    queue_scope
   }
 
   /// Enqueues one deferred constraint trigger event without holding a `RefCell`
@@ -250,16 +250,16 @@ impl AfterTriggerState {
     old: Option<RowImage>,
     new: Option<RowImage>,
   ) -> Result<(), Tier2Error> {
-    let (scope_id, mut queue, mut spill) = {
+    let (queue_scope, mut queue, mut spill) = {
       let mut guard = state.borrow_mut();
-      let scope_id = guard.intern_deferred_scope(
+      let queue_scope = guard.intern_deferred_scope(
         scope.table_id,
         &scope.table_meta,
         &scope.trigger_set,
         &scope.trigger,
       );
       (
-        scope_id,
+        queue_scope,
         replace(&mut guard.deferred_queue, AfterQueue::new(0)),
         take(&mut guard.deferred_spill),
       )
@@ -268,7 +268,7 @@ impl AfterTriggerState {
       .push(
         &mut spill,
         AfterEvent {
-          scope_id,
+          queue_scope,
           event,
           target_col_li_idx: 0,
           old,
@@ -381,7 +381,7 @@ impl AfterTriggerState {
     &self,
     ev_idx: usize,
     filter_key_li: Option<&[(SchemaId, String)]>,
-    scope_id: u32,
+    queue_scope: u32,
   ) -> bool {
     if self.deferred_fired.get(ev_idx).copied() != Some(false) {
       return false;
@@ -389,7 +389,7 @@ impl AfterTriggerState {
     let Some(key_li) = filter_key_li else {
       return true;
     };
-    let Some(scope) = self.deferred_scope_li.get(scope_id as usize) else {
+    let Some(scope) = self.deferred_scope_li.get(queue_scope as usize) else {
       return false;
     };
     key_li.iter().any(|(schema_id, name)| {

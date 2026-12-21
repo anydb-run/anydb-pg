@@ -1,6 +1,5 @@
 //! DML target row discovery and partition remapping.
 
-use anydb_base::ScopeId;
 use anydb_exec::{PhysExec, ScanExec, TableScanExec};
 use anydb_kv::KvClient;
 
@@ -277,7 +276,7 @@ pub(crate) async fn scan_table_range_all<B: KvClient>(
 /// `start` is inclusive and `stop` exclusive.
 pub(crate) async fn scan_key_range_all<B: KvClient>(
   txn: &mut SqlTxn<B>,
-  target: (i64, Option<ScopeId>),
+  target: i64,
   start: &[u8],
   stop: &[u8],
 ) -> PgResult<Vec<(Vec<u8>, Vec<u8>)>> {
@@ -456,7 +455,7 @@ async fn load_dml_target_row_li_pushdown<B: KvClient>(
   let spec = compile_index_spec(src_meta, &idx_pick.index)?;
   let idx_pair_li = scan_key_range_all(
     txn,
-    (src_meta.phys_table_id, src_meta.scope_id),
+    src_meta.phys_table_id,
     &idx_pick.start,
     &idx_pick.stop,
   )

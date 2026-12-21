@@ -44,7 +44,6 @@ pub(super) async fn index_spec(
   Ok(KvHnsw {
     phys_table_id,
     index_id: IndexId::new(index_id),
-    scope_id: None,
   })
 }
 

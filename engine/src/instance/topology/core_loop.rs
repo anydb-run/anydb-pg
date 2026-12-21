@@ -4,7 +4,10 @@ use anydb_base::OrgId;
 use anydb_cdc::WatchRouter;
 use anydb_exec::parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker};
 use anydb_kv::GcLeaseStamp;
-use anydb_usage::UsageTarget;
+use anydb_usage::{
+  SETTLE_GRACE_MS, UsageStore, UsageTarget, meta_retention_range, raw_retention_range,
+  settleable_hour_from_ms,
+};
 use hio::rt::PlatWake;
 
 use super::{usage_batch::*, *};
@@ -83,6 +86,7 @@ where
     return Err(String::from("Infra core closed the wake channel"));
   }
   let _copr_guard = copr_cache::install(channel.copr_cache.take());
+  let _mesh_guard = install_node_mesh(channel.tso_mesh.take(), channel.region_mesh.take());
   let engine = match boot(cfg.clone(), ctx.core_idx).await {
     Ok(engine) => {
       if let Err(err) = engine.apply_plugin_set(plugin_set) {
@@ -100,6 +104,7 @@ where
       return Err(err.to_string());
     }
   };
+  engine.install_meta_usage_sink();
   let core_slot =
     engine.register_worker_node_core(ctx.core_idx, channel.report.clone(), summary_rx);
   engine.set_org_interest_tx(ctx.core_idx, channel.report.clone());
@@ -324,6 +329,24 @@ where
   Bf: Future<Output = Result<EngineCtx<B>>>,
 {
   let engine = Rc::new(boot(cfg.clone(), 0).await.map_err(|err| err.to_string())?);
+  let mesh_abort = AbortSource::new();
+  match (
+    input.tso_service.try_recv(),
+    input.region_service.try_recv(),
+    engine.runtime.gc.as_ref().map(Rc::clone),
+  ) {
+    (Ok(tso), Ok(region), Some(pd)) => {
+      let tok = mesh_abort.token();
+      tso(Rc::clone(&pd), tok.clone());
+      region(pd, tok);
+    }
+    // A simulated engine has no PD client; drop the starters so worker rings
+    // close immediately instead of parking on an absent service.
+    (tso, region, _) => {
+      drop(tso);
+      drop(region);
+    }
+  }
   let recovery_store = engine.org_store().map_err(|err| err.to_string())?;
   anydb_org::register_org_destroy_handler(
     EngineKind::Pg,
@@ -840,17 +863,25 @@ where
           last_usage_sweep_ms = now_ms;
           let min_hour = (now_ms / HOUR_MS)
             .saturating_sub(u64::from(cfg.usage_hourly_retention_day).saturating_mul(24));
+          let target = UsageTarget::Engine(EngineKind::Pg);
+          let budget = usage_flush_budget();
+          let sealed_hour = settleable_hour_from_ms(now_ms, SETTLE_GRACE_MS);
           if let Err(err) = usage_store
-            .sweep_expired(
-              [UsageTarget::Engine(EngineKind::Pg)],
-              0,
-              min_hour,
-              usage_flush_budget(),
-              &usage_abort_tok,
-            )
+            .fold_sealed_hours([target], sealed_hour, budget, &usage_abort_tok)
             .await
           {
-            log::warn!("anydb: infra usage retention sweep failed: {err}");
+            log::warn!("anydb: infra usage fold failed: {err}");
+          }
+          for range in [
+            raw_retention_range(min_hour),
+            meta_retention_range(min_hour),
+          ] {
+            if let Err(err) = usage_store
+              .delete_range(target, &range, budget, &usage_abort_tok)
+              .await
+            {
+              log::warn!("anydb: infra usage retention sweep failed: {err}");
+            }
           }
         }
       }
@@ -894,6 +925,7 @@ where
     .await
     .map_err(|err| format!("infra shutdown usage flush failed: {err}"));
   shutdown_abort.abort();
+  mesh_abort.abort();
   shutdown_res?;
   Ok(())
 }

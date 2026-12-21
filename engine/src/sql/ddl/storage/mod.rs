@@ -152,10 +152,15 @@ async fn drop_table_storage_with_gc<B: KvClient>(
     executor.drop_table_without_gc(&embed.meta, budget).await
   }
   .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-  engine
-    .delete_table_storage_usage(&embed.meta, auth, outcome.commit_ts, budget)
-    .await
-    .map_err(store_diag)?;
+  // Database-wide teardown retires the whole database summary in O(1), so a
+  // per-table scan here would only add unbounded work while scanning rows that
+  // are already covered by the retiring database summary.
+  if queue_gc {
+    engine
+      .delete_table_storage_usage(&embed.meta, auth, outcome.commit_ts, budget)
+      .await
+      .map_err(store_diag)?;
+  }
   engine
     .catalog
     .kv

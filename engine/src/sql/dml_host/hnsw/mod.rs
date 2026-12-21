@@ -278,7 +278,6 @@ mod tests {
       name: "t".into(),
       pg_oid: 100,
       phys_table_id: 1024,
-      scope_id: None,
       temporary: false,
       unlogged: false,
       replica_identity: ReplicaIdentity::Default,

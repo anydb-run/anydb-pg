@@ -81,6 +81,8 @@ fn partition_shared_gin_hnsw_lifecycle() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
+    let org_id = org.org_id;
+    let db_id = database.db_id;
     let mut session =
       EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, database, role).identity);
     exec_sql(&mut session, "CREATE EXTENSION vector").await?;
@@ -184,7 +186,7 @@ fn partition_shared_gin_hnsw_lifecycle() -> TestResult {
     let (gin_handle_prefix, hnsw_handle_prefix) = {
       let dir = engine.probe().dir.borrow();
       let table = dir
-        .table(org.org_id, database.db_id, "p08_p")
+        .table(org_id, db_id, "p08_p")
         .ok_or("missing p08_p metadata")?;
       let gin_idx = table
         .meta
@@ -201,14 +203,12 @@ fn partition_shared_gin_hnsw_lifecycle() -> TestResult {
       let gin_space = GinKeySpace::new(GinConfig::new(
         table.meta.phys_table_id,
         gin_idx.index_id,
-        table.meta.scope_id,
       ))?;
       let mut gin_handle_prefix = gin_space.prefix().to_vec();
       gin_handle_prefix.push(0x03);
       let hnsw = KvHnsw {
         phys_table_id: table.meta.phys_table_id,
         index_id: hnsw_idx.index_id,
-        scope_id: table.meta.scope_id,
       };
       let mut hnsw_handle_prefix = hnsw.base_prefix()?;
       hnsw_handle_prefix.push(HANDLE_TAG);
@@ -281,7 +281,7 @@ fn partition_shared_gin_hnsw_lifecycle() -> TestResult {
     let p2_gin_handle_prefix = {
       let dir = engine.probe().dir.borrow();
       let table = dir
-        .table(org.org_id, database.db_id, "p08_p2")
+        .table(org_id, db_id, "p08_p2")
         .ok_or("missing p08_p2 metadata")?;
       let gin_idx = table
         .meta
@@ -292,7 +292,6 @@ fn partition_shared_gin_hnsw_lifecycle() -> TestResult {
       let gin_space = GinKeySpace::new(GinConfig::new(
         table.meta.phys_table_id,
         gin_idx.index_id,
-        table.meta.scope_id,
       ))?;
       let mut prefix = gin_space.prefix().to_vec();
       prefix.push(0x03);

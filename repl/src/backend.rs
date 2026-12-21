@@ -17,19 +17,13 @@ use crate::error::Result;
 /// Record marker shared by every table row key.
 const ROW_SEP: [u8; 2] = *b"_r";
 
-/// Mode A scope datum tag.
-pub const SCOPE_TAG: u8 = 0x04;
-
 /// Length of `t<table>_r`.
 const KEY_PREFIX_LEN: usize = 1 + 8 + 2;
-
-/// Length of the scope datum `[0x04, u64_be]`.
-pub const SCOPE_LEN: usize = 1 + 8;
 
 /// One metadata change merged into the data stream order.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum MetaEvent {
-  /// Mode A `TRUNCATE` moved the table to `new_scope_id`.
+  /// A `TRUNCATE` replaced the physical table contents.
   Truncate {
     /// Commit timestamp that owns the truncate record.
     commit_ts: u64,
@@ -37,10 +31,6 @@ pub enum MetaEvent {
     phys_table_id: i64,
     /// PostgreSQL OID shipped in the `Truncate` message.
     pg_oid: u32,
-    /// Scope retired by the truncate.
-    old_scope_id: Option<u64>,
-    /// Scope installed by the truncate.
-    new_scope_id: Option<u64>,
     /// Whether the statement requested `CASCADE`.
     cascade: bool,
     /// Whether the statement requested `RESTART IDENTITY`.
@@ -52,8 +42,6 @@ pub enum MetaEvent {
     commit_ts: u64,
     /// Physical table template.
     phys_table_id: i64,
-    /// Scope the descriptor belongs to.
-    scope_id: Option<u64>,
   },
 }
 
@@ -79,20 +67,13 @@ pub struct ChangeBatch {
 }
 
 /// One logical row key split into its stable table identity.
-///
-/// `scope_id` is a candidate decoded from the leading `0x04` datum; for a Mode
-/// B table whose handle itself starts with byte `0x04` the caller resolves the
-/// ambiguity through the catalog and reinterprets the whole tail as the handle.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EventKey<'a> {
   /// Physical table template.
   pub phys_table_id: i64,
-  /// Mode A scope candidate, or `None` when the handle cannot encode one.
-  pub scope_id: Option<u64>,
-  /// Handle bytes after the scope datum when a candidate was decoded, or the
-  /// whole tail otherwise.
+  /// Handle bytes after `t<table>_r`.
   pub handle: &'a [u8],
-  /// Complete tail after `t<table>_r`, used to reinterpret a Mode B handle.
+  /// Complete tail after `t<table>_r`.
   pub tail: &'a [u8],
 }
 
@@ -116,21 +97,8 @@ pub fn parse_event_key(key: &[u8]) -> Option<EventKey<'_>> {
   if tail.is_empty() {
     return None;
   }
-  if tail.first() == Some(&SCOPE_TAG)
-    && let Some(raw_scope) = tail.get(1..SCOPE_LEN)
-  {
-    let scope_id = u64::from_be_bytes(raw_scope.try_into().ok()?);
-    let handle = tail.get(SCOPE_LEN..)?;
-    return Some(EventKey {
-      phys_table_id,
-      scope_id: Some(scope_id),
-      handle,
-      tail,
-    });
-  }
   Some(EventKey {
     phys_table_id,
-    scope_id: None,
     handle: tail,
     tail,
   })
@@ -218,12 +186,8 @@ pub trait ReplBackend: Clone {
   /// merge `SYS_META_OBJ` / `SYS_DDL_JOB` invalidation into `meta_li`.
   fn poll(&mut self, checkpoint_ts: u64) -> impl Future<Output = Result<Option<ChangeBatch>>>;
 
-  /// Resolves the table descriptor of one physical template and scope.
-  fn table(
-    &self,
-    phys_table_id: i64,
-    scope_id: Option<u64>,
-  ) -> impl Future<Output = Result<Option<TableMeta>>>;
+  /// Resolves the table descriptor of one physical template.
+  fn table(&self, phys_table_id: i64) -> impl Future<Output = Result<Option<TableMeta>>>;
 
   /// Resolves the schema name advertised in `Relation`.
   fn schema_name(&self, schema_id: u64) -> impl Future<Output = Result<String>>;

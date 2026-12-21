@@ -7,10 +7,14 @@
 //! and the plugin registry.
 
 use core::{cell::Cell, time::Duration};
+use std::rc::Rc;
 
-use anydb_base::{BoundedLru, DatabaseId, OrgId, RawUsageDelta};
+use anydb_base::{
+  BoundedLru, DatabaseId, MetaUsageDelta, OrgId, RawUsageDelta, UserId, now_ms,
+  set_meta_usage_sink,
+};
 use anydb_plan::plan_cache::SharedPlanCache;
-use anydb_usage::LocalUsageBatch;
+use anydb_usage::{HOUR_MS, LocalMetaUsageBatch, LocalMetaUsageMap, LocalUsageBatch};
 use hio::{
   chan::{AsyncTx, TrySendErr, spsc},
   time::timeout,
@@ -71,11 +75,49 @@ impl<B: KvClient> EngineCtx<B> {
     *self.runtime.local_usage_tx.borrow_mut() = Some(tx);
   }
 
-  /// Folds one raw scalar delta into the worker-local map and committed mirror.
+  /// Installs the catalog and org metadata callback bound to this core.
+  pub(crate) fn install_meta_usage_sink(self: &Rc<Self>) {
+    let weak = Rc::downgrade(self);
+    set_meta_usage_sink(Some(Rc::new(move |org_id, db_id, delta| {
+      if let Some(engine) = weak.upgrade() {
+        engine.record_local_meta_delta(org_id, db_id, delta);
+      }
+    })));
+  }
+
+  /// Folds one committed metadata delta into the worker-local metadata map.
+  pub(crate) fn record_local_meta_delta(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    delta: MetaUsageDelta,
+  ) {
+    if delta.is_zero() {
+      return;
+    }
+    let hour = now_ms() / HOUR_MS;
+    let (accepted, should_flush, dropped_cnt) = {
+      let mut map = self.runtime.local_meta.borrow_mut();
+      let accepted = map.record(org_id, db_id, hour, delta);
+      let dropped = (!accepted).then(|| map.dropped_cnt());
+      (accepted, map.len() >= map.flush_threshold(), dropped)
+    };
+    if let Some(dropped) = dropped_cnt
+      && (dropped == 1 || dropped.is_multiple_of(1_024))
+    {
+      log::warn!("anydb: local metadata usage map reached hard cap; dropped_cnt={dropped}");
+    }
+    if accepted && should_flush {
+      self.flush_local_meta_usage();
+    }
+  }
+
+  /// Folds one raw scalar delta attributed to `user` into the local map.
   pub(crate) fn record_local_usage_delta(
     &self,
     org_id: OrgId,
     db_id: DatabaseId,
+    user: UserId,
     hour: u64,
     delta: RawUsageDelta,
   ) {
@@ -84,7 +126,7 @@ impl<B: KvClient> EngineCtx<B> {
     }
     let (accepted, should_flush, dropped_cnt) = {
       let mut map = self.runtime.local_usage.borrow_mut();
-      let accepted = map.record(org_id, db_id, hour, delta);
+      let accepted = map.record(org_id, db_id, user, hour, delta);
       let dropped = (!accepted).then(|| map.dropped_cnt());
       (accepted, map.len() >= map.flush_threshold(), dropped)
     };
@@ -113,6 +155,7 @@ impl<B: KvClient> EngineCtx<B> {
 
   /// Swaps out and attempts one non-blocking batch send to the Infra core.
   pub fn flush_local_usage(&self) {
+    self.flush_local_meta_usage();
     let batch = self.runtime.local_usage.borrow_mut().take_batch();
     if batch.is_empty() {
       return;
@@ -135,6 +178,7 @@ impl<B: KvClient> EngineCtx<B> {
 
   /// Drains pending local usage on graceful worker shutdown without hanging.
   pub(crate) async fn flush_local_usage_shutdown(&self) {
+    self.flush_local_meta_usage();
     let batch = self.runtime.local_usage.borrow_mut().take_batch();
     if batch.is_empty() {
       return;
@@ -167,6 +211,37 @@ impl<B: KvClient> EngineCtx<B> {
     }
   }
 
+  /// Swaps out and sends one pending metadata batch to the Infra core.
+  pub fn flush_local_meta_usage(&self) {
+    let batch = self.runtime.local_meta.borrow_mut().take_batch();
+    if batch.is_empty() {
+      return;
+    }
+    let unsent = if let Some(sink) = self.runtime.usage_sink.borrow().as_ref() {
+      match sink.try_send_meta_batch(batch) {
+        Ok(()) => return,
+        Err(batch) => batch,
+      }
+    } else {
+      batch
+    };
+    self.restore_local_meta(unsent);
+  }
+
+  fn restore_local_meta(&self, unsent: LocalMetaUsageBatch) {
+    let (before, after) = {
+      let mut map = self.runtime.local_meta.borrow_mut();
+      let before = map.dropped_cnt();
+      map.restore_batch(unsent);
+      (before, map.dropped_cnt())
+    };
+    if after > before && (after == 1 || after.is_multiple_of(1_024)) {
+      log::warn!(
+        "anydb: local metadata usage map reached hard cap during retry; dropped_cnt={after}"
+      );
+    }
+  }
+
   /// Number of distinct aggregated buckets currently buffered on this core.
   #[inline]
   #[must_use]
@@ -179,6 +254,20 @@ impl<B: KvClient> EngineCtx<B> {
   #[must_use]
   pub fn local_usage_dropped_cnt(&self) -> u64 {
     self.runtime.local_usage.borrow().dropped_cnt()
+  }
+
+  /// Number of distinct metadata buckets currently buffered on this core.
+  #[inline]
+  #[must_use]
+  pub fn local_meta_len(&self) -> usize {
+    self.runtime.local_meta.borrow().len()
+  }
+
+  /// Number of local metadata deltas dropped at the hard memory cap.
+  #[inline]
+  #[must_use]
+  pub fn local_meta_dropped_cnt(&self) -> u64 {
+    self.runtime.local_meta.borrow().dropped_cnt()
   }
 }
 
@@ -563,6 +652,8 @@ pub(crate) struct RuntimePlane {
   pub(crate) usage_sink: RefCell<Option<UsageSink>>,
   /// Worker-core local usage aggregation table flushed in low-frequency batches.
   pub(crate) local_usage: RefCell<LocalUsageMap>,
+  /// Worker-core local metadata aggregation table flushed independently.
+  pub(crate) local_meta: RefCell<LocalMetaUsageMap>,
   /// Optional per-worker SPSC sender forwarding aggregated usage batches.
   pub(crate) local_usage_tx: RefCell<Option<LocalUsageTx>>,
   /// Compacted usage totals indexed by `(org_id, db_id)`.

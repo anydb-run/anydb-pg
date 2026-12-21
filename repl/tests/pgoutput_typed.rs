@@ -15,7 +15,6 @@ fn table() -> TableMeta {
     name: "typed".into(),
     pg_oid: 20_001,
     phys_table_id: 2_049,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

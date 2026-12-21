@@ -157,7 +157,7 @@ impl ReplBackend for MockBackend {
     Ok(None)
   }
 
-  async fn table(&self, _phys_table_id: i64, _scope_id: Option<u64>) -> Result<Option<TableMeta>> {
+  async fn table(&self, _phys_table_id: i64) -> Result<Option<TableMeta>> {
     Ok(None)
   }
 

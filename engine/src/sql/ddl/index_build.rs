@@ -30,7 +30,6 @@ pub(super) fn register_gin_index<B: KvClient>(
       table_id: table_meta.table_id.get(),
       index_id: new_index.index_id.get(),
       phys_table_id: table_meta.phys_table_id,
-      scope_id: table_meta.scope_id,
       col_id,
       tokenizer,
       expression,
@@ -96,14 +95,7 @@ pub(crate) fn compile_index_spec(meta: &TableMeta, index: &IndexMeta) -> PgResul
   let handle_kind = meta
     .try_handle_kind()
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-  IndexSpec::from_meta(
-    meta.org_id,
-    meta.phys_table_id,
-    meta.scope_id,
-    index,
-    pred,
-    expr,
-  )
+  IndexSpec::from_meta(meta.org_id, meta.phys_table_id, index, pred, expr)
   .map(|spec| spec.with_handle_kind(handle_kind))
   .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
 }

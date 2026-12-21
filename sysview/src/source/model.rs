@@ -38,6 +38,8 @@ pub struct SessionAuth {
   pub user_name: String,
   /// Login role name preserved across `SET ROLE` (`session_user`).
   pub login_user_name: String,
+  /// Platform user identifier bound to the login, when one exists.
+  pub user_id: Option<u64>,
   /// Whether the role is a superuser.
   pub is_superuser: bool,
   /// Whether the role carries `BYPASSRLS`.
@@ -64,6 +66,7 @@ impl SessionAuth {
       org_name: org_name.into(),
       login_user_name: user_name.clone(),
       user_name,
+      user_id: None,
       is_superuser: false,
       bypass_rls: false,
     }
@@ -87,6 +90,13 @@ impl SessionAuth {
   #[must_use]
   pub fn with_login_user(mut self, login_user_name: impl Into<String>) -> Self {
     self.login_user_name = login_user_name.into();
+    self
+  }
+
+  /// Records the platform user identifier bound to the login.
+  #[must_use]
+  pub const fn with_user_id(mut self, user_id: u64) -> Self {
+    self.user_id = Some(user_id);
     self
   }
 
@@ -141,6 +151,10 @@ pub struct UsageCounter {
   pub read_row_cnt: u64,
   /// Committed user rows written to storage.
   pub write_row_cnt: u64,
+  /// Logical bytes read from storage.
+  pub read_byte: u64,
+  /// Logical bytes written to storage.
+  pub write_byte: u64,
 }
 
 /// One hourly raw usage bucket row.
@@ -186,6 +200,12 @@ pub struct UsageSnapshot {
   pub bucket_li: Vec<UsageBucket>,
   /// Per-table counters.
   pub table_li: Vec<TableUsage>,
+  /// Materialized database summaries loaded in O(1) per database.
+  pub db_summary_li: Vec<UsageDbSummary>,
+  /// Materialized user summaries visible to the session.
+  pub user_summary_li: Vec<UsageUserSummary>,
+  /// Materialized organization summaries visible to the session.
+  pub org_summary_li: Vec<UsageOrgSummary>,
 }
 
 impl UsageSnapshot {
@@ -213,6 +233,8 @@ impl UsageSnapshot {
       total.storage_byte = total.storage_byte.saturating_add(counter.storage_byte);
       total.read_row_cnt = total.read_row_cnt.saturating_add(counter.read_row_cnt);
       total.write_row_cnt = total.write_row_cnt.saturating_add(counter.write_row_cnt);
+      total.read_byte = total.read_byte.saturating_add(counter.read_byte);
+      total.write_byte = total.write_byte.saturating_add(counter.write_byte);
     }
     total
   }
@@ -225,6 +247,21 @@ impl UsageSnapshot {
       .filter(|row| row.org_id == org && row.db_id == db && row.table_id == table_id)
       .map(|row| row.storage_byte.saturating_add(row.index_byte))
       .fold(0_u64, u64::saturating_add)
+  }
+
+  /// Materialized summary of one database, when preloaded.
+  #[must_use]
+  pub fn db_summary_for(&self, org: OrgId, db: DatabaseId) -> Option<&UsageDbSummary> {
+    self
+      .db_summary_li
+      .iter()
+      .find(|row| row.org_id == org && row.db_id == db)
+  }
+
+  /// Materialized summary of one organization, when preloaded.
+  #[must_use]
+  pub fn org_summary_for(&self, org: OrgId) -> Option<&UsageOrgSummary> {
+    self.org_summary_li.iter().find(|row| row.org_id == org)
   }
 
   /// Heap plus index bytes of one database.

@@ -8,7 +8,7 @@ use core::{
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, LockStrength, LockWait, OwnedDatum, ScopeId, SqlType, TableId, TimeoutBudget, strinc,
+  ColId, LockStrength, LockWait, OwnedDatum, SqlType, TableId, TimeoutBudget, strinc,
 };
 use anydb_catalog::{FkAction, FkMatch, TableMeta};
 use anydb_engine_spi::SessionIdentity;
@@ -119,7 +119,7 @@ pub(super) async fn apply_incoming_fk_li<B: KvClient>(
   let is_delete = new_row.is_none();
 
   // Pass 1: Execute CASCADE / SET NULL / SET DEFAULT actions.
-  type LeafFkKey = (i64, Option<ScopeId>, String);
+  type LeafFkKey = (i64, String);
   let mut seen_leaf_fk: HashSet<LeafFkKey> = HashSet::default();
   for (idx, incoming) in incoming_li.iter().enumerate() {
     if incoming.fk.match_type == FkMatch::Partial {
@@ -221,11 +221,7 @@ pub(super) async fn apply_incoming_fk_li<B: KvClient>(
     {
       let mut txn = bridge.txn.lock().await;
       for (_, leaf_meta, leaf_store) in &resolved.leaf_li {
-        let dedup_key = (
-          leaf_meta.phys_table_id,
-          leaf_meta.scope_id,
-          edge.fk_name.clone(),
-        );
+        let dedup_key = (leaf_meta.phys_table_id, edge.fk_name.clone());
         if !seen_leaf_fk.insert(dedup_key) {
           continue;
         }
@@ -452,7 +448,7 @@ async fn find_matching_child_rows<B: KvClient>(
     };
     let pair_li = super::scan::scan_key_range_all(
       txn,
-      (leaf_meta.phys_table_id, leaf_meta.scope_id),
+      leaf_meta.phys_table_id,
       &start,
       &stop,
     )

@@ -37,7 +37,7 @@ mod subscriber;
 
 pub use backend::{
   ChangeBatch, EventKey, MAX_SLOT_BUFFER_LEN, MetaEvent, ReplBackend, ReplConfig, ReplGuard,
-  ReplWrite, SCOPE_LEN, SCOPE_TAG, fresh_owner_id, in_scope, parse_event_key,
+  ReplWrite, fresh_owner_id, in_scope, parse_event_key,
 };
 pub use command::{
   CreateSlotReq, Origin, ReplCommand, SlotOption, StartOption, StartReplReq, StreamingMode, parse,

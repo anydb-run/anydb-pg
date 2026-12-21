@@ -285,7 +285,7 @@ impl Fixture {
       .table(self.org_id, self.db_id, "text_pk")
       .map(|entry| entry.meta.clone())
       .ok_or("text_pk meta is missing")?;
-    self.prefix = row_prefix(meta.phys_table_id, meta.scope_id);
+    self.prefix = row_prefix(meta.phys_table_id);
     let row_li = ROW_LI
       .iter()
       .map(|(k, v)| {

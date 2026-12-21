@@ -515,14 +515,14 @@ impl<B: KvClient> Tier2State<B> {
               let ev_idx = base_idx + offset;
               if !after_trigger
                 .borrow()
-                .is_event_pending(ev_idx, filter_key_li, ev.scope_id)
+                .is_event_pending(ev_idx, filter_key_li, ev.queue_scope)
               {
                 continue;
               }
               let scope = after_trigger
                 .borrow()
                 .deferred_scope_li
-                .get(ev.scope_id as usize)
+                .get(ev.queue_scope as usize)
                 .cloned();
               let Some(scope) = scope else {
                 after_trigger.borrow_mut().mark_event_fired(ev_idx);

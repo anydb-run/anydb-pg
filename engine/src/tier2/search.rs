@@ -29,12 +29,8 @@ pub(crate) struct PreparedTableTier2<B: KvClient> {
 
 /// Builds one GIN registry entry from its validated descriptor.
 fn build_gin_entry(spec: GinSpec) -> Result<(GinKey, GinEntry), String> {
-  let cfg = GinConfig::new(
-    spec.phys_table_id,
-    IndexId::new(spec.index_id),
-    spec.scope_id,
-  )
-  .with_tokenizer(spec.tokenizer);
+  let cfg = GinConfig::new(spec.phys_table_id, IndexId::new(spec.index_id))
+    .with_tokenizer(spec.tokenizer);
   let gin = Rc::new(ShardedGin::new(cfg).map_err(|err| err.to_string())?);
   let key = (spec.table_id, spec.index_id);
   let entry = GinEntry {
@@ -51,14 +47,10 @@ fn build_gin_entry(spec: GinSpec) -> Result<(GinKey, GinEntry), String> {
 /// Builds one HNSW registry entry from its prepared index instance.
 fn build_hnsw_entry<B: KvClient>(req: HnswBuiltReq<B>) -> (GinKey, HnswEntry<B>) {
   let key = (req.table_id, req.index_id);
-  let (phys_table_id, scope_id) = {
-    let spec = req.index.spec();
-    (spec.phys_table_id, spec.scope_id)
-  };
+  let phys_table_id = req.index.spec().phys_table_id;
   let entry = HnswEntry {
     index: Rc::new(hio_sync::Mutex::new(req.index)),
     phys_table_id,
-    scope_id,
     col_id: req.col_id,
     metric: req.metric,
     index_name: req.index_name,
@@ -123,7 +115,6 @@ impl<B: KvClient> Tier2State<B> {
         table_id,
         index_id: gin.index_id,
         phys_table_id: gin.phys_table_id,
-        scope_id: table.scope_id,
         col_id: gin.col_id,
         tokenizer: gin.tokenizer,
         expression,
@@ -304,7 +295,6 @@ impl<B: KvClient> Tier2State<B> {
       table_id,
       index_id,
       phys_table_id,
-      scope_id: None,
       col_id,
       tokenizer,
       expression: true,
@@ -379,7 +369,6 @@ impl<B: KvClient> Tier2State<B> {
         table_id: *tid,
         index_id: *index_id,
         phys_table_id: entry.phys_table_id,
-        scope_id: entry.scope_id,
         col_id: entry.col_id,
         metric: entry.metric,
         index_name: entry.index_name.clone(),

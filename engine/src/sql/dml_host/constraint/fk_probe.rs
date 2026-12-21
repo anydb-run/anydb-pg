@@ -383,7 +383,7 @@ pub(in super::super) async fn ref_match<B: KvClient>(
     let limit = if exclude_handle.is_some() { 2 } else { 1 };
     let pair_li = txn
       .scan_scoped(
-        (child_meta.phys_table_id, child_meta.scope_id),
+        child_meta.phys_table_id,
         (&start, &stop),
         limit,
         false,

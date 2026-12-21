@@ -2,7 +2,6 @@
 
 use std::rc::Rc;
 
-use anydb_base::ScopeId;
 use anydb_kv::{CoprClient, KvClient};
 use anydb_plan::{
   IndexScanNode, StatsCatalogSpi,
@@ -24,7 +23,6 @@ pub(super) struct SecondaryIndexExecCfg<'a, B: KvClient> {
   pub(super) copr_client: Option<&'a Rc<CoprClient<B>>>,
   pub(super) meta: &'a TableMeta,
   pub(super) index: IndexMeta,
-  pub(super) scan_scope_id: Option<ScopeId>,
   pub(super) projection: Vec<ColId>,
   pub(super) used_slot_li: Option<&'a [usize]>,
   pub(super) out_ty: Vec<SqlType>,
@@ -69,7 +67,6 @@ pub(super) fn build_secondary_index_exec<B: KvClient>(
     build_covering_scan_plan(&CoveringCheck {
       table: cfg.meta,
       index: &cfg.index,
-      scan_scope_id: cfg.scan_scope_id,
       projection_li: &cfg.projection,
       used_slot_li: cfg.used_slot_li,
       sys_col_li: cfg.sys_col_li,
@@ -196,7 +193,6 @@ pub(super) fn annotate_explain_index_scans<B: KvClient>(
         let index_only = build_covering_scan_plan(&CoveringCheck {
           table: &meta,
           index: &idx_pick.index,
-          scan_scope_id: scan.scope_id,
           projection_li: &projection,
           used_slot_li: used_slot_li.as_deref(),
           sys_col_li: &scan.sys_col_li,
@@ -213,7 +209,6 @@ pub(super) fn annotate_explain_index_scans<B: KvClient>(
           table_id: scan.table_id,
           index_id: idx_pick.index.index_id,
           schema_sig: scan.schema_sig,
-          scope_id: scan.scope_id,
           col_li: scan.col_li.clone(),
           key_slot,
           sys_col_li: scan.sys_col_li.clone(),

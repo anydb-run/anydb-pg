@@ -246,14 +246,7 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
     let backend = self.engine.kv_backend();
     let task_id = self.engine.store.tso.tso().await?;
     let start_ts = self.engine.store.tso.tso().await?;
-    let mut task = GcTask::new(
-      task_id,
-      self.org_id.get(),
-      start_ts,
-      phys_table_id,
-      None,
-      range_li,
-    );
+    let mut task = GcTask::new(task_id, self.org_id.get(), start_ts, phys_table_id, range_li);
     task.stamp_keyspace(backend.keyspace(), KeyspaceSlot::Engine(EngineKind::Pg));
     let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
     let mutation_li =
@@ -288,7 +281,6 @@ impl<B: KvClient> DestroyHost for EmbedMatViewHost<'_, B> {
       .await?;
     let mut meta = self.backing_meta.clone();
     meta.phys_table_id = phys_table_id;
-    meta.scope_id = None;
     self
       .engine
       .delete_table_storage_usage(&meta, &self.auth, commit_ts, budget)
@@ -320,7 +312,6 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
     let mut next_meta = self.backing_meta.clone();
     let old_meta = self.backing_meta.clone();
     next_meta.phys_table_id = req.new_phys_table_id;
-    next_meta.scope_id = None;
     next_meta.table_version = next_meta.table_version.saturating_add(1);
 
     let mut range_li = Vec::new();
@@ -335,7 +326,6 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
         self.org_id.get(),
         0,
         req.old_phys_table_id,
-        None,
         range_li,
       ));
     }
@@ -450,11 +440,10 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
     let backend = self.engine.kv_backend();
     let mut snap_meta = self.backing_meta.clone();
     snap_meta.phys_table_id = req.phys_table_id;
-    snap_meta.scope_id = None;
 
     let spec = self.unique_spec_for(&snap_meta, req.index.index_id)?;
     let store = TableStore::new(snap_meta.clone(), handle_col(&snap_meta))?;
-    let idx_prefix = index_prefix(req.phys_table_id, spec.index_id(), None)?;
+    let idx_prefix = index_prefix(req.phys_table_id, spec.index_id())?;
     let idx_end = strinc(&idx_prefix).unwrap_or_default();
     let mut begin = Vec::with_capacity(idx_prefix.len() + req.cursor.len());
     begin.extend_from_slice(&idx_prefix);
@@ -559,7 +548,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
     let spec = self.unique_spec_for(&self.backing_meta, index_id_i64)?;
     let store = TableStore::new(self.backing_meta.clone(), handle_col(&self.backing_meta))?;
     let full_proj = store.full_projection();
-    let idx_prefix = index_prefix(self.backing_meta.phys_table_id, spec.index_id(), None)?;
+    let idx_prefix = index_prefix(self.backing_meta.phys_table_id, spec.index_id())?;
 
     let mut deleted = 0_u64;
     let mut updated = 0_u64;
@@ -675,7 +664,6 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
           self.org_id.get(),
           0,
           task_phys,
-          None,
           destroy_ranges,
         ));
       }
@@ -704,7 +692,6 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       for &phys_id in &req.destroy_phys_li {
         let mut destroyed_meta = self.backing_meta.clone();
         destroyed_meta.phys_table_id = phys_id;
-        destroyed_meta.scope_id = None;
         self
           .engine
           .delete_table_storage_usage(&destroyed_meta, &self.auth, commit_ts, budget)

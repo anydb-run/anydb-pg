@@ -75,7 +75,6 @@ fn restore_hnsw_index<B: KvClient>(
   let spec = KvHnsw {
     phys_table_id: snapshot.phys_table_id,
     index_id: IndexId::new(snapshot.index_id),
-    scope_id: snapshot.scope_id,
   };
   KvHnswIndex::new(HnswUsageKv::new(backend), spec, snapshot.metric, 4096)
     .map_err(|err| err.to_string())

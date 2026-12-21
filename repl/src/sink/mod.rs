@@ -39,9 +39,6 @@ mod row;
 use lease::SlotLeaseGuard;
 use relation::CachedRelation;
 
-/// Zero scope key used when a Mode B table has no `_scope_id`.
-pub(super) const NO_SCOPE: u64 = 0;
-
 /// Upper bound of every per-stream descriptor cache.
 pub(super) const CACHE_LIMIT: usize = 4096;
 
@@ -192,12 +189,10 @@ pub struct PgReplSink<B: ReplBackend + 'static> {
   version: PgOutputVersion,
   origin: Origin,
   publication_oid_li: Option<Vec<u32>>,
-  relation_map: HashMap<(i64, u64), Rc<CachedRelation>>,
-  relation_sent: HashSet<(i64, u64)>,
+  relation_map: HashMap<i64, Rc<CachedRelation>>,
+  relation_sent: HashSet<i64>,
   schema_map: HashMap<u64, String>,
-  mode_map: HashMap<i64, bool>,
   type_cache: TypeAnnouncer,
-  retired_map: HashMap<(i64, u64), u64>,
   queued: VecDeque<Vec<u8>>,
   /// Reusable frame buffers returned by the publisher after each flush.
   recycle_li: Vec<Vec<u8>>,
@@ -247,9 +242,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       relation_map: HashMap::new(),
       relation_sent: HashSet::new(),
       schema_map: HashMap::new(),
-      mode_map: HashMap::new(),
       type_cache: TypeAnnouncer::new(),
-      retired_map: HashMap::new(),
       queued: VecDeque::new(),
       recycle_li: Vec::new(),
       pending_byte_cnt: 0,

@@ -47,7 +47,6 @@ Slot state is persisted in `SYS_REPL_SLOT` with a monotonic lease epoch. Acquire
 
 The shared `ResolvedHeap` from `engine/cdc` merges the data feed with `SYS_META_OBJ` / `SYS_DDL_JOB` events in one `(commit_ts, start_ts)` order. Ordering, `OldValueCache` completion and the `txn_source` anti-loop filter are owned by `engine/cdc`; `PgReplSink` only encodes the wire frames and owns the slot lease.
 
-- A Mode A `TRUNCATE` emits `Truncate ('T')` at its commit timestamp with its `CASCADE` and `RESTART IDENTITY` option bits, retires the old scope and suppresses the delayed deletes of `old_scope_id`.
 - Extension columns (`i8..u128`, `vector`) announce `Type ('Y')` before the first `Relation ('R')` that references them.
 - `Relation` sets only the `0x01` key flag; `NOT NULL` and defaults come from the subscriber catalog.
 - The before-image comes from the pipeline's old-value-complete batch; a cold miss falls back to a read at `commit_ts - 1`. If it is still missing the stream fails; an update is never emitted as an insert.
@@ -126,7 +125,6 @@ Slot state is written to `SYS_REPL_SLOT`; the lease epoch increases monotonicall
 
 `ResolvedHeap` merges data streams with `SYS_META_OBJ` / `SYS_DDL_JOB` events into a single sequence ordered by `(commit_ts, start_ts)`.
 
-- Mode A's `TRUNCATE` emits `Truncate ('T')` at its own commit timestamp, carrying the statement's `CASCADE` and `RESTART IDENTITY` option bits, registers retired old scopes, and suppresses the deferred-deletion key for `old_scope_id`.
 - Extension types (`i8..u128`, `vector`) send `Type ('Y')` before the first `Relation ('R')` that references them.
 - `Relation` sets only the `0x01` primary-key flag; `NOT NULL` and default values are provided by the replica catalog.
 - A cold-miss `OldValue` is looked up at `commit_ts - 1`; if it is still missing, an error is raised—updates are never treated as inserts.

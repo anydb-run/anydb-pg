@@ -10,7 +10,7 @@ use anydb_partition::{
   PartitionMeta, PartitionState, ScanReq,
 };
 use anydb_pg_engine::{partition_host::EmbedPartitionHost, tier2::key_kind_li_for};
-use anydb_store::row_scope_range;
+use anydb_store::row_range;
 use ddl::new_session;
 use ddl_query::{cell, run};
 use hio::MockRuntime;
@@ -318,14 +318,14 @@ fn scan_window_and_paginated_default_partition_attach_validation() -> TestResult
         vec![
           ScanReq {
             phys_table_id: c1.phys_table_id,
-            range: row_scope_range(c1.phys_table_id, c1.scope_id),
+            range: row_range(c1.phys_table_id),
             limit: None,
             order_col_li: Vec::new(),
             budget: TimeoutBudget::empty(),
           },
           ScanReq {
             phys_table_id: c2.phys_table_id,
-            range: row_scope_range(c2.phys_table_id, c2.scope_id),
+            range: row_range(c2.phys_table_id),
             limit: None,
             order_col_li: Vec::new(),
             budget: TimeoutBudget::empty(),

@@ -207,7 +207,6 @@ fn timestamp_date_bytea_and_oid_columns_are_schema_typed() {
       org_id: OrgId::new(1),
       db_id: DatabaseId::new(1),
       storage_byte: 10,
-      last_rollup_ts: billing_ctx.now_ts - 5,
       ..UsageCounter::default()
     }],
     ..UsageSnapshot::default()

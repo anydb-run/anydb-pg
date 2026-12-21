@@ -46,7 +46,6 @@ fn table_meta(org_id: OrgId, db_id: DatabaseId, table_id: u64, phys: i64, name: 
     name: name.into(),
     pg_oid: FIRST_USER_OID + u32::try_from(table_id).unwrap_or(0),
     phys_table_id: phys,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

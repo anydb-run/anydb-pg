@@ -157,7 +157,7 @@ pub(super) fn make_exists_partial_agg_fn<B: KvClient>(
     .with_paging_size(0)
     .with_cop_cache(read.is_cop_cache())
     .with_numeric_scale_li(vec![None; layout.out_ty.len()])
-    .with_epoch(Rc::clone(&cfg.txn), meta.phys_table_id, meta.scope_id);
+    .with_epoch(Rc::clone(&cfg.txn), meta.phys_table_id);
     if let Some(shared_copr) = &cfg.copr_client {
       dag = dag.with_client(Rc::clone(shared_copr));
     }

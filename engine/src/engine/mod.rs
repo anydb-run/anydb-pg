@@ -322,7 +322,7 @@ struct DbCatalogDomain {
   table_id_index: HashMap<TableId, TableName>,
   table_by_name_fold: HashMap<(SchemaId, LocalHipStr<'static>), TableId>,
   table_any_name_fold: HashMap<LocalHipStr<'static>, Vec<TableId>>,
-  table_phys_index: HashMap<(i64, Option<u64>), TableId>,
+  table_phys_index: HashMap<i64, TableId>,
   view_map: HashMap<TableName, ViewEntry>,
   sequence_map: HashMap<TableName, SequenceEntry>,
   enum_map: HashMap<TableName, EnumTypeMeta>,

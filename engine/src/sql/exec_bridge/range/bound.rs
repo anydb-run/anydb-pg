@@ -35,7 +35,7 @@ pub(in super::super) fn extract_pk_range_and_limit_ctx(ctx: &ScanHintCtx<'_>) ->
   {
     for filter in &ctx.pred_ctx.direct_pred_li {
       if let Ok(pruned) =
-        OptimizerPipeline::scan_range(ctx.plan, Some(*filter), slot, ctx.meta.scope_id)
+        OptimizerPipeline::scan_range(ctx.plan, Some(*filter), slot)
         && pruned.full
         && pruned.range_li.is_empty()
       {
@@ -239,7 +239,7 @@ pub(super) fn materialize_index_pick(
   index: &IndexMeta,
   adapt: &ExprAdapt,
 ) -> Option<SecondaryIndexPick> {
-  let base_prefix = index_prefix(ctx.meta.phys_table_id, index.index_id, ctx.meta.scope_id).ok()?;
+  let base_prefix = index_prefix(ctx.meta.phys_table_id, index.index_id).ok()?;
   if index.expr_raw.is_some() {
     let entry = adapt.bound_li.iter().find(|entry| {
       let probe = expr_probe(ctx.plan.expr, ctx.projection, &adapt.param_li, entry.root);

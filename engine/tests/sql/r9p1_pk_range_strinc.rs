@@ -87,8 +87,7 @@ impl Fixture {
       .table(self.org_id, self.db_id, "pk_range")
       .map(|entry| entry.meta.clone())
       .ok_or("pk_range table meta is missing")?;
-    assert!(meta.scope_id.is_none(), "fixture must use a Mode B table");
-    let prefix = anydb_store::row_prefix(meta.phys_table_id, meta.scope_id);
+    let prefix = anydb_store::row_prefix(meta.phys_table_id);
     let row_li = ROW_LI
       .iter()
       .map(|&(id, v)| {

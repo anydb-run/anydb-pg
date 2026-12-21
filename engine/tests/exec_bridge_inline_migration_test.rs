@@ -81,7 +81,6 @@ fn meta() -> TableMeta {
     name: "t".into(),
     pg_oid: FIRST_USER_OID,
     phys_table_id: 1024,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -115,7 +114,6 @@ fn scan_node(table_id: TableId) -> PlanNode {
   PlanNode::Scan(Box::new(ScanNode {
     table_id,
     schema_sig: 0,
-    scope_id: None,
     col_li: 0..1,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -145,7 +143,6 @@ fn pushdown_with(exec_li: Vec<TiKvExec>) -> PushdownPlan {
     read: ReadStrategy::store_batch(),
     range_li: Vec::new(),
     paging_size: 0,
-    scope_id: None,
     has_join: false,
     runtime_filter: None,
     output_offset_li: Vec::new(),
@@ -162,7 +159,6 @@ fn desc_table_scan() -> TiKvExec {
   TiKvExec::TableScan {
     desc: true,
     primary_col_id_li: vec![ColId::new(1)],
-    scope_id: None,
   }
 }
 
@@ -235,7 +231,6 @@ fn r9p5b_dag_compile_failure_is_reported() {
     TiKvExec::TableScan {
       desc: false,
       primary_col_id_li: vec![ColId::new(1)],
-      scope_id: None,
     },
     TiKvExec::Selection {
       pred_li: vec![ExprId(99)],

@@ -175,7 +175,7 @@ fn startup_role_missing_and_database_scope_report_exact_sqlstate() -> TestResult
 
     // Capture both identities while every referenced role still exists.
     let miss_id = login(&auth, "miss_u", "main_db").await?;
-    let scope_id = login(&auth, "scope_u", "db_a").await?;
+    let session_a = login(&auth, "scope_u", "db_a").await?;
     exec(&mut admin, "DROP ROLE gone_r").await?;
     let diag = engine
       .validate_session_access(&miss_id, false, TimeoutBudget::empty())
@@ -192,7 +192,7 @@ fn startup_role_missing_and_database_scope_report_exact_sqlstate() -> TestResult
       .borrow()
       .database(miss_id.org_id, "db_b")
       .ok_or("db_b missing")?;
-    let mut in_b = scope_id;
+    let mut in_b = session_a;
     in_b.db_id = db_b_id;
     let diag = engine
       .validate_session_access(&in_b, false, TimeoutBudget::empty())

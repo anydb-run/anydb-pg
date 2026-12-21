@@ -10,7 +10,6 @@ use anydb_plan::{
   column_hint,
   ir::{IndexScanNode, ScanNode},
   numeric_bounds,
-  opt::SCOPE_COL_ID,
 };
 use anydb_tuple::{encode_tikv_column_default, is_tikv_table_scan_wire};
 
@@ -106,7 +105,7 @@ pub(super) fn table_scan_pushdown_ok(
     return scan_fallback_wire_ok(meta);
   }
   col_ref_li.iter().all(|&col_id| {
-    col_id == SCOPE_COL_ID || meta.column(col_id).is_some_and(column_wire_ok)
+    meta.column(col_id).is_some_and(column_wire_ok)
   })
 }
 

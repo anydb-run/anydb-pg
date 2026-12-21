@@ -34,7 +34,7 @@ use hio::{Either, select, time::sleep};
 use ihash::{HashMap, HashSet};
 
 use crate::{
-  catalog_store::decode_publication_entry,
+  catalog_store::codec::decode_publication_entry,
   engine::{DEFAULT_SCHEMA_ID, OrgCatalog, PublicationEntry},
 };
 
@@ -94,7 +94,7 @@ pub struct EmbedReplBackend<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, 
   /// Event-ordered publication definitions and physical table identities.
   pub_state: Rc<RefCell<PublicationState>>,
   /// Last observed table version and physical identity per logical table.
-  seen_table: HashMap<u64, (u64, i64, Option<u64>)>,
+  seen_table: HashMap<u64, (u64, i64)>,
 }
 
 /// Published table names captured at one point of the CDC stream.
@@ -110,7 +110,8 @@ struct PublicationState {
   initialized: bool,
   pubs: HashMap<u32, PublicationEntry>,
   tables: HashMap<u32, PublishedTable>,
-  phys_to_pg: HashMap<(i64, Option<u64>), u32>,
+  phys_to_pg: HashMap<i64, u32>,
+  meta_by_table: HashMap<u64, TableMeta>,
 }
 
 impl PublicationState {
@@ -118,6 +119,7 @@ impl PublicationState {
     self.pubs.clear();
     self.tables.clear();
     self.phys_to_pg.clear();
+    self.meta_by_table.clear();
     for entry in dir.publication_li(org, db) {
       self.pubs.insert(entry.pg_oid, entry.clone());
     }
@@ -131,6 +133,7 @@ impl PublicationState {
   }
 
   fn record_table(&mut self, meta: &TableMeta, schema: &str) {
+    self.meta_by_table.insert(meta.table_id.get(), meta.clone());
     let name = meta.name.as_str().to_ascii_lowercase();
     let qualified = format!("{}.{}", schema.to_ascii_lowercase(), name);
     self.tables.insert(
@@ -140,10 +143,7 @@ impl PublicationState {
         qualified,
       },
     );
-    self.phys_to_pg.insert(
-      (meta.phys_table_id, meta.scope_id.map(|scope| scope.get())),
-      meta.pg_oid,
-    );
+    self.phys_to_pg.insert(meta.phys_table_id, meta.pg_oid);
   }
 
   fn oid_set(&self, name_li: &[String]) -> Option<HashSet<u32>> {
@@ -185,18 +185,7 @@ impl PublicationState {
 
   fn pg_oid_for_event(&self, key: &[u8]) -> Option<u32> {
     let event_key = parse_event_key(key)?;
-    if let Some(oid) = self
-      .phys_to_pg
-      .get(&(event_key.phys_table_id, event_key.scope_id))
-    {
-      return Some(*oid);
-    }
-    if event_key.scope_id.is_some()
-      && let Some(oid) = self.phys_to_pg.get(&(event_key.phys_table_id, None))
-    {
-      return Some(*oid);
-    }
-    None
+    self.phys_to_pg.get(&event_key.phys_table_id).copied()
   }
 }
 
@@ -466,17 +455,9 @@ fn truncate_marker_key(
 /// Resolves the publication OID of one CDC row key through the live directory.
 fn event_pg_oid(dir: &OrgCatalog, org: OrgId, db: DatabaseId, key: &[u8]) -> Option<u32> {
   let event_key = parse_event_key(key)?;
-  if let Some(table) =
-    dir.table_by_phys_id(org, db, event_key.phys_table_id, event_key.scope_id)
-  {
-    return Some(table.meta.pg_oid);
-  }
-  if event_key.scope_id.is_some()
-    && let Some(table) = dir.table_by_phys_id(org, db, event_key.phys_table_id, None)
-  {
-    return Some(table.meta.pg_oid);
-  }
-  None
+  dir
+    .table_by_phys_id(org, db, event_key.phys_table_id)
+    .map(|table| table.meta.pg_oid)
 }
 
 impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> EmbedReplBackend<B, S, G> {
@@ -503,7 +484,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> EmbedReplBackend<B, S, G>
         |dir| {
           dir
             .borrow()
-            .schema_by_id(self.org(), self.database(), schema_id)
+            .schema_by_id(self.org(), self.database(), SchemaId::new(schema_id))
             .map_or_else(|| String::from("public"), |schema| schema.name.to_string())
         },
       );
@@ -616,6 +597,9 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> EmbedReplBackend<B, S, G>
     };
     if org_id != self.org_id || db_id != self.db_id {
       return None;
+    }
+    if let Some(meta) = self.pub_state.borrow().meta_by_table.get(&table_id).cloned() {
+      return Some((table_id, meta));
     }
     self.dir.as_ref().and_then(|dir| {
       dir
@@ -761,31 +745,24 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedRepl
         continue;
       };
       let new_phys = meta.phys_table_id;
-      let new_scope = meta.scope_id.map(|scope| scope.get());
       let previous = self.seen_table.get(&table_id).copied();
-      let same_identity = previous.is_some_and(|(version, phys, scope)| {
-        version == meta.table_version && phys == new_phys && scope == new_scope
-      });
+      let same_identity = previous
+        .is_some_and(|(version, phys)| version == meta.table_version && phys == new_phys);
       let flags = if same_identity {
         None
       } else {
         self.truncate_flags(table_id, meta.table_version).await?
       };
-      let changed_identity = previous.is_some_and(|(_, old_phys, old_scope)| {
-        old_phys != new_phys || old_scope != new_scope
-      });
+      let changed_identity = previous.is_some_and(|(_, old_phys)| old_phys != new_phys);
       self
         .seen_table
-        .insert(table_id, (meta.table_version, new_phys, new_scope));
+        .insert(table_id, (meta.table_version, new_phys));
       let meta_event = if !same_identity && (flags.is_some() || changed_identity) {
         let (cascade, restart_identity) = flags.unwrap_or((false, false));
-        let old_scope = previous.and_then(|(_, _, scope)| scope);
         MetaEvent::Truncate {
           commit_ts: event.commit_ts,
           phys_table_id: new_phys,
           pg_oid: meta.pg_oid,
-          old_scope_id: old_scope,
-          new_scope_id: new_scope,
           cascade,
           restart_identity,
         }
@@ -793,7 +770,6 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedRepl
         MetaEvent::Relation {
           commit_ts: event.commit_ts,
           phys_table_id: new_phys,
-          scope_id: new_scope,
         }
       };
       if self.pg_oid_is_published(meta.pg_oid) {
@@ -845,14 +821,14 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> ReplBackend for EmbedRepl
     }
   }
 
-  async fn table(&self, phys_table_id: i64, scope_id: Option<u64>) -> Result<Option<TableMeta>> {
+  async fn table(&self, phys_table_id: i64) -> Result<Option<TableMeta>> {
     let Some(dir) = &self.dir else {
       return Ok(None);
     };
     Ok(
       dir
         .borrow()
-        .table_by_phys_id(self.org(), self.database(), phys_table_id, scope_id)
+        .table_by_phys_id(self.org(), self.database(), phys_table_id)
         .map(|table| table.meta.clone()),
     )
   }

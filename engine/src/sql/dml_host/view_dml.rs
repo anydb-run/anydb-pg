@@ -509,7 +509,6 @@ fn view_table_meta(
     name: entry.meta.name.clone(),
     pg_oid: 0,
     phys_table_id: i64::from(entry.meta.view_id),
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

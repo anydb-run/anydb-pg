@@ -136,7 +136,6 @@ fn pg_constraint_supports_pg17_not_null_row() {
     name: LocalHipStr::from("orders"),
     pg_oid: 16_400,
     phys_table_id: 1024,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -314,20 +313,17 @@ fn chunks_are_bounded_while_streaming() {
 }
 
 #[test]
-fn billing_view_applies_lazy_carry_forward() {
+fn billing_view_reports_raw_counters() {
   let (source, mut ctx) = setup();
-  let now = 1_700_000_000;
-  ctx.now_ts = now;
+  ctx.now_ts = 1_700_000_000;
   ctx.usage = UsageSnapshot {
     current_li: vec![UsageCounter {
       org_id: OrgId::new(1),
       db_id: DatabaseId::new(1),
       node_id: 1,
       storage_byte: 1_000_000,
-      index_byte: 2_000,
-      storage_byte_sec: 0,
-      cpu_ms: 3_600_000.0,
-      last_rollup_ts: now - 100,
+      read_row_cnt: 7,
+      write_row_cnt: 3,
       ..UsageCounter::default()
     }],
     ..UsageSnapshot::default()
@@ -349,19 +345,18 @@ fn billing_view_applies_lazy_carry_forward() {
     &ctx,
     Lookup::none(),
   );
-  let cpu_hour = relation("pg_billing_current")
-    .and_then(|spec| spec.column_index("cpu_hours"))
-    .expect("cpu_hours");
-  assert_eq!(current[0][cpu_hour], OwnedDatum::Float8(1.0));
-  // The lazy carry-forward still bills the observed idle interval.
-  let byte_sec = relation("pg_billing_current")
-    .and_then(|spec| spec.column_index("storage_gb_month"))
-    .expect("storage_gb_month");
-  let expected = 1_000_000_u128 * 100;
-  let OwnedDatum::Float8(actual) = current[0][byte_sec] else {
-    panic!("expected float");
-  };
-  assert!((actual - expected as f64 / 2_592_000_000_000_000.0).abs() < 1e-18);
+  let storage = relation("pg_billing_current")
+    .and_then(|spec| spec.column_index("storage_byte"))
+    .expect("storage_byte");
+  let read_cnt = relation("pg_billing_current")
+    .and_then(|spec| spec.column_index("read_row_cnt"))
+    .expect("read_row_cnt");
+  let write_cnt = relation("pg_billing_current")
+    .and_then(|spec| spec.column_index("write_row_cnt"))
+    .expect("write_row_cnt");
+  assert_eq!(current[0][storage], OwnedDatum::Int8(1_000_000));
+  assert_eq!(current[0][read_cnt], OwnedDatum::Int8(7));
+  assert_eq!(current[0][write_cnt], OwnedDatum::Int8(3));
 }
 
 #[test]

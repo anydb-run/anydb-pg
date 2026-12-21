@@ -132,7 +132,7 @@ impl ReplBackend for MockBackend {
     Ok(None)
   }
 
-  async fn table(&self, _phys_table_id: i64, _scope_id: Option<u64>) -> Result<Option<TableMeta>> {
+  async fn table(&self, _phys_table_id: i64) -> Result<Option<TableMeta>> {
     Ok(Some(table_meta()))
   }
 
@@ -179,7 +179,6 @@ fn table_meta() -> TableMeta {
     name: "orders".into(),
     pg_oid: 20_000,
     phys_table_id: 2_048,
-    scope_id: None,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

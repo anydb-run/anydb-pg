@@ -1,8 +1,7 @@
 //! TiKV 9 range pruning, pushdown legality, read strategy and join ordering.
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, KeyBound, KeyRange, OrgId, SchemaId, ScopeId, SqlType, TableId,
-  TierPolicy,
+  ColId, DatabaseId, IndexId, KeyRange, OrgId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::IndexMeta;
 use anydb_expr::{ColumnHint, FuncId};
@@ -11,9 +10,8 @@ use anydb_plan::{
   Error, PlanIr, PlanNode, SchemaSnapshot,
   ir::{IndexScanNode, ScanNode},
   opt::{
-    LocalExec, SCOPE_COL_ID, SCOPE_KEY_PREFIX, SplitterCtx, TiKvExec, TiKvPushdownSplitter,
-    analyze_aggregate, detect_partition_top_n, normalize, prune_scan, register_scope_col,
-    scope_range,
+    LocalExec, SplitterCtx, TiKvExec, TiKvPushdownSplitter, analyze_aggregate,
+    detect_partition_top_n, normalize, prune_scan,
   },
 };
 use anydb_sql_dialect::PgDialect;
@@ -24,7 +22,7 @@ use crate::{
   support::{SharedTableSpec, shared_table},
 };
 
-fn mode_a_schema() -> Result<SchemaSnapshot, Error> {
+fn shared_schema() -> Result<SchemaSnapshot, Error> {
   let mut snapshot = SchemaSnapshot::from_ddl("")?;
   snapshot.with_table(shared_table(SharedTableSpec {
     org_id: OrgId::new(1),
@@ -32,53 +30,10 @@ fn mode_a_schema() -> Result<SchemaSnapshot, Error> {
     schema_id: SchemaId::new(1),
     table_id: TableId::new(100),
     name: "shared",
-    scope_id: ScopeId::new(7),
     phys_table_id: 1_024,
     col_li: &[("id", SqlType::Int8), ("v", SqlType::Int8)],
   }));
   Ok(snapshot)
-}
-
-fn scope_bytes(scope: u64) -> Vec<u8> {
-  let mut out = vec![SCOPE_KEY_PREFIX];
-  out.extend_from_slice(&scope.to_be_bytes());
-  out
-}
-
-#[test]
-fn mode_a_ranges_are_clamped_into_the_scope() -> Result<(), Error> {
-  let schema = mode_a_schema()?;
-  let plan = bind(&schema, "SELECT id FROM shared WHERE id >= 5 AND id < 9")?;
-  let pred = filter_pred(&plan, plan.root()).ok_or(Error::InvalidPlan("missing filter"))?;
-  let reference = plan.as_ref();
-  let pruned = prune_scan(&reference, Some(pred), 0, Some(ScopeId::new(7)))?;
-  assert!(!pruned.range_li.is_empty());
-  let prefix = scope_bytes(7);
-  let scope = scope_range(ScopeId::new(7));
-  for range in &pruned.range_li {
-    let begin = range
-      .begin
-      .as_key()
-      .ok_or(Error::InvalidPlan("open begin"))?;
-    let end = range.end.as_key().ok_or(Error::InvalidPlan("open end"))?;
-    assert!(
-      begin.starts_with(&prefix),
-      "begin={begin:?} ranges={:?}",
-      pruned.range_li
-    );
-    assert!(
-      end.starts_with(&prefix),
-      "end={end:?} ranges={:?}",
-      pruned.range_li
-    );
-    if let (KeyBound::Included(begin), KeyBound::Excluded(end)) =
-      (scope.begin.clone(), scope.end.clone())
-    {
-      assert!(begin <= range.begin.as_key().unwrap_or_default().to_vec());
-      assert!(range.end.as_key().unwrap_or_default() < end.as_slice());
-    }
-  }
-  Ok(())
 }
 
 #[test]
@@ -92,40 +47,24 @@ fn range_normalization_merges_overlapping_intervals() {
 }
 
 #[test]
-fn scope_column_is_registered_at_position_zero() {
-  let mut primary = vec![ColId::new(3), ColId::new(4)];
-  register_scope_col(&mut primary, Some(ScopeId::new(7)));
-  assert_eq!(primary.first(), Some(&SCOPE_COL_ID));
-
-  let mut plain = vec![ColId::new(3)];
-  register_scope_col(&mut plain, None);
-  assert_eq!(plain.first(), Some(&ColId::new(3)));
-}
-
-#[test]
-fn table_scan_exec_carries_scope_and_primary_columns() -> Result<(), Error> {
-  let schema = mode_a_schema()?;
+fn table_scan_exec_carries_primary_columns() -> Result<(), Error> {
+  let schema = shared_schema()?;
   let plan = bind(&schema, "SELECT id FROM shared")?;
   let reference = plan.as_ref();
   let split =
     TiKvPushdownSplitter::<PgDialect>::new(reference, SplitterCtx::default()).split(plan.root())?;
-  assert_eq!(split.scope_id, Some(ScopeId::new(7)));
   let scan = split
     .exec_li
     .iter()
     .find_map(|exec| match exec {
       TiKvExec::TableScan {
-        primary_col_id_li,
-        scope_id,
-        ..
-      } => Some((primary_col_id_li, scope_id)),
+        primary_col_id_li, ..
+      } => Some(primary_col_id_li),
       _ => None,
     })
     .ok_or(Error::InvalidPlan("missing table scan"))?;
-  assert_eq!(*scan.1, Some(ScopeId::new(7)));
-  assert_eq!(scan.0.first(), Some(&SCOPE_COL_ID));
-  assert_eq!(split.primary_col_id_li.len(), 1);
-  assert_eq!(split.primary_col_id_li.first(), Some(&SCOPE_COL_ID));
+  assert!(scan.is_empty());
+  assert!(split.primary_col_id_li.is_empty());
   Ok(())
 }
 
@@ -135,7 +74,6 @@ fn projectless_table_scan_reports_output_offset() -> Result<(), Error> {
   let node = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
     schema_sig: 0,
-    scope_id: None,
     col_li: 0..3,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -152,13 +90,12 @@ fn projectless_table_scan_reports_output_offset() -> Result<(), Error> {
 }
 
 #[test]
-fn projectless_index_scan_reports_scope_handle_and_offset() -> Result<(), Error> {
+fn projectless_index_scan_reports_handle_and_offset() -> Result<(), Error> {
   let mut plan = PlanIr::new();
   let node = plan.push_node(PlanNode::IndexScan(Box::new(IndexScanNode {
     table_id: TableId::new(1),
     index_id: IndexId::new(1),
     schema_sig: 1,
-    scope_id: Some(ScopeId::new(3)),
     col_li: 0..2,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -171,21 +108,18 @@ fn projectless_index_scan_reports_scope_handle_and_offset() -> Result<(), Error>
   let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
     .split(plan.root())?;
   assert_eq!(split.output_offset_li, vec![0, 1]);
-  assert_eq!(split.primary_col_id_li.first(), Some(&SCOPE_COL_ID));
   let index = split
     .exec_li
     .iter()
     .find_map(|exec| match exec {
       TiKvExec::IndexScan {
-        primary_col_id_li,
         primary_col_id_len,
         ..
-      } => Some((primary_col_id_li, *primary_col_id_len)),
+      } => Some(*primary_col_id_len),
       _ => None,
     })
     .ok_or(Error::InvalidPlan("missing index scan"))?;
-  assert_eq!(index.0.first(), Some(&SCOPE_COL_ID));
-  assert_eq!(index.1, 2);
+  assert_eq!(index, 1);
   Ok(())
 }
 
@@ -196,7 +130,6 @@ fn include_index_routes_to_local_kv_scan() -> Result<(), Error> {
     table_id: TableId::new(1),
     index_id: IndexId::new(1),
     schema_sig: 1,
-    scope_id: Some(ScopeId::new(3)),
     col_li: 0..0,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -230,7 +163,6 @@ fn index_without_include_pushes_index_scan() -> Result<(), Error> {
     table_id: TableId::new(1),
     index_id: IndexId::new(1),
     schema_sig: 1,
-    scope_id: Some(ScopeId::new(3)),
     col_li: 0..0,
     key_slot: Some(0),
     sys_col_li: Vec::new(),
@@ -247,21 +179,18 @@ fn index_without_include_pushes_index_scan() -> Result<(), Error> {
     .iter()
     .find_map(|exec| match exec {
       TiKvExec::IndexScan {
-        primary_col_id_len,
-        scope_id,
-        ..
-      } => Some((*primary_col_id_len, *scope_id)),
+        primary_col_id_len, ..
+      } => Some(*primary_col_id_len),
       _ => None,
     })
     .ok_or(Error::InvalidPlan("missing index scan"))?;
-  assert_eq!(index.0, 2);
-  assert_eq!(index.1, Some(ScopeId::new(3)));
+  assert_eq!(index, 1);
   Ok(())
 }
 
 #[test]
 fn integer_avg_pushes_with_an_exact_decimal_partial_state() -> Result<(), Error> {
-  let schema = mode_a_schema()?;
+  let schema = shared_schema()?;
   let plan = bind(&schema, "SELECT avg(v) FROM shared")?;
   let agg = first_node(&plan, |node| matches!(node, PlanNode::Aggregate(_)))
     .and_then(|node| match node {
@@ -281,7 +210,7 @@ fn integer_avg_pushes_with_an_exact_decimal_partial_state() -> Result<(), Error>
 
 #[test]
 fn variance_stays_local_without_an_exact_wire_encoding() -> Result<(), Error> {
-  let schema = mode_a_schema()?;
+  let schema = shared_schema()?;
   let plan = bind(&schema, "SELECT var_samp(v) FROM shared")?;
   let agg = first_node(&plan, |node| matches!(node, PlanNode::Aggregate(_)))
     .and_then(|node| match node {

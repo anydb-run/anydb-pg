@@ -366,7 +366,6 @@ fn pg_database_size_searches_visible_databases_and_handles_missing() {
       org_id: OrgId::new(1),
       db_id: DatabaseId::new(1),
       storage_byte: 1_000,
-      index_byte: 200,
       ..UsageCounter::default()
     }],
     ..UsageSnapshot::default()
@@ -376,7 +375,7 @@ fn pg_database_size_searches_visible_databases_and_handles_missing() {
     eval
       .eval("pg_database_size", &[int(1)])
       .expect("database size"),
-    OwnedDatum::Int8(1_200)
+    OwnedDatum::Int8(1_000)
   );
   assert_eq!(
     eval

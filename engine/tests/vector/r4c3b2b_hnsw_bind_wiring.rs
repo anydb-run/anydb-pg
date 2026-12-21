@@ -269,7 +269,6 @@ fn matview_refresh_binds_the_staging_graph() -> TestResult {
       let spec = KvHnsw {
         phys_table_id,
         index_id: IndexId::new(index_id),
-        scope_id: None,
       };
       let codec = support::resolve_keyspace(&cluster, &AnyDbConfig::default())
         .map_err(|err| err.to_string())?;

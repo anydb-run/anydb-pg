@@ -308,7 +308,7 @@ async fn bump_strong_lock_version<B: KvClient>(
             "table descriptor disappeared while advancing the strong lock version",
           ));
         };
-        if fresh.phys_table_id != meta.phys_table_id || fresh.scope_id != meta.scope_id {
+        if fresh.phys_table_id != meta.phys_table_id {
           return Err(pg_error(
             "40001",
             "strong table lock raced a physical table identity change",

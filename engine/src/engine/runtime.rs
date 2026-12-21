@@ -7,6 +7,7 @@ use anydb_exec::parallel::ParallelClient;
 use anydb_kv::GcPd;
 use anydb_net::{PID_CORE_MAX, PID_NODE_MASK};
 use anydb_plan::plan_cache::shared_plan_cache_bytes;
+use anydb_usage::LocalMetaUsageMap;
 use anydb_runtime::{
   TrafficClass,
   runtime::{CdcOpen, compression_cfg, unique_node_id},
@@ -463,6 +464,7 @@ impl<B: KvClient> EngineCtx<B> {
       enable_rc_check_ts: cfg.enable_rc_check_ts,
       usage_sink: RefCell::new(None),
       local_usage: RefCell::new(LocalUsageMap::new()),
+      local_meta: RefCell::new(LocalMetaUsageMap::new()),
       local_usage_tx: RefCell::new(None),
       usage_committed: RefCell::new(BTreeMap::new()),
       gc_queue: RefCell::new(GcQueue::new()),
@@ -576,31 +578,20 @@ impl EngineCtx {
       .await
       .map_err(Error::from)?
       .with_copr_cache_cfg(cfg.copr_cache_cfg());
-    let (sys_codec, pg_codec) = match cfg.keyspace_id {
-      // An explicit identifier pins every slot to one physical keyspace.
-      Some(id) => {
-        let codec = resolve_keyspace(&*pd, &RootScope::Id(id), cfg.auto_create_keyspace)
-          .await
-          .map_err(Error::from)?;
-        (codec.clone(), codec)
-      }
-      None => (
-        resolve_keyspace(
-          &*pd,
-          &RootScope::Named(layout.sys_name()),
-          cfg.auto_create_keyspace,
-        )
-        .await
-        .map_err(Error::from)?,
-        resolve_keyspace(
-          &*pd,
-          &RootScope::Named(layout.engine_name(EngineKind::Pg)),
-          cfg.auto_create_keyspace,
-        )
-        .await
-        .map_err(Error::from)?,
-      ),
-    };
+    let sys_codec = resolve_keyspace(
+      &*pd,
+      &RootScope::Named(layout.sys_name()),
+      cfg.auto_create_keyspace,
+    )
+    .await
+    .map_err(Error::from)?;
+    let pg_codec = resolve_keyspace(
+      &*pd,
+      &RootScope::Named(layout.engine_name(EngineKind::Pg)),
+      cfg.auto_create_keyspace,
+    )
+    .await
+    .map_err(Error::from)?;
     transport.register_keyspace(KeyspaceSlot::Sys, sys_codec.clone());
     transport.register_keyspace(KeyspaceSlot::Engine(EngineKind::Pg), pg_codec.clone());
     let client = transport

@@ -7,7 +7,7 @@ use std::{error, time::Instant};
 
 use anydb_base::TimeoutBudget;
 use anydb_kv::{KvClient, ReadMode, ScanReq};
-use anydb_store::index_scope_range;
+use anydb_store::index_range;
 use ddl::new_session;
 use ddl_error::run_err;
 use ddl_query::{cell, run};
@@ -435,10 +435,9 @@ fn add_primary_key_rekeys_crossed_handles_without_row_or_index_loss() -> TestRes
         .iter()
         .find(|index| index.name.as_str() == index_name)
         .ok_or("index missing")?;
-      let (begin, end) = index_scope_range(
+      let (begin, end) = index_range(
         meta.phys_table_id,
         i64::try_from(index.index_id.get())?,
-        meta.scope_id,
       )
       .to_kv_bounds();
       let count = engine

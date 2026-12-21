@@ -90,7 +90,6 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let plan = self.make_node(PlanNode::Update(Box::new(UpdateNode {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
-      scope_id: Self::node_scope(table),
       assignment_li,
       from_plan_li,
       filter,
@@ -172,7 +171,6 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     let plan = self.make_node(PlanNode::Delete(Box::new(DeleteNode {
       table_id: table.meta.table_id,
       schema_sig: table.meta.table_version,
-      scope_id: Self::node_scope(table),
       using_plan_li,
       filter,
       returning_li: returning.range,

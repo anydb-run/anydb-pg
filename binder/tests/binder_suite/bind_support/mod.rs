@@ -1,6 +1,6 @@
 //! Shared fixtures for the binder integration tests.
 
-use anydb_base::{ColId, DatabaseId, OrgId, SchemaId, ScopeId, SqlType, TableId};
+use anydb_base::{ColId, DatabaseId, OrgId, SchemaId, SqlType, TableId};
 use anydb_catalog::{FkAction, FkMatch};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{BindContext, Error, ForeignKey, PlanIr, SchemaSnapshot};
@@ -47,7 +47,6 @@ pub fn mode_a_schema() -> Result<SchemaSnapshot, Error> {
     schema_id,
     table_id: TableId::new(100),
     name: "shared",
-    scope_id: ScopeId::new(7),
     phys_table_id: 1_024,
     col_li: &[("id", SqlType::Int8), ("v", SqlType::Int8)],
   });
@@ -57,7 +56,6 @@ pub fn mode_a_schema() -> Result<SchemaSnapshot, Error> {
     schema_id,
     table_id: TableId::new(101),
     name: "child",
-    scope_id: ScopeId::new(8),
     phys_table_id: 1_025,
     col_li: &[("id", SqlType::Int8), ("sid", SqlType::Int8)],
   });

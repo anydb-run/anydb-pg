@@ -3,7 +3,7 @@
 use std::error;
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, RoleId, SchemaId, ScopeId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_expr::{ExprId, ExprNode, FuncId};
@@ -84,7 +84,6 @@ fn fixture_table(table_id: TableId, name: &str, col_li: &[(&str, SqlType)]) -> T
     name: LocalHipStr::from(String::from(name)),
     pg_oid: FIRST_USER_OID + u32::try_from(table_id.get()).unwrap_or(1),
     phys_table_id: 1_024 + table_id.get() as i64,
-    scope_id: Some(ScopeId::new(7)),
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,

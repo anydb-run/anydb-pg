@@ -7,7 +7,7 @@ use core::{
 use std::time::Instant;
 
 use anydb_autoid::{SysIdAllocator, TiKvAutoIdStore};
-use anydb_base::{ExpBackoff, LeaseOwnerId, TimeoutBudget};
+use anydb_base::{ExpBackoff, LeaseOwnerId, TimeoutBudget, UserId};
 use anydb_catalog::{Catalog, SubLease};
 use hio_sync::AbortSource;
 use log::error;
@@ -239,7 +239,7 @@ pub(crate) fn spawn_subscription<B: KvClient>(
   if let Some(engine) = engine_rc.as_ref() {
     let meter_engine = Rc::clone(engine);
     sink = sink.with_usage_meter(Rc::new(move |org, db, hour, delta| {
-      meter_engine.record_local_usage_delta(org, db, hour, delta);
+      meter_engine.record_local_usage_delta(org, db, UserId::new(0), hour, delta);
     }));
   }
   if let (Some(engine_rc), Some(auth)) = (engine_rc, auth) {

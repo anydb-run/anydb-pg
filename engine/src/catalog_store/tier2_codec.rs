@@ -1,7 +1,7 @@
 //! Codecs for nested Tier-2, RLS, trigger, foreign-key, partition, and GIN descriptors.
 
 use anydb_base::{
-  ColId, RoleId, ScopeId, StorageEpoch, StorageTier, TableId, TierPolicy, TierWritePolicy, Tso,
+  ColId, RoleId, StorageEpoch, StorageTier, TableId, TierPolicy, TierWritePolicy, Tso,
 };
 use anydb_catalog::{FkAction, FkMatch};
 use anydb_fts_core::TsConfig;
@@ -235,10 +235,6 @@ fn encode_rls_expr(w: &mut Vec<u8>, expr: &RlsExpr) {
       put_str(w, &pred.name);
       put_bool(w, pred.leakproof);
     }
-    RlsExpr::Scope(scope_id) => {
-      w.push(3);
-      put_u64(w, scope_id.get());
-    }
     RlsExpr::And(item_li) => {
       w.push(4);
       put_len(w, item_li.len());
@@ -269,7 +265,6 @@ fn decode_rls_expr(r: &mut Reader<'_>) -> Result<RlsExpr> {
       let leakproof = r.bool()?;
       Ok(RlsExpr::Pred(RlsPred::new(name, leakproof)))
     }
-    3 => Ok(RlsExpr::Scope(ScopeId::new(r.u64()?))),
     4 => {
       let cnt = r.bounded_len(1)?;
       let mut item_li = Vec::with_capacity(cnt);

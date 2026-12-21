@@ -77,17 +77,17 @@ fn infra_tick_reclaims_historical_ssi_epochs_and_keeps_active_window() -> TestRe
     exec(&mut session, "INSERT INTO ssi_gc_t (id, v) VALUES (2, 2)").await?;
     exec(&mut session, "COMMIT").await?;
 
-    let (phys, scope) = {
+    let phys = {
       let dir = engine.probe().dir.borrow();
       let table = dir
         .table(org.org_id, db.db_id, "ssi_gc_t")
         .ok_or("created table is missing")?;
-      (table.meta.phys_table_id, table.meta.scope_id)
+      table.meta.phys_table_id
     };
     let epoch_key = |id: i64| {
-      let mut row = row_prefix(phys, scope);
+      let mut row = row_prefix(phys);
       row.extend_from_slice(&Handle::Int(id).encode_handle());
-      ssi_write_key(phys, scope, &row)
+      ssi_write_key(phys, &row)
     };
     let old_key = epoch_key(1);
     let new_key = epoch_key(2);

@@ -78,7 +78,7 @@ fn gin_insert_delete_and_copy_use_pd_tso_generations() -> TestResult {
     .parse()?;
     let index_id: u64 =
       String::from_utf8_lossy(ids.row_li[0][1].as_deref().ok_or("missing index oid")?).parse()?;
-    let gin_space = GinKeySpace::new(GinConfig::new(phys_table_id, IndexId::new(index_id), None))?;
+    let gin_space = GinKeySpace::new(GinConfig::new(phys_table_id, IndexId::new(index_id)))?;
 
     let initial_tso = engine.probe().tso.tso().await?;
     let gen0 = generation_of(tso_physical_ms(initial_tso));

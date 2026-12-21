@@ -359,7 +359,7 @@ fn text_li(row_li: &[EncodedRow]) -> Vec<String> {
 }
 
 fn seed_items(cluster: &MockCluster, meta: &TableMeta) {
-  let mut handle = row_prefix(meta.phys_table_id, meta.scope_id);
+  let mut handle = row_prefix(meta.phys_table_id);
   handle.extend_from_slice(&encode_i64(1));
   let row_li = vec![CoprRow::new(
     handle,

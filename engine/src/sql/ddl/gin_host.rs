@@ -6,7 +6,7 @@
 //! descriptor `Public`.
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, ScopeId, TimeoutKind, cas_backoff_wait,
+  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, TimeoutKind, cas_backoff_wait,
 };
 use anydb_catalog::is_cas_conflict;
 use anydb_ddl::{Error as DdlError, GinBackfillHost, GinPage, Result as DdlResult};
@@ -29,7 +29,6 @@ pub(super) struct EmbedGinCfg {
   pub(super) expression: bool,
   pub(super) org_id: u64,
   pub(super) db_id: u64,
-  pub(super) scope_id: Option<ScopeId>,
   pub(super) registrable: bool,
   pub(super) col_id: Option<ColId>,
   pub(super) now_ms: u64,
@@ -57,7 +56,7 @@ impl<'a, A: GinDocAlloc, B: KvClient> EmbedGinHost<'a, A, B> {
     let index_id = IndexId::new(cfg.index_id);
     let gin = match cfg.tokenizer {
       Some(tokenizer) => Some(ShardedGin::new(
-        GinConfig::new(cfg.phys_table_id, index_id, cfg.scope_id).with_tokenizer(tokenizer),
+        GinConfig::new(cfg.phys_table_id, index_id).with_tokenizer(tokenizer),
       )?),
       None => {
         if cfg.registrable {
@@ -65,7 +64,7 @@ impl<'a, A: GinDocAlloc, B: KvClient> EmbedGinHost<'a, A, B> {
             "registrable GIN index requires a tokenizer",
           ));
         }
-        anydb_index::index_prefix(cfg.phys_table_id, index_id, cfg.scope_id)
+        anydb_index::index_prefix(cfg.phys_table_id, index_id)
           .map_err(|err| DdlError::Index(Box::new(err)))?;
         None
       }

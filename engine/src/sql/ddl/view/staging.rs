@@ -81,7 +81,6 @@ pub(super) async fn populate_staging_rows<B: KvClient>(
   } = target;
   let mut staging_meta = backing_meta.clone();
   staging_meta.phys_table_id = staging_phys_table_id;
-  staging_meta.scope_id = None;
   let handle = handle_col(&staging_meta);
   let store = TableStore::new(staging_meta, handle).map_err(store_diag)?;
   let full_proj = store.full_projection();
@@ -100,7 +99,7 @@ pub(super) async fn populate_staging_rows<B: KvClient>(
       let expression = backing_meta
         .column(col_id)
         .is_none_or(|col| col.pg_type != SqlType::TsVector);
-      let cfg = GinConfig::new(staging_phys_table_id, IndexId::new(gin.index_id), None)
+      let cfg = GinConfig::new(staging_phys_table_id, IndexId::new(gin.index_id))
         .with_tokenizer(tokenizer);
       let sharded =
         ShardedGin::new(cfg).map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
@@ -120,7 +119,6 @@ pub(super) async fn populate_staging_rows<B: KvClient>(
       let spec = KvHnsw {
         phys_table_id: staging_phys_table_id,
         index_id: IndexId::new(hnsw.index_id),
-        scope_id: None,
       };
       // A failed staging index would let the swap publish an empty index, so
       // abort the refresh before the table becomes visible.
