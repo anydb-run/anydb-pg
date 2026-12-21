@@ -43,8 +43,8 @@ async fn gin_hit_li(
   engine
     .tier2
     .gin_search(&mut store, parent_id, col_id, query, budget)
-    .await
-    .ok_or("missing gin")?
+    .await?
+    .ok_or("missing gin")
     .map_err(Into::into)
 }
 
@@ -94,4 +94,5 @@ mod r9p7b_hnsw_sync;
 mod r11p3_stream_disconnect;
 mod r11p12_undetermined_commit;
 mod r31p28_publisher;
+mod r31p18_lifecycle;
 mod repl_trigger;

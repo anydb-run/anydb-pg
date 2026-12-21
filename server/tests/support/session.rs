@@ -1,19 +1,15 @@
 //! Executor mock covering the statements the integration tests drive.
 
-use core::{cell::Cell, mem::take, num::NonZeroU32, time::Duration};
+use core::{mem::take, time::Duration};
 use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
-use anydb_base::{
-  Oid, Result as BaseResult, SqlType, TimeoutBudget, TimeoutCfg, Tso,
-  cpu::{CpuClock, CpuMeter},
-};
+use anydb_base::{Oid, SqlType, TimeoutBudget, TimeoutCfg, Tso};
 use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{
   BindReq, CopyOutStep, ExecOutput, FieldDescription, FormatCode, GucDelta, GucSetting,
   NotificationItem, PgResult, RowBatch, SqlSessionSpi, StmtDescription, TransactionStatus,
   pg_error,
 };
-use anydb_pg_server::WireCpuSpi;
 use hio::{
   Either, select,
   sync::{AbortToken, Notify},
@@ -40,39 +36,6 @@ pub struct Probe {
   pub parse_cnt: usize,
   /// Number of times an extended-protocol failure marked the transaction failed.
   pub failed_cnt: usize,
-  /// Group limit in milliseconds of a controlled-clock wire meter.
-  pub wire_limit_ms: Option<u32>,
-  /// CPU nanoseconds settled by every finished frontend frame.
-  pub wire_cpu_li: Vec<u64>,
-  /// Frames whose wire budget was exhausted.
-  pub wire_overrun_cnt: usize,
-  /// Optional 1-based `begin_wire_meter` call that fails after rolling back.
-  pub wire_meter_fail_at: Option<usize>,
-  /// Total `begin_wire_meter` calls observed.
-  pub wire_meter_call_cnt: usize,
-}
-
-thread_local! {
-  static WIRE_NOW: Cell<u64> = const { Cell::new(0) };
-  static WIRE_STEP: Cell<u64> = const { Cell::new(0) };
-}
-
-/// Resets the controlled wire clock that advances `step_ns` per sample.
-pub fn set_wire_clock(step_ns: u64) {
-  WIRE_NOW.with(|now| now.set(0));
-  WIRE_STEP.with(|step| step.set(step_ns));
-}
-
-struct WireStepClock;
-
-impl CpuClock for WireStepClock {
-  fn thread_ns() -> BaseResult<u64> {
-    WIRE_NOW.with(|now| {
-      let next = now.get().saturating_add(WIRE_STEP.with(Cell::get));
-      now.set(next);
-      Ok(next)
-    })
-  }
 }
 
 /// Executor mock covering the statements the tests drive.
@@ -662,45 +625,5 @@ impl SqlSessionSpi for MockSession {
     } else {
       self.abort_and_rollback().await
     }
-  }
-}
-
-impl WireCpuSpi for MockSession {
-  async fn begin_wire_meter(&mut self) -> PgResult<CpuMeter> {
-    let fail = if let Some(probe) = &self.probe {
-      let mut probe = probe.borrow_mut();
-      probe.wire_meter_call_cnt += 1;
-      probe.wire_meter_fail_at == Some(probe.wire_meter_call_cnt)
-    } else {
-      false
-    };
-    if fail {
-      // Mirror `EmbedSqlSession::resolve_cpu_limit`, which rolls back and clears
-      // portals before returning the outage diagnostic.
-      self.abort_and_rollback().await?;
-      return Err(pg_error("53300", "usage queue full"));
-    }
-    let limit = self
-      .probe
-      .as_ref()
-      .and_then(|probe| probe.borrow().wire_limit_ms)
-      .and_then(NonZeroU32::new);
-    if limit.is_some() {
-      Ok(CpuMeter::with_clock::<WireStepClock>(limit))
-    } else {
-      Ok(CpuMeter::new(None))
-    }
-  }
-
-  fn finish_wire_meter(&mut self, meter: CpuMeter) -> bool {
-    let overrun = meter.check().is_err();
-    if let Some(probe) = &self.probe {
-      let mut probe = probe.borrow_mut();
-      probe.wire_cpu_li.push(meter.used_ns());
-      if overrun {
-        probe.wire_overrun_cnt += 1;
-      }
-    }
-    overrun
   }
 }

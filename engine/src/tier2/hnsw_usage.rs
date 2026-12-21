@@ -1,11 +1,11 @@
 //! KV wrapper recording the physical HNSW sidecar keys touched by one core.
 
-use std::{cell::RefCell, mem::take, rc::Rc, time::Instant};
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::{AdaptiveWindow, TimeoutBudget};
 use anydb_kv::{
   CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult,
-  MutationEntry, Route, ScanLockReq, ScanLockResp, ScanReq, TxnHeartbeatHub,
+  Route, ScanLockReq, ScanLockResp, ScanReq, TxnHeartbeatHub,
   rpc::{
     BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
     CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
@@ -13,51 +13,16 @@ use anydb_kv::{
   },
 };
 
-/// Physical sidecar keys recorded since the last flush reconcile.
-#[derive(Clone, Default)]
-pub(crate) struct HnswKeyRecorder {
-  key_li: Rc<RefCell<Vec<Vec<u8>>>>,
-}
-
-impl HnswKeyRecorder {
-  /// Appends the mutated keys of one committed graph transaction.
-  fn extend(&self, key_li: &[Vec<u8>]) {
-    self.key_li.borrow_mut().extend_from_slice(key_li);
-  }
-
-  /// Takes every recorded key, leaving the recorder empty.
-  pub(crate) fn drain(&self) -> Vec<Vec<u8>> {
-    take(&mut *self.key_li.borrow_mut())
-  }
-}
-
-/// KV client wrapper recording every key prewritten by one HNSW index.
+/// KV client wrapper used by HNSW graph indexes.
 #[derive(Clone)]
 pub(crate) struct HnswUsageKv<B: KvClient> {
   inner: B,
-  recorder: HnswKeyRecorder,
 }
 
 impl<B: KvClient> HnswUsageKv<B> {
-  /// Wraps one backend with a fresh per-index recorder.
+  /// Wraps one backend for HNSW graph writes.
   pub(crate) fn new(inner: B) -> Self {
-    Self {
-      inner,
-      recorder: HnswKeyRecorder::default(),
-    }
-  }
-
-  /// Takes the keys recorded since the last successful flush.
-  pub(crate) fn drain_recorded(&self) -> Vec<Vec<u8>> {
-    self.recorder.drain()
-  }
-
-  /// Keys of one transaction's buffered mutations.
-  fn mutation_keys(mutation_li: &[MutationEntry]) -> Vec<Vec<u8>> {
-    mutation_li
-      .iter()
-      .map(|mutation| mutation.key.clone())
-      .collect()
+    Self { inner }
   }
 }
 
@@ -73,10 +38,7 @@ impl<B: KvClient> KvIdentity for HnswUsageKv<B> {
 
 impl<B: KvClient> KvTxnRpc for HnswUsageKv<B> {
   async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    let key_li = Self::mutation_keys(&req.mutation_li);
-    let resp = self.inner.prewrite(req).await?;
-    self.recorder.extend(&key_li);
-    Ok(resp)
+    self.inner.prewrite(req).await
   }
 
   async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
@@ -112,10 +74,7 @@ impl<B: KvClient> KvTxnRpc for HnswUsageKv<B> {
   }
 
   async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    let key_li = Self::mutation_keys(&req.mutation_li);
-    self.inner.flush(req).await?;
-    self.recorder.extend(&key_li);
-    Ok(())
+    self.inner.flush(req).await
   }
 
   async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {

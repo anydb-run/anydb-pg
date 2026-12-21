@@ -169,7 +169,8 @@ pub(super) async fn exec_create_subscription<B: KvClient>(
     .dir
     .borrow_mut()
     .insert_subscription(auth.org_id, auth.db_id, entry.clone());
-  spawn_subscription(engine, engine_rc.clone(), auth, &entry);
+  engine.bump_catalog_epoch(auth.org_id, auth.db_id, None);
+  engine.launch_subscription(engine_rc.clone(), auth, &entry);
   Ok(())
 }
 
@@ -336,6 +337,7 @@ pub(super) async fn exec_alter_subscription<B: KvClient>(
       }
       dir.insert_subscription(auth.org_id, auth.db_id, entry.clone());
     }
+    engine.bump_catalog_epoch(auth.org_id, auth.db_id, None);
     if entry.name != name {
       engine.rename_subscription_abort(auth.org_id, auth.db_id, &name, &entry.name);
     }
@@ -348,7 +350,7 @@ pub(super) async fn exec_alter_subscription<B: KvClient>(
       | SubscriptionAction::Connection
       | SubscriptionAction::SetOption => {
         if entry.enabled {
-          spawn_subscription(engine, engine_rc.clone(), auth, &entry);
+          engine.launch_subscription(engine_rc.clone(), auth, &entry);
         } else {
           engine.stop_subscription(auth.org_id, auth.db_id, &entry.name);
         }

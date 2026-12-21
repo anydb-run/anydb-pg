@@ -39,9 +39,8 @@ pub use oid::{DerivedOidMap, OID_START, snapshot_oid_map};
 pub use plan_view::{PgSysCatalog, virtual_relation};
 pub use provider::PgSysViewProvider;
 pub use relation::{
-  ANYDB_ACCOUNT_FROZEN_OID, ANYDB_BILL_OID, ANYDB_CPU_GROUP_OID, ANYDB_DB_GRANT_OID, ANYDB_DB_OID,
-  ANYDB_ORG_CPU_GROUP_OID, ANYDB_ORG_OID, ANYDB_ORG_USER_OID, ANYDB_PAYMENT_OID, ANYDB_SCHEMA,
-  ANYDB_SCHEMA_ID, ANYDB_SCHEMA_OID, ANYDB_USAGE_OID, ANYDB_USER_CPU_GROUP_OID, AdminKind,
+  ANYDB_ACCOUNT_FROZEN_OID, ANYDB_DB_GRANT_OID, ANYDB_DB_OID, ANYDB_ORG_OID,
+  ANYDB_ORG_USER_OID, ANYDB_SCHEMA, ANYDB_SCHEMA_ID, ANYDB_SCHEMA_OID, ANYDB_USAGE_OID, AdminKind,
   BILLING_CURRENT_OID, BILLING_DATABASE_USAGE_OID, BILLING_ORG_USAGE_OID, BILLING_USAGE_DAILY_OID,
   BILLING_USAGE_HOURLY_OID, BillingKind, CatalogKind, ColumnSpec, DictKind, FIRST_NORMAL_OBJECT_ID,
   INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, InfoKind, PG_CATALOG, PG_CATALOG_SCHEMA_ID,
@@ -62,4 +61,4 @@ pub use source::{
   SnapshotSource, SubscriptionMeta, TableAclEntry, TableUsage, TriggerMeta, UsageBucket,
   UsageCounter, UsageSnapshot, schema_pg_oid,
 };
-pub use usage::{carried_byte_sec, pg_size_pretty};
+pub use usage::pg_size_pretty;

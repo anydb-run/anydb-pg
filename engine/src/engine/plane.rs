@@ -8,18 +8,18 @@
 
 use core::{cell::Cell, time::Duration};
 
-use anydb_base::{BoundedLru, UsageSlice, UserId};
+use anydb_base::{BoundedLru, DatabaseId, OrgId, RawUsageDelta};
 use anydb_plan::plan_cache::SharedPlanCache;
-use anydb_store::UsageDelta;
-use anydb_usage::{LocalUsageBatch, UsageOwner};
+use anydb_usage::LocalUsageBatch;
 use hio::{
   chan::{AsyncTx, TrySendErr, spsc},
-  sync::Mutex,
   time::timeout,
 };
 
-pub(crate) use super::catalog_view::{CatalogSnapCache, StatsTableCache};
-pub(crate) use super::runtime::{TxIdAllocCache, TxIdScopeGen};
+pub(crate) use super::{
+  catalog_view::{CatalogSnapCache, StatsTableCache},
+  runtime::{TxIdAllocCache, TxIdScopeGen},
+};
 
 /// Snapshot of bounded per-core metadata cache occupancy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -47,7 +47,7 @@ use crate::{sql::CachedPlanEntry, tier2::view_trigger_rel_id};
 /// Depth of each worker-to-Infra local usage batch SPSC ring.
 pub(crate) const LOCAL_USAGE_BATCH_RING_CAP: usize = 64;
 /// Periodic local usage flush interval in milliseconds.
-pub(crate) const LOCAL_USAGE_FLUSH_INTERVAL_MS: u64 = 1_000;
+pub(crate) const LOCAL_USAGE_FLUSH_INTERVAL_MS: u64 = 15_000;
 /// Maximum idle databases kept warm per core before LRU eviction reclaims them.
 pub(crate) const IDLE_DB_CACHE_CAP: usize = 1_024;
 /// Maximum entries kept in the committed usage mirror per core.
@@ -58,59 +58,6 @@ pub(crate) const REVOKE_COMMITTED_CAP: usize = 16_384;
 pub(crate) const PLAN_CACHE_BYTE_CAP: usize = 32 * 1024 * 1024;
 /// Per-worker SPSC sender carrying aggregated usage batches to the Infra core.
 pub(crate) type LocalUsageTx = AsyncTx<spsc::Ring<LocalUsageBatch>>;
-
-fn fold_usage_delta(
-  local: &mut LocalUsageMap,
-  org_id: OrgId,
-  db_id: DatabaseId,
-  usage: &UsageDelta,
-  at_ms: u64,
-) {
-  let user_of = |owner: Option<u64>| owner.filter(|&id| id != 0).map(UserId::new);
-  for object in &usage.object_li {
-    if let Some(before) = object.before
-      && let Some(after) = object.after
-      && before.owner == after.owner
-    {
-      let net = i128::from(after.byte) - i128::from(before.byte);
-      local.record_storage_delta(
-        UsageOwner {
-          org_id,
-          engine: EngineKind::Pg,
-          db_id,
-          user_id: user_of(before.owner),
-        },
-        at_ms,
-        net,
-      );
-      continue;
-    }
-    if let Some(before) = object.before {
-      local.record_storage_delta(
-        UsageOwner {
-          org_id,
-          engine: EngineKind::Pg,
-          db_id,
-          user_id: user_of(before.owner),
-        },
-        at_ms,
-        -i128::from(before.byte),
-      );
-    }
-    if let Some(after) = object.after {
-      local.record_storage_delta(
-        UsageOwner {
-          org_id,
-          engine: EngineKind::Pg,
-          db_id,
-          user_id: user_of(after.owner),
-        },
-        at_ms,
-        i128::from(after.byte),
-      );
-    }
-  }
-}
 
 impl<B: KvClient> EngineCtx<B> {
   /// Whether any worker-to-Infra usage output channel is installed.
@@ -124,41 +71,44 @@ impl<B: KvClient> EngineCtx<B> {
     *self.runtime.local_usage_tx.borrow_mut() = Some(tx);
   }
 
-  /// Folds one session usage slice into the worker-local aggregation table.
-  pub(crate) fn record_local_usage_slice(&self, slice: UsageSlice) {
-    let (should_flush, dropped_cnt) = {
+  /// Folds one raw scalar delta into the worker-local map and committed mirror.
+  pub(crate) fn record_local_usage_delta(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    hour: u64,
+    delta: RawUsageDelta,
+  ) {
+    if delta.is_zero() {
+      return;
+    }
+    let (accepted, should_flush, dropped_cnt) = {
       let mut map = self.runtime.local_usage.borrow_mut();
-      let ok = map.record_slice(slice);
-      let dropped = if ok { None } else { Some(map.dropped_cnt()) };
-      (map.should_flush(), dropped)
+      let accepted = map.record(org_id, db_id, hour, delta);
+      let dropped = (!accepted).then(|| map.dropped_cnt());
+      (accepted, map.len() >= map.flush_threshold(), dropped)
     };
     if let Some(dropped) = dropped_cnt
       && (dropped == 1 || dropped.is_multiple_of(1_024))
     {
       log::warn!("anydb: local usage map reached hard cap; dropped_cnt={dropped}");
     }
+    if accepted {
+      let mut mirror = self.runtime.usage_committed.borrow_mut();
+      mirror
+        .entry((org_id.get(), db_id.get()))
+        .and_modify(|prev| prev.add(delta))
+        .or_insert(delta);
+    }
     if should_flush {
       self.flush_local_usage();
     }
   }
 
-  /// Folds committed storage deltas directly into the local map without
-  /// allocating a per-transaction transition vector.
-  pub(crate) fn record_local_storage_usage(
-    &self,
-    org_id: OrgId,
-    db_id: DatabaseId,
-    usage: &UsageDelta,
-    at_ms: u64,
-  ) {
-    let should_flush = {
-      let mut map = self.runtime.local_usage.borrow_mut();
-      fold_usage_delta(&mut map, org_id, db_id, usage, at_ms);
-      map.should_flush()
-    };
-    if should_flush {
-      self.flush_local_usage();
-    }
+  /// Reads and clears the backend core's raw read-row counter.
+  #[inline]
+  pub(crate) fn take_read_row_cnt(&self) -> u64 {
+    (self.read_row_take_fn)(&self.backend)
   }
 
   /// Swaps out and attempts one non-blocking batch send to the Infra core.
@@ -206,15 +156,14 @@ impl<B: KvClient> EngineCtx<B> {
   }
 
   fn restore_local_usage(&self, unsent: LocalUsageBatch) {
-    let dropped_cnt = {
+    let (before, after) = {
       let mut map = self.runtime.local_usage.borrow_mut();
-      let newly_dropped = map.restore_batch(unsent);
-      (newly_dropped > 0).then(|| map.dropped_cnt())
+      let before = map.dropped_cnt();
+      map.restore_batch(unsent);
+      (before, map.dropped_cnt())
     };
-    if let Some(dropped) = dropped_cnt
-      && (dropped == 1 || dropped.is_multiple_of(1_024))
-    {
-      log::warn!("anydb: local usage map reached hard cap during retry; dropped_cnt={dropped}");
+    if after > before && (after == 1 || after.is_multiple_of(1_024)) {
+      log::warn!("anydb: local usage map reached hard cap during retry; dropped_cnt={after}");
     }
   }
 
@@ -403,10 +352,18 @@ impl<B: KvClient> EngineCtx<B> {
       self.plugin.host.clear_db_ext_scope(org_id, db_id, &mut reg);
     }
     self.plugin.host.clear_db_gen(org_id, db_id);
-    self.catalog.txid_alloc_map.borrow_mut().evict_db(org_id, db_id);
+    self
+      .catalog
+      .txid_alloc_map
+      .borrow_mut()
+      .evict_db(org_id, db_id);
     self.catalog.stats_cache.evict_db(org_id, db_id);
     self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
-    self.catalog.auto_id.0.invalidate_db(org_id.get(), db_id.get());
+    self
+      .catalog
+      .auto_id
+      .0
+      .invalidate_db(org_id.get(), db_id.get());
     let _ = self.catalog.sys_id.invalidate_db(org_id.get(), db_id.get());
     {
       let mut state = self.inval.db_state.borrow_mut();
@@ -417,6 +374,7 @@ impl<B: KvClient> EngineCtx<B> {
         state.remove(&(org_id, db_id));
       }
     }
+    self.maybe_release_org_interest(org_id);
     true
   }
 
@@ -601,19 +559,12 @@ pub(crate) struct RuntimePlane {
   pub(crate) on_conflict_defer_autoid: bool,
   /// Whether READ COMMITTED checks the commit timestamp of each read.
   pub(crate) enable_rc_check_ts: bool,
-  pub(crate) cpu_policy: GroupPolicy,
   /// Worker sink forwarding usage slices to the Infra core.
   pub(crate) usage_sink: RefCell<Option<UsageSink>>,
   /// Worker-core local usage aggregation table flushed in low-frequency batches.
   pub(crate) local_usage: RefCell<LocalUsageMap>,
   /// Optional per-worker SPSC sender forwarding aggregated usage batches.
   pub(crate) local_usage_tx: RefCell<Option<LocalUsageTx>>,
-  /// Worker endpoint forwarding exact storage transitions to the Infra core.
-  pub(crate) storage_tx: RefCell<Option<StorageTransitionTx>>,
-  /// Exact transitions awaiting a free slot in the Infra-core ring.
-  pub(crate) storage_pending: RefCell<Vec<anydb_usage::StorageTransition>>,
-  /// Serializes sidecar key-space reconciliation on one core.
-  pub(crate) sidecar_lock: Rc<Mutex<()>>,
   /// Compacted usage totals indexed by `(org_id, db_id)`.
   pub(crate) usage_committed: RefCell<UsageBucketMap>,
   /// Pending dropped table ranges queued for GC safe-point drain.
@@ -667,7 +618,8 @@ pub(crate) struct InvalPlane<B: KvClient> {
   /// Weak handles of every org plane registered on this core.
   pub(crate) org_plane_li: RefCell<Vec<Weak<EmbedOrgPlane<B>>>>,
   /// Monotonic id generator for inbound subscription worker registrations.
-  pub(crate) next_sub_id: Cell<u64>,
+  /// Cross-core organization cache interest registration state.
+  pub(crate) org_interest: RefCell<org_interest::OrgInterestState>,
 }
 
 /// Plugin registry and native host of one core.

@@ -1,17 +1,21 @@
 //! Cross-core invalidation fallback and bounded tombstone retention.
 
-use std::time::Instant;
+use std::{error, time::{Duration, Instant}};
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::{CatalogInvalidation, SchemaFence};
 use anydb_cdc::InvalidationKey;
 use anydb_kv_mock::MockTiKvClient;
 use anydb_org::{EnabledEngineSet, OrgMeta};
-use anydb_pg_engine::{EngineCtx, RuntimeInvalidation};
+use anydb_pg_engine::{
+  EngineCtx, RuntimeInvalidation,
+  instance::topology::{CoreReport, NodeCoordinator},
+};
 use anydb_runtime::AnyDbConfig;
 use hio::{
   MockRuntime,
   chan::{MAsyncRx, mpmc},
+  time::timeout,
 };
 
 use crate::support;
@@ -57,9 +61,9 @@ fn full_invalidation_ring_degrades_to_a_full_wipe() -> TestResult {
 }
 
 /// Fills the Infra-to-worker mesh rings so the next publication has to deliver
-/// the merged `All` mark first, then still delivers its targeted key.
+/// the merged database bucket fence first, then still delivers its targeted key.
 #[test]
-fn worker_mesh_overflow_degrades_to_all_on_every_core() -> TestResult {
+fn worker_mesh_overflow_merges_into_database_bucket() -> TestResult {
   // The mesh ring holds 2048 events, so the extra publications merge into one
   // pending `All` mark per worker.
   const RING_FILL_CNT: usize = 2_100;
@@ -95,7 +99,7 @@ fn worker_mesh_overflow_degrades_to_all_on_every_core() -> TestResult {
       );
       assert!(
         !key_li.contains(&InvalidationKey::All),
-        "the merged All mark must stay pending while core {core} is full"
+        "a same-database overflow must never degrade into a global All mark"
       );
     }
 
@@ -110,8 +114,12 @@ fn worker_mesh_overflow_degrades_to_all_on_every_core() -> TestResult {
     assert_eq!(
       sent,
       RECOVERED_EVENT_PER_CORE * (instance.core_cnt() - 1),
-      "every worker must receive the merged All mark and the targeted key"
+      "every worker must receive the merged database fence and the targeted key"
     );
+    let fence = InvalidationKey::Database {
+      org_id: OrgId::new(1),
+      db_id: DatabaseId::new(1),
+    };
     let expected = InvalidationKey::Table {
       org_id: OrgId::new(1),
       db_id: DatabaseId::new(1),
@@ -123,8 +131,12 @@ fn worker_mesh_overflow_degrades_to_all_on_every_core() -> TestResult {
       let key_li = instance.drain_invalidation(core);
       assert_eq!(
         key_li.first(),
-        Some(&InvalidationKey::All),
-        "core {core} must receive the merged full invalidation first"
+        Some(&fence),
+        "core {core} must receive the merged database fence first"
+      );
+      assert!(
+        !key_li.contains(&InvalidationKey::All),
+        "backpressure must not clear unrelated tenant caches"
       );
       assert_eq!(
         key_li.last(),
@@ -333,4 +345,224 @@ fn recreated_database_survives_the_tombstone_cap() -> TestResult {
     );
     Ok(())
   }))
+}
+
+#[test]
+fn cold_org_filter_advances_node_watermark_without_stalling_active_cores() -> TestResult {
+  let mut coord = NodeCoordinator::new(4, Vec::new());
+  let org_a = OrgId::new(1);
+  let org_b = OrgId::new(2);
+  let cold = OrgId::new(99);
+  coord.set_org_interest(1, org_a, true);
+  coord.set_org_interest(2, org_b, true);
+  assert!(coord.has_org_interest(1, org_a));
+  assert!(!coord.has_org_interest(2, org_a));
+
+  coord.advance_filtered_org_watermark(cold, 500);
+  assert_eq!(
+    coord.summary().map(|summary| summary.min1),
+    Some(500),
+    "cold-org events must still advance the node watermark"
+  );
+
+  coord.advance_filtered_org_watermark(org_a, 700);
+  assert_eq!(
+    coord.summary().map(|summary| summary.min1),
+    Some(500),
+    "the interested core must prove its own applied watermark"
+  );
+  coord.advance_watermark(1, 700);
+  assert_eq!(coord.summary().map(|summary| summary.min1), Some(700));
+  coord.set_org_interest(2, org_b, false);
+  assert!(!coord.has_org_interest(2, org_b));
+  let (ack_tx, _ack_rx) = hio::chan::oneshot::channel::<()>();
+  coord.apply_report(CoreReport::OrgCacheInterestSync { ack_tx });
+  Ok(())
+}
+
+#[test]
+fn four_core_org_routing_drops_cold_orgs_and_hits_only_active_cores() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(Box::pin(async {
+    let cfg = AnyDbConfig {
+      worker_core_cnt: 3,
+      ..AnyDbConfig::default()
+    };
+    let (source_tx, source_rx) = mpmc::bounded_async::<CatalogInvalidation>(64);
+    let (_stop_tx, stop_rx) = mpmc::null_async();
+    let (ready_tx, ready_rx) = mpmc::bounded_async::<(usize, OrgId, DatabaseId)>(8);
+    let (go1_tx, go1_rx) = mpmc::bounded_async::<()>(1);
+    let (go2_tx, go2_rx) = mpmc::bounded_async::<()>(1);
+    let source_tx = source_tx.clone();
+    let ready_rx = ready_rx.clone();
+    let ready_tx = ready_tx.clone();
+    let _boot_li = crate::topology::run_mock_topology(
+      cfg,
+      &stop_rx,
+      &source_rx,
+      move |core, engine, mut invalidation| {
+        let ready_tx = ready_tx.clone();
+        let ready_rx = ready_rx.clone();
+        let source_tx = source_tx.clone();
+        let go1_tx = go1_tx.clone();
+        let go2_tx = go2_tx.clone();
+        let go1_rx = go1_rx.clone();
+        let go2_rx = go2_rx.clone();
+        async move {
+          match core {
+            1 => {
+              let (org, db, _) = engine
+                .seed("route_a", "db_a", "admin", TimeoutCeiling::default())
+                .await
+                .map_err(|err| err.to_string())?;
+              engine
+                .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+                .await
+                .map_err(|err| err.to_string())?;
+              ready_tx
+                .send((1, org.org_id, db.db_id))
+                .await
+                .map_err(|_| String::from("ready channel closed"))?;
+              go1_rx
+                .recv()
+                .await
+                .map_err(|_| String::from("core 1 go channel closed"))?;
+              let event = timeout(Duration::from_secs(5), invalidation.recv())
+                .await
+                .map_err(|_| String::from("core 1 did not receive active-org invalidation"))?
+                .map_err(|err| err.to_string())?;
+              let expected = InvalidationKey::Table {
+                org_id: org.org_id,
+                db_id: db.db_id,
+                schema_id: SchemaId::new(1),
+                table_id: TableId::new(9_001),
+                new_epoch: 7,
+              };
+              if event.key != expected {
+                return Err(format!(
+                  "core 1 received unexpected invalidation: {:?}",
+                  event.key
+                ));
+              }
+              if timeout(Duration::from_millis(80), invalidation.recv())
+                .await
+                .is_ok()
+              {
+                return Err(String::from(
+                  "core 1 received an unrelated or cold-org invalidation",
+                ));
+              }
+            }
+            2 => {
+              let (org, db, _) = engine
+                .seed("route_b", "db_b", "admin", TimeoutCeiling::default())
+                .await
+                .map_err(|err| err.to_string())?;
+              engine
+                .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+                .await
+                .map_err(|err| err.to_string())?;
+              ready_tx
+                .send((2, org.org_id, db.db_id))
+                .await
+                .map_err(|_| String::from("ready channel closed"))?;
+              go2_rx
+                .recv()
+                .await
+                .map_err(|_| String::from("core 2 go channel closed"))?;
+              let event = timeout(Duration::from_secs(5), invalidation.recv())
+                .await
+                .map_err(|_| String::from("core 2 did not receive active-org invalidation"))?
+                .map_err(|err| err.to_string())?;
+              let expected = InvalidationKey::Table {
+                org_id: org.org_id,
+                db_id: db.db_id,
+                schema_id: SchemaId::new(1),
+                table_id: TableId::new(9_002),
+                new_epoch: 7,
+              };
+              if event.key != expected {
+                return Err(format!(
+                  "core 2 received unexpected invalidation: {:?}",
+                  event.key
+                ));
+              }
+              if timeout(Duration::from_millis(80), invalidation.recv())
+                .await
+                .is_ok()
+              {
+                return Err(String::from(
+                  "core 2 received an unrelated or cold-org invalidation",
+                ));
+              }
+            }
+            3 => {
+              let mut org_a = None;
+              let mut org_b = None;
+              for _ in 0..2 {
+                let (which, org_id, db_id) = ready_rx
+                  .recv()
+                  .await
+                  .map_err(|_| String::from("ready receiver closed"))?;
+                if which == 1 {
+                  org_a = Some((org_id, db_id));
+                } else {
+                  org_b = Some((org_id, db_id));
+                }
+              }
+              for seq in 1..=10_000_u64 {
+                let org_id = 3 + (seq % 24);
+                source_tx
+                  .send(CatalogInvalidation::Table {
+                    org_id,
+                    db_id: 1,
+                    schema_id: 1,
+                    table_id: seq,
+                    new_epoch: 0,
+                  })
+                  .await
+                  .map_err(|_| String::from("source channel closed"))?;
+              }
+              let (org_a, db_a) = org_a.ok_or_else(|| String::from("missing org A"))?;
+              let (org_b, db_b) = org_b.ok_or_else(|| String::from("missing org B"))?;
+              source_tx
+                .send(CatalogInvalidation::Table {
+                  org_id: org_a.get(),
+                  db_id: db_a.get(),
+                  schema_id: 1,
+                  table_id: 9_001,
+                  new_epoch: 7,
+                })
+                .await
+                .map_err(|_| String::from("source channel closed"))?;
+              source_tx
+                .send(CatalogInvalidation::Table {
+                  org_id: org_b.get(),
+                  db_id: db_b.get(),
+                  schema_id: 1,
+                  table_id: 9_002,
+                  new_epoch: 7,
+                })
+                .await
+                .map_err(|_| String::from("source channel closed"))?;
+              go1_tx
+                .send(())
+                .await
+                .map_err(|_| String::from("core 1 go sender closed"))?;
+              go2_tx
+                .send(())
+                .await
+                .map_err(|_| String::from("core 2 go sender closed"))?;
+            }
+            _ => {}
+          }
+          Ok(())
+        }
+      },
+    )
+    .map_err(|err| err.to_string())?;
+    Ok::<(), Box<dyn error::Error>>(())
+  }))
+  .map_err(|err| err.to_string())?;
+  Ok(())
 }

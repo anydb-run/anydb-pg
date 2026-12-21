@@ -217,10 +217,13 @@ fn r11p12_undetermined_commit_stops_replay_across_restart() -> TestResult {
     sink.insert(&rel, &sub_row(1, 10)).await?;
     cluster.inject_prewrite_error(KvError::Undetermined);
     cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
+    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
     assert!(sink.commit(0x20).await.is_err());
     sink.abort().await?;
     assert!(load_sync_state(&engine, &key).await?.is_none());
+    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
     assert_eq!(sink.refresh_subscription_sync().await?, None);
+    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
     assert!(sink.begin(1).await.is_err());
 
     drop(sink);
@@ -231,7 +234,9 @@ fn r11p12_undetermined_commit_stops_replay_across_restart() -> TestResult {
       key,
       SubscriptionSyncState::default(),
     );
+    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
     assert_eq!(restarted.refresh_subscription_sync().await?, None);
+    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
     assert!(restarted.begin(1).await.is_err());
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -263,8 +268,10 @@ fn r11p12_undetermined_copy_batch_confirms_from_durable_cursor() -> TestResult {
     sink.insert(&rel, &sub_row(2, 20)).await?;
     cluster.inject_prewrite_error(KvError::Undetermined);
     cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
+    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
     assert!(sink.commit(0).await.is_err());
     sink.abort().await?;
+    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
     assert_eq!(sink.refresh_subscription_sync().await?, None);
 
     let loaded = load_sync_state(&engine, &key)
@@ -272,6 +279,7 @@ fn r11p12_undetermined_copy_batch_confirms_from_durable_cursor() -> TestResult {
       .ok_or("sync row missing after first copy batch")?;
     drop(sink);
     let mut restarted = new_sink(&engine, org_id, db_id, key.clone(), loaded);
+    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
     assert_eq!(restarted.refresh_subscription_sync().await?, None);
 
     let cursor_key = copy_cursor_key(&key, "public", "r11p12_tbl");
@@ -317,11 +325,14 @@ fn r31p16_undetermined_commit_rolls_back_and_replays_once() -> TestResult {
     sink.relation(&rel).await?;
     sink.begin(1).await?;
     sink.insert(&rel, &sub_row(1, 10)).await?;
-    // The transaction fails before writing any lock, so the primary probe
-    // proves it never committed and the worker may replay it safely.
+    // The transaction fails before writing any lock. Keep the first probe
+    // unavailable so recovery has to resolve it through the durable pending
+    // record, then prove the rollback and replay the row exactly once.
     cluster.inject_prewrite_error(KvError::Undetermined);
+    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
     assert!(sink.commit(0x20).await.is_err());
     sink.abort().await?;
+    assert!(load_sync_state(&engine, &key).await?.is_none());
     assert_eq!(sink.refresh_subscription_sync().await?, Some(0));
     let pending_key = pending_commit_key(&key);
     assert!(

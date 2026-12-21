@@ -6,10 +6,9 @@ mod support;
 use std::{error, rc::Rc};
 
 use anydb_admin_core::{
-  AdminIdentity, Bill, BillAdminSpi, BillStatus, Decimal, FrozenAdminSpi, GroupAdminSpi,
-  OrgAdminSpi, Payment, UsageAdminSpi, UsageReading, UsageVersion, UserAdminSpi, UserBill,
+  AdminIdentity, FrozenAdminSpi, OrgAdminSpi, UsageAdminSpi, UsageReading, UserAdminSpi,
 };
-use anydb_admin_core::spi::{BillPublishReq, DbCreateReq, UsageVersionReq, UserBindReq};
+use anydb_admin_core::spi::{DbCreateReq, UserBindReq};
 use anydb_base::{
   AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
@@ -87,7 +86,6 @@ fn anydb_sysview_relations_expose_readable_columns_only() {
       ][..],
     ),
     ("account_frozen", &["login", "frozen", "org_id"][..]),
-    ("org_weight", &["org_id", "weight"][..]),
   ];
   for (table, col_li) in readable {
     let spec = anydb_pg_sysview::relation_in("anydb", table)

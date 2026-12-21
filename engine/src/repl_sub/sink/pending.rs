@@ -297,8 +297,10 @@ impl<B: KvClient> EmbedInboundSink<B> {
 
   /// Resolves one pending commit using a strongly consistent sync row read.
   ///
-  /// Returns `Ok(true)` once the persisted sync row proves the commit landed
-  /// and the in-memory cursors are updated from that durable state.
+  /// Returns [`PendingResolution::Committed`] once the persisted sync row proves
+  /// the commit landed and the in-memory cursors are updated from that durable
+  /// state. A transient status-probe failure remains undetermined instead of
+  /// surfacing an error to the subscription loop.
   pub(super) async fn resolve_pending_with_sync(
     &mut self,
     sync_raw: Option<&[u8]>,
@@ -342,14 +344,15 @@ impl<B: KvClient> EmbedInboundSink<B> {
     if !confirmed {
       // The durable rows cannot prove the outcome. Probe the primary key of
       // the inbound transaction, which is always the subscription sync key.
-      let current_ts = self
-        .backend
-        .tso()
-        .await
-        .map_err(|err| ReplError::Backend(err.to_string()))?
-        .max(pending.start_ts.saturating_add(1));
+      let current_ts = match self.backend.tso().await {
+        Ok(ts) => ts.max(pending.start_ts.saturating_add(1)),
+        Err(err) => {
+          warn!("subscription commit probe could not allocate a timestamp: {err}");
+          return Ok(PendingResolution::Undetermined);
+        }
+      };
       let primary = self.backend.keyspace().pack_key(&sync_key);
-      let resp = self
+      let resp = match self
         .backend
         .check_txn_status(CheckTxnStatusReq {
           primary,
@@ -359,21 +362,28 @@ impl<B: KvClient> EmbedInboundSink<B> {
           rollback_if_not_exist: true,
           resolving_pessimistic_lock: false,
           verify_is_primary: true,
-          force_sync_commit: true,
+          force_sync_commit: false,
           budget: TimeoutBudget::empty(),
           now: Instant::now(),
         })
         .await
-        .map_err(|err| ReplError::Backend(err.to_string()))?;
-      let rolled_back = matches!(
-        resp.action,
-        action
-          if action == Action::TtlExpireRollback as i32
-            || action == Action::LockNotExistRollback as i32
-            || action == Action::LockNotExistDoNothing as i32
-            || action == Action::TtlExpirePessimisticRollback as i32
-      );
-      if resp.commit_ts == 0 && !rolled_back {
+      {
+        Ok(resp) => resp,
+        Err(err) => {
+          warn!("subscription commit probe failed: {err}");
+          return Ok(PendingResolution::Undetermined);
+        }
+      };
+      let proven_rollback = resp.commit_ts == 0
+        && resp.lock_ttl == 0
+        && resp.lock.is_none()
+        && matches!(
+          Action::try_from(resp.action),
+          Ok(
+            Action::NoAction | Action::TtlExpireRollback | Action::LockNotExistRollback
+          )
+        );
+      if resp.commit_ts == 0 && !proven_rollback {
         return Ok(PendingResolution::Undetermined);
       }
       if resp.commit_ts != 0 {
@@ -393,6 +403,17 @@ impl<B: KvClient> EmbedInboundSink<B> {
         if let Some(ctx) = self.sub_sync.as_mut() {
           ctx.state = state.clone();
           ctx.committed = state;
+        }
+        // The probe proved the transaction committed, which also committed
+        // its COPY cursor advance. Restore the in-memory batch cursor from the
+        // pending target so the next batch cannot regress the durable cursor.
+        if let Some(copy) = &pending.copy
+          && let Some(ctx) = self.copy_ctx.as_mut()
+          && ctx.schema == copy.schema
+          && ctx.table == copy.table
+        {
+          ctx.committed = ctx.committed.max(copy.next);
+          ctx.pending = 0;
         }
         self.active_txn = None;
         self.pending_commit = None;

@@ -12,7 +12,7 @@ use super::pending::PendingResolution;
 use crate::{
   engine::{SubTablePhase, SubscriptionSyncState},
   sql::{
-    dml_host::scan::TablePageCursor,
+    dml_host::{HnswRowStage, scan::TablePageCursor},
     exec_bridge::handle_col,
   },
 };
@@ -26,10 +26,6 @@ pub(super) struct CopyCtx {
   pub(super) schema: String,
   /// Publisher table name.
   pub(super) table: String,
-  /// Whether the committed cursor must be loaded from storage.
-  pub(super) loaded: bool,
-  /// Rows consumed from the current `COPY` stream, 1-based.
-  pub(super) stream_pos: u64,
   /// Rows durably committed by completed batches of this table copy.
   pub(super) committed: u64,
   /// Rows inserted by the currently open transaction.
@@ -90,6 +86,23 @@ impl<B: KvClient> EmbedInboundSink<B> {
     self.sub_sync.as_ref().map(|ctx| &ctx.state)
   }
 
+  /// Whether initial copy still has rows or phases that need a reset before
+  /// another snapshot copy can run.
+  #[must_use]
+  pub fn initial_copy_needs_reset(&self) -> bool {
+    if self.copy_ctx.is_some() {
+      return true;
+    }
+    self.sub_sync.as_ref().is_some_and(|ctx| {
+      ctx.committed.table_li.is_empty()
+        || ctx
+          .committed
+          .table_li
+          .iter()
+          .any(|entry| entry.phase != SubTablePhase::Ready)
+    })
+  }
+
   /// Whether one table already completed its initial snapshot copy.
   #[must_use]
   pub fn is_table_copy_ready(&self, schema: &str, table: &str) -> bool {
@@ -101,9 +114,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
 
   /// Marks one table as `DATA_COPY` before its snapshot copy starts.
   pub fn begin_table_copy(&mut self, schema: &str, table: &str) {
-    let resume = self.sub_sync.as_ref().is_some_and(|ctx| {
-      ctx.committed.table_phase(schema, table) == Some(SubTablePhase::DataCopy)
-    });
     if let Some(ctx) = self.sub_sync.as_mut() {
       ctx
         .state
@@ -112,8 +122,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
     self.copy_ctx = Some(CopyCtx {
       schema: schema.to_owned(),
       table: table.to_owned(),
-      loaded: !resume,
-      stream_pos: 0,
       committed: 0,
       pending: 0,
     });
@@ -252,62 +260,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
     ))
   }
 
-  /// Loads the committed batch cursor of the active initial-copy table once.
-  async fn load_copy_cursor(&mut self) -> ReplResult<()> {
-    let need_load = self.copy_ctx.as_ref().is_some_and(|ctx| !ctx.loaded);
-    if !need_load {
-      return Ok(());
-    }
-    let key = {
-      let Some(ctx) = self.copy_ctx.as_ref() else {
-        return Ok(());
-      };
-      let Some(sub) = self.sub_sync.as_ref() else {
-        if let Some(ctx) = self.copy_ctx.as_mut() {
-          ctx.loaded = true;
-        }
-        return Ok(());
-      };
-      copy_cursor_key(&sub.key, &ctx.schema, &ctx.table)
-    };
-    let txn_rc = self.ensure_txn_rc().await?;
-    let raw = {
-      let mut txn = txn_rc.lock().await;
-      txn
-        .get(&key)
-        .await
-        .map_err(|err| ReplError::Hook(err.to_string()))?
-    };
-    let committed = match raw {
-      Some(bytes) => {
-        decode_copy_cursor(&bytes).map_err(|msg| ReplError::Hook(msg.to_owned()))?
-      }
-      None => 0,
-    };
-    if let Some(ctx) = self.copy_ctx.as_mut() {
-      ctx.committed = committed;
-      ctx.loaded = true;
-    }
-    Ok(())
-  }
-
-  /// Advances the initial-copy cursor and reports whether this row belongs to
-  /// an already committed batch that must not be applied again.
-  pub(super) async fn copy_row_committed(&mut self, relation: &InboundRelation) -> ReplResult<bool> {
-    let matches = self.copy_ctx.as_ref().is_some_and(|ctx| {
-      ctx.schema == relation.nspname && ctx.table == relation.relname
-    });
-    if !matches {
-      return Ok(false);
-    }
-    self.load_copy_cursor().await?;
-    let Some(ctx) = self.copy_ctx.as_mut() else {
-      return Ok(false);
-    };
-    ctx.stream_pos = ctx.stream_pos.saturating_add(1);
-    Ok(ctx.stream_pos <= ctx.committed)
-  }
-
   /// Counts one applied initial-copy row in the open batch.
   pub(super) fn note_copy_row(&mut self, relation: &InboundRelation) {
     if let Some(ctx) = self.copy_ctx.as_mut()
@@ -318,11 +270,13 @@ impl<B: KvClient> EmbedInboundSink<B> {
     }
   }
 
-  /// Clears every partially copied table and its durable cursor before recopy.
+  /// Clears every partially copied table, its indexes and its durable cursor
+  /// before recopy.
   ///
-  /// A failed initial copy may have committed earlier batches durably. Recreating
-  /// the slot without removing those rows makes the retry collide on primary
-  /// keys, so the reset and the cursor deletion commit in one transaction.
+  /// A failed initial copy may have committed earlier batches durably.
+  /// Recreating the slot without removing those rows makes the retry collide on
+  /// primary keys, so table rows, routed partition rows, GIN/HNSW mutations,
+  /// copy cursors and the reset sync state commit in one transaction.
   pub async fn reset_initial_copy(&mut self) -> ReplResult<()> {
     let mut target_li: Vec<(String, String)> = self
       .sub_sync
@@ -343,59 +297,86 @@ impl<B: KvClient> EmbedInboundSink<B> {
     {
       target_li.push((copy.schema.clone(), copy.table.clone()));
     }
-    let sync_key = self.sync_key();
-    let mut txn = self.begin_txn(self.txn_source).await?;
-    let outcome: ReplResult<()> = async {
-      for (schema, table) in &target_li {
-        if let Some(key) = &sync_key {
-          let cursor_key = copy_cursor_key(key, schema, table);
-          txn
-            .delete(&cursor_key)
-            .map_err(|err| ReplError::Backend(err.to_string()))?;
-        }
-        let meta = {
-          let dir = self.dir.borrow();
-          let Some(schema_entry) = dir.schema(self.org_id, self.db_id, schema) else {
-            continue;
-          };
-          dir
-            .table_in(self.org_id, self.db_id, schema_entry.schema_id, table)
-            .map(|entry| entry.meta.clone())
-        };
-        let Some(meta) = meta else {
+    let mut target_meta_li = Vec::with_capacity(target_li.len());
+    for (schema, table) in &target_li {
+      let meta = {
+        let dir = self.dir.borrow();
+        let Some(schema_entry) = dir.schema(self.org_id, self.db_id, schema) else {
+          target_meta_li.push((None, schema.clone(), table.clone()));
           continue;
         };
+        dir
+          .table_in(self.org_id, self.db_id, schema_entry.schema_id, table)
+          .map(|entry| entry.meta.clone())
+      };
+      target_meta_li.push((meta, schema.clone(), table.clone()));
+    }
+    let sync_key = self.sync_key();
+    self.begin_inbound(self.txn_source).await?;
+    let txn_rc = self.ensure_txn_rc().await?;
+    if let Some(key) = &sync_key {
+      let mut txn = txn_rc.lock().await;
+      for (_, schema, table) in &target_meta_li {
+        let cursor_key = copy_cursor_key(key, schema, table);
+        txn
+          .delete(&cursor_key)
+          .map_err(|err| ReplError::Backend(err.to_string()))?;
+      }
+    }
+    for (meta, _, _) in target_meta_li {
+      let Some(meta) = meta else {
+        continue;
+      };
+      let parent_table_id = meta.table_id.get();
+      let store_li = if self
+        .tier2
+        .is_partitioned(self.org_id, self.db_id, meta.table_id)
+      {
+        self.leaf_table_li(meta.table_id)?
+      } else {
         let store = TableStore::new(meta.clone(), handle_col(&meta))
           .map_err(|err| ReplError::Hook(err.to_string()))?;
+        vec![(meta.clone(), store)]
+      };
+      for (_, store) in store_li {
         let mut cursor = TablePageCursor::new();
         loop {
-          let Some(page) = cursor
-            .next_page(&mut txn, &store, &[])
-            .await
-            .map_err(|err| ReplError::Hook(err.message.to_string()))?
-          else {
-            break;
-          };
-          for (handle, _) in page {
-            store
-              .delete(&mut txn, &handle)
+          let handle_li = {
+            let mut txn = txn_rc.lock().await;
+            let Some(page) = cursor
+              .next_page(&mut *txn, &store, &[])
               .await
-              .map_err(|err| ReplError::Hook(err.to_string()))?;
+              .map_err(|err| ReplError::Hook(err.message.to_string()))?
+            else {
+              break;
+            };
+            let mut handle_li = Vec::with_capacity(page.len());
+            for (handle, _) in page {
+              store
+                .delete(&mut *txn, &handle)
+                .await
+                .map_err(|err| ReplError::Hook(err.to_string()))?;
+              handle_li.push(handle);
+            }
+            handle_li
+          };
+          for handle in &handle_li {
+            self.stage_hnsw(HnswRowStage {
+              table_id: parent_table_id,
+              handle,
+              old_handle: None,
+            });
           }
+          let op_li = handle_li
+            .iter()
+            .filter_map(|handle| self.tier2.gin_op_delete(parent_table_id, handle))
+            .collect();
+          self.apply_gin_op_li(op_li).await?;
         }
       }
-      Ok(())
     }
-    .await;
-    if let Err(err) = outcome {
-      let _ = txn.rollback().await;
-      return Err(err);
-    }
-    txn
-      .commit()
-      .await
-      .map_err(|err| ReplError::Backend(err.to_string()))?;
     self.reset_subscription_sync();
+    self.commit_inbound(0).await?;
     Ok(())
   }
 

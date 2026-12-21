@@ -59,6 +59,7 @@ use super::{
   parse_util::{collect_ident_list, column_type, node_list_name, node_name},
   prelude::*,
 };
+use crate::sql::dml_host::is_persistable_type;
 
 // --- parsing helpers -------------------------------------------------------
 
@@ -559,6 +560,17 @@ where
       SQLSTATE_SYNTAX_ERROR,
       "CREATE TABLE has no columns",
     ));
+  }
+  for col in &column_li {
+    if !is_persistable_type(col.pg_type) {
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        format!(
+          "column type \"{}\" is not supported for storage",
+          col.pg_type.name()
+        ),
+      ));
+    }
   }
   let pk_li = if inline_pk_li.is_empty() {
     table_pk_li

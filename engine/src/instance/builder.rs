@@ -224,7 +224,6 @@ async fn seed_default_catalog<B: KvClient>(engine: &EngineCtx<B>) -> Result<()> 
     role.set_scram_verifier(Some(secret.encode().into_bytes()));
     engine.alter_role(&role).await?;
   }
-  pinned(|| engine.init_default_cpu_groups()).await?;
   Ok(())
 }
 

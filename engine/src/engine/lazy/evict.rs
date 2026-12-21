@@ -193,7 +193,11 @@ impl<B: KvClient> EngineCtx<B> {
       let mut reg = self.plugin.reg.borrow_mut();
       self.plugin.host.clear_db_ext_scope(org_id, db_id, &mut reg);
     }
-    self.catalog.txid_alloc_map.borrow_mut().evict_db(org_id, db_id);
+    self
+      .catalog
+      .txid_alloc_map
+      .borrow_mut()
+      .evict_db(org_id, db_id);
     self.catalog.stats_cache.evict_db(org_id, db_id);
     self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
     self.inval.idle_db.borrow_mut().remove(org_id, db_id);
@@ -230,6 +234,7 @@ impl<B: KvClient> EngineCtx<B> {
     };
     self.plugin.host.set_db_gen(org_id, db_id, next_plugin_gen);
     self.trim_db_tombstone();
+    self.maybe_release_org_interest(org_id);
   }
 
   /// Whether a known `DatabaseDropped` tombstone at or after `read_ts` fences this scope.

@@ -215,57 +215,6 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
           OwnedDatum::Int8(user_id.get() as i64),
         ]))
       }
-      "cpu_group" => {
-        let group_id = require_col(pair_li, "group_id")?.as_u32()?;
-        let cpu_ms = require_col(pair_li, "cpu_ms")?.as_u32()?;
-        plane
-          .set_group(identity, group_id, cpu_ms, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        Ok(Some(vec![
-          OwnedDatum::Int4(group_id as i32),
-          OwnedDatum::Int4(cpu_ms as i32),
-        ]))
-      }
-      "org_cpu_group" => {
-        let org_id = OrgId::new(require_col(pair_li, "org_id")?.as_u64()?);
-        let group_id = require_col(pair_li, "group_id")?.as_u32()?;
-        let inserted = plane
-          .grant_org_group(identity, org_id, group_id, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        if !inserted {
-          return Ok(None);
-        }
-        self.notify_admin_org(org_id, Tso::ZERO);
-        Ok(Some(vec![
-          OwnedDatum::Int8(org_id.get() as i64),
-          OwnedDatum::Int4(group_id as i32),
-        ]))
-      }
-      "user_cpu_group" => {
-        let opt_org = find_col(pair_li, "org_id")
-          .map(ScalarVal::as_opt_u64)
-          .transpose()?
-          .flatten()
-          .map(OrgId::new);
-        let target_org = identity.resolve_org(opt_org).map_err(admin_err_diag)?;
-        let user_id = UserId::new(require_col(pair_li, "user_id")?.as_u64()?);
-        let group_id = require_col(pair_li, "group_id")?.as_u32()?;
-        let added = plane
-          .add_user_group(identity, opt_org, user_id, group_id, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        if !added {
-          return Ok(None);
-        }
-        self.notify_admin_org(target_org, Tso::ZERO);
-        Ok(Some(vec![
-          OwnedDatum::Int8(target_org.get() as i64),
-          OwnedDatum::Int8(user_id.get() as i64),
-          OwnedDatum::Int4(group_id as i32),
-        ]))
-      }
       "account_frozen" => {
         identity.require_platform().map_err(admin_err_diag)?;
         let login = require_col(pair_li, "login")?.as_str()?;
@@ -304,12 +253,6 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
         ]))
       }
       "usage" => exec_usage_write(plane, identity, pair_li, budget)
-        .await
-        .map(Some),
-      "bill" => exec_bill_write(plane, identity, pair_li, budget)
-        .await
-        .map(Some),
-      "payment" => exec_payment_write(plane, identity, pair_li, budget)
         .await
         .map(Some),
       _ => Err(pg_error(
@@ -535,33 +478,7 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
           OwnedDatum::Bool(updated.effective),
         ]))
       }
-      "cpu_group" => {
-        let group_id = require_col(where_pair_li, "group_id")?.as_u32()?;
-        let cpu_ms = require_col(set_pair_li, "cpu_ms")?.as_u32()?;
-        if plane
-          .get_group(group_id, budget)
-          .await
-          .map_err(admin_err_diag)?
-          .is_none()
-        {
-          return Ok(None);
-        }
-        plane
-          .set_group(identity, group_id, cpu_ms, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        Ok(Some(vec![
-          OwnedDatum::Int4(group_id as i32),
-          OwnedDatum::Int4(cpu_ms as i32),
-        ]))
-      }
-      "user_cpu_group" => Err(pg_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
-        "UPDATE on anydb.user_cpu_group is not supported; use DELETE + INSERT",
-      )),
       "usage" => exec_usage_update(plane, identity, where_pair_li, set_pair_li, budget).await,
-      "bill" => exec_bill_update(plane, identity, where_pair_li, set_pair_li, budget).await,
-      "payment" => exec_payment_update(plane, identity, where_pair_li, set_pair_li, budget).await,
       _ => Err(pg_error(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
         format!("UPDATE on anydb.{table} is not supported"),
@@ -605,59 +522,6 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
           OwnedDatum::Int8(commit.org_id.get() as i64),
           OwnedDatum::Int8(db_id.get() as i64),
           OwnedDatum::Int8(user_id.get() as i64),
-        ]))
-      }
-      "cpu_group" => {
-        let group_id = require_col(where_pair_li, "group_id")?.as_u32()?;
-        let deleted = plane
-          .delete_group(identity, group_id, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        if !deleted {
-          return Ok(None);
-        }
-        Ok(Some(vec![
-          OwnedDatum::Int4(group_id as i32),
-          OwnedDatum::Null,
-        ]))
-      }
-      "org_cpu_group" => {
-        let org_id = OrgId::new(require_col(where_pair_li, "org_id")?.as_u64()?);
-        let group_id = require_col(where_pair_li, "group_id")?.as_u32()?;
-        let revoked = plane
-          .revoke_org_group(identity, org_id, group_id, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        if !revoked {
-          return Ok(None);
-        }
-        self.notify_admin_org(org_id, Tso::ZERO);
-        Ok(Some(vec![
-          OwnedDatum::Int8(org_id.get() as i64),
-          OwnedDatum::Int4(group_id as i32),
-        ]))
-      }
-      "user_cpu_group" => {
-        let opt_org = find_col(where_pair_li, "org_id")
-          .map(ScalarVal::as_opt_u64)
-          .transpose()?
-          .flatten()
-          .map(OrgId::new);
-        let target_org = identity.resolve_org(opt_org).map_err(admin_err_diag)?;
-        let user_id = UserId::new(require_col(where_pair_li, "user_id")?.as_u64()?);
-        let group_id = require_col(where_pair_li, "group_id")?.as_u32()?;
-        let removed = plane
-          .remove_user_group(identity, opt_org, user_id, group_id, budget)
-          .await
-          .map_err(admin_err_diag)?;
-        if !removed {
-          return Ok(None);
-        }
-        self.notify_admin_org(target_org, Tso::ZERO);
-        Ok(Some(vec![
-          OwnedDatum::Int8(target_org.get() as i64),
-          OwnedDatum::Int8(user_id.get() as i64),
-          OwnedDatum::Int4(group_id as i32),
         ]))
       }
       "account_frozen" => {

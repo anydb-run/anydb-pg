@@ -8,15 +8,8 @@
 use core::result::Result as CoreResult;
 use std::rc::Rc;
 
-use anydb_admin_core::{
-  SYS_ADMIN_ACCOUNT_FROZEN, SYS_ADMIN_GROUP, SYS_ADMIN_GROUP_ORG, SYS_ADMIN_GROUP_USER,
-  SYS_ADMIN_ORG_WEIGHT, TiKvAdminPlane,
-  key::{
-    parse_frozen_key, parse_group_key, parse_group_org_key, parse_group_user_key,
-    parse_org_weight_key,
-  },
-};
-use anydb_base::{KeyspaceSlot, OrgId, Tso, UserId, cpu::GroupCache};
+use anydb_admin_core::{SYS_ADMIN_ACCOUNT_FROZEN, SYS_ADMIN_USAGE_PUB, TiKvAdminPlane, key::parse_frozen_key};
+use anydb_base::{KeyspaceSlot, OrgId, Tso};
 use anydb_catalog::{
   CatalogInvalidation, SYS_AUTOID, SYS_NODE_LEASE, SYS_NOTIFY_LOG, SYS_STATS,
   decode_table_lock_guard_mask, parse_table_lock_guard_key, parse_table_lock_holder_key,
@@ -139,12 +132,8 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
           table_boundary(SYS_AUTOID.saturating_add(1)),
         )
         .with_key_range(
-          table_boundary(SYS_ADMIN_GROUP),
-          table_boundary(SYS_ADMIN_ACCOUNT_FROZEN.saturating_add(1)),
-        )
-        .with_key_range(
-          table_boundary(SYS_ADMIN_ORG_WEIGHT),
-          table_boundary(SYS_ADMIN_ORG_WEIGHT.saturating_add(1)),
+          table_boundary(SYS_ADMIN_ACCOUNT_FROZEN),
+          table_boundary(SYS_ADMIN_USAGE_PUB.saturating_add(1)),
         );
       cfg.filter_loop = false;
       cfg.old_value = false;
@@ -379,8 +368,8 @@ pub(crate) fn extract_control_invalidation_li(
   }
 }
 
-/// Feeds committed node-lease and admin control-plane rows (208..=211, 215)
-/// to local watchers and policy/frozen caches.
+/// Feeds committed node-lease and admin control-plane rows to local watchers
+/// and frozen caches.
 pub(crate) fn apply_node_lease_change_li<B: KvClient>(
   engine: &EngineCtx<B>,
   change_li: &[CdcChange],
@@ -396,47 +385,21 @@ pub(crate) fn apply_node_lease_change_li<B: KvClient>(
   }
 }
 
-/// Applies committed frozen-account (211) and CPU policy (208/209/210/215) CDC
-/// rows onto this core's caches.
+/// Applies committed frozen-account (211) CDC rows onto this core's caches.
 pub(crate) fn apply_admin_change_li<B: KvClient>(engine: &EngineCtx<B>, change_li: &[CdcChange]) {
   for change in change_li {
     let Some(table_id) = table_id_of(&change.key) else {
       continue;
     };
-    match table_id {
-      SYS_ADMIN_ACCOUNT_FROZEN => {
-        if let Some(part) = parse_frozen_key(&change.key) {
-          TiKvAdminPlane::<B>::invalidate_frozen_local();
-          engine.set_account_frozen_cached(
-            OrgId::new(part.org_id),
-            part.login,
-            change.value.is_some(),
-          );
-        }
-      }
-      SYS_ADMIN_GROUP => {
-        if let Some(group_id) = parse_group_key(&change.key) {
-          TiKvAdminPlane::<B>::invalidate_group_def_local(group_id);
-        } else {
-          TiKvAdminPlane::<B>::invalidate_group_defs_local();
-        }
-      }
-      SYS_ADMIN_GROUP_ORG => {
-        if let Some((org_id, _)) = parse_group_org_key(&change.key) {
-          GroupCache::invalidate_org_local(OrgId::new(org_id));
-        }
-      }
-      SYS_ADMIN_GROUP_USER => {
-        if let Some((org_id, user_id, _)) = parse_group_user_key(&change.key) {
-          GroupCache::invalidate_user_local(OrgId::new(org_id), UserId::new(user_id));
-        }
-      }
-      SYS_ADMIN_ORG_WEIGHT => {
-        if let Some(org_id) = parse_org_weight_key(&change.key) {
-          GroupCache::invalidate_org_local(OrgId::new(org_id));
-        }
-      }
-      _ => {}
+    if table_id == SYS_ADMIN_ACCOUNT_FROZEN
+      && let Some(part) = parse_frozen_key(&change.key)
+    {
+      TiKvAdminPlane::<B>::invalidate_frozen_local();
+      engine.set_account_frozen_cached(
+        OrgId::new(part.org_id),
+        part.login,
+        change.value.is_some(),
+      );
     }
   }
 }

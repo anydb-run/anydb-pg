@@ -12,12 +12,12 @@ mod invalidation;
 mod lazy;
 mod org;
 mod org_cache;
+mod org_interest;
 mod persist;
 mod plane;
 mod provision;
 mod runtime;
 mod sequence;
-mod sidecar_reconcile;
 mod storage_usage;
 mod sub_sync;
 mod subscription;
@@ -47,8 +47,8 @@ use anydb_autoid::{
 };
 use anydb_base::{
   AuthCredential, ColId, DatabaseId, EngineKind, IndexId, KeyspaceSlot, LeaseOwnerId, NodeId,
-  OrgId, RoleId, RoleScope, RootScope, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
-  TimeoutCeiling, Tso, UsageSlice, cpu::GroupPolicy, now_ms,
+  OrgId, RawUsageDelta, RoleId, RoleScope, RootScope, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
+  TimeoutCeiling, Tso, now_ms,
 };
 use anydb_catalog::{
   AdvisoryLockManager, CancelReason, Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta,
@@ -94,15 +94,11 @@ use ihash::{HashMap, HashSet, hash64};
 pub use invalidation::{RuntimeInvalidation, UserRevoke};
 pub(crate) use org_cache::{PgDbAuth, PgRoleDefault};
 pub use provision::PgProvision;
-pub(crate) use sidecar_reconcile::SidecarKeyReconcileReq;
 pub use plane::MetadataCacheStats;
 pub(crate) use plane::{
   LOCAL_USAGE_BATCH_RING_CAP, LOCAL_USAGE_FLUSH_INTERVAL_MS, LocalUsageTx,
 };
-pub(crate) use storage_usage::{
-  IndexUsageSyncReq, SidecarKind, SidecarReconcileReq, StorageTransitionBatch, StorageTransitionRx,
-  StorageTransitionTx, drain_storage_rx,
-};
+pub(crate) use storage_usage::IndexUsageSyncReq;
 pub use sub_sync::{
   SubTablePhase, SubTableSyncState, SubscriptionSyncState, subscription_state_key,
 };
@@ -482,7 +478,7 @@ use plane::{
 pub(crate) use sequence::{SequenceEvalGuard, SequenceRuntime};
 
 /// One core's engine handles.
-type UsageBucketMap = BTreeMap<(u64, u64), UsageSlice>;
+type UsageBucketMap = BTreeMap<(u64, u64), RawUsageDelta>;
 /// Local DDL invalidation producer forwarded to the Infra core.
 type InvalidationTx = MAsyncTx<mpmc::Ring<CatalogInvalidation>>;
 /// Lazy load state of every database a session touched.
@@ -554,6 +550,8 @@ pub struct EngineCtx<B: KvClient = TiKvClient> {
   pub(crate) plugin: PluginPlane,
   /// Cross-core query scheduler client installed by the topology boot.
   pub(crate) parallel: RefCell<Option<Rc<ParallelClient>>>,
+  /// Reads and clears the backend core's accumulated read-row counter.
+  pub(crate) read_row_take_fn: fn(&B) -> u64,
 }
 
 /// Full 32-bit compute-node ID. The PID encoder applies the wire mask.

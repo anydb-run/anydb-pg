@@ -17,7 +17,7 @@ use super::{
   index_build::register_gin_index,
   prelude::*,
 };
-use crate::engine::{IndexUsageSyncReq, SidecarKind, SidecarReconcileReq};
+use crate::engine::IndexUsageSyncReq;
 
 /// Evicts one early GIN/HNSW registration when the build fails.
 struct FamilyRegistrationGuard<'a, B: KvClient> {
@@ -50,9 +50,9 @@ impl<B: KvClient> Drop for FamilyRegistrationGuard<'_, B> {
 
 /// PD control plane of one online index build.
 ///
-/// A real node installs PD during boot; an injected static engine owns its GC
-/// control plane and leaves the handle unset, so barrier calls stay inert
-/// instead of failing every local build.
+/// Every online backfill must be protected by a live GC barrier. A node that
+/// reaches this path without a configured PD control plane is rejected instead
+/// of treating missing history protection as success.
 pub(super) struct EnginePd<'a> {
   pd: Option<&'a PdClient>,
 }
@@ -66,12 +66,17 @@ impl<B: KvClient> EngineCtx<B> {
   }
 }
 
+impl EnginePd<'_> {
+  fn require(&self) -> KvResult<&PdClient> {
+    self
+      .pd
+      .ok_or(KvError::RegionError("PD GC control plane is not configured"))
+  }
+}
+
 impl GcPd for EnginePd<'_> {
   async fn get_gc_state(&self, keyspace_id: u32) -> KvResult<GcState> {
-    match self.pd {
-      Some(pd) => pd.get_gc_state(keyspace_id).await,
-      None => Ok(GcState::default()),
-    }
+    self.require()?.get_gc_state(keyspace_id).await
   }
 
   async fn advance_txn_safe_point(
@@ -79,12 +84,7 @@ impl GcPd for EnginePd<'_> {
     keyspace_id: u32,
     target: u64,
   ) -> KvResult<TxnSafePointAdvance> {
-    match self.pd {
-      Some(pd) => pd.advance_txn_safe_point(keyspace_id, target).await,
-      None => Err(KvError::RegionError(
-        "injected engine has no PD GC control plane",
-      )),
-    }
+    self.require()?.advance_txn_safe_point(keyspace_id, target).await
   }
 
   async fn set_gc_barrier(
@@ -94,25 +94,14 @@ impl GcPd for EnginePd<'_> {
     barrier_ts: u64,
     ttl_second: i64,
   ) -> KvResult<GcBarrier> {
-    match self.pd {
-      Some(pd) => {
-        pd
-          .set_gc_barrier(keyspace_id, barrier_id, barrier_ts, ttl_second)
-          .await
-      }
-      None => Ok(GcBarrier {
-        barrier_id: barrier_id.to_owned(),
-        barrier_ts,
-        ttl_second,
-      }),
-    }
+    self
+      .require()?
+      .set_gc_barrier(keyspace_id, barrier_id, barrier_ts, ttl_second)
+      .await
   }
 
   async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<()> {
-    match self.pd {
-      Some(pd) => pd.delete_gc_barrier(keyspace_id, barrier_id).await,
-      None => Ok(()),
-    }
+    self.require()?.delete_gc_barrier(keyspace_id, barrier_id).await
   }
 }
 
@@ -121,6 +110,7 @@ pub(super) struct IndexExecReq<'a, B: KvClient> {
   pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
   pub(super) budget: TimeoutBudget,
+  pub(super) abort: hio_sync::AbortToken,
   pub(super) table_meta: &'a TableMeta,
   pub(super) target_meta_li: &'a [TableMeta],
   pub(super) new_index: &'a IndexMeta,
@@ -141,6 +131,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
     engine,
     auth,
     budget,
+    abort,
     table_meta,
     target_meta_li,
     new_index,
@@ -156,8 +147,6 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
   let executor = engine
     .ddl_executor()
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-  let abort_source = AbortSource::new();
-  let abort = abort_source.token();
   let call = DdlCall {
     budget,
     abort: &abort,
@@ -234,11 +223,6 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
       } else {
         None
       };
-      let hnsw_before_ts = if is_hnsw {
-        engine.store.tso.tso().await.map_err(store_diag)?
-      } else {
-        0
-      };
       let report = build_one(BuildReq {
         engine,
         auth,
@@ -278,26 +262,6 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
             commit_ts: report.commit_ts,
             budget,
             adding: true,
-          })
-          .await
-          .map_err(store_diag)?;
-      }
-      if is_hnsw {
-        let prefix = anydb_index::index_prefix(
-          table_meta.phys_table_id,
-          new_index.index_id,
-          table_meta.scope_id,
-        )
-        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-        engine
-          .reconcile_sidecar_usage(SidecarReconcileReq {
-            kind: SidecarKind::Hnsw,
-            prefix: &prefix,
-            org_id: auth.org_id,
-            db_id: auth.db_id,
-            before_ts: hnsw_before_ts,
-            commit_ts: report.commit_ts,
-            budget,
           })
           .await
           .map_err(store_diag)?;
@@ -370,11 +334,6 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
     return Ok(());
   }
 
-  let hnsw_before_ts = if is_hnsw {
-    engine.store.tso.tso().await.map_err(store_diag)?
-  } else {
-    0
-  };
   let report = build_one(BuildReq {
     engine,
     auth,
@@ -418,26 +377,6 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
         commit_ts: report.commit_ts,
         budget,
         adding: true,
-      })
-      .await
-      .map_err(store_diag)?;
-  }
-  if is_hnsw {
-    let prefix = anydb_index::index_prefix(
-      report.meta.phys_table_id,
-      new_index.index_id,
-      report.meta.scope_id,
-    )
-    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-    engine
-      .reconcile_sidecar_usage(SidecarReconcileReq {
-        kind: SidecarKind::Hnsw,
-        prefix: &prefix,
-        org_id: auth.org_id,
-        db_id: auth.db_id,
-        before_ts: hnsw_before_ts,
-        commit_ts: report.commit_ts,
-        budget,
       })
       .await
       .map_err(store_diag)?;

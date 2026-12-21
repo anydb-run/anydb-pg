@@ -1,3 +1,4 @@
+#![allow(dead_code)]
 //! Raw result cells for tests that inspect the wire representation.
 
 use std::error;

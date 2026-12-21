@@ -60,19 +60,7 @@ impl<C: CatalogView> Binder<'_, C> {
     if self.plan.as_ref().is_set_returning(id) {
       return false;
     }
-    self.expr_contains_srf(id)
-  }
-
-  fn expr_contains_srf(&self, id: ExprId) -> bool {
-    if self.plan.as_ref().is_set_returning(id) {
-      return true;
-    }
-    let Some(node) = self.plan.expr_node_li.get(id.index()).cloned() else {
-      return false;
-    };
-    self
-      .expr_child_li(&node)
-      .any(|child| self.expr_contains_srf(child))
+    self.plan.as_ref().expr_contains_srf(id)
   }
 
   fn expr_reads_column(&self, id: ExprId) -> bool {
@@ -149,7 +137,7 @@ impl<C: CatalogView> Binder<'_, C> {
     lower_item_li: &mut Vec<ProjectItem>,
     lower_map: &mut HashMap<u32, u32>,
   ) -> Result<ExprId> {
-    if !self.expr_contains_srf(id) {
+    if !self.plan.as_ref().expr_contains_srf(id) {
       return self.push_lower_expr(id, lower_item_li, lower_map);
     }
     self.split_srf_expr(id, lower_item_li, lower_map)
@@ -164,7 +152,7 @@ impl<C: CatalogView> Binder<'_, C> {
     if self.plan.as_ref().is_set_returning(id) {
       return self.push_lower_expr(id, lower_item_li, lower_map);
     }
-    if !self.expr_contains_srf(id) {
+    if !self.plan.as_ref().expr_contains_srf(id) {
       if self.expr_reads_column(id) {
         return self.push_lower_expr(id, lower_item_li, lower_map);
       }

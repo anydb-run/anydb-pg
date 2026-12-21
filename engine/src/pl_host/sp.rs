@@ -168,7 +168,7 @@ impl<B: KvClient> EmbedRoutineHost<B> {
         self.gin_pending.borrow_mut().clear();
         self.hnsw_pending.borrow_mut().clear();
         self.fk_ref_cache.borrow_mut().clear();
-        return Err(PlError::raise("XX000", err));
+        return Err(err);
       }
       let hnsw_stage = {
         let pending = self.hnsw_pending.borrow();
@@ -179,10 +179,10 @@ impl<B: KvClient> EmbedRoutineHost<B> {
         }
       };
       if let Err(err) = hnsw_stage {
-          let _ = guard.rollback().await;
-          self.gin_pending.borrow_mut().clear();
-          self.hnsw_pending.borrow_mut().clear();
-          return Err(store_pl(err));
+        let _ = guard.rollback().await;
+        self.gin_pending.borrow_mut().clear();
+        self.hnsw_pending.borrow_mut().clear();
+        return Err(store_pl(err));
       }
       match guard.commit().await {
         Ok(outcome) => (outcome, start_ts, gin_applied),
@@ -212,7 +212,6 @@ impl<B: KvClient> EmbedRoutineHost<B> {
       HnswUsageCtx {
         org_id: auth.org_id,
         db_id: auth.db_id,
-        commit_ts: outcome.commit_ts,
       }
     };
     let flush_res = flush_hnsw(
@@ -301,7 +300,7 @@ impl<B: KvClient> EmbedRoutineHost<B> {
     org_id: anydb_base::OrgId,
     db_id: anydb_base::DatabaseId,
     op_li: Vec<GinOp>,
-  ) -> Result<(), String> {
+  ) -> PlResult<()> {
     let mut table_id_li = Vec::new();
     for op in &op_li {
       let table_id = match op {
@@ -320,7 +319,7 @@ impl<B: KvClient> EmbedRoutineHost<B> {
       .tso
       .tso()
       .await
-      .map_err(|err| err.to_string())?;
+      .map_err(|err| PlError::raise("XX000", err.to_string()))?;
     let ctx = GinWriteCtx {
       org_id,
       db_id,
@@ -334,6 +333,7 @@ impl<B: KvClient> EmbedRoutineHost<B> {
       .tier2
       .gin_apply_op_li(&mut store, &alloc, ctx, op_li)
       .await
+      .map_err(|err| PlError::raise(err.sqlstate(), err.to_string()))
   }
 
   async fn release_live_advisory(&self, org_id: anydb_base::OrgId, db_id: anydb_base::DatabaseId) {

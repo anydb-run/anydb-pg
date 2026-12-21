@@ -518,6 +518,8 @@ fn ensure_db_loaded_does_not_mask_sibling_pg_database() -> TestResult {
       max_conn: 0,
       is_template: false,
       allow_connections: true,
+      phys_extent_li: Vec::new(),
+      phys_alloc_cursor: 0,
     };
     engine
       .probe()

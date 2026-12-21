@@ -11,7 +11,6 @@ use anydb_base::{EngineKind, LeaseOwnerId, TimeoutBudget, Tso};
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{ChangeWatcher, InvalidationKey, WatchWorker};
 use anydb_ddl::{GcAdvance, GcRun};
-use anydb_engine_spi::UsageSinkSpi;
 use anydb_exec::parallel::ParallelEndpoint;
 use anydb_kv::{GcCoordinator, KvClient, TiKvClient};
 use anydb_plugin_spi::PluginSet;
@@ -19,9 +18,7 @@ use anydb_runtime::{
   AnyDbConfig, Error, Result,
   runtime::{CdcFeedSpi, CdcOpen, GrpcFeed, advance_gc_with_pd, coalesce_batch_invalidation_li},
 };
-use anydb_usage::{
-  DAY_MS, HOUR_MS, UsageReceiver, UsageSender, channel_pair,
-};
+use anydb_usage::{HOUR_MS, UsageReceiver, UsageSender, channel_pair};
 use hio::{
   CoreCtx, Either,
   chan::{
@@ -38,7 +35,7 @@ use hio_sync::AbortSource;
 
 use super::{
   CoreBoot, CoreRole, GC_ADVANCE_TTL_SEC, GC_LEASE_RENEW_INTERVAL_MS, GC_LEASE_TTL_MS,
-  TopologyRuntime, USAGE_PRUNE_INTERVAL_MS, builder, cdc, infra_rpc_budget,
+  TopologyRuntime, builder, cdc, infra_rpc_budget,
 };
 mod coordinator;
 mod core_loop;
@@ -53,10 +50,7 @@ use usage_batch::{UsageBatchMuxRx, handoff_one, spsc_batch_mux_slots, spsc_mux_s
 
 use crate::{
   cluster::{NODE_LEASE_TTL_MS, NodeSignalRx, NodeSignalTx, dispatch_infra_signal_li, signal_fanout_pair},
-  engine::{
-    EngineCtx, LOCAL_USAGE_BATCH_RING_CAP, LocalUsageTx, RuntimeInvalidation,
-    StorageTransitionBatch, StorageTransitionRx, StorageTransitionTx,
-  },
+  engine::{EngineCtx, LOCAL_USAGE_BATCH_RING_CAP, LocalUsageTx, RuntimeInvalidation},
   sql::{pinned, util::unix_now_ms},
 };
 
@@ -156,8 +150,6 @@ type WakeTx = AsyncTx<spsc::Ring<WakePair>>;
 type WakeMux = Mux<spsc::Ring<WakePair>>;
 /// Single-slot handoff routing the usage receiver to the Infra core.
 type UsageRecvRx = MAsyncRx<mpmc::One<UsageReceiver>>;
-/// Single-slot handoff routing the exact storage transition receiver to the Infra core.
-type StorageRecvRx = MAsyncRx<mpmc::One<StorageTransitionRx>>;
 /// Single-slot handoff routing the node report receiver to the Infra core.
 type ReportRecvRx = MAsyncRx<mpmc::One<CoreReportRx>>;
 /// Per-worker SPSC sender into the Infra completion multiplexer.
@@ -182,7 +174,6 @@ fn sql_poll_mode_from_env() -> PollMode {
 struct SqlChannel<'a> {
   usage: &'a UsageSender,
   usage_batch: Option<LocalUsageTx>,
-  storage: &'a StorageTransitionTx,
   report: &'a CoreReportTx,
   wake: WakeTx,
   done: DoneTx,
@@ -199,9 +190,7 @@ struct InfraInput<'a> {
   wake_mux: WakeMux,
   usage_recv: &'a UsageRecvRx,
   usage_batch_recv: &'a UsageBatchMuxRx,
-  storage_recv: &'a StorageRecvRx,
   report_recv: &'a ReportRecvRx,
-  usage_mirror: Option<&'a UsageSender>,
   done_mux: DoneMux,
   origin_wake: &'a PlatWake,
   origin_state: &'a CoreState,
@@ -248,31 +237,10 @@ where
   W: Fn(usize, Rc<EngineCtx>, InvalidationRx) -> Fut + Sync,
   Fut: Future<Output = CoreResult<(), String>>,
 {
-  run_topology_with_plugin_set_and_usage(cfg, plugin_set, stop, source, None, worker)
-}
-
-/// Runs the pinned topology and mirrors every usage slice to `usage_mirror`.
-///
-/// # Errors
-///
-/// Returns a configuration, topology, engine, watcher or worker failure.
-pub fn run_topology_with_plugin_set_and_usage<W, Fut>(
-  cfg: AnyDbConfig,
-  plugin_set: &PluginSet,
-  stop: &StopRx,
-  source: &MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
-  usage_mirror: Option<UsageSender>,
-  worker: W,
-) -> Result<Vec<CoreBoot>>
-where
-  W: Fn(usize, Rc<EngineCtx>, InvalidationRx) -> Fut + Sync,
-  Fut: Future<Output = CoreResult<(), String>>,
-{
   run_topology_with_boot::<TiKvClient, GrpcFeed, _, _, _, _>(
     cfg,
     TopologyRuntime {
       plugin_set,
-      usage_mirror,
       boot: |cfg, core| async move { EngineCtx::new_real_for_core(&cfg, core).await },
     },
     stop,
@@ -322,10 +290,6 @@ where
   let worker_cnt = core_cnt.saturating_sub(1);
   let (usage_sender, usage_receiver) = channel_pair(USAGE_RING_CAP);
   let usage_recv_rx = handoff_one(usage_receiver, "usage receiver routing failed")?;
-  // Retained on `mpmc::bounded_async`: `StorageTransitionTx` is defined in
-  // `engine/storage_usage.rs`, outside this change scope.
-  let (storage_tx, storage_rx) = mpmc::bounded_async::<StorageTransitionBatch>(USAGE_RING_CAP);
-  let storage_recv_rx = handoff_one(storage_rx, "storage receiver routing failed")?;
   // Retained on `mpsc::bounded_async`: `CoreReportTx` is cloned across tasks in
   // `cluster/lease.rs`, outside this change scope.
   let (report_tx, report_rx) = mpsc::bounded_async::<CoreReport>(CORE_REPORT_CAP);
@@ -335,7 +299,6 @@ where
   let (usage_batch_mux_rx, usage_batch_slot_li) =
     spsc_batch_mux_slots(worker_cnt, LOCAL_USAGE_BATCH_RING_CAP, "usage_batch")?;
   let copr_slot_li = super::copr_cache::prepare_slots(cfg.copr_cache_cfg(), worker_cnt)?;
-  let usage_mirror = runtime.usage_mirror.as_ref();
   let sql_poll_mode = sql_poll_mode_from_env();
   let result = hio::run_each_with(
     core_cnt,
@@ -353,7 +316,6 @@ where
       let runtime = &runtime;
       let boot_engine = &runtime.boot;
       let usage_sender = &usage_sender;
-      let storage_tx = &storage_tx;
       let report_tx = &report_tx;
       let wake_slot_li = &wake_slot_li;
       let done_slot_li = &done_slot_li;
@@ -363,7 +325,6 @@ where
       let usage_recv_rx = &usage_recv_rx;
       let usage_batch_mux_rx = &usage_batch_mux_rx;
       let usage_batch_slot_li = &usage_batch_slot_li;
-      let storage_recv_rx = &storage_recv_rx;
       let report_recv_rx = &report_recv_rx;
       async move {
         let core_pinned = pin_verify(ctx.cpu.id);
@@ -396,9 +357,7 @@ where
                 wake_mux,
                 usage_recv: usage_recv_rx,
                 usage_batch_recv: usage_batch_mux_rx,
-                storage_recv: storage_recv_rx,
                 report_recv: report_recv_rx,
-                usage_mirror,
                 done_mux,
                 origin_wake: &origin_wake,
                 origin_state: &origin_state,
@@ -422,7 +381,6 @@ where
               let mut channel = SqlChannel {
                 usage: usage_sender,
                 usage_batch: usage_batch_slot_li.get(slot_idx).and_then(|rx| rx.try_recv().ok()),
-                storage: storage_tx,
                 report: report_tx,
                 wake,
                 done,

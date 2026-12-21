@@ -1,10 +1,15 @@
 use std::cell::RefCell;
 
-use super::{usage_batch::*, *};
+use anydb_base::OrgId;
+use anydb_cdc::WatchRouter;
 use anydb_exec::parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker};
 use anydb_kv::GcLeaseStamp;
+use anydb_usage::UsageTarget;
+use hio::rt::PlatWake;
+
+use super::{usage_batch::*, *};
 use crate::{
-  engine::drain_storage_rx,
+  engine::LOCAL_USAGE_FLUSH_INTERVAL_MS,
   instance::{
     copr_cache,
     gc_maint::{GcLeaseReq, MaintCursorState, ensure_gc_lease, run_holder_sweeps},
@@ -12,7 +17,6 @@ use crate::{
     renew,
   },
 };
-use anydb_usage::{UsageBgFlusher, UsageBgSweeper, UsageTarget};
 
 /// Disk retention moves once per hour, so one sweep per hour is sufficient.
 const USAGE_SWEEP_INTERVAL_MS: u64 = HOUR_MS;
@@ -23,11 +27,16 @@ const ACTIVE_OLDEST_SYNC_MS: u64 = 1_000;
 
 /// Flushes local usage, node core state, and signals completion on exit.
 async fn finish_sql_core<B: KvClient>(
-  engine: &EngineCtx<B>,
+  engine: &Rc<EngineCtx<B>>,
   core_slot: impl Sized,
   done: &mut DoneTx,
 ) {
   engine.flush_local_usage_shutdown().await;
+  if let Err(err) =
+    crate::sql::flush_engine_table_locks(engine, TimeoutBudget::empty()).await
+  {
+    log::warn!("anydb: worker table lock shutdown cleanup failed: {}", err.message);
+  }
   engine.flush_core_exit().await;
   drop(core_slot);
   send_done(done).await;
@@ -57,8 +66,7 @@ where
   Fut: Future<Output = CoreResult<(), String>>,
 {
   let (endpoint_tx, endpoint_rx) = mpmc::one_async::<InvalidationRx>();
-  let (summary_tx, summary_rx) =
-    spsc::bounded_async::<NodeWatermarkSummary>(WATERMARK_SUMMARY_CAP);
+  let (summary_tx, summary_rx) = spsc::bounded_async::<NodeWatermarkSummary>(WATERMARK_SUMMARY_CAP);
   if channel
     .wake
     .send((
@@ -92,12 +100,13 @@ where
       return Err(err.to_string());
     }
   };
-  let core_slot = engine.register_worker_node_core(ctx.core_idx, channel.report.clone(), summary_rx);
+  let core_slot =
+    engine.register_worker_node_core(ctx.core_idx, channel.report.clone(), summary_rx);
+  engine.set_org_interest_tx(ctx.core_idx, channel.report.clone());
   engine.set_usage_sink(channel.usage.sink());
   if let Some(batch_tx) = channel.usage_batch.take() {
     engine.set_local_usage_tx(batch_tx);
   }
-  engine.set_storage_transition_tx(channel.storage.clone());
   if let Err(err) = pinned(|| builder::bootstrap_default_catalog(&engine)).await {
     finish_sql_core(&engine, core_slot, &mut channel.done).await;
     return Err(err.to_string());
@@ -144,6 +153,74 @@ where
   outcome
 }
 
+/// PostgreSQL org-destroy hook owned by the Infra core thread.
+///
+/// Worker threads install their own hook for interactive `DROP ORG`; recovery
+/// runs on the Infra core, so the same idempotent teardown must be registered
+/// on this thread before the GC lease holder scans durable tasks.
+struct InfraPgOrgDestroy<B: KvClient> {
+  engine: Rc<EngineCtx<B>>,
+  store: anydb_org::TiKvOrgStore<B>,
+}
+
+impl<B: KvClient> InfraPgOrgDestroy<B> {
+  async fn finish_db_teardown(
+    &self,
+    org_id: OrgId,
+    budget: TimeoutBudget,
+  ) -> core::result::Result<(), anydb_org::OrgDestroyError> {
+    let task = self
+      .store
+      .get_org_destroy_task(org_id, budget)
+      .await
+      .map_err(anydb_org::OrgDestroyError::new)?
+      .ok_or_else(|| anydb_org::OrgDestroyError::new("pg org destroy task is missing"))?;
+    self
+      .engine
+      .admin_plane()
+      .purge_org_admin_rows(org_id, budget)
+      .await
+      .map_err(anydb_org::OrgDestroyError::new)?;
+    if task.dbs_cleared {
+      return Ok(());
+    }
+    self
+      .engine
+      .recover_org_destroy(org_id, budget)
+      .await
+      .map_err(|err| {
+        anydb_org::OrgDestroyError::new(format!("{} ({})", err.message, err.sqlstate))
+      })?;
+    self
+      .store
+      .mark_org_destroy_dbs_cleared(org_id, budget)
+      .await
+      .map_err(anydb_org::OrgDestroyError::new)
+  }
+}
+
+impl<B: KvClient> anydb_org::OrgDestroySpi for InfraPgOrgDestroy<B> {
+  type Error = anydb_org::OrgDestroyError;
+
+  async fn prepare_org_destroy(
+    &self,
+    org_id: OrgId,
+    budget: TimeoutBudget,
+  ) -> core::result::Result<u64, Self::Error> {
+    self.finish_db_teardown(org_id, budget).await?;
+    Ok(0)
+  }
+
+  async fn finish_org_destroy(
+    &self,
+    org_id: OrgId,
+    _reclaim_token: u64,
+    budget: TimeoutBudget,
+  ) -> core::result::Result<(), Self::Error> {
+    self.finish_db_teardown(org_id, budget).await
+  }
+}
+
 /// Last published node-lease stamp tracked by the Infra core.
 struct LeasePublishStamp {
   ms: u64,
@@ -158,6 +235,7 @@ async fn drain_report_li<B: KvClient>(
   report_rx: &CoreReportRx,
   engine: &EngineCtx<B>,
   coordinator: &RefCell<NodeCoordinator>,
+  watch: &mut WatchRouter<PlatWake>,
   lease_stamp: &mut LeasePublishStamp,
   initial: Option<CoreReport>,
 ) {
@@ -165,9 +243,27 @@ async fn drain_report_li<B: KvClient>(
   let mut pending_report = initial;
   while let Some(report) = pending_report.take().or_else(|| report_rx.try_recv().ok()) {
     match report {
-      CoreReport::PublishSnapshot { core_idx, min_ts, budget, ack_tx } => {
+      CoreReport::PublishSnapshot {
+        core_idx,
+        min_ts,
+        budget,
+        ack_tx,
+      } => {
         coordinator.borrow_mut().set_snapshot_min(core_idx, min_ts);
         publish_li.push((budget, ack_tx));
+      }
+      CoreReport::OrgCacheInterest {
+        core_idx,
+        org_id,
+        active,
+      } => {
+        coordinator
+          .borrow_mut()
+          .set_org_interest(core_idx, org_id, active);
+        watch.set_org_interest(core_idx, org_id, active);
+      }
+      CoreReport::OrgCacheInterestSync { ack_tx } => {
+        let _ = ack_tx.send(());
       }
       other => coordinator.borrow_mut().apply_report(other),
     }
@@ -197,7 +293,11 @@ async fn drain_report_li<B: KvClient>(
         coord.flush_summaries();
         coord.summary()
       };
-      let ack = SnapshotPublishAck { summary, lease, generation };
+      let ack = SnapshotPublishAck {
+        summary,
+        lease,
+        generation,
+      };
       for (_, ack_tx) in publish_li {
         let _ = ack_tx.send(Ok(ack));
       }
@@ -223,7 +323,15 @@ where
   Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
   Bf: Future<Output = Result<EngineCtx<B>>>,
 {
-  let engine = boot(cfg.clone(), 0).await.map_err(|err| err.to_string())?;
+  let engine = Rc::new(boot(cfg.clone(), 0).await.map_err(|err| err.to_string())?);
+  let recovery_store = engine.org_store().map_err(|err| err.to_string())?;
+  anydb_org::register_org_destroy_handler(
+    EngineKind::Pg,
+    Rc::new(InfraPgOrgDestroy {
+      engine: Rc::clone(&engine),
+      store: recovery_store,
+    }),
+  );
   let mut reported_li: Vec<ReportedWake> = (0..input.worker_cnt).map(|_| None).collect();
   let mut reported_cnt = 0_usize;
   while reported_cnt < input.worker_cnt {
@@ -279,6 +387,7 @@ where
       .watch_sys_meta(worker.core(), Vec::new())
       .map_err(|err| format!("invalidation watcher subscription: {err}"))?;
   }
+  watch.enable_org_routing();
   // Capture the feed start before publishing worker endpoints, so the SQL
   // workers' initial catalog snapshots never precede the CDC replay window.
   let start_ts = Tso::new(
@@ -301,27 +410,15 @@ where
     .usage_batch_recv
     .try_recv()
     .map_err(|_| String::from("usage batch mux was not routed to the Infra core"))?;
-  let mut storage_rx = input
-    .storage_recv
-    .try_recv()
-    .map_err(|_| String::from("storage receiver was not routed to the Infra core"))?;
-  let usage_store = Rc::new(engine.usage_store().map_err(|err| err.to_string())?);
-  let mirror_sink = input.usage_mirror.map(UsageSender::sink);
+  let usage_store = engine.usage_store().map_err(|err| err.to_string())?;
   let usage_abort = AbortSource::new();
   let usage_abort_tok = usage_abort.token();
-  let mut collector = receiver.into_billing_collector(engine.node_id.get());
-  let usage_timeout = Duration::from_millis(USAGE_FLUSH_TIMEOUT_MS);
-  let mut bg_flusher = UsageBgFlusher::spawn(Rc::clone(&usage_store), usage_timeout, usage_abort_tok.clone());
-  let bg_sweeper = UsageBgSweeper::spawn(
-    Rc::clone(&usage_store),
-    [UsageTarget::Sys, UsageTarget::Engine(EngineKind::Pg)],
-    usage_timeout,
-    usage_abort_tok.clone(),
-  );
+  let mut collector = receiver
+    .into_collector(engine.node_id.get())
+    .with_engine(EngineKind::Pg);
   let mut user_tx_li: Vec<Option<AsyncTx<spsc::Ring<RuntimeInvalidation>>>> =
     (0..input.worker_cnt).map(|_| None).collect();
-  let mut signal_tx_li: Vec<Option<NodeSignalTx>> =
-    (0..input.worker_cnt).map(|_| None).collect();
+  let mut signal_tx_li: Vec<Option<NodeSignalTx>> = (0..input.worker_cnt).map(|_| None).collect();
   let mut parallel_ep_li: Vec<Option<ParallelEndpoint>> =
     ParallelEndpoint::build(input.worker_cnt, PARALLEL_QUEUE_CAP)
       .into_iter()
@@ -361,18 +458,12 @@ where
     }
     usage_abort.abort();
   });
-  let mut mirror = |slice| {
-    if let Some(sink) = &mirror_sink {
-      sink.record_slice(slice);
-    }
-  };
   let mut done_cnt = 0_usize;
   let mut gc_epoch = 1_u64;
   let mut gc_maint = MaintCursorState::default();
   let mut ssi_gc_cursor = SsiGcCursor::default();
-  let gc_owner_id = LeaseOwnerId::generate().map_err(|err| err.to_string())?;
+  let gc_owner_id = engine.gc_lease_owner_id();
   let usage_interval = Duration::from_millis(cfg.usage_flush_interval_ms.max(1));
-  let mut last_prune_ms = unix_now_ms();
   let mut last_gc_ms = 0_u64;
   let mut last_usage_sweep_ms = 0_u64;
   let mut lease_stamp = LeasePublishStamp {
@@ -408,7 +499,15 @@ where
     if done_cnt >= input.worker_cnt {
       break;
     }
-    drain_report_li(&report_rx, &engine, &coordinator, &mut lease_stamp, None).await;
+    drain_report_li(
+      &report_rx,
+      &engine,
+      &coordinator,
+      &mut watch,
+      &mut lease_stamp,
+      None,
+    )
+    .await;
     // One select drives CDC, local DDL wakeups, worker reports, shutdown,
     // worker completion and the nearest lease/usage/GC deadline, so the core
     // never runs two independent timers with their own jitter.
@@ -417,19 +516,9 @@ where
       cdc_idle = false;
       cdc_idle_until_ms = 0;
     }
-    if let Some(done) = bg_flusher.try_recv()
-      && let Err(err) = collector.apply_flush_done(done)
-    {
-      log::debug!("anydb: infra periodic usage flush failed: {err}");
-    }
-    if let Some(Err(err)) = bg_sweeper.try_recv() {
-      log::warn!("anydb: infra usage retention sweep failed: {err}");
-    }
-    let usage_wait = if bg_flusher.inflight() {
-      None
-    } else {
-      collector.flush_in(Instant::now(), usage_interval)
-    };
+    let usage_wait = collector
+      .flush_in(Instant::now(), usage_interval)
+      .unwrap_or(Duration::from_millis(LOCAL_USAGE_FLUSH_INTERVAL_MS));
     let lease_due = if lease_stamp.ms == 0 {
       now_ms
     } else {
@@ -490,20 +579,8 @@ where
         ),
       ),
       select(
-        sleep(
-          usage_wait
-            .unwrap_or(Duration::MAX)
-            .min(Duration::from_millis(wait_ms)),
-        ),
-        select(bg_flusher.recv_if_inflight(), async {
-          if collector.is_closed() || collector.backpressured() {
-            pending().await
-          } else {
-            collector
-              .recv(TimeoutBudget::empty(), &usage_abort_tok)
-              .await
-          }
-        }),
+        sleep(usage_wait.min(Duration::from_millis(wait_ms))),
+        pending::<()>(),
       ),
     )
     .await;
@@ -515,18 +592,7 @@ where
           cdc_idle_until_ms = 0;
         }
       }
-      Either::Right(Either::Right(Either::Left(Some(done)))) => {
-        if let Err(err) = collector.apply_flush_done(done) {
-          log::debug!("anydb: infra periodic usage flush failed: {err}");
-        }
-      }
-      Either::Right(Either::Right(Either::Left(None))) => {}
-      Either::Right(Either::Right(Either::Right(Ok(Some(slice))))) => {
-        mirror(slice);
-        collector.ingest(slice);
-      }
-      Either::Right(Either::Right(Either::Right(Ok(None)))) => {}
-      Either::Right(Either::Right(Either::Right(Err(_)))) => break,
+      Either::Right(Either::Right(())) => {}
       Either::Left(Either::Left(Either::Left(batch))) => match batch {
         Ok(Some(batch)) => {
           // The feed delivered committed rows again, so the reconnect gap is
@@ -536,11 +602,21 @@ where
           for &(key, commit_ts) in &coalesced_li {
             engine.apply_cdc_invalidation(key, commit_ts);
             cdc::publish_invalidation(&mut watch, key, commit_ts)?;
+            if let Some(org_id) = key.routing_org_id() {
+              coordinator
+                .borrow_mut()
+                .advance_filtered_org_watermark(org_id, commit_ts.get());
+            }
           }
           cdc::extract_control_invalidation_li(&batch.change_li, &mut coalesced_li);
           for &(key, commit_ts) in &coalesced_li {
             engine.apply_cdc_invalidation(key, commit_ts);
             cdc::publish_invalidation(&mut watch, key, commit_ts)?;
+            if let Some(org_id) = key.routing_org_id() {
+              coordinator
+                .borrow_mut()
+                .advance_filtered_org_watermark(org_id, commit_ts.get());
+            }
           }
           for (revoke, commit_ts) in engine.apply_user_change_li(&batch.change_li) {
             let invalidation = RuntimeInvalidation::for_user_revoke(revoke, commit_ts);
@@ -551,8 +627,13 @@ where
             }
           }
           cdc::apply_node_lease_change_li(&engine, &batch.change_li);
-          dispatch_infra_signal_li(&engine, &batch.change_li, batch.resolved_ts, &mut signal_tx_li)
-            .await;
+          dispatch_infra_signal_li(
+            &engine,
+            &batch.change_li,
+            batch.resolved_ts,
+            &mut signal_tx_li,
+          )
+          .await;
           engine.report_applied_control_ts();
           cdc_idle = batch.change_li.is_empty();
           cdc_idle_until_ms = if cdc_idle {
@@ -586,6 +667,11 @@ where
           let invalidation = RuntimeInvalidation::from(msg);
           engine.apply_invalidation(invalidation);
           cdc::publish_invalidation(&mut watch, invalidation.key, invalidation.commit_ts)?;
+          if let Some(org_id) = invalidation.key.routing_org_id() {
+            coordinator
+              .borrow_mut()
+              .advance_filtered_org_watermark(org_id, invalidation.commit_ts.get());
+          }
           engine.report_applied_control_ts();
         }
         Err(_) => source_open = false,
@@ -599,17 +685,32 @@ where
       },
       Either::Left(Either::Right(Either::Right(Either::Right(report)))) => match report {
         Ok(report) => {
-          drain_report_li(&report_rx, &engine, &coordinator, &mut lease_stamp, Some(report)).await;
+          drain_report_li(
+            &report_rx,
+            &engine,
+            &coordinator,
+            &mut watch,
+            &mut lease_stamp,
+            Some(report),
+          )
+          .await;
         }
         Err(_) => report_open = false,
       },
     }
     cdc::drain_source_invalidation(input.source, &engine, &mut watch)?;
     engine.report_applied_control_ts();
-    drain_report_li(&report_rx, &engine, &coordinator, &mut lease_stamp, None).await;
-    collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
-    drain_usage_batch_mux(&mut usage_batch_mux, &mut collector, &mut mirror);
-    drain_storage_rx(&mut storage_rx, &mut collector.storage);
+    drain_report_li(
+      &report_rx,
+      &engine,
+      &coordinator,
+      &mut watch,
+      &mut lease_stamp,
+      None,
+    )
+    .await;
+    collector.drain_limit(USAGE_RING_CAP);
+    drain_usage_batch_mux(&mut usage_batch_mux, &mut collector);
     let now_ms = unix_now_ms();
     // A busy usage ring may win the select on every tick. The feed must
     // still resume when a periodic deadline passes.
@@ -620,15 +721,14 @@ where
     // A slow RPC below must not hold a local DDL wakeup back, so the source is
     // drained again once the periodic block finishes.
     let mut ran_rpc = false;
-    if !bg_flusher.inflight()
-      && collector.flush_in(Instant::now(), usage_interval) == Some(Duration::ZERO)
-    {
-      if let Some(job) = collector.prepare_flush(Instant::now())
-        && let Err(job) = bg_flusher.try_submit(job)
+    if collector.flush_in(Instant::now(), usage_interval) == Some(Duration::ZERO) {
+      if let Err(err) = collector
+        .flush(&usage_store, usage_flush_budget(), &usage_abort_tok)
+        .await
       {
-        collector.restore_flush_job(*job);
+        log::debug!("anydb: infra periodic usage flush failed: {err}");
       }
-      collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
+      collector.drain_limit(USAGE_RING_CAP);
     }
     // Publish as soon as the applied catalog version advances: schema
     // convergence barriers poll the lease row, so waiting for the periodic
@@ -645,7 +745,10 @@ where
       lease_stamp.ver = applied_ver;
       lease_stamp.oldest = active_oldest;
       ran_rpc = true;
-      match engine.publish_node_lease_returning(infra_rpc_budget()).await {
+      match engine
+        .publish_node_lease_returning(infra_rpc_budget())
+        .await
+      {
         Ok((lease, generation)) => {
           let lease_pair = lease.map(|l| (l, engine.lease.tso_wall_offset_ms.get()));
           let mut coord = coordinator.borrow_mut();
@@ -657,15 +760,7 @@ where
           log::warn!("anydb: infra node lease heartbeat failed: {err}");
         }
       }
-      collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
-    }
-    if now_ms.saturating_sub(last_prune_ms) >= USAGE_PRUNE_INTERVAL_MS {
-      last_prune_ms = now_ms;
-      let min_hour = (now_ms / HOUR_MS)
-        .saturating_sub(u64::from(cfg.usage_hourly_retention_day).saturating_mul(24));
-      let min_day = (now_ms / DAY_MS)
-        .saturating_sub(u64::from(cfg.usage_daily_retention_month).saturating_mul(30));
-      collector.prune_before(min_hour, min_day);
+      collector.drain_limit(USAGE_RING_CAP);
     }
     if last_gc_ms == 0 || now_ms.saturating_sub(last_gc_ms) >= GC_LEASE_RENEW_INTERVAL_MS {
       last_gc_ms = now_ms;
@@ -690,7 +785,7 @@ where
         }
       };
       if let Some(lease) = lease {
-        collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
+        collector.drain_limit(USAGE_RING_CAP);
         let ts = match engine.store.tso.tso().await {
           Ok(ts) => Some(ts),
           Err(err) => {
@@ -711,10 +806,7 @@ where
             candidate: ts,
             ttl: GC_ADVANCE_TTL_SEC,
           };
-          let coord = GcCoordinator::new(
-            &engine.store.keyspace,
-            anydb_catalog::SYS_GC_LEASE_TABLE,
-          );
+          let coord = GcCoordinator::new(&engine.store.keyspace, anydb_catalog::SYS_GC_LEASE_TABLE);
           let run = GcRun {
             policy,
             budget: gc_budget,
@@ -725,7 +817,7 @@ where
           {
             log::warn!("anydb: infra GC advance failed: {err}");
           }
-          collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
+          collector.drain_limit(USAGE_RING_CAP);
         }
         let stamp = GcLeaseStamp {
           keyspace_id,
@@ -739,7 +831,7 @@ where
           log::warn!("anydb: infra SSI epoch GC failed: {err}");
         }
         pinned(|| run_holder_sweeps(&engine, now_ms, &mut gc_maint, gc_budget)).await;
-        collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
+        collector.drain_limit(USAGE_RING_CAP);
         // Only the lease holder prunes durable usage ledgers, so a follower
         // core never races the leader's checkpoints and range deletes.
         if last_usage_sweep_ms == 0
@@ -748,10 +840,21 @@ where
           last_usage_sweep_ms = now_ms;
           let min_hour = (now_ms / HOUR_MS)
             .saturating_sub(u64::from(cfg.usage_hourly_retention_day).saturating_mul(24));
-          bg_sweeper.try_submit(min_hour);
+          if let Err(err) = usage_store
+            .sweep_expired(
+              [UsageTarget::Engine(EngineKind::Pg)],
+              0,
+              min_hour,
+              usage_flush_budget(),
+              &usage_abort_tok,
+            )
+            .await
+          {
+            log::warn!("anydb: infra usage retention sweep failed: {err}");
+          }
         }
       }
-      collector.drain_limit_with(USAGE_RING_CAP, &mut mirror);
+      collector.drain_limit(USAGE_RING_CAP);
     }
     if ran_rpc {
       cdc::drain_source_invalidation(input.source, &engine, &mut watch)?;
@@ -760,73 +863,36 @@ where
   // Release `report_rx` immediately so workers blocked on `ack_rx.await` or a
   // full `report_tx.send().await` wake up instead of stalling until timeout.
   drop(report_rx);
-  // Let detached table-lock releases finish their pending cleanup before the
-  // node lease disappears, so waiters do not observe half-released holders.
-  for _ in 0..8 {
-    match engine
-      .catalog
-      .kv
-      .flush_table_lock_pending(TimeoutBudget::empty())
-      .await
-    {
-      Ok(true) => hio::maybe_yield().await,
-      Ok(false) => break,
-      Err(err) => {
-        log::warn!("anydb: table lock shutdown cleanup failed: {err}");
-        break;
-      }
-    }
-  }
-  // A clean shutdown drops the node heartbeat immediately instead of leaving
-  // it to expire after the lease TTL; a failed release is reported because the
-  // row then lingers until it expires.
-  if let Err(err) = engine.release_node_lease(TimeoutBudget::empty()).await {
-    log::warn!("anydb: infra node lease release failed: {err}");
-  }
   cdc.abort();
-  drop(bg_sweeper);
-  if let Some(done) = bg_flusher.finish(usage_timeout).await
-    && let Err(err) = collector.apply_flush_done(done)
-  {
-    log::debug!("anydb: infra inflight usage flush failed before shutdown: {err}");
-  }
   let shutdown_abort = AbortSource::new();
   let shutdown_tok = shutdown_abort.token();
   // The stop signal can precede the last worker handoff. Drain while waiting
   // so a full ring cannot prevent the workers from completing.
-  let drain = drain_shutdown_workers(
-    ShutdownDrain {
-      done_mux: &mut input.done_mux,
-      usage_batch_mux: &mut usage_batch_mux,
-      collector: &mut collector,
-      usage_store: &usage_store,
-      abort: &shutdown_tok,
-      done_cnt: &mut done_cnt,
-      worker_cnt: input.worker_cnt,
-    },
-    &mut mirror,
-  );
+  let drain = drain_shutdown_workers(ShutdownDrain {
+    done_mux: &mut input.done_mux,
+    usage_batch_mux: &mut usage_batch_mux,
+    collector: &mut collector,
+    done_cnt: &mut done_cnt,
+    worker_cnt: input.worker_cnt,
+  });
   if matches!(
     timeout(Duration::from_millis(USAGE_FLUSH_TIMEOUT_MS), drain).await,
     Ok(true)
   ) {
-    drain_storage_rx(&mut storage_rx, &mut collector.storage);
-    drain_usage_batch_mux_shutdown(&mut usage_batch_mux, &mut collector, &mut mirror);
-    collector.finish_input(&mut mirror);
+    drain_usage_batch_mux_shutdown(&mut usage_batch_mux, &mut collector);
+    collector.finish_input();
   } else {
     log::warn!("anydb: incomplete worker drain; flushing collected tail");
-    collector.finish_input(&mut mirror);
+    collector.finish_input();
   }
-  let shutdown_res = pinned(|| {
-    collector.flush_metered(
-      &usage_store,
-      usage_flush_budget(),
-      &shutdown_tok,
-      &mut mirror,
-    )
-  })
-  .await
-  .map_err(|err| format!("infra shutdown usage flush failed: {err}"));
+  // Wait for worker exit and session table-lock releases before deleting the
+  // node heartbeat, so an in-flight holder cannot commit after the lease is
+  // already gone.
+  crate::instance::infra::finish_node_shutdown(&engine).await;
+  let shutdown_res = collector
+    .flush(&usage_store, usage_flush_budget(), &shutdown_tok)
+    .await
+    .map_err(|err| format!("infra shutdown usage flush failed: {err}"));
   shutdown_abort.abort();
   shutdown_res?;
   Ok(())

@@ -82,7 +82,7 @@ impl LoginFacts {
 
 impl<S, R, A, H> Server<S, R, A, H>
 where
-  S: SqlSessionSpi + WireCpuSpi + 'static,
+  S: SqlSessionSpi + 'static,
   R: ReplHandlerSpi + 'static,
   A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
   H: ClusterHookSpi + 'static,

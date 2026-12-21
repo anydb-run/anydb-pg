@@ -24,8 +24,8 @@ use hipstr::LocalHipStr;
 use self::{
   codec::{
     DecodedPolicy, DecodedTrigger, decode_policy, decode_seq_entry, decode_trigger,
-    encode_enum_payload, encode_publication_payload, encode_schema_payload, encode_seq_payload,
-    encode_subscription_payload, encode_view_payload,
+    decode_publication_entry, encode_enum_payload, encode_publication_payload,
+    encode_schema_payload, encode_seq_payload, encode_subscription_payload, encode_view_payload,
   },
   ext_codec::{
     DecodedExtPayload, decode_ext_payload, encode_c_func_payload, encode_extension_payload,

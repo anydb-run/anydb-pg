@@ -12,7 +12,6 @@ mod index_recovery;
 pub mod infra;
 mod renew;
 mod session;
-mod sidecar_calibration;
 pub mod topology;
 mod watch;
 
@@ -24,11 +23,11 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{EngineKind, Error as BaseError, LeaseOwnerId, TimeoutBudget, Tso, UsageSlice};
+use anydb_base::{EngineKind, Error as BaseError, LeaseOwnerId, TimeoutBudget, Tso};
 use anydb_catalog::{CatalogInvalidation, DatabaseMeta, NodeLease};
 use anydb_cdc::{InvalidationKey, WatchEvent, WatchKind, WatchPayload};
 use anydb_ddl::{GcAdvance, GcQueue, GcRun};
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity, UsageSinkSpi};
+use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_kv::{GcPd, KvClient, PdClient, TiKvClient};
 use anydb_org::{OrgMeta, OrgRole};
 use anydb_pg_proto::PgResult;
@@ -37,11 +36,9 @@ use anydb_runtime::{
   AnyDbConfig, Error, Result,
   runtime::{CdcFeedSpi, CdcOpen, GrpcFeed, advance_gc_with_pd, coalesce_batch_invalidation_li},
 };
-use anydb_usage::{
-  TiKvUsageStore, UsageCollector, UsageRollup, UsageSender, UsageSink, channel_pair,
-};
+use anydb_usage::{TiKvUsageStore, UsageCollector, channel_pair};
 use hio::{
-  chan::{AsyncRx, MAsyncTx, mpmc, mpsc},
+  chan::{AsyncRx, MAsyncTx, mpsc},
   spawn_local,
   topo::{Placement, Topology, pin_verify, probe},
 };
@@ -53,7 +50,6 @@ pub use session::{SessionHandle, own_output};
 use topology::{CONTROL_RING_CAP, MESH_RING_CAP, USAGE_RING_CAP, usage_flush_budget};
 pub use topology::{
   InvalidationRx, run_topology, run_topology_with_boot, run_topology_with_plugin_set,
-  run_topology_with_plugin_set_and_usage,
 };
 
 /// One pinned core of the instance.
@@ -111,18 +107,13 @@ fn infra_rpc_budget() -> TimeoutBudget {
 pub struct TopologyRuntime<'a, Boot> {
   /// Plugin set applied to every SQL worker core.
   pub plugin_set: &'a PluginSet,
-  /// Optional usage mirror of the Infra ring.
-  pub usage_mirror: Option<UsageSender>,
   /// Per-core engine factory.
   pub boot: Boot,
 }
 
 use crate::{
   auth::{PgOrgAuth, auth_diag, session_identity},
-  engine::{
-    EngineCtx, NodeCoreSlot, RuntimeInvalidation, StorageTransitionBatch, StorageTransitionRx,
-    drain_storage_rx,
-  },
+  engine::{EngineCtx, NodeCoreSlot, RuntimeInvalidation},
   sql::{pinned, util::unix_now_ms},
 };
 
@@ -145,8 +136,6 @@ pub const DEFAULT_PG_DATABASE: &str = "postgres";
 pub const DEFAULT_TEST_DATABASE: &str = "test";
 /// Login role created for an embedded instance.
 pub const DEFAULT_ROLE: &str = "anydb";
-/// Interval between retention prunes of the in-memory usage rollup.
-pub(crate) const USAGE_PRUNE_INTERVAL_MS: u64 = 60_000;
 
 /// Worker request forwarded to the Infra core.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -209,24 +198,16 @@ pub struct AnyDbInstance<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: 
   watch_dirty_li: Vec<VecDeque<(InvalidationKey, Tso)>>,
   /// Number of invalidation messages the Infra core published.
   invalidation_cnt: u64,
-  /// Worker sink of this instance's own usage ring.
-  usage_sink: UsageSink,
-  /// Collector that folds worker slices into the persistent usage rollup.
+  /// Collector that folds worker raw batches into durable hourly rows.
   usage_collector: UsageCollector,
-  /// Exact storage transitions emitted by committed business transactions.
-  storage_rx: StorageTransitionRx,
   /// TiKV-backed usage store of this instance.
   usage_store: TiKvUsageStore<B>,
-  /// Cross-engine usage rollup served by `/v1/usage`.
-  usage_rollup: Rc<RefCell<UsageRollup>>,
   /// Cancellation source bounding each usage flush.
   usage_abort: AbortSource,
   /// Cancellation source stopping the background advisory-lease renewal.
   advisory_abort: AbortSource,
   /// Cancellation source stopping the background index recovery task.
   ddl_abort: AbortSource,
-  /// Cancellation source stopping the background sidecar calibration task.
-  sidecar_abort: AbortSource,
   control_tx: MAsyncTx<mpsc::Ring<WorkerReq>>,
   control_rx: AsyncRx<mpsc::Ring<WorkerReq>>,
   /// Mandatory catalog CDC feed of the Infra core.
@@ -318,7 +299,6 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     // `/test` alongside the default org database.
     pinned(|| engine.ensure_database(org.org_id, DEFAULT_PG_DATABASE, role.role_id)).await?;
     pinned(|| engine.ensure_database(org.org_id, DEFAULT_TEST_DATABASE, role.role_id)).await?;
-    pinned(|| engine.init_default_cpu_groups()).await?;
     let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(DEFAULT_ORG))?;
     let default_auth = session_auth(&org, &database, &role);
     let default_bypass_rls = role.bypass_rls;
@@ -327,12 +307,12 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     let (usage_sender, usage_receiver) = channel_pair(USAGE_RING_CAP);
     let usage_sink = usage_sender.sink();
     engine.set_usage_sink(usage_sink.clone());
-    let (storage_tx, storage_rx) = mpmc::bounded_async::<StorageTransitionBatch>(USAGE_RING_CAP);
-    engine.set_storage_transition_tx(storage_tx);
     let cdc = CatalogFeed::open(&engine, cdc_start_ts, cdc_start_ts)?;
     let usage_store = engine.usage_store()?;
     let usage_abort = AbortSource::new();
-    let usage_collector = usage_receiver.into_billing_collector(engine.node_id.get());
+    let usage_collector = usage_receiver
+      .into_collector(engine.node_id.get())
+      .with_engine(EngineKind::Pg);
     let (control_tx, control_rx) = mpsc::bounded_async(CONTROL_RING_CAP);
     // Advisory leases outlive individual statements, so this core renews them
     // on the engine lifecycle instead of only at statement boundaries.
@@ -352,14 +332,6 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
         index_recovery::run(recovery_engine, recovery_stop)
       }));
     }
-    let sidecar_abort = AbortSource::new();
-    {
-      let sidecar_engine = Rc::clone(&engine);
-      let sidecar_stop = sidecar_abort.token();
-      spawn_local(pinned(|| {
-        sidecar_calibration::run(sidecar_engine, sidecar_stop)
-      }));
-    }
     Ok(Self {
       cfg: cfg.into_inner(),
       core_li,
@@ -371,15 +343,11 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       watch,
       watch_dirty_li,
       invalidation_cnt: 0,
-      usage_sink,
       usage_collector,
-      storage_rx,
       usage_store,
-      usage_rollup: Rc::new(RefCell::new(UsageRollup::new())),
       usage_abort,
       advisory_abort,
       ddl_abort,
-      sidecar_abort,
       control_tx,
       control_rx,
       cdc,
@@ -387,8 +355,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       gc_lease_epoch: 1,
       gc_ssi_cursor: infra::SsiGcCursor::default(),
       gc_maint: gc_maint::MaintCursorState::default(),
-      gc_owner_id: LeaseOwnerId::generate()
-        .map_err(|err| Error::Runtime(Box::new(err.to_string())))?,
+      gc_owner_id: engine.gc_lease_owner_id(),
       last_gc_ms: 0,
       shutdown: false,
       _guard: guard,
@@ -520,7 +487,6 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> Drop for AnyDbInstance<B, S, G> {
     self.usage_abort.abort();
     self.advisory_abort.abort();
     self.ddl_abort.abort();
-    self.sidecar_abort.abort();
     self.cdc.abort();
   }
 }

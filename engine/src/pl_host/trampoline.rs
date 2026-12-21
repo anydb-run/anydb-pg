@@ -5,7 +5,7 @@
 //! still nests `Future::poll` synchronously along the OS call stack. Driving
 //! sub-frames through [`RoutineTrampoline`] keeps every nested poll at O(1)
 //! native stack depth inside the caller's single `poll_fn` loop, preserving
-//! `CpuMeter::track` accounting, `Waker` propagation, and `MockRuntime` /
+//! `Waker` propagation and `MockRuntime` /
 //! `Waker::noop()` compatibility without spawning detached tasks.
 
 use core::{

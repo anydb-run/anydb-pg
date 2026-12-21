@@ -3,10 +3,9 @@
 use core::time::Duration;
 use std::rc::Rc;
 
-use anydb_base::{TimeoutBudget, UsageSlice};
 use anydb_kv::KvClient;
 use anydb_runtime::{Error, Result};
-use anydb_usage::{LocalUsageBatch, TiKvUsageStore, UsageCollector};
+use anydb_usage::{LocalUsageBatch, UsageCollector};
 use hio::{
   Either,
   chan::{AsyncTx, MAsyncRx, Mux, mpmc, spsc},
@@ -85,14 +84,13 @@ pub(super) fn spawn_local_usage_flusher<B: KvClient>(engine: Rc<EngineCtx<B>>, a
 pub(super) fn drain_usage_batch_mux(
   mux: &mut Mux<spsc::Ring<LocalUsageBatch>>,
   collector: &mut UsageCollector,
-  mut on_slice: impl FnMut(UsageSlice),
 ) {
   while !collector.backpressured() {
     match mux.try_recv() {
       Ok(batch) => {
-        let rejected = collector.ingest_local_batch(batch, &mut on_slice);
+        let rejected = collector.ingest_batch(batch);
         if rejected > 0 {
-          log::warn!("anydb: rejected {rejected} pre-aggregated local storage deltas");
+          log::warn!("anydb: rejected {rejected} pre-aggregated local usage deltas");
         }
       }
       Err(_) => break,
@@ -104,78 +102,51 @@ pub(super) fn drain_usage_batch_mux(
 pub(super) fn drain_usage_batch_mux_shutdown(
   mux: &mut Mux<spsc::Ring<LocalUsageBatch>>,
   collector: &mut UsageCollector,
-  mut on_slice: impl FnMut(UsageSlice),
 ) {
   while let Ok(batch) = mux.try_recv() {
-    let rejected = collector.ingest_local_batch(batch, &mut on_slice);
+    let rejected = collector.ingest_batch(batch);
     if rejected > 0 {
-      log::warn!("anydb: rejected {rejected} pre-aggregated local storage deltas on shutdown");
+      log::warn!("anydb: rejected {rejected} pre-aggregated local usage deltas on shutdown");
     }
   }
 }
 
 /// Borrowed handles drained together during Infra-core graceful shutdown.
-pub(super) struct ShutdownDrain<'a, B: KvClient + Clone + 'static> {
+pub(super) struct ShutdownDrain<'a> {
   pub(super) done_mux: &'a mut Mux<spsc::Ring<()>>,
   pub(super) usage_batch_mux: &'a mut Mux<spsc::Ring<LocalUsageBatch>>,
   pub(super) collector: &'a mut UsageCollector,
-  pub(super) usage_store: &'a TiKvUsageStore<B>,
-  pub(super) abort: &'a AbortToken,
   pub(super) done_cnt: &'a mut usize,
   pub(super) worker_cnt: usize,
 }
 
-/// Drains worker completion notices, usage slices, and local usage batches on shutdown.
-pub(super) async fn drain_shutdown_workers<B: KvClient + Clone + 'static>(
-  drain: ShutdownDrain<'_, B>,
-  mirror: &mut impl FnMut(UsageSlice),
-) -> bool {
+/// Drains worker completion notices and local usage batches on shutdown.
+pub(super) async fn drain_shutdown_workers(drain: ShutdownDrain<'_>) -> bool {
   let ShutdownDrain {
     done_mux,
     usage_batch_mux,
     collector,
-    usage_store,
-    abort,
     done_cnt,
     worker_cnt,
   } = drain;
   while *done_cnt < worker_cnt {
-    drain_usage_batch_mux_shutdown(usage_batch_mux, collector, &mut *mirror);
-    match select(
-      done_mux.recv_async(),
-      select(
-        usage_batch_mux.recv_async(),
-        collector.recv(TimeoutBudget::empty(), abort),
-      ),
-    )
-    .await
-    {
+    drain_usage_batch_mux_shutdown(usage_batch_mux, collector);
+    match select(done_mux.recv_async(), usage_batch_mux.recv_async()).await {
       Either::Left(Ok(())) => *done_cnt = done_cnt.saturating_add(1),
-      Either::Right(Either::Left(Ok(batch))) => {
-        let rejected = collector.ingest_local_batch(batch, &mut *mirror);
+      Either::Left(Err(_)) => return false,
+      Either::Right(Ok(batch)) => {
+        let rejected = collector.ingest_batch(batch);
         if rejected > 0 {
-          log::warn!("anydb: rejected {rejected} pre-aggregated local storage deltas on shutdown");
+          log::warn!("anydb: rejected {rejected} pre-aggregated local usage deltas on shutdown");
         }
       }
-      Either::Right(Either::Right(Ok(Some(slice)))) => {
-        mirror(slice);
-        collector.ingest(slice);
-      }
-      Either::Right(Either::Right(Ok(None))) if !collector.is_closed() => {
-        if collector
-          .flush_with(
-            usage_store,
-            super::usage_flush_budget(),
-            abort,
-            &mut *mirror,
-          )
-          .await
-          .is_err()
-        {
+      Either::Right(Err(_)) => {
+        // A closed mux cannot deliver more batches; keep waiting for done notices.
+        if let Err(_) = done_mux.recv_async().await {
           return false;
         }
+        *done_cnt = done_cnt.saturating_add(1);
       }
-      _ => return false,
     }
   }
   true

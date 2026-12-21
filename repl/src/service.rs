@@ -270,10 +270,26 @@ impl<B: ReplBackend + 'static> PgReplService<B> {
   /// Handles `READ_REPLICATION_SLOT`.
   async fn read_slot(&mut self, name: &str) -> Result<()> {
     let state = self.load_slot(name).await?;
+    let snapshot_name = if state.snapshot_ts == 0 {
+      None
+    } else {
+      let key = snapshot_key(self.cfg.org_id.get(), self.cfg.db_id.get(), name);
+      match self.backend.get(&key).await? {
+        Some(raw) => {
+          let record = SnapshotRecord::decode(&raw)?;
+          let now_ms = tso_physical_ms(self.backend.current_tso().await?);
+          record
+            .is_live(now_ms)
+            .then(|| state.name.clone().into_bytes())
+        }
+        None => None,
+      }
+    };
     self.row_li = vec![vec![
       Some(b"logical".to_vec()),
       Some(lsn_text(state.restart_lsn).into_bytes()),
       Some(self.cfg.timeline.to_string().into_bytes()),
+      snapshot_name,
     ]];
     Ok(())
   }
@@ -520,6 +536,7 @@ impl<B: ReplBackend + 'static> ReplHandlerSpi for PgReplService<B> {
             text_column("slot_type"),
             typed_column("restart_lsn", SqlType::PgLsn),
             typed_column("restart_tli", SqlType::Int4),
+            text_column("snapshot_name"),
           ],
           "READ_REPLICATION_SLOT",
         ))

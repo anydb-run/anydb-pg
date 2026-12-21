@@ -255,7 +255,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
       lock_timeout_ms: self.effective_timeout().lock_ms,
       abort,
       backend_pid: self.backend_pid(),
-      pending_sql_cpu_us: self.usage.accum.pending().sql_cpu_us,
       usage_snapshot: OnceCell::new(),
       effect: Rc::clone(&eval_effect),
       stale_schema: Cell::new(false),

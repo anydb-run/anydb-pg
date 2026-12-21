@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use anydb_admin_core::{
-  AdminIdentity, FrozenAdminSpi, GroupAdminSpi, MutationCommit, OrgAdminSpi, TiKvAdminPlane,
+  AdminIdentity, FrozenAdminSpi, MutationCommit, OrgAdminSpi, TiKvAdminPlane,
   UserAdminSpi,
   spi::{DbCreateReq, UserBindReq, UserRotateReq},
 };
@@ -30,10 +30,7 @@ use super::{
     eval_expr_pair_li, eval_insert_row, find_col, insert_shape, project_returning, require_col,
     resolve_admin_relation, returning_col_li, update_shape,
   },
-  dml_billing::{
-    exec_bill_update, exec_bill_write, exec_payment_update, exec_payment_write, exec_usage_update,
-    exec_usage_write,
-  },
+  dml_billing::{exec_usage_update, exec_usage_write},
 };
 use crate::sql::{EmbedSqlSession, util};
 
@@ -153,12 +150,8 @@ fn insert_allowed(table: &str) -> &'static [&'static str] {
     ],
     "org_user" => &["org_id", "name", "dedicated_db"],
     "db_grant" => &["org_id", "db_id", "user_id"],
-    "cpu_group" => &["group_id", "cpu_ms"],
-    "org_cpu_group" => &["org_id", "group_id"],
-    "user_cpu_group" => &["org_id", "user_id", "group_id"],
     "account_frozen" => &["login", "frozen", "org_id"],
     "usage" => &["org_id", "month", "user_id", "field", "value"],
-    "bill" | "payment" => &["org_id", "month", "field", "value"],
     _ => &[],
   }
 }
@@ -167,8 +160,7 @@ fn update_allowed(table: &str) -> &'static [&'static str] {
   match table {
     "org" => &["status"],
     "org_user" => &["enabled", "role_id", "password", "verifier", "engine"],
-    "cpu_group" => &["cpu_ms"],
-    "usage" | "bill" | "payment" => &["value"],
+    "usage" => &["value"],
     _ => &[],
   }
 }
@@ -177,13 +169,9 @@ fn where_allowed(table: &str) -> &'static [&'static str] {
   match table {
     "org" => &["org_id", "source", "binding"],
     "org_user" => &["user_id", "org_id"],
-    "cpu_group" => &["group_id"],
-    "org_cpu_group" => &["org_id", "group_id"],
-    "user_cpu_group" => &["org_id", "user_id", "group_id"],
     "db_grant" => &["org_id", "db_id", "user_id"],
     "account_frozen" => &["login", "org_id"],
     "usage" => &["org_id", "month", "user_id", "field"],
-    "bill" | "payment" => &["org_id", "month", "field"],
     _ => &[],
   }
 }
@@ -257,24 +245,6 @@ fn validate_where_shape(spec: &RelationSpec, table: &str, where_li: &[ExprPair])
         "WHERE anydb.org_user requires user_id",
       ));
     }
-    "cpu_group" if !has("group_id") => {
-      return Err(pg_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
-        "WHERE anydb.cpu_group requires group_id",
-      ));
-    }
-    "org_cpu_group" if !(has("org_id") && has("group_id")) => {
-      return Err(pg_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
-        "WHERE anydb.org_cpu_group requires org_id and group_id",
-      ));
-    }
-    "user_cpu_group" if !(has("user_id") && has("group_id")) => {
-      return Err(pg_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
-        "WHERE anydb.user_cpu_group requires user_id and group_id",
-      ));
-    }
     "db_grant" if !(has("db_id") && has("user_id")) => {
       return Err(pg_error(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -287,7 +257,7 @@ fn validate_where_shape(spec: &RelationSpec, table: &str, where_li: &[ExprPair])
         "WHERE anydb.account_frozen requires login",
       ));
     }
-    "usage" | "bill" | "payment" if !(has("org_id") && has("month") && has("field")) => {
+    "usage" if !(has("org_id") && has("month") && has("field")) => {
       return Err(pg_error(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
         format!("WHERE anydb.{table} requires org_id, month and field"),
@@ -387,25 +357,13 @@ fn analyze_update(
         ));
       }
     }
-    "cpu_group" if !has_set("cpu_ms") => {
-      return Err(pg_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
-        "UPDATE anydb.cpu_group requires SET cpu_ms",
-      ));
-    }
-    "user_cpu_group" => {
-      return Err(pg_error(
-        SQLSTATE_FEATURE_NOT_SUPPORTED,
-        "UPDATE anydb.user_cpu_group is not supported; use DELETE + INSERT",
-      ));
-    }
-    "usage" | "bill" | "payment" if !has_set("value") => {
+    "usage" if !has_set("value") => {
       return Err(pg_error(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
         format!("UPDATE anydb.{table} requires SET value"),
       ));
     }
-    "org" | "cpu_group" | "usage" | "bill" | "payment" => {}
+    "org" | "usage" => {}
     _ => {
       return Err(pg_error(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -429,7 +387,7 @@ fn analyze_delete(
   let where_li = delete_where_shape(parsed, del)?;
   if !matches!(
     table,
-    "db_grant" | "cpu_group" | "org_cpu_group" | "user_cpu_group" | "account_frozen"
+    "db_grant" | "account_frozen"
   ) {
     return Err(pg_error(
       SQLSTATE_FEATURE_NOT_SUPPORTED,

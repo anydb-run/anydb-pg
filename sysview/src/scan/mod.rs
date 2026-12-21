@@ -47,7 +47,6 @@ use crate::{
     OBJ_ACL_SEQUENCE, OBJ_ACL_VIEW, ReplicationMeta, RoutineMeta, SessionAuth, TriggerMeta,
     UsageBucket, UsageCounter, UsageSnapshot, schema_pg_oid,
   },
-  usage,
 };
 
 /// Host callback reserving values for queued sequence requests.

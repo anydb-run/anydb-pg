@@ -347,7 +347,7 @@ fn anydb_usage_write_validates_receipt_and_pending_semantics() -> TestResult {
 
     let month = 202504_u32;
     let mid_ms = 1_744_600_000_000_u64;
-    let reading = UsageReading::from_cumulative(mid_ms, 500_000, 4096, 86_400_000);
+    let reading = UsageReading::from_cumulative(mid_ms, 500_000, 4_096, 86_400_000);
     let field_a = format!("pg:{db_a_raw}");
     let field_b = format!("pg:{db_b_raw}");
 

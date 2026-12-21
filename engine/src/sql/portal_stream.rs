@@ -150,7 +150,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
     };
     let gin_pushdown_ok = !explicit && self.engine.tier2.gin_snapshot_ready(stmt_read_ts);
     let backend_pid = self.backend_pid();
-    let pending_sql_cpu_us = self.usage.accum.pending().sql_cpu_us;
     let eval_effect = Rc::new(RefCell::new(EvalEffect::default()));
     eval_effect
       .borrow_mut()
@@ -183,7 +182,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
         lock_timeout_ms: self.effective_timeout().lock_ms,
         abort,
         backend_pid,
-        pending_sql_cpu_us,
         usage_snapshot: OnceCell::new(),
         effect: Rc::clone(&eval_effect),
         stale_schema: Cell::new(false),
@@ -267,7 +265,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       };
       match chunk_res {
         Ok(Some(chunk)) => {
-          cpu::checkpoint().map_err(diag::cpu_diag)?;
+          diag::check_deadline(budget)?;
           chunk_li.push(chunk);
         }
         Ok(None) => break,
@@ -281,7 +279,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         }
       }
     }
-    cpu::checkpoint().map_err(diag::cpu_diag)?;
+    diag::check_deadline(budget)?;
     let row_cnt: usize = chunk_li.iter().map(DataChunk::row_len).sum();
     stream.row_cnt = stream.row_cnt.saturating_add(row_cnt);
     Ok(StreamPull {
@@ -482,12 +480,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         None => bound.param_span_li.push(None),
       }
     }
-    if let Err(err) = cpu::checkpoint() {
-      pinned(|| self.close_portal(portal)).await?;
-      return Err(diag::cpu_diag(err));
-    }
     bound.row_off = 0;
-    bound.cpu = None;
     let prev_stream = bound.stream.take();
     bound.cache = None;
     if let Some(stream) = prev_stream {

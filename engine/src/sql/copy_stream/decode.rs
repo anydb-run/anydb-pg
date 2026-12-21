@@ -40,9 +40,6 @@ impl CopyInDecoder {
       error: None,
       stream: None,
       owns_txn,
-      worker_cpu_used: Rc::new(Cell::new(0)),
-      worker_cpu_reported: 0,
-      pending_worker_meter: None,
     }
   }
 
@@ -64,31 +61,6 @@ impl CopyInDecoder {
   /// Takes the live insert worker out.
   pub(crate) fn take_stream(&mut self) -> Option<CopyInStream> {
     self.stream.take()
-  }
-
-  /// Shares the cumulative worker CPU counter of this stream.
-  pub(crate) fn worker_cpu_rc(&self) -> Rc<Cell<u64>> {
-    Rc::clone(&self.worker_cpu_used)
-  }
-
-  /// Primes the statement meter a not-yet-started worker will inherit.
-  pub(crate) fn prime_worker_meter(&mut self, meter: CpuMeter) {
-    if self.stream.is_none() {
-      self.pending_worker_meter = Some(meter);
-    }
-  }
-
-  /// Takes the primed worker meter when the worker starts.
-  pub(crate) fn take_worker_meter(&mut self) -> Option<CpuMeter> {
-    self.pending_worker_meter.take()
-  }
-
-  /// Returns worker CPU nanoseconds not yet reported to the session meter.
-  pub(crate) fn take_worker_cpu_ns(&mut self) -> u64 {
-    let used = self.worker_cpu_used.get();
-    let delta = used.saturating_sub(self.worker_cpu_reported);
-    self.worker_cpu_reported = used;
-    delta
   }
 
   /// Whether the current stream owns an autocommit transaction.

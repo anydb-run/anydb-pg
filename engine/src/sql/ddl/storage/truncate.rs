@@ -1,5 +1,6 @@
 //! TRUNCATE target resolution, physical swap and extension rebinding.
 
+use anydb_exec::AnalyzeResp;
 use anydb_kv::KvClient;
 use anydb_pg_sysview::SetvalRequest;
 
@@ -17,19 +18,97 @@ use crate::{
 /// Synthetic snapshot-row namespace of one table's pending truncate flags.
 const TRUNCATE_MARKER_PREFIX: &str = "__anydb_truncate__";
 
-/// Raw catalog key carrying the latest truncate flags of one logical table.
-pub(crate) fn truncate_marker_key(org_id: u64, db_id: u64, table_id: u64) -> Vec<u8> {
+/// Number of recent truncate markers retained per table.
+const TRUNCATE_MARKER_KEEP: u64 = 4;
+
+/// Raw catalog key carrying the truncate flags of one table version.
+pub(crate) fn truncate_marker_key(
+  org_id: u64,
+  db_id: u64,
+  table_id: u64,
+  table_version: u64,
+) -> Vec<u8> {
   anydb_catalog::repl_snapshot_key(
     org_id,
     db_id,
-    &format!("{TRUNCATE_MARKER_PREFIX}{table_id}"),
+    &format!("{TRUNCATE_MARKER_PREFIX}{table_id}:{table_version:020}"),
   )
 }
 
-/// Encodes the cascade and restart-identity flags of one truncate.
-pub(crate) fn encode_truncate_marker(cascade: bool, restart_identity: bool) -> [u8; 2] {
+/// Encodes the cascade/restart flags together with the table version and wall time.
+pub(crate) fn encode_truncate_marker(
+  cascade: bool,
+  restart_identity: bool,
+  table_version: u64,
+  time_ms: u64,
+) -> Vec<u8> {
   let flags = u8::from(cascade) | (u8::from(restart_identity) << 1);
-  [1, flags]
+  let mut out = Vec::with_capacity(18);
+  out.push(1);
+  out.push(flags);
+  out.extend_from_slice(&table_version.to_be_bytes());
+  out.extend_from_slice(&time_ms.to_be_bytes());
+  out
+}
+
+/// Deletes truncate markers that fell outside the retained version window.
+async fn prune_truncate_markers<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  table_id: u64,
+  new_version: u64,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let prefix = anydb_catalog::repl_snapshot_key(
+    auth.org_id.get(),
+    auth.db_id.get(),
+    &format!("{TRUNCATE_MARKER_PREFIX}{table_id}:"),
+  );
+  let (begin, end) = anydb_base::KeyRange::prefix_range(&prefix).to_kv_bounds();
+  let ts = engine
+    .catalog
+    .kv
+    .backend()
+    .tso()
+    .await
+    .map_err(store_diag)?;
+  let mut cursor = begin;
+  let mut stale_li = Vec::new();
+  loop {
+    let (pair_li, next) = engine
+      .catalog
+      .kv
+      .scan_page_at(cursor, end.clone(), ts, 64, budget)
+      .await
+      .map_err(store_diag)?;
+    for (key, _) in pair_li {
+      let Some(raw) = key.get(prefix.len()..) else {
+        continue;
+      };
+      let Ok(version) = core::str::from_utf8(raw).unwrap_or("").parse::<u64>() else {
+        continue;
+      };
+      if version.saturating_add(TRUNCATE_MARKER_KEEP) <= new_version {
+        stale_li.push(key);
+      }
+    }
+    let Some(next) = next else {
+      break;
+    };
+    if next >= end {
+      break;
+    }
+    cursor = next;
+  }
+  if !stale_li.is_empty() {
+    engine
+      .catalog
+      .kv
+      .delete_raw_li(&stale_li, budget)
+      .await
+      .map_err(store_diag)?;
+  }
+  Ok(())
 }
 
 /// One logical relation participating in a `TRUNCATE` target set.
@@ -348,15 +427,25 @@ pub(crate) async fn exec_truncate<B: KvClient>(
     .ddl_executor()
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   let mut updated_meta_li = Vec::with_capacity(exec_li.len());
-  let marker = encode_truncate_marker(trunc.cascade, trunc.restart_identity);
   for meta in exec_li {
     let old_meta = meta.clone();
-    // Publish the truncate flags before the descriptor swap so a publisher
-    // observing the new physical identity never races the marker write.
+    let purge_plan = engine
+      .prepare_partition_child_shared_purge(auth, &meta, budget)
+      .await?;
+    let expected_version = old_meta.table_version.saturating_add(1);
+    let marker = encode_truncate_marker(
+      trunc.cascade,
+      trunc.restart_identity,
+      expected_version,
+      unix_now_ms(),
+    );
+    // Publish the versioned truncate flags before the descriptor swap so a
+    // publisher observing the new table version never races the marker write.
     let marker_key = truncate_marker_key(
       auth.org_id.get(),
       auth.db_id.get(),
       meta.table_id.get(),
+      expected_version,
     );
     engine
       .catalog
@@ -368,10 +457,61 @@ pub(crate) async fn exec_truncate<B: KvClient>(
       .truncate_table(&meta, budget)
       .await
       .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+    if outcome.table_version != expected_version {
+      let actual_key = truncate_marker_key(
+        auth.org_id.get(),
+        auth.db_id.get(),
+        meta.table_id.get(),
+        outcome.table_version,
+      );
+      engine
+        .catalog
+        .kv
+        .put_raw(&actual_key, &marker, budget)
+        .await
+        .map_err(store_diag)?;
+      engine
+        .catalog
+        .kv
+        .delete_raw_li(&[marker_key], budget)
+        .await
+        .map_err(store_diag)?;
+    }
+    if let Err(err) = prune_truncate_markers(
+      engine,
+      auth,
+      meta.table_id.get(),
+      outcome.table_version,
+      budget,
+    )
+    .await
+    {
+      log::debug!("stale truncate marker cleanup failed: {err}");
+    }
+    if let Some((root_id, handle_li)) = purge_plan {
+      engine
+        .purge_partition_child_shared_indexes(auth, root_id, &handle_li, budget)
+        .await?;
+    }
     engine
       .delete_table_storage_usage(&old_meta, auth, outcome.commit_ts, budget)
       .await
       .map_err(store_diag)?;
+    // The descriptor swap has committed: remove statistics keyed by the
+    // retired physical identity and evict any local cached generation.
+    AnalyzeResp::delete_table_stats(
+      &engine.catalog.kv,
+      auth.org_id,
+      auth.db_id,
+      old_meta.phys_table_id,
+      budget,
+    )
+    .await
+    .map_err(store_diag)?;
+    engine
+      .catalog
+      .stats_cache
+      .evict_phys_table(auth.org_id, auth.db_id, old_meta.phys_table_id);
     let mut next_meta = meta;
     next_meta.table_version = outcome.table_version;
     if let Some(new_phys) = outcome.new_phys_table_id {
@@ -522,6 +662,18 @@ pub(crate) fn rebind_ext_after_truncate<B: KvClient>(
   meta: &TableMeta,
 ) -> PgResult<()> {
   let tid = meta.table_id.get();
+  if engine
+    .tier2
+    .parent_of_child(auth.org_id, auth.db_id, meta.table_id)
+    .is_some()
+  {
+    // A partition child only owns transient aliases pointing at the parent
+    // prefix; its physical swap must not re-point them at the new child
+    // physical space. The next child DML recreates them from the parent.
+    engine.tier2.drop_table_gin(tid);
+    engine.tier2.drop_table_hnsw(tid);
+    return Ok(());
+  }
   let gin_li = engine.tier2.gin_snapshot_li_for_table(tid);
   let hnsw_li = engine.tier2.hnsw_snapshot_li_for_table(tid);
   if gin_li.is_empty() && hnsw_li.is_empty() {
@@ -572,6 +724,24 @@ pub(crate) fn rebind_ext_after_truncate<B: KvClient>(
       index_name: hnsw.index_name,
       index,
     });
+  }
+  if engine
+    .tier2
+    .is_partitioned(meta.org_id, meta.db_id, meta.table_id)
+  {
+    let mut stack = engine
+      .tier2
+      .partition_child_li(meta.org_id, meta.db_id, meta.table_id);
+    while let Some(route) = stack.pop() {
+      let child_id = TableId::new(route.table_id);
+      engine.tier2.drop_table_gin(child_id.get());
+      engine.tier2.drop_table_hnsw(child_id.get());
+      stack.extend(
+        engine
+          .tier2
+          .partition_child_li(meta.org_id, meta.db_id, child_id),
+      );
+    }
   }
   Ok(())
 }

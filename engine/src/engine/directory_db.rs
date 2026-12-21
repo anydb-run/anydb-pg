@@ -6,6 +6,48 @@ use super::*;
 use crate::catalog_store::LoadedSchema;
 
 impl OrgCatalog {
+  /// Replaces the subscription rows of one resident database generation.
+  ///
+  /// Returns `false` when the database is not resident, so a CDC reconcile
+  /// never creates an empty catalog domain just to publish subscriptions.
+  pub(crate) fn replace_subscriptions(
+    &mut self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    entry_li: &[SubscriptionEntry],
+  ) -> bool {
+    let Some(domain) = self.db_map.get_mut(&(org_id, db_id)) else {
+      return false;
+    };
+    domain.subscription_map.clear();
+    for entry in entry_li {
+      domain
+        .subscription_map
+        .insert(LocalHipStr::from(entry.name.as_str()), entry.clone());
+    }
+    true
+  }
+
+  /// Whether one subscription generation is still present and enabled.
+  ///
+  /// The inbound worker checks this before every replicated write so a local
+  /// or reloaded directory generation that dropped or disabled `pg_oid` never
+  /// receives late rows from an obsolete connection.
+  #[must_use]
+  pub(crate) fn subscription_enabled_by_oid(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    pg_oid: u32,
+  ) -> bool {
+    self.domain(org_id, db_id).is_some_and(|domain| {
+      domain
+        .subscription_map
+        .values()
+        .any(|entry| entry.pg_oid == pg_oid && entry.enabled)
+    })
+  }
+
   /// Replaces every object of one database from a fresh lazy load.
   ///
   /// Rows of sibling databases are never touched, so a scoped reload of

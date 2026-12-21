@@ -1,5 +1,8 @@
 //! Full-text GIN and KV HNSW index registry.
 
+use std::rc::Rc;
+
+use anydb_fts::Error as FtsError;
 use anydb_kv::KvClient;
 
 use super::*;
@@ -48,8 +51,14 @@ fn build_gin_entry(spec: GinSpec) -> Result<(GinKey, GinEntry), String> {
 /// Builds one HNSW registry entry from its prepared index instance.
 fn build_hnsw_entry<B: KvClient>(req: HnswBuiltReq<B>) -> (GinKey, HnswEntry<B>) {
   let key = (req.table_id, req.index_id);
+  let (phys_table_id, scope_id) = {
+    let spec = req.index.spec();
+    (spec.phys_table_id, spec.scope_id)
+  };
   let entry = HnswEntry {
-    index: req.index,
+    index: Rc::new(hio_sync::Mutex::new(req.index)),
+    phys_table_id,
+    scope_id,
     col_id: req.col_id,
     metric: req.metric,
     index_name: req.index_name,
@@ -369,8 +378,8 @@ impl<B: KvClient> Tier2State<B> {
       .map(|((tid, index_id), entry)| HnswEntrySnapshot {
         table_id: *tid,
         index_id: *index_id,
-        phys_table_id: entry.index.spec().phys_table_id,
-        scope_id: entry.index.spec().scope_id,
+        phys_table_id: entry.phys_table_id,
+        scope_id: entry.scope_id,
         col_id: entry.col_id,
         metric: entry.metric,
         index_name: entry.index_name.clone(),
@@ -607,7 +616,7 @@ impl<B: KvClient> Tier2State<B> {
     alloc: &impl GinDocAlloc,
     ctx: GinWriteCtx,
     op_li: Vec<GinOp>,
-  ) -> Result<(), String> {
+  ) -> Result<(), FtsError> {
     let write = GinWriteKey::new(
       GinDocKey::new(ctx.org_id, ctx.db_id),
       ctx.tso_ms,
@@ -649,8 +658,7 @@ impl<B: KvClient> Tier2State<B> {
             entry
               .gin
               .insert(store, alloc, write, &handle, &vector)
-              .await
-              .map_err(|err| err.to_string())?;
+              .await?;
           }
         }
         GinOp::Delete { table_id, handle } => {
@@ -665,8 +673,7 @@ impl<B: KvClient> Tier2State<B> {
           for gin in gin_li {
             gin
               .delete_at(store, &handle, ctx.tso_ms, ctx.budget)
-              .await
-              .map_err(|err| err.to_string())?;
+              .await?;
           }
         }
       }
@@ -682,7 +689,7 @@ impl<B: KvClient> Tier2State<B> {
     col_id: ColId,
     query: &TsQuery,
     budget: TimeoutBudget,
-  ) -> Option<Result<Vec<Handle>, String>> {
+  ) -> Result<Option<Vec<Handle>>, FtsError> {
     self
       .gin_search_cfg(
         store,
@@ -702,7 +709,7 @@ impl<B: KvClient> Tier2State<B> {
     &self,
     store: &mut impl GinStore,
     req: GinSearchReq<'_>,
-  ) -> Option<Result<Vec<Handle>, String>> {
+  ) -> Result<Option<Vec<Handle>>, FtsError> {
     let GinSearchReq {
       table_id,
       col_id,
@@ -721,12 +728,11 @@ impl<B: KvClient> Tier2State<B> {
         })
         .map(|(_, entry)| Rc::clone(&entry.gin))
     };
-    let gin = gin?;
-    Some(
-      gin
-        .search_handle_li(store, query, budget)
-        .await
-        .map_err(|err| err.to_string()),
-    )
+    let Some(gin) = gin else {
+      return Ok(None);
+    };
+    Ok(Some(
+      gin.search_handle_li(store, query, budget).await?,
+    ))
   }
 }

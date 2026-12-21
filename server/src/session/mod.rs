@@ -9,9 +9,7 @@
 use core::{mem::take, pin::pin, slice, time::Duration};
 use std::{borrow::Cow, cell::Cell, rc::Rc, time::Instant};
 
-use anydb_base::{
-  Oid, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutBudget, TimeoutKind, cpu::CpuMeter,
-};
+use anydb_base::{Oid, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutBudget, TimeoutKind};
 use anydb_engine_spi::{IdleParkReq, SessionIdentity};
 use anydb_net::CancelRegistry;
 use anydb_pg_err::{
@@ -55,7 +53,7 @@ const BUF_HIGH_WATER: usize = 256 * 1024;
 const BUF_LOW_WATER: usize = 64 * 1024;
 
 /// One active PostgreSQL session.
-pub struct ActiveSession<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> {
+pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
   /// Negotiated transport.
   conn: Conn,
   /// Immutable authentication facts shared with the idle overlay.
@@ -114,7 +112,6 @@ mod copy;
 mod extended;
 mod finish;
 mod frame;
-pub mod meter;
 mod repl;
 pub(crate) mod seed;
 mod simple;
@@ -122,7 +119,6 @@ pub(crate) mod text;
 pub(crate) mod wire_mode;
 
 use frame::BatchEnd;
-use meter::WireCpuSpi;
 use seed::{ActiveCancel, Control, LoopEnd, ReadOut, ReadWait, RunEnd, SessionSeed, pinned};
 use text::{
   PREP_CAP, is_set_local, output_syncs_guc, prep_upsert, send_field_list, send_show_description,
@@ -177,7 +173,7 @@ fn rearm_registration(
   cancel.token = reregister(registry, pid, conn_epoch, proto_ver, cancel.secret);
 }
 
-impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Builds a session after authentication.
   #[must_use]
   pub fn new(seed: SessionSeed<S, R>) -> Self {
@@ -281,9 +277,8 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// the session must close the connection.
   #[doc(hidden)]
   pub async fn dispatch_frame(&mut self, tag: u8, body: &[u8]) -> Result<bool> {
-    let mut meter = CpuMeter::new(None);
     Ok(matches!(
-      self.handle_frame_bytes(tag, body, &mut meter).await?,
+      self.handle_frame_bytes(tag, body).await?,
       Control::Close
     ))
   }
@@ -448,48 +443,14 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       match self.read_frame().await? {
         ReadOut::Frame(tag) => {
           self.resumed = false;
-          // Meter frame decode, backend encoding and the real write CPU.
-          // Waiting for socket readiness consumes no thread CPU, so the same
-          // meter never charges network wait.
-          let (batch_end, exhausted) =
+          let batch_end =
             if tag == b'X' || (self.mode.skip_until_sync() && matches!(tag, b'S' | b'H')) {
-              let mut meter = CpuMeter::new(None);
-              let control = self.serve_frame(tag, &mut meter).await?;
-              (BatchEnd::Done(control), false)
+              BatchEnd::Done(self.serve_frame(tag).await?)
             } else if self.mode.skip_until_sync() {
-              (BatchEnd::Done(Control::Continue), false)
+              BatchEnd::Done(Control::Continue)
             } else {
-              match self.session.begin_wire_meter().await {
-                Ok(mut meter) => {
-                  let served = self.serve_wire_batch(tag, &mut meter).await;
-                  let exhausted = self.session.finish_wire_meter(meter);
-                  (served?, exhausted)
-                }
-                Err(diag) => {
-                  self.sync_txn();
-                  if self.txn == TransactionStatus::Idle {
-                    self.portal_stmt.clear();
-                  }
-                  let control = if tag == b'S' {
-                    let _ = self.mode.take_sync();
-                    encode::send_error(&mut self.conn, &diag)?;
-                    encode::send_ready(&mut self.conn, self.txn)?;
-                    Control::StopBatch
-                  } else {
-                    self.fail_frame(tag, *diag).await?
-                  };
-                  if self.conn.stream.buffered_in() == 0 {
-                    self.conn.flush().await?;
-                  }
-                  (BatchEnd::Done(control), false)
-                }
-              }
+              self.serve_wire_batch(tag).await?
             };
-          if exhausted {
-            // Already encoded replies are flushed before this return, so
-            // committed results stay visible while later writes stop.
-            return Ok(LoopEnd::Closed);
-          }
           // Idle-in-transaction time is measured from the end of the response,
           // not from the moment the request arrived. Skip the clock read when
           // neither idle timeout is configured.

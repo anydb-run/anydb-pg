@@ -220,7 +220,28 @@ pub(super) fn validate_partition_boundary<B: KvClient>(
       })
       .collect();
     let (routed_meta, _) = resolve_target_partition(bridge, &parent_meta, &pair_li)?;
-    if routed_meta.phys_table_id != table.phys_table_id {
+    // A nested intermediate partition has its own descriptor, so the routed
+    // leaf is a descendant rather than the same physical table.
+    let mut routed_id = routed_meta.table_id;
+    let mut in_target_subtree = routed_id == table.table_id;
+    let mut hops = 0_u32;
+    while !in_target_subtree && hops < 64 {
+      hops = hops.saturating_add(1);
+      let Some(ancestor_id) =
+        bridge
+          .engine
+          .tier2
+          .parent_of_child(bridge.auth.org_id, bridge.auth.db_id, routed_id)
+      else {
+        break;
+      };
+      if ancestor_id == table.table_id {
+        in_target_subtree = true;
+        break;
+      }
+      routed_id = ancestor_id;
+    }
+    if !in_target_subtree {
       return Err(Box::new(
         PgDiag::new(
           SQLSTATE_CHECK_VIOLATION,

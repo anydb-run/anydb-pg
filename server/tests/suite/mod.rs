@@ -16,5 +16,4 @@ mod shutdown;
 mod startup;
 mod timeout;
 mod tls;
-mod wire_meter_err;
 mod zero_alloc;

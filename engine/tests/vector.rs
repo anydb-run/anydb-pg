@@ -40,6 +40,9 @@ mod r11p16_hnsw_marker_sync;
 #[path = "vector/r8p2_vector_key.rs"]
 mod r8p2_vector_key;
 #[cfg(feature = "pgvector")]
+#[path = "vector/r31p07_hnsw_concurrent_dml.rs"]
+mod r31p07_hnsw_concurrent_dml;
+#[cfg(feature = "pgvector")]
 #[path = "vector/r8p6_index_descriptor.rs"]
 mod r8p6_index_descriptor;
 mod support;

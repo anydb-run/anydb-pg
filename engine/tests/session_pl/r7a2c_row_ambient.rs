@@ -3,7 +3,6 @@
 use core::cell::RefCell;
 use std::{
   error,
-  num::NonZeroU32,
   rc::Rc,
   time::{Duration, Instant},
 };
@@ -107,11 +106,6 @@ async fn run_sql(
     .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 
-fn set_limit(engine: &Rc<anydb_pg_engine::EngineCtx<MockTiKvClient>>, ms: u32) {
-  engine
-    .cpu_policy()
-    .set_default(NonZeroU32::new(ms).unwrap());
-}
 
 fn expired_budget() -> TimeoutBudget {
   let past = Instant::now() - Duration::from_millis(1);
@@ -135,7 +129,6 @@ fn row_expressions_observe_cancel_and_statement_timeout() -> TestResult {
     let source = AbortSource::new();
     let token = source.token();
     let budget = TimeoutBudget::empty();
-    set_limit(&engine, 5_000);
     for sql_text in [
       "CREATE EXTENSION row_probe_ext",
       "CREATE FUNCTION row_noop() RETURNS trigger LANGUAGE plpgsql AS $$ \
@@ -220,7 +213,6 @@ fn row_expressions_observe_cancel_and_statement_timeout() -> TestResult {
         "{sql_text}: {err:?}"
       );
     }
-    set_limit(&engine, 5_000);
     run_sql(&mut session, "SELECT 1", budget, &token).await?;
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
@@ -228,11 +220,10 @@ fn row_expressions_observe_cancel_and_statement_timeout() -> TestResult {
 }
 
 async fn setup_ambient_tables(
-  engine: &Rc<anydb_pg_engine::EngineCtx<MockTiKvClient>>,
+  _engine: &Rc<anydb_pg_engine::EngineCtx<MockTiKvClient>>,
   session: &mut EmbedSqlSession<MockTiKvClient>,
   token: &AbortToken,
 ) -> TestResult {
-  set_limit(engine, 5_000);
   let budget = TimeoutBudget::empty();
   for sql_text in [
     "CREATE TABLE ambient_src (id int8)",

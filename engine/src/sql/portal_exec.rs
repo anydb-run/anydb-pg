@@ -18,12 +18,6 @@ struct StreamOutMeta<'a> {
   tag: String,
 }
 
-/// Statement CPU meter and usage baseline carried through one portal execution.
-struct PortalRunMeter {
-  meter: CpuMeter,
-  before: u64,
-}
-
 /// Prepared metadata shared by fast and slow portal execution arms.
 struct PortalExecCtx<'a> {
   portal: &'a str,
@@ -40,27 +34,6 @@ struct PortalColMeta<'a> {
   name_li: &'a mut Rc<Vec<String>>,
   ty_li: &'a mut Rc<Vec<SqlType>>,
   tymod_li: &'a mut Rc<Vec<i32>>,
-}
-
-/// Run outcome returned by the single metered portal execution future.
-enum PortalRunErr {
-  Prep(Box<PgDiag>),
-  Run(Box<PgDiag>),
-}
-
-/// CPU-metered outcome of [`EmbedSqlSession::run_portal`].
-type PortalRunOut = anydb_base::Result<PgResult<(usize, usize, bool)>>;
-
-/// Failed portal preparation facts passed to the cold cleanup helper.
-struct PortalPrepFail<'a, B: KvClient> {
-  engine: &'a Rc<EngineCtx<B>>,
-  portal: &'a str,
-  session_pid: u32,
-  timeout: TimeoutBudget,
-  meter: CpuMeter,
-  before: u64,
-  resumed: bool,
-  diag: Box<PgDiag>,
 }
 
 impl<B: KvClient> EmbedSqlSession<B> {
@@ -87,15 +60,27 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let Some(&stmt_id) = parsed.stmt_li.first() else {
       return Ok(());
     };
-    if let Err(diag) = pinned(|| self.acquire_statement_table_locks(&parsed, stmt_id, budget)).await
-    {
+    // An implicit extended pipeline marks the session in-transaction before
+    // the first statement. Read-only statements still use the zero-TSO
+    // autocommit conflict check so the point-select fast path stays zero-TSO.
+    let implicit_read = self.txn.state == TransactionStatus::InTransaction
+      && !self.txn.explicit
+      && self.txn.shared.is_none()
+      && !ast_writes(&parsed, stmt_id);
+    if implicit_read {
+      self.txn.state = TransactionStatus::Idle;
+    }
+    let acquired = pinned(|| self.acquire_statement_table_locks(&parsed, stmt_id, budget)).await;
+    if implicit_read {
+      self.txn.state = TransactionStatus::InTransaction;
+    }
+    if let Err(diag) = acquired {
       if self.txn.state == TransactionStatus::InTransaction {
         let _ = pinned(|| self.abort_statement()).await;
       }
       return Err(diag);
     }
     if self.txn.state == TransactionStatus::Idle
-      && ast_writes(&parsed, stmt_id)
       && !matches!(parsed.stmt(stmt_id), Stmt::Copy(_))
       && let Err(diag) = pinned(|| self.guard_statement_table_locks(budget)).await
     {
@@ -283,34 +268,20 @@ impl<B: KvClient> EmbedSqlSession<B> {
     Ok(cache)
   }
 
-  /// Finishes one metered portal run after [`Self::run_portal`] completes.
+  /// Finishes one portal run after [`Self::run_portal`] completes.
   async fn finish_portal_run<'s>(
     &'s mut self,
     portal: &str,
-    run: PortalRunMeter,
-    result: PortalRunOut,
+    result: PgResult<(usize, usize, bool)>,
   ) -> PgResult<ExecOutput<'s>> {
-    let PortalRunMeter { meter, before } = run;
-    let result = self.finish_cpu(&meter, before, result);
-    if let Err(err) = meter.check() && !matches!(result, Ok((_, _, false))) {
-      self.plan.active_portal.replace(None);
-      pinned(|| self.close_portal(portal)).await?;
-      if self.txn.state == TransactionStatus::InTransaction {
-        self.txn.state = TransactionStatus::FailedTransaction;
-      }
-      return result.and(Err(diag::cpu_diag(err)));
-    }
+    self.note_statement_done();
     let (offset, end, suspended) = match result {
       Ok(range) => range,
-      Err(diag) => { self.plan.active_portal.replace(None); return Err(diag); }
+      Err(diag) => {
+        self.plan.active_portal.replace(None);
+        return Err(diag);
+      }
     };
-    let copy_pending = self.plan.portal.get(portal).and_then(|p| p.cache.as_ref())
-      .is_some_and(|cache| cache.copy_out.is_some() || cache.copy_in.is_some());
-    if copy_pending {
-      self.store_copy_meter(meter);
-    } else if suspended && let Some(bound) = self.plan.portal.get_mut(portal) {
-      bound.cpu = Some(meter);
-    }
     let cache = self.plan.portal.get(portal).and_then(|p| p.cache.as_ref())
       .ok_or_else(|| internal("portal cache is missing"))?;
     self.plan.active_portal.replace(None);
@@ -363,7 +334,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       StreamOutMeta { name_li: col_name_li, ty_li: col_ty_li, tymod_li: col_tymod_li, fmt_li: &result_fmt_li, tag },
     );
     let built = self.abort_if_in_txn(cache_res).await?;
-    cpu::checkpoint().map_err(diag::cpu_diag)?;
+    diag::check_deadline(budget)?;
     if let Some(bound) = self.plan.portal.get_mut(portal) {
       bound.row_off = 0; bound.stream = kept_stream; bound.cache = Some(built);
     }
@@ -462,7 +433,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       StreamOutMeta { name_li: out_name_li, ty_li: out_ty_li, tymod_li: out_mod_li, fmt_li: result_fmt_li, tag },
     );
     let built = self.abort_if_in_txn(cache_res).await?;
-    cpu::checkpoint().map_err(diag::cpu_diag)?;
+    diag::check_deadline(budget)?;
     if let Some(bound) = self.plan.portal.get_mut(portal) {
       bound.row_off = 0; bound.stream = kept_stream; bound.cache = Some(built);
     }
@@ -539,7 +510,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
 
     let mut streamed_this_call = false;
     let mut stream_suspended = false;
-    let mut need_checkpoint = false;
     let existing_stream = self.plan.portal.get_mut(portal)
       .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?
       .stream.take();
@@ -587,8 +557,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
         stream_suspended = suspended;
         streamed_this_call = true;
       }
-    } else {
-      need_checkpoint = true;
     }
 
     let (offset, total, end, suspended) = {
@@ -604,7 +572,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
     };
     if let Some(bound) = self.plan.portal.get_mut(portal) { bound.row_off = end; }
-    if need_checkpoint { cpu::checkpoint().map_err(diag::cpu_diag)?; }
+    diag::check_deadline(budget)?;
     Ok((offset.min(total), end, suspended))
   }
 
@@ -685,24 +653,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
 }
 
 impl<B: KvClient> EmbedSqlSession<B> {
-  #[cold]
-  async fn fail_portal_prep<'s>(&'s mut self, fail: PortalPrepFail<'_, B>) -> PgResult<ExecOutput<'s>> {
-    let PortalPrepFail { engine, portal, session_pid, timeout, meter, before, resumed, diag } = fail;
-    let _ = pinned(|| self.abort_statement()).await;
-    Self::finish_execution(engine, session_pid, timeout).await;
-    let outcome = self.finish_cpu(&meter, before, Ok(Err(diag)));
-    if meter.check().is_err() {
-      if let Err(err) = pinned(|| self.close_portal(portal)).await {
-        log::debug!("portal close after CPU limit failed: {err:?}");
-      }
-    } else if resumed && let Some(bound) = self.plan.portal.get_mut(portal) {
-      bound.cpu = Some(meter);
-    }
-    outcome
-  }
-
-  /// Runs one extended-protocol portal under the statement CPU budget.
-  pub(super) async fn execute_portal_metered<'s>(
+  /// Runs one extended-protocol portal under the statement budget.
+  pub(super) async fn execute_portal<'s>(
     &'s mut self,
     portal: &str,
     max_row: u32,
@@ -710,66 +662,32 @@ impl<B: KvClient> EmbedSqlSession<B> {
     abort: &AbortToken,
   ) -> PgResult<ExecOutput<'s>> {
     self.env.stmt_now_micro = now_us();
-    self.drop_copy_meter();
-    let saved_meter = self.plan.portal.get_mut(portal).and_then(|p| p.cpu.take());
-    let resumed = saved_meter.is_some();
-    let mut meter = match saved_meter {
-      Some(meter) => meter,
-      None => self.cpu_meter().await?,
-    };
-    let before = meter.used_ns();
     let metric = Rc::clone(&self.env.metric);
     let _active = metric.enter_active();
     let engine = Rc::clone(&self.engine);
     let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
-    // Single meter.track covers both prep and run_portal, avoiding a second
-    // MeasureFut layer and two extra clock_gettime calls per portal execute.
-    let mut prep_done = false;
-    let tracked = meter
-      .track(async {
-        if self.output.copy_out_stream.is_some() {
-          pinned(|| self.reap_copy_out(timeout)).await;
-        }
-        let (sql_text, needs_cluster_view, ro_point) = self.portal_exec_meta(portal, max_row);
-        let sql = sql_text.as_deref().unwrap_or("");
-        let prep = match self.try_begin_execution_fast(session_pid, sql, needs_cluster_view, timeout, ro_point) {
-          Some(res) => res,
-          None => {
-            pinned(|| self.begin_execution_inner(session_pid, sql, needs_cluster_view, timeout, ro_point)).await
-          }
-        };
-        drop(sql_text);
-        if let Err(diag) = prep {
-          return Err(PortalRunErr::Prep(diag));
-        }
-        if abort.is_aborted() {
-          return Err(PortalRunErr::Prep(self.remote_cancel_diag()));
-        }
-        prep_done = true;
-        self
-          .run_portal(portal, max_row, timeout, abort, ro_point)
-          .await
-          .map_err(PortalRunErr::Run)
-      })
-      .await;
-    let run_result = match tracked {
-      Ok(Ok(range)) => Ok(Ok(range)),
-      Ok(Err(PortalRunErr::Run(diag))) => Ok(Err(diag)),
-      Ok(Err(PortalRunErr::Prep(diag))) => {
-        return pinned(|| self.fail_portal_prep(PortalPrepFail {
-          engine: &engine, portal, session_pid, timeout, meter, before, resumed, diag,
-        })).await;
-      }
-      Err(err) if !prep_done => {
-        return pinned(|| self.fail_portal_prep(PortalPrepFail {
-          engine: &engine, portal, session_pid, timeout, meter, before, resumed, diag: diag::cpu_diag(err),
-        })).await;
-      }
-      Err(err) => Err(err),
+    if self.output.copy_out_stream.is_some() {
+      pinned(|| self.reap_copy_out(timeout)).await;
+    }
+    let (sql_text, needs_cluster_view, ro_point) = self.portal_exec_meta(portal, max_row);
+    let sql = sql_text.as_deref().unwrap_or("");
+    let prep = match self.try_begin_execution_fast(session_pid, sql, needs_cluster_view, timeout, ro_point) {
+      Some(res) => res,
+      None => pinned(|| self.begin_execution_inner(session_pid, sql, needs_cluster_view, timeout, ro_point)).await,
     };
-    let result = self
-      .finish_portal_run(portal, PortalRunMeter { meter, before }, run_result)
-      .await;
+    drop(sql_text);
+    if let Err(diag) = prep {
+      let _ = pinned(|| self.abort_statement()).await;
+      Self::finish_execution(&engine, session_pid, timeout).await;
+      return Err(diag);
+    }
+    if abort.is_aborted() {
+      let _ = pinned(|| self.abort_statement()).await;
+      Self::finish_execution(&engine, session_pid, timeout).await;
+      return Err(self.remote_cancel_diag());
+    }
+    let run_result = self.run_portal(portal, max_row, timeout, abort, ro_point).await;
+    let result = self.finish_portal_run(portal, run_result).await;
     Self::finish_execution(&engine, session_pid, timeout).await;
     result
   }

@@ -7,9 +7,8 @@
 use core::cell::RefCell;
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{SqlType, TimeoutBudget, TimeoutCfg, Tso, cpu::CpuMeter};
+use anydb_base::{SqlType, TimeoutBudget, TimeoutCfg, Tso};
 use anydb_engine_spi::SessionIdentity;
-use anydb_exec::UsageAccumulator;
 use anydb_kv::KvClient;
 use anydb_pg_proto::{FormatCode, TransactionStatus};
 use anydb_pg_server::notify::NotifyBuffer;
@@ -108,17 +107,8 @@ pub(super) struct EnvPlane {
   pub(super) cancel: Option<SessionCancel>,
   /// Per-session timeout configuration.
   pub(super) session_timeout: TimeoutCfg,
-  /// Inline scalar CPU usage accumulated by the active request or batch.
-  pub(super) wire_budget_used_ns: u64,
-  /// Inline scalar CPU limit of the active request or batch (`u64::MAX` when unlimited).
-  pub(super) wire_budget_limit_ns: u64,
-  /// Shared parent meter materialized only while a child task shares the budget.
-  ///
-  /// Released immediately once no COPY stream, suspended portal or active batch
-  /// retains it, avoiding permanent `Rc<SharedBudget>` heap allocations.
-  pub(super) wire_meter: Option<CpuMeter>,
-  /// Whether a frontend frame or batch currently owns the wire budget.
-  pub(super) wire_meter_open: bool,
+  /// Frontend protocol session has pending read-row folding disabled.
+  pub(super) _reserved: (),
 }
 
 /// Session GUC values and their `SET LOCAL` undo log.
@@ -179,11 +169,12 @@ pub(super) struct OutputPlane<B: KvClient> {
   pub(super) multi_out: Vec<MultiOut>,
 }
 
-/// Billing accumulation forwarded to the worker-local usage table.
+/// Raw usage accumulation folded into the worker-local table.
 pub(super) struct UsagePlane {
-  /// Accumulated CPU, IO and byte deltas of the current window.
-  pub(super) accum: UsageAccumulator,
-  pub(super) cpu_ns: u64,
+  /// Raw read rows not yet folded into the worker-local usage map.
+  pub(super) pending_read_rows: u64,
+  /// Statements completed since the last read-row fold.
+  pub(super) stmt_since_flush: u16,
   /// Durable auto-increment reservations issued by this session.
   pub(super) auto_id_fetch_cnt: u64,
 }

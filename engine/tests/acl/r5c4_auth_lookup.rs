@@ -317,6 +317,8 @@ async fn run_scale_login_bench(db_cnt: usize) -> Result<ScaleBenchResult, Box<dy
       max_conn: 0,
       is_template: false,
       allow_connections: true,
+      phys_extent_li: Vec::new(),
+      phys_alloc_cursor: 0,
     };
     batch.push((db_key(org.org_id.get(), db_id.get()), meta.encode()?));
     batch.push((

@@ -14,6 +14,12 @@ impl<B: KvClient> EngineCtx<B> {
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> Result<bool> {
+    let cold = !self.db_loaded(org_id, db_id);
+    let _interest = if cold {
+      Some(self.begin_org_load(org_id).await?)
+    } else {
+      None
+    };
     self.refresh_pending_org_acl(org_id, budget).await?;
     if self.db_loaded(org_id, db_id) {
       return Ok(false);
@@ -100,6 +106,7 @@ impl<B: KvClient> EngineCtx<B> {
     if self.catalog.dir.borrow().org_dbs_loaded(org_id) {
       return Ok(false);
     }
+    let _interest = self.begin_org_load(org_id).await?;
     let observed_pg = self.inval.org_cache.borrow().observe_pg(org_id, 0);
     let db_li = self.catalog.kv.list_database_li(org_id, budget).await?;
     let mut dir = self.catalog.dir.borrow_mut();
@@ -184,6 +191,7 @@ impl<B: KvClient> EngineCtx<B> {
       let mut dir = self.catalog.dir.borrow_mut();
       dir.apply_db_loaded(org_id, db_id, &loaded);
     }
+    self.reconcile_loaded_subscriptions(org_id, db_id);
     {
       // Old table stores may hold a descriptor superseded by this snapshot.
       let mut store = self.catalog.table_store.borrow_mut();

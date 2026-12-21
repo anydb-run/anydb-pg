@@ -88,8 +88,8 @@ async fn gin_hit_li(
   engine
     .tier2
     .gin_search(&mut store, parent_id, col_id, query, budget)
-    .await
-    .ok_or("missing gin")?
+    .await?
+    .ok_or("missing gin")
     .map_err(Into::into)
 }
 

@@ -1,34 +1,5 @@
 use super::*;
 
-/// CPU meter and shared publication counter of one `COPY FROM` worker.
-pub(crate) struct CopyInCpu {
-  meter: CpuMeter,
-  used: Rc<Cell<u64>>,
-}
-
-impl CopyInCpu {
-  /// Wraps the worker meter and its cumulative publication counter.
-  pub(crate) fn new(meter: CpuMeter, used: Rc<Cell<u64>>) -> Self {
-    Self { meter, used }
-  }
-
-  /// Wraps one worker request with observed CPU metering without an extra `async fn` frame.
-  pub(crate) fn track_raw<'a, F, T>(
-    &'a mut self,
-    future: F,
-  ) -> impl Future<Output = anydb_base::Result<PgResult<T>>> + 'a
-  where
-    F: Future<Output = PgResult<T>> + 'a,
-  {
-    self.meter.track_observed(Rc::clone(&self.used), future)
-  }
-
-  /// Checks whether the worker's CPU budget was exhausted.
-  pub(crate) fn check(&self) -> PgResult<()> {
-    self.meter.check().map_err(cpu_diag)
-  }
-}
-
 /// Column types and parse options of one `COPY FROM STDIN` stream.
 #[derive(Debug, Clone)]
 pub(crate) struct CopyInSpec {

@@ -672,7 +672,6 @@ fn multicore_workers_publish_and_reuse_snapshot_lease() -> TestResult {
     cfg,
     TopologyRuntime {
       plugin_set: &plugin_set,
-      usage_mirror: None,
       boot: move |cfg, _core| {
         let client = shared.clone();
         async move { EngineCtx::from_backend_with_wake(client, &cfg, node_id, Rc::new(MeshLockWake::new()?)) }

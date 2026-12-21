@@ -37,21 +37,17 @@ use crate::{
 const MATVIEW_GC_BARRIER_TTL_S: i64 = 600;
 /// Age at which a long-running concurrent refresh renews its GC barrier.
 const MATVIEW_GC_BARRIER_RENEW_SEC: u64 = 300;
-
 /// PD GC barrier protecting the snapshot timestamps of one refresh.
 struct RefreshGcBarrier {
   reg: SafePointRegistration,
   ts: Tso,
   last: Cell<Instant>,
 }
-
 impl RefreshGcBarrier {
   async fn arm<B: KvClient>(engine: &EngineCtx<B>, ts: u64, view: u32) -> DdlResult<Self> {
     let reg = SafePointRegistration::new(
-      engine.kv_backend().keyspace(),
-      KeyspaceSlot::Engine(EngineKind::Pg),
-      u64::from(view),
-      ts,
+      engine.kv_backend().keyspace(), KeyspaceSlot::Engine(EngineKind::Pg),
+      u64::from(view), ts,
     );
     let pd = engine.index_pd();
     reg
@@ -580,10 +576,8 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
         )
         .await
         .map_err(|err| embed_to_ddl(err, req.view_id, req.expected_refresh_epoch))?;
-      // Lock the view row inside the same transaction as the diff writes and
-      // re-verify the fence under that lock. A concurrent owner change either
-      // completes before the lock (this check rejects the stale chunk) or
-      // waits for this commit, so no late chunk can overwrite a new refresh.
+      // Lock the view row in this write transaction and re-verify the fence
+      // under the lock so a stale chunk cannot overwrite a new owner.
       let view_key = meta_object_key(
         MetaKind::View.table_id(), self.org_id.get(), self.db_id.get(),
         self.schema_id.get(), u64::from(self.view_id),
@@ -591,11 +585,21 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       let locked = txn
         .get_for_update_row(&view_key, LockStrength::Update, LockWait::Block)
         .await?;
-      let valid = locked.is_some()
-        && catalog_store::verify_view_refresh_fence(&self.engine.catalog.kv, fence, budget)
+      let valid = if locked.is_some() {
+        match catalog_store::verify_view_refresh_fence(&self.engine.catalog.kv, fence, budget)
           .await
-          .map_err(|err| embed_to_ddl(err, req.view_id, req.expected_refresh_epoch))?;
+        {
+          Ok(valid) => valid,
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(embed_to_ddl(err, req.view_id, req.expected_refresh_epoch));
+          }
+        }
+      } else {
+        false
+      };
       if !valid {
+        let _ = txn.rollback().await;
         return Err(DdlError::RefreshEpochChanged {
           view_id: req.view_id,
           expected: req.expected_refresh_epoch,

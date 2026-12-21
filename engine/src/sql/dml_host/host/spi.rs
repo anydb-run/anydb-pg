@@ -435,31 +435,18 @@ impl<B: KvClient> DmlHostSpi<B> for EmbedDmlHost<'_, B> {
   ) -> ExecResult<()> {
     if event != DmlEvent::Delete {
       let meta = store.meta();
-      if meta.table_id == self.table.table_id {
-        if !self.finite_numeric_pos_li.is_empty() {
-          let dirty_col_li: Vec<ColId> = self
-            .finite_numeric_pos_li
-            .iter()
-            .filter_map(|&(pos, col_id)| {
-              matches!(new_row.get(pos), Some(OwnedDatum::Numeric(dec)) if !dec.is_finite())
-                .then_some(col_id)
-            })
-            .collect();
-          if !dirty_col_li.is_empty() {
-            self
-              .bridge
-              .engine
-              .mark_columns_non_finite_numeric(meta, &dirty_col_li, self.bridge.budget)
-              .await
-              .map_err(|err| ExecError::Diag(store_diag(err)))?;
-            self
-              .finite_numeric_pos_li
-              .retain(|&(_, col_id)| !dirty_col_li.contains(&col_id));
-          }
-        }
+      let projection = store.full_projection();
+      let dirty_col_li: Vec<ColId> = if meta.table_id == self.table.table_id {
+        self
+          .finite_numeric_pos_li
+          .iter()
+          .filter_map(|&(pos, col_id)| {
+            matches!(new_row.get(pos), Some(OwnedDatum::Numeric(dec)) if !dec.is_finite())
+              .then_some(col_id)
+          })
+          .collect()
       } else {
-        let child_proj = store.full_projection();
-        let dirty_col_li: Vec<ColId> = child_proj
+        projection
           .iter()
           .enumerate()
           .filter_map(|(pos, &col_id)| {
@@ -469,34 +456,46 @@ impl<B: KvClient> DmlHostSpi<B> for EmbedDmlHost<'_, B> {
               && matches!(new_row.get(pos), Some(OwnedDatum::Numeric(dec)) if !dec.is_finite()))
             .then_some(col_id)
           })
-          .collect();
-        if !dirty_col_li.is_empty() {
-          self
-            .bridge
-            .engine
-            .mark_columns_non_finite_numeric(meta, &dirty_col_li, self.bridge.budget)
-            .await
-            .map_err(|err| ExecError::Diag(store_diag(err)))?;
-          let parent_dirty_li: Vec<ColId> = dirty_col_li
-            .iter()
-            .copied()
-            .filter(|col_id| {
-              self
-                .table
-                .column(*col_id)
-                .is_some_and(|c| c.pg_type == SqlType::Numeric && !c.has_non_finite_numeric)
-            })
-            .collect();
-          if !parent_dirty_li.is_empty() {
-            self
-              .bridge
-              .engine
-              .mark_columns_non_finite_numeric(&self.table, &parent_dirty_li, self.bridge.budget)
-              .await
-              .map_err(|err| ExecError::Diag(store_diag(err)))?;
-          }
-        }
+          .collect()
+      };
+      if !dirty_col_li.is_empty() {
+        self
+          .bridge
+          .engine
+          .mark_columns_non_finite_numeric(meta, &dirty_col_li, self.bridge.budget)
+          .await
+          .map_err(|err| ExecError::Diag(store_diag(err)))?;
       }
+      // Direct leaf DML has its own descriptor, but the shared parent scan
+      // still caches numeric finiteness on the partition root column.
+      let root_meta = self.root_index_meta();
+      let parent_dirty_li: Vec<ColId> = if root_meta.table_id == meta.table_id {
+        Vec::new()
+      } else {
+        let parent_img = image::image_of(&root_meta, meta, &projection, new_row);
+        root_meta
+          .column_li
+          .iter()
+          .zip(parent_img.val_li.iter())
+          .filter_map(|(col, datum)| {
+            (col.pg_type == SqlType::Numeric
+              && !col.has_non_finite_numeric
+              && matches!(datum, OwnedDatum::Numeric(dec) if !dec.is_finite()))
+            .then_some(col.col_id)
+          })
+          .collect()
+      };
+      if !parent_dirty_li.is_empty() {
+        self
+          .bridge
+          .engine
+          .mark_columns_non_finite_numeric(&root_meta, &parent_dirty_li, self.bridge.budget)
+          .await
+          .map_err(|err| ExecError::Diag(store_diag(err)))?;
+      }
+      self.finite_numeric_pos_li.retain(|&(_, col_id)| {
+        !dirty_col_li.contains(&col_id) && !parent_dirty_li.contains(&col_id)
+      });
     }
     if !self.has_gin && !self.has_hnsw {
       return Ok(());

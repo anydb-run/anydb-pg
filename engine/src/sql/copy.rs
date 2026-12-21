@@ -18,7 +18,7 @@ use super::{prelude::*, *};
 use crate::{
   pl_host::RoutineTrampoline,
   sql::{
-    copy_stream::{CopyInCpu, CopyInDecoder, CopyInMailbox, CopyInStream},
+    copy_stream::{CopyInDecoder, CopyInMailbox, CopyInStream},
     dml_host::run_copy_from,
   },
 };
@@ -194,11 +194,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
         guard.stmt_read_ts(),
       )
     };
-    let worker_meter = match decoder.take_worker_meter() {
-      Some(meter) => meter,
-      None => CpuMeter::new(None),
-    };
-    let worker_cpu = decoder.worker_cpu_rc();
     let stream = match self.build_copy_in_stream(
       payload.clone(),
       CopyInStart {
@@ -208,8 +203,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
         txn_start_ts,
       },
       timeout,
-      worker_meter,
-      worker_cpu,
     ) {
       Ok(stream) => stream,
       Err(diag) => {
@@ -229,8 +222,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
     payload: CopyInPayload,
     start: CopyInStart<B>,
     timeout: TimeoutBudget,
-    meter: CpuMeter,
-    cpu_used: Rc<Cell<u64>>,
   ) -> PgResult<CopyInStream> {
     let CopyInStart {
       txn: txn_rc,
@@ -266,7 +257,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let time_zone = self.effective_time_zone();
     let effect = Rc::new(RefCell::new(EvalEffect::default()));
     effect.borrow_mut().set_time_zone_name(&time_zone);
-    let cpu = CopyInCpu::new(meter, cpu_used);
     let worker = try_spawn_local(async move {
       let bridge = BridgeCtx {
         engine: engine.as_ref(),
@@ -294,7 +284,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
         lock_timeout_ms,
         abort: &abort_token,
         backend_pid,
-        pending_sql_cpu_us: 0,
         usage_snapshot: OnceCell::new(),
         effect: Rc::clone(&effect),
         stale_schema: Cell::new(false),
@@ -302,7 +291,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         tier2_id,
         trampoline: RoutineTrampoline::default(),
       };
-      run_copy_from(&bridge, &payload, worker_mailbox, cpu).await
+      run_copy_from(&bridge, &payload, worker_mailbox).await
     })
     .map_err(|err| {
       pg_error(
@@ -428,13 +417,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
   }
 
   /// Drops the worker of an interrupted stream and rolls back an owned txn.
-  pub(super) async fn copy_in_discard(&mut self, decoder: &mut CopyInDecoder) -> u64 {
-    let worker_cpu = decoder.take_worker_cpu_ns();
+  pub(super) async fn copy_in_discard(&mut self, decoder: &mut CopyInDecoder) {
     drop(decoder.take_stream());
     let owns_txn = decoder.owns_txn();
     self.copy_in_discard_stream(owns_txn).await;
     self.copy_in_end_snapshot().await;
-    worker_cpu
   }
 
   /// Ends the statement snapshot pinned for an active COPY stream.

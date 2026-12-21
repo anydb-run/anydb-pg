@@ -267,22 +267,10 @@ pub enum AdminKind {
   OrgUser,
   /// `anydb.db_grant` (9304).
   DbGrant,
-  /// `anydb.cpu_group` (9305).
-  CpuGroup,
-  /// `anydb.org_cpu_group` (9306).
-  OrgCpuGroup,
-  /// `anydb.user_cpu_group` (9307).
-  UserCpuGroup,
   /// `anydb.account_frozen` (9308).
   AccountFrozen,
   /// `anydb.usage` (9309).
   Usage,
-  /// `anydb.bill` (9310).
-  Bill,
-  /// `anydb.payment` (9311).
-  Payment,
-  /// `anydb.org_weight` (9312).
-  OrgWeight,
 }
 
 /// Where the scanner gets rows from.
@@ -521,26 +509,22 @@ pub const ANYDB_DB_OID: u32 = 9_302;
 pub const ANYDB_ORG_USER_OID: u32 = 9_303;
 /// Fixed OID of `anydb.db_grant`.
 pub const ANYDB_DB_GRANT_OID: u32 = 9_304;
-/// Fixed OID of `anydb.cpu_group`.
-pub const ANYDB_CPU_GROUP_OID: u32 = 9_305;
-/// Fixed OID of `anydb.org_cpu_group`.
-pub const ANYDB_ORG_CPU_GROUP_OID: u32 = 9_306;
-/// Fixed OID of `anydb.user_cpu_group`.
-pub const ANYDB_USER_CPU_GROUP_OID: u32 = 9_307;
 /// Fixed OID of `anydb.account_frozen`.
 pub const ANYDB_ACCOUNT_FROZEN_OID: u32 = 9_308;
 /// Fixed OID of `anydb.usage`.
 pub const ANYDB_USAGE_OID: u32 = 9_309;
-/// Fixed OID of `anydb.bill`.
-pub const ANYDB_BILL_OID: u32 = 9_310;
-/// Fixed OID of `anydb.payment`.
-pub const ANYDB_PAYMENT_OID: u32 = 9_311;
-/// Fixed OID of `anydb.org_weight`.
-pub const ANYDB_ORG_WEIGHT_OID: u32 = 9_312;
 
 /// Whether `oid` names a relation in the `anydb` control-plane schema.
 pub const fn is_admin_view(oid: u32) -> bool {
-  matches!(oid, ANYDB_ORG_OID..=ANYDB_ORG_WEIGHT_OID)
+  matches!(
+    oid,
+    ANYDB_ORG_OID
+      | ANYDB_DB_OID
+      | ANYDB_ORG_USER_OID
+      | ANYDB_DB_GRANT_OID
+      | ANYDB_ACCOUNT_FROZEN_OID
+      | ANYDB_USAGE_OID
+  )
 }
 
 /// Maps an `anydb.*` relation OID to its [`AdminKind`].
@@ -550,14 +534,8 @@ pub const fn admin_kind_of(oid: u32) -> Option<AdminKind> {
     ANYDB_DB_OID => Some(AdminKind::Db),
     ANYDB_ORG_USER_OID => Some(AdminKind::OrgUser),
     ANYDB_DB_GRANT_OID => Some(AdminKind::DbGrant),
-    ANYDB_CPU_GROUP_OID => Some(AdminKind::CpuGroup),
-    ANYDB_ORG_CPU_GROUP_OID => Some(AdminKind::OrgCpuGroup),
-    ANYDB_USER_CPU_GROUP_OID => Some(AdminKind::UserCpuGroup),
     ANYDB_ACCOUNT_FROZEN_OID => Some(AdminKind::AccountFrozen),
     ANYDB_USAGE_OID => Some(AdminKind::Usage),
-    ANYDB_BILL_OID => Some(AdminKind::Bill),
-    ANYDB_PAYMENT_OID => Some(AdminKind::Payment),
-    ANYDB_ORG_WEIGHT_OID => Some(AdminKind::OrgWeight),
     _ => None,
   }
 }

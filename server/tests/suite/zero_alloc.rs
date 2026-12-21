@@ -9,7 +9,7 @@ use core::{
 use std::{alloc::System, borrow::Cow, io, net::Ipv4Addr, rc::Rc};
 
 use anydb_base::{
-  EngineKind, Error as BaseError, Oid, SqlType, TimeoutBudget, TimeoutCfg, cpu::CpuMeter,
+  EngineKind, Error as BaseError, Oid, SqlType, TimeoutBudget, TimeoutCfg,
 };
 use anydb_engine_spi::{
   DehydratedOverlay, EngineAuthSpi, EngineLoginReq, HandshakeOutcome, IdleParkReq, IdleSessionSpi,
@@ -22,7 +22,7 @@ use anydb_pg_proto::{
   PROTOCOL_VERSION_3, ParseMessage, PgResult, RowBatch, SqlSessionSpi, StatementOrPortal,
   StmtDescription, TransactionStatus,
 };
-use anydb_pg_server::{ActiveSession, Incoming, PrepTable, WireCpuSpi, prep_upsert};
+use anydb_pg_server::{ActiveSession, Incoming, PrepTable, prep_upsert};
 use hio::{
   buf::{AsyncReadRent, WriteRentExt},
   current_net_core, select,
@@ -361,16 +361,6 @@ async fn gate_dispatch(
 ) {
   for (tag, body) in frame_li {
     assert!(!session.dispatch_frame(*tag, body).await.expect("dispatch"));
-  }
-}
-
-impl WireCpuSpi for GateSession {
-  async fn begin_wire_meter(&mut self) -> PgResult<CpuMeter> {
-    Ok(CpuMeter::new(None))
-  }
-
-  fn finish_wire_meter(&mut self, meter: CpuMeter) -> bool {
-    meter.check().is_err()
   }
 }
 

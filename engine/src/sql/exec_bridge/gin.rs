@@ -31,12 +31,12 @@ pub(super) async fn build_gin_pushdown<B: KvClient>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanRef<'_>,
   param_li: &[OwnedDatum],
-) -> GinPushdown {
+) -> PgResult<GinPushdown> {
   // GIN entries become visible only after commit, so an uncommitted overlay, a
   // multi-statement transaction or a snapshot older than the newest commit
   // cannot use the index to elide residual predicates.
   if !ctx.gin_pushdown_ok || !ctx.overlay_empty {
-    return GinPushdown::default();
+    return Ok(GinPushdown::default());
   }
   let mut ref_table_id_li: Vec<TableId> = Vec::new();
   for node in plan.node_li {
@@ -96,7 +96,7 @@ pub(super) async fn build_gin_pushdown<B: KvClient>(
         Some(ctx.stmt_now_micro),
       ),
     )
-    .await
+    .await?
     else {
       continue;
     };
@@ -105,7 +105,7 @@ pub(super) async fn build_gin_pushdown<B: KvClient>(
       cover_li.push(covered);
     }
   }
-  GinPushdown { cand_map, cover_li }
+  Ok(GinPushdown { cand_map, cover_li })
 }
 
 /// Projection, session state, slot, budget and statement timestamp of one GIN lookup.
@@ -133,7 +133,7 @@ pub(super) async fn extract_gin_handle_li<B: KvClient>(
   pred_li: &[(PlanId, ExprId)],
   table: &TableMeta,
   opt: GinExtractOpt<'_, B>,
-) -> Option<GinCandidate> {
+) -> PgResult<Option<GinCandidate>> {
   let (projection, tier2, eval_slot, budget, now_micro) = opt;
   for (owner, root) in pred_li {
     let mut stack = vec![*root];
@@ -170,7 +170,7 @@ pub(super) async fn extract_gin_handle_li<B: KvClient>(
           let Some(query) = extract_ts_query(plan, *query_expr, eval_slot, now_micro) else {
             continue;
           };
-          if let Some(Ok(handle_li)) = tier2
+          let handle_li = tier2
             .gin_search_cfg(
               store,
               GinSearchReq {
@@ -182,7 +182,8 @@ pub(super) async fn extract_gin_handle_li<B: KvClient>(
               },
             )
             .await
-          {
+            .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+          if let Some(handle_li) = handle_li {
             // A stored `tsvector` column has no known build config and a
             // row-security scan must keep its predicate, so both stay as
             // residuals. The guard checks the underlying scan, not the outer
@@ -192,14 +193,14 @@ pub(super) async fn extract_gin_handle_li<B: KvClient>(
               Some(_) if plan.gin_elision_allowed(scan_id) => Some((*owner, id)),
               _ => None,
             };
-            return Some(GinCandidate { handle_li, covered });
+            return Ok(Some(GinCandidate { handle_li, covered }));
           }
         }
         _ => {}
       }
     }
   }
-  None
+  Ok(None)
 }
 
 /// Whether a SQL type is natively text-searchable.

@@ -11,7 +11,8 @@ use std::{
 };
 
 use anydb_base::{
-  AdaptiveWindow, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, TimeoutCeiling, Tso, WindowCfg,
+  AdaptiveWindow, EngineKind, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, TimeoutCeiling, Tso,
+  WindowCfg,
 };
 use anydb_catalog::{Catalog, CatalogInvalidation, MeshLockWake, NodeLease};
 use anydb_cdc::{CdcChangeBatch, InvalidationKey, PipelineCfg};
@@ -37,7 +38,7 @@ use anydb_pg_engine::{
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{AnyDbConfig, CdcFeedSpi, CdcOpen, Result as RuntimeResult, RuntimeCdcFeed};
-use anydb_usage::{UsageSender, channel_pair};
+use anydb_usage::{TiKvUsageStore, UsageStore, UsageTarget, raw_hour_range};
 use hio::{
   MockRuntime,
   chan::{MAsyncRx, MRx, MTx, mpmc, spsc},
@@ -312,7 +313,6 @@ struct SharedRunCfg {
 
 fn run_shared<W, Fut>(
   run_cfg: SharedRunCfg,
-  usage_mirror: Option<UsageSender>,
   shared: SharedClient,
   stop_rx: &MAsyncRx<mpmc::Null>,
   worker: W,
@@ -334,7 +334,6 @@ where
     cfg,
     TopologyRuntime {
       plugin_set: &plugin_set,
-      usage_mirror,
       boot: move |cfg, _core| {
         let client = shared.clone();
         async move { EngineCtx::from_backend_with_wake(client, &cfg, node_id, Rc::new(MeshLockWake::new()?)) }
@@ -376,7 +375,6 @@ fn closed_report_channel_aborts_serializable_publish_without_mutating_lease() ->
       worker_core_cnt: 1,
       usage_flush_interval_ms: cfg.usage_flush_interval_ms,
     },
-    None,
     shared,
     &stop_rx,
     move |_core, engine, _| {
@@ -486,7 +484,6 @@ fn concurrent_workers_keep_oldest_snapshot_and_monotonic_watermark() -> TestResu
       worker_core_cnt: 2,
       usage_flush_interval_ms: cfg.usage_flush_interval_ms,
     },
-    None,
     shared,
     &stop_rx,
     move |core, engine, _| {
@@ -642,7 +639,6 @@ fn worker_local_watermark_does_not_masquerade_as_node_watermark() -> TestResult 
       worker_core_cnt: 1,
       usage_flush_interval_ms: cfg.usage_flush_interval_ms,
     },
-    None,
     shared,
     &stop_rx,
     move |_core, engine, _| {
@@ -687,13 +683,13 @@ fn shutdown_with_pending_snapshot_rpc_drains_fast_and_flushes_usage() -> TestRes
     ..AnyDbConfig::default()
   };
   let shared = new_shared_client(&cfg)?;
+  let verify_client = shared.clone();
   let (stop_tx, stop_rx) = mpmc::null_async();
   let (hand_tx, hand_rx) = mpmc::bounded_async(1);
   hand_tx
     .try_send(stop_tx)
     .map_err(|_| "failed to hand off stop sender")?;
   drop(hand_tx);
-  let (mirror_tx, mut mirror_rx) = channel_pair(64);
   let (stop_at_tx, stop_at_rx) = mpmc::bounded_async::<Instant>(1);
 
   run_shared(
@@ -702,7 +698,6 @@ fn shutdown_with_pending_snapshot_rpc_drains_fast_and_flushes_usage() -> TestRes
       worker_core_cnt: 1,
       usage_flush_interval_ms: cfg.usage_flush_interval_ms,
     },
-    Some(mirror_tx),
     shared,
     &stop_rx,
     move |_core, engine, _| {
@@ -741,19 +736,20 @@ fn shutdown_with_pending_snapshot_rpc_drains_fast_and_flushes_usage() -> TestRes
   );
 
   let rt = MockRuntime::new()?;
-  let slice_cnt = rt.block_on(async {
+  let row_li = rt.block_on(async {
     let abort = AbortSource::new();
-    let mut cnt = 0_usize;
-    let budget = TimeoutBudget::new(
-      Some(Instant::now() + Duration::from_millis(100)),
-      None,
-      None,
-    );
-    while let Ok(Some(_)) = mirror_rx.recv(budget, &abort.token()).await {
-      cnt = cnt.saturating_add(1);
-    }
-    cnt
-  });
-  assert!(slice_cnt > 0, "expected final usage slice to be flushed");
+    let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_millis(500)), None, None);
+    let store = TiKvUsageStore::new(verify_client.clone())
+      .with_engine(EngineKind::Pg, verify_client);
+    store
+      .scan_range(
+        UsageTarget::Engine(EngineKind::Pg),
+        &raw_hour_range(0, u64::MAX),
+        budget,
+        &abort.token(),
+      )
+      .await
+  })?;
+  assert!(!row_li.is_empty(), "expected final raw usage rows to be flushed");
   Ok(())
 }

@@ -89,7 +89,7 @@ pub(crate) async fn prepare_query_stream_rc<B: KvClient>(
   let gin = {
     let plan_ref = PlanIr::as_ref(&plan_rc);
     if plan_has_tsvector_match(&plan_ref) {
-      Box::pin(build_gin_pushdown(ctx, &plan_ref, &param_li)).await
+      Box::pin(build_gin_pushdown(ctx, &plan_ref, &param_li)).await?
     } else {
       GinPushdown::default()
     }

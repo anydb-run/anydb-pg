@@ -1,14 +1,4 @@
-use core::{
-  future::poll_fn,
-  num::NonZeroU32,
-  pin::pin,
-  task::{Context, Poll, Waker},
-};
-
-use anydb_base::{
-  Error as BaseError, Result as BaseResult, TimeoutCeiling,
-  cpu::{CpuClock, CpuMeter, checkpoint},
-};
+use anydb_base::TimeoutCeiling;
 use anydb_pg_err::PgDiag;
 
 use super::*;
@@ -168,74 +158,4 @@ async fn run_snapshot_case() -> TestResult {
 #[test]
 fn copy_in_worker_keeps_statement_snapshot_across_batch() -> TestResult {
   run_test(run_snapshot_case)
-}
-
-thread_local! {
-  static CPU_NOW: Cell<u64> = const { Cell::new(0) };
-}
-
-struct StepClock;
-
-impl CpuClock for StepClock {
-  fn thread_ns() -> BaseResult<u64> {
-    Ok(CPU_NOW.get())
-  }
-}
-
-#[test]
-fn copy_in_cpu_child_shares_group_budget() -> TestResult {
-  run_test(|| async {
-    CPU_NOW.set(0);
-    let mut parent = CpuMeter::with_clock::<StepClock>(NonZeroU32::new(1));
-    let mut worker = parent.child();
-    worker
-      .track(async {
-        CPU_NOW.set(600_000);
-      })
-      .await
-      .map_err(|err| -> TestError { format!("{err:?}").into() })?;
-    assert_eq!(worker.used_ns(), 600_000);
-    assert_eq!(parent.used_ns(), 0);
-    parent
-      .track(async {
-        CPU_NOW.set(900_000);
-      })
-      .await
-      .map_err(|err| -> TestError { format!("{err:?}").into() })?;
-    assert_eq!(parent.used_ns(), 300_000);
-    let outcome = worker
-      .track(async {
-        CPU_NOW.set(1_050_000);
-        checkpoint()
-      })
-      .await
-      .map_err(|err| -> TestError { format!("{err:?}").into() })?;
-    assert!(matches!(outcome, Err(BaseError::CpuLimit)));
-    assert!(matches!(parent.check(), Err(BaseError::CpuLimit)));
-    assert_eq!(worker.used_ns(), 750_000);
-    Ok(())
-  })
-}
-
-#[test]
-fn copy_in_cpu_track_publishes_dropped_utilization() -> TestResult {
-  run_test(|| async {
-    CPU_NOW.set(0);
-    let mut meter = CpuMeter::with_clock::<StepClock>(NonZeroU32::new(5));
-    let published = Rc::new(Cell::new(0));
-    {
-      let mut cx = Context::from_waker(Waker::noop());
-      let mut task = pin!(meter.track_observed(
-        Rc::clone(&published),
-        poll_fn(|_| -> Poll<()> {
-          CPU_NOW.set(250_000);
-          Poll::Pending
-        }),
-      ));
-      assert!(task.as_mut().poll(&mut cx).is_pending());
-    }
-    assert_eq!(published.get(), 250_000);
-    assert_eq!(meter.used_ns(), 250_000);
-    Ok(())
-  })
 }

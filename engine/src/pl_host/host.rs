@@ -6,7 +6,7 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{OwnedDatum, TableId, TimeoutBudget, cpu};
+use anydb_base::{OwnedDatum, TableId, TimeoutBudget};
 use anydb_catalog::TableMeta;
 use anydb_engine_spi::SessionIdentity;
 use anydb_expr::EvalEffect;
@@ -176,7 +176,6 @@ impl<B: KvClient> OwnedBridge<B> {
       lock_timeout_ms: self.lock_timeout_ms,
       abort: &self.abort,
       backend_pid: self.backend_pid,
-      pending_sql_cpu_us: 0,
       usage_snapshot: OnceCell::new(),
       effect: Rc::clone(&self.effect),
       stale_schema: Cell::new(false),

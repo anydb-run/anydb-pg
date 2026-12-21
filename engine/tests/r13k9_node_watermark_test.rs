@@ -323,8 +323,7 @@ fn two_instances_with_identical_node_id_stay_isolated() -> RuntimeResult<()> {
       cfg,
       TopologyRuntime {
         plugin_set: &plugin_set,
-        usage_mirror: None,
-        boot: |cfg, _core| async move {
+          boot: |cfg, _core| async move {
           let cluster = MockCluster::new();
           let codec = cluster.codec("anydb")?;
           let client = MockTiKvClient::new(cluster, codec);

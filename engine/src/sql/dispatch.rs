@@ -84,11 +84,17 @@ impl<B: KvClient> EmbedSqlSession<B> {
       {
         match txn_stmt.kind {
           TransactionKind::Commit | TransactionKind::CommitPrepared => {
-            let res = match pinned(|| self.verify_table_lock_commit(budget)).await {
-              Ok(()) => pinned(|| self.exec_commit(budget, abort)).await,
-              Err(diag) => {
-                let _ = pinned(|| self.exec_rollback()).await;
-                Err(diag)
+            // Stage every held table-lock holder as a prewrite assertion in
+            // the committing transaction so lease loss and commit are atomic.
+            let res = if self.txn.state == TransactionStatus::FailedTransaction {
+              pinned(|| self.exec_commit(budget, abort)).await
+            } else {
+              match pinned(|| self.guard_statement_table_locks(budget)).await {
+                Ok(()) => pinned(|| self.exec_commit(budget, abort)).await,
+                Err(diag) => {
+                  let _ = pinned(|| self.exec_rollback()).await;
+                  Err(diag)
+                }
               }
             };
             let release = pinned(|| self.release_table_locks_durable(budget)).await;
@@ -380,7 +386,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
             .await;
         }
         if self.txn.state == TransactionStatus::Idle
-          && ast_writes(parsed, stmt_id)
           && !matches!(parsed.stmt(stmt_id), Stmt::Copy(_))
           && let Err(diag) = pinned(|| self.guard_statement_table_locks(budget)).await
         {

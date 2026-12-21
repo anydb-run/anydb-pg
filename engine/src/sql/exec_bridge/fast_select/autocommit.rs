@@ -5,7 +5,7 @@ use core::mem::take;
 use anydb_base::{KeyspaceId, SqlType, cold_pin as pinned};
 use anydb_exec::predicate_holds_env;
 use anydb_index::decode_unique_value;
-use anydb_kv::{GetReq, KvClient, KvError, TiKvClient};
+use anydb_kv::{GetReq, KeyspaceCodec, KvClient, KvError, TiKvClient};
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{FormatCode, TimeZoneSpec, pg_error};
 use anydb_sql_dialect::NoSysView;
@@ -143,7 +143,7 @@ async fn autocommit_get_one_tso<B: KvClient>(
       mode: ReadMode::Leader,
       budget,
       now: Instant::now(),
-      request_source: None,
+      request_source: Some(KeyspaceCodec::SOURCE_OLTP_HIGH.into()),
     })
     .await
     .map_err(|err| store_error_diag(err.into()))?;
@@ -163,7 +163,7 @@ async fn autocommit_get_one<B: KvClient>(
       mode: ReadMode::Leader,
       budget,
       now: Instant::now(),
-      request_source: None,
+      request_source: Some(KeyspaceCodec::SOURCE_OLTP_HIGH.into()),
     })
     .await
   {
@@ -191,7 +191,7 @@ async fn autocommit_get_many<B: KvClient>(
         mode: ReadMode::Leader,
         budget,
         now: Instant::now(),
-        request_source: None,
+        request_source: Some(KeyspaceCodec::SOURCE_OLTP_HIGH.into()),
       })
       .await
     {
@@ -211,7 +211,7 @@ async fn autocommit_get_many<B: KvClient>(
       mode: ReadMode::Leader,
       budget,
       now: Instant::now(),
-      request_source: None,
+      request_source: Some(KeyspaceCodec::SOURCE_OLTP_HIGH.into()),
     })
     .await
     .map_err(|err| store_error_diag(err.into()))

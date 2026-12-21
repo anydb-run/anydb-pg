@@ -2,8 +2,11 @@
 
 use super::*;
 
-pub(crate) fn cpu_diag(err: anydb_base::Error) -> Box<PgDiag> {
-  pg_error(err.sqlstate(), err.to_string())
+pub(crate) fn check_deadline(budget: TimeoutBudget) -> PgResult<()> {
+  if let Some(kind) = budget.expired_kind(Instant::now()) {
+    return Err(pg_error(kind.sqlstate(), kind.message()));
+  }
+  Ok(())
 }
 
 pub(super) fn deadline(ms: u64, now: Instant) -> Option<Instant> {

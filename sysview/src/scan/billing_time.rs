@@ -7,29 +7,16 @@ pub(super) fn daily_row(bucket: &UsageBucket) -> Row {
     datum::int(bucket.org_id.get() as i64),
     datum::int(bucket.db_id.get() as i64),
     datum::int(sec_day(bucket.bucket_start)),
-    datum::numeric_u128(bucket.storage_byte_sec),
-    datum::float(bucket.cpu_ms),
-    datum::float(usage::cpu_hour(bucket.cpu_ms)),
-    datum::int(bucket.row_read_cnt as i64),
-    datum::int(bucket.row_write_cnt as i64),
-    datum::int(bucket.kv_read_byte as i64),
-    datum::int(bucket.kv_write_byte as i64),
-    datum::int(bucket.query_cnt as i64),
-    datum::int(bucket.txn_commit_cnt as i64),
-    datum::int(bucket.txn_rollback_cnt as i64),
+    datum::int(bucket.storage_byte),
+    datum::int(bucket.read_row_cnt as i64),
+    datum::int(bucket.write_row_cnt as i64),
   ]
 }
 
 pub(super) fn accumulate_bucket(acc: &mut UsageBucket, bucket: &UsageBucket) {
-  acc.storage_byte_sec = acc.storage_byte_sec.saturating_add(bucket.storage_byte_sec);
-  acc.cpu_ms += bucket.cpu_ms;
-  acc.row_read_cnt = acc.row_read_cnt.saturating_add(bucket.row_read_cnt);
-  acc.row_write_cnt = acc.row_write_cnt.saturating_add(bucket.row_write_cnt);
-  acc.kv_read_byte = acc.kv_read_byte.saturating_add(bucket.kv_read_byte);
-  acc.kv_write_byte = acc.kv_write_byte.saturating_add(bucket.kv_write_byte);
-  acc.query_cnt = acc.query_cnt.saturating_add(bucket.query_cnt);
-  acc.txn_commit_cnt = acc.txn_commit_cnt.saturating_add(bucket.txn_commit_cnt);
-  acc.txn_rollback_cnt = acc.txn_rollback_cnt.saturating_add(bucket.txn_rollback_cnt);
+  acc.storage_byte = acc.storage_byte.saturating_add(bucket.storage_byte);
+  acc.read_row_cnt = acc.read_row_cnt.saturating_add(bucket.read_row_cnt);
+  acc.write_row_cnt = acc.write_row_cnt.saturating_add(bucket.write_row_cnt);
 }
 
 pub(super) fn database_name<S: MetaSource>(source: &S, scope: Scope) -> String {

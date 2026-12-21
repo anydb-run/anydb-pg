@@ -39,7 +39,7 @@ pub struct PgHandler<S, R, A, H, O> {
 
 impl<S, R, A, H, O> ProtocolServerSpi for PgHandler<S, R, A, H, O>
 where
-  S: SqlSessionSpi + WireCpuSpi + 'static,
+  S: SqlSessionSpi + 'static,
   R: ReplHandlerSpi + 'static,
   A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
   H: ClusterHookSpi + 'static,
@@ -249,7 +249,7 @@ pub(super) struct PgHook<S, R, A, H> {
 
 impl<S, R, A, H, O> CoreHook<PgHandler<S, R, A, H, O>> for PgHook<S, R, A, H>
 where
-  S: SqlSessionSpi + WireCpuSpi + 'static,
+  S: SqlSessionSpi + 'static,
   R: ReplHandlerSpi + 'static,
   A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
   H: ClusterHookSpi + 'static,

@@ -13,7 +13,7 @@ use anydb_kv::KvClient;
 use anydb_trigger::{Enable, Level, ReplRole, TriggerMask, TriggerSet};
 
 use super::{cascade::CascadeState, *};
-use crate::engine::IncomingFk;
+use crate::{engine::IncomingFk, tier2::GinSpec};
 
 /// Layout of one row handed to a host hook: `(store, projection)`.
 type RowView<'a> = (&'a TableStore, &'a [ColId]);
@@ -96,6 +96,82 @@ pub(super) struct EmbedDmlHost<'a, B: KvClient> {
   query_frame: Option<usize>,
 }
 
+/// Resolves the partitioned root metadata owning one child table.
+///
+/// Shared GIN and HNSW indexes are registered on the root physical table, so
+/// child DML must resolve the same descriptor before deciding whether index
+/// maintenance applies.
+fn partition_root_meta<B: KvClient>(bridge: &BridgeCtx<'_, B>, table: &TableMeta) -> TableMeta {
+  let tier2 = &bridge.engine.tier2;
+  let (org_id, db_id) = (bridge.auth.org_id, bridge.auth.db_id);
+  let mut root = table.clone();
+  for _ in 0..64 {
+    let Some(parent_id) = tier2.parent_of_child(org_id, db_id, root.table_id) else {
+      break;
+    };
+    let parent = bridge
+      .engine
+      .catalog
+      .dir
+      .borrow()
+      .table_by_id(org_id, db_id, parent_id)
+      .map(|embed| embed.meta.clone());
+    let Some(parent) = parent else {
+      break;
+    };
+    root = parent;
+  }
+  root
+}
+
+/// Registers child-keyed aliases pointing at the shared parent GIN prefixes.
+///
+/// The child descriptor only carries a non-registrable copy of the parent
+/// index, so direct DML on a partition would otherwise skip every GIN write.
+/// Each alias keeps the parent physical prefix and index id but maps the
+/// indexed column to the child column id, keeping shared postings complete.
+fn ensure_partition_gin_alias<B: KvClient>(
+  bridge: &BridgeCtx<'_, B>,
+  child: &TableMeta,
+  root: &TableMeta,
+) {
+  let specs: Vec<GinSpec> = {
+    let map = bridge.engine.tier2.gin_map.borrow();
+    map
+      .iter()
+      .filter(|((table_id, _), _)| *table_id == root.table_id.get())
+      .filter_map(|((_, index_id), entry)| {
+        let parent_col = root.column(entry.col_id)?;
+        let child_col = child.column_li.iter().find(|column| {
+          !column.dropped
+            && column
+              .name
+              .as_str()
+              .eq_ignore_ascii_case(parent_col.name.as_str())
+        })?;
+        Some(GinSpec {
+          table_id: child.table_id.get(),
+          index_id: *index_id,
+          phys_table_id: entry.phys_table_id,
+          scope_id: root.scope_id,
+          col_id: child_col.col_id,
+          tokenizer: entry.tokenizer,
+          expression: entry.expression,
+          index_name: entry.index_name.clone(),
+        })
+      })
+      .collect()
+  };
+  for spec in specs {
+    if let Err(err) = bridge.engine.tier2.register_gin_named(spec) {
+      log::warn!(
+        "partition GIN alias for table {} could not be registered: {err}",
+        child.table_id.get()
+      );
+    }
+  }
+}
+
 impl<B: KvClient> Drop for EmbedDmlHost<'_, B> {
   fn drop(&mut self) {
     if let Some(idx) = self.query_frame.take() {
@@ -105,6 +181,11 @@ impl<B: KvClient> Drop for EmbedDmlHost<'_, B> {
 }
 
 impl<'a, B: KvClient> EmbedDmlHost<'a, B> {
+  /// Root descriptor owning the shared GIN/HNSW indexes of this table.
+  pub(super) fn root_index_meta(&self) -> TableMeta {
+    partition_root_meta(self.bridge, &self.table)
+  }
+
   pub(super) fn new(bridge: &'a BridgeCtx<'a, B>, cfg: HostCfg) -> Self {
     Self::new_with_cascade(bridge, cfg, Rc::new(RefCell::new(CascadeState::default())))
   }
@@ -165,8 +246,15 @@ impl<'a, B: KvClient> EmbedDmlHost<'a, B> {
         need_capture_new |= item.transition.new.is_some();
       }
     }
+    let root_table = partition_root_meta(bridge, &table);
+    if root_table.table_id != table.table_id {
+      ensure_partition_gin_alias(bridge, &table, &root_table);
+    }
     let has_gin = bridge.engine.tier2.has_gin(table.table_id.get());
-    let has_hnsw = bridge.engine.tier2.has_hnsw(table.table_id.get());
+    let has_hnsw = root_table
+      .index_li
+      .iter()
+      .any(|index| matches!(index.kind, IndexKind::Hnsw { .. }) && index.state.maintains_write());
     let finite_numeric_pos_li: Vec<(usize, ColId)> = full_proj
       .iter()
       .enumerate()

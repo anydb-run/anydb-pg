@@ -11,7 +11,7 @@ async fn commit_sidecar_values(
   owner: u64,
   prefix: &[u8],
   value_li: &[SidecarValue],
-) -> Result<UsageDelta, TestError> {
+) -> Result<RawUsageDelta, TestError> {
   let cfg = SqlTxnCfg::new()
     .with_budget(TimeoutBudget::empty())
     .with_owner(Some(owner));
@@ -52,8 +52,6 @@ fn gin_interleaved_transactions_keep_db_balance_and_zero_owner_keys() -> TestRes
     ] {
       run_sql(&mut session_a, stmt).await?;
     }
-    let mut balance = 0_i128;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
 
     run_sql(&mut session_a, "BEGIN").await?;
     run_sql(
@@ -67,11 +65,9 @@ fn gin_interleaved_transactions_keep_db_balance_and_zero_owner_keys() -> TestRes
     )
     .await?;
     run_sql(&mut session_a, "COMMIT").await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
-    assert!(balance > 0);
+    assert!(storage_balance(&engine, org.org_id, db.db_id) > 0);
     run_sql(&mut session_b, "DROP TABLE conc_gin").await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
-    assert_eq!(balance, 0);
+    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), 0);
     assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))
@@ -120,7 +116,6 @@ fn large_hnsw_flush_does_not_scan_the_whole_prefix() -> TestResult {
       dummy_li.push((key, empty_adjacency.clone()));
     }
     commit_sidecar_values(&engine, 101, &prefix, &dummy_li).await?;
-    let _ = engine.take_storage_transition_pending();
 
     let scans_before = cluster.scan_call_cnt();
     run_sql(

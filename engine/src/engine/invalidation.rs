@@ -13,7 +13,7 @@ use anydb_cdc::{CdcChange, InvalidationKey, WatchEvent, WatchPayload};
 use anydb_kv::KvClient;
 use anydb_org::{OrgInvalidation, OrgInvalidationTarget, UserRecord, parse_user_key};
 
-use super::EngineCtx;
+use super::{DEFAULT_SCHEMA_ID, EngineCtx};
 
 /// One user whose primary row changed in the ordered org CDC stream.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -263,7 +263,13 @@ impl<B: KvClient> EngineCtx<B> {
     }
     let next = match msg.key {
       InvalidationKey::All => {
+        let db_li: Vec<(OrgId, DatabaseId)> =
+          self.inval.db_state.borrow().keys().copied().collect();
+        self.stop_all_subscription();
         self.clear_metadata(msg.new_epoch, ts);
+        for (org_id, db_id) in db_li {
+          self.schedule_subscription_reconcile(org_id, db_id);
+        }
         0
       }
       InvalidationKey::Table {
@@ -304,6 +310,8 @@ impl<B: KvClient> EngineCtx<B> {
         // tables, views, or sequences, so the next entry reloads the full DB
         // snapshot atomically instead of refreshing only DatabaseMeta.
         let next = self.mark_db_stale(org_id, db_id, 0, None);
+        self.stop_db_subscriptions(org_id, db_id);
+        self.schedule_subscription_reconcile(org_id, db_id);
         self.touch_idle_db(org_id, db_id);
         next
       }
@@ -323,6 +331,8 @@ impl<B: KvClient> EngineCtx<B> {
           self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
           self.inval.idle_db.borrow_mut().remove(org_id, db_id);
           self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
+          self.stop_db_subscriptions(org_id, db_id);
+          self.schedule_subscription_reconcile(org_id, db_id);
           self.advance_db_epoch(org_id, db_id, 0)
         }
       }
@@ -345,6 +355,10 @@ impl<B: KvClient> EngineCtx<B> {
         // A schema-scoped refresh replaces only one schema's non-table
         // objects at the next entry point while every resident object stays
         // readable meanwhile.
+        if schema_id == DEFAULT_SCHEMA_ID {
+          self.stop_db_subscriptions(org_id, db_id);
+          self.schedule_subscription_reconcile(org_id, db_id);
+        }
         self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
         self.clear_plan_cache();
         self.mark_schema_pending(org_id, db_id, schema_id)
@@ -376,8 +390,10 @@ impl<B: KvClient> EngineCtx<B> {
           .keys()
           .filter_map(|(org, db)| (*org == org_id).then_some(*db))
           .collect();
+        self.stop_org_subscription(org_id);
         for db_id in db_li {
           self.mark_db_stale(org_id, db_id, 0, None);
+          self.schedule_subscription_reconcile(org_id, db_id);
         }
         self.catalog.stats_cache.evict_org(org_id);
         self.catalog.catalog_snap_cache.evict_org(org_id);

@@ -3,7 +3,7 @@
 
 use std::error;
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, TimeoutBudget, Tso, UsageSlice};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_engine::{EngineCtx, RuntimeInvalidation};
@@ -49,14 +49,9 @@ fn idle_db_lru_evicts_cold_dbs_and_respects_pins() -> TestResult {
   assert!(evicted > 0);
   assert_eq!(engine.metadata_cache_stats().idle_db_len, 64);
 
-  // Auxiliary usage map is capped when trimmed.
-  for id in 1..=20_000_u64 {
-    let mut slice = UsageSlice::new(EngineKind::Pg, 1, org, DatabaseId::new(id), RoleId::new(1));
-    slice.write_byte_cnt = 1;
-    engine.record_usage_compaction(slice);
-  }
+  // Auxiliary usage map starts clean and trimming keeps it bounded.
   engine.trim_auxiliary_maps();
-  assert!(engine.metadata_cache_stats().usage_committed_len <= 16_384);
+  assert_eq!(engine.metadata_cache_stats().usage_committed_len, 0);
   Ok(())
 }
 

@@ -1,10 +1,7 @@
 //! `SqlSessionSpi` implementation for the embedded session.
 
-use core::cell::Cell;
-
 use anydb_kv::KvClient;
 use anydb_pg_proto::{SimpleStreamChunk, SimpleStreamStart};
-use anydb_pg_server::WireCpuSpi;
 use hio_sync::AbortSource;
 
 use super::{prelude::*, tier2::PlSelectDesc, *};
@@ -56,44 +53,27 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
   ) -> PgResult<Vec<ExecOutput<'s>>> {
     Box::pin(async move {
       self.env.stmt_now_micro = now_us();
-      self.drop_copy_meter();
       let metric = Rc::clone(&self.env.metric);
       let _active = metric.enter_active();
       let engine = Rc::clone(&self.engine);
       let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
-      let mut meter = self.cpu_meter().await?;
-      let prep = meter
-        .track(async {
-          // A new statement supersedes any `COPY TO STDOUT` cursor the client
-          // left unread, whose scan and autocommit transaction must end first.
-          self.reap_copy_out(timeout).await;
-          self
-            .begin_execution(session_pid, sql, Self::needs_cluster_view(sql), timeout)
-            .await
-        })
+      // A new statement supersedes any `COPY TO STDOUT` cursor the client
+      // left unread, whose scan and autocommit transaction must end first.
+      self.reap_copy_out(timeout).await;
+      let prep = self
+        .begin_execution(session_pid, sql, Self::needs_cluster_view(sql), timeout)
         .await;
-      let prep = match prep {
-        Ok(inner) => inner,
-        Err(err) => Err(diag::cpu_diag(err)),
-      };
       if let Err(diag) = prep {
         let _ = pinned(|| self.abort_statement()).await;
         Self::finish_execution(&engine, session_pid, timeout).await;
-        return self.finish_cpu(&meter, 0, Ok(Err(diag)));
+        return Err(diag);
       }
       if abort.is_aborted() {
         let _ = pinned(|| self.abort_statement()).await;
         Self::finish_execution(&engine, session_pid, timeout).await;
-        return self.finish_cpu(
-          &meter,
-          0,
-          Ok(Err(pg_error(
-            SQLSTATE_QUERY_CANCELED,
-            "canceling statement",
-          ))),
-        );
+        return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
       }
-      let result = Box::pin(self.execute_simple_inner(sql, timeout, abort, meter)).await;
+      let result = Box::pin(self.execute_simple_inner(sql, timeout, abort)).await;
       Self::finish_execution(&engine, session_pid, timeout).await;
       result
     })
@@ -265,19 +245,13 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<()> {
-    let mut meter = self.cpu_meter().await?;
-    let result = meter
-      .track(pinned(|| {
-        self.parse_inner(name, sql, param_oid_li, timeout, abort)
-      }))
-      .await;
-    self.finish_cpu(&meter, 0, result)
+    self
+      .parse_inner(name, sql, param_oid_li, timeout, abort)
+      .await
   }
 
   async fn bind(&mut self, req: BindReq<'_>) -> PgResult<()> {
-    let mut meter = self.cpu_meter().await?;
-    let result = meter.track(self.bind_inner(req)).await;
-    self.finish_cpu(&meter, 0, result)
+    self.bind_inner(req).await
   }
 
   async fn describe_stmt<'s>(&'s self, stmt: &str) -> PgResult<StmtDescription<'s>> {
@@ -344,7 +318,7 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
     abort: &AbortToken,
   ) -> PgResult<ExecOutput<'s>> {
     self
-      .execute_portal_metered(portal, max_row, timeout, abort)
+      .execute_portal(portal, max_row, timeout, abort)
       .await
   }
 
@@ -515,69 +489,34 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<()> {
-    let mut meter = match self.take_copy_meter() {
-      Some(meter) => meter,
-      None => self.cpu_meter().await?,
-    };
-    let before = meter.used_ns();
-    let worker_meter = meter.child();
-    let worker_used = Cell::new(0_u64);
-    let tracked = meter
-      .track(async {
-        if abort.is_aborted() {
-          if let Some(mut state) = self.output.copy_in_state.take() {
-            let used = self.copy_in_discard(&mut state.decoder).await;
-            worker_used.set(worker_used.get().saturating_add(used));
-          }
-          return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling COPY stream"));
-        }
-        let Some(mut state) = self.output.copy_in_state.take() else {
-          return Err(pg_error(
-            SQLSTATE_PROTOCOL_VIOLATION,
-            "COPY data outside COPY FROM STDIN",
-          ));
-        };
-        state.decoder.prime_worker_meter(worker_meter);
-        let outcome = self
-          .copy_in_feed(&state.payload, &mut state.decoder, data, timeout, abort)
-          .await;
-        match outcome {
-          Ok(()) => match cpu::checkpoint().map_err(diag::cpu_diag) {
-            Ok(()) => {
-              self.output.copy_in_state = Some(state);
-              Ok(())
-            }
-            Err(diag) => {
-              let used = self.copy_in_discard(&mut state.decoder).await;
-              worker_used.set(worker_used.get().saturating_add(used));
-              Err(diag)
-            }
-          },
-          Err(diag) => {
-            let used = self.copy_in_discard(&mut state.decoder).await;
-            worker_used.set(worker_used.get().saturating_add(used));
-            Err(diag)
-          }
-        }
-      })
-      .await;
-    let mut worker_delta = worker_used.get();
-    if let Some(state) = self.output.copy_in_state.as_mut() {
-      worker_delta = worker_delta.saturating_add(state.decoder.take_worker_cpu_ns());
-    }
-    meter.absorb(worker_delta);
-    let result = self.finish_cpu(&meter, before, tracked);
-    if result.is_err() {
+    if abort.is_aborted() {
       if let Some(mut state) = self.output.copy_in_state.take() {
         self.copy_in_discard(&mut state.decoder).await;
       }
-      if self.txn.state == TransactionStatus::InTransaction {
-        self.mark_failed().await?;
-      }
-    } else if self.output.copy_in_state.is_some() {
-      self.store_copy_meter(meter);
+      return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling COPY stream"));
     }
-    result
+    let Some(mut state) = self.output.copy_in_state.take() else {
+      return Err(pg_error(
+        SQLSTATE_PROTOCOL_VIOLATION,
+        "COPY data outside COPY FROM STDIN",
+      ));
+    };
+    let outcome = self
+      .copy_in_feed(&state.payload, &mut state.decoder, data, timeout, abort)
+      .await;
+    match outcome {
+      Ok(()) => {
+        self.output.copy_in_state = Some(state);
+        Ok(())
+      }
+      Err(diag) => {
+        self.copy_in_discard(&mut state.decoder).await;
+        if self.txn.state == TransactionStatus::InTransaction {
+          self.mark_failed().await?;
+        }
+        Err(diag)
+      }
+    }
   }
 
   async fn next_copy_out(
@@ -585,113 +524,65 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<CopyOutStep> {
-    let mut meter = match self.take_copy_meter() {
-      Some(meter) => meter,
-      None => self.cpu_meter().await?,
-    };
-    let before = meter.used_ns();
-    let tracked = meter
-      .track(async {
-        if abort.is_aborted() {
-          self.discard_copy_out(timeout).await;
-          return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling COPY stream"));
-        }
-        let stepped = {
-          let Some(stream) = self.output.copy_out_stream.as_mut() else {
-            return Ok(CopyOutStep::Done(String::from("COPY 0")));
-          };
-          let now_micro = self.env.stmt_now_micro;
-          match stream.next(timeout, abort, now_micro).await {
-            Ok(Some(chunk)) => Ok(CopyOutStep::Chunk(chunk)),
-            Ok(None) => Ok(CopyOutStep::Done(command_tag("COPY", stream.row_cnt()))),
-            Err(diag) => Err(diag),
-          }
-        };
-        match stepped {
-          Ok(step) => {
-            cpu::checkpoint().map_err(diag::cpu_diag)?;
-            if matches!(step, CopyOutStep::Done(_)) {
-              self.finish_copy_out(timeout).await?;
-            }
-            Ok(step)
-          }
-          Err(diag) => {
-            self.discard_copy_out(timeout).await;
-            Err(diag)
-          }
-        }
-      })
-      .await;
-    let result = self.finish_cpu(&meter, before, tracked);
-    let done = matches!(&result, Ok(CopyOutStep::Done(_)));
-    if result.is_ok() {
-      if !done {
-        self.store_copy_meter(meter);
-      }
-    } else if self.output.copy_out_stream.is_some() {
+    if abort.is_aborted() {
       self.discard_copy_out(timeout).await;
+      return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling COPY stream"));
     }
-    result
+    let stepped = {
+      let Some(stream) = self.output.copy_out_stream.as_mut() else {
+        return Ok(CopyOutStep::Done(String::from("COPY 0")));
+      };
+      let now_micro = self.env.stmt_now_micro;
+      match stream.next(timeout, abort, now_micro).await {
+        Ok(Some(chunk)) => Ok(CopyOutStep::Chunk(chunk)),
+        Ok(None) => Ok(CopyOutStep::Done(command_tag("COPY", stream.row_cnt()))),
+        Err(diag) => Err(diag),
+      }
+    };
+    match stepped {
+      Ok(step) => {
+        if matches!(step, CopyOutStep::Done(_)) {
+          self.finish_copy_out(timeout).await?;
+        }
+        Ok(step)
+      }
+      Err(diag) => {
+        self.discard_copy_out(timeout).await;
+        Err(diag)
+      }
+    }
   }
 
   async fn copy_in_finish(&mut self, timeout: TimeoutBudget, abort: &AbortToken) -> PgResult<u64> {
     Box::pin(async move {
-      let mut meter = match self.take_copy_meter() {
-        Some(meter) => meter,
-        None => self.cpu_meter().await?,
+      let Some(mut state) = self.output.copy_in_state.take() else {
+        return Err(pg_error(
+          SQLSTATE_PROTOCOL_VIOLATION,
+          "COPY FROM STDIN is not active",
+        ));
       };
-      let before = meter.used_ns();
-      let worker_meter = meter.child();
-      let worker_used = Cell::new(0_u64);
-      let tracked = meter
-        .track(async {
-          let Some(mut state) = self.output.copy_in_state.take() else {
-            return Err(pg_error(
-              SQLSTATE_PROTOCOL_VIOLATION,
-              "COPY FROM STDIN is not active",
-            ));
-          };
-          state.decoder.prime_worker_meter(worker_meter);
-          let outcome = self
-            .copy_in_finish_stream(&state.payload, &mut state.decoder, timeout, abort)
-            .await;
-          let used = state.decoder.take_worker_cpu_ns();
-          worker_used.set(worker_used.get().saturating_add(used));
-          // A failed `COPY` inside an explicit transaction must leave it in the
-          // failed state instead of silently accepting the next statement.
-          if outcome.is_err() && self.txn.state == TransactionStatus::InTransaction {
-            self.mark_failed().await?;
-          }
-          outcome
-        })
+      let outcome = self
+        .copy_in_finish_stream(&state.payload, &mut state.decoder, timeout, abort)
         .await;
-      meter.absorb(worker_used.get());
-      let result = self.finish_cpu(&meter, before, tracked);
-      if result.is_err() {
-        if let Some(mut state) = self.output.copy_in_state.take() {
-          self.copy_in_discard(&mut state.decoder).await;
-        }
+      // A failed `COPY` inside an explicit transaction must leave it in the
+      // failed state instead of silently accepting the next statement.
+      if outcome.is_err() && self.txn.state == TransactionStatus::InTransaction {
+        self.mark_failed().await?;
+      }
+      if outcome.is_err() {
+        self.copy_in_discard(&mut state.decoder).await;
         if self.txn.state == TransactionStatus::InTransaction {
           self.mark_failed().await?;
         }
       }
-      result
+      outcome
     })
     .await
   }
 
   async fn copy_in_abort(&mut self) -> PgResult<()> {
-    let mut worker_cpu = 0;
     if let Some(mut state) = self.output.copy_in_state.take() {
-      worker_cpu = self.copy_in_discard(&mut state.decoder).await;
-    }
-    match self.take_copy_meter() {
-      Some(mut meter) => {
-        let before = meter.used_ns();
-        meter.absorb(worker_cpu);
-        self.finish_cpu(&meter, before, Ok(Ok(())))?;
-      }
-      None => self.drop_copy_meter(),
+      self.copy_in_discard(&mut state.decoder).await;
     }
     if self.txn.state == TransactionStatus::InTransaction {
       self.mark_failed().await?;
@@ -699,15 +590,5 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
       self.exec_rollback().await?;
     }
     Ok(())
-  }
-}
-
-impl<B: KvClient> WireCpuSpi for EmbedSqlSession<B> {
-  async fn begin_wire_meter(&mut self) -> PgResult<CpuMeter> {
-    self.open_wire_meter().await
-  }
-
-  fn finish_wire_meter(&mut self, meter: CpuMeter) -> bool {
-    self.close_wire_meter(meter)
   }
 }

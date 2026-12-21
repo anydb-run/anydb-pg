@@ -1,7 +1,7 @@
 //! Inbound apply sink backed by one core TiKV client.
 
 use anydb_autoid::{SysIdAllocator, TiKvAutoIdStore};
-use anydb_base::TableId;
+use anydb_base::{RawUsageDelta, TableId};
 use anydb_catalog::TxIdAllocator;
 use anydb_kv::KvClient;
 use anydb_trigger::RowImage;
@@ -20,6 +20,10 @@ mod txn;
 use pending::{CopyCommitTarget, PendingCommit, pending_commit_key};
 use sync::{CopyCtx, SubSyncCtx, copy_cursor_key, decode_copy_cursor};
 use txn::TriggerCfg;
+
+/// Callback folding one committed inbound transaction's raw deltas into the
+/// local usage map without touching storage.
+pub(crate) type InboundUsageMeter = Rc<dyn Fn(OrgId, DatabaseId, u64, RawUsageDelta)>;
 
 /// Storage binding of one inbound replication sink.
 pub struct InboundSinkStorage<B: KvClient = TiKvClient> {
@@ -62,6 +66,8 @@ pub struct EmbedInboundSink<B: KvClient = TiKvClient> {
   pending_checked: bool,
   /// Updatability proofs keyed by `(relation OID, target table id)`.
   identity_proof_map: HashMap<(u32, TableId), row::IdentityProof>,
+  /// Lightweight raw usage callback invoked once per committed inbound txn.
+  usage_meter: Option<InboundUsageMeter>,
 }
 
 impl<B: KvClient> Drop for EmbedInboundSink<B> {
@@ -109,6 +115,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       pending_commit: None,
       pending_checked: false,
       identity_proof_map: HashMap::default(),
+      usage_meter: None,
     }
   }
 
@@ -119,6 +126,13 @@ impl<B: KvClient> EmbedInboundSink<B> {
     alloc: Rc<SysIdAllocator<TiKvAutoIdStore<B>>>,
   ) -> Self {
     self.row_id_alloc = Some(alloc);
+    self
+  }
+
+  /// Installs the raw usage callback for committed inbound transactions.
+  #[must_use]
+  pub(crate) fn with_usage_meter(mut self, meter: InboundUsageMeter) -> Self {
+    self.usage_meter = Some(meter);
     self
   }
 
@@ -187,9 +201,6 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
   }
 
   async fn insert(&mut self, relation: &InboundRelation, row: &InboundRow) -> ReplResult<()> {
-    if self.copy_row_committed(relation).await? {
-      return Ok(());
-    }
     if self.trigger_cfg.is_some() && self.active_txn.is_none() {
       let _ = self.ensure_txn_rc().await?;
     }

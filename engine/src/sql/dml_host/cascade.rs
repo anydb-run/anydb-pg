@@ -38,9 +38,8 @@ use super::{
 };
 use crate::{
   engine::{EmbedCatalog, EngineCtx, IncomingFk},
-  sql::ddl::compile_index_spec,
   pl_host::RoutineTrampoline,
-  sql::diag::store_error_diag,
+  sql::{ddl::compile_index_spec, diag::store_error_diag},
   tier2::{AfterTriggerState, GinPending},
 };
 

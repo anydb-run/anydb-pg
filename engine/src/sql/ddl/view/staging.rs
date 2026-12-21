@@ -8,7 +8,7 @@ use anydb_index::NodeWrite;
 use anydb_kv::KvClient;
 
 use super::super::prelude::*;
-use crate::engine::{MATVIEW_REFRESH_RENEW_MS, SidecarKeyReconcileReq, SidecarKind};
+use crate::engine::MATVIEW_REFRESH_RENEW_MS;
 
 /// One staging HNSW index and its indexed column.
 type StagingHnswLi<B> = Vec<(KvHnswIndex<HnswUsageKv<B>>, ColId)>;
@@ -133,7 +133,6 @@ pub(super) async fn populate_staging_rows<B: KvClient>(
   let now_ms = tso_physical_ms(hnsw_before_ts);
   let alloc = GinDocAllocator::new(engine.catalog.auto_id.as_ref());
   let write = GinWriteKey::new(GinDocKey::new(auth.org_id, auth.db_id), now_ms, budget);
-  let mut last_commit_ts = 0;
   let mut last_renew = Instant::now();
 
   for chunk in row_li.chunks(MATVIEW_COMMIT_BATCH) {
@@ -211,7 +210,6 @@ pub(super) async fn populate_staging_rows<B: KvClient>(
       .commit()
       .await
       .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-    last_commit_ts = outcome.commit_ts;
     engine.record_txn_usage(&outcome.usage, auth, outcome.commit_ts);
     for (index, col_id) in &mut staging_hnsw_li {
       for (row_id, val_li) in &staged_li {
@@ -244,25 +242,6 @@ pub(super) async fn populate_staging_rows<B: KvClient>(
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
       > 0
     {}
-  }
-  for (index, _) in &staging_hnsw_li {
-    let changed = index.backend().drain_recorded();
-    if changed.is_empty() {
-      continue;
-    }
-    engine
-      .reconcile_sidecar_key_li(SidecarKeyReconcileReq {
-        kind: SidecarKind::Hnsw,
-        prefix: index.logical_prefix(),
-        key_li: &changed,
-        org_id: auth.org_id,
-        db_id: auth.db_id,
-        before_ts: hnsw_before_ts,
-        commit_ts: last_commit_ts,
-        budget,
-      })
-      .await
-      .map_err(store_diag)?;
   }
   Ok(())
 }

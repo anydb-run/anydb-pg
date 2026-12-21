@@ -1,8 +1,7 @@
 //! Org, role, database and usage administration.
 
-use anydb_admin_core::{AdminIdentity, Error as AdminError, GroupAdminSpi, TiKvAdminPlane};
+use anydb_admin_core::TiKvAdminPlane;
 use anydb_org::{DEFAULT_ORG, seed_org_id};
-use anydb_runtime::Error as RuntimeError;
 
 use super::*;
 use crate::{repl::EmbedReplSlotView, sql::pinned, tier2::view_trigger_rel_id};
@@ -21,34 +20,6 @@ impl<B: KvClient> EngineCtx<B> {
       DEFAULT_ORG,
     )
     .with_engine(EngineKind::Pg, self.backend.clone())
-  }
-
-  /// Idempotently seeds the built-in default CPU groups in `<prefix>_sys`.
-  ///
-  /// Existing operator-tuned limits are preserved. A retryable storage conflict
-  /// stays wrapped in `Error::Kv` so concurrent core boots can retry cleanly.
-  ///
-  /// # Errors
-  ///
-  /// Returns the control-plane storage or validation failure.
-  pub async fn init_default_cpu_groups(&self) -> Result<()> {
-    let identity = AdminIdentity {
-      org_id: seed_org_id(DEFAULT_ORG),
-      org_name: DEFAULT_ORG.to_owned(),
-      role_id: RoleId::new(1),
-      role_name: String::from("system"),
-      user_id: None,
-      scope: RoleScope::ClusterSuperuser,
-      platform: true,
-    };
-    self
-      .admin_plane()
-      .init_default_groups(&identity, TimeoutBudget::empty())
-      .await
-      .map_err(|err| match err {
-        AdminError::Kv(err) => err.into(),
-        other => RuntimeError::Runtime(Box::new(other.to_string())),
-      })
   }
 
   /// Whether `login` is frozen inside `org_id`.
@@ -102,23 +73,8 @@ impl<B: KvClient> EngineCtx<B> {
       .borrow()
       .set_frozen(org_id, login, frozen, cur_gen);
   }
-  /// Records a compacted billing usage slice into the per-core committed map.
-  pub fn record_usage_compaction(&self, mut slice: UsageSlice) {
-    if slice.is_zero() {
-      return;
-    }
-    // This mirror spans every login in the database.
-    slice.user_id = 0;
-    slice.role_id = 0;
-    let mut map = self.runtime.usage_committed.borrow_mut();
-    map
-      .entry((slice.org_id, slice.db_id))
-      .and_modify(|prev| prev.merge(slice))
-      .or_insert(slice);
-  }
-
-  /// Returns the committed billing slice observed for `(org_id, db_id)`.
-  pub fn committed_usage(&self, org_id: OrgId, db_id: DatabaseId) -> UsageSlice {
+  /// Returns the committed raw usage mirror observed for `(org_id, db_id)`.
+  pub fn committed_usage(&self, org_id: OrgId, db_id: DatabaseId) -> RawUsageDelta {
     self
       .runtime
       .usage_committed
@@ -172,6 +128,8 @@ impl<B: KvClient> EngineCtx<B> {
             max_conn: 0,
             is_template: false,
             allow_connections: true,
+            phys_extent_li: Vec::new(),
+            phys_alloc_cursor: 0,
           }
         }
       })
@@ -419,11 +377,6 @@ impl<B: KvClient> EngineCtx<B> {
       plugin_reg: Some(Rc::clone(&self.plugin.reg)),
       sql_func_li: self.tier2.sql_function_li(org_id, db_id),
     }
-  }
-
-  /// Worker-local group cache. Only the trusted login service updates bindings.
-  pub fn cpu_policy(&self) -> &GroupPolicy {
-    &self.runtime.cpu_policy
   }
 
   /// Installs the worker usage sink bound to the Infra collector ring.

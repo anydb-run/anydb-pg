@@ -42,7 +42,7 @@ use hio::{
 use ihash::HashMap;
 
 use crate::{
-  ADMIN_SHUTDOWN_MSG, WireCpuSpi, auth,
+  ADMIN_SHUTDOWN_MSG, auth,
   cancel::{self, CancelCfg, CancelMatch, CancelRateLimiter, PidAlloc, register_active},
   cluster::{CancelListenerSpi, ClusterHookSpi, NotifyListenerSpi},
   encode,
@@ -201,7 +201,7 @@ pub struct Server<S, R, A, H> {
 
 impl<S, R, A, H> Server<S, R, A, H>
 where
-  S: SqlSessionSpi + WireCpuSpi + 'static,
+  S: SqlSessionSpi + 'static,
   R: ReplHandlerSpi + 'static,
   A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
   H: ClusterHookSpi + 'static,
@@ -573,7 +573,7 @@ struct CancelTask<C, S, R, A, H> {
 impl<C, S, R, A, H> ListenerTask for CancelTask<C, S, R, A, H>
 where
   C: CancelListenerSpi,
-  S: SqlSessionSpi + WireCpuSpi + 'static,
+  S: SqlSessionSpi + 'static,
   R: ReplHandlerSpi + 'static,
   A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
   H: ClusterHookSpi + 'static,
@@ -642,7 +642,7 @@ async fn drive_listener<L: ListenerTask>(mut task: L, stop: Shutdown) {
 /// Background scheduling group aligned with `anydb_grpc::sched::BACKGROUND_GROUP` (`id = 2`, share `1_000`).
 ///
 /// `anydb_pg_server` does not depend on `anydb_grpc`; groups `3..=7` stay
-/// reserved for per-organization WFQ groups in `anydb_base::cpu::org`.
+
 const BACKGROUND_GROUP: SchedGroup = match SchedGroup::from_raw(2) {
   Some(group) => group,
   None => SchedGroup::DEFAULT,
@@ -668,7 +668,7 @@ fn spawn_cancel_listener<S, R, A, H, C>(
   server: Rc<Server<S, R, A, H>>,
   stop: Shutdown,
 ) where
-  S: SqlSessionSpi + WireCpuSpi + 'static,
+  S: SqlSessionSpi + 'static,
   R: ReplHandlerSpi + 'static,
   A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
   H: ClusterHookSpi + 'static,
@@ -688,7 +688,7 @@ fn spawn_cancel_listener<S, R, A, H, C>(
 /// Dispatches every cancel signal queued by the latest listener poll.
 fn drain_cancel_batch<S, R, A, H, C>(listener: &mut C, server: &Server<S, R, A, H>)
 where
-  S: SqlSessionSpi + WireCpuSpi + 'static,
+  S: SqlSessionSpi + 'static,
   R: ReplHandlerSpi + 'static,
   A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
   H: ClusterHookSpi + 'static,

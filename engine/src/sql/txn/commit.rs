@@ -1,4 +1,3 @@
-
 use super::*;
 
 impl<B: KvClient> EmbedSqlSession<B> {
@@ -53,13 +52,13 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let gin_op_li = self.txn.gin_pending.borrow_mut().take();
     let gin_applied = !gin_op_li.is_empty();
     if !gin_op_li.is_empty()
-      && let Err(message) = pinned(|| self.apply_gin_ops_in_txn(&mut txn, gin_op_li, budget)).await
+      && let Err(err) = pinned(|| self.apply_gin_ops_in_txn(&mut txn, gin_op_li, budget)).await
     {
       if let Err(rollback_err) = txn.rollback().await {
         log::warn!("gin staging rollback failed: {rollback_err}");
       }
       self.gin_discard();
-      return Err(pg_error(SQLSTATE_INTERNAL_ERROR, message));
+      return Err(err);
     }
     let hnsw_early = self.txn.hnsw_pending.borrow().has_early();
     let hnsw_stage = {
@@ -85,10 +84,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
     if hnsw_early {
       self.txn.hnsw_pending.borrow_mut().clear_pending();
     }
-    if let Err(err) = cpu::checkpoint() {
+    if let Err(err) = diag::check_deadline(budget) {
       let _ = txn.rollback().await;
       self.gin_discard();
-      return Err(diag::cpu_diag(err));
+      return Err(err);
     }
     let commit_res = txn.commit().await;
     drop(txn);
@@ -107,6 +106,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     self
       .engine
       .record_txn_usage(&outcome.usage, &self.identity.login_auth, outcome.commit_ts);
+    self.flush_usage();
     // HNSW nodes are written outside `SqlTxn`. The intent rows are already
     // durable with the base rows, so a failed graph write is replayed from
     // them after a restart instead of leaving a silent divergence.
@@ -116,7 +116,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let hnsw_usage = HnswUsageCtx {
       org_id: self.identity.login_auth.org_id,
       db_id: self.identity.login_auth.db_id,
-      commit_ts: outcome.commit_ts,
     };
     Box::pin(HnswBuffer::flush_commit(
       self.engine.as_ref(),
@@ -222,7 +221,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     txn: &mut SqlTxn<B>,
     op_li: Vec<GinOp>,
     budget: TimeoutBudget,
-  ) -> Result<(), String> {
+  ) -> PgResult<()> {
     let mut table_id_li = Vec::new();
     for op in &op_li {
       let table_id = match op {
@@ -241,7 +240,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .tso
       .tso()
       .await
-      .map_err(|err| err.to_string())?;
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     let ctx = GinWriteCtx {
       org_id: self.identity.auth.org_id,
       db_id: self.identity.auth.db_id,
@@ -255,6 +254,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .tier2
       .gin_apply_op_li(&mut store, &alloc, ctx, op_li)
       .await
+      .map_err(|err| pg_error(err.sqlstate(), err.to_string()))
   }
 
   /// Drops every staged index mutation after a rollback or statement failure.

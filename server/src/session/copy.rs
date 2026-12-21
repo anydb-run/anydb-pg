@@ -4,7 +4,7 @@ use anydb_pg_proto::CopyOutStep;
 
 use super::*;
 
-impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Discards the open `COPY FROM STDIN` stream before clearing its state.
   ///
   /// A cancelled or expired copy must reach the executor, otherwise the open

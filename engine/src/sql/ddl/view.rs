@@ -520,9 +520,7 @@ pub(super) async fn exec_refresh_matview<B: KvClient>(
 
   let now_ms = tso_physical_ms(engine.store.tso.tso().await.map_err(store_diag)?);
   let staging_phys_table_id = engine
-    .catalog
-    .sys_id
-    .next_phys_table_id(now_ms, budget)
+    .alloc_database_phys_table_id(auth.org_id, auth.db_id, now_ms, budget)
     .await
     .map_err(store_diag)?;
   let unique_index_id = matview

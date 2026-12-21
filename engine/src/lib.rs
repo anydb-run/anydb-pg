@@ -37,8 +37,7 @@ pub use engine::{EngineCtx, MetadataCacheStats, OrgCatalog, RuntimeInvalidation}
 pub use instance::{
   AnyDbBuilder, AnyDbInstance, CoreBoot, CoreRole, CoreSpec, SessionHandle, TopologyRuntime,
   WorkerReq, own_output, run_topology, run_topology_with_boot, run_topology_with_plugin_set,
-  run_topology_with_plugin_set_and_usage,
-};
+  };
 pub use module::PgModule;
 pub use opener::TikvOpener;
 pub use repl::EmbedReplBackend;

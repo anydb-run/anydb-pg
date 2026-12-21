@@ -37,7 +37,7 @@ async fn send_row_tail(
   Ok(())
 }
 
-impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Opens the implicit transaction of a new extended-query pipeline.
   ///
   /// PostgreSQL wraps one extended-query series ending in `Sync` in a single

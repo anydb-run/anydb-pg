@@ -3,7 +3,7 @@
 use super::{wire_mode::WireMode, *};
 use crate::idle::PendingOverlay;
 
-impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Sends every notification queued for this session and reports whether any
   /// frame was written.
   pub(super) fn send_notification_li(&mut self) -> Result<bool> {

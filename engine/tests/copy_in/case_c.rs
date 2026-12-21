@@ -218,7 +218,6 @@ fn copy_in_large_record_across_chunk_scan_once_and_decode() -> TestResult {
   })
 }
 
-use core::num::NonZeroU32;
 
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use hio::time::sleep;
@@ -488,70 +487,6 @@ fn copy_in_implicit_pipeline_rolls_back_with_preceding_insert() -> TestResult {
   })
 }
 
-#[test]
-fn copy_in_worker_cpu_count_and_group_limit_interrupt() -> TestResult {
-  run_test(|| async {
-    let (engine, mut s) = new_engine_session_with(&AnyDbConfig::default()).await?;
-    exec_ok(&mut s, "create table cp_cpu_w (id int primary key)").await?;
-    exec_ok(
-      &mut s,
-      "create function cp_cpu_w_trg() returns trigger language plpgsql as $$ \
-       declare n int := 0; begin \
-         for i in 1..5000 loop n := n + 1; end loop; \
-         return new; end $$",
-    )
-    .await?;
-    exec_ok(
-      &mut s,
-      "create trigger cp_cpu_w_before before insert on cp_cpu_w \
-       for each row execute function cp_cpu_w_trg()",
-    )
-    .await?;
-    engine
-      .cpu_policy()
-      .set_default(NonZeroU32::new(60_000).unwrap());
-    let payload: String = (0..80).map(|id| format!("{id}\n")).collect();
-    assert_eq!(
-      run_copy_in(&mut s, "copy cp_cpu_w from stdin", payload.as_bytes()).await?,
-      80
-    );
-    let usage = s.take_usage(1).sql_cpu_us;
-    assert!(
-      usage >= 1_000,
-      "worker trigger CPU must be billed to the statement: {usage}"
-    );
-
-    engine.cpu_policy().set_default(NonZeroU32::new(5).unwrap());
-    exec_ok(&mut s, "copy cp_cpu_w from stdin").await?;
-    let budget = TimeoutBudget::empty();
-    let token = AbortSource::new().token();
-    let mut err = None;
-    for id in 100..400 {
-      let row = format!("{id}\n");
-      match s.copy_in_data(row.as_bytes(), budget, &token).await {
-        Ok(()) => {}
-        Err(limit) => {
-          err = Some(limit);
-          break;
-        }
-      }
-    }
-    if err.is_none() {
-      err = s.copy_in_finish(budget, &token).await.err();
-    }
-    let err = err.ok_or("the CPU group limit must interrupt the worker")?;
-    assert_eq!(err.sqlstate, "57014", "{err:?}");
-    assert!(err.message.contains("CPU"), "{err:?}");
-    assert!(s.take_usage(1).sql_cpu_us >= 1_000);
-    engine
-      .cpu_policy()
-      .set_default(NonZeroU32::new(60_000).unwrap());
-    assert_cell(&mut s, "select count(*) from cp_cpu_w", "80").await?;
-    Ok(())
-  })
-}
-
-#[cfg(feature = "pgvector")]
 #[test]
 fn copy_in_hnsw_large_stream_and_rollback() -> TestResult {
   run_test(|| async {

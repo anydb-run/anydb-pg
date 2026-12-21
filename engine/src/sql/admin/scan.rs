@@ -4,8 +4,7 @@ use core::slice::from_ref;
 use std::rc::Rc;
 
 use anydb_admin_core::{
-  AdminIdentity, BillAdminSpi, BillEntryRow, CpuGroup, DbView, GroupAdminSpi, OrgAdminSpi,
-  OrgView, PaymentEntryRow, TiKvAdminPlane, UsageAdminSpi, UsageDetailRow,
+  AdminIdentity, DbView, OrgAdminSpi, OrgView, TiKvAdminPlane, UsageAdminSpi, UsageDetailRow,
   UsageManifestRow, UserAdminSpi, UserView,
 };
 use anydb_admin_core::spi::{AdminScanReq, UsageDetailScanReq};
@@ -34,9 +33,8 @@ use crate::{
 mod loader;
 
 use loader::{
-  load_org_row_li, load_db_row_li, load_user_row_li, load_grant_row_li,
-  load_cpu_group_row_li, load_org_cpu_group_row_li, load_user_cpu_group_row_li, load_frozen_row_li,
-  load_usage_row_li, load_bill_row_li, load_payment_row_li, load_org_weight_row_li,
+  load_org_row_li, load_db_row_li, load_user_row_li, load_grant_row_li, load_frozen_row_li,
+  load_usage_row_li,
 };
 
 const ADMIN_SCAN_PAGE_LIMIT: usize = 256;
@@ -172,7 +170,6 @@ struct AdminScanFilter {
   db_id: Option<u64>,
   user_id: Option<u64>,
   month: Option<u32>,
-  group_id: Option<u32>,
   login: Option<String>,
   limit: Option<usize>,
   impossible: bool,
@@ -365,19 +362,6 @@ fn apply_conjunct(
         filter.impossible = true;
       }
       merge_value(&mut filter.month, month, &mut filter.impossible)
-    }
-    "group_id" => {
-      let Some(value) = const_u64(plan, val_expr) else {
-        return false;
-      };
-      let Ok(group_id) = u32::try_from(value) else {
-        filter.impossible = true;
-        return true;
-      };
-      if group_id == 0 {
-        filter.impossible = true;
-      }
-      merge_value(&mut filter.group_id, group_id, &mut filter.impossible)
     }
     "login" => {
       let Some(value) = const_text(plan, val_expr) else {
@@ -754,25 +738,13 @@ pub(crate) async fn preload_admin_row_map<B: KvClient + Clone + 'static>(
     }
     let row_li = match kind {
       AdminKind::Org => load_org_row_li(&plane, &identity, &filter, ctx.budget).await?,
-      AdminKind::CpuGroup => load_cpu_group_row_li(&plane, &filter, ctx.budget).await?,
       AdminKind::AccountFrozen => {
         load_frozen_row_li(&plane, &identity, &filter, ctx.budget).await?
       }
       AdminKind::Db => load_db_row_li(&plane, &identity, &filter, ctx.budget).await?,
       AdminKind::OrgUser => load_user_row_li(&plane, &identity, &filter, ctx.budget).await?,
       AdminKind::DbGrant => load_grant_row_li(&plane, &identity, &filter, ctx.budget).await?,
-      AdminKind::OrgCpuGroup => {
-        load_org_cpu_group_row_li(&plane, &identity, &filter, ctx.budget).await?
-      }
-      AdminKind::UserCpuGroup => {
-        load_user_cpu_group_row_li(&plane, &identity, &filter, ctx.budget).await?
-      }
       AdminKind::Usage => load_usage_row_li(&plane, &identity, &filter, ctx.budget).await?,
-      AdminKind::Bill => load_bill_row_li(&plane, &identity, &filter, ctx.budget).await?,
-      AdminKind::Payment => load_payment_row_li(&plane, &identity, &filter, ctx.budget).await?,
-      AdminKind::OrgWeight => {
-        load_org_weight_row_li(&plane, &identity, &filter, ctx.budget).await?
-      }
     };
     map.insert(view_id, row_li);
   }

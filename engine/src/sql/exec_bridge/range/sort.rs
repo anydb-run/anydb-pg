@@ -2,9 +2,7 @@
 
 use anydb_plan::{
   StatsCatalogSpi,
-  opt::{
-    AccessPath, AccessProbe, DEFAULT_POINT_SELECTIVITY, DEFAULT_ROW_CNT, select_access_path,
-  },
+  opt::{AccessPath, AccessProbe, DEFAULT_POINT_SELECTIVITY, DEFAULT_ROW_CNT, select_access_path},
 };
 
 use super::*;
@@ -242,9 +240,7 @@ fn estimate_access_selectivity(
 
   for pred in pred_li {
     let col_stat = stats.and_then(|s| s.col_stat(meta.table_id, pred.col_id));
-    if !saw_corr
-      && let Some(st) = col_stat
-    {
+    if !saw_corr && let Some(st) = col_stat {
       corr = st.correlation;
       saw_corr = true;
     }

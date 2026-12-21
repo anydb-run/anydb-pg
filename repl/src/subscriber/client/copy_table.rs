@@ -1,21 +1,66 @@
 //! Publication table discovery and initial snapshot `COPY` synchronization.
 
-use core::{result::Result as CoreResult, str::from_utf8};
+use core::{result::Result as CoreResult, str::FromStr, str::from_utf8};
 
-use anydb_pg_proto::COLUMN_FLAG_PART_OF_KEY;
+use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, PgLsn};
 
 use super::{PgReplSubscriber, PublishedRowFilter, PublishedTable, SlotCreated};
 use crate::{
   error::{Error, Result},
-  snapshot::SnapshotAction,
   subscriber::{
     copy::{BinaryCopyParser, CopyBatch, TextCopyParser},
-    decode::{InboundColumn, InboundRelation, InboundSink, error_text, quote_ident, resolve_wire_type, text},
+    decode::{
+      InboundColumn, InboundRelation, InboundSink, error_text, quote_ident, resolve_wire_type,
+      text,
+    },
   },
 };
 
-
 impl PgReplSubscriber {
+  /// Reads one logical slot's consistent point and reusable exported snapshot.
+  ///
+  /// Stock PostgreSQL returns three columns for `READ_REPLICATION_SLOT`; an
+  /// embedded publisher appends the exported snapshot name when it is still
+  /// live. Callers use the snapshot to align a prebuilt-slot initial copy with
+  /// the slot's consistent point and fall back to a fresh slot when absent.
+  pub async fn read_slot_snapshot(&mut self, slot_name: &str) -> Result<(u64, Option<String>)> {
+    let query = format!("READ_REPLICATION_SLOT {}", quote_ident(slot_name));
+    let row_li = self.query(&query).await?;
+    let row = row_li
+      .first()
+      .ok_or_else(|| Error::Protocol("READ_REPLICATION_SLOT returned no row".into()))?;
+    let consistent_point = PgLsn::from_str(&text(
+      row.get(1).and_then(Option::as_deref),
+      "restart_lsn",
+    )?)
+    .map_err(|_| Error::Protocol("invalid restart_lsn".into()))?
+    .as_u64();
+    let snapshot_name = match row.get(3) {
+      Some(Some(raw)) => Some(text(Some(raw), "snapshot_name")?),
+      _ => None,
+    };
+    Ok((consistent_point, snapshot_name))
+  }
+
+  /// Imports one exported snapshot into the already-open snapshot transaction.
+  pub async fn import_snapshot(&mut self, snapshot_name: &str) -> Result<()> {
+    let escaped = snapshot_name.replace('\'', "''");
+    self
+      .query(&format!("SET TRANSACTION SNAPSHOT '{escaped}'"))
+      .await
+      .map(|_| ())
+  }
+
+  /// Opens a repeatable-read transaction pinned to one exported snapshot.
+  pub async fn begin_imported_snapshot_txn(&mut self, snapshot_name: &str) -> Result<()> {
+    self.begin_snapshot_txn().await?;
+    if let Err(err) = self.import_snapshot(snapshot_name).await {
+      let _ = self.abort_snapshot_txn().await;
+      return Err(err);
+    }
+    Ok(())
+  }
+
   /// Creates the remote logical slot with an exported snapshot and imports
   /// that exact snapshot into the already-open snapshot transaction.
   ///
@@ -26,8 +71,25 @@ impl PgReplSubscriber {
     &mut self,
     slot_name: &str,
   ) -> Result<SlotCreated> {
-    let created = self.create_replication_slot(SnapshotAction::Export).await?;
-    let escaped = slot_name.replace('\'', "''");
+    let query = format!(
+      "CREATE_REPLICATION_SLOT {} LOGICAL pgoutput (SNAPSHOT 'export')",
+      quote_ident(slot_name),
+    );
+    let row_li = self.query(&query).await?;
+    let row = row_li
+      .first()
+      .ok_or_else(|| Error::Protocol("CREATE_REPLICATION_SLOT returned no row".into()))?;
+    let created = SlotCreated {
+      slot_name: text(row.first().and_then(Option::as_deref), "slot_name")?,
+      consistent_point: PgLsn::from_str(&text(
+        row.get(1).and_then(Option::as_deref),
+        "consistent_point",
+      )?)
+      .map_err(|_| Error::Protocol("invalid consistent_point".into()))?
+      .as_u64(),
+    };
+    let snapshot = text(row.get(2).and_then(Option::as_deref), "snapshot_name")?;
+    let escaped = snapshot.replace('\'', "''");
     self
       .query(&format!("SET TRANSACTION SNAPSHOT '{escaped}'"))
       .await?;

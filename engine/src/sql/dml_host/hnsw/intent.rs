@@ -227,21 +227,12 @@ pub(crate) async fn replay_hnsw_intent_li<B: KvClient>(
   let Some(end) = strinc(&begin) else {
     return Ok(());
   };
-  let commit_ts = engine
-    .kv_backend()
-    .tso()
-    .await
-    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
   flush_hnsw_intent_range(
     engine,
     IntentPager {
       begin,
       end,
-      usage: HnswUsageCtx {
-        org_id,
-        db_id,
-        commit_ts,
-      },
+      usage: HnswUsageCtx { org_id, db_id },
       budget,
       initial_row_byte: None,
       cleanup_failure_fatal: true,

@@ -98,45 +98,6 @@ pub(super) struct ScanHintCtx<'a> {
 
 pub(super) type DmlIndexScore = (usize, bool);
 
-/// Whether any expression node in the subtree rooted at `root` is set-returning.
-fn expr_has_srf(plan: &PlanRef<'_>, root: ExprId) -> bool {
-  let mut stack = vec![root];
-  while let Some(id) = stack.pop() {
-    if plan.is_set_returning(id) {
-      return true;
-    }
-    let Some(node) = plan.expr.node(id) else {
-      continue;
-    };
-    match node {
-      ExprNode::Unary { arg, .. } | ExprNode::Cast { arg, .. } | ExprNode::Not(arg) => {
-        stack.push(*arg);
-      }
-      ExprNode::Binary { left, right, .. }
-      | ExprNode::And(left, right)
-      | ExprNode::Or(left, right)
-      | ExprNode::IsDistinct { left, right, .. }
-      | ExprNode::NullIf(left, right) => {
-        stack.push(*left);
-        stack.push(*right);
-      }
-      ExprNode::Case { when_li, default } => {
-        stack.push(*default);
-        if let Some(arg_li) = plan.expr.arg_slice(when_li.clone()) {
-          stack.extend(arg_li.iter().copied());
-        }
-      }
-      ExprNode::Coalesce(range) | ExprNode::FuncCall { arg_li: range, .. } => {
-        if let Some(arg_li) = plan.expr.arg_slice(range.clone()) {
-          stack.extend(arg_li.iter().copied());
-        }
-      }
-      _ => {}
-    }
-  }
-  false
-}
-
 fn resolve_sort_nulls_first(key: &SortKey) -> bool {
   let resolved = if key.null_order == NullOrder::Default {
     anydb_exec::default_null_order::<PgDialect>(key.dir)
@@ -187,10 +148,7 @@ pub(super) fn resolve_scan_order_limit(
         else {
           break;
         };
-        if slice
-          .iter()
-          .any(|item| expr_has_srf(plan, item.expr))
-        {
+        if slice.iter().any(|item| plan.expr_contains_srf(item.expr)) {
           break;
         }
         saw_project = true;
@@ -538,9 +496,10 @@ pub(super) fn build_index_lookup_hint(
 
 #[cfg(test)]
 mod r31p19_tests {
-  use super::*;
   use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TableId, TierPolicy};
   use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
+
+  use super::*;
 
   fn table_meta() -> TableMeta {
     let column_li = vec![

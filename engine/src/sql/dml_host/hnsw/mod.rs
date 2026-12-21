@@ -3,6 +3,7 @@
 use core::{cell::Cell, mem::take};
 
 use anydb_base::{DatabaseId, OrgId};
+use anydb_catalog::{IndexKind, TableMeta};
 use anydb_index::Handle;
 use anydb_kv::KvClient;
 use anydb_store::SqlTxn;
@@ -36,12 +37,11 @@ pub(crate) struct HnswRowStage<'a> {
   pub(crate) old_handle: Option<&'a Handle>,
 }
 
-/// Scope and timestamp attributed to one HNSW graph sidecar reconciliation.
+/// Scope attributed to one HNSW graph mutation flush.
 #[derive(Clone, Copy)]
 pub(crate) struct HnswUsageCtx {
   pub(crate) org_id: OrgId,
   pub(crate) db_id: DatabaseId,
-  pub(crate) commit_ts: u64,
 }
 
 /// Every staged mutation of one `(table, index)` pair, in statement order.
@@ -73,19 +73,35 @@ impl HnswBuffer {
   ///
   /// Shared by the main DML host and the inbound replication sink so both write
   /// the same nodes, tombstones and handle transitions.
+  pub(crate) fn stage_row_for_table(&mut self, table: &TableMeta, stage: HnswRowStage<'_>) {
+    let entry_li: Vec<HnswKey> = table
+      .index_li
+      .iter()
+      .filter(|index| matches!(index.kind, IndexKind::Hnsw { .. }) && index.state.maintains_write())
+      .map(|index| (table.table_id.get(), index.index_id.get()))
+      .collect();
+    self.stage_keys(entry_li, stage);
+  }
+
+  /// Stages against the registered runtime entries of one table.
   pub(crate) fn stage_row<B: KvClient>(&mut self, tier2: &Tier2State<B>, stage: HnswRowStage<'_>) {
-    let HnswRowStage {
-      table_id,
-      handle,
-      old_handle,
-    } = stage;
     let entry_li: Vec<HnswKey> = tier2
       .hnsw_map
       .borrow()
       .iter()
-      .filter(|((tid, _), _)| *tid == table_id)
+      .filter(|((tid, _), _)| *tid == stage.table_id)
       .map(|(key, _)| *key)
       .collect();
+    self.stage_keys(entry_li, stage);
+  }
+
+  /// Stages one row event against a resolved list of HNSW index keys.
+  fn stage_keys(&mut self, entry_li: Vec<HnswKey>, stage: HnswRowStage<'_>) {
+    let HnswRowStage {
+      table_id: _,
+      handle,
+      old_handle,
+    } = stage;
     for key in entry_li {
       // A primary-key change writes a new node; the old node must be removed
       // or a later delete would only tombstone the new one.
@@ -235,5 +251,83 @@ impl HnswBuffer {
     }
     self.early.set(true);
     Ok(tail.len())
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use anydb_base::{DatabaseId, IndexId, OrgId, RoleId, SchemaId, TableId, TierPolicy};
+  use anydb_catalog::{IndexKind, IndexMeta, IndexState, ReplicaIdentity};
+
+  use super::*;
+
+  fn table_with_indexes() -> TableMeta {
+    let hnsw = |index_id: u64, state: IndexState| {
+      let mut index = IndexMeta::new(IndexId::new(index_id), "h", index_id as u32, Vec::new())
+        .with_kind(IndexKind::Hnsw { raw: Vec::new() });
+      index.state = state;
+      index
+    };
+    let mut btree = IndexMeta::new(IndexId::new(11), "b", 11, Vec::new());
+    btree.state = IndexState::Public;
+    TableMeta {
+      org_id: OrgId::new(1),
+      db_id: DatabaseId::new(2),
+      schema_id: SchemaId::new(3),
+      table_id: TableId::new(4),
+      name: "t".into(),
+      pg_oid: 100,
+      phys_table_id: 1024,
+      scope_id: None,
+      temporary: false,
+      unlogged: false,
+      replica_identity: ReplicaIdentity::Default,
+      replica_identity_index_id: None,
+      relallfrozen: 0,
+      table_version: 1,
+      identity_col: None,
+      column_li: Vec::new(),
+      constraint_li: Vec::new(),
+      foreign_key_li: Vec::new(),
+      index_li: vec![
+        hnsw(7, IndexState::Public),
+        hnsw(8, IndexState::WriteReorg),
+        hnsw(9, IndexState::DeleteOnly),
+        hnsw(10, IndexState::Absent),
+        btree,
+      ],
+      tier_policy: TierPolicy::HOT_ONLY,
+      rls: false,
+      force_rls: false,
+      owner: RoleId::new(1),
+    }
+  }
+
+  #[test]
+  fn stage_row_for_table_uses_write_maintained_hnsw_metadata() {
+    let table = table_with_indexes();
+    let mut buffer = HnswBuffer::default();
+    let handle = Handle::Int(1);
+    buffer.stage_row_for_table(
+      &table,
+      HnswRowStage {
+        table_id: table.table_id.get(),
+        handle: &handle,
+        old_handle: None,
+      },
+    );
+    let key_li: Vec<HnswKey> = buffer.op_li.iter().map(|pending| pending.key).collect();
+    assert_eq!(key_li, vec![(4, 7), (4, 8)]);
+
+    let old_handle = Handle::Int(2);
+    buffer.stage_row_for_table(
+      &table,
+      HnswRowStage {
+        table_id: table.table_id.get(),
+        handle: &handle,
+        old_handle: Some(&old_handle),
+      },
+    );
+    assert_eq!(buffer.len(), 6);
   }
 }

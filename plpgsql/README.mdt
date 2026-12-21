@@ -11,11 +11,9 @@ It compiles `CREATE FUNCTION`, `CREATE PROCEDURE` and anonymous `DO` blocks into
 ## Usage
 
 ```rust
-use std::rc::Rc;
-
 use anydb_base::OwnedDatum;
-use anydb_pg_plpgsql::{CallCfg, FnCache, compile_create, invoke_async, key_for_oid};
-use anydb_sql_vm::{HostOp, Result as VmResult, RoutineHostSpi, RoutineOutput, RetKind};
+use anydb_pg_plpgsql::{CallCfg, compile_create, invoke_async, RetKind};
+use anydb_sql_vm::RoutineHostSpi;
 
 async fn run_example<H: RoutineHostSpi>(host: &mut H) -> Result<(), Box<dyn std::error::Error>> {
   let src = r#"
@@ -28,11 +26,6 @@ async fn run_example<H: RoutineHostSpi>(host: &mut H) -> Result<(), Box<dyn std:
   let func = compile_create(src)?;
   assert_eq!(func.ret, RetKind::Scalar);
 
-  // One cache per core; a hit reuses the compiled IR directly.
-  let mut cache = FnCache::new(64);
-  cache.insert(key_for_oid(42), Rc::new(func));
-  let func = cache.get(key_for_oid(42)).expect("cached");
-
   let args = [OwnedDatum::Int4(1), OwnedDatum::Int4(2)];
   let result = invoke_async(&func, host, &args, CallCfg::nested()).await?;
   assert_eq!(result.scalar, Some(OwnedDatum::Int4(3)));
@@ -40,13 +33,15 @@ async fn run_example<H: RoutineHostSpi>(host: &mut H) -> Result<(), Box<dyn std:
 }
 ```
 
+`RoutineHostSpi` receives prepared statements, cursors, savepoint boundaries and typed `HostOp` operations through `eval_host_op` and `exec_host_op`; the sample host above stands in for the session executor that wires those operations to storage and the catalog.
+
 ## Capabilities
 
 - Parameters and results: `IN`, `OUT`, `INOUT`, `VARIADIC`, `DEFAULT`, scalar, `RETURNS TABLE`, `RETURNS SETOF`, `RETURN NEXT` and `RETURN QUERY`.
 - Control flow: `DECLARE ... BEGIN ... END`, `IF/ELSIF/ELSE`, `CASE`, `LOOP`, `WHILE`, `FOR i IN ...`, `FOR rec IN SELECT ...`, `EXIT`/`CONTINUE`, `RAISE`, and dynamic `EXECUTE ... USING`.
 - Exceptions: entering a block with `EXCEPTION` pushes an implicit savepoint. A caught error rolls back only that block's writes and new pessimistic locks, keeps local variables, leaves the transaction usable (never `25P02`), and fills `GET STACKED DIAGNOSTICS`.
 - Transaction control: only a top-level non-atomic `CALL procedure()` may run `COMMIT`/`ROLLBACK`. An explicit transaction, ordinary function, trigger or `EXCEPTION` block returns `2D000`. A `FOR rec IN SELECT` cursor yields lazily via `RoutineCursorSpi`.
-- `LANGUAGE sql` inlining: `InlineEligibility` checks volatility, multiple evaluation, `STRICT` alignment, `SECURITY DEFINER`, function-level `SET` and recursive call cycles.
+- Routine entry points: `invoke_async`, `invoke_do_async` and `invoke_trigger_async` bind arguments, trigger records and `CallCfg` transaction mode before running the shared VM.
 
 ## Semantics
 
@@ -59,9 +54,9 @@ async fn run_example<H: RoutineHostSpi>(host: &mut H) -> Result<(), Box<dyn std:
 
 ## Design
 
-Execution delegates asynchronously to `anydb_sql_vm::RoutineVm` and `RoutineHostSpi`, a `!Send` RPITIT trait dispatched statically inside one `hio` core with zero `block_on` polling. The procedural runtime hands SQL text, cursors, expressions, and savepoint boundaries directly to the async session transaction host.
+Execution delegates asynchronously to `anydb_sql_vm::RoutineVm` and `RoutineHostSpi`, a `!Send` RPITIT trait dispatched statically inside one `hio` core with zero `block_on` polling. The procedural runtime hands SQL text, cursors, typed `HostOp` operations and savepoint boundaries directly to the async session transaction host.
 
-The function cache is keyed by OID or source hash and keeps an intrusive LRU list, so lookup, promotion and eviction are all `O(1)`.
+Compiled output is an immutable `CompiledFunction` carrying the declared interface and lowered `RoutineBlock`. `invoke_async` binds arguments through `CallCfg`, runs the block on the calling core and projects the VM output into `CallResult`; callers that keep a per-core plan cache own the `CompiledFunction` values themselves.
 
 
 ${ ./i18n/en/README.md }

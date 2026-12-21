@@ -262,23 +262,38 @@ pub(super) async fn exec_drop<B: KvClient>(
           .subscription_li(auth.org_id, auth.db_id)
           .find(|entry| entry.name == name)
           .cloned();
-        if let Some(entry) = entry {
-          catalog_store::delete_subscription_row(
-            &engine.catalog.kv,
-            auth.org_id,
-            auth.db_id,
-            entry.pg_oid,
-            budget,
-          )
+        let Some(entry) = entry else {
+          if drop.if_exists {
+            continue;
+          }
+          return Err(pg_error(
+            SQLSTATE_UNDEFINED_OBJECT,
+            format!("subscription \"{name}\" does not exist"),
+          ));
+        };
+        engine
+          .stop_subscription_and_wait(auth.org_id, auth.db_id, &name, budget)
           .await
-          .map_err(store_diag)?;
-          engine.stop_subscription(auth.org_id, auth.db_id, &name);
-          engine
-            .catalog
-            .dir
-            .borrow_mut()
-            .drop_subscription(auth.org_id, auth.db_id, &name);
-        }
+          .map_err(engine_diag)?;
+        catalog_store::delete_subscription_row(
+          &engine.catalog.kv,
+          auth.org_id,
+          auth.db_id,
+          entry.pg_oid,
+          budget,
+        )
+        .await
+        .map_err(store_diag)?;
+        engine
+          .cleanup_subscription_state(auth.org_id, auth.db_id, entry.pg_oid, budget)
+          .await
+          .map_err(engine_diag)?;
+        engine
+          .catalog
+          .dir
+          .borrow_mut()
+          .drop_subscription(auth.org_id, auth.db_id, &name);
+        engine.bump_catalog_epoch(auth.org_id, auth.db_id, None);
       }
     }
     DropKind::Policy => {

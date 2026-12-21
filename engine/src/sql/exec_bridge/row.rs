@@ -4,40 +4,21 @@ use anydb_kv::KvClient;
 
 use super::{prelude::*, *};
 
-/// Builds a snapshot [`UsageSnapshot`] merging committed usage with pending table sizes.
-///
-/// Only worker and SQL statement CPU is billable here. Remote TiKV CPU lives in
-/// [`UsageSlice::tikv_cpu_us`] and must never be folded into `cpu_ms` or
-/// `active_ms`, just as lock and storage wait time is excluded upstream.
+/// Builds a raw usage snapshot from the committed scalar counters of this core.
 pub(crate) fn build_usage_snapshot<B: KvClient>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
-  pending_sql_cpu_us: u64,
 ) -> UsageSnapshot {
   let committed = engine.committed_usage(org_id, db_id);
-  let sql_cpu_us = committed.sql_cpu_us.saturating_add(pending_sql_cpu_us);
   UsageSnapshot {
     current_li: vec![UsageCounter {
       org_id,
       db_id,
       node_id: engine.node_id_wire(),
-      // Storage growth and row counts are not measured at the RPC boundary;
-      // leaving them zero avoids billing read traffic as stored bytes or
-      // write traffic as row writes.
-      storage_byte: 0,
-      index_byte: 0,
-      storage_byte_sec: 0,
-      cpu_ms: sql_cpu_us as f64 / 1000.0,
-      active_ms: sql_cpu_us / 1000,
-      query_cnt: committed.read_op_cnt.saturating_add(committed.write_op_cnt),
-      txn_commit_cnt: 0,
-      txn_rollback_cnt: 0,
-      row_read_cnt: committed.read_op_cnt,
-      row_write_cnt: committed.write_op_cnt,
-      kv_read_byte: committed.processed_byte_cnt,
-      kv_write_byte: committed.write_byte_cnt,
-      last_rollup_ts: now_sec(),
+      storage_byte: committed.storage_byte_delta,
+      read_row_cnt: committed.read_row_cnt,
+      write_row_cnt: committed.write_row_cnt,
     }],
     bucket_li: Vec::new(),
     table_li: Vec::new(),

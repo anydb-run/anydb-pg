@@ -14,7 +14,7 @@ enum BatchStart {
   Close,
 }
 
-impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Executes one `SimpleQuery` message.
   pub(super) async fn simple_query(&mut self, sql: &str) -> Result<Control> {
     let sync = self.mode.take_sync();

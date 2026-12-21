@@ -35,6 +35,30 @@ pub(super) async fn drop_one_table_in<B: KvClient>(
   name: &str,
   budget: TimeoutBudget,
 ) -> PgResult<bool> {
+  drop_one_table_in_with_gc(engine, auth, schema_id, name, true, budget).await
+}
+
+/// Removes one table without a per-table GC task because the owning database
+/// extent task already covers its physical range.
+#[inline(never)]
+pub(super) async fn drop_one_table_in_no_gc<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  schema_id: SchemaId,
+  name: &str,
+  budget: TimeoutBudget,
+) -> PgResult<bool> {
+  drop_one_table_in_with_gc(engine, auth, schema_id, name, false, budget).await
+}
+
+async fn drop_one_table_in_with_gc<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  schema_id: SchemaId,
+  name: &str,
+  queue_gc: bool,
+  budget: TimeoutBudget,
+) -> PgResult<bool> {
   let Some(embed) = engine
     .catalog
     .dir
@@ -44,7 +68,7 @@ pub(super) async fn drop_one_table_in<B: KvClient>(
   else {
     return Ok(false);
   };
-  drop_table_storage(engine, auth, schema_id, embed, budget).await?;
+  drop_table_storage_with_gc(engine, auth, schema_id, embed, queue_gc, budget).await?;
   Ok(true)
 }
 
@@ -54,6 +78,17 @@ pub(super) async fn drop_table_storage<B: KvClient>(
   auth: &SessionIdentity,
   schema_id: SchemaId,
   embed: EmbedTable,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  drop_table_storage_with_gc(engine, auth, schema_id, embed, true, budget).await
+}
+
+async fn drop_table_storage_with_gc<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  schema_id: SchemaId,
+  embed: EmbedTable,
+  queue_gc: bool,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let tid = embed.meta.table_id.get();
@@ -111,10 +146,12 @@ pub(super) async fn drop_table_storage<B: KvClient>(
   let executor = engine
     .ddl_executor()
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-  let outcome = executor
-    .drop_table(&embed.meta, budget)
-    .await
-    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+  let outcome = if queue_gc {
+    executor.drop_table(&embed.meta, budget).await
+  } else {
+    executor.drop_table_without_gc(&embed.meta, budget).await
+  }
+  .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   engine
     .delete_table_storage_usage(&embed.meta, auth, outcome.commit_ts, budget)
     .await

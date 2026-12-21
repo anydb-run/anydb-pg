@@ -172,7 +172,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       };
       match chunk_res {
         Ok(Some(chunk)) => {
-          if let Err(err) = cpu::checkpoint().map_err(diag::cpu_diag) {
+          if let Err(err) = diag::check_deadline(stream.budget) {
             pull_err = Some(err);
             break;
           }
@@ -311,27 +311,21 @@ impl<B: KvClient> EmbedSqlSession<B> {
           .map(SimpleStreamStart::Buffered);
       }
       self.env.stmt_now_micro = now_us();
-      self.drop_copy_meter();
       self.reset_output();
       let engine = Rc::clone(&self.engine);
       let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
-      let meter = self.cpu_meter().await?;
       let prep = self
         .begin_execution(session_pid, text, Self::needs_cluster_view(text), budget)
         .await;
       if let Err(diag) = prep {
         let _ = pinned(|| self.abort_statement()).await;
         Self::finish_execution(&engine, session_pid, budget).await;
-        return self.finish_cpu(&meter, 0, Ok(Err(diag)));
+        return Err(diag);
       }
       if abort.is_aborted() {
         let _ = pinned(|| self.abort_statement()).await;
         Self::finish_execution(&engine, session_pid, budget).await;
-        return self.finish_cpu(
-          &meter,
-          0,
-          Ok(Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"))),
-        );
+        return Err(pg_error(SQLSTATE_QUERY_CANCELED, "canceling statement"));
       }
       if let Err(diag) =
         pinned(|| self.acquire_statement_table_locks(&parsed, stmt_id, budget)).await
@@ -340,7 +334,16 @@ impl<B: KvClient> EmbedSqlSession<B> {
           let _ = pinned(|| self.abort_statement()).await;
         }
         Self::finish_execution(&engine, session_pid, budget).await;
-        return self.finish_cpu(&meter, 0, Ok(Err(diag)));
+        return Err(diag);
+      }
+      if self.txn.state == TransactionStatus::Idle
+        && let Err(diag) = pinned(|| self.guard_statement_table_locks(budget)).await
+      {
+        if self.txn.state == TransactionStatus::InTransaction {
+          let _ = pinned(|| self.abort_statement()).await;
+        }
+        Self::finish_execution(&engine, session_pid, budget).await;
+        return Err(diag);
       }
       let param_li = literal_li.unwrap_or_default();
       let stream_res = self
@@ -365,7 +368,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
         Err(diag) => {
           let stale = self.take_stale_schema_retry();
           Self::finish_execution(&engine, session_pid, budget).await;
-          let _ = self.finish_cpu(&meter, 0, Ok(Ok::<(), Box<PgDiag>>(())));
           if stale {
             return self
               .execute_simple(sql, timeout, abort)
@@ -390,7 +392,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
             self.discard_idle_txn(budget).await;
           }
           Self::finish_execution(&engine, session_pid, budget).await;
-          let _ = self.finish_cpu(&meter, 0, Ok(Ok::<(), Box<PgDiag>>(())));
           self.reset_output();
           if stale {
             return self
@@ -406,13 +407,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
           Ok(tag) => tag,
           Err(diag) => {
             Self::finish_execution(&engine, session_pid, budget).await;
-            let _ = self.finish_cpu(&meter, 0, Ok(Ok::<(), Box<PgDiag>>(())));
             self.reset_output();
             return Err(diag);
           }
         };
         Self::finish_execution(&engine, session_pid, budget).await;
-        self.finish_cpu(&meter, 0, Ok(Ok::<(), Box<PgDiag>>(())))?;
         self.output.out_tag = tag;
         let out = MultiOut {
           col_name_li: take(&mut self.output.col_name_li),
@@ -440,7 +439,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
       // Large result set: park the stream and emit the initial buffered chunk.
       let portal = Portal {
-        cpu: Some(meter),
         stream: Some(stream),
         ..Default::default()
       };
@@ -508,9 +506,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
             self.discard_idle_txn(budget).await;
           }
           Self::finish_execution(&engine, session_pid, budget).await;
-          if let Some(meter) = portal.cpu.take() {
-            let _ = self.finish_cpu(&meter, 0, Ok(Ok::<(), Box<PgDiag>>(())));
-          }
           self.reset_output();
           return Err(diag);
         }
@@ -520,17 +515,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
           Ok(tag) => tag,
           Err(diag) => {
             Self::finish_execution(&engine, session_pid, budget).await;
-            if let Some(meter) = portal.cpu.take() {
-              let _ = self.finish_cpu(&meter, 0, Ok(Ok::<(), Box<PgDiag>>(())));
-            }
             self.reset_output();
             return Err(diag);
           }
         };
         Self::finish_execution(&engine, session_pid, budget).await;
-        if let Some(meter) = portal.cpu.take() {
-          self.finish_cpu(&meter, 0, Ok(Ok::<(), Box<PgDiag>>(())))?;
-        }
         let row_li = build_flat_row_li(
           &self.output.out_flat_buf,
           &self.output.out_flat_span_li,

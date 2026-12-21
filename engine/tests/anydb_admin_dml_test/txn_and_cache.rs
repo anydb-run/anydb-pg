@@ -14,6 +14,8 @@ fn r10a11_admin_sql_txn_readonly_extended_and_dml_semantics() -> TestResult {
       auth_lookup(plat_org.clone(), plat_db, plat_root).identity,
     );
     let budget = TimeoutBudget::empty();
+    let plat = platform_identity(plat_org.org_id);
+    let plane = engine.admin_plane();
 
     let org_row = exec_ok(
       &mut plat_sess,
@@ -56,7 +58,7 @@ fn r10a11_admin_sql_txn_readonly_extended_and_dml_semantics() -> TestResult {
     exec_ok(&mut plat_sess, "BEGIN").await?;
     let (state, msg) = run_sql(
       &mut plat_sess,
-      "INSERT INTO anydb.cpu_group (group_id, cpu_ms) VALUES (77, 100)",
+      "INSERT INTO anydb.org (source, binding) VALUES (77, 1001)",
     )
     .await
     .expect_err("admin INSERT inside BEGIN must fail");
@@ -67,9 +69,8 @@ fn r10a11_admin_sql_txn_readonly_extended_and_dml_semantics() -> TestResult {
     assert_eq!(state, "25P02", "unexpected error: {msg}");
     exec_ok(&mut plat_sess, "ROLLBACK").await?;
     assert!(
-      engine
-        .admin_plane()
-        .get_group(77, budget)
+      plane
+        .org_get(&plat, 77, 1001, budget)
         .await?
         .is_none(),
       "aborted admin INSERT must not commit"
@@ -79,7 +80,7 @@ fn r10a11_admin_sql_txn_readonly_extended_and_dml_semantics() -> TestResult {
     exec_ok(&mut plat_sess, "SET default_transaction_read_only = on").await?;
     let (state, msg) = run_sql(
       &mut plat_sess,
-      "INSERT INTO anydb.cpu_group (group_id, cpu_ms) VALUES (78, 100)",
+      "INSERT INTO anydb.org (source, binding) VALUES (78, 1001)",
     )
     .await
     .expect_err("read-only autocommit INSERT must fail");
@@ -89,41 +90,38 @@ fn r10a11_admin_sql_txn_readonly_extended_and_dml_semantics() -> TestResult {
     // Extended protocol Parse/Bind/Execute with $n parameters.
     let (rows, tag) = exec_extended_ok(
       &mut plat_sess,
-      "INSERT INTO anydb.cpu_group (group_id, cpu_ms) VALUES ($1, $2) RETURNING group_id, cpu_ms",
+      "INSERT INTO anydb.org (source, binding) VALUES ($1, $2) RETURNING org_id, source",
       &["71", "1234"],
     )
     .await?;
     assert_eq!(tag, "INSERT 0 1");
-    assert_eq!(rows[0][0].as_deref(), Some("71"));
-    assert_eq!(rows[0][1].as_deref(), Some("1234"));
-    assert_eq!(
-      engine
-        .admin_plane()
-        .get_group(71, budget)
-        .await?
-        .expect("group 71")
-        .cpu_ms,
-      1234
-    );
-    let (_, tag) = exec_extended_ok(
+    assert_eq!(rows[0][1].as_deref(), Some("71"));
+    let org_71 = OrgId::new(rows[0][0].as_ref().expect("org id").parse()?);
+    let view = plane
+      .org_view(&plat, org_71, budget)
+      .await?
+      .expect("org 71");
+    assert_eq!(view.source, Some(71));
+    assert_eq!(view.binding, Some(1234));
+    let (rows, tag) = exec_extended_ok(
       &mut plat_sess,
-      "UPDATE anydb.cpu_group SET cpu_ms = $1 WHERE group_id = $2",
-      &["2222", "71"],
+      "UPDATE anydb.org SET binding = $1 WHERE source = $2 RETURNING binding",
+      &["1240", "71"],
     )
     .await?;
     assert_eq!(tag, "UPDATE 1");
+    assert_eq!(rows[0][0].as_deref(), Some("1240"));
     assert_eq!(
-      engine
-        .admin_plane()
-        .get_group(71, budget)
+      plane
+        .org_view(&plat, org_71, budget)
         .await?
-        .expect("group 71 updated")
-        .cpu_ms,
-      2222
+        .expect("org 71 updated")
+        .binding,
+      Some(1240)
     );
     let (rows, tag) = exec_extended_ok(
       &mut plat_sess,
-      "DELETE FROM anydb.cpu_group WHERE group_id = $1 RETURNING group_id",
+      "DELETE FROM anydb.org WHERE source = $1 RETURNING source",
       &["71"],
     )
     .await?;
@@ -131,25 +129,25 @@ fn r10a11_admin_sql_txn_readonly_extended_and_dml_semantics() -> TestResult {
     assert_eq!(rows[0][0].as_deref(), Some("71"));
     let (rows, tag) = exec_extended_ok(
       &mut plat_sess,
-      "DELETE FROM anydb.cpu_group WHERE group_id = $1 RETURNING group_id",
+      "DELETE FROM anydb.org WHERE source = $1 RETURNING source",
       &["71"],
     )
     .await?;
     assert_eq!(tag, "DELETE 0");
     assert!(rows.is_empty());
 
-    // Zero-match UPDATE/DELETE report zero and never upsert a missing group.
+    // Zero-match UPDATE/DELETE report zero and never upsert a missing org.
     let (rows, tag) = exec_with_tag(
       &mut plat_sess,
-      "UPDATE anydb.cpu_group SET cpu_ms = 1 WHERE group_id = 4242 RETURNING group_id",
+      "UPDATE anydb.org SET binding = 2 WHERE source = 4242 RETURNING source",
     )
     .await?;
     assert_eq!(tag, "UPDATE 0");
     assert!(rows.is_empty());
-    assert!(engine.admin_plane().get_group(4242, budget).await?.is_none());
+    assert!(plane.org_get(&plat, 4242, 2, budget).await?.is_none());
     let (rows, tag) = exec_with_tag(
       &mut plat_sess,
-      "DELETE FROM anydb.cpu_group WHERE group_id = 4242 RETURNING group_id",
+      "DELETE FROM anydb.org WHERE source = 4242 RETURNING source",
     )
     .await?;
     assert_eq!(tag, "DELETE 0");
@@ -159,24 +157,24 @@ fn r10a11_admin_sql_txn_readonly_extended_and_dml_semantics() -> TestResult {
     // expressions are rejected instead of silently ignored.
     for (sql, want) in [
       (
-        "INSERT INTO anydb.cpu_group (group_id, cpu_ms, bogus) VALUES (61, 1, 2)",
+        "INSERT INTO anydb.org (source, binding, bogus) VALUES (61, 1, 2)",
         "42703",
       ),
-      ("DELETE FROM anydb.cpu_group WHERE bogus = 1", "42703"),
+      ("DELETE FROM anydb.org WHERE bogus = 1", "42703"),
       (
-        "DELETE FROM anydb.cpu_group WHERE group_id = 1 AND group_id = 2",
+        "DELETE FROM anydb.org WHERE source = 1 AND source = 2",
         "0A000",
       ),
       (
-        "INSERT INTO anydb.cpu_group (group_id, cpu_ms) VALUES (61, 1) ON CONFLICT (group_id) DO NOTHING",
+        "INSERT INTO anydb.org (source, binding) VALUES (61, 1) ON CONFLICT (source) DO NOTHING",
         "0A000",
       ),
       (
-        "UPDATE anydb.cpu_group SET cpu_ms = cpu_ms + 1 WHERE group_id = 1",
+        "UPDATE anydb.org SET binding = binding + 1 WHERE source = 1",
         "0A000",
       ),
       (
-        "INSERT INTO anydb.cpu_group (group_id, cpu_ms) VALUES (61, 1), (62, 2)",
+        "INSERT INTO anydb.org (source, binding) VALUES (61, 1), (62, 2)",
         "0A000",
       ),
       (
@@ -189,8 +187,8 @@ fn r10a11_admin_sql_txn_readonly_extended_and_dml_semantics() -> TestResult {
         .expect_err("statement must be rejected");
       assert_eq!(state, want, "unexpected error for `{sql}`: {msg}");
     }
-    assert!(engine.admin_plane().get_group(61, budget).await?.is_none());
-    assert!(engine.admin_plane().get_group(62, budget).await?.is_none());
+    assert!(plane.org_get(&plat, 61, 1, budget).await?.is_none());
+    assert!(plane.org_get(&plat, 62, 2, budget).await?.is_none());
 
     let (state, msg) = run_sql(
       &mut org_sess,
@@ -216,34 +214,33 @@ fn r10a11_admin_sql_txn_readonly_extended_and_dml_semantics() -> TestResult {
     .expect_err("multi-column mutation must be rejected");
     assert_eq!(state, "0A000", "unexpected error: {msg}");
     let (state, msg) = run_sql(
-      &mut org_sess,
+      &mut plat_sess,
       &format!(
-        "UPDATE anydb.user_cpu_group SET group_id = 33 WHERE user_id = {eve_raw} AND group_id = 1"
+        "UPDATE anydb.org SET source = 1, binding = 2 WHERE org_id = {tenant_raw}"
       ),
     )
     .await
-    .expect_err("UPDATE user_cpu_group must require DELETE + INSERT");
+    .expect_err("multi-column admin mutation must be rejected");
     assert_eq!(state, "0A000", "unexpected error: {msg}");
 
     // search_path = anydb routes unqualified DML to the admin plane.
     exec_ok(&mut plat_sess, "SET search_path = anydb").await?;
     let (rows, tag) = exec_with_tag(
       &mut plat_sess,
-      "INSERT INTO cpu_group (group_id, cpu_ms) VALUES (51, 9000) RETURNING group_id",
+      "INSERT INTO org (source, binding) VALUES (51, 9000) RETURNING org_id",
     )
     .await?;
     assert_eq!(tag, "INSERT 0 1");
-    assert_eq!(rows[0][0].as_deref(), Some("51"));
+    let org_51 = OrgId::new(rows[0][0].as_ref().expect("org 51").parse()?);
     assert_eq!(
-      engine
-        .admin_plane()
-        .get_group(51, budget)
+      plane
+        .org_view(&plat, org_51, budget)
         .await?
-        .expect("group 51")
-        .cpu_ms,
-      9000
+        .expect("org 51")
+        .source,
+      Some(51)
     );
-    let (_, tag) = exec_with_tag(&mut plat_sess, "DELETE FROM cpu_group WHERE group_id = 51").await?;
+    let (_, tag) = exec_with_tag(&mut plat_sess, "DELETE FROM org WHERE source = 51").await?;
     assert_eq!(tag, "DELETE 1");
     exec_ok(&mut plat_sess, "RESET search_path").await?;
 

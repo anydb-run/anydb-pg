@@ -16,8 +16,8 @@ use anydb_kv::{GetReq, KvClient, ReadMode, ScanReq};
 use anydb_org::{
   DbGrant, Error as OrgError, OrgMeta, OrgMetaRow, OrgRole, RoleMember, UserRecord,
   grant_org_prefix, grant_user_prefix, org_key, org_role_key, org_role_main_prefix,
-  org_role_member_org_prefix, org_role_member_rev_prefix, parse_grant_key, parse_grant_rev_key,
-  user_key, user_org_prefix,
+  org_role_member_key, org_role_member_org_prefix, org_role_member_rev_prefix, parse_grant_key,
+  parse_grant_rev_key, user_key, user_org_prefix,
 };
 use anydb_runtime::{Error as RuntimeError, Result as RuntimeResult};
 use anydb_tuple::PREFIX_LEN;
@@ -339,9 +339,7 @@ impl<B: KvClient> EngineCtx<B> {
   ) -> RuntimeResult<HashSet<RoleId>> {
     let backend = &self.store.sys_backend;
     let read_ts = backend.tso().await?;
-    let (visited, _) = self
-      .load_role_closure_at(org_id, login_role_id, read_ts, budget)
-      .await?;
+    let (visited, _) = self.load_role_closure_at(org_id, login_role_id, read_ts, budget).await?;
     Ok(visited)
   }
 
@@ -375,14 +373,18 @@ impl<B: KvClient> EngineCtx<B> {
         if key_org != org_id || key_member != member_id {
           continue;
         }
-        let edge = RoleMember::decode_flag(
-          key_org,
-          EngineKind::Pg,
-          granted_id,
-          member_id,
-          &raw,
-        )
-        .map_err(|err| RuntimeError::Org(Box::new(err)))?;
+        let flag_raw = if raw.is_empty() {
+          let forward = org_role_member_key(org_id, EngineKind::Pg, granted_id, member_id);
+          backend.get(GetReq {
+            key_li: vec![forward], ts: read_ts, mode: ReadMode::Leader, budget,
+            now: Instant::now(), request_source: Some(AUTH_READ_SOURCE.into()),
+          }).await?.into_iter().next().flatten()
+            .ok_or_else(|| RuntimeError::Org(Box::new(OrgError::CorruptKey)))?
+        } else {
+          raw
+        };
+        let edge = RoleMember::decode_flag(key_org, EngineKind::Pg, granted_id, member_id, &flag_raw)
+          .map_err(|err| RuntimeError::Org(Box::new(err)))?;
         edge_li.push(edge);
         if visited.insert(granted_id) {
           queue.push(granted_id);

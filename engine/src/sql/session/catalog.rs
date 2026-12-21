@@ -14,6 +14,19 @@ fn sql_reads_replication_slots(sql: &str) -> bool {
 }
 
 impl<B: KvClient> EmbedSqlSession<B> {
+  /// Whether the active statement reads `pg_replication_slots` and therefore
+  /// needs a fresh slot scan instead of a slot-free cached catalog.
+  fn active_statement_reads_replication_slots(&self) -> bool {
+    let pid = u32::try_from(self.backend_pid()).unwrap_or(0);
+    self
+      .engine
+      .cluster
+      .activity_map
+      .borrow()
+      .get(&pid)
+      .is_some_and(|activity| sql_reads_replication_slots(activity.query.as_str()))
+  }
+
   pub(crate) async fn catalog_snapshot(
     &mut self,
     budget: TimeoutBudget,
@@ -31,7 +44,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .map_err(store_diag)?
     };
     let epoch = self.engine.db_epoch(org_id, db_id);
-    if !db_list_refreshed
+    let reads_slots = self.active_statement_reads_replication_slots();
+    if !reads_slots
+      && !db_list_refreshed
       && self.plan.cached_epoch == epoch
       && let Some(cached) = &self.plan.cached_catalog
     {
@@ -52,7 +67,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .table_li(org_id, db_id)
         .any(|(_, table)| table.temp_owner == Some(owner))
     });
-    if !has_temp
+    if !reads_slots
+      && !has_temp
       && !db_list_refreshed
       && let Some(shared) = self.engine.shared_catalog_snapshot(org_id, db_id, epoch)
     {
@@ -132,17 +148,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     // Slot rows live in a separate keyspace, so ordinary catalog rebuilds
     // must not pay a TSO plus scan for them. Only materialize them when the
     // active statement actually reads `pg_replication_slots`.
-    let needs_slots = {
-      let pid = u32::try_from(self.backend_pid()).unwrap_or(0);
-      self
-        .engine
-        .cluster
-        .activity_map
-        .borrow()
-        .get(&pid)
-        .is_some_and(|activity| sql_reads_replication_slots(activity.query.as_str()))
-    };
-    let replication_slot_li = if needs_slots {
+    let replication_slot_li = if self.active_statement_reads_replication_slots() {
       let slot_li = self
         .engine
         .repl_backend(org_id.get(), db_id.get())

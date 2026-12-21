@@ -11,7 +11,6 @@ use anydb_runtime::{
   TrafficClass,
   runtime::{CdcOpen, compression_cfg, unique_node_id},
 };
-use hio::sync::Mutex;
 
 use super::{
   plane::{
@@ -113,7 +112,9 @@ impl<B: KvClient> TxIdAllocCache<B> {
 
   /// Drops weak entries whose external strong references have all ended.
   pub(crate) fn prune_dead_weak(&mut self) {
-    let _ = self.weak.remove_where(|_, (_, weak)| weak.strong_count() == 0);
+    let _ = self
+      .weak
+      .remove_where(|_, (_, weak)| weak.strong_count() == 0);
   }
 
   #[inline]
@@ -321,16 +322,22 @@ impl<B: KvClient> EngineCtx<B> {
   pub(crate) fn txid_allocator(&self, org_id: OrgId, db_id: DatabaseId) -> Rc<TxIdAllocator<B>> {
     let scope_gen = self.txid_scope_gen(org_id, db_id);
     let backend = self.store.sys_backend.clone();
-    self.catalog.txid_alloc_map.borrow_mut().get_or_insert(
-      org_id,
-      db_id,
-      scope_gen,
-      || Rc::new(TxIdAllocator::new(backend, org_id.get(), db_id.get())),
-    )
+    self
+      .catalog
+      .txid_alloc_map
+      .borrow_mut()
+      .get_or_insert(org_id, db_id, scope_gen, || {
+        Rc::new(TxIdAllocator::new(backend, org_id.get(), db_id.get()))
+      })
   }
 
   /// Binds a transaction to the durable write-xid allocator of `(org_id, db_id)`.
-  pub(crate) fn attach_txid_allocator(&self, txn: &mut SqlTxn<B>, org_id: OrgId, db_id: DatabaseId) {
+  pub(crate) fn attach_txid_allocator(
+    &self,
+    txn: &mut SqlTxn<B>,
+    org_id: OrgId,
+    db_id: DatabaseId,
+  ) {
     txn.attach_txid_allocator(self.txid_allocator(org_id, db_id));
   }
 
@@ -454,13 +461,9 @@ impl<B: KvClient> EngineCtx<B> {
       default_org_timeout: cfg.default_org_timeout,
       on_conflict_defer_autoid: cfg.on_conflict_defer_autoid,
       enable_rc_check_ts: cfg.enable_rc_check_ts,
-      cpu_policy: GroupPolicy::default(),
       usage_sink: RefCell::new(None),
       local_usage: RefCell::new(LocalUsageMap::new()),
       local_usage_tx: RefCell::new(None),
-      storage_tx: RefCell::new(None),
-      storage_pending: RefCell::new(Vec::new()),
-      sidecar_lock: Rc::new(Mutex::new(())),
       usage_committed: RefCell::new(BTreeMap::new()),
       gc_queue: RefCell::new(GcQueue::new()),
       gc: None,
@@ -481,7 +484,7 @@ impl<B: KvClient> EngineCtx<B> {
       idle_db: RefCell::new(IdleDbTracker::new(IDLE_DB_CACHE_CAP)),
       org_cache: RefCell::new(org_cache::OrgAuthCache::default()),
       org_plane_li: RefCell::new(Vec::new()),
-      next_sub_id: Cell::new(0),
+      org_interest: RefCell::new(org_interest::OrgInterestState::default()),
     };
     Ok(Self {
       node_id,
@@ -496,6 +499,7 @@ impl<B: KvClient> EngineCtx<B> {
       inval,
       plugin,
       parallel: RefCell::new(None),
+      read_row_take_fn: |_| 0,
     })
   }
 
@@ -621,6 +625,7 @@ impl EngineCtx {
       Rc::new(MeshLockWake::new()?),
     )?;
     engine.runtime.gc = Some(pd);
+    engine.read_row_take_fn = TiKvClient::take_read_row_cnt;
     Ok(engine)
   }
 

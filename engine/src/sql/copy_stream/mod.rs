@@ -6,13 +6,13 @@
 //! arrives, keeping only a partial record across messages.
 
 use core::{
-  cell::{Cell, RefCell},
+  cell::RefCell,
   future::Future,
   mem::size_of,
 };
 use std::{collections::VecDeque, rc::Rc, time::Instant};
 
-use anydb_base::{Datum, OwnedDatum, SqlDecimal, cpu::CpuMeter};
+use anydb_base::{Datum, OwnedDatum, SqlDecimal};
 use anydb_exec::{CopyCfg, CopyFormat, CopyParser, DataChunk, DataRow, ExecContext, PhysExec};
 use anydb_expr::EvalEffect;
 use anydb_pg_proto::{DecodeBuf, PgResult, encode_datum_binary, pg_error};
@@ -26,7 +26,7 @@ use super::{
   exec_bridge::{PgQueryProvider, exec_diag},
   *,
 };
-use crate::sql::{diag::cpu_diag, dml_host::split_record_li};
+use crate::sql::dml_host::split_record_li;
 
 mod codec;
 mod decode;
@@ -35,8 +35,7 @@ mod stream;
 
 pub(crate) use out::CopyOutStream;
 pub(crate) use stream::{
-  CopyInCpu, CopyInMailbox, CopyInOutcome, CopyInRequest, CopyInSpec, CopyInStream,
-  recv_copy_in_request,
+  CopyInMailbox, CopyInOutcome, CopyInRequest, CopyInSpec, CopyInStream, recv_copy_in_request,
 };
 
 /// Largest slice copied into the raw decoder buffer per append.
@@ -134,12 +133,6 @@ pub(crate) struct CopyInDecoder {
   stream: Option<CopyInStream>,
   /// Whether the worker owns the autocommit transaction of this statement.
   owns_txn: bool,
-  /// Cumulative CPU nanoseconds consumed by the COPY insert worker.
-  worker_cpu_used: Rc<Cell<u64>>,
-  /// Worker CPU nanoseconds already returned to the session meter.
-  worker_cpu_reported: u64,
-  /// Remaining statement meter handed to the worker when it starts.
-  pending_worker_meter: Option<CpuMeter>,
 }
 
 /// Maps one executor decode failure to the `COPY` diagnostic.

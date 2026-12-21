@@ -28,10 +28,6 @@ mod pl_host_review;
 mod pl_sql;
 #[path = "session_pl/postgrest_compat.rs"]
 mod postgrest_compat;
-#[path = "session_pl/r7a2c_compute_checkpoint.rs"]
-mod r7a2c_compute_checkpoint;
-#[path = "session_pl/r7a2c_pl_host_checkpoint.rs"]
-mod r7a2c_pl_host_checkpoint;
 #[path = "session_pl/r7a2c_row_ambient.rs"]
 mod r7a2c_row_ambient;
 #[path = "session_pl/r7d4_session_security_and_ddl.rs"]

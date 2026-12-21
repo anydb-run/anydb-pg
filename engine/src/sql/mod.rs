@@ -36,13 +36,11 @@ pub(crate) use anydb_base::cold_pin as pinned;
 use anydb_base::{
   ColId, Datum, EffectiveTimeout, EngineKind, Oid, OwnedDatum, RoleId,
   RoleScope, SchemaId, SqlType, TableId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind,
-  Tso, UsageSlice,
-  cpu::{self, CpuMeter},
-  now_us,
+  Tso, now_us,
 };
 use anydb_catalog::{SchemaFence, TableMeta};
 use anydb_engine_spi::SessionIdentity;
-use anydb_exec::{DataChunk, UsageAccumulator};
+use anydb_exec::DataChunk;
 use anydb_expr::{EvalCtx, EvalEffect, cast_datum};
 use anydb_kv::{KvClient, TiKvClient};
 use anydb_pg_binder::bind_sql;
@@ -177,7 +175,6 @@ struct Portal<B: KvClient = TiKvClient> {
   param_span_li: Vec<Option<(u32, u32)>>,
   result_format_li: Vec<FormatCode>,
   row_off: usize,
-  cpu: Option<CpuMeter>,
   /// Active incremental query stream when pulling batches via `pull_portal`.
   stream: Option<PortalStream<B>>,
   /// Materialized result batch of the latest `Execute`.
@@ -193,7 +190,6 @@ impl<B: KvClient> Default for Portal<B> {
       param_span_li: Vec::new(),
       result_format_li: Vec::new(),
       row_off: 0,
-      cpu: None,
       stream: None,
       cache: None,
     }
@@ -613,9 +609,9 @@ struct PendingRoutine {
 impl<B: KvClient> Drop for EmbedSqlSession<B> {
   fn drop(&mut self) {
     self.rollback_plugin_in_memory();
-    // A throttled statement may leave a billing delta pending; report it before
-    // the session leaves the worker.
-    let _ = self.take_usage(self.engine.node_id.get());
+    // A throttled statement may leave a read-row delta pending; report it
+    // before the session leaves the worker.
+    self.flush_usage();
     self.engine.tier2.drop_session(self.env.tier2_id);
     let pid = u32::try_from(self.advisory_session()).unwrap_or(0);
     // A disconnect during an explicit block must release the snapshot pin even
@@ -705,6 +701,7 @@ mod dispatch;
 mod format;
 mod guc;
 mod lock_table;
+pub(crate) use lock_table::flush_engine_table_locks;
 mod maintenance;
 mod notify;
 mod output;

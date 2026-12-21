@@ -29,6 +29,8 @@
 //! into one [`anydb_net::IdleConnPool`], and a one-hertz sweep enforces
 //! `idle_session_timeout` and coldens the overlay after a longer quiet period.
 
+#![recursion_limit = "256"]
+
 mod auth;
 mod cancel;
 pub mod cluster;
@@ -65,7 +67,6 @@ pub use server::{PgHandler, Server, SessionOpenSpi};
 #[doc(hidden)]
 pub use session::ActiveSession;
 #[doc(hidden)]
-pub use session::meter::WireCpuSpi;
 #[doc(hidden)]
 pub use session::text::prep_upsert;
 pub use session::text::show_setting_key;

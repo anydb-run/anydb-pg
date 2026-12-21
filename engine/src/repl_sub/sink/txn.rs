@@ -160,7 +160,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
     tier2
       .gin_apply_op_li(&mut store, &alloc, ctx, op_li)
       .await
-      .map_err(ReplError::Hook)
+      .map_err(|err| ReplError::Hook(err.to_string()))
   }
 
   /// Allocates one synthetic physical row handle for a primary-key-less insert.
@@ -425,14 +425,23 @@ impl<B: KvClient> EmbedInboundSink<B> {
           return Err(ReplError::Backend(err.to_string()));
         }
       };
+      if let Some(meter) = self.usage_meter.as_ref() {
+        meter(
+          self.org_id,
+          self.db_id,
+          tso_physical_ms(outcome.commit_ts) / anydb_usage::HOUR_MS,
+          outcome.usage,
+        );
+      }
       if let Some(cfg) = &self.trigger_cfg {
-        cfg
-          .engine
-          .record_txn_usage(&outcome.usage, &cfg.auth, outcome.commit_ts);
+        if self.usage_meter.is_none() {
+          cfg
+            .engine
+            .record_txn_usage(&outcome.usage, &cfg.auth, outcome.commit_ts);
+        }
         let usage = HnswUsageCtx {
           org_id: cfg.auth.org_id,
           db_id: cfg.auth.db_id,
-          commit_ts: outcome.commit_ts,
         };
         let flush_res = flush_hnsw(
           cfg.engine.as_ref(),

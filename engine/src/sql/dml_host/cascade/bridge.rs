@@ -88,7 +88,6 @@ impl<B: KvClient> OwnedCascadeBridge<B> {
       lock_timeout_ms: self.lock_timeout_ms,
       abort: &self.abort,
       backend_pid: self.backend_pid,
-      pending_sql_cpu_us: 0,
       usage_snapshot: OnceCell::new(),
       effect: Rc::clone(&self.effect),
       stale_schema: Cell::new(false),

@@ -11,8 +11,8 @@ use core::{cell::RefCell, cmp::Ordering, fmt::Display, ops::Range, str::FromStr}
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, LockStrength, LockWait, OwnedDatum, SqlArray, SqlArrayBuilder, SqlDecimal,
-  SqlType, TableId, TimeoutBudget, strinc,
+  ColId, LockStrength, LockWait, OwnedDatum, SqlArray, SqlArrayBuilder, SqlDecimal, SqlType,
+  TableId, TimeoutBudget, strinc,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, EnumTypeMeta, GeneratedKind, IndexKind, SchemaFence, TableMeta,
@@ -105,7 +105,7 @@ use copy_io::run_copy;
 pub(crate) use copy_io::{run_copy_from, split_record_li};
 pub(crate) use default::{nextval_name_li, prefetch_default_nextval_li};
 pub(crate) use encode::{
-  coerce_for_column, col_pos_map, col_value, remap_row_if_needed, same_col_set,
+  coerce_for_column, col_pos_map, col_value, is_persistable_type, remap_row_if_needed, same_col_set,
 };
 pub(crate) use fk_cache::FkRefCache;
 pub(crate) use hnsw::{

@@ -29,7 +29,7 @@ pub(super) async fn exec_create_index<B: KvClient>(
     sql,
     search_li,
     budget,
-    temp_owner: _,
+    temp_owner,
   } = *ctx;
   let table_part_li = node_list_part_li(arena, def.table);
   let (schema_id, object_name) = resolve_object_schema(
@@ -437,11 +437,17 @@ pub(super) async fn exec_create_index<B: KvClient>(
     vec![table_meta.clone()]
   };
   // Rows are committed in autocommit mode, so every index family and every
-  // partition leaf runs the canonical five-state online build.
+  // partition leaf runs the canonical five-state online build under the
+  // session's cancellation token.
+  let fallback_abort = AbortSource::new();
+  let abort = temp_owner
+    .and_then(|pid| engine.session_cancel_token(pid))
+    .unwrap_or_else(|| fallback_abort.token());
   run_index_exec(IndexExecReq {
     engine,
     auth,
     budget,
+    abort,
     table_meta: &table_meta,
     target_meta_li: &target_meta_li,
     new_index: &new_index,

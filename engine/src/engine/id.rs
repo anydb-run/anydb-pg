@@ -157,7 +157,10 @@ impl<B: KvClient> EngineCtx<B> {
           && lease.owner_id == reg.owner_id
           && lease.oldest_active_start_ts != 0
           && lease.oldest_active_start_ts <= reg.start_ts
-          && lease.expire_ts_ms > self.lease_now_ms().saturating_add(SSI_LEASE_REUSE_MARGIN_MS) =>
+          && lease.expire_ts_ms
+            > self
+              .lease_now_ms()
+              .saturating_add(SSI_LEASE_REUSE_MARGIN_MS) =>
       {
         generation
       }
@@ -273,6 +276,7 @@ impl<B: KvClient> EngineCtx<B> {
         DEFAULT_DDL_SHARD_CNT,
         self.applied_control_ts(),
       )?
+      .with_keyspace_slot(KeyspaceSlot::Engine(EngineKind::Pg))
       .with_sys_backend(self.store.sys_backend.clone())?
       .with_local_watermark(node_id, move |commit_ts| {
         local_node_min_with_commit(engine_key, commit_ts)
@@ -659,7 +663,11 @@ async fn run_advisory<B: KvClient>(
           .map_err(advisory_error)?
       };
       Ok(if granted {
-        mark_advisory_held(scope.engine_key, scope.session, if xact { ADV_XACT } else { ADV_SESSION });
+        mark_advisory_held(
+          scope.engine_key,
+          scope.session,
+          if xact { ADV_XACT } else { ADV_SESSION },
+        );
         // Only the 0 -> >0 edge needs to wake the idle renewal loop.
         if was_empty && manager.held_cnt() > 0 {
           activity.notify_one();

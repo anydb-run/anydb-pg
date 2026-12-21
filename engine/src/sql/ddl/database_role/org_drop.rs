@@ -1,7 +1,7 @@
 //! `DROP ORG` and the shared per-database physical teardown.
 
 use anydb_base::{DatabaseId, EngineKind, OrgId};
-use anydb_kv::KvClient;
+use anydb_kv::{KvClient, PdClient};
 use anydb_org::{
   OrgDestroySpi, has_org_destroy_handler, register_org_destroy_handler, unregister_org_destroy_hook,
 };
@@ -9,8 +9,13 @@ use anydb_org::{
 use super::{drain_db_session_li, require_superuser, terminate_db_session_li};
 use crate::{
   engine::ObjAclKind,
-  sql::ddl::{context::node_id_part_li, prelude::*, storage::drop_one_table_in},
+  sql::ddl::{
+    context::node_id_part_li, prelude::*, storage::{drop_one_table_in_no_gc},
+  },
 };
+
+/// Maximum root table trees physically dropped by one retirement cleanup call.
+const DB_RETIRE_TABLE_BATCH: usize = 8;
 
 /// Drops one org and every database it owns.
 ///
@@ -149,6 +154,12 @@ pub(crate) async fn drop_database_by_id<B: KvClient>(
     .await
     .map_err(engine_diag)?;
 
+  let db_meta = engine
+    .catalog
+    .kv
+    .get_database(auth.org_id, db_id, budget)
+    .await
+    .map_err(store_diag)?;
   let (table_li, sub_name_li) = {
     let dir = engine.catalog.dir.borrow();
     let table_li: Vec<(SchemaId, TableId, String)> = dir
@@ -175,39 +186,7 @@ pub(crate) async fn drop_database_by_id<B: KvClient>(
     ..auth.clone()
   };
   for (schema_id, table_id, table_name) in &table_li {
-    let mut child_route_li = Vec::new();
-    let mut stack = engine
-      .tier2
-      .partition_child_li(auth.org_id, db_id, *table_id);
-    while let Some(route) = stack.pop() {
-      let child_id = TableId::new(route.table_id);
-      if engine.tier2.is_partitioned(auth.org_id, db_id, child_id) {
-        stack.extend(
-          engine
-            .tier2
-            .partition_child_li(auth.org_id, db_id, child_id),
-        );
-      }
-      child_route_li.push(route);
-    }
-    for route in child_route_li {
-      let child = engine
-        .catalog
-        .dir
-        .borrow()
-        .table_by_id(auth.org_id, db_id, TableId::new(route.table_id))
-        .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string()));
-      if let Some((child_schema, child_name)) = child {
-        let _ = drop_one_table_in(engine, &db_auth, child_schema, &child_name, budget).await?;
-      }
-    }
-    let _ = drop_one_table_in(engine, &db_auth, *schema_id, table_name, budget).await?;
-    engine
-      .tier2
-      .drop_partition_scheme(auth.org_id, db_id, *table_id);
-    engine
-      .tier2
-      .detach_partition_child_parent(auth.org_id, db_id, *table_id);
+    drop_table_tree(engine, &db_auth, *schema_id, *table_id, table_name, budget).await?;
   }
 
   let _ = catalog_store::delete_obj_acl(
@@ -225,6 +204,24 @@ pub(crate) async fn drop_database_by_id<B: KvClient>(
     ObjAclKind::Database,
     db_id.get(),
   );
+  if let Some(meta) = db_meta.as_ref()
+    && !meta.phys_extent_li.is_empty()
+  {
+    let executor = engine.ddl_executor().map_err(|err| engine_diag(err.into()))?;
+    executor
+      .enqueue_phys_extent_li(auth.org_id, &meta.phys_extent_li, budget)
+      .await
+      .map_err(|err| engine_diag(err.into()))?;
+    if meta.phys_extent_li.len() >= 2
+      && let Some(pd) = engine.runtime.gc.as_deref()
+    {
+      let group_id =
+        PdClient::database_affinity_group_id(auth.org_id.get(), db_id.get());
+      if let Err(err) = pd.delete_affinity_group(&group_id, true, budget).await {
+        log::warn!("affinity group {group_id} stayed after database drop: {err}");
+      }
+    }
+  }
   let drop_ts = engine
     .catalog
     .kv
@@ -238,7 +235,147 @@ pub(crate) async fn drop_database_by_id<B: KvClient>(
   Ok(())
 }
 
+/// Drops one table together with all partition descendants of its tree.
+async fn drop_table_tree<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  schema_id: SchemaId,
+  table_id: TableId,
+  table_name: &str,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let mut child_route_li = Vec::new();
+  let mut stack = engine
+    .tier2
+    .partition_child_li(auth.org_id, auth.db_id, table_id);
+  while let Some(route) = stack.pop() {
+    let child_id = TableId::new(route.table_id);
+    if engine.tier2.is_partitioned(auth.org_id, auth.db_id, child_id) {
+      stack.extend(
+        engine
+          .tier2
+          .partition_child_li(auth.org_id, auth.db_id, child_id),
+      );
+    }
+    child_route_li.push(route);
+  }
+  for route in child_route_li {
+    let child = engine
+      .catalog
+      .dir
+      .borrow()
+      .table_by_id(auth.org_id, auth.db_id, TableId::new(route.table_id))
+      .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string()));
+    if let Some((child_schema, child_name)) = child {
+      let _ = drop_one_table_in_no_gc(engine, auth, child_schema, &child_name, budget).await?;
+    }
+  }
+  let _ = drop_one_table_in_no_gc(engine, auth, schema_id, table_name, budget).await?;
+  engine
+    .tier2
+    .drop_partition_scheme(auth.org_id, auth.db_id, table_id);
+  engine
+    .tier2
+    .detach_partition_child_parent(auth.org_id, auth.db_id, table_id);
+  Ok(())
+}
+
+/// Builds the cluster-superuser session identity used by retirement teardown.
+fn retire_session_identity(org_id: OrgId) -> SessionIdentity {
+  SessionIdentity {
+    engine: EngineKind::Pg,
+    org_id,
+    org_name: LocalHipStr::from(""),
+    db_id: DatabaseId::new(0),
+    db_name: LocalHipStr::from(""),
+    role_id: RoleId::new(1),
+    user_id: None,
+    role_name: LocalHipStr::from(""),
+    scope: RoleScope::ClusterSuperuser,
+    is_superuser: true,
+    can_replicate: false,
+    require_tls: false,
+    org_ceiling: TimeoutCeiling::default(),
+    db_ceiling: TimeoutCeiling::default(),
+    role_ceiling: TimeoutCeiling::default(),
+  }
+}
+
 impl<B: KvClient> EngineCtx<B> {
+  /// Freezes one retiring PostgreSQL generation and drains its live sessions.
+  pub async fn prepare_database_retire(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
+    self
+      .ensure_db_loaded(org_id, db_id, budget)
+      .await
+      .map_err(engine_diag)?;
+    terminate_db_session_li(self, org_id, db_id, budget).await;
+    drain_db_session_li(self, org_id, db_id, budget).await;
+    self.flush_local_usage();
+    Ok(())
+  }
+
+  /// Drops one bounded batch of PostgreSQL tables and finalizes the database.
+  ///
+  /// The cursor stores the last dropped table id; returning `done = true`
+  /// means the catalog database row and remaining metadata were also removed.
+  pub async fn cleanup_database_retire_batch(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    cursor: &[u8],
+    budget: TimeoutBudget,
+  ) -> PgResult<(Vec<u8>, bool)> {
+    self
+      .ensure_db_loaded(org_id, db_id, budget)
+      .await
+      .map_err(engine_diag)?;
+    let cursor_id = if cursor.is_empty() {
+      0_u64
+    } else {
+      let raw: [u8; 8] = cursor.try_into().map_err(|_| {
+        pg_error(
+          SQLSTATE_INTERNAL_ERROR,
+          "invalid database retirement cursor",
+        )
+      })?;
+      u64::from_be_bytes(raw)
+    };
+    let table_li: Vec<(SchemaId, TableId, String)> = {
+      let dir = self.catalog.dir.borrow();
+      let mut table_li: Vec<(SchemaId, TableId, String)> = dir
+        .table_li(org_id, db_id)
+        .filter(|(_, embed)| embed.meta.table_id.get() > cursor_id)
+        .map(|(table_name, embed)| {
+          (
+            embed.meta.schema_id,
+            embed.meta.table_id,
+            table_name.to_owned(),
+          )
+        })
+        .collect();
+      table_li.sort_by_key(|(_, table_id, _)| table_id.get());
+      table_li
+    };
+    let auth = retire_session_identity(org_id);
+    let mut next_cursor = cursor.to_vec();
+    let mut processed = 0_usize;
+    for (schema_id, table_id, table_name) in table_li.iter().take(DB_RETIRE_TABLE_BATCH) {
+      drop_table_tree(self, &auth, *schema_id, *table_id, table_name, budget).await?;
+      next_cursor = table_id.get().to_be_bytes().to_vec();
+      processed += 1;
+    }
+    if processed < table_li.len() {
+      return Ok((next_cursor, false));
+    }
+    drop_database_by_id(self, &auth, db_id, budget).await?;
+    Ok((Vec::new(), true))
+  }
+
   /// Finishes any PostgreSQL database teardown left by an interrupted
   /// `DROP ORG`, driven by the org-destroy recovery hook.
   ///
@@ -257,23 +394,7 @@ impl<B: KvClient> EngineCtx<B> {
       .database_li(org_id)
       .map(|(_, db_id)| db_id)
       .collect();
-    let auth = SessionIdentity {
-      engine: EngineKind::Pg,
-      org_id,
-      org_name: LocalHipStr::from(""),
-      db_id: DatabaseId::new(0),
-      db_name: LocalHipStr::from(""),
-      role_id: RoleId::new(1),
-      user_id: None,
-      role_name: LocalHipStr::from(""),
-      scope: RoleScope::ClusterSuperuser,
-      is_superuser: true,
-      can_replicate: false,
-      require_tls: false,
-      org_ceiling: TimeoutCeiling::default(),
-      db_ceiling: TimeoutCeiling::default(),
-      role_ceiling: TimeoutCeiling::default(),
-    };
+    let auth = retire_session_identity(org_id);
     for db_id in db_id_li {
       terminate_db_session_li(self, org_id, db_id, budget).await;
       drain_db_session_li(self, org_id, db_id, budget).await;

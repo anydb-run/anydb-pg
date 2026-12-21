@@ -526,4 +526,33 @@ impl<B: KvClient> EngineCtx<B> {
       .await?;
     Ok(())
   }
+
+  /// Stable GC lease owner shared by every core of this compute node.
+  #[inline]
+  pub fn gc_lease_owner_id(&self) -> LeaseOwnerId {
+    LeaseOwnerId::new(self.node_owner_raw())
+  }
+
+  /// Whether this compute node currently owns the live keyspace GC lease.
+  pub async fn holds_gc_lease(&self, budget: TimeoutBudget) -> bool {
+    let keyspace_id = self.store.keyspace.id().get();
+    let lease = match self.catalog.kv.get_gc_lease(keyspace_id, budget).await {
+      Ok(Some(lease)) => lease,
+      Ok(None) => return false,
+      Err(err) => {
+        log::debug!("anydb: GC lease ownership probe failed: {err}");
+        return false;
+      }
+    };
+    if lease.owner_id != self.gc_lease_owner_id() {
+      return false;
+    }
+    match self.store.tso.tso().await {
+      Ok(ts) => lease.is_live(tso_physical_ms(ts)),
+      Err(err) => {
+        log::debug!("anydb: GC lease timestamp probe failed: {err}");
+        false
+      }
+    }
+  }
 }

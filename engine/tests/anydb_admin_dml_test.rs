@@ -7,10 +7,9 @@ mod support;
 use std::{error, rc::Rc, str::from_utf8};
 
 use anydb_admin_core::{
-  AdminIdentity, Bill, BillAdminSpi, BillStatus, Decimal, FrozenAdminSpi, GroupAdminSpi,
-  OrgAdminSpi, Payment, TiKvAdminPlane, UsageReading, UserAdminSpi, UserBill,
+  AdminIdentity, FrozenAdminSpi, OrgAdminSpi, TiKvAdminPlane, UsageReading, UserAdminSpi,
 };
-use anydb_admin_core::spi::{UsageKeyReq, UsageVersionReq};
+use anydb_admin_core::spi::UsageKeyReq;
 use anydb_base::{EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_org::{DEFAULT_ORG, seed_org_id};

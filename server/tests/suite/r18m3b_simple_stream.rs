@@ -5,9 +5,7 @@ use crate::support;
 use core::cell::Cell;
 use std::{borrow::Cow, rc::Rc};
 
-use anydb_base::{
-  Oid, SqlType, TimeoutBudget, TimeoutCfg, Tso, cpu::CpuMeter,
-};
+use anydb_base::{Oid, SqlType, TimeoutBudget, TimeoutCfg, Tso};
 use anydb_engine_spi::SessionIdentity;
 use anydb_pg_err::SQLSTATE_OUT_OF_MEMORY;
 use anydb_pg_proto::{
@@ -15,7 +13,7 @@ use anydb_pg_proto::{
   GucDelta, NotificationItem, PgResult, SimpleStreamChunk, SimpleStreamStart, SqlSessionSpi,
   StmtDescription, TransactionStatus, pg_error,
 };
-use anydb_pg_server::{Incoming, Server, SessionOpenSpi, WireCpuSpi};
+use anydb_pg_server::{Incoming, Server, SessionOpenSpi};
 use hio::sync::{AbortSource, AbortToken};
 use support::{
   PASSWORD, USER,
@@ -225,15 +223,6 @@ impl SqlSessionSpi for StreamSession {
   }
   async fn restore_guc_delta(&mut self, _: &GucDelta) -> PgResult<()> {
     Ok(())
-  }
-}
-
-impl WireCpuSpi for StreamSession {
-  async fn begin_wire_meter(&mut self) -> PgResult<CpuMeter> {
-    Ok(CpuMeter::new(None))
-  }
-  fn finish_wire_meter(&mut self, _meter: CpuMeter) -> bool {
-    false
   }
 }
 

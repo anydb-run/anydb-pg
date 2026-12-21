@@ -163,25 +163,6 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
       .await?;
 
     plane
-      .set_group(&plat, 11, 2_500, TimeoutBudget::empty())
-      .await?;
-    plane
-      .set_group(&plat, 22, 8_000, TimeoutBudget::empty())
-      .await?;
-    plane
-      .grant_org_group(&plat, tenant_a_id, 11, TimeoutBudget::empty())
-      .await?;
-    plane
-      .grant_org_group(&plat, tenant_b_id, 22, TimeoutBudget::empty())
-      .await?;
-    plane
-      .add_user_group(&plat, Some(tenant_a_id), u_a, 11, TimeoutBudget::empty())
-      .await?;
-    plane
-      .add_user_group(&plat, Some(tenant_b_id), u_b, 22, TimeoutBudget::empty())
-      .await?;
-
-    plane
       .freeze_account(&plat, "freeze_a", tenant_a_id, TimeoutBudget::empty())
       .await?;
     plane
@@ -197,7 +178,7 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
         month,
         &[(
           receipt_a.resource.user_id.get(),
-          UsageReading::from_cumulative(mid_ms, 100_000, 1024, 86_400_000),
+          UsageReading::from_cumulative(mid_ms, 100_000, 1_024, 86_400_000),
         )],
         TimeoutBudget::empty(),
       )
@@ -209,112 +190,10 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
         month,
         &[(
           receipt_b.resource.user_id.get(),
-          UsageReading::from_cumulative(mid_ms, 200_000, 2048, 86_400_000),
+          UsageReading::from_cumulative(mid_ms, 200_000, 2_048, 86_400_000),
         )],
         TimeoutBudget::empty(),
       )
-      .await?;
-
-    let ver_a: UsageVersion = plane
-      .confirmed_usage_version(UsageVersionReq {
-        identity: &plat,
-        org_id: tenant_a_id,
-        month,
-        engine: EngineKind::Pg,
-        db_id: receipt_a.resource.db_id,
-        budget: TimeoutBudget::empty(),
-      })
-      .await?;
-    let ver_b: UsageVersion = plane
-      .confirmed_usage_version(UsageVersionReq {
-        identity: &plat,
-        org_id: tenant_b_id,
-        month,
-        engine: EngineKind::Pg,
-        db_id: receipt_b.resource.db_id,
-        budget: TimeoutBudget::empty(),
-      })
-      .await?;
-
-    plane
-      .publish_bill(BillPublishReq {
-        identity: &plat,
-        org_id: tenant_a_id,
-        month,
-        engine: EngineKind::Pg,
-        db_id: receipt_a.resource.db_id,
-        bill: &Bill {
-          status: BillStatus::Priced,
-          usage_as_of_ms: mid_ms,
-          usage_version: ver_a,
-          settlement_version: 1,
-          currency: Some(String::from("USD")),
-          amount: Some(Decimal::new("10.00")?),
-          user_detail: vec![UserBill {
-            user: receipt_a.resource.user_id.get(),
-            currency: String::from("USD"),
-            amount: Decimal::new("10.00")?,
-          }],
-          upstream: None,
-          downstream: None,
-        },
-        budget: TimeoutBudget::empty(),
-      })
-      .await?;
-    plane
-      .publish_bill(BillPublishReq {
-        identity: &plat,
-        org_id: tenant_b_id,
-        month,
-        engine: EngineKind::Pg,
-        db_id: receipt_b.resource.db_id,
-        bill: &Bill {
-          status: BillStatus::Priced,
-          usage_as_of_ms: mid_ms,
-          usage_version: ver_b,
-          settlement_version: 1,
-          currency: Some(String::from("USD")),
-          amount: Some(Decimal::new("25.00")?),
-          user_detail: vec![UserBill {
-            user: receipt_b.resource.user_id.get(),
-            currency: String::from("USD"),
-            amount: Decimal::new("25.00")?,
-          }],
-          upstream: None,
-          downstream: None,
-        },
-        budget: TimeoutBudget::empty(),
-      })
-      .await?;
-
-    plane
-      .publish_payment(
-        &plat,
-        tenant_a_id,
-        month,
-        &Payment {
-          transaction: String::from("pay_a"),
-          currency: String::from("USD"),
-          amount: Decimal::new("10.00")?,
-        },
-        TimeoutBudget::empty(),
-      )
-      .await?;
-    plane
-      .publish_payment(
-        &plat,
-        tenant_b_id,
-        month,
-        &Payment {
-          transaction: String::from("pay_b"),
-          currency: String::from("USD"),
-          amount: Decimal::new("25.00")?,
-        },
-        TimeoutBudget::empty(),
-      )
-      .await?;
-    plane
-      .set_org_weight(&plat, tenant_a_id, 2_500, TimeoutBudget::empty())
       .await?;
 
     let plat_auth = auth_lookup(plat_org, plat_db, plat_root).identity.clone();
@@ -352,35 +231,6 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
       exec_ok(
         &mut plat_sess,
         "SELECT org_id, db_id, user_id FROM anydb.db_grant"
-      )
-      .await?
-      .len(),
-      2
-    );
-    assert_eq!(
-      exec_ok(
-        &mut plat_sess,
-        "SELECT group_id, cpu_ms FROM anydb.cpu_group WHERE group_id IN (11, 22) ORDER BY group_id"
-      )
-      .await?,
-      vec![
-        vec![Some(String::from("11")), Some(String::from("2500"))],
-        vec![Some(String::from("22")), Some(String::from("8000"))],
-      ]
-    );
-    assert_eq!(
-      exec_ok(
-        &mut plat_sess,
-        "SELECT org_id, group_id FROM anydb.org_cpu_group ORDER BY org_id"
-      )
-      .await?
-      .len(),
-      2
-    );
-    assert_eq!(
-      exec_ok(
-        &mut plat_sess,
-        "SELECT org_id, user_id, group_id FROM anydb.user_cpu_group ORDER BY org_id"
       )
       .await?
       .len(),
@@ -485,24 +335,6 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
       .len(),
       4
     );
-    assert_eq!(
-      exec_ok(
-        &mut plat_sess,
-        "SELECT org_id, month, field, value FROM anydb.bill"
-      )
-      .await?
-      .len(),
-      2
-    );
-    assert_eq!(
-      exec_ok(
-        &mut plat_sess,
-        "SELECT org_id, month, field, value FROM anydb.payment"
-      )
-      .await?
-      .len(),
-      2
-    );
 
     // B. Org admin sees ONLY tenant A rows across every org-scoped table.
     for sql in [
@@ -510,11 +342,7 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
       "SELECT org_id FROM anydb.db",
       "SELECT org_id FROM anydb.org_user",
       "SELECT org_id FROM anydb.db_grant",
-      "SELECT org_id FROM anydb.org_cpu_group",
-      "SELECT org_id FROM anydb.user_cpu_group",
       "SELECT org_id FROM anydb.usage",
-      "SELECT org_id FROM anydb.bill",
-      "SELECT org_id FROM anydb.payment",
     ] {
       let rows = exec_ok(&mut org_sess, sql).await?;
       assert!(!rows.is_empty(), "expected tenant A rows for `{sql}`");
@@ -544,27 +372,14 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
       .await?,
       vec![vec![Some(String::from("freeze_a"))]]
     );
-    assert!(
-      exec_ok(&mut org_sess, "SELECT group_id FROM anydb.cpu_group")
-        .await?
-        .len()
-        >= 2
-    );
-
     // C. Ordinary database-scoped user is denied (42501) on all 11 `anydb.*` tables.
     for table in [
       "org",
       "db",
       "org_user",
       "db_grant",
-      "cpu_group",
-      "org_cpu_group",
-      "user_cpu_group",
       "account_frozen",
       "usage",
-      "bill",
-      "payment",
-      "org_weight",
     ] {
       expect_denied(&mut user_sess, &format!("SELECT * FROM anydb.{table}")).await?;
     }
@@ -652,28 +467,6 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
         .and_then(|value| value.as_deref())
         .and_then(|value| value.parse::<usize>().ok())
         .is_some_and(|count| count >= 1)
-    );
-
-    // I. `anydb.org_weight` exposes organization weights with tenant isolation.
-    let weight_rows = exec_ok(
-      &mut plat_sess,
-      "SELECT org_id, weight FROM anydb.org_weight ORDER BY org_id",
-    )
-    .await?;
-    assert!(weight_rows.iter().any(|row| {
-      row[0].as_deref() == Some(tenant_a_str.as_str()) && row[1].as_deref() == Some("2500")
-    }));
-    let org_weight_rows = exec_ok(
-      &mut org_sess,
-      "SELECT org_id, weight FROM anydb.org_weight",
-    )
-    .await?;
-    assert_eq!(
-      org_weight_rows,
-      vec![vec![
-        Some(tenant_a_str.clone()),
-        Some(String::from("2500"))
-      ]]
     );
 
     Ok::<(), Box<dyn error::Error>>(())

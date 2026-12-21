@@ -116,6 +116,8 @@ impl Builder {
       max_conn: 0,
       is_template: false,
       allow_connections: true,
+      phys_extent_li: Vec::new(),
+      phys_alloc_cursor: 0,
     }];
     Ok(
       SchemaSnapshot::from_parts(SchemaSnapshotContent {

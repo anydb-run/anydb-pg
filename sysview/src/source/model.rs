@@ -126,7 +126,7 @@ impl SessionAuth {
   }
 }
 
-/// One per-node live usage counter row.
+/// One per-node live raw usage counter row.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UsageCounter {
   /// Org owning the counter.
@@ -135,58 +135,15 @@ pub struct UsageCounter {
   pub db_id: DatabaseId,
   /// TiKV node that accumulated it.
   pub node_id: u32,
-  /// Current logical storage bytes.
-  pub storage_byte: u64,
-  /// Current index bytes.
-  pub index_byte: u64,
-  /// Rolled-up byte-seconds; idle time is synthesized lazily on read.
-  pub storage_byte_sec: u128,
-  /// CPU milliseconds.
-  pub cpu_ms: f64,
-  /// Active milliseconds.
-  pub active_ms: u64,
-  /// Queries executed.
-  pub query_cnt: u64,
-  /// Committed transactions.
-  pub txn_commit_cnt: u64,
-  /// Rolled-back transactions.
-  pub txn_rollback_cnt: u64,
-  /// Rows read.
-  pub row_read_cnt: u64,
-  /// Rows written.
-  pub row_write_cnt: u64,
-  /// Bytes read from TiKV.
-  pub kv_read_byte: u64,
-  /// Bytes written to TiKV.
-  pub kv_write_byte: u64,
-  /// Timestamp of the last rollup, in seconds.
-  pub last_rollup_ts: i64,
+  /// Signed logical storage byte change.
+  pub storage_byte: i64,
+  /// Committed user rows read from storage.
+  pub read_row_cnt: u64,
+  /// Committed user rows written to storage.
+  pub write_row_cnt: u64,
 }
 
-impl UsageCounter {
-  /// Byte-seconds with lazy carry-forward applied at `now_ts`.
-  ///
-  /// No empty bucket is ever written for an idle database: the current logical
-  /// size is multiplied by the elapsed seconds on demand. A counter that has
-  /// never rolled up (`last_rollup_ts == 0`) contributes only what it recorded,
-  /// because its storage size has not been observed for any interval yet.
-  pub fn carried_byte_sec(&self, now_ts: i64) -> u128 {
-    if self.last_rollup_ts == 0 {
-      return self.storage_byte_sec;
-    }
-    let elapsed = now_ts.saturating_sub(self.last_rollup_ts).max(0) as u128;
-    self
-      .storage_byte_sec
-      .saturating_add(u128::from(self.storage_byte).saturating_mul(elapsed))
-  }
-
-  /// CPU hours derived from the millisecond counter.
-  pub fn cpu_hour(&self) -> f64 {
-    self.cpu_ms / 3_600_000.0
-  }
-}
-
-/// One hourly billing bucket row.
+/// One hourly raw usage bucket row.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct UsageBucket {
   /// Org owning the bucket.
@@ -197,27 +154,15 @@ pub struct UsageBucket {
   pub node_id: u32,
   /// Bucket start, in seconds since the Unix epoch.
   pub bucket_start: i64,
-  /// Byte-seconds accumulated in the bucket.
-  pub storage_byte_sec: u128,
-  /// CPU milliseconds.
-  pub cpu_ms: f64,
-  /// Rows read.
-  pub row_read_cnt: u64,
-  /// Rows written.
-  pub row_write_cnt: u64,
-  /// Bytes read from TiKV.
-  pub kv_read_byte: u64,
-  /// Bytes written to TiKV.
-  pub kv_write_byte: u64,
-  /// Queries executed.
-  pub query_cnt: u64,
-  /// Committed transactions.
-  pub txn_commit_cnt: u64,
-  /// Rolled-back transactions.
-  pub txn_rollback_cnt: u64,
+  /// Signed logical storage byte change in the bucket.
+  pub storage_byte: i64,
+  /// Committed user rows read in the bucket.
+  pub read_row_cnt: u64,
+  /// Committed user rows written in the bucket.
+  pub write_row_cnt: u64,
 }
 
-/// One per-table usage row.
+/// One per-table storage row.
 #[derive(Debug, Clone, PartialEq, Default)]
 pub struct TableUsage {
   /// Org owning the table.
@@ -232,7 +177,7 @@ pub struct TableUsage {
   pub index_byte: u64,
 }
 
-/// Metering snapshot consumed by the billing views and size functions.
+/// Raw metering snapshot consumed by the usage views and size functions.
 #[derive(Debug, Clone, Default)]
 pub struct UsageSnapshot {
   /// Current per-node counters.
@@ -245,17 +190,12 @@ pub struct UsageSnapshot {
 
 impl UsageSnapshot {
   /// Sums the current counters visible under `session`.
-  ///
-  /// Each node counter carries its own idle byte-seconds forward from its own
-  /// last rollup timestamp before the totals are summed. Collapsing timestamps
-  /// first would drop the idle interval of a lagging node or bill a node that
-  /// has never rolled up for its whole lifetime.
   pub fn current_for(
     &self,
     session: &SessionAuth,
     org: OrgId,
     db: DatabaseId,
-    now_ts: i64,
+    _now_ts: i64,
   ) -> UsageCounter {
     let mut total = UsageCounter {
       org_id: org,
@@ -269,35 +209,12 @@ impl UsageSnapshot {
       if counter.org_id != org || counter.db_id != db {
         continue;
       }
+      total.node_id = counter.node_id;
       total.storage_byte = total.storage_byte.saturating_add(counter.storage_byte);
-      total.index_byte = total.index_byte.saturating_add(counter.index_byte);
-      total.storage_byte_sec = total
-        .storage_byte_sec
-        .saturating_add(counter.carried_byte_sec(now_ts));
-      total.cpu_ms += counter.cpu_ms;
-      total.active_ms = total.active_ms.saturating_add(counter.active_ms);
-      total.query_cnt = total.query_cnt.saturating_add(counter.query_cnt);
-      total.txn_commit_cnt = total.txn_commit_cnt.saturating_add(counter.txn_commit_cnt);
-      total.txn_rollback_cnt = total
-        .txn_rollback_cnt
-        .saturating_add(counter.txn_rollback_cnt);
-      total.row_read_cnt = total.row_read_cnt.saturating_add(counter.row_read_cnt);
-      total.row_write_cnt = total.row_write_cnt.saturating_add(counter.row_write_cnt);
-      total.kv_read_byte = total.kv_read_byte.saturating_add(counter.kv_read_byte);
-      total.kv_write_byte = total.kv_write_byte.saturating_add(counter.kv_write_byte);
+      total.read_row_cnt = total.read_row_cnt.saturating_add(counter.read_row_cnt);
+      total.write_row_cnt = total.write_row_cnt.saturating_add(counter.write_row_cnt);
     }
     total
-  }
-
-  /// Byte-seconds with lazy carry-forward for one org/database.
-  pub fn carried_byte_sec(
-    &self,
-    session: &SessionAuth,
-    org: OrgId,
-    db: DatabaseId,
-    now_ts: i64,
-  ) -> u128 {
-    self.current_for(session, org, db, now_ts).storage_byte_sec
   }
 
   /// Storage bytes of one table.
@@ -319,7 +236,7 @@ impl UsageSnapshot {
     now_ts: i64,
   ) -> u64 {
     let counter = self.current_for(session, org, db, now_ts);
-    counter.storage_byte.saturating_add(counter.index_byte)
+    u64::try_from(counter.storage_byte).unwrap_or(0)
   }
 
   /// Hourly buckets visible under `session`, clamped to a time range.

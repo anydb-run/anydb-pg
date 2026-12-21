@@ -3,8 +3,6 @@
 use core::{
   future::Future,
   mem::{size_of_val, take},
-  pin::Pin,
-  task::{Context, Poll},
 };
 
 use anydb_base::tso_physical_ms;
@@ -14,9 +12,8 @@ use anydb_exec::{
   DmlHostSpi, IndexHandle, PartitionTarget, PhysExec, Result as ExecResult, ScanExec,
   TableScanExec, ValuesExec,
 };
-use anydb_fts::{GinStore, KvPair, Result as FtsResult, TiKvGinStore};
+use anydb_fts::TiKvGinStore;
 use anydb_kv::KvClient;
-use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_pg_err::SQLSTATE_QUERY_CANCELED;
 use anydb_plan::ir::CopyConfig;
 use hio::{Either, select};
@@ -26,12 +23,9 @@ use super::{
   *,
 };
 use crate::{
-  sql::{
-    copy_stream::{
-      CopyInCpu, CopyInMailbox, CopyInOutcome, CopyInRequest, CopyInSpec, CopyOutStream,
-      decoded_row_byte, recv_copy_in_request,
-    },
-    diag::cpu_diag,
+  sql::copy_stream::{
+    CopyInMailbox, CopyInOutcome, CopyInRequest, CopyInSpec, CopyOutStream, decoded_row_byte,
+    recv_copy_in_request,
   },
   tier2::{GinDocAllocator, GinOp, GinWriteCtx},
 };
@@ -351,7 +345,12 @@ impl<'a, B: KvClient> CopyInRunner<'a, B> {
     })
     .await
     .map_err(exec_diag)?;
-    if self.bridge.engine.tier2.has_hnsw(self.table.table_id.get()) {
+    if self
+      .table
+      .index_li
+      .iter()
+      .any(|index| matches!(index.kind, IndexKind::Hnsw { .. }) && index.state.maintains_write())
+    {
       pinned(|| self.stage_hnsw_intent(hnsw_before)).await?;
     }
     if pipelined {
@@ -454,78 +453,14 @@ async fn flush_gin_pending<B: KvClient>(bridge: &BridgeCtx<'_, B>) -> PgResult<b
   for table_id in table_id_li {
     bridge.engine.track_gin_sidecars(&mut txn, table_id);
   }
-  let mut store = CopyGinStore {
-    inner: TiKvGinStore::new(&mut *txn),
-  };
+  let mut store = TiKvGinStore::new(&mut *txn);
   bridge
     .engine
     .tier2
     .gin_apply_op_li(&mut store, &alloc, ctx, op_li)
     .await
-    .map_err(|message| pg_error(SQLSTATE_INTERNAL_ERROR, message))?;
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   Ok(true)
-}
-
-/// GIN store used while one COPY batch is flushed.
-struct CopyGinStore<'a, B: KvClient> {
-  inner: TiKvGinStore<'a, B>,
-}
-
-impl<B: KvClient> GinStore for CopyGinStore<'_, B> {
-  async fn get(&mut self, key: &[u8], budget: TimeoutBudget) -> FtsResult<Option<Vec<u8>>> {
-    self.inner.get(key, budget).await
-  }
-
-  async fn batch_get(
-    &mut self,
-    key_li: &[Vec<u8>],
-    budget: TimeoutBudget,
-  ) -> FtsResult<Vec<Option<Vec<u8>>>> {
-    self.inner.batch_get(key_li, budget).await
-  }
-
-  async fn put(&mut self, key: &[u8], value: &[u8], budget: TimeoutBudget) -> FtsResult<()> {
-    self.inner.put(key, value, budget).await
-  }
-
-  async fn put_with_assertion(
-    &mut self,
-    key: &[u8],
-    value: &[u8],
-    assertion: Assertion,
-    budget: TimeoutBudget,
-  ) -> FtsResult<()> {
-    self
-      .inner
-      .put_with_assertion(key, value, assertion, budget)
-      .await
-  }
-
-  async fn delete(&mut self, key: &[u8], budget: TimeoutBudget) -> FtsResult<()> {
-    self.inner.delete(key, budget).await
-  }
-
-  async fn delete_with_assertion(
-    &mut self,
-    key: &[u8],
-    assertion: Assertion,
-    budget: TimeoutBudget,
-  ) -> FtsResult<()> {
-    self
-      .inner
-      .delete_with_assertion(key, assertion, budget)
-      .await
-  }
-
-  async fn scan(
-    &mut self,
-    begin: &[u8],
-    end: Option<&[u8]>,
-    limit: u32,
-    budget: TimeoutBudget,
-  ) -> FtsResult<Vec<KvPair>> {
-    self.inner.scan(begin, end, limit, budget).await
-  }
 }
 
 fn check_side_effect_limit<B: KvClient>(bridge: &BridgeCtx<'_, B>) -> PgResult<()> {
@@ -569,21 +504,19 @@ pub(crate) async fn run_copy_from<'a, B: KvClient>(
   bridge: &'a BridgeCtx<'a, B>,
   payload: &CopyInPayload,
   mailbox: Rc<CopyInMailbox>,
-  mut cpu: CopyInCpu,
 ) -> PgResult<()> {
   let first = recv_copy_in_request(Rc::clone(&mailbox)).await;
-  let mut runner =
-    match pinned(|| race_worker(bridge, &mut cpu, CopyInRunner::new(bridge, payload))).await {
-      Ok(runner) => runner,
-      Err(diag) => {
-        let err_copy = diag.clone();
-        match &first {
-          CopyInRequest::Batch { .. } => mailbox.set_ack(Err(err_copy)),
-          CopyInRequest::Finish => mailbox.set_finish(Err(err_copy)),
-        }
-        return Err(diag);
+  let mut runner = match pinned(|| race_worker(bridge, CopyInRunner::new(bridge, payload))).await {
+    Ok(runner) => runner,
+    Err(diag) => {
+      let err_copy = diag.clone();
+      match &first {
+        CopyInRequest::Batch { .. } => mailbox.set_ack(Err(err_copy)),
+        CopyInRequest::Finish => mailbox.set_finish(Err(err_copy)),
       }
-    };
+      return Err(diag);
+    }
+  };
   let mut pending = Some(first);
   loop {
     let request = match pending.take() {
@@ -602,9 +535,7 @@ pub(crate) async fn run_copy_from<'a, B: KvClient>(
       CopyInRequest::Batch {
         row_li,
         intermediate,
-      } => match pinned(|| race_worker(bridge, &mut cpu, runner.push_batch(row_li, intermediate)))
-        .await
-      {
+      } => match pinned(|| race_worker(bridge, runner.push_batch(row_li, intermediate))).await {
         Ok(()) => mailbox.set_ack(Ok(())),
         Err(diag) => {
           let err_copy = diag.clone();
@@ -613,7 +544,7 @@ pub(crate) async fn run_copy_from<'a, B: KvClient>(
         }
       },
       CopyInRequest::Finish => {
-        let outcome = pinned(|| race_worker(bridge, &mut cpu, runner.finish())).await;
+        let outcome = pinned(|| race_worker(bridge, runner.finish())).await;
         mailbox.set_finish(outcome);
         return Ok(());
       }
@@ -621,54 +552,17 @@ pub(crate) async fn run_copy_from<'a, B: KvClient>(
   }
 }
 
-struct RaceWorkerFut<F, A> {
-  tracked: F,
-  abort: A,
-}
-
-impl<T, F, A> Future for RaceWorkerFut<F, A>
-where
-  F: Future<Output = anydb_base::Result<PgResult<T>>>,
-  A: Future<Output = ()>,
-{
-  type Output = PgResult<T>;
-
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    // SAFETY: Structural pin projection; neither `tracked` nor `abort` is moved after pinning.
-    let this = unsafe { self.get_unchecked_mut() };
-    // SAFETY: `tracked` stays pinned for the lifetime of `self`.
-    if let Poll::Ready(outcome) = unsafe { Pin::new_unchecked(&mut this.tracked) }.poll(cx) {
-      return Poll::Ready(outcome.map_err(cpu_diag)?);
-    }
-    // SAFETY: `abort` stays pinned for the lifetime of `self`.
-    if unsafe { Pin::new_unchecked(&mut this.abort) }
-      .poll(cx)
-      .is_ready()
-    {
-      return Poll::Ready(Err(copy_cancel_diag()));
-    }
-    Poll::Pending
-  }
-}
-
-async fn race_worker<B: KvClient, T, F>(
-  bridge: &BridgeCtx<'_, B>,
-  cpu: &mut CopyInCpu,
-  future: F,
-) -> PgResult<T>
+async fn race_worker<B: KvClient, T, F>(bridge: &BridgeCtx<'_, B>, future: F) -> PgResult<T>
 where
   F: Future<Output = PgResult<T>>,
 {
   if bridge.abort.is_aborted() {
     return Err(copy_cancel_diag());
   }
-  let outcome = RaceWorkerFut {
-    tracked: cpu.track_raw(future),
-    abort: bridge.abort.aborted(),
+  match select(future, bridge.abort.aborted()).await {
+    Either::Left(outcome) => outcome,
+    Either::Right(()) => Err(copy_cancel_diag()),
   }
-  .await;
-  cpu.check()?;
-  outcome
 }
 
 fn copy_cancel_diag() -> Box<PgDiag> {

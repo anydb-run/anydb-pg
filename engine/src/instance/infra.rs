@@ -3,7 +3,7 @@
 use super::*;
 use std::{collections::BTreeMap, time::Instant};
 
-use anydb_base::{next_key, strinc};
+use anydb_base::{DatabaseId, OrgId, RawUsageDelta, next_key, strinc};
 use anydb_catalog::{ObjHeader, NodeLease, SYS_META_OBJ, TableMeta, parse_obj_key, table_boundary};
 use anydb_kv::{GcLeaseStamp, GetReq, ReadMode, ScanReq};
 use anydb_store::{SqlTxn, SqlTxnCfg};
@@ -62,6 +62,40 @@ pub(crate) fn format_key_hex(key: &[u8]) -> String {
     out.push(HEX[usize::from(byte & 0x0f)] as char);
   }
   out
+}
+
+/// Finishes local table-lock cleanup and then deletes the node lease.
+///
+/// Both the Infra topology and the embedded instance call this helper after
+/// workers stopped and sessions released, so the lease never disappears while
+/// local holders are still expected to exist.
+pub(crate) async fn finish_node_shutdown<B: KvClient>(engine: &Rc<EngineCtx<B>>) {
+  if let Err(err) =
+    crate::sql::flush_engine_table_locks(engine, TimeoutBudget::empty()).await
+  {
+    log::warn!("anydb: table lock shutdown cleanup failed: {}", err.message);
+  }
+  for _ in 0..8 {
+    match engine
+      .catalog
+      .kv
+      .flush_table_lock_pending(TimeoutBudget::empty())
+      .await
+    {
+      Ok(true) => hio::maybe_yield().await,
+      Ok(false) => break,
+      Err(err) => {
+        log::warn!("anydb: table lock shutdown cleanup failed: {err}");
+        break;
+      }
+    }
+  }
+  // A clean shutdown drops the node heartbeat immediately instead of leaving
+  // it to expire after the lease TTL; a failed release is reported because
+  // the row then lingers until it expires.
+  if let Err(err) = engine.release_node_lease(TimeoutBudget::empty()).await {
+    log::warn!("anydb: node lease release failed during shutdown: {err}");
+  }
 }
 
 /// Validates a `SYS_META_OBJ` entry key and decodes its descriptor and epoch.
@@ -320,37 +354,24 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       .any(|(key, _)| matches!(key, InvalidationKey::OrgRevoked { .. }))
   }
 
-  /// Moves committed exact storage transitions into the collector batch.
-  fn drain_storage_transitions(&mut self) {
-    drain_storage_rx(&mut self.storage_rx, &mut self.usage_collector.storage);
+  pub fn flush_usage(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    delta: RawUsageDelta,
+    at_ms: u64,
+  ) -> bool {
+    self
+      .engine
+      .record_local_usage_delta(org_id, db_id, at_ms / anydb_usage::HOUR_MS, delta);
+    true
   }
 
-  pub fn flush_usage(&self, slice: UsageSlice) -> bool {
-    self.usage_sink.record_slice(slice)
-  }
-
-  /// Drains the usage ring and mirrors every slice into the observable rollup.
-  ///
-  /// The return value counts billable slices; a non-billable internal delta is
-  /// observed but never consumes the drain quota.
+  /// Drains the worker rings into the collector and folds them into the mirror.
   pub fn compact_usage(&mut self) -> u64 {
     self.engine.flush_local_usage();
-    self.drain_storage_transitions();
-    let engine = Rc::clone(&self.engine);
-    let rollup = Rc::clone(&self.usage_rollup);
-    let cnt = self.usage_collector.drain_limit_with(usize::MAX, |slice| {
-      if slice.org_id != 0 && !slice.is_internal() {
-        engine.record_usage_compaction(slice);
-      }
-      rollup.borrow_mut().ingest(slice);
-    });
-    u64::try_from(cnt).unwrap_or(u64::MAX)
-  }
-
-  /// Shared cross-engine usage rollup served by the admin endpoint.
-  #[inline]
-  pub fn usage_rollup(&self) -> Rc<RefCell<UsageRollup>> {
-    Rc::clone(&self.usage_rollup)
+    let folded = self.usage_collector.drain_limit(usize::MAX);
+    u64::try_from(folded).unwrap_or(u64::MAX)
   }
 
   /// TiKV-backed usage store of this instance.
@@ -360,40 +381,23 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     &self.usage_store
   }
 
-  /// Persists every pending usage bucket while mirroring each freshly drained
-  /// slice into the observable rollup and the per-core committed map.
+  /// Persists every pending raw usage bucket when the flush window is due.
   async fn flush_usage_store(&mut self, force: bool) -> Result<usize> {
     self.engine.flush_local_usage();
-    self.drain_storage_transitions();
-    let engine = Rc::clone(&self.engine);
-    let rollup = Rc::clone(&self.usage_rollup);
-    let abort = self.usage_abort.token();
-    let mut on_slice = |slice: UsageSlice| {
-      if slice.org_id != 0 && !slice.is_internal() {
-        engine.record_usage_compaction(slice);
-      }
-      rollup.borrow_mut().ingest(slice);
-    };
     if force {
-      self.usage_collector.finish_input(&mut on_slice);
+      self.usage_collector.finish_input();
     } else {
-      self
-        .usage_collector
-        .drain_limit_with(usize::MAX, &mut on_slice);
+      self.usage_collector.drain_limit(usize::MAX);
       let interval = Duration::from_millis(self.cfg.usage_flush_interval_ms.max(1));
       if self.usage_collector.flush_in(Instant::now(), interval) != Some(Duration::ZERO) {
         return Ok(0);
       }
     }
-    let cnt = pinned(|| {
-      self.usage_collector.flush_metered(
-        &self.usage_store,
-        usage_flush_budget(),
-        &abort,
-        &mut on_slice,
-      )
-    })
-    .await?;
+    let abort = self.usage_abort.token();
+    let cnt = self
+      .usage_collector
+      .flush(&self.usage_store, usage_flush_budget(), &abort)
+      .await?;
     Ok(cnt)
   }
   /// Whether [`Self::shutdown`] has completed.
@@ -552,12 +556,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     self.cdc.abort();
     self.drain_worker_req();
     self.engine.stop_all_subscription();
-    // A clean shutdown removes this node from `pg_stat_activity` immediately
-    // instead of waiting for the lease TTL; a failed release is reported because
-    // the row then lingers until it expires.
-    if let Err(err) = self.engine.release_node_lease(TimeoutBudget::empty()).await {
-      log::warn!("anydb: node lease release failed during shutdown: {err}");
-    }
+    finish_node_shutdown(&self.engine).await;
     self.shutdown = true;
     Ok(())
   }

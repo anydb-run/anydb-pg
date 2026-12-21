@@ -4,8 +4,8 @@ use std::{cell::RefCell, mem, rc::Rc};
 
 use anydb_base::{DatabaseId, LeaseOwnerId, OrgId, TableId};
 use anydb_catalog::{
-  Catalog, CatalogInvalidation, Error as CatalogError, LeaseOwnerKind, SchemaFence,
-  TableLockHolder, TableLockHolderId, TableLockScope, check_schema_fence, table_lock_holder_key,
+  Catalog, CatalogInvalidation, Error as CatalogError, SchemaFence, TableLockHolderId,
+  TableLockScope, check_schema_fence, table_lock_holder_key,
 };
 use anydb_kv::KvClient;
 use anydb_kv_proto::kvrpcpb::Assertion;
@@ -238,16 +238,13 @@ fn record_durable_op(engine_key: usize, session: u64, op: TableLockOp) {
   });
 }
 
-/// One durable holder-row key and its encoded value for commit assertions.
-type HolderGuard = (Vec<u8>, Vec<u8>);
-
 /// Durable holder-row assertions that let a statement transaction detect a
 /// lost lock before it commits.
 fn local_guard_li(
   engine_key: usize,
   session: u64,
   owner: LeaseOwnerId,
-) -> Vec<HolderGuard> {
+) -> Vec<Vec<u8>> {
   TABLE_LOCKS.with(|cell| {
     let map = cell.borrow();
     let Some(state) = map.get(&(engine_key, session)) else {
@@ -275,52 +272,7 @@ fn local_guard_li(
           mode,
           epoch,
         );
-        let row = TableLockHolder {
-          owner_id: owner,
-          owner_kind: LeaseOwnerKind::Node,
-          mode,
-          epoch,
-        };
-        out.push((key, row.encode().to_vec()));
-      }
-    }
-    out
-  })
-}
-
-/// Durable holder rows of one session that a commit must still own.
-fn local_verify_li(
-  engine_key: usize,
-  session: u64,
-  owner: LeaseOwnerId,
-) -> Vec<(TableLockScope, TableLockHolderId, u8, u64)> {
-  TABLE_LOCKS.with(|cell| {
-    let map = cell.borrow();
-    let Some(state) = map.get(&(engine_key, session)) else {
-      return Vec::new();
-    };
-    let mut out = Vec::new();
-    for (&(org_id, db_id, table_id), &mask) in &state.durable {
-      let mut bits = mask;
-      while bits != 0 {
-        let mode = bits.trailing_zeros() as u8;
-        bits &= bits - 1;
-        let Some(&epoch) = state.epoch.get(&((org_id, db_id, table_id), mode)) else {
-          continue;
-        };
-        out.push((
-          TableLockScope {
-            org_id,
-            db_id,
-            table_id,
-          },
-          TableLockHolderId {
-            holder_id: session,
-            owner_id: owner,
-          },
-          mode,
-          epoch,
-        ));
+        out.push(key);
       }
     }
     out
@@ -351,6 +303,83 @@ async fn reconcile_session<B: KvClient>(
   }
   prune_session(engine_key, session);
   (true, first_err)
+}
+
+/// Drops one newly acquired local mode and releases its durable holder row.
+pub(super) async fn release_acquired_mode<B: KvClient>(
+  catalog: &Catalog<B>,
+  engine_key: usize,
+  session: u64,
+  owner: LeaseOwnerId,
+  key: TableLockKey,
+  mode: u8,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  TABLE_LOCKS.with(|cell| {
+    let mut map = cell.borrow_mut();
+    let Some(state) = map.get_mut(&(engine_key, session)) else {
+      return;
+    };
+    if let Some(mask) = state.held.get_mut(&key) {
+      *mask &= !(1_u8 << mode);
+      if *mask == 0 {
+        state.held.remove(&key);
+      }
+    }
+    state.epoch.remove(&(key, mode));
+  });
+  let (_, err) = reconcile_session(catalog, engine_key, session, owner, budget).await;
+  match err {
+    Some(err) => Err(err),
+    None => Ok(()),
+  }
+}
+
+/// Releases every remaining table lock of one engine key and flushes pending cleanup.
+pub(crate) async fn flush_engine_table_locks<B: KvClient>(
+  engine: &Rc<EngineCtx<B>>,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  let engine_key = Rc::as_ptr(engine) as usize;
+  let session_li: Vec<u64> = TABLE_LOCKS.with(|cell| {
+    let mut map = cell.borrow_mut();
+    let key_li: Vec<(usize, u64)> = map
+      .keys()
+      .filter(|(key_engine, _)| *key_engine == engine_key)
+      .copied()
+      .collect();
+    for &key in &key_li {
+      if let Some(state) = map.get_mut(&key) {
+        state.held.clear();
+        state.savepoints.clear();
+        state.epoch.clear();
+        state.weak_guard_li.clear();
+        if !state.durable.is_empty() {
+          state.orphan = true;
+        } else {
+          map.remove(&key);
+        }
+      }
+    }
+    key_li.into_iter().map(|(_, session)| session).collect()
+  });
+  let catalog = engine.catalog.kv.as_ref();
+  let owner = engine.cluster.advisory.owner_id();
+  let mut first_err = None;
+  for session in session_li {
+    let (_, err) = reconcile_session(catalog, engine_key, session, owner, budget).await;
+    if let Some(err) = err {
+      first_err.get_or_insert(err);
+    }
+  }
+  if let Err(err) = catalog.flush_table_lock_pending(budget).await {
+    log::warn!("table lock pending cleanup failed: {err}");
+  }
+  engine.cluster.lock_wake.signal();
+  match first_err {
+    Some(err) => Err(err),
+    None => Ok(()),
+  }
 }
 
 impl<B: KvClient> EmbedSqlSession<B> {
@@ -533,27 +562,17 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let owner = self.engine.cluster.advisory.owner_id();
     let guard_li = local_guard_li(engine_key, session, owner);
     let weak_key_li = take_weak_guard_li(engine_key, session);
-    if guard_li.is_empty() && weak_key_li.is_empty() {
-      return Ok(());
-    }
-    if self.txn.shared.is_none() {
-      let txn = self
-        .begin_txn_with(budget, self.default_isolation_level())
-        .await?;
-      self.txn.shared = Some(Rc::new(Mutex::new(txn)));
-    }
-    let Some(txn_rc) = self.txn.shared.clone() else {
-      return Err(internal("transaction was not started"));
-    };
-    let mut txn = txn_rc.lock().await;
-    let mut fence_li = Vec::with_capacity(weak_key_li.len());
     for (org_id, db_id, table_id) in weak_key_li {
       let Some(meta) = self
         .engine
         .catalog
         .dir
         .borrow()
-        .table_by_id(OrgId::new(org_id), DatabaseId::new(db_id), TableId::new(table_id))
+        .table_by_id(
+          OrgId::new(org_id),
+          DatabaseId::new(db_id),
+          TableId::new(table_id),
+        )
         .map(|entry| entry.meta.clone())
       else {
         continue;
@@ -561,8 +580,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       let fence = SchemaFence::from_meta(&meta);
       // The weak fast path skipped durable holder rows, so verify the table
       // version against authoritative storage before the statement runs and
-      // force the commit fence to re-check it instead of trusting a stale
-      // node-local proof.
+      // drop the local proof so planning arms its own commit fence.
       check_schema_fence(&self.engine.backend, &fence, budget)
         .await
         .map_err(|err| pg_error("40001", err.to_string()))?;
@@ -577,38 +595,24 @@ impl<B: KvClient> EmbedSqlSession<B> {
           table_id,
           new_epoch: 0,
         });
-      fence_li.push(fence);
     }
-    for fence in fence_li {
-      txn.set_schema_fence(fence);
+    if guard_li.is_empty() {
+      return Ok(());
     }
-    for (key, value) in guard_li {
+    if self.txn.shared.is_none() {
+      let txn = self
+        .begin_txn_with(budget, self.default_isolation_level())
+        .await?;
+      self.txn.shared = Some(Rc::new(Mutex::new(txn)));
+    }
+    let Some(txn_rc) = self.txn.shared.clone() else {
+      return Err(internal("transaction was not started"));
+    };
+    let mut txn = txn_rc.lock().await;
+    for key in guard_li {
       txn
-        .put_with_assertion(&key, &value, Assertion::Exist)
+        .lock_with_assertion(&key, Assertion::Exist)
         .map_err(store_error_diag)?;
-    }
-    Ok(())
-  }
-
-  /// Verifies every durable table-lock holder row before an explicit commit.
-  pub(in crate::sql) async fn verify_table_lock_commit(
-    &self,
-    budget: TimeoutBudget,
-  ) -> PgResult<()> {
-    let engine_key = Rc::as_ptr(&self.engine) as usize;
-    let session = self.advisory_session();
-    let owner = self.engine.cluster.advisory.owner_id();
-    for (scope, holder, mode, epoch) in local_verify_li(engine_key, session, owner) {
-      let live = self
-        .engine
-        .catalog
-        .kv
-        .verify_table_lock_grant(scope, holder, mode, epoch, budget)
-        .await
-        .map_err(store_diag)?;
-      if !live {
-        return Err(pg_error("40001", "table lock lost before commit"));
-      }
     }
     Ok(())
   }

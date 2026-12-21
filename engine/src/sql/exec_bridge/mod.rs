@@ -4,7 +4,7 @@
 //! recursive CTE, `TableFunc`, `ViewScan`, `SysViewScan`, and `EXPLAIN [ANALYZE | TIKV]`
 //! plan compiles through [`Compiler`] into a vectorized [`PhysExec<B>`] pipeline.
 
-use core::{cell::RefCell, cmp::Ordering, fmt, future::Future, ops::Range, pin::Pin};
+use core::{cell::RefCell, fmt, future::Future, ops::Range, pin::Pin};
 use std::{rc::Rc, time::Instant};
 
 /// Enclosing-row stack forwarded to a leaf builder.

@@ -50,12 +50,7 @@ impl<B: KvClient> BridgeCtx<'_, B> {
     let usage = self
       .usage_snapshot
       .get_or_init(|| {
-        build_usage_snapshot(
-          self.engine,
-          self.auth.org_id,
-          self.auth.db_id,
-          self.pending_sql_cpu_us,
-        )
+        build_usage_snapshot(self.engine, self.auth.org_id, self.auth.db_id)
       })
       .clone();
     base

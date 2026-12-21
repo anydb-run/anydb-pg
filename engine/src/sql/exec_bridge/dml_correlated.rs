@@ -78,7 +78,7 @@ pub(crate) async fn compile_dml_input<B: KvClient>(
   };
   let sql_srf = eval_sql_srf_map(ctx, &plan_rc, param_li, sys_host.as_ref()).await?;
   let gin = if plan_has_tsvector_match(&plan_ref) {
-    Box::pin(build_gin_pushdown(ctx, &plan_ref, param_li)).await
+    Box::pin(build_gin_pushdown(ctx, &plan_ref, param_li)).await?
   } else {
     GinPushdown::default()
   };

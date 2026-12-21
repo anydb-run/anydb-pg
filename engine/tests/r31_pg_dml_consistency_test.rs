@@ -84,19 +84,16 @@ fn cell_text(row: &[Option<Vec<u8>>], col: usize) -> Option<String> {
 fn bpchar_normalizes_copy_add_column_and_delete() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    eprintln!("step: session");
     let mut s = new_session().await?;
-    eprintln!("step: create");
     run_sql(&mut s, "CREATE TABLE bp (id int PRIMARY KEY, c char(4))").await?;
-    eprintln!("step: index");
     run_sql(&mut s, "CREATE UNIQUE INDEX bp_u ON bp (c)").await?;
-    eprintln!("step: insert");
     run_sql(&mut s, "INSERT INTO bp VALUES (1, 'a')").await?;
 
-    eprintln!("step: copy dup");
     let dup = copy_in(&mut s, "COPY bp FROM STDIN", b"2\ta   \n").await;
-    eprintln!("step: copy dup done");
-    assert!(dup.is_err(), "bpchar trailing spaces must collapse into one unique key");
+    assert!(
+      dup.is_err(),
+      "bpchar trailing spaces must collapse into one unique key"
+    );
 
     run_sql(&mut s, "INSERT INTO bp VALUES (2, 'b   ')").await?;
     run_sql(&mut s, "DELETE FROM bp WHERE id = 2").await?;
@@ -140,13 +137,16 @@ fn unsupported_types_reject_and_supported_types_roundtrip() -> TestResult {
     assert_eq!(rows.len(), 1);
     run_sql(&mut s, "DELETE FROM regt WHERE id = 2").await?;
 
-    run_sql(&mut s, "CREATE TABLE geot (id int PRIMARY KEY, p point)").await?;
-    let bad = exec_sql(&mut s, "INSERT INTO geot VALUES (1, '(1,2)')")
+    run_sql(&mut s, "CREATE TABLE cidrt (id int PRIMARY KEY, c cidr)").await?;
+    run_sql(&mut s, "INSERT INTO cidrt VALUES (1, '10.0.0.0/8')").await?;
+    let rows = run_sql(&mut s, "SELECT c::text FROM cidrt").await?;
+    assert_eq!(rows.len(), 1);
+    assert_eq!(cell_text(&rows[0], 0).as_deref(), Some("10.0.0.0/8"));
+
+    let bad = exec_sql(&mut s, "CREATE TABLE geot (id int PRIMARY KEY, p point)")
       .await
-      .expect_err("unsupported geometric column must be rejected");
+      .expect_err("unsupported geometric column must be rejected at create");
     assert_eq!(bad.sqlstate, "0A000");
-    let bad_copy = copy_in(&mut s, "COPY geot FROM STDIN", b"1\t(1,2)\n").await;
-    assert!(bad_copy.is_err());
     Ok::<(), Box<dyn error::Error>>(())
   })
 }
@@ -185,11 +185,45 @@ fn leaf_partition_rejects_out_of_range_dml_and_copy() -> TestResult {
 }
 
 #[test]
+fn nested_intermediate_partition_accepts_in_subtree_dml() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let mut s = new_session().await?;
+    run_sql(
+      &mut s,
+      "CREATE TABLE np (id int, k int, PRIMARY KEY (id, k)) PARTITION BY RANGE (k); \
+       CREATE TABLE np_mid PARTITION OF np FOR VALUES FROM (0) TO (100) PARTITION BY RANGE (k); \
+       CREATE TABLE np_leaf PARTITION OF np_mid FOR VALUES FROM (0) TO (10)",
+    )
+    .await?;
+
+    // Direct DML on a nested intermediate partition must route into a
+    // descendant leaf instead of comparing against the intermediate descriptor.
+    run_sql(&mut s, "INSERT INTO np_mid VALUES (1, 5)").await?;
+    let rows = run_sql(&mut s, "SELECT count(*) FROM np").await?;
+    assert_eq!(cell_text(&rows[0], 0).as_deref(), Some("1"));
+
+    run_sql(&mut s, "INSERT INTO np_leaf VALUES (2, 6)").await?;
+    let bad = exec_sql(&mut s, "INSERT INTO np_leaf VALUES (3, 50)")
+      .await
+      .expect_err("direct leaf insert outside the leaf bound must fail");
+    assert_eq!(bad.sqlstate, "23514");
+    let rows = run_sql(&mut s, "SELECT count(*) FROM np").await?;
+    assert_eq!(cell_text(&rows[0], 0).as_deref(), Some("2"));
+    Ok::<(), Box<dyn error::Error>>(())
+  })
+}
+
+#[test]
 fn default_partition_conflict_scan_maps_columns_by_name() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let mut s = new_session().await?;
-    run_sql(&mut s, "CREATE TABLE dp (a int, k int) PARTITION BY RANGE (k)").await?;
+    run_sql(
+      &mut s,
+      "CREATE TABLE dp (a int, k int) PARTITION BY RANGE (k)",
+    )
+    .await?;
     run_sql(&mut s, "CREATE TABLE dp_def (k int, a int)").await?;
     run_sql(&mut s, "INSERT INTO dp_def VALUES (5, 100)").await?;
     run_sql(&mut s, "ALTER TABLE dp ATTACH PARTITION dp_def DEFAULT").await?;
@@ -259,7 +293,11 @@ fn partition_conflict_remaps_expression_index_and_attach_checks_signature() -> T
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let mut s = new_session().await?;
-    run_sql(&mut s, "CREATE TABLE ex_p (id int, a text) PARTITION BY RANGE (id)").await?;
+    run_sql(
+      &mut s,
+      "CREATE TABLE ex_p (id int, a text) PARTITION BY RANGE (id)",
+    )
+    .await?;
     run_sql(&mut s, "CREATE UNIQUE INDEX ex_idx ON ex_p (lower(a))").await?;
     run_sql(&mut s, "CREATE TABLE ex_c (id int, a text)").await?;
     run_sql(&mut s, "CREATE UNIQUE INDEX ex_idx ON ex_c (a)").await?;
@@ -271,7 +309,11 @@ fn partition_conflict_remaps_expression_index_and_attach_checks_signature() -> T
     .expect_err("same-name index with a different definition must reject attach");
     assert_eq!(bad.sqlstate, "42P17");
 
-    run_sql(&mut s, "CREATE TABLE ex2_p (id int, a text) PARTITION BY RANGE (id)").await?;
+    run_sql(
+      &mut s,
+      "CREATE TABLE ex2_p (id int, a text) PARTITION BY RANGE (id)",
+    )
+    .await?;
     run_sql(&mut s, "CREATE UNIQUE INDEX ex2_idx ON ex2_p (lower(a))").await?;
     run_sql(&mut s, "CREATE TABLE ex2_c (id int, a text)").await?;
     run_sql(

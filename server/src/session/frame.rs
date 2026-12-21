@@ -1,7 +1,5 @@
 //! Frame dispatch portion of the active session state machine.
 
-use anydb_base::{Error as BaseError, cpu};
-
 use super::*;
 
 /// Outcome of serving one frame or a coalesced extended-protocol batch.
@@ -25,22 +23,17 @@ fn is_extended_batch_tag(tag: u8) -> bool {
   matches!(tag, b'P' | b'B' | b'D' | b'E' | b'C')
 }
 
-impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Serves one frame and coalesces already-buffered extended-protocol frames
   /// (`Parse` / `Bind` / `Describe` / `Execute` / `Close` through `Sync` / `Flush`)
   /// under one wire metering cycle.
-  pub(super) async fn serve_wire_batch(
-    &mut self,
-    first_tag: u8,
-    meter: &mut CpuMeter,
-  ) -> Result<BatchEnd> {
+  pub(super) async fn serve_wire_batch(&mut self, first_tag: u8) -> Result<BatchEnd> {
     let mut cur_tag = first_tag;
     loop {
-      let control = self.serve_frame(cur_tag, meter).await?;
+      let control = self.serve_frame(cur_tag).await?;
       if !matches!(control, Control::Continue)
         || !is_extended_batch_tag(cur_tag)
         || !self.mode.is_coalescing()
-        || meter.check().is_err()
         || !self.conn.stream.has_buffered_input()
       {
         return Ok(BatchEnd::Done(control));
@@ -59,31 +52,17 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     }
   }
 
-  /// Handles one decoded frame plus its notification flush under one meter segment.
-  pub(super) async fn serve_frame(&mut self, tag: u8, meter: &mut CpuMeter) -> Result<Control> {
-    let over = meter.check().is_err();
+  /// Handles one decoded frame plus its notification flush.
+  pub(super) async fn serve_frame(&mut self, tag: u8) -> Result<Control> {
     let payload = take(&mut self.read_buf);
-    let outcome = if over {
-      pinned(|| self.serve_payload_bytes(tag, &payload, true)).await
-    } else {
-      match meter.track(self.serve_payload_bytes(tag, &payload, false)).await {
-        Ok(res) => res,
-        Err(_) => Err(Error::State("thread CPU clock failed")),
-      }
-    };
+    let outcome = pinned(|| self.serve_payload_bytes(tag, &payload)).await;
     self.read_buf = payload;
     outcome
   }
 
-  /// Parses, dispatches, emits notifications, and flushes one frame inside a
-  /// single metering segment to avoid redundant clock samples per frame.
-  async fn serve_payload_bytes(
-    &mut self,
-    tag: u8,
-    payload: &[u8],
-    over: bool,
-  ) -> Result<Control> {
-    let control = self.dispatch_frame_bytes(tag, payload, over).await?;
+  /// Parses, dispatches, emits notifications, and flushes one frame.
+  async fn serve_payload_bytes(&mut self, tag: u8, payload: &[u8]) -> Result<Control> {
+    let control = self.dispatch_frame_bytes(tag, payload).await?;
     let notified = self.send_notification_li()?;
     // A pipeline accumulates every response until `Sync`, `Flush` or the
     // write threshold, so a multi-statement batch leaves in one write. Sync
@@ -99,47 +78,16 @@ impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   }
 
   /// Parses and dispatches one frontend frame without reallocating `read_buf`.
-  pub(super) async fn handle_frame_bytes(
-    &mut self,
-    tag: u8,
-    payload: &[u8],
-    meter: &mut CpuMeter,
-  ) -> Result<Control> {
-    let over = meter.check().is_err();
-    if over {
-      pinned(|| self.dispatch_frame_bytes(tag, payload, true)).await
-    } else {
-      match meter.track(self.dispatch_frame_bytes(tag, payload, false)).await {
-        Ok(res) => res,
-        Err(_) => Err(Error::State("thread CPU clock failed")),
-      }
-    }
+  pub(super) async fn handle_frame_bytes(&mut self, tag: u8, payload: &[u8]) -> Result<Control> {
+    self.dispatch_frame_bytes(tag, payload).await
   }
 
-  /// Parses and dispatches one frontend frame inside the caller's active meter.
-  async fn dispatch_frame_bytes(
-    &mut self,
-    tag: u8,
-    payload: &[u8],
-    over: bool,
-  ) -> Result<Control> {
+  /// Parses and dispatches one frontend frame.
+  async fn dispatch_frame_bytes(&mut self, tag: u8, payload: &[u8]) -> Result<Control> {
     let message = match encode::parse_fe_body(tag, payload, AuthKind::Password) {
       Ok(message) => message,
       Err(err) => return pinned(|| self.fail_frame(tag, err.diag())).await,
     };
-    let cpu_over = if over {
-      true
-    } else {
-      match cpu::checkpoint() {
-        Ok(()) => false,
-        Err(BaseError::CpuLimit) => true,
-        Err(_) => return Err(Error::State("thread CPU clock failed")),
-      }
-    };
-    if cpu_over {
-      let diag = PgDiag::new(SQLSTATE_QUERY_CANCELED, "query CPU time limit exceeded");
-      return pinned(|| self.fail_frame(tag, diag)).await;
-    }
     self.dispatch_fe_message(message).await
   }
 

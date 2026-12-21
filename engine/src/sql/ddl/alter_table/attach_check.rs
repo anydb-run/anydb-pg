@@ -4,7 +4,6 @@ use anydb_base::UserId;
 use anydb_ddl::SafePointReq;
 
 use super::*;
-use crate::engine::{SidecarKind, SidecarReconcileReq};
 
 pub(super) struct AttachBoundReq<'a> {
   pub(super) part_dir: &'a PartitionDirectory,
@@ -402,16 +401,26 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
   } else {
     0
   };
-  for child_idx in missing_idx_li {
+  for mut child_idx in missing_idx_li {
     let meta_snapshot = child_embed.meta.clone();
+    // GIN and HNSW families are shared by physical prefix on the parent, so a
+    // child index descriptor must carry the parent index id that owns those
+    // rows instead of the freshly allocated child-only id.
+    if matches!(child_idx.kind, IndexKind::Gin { .. } | IndexKind::Hnsw { .. }) {
+      let Some(parent_idx) = parent_meta.index_li.iter().find(|parent_idx| {
+        index_signature_matches(parent_meta, &meta_snapshot, parent_idx, &child_idx)
+      }) else {
+        return Err(pg_error(
+          SQLSTATE_INTERNAL_ERROR,
+          format!(
+            "attached child index \"{}\" has no matching parent index",
+            child_idx.name.as_str()
+          ),
+        ));
+      };
+      child_idx.index_id = parent_idx.index_id;
+    }
     let child_index_id = child_idx.index_id;
-    let child_is_hnsw = matches!(child_idx.kind, IndexKind::Hnsw { .. });
-    let mut child_gin_registrable = false;
-    let hnsw_before_ts = if child_is_hnsw {
-      engine.store.tso.tso().await.map_err(store_diag)?
-    } else {
-      0
-    };
     let report = match &child_idx.kind {
       IndexKind::Gin { raw } => {
         let (registrable, tokenizer) = match catalog_store::decode_gin_kind_raw(raw)
@@ -420,7 +429,7 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
           catalog_store::GinKindDecoded::Registered(tokenizer) => (true, Some(tokenizer)),
           catalog_store::GinKindDecoded::NonRegistrable => (false, None),
         };
-        child_gin_registrable = registrable;
+        let child_gin_registrable = registrable;
         let expression = child_idx
           .key_col_li
           .first()
@@ -439,13 +448,13 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
           engine,
           EmbedGinCfg {
             phys_table_id: parent_meta.phys_table_id,
-            index_id: child_idx.index_id.get(),
+            index_id: child_index_id.get(),
             tokenizer,
             expression,
             org_id: auth.org_id.get(),
             db_id: auth.db_id.get(),
             scope_id: parent_meta.scope_id,
-            registrable: false,
+            registrable: child_gin_registrable,
             col_id: Some(col_id),
             now_ms: gin_now_ms,
             owner: auth.user_id.map(UserId::get),
@@ -511,27 +520,6 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
         return Err(pg_error(err.sqlstate(), err.to_string()));
       }
     };
-    if child_is_hnsw {
-      let prefix = anydb_index::index_prefix(
-        parent_meta.phys_table_id,
-        child_index_id,
-        parent_meta.scope_id,
-      )
-      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-      engine
-        .reconcile_sidecar_usage(SidecarReconcileReq {
-          kind: SidecarKind::Hnsw,
-          prefix: &prefix,
-          org_id: auth.org_id,
-          db_id: auth.db_id,
-          before_ts: hnsw_before_ts,
-          commit_ts: report.commit_ts,
-          budget,
-        })
-        .await
-        .map_err(store_diag)?;
-    }
-    let _ = child_gin_registrable;
     child_embed.meta = report.meta;
     if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
       auth.org_id,

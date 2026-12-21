@@ -1,10 +1,9 @@
-//! Billing, usage, and payment writes routed from `anydb.{usage,bill,payment}` DML.
+//! Usage writes routed from `anydb.usage` DML.
 
 use anydb_admin_core::{
-  AdminIdentity, Bill, BillAdminSpi, OrgAdminSpi, Payment, TiKvAdminPlane, UsageAdminSpi,
-  UsageField, UsageReading,
+  AdminIdentity, OrgAdminSpi, TiKvAdminPlane, UsageAdminSpi, UsageField, UsageReading,
 };
-use anydb_admin_core::spi::{BillPublishReq, UsageKeyReq, UsagePendingReq};
+use anydb_admin_core::spi::{UsageKeyReq, UsagePendingReq};
 use anydb_base::{DatabaseId, EngineKind, OrgId, OwnedDatum, TimeoutBudget};
 use anydb_kv::KvClient;
 use anydb_org::{BillingResource, DbReceipt, DbRequest};
@@ -48,12 +47,6 @@ struct BillingTarget<'a> {
   month: u32,
   field_str: &'a str,
   uf: &'a UsageField,
-}
-
-struct PaymentTarget<'a> {
-  org_id: OrgId,
-  month: u32,
-  field_str: &'a str,
 }
 
 /// Finds one persisted directory entry for the exact organization, engine and
@@ -371,202 +364,5 @@ async fn write_usage<B: KvClient + Clone + 'static>(
     OwnedDatum::Null,
     OwnedDatum::Text(field_str.into()),
     OwnedDatum::Text(out_val.into()),
-  ])
-}
-
-pub(super) async fn exec_bill_write<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
-  identity: &AdminIdentity,
-  pair_li: &[(String, ScalarVal)],
-  budget: TimeoutBudget,
-) -> PgResult<Vec<OwnedDatum>> {
-  let org_id = OrgId::new(require_col(pair_li, "org_id")?.as_u64()?);
-  let month = require_col(pair_li, "month")?.as_u32()?;
-  let field_str = require_col(pair_li, "field")?.as_str()?;
-  let value_str = require_col(pair_li, "value")?.as_str()?;
-  let uf = parse_field(field_str)?;
-  write_bill(
-    plane,
-    identity,
-    BillingTarget {
-      org_id,
-      month,
-      field_str,
-      uf: &uf,
-    },
-    value_str,
-    budget,
-  )
-  .await
-}
-
-pub(super) async fn exec_bill_update<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
-  identity: &AdminIdentity,
-  where_pair_li: &[(String, ScalarVal)],
-  set_pair_li: &[(String, ScalarVal)],
-  budget: TimeoutBudget,
-) -> PgResult<Option<Vec<OwnedDatum>>> {
-  let org_id = OrgId::new(require_col(where_pair_li, "org_id")?.as_u64()?);
-  let month = require_col(where_pair_li, "month")?.as_u32()?;
-  let field_str = require_col(where_pair_li, "field")?.as_str()?;
-  let value_str = require_col(set_pair_li, "value")?.as_str()?;
-  let uf = parse_field(field_str)?;
-  // A stale bill may fail validation against a newer usage manifest while the
-  // row still exists; only a successful miss means UPDATE matched no row.
-  let exists = !matches!(
-    plane
-      .get_bill(UsageKeyReq {
-        identity,
-        org_id: Some(org_id),
-        month,
-        engine: uf.engine,
-        db_id: uf.db_id,
-        budget,
-      })
-      .await,
-    Ok(None)
-  );
-  if !exists {
-    return Ok(None);
-  }
-  write_bill(
-    plane,
-    identity,
-    BillingTarget {
-      org_id,
-      month,
-      field_str,
-      uf: &uf,
-    },
-    value_str,
-    budget,
-  )
-  .await
-  .map(Some)
-}
-
-async fn write_bill<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
-  identity: &AdminIdentity,
-  target: BillingTarget<'_>,
-  value_str: &str,
-  budget: TimeoutBudget,
-) -> PgResult<Vec<OwnedDatum>> {
-  let BillingTarget {
-    org_id,
-    month,
-    field_str,
-    uf,
-  } = target;
-  let bill: Bill = sonic_rs::from_str(value_str).map_err(|err| admin_err_diag(err.into()))?;
-  let _ = plane
-    .publish_bill(BillPublishReq {
-      identity,
-      org_id,
-      month,
-      engine: uf.engine,
-      db_id: uf.db_id,
-      bill: &bill,
-      budget,
-    })
-    .await
-    .map_err(admin_err_diag)?;
-  let encoded = sonic_rs::to_string(&bill).map_err(|err| admin_err_diag(err.into()))?;
-  Ok(vec![
-    OwnedDatum::Int8(org_id.get() as i64),
-    OwnedDatum::Int4(month as i32),
-    OwnedDatum::Text(field_str.into()),
-    OwnedDatum::Text(encoded.into()),
-  ])
-}
-
-pub(super) async fn exec_payment_write<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
-  identity: &AdminIdentity,
-  pair_li: &[(String, ScalarVal)],
-  budget: TimeoutBudget,
-) -> PgResult<Vec<OwnedDatum>> {
-  let org_id = OrgId::new(require_col(pair_li, "org_id")?.as_u64()?);
-  let month = require_col(pair_li, "month")?.as_u32()?;
-  let field_str = require_col(pair_li, "field")?.as_str()?;
-  let value_str = require_col(pair_li, "value")?.as_str()?;
-  write_payment(
-    plane,
-    identity,
-    PaymentTarget {
-      org_id,
-      month,
-      field_str,
-    },
-    value_str,
-    budget,
-  )
-  .await
-}
-
-pub(super) async fn exec_payment_update<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
-  identity: &AdminIdentity,
-  where_pair_li: &[(String, ScalarVal)],
-  set_pair_li: &[(String, ScalarVal)],
-  budget: TimeoutBudget,
-) -> PgResult<Option<Vec<OwnedDatum>>> {
-  let org_id = OrgId::new(require_col(where_pair_li, "org_id")?.as_u64()?);
-  let month = require_col(where_pair_li, "month")?.as_u32()?;
-  let field_str = require_col(where_pair_li, "field")?.as_str()?;
-  let value_str = require_col(set_pair_li, "value")?.as_str()?;
-  let exists = plane
-    .get_payment(identity, Some(org_id), month, field_str, budget)
-    .await
-    .map_err(admin_err_diag)?
-    .is_some();
-  if !exists {
-    return Ok(None);
-  }
-  write_payment(
-    plane,
-    identity,
-    PaymentTarget {
-      org_id,
-      month,
-      field_str,
-    },
-    value_str,
-    budget,
-  )
-  .await
-  .map(Some)
-}
-
-async fn write_payment<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
-  identity: &AdminIdentity,
-  target: PaymentTarget<'_>,
-  value_str: &str,
-  budget: TimeoutBudget,
-) -> PgResult<Vec<OwnedDatum>> {
-  let PaymentTarget {
-    org_id,
-    month,
-    field_str,
-  } = target;
-  let payment: Payment = sonic_rs::from_str(value_str).map_err(|err| admin_err_diag(err.into()))?;
-  if payment.transaction != field_str {
-    return Err(pg_error(
-      SQLSTATE_INVALID_PARAMETER_VALUE,
-      "payment `field` must equal `payment.transaction`",
-    ));
-  }
-  let _ = plane
-    .publish_payment(identity, org_id, month, &payment, budget)
-    .await
-    .map_err(admin_err_diag)?;
-  let encoded = sonic_rs::to_string(&payment).map_err(|err| admin_err_diag(err.into()))?;
-  Ok(vec![
-    OwnedDatum::Int8(org_id.get() as i64),
-    OwnedDatum::Int4(month as i32),
-    OwnedDatum::Text(field_str.into()),
-    OwnedDatum::Text(encoded.into()),
   ])
 }

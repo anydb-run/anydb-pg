@@ -1,6 +1,22 @@
 //! DETACH PARTITION action handler.
 
+use anydb_base::{TimeoutBudget, tso_physical_ms};
+use anydb_engine_spi::SessionIdentity;
+use anydb_fts::{ShardedGin, TiKvGinStore};
+use anydb_index::Handle;
+use anydb_store::TableStore;
+
 use super::*;
+use crate::{
+  engine::EngineCtx,
+  sql::{
+    dml_host::scan::scan_table_all,
+    exec_bridge::{engine_diag, handle_col, store_diag},
+  },
+};
+
+/// Nodes merged per bounded HNSW cleanup step.
+const HNSW_CLEANUP_FLUSH_BATCH: usize = 256;
 
 pub(super) async fn detach_partition<B: KvClient>(
   ctx: &DdlCtx<'_, '_, B>,
@@ -53,6 +69,19 @@ pub(super) async fn detach_partition<B: KvClient>(
     ));
   };
   let path = vec![idx];
+  let child_table_id = part_dir.root().part_li()[idx].meta.table_id;
+  let child_meta = engine
+    .catalog
+    .dir
+    .borrow()
+    .table_by_id(auth.org_id, auth.db_id, TableId::new(child_table_id))
+    .map(|embed| embed.meta.clone());
+  let mut purge_plan = None;
+  if let Some(child_meta) = &child_meta {
+    purge_plan = engine
+      .prepare_partition_child_shared_purge(auth, child_meta, budget)
+      .await?;
+  }
   let mut host = EmbedPartitionHost::new(
     engine,
     auth.org_id.get(),
@@ -89,6 +118,16 @@ pub(super) async fn detach_partition<B: KvClient>(
   engine
     .tier2
     .store_partition_directory(auth.org_id, auth.db_id, embed.meta.table_id, part_dir);
+  // A detached child no longer participates in the parent shared GIN/HNSW
+  // families, so its transient child-keyed GIN alias must not keep writing to
+  // the parent physical prefix.
+  engine.tier2.drop_table_gin(child_table_id);
+  engine.tier2.drop_table_hnsw(child_table_id);
+  if let Some((root_id, handle_li)) = purge_plan {
+    engine
+      .purge_partition_child_shared_indexes(auth, root_id, &handle_li, budget)
+      .await?;
+  }
   if let Some(persisted) = engine
     .catalog
     .dir
@@ -99,4 +138,220 @@ pub(super) async fn detach_partition<B: KvClient>(
     embed.meta.table_version = persisted;
   }
   Ok(ActionFlow::Stop)
+}
+
+impl<B: KvClient> EngineCtx<B> {
+  /// Collects the shared parent GIN documents and HNSW nodes that one
+  /// partition child will retire once its truncate or detach commits.
+  ///
+  /// GIN and HNSW families are stored under the root physical prefix, so a
+  /// child physical swap or detach would otherwise leave ghost postings and
+  /// graph nodes visible through the parent index. Handles also present in a
+  /// sibling leaf are kept because shared postings cannot distinguish equal
+  /// implicit handles from different child tables.
+  pub(crate) async fn prepare_partition_child_shared_purge(
+    &self,
+    auth: &SessionIdentity,
+    child: &TableMeta,
+    budget: TimeoutBudget,
+  ) -> PgResult<Option<(TableId, Vec<Handle>)>> {
+    let Some(mut root_id) = self
+      .tier2
+      .parent_of_child(auth.org_id, auth.db_id, child.table_id)
+    else {
+      return Ok(None);
+    };
+    let root_meta = loop {
+      let Some(parent) = self
+        .catalog
+        .dir
+        .borrow()
+        .table_by_id(auth.org_id, auth.db_id, root_id)
+        .map(|embed| embed.meta.clone())
+      else {
+        return Ok(None);
+      };
+      if let Some(parent_id) = self
+        .tier2
+        .parent_of_child(auth.org_id, auth.db_id, parent.table_id)
+      {
+        root_id = parent_id;
+        continue;
+      }
+      break parent;
+    };
+    if !self.tier2.has_gin(root_meta.table_id.get())
+      && !self.tier2.has_hnsw(root_meta.table_id.get())
+    {
+      return Ok(None);
+    }
+    let target_leaf_li = partition_leaf_meta_li(self, auth, child);
+    let mut handle_li = collect_leaf_handle_li(self, auth, &target_leaf_li, budget).await?;
+    if handle_li.is_empty() {
+      return Ok(None);
+    }
+    let sibling_leaf_li: Vec<TableMeta> = partition_leaf_meta_li(self, auth, &root_meta)
+      .into_iter()
+      .filter(|leaf| {
+        !target_leaf_li
+          .iter()
+          .any(|target| target.table_id == leaf.table_id)
+      })
+      .collect();
+    if !sibling_leaf_li.is_empty() {
+      let sibling_handle_li = collect_leaf_handle_li(self, auth, &sibling_leaf_li, budget).await?;
+      handle_li.retain(|handle| !sibling_handle_li.contains(handle));
+    }
+    if handle_li.is_empty() {
+      return Ok(None);
+    }
+    Ok(Some((root_meta.table_id, handle_li)))
+  }
+
+  /// Removes prepared shared parent GIN documents and HNSW nodes after the
+  /// child truncate or detach has committed.
+  pub(crate) async fn purge_partition_child_shared_indexes(
+    &self,
+    auth: &SessionIdentity,
+    root_id: TableId,
+    handle_li: &[Handle],
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
+    if handle_li.is_empty() {
+      return Ok(());
+    }
+    let gin_li: Vec<Rc<ShardedGin>> = {
+      let map = self.tier2.gin_map.borrow();
+      let mut out = Vec::new();
+      for ((table_id, _), entry) in map.iter() {
+        if *table_id == root_id.get()
+          && !out
+            .iter()
+            .any(|gin: &Rc<ShardedGin>| Rc::ptr_eq(gin, &entry.gin))
+        {
+          out.push(Rc::clone(&entry.gin));
+        }
+      }
+      out
+    };
+    if !gin_li.is_empty() {
+      let mut txn = self
+        .begin_aux_txn_with_owner(budget, auth.user_id.map(|user| user.get()))
+        .await
+        .map_err(engine_diag)?;
+      for gin in &gin_li {
+        txn.track_sidecar_prefix(gin.key().prefix());
+      }
+      let tso_ms = tso_physical_ms(self.store.tso.tso().await.map_err(store_diag)?);
+      {
+        let mut store = TiKvGinStore::new(&mut txn);
+        for gin in &gin_li {
+          for handle in handle_li {
+            gin
+              .delete_at(&mut store, handle, tso_ms, budget)
+              .await
+              .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+          }
+        }
+      }
+      let outcome = txn.commit().await.map_err(store_diag)?;
+      self.record_txn_usage(&outcome.usage, auth, outcome.commit_ts);
+    }
+    let mut key_li: Vec<(u64, u64)> = self
+      .tier2
+      .hnsw_map
+      .borrow()
+      .iter()
+      .filter(|((table_id, _), _)| *table_id == root_id.get())
+      .map(|(key, _)| *key)
+      .collect();
+    key_li.sort_unstable();
+    for key in key_li {
+      let Some(index) = self
+        .tier2
+        .hnsw_map
+        .borrow()
+        .get(&key)
+        .map(|entry| Rc::clone(&entry.index))
+      else {
+        continue;
+      };
+      let mut index = index.lock().await;
+      for handle in handle_li {
+        if let Some(node) = index
+          .node_of_handle(handle, budget)
+          .await
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
+        {
+          index
+            .mark_tombstone(node, budget)
+            .await
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        }
+      }
+      while index
+        .flush_delta(HNSW_CLEANUP_FLUSH_BATCH, budget)
+        .await
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
+        > 0
+      {}
+    }
+    Ok(())
+  }
+}
+
+/// Enumerates every leaf descriptor in the subtree rooted at `table`.
+fn partition_leaf_meta_li<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  table: &TableMeta,
+) -> Vec<TableMeta> {
+  if !engine
+    .tier2
+    .is_partitioned(table.org_id, table.db_id, table.table_id)
+  {
+    return vec![table.clone()];
+  }
+  let mut stack = engine
+    .tier2
+    .partition_child_li(table.org_id, table.db_id, table.table_id);
+  let dir = engine.catalog.dir.borrow();
+  let mut out = Vec::new();
+  while let Some(route) = stack.pop() {
+    let child_id = TableId::new(route.table_id);
+    if engine
+      .tier2
+      .is_partitioned(table.org_id, table.db_id, child_id)
+    {
+      stack.extend(
+        engine
+          .tier2
+          .partition_child_li(table.org_id, table.db_id, child_id),
+      );
+      continue;
+    }
+    if let Some(embed) = dir.table_by_id(auth.org_id, auth.db_id, child_id) {
+      out.push(embed.meta.clone());
+    }
+  }
+  out
+}
+
+/// Scans all row handles of the given leaf descriptors.
+async fn collect_leaf_handle_li<B: KvClient>(
+  engine: &EngineCtx<B>,
+  _auth: &SessionIdentity,
+  leaf_li: &[TableMeta],
+  budget: TimeoutBudget,
+) -> PgResult<Vec<Handle>> {
+  let mut handle_li = Vec::new();
+  for leaf in leaf_li {
+    let store = TableStore::new(leaf.clone(), handle_col(leaf)).map_err(store_diag)?;
+    let mut txn = engine.begin_aux_txn(budget).await.map_err(engine_diag)?;
+    let row_li = scan_table_all(&mut txn, &store, &[]).await?;
+    for (raw_key, _) in row_li {
+      handle_li.push(store.decode_row_handle(&raw_key).map_err(store_diag)?);
+    }
+  }
+  Ok(handle_li)
 }

@@ -18,7 +18,6 @@ use support::{
 use crate::support;
 
 mod extended;
-mod wire_meter;
 
 #[hio::test]
 async fn wide_row_set_streams_past_the_flush_threshold() {

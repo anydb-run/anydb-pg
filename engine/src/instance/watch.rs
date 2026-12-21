@@ -1,6 +1,233 @@
 //! Invalidation publication and worker ring draining.
 
+use anydb_base::{DatabaseId, OrgId};
+
 use super::*;
+
+/// Upper bound of deferred invalidations one slow worker ring may hold.
+const WATCH_DIRTY_CAP: usize = 256;
+
+/// Stable identity of one deferred invalidation for deduplication.
+fn watch_dirty_identity(key: InvalidationKey) -> InvalidationKey {
+  match key {
+    InvalidationKey::AutoId {
+      org_id,
+      db_id,
+      kind,
+      object_id,
+      sub_id,
+      ..
+    } => InvalidationKey::AutoId {
+      org_id,
+      db_id,
+      kind,
+      object_id,
+      sub_id,
+      watermark: None,
+    },
+    InvalidationKey::TableLock {
+      org_id,
+      db_id,
+      table_id,
+      ..
+    } => InvalidationKey::TableLock {
+      org_id,
+      db_id,
+      table_id,
+      guard_mask: None,
+    },
+    other => other,
+  }
+}
+
+fn watch_db_bucket(key: InvalidationKey) -> Option<(OrgId, DatabaseId)> {
+  match key {
+    InvalidationKey::Table { org_id, db_id, .. }
+    | InvalidationKey::Database { org_id, db_id }
+    | InvalidationKey::DatabaseDropped { org_id, db_id }
+    | InvalidationKey::Schema { org_id, db_id, .. }
+    | InvalidationKey::AutoId { org_id, db_id, .. }
+    | InvalidationKey::Partition { org_id, db_id, .. }
+    | InvalidationKey::Stats { org_id, db_id, .. }
+    | InvalidationKey::TableLock { org_id, db_id, .. } => Some((org_id, db_id)),
+    _ => None,
+  }
+}
+
+fn watch_org_id(key: InvalidationKey) -> Option<OrgId> {
+  match key {
+    InvalidationKey::Table { org_id, .. }
+    | InvalidationKey::Database { org_id, .. }
+    | InvalidationKey::DatabaseDropped { org_id, .. }
+    | InvalidationKey::Schema { org_id, .. }
+    | InvalidationKey::Org { org_id }
+    | InvalidationKey::OrgRevoked { org_id, .. }
+    | InvalidationKey::AutoId { org_id, .. }
+    | InvalidationKey::Partition { org_id, .. }
+    | InvalidationKey::Stats { org_id, .. }
+    | InvalidationKey::TableLock { org_id, .. } => Some(org_id),
+    _ => None,
+  }
+}
+
+/// Folds one deferred invalidation into a bounded per-database dirty mark.
+fn merge_watch_dirty(
+  dirty: &mut VecDeque<(InvalidationKey, Tso)>,
+  key: InvalidationKey,
+  commit_ts: Tso,
+) {
+  if let Some((org_id, db_id)) = watch_db_bucket(key)
+    && !matches!(
+      key,
+      InvalidationKey::AutoId { .. } | InvalidationKey::TableLock { .. }
+    )
+  {
+    let mut dropped = matches!(key, InvalidationKey::DatabaseDropped { .. });
+    let mut merged_ts = commit_ts;
+    let mut found = false;
+    dirty.retain(|(pending, pending_ts)| {
+      if watch_db_bucket(*pending) == Some((org_id, db_id))
+        && !matches!(
+          pending,
+          InvalidationKey::AutoId { .. }
+            | InvalidationKey::TableLock { .. }
+            | InvalidationKey::OrgRevoked { .. }
+        )
+      {
+        found = true;
+        merged_ts = merged_ts.max(*pending_ts);
+        dropped |= matches!(pending, InvalidationKey::DatabaseDropped { .. });
+        return false;
+      }
+      true
+    });
+    let fence = if dropped {
+      InvalidationKey::DatabaseDropped { org_id, db_id }
+    } else {
+      InvalidationKey::Database { org_id, db_id }
+    };
+    if found || dirty.len() < WATCH_DIRTY_CAP {
+      dirty.push_back((fence, merged_ts));
+      return;
+    }
+    if fold_watch_org_bucket(dirty, key, commit_ts) {
+      return;
+    }
+    push_bounded_all(dirty, commit_ts);
+    return;
+  }
+  let identity = watch_dirty_identity(key);
+  if let Some((pending, pending_ts)) = dirty
+    .iter_mut()
+    .find(|(pending, _)| watch_dirty_identity(*pending) == identity)
+  {
+    if matches!(
+      key,
+      InvalidationKey::AutoId {
+        watermark: Some(_),
+        ..
+      }
+    ) {
+      *pending = key;
+    } else if let InvalidationKey::TableLock {
+      org_id,
+      db_id,
+      table_id,
+      ..
+    } = key
+    {
+      *pending = InvalidationKey::TableLock {
+        org_id,
+        db_id,
+        table_id,
+        guard_mask: None,
+      };
+    }
+    *pending_ts = (*pending_ts).max(commit_ts);
+    return;
+  }
+  if let Some(org_id) = watch_org_id(key)
+    && !matches!(key, InvalidationKey::OrgRevoked { .. })
+  {
+    let mut merged_ts = commit_ts;
+    let found = {
+      let mut found = false;
+      dirty.retain(|(pending, pending_ts)| {
+        if watch_org_id(*pending) == Some(org_id)
+          && !matches!(pending, InvalidationKey::OrgRevoked { .. })
+        {
+          found = true;
+          merged_ts = merged_ts.max(*pending_ts);
+          return false;
+        }
+        true
+      });
+      found
+    };
+    if found || dirty.len() < WATCH_DIRTY_CAP {
+      dirty.push_back((InvalidationKey::Org { org_id }, merged_ts));
+      return;
+    }
+    push_bounded_all(dirty, commit_ts);
+    return;
+  }
+  if dirty.len() < WATCH_DIRTY_CAP || matches!(key, InvalidationKey::OrgRevoked { .. }) {
+    dirty.push_back((key, commit_ts));
+    return;
+  }
+  push_bounded_all(dirty, commit_ts);
+}
+
+/// Replaces every deferred tenant key of one org with an org-level fence.
+fn fold_watch_org_bucket(
+  dirty: &mut VecDeque<(InvalidationKey, Tso)>,
+  key: InvalidationKey,
+  commit_ts: Tso,
+) -> bool {
+  let Some(org_id) = watch_org_id(key) else {
+    return false;
+  };
+  let mut merged_ts = commit_ts;
+  let found = {
+    let mut found = false;
+    dirty.retain(|(pending, pending_ts)| {
+      if watch_org_id(*pending) == Some(org_id)
+        && !matches!(pending, InvalidationKey::OrgRevoked { .. })
+      {
+        found = true;
+        merged_ts = merged_ts.max(*pending_ts);
+        return false;
+      }
+      true
+    });
+    found
+  };
+  if !found && dirty.len() >= WATCH_DIRTY_CAP {
+    return false;
+  }
+  dirty.push_back((InvalidationKey::Org { org_id }, merged_ts));
+  true
+}
+
+fn push_bounded_all(dirty: &mut VecDeque<(InvalidationKey, Tso)>, commit_ts: Tso) {
+  let mut merged_ts = commit_ts;
+  dirty.retain(|(pending, pending_ts)| {
+    if matches!(
+      pending,
+      InvalidationKey::OrgRevoked { .. }
+        | InvalidationKey::OrgName { .. }
+        | InvalidationKey::Advisory
+        | InvalidationKey::NodeLease
+    ) {
+      return true;
+    }
+    merged_ts = merged_ts.max(*pending_ts);
+    false
+  });
+  if dirty.len() < WATCH_DIRTY_CAP {
+    dirty.push_back((InvalidationKey::All, merged_ts));
+  }
+}
 
 impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
   /// Broadcasts one catalog invalidation from the Infra core to every worker.
@@ -28,15 +255,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       match unsafe { self.watch.try_push(0, core, event.clone()) } {
         Ok(()) => queued = queued.saturating_add(1),
         Err((_, MeshError::QueueFull { .. })) => {
-          let dirty = &mut self.watch_dirty_li[core];
-          if matches!(key, InvalidationKey::OrgRevoked { .. }) {
-            // The feed already coalesced this batch by organization.
-            dirty.push_back((key, commit_ts));
-          } else if let Some((InvalidationKey::All, ts)) = dirty.back_mut() {
-            *ts = (*ts).max(commit_ts);
-          } else {
-            dirty.push_back((InvalidationKey::All, commit_ts));
-          }
+          merge_watch_dirty(&mut self.watch_dirty_li[core], key, commit_ts);
         }
         Err((..)) => {}
       }

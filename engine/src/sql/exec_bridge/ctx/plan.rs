@@ -224,7 +224,7 @@ pub(crate) async fn execute_query_plan_flat_rc<B: KvClient>(
     let gin = {
       let plan_ref = PlanIr::as_ref(&plan_rc);
       if plan_has_tsvector_match(&plan_ref) {
-        pinned(|| build_gin_pushdown(ctx, &plan_ref, &param_li)).await
+        pinned(|| build_gin_pushdown(ctx, &plan_ref, &param_li)).await?
       } else {
         GinPushdown::default()
       }
@@ -325,7 +325,7 @@ async fn execute_query_plan_rc_outer<B: KvClient>(
       let gin = {
         let plan_ref = PlanIr::as_ref(&plan_rc);
         if plan_has_tsvector_match(&plan_ref) {
-          pinned(|| build_gin_pushdown(ctx, &plan_ref, &param_li)).await
+          pinned(|| build_gin_pushdown(ctx, &plan_ref, &param_li)).await?
         } else {
           GinPushdown::default()
         }

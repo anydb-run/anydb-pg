@@ -39,7 +39,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     } else {
       (text, Vec::new())
     };
-    cpu::checkpoint().map_err(diag::cpu_diag)?;
+    diag::check_deadline(timeout)?;
     if let Some(entry) = self.lookup_plan_cache(key_sql, &param_type_li) {
       let merged_param_oid_li = merge_param_oid_li(param_oid_li, &entry.inferred_param_li);
       let cached_plan = Some(self.make_cached_plan(Rc::clone(&entry)));
@@ -169,7 +169,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         None,
       ),
     };
-    cpu::checkpoint().map_err(diag::cpu_diag)?;
+    diag::check_deadline(timeout)?;
     let merged_param_oid_li = merge_param_oid_li(param_oid_li, &inferred_param_li);
     if let Some(slot) = self.plan.prepared.get_mut(name) {
       slot.trimmed_sql = trimmed_sql;

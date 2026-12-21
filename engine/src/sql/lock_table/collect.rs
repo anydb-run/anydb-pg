@@ -8,8 +8,18 @@ use anydb_pg_parser::{
 
 use super::exec::{lock_parts, node_list_parts};
 
-/// One relation and the mode an implicit statement lock needs.
-type ImplicitLockReq = (Vec<String>, TableLockMode);
+/// Kind of physical target an implicit lock request resolves to.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum LockTargetKind {
+  Relation,
+  MaterializedView,
+  Index,
+}
+type ImplicitLockReq = (Vec<String>, TableLockMode, LockTargetKind);
+
+fn push_relation_req(out_li: &mut Vec<ImplicitLockReq>, parts: Vec<String>, mode: TableLockMode) {
+  out_li.push((parts, mode, LockTargetKind::Relation));
+}
 
 /// Extracts the savepoint name of a `SAVEPOINT`/`RELEASE`/`ROLLBACK TO` statement.
 pub(in crate::sql) fn lock_savepoint_name(
@@ -50,7 +60,7 @@ fn collect_from(
       FromKind::Relation(list) => {
         let parts = node_list_parts(arena, *list);
         if !parts.is_empty() {
-          out_li.push((parts, mode));
+          push_relation_req(out_li, parts, mode);
         }
       }
       FromKind::Function(expr) => collect_expr(arena, *expr, TableLockMode::AccessShare, out_li),
@@ -543,7 +553,7 @@ fn collect_stmt(arena: &AstArena<'_>, stmt: &Stmt<'_>, out_li: &mut Vec<Implicit
       );
       let target = node_list_parts(arena, insert.relation);
       if !target.is_empty() {
-        out_li.push((target, TableLockMode::RowExclusive));
+        push_relation_req(out_li, target, TableLockMode::RowExclusive);
       }
       match &insert.source {
         InsertSource::Values(list) => {
@@ -592,7 +602,7 @@ fn collect_stmt(arena: &AstArena<'_>, stmt: &Stmt<'_>, out_li: &mut Vec<Implicit
       );
       let target = node_list_parts(arena, update.relation);
       if !target.is_empty() {
-        out_li.push((target, TableLockMode::RowExclusive));
+        push_relation_req(out_li, target, TableLockMode::RowExclusive);
       }
       collect_node_list(arena, update.set_li, TableLockMode::AccessShare, out_li);
       collect_from_list(arena, update.from_li, TableLockMode::AccessShare, out_li);
@@ -615,7 +625,7 @@ fn collect_stmt(arena: &AstArena<'_>, stmt: &Stmt<'_>, out_li: &mut Vec<Implicit
       );
       let target = node_list_parts(arena, delete.relation);
       if !target.is_empty() {
-        out_li.push((target, TableLockMode::RowExclusive));
+        push_relation_req(out_li, target, TableLockMode::RowExclusive);
       }
       collect_from_list(arena, delete.using_li, TableLockMode::AccessShare, out_li);
       if let Some(expr) = delete.where_clause {
@@ -637,13 +647,13 @@ fn collect_stmt(arena: &AstArena<'_>, stmt: &Stmt<'_>, out_li: &mut Vec<Implicit
       );
       let target = node_list_parts(arena, merge.target);
       if !target.is_empty() {
-        out_li.push((target, TableLockMode::RowExclusive));
+        push_relation_req(out_li, target, TableLockMode::RowExclusive);
       }
       match &merge.source {
         MergeSource::Relation(list) => {
           let parts = node_list_parts(arena, *list);
           if !parts.is_empty() {
-            out_li.push((parts, TableLockMode::AccessShare));
+            push_relation_req(out_li, parts, TableLockMode::AccessShare);
           }
         }
         MergeSource::Item(item) => {
@@ -671,7 +681,7 @@ fn collect_stmt(arena: &AstArena<'_>, stmt: &Stmt<'_>, out_li: &mut Vec<Implicit
           } else {
             TableLockMode::AccessShare
           };
-          out_li.push((parts, mode));
+          push_relation_req(out_li, parts, mode);
         }
       }
       if let Some(query) = copy.query {
@@ -685,7 +695,7 @@ fn collect_stmt(arena: &AstArena<'_>, stmt: &Stmt<'_>, out_li: &mut Vec<Implicit
       for &id in arena.list_slice(truncate.table_li) {
         let parts = lock_parts(arena, id);
         if !parts.is_empty() {
-          out_li.push((parts, TableLockMode::AccessExclusive));
+          push_relation_req(out_li, parts, TableLockMode::AccessExclusive);
         }
       }
     }
@@ -699,7 +709,7 @@ fn collect_stmt(arena: &AstArena<'_>, stmt: &Stmt<'_>, out_li: &mut Vec<Implicit
         } else {
           TableLockMode::AccessExclusive
         };
-        out_li.push((parts, mode));
+        out_li.push((parts, mode, LockTargetKind::MaterializedView));
       }
     }
     Stmt::Create(create) => match &create.object {
@@ -707,7 +717,7 @@ fn collect_stmt(arena: &AstArena<'_>, stmt: &Stmt<'_>, out_li: &mut Vec<Implicit
         if let Some(TablePartition::Of(of)) = &def.partition {
           let parts = node_list_parts(arena, of.parent);
           if !parts.is_empty() {
-            out_li.push((parts, TableLockMode::AccessExclusive));
+            push_relation_req(out_li, parts, TableLockMode::AccessExclusive);
           }
         }
         if let Some(query) = def.query {
@@ -722,7 +732,7 @@ fn collect_stmt(arena: &AstArena<'_>, stmt: &Stmt<'_>, out_li: &mut Vec<Implicit
           } else {
             TableLockMode::Share
           };
-          out_li.push((parts, mode));
+          push_relation_req(out_li, parts, mode);
         }
       }
       _ => {}
@@ -735,28 +745,33 @@ fn collect_stmt(arena: &AstArena<'_>, stmt: &Stmt<'_>, out_li: &mut Vec<Implicit
       | AlterObject::Type(t) => {
         let parts = node_list_parts(arena, t.name);
         if !parts.is_empty() {
-          out_li.push((parts, TableLockMode::AccessExclusive));
+          push_relation_req(out_li, parts, TableLockMode::AccessExclusive);
         }
       }
       AlterObject::Trigger(trigger) => {
         let parts = node_list_parts(arena, trigger.table);
         if !parts.is_empty() {
-          out_li.push((parts, TableLockMode::AccessExclusive));
+          push_relation_req(out_li, parts, TableLockMode::AccessExclusive);
         }
       }
       _ => {}
     },
-    Stmt::Drop(drop) => match drop.kind {
-      DropKind::Table | DropKind::View | DropKind::MaterializedView => {
+    Stmt::Drop(drop) => {
+      let target = match drop.kind {
+        DropKind::Table | DropKind::View => Some(LockTargetKind::Relation),
+        DropKind::MaterializedView => Some(LockTargetKind::MaterializedView),
+        DropKind::Index => Some(LockTargetKind::Index),
+        _ => None,
+      };
+      if let Some(target) = target {
         for &id in arena.list_slice(drop.name_li) {
           let parts = lock_parts(arena, id);
           if !parts.is_empty() {
-            out_li.push((parts, TableLockMode::AccessExclusive));
+            out_li.push((parts, TableLockMode::AccessExclusive, target));
           }
         }
       }
-      _ => {}
-    },
+    }
     _ => {}
   }
 }

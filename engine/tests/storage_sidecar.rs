@@ -6,7 +6,7 @@ mod support;
 
 use std::{error, rc::Rc};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling, UserId, strinc};
+use anydb_base::{DatabaseId, OrgId, RawUsageDelta, TimeoutBudget, TimeoutCeiling, UserId, strinc};
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_index::index_prefix;
 use anydb_kv::KeyspaceCodec;
@@ -14,8 +14,7 @@ use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
-use anydb_store::{SqlTxn, SqlTxnCfg, UsageDelta, sidecar_object_byte};
-use anydb_usage::StorageTransition;
+use anydb_store::{SqlTxn, SqlTxnCfg, sidecar_object_byte};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -57,30 +56,12 @@ fn assert_no_owner_keys(cluster: &MockCluster, codec: &KeyspaceCodec) {
   );
 }
 
-fn apply_transitions(balance: &mut i128, transition_li: Vec<StorageTransition>) {
-  for transition in transition_li {
-    if let Some(before) = transition.before {
-      assert_eq!(before.owner.user_id, None);
-      *balance -= i128::from(before.byte);
-    }
-    if let Some(after) = transition.after {
-      assert_eq!(after.owner.user_id, None);
-      *balance += i128::from(after.byte);
-    }
-  }
+fn storage_balance(engine: &support::MockEngine, org_id: OrgId, db_id: DatabaseId) -> i128 {
+  i128::from(engine.committed_usage(org_id, db_id).storage_byte_delta)
 }
 
-fn apply_delta(balance: &mut i128, delta: &UsageDelta) {
-  for object in &delta.object_li {
-    if let Some(before) = object.before {
-      assert_eq!(before.owner, None);
-      *balance -= i128::from(before.byte);
-    }
-    if let Some(after) = object.after {
-      assert_eq!(after.owner, None);
-      *balance += i128::from(after.byte);
-    }
-  }
+fn apply_delta(balance: &mut i128, delta: &RawUsageDelta) {
+  *balance = balance.saturating_add(i128::from(delta.storage_byte_delta));
 }
 
 fn table_and_index(
@@ -152,7 +133,7 @@ async fn commit_sidecar(
   prefix: &[u8],
   key: &[u8],
   value: Option<&[u8]>,
-) -> Result<UsageDelta, TestError> {
+) -> Result<RawUsageDelta, TestError> {
   let cfg = SqlTxnCfg::new()
     .with_budget(TimeoutBudget::empty())
     .with_owner(Some(owner));
@@ -230,8 +211,7 @@ fn shared_sidecar_row_tracks_db_delta_and_closes_on_delete() -> TestResult {
         .await
         .map_err(|err| err.to_string())?
         .usage
-        .object_li
-        .is_empty()
+        .is_zero()
     );
 
     let removed = commit_sidecar(&engine, 103, &prefix, &key, None).await?;
@@ -269,20 +249,16 @@ fn gin_sidecar_delta_matches_persisted_rows_and_closes_on_drop() -> TestResult {
     ] {
       run_sql(&mut session_a, stmt).await?;
     }
-    let mut balance = 0_i128;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session_b,
       "UPDATE gin_t SET body = 'beta delta' WHERE id = 1",
     )
     .await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session_b,
       "UPDATE gin_t SET body = 'gamma' WHERE id = 2",
     )
     .await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     for stmt in [
       "BEGIN",
       "INSERT INTO gin_t VALUES (3, 'alpha shared')",
@@ -293,7 +269,7 @@ fn gin_sidecar_delta_matches_persisted_rows_and_closes_on_drop() -> TestResult {
     ] {
       run_sql(&mut session_a, stmt).await?;
     }
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
+    let before_rollback = storage_balance(&engine, org.org_id, db.db_id);
     for stmt in [
       "BEGIN",
       "INSERT INTO gin_t VALUES (4, 'rolled back')",
@@ -301,18 +277,15 @@ fn gin_sidecar_delta_matches_persisted_rows_and_closes_on_drop() -> TestResult {
     ] {
       run_sql(&mut session_a, stmt).await?;
     }
-    assert!(engine.take_storage_transition_pending().is_empty());
+    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), before_rollback);
     run_sql(
       &mut session_b,
       "INSERT INTO gin_t VALUES (4, 'alpha retried')",
     )
     .await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session_b, "DELETE FROM gin_t WHERE id >= 1").await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session_b, "DROP TABLE gin_t").await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
-    assert_eq!(balance, 0, "dropping the table closes db balance to zero");
+    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), 0, "dropping the table closes db balance to zero");
     assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))
@@ -341,25 +314,19 @@ fn gin_backfill_and_rebuild_balance_to_zero_on_drop() -> TestResult {
     ] {
       run_sql(&mut session, stmt).await?;
     }
-    let mut balance = 0_i128;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session,
       "CREATE INDEX gin_bf_body ON gin_bf USING gin (body)",
     )
     .await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session, "DROP INDEX gin_bf_body").await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session,
       "CREATE INDEX gin_bf_body ON gin_bf USING gin (body)",
     )
     .await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session, "DROP TABLE gin_bf").await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
-    assert_eq!(balance, 0, "index rebuild and drop close db balance to zero");
+    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), 0, "index rebuild and drop close db balance to zero");
     assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))
@@ -390,28 +357,22 @@ fn gin_matview_refresh_balances_to_zero_on_drop() -> TestResult {
     ] {
       run_sql(&mut session, stmt).await?;
     }
-    let mut balance = 0_i128;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     let (_, _, first_prefix) =
       view_table_and_index(&engine, org.org_id, db.db_id, "gin_mv", "gin_mv_body")?;
     run_sql(&mut session, "REFRESH MATERIALIZED VIEW gin_mv").await?;
     let (_, _, refreshed_prefix) =
       view_table_and_index(&engine, org.org_id, db.db_id, "gin_mv", "gin_mv_body")?;
     assert_ne!(refreshed_prefix, first_prefix);
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session,
       "REFRESH MATERIALIZED VIEW gin_mv WITH NO DATA",
     )
     .await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session, "REFRESH MATERIALIZED VIEW gin_mv").await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     for stmt in ["DROP MATERIALIZED VIEW gin_mv", "DROP TABLE gin_mv_src"] {
       run_sql(&mut session, stmt).await?;
     }
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
-    assert_eq!(balance, 0, "matview refresh and drop close db balance to zero");
+    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), 0, "matview refresh and drop close db balance to zero");
     assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))
@@ -445,31 +406,24 @@ fn hnsw_mutations_balance_to_zero_on_drop() -> TestResult {
     ] {
       run_sql(&mut session_a, stmt).await?;
     }
-    let mut balance = 0_i128;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session_a, "INSERT INTO hnsw_t VALUES (1, '[1,0,0]')").await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session_b,
       "UPDATE hnsw_t SET emb = '[0,1,0]' WHERE id = 1",
     )
     .await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session_b, "INSERT INTO hnsw_t VALUES (2, '[0,0,1]')").await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session_b, "DELETE FROM hnsw_t WHERE id = 1").await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session_b, "INSERT INTO hnsw_t VALUES (3, '[1,1,0]')").await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
+    let before_duplicate = storage_balance(&engine, org.org_id, db.db_id);
     assert!(
       run_sql(&mut session_a, "INSERT INTO hnsw_t VALUES (3, '[0,0,1]')")
         .await
         .is_err()
     );
-    assert!(engine.take_storage_transition_pending().is_empty());
+    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), before_duplicate);
     run_sql(&mut session_b, "DROP TABLE hnsw_t").await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
-    assert_eq!(balance, 0, "dropping the table closes hnsw db balance to zero");
+    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), 0, "dropping the table closes hnsw db balance to zero");
     assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))
@@ -500,44 +454,34 @@ fn hnsw_backfill_rebuild_and_matview_refresh_balance_to_zero() -> TestResult {
     ] {
       run_sql(&mut session, stmt).await?;
     }
-    let mut balance = 0_i128;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session,
       "CREATE INDEX hnsw_bf_emb ON hnsw_bf USING hnsw (emb vector_l2_ops)",
     )
     .await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session, "DROP INDEX hnsw_bf_emb").await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session,
       "CREATE INDEX hnsw_bf_emb ON hnsw_bf USING hnsw (emb vector_l2_ops)",
     )
     .await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     for stmt in [
       "CREATE MATERIALIZED VIEW hnsw_mv AS SELECT id, emb FROM hnsw_bf",
       "CREATE INDEX hnsw_mv_emb ON hnsw_mv USING hnsw (emb vector_l2_ops)",
     ] {
       run_sql(&mut session, stmt).await?;
     }
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session, "REFRESH MATERIALIZED VIEW hnsw_mv").await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(
       &mut session,
       "REFRESH MATERIALIZED VIEW hnsw_mv WITH NO DATA",
     )
     .await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     run_sql(&mut session, "REFRESH MATERIALIZED VIEW hnsw_mv").await?;
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
     for stmt in ["DROP MATERIALIZED VIEW hnsw_mv", "DROP TABLE hnsw_bf"] {
       run_sql(&mut session, stmt).await?;
     }
-    apply_transitions(&mut balance, engine.take_storage_transition_pending());
-    assert_eq!(balance, 0, "hnsw rebuild, refresh and drop close to zero");
+    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), 0, "hnsw rebuild, refresh and drop close to zero");
     assert_no_owner_keys(&cluster, &codec);
     Ok(())
   }))

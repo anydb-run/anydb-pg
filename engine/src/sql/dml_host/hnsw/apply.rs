@@ -3,18 +3,16 @@
 use core::cmp::Ordering;
 use std::{collections::BTreeMap, rc::Rc, time::Instant};
 
-use anydb_base::{
-  ColId, IndexId, OwnedDatum, TableId, TimeoutBudget, cas_backoff_wait,
-};
-use anydb_catalog::{handle_col, hnsw_intent_db_prefix, is_cas_conflict};
+use anydb_base::{ColId, IndexId, OwnedDatum, TableId, TimeoutBudget, cas_backoff_wait};
+use anydb_catalog::{handle_col, is_cas_conflict};
 use anydb_index::{Error as HnswError, Handle, KvHnswIndex, NodeWrite};
 use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_store::TableStore;
-use hipstr::LocalHipStr;
 use hio::yield_now;
+use hipstr::LocalHipStr;
 
 use super::{
   super::{host::EmbedDmlHost, *},
@@ -22,10 +20,7 @@ use super::{
   encode::{decode_marker_version, encode_marker_key},
   intent::flush_hnsw_intent_ts,
 };
-use crate::{
-  engine::{EngineCtx, SidecarKeyReconcileReq, SidecarKind},
-  tier2::HnswUsageKv,
-};
+use crate::{engine::EngineCtx, tier2::HnswUsageKv};
 
 /// Nodes merged per flush step so one post-commit merge stays bounded.
 const HNSW_FLUSH_BATCH: usize = 256;
@@ -37,18 +32,63 @@ const MARKER_READ_SOURCE: &str = "internal_hnsw";
 impl<B: KvClient> EmbedDmlHost<'_, B> {
   /// Stages one row against every HNSW index of the table.
   pub(crate) fn maintain_hnsw(&mut self, handle: &Handle, old_handle: Option<&Handle>) {
-    let tier2 = &self.bridge.engine.tier2;
-    let table_id = self.table.table_id.get();
+    let root = self.root_index_meta();
     let buffer = Rc::clone(&self.bridge.hnsw_pending);
-    buffer.borrow_mut().stage_row(
-      tier2,
+    buffer.borrow_mut().stage_row_for_table(
+      &root,
       HnswRowStage {
-        table_id,
+        table_id: root.table_id.get(),
         handle,
         old_handle,
       },
     );
   }
+}
+
+/// Leaf table descriptors sharing one partitioned HNSW and GIN family.
+fn marker_target_meta_li<B: KvClient>(engine: &EngineCtx<B>, root: &TableMeta) -> Vec<TableMeta> {
+  if !engine
+    .tier2
+    .is_partitioned(root.org_id, root.db_id, root.table_id)
+  {
+    return vec![root.clone()];
+  }
+  let mut stack = engine
+    .tier2
+    .partition_child_li(root.org_id, root.db_id, root.table_id);
+  let dir = engine.catalog.dir.borrow();
+  let mut out = Vec::new();
+  while let Some(route) = stack.pop() {
+    let child_id = TableId::new(route.table_id);
+    if engine
+      .tier2
+      .is_partitioned(root.org_id, root.db_id, child_id)
+    {
+      stack.extend(
+        engine
+          .tier2
+          .partition_child_li(root.org_id, root.db_id, child_id),
+      );
+      continue;
+    }
+    if let Some(embed) = dir.table_by_id(root.org_id, root.db_id, child_id) {
+      out.push(embed.meta.clone());
+    }
+  }
+  out
+}
+
+/// Maps a root index column id to the matching column of one leaf table.
+fn marker_column_for(meta: &TableMeta, root: &TableMeta, col_id: ColId) -> Option<ColId> {
+  if meta.table_id == root.table_id {
+    return Some(col_id);
+  }
+  let name = root.column(col_id)?.name.as_str();
+  meta
+    .column_li
+    .iter()
+    .find(|column| !column.dropped && column.name.as_str().eq_ignore_ascii_case(name))
+    .map(|column| column.col_id)
 }
 
 /// Applies every staged HNSW marker after the owning transaction committed.
@@ -70,18 +110,21 @@ pub(crate) async fn flush_hnsw<B: KvClient>(
     return Ok(());
   }
   let tier2 = &engine.tier2;
-  let marker_prefix = hnsw_intent_db_prefix(usage.org_id.get(), usage.db_id.get());
   let mut group_li = group_pending_li(staged_li);
   while !group_li.is_empty() {
     let mut retry_li = Vec::with_capacity(group_li.len());
     for group in group_li {
-      let Some(mut entry) = tier2.hnsw_map.borrow_mut().remove(&group.key) else {
+      let Some((index, col_id)) = tier2
+        .hnsw_map
+        .borrow()
+        .get(&group.key)
+        .map(|entry| (Rc::clone(&entry.index), entry.col_id))
+      else {
         retry_li.push(group);
         continue;
       };
-      let prefix = entry.index.logical_prefix().to_vec();
+      let mut index = index.lock().await;
       let result: PgResult<()> = async {
-        let col_id = entry.col_id;
         let sync_cx = MarkerSyncCx {
           engine,
           usage,
@@ -90,80 +133,29 @@ pub(crate) async fn flush_hnsw<B: KvClient>(
         };
         let mut need_flush = false;
         for pending in dedup_pending_li(&group.pending_li) {
-          let before_ts = engine
-            .backend
-            .tso()
-            .await
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
           need_flush |= sync_cx
-            .sync(&mut entry.index, col_id, group.key, &pending.handle)
+            .sync(&mut index, col_id, group.key, &pending.handle)
             .await?;
-          let changed = sidecar_keys(entry.index.backend().drain_recorded(), &marker_prefix);
-          if !changed.is_empty() {
-            engine
-              .reconcile_sidecar_key_li(SidecarKeyReconcileReq {
-                kind: SidecarKind::Hnsw,
-                prefix: &prefix,
-                key_li: &changed,
-                org_id: usage.org_id,
-                db_id: usage.db_id,
-                before_ts,
-                commit_ts: usage.commit_ts,
-                budget,
-              })
-              .await
-              .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-          }
         }
         if need_flush {
-          let before_ts = engine
-            .backend
-            .tso()
-            .await
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-          while entry
-            .index
+          while index
             .flush_delta(HNSW_FLUSH_BATCH, budget)
             .await
             .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
             > 0
           {}
-          let changed = sidecar_keys(entry.index.backend().drain_recorded(), &marker_prefix);
-          if !changed.is_empty() {
-            engine
-              .reconcile_sidecar_key_li(SidecarKeyReconcileReq {
-                kind: SidecarKind::Hnsw,
-                prefix: &prefix,
-                key_li: &changed,
-                org_id: usage.org_id,
-                db_id: usage.db_id,
-                before_ts,
-                commit_ts: usage.commit_ts,
-                budget,
-              })
-              .await
-              .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-          }
         }
         Ok(())
       }
       .await;
-      // A registration that landed during the await window owns a newer
-      // runtime entry, so it stays and this warmer entry is dropped; the
-      // persisted delta rows make either entry equivalent for the next flush.
-      tier2
-        .hnsw_map
-        .borrow_mut()
-        .entry(group.key)
-        .or_insert(entry);
       result?;
     }
     if retry_li.is_empty() {
       return Ok(());
     }
-    // The absent entries split by the resident directory: a dropped index
-    // discards its mutations, a live index means a holder owns the entry and
-    // the flush yields to let it return.
+    // The registry entry stays resident while its mutex is held, so an absent
+    // entry only waits for a concurrent registration, while a dropped index
+    // discards its mutations.
     let mut held_li = Vec::with_capacity(retry_li.len());
     for group in retry_li {
       if index_registered(engine, group.key) {
@@ -191,14 +183,6 @@ pub(crate) async fn flush_hnsw<B: KvClient>(
     group_li = held_li;
   }
   Ok(())
-}
-
-/// Removes marker keys recorded by the graph backend wrapper from sidecar use.
-fn sidecar_keys(key_li: Vec<Vec<u8>>, marker_prefix: &[u8]) -> Vec<Vec<u8>> {
-  key_li
-    .into_iter()
-    .filter(|key| !key.starts_with(marker_prefix))
-    .collect()
 }
 
 /// Action derived from the current main row of one marker handle.
@@ -241,14 +225,17 @@ impl<B: KvClient> MarkerSyncCx<'_, B> {
         return Ok(false);
       };
       let version = decode_marker_version(&marker_raw).map_err(|err| {
-        pg_error(SQLSTATE_INTERNAL_ERROR, format!("invalid hnsw marker: {err}"))
+        pg_error(
+          SQLSTATE_INTERNAL_ERROR,
+          format!("invalid hnsw marker: {err}"),
+        )
       })?;
       if expected_version.is_some_and(|expected| expected != version) {
         // A newer main transaction owns this marker; its flush or recovery
         // synchronizes it from the newer row instead of this late flush.
         return Ok(false);
       }
-      let Some(meta) = engine
+      let Some(root_meta) = engine
         .catalog
         .dir
         .borrow()
@@ -257,13 +244,25 @@ impl<B: KvClient> MarkerSyncCx<'_, B> {
       else {
         return Ok(false);
       };
-      let store = TableStore::new(meta.clone(), handle_col(&meta))
-        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-      let row_key = store.row_key(handle);
-      let row_raw = read_key_at(engine, &row_key, start_ts, budget).await?;
-      let action = match row_raw {
-        Some(raw) => {
-          let projection = [col_id];
+      // A partitioned family stores every leaf row under the leaf physical
+      // table while the graph entry is keyed by the root table. Resolve the
+      // owning leaf from the marker handle before deciding Tombstone.
+      let mut resolved: Option<(TableStore, Vec<u8>, Vec<u8>, ColId)> = None;
+      for meta in marker_target_meta_li(engine, &root_meta) {
+        let store = TableStore::new(meta.clone(), handle_col(&meta))
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        let Some(col) = marker_column_for(&meta, &root_meta, col_id) else {
+          continue;
+        };
+        let row_key = store.row_key(handle);
+        if let Some(raw) = read_key_at(engine, &row_key, start_ts, budget).await? {
+          resolved = Some((store, row_key, raw, col));
+          break;
+        }
+      }
+      let action = match resolved {
+        Some((store, row_key, raw, col)) => {
+          let projection = [col];
           let value_li = store
             .decode(
               &raw,

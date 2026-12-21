@@ -37,7 +37,6 @@ where
     cfg,
     TopologyRuntime {
       plugin_set: &plugin_set,
-      usage_mirror: None,
       boot: |cfg, _core| async move { mock_engine(&cfg) },
     },
     stop,

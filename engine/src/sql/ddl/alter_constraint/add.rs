@@ -182,10 +182,13 @@ pub(in super::super) async fn exec_add_constraint<B: KvClient>(
             rollback.record_child_snapshot(engine, auth, child.table_id);
           }
         }
+        let fallback_abort = AbortSource::new();
+        let abort = bridge.map_or_else(|| fallback_abort.token(), |b| b.abort.clone());
         run_index_exec(IndexExecReq {
           engine,
           auth,
           budget,
+          abort,
           table_meta: &embed.meta,
           target_meta_li: &target_meta_li,
           new_index: &new_index,

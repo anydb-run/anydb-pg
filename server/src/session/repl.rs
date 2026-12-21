@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<S: SqlSessionSpi + WireCpuSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Runs one replication command.
   pub(super) async fn repl_query(&mut self, sql: &str) -> Result<Control> {
     let Some(mut repl) = self.repl.take() else {

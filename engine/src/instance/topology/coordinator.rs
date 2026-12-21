@@ -1,9 +1,10 @@
 //! Infra-owned node coordinator, watermark summary and worker report types.
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{OrgId, TimeoutBudget};
 use anydb_catalog::NodeLease;
 use anydb_runtime::{Error, Result};
 use hio::chan::{AsyncRx, AsyncTx, MAsyncTx, OneshotTx, TrySendErr, mpsc, spsc};
+use ihash::{HashMap, HashMapExt};
 
 /// Lightweight node-wide watermark summary broadcast by the Infra core.
 ///
@@ -87,6 +88,14 @@ pub enum CoreReport {
     generation: u64,
     ack_tx: OneshotTx<u64>,
   },
+  /// Registers or clears one worker's cached-org interest.
+  OrgCacheInterest {
+    core_idx: usize,
+    org_id: OrgId,
+    active: bool,
+  },
+  /// Orders an interest registration acknowledgement after earlier reports.
+  OrgCacheInterestSync { ack_tx: OneshotTx<()> },
 }
 
 /// Worker report sender type.
@@ -111,6 +120,7 @@ pub struct NodeCoordinator {
   summary_tx_li: Vec<Option<SummaryTx>>,
   summary_dirty_li: Vec<bool>,
   last_summary: Option<NodeWatermarkSummary>,
+  org_interest: HashMap<OrgId, Vec<u64>>,
 }
 
 impl NodeCoordinator {
@@ -134,6 +144,7 @@ impl NodeCoordinator {
       summary_tx_li,
       summary_dirty_li: vec![false; core_cnt],
       last_summary: None,
+      org_interest: HashMap::new(),
     };
     coord.recompute_and_mark();
     coord
@@ -168,6 +179,16 @@ impl NodeCoordinator {
       CoreReport::SetGeneration { generation, ack_tx } => {
         let value = self.record_generation(generation);
         let _ = ack_tx.send(value);
+      }
+      CoreReport::OrgCacheInterest {
+        core_idx,
+        org_id,
+        active,
+      } => {
+        self.set_org_interest(core_idx, org_id, active);
+      }
+      CoreReport::OrgCacheInterestSync { ack_tx } => {
+        let _ = ack_tx.send(());
       }
     }
   }
@@ -216,9 +237,99 @@ impl NodeCoordinator {
     if let Some(dirty) = self.summary_dirty_li.get_mut(core_idx) {
       *dirty = false;
     }
+    let word_idx = core_idx / 64;
+    let bit = 1_u64 << (core_idx % 64);
+    self.org_interest.retain(|_, mask| {
+      if let Some(word) = mask.get_mut(word_idx) {
+        *word &= !bit;
+      }
+      mask.iter().any(|word| *word != 0)
+    });
     if changed {
       self.recompute_and_mark();
     }
+  }
+
+  /// Registers or clears one worker core's interest in one organization.
+  pub fn set_org_interest(&mut self, core_idx: usize, org_id: OrgId, active: bool) -> bool {
+    if core_idx >= self.watermark_li.len() {
+      return false;
+    }
+    let word_idx = core_idx / 64;
+    let bit = 1_u64 << (core_idx % 64);
+    if active {
+      let words = self.watermark_li.len().div_ceil(64).max(1);
+      let mask = self
+        .org_interest
+        .entry(org_id)
+        .or_insert_with(|| vec![0_u64; words]);
+      let Some(word) = mask.get_mut(word_idx) else {
+        return false;
+      };
+      if *word & bit != 0 {
+        return false;
+      }
+      *word |= bit;
+      return true;
+    }
+    let Some(mask) = self.org_interest.get_mut(&org_id) else {
+      return false;
+    };
+    let Some(word) = mask.get_mut(word_idx) else {
+      return false;
+    };
+    if *word & bit == 0 {
+      return false;
+    }
+    *word &= !bit;
+    let empty = mask.iter().all(|word| *word == 0);
+    if empty {
+      self.org_interest.remove(&org_id);
+    }
+    true
+  }
+
+  /// Advances consumed watermarks of active cores that do not cache `org_id`.
+  ///
+  /// Metadata changes for an organization that no core cached cannot affect
+  /// another core's resident descriptors, so those cores are already consumed
+  /// up to `ts`. Interested cores still prove progress through their normal
+  /// invalidation delivery and report path.
+  pub fn advance_filtered_org_watermark(&mut self, org_id: OrgId, ts: u64) {
+    if ts == 0 {
+      return;
+    }
+    let mask = self.org_interest.get(&org_id).cloned();
+    let mut changed = false;
+    for (idx, slot) in self.watermark_li.iter_mut().enumerate() {
+      if !self.active_li.get(idx).copied().unwrap_or(false) {
+        continue;
+      }
+      let interested = mask.as_ref().is_some_and(|bits| {
+        bits
+          .get(idx / 64)
+          .is_some_and(|word| *word & (1_u64 << (idx % 64)) != 0)
+      });
+      if !interested && ts > *slot {
+        *slot = ts;
+        changed = true;
+      }
+    }
+    if changed {
+      self.recompute_and_mark();
+    }
+  }
+
+  /// Whether one core currently reports interest in one organization.
+  #[must_use]
+  pub fn has_org_interest(&self, core_idx: usize, org_id: OrgId) -> bool {
+    let Some(mask) = self.org_interest.get(&org_id) else {
+      return false;
+    };
+    let Some(&word) = mask.get(core_idx / 64) else {
+      return false;
+    };
+    word & (1_u64 << (core_idx % 64)) != 0
   }
 
   /// Records the node incarnation generation, retaining the highest durable value.
@@ -285,7 +396,11 @@ impl NodeCoordinator {
       if next.is_some() {
         for (idx, dirty) in self.summary_dirty_li.iter_mut().enumerate() {
           if self.active_li.get(idx).copied().unwrap_or(false)
-            && self.summary_tx_li.get(idx).and_then(Option::as_ref).is_some()
+            && self
+              .summary_tx_li
+              .get(idx)
+              .and_then(Option::as_ref)
+              .is_some()
           {
             *dirty = true;
           }

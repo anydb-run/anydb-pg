@@ -145,9 +145,9 @@ fn usage_point_query_scans_only_target_key_range() -> TestResult {
     let month = 202_503_u32;
     let mid_ms = 1_742_000_000_000_u64;
     let next_mid_ms = mid_ms + 31 * 86_400_000;
-    let reading = |cpu: u128| UsageReading::from_cumulative(mid_ms, cpu, 1024, 86_400_000);
+    let reading = |rows: u64| UsageReading::from_cumulative(mid_ms, rows, 0, 1_024);
     let next_reading =
-      |cpu: u128| UsageReading::from_cumulative(next_mid_ms, cpu, 1024, 86_400_000);
+      |rows: u64| UsageReading::from_cumulative(next_mid_ms, rows, 0, 1_024);
     let mut share_a = vec![
       (receipt_a.resource.user_id.get(), reading(100_000)),
       (extra_uid.get(), reading(200_000)),
@@ -194,7 +194,7 @@ fn usage_point_query_scans_only_target_key_range() -> TestResult {
       for (target_month, as_of) in [(month, mid_ms), (202_504, next_mid_ms)] {
         let share = [(
           receipt.resource.user_id.get(),
-          UsageReading::from_cumulative(as_of, 1_000 + u128::from(idx), 1024, 86_400_000),
+          UsageReading::from_cumulative(as_of, 1_000 + idx, 0, 1_024),
         )];
         plane
           .publish_database_usage(&plat, &receipt, target_month, &share, budget)

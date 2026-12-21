@@ -195,14 +195,13 @@ impl<B: KvClient> EmbedSqlSession<B> {
         );
         match run_with_budget(req.budget, exec).await {
           Ok(Some(row_cnt)) => {
-            if row_cnt > 1 { cpu::checkpoint().map_err(diag::cpu_diag)?; }
             self.env.metric.record_request();
             self.output.col_name_li = Some(name_li);
             self.output.col_ty_li = Some(col_ty_li);
             self.output.col_tymod_li = Some(col_tymod_li);
             self.output.out_flat_row_cnt = row_cnt;
             self.output.out_flat_col_cnt = col_cnt;
-            cpu::checkpoint().map_err(diag::cpu_diag)?;
+            diag::check_deadline(req.budget)?;
             self.output.out_tag = command_tag("SELECT", row_cnt);
             if let Some(limit) = req.max_row { self.apply_portal_limit(limit); }
             return Ok(());
@@ -225,7 +224,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
   }
 
   async fn run_plan_point_update(&mut self, req: PlanRunReq<'_>, fast: Rc<PointUpdateFastPlan>, in_txn: bool) -> PgResult<()> {
-    cpu::checkpoint().map_err(diag::cpu_diag)?;
+    diag::check_deadline(req.budget)?;
     let fence_li = plan_schema_fence_li(&req.plan, req.catalog.as_ref());
     let fence_armed = self.should_arm_fence(in_txn, &fence_li);
     let time_zone = fast.needs_effect.then(|| self.effective_time_zone());
@@ -310,7 +309,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
       // than the newest applied commit cannot trust the candidate set.
       let gin_pushdown_ok = !explicit && self.engine.tier2.gin_snapshot_ready(stmt_read_ts);
       let backend_pid = self.backend_pid();
-      let pending_sql_cpu_us = self.usage.accum.pending().sql_cpu_us;
       let eval_effect = Rc::new(RefCell::new(EvalEffect::default()));
       eval_effect
         .borrow_mut()
@@ -342,7 +340,6 @@ impl<B: KvClient> EmbedSqlSession<B> {
         lock_timeout_ms: self.effective_timeout().lock_ms,
         abort,
         backend_pid,
-        pending_sql_cpu_us,
         usage_snapshot: OnceCell::new(),
         effect: Rc::clone(&eval_effect),
         stale_schema: Cell::new(false),
@@ -489,7 +486,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       // Check before staging effects. Never hide a completed fast-path commit.
       let outcome = outcome.and_then(|value| {
         if !fast_committed.get() {
-          cpu::checkpoint().map_err(diag::cpu_diag)?;
+          diag::check_deadline(budget)?;
         }
         Ok(value)
       });
@@ -624,7 +621,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
             self.output.copy_out_stream = Some(copy.stream);
             self.output.out_copy = Some(copy.payload);
             self.output.out_tag = tag;
-            cpu::checkpoint().map_err(diag::cpu_diag)?;
+            diag::check_deadline(budget)?;
             return Ok(());
           }
           if let Some(copy) = copy_in {
@@ -637,7 +634,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
               payload: copy.clone(),
             });
             self.output.out_copy_in = Some(copy);
-            cpu::checkpoint().map_err(diag::cpu_diag)?;
+            diag::check_deadline(budget)?;
             return Ok(());
           }
           if let Some(text) = explain_text {
@@ -692,7 +689,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
               col_tymod_li,
               result_fmt_li,
             )?;
-            cpu::checkpoint().map_err(diag::cpu_diag)?;
+            diag::check_deadline(budget)?;
           } else {
             self.output.out_row_li.clear();
             self.output.col_tymod_li = None;
@@ -709,7 +706,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           if let Some(limit) = max_row {
             self.apply_portal_limit(limit);
           }
-          cpu::checkpoint().map_err(diag::cpu_diag)?;
+          diag::check_deadline(budget)?;
           Ok(())
         }
         Err(diag) => {

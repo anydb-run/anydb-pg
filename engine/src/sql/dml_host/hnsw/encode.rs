@@ -41,7 +41,8 @@ pub(super) fn encode_marker_version(version: u64) -> [u8; MARKER_VERSION_LEN] {
 
 /// Decodes one marker value, rejecting malformed or legacy intents.
 pub(super) fn decode_marker_version(raw: &[u8]) -> Result<u64, &'static str> {
-  let bytes: [u8; MARKER_VERSION_LEN] = raw.try_into().map_err(|_| "invalid hnsw marker version")?;
+  let bytes: [u8; MARKER_VERSION_LEN] =
+    raw.try_into().map_err(|_| "invalid hnsw marker version")?;
   let version = u64::from_be_bytes(bytes);
   if version == 0 {
     return Err("invalid hnsw marker version");
@@ -53,10 +54,7 @@ pub(super) fn decode_marker_version(raw: &[u8]) -> Result<u64, &'static str> {
 ///
 /// The tail is `table_id | index_id | space | handle`, so a legacy
 /// `(start_ts, seq)` intent key is rejected instead of being reinterpreted.
-pub(super) fn decode_marker_key(
-  db_prefix: &[u8],
-  raw: &[u8],
-) -> Result<MarkerKey, &'static str> {
+pub(super) fn decode_marker_key(db_prefix: &[u8], raw: &[u8]) -> Result<MarkerKey, &'static str> {
   let tail = raw
     .strip_prefix(db_prefix)
     .ok_or("foreign hnsw marker key")?;
@@ -66,9 +64,7 @@ pub(super) fn decode_marker_key(
   let (index_raw, rest) = rest
     .split_first_chunk::<8>()
     .ok_or("truncated hnsw marker ids")?;
-  let (&space, handle_raw) = rest
-    .split_first()
-    .ok_or("truncated hnsw marker handle")?;
+  let (&space, handle_raw) = rest.split_first().ok_or("truncated hnsw marker handle")?;
   let handle = match space {
     HANDLE_SPACE_INT => {
       if handle_raw.len() != 8 {

@@ -107,7 +107,6 @@ impl<B: KvClient> RoutineHostSpi for EmbedRoutineHost<B> {
         "canceling statement due to user request",
       )));
     }
-    cpu::checkpoint().map_err(|err| vm_error(PlError::raise(err.sqlstate(), err.to_string())))?;
     if let Some(kind) = self.budget.expired_kind(Instant::now()) {
       return Err(vm_error(PlError::raise(kind.sqlstate(), kind.message())));
     }

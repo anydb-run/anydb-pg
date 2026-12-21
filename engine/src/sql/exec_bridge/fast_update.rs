@@ -7,10 +7,10 @@ use core::{
   time::Duration,
 };
 
-use anydb_base::{AbortableBackoff, Error as BaseError, ExpBackoff, UserId, cpu};
+use anydb_base::{AbortableBackoff, Error as BaseError, ExpBackoff, UserId};
 use anydb_catalog::{EnumTypeMeta, GeneratedKind, IndexState, SchemaFence};
 use anydb_exec::predicate_holds_env;
-use anydb_kv::{GetReq, KvClient, KvError};
+use anydb_kv::{GetReq, KeyspaceCodec, KvClient, KvError};
 use anydb_pg_err::{SQLSTATE_NOT_NULL_VIOLATION, SQLSTATE_QUERY_CANCELED};
 use anydb_plan::{CatalogView, StmtKind};
 use anydb_sql_dialect::NoSysView;
@@ -25,7 +25,7 @@ use super::{
 use crate::{
   engine::{PRIV_SELECT, PRIV_UPDATE},
   sql::{
-    diag::{cpu_diag, store_error_diag},
+    diag::{check_deadline, store_error_diag},
     dml_host::{coerce_for_column, validate_fast_update_row},
   },
 };
@@ -361,9 +361,9 @@ async fn finish_optimistic_update<B: KvClient>(
     let _ = txn.rollback().await;
     return if is_fast_update_retryable(&err) { Ok(None) } else { Err(store_error_diag(err)) };
   }
-  if let Err(err) = cpu::checkpoint() {
+  if let Err(err) = check_abort(exec_ctx.abort).and_then(|()| check_deadline(exec_ctx.budget)) {
     let _ = txn.rollback().await;
-    return Err(cpu_diag(err));
+    return Err(err);
   }
   match txn.commit().await {
     Ok(outcome) => {
@@ -421,7 +421,8 @@ pub(crate) async fn execute_point_update_autocommit<B: KvClient>(
     backend.tso(),
     backend.get(GetReq {
       key_li: vec![key.clone()], ts: u64::MAX, mode: ReadMode::Leader,
-      budget: ctx.budget, now: Instant::now(), request_source: None,
+      budget: ctx.budget, now: Instant::now(),
+      request_source: Some(KeyspaceCodec::SOURCE_OLTP_HIGH.into()),
     }),
   ).await;
   let raw = match get_res {
@@ -644,9 +645,9 @@ async fn execute_update_pessimistic<B: KvClient>(
       }
       return Err(store_error_diag(err));
     }
-    if let Err(err) = cpu::checkpoint() {
+    if let Err(err) = check_abort(ctx.abort).and_then(|()| check_deadline(ctx.budget)) {
       let _ = txn.rollback().await;
-      return Err(cpu_diag(err));
+      return Err(err);
     }
     match txn.commit().await {
       Ok(outcome) => {

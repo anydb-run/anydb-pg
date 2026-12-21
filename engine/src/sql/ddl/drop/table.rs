@@ -1,5 +1,6 @@
 //! DROP TABLE and DROP INDEX execution.
 
+use anydb_exec::AnalyzeResp;
 use anydb_kv::KvClient;
 
 use super::{
@@ -47,15 +48,18 @@ pub(super) async fn drop_table_li<B: KvClient>(req: DropLiReq<'_, B>) -> PgResul
         format!("table \"{name}\" does not exist"),
       ));
     };
-    let table_id = {
+    let (owner, table_id, old_phys_table_id) = {
       let dir = engine.catalog.dir.borrow();
       let Some(entry) = dir.table_in(auth.org_id, auth.db_id, schema_id, &table_name) else {
         continue;
       };
-      (entry.meta.owner, entry.meta.table_id)
+      (
+        entry.meta.owner,
+        entry.meta.table_id,
+        entry.meta.phys_table_id,
+      )
     };
-    require_table_owner(auth, table_id.0, &table_name, "drop table")?;
-    let table_id = table_id.1;
+    require_table_owner(auth, owner, &table_name, "drop table")?;
     // Resolve every descendant by logical table id so children living in
     // another schema are dropped by their exact qualified name.
     let mut child_route_li = Vec::new();
@@ -78,16 +82,26 @@ pub(super) async fn drop_table_li<B: KvClient>(req: DropLiReq<'_, B>) -> PgResul
     }
     // Stage a detached parent snapshot in storage before mutating Tier-2.
     stage_partition_detach(engine, auth, table_id, budget).await?;
-    let _ = drop_one_table_in(engine, auth, schema_id, &table_name, budget).await?;
+    if drop_one_table_in(engine, auth, schema_id, &table_name, budget).await? {
+      delete_retired_table_stats(engine, auth, old_phys_table_id, budget).await?;
+    }
     for route in child_route_li {
       let child = engine
         .catalog
         .dir
         .borrow()
         .table_by_id(auth.org_id, auth.db_id, TableId::new(route.table_id))
-        .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string()));
-      if let Some((child_schema, child_name)) = child {
-        let _ = drop_one_table_in(engine, auth, child_schema, &child_name, budget).await?;
+        .map(|entry| {
+          (
+            entry.meta.schema_id,
+            entry.meta.name.to_string(),
+            entry.meta.phys_table_id,
+          )
+        });
+      if let Some((child_schema, child_name, child_phys)) = child
+        && drop_one_table_in(engine, auth, child_schema, &child_name, budget).await?
+      {
+        delete_retired_table_stats(engine, auth, child_phys, budget).await?;
       }
     }
     engine
@@ -97,6 +111,29 @@ pub(super) async fn drop_table_li<B: KvClient>(req: DropLiReq<'_, B>) -> PgResul
       .tier2
       .detach_partition_child_parent(auth.org_id, auth.db_id, table_id);
   }
+  Ok(())
+}
+
+/// Removes `SYS_STATS` rows and local cache entries of one dropped physical table.
+async fn delete_retired_table_stats<B: KvClient>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  phys_table_id: i64,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  AnalyzeResp::delete_table_stats(
+    &engine.catalog.kv,
+    auth.org_id,
+    auth.db_id,
+    phys_table_id,
+    budget,
+  )
+  .await
+  .map_err(store_diag)?;
+  engine
+    .catalog
+    .stats_cache
+    .evict_phys_table(auth.org_id, auth.db_id, phys_table_id);
   Ok(())
 }
 

@@ -89,8 +89,6 @@ pub(crate) struct BridgeCtx<'a, B: KvClient = TiKvClient> {
   pub lock_timeout_ms: u64,
   pub abort: &'a hio_sync::AbortToken,
   pub backend_pid: i32,
-  /// SQL CPU already accumulated by the current statement.
-  pub pending_sql_cpu_us: u64,
   /// Billing snapshot, built on the first system-view evaluation of a statement.
   pub usage_snapshot: OnceCell<UsageSnapshot>,
   /// Session collector for deferred `pg_notify` and `pg_sleep` effects.

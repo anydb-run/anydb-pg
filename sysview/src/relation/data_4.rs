@@ -58,34 +58,6 @@ pub(super) const RELATION_CHUNK_4: &[RelationSpec] = &[
     [c!("org_id", Int8), c!("db_id", Int8), c!("user_id", Int8)]
   ),
   rel!(
-    9305,
-    ANYDB_SCHEMA,
-    "cpu_group",
-    Table,
-    RelSource::Admin(AdminKind::CpuGroup),
-    [c!("group_id", Int4), c!("cpu_ms", Int4)]
-  ),
-  rel!(
-    9306,
-    ANYDB_SCHEMA,
-    "org_cpu_group",
-    Table,
-    RelSource::Admin(AdminKind::OrgCpuGroup),
-    [c!("org_id", Int8), c!("group_id", Int4)]
-  ),
-  rel!(
-    9307,
-    ANYDB_SCHEMA,
-    "user_cpu_group",
-    Table,
-    RelSource::Admin(AdminKind::UserCpuGroup),
-    [
-      c!("org_id", Int8),
-      c!("user_id", Int8),
-      c!("group_id", Int4)
-    ]
-  ),
-  rel!(
     9308,
     ANYDB_SCHEMA,
     "account_frozen",
@@ -106,39 +78,5 @@ pub(super) const RELATION_CHUNK_4: &[RelationSpec] = &[
       c!("field", Text),
       c!("value", Text),
     ]
-  ),
-  rel!(
-    9310,
-    ANYDB_SCHEMA,
-    "bill",
-    Table,
-    RelSource::Admin(AdminKind::Bill),
-    [
-      c!("org_id", Int8),
-      c!("month", Int4),
-      c!("field", Text),
-      c!("value", Text),
-    ]
-  ),
-  rel!(
-    9311,
-    ANYDB_SCHEMA,
-    "payment",
-    Table,
-    RelSource::Admin(AdminKind::Payment),
-    [
-      c!("org_id", Int8),
-      c!("month", Int4),
-      c!("field", Text),
-      c!("value", Text),
-    ]
-  ),
-  rel!(
-    9312,
-    ANYDB_SCHEMA,
-    "org_weight",
-    Table,
-    RelSource::Admin(AdminKind::OrgWeight),
-    [c!("org_id", Int8), c!("weight", Int4)]
   ),
 ];

@@ -276,6 +276,32 @@ fn child_partition_target_is_fenced_at_commit() -> TestResult {
 }
 
 #[test]
+fn ddl_executor_gc_tasks_carry_the_pg_engine_slot() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (engine, mut session, _org, _db) = new_session().await?;
+    run(&mut session, "CREATE TABLE t (id int8)").await?;
+    run(&mut session, "DROP TABLE t").await?;
+    let pending = GcQueue::new()
+      .pending_li(&engine.kv_backend(), TimeoutBudget::empty())
+      .await?;
+    let task = pending.last().ok_or("dropped table task was not queued")?;
+    assert_eq!(
+      task.slot,
+      KeyspaceSlot::Engine(EngineKind::Pg),
+      "PG DDL tasks must carry the PG engine keyspace slot"
+    );
+    assert_eq!(
+      task.keyspace_id,
+      engine.probe().keyspace.id().get(),
+      "the task keyspace must match the engine data keyspace"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
 fn open_gc_task_is_repaired_and_drained() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {

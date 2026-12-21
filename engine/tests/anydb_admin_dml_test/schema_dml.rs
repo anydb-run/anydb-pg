@@ -218,56 +218,6 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
         .is_empty()
     );
 
-    // 4. `cpu_group`, `org_cpu_group`, `user_cpu_group` full CRUD & external verification.
-    exec_ok(
-      &mut plat_sess,
-      "INSERT INTO anydb.cpu_group (group_id, cpu_ms) VALUES (33, 4500)",
-    )
-    .await?;
-    exec_ok(
-      &mut plat_sess,
-      "UPDATE anydb.cpu_group SET cpu_ms = 9000 WHERE group_id = 33",
-    )
-    .await?;
-    exec_ok(
-      &mut plat_sess,
-      &format!("INSERT INTO anydb.org_cpu_group (org_id, group_id) VALUES ({tenant_org_raw}, 33)"),
-    )
-    .await?;
-    exec_ok(
-      &mut org_sess,
-      &format!(
-        "INSERT INTO anydb.user_cpu_group (org_id, user_id, group_id) VALUES ({tenant_org_raw}, {dana_uid_raw}, 33)"
-      ),
-    )
-    .await?;
-    assert_eq!(
-      external_plane
-        .effective_cpu_ms(
-          Some((tenant_org_id, UserId::new(dana_uid_raw))),
-          TimeoutBudget::empty()
-        )
-        .await?,
-      9_000
-    );
-    exec_ok(
-      &mut org_sess,
-      &format!("DELETE FROM anydb.user_cpu_group WHERE user_id = {dana_uid_raw} AND group_id = 33"),
-    )
-    .await?;
-    exec_ok(
-      &mut plat_sess,
-      &format!("DELETE FROM anydb.org_cpu_group WHERE org_id = {tenant_org_raw} AND group_id = 33"),
-    )
-    .await?;
-    exec_ok(&mut plat_sess, "DELETE FROM anydb.cpu_group WHERE group_id = 33").await?;
-    assert!(
-      external_plane
-        .get_group(33, TimeoutBudget::empty())
-        .await?
-        .is_none()
-    );
-
     // 5. `account_frozen` INSERT / DELETE.
     let frozen_ins = exec_ok(
       &mut plat_sess,
@@ -317,77 +267,6 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
       ),
     )
     .await?;
-    let ver = external_plane
-      .confirmed_usage_version(UsageVersionReq {
-        identity: &ext_plat,
-        org_id: tenant_org_id,
-        month,
-        engine: EngineKind::Pg,
-        db_id: DatabaseId::new(shop_db_raw),
-        budget: TimeoutBudget::empty(),
-      })
-      .await?;
-
-    let bill = Bill {
-      status: BillStatus::Priced,
-      usage_as_of_ms: mid_ms,
-      usage_version: ver,
-      settlement_version: 1,
-      currency: Some(String::from("USD")),
-      amount: Some(Decimal::new("19.99")?),
-      user_detail: vec![UserBill {
-        user: default_uid,
-        currency: String::from("USD"),
-        amount: Decimal::new("19.99")?,
-      }],
-      upstream: None,
-      downstream: None,
-    };
-    let bill_json = sonic_rs::to_string(&bill)?;
-    exec_ok(
-      &mut plat_sess,
-      &format!(
-        "INSERT INTO anydb.bill (org_id, month, field, value) VALUES ({tenant_org_raw}, {month}, '{}', '{}')",
-        sq(&field),
-        sq(&bill_json)
-      ),
-    )
-    .await?;
-    assert_eq!(
-      external_plane
-        .get_bill(UsageKeyReq {
-          identity: &ext_plat,
-          org_id: Some(tenant_org_id),
-          month,
-          engine: EngineKind::Pg,
-          db_id: DatabaseId::new(shop_db_raw),
-          budget: TimeoutBudget::empty(),
-        })
-        .await?,
-      Some(bill.clone())
-    );
-
-    let payment = Payment {
-      transaction: String::from("tx_pg_99"),
-      currency: String::from("USD"),
-      amount: Decimal::new("19.99")?,
-    };
-    let pay_json = sonic_rs::to_string(&payment)?;
-    exec_ok(
-      &mut plat_sess,
-      &format!(
-        "INSERT INTO anydb.payment (org_id, month, field, value) VALUES ({tenant_org_raw}, {month}, 'tx_pg_99', '{}')",
-        sq(&pay_json)
-      ),
-    )
-    .await?;
-    assert_eq!(
-      external_plane
-        .get_payment(&ext_plat, Some(tenant_org_id), month, "tx_pg_99", TimeoutBudget::empty())
-        .await?,
-      Some(payment)
-    );
-
     // UPDATE on billing tables accepts only SET value and never rewrites the
     // WHERE key columns.
     let (state, msg) = run_sql(
@@ -435,78 +314,14 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
       .await?
       .expect("updated usage manifest");
     let updated_usage = manifest.usage.as_ref().expect("confirmed usage");
-    assert_eq!(updated_usage.cpu_us, 600);
-    let updated_ver = external_plane
-      .confirmed_usage_version(UsageVersionReq {
-        identity: &ext_plat,
-        org_id: tenant_org_id,
-        month,
-        engine: EngineKind::Pg,
-        db_id: DatabaseId::new(shop_db_raw),
-        budget: TimeoutBudget::empty(),
-      })
-      .await?;
-    assert_eq!(updated_ver.source, manifest.source);
-    assert_eq!(updated_ver.as_of_ms, updated_usage.as_of_ms);
-    assert_eq!(updated_ver.revision, manifest.revision);
-
-    let mut updated_bill = bill.clone();
-    updated_bill.settlement_version = 2;
-    updated_bill.usage_as_of_ms = updated_ms;
-    updated_bill.usage_version = updated_ver;
-    updated_bill.amount = Some(Decimal::new("29.99")?);
-    updated_bill.user_detail[0].amount = Decimal::new("29.99")?;
-    let updated_bill_json = sonic_rs::to_string(&updated_bill)?;
-    let (_, tag) = exec_with_tag(
-      &mut plat_sess,
-      &format!(
-        "UPDATE anydb.bill SET value = '{}' WHERE org_id = {tenant_org_raw} AND month = {month} AND field = '{}'",
-        sq(&updated_bill_json),
-        sq(&field)
-      ),
-    )
-    .await?;
-    assert_eq!(tag, "UPDATE 1");
-    assert_eq!(
-      external_plane
-        .get_bill(UsageKeyReq {
-          identity: &ext_plat,
-          org_id: Some(tenant_org_id),
-          month,
-          engine: EngineKind::Pg,
-          db_id: DatabaseId::new(shop_db_raw),
-          budget: TimeoutBudget::empty(),
-        })
-        .await?,
-      Some(updated_bill)
-    );
-
-    let (_, tag) = exec_with_tag(
-      &mut plat_sess,
-      &format!(
-        "UPDATE anydb.payment SET value = '{}' WHERE org_id = {tenant_org_raw} AND month = {month} AND field = 'tx_pg_99'",
-        sq(&pay_json)
-      ),
-    )
-    .await?;
-    assert_eq!(tag, "UPDATE 1");
-
+    assert_eq!(updated_usage.read_row_cnt, 600_000);
+    assert_eq!(updated_usage.storage_byte, 86_400_000);
     // Missing target rows report UPDATE 0 and do not create new rows.
     for sql in [
       format!(
         "UPDATE anydb.usage SET value = '{}' WHERE org_id = {tenant_org_raw} AND month = {} AND field = 'pg:999999'",
         sq(&updated_usage_payload),
         month + 1
-      ),
-      format!(
-        "UPDATE anydb.bill SET value = '{}' WHERE org_id = {tenant_org_raw} AND month = {} AND field = '{}'",
-        sq(&updated_bill_json),
-        month + 1,
-        sq(&field)
-      ),
-      format!(
-        "UPDATE anydb.payment SET value = '{}' WHERE org_id = {tenant_org_raw} AND month = {month} AND field = 'tx_missing'",
-        sq(&pay_json)
       ),
     ] {
       let (_, tag) = exec_with_tag(&mut plat_sess, &sql).await?;
@@ -526,40 +341,14 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
         .is_none()
     );
 
-    // 7. Reverse cross-DB write: another engine writes via TiKvAdminPlane into `<prefix>_sys` -> PG SQL reads immediately.
-    let valkey_group_id = 44_u32;
-    external_plane
-      .set_group(&ext_plat, valkey_group_id, 12_000, TimeoutBudget::empty())
-      .await?;
-    let pg_sees_ext = exec_ok(
-      &mut plat_sess,
-      "SELECT group_id, cpu_ms FROM anydb.cpu_group WHERE group_id = 44",
-    )
-    .await?;
-    assert_eq!(
-      pg_sees_ext,
-      vec![vec![Some(String::from("44")), Some(String::from("12000"))]]
-    );
-
     // 8. Permission matrix: normal user & org admin cross-org / platform-only denials (42501).
     for denied_sql in [
       "INSERT INTO anydb.org (source, binding) VALUES (99, 1)",
-      "INSERT INTO anydb.cpu_group (group_id, cpu_ms) VALUES (99, 100)",
-      &format!("INSERT INTO anydb.org_cpu_group (org_id, group_id) VALUES ({tenant_org_raw}, 44)"),
       "INSERT INTO anydb.account_frozen (login) VALUES ('evil')",
       &format!(
         "INSERT INTO anydb.usage (org_id, month, field, value) VALUES ({tenant_org_raw}, {month}, '{}', '{}')",
         sq(&field),
         sq(&usage_payload)
-      ),
-      &format!(
-        "INSERT INTO anydb.bill (org_id, month, field, value) VALUES ({tenant_org_raw}, {month}, '{}', '{}')",
-        sq(&field),
-        sq(&bill_json)
-      ),
-      &format!(
-        "INSERT INTO anydb.payment (org_id, month, field, value) VALUES ({tenant_org_raw}, {month}, 'tx_pg_99', '{}')",
-        sq(&pay_json)
       ),
     ] {
       expect_denied(&mut org_sess, denied_sql).await?;

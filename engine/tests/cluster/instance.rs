@@ -3,18 +3,14 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{
-  DatabaseId, EngineKind, OrgId, RoleId, RoleScope, SchemaId, TableId, TimeoutBudget,
-  TimeoutCeiling, UsageSlice,
+  DatabaseId, OrgId, RoleId, RoleScope, SchemaId, TableId, TimeoutBudget,
+  TimeoutCeiling,
 };
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{ChangeWatcher, InvalidationKey};
 use anydb_pg_engine::{EmbedSqlSession, WorkerReq, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi, TransactionStatus};
 use anydb_runtime::{AnyDbConfig, Error};
-use anydb_usage::{
-  SYS_USAGE_CPU_HOURLY, SYS_USAGE_ENGINE_HOURLY, SYS_USAGE_ORG_HOURLY, UsageStore, UsageTarget,
-  table_range,
-};
 use hio::{MockRuntime, chan::mpmc};
 use hio_sync::AbortSource;
 use support::SimEngine;
@@ -101,32 +97,10 @@ fn cross_core_invalidation_reaches_every_worker() -> TestResult {
 }
 
 #[test]
-fn usage_and_control_queues_cross_to_the_infra_core() -> TestResult {
+fn control_queues_cross_to_the_infra_core() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
-    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
-    let mut slice = UsageSlice::new(
-      EngineKind::Pg,
-      1,
-      OrgId::new(1),
-      DatabaseId::new(1),
-      RoleId::new(1),
-    );
-    slice.cpu_ns = 10_000;
-    slice.sql_cpu_us = 10;
-    slice.window_start_ms = 5;
-    assert!(instance.flush_usage(slice));
-    assert_eq!(instance.compact_usage(), 1);
-    assert_eq!(
-      instance
-        .usage_rollup()
-        .borrow()
-        .org_total(1)
-        .expect("org total")
-        .sql_cpu_us,
-      10
-    );
-
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
     let req = WorkerReq {
       worker: 1,
       kind: 3,
@@ -423,122 +397,6 @@ fn cross_core_sys_meta_embed_reloads_on_invalidation() -> TestResult {
       got_row.push(cell.as_deref().map(<[u8]>::to_vec));
     }
     assert_eq!(got_row, vec![Some(b"1".to_vec()), Some(b"one".to_vec())]);
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn usage_slice_persists_and_mirrors_into_the_rollup() -> TestResult {
-  let rt = rt()?;
-  rt.block_on(async {
-    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
-    let node_id = instance.engine().node_id.get();
-    let mut slice = UsageSlice::new(
-      EngineKind::Pg,
-      node_id,
-      OrgId::new(1),
-      DatabaseId::new(10),
-      RoleId::new(1),
-    );
-    slice.user_id = 42;
-    slice.cpu_ns = 350_123;
-    slice.sql_cpu_us = 350;
-    slice.read_op_cnt = 5;
-    slice.write_op_cnt = 2;
-    slice.processed_byte_cnt = 100;
-    slice.write_byte_cnt = 20;
-    slice.window_start_ms = 1_000;
-    assert!(instance.flush_usage(slice));
-    assert_eq!(instance.compact_usage(), 1);
-    {
-      let rollup = instance.usage_rollup();
-      let rollup = rollup.borrow();
-      let total = rollup.org_total(1).expect("org rollup");
-      assert_eq!(total.sql_cpu_us, 350);
-      assert_eq!(total.read_op_cnt, 5);
-      assert_eq!(total.write_op_cnt, 2);
-    }
-    let _ = instance.infra_tick().await?;
-
-    let source = AbortSource::new();
-    let abort = source.token();
-    let budget = TimeoutBudget::empty();
-    let store = instance.engine().usage_store()?;
-    assert!(
-      store
-        .scan_range(
-          UsageTarget::Engine(EngineKind::Pg),
-          &table_range(SYS_USAGE_CPU_HOURLY),
-          budget,
-          &abort,
-        )
-        .await?
-        .is_empty(),
-      "a normal heartbeat must not close the shared window"
-    );
-    instance.shutdown().await?;
-    let engine_li = store
-      .scan_range(
-        UsageTarget::Engine(EngineKind::Pg),
-        &table_range(SYS_USAGE_ENGINE_HOURLY),
-        budget,
-        &abort,
-      )
-      .await?;
-    assert!(engine_li.is_empty());
-    let sys_li = store
-      .scan_range(
-        UsageTarget::Sys,
-        &table_range(SYS_USAGE_ORG_HOURLY),
-        budget,
-        &abort,
-      )
-      .await?;
-    assert!(sys_li.is_empty());
-    let rows = store
-      .scan_range(
-        UsageTarget::Engine(EngineKind::Pg),
-        &table_range(SYS_USAGE_CPU_HOURLY),
-        budget,
-        &abort,
-      )
-      .await?;
-    assert_eq!(rows.len(), 1);
-    assert_eq!(&rows[0].value[..], &350_123_u128.to_be_bytes());
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn internal_usage_is_observed_but_not_billed() -> TestResult {
-  let rt = rt()?;
-  rt.block_on(async {
-    let mut instance = support::new_instance(AnyDbConfig::default()).await?;
-    let node_id = instance.engine().node_id.get();
-    let mut slice = UsageSlice::new(
-      EngineKind::Pg,
-      node_id,
-      OrgId::new(0),
-      DatabaseId::new(10),
-      RoleId::new(1),
-    )
-    .with_internal(true);
-    slice.sql_cpu_us = 30;
-    slice.window_start_ms = 1_000;
-    assert!(instance.flush_usage(slice));
-    // The internal delta is observed by the mirror but consumes no billable
-    // drain quota.
-    assert_eq!(instance.compact_usage(), 0);
-    let rollup = instance.usage_rollup();
-    let rollup = rollup.borrow();
-    assert!(rollup.org_total(0).is_none());
-    let text = rollup.render_prometheus();
-    let needle =
-      format!("anydb_usage_internal_sql_cpu_us_total{{engine=\"pg\",node_id=\"{node_id}\"}} 30");
-    assert!(text.contains(&needle), "{text}");
-    assert!(!text.contains("anydb_usage_sql_cpu_us_total{engine=\"pg\",org_id=\"0\""));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

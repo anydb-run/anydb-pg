@@ -70,6 +70,7 @@ pub(crate) const fn is_persistable_type(ty: SqlType) -> bool {
     | SqlType::Money
     | SqlType::MacAddr
     | SqlType::Inet
+    | SqlType::Cidr
     | SqlType::Bpchar
     | SqlType::Varchar
     | SqlType::Date
@@ -110,6 +111,7 @@ pub(crate) const fn is_persistable_type(ty: SqlType) -> bool {
     | SqlType::Raw
     | SqlType::Blob
     | SqlType::Clob
+    | SqlType::AnyArray
     | SqlType::Unknown => true,
     ty if ty.is_array() && !matches!(ty, SqlType::Int2Vector | SqlType::OidVector) => {
       matches!(
@@ -159,9 +161,6 @@ pub(crate) const fn is_persistable_type(ty: SqlType) -> bool {
 }
 /// Coerces one value to the storage representation of `col`.
 pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult<OwnedDatum> {
-  if value.is_null() {
-    return Ok(OwnedDatum::Null);
-  }
   if !is_persistable_type(col.pg_type) {
     return Err(pg_error(
       SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -170,6 +169,9 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
         col.pg_type.name()
       ),
     ));
+  }
+  if value.is_null() {
+    return Ok(OwnedDatum::Null);
   }
   if col.pg_type == SqlType::AnyArray {
     return match value {
@@ -272,9 +274,7 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
     {
       return Err(pg_error(
         SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
-        format!(
-          "value too long for type character({width})"
-        ),
+        format!("value too long for type character({width})"),
       ));
     }
     return Ok(OwnedDatum::Text(trimmed.into()));
@@ -291,11 +291,14 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
         .as_str()
         .trim_ascii()
         .parse::<SqlDecimal>()
-        .map(|parsed| OwnedDatum::Numeric(parsed))
+        .map(OwnedDatum::Numeric)
         .map_err(|_| {
           pg_error(
             SQLSTATE_INVALID_PARAMETER_VALUE,
-            format!("invalid input syntax for type numeric: \"{}\"", text.as_str()),
+            format!(
+              "invalid input syntax for type numeric: \"{}\"",
+              text.as_str()
+            ),
           )
         })?;
       return Ok(numeric);
@@ -336,20 +339,20 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
       OwnedDatum::Int2(value) => u64::try_from(*value).map_err(|_| reg_range_error(col.pg_type))?,
       OwnedDatum::Int4(value) => u64::try_from(*value).map_err(|_| reg_range_error(col.pg_type))?,
       OwnedDatum::Int8(value) => u64::try_from(*value).map_err(|_| reg_range_error(col.pg_type))?,
-      OwnedDatum::Text(text) => text
-        .as_str()
-        .trim_ascii()
-        .parse::<u64>()
-        .map_err(|_| {
-          pg_error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
-            format!("invalid input syntax for type {}: \"{}\"", col.pg_type.name(), text.as_str()),
-          )
-        })?,
+      OwnedDatum::Text(text) => text.as_str().trim_ascii().parse::<u64>().map_err(|_| {
+        pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          format!(
+            "invalid input syntax for type {}: \"{}\"",
+            col.pg_type.name(),
+            text.as_str()
+          ),
+        )
+      })?,
       _ => return Ok(value),
     };
     return u32::try_from(raw)
-      .map(|oid| OwnedDatum::Oid(oid))
+      .map(OwnedDatum::Oid)
       .map_err(|_| reg_range_error(col.pg_type));
   }
   if col.pg_type == SqlType::Xid8 {
@@ -358,55 +361,52 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
       OwnedDatum::Uint4(value) => u64::from(*value),
       OwnedDatum::Uint2(value) => u64::from(*value),
       OwnedDatum::Uint1(value) => u64::from(*value),
-      OwnedDatum::Int8(value) => u64::try_from(*value).map_err(|_| reg_range_error(SqlType::Xid8))?,
-      OwnedDatum::Int4(value) => u64::try_from(*value).map_err(|_| reg_range_error(SqlType::Xid8))?,
-      OwnedDatum::Int2(value) => u64::try_from(*value).map_err(|_| reg_range_error(SqlType::Xid8))?,
-      OwnedDatum::Int1(value) => u64::try_from(*value).map_err(|_| reg_range_error(SqlType::Xid8))?,
-      OwnedDatum::Text(text) => text
-        .as_str()
-        .trim_ascii()
-        .parse::<u64>()
-        .map_err(|_| {
-          pg_error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
-            format!("invalid input syntax for type xid8: \"{}\"", text.as_str()),
-          )
-        })?,
+      OwnedDatum::Int8(value) => {
+        u64::try_from(*value).map_err(|_| reg_range_error(SqlType::Xid8))?
+      }
+      OwnedDatum::Int4(value) => {
+        u64::try_from(*value).map_err(|_| reg_range_error(SqlType::Xid8))?
+      }
+      OwnedDatum::Int2(value) => {
+        u64::try_from(*value).map_err(|_| reg_range_error(SqlType::Xid8))?
+      }
+      OwnedDatum::Int1(value) => {
+        u64::try_from(*value).map_err(|_| reg_range_error(SqlType::Xid8))?
+      }
+      OwnedDatum::Text(text) => text.as_str().trim_ascii().parse::<u64>().map_err(|_| {
+        pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          format!("invalid input syntax for type xid8: \"{}\"", text.as_str()),
+        )
+      })?,
       _ => return Ok(value),
     };
     return Ok(OwnedDatum::Uint8(raw));
   }
   if matches!(col.pg_type, SqlType::BinaryFloat | SqlType::BinaryDouble) {
-    if matches!(
-      col.pg_type,
-      SqlType::BinaryFloat
-    ) && let OwnedDatum::Text(text) = &value
+    if matches!(col.pg_type, SqlType::BinaryFloat)
+      && let OwnedDatum::Text(text) = &value
     {
-      let parsed = text
-        .as_str()
-        .trim_ascii()
-        .parse::<f32>()
-        .map_err(|_| {
-          pg_error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
-            format!("invalid input syntax for type real: \"{}\"", text.as_str()),
-          )
-        })?;
+      let parsed = text.as_str().trim_ascii().parse::<f32>().map_err(|_| {
+        pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          format!("invalid input syntax for type real: \"{}\"", text.as_str()),
+        )
+      })?;
       return Ok(OwnedDatum::Float4(parsed));
     }
     if col.pg_type == SqlType::BinaryDouble
       && let OwnedDatum::Text(text) = &value
     {
-      let parsed = text
-        .as_str()
-        .trim_ascii()
-        .parse::<f64>()
-        .map_err(|_| {
-          pg_error(
-            SQLSTATE_INVALID_PARAMETER_VALUE,
-            format!("invalid input syntax for type double precision: \"{}\"", text.as_str()),
-          )
-        })?;
+      let parsed = text.as_str().trim_ascii().parse::<f64>().map_err(|_| {
+        pg_error(
+          SQLSTATE_INVALID_PARAMETER_VALUE,
+          format!(
+            "invalid input syntax for type double precision: \"{}\"",
+            text.as_str()
+          ),
+        )
+      })?;
       return Ok(OwnedDatum::Float8(parsed));
     }
   }
@@ -419,16 +419,12 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
     && !matches!(value, OwnedDatum::Uint8(_))
     && let OwnedDatum::Text(text) = &value
   {
-    let parsed = text
-      .as_str()
-      .trim_ascii()
-      .parse::<u64>()
-      .map_err(|_| {
-        pg_error(
-          SQLSTATE_INVALID_PARAMETER_VALUE,
-          format!("invalid input syntax for type set64: \"{}\"", text.as_str()),
-        )
-      })?;
+    let parsed = text.as_str().trim_ascii().parse::<u64>().map_err(|_| {
+      pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        format!("invalid input syntax for type set64: \"{}\"", text.as_str()),
+      )
+    })?;
     return Ok(OwnedDatum::Uint8(parsed));
   }
   if let OwnedDatum::Text(text) = &value
@@ -449,10 +445,7 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
       )),
       Err(err) => Err(pg_error(
         err.sqlstate(),
-        format!(
-          "invalid input for type {}: {err}",
-          col.pg_type.name()
-        ),
+        format!("invalid input for type {}: {err}", col.pg_type.name()),
       )),
     };
   }
@@ -469,7 +462,9 @@ fn reg_range_error(ty: SqlType) -> Box<PgDiag> {
 
 /// Declared `character(n)` width from a PostgreSQL `bpchar` typmod.
 fn bpchar_width(typmod: i32) -> Option<usize> {
-  usize::try_from(typmod.checked_sub(4)?).ok().filter(|width| *width > 0)
+  usize::try_from(typmod.checked_sub(4)?)
+    .ok()
+    .filter(|width| *width > 0)
 }
 
 /// Converts one finite float into a numeric, rejecting non-finite values.
@@ -481,6 +476,45 @@ fn numeric_from_float(value: f64) -> PgResult<OwnedDatum> {
       SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
       format!("numeric value {value} is out of range"),
     )),
+  }
+}
+
+#[cfg(test)]
+mod tests {
+  use super::*;
+
+  #[test]
+  fn cidr_and_anyarray_are_persistable() {
+    assert!(is_persistable_type(SqlType::Cidr));
+    assert!(is_persistable_type(SqlType::AnyArray));
+  }
+
+  #[test]
+  fn persistable_arrays_have_persistable_element_types() {
+    for ty in SqlType::list() {
+      if !ty.is_array() || !is_persistable_type(ty) {
+        continue;
+      }
+      let elem = ty.array_element().expect("array type has element");
+      assert_ne!(elem, SqlType::AnyArray);
+      assert!(
+        is_persistable_type(elem),
+        "persistable array {ty:?} has unsupported element {elem:?}"
+      );
+    }
+  }
+
+  #[test]
+  fn unsupported_families_stay_rejected() {
+    for ty in [
+      SqlType::Point,
+      SqlType::AnyRange,
+      SqlType::Int4Range,
+      SqlType::Int4MultiRange,
+      SqlType::Int2Vector,
+    ] {
+      assert!(!is_persistable_type(ty), "{ty:?} must be rejected");
+    }
   }
 }
 
