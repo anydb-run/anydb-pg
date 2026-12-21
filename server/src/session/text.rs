@@ -83,7 +83,7 @@ pub fn sql_is_batchable(sql: &str) -> bool {
 }
 
 /// Whether `sql` is a `SET LOCAL` statement.
-pub(super) fn is_set_local(sql: &str) -> bool {
+pub(crate) fn is_set_local(sql: &str) -> bool {
   // Keep the common path allocation-free for the zero-alloc execution gate.
   let stripped;
   let text = if sql.contains("--") || sql.contains("/*") {
@@ -97,6 +97,15 @@ pub(super) fn is_set_local(sql: &str) -> bool {
     .get(..9)
     .is_some_and(|head| head.eq_ignore_ascii_case("SET LOCAL"))
     && text.as_bytes().get(9).is_some_and(u8::is_ascii_whitespace)
+}
+
+/// Whether `sql` mentions `set_config` (ASCII case-insensitive), zero-alloc.
+pub(crate) fn contains_set_config(sql: &str) -> bool {
+  const NEEDLE: &[u8] = b"set_config";
+  sql
+    .as_bytes()
+    .windows(NEEDLE.len())
+    .any(|window| window.eq_ignore_ascii_case(NEEDLE))
 }
 
 /// Whether one statement changes a session GUC or transaction-local set.
@@ -137,12 +146,16 @@ pub(super) fn output_syncs_guc(out: &ExecOutput<'_>) -> bool {
 /// is longer than the inline string capacity.
 #[doc(hidden)]
 pub fn prep_upsert(prep: &mut PrepTable, stmt: &str, sql: &str, param_oid_li: &[Oid]) {
+  let syncs_guc = sql_syncs_guc(sql) || contains_set_config(sql);
+  let set_local = syncs_guc && is_set_local(sql);
   match prep.get_mut(stmt) {
     Some(entry) => {
       entry.sql.clear();
       entry.sql.push_str(sql);
       entry.param_oid_li.clear();
       entry.param_oid_li.extend_from_slice(param_oid_li);
+      entry.syncs_guc = syncs_guc;
+      entry.is_set_local = set_local;
     }
     None => {
       prep.insert(
@@ -150,6 +163,8 @@ pub fn prep_upsert(prep: &mut PrepTable, stmt: &str, sql: &str, param_oid_li: &[
         PrepEntry {
           sql: sql.to_owned(),
           param_oid_li: param_oid_li.to_vec(),
+          syncs_guc,
+          is_set_local: set_local,
         },
       );
     }

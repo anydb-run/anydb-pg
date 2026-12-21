@@ -65,6 +65,16 @@ impl Conn {
     self.stream.mark_authenticated();
   }
 
+  /// Synchronously borrows one complete buffered frame without I/O or copying.
+  pub fn try_read_buffered_frame(&mut self) -> Result<Option<Frame<'_>>> {
+    self.stream.try_read_buffered_frame()
+  }
+
+  /// Advances reads until a complete frame is buffered without consuming it.
+  pub async fn wait_buffered_frame(&mut self) -> Result<bool> {
+    self.stream.wait_buffered_frame().await
+  }
+
   /// Reads the next typed frame.
   ///
   /// # Errors

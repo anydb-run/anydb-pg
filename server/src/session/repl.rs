@@ -183,7 +183,12 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         Either::Left(res) => {
           res?;
           let inbound = match self.read_body_bounded(None, false).await? {
-            ReadWait::Frame(tag) => tag,
+            ReadWait::Frame(true) => self.conn.try_read_buffered_frame()?.map(|frame| {
+              self.read_buf.clear();
+              self.read_buf.extend_from_slice(frame.body);
+              frame.tag
+            }),
+            ReadWait::Frame(false) => None,
             ReadWait::Deadline | ReadWait::Abort => {
               let _ = stream.finish(abort).await;
               return Ok(Control::Close);

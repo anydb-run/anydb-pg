@@ -255,10 +255,7 @@ fn decode_prep(
     }
     table.insert(
       LocalHipStr::from(name.to_owned()),
-      PrepEntry {
-        sql: sql.to_owned(),
-        param_oid_li,
-      },
+      PrepEntry::new(sql.to_owned(), param_oid_li),
     );
   }
   Ok(Some(Box::new(table)))

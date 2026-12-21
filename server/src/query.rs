@@ -12,6 +12,8 @@ use anydb_pg_parser::{Lexer, Tag, TokenKind};
 use hipstr::LocalHipStr;
 use ihash::HashMap;
 
+use crate::session::text::{contains_set_config, is_set_local, sql_syncs_guc};
+
 /// One top-level statement of a simple query.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Fragment<'a> {
@@ -139,6 +141,25 @@ pub struct PrepEntry {
   pub sql: String,
   /// Parameter type OIDs supplied by `Parse`.
   pub param_oid_li: Vec<Oid>,
+  /// Cached verdict: whether executing this statement can mutate session GUCs or timeouts.
+  pub syncs_guc: bool,
+  /// Cached verdict: whether this statement is `SET LOCAL`.
+  pub is_set_local: bool,
+}
+
+impl PrepEntry {
+  /// Builds a prepared statement entry with precomputed GUC and `SET LOCAL` flags.
+  #[must_use]
+  pub fn new(sql: String, param_oid_li: Vec<Oid>) -> Self {
+    let syncs_guc = sql_syncs_guc(&sql) || contains_set_config(&sql);
+    let is_set_local = syncs_guc && is_set_local(&sql);
+    Self {
+      sql,
+      param_oid_li,
+      syncs_guc,
+      is_set_local,
+    }
+  }
 }
 
 /// Prepared statements of one session, keyed by the wire name.

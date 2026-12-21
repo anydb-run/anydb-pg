@@ -45,6 +45,7 @@ pgext = ["anydb_plugin/pgext"]
 hio = { workspace = true, default-features = false, features = [
   "chan",
   "fs",
+  "net",
   "sync",
   "mesh"
 ] }

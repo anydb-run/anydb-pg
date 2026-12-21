@@ -2,6 +2,7 @@
 
 use core::{
   future::{Future, pending},
+  num::NonZeroU16,
   result::Result as CoreResult,
   time::Duration,
 };
@@ -24,6 +25,7 @@ use hio::{
   chan::{
     AsyncRx, AsyncTx, MAsyncRx, MAsyncTx, Mux, OneshotTx, RecvErr, TryRecvErr, mpmc, mpsc, spsc,
   },
+  net::NetBufPoolCfg,
   rt::{PlatWake, tuning::CoreState},
   select, spawn_local,
   time::{sleep, timeout},
@@ -161,6 +163,19 @@ type DoneMux = Mux<spsc::Ring<()>>;
 type ReportedWake = Option<(PlatWake, CoreState, EndpointTx, SummaryTx)>;
 /// Shutdown receiver paired with a `CloseHandle`.
 type StopRx = MAsyncRx<mpmc::Null>;
+
+/// Managed receive buffer count per SQL worker core.
+pub const SQL_WORKER_NET_BUF_CAP: NonZeroU16 = match NonZeroU16::new(256) {
+  Some(cap) => cap,
+  None => NonZeroU16::MIN,
+};
+
+/// Builds the enlarged per-core receive buffer pool for SQL worker cores.
+#[inline]
+#[must_use]
+pub const fn sql_worker_net_buf_pool_cfg() -> NetBufPoolCfg {
+  NetBufPoolCfg::new().with_driver_buf_cap(SQL_WORKER_NET_BUF_CAP)
+}
 
 /// Resolves the optional SQL-core busy-poll budget from `ANYDB_BUSY_POLL_US`.
 fn sql_poll_mode_from_env() -> PollMode {
@@ -374,6 +389,7 @@ where
   let tso_slot_li = route_installers(tso_installer_li, "tso mesh")?;
   let region_slot_li = route_installers(region_installer_li, "region mesh")?;
   let sql_poll_mode = sql_poll_mode_from_env();
+  let sql_buf_cfg = sql_worker_net_buf_pool_cfg();
   let result = hio::run_each_with(
     core_cnt,
     place,
@@ -381,7 +397,10 @@ where
       if core_idx == 0 {
         builder.poll_mode(PollMode::Interrupt)
       } else {
-        builder.numa_local(true).poll_mode(sql_poll_mode)
+        builder
+          .numa_local(true)
+          .net_buf_pool_cfg(sql_buf_cfg)
+          .poll_mode(sql_poll_mode)
       }
     },
     |ctx| {

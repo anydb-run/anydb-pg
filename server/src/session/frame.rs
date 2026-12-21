@@ -6,8 +6,6 @@ use super::*;
 pub(super) enum BatchEnd {
   /// Finished cleanly with the last frame's control directive.
   Done(Control),
-  /// A buffered `Terminate` frame ended the batch.
-  Terminate,
   /// Peer closed the stream while draining buffered batch frames.
   Eof,
   /// Cancel or shutdown fired while draining buffered batch frames.
@@ -23,14 +21,41 @@ fn is_extended_batch_tag(tag: u8) -> bool {
   matches!(tag, b'P' | b'B' | b'D' | b'E' | b'C')
 }
 
+/// Outcome of a zero-copy `Bind` borrow before sending the reply.
+enum BindAction {
+  Complete,
+  Fallback(u8),
+  Error(Box<PgDiag>),
+}
+
+/// Extracted non-`Bind` frame metadata released before async dispatch.
+enum FastFrame {
+  Execute {
+    portal: LocalHipStr<'static>,
+    max_row: u32,
+  },
+  Describe {
+    target: StatementOrPortal,
+    name: LocalHipStr<'static>,
+  },
+  Close {
+    target: StatementOrPortal,
+    name: LocalHipStr<'static>,
+  },
+  Sync,
+  Flush,
+  Terminate,
+  Fallback(u8),
+  ParseErr(u8, PgDiag),
+}
+
 impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Serves one frame and coalesces already-buffered extended-protocol frames
   /// (`Parse` / `Bind` / `Describe` / `Execute` / `Close` through `Sync` / `Flush`)
-  /// under one wire metering cycle.
-  pub(super) async fn serve_wire_batch(&mut self, first_tag: u8) -> Result<BatchEnd> {
-    let mut cur_tag = first_tag;
+  /// under one wire metering cycle without copying buffered frames.
+  pub(super) async fn serve_wire_batch(&mut self) -> Result<BatchEnd> {
     loop {
-      let control = self.serve_frame(cur_tag).await?;
+      let (cur_tag, control) = self.serve_buffered_frame().await?;
       if !matches!(control, Control::Continue)
         || !is_extended_batch_tag(cur_tag)
         || !self.mode.is_coalescing()
@@ -38,13 +63,11 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       {
         return Ok(BatchEnd::Done(control));
       }
-      match self.read_frame().await? {
-        ReadOut::Frame(next_tag) => {
-          if next_tag == b'X' {
-            return Ok(BatchEnd::Terminate);
-          }
-          cur_tag = next_tag;
-        }
+      if self.conn.stream.has_complete_buffered_frame()? {
+        continue;
+      }
+      match self.read_frame(false).await? {
+        ReadOut::Frame => {}
         ReadOut::Eof => return Ok(BatchEnd::Eof),
         ReadOut::Abort => return Ok(BatchEnd::Abort),
         ReadOut::Deadline(kind) => return Ok(BatchEnd::Deadline(kind)),
@@ -52,17 +75,223 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     }
   }
 
-  /// Handles one decoded frame plus its notification flush.
+  /// Serves one already-buffered frame directly from the transport receive window
+  /// on extended-protocol hot paths, copying only cold/complex frames into `read_buf`.
+  async fn serve_buffered_frame(&mut self) -> Result<(u8, Control)> {
+    if self.mode.skip_until_sync() {
+      let next = {
+        let Some(frame) = self.conn.try_read_buffered_frame()? else {
+          return Ok((0, Control::Continue));
+        };
+        let tag = frame.tag;
+        match tag {
+          b'S' | b'H' | b'X' => match encode::parse_fe_body(tag, frame.body, AuthKind::Password) {
+            Ok(FeMessage::Sync) => (tag, FastFrame::Sync),
+            Ok(FeMessage::Flush) => (tag, FastFrame::Flush),
+            Ok(FeMessage::Terminate) => (tag, FastFrame::Terminate),
+            Ok(_) => (
+              tag,
+              FastFrame::ParseErr(
+                tag,
+                PgDiag::new(SQLSTATE_PROTOCOL_VIOLATION, "unexpected frontend message"),
+              ),
+            ),
+            Err(err) => (tag, FastFrame::ParseErr(tag, err.diag())),
+          },
+          _ => return Ok((tag, Control::Continue)),
+        }
+      };
+      let (tag, fast) = next;
+      let control = match fast {
+        FastFrame::Sync => self.do_sync().await?,
+        FastFrame::Flush => pinned(|| self.flush_frame()).await?,
+        FastFrame::Terminate => Control::Close,
+        FastFrame::ParseErr(t, diag) => pinned(|| self.fail_frame(t, diag)).await?,
+        _ => Control::Continue,
+      };
+      return Ok((tag, self.finish_frame(control).await?));
+    }
+
+    if self.mode.copy_in_extended().is_none() && self.conn.stream.peek_buffered_tag() == Some(b'B') {
+      if let Control::Close = self.begin_pipeline().await? {
+        let _ = self.conn.try_read_buffered_frame()?;
+        return Ok((b'B', self.finish_frame(Control::Close).await?));
+      }
+      self.mode.enter_pipeline();
+      if self.mode.skip_until_sync() {
+        let _ = self.conn.try_read_buffered_frame()?;
+        return Ok((b'B', self.finish_frame(Control::Continue).await?));
+      }
+      let action = self.bind_buffered_frame().await?;
+      let control = match action {
+        BindAction::Complete => {
+          encode::send_be(&mut self.conn, &BeMessage::BindComplete)?;
+          Control::Continue
+        }
+        BindAction::Fallback(tag) => self.serve_frame(tag).await?,
+        BindAction::Error(diag) => pinned(|| self.pipeline_error(diag)).await?,
+      };
+      return Ok((b'B', self.finish_frame(control).await?));
+    }
+
+    let (tag, fast) = {
+      let Self { conn, read_buf, .. } = self;
+      let Some(frame) = conn.try_read_buffered_frame()? else {
+        return Ok((0, Control::Continue));
+      };
+      let tag = frame.tag;
+      let parsed = if self.mode.copy_in_extended().is_some() {
+        read_buf.clear();
+        read_buf.extend_from_slice(frame.body);
+        FastFrame::Fallback(tag)
+      } else {
+        match tag {
+          b'E' | b'S' | b'D' | b'C' | b'H' | b'X' => {
+            match encode::parse_fe_body(tag, frame.body, AuthKind::Password) {
+              Ok(FeMessage::Execute(execute)) => FastFrame::Execute {
+                portal: LocalHipStr::from(execute.portal),
+                max_row: execute.max_row,
+              },
+              Ok(FeMessage::Sync) => FastFrame::Sync,
+              Ok(FeMessage::Describe(describe)) => FastFrame::Describe {
+                target: describe.target,
+                name: LocalHipStr::from(describe.name),
+              },
+              Ok(FeMessage::Close(close)) => FastFrame::Close {
+                target: close.target,
+                name: LocalHipStr::from(close.name),
+              },
+              Ok(FeMessage::Flush) => FastFrame::Flush,
+              Ok(FeMessage::Terminate) => FastFrame::Terminate,
+              Ok(_) => {
+                read_buf.clear();
+                read_buf.extend_from_slice(frame.body);
+                FastFrame::Fallback(tag)
+              }
+              Err(err) => FastFrame::ParseErr(tag, err.diag()),
+            }
+          }
+          _ => {
+            read_buf.clear();
+            read_buf.extend_from_slice(frame.body);
+            FastFrame::Fallback(tag)
+          }
+        }
+      };
+      (tag, parsed)
+    };
+
+    let control = match fast {
+      FastFrame::Execute { portal, max_row } => {
+        if let Control::Close = self.begin_pipeline().await? {
+          Control::Close
+        } else {
+          self.mode.enter_pipeline();
+          self.do_execute(portal.as_str(), max_row).await?
+        }
+      }
+      FastFrame::Sync => self.do_sync().await?,
+      FastFrame::Describe { target, name } => {
+        if let Control::Close = self.begin_pipeline().await? {
+          Control::Close
+        } else {
+          self.mode.enter_pipeline();
+          self.do_describe(target, name.as_str()).await?
+        }
+      }
+      FastFrame::Close { target, name } => {
+        pinned(|| self.do_close_frame(target, name.as_str())).await?
+      }
+      FastFrame::Flush => pinned(|| self.flush_frame()).await?,
+      FastFrame::Terminate => Control::Close,
+      FastFrame::ParseErr(t, diag) => pinned(|| self.fail_frame(t, diag)).await?,
+      FastFrame::Fallback(t) => self.serve_frame(t).await?,
+    };
+    Ok((tag, self.finish_frame(control).await?))
+  }
+
+  /// Borrows a buffered `Bind` frame straight from the transport window and runs `session.bind`.
+  async fn bind_buffered_frame(&mut self) -> Result<BindAction> {
+    let Self {
+      conn,
+      session,
+      portal_stmt,
+      unnamed_portal_stmt,
+      pending_parse,
+      read_buf,
+      ..
+    } = self;
+    let Some(frame) = conn.try_read_buffered_frame()? else {
+      return Ok(BindAction::Error(Box::new(PgDiag::new(
+        SQLSTATE_PROTOCOL_VIOLATION,
+        "missing buffered bind frame",
+      ))));
+    };
+    match encode::parse_fe_body(frame.tag, frame.body, AuthKind::Password) {
+      Ok(FeMessage::Bind(bind)) => {
+        let parts = bind.parts();
+        if !pending_parse.is_empty() && pending_parse.contains(parts.statement) {
+          read_buf.clear();
+          read_buf.extend_from_slice(frame.body);
+          return Ok(BindAction::Fallback(frame.tag));
+        }
+        let has_slot = if parts.portal.is_empty() {
+          unnamed_portal_stmt.is_some()
+        } else {
+          portal_stmt.contains_key(parts.portal)
+        };
+        let active_cnt = portal_stmt.len() + usize::from(unnamed_portal_stmt.is_some());
+        if active_cnt >= PORTAL_LIMIT && !has_slot {
+          return Ok(BindAction::Error(Box::new(PgDiag::new(
+            "54000",
+            "too many portals in this session",
+          ))));
+        }
+        let req = BindReq {
+          portal: parts.portal,
+          stmt: parts.statement,
+          param_format_li: parts.param_format_li,
+          param_val_li: parts.param_li,
+          result_format_li: parts.result_format_li,
+        };
+        match session.bind(req).await {
+          Ok(()) => {
+            if parts.portal.is_empty() {
+              *unnamed_portal_stmt = Some(LocalHipStr::from(parts.statement));
+            } else {
+              match portal_stmt.get_mut(parts.portal) {
+                Some(bound) => *bound = LocalHipStr::from(parts.statement),
+                None => {
+                  portal_stmt.insert(
+                    LocalHipStr::from(parts.portal),
+                    LocalHipStr::from(parts.statement),
+                  );
+                }
+              }
+            }
+            Ok(BindAction::Complete)
+          }
+          Err(diag) => Ok(BindAction::Error(diag)),
+        }
+      }
+      Ok(_) => Ok(BindAction::Error(Box::new(PgDiag::new(
+        SQLSTATE_PROTOCOL_VIOLATION,
+        "unexpected frontend message",
+      )))),
+      Err(err) => Ok(BindAction::Error(Box::new(err.diag()))),
+    }
+  }
+
+  /// Dispatches one copied frame currently stored in `read_buf` without outer `Box::pin`.
   pub(super) async fn serve_frame(&mut self, tag: u8) -> Result<Control> {
     let payload = take(&mut self.read_buf);
-    let outcome = pinned(|| self.serve_payload_bytes(tag, &payload)).await;
+    let outcome = self.dispatch_frame_bytes(tag, &payload).await;
     self.read_buf = payload;
     outcome
   }
 
-  /// Parses, dispatches, emits notifications, and flushes one frame.
-  async fn serve_payload_bytes(&mut self, tag: u8, payload: &[u8]) -> Result<Control> {
-    let control = self.dispatch_frame_bytes(tag, payload).await?;
+  /// Emits pending notifications and flushes according to pipeline coalescing.
+  async fn finish_frame(&mut self, control: Control) -> Result<Control> {
     let notified = self.send_notification_li()?;
     // A pipeline accumulates every response until `Sync`, `Flush` or the
     // write threshold, so a multi-statement batch leaves in one write. Sync

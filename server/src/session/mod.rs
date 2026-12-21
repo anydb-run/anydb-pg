@@ -81,8 +81,10 @@ pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
   prep: PrepTable,
   /// Restored statements the executor has not parsed again yet.
   pending_parse: HashSet<LocalHipStr<'static>>,
-  /// Portal-to-statement bindings used when describing utility statements.
+  /// Portal-to-statement bindings for named portals.
   portal_stmt: HashMap<LocalHipStr<'static>, LocalHipStr<'static>>,
+  /// Statement bound to the unnamed portal `""`, avoiding hash lookups on hot paths.
+  unnamed_portal_stmt: Option<LocalHipStr<'static>>,
   /// Current transaction state.
   txn: TransactionStatus,
   /// Front-end protocol mode.
@@ -121,7 +123,7 @@ use frame::BatchEnd;
 use seed::{ActiveCancel, Control, LoopEnd, ReadOut, ReadWait, RunEnd, SessionSeed, pinned};
 use text::{
   PREP_CAP, is_set_local, output_syncs_guc, prep_upsert, send_field_list, send_show_description,
-  show_setting_key, sql_is_batchable, sql_syncs_guc,
+  show_setting_key, sql_is_batchable,
 };
 use wire_mode::WireMode;
 
@@ -219,6 +221,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       prep,
       pending_parse,
       portal_stmt: HashMap::default(),
+      unnamed_portal_stmt: None,
       txn: TransactionStatus::Idle,
       mode: WireMode::Idle,
       last_activity: Instant::now(),
@@ -307,6 +310,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
 
   /// Drives the message loop and reports how it ended.
   async fn run_loop(&mut self) -> Result<LoopEnd> {
+    let mut already_ready = false;
     loop {
       if self.mode.is_idle()
         && self.txn == TransactionStatus::Idle
@@ -346,7 +350,10 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
             let _ = self.conn.flush().await;
             return Ok(LoopEnd::Closed);
           }
-          Some(Either::Left(res)) => res?,
+          Some(Either::Left(res)) => {
+            res?;
+            already_ready = true;
+          }
           Some(Either::Right(Either::Right(()))) => {
             // The driver shutdown token fired: leave through the idle exit so
             // `finish_idle` reports `FATAL 57P01` instead of dropping the
@@ -412,7 +419,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           )
           .await
           {
-            Either::Left(Ok(Ok(()))) => {}
+            Either::Left(Ok(Ok(()))) => {
+              already_ready = true;
+            }
             Either::Left(Ok(Err(err))) => return Err(err.into()),
             Either::Left(Err(_)) => {
               // A cancelled readiness poll keeps a transient driver reference on
@@ -438,17 +447,11 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         }
       }
 
-      match self.read_frame().await? {
-        ReadOut::Frame(tag) => {
+      match self.read_frame(already_ready).await? {
+        ReadOut::Frame => {
+          already_ready = false;
           self.resumed = false;
-          let batch_end =
-            if tag == b'X' || (self.mode.skip_until_sync() && matches!(tag, b'S' | b'H')) {
-              BatchEnd::Done(self.serve_frame(tag).await?)
-            } else if self.mode.skip_until_sync() {
-              BatchEnd::Done(Control::Continue)
-            } else {
-              self.serve_wire_batch(tag).await?
-            };
+          let batch_end = self.serve_wire_batch().await?;
           // Idle-in-transaction time is measured from the end of the response,
           // not from the moment the request arrived. Skip the clock read when
           // neither idle timeout is configured.
@@ -461,7 +464,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           }
           match batch_end {
             BatchEnd::Done(Control::Continue | Control::StopBatch) => {}
-            BatchEnd::Done(Control::Close) | BatchEnd::Terminate | BatchEnd::Eof => {
+            BatchEnd::Done(Control::Close) | BatchEnd::Eof => {
               return Ok(LoopEnd::Closed);
             }
             BatchEnd::Abort => {
@@ -512,8 +515,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     self.session.is_terminated() || self.shutting_down.get() || self.driver_abort.is_aborted()
   }
 
-  /// Reads the next frame, applying the deadlines and the abort token.
-  async fn read_frame(&mut self) -> Result<ReadOut> {
+  /// Reads until a complete frame is buffered, applying deadlines and abort.
+  async fn read_frame(&mut self, already_ready: bool) -> Result<ReadOut> {
+    let mut ready = already_ready;
     loop {
       let abort = self.cancel.token.clone();
       if abort.is_aborted() {
@@ -525,9 +529,9 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       }
       let out = if self.txn == TransactionStatus::Idle {
         let deadline = self.timeout.idle_session_deadline(self.last_activity);
-        match self.read_bounded(deadline, &abort).await? {
-          ReadWait::Frame(Some(tag)) => ReadOut::Frame(tag),
-          ReadWait::Frame(None) => ReadOut::Eof,
+        match self.read_bounded(deadline, &abort, ready).await? {
+          ReadWait::Frame(true) => ReadOut::Frame,
+          ReadWait::Frame(false) => ReadOut::Eof,
           ReadWait::Deadline => ReadOut::Deadline(TimeoutKind::IdleSession),
           ReadWait::Abort => ReadOut::Abort,
         }
@@ -537,13 +541,14 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           Some((deadline, kind)) => (Some(deadline), Some(kind)),
           None => (None, None),
         };
-        match self.read_bounded(deadline, &abort).await? {
-          ReadWait::Frame(Some(tag)) => ReadOut::Frame(tag),
-          ReadWait::Frame(None) => ReadOut::Eof,
+        match self.read_bounded(deadline, &abort, ready).await? {
+          ReadWait::Frame(true) => ReadOut::Frame,
+          ReadWait::Frame(false) => ReadOut::Eof,
           ReadWait::Deadline => ReadOut::Deadline(kind.unwrap_or(TimeoutKind::IdleInTransaction)),
           ReadWait::Abort => ReadOut::Abort,
         }
       };
+      ready = false;
       if matches!(out, ReadOut::Abort) && !self.abort_closes() {
         // A late cancel raced the readiness wait: disarm it and keep waiting
         // so the client keeps its connection.
@@ -563,55 +568,62 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     &mut self,
     deadline: Option<Instant>,
     abort: &AbortToken,
+    already_ready: bool,
   ) -> Result<ReadWait> {
-    let driver_abort = self.driver_abort.clone();
-    match deadline {
-      Some(deadline) => {
-        // A deadline that already passed must not wait for another readiness
-        // event before the timeout fires.
-        if deadline <= Instant::now() {
-          return Ok(ReadWait::Deadline);
-        }
-        match select(
-          self.conn.wait_readable(),
-          select(
-            abort.aborted(),
-            select(sleep_until(deadline), driver_abort.aborted()),
-          ),
-        )
-        .await
-        {
-          Either::Left(res) => res?,
-          Either::Right(Either::Left(())) => return Ok(ReadWait::Abort),
-          Either::Right(Either::Right(Either::Left(()))) => return Ok(ReadWait::Deadline),
-          Either::Right(Either::Right(Either::Right(()))) => {
-            self.registry.abort(self.pid);
-            return Ok(ReadWait::Abort);
+    let skip_poll = already_ready
+      || self.conn.stream.has_buffered_input()
+      || (deadline.is_none()
+        && self.conn.stream.supports_managed_read()
+        && self.conn.stream.cfg().idle_timeout.is_none());
+    if !skip_poll {
+      let driver_abort = self.driver_abort.clone();
+      match deadline {
+        Some(deadline) => {
+          // A deadline that already passed must not wait for another readiness
+          // event before the timeout fires.
+          if deadline <= Instant::now() {
+            return Ok(ReadWait::Deadline);
+          }
+          match select(
+            self.conn.wait_readable(),
+            select(
+              abort.aborted(),
+              select(sleep_until(deadline), driver_abort.aborted()),
+            ),
+          )
+          .await
+          {
+            Either::Left(res) => res?,
+            Either::Right(Either::Left(())) => return Ok(ReadWait::Abort),
+            Either::Right(Either::Right(Either::Left(()))) => return Ok(ReadWait::Deadline),
+            Either::Right(Either::Right(Either::Right(()))) => {
+              self.registry.abort(self.pid);
+              return Ok(ReadWait::Abort);
+            }
           }
         }
-      }
-      None => {
-        match select(
-          self.conn.wait_readable(),
-          select(abort.aborted(), driver_abort.aborted()),
-        )
-        .await
-        {
-          Either::Left(res) => res?,
-          Either::Right(Either::Left(())) => return Ok(ReadWait::Abort),
-          Either::Right(Either::Right(())) => {
-            self.registry.abort(self.pid);
-            return Ok(ReadWait::Abort);
+        None => {
+          match select(
+            self.conn.wait_readable(),
+            select(abort.aborted(), driver_abort.aborted()),
+          )
+          .await
+          {
+            Either::Left(res) => res?,
+            Either::Right(Either::Left(())) => return Ok(ReadWait::Abort),
+            Either::Right(Either::Right(())) => {
+              self.registry.abort(self.pid);
+              return Ok(ReadWait::Abort);
+            }
           }
         }
       }
     }
-    // The readiness wait is over; finish the frame while still observing the
-    // stop conditions in case the peer stalls inside the frame.
+    // Finish buffering the frame while still observing stop conditions.
     self.read_body_bounded(deadline, true).await
   }
 
-  /// Completes one ready frame body while racing the stop conditions.
+  /// Completes buffering one frame while racing the stop conditions.
   ///
   /// `ignore_plain_cancel` keeps a statement-scoped cancel from dropping an
   /// in-flight transfer: the cancel token is re-armed and the same read future
@@ -624,7 +636,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   ) -> Result<ReadWait> {
     let Self {
       conn,
-      read_buf,
       session,
       registry,
       cancel,
@@ -636,12 +647,12 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       ..
     } = self;
     let (pid, conn_epoch, proto_ver) = (*pid, *conn_epoch, *proto_ver);
-    let mut body = pin!(encode::read_payload_ready_into(conn, read_buf));
+    let mut body = pin!(conn.wait_buffered_frame());
     loop {
       let token = cancel.token.clone();
       let stop = pin!(race_body_stop(&token, driver_abort, deadline));
       match select(body.as_mut(), stop).await {
-        Either::Left(res) => return res.map(ReadWait::Frame),
+        Either::Left(res) => return Ok(ReadWait::Frame(res?)),
         Either::Right(BodyStop::Deadline) => return Ok(ReadWait::Deadline),
         Either::Right(BodyStop::Abort) => {
           if driver_abort.is_aborted() {

@@ -22,12 +22,6 @@ pub async fn read_payload_into(conn: &mut Conn, dst: &mut Vec<u8>) -> Result<Opt
   Ok(copy_frame_into(frame, dst))
 }
 
-/// Completes one ready read into `dst`, reusing its allocation across frames.
-pub async fn read_payload_ready_into(conn: &mut Conn, dst: &mut Vec<u8>) -> Result<Option<u8>> {
-  let frame = conn.read_frame_ready().await?;
-  Ok(copy_frame_into(frame, dst))
-}
-
 /// Copies a borrowed frame's body into `dst`, returning its tag byte.
 #[inline]
 fn copy_frame_into(frame: Option<Frame<'_>>, dst: &mut Vec<u8>) -> Option<u8> {

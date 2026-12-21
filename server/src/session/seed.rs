@@ -100,8 +100,8 @@ pub enum RunEnd {
 
 /// One guarded read result.
 pub(super) enum ReadOut {
-  /// A complete frame whose payload sits in `read_buf`.
-  Frame(u8),
+  /// At least one complete frame is buffered in `conn.stream`.
+  Frame,
   /// Clean end of stream.
   Eof,
   /// A session deadline expired.
@@ -112,8 +112,8 @@ pub(super) enum ReadOut {
 
 /// Result of one bounded read before the idle/transaction classification.
 pub(super) enum ReadWait {
-  /// One frame tag, or a clean end of stream; body is in `read_buf`.
-  Frame(Option<u8>),
+  /// `true` when a complete frame is buffered, or `false` on clean end of stream.
+  Frame(bool),
   /// The read deadline expired.
   Deadline,
   /// The abort token fired.

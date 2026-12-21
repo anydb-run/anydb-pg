@@ -17,12 +17,31 @@ fn sample_prep() -> PrepTable {
   let mut prep = PrepTable::default();
   prep.insert(
     "s1".into(),
-    PrepEntry {
-      sql: "select $1".to_owned(),
-      param_oid_li: vec![Oid::new(23)],
-    },
+    PrepEntry::new("select $1".to_owned(), vec![Oid::new(23)]),
   );
   prep
+}
+
+#[test]
+fn prep_entry_caches_guc_and_set_local_flags() {
+  let plain = PrepEntry::new("SELECT v FROM t WHERE id = $1".to_owned(), vec![Oid::new(23)]);
+  assert!(!plain.syncs_guc);
+  assert!(!plain.is_set_local);
+
+  let set_stmt = PrepEntry::new("SET work_mem = '4MB'".to_owned(), vec![]);
+  assert!(set_stmt.syncs_guc);
+  assert!(!set_stmt.is_set_local);
+
+  let set_local = PrepEntry::new("SET LOCAL statement_timeout = 100".to_owned(), vec![]);
+  assert!(set_local.syncs_guc);
+  assert!(set_local.is_set_local);
+
+  let set_cfg = PrepEntry::new(
+    "SELECT set_config('statement_timeout', '50', true)".to_owned(),
+    vec![],
+  );
+  assert!(set_cfg.syncs_guc);
+  assert!(!set_cfg.is_set_local);
 }
 
 #[test]

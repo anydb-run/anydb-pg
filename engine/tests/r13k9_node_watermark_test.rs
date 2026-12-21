@@ -544,3 +544,41 @@ fn heartbeat_lease_propagates_to_worker_summary_without_publish_snapshot() -> Ru
     Ok(())
   })
 }
+
+#[test]
+fn sql_worker_core_configures_256_net_buf_pool_cap() -> RuntimeResult<()> {
+  let cfg = AnyDbConfig {
+    node_id: Some(78),
+    worker_core_cnt: 1,
+    ..AnyDbConfig::default()
+  };
+  let plugin_set = PluginSet::new();
+  let (stop_tx, stop_rx) = mpmc::null_async();
+  let (_source_tx, source_rx) = mpmc::bounded_async::<CatalogInvalidation>(4);
+  let _boot_li = run_topology_with_boot::<MockTiKvClient, MockCdcFeed, _, _, _, _>(
+    cfg,
+    TopologyRuntime {
+      plugin_set: &plugin_set,
+      boot: |cfg, _core| async move {
+        let cluster = MockCluster::new();
+        let codec = cluster.codec("anydb")?;
+        let client = MockTiKvClient::new(cluster, codec);
+        EngineCtx::from_backend_with_wake(client, &cfg, 78, Rc::new(MeshLockWake::new()?))
+      },
+    },
+    &stop_rx,
+    &source_rx,
+    move |_core, _engine, _invalidation: InvalidationRx| {
+      let stop_tx = stop_tx.clone();
+      async move {
+        let cap = hio::current_net_core().pool().cfg().driver_buf_cap().get();
+        if cap != 256 {
+          return Err(format!("expected SQL worker driver_buf_cap=256, got {cap}"));
+        }
+        drop(stop_tx);
+        Ok(())
+      }
+    },
+  )?;
+  Ok(())
+}

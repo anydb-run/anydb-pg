@@ -288,6 +288,43 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead> PgStream<S> {
     })
   }
 
+  /// Whether the underlying transport exposes a managed zero-copy receive window.
+  #[inline]
+  pub fn supports_managed_read(&self) -> bool {
+    self.inner.supports_managed_read()
+  }
+
+  /// First unread byte in either the staging block or the managed window.
+  #[inline]
+  pub fn peek_buffered_tag(&self) -> Option<u8> {
+    self.inner.peek_buffered_tag()
+  }
+
+  /// Whether at least one complete frame sits in the staging block or managed window.
+  #[inline]
+  pub fn has_complete_buffered_frame(&self) -> Result<bool> {
+    self.inner.has_complete_buffered_frame().map_err(map_err)
+  }
+
+  /// Synchronously borrows one complete buffered frame without I/O or copying.
+  pub fn try_read_buffered_frame(&mut self) -> Result<Option<Frame<'_>>> {
+    self
+      .inner
+      .try_read_buffered_frame()
+      .map(|frame| {
+        frame.map(|frame| Frame {
+          tag: frame.tag,
+          body: frame.body,
+        })
+      })
+      .map_err(map_err)
+  }
+
+  /// Advances reads until a complete frame is buffered without consuming it.
+  pub async fn wait_buffered_frame(&mut self) -> Result<bool> {
+    self.inner.wait_buffered_frame().await.map_err(map_err)
+  }
+
   /// Reads the next typed frame, or `None` on a clean end of stream.
   ///
   /// The configured idle deadline wraps only the readiness wait. Once the
