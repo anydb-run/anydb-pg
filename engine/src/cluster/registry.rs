@@ -27,18 +27,12 @@ impl<B: KvClient> EngineCtx<B> {
     self.cluster.session_drop_wake.notify_one();
   }
 
-  /// Updates the query text and state rendered for one local backend.
-  pub(crate) fn mark_session(&self, pid: u32, state: &str, query: &str) {
+  /// Updates backend state and query text by reusing a shared string handle.
+  pub(crate) fn mark_session_rc(&self, pid: u32, state: &str, query: Option<Rc<str>>) {
     if let Some(activity) = self.cluster.activity_map.borrow_mut().get_mut(&pid) {
       activity.state.clear();
       activity.state.push_str(state);
-      activity.query.clear();
-      // Truncate on a UTF-8 boundary without allocating a temporary string.
-      let end = query
-        .char_indices()
-        .nth(ACTIVITY_QUERY_MAX)
-        .map_or(query.len(), |(idx, _)| idx);
-      activity.query.push_str(&query[..end]);
+      activity.query = query;
     }
   }
 

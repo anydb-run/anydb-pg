@@ -127,6 +127,16 @@ pub(super) fn local_has_mode(engine_key: usize, session: u64, key: TableLockKey,
   })
 }
 
+/// Whether this session tracks any durable table locks or deferred weak guards.
+pub(super) fn local_has_durable_guards(engine_key: usize, session: u64) -> bool {
+  TABLE_LOCKS.with(|cell| {
+    cell
+      .borrow()
+      .get(&(engine_key, session))
+      .is_some_and(|state| !state.held.is_empty() || !state.weak_guard_li.is_empty())
+  })
+}
+
 /// Records one acquired mode rank, its generation, and commit upper-bound TSO.
 pub(super) fn local_add_mode(
   engine_key: usize,

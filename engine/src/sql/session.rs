@@ -42,7 +42,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       user_id: auth.user_id,
       application_name: String::new(),
       backend_start: now_us() / 1_000_000,
-      query: String::new(),
+      query: None,
       state: String::from("idle"),
     };
     let cancel = Some(SessionCancel::register(&engine, session_pid, activity));

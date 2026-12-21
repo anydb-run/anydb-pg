@@ -82,7 +82,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let out_col_cnt = col_ty_li.len();
     let col_fmt_li = resolve_col_fmt_li(&col_ty_li, result_fmt_li);
     let time_zone = result_needs_time_zone(&col_ty_li, &col_fmt_li)
-      .then(|| TimeZoneSpec::parse(&self.effective_time_zone()));
+      .then(|| TimeZoneSpec::parse(self.effective_time_zone_str()));
     self.output.col_name_li = Some(name_li);
     self.output.out_flat_buf.clear();
     self.output.out_flat_span_li.clear();
@@ -138,7 +138,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let out_col_cnt = col_ty_li.len();
     let col_fmt_li = resolve_col_fmt_li(&col_ty_li, result_fmt_li);
     let time_zone = result_needs_time_zone(&col_ty_li, &col_fmt_li)
-      .then(|| TimeZoneSpec::parse(&self.effective_time_zone()));
+      .then(|| TimeZoneSpec::parse(self.effective_time_zone_str()));
     self.output.col_name_li = Some(name_li);
     self.output.out_flat_buf.clear();
     self.output.out_flat_span_li.clear();

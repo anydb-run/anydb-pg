@@ -172,6 +172,20 @@ impl AfterTriggerState {
     trigger.initially_deferred
   }
 
+  /// Whether all statement frames, deferred queues, and mode overrides are empty.
+  #[inline]
+  pub(crate) fn is_clean(&self) -> bool {
+    self.query_stack.is_empty()
+      && self.deferred_queue.is_empty()
+      && self.deferred_scope_li.is_empty()
+      && self.scope_index_map.is_empty()
+      && self.deferred_fired.is_empty()
+      && self.fired_undo_li.is_empty()
+      && self.all_override.is_none()
+      && self.name_override.is_empty()
+      && self.savepoint_li.is_empty()
+  }
+
   /// Whether any unfired deferred trigger events remain in this transaction.
   pub(crate) fn has_pending_deferred(&self) -> bool {
     self.deferred_fired.iter().any(|&fired| !fired)

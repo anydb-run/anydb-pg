@@ -47,10 +47,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .plan
       .portal
       .get(portal)
+      .filter(|p| p.active)
       .and_then(|p| p.cache.as_ref())
       .ok_or_else(|| internal("portal cache is missing"))?;
     self.plan.active_portal.replace(None);
-    Ok(cache.to_output(offset, end, suspended))
+    Ok(cache.to_output_no_col_desc(offset, end, suspended))
   }
 
   #[cold]
@@ -148,6 +149,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .plan
         .portal
         .get(portal)
+        .filter(|p| p.active)
         .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
       let prepared = self
         .plan

@@ -153,7 +153,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let eval_effect = Rc::new(RefCell::new(EvalEffect::default()));
     eval_effect
       .borrow_mut()
-      .set_time_zone_name(&self.effective_time_zone());
+      .set_time_zone_name(self.effective_time_zone_str());
     let guc_update_li = Rc::new(RefCell::new(Vec::new()));
     let stream_res = {
       let bridge = BridgeCtx {
@@ -422,7 +422,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
     if needs_rebind {
       pinned(|| self.refresh_prepared_on_bind(stmt)).await?;
     }
-    if !self.plan.portal.contains_key(portal) && self.plan.portal.len() >= PORTAL_CAP {
+    let already_active = self.plan.portal.get(portal).is_some_and(|p| p.active);
+    if !already_active
+      && self.plan.portal.values().filter(|p| p.active).count() >= PORTAL_CAP
+    {
       return Err(pg_error("54000", "too many open portals in this session"));
     }
     let col_cnt = self
@@ -443,6 +446,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .portal
       .get_mut(portal)
       .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
+    bound.active = true;
     bound.stmt.clear();
     bound.stmt.push_str(stmt);
     expand_format_code_li_into(
@@ -482,7 +486,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
     }
     bound.row_off = 0;
     let prev_stream = bound.stream.take();
-    bound.cache = None;
+    let prev_cache = bound.cache.take();
+    if let Some(cache) = prev_cache {
+      self.recycle_output_cache(cache);
+    }
     if let Some(stream) = prev_stream {
       let explicit = stream.explicit;
       let budget = stream.budget;

@@ -121,7 +121,7 @@ pub struct SessionActivity {
   /// Unix seconds when the backend started.
   pub backend_start: i64,
   /// Current or last query text.
-  pub query: String,
+  pub query: Option<Rc<str>>,
   /// Backend state such as `active` or `idle`.
   pub state: String,
 }

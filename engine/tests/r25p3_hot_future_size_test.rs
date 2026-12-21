@@ -300,12 +300,14 @@ fn encode_flat_row_timezone_and_shared_col_meta() -> TestResult {
           })
           .await,
       )?;
+      let desc = sql(session.describe_portal("p_nc").await)?;
+      assert_eq!(desc.len(), 2);
+      assert_eq!(desc[0].name, "id");
+      assert_eq!(desc[1].name, "label");
       let out = sql(session.execute_portal("p_nc", 0, budget, &abort).await)?;
       match out {
         ExecOutput::RowSet(batch) => {
-          assert_eq!(batch.col_li.len(), 2);
-          assert_eq!(batch.col_li[0].name, "id");
-          assert_eq!(batch.col_li[1].name, "label");
+          assert!(batch.col_li.is_empty());
           assert_eq!(batch.row_li.len(), 1);
           assert_eq!(batch.row_li[0][0], Some(&b"1"[..]));
           assert_eq!(batch.row_li[0][1], Some(&b"row1"[..]));

@@ -145,6 +145,8 @@ pub(crate) struct CachedPlanEntry {
   /// Pinned `(table_id, table_version)` pairs of every base table the plan
   /// reads or writes.
   table_ver_li: Vec<(TableId, u64)>,
+  /// Precomputed static table-lock requirements for the weak-lock fast path.
+  table_locks: lock_table::CachedTableLockMeta,
   can_fast_exec: bool,
 }
 
@@ -169,6 +171,7 @@ struct Prepared {
 
 /// One bound portal.
 struct Portal<B: KvClient = TiKvClient> {
+  active: bool,
   stmt: String,
   param_format_li: Vec<FormatCode>,
   param_buf: Vec<u8>,
@@ -181,9 +184,25 @@ struct Portal<B: KvClient = TiKvClient> {
   cache: Option<PortalCache>,
 }
 
+impl<B: KvClient> Portal<B> {
+  /// Clears the portal binding while retaining buffer capacities for reuse.
+  fn clear_keep_cap(&mut self) -> Option<PortalCache> {
+    self.active = false;
+    self.stmt.clear();
+    self.param_format_li.clear();
+    shrink_flat_buf(&mut self.param_buf);
+    self.param_span_li.clear();
+    self.result_format_li.clear();
+    self.row_off = 0;
+    self.stream = None;
+    self.cache.take()
+  }
+}
+
 impl<B: KvClient> Default for Portal<B> {
   fn default() -> Self {
     Self {
+      active: false,
       stmt: String::new(),
       param_format_li: Vec::new(),
       param_buf: Vec::new(),
@@ -226,8 +245,32 @@ impl PortalCache {
     }
   }
 
+  fn clear_keep_cap(&mut self) {
+    self.col_name_li = None;
+    self.col_ty_li = None;
+    self.col_tymod_li = None;
+    self.col_fmt_li.clear();
+    shrink_out_row_li(&mut self.row_li);
+    shrink_flat_buf(&mut self.flat_buf);
+    shrink_flat_span_li(&mut self.flat_span_li);
+    self.flat_row_cnt = 0;
+    self.flat_col_cnt = 0;
+    self.tag.clear();
+    self.copy_out = None;
+    self.copy_in = None;
+  }
+
   fn to_output<'a>(&'a self, start: usize, end: usize, suspended: bool) -> ExecOutput<'a> {
-    render_output_slice(self, start, end, suspended)
+    render_output_slice(self, start, end, suspended, true)
+  }
+
+  fn to_output_no_col_desc<'a>(
+    &'a self,
+    start: usize,
+    end: usize,
+    suspended: bool,
+  ) -> ExecOutput<'a> {
+    render_output_slice(self, start, end, suspended, false)
   }
 }
 
@@ -237,6 +280,7 @@ fn render_output_slice<'a>(
   start: usize,
   end: usize,
   suspended: bool,
+  include_col_desc: bool,
 ) -> ExecOutput<'a> {
   if let Some(copy) = &out.copy_out {
     return ExecOutput::CopyOut(CopyOutStart {
@@ -267,16 +311,20 @@ fn render_output_slice<'a>(
       cmd_tag: Cow::Borrowed(out.tag.as_str()),
     };
   }
-  let col_li = col_name_li
-    .iter()
-    .zip(col_ty_li)
-    .enumerate()
-    .map(|(i, (name, ty))| {
-      let fmt = out.col_fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
-      FieldDescription::new(name, *ty, fmt)
-        .with_type_mod(col_tymod_li.get(i).copied().unwrap_or(-1))
-    })
-    .collect();
+  let col_li = if include_col_desc {
+    col_name_li
+      .iter()
+      .zip(col_ty_li)
+      .enumerate()
+      .map(|(i, (name, ty))| {
+        let fmt = out.col_fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
+        FieldDescription::new(name, *ty, fmt)
+          .with_type_mod(col_tymod_li.get(i).copied().unwrap_or(-1))
+      })
+      .collect()
+  } else {
+    Vec::new()
+  };
   let start = start.min(total);
   let end = end.min(total);
   let row_li = if out.flat_col_cnt > 0 {

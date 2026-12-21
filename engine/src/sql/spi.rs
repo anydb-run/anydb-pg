@@ -19,7 +19,7 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
     self.txn.state == TransactionStatus::Idle
       && self.output.copy_in_state.is_none()
       && self.output.copy_out_stream.is_none()
-      && self.plan.portal.is_empty()
+      && !self.plan.portal.values().any(|p| p.active)
       && !self.engine.tier2.is_listening(self.env.tier2_id)
       && self.plan.cursor.is_empty()
       && !self.plan.has_temp_table
@@ -124,8 +124,17 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
       return Ok(());
     }
     // An implicit pipeline owns the transaction opened by its first statement.
-    // Portals of that pipeline end with it, and a failed pipeline rolls back.
-    self.plan.portal.clear();
+    // Keep the unnamed portal slot so its flat/param buffers are reused across
+    // statements, while clearing its active binding and recycling its cache.
+    self.plan.portal.retain(|name, _| name.is_empty());
+    let recycled = self
+      .plan
+      .portal
+      .get_mut("")
+      .and_then(Portal::clear_keep_cap);
+    if let Some(cache) = recycled {
+      self.recycle_output_cache(cache);
+    }
     self.plan.active_portal.replace(None);
     let commit = commit && self.txn.state != TransactionStatus::FailedTransaction;
     self.end_simple_batch(commit).await
@@ -148,7 +157,9 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
           self.gin_discard();
           self.clear_pending_routine();
           self.txn.notify_buf.rollback();
-          pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
+          if !self.txn.after_trigger.borrow().is_clean() {
+            pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
+          }
           self.restore_local_guc();
           if let Err(rollback_err) =
             pinned(|| self.rollback_plugin_txn(self.txn.simple_batch_budget)).await
@@ -168,7 +179,9 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
           return Err(err);
         }
       }
-      pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
+      if !self.txn.after_trigger.borrow().is_clean() {
+        pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
+      }
       if let Some(txn_rc) = self.txn.shared.as_ref().map(Rc::clone) {
         let dirty = !self.txn.notify_buf.is_empty()
           || !self.txn.gin_pending.borrow().is_empty()
@@ -262,7 +275,9 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
       self.gin_discard();
       self.clear_pending_routine();
       self.txn.notify_buf.rollback();
-      pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
+      if !self.txn.after_trigger.borrow().is_clean() {
+        pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
+      }
       if let Err(rollback_err) =
         pinned(|| self.rollback_plugin_txn(self.txn.simple_batch_budget)).await
       {
@@ -290,9 +305,7 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<()> {
-    self
-      .parse_inner(name, sql, param_oid_li, timeout, abort)
-      .await
+    pinned(|| self.parse_inner(name, sql, param_oid_li, timeout, abort)).await
   }
 
   async fn bind(&mut self, req: BindReq<'_>) -> PgResult<()> {
@@ -330,6 +343,7 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
       .plan
       .portal
       .get(portal)
+      .filter(|p| p.active)
       .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
     let prepared = self
       .plan
@@ -406,7 +420,7 @@ impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
       user_id: self.identity.auth.user_id,
       application_name: String::new(),
       backend_start: now_us() / 1_000_000,
-      query: String::new(),
+      query: None,
       state: String::from("idle"),
     };
     cancel.rebind(&self.engine, old_pid, new_pid, activity);

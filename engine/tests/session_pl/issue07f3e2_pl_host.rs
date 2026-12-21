@@ -551,6 +551,8 @@ async fn ext_rowset(
       })
       .await,
   )?;
+  let desc = sql(session.describe_portal("p_ext").await)?;
+  let oid_li = desc.iter().map(|c| c.type_oid.0).collect();
   let out = sql(
     session
       .execute_portal("p_ext", 0, TimeoutBudget::empty(), &abort.token())
@@ -559,7 +561,6 @@ async fn ext_rowset(
   let ExecOutput::RowSet(batch) = out else {
     return Err(format!("expected RowSet for `{sql_text}`"));
   };
-  let oid_li = batch.col_li.iter().map(|c| c.type_oid.0).collect();
   let row_li = batch
     .row_li
     .iter()
@@ -626,11 +627,23 @@ fn extended_query_sql_routine_params_binary_and_table_srf() -> TestResult {
       &[FormatCode::Binary],
     )
     .await?;
-    assert_eq!(oid_li, vec![20]);
+    assert_eq!(oid_li, vec![705]);
     assert_eq!(
       rows,
       vec![vec![Some(42_i64.to_be_bytes().to_vec())]]
     );
+    let simple_add = sql(
+      f.admin
+        .execute_simple("SELECT public.pl_add(35)", TimeoutBudget::empty(), &AbortSource::new().token())
+        .await,
+    )?;
+    match simple_add.as_slice() {
+      [ExecOutput::RowSet(batch)] => {
+        let simple_oids: Vec<u32> = batch.col_li.iter().map(|c| c.type_oid.0).collect();
+        assert_eq!(simple_oids, vec![20]);
+      }
+      other => return Err(format!("expected RowSet for pl_add simple query, got {other:?}")),
+    }
 
     // 3. Live table-reading LANGUAGE sql RETURNS TABLE SRF (simple + extended binary).
     assert_eq!(

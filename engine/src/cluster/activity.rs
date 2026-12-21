@@ -213,9 +213,18 @@ fn local_activity(pid: u32, activity: &SessionActivity) -> ActivityMeta {
     backend_xid: None,
     backend_xmin: None,
     query_id: None,
-    query: activity.query.clone(),
+    query: truncate_activity_query(activity.query.as_deref().unwrap_or("")),
     backend_type: String::from("client backend"),
   }
+}
+
+/// Truncates a backend query string on a UTF-8 boundary for `pg_stat_activity`.
+fn truncate_activity_query(query: &str) -> String {
+  let end = query
+    .char_indices()
+    .nth(ACTIVITY_QUERY_MAX)
+    .map_or(query.len(), |(idx, _)| idx);
+  query[..end].to_owned()
 }
 
 /// One `pg_stat_replication` row per live slot lease.

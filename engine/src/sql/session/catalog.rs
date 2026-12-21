@@ -25,7 +25,12 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .activity_map
       .borrow()
       .get(&pid)
-      .is_some_and(|activity| sql_reads_replication_slots(activity.query.as_str()))
+      .is_some_and(|activity| {
+        activity
+          .query
+          .as_deref()
+          .is_some_and(sql_reads_replication_slots)
+      })
   }
 
   pub(crate) async fn catalog_snapshot(

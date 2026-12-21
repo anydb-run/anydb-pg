@@ -2,12 +2,12 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{Oid, OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus};
 use anydb_plugin_spi::{PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginSpec};
 use anydb_runtime::AnyDbConfig;
-use hio::MockRuntime;
+use hio::{MockRuntime, Runtime};
 use hio_sync::AbortSource;
 
 use crate::{support, support::BuildMock as _};
@@ -262,6 +262,8 @@ fn zero_max_row_means_unlimited_not_empty() -> TestResult {
         })
         .await,
     )?;
+    let desc = sql(session.describe_portal("p").await)?;
+    assert_eq!(desc.len(), 1);
     let abort = AbortSource::new();
     let out = sql(
       session
@@ -272,7 +274,7 @@ fn zero_max_row_means_unlimited_not_empty() -> TestResult {
       ExecOutput::RowSet(batch) => {
         assert_eq!(batch.row_li.len(), 1);
         assert!(!batch.suspended);
-        assert_eq!(batch.col_li.len(), 1);
+        assert!(batch.col_li.is_empty());
       }
       other => panic!("expected a row set, got {other:?}"),
     }
@@ -431,6 +433,222 @@ fn portal_streams_incrementally_and_sync_respects_explicit_txn() -> TestResult {
       }
       other => panic!("expected count rowset, got {other:?}"),
     }
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn unnamed_portal_recycles_across_sync_and_stays_inactive() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (org, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(org, database, role).identity.clone();
+    let mut session = EmbedSqlSession::new(engine, auth);
+    let abort = AbortSource::new();
+    let token = abort.token();
+    sql(
+      session
+        .execute_simple(
+          "CREATE TABLE p_reuse (id INT PRIMARY KEY, val TEXT)",
+          TimeoutBudget::empty(),
+          &token,
+        )
+        .await,
+    )?;
+    sql(
+      session
+        .execute_simple(
+          "INSERT INTO p_reuse VALUES (1, 'a'), (2, 'b')",
+          TimeoutBudget::empty(),
+          &token,
+        )
+        .await,
+    )?;
+    sql(
+      session
+        .parse(
+          "s_reuse",
+          "SELECT id, val FROM p_reuse WHERE id = $1",
+          &[Oid::new(23)],
+          TimeoutBudget::empty(),
+          &token,
+        )
+        .await,
+    )?;
+
+    sql(session.begin_simple_batch(TimeoutBudget::empty(), &token).await)?;
+    sql(
+      session
+        .bind(BindReq {
+          portal: "",
+          stmt: "s_reuse",
+          param_format_li: &[FormatCode::Text],
+          param_val_li: &[Some(b"1")],
+          result_format_li: &[FormatCode::Text],
+        })
+        .await,
+    )?;
+    let desc = sql(session.describe_portal("").await)?;
+    assert_eq!(desc.len(), 2);
+    let out1 = sql(
+      session
+        .execute_portal("", 0, TimeoutBudget::empty(), &token)
+        .await,
+    )?;
+    match out1 {
+      ExecOutput::RowSet(b) => {
+        assert!(b.col_li.is_empty());
+        assert_eq!(b.row_li.len(), 1);
+        assert_eq!(b.row_li[0][1], Some(b"a".as_slice()));
+      }
+      other => panic!("expected RowSet, got {other:?}"),
+    }
+    sql(session.sync(true).await)?;
+    assert!(session.can_dehydrate());
+    let err = session
+      .execute_portal("", 0, TimeoutBudget::empty(), &token)
+      .await
+      .expect_err("inactive unnamed portal must reject execute before rebind");
+    assert_eq!(err.sqlstate, "22023");
+
+    sql(session.begin_simple_batch(TimeoutBudget::empty(), &token).await)?;
+    sql(
+      session
+        .bind(BindReq {
+          portal: "",
+          stmt: "s_reuse",
+          param_format_li: &[FormatCode::Text],
+          param_val_li: &[Some(b"2")],
+          result_format_li: &[FormatCode::Text],
+        })
+        .await,
+    )?;
+    let out2 = sql(
+      session
+        .execute_portal("", 0, TimeoutBudget::empty(), &token)
+        .await,
+    )?;
+    match out2 {
+      ExecOutput::RowSet(b) => {
+        assert!(b.col_li.is_empty());
+        assert_eq!(b.row_li.len(), 1);
+        assert_eq!(b.row_li[0][1], Some(b"b".as_slice()));
+      }
+      other => panic!("expected RowSet, got {other:?}"),
+    }
+    sql(session.sync(true).await)?;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn extended_update_weak_lock_and_conflict() -> TestResult {
+  let rt = Runtime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (org, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(org, database, role).identity.clone();
+    let mut s1 = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
+    let mut s2 = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
+    let abort = AbortSource::new();
+    let token = abort.token();
+    sql(
+      s1.execute_simple(
+        "CREATE TABLE p_upd (id INT PRIMARY KEY, val INT)",
+        TimeoutBudget::empty(),
+        &token,
+      )
+      .await,
+    )?;
+    sql(
+      s1.execute_simple(
+        "INSERT INTO p_upd VALUES (1, 10)",
+        TimeoutBudget::empty(),
+        &token,
+      )
+      .await,
+    )?;
+    sql(
+      s1.parse(
+        "s_upd",
+        "UPDATE p_upd SET val = $1 WHERE id = $2",
+        &[Oid::new(23), Oid::new(23)],
+        TimeoutBudget::empty(),
+        &token,
+      )
+      .await,
+    )?;
+
+    // Uncontested implicit extended UPDATE commits cleanly via cached lock meta.
+    sql(s1.begin_simple_batch(TimeoutBudget::empty(), &token).await)?;
+    sql(
+      s1.bind(BindReq {
+        portal: "",
+        stmt: "s_upd",
+        param_format_li: &[FormatCode::Text],
+        param_val_li: &[Some(b"20"), Some(b"1")],
+        result_format_li: &[],
+      })
+      .await,
+    )?;
+    let out = sql(
+      s1.execute_portal("", 0, TimeoutBudget::empty(), &token)
+        .await,
+    )?;
+    match out {
+      ExecOutput::Command { cmd_tag } => assert_eq!(cmd_tag.as_ref(), "UPDATE 1"),
+      other => panic!("expected UPDATE 1, got {other:?}"),
+    }
+    sql(s1.sync(true).await)?;
+
+    // Explicit ACCESS EXCLUSIVE lock on another session must block/timeout s1.
+    sql(s2.execute_simple("BEGIN", TimeoutBudget::empty(), &token).await)?;
+    sql(
+      s2.execute_simple(
+        "LOCK TABLE p_upd IN ACCESS EXCLUSIVE MODE",
+        TimeoutBudget::empty(),
+        &token,
+      )
+      .await,
+    )?;
+    sql(s1.set_guc("lock_timeout", "50ms").await)?;
+    sql(s1.begin_simple_batch(TimeoutBudget::empty(), &token).await)?;
+    sql(
+      s1.bind(BindReq {
+        portal: "",
+        stmt: "s_upd",
+        param_format_li: &[FormatCode::Text],
+        param_val_li: &[Some(b"30"), Some(b"1")],
+        result_format_li: &[],
+      })
+      .await,
+    )?;
+    let lock_err = s1
+      .execute_portal("", 0, TimeoutBudget::empty(), &token)
+      .await
+      .expect_err("implicit extended UPDATE must respect ACCESS EXCLUSIVE lock");
+    assert_eq!(lock_err.sqlstate, "55P03", "unexpected error: {}", lock_err.message);
+    sql(s1.sync(false).await)?;
+    sql(s2.execute_simple("ROLLBACK", TimeoutBudget::empty(), &token).await)?;
+
+    // After lock release, the table lock is completely cleared (NOWAIT succeeds).
+    sql(s1.execute_simple("BEGIN", TimeoutBudget::empty(), &token).await)?;
+    sql(
+      s1.execute_simple(
+        "LOCK TABLE p_upd IN ACCESS EXCLUSIVE MODE NOWAIT",
+        TimeoutBudget::empty(),
+        &token,
+      )
+      .await,
+    )?;
+    sql(s1.execute_simple("ROLLBACK", TimeoutBudget::empty(), &token).await)?;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

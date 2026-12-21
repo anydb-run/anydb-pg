@@ -14,4 +14,6 @@ mod state;
 #[doc(hidden)]
 pub use self::collect::{LockTargetKind, statement_lock_reqs};
 pub(crate) use self::state::flush_engine_table_locks;
-pub(super) use self::{collect::lock_savepoint_name, exec::select_has_into};
+pub(super) use self::{
+  collect::lock_savepoint_name, exec::CachedTableLockMeta, exec::select_has_into,
+};

@@ -176,6 +176,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .plan
       .portal
       .get(portal)
+      .filter(|p| p.active)
       .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
     if bound.param_span_li.is_empty() {
       return Ok(Vec::new());
@@ -197,6 +198,26 @@ impl<B: KvClient> EmbedSqlSession<B> {
         &bound.param_buf,
         &bound.param_span_li,
       ),
+    }
+  }
+
+  /// Recycles cleared buffers from a retired [`PortalCache`] into `self.output`.
+  pub(super) fn recycle_output_cache(&mut self, mut cache: PortalCache) {
+    cache.clear_keep_cap();
+    if cache.flat_buf.capacity() > self.output.out_flat_buf.capacity() {
+      self.output.out_flat_buf = cache.flat_buf;
+    }
+    if cache.flat_span_li.capacity() > self.output.out_flat_span_li.capacity() {
+      self.output.out_flat_span_li = cache.flat_span_li;
+    }
+    if cache.row_li.capacity() > self.output.out_row_li.capacity() {
+      self.output.out_row_li = cache.row_li;
+    }
+    if cache.col_fmt_li.capacity() > self.output.col_fmt_li.capacity() {
+      self.output.col_fmt_li = cache.col_fmt_li;
+    }
+    if cache.tag.capacity() > self.output.out_tag.capacity() {
+      self.output.out_tag = cache.tag;
     }
   }
 
@@ -230,6 +251,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .plan
       .portal
       .get(portal)
+      .filter(|p| p.active)
       .map(|b| (b.stmt.clone(), b.param_format_li.clone()))
       .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
     self
@@ -367,6 +389,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .plan
       .portal
       .get_mut(portal)
+      .filter(|p| p.active)
       .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?
       .stream
       .take();
@@ -379,6 +402,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .plan
       .portal
       .get(portal)
+      .filter(|p| p.active)
       .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?
       .cache
       .is_none()
@@ -403,6 +427,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
           .plan
           .portal
           .get(portal)
+          .filter(|p| p.active)
           .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
         let prepared = self
           .plan
@@ -462,6 +487,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .plan
         .portal
         .get(portal)
+        .filter(|p| p.active)
         .ok_or_else(|| PgDiag::new(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown portal"))?;
       let Some(cache) = bound.cache.as_ref() else {
         return Err(internal("portal cache is missing"));
@@ -517,7 +543,15 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let decoded =
       self.decode_portal_param_li_borrowed(ctx.portal, ctx.catalog, Some(&plan), ctx.param_oid_li);
     let param_li = self.abort_if_in_txn(decoded).await?;
-    if let Err(diag) = pinned(|| self.acquire_sql_table_locks(ctx.trimmed_sql, ctx.budget)).await {
+    let lock_res = match self.try_acquire_cached_weak_locks(
+      &entry.table_locks,
+      entry.point_update.is_some(),
+      ctx.budget,
+    ) {
+      Some(res) => res,
+      None => pinned(|| self.acquire_sql_table_locks(ctx.trimmed_sql, ctx.budget)).await,
+    };
+    if let Err(diag) = lock_res {
       return self
         .finish_autocommit_locks(TimeoutBudget::empty(), Err(diag))
         .await
@@ -580,6 +614,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .plan
       .portal
       .get(portal)
+      .filter(|p| p.active)
       .and_then(|bound| self.plan.prepared.get(&bound.stmt))
       .map(|prepared| prepared.trimmed_sql.as_ref())
     else {
@@ -616,23 +651,21 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let sql_text = meta.sql;
     let needs_cluster_view = meta.needs_cluster_view;
     let ro_point = meta.ro_point;
-    let sql = sql_text.as_deref().unwrap_or("");
     let prep = match self.try_begin_execution_fast(
       session_pid,
-      sql,
+      sql_text,
       needs_cluster_view,
       timeout,
       ro_point,
     ) {
-      Some(res) => res,
-      None => {
+      Ok(res) => res,
+      Err(sql_text) => {
         pinned(|| {
-          self.begin_execution_inner(session_pid, sql, needs_cluster_view, timeout, ro_point)
+          self.begin_execution_inner(session_pid, sql_text, needs_cluster_view, timeout, ro_point)
         })
         .await
       }
     };
-    drop(sql_text);
     if let Err(diag) = prep {
       let _ = pinned(|| self.abort_statement()).await;
       Self::finish_execution(&engine, session_pid, timeout).await;

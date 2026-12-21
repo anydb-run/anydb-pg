@@ -22,13 +22,17 @@ const PLAN_KEY_EPOCH: u64 = 0;
 type PlannedEntry = (Rc<CachedPlanEntry>, Option<Vec<OwnedDatum>>);
 
 impl<B: KvClient> EmbedSqlSession<B> {
-  pub(super) fn effective_time_zone(&self) -> String {
+  #[inline]
+  pub(super) fn effective_time_zone_str(&self) -> &str {
     self
       .guc
       .map
       .get("timezone")
-      .cloned()
-      .unwrap_or_else(|| self.default_guc("timezone"))
+      .map_or(TIME_ZONE, String::as_str)
+  }
+
+  pub(super) fn effective_time_zone(&self) -> String {
+    self.effective_time_zone_str().to_owned()
   }
 
   /// Search path component of the plan key.
@@ -130,7 +134,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       role_id: self.identity.auth.role_id,
       bypass_rls: self.identity.bypass_rls,
       search_path: self.plan_search_path().to_owned(),
-      time_zone: self.effective_time_zone(),
+      time_zone: self.effective_time_zone_str().to_owned(),
     }
   }
 
@@ -141,7 +145,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       || cached.role_id != self.identity.auth.role_id
       || cached.bypass_rls != self.identity.bypass_rls
       || cached.search_path != self.plan_search_path()
-      || cached.time_zone != self.effective_time_zone()
+      || cached.time_zone != self.effective_time_zone_str()
     {
       return None;
     }
@@ -210,6 +214,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .collect();
     table_ver_li.sort_unstable_by_key(|(table_id, _)| table_id.get());
     table_ver_li.dedup_by_key(|(table_id, _)| table_id.get());
+    let table_locks = if can_fast_exec {
+      self.build_cached_table_lock_meta(sql)
+    } else {
+      lock_table::CachedTableLockMeta::default()
+    };
     Rc::new(CachedPlanEntry {
       trimmed_sql: Rc::from(sql),
       plan,
@@ -220,6 +229,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       col_tymod_li: Rc::new(col_tymod_li),
       inferred_param_li: Rc::new(inferred_param_li),
       table_ver_li,
+      table_locks,
       can_fast_exec,
     })
   }
@@ -256,7 +266,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
   fn binder_inputs(&self) -> (BindContext<PgDialect>, RoleContext) {
     let search_li = util::effective_search_path(Some(&self.guc.map));
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
-    let tz = self.effective_time_zone();
+    let tz = self.effective_time_zone_str();
     let ctx = BindContext::new(
       self.identity.auth.org_id,
       self.identity.auth.db_id,
@@ -264,7 +274,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       self.identity.auth.role_name.as_str(),
     )
     .with_search_path(&path_ref_li)
-    .with_time_zone(&tz);
+    .with_time_zone(tz);
     let role = RoleContext {
       role_id: self.identity.auth.role_id,
       is_superuser: self.identity.auth.is_superuser,

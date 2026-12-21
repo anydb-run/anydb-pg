@@ -101,6 +101,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .plan
       .portal
       .get(portal)
+      .filter(|p| p.active)
       .and_then(|bound| self.plan.prepared.get(&bound.stmt))
     else {
       return PortalExecMeta {
@@ -160,6 +161,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     needs_cluster_view: bool,
     budget: TimeoutBudget,
   ) -> PgResult<()> {
+    let sql = (!sql.is_empty()).then(|| Rc::from(sql));
     self
       .begin_execution_inner(session_pid, sql, needs_cluster_view, budget, false)
       .await
@@ -182,7 +184,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
   fn finish_begin_execution(
     &mut self,
     session_pid: u32,
-    sql: &str,
+    sql: Option<Rc<str>>,
     budget: TimeoutBudget,
   ) -> PgResult<()> {
     if budget.effective_deadline().is_some()
@@ -190,7 +192,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     {
       return Err(pg_error(kind.sqlstate(), kind.message()));
     }
-    self.engine.mark_session(session_pid, "active", sql);
+    self.engine.mark_session_rc(session_pid, "active", sql);
     if !self.guc.map.is_empty()
       && let Some(application_name) = self.guc.map.get("application_name")
       && let Some(activity) = self
@@ -209,27 +211,30 @@ impl<B: KvClient> EmbedSqlSession<B> {
 
   /// Synchronous fast path for [`Self::begin_execution_inner`].
   ///
-  /// Returns `Some(result)` when no snapshot fetch or cluster-view refresh is
-  /// needed, or `None` when the caller must fall back to the async path.
+  /// Returns `Ok(result)` when no snapshot fetch or cluster-view refresh is
+  /// needed, or `Err(sql)` to fall back to the async path without reallocating.
   pub(super) fn try_begin_execution_fast(
     &mut self,
     session_pid: u32,
-    sql: &str,
+    sql: Option<Rc<str>>,
     needs_cluster_view: bool,
     budget: TimeoutBudget,
     reuse_ro_snap: bool,
-  ) -> Option<PgResult<()>> {
+  ) -> Result<PgResult<()>, Option<Rc<str>>> {
     if needs_cluster_view {
-      return None;
+      return Err(sql);
     }
     if let Err(diag) = self.check_cancel_and_clear_portal(session_pid) {
-      return Some(Err(diag));
+      return Ok(Err(diag));
     }
     if let Some(user_id) = self.identity.login_auth.user_id {
       let org_id = self.identity.login_auth.org_id;
-      let snapshot = reuse_ro_snap
+      let Some(snapshot) = reuse_ro_snap
         .then(|| self.engine.cached_org_snapshot(org_id))
-        .flatten()?;
+        .flatten()
+      else {
+        return Err(sql);
+      };
       if snapshot
         .user(user_id)
         .is_some_and(|user| user.org_id == org_id && user.disabled)
@@ -237,10 +242,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
         let _ = self
           .engine
           .cancel_backend_with(session_pid, CancelReason::Terminate);
-        return Some(Err(self.remote_cancel_diag()));
+        return Ok(Err(self.remote_cancel_diag()));
       }
     }
-    Some(self.finish_begin_execution(session_pid, sql, budget))
+    Ok(self.finish_begin_execution(session_pid, sql, budget))
   }
 
   /// Marks the backend active, allowing a resident `_sys` snapshot peek when
@@ -248,7 +253,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
   pub(super) async fn begin_execution_inner(
     &mut self,
     session_pid: u32,
-    sql: &str,
+    sql: Option<Rc<str>>,
     needs_cluster_view: bool,
     budget: TimeoutBudget,
     reuse_ro_snap: bool,
@@ -300,7 +305,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       // surfacing the failure instead of swallowing it.
       log::warn!("cancel-signal flush failed while finishing execution: {err}");
     }
-    engine.mark_session(session_pid, "idle", "");
+    engine.mark_session_rc(session_pid, "idle", None);
   }
 }
 
