@@ -146,16 +146,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .await
   }
 
-  /// Marks the backend active, allowing a resident `_sys` snapshot peek when
-  /// `reuse_ro_snap` is enabled (live node lease on a read-only point select).
-  pub(super) async fn begin_execution_inner(
-    &mut self,
-    session_pid: u32,
-    sql: &str,
-    needs_cluster_view: bool,
-    budget: TimeoutBudget,
-    reuse_ro_snap: bool,
-  ) -> PgResult<()> {
+  fn check_cancel_and_clear_portal(&mut self, session_pid: u32) -> PgResult<()> {
     // A previous failed portal may not have reached its clear path.
     self.plan.active_portal.replace(None);
     let remote_cancel = self
@@ -166,27 +157,15 @@ impl<B: KvClient> EmbedSqlSession<B> {
     if remote_cancel || self.is_terminated() {
       return Err(self.remote_cancel_diag());
     }
-    if let Some(user_id) = self.identity.login_auth.user_id {
-      let org_id = self.identity.login_auth.org_id;
-      let cached = reuse_ro_snap
-        .then(|| self.engine.cached_org_snapshot(org_id))
-        .flatten();
-      let snapshot = match cached {
-        Some(snap) => snap,
-        None => pinned(|| self.engine.org_snapshot(org_id, budget))
-          .await
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?,
-      };
-      let disabled = snapshot
-        .user(user_id)
-        .is_some_and(|user| user.org_id == org_id && user.disabled);
-      if disabled {
-        let _ = self
-          .engine
-          .cancel_backend_with(session_pid, CancelReason::Terminate);
-        return Err(self.remote_cancel_diag());
-      }
-    }
+    Ok(())
+  }
+
+  fn finish_begin_execution(
+    &mut self,
+    session_pid: u32,
+    sql: &str,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
     if budget.effective_deadline().is_some()
       && let Some(kind) = budget.expired_kind(Instant::now())
     {
@@ -206,6 +185,78 @@ impl<B: KvClient> EmbedSqlSession<B> {
       activity.application_name.clear();
       activity.application_name.push_str(application_name);
     }
+    Ok(())
+  }
+
+  /// Synchronous fast path for [`Self::begin_execution_inner`].
+  ///
+  /// Returns `Some(result)` when no snapshot fetch or cluster-view refresh is
+  /// needed, or `None` when the caller must fall back to the async path.
+  pub(super) fn try_begin_execution_fast(
+    &mut self,
+    session_pid: u32,
+    sql: &str,
+    needs_cluster_view: bool,
+    budget: TimeoutBudget,
+    reuse_ro_snap: bool,
+  ) -> Option<PgResult<()>> {
+    if needs_cluster_view {
+      return None;
+    }
+    if let Err(diag) = self.check_cancel_and_clear_portal(session_pid) {
+      return Some(Err(diag));
+    }
+    if let Some(user_id) = self.identity.login_auth.user_id {
+      let org_id = self.identity.login_auth.org_id;
+      let snapshot = reuse_ro_snap
+        .then(|| self.engine.cached_org_snapshot(org_id))
+        .flatten()?;
+      if snapshot
+        .user(user_id)
+        .is_some_and(|user| user.org_id == org_id && user.disabled)
+      {
+        let _ = self
+          .engine
+          .cancel_backend_with(session_pid, CancelReason::Terminate);
+        return Some(Err(self.remote_cancel_diag()));
+      }
+    }
+    Some(self.finish_begin_execution(session_pid, sql, budget))
+  }
+
+  /// Marks the backend active, allowing a resident `_sys` snapshot peek when
+  /// `reuse_ro_snap` is enabled (live node lease on a read-only point select).
+  pub(super) async fn begin_execution_inner(
+    &mut self,
+    session_pid: u32,
+    sql: &str,
+    needs_cluster_view: bool,
+    budget: TimeoutBudget,
+    reuse_ro_snap: bool,
+  ) -> PgResult<()> {
+    self.check_cancel_and_clear_portal(session_pid)?;
+    if let Some(user_id) = self.identity.login_auth.user_id {
+      let org_id = self.identity.login_auth.org_id;
+      let cached = reuse_ro_snap
+        .then(|| self.engine.cached_org_snapshot(org_id))
+        .flatten();
+      let snapshot = match cached {
+        Some(snap) => snap,
+        None => pinned(|| self.engine.org_snapshot(org_id, budget))
+          .await
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?,
+      };
+      if snapshot
+        .user(user_id)
+        .is_some_and(|user| user.org_id == org_id && user.disabled)
+      {
+        let _ = self
+          .engine
+          .cancel_backend_with(session_pid, CancelReason::Terminate);
+        return Err(self.remote_cancel_diag());
+      }
+    }
+    self.finish_begin_execution(session_pid, sql, budget)?;
     if needs_cluster_view {
       pinned(|| self.engine.refresh_cluster_view(budget))
         .await

@@ -22,7 +22,6 @@ struct StreamOutMeta<'a> {
 struct PortalRunMeter {
   meter: CpuMeter,
   before: u64,
-  is_ro_point: bool,
 }
 
 /// Prepared metadata shared by fast and slow portal execution arms.
@@ -41,6 +40,12 @@ struct PortalColMeta<'a> {
   name_li: &'a mut Rc<Vec<String>>,
   ty_li: &'a mut Rc<Vec<SqlType>>,
   tymod_li: &'a mut Rc<Vec<i32>>,
+}
+
+/// Run outcome returned by the single metered portal execution future.
+enum PortalRunErr {
+  Prep(Box<PgDiag>),
+  Run(Box<PgDiag>),
 }
 
 /// Failed portal preparation facts passed to the cold cleanup helper.
@@ -216,19 +221,14 @@ impl<B: KvClient> EmbedSqlSession<B> {
     Ok(cache)
   }
 
-  /// Runs or resumes one portal after [`Self::begin_execution`] marked it active.
-  async fn execute_portal_inner<'s>(
+  /// Finishes one metered portal run after [`Self::run_portal`] completes.
+  async fn finish_portal_run<'s>(
     &'s mut self,
     portal: &str,
-    max_row: u32,
-    timeout: TimeoutBudget,
-    abort: &AbortToken,
     run: PortalRunMeter,
+    result: anydb_base::Result<PgResult<(usize, usize, bool)>>,
   ) -> PgResult<ExecOutput<'s>> {
-    let PortalRunMeter { mut meter, before, is_ro_point } = run;
-    let result = meter
-      .track(self.run_portal(portal, max_row, timeout, abort, is_ro_point))
-      .await;
+    let PortalRunMeter { meter, before } = run;
     let result = self.finish_cpu(&meter, before, result);
     if let Err(err) = meter.check() && !matches!(result, Ok((_, _, false))) {
       self.plan.active_portal.replace(None);
@@ -633,31 +633,54 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let _active = metric.enter_active();
     let engine = Rc::clone(&self.engine);
     let session_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
-    let mut is_ro_point = false;
-    let prep = meter.track(async {
-      if self.output.copy_out_stream.is_some() {
-        pinned(|| self.reap_copy_out(timeout)).await;
+    // Single meter.track covers both prep and run_portal, avoiding a second
+    // MeasureFut layer and two extra clock_gettime calls per portal execute.
+    let mut prep_done = false;
+    let tracked = meter
+      .track(async {
+        if self.output.copy_out_stream.is_some() {
+          pinned(|| self.reap_copy_out(timeout)).await;
+        }
+        let (sql_text, needs_cluster_view, ro_point) = self.portal_exec_meta(portal, max_row);
+        let sql = sql_text.as_deref().unwrap_or("");
+        let prep = match self.try_begin_execution_fast(session_pid, sql, needs_cluster_view, timeout, ro_point) {
+          Some(res) => res,
+          None => {
+            pinned(|| self.begin_execution_inner(session_pid, sql, needs_cluster_view, timeout, ro_point)).await
+          }
+        };
+        drop(sql_text);
+        if let Err(diag) = prep {
+          return Err(PortalRunErr::Prep(diag));
+        }
+        if abort.is_aborted() {
+          return Err(PortalRunErr::Prep(self.remote_cancel_diag()));
+        }
+        prep_done = true;
+        self
+          .run_portal(portal, max_row, timeout, abort, ro_point)
+          .await
+          .map_err(PortalRunErr::Run)
+      })
+      .await;
+    let run_result = match tracked {
+      Ok(Ok(range)) => Ok(Ok(range)),
+      Ok(Err(PortalRunErr::Run(diag))) => Ok(Err(diag)),
+      Ok(Err(PortalRunErr::Prep(diag))) => {
+        return pinned(|| self.fail_portal_prep(PortalPrepFail {
+          engine: &engine, portal, session_pid, timeout, meter, before, resumed, diag,
+        })).await;
       }
-      let (sql_text, needs_cluster_view, ro_point) = self.portal_exec_meta(portal, max_row);
-      is_ro_point = ro_point;
-      let sql = sql_text.as_deref().unwrap_or("");
-      self.begin_execution_inner(session_pid, sql, needs_cluster_view, timeout, ro_point).await
-    }).await;
-    let prep = match prep { Ok(inner) => inner, Err(err) => Err(diag::cpu_diag(err)) };
-    if let Err(diag) = prep {
-      return pinned(|| self.fail_portal_prep(PortalPrepFail {
-        engine: &engine, portal, session_pid, timeout, meter, before, resumed, diag,
-      })).await;
-    }
-    if abort.is_aborted() {
-      let diag = self.remote_cancel_diag();
-      return pinned(|| self.fail_portal_prep(PortalPrepFail {
-        engine: &engine, portal, session_pid, timeout, meter, before, resumed, diag,
-      })).await;
-    }
-    let result = self.execute_portal_inner(
-      portal, max_row, timeout, abort, PortalRunMeter { meter, before, is_ro_point },
-    ).await;
+      Err(err) if !prep_done => {
+        return pinned(|| self.fail_portal_prep(PortalPrepFail {
+          engine: &engine, portal, session_pid, timeout, meter, before, resumed, diag: diag::cpu_diag(err),
+        })).await;
+      }
+      Err(err) => Err(err),
+    };
+    let result = self
+      .finish_portal_run(portal, PortalRunMeter { meter, before }, run_result)
+      .await;
     Self::finish_execution(&engine, session_pid, timeout).await;
     result
   }

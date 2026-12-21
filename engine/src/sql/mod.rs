@@ -91,7 +91,7 @@ use self::{
   ddl::{drop_session_temp_tables, try_exec_ddl},
   dml_host::{CopyInPayload, CopyOutPayload, HnswBuffer, HnswUsageCtx, run_dml},
   exec_bridge::{
-    AnalyzeTarget, AutocommitSelectCtx, BridgeCtx, FastFence, PointSelectFastPlan,
+    AnalyzeTarget, AutocommitSelectCtx, BridgeCtx, FastFence, FastFlatOut, PointSelectFastPlan,
     PointUpdateFastPlan, PortalStream, StreamInit, check_plan_table_priv, execute_analyze,
     execute_explain, execute_point_select_autocommit, execute_point_select_fast,
     execute_point_update_fast, is_schema_fence_err, prepare_query_stream_rc,

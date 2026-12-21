@@ -59,7 +59,7 @@ fn col_ty_needs_time_zone(ty: SqlType) -> bool {
 
 /// Whether any output column requires parsing the session `TimeZone`.
 #[inline]
-fn result_needs_time_zone(col_ty_li: &[SqlType], col_fmt_li: &[FormatCode]) -> bool {
+pub(super) fn result_needs_time_zone(col_ty_li: &[SqlType], col_fmt_li: &[FormatCode]) -> bool {
   col_ty_li
     .iter()
     .zip(col_fmt_li)

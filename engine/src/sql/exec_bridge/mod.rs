@@ -122,7 +122,7 @@ pub(crate) use self::{
   },
   explain::execute_explain,
   fast_select::{
-    AutocommitSelectCtx, PointSelectFastPlan, execute_point_select_autocommit,
+    AutocommitSelectCtx, FastFlatOut, PointSelectFastPlan, execute_point_select_autocommit,
     execute_point_select_fast,
   },
   fast_update::{FastFence, PointUpdateFastPlan, execute_point_update_fast},

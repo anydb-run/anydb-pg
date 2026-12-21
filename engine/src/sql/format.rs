@@ -36,12 +36,23 @@ pub(super) fn expand_format_code_li_into(
 }
 
 pub(super) fn resolve_col_fmt_li(col_ty_li: &[SqlType], req: &[FormatCode]) -> Vec<FormatCode> {
+  let mut out = Vec::new();
+  resolve_col_fmt_li_into(col_ty_li, req, &mut out);
+  out
+}
+
+pub(super) fn resolve_col_fmt_li_into(
+  col_ty_li: &[SqlType],
+  req: &[FormatCode],
+  out: &mut Vec<FormatCode>,
+) {
+  out.clear();
   match req {
-    [] => vec![FormatCode::Text; col_ty_li.len()],
-    [single] => vec![*single; col_ty_li.len()],
-    many => (0..col_ty_li.len())
-      .map(|i| many.get(i).copied().unwrap_or(FormatCode::Text))
-      .collect(),
+    [] => out.resize(col_ty_li.len(), FormatCode::Text),
+    [single] => out.resize(col_ty_li.len(), *single),
+    many => out.extend(
+      (0..col_ty_li.len()).map(|i| many.get(i).copied().unwrap_or(FormatCode::Text)),
+    ),
   }
 }
 

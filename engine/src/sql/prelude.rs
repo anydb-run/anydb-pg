@@ -4,6 +4,7 @@ pub(super) use super::{
   diag::{deadline, internal, plan_diag, store_error_diag, stricter},
   format::{
     command_tag, datum_text, encode_row_cell_into, expand_format_code_li_into, resolve_col_fmt_li,
+    resolve_col_fmt_li_into,
     u64_text, value_type,
   },
   param::merge_param_oid_li,

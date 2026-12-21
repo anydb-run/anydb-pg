@@ -168,7 +168,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
     }
   }
 
-  async fn run_plan_once(&mut self, req: PlanRunReq<'_>) -> PgResult<()> {
+  async fn run_plan_once(&mut self, mut req: PlanRunReq<'_>) -> PgResult<()> {
     self.txn.stale_schema_hit = false;
     let in_txn = self.txn.state == TransactionStatus::InTransaction;
     if !self.txn.explicit && self.txn.shared.is_none() && self.default_isolation_level().is_read_committed() {
@@ -177,18 +177,31 @@ impl<B: KvClient> EmbedSqlSession<B> {
         && let Some(fast) = req.point_fast.as_ref() && fast.lock.is_none()
       {
         check_plan_table_priv(&self.engine, &self.identity.auth, Some(req.catalog.as_ref()), &req.plan)?;
-        let time_zone = fast.needs_effect.then(|| self.effective_time_zone());
+        let (name_li, col_ty_li, col_tymod_li) = resolve_output_cols(&req);
+        let col_cnt = col_ty_li.len();
+        resolve_col_fmt_li_into(&col_ty_li, req.result_fmt_li, &mut self.output.col_fmt_li);
+        let need_tz = output::result_needs_time_zone(&col_ty_li, &self.output.col_fmt_li);
+        let tz_name = (fast.needs_effect || need_tz).then(|| self.effective_time_zone());
+        let tz_spec = need_tz.then(|| TimeZoneSpec::parse(tz_name.as_deref().unwrap_or("")));
+        self.output.out_flat_buf.clear();
+        self.output.out_flat_span_li.clear();
+        let mut flat_out = FastFlatOut {
+          buf: &mut self.output.out_flat_buf, span_li: &mut self.output.out_flat_span_li,
+          col_ty_li: &col_ty_li, col_fmt_li: &self.output.col_fmt_li, time_zone: tz_spec.as_ref(),
+        };
         let exec = execute_point_select_autocommit(
-          AutocommitSelectCtx { engine: &self.engine, time_zone: time_zone.as_deref().unwrap_or("") },
-          fast, &req.plan, &req.param_li, self.env.stmt_now_micro, req.budget,
+          AutocommitSelectCtx { engine: &self.engine, time_zone: tz_name.as_deref().unwrap_or("") },
+          fast, &req.plan, &mut req.param_li, self.env.stmt_now_micro, req.budget, &mut flat_out,
         );
         match run_with_budget(req.budget, exec).await {
-          Ok(Some(mut row_li)) => {
-            let (name_li, col_ty_li, col_tymod_li) = resolve_output_cols(&req);
-            let row_cnt = row_li.len();
+          Ok(Some(row_cnt)) => {
             if row_cnt > 1 { cpu::checkpoint().map_err(diag::cpu_diag)?; }
             self.env.metric.record_request();
-            self.encode_flat_row_li(&mut row_li, name_li, col_ty_li, col_tymod_li, req.result_fmt_li)?;
+            self.output.col_name_li = Some(name_li);
+            self.output.col_ty_li = Some(col_ty_li);
+            self.output.col_tymod_li = Some(col_tymod_li);
+            self.output.out_flat_row_cnt = row_cnt;
+            self.output.out_flat_col_cnt = col_cnt;
             cpu::checkpoint().map_err(diag::cpu_diag)?;
             self.output.out_tag = command_tag("SELECT", row_cnt);
             if let Some(limit) = req.max_row { self.apply_portal_limit(limit); }

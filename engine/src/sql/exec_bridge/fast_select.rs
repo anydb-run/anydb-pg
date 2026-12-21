@@ -1,20 +1,22 @@
 //! Cached primary-key and unique-index point read fast path.
 use core::mem::replace;
 
-use anydb_base::KeyspaceId;
 use anydb_catalog::{IndexMeta, IndexState};
 use anydb_exec::predicate_holds_env;
 use anydb_index::{IndexKeyBuf, decode_unique_value, encode_key_col_into, index_prefix_into};
-use anydb_kv::{GetReq, KvClient, KvError};
+use anydb_kv::KvClient;
 use anydb_plan::{BoundValue, CatalogView, StmtKind};
 use anydb_sql_dialect::NoSysView;
-use anydb_store::{ReadShape, RowKeyAad};
+use anydb_store::ReadShape;
 
 use super::{prelude::*, *};
 use crate::{
   engine::PRIV_SELECT,
   sql::{diag::store_error_diag, dml_host::coerce_for_column},
 };
+
+mod autocommit;
+pub(crate) use autocommit::{AutocommitSelectCtx, FastFlatOut, execute_point_select_autocommit};
 
 /// Constant or bound-parameter `LIMIT`/`OFFSET` operand.
 #[derive(Debug, Clone, Copy)]
@@ -466,26 +468,6 @@ fn project_row(fast: &PointSelectFastPlan, plan: &PlanRef<'_>, mut row: DataRow,
   Ok(out)
 }
 
-struct OneRowCtx<'a> {
-  keyspace_id: KeyspaceId,
-  slot: &'a SlotValue,
-  now_micro: i64,
-  effect: Option<&'a RefCell<EvalEffect>>,
-}
-
-fn decode_filter_project_one(
-  fast: &PointSelectFastPlan, plan_ref: &PlanRef<'_>, key: &[u8], raw: &[u8], ctx: OneRowCtx<'_>,
-) -> PgResult<Vec<DataRow>> {
-  let row = fast.store.decode_projected(raw, &fast.projection, RowKeyAad::new(ctx.keyspace_id, key)).map_err(store_error_diag)?;
-  let env: EvalEnv<'_, NoSysView> = EvalEnv {
-    host: None, policy: dialect_policy::<PgDialect>(), now_micro: Some(ctx.now_micro), effect: ctx.effect,
-  };
-  for pred in &fast.pred_li {
-    if !predicate_holds_env(plan_ref, *pred, &row, ctx.slot, env).map_err(exec_diag)? { return Ok(Vec::new()); }
-  }
-  Ok(vec![project_row(fast, plan_ref, row, ctx.slot, env)?])
-}
-
 fn filter_and_project_rows(
   fast: &PointSelectFastPlan,
   plan_ref: &PlanRef<'_>,
@@ -586,119 +568,6 @@ pub(crate) async fn execute_point_select_fast<B: KvClient>(
     effect: fast.needs_effect.then_some(ctx.effect.as_ref()),
   };
   let mut out = filter_and_project_rows(fast, &plan_ref, row_li, &slot, env, is_unique_probe && fast.lock.is_some())?;
-  if let (Some(rows), Some(limit)) = (out.as_mut(), resolved_limit) { rows.truncate(limit); }
-  Ok(out)
-}
-
-/// Session facts the autocommit fast path needs before the bridge exists.
-pub(crate) struct AutocommitSelectCtx<'a, B: KvClient = anydb_kv::TiKvClient> {
-  /// Engine owning the storage backend.
-  pub engine: &'a EngineCtx<B>,
-  /// Effective session `timezone`, used by calendar predicates.
-  pub time_zone: &'a str,
-}
-
-/// Performs a single-key leader read at `u64::MAX`, falling back to a real TSO on `KeyLocked`.
-async fn autocommit_get_one<B: KvClient>(
-  backend: &B,
-  key: Vec<u8>,
-  budget: TimeoutBudget,
-) -> PgResult<Option<Vec<u8>>> {
-  let raw_li = match backend.get(GetReq {
-    key_li: vec![key.clone()], ts: u64::MAX, mode: ReadMode::Leader, budget, now: Instant::now(), request_source: None,
-  }).await {
-    Ok(raw_li) => raw_li,
-    Err(KvError::KeyLocked(_)) => {
-      let ts = backend.tso().await.map_err(|err| store_error_diag(err.into()))?;
-      backend.get(GetReq {
-        key_li: vec![key], ts, mode: ReadMode::Leader, budget, now: Instant::now(), request_source: None,
-      }).await.map_err(|err| store_error_diag(err.into()))?
-    }
-    Err(err) => return Err(store_error_diag(err.into())),
-  };
-  Ok(raw_li.into_iter().next().flatten())
-}
-
-/// Performs a single-region multi-key leader read at `u64::MAX`, falling back
-/// to a real TSO on `KeyLocked` or when the keys are not known to share one region.
-async fn autocommit_get_many<B: KvClient>(
-  backend: &B,
-  key_li: Vec<Vec<u8>>,
-  budget: TimeoutBudget,
-) -> PgResult<Vec<Option<Vec<u8>>>> {
-  let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
-  if backend.region_cnt(&key_ref_li) == Some(1) {
-    match backend.get(GetReq {
-      key_li: key_li.clone(), ts: u64::MAX, mode: ReadMode::Leader,
-      budget, now: Instant::now(), request_source: None,
-    }).await {
-      Ok(raw_li) => return Ok(raw_li),
-      Err(KvError::KeyLocked(_)) => {}
-      Err(err) => return Err(store_error_diag(err.into())),
-    }
-  }
-  let ts = backend.tso().await.map_err(|err| store_error_diag(err.into()))?;
-  backend.get(GetReq {
-    key_li, ts, mode: ReadMode::Leader, budget, now: Instant::now(), request_source: None,
-  }).await.map_err(|err| store_error_diag(err.into()))
-}
-
-/// Executes a cached unlocked point select without opening a transaction.
-pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
-  ctx: AutocommitSelectCtx<'_, B>,
-  fast: &PointSelectFastPlan,
-  plan: &Rc<PlanIr>,
-  param_li: &[OwnedDatum],
-  stmt_now_micro: i64,
-  budget: TimeoutBudget,
-) -> PgResult<Option<Vec<DataRow>>> {
-  if fast.lock.is_some() { return Ok(None); }
-  let Some(resolved_limit) = resolve_fast_limit(fast, param_li) else { return Ok(None); };
-  if resolved_limit == Some(0) { return Ok(Some(Vec::new())); }
-  let AutocommitSelectCtx { engine, time_zone } = ctx;
-  let plan_ref = PlanIr::as_ref(plan);
-  let effect_cell = fast.needs_effect.then(|| {
-    let mut effect = EvalEffect::default();
-    effect.set_time_zone_name(time_zone);
-    Rc::new(RefCell::new(effect))
-  });
-  let param_vec = if fast.has_param && !param_li.is_empty() { param_li.to_vec() } else { Vec::new() };
-  let slot = SlotValue { param_li: param_vec, effect: effect_cell.clone(), ..SlotValue::default() };
-  let Some(probe) = resolve_point_probe(&plan_ref, fast, &slot, stmt_now_micro) else { return Ok(None); };
-  let backend = engine.kv_backend();
-  let keyspace_id = backend.keyspace().id();
-  let (key_li, raw_li) = match probe {
-    PointProbe::Pk(handle_li) => {
-      if handle_li.is_empty() { return Ok(Some(Vec::new())); }
-      if let [handle] = handle_li.as_slice() {
-        let key = fast.store.row_key(handle);
-        let Some(raw) = autocommit_get_one(&backend, key.clone(), budget).await? else { return Ok(Some(Vec::new())); };
-        let one = OneRowCtx { keyspace_id, slot: &slot, now_micro: stmt_now_micro, effect: effect_cell.as_deref() };
-        return Ok(Some(decode_filter_project_one(fast, &plan_ref, &key, &raw, one)?));
-      }
-      let key_li: Vec<Vec<u8>> = handle_li.iter().map(|handle| fast.store.row_key(handle)).collect();
-      let raw_li = autocommit_get_many(&backend, key_li.clone(), budget).await?;
-      (key_li, raw_li)
-    }
-    PointProbe::UniqueIndex { key, .. } => {
-      let Some(idx_val) = autocommit_get_one(&backend, key, budget).await? else { return Ok(Some(Vec::new())); };
-      let handle = decode_unique_value(&idx_val, fast.store.handle_layout().handle_kind()).map_err(|err| store_error_diag(err.into()))?;
-      let row_key = fast.store.row_key(&handle);
-      let Some(raw) = autocommit_get_one(&backend, row_key.clone(), budget).await? else { return Ok(Some(Vec::new())); };
-      let one = OneRowCtx { keyspace_id, slot: &slot, now_micro: stmt_now_micro, effect: effect_cell.as_deref() };
-      return Ok(Some(decode_filter_project_one(fast, &plan_ref, &row_key, &raw, one)?));
-    }
-  };
-  let mut row_li = Vec::with_capacity(raw_li.len());
-  for (key, raw) in key_li.iter().zip(raw_li) {
-    let Some(raw) = raw else { continue; };
-    let aad = anydb_store::RowKeyAad::new(keyspace_id, key);
-    row_li.push(Some(fast.store.decode_projected(&raw, &fast.projection, aad).map_err(store_error_diag)?));
-  }
-  let env: EvalEnv<'_, NoSysView> = EvalEnv {
-    host: None, policy: dialect_policy::<PgDialect>(), now_micro: Some(stmt_now_micro), effect: effect_cell.as_deref(),
-  };
-  let mut out = filter_and_project_rows(fast, &plan_ref, row_li, &slot, env, false)?;
   if let (Some(rows), Some(limit)) = (out.as_mut(), resolved_limit) { rows.truncate(limit); }
   Ok(out)
 }
