@@ -36,6 +36,8 @@ pub(crate) struct PointSelectFastPlan {
   pub project_slot_li: Vec<usize>,
   pub item_expr_li: Option<Vec<ExprId>>,
   pub is_identity_project: bool,
+  pub pred_covered_by_pk: bool,
+  direct_flat: Option<autocommit::DirectFlatPlan>,
   pub limit: Option<LimitArg>,
   pub inner_limit: Option<LimitArg>,
   pub offset: Option<LimitArg>,
@@ -245,7 +247,7 @@ fn resolve_fast_limit(
   })
 }
 
-const fn is_point_unique_key_type(ty: SqlType) -> bool {
+pub(super) const fn is_point_unique_key_type(ty: SqlType) -> bool {
   use SqlType as T;
   matches!(
     ty,
@@ -587,6 +589,13 @@ impl PointSelectFastPlan {
         .iter()
         .enumerate()
         .all(|(slot, &project)| slot == project);
+    let pred_covered_by_pk =
+      has_pk && autocommit::is_pred_covered_by_pk(&plan_ref, &pred_li, meta, &projection);
+    let direct_flat = if pred_covered_by_pk && item_expr_li.is_none() {
+      autocommit::DirectFlatPlan::build(meta, &projection, &project_slot_li)
+    } else {
+      None
+    };
     Some(Rc::new(Self {
       store,
       has_pk,
@@ -597,6 +606,8 @@ impl PointSelectFastPlan {
       project_slot_li,
       item_expr_li,
       is_identity_project,
+      pred_covered_by_pk,
+      direct_flat,
       limit,
       inner_limit,
       offset,

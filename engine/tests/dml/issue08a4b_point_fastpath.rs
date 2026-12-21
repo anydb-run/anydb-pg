@@ -542,9 +542,10 @@ fn point_select_and_update_use_durable_table_lock_protocol() -> TestResult {
         .await,
     )?;
     assert_eq!(updated.tag, "UPDATE 1");
-    // Durable lock acquire, the single data prewrite, and durable lock release.
-    assert_eq!(cluster.prewrite_call_cnt() - prewrite_before, 3);
-    assert_eq!(cluster.scan_call_cnt() - scan_before, 2);
+    // On warm cache, a single-statement implicit point UPDATE skips durable
+    // weak table-lock acquire/release and performs only the single data prewrite.
+    assert_eq!(cluster.prewrite_call_cnt() - prewrite_before, 1);
+    assert_eq!(cluster.scan_call_cnt() - scan_before, 0);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

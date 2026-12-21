@@ -2,16 +2,20 @@
 
 use core::mem::take;
 
-use anydb_base::{KeyspaceId, SqlType, cold_pin as pinned};
+use anydb_base::{Datum, KeyspaceId, SqlType, apply_numeric_scale, cold_pin as pinned};
 use anydb_exec::predicate_holds_env;
 use anydb_index::decode_unique_value;
 use anydb_kv::{GetReq, KeyspaceCodec, KvClient, KvError, TiKvClient};
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{FormatCode, TimeZoneSpec, pg_error};
 use anydb_sql_dialect::NoSysView;
-use anydb_store::RowKeyAad;
+use anydb_store::{DecodedCell, RowKeyAad, decode_v2_col_borrowed, default_value};
+use anydb_tuple::{Error as TupleError, RowCell, RowV2};
 
-use super::{PointProbe, PointSelectFastPlan, resolve_fast_limit, resolve_point_probe};
+use super::{
+  PointProbe, PointSelectFastPlan, is_point_unique_key_type, resolve_fast_limit,
+  resolve_point_probe,
+};
 use crate::sql::{
   FLAT_NULL_START,
   diag::store_error_diag,
@@ -24,6 +28,7 @@ struct OneRowCtx<'a> {
   slot: &'a SlotValue,
   now_micro: i64,
   effect: Option<&'a RefCell<EvalEffect>>,
+  from_pk: bool,
 }
 
 /// Reusable output buffers for direct flat encoding of autocommit point reads.
@@ -35,7 +40,119 @@ pub(crate) struct FastFlatOut<'a> {
   pub time_zone: Option<&'a TimeZoneSpec>,
 }
 
-fn encode_flat_datum(out: &mut FastFlatOut<'_>, val: &OwnedDatum, col_idx: usize) -> PgResult<()> {
+/// Precomputed column mapping for streaming a `RowV2` frame straight into `FastFlatOut`.
+pub(super) struct DirectFlatPlan {
+  sorted_col_id_li: Vec<i64>,
+  out_slot_li: Vec<(usize, usize)>,
+}
+
+impl DirectFlatPlan {
+  pub(super) fn build(
+    meta: &TableMeta,
+    projection: &[ColId],
+    project_slot_li: &[usize],
+  ) -> Option<Self> {
+    if project_slot_li.is_empty() {
+      return None;
+    }
+    let mut raw_out_li: Vec<(i64, usize)> = Vec::with_capacity(project_slot_li.len());
+    let mut sorted_col_id_li: Vec<i64> = Vec::with_capacity(project_slot_li.len());
+    for &proj_slot in project_slot_li {
+      let col_id = *projection.get(proj_slot)?;
+      let meta_idx = meta
+        .column_li
+        .binary_search_by_key(&col_id.get(), |col| col.col_id.get())
+        .ok()?;
+      let id = i64::from(col_id.get());
+      raw_out_li.push((id, meta_idx));
+      sorted_col_id_li.push(id);
+    }
+    sorted_col_id_li.sort_unstable();
+    sorted_col_id_li.dedup();
+    let mut out_slot_li: Vec<(usize, usize)> = Vec::with_capacity(raw_out_li.len());
+    for (id, meta_idx) in raw_out_li {
+      let cell_idx = sorted_col_id_li.binary_search(&id).ok()?;
+      out_slot_li.push((cell_idx, meta_idx));
+    }
+    Some(Self {
+      sorted_col_id_li,
+      out_slot_li,
+    })
+  }
+}
+
+/// Whether `pred_li` consists solely of one equality predicate per PK column
+/// on bit-exact point-key types, so a successful PK lookup already proves it.
+pub(super) fn is_pred_covered_by_pk(
+  plan: &PlanRef<'_>,
+  pred_li: &[ExprId],
+  meta: &TableMeta,
+  projection: &[ColId],
+) -> bool {
+  let Some(pk_li) = pk_col_li(meta) else {
+    return false;
+  };
+  if pk_li.is_empty()
+    || pk_li.len() > 64
+    || !pk_li.iter().all(|cid| {
+      meta
+        .column(*cid)
+        .is_some_and(|col| !col.dropped && is_point_unique_key_type(col.pg_type))
+    })
+  {
+    return false;
+  }
+  let conjunct_li = collect_conjunct_li(&plan.expr, pred_li);
+  if conjunct_li.len() != pk_li.len() {
+    return false;
+  }
+  let mut matched = 0_u64;
+  for expr in conjunct_li {
+    let Some(ExprNode::Binary {
+      op: BinaryOp::Eq,
+      left,
+      right,
+    }) = plan.expr.node(expr)
+    else {
+      return false;
+    };
+    let (cid, val_expr) =
+      if let Some(cid) = unwrap_same_family_col(plan, *left, meta, Some(projection)) {
+        (cid, *right)
+      } else if let Some(cid) = unwrap_same_family_col(plan, *right, meta, Some(projection)) {
+        (cid, *left)
+      } else {
+        return false;
+      };
+    if !expr_is_const(plan, val_expr) {
+      return false;
+    }
+    let Some(pos) = pk_li.iter().position(|&pk_cid| pk_cid == cid) else {
+      return false;
+    };
+    let bit = 1_u64 << pos;
+    if matched & bit != 0 {
+      return false;
+    }
+    matched |= bit;
+  }
+  matched.count_ones() as usize == pk_li.len()
+}
+
+fn push_span(span_li: &mut Vec<(u32, u32)>, start: usize, len: usize) -> PgResult<()> {
+  let start = u32::try_from(start)
+    .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat result exceeds 4 GiB"))?;
+  let len =
+    u32::try_from(len).map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat cell exceeds 4 GiB"))?;
+  span_li.push((start, len));
+  Ok(())
+}
+
+fn encode_flat_borrowed(
+  out: &mut FastFlatOut<'_>,
+  val: Datum<'_>,
+  col_idx: usize,
+) -> PgResult<()> {
   if val.is_null() {
     out.span_li.push((FLAT_NULL_START, 0));
     return Ok(());
@@ -51,14 +168,93 @@ fn encode_flat_datum(out: &mut FastFlatOut<'_>, val: &OwnedDatum, col_idx: usize
     .copied()
     .unwrap_or(FormatCode::Text);
   let start = out.buf.len();
-  encode_row_cell_into(out.buf, val.as_datum(), ty, fmt, out.time_zone)?;
+  encode_row_cell_into(out.buf, val, ty, fmt, out.time_zone)?;
   let len = out.buf.len() - start;
-  let start = u32::try_from(start)
-    .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat result exceeds 4 GiB"))?;
-  let len =
-    u32::try_from(len).map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat cell exceeds 4 GiB"))?;
-  out.span_li.push((start, len));
-  Ok(())
+  push_span(out.span_li, start, len)
+}
+
+fn encode_flat_datum(out: &mut FastFlatOut<'_>, val: &OwnedDatum, col_idx: usize) -> PgResult<()> {
+  encode_flat_borrowed(out, val.as_datum(), col_idx)
+}
+
+/// Streams a single authenticated Row v2 frame directly into `FastFlatOut`
+/// without allocating `Vec<OwnedDatum>` or per-column `LocalHipStr` values.
+fn encode_row_v2_direct_into_flat(
+  fast: &PointSelectFastPlan,
+  direct: &DirectFlatPlan,
+  key: &[u8],
+  raw: &[u8],
+  keyspace_id: KeyspaceId,
+  out: &mut FastFlatOut<'_>,
+) -> PgResult<usize> {
+  const STACK_CELL_CAP: usize = 32;
+  let parsed = RowV2::parse(raw, RowKeyAad::new(keyspace_id, key))
+    .map_err(|err| store_error_diag(err.into()))?;
+  let need = direct.sorted_col_id_li.len();
+  let mut stack = [RowCell::Absent; STACK_CELL_CAP];
+  let mut heap: Vec<RowCell<'_>> = Vec::new();
+  let cell_li: &mut [RowCell<'_>] = if need <= STACK_CELL_CAP {
+    &mut stack[..need]
+  } else {
+    heap.resize(need, RowCell::Absent);
+    &mut heap[..need]
+  };
+  let mut pos = 0_usize;
+  parsed
+    .visit_col_li::<TupleError, _>(&direct.sorted_col_id_li, |_, cell| {
+      if let Some(slot) = cell_li.get_mut(pos) {
+        *slot = cell;
+      }
+      pos += 1;
+      Ok(())
+    })
+    .map_err(|err| store_error_diag(err.into()))?;
+
+  let meta = fast.store.meta();
+  out.span_li.reserve(direct.out_slot_li.len());
+  for (out_idx, &(cell_idx, meta_idx)) in direct.out_slot_li.iter().enumerate() {
+    let cell = cell_li.get(cell_idx).copied().unwrap_or(RowCell::Absent);
+    match cell {
+      RowCell::Null => out.span_li.push((FLAT_NULL_START, 0)),
+      RowCell::Absent => {
+        let col_meta = meta
+          .column_li
+          .get(meta_idx)
+          .ok_or_else(|| internal("projected column metadata missing"))?;
+        let owned = apply_numeric_scale(
+          default_value(col_meta).map_err(store_error_diag)?,
+          col_meta.numeric_scale(),
+        );
+        encode_flat_datum(out, &owned, out_idx)?;
+      }
+      RowCell::Value(raw_val) => {
+        let col_meta = meta
+          .column_li
+          .get(meta_idx)
+          .ok_or_else(|| internal("projected column metadata missing"))?;
+        let out_ty = out
+          .col_ty_li
+          .get(out_idx)
+          .copied()
+          .unwrap_or(SqlType::Unknown);
+        match decode_v2_col_borrowed(raw_val, col_meta).map_err(store_error_diag)? {
+          DecodedCell::Borrowed(Datum::Text(text))
+            if matches!(
+              out_ty,
+              SqlType::Text | SqlType::Varchar | SqlType::Char | SqlType::Name | SqlType::Unknown
+            ) =>
+          {
+            let start = out.buf.len();
+            out.buf.extend_from_slice(text.as_bytes());
+            push_span(out.span_li, start, text.len())?;
+          }
+          DecodedCell::Borrowed(datum) => encode_flat_borrowed(out, datum, out_idx)?,
+          DecodedCell::Owned(owned) => encode_flat_datum(out, &owned, out_idx)?,
+        }
+      }
+    }
+  }
+  Ok(1)
 }
 
 fn encode_projected_into_flat(
@@ -104,6 +300,13 @@ fn decode_filter_encode_one(
   ctx: OneRowCtx<'_>,
   out: &mut FastFlatOut<'_>,
 ) -> PgResult<usize> {
+  if ctx.from_pk
+    && fast.pred_covered_by_pk
+    && let Some(direct) = &fast.direct_flat
+    && direct.out_slot_li.len() == out.col_ty_li.len()
+  {
+    return encode_row_v2_direct_into_flat(fast, direct, key, raw, ctx.keyspace_id, out);
+  }
   let row = fast
     .store
     .decode_projected(raw, &fast.projection, RowKeyAad::new(ctx.keyspace_id, key))
@@ -114,9 +317,11 @@ fn decode_filter_encode_one(
     now_micro: Some(ctx.now_micro),
     effect: ctx.effect,
   };
-  for pred in &fast.pred_li {
-    if !predicate_holds_env(plan_ref, *pred, &row, ctx.slot, env).map_err(exec_diag)? {
-      return Ok(0);
+  if !ctx.from_pk || !fast.pred_covered_by_pk {
+    for pred in &fast.pred_li {
+      if !predicate_holds_env(plan_ref, *pred, &row, ctx.slot, env).map_err(exec_diag)? {
+        return Ok(0);
+      }
     }
   }
   encode_projected_into_flat(fast, plan_ref, &row, ctx.slot, env, out)?;
@@ -298,6 +503,7 @@ async fn execute_autocommit_unique<B: KvClient>(
     slot: req.slot,
     now_micro: req.stmt_now_micro,
     effect: req.effect,
+    from_pk: false,
   };
   Ok(Some(decode_filter_encode_one(
     req.fast,
@@ -369,6 +575,7 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
           slot: &slot,
           now_micro: stmt_now_micro,
           effect: effect_cell.as_deref(),
+          from_pk: true,
         };
         return Ok(Some(decode_filter_encode_one(
           fast,

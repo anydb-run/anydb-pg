@@ -1,11 +1,14 @@
 //! Zero-transaction point select and zero-clone point update fast paths.
 
-use std::error;
+use std::{error, rc::Rc};
 
-use anydb_pg_engine::QueryOutcome;
-use anydb_pg_proto::PgResult;
+use anydb_base::{SqlType, TimeoutBudget, TimeoutCeiling};
+use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
+use anydb_pg_err::OidMap;
+use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
+use hio_sync::AbortSource;
 use support::MockInstance;
 
 use crate::support;
@@ -182,6 +185,159 @@ fn point_update_swaps_columns_from_the_original_row() -> TestResult {
     let untouched = sql(session.execute("SELECT a, b FROM sw WHERE id = 2").await)?;
     assert_eq!(cell(&untouched, 0, 0), "30");
     assert_eq!(cell(&untouched, 0, 1), "40");
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn direct_flat_point_select_ycsb_types_defaults_and_contradiction() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let mut session = instance.session()?;
+    sql(
+      session
+        .execute(
+          "CREATE TABLE ycsb_pt (
+            k1 int4,
+            k2 text,
+            f0 varchar(120),
+            f1 varchar(120),
+            f2 char(6),
+            f3 bytea,
+            f4 numeric(10, 2),
+            f5 int8,
+            PRIMARY KEY (k1, k2)
+          )",
+        )
+        .await,
+    )?;
+    let v0 = "a".repeat(100);
+    let v1 = "b".repeat(100);
+    sql(
+      session
+        .execute(&format!(
+          "INSERT INTO ycsb_pt VALUES (1, 'p', '{v0}', '{v1}', 'hi', E'\\\\x00abff', 12.30, NULL)"
+        ))
+        .await,
+    )?;
+    // ADD COLUMN DEFAULT tests RowCell::Absent fallback inside direct flat streaming.
+    sql(
+      session
+        .execute("ALTER TABLE ycsb_pt ADD COLUMN f6 text DEFAULT 'def-val'")
+        .await,
+    )?;
+
+    let out = sql(
+      session
+        .execute(
+          "SELECT f1, f0, f1, f2, f3, f4, f5, f6 FROM ycsb_pt WHERE k1 = 1 AND k2 = 'p'",
+        )
+        .await,
+    )?;
+    assert_eq!(out.row_li.len(), 1);
+    assert_eq!(cell(&out, 0, 0), v1);
+    assert_eq!(cell(&out, 0, 1), v0);
+    assert_eq!(cell(&out, 0, 2), v1);
+    assert_eq!(cell(&out, 0, 3), "hi");
+    assert_eq!(cell(&out, 0, 4), "\\x00abff");
+    assert_eq!(cell(&out, 0, 5), "12.30");
+    assert_eq!(cell(&out, 0, 6), "NULL");
+    assert_eq!(cell(&out, 0, 7), "def-val");
+
+    // Binary format code on direct flat path using EmbedSqlSession.
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (org, db, role) = engine
+      .seed("bin_org", "bin_db", "bin_user", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(org, db, role).identity.clone();
+    let mut spi = EmbedSqlSession::new(engine, auth);
+    let abort = AbortSource::new().token();
+    let budget = TimeoutBudget::empty();
+    sql(
+      spi
+        .execute_simple(
+          "CREATE TABLE ycsb_bin (k1 int4, k2 text, f0 varchar(120), f5 int8, PRIMARY KEY (k1, k2))",
+          budget,
+          &abort,
+        )
+        .await,
+    )?;
+    sql(
+      spi
+        .execute_simple(
+          &format!("INSERT INTO ycsb_bin VALUES (1, 'p', '{v0}', NULL)"),
+          budget,
+          &abort,
+        )
+        .await,
+    )?;
+    sql(
+      spi
+        .execute_simple(
+          "ALTER TABLE ycsb_bin ADD COLUMN f6 text DEFAULT 'def-val'",
+          budget,
+          &abort,
+        )
+        .await,
+    )?;
+    sql(
+      spi
+        .parse(
+          "ycsb_sel",
+          "SELECT f0, f5, f6 FROM ycsb_bin WHERE k1 = $1 AND k2 = $2",
+          &[OidMap::oid(SqlType::Int4), OidMap::oid(SqlType::Text)],
+          budget,
+          &abort,
+        )
+        .await,
+    )?;
+    sql(
+      spi
+        .bind(BindReq {
+          portal: "",
+          stmt: "ycsb_sel",
+          param_format_li: &[FormatCode::Text, FormatCode::Text],
+          param_val_li: &[Some(b"1".as_slice()), Some(b"p".as_slice())],
+          result_format_li: &[FormatCode::Binary],
+        })
+        .await,
+    )?;
+    let bin = sql(spi.execute_portal("", 0, budget, &abort).await)?;
+    let ExecOutput::RowSet(batch) = bin else {
+      return Err("expected RowSet from binary point select".into());
+    };
+    assert_eq!(batch.row_li.len(), 1);
+    assert_eq!(batch.row_li[0][0], Some(v0.as_bytes()));
+    assert_eq!(batch.row_li[0][1], None);
+    assert_eq!(batch.row_li[0][2], Some(b"def-val".as_slice()));
+
+    // Contradictory PK equality must NOT skip predicate checks.
+    let empty = sql(
+      session
+        .execute("SELECT f0 FROM ycsb_pt WHERE k1 = 1 AND k1 = 2 AND k2 = 'p'")
+        .await,
+    )?;
+    assert!(empty.row_li.is_empty());
+
+    // Point update across wide VARCHAR columns verifies encode_row_xmin_with_cap round-trip.
+    let v0_new = "c".repeat(110);
+    sql(
+      session
+        .execute(&format!(
+          "UPDATE ycsb_pt SET f0 = '{v0_new}', f5 = 99 WHERE k1 = 1 AND k2 = 'p'"
+        ))
+        .await,
+    )?;
+    let updated = sql(
+      session
+        .execute("SELECT f0, f5, f6 FROM ycsb_pt WHERE k1 = 1 AND k2 = 'p'")
+        .await,
+    )?;
+    assert_eq!(cell(&updated, 0, 0), v0_new);
+    assert_eq!(cell(&updated, 0, 1), "99");
+    assert_eq!(cell(&updated, 0, 2), "def-val");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
