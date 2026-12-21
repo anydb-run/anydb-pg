@@ -7,7 +7,7 @@ use anydb_catalog::{
   Catalog, Error as CatalogError, SchemaFence, TableLockHolderId, TableLockScope,
   check_schema_fence, table_lock_holder_key,
 };
-use anydb_kv::KvClient;
+use anydb_kv::{GetReq, KvClient, ReadMode};
 use anydb_kv_proto::kvrpcpb::Assertion;
 use anydb_pg_parser::TableLockMode;
 use anydb_pg_proto::pg_error;
@@ -36,6 +36,9 @@ type SavepointSnapshot = (String, TableLockMap);
 /// Acquisition generation of one held mode rank.
 type TableLockEpochMap = HashMap<(TableLockKey, u8), u64>;
 
+/// Upper-bound TSO recorded when one held mode rank was committed durably.
+type TableLockTsMap = HashMap<(TableLockKey, u8), u64>;
+
 /// One durable table-lock transition from the persisted mode set to the
 /// session's desired mode set.
 #[derive(Debug, Clone, Copy)]
@@ -62,6 +65,8 @@ struct SessionTableLock {
   savepoints: Vec<SavepointSnapshot>,
   /// Acquisition generation of each held mode rank.
   epoch: TableLockEpochMap,
+  /// Upper-bound TSO observed right after each durable holder row committed.
+  acquired_ts: TableLockTsMap,
   /// The owning session is gone; only durable cleanup remains.
   orphan: bool,
   /// Tables whose autocommit statement used the weak fast path and still need
@@ -122,13 +127,14 @@ pub(super) fn local_has_mode(engine_key: usize, session: u64, key: TableLockKey,
   })
 }
 
-/// Records one acquired mode rank and its generation in the local session.
+/// Records one acquired mode rank, its generation, and commit upper-bound TSO.
 pub(super) fn local_add_mode(
   engine_key: usize,
   session: u64,
   key: TableLockKey,
   mode: u8,
   epoch: u64,
+  acquired_ts: u64,
 ) {
   let bit = 1_u8 << mode;
   TABLE_LOCKS.with(|cell| {
@@ -137,6 +143,11 @@ pub(super) fn local_add_mode(
     *state.held.entry(key).or_insert(0) |= bit;
     *state.durable.entry(key).or_insert(0) |= bit;
     state.epoch.insert((key, mode), epoch);
+    state
+      .acquired_ts
+      .entry((key, mode))
+      .and_modify(|prev| *prev = (*prev).max(acquired_ts))
+      .or_insert(acquired_ts);
   });
 }
 
@@ -235,14 +246,14 @@ fn record_durable_op(engine_key: usize, session: u64, op: TableLockOp) {
           state.durable.remove(&key);
         }
         state.epoch.remove(&(key, mode));
+        state.acquired_ts.remove(&(key, mode));
       }
     }
   });
 }
 
-/// Durable holder-row assertions that let a statement transaction detect a
-/// lost lock before it commits.
-fn local_guard_li(engine_key: usize, session: u64, owner: LeaseOwnerId) -> Vec<Vec<u8>> {
+/// Durable holder-row assertions paired with their acquisition upper-bound TSO.
+fn local_guard_li(engine_key: usize, session: u64, owner: LeaseOwnerId) -> Vec<(Vec<u8>, u64)> {
   TABLE_LOCKS.with(|cell| {
     let map = cell.borrow();
     let Some(state) = map.get(&(engine_key, session)) else {
@@ -257,6 +268,11 @@ fn local_guard_li(engine_key: usize, session: u64, owner: LeaseOwnerId) -> Vec<V
         let Some(&epoch) = state.epoch.get(&((org_id, db_id, table_id), mode)) else {
           continue;
         };
+        let acquired_ts = state
+          .acquired_ts
+          .get(&((org_id, db_id, table_id), mode))
+          .copied()
+          .unwrap_or(0);
         let key = table_lock_holder_key(
           TableLockScope {
             org_id,
@@ -270,7 +286,7 @@ fn local_guard_li(engine_key: usize, session: u64, owner: LeaseOwnerId) -> Vec<V
           mode,
           epoch,
         );
-        out.push(key);
+        out.push((key, acquired_ts));
       }
     }
     out
@@ -610,11 +626,39 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let Some(txn_rc) = self.txn.shared.clone() else {
       return Err(internal("transaction was not started"));
     };
-    let mut txn = txn_rc.lock().await;
-    for key in guard_li {
-      txn
-        .lock_with_assertion(&key, Assertion::Exist)
-        .map_err(store_error_diag)?;
+    let mut late_li = Vec::new();
+    {
+      let mut txn = txn_rc.lock().await;
+      let txn_start_ts = txn.start_ts();
+      for (key, acquired_ts) in guard_li {
+        if acquired_ts <= txn_start_ts {
+          txn
+            .lock_with_assertion(&key, Assertion::Exist)
+            .map_err(store_error_diag)?;
+        } else {
+          // Holder row committed after this explicit transaction's `start_ts`, so
+          // verify it live at the current TSO rather than asserting invisibly at `start_ts`.
+          late_li.push(key);
+        }
+      }
+    }
+    if !late_li.is_empty() {
+      let backend = self.engine.catalog.kv.backend();
+      let probe_ts = backend.tso().await.map_err(store_diag)?;
+      let raw_li = backend
+        .get(GetReq {
+          key_li: late_li,
+          ts: probe_ts,
+          mode: ReadMode::Leader,
+          budget,
+          now: Instant::now(),
+          request_source: None,
+        })
+        .await
+        .map_err(store_diag)?;
+      if raw_li.iter().any(Option::is_none) {
+        return Err(pg_error("40001", "table lock holder was lost before commit"));
+      }
     }
     Ok(())
   }

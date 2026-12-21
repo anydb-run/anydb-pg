@@ -170,6 +170,62 @@ impl<B: KvClient> TriggerHostImpl<'_, B> {
     }
   }
 
+  /// Stages an async `anydb.invoke('/path')` outbox item inside the active SQL transaction.
+  async fn stage_anydb_invoke(
+    &mut self,
+    trigger: &TriggerMeta,
+    event: Event,
+    old: Option<&RowImage>,
+    new: Option<&RowImage>,
+  ) -> Result<(), Tier2Error> {
+    if trigger.timing != Timing::After {
+      return Err(Tier2Error::sql(
+        "42P17",
+        "anydb.invoke() triggers must be AFTER triggers",
+      ));
+    }
+    let path = parse_invoke_path(&trigger.arg_li)
+      .map_err(|err| Tier2Error::sql(err.sqlstate(), err.to_string()))?;
+    let (target_module, target_sub_path) = split_invoke_target(&path);
+    let schema = self
+      .host
+      .engine
+      .catalog
+      .dir
+      .borrow()
+      .schema_by_id(self.meta.org_id, self.meta.db_id, self.meta.schema_id)
+      .map_or_else(String::new, |entry| entry.name.to_string());
+    let source_path = format!("pg/{schema}/{}", self.meta.name.as_str());
+    let event_kind = event_keyword(event).to_ascii_lowercase();
+    let payload = encode_invoke_payload(self.meta, trigger, event, &schema, old, new);
+    let seq = self.host.next_transition_id.get().wrapping_add(1);
+    self.host.next_transition_id.set(seq);
+    let event_id = self.host.txn_start_ts.wrapping_shl(16) | (seq & 0xffff);
+    let ts_ms = u64::try_from((self.host.stmt_now_micro / 1_000).max(0)).unwrap_or(0);
+    let entry = InvokeOutboxEntry {
+      event_id,
+      tenant_id: self.meta.org_id.get(),
+      source_path,
+      event_kind,
+      ts_ms,
+      target_module,
+      target_sub_path,
+      payload,
+      next_attempt_ms: ts_ms,
+      max_retry: DEFAULT_INVOKE_MAX_RETRY,
+      base_backoff_ms: DEFAULT_INVOKE_BACKOFF_MS,
+    };
+    let key = invoke_outbox_key(entry.next_attempt_ms, entry.event_id);
+    let val = entry.encode_json();
+    let mut txn = self.host.txn.lock().await;
+    txn
+      .put(&key, &val)
+      .map_err(|err| Tier2Error::message(err.to_string()))?;
+    drop(txn);
+    self.fired = self.fired.saturating_add(1);
+    Ok(())
+  }
+
   /// Resolves one trigger's compiled function by its registered name.
   fn find_func(&mut self, trigger: &TriggerMeta) -> Result<(String, CompiledFunction), Tier2Error> {
     find_trigger_func(
@@ -223,6 +279,12 @@ impl<B: KvClient> TriggerHost for TriggerHostImpl<'_, B> {
     row: RowView<'_>,
     transition: Option<&TransitionTable<'_, S>>,
   ) -> Result<Option<RowImage>, Self::Error> {
+    if is_anydb_invoke_fn(trigger.function.as_str()) {
+      self
+        .stage_anydb_invoke(trigger, event, row.old, row.new)
+        .await?;
+      return Ok(None);
+    }
     let (sig_text, func) = self.find_func(trigger)?;
     if func.ret != RetKind::Trigger {
       return Err(Tier2Error::sql(
@@ -278,6 +340,10 @@ impl<B: KvClient> TriggerHost for TriggerHostImpl<'_, B> {
     event: Event,
     transition: Option<&TransitionTable<'_, S>>,
   ) -> Result<(), Self::Error> {
+    if is_anydb_invoke_fn(trigger.function.as_str()) {
+      self.stage_anydb_invoke(trigger, event, None, None).await?;
+      return Ok(());
+    }
     let (sig_text, func) = self.find_func(trigger)?;
     if func.ret != RetKind::Trigger {
       return Err(Tier2Error::sql(
@@ -317,6 +383,93 @@ impl<B: KvClient> TriggerHost for TriggerHostImpl<'_, B> {
     });
     drop(guard);
     outcome
+  }
+}
+
+/// Encodes row images into a compact JSON payload for `anydb.invoke()`.
+fn encode_invoke_payload(
+  meta: &TableMeta,
+  trigger: &TriggerMeta,
+  event: Event,
+  schema: &str,
+  old: Option<&RowImage>,
+  new: Option<&RowImage>,
+) -> Vec<u8> {
+  let mut out = String::with_capacity(128);
+  out.push_str("{\"schema\":");
+  push_json_str(&mut out, schema);
+  out.push_str(",\"table\":");
+  push_json_str(&mut out, meta.name.as_str());
+  out.push_str(",\"trigger\":");
+  push_json_str(&mut out, trigger.name.as_str());
+  out.push_str(",\"op\":");
+  push_json_str(&mut out, event_keyword(event));
+  out.push_str(",\"old\":");
+  push_row_json(&mut out, meta, old);
+  out.push_str(",\"new\":");
+  push_row_json(&mut out, meta, new);
+  out.push('}');
+  out.into_bytes()
+}
+
+fn push_row_json(out: &mut String, meta: &TableMeta, row: Option<&RowImage>) {
+  let Some(img) = row else {
+    out.push_str("null");
+    return;
+  };
+  out.push('{');
+  let mut first = true;
+  for (ord, col) in meta.column_li.iter().enumerate() {
+    if col.dropped {
+      continue;
+    }
+    if !first {
+      out.push(',');
+    }
+    first = false;
+    push_json_str(out, col.name.as_str());
+    out.push(':');
+    let datum = img.val_li.get(ord).unwrap_or(&OwnedDatum::Null);
+    push_datum_json(out, datum);
+  }
+  out.push('}');
+}
+
+fn push_datum_json(out: &mut String, datum: &OwnedDatum) {
+  match datum {
+    OwnedDatum::Null => out.push_str("null"),
+    OwnedDatum::Bool(b) => out.push_str(if *b { "true" } else { "false" }),
+    OwnedDatum::Int1(v) => out.push_str(&v.to_string()),
+    OwnedDatum::Uint1(v) => out.push_str(&v.to_string()),
+    OwnedDatum::Int2(v) => out.push_str(&v.to_string()),
+    OwnedDatum::Uint2(v) => out.push_str(&v.to_string()),
+    OwnedDatum::Int4(v) => out.push_str(&v.to_string()),
+    OwnedDatum::Uint4(v) => out.push_str(&v.to_string()),
+    OwnedDatum::Int8(v) => out.push_str(&v.to_string()),
+    OwnedDatum::Uint8(v) => out.push_str(&v.to_string()),
+    OwnedDatum::Int128(v) => out.push_str(&v.get().to_string()),
+    OwnedDatum::Uint128(v) => out.push_str(&v.get().to_string()),
+    OwnedDatum::Oid(v) => out.push_str(&v.to_string()),
+    OwnedDatum::Float4(v) => {
+      if v.is_finite() {
+        out.push_str(&v.to_string());
+      } else {
+        out.push_str("null");
+      }
+    }
+    OwnedDatum::Float8(v) => {
+      if v.is_finite() {
+        out.push_str(&v.to_string());
+      } else {
+        out.push_str("null");
+      }
+    }
+    OwnedDatum::Text(s) => push_json_str(out, s.as_str()),
+    OwnedDatum::Uuid(u) => push_json_str(out, &u.to_string()),
+    OwnedDatum::Timestamp(ts) => push_json_str(out, &ts.to_string()),
+    OwnedDatum::Inet(ip) => push_json_str(out, &ip.to_string()),
+    OwnedDatum::Numeric(n) => push_json_str(out, &n.to_string()),
+    other => push_json_str(out, &format!("{other:?}")),
   }
 }
 

@@ -282,84 +282,109 @@ pub(crate) async fn exec_create_trigger<B: KvClient>(
     }
   }
 
+  // Parse trigger function arguments before resolving so `anydb.invoke('/path')`
+  // can bypass catalog routine lookup and validate its target path early.
+  let arg_li: Vec<LocalHipStr<'static>> = arena
+    .list_slice(def.arg_li)
+    .iter()
+    .map(|id| LocalHipStr::from(arena.node(*id).span().slice(sql).trim()))
+    .collect();
+
   // Resolve and validate the trigger function.
   let func_parts = node_list_part_li(arena, def.function);
-  let (func_schema_opt, func_name) = match func_parts.as_slice() {
-    [fn_name] => (None, fn_name.as_str()),
-    [.., schema, fn_name] => {
-      if engine
-        .catalog
-        .dir
-        .borrow()
-        .schema(auth.org_id, auth.db_id, schema)
-        .is_none()
-      {
-        return Err(pg_error(
-          SQLSTATE_UNDEFINED_SCHEMA,
-          format!("schema \"{schema}\" does not exist"),
-        ));
-      }
-      (Some(schema.as_str()), fn_name.as_str())
-    }
-    [] => {
+  let is_async_invoke = match func_parts.as_slice() {
+    [.., schema, fn_name] => is_anydb_invoke_parts(Some(schema.as_str()), fn_name.as_str()),
+    _ => false,
+  };
+  let function = if is_async_invoke {
+    if timing != TriggerTiming::After {
       return Err(pg_error(
-        SQLSTATE_SYNTAX_ERROR,
-        "missing trigger function name",
+        SQLSTATE_INVALID_OBJECT_DEFINITION,
+        "anydb.invoke() triggers must be AFTER triggers",
       ));
     }
-  };
-  let resolved_search: Vec<String> = search_li
-    .iter()
-    .map(|entry| {
-      if entry == "$user" {
-        auth.role_name.to_string()
-      } else {
-        entry.clone()
-      }
-    })
-    .collect();
-  let function = match engine.tier2.resolve_trigger_function(
-    auth.org_id,
-    auth.db_id,
-    func_schema_opt,
-    func_name,
-    &resolved_search,
-  ) {
-    Ok(resolved) => resolved,
-    Err((sqlstate, message)) => {
-      // Also check plugin-registered functions so a non-trigger plugin function reports
-      // `42P17` rather than `42883`.
-      let plugin_scope = engine.plugin_scope(auth.org_id, auth.db_id);
-      if let Some(plugin_fn) =
-        engine
-          .plugin
-          .reg
+    if def.is_constraint {
+      return Err(pg_error(
+        SQLSTATE_INVALID_OBJECT_DEFINITION,
+        "anydb.invoke() cannot be declared as a CONSTRAINT TRIGGER",
+      ));
+    }
+    parse_invoke_path(&arg_li)
+      .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err.to_string()))?;
+    String::from(ANYDB_INVOKE_FN)
+  } else {
+    let (func_schema_opt, func_name) = match func_parts.as_slice() {
+      [fn_name] => (None, fn_name.as_str()),
+      [.., schema, fn_name] => {
+        if engine
+          .catalog
+          .dir
           .borrow()
-          .resolve_func_in(plugin_scope, func_name, 0)
-      {
-        if plugin_fn.ret_ty != SqlType::Trigger {
+          .schema(auth.org_id, auth.db_id, schema)
+          .is_none()
+        {
           return Err(pg_error(
-            SQLSTATE_INVALID_OBJECT_DEFINITION,
-            format!("function {func_name}() must return type trigger"),
+            SQLSTATE_UNDEFINED_SCHEMA,
+            format!("schema \"{schema}\" does not exist"),
           ));
         }
+        (Some(schema.as_str()), fn_name.as_str())
+      }
+      [] => {
         return Err(pg_error(
-          SQLSTATE_FEATURE_NOT_SUPPORTED,
-          format!("C/extension trigger function \"{func_name}\" is not supported"),
+          SQLSTATE_SYNTAX_ERROR,
+          "missing trigger function name",
         ));
       }
-      return Err(pg_error(sqlstate, message));
+    };
+    let resolved_search: Vec<String> = search_li
+      .iter()
+      .map(|entry| {
+        if entry == "$user" {
+          auth.role_name.to_string()
+        } else {
+          entry.clone()
+        }
+      })
+      .collect();
+    match engine.tier2.resolve_trigger_function(
+      auth.org_id,
+      auth.db_id,
+      func_schema_opt,
+      func_name,
+      &resolved_search,
+    ) {
+      Ok(resolved) => resolved,
+      Err((sqlstate, message)) => {
+        // Also check plugin-registered functions so a non-trigger plugin function reports
+        // `42P17` rather than `42883`.
+        let plugin_scope = engine.plugin_scope(auth.org_id, auth.db_id);
+        if let Some(plugin_fn) =
+          engine
+            .plugin
+            .reg
+            .borrow()
+            .resolve_func_in(plugin_scope, func_name, 0)
+        {
+          if plugin_fn.ret_ty != SqlType::Trigger {
+            return Err(pg_error(
+              SQLSTATE_INVALID_OBJECT_DEFINITION,
+              format!("function {func_name}() must return type trigger"),
+            ));
+          }
+          return Err(pg_error(
+            SQLSTATE_FEATURE_NOT_SUPPORTED,
+            format!("C/extension trigger function \"{func_name}\" is not supported"),
+          ));
+        }
+        return Err(pg_error(sqlstate, message));
+      }
     }
   };
 
   let when_expr = def
     .when
     .map(|expr| LocalHipStr::from(arena.expr(expr).span().slice(sql)));
-  let arg_li: Vec<LocalHipStr<'static>> = arena
-    .list_slice(def.arg_li)
-    .iter()
-    .map(|id| LocalHipStr::from(arena.node(*id).span().slice(sql).trim()))
-    .collect();
 
   let mut meta = TriggerMeta {
     oid: 0,

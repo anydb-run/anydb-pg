@@ -68,8 +68,8 @@ pub(super) use anydb_plugin_spi::{
 pub(super) use anydb_sql_ir::PolicyCommand;
 pub(super) use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 pub(super) use anydb_trigger::{
-  Enable as TriggerEnable, Event as TriggerEvent, Level as TriggerLevel, Timing as TriggerTiming,
-  TriggerMeta,
+  ANYDB_INVOKE_FN, Enable as TriggerEnable, Event as TriggerEvent, Level as TriggerLevel,
+  Timing as TriggerTiming, TriggerMeta, is_anydb_invoke_parts, parse_invoke_path,
 };
 pub(super) use hio::{sync::Mutex, time::sleep};
 pub(super) use hio_sync::AbortSource;

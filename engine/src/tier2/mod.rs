@@ -64,10 +64,12 @@ use anydb_plan::rls::{Cmd as RlsCmd, RlsPlan, RlsPlanner, RlsPolicy, RlsRequest,
 use anydb_plugin_spi::{PluginFuncDef, PluginVolatility};
 use anydb_sql_dialect::PgDialect;
 use anydb_trigger::{
-  AfterEvent, AfterQueue, AfterQueueCursor, DEFAULT_MAX_STACK_DEPTH, Enable, EngineError,
-  Error as TriggerError, Event, EventSet, HostFailure, Level, ReplRole, RowImage, RowView,
-  SpillHandle, StackGuard, Timing, TransitionCapture, TransitionName, TransitionSpill,
-  TransitionTable, TriggerHost, TriggerMeta, TriggerRunner, TriggerSet,
+  AfterEvent, AfterQueue, AfterQueueCursor, DEFAULT_INVOKE_BACKOFF_MS, DEFAULT_INVOKE_MAX_RETRY,
+  DEFAULT_MAX_STACK_DEPTH, Enable, EngineError, Error as TriggerError, Event, EventSet,
+  HostFailure, InvokeOutboxEntry, Level, ReplRole, RowImage, RowView, SpillHandle, StackGuard,
+  Timing, TransitionCapture, TransitionName, TransitionSpill, TransitionTable, TriggerHost,
+  TriggerMeta, TriggerRunner, TriggerSet, invoke_outbox_key, is_anydb_invoke_fn,
+  parse_invoke_path, push_json_str, split_invoke_target,
 };
 use hio::fs as hio_fs;
 use hio_sync::{AbortToken, Notify};

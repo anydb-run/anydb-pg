@@ -354,6 +354,7 @@ dependencies = [
  "anydb_base",
  "anydb_kv",
  "anydb_kv_proto",
+ "anydb_kv_spi",
  "anydb_tuple",
  "hio",
  "ihash",
@@ -366,6 +367,13 @@ name = "anydb_kv_proto"
 version = "0.1.2"
 dependencies = [
  "prost",
+]
+
+[[package]]
+name = "anydb_kv_spi"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

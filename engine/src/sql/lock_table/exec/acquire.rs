@@ -234,7 +234,14 @@ pub(super) async fn acquire_lock<B: KvClient>(
     match outcome {
       TableLockAcquire::Acquired => {
         let already_held = local_has_mode(engine_key, session, key, mode);
-        local_add_mode(engine_key, session, key, mode, epoch);
+        let acquired_ts = engine
+          .catalog
+          .kv
+          .backend()
+          .tso()
+          .await
+          .map_err(store_diag)?;
+        local_add_mode(engine_key, session, key, mode, epoch, acquired_ts);
         if mode >= mode_rank(TableLockMode::Share)
           && !matview_backing
           && let Err(diag) =
