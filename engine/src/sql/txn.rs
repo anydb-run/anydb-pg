@@ -10,6 +10,14 @@ mod commit;
 mod control;
 use crate::tier2::{DeferredFireReq, SetConstraintsReq, parse_set_constraints_sql};
 
+/// Execution metadata looked up once per portal invocation.
+pub(super) struct PortalExecMeta {
+  pub sql: Option<Rc<str>>,
+  pub needs_cluster_view: bool,
+  pub ro_point: bool,
+  pub skip_stmt_now: bool,
+}
+
 impl<B: KvClient> EmbedSqlSession<B> {
   pub(super) async fn release_xact_advisory(&self) {
     let session = self.advisory_session();
@@ -87,39 +95,46 @@ impl<B: KvClient> EmbedSqlSession<B> {
       .any(|needle| contains_ascii_ci(bytes, needle))
   }
 
-  /// Looks up portal query text, cluster-view flag, and read-only point-select
-  /// eligibility in a single portal + prepared lookup.
-  pub(super) fn portal_exec_meta(
-    &self,
-    portal: &str,
-    max_row: u32,
-  ) -> (Option<Rc<str>>, bool, bool) {
+  /// Execution metadata looked up once per portal invocation.
+  pub(super) fn portal_exec_meta(&self, portal: &str, max_row: u32) -> PortalExecMeta {
     let Some(prepared) = self
       .plan
       .portal
       .get(portal)
       .and_then(|bound| self.plan.prepared.get(&bound.stmt))
     else {
-      return (None, false, false);
+      return PortalExecMeta {
+        sql: None,
+        needs_cluster_view: false,
+        ro_point: false,
+        skip_stmt_now: false,
+      };
     };
-    let is_ro_point = !self.txn.explicit
+    let cached = self.cached_plan_entry(prepared);
+    let ro_point = !self.txn.explicit
       && self.txn.shared.is_none()
       && max_row == 0
       && self.default_isolation_level().is_read_committed()
       && prepared.can_fast_exec
       && self.engine.is_node_lease_live()
-      && self.cached_plan_entry(prepared).is_some_and(|entry| {
+      && cached.as_ref().is_some_and(|entry| {
         entry.point_fast.is_some()
           && matches!(
             entry.plan.node(entry.plan.root()),
             Some(PlanNode::Project { .. } | PlanNode::Limit { .. })
           )
       });
-    (
-      Some(Rc::clone(&prepared.trimmed_sql)),
-      prepared.needs_cluster_view,
-      is_ro_point,
-    )
+    let skip_stmt_now = prepared.can_fast_exec
+      && cached.as_ref().is_some_and(|entry| {
+        entry.point_fast.as_ref().is_some_and(|f| !f.needs_effect)
+          || entry.point_update.as_ref().is_some_and(|f| !f.needs_effect)
+      });
+    PortalExecMeta {
+      sql: Some(Rc::clone(&prepared.trimmed_sql)),
+      needs_cluster_view: prepared.needs_cluster_view,
+      ro_point,
+      skip_stmt_now,
+    }
   }
 
   /// Diagnostic for a remote cancel or administrator terminate.

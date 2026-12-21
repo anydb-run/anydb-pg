@@ -140,7 +140,8 @@ impl<B: KvClient> EmbedSqlSession<B> {
       if cancel.as_ref().is_some_and(AbortToken::is_aborted) {
         return Err(lock_cancel_diag());
       }
-      if let Some(kind) = budget.expired_kind(Instant::now())
+      if budget.effective_deadline().is_some()
+        && let Some(kind) = budget.expired_kind(Instant::now())
         && let Some((_, rel_name, _)) = req_li.first()
       {
         return Err(lock_timeout_diag(kind, rel_name));

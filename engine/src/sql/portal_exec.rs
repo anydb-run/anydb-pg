@@ -598,7 +598,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
     timeout: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<ExecOutput<'s>> {
-    self.env.stmt_now_micro = now_us();
+    let meta = self.portal_exec_meta(portal, max_row);
+    if !meta.skip_stmt_now {
+      self.env.stmt_now_micro = now_us();
+    }
     let metric = Rc::clone(&self.env.metric);
     let _active = metric.enter_active();
     let engine = Rc::clone(&self.engine);
@@ -610,7 +613,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
     if self.txn.state == TransactionStatus::Idle {
       pinned(|| self.release_table_locks_durable(timeout)).await?;
     }
-    let (sql_text, needs_cluster_view, ro_point) = self.portal_exec_meta(portal, max_row);
+    let sql_text = meta.sql;
+    let needs_cluster_view = meta.needs_cluster_view;
+    let ro_point = meta.ro_point;
     let sql = sql_text.as_deref().unwrap_or("");
     let prep = match self.try_begin_execution_fast(
       session_pid,

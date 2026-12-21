@@ -639,10 +639,11 @@ async fn drive_listener<L: ListenerTask>(mut task: L, stop: Shutdown) {
   }
 }
 
-/// Background scheduling group aligned with `anydb_grpc::sched::BACKGROUND_GROUP` (`id = 2`, share `1_000`).
+/// Background scheduling group aligned with `anydb_net` (`id = 1`, share `250`).
 ///
-/// `anydb_pg_server` does not depend on `anydb_grpc`; groups `3..=7` stay
-const BACKGROUND_GROUP: SchedGroup = match SchedGroup::from_raw(2) {
+/// Foreground OLTP sessions stay on `SchedGroup::DEFAULT` (`0`, share `1_000`);
+/// groups `3..=7` stay reserved for per-organization WFQ shares.
+const BACKGROUND_GROUP: SchedGroup = match SchedGroup::from_raw(1) {
   Some(group) => group,
   None => SchedGroup::DEFAULT,
 };

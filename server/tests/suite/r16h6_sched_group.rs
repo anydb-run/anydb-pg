@@ -27,10 +27,10 @@ use crate::support::{
   session::MockSession,
 };
 
-/// Expected foreground group identifier matching `anydb_grpc::sched::OLTP_GROUP`.
-const OLTP_GROUP_ID: u8 = 1;
-/// Expected background group identifier matching `anydb_grpc::sched::BACKGROUND_GROUP`.
-const BACKGROUND_GROUP_ID: u8 = 2;
+/// Expected foreground group identifier (`SchedGroup::DEFAULT`).
+const OLTP_GROUP_ID: u8 = 0;
+/// Expected background group identifier (`1`, 1:4 ratio against `DEFAULT_SHARE`).
+const BACKGROUND_GROUP_ID: u8 = 1;
 
 /// Records the scheduling group observed by cluster notify/cancel polls.
 struct RecordingListener {
@@ -161,8 +161,9 @@ async fn pg_sessions_run_in_oltp_and_cluster_listeners_run_in_background() {
 
   let oltp = SchedGroup::from_raw(OLTP_GROUP_ID).expect("oltp group");
   let bg = SchedGroup::from_raw(BACKGROUND_GROUP_ID).expect("background group");
-  assert_eq!(group_share(oltp), 4_000);
-  assert_eq!(group_share(bg), 1_000);
+  assert_eq!(group_share(oltp), DEFAULT_SHARE);
+  assert_eq!(group_share(bg), 250);
+  assert_eq!(group_share(oltp), group_share(bg) * 4);
   for raw_id in 3_u8..=7 {
     if let Some(org_group) = SchedGroup::from_raw(raw_id) {
       assert_eq!(group_share(org_group), DEFAULT_SHARE);
