@@ -63,7 +63,6 @@ fn reconcile_shared_for<B: KvClient>(engine: &EngineCtx<B>) -> Rc<Cell<u64>> {
     cell
   })
 }
-
 fn register_engine_rc<B: KvClient>(engine_rc: &Rc<EngineCtx<B>>, auth: &SessionIdentity) {
   let key = engine_key_of(engine_rc.as_ref());
   let erased: Rc<dyn Any> = engine_rc.clone();
@@ -73,10 +72,11 @@ fn register_engine_rc<B: KvClient>(engine_rc: &Rc<EngineCtx<B>>, auth: &SessionI
     reg.retain(|_, entry| entry.weak.strong_count() > 0);
     let entry = reg.entry(key).or_default();
     entry.weak = weak;
-    entry.auth_li.insert((auth.org_id, auth.db_id), auth.clone());
+    entry
+      .auth_li
+      .insert((auth.org_id, auth.db_id), auth.clone());
   });
 }
-
 fn lookup_engine_rc<B: KvClient>(
   engine_key: usize,
   org_id: OrgId,
@@ -98,7 +98,6 @@ fn lookup_engine_rc<B: KvClient>(
     (Some(engine_rc), auth)
   })
 }
-
 fn register_abort_map<B: KvClient>(engine: &EngineCtx<B>) {
   let engine_key = engine_key_of(engine);
   let map = Rc::clone(&engine.cluster.sub_abort);
@@ -113,7 +112,6 @@ fn register_abort_map<B: KvClient>(engine: &EngineCtx<B>) {
     reg.push((engine_key, Rc::downgrade(&map)));
   });
 }
-
 fn stop_registered_workers<F>(mut matches: F) -> Vec<Rc<Cell<bool>>>
 where
   F: FnMut(OrgId, DatabaseId, &str, u32) -> bool,
@@ -152,7 +150,6 @@ where
   }
   done_li
 }
-
 fn cleanup_engine_registries(engine_key: usize) {
   SUB_RECONCILE_SHARED.with(|shared| shared.borrow_mut().remove(&engine_key));
   SUB_ENGINE_REG.with(|reg| reg.borrow_mut().remove(&engine_key));
