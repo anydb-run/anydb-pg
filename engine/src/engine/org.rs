@@ -363,6 +363,8 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         })
       })
       .collect();
+    drop(table_by_id);
+    drop(view_by_id);
     EmbedCatalog {
       db_li,
       schema_li,

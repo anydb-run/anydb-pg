@@ -248,7 +248,7 @@ version = "0.2.0"
 version = "0.9.2"
 
 [workspace.dependencies.ihash]
-version = "0.2.5"
+version = "0.3.1"
 
 [workspace.dependencies.ipnet]
 version = "2.12.3"
