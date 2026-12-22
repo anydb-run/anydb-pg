@@ -5,12 +5,13 @@ use std::{collections::VecDeque, future::Future};
 use anydb_base::{OwnedDatum, SqlArray, SqlType};
 use anydb_pg_plpgsql::{
   CallCfg, CallResult, CompiledFunction, Error, NoticeLevel, Result, TriggerCtx, compile_create,
-  format_datum, invoke_async, invoke_do_async, invoke_trigger_async, like, notice_level,
+  format_datum, invoke_async, invoke_do_async, invoke_trigger_async, notice_level,
 };
 use anydb_sql_vm::{
   Diagnostic, Error as AnydbSqlVmError, HostOp, Result as VmResult, RoutineCursorSpi,
   RoutineHostSpi,
 };
+use byte_wild::Fold;
 use hio::MockRuntime;
 use hipstr::LocalHipStr;
 
@@ -294,13 +295,24 @@ impl RoutineHostSpi for MockHost {
         if value.is_null() || pattern.is_null() {
           return Ok(OwnedDatum::Null);
         }
-        Ok(OwnedDatum::Bool(
-          like(
-            &format_datum(&value),
-            &format_datum(&pattern),
-            *case_insensitive,
-          ) != *negated,
-        ))
+        let fold = if *case_insensitive {
+          Fold::Ascii
+        } else {
+          Fold::None
+        };
+        let matched = byte_wild::like_match_with(
+          &format_datum(&pattern),
+          &format_datum(&value),
+          Some('\\'),
+          fold,
+        )
+        .map_err(|_| {
+          vm_error(Error::raise(
+            "22023",
+            "LIKE pattern must not end with escape character",
+          ))
+        })?;
+        Ok(OwnedDatum::Bool(matched != *negated))
       }
       HostOp::Concat => {
         let left = arg_li.first().cloned().unwrap_or(OwnedDatum::Null);

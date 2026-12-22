@@ -15,6 +15,7 @@ use anydb_plan::{BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext};
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::HostOp;
 use anydb_trigger::RowImage;
+use byte_wild::Fold;
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, hash64};
@@ -690,7 +691,12 @@ fn eval_like(case_insensitive: bool, negated: bool, arg_li: &[OwnedDatum]) -> Pl
   }
   let text = anydb_pg_plpgsql::format_datum(&value);
   let pattern = anydb_pg_plpgsql::format_datum(&pattern);
-  Ok(OwnedDatum::Bool(
-    anydb_pg_plpgsql::like(&text, &pattern, case_insensitive) != negated,
-  ))
+  let fold = if case_insensitive {
+    Fold::Ascii
+  } else {
+    Fold::None
+  };
+  let matched = byte_wild::like_match_with(&pattern, &text, Some('\\'), fold)
+    .map_err(|_| PlError::raise("22023", "LIKE pattern must not end with escape character"))?;
+  Ok(OwnedDatum::Bool(matched != negated))
 }

@@ -234,6 +234,7 @@ dependencies = [
  "anydb_fts_core",
  "anydb_int",
  "anydb_tuple",
+ "byte_wild",
  "crc32fast",
  "fancy-regex",
  "fastrand",
@@ -487,6 +488,7 @@ dependencies = [
  "anydb_trigger",
  "anydb_tuple",
  "anydb_usage",
+ "byte_wild",
  "cron_tick",
  "hio",
  "hio_chan",
@@ -562,6 +564,7 @@ dependencies = [
  "anydb_pg_parser",
  "anydb_sql_dialect",
  "anydb_sql_vm",
+ "byte_wild",
  "hio",
  "hipstr",
  "ihash",
@@ -1050,9 +1053,9 @@ checksum = "87a0cf66fd1eb2fb7b822cb78370d82303750809bc6ba855f3f58e517d3238db"
 
 [[package]]
 name = "byte_wild"
-version = "0.1.0"
+version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "1faada89c9e79d827683e8eb36a858511e447f1dd44832c03966471b715ae1cb"
+checksum = "df6dac9bd3e1c3b84c36d317d4c8e1f7641ec73434d9235a791c7b4eab207423"
 
 [[package]]
 name = "bytemuck"

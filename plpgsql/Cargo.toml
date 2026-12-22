@@ -25,4 +25,5 @@ thiserror.workspace = true
 pg_bytea = "0.1.1"
 
 [dev-dependencies]
+byte_wild = "0.2.0"
 hio = { workspace = true, features = ["mock"] }

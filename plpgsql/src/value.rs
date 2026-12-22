@@ -2,7 +2,7 @@
 //!
 //! Operator evaluation itself lives in the shared `sql/vm`; this module keeps
 //! the operator spellings the AST records and the text formatting the host
-//! adapter still needs for `LIKE` and notice arguments.
+//! adapter still needs for `LIKE` operands and notice arguments.
 
 use anydb_base::{OwnedDatum, write_date, write_time, write_time_tz};
 
@@ -144,87 +144,4 @@ pub fn format_datum(value: &OwnedDatum) -> String {
     OwnedDatum::Numeric(value) => value.to_string(),
     OwnedDatum::Array(value) => value.to_string(),
   }
-}
-
-/// One decoded `LIKE` pattern element.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Pat {
-  /// `%`.
-  Star,
-  /// `_`.
-  One,
-  /// Literal character.
-  Lit(char),
-}
-
-/// Decodes a pattern with the default backslash escape.
-fn decode_pattern(pattern: &str) -> Vec<Pat> {
-  let char_li: Vec<char> = pattern.chars().collect();
-  let mut out = Vec::with_capacity(char_li.len());
-  let mut idx = 0usize;
-  while idx < char_li.len() {
-    match char_li[idx] {
-      '\\' if idx + 1 < char_li.len() => {
-        out.push(Pat::Lit(char_li[idx + 1]));
-        idx += 2;
-      }
-      '%' => {
-        out.push(Pat::Star);
-        idx += 1;
-      }
-      '_' => {
-        out.push(Pat::One);
-        idx += 1;
-      }
-      ch => {
-        out.push(Pat::Lit(ch));
-        idx += 1;
-      }
-    }
-  }
-  out
-}
-
-/// SQL `LIKE` / `ILIKE` matcher with greedy `%` backtracking.
-///
-/// Runs in `O(text + pattern)` time and space: no regular expression and no
-/// recursive retry. A backslash escapes the next pattern character.
-pub fn like(text: &str, pattern: &str, case_insensitive: bool) -> bool {
-  let text_li: Vec<char> = text.chars().collect();
-  let pattern_li = decode_pattern(pattern);
-  let eq = |left: char, right: char| {
-    left == right || (case_insensitive && left.eq_ignore_ascii_case(&right))
-  };
-  let (mut ti, mut pi) = (0usize, 0usize);
-  let mut star: Option<usize> = None;
-  let mut mark = 0usize;
-  while ti < text_li.len() {
-    match pattern_li.get(pi) {
-      Some(Pat::Star) => {
-        star = Some(pi);
-        mark = ti;
-        pi += 1;
-      }
-      Some(Pat::One) => {
-        pi += 1;
-        ti += 1;
-      }
-      Some(Pat::Lit(expected)) if eq(*expected, text_li[ti]) => {
-        pi += 1;
-        ti += 1;
-      }
-      _ => {
-        let Some(star_pi) = star else {
-          return false;
-        };
-        mark += 1;
-        ti = mark;
-        pi = star_pi + 1;
-      }
-    }
-  }
-  while pattern_li.get(pi) == Some(&Pat::Star) {
-    pi += 1;
-  }
-  pi == pattern_li.len()
 }

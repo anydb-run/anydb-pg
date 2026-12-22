@@ -1,10 +1,12 @@
 //! In-memory PostgreSQL object ACLs, object owners, default privileges, and startup role defaults.
 
+use core::hash::Hasher;
+
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TableId};
 use anydb_kv_spi::KvStore;
 use anydb_plan::resolve_role_member;
 use hipstr::LocalHipStr;
-use ihash::HashMap;
+use ihash::{HashMap, IHasher};
 
 use super::{EngineCtx, acl_types::*, catalog_view::EmbedCatalog};
 
@@ -72,25 +74,28 @@ impl DbAclDomain {
 }
 
 /// Content fingerprint of the role and membership graph in one catalog snapshot.
+///
+/// Both lists are count-prefixed and every name is length-prefixed, so neither
+/// a list boundary nor a name boundary can collide with another one.
 fn role_graph_sig(catalog: &EmbedCatalog) -> u64 {
-  let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-  let mut feed = |bytes: &[u8]| {
-    for byte in bytes {
-      hash ^= u64::from(*byte);
-      hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-    }
-    hash ^= 0xff;
-    hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
-  };
+  let mut hasher = IHasher::new();
+  hasher.write_usize(catalog.role_li.len());
   for role in &catalog.role_li {
-    feed(&role.role_id.get().to_be_bytes());
-    feed(role.name.as_bytes());
+    hasher.write_u64(role.role_id.get());
+    hash_name(&mut hasher, role.name.as_bytes());
   }
+  hasher.write_usize(catalog.role_member_li.len());
   for (granted, member) in &catalog.role_member_li {
-    feed(granted.as_bytes());
-    feed(member.as_bytes());
+    hash_name(&mut hasher, granted.as_bytes());
+    hash_name(&mut hasher, member.as_bytes());
   }
-  hash
+  hasher.finish()
+}
+
+/// Feeds one variable-length name with its length prefix.
+fn hash_name(hasher: &mut IHasher, name: &[u8]) {
+  hasher.write_usize(name.len());
+  hasher.write(name);
 }
 
 /// Per-core ACL, object-owner, default-privilege, and default-role table.

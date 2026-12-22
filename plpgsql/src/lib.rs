@@ -37,7 +37,7 @@ pub use host::{Notice, NoticeLevel, notice_level};
 pub use ir::{CompiledFunction, OutCol, ParamDef, RetKind};
 pub use parse::{parse_body, parse_do, parse_function};
 pub use run::{invoke_async, invoke_do_async, invoke_trigger_async};
-pub use value::{format_datum, like};
+pub use value::format_datum;
 
 /// Parses and compiles one `CREATE FUNCTION` / `CREATE PROCEDURE` statement.
 pub fn compile_create(src: &str) -> Result<CompiledFunction> {

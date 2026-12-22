@@ -102,6 +102,7 @@ hio = { workspace = true, default-features = false, features = [
 pg_bytea = "0.1.1"
 ordkey = "0.1.0"
 wsieve = "0.1.1"
+byte_wild = "0.2.0"
 
 [dev-dependencies]
 anydb_kv_mock.workspace = true
