@@ -29,10 +29,10 @@ anydb_store.workspace = true
 anydb_tuple.workspace = true
 thiserror.workspace = true
 smallvec.workspace = true
-hio_conn = "0.1.0"
+hio_conn = "0.1.2"
 pg_bytea = "0.1.1"
 
 [dev-dependencies]
 anydb_pg_server.workspace = true
 hio = { workspace = true, features = ["mock", "macro"] }
-hio_exec = "0.2.3"
+hio_exec = "0.2.4"

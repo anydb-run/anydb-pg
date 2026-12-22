@@ -86,14 +86,14 @@ anydb_org.workspace = true
 anydb_trigger.workspace = true
 anydb_tuple.workspace = true
 anydb_usage.workspace = true
-hio_ctrl = "0.1.0"
+hio_ctrl = "0.1.1"
 record_boundary = "0.1.0"
 hlc_clock = "0.2.0"
 cron_tick = "0.1.0"
 anydb_kv_spi.workspace = true
-hio_exec = "0.2.3"
+hio_exec = "0.2.4"
 hio_chan = { version = "0.2.2", features = ["rt"] }
-hio_trait = "0.2.1"
+hio_trait = "0.2.2"
 hio = { workspace = true, default-features = false, features = [
   "fs",
   "net",
@@ -101,7 +101,7 @@ hio = { workspace = true, default-features = false, features = [
 ] }
 pg_bytea = "0.1.1"
 ordkey = "0.1.0"
-wsieve = "0.1.0"
+wsieve = "0.1.1"
 
 [dev-dependencies]
 anydb_kv_mock.workspace = true

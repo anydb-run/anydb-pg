@@ -224,19 +224,19 @@ version = "1.0.15"
 version = "0.4.4"
 
 [workspace.dependencies.hio]
-version = "0.2.3"
+version = "0.2.4"
 
 [workspace.dependencies.hio_buf]
-version = "0.2.2"
+version = "0.2.4"
 
 [workspace.dependencies.hio_cert]
-version = "0.2.1"
+version = "0.2.2"
 
 [workspace.dependencies.hio_mesh]
 version = "0.2.1"
 
 [workspace.dependencies.hio_sync]
-version = "0.2.1"
+version = "0.2.2"
 
 [workspace.dependencies.hio_tls]
 version = "0.2.0"
