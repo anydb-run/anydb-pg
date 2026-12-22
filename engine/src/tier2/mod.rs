@@ -64,12 +64,13 @@ use anydb_pg_plpgsql::{
 use anydb_pg_server::notify::Notification;
 use anydb_plan::rls::{Cmd as RlsCmd, RlsPlan, RlsPlanner, RlsPolicy, RlsRequest, RlsRow};
 use anydb_sql_dialect::PgDialect;
+use anydb_tenant::{OutboxEntry, encode_outbox_row};
 use anydb_trigger::{
   AfterEvent, AfterQueue, AfterQueueCursor, DEFAULT_INVOKE_BACKOFF_MS, DEFAULT_INVOKE_MAX_RETRY,
   DEFAULT_MAX_STACK_DEPTH, Enable, EngineError, Error as TriggerError, Event, EventSet,
-  HostFailure, InvokeOutboxEntry, Level, ReplRole, RowImage, RowView, SpillHandle, StackGuard,
+  HostFailure, Level, ReplRole, RowImage, RowView, SpillHandle, StackGuard,
   Timing, TransitionCapture, TransitionName, TransitionSpill, TransitionTable, TriggerHost,
-  TriggerMeta, TriggerRunner, TriggerSet, invoke_outbox_key, is_anydb_invoke_fn, parse_invoke_path,
+  TriggerMeta, TriggerRunner, TriggerSet, is_anydb_invoke_fn, parse_invoke_path,
   push_json_str, split_invoke_target,
 };
 use hio::fs as hio_fs;

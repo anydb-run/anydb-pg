@@ -202,21 +202,33 @@ impl<B: KvStore + Clone + 'static> TriggerHostImpl<'_, B> {
     self.host.next_transition_id.set(seq);
     let event_id = self.host.txn_start_ts.wrapping_shl(16) | (seq & 0xffff);
     let ts_ms = u64::try_from((self.host.stmt_now_micro / 1_000).max(0)).unwrap_or(0);
-    let entry = InvokeOutboxEntry {
+    let tenant_id = self.meta.org_id.get();
+    let origin = anydb_tenant_spi::TenantId::new(tenant_id)
+      .ok_or_else(|| Tier2Error::message("trigger tenant id is zero"))?;
+    let entry = OutboxEntry {
       event_id,
-      tenant_id: self.meta.org_id.get(),
+      origin_tenant_id: tenant_id,
+      runner_tenant_id: tenant_id,
+      engine_id: anydb_tenant_spi::EngineId::PG.get(),
       source_path,
       event_kind,
-      ts_ms,
+      commit_ts: ts_ms,
+      trace_id: event_id,
+      hop_depth: 0,
+      truncated: false,
+      locator: Vec::new(),
+      inline_payload: payload,
+      next_attempt_ms: ts_ms,
+      rule_id: 0,
       target_module,
       target_sub_path,
-      payload,
-      next_attempt_ms: ts_ms,
+      target_version: None,
+      attempt: 1,
       max_retry: DEFAULT_INVOKE_MAX_RETRY,
       base_backoff_ms: DEFAULT_INVOKE_BACKOFF_MS,
+      is_alert_rule: false,
     };
-    let key = invoke_outbox_key(entry.next_attempt_ms, entry.event_id);
-    let val = entry.encode_json();
+    let (key, val) = encode_outbox_row(origin, &entry);
     let mut txn = self.host.txn.lock().await;
     txn
       .put(&key, &val)

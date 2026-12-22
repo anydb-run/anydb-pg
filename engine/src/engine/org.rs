@@ -593,6 +593,41 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       .await
   }
 
+  /// Upserts one org with an explicit identifier for control-plane tenant mapping.
+  ///
+  /// # Errors
+  ///
+  /// Returns the catalog write or PG allocation failure.
+  pub async fn ensure_org_id(
+    &self,
+    org_id: OrgId,
+    name: &str,
+    timeout: TimeoutCeiling,
+  ) -> Result<OrgMeta> {
+    if org_id.get() == 0 {
+      return Err(Error::Runtime(Box::new(String::from(
+        "org id must not be zero",
+      ))));
+    }
+    let meta = OrgMeta {
+      org_id,
+      name: LocalHipStr::from(name),
+      timeout_ceiling: timeout,
+      max_conn: 0,
+      require_tls: false,
+      suspended: false,
+      enabled_engine_set: EnabledEngineSet::ALL,
+    };
+    let store = self.org_store()?;
+    let commit_ts = store.upsert_org(&meta, TimeoutBudget::empty()).await?;
+    self.catalog.dir.borrow_mut().insert_org(name, org_id);
+    self.invalidate_sys_org_cache(org_id);
+    self.invalidate_org_plane_li(OrgInvalidation::org(org_id, commit_ts));
+    self.forward_org_invalidation(org_id);
+    self.ensure_pg_allocation(org_id).await?;
+    Ok(meta)
+  }
+
   /// Creates one org row under an explicit statement budget.
   pub async fn create_org_budget(
     &self,

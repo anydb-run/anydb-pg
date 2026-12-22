@@ -50,6 +50,7 @@ serde.workspace = true
 sonic-rs.workspace = true
 zmij.workspace = true
 anydb_admin_core.workspace = true
+anydb_tenant.workspace = true
 anydb_tenant_spi.workspace = true
 anydb_sys_table.workspace = true
 drs_kdf.workspace = true

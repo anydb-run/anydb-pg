@@ -8,7 +8,9 @@ use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use anydb_store::{SqlTxn, SqlTxnCfg};
-use anydb_trigger::{INVOKE_OUTBOX_END, INVOKE_OUTBOX_PREFIX};
+use anydb_sys_table::{decode_stored, prefix_upper, tenant_main_prefix};
+use anydb_tenant::{OUTBOX_TABLE, OutboxEntry};
+use anydb_tenant_spi::TenantId;
 use hio::MockRuntime;
 use simple::{exec, try_exec};
 use stack::on_test_stack;
@@ -30,7 +32,14 @@ where
 
 async fn open_session_with_kv(
   tag: &str,
-) -> Result<(EmbedSqlSession<ScopedMemKvStore>, ScopedMemKvStore), Box<dyn error::Error>> {
+) -> Result<
+  (
+    EmbedSqlSession<ScopedMemKvStore>,
+    ScopedMemKvStore,
+    TenantId,
+  ),
+  Box<dyn error::Error>,
+> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let kv = engine.kv_backend();
   let (org, db, role) = engine
@@ -42,27 +51,32 @@ async fn open_session_with_kv(
     )
     .await?;
   let auth = auth_lookup(org, db, role).identity.clone();
-  Ok((EmbedSqlSession::new(engine, auth), kv))
+  let origin = TenantId::new(auth.org_id.get()).expect("org tenant id");
+  Ok((EmbedSqlSession::new(engine, auth), kv, origin))
 }
 
-async fn scan_outbox(kv: &ScopedMemKvStore) -> Result<Vec<(Vec<u8>, String)>, Box<dyn error::Error>> {
+async fn scan_outbox(
+  kv: &ScopedMemKvStore,
+  origin: TenantId,
+) -> Result<Vec<(Vec<u8>, OutboxEntry)>, Box<dyn error::Error>> {
+  let start = tenant_main_prefix(origin, OUTBOX_TABLE);
+  let end = prefix_upper(&start).expect("outbox prefix bound");
   let mut txn = SqlTxn::begin(kv.clone(), SqlTxnCfg::new()).await?;
-  let row_li = txn
-    .scan(INVOKE_OUTBOX_PREFIX, INVOKE_OUTBOX_END, 64)
-    .await?;
+  let row_li = txn.scan(&start, &end, 64).await?;
   txn.rollback().await?;
-  Ok(
-    row_li
-      .into_iter()
-      .map(|(k, v)| (k, String::from_utf8_lossy(&v).into_owned()))
-      .collect(),
-  )
+  let mut out = Vec::with_capacity(row_li.len());
+  for (key, val) in row_li {
+    let stored = decode_stored(&val)?;
+    let entry: OutboxEntry = icode::decode(&stored.payload)?;
+    out.push((key, entry));
+  }
+  Ok(out)
 }
 
 #[test]
 fn anydb_invoke_commit_triggers_and_rollback_zero_leak() -> TestResult {
   run_on_stack(|| async {
-    let (mut sess, kv) = open_session_with_kv("invoke_txn").await?;
+    let (mut sess, kv, origin) = open_session_with_kv("invoke_txn").await?;
     exec(
       &mut sess,
       "CREATE TABLE cert_item (id INT PRIMARY KEY, domain TEXT)",
@@ -99,7 +113,7 @@ fn anydb_invoke_commit_triggers_and_rollback_zero_leak() -> TestResult {
       "INSERT INTO cert_item VALUES (1, 'auto.example.com')",
     )
     .await?;
-    assert_eq!(scan_outbox(&kv).await?.len(), 1);
+    assert_eq!(scan_outbox(&kv, origin).await?.len(), 1);
 
     // Rolled-back transaction leaks zero outbox rows.
     exec(&mut sess, "BEGIN").await?;
@@ -109,7 +123,7 @@ fn anydb_invoke_commit_triggers_and_rollback_zero_leak() -> TestResult {
     )
     .await?;
     exec(&mut sess, "ROLLBACK").await?;
-    assert_eq!(scan_outbox(&kv).await?.len(), 1);
+    assert_eq!(scan_outbox(&kv, origin).await?.len(), 1);
 
     // Explicit BEGIN/COMMIT stages one additional outbox row.
     exec(&mut sess, "BEGIN").await?;
@@ -119,7 +133,7 @@ fn anydb_invoke_commit_triggers_and_rollback_zero_leak() -> TestResult {
     )
     .await?;
     exec(&mut sess, "COMMIT").await?;
-    assert_eq!(scan_outbox(&kv).await?.len(), 2);
+    assert_eq!(scan_outbox(&kv, origin).await?.len(), 2);
 
     // Savepoint rollback discards only the rolled-back insert's outbox row.
     exec(&mut sess, "BEGIN").await?;
@@ -137,13 +151,16 @@ fn anydb_invoke_commit_triggers_and_rollback_zero_leak() -> TestResult {
     exec(&mut sess, "ROLLBACK TO SAVEPOINT sp1").await?;
     exec(&mut sess, "COMMIT").await?;
 
-    let entries = scan_outbox(&kv).await?;
+    let entries = scan_outbox(&kv, origin).await?;
     assert_eq!(entries.len(), 3, "entries={entries:?}");
-    for (key, val) in &entries {
-      assert!(key.starts_with(INVOKE_OUTBOX_PREFIX));
-      assert!(val.contains("\"mod_name\":\"ops/cert/dispatch\""), "{val}");
-      assert!(val.contains("\"event_kind\":\"insert\""), "{val}");
-      assert!(val.contains("\"source_kind\":0"), "{val}");
+    let outbox_start = tenant_main_prefix(origin, OUTBOX_TABLE);
+    for (key, entry) in &entries {
+      assert!(key.starts_with(&outbox_start));
+      assert_eq!(entry.target_module, "ops/cert/dispatch");
+      assert_eq!(entry.event_kind, "insert");
+      assert_eq!(entry.source_path, "pg/public/cert_item");
+      assert_eq!(entry.hop_depth, 0);
+      assert_eq!(entry.max_retry, anydb_trigger::DEFAULT_INVOKE_MAX_RETRY);
     }
     Ok(())
   })
