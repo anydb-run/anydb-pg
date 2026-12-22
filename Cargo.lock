@@ -47,7 +47,6 @@ dependencies = [
  "anydb_org",
  "anydb_tuple",
  "anydb_usage",
- "hio_sync",
  "hlc_clock",
  "ihash",
  "itoa",
@@ -79,7 +78,6 @@ version = "0.1.4"
 dependencies = [
  "anydb_int",
  "bigdecimal",
- "fastrand",
  "getrandom 0.4.4",
  "hashbrown",
  "hio",
@@ -92,7 +90,6 @@ dependencies = [
  "ipnet",
  "itoa",
  "jiff 1.1.1",
- "libc",
  "ordkey",
  "pg_bytea",
  "sha2 0.11.3",
@@ -117,12 +114,9 @@ dependencies = [
  "hipstr",
  "hlc_clock",
  "ihash",
- "ipnet",
- "jiff 1.1.1",
  "ordkey",
  "strum",
  "thiserror",
- "uuid",
  "zerocopy",
 ]
 
@@ -210,7 +204,6 @@ dependencies = [
  "equi_depth",
  "freq_sketch",
  "hio",
- "hio_buf",
  "hio_chan",
  "hio_exec",
  "hio_sync",
@@ -371,7 +364,6 @@ dependencies = [
  "hio_conn",
  "hio_slab",
  "hio_sync",
- "hio_tls",
  "hio_trait",
  "hipstr",
  "ihash",
@@ -571,9 +563,9 @@ dependencies = [
  "anydb_sql_dialect",
  "anydb_sql_vm",
  "hio",
- "hio_slab",
  "hipstr",
  "ihash",
+ "pg_bytea",
  "thiserror",
 ]
 
@@ -844,11 +836,9 @@ dependencies = [
  "anydb_sql_dialect",
  "hio_sync",
  "hipstr",
- "jiff 1.1.1",
  "log",
  "lz4_frame",
  "thiserror",
- "uuid",
 ]
 
 [[package]]
@@ -879,10 +869,8 @@ dependencies = [
  "hio_sync",
  "hlc_clock",
  "ihash",
- "itoa",
  "ordkey",
  "thiserror",
- "zerocopy",
 ]
 
 [[package]]

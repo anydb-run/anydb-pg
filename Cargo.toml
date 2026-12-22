@@ -235,9 +235,6 @@ version = "0.2.1"
 [workspace.dependencies.hio_mesh]
 version = "0.2.1"
 
-[workspace.dependencies.hio_slab]
-version = "0.2.1"
-
 [workspace.dependencies.hio_sync]
 version = "0.2.1"
 

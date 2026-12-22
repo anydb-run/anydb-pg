@@ -14,7 +14,6 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-hio_slab.workspace = true
 hipstr.workspace = true
 ihash.workspace = true
 anydb_base.workspace = true
@@ -23,6 +22,7 @@ anydb_pg_err.workspace = true
 anydb_sql_dialect.workspace = true
 anydb_sql_vm.workspace = true
 thiserror.workspace = true
+pg_bytea = "0.1.1"
 
 [dev-dependencies]
 hio = { workspace = true, features = ["mock"] }

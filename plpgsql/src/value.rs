@@ -104,15 +104,7 @@ pub fn format_datum(value: &OwnedDatum) -> String {
     OwnedDatum::Float4(value) => value.to_string(),
     OwnedDatum::Float8(value) => value.to_string(),
     OwnedDatum::Text(value) => value.to_string(),
-    OwnedDatum::Bytea(value) => {
-      let mut out = String::with_capacity(value.len() * 2 + 2);
-      out.push_str("\\x");
-      for byte in value.as_slice() {
-        out.push(char::from_digit(u32::from(*byte >> 4), 16).unwrap_or('0'));
-        out.push(char::from_digit(u32::from(*byte & 0xf), 16).unwrap_or('0'));
-      }
-      out
-    }
+    OwnedDatum::Bytea(value) => pg_bytea::encode(value.as_slice()),
     OwnedDatum::Uuid(value) => value.to_string(),
     OwnedDatum::Timestamp(value) => value.to_string(),
     OwnedDatum::Date(value) => {
