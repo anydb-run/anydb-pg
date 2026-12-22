@@ -1,6 +1,7 @@
 //! Integration tests for `CREATE TRIGGER ... EXECUTE FUNCTION anydb.invoke('/path')`
 //! verifying transactional outbox staging on commit and zero leaks on rollback / savepoint abort.
 
+use anydb_spi_type::TenantId;
 use std::{error, future::Future, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
@@ -10,7 +11,7 @@ use anydb_runtime::AnyDbConfig;
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_sys_table::{decode_stored, prefix_upper, tenant_main_prefix};
 use anydb_tenant::{OUTBOX_TABLE, OutboxEntry};
-use anydb_spi_tenant::TenantId;
+
 use hio::MockRuntime;
 use simple::{exec, try_exec};
 use stack::on_test_stack;

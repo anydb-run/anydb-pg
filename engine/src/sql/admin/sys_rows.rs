@@ -6,7 +6,8 @@ use anydb_spi_kv::KvStore;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_pg_sysview::AdminKind;
 use anydb_sys_table::{IndexDef, SysRecordTable, decode_stored};
-use anydb_spi_tenant::{SysScanReq, SysTableId, SysTableSpi, TenantId};
+use anydb_spi_type::TenantId;
+use anydb_spi_tenant::{SysScanReq, SysTableId, SysTableSpi};
 use ipnet::IpNet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 

@@ -335,7 +335,6 @@ dependencies = [
  "anydb_base",
  "anydb_spi_kv",
  "anydb_spi_type",
- "hio",
  "hio_exec",
  "hlc_clock",
  "ihash",
@@ -802,6 +801,8 @@ dependencies = [
 name = "anydb_spi_tenant"
 version = "0.1.0"
 dependencies = [
+ "anydb_spi_type",
+ "hio_sync",
  "thiserror",
 ]
 
@@ -868,6 +869,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_spi_kv",
  "anydb_spi_tenant",
+ "anydb_spi_type",
  "icode",
  "ihash",
  "ordkey",
@@ -879,6 +881,7 @@ version = "0.1.0"
 dependencies = [
  "anydb_spi_kv",
  "anydb_spi_tenant",
+ "anydb_spi_type",
  "anydb_sys_table",
  "icode",
  "ihash",
