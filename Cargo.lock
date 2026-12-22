@@ -347,6 +347,7 @@ version = "0.1.4"
 dependencies = [
  "anydb_base",
  "anydb_engine_spi",
+ "anydb_spi_net",
  "hio",
  "hio_buf",
  "hio_cert",
@@ -800,6 +801,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_spi_net"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_type",
+ "hio_buf",
+ "hio_sync",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_spi_plugin"
 version = "0.1.0"
 dependencies = [
@@ -881,6 +892,7 @@ dependencies = [
  "anydb_catalog",
  "anydb_index",
  "anydb_spi_kv",
+ "anydb_spi_rel",
  "anydb_spi_type",
  "anydb_tuple",
  "hipstr",
