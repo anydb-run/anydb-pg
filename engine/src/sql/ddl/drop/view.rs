@@ -12,7 +12,9 @@ use super::{
 };
 use crate::engine::ObjAclKind;
 
-pub(super) async fn drop_view_li<B: KvStore + Clone + 'static>(req: DropLiReq<'_, B>) -> PgResult<()> {
+pub(super) async fn drop_view_li<B: KvStore + Clone + 'static>(
+  req: DropLiReq<'_, B>,
+) -> PgResult<()> {
   let DropLiReq {
     engine,
     auth,

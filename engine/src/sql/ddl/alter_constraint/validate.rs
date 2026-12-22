@@ -274,7 +274,9 @@ pub(super) async fn propagate_constraint_to_leaves<B: KvStore + Clone + 'static>
   Ok(())
 }
 
-pub(super) async fn apply_pk_to_child<B: KvStore + Clone + 'static>(req: ChildPkApplyReq<'_, B>) -> PgResult<()> {
+pub(super) async fn apply_pk_to_child<B: KvStore + Clone + 'static>(
+  req: ChildPkApplyReq<'_, B>,
+) -> PgResult<()> {
   let ChildPkApplyReq {
     engine,
     auth,

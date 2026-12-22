@@ -2,8 +2,7 @@
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{DatabaseId, EngineKind, IndexId, OrgId, TableId};
-use anydb_catalog::autoid_key;
-use anydb_catalog::tso_to_hlc_u64;
+use anydb_catalog::{autoid_key, tso_to_hlc_u64};
 use anydb_kv_spi::KvStore;
 use ihash::{HashMap, HashMapExt};
 

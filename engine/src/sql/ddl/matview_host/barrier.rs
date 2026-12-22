@@ -54,7 +54,10 @@ impl RefreshGcBarrier {
     })
   }
 
-  pub(super) async fn renew_if_due<B: KvStore + Clone + 'static>(&self, _engine: &EngineCtx<B>) -> DdlResult<()> {
+  pub(super) async fn renew_if_due<B: KvStore + Clone + 'static>(
+    &self,
+    _engine: &EngineCtx<B>,
+  ) -> DdlResult<()> {
     if self.last.get().elapsed() < Duration::from_secs(MATVIEW_GC_BARRIER_RENEW_SEC) {
       return Ok(());
     }
@@ -71,10 +74,17 @@ impl RefreshGcBarrier {
     self.last.set(Instant::now());
     Ok(())
   }
-  pub(super) async fn release<B: KvStore + Clone + 'static>(self, _engine: &EngineCtx<B>) -> DdlResult<()> {
+  pub(super) async fn release<B: KvStore + Clone + 'static>(
+    self,
+    _engine: &EngineCtx<B>,
+  ) -> DdlResult<()> {
     self
       .safe_point
-      .delete_barrier(self.reg.keyspace_id(), self.reg.service_id(), Instant::now())
+      .delete_barrier(
+        self.reg.keyspace_id(),
+        self.reg.service_id(),
+        Instant::now(),
+      )
       .map_err(|err| DdlError::HostMsg(err.to_string()))?;
     Ok(())
   }

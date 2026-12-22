@@ -8,6 +8,7 @@ use crate::engine::auto_id_key_for_column;
 
 mod truncate;
 
+pub(crate) use truncate::{decode_truncate_marker, truncate_marker_key};
 pub(super) use truncate::{exec_truncate, rebind_ext_after_truncate};
 
 /// Removes one sequence's durable `SYS_AUTOID` row and resident windows.

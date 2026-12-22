@@ -480,7 +480,9 @@ struct IndexPublishReq<'a, B: KvStore + Clone + 'static> {
 /// `target_meta_li` holds the leaf descriptors that need a remapped child copy;
 /// the parent is always published. The descriptor carries the family in
 /// `TableMeta::index_li`, which is the only index definition track.
-async fn publish_index_descriptor<B: KvStore + Clone + 'static>(req: IndexPublishReq<'_, B>) -> PgResult<()> {
+async fn publish_index_descriptor<B: KvStore + Clone + 'static>(
+  req: IndexPublishReq<'_, B>,
+) -> PgResult<()> {
   let IndexPublishReq {
     engine,
     auth,

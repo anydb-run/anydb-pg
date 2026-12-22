@@ -28,7 +28,10 @@ impl<B: KvStore + Clone + 'static> Clone for RekeyCtx<'_, B> {
 impl<B: KvStore + Clone + 'static> Copy for RekeyCtx<'_, B> {}
 
 /// Root table descriptor owning shared HNSW indexes of a table or partition.
-fn hnsw_root_meta(engine: &EngineCtx<impl KvStore + Clone + 'static>, meta: &TableMeta) -> TableMeta {
+fn hnsw_root_meta(
+  engine: &EngineCtx<impl KvStore + Clone + 'static>,
+  meta: &TableMeta,
+) -> TableMeta {
   let tier2 = &engine.tier2;
   let (org_id, db_id) = (meta.org_id, meta.db_id);
   let mut root = meta.clone();
@@ -387,7 +390,9 @@ pub(in super::super) async fn rekey_attached_rows_with_ctx<B: KvStore + Clone + 
   .await
 }
 
-pub(super) async fn rekey_rows_with_ctx<B: KvStore + Clone + 'static>(req: RekeyRowsReq<'_, '_, B>) -> PgResult<()> {
+pub(super) async fn rekey_rows_with_ctx<B: KvStore + Clone + 'static>(
+  req: RekeyRowsReq<'_, '_, B>,
+) -> PgResult<()> {
   let RekeyRowsReq {
     engine,
     auth,

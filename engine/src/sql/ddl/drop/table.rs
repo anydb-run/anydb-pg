@@ -14,7 +14,9 @@ use super::{
 };
 use crate::engine::IndexUsageSyncReq;
 
-pub(super) async fn drop_table_li<B: KvStore + Clone + 'static>(req: DropLiReq<'_, B>) -> PgResult<()> {
+pub(super) async fn drop_table_li<B: KvStore + Clone + 'static>(
+  req: DropLiReq<'_, B>,
+) -> PgResult<()> {
   let DropLiReq {
     engine,
     auth,
@@ -137,7 +139,9 @@ async fn delete_retired_table_stats<B: KvStore + Clone + 'static>(
   Ok(())
 }
 
-pub(super) async fn drop_index_li<B: KvStore + Clone + 'static>(req: DropLiReq<'_, B>) -> PgResult<()> {
+pub(super) async fn drop_index_li<B: KvStore + Clone + 'static>(
+  req: DropLiReq<'_, B>,
+) -> PgResult<()> {
   let DropLiReq {
     engine,
     auth,

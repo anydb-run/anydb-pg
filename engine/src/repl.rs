@@ -17,8 +17,7 @@ use anydb_base::{
 };
 use anydb_catalog::{
   CATALOG_SCAN_PAGE_ROW_MAX, Catalog, MetaKind, MetaObject, MetaStream, TableMeta, hlc_to_tso_u64,
-  is_cas_conflict, parse_meta_object_key, parse_obj_key, repl_slot_prefix, repl_snapshot_key,
-  scan_range_page,
+  is_cas_conflict, parse_meta_object_key, parse_obj_key, repl_slot_prefix, scan_range_page,
 };
 use anydb_cdc::{CdcChange, PipelineCfg};
 use anydb_ddl::SafePointSet;
@@ -39,6 +38,7 @@ use ordkey::prefix_end;
 use crate::{
   catalog_store::codec::decode_publication_entry,
   engine::{DEFAULT_SCHEMA_ID, OrgCatalog, PendingKvStore, PublicationEntry},
+  sql::ddl::storage::{decode_truncate_marker, truncate_marker_key},
 };
 
 mod pub_state;
@@ -291,18 +291,6 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> EmbedReplBackend<B, S> {
   }
 }
 
-/// Snapshot-row namespace carrying one table's latest truncate flags.
-const TRUNCATE_MARKER_PREFIX: &str = "__anydb_truncate__";
-
-/// Raw catalog key of one table truncate marker for a specific table version.
-fn truncate_marker_key(org_id: u64, db_id: u64, table_id: u64, table_version: u64) -> Vec<u8> {
-  repl_snapshot_key(
-    org_id,
-    db_id,
-    &format!("{TRUNCATE_MARKER_PREFIX}{table_id}:{table_version:020}"),
-  )
-}
-
 /// Resolves the publication OID of one CDC row key through the live directory.
 fn event_pg_oid(dir: &OrgCatalog, org: OrgId, db: DatabaseId, key: &[u8]) -> Option<u32> {
   let event_key = parse_event_key(key)?;
@@ -411,14 +399,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> EmbedReplBackend<
     let Some(raw) = self.get(&key).await? else {
       return Ok(None);
     };
-    if raw.len() != 18 || raw[0] != 1 {
-      return Ok(None);
-    }
-    let marker_version = u64::from_be_bytes(raw[2..10].try_into().unwrap_or_default());
-    if marker_version != table_version {
-      return Ok(None);
-    }
-    Ok(Some((raw[1] & 1 != 0, raw[1] & 2 != 0)))
+    Ok(decode_truncate_marker(&raw, table_version))
   }
 
   /// Resolves the table descriptor at one metadata CDC event.

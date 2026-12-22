@@ -388,7 +388,9 @@ fn resolve_targets<B: KvStore + Clone + 'static>(
   Ok(target_li)
 }
 
-fn resolve_relation_target<B: KvStore + Clone + 'static>(req: &RelationLookup<'_, B>) -> PgResult<GrantTarget> {
+fn resolve_relation_target<B: KvStore + Clone + 'static>(
+  req: &RelationLookup<'_, B>,
+) -> PgResult<GrantTarget> {
   let engine = req.engine;
   let auth = req.auth;
   if let Some((sid, tname)) =

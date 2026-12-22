@@ -38,7 +38,7 @@ mod pubsub;
 mod role_sql;
 mod routine;
 mod schema_type;
-mod storage;
+pub(crate) mod storage;
 mod table;
 mod temp;
 mod view;

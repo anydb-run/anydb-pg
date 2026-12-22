@@ -69,7 +69,9 @@ pub(super) struct ExtNameReq<'a, B: KvStore + Clone + 'static> {
 }
 
 #[cfg(feature = "pg_abi")]
-pub(super) async fn install_named_extension<B: KvStore + Clone + 'static>(req: ExtNameReq<'_, B>) -> PgResult<()> {
+pub(super) async fn install_named_extension<B: KvStore + Clone + 'static>(
+  req: ExtNameReq<'_, B>,
+) -> PgResult<()> {
   let ExtNameReq {
     engine,
     auth,
@@ -306,7 +308,9 @@ pub(super) fn extension_missing(name: &str) -> PgDiag {
   )
 }
 
-pub(super) async fn exec_alter_extension<B: KvStore + Clone + 'static>(args: ExtAlterReq<'_, B>) -> PgResult<()> {
+pub(super) async fn exec_alter_extension<B: KvStore + Clone + 'static>(
+  args: ExtAlterReq<'_, B>,
+) -> PgResult<()> {
   let ExtAlterReq {
     engine,
     auth,

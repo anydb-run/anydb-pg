@@ -67,7 +67,9 @@ pub(super) struct IndexExecReq<'a, B: KvStore + Clone + 'static> {
 
 /// Builds one index through the online DDL executor and publishes its
 /// family-specific Tier-2 state.
-pub(super) async fn run_index_exec<B: KvStore + Clone + 'static>(req: IndexExecReq<'_, B>) -> PgResult<()> {
+pub(super) async fn run_index_exec<B: KvStore + Clone + 'static>(
+  req: IndexExecReq<'_, B>,
+) -> PgResult<()> {
   let IndexExecReq {
     engine,
     auth,
@@ -326,7 +328,9 @@ struct BuildReq<'a, B: KvStore + Clone + 'static> {
 }
 
 /// Builds one index on one target descriptor.
-async fn build_one<B: KvStore + Clone + 'static>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::CreateIndexReport> {
+async fn build_one<B: KvStore + Clone + 'static>(
+  req: BuildReq<'_, B>,
+) -> PgResult<anydb_ddl::CreateIndexReport> {
   let BuildReq {
     engine,
     auth,

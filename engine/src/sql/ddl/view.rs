@@ -33,7 +33,9 @@ pub(super) struct CreateViewReq<'a, B: KvStore + Clone + 'static> {
   pub(super) budget: TimeoutBudget,
 }
 
-pub(super) async fn exec_create_view<B: KvStore + Clone + 'static>(args: CreateViewReq<'_, B>) -> PgResult<()> {
+pub(super) async fn exec_create_view<B: KvStore + Clone + 'static>(
+  args: CreateViewReq<'_, B>,
+) -> PgResult<()> {
   let CreateViewReq {
     engine,
     auth,

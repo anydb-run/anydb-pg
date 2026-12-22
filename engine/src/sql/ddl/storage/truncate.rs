@@ -53,6 +53,15 @@ pub(crate) fn encode_truncate_marker(
   out
 }
 
+/// Decodes the cascade/restart flags of `table_version`, or `None` for any
+/// other layout, tag or table version.
+pub(crate) fn decode_truncate_marker(raw: &[u8], table_version: u64) -> Option<(bool, bool)> {
+  // Tag `1`, flag byte, big-endian table version, then the big-endian wall time.
+  let [1, flag, v0, v1, v2, v3, v4, v5, v6, v7, ..] = <[u8; 18]>::try_from(raw).ok()?;
+  (u64::from_be_bytes([v0, v1, v2, v3, v4, v5, v6, v7]) == table_version)
+    .then_some((flag & 1 != 0, flag & 2 != 0))
+}
+
 /// Deletes truncate markers that fell outside the retained version window.
 async fn prune_truncate_markers<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,

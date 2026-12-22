@@ -310,7 +310,9 @@ pub(super) struct ExtCreateReq<'a, B: KvStore + Clone + 'static> {
   pub(super) budget: TimeoutBudget,
 }
 
-pub(super) async fn exec_create_extension<B: KvStore + Clone + 'static>(args: ExtCreateReq<'_, B>) -> PgResult<()> {
+pub(super) async fn exec_create_extension<B: KvStore + Clone + 'static>(
+  args: ExtCreateReq<'_, B>,
+) -> PgResult<()> {
   let ExtCreateReq {
     engine,
     auth,

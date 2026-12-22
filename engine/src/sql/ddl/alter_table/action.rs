@@ -66,7 +66,10 @@ fn pk_incoming_fk_child<B: KvStore + Clone + 'static>(
   })
 }
 
-pub(super) async fn apply_alter_action<B: KvStore + Clone + 'static, F: Fn(&[&str]) -> Option<u32>>(
+pub(super) async fn apply_alter_action<
+  B: KvStore + Clone + 'static,
+  F: Fn(&[&str]) -> Option<u32>,
+>(
   ctx: &DdlCtx<'_, '_, B>,
   bridge: Option<&BridgeCtx<'_, B>>,
   target: ActionRef<'_>,
