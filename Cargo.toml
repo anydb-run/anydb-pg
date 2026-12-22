@@ -12,7 +12,8 @@ members = [
   "proto",
   "repl",
   "server",
-  "sysview"
+  "sysview",
+  "pg_numeric_wire"
 ]
 
 [workspace.package]

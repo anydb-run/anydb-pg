@@ -1,0 +1,23 @@
+
+[package]
+name = "pg_numeric_wire"
+homepage = "https://atomgit.com/anydb/anydb-pg/blob/main/pg_numeric_wire/README.md"
+description = "PostgreSQL binary NUMERIC codec with an i128 fast path and arbitrary precision decimal fallback"
+keywords = ["postgresql", "numeric", "decimal", "binary", "codec"]
+categories = ["encoding", "database"]
+version = "0.1.0"
+include = [
+  "src/**",
+  "tests/**",
+  "examples/**",
+  "benches/**",
+  "README.md",
+  "i18n/zh/README.md",
+  "i18n/en/README.md"
+]
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[dependencies]
+thiserror = "2"

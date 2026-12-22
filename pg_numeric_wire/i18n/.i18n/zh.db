@@ -1,0 +1,32 @@
+$xiPSVpRMeUNHGkQvq44S-w
+8C2UiDD0okkW6kK5iA0sTw # 十进制数的二进制编解码
+Ynnt4wShn8XmB223yEocaA 在 PostgreSQL 的二进制数值格式与十进制系数之间转换。只读写字段内容，长度前缀由调用方处理。常用整数系数直接在栈上分组，解码借用输入，超出整数范围时才构造十进制字符串。
+mam74TXYfvXwZ8xNmyZa9A # 用法
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+x0bSkbugO3f_EqheUkRk8w use pg_numeric_wire::Numeric;
+53yoarXKcgMFjPUtlkeeYw fn main() {
+X4pJ4atx7HZhL9yFde4dYQ let mut buf = Vec::new();
+zrx8BvX0uoGbpJ_MjjU-Pg Numeric::write_i128(&mut buf, -12345, 2).unwrap();
+3tjeMZ4tB0a8Ynnl1F0wqg assert_eq!(Numeric::decode(&buf).unwrap(), Numeric::Small(-12345, 2));
+Gr74idE8qD6df33uG84Ohw buf.clear();
+MMYM-QHuN-BTXuRN3dNmwg Numeric::write_coefficient(&mut buf, "123", -2).unwrap();
+2OEes8xHtd3QuZczrPeEpg assert_eq!(Numeric::decode(&buf).unwrap(), Numeric::Small(12300, 0));
+j9puHgaNvpb1sY_XsgqlVw ```
+OrCklTet1F8Sd0_lKY6_qA 系数乘以十的负标度次幂得到实际数值。`write_i128` 接受非负标度，`write_coefficient` 接受带可选正负号的十进制整数字符串，也支持负标度。`Special::write` 写入非数或正负无穷。写入追加到现有缓冲区，参数无效时保留原内容。
+xWBgJHQpbx8QUcjO9HRgGA `Numeric::decode` 校验整段数据，返回整数系数和标度、精确的小数文本或特殊值。显示标度最多为 16383，权重为有符号短整数，分组数量为无符号短整数。多余字节、非法分组和超出显示精度的非零数字都会报错。
+@README.md/en/xiPSVpRMeUNHGkQvq44S-w
+8C2UiDD0okkW6kK5iA0sTw # Binary Encoding and Decoding of Decimal Numbers
+Ynnt4wShn8XmB223yEocaA Converts between PostgreSQL's binary numeric format and decimal coefficients. Only field contents are read or written; length prefixes are handled by the caller. Common integer coefficients are grouped directly on the stack, and decoding borrows the input, constructing a decimal string only when the value exceeds the integer range.
+mam74TXYfvXwZ8xNmyZa9A # Usage
+tcViWnnpe7GAcwOmm6dJ8g ```rust
+x0bSkbugO3f_EqheUkRk8w use pg_numeric_wire::Numeric;
+53yoarXKcgMFjPUtlkeeYw fn main() {
+X4pJ4atx7HZhL9yFde4dYQ let mut buf = Vec::new();
+zrx8BvX0uoGbpJ_MjjU-Pg Numeric::write_i128(&mut buf, -12345, 2).unwrap();
+3tjeMZ4tB0a8Ynnl1F0wqg assert_eq!(Numeric::decode(&buf).unwrap(), Numeric::Small(-12345, 2));
+Gr74idE8qD6df33uG84Ohw buf.clear();
+MMYM-QHuN-BTXuRN3dNmwg Numeric::write_coefficient(&mut buf, "123", -2).unwrap();
+2OEes8xHtd3QuZczrPeEpg assert_eq!(Numeric::decode(&buf).unwrap(), Numeric::Small(12300, 0));
+j9puHgaNvpb1sY_XsgqlVw ```
+OrCklTet1F8Sd0_lKY6_qA Multiplying the coefficient by ten to the negative scale power yields the actual value. `write_i128` accepts a non-negative scale; `write_coefficient` accepts a decimal integer string with an optional sign and also supports negative scales. `Special::write` writes NaN or positive/negative infinity. Writes are appended to the existing buffer, and invalid parameters leave the original content intact.
+xWBgJHQpbx8QUcjO9HRgGA `Numeric::decode` validates the entire data segment and returns the integer coefficient and scale, precise decimal text, or special values. The displayed scale is at most 16383, the weight is a signed short integer, and the number of groups is an unsigned short integer. Extra bytes, invalid groups, and non-zero digits exceeding the display precision all trigger errors.
