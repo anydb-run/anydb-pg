@@ -8,7 +8,10 @@ use std::{
 };
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_fts::{GinConfig, GinKeySpace, GinStore, KvGinStore};
+use anydb_fts::{
+  key::{GinConfig, GinKeySpace},
+  store::{GinStore, KvGinStore},
+};
 use anydb_fts_core::TsQuery;
 use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};

@@ -1,6 +1,6 @@
 //! Single-column primary-key bound derivation.
 
-use anydb_base::strinc;
+use ordkey::prefix_end;
 
 use super::{prelude::*, range::CompositeBound, *};
 
@@ -110,7 +110,7 @@ pub(super) fn extract_single_pk_bound(
       let bound = handle.encode_handle();
       let (is_start, bound) = match op {
         BinaryOp::Ge => (true, bound),
-        BinaryOp::Gt => match strinc(&bound) {
+        BinaryOp::Gt => match prefix_end(&bound) {
           Some(next) => (true, next),
           None => {
             every_bound_exact = false;
@@ -118,7 +118,7 @@ pub(super) fn extract_single_pk_bound(
           }
         },
         BinaryOp::Lt => (false, bound),
-        BinaryOp::Le => match strinc(&bound) {
+        BinaryOp::Le => match prefix_end(&bound) {
           Some(next) => (false, next),
           None => {
             every_bound_exact = false;

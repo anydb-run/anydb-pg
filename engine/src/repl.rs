@@ -13,7 +13,7 @@ use core::{
 use std::rc::Rc;
 
 use anydb_base::{
-  DatabaseId, EngineKind, KeyspaceCodec, OrgId, SchemaId, TableId, TimeoutBudget, Tso, strinc,
+  DatabaseId, EngineKind, KeyspaceCodec, OrgId, SchemaId, TableId, TimeoutBudget, Tso,
 };
 use anydb_catalog::{
   CATALOG_SCAN_PAGE_ROW_MAX, Catalog, MetaKind, MetaObject, MetaStream, TableMeta, hlc_to_tso_u64,
@@ -34,6 +34,7 @@ use anydb_store::{Error as AnydbStoreError, SqlTxn, SqlTxnCfg};
 use hio::{Either, select};
 use hio_exec::sleep;
 use ihash::{HashMap, HashSet};
+use ordkey::prefix_end;
 
 use crate::{
   catalog_store::codec::decode_publication_entry,
@@ -109,7 +110,7 @@ pub(crate) async fn scan_repl_slot_li<B: KvStore + Clone + 'static>(
   db_id: u64,
 ) -> Result<Vec<SlotState>> {
   let begin = repl_slot_prefix(org_id, db_id);
-  let end = strinc(&begin).ok_or(Error::Corrupt("slot prefix"))?;
+  let end = prefix_end(&begin).ok_or(Error::Corrupt("slot prefix"))?;
   let ts = backend_tso(client).await?;
   let mut slot_li = Vec::new();
   let mut cursor = begin;

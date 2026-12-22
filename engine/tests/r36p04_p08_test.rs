@@ -3,8 +3,12 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, EngineKind, KeyspaceCodec, OrgId, TimeoutBudget, TimeoutCeiling, Tso, strinc};
-use anydb_catalog::{Catalog, CatalogMutation, IndexKind, commit_txn_mutations, hnsw_intent_db_prefix, hnsw_intent_key};
+use anydb_base::{
+  DatabaseId, EngineKind, KeyspaceCodec, OrgId, TimeoutBudget, TimeoutCeiling, Tso,
+};
+use anydb_catalog::{
+  Catalog, CatalogMutation, IndexKind, commit_txn_mutations, hnsw_intent_db_prefix, hnsw_intent_key,
+};
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_index::{HANDLE_TAG, Handle, KvHnsw};
@@ -19,6 +23,7 @@ use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use ordkey::prefix_end;
 
 mod support;
 
@@ -50,7 +55,7 @@ async fn scan_prefix_keys(
   codec: &KeyspaceCodec,
   prefix: &[u8],
 ) -> Result<Vec<Vec<u8>>, Box<dyn error::Error>> {
-  let Some(end) = strinc(prefix) else {
+  let Some(end) = prefix_end(prefix) else {
     return Ok(Vec::new());
   };
   let store = cluster.scoped(codec.clone());

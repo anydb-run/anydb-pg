@@ -8,7 +8,7 @@ mod support;
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling, strinc};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_kv_mock::MockKvCluster;
 use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
@@ -18,6 +18,7 @@ use anydb_store::row_prefix;
 use anydb_tuple::{BYTEA_TAG, encode_memcmp};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use ordkey::prefix_end;
 use probe_store::{ProbeMetric, ProbeStore};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -178,9 +179,13 @@ fn short_and_nul_text_pk_bounds_match_kv_ranges() -> TestResult {
   rt.block_on(Box::pin(async {
     let mut fixture = Fixture::new().await?;
     let full_start = fixture.prefix.clone();
-    let full_stop = strinc(&full_start).expect("table prefix successor");
+    let full_stop = prefix_end(&full_start).expect("table prefix successor");
     fixture.clear();
-    run_row_li(&mut fixture.session, "SELECT k, v FROM text_pk ORDER BY v, k").await?;
+    run_row_li(
+      &mut fixture.session,
+      "SELECT k, v FROM text_pk ORDER BY v, k",
+    )
+    .await?;
     let full_scans = fixture.table_scan_li();
     assert_eq!(
       full_scans.first().cloned(),
@@ -189,14 +194,14 @@ fn short_and_nul_text_pk_bounds_match_kv_ranges() -> TestResult {
     );
 
     let eq_a = text_handle("a");
-    let gt_a = strinc(&eq_a).expect("text handle always has a successor");
+    let gt_a = prefix_end(&eq_a).expect("text handle always has a successor");
     let le_a0 = text_handle("a\0");
     let lt_aa = text_handle("aa");
     let ge_a0b = text_handle("a\0b");
-    let gt_a0b = strinc(&ge_a0b).expect("text handle always has a successor");
-    let le_aaa = strinc(&text_handle("aaa")).expect("text handle always has a successor");
+    let gt_a0b = prefix_end(&ge_a0b).expect("text handle always has a successor");
+    let le_aaa = prefix_end(&text_handle("aaa")).expect("text handle always has a successor");
     let ge_b = text_handle("b");
-    let gt_b = strinc(&ge_b).expect("text handle always has a successor");
+    let gt_b = prefix_end(&ge_b).expect("text handle always has a successor");
     let case_li = [
       Case {
         pred: "k = 'a'",
@@ -228,7 +233,7 @@ fn short_and_nul_text_pk_bounds_match_kv_ranges() -> TestResult {
         pred: "k <= 'a\0'",
         expected: &["", "a", "a\0"],
         start: None,
-        stop: Some(strinc(&le_a0).expect("text handle always has a successor")),
+        stop: Some(prefix_end(&le_a0).expect("text handle always has a successor")),
       },
       Case {
         pred: "k > 'a'",

@@ -19,7 +19,9 @@ The loader batch-reads cache-miss tables, then batch-fills missing columns. Both
 
 `SYS_STATS` accepts only `PST0` version 5. When upgrading an existing database, first clear the old table-level and column-level statistics and cache, then run `ANALYZE` on the whole table. Old-format or corrupt records cause plan generation to fail; resampling only some columns may leave stale records behind.
 
-The statistics cache accounts for both the raw payload and restored column data. A sparsely stored numeric frequency sketch occupies 32 KiB per column after restoration. Single-table statistics that exceed the per-core cache budget serve only the current query. Run `EXPLAIN` after statistics are invalidated to compare estimated vs. actual row counts for equality, prefix, and range conditions on non-high-frequency tables.
+Use `wsieve` for statistics caching to limit both the number of entries and the total byte size. Lookup is by organization, database, and physical table number; on a hit, no storage key needs to be constructed. Single-table invalidation deletes the corresponding item directly.
+
+Cache usage counts both the original payload and the restored column data. After restoration, each column of a sparsely stored numeric count table occupies 32 KiB. Single-table statistics that exceed the whole-core cache budget serve only the current query. After statistics are invalidated, you can run `EXPLAIN` to compare estimated and actual row counts for equality, prefix, and range conditions on tables other than the high-frequency ones.
 
 ## The Problem
 

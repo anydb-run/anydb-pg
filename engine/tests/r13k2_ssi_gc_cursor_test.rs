@@ -9,7 +9,6 @@ use std::{error, mem, rc::Rc};
 
 use anydb_base::{
   DatabaseId, LeaseOwnerId, NodeId, OrgId, SchemaId, TableId, TimeoutBudget, TimeoutCeiling,
-  next_key,
 };
 use anydb_catalog::{
   Catalog, GcLease, NodeLease, SYS_META_OBJ, TableMeta, gc_lease_key, node_lease_key, obj_key,
@@ -31,6 +30,7 @@ use anydb_runtime::AnyDbConfig;
 use anydb_store::{row_prefix, ssi_write_key};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use ordkey::next_key;
 use probe_store::{ProbeMetric, ProbeStore};
 
 type TestResult = Result<(), Box<dyn error::Error>>;

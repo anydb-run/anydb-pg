@@ -3,13 +3,14 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, OrgId, TimeoutBudget, next_key, strinc};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_catalog::{IndexKind, hnsw_intent_db_prefix};
 use anydb_kv_spi::KvStore;
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_store::SqlTxn;
 use ihash::HashSet;
+use ordkey::{next_key, prefix_end};
 
 use super::{
   super::clear_hnsw_intent_li,
@@ -34,7 +35,7 @@ pub(super) async fn flush_hnsw_intent_ts<B: KvStore + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let begin = hnsw_intent_db_prefix(usage.org_id.get(), usage.db_id.get());
-  let Some(end) = strinc(&begin) else {
+  let Some(end) = prefix_end(&begin) else {
     return Ok(());
   };
   let work_mem = engine.runtime.work_mem.max(1);
@@ -281,7 +282,7 @@ pub(crate) async fn replay_hnsw_intent_li<B: KvStore + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let begin = hnsw_intent_db_prefix(org_id.get(), db_id.get());
-  let Some(end) = strinc(&begin) else {
+  let Some(end) = prefix_end(&begin) else {
     return Ok(());
   };
   flush_hnsw_intent_range(

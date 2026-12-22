@@ -93,6 +93,7 @@ dependencies = [
  "itoa",
  "jiff 1.1.1",
  "libc",
+ "ordkey",
  "pg_bytea",
  "sha2 0.11.3",
  "sonic-rs",
@@ -118,6 +119,7 @@ dependencies = [
  "ihash",
  "ipnet",
  "jiff 1.1.1",
+ "ordkey",
  "strum",
  "thiserror",
  "uuid",
@@ -171,6 +173,8 @@ dependencies = [
  "hlc_clock",
  "ihash",
  "log",
+ "loser_tree",
+ "ordkey",
  "thiserror",
 ]
 
@@ -215,8 +219,10 @@ dependencies = [
  "ihash",
  "itoa",
  "jiff 1.1.1",
+ "loser_tree",
  "lz4_frame",
  "ord_histogram",
+ "ordkey",
  "pg_bytea",
  "record_boundary",
  "sampled_ndv",
@@ -269,6 +275,7 @@ dependencies = [
  "anydb_store",
  "eliasfano",
  "log",
+ "ordkey",
  "roaring",
  "thiserror",
 ]
@@ -315,10 +322,12 @@ dependencies = [
  "hipstr",
  "hlc_clock",
  "ihash",
+ "ordkey",
  "pg_bytea",
  "smallvec",
  "thiserror",
  "uuid",
+ "vec_dist",
 ]
 
 [[package]]
@@ -388,6 +397,7 @@ dependencies = [
  "hlc_clock",
  "ihash",
  "mapped_cidr",
+ "ordkey",
  "thiserror",
 ]
 
@@ -498,10 +508,12 @@ dependencies = [
  "ihash",
  "itoa",
  "log",
+ "ordkey",
  "pg_bytea",
  "record_boundary",
  "serde",
  "sonic-rs",
+ "wsieve",
  "zmij",
 ]
 
@@ -655,6 +667,7 @@ dependencies = [
  "ihash",
  "log",
  "log_init",
+ "ordkey",
  "rcgen",
  "rustls",
  "thiserror",
@@ -702,6 +715,7 @@ dependencies = [
  "hipstr",
  "ihash",
  "ord_histogram",
+ "ordkey",
  "sampled_ndv",
  "smallvec",
  "thiserror",
@@ -815,6 +829,7 @@ dependencies = [
  "ihash",
  "ipnet",
  "jiff 1.1.1",
+ "ordkey",
  "smallvec",
  "thiserror",
  "uuid",
@@ -842,8 +857,10 @@ version = "0.1.1"
 dependencies = [
  "anydb_base",
  "crc32fast",
+ "ordkey",
  "smallvec",
  "thiserror",
+ "vec_dist",
  "zerocopy",
 ]
 
@@ -863,6 +880,7 @@ dependencies = [
  "hlc_clock",
  "ihash",
  "itoa",
+ "ordkey",
  "thiserror",
  "zerocopy",
 ]
@@ -2322,6 +2340,12 @@ dependencies = [
 ]
 
 [[package]]
+name = "loser_tree"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "57c51c2f1c84524f016cc918904bfcb2727d9e8acc986253acc55fb2bf71369d"
+
+[[package]]
 name = "lz4_flex"
 version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2515,6 +2539,15 @@ name = "ord_histogram"
 version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "9e1dda082bc5434f19831fc0394034c2c33f84b3f2ac250a505263d226b5d322"
+
+[[package]]
+name = "ordkey"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "acad556caf49cddde4d096b15dd79f6489045c35bd8f537eafaa76aed12c5559"
+dependencies = [
+ "fearless_simd",
+]
 
 [[package]]
 name = "parking_lot"
@@ -3302,6 +3335,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "vec_dist"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "863884cb4c5bc861e5bea65db45a6158bd05096875949f62ab05c0dc034acc2d"
+dependencies = [
+ "fearless_simd",
+]
+
+[[package]]
 name = "version_check"
 version = "0.9.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3477,6 +3519,16 @@ name = "windows_x86_64_msvc"
 version = "0.52.6"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "589f6da84c646204747d1270a2a5661ea66ed1cced2631d546fdfb155959f9ec"
+
+[[package]]
+name = "wsieve"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "11a63871a3731688feba4b1496e273c46dfc5397409ca2b2042c300a645c6e7f"
+dependencies = [
+ "hashbrown",
+ "ihash",
+]
 
 [[package]]
 name = "x509-parser"

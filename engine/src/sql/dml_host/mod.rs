@@ -12,7 +12,7 @@ use std::rc::Rc;
 
 use anydb_base::{
   ColId, LockStrength, LockWait, OwnedDatum, PgDiag, SqlArray, SqlArrayBuilder, SqlDecimal,
-  SqlType, TableId, TimeoutBudget, strinc,
+  SqlType, TableId, TimeoutBudget,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, EnumTypeMeta, GeneratedKind, IndexKind, SchemaFence, TableMeta,
@@ -46,6 +46,7 @@ use anydb_sql_dialect::PgDialect;
 use anydb_store::{SqlTxn, TableStore};
 use anydb_trigger::{Action, AfterQueue, Event, ReplRole, RowImage, Timing, TransitionCapture};
 use ihash::{HashSet, HashSetExt};
+use ordkey::prefix_end;
 use zmij::Buffer as ZmijBuffer;
 
 use super::{

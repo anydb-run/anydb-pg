@@ -1,7 +1,8 @@
 //! Primary-key point and range extraction.
 
-use anydb_base::{KeyBound, KeyRange, next_key};
+use anydb_base::{KeyBound, KeyRange};
 use anydb_plan::opt::index::{ExprProbe, IndexExprPredicate, index_expression_matches};
+use ordkey::next_key;
 
 use super::{
   prelude::*,

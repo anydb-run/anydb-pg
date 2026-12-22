@@ -1,6 +1,5 @@
 //! Key range bounds and secondary-index selection.
 
-use anydb_base::{next_key, strinc};
 use anydb_index::index_key_order_preserving;
 use anydb_plan::{
   SortKey,
@@ -14,6 +13,7 @@ use anydb_plan::{
   },
 };
 use anydb_sql_ir::NullOrder;
+use ordkey::{next_key, prefix_end};
 
 use super::{prelude::*, *};
 
@@ -308,11 +308,9 @@ pub fn build_composite_key_bound(
   if eq_prefix_len == key_col_li.len() {
     let start = Some(prefix.to_vec());
     let stop = if is_pk {
-      let mut s = prefix.to_vec();
-      s.push(0);
-      Some(s)
+      Some(next_key(&prefix))
     } else {
-      strinc(&prefix)
+      prefix_end(&prefix)
     };
     return CompositeBound {
       eq_prefix_len,
@@ -354,22 +352,12 @@ pub fn build_composite_key_bound(
       every_bound_exact = false;
       continue;
     };
-    let start = match begin {
-      KeyBound::Unbounded => None,
-      KeyBound::Included(key) => Some(prefix_key(prefix.as_slice(), &key)),
-      KeyBound::Excluded(key) => Some(next_key(&prefix_key(prefix.as_slice(), &key))),
-    };
-    let stop = match end {
-      KeyBound::Unbounded => None,
-      KeyBound::Excluded(key) => Some(prefix_key(prefix.as_slice(), &key)),
-      KeyBound::Included(key) => Some(next_key(&prefix_key(prefix.as_slice(), &key))),
-    };
-    if let Some(b) = start
+    if let Some(b) = column_endpoint(&prefix, begin, true)
       && local_start.as_ref().is_none_or(|prev| b > *prev)
     {
       local_start = Some(b);
     }
-    if let Some(b) = stop
+    if let Some(b) = column_endpoint(&prefix, end, false)
       && local_stop.as_ref().is_none_or(|prev| b < *prev)
     {
       local_stop = Some(b);
@@ -380,7 +368,7 @@ pub fn build_composite_key_bound(
   let prefix_stop = if prefix.is_empty() {
     None
   } else {
-    strinc(&prefix)
+    prefix_end(&prefix)
   };
   if !has_range && let Some((_, val_li)) = pred_ctx.in_eq_li.iter().find(|(c, _)| *c == next_cid) {
     let last_col = eq_prefix_len + 1 == key_col_li.len();
@@ -393,9 +381,7 @@ pub fn build_composite_key_bound(
       }
       let start_b = prefix_key(prefix.as_slice(), &col_key);
       let stop_b = if is_pk && last_col {
-        let mut s = start_b.clone();
-        s.push(0);
-        Some(s)
+        Some(next_key(&start_b))
       } else {
         match key_successor(next_ty, &col_key) {
           Some(next) => Some(prefix_key(prefix.as_slice(), &next)),
@@ -501,4 +487,20 @@ pub(super) fn build_index_lookup_hint(
 ) -> Option<SecondaryIndexPick> {
   let adapt = collect_expr_adapt(ctx);
   materialize_index_pick(ctx, index, &adapt)
+}
+
+/// Append the successor byte in the same allocation as the composite key.
+fn column_endpoint(prefix: &[u8], bound: KeyBound, lower: bool) -> Option<Vec<u8>> {
+  let (key, advance) = match bound {
+    KeyBound::Unbounded => return None,
+    KeyBound::Included(key) => (key, !lower),
+    KeyBound::Excluded(key) => (key, lower),
+  };
+  let mut out = Vec::with_capacity(prefix.len() + key.len() + usize::from(advance));
+  out.extend_from_slice(prefix);
+  out.extend_from_slice(&key);
+  if advance {
+    out.push(0);
+  }
+  Some(out)
 }

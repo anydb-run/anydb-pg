@@ -133,15 +133,15 @@ fn pushdown_handle_range_li(meta: &TableMeta, range_li: &[KeyRange]) -> Option<H
     let begin = match &range.begin {
       KeyBound::Unbounded => None,
       KeyBound::Included(key) | KeyBound::Excluded(key) => {
-        Some(ctx_key::range_key_suffix(meta, int_handle, key)?)
+        Some(ctx_key::range_key_suffix(int_handle, key)?.to_vec())
       }
     };
     let end = match &range.end {
       KeyBound::Unbounded => None,
-      KeyBound::Excluded(key) => Some(ctx_key::range_key_suffix(meta, int_handle, key)?),
+      KeyBound::Excluded(key) => Some(ctx_key::range_key_suffix(int_handle, key)?.to_vec()),
       KeyBound::Included(key) => {
-        let suffix = ctx_key::range_key_suffix(meta, int_handle, key)?;
-        strinc(&suffix)
+        let suffix = ctx_key::range_key_suffix(int_handle, key)?;
+        prefix_end(suffix)
       }
     };
     out.push((begin, end));

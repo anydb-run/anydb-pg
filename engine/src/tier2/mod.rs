@@ -42,8 +42,10 @@ use anydb_engine_spi::{PluginFuncDef, PluginVolatility};
 use anydb_exec::AutoIdCache;
 use anydb_expr::FuncId;
 use anydb_fts::{
-  Result as GinResult,
-  gin::{GinConfig, GinDocAlloc, GinDocKey, GinStore, GinWriteKey, ShardedGin},
+  error::Result as GinResult,
+  gin::ShardedGin,
+  key::GinConfig,
+  store::{GinDocAlloc, GinDocKey, GinStore, GinWriteKey},
 };
 use anydb_fts_core::{TsConfig, TsQuery, TsVector, parse_or_tokenize_vector};
 use anydb_index::{Handle, KvHnswIndex, VectorMetric};

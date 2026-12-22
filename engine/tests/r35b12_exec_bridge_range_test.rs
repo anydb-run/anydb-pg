@@ -1,7 +1,7 @@
 //! Composite IN range bound regression migrated from inline range tests.
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy, strinc,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
 use anydb_index::IndexKeyBuf;
@@ -9,6 +9,7 @@ use anydb_pg_engine::sql::exec_bridge::{
   ScanPredContextForTest as ScanPredContext,
   build_composite_key_bound_for_test as build_composite_key_bound,
 };
+use ordkey::prefix_end;
 
 fn table_meta() -> TableMeta {
   let column_li = vec![
@@ -61,7 +62,7 @@ fn composite_in_hits_column_max_and_clamps_to_prefix_stop() {
   let mut prefix = IndexKeyBuf::new();
   anydb_exec::encode_pk_col_bytes(&OwnedDatum::Int4(1), SqlType::Int4, &mut prefix)
     .expect("prefix key");
-  let expected = strinc(&prefix).expect("prefix successor");
+  let expected = prefix_end(&prefix).expect("prefix successor");
   assert_eq!(bound.range_li.len(), 2);
   assert_eq!(bound.range_li[1].1.as_deref(), Some(expected.as_slice()));
 }

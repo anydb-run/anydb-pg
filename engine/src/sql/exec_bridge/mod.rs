@@ -15,7 +15,7 @@ pub use analyze::{check_temp_schema_usage, insert_temp_schema_for_test};
 use anydb_base::{
   ColId, DatabaseId, Error, IndexId, KeyBound, KeyRange, LockStrength as AstLockStrength,
   LockStrength as StoreLockStrength, LockWait as AstLockWait, LockWait, OidMap, OrgId, OwnedDatum,
-  PgDiag, RoleScope, SqlDiag, SqlType, TableId, TierPolicy, TimeoutBudget, now_us, strinc,
+  PgDiag, RoleScope, SqlDiag, SqlType, TableId, TierPolicy, TimeoutBudget, now_us,
 };
 use anydb_catalog::{ConstraintKind, IndexMeta, TableMeta};
 use anydb_engine_spi::{PluginFuncDef, PluginScope, PluginVolatility, SessionIdentity};
@@ -27,7 +27,7 @@ use anydb_exec::{
   dialect_policy, eval_expr_env, ext_srf_out_ty, table_func_out_ty,
 };
 use anydb_expr::{BinaryOp, EvalEffect, ExprId, ExprIr, ExprNode, FuncId};
-use anydb_fts::{GinStore, KvGinStore};
+use anydb_fts::store::{GinStore, KvGinStore};
 use anydb_fts_core::{
   TsConfig, TsQuery, phraseto_tsquery, plainto_tsquery, to_tsquery, websearch_to_tsquery,
 };
@@ -63,6 +63,7 @@ use anydb_store::{SqlTxn, TableStore};
 use hio_sync::Mutex;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use ordkey::prefix_end;
 #[doc(hidden)]
 pub use pred::ScanPredContext as ScanPredContextForTest;
 #[doc(hidden)]

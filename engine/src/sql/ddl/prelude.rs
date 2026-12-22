@@ -20,7 +20,6 @@ pub(super) use anydb_ddl::{DdlCall, HnswBuildCall, HnswBuildTarget, IndexBuildRe
 pub(super) use anydb_engine_spi::PluginTypeDef;
 pub(super) use anydb_engine_spi::{PluginScope, SessionIdentity};
 pub(super) use anydb_exec::DataRow;
-pub(super) use anydb_fts::KvGinStore;
 pub(super) use anydb_fts_core::TsConfig;
 pub(super) use anydb_index::{
   Handle, IndexSpec, KvHnsw, KvHnswIndex, Row as IndexRow, VectorMetric,

@@ -2,7 +2,11 @@
 
 use anydb_base::UserId;
 use anydb_ddl::{MATVIEW_COMMIT_BATCH, MatView, UniqueIndex};
-use anydb_fts::gin::{GinConfig, GinDocKey, GinWriteKey, ShardedGin};
+use anydb_fts::{
+  gin::ShardedGin,
+  key::GinConfig,
+  store::{GinDocKey, GinWriteKey, KvGinStore},
+};
 use anydb_fts_core::{TsVector, parse_or_tokenize_vector};
 use anydb_index::NodeWrite;
 use anydb_kv_spi::KvStore;

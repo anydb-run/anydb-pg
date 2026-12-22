@@ -3,6 +3,7 @@
 use anydb_base::{DatabaseId, OrgId, tso_physical_ms};
 
 use super::*;
+use crate::sql::diag::internal;
 
 /// Whether the active statement text mentions `pg_replication_slots`.
 #[doc(hidden)]
@@ -80,7 +81,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     if !reads_slots
       && !has_temp
       && !db_list_refreshed
-      && let Some(shared) = self.engine.shared_catalog_snapshot(org_id, db_id, epoch)
+      && let Some(shared) = self
+        .engine
+        .catalog
+        .catalog_snap_cache
+        .get(org_id, db_id, epoch)
     {
       let layout_changed = self.plan.cached_catalog.as_ref().is_some_and(|prev| {
         super::super::plan_cache::table_layout_changed(
@@ -223,7 +228,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     if !has_temp {
       self
         .engine
-        .cache_catalog_snapshot(org_id, db_id, built_epoch, Rc::clone(&built));
+        .catalog
+        .catalog_snap_cache
+        .insert(org_id, db_id, built_epoch, Rc::clone(&built))
+        .map_err(|err| internal(&err.to_string()))?;
     }
     self.plan.cached_epoch = built_epoch;
     self.plan.cached_catalog = Some(Rc::clone(&built));

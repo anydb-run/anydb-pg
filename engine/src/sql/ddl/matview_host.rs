@@ -7,7 +7,7 @@ use std::{
 
 use anydb_base::{
   DatabaseId, EngineKind, IndexId, KeyspaceSlot, LeaseOwnerId, LockStrength, LockWait, OrgId,
-  SchemaId, TimeoutBudget, UserId, strinc,
+  SchemaId, TimeoutBudget, UserId,
 };
 use anydb_catalog::{
   CatalogMutation, Error, MetaKind, TableKey, TableMeta, commit_txn_mutations, gc_task_open_key,
@@ -22,6 +22,7 @@ use anydb_index::{Handle, IndexEntry, IndexSpec, index_prefix};
 use anydb_kv_spi::{KeyRange, KvStore, WriteCond};
 use anydb_runtime::Error as EmbedError;
 use anydb_store::{TableStore, decode_canonical_row, encode_canonical_row};
+use ordkey::prefix_end;
 
 use super::{compile_index_spec, context::KeyPair};
 use crate::{
@@ -401,7 +402,7 @@ impl<B: KvStore + Clone + 'static> MatViewHost for EmbedMatViewHost<'_, B> {
     let spec = self.unique_spec_for(&snap_meta, req.index.index_id)?;
     let store = TableStore::new(snap_meta.clone(), handle_col(&snap_meta))?;
     let idx_prefix = index_prefix(req.phys_table_id, spec.index_id())?;
-    let idx_end = strinc(&idx_prefix).unwrap_or_default();
+    let idx_end = prefix_end(&idx_prefix).unwrap_or_default();
     let mut begin = Vec::with_capacity(idx_prefix.len() + req.cursor.len());
     begin.extend_from_slice(&idx_prefix);
     begin.extend_from_slice(&req.cursor);

@@ -1,9 +1,9 @@
 //! Binder catalog snapshot over one core directory.
 
-use core::{cell::Cell, cmp::Ordering, hash::Hash};
+use core::{cell::Cell, cmp::Ordering, hash::Hash, result::Result as CoreResult};
 
-use anydb_base::BoundedLru;
 use anydb_plan::StatsCatalog;
+use wsieve::WSieve;
 
 use super::*;
 
@@ -18,140 +18,117 @@ pub(crate) const CATALOG_SNAP_BYTE_CAP: usize = 32 * 1024 * 1024;
 /// Approximate decoded heap bytes charged for one cached table `StatsCatalog`.
 const STATS_CATALOG_OVERHEAD_BYTES: usize = 512;
 
-/// One cached table-level `SYS_STATS` entry.
-pub(crate) struct CachedStatsEntry {
-  pub(crate) org_id: OrgId,
-  pub(crate) db_id: DatabaseId,
-  pub(crate) table_id: TableId,
-  pub(crate) phys_table_id: i64,
-  pub(crate) table_version: u64,
-  pub(crate) raw: Option<Vec<u8>>,
-  pub(crate) stats: Option<Rc<StatsCatalog>>,
-}
-
-impl CachedStatsEntry {
-  fn weight(&self, key_len: usize) -> usize {
-    key_len
-      .saturating_add(size_of::<Self>())
-      .saturating_add(self.raw.as_ref().map_or(0, Vec::capacity))
-      .saturating_add(
-        self
-          .stats
-          .as_ref()
-          .map_or(0, |s| STATS_CATALOG_OVERHEAD_BYTES + s.column_bytes()),
-      )
-  }
-}
-
-// Replacement and capacity eviction both release the previous charge.
-fn insert_weighted<K: Eq + Hash + 'static, V: 'static>(
-  lru: &BoundedLru<K, (V, usize)>,
-  total: &Cell<usize>,
-  limit: usize,
+// An oversized replacement must invalidate the old generation, even though
+// the new payload will be used only by this query.
+fn cache_insert<K: Eq + Hash, V>(
+  cache: &mut WSieve<K, V>,
   key: K,
   value: V,
   weight: usize,
-) {
-  let mut used = total.get();
-  if let Some((_, old)) = lru.remove(&key) {
-    used -= old;
+) -> CoreResult<(), wsieve::Error> {
+  if weight > cache.max_weight() {
+    cache.remove(&key);
+    return Ok(());
   }
-  if weight <= limit {
-    if let Some((_, (_, old))) = lru.insert(key, (value, weight)) {
-      used -= old;
-    }
-    used += weight;
-    while used > limit {
-      let Some((_, (_, old))) = lru.pop_tail() else {
-        break;
-      };
-      used -= old;
-    }
-  }
-  total.set(used);
+  cache
+    .insert_on_evict(key, value, weight, |_, _, _| {})
+    .map(|_| ())
 }
 
-/// Byte-weighted LRU cache of decoded `SYS_STATS` catalogs owned by one core.
+fn evict_matching<K: Copy + Eq + Hash, V>(
+  cache: &mut WSieve<K, V>,
+  matches: impl Fn(&K, &V) -> bool,
+) {
+  let key_li: Vec<_> = cache
+    .iter()
+    .filter_map(|(k, v, _)| matches(k, v).then_some(*k))
+    .collect();
+  for key in key_li {
+    cache.remove(&key);
+  }
+}
+
+/// The physical table identifies the statistics row even after TRUNCATE.
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct StatsKey {
+  org_id: OrgId,
+  db_id: DatabaseId,
+  phys_table_id: i64,
+}
+
+impl From<&TableMeta> for StatsKey {
+  fn from(meta: &TableMeta) -> Self {
+    Self {
+      org_id: meta.org_id,
+      db_id: meta.db_id,
+      phys_table_id: meta.phys_table_id,
+    }
+  }
+}
+
+struct CachedStatsEntry {
+  table_id: TableId,
+  table_version: u64,
+  raw: Option<Vec<u8>>,
+  stats: Option<Rc<StatsCatalog>>,
+}
+
+/// Per-core cache of decoded statistics, including negative lookups.
 pub(crate) struct StatsTableCache {
-  lru: BoundedLru<Vec<u8>, (CachedStatsEntry, usize)>,
+  cache: RefCell<WSieve<StatsKey, CachedStatsEntry>>,
   generation: Cell<u64>,
-  total_bytes: Cell<usize>,
-  max_bytes: usize,
 }
 
 impl StatsTableCache {
-  pub(crate) fn new() -> Self {
-    Self::with_limits(STATS_CACHE_ENTRY_CAP, STATS_CACHE_BYTE_CAP)
-  }
-
-  pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
-    Self {
-      lru: BoundedLru::with_capacity_clamped(max_entries),
+  pub(crate) fn new() -> CoreResult<Self, wsieve::Error> {
+    Ok(Self {
+      cache: RefCell::new(WSieve::try_new(
+        STATS_CACHE_ENTRY_CAP,
+        STATS_CACHE_BYTE_CAP,
+      )?),
       generation: Cell::new(0),
-      total_bytes: Cell::new(0),
-      max_bytes: max_bytes.max(1),
-    }
+    })
   }
 
-  /// Returns `Some(stats_opt)` when `key` matches both version and raw payload.
-  pub(crate) fn get_if_fresh(
+  /// The live lease permits version-only validation. Otherwise the caller
+  /// supplies the snapshot read, including an explicitly absent row.
+  pub(crate) fn lookup(
     &self,
-    key: &[u8],
-    table_version: u64,
-    raw: Option<&[u8]>,
+    meta: &TableMeta,
+    raw: Option<Option<&[u8]>>,
   ) -> Option<Option<Rc<StatsCatalog>>> {
-    let hash = BoundedLru::<Vec<u8>, (CachedStatsEntry, usize)>::hash_key(key);
-    self
-      .lru
-      .touch_hashed(
-        hash,
-        |stored| stored.as_slice() == key,
-        |(entry, _)| {
-          if entry.table_version == table_version && entry.raw.as_deref() == raw {
-            Some(entry.stats.clone())
-          } else {
-            None
-          }
-        },
-      )
-      .flatten()
+    let mut cache = self.cache.borrow_mut();
+    let entry = cache.get(&StatsKey::from(meta))?;
+    (entry.table_id == meta.table_id
+      && entry.table_version == meta.table_version
+      && raw.is_none_or(|payload| entry.raw.as_deref() == payload))
+    .then(|| entry.stats.clone())
   }
 
-  /// Returns `Some(stats_opt)` when `key` matches `table_version` and was not
-  /// invalidated since installation (zero-RPC hot path).
-  pub(crate) fn get_if_version_fresh(
+  pub(crate) fn insert(
     &self,
-    key: &[u8],
-    table_version: u64,
-  ) -> Option<Option<Rc<StatsCatalog>>> {
-    let hash = BoundedLru::<Vec<u8>, (CachedStatsEntry, usize)>::hash_key(key);
-    self
-      .lru
-      .touch_hashed(
-        hash,
-        |stored| stored.as_slice() == key,
-        |(entry, _)| {
-          if entry.table_version == table_version {
-            Some(entry.stats.clone())
-          } else {
-            None
-          }
-        },
-      )
-      .flatten()
-  }
-
-  /// Stores one table statistics generation under byte and entry caps.
-  pub(crate) fn insert(&self, key: Vec<u8>, entry: CachedStatsEntry) {
-    let weight = entry.weight(key.len());
-    insert_weighted(
-      &self.lru,
-      &self.total_bytes,
-      self.max_bytes,
-      key,
+    meta: &TableMeta,
+    raw: Option<Vec<u8>>,
+    stats: Option<Rc<StatsCatalog>>,
+  ) -> CoreResult<(), wsieve::Error> {
+    let weight = size_of::<StatsKey>()
+      + size_of::<CachedStatsEntry>()
+      + raw.as_ref().map_or(0, Vec::capacity)
+      + stats
+        .as_ref()
+        .map_or(0, |s| STATS_CATALOG_OVERHEAD_BYTES + s.column_bytes());
+    let entry = CachedStatsEntry {
+      table_id: meta.table_id,
+      table_version: meta.table_version,
+      raw,
+      stats,
+    };
+    cache_insert(
+      &mut self.cache.borrow_mut(),
+      StatsKey::from(meta),
       entry,
       weight,
-    );
+    )
   }
 
   /// A cold read that crosses invalidation cannot repopulate this core's cache.
@@ -159,44 +136,49 @@ impl StatsTableCache {
     self.generation.get()
   }
 
-  fn evict(&self, matches: impl Fn(&CachedStatsEntry) -> bool) {
-    // Also invalidate reads in flight when the key has not been cached yet.
+  fn invalidate(&self) {
     self.generation.set(self.generation.get().wrapping_add(1));
-    let removed = self.lru.remove_where(|_, (e, _)| matches(e));
-    let freed: usize = removed.into_iter().map(|(_, (_, w))| w).sum();
-    self.total_bytes.set(self.total_bytes.get() - freed);
   }
 
   pub(crate) fn evict_table(&self, org_id: OrgId, db_id: DatabaseId, table_id: TableId) {
-    self.evict(|e| e.org_id == org_id && e.db_id == db_id && e.table_id == table_id);
+    self.invalidate();
+    evict_matching(&mut self.cache.borrow_mut(), |k, e| {
+      k.org_id == org_id && k.db_id == db_id && e.table_id == table_id
+    });
   }
 
   pub(crate) fn evict_phys_table(&self, org_id: OrgId, db_id: DatabaseId, phys_table_id: i64) {
-    self.evict(|e| e.org_id == org_id && e.db_id == db_id && e.phys_table_id == phys_table_id);
+    self.invalidate();
+    self.cache.borrow_mut().remove(&StatsKey {
+      org_id,
+      db_id,
+      phys_table_id,
+    });
   }
 
   pub(crate) fn evict_db(&self, org_id: OrgId, db_id: DatabaseId) {
-    self.evict(|e| e.org_id == org_id && e.db_id == db_id);
+    self.invalidate();
+    evict_matching(&mut self.cache.borrow_mut(), |k, _| {
+      k.org_id == org_id && k.db_id == db_id
+    });
   }
 
   pub(crate) fn evict_org(&self, org_id: OrgId) {
-    self.evict(|e| e.org_id == org_id);
+    self.invalidate();
+    evict_matching(&mut self.cache.borrow_mut(), |k, _| k.org_id == org_id);
   }
 
   pub(crate) fn clear(&self) {
-    self.generation.set(self.generation.get().wrapping_add(1));
-    self.lru.clear();
-    self.total_bytes.set(0);
+    self.invalidate();
+    self.cache.borrow_mut().clear();
   }
 
-  #[inline]
   pub(crate) fn len(&self) -> usize {
-    self.lru.len()
+    self.cache.borrow().len()
   }
 
-  #[inline]
   pub(crate) fn size_bytes(&self) -> usize {
-    self.total_bytes.get()
+    self.cache.borrow().weight()
   }
 }
 
@@ -208,24 +190,19 @@ pub(crate) struct CatalogSnapKey {
   pub(crate) epoch: u64,
 }
 
-/// Byte-weighted LRU cache sharing base `Rc<EmbedCatalog>` snapshots across sessions.
+/// Byte-weighted SIEVE sharing binder snapshots across sessions.
 pub(crate) struct CatalogSnapCache {
-  lru: BoundedLru<CatalogSnapKey, (Rc<EmbedCatalog>, usize)>,
-  total_bytes: Cell<usize>,
-  max_bytes: usize,
+  cache: RefCell<WSieve<CatalogSnapKey, Rc<EmbedCatalog>>>,
 }
 
 impl CatalogSnapCache {
-  pub(crate) fn new() -> Self {
-    Self::with_limits(CATALOG_SNAP_ENTRY_CAP, CATALOG_SNAP_BYTE_CAP)
-  }
-
-  pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
-    Self {
-      lru: BoundedLru::with_capacity_clamped(max_entries),
-      total_bytes: Cell::new(0),
-      max_bytes: max_bytes.max(1),
-    }
+  pub(crate) fn new() -> CoreResult<Self, wsieve::Error> {
+    Ok(Self {
+      cache: RefCell::new(WSieve::try_new(
+        CATALOG_SNAP_ENTRY_CAP,
+        CATALOG_SNAP_BYTE_CAP,
+      )?),
+    })
   }
 
   pub(crate) fn get(
@@ -235,13 +212,14 @@ impl CatalogSnapCache {
     epoch: u64,
   ) -> Option<Rc<EmbedCatalog>> {
     self
-      .lru
+      .cache
+      .borrow_mut()
       .get(&CatalogSnapKey {
         org_id,
         db_id,
         epoch,
       })
-      .map(|(cat, _)| cat)
+      .cloned()
   }
 
   pub(crate) fn insert(
@@ -250,54 +228,36 @@ impl CatalogSnapCache {
     db_id: DatabaseId,
     epoch: u64,
     catalog: Rc<EmbedCatalog>,
-  ) {
+  ) -> CoreResult<(), wsieve::Error> {
     let weight = catalog.approx_bytes();
     let key = CatalogSnapKey {
       org_id,
       db_id,
       epoch,
     };
-    insert_weighted(
-      &self.lru,
-      &self.total_bytes,
-      self.max_bytes,
-      key,
-      catalog,
-      weight,
-    );
+    cache_insert(&mut self.cache.borrow_mut(), key, catalog, weight)
   }
 
   pub(crate) fn evict_db(&self, org_id: OrgId, db_id: DatabaseId) {
-    let removed = self
-      .lru
-      .remove_where(|k, _| k.org_id == org_id && k.db_id == db_id);
-    let freed: usize = removed.into_iter().map(|(_, (_, w))| w).sum();
-    self
-      .total_bytes
-      .set(self.total_bytes.get().saturating_sub(freed));
+    evict_matching(&mut self.cache.borrow_mut(), |k, _| {
+      k.org_id == org_id && k.db_id == db_id
+    });
   }
 
   pub(crate) fn evict_org(&self, org_id: OrgId) {
-    let removed = self.lru.remove_where(|k, _| k.org_id == org_id);
-    let freed: usize = removed.into_iter().map(|(_, (_, w))| w).sum();
-    self
-      .total_bytes
-      .set(self.total_bytes.get().saturating_sub(freed));
+    evict_matching(&mut self.cache.borrow_mut(), |k, _| k.org_id == org_id);
   }
 
   pub(crate) fn clear(&self) {
-    self.lru.clear();
-    self.total_bytes.set(0);
+    self.cache.borrow_mut().clear();
   }
 
-  #[inline]
   pub(crate) fn len(&self) -> usize {
-    self.lru.len()
+    self.cache.borrow().len()
   }
 
-  #[inline]
   pub(crate) fn size_bytes(&self) -> usize {
-    self.total_bytes.get()
+    self.cache.borrow().weight()
   }
 }
 

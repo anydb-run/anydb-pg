@@ -15,6 +15,7 @@ use anydb_store::TableStore;
 use anydb_tuple::RowKeyAad;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use ordkey::next_key;
 use probe_store::{ProbeFault, ProbeMetric, ProbeStore};
 
 #[path = "support/probe_store.rs"]
@@ -157,7 +158,7 @@ async fn load_raw_col_presence(
     let Some(last) = page.last() else {
       break;
     };
-    cursor = anydb_base::next_key(&last.key);
+    cursor = next_key(&last.key);
     if !end.is_empty() && cursor >= end {
       break;
     }

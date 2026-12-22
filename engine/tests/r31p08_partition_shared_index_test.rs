@@ -5,7 +5,7 @@ use std::{error, rc::Rc, time::Duration};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::MeshLockWake;
-use anydb_fts::{GinConfig, GinKeySpace};
+use anydb_fts::key::{GinConfig, GinKeySpace};
 use anydb_index::{HANDLE_TAG, KvHnsw};
 use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_kv_spi::{KeyRange, KvStore};
@@ -18,6 +18,7 @@ use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_exec::sleep;
 use hio_sync::AbortSource;
+use ordkey::prefix_end;
 use probe_store::ProbeStore;
 
 #[path = "support/probe_store.rs"]
@@ -70,7 +71,7 @@ async fn raw_key_cnt(
   engine: &support::MockEngine,
   prefix: &[u8],
 ) -> Result<usize, Box<dyn error::Error>> {
-  let end = anydb_base::strinc(prefix).ok_or("prefix has no successor")?;
+  let end = prefix_end(prefix).ok_or("prefix has no successor")?;
   let range = KeyRange::forward(prefix.to_vec(), end, 100_000);
   Ok(
     engine

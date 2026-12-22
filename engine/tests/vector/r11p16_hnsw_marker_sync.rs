@@ -2,7 +2,7 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, KeyspaceCodec, OrgId, TimeoutCeiling, biject64, strinc};
+use anydb_base::{DatabaseId, KeyspaceCodec, OrgId, TimeoutCeiling, biject64};
 use anydb_index::{HANDLE_TAG, Handle, KvHnsw, REVERSE_TAG, decode_vector};
 use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_kv_spi::{KeyRange, KvStore};
@@ -11,6 +11,7 @@ use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hnsw::{run_sql, scalar_text};
 use mapping::{index_spec, raw_delete_li, raw_put_li};
+use ordkey::{encode_i64_arr, prefix_end};
 use worker::on_worker;
 
 use crate::{hnsw, mapping, support, worker};
@@ -83,15 +84,17 @@ fn marker_key(
 /// Every marker row of one database.
 async fn marker_li(fx: &Fx) -> Result<Vec<RawRow>,TestError> {
   let begin = anydb_catalog::hnsw_intent_db_prefix(fx.org_id.get(), fx.db_id.get());
-  let end = strinc(&begin).ok_or("marker prefix has no successor")?;
-  Ok(fx.engine
-    .kv_backend()
-    .scan(&KeyRange::forward(begin, end, 100_000), None, None)
-    .await
-    .map_err(|err|err.to_string())?
-    .into_iter()
-    .map(|pair| (pair.key, pair.val))
-    .collect())
+  let end = prefix_end(&begin).ok_or("marker prefix has no successor")?;
+  Ok(
+    fx.engine
+      .kv_backend()
+      .scan(&KeyRange::forward(begin, end, 100_000), None, None)
+      .await
+      .map_err(|err| err.to_string())?
+      .into_iter()
+      .map(|pair| (pair.key, pair.val))
+      .collect(),
+  )
 }
 
 /// Reads one raw row inside the test cluster.
@@ -105,7 +108,7 @@ async fn raw_value(fx: &Fx, key: &[u8]) -> Result<Option<Vec<u8>>, TestError> {
 
 /// Deletes every graph row under `prefix`.
 async fn clear_prefix(fx: &Fx, prefix: &[u8]) -> Result<(), TestError> {
-  let end = strinc(prefix).ok_or("prefix has no successor")?;
+  let end = prefix_end(prefix).ok_or("prefix has no successor")?;
   let key_li = fx
     .engine
     .kv_backend()
@@ -414,7 +417,7 @@ fn retirement_failure_keeps_marker_until_next_recovery() -> TestResult {
       forged_key.push(HANDLE_TAG);
       forged_key.extend_from_slice(&biject64(1).to_be_bytes());
       let mut forged_value = vec![0_u8];
-      forged_value.extend_from_slice(&anydb_tuple::encode_i64(999));
+      forged_value.extend_from_slice(&encode_i64_arr(999));
       raw_put_li(
         &fx.cluster,
         &fx.codec,
@@ -423,7 +426,11 @@ fn retirement_failure_keeps_marker_until_next_recovery() -> TestResult {
       .await?;
       fx.engine.mark_db_stale(fx.org_id, fx.db_id, 0, None);
       run_sql(&mut fx.session, "SELECT count(*) FROM t").await?;
-      assert_eq!(marker_li(&fx).await?.len(), 1, "a failed sync keeps its marker");
+      assert_eq!(
+        marker_li(&fx).await?.len(),
+        1,
+        "a failed sync keeps its marker"
+      );
       assert_eq!(node_vector(&fx, &spec, 1).await?, None);
       raw_delete_li(&fx.cluster, &fx.codec, &[forged_key]).await?;
       fx.engine.mark_db_stale(fx.org_id, fx.db_id, 0, None);

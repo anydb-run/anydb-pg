@@ -16,13 +16,14 @@
 
 use core::{future::Future, str::from_utf8};
 
-use anydb_base::{DatabaseId, KeyBound, KeyRange, OrgId, strinc, tso_physical_ms};
+use anydb_base::{DatabaseId, KeyBound, KeyRange, OrgId, tso_physical_ms};
 use anydb_catalog::SYS_NOTIFY_LOG;
 use anydb_kv_spi::KvStore;
 use anydb_store::SqlTxn;
-use anydb_tuple::{PREFIX_LEN, SIGN_MARK, TABLE_PREFIX};
+use anydb_tuple::{PREFIX_LEN, record_prefix_arr};
 use hipstr::LocalHipStr;
 use ihash::{HashSet, HashSetExt};
+use ordkey::prefix_end;
 
 use crate::{Error, Result};
 
@@ -268,23 +269,8 @@ pub const fn notify_bucket(tso: u64) -> u64 {
   tso_physical_ms(tso) / NOTIFY_BUCKET_MS
 }
 
-/// Compile-time `t{10}_r` prefix of the notification log.
-const fn notify_code_prefix() -> [u8; PREFIX_LEN] {
-  let raw = ((SYS_NOTIFY_LOG as u64) ^ SIGN_MARK).to_be_bytes();
-  let mut out = [0_u8; PREFIX_LEN];
-  out[0] = TABLE_PREFIX;
-  let mut idx = 0;
-  while idx < raw.len() {
-    out[1 + idx] = raw[idx];
-    idx += 1;
-  }
-  out[1 + raw.len()] = b'_';
-  out[2 + raw.len()] = b'r';
-  out
-}
-
-/// Shared `t{10}_r` prefix of the notification log.
-const NOTIFY_CODE_PREFIX: [u8; PREFIX_LEN] = notify_code_prefix();
+/// Shared record prefix of the notification log.
+const NOTIFY_CODE_PREFIX: [u8; PREFIX_LEN] = record_prefix_arr(SYS_NOTIFY_LOG);
 
 /// Prefix covering one `(org, database)` notification log.
 pub fn notify_db_prefix(org: OrgId, db: DatabaseId) -> Vec<u8> {
@@ -325,7 +311,7 @@ pub fn notify_scan_bound(org: OrgId, db: DatabaseId, since_ts: u64) -> (Vec<u8>,
   let mut begin = notify_bucket_prefix(org, db, notify_bucket(since_ts));
   begin.extend_from_slice(&since_ts.to_be_bytes());
   let db_prefix = notify_db_prefix(org, db);
-  let end = strinc(&db_prefix).unwrap_or_default();
+  let end = prefix_end(&db_prefix).unwrap_or_default();
   (begin, end)
 }
 
@@ -612,7 +598,7 @@ pub async fn gc_expired_page(
   page_limit: u32,
 ) -> Result<(usize, Option<Vec<u8>>)> {
   let table_prefix = notify_log_prefix();
-  let table_end = strinc(&table_prefix).unwrap_or_default();
+  let table_end = prefix_end(&table_prefix).unwrap_or_default();
   let table_range = KeyRange::prefix_range(&table_prefix);
   let cur = match cursor {
     Some(c) if c > table_prefix.as_slice() => c.to_vec(),
@@ -637,7 +623,8 @@ pub async fn gc_expired_page(
       continue;
     }
     let db_prefix = notify_db_prefix(parsed.org, parsed.db);
-    let next_cursor = strinc(&db_prefix).filter(|next| table_end.is_empty() || next < &table_end);
+    let next_cursor =
+      prefix_end(&db_prefix).filter(|next| table_end.is_empty() || next < &table_end);
     return Ok((deleted, next_cursor));
   }
   let next_cursor = table_range.next_page_cursor(&cur, last_key);

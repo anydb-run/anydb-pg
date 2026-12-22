@@ -1,5 +1,5 @@
-use anydb_base::strinc;
 use anydb_kv_spi::{KeyRange, KvStore};
+use ordkey::prefix_end;
 
 use super::{
   probe_kv::{new_probe_fixture, probe_cell, probe_exec},
@@ -178,7 +178,7 @@ fn copy_in_hnsw_cleanup_failure_keeps_commit_successful() -> TestResult {
       "4"
     );
     let prefix = f.metric.intent_prefix.borrow().clone();
-    let end = strinc(&prefix).ok_or("intent prefix has no successor")?;
+    let end = prefix_end(&prefix).ok_or("intent prefix has no successor")?;
     let intent_li = f
       .engine
       .kv_backend()

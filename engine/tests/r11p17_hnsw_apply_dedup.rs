@@ -17,7 +17,7 @@
 use std::{cmp::Ordering, collections::BTreeMap, error, rc::Rc};
 
 use anydb_base::{
-  DatabaseId, KeyspaceCodec, OrgId, TimeoutBudget, TimeoutCeiling, biject64, strinc, unbiject64,
+  DatabaseId, KeyspaceCodec, OrgId, TimeoutBudget, TimeoutCeiling, biject64, unbiject64,
 };
 use anydb_index::{HANDLE_TAG, KvHnsw, decode_vector};
 use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
@@ -25,9 +25,10 @@ use anydb_kv_spi::{KeyRange, KvStore};
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
-use anydb_tuple::{decode_i64, encode_i64};
+use anydb_tuple::decode_i64;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use ordkey::{encode_i64_arr, prefix_end};
 
 mod support;
 
@@ -143,7 +144,7 @@ async fn graph_entries(
   spec: &KvHnsw,
 ) -> Result<Vec<GraphEntry>, TestError> {
   let base = spec.base_prefix()?;
-  let end = strinc(&base).ok_or("index prefix has no upper bound")?;
+  let end = prefix_end(&base).ok_or("index prefix has no upper bound")?;
   let mut out = Vec::new();
   for pair in store
     .scan(&KeyRange::forward(base.clone(), end, 100_000), None, None)
@@ -274,7 +275,7 @@ fn mapping_row_key(spec: &KvHnsw, node: u64) -> Result<Vec<u8>, TestError> {
 
 async fn intent_row_li(store: &ScopedMemKvStore, org_id: OrgId, db_id: DatabaseId) -> Vec<RawRow> {
   let begin = anydb_catalog::hnsw_intent_db_prefix(org_id.get(), db_id.get());
-  let Some(end) = strinc(&begin) else {
+  let Some(end) = prefix_end(&begin) else {
     return Vec::new();
   };
   store
@@ -578,7 +579,7 @@ fn failed_flush_keeps_intents_and_replay_matches_base_table() -> TestResult {
       raw_put_li(
         &fx.cluster,
         &fx.codec,
-        vec![(forged_key.clone(), encode_i64(9999).to_vec())],
+        vec![(forged_key.clone(), encode_i64_arr(9999).to_vec())],
       )
       .await?;
 

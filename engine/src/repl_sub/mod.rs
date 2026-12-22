@@ -11,7 +11,7 @@ use anydb_base::{ColId, DatabaseId, OrgId, OwnedDatum, tso_physical_ms};
 use anydb_catalog::{GeneratedKind, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::AutoIdCache;
-use anydb_fts::KvGinStore;
+use anydb_fts::store::KvGinStore;
 use anydb_index::Handle;
 use anydb_kv_spi::KvStore;
 use anydb_partition::PartValue;

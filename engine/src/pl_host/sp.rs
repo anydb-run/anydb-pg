@@ -4,7 +4,7 @@ use core::mem::take;
 use std::rc::Rc;
 
 use anydb_base::{TimeoutBudget, tso_physical_ms};
-use anydb_fts::KvGinStore;
+use anydb_fts::store::KvGinStore;
 use anydb_kv_spi::KvStore;
 use anydb_pg_plpgsql::{Error as PlError, Result as PlResult};
 use anydb_pg_proto::PgResult;

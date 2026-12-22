@@ -375,7 +375,7 @@ pub(in super::super) async fn ref_match<B: KvStore + Clone + 'static>(
     let Some(start) = fk_index_probe_key(child_meta, &spec, &child_col_li, fk_val_li)? else {
       return Ok(None);
     };
-    let Some(stop) = strinc(&start) else {
+    let Some(stop) = prefix_end(&start) else {
       return Ok(None);
     };
     // A row handle is unique inside a table, so at most one index entry can

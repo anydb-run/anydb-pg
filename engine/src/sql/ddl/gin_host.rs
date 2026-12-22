@@ -8,7 +8,11 @@
 use anydb_base::{ColId, DatabaseId, IndexId, OrgId, OwnedDatum, TimeoutKind, cas_backoff_wait};
 use anydb_catalog::is_cas_conflict;
 use anydb_ddl::{Error as DdlError, GinBackfillHost, GinPage, Result as DdlResult};
-use anydb_fts::{GinConfig, GinDocAlloc, GinDocKey, GinWriteKey, KvGinStore, ShardedGin};
+use anydb_fts::{
+  gin::ShardedGin,
+  key::GinConfig,
+  store::{GinDocAlloc, GinDocKey, GinWriteKey, KvGinStore},
+};
 use anydb_fts_core::{TsConfig, TsVector, parse_or_tokenize_vector};
 use anydb_kv_spi::KvStore;
 use anydb_runtime::Error as EmbedError;

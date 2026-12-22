@@ -1,7 +1,7 @@
 //! Transaction lifecycle, savepoints and routine staging.
 
 use anydb_catalog::CancelReason;
-use anydb_fts::KvGinStore;
+use anydb_fts::store::KvGinStore;
 use anydb_kv_spi::KvStore;
 
 use super::{prelude::*, *};

@@ -37,7 +37,7 @@ fn local_node_id<B: KvStore + Clone + 'static>(engine: &EngineCtx<B>) -> u64 {
 /// first, which makes the prefix bound exact.
 fn cancel_cfg(start: Tso, local_node: u64) -> CdcResult<PipelineCfg> {
   let begin = cancel_signal_prefix(local_node);
-  let end = strinc(&begin).ok_or(AnydbCdcError::Aborted)?;
+  let end = prefix_end(&begin).ok_or(AnydbCdcError::Aborted)?;
   let mut cfg = PipelineCfg::new(EngineKind::Pg, start);
   cfg.old_value = false;
   cfg.filter_loop = false;
@@ -169,7 +169,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListen
     let now_ms = tso_physical_ms(ts);
     let node_pid = self.engine.node_pid_u32();
     let begin = cancel_signal_prefix(node_id_of_pid(node_pid));
-    let end = strinc(&begin).ok_or(AnydbPgServerError::State(
+    let end = prefix_end(&begin).ok_or(AnydbPgServerError::State(
       "cancel signal prefix is not incrementable",
     ))?;
     let mut cursor = begin;

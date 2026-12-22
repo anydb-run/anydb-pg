@@ -15,7 +15,7 @@ use anydb_pg_repl::{
   StreamSetup, StreamingMode, slot_key,
 };
 use anydb_store::encode_row_xmin;
-use anydb_tuple::{RowKeyAad, TABLE_PREFIX, encode_i64};
+use anydb_tuple::{RowKeyAad, record_prefix_arr};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use ihash::HashMap;
@@ -218,9 +218,7 @@ pub fn table_meta() -> TableMeta {
 }
 
 pub fn row_key(phys_table_id: i64) -> Vec<u8> {
-  let mut key = vec![TABLE_PREFIX];
-  key.extend_from_slice(&encode_i64(phys_table_id));
-  key.extend_from_slice(b"_r");
+  let mut key = record_prefix_arr(phys_table_id).to_vec();
   key.extend_from_slice(b"\x00\x00\x00\x00\x00\x00\x00\x01");
   key
 }

@@ -16,11 +16,11 @@ use anydb_kv_spi::{KeyRange, KvStore};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SessionExecSpi;
 use anydb_runtime::AnyDbConfig;
-use anydb_tuple::encode_i64;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use hnsw::{run_sql, scalar_text};
 use mapping::{index_spec, raw_delete_li, raw_put_li, relation_id};
+use ordkey::{encode_i64_arr, prefix_end};
 use worker::on_worker;
 
 use crate::{hnsw, mapping, probe_store::ProbeStore, support, worker};
@@ -106,7 +106,7 @@ fn flush_error_keeps_intents_for_replay() -> TestResult {
       // bind of the real row 5 collides inside the post-commit flush.
       let forged_key = node_row_key(&spec, HANDLE_TAG, 5)?;
       let mut forged_value = vec![0_u8];
-      forged_value.extend_from_slice(&encode_i64(9999));
+      forged_value.extend_from_slice(&encode_i64_arr(9999));
       raw_put_li(&cluster, &codec, vec![(forged_key.clone(), forged_value)]).await?;
 
       let err = session
@@ -128,7 +128,7 @@ fn flush_error_keeps_intents_for_replay() -> TestResult {
       // The failure keeps the single intent row of the insert for the replay.
       let intent_begin =
         anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
-      let intent_end = anydb_base::strinc(&intent_begin).ok_or("intent prefix has no end")?;
+      let intent_end = prefix_end(&intent_begin).ok_or("intent prefix has no end")?;
       let intent_li = engine
         .kv_backend()
         .scan(
@@ -265,7 +265,7 @@ fn dropped_index_intent_skips_without_error() -> TestResult {
       run_sql(&mut session, "SELECT count(*) FROM dp_idx").await?;
       let intent_begin =
         anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
-      let intent_end = anydb_base::strinc(&intent_begin).ok_or("intent prefix has no end")?;
+      let intent_end = prefix_end(&intent_begin).ok_or("intent prefix has no end")?;
       assert!(
         engine
           .kv_backend()
@@ -383,7 +383,7 @@ fn replay_intent_li_pages_beyond_work_mem() -> TestResult {
         "replay must page by work_mem, saw {scan_li:?}"
       );
 
-      let intent_end = anydb_base::strinc(&intent_begin).ok_or("intent prefix has no end")?;
+      let intent_end = prefix_end(&intent_begin).ok_or("intent prefix has no end")?;
       assert!(
         engine
           .kv_backend()

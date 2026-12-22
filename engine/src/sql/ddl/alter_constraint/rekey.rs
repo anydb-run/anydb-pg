@@ -2,6 +2,7 @@
 
 use anydb_base::{DatabaseId, OrgId, UserId};
 use anydb_catalog::hnsw_intent_key;
+use anydb_fts::store::KvGinStore;
 use anydb_index::NodeWrite;
 
 use super::{resolve::scan_rows_with_ctx, *};

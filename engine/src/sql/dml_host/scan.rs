@@ -104,7 +104,7 @@ pub(super) async fn target_input_exec<B: KvStore + Clone + 'static>(
 /// Exclusive scan bound that resumes after the row stored at `raw_key`.
 ///
 /// Appending a zero byte keeps every handle that extends the last one in range:
-/// a `strinc` successor would drop a trailing `0xFF` and skip a longer handle
+/// a `prefix_end` successor would drop a trailing `0xFF` and skip a longer handle
 /// sharing that prefix, and an all-`0xFF` handle would end the page walk early.
 pub(super) fn next_handle_start(store: &TableStore, raw_key: &[u8]) -> Option<Vec<u8>> {
   let prefix = store.row_prefix();

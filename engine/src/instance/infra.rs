@@ -2,12 +2,13 @@
 
 use std::{collections::BTreeMap, time::Instant};
 
-use anydb_base::{DatabaseId, OrgId, RawUsageDelta, UserId, next_key, strinc};
+use anydb_base::{DatabaseId, OrgId, RawUsageDelta, UserId};
 use anydb_catalog::{NodeLease, ObjHeader, SYS_META_OBJ, TableMeta, parse_obj_key, table_boundary};
 use anydb_ddl::{GcAdvance, GcLeaseStamp, GcQueue};
 use anydb_kv_spi::{KeyRange as SpiKeyRange, KvTxn};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use hlc_clock::HlcTs;
+use ordkey::{next_key, prefix_end};
 
 use super::*;
 use crate::sql::flush_engine_table_locks;
@@ -263,7 +264,7 @@ pub async fn gc_ssi_epoch_tick_with_page_max<B: KvStore + Clone + 'static>(
   }
 
   let catalog_begin = table_boundary(SYS_META_OBJ);
-  let catalog_end = strinc(&catalog_begin).unwrap_or_else(|| vec![b'u']);
+  let catalog_end = prefix_end(&catalog_begin).unwrap_or_else(|| vec![b'u']);
   while page_left > 0 && budget.expired_kind(Instant::now()).is_none() {
     let scan_begin = if cursor.catalog_cursor.is_empty() {
       catalog_begin.clone()

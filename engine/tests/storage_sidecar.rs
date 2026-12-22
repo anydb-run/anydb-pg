@@ -1,14 +1,14 @@
 //! Database-level Tier-2 GIN and HNSW sidecar byte accounting without `b'u'` keys.
 
-#[path = "storage_sidecar/reconcile.rs"]
-mod reconcile;
 #[path = "support/probe_store.rs"]
 mod probe_store;
+#[path = "storage_sidecar/reconcile.rs"]
+mod reconcile;
 mod support;
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, OrgId, RawUsageDelta, TimeoutBudget, TimeoutCeiling, UserId, strinc};
+use anydb_base::{DatabaseId, OrgId, RawUsageDelta, TimeoutBudget, TimeoutCeiling, UserId};
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_index::index_prefix;
 use anydb_kv_mock::spi::MockKvCluster;
@@ -21,6 +21,7 @@ use anydb_store::row_prefix;
 use anydb_store::{SqlTxn, SqlTxnCfg, sidecar_object_byte};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use ordkey::prefix_end;
 use probe_store::{ProbeMetric, ProbeStore};
 
 type TestError = Box<dyn error::Error>;
@@ -39,7 +40,7 @@ async fn run_sql(session: &mut EmbedSqlSession<ProbeStore>, stmt: &str) -> TestR
 }
 
 async fn scan_raw(engine: &SidecarEngine, prefix: &[u8]) -> Vec<RawRow> {
-  let Some(end) = strinc(prefix) else {
+  let Some(end) = prefix_end(prefix) else {
     return Vec::new();
   };
   engine

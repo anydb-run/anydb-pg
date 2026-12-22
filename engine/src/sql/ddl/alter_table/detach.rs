@@ -1,10 +1,11 @@
 //! DETACH PARTITION action handler.
 
-use anydb_base::{TimeoutBudget, next_key, tso_physical_ms};
+use anydb_base::{TimeoutBudget, tso_physical_ms};
 use anydb_engine_spi::SessionIdentity;
-use anydb_fts::{KvGinStore, ShardedGin};
+use anydb_fts::{gin::ShardedGin, store::KvGinStore};
 use anydb_index::Handle;
 use anydb_store::TableStore;
+use ordkey::next_key;
 
 use super::*;
 use crate::{

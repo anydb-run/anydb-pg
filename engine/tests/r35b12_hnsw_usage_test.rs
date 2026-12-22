@@ -2,16 +2,17 @@
 
 use std::error::Error;
 
-use anydb_base::{DatabaseId, IndexId, OrgId, TimeoutBudget, strinc};
+use anydb_base::{DatabaseId, IndexId, OrgId, TimeoutBudget};
 use anydb_index::{KvHnsw, NodeWrite, VectorMetric};
 use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_kv_spi::{KeyRange, KvStore};
 use anydb_pg_engine::{EngineCtx, tier2::HnswUsageIndexForTest};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
+use ordkey::prefix_end;
 
 async fn prefix_byte(backend: &ScopedMemKvStore, prefix: &[u8]) -> u64 {
-  let Some(end) = strinc(prefix) else {
+  let Some(end) = prefix_end(prefix) else {
     return 0;
   };
   backend

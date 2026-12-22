@@ -1,11 +1,11 @@
 //! Key-range bound construction and expression predicate adaptation.
 
-use anydb_base::{next_key, strinc};
 use anydb_plan::{
   BoundValue,
-  opt::keyrange::{ColumnRange, commute_comparison, comparison_column_range, prefix_key},
+  opt::keyrange::{ColumnRange, commute_comparison, comparison_column_range},
 };
 use hipstr::{LocalHipByt, LocalHipStr};
+use ordkey::prefix_end;
 
 use super::*;
 
@@ -214,23 +214,12 @@ pub(in super::super) fn build_expr_key_bound(
   else {
     return None;
   };
-  let base_start = base_prefix.to_vec();
-  let base_stop = if base_prefix.is_empty() {
-    Vec::new()
-  } else {
-    strinc(base_prefix).unwrap_or_default()
-  };
-  let start = match begin {
-    KeyBound::Unbounded => base_start,
-    KeyBound::Included(key) => prefix_key(base_prefix, &key),
-    KeyBound::Excluded(key) => next_key(&prefix_key(base_prefix, &key)),
-  };
-  let stop = match end {
-    KeyBound::Unbounded => base_stop,
-    KeyBound::Excluded(key) => prefix_key(base_prefix, &key),
-    KeyBound::Included(key) => next_key(&prefix_key(base_prefix, &key)),
-  };
-  Some((start, stop))
+  let start = column_endpoint(base_prefix, begin, true);
+  let stop = column_endpoint(base_prefix, end, false);
+  Some((
+    start.unwrap_or_else(|| base_prefix.to_vec()),
+    stop.or_else(|| prefix_end(base_prefix))?,
+  ))
 }
 
 pub(super) fn materialize_index_pick(
@@ -246,7 +235,10 @@ pub(super) fn materialize_index_pick(
     });
     let (start, stop) = match entry {
       Some(entry) => build_expr_key_bound(&base_prefix, entry)?,
-      None => (base_prefix.clone(), strinc(&base_prefix).unwrap_or_default()),
+      None => {
+        let stop = prefix_end(&base_prefix)?;
+        (base_prefix, stop)
+      }
     };
     return Some(SecondaryIndexPick {
       index: index.clone(),

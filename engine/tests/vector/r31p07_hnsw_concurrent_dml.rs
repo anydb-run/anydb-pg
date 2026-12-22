@@ -9,7 +9,7 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling, strinc};
+use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::hnsw_intent_db_prefix;
 use anydb_index::{Handle, KvHnswIndex, VectorMetric};
 use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
@@ -24,6 +24,7 @@ use hio_sync::Notify;
 use hlc_clock::HlcTs;
 use hnsw::{run_sql, scalar_text};
 use mapping::index_spec;
+use ordkey::prefix_end;
 use worker::on_worker;
 
 use crate::{hnsw, mapping, support, worker};
@@ -208,7 +209,7 @@ async fn marker_keys(
   store: &ScopedMemKvStore,
   prefix: &[u8],
 ) -> Result<Vec<Vec<u8>>, Box<dyn error::Error>> {
-  let end = strinc(prefix).ok_or("marker prefix has no successor")?;
+  let end = prefix_end(prefix).ok_or("marker prefix has no successor")?;
   Ok(
     store
       .scan(&KeyRange::forward(prefix, end, 1_000), None, None)

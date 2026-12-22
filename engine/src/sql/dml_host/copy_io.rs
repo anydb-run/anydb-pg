@@ -12,7 +12,7 @@ use anydb_exec::{
   IndexHandle, PartitionTarget, PhysExec, Result as ExecResult, ScanExec, TableScanExec,
   ValuesExec,
 };
-use anydb_fts::KvGinStore;
+use anydb_fts::store::KvGinStore;
 use anydb_kv_spi::KvStore;
 use anydb_pg_err::SQLSTATE_QUERY_CANCELED;
 use anydb_plan::ir::CopyFormat;

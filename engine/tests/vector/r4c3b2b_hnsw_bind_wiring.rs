@@ -9,7 +9,7 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{IndexId, TimeoutBudget, TimeoutCeiling, strinc, unbiject64};
+use anydb_base::{IndexId, TimeoutBudget, TimeoutCeiling, unbiject64};
 use anydb_index::{
   HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, VectorMetric, decode_vector, hnsw_node_id,
 };
@@ -21,6 +21,7 @@ use anydb_tuple::decode_i64;
 use hio::MockRuntime;
 use hnsw::{run_sql, scalar_text};
 use mapping::{index_spec, raw_delete_li, raw_put_li, relation_id};
+use ordkey::prefix_end;
 use worker::on_worker;
 
 use crate::{hnsw, mapping, support, worker};
@@ -38,7 +39,7 @@ async fn mapping_pair_li(
   spec: &KvHnsw,
 ) -> Result<Vec<MappingPair>, TestError> {
   let base = spec.base_prefix()?;
-  let end = anydb_base::strinc(&base).ok_or("index prefix has no upper bound")?;
+  let end = prefix_end(&base).ok_or("index prefix has no upper bound")?;
   let pair_li = store
     .scan(&KeyRange::forward(base.clone(), end, 10_000), None, None)
     .await
@@ -347,7 +348,7 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
 
       run_sql(&mut session, "INSERT INTO it_wired VALUES (88, '[0,1,0]')").await?;
       let base_prefix = spec.base_prefix()?;
-      let base_end = strinc(&base_prefix).ok_or("index prefix has no end")?;
+      let base_end = prefix_end(&base_prefix).ok_or("index prefix has no end")?;
       let graph_key_li: Vec<Vec<u8>> = engine
         .kv_backend()
         .scan(&KeyRange::forward(base_prefix, base_end, 10_000), None, None)
@@ -402,7 +403,7 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
         .map_err(|err| err.to_string())?;
       let intent_begin =
         anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
-      let intent_end = anydb_base::strinc(&intent_begin).ok_or("intent prefix has no end")?;
+      let intent_end = prefix_end(&intent_begin).ok_or("intent prefix has no end")?;
       assert_eq!(
         engine
           .kv_backend()

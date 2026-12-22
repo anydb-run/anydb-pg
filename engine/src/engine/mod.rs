@@ -83,7 +83,7 @@ pub(crate) use auth_lookup::{
   DbLookupKey, OrgSnapshot, StartupRoleReject, role_can_access_db, role_member_pair_li,
   startup_role_diag, validate_startup_role,
 };
-pub(crate) use catalog_view::{CachedStatsEntry, EmbedCatalog};
+pub(crate) use catalog_view::EmbedCatalog;
 use hio_chan::{MAsyncTx, mpmc};
 use hio_sync::{AbortSource, AbortToken, Notify};
 use hipstr::LocalHipStr;

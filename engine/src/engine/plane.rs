@@ -17,7 +17,7 @@ use anydb_usage::{HOUR_MS, LocalMetaUsageBatch, LocalMetaUsageMap, LocalUsageBat
 use hio_chan::{AsyncTx, TrySendErr, spsc};
 use hio_exec::{sleep, timeout};
 
-pub(crate) use super::{
+use super::{
   catalog_view::{CatalogSnapCache, StatsTableCache},
   runtime::{TxIdAllocCache, TxIdScopeGen},
 };
@@ -401,38 +401,6 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         evicted_inv_gen: state.evicted_inv_gen,
         dropped_ts: state.dropped_ts,
       })
-  }
-
-  /// Core-local byte-weighted statistics cache.
-  #[inline]
-  pub(crate) fn stats_cache(&self) -> &StatsTableCache {
-    &self.catalog.stats_cache
-  }
-
-  /// Looks up a shared base catalog snapshot for `(org_id, db_id, epoch)`.
-  #[inline]
-  pub(crate) fn shared_catalog_snapshot(
-    &self,
-    org_id: OrgId,
-    db_id: DatabaseId,
-    epoch: u64,
-  ) -> Option<Rc<EmbedCatalog>> {
-    self.catalog.catalog_snap_cache.get(org_id, db_id, epoch)
-  }
-
-  /// Publishes a shared base catalog snapshot for `(org_id, db_id, epoch)`.
-  #[inline]
-  pub(crate) fn cache_catalog_snapshot(
-    &self,
-    org_id: OrgId,
-    db_id: DatabaseId,
-    epoch: u64,
-    catalog: Rc<EmbedCatalog>,
-  ) {
-    self
-      .catalog
-      .catalog_snap_cache
-      .insert(org_id, db_id, epoch, catalog);
   }
 
   /// Pins `(org_id, db_id)` so idle LRU eviction skips it while active.

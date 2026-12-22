@@ -4,8 +4,7 @@ use std::collections::BTreeMap;
 
 use anydb_admin_core::{AdminIdentity, KvAdminPlane};
 use anydb_base::{
-  DatabaseId, EngineKind, KeyBound, KeyRange, OrgId, PgDiag, PrefixRange, RoleScope, UserId,
-  next_key, now_ms,
+  DatabaseId, EngineKind, KeyBound, KeyRange, OrgId, PgDiag, PrefixRange, RoleScope, UserId, now_ms,
 };
 use anydb_catalog::table_prefix_with;
 use anydb_kv_spi::{KvStore, KvTxn};
@@ -24,6 +23,7 @@ use anydb_usage::{
   decode_raw_hourly_key, decode_user_summary_key, month_of_hour, month_start_hour,
   raw_hour_range, settleable_hour_from_ms, table_range,
 };
+use ordkey::next_key;
 
 use super::{admin_err_diag, identity::admin_identity_of};
 use crate::sql::exec_bridge::{BridgeCtx, build_usage_snapshot};
@@ -325,9 +325,8 @@ async fn load_user_name_map<B: KvStore + Clone + 'static>(
     if org_filter.is_some_and(|filter| org != filter) {
       return Ok(());
     }
-    let record = UserRecord::decode(raw).map_err(|err| {
-      pg_error("58000", format!("usage directory decode failed: {err}"))
-    })?;
+    let record = UserRecord::decode(raw)
+      .map_err(|err| pg_error("58000", format!("usage directory decode failed: {err}")))?;
     if record.org_id == org && record.user_id == user_id {
       map.insert((org.get(), user_id.get()), record.name.to_string());
     }

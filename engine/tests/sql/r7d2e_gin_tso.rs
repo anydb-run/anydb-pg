@@ -7,8 +7,8 @@ use std::{error, rc::Rc};
 
 use anydb_base::{IndexId, TimeoutBudget, TimeoutCeiling, tso_physical_ms};
 use anydb_fts::{
-  GinConfig, GinKeySpace,
-  gin::{DELTA_GEN_BITS, generation_of},
+  gin::write::{DELTA_GEN_BITS, generation_of},
+  key::{GinConfig, GinKeySpace},
 };
 use anydb_kv_mock::spi::MockKvCluster;
 use anydb_kv_spi::{KeyRange, KvStore};

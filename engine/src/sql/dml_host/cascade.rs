@@ -8,7 +8,7 @@ use core::{
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, LockStrength, LockWait, OwnedDatum, PgDiag, SqlType, TableId, TimeoutBudget, strinc,
+  ColId, LockStrength, LockWait, OwnedDatum, PgDiag, SqlType, TableId, TimeoutBudget,
 };
 use anydb_catalog::{FkAction, FkMatch, TableMeta};
 use anydb_engine_spi::SessionIdentity;
@@ -25,6 +25,7 @@ use anydb_pg_sysview::{GucWrite, SequenceState};
 use anydb_store::{SqlTxn, TableStore};
 use hio_sync::{AbortToken, Mutex};
 use ihash::{HashMap, HashSet, HashSetExt};
+use ordkey::prefix_end;
 
 use super::{
   constraint::{
@@ -442,7 +443,7 @@ async fn find_matching_child_rows<B: KvStore + Clone + 'static>(
     let Some(start) = fk_index_probe_key(leaf_meta, &spec, &child_col_li, old_val_li)? else {
       return Ok(Vec::new());
     };
-    let Some(stop) = strinc(&start) else {
+    let Some(stop) = prefix_end(&start) else {
       return Ok(Vec::new());
     };
     let pair_li =

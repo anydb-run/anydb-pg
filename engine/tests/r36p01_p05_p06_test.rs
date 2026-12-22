@@ -9,7 +9,7 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{ColId, OwnedDatum, PgDiag, TimeoutBudget, TimeoutCeiling, strinc};
+use anydb_base::{ColId, OwnedDatum, PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{MetaKind, hnsw_intent_db_prefix, meta_object_key};
 use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_kv_spi::{
@@ -23,6 +23,7 @@ use anydb_store::{decode_canonical_row, encode_canonical_row};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use hlc_clock::HlcTs;
+use ordkey::prefix_end;
 
 mod support;
 
@@ -241,7 +242,7 @@ fn r36p05_drop_pk_hnsw_explicit_guard_and_partition_rekey() -> TestResult {
     );
     let backend = engine.probe().kv.backend();
     let prefix = hnsw_intent_db_prefix(auth.org_id.get(), auth.db_id.get());
-    let end = strinc(&prefix).ok_or("intent prefix has no successor")?;
+    let end = prefix_end(&prefix).ok_or("intent prefix has no successor")?;
     let leftover = backend
       .scan(&KeyRange::forward(prefix, end, 1_000), None, None)
       .await?;

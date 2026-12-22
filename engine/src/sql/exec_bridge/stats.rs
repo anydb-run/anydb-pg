@@ -12,12 +12,10 @@ use anydb_plan::{
 };
 
 use super::{prelude::*, *};
-use crate::engine::CachedStatsEntry;
 
 /// Only tables with a decoded cache miss can request extra column payloads.
 struct PendingStats<'a> {
   meta: &'a TableMeta,
-  key: Vec<u8>,
   raw: Vec<u8>,
   sample: TableSample,
 }
@@ -106,21 +104,21 @@ pub(super) async fn load_stats_catalog<B: KvStore + Clone + 'static>(
       })
       .collect()
   };
-  let stats_cache = ctx.engine.stats_cache();
+  let stats_cache = &ctx.engine.catalog.stats_cache;
   let lease_live = ctx.engine.is_node_lease_live();
   let mut loaded = LoadedStats::default();
   let mut misses = Vec::new();
   for meta in &meta_li {
-    let key = stats_key(meta.org_id, meta.db_id, meta.phys_table_id, TABLE_STAT_COL);
-    if lease_live
-      && let Some(stats_opt) = stats_cache.get_if_version_fresh(&key, meta.table_version)
-    {
+    if lease_live && let Some(stats_opt) = stats_cache.lookup(meta, None) {
       if let Some(stats) = stats_opt {
         loaded.table_catalog_map.insert(meta.table_id, stats);
       }
       continue;
     }
-    misses.push((meta, key));
+    misses.push((
+      meta,
+      stats_key(meta.org_id, meta.db_id, meta.phys_table_id, TABLE_STAT_COL),
+    ));
   }
   if misses.is_empty() {
     return Ok(loaded);
@@ -141,15 +139,15 @@ pub(super) async fn load_stats_catalog<B: KvStore + Clone + 'static>(
   let mut pending = Vec::new();
   let mut missing_cols = Vec::new();
   let mut updates = Vec::new();
-  for ((meta, key), raw) in misses.into_iter().zip(raw_li) {
-    if let Some(stats_opt) = stats_cache.get_if_fresh(&key, meta.table_version, raw.as_deref()) {
+  for ((meta, _), raw) in misses.into_iter().zip(raw_li) {
+    if let Some(stats_opt) = stats_cache.lookup(meta, Some(raw.as_deref())) {
       if let Some(stats) = stats_opt {
         loaded.table_catalog_map.insert(meta.table_id, stats);
       }
       continue;
     }
     let Some(raw) = raw else {
-      updates.push((meta, key, None, None));
+      updates.push((meta, None, None));
       continue;
     };
     let sample = TableSample::decode(&raw).map_err(|err| stats_payload_err(meta, err))?;
@@ -164,12 +162,7 @@ pub(super) async fn load_stats_catalog<B: KvStore + Clone + 'static>(
         missing_cols.push((pending.len(), col.col_id, col_key));
       }
     }
-    pending.push(PendingStats {
-      meta,
-      key,
-      raw,
-      sample,
-    });
+    pending.push(PendingStats { meta, raw, sample });
   }
 
   // Partial ANALYZE leaves untouched columns in their per-column rows.
@@ -197,13 +190,7 @@ pub(super) async fn load_stats_catalog<B: KvStore + Clone + 'static>(
   txn.rollback().await.map_err(kv_diag)?;
 
   // Publish only after every table has decoded successfully.
-  for PendingStats {
-    meta,
-    key,
-    raw,
-    sample,
-  } in pending
-  {
+  for PendingStats { meta, raw, sample } in pending {
     let mut catalog = StatsCatalog::new();
     catalog
       .insert_sample(meta.table_id, Some(meta), sample)
@@ -212,24 +199,15 @@ pub(super) async fn load_stats_catalog<B: KvStore + Clone + 'static>(
     loaded
       .table_catalog_map
       .insert(meta.table_id, Rc::clone(&stats));
-    updates.push((meta, key, Some(raw), Some(stats)));
+    updates.push((meta, Some(raw), Some(stats)));
   }
   if generation != stats_cache.generation() {
     return Ok(loaded);
   }
-  for (meta, key, raw, stats) in updates {
-    stats_cache.insert(
-      key,
-      CachedStatsEntry {
-        org_id: meta.org_id,
-        db_id: meta.db_id,
-        table_id: meta.table_id,
-        phys_table_id: meta.phys_table_id,
-        table_version: meta.table_version,
-        raw,
-        stats,
-      },
-    );
+  for (meta, raw, stats) in updates {
+    stats_cache
+      .insert(meta, raw, stats)
+      .map_err(|err| internal(&err.to_string()))?;
   }
   Ok(loaded)
 }

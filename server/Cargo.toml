@@ -45,6 +45,7 @@ anydb_kv_spi = { version = "0.1.0", path = "../../../kv/spi" }
 hio_sync.workspace = true
 hio_exec = "0.2.3"
 hio_trait = "0.2.1"
+ordkey = "0.1.0"
 
 [dev-dependencies]
 anydb_org.workspace = true

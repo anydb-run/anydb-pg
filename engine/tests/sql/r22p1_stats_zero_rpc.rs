@@ -143,6 +143,9 @@ fn warm_stats_and_invalidation_zero_rpc_under_live_lease() -> TestResult {
       "cold query loads SYS_STATS once"
     );
 
+    let cached = engine.metadata_cache_stats();
+    assert_eq!(cached.stats_len, 1);
+    assert!(cached.stats_bytes > 0);
     // Repeated warm query under live lease emits zero internal_stats reads.
     log.stats_get_cnt.set(0);
     session
@@ -153,6 +156,11 @@ fn warm_stats_and_invalidation_zero_rpc_under_live_lease() -> TestResult {
       log.stats_get_cnt.get(),
       0,
       "warm query under live lease must not fetch SYS_STATS"
+    );
+
+    assert_eq!(
+      engine.metadata_cache_stats().stats_bytes,
+      cached.stats_bytes
     );
 
     // Overwriting SYS_STATS with corrupt bytes + CDC invalidation forces reload
@@ -168,6 +176,8 @@ fn warm_stats_and_invalidation_zero_rpc_under_live_lease() -> TestResult {
       },
       Tso::new(100),
     ));
+    let cleared = engine.metadata_cache_stats();
+    assert_eq!((cleared.stats_len, cleared.stats_bytes), (0, 0));
     let err = session
       .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
       .await

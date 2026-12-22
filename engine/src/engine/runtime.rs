@@ -10,9 +10,8 @@ use anydb_runtime::runtime::CdcOpen;
 use anydb_usage::LocalMetaUsageMap;
 
 use super::{
-  plane::{
-    CatalogSnapCache, IDLE_DB_CACHE_CAP, IdleDbTracker, PLAN_CACHE_BYTE_CAP, StatsTableCache,
-  },
+  catalog_view::{CatalogSnapCache, StatsTableCache},
+  plane::{IDLE_DB_CACHE_CAP, IdleDbTracker, PLAN_CACHE_BYTE_CAP},
   *,
 };
 use crate::sql::CachedPlanEntry;
@@ -521,8 +520,10 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       auto_id,
       sys_id,
       txid_alloc_map: RefCell::new(TxIdAllocCache::new()),
-      stats_cache: StatsTableCache::new(),
-      catalog_snap_cache: CatalogSnapCache::new(),
+      stats_cache: StatsTableCache::new()
+        .map_err(|err| Error::Config(Box::new(err.to_string())))?,
+      catalog_snap_cache: CatalogSnapCache::new()
+        .map_err(|err| Error::Config(Box::new(err.to_string())))?,
       table_store: RefCell::new(HashMap::default()),
       ddl_exec: RefCell::new(None),
       sequence: Rc::new(RefCell::new(SequenceState::new())),
