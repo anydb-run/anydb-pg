@@ -6,7 +6,7 @@ use std::rc::Rc;
 use anydb_base::TimeoutBudget;
 use anydb_ddl::SafePointSet;
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_proto::PgResult;
 use anydb_pg_repl::{PgReplService, ReplConfig};
 use anydb_pg_server::SessionOpenSpi;

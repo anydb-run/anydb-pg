@@ -1,6 +1,6 @@
 //! Partition child enumeration and row routing for DML statements.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::*;
 

@@ -21,3 +21,4 @@ perf.data*
 .env.local
 .env.*.local
 /.env.sh
+issue/

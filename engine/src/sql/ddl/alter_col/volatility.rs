@@ -6,7 +6,7 @@
 
 use anydb_engine_spi::PluginVolatility;
 use anydb_expr::{ExprId, ExprNode, FuncId};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_parser::parse_expression;
 use anydb_pg_plpgsql::Volatility;

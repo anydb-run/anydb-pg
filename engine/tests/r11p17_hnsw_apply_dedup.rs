@@ -20,8 +20,8 @@ use anydb_base::{
   DatabaseId, KeyspaceCodec, OrgId, TimeoutBudget, TimeoutCeiling, biject64, unbiject64,
 };
 use anydb_index::{HANDLE_TAG, KvHnsw, decode_vector};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;

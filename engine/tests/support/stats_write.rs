@@ -5,7 +5,7 @@ use std::error;
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_exec::{TABLE_STAT_COL, stats_key};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EngineCtx, RuntimeInvalidation};
 
 pub async fn publish(

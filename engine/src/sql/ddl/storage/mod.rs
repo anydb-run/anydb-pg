@@ -1,7 +1,7 @@
 //! Table storage teardown and partition detach staging.
 
 use anydb_autoid::AutoIdKey;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::prelude::*;
 use crate::engine::auto_id_key_for_column;

@@ -22,7 +22,7 @@ fn text_li(out: &QueryOutcome) -> Vec<String> {
     .collect()
 }
 
-async fn check_queries<B: anydb_kv_spi::KvStore + Clone + 'static>(
+async fn check_queries<B: anydb_spi_kv::KvStore + Clone + 'static>(
   session: &mut anydb_pg_engine::SessionHandle<B>,
   stage: &str,
 ) -> TestResult {

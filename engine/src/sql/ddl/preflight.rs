@@ -5,7 +5,7 @@
 //! the deterministic failures of the whole queue before executing any of it
 //! keeps an autocommit routine atomic for duplicate or missing objects.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_parser::GrantObject;
 
 use super::{

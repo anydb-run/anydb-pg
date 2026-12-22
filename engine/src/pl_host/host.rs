@@ -10,7 +10,7 @@ use anydb_base::{OwnedDatum, TableId, TimeoutBudget};
 use anydb_catalog::TableMeta;
 use anydb_engine_spi::SessionIdentity;
 use anydb_expr::EvalEffect;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::SQLSTATE_UNDEFINED_DATABASE;
 use anydb_pg_parser::{Stmt as PgStmt, parse as parse_pg};

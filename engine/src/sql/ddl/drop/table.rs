@@ -1,7 +1,7 @@
 //! DROP TABLE and DROP INDEX execution.
 
 use anydb_exec::delete_stats_table;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::{
   super::{

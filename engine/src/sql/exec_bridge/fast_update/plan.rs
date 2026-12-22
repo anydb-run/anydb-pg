@@ -2,7 +2,7 @@
 
 use anydb_catalog::{EnumTypeMeta, GeneratedKind, IndexState};
 use anydb_exec::predicate_holds_env;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_err::SQLSTATE_NOT_NULL_VIOLATION;
 use anydb_plan::{CatalogView, StmtKind};
 use anydb_sql_dialect::NoSysView;

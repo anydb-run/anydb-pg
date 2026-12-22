@@ -5,7 +5,7 @@ use core::{cell::Cell, mem::take};
 use anydb_base::{DatabaseId, OrgId};
 use anydb_catalog::{IndexKind, TableMeta};
 use anydb_index::Handle;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_store::SqlTxn;
 
 use crate::tier2::Tier2State;

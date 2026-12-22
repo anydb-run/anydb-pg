@@ -19,7 +19,7 @@ use std::{
 
 use anydb_base::{EngineKind, OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, PluginFuncDef, PluginHost};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, PgOrgAuth, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSpec};

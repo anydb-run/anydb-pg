@@ -5,7 +5,7 @@ use std::rc::Rc;
 use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, KvAutoIdStore};
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, Tso};
 use anydb_cdc::InvalidationKey;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::RuntimeInvalidation;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;

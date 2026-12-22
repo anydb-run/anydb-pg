@@ -13,7 +13,7 @@ use std::rc::Rc;
 
 use anydb_base::{BoundedLru, DatabaseId, OrgId, RoleId};
 use anydb_catalog::DatabaseMeta;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use hio_ctrl::SingleFlight;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};

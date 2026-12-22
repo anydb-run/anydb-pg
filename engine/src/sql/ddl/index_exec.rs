@@ -6,7 +6,7 @@
 
 use anydb_base::{RawUsageDelta, UserId};
 use anydb_ddl::{DdlExecutor, SafePointReq};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::{
   alter_col::flush_alter_table_ext,

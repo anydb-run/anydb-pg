@@ -6,7 +6,7 @@ use std::{error, rc::Rc, time::Duration};
 use anydb_base::{LeaseOwnerId, TimeoutBudget, TimeoutCeiling, tso_physical_ms};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_net::{PID_NODE_MASK, pid_node_id};
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, QueryOutcome,

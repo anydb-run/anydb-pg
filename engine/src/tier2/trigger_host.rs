@@ -203,13 +203,13 @@ impl<B: KvStore + Clone + 'static> TriggerHostImpl<'_, B> {
     let event_id = self.host.txn_start_ts.wrapping_shl(16) | (seq & 0xffff);
     let ts_ms = u64::try_from((self.host.stmt_now_micro / 1_000).max(0)).unwrap_or(0);
     let tenant_id = self.meta.org_id.get();
-    let origin = anydb_tenant_spi::TenantId::new(tenant_id)
+    let origin = anydb_spi_tenant::TenantId::new(tenant_id)
       .ok_or_else(|| Tier2Error::message("trigger tenant id is zero"))?;
     let entry = OutboxEntry {
       event_id,
       origin_tenant_id: tenant_id,
       runner_tenant_id: tenant_id,
-      engine_id: anydb_tenant_spi::EngineId::PG.get(),
+      engine_id: anydb_spi_tenant::EngineId::PG.get(),
       source_path,
       event_kind,
       commit_ts: ts_ms,

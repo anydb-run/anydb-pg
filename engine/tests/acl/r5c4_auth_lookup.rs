@@ -11,8 +11,8 @@ use std::{error, rc::Rc};
 use anydb_base::{DatabaseId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::{DatabaseMeta, FIRST_USER_OID, MeshLockWake, db_key, db_name_key};
 use anydb_cdc::InvalidationKey;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation, auth::auth_lookup,
 };

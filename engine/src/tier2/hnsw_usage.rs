@@ -4,7 +4,7 @@ use std::time::Instant;
 
 use anydb_base::{DatabaseId, OrgId, RawUsageDelta, TimeoutBudget};
 use anydb_index::{KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
-use anydb_kv_spi::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
+use anydb_spi_kv::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
 use hlc_clock::HlcTs;
 
 use crate::engine::EngineCtx;

@@ -2,7 +2,7 @@
 
 use anydb_base::{DatabaseId, OrgId, Tso};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use crate::{
   engine::ObjAclKind,

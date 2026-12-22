@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use anydb_base::{RoleId, TimeoutCeiling};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
   EngineCtx,
   auth::auth_lookup,

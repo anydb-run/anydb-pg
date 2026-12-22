@@ -3,7 +3,7 @@
 use core::time::Duration;
 use std::rc::Rc;
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_runtime::{Error, Result};
 use anydb_usage::{LocalUsageBatch, UsageCollector};
 use hio::{Either, select, spawn_local};

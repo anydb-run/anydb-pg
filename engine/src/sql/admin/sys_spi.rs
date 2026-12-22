@@ -1,8 +1,8 @@
 //! `SysTableSpi` adapter exposing the DNS and mail system tables to PG.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_sys_table::{PutReq, SysCursor, WritePolicy};
-use anydb_tenant_spi::{
+use anydb_spi_tenant::{
   SysMutateReq, SysMutateRes, SysMutation, SysScanReq, SysTableSpi, TableError, TableResult,
 };
 
@@ -21,8 +21,8 @@ impl<B: KvStore + Clone> PgSysTables<B> {
 
 fn map_sys_err(err: anydb_sys_table::Error) -> TableError {
   match err {
-    anydb_sys_table::Error::Conflict => TableError::Contract(anydb_tenant_spi::Error::Conflict),
-    anydb_sys_table::Error::NotFound => TableError::Contract(anydb_tenant_spi::Error::NotFound),
+    anydb_sys_table::Error::Conflict => TableError::Contract(anydb_spi_tenant::Error::Conflict),
+    anydb_sys_table::Error::NotFound => TableError::Contract(anydb_spi_tenant::Error::NotFound),
     anydb_sys_table::Error::Contract(err) => TableError::Contract(err),
     other => TableError::Backend(other.to_string()),
   }
@@ -35,7 +35,7 @@ impl<B: KvStore + Clone + 'static> SysTableSpi for PgSysTables<B> {
     let table = table_def(req.table).ok_or(TableError::TableNotFound)?;
     if req.include_subtree {
       return Err(TableError::Contract(
-        anydb_tenant_spi::Error::InvalidPredicate,
+        anydb_spi_tenant::Error::InvalidPredicate,
       ));
     }
     table.scan(self.store.clone(), req).await.map_err(map_sys_err)

@@ -19,7 +19,7 @@ use anydb_ddl::{
 };
 use anydb_engine_spi::{DestroyHost, SessionIdentity};
 use anydb_index::{Handle, IndexEntry, IndexSpec, index_prefix};
-use anydb_kv_spi::{KeyRange, KvStore, WriteCond};
+use anydb_spi_kv::{KeyRange, KvStore, WriteCond};
 use anydb_runtime::Error as EmbedError;
 use anydb_store::{TableStore, decode_canonical_row, encode_canonical_row};
 use ordkey::prefix_end;

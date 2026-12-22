@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use anydb_base::TableId;
 use anydb_catalog::{SchemaFence, TableLockScope};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_parser::{NodeId, Stmt, StmtId, TableLockMode};
 use hio_sync::AbortToken;
 use ihash::HashMap;

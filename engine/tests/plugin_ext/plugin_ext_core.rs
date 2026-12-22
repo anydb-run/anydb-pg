@@ -13,7 +13,7 @@ use std::{
 use anydb_base::{OwnedDatum, SqlType};
 use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginOpDef};
 #[cfg(feature = "builtin_all")]
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};
 use anydb_pg_engine::{AnyDbInstance, QueryOutcome};

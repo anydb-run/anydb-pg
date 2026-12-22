@@ -3,7 +3,7 @@
 
 use anydb_base::{SchemaId, SqlType, TimeoutBudget};
 use anydb_engine_spi::PluginScope;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plugin_spi::{PluginDelta, PluginUndoOp};
 
 use crate::{

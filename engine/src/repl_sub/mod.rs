@@ -13,7 +13,7 @@ use anydb_engine_spi::SessionIdentity;
 use anydb_exec::AutoIdCache;
 use anydb_fts::store::KvGinStore;
 use anydb_index::Handle;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_partition::PartValue;
 use anydb_pg_proto::{DynamicOidMap, PgOutputVersion, encode_datum_text};
 use anydb_pg_repl::{

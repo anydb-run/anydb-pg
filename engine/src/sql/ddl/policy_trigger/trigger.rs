@@ -1,6 +1,6 @@
 //! Trigger creation DDL.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::{
   super::{

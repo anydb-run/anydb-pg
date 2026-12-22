@@ -1,7 +1,7 @@
 //! `EXISTS` subquery partial-aggregation leaf hook.
 
 use anydb_exec::{ExistsPartialAggLeaf, Result as ExecResult};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::opt::ExistsPartialAggSpec;
 
 use super::*;

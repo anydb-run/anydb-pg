@@ -1,6 +1,6 @@
 use std::{error, time::Instant};
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, own_output};
 use anydb_base::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;

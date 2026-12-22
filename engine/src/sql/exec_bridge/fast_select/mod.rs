@@ -3,7 +3,7 @@ use core::mem::replace;
 
 use anydb_exec::predicate_holds_env;
 use anydb_index::decode_unique_value;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::StmtKind;
 use anydb_sql_dialect::NoSysView;
 use anydb_store::ReadShape;

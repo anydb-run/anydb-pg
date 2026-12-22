@@ -49,7 +49,7 @@ use anydb_fts::{
 };
 use anydb_fts_core::{TsConfig, TsQuery, TsVector, parse_or_tokenize_vector};
 use anydb_index::{Handle, KvHnswIndex, VectorMetric};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_partition::{
   PartBound, PartValue, Partition, PartitionDirectory, PartitionMeta, PartitionScheme,
   PartitionStrategy, SchemeCfg, ValueKind,

@@ -6,7 +6,7 @@ mod usage_owner;
 
 use anydb_base::{AuthCredential, DatabaseId, EngineKind, KeyspaceId, MetaUsageCtx, OrgId};
 use anydb_catalog::{Error as CatalogError, OrgPolicy};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_net::pid_is_broadcast;
 use anydb_org::{DbEngine, DbInstall, InstallFuture, Result as OrgResult};
 use anydb_pg_proto::{ServerSecret, random_salt};

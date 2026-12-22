@@ -6,8 +6,8 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;

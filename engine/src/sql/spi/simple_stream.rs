@@ -6,7 +6,7 @@
 //! remain unchanged. Larger result sets switch to streaming with bounded
 //! `O(chunk)` resident memory across `out_flat_buf` and `out_flat_span_li`.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_proto::{DataRowFieldList, SimpleStreamChunk, SimpleStreamStart};
 
 use super::super::{

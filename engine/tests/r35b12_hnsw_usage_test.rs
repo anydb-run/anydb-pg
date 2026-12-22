@@ -4,8 +4,8 @@ use std::error::Error;
 
 use anydb_base::{DatabaseId, IndexId, OrgId, TimeoutBudget};
 use anydb_index::{KvHnsw, NodeWrite, VectorMetric};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_pg_engine::{EngineCtx, tier2::HnswUsageIndexForTest};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;

@@ -13,7 +13,7 @@ use anydb_catalog::{
 };
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_spi::{KvStore, KvTxn, LockMode, LockWaitPolicy};
+use anydb_spi_kv::{KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_org::org_key;
 use anydb_pg_engine::{EmbedSqlSession, RuntimeInvalidation, auth::auth_lookup, engine::seed_id};
 use anydb_runtime::AnyDbConfig;

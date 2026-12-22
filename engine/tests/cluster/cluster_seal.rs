@@ -9,8 +9,8 @@ use anydb_catalog::{
   AdvisoryKind, AdvisoryLockId, CancelAuth, CancelReason, CancelSignal, repl_slot_key,
 };
 use anydb_cdc::{CdcPipeline, PipelineCfg};
-use anydb_kv_mock::spi::ScopedMemKvStore;
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_mock_kv::spi::ScopedMemKvStore;
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_net::{CancelHub, CancelRegistry, CancelReq, PID_NODE_MASK, encode_pid, pid_node_id};
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, QueryOutcome,

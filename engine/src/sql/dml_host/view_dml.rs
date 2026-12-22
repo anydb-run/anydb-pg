@@ -12,7 +12,7 @@ use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SqlType, TableId, TierPolicy,
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableMeta};
 use anydb_exec::DataRow;
 use anydb_expr::EvalEffect;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_err::{SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN};
 use anydb_pg_parser::{Alias, Expr, ExprAstId, Node, NodeList, Parsed, Stmt, StmtId};
 use anydb_pg_proto::{FormatCode, TransactionStatus};

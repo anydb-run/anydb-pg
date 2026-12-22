@@ -10,8 +10,8 @@ use anydb_fts::{
   gin::write::{DELTA_GEN_BITS, generation_of},
   key::{GinConfig, GinKeySpace},
 };
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;

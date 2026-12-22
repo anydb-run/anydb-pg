@@ -10,7 +10,7 @@ use anydb_base::{
   DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, SqlType, TimeoutBudget, Tso, UserId,
 };
 use anydb_catalog::CatalogInvalidation;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_org::{DbRequest, OrgInvalidation};
 use anydb_pg_err::{
   SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,

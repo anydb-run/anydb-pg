@@ -2,7 +2,7 @@
 
 use anydb_base::{EngineKind, Oid, SchemaId, TableId};
 use anydb_exec::dialect_policy;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_binder::Binder;
 use anydb_plan::{
   opt::OptimizerPipeline,

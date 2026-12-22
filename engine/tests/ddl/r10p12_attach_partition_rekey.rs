@@ -3,7 +3,7 @@
 
 use std::error;
 
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_store::index_range;
 use ddl::new_session;
 use ddl_query::{cell, run};

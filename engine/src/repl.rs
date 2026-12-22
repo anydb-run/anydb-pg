@@ -22,7 +22,7 @@ use anydb_catalog::{
 use anydb_cdc::{CdcChange, PipelineCfg};
 use anydb_ddl::SafePointSet;
 use anydb_engine_spi::ChangeOp;
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_pg_repl::{
   ChangeBatch, Error, MetaEvent, ReplBackend, ReplWrite, Result, SlotState, parse_event_key,
 };

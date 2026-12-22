@@ -6,7 +6,7 @@ use anydb_base::{LeaseOwnerId, TimeoutBudget};
 use anydb_catalog::{Catalog, GcLease};
 use anydb_ddl::GcQueue;
 use anydb_fts::store::KvGinStore;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_server::{
   Error as ServerError, Result as ServerResult,
   notify::{KvPair, NotifyLogStore, gc_expired_page, notify_bucket},

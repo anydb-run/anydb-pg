@@ -1,7 +1,7 @@
 use std::{error, fmt::Display, rc::Rc, str::from_utf8};
 
 use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
 use hio_sync::AbortSource;

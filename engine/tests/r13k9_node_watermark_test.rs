@@ -8,7 +8,7 @@ use std::{
 use anydb_base::{KeyspaceCodec, OrgId, TimeoutBudget, Tso, UserId};
 use anydb_catalog::{CatalogInvalidation, MeshLockWake};
 use anydb_cdc::InvalidationKey;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
   EngineCtx, RuntimeInvalidation, TopologyRuntime,
   engine::UserRevoke,

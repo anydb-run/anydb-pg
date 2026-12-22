@@ -1,6 +1,6 @@
 //! PL/pgSQL routines, `DO` blocks and Tier-2 statements.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_parser::Literal;
 use anydb_pg_plpgsql::{CallCfg, FunctionKind};
 

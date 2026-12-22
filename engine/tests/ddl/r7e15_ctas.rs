@@ -3,8 +3,8 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{SqlType, TimeoutCeiling};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;

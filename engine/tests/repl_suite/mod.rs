@@ -7,8 +7,8 @@ use anydb_base::{ColId, SqlType, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_fts::store::KvGinStore;
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
-use anydb_kv_mock::spi::ScopedMemKvStore;
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{
   EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage, auth::auth_lookup,
   parse_conninfo,

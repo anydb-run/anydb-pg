@@ -9,7 +9,7 @@ use std::{
 use anydb_base::{EngineKind, KeyspaceSlot, Tso};
 use anydb_cdc::SafePointRegistration;
 use anydb_ddl::{Error as DdlError, Result as DdlResult, SafePointPlane, SafePointSet};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use crate::engine::EngineCtx;
 

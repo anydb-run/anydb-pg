@@ -9,7 +9,7 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::{SqlType, TimeoutBudget, TimeoutCfg, Tso};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_proto::{FormatCode, TransactionStatus};
 use anydb_pg_server::notify::NotifyBuffer;
 use anydb_runtime::RuntimeMetric;

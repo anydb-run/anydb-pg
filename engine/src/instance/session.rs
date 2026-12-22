@@ -5,7 +5,7 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, EffectiveTimeout, OrgId, RoleId, TimeoutCfg, Tso};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_proto::{CopyOutStep, ExecOutput, PgResult, SqlSessionSpi, TransactionStatus};
 use anydb_plan::rls::Cmd as RlsCmd;
 use hio_sync::AbortSource;

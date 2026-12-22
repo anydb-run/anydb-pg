@@ -12,7 +12,7 @@ use std::{
 
 use anydb_base::TimeoutBudget;
 use anydb_ddl::{DdlExecutor, RECOVERY_MAX_JOBS, SafePointPlane};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use hio::{Either, select};
 use hio_exec::sleep;
 use hio_sync::AbortToken;

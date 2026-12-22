@@ -3,7 +3,7 @@
 use core::{result::Result as StdResult, slice::from_ref, str::from_utf8};
 
 use anydb_base::{RawUsageDelta, TimeoutBudget};
-use anydb_kv_spi::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
+use anydb_spi_kv::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use log::warn;
 
 use super::{

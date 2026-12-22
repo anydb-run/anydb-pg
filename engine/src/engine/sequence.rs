@@ -7,7 +7,7 @@ use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, now_ms};
 use anydb_catalog::Catalog;
 use anydb_exec::AutoIdCache;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_sysview::{SequenceState, SetvalRequest};
 use anydb_runtime::{Error, Result};
 

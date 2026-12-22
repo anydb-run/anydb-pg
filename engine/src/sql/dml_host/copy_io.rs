@@ -13,7 +13,7 @@ use anydb_exec::{
   ValuesExec,
 };
 use anydb_fts::store::KvGinStore;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_err::SQLSTATE_QUERY_CANCELED;
 use anydb_plan::ir::CopyFormat;
 use hio::{Either, select};

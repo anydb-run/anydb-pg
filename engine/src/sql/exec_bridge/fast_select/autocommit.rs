@@ -5,7 +5,7 @@ use core::mem::take;
 use anydb_base::{Datum, KeyspaceId, SqlType, apply_numeric_scale};
 use anydb_exec::predicate_holds_env;
 use anydb_index::decode_unique_value;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{FormatCode, TimeZoneSpec, pg_error};
 use anydb_sql_dialect::NoSysView;

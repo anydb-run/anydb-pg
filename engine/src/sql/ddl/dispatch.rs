@@ -1,7 +1,7 @@
 //! Top-level DDL statement dispatch over the parsed AST.
 
 use anydb_base::EngineKind;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::{
   acl_object::require_schema_create_acl,

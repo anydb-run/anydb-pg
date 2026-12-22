@@ -3,7 +3,7 @@
 use anydb_base::{ColId, OidMap, SqlType};
 use anydb_catalog::{GeneratedKind, ReplicaIdentity, TableMeta};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_proto::FormatCode;
 use ihash::{HashSet, HashSetExt};
 

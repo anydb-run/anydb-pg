@@ -2,11 +2,11 @@
 
 use anydb_base::OwnedDatum;
 use anydb_exec::DataRow;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_pg_sysview::AdminKind;
 use anydb_sys_table::{IndexDef, SysRecordTable, decode_stored};
-use anydb_tenant_spi::{SysScanReq, SysTableId, SysTableSpi, TenantId};
+use anydb_spi_tenant::{SysScanReq, SysTableId, SysTableSpi, TenantId};
 use ipnet::IpNet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 

@@ -13,8 +13,8 @@ use anydb_base::{IndexId, TimeoutBudget, TimeoutCeiling, unbiject64};
 use anydb_index::{
   HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, VectorMetric, decode_vector, hnsw_node_id,
 };
-use anydb_kv_mock::spi::ScopedMemKvStore;
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_mock_kv::spi::ScopedMemKvStore;
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use anydb_tuple::decode_i64;

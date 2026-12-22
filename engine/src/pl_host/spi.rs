@@ -16,7 +16,7 @@ use anydb_exec::{
   DataRow, EvalEnv, SlotValue, SyncCheckpoint, dialect_policy, predicate_holds_env,
 };
 use anydb_expr::{ExprId, ExprNode, FuncId as ExprFuncId};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_READ_ONLY_SQL_TRANSACTION};
 use anydb_pg_sysview::PgSysViewProvider;

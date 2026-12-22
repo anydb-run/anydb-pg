@@ -12,7 +12,7 @@ use anydb_catalog::{
   CatalogNameKind, MetaKind, MetaObject, TableExt, TableMeta, meta_name_key, meta_object_key,
   obj_key,
 };
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;

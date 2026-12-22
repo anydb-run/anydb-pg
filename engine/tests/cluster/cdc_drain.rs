@@ -5,8 +5,8 @@ use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{KeyspaceCodec, KeyspaceSlot, OrgId, Tso};
 use anydb_cdc::{CdcChange, CdcChangeBatch, PipelineCfg};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::KvStore;
 use anydb_org::org_key;
 use anydb_pg_engine::{AnyDbBuilder, AnyDbInstance};
 use anydb_runtime::{

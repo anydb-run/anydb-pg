@@ -4,7 +4,7 @@ use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget, Tso};
 use anydb_catalog::{
   Catalog, MetaKind, MetaObject, TableMeta, hlc_to_tso_u64, obj_key, schema_key, tso_to_hlc_u64,
 };
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_runtime::Result;
 
 use super::{

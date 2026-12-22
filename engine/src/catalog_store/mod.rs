@@ -23,7 +23,7 @@ use anydb_catalog::{
   Catalog, CatalogNameKind, DatabaseMeta, EnumTypeMeta, MetaKind, MetaObject, MetaObjectKey,
   table_scoped_name,
 };
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::{PolicyMeta, SchemaMeta, rls::RlsPolicy};
 use anydb_runtime::Result;
 use anydb_trigger::TriggerMeta;

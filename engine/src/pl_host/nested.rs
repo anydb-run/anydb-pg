@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use anydb_base::{OidMap, OwnedDatum, SqlType};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_parser::{Stmt as PgStmt, parse as parse_pg};
 use anydb_pg_plpgsql::{CallCfg, Error as PlError, Result as PlResult};

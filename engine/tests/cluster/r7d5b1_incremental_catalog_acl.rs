@@ -15,7 +15,7 @@ use anydb_catalog::{
   TableExtList, TableMeta, obj_key,
 };
 use anydb_cdc::InvalidationKey;
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation, auth::auth_lookup,
 };

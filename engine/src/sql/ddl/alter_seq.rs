@@ -1,6 +1,6 @@
 //! `ALTER SEQUENCE` execution and sequence option/ownership helpers.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_parser::SequenceSpec;
 
 use super::{

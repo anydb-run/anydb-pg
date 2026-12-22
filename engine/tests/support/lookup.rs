@@ -2,7 +2,7 @@ use std::error;
 
 use anydb_base::{EngineKind, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::AuthLookup;
 use hio_sync::AbortSource;

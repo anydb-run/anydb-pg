@@ -4,7 +4,7 @@ use core::mem::size_of_val;
 use std::{error, time::Instant};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgResult, SqlSessionSpi};
 use anydb_plugin_spi::PluginSet;

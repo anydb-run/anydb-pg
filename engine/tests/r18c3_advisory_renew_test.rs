@@ -4,7 +4,7 @@
 use std::{error, rc::Rc, time::Duration};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, auth::auth_lookup, instance::run_advisory_renewal_with_period,
 };

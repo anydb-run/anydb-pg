@@ -1,7 +1,7 @@
 //! Declarative partition scheme registry and routing.
 
 use anydb_base::TableId;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::*;
 

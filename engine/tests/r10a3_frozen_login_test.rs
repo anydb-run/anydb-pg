@@ -5,7 +5,7 @@ use std::{error, rc::Rc};
 use anydb_admin_core::{AdminIdentity, FrozenAdminSpi};
 use anydb_base::{EngineKind, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{EngineCtx, PgOrgAuth};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;

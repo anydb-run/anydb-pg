@@ -3,7 +3,7 @@
 use core::cell::Cell;
 
 use anydb_base::UserId;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_store::{IsolationLevel, SqlTxnCfg};
 use anydb_tuple::RowKeyAad;
 use hio_sync::AbortToken;

@@ -3,7 +3,7 @@
 use core::str::from_utf8;
 
 use anydb_exec::delete_stats_table;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_sysview::SetvalRequest;
 
 use super::super::{

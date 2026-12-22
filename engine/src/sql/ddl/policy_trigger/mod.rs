@@ -1,6 +1,6 @@
 //! Row-level security policy DDL and trigger target resolution.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::{
   acl_object::effective_obj_owner,

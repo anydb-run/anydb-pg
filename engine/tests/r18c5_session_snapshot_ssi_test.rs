@@ -12,8 +12,8 @@ use std::{error, rc::Rc, time::Duration};
 use anydb_base::{KeyspaceCodec, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{Catalog, CatalogInvalidation, LockWake, MeshLockWake};
 use anydb_cdc::{CdcChangeBatch, PipelineCfg};
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, TopologyRuntime, auth::auth_lookup, run_topology_with_boot,
 };

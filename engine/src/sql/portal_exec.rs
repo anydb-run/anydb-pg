@@ -1,7 +1,7 @@
 //! Extended-query portal execution.
 
 use anydb_base::DatabaseId;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::{
   portal_stream::StreamPull,

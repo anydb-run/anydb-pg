@@ -1,6 +1,6 @@
 //! Default simulated session and SQL diagnostics for the compatibility tests.
 
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::SessionHandle;
 use anydb_pg_proto::PgResult;
 use anydb_runtime::AnyDbConfig;

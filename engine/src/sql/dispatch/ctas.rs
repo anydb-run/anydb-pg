@@ -1,6 +1,6 @@
 //! `CREATE TABLE AS SELECT` target resolution and row filling.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::*;
 

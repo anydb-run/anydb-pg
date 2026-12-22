@@ -30,7 +30,7 @@ use anydb_catalog::{
 };
 use anydb_cdc::{Error as AnydbCdcError, PipelineCfg, Result as CdcResult};
 use anydb_engine_spi::ChangeOp;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_net::{PID_SEQ_BROADCAST, PID_SEQ_MASK, encode_pid, pid_node_id};
 use anydb_pg_repl::SlotState;
 use anydb_pg_server::{

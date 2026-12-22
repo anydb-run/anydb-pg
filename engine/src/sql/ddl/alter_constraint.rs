@@ -6,7 +6,7 @@ use anydb_catalog::ForeignKeyMeta;
 use anydb_ddl::{DdlCall, load_table};
 use anydb_exec::encode_pk_handle_for_col_li;
 use anydb_index::IndexSpec;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_err::{
   SQLSTATE_CHECK_VIOLATION, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_NOT_NULL_VIOLATION,
 };

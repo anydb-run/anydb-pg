@@ -2,7 +2,7 @@
 
 use core::slice::from_ref;
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_err::SQLSTATE_PROGRAM_LIMIT_EXCEEDED;
 
 use super::{

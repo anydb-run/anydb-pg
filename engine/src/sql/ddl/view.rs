@@ -3,7 +3,7 @@
 use anydb_base::LeaseOwnerId;
 use anydb_ddl::{refresh_concurrently, refresh_full, validate_concurrent};
 use anydb_engine_spi::DestroyHost;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::{
   acl_object::{effective_obj_owner, require_schema_create_acl},

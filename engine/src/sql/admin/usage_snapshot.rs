@@ -7,7 +7,7 @@ use anydb_base::{
   DatabaseId, EngineKind, KeyBound, KeyRange, OrgId, PgDiag, PrefixRange, RoleScope, UserId, now_ms,
 };
 use anydb_catalog::table_prefix_with;
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_org::{SYS_ORG, UserRecord, parse_org_key, parse_user_key, user_org_prefix};
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_pg_sysview::{

@@ -7,7 +7,7 @@
 //! registration exists.
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use hipstr::LocalHipStr;
 
 use super::{prelude::*, storage::drop_table_storage};

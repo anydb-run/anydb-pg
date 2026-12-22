@@ -12,7 +12,7 @@ use anydb_base::{
   TimeoutCeiling,
 };
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EngineCtx, PgOrgAuth, engine::seed_id};
 use anydb_pg_err::{SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_PASSWORD};
 use anydb_pg_proto::{

@@ -3,7 +3,7 @@
 use core::ops::Range;
 
 use anydb_exec::unnest_item_li;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::*;
 use crate::engine::IncomingFk;

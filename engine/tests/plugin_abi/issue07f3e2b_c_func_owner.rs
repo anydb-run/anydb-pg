@@ -10,7 +10,7 @@ use std::{
 };
 
 use anydb_base::TimeoutCeiling;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_abi::PgAbiHost;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_plugin_spi::PluginSet;

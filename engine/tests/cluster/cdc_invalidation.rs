@@ -14,7 +14,7 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableKey};
 use anydb_cdc::{InvalidationKey, WatchPayload};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_net::CancelRegistry;
 use anydb_pg_engine::{
   AnyDbBuilder, EmbedSqlSession, RuntimeInvalidation, auth::auth_lookup, cluster::LocalAbortHook,

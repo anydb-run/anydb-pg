@@ -4,7 +4,7 @@ use core::{future::Future, result::Result as CoreResult};
 use std::rc::Rc;
 
 use anydb_catalog::CatalogInvalidation;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
   CoreBoot, EngineCtx, TopologyRuntime, instance::InvalidationRx, run_topology_with_boot,
 };

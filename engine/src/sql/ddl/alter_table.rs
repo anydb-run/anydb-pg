@@ -4,7 +4,7 @@ use core::slice;
 
 use anydb_base::tso_physical_ms;
 use anydb_ddl::{DdlCall, HnswBuildCall, HnswBuildTarget, IndexBuildReq};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_partition::{
   Error as PartError, PartBound, PartValue, PartitionDirectory, PartitionHost,
 };

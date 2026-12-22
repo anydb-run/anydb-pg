@@ -3,7 +3,7 @@
 
 use anydb_catalog::SchemaState;
 use anydb_ddl::{AddColumnJobReq, AddColumnMode, BackfillDiag, Error as DdlError};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_plpgsql::Error as PlError;
 use anydb_trigger::RowImage;
 

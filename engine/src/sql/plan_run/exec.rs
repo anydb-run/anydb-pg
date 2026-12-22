@@ -2,7 +2,7 @@
 
 use core::cell::Cell;
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::budget::{delay_abortable, run_with_budget};
 use super::super::{prelude::*, *};

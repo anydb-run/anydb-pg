@@ -7,7 +7,7 @@ use anydb_base::{OwnedDatum, SqlArray, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{Error as ExecError, EvalEnv, SlotValue, dialect_policy, eval_expr_env};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_plpgsql::{Error as PlError, Result as PlResult};
 use anydb_pg_sysview::SequenceState;

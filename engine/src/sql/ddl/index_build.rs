@@ -1,7 +1,7 @@
 //! Index key extraction and GIN/HNSW registration helpers.
 
 use anydb_index::compile_expr;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::{
   index_expr::is_binary_expr,

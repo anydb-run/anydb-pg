@@ -9,7 +9,7 @@ use anydb_catalog::{
   LeaseOwnerKind, LockWake, MeshLockWake, TableLockAcquire, TableLockHolderId, TableLockScope,
 };
 use anydb_ddl::Error as DdlError;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_err::{
   SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_QUERY_CANCELED, SQLSTATE_T_R_SERIALIZATION_FAILURE,
   SQLSTATE_UNDEFINED_TABLE,

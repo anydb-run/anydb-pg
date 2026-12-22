@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, time::Instant};
 use anydb_base::{DatabaseId, OrgId, RawUsageDelta, UserId};
 use anydb_catalog::{NodeLease, ObjHeader, SYS_META_OBJ, TableMeta, parse_obj_key, table_boundary};
 use anydb_ddl::{GcAdvance, GcLeaseStamp, GcQueue};
-use anydb_kv_spi::{KeyRange as SpiKeyRange, KvTxn};
+use anydb_spi_kv::{KeyRange as SpiKeyRange, KvTxn};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use hlc_clock::HlcTs;
 use ordkey::{next_key, prefix_end};

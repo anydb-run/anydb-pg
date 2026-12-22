@@ -16,7 +16,7 @@ use anydb_catalog::{
   oid_value, schema_publish_li, schema_ver_key,
 };
 use anydb_ddl::GcTask;
-use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use anydb_runtime::{Error, Result};
 
 /// Maximum retries when `put_table_with_gc` contends on `SYS_SCHEMA_VER`.

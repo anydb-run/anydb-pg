@@ -20,7 +20,7 @@ use anydb_catalog::{
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, DEFAULT_PENDING_CAP, InvalidationKey, PipelineCfg, WatchRouter,
 };
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_org::{ORG_TABLE_END, SYS_ORG};
 use anydb_runtime::{
   Error, Result, RuntimeCdcFeed,

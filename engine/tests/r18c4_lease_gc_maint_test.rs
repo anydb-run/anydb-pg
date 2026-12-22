@@ -12,7 +12,7 @@ use anydb_catalog::{
   AdvisoryKind, AdvisoryLockId, AdvisoryLockManager, Catalog, LockMode, LockReq, MeshLockWake,
   advisory_owner_raw,
 };
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{AnyDbBuilder, AnyDbInstance, EngineCtx};
 use anydb_pg_server::notify::{
   NOTIFY_BUCKET_MS, Notification, NotifySender, encode_notification_tagged, notify_log_key,

@@ -1,7 +1,7 @@
 //! Incremental portal execution backed by [`PhysExec::pull_portal`].
 
 use anydb_catalog::SchemaFence;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use hio_sync::AbortToken;
 
 use super::{

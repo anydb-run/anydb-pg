@@ -14,7 +14,7 @@ use core::time::Duration;
 use std::{cell::RefCell, error, io, net::Ipv4Addr, rc::Rc, time::Instant};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
   EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage,
   auth::auth_lookup,

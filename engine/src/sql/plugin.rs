@@ -1,6 +1,6 @@
 //! Plugin transaction scope, savepoints and undo.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::*;
 use crate::{

@@ -1,6 +1,6 @@
 //! Extension install, update and ALTER EXTENSION execution.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 #[cfg(feature = "pg_abi")]
 use super::{

@@ -1,7 +1,7 @@
 //! Per-row correlated subquery plans for embedded DML statements.
 
 use anydb_exec::DmlCorrelatedSubquery;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::{
   ctx::{PlanCompileCfg, compile_plan_rc_with_spi},

@@ -2,7 +2,7 @@
 //! views, sequences, and routines.
 
 use anydb_base::{SchemaId, TableId};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::{
   acl_object::effective_obj_owner,

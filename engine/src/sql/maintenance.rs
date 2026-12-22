@@ -1,6 +1,6 @@
 //! `ANALYZE` target parsing and catalog resolution.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_parser::{AstArena, Node, NodeList, Stmt, parse};
 
 use super::*;

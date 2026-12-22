@@ -1,7 +1,7 @@
 //! Database creation, point lookup, atomic rename and creation rollback.
 
 use anydb_catalog::MetaObject;
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use anydb_org::Error as OrgError;
 
 use super::*;

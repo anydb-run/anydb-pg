@@ -17,7 +17,7 @@ use anydb_exec::{
   generate_series_tick, generate_subscripts_tick, jsonb_array_element_li_tick,
   jsonb_each_col_li_tick, jsonb_object_key_li_tick,
 };
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_org::OrgRole;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_sysview::SequenceState;

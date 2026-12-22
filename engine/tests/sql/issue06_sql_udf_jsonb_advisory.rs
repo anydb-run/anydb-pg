@@ -3,7 +3,7 @@
 use std::error;
 
 use anydb_base::OidMap;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_runtime::AnyDbConfig;
 use handle::{cell, run};
 use hio::MockRuntime;

@@ -4,7 +4,7 @@ use core::num::NonZeroU32;
 
 use anydb_base::{MetaUsageCtx, RoleId, SchemaId};
 use anydb_catalog::try_handle_col;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::{prelude::*, *};
 use crate::sql::dml_host::MIN_WORK_MEM;

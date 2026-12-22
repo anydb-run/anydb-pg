@@ -10,7 +10,7 @@ use anydb_engine_spi::SessionIdentity;
 use anydb_fts::store::KvGinStore;
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
   EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage, auth::auth_lookup,
 };

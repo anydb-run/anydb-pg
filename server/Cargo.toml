@@ -41,7 +41,7 @@ anydb_pg_proto.workspace = true
 thiserror.workspace = true
 anydb_sql_dialect.workspace = true
 hio_conn = "0.1.2"
-anydb_kv_spi = { version = "0.1.0", path = "../../../kv/spi" }
+anydb_spi_kv = { version = "0.1.0", path = "../../../spi/kv" }
 hio_sync.workspace = true
 hio_exec = "0.2.4"
 hio_trait = "0.2.2"

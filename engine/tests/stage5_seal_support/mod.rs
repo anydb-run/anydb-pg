@@ -4,7 +4,7 @@ use std::{cell::RefCell, rc::Rc, str, time::Instant};
 
 use anydb_base::{OwnedDatum, TimeoutBudget};
 use anydb_catalog::TableMeta;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, tier2::Tier2Error};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_sql_vm::{

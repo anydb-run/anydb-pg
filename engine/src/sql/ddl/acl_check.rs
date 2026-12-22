@@ -1,7 +1,7 @@
 //! DDL privilege checks for database/schema `CREATE`, schema ownership, and type `USAGE`.
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::resolve_role_member;
 
 use super::prelude::*;

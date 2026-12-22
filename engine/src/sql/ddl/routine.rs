@@ -1,6 +1,6 @@
 //! Function and routine DDL.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_err::SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE;
 
 use super::{

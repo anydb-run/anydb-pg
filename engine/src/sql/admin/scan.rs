@@ -11,7 +11,7 @@ use anydb_admin_core::{
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, PgDiag, TimeoutBudget, UserId};
 use anydb_exec::DataRow;
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_pg_sysview::{AdminKind, RelationSpec, admin_kind_of, is_admin_view, relation_by_oid};

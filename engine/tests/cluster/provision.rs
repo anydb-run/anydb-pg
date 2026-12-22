@@ -3,7 +3,7 @@ use std::{cell::Cell, error};
 
 use anydb_base::{AuthCredential, DatabaseId, EngineKind, KeyspaceId, SchemaId, TimeoutBudget};
 use anydb_catalog::{Catalog, MetaKind, MetaObjectKey};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_org::{
   DbEngine, DbInstall, DbRequest, Error, InstallFuture, OrgStore, Result as OrgResult,
 };

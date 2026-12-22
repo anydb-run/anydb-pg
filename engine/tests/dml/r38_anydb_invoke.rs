@@ -4,13 +4,13 @@
 use std::{error, future::Future, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use anydb_sys_table::{decode_stored, prefix_upper, tenant_main_prefix};
 use anydb_tenant::{OUTBOX_TABLE, OutboxEntry};
-use anydb_tenant_spi::TenantId;
+use anydb_spi_tenant::TenantId;
 use hio::MockRuntime;
 use simple::{exec, try_exec};
 use stack::on_test_stack;

@@ -5,7 +5,7 @@
 //! commands still parse and validate their targets against the live catalog,
 //! and `VACUUM ANALYZE` collects statistics through the regular analyze path.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_err::SQLSTATE_UNDEFINED_DATABASE;
 use anydb_pg_parser::ReindexKind;
 use hio_sync::AbortToken;

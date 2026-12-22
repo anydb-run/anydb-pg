@@ -9,8 +9,8 @@ use std::{
 };
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KvErr, KvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KvErr, KvStore};
 use anydb_pg_engine::{AnyDbBuilder, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;

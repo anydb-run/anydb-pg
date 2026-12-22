@@ -7,8 +7,8 @@ use anydb_catalog::{
   Catalog, SYS_ADVISORY_LOCK, TableLockHolderId, TableLockScope, hlc_to_tso_u64,
   parse_table_lock_holder_key, table_boundary, table_prefix_with,
 };
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;

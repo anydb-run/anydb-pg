@@ -1,6 +1,6 @@
 //! GIN candidate pushdown and text-search predicate matching.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::{prelude::*, *};
 use crate::engine::PendingKvStore;

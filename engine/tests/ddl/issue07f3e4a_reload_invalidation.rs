@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use anydb_autoid::AutoIdKey;
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSet, PluginSpec};
 use anydb_runtime::AnyDbConfig;

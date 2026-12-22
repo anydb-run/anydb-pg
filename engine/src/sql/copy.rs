@@ -10,7 +10,7 @@
 use core::cell::Cell;
 
 use anydb_exec::DataRow;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use hio::try_spawn_local;
 use hio_sync::AbortSource;
 

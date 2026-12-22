@@ -1,7 +1,7 @@
 //! `07h1a`: `SET LOCAL SCHEMA ''`, JSON record table functions, named RPC
 //! arguments and real `EXPLAIN (FORMAT JSON)` cost fields.
 
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::EmbedSqlSession;
 use hio::MockRuntime;
 use pl_sql::{exec_all as exec, exec_err};

@@ -1,6 +1,6 @@
 //! Extension drop ordering and scope teardown.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plugin_spi::LocalPluginCallCtx;
 
 use super::prelude::*;

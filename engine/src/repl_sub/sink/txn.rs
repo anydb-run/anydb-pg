@@ -2,7 +2,7 @@
 
 use anydb_base::{LeaseOwnerId, LockStrength, LockWait, TimeoutBudget, now_ms};
 use anydb_catalog::{SubLease, sub_lease_key};
-use anydb_kv_spi::{KvErr, KvStore};
+use anydb_spi_kv::{KvErr, KvStore};
 use anydb_store::Error as StoreError;
 use hio_sync::Mutex;
 use log::warn;

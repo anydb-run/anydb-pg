@@ -7,8 +7,8 @@ use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::MeshLockWake;
 use anydb_fts::key::{GinConfig, GinKeySpace};
 use anydb_index::{HANDLE_TAG, KvHnsw};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_partition::PartitionHost;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, auth::auth_lookup, partition_host::EmbedPartitionHost,

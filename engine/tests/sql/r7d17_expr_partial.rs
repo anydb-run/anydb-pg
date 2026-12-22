@@ -1,6 +1,6 @@
 //! Expression and partial secondary-index selection.
 
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::EmbedSqlSession;
 use hio::MockRuntime;
 use pl_sql::exec_all as exec;

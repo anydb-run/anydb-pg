@@ -1,7 +1,7 @@
 //! r10k9: persisted index expression columns keep permanent column ids after
 //! unrelated columns are dropped.
 
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::EmbedSqlSession;
 use hio::MockRuntime;
 use pl_sql::{exec_all, exec_err};

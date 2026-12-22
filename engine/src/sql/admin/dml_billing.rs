@@ -5,7 +5,7 @@ use anydb_admin_core::{
   spi::{UsageKeyReq, UsagePendingReq},
 };
 use anydb_base::{DatabaseId, EngineKind, OrgId, OwnedDatum, PgDiag, TimeoutBudget};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_org::{
   BillingResource, DbInstall, DbReceipt, DbReservation, Error as OrgError,
 };

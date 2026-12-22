@@ -7,7 +7,7 @@ use std::{
 };
 
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use hio::yield_now;
 use hio_exec::sleep;
 use hipstr::LocalHipStr;

@@ -7,7 +7,7 @@ use std::error;
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_catalog::{IndexKind, IndexMeta};
 use anydb_index::EXPR_MAGIC;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx};
 use ddl::new_session;
 use ddl_error::run_err;

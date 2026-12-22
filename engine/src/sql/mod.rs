@@ -42,7 +42,7 @@ use anydb_catalog::{SchemaFence, TableMeta};
 use anydb_engine_spi::{PluginScope, SessionIdentity};
 use anydb_exec::DataChunk;
 use anydb_expr::{EvalCtx, EvalEffect, cast_datum};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{
   SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,

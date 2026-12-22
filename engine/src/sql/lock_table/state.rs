@@ -7,7 +7,7 @@ use anydb_catalog::{
   Catalog, Error as CatalogError, SchemaFence, TableLockHolderId, TableLockScope,
   check_schema_fence, table_lock_holder_key,
 };
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_parser::TableLockMode;
 use anydb_pg_proto::pg_error;
 use ihash::HashMap;

@@ -18,7 +18,7 @@ use core::{future::Future, str::from_utf8};
 
 use anydb_base::{DatabaseId, KeyBound, KeyRange, OrgId, tso_physical_ms};
 use anydb_catalog::SYS_NOTIFY_LOG;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_store::SqlTxn;
 use anydb_tuple::{PREFIX_LEN, record_prefix_arr};
 use hipstr::LocalHipStr;

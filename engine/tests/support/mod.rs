@@ -1,7 +1,7 @@
 //! Simulator fixtures shared by the PostgreSQL engine suites.
 //!
 //! Every helper builds a real, statically dispatched engine over
-//! [`anydb_kv_mock::spi::ScopedMemKvStore`] and installs the simulator CDC body, so a
+//! [`anydb_mock_kv::spi::ScopedMemKvStore`] and installs the simulator CDC body, so a
 //! suite exercises the same generic code paths as production without external storage.
 
 use core::future::Future;
@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use anydb_base::{KeyspaceCodec, Tso};
 use anydb_catalog::MeshLockWake;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{AnyDbBuilder, AnyDbInstance, EngineCtx};
 use anydb_runtime::{AnyDbConfig, Error, Result, runtime::unique_node_id};
 use anydb_runtime_mock::MockCdcFeed;

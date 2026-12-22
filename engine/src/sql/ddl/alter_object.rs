@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU32;
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::{
   acl_object::effective_obj_owner,

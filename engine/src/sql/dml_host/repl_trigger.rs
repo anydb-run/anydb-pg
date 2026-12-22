@@ -6,7 +6,7 @@ use std::rc::Rc;
 use anydb_base::{ColId, TimeoutBudget, now_us};
 use anydb_catalog::{GeneratedKind, TableMeta};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_sysview::GucWrite;
 use anydb_store::{IsolationLevel, SqlTxn};
 use anydb_trigger::{Action, Event, Level, ReplRole, RowImage, Timing, TransitionCapture};

@@ -11,8 +11,8 @@ use std::{
 
 use anydb_base::{ColId, OwnedDatum, PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{MetaKind, hnsw_intent_db_prefix, meta_object_key};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_kv_spi::{
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_spi_kv::{
   CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
   WriteItem, WriteOp,
 };

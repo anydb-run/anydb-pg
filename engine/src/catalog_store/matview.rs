@@ -10,7 +10,7 @@ use anydb_catalog::{
   schema_publish_li, schema_ver_key,
 };
 use anydb_ddl::GcTask;
-use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use anydb_runtime::Result;
 
 use super::{

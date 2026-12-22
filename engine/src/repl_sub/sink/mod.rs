@@ -3,7 +3,7 @@
 use anydb_autoid::{KvAutoIdStore, SysIdAllocator};
 use anydb_base::{RawUsageDelta, TableId};
 use anydb_catalog::TxIdAllocator;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_trigger::RowImage;
 use hio_sync::Mutex;
 

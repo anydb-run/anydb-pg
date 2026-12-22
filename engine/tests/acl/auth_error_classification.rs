@@ -2,7 +2,7 @@
 
 use anydb_base::{DatabaseId, Error as BaseError, OrgId, TimeoutKind};
 use anydb_catalog::Error as CatalogError;
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use anydb_org::Error as OrgError;
 use anydb_pg_engine::auth::resolve_auth_error;
 use anydb_runtime::Error as RuntimeError;

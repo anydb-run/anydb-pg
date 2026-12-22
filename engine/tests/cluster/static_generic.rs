@@ -14,8 +14,8 @@ use anydb_base::{EngineKind, KeyspaceCodec, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::tso_to_hlc;
 use anydb_ddl::SafePointSet;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{
   AnyDbInstance, EmbedReplBackend, EmbedSqlSession, EngineCtx, KvOpener, PgOrgAuth,
   auth::session_identity,

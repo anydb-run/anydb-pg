@@ -4,7 +4,7 @@ use std::str::from_utf8;
 
 use anydb_base::{AuthCredential, EngineKind, KeyspaceId, MetaUsageCtx, TimeoutBudget};
 use anydb_catalog::{Catalog, Error as CatalogError, is_cas_conflict};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_org::{DbEngine, DbInstall, Error, InstallFuture, Result};
 use anydb_pg_proto::{SCRAM_DEFAULT_ITERATION, ServerSecret};
 

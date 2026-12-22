@@ -4,8 +4,8 @@ use std::{error, io};
 use anydb_base::{DatabaseId, LeaseOwnerId, OrgId, RawUsageDelta, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KvErr, KvStore};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KvErr, KvStore};
 use anydb_pg_engine::{
   EngineCtx, RuntimeInvalidation,
   engine::{SubscriptionSyncState, subscription_state_key},

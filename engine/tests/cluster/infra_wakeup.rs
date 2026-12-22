@@ -9,7 +9,7 @@ use std::{
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget};
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::InvalidationKey;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EngineCtx, instance::InvalidationRx};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;

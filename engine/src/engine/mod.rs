@@ -60,7 +60,7 @@ use anydb_engine_spi::{PluginFuncDef, PluginOpDef, PluginTypeDef};
 use anydb_exec::{AutoIdCache, parallel::ParallelClient};
 use anydb_expr::{CastContext, can_cast};
 use anydb_index::{KvHnsw, KvHnswIndex};
-use anydb_kv_spi::{KvErr, KvResult, KvStore, KvTxn};
+use anydb_spi_kv::{KvErr, KvResult, KvStore, KvTxn};
 use anydb_net::{PID_CORE_MAX, pid_core};
 use anydb_org::{
   EnabledEngineSet, EngineAllocation, OrgInvalidation, OrgMeta, OrgRole, OrgStore, RoleMember,

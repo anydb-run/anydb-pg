@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use anydb_exec::{Error as ExecError, PkScanPart, Result as ExecResult};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_partition::PartitionDirectory;
 use anydb_plan::{StatsCatalogSpi, opt::index::is_index_usable};
 use anydb_store::ReadShape;

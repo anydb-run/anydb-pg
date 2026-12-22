@@ -9,8 +9,8 @@ use anydb_catalog::{
   CATALOG_SCAN_PAGE_ROW_MAX, CancelAuth, CancelReason, CancelSignal, Catalog, NodeLease,
   cancel_signal_key, node_lease_key, repl_slot_key,
 };
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KvErr, KvStore};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KvErr, KvStore};
 use anydb_net::pid_node_id;
 use anydb_pg_engine::{EngineCtx, cluster::EmbedCancelListener};
 use anydb_pg_repl::SlotState;

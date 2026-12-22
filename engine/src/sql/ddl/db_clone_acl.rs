@@ -1,7 +1,7 @@
 //! ACL and object-owner cloning helpers for `CREATE DATABASE ... TEMPLATE ...`.
 
 use anydb_base::{DatabaseId, OrgId, TableId};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use ihash::HashMap;
 
 use super::prelude::*;

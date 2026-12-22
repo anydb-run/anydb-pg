@@ -3,7 +3,7 @@
 use core::mem::take;
 
 use anydb_expr::{ExprNode, FuncId};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_parser::{
   AstArena, Expr, ExprAstId, Literal, Node, NodeList, Stmt, StrKind, UnaryOp, parse,
 };

@@ -10,7 +10,7 @@ use anydb_autoid::{AutoIdKey, AutoIdSlot};
 use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, Tso, UserId};
 use anydb_catalog::{AUTOID_KIND_TXID, CatalogInvalidation, TableLockScope};
 use anydb_cdc::{CdcChange, InvalidationKey, WatchEvent, WatchPayload};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_org::{OrgInvalidation, OrgInvalidationTarget, UserRecord, parse_user_key};
 
 use super::{DEFAULT_SCHEMA_ID, EngineCtx};

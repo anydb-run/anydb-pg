@@ -1,6 +1,6 @@
 //! `CREATE TABLE ... AS SELECT` column derivation.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::super::{parse_table::ParsedTable, parse_util::collect_ident_list, prelude::*};
 use crate::sql::dml_host::require_persistable_column_type;

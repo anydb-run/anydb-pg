@@ -10,8 +10,8 @@ use std::{
 
 use anydb_base::{DatabaseId, KeyspaceCodec, OrgId, SqlType, TableId, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KeyRange as SpiKeyRange, KvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KeyRange as SpiKeyRange, KvStore};
 use anydb_pg_engine::{
   EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage, auth::auth_lookup,
 };

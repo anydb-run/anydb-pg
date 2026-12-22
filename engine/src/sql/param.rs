@@ -1,6 +1,6 @@
 //! Bind parameter decoding and OID merging.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::*;
 

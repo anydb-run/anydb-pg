@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::{
   IndexScanNode, StatsCatalogSpi,
   opt::{

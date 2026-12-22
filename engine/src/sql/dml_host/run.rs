@@ -9,7 +9,7 @@ use anydb_exec::{
   InsertExec, MergeExec, PhysExec, Predicate, ReturningSpec, ScalarExpr, UpdateExec, ValuesExec,
   deferred_auto_id,
 };
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::ir::CopyFormat;
 use ihash::HashMap;
 

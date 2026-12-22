@@ -2,7 +2,7 @@
 
 use core::result::Result as StdResult;
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_store::TableStore;
 
 use super::{

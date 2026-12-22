@@ -8,7 +8,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{LeaseOwnerId, TimeoutBudget, TimeoutCeiling, tso_physical_ms};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_net::{encode_pid, pid_node_id};
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx,

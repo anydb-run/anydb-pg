@@ -10,7 +10,7 @@ use anydb_base::{
   SQLSTATE_DEADLOCK_DETECTED, SQLSTATE_IO_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE,
   SQLSTATE_PROGRAM_LIMIT_EXCEEDED, SQLSTATE_SERIALIZATION_FAILURE,
 };
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use hio_exec::Elapsed;
 
 use super::super::*;

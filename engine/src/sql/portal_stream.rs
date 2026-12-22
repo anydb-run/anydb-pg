@@ -3,7 +3,7 @@
 use core::cell::Cell;
 
 use anydb_exec::Error;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::{
   exec_bridge::{exec_diag, plan_uses_ext},

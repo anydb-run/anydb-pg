@@ -6,7 +6,7 @@ use core::ops::Range;
 use anydb_base::{ColId, OwnedDatum};
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_index::{compile_expr, encode_expr_with_params, remap_expr_slots};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::{BoundValue, PlanNode, Slot};
 use anydb_sql_dialect::PgDialect;
 use hipstr::{LocalHipByt, LocalHipStr};

@@ -1,7 +1,7 @@
 //! DML target row discovery and partition remapping.
 
 use anydb_exec::{PhysExec, ScanExec, TableScanExec};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::*;
 use crate::sql::ddl::compile_index_spec;

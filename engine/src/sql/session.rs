@@ -1,7 +1,7 @@
 //! Session construction, timeouts and usage accounting.
 
 use anydb_base::{RawUsageDelta, UserId, now_ms};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_usage::HOUR_MS;
 
 use super::{prelude::*, *};

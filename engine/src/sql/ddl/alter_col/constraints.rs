@@ -4,7 +4,7 @@
 use anydb_base::UserId;
 use anydb_catalog::{FkAction, FkMatch, ForeignKeyMeta, SchemaState};
 use anydb_ddl::AddColumnMode;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_err::{
   SQLSTATE_CHECK_VIOLATION, SQLSTATE_FOREIGN_KEY_VIOLATION, SQLSTATE_NOT_NULL_VIOLATION,
 };

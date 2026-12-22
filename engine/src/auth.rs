@@ -15,7 +15,7 @@ use anydb_base::{
 };
 use anydb_catalog::{DatabaseMeta, Error as CatalogError};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_org::{
   AuthLookup as OrgAuthLookup, Error as OrgError, OrgInvalidation, OrgMeta, OrgPlane, OrgRole,
   OrgStore,

@@ -6,7 +6,7 @@
 //! next statement reloads the authoritative descriptor from the catalog.
 
 use anydb_base::{DatabaseId, OrgId};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::Tier2State;
 

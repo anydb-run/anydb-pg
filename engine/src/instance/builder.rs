@@ -3,7 +3,7 @@
 use std::{env, time::Duration};
 
 use anydb_catalog::Error as CatalogError;
-use anydb_kv_spi::{KvErr, KvStore};
+use anydb_spi_kv::{KvErr, KvStore};
 use anydb_org::Error as OrgError;
 use anydb_pg_proto::ServerSecret;
 use hio_exec::sleep;

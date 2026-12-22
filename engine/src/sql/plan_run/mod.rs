@@ -1,7 +1,7 @@
 //! Physical plan execution and result encoding.
 
 use anydb_base::{AbortableBackoff, Error as BaseError};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use hio_ctrl::ExpBackoff;
 
 mod budget;

@@ -2,7 +2,7 @@
 
 use core::slice;
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_partition::{Error as PartError, PartitionHost};
 use anydb_pg_err::SQLSTATE_CHECK_VIOLATION;
 

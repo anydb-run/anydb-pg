@@ -2,7 +2,7 @@
 
 use core::{future::Future, pin::Pin};
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_plpgsql::Error as PlError;
 use anydb_pg_sysview::SequenceState;
 

@@ -5,7 +5,7 @@ use std::{collections::BTreeMap, time::Instant};
 use anydb_base::{ColId, IndexId, OwnedDatum, TableId, TimeoutBudget, cas_backoff_wait};
 use anydb_catalog::{CatalogMutation, handle_col, is_cas_conflict};
 use anydb_index::{Error as HnswError, Handle, KvHnswIndex, NodeWrite};
-use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_store::TableStore;

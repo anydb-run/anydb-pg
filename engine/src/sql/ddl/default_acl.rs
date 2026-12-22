@@ -2,7 +2,7 @@
 //! persistence, and operator-class validation.
 
 use anydb_base::{DatabaseId, OrgId};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_org::OrgRole;
 
 use super::{

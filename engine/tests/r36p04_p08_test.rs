@@ -12,8 +12,8 @@ use anydb_catalog::{
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_index::{HANDLE_TAG, Handle, KvHnsw};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_pg_engine::{
   EmbedSqlSession,
   auth::{PgOrgAuth, auth_lookup},

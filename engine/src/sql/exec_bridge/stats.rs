@@ -4,7 +4,7 @@ use core::fmt;
 use std::rc::Rc;
 
 use anydb_exec::{TABLE_STAT_COL, stats_key};
-use anydb_kv_spi::{KvErr, KvStore, KvTxn};
+use anydb_spi_kv::{KvErr, KvStore, KvTxn};
 use anydb_plan::{
   StatsCatalog, StatsCatalogSpi,
   opt::{ColumnStat, ReorderReport, TableStat, fold::specialize_params},

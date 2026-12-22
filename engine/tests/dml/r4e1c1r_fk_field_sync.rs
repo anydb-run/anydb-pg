@@ -10,7 +10,7 @@ use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{FkAction, FkMatch, ForeignKeyMeta, TableExt};
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_plan::ForeignKey;
 use anydb_runtime::AnyDbConfig;

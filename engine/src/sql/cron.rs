@@ -2,8 +2,8 @@
 //! `cron.unschedule`) and tenant-scoped `cron.job` / `cron.job_run_details` loaders.
 
 use anydb_base::{OwnedDatum, TimeoutBudget, now_us};
-use anydb_cron_spi::{CronAction, parse_action};
-use anydb_kv_spi::KvStore;
+use anydb_spi_cron::{CronAction, parse_action};
+use anydb_spi_kv::KvStore;
 use anydb_pg_err::SQLSTATE_INVALID_PARAMETER_VALUE;
 use anydb_pg_parser::{Expr, Literal, Node, Parsed, SetExpr, Stmt};
 use anydb_pg_proto::{PgResult, pg_error};

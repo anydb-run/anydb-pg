@@ -1,7 +1,7 @@
 //! Executor error conversion and clock helpers.
 
 use anydb_catalog::Error as CatalogError;
-use anydb_kv_spi::KvErr;
+use anydb_spi_kv::KvErr;
 use anydb_runtime::Error as EmbedError;
 use anydb_store::Error as StoreError;
 

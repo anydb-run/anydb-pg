@@ -1,6 +1,6 @@
 //! Schema and enum type DDL.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_parser::AlterActionDetail;
 
 use super::{

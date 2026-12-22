@@ -2,7 +2,7 @@
 
 use anydb_catalog::{FkAction, FkMatch};
 use anydb_index::Row;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_err::{SQLSTATE_INTERNAL_ERROR, SQLSTATE_UNDEFINED_OBJECT};
 use ihash::{HashMap, HashSet};
 

@@ -1,7 +1,7 @@
 //! Non-routine, non-database object `GRANT` / `REVOKE` resolution and persistence.
 
 use anydb_base::{RoleId, TableId};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_parser::{GrantFamily, GrantObject, GrantStmt};
 
 pub(super) use super::acl_check::{

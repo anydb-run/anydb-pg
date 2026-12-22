@@ -5,7 +5,7 @@ use std::time::Instant;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, Tso};
 use anydb_catalog::CancelReason;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_net::CancelRegistry;
 use anydb_pg_server::IdlePoolGroup;
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};

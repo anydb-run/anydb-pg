@@ -4,7 +4,7 @@ use core::cell::Cell;
 
 use anydb_cdc::{CdcChangeBatch, Error};
 use anydb_base::KeyspaceCodec;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_runtime::runtime::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed};
 use anydb_runtime_mock::MockCdcFeed;
 

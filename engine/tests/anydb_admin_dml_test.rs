@@ -11,7 +11,7 @@ use anydb_admin_core::{
   spi::UsageKeyReq,
 };
 use anydb_base::{EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_org::{DEFAULT_ORG, seed_org_id};
 use anydb_pg_engine::{EmbedOrgStore, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};

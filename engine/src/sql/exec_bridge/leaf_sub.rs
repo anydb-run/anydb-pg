@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_sysview::{CatalogKind, RelSource, RelationSpec};
 
 use super::{prelude::*, *};

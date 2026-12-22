@@ -6,7 +6,7 @@
 //! `ensure_db_loaded` path replaces the resident view before the caller rebinds
 //! or re-executes once.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_base::PgDiag;
 use anydb_pg_err::{
   SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_SCHEMA,

@@ -1,6 +1,6 @@
 //! DDL statement context, object-name resolution helpers and shared limits.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::{parse_util::node_name, prelude::*};
 

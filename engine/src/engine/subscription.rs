@@ -8,7 +8,7 @@ use anydb_base::{KeyRange, LeaseOwnerId};
 use anydb_catalog::{Catalog, CatalogInvalidation, hlc_to_tso_u64};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::AutoIdCache;
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_spi_kv::{KvStore, KvTxn};
 use hio::{try_spawn_local, yield_now};
 use hipstr::LocalHipStr;
 

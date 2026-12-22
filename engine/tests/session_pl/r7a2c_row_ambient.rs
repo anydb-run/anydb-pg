@@ -10,7 +10,7 @@ use std::{
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling, TimeoutKind};
 use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginVolatility, plugin_err};
 use anydb_exec::SyncCheckpoint;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, TransactionStatus};
 use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSet, PluginSpec};

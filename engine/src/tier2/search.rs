@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use anydb_fts::error::Error as FtsError;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::*;
 

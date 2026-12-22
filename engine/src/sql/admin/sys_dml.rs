@@ -2,11 +2,11 @@
 
 use anydb_admin_core::AdminIdentity;
 use anydb_base::OwnedDatum;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_proto::pg_error;
 use anydb_pg_sysview::{ANYDB_SCHEMA, AdminKind, relation_in};
 use anydb_sys_table::{IndexEntry, PutReq, WritePolicy};
-use anydb_tenant_spi::{SysTableId, TenantId};
+use anydb_spi_tenant::{SysTableId, TenantId};
 use ordkey::KeyEncoder;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{SystemTime, UNIX_EPOCH};

@@ -98,8 +98,8 @@ version = "0.1.2"
 path = "../../engine/cdc"
 version = "0.1.2"
 
-[workspace.dependencies.anydb_cron_spi]
-path = "../../cron/spi"
+[workspace.dependencies.anydb_spi_cron]
+path = "../../spi/cron"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_ddl]
@@ -138,12 +138,12 @@ version = "0.1.2"
 path = "../../core/int"
 version = "0.1.0"
 
-[workspace.dependencies.anydb_kv_mock]
-path = "../../dev/kv_mock"
+[workspace.dependencies.anydb_mock_kv]
+path = "../../mock/kv"
 version = "0.1.0"
 
-[workspace.dependencies.anydb_kv_spi]
-path = "../../kv/spi"
+[workspace.dependencies.anydb_spi_kv]
+path = "../../spi/kv"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_net]
@@ -212,8 +212,8 @@ path = "../../engine/usage"
 version = "0.1.1"
 
 
-[workspace.dependencies.anydb_tenant_spi]
-path = "../../tenant/spi"
+[workspace.dependencies.anydb_spi_tenant]
+path = "../../spi/tenant"
 version = "0.1.0"
 
 [workspace.dependencies.anydb_tenant]

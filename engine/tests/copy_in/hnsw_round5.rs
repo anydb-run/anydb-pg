@@ -1,4 +1,4 @@
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_spi_kv::{KeyRange, KvStore};
 use ordkey::prefix_end;
 
 use super::{

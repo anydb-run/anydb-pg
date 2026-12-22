@@ -1,6 +1,6 @@
 //! Index creation, including GIN and HNSW backfill.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_sql_ir::{NullOrder, SortDir};
 
 use super::{

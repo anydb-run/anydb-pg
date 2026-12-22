@@ -13,7 +13,7 @@ use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{ChangeWatcher, InvalidationKey, WatchWorker};
 use anydb_ddl::{GcAdvance, GcRun};
 use anydb_exec::parallel::ParallelEndpoint;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{
   AnyDbConfig, Error, Result,

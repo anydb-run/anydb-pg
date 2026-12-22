@@ -2,7 +2,7 @@
 //! re-exports of role-wide `REASSIGN OWNED` / `DROP OWNED` helpers.
 
 use anydb_base::EngineKind;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_org::RoleMember;
 use anydb_pg_parser::{GrantFamily, GrantObject, GrantStmt};
 

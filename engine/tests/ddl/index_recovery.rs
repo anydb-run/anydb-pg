@@ -19,8 +19,8 @@ use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor, DdlJobState, DdlKind, RECOVERY_MAX_JOBS,
   SafePointReq, load_table, table_lock_key,
 };
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, TopologyRuntime, auth::auth_lookup, run_topology_with_boot,
 };

@@ -10,8 +10,8 @@ use anydb_base::{ColId, DatabaseId, EngineKind, IndexId, KeyspaceSlot, OrgId, Ti
 use anydb_catalog::{IndexMeta, IndexState, TableMeta};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor, SafePointReq, load_table};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KeyRange as SpiKeyRange, KvStore};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KeyRange as SpiKeyRange, KvStore};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;

@@ -6,7 +6,7 @@ use anydb_base::{KeyspaceId, PgDiag, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::InvalidationKey;
 use anydb_base::KeyspaceCodec;
-use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;

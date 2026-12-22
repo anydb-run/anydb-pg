@@ -2,7 +2,7 @@
 
 use anydb_base::{DatabaseId, EngineKind, OrgId};
 use anydb_engine_spi::OrgDestroySpi;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_org::{
   has_org_destroy_handler, register_org_destroy_handler, unregister_org_destroy_hook,
 };

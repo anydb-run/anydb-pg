@@ -10,7 +10,7 @@ use anydb_catalog::{IndexMeta, TableMeta, tso_to_hlc_u64};
 use anydb_ddl::{GcQueue, GcRange, GcTask};
 use anydb_engine_spi::SessionIdentity;
 use anydb_index::index_prefix;
-use anydb_kv_spi::{KeyRange as SpiKeyRange, KvStore};
+use anydb_spi_kv::{KeyRange as SpiKeyRange, KvStore};
 use anydb_store::{row_prefix, sidecar_object_byte};
 use anydb_usage::HOUR_MS;
 

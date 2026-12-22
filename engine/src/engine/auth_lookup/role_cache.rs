@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use anydb_base::{OrgId, RoleId};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::snapshot::OrgSnapshot;
 use crate::engine::{EngineCtx, org_cache::SysObserved};

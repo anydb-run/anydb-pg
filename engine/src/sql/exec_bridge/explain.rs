@@ -1,7 +1,7 @@
 //! `EXPLAIN` rendering and runtime statistics.
 
 use anydb_gen::ExplainFormat;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::{
   ir::SortKey,
   opt::{JoinKindPlan, PlanCost, order::resolve_sort},

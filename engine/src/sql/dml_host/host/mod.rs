@@ -9,7 +9,7 @@ use anydb_exec::{
   BeforeOutcome, DmlHostSpi, Error as ExecError, PartitionTarget, Result as ExecResult,
   defer_default_for,
 };
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_trigger::{Enable, Level, ReplRole, TriggerMask, TriggerSet};
 
 use super::{cascade::CascadeState, *};

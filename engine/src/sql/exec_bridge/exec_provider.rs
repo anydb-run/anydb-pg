@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use anydb_base::{DatabaseId, Oid, OidMap, OrgId, OwnedDatum, SqlArray, SqlType, TimeoutBudget};
 use anydb_exec::{DataRow, Error as ExecError, SysViewError, SysViewHostSpi};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_proto::{
   DecodeBuf, FormatCode, ProtoError, RecordField, RecordFieldValue, decode_record_binary,
   encode_datum_text, encode_datum_typed, encode_record_binary,

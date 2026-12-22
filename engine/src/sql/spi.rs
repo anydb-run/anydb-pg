@@ -1,6 +1,6 @@
 //! `SqlSessionSpi` implementation for the embedded session.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_proto::{SimpleStreamChunk, SimpleStreamStart};
 use hio_sync::AbortSource;
 

@@ -16,8 +16,8 @@ use anydb_catalog::{
 };
 use anydb_ddl::{GcLeaseStamp, GcQueue};
 use anydb_index::Handle;
-use anydb_kv_mock::MockKvCluster;
-use anydb_kv_spi::KvStore;
+use anydb_mock_kv::MockKvCluster;
+use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx,
   auth::auth_lookup,

@@ -14,7 +14,7 @@ use anydb_fts::{
   store::{GinDocAlloc, GinDocKey, GinWriteKey, KvGinStore},
 };
 use anydb_fts_core::{TsConfig, TsVector, parse_or_tokenize_vector};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_runtime::Error as EmbedError;
 use hio_sync::AbortToken;
 

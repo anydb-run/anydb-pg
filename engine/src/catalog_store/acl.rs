@@ -8,7 +8,7 @@
 
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TableId, TimeoutBudget, Tso};
 use anydb_catalog::{Catalog, Error as CatalogError, MetaKind, MetaObject, meta_object_key};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_runtime::{Error, Result};
 
 use super::{

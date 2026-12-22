@@ -1,7 +1,7 @@
 use core::str::from_utf8;
 
 use anydb_base::TimeoutBudget;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_engine::EmbedSqlSession;
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use hio_sync::AbortSource;

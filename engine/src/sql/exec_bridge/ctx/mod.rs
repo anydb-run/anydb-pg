@@ -7,7 +7,7 @@ use core::{
 use std::{env, fs, path::PathBuf, rc::Rc};
 
 use anydb_base::{MemTracker, core_mem_tracker_or_init, next_mem_query_id};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_sysview::{GucWrite, SequenceState};
 use anydb_plan::opt::ReorderReport;
 

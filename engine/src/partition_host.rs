@@ -16,7 +16,7 @@ use anydb_base::{
 use anydb_catalog::{TableMeta, tso_to_hlc_u64};
 use anydb_ddl::{Error as DdlError, GcQueue, GcTask, SchemaEpoch, physical_range_li};
 use anydb_engine_spi::DestroyHost;
-use anydb_kv_spi::{KeyRange, KvErr, KvStore};
+use anydb_spi_kv::{KeyRange, KvErr, KvStore};
 use anydb_partition::{
   Error as AnydbPartitionError, PartBound, PartitionCatalogReq, PartitionHost, PartitionState,
   ScanPartOutcome, ScanReq, ScanRow,

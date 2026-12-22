@@ -3,7 +3,7 @@ use core::{cell::Cell, time::Duration};
 
 use anydb_base::{AbortableBackoff, Error as BaseError, UserId};
 use anydb_catalog::SchemaFence;
-use anydb_kv_spi::{KvErr, KvStore};
+use anydb_spi_kv::{KvErr, KvStore};
 use anydb_pg_err::SQLSTATE_QUERY_CANCELED;
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxnCfg};
 use anydb_tuple::RowKeyAad;

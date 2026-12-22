@@ -5,7 +5,7 @@ use core::ops::Range;
 use anydb_base::{ColId, HandleKind, OwnedDatum};
 use anydb_catalog::{ColumnMeta, ConstraintKind, TableMeta};
 use anydb_expr::ColumnHint;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::{
   column_hint,
   ir::{IndexScanNode, ScanNode},

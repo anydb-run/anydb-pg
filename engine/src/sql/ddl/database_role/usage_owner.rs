@@ -1,7 +1,7 @@
 //! Usage-plane owner registration and transfer for database DDL.
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, UserId};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_usage::{HOUR_MS, UsageCtx, UsageTarget};
 
 use super::super::prelude::*;

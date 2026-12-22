@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_catalog::{IndexKind, hnsw_intent_db_prefix};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_store::SqlTxn;

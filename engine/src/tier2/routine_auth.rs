@@ -2,7 +2,7 @@
 
 use anydb_base::{EngineKind, RoleId, RoleScope, TimeoutBudget};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_org::OrgRole;
 use anydb_pg_err::{SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_UNDEFINED_OBJECT};
 use anydb_pg_proto::{PgResult, pg_error};

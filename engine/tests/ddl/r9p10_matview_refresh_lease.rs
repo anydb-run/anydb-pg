@@ -5,7 +5,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling, tso_physical_ms};
 use anydb_catalog::MeshLockWake;
-use anydb_kv_mock::spi::MockKvCluster;
+use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID};
 use anydb_runtime::{AnyDbConfig, runtime::unique_node_id};
 use hio::MockRuntime;

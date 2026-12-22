@@ -5,7 +5,7 @@ use std::{error::Error as StdError, io::Error as IoError, rc::Rc};
 
 use anydb_base::{EngineKind, OrgId, TimeoutBudget};
 use anydb_engine_spi::OrgDestroySpi;
-use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_org::{
   OrgDestroyPhase, OrgLoader, register_org_destroy_handler, unregister_org_destroy_hook,
 };

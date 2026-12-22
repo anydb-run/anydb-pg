@@ -7,7 +7,7 @@
 
 use anydb_base::{DatabaseId, OrgId, RoleId, TableId, TimeoutBudget};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_err::SQLSTATE_INSUFFICIENT_PRIVILEGE;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::resolve_role_member;

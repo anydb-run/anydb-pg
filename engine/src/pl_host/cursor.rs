@@ -4,7 +4,7 @@ use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::OwnedDatum;
 use anydb_exec::{DataChunk, DataRow, Error as ExecError};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_sql_vm::{Diagnostic, Error, Result as VmResult, RoutineCursorSpi, SqlState};
 use hipstr::LocalHipStr;
 

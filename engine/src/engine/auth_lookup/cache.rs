@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, Tso};
 use anydb_catalog::hlc_to_tso_u64;
-use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
 use anydb_org::{
   DbGrant, Error as OrgError, OrgMeta, OrgMetaRow, OrgRole, RoleMember, UserRecord,
   grant_org_prefix, grant_user_prefix, org_key, org_role_key, org_role_main_prefix,

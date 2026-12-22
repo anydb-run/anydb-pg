@@ -2,7 +2,7 @@
 
 use anydb_base::SqlType;
 use anydb_exec::DataRow;
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_parser::{Parsed, StmtId};
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::PlanIr;

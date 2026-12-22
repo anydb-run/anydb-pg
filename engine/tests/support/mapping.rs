@@ -2,8 +2,8 @@ use std::error;
 
 use anydb_base::{IndexId, KeyspaceCodec};
 use anydb_index::KvHnsw;
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KvStore, KvTxn};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_pg_engine::EmbedSqlSession;
 
 use crate::hnsw::scalar_text;

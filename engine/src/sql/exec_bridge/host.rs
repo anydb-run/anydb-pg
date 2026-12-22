@@ -2,7 +2,7 @@
 
 use core::{cell::RefCell, time::Duration};
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_pg_plpgsql::ParamMode;
 use anydb_pg_sysview::{AdvisoryRemote, DefaultAclMeta, PgSysViewProvider, SequenceState};
 use hio_sync::AbortToken;

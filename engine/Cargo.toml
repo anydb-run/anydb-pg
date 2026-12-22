@@ -51,7 +51,7 @@ sonic-rs.workspace = true
 zmij.workspace = true
 anydb_admin_core.workspace = true
 anydb_tenant.workspace = true
-anydb_tenant_spi.workspace = true
+anydb_spi_tenant.workspace = true
 anydb_sys_table.workspace = true
 drs_kdf.workspace = true
 icode.workspace = true
@@ -60,7 +60,7 @@ anydb_autoid.workspace = true
 anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_cdc.workspace = true
-anydb_cron_spi.workspace = true
+anydb_spi_cron.workspace = true
 anydb_ddl.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_exec.workspace = true
@@ -96,7 +96,7 @@ hio_ctrl = "0.1.1"
 record_boundary = "0.1.0"
 hlc_clock = "0.2.0"
 cron_tick = "0.1.0"
-anydb_kv_spi.workspace = true
+anydb_spi_kv.workspace = true
 hio_exec = "0.2.4"
 hio_chan = { version = "0.2.2", features = ["rt"] }
 hio_trait = "0.2.2"
@@ -111,7 +111,7 @@ wsieve = "0.1.1"
 byte_wild = "0.2.0"
 
 [dev-dependencies]
-anydb_kv_mock.workspace = true
+anydb_mock_kv.workspace = true
 anydb_runtime_mock.workspace = true
 hio = { workspace = true, features = ["mock", "net", "tcp"] }
 

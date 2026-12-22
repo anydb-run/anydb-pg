@@ -6,8 +6,8 @@ use std::{error, rc::Rc};
 
 use anydb_base::{ColId, PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{FIRST_NORMAL_TXID, SYS_META_OBJ, TableMeta, handle_col, table_range};
-use anydb_kv_mock::spi::MockKvCluster;
-use anydb_kv_spi::{KeyRange as SpiKeyRange, KvErr, KvStore};
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KeyRange as SpiKeyRange, KvErr, KvStore};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;

@@ -3,7 +3,7 @@
 use core::hash::Hasher;
 
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TableId};
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 use anydb_plan::resolve_role_member;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, IHasher};

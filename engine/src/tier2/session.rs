@@ -1,6 +1,6 @@
 //! Session, LISTEN/NOTIFY and pending delivery state.
 
-use anydb_kv_spi::KvStore;
+use anydb_spi_kv::KvStore;
 
 use super::*;
 
