@@ -466,7 +466,7 @@ async fn reconnect_waits_for_confirmed_cleanup_and_replays_once() -> TestResult 
 
   let mut saw_rollback_err = false;
   for _ in 0..80 {
-    if event_li.borrow().iter().any(|ev| *ev == "rollback_err") {
+    if event_li.borrow().contains(&"rollback_err") {
       saw_rollback_err = true;
       break;
     }

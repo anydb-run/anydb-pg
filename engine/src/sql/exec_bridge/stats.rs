@@ -265,7 +265,9 @@ pub(super) fn optimize_plan_with_stats<B: KvStore + Clone + 'static>(
   stats: &LoadedStats,
   meta_map: &HashMap<TableId, TableMeta>,
 ) -> ReorderReport {
-  specialize_params(plan, params);
+  if !stats.table_catalog_map.is_empty() {
+    specialize_params(plan, params);
+  }
   let report =
     OptimizerPipeline::optimize_full(plan, dialect_policy::<PgDialect>(), stats, Some(meta_map));
   if report.changed {
