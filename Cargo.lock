@@ -740,6 +740,8 @@ version = "0.1.3"
 dependencies = [
  "anydb_base",
  "anydb_engine_spi",
+ "anydb_spi_plugin",
+ "anydb_spi_type",
  "hio_sync",
  "ihash",
 ]
@@ -798,6 +800,33 @@ dependencies = [
 ]
 
 [[package]]
+name = "anydb_spi_plugin"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_type",
+ "hio_sync",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_spi_rel"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_kv",
+ "anydb_spi_type",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_spi_sql"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_rel",
+ "anydb_spi_type",
+ "thiserror",
+]
+
+[[package]]
 name = "anydb_spi_tenant"
 version = "0.1.0"
 dependencies = [
@@ -819,6 +848,8 @@ name = "anydb_sql_dialect"
 version = "0.1.2"
 dependencies = [
  "anydb_base",
+ "anydb_spi_sql",
+ "anydb_spi_type",
  "phf",
 ]
 
