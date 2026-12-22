@@ -279,6 +279,38 @@ pub enum AdminKind {
   CronJob,
   /// `cron.job_run_details` (9312).
   CronJobRunDetails,
+  /// `anydb.dns_zone` (9401).
+  DnsZone,
+  /// `anydb.dns_record` (9402).
+  DnsRecord,
+  /// `anydb.mail_cname_base` (9403).
+  MailCnameBase,
+  /// `anydb.mail_domain` (9404).
+  MailDomain,
+  /// `anydb.mail_domain_check` (9405).
+  MailDomainCheck,
+  /// `anydb.mail_dkim_key` (9406).
+  MailDkimKey,
+  /// `anydb.mail_account` (9407).
+  MailAccount,
+  /// `anydb.mail_route_rule` (9408).
+  MailRouteRule,
+  /// `anydb.mail_message` (9409).
+  MailMessage,
+  /// `anydb.mail_attachment` (9410).
+  MailAttachment,
+  /// `anydb.mail_outbox` (9411).
+  MailOutbox,
+  /// `anydb.mail_host_ip` (9412).
+  MailHostIp,
+  /// `anydb.mail_host_health` (9413).
+  MailHostHealth,
+  /// `anydb.mail_ip_pool` (9414).
+  MailIpPool,
+  /// `anydb.mail_ip_pool_member` (9415).
+  MailIpPoolMember,
+  /// `anydb.mail_v6_lease` (9416).
+  MailV6Lease,
 }
 
 /// Where the scanner gets rows from.
@@ -371,8 +403,9 @@ mod data_1;
 mod data_2;
 mod data_3;
 mod data_4;
+mod data_5;
 
-use self::{data_0::*, data_1::*, data_2::*, data_3::*, data_4::*};
+use self::{data_0::*, data_1::*, data_2::*, data_3::*, data_4::*, data_5::*};
 
 /// Every virtual relation exposed to clients.
 pub static RELATION_LI: &[RelationSpec] = &concat_relation(
@@ -381,13 +414,15 @@ pub static RELATION_LI: &[RelationSpec] = &concat_relation(
   RELATION_CHUNK_2,
   RELATION_CHUNK_3,
   RELATION_CHUNK_4,
+  RELATION_CHUNK_5,
 );
 
 const RELATION_LEN: usize = RELATION_CHUNK_0.len()
   + RELATION_CHUNK_1.len()
   + RELATION_CHUNK_2.len()
   + RELATION_CHUNK_3.len()
-  + RELATION_CHUNK_4.len();
+  + RELATION_CHUNK_4.len()
+  + RELATION_CHUNK_5.len();
 
 const fn copy_relation_into(out: &mut [RelationSpec], at: usize, chunk: &[RelationSpec]) -> usize {
   let mut index = 0;
@@ -404,13 +439,15 @@ const fn concat_relation(
   chunk_2: &[RelationSpec],
   chunk_3: &[RelationSpec],
   chunk_4: &[RelationSpec],
+  chunk_5: &[RelationSpec],
 ) -> [RelationSpec; RELATION_LEN] {
   let mut out = [chunk_0[0]; RELATION_LEN];
   let at = copy_relation_into(&mut out, 0, chunk_0);
   let at = copy_relation_into(&mut out, at, chunk_1);
   let at = copy_relation_into(&mut out, at, chunk_2);
   let at = copy_relation_into(&mut out, at, chunk_3);
-  let _ = copy_relation_into(&mut out, at, chunk_4);
+  let at = copy_relation_into(&mut out, at, chunk_4);
+  let _ = copy_relation_into(&mut out, at, chunk_5);
   out
 }
 /// Looks up a relation by unqualified name, preferring `pg_catalog` and skipping `anydb`/`cron`.
@@ -536,6 +573,38 @@ pub const ANYDB_USAGE_OID: u32 = 9_309;
 pub const CRON_JOB_OID: u32 = 9_311;
 /// Fixed OID of `cron.job_run_details`.
 pub const CRON_JOB_RUN_DETAILS_OID: u32 = 9_312;
+/// Fixed OID of `anydb.dns_zone`.
+pub const ANYDB_DNS_ZONE_OID: u32 = 9_401;
+/// Fixed OID of `anydb.dns_record`.
+pub const ANYDB_DNS_RECORD_OID: u32 = 9_402;
+/// Fixed OID of `anydb.mail_cname_base`.
+pub const ANYDB_MAIL_CNAME_BASE_OID: u32 = 9_403;
+/// Fixed OID of `anydb.mail_domain`.
+pub const ANYDB_MAIL_DOMAIN_OID: u32 = 9_404;
+/// Fixed OID of `anydb.mail_domain_check`.
+pub const ANYDB_MAIL_DOMAIN_CHECK_OID: u32 = 9_405;
+/// Fixed OID of `anydb.mail_dkim_key`.
+pub const ANYDB_MAIL_DKIM_KEY_OID: u32 = 9_406;
+/// Fixed OID of `anydb.mail_account`.
+pub const ANYDB_MAIL_ACCOUNT_OID: u32 = 9_407;
+/// Fixed OID of `anydb.mail_route_rule`.
+pub const ANYDB_MAIL_ROUTE_RULE_OID: u32 = 9_408;
+/// Fixed OID of `anydb.mail_message`.
+pub const ANYDB_MAIL_MESSAGE_OID: u32 = 9_409;
+/// Fixed OID of `anydb.mail_attachment`.
+pub const ANYDB_MAIL_ATTACHMENT_OID: u32 = 9_410;
+/// Fixed OID of `anydb.mail_outbox`.
+pub const ANYDB_MAIL_OUTBOX_OID: u32 = 9_411;
+/// Fixed OID of `anydb.mail_host_ip`.
+pub const ANYDB_MAIL_HOST_IP_OID: u32 = 9_412;
+/// Fixed OID of `anydb.mail_host_health`.
+pub const ANYDB_MAIL_HOST_HEALTH_OID: u32 = 9_413;
+/// Fixed OID of `anydb.mail_ip_pool`.
+pub const ANYDB_MAIL_IP_POOL_OID: u32 = 9_414;
+/// Fixed OID of `anydb.mail_ip_pool_member`.
+pub const ANYDB_MAIL_IP_POOL_MEMBER_OID: u32 = 9_415;
+/// Fixed OID of `anydb.mail_v6_lease`.
+pub const ANYDB_MAIL_V6_LEASE_OID: u32 = 9_416;
 
 /// Whether `oid` names a relation in the `anydb` control-plane or `cron` schema.
 pub const fn is_admin_view(oid: u32) -> bool {
@@ -549,6 +618,22 @@ pub const fn is_admin_view(oid: u32) -> bool {
       | ANYDB_USAGE_OID
       | CRON_JOB_OID
       | CRON_JOB_RUN_DETAILS_OID
+      | ANYDB_DNS_ZONE_OID
+      | ANYDB_DNS_RECORD_OID
+      | ANYDB_MAIL_CNAME_BASE_OID
+      | ANYDB_MAIL_DOMAIN_OID
+      | ANYDB_MAIL_DOMAIN_CHECK_OID
+      | ANYDB_MAIL_DKIM_KEY_OID
+      | ANYDB_MAIL_ACCOUNT_OID
+      | ANYDB_MAIL_ROUTE_RULE_OID
+      | ANYDB_MAIL_MESSAGE_OID
+      | ANYDB_MAIL_ATTACHMENT_OID
+      | ANYDB_MAIL_OUTBOX_OID
+      | ANYDB_MAIL_HOST_IP_OID
+      | ANYDB_MAIL_HOST_HEALTH_OID
+      | ANYDB_MAIL_IP_POOL_OID
+      | ANYDB_MAIL_IP_POOL_MEMBER_OID
+      | ANYDB_MAIL_V6_LEASE_OID
   )
 }
 
@@ -563,6 +648,22 @@ pub const fn admin_kind_of(oid: u32) -> Option<AdminKind> {
     ANYDB_USAGE_OID => Some(AdminKind::Usage),
     CRON_JOB_OID => Some(AdminKind::CronJob),
     CRON_JOB_RUN_DETAILS_OID => Some(AdminKind::CronJobRunDetails),
+    ANYDB_DNS_ZONE_OID => Some(AdminKind::DnsZone),
+    ANYDB_DNS_RECORD_OID => Some(AdminKind::DnsRecord),
+    ANYDB_MAIL_CNAME_BASE_OID => Some(AdminKind::MailCnameBase),
+    ANYDB_MAIL_DOMAIN_OID => Some(AdminKind::MailDomain),
+    ANYDB_MAIL_DOMAIN_CHECK_OID => Some(AdminKind::MailDomainCheck),
+    ANYDB_MAIL_DKIM_KEY_OID => Some(AdminKind::MailDkimKey),
+    ANYDB_MAIL_ACCOUNT_OID => Some(AdminKind::MailAccount),
+    ANYDB_MAIL_ROUTE_RULE_OID => Some(AdminKind::MailRouteRule),
+    ANYDB_MAIL_MESSAGE_OID => Some(AdminKind::MailMessage),
+    ANYDB_MAIL_ATTACHMENT_OID => Some(AdminKind::MailAttachment),
+    ANYDB_MAIL_OUTBOX_OID => Some(AdminKind::MailOutbox),
+    ANYDB_MAIL_HOST_IP_OID => Some(AdminKind::MailHostIp),
+    ANYDB_MAIL_HOST_HEALTH_OID => Some(AdminKind::MailHostHealth),
+    ANYDB_MAIL_IP_POOL_OID => Some(AdminKind::MailIpPool),
+    ANYDB_MAIL_IP_POOL_MEMBER_OID => Some(AdminKind::MailIpPoolMember),
+    ANYDB_MAIL_V6_LEASE_OID => Some(AdminKind::MailV6Lease),
     _ => None,
   }
 }

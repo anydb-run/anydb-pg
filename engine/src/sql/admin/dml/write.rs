@@ -11,6 +11,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     pair_li: &[(String, ScalarVal)],
     budget: TimeoutBudget,
   ) -> PgResult<Option<Vec<OwnedDatum>>> {
+    if super::super::sys_rows::table_id_of(table).is_some() {
+      return super::super::sys_dml::exec_insert(self, identity, table, pair_li, None).await;
+    }
     match table {
       "org" => {
         let source = require_col(pair_li, "source")?.as_u64()?;
@@ -266,6 +269,16 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     &self,
     req: AdminUpdateReq<'_, B>,
   ) -> PgResult<Option<Vec<OwnedDatum>>> {
+    if super::super::sys_rows::table_id_of(req.table).is_some() {
+      return super::super::sys_dml::exec_update(
+        self,
+        req.identity,
+        req.table,
+        req.set_pair_li,
+        req.where_pair_li,
+      )
+      .await;
+    }
     let AdminUpdateReq {
       plane,
       identity,
@@ -494,6 +507,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     where_pair_li: &[(String, ScalarVal)],
     budget: TimeoutBudget,
   ) -> PgResult<Option<Vec<OwnedDatum>>> {
+    if super::super::sys_rows::table_id_of(table).is_some() {
+      return super::super::sys_dml::exec_delete(self, identity, table, where_pair_li).await;
+    }
     match table {
       "db_grant" => {
         let opt_org = find_col(where_pair_li, "org_id")

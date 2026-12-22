@@ -18,6 +18,7 @@ pub(super) enum ScalarVal {
   Bool(bool),
   Int(i128),
   Text(String),
+  Bytea(Vec<u8>),
 }
 
 impl ScalarVal {
@@ -66,6 +67,42 @@ impl ScalarVal {
     match self {
       Self::Null => Ok(None),
       other => Ok(Some(other.as_u64()?)),
+    }
+  }
+
+  pub(super) fn as_bytes(&self) -> PgResult<Vec<u8>> {
+    match self {
+      Self::Bytea(bytes) => Ok(bytes.clone()),
+      Self::Text(text) => {
+        if let Some(hex) = text.strip_prefix("\\x") {
+          if hex.len() % 2 != 0 {
+            return Err(pg_error(
+              SQLSTATE_INVALID_PARAMETER_VALUE,
+              "bytea hex length must be even",
+            ));
+          }
+          let mut out = Vec::with_capacity(hex.len() / 2);
+          let bytes = hex.as_bytes();
+          for pair in bytes.chunks(2) {
+            let hi = (pair[0] as char).to_digit(16);
+            let lo = (pair[1] as char).to_digit(16);
+            let (Some(hi), Some(lo)) = (hi, lo) else {
+              return Err(pg_error(
+                SQLSTATE_INVALID_PARAMETER_VALUE,
+                "invalid bytea hex literal",
+              ));
+            };
+            out.push(((hi << 4) | lo) as u8);
+          }
+          Ok(out)
+        } else {
+          Ok(text.as_bytes().to_vec())
+        }
+      }
+      _ => Err(pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "expected bytea literal or parameter",
+      )),
     }
   }
 }
@@ -177,6 +214,7 @@ pub(super) fn eval_scalar(
         OwnedDatum::Uint4(v) => ScalarVal::Int(i128::from(*v)),
         OwnedDatum::Uint8(v) => ScalarVal::Int(i128::from(*v)),
         OwnedDatum::Text(text) => ScalarVal::Text(text.as_str().to_owned()),
+        OwnedDatum::Bytea(bytes) => ScalarVal::Bytea(bytes.as_ref().to_vec()),
         _ => {
           return Err(pg_error(
             SQLSTATE_INVALID_PARAMETER_VALUE,

@@ -166,14 +166,14 @@ impl<'a, 'b, B: KvStore + Clone + 'static> AdminViewCollector<'a, 'b, B> {
 
 /// Equality filters and a safe LIMIT upper bound pushed into one admin scan.
 #[derive(Clone, Debug, Default)]
-struct AdminScanFilter {
-  org_id: Option<u64>,
-  db_id: Option<u64>,
-  user_id: Option<u64>,
-  month: Option<u32>,
-  login: Option<String>,
-  limit: Option<usize>,
-  impossible: bool,
+pub(super) struct AdminScanFilter {
+  pub(super) org_id: Option<u64>,
+  pub(super) db_id: Option<u64>,
+  pub(super) user_id: Option<u64>,
+  pub(super) month: Option<u32>,
+  pub(super) login: Option<String>,
+  pub(super) limit: Option<usize>,
+  pub(super) impossible: bool,
 }
 
 fn valid_month(month: u32) -> bool {
@@ -782,6 +782,11 @@ pub(crate) async fn preload_admin_row_map<B: KvStore + Clone + 'static>(
       AdminKind::CronJobRunDetails => {
         load_run_row_li(ctx.engine.kv_backend(), ctx.auth.org_id.get(), ctx.budget).await?
       }
+      kind if super::sys_rows::kind_table_id(kind).is_some() => {
+        let backend = ctx.engine.kv_backend();
+        super::sys_rows::load_row_li(&backend, ctx.auth.org_id.get(), kind, &filter).await?
+      }
+      _ => Vec::new(),
     };
     map.insert(view_id, row_li);
   }

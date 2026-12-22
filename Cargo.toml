@@ -211,6 +211,24 @@ version = "0.1.1"
 path = "../../engine/usage"
 version = "0.1.1"
 
+
+[workspace.dependencies.anydb_tenant_spi]
+path = "../../tenant/spi"
+version = "0.1.0"
+
+[workspace.dependencies.anydb_sys_table]
+path = "../../engine/sys_table"
+version = "0.1.0"
+
+[workspace.dependencies.icode]
+version = "0.4.0"
+
+[workspace.dependencies.drs_kdf]
+version = "0.1.0"
+
+[workspace.dependencies.ipnet]
+version = "2.12.3"
+
 [workspace.dependencies.base64]
 version = "0.23.1"
 
@@ -247,8 +265,6 @@ version = "0.9.2"
 [workspace.dependencies.ihash]
 version = "0.3.1"
 
-[workspace.dependencies.ipnet]
-version = "2.12.3"
 
 [workspace.dependencies.itoa]
 version = "1.0.19"

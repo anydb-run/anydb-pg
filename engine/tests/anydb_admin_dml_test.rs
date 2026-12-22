@@ -185,6 +185,8 @@ fn admin_provision_engine(
 
 #[path = "anydb_admin_dml_test/org_and_usage.rs"]
 mod org_and_usage;
+#[path = "anydb_admin_dml_test/pg_mail_dns.rs"]
+mod pg_mail_dns;
 #[path = "anydb_admin_dml_test/r36p17_billing_views.rs"]
 mod r36p17_billing_views;
 #[path = "anydb_admin_dml_test/schema_dml.rs"]

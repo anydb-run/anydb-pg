@@ -192,6 +192,20 @@ fn validate_col_list(
       format!("duplicate {clause} column `{}`", col_li[pos]),
     ));
   }
+  if super::sys_rows::table_id_of(table).is_some() {
+    for col in col_li {
+      if table == "mail_account" && col == "password" {
+        continue;
+      }
+      if col_type(spec, table, col).is_none() {
+        return Err(pg_error(
+          SQLSTATE_UNDEFINED_COLUMN,
+          format!("column \"{col}\" of relation \"{table}\" does not exist"),
+        ));
+      }
+    }
+    return Ok(());
+  }
   for col in col_li {
     if allowed.contains(&col.as_str()) {
       continue;
@@ -363,6 +377,7 @@ fn analyze_update(
       ));
     }
     "org" | "usage" => {}
+    _ if super::sys_rows::table_id_of(table).is_some() => {}
     _ => {
       return Err(pg_error(
         SQLSTATE_FEATURE_NOT_SUPPORTED,
@@ -384,7 +399,9 @@ fn analyze_delete(
   spec: &RelationSpec,
 ) -> PgResult<Vec<ExprPair>> {
   let where_li = delete_where_shape(parsed, del)?;
-  if !matches!(table, "db_grant" | "account_frozen") {
+  if !matches!(table, "db_grant" | "account_frozen")
+    && super::sys_rows::table_id_of(table).is_none()
+  {
     return Err(pg_error(
       SQLSTATE_FEATURE_NOT_SUPPORTED,
       format!("DELETE on anydb.{table} is not supported"),

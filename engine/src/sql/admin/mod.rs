@@ -17,6 +17,9 @@ mod dml_billing;
 mod error;
 mod identity;
 mod scan;
+mod sys_dml;
+mod sys_rows;
+mod sys_spi;
 mod usage_snapshot;
 
 /// Preloaded `anydb.*` rows keyed by system relation OID.
