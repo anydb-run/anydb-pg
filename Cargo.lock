@@ -204,6 +204,7 @@ dependencies = [
  "crc32fast",
  "enum_dispatch",
  "equi_depth",
+ "freq_sketch",
  "hio",
  "hio_buf",
  "hio_chan",

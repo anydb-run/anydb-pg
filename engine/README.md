@@ -6,9 +6,20 @@
 
 An embedded PostgreSQL 19 engine. It consolidates catalog, sessions, DDL, DML, routines, secondary state, and logical replication into a single static module driven by the wire protocol server.
 
+- [Updating Statistics](#updating-statistics)
 - [The Problem](#the-problem)
 - [Usage](#usage)
 - [Features](#features)
+
+## Updating Statistics
+
+`ANALYZE` samples physical tables; the optimizer looks up statistics by logical table. Column-level sampling can be updated independently; when a table is dropped or truncated, cleanup is performed using the old physical table prefix.
+
+The loader batch-reads cache-miss tables, then batch-fills missing columns. Both batches correlate return values in request order; an error is returned on count mismatch, corrupt records, or snapshot close failure. When filling columns, the physical table ID and the requested column ID are also cross-checked. The cache is updated only if the entire batch parses successfully and the cache has not been invalidated during the read. If the cache is invalidated, the current query still uses its own snapshot; subsequent queries re-read.
+
+`SYS_STATS` accepts only `PST0` version 5. When upgrading an existing database, first clear the old table-level and column-level statistics and cache, then run `ANALYZE` on the whole table. Old-format or corrupt records cause plan generation to fail; resampling only some columns may leave stale records behind.
+
+The statistics cache accounts for both the raw payload and restored column data. A sparsely stored numeric frequency sketch occupies 32 KiB per column after restoration. Single-table statistics that exceed the per-core cache budget serve only the current query. Run `EXPLAIN` after statistics are invalidated to compare estimated vs. actual row counts for equality, prefix, and range conditions on non-high-frequency tables.
 
 ## The Problem
 

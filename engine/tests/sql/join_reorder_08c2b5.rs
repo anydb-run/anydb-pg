@@ -545,13 +545,13 @@ fn analyze_restores_frequency_and_ranges_beyond_heavy_hitters() -> TestResult {
     let mut db = TestDb::new().await?;
     db.exec("CREATE TABLE tail_stats (id int4 PRIMARY KEY, qty int4, label text)")
       .await?;
-    // Eight keys occur five times each. The ninth has three rows and no MCV entry.
+    // Eight keys occur six times each. The ninth has three rows and no MCV entry.
     let rows = (0..53)
       .map(|i| {
         let qty = match i {
-          0..40 => i / 5 + 1,
-          40..43 => 9,
-          _ => i - 33,
+          0..48 => i / 6 + 1,
+          48..51 => 9,
+          _ => i - 41,
         };
         format!("({i},{qty},'v{i:03}')")
       })
@@ -592,6 +592,7 @@ fn analyze_restores_frequency_and_ranges_beyond_heavy_hitters() -> TestResult {
     for (filter, expected) in [
       ("qty = 9", 3),
       ("label LIKE 'v04%'", 10),
+      ("label LIKE 'v05%'", 3),
       ("label >= 'v050'", 3),
     ] {
       let sql = format!("SELECT id FROM tail_stats WHERE {filter}");

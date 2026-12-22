@@ -1,6 +1,6 @@
 //! Binder catalog snapshot over one core directory.
 
-use core::{cell::Cell, cmp::Ordering};
+use core::{cell::Cell, cmp::Ordering, hash::Hash};
 
 use anydb_base::BoundedLru;
 use anydb_plan::StatsCatalog;
@@ -34,8 +34,41 @@ impl CachedStatsEntry {
     key_len
       .saturating_add(size_of::<Self>())
       .saturating_add(self.raw.as_ref().map_or(0, Vec::capacity))
-      .saturating_add(self.stats.as_ref().map_or(0, |s| STATS_CATALOG_OVERHEAD_BYTES + s.column_bytes()))
+      .saturating_add(
+        self
+          .stats
+          .as_ref()
+          .map_or(0, |s| STATS_CATALOG_OVERHEAD_BYTES + s.column_bytes()),
+      )
   }
+}
+
+// Replacement and capacity eviction both release the previous charge.
+fn insert_weighted<K: Eq + Hash + 'static, V: 'static>(
+  lru: &BoundedLru<K, (V, usize)>,
+  total: &Cell<usize>,
+  limit: usize,
+  key: K,
+  value: V,
+  weight: usize,
+) {
+  let mut used = total.get();
+  if let Some((_, old)) = lru.remove(&key) {
+    used -= old;
+  }
+  if weight <= limit {
+    if let Some((_, (_, old))) = lru.insert(key, (value, weight)) {
+      used -= old;
+    }
+    used += weight;
+    while used > limit {
+      let Some((_, (_, old))) = lru.pop_tail() else {
+        break;
+      };
+      used -= old;
+    }
+  }
+  total.set(used);
 }
 
 /// Byte-weighted LRU cache of decoded `SYS_STATS` catalogs owned by one core.
@@ -111,22 +144,14 @@ impl StatsTableCache {
   /// Stores one table statistics generation under byte and entry caps.
   pub(crate) fn insert(&self, key: Vec<u8>, entry: CachedStatsEntry) {
     let weight = entry.weight(key.len());
-    if weight > self.max_bytes {
-      self.evict_phys_table(entry.org_id, entry.db_id, entry.phys_table_id);
-      return;
-    }
-    let evicted = self.lru.insert(key, (entry, weight));
-    let mut total = self.total_bytes.get().saturating_add(weight);
-    if let Some((_, (_, old_w))) = evicted {
-      total = total.saturating_sub(old_w);
-    }
-    while total > self.max_bytes && self.lru.len() > 1 {
-      let Some((_, (_, old_w))) = self.lru.pop_tail() else {
-        break;
-      };
-      total = total.saturating_sub(old_w);
-    }
-    self.total_bytes.set(total);
+    insert_weighted(
+      &self.lru,
+      &self.total_bytes,
+      self.max_bytes,
+      key,
+      entry,
+      weight,
+    );
   }
 
   /// A cold read that crosses invalidation cannot repopulate this core's cache.
@@ -227,25 +252,19 @@ impl CatalogSnapCache {
     catalog: Rc<EmbedCatalog>,
   ) {
     let weight = catalog.approx_bytes();
-    let evicted = self.lru.insert(
-      CatalogSnapKey {
-        org_id,
-        db_id,
-        epoch,
-      },
-      (catalog, weight),
+    let key = CatalogSnapKey {
+      org_id,
+      db_id,
+      epoch,
+    };
+    insert_weighted(
+      &self.lru,
+      &self.total_bytes,
+      self.max_bytes,
+      key,
+      catalog,
+      weight,
     );
-    let mut total = self.total_bytes.get().saturating_add(weight);
-    if let Some((_, (_, old_w))) = evicted {
-      total = total.saturating_sub(old_w);
-    }
-    while total > self.max_bytes && self.lru.len() > 1 {
-      let Some((_, (_, old_w))) = self.lru.pop_tail() else {
-        break;
-      };
-      total = total.saturating_sub(old_w);
-    }
-    self.total_bytes.set(total);
   }
 
   pub(crate) fn evict_db(&self, org_id: OrgId, db_id: DatabaseId) {

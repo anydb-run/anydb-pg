@@ -351,6 +351,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             mode: access_share_rank,
             nowait: false,
             rel_name: &name,
+            bump_strong_version: false,
           },
           budget,
           cancel.as_ref(),

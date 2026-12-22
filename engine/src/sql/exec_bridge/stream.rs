@@ -79,7 +79,7 @@ pub(crate) async fn prepare_query_stream_rc<B: KvStore + Clone + 'static>(
     cte_state.insert(cte_plan, Rc::new(RefCell::new(Some(out.row_li))));
   }
   let (plan_rc, reorder_report, loaded_stats) =
-    pinned(|| stats::optimize_query_plan(ctx, plan_rc)).await?;
+    pinned(|| stats::optimize_query_plan(ctx, plan_rc, &param_li)).await?;
   let reorder_report = Rc::new(reorder_report);
   let (sys_host, _spi_cache) = {
     let plan_ref = PlanIr::as_ref(&plan_rc);

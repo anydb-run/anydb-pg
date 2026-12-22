@@ -47,7 +47,7 @@ pub(crate) async fn execute_explain<B: KvStore + Clone + 'static>(
     let stats_cat = stats::load_stats_catalog(ctx, &inner_plan).await?;
     let meta_map = stats::collect_table_meta_map(ctx, &inner_plan);
     let reorder_report =
-      stats::optimize_plan_with_stats(ctx, &mut inner_plan, &stats_cat, &meta_map);
+      stats::optimize_plan_with_stats(ctx, &mut inner_plan, &param_li, &stats_cat, &meta_map);
     let opt_root = inner_plan.root();
     let inner_ref = PlanIr::as_ref(&inner_plan);
     let leaf_li = split_plan_leaves(ctx, &inner_ref, opt_root, &param_li)?;

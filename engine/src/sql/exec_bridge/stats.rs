@@ -7,7 +7,7 @@ use anydb_exec::{TABLE_STAT_COL, stats_key};
 use anydb_kv_spi::{KvErr, KvStore, KvTxn};
 use anydb_plan::{
   StatsCatalog, StatsCatalogSpi,
-  opt::{ColumnStat, ReorderReport, TableStat},
+  opt::{ColumnStat, ReorderReport, TableStat, fold::specialize_params},
   stats::TableSample,
 };
 
@@ -261,9 +261,11 @@ pub(super) fn collect_table_meta_map<B: KvStore + Clone + 'static>(
 pub(super) fn optimize_plan_with_stats<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &mut PlanIr,
+  params: &[OwnedDatum],
   stats: &LoadedStats,
   meta_map: &HashMap<TableId, TableMeta>,
 ) -> ReorderReport {
+  specialize_params(plan, params);
   let report =
     OptimizerPipeline::optimize_full(plan, dialect_policy::<PgDialect>(), stats, Some(meta_map));
   if report.changed {
@@ -281,6 +283,7 @@ pub(super) fn optimize_plan_with_stats<B: KvStore + Clone + 'static>(
 pub(super) async fn optimize_query_plan<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan_rc: Rc<PlanIr>,
+  params: &[OwnedDatum],
 ) -> PgResult<(Rc<PlanIr>, ReorderReport, Option<Rc<LoadedStats>>)> {
   let has_join = plan_rc
     .node_li
@@ -318,7 +321,7 @@ pub(super) async fn optimize_query_plan<B: KvStore + Clone + 'static>(
   }
   let stats = load_stats_catalog(ctx, &plan_rc).await?;
   let mut opt_plan = (*plan_rc).clone();
-  let report = optimize_plan_with_stats(ctx, &mut opt_plan, &stats, &meta_map);
+  let report = optimize_plan_with_stats(ctx, &mut opt_plan, params, &stats, &meta_map);
   Ok((Rc::new(opt_plan), report, Some(Rc::new(stats))))
 }
 
