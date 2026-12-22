@@ -6,8 +6,8 @@ use anydb_spi_kv::KvStore;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_pg_sysview::AdminKind;
 use anydb_sys_table::{IndexDef, SysRecordTable, decode_stored};
-use anydb_spi_type::TenantId;
-use anydb_spi_tenant::{SysScanReq, SysTableId, SysTableSpi};
+use anydb_spi_type::{TableId, TenantId};
+use anydb_spi_tenant::{SysScanReq, SysTableSpi, sys_table_id};
 use ipnet::IpNet;
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -351,7 +351,7 @@ fn v4_list(v: &[[u8; 4]]) -> OwnedDatum {
   text(&parts.join(","))
 }
 
-pub(super) fn table_def(table: SysTableId) -> Option<SysRecordTable> {
+pub(super) fn table_def(table: TableId) -> Option<SysRecordTable> {
   let idx = |id: u8, unique: bool| IndexDef { id, unique };
   let defs = |list: &[(u8, bool)]| -> Vec<IndexDef> {
     list.iter().map(|(id, unique)| idx(*id, *unique)).collect()
@@ -374,29 +374,29 @@ pub(super) fn table_def(table: SysTableId) -> Option<SysRecordTable> {
   SysRecordTable::new(table, index_li).ok()
 }
 
-pub(super) fn table_id_of(name: &str) -> Option<SysTableId> {
+pub(super) fn table_id_of(name: &str) -> Option<TableId> {
   Some(match name {
-    "dns_zone" => SysTableId::DNS_ZONE,
-    "dns_record" => SysTableId::DNS_RECORD,
-    "mail_cname_base" => SysTableId::MAIL_CNAME_BASE,
-    "mail_domain" => SysTableId::MAIL_DOMAIN,
-    "mail_domain_check" => SysTableId::MAIL_DOMAIN_CHECK,
-    "mail_dkim_key" => SysTableId::MAIL_DKIM_KEY,
-    "mail_account" => SysTableId::MAIL_ACCOUNT,
-    "mail_route_rule" => SysTableId::MAIL_ROUTE_RULE,
-    "mail_message" => SysTableId::MAIL_MESSAGE,
-    "mail_attachment" => SysTableId::MAIL_ATTACHMENT,
-    "mail_outbox" => SysTableId::MAIL_OUTBOX,
-    "mail_host_ip" => SysTableId::MAIL_HOST_IP,
-    "mail_host_health" => SysTableId::MAIL_HOST_HEALTH,
-    "mail_ip_pool" => SysTableId::MAIL_IP_POOL,
-    "mail_ip_pool_member" => SysTableId::MAIL_IP_POOL_MEMBER,
-    "mail_v6_lease" => SysTableId::MAIL_V6_LEASE,
+    "dns_zone" => sys_table_id::DNS_ZONE,
+    "dns_record" => sys_table_id::DNS_RECORD,
+    "mail_cname_base" => sys_table_id::MAIL_CNAME_BASE,
+    "mail_domain" => sys_table_id::MAIL_DOMAIN,
+    "mail_domain_check" => sys_table_id::MAIL_DOMAIN_CHECK,
+    "mail_dkim_key" => sys_table_id::MAIL_DKIM_KEY,
+    "mail_account" => sys_table_id::MAIL_ACCOUNT,
+    "mail_route_rule" => sys_table_id::MAIL_ROUTE_RULE,
+    "mail_message" => sys_table_id::MAIL_MESSAGE,
+    "mail_attachment" => sys_table_id::MAIL_ATTACHMENT,
+    "mail_outbox" => sys_table_id::MAIL_OUTBOX,
+    "mail_host_ip" => sys_table_id::MAIL_HOST_IP,
+    "mail_host_health" => sys_table_id::MAIL_HOST_HEALTH,
+    "mail_ip_pool" => sys_table_id::MAIL_IP_POOL,
+    "mail_ip_pool_member" => sys_table_id::MAIL_IP_POOL_MEMBER,
+    "mail_v6_lease" => sys_table_id::MAIL_V6_LEASE,
     _ => return None,
   })
 }
 
-pub(super) fn kind_of_table(table: SysTableId) -> Option<AdminKind> {
+pub(super) fn kind_of_table(table: TableId) -> Option<AdminKind> {
   Some(match table.get() {
     16 => AdminKind::DnsZone,
     17 => AdminKind::DnsRecord,
@@ -418,24 +418,24 @@ pub(super) fn kind_of_table(table: SysTableId) -> Option<AdminKind> {
   })
 }
 
-pub(super) fn kind_table_id(kind: AdminKind) -> Option<SysTableId> {
+pub(super) fn kind_table_id(kind: AdminKind) -> Option<TableId> {
   Some(match kind {
-    AdminKind::DnsZone => SysTableId::DNS_ZONE,
-    AdminKind::DnsRecord => SysTableId::DNS_RECORD,
-    AdminKind::MailCnameBase => SysTableId::MAIL_CNAME_BASE,
-    AdminKind::MailDomain => SysTableId::MAIL_DOMAIN,
-    AdminKind::MailDomainCheck => SysTableId::MAIL_DOMAIN_CHECK,
-    AdminKind::MailDkimKey => SysTableId::MAIL_DKIM_KEY,
-    AdminKind::MailAccount => SysTableId::MAIL_ACCOUNT,
-    AdminKind::MailRouteRule => SysTableId::MAIL_ROUTE_RULE,
-    AdminKind::MailMessage => SysTableId::MAIL_MESSAGE,
-    AdminKind::MailAttachment => SysTableId::MAIL_ATTACHMENT,
-    AdminKind::MailOutbox => SysTableId::MAIL_OUTBOX,
-    AdminKind::MailHostIp => SysTableId::MAIL_HOST_IP,
-    AdminKind::MailHostHealth => SysTableId::MAIL_HOST_HEALTH,
-    AdminKind::MailIpPool => SysTableId::MAIL_IP_POOL,
-    AdminKind::MailIpPoolMember => SysTableId::MAIL_IP_POOL_MEMBER,
-    AdminKind::MailV6Lease => SysTableId::MAIL_V6_LEASE,
+    AdminKind::DnsZone => sys_table_id::DNS_ZONE,
+    AdminKind::DnsRecord => sys_table_id::DNS_RECORD,
+    AdminKind::MailCnameBase => sys_table_id::MAIL_CNAME_BASE,
+    AdminKind::MailDomain => sys_table_id::MAIL_DOMAIN,
+    AdminKind::MailDomainCheck => sys_table_id::MAIL_DOMAIN_CHECK,
+    AdminKind::MailDkimKey => sys_table_id::MAIL_DKIM_KEY,
+    AdminKind::MailAccount => sys_table_id::MAIL_ACCOUNT,
+    AdminKind::MailRouteRule => sys_table_id::MAIL_ROUTE_RULE,
+    AdminKind::MailMessage => sys_table_id::MAIL_MESSAGE,
+    AdminKind::MailAttachment => sys_table_id::MAIL_ATTACHMENT,
+    AdminKind::MailOutbox => sys_table_id::MAIL_OUTBOX,
+    AdminKind::MailHostIp => sys_table_id::MAIL_HOST_IP,
+    AdminKind::MailHostHealth => sys_table_id::MAIL_HOST_HEALTH,
+    AdminKind::MailIpPool => sys_table_id::MAIL_IP_POOL,
+    AdminKind::MailIpPoolMember => sys_table_id::MAIL_IP_POOL_MEMBER,
+    AdminKind::MailV6Lease => sys_table_id::MAIL_V6_LEASE,
     _ => return None,
   })
 }
@@ -514,7 +514,7 @@ pub(super) fn row_from_payload(kind: AdminKind, payload: &[u8]) -> PgResult<Data
 pub(super) async fn scan_raw<B: KvStore + Clone + 'static>(
   store: &B,
   org_id: u64,
-  table: SysTableId,
+  table: TableId,
   limit: Option<usize>,
 ) -> PgResult<Vec<(Vec<u8>, Vec<u8>)>> {
   let table_def = table_def(table).ok_or_else(|| pg_error("XX001", "unknown sys table"))?;

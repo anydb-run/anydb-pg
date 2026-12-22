@@ -1,13 +1,13 @@
 //! Generic CRUD over the 16 DNS and mail `anydb_sys_table` tables.
 
+use anydb_spi_tenant::sys_table_id;
 use anydb_admin_core::AdminIdentity;
 use anydb_base::OwnedDatum;
 use anydb_spi_kv::KvStore;
 use anydb_pg_proto::pg_error;
 use anydb_pg_sysview::{ANYDB_SCHEMA, AdminKind, relation_in};
 use anydb_sys_table::{IndexEntry, PutReq, WritePolicy};
-use anydb_spi_type::TenantId;
-use anydb_spi_tenant::SysTableId;
+use anydb_spi_type::{TableId, TenantId};
 use ordkey::KeyEncoder;
 use std::net::{Ipv4Addr, Ipv6Addr};
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -969,7 +969,7 @@ async fn write_rec<B: KvStore + Clone + 'static>(
   Ok(())
 }
 
-fn rec_table_id(rec: &AnyRec) -> anydb_pg_proto::PgResult<SysTableId> {
+fn rec_table_id(rec: &AnyRec) -> anydb_pg_proto::PgResult<TableId> {
   let name = match rec.kind() {
     AdminKind::DnsZone => "dns_zone",
     AdminKind::DnsRecord => "dns_record",
@@ -1030,7 +1030,7 @@ async fn domain_exists<B: KvStore + Clone + 'static>(
   domain_id: u64,
 ) -> anydb_pg_proto::PgResult<bool> {
   let backend = session.engine.kv_backend();
-  let rows = scan_raw(&backend, org_id, SysTableId::MAIL_DOMAIN, None).await?;
+  let rows = scan_raw(&backend, org_id, sys_table_id::MAIL_DOMAIN, None).await?;
   Ok(rows.into_iter().any(|(_, payload)| {
     icode::decode::<MailDomainRecord>(&payload)
       .is_ok_and(|domain| domain.domain_id == domain_id)
@@ -1050,7 +1050,7 @@ async fn inheritable_base_id<B: KvStore + Clone + 'static>(
   }
   let mut found_explicit = false;
   for shard in &shards {
-    let rows = scan_raw(&backend, *shard, SysTableId::MAIL_CNAME_BASE, None).await?;
+    let rows = scan_raw(&backend, *shard, sys_table_id::MAIL_CNAME_BASE, None).await?;
     for (_, payload) in rows {
       let Ok(base) = icode::decode::<CnameBaseRecord>(&payload) else {
         continue;
@@ -1215,7 +1215,7 @@ async fn apply_dkim_transition<B: KvStore + Clone + 'static>(
     updated.retire_until_ms = 0;
     put_rec(session, identity.org_id.get(), &AnyRec::MailDkimKey(updated.clone())).await?;
     let backend = session.engine.kv_backend();
-    let table = table_def(SysTableId::MAIL_DKIM_KEY).ok_or_else(|| err("invalid sys table"))?;
+    let table = table_def(sys_table_id::MAIL_DKIM_KEY).ok_or_else(|| err("invalid sys table"))?;
     let tenant = TenantId::new(identity.org_id.get()).unwrap_or(TenantId::ROOT);
     let other_slot = 1 - updated.slot;
     let other_pk = KeyEncoder::new()
@@ -1239,7 +1239,7 @@ async fn apply_dkim_transition<B: KvStore + Clone + 'static>(
     put_rec(session, identity.org_id.get(), &AnyRec::MailDkimKey(updated.clone())).await?;
     if old.state == 2 {
       let backend = session.engine.kv_backend();
-      let table = table_def(SysTableId::MAIL_DKIM_KEY).ok_or_else(|| err("invalid sys table"))?;
+      let table = table_def(sys_table_id::MAIL_DKIM_KEY).ok_or_else(|| err("invalid sys table"))?;
       let tenant = TenantId::new(identity.org_id.get()).unwrap_or(TenantId::ROOT);
       let other_slot = 1 - updated.slot;
       let other_pk = KeyEncoder::new()

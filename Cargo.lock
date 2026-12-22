@@ -923,6 +923,7 @@ name = "anydb_tenant"
 version = "0.1.0"
 dependencies = [
  "anydb_spi_kv",
+ "anydb_spi_rel",
  "anydb_spi_tenant",
  "anydb_spi_type",
  "anydb_sys_table",
