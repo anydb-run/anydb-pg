@@ -17,7 +17,7 @@ pub(in super::super) struct FkBatchPrefetchReq<'a> {
 /// Missing parent keys are intentionally ignored here so row-order `CHECK`,
 /// `NOT NULL`, `UNIQUE`, and same-batch self-referencing rows behave identically
 /// to per-row validation.
-pub(in super::super) async fn prefetch_fk_batch<B: KvClient>(
+pub(in super::super) async fn prefetch_fk_batch<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   req: FkBatchPrefetchReq<'_>,
   txn: &mut SqlTxn<B>,
@@ -237,7 +237,7 @@ pub(in super::super) async fn prefetch_fk_batch<B: KvClient>(
 /// isolation level. Verified parent keys are cached for the active
 /// transaction in `bridge.fk_ref_cache` and invalidated on parent mutations or
 /// savepoint rollback.
-pub(in super::super) async fn validate_fk_li<B: KvClient>(
+pub(in super::super) async fn validate_fk_li<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
   fk_li: &[ForeignKey],
@@ -336,7 +336,7 @@ pub(in super::super) async fn validate_fk_li<B: KvClient>(
 /// When `exclude_handle` is `Some`, a self-referencing `DELETE` ignores the
 /// row being deleted itself so only independent referencing rows trigger a
 /// conflict.
-pub(in super::super) async fn ref_match<B: KvClient>(
+pub(in super::super) async fn ref_match<B: KvStore + Clone + 'static>(
   txn: &mut SqlTxn<B>,
   req: RefMatchReq<'_>,
 ) -> PgResult<Option<i64>> {
@@ -420,7 +420,7 @@ pub(in super::super) async fn ref_match<B: KvClient>(
 }
 
 /// Locks one referenced row with `KEY SHARE` and reports whether it exists.
-async fn lock_exists<B: KvClient>(
+async fn lock_exists<B: KvStore + Clone + 'static>(
   txn: &mut SqlTxn<B>,
   store: &TableStore,
   handle: &Handle,
@@ -479,7 +479,7 @@ pub(in super::super) fn fk_index_of<'a>(
 }
 
 /// Validates enum labels and NOT NULL for a table without CHECK or FK rules.
-pub(crate) fn validate_fast_update_row<B: KvClient>(
+pub(crate) fn validate_fast_update_row<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
   row: &[(ColId, OwnedDatum)],
@@ -494,7 +494,7 @@ pub(crate) fn validate_fast_update_row<B: KvClient>(
 ///
 /// `CASCADE`, `SET NULL`, `SET DEFAULT`, and `NO ACTION` run after the parent
 /// row mutation via [`super::cascade::apply_incoming_fk_li`].
-pub(in super::super) async fn validate_incoming_fk_li<B: KvClient>(
+pub(in super::super) async fn validate_incoming_fk_li<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   incoming_li: &[IncomingFk],
   cache: &mut [Option<ResolvedIncomingFk>],

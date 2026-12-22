@@ -10,7 +10,8 @@ use anydb_pg_repl::{
   PublishedRowFilter, Result, SslMode, SubscriberCfg, decode_inbound_row,
 };
 use anydb_pg_server::{Incoming, Listener};
-use hio::{current_net_core, time::timeout};
+use hio::current_net_core;
+use hio_exec::timeout;
 
 #[derive(Default)]
 struct NoopSink;

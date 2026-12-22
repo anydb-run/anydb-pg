@@ -1,11 +1,11 @@
 //! Database scope eviction, staleness marking and drop tombstones.
 
-use anydb_plugin_spi::PluginScope;
+use anydb_engine_spi::PluginScope;
 
 use super::*;
 use crate::tier2::view_trigger_rel_id;
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Active plugin generation of `(org_id, db_id)` observed in `db_state`.
   #[inline]
   pub fn db_plugin_gen(&self, org_id: OrgId, db_id: DatabaseId) -> u64 {

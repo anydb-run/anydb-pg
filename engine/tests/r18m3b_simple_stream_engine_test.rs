@@ -2,10 +2,9 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{
   DataRowFieldList, ExecOutput, SimpleStreamChunk, SimpleStreamStart, SqlSessionSpi,
 };
@@ -39,10 +38,14 @@ fn simple_stream_small_buffered_large_streamed_and_abort_clean() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default().validate()?;
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let keyspace = support::resolve_keyspace(&cluster, cfg.as_inner())?;
-    let backend = MockTiKvClient::new(cluster, keyspace);
-    let engine = Rc::new(EngineCtx::from_backend(backend, cfg.as_inner())?);
+    let backend = cluster.scoped(keyspace.clone());
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+      backend,
+      keyspace,
+      cfg.as_inner(),
+    )?);
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -187,10 +190,14 @@ fn simple_stream_runs_stats_opt_and_enforces_txn_guards() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default().validate()?;
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let keyspace = support::resolve_keyspace(&cluster, cfg.as_inner())?;
-    let backend = MockTiKvClient::new(cluster, keyspace);
-    let engine = Rc::new(EngineCtx::from_backend(backend, cfg.as_inner())?);
+    let backend = cluster.scoped(keyspace.clone());
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+      backend,
+      keyspace,
+      cfg.as_inner(),
+    )?);
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;

@@ -4,7 +4,7 @@ use anydb_catalog::TableKey;
 
 use super::*;
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Evicts one table from the catalog cache and the per-core store cache.
   ///
   /// DDL that persists a descriptor through the online executor must drop the
@@ -154,6 +154,7 @@ impl<B: KvClient> EngineCtx<B> {
   ) -> Result<u64> {
     let outcome = catalog_store::put_table_with_gc(
       &self.catalog.kv,
+      &self.store.keyspace,
       catalog_store::PutTableGcReq {
         meta,
         catalog_epoch: self.db_epoch(meta.org_id, meta.db_id).max(1),

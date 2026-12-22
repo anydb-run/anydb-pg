@@ -10,39 +10,38 @@ use anydb_fts::{
   GinConfig, GinKeySpace,
   gin::{DELTA_GEN_BITS, generation_of},
 };
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::MockCluster;
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
+use anydb_store::index_range;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use probe_store::ProbeStore;
 use simple::exec;
 
-use crate::{
-  simple,
-  support::{self, SimEngine},
-};
+use crate::{probe_store, simple, support};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn count_gen_delta_keys(
-  cluster: &MockCluster,
-  codec: &KeyspaceCodec,
+async fn count_gen_delta_keys<B: KvStore + Clone + 'static>(
+  backend: &B,
+  phys_table_id: i64,
+  index_id: i64,
   space: &GinKeySpace,
   expected_gen: u32,
-) -> usize {
-  let keyspace_prefix = codec.pack_key(&[]);
-  cluster
-    .key_li()
-    .into_iter()
-    .filter(|raw| {
-      let Some(user_key) = raw.strip_prefix(keyspace_prefix.as_slice()) else {
-        return false;
-      };
-      matches!(space.parse_delta(user_key), Ok((gen_val, ..)) if gen_val == expected_gen)
-    })
-    .count()
+) -> Result<usize, Box<dyn error::Error>> {
+  let (begin, end) = index_range(phys_table_id, index_id).to_kv_bounds();
+  let pair_li = backend
+    .scan(&KeyRange::forward(begin, end, 10_000), None, None)
+    .await?;
+  Ok(
+    pair_li
+      .into_iter()
+      .filter(|pair| matches!(space.parse_delta(&pair.key), Ok((gen_val, ..)) if gen_val == expected_gen))
+      .count(),
+  )
 }
 
 #[test]
@@ -50,9 +49,10 @@ fn gin_insert_delete_and_copy_use_pd_tso_generations() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let engine = Rc::new(support::mock_engine(&cfg)?);
-    let cluster = engine.sim_cluster().ok_or("missing sim cluster")?;
+    let cluster = MockKvCluster::new();
     let codec = support::resolve_keyspace(&cluster, &cfg)?;
+    let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(store, codec, &cfg)?);
     let (org, db, role) = engine
       .seed("gin_tso_org", "gin_tso_db", "gin_user", TimeoutCeiling::default())
       .await?;
@@ -82,20 +82,22 @@ fn gin_insert_delete_and_copy_use_pd_tso_generations() -> TestResult {
 
     let initial_tso = engine.probe().tso.tso().await?;
     let gen0 = generation_of(tso_physical_ms(initial_tso));
-    assert_eq!(gen0, 0, "MockCluster starts near 1_000_000 ms (generation 0)");
+    assert_eq!(gen0, 0, "MemKvStore starts at generation 0");
 
     exec(
       &mut sess,
       "INSERT INTO docs VALUES (1, 'alpha beta'), (2, 'gamma delta');",
     )
     .await?;
+    let idx_i64 = i64::try_from(index_id)?;
     assert!(
-      count_gen_delta_keys(&cluster, &codec, &gin_space, gen0) > 0,
-      "initial GIN insert must stamp PD TSO generation {gen0}, not local wall clock"
+      count_gen_delta_keys(&engine.kv_backend(), phys_table_id, idx_i64, &gin_space, gen0).await?
+        > 0,
+      "initial GIN insert must stamp TSO generation {gen0}, not local wall clock"
     );
 
-    // Advance PD TSO by two delta generations without sleeping or changing wall time.
-    cluster.advance_physical_ms(2 << DELTA_GEN_BITS);
+    // Advance physical TSO by two delta generations without sleeping or changing wall time.
+    metric.ts_offset_ms.set(2 << DELTA_GEN_BITS);
     let next_tso = engine.probe().tso.tso().await?;
     let gen2 = generation_of(tso_physical_ms(next_tso));
     assert!(gen2 >= gen0 + 2);
@@ -128,7 +130,8 @@ fn gin_insert_delete_and_copy_use_pd_tso_generations() -> TestResult {
     .await?;
 
     assert!(
-      count_gen_delta_keys(&cluster, &codec, &gin_space, gen2) > 0,
+      count_gen_delta_keys(&engine.kv_backend(), phys_table_id, idx_i64, &gin_space, gen2).await?
+        > 0,
       "post-advance delete/copy/sp commit must stamp generation {gen2}"
     );
 

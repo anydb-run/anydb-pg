@@ -35,8 +35,8 @@ anydb_org.workspace = true
 bigdecimal.workspace = true
 phf = { workspace = true, features = ["macros"] }
 thiserror.workspace = true
-hio = { workspace = true, features = ["sync"] }
 jiff.workspace = true
+hio_sync.workspace = true
 
 [dev-dependencies]
 anydb_pg_binder.workspace = true

@@ -5,7 +5,7 @@ use std::error;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, Tso};
 use anydb_cdc::InvalidationKey;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{EngineCtx, RuntimeInvalidation};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -14,12 +14,16 @@ mod support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn make_engine() -> Result<EngineCtx<MockTiKvClient>, Box<dyn error::Error>> {
-  let cluster = MockCluster::new();
+fn make_engine() -> Result<EngineCtx<ScopedMemKvStore>, Box<dyn error::Error>> {
+  let cluster = MockKvCluster::new();
   let cfg = AnyDbConfig::default().validate()?;
   let keyspace = support::resolve_keyspace(&cluster, cfg.as_inner())?;
-  let client = MockTiKvClient::new(cluster, keyspace);
-  Ok(EngineCtx::from_backend(client, cfg.as_inner())?)
+  let client = cluster.scoped(keyspace.clone());
+  Ok(EngineCtx::from_backend_with_keyspace(
+    client,
+    keyspace,
+    cfg.as_inner(),
+  )?)
 }
 
 fn test_budget() -> TimeoutBudget {

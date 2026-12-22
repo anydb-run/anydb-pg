@@ -6,14 +6,13 @@ use anydb_base::{
   DatabaseId, EngineKind, KeyRange, KeyspaceSlot, OrgId, RawUsageDelta, TimeoutBudget, UserId,
   tso_physical_ms,
 };
-use anydb_catalog::{IndexMeta, TableMeta};
+use anydb_catalog::{IndexMeta, TableMeta, tso_to_hlc_u64};
 use anydb_ddl::{GcQueue, GcRange, GcTask};
 use anydb_engine_spi::SessionIdentity;
 use anydb_index::index_prefix;
-use anydb_kv::{KvClient, ReadMode, ScanReq};
+use anydb_kv_spi::{KeyRange as SpiKeyRange, KvStore};
 use anydb_store::{row_prefix, sidecar_object_byte};
 use anydb_usage::HOUR_MS;
-use hipstr::LocalHipStr;
 
 use super::*;
 
@@ -54,7 +53,7 @@ struct UsageTaskReq<'a> {
   budget: TimeoutBudget,
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Records the encoded entry bytes newly written by an online index backfill.
   pub(crate) fn record_index_backfill_storage_usage(
     &self,
@@ -276,7 +275,7 @@ impl<B: KvClient> EngineCtx<B> {
     if commit_ts > 0 {
       Ok(commit_ts.saturating_sub(1))
     } else {
-      Ok(self.kv_backend().tso().await?)
+      Ok(self.store.tso.tso().await?)
     }
   }
 
@@ -314,25 +313,18 @@ impl<B: KvClient> EngineCtx<B> {
       *page_left = page_left.saturating_sub(1);
       let page = self
         .kv_backend()
-        .scan(ScanReq {
-          begin: cursor.clone(),
-          end: end.clone(),
-          limit: SYNC_USAGE_PAGE_SIZE,
-          ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: LocalHipStr::from("internal_usage"),
-          budget,
-          now: Instant::now(),
-        })
+        .scan(
+          &SpiKeyRange::forward(cursor.clone(), end.clone(), SYNC_USAGE_PAGE_SIZE as usize),
+          Some(tso_to_hlc_u64(ts)),
+          budget.effective_deadline(),
+        )
         .await?;
-      let Some((last_key, _)) = page.last() else {
+      let Some(last) = page.last() else {
         return Ok((total, None));
       };
-      let last_key = last_key.clone();
-      for (key, value) in page {
-        total = total.saturating_add(sidecar_object_byte(&key, &value));
+      let last_key = last.key.clone();
+      for pair in page {
+        total = total.saturating_add(sidecar_object_byte(&pair.key, &pair.val));
       }
       let Some(next) = range.next_page_cursor(&cursor, &last_key) else {
         return Ok((total, None));
@@ -354,7 +346,7 @@ impl<B: KvClient> EngineCtx<B> {
     if range_li.is_empty() {
       return Ok(());
     }
-    let task_id = self.kv_backend().tso().await?;
+    let task_id = self.store.tso.tso().await?;
     let at_hour = tso_physical_ms(commit_ts) / HOUR_MS;
     let mut task = GcTask::usage(anydb_ddl::GcTaskCtx {
       task_id,
@@ -369,12 +361,11 @@ impl<B: KvClient> EngineCtx<B> {
     // Accounting scans the pre-drop snapshot and never destroys data, so it
     // can run before the table's real GC task becomes safe-point eligible.
     task.drop_ts = 1;
-    task.stamp_keyspace(
-      self.kv_backend().keyspace(),
-      KeyspaceSlot::Engine(EngineKind::Pg),
-    );
+    task.stamp_keyspace(&self.store.keyspace, KeyspaceSlot::Engine(EngineKind::Pg));
     let backend = self.kv_backend();
-    GcQueue::new().persist(&backend, &task, budget).await?;
+    GcQueue::new()
+      .persist(&self.store.keyspace, &backend, &task, budget)
+      .await?;
     Ok(())
   }
 }

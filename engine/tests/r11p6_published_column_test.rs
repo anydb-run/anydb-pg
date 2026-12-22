@@ -7,9 +7,8 @@
 use core::time::Duration;
 use std::{cell::RefCell, error, io, net::Ipv4Addr, rc::Rc, time::Instant};
 
-use anydb_base::{KeyspaceId, TimeoutBudget, TimeoutCeiling};
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx,
   auth::auth_lookup,
@@ -18,12 +17,12 @@ use anydb_pg_engine::{
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_pg_server::{Incoming, Listener};
 use anydb_runtime::AnyDbConfig;
-use hio::time::sleep;
+use hio_exec::sleep;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type TestOutcome<T> = Result<T, Box<dyn error::Error>>;
-type EngineHandle = Rc<EngineCtx<MockTiKvClient>>;
+type EngineHandle = Rc<EngineCtx<ScopedMemKvStore>>;
 type FrameMsg = (u8, Vec<u8>);
 
 const SLOT: &str = "r11p6_slot";
@@ -395,7 +394,7 @@ async fn serve(listener: Listener, state: Rc<RefCell<ServerState>>) -> io::Resul
 }
 
 async fn run_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> TestOutcome<Vec<Vec<Option<Vec<u8>>>>> {
   let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
@@ -429,22 +428,18 @@ fn cell_txt(row: &[Option<Vec<u8>>], idx: usize) -> String {
 
 fn build_engine() -> TestOutcome<EngineHandle> {
   let cfg = AnyDbConfig::default();
-  let cluster = MockCluster::new();
+  let cluster = MockKvCluster::new();
   let keyspace = match cluster.codec(&cfg.keyspace) {
     Ok(codec) => codec,
-    Err(_) => {
-      let meta = cluster.add_keyspace(&cfg.keyspace);
-      let raw = meta.id.ok_or("simulator keyspace has no id")?;
-      let id = KeyspaceId::new(raw.min(0x00FF_FFFF)).map_err(|err| err.to_string())?;
-      KeyspaceCodec::new(id, &meta.name)
-    }
+    Err(_) => cluster.register_keyspace(&cfg.keyspace)?,
   };
-  let engine = EngineCtx::from_backend(MockTiKvClient::new(cluster.clone(), keyspace), &cfg)?;
+  let engine =
+    EngineCtx::from_backend_with_keyspace(cluster.scoped(keyspace.clone()), keyspace, &cfg)?;
   Ok(Rc::new(engine))
 }
 
 async fn load_sync_state(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   key: &[u8],
 ) -> TestOutcome<Option<SubscriptionSyncState>> {
   let raw = engine
@@ -461,7 +456,7 @@ async fn prepare_subscription(
   scenario: Scenario,
 ) -> TestOutcome<(
   EngineHandle,
-  EmbedSqlSession<MockTiKvClient>,
+  EmbedSqlSession<ScopedMemKvStore>,
   Rc<RefCell<ServerState>>,
   Vec<u8>,
 )> {
@@ -520,7 +515,7 @@ async fn prepare_subscription(
 }
 
 async fn wait_ready(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   state: &Rc<RefCell<ServerState>>,
   sync_key: &[u8],
 ) -> TestOutcome<()> {

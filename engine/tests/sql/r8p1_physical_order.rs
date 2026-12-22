@@ -3,7 +3,7 @@
 
 use core::cmp::Ordering;
 
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::EmbedSqlSession;
 use hio::MockRuntime;
 use pl_sql::exec_all as exec;
@@ -15,12 +15,12 @@ type TestResult = Result<(), String>;
 type PermRow = (i64, Option<i64>);
 type PermSet = [PermRow; 4];
 
-async fn build() -> Result<EmbedSqlSession<MockTiKvClient>, String> {
+async fn build() -> Result<EmbedSqlSession<ScopedMemKvStore>, String> {
   review::build("r8p1", "r8p1_db").await
 }
 
 async fn explain(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<String, String> {
   let rows = row_li(session, sql).await?;
@@ -41,7 +41,7 @@ fn ids(rows: Vec<Vec<Option<String>>>) -> Vec<String> {
 }
 
 async fn run(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<String>, String> {
   Ok(ids(row_li(session, sql).await?))

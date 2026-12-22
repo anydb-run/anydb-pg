@@ -1,20 +1,20 @@
 //! Ordered CDC invalidation delivery across independent nodes.
 //!
-//! Two `EngineCtx<MockTiKvClient>` nodes share only the TiKV mock cluster. The Infra core polls
+//! Two `EngineCtx<ScopedMemKvStore>` nodes share only the mock cluster. The Infra core polls
 //! the committed stream through `engine/cdc`, projects each change onto the
 //! worker invalidation families, and the second node applies the drained events
 //! without any node-to-node RPC.
 
 use std::{error, rc::Rc};
 
-use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, TiKvAutoIdStore};
+use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, KvAutoIdStore};
 use anydb_base::{
   ColId, DatabaseId, EngineKind, Error, OrgId, RoleId, RoleScope, SchemaId, SqlType, TableId,
   TierPolicy, TimeoutBudget, TimeoutCeiling, Tso, now_ms,
 };
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableKey};
 use anydb_cdc::{InvalidationKey, WatchPayload};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_net::CancelRegistry;
 use anydb_pg_engine::{
   AnyDbBuilder, EmbedSqlSession, RuntimeInvalidation, auth::auth_lookup, cluster::LocalAbortHook,
@@ -70,7 +70,7 @@ fn partition_table(
 }
 
 async fn lookup(
-  auth: &anydb_pg_engine::PgOrgAuth<MockTiKvClient>,
+  auth: &anydb_pg_engine::PgOrgAuth<ScopedMemKvStore>,
   role: &str,
   database: &str,
   org: &str,
@@ -105,7 +105,7 @@ async fn bind_disabled_user_session(
 ) -> Result<
   (
     anydb_base::UserId,
-    anydb_pg_engine::EmbedSqlSession<MockTiKvClient>,
+    anydb_pg_engine::EmbedSqlSession<ScopedMemKvStore>,
   ),
   Box<dyn error::Error>,
 > {

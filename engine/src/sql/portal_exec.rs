@@ -1,7 +1,7 @@
 //! Extended-query portal execution.
 
 use anydb_base::DatabaseId;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{
   portal_stream::StreamPull,
@@ -38,7 +38,7 @@ struct PortalColMeta<'a> {
   tymod_li: &'a mut Rc<Vec<i32>>,
 }
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   pub(super) async fn abort_if_in_txn<T>(&mut self, res: PgResult<T>) -> PgResult<T> {
     if res.is_err() && self.txn.state == TransactionStatus::InTransaction {
       let _ = pinned(|| self.abort_statement()).await;
@@ -624,7 +624,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
   }
 }
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Runs one extended-protocol portal under the statement budget.
   pub(super) async fn execute_portal<'s>(
     &'s mut self,

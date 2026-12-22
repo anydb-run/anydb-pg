@@ -93,7 +93,7 @@ struct SnapshotReg {
   start_ts: u64,
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Returns the durable incarnation generation of this node for the process.
   ///
   /// The generation is bumped once at process initialization and cached locally
@@ -513,7 +513,7 @@ struct AdvisoryScope {
   budget: TimeoutBudget,
 }
 
-impl<B: KvClient> EngineHooks for EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineHooks for EngineCtx<B> {
   type Advisory = EngineAdvisoryCall<B>;
   type Refill = EngineSequenceRefill<B>;
 
@@ -555,7 +555,7 @@ impl<B: KvClient> EngineHooks for EngineCtx<B> {
 
 /// Lease-store callback of one session, monomorphized into the system host.
 #[derive(Clone)]
-pub(crate) struct EngineAdvisoryCall<B: KvClient> {
+pub(crate) struct EngineAdvisoryCall<B: KvStore + Clone + 'static> {
   manager: Rc<AdvisoryLockManager<B>>,
   wake: Rc<MeshLockWake>,
   activity: Rc<Notify>,
@@ -563,7 +563,7 @@ pub(crate) struct EngineAdvisoryCall<B: KvClient> {
   scope: AdvisoryScope,
 }
 
-impl<B: KvClient> AdvisoryCall for EngineAdvisoryCall<B> {
+impl<B: KvStore + Clone + 'static> AdvisoryCall for EngineAdvisoryCall<B> {
   async fn call(&self, op: AdvisoryOp) -> SysResult<AdvisoryReply> {
     run_advisory(
       &self.manager,
@@ -579,12 +579,12 @@ impl<B: KvClient> AdvisoryCall for EngineAdvisoryCall<B> {
 
 /// Sequence reservation callback of one session.
 #[derive(Clone)]
-pub(crate) struct EngineSequenceRefill<B: KvClient> {
+pub(crate) struct EngineSequenceRefill<B: KvStore + Clone + 'static> {
   runtime: SequenceRuntime<B>,
   budget: TimeoutBudget,
 }
 
-impl<B: KvClient> SequenceRefill for EngineSequenceRefill<B> {
+impl<B: KvStore + Clone + 'static> SequenceRefill for EngineSequenceRefill<B> {
   async fn refill(&self) -> SysResult<()> {
     self
       .runtime
@@ -599,7 +599,7 @@ fn sequence_error(err: Error) -> SysviewError {
   match err {
     Error::Catalog(inner) => SysviewError::Catalog(*inner),
     Error::Kv(inner) => SysviewError::Backend {
-      sqlstate: inner.sqlstate(),
+      sqlstate: anydb_cdc::kv_err_sqlstate(&inner),
       message: inner.to_string(),
     },
     Error::Store(inner) => SysviewError::Backend {
@@ -618,7 +618,7 @@ fn sequence_error(err: Error) -> SysviewError {
 }
 
 /// Executes one parked advisory request against the unified lock manager.
-async fn run_advisory<B: KvClient>(
+async fn run_advisory<B: KvStore + Clone + 'static>(
   manager: &AdvisoryLockManager<B>,
   wake: &MeshLockWake,
   activity: &Notify,

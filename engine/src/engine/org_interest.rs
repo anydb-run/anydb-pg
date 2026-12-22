@@ -10,7 +10,7 @@
 use anydb_base::{OrgId, Tso};
 use anydb_catalog::CatalogInvalidation;
 use anydb_org::OrgInvalidation;
-use hio::chan::{TrySendErr, oneshot};
+use hio_chan::{TrySendErr, oneshot};
 use ihash::{HashMap, HashSet};
 
 use super::*;
@@ -45,18 +45,18 @@ struct OrgInterestReporter {
 }
 
 /// Decrements the in-flight cold-load counter on every exit path.
-pub(crate) struct OrgInterestLoadGuard<'a, B: KvClient> {
+pub(crate) struct OrgInterestLoadGuard<'a, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   org_id: OrgId,
 }
 
-impl<B: KvClient> Drop for OrgInterestLoadGuard<'_, B> {
+impl<B: KvStore + Clone + 'static> Drop for OrgInterestLoadGuard<'_, B> {
   fn drop(&mut self) {
     self.engine.finish_org_load(self.org_id);
   }
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Installs the worker-to-Infra report sender used for interest registration.
   pub(crate) fn set_org_interest_tx(&self, core_idx: usize, tx: CoreReportTx) {
     self.inval.org_interest.borrow_mut().reporter = Some(OrgInterestReporter { core_idx, tx });

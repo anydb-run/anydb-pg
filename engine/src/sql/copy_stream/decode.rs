@@ -7,20 +7,14 @@ impl CopyInDecoder {
   /// large stream flows through bounded batches instead of being rejected.
   pub(crate) fn new(spec: CopyInSpec, work_mem: usize, owns_txn: bool) -> Self {
     let CopyInSpec { col_ty_li, config } = spec;
-    let format = config.format;
-    let delimiter = config.delimiter;
-    let quote = config.quote;
-    let escape = config.escape;
+    let tail_scan = CopyParser::record_scanner(&config);
     let raw_cap = work_mem.max(1);
     Self {
       parser: CopyParser::owned(config, col_ty_li),
-      format,
-      delimiter,
-      quote,
-      escape,
       tail: Vec::new(),
       tail_head: 0,
-      tail_scan: RecordScan::start(0),
+      tail_scan,
+      tail_pos: 0,
       bin_buf: Vec::new(),
       bin_head: 0,
       binary_header_done: false,
@@ -85,7 +79,7 @@ impl CopyInDecoder {
 
   /// Unparsed raw bytes currently retained by the active format buffer.
   pub(super) fn raw_len(&self) -> usize {
-    if self.format == CopyFormat::Binary {
+    if self.tail_scan.is_none() {
       self.bin_buf.len().saturating_sub(self.bin_head)
     } else {
       self.tail.len().saturating_sub(self.tail_head)
@@ -114,7 +108,7 @@ impl CopyInDecoder {
   /// record larger than `work_mem` fails the stream immediately. A record
   /// larger than the batch target but within `work_mem` becomes its own batch.
   pub(crate) fn push_data(&mut self, data: &[u8]) -> PgResult<usize> {
-    if self.error.is_some() {
+    if self.error.is_some() || self.parser.ended() {
       return Ok(data.len());
     }
     if self.binary_trailer_done {
@@ -127,7 +121,7 @@ impl CopyInDecoder {
       return Ok(0);
     }
     self.decode_pending()?;
-    if self.error.is_some() {
+    if self.error.is_some() || self.parser.ended() {
       return Ok(data.len());
     }
     if self.pending_full() {
@@ -136,11 +130,7 @@ impl CopyInDecoder {
     if data.is_empty() {
       return Ok(0);
     }
-    let raw_len = if self.format == CopyFormat::Binary {
-      self.bin_buf.len().saturating_sub(self.bin_head)
-    } else {
-      self.tail.len().saturating_sub(self.tail_head)
-    };
+    let raw_len = self.raw_len();
     // One combined budget covers the raw tail and the decoded pending rows.
     let room = self
       .raw_cap
@@ -157,14 +147,14 @@ impl CopyInDecoder {
     let Some(chunk) = data.get(..take) else {
       return Ok(0);
     };
-    if self.format == CopyFormat::Binary {
+    if self.tail_scan.is_none() {
       self.bin_buf.extend_from_slice(chunk);
     } else {
       self.tail.extend_from_slice(chunk);
     }
     self.decode_pending()?;
     self.observe_buffer();
-    if self.error.is_some() {
+    if self.error.is_some() || self.parser.ended() {
       return Ok(data.len());
     }
     Ok(take)
@@ -208,7 +198,7 @@ impl CopyInDecoder {
 
   /// Finalizes the raw tail after every decoded batch was delivered.
   pub(crate) fn take_final_row_li(&mut self) -> PgResult<Vec<DataRow>> {
-    if self.format == CopyFormat::Binary {
+    if self.tail_scan.is_none() {
       if self.binary_trailer_done && self.bin_buf.len() > self.bin_head {
         self.bin_buf.clear();
         self.bin_head = 0;
@@ -232,16 +222,12 @@ impl CopyInDecoder {
       let row_byte = decoded_row_byte(&row);
       byte = byte.saturating_add(row_byte);
       if row_byte > self.raw_cap || byte > self.raw_cap {
-        self.tail.clear();
-        self.tail_head = 0;
-        self.tail_scan = RecordScan::start(0);
+        self.clear_tail();
         return Err(cap_diag());
       }
       out.push(row);
     }
-    self.tail.clear();
-    self.tail_head = 0;
-    self.tail_scan = RecordScan::start(0);
+    self.clear_tail();
     if !out.is_empty() {
       self.observe_batch(out.len(), byte);
     }
@@ -259,7 +245,7 @@ impl CopyInDecoder {
     if self.error.is_some() || self.pending_full() || self.flush_requested {
       return Ok(());
     }
-    if self.format == CopyFormat::Binary {
+    if self.tail_scan.is_none() {
       self.decode_binary_batch()
     } else {
       self.decode_text_batch()
@@ -281,9 +267,7 @@ impl CopyInDecoder {
 
   /// Drops every decoded and raw staging buffer.
   pub(super) fn clear_staging(&mut self) {
-    self.tail.clear();
-    self.tail_head = 0;
-    self.tail_scan = RecordScan::start(0);
+    self.clear_tail();
     self.bin_buf.clear();
     self.bin_head = 0;
     self.binary_trailer_done = false;

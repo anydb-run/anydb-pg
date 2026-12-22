@@ -8,9 +8,8 @@
 use core::mem::take;
 use std::borrow::Cow;
 
-use anydb_base::{SqlType, tso_physical_ms};
+use anydb_base::{PgDiag, SqlType, tso_physical_ms};
 use anydb_engine_spi::SessionIdentity;
-use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{
   FieldDescription, FormatCode, PgOutputVersion, PgResult, ReplHandlerSpi, ReplOutcome,
 };

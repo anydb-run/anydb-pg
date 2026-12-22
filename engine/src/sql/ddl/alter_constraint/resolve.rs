@@ -58,7 +58,7 @@ pub(super) fn default_col_constraint_name(
   }
 }
 
-pub(in crate::sql::ddl) fn resolve_constraint_name<B: KvClient>(
+pub(in crate::sql::ddl) fn resolve_constraint_name<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   meta: &TableMeta,
@@ -108,7 +108,7 @@ pub(in crate::sql::ddl) fn resolve_constraint_name<B: KvClient>(
   }
 }
 
-pub(super) fn relation_or_index_exists<B: KvClient>(
+pub(super) fn relation_or_index_exists<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   meta: &TableMeta,
@@ -144,7 +144,7 @@ pub(super) fn relation_or_index_exists<B: KvClient>(
   })
 }
 
-pub(in crate::sql::ddl) async fn alloc_parent_index_id<B: KvClient>(
+pub(in crate::sql::ddl) async fn alloc_parent_index_id<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   meta: &TableMeta,
@@ -164,7 +164,7 @@ pub(in crate::sql::ddl) async fn alloc_parent_index_id<B: KvClient>(
   Ok((IndexId::new(id), raw_oid))
 }
 
-pub(super) fn collect_target_meta_li<B: KvClient>(
+pub(super) fn collect_target_meta_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   table_meta: &TableMeta,
@@ -198,7 +198,7 @@ pub(super) fn collect_target_meta_li<B: KvClient>(
   out_li
 }
 
-pub(in crate::sql::ddl) async fn scan_rows_with_ctx<B: KvClient>(
+pub(in crate::sql::ddl) async fn scan_rows_with_ctx<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   bridge: Option<&BridgeCtx<'_, B>>,
   store: &TableStore,

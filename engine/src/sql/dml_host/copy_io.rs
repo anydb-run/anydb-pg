@@ -8,14 +8,14 @@ use core::{
 use anydb_base::tso_physical_ms;
 use anydb_catalog::SchemaFence;
 use anydb_exec::{
-  BeforeOutcome, ConflictSpec, CopyCfg, CopyFormat, CopyFromExec, CopyToExec, DeferredAutoId,
-  DmlHostSpi, IndexHandle, PartitionTarget, PhysExec, Result as ExecResult, ScanExec,
-  TableScanExec, ValuesExec,
+  BeforeOutcome, ConflictSpec, CopyCfg, CopyFromExec, CopyToExec, DeferredAutoId, DmlHostSpi,
+  IndexHandle, PartitionTarget, PhysExec, Result as ExecResult, ScanExec, TableScanExec,
+  ValuesExec,
 };
-use anydb_fts::TiKvGinStore;
-use anydb_kv::KvClient;
+use anydb_fts::KvGinStore;
+use anydb_kv_spi::KvStore;
 use anydb_pg_err::SQLSTATE_QUERY_CANCELED;
-use anydb_plan::ir::CopyConfig;
+use anydb_plan::ir::CopyFormat;
 use hio::{Either, select};
 
 use super::{
@@ -34,7 +34,7 @@ mod in_host;
 
 use in_host::CopyInBatchHost;
 
-pub(super) async fn run_copy<B: KvClient>(
+pub(super) async fn run_copy<B: KvStore + Clone + 'static>(
   ctx: &DmlExecCtx<'_, B>,
   copy: &CopyNode,
 ) -> PgResult<DmlOut<B>> {
@@ -147,7 +147,7 @@ pub(super) async fn run_copy<B: KvClient>(
       },
       stream: CopyOutStream::new(
         exec,
-        copy.config.clone(),
+        &copy.config,
         !bridge.explicit_txn,
         Rc::clone(&bridge.effect),
       ),
@@ -155,7 +155,7 @@ pub(super) async fn run_copy<B: KvClient>(
   })
 }
 
-fn table_scan_exec<B: KvClient>(
+fn table_scan_exec<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
   projection: &[ColId],
@@ -182,60 +182,8 @@ fn table_scan_exec<B: KvClient>(
   Ok(PhysExec::Scan(Box::new(ScanExec::Table(scan))))
 }
 
-/// Splits one `COPY TO` payload into one frame per record.
-pub(crate) fn split_record_li(
-  payload: &[u8],
-  format: CopyFormat,
-  config: &CopyConfig,
-) -> Vec<Vec<u8>> {
-  let mut out = Vec::new();
-  let mut start = 0_usize;
-  let mut quoted = false;
-  let quote = config.quote;
-  let escape = config.escape;
-  let mut idx = 0_usize;
-  while let Some(&byte) = payload.get(idx) {
-    if format == CopyFormat::Csv {
-      if quoted {
-        if byte == escape && escape != quote {
-          if let Some(&next) = payload.get(idx + 1)
-            && (next == quote || next == escape)
-          {
-            idx += 2;
-            continue;
-          }
-        } else if byte == quote {
-          if escape == quote
-            && let Some(&next) = payload.get(idx + 1)
-            && next == quote
-          {
-            idx += 2;
-            continue;
-          }
-          quoted = false;
-        }
-      } else if byte == quote {
-        quoted = true;
-      } else if byte == b'\n' {
-        let end = idx.saturating_add(1);
-        out.push(payload[start..end].to_vec());
-        start = end;
-      }
-    } else if byte == b'\n' {
-      let end = idx.saturating_add(1);
-      out.push(payload[start..end].to_vec());
-      start = end;
-    }
-    idx += 1;
-  }
-  if start < payload.len() {
-    out.push(payload[start..].to_vec());
-  }
-  out
-}
-
 /// Streaming `COPY FROM STDIN` insert runner shared by every batch.
-struct CopyInRunner<'a, B: KvClient> {
+struct CopyInRunner<'a, B: KvStore + Clone + 'static> {
   bridge: &'a BridgeCtx<'a, B>,
   table: TableMeta,
   full: Vec<ColId>,
@@ -248,7 +196,7 @@ struct CopyInRunner<'a, B: KvClient> {
   staged_limit: usize,
 }
 
-impl<'a, B: KvClient> CopyInRunner<'a, B> {
+impl<'a, B: KvStore + Clone + 'static> CopyInRunner<'a, B> {
   async fn new(bridge: &'a BridgeCtx<'a, B>, payload: &CopyInPayload) -> PgResult<Self> {
     let table = bridge.table_meta(payload.table_id)?;
     // A concurrent descriptor change between the COPY statement and its data
@@ -421,7 +369,7 @@ impl<'a, B: KvClient> CopyInRunner<'a, B> {
   }
 }
 
-async fn flush_gin_pending<B: KvClient>(bridge: &BridgeCtx<'_, B>) -> PgResult<bool> {
+async fn flush_gin_pending<B: KvStore + Clone + 'static>(bridge: &BridgeCtx<'_, B>) -> PgResult<bool> {
   let op_li = bridge.gin_pending.borrow_mut().take();
   if op_li.is_empty() {
     return Ok(false);
@@ -453,7 +401,7 @@ async fn flush_gin_pending<B: KvClient>(bridge: &BridgeCtx<'_, B>) -> PgResult<b
   for table_id in table_id_li {
     bridge.engine.track_gin_sidecars(&mut txn, table_id);
   }
-  let mut store = TiKvGinStore::new(&mut *txn);
+  let mut store = KvGinStore::new(&mut *txn);
   bridge
     .engine
     .tier2
@@ -463,7 +411,7 @@ async fn flush_gin_pending<B: KvClient>(bridge: &BridgeCtx<'_, B>) -> PgResult<b
   Ok(true)
 }
 
-fn check_side_effect_limit<B: KvClient>(bridge: &BridgeCtx<'_, B>) -> PgResult<()> {
+fn check_side_effect_limit<B: KvStore + Clone + 'static>(bridge: &BridgeCtx<'_, B>) -> PgResult<()> {
   let limit = bridge.engine.runtime.work_mem.max(1);
   let notify_byte = bridge
     .effect
@@ -500,7 +448,7 @@ fn staging_diag() -> Box<PgDiag> {
 }
 
 /// Consumes decoded batches of one `COPY FROM STDIN` stream until `Finish`.
-pub(crate) async fn run_copy_from<'a, B: KvClient>(
+pub(crate) async fn run_copy_from<'a, B: KvStore + Clone + 'static>(
   bridge: &'a BridgeCtx<'a, B>,
   payload: &CopyInPayload,
   mailbox: Rc<CopyInMailbox>,
@@ -552,7 +500,7 @@ pub(crate) async fn run_copy_from<'a, B: KvClient>(
   }
 }
 
-async fn race_worker<B: KvClient, T, F>(bridge: &BridgeCtx<'_, B>, future: F) -> PgResult<T>
+async fn race_worker<B: KvStore + Clone + 'static, T, F>(bridge: &BridgeCtx<'_, B>, future: F) -> PgResult<T>
 where
   F: Future<Output = PgResult<T>>,
 {

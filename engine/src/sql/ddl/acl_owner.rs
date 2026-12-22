@@ -2,7 +2,7 @@
 //! re-exports of role-wide `REASSIGN OWNED` / `DROP OWNED` helpers.
 
 use anydb_base::EngineKind;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_org::RoleMember;
 use anydb_pg_parser::{GrantFamily, GrantObject, GrantStmt};
 
@@ -31,7 +31,7 @@ pub(super) const PRIV_TYPE_USAGE_DEFAULT: u16 = PRIV_TYPE_USAGE;
 
 /// Executes `GRANT` or `REVOKE` statements for role memberships, database
 /// `CONNECT` scope, schemas, tables, sequences, and routines.
-pub(super) async fn exec_grant_stmt<B: KvClient>(
+pub(super) async fn exec_grant_stmt<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   grant: &GrantStmt,
 ) -> PgResult<&'static str> {
@@ -163,7 +163,7 @@ pub(super) async fn exec_grant_stmt<B: KvClient>(
 ///
 /// An unqualified overload set that cannot be ranked is rejected with `42725`
 /// instead of granting an arbitrary candidate.
-fn resolve_grant_target_routine_li<B: KvClient>(
+fn resolve_grant_target_routine_li<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   grant: &GrantStmt,
 ) -> PgResult<Vec<String>> {
@@ -228,7 +228,7 @@ fn resolve_grant_target_routine_li<B: KvClient>(
 }
 
 /// Resolves grantee role names (including `PUBLIC`) into `RoleId` values.
-pub(super) async fn resolve_grant_target_li_roles<B: KvClient>(
+pub(super) async fn resolve_grant_target_li_roles<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   role_li: &[String],
@@ -303,7 +303,7 @@ pub(super) fn build_acl_delta_li(
 
 /// Executes `GRANT`/`REVOKE ... ON DATABASE ...` with persisted multi-database
 /// `ObjAclKind::Database` ACLs.
-async fn exec_database_grant<B: KvClient>(
+async fn exec_database_grant<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   grant: &GrantStmt,
   role_li: &[String],
@@ -440,7 +440,7 @@ pub(super) fn parse_priv_bitmap(priv_li: &[String], map: fn(&str) -> Option<u16>
   Ok(bits)
 }
 
-pub(super) async fn resolve_owner_target<B: KvClient>(
+pub(super) async fn resolve_owner_target<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   target: &str,
@@ -449,7 +449,7 @@ pub(super) async fn resolve_owner_target<B: KvClient>(
   resolve_role_by_name_or_session(engine, auth, target, budget).await
 }
 
-pub(super) async fn resolve_role_by_name_or_session<B: KvClient>(
+pub(super) async fn resolve_role_by_name_or_session<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   target: &str,

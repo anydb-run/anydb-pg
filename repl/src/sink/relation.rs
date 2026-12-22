@@ -6,9 +6,8 @@
 
 use std::rc::Rc;
 
-use anydb_base::{ColId, SqlType};
+use anydb_base::{ColId, OidMap, SqlType};
 use anydb_catalog::{ColumnMeta, GeneratedKind, TableMeta};
-use anydb_pg_err::OidMap;
 
 use crate::{
   backend::{MetaEvent, in_scope},

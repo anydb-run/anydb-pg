@@ -1,17 +1,17 @@
 //! Regression tests for hot-path future sizes and fast-select optimizations.
 
 use core::mem::size_of_val;
-use std::{error, rc::Rc, time::Instant};
+use std::{error, time::Instant};
 
-use anydb_base::{KeyspaceId, TimeoutBudget, TimeoutCeiling, Tso};
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgResult, SqlSessionSpi};
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::AnyDbConfig;
 use anydb_runtime_mock::MockCdcFeed;
-use hio::{MockRuntime, sync::AbortSource};
+use hio::MockRuntime;
+use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -41,19 +41,17 @@ fn row_text_li(out: ExecOutput<'_>) -> Vec<Vec<Option<String>>> {
 
 async fn setup_session() -> Result<
   (
-    AnyDbInstance<MockTiKvClient, MockCdcFeed, MockCluster>,
-    EmbedSqlSession<MockTiKvClient>,
+    AnyDbInstance<ScopedMemKvStore, MockCdcFeed>,
+    EmbedSqlSession<ScopedMemKvStore>,
   ),
   Box<dyn error::Error>,
 > {
   let cfg = AnyDbConfig::default();
-  let cluster = MockCluster::new();
-  let codec = cluster.add_keyspace(&cfg.keyspace);
-  let id = KeyspaceId::new(codec.id.unwrap_or(1).min(0x00FF_FFFF))?;
-  let keyspace = KeyspaceCodec::new(id, &codec.name);
-  let engine = EngineCtx::from_backend(MockTiKvClient::new(cluster.clone(), keyspace), &cfg)?;
-  let instance =
-    AnyDbInstance::from_engine(cfg, engine, &PluginSet::new(), Tso::ZERO, Rc::new(cluster)).await?;
+  let cluster = MockKvCluster::new();
+  let keyspace = cluster.register_keyspace(&cfg.keyspace)?;
+  let engine =
+    EngineCtx::from_backend_with_keyspace(cluster.scoped(keyspace.clone()), keyspace, &cfg)?;
+  let instance = AnyDbInstance::from_engine(cfg, engine, &PluginSet::new(), Tso::ZERO).await?;
   let engine = instance.engine_handle();
   let (org, db, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())

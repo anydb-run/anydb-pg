@@ -8,11 +8,11 @@
 use anydb_base::{ColId, DatabaseId, IndexId, OrgId, OwnedDatum, TimeoutKind, cas_backoff_wait};
 use anydb_catalog::is_cas_conflict;
 use anydb_ddl::{Error as DdlError, GinBackfillHost, GinPage, Result as DdlResult};
-use anydb_fts::{GinConfig, GinDocAlloc, GinDocKey, GinWriteKey, ShardedGin, TiKvGinStore};
+use anydb_fts::{GinConfig, GinDocAlloc, GinDocKey, GinWriteKey, KvGinStore, ShardedGin};
 use anydb_fts_core::{TsConfig, TsVector, parse_or_tokenize_vector};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_runtime::Error as EmbedError;
-use hio::sync::AbortToken;
+use hio_sync::AbortToken;
 
 use crate::engine::EngineCtx;
 
@@ -35,7 +35,7 @@ pub(super) struct EmbedGinCfg {
 }
 
 /// GIN build bound to one engine core and one document allocator.
-pub(super) struct EmbedGinHost<'a, A: GinDocAlloc, B: KvClient> {
+pub(super) struct EmbedGinHost<'a, A: GinDocAlloc, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   gin: Option<ShardedGin>,
   alloc: &'a A,
@@ -48,7 +48,7 @@ pub(super) struct EmbedGinHost<'a, A: GinDocAlloc, B: KvClient> {
   owner: Option<u64>,
 }
 
-impl<'a, A: GinDocAlloc, B: KvClient> EmbedGinHost<'a, A, B> {
+impl<'a, A: GinDocAlloc, B: KvStore + Clone + 'static> EmbedGinHost<'a, A, B> {
   /// Builds a host over one index definition.
   pub(super) fn new(engine: &'a EngineCtx<B>, cfg: EmbedGinCfg, alloc: &'a A) -> DdlResult<Self> {
     let index_id = IndexId::new(cfg.index_id);
@@ -108,7 +108,7 @@ fn gin_conflict(err: &DdlError) -> bool {
   }
 }
 
-impl<A: GinDocAlloc, B: KvClient> GinBackfillHost for EmbedGinHost<'_, A, B> {
+impl<A: GinDocAlloc, B: KvStore + Clone + 'static> GinBackfillHost for EmbedGinHost<'_, A, B> {
   fn validate(&self) -> DdlResult<()> {
     // A non-registrable GIN family (`jsonb`, partition child) has no text
     // postings to build; the descriptor alone is the durable definition.
@@ -172,7 +172,7 @@ impl<A: GinDocAlloc, B: KvClient> GinBackfillHost for EmbedGinHost<'_, A, B> {
           let value_li = page.store.decode_projected(
             &current,
             &[col_id],
-            anydb_store::RowKeyAad::new(keyspace_id, key),
+            anydb_tuple::RowKeyAad::new(keyspace_id, key),
           )?;
           let vector = match value_li.first() {
             Some(OwnedDatum::Text(text)) => {
@@ -192,7 +192,7 @@ impl<A: GinDocAlloc, B: KvClient> GinBackfillHost for EmbedGinHost<'_, A, B> {
           }
         }
         {
-          let mut store = TiKvGinStore::new(&mut txn);
+          let mut store = KvGinStore::new(&mut txn);
           for (handle, vector) in &row_li {
             gin
               .insert(&mut store, self.alloc, write, handle, vector)

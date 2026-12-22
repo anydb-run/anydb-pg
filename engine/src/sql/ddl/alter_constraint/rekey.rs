@@ -11,23 +11,23 @@ use crate::{sql::dml_host::clear_hnsw_intent_li, tier2::GinOp};
 const HNSW_FLUSH_BATCH: usize = 256;
 
 /// Shared engine, session and table context of one rekey operation.
-struct RekeyCtx<'a, B: KvClient> {
+struct RekeyCtx<'a, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   auth: &'a SessionIdentity,
   meta: &'a TableMeta,
   budget: TimeoutBudget,
 }
 
-impl<B: KvClient> Clone for RekeyCtx<'_, B> {
+impl<B: KvStore + Clone + 'static> Clone for RekeyCtx<'_, B> {
   fn clone(&self) -> Self {
     *self
   }
 }
 
-impl<B: KvClient> Copy for RekeyCtx<'_, B> {}
+impl<B: KvStore + Clone + 'static> Copy for RekeyCtx<'_, B> {}
 
 /// Root table descriptor owning shared HNSW indexes of a table or partition.
-fn hnsw_root_meta(engine: &EngineCtx<impl KvClient>, meta: &TableMeta) -> TableMeta {
+fn hnsw_root_meta(engine: &EngineCtx<impl KvStore + Clone + 'static>, meta: &TableMeta) -> TableMeta {
   let tier2 = &engine.tier2;
   let (org_id, db_id) = (meta.org_id, meta.db_id);
   let mut root = meta.clone();
@@ -63,7 +63,7 @@ fn root_col_for_leaf(meta: &TableMeta, root: &TableMeta, col_id: ColId) -> Optio
 }
 
 /// Whether the table or its owning partition root carries an HNSW index.
-fn has_hnsw(engine: &EngineCtx<impl KvClient>, meta: &TableMeta) -> bool {
+fn has_hnsw(engine: &EngineCtx<impl KvStore + Clone + 'static>, meta: &TableMeta) -> bool {
   let root = hnsw_root_meta(engine, meta);
   root
     .index_li
@@ -72,7 +72,7 @@ fn has_hnsw(engine: &EngineCtx<impl KvClient>, meta: &TableMeta) -> bool {
 }
 
 /// Rejects primary-key rekeys on HNSW-indexed tables inside explicit transactions.
-fn reject_explicit_hnsw_rekey<B: KvClient>(
+fn reject_explicit_hnsw_rekey<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   bridge: Option<&BridgeCtx<'_, B>>,
   old_meta: &TableMeta,
@@ -116,7 +116,7 @@ fn hnsw_marker_key(
 
 /// All marker keys of one rekey across the table's owning root HNSW indexes.
 fn hnsw_rekey_marker_li(
-  engine: &EngineCtx<impl KvClient>,
+  engine: &EngineCtx<impl KvStore + Clone + 'static>,
   org_id: OrgId,
   db_id: DatabaseId,
   meta: &TableMeta,
@@ -143,7 +143,7 @@ fn hnsw_rekey_marker_li(
 }
 
 /// Stages rekey recovery intents inside the main-table commit transaction.
-fn stage_rekey_hnsw_intent_li<B: KvClient>(
+fn stage_rekey_hnsw_intent_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   txn: &mut SqlTxn<B>,
   auth: &SessionIdentity,
@@ -166,7 +166,7 @@ fn stage_rekey_hnsw_intent_li<B: KvClient>(
 /// All old handles are deleted before any new one is upserted so crossed
 /// handles (a new handle equal to another row's old handle) never remove a
 /// freshly written document.
-async fn rekey_gin_in_txn<B: KvClient>(
+async fn rekey_gin_in_txn<B: KvStore + Clone + 'static>(
   ctx: RekeyCtx<'_, B>,
   row_li: &[ChildRowPair],
   handle_pair_li: &[(Handle, Handle)],
@@ -224,7 +224,7 @@ async fn rekey_gin_in_txn<B: KvClient>(
     budget,
   };
   let alloc = GinDocAllocator::new(engine.catalog.auto_id.as_ref());
-  let mut store = TiKvGinStore::new(txn);
+  let mut store = KvGinStore::new(txn);
   engine
     .tier2
     .gin_apply_op_li(&mut store, &alloc, write_ctx, op_li)
@@ -239,7 +239,7 @@ async fn rekey_gin_in_txn<B: KvClient>(
 /// transaction committed (and explicit transaction blocks are rejected before
 /// rekeying). All old nodes are tombstoned before any new node is written so
 /// crossed handles never remove a node written for another row.
-async fn rekey_hnsw_after_commit<B: KvClient>(
+async fn rekey_hnsw_after_commit<B: KvStore + Clone + 'static>(
   ctx: RekeyCtx<'_, B>,
   row_li: &[ChildRowPair],
   handle_pair_li: &[(Handle, Handle)],
@@ -356,7 +356,7 @@ async fn rekey_hnsw_after_commit<B: KvClient>(
 }
 
 /// Inputs of one ATTACH PARTITION row rekey.
-pub(in super::super) struct AttachRekeyReq<'a, 'b, B: KvClient> {
+pub(in super::super) struct AttachRekeyReq<'a, 'b, B: KvStore + Clone + 'static> {
   pub(in super::super) engine: &'a EngineCtx<B>,
   pub(in super::super) auth: &'a SessionIdentity,
   pub(in super::super) bridge: Option<&'a BridgeCtx<'b, B>>,
@@ -369,7 +369,7 @@ pub(in super::super) struct AttachRekeyReq<'a, 'b, B: KvClient> {
 }
 
 /// Rekeys attached partition rows through the shared two-phase path.
-pub(in super::super) async fn rekey_attached_rows_with_ctx<B: KvClient>(
+pub(in super::super) async fn rekey_attached_rows_with_ctx<B: KvStore + Clone + 'static>(
   req: AttachRekeyReq<'_, '_, B>,
 ) -> PgResult<()> {
   rekey_rows_with_ctx(RekeyRowsReq {
@@ -386,7 +386,7 @@ pub(in super::super) async fn rekey_attached_rows_with_ctx<B: KvClient>(
   .await
 }
 
-pub(super) async fn rekey_rows_with_ctx<B: KvClient>(req: RekeyRowsReq<'_, '_, B>) -> PgResult<()> {
+pub(super) async fn rekey_rows_with_ctx<B: KvStore + Clone + 'static>(req: RekeyRowsReq<'_, '_, B>) -> PgResult<()> {
   let RekeyRowsReq {
     engine,
     auth,
@@ -461,7 +461,7 @@ pub(super) async fn rekey_rows_with_ctx<B: KvClient>(req: RekeyRowsReq<'_, '_, B
   Ok(())
 }
 
-pub(in crate::sql::ddl) async fn rekey_back_to_implicit<B: KvClient>(
+pub(in crate::sql::ddl) async fn rekey_back_to_implicit<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   bridge: Option<&BridgeCtx<'_, B>>,
@@ -552,7 +552,7 @@ pub(in crate::sql::ddl) async fn rekey_back_to_implicit<B: KvClient>(
   Ok(())
 }
 
-pub(super) struct ApplyRekeyBackReq<'a, B: KvClient> {
+pub(super) struct ApplyRekeyBackReq<'a, B: KvStore + Clone + 'static> {
   ctx: RekeyCtx<'a, B>,
   pk_store: &'a TableStore,
   implicit_store: &'a TableStore,
@@ -561,7 +561,7 @@ pub(super) struct ApplyRekeyBackReq<'a, B: KvClient> {
   sec_spec_li: &'a [(IndexSpec, IndexSpec)],
 }
 
-pub(super) async fn apply_rekey_back_in_txn<B: KvClient>(
+pub(super) async fn apply_rekey_back_in_txn<B: KvStore + Clone + 'static>(
   req: ApplyRekeyBackReq<'_, B>,
   txn: &mut SqlTxn<B>,
 ) -> PgResult<Vec<(Handle, Handle)>> {
@@ -630,7 +630,7 @@ pub(in crate::sql::ddl) fn collect_btree_sec_specs(
   Ok(sec_spec_li)
 }
 
-pub(in crate::sql::ddl) async fn apply_rekey_in_txn<B: KvClient>(
+pub(in crate::sql::ddl) async fn apply_rekey_in_txn<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   budget: TimeoutBudget,
@@ -711,7 +711,7 @@ pub(in crate::sql::ddl) async fn apply_rekey_in_txn<B: KvClient>(
   Ok(handle_pair_li)
 }
 
-fn delete_sec_li<B: KvClient>(
+fn delete_sec_li<B: KvStore + Clone + 'static>(
   txn: &mut SqlTxn<B>,
   idx_row: &IndexRow,
   old_handle: &Handle,
@@ -728,7 +728,7 @@ fn delete_sec_li<B: KvClient>(
   Ok(())
 }
 
-fn put_sec_li<B: KvClient>(
+fn put_sec_li<B: KvStore + Clone + 'static>(
   txn: &mut SqlTxn<B>,
   idx_row: &IndexRow,
   new_handle: &Handle,

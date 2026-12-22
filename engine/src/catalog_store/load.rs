@@ -1,10 +1,10 @@
 //! One-database lazy load over a single consistent catalog snapshot.
 
-use std::time::Instant;
-
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget, Tso};
-use anydb_catalog::{Catalog, MetaKind, MetaObject, TableMeta, obj_key, schema_key};
-use anydb_kv::{GetReq, KvClient, ReadMode};
+use anydb_catalog::{
+  Catalog, MetaKind, MetaObject, TableMeta, hlc_to_tso_u64, obj_key, schema_key, tso_to_hlc_u64,
+};
+use anydb_kv_spi::{KvStore, KvTxn};
 use anydb_runtime::Result;
 
 use super::{
@@ -26,7 +26,7 @@ use crate::sql::EmbedTable;
 /// metadata pass over its own rows and never enumerates the cluster. Every
 /// sub-scan reuses the database row's `read_ts`, so a concurrent DDL can never
 /// tear the snapshot across two TSOs.
-pub(crate) async fn load_database<B: KvClient>(
+pub(crate) async fn load_database<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -212,7 +212,7 @@ pub(crate) async fn load_database<B: KvClient>(
 }
 
 /// Loads one table descriptor, its extension facts and index snapshots by point lookup.
-pub(crate) async fn load_table_point_li<B: KvClient>(
+pub(crate) async fn load_table_point_li<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -220,24 +220,22 @@ pub(crate) async fn load_table_point_li<B: KvClient>(
   budget: TimeoutBudget,
 ) -> Result<Vec<Option<LoadedTable>>> {
   let backend = catalog.backend();
-  let ts = backend.tso().await?;
+  let txn = backend.begin(budget.effective_deadline()).await?;
+  let ts = txn.start_ts();
   let key_li: Vec<Vec<u8>> = req_li
     .iter()
     .map(|(schema_id, table_id)| {
       obj_key(org_id.get(), db_id.get(), schema_id.get(), table_id.get())
     })
     .collect();
-  let raw_li = backend
-    .get(GetReq {
-      key_li,
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some("catalog_refresh".into()),
-    })
-    .await?;
+  let key_refs: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+  let raw_li = txn
+    .batch_get(&key_refs, budget.effective_deadline())
+    .await;
+  let _ = txn.rollback().await;
+  let raw_li = raw_li?;
   let mut out = Vec::with_capacity(raw_li.len());
+  let _ = ts;
   for raw in raw_li {
     let Some(raw) = raw else {
       out.push(None);
@@ -262,24 +260,17 @@ pub(crate) async fn load_table_point_li<B: KvClient>(
 }
 
 /// Reads one logical catalog row at an existing snapshot.
-async fn get_raw_at<B: KvClient>(
+async fn get_raw_at<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   key: &[u8],
   ts: u64,
   budget: TimeoutBudget,
 ) -> Result<Option<Vec<u8>>> {
-  let raw_li = catalog
+  let mut raw_li = catalog
     .backend()
-    .get(GetReq {
-      key_li: vec![key.to_vec()],
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some("catalog_refresh".into()),
-    })
+    .batch_get(&[key], Some(tso_to_hlc_u64(ts)), budget.effective_deadline())
     .await?;
-  Ok(raw_li.into_iter().next().flatten())
+  Ok(raw_li.pop().flatten())
 }
 
 /// Loads one schema row and every non-table object it owns.
@@ -288,14 +279,16 @@ async fn get_raw_at<B: KvClient>(
 /// and database ACLs. User schemas load their schema row and the seven
 /// schema-scoped metadata object kinds, so a function or policy change never
 /// rescans tables or unrelated schemas.
-pub(crate) async fn load_schema_point<B: KvClient>(
+pub(crate) async fn load_schema_point<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   budget: TimeoutBudget,
 ) -> Result<LoadedSchema> {
-  let read_ts = Tso::new(catalog.backend().tso().await?);
+  let txn = catalog.backend().begin(budget.effective_deadline()).await?;
+  let read_ts = Tso::new(hlc_to_tso_u64(txn.start_ts())?);
+  let _ = txn.rollback().await;
   let mut loaded = LoadedSchema {
     schema: None,
     view_li: Vec::new(),

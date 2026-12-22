@@ -1,16 +1,16 @@
 //! Materialized-view refresh fence and epoch persistence over `SYS_META_VIEW`.
 
-use std::time::Instant;
-
-use anydb_base::{DatabaseId, LeaseOwnerId, OrgId, SchemaId, TimeoutBudget, tso_physical_ms};
+use anydb_base::{
+  DatabaseId, KeyspaceCodec, LeaseOwnerId, OrgId, SchemaId, TimeoutBudget, tso_physical_ms,
+};
 use anydb_catalog::{
-  Catalog, MetaKind, MetaObject, ObjHeader, SchemaDiffKind, SchemaPublishReq, SchemaVerState,
-  TableExtList, TableMeta, commit_mutation_li_at, db_key, is_cas_conflict, meta_object_key,
-  obj_key, oid_key, oid_value, schema_publish_li, schema_ver_key,
+  Catalog, CatalogMutation, Error as CatalogError, MetaKind, MetaObject, ObjHeader, SchemaDiffKind,
+  SchemaPublishReq, SchemaVerState, TableExtList, TableMeta, commit_txn_mutations, db_key,
+  hlc_to_tso_u64, is_cas_conflict, meta_object_key, obj_key, oid_key, oid_value,
+  schema_publish_li, schema_ver_key,
 };
 use anydb_ddl::GcTask;
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
 use anydb_runtime::Result;
 
 use super::{
@@ -79,22 +79,27 @@ impl ViewRefreshFence {
   /// The CAS only succeeds while the persisted row still carries this owner,
   /// token and epoch and the lease has not expired, so a paused or restarted
   /// owner can never resurrect authority after a takeover.
-  pub(crate) async fn renew<B: KvClient>(
+  pub(crate) async fn renew<B: KvStore + Clone + 'static>(
     self,
     catalog: &Catalog<B>,
     budget: TimeoutBudget,
   ) -> Result<Option<ViewEntry>> {
     let backend = catalog.backend();
-    let start_ts = backend.tso().await?;
+    let deadline = budget.effective_deadline();
+    let txn = backend.begin(deadline).await?;
+    let start_ts = hlc_to_tso_u64(txn.start_ts())?;
     let now_ms = tso_physical_ms(start_ts);
     let view_key = self.object_key();
-    let Some((_, mut live)) = read_live_view(backend, &view_key, start_ts, budget).await? else {
+    let Some((_, mut live)) = read_live_view_in_txn(&txn, &view_key, budget).await? else {
+      let _ = txn.rollback().await;
       return Ok(None);
     };
     if !self.matches_live(&live, now_ms) {
+      let _ = txn.rollback().await;
       return Ok(None);
     }
     let Some(lease) = live.refresh_fence else {
+      let _ = txn.rollback().await;
       return Ok(None);
     };
     live.refresh_fence = Some(ViewRefreshLease {
@@ -103,42 +108,22 @@ impl ViewRefreshFence {
     });
     let next_obj = self.meta_obj(&live);
     let mutation_li =
-      vec![MutationEntry::put(&view_key, &next_obj.encode()?).with_assertion(Assertion::Exist)];
-    match commit_mutation_li_at(
-      backend,
-      start_ts,
-      mutation_li,
-      &view_key,
-      budget,
-      "internal_ddl",
-    )
-    .await
-    {
+      vec![CatalogMutation::put(&view_key, &next_obj.encode()?).with_cond(WriteCond::IfPresent)];
+    match commit_txn_mutations(backend, txn, mutation_li, budget).await {
       Ok(_) => Ok(Some(live)),
-      Err(err) if is_cas_conflict(&err) => Ok(None),
+      Err(CatalogError::Kv(err)) if is_cas_conflict(&err) => Ok(None),
       Err(err) => Err(err.into()),
     }
   }
 }
 
-/// Reads the live persisted `SYS_META_VIEW` entry at `ts`.
-async fn read_live_view<B: KvClient>(
-  backend: &B,
+/// Reads the live persisted `SYS_META_VIEW` entry inside an active transaction.
+async fn read_live_view_in_txn<T: KvTxn>(
+  txn: &T,
   key: &[u8],
-  ts: u64,
   budget: TimeoutBudget,
 ) -> Result<Option<(MetaObject, ViewEntry)>> {
-  let raw_li = backend
-    .get(GetReq {
-      key_li: vec![key.to_vec()],
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some("internal_ddl".into()),
-    })
-    .await?;
-  let Some(raw) = raw_li.into_iter().next().flatten() else {
+  let Some(raw) = txn.get(key, budget.effective_deadline()).await? else {
     return Ok(None);
   };
   let obj = MetaObject::decode(&raw)?;
@@ -147,16 +132,19 @@ async fn read_live_view<B: KvClient>(
 }
 
 /// Atomically claims the exclusive per-view refresh fence at `expected_epoch`.
-pub(crate) async fn claim_view_refresh<B: KvClient>(
+pub(crate) async fn claim_view_refresh<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   fence: ViewRefreshFence,
   budget: TimeoutBudget,
 ) -> Result<Option<ViewEntry>> {
   let backend = catalog.backend();
-  let start_ts = backend.tso().await?;
+  let deadline = budget.effective_deadline();
+  let txn = backend.begin(deadline).await?;
+  let start_ts = hlc_to_tso_u64(txn.start_ts())?;
   let now_ms = tso_physical_ms(start_ts);
   let view_key = fence.object_key();
-  let Some((_, mut live)) = read_live_view(backend, &view_key, start_ts, budget).await? else {
+  let Some((_, mut live)) = read_live_view_in_txn(&txn, &view_key, budget).await? else {
+    let _ = txn.rollback().await;
     return Ok(None);
   };
   if live.refresh_epoch != fence.expected_epoch
@@ -164,6 +152,7 @@ pub(crate) async fn claim_view_refresh<B: KvClient>(
       .refresh_fence
       .is_some_and(|lease| lease.expire_ms > now_ms)
   {
+    let _ = txn.rollback().await;
     return Ok(None);
   }
   live.refresh_fence = Some(ViewRefreshLease {
@@ -173,34 +162,29 @@ pub(crate) async fn claim_view_refresh<B: KvClient>(
   });
   let next_obj = fence.meta_obj(&live);
   let mutation_li =
-    vec![MutationEntry::put(&view_key, &next_obj.encode()?).with_assertion(Assertion::Exist)];
-  match commit_mutation_li_at(
-    backend,
-    start_ts,
-    mutation_li,
-    &view_key,
-    budget,
-    "internal_ddl",
-  )
-  .await
-  {
+    vec![CatalogMutation::put(&view_key, &next_obj.encode()?).with_cond(WriteCond::IfPresent)];
+  match commit_txn_mutations(backend, txn, mutation_li, budget).await {
     Ok(_) => Ok(Some(live)),
-    Err(err) if is_cas_conflict(&err) => Ok(None),
+    Err(CatalogError::Kv(err)) if is_cas_conflict(&err) => Ok(None),
     Err(err) => Err(err.into()),
   }
 }
 
 /// Checks whether the live catalog still holds `(expected_epoch, fence_token)`.
-pub(crate) async fn verify_view_refresh_fence<B: KvClient>(
+pub(crate) async fn verify_view_refresh_fence<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   fence: ViewRefreshFence,
   budget: TimeoutBudget,
 ) -> Result<bool> {
   let backend = catalog.backend();
-  let start_ts = backend.tso().await?;
+  let deadline = budget.effective_deadline();
+  let txn = backend.begin(deadline).await?;
+  let start_ts = hlc_to_tso_u64(txn.start_ts())?;
   let now_ms = tso_physical_ms(start_ts);
   let view_key = fence.object_key();
-  let Some((_, live)) = read_live_view(backend, &view_key, start_ts, budget).await? else {
+  let res = read_live_view_in_txn(&txn, &view_key, budget).await;
+  let _ = txn.rollback().await;
+  let Some((_, live)) = res? else {
     return Ok(false);
   };
   Ok(fence.matches_live(&live, now_ms))
@@ -208,21 +192,26 @@ pub(crate) async fn verify_view_refresh_fence<B: KvClient>(
 
 /// Atomically verifies the refresh fence, advances `refresh_epoch`, clears the
 /// fence, sets `populated`, and records open `GcTask`s.
-pub(crate) async fn finish_view_refresh<B: KvClient>(
+pub(crate) async fn finish_view_refresh<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
+  keyspace: &KeyspaceCodec,
   fence: ViewRefreshFence,
   populated: bool,
   mut task_li: Vec<GcTask>,
   budget: TimeoutBudget,
 ) -> Result<Option<(ViewEntry, Vec<GcTask>, u64)>> {
   let backend = catalog.backend();
-  let start_ts = backend.tso().await?;
+  let deadline = budget.effective_deadline();
+  let txn = backend.begin(deadline).await?;
+  let start_ts = hlc_to_tso_u64(txn.start_ts())?;
   let now_ms = tso_physical_ms(start_ts);
   let view_key = fence.object_key();
-  let Some((_, mut live)) = read_live_view(backend, &view_key, start_ts, budget).await? else {
+  let Some((_, mut live)) = read_live_view_in_txn(&txn, &view_key, budget).await? else {
+    let _ = txn.rollback().await;
     return Ok(None);
   };
   if !fence.matches_live(&live, now_ms) {
+    let _ = txn.rollback().await;
     return Ok(None);
   }
   live.refresh_epoch = live.refresh_epoch.saturating_add(1);
@@ -231,47 +220,41 @@ pub(crate) async fn finish_view_refresh<B: KvClient>(
   let next_obj = fence.meta_obj(&live);
   let mut mutation_li = Vec::with_capacity(1 + task_li.len());
   mutation_li
-    .push(MutationEntry::put(&view_key, &next_obj.encode()?).with_assertion(Assertion::Exist));
+    .push(CatalogMutation::put(&view_key, &next_obj.encode()?).with_cond(WriteCond::IfPresent));
   for task in &mut task_li {
     task.drop_start_ts = start_ts;
-    push_open_task(&mut mutation_li, backend.keyspace(), task)?;
+    push_open_task(&mut mutation_li, keyspace, task)?;
   }
-  match commit_mutation_li_at(
-    backend,
-    start_ts,
-    mutation_li,
-    &view_key,
-    budget,
-    "internal_ddl",
-  )
-  .await
-  {
+  match commit_txn_mutations(backend, txn, mutation_li, budget).await {
     Ok(commit_ts) => {
       for task in &mut task_li {
         task.drop_ts = commit_ts;
       }
       Ok(Some((live, task_li, commit_ts)))
     }
-    Err(err) if is_cas_conflict(&err) => Ok(None),
+    Err(CatalogError::Kv(err)) if is_cas_conflict(&err) => Ok(None),
     Err(err) => Err(err.into()),
   }
 }
 
 /// Releases a failed concurrent refresh fence, marking `populated = false` if
 /// any diff chunk had already been published.
-pub(crate) async fn abort_view_refresh<B: KvClient>(
+pub(crate) async fn abort_view_refresh<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   fence: ViewRefreshFence,
   published_chunk: bool,
   budget: TimeoutBudget,
 ) -> Result<Option<ViewEntry>> {
   let backend = catalog.backend();
-  let start_ts = backend.tso().await?;
+  let deadline = budget.effective_deadline();
+  let txn = backend.begin(deadline).await?;
   let view_key = fence.object_key();
-  let Some((_, mut live)) = read_live_view(backend, &view_key, start_ts, budget).await? else {
+  let Some((_, mut live)) = read_live_view_in_txn(&txn, &view_key, budget).await? else {
+    let _ = txn.rollback().await;
     return Ok(None);
   };
   if !fence.matches(&live) {
+    let _ = txn.rollback().await;
     return Ok(None);
   }
   live.refresh_fence = None;
@@ -280,19 +263,10 @@ pub(crate) async fn abort_view_refresh<B: KvClient>(
   }
   let next_obj = fence.meta_obj(&live);
   let mutation_li =
-    vec![MutationEntry::put(&view_key, &next_obj.encode()?).with_assertion(Assertion::Exist)];
-  match commit_mutation_li_at(
-    backend,
-    start_ts,
-    mutation_li,
-    &view_key,
-    budget,
-    "internal_ddl",
-  )
-  .await
-  {
+    vec![CatalogMutation::put(&view_key, &next_obj.encode()?).with_cond(WriteCond::IfPresent)];
+  match commit_txn_mutations(backend, txn, mutation_li, budget).await {
     Ok(_) => Ok(Some(live)),
-    Err(err) if is_cas_conflict(&err) => Ok(None),
+    Err(CatalogError::Kv(err)) if is_cas_conflict(&err) => Ok(None),
     Err(err) => Err(err.into()),
   }
 }
@@ -335,8 +309,9 @@ pub(crate) struct MatviewSwapOutcome {
 /// fence, advances the refresh epoch, clears the fence, marks the view
 /// populated, and queues the retired ranges for GC. A lost race leaves every
 /// row untouched and returns `None`.
-pub(crate) async fn swap_matview_atomic<B: KvClient>(
+pub(crate) async fn swap_matview_atomic<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
+  keyspace: &KeyspaceCodec,
   req: SwapMatViewReq<'_>,
   budget: TimeoutBudget,
 ) -> Result<Option<MatviewSwapOutcome>> {
@@ -349,7 +324,9 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
     mut task_li,
   } = req;
   let backend = catalog.backend();
-  let start_ts = backend.tso().await?;
+  let deadline = budget.effective_deadline();
+  let txn = backend.begin(deadline).await?;
+  let start_ts = hlc_to_tso_u64(txn.start_ts())?;
   let now_ms = tso_physical_ms(start_ts);
   let view_key = fence.object_key();
   let db_row_key = db_key(next_meta.org_id.get(), next_meta.db_id.get());
@@ -360,20 +337,16 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
     next_meta.table_id.get(),
   );
   let ver_key = schema_ver_key(next_meta.org_id.get(), next_meta.db_id.get());
-  let raw_li = backend
-    .get(GetReq {
-      key_li: vec![
-        db_row_key.clone(),
-        table_key.clone(),
-        view_key.clone(),
-        ver_key.clone(),
+  let raw_li = txn
+    .batch_get(
+      &[
+        db_row_key.as_slice(),
+        table_key.as_slice(),
+        view_key.as_slice(),
+        ver_key.as_slice(),
       ],
-      ts: start_ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some("internal_ddl".into()),
-    })
+      deadline,
+    )
     .await?;
   let mut raw_iter = raw_li.into_iter();
   let db_raw = raw_iter.next().flatten();
@@ -384,14 +357,17 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
   // A dropped database removes its row before sweeping dependent objects; a
   // swap that observes it missing must not resurrect catalog rows.
   if db_raw.is_none() {
+    let _ = txn.rollback().await;
     return Ok(None);
   }
   let Some(header) = table_raw.as_deref().map(ObjHeader::decode).transpose()? else {
+    let _ = txn.rollback().await;
     return Ok(None);
   };
   if header.table_version != expected_table_version
     || next_meta.table_version <= expected_table_version
   {
+    let _ = txn.rollback().await;
     return Ok(None);
   }
   // A restarted or newly attached core seeds its epoch from the load, but a
@@ -399,11 +375,13 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
   // the floor of this rewrite so the swap can never regress it.
   let next_epoch = catalog_epoch.max(header.catalog_epoch).max(1);
   let Some(view_raw) = view_raw else {
+    let _ = txn.rollback().await;
     return Ok(None);
   };
   let view_obj = MetaObject::decode(&view_raw)?;
   let mut live = decode_view_entry(&view_obj)?;
   if !fence.matches_live(&live, now_ms) {
+    let _ = txn.rollback().await;
     return Ok(None);
   }
   live.refresh_epoch = live.refresh_epoch.saturating_add(1);
@@ -413,11 +391,11 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
 
   let encoded_ext = next_meta.encode_with_ext(next_epoch, ext_li)?;
   let mut mutation_li = vec![
-    MutationEntry::lock(&db_row_key),
-    MutationEntry::put(&table_key, &encoded_ext).with_assertion(Assertion::Exist),
+    CatalogMutation::lock(&db_row_key),
+    CatalogMutation::put(&table_key, &encoded_ext).with_cond(WriteCond::IfPresent),
   ];
   if next_meta.pg_oid != 0 {
-    mutation_li.push(MutationEntry::put(
+    mutation_li.push(CatalogMutation::put(
       &oid_key(
         next_meta.org_id.get(),
         next_meta.db_id.get(),
@@ -447,21 +425,12 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
   mutation_li.extend(publish.mutation_li);
   for task in &mut task_li {
     task.drop_start_ts = start_ts;
-    push_open_task(&mut mutation_li, backend.keyspace(), task)?;
+    push_open_task(&mut mutation_li, keyspace, task)?;
   }
   mutation_li
-    .push(MutationEntry::put(&view_key, &next_view_obj.encode()?).with_assertion(Assertion::Exist));
+    .push(CatalogMutation::put(&view_key, &next_view_obj.encode()?).with_cond(WriteCond::IfPresent));
 
-  match commit_mutation_li_at(
-    backend,
-    start_ts,
-    mutation_li,
-    &table_key,
-    budget,
-    "internal_ddl",
-  )
-  .await
-  {
+  match commit_txn_mutations(backend, txn, mutation_li, budget).await {
     Ok(commit_ts) => {
       for task in &mut task_li {
         task.drop_ts = commit_ts;
@@ -473,7 +442,7 @@ pub(crate) async fn swap_matview_atomic<B: KvClient>(
         commit_ts,
       }))
     }
-    Err(err) if is_cas_conflict(&err) => Ok(None),
+    Err(CatalogError::Kv(err)) if is_cas_conflict(&err) => Ok(None),
     Err(err) => Err(err.into()),
   }
 }

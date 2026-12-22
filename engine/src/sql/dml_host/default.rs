@@ -1,6 +1,6 @@
 //! Column default evaluation and distributed sequence prefetching.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_parser::{AstArena, Expr, ExprAstId, Literal, Node, NodeList};
 
 use super::*;
@@ -40,7 +40,7 @@ pub(super) fn reject_generated_insert(table: &TableMeta, target_col_li: &[ColId]
 }
 
 /// Reserves one value for every `nextval('...')` call in a default expression.
-pub(crate) async fn prefetch_default_nextval_li<B: KvClient>(
+pub(crate) async fn prefetch_default_nextval_li<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   expr: &str,
 ) -> PgResult<()> {

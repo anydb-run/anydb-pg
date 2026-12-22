@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Loads one database on demand, returning whether it was cold.
   ///
   /// The caller must own no `dir` borrow across the await. The resident view is

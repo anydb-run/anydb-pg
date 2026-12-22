@@ -2,7 +2,7 @@
 
 use super::{spi::is_set_constraints_sql, *};
 
-impl<B: KvClient> EmbedRoutineHost<B> {
+impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   /// Binds one SQL statement, caching the compiled plan by text.
   pub(crate) fn prepare_sql(&self, sql: &str) -> PlResult<usize> {
     if let Some(&id) = self.plan_cache.borrow().get(sql) {
@@ -265,7 +265,7 @@ impl<B: KvClient> EmbedRoutineHost<B> {
   }
 
   /// The `3D000` diagnostic for a database missing from the live directory.
-  fn undefined_db_error(&self) -> Box<anydb_pg_err::PgDiag> {
+  fn undefined_db_error(&self) -> Box<anydb_base::PgDiag> {
     let db_name = self.auth.borrow().db_name.clone();
     pg_error(
       SQLSTATE_UNDEFINED_DATABASE,

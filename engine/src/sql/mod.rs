@@ -1,6 +1,6 @@
 //! Embedded SQL session over `anydb_pg_parser -> anydb_plan -> anydb_exec -> anydb_pg_sysview -> anydb_gen`.
 //!
-//! Data queries run through `TiKvPushdownSplitter + Compiler + PhysExec<B>`.
+//! Data queries run through `PushdownSplitter + Compiler + PhysExec<B>`.
 //! DML routes through the shared `anydb_exec` operators and the stateless
 //! `DmlHostSpi`, which owns constraints, triggers, partition routing, partial
 //! unique probes and GIN/HNSW maintenance. DDL mutates the `EngineCtx` catalog
@@ -35,21 +35,21 @@ use std::{borrow::Cow, rc::Rc, time::Instant};
 
 pub(crate) use anydb_base::cold_pin as pinned;
 use anydb_base::{
-  ColId, Datum, EffectiveTimeout, EngineKind, Oid, OwnedDatum, RoleId, RoleScope, SchemaId,
-  SqlType, TableId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, Tso, now_us,
+  ColId, Datum, EffectiveTimeout, EngineKind, Oid, OidMap, OwnedDatum, PgDiag, RoleId, RoleScope,
+  SchemaId, SqlType, TableId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, Tso, now_us,
 };
 use anydb_catalog::{SchemaFence, TableMeta};
-use anydb_engine_spi::SessionIdentity;
+use anydb_engine_spi::{PluginScope, SessionIdentity};
 use anydb_exec::DataChunk;
 use anydb_expr::{EvalCtx, EvalEffect, cast_datum};
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{
-  OidMap, PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED,
-  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_NO_ACTIVE_SQL_TRANSACTION, SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED,
-  SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_DATABASE,
-  SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
+  SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
+  SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NO_ACTIVE_SQL_TRANSACTION,
+  SQLSTATE_PROTOCOL_VIOLATION, SQLSTATE_QUERY_CANCELED, SQLSTATE_SYNTAX_ERROR,
+  SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_DATABASE, SQLSTATE_UNDEFINED_FUNCTION,
+  SQLSTATE_UNDEFINED_OBJECT, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_parser::{CopyDirection, Expr, Parsed, Stmt, StmtId, parse};
 use anydb_pg_plpgsql::{ExprAst as PlExprAst, Stmt as PlStmt};
@@ -70,15 +70,10 @@ use anydb_plan::{
   BindContext, CatalogView, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta,
   RoleContext, StmtKind, plan_cache::normalize_sql, resolve_role_member, rls::Cmd as RlsCmd,
 };
-use anydb_plugin_spi::PluginScope;
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TxnOutcome};
-use hio::{
-  Either, select, spawn_local,
-  sync::Mutex,
-  time::{sleep, timeout_at},
-  try_current_driver,
-};
-use hio_sync::AbortToken;
+use hio::{Either, select, spawn_local, try_current_driver};
+use hio_exec::{sleep, timeout_at};
+use hio_sync::{AbortToken, Mutex};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 use itoa::Buffer as ItoaBuffer;
@@ -90,15 +85,15 @@ use self::{
   dml_host::{CopyInPayload, CopyOutPayload, HnswBuffer, HnswUsageCtx, run_dml},
   exec_bridge::{
     AnalyzeTarget, AutocommitSelectCtx, BridgeCtx, FastFence, FastFlatOut, PointSelectFastPlan,
-    PointUpdateFastPlan, PortalStream, StreamInit, check_plan_table_priv, execute_analyze,
-    execute_explain, execute_point_select_autocommit, execute_point_select_fast,
-    execute_point_update_fast, is_schema_fence_err, prepare_query_stream_rc, pull_portal_fut,
-    store_diag,
+    PointUpdateFastPlan, PortalStream, StreamInit, catalog_diag, check_plan_table_priv,
+    engine_diag, execute_analyze, execute_explain, execute_point_select_autocommit,
+    execute_point_select_fast, execute_point_update_fast, is_schema_fence_err, kv_diag,
+    prepare_query_stream_rc, pull_portal_fut, store_diag,
   },
   repl_pub::try_exec_repl_pub_query,
 };
 use crate::{
-  engine::{EmbedCatalog, EngineCtx, SequenceEvalGuard},
+  engine::{EmbedCatalog, EngineCtx, PendingKvStore, SequenceEvalGuard},
   plugin_txn::{DbUndoOp, PluginTxnState},
   tier2::{AfterTriggerState, GinDocAllocator, GinOp, GinPending, GinWriteCtx, Tier2Error},
 };
@@ -170,7 +165,7 @@ struct Prepared {
 }
 
 /// One bound portal.
-struct Portal<B: KvClient = TiKvClient> {
+struct Portal<B: KvStore + Clone + 'static = PendingKvStore> {
   active: bool,
   stmt: String,
   param_format_li: Vec<FormatCode>,
@@ -184,7 +179,7 @@ struct Portal<B: KvClient = TiKvClient> {
   cache: Option<PortalCache>,
 }
 
-impl<B: KvClient> Portal<B> {
+impl<B: KvStore + Clone + 'static> Portal<B> {
   /// Clears the portal binding while retaining buffer capacities for reuse.
   fn clear_keep_cap(&mut self) -> Option<PortalCache> {
     self.active = false;
@@ -199,7 +194,7 @@ impl<B: KvClient> Portal<B> {
   }
 }
 
-impl<B: KvClient> Default for Portal<B> {
+impl<B: KvStore + Clone + 'static> Default for Portal<B> {
   fn default() -> Self {
     Self {
       active: false,
@@ -604,7 +599,7 @@ impl SqlCursor {
 }
 
 /// Embedded executor bound to one authenticated session.
-pub struct EmbedSqlSession<B: KvClient = TiKvClient> {
+pub struct EmbedSqlSession<B: KvStore + Clone + 'static = PendingKvStore> {
   engine: Rc<EngineCtx<B>>,
   /// Effective and login identity of the session.
   identity: IdentityPlane,
@@ -654,7 +649,7 @@ struct PendingRoutine {
   owner_role_id: RoleId,
 }
 
-impl<B: KvClient> Drop for EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> Drop for EmbedSqlSession<B> {
   fn drop(&mut self) {
     self.rollback_plugin_in_memory();
     // A throttled statement may leave a read-row delta pending; report it

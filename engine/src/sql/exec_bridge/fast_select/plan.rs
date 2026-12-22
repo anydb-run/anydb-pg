@@ -1,22 +1,12 @@
-//! Cached primary-key and unique-index point read fast path.
-use core::mem::replace;
+//! Plan recognition, limit resolution, and point-probe extraction.
 
 use anydb_catalog::{IndexMeta, IndexState};
-use anydb_exec::predicate_holds_env;
-use anydb_index::{IndexKeyBuf, decode_unique_value, encode_key_col_into, index_prefix_into};
-use anydb_kv::KvClient;
+use anydb_index::{IndexKeyBuf, encode_key_col_into, index_prefix_into};
+use anydb_kv_spi::KvStore;
 use anydb_plan::{BoundValue, CatalogView, StmtKind};
-use anydb_sql_dialect::NoSysView;
-use anydb_store::ReadShape;
 
-use super::{prelude::*, *};
-use crate::{
-  engine::PRIV_SELECT,
-  sql::{diag::store_error_diag, dml_host::coerce_for_column},
-};
-
-mod autocommit;
-pub(crate) use autocommit::{AutocommitSelectCtx, FastFlatOut, execute_point_select_autocommit};
+use super::super::{prelude::*, *};
+use crate::sql::dml_host::coerce_for_column;
 
 /// Constant or bound-parameter `LIMIT`/`OFFSET` operand.
 #[derive(Debug, Clone, Copy)]
@@ -37,7 +27,7 @@ pub(crate) struct PointSelectFastPlan {
   pub item_expr_li: Option<Vec<ExprId>>,
   pub is_identity_project: bool,
   pub pred_covered_by_pk: bool,
-  direct_flat: Option<autocommit::DirectFlatPlan>,
+  pub(super) direct_flat: Option<super::autocommit::DirectFlatPlan>,
   pub limit: Option<LimitArg>,
   pub inner_limit: Option<LimitArg>,
   pub offset: Option<LimitArg>,
@@ -59,7 +49,7 @@ impl fmt::Debug for PointSelectFastPlan {
 /// A `Param` leaf may only reference a bound literal or query parameter. A
 /// subquery, outer, aggregate or window slot is produced by the executor and
 /// reads as `NULL` when evaluated without its runtime host.
-pub(super) fn plain_pred(plan: &PlanRef<'_>, expr: ExprId, depth: u32) -> bool {
+pub(crate) fn plain_pred(plan: &PlanRef<'_>, expr: ExprId, depth: u32) -> bool {
   if depth > 64 {
     return false;
   }
@@ -117,7 +107,7 @@ const fn is_calendar_ty(ty: SqlType) -> bool {
 }
 
 /// Whether evaluating `expr` can consult session time-zone or side effects.
-pub(super) fn expr_needs_effect(plan: &PlanRef<'_>, expr: ExprId, depth: u32) -> bool {
+pub(crate) fn expr_needs_effect(plan: &PlanRef<'_>, expr: ExprId, depth: u32) -> bool {
   if depth > 64 {
     return true;
   }
@@ -149,7 +139,7 @@ pub(super) fn expr_needs_effect(plan: &PlanRef<'_>, expr: ExprId, depth: u32) ->
 }
 
 /// Whether `plan` references any positional or named query parameter slot.
-pub(super) fn has_slot_param(plan: &PlanRef<'_>) -> bool {
+pub(crate) fn has_slot_param(plan: &PlanRef<'_>) -> bool {
   plan
     .slot_li
     .iter()
@@ -157,7 +147,7 @@ pub(super) fn has_slot_param(plan: &PlanRef<'_>) -> bool {
 }
 
 /// Whether every column reference of `expr` addresses the decoded row.
-pub(super) fn slots_within(ir: &ExprIr<'_>, expr: ExprId, col_cnt: usize, depth: u32) -> bool {
+pub(crate) fn slots_within(ir: &ExprIr<'_>, expr: ExprId, col_cnt: usize, depth: u32) -> bool {
   if depth > 64 {
     return false;
   }
@@ -224,7 +214,7 @@ fn resolve_limit_arg(arg: LimitArg, param_li: &[OwnedDatum]) -> Option<Option<us
   }
 }
 
-fn resolve_fast_limit(
+pub(super) fn resolve_fast_limit(
   fast: &PointSelectFastPlan,
   param_li: &[OwnedDatum],
 ) -> Option<Option<usize>> {
@@ -295,7 +285,7 @@ fn eligible_unique_index_li(meta: &TableMeta) -> Vec<IndexMeta> {
 }
 
 /// Resolved point probe target for one execution of a cached fast plan.
-enum PointProbe<'a> {
+pub(super) enum PointProbe<'a> {
   Pk(Vec<Handle>),
   UniqueIndex { index_name: &'a str, key: Vec<u8> },
 }
@@ -347,7 +337,7 @@ fn resolve_unique_eq_val(ctx: &UniqueEqCtx<'_>, key_col: ColId) -> Option<OwnedD
   None
 }
 
-fn resolve_point_probe<'a>(
+pub(super) fn resolve_point_probe<'a>(
   plan_ref: &PlanRef<'_>,
   fast: &'a PointSelectFastPlan,
   slot: &SlotValue,
@@ -407,7 +397,7 @@ fn resolve_point_probe<'a>(
 
 impl PointSelectFastPlan {
   /// Recognizes the reachable single-table point-select shape regardless of dead nodes.
-  pub(crate) fn build<B: KvClient>(
+  pub(crate) fn build<B: KvStore + Clone + 'static>(
     plan: &Rc<PlanIr>,
     catalog: &EmbedCatalog,
     engine: &EngineCtx<B>,
@@ -590,9 +580,9 @@ impl PointSelectFastPlan {
         .enumerate()
         .all(|(slot, &project)| slot == project);
     let pred_covered_by_pk =
-      has_pk && autocommit::is_pred_covered_by_pk(&plan_ref, &pred_li, meta, &projection);
+      has_pk && super::autocommit::is_pred_covered_by_pk(&plan_ref, &pred_li, meta, &projection);
     let direct_flat = if pred_covered_by_pk && item_expr_li.is_none() {
-      autocommit::DirectFlatPlan::build(meta, &projection, &project_slot_li)
+      super::autocommit::DirectFlatPlan::build(meta, &projection, &project_slot_li)
     } else {
       None
     };
@@ -615,343 +605,4 @@ impl PointSelectFastPlan {
       has_param,
     }))
   }
-}
-
-/// Projects a decoded row into output order without cloning untouched columns.
-///
-/// An identity projection moves the row through; distinct slots move each value
-/// out of the row; a repeated slot falls back to cloning because the earlier
-/// occurrence already consumed its value. A non-column item list is evaluated
-/// against the intact row.
-fn project_row(
-  fast: &PointSelectFastPlan,
-  plan: &PlanRef<'_>,
-  mut row: DataRow,
-  slot: &SlotValue,
-  env: EvalEnv<'_, NoSysView>,
-) -> PgResult<DataRow> {
-  if let Some(expr_li) = &fast.item_expr_li {
-    let mut out = Vec::with_capacity(expr_li.len());
-    for &expr in expr_li {
-      out.push(eval_expr_env(plan, expr, &row, slot, env).map_err(exec_diag)?);
-    }
-    return Ok(out);
-  }
-  if fast.is_identity_project {
-    return Ok(row);
-  }
-  let distinct = if row.len() <= 64 {
-    let mut bits = 0_u64;
-    fast.project_slot_li.iter().all(|&i| {
-      let ok = i < row.len() && (bits & (1_u64 << i)) == 0;
-      bits |= 1_u64 << (i & 63);
-      ok
-    })
-  } else {
-    let mut seen = vec![false; row.len()];
-    fast
-      .project_slot_li
-      .iter()
-      .all(|&i| seen.get_mut(i).is_some_and(|f| !replace(f, true)))
-  };
-  let mut out = Vec::with_capacity(fast.project_slot_li.len());
-  for &i in &fast.project_slot_li {
-    out.push(if distinct {
-      row
-        .get_mut(i)
-        .map_or(OwnedDatum::Null, |c| replace(c, OwnedDatum::Null))
-    } else {
-      row.get(i).cloned().unwrap_or(OwnedDatum::Null)
-    });
-  }
-  Ok(out)
-}
-
-/// Filter verdict of one decoded row.
-enum RowVerdict {
-  Keep(DataRow),
-  Drop,
-  Fallback,
-}
-
-fn filter_project_one(
-  fast: &PointSelectFastPlan,
-  plan_ref: &PlanRef<'_>,
-  row: DataRow,
-  slot: &SlotValue,
-  env: EvalEnv<'_, NoSysView>,
-  fallback_on_miss: bool,
-) -> PgResult<RowVerdict> {
-  for pred in &fast.pred_li {
-    if !predicate_holds_env(plan_ref, *pred, &row, slot, env).map_err(exec_diag)? {
-      return Ok(if fallback_on_miss {
-        RowVerdict::Fallback
-      } else {
-        RowVerdict::Drop
-      });
-    }
-  }
-  Ok(RowVerdict::Keep(project_row(
-    fast, plan_ref, row, slot, env,
-  )?))
-}
-
-fn filter_and_project_rows(
-  fast: &PointSelectFastPlan,
-  plan_ref: &PlanRef<'_>,
-  row_li: Vec<Option<DataRow>>,
-  slot: &SlotValue,
-  env: EvalEnv<'_, NoSysView>,
-) -> PgResult<Option<Vec<DataRow>>> {
-  let mut out_li = Vec::with_capacity(row_li.len());
-  for row in row_li.into_iter().flatten() {
-    if let RowVerdict::Keep(row) = filter_project_one(fast, plan_ref, row, slot, env, false)? {
-      out_li.push(row);
-    }
-  }
-  Ok(Some(out_li))
-}
-
-/// Executes a cached point select, or returns `None` when its parameters do
-/// not resolve to a primary-key or unique-index point set.
-pub(crate) async fn execute_point_select_fast<B: KvClient>(
-  ctx: &BridgeCtx<'_, B>,
-  fast: &PointSelectFastPlan,
-  plan: &Rc<PlanIr>,
-  param_li: &[OwnedDatum],
-) -> PgResult<Option<Vec<DataRow>>> {
-  super::analyze::check_one_table_priv_in(
-    ctx.engine,
-    ctx.auth,
-    ctx.catalog.as_deref(),
-    fast.store.meta(),
-    PRIV_SELECT,
-    ctx.backend_pid,
-  )?;
-  let Some(resolved_limit) = resolve_fast_limit(fast, param_li) else {
-    return Ok(None);
-  };
-  let plan_ref = PlanIr::as_ref(plan);
-  let param_vec = if fast.has_param && !param_li.is_empty() {
-    param_li.to_vec()
-  } else {
-    Vec::new()
-  };
-  let effect = fast.needs_effect.then(|| Rc::clone(&ctx.effect));
-  let slot = SlotValue {
-    param_li: param_vec,
-    effect,
-    ..SlotValue::default()
-  };
-  let Some(probe) = resolve_point_probe(&plan_ref, fast, &slot, ctx.stmt_now_micro) else {
-    return Ok(None);
-  };
-  let meta = fast.store.meta();
-  let env: EvalEnv<'_, NoSysView> = EvalEnv {
-    host: None,
-    policy: dialect_policy::<PgDialect>(),
-    now_micro: Some(ctx.stmt_now_micro),
-    effect: fast.needs_effect.then_some(ctx.effect.as_ref()),
-  };
-  let row_li = match probe {
-    PointProbe::Pk(handle_li) => {
-      if handle_li.is_empty() {
-        return Ok(Some(Vec::new()));
-      }
-      let mut txn = ctx.txn.lock().await;
-      let keyspace_id = txn.keyspace_id();
-      txn
-        .track_read(ReadShape::Point, meta.phys_table_id)
-        .await
-        .map_err(store_error_diag)?;
-      if let Some((strength, policy)) = fast.lock {
-        let key_li: Vec<Vec<u8>> = handle_li
-          .iter()
-          .map(|handle| fast.store.row_key(handle))
-          .collect();
-        let raw_li = if let [key] = key_li.as_slice() {
-          vec![
-            txn
-              .get_for_update_row(key, strength, policy)
-              .await
-              .map_err(store_error_diag)?,
-          ]
-        } else {
-          txn
-            .batch_get_for_update(&key_li, strength, policy)
-            .await
-            .map_err(store_error_diag)?
-        };
-        let mut out = Vec::with_capacity(raw_li.len());
-        for (key, raw) in key_li.iter().zip(raw_li) {
-          let Some(raw) = raw else {
-            continue;
-          };
-          let aad = anydb_store::RowKeyAad::new(keyspace_id, key);
-          out.push(Some(
-            fast
-              .store
-              .decode_projected(&raw, &fast.projection, aad)
-              .map_err(store_error_diag)?,
-          ));
-        }
-        out
-      } else {
-        fast
-          .store
-          .batch_get_projected_row_li(&mut txn, &handle_li, &fast.projection)
-          .await
-          .map_err(store_error_diag)?
-      }
-    }
-    PointProbe::UniqueIndex { key, .. } => {
-      let mut txn = ctx.txn.lock().await;
-      let keyspace_id = txn.keyspace_id();
-      txn
-        .track_read(ReadShape::Predicate, meta.phys_table_id)
-        .await
-        .map_err(store_error_diag)?;
-      let Some(idx_val) = txn.get(&key).await.map_err(store_error_diag)? else {
-        return Ok(Some(Vec::new()));
-      };
-      let handle = decode_unique_value(&idx_val, fast.store.handle_layout().handle_kind())
-        .map_err(|err| store_error_diag(err.into()))?;
-      let row_key = fast.store.row_key(&handle);
-      let raw = if let Some((strength, policy)) = fast.lock {
-        txn
-          .get_for_update_row(&row_key, strength, policy)
-          .await
-          .map_err(store_error_diag)?
-      } else {
-        txn.get(&row_key).await.map_err(store_error_diag)?
-      };
-      drop(txn);
-      let Some(raw) = raw else {
-        return Ok(Some(Vec::new()));
-      };
-      let aad = anydb_store::RowKeyAad::new(keyspace_id, &row_key);
-      let row = fast
-        .store
-        .decode_projected(&raw, &fast.projection, aad)
-        .map_err(store_error_diag)?;
-      // A concurrent update may have moved the unique key onto another row.
-      let mut out_li =
-        match filter_project_one(fast, &plan_ref, row, &slot, env, fast.lock.is_some())? {
-          RowVerdict::Keep(row) => vec![row],
-          RowVerdict::Drop => Vec::new(),
-          RowVerdict::Fallback => return Ok(None),
-        };
-      if let Some(limit) = resolved_limit {
-        out_li.truncate(limit);
-      }
-      return Ok(Some(out_li));
-    }
-  };
-  let mut out = filter_and_project_rows(fast, &plan_ref, row_li, &slot, env)?;
-  if let (Some(rows), Some(limit)) = (out.as_mut(), resolved_limit) {
-    rows.truncate(limit);
-  }
-  Ok(out)
-}
-
-fn lock_label(strength: StoreLockStrength) -> &'static str {
-  match strength {
-    StoreLockStrength::Update => " (FOR UPDATE)",
-    StoreLockStrength::NoKeyUpdate => " (FOR NO KEY UPDATE)",
-    StoreLockStrength::Share => " (FOR SHARE)",
-    StoreLockStrength::KeyShare => " (FOR KEY SHARE)",
-  }
-}
-
-type ExplainOptPair = (Box<str>, Box<str>);
-
-impl PointSelectFastPlan {
-  /// Annotates plain-text `EXPLAIN` output with `PointGet` / `BatchPointGet`
-  /// when the reachable plan qualifies for the point-access fast path.
-  pub(crate) fn annotate_explain<B: KvClient>(
-    ctx: &BridgeCtx<'_, B>,
-    plan: &PlanIr,
-    option_li: &[ExplainOptPair],
-    inner_root: PlanId,
-    param_li: &[OwnedDatum],
-    rendered: String,
-  ) -> String {
-    annotate_explain_point_access(ctx, plan, option_li, inner_root, param_li, rendered)
-  }
-}
-
-fn annotate_explain_point_access<B: KvClient>(
-  ctx: &BridgeCtx<'_, B>,
-  plan: &PlanIr,
-  option_li: &[ExplainOptPair],
-  inner_root: PlanId,
-  param_li: &[OwnedDatum],
-  rendered: String,
-) -> String {
-  let is_text = !option_li.iter().any(|(name, value)| {
-    name.eq_ignore_ascii_case("format") && !value.eq_ignore_ascii_case("text")
-  });
-  let Some(catalog) = ctx.catalog.as_deref() else {
-    return rendered;
-  };
-  if !is_text {
-    return rendered;
-  }
-  let mut inner_plan = plan.clone().with_root(inner_root);
-  inner_plan.stmt_kind = StmtKind::Select;
-  let inner_rc = Rc::new(inner_plan);
-  let Some(fast) = PointSelectFastPlan::build(&inner_rc, catalog, ctx.engine) else {
-    return rendered;
-  };
-  let plan_ref = PlanIr::as_ref(&inner_rc);
-  let param_vec = if fast.has_param && !param_li.is_empty() {
-    param_li.to_vec()
-  } else {
-    Vec::new()
-  };
-  let effect = fast.needs_effect.then(|| Rc::clone(&ctx.effect));
-  let slot = SlotValue {
-    param_li: param_vec,
-    effect,
-    ..SlotValue::default()
-  };
-  let Some(probe) = resolve_point_probe(&plan_ref, &fast, &slot, ctx.stmt_now_micro) else {
-    return rendered;
-  };
-  let table = fast.store.meta().name.as_str();
-  let suffix = fast.lock.map_or("", |(strength, _)| lock_label(strength));
-  let replacement = match probe {
-    PointProbe::Pk(handle_li) if handle_li.len() > 1 => {
-      format!(
-        "BatchPointGet on {table} (keys={}){suffix}",
-        handle_li.len()
-      )
-    }
-    PointProbe::Pk(_) => format!("PointGet on {table}{suffix}"),
-    PointProbe::UniqueIndex { index_name, .. } => {
-      format!("PointGet on {table} using {index_name}{suffix}")
-    }
-  };
-  let seq_target = format!("Seq Scan on {table}");
-  let idx_prefix = format!("Index Scan on {table} using ");
-  let mut replaced = false;
-  let out_li: Vec<String> = rendered
-    .lines()
-    .map(|line| {
-      if !replaced && let Some(pos) = line.find(&seq_target) {
-        replaced = true;
-        return format!(
-          "{}{replacement}{}",
-          &line[..pos],
-          &line[pos + seq_target.len()..]
-        );
-      }
-      if !replaced && let Some(pos) = line.find(&idx_prefix) {
-        replaced = true;
-        return format!("{}{replacement}", &line[..pos]);
-      }
-      line.to_owned()
-    })
-    .collect();
-  out_li.join("\n")
 }

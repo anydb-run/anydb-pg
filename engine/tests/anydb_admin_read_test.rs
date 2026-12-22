@@ -12,7 +12,7 @@ use anydb_admin_core::{
 use anydb_base::{
   AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_org::{DbEngine, DbInstall, DbRequest, InstallFuture, Result as OrgResult};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
@@ -120,7 +120,7 @@ fn anydb_sysview_relations_expose_readable_columns_only() {
 }
 
 async fn run_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<String>>>, (String, String)> {
   let abort = AbortSource::new();
@@ -147,7 +147,7 @@ async fn run_sql(
 }
 
 async fn exec_ok(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<String>>>, Box<dyn error::Error>> {
   run_sql(session, sql)
@@ -155,7 +155,7 @@ async fn exec_ok(
     .map_err(|(state, msg)| format!("sql `{sql}` failed ({state}): {msg}").into())
 }
 
-async fn expect_denied(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> TestResult {
+async fn expect_denied(session: &mut EmbedSqlSession<ScopedMemKvStore>, sql: &str) -> TestResult {
   let (sqlstate, msg) = run_sql(session, sql)
     .await
     .expect_err("expected insufficient privilege");
@@ -164,7 +164,7 @@ async fn expect_denied(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str)
 }
 
 async fn expect_sqlstate(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
   expected: &str,
 ) -> TestResult {

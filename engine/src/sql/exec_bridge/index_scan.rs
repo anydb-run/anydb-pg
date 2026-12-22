@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use anydb_kv::{CoprClient, KvClient};
+use anydb_kv_spi::KvStore;
 use anydb_plan::{
   IndexScanNode, StatsCatalogSpi,
   opt::{
@@ -17,10 +17,9 @@ use super::{prelude::*, range::SecondaryIndexPick, *};
 pub(super) type IndexKeySpan = (Vec<u8>, Vec<u8>);
 
 /// Inputs for building a secondary-index executor in covering or lookup mode.
-pub(super) struct SecondaryIndexExecCfg<'a, B: KvClient> {
+pub(super) struct SecondaryIndexExecCfg<'a, B: KvStore + Clone + 'static> {
   pub(super) store: TableStore,
   pub(super) txn: Rc<Mutex<SqlTxn<B>>>,
-  pub(super) copr_client: Option<&'a Rc<CoprClient<B>>>,
   pub(super) meta: &'a TableMeta,
   pub(super) index: IndexMeta,
   pub(super) projection: Vec<ColId>,
@@ -60,7 +59,7 @@ pub(super) fn scan_lock_of(
 }
 
 /// Builds a secondary-index executor, attaching a covering projection when eligible.
-pub(super) fn build_secondary_index_exec<B: KvClient>(
+pub(super) fn build_secondary_index_exec<B: KvStore + Clone + 'static>(
   cfg: SecondaryIndexExecCfg<'_, B>,
 ) -> Result<Box<PhysExec<B>>, ExecError> {
   let covering = cfg.allow_covering.then(|| {
@@ -76,9 +75,6 @@ pub(super) fn build_secondary_index_exec<B: KvClient>(
   let covering = covering.flatten();
   let mut lookup =
     IndexLookUpExec::from_index(cfg.store, cfg.txn, cfg.index, cfg.projection, cfg.out_ty)?;
-  if let Some(shared_copr) = cfg.copr_client {
-    lookup = lookup.with_copr(Rc::clone(shared_copr));
-  }
   if let Some((start, stop)) = cfg.pushdown_range {
     lookup = lookup.with_range(start, stop);
   }
@@ -104,7 +100,7 @@ pub(super) fn build_secondary_index_exec<B: KvClient>(
 
 /// Annotates `plan` with the secondary-index and covering-scan choices that
 /// execution will take so `EXPLAIN` matches runtime behaviour.
-pub(super) fn annotate_explain_index_scans<B: KvClient>(
+pub(super) fn annotate_explain_index_scans<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &mut PlanIr,
   param_li: &[OwnedDatum],

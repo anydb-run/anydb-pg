@@ -3,14 +3,14 @@
 use std::rc::Rc;
 
 use anydb_admin_core::{
-  AdminIdentity, FrozenAdminSpi, MutationCommit, OrgAdminSpi, TiKvAdminPlane, UserAdminSpi,
+  AdminIdentity, FrozenAdminSpi, KvAdminPlane, MutationCommit, OrgAdminSpi, UserAdminSpi,
   spi::{DbCreateReq, UserBindReq, UserRotateReq},
 };
 use anydb_base::{
   DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, SqlType, TimeoutBudget, Tso, UserId,
 };
 use anydb_catalog::CatalogInvalidation;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_org::{DbRequest, OrgInvalidation};
 use anydb_pg_err::{
   SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
@@ -47,8 +47,8 @@ pub(crate) struct AdminDmlReq<'a> {
   pub(crate) result_fmt_li: &'a [FormatCode],
 }
 
-struct AdminUpdateReq<'a, B: KvClient + Clone + 'static> {
-  plane: &'a TiKvAdminPlane<B>,
+struct AdminUpdateReq<'a, B: KvStore + Clone + 'static> {
+  plane: &'a KvAdminPlane<B>,
   identity: &'a AdminIdentity,
   table: &'a str,
   set_pair_li: &'a [(String, ScalarVal)],
@@ -394,7 +394,7 @@ fn analyze_delete(
   Ok(where_li)
 }
 
-impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Resolves one DML relation against this session's `search_path`.
   fn resolve_admin_dml_relation(
     &self,

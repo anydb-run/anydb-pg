@@ -13,13 +13,14 @@ use anydb_base::{
 use anydb_catalog::DatabaseMeta;
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation, auth::auth_lookup,
 };
 use anydb_runtime::AnyDbConfig;
 use auth::{exec, login_with as lookup};
-use hio::{MockRuntime, time::sleep};
+use hio::MockRuntime;
+use hio_exec::sleep;
 use hipstr::LocalHipStr;
 use simple::try_exec;
 use support::SimEngine;
@@ -30,7 +31,7 @@ use crate::{lookup as auth, simple, support, watch};
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn query_text(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   query: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let out = try_exec(session, query)
@@ -47,9 +48,9 @@ async fn query_text(
 }
 
 fn session_for(
-  engine: &Rc<EngineCtx<MockTiKvClient>>,
+  engine: &Rc<EngineCtx<ScopedMemKvStore>>,
   auth: &SessionIdentity,
-) -> EmbedSqlSession<MockTiKvClient> {
+) -> EmbedSqlSession<ScopedMemKvStore> {
   EmbedSqlSession::new(Rc::clone(engine), auth.clone())
 }
 

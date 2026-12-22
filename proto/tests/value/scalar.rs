@@ -1,9 +1,10 @@
+use core::ptr;
 use std::net::{IpAddr, Ipv4Addr};
 
-use anydb_base::{Datum, JsonbDoc, OwnedDatum, SqlType};
+use anydb_base::{Datum, JsonbDoc, OidMap, OwnedDatum, SqlType};
 use anydb_pg_proto::{
   DecodeBuf, FormatCode, ProtoError, decode_array_binary, encode_array_binary, encode_array_text,
-  encode_datum_binary, encode_datum_text, encode_datum_typed, type_len,
+  encode_datum_binary, encode_datum_text, encode_datum_typed,
 };
 use ipnet::IpNet;
 use uuid::Uuid;
@@ -170,6 +171,62 @@ fn numeric_binary_rejects_lost_digit() {
 }
 
 #[test]
+fn numeric_wire_scale_boundary() {
+  // A single base-10000 group represents 10^-16383 without a padded buffer.
+  let mut raw = [0, 1, 0xf0, 0, 0, 0, 0x3f, 0xff, 0, 10];
+  let mut buf = DecodeBuf::new();
+  let decoded = buf.decode_binary(SqlType::Numeric, &raw).unwrap();
+  assert_eq!(decoded, Datum::Numeric(&numeric("1e-16383")));
+  let mut encoded = Vec::new();
+  encode_datum_binary(decoded, &mut encoded).unwrap();
+  assert_eq!(encoded, raw);
+
+  raw[6..8].copy_from_slice(&16_384_u16.to_be_bytes());
+  assert!(matches!(
+    buf.decode_binary(SqlType::Numeric, &raw),
+    Err(ProtoError::LengthLimit {
+      what: "numeric scale",
+      len: 16_384,
+    })
+  ));
+}
+
+#[test]
+fn numeric_large_and_invalid_wire_value() {
+  let mut buf = DecodeBuf::new();
+  for text in [
+    "-170141183460469231731687303715884105728",
+    "-1234567890123456789012345678901234567890123456.78900",
+    "0.000000000000000000000000000000000000000001",
+    "1234567890123456789012345678901234567890123456e10",
+  ] {
+    let value = numeric(text);
+    let mut out = Vec::new();
+    encode_datum_binary(Datum::Numeric(&value), &mut out).unwrap();
+    let decoded = buf.decode_binary(SqlType::Numeric, &out).unwrap();
+    assert_eq!(decoded, Datum::Numeric(&value));
+    let mut again = Vec::new();
+    encode_datum_binary(decoded, &mut again).unwrap();
+    assert_eq!(again, out);
+  }
+
+  let truncated = [0, 1, 0, 0, 0, 0, 0, 0];
+  assert!(matches!(
+    buf.decode_binary(SqlType::Numeric, &truncated),
+    Err(ProtoError::Eof { .. })
+  ));
+  assert!(matches!(
+    buf.decode_binary(SqlType::Numeric, &[0; 9]),
+    Err(ProtoError::Trailing(1))
+  ));
+  let bad_nan = [0, 1, 0, 0, 0xc0, 0, 0, 0, 0, 1];
+  assert!(matches!(
+    buf.decode_binary(SqlType::Numeric, &bad_nan),
+    Err(ProtoError::BadValue("numeric sign"))
+  ));
+}
+
+#[test]
 fn numeric_round_trip() {
   let case_li = [
     "0",
@@ -222,6 +279,26 @@ fn bytea_text_form() {
     buf.decode_text(SqlType::Bytea, b"\\001").unwrap(),
     Datum::Bytea(&[1])
   );
+}
+
+#[test]
+fn bytea_recovers_after_invalid_input_and_borrows_plain_text() {
+  let mut buf = DecodeBuf::new();
+  for raw in [br"\x12gg".as_slice(), br"\xabc", br"\377\400", br"a\0"] {
+    assert!(matches!(
+      buf.decode_text(SqlType::Bytea, raw),
+      Err(ProtoError::BadValue("bytea"))
+    ));
+    assert_eq!(
+      buf.decode_text(SqlType::Bytea, br"\XAf").unwrap(),
+      Datum::Bytea(&[0xaf])
+    );
+  }
+  let raw = b"abc";
+  let Datum::Bytea(bytes) = buf.decode_text(SqlType::Bytea, raw).unwrap() else {
+    panic!("expected bytea");
+  };
+  assert!(ptr::eq(bytes, raw.as_slice()));
 }
 
 #[test]
@@ -330,10 +407,10 @@ fn oid_codec_writes_an_unsigned_word() {
 
 #[test]
 fn new_type_width_is_reported() {
-  assert_eq!(type_len(SqlType::TimeTz), 12);
-  assert_eq!(type_len(SqlType::Oid), 4);
-  assert_eq!(type_len(SqlType::Vector), -1);
-  assert_eq!(type_len(SqlType::Jsonb), -1);
+  assert_eq!(OidMap::type_len(SqlType::TimeTz), 12);
+  assert_eq!(OidMap::type_len(SqlType::Oid), 4);
+  assert_eq!(OidMap::type_len(SqlType::Vector), -1);
+  assert_eq!(OidMap::type_len(SqlType::Jsonb), -1);
 }
 
 #[test]

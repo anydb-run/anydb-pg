@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use anydb_fts::Error as FtsError;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::*;
 
@@ -18,7 +18,7 @@ pub(crate) struct RestoreHooks<RS> {
 /// Every index and partition is built without touching live maps, so a full
 /// load or a single-table refresh can reject a broken descriptor before any
 /// resident snapshot is replaced.
-pub(crate) struct PreparedTableTier2<B: KvClient> {
+pub(crate) struct PreparedTableTier2<B: KvStore + Clone + 'static> {
   org_id: OrgId,
   db_id: DatabaseId,
   table_id: u64,
@@ -45,7 +45,7 @@ fn build_gin_entry(spec: GinSpec) -> Result<(GinKey, GinEntry), String> {
 }
 
 /// Builds one HNSW registry entry from its prepared index instance.
-fn build_hnsw_entry<B: KvClient>(req: HnswBuiltReq<B>) -> (GinKey, HnswEntry<B>) {
+fn build_hnsw_entry<B: KvStore + Clone + 'static>(req: HnswBuiltReq<B>) -> (GinKey, HnswEntry<B>) {
   let key = (req.table_id, req.index_id);
   let phys_table_id = req.index.spec().phys_table_id;
   let entry = HnswEntry {
@@ -60,7 +60,7 @@ fn build_hnsw_entry<B: KvClient>(req: HnswBuiltReq<B>) -> (GinKey, HnswEntry<B>)
   (key, entry)
 }
 
-impl<B: KvClient> Tier2State<B> {
+impl<B: KvStore + Clone + 'static> Tier2State<B> {
   /// Validates and builds the Tier-2 state of one table without publishing it.
   pub(crate) fn prepare_table_tier2<'a, IG, IH, BH>(
     scope: (OrgId, DatabaseId),

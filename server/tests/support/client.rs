@@ -4,12 +4,9 @@ use core::str::from_utf8;
 use std::{io, net::SocketAddr};
 
 use anydb_pg_proto::{BeMessage, ClientExchange, FeMessage, SaslInitialResponse, SaslResponse};
-use hio::{
-  buf::{AsyncReadRent, AsyncWriteRent, ReadRentExt, WriteRentExt},
-  current_net_core,
-  net::Shutdown as IoShutdown,
-  tcp::TcpStream,
-};
+use hio::{current_net_core, net::Shutdown as IoShutdown, tcp::TcpStream};
+use hio_buf::{ReadRentExt, WriteRentExt};
+use hio_trait::{AsyncReadRent, AsyncWriteRent};
 
 use super::{DATABASE, wire::error_response};
 

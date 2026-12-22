@@ -4,7 +4,8 @@
 use anydb_base::KeyspaceId;
 use anydb_catalog::{ReplicaIdentity, TableMeta};
 use anydb_pg_proto::{OldTuple, PgOutputMsg};
-use anydb_store::{RowKeyAad, decode_row};
+use anydb_store::decode_row;
+use anydb_tuple::RowKeyAad;
 
 use crate::{
   backend::{in_scope, parse_event_key},

@@ -11,7 +11,7 @@ use std::{cell::Cell, rc::Rc};
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::MetaKind;
 use anydb_cdc::InvalidationKey;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_net::pid_node_id;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation,
@@ -21,7 +21,9 @@ use anydb_pg_proto::SqlSessionSpi;
 use anydb_pg_sysview::{Error, SetvalRequest};
 use anydb_runtime::AnyDbConfig;
 use auth::login;
-use hio::{MockRuntime, chan::mpmc, join, spawn_local, time::sleep};
+use hio::{MockRuntime, join, spawn_local};
+use hio_chan::mpmc;
+use hio_exec::sleep;
 use pl_sql::{cell_str, exec_all, exec_err};
 use support::SimEngine;
 
@@ -32,9 +34,9 @@ mod peer_drop;
 type TestResult = Result<(), String>;
 
 struct Fixture {
-  engine: Rc<EngineCtx<MockTiKvClient>>,
-  auth: PgOrgAuth<MockTiKvClient>,
-  admin: EmbedSqlSession<MockTiKvClient>,
+  engine: Rc<EngineCtx<ScopedMemKvStore>>,
+  auth: PgOrgAuth<ScopedMemKvStore>,
+  admin: EmbedSqlSession<ScopedMemKvStore>,
   db_id: DatabaseId,
   org_id: OrgId,
 }
@@ -520,7 +522,7 @@ fn add_column_if_not_exists_re_adds_dropped_column() -> TestResult {
 
 /// Asserts that a non-drop invalidation left the resident view readable.
 fn assert_dir_resident(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,

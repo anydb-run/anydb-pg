@@ -13,10 +13,10 @@ use anydb_pg_server::{
 use hio::{
   rt::tuning::{DEFAULT_SHARE, SchedGroup, group_share, sched_group},
   spawn_local,
-  sync::Notify,
   tcp::connect,
-  time::sleep,
 };
+use hio_exec::sleep;
+use hio_sync::Notify;
 
 use crate::support::{
   PASSWORD, USER,

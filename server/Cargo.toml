@@ -14,14 +14,11 @@ homepage.workspace = true
 workspace = true
 
 [dependencies]
-# `hio_time` has no standalone crate: the facade exposes the clock and timers
-# as `hio::time`, so the feature-complete `hio` dependency below covers it.
 hio = { workspace = true, default-features = false, features = [
   "tcp",
   "uds",
   "dns",
   "signal",
-  "sync",
   "tls",
   "ext"
 ] }
@@ -43,12 +40,18 @@ anydb_pg_net.workspace = true
 anydb_pg_proto.workspace = true
 thiserror.workspace = true
 anydb_sql_dialect.workspace = true
+hio_conn = "0.1.0"
+anydb_kv_spi = { version = "0.1.0", path = "../../../kv/spi" }
+hio_sync.workspace = true
+hio_exec = "0.2.3"
+hio_trait = "0.2.1"
 
 [dev-dependencies]
 anydb_org.workspace = true
 ctor.workspace = true
 hio = { workspace = true, features = ["mock", "idle", "macro"] }
 hio_cert.workspace = true
+hio_chan = { version = "0.2.2", features = ["rt"] }
 hio_tls.workspace = true
 log_init.workspace = true
 rcgen = { workspace = true, default-features = false, features = ["ring"] }

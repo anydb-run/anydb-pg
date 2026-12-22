@@ -9,34 +9,27 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{
-  AdaptiveWindow, ColId, OwnedDatum, PgDiag, TimeoutBudget, TimeoutCeiling, strinc,
-};
+use anydb_base::{ColId, OwnedDatum, PgDiag, TimeoutBudget, TimeoutCeiling, strinc};
 use anydb_catalog::{MetaKind, hnsw_intent_db_prefix, meta_object_key};
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, ReadMode,
-  Route, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
+  WriteItem, WriteOp,
 };
-use anydb_kv_mock::{MockTiKvClient, PairLi, ValueLi};
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, engine::EngineCtx};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use anydb_store::{decode_canonical_row, encode_canonical_row};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
-use hipstr::LocalHipStr;
+use hlc_clock::HlcTs;
 
 mod support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type RowList = Vec<Vec<Option<Vec<u8>>>>;
 
-async fn exec_sql<B: KvClient + 'static>(
+async fn exec_sql<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   text: &str,
 ) -> Result<RowList, Box<PgDiag>> {
@@ -55,7 +48,7 @@ async fn exec_sql<B: KvClient + 'static>(
   Ok(row_li)
 }
 
-async fn run_sql<B: KvClient + 'static>(
+async fn run_sql<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   text: &str,
 ) -> Result<RowList, Box<dyn error::Error>> {
@@ -71,7 +64,7 @@ fn cell_text(row: &[Option<Vec<u8>>], col: usize) -> Option<String> {
     .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
 }
 
-async fn scalar<B: KvClient + 'static>(
+async fn scalar<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   sql: &str,
 ) -> Result<String, Box<dyn error::Error>> {
@@ -249,20 +242,8 @@ fn r36p05_drop_pk_hnsw_explicit_guard_and_partition_rekey() -> TestResult {
     let backend = engine.probe().kv.backend();
     let prefix = hnsw_intent_db_prefix(auth.org_id.get(), auth.db_id.get());
     let end = strinc(&prefix).ok_or("intent prefix has no successor")?;
-    let ts = backend.tso().await?;
     let leftover = backend
-      .scan(ScanReq {
-        begin: prefix,
-        end,
-        ts,
-        limit: 1_000,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: false,
-        request_source: LocalHipStr::from("r36p05_test"),
-        budget: TimeoutBudget::empty(),
-        now: Instant::now(),
-      })
+      .scan(&KeyRange::forward(prefix, end, 1_000), None, None)
       .await?;
     assert!(
       leftover.is_empty(),
@@ -275,43 +256,109 @@ fn r36p05_drop_pk_hnsw_explicit_guard_and_partition_rekey() -> TestResult {
 
 #[derive(Clone)]
 struct HijackFenceKv {
-  inner: MockTiKvClient,
+  inner: ScopedMemKvStore,
   armed: Rc<Cell<bool>>,
-  seen_prewrite_cnt: Rc<Cell<usize>>,
+  seen_commit_cnt: Rc<Cell<usize>>,
   hijacked: Rc<Cell<bool>>,
   view_key_raw: Rc<RefCell<Option<Vec<u8>>>>,
   hijacked_val: Rc<RefCell<Option<Vec<u8>>>>,
 }
 
-impl KvIdentity for HijackFenceKv {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
+struct HijackFenceTxn {
+  inner: ScopedMemKvTxn,
+  inner_store: ScopedMemKvStore,
+  armed: Rc<Cell<bool>>,
+  seen_commit_cnt: Rc<Cell<usize>>,
+  hijacked: Rc<Cell<bool>>,
+  view_key_raw: Rc<RefCell<Option<Vec<u8>>>>,
+  hijacked_val: Rc<RefCell<Option<Vec<u8>>>>,
+  has_view_write: bool,
 }
 
-impl KvTxnRpc for HijackFenceKv {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
+impl HijackFenceTxn {
+  fn note_write(&mut self, key: &[u8]) {
     if self.armed.get()
       && !self.hijacked.get()
       && let Some(raw_key) = self.view_key_raw.borrow().as_ref()
-      && req.mutation_li.iter().any(|m| m.key == *raw_key)
+      && raw_key.as_slice() == key
     {
-      let seen = self.seen_prewrite_cnt.get() + 1;
-      self.seen_prewrite_cnt.set(seen);
-      // 1st prewrite is `claim_view_refresh`; hijack the 2nd (`finish_view_refresh`)
+      self.has_view_write = true;
+    }
+  }
+}
+
+impl KvTxn for HijackFenceTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.note_write(&key);
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.note_write(&key);
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.note_write(&key);
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.note_write(&key);
+    self.inner.delete_cond(key, cond)
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    self.inner.lock_keys(key_li, mode, wait, deadline).await
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    self.inner.unlock_keys(key_li).await
+  }
+
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    if self.armed.get() && !self.hijacked.get() && self.has_view_write {
+      let seen = self.seen_commit_cnt.get() + 1;
+      self.seen_commit_cnt.set(seen);
+      // 1st commit is `claim_view_refresh`; hijack the 2nd (`finish_view_refresh`)
       // to simulate another node taking over after the fence was verified.
-      if seen == 2 {
+      let raw_key = if seen == 2 {
+        self.view_key_raw.borrow().clone()
+      } else {
+        None
+      };
+      if let Some(raw_key) = raw_key {
         self.hijacked.set(true);
-        let packed = self.inner.keyspace().pack_key(raw_key);
-        let cluster = self.inner.cluster();
-        let takeover_start = cluster.tso_one();
-        let takeover_commit = cluster.tso_one();
-        let mut hijacked_bytes = cluster
-          .get_value(&packed, takeover_start)
+        let mut hijacked_bytes = self
+          .inner_store
+          .get(&raw_key, None, None)
+          .await?
           .unwrap_or_default();
         // Flip the trailing `fence_token` byte so the concurrent committed row
         // belongs to a different refresh owner; neither `finish_view_refresh`
@@ -320,142 +367,90 @@ impl KvTxnRpc for HijackFenceKv {
           *last ^= 0x01;
         }
         *self.hijacked_val.borrow_mut() = Some(hijacked_bytes.clone());
-        cluster.commit_write(
-          vec![(packed, Some(hijacked_bytes))],
-          takeover_start,
-          takeover_commit,
-          0,
-        );
+        self
+          .inner_store
+          .write_batch(
+            &[WriteItem {
+              key: raw_key,
+              op: WriteOp::Put(hijacked_bytes),
+              cond: WriteCond::None,
+            }],
+            None,
+          )
+          .await?;
       }
     }
-    self.inner.prewrite(req).await
+    self.inner.commit(deadline).await
   }
 
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<ValueLi> {
-    self.inner.buffer_get(req).await
+  async fn rollback(self) -> KvResult<()> {
+    self.inner.rollback().await
   }
 }
 
-impl KvClient for HijackFenceKv {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
+impl KvStore for HijackFenceKv {
+  type Txn = HijackFenceTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
   }
 
-  async fn get(&self, req: GetReq) -> KvResult<ValueLi> {
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn get_store_safe_ts(
+  async fn get(
     &self,
-    store_id: u64,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<Instant>,
+  ) -> KvResult<HlcTs> {
+    self.inner.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
     start: &[u8],
     end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
+    deadline: Option<Instant>,
   ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    let inner = self.inner.begin(deadline).await?;
+    Ok(HijackFenceTxn {
+      inner,
+      inner_store: self.inner.clone(),
+      armed: Rc::clone(&self.armed),
+      seen_commit_cnt: Rc::clone(&self.seen_commit_cnt),
+      hijacked: Rc::clone(&self.hijacked),
+      view_key_raw: Rc::clone(&self.view_key_raw),
+      hijacked_val: Rc::clone(&self.hijacked_val),
+      has_view_write: false,
+    })
   }
 }
 
@@ -464,8 +459,9 @@ fn r36p06_refresh_matview_with_no_data_is_atomic_and_fenced() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let (base_engine, cluster) = support::engine_parts(&cfg)?;
-    let inner = base_engine.probe().kv.backend().clone();
+    let cluster = MockKvCluster::new();
+    let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
+    let inner = cluster.scoped(keyspace.clone());
     let armed = Rc::new(Cell::new(false));
     let hijacked = Rc::new(Cell::new(false));
     let view_key_raw = Rc::new(RefCell::new(None));
@@ -473,12 +469,14 @@ fn r36p06_refresh_matview_with_no_data_is_atomic_and_fenced() -> TestResult {
     let wrapped = HijackFenceKv {
       inner: inner.clone(),
       armed: Rc::clone(&armed),
-      seen_prewrite_cnt: Rc::new(Cell::new(0)),
+      seen_commit_cnt: Rc::new(Cell::new(0)),
       hijacked: Rc::clone(&hijacked),
       view_key_raw: Rc::clone(&view_key_raw),
       hijacked_val: Rc::clone(&hijacked_val),
     };
-    let engine = Rc::new(EngineCtx::from_backend(wrapped, &cfg)?);
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+      wrapped, keyspace, &cfg,
+    )?);
     let (org, database, role) = engine
       .seed("r36mv", "r36mv_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -532,7 +530,7 @@ fn r36p06_refresh_matview_with_no_data_is_atomic_and_fenced() -> TestResult {
     assert!(after.refresh_fence.is_none());
     assert_eq!(after.refresh_epoch, view.refresh_epoch + 1);
 
-    // Concurrent commit on the view key during `finish_view_refresh` prewrite
+    // Concurrent commit on the view key during `finish_view_refresh` commit
     // must trigger 40001 instead of blindly overwriting the newer owner row.
     armed.set(true);
     let err = exec_sql(
@@ -541,13 +539,11 @@ fn r36p06_refresh_matview_with_no_data_is_atomic_and_fenced() -> TestResult {
     )
     .await
     .err()
-    .ok_or("expected 40001 when view key changed before prewrite")?;
-    assert!(hijacked.get(), "prewrite hook must have fired");
+    .ok_or("expected 40001 when view key changed before commit")?;
+    assert!(hijacked.get(), "commit hook must have fired");
     assert_eq!(err.sqlstate, "40001", "msg={}", err.message);
-    let live_key = inner.keyspace().pack_key(&raw_key);
-    let latest_ts = cluster.tso_one();
     assert_eq!(
-      cluster.get_value(&live_key, latest_ts),
+      inner.get(&raw_key, None, None).await?,
       *hijacked_val.borrow(),
       "concurrent owner view row must not be overwritten by stale WITH NO DATA"
     );

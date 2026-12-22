@@ -13,8 +13,8 @@ use anydb_base::{IndexId, TimeoutBudget, TimeoutCeiling, strinc, unbiject64};
 use anydb_index::{
   HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, VectorMetric, decode_vector, hnsw_node_id,
 };
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_kv_spi::{KeyRange, KvStore};
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use anydb_tuple::decode_i64;
@@ -33,41 +33,46 @@ type TestError = Box<dyn error::Error>;
 type MappingPair = (u64, u8, Vec<u8>);
 
 /// `(node, space, handle_raw)` of every forward mapping row of one index.
-fn mapping_pair_li(
-  cluster: &MockCluster,
-  codec: &KeyspaceCodec,
+async fn mapping_pair_li(
+  store: &ScopedMemKvStore,
   spec: &KvHnsw,
 ) -> Result<Vec<MappingPair>, TestError> {
   let base = spec.base_prefix()?;
   let end = anydb_base::strinc(&base).ok_or("index prefix has no upper bound")?;
-  let packed = codec.pack_range(&base, &end);
-  let pair_li = cluster.scan_range(&packed.start, &packed.end, cluster.tso_one(), 10_000);
+  let pair_li = store
+    .scan(&KeyRange::forward(base.clone(), end, 10_000), None, None)
+    .await
+    .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?;
   let mut out = Vec::new();
-  for (key, value) in pair_li {
-    let logical = codec
-      .strip_key(&key)
-      .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?;
-    if logical.get(base.len()) != Some(&HANDLE_TAG) {
+  for pair in pair_li {
+    if pair.key.get(base.len()) != Some(&HANDLE_TAG) {
       continue;
     }
-    let raw_node = logical
+    let raw_node = pair
+      .key
       .get(base.len() + 1..base.len() + 9)
       .ok_or("mapping row has no node tail")?;
     let node = unbiject64(u64::from_be_bytes(raw_node.try_into()?));
-    let (&space, raw) = value.split_first().ok_or("mapping row has no space byte")?;
+    let (&space, raw) = pair
+      .val
+      .split_first()
+      .ok_or("mapping row has no space byte")?;
     out.push((node, space, raw.to_vec()));
   }
   Ok(out)
 }
 
 /// Reads and decodes the vector row of one node.
-fn vector_of_node(
-  cluster: &MockCluster,
-  codec: &KeyspaceCodec,
+async fn vector_of_node(
+  store: &ScopedMemKvStore,
   spec: &KvHnsw,
   node: u64,
 ) -> Result<Option<Vec<f32>>, TestError> {
-  match cluster.get_value(&codec.pack_key(&spec.vector_key(node)?), cluster.tso_one()) {
+  match store
+    .get(&spec.vector_key(node)?, None, None)
+    .await
+    .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?
+  {
     Some(raw) => Ok(Some(
       decode_vector(&raw).map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?,
     )),
@@ -76,18 +81,16 @@ fn vector_of_node(
 }
 
 /// Whether one node carries a tombstone row.
-fn tombstone_exists(
-  cluster: &MockCluster,
-  codec: &KeyspaceCodec,
+async fn tombstone_exists(
+  store: &ScopedMemKvStore,
   spec: &KvHnsw,
   node: u64,
 ) -> Result<bool, Box<dyn error::Error>> {
   Ok(
-    cluster
-      .get_value(
-        &codec.pack_key(&spec.tombstone_key(node)?),
-        cluster.tso_one(),
-      )
+    store
+      .get(&spec.tombstone_key(node)?, None, None)
+      .await
+      .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?
       .is_some(),
   )
 }
@@ -96,7 +99,7 @@ fn tombstone_exists(
 async fn bind_session(
   engine: &Rc<support::MockEngine>,
   tag: &str,
-) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+) -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let (org, database, role) = engine
     .seed(
       tag,
@@ -129,7 +132,7 @@ fn common_rows_keep_their_mapping_across_updates_and_deletes() -> TestResult {
   on_worker(|| {
     let rt = MockRuntime::new().map_err(|err| err.to_string())?;
     rt.block_on(async {
-      let (engine, cluster) =
+      let (engine, _cluster) =
         support::engine_parts(&AnyDbConfig::default()).map_err(|err| err.to_string())?;
       let engine = Rc::new(engine);
       let mut session = bind_session(&engine, "r4c3b2bc").await?;
@@ -145,8 +148,6 @@ fn common_rows_keep_their_mapping_across_updates_and_deletes() -> TestResult {
       )
       .await?;
       let spec = index_spec(&mut session, "hv_bind", "hv_bind_hnsw", "i").await?;
-      let codec = support::resolve_keyspace(&cluster, &AnyDbConfig::default())
-        .map_err(|err| err.to_string())?;
       let budget = TimeoutBudget::empty();
       let probe = KvHnswIndex::new(engine.kv_backend(), spec.clone(), VectorMetric::L2, 16)
         .map_err(|err| err.to_string())?;
@@ -156,7 +157,7 @@ fn common_rows_keep_their_mapping_across_updates_and_deletes() -> TestResult {
         "INSERT INTO hv_bind VALUES ('r', '[1,0,0]'), ('q', '[3,0,0]')",
       )
       .await?;
-      let pair_li = mapping_pair_li(&cluster, &codec, &spec)?;
+      let pair_li = mapping_pair_li(&engine.kv_backend(), &spec).await?;
       assert_eq!(pair_li.len(), 2, "each bound row owns one mapping pair");
       // The staged rows are told apart by their own graph vectors, and each
       // common handle receives its own monotonic node id.
@@ -167,7 +168,7 @@ fn common_rows_keep_their_mapping_across_updates_and_deletes() -> TestResult {
           (1..=pair_li.len() as u64).contains(node),
           "a clean common bind receives a monotonic node id: {node}"
         );
-        let slot = match vector_of_node(&cluster, &codec, &spec, *node)? {
+        let slot = match vector_of_node(&engine.kv_backend(), &spec, *node).await? {
           Some(vector) if vector == [1.0, 0.0, 0.0] => 0,
           Some(vector) if vector == [3.0, 0.0, 0.0] => 1,
           other => return Err(format!("unexpected bound vector {other:?}").into()),
@@ -184,33 +185,37 @@ fn common_rows_keep_their_mapping_across_updates_and_deletes() -> TestResult {
       )
       .await?;
       let rebound = probe
-        .node_of_handle(&Handle::Common(raw_r), budget)
+        .node_of_handle(&Handle::Common(raw_r.clone()), budget)
         .await
         .map_err(|err| err.to_string())?;
       assert_eq!(rebound, Some(node_r), "the update reused the bound node");
       assert_eq!(
-        vector_of_node(&cluster, &codec, &spec, node_r)?,
+        vector_of_node(&engine.kv_backend(), &spec, node_r).await?,
         Some(vec![2.0, 0.0, 0.0])
       );
 
-      // Deleting q tombstones exactly its own node and leaves r untouched.
+      // The synchronous merge retires both the deleted vector and its mapping.
       run_sql(&mut session, "DELETE FROM hv_bind WHERE id = 'q'").await?;
-      assert!(tombstone_exists(&cluster, &codec, &spec, node_q)?);
-      assert!(!tombstone_exists(&cluster, &codec, &spec, node_r)?);
+      assert!(!tombstone_exists(&engine.kv_backend(), &spec, node_q).await?);
+      assert_eq!(vector_of_node(&engine.kv_backend(), &spec, node_q).await?, None);
+      assert_eq!(mapping_pair_li(&engine.kv_backend(), &spec).await?, vec![(node_r, 1, raw_r)]);
+      assert!(!tombstone_exists(&engine.kv_backend(), &spec, node_r).await?);
       assert_eq!(
-        vector_of_node(&cluster, &codec, &spec, node_r)?,
+        vector_of_node(&engine.kv_backend(), &spec, node_r).await?,
         Some(vec![2.0, 0.0, 0.0])
       );
 
-      // Deleting r tombstones its bound node as well.
+      // The second deletion leaves neither vectors nor mappings.
       run_sql(&mut session, "DELETE FROM hv_bind WHERE id = 'r'").await?;
-      assert!(tombstone_exists(&cluster, &codec, &spec, node_r)?);
+      assert!(!tombstone_exists(&engine.kv_backend(), &spec, node_r).await?);
+      assert_eq!(vector_of_node(&engine.kv_backend(), &spec, node_r).await?, None);
+      assert!(mapping_pair_li(&engine.kv_backend(), &spec).await?.is_empty());
       assert_eq!(
         probe
           .node_of_handle(&Handle::Common(raw_q), budget)
           .await
           .map_err(|err| err.to_string())?,
-        Some(node_q)
+        None
       );
       Ok::<(), Box<dyn error::Error>>(())
     })
@@ -227,7 +232,7 @@ fn matview_refresh_binds_the_staging_graph() -> TestResult {
   on_worker(|| {
     let rt = MockRuntime::new().map_err(|err| err.to_string())?;
     rt.block_on(async {
-      let (engine, cluster) =
+      let (engine, _cluster) =
         support::engine_parts(&AnyDbConfig::default()).map_err(|err| err.to_string())?;
       let engine = Rc::new(engine);
       let mut session = bind_session(&engine, "r4c3b2bm").await?;
@@ -270,9 +275,7 @@ fn matview_refresh_binds_the_staging_graph() -> TestResult {
         phys_table_id,
         index_id: IndexId::new(index_id),
       };
-      let codec = support::resolve_keyspace(&cluster, &AnyDbConfig::default())
-        .map_err(|err| err.to_string())?;
-      let pair_li = mapping_pair_li(&cluster, &codec, &spec)?;
+      let pair_li = mapping_pair_li(&engine.kv_backend(), &spec).await?;
       assert_eq!(pair_li.len(), 2, "one bound mapping pair per staged row");
       for (node, space, raw) in &pair_li {
         assert_eq!(*space, 0, "an allocated row id binds in the int space");
@@ -345,18 +348,15 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
       run_sql(&mut session, "INSERT INTO it_wired VALUES (88, '[0,1,0]')").await?;
       let base_prefix = spec.base_prefix()?;
       let base_end = strinc(&base_prefix).ok_or("index prefix has no end")?;
-      let packed_base = codec.pack_range(&base_prefix, &base_end);
-      let graph_key_li: Vec<Vec<u8>> = cluster
-        .scan_range(
-          &packed_base.start,
-          &packed_base.end,
-          cluster.tso_one(),
-          10_000,
-        )
+      let graph_key_li: Vec<Vec<u8>> = engine
+        .kv_backend()
+        .scan(&KeyRange::forward(base_prefix, base_end, 10_000), None, None)
+        .await
+        .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?
         .into_iter()
-        .filter_map(|(key, _)| codec.strip_key(&key).ok().map(|logical| logical.to_vec()))
+        .map(|pair| pair.key)
         .collect();
-      raw_delete_li(&cluster, &codec, &graph_key_li)?;
+      raw_delete_li(&cluster, &codec, &graph_key_li).await?;
 
       let db_prefix = anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
       // Legacy `(start_ts, seq)` marker key with an old layout payload.
@@ -389,7 +389,7 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
         (unknown_key.clone(), unknown),
         (bound_key, bound),
       ];
-      raw_put_li(&cluster, &codec, intent_li.to_vec())?;
+      raw_put_li(&cluster, &codec, intent_li.to_vec()).await?;
 
       // A stale scope makes the next statement reload and replay both bad
       // intents. The load stays usable, but the replay fails on the stale
@@ -403,32 +403,41 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
       let intent_begin =
         anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
       let intent_end = anydb_base::strinc(&intent_begin).ok_or("intent prefix has no end")?;
-      let packed = codec.pack_range(&intent_begin, &intent_end);
       assert_eq!(
-        cluster
-          .scan_range(&packed.start, &packed.end, cluster.tso_one(), 100)
+        engine
+          .kv_backend()
+          .scan(
+            &KeyRange::forward(intent_begin.clone(), intent_end.clone(), 100),
+            None,
+            None,
+          )
+          .await
+          .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?
           .len(),
         3,
         "the failed replay must preserve every intent row"
       );
-      assert_eq!(vector_of_node(&cluster, &codec, &spec, 77)?, None);
-      assert_eq!(vector_of_node(&cluster, &codec, &spec, 88)?, None);
+      assert_eq!(vector_of_node(&engine.kv_backend(), &spec, 77).await?, None);
+      assert_eq!(vector_of_node(&engine.kv_backend(), &spec, 88).await?, None);
       assert_eq!(probe.node_of_handle(&Handle::Int(77), budget).await?, None);
       assert_eq!(probe.node_of_handle(&Handle::Int(88), budget).await?, None);
 
       // Removing the bad rows lets the next reload apply the valid marker.
-      raw_delete_li(&cluster, &codec, &[legacy_key, unknown_key])?;
+      raw_delete_li(&cluster, &codec, &[legacy_key, unknown_key]).await?;
       engine.mark_db_stale(org.org_id, database.db_id, 0, None);
       run_sql(&mut session, "SELECT count(*) FROM it_wired").await?;
       assert!(
-        cluster
-          .scan_range(&packed.start, &packed.end, cluster.tso_one(), 100)
+        engine
+          .kv_backend()
+          .scan(&KeyRange::forward(intent_begin, intent_end, 100), None, None)
+          .await
+          .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?
           .is_empty(),
         "the replay kept its intent rows"
       );
 
       // The rejected layouts never wrote a graph row.
-      assert_eq!(vector_of_node(&cluster, &codec, &spec, 77)?, None);
+      assert_eq!(vector_of_node(&engine.kv_backend(), &spec, 77).await?, None);
       assert_eq!(
         probe
           .node_of_handle(&Handle::Int(77), budget)
@@ -439,7 +448,7 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
       assert_eq!(probe.handle_of_node(77, budget).await?, None);
       // The valid marker allocated through the mapping during the replay.
       assert_eq!(
-        vector_of_node(&cluster, &codec, &spec, 88)?,
+        vector_of_node(&engine.kv_backend(), &spec, 88).await?,
         Some(vec![0.0, 1.0, 0.0])
       );
       let raw_88 = Handle::Int(88).encode_handle();

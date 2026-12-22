@@ -1,6 +1,6 @@
 //! Schema and enum type DDL.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_parser::AlterActionDetail;
 
 use super::{
@@ -22,7 +22,7 @@ use super::{
 use crate::engine::ObjAclKind;
 
 #[inline(never)]
-pub(super) async fn exec_create_schema<B: KvClient>(
+pub(super) async fn exec_create_schema<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
@@ -97,7 +97,7 @@ pub(super) async fn exec_create_schema<B: KvClient>(
 }
 
 /// Resolves the `AUTHORIZATION` target role and returns `(role_id, role_name)`.
-async fn resolve_schema_owner<B: KvClient>(
+async fn resolve_schema_owner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   target: &str,
@@ -127,7 +127,7 @@ pub(super) fn enum_label_text(arena: &AstArena<'_>, id: NodeId) -> Option<String
 }
 
 #[inline(never)]
-pub(super) async fn exec_create_enum<B: KvClient>(
+pub(super) async fn exec_create_enum<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
@@ -222,7 +222,7 @@ pub(super) async fn exec_create_enum<B: KvClient>(
 }
 
 #[inline(never)]
-pub(super) async fn exec_alter_type<B: KvClient>(
+pub(super) async fn exec_alter_type<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   tbl: &AlterTable,
 ) -> PgResult<()> {
@@ -432,7 +432,7 @@ pub(super) async fn exec_alter_type<B: KvClient>(
 }
 
 #[inline(never)]
-pub(super) async fn drop_schema<B: KvClient>(
+pub(super) async fn drop_schema<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   name: &str,
@@ -631,7 +631,7 @@ pub(super) async fn drop_schema<B: KvClient>(
 }
 
 #[inline(never)]
-pub(super) async fn drop_enum_type<B: KvClient>(
+pub(super) async fn drop_enum_type<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   parts: &[String],
   name: &str,

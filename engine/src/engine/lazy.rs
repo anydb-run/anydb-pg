@@ -70,7 +70,7 @@ struct SchemaTier2Ref<'a> {
 }
 
 /// Builds one KV-backed HNSW index from its persisted descriptor.
-fn restore_hnsw_index<B: KvClient>(
+fn restore_hnsw_index<B: KvStore + Clone + 'static>(
   backend: B,
   snapshot: &HnswEntrySnapshot,
 ) -> StdResult<KvHnswIndex<HnswGraphConn<B>>, String> {
@@ -82,7 +82,7 @@ fn restore_hnsw_index<B: KvClient>(
     .map_err(|err| err.to_string())
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Monotonic invalidation epoch of one `(org_id, db_id)`.
   #[inline]
   pub fn db_epoch(&self, org_id: OrgId, db_id: DatabaseId) -> u64 {

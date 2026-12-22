@@ -3,14 +3,16 @@ use super::*;
 #[test]
 fn suspended_org_terminates_only_its_sessions_even_when_resumed_in_same_batch() -> TestResult {
   rt()?.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.add_keyspace("pg");
-    let sys = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let pg = MockTiKvClient::new(cluster.clone(), cluster.codec("pg")?);
+    let cluster = MockKvCluster::new();
+    let sys_ks = cluster.register_keyspace("anydb")?;
+    let pg_ks = cluster.register_keyspace("pg")?;
+    let sys = cluster.scoped(sys_ks.clone());
+    let pg = cluster.scoped(pg_ks.clone());
     let cfg = AnyDbConfig::default();
-    let engine = support::MockEngine::from_backends(pg, sys, &cfg)?;
+    let engine =
+      support::MockEngine::from_backends_with_keyspace(pg, pg_ks, sys, sys_ks, &cfg)?;
     let mut instance: support::MockInstance = AnyDbBuilder::new(cfg)
-      .build_with_engine(engine, Tso::ZERO, Rc::new(cluster))
+      .build_with_engine(engine, Tso::ZERO)
       .await?;
     let engine = instance.engine_handle();
     let store = engine.org_store()?;
@@ -438,9 +440,9 @@ fn cdc_poll_failure_marks_engine_and_workers_dirty() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let (engine, cluster) = support::engine_parts(&cfg)?;
+    let (engine, _cluster) = support::engine_parts(&cfg)?;
     let mut instance = AnyDbBuilder::new(cfg)
-      .build_with_engine::<_, FlakyFeed, _>(engine, Tso::ZERO, Rc::new(cluster))
+      .build_with_engine::<_, FlakyFeed>(engine, Tso::ZERO)
       .await?;
     let engine = instance.engine_handle();
     let cache = engine.probe().kv.cache();

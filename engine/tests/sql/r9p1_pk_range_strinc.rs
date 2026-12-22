@@ -1,15 +1,12 @@
-//! r9p1 regressions: integer primary-key upper bounds stay intact when pushed
-//! to a TiKV DAG scan.
+//! r9p1 regressions: integer primary-key upper bounds stay intact across scan paths.
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, OrgId, TimeoutCeiling};
-use anydb_kv::{CoprClient, CoprValue};
-use anydb_kv_mock::{CoprRow, MockTiKvClient};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_base::TimeoutCeiling;
+use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
-use support::SimEngine;
 
 use crate::{encoded::run_row_li, support};
 
@@ -31,36 +28,18 @@ const ROW_LI: [(i64, i64); 9] = [
 ];
 
 struct Fixture {
-  engine: Rc<EngineCtx<MockTiKvClient>>,
-  session: EmbedSqlSession<MockTiKvClient>,
-  org_id: OrgId,
-  db_id: DatabaseId,
+  session: EmbedSqlSession<ScopedMemKvStore>,
 }
 
 impl Fixture {
-  async fn new(copr: bool) -> Result<Self, Box<dyn error::Error>> {
-    let mut engine = support::mock_engine(&AnyDbConfig::default())?;
-    if copr {
-      let client = MockTiKvClient::new(
-        engine.sim_cluster().expect("mock engine").clone(),
-        engine.probe().keyspace.clone(),
-      );
-      engine.install_copr_client(Rc::new(CoprClient::new(client)));
-    }
-    let engine = Rc::new(engine);
+  async fn new() -> Result<Self, Box<dyn error::Error>> {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let org_id = org.org_id;
-    let db_id = database.db_id;
     let lookup = auth_lookup(org, database, role);
     let session = EmbedSqlSession::new(Rc::clone(&engine), lookup.identity);
-    Ok(Self {
-      engine,
-      session,
-      org_id,
-      db_id,
-    })
+    Ok(Self { session })
   }
 
   async fn setup(&mut self) -> Result<(), Box<dyn error::Error>> {
@@ -79,28 +58,6 @@ impl Fixture {
       &format!("INSERT INTO pk_range VALUES {values}"),
     )
     .await?;
-    let meta = self
-      .engine
-      .probe()
-      .dir
-      .borrow()
-      .table(self.org_id, self.db_id, "pk_range")
-      .map(|entry| entry.meta.clone())
-      .ok_or("pk_range table meta is missing")?;
-    let prefix = anydb_store::row_prefix(meta.phys_table_id);
-    let row_li = ROW_LI
-      .iter()
-      .map(|&(id, v)| {
-        let mut handle = prefix.clone();
-        handle.extend_from_slice(&anydb_tuple::encode_i64(id));
-        CoprRow::new(handle, vec![CoprValue::Int(id), CoprValue::Int(v)])
-      })
-      .collect();
-    self
-      .engine
-      .sim_cluster()
-      .expect("mock engine")
-      .seed_table(meta.phys_table_id, row_li);
     Ok(())
   }
 }
@@ -135,12 +92,8 @@ fn expected_row_li(id_li: &[i64]) -> Vec<TextRow> {
 fn pk_upper_bounds_match_local_and_dag_scans() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let mut local = Fixture::new(false).await?;
-    local.setup().await?;
-    let mut dag = Fixture::new(true).await?;
-    dag.setup().await?;
-    let cluster = dag.engine.sim_cluster().expect("mock engine");
-    let before = cluster.copr_call_li().len();
+    let mut fx = Fixture::new().await?;
+    fx.setup().await?;
 
     let cases: [(&str, &[i64]); 4] = [
       (
@@ -162,15 +115,9 @@ fn pk_upper_bounds_match_local_and_dag_scans() -> TestResult {
     ];
     for (query, expected_id_li) in cases {
       let expected = expected_row_li(expected_id_li);
-      let local_rows = text_row_li(&run_row_li(&mut local.session, query).await?);
-      let dag_rows = text_row_li(&run_row_li(&mut dag.session, query).await?);
-      assert_eq!(local_rows, expected, "local scan: {query}");
-      assert_eq!(dag_rows, expected, "DAG scan: {query}");
+      let rows = text_row_li(&run_row_li(&mut fx.session, query).await?);
+      assert_eq!(rows, expected, "scan: {query}");
     }
-    assert!(
-      cluster.copr_call_li().len() > before,
-      "queries must execute through the TiKV coprocessor"
-    );
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
   Ok(())

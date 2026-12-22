@@ -1,8 +1,7 @@
 //! Schema-cache catalog coverage: time zones, row types, rules and arguments.
 
-use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SqlType};
+use anydb_base::{DatabaseId, OidMap, OrgId, OwnedDatum, RoleId, SqlType};
 use anydb_pg_binder::SchemaSnapshotExt;
-use anydb_pg_err::OidMap;
 use anydb_pg_sysview::{
   Lookup, MetaSource, SessionAuth, SnapshotSource, SysContext, SysFuncEval, VirtualSysTableScan,
   relation_in,

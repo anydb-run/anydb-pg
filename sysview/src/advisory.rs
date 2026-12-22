@@ -17,7 +17,7 @@ use core::{
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, cold_pin};
-use hio::sync::Notify;
+use hio_sync::Notify;
 use ihash::{HashMap, HashSet};
 
 use crate::error::{Error, Result};

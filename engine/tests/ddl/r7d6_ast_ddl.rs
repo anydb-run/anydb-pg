@@ -4,10 +4,9 @@
 
 use std::{error, fmt::Display, rc::Rc, str::from_utf8};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -26,7 +25,7 @@ fn boxed(error: impl Display) -> Box<dyn error::Error> {
 }
 
 async fn exec(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -46,7 +45,7 @@ async fn exec(
 }
 
 async fn query_text(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<(Vec<String>, Vec<Vec<String>>), Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -78,7 +77,7 @@ async fn query_text(
 }
 
 async fn text_li(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<String>, Box<dyn error::Error>> {
   Ok(
@@ -92,7 +91,7 @@ async fn text_li(
 }
 
 async fn expect_sqlstate(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
   sqlstate: &str,
 ) -> Result<(), Box<dyn error::Error>> {
@@ -113,8 +112,8 @@ async fn expect_sqlstate(
 }
 
 async fn superuser_session(
-  engine: &Rc<EngineCtx<MockTiKvClient>>,
-) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+  engine: &Rc<EngineCtx<ScopedMemKvStore>>,
+) -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await

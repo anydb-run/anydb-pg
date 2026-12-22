@@ -1,16 +1,14 @@
 //! Durable undetermined-commit record and recovery helpers for inbound apply.
 
 use core::{result::Result as StdResult, slice::from_ref, str::from_utf8};
-use std::time::Instant;
 
 use anydb_base::{RawUsageDelta, TimeoutBudget};
-use anydb_kv::{GetReq, KvClient, ReadMode, rpc::CheckTxnStatusReq};
-use anydb_kv_proto::kvrpcpb::Action;
+use anydb_kv_spi::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use log::warn;
 
 use super::{
   EmbedInboundSink, Rc, ReplError, ReplResult, copy_cursor_key, decode_copy_cursor,
-  tso_physical_ms,
+  decode_pending_ack, pending_ack_key, tso_physical_ms,
 };
 use crate::{
   engine::SubscriptionSyncState,
@@ -283,7 +281,7 @@ fn next_pending_bytes<'a>(raw: &'a [u8], pos: &mut usize) -> StdResult<&'a [u8],
   Ok(bytes)
 }
 
-impl<B: KvClient> EmbedInboundSink<B> {
+impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
   pub(super) async fn apply_pending_side_effects(
     &mut self,
     start_ts: u64,
@@ -491,23 +489,12 @@ impl<B: KvClient> EmbedInboundSink<B> {
     Ok(true)
   }
 
-  /// Reads logical keys from the region leader at a fresh snapshot.
+  /// Reads logical keys at a fresh snapshot.
   pub(super) async fn leader_get_li(&self, key_li: &[Vec<u8>]) -> ReplResult<Vec<Option<Vec<u8>>>> {
-    let ts = self
-      .backend
-      .tso()
-      .await
-      .map_err(|err| ReplError::Backend(err.to_string()))?;
+    let key_refs: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
     self
       .backend
-      .get(GetReq {
-        key_li: key_li.to_vec(),
-        ts,
-        mode: ReadMode::Leader,
-        budget: TimeoutBudget::empty(),
-        now: Instant::now(),
-        request_source: Some("repl_sync".into()),
-      })
+      .batch_get(&key_refs, None, None)
       .await
       .map_err(|err| ReplError::Backend(err.to_string()))
   }
@@ -620,48 +607,70 @@ impl<B: KvClient> EmbedInboundSink<B> {
     };
     if !confirmed {
       // The durable rows cannot prove the outcome. Probe the primary key of
-      // the inbound transaction, which is always the subscription sync key.
-      let current_ts = match self.backend.tso().await {
-        Ok(ts) => ts.max(pending.start_ts.saturating_add(1)),
+      // the inbound transaction via a non-blocking exclusive lock probe.
+      let mut probe_txn = match self.backend.begin(None).await {
+        Ok(txn) => txn,
         Err(err) => {
-          warn!("subscription commit probe could not allocate a timestamp: {err}");
+          warn!("subscription commit probe could not begin probe transaction: {err}");
           return Ok((PendingResolution::Undetermined, false));
         }
       };
-      let primary = self.backend.keyspace().pack_key(&sync_key);
-      let resp = match self
-        .backend
-        .check_txn_status(CheckTxnStatusReq {
-          primary,
-          lock_ts: pending.start_ts,
-          caller_start_ts: current_ts,
-          current_ts,
-          rollback_if_not_exist: true,
-          resolving_pessimistic_lock: false,
-          verify_is_primary: true,
-          force_sync_commit: false,
-          budget: TimeoutBudget::empty(),
-          now: Instant::now(),
-        })
+      match probe_txn
+        .lock_keys(&[&sync_key], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
         .await
       {
-        Ok(resp) => resp,
+        Ok(()) => {}
+        Err(KvErr::KeyLocked | KvErr::Conflict | KvErr::LockTimeout | KvErr::Unavailable(_)) => {
+          let _ = probe_txn.rollback().await;
+          return Ok((PendingResolution::Undetermined, false));
+        }
         Err(err) => {
+          let _ = probe_txn.rollback().await;
           warn!("subscription commit probe failed: {err}");
           return Ok((PendingResolution::Undetermined, false));
         }
-      };
-      let proven_rollback = resp.commit_ts == 0
-        && resp.lock_ttl == 0
-        && resp.lock.is_none()
-        && matches!(
-          Action::try_from(resp.action),
-          Ok(Action::NoAction | Action::TtlExpireRollback | Action::LockNotExistRollback)
-        );
-      if resp.commit_ts == 0 && !proven_rollback {
-        return Ok((PendingResolution::Undetermined, false));
       }
-      if resp.commit_ts != 0 {
+      let ack_key = pending_ack_key(&sync_key);
+      let probed = match probe_txn.batch_get(&[&sync_key, &ack_key], None).await {
+        Ok(val_li) => val_li,
+        Err(err) => {
+          let _ = probe_txn.rollback().await;
+          warn!("subscription commit probe read failed: {err}");
+          return Ok((PendingResolution::Undetermined, false));
+        }
+      };
+      let fresh_sync = probed.first().and_then(Option::as_deref);
+      let acked = probed
+        .get(1)
+        .and_then(Option::as_deref)
+        .and_then(decode_pending_ack)
+        == Some(pending.start_ts);
+      let landed = if acked {
+        true
+      } else if let Some(copy) = &pending.copy {
+        let cursor_key = copy_cursor_key(&sync_key, &copy.schema, &copy.table);
+        let fresh_cursor = match probe_txn.get(&cursor_key, None).await {
+          Ok(val) => val,
+          Err(err) => {
+            let _ = probe_txn.rollback().await;
+            warn!("subscription commit copy probe failed: {err}");
+            return Ok((PendingResolution::Undetermined, false));
+          }
+        };
+        let cursor = match fresh_cursor.as_deref() {
+          Some(bytes) => {
+            decode_copy_cursor(bytes).map_err(|msg| ReplError::Hook(msg.to_owned()))?
+          }
+          None => 0,
+        };
+        cursor >= copy.next
+      } else {
+        pending
+          .sync_confirmed(fresh_sync)
+          .map_err(|msg| ReplError::Hook(msg.to_owned()))?
+      };
+      let _ = probe_txn.rollback().await;
+      if landed {
         // The commit landed. Refresh the durable sync row so the in-memory
         // cursor and applied LSN catch up before acknowledging progress.
         let fresh = self
@@ -689,6 +698,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
         {
           ctx.committed = ctx.committed.max(copy.next);
           ctx.pending = 0;
+          ctx.cursor_loaded = true;
         }
         self.active_txn = None;
         self.pending_commit = None;
@@ -744,6 +754,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
     {
       ctx.committed = ctx.committed.max(cursor);
       ctx.pending = 0;
+      ctx.cursor_loaded = true;
     }
     // The durable sync row in this transaction proved the commit landed, so
     // the undetermined transaction identity is no longer needed.

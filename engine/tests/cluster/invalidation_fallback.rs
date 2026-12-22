@@ -8,24 +8,22 @@ use std::{
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::{CatalogInvalidation, SchemaFence};
 use anydb_cdc::InvalidationKey;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_org::{EnabledEngineSet, OrgMeta};
 use anydb_pg_engine::{
   EngineCtx, RuntimeInvalidation,
   instance::topology::{CoreReport, NodeCoordinator},
 };
 use anydb_runtime::AnyDbConfig;
-use hio::{
-  MockRuntime,
-  chan::{MAsyncRx, mpmc, oneshot},
-  time::timeout,
-};
+use hio::MockRuntime;
+use hio_chan::{MAsyncRx, mpmc, oneshot};
+use hio_exec::timeout;
 
 use crate::{support, topology::run_mock_topology};
 
 type TestResult = Result<(), String>;
 
-fn engine() -> Result<EngineCtx<MockTiKvClient>, String> {
+fn engine() -> Result<EngineCtx<ScopedMemKvStore>, String> {
   support::mock_engine(&AnyDbConfig::default()).map_err(|err| err.to_string())
 }
 
@@ -489,10 +487,15 @@ fn four_core_org_routing_drops_cold_orgs_and_hits_only_active_cores() -> TestRes
                 .recv()
                 .await
                 .map_err(|_| String::from("core 1 go channel closed"))?;
-              let event = timeout(Duration::from_secs(5), invalidation.recv())
-                .await
-                .map_err(|_| String::from("core 1 did not receive active-org invalidation"))?
-                .map_err(|err| err.to_string())?;
+              let event = loop {
+                let ev = timeout(Duration::from_secs(5), invalidation.recv())
+                  .await
+                  .map_err(|_| String::from("core 1 did not receive active-org invalidation"))?
+                  .map_err(|err| err.to_string())?;
+                if ev.key != InvalidationKey::NodeLease {
+                  break ev;
+                }
+              };
               let expected = InvalidationKey::Table {
                 org_id: org.org_id,
                 db_id: db.db_id,
@@ -506,9 +509,8 @@ fn four_core_org_routing_drops_cold_orgs_and_hits_only_active_cores() -> TestRes
                   event.key
                 ));
               }
-              if timeout(Duration::from_millis(80), invalidation.recv())
-                .await
-                .is_ok()
+              if let Ok(Ok(extra)) = timeout(Duration::from_millis(80), invalidation.recv()).await
+                && extra.key != InvalidationKey::NodeLease
               {
                 return Err(String::from(
                   "core 1 received an unrelated or cold-org invalidation",
@@ -532,10 +534,15 @@ fn four_core_org_routing_drops_cold_orgs_and_hits_only_active_cores() -> TestRes
                 .recv()
                 .await
                 .map_err(|_| String::from("core 2 go channel closed"))?;
-              let event = timeout(Duration::from_secs(5), invalidation.recv())
-                .await
-                .map_err(|_| String::from("core 2 did not receive active-org invalidation"))?
-                .map_err(|err| err.to_string())?;
+              let event = loop {
+                let ev = timeout(Duration::from_secs(5), invalidation.recv())
+                  .await
+                  .map_err(|_| String::from("core 2 did not receive active-org invalidation"))?
+                  .map_err(|err| err.to_string())?;
+                if ev.key != InvalidationKey::NodeLease {
+                  break ev;
+                }
+              };
               let expected = InvalidationKey::Table {
                 org_id: org.org_id,
                 db_id: db.db_id,
@@ -549,9 +556,8 @@ fn four_core_org_routing_drops_cold_orgs_and_hits_only_active_cores() -> TestRes
                   event.key
                 ));
               }
-              if timeout(Duration::from_millis(80), invalidation.recv())
-                .await
-                .is_ok()
+              if let Ok(Ok(extra)) = timeout(Duration::from_millis(80), invalidation.recv()).await
+                && extra.key != InvalidationKey::NodeLease
               {
                 return Err(String::from(
                   "core 2 received an unrelated or cold-org invalidation",

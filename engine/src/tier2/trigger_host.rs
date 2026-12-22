@@ -15,7 +15,7 @@ pub(crate) fn trigger_host_error(err: TriggerError<Tier2Error>) -> Tier2Error {
 }
 
 /// Host bridging trigger dispatch to compiled PL/pgSQL functions and SQL execution.
-pub(crate) struct TriggerHostImpl<'a, B: KvClient> {
+pub(crate) struct TriggerHostImpl<'a, B: KvStore + Clone + 'static> {
   /// Owning tier-2 state, resolving trigger functions through its index.
   pub(crate) state: &'a Tier2State<B>,
   /// Transactional SQL host.
@@ -42,7 +42,7 @@ pub(crate) struct TriggerHostImpl<'a, B: KvClient> {
 /// `SECURITY DEFINER` identity switch and (when not managed by an outer phase
 /// guard) the mounted transition-table aliases. [`Drop`] always undoes them, so
 /// cancelling or unwinding restores the invoker state cleanly.
-struct InvokerGuard<'a, B: KvClient> {
+struct InvokerGuard<'a, B: KvStore + Clone + 'static> {
   /// Leased routine host the guarded invocation runs against.
   host: &'a mut EmbedRoutineHost<B>,
   /// Saved invoker identity of an active definer switch.
@@ -60,7 +60,7 @@ struct SharedTransitionView<'a, S: TransitionSpill> {
   phase_mounted: bool,
 }
 
-impl<'a, B: KvClient> InvokerGuard<'a, B> {
+impl<'a, B: KvStore + Clone + 'static> InvokerGuard<'a, B> {
   /// Mounts the shared transition-table views and enters a definer routine's owner.
   async fn enter<S: TransitionSpill>(
     host: &'a mut EmbedRoutineHost<B>,
@@ -122,7 +122,7 @@ impl<'a, B: KvClient> InvokerGuard<'a, B> {
   }
 }
 
-impl<B: KvClient> Drop for InvokerGuard<'_, B> {
+impl<B: KvStore + Clone + 'static> Drop for InvokerGuard<'_, B> {
   fn drop(&mut self) {
     if self.unmount_on_drop {
       self.host.clear_transition_table_li();
@@ -133,7 +133,7 @@ impl<B: KvClient> Drop for InvokerGuard<'_, B> {
   }
 }
 
-impl<B: KvClient> TriggerHostImpl<'_, B> {
+impl<B: KvStore + Clone + 'static> TriggerHostImpl<'_, B> {
   /// Builds the read-only `TG_*` context of one trigger invocation.
   fn trigger_ctx(&self, trigger: &TriggerMeta, event: Event) -> TriggerCtx {
     let schema = self
@@ -243,7 +243,7 @@ impl<B: KvClient> TriggerHostImpl<'_, B> {
   }
 }
 
-impl<B: KvClient> TriggerHost for TriggerHostImpl<'_, B> {
+impl<B: KvStore + Clone + 'static> TriggerHost for TriggerHostImpl<'_, B> {
   type Error = Tier2Error;
 
   async fn checkpoint(&mut self) -> Result<(), Self::Error> {
@@ -561,7 +561,7 @@ pub(crate) fn record_image(meta: &TableMeta, base: Option<&RowImage>, rec: Recor
   RowImage::new(val_li)
 }
 
-fn find_trigger_func<B: KvClient>(
+fn find_trigger_func<B: KvStore + Clone + 'static>(
   state: &Tier2State<B>,
   org_id: OrgId,
   db_id: DatabaseId,

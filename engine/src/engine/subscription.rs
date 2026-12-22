@@ -3,13 +3,13 @@
 use core::{any::Any, cell::Cell};
 use std::rc::Rc;
 
-use anydb_autoid::{SysIdAllocator, TiKvAutoIdStore};
+use anydb_autoid::{KvAutoIdStore, SysIdAllocator};
 use anydb_base::{KeyRange, LeaseOwnerId};
-use anydb_catalog::{Catalog, CatalogInvalidation};
+use anydb_catalog::{Catalog, CatalogInvalidation, hlc_to_tso_u64};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::AutoIdCache;
-use anydb_kv::KvClient;
-use hio::{spawn_local, yield_now};
+use anydb_kv_spi::{KvStore, KvTxn};
+use hio::{try_spawn_local, yield_now};
 use hipstr::LocalHipStr;
 
 use super::*;
@@ -30,12 +30,12 @@ use registry::*;
 ///
 /// The handles let CDC invalidation tasks coordinate workers asynchronously
 /// without keeping a strong `EngineCtx` or creating a second engine.
-struct SubscriptionHandles<B: KvClient> {
+struct SubscriptionHandles<B: KvStore + Clone + 'static> {
   backend: B,
   catalog: Rc<Catalog<B>>,
   dir: Rc<RefCell<OrgCatalog>>,
   auto_id: Rc<AutoIdCache<B>>,
-  sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<B>>>,
+  sys_id: Rc<SysIdAllocator<KvAutoIdStore<B>>>,
   tier2: Tier2State<B>,
   sub_abort: Rc<RefCell<SubAbortMap>>,
   owner_base: [u8; 16],
@@ -43,7 +43,7 @@ struct SubscriptionHandles<B: KvClient> {
   reconcile_gen: Rc<Cell<u64>>,
 }
 
-impl<B: KvClient> SubscriptionHandles<B> {
+impl<B: KvStore + Clone + 'static> SubscriptionHandles<B> {
   fn from_engine(engine: &EngineCtx<B>) -> Self {
     register_abort_map(engine);
     Self {
@@ -315,7 +315,7 @@ impl<B: KvClient> SubscriptionHandles<B> {
   }
 }
 
-async fn cleanup_subscription_state_in_catalog<B: KvClient>(
+async fn cleanup_subscription_state_in_catalog<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -327,7 +327,13 @@ async fn cleanup_subscription_state_in_catalog<B: KvClient>(
   let range = KeyRange::prefix_range(&sync_key);
   let (begin, end) = range.to_kv_bounds();
   let mut cursor = begin;
-  let ts = catalog.backend().tso().await.map_err(CatalogError::Kv)?;
+  let txn = catalog
+    .backend()
+    .begin(budget.effective_deadline())
+    .await
+    .map_err(CatalogError::Kv)?;
+  let ts = hlc_to_tso_u64(txn.start_ts())?;
+  let _ = txn.rollback().await;
   loop {
     let (pair_li, next) = catalog
       .scan_page_at(cursor, end.clone(), ts, CLEANUP_SCAN_LIMIT, budget)
@@ -350,7 +356,7 @@ async fn cleanup_subscription_state_in_catalog<B: KvClient>(
   Ok(())
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Stops and removes any active inbound subscription task matching `name`.
   pub(crate) fn stop_subscription(&self, org_id: OrgId, db_id: DatabaseId, name: &str) {
     if let Some((_, source)) =
@@ -486,7 +492,7 @@ impl<B: KvClient> EngineCtx<B> {
   pub(crate) fn schedule_subscription_reconcile(&self, org_id: OrgId, db_id: DatabaseId) {
     let handles = Rc::new(SubscriptionHandles::from_engine(self));
     let generation = handles.next_reconcile_gen();
-    spawn_local(pinned(|| async move {
+    let _ = try_spawn_local(pinned(|| async move {
       if let Err(err) = handles
         .reconcile_db_from_storage(org_id, db_id, generation)
         .await
@@ -576,13 +582,6 @@ impl<B: KvClient> EngineCtx<B> {
     }
   }
 
-  /// Aborts every running background inbound subscription on this engine.
-  pub fn stop_all_subscription(&self) {
-    for (_, (_, source)) in self.cluster.sub_abort.borrow_mut().drain() {
-      source.abort();
-    }
-  }
-
   /// Seeds a stale weak engine registration under `new`'s key (test hook).
   #[doc(hidden)]
   pub fn seed_stale_subscription_engine_for_test(old: &Rc<Self>, new: &Rc<Self>) {
@@ -617,7 +616,16 @@ impl<B: KvClient> EngineCtx<B> {
   }
 }
 
-impl<B: KvClient> Drop for EngineCtx<B> {
+impl<B: KvStore> EngineCtx<B> {
+  /// Aborts every running background inbound subscription on this engine.
+  pub fn stop_all_subscription(&self) {
+    for (_, (_, source)) in self.cluster.sub_abort.borrow_mut().drain() {
+      source.abort();
+    }
+  }
+}
+
+impl<B: KvStore> Drop for EngineCtx<B> {
   fn drop(&mut self) {
     self.stop_all_subscription();
     cleanup_engine_registries(engine_key_of(self));

@@ -5,12 +5,8 @@ use std::io;
 
 use anydb_pg_net::NetCfg;
 use anydb_pg_server::{Incoming, Listener};
-use hio::{
-  buf::{ReadRentExt, WriteRentExt},
-  current_net_core,
-  net::SockKeepAlive,
-  tcp::connect,
-};
+use hio::{current_net_core, net::SockKeepAlive, tcp::connect};
+use hio_buf::{ReadRentExt, WriteRentExt};
 
 /// One startup message naming a user.
 fn startup_message() -> Vec<u8> {

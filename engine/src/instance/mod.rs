@@ -2,15 +2,11 @@
 
 use core::future::Future;
 
-use anydb_kv::GcCoordinator;
 use cdc::CatalogFeed;
 mod builder;
 mod cdc;
-mod copr_cache;
 mod gc_maint;
 mod index_recovery;
-#[doc(hidden)]
-pub use index_recovery::IndexPd as IndexRecoveryPd;
 pub mod infra;
 mod renew;
 mod session;
@@ -28,22 +24,22 @@ use std::{
 use anydb_base::{EngineKind, Error as BaseError, LeaseOwnerId, TimeoutBudget, Tso};
 use anydb_catalog::{CatalogInvalidation, DatabaseMeta, NodeLease};
 use anydb_cdc::{InvalidationKey, WatchEvent, WatchKind, WatchPayload};
-use anydb_ddl::{GcAdvance, GcQueue, GcRun};
+use anydb_ddl::GcRun;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_kv::{GcPd, KvClient, PdClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_org::{OrgMeta, OrgRole};
 use anydb_pg_proto::PgResult;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{
   AnyDbConfig, Error, Result,
-  runtime::{CdcFeedSpi, CdcOpen, GrpcFeed, advance_gc_with_pd, coalesce_batch_invalidation_li},
+  runtime::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen, advance_gc, coalesce_batch_invalidation_li},
 };
-use anydb_usage::{TiKvUsageStore, UsageCollector, channel_pair};
+use anydb_usage::{KvUsageStore, UsageCollector, channel_pair};
 use hio::{
-  chan::{AsyncRx, MAsyncTx, mpsc},
   spawn_local,
   topo::{Placement, Topology, pin_verify, probe},
 };
+use hio_chan::{AsyncRx, MAsyncTx, mpsc};
 use hio_mesh::{MeshError, MeshSpscMatrix};
 use hio_sync::AbortSource;
 use ihash::HashMap;
@@ -53,6 +49,8 @@ use topology::{CONTROL_RING_CAP, MESH_RING_CAP, USAGE_RING_CAP, usage_flush_budg
 pub use topology::{
   InvalidationRx, run_topology, run_topology_with_boot, run_topology_with_plugin_set,
 };
+
+use crate::engine::PendingKvStore;
 
 /// One pinned core of the instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -182,10 +180,13 @@ impl Drop for SingletonGuard {
 
 /// Embedded engine instance owning the Infra core and the SQL worker topology.
 ///
-/// The backend, the CDC feed body and the GC source are static generics with
-/// production defaults, so a boot path may inject the simulator or a recording
-/// source without naming any storage enum.
-pub struct AnyDbInstance<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: GcPd = PdClient> {
+/// The backend and CDC feed body are static generics with production defaults,
+/// so a boot path may inject the simulator or a recording source without naming
+/// any storage enum.
+pub struct AnyDbInstance<
+  B: KvStore + Clone + 'static = PendingKvStore,
+  S: CdcFeedSpi = BackgroundCdcFeed,
+> {
   cfg: AnyDbConfig,
   core_li: Vec<CoreSpec>,
   engine: Rc<EngineCtx<B>>,
@@ -202,8 +203,8 @@ pub struct AnyDbInstance<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: 
   invalidation_cnt: u64,
   /// Collector that folds worker raw batches into durable hourly rows.
   usage_collector: UsageCollector,
-  /// TiKV-backed usage store of this instance.
-  usage_store: TiKvUsageStore<B>,
+  /// KV-backed usage store of this instance.
+  usage_store: KvUsageStore<B>,
   /// Cancellation source bounding each usage flush.
   usage_abort: AbortSource,
   /// Cancellation source stopping the background advisory-lease renewal.
@@ -214,8 +215,6 @@ pub struct AnyDbInstance<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: 
   control_rx: AsyncRx<mpsc::Ring<WorkerReq>>,
   /// Mandatory catalog CDC feed of the Infra core.
   cdc: cdc::CatalogFeed<S>,
-  /// Mandatory GC control-plane source of this instance.
-  gc: Rc<G>,
   /// Monotonic lease epoch held by the embedded coordinator.
   gc_lease_epoch: u64,
   /// Streaming cursor retained across SSI epoch GC ticks.
@@ -230,14 +229,14 @@ pub struct AnyDbInstance<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: 
   _guard: SingletonGuard,
 }
 
-impl AnyDbInstance<TiKvClient, GrpcFeed, PdClient> {
+impl AnyDbInstance<PendingKvStore, BackgroundCdcFeed> {
   /// Starts a fluent builder for customizing plugins and native C-ABI search paths.
   #[must_use]
   pub fn builder(cfg: AnyDbConfig) -> AnyDbBuilder {
     AnyDbBuilder::new(cfg)
   }
 
-  /// Creates the instance from `cfg` over the configured PD/TiKV cluster.
+  /// Creates the instance from `cfg` over the configured local storage backend.
   ///
   /// # Errors
   ///
@@ -254,18 +253,15 @@ impl AnyDbInstance<TiKvClient, GrpcFeed, PdClient> {
     // Capture the feed start before any database is loaded lazily, so an
     // object event committed between boot and the first load is replayed.
     let cdc_start_ts = Tso::new(engine.store.tso.tso().await?);
-    let gc = engine.runtime.gc.clone().ok_or_else(|| {
-      Error::RealCluster(Box::new(String::from("PD GC control plane is unavailable")))
-    })?;
-    pinned(|| Self::from_engine(cfg.into_inner(), engine, plugin_set, cdc_start_ts, gc)).await
+    pinned(|| Self::from_engine(cfg.into_inner(), engine, plugin_set, cdc_start_ts)).await
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
+impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
   /// Boots an embedded instance over an already built static engine.
   ///
   /// The caller owns engine construction, so an injected backend never has to
-  /// be expressed as a storage enum. The GC source is injected the same way.
+  /// be expressed as a storage enum.
   ///
   /// # Errors
   ///
@@ -277,7 +273,6 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     engine: EngineCtx<B>,
     plugin_set: &PluginSet,
     cdc_start_ts: Tso,
-    gc: Rc<G>,
   ) -> Result<Self>
   where
     S: CdcOpen<B>,
@@ -354,7 +349,6 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       control_tx,
       control_rx,
       cdc,
-      gc,
       gc_lease_epoch: 1,
       gc_ssi_cursor: infra::SsiGcCursor::default(),
       gc_maint: gc_maint::MaintCursorState::default(),
@@ -483,7 +477,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi, G: GcPd> Drop for AnyDbInstance<B, S, G> {
+impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> Drop for AnyDbInstance<B, S> {
   fn drop(&mut self) {
     // Embedded sessions can outlive the instance owning the receiver.
     self.engine.runtime.usage_sink.borrow_mut().take();
@@ -509,7 +503,7 @@ thread_local! {
 }
 
 #[inline]
-pub(crate) fn engine_key_of<B: KvClient>(engine: &EngineCtx<B>) -> usize {
+pub(crate) fn engine_key_of<B: KvStore>(engine: &EngineCtx<B>) -> usize {
   Rc::as_ptr(&engine.lease.schema_validator) as usize
 }
 
@@ -602,6 +596,10 @@ pub(crate) fn node_oldest_snapshot_ts(engine_key: usize) -> Option<u64> {
       .get(&engine_key)
       .and_then(CoreSnapshotState::min_ts_opt)
   })
+}
+
+pub(crate) fn has_core_client(engine_key: usize) -> bool {
+  CORE_CLIENT_MAP.with(|map| map.borrow().contains_key(&engine_key))
 }
 
 pub(crate) fn local_node_min(engine_key: usize) -> Option<u64> {
@@ -756,7 +754,7 @@ pub(crate) fn drop_core_client(engine_key: usize) {
 
 /// Runs the advisory lease renewal loop with a caller-supplied period (test hook).
 #[doc(hidden)]
-pub async fn run_advisory_renewal_with_period<B: KvClient>(
+pub async fn run_advisory_renewal_with_period<B: KvStore + Clone + 'static>(
   engine: Rc<EngineCtx<B>>,
   period: Duration,
   stop: impl Future<Output = ()>,

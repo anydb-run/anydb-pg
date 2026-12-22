@@ -11,9 +11,9 @@ use anydb_base::{ColId, DatabaseId, OrgId, OwnedDatum, tso_physical_ms};
 use anydb_catalog::{GeneratedKind, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::AutoIdCache;
-use anydb_fts::TiKvGinStore;
+use anydb_fts::KvGinStore;
 use anydb_index::Handle;
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_partition::PartValue;
 use anydb_pg_proto::{DynamicOidMap, PgOutputVersion, encode_datum_text};
 use anydb_pg_repl::{
@@ -23,13 +23,14 @@ use anydb_pg_repl::{
 };
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use anydb_trigger::ReplRole;
-use hio::{Either, select, spawn_local, time::sleep};
+use hio::{Either, select, spawn_local};
+use hio_exec::sleep;
 use hio_sync::AbortToken;
 use ihash::HashMap;
 use log::{debug, warn};
 
 use crate::{
-  engine::{EngineCtx, OrgCatalog, SubscriptionEntry},
+  engine::{EngineCtx, OrgCatalog, PendingKvStore, SubscriptionEntry},
   sql::{
     dml_host::{coerce_for_column, col_pos_map, remap_row_if_needed},
     exec_bridge::{encode_pk_handle, handle_col, pk_col_li},

@@ -10,7 +10,7 @@ use core::str::from_utf8;
 use std::rc::Rc;
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -19,7 +19,7 @@ use hio_sync::AbortSource;
 
 type TestResult = Result<(), String>;
 
-async fn exec_all(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> Result<(), String> {
+async fn exec_all(session: &mut EmbedSqlSession<ScopedMemKvStore>, sql: &str) -> Result<(), String> {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -29,7 +29,7 @@ async fn exec_all(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> R
 }
 
 async fn cell_str(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   query: &str,
 ) -> Result<Option<String>, String> {
   let abort = AbortSource::new();
@@ -51,7 +51,7 @@ async fn cell_str(
   )
 }
 
-async fn build() -> Result<EmbedSqlSession<MockTiKvClient>, String> {
+async fn build() -> Result<EmbedSqlSession<ScopedMemKvStore>, String> {
   let cfg = AnyDbConfig {
     work_mem: 64 * 1024,
     ..AnyDbConfig::default()

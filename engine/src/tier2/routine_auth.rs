@@ -2,7 +2,7 @@
 
 use anydb_base::{EngineKind, RoleId, RoleScope, TimeoutBudget};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_org::OrgRole;
 use anydb_pg_err::{SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_UNDEFINED_OBJECT};
 use anydb_pg_proto::{PgResult, pg_error};
@@ -16,7 +16,7 @@ use crate::{engine::EngineCtx, sql::exec_bridge::store_diag};
 /// A missing persisted owner is rejected instead of silently authorizing the
 /// caller: an ownerless row is a corrupt definition, and letting a
 /// non-superuser use it would grant a routine it never owned.
-pub(crate) async fn require_routine_owner<B: KvClient>(
+pub(crate) async fn require_routine_owner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sig_text: &str,
@@ -41,7 +41,7 @@ pub(crate) async fn require_routine_owner<B: KvClient>(
   ))
 }
 
-pub(crate) async fn role_inherits_owner<B: KvClient>(
+pub(crate) async fn role_inherits_owner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   owner_id: RoleId,
@@ -81,7 +81,7 @@ pub(crate) async fn role_inherits_owner<B: KvClient>(
 /// out-of-scope owner is rejected instead of falling back to the invoker,
 /// which would downgrade the definer guarantee. A non-superuser owner must be
 /// allowed on the current database and must not have expired.
-pub(crate) async fn definer_identity<B: KvClient>(
+pub(crate) async fn definer_identity<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sig_text: &str,

@@ -2,7 +2,7 @@ use super::*;
 
 /// Owned snapshot of `BridgeCtx` so trampoline-boxed cascade steps are `'static`
 /// and execute at O(1) native stack depth.
-pub(super) struct OwnedCascadeBridge<B: KvClient> {
+pub(super) struct OwnedCascadeBridge<B: KvStore + Clone + 'static> {
   engine: Rc<EngineCtx<B>>,
   auth: SessionIdentity,
   login_role_name: Rc<str>,
@@ -30,7 +30,7 @@ pub(super) struct OwnedCascadeBridge<B: KvClient> {
   trampoline: RoutineTrampoline,
 }
 
-impl<B: KvClient> OwnedCascadeBridge<B> {
+impl<B: KvStore + Clone + 'static> OwnedCascadeBridge<B> {
   pub(super) fn from_bridge(ctx: &BridgeCtx<'_, B>) -> Self {
     Self {
       engine: Rc::clone(&ctx.engine_rc),

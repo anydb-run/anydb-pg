@@ -6,11 +6,11 @@
 //! next statement reloads the authoritative descriptor from the catalog.
 
 use anydb_base::{DatabaseId, OrgId};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::Tier2State;
 
-impl<B: KvClient> Tier2State<B> {
+impl<B: KvStore + Clone + 'static> Tier2State<B> {
   /// Drops every scheme rooted at `table_id` and every parent referencing it.
   pub fn invalidate_partition_table(
     &self,

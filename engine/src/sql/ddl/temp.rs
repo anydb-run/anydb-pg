@@ -7,7 +7,7 @@
 //! registration exists.
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use hipstr::LocalHipStr;
 
 use super::{prelude::*, storage::drop_table_storage};
@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Removes every temporary table owned by one session.
-pub(crate) async fn drop_session_temp_tables<B: KvClient>(
+pub(crate) async fn drop_session_temp_tables<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   owner: u32,
@@ -59,7 +59,7 @@ pub(crate) async fn drop_session_temp_tables<B: KvClient>(
 /// Runs on a cold database load. A same-node session is live while its cancel
 /// registration exists; a remote owner is live while its node lease has not
 /// expired.
-pub(crate) async fn sweep_stale_temp_tables<B: KvClient>(
+pub(crate) async fn sweep_stale_temp_tables<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,

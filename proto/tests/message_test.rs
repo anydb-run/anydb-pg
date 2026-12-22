@@ -4,8 +4,7 @@ mod common;
 
 use std::borrow::Cow;
 
-use anydb_base::{Error, Oid, SqlType};
-use anydb_pg_err::OidMap;
+use anydb_base::{Error, Oid, OidMap, SqlType};
 use anydb_pg_proto::{
   AuthKind, BeMessage, BindBody, BindMessage, CloseMessage, CopyResponse, DescribeMessage,
   ErrorResponse, ExecuteMessage, FeMessage, FeStartupPacket, FieldDescription, FormatCode,

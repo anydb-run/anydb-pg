@@ -7,7 +7,7 @@ use std::{
 };
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, RowBatch, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -20,8 +20,8 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn new_session() -> Result<
   (
-    Rc<EngineCtx<MockTiKvClient>>,
-    EmbedSqlSession<MockTiKvClient>,
+    Rc<EngineCtx<ScopedMemKvStore>>,
+    EmbedSqlSession<ScopedMemKvStore>,
   ),
   Box<dyn error::Error>,
 > {
@@ -35,7 +35,7 @@ async fn new_session() -> Result<
 }
 
 async fn run_sql<'a>(
-  session: &'a mut EmbedSqlSession<MockTiKvClient>,
+  session: &'a mut EmbedSqlSession<ScopedMemKvStore>,
   text: &str,
 ) -> Result<RowBatch<'a>, Box<dyn error::Error>> {
   let abort = AbortSource::new();

@@ -4,11 +4,11 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{
-  Catalog, SYS_ADVISORY_LOCK, TableLockHolderId, TableLockScope, parse_table_lock_holder_key,
-  table_boundary, table_prefix_with,
+  Catalog, SYS_ADVISORY_LOCK, TableLockHolderId, TableLockScope, hlc_to_tso_u64,
+  parse_table_lock_holder_key, table_boundary, table_prefix_with,
 };
-use anydb_kv::KvClient;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{KvStore, KvTxn};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -25,7 +25,7 @@ fn ok<T>(res: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
 }
 
 async fn run(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<(), Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -38,11 +38,13 @@ async fn run(
 }
 
 async fn lock_rows(
-  catalog: &Catalog<MockTiKvClient>,
+  catalog: &Catalog<ScopedMemKvStore>,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Box<dyn error::Error>> {
   let begin = table_prefix_with(SYS_ADVISORY_LOCK, 0);
   let end = table_boundary(SYS_ADVISORY_LOCK + 1);
-  let ts = catalog.backend().tso().await?;
+  let txn = catalog.backend().begin(None).await?;
+  let ts = hlc_to_tso_u64(txn.start_ts())?;
+  let _ = txn.rollback().await;
   let (rows, _) = catalog
     .scan_page_at(begin, end, ts, 64, TimeoutBudget::empty())
     .await?;
@@ -50,7 +52,7 @@ async fn lock_rows(
 }
 
 async fn holder_rows(
-  catalog: &Catalog<MockTiKvClient>,
+  catalog: &Catalog<ScopedMemKvStore>,
 ) -> Result<Vec<(Vec<u8>, Vec<u8>)>, Box<dyn error::Error>> {
   Ok(
     lock_rows(catalog)
@@ -62,7 +64,7 @@ async fn holder_rows(
 }
 
 async fn other_can_lock(
-  other: &mut EmbedSqlSession<MockTiKvClient>,
+  other: &mut EmbedSqlSession<ScopedMemKvStore>,
 ) -> Result<bool, Box<dyn error::Error>> {
   run(other, "BEGIN").await?;
   let abort = AbortSource::new();
@@ -80,7 +82,7 @@ async fn other_can_lock(
 }
 
 async fn extended_insert(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   stmt: &str,
   portal: &str,
   sql: &str,
@@ -116,11 +118,13 @@ fn r36p02_extended_pipeline_releases_and_guards_table_locks() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
-    let client = MockTiKvClient::new(cluster, keyspace);
+    let client = cluster.scoped(keyspace.clone());
     let probe = client.clone();
-    let engine = Rc::new(EngineCtx::from_backend(client, &cfg)?);
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+      client, keyspace, &cfg,
+    )?);
     let (org, database, role) = engine
       .seed(
         "r36p02_org",
@@ -197,11 +201,13 @@ fn r36p02_simple_batch_releases_table_locks() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
-    let client = MockTiKvClient::new(cluster, keyspace);
+    let client = cluster.scoped(keyspace.clone());
     let probe = client.clone();
-    let engine = Rc::new(EngineCtx::from_backend(client, &cfg)?);
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+      client, keyspace, &cfg,
+    )?);
     let (org, database, role) = engine
       .seed(
         "r36p02_s_org",

@@ -11,9 +11,9 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling, biject64};
 use anydb_index::{HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, VectorMetric};
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::MockCluster;
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KeyRange, KvStore};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SessionExecSpi;
 use anydb_runtime::AnyDbConfig;
 use anydb_tuple::encode_i64;
@@ -23,7 +23,7 @@ use hnsw::{run_sql, scalar_text};
 use mapping::{index_spec, raw_delete_li, raw_put_li, relation_id};
 use worker::on_worker;
 
-use crate::{hnsw, mapping, support, worker};
+use crate::{hnsw, mapping, probe_store::ProbeStore, support, worker};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -39,13 +39,16 @@ fn node_row_key(spec: &KvHnsw, tag: u8, node: u64) -> Result<Vec<u8>, Box<dyn er
 }
 
 /// Reads and decodes the vector row of one node.
-fn vector_of_node(
-  cluster: &MockCluster,
-  codec: &KeyspaceCodec,
+async fn vector_of_node<B: KvStore + Clone + 'static>(
+  store: &B,
   spec: &KvHnsw,
   node: u64,
 ) -> Result<Option<Vec<f32>>, TestError> {
-  match cluster.get_value(&codec.pack_key(&spec.vector_key(node)?), cluster.tso_one()) {
+  match store
+    .get(&spec.vector_key(node)?, None, None)
+    .await
+    .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?
+  {
     Some(raw) => Ok(Some(
       anydb_index::decode_vector(&raw)
         .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?,
@@ -104,7 +107,7 @@ fn flush_error_keeps_intents_for_replay() -> TestResult {
       let forged_key = node_row_key(&spec, HANDLE_TAG, 5)?;
       let mut forged_value = vec![0_u8];
       forged_value.extend_from_slice(&encode_i64(9999));
-      raw_put_li(&cluster, &codec, vec![(forged_key.clone(), forged_value)])?;
+      raw_put_li(&cluster, &codec, vec![(forged_key.clone(), forged_value)]).await?;
 
       let err = session
         .execute_simple(
@@ -126,17 +129,24 @@ fn flush_error_keeps_intents_for_replay() -> TestResult {
       let intent_begin =
         anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
       let intent_end = anydb_base::strinc(&intent_begin).ok_or("intent prefix has no end")?;
-      let packed = codec.pack_range(&intent_begin, &intent_end);
-      let intent_li = cluster.scan_range(&packed.start, &packed.end, cluster.tso_one(), 100);
+      let intent_li = engine
+        .kv_backend()
+        .scan(
+          &KeyRange::forward(intent_begin.clone(), intent_end.clone(), 100),
+          None,
+          None,
+        )
+        .await
+        .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?;
       assert_eq!(intent_li.len(), 1, "the failed flush keeps its marker row");
       assert_eq!(
-        intent_li[0].1.len(),
+        intent_li[0].val.len(),
         8,
         "the marker row holds one transaction version"
       );
 
       // Recovery: the forged row is gone, so the replay binds normally.
-      raw_delete_li(&cluster, &codec, &[forged_key])?;
+      raw_delete_li(&cluster, &codec, &[forged_key]).await?;
       engine.mark_db_stale(org.org_id, database.db_id, 0, None);
       run_sql(&mut session, "SELECT count(*) FROM it_stuck").await?;
       let budget = TimeoutBudget::empty();
@@ -158,13 +168,15 @@ fn flush_error_keeps_intents_for_replay() -> TestResult {
         Some(raw_5)
       );
       assert_eq!(
-        vector_of_node(&cluster, &codec, &spec, 5)?,
+        vector_of_node(&engine.kv_backend(), &spec, 5).await?,
         Some(vec![1.0, 1.0, 1.0])
       );
-      let packed = codec.pack_range(&intent_begin, &intent_end);
       assert!(
-        cluster
-          .scan_range(&packed.start, &packed.end, cluster.tso_one(), 100)
+        engine
+          .kv_backend()
+          .scan(&KeyRange::forward(intent_begin, intent_end, 100), None, None)
+          .await
+          .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?
           .is_empty(),
         "the replay consumed its intent rows"
       );
@@ -245,7 +257,7 @@ fn dropped_index_intent_skips_without_error() -> TestResult {
         &Handle::Int(77).encode_handle(),
       );
       let intent = 201_u64.to_be_bytes().to_vec();
-      raw_put_li(&cluster, &codec, vec![(intent_key, intent)])?;
+      raw_put_li(&cluster, &codec, vec![(intent_key, intent)]).await?;
 
       // The cold load replays the batch: the flush drops the mutations of the
       // dropped pair and stays a success, so the replay clears its row.
@@ -254,14 +266,16 @@ fn dropped_index_intent_skips_without_error() -> TestResult {
       let intent_begin =
         anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
       let intent_end = anydb_base::strinc(&intent_begin).ok_or("intent prefix has no end")?;
-      let packed = codec.pack_range(&intent_begin, &intent_end);
       assert!(
-        cluster
-          .scan_range(&packed.start, &packed.end, cluster.tso_one(), 100)
+        engine
+          .kv_backend()
+          .scan(&KeyRange::forward(intent_begin, intent_end, 100), None, None)
+          .await
+          .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?
           .is_empty(),
         "the replay consumed the intent of the dropped index"
       );
-      assert_eq!(vector_of_node(&cluster, &codec, &spec, 77)?, None);
+      assert_eq!(vector_of_node(&engine.kv_backend(), &spec, 77).await?, None);
       Ok::<(), Box<dyn error::Error>>(())
     })
     .map_err(|err| err.to_string())?;
@@ -280,7 +294,11 @@ fn replay_intent_li_pages_beyond_work_mem() -> TestResult {
         work_mem: 8 * 1024,
         ..AnyDbConfig::default()
       };
-      let (engine, cluster) = support::engine_parts(&cfg).map_err(|err| err.to_string())?;
+      let cluster = MockKvCluster::new();
+      let codec = support::resolve_keyspace(&cluster, &cfg).map_err(|err| err.to_string())?;
+      let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+      let engine = EngineCtx::from_backend_with_keyspace(store, codec.clone(), &cfg)
+        .map_err(|err| err.to_string())?;
       let (org, database, role) = engine
         .seed(
           "r10k11replay",
@@ -317,7 +335,6 @@ fn replay_intent_li_pages_beyond_work_mem() -> TestResult {
         .table_id
         .get();
       let index_id = spec.index_id.get();
-      let codec = support::resolve_keyspace(&cluster, &cfg).map_err(|err| err.to_string())?;
 
       let row_cnt = 120_i64;
       let mut values = String::new();
@@ -347,12 +364,15 @@ fn replay_intent_li_pages_beyond_work_mem() -> TestResult {
         let intent = 301_u64.to_be_bytes().to_vec();
         pair_li.push((key, intent));
       }
-      raw_put_li(&cluster, &codec, pair_li)?;
+      raw_put_li(&cluster, &codec, pair_li).await?;
 
-      let scan_before = cluster.scan_limit_li().len();
+      // Isolate replay from catalog reload and the SELECT's own table scan.
+      let intent_begin =
+        anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
+      metric.scan_prefix_filter.replace(Some(intent_begin.clone()));
       engine.mark_db_stale(org.org_id, database.db_id, 0, None);
       run_sql(&mut session, "SELECT count(*) FROM it_paged").await?;
-      let scan_li = cluster.scan_limit_li()[scan_before..].to_vec();
+      let scan_li = metric.filtered_scan_limit_li.take();
       assert!(
         scan_li.iter().all(|&limit| limit != u32::MAX),
         "replay used an unbounded scan: {scan_li:?}"
@@ -363,22 +383,22 @@ fn replay_intent_li_pages_beyond_work_mem() -> TestResult {
         "replay must page by work_mem, saw {scan_li:?}"
       );
 
-      let intent_begin =
-        anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
       let intent_end = anydb_base::strinc(&intent_begin).ok_or("intent prefix has no end")?;
-      let packed = codec.pack_range(&intent_begin, &intent_end);
       assert!(
-        cluster
-          .scan_range(&packed.start, &packed.end, cluster.tso_one(), 1_000)
+        engine
+          .kv_backend()
+          .scan(&KeyRange::forward(intent_begin, intent_end, 1_000), None, None)
+          .await
+          .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?
           .is_empty(),
         "the paged replay kept its intent rows"
       );
       assert_eq!(
-        vector_of_node(&cluster, &codec, &spec, 1_000)?,
+        vector_of_node(&engine.kv_backend(), &spec, 1_000).await?,
         Some(vec![0.0, 0.0, 0.0])
       );
       assert_eq!(
-        vector_of_node(&cluster, &codec, &spec, 1_000 + row_cnt as u64 - 1)?,
+        vector_of_node(&engine.kv_backend(), &spec, 1_000 + row_cnt as u64 - 1).await?,
         Some(vec![119.0, 0.0, 0.0])
       );
       Ok::<(), Box<dyn error::Error>>(())

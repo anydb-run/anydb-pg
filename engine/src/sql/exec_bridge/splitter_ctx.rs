@@ -5,13 +5,11 @@ use core::ops::Range;
 use anydb_base::{ColId, HandleKind, OwnedDatum};
 use anydb_catalog::{ColumnMeta, ConstraintKind, TableMeta};
 use anydb_expr::ColumnHint;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_plan::{
   column_hint,
   ir::{IndexScanNode, ScanNode},
-  numeric_bounds,
 };
-use anydb_tuple::{encode_tikv_column_default, is_tikv_table_scan_wire};
 
 use super::*;
 
@@ -70,7 +68,7 @@ pub(super) fn build_splitter_ctx_from_lookup(
 }
 
 /// Builds the splitter context of one leaf from the scan it contains.
-pub(super) fn build_splitter_ctx_for_leaf<B: KvClient>(
+pub(super) fn build_splitter_ctx_for_leaf<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanRef<'_>,
   root: PlanId,
@@ -80,7 +78,7 @@ pub(super) fn build_splitter_ctx_for_leaf<B: KvClient>(
     plan,
     root,
     param_value_li,
-    ctx.engine.backend.copr_cache_enabled(),
+    false,
     |table_id| ctx.table_meta(table_id).ok(),
   )
 }
@@ -127,21 +125,9 @@ fn scan_fallback_wire_ok(table: &TableMeta) -> bool {
     || table.column_li.iter().any(column_wire_ok)
 }
 
-/// Whether one catalog column and its `missing_val` encode cleanly for TiKV.
+/// Whether one catalog column encodes cleanly for pushed scan execution.
 fn column_wire_ok(column: &ColumnMeta) -> bool {
-  if column.dropped {
-    return false;
-  }
-  let (prec, scale) = if column.pg_type == SqlType::Numeric {
-    numeric_bounds(column.typmod).unzip()
-  } else {
-    (None, None)
-  };
-  let numeric_finite = !column.has_non_finite_numeric;
-  is_tikv_table_scan_wire(column.pg_type, prec, scale, numeric_finite)
-    && column.missing_val.as_ref().is_none_or(|datum| {
-      encode_tikv_column_default(column.pg_type, prec, scale, numeric_finite, datum).is_some()
-    })
+  !column.dropped && !column.has_non_finite_numeric
 }
 
 /// Column hints of one scan, indexed by its output row slot.

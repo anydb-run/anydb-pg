@@ -1,6 +1,6 @@
 //! `ALTER SEQUENCE` execution and sequence option/ownership helpers.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_parser::SequenceSpec;
 
 use super::{
@@ -14,7 +14,7 @@ use super::{
 use crate::engine::ObjAclKind;
 
 /// Applies `ALTER SEQUENCE` options, `RESTART`, `OWNED BY`, and `OWNER TO`.
-pub(super) async fn exec_alter_sequence<B: KvClient>(
+pub(super) async fn exec_alter_sequence<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   def: &AlterTable,
 ) -> PgResult<()> {
@@ -485,7 +485,7 @@ fn expr_i64(arena: &AstArena<'_>, id: ExprAstId) -> Option<i64> {
 }
 
 /// Resolves one `OWNED BY` target after validating the column and its owner.
-fn resolve_sequence_owner<B: KvClient>(
+fn resolve_sequence_owner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   target_parts: &[String],

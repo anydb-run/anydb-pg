@@ -8,10 +8,10 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{DatabaseId, OrgId, SqlType, TableId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, KeyspaceCodec, OrgId, SqlType, TableId, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv::{KeyspaceCodec, KvClient, ReadMode, ScanReq};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{KeyRange as SpiKeyRange, KvStore};
 use anydb_pg_engine::{
   EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage, auth::auth_lookup,
 };
@@ -30,10 +30,10 @@ const TABLE: &str = "r11p11_t";
 const NOTE_INDEX: &str = "r11p11_note_idx";
 
 struct Fixture {
-  engine: Rc<EngineCtx<MockTiKvClient>>,
-  cluster: MockCluster,
+  engine: Rc<EngineCtx<ScopedMemKvStore>>,
+  cluster: MockKvCluster,
   keyspace: KeyspaceCodec,
-  session: EmbedSqlSession<MockTiKvClient>,
+  session: EmbedSqlSession<ScopedMemKvStore>,
   auth: SessionIdentity,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -42,10 +42,11 @@ struct Fixture {
 impl Fixture {
   async fn new() -> Result<Self, Box<dyn error::Error>> {
     let cfg = AnyDbConfig::default();
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
-    let engine = Rc::new(EngineCtx::from_backend(
-      MockTiKvClient::new(cluster.clone(), keyspace.clone()),
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+      cluster.scoped(keyspace.clone()),
+      keyspace.clone(),
       &cfg,
     )?);
     let (org, database, role) = engine
@@ -68,7 +69,7 @@ impl Fixture {
 }
 
 async fn run_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<Vec<u8>>>>, Box<dyn error::Error>> {
   let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
@@ -151,7 +152,7 @@ fn key_row(id: i64) -> InboundRow {
   row_of(vec![Some(id.to_string().into_bytes())])
 }
 
-async fn index_key_li<B: KvClient>(
+async fn index_key_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -187,7 +188,7 @@ async fn index_key_li<B: KvClient>(
   Ok(key_li)
 }
 
-async fn index_keys_of<B: KvClient>(
+async fn index_keys_of<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   meta: &anydb_catalog::TableMeta,
   index: &str,
@@ -197,29 +198,19 @@ async fn index_keys_of<B: KvClient>(
   };
   let (begin, end) =
     index_range(meta.phys_table_id, i64::try_from(idx.index_id.get())?).to_kv_bounds();
+  let range = SpiKeyRange::forward(begin, end, 1_000);
   Ok(
     engine
       .kv_backend()
-      .scan(ScanReq {
-        begin,
-        end,
-        limit: 1_000,
-        ts: engine.kv_backend().tso().await?,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: "r11p11_update_default".into(),
-        budget: TimeoutBudget::empty(),
-        now: Instant::now(),
-      })
+      .scan(&range, None, None)
       .await?
       .into_iter()
-      .map(|(key, _)| key)
+      .map(|pair| pair.key)
       .collect(),
   )
 }
 
-fn new_sink(fx: &Fixture) -> EmbedInboundSink<MockTiKvClient> {
+fn new_sink(fx: &Fixture) -> EmbedInboundSink<ScopedMemKvStore> {
   EmbedInboundSink::new(
     InboundSinkStorage {
       backend: fx.engine.backend.clone(),
@@ -650,8 +641,9 @@ fn preserved_target_only_value_survives_restart() -> TestResult {
     let org_id = fx.org_id;
     let db_id = fx.db_id;
     drop(fx);
-    let cold = Rc::new(EngineCtx::from_backend(
-      MockTiKvClient::new(cluster, keyspace),
+    let cold = Rc::new(EngineCtx::from_backend_with_keyspace(
+      cluster.scoped(keyspace.clone()),
+      keyspace,
       &AnyDbConfig::default(),
     )?);
     let mut cold_session = EmbedSqlSession::new(Rc::clone(&cold), auth);

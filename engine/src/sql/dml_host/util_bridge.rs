@@ -3,13 +3,13 @@
 use core::ops::Range;
 
 use anydb_exec::unnest_item_li;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::*;
 use crate::engine::IncomingFk;
 
 /// Evaluates one expression, reserving distributed sequence values on demand.
-pub(super) async fn eval_expr_with_refill<B: KvClient>(
+pub(super) async fn eval_expr_with_refill<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   sequence: &Rc<RefCell<SequenceState>>,
   budget: TimeoutBudget,
@@ -43,7 +43,7 @@ pub(super) async fn eval_expr_with_refill<B: KvClient>(
 ///
 /// Scalar columns repeat across every expanded row while a set-returning
 /// column spreads its elements and pads shorter columns with `NULL`.
-pub(super) async fn value_row_li<B: KvClient>(
+pub(super) async fn value_row_li<B: KvStore + Clone + 'static>(
   ctx: &DmlExecCtx<'_, B>,
   source: (Range<u32>, u32),
 ) -> PgResult<Vec<DataRow>> {
@@ -131,7 +131,7 @@ enum InsertColumn {
   Scalar(OwnedDatum),
   Spread(Vec<OwnedDatum>),
 }
-pub(super) fn table_fk_li<B: KvClient>(
+pub(super) fn table_fk_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   table_id: TableId,
@@ -150,7 +150,7 @@ pub(super) fn table_fk_li<B: KvClient>(
 /// Uses the catalog directory's maintained reverse index (including
 /// self-referencing foreign keys) so a parent `DELETE` or `UPDATE` never scans
 /// the whole database.
-pub(super) fn referencing_fk_li<B: KvClient>(
+pub(super) fn referencing_fk_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   parent: &TableMeta,

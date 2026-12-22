@@ -5,7 +5,7 @@
 //! commands still parse and validate their targets against the live catalog,
 //! and `VACUUM ANALYZE` collects statistics through the regular analyze path.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_err::SQLSTATE_UNDEFINED_DATABASE;
 use anydb_pg_parser::ReindexKind;
 use hio_sync::AbortToken;
@@ -19,7 +19,7 @@ use crate::{
   },
 };
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Accepts maintenance and catalog-utility statements the planner does not
   /// model.
   ///
@@ -433,7 +433,7 @@ fn has_analyze_option(arena: &AstArena<'_>, option_li: NodeList) -> bool {
 }
 
 /// Whether one relation path names a registered view.
-fn view_exists<B: KvClient>(
+fn view_exists<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   part_li: &[String],

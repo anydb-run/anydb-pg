@@ -278,7 +278,7 @@ fn sink_encodes_a_logical_batch_and_arms_the_safe_point() {
   backend.seed_slot(&slot);
   let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
   let key = row_key();
-  let aad = anydb_store::RowKeyAad::new(anydb_base::KeyspaceId::new(3).expect("ks"), &key);
+  let aad = anydb_tuple::RowKeyAad::new(anydb_base::KeyspaceId::new(3).expect("ks"), &key);
   let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0, aad).expect("encode row");
   let mutation = LogicalMutation {
     key: &key,

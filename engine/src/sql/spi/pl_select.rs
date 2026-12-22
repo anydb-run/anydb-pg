@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Stores a prepared slot for a top-level `SELECT pl_fn(...)` call.
   pub(super) fn store_pl_select_prepared(
     &mut self,

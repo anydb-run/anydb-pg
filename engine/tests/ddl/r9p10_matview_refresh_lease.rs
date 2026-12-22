@@ -4,13 +4,16 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling, tso_physical_ms};
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID};
-use anydb_runtime::AnyDbConfig;
+use anydb_catalog::MeshLockWake;
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID};
+use anydb_runtime::{AnyDbConfig, runtime::unique_node_id};
 use hio::MockRuntime;
 
 use crate::{
   ddl_error::run_err,
   ddl_query::{cell, run},
+  probe_store::ProbeStore,
   support::{self, SimEngine},
 };
 
@@ -80,7 +83,14 @@ fn crashed_refresh_lease_expires_and_peer_takes_over() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let engine = Rc::new(support::mock_engine(&cfg)?);
+    let cluster = MockKvCluster::new();
+    let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
+    let (client, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+      client,
+      keyspace.clone(),
+      &cfg,
+    )?);
     let (org, db, role) = engine
       .seed(
         "r9p10_lease_org",
@@ -129,7 +139,13 @@ fn crashed_refresh_lease_expires_and_peer_takes_over() -> TestResult {
 
     run(&mut session, "INSERT INTO mv_lease_src VALUES (2, 'two')").await?;
 
-    let peer = Rc::new(engine.clone_node(&cfg)?);
+    let peer = Rc::new(EngineCtx::from_backend_with_keyspace_and_wake(
+      engine.backend.clone(),
+      keyspace,
+      &cfg,
+      unique_node_id()?,
+      Rc::new(MeshLockWake::new()?),
+    )?);
     peer.mark_db_stale(org.org_id, db.db_id, 0, None);
     peer.ensure_db_loaded(org.org_id, db.db_id, budget).await?;
     let mut peer_session = EmbedSqlSession::new(Rc::clone(&peer), auth);
@@ -139,8 +155,7 @@ fn crashed_refresh_lease_expires_and_peer_takes_over() -> TestResult {
       "a live refresh lease must reject a peer refresh"
     );
 
-    let cluster = engine.sim_cluster().ok_or("missing mock cluster")?;
-    cluster.advance_physical_ms(60_001);
+    metric.ts_offset_ms.set(60_001);
     run(&mut peer_session, "REFRESH MATERIALIZED VIEW mv_lease").await?;
 
     let rows = run(

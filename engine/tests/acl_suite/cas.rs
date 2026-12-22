@@ -4,27 +4,176 @@
 //! an increment, and through two concurrent sessions to prove a merged table
 //! ACL record keeps every grantee.
 
-use std::rc::Rc;
+use crate::support::SimEngine as _;
+use core::{cell::Cell, future::Future};
+use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::Catalog;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  WriteCond, WriteItem,
+};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_runtime::{AnyDbConfig, Error};
 use hio::{MockRuntime, join};
+use hlc_clock::HlcTs;
 
 use super::login;
 use crate::{
   pl_sql::{exec_all, exec_err},
-  support::{SimEngine, mock_engine},
+  support::mock_engine,
 };
+
+#[derive(Clone)]
+struct ConflictOnceStore {
+  inner: ScopedMemKvStore,
+  fail_commit: Rc<Cell<bool>>,
+}
+
+struct ConflictOnceTxn {
+  inner: <ScopedMemKvStore as KvStore>::Txn,
+  fail_commit: Rc<Cell<bool>>,
+}
+
+impl KvTxn for ConflictOnceTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  fn get(
+    &self,
+    key: &[u8],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
+    self.inner.get(key, deadline)
+  }
+
+  fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
+    self.inner.batch_get(key_li, deadline)
+  }
+
+  fn scan(
+    &self,
+    range: &KeyRange,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Vec<KvPair>>> {
+    self.inner.scan(range, deadline)
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<()>> {
+    self.inner.lock_keys(key_li, mode, wait, deadline)
+  }
+
+  fn unlock_keys(&mut self, key_li: &[&[u8]]) -> impl Future<Output = KvResult<()>> {
+    self.inner.unlock_keys(key_li)
+  }
+
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    if self.fail_commit.replace(false) {
+      let _ = self.inner.rollback().await;
+      return Err(KvErr::Conflict);
+    }
+    self.inner.commit(deadline).await
+  }
+
+  fn rollback(self) -> impl Future<Output = KvResult<()>> {
+    self.inner.rollback()
+  }
+}
+
+impl KvStore for ConflictOnceStore {
+  type Txn = ConflictOnceTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
+    self.inner.get(key, read_ts, deadline)
+  }
+
+  fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline)
+  }
+
+  fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Vec<KvPair>>> {
+    self.inner.scan(range, read_ts, deadline)
+  }
+
+  fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<HlcTs>> {
+    self.inner.write_batch(item_li, deadline)
+  }
+
+  fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<u64>> {
+    self.inner.delete_range(start, end, deadline)
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    Ok(ConflictOnceTxn {
+      inner: self.inner.begin(deadline).await?,
+      fail_commit: Rc::clone(&self.fail_commit),
+    })
+  }
+}
 
 type TestResult = Result<(), String>;
 
 const ORG: &str = "rev07f3e3_acl_cas";
 
 /// Increments one big-endian counter through the atomic CAS helper.
-async fn bump(catalog: &Catalog<MockTiKvClient>, key: &[u8]) -> Result<(), Error> {
+async fn bump(catalog: &Catalog<impl KvStore>, key: &[u8]) -> Result<(), Error> {
   catalog
     .update_raw_with_retry(key, TimeoutBudget::empty(), |current| {
       let value = current.map_or(0_u64, |raw| {
@@ -77,12 +226,12 @@ fn update_raw_with_retry_replays_a_transient_conflict() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
     let engine = mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?;
-    let cat = Catalog::new(engine.backend.clone()).map_err(|e| e.to_string())?;
+    let store = ConflictOnceStore {
+      inner: engine.backend.clone(),
+      fail_commit: Rc::new(Cell::new(true)),
+    };
+    let cat = Catalog::new(store).map_err(|e| e.to_string())?;
     let key = b"acl/cas/retry";
-    engine
-      .sim_cluster()
-      .ok_or("mock cluster")?
-      .inject_prewrite_conflict();
     bump(&cat, key).await.map_err(|e| e.to_string())?;
     let raw = cat
       .get_raw(key, TimeoutBudget::empty())
@@ -156,9 +305,9 @@ fn concurrent_grants_keep_every_grantee_in_one_table_record() -> TestResult {
 
 /// Builds a sibling core that shares the cluster but keeps its own ACL cache.
 fn sibling_core(
-  base: &EngineCtx<MockTiKvClient>,
+  base: &EngineCtx<ScopedMemKvStore>,
   cfg: &AnyDbConfig,
-) -> Result<Rc<EngineCtx<MockTiKvClient>>, String> {
+) -> Result<Rc<EngineCtx<ScopedMemKvStore>>, String> {
   base
     .clone_core(cfg)
     .map(Rc::new)
@@ -167,7 +316,7 @@ fn sibling_core(
 
 /// Reloads one database so the next statement reads the committed ACL record.
 async fn reload(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
 ) -> TestResult {

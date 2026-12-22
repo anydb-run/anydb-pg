@@ -1,6 +1,6 @@
 //! Index creation, including GIN and HNSW backfill.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_sql_ir::{NullOrder, SortDir};
 
 use super::{
@@ -15,7 +15,7 @@ use super::{
   prelude::*,
 };
 
-pub(super) async fn exec_create_index<B: KvClient>(
+pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   catalog: &EmbedCatalog,
   _txn: Option<Rc<Mutex<SqlTxn<B>>>>,
@@ -465,7 +465,7 @@ pub(super) async fn exec_create_index<B: KvClient>(
 }
 
 /// Inputs of one index descriptor publish.
-struct IndexPublishReq<'a, B: KvClient> {
+struct IndexPublishReq<'a, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   auth: &'a SessionIdentity,
   table_meta: &'a TableMeta,
@@ -480,7 +480,7 @@ struct IndexPublishReq<'a, B: KvClient> {
 /// `target_meta_li` holds the leaf descriptors that need a remapped child copy;
 /// the parent is always published. The descriptor carries the family in
 /// `TableMeta::index_li`, which is the only index definition track.
-async fn publish_index_descriptor<B: KvClient>(req: IndexPublishReq<'_, B>) -> PgResult<()> {
+async fn publish_index_descriptor<B: KvStore + Clone + 'static>(req: IndexPublishReq<'_, B>) -> PgResult<()> {
   let IndexPublishReq {
     engine,
     auth,

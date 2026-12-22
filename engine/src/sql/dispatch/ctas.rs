@@ -1,6 +1,6 @@
 //! `CREATE TABLE AS SELECT` target resolution and row filling.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::*;
 
@@ -63,7 +63,7 @@ pub(super) fn merge_ctas_cleanup_error(fill: Box<PgDiag>, cleanup: Box<PgDiag>) 
 }
 
 /// Copies the rows produced by one CTAS query through the DML insert pipeline.
-pub(super) async fn fill_ctas_rows<'a, B: KvClient>(
+pub(super) async fn fill_ctas_rows<'a, B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   guc: &HashMap<String, String>,

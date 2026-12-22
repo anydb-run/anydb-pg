@@ -63,17 +63,6 @@ const fn is_ident_cont(b: u8) -> bool {
   is_ident_start(b) || b.is_ascii_digit() || b == b'$'
 }
 
-/// ASCII hex value.
-#[inline]
-const fn hex_val(b: u8) -> Option<u32> {
-  match b {
-    b'0'..=b'9' => Some((b - b'0') as u32),
-    b'a'..=b'f' => Some((b - b'a' + 10) as u32),
-    b'A'..=b'F' => Some((b - b'A' + 10) as u32),
-    _ => None,
-  }
-}
-
 /// PostgreSQL scanner over one SQL string.
 pub struct Lexer<'a> {
   src: &'a str,

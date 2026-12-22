@@ -1,8 +1,9 @@
 //! Subscription worker loop and initial copy replay.
 
-use anydb_autoid::{SysIdAllocator, TiKvAutoIdStore};
-use anydb_base::{ExpBackoff, LeaseOwnerId, TimeoutBudget, UserId};
+use anydb_autoid::{KvAutoIdStore, SysIdAllocator};
+use anydb_base::{LeaseOwnerId, TimeoutBudget, UserId};
 use anydb_catalog::{Catalog, SubLease};
+use hio_ctrl::ExpBackoff;
 use hio_sync::AbortSource;
 use log::error;
 
@@ -27,12 +28,12 @@ use self::{
 type ExitHook = Rc<dyn Fn(u64)>;
 
 /// Shared resources for spawning an inbound subscription worker.
-pub(crate) struct SubscribeCtx<B: KvClient> {
+pub(crate) struct SubscribeCtx<B: KvStore + Clone + 'static> {
   pub(crate) backend: B,
   pub(crate) catalog: Rc<Catalog<B>>,
   pub(crate) dir: Rc<RefCell<OrgCatalog>>,
   pub(crate) auto_id: Rc<AutoIdCache<B>>,
-  pub(crate) sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<B>>>,
+  pub(crate) sys_id: Rc<SysIdAllocator<KvAutoIdStore<B>>>,
   pub(crate) tier2: Tier2State<B>,
   pub(crate) engine_rc: Option<Rc<EngineCtx<B>>>,
   pub(crate) auth: Option<SessionIdentity>,
@@ -64,7 +65,7 @@ impl Drop for ExitGuard {
 }
 
 /// State owned by one running subscription worker across lease generations.
-struct SubscriptionWorkerCtx<B: KvClient> {
+struct SubscriptionWorkerCtx<B: KvStore + Clone + 'static> {
   catalog: Rc<Catalog<B>>,
   dir: Rc<RefCell<OrgCatalog>>,
   conn_spec: ConnInfoSpec,
@@ -77,7 +78,7 @@ struct SubscriptionWorkerCtx<B: KvClient> {
 }
 
 /// Inputs for one lease-gated replication session attempt.
-struct SubscriptionSessionCtx<'a, B: KvClient> {
+struct SubscriptionSessionCtx<'a, B: KvStore + Clone + 'static> {
   conn_spec: &'a ConnInfoSpec,
   entry: &'a SubscriptionEntry,
   sink: &'a mut EmbedInboundSink<B>,
@@ -93,7 +94,10 @@ struct SubscriptionSessionCtx<'a, B: KvClient> {
 ///
 /// The task acquires the distributed KV lease keyed by `(org, db, pg_oid)` and
 /// exits whenever its registration is aborted or its generation disappears.
-pub(crate) fn spawn_subscription<B: KvClient>(ctx: SubscribeCtx<B>, run: SubscribeRun) {
+pub(crate) fn spawn_subscription<B: KvStore + Clone + 'static>(
+  ctx: SubscribeCtx<B>,
+  run: SubscribeRun,
+) {
   let SubscribeCtx {
     backend,
     catalog,
@@ -186,7 +190,7 @@ pub(crate) fn spawn_subscription<B: KvClient>(ctx: SubscribeCtx<B>, run: Subscri
 /// Returns `Ok(None)` when the subscription was stopped before the row could be
 /// read so the worker exits without touching storage. Returns `Err` when the
 /// persisted row is corrupt so the caller fails closed without overwriting it.
-async fn load_subscription_sync<B: KvClient>(
+async fn load_subscription_sync<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   key: &[u8],
   abort: &AbortToken,
@@ -209,7 +213,7 @@ async fn load_subscription_sync<B: KvClient>(
 }
 
 /// Runs one worker across acquired lease generations until stopped.
-async fn run_subscription_worker<B: KvClient>(ctx: SubscriptionWorkerCtx<B>) {
+async fn run_subscription_worker<B: KvStore + Clone + 'static>(ctx: SubscriptionWorkerCtx<B>) {
   let SubscriptionWorkerCtx {
     catalog,
     dir,
@@ -304,7 +308,7 @@ async fn run_subscription_worker<B: KvClient>(ctx: SubscriptionWorkerCtx<B>) {
     }
   }
 }
-async fn run_subscription_session<B: KvClient>(ctx: SubscriptionSessionCtx<'_, B>) -> SessionEnd {
+async fn run_subscription_session<B: KvStore + Clone + 'static>(ctx: SubscriptionSessionCtx<'_, B>) -> SessionEnd {
   let SubscriptionSessionCtx {
     conn_spec,
     entry,

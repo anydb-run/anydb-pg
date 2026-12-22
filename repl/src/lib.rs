@@ -1,7 +1,7 @@
-//! PostgreSQL 19 bidirectional logical replication over TiKV CDC.
+//! PostgreSQL 19 bidirectional logical replication over CDC.
 //!
 //! The outbound half is a concrete [`anydb_engine_spi::ReplSinkSpi`] client of
-//! `engine/cdc`: it subscribes to the shared ordered `LogicalBatch`, maps a TiKV
+//! `engine/cdc`: it subscribes to the shared ordered `LogicalBatch`, maps a cluster
 //! commit timestamp to a monotonic PostgreSQL LSN, and emits `pgoutput` v1-v4
 //! frames for a standard PostgreSQL 19 subscriber. The inbound half consumes a
 //! standard publisher over [`PgReplClient`] and applies decoded

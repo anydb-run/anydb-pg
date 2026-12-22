@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
@@ -24,9 +24,9 @@ async fn setup(
   db_name: &str,
 ) -> Result<
   (
-    Rc<EngineCtx<MockTiKvClient>>,
-    EmbedSqlSession<MockTiKvClient>,
-    PgOrgAuth<MockTiKvClient>,
+    Rc<EngineCtx<ScopedMemKvStore>>,
+    EmbedSqlSession<ScopedMemKvStore>,
+    PgOrgAuth<ScopedMemKvStore>,
   ),
   String,
 > {
@@ -42,7 +42,7 @@ async fn setup(
 }
 
 async fn expect_diag(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<PgDiag, String> {
   let abort = AbortSource::new();
@@ -56,7 +56,7 @@ async fn expect_diag(
 }
 
 async fn count(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   table: &str,
 ) -> Result<String, String> {
   cell_str(session, &format!("SELECT count(*) FROM {table}"))

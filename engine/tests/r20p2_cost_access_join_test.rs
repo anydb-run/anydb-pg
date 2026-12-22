@@ -4,11 +4,12 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
-use anydb_exec::{AnalyzeColumnResp, AnalyzeResp, TABLE_STAT_COL, encode_analyze_resp, stats_key};
-use anydb_kv::KvClient;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_exec::{TABLE_STAT_COL, stats_key};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
+use anydb_plan::stats::{AnalyzeColumnResp, AnalyzeResp, encode_sample};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -17,11 +18,11 @@ mod support;
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 
-fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
+fn diag(error: Box<anydb_base::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-async fn run_rows<B: KvClient>(
+async fn run_rows<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   sql: &str,
 ) -> TestResult<Vec<Vec<String>>> {
@@ -51,7 +52,7 @@ async fn run_rows<B: KvClient>(
   Ok(rows)
 }
 
-async fn run_explain<B: KvClient>(
+async fn run_explain<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   sql: &str,
 ) -> TestResult<String> {
@@ -63,7 +64,7 @@ async fn run_explain<B: KvClient>(
   Ok(lines.join("\n"))
 }
 
-async fn put_sys_stats<B: KvClient>(
+async fn put_sys_stats<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -96,7 +97,10 @@ async fn put_sys_stats<B: KvClient>(
   };
   let key = stats_key(org_id, db_id, meta.phys_table_id, TABLE_STAT_COL);
   let mut txn = engine.begin_aux_txn(TimeoutBudget::empty()).await?;
-  txn.put(&key, &encode_analyze_resp(&resp))?;
+  txn.put(
+    &key,
+    &encode_sample(resp.table_id, resp.row_cnt, &resp.column_li),
+  )?;
   txn.commit().await?;
   Ok(())
 }
@@ -106,10 +110,14 @@ fn stats_driven_access_path_and_join_selection() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default().validate()?;
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let keyspace = support::resolve_keyspace(&cluster, cfg.as_inner())?;
-    let backend = MockTiKvClient::new(cluster, keyspace);
-    let engine = Rc::new(EngineCtx::from_backend(backend, cfg.as_inner())?);
+    let backend = cluster.scoped(keyspace.clone());
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+      backend,
+      keyspace,
+      cfg.as_inner(),
+    )?);
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;

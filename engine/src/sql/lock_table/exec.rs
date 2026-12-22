@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use anydb_base::TableId;
 use anydb_catalog::{SchemaFence, TableLockScope};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_parser::{NodeId, Stmt, StmtId, TableLockMode};
 use hio_sync::AbortToken;
 use ihash::HashMap;
@@ -49,7 +49,7 @@ use self::{
   },
 };
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Precomputes static table-lock requirements once at plan bind time.
   pub(in crate::sql) fn build_cached_table_lock_meta(&self, sql: &str) -> CachedTableLockMeta {
     let Ok(parsed) = parse(sql) else {

@@ -9,13 +9,12 @@ fn catalog_rows_support_lease_style_compare_and_put() -> TestResult {
     let (org, database, _role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut backend = engine.repl_backend_with::<MockCdcFeed, _>(
+    let mut backend = engine.repl_backend_with::<MockCdcFeed>(
       org.org_id.get(),
       database.db_id.get(),
-      Rc::new(engine.sim_cluster().expect("mock engine")),
     );
     assert_eq!(backend.keyspace_id(), engine.probe().keyspace.id().get());
-    assert_eq!(backend.cluster_id(), 7);
+    assert_eq!(backend.cluster_id(), 1);
     let key = b"repl/slot/s1";
     assert!(backend.get(key).await?.is_none());
     backend.put(key, b"epoch-1").await?;
@@ -125,10 +124,9 @@ fn replication_slot_listing_reads_persisted_slots() -> TestResult {
     let (org, database, _role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let backend = engine.repl_backend_with::<MockCdcFeed, _>(
+    let backend = engine.repl_backend_with::<MockCdcFeed>(
       org.org_id.get(),
       database.db_id.get(),
-      Rc::new(engine.sim_cluster().expect("mock engine")),
     );
     let slot = SlotState::new("slot_a", "pgoutput", 0x10_0000_0010);
     backend

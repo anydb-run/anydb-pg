@@ -9,7 +9,7 @@ use anydb_exec::{
   BeforeOutcome, DmlHostSpi, Error as ExecError, PartitionTarget, Result as ExecResult,
   defer_default_for,
 };
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_trigger::{Enable, Level, ReplRole, TriggerMask, TriggerSet};
 
 use super::{cascade::CascadeState, *};
@@ -55,7 +55,7 @@ pub(super) struct HostCfg {
 }
 
 /// Embedded host wired into one shared data-modifying operator.
-pub(super) struct EmbedDmlHost<'a, B: KvClient> {
+pub(super) struct EmbedDmlHost<'a, B: KvStore + Clone + 'static> {
   pub(super) bridge: &'a BridgeCtx<'a, B>,
   pub(super) table: TableMeta,
   pub(super) full_proj: Vec<ColId>,
@@ -101,7 +101,7 @@ pub(super) struct EmbedDmlHost<'a, B: KvClient> {
 /// Shared GIN and HNSW indexes are registered on the root physical table, so
 /// child DML must resolve the same descriptor before deciding whether index
 /// maintenance applies.
-fn partition_root_meta<B: KvClient>(bridge: &BridgeCtx<'_, B>, table: &TableMeta) -> TableMeta {
+fn partition_root_meta<B: KvStore + Clone + 'static>(bridge: &BridgeCtx<'_, B>, table: &TableMeta) -> TableMeta {
   let tier2 = &bridge.engine.tier2;
   let (org_id, db_id) = (bridge.auth.org_id, bridge.auth.db_id);
   let mut root = table.clone();
@@ -130,7 +130,7 @@ fn partition_root_meta<B: KvClient>(bridge: &BridgeCtx<'_, B>, table: &TableMeta
 /// index, so direct DML on a partition would otherwise skip every GIN write.
 /// Each alias keeps the parent physical prefix and index id but maps the
 /// indexed column to the child column id, keeping shared postings complete.
-fn ensure_partition_gin_alias<B: KvClient>(
+fn ensure_partition_gin_alias<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   child: &TableMeta,
   root: &TableMeta,
@@ -171,7 +171,7 @@ fn ensure_partition_gin_alias<B: KvClient>(
   }
 }
 
-impl<B: KvClient> Drop for EmbedDmlHost<'_, B> {
+impl<B: KvStore + Clone + 'static> Drop for EmbedDmlHost<'_, B> {
   fn drop(&mut self) {
     if let Some(idx) = self.query_frame.take() {
       self.bridge.after_trigger.borrow_mut().pop_query(idx);
@@ -179,7 +179,7 @@ impl<B: KvClient> Drop for EmbedDmlHost<'_, B> {
   }
 }
 
-impl<'a, B: KvClient> EmbedDmlHost<'a, B> {
+impl<'a, B: KvStore + Clone + 'static> EmbedDmlHost<'a, B> {
   /// Root descriptor owning the shared GIN/HNSW indexes of this table.
   pub(super) fn root_index_meta(&self) -> TableMeta {
     partition_root_meta(self.bridge, &self.table)
@@ -443,12 +443,12 @@ mod spi;
 /// The host is moved out of its cell only for the lifetime of this guard and is
 /// put back by [`Drop`], so cancelling a hook future at an await point restores
 /// the host state instead of losing it.
-struct HostLease<'a, B: KvClient> {
+struct HostLease<'a, B: KvStore + Clone + 'static> {
   cell: &'a RefCell<Option<EmbedRoutineHost<B>>>,
   host: Option<EmbedRoutineHost<B>>,
 }
 
-impl<'a, B: KvClient> HostLease<'a, B> {
+impl<'a, B: KvStore + Clone + 'static> HostLease<'a, B> {
   fn acquire(cell: &'a RefCell<Option<EmbedRoutineHost<B>>>) -> Option<Self> {
     let host = cell.borrow_mut().take()?;
     Some(Self {
@@ -466,7 +466,7 @@ impl<'a, B: KvClient> HostLease<'a, B> {
   }
 }
 
-impl<B: KvClient> Drop for HostLease<'_, B> {
+impl<B: KvStore + Clone + 'static> Drop for HostLease<'_, B> {
   fn drop(&mut self) {
     if let Some(host) = self.host.take() {
       *self.cell.borrow_mut() = Some(host);

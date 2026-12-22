@@ -1,6 +1,6 @@
 //! Trigger creation DDL.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{
   super::{
@@ -12,7 +12,7 @@ use super::{
   resolve_trigger_relation,
 };
 
-pub(crate) async fn exec_create_trigger<B: KvClient>(
+pub(crate) async fn exec_create_trigger<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   def: &TriggerDef,
 ) -> PgResult<()> {

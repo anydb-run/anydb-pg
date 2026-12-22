@@ -9,13 +9,12 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::{SqlType, TimeoutBudget, TimeoutCfg, Tso};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_proto::{FormatCode, TransactionStatus};
 use anydb_pg_server::notify::NotifyBuffer;
 use anydb_runtime::RuntimeMetric;
 use anydb_store::{IsolationLevel, SqlTxn};
-use hio::sync::Mutex;
-use hio_sync::Notify;
+use hio_sync::{Mutex, Notify};
 use ihash::HashMap;
 
 use super::{
@@ -43,7 +42,7 @@ pub(super) struct IdentityPlane {
 }
 
 /// Transaction state and the effects staged until its commit.
-pub(super) struct TxnPlane<B: KvClient> {
+pub(super) struct TxnPlane<B: KvStore> {
   /// Shared handle of the open transaction, when one is running.
   pub(super) shared: Option<Rc<Mutex<SqlTxn<B>>>>,
   /// Wall-clock instant the transaction started.
@@ -126,7 +125,7 @@ pub(super) struct GucPlane {
 }
 
 /// Catalog snapshots, prepared statements, portals and cursors.
-pub(super) struct PlanPlane<B: KvClient> {
+pub(super) struct PlanPlane<B: KvStore + Clone + 'static> {
   /// Epoch of the resident [`EmbedCatalog`] snapshot.
   pub(super) cached_epoch: u64,
   /// Resident catalog snapshot, rebuilt when `cached_epoch` falls behind.
@@ -148,7 +147,7 @@ pub(super) struct PlanPlane<B: KvClient> {
 }
 
 /// Column metadata and rendered rows of the running statement.
-pub(super) struct OutputPlane<B: KvClient> {
+pub(super) struct OutputPlane<B: KvStore + Clone + 'static> {
   pub(super) col_name_li: Option<Rc<Vec<String>>>,
   pub(super) col_ty_li: Option<Rc<Vec<SqlType>>>,
   pub(super) col_tymod_li: Option<Rc<Vec<i32>>>,

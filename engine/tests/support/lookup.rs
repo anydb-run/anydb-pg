@@ -2,21 +2,21 @@ use std::error;
 
 use anydb_base::{EngineKind, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::AuthLookup;
 use hio_sync::AbortSource;
 
 use crate::simple;
 
-pub(super) async fn exec<B: KvClient>(
+pub(super) async fn exec<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   query: &str,
 ) -> Result<(), Box<dyn error::Error>> {
   simple::exec(session, query).await.map(|_| ())
 }
 
-pub(super) async fn login_with<B: KvClient>(
+pub(super) async fn login_with<B: KvStore + Clone + 'static>(
   auth: &PgOrgAuth<B>,
   role: &str,
   database: &str,

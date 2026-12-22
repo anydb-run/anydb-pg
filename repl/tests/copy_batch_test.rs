@@ -8,7 +8,8 @@ use anydb_pg_repl::{
   SslMode, SubscriberCfg,
 };
 use anydb_pg_server::{Incoming, Listener};
-use hio::{current_net_core, time::timeout};
+use hio::current_net_core;
+use hio_exec::timeout;
 
 /// Signature of a PostgreSQL binary `COPY` stream.
 const PG_COPY_SIGNATURE: [u8; 11] = *b"PGCOPY\n\xff\r\n\0";

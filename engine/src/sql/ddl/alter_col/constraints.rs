@@ -4,7 +4,7 @@
 use anydb_base::UserId;
 use anydb_catalog::{FkAction, FkMatch, ForeignKeyMeta, SchemaState};
 use anydb_ddl::AddColumnMode;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_err::{
   SQLSTATE_CHECK_VIOLATION, SQLSTATE_FOREIGN_KEY_VIOLATION, SQLSTATE_NOT_NULL_VIOLATION,
 };
@@ -61,7 +61,7 @@ pub(in crate::sql::ddl) enum ValidatedColConstraint {
 
 /// Pure pre-validation of every inline constraint on one `ADD COLUMN` before
 /// any catalog write occurs.
-pub(super) fn prevalidate_col_constraints<B: KvClient>(
+pub(super) fn prevalidate_col_constraints<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   meta: &TableMeta,
@@ -164,7 +164,7 @@ pub(super) fn prevalidate_col_constraints<B: KvClient>(
 
 /// Validates existing rows against inline constraints for a metadata-only
 /// `ADD COLUMN` before any catalog write occurs.
-pub(super) async fn precheck_metadata_col_constraints<B: KvClient>(
+pub(super) async fn precheck_metadata_col_constraints<B: KvStore + Clone + 'static>(
   env: AddColEnv<'_, '_, B>,
   meta: &TableMeta,
   col: &ColumnMeta,
@@ -221,7 +221,7 @@ pub(super) async fn precheck_metadata_col_constraints<B: KvClient>(
 
 /// Validates existing rows (including freshly backfilled values) and attaches
 /// every inline constraint, unique index, and FK descriptor to `embed`.
-pub(super) async fn materialize_col_constraints<B: KvClient>(
+pub(super) async fn materialize_col_constraints<B: KvStore + Clone + 'static>(
   env: AddColEnv<'_, '_, B>,
   embed: &mut EmbedTable,
   col: &ColumnMeta,
@@ -508,7 +508,7 @@ fn check_pk_rows(
   Ok(())
 }
 
-fn check_expr_rows<B: KvClient>(
+fn check_expr_rows<B: KvStore + Clone + 'static>(
   bridge: Option<&BridgeCtx<'_, B>>,
   meta: &TableMeta,
   col: &ColumnMeta,
@@ -574,7 +574,7 @@ fn check_expr_rows<B: KvClient>(
   Ok(())
 }
 
-async fn check_fk_rows<B: KvClient>(
+async fn check_fk_rows<B: KvStore + Clone + 'static>(
   env: AddColEnv<'_, '_, B>,
   meta: &TableMeta,
   col: &ColumnMeta,
@@ -625,7 +625,7 @@ async fn check_fk_rows<B: KvClient>(
   res
 }
 
-async fn backfill_inline_unique_index<B: KvClient>(
+async fn backfill_inline_unique_index<B: KvStore + Clone + 'static>(
   env: AddColEnv<'_, '_, B>,
   meta: &TableMeta,
   store: &TableStore,
@@ -659,7 +659,7 @@ async fn backfill_inline_unique_index<B: KvClient>(
   Ok(())
 }
 
-async fn rekey_for_new_pk<B: KvClient>(
+async fn rekey_for_new_pk<B: KvStore + Clone + 'static>(
   env: AddColEnv<'_, '_, B>,
   old_meta: &TableMeta,
   old_store: &TableStore,

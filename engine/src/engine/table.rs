@@ -1,13 +1,8 @@
 //! Table creation entry points.
 
-use anydb_catalog::table_boundary;
-
 use super::*;
 
-/// Encoded start/end key pair sent to the PD affinity-group API.
-type ExtentKeyRange = (Vec<u8>, Vec<u8>);
-
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Registers one table descriptor with optional embedded extensions under `budget`.
   pub(crate) async fn create_table_with_ext(
     &self,
@@ -119,43 +114,12 @@ impl<B: KvClient> EngineCtx<B> {
       })?;
     let meta = alloc.meta;
     let phys_table_id = alloc.phys_table_id;
-    let appended = alloc.appended_extent;
+    let _appended = alloc.appended_extent;
     self
       .catalog
       .dir
       .borrow_mut()
       .insert_database_meta(org_id, meta.clone());
-    if let Some(extent) = appended
-      && meta.phys_extent_li.len() >= 2
-      && let Some(pd) = self.runtime.gc.as_deref()
-    {
-      let extent_li: Vec<_> = if meta.phys_extent_li.len() == 2 {
-        meta.phys_extent_li.clone()
-      } else {
-        vec![extent]
-      };
-      let range_li: Vec<ExtentKeyRange> = extent_li
-        .iter()
-        .map(|extent| {
-          let start = table_boundary(extent.start_phys_id);
-          let end = table_boundary(extent.end_phys_id);
-          self.backend.keyspace().mce_range(&start, &end)
-        })
-        .collect();
-      let group_id = PdClient::database_affinity_group_id(org_id.get(), db_id.get());
-      let result = if meta.phys_extent_li.len() == 2 {
-        pd.create_affinity_group(&group_id, &range_li, budget).await
-      } else {
-        pd.update_affinity_group_ranges(&group_id, &range_li, budget)
-          .await
-      };
-      if let Err(err) = result {
-        log::warn!(
-          "affinity group for database {} stayed stale: {err}",
-          db_id.get()
-        );
-      }
-    }
     Ok(phys_table_id)
   }
 

@@ -2,7 +2,7 @@
 
 use anydb_base::{DatabaseId, OrgId, Tso};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use crate::{
   engine::ObjAclKind,
@@ -11,7 +11,7 @@ use crate::{
 
 /// Removes every catalog and in-memory artifact of a database whose creation
 /// failed halfway, so `CREATE DATABASE` stays all-or-nothing.
-pub(super) async fn rollback_created_database<B: KvClient>(
+pub(super) async fn rollback_created_database<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   db_id: DatabaseId,
@@ -94,7 +94,7 @@ pub(super) async fn rollback_created_database<B: KvClient>(
 
 /// Evicts the local view of one dropped database unless a concurrent recreate
 /// already advanced its existence fence.
-pub(super) fn evict_dropped_db<B: KvClient>(
+pub(super) fn evict_dropped_db<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -107,7 +107,7 @@ pub(super) fn evict_dropped_db<B: KvClient>(
 }
 
 /// Drops every per-core object of one database and records the drop timestamp.
-fn evict_dropped_db_unfenced<B: KvClient>(
+fn evict_dropped_db_unfenced<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,

@@ -123,7 +123,8 @@ fn explicit_commit_without_final_gin_change_advances_watermark() -> TestResult {
     .await?;
     exec_ok(&mut s, "insert into cp_gin_wm values (9000, 'baseline')").await?;
     let pre = engine
-      .backend
+      .probe()
+      .tso
       .tso()
       .await
       .map_err(|err| -> TestError { err.to_string().into() })?;
@@ -219,7 +220,7 @@ fn copy_in_large_record_across_chunk_scan_once_and_decode() -> TestResult {
 }
 
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
-use hio::time::sleep;
+use hio_exec::sleep;
 
 #[test]
 fn copy_in_large_single_row_respects_work_mem_target() -> TestResult {
@@ -353,7 +354,8 @@ fn copy_in_extended_gin_pipeline_advances_watermark() -> TestResult {
     .await?;
     exec_ok(&mut s, "insert into cp_ext_gin values (9000, 'baseline')").await?;
     let pre = engine
-      .backend
+      .probe()
+      .tso
       .tso()
       .await
       .map_err(|err| -> TestError { err.to_string().into() })?;

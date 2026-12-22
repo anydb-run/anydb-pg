@@ -179,7 +179,7 @@ fn point_update_explicit_transaction_locks_and_commits() -> TestResult {
 fn point_update_retries_a_prewrite_conflict_pessimistically() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (client, cluster, mut session) = shared_retry_session().await?;
+    let (metric, mut session) = shared_retry_session().await?;
 
     sql(
       session
@@ -192,11 +192,14 @@ fn point_update_retries_a_prewrite_conflict_pessimistically() -> TestResult {
         .await,
     )?;
 
-    // The first optimistic prewrite conflicts; the pessimistic retry then
-    // locks the row and commits, so the statement still reports one row.
-    let _ = client.take_phase_li();
-    let lock_call_before = cluster.lock_call_cnt();
-    client.arm_data_prewrite_error(KvError::Conflict);
+    // The first optimistic commit conflicts; the pessimistic retry then locks
+    // the row and commits, so the statement still reports one row.
+    let _ = take_phase_li(&metric);
+    let lock_call_before = metric.lock_req_cnt.get();
+    metric
+      .data_commit_fault_q
+      .borrow_mut()
+      .push_back(KvErr::Conflict);
     let updated = sql(
       session
         .execute("UPDATE conflict_probe SET v = 'beta' WHERE id = 1")
@@ -206,16 +209,16 @@ fn point_update_retries_a_prewrite_conflict_pessimistically() -> TestResult {
     // Durable lock acquire brackets the optimistic data conflict and the
     // pessimistic retry, then durable lock release follows the commit.
     assert_eq!(
-      client.take_phase_li(),
+      take_phase_li(&metric),
       vec![
-        PrewritePhase::TableLock,
-        PrewritePhase::Data,
-        PrewritePhase::Data,
-        PrewritePhase::TableLock,
+        CommitPhase::TableLock,
+        CommitPhase::Data,
+        CommitPhase::Data,
+        CommitPhase::TableLock,
       ]
     );
     // One pessimistic row lock for the retry; the table lock is durable.
-    assert_eq!(cluster.lock_call_cnt() - lock_call_before, 1);
+    assert_eq!(metric.lock_req_cnt.get() - lock_call_before, 1);
 
     let row = sql(
       session
@@ -231,7 +234,7 @@ fn point_update_retries_a_prewrite_conflict_pessimistically() -> TestResult {
 fn point_update_retries_transient_conflicts_without_losing_the_update() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (client, cluster, mut session) = shared_retry_session().await?;
+    let (metric, mut session) = shared_retry_session().await?;
 
     sql(
       session
@@ -247,32 +250,25 @@ fn point_update_retries_transient_conflicts_without_losing_the_update() -> TestR
     // The optimistic attempt and the first two pessimistic attempts fail, so
     // the bounded retry loop must recover and still apply exactly one update.
     run_data_prewrite_retry(
-      &client,
-      &cluster,
+      &metric,
       &mut session,
       "deadlock",
-      [KvError::Deadlock, KvError::Deadlock, KvError::Deadlock],
+      [KvErr::KeyLocked, KvErr::KeyLocked, KvErr::KeyLocked],
     )
     .await?;
     run_data_prewrite_retry(
-      &client,
-      &cluster,
+      &metric,
       &mut session,
       "expired",
-      [
-        KvError::CommitTsExpired,
-        KvError::CommitTsExpired,
-        KvError::CommitTsExpired,
-      ],
+      [KvErr::LockTimeout, KvErr::LockTimeout, KvErr::LockTimeout],
     )
     .await?;
     // A conflict surfaces as `Serialization` from the optimistic commit.
     run_data_prewrite_retry(
-      &client,
-      &cluster,
+      &metric,
       &mut session,
       "serialization",
-      [KvError::Conflict, KvError::Conflict, KvError::Conflict],
+      [KvErr::Conflict, KvErr::Conflict, KvErr::Conflict],
     )
     .await?;
 

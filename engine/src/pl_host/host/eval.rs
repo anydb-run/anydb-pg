@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<B: KvClient> EmbedRoutineHost<B> {
+impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   /// Evaluates one `HostOp` with already evaluated arguments.
   pub(crate) async fn eval_op(
     &mut self,

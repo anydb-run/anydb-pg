@@ -5,14 +5,14 @@ use std::{error, rc::Rc};
 use anydb_admin_core::{AdminIdentity, FrozenAdminSpi};
 use anydb_base::{EngineKind, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{EngineCtx, PgOrgAuth};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-type MockEngine = Rc<EngineCtx<MockTiKvClient>>;
+type MockEngine = Rc<EngineCtx<ScopedMemKvStore>>;
 type BoxError = Box<dyn error::Error>;
 
 fn platform_identity(org_id: anydb_base::OrgId) -> AdminIdentity {
@@ -28,13 +28,12 @@ fn platform_identity(org_id: anydb_base::OrgId) -> AdminIdentity {
 }
 
 fn engine() -> Result<MockEngine, BoxError> {
-  let cluster = MockCluster::new();
+  let cluster = MockKvCluster::new();
   let cfg = AnyDbConfig::default();
-  let codec = cluster.add_keyspace(&cfg.keyspace);
-  let id = anydb_base::KeyspaceId::new(codec.id.unwrap_or(1).min(0x00FF_FFFF))?;
-  let keyspace = anydb_kv::KeyspaceCodec::new(id, &codec.name);
-  Ok(Rc::new(EngineCtx::from_backend(
-    MockTiKvClient::new(cluster, keyspace),
+  let keyspace = cluster.register_keyspace(&cfg.keyspace)?;
+  Ok(Rc::new(EngineCtx::from_backend_with_keyspace(
+    cluster.scoped(keyspace.clone()),
+    keyspace,
     &cfg,
   )?))
 }

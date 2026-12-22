@@ -4,17 +4,18 @@ use core::{cell::RefCell, num::NonZeroU32};
 use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy, Tso,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
-use anydb_kv::{CdcEvent, CdcOp};
+use anydb_cdc::CdcChange;
+use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion, ReplFrame, ReplMsg, ReplStreamSpi};
 use anydb_pg_repl::{
   ChangeBatch, Origin, PgReplStream, ReplBackend, ReplConfig, ReplWrite, Result, SlotState,
   StreamSetup, StreamingMode, slot_key,
 };
-use anydb_store::{RowKeyAad, encode_row_xmin};
-use anydb_tuple::{TABLE_PREFIX, encode_i64};
+use anydb_store::encode_row_xmin;
+use anydb_tuple::{RowKeyAad, TABLE_PREFIX, encode_i64};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use ihash::HashMap;
@@ -236,19 +237,19 @@ pub fn config() -> ReplConfig {
 pub fn cdc_event(
   commit_ts: u64,
   start_ts: u64,
-  op: CdcOp,
+  op: ChangeOp,
   key: Vec<u8>,
-  value: Vec<u8>,
+  value: Option<Vec<u8>>,
   old_value: Option<Vec<u8>>,
-) -> CdcEvent {
-  CdcEvent {
-    start_ts,
-    commit_ts,
+) -> CdcChange {
+  CdcChange {
     op,
     key,
     value,
     old_value,
-    txn_source: 0,
+    start_ts: Tso::new(start_ts),
+    commit_ts: Tso::new(commit_ts),
+    origin: CdcOrigin::Local,
   }
 }
 

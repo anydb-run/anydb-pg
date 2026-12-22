@@ -7,7 +7,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
 use anydb_pg_proto::{CopyOutStep, ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -35,11 +35,11 @@ where
   on_worker(f)
 }
 
-fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
+fn diag(error: Box<anydb_base::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-async fn spi_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+async fn spi_session() -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (org, database, role) = engine
     .seed("edge2", "edge2_db", "edge2_user", TimeoutCeiling::default())
@@ -49,7 +49,7 @@ async fn spi_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error:
 }
 
 async fn run_spi(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<(), Box<dyn error::Error>> {
   session
@@ -60,7 +60,7 @@ async fn run_spi(
 }
 
 async fn run_copy_in(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   copy_sql: &str,
   payload: &[u8],
 ) -> Result<u64, Box<dyn error::Error>> {
@@ -80,7 +80,7 @@ async fn run_copy_in(
 }
 
 async fn collect_copy_out(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   copy_sql: &str,
 ) -> Result<Vec<Vec<u8>>, Box<dyn error::Error>> {
   let budget = TimeoutBudget::empty();

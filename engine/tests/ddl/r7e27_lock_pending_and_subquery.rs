@@ -6,7 +6,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::MeshLockWake;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
@@ -23,7 +23,7 @@ use crate::{
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type SharedSession = EmbedSqlSession<SharedMockClient>;
-type MockSession = EmbedSqlSession<anydb_kv_mock::MockTiKvClient>;
+type MockSession = EmbedSqlSession<ScopedMemKvStore>;
 
 async fn exec_shared(session: &mut SharedSession, sql: &str) -> Result<(), (String, String)> {
   let abort = AbortSource::new();
@@ -52,7 +52,7 @@ fn expect_sqlstate(res: Result<(), (String, String)>, sqlstate: &str, label: &st
 async fn shared_pair()
 -> Result<(SharedMockClient, SharedSession, SharedSession), Box<dyn error::Error>> {
   let cfg = AnyDbConfig::default();
-  let cluster = MockCluster::new();
+  let cluster = MockKvCluster::new();
   let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
   let client = SharedMockClient::new(cluster, keyspace);
   let wake = Rc::new(MeshLockWake::new()?);

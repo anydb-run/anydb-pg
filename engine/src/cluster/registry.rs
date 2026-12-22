@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Registers one local backend for the activity view and cancel routing.
   pub(crate) fn register_session(
     &self,

@@ -10,7 +10,7 @@ const SQLSTATE_DUPLICATE_PREPARED: &str = "42P05";
 /// SQLSTATE of an unknown SQL prepared statement name.
 const SQLSTATE_UNDEFINED_PREPARED: &str = "26000";
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Resolves one declared SQL `PREPARE` parameter type from the AST.
   fn sql_prepare_param_type(arena: &AstArena<'_>, node_id: NodeId) -> PgResult<SqlType> {
     let Node::Type(type_name) = arena.node(node_id) else {

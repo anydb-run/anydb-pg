@@ -1,10 +1,9 @@
 //! Binary codecs for `SYS_META_EXT` records and GIN/HNSW index-kind tags.
 
-use anydb_base::{DatabaseId, RoleId, SchemaId};
+use anydb_base::{DatabaseId, OidMap, RoleId, SchemaId};
 use anydb_catalog::MetaObject;
 use anydb_fts_core::TsConfig;
 use anydb_index::VectorMetric;
-use anydb_pg_err::OidMap;
 use anydb_runtime::Result;
 
 use super::{

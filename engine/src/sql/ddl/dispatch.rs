@@ -1,7 +1,7 @@
 //! Top-level DDL statement dispatch over the parsed AST.
 
 use anydb_base::EngineKind;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{
   acl_object::require_schema_create_acl,
@@ -44,7 +44,7 @@ use crate::engine::{ObjAclKind, ObjAclTarget, TableAclGrant, TableAclUpdate};
 ///
 /// Returns `Ok(Some(tag))` when handled, or `Ok(None)` when the statement is not DDL
 /// (so normal DML / query / session commands proceed cleanly).
-pub(crate) async fn try_exec_ddl<B: KvClient>(
+pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
   plugin: PluginDdl<'_, B>,
   txn: Option<Rc<Mutex<SqlTxn<B>>>>,
   catalog: &EmbedCatalog,

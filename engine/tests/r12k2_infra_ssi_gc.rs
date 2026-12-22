@@ -2,13 +2,13 @@
 
 mod support;
 
-use std::{error, rc::Rc, time::Instant};
+use std::{error, rc::Rc};
 
 use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::{Catalog, NodeLease, node_lease_key};
 use anydb_index::Handle;
-use anydb_kv::{GetReq, KvClient, ReadMode};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{AnyDbBuilder, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
@@ -18,7 +18,7 @@ use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn exec(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> TestResult {
+async fn exec(session: &mut EmbedSqlSession<ScopedMemKvStore>, sql: &str) -> TestResult {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -28,21 +28,10 @@ async fn exec(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> TestR
 }
 
 async fn raw_get(
-  client: &MockTiKvClient,
+  store: &ScopedMemKvStore,
   key: &[u8],
 ) -> Result<Option<Vec<u8>>, Box<dyn error::Error>> {
-  let ts = client.tso().await?;
-  let value_li = client
-    .get(GetReq {
-      key_li: vec![key.to_vec()],
-      ts,
-      mode: ReadMode::Leader,
-      budget: TimeoutBudget::empty(),
-      now: Instant::now(),
-      request_source: None,
-    })
-    .await?;
-  Ok(value_li.into_iter().next().flatten())
+  Ok(store.get(key, None, None).await?)
 }
 
 #[test]
@@ -91,13 +80,13 @@ fn infra_tick_reclaims_historical_ssi_epochs_and_keeps_active_window() -> TestRe
     let old_key = epoch_key(1);
     let new_key = epoch_key(2);
     let codec = support::resolve_keyspace(&cluster, &cfg)?;
-    let check_client = MockTiKvClient::new(cluster.clone(), codec.clone());
-    assert!(raw_get(&check_client, &old_key).await?.is_some());
-    assert!(raw_get(&check_client, &new_key).await?.is_some());
+    let check_store = cluster.scoped(codec.clone());
+    assert!(raw_get(&check_store, &old_key).await?.is_some());
+    assert!(raw_get(&check_store, &new_key).await?.is_some());
 
     // A live peer pins the oldest active serializable snapshot between the two
     // commits, so only the older epoch key is historical.
-    let catalog = Catalog::new(check_client.clone())?;
+    let catalog = Catalog::new(check_store)?;
     let lease = NodeLease {
       node_id: NodeId::new(99).ok_or("invalid node id")?,
       owner_id: LeaseOwnerId::new([7; 16]),
@@ -111,12 +100,12 @@ fn infra_tick_reclaims_historical_ssi_epochs_and_keeps_active_window() -> TestRe
     drop(session);
     let engine = Rc::try_unwrap(engine).map_err(|_| "engine still shared")?;
     let mut instance: support::MockInstance = AnyDbBuilder::new(cfg)
-      .build_with_engine(engine, Tso::ZERO, Rc::new(cluster.clone()))
+      .build_with_engine(engine, Tso::ZERO)
       .await?;
     instance.infra_tick().await?;
     instance.shutdown().await?;
 
-    let check = MockTiKvClient::new(cluster, codec);
+    let check = cluster.scoped(codec);
     assert!(
       raw_get(&check, &old_key).await?.is_none(),
       "historical epoch key below the active watermark must be reclaimed"

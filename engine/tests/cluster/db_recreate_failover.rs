@@ -13,10 +13,7 @@ use anydb_catalog::{
 };
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv::{
-  MutationEntry,
-  rpc::{KvTxnRpc, PrewriteReq},
-};
+use anydb_kv_spi::{KvStore, KvTxn, LockMode, LockWaitPolicy};
 use anydb_org::org_key;
 use anydb_pg_engine::{EmbedSqlSession, RuntimeInvalidation, auth::auth_lookup, engine::seed_id};
 use anydb_runtime::AnyDbConfig;
@@ -457,12 +454,6 @@ fn failed_rollback_keeps_the_existence_fence() -> TestResult {
     // name row and the new database's schema-version row. The template clone
     // hits the table name lock and fails, and the rollback deletion also hits
     // the schema-version lock, so the descriptor row survives.
-    let lock_ts = engine
-      .probe()
-      .tso
-      .tso()
-      .await
-      .map_err(|err| err.to_string())?;
     let lock_key_li = [
       org_key(org_id),
       meta_name_key(
@@ -474,40 +465,23 @@ fn failed_rollback_keeps_the_existence_fence() -> TestResult {
       ),
       schema_ver_key(org_id.get(), db_id.get()),
     ];
-    {
-      let client = engine.kv_backend();
-      client
-        .prewrite(PrewriteReq {
-          mutation_li: Rc::new(
-            lock_key_li
-              .iter()
-              .map(|key| MutationEntry::lock(key))
-              .collect(),
-          ),
-          primary: lock_key_li[0].clone(),
-          secondary_li: Vec::new(),
-          start_ts: lock_ts,
-          lock_ttl: 60_000,
-          txn_size: u64::try_from(lock_key_li.len()).map_err(|err| err.to_string())?,
-          min_commit_ts: 0,
-          try_one_pc: false,
-          use_async_commit: false,
-          max_commit_ts: 0,
-          for_update_ts: 0,
-          txn_source: 0,
-          budget: TimeoutBudget::empty(),
-          now: Instant::now(),
-          request_source: None,
-        })
-        .await
-        .map_err(|err| err.to_string())?;
-    }
+    let mut lock_txn = engine
+      .kv_backend()
+      .begin(None)
+      .await
+      .map_err(|err| err.to_string())?;
+    let lock_ref_li: Vec<&[u8]> = lock_key_li.iter().map(Vec::as_slice).collect();
+    lock_txn
+      .lock_keys(&lock_ref_li, LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+      .await
+      .map_err(|err| err.to_string())?;
 
     let out = exec_all(
       &mut sess,
       "CREATE DATABASE rollback_db OWNER rollback_owner TEMPLATE postgres",
     )
     .await;
+    let _ = lock_txn.rollback().await;
     assert!(
       out.is_err(),
       "the foreign schema-version lock must fail the template clone"
@@ -567,12 +541,6 @@ fn template_clone_failure_cleans_install_and_allocates_new_generation() -> TestR
 
     let name = "tpl_fail_dst";
     let db_id = DatabaseId::new(seed_id(&format!("{}.db", org_id.get()), name));
-    let lock_ts = engine
-      .probe()
-      .tso
-      .tso()
-      .await
-      .map_err(|err| err.to_string())?;
     let key = meta_name_key(
       org_id.get(),
       db_id.get(),
@@ -580,30 +548,17 @@ fn template_clone_failure_cleans_install_and_allocates_new_generation() -> TestR
       CatalogNameKind::Table,
       "tpl_fail_t",
     );
-    {
-      let client = engine.kv_backend();
-      client
-        .prewrite(PrewriteReq {
-          mutation_li: Rc::new(vec![MutationEntry::lock(&key)]),
-          primary: key.clone(),
-          secondary_li: Vec::new(),
-          start_ts: lock_ts,
-          lock_ttl: 60_000,
-          txn_size: 1,
-          min_commit_ts: 0,
-          try_one_pc: false,
-          use_async_commit: false,
-          max_commit_ts: 0,
-          for_update_ts: 0,
-          txn_source: 0,
-          budget: TimeoutBudget::empty(),
-          now: Instant::now(),
-          request_source: None,
-        })
-        .await
-        .map_err(|err| err.to_string())?;
-    }
+    let mut lock_txn = engine
+      .kv_backend()
+      .begin(None)
+      .await
+      .map_err(|err| err.to_string())?;
+    lock_txn
+      .lock_keys(&[key.as_slice()], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+      .await
+      .map_err(|err| err.to_string())?;
     let out = exec_all(&mut sess, "CREATE DATABASE tpl_fail_dst TEMPLATE postgres").await;
+    let _ = lock_txn.rollback().await;
     assert!(out.is_err(), "the locked schema name must fail the clone");
     assert!(
       engine

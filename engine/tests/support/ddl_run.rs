@@ -1,20 +1,20 @@
 use std::error;
 
 use anydb_base::TimeoutBudget;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, own_output};
 use anydb_pg_proto::SqlSessionSpi;
 use hio_sync::AbortSource;
 
-pub(super) async fn run(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+pub(super) async fn run<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   sql_text: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   run_budget(session, sql_text, TimeoutBudget::empty()).await
 }
 
-pub(super) async fn run_budget(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+pub(super) async fn run_budget<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   sql_text: &str,
   budget: TimeoutBudget,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {

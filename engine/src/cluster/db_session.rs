@@ -5,13 +5,11 @@ use std::time::Instant;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, Tso};
 use anydb_catalog::CancelReason;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_net::CancelRegistry;
 use anydb_pg_server::IdlePoolGroup;
-use hio::{
-  chan::{MAsyncRx, MAsyncTx, mpmc},
-  time::timeout,
-};
+use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
+use hio_exec::timeout;
 
 use crate::engine::EngineCtx;
 
@@ -210,7 +208,7 @@ impl PeerDbHook {
   }
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Registers the wire listener state of one worker core.
   ///
   /// Entries are keyed by worker, so a second worker sharing this engine adds

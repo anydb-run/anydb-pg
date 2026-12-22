@@ -8,13 +8,13 @@ use anydb_base::{DatabaseId, OrgId, TimeoutBudget, Tso, tso_physical_ms};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, WireSecret, cancel_signal_prefix};
 use anydb_cdc::CdcChange;
 use anydb_engine_spi::ChangeOp;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_server::{
   Error as AnydbPgServerError, Result as ServerResult,
   cluster::WireCancel,
   notify::{Notification, NotifySender, decode_notification_tag, parse_notify_log_key},
 };
-use hio::chan::{AsyncRx, AsyncTx, spsc};
+use hio_chan::{AsyncRx, AsyncTx, spsc};
 
 use crate::engine::{EngineCtx, node_id_wire};
 
@@ -95,7 +95,10 @@ pub(crate) fn signal_fanout_pair() -> (NodeSignalTx, NodeSignalRx) {
 }
 
 /// Delivers one fanned-out notification to `engine`, suppressing publisher echo.
-pub(super) fn deliver_fanout_notify<B: KvClient>(engine: &EngineCtx<B>, msg: NodeNotifyMsg) {
+pub(super) fn deliver_fanout_notify<B: KvStore + Clone + 'static>(
+  engine: &EngineCtx<B>,
+  msg: NodeNotifyMsg,
+) {
   if msg.sender.node_id == node_id_wire(engine.node_id)
     && u32::try_from(engine.cluster.core_id.get()).ok() == Some(msg.sender.core_id)
   {
@@ -110,7 +113,7 @@ pub(super) fn deliver_fanout_notify<B: KvClient>(engine: &EngineCtx<B>, msg: Nod
 }
 
 /// Applies one fanned-out cancel message to `engine`, populating `pid_li` or `wire_li`.
-pub(super) async fn apply_fanout_cancel<B: KvClient>(
+pub(super) async fn apply_fanout_cancel<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   msg: NodeCancelMsg,
   pid_li: &mut Vec<u32>,
@@ -142,8 +145,8 @@ pub(super) async fn apply_fanout_cancel<B: KvClient>(
 /// Infra core's single CDC batch to every worker core's lock-free ring.
 ///
 /// Prefers `resolved_ts` for cancel-signal expiry checks so idle heartbeats
-/// never call PD `tso()`.
-pub(crate) async fn dispatch_infra_signal_li<B: KvClient>(
+/// Never allocates external TSO timestamps inside the hot fanout path.
+pub(crate) async fn dispatch_infra_signal_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   change_li: &[CdcChange],
   resolved_ts: Tso,

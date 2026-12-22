@@ -11,18 +11,19 @@ use std::{
 };
 
 use anydb_base::{OwnedDatum, SqlType};
+use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginOpDef};
 #[cfg(feature = "builtin_all")]
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};
 use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
 use anydb_pg_proto::PgResult;
-use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginManifest, PluginOpDef, PluginSpec,
-};
+use anydb_plugin_spi::{PgPlugin, PluginGucDef, PluginManifest, PluginSpec};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 
+#[cfg(feature = "builtin_all")]
+use crate::support;
 use crate::support::BuildMock as _;
 
 #[path = "../plugin_ext_suite/mod.rs"]
@@ -75,7 +76,7 @@ impl PgPlugin for CustomMathPlugin {
 fn fn_custom_scale_add(
   args: &[OwnedDatum],
   ctx: &mut dyn PluginHost,
-) -> anydb_plugin_spi::Result<OwnedDatum> {
+) -> anydb_engine_spi::Result<OwnedDatum> {
   let a = match args[0] {
     OwnedDatum::Int4(v) => i64::from(v),
     OwnedDatum::Int8(v) => v,
@@ -446,7 +447,7 @@ fn builtin_extensions_sql_lifecycle_e2e() -> TestResult {
 
 #[cfg(feature = "builtin_all")]
 async fn ext_count(
-  session: &mut anydb_pg_engine::SessionHandle<MockTiKvClient>,
+  session: &mut anydb_pg_engine::SessionHandle<ScopedMemKvStore>,
   name: &str,
 ) -> Result<usize, Box<dyn error::Error>> {
   let out = sql(

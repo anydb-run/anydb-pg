@@ -2,12 +2,13 @@
 //! `cron.unschedule`) and tenant-scoped `cron.job` / `cron.job_run_details` loaders.
 
 use anydb_base::{OwnedDatum, TimeoutBudget, now_us};
-use anydb_cron_spi::{CronAction, CronExpr, parse_action};
-use anydb_kv::KvClient;
+use anydb_cron_spi::{CronAction, parse_action};
+use anydb_kv_spi::KvStore;
 use anydb_pg_err::SQLSTATE_INVALID_PARAMETER_VALUE;
 use anydb_pg_parser::{Expr, Literal, Node, Parsed, SetExpr, Stmt};
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_store::{SqlTxn, SqlTxnCfg};
+use cron_tick::CronExpr;
 use serde::{Deserialize, Serialize};
 
 use super::{EmbedSqlSession, pinned, store_diag};
@@ -71,14 +72,14 @@ fn run_key(org_id: u64, job_id: u64, run_id: u64) -> Vec<u8> {
 }
 
 /// Persists a `cron.job_run_details` history record for `org_id`.
-pub async fn record_cron_run<B: KvClient>(
+pub async fn record_cron_run<B: KvStore + Clone + 'static>(
   backend: B,
   run: &StoredCronRun,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let key = run_key(run.org_id, run.job_id, run.run_id);
-  let val = sonic_rs::to_vec(run)
-    .map_err(|e| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, e.to_string()))?;
+  let val =
+    sonic_rs::to_vec(run).map_err(|e| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, e.to_string()))?;
   let mut txn = SqlTxn::begin(backend, SqlTxnCfg::new().with_budget(budget))
     .await
     .map_err(store_diag)?;
@@ -88,7 +89,7 @@ pub async fn record_cron_run<B: KvClient>(
 }
 
 /// Loads `cron.job` rows strictly scoped to `org_id`.
-pub(super) async fn load_job_row_li<B: KvClient>(
+pub(super) async fn load_job_row_li<B: KvStore + Clone + 'static>(
   backend: B,
   org_id: u64,
   budget: TimeoutBudget,
@@ -122,7 +123,7 @@ pub(super) async fn load_job_row_li<B: KvClient>(
 }
 
 /// Loads `cron.job_run_details` rows strictly scoped to `org_id`.
-pub(super) async fn load_run_row_li<B: KvClient>(
+pub(super) async fn load_run_row_li<B: KvStore + Clone + 'static>(
   backend: B,
   org_id: u64,
   budget: TimeoutBudget,
@@ -237,7 +238,7 @@ fn parse_cron_call(parsed: &Parsed<'_>, stmt_id: anydb_pg_parser::StmtId) -> Opt
   })
 }
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Intercepts and executes `SELECT cron.schedule/schedule_in_database/unschedule(...)`.
   pub(super) async fn try_exec_cron_select(
     &mut self,
@@ -346,7 +347,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
     let db_name = self.current_db_name();
     let job_id = match args {
       [CronArg::Str(expr), CronArg::Str(cmd)] => {
-        self.upsert_cron_job(None, expr, cmd, &db_name, budget).await?
+        self
+          .upsert_cron_job(None, expr, cmd, &db_name, budget)
+          .await?
       }
       [CronArg::Str(name), CronArg::Str(expr), CronArg::Str(cmd)] => {
         self

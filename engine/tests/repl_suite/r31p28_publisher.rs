@@ -73,10 +73,9 @@ fn r31p28_truncate_emits_metadata_event_with_restart_identity() -> TestResult {
     .await?;
     run_sql(&mut session, "CREATE PUBLICATION pub_all FOR ALL TABLES").await?;
 
-    let mut backend = engine.repl_backend_with::<MockCdcFeed, _>(
+    let mut backend = engine.repl_backend_with::<MockCdcFeed>(
       org.org_id.get(),
       database.db_id.get(),
-      Rc::new(engine.sim_cluster().ok_or("missing mock cluster")?),
     );
     backend
       .set_publication_name_li(&[String::from("pub_all")])
@@ -127,10 +126,9 @@ fn r31p28_all_tables_publishes_table_created_after_stream_start() -> TestResult 
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     run_sql(&mut session, "CREATE PUBLICATION pub_all FOR ALL TABLES").await?;
 
-    let mut backend = engine.repl_backend_with::<MockCdcFeed, _>(
+    let mut backend = engine.repl_backend_with::<MockCdcFeed>(
       org.org_id.get(),
       database.db_id.get(),
-      Rc::new(engine.sim_cluster().ok_or("missing mock cluster")?),
     );
     backend
       .set_publication_name_li(&[String::from("pub_all")])
@@ -189,10 +187,9 @@ fn r36p12_drop_publication_with_old_value_stops_delivery() -> TestResult {
     )
     .await?;
 
-    let mut backend = engine.repl_backend_with::<MockCdcFeed, _>(
+    let mut backend = engine.repl_backend_with::<MockCdcFeed>(
       org.org_id.get(),
       database.db_id.get(),
-      Rc::new(engine.sim_cluster().ok_or("missing mock cluster")?),
     );
     backend
       .set_publication_name_li(&[String::from("pub_drop")])

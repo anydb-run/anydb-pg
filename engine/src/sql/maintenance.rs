@@ -1,12 +1,12 @@
 //! `ANALYZE` target parsing and catalog resolution.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_parser::{AstArena, Node, NodeList, Stmt, parse};
 
 use super::*;
 use crate::sql::{ddl::context::resolve_object_schema, util::effective_search_path};
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Collects statistics for `ANALYZE` / `ANALYSE`.
   ///
   /// Statistics are maintenance data, so they commit through an auxiliary
@@ -168,7 +168,7 @@ fn node_ident_li(arena: &AstArena<'_>, list: NodeList) -> Vec<String> {
 }
 
 /// Resolves one relation path through `search_path` against the catalog.
-pub(super) fn resolve_relation_meta<B: KvClient>(
+pub(super) fn resolve_relation_meta<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   part_li: &[String],

@@ -1,15 +1,15 @@
 //! Storage boundary used by the replication engine.
 //!
-//! The engine never reaches into TiKV or the catalog directly. A deployment
+//! The engine never reaches into the KV storage layer or catalog directly. A deployment
 //! supplies one [`ReplBackend`] that owns the keyspace client, the catalog cache
-//! and the PD safe-point client. Keeping the boundary narrow is what lets
+//! and the GC safe-point client. Keeping the boundary narrow is what lets
 //! `pg/repl` stay below `pg/server` without a dependency cycle.
 
 use core::future::{Future, ready};
 
 use anydb_base::OrgId;
 use anydb_catalog::TableMeta;
-use anydb_kv::CdcEvent;
+use anydb_cdc::CdcChange;
 use anydb_tuple::{TABLE_PREFIX, decode_i64};
 
 use crate::error::Result;
@@ -59,7 +59,7 @@ impl MetaEvent {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ChangeBatch {
   /// Data rows ordered by `(commit_ts, start_ts)`.
-  pub event_li: Vec<CdcEvent>,
+  pub event_li: Vec<CdcChange>,
   /// Metadata changes sharing the same keyspace.
   pub meta_li: Vec<MetaEvent>,
   /// Resolved watermark that releases buffered events.
@@ -129,13 +129,13 @@ pub enum ReplWrite {
 /// Every method is scoped to the keyspace and database of the owning session;
 /// the implementation must enforce that scope rather than trusting the engine.
 pub trait ReplBackend: Clone {
-  /// Keyspace identifier used by the PD safe-point service name.
+  /// Keyspace identifier used by the GC safe-point service name.
   fn keyspace_id(&self) -> u32;
 
-  /// PD cluster identifier used to derive `IDENTIFY_SYSTEM.systemid`.
+  /// Cluster identifier used to derive `IDENTIFY_SYSTEM.systemid`.
   fn cluster_id(&self) -> u64;
 
-  /// Allocates a fresh TiKV timestamp from PD 9.
+  /// Allocates a fresh cluster timestamp from the coordinator.
   ///
   /// A stateless compute node has no local TSO counter, so the value must always
   /// come from the coordinator rather than a cached last-seen watermark.
@@ -159,7 +159,7 @@ pub trait ReplBackend: Clone {
     new: &[u8],
   ) -> impl Future<Output = Result<bool>>;
 
-  /// Applies every `write` in one TiKV transaction when each guarded key still
+  /// Applies every `write` in one KV transaction when each guarded key still
   /// equals its expected value.
   ///
   /// Slot creation persists the slot and its exported snapshot in one commit;
@@ -192,7 +192,7 @@ pub trait ReplBackend: Clone {
   /// Resolves the schema name advertised in `Relation`.
   fn schema_name(&self, schema_id: u64) -> impl Future<Output = Result<String>>;
 
-  /// Installs or renews one PD GC barrier. A negative `ttl` removes it.
+  /// Installs or renews one GC barrier. A negative `ttl` removes it.
   fn update_service_safe_point(
     &self,
     service_id: &str,

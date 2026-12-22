@@ -3,13 +3,13 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, TimeoutBudget, TimeoutCeiling, Tso, strinc};
-use anydb_catalog::{Catalog, IndexKind, hnsw_intent_db_prefix, hnsw_intent_key};
+use anydb_base::{DatabaseId, EngineKind, KeyspaceCodec, OrgId, TimeoutBudget, TimeoutCeiling, Tso, strinc};
+use anydb_catalog::{Catalog, CatalogMutation, IndexKind, commit_txn_mutations, hnsw_intent_db_prefix, hnsw_intent_key};
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_index::{HANDLE_TAG, Handle, KvHnsw};
-use anydb_kv::{KvClient, MutationEntry};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{KeyRange, KvStore};
 use anydb_pg_engine::{
   EmbedSqlSession,
   auth::{PgOrgAuth, auth_lookup},
@@ -25,7 +25,7 @@ mod support;
 type TestResult = Result<(), Box<dyn error::Error>>;
 type RowList = Vec<Vec<Option<Vec<u8>>>>;
 
-async fn exec_sql<B: KvClient + 'static>(
+async fn exec_sql<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   text: &str,
 ) -> Result<RowList, Box<dyn error::Error>> {
@@ -45,30 +45,34 @@ async fn exec_sql<B: KvClient + 'static>(
   Ok(row_li)
 }
 
-fn scan_prefix_keys(
-  cluster: &MockCluster,
-  codec: &anydb_kv::KeyspaceCodec,
+async fn scan_prefix_keys(
+  cluster: &MockKvCluster,
+  codec: &KeyspaceCodec,
   prefix: &[u8],
-) -> Vec<Vec<u8>> {
+) -> Result<Vec<Vec<u8>>, Box<dyn error::Error>> {
   let Some(end) = strinc(prefix) else {
-    return Vec::new();
+    return Ok(Vec::new());
   };
-  let packed = codec.pack_range(prefix, &end);
-  cluster
-    .scan_range(&packed.start, &packed.end, cluster.tso_one(), 100_000)
-    .into_iter()
-    .filter_map(|(k, _)| codec.strip_key(&k).ok().map(<[u8]>::to_vec))
-    .collect()
+  let store = cluster.scoped(codec.clone());
+  let range = KeyRange::forward(prefix.to_vec(), end, 100_000);
+  Ok(
+    store
+      .scan(&range, None, None)
+      .await?
+      .into_iter()
+      .map(|pair| pair.key)
+      .collect(),
+  )
 }
 
-fn scan_intent_li(
-  cluster: &MockCluster,
-  codec: &anydb_kv::KeyspaceCodec,
+async fn scan_intent_li(
+  cluster: &MockKvCluster,
+  codec: &KeyspaceCodec,
   org_id: OrgId,
   db_id: DatabaseId,
-) -> Vec<Vec<u8>> {
+) -> Result<Vec<Vec<u8>>, Box<dyn error::Error>> {
   let begin = hnsw_intent_db_prefix(org_id.get(), db_id.get());
-  scan_prefix_keys(cluster, codec, &begin)
+  scan_prefix_keys(cluster, codec, &begin).await
 }
 
 #[test]
@@ -175,7 +179,7 @@ fn r36p08_replay_keeps_live_hnsw_marker_and_clears_orphan() -> TestResult {
     .await?;
     exec_sql(&mut session_a, "INSERT INTO vec_p VALUES (1, '[1,0]')").await?;
 
-    let kv_a = MockTiKvClient::new(cluster.clone(), codec.clone());
+    let kv_a: ScopedMemKvStore = cluster.scoped(codec.clone());
     let catalog_a = Catalog::new(kv_a.clone())?;
     let table_li = catalog_a
       .list_table_li(org.org_id, db.db_id, TimeoutBudget::empty())
@@ -196,12 +200,12 @@ fn r36p08_replay_keeps_live_hnsw_marker_and_clears_orphan() -> TestResult {
 
     let mut handle_prefix = spec.base_prefix()?;
     handle_prefix.push(HANDLE_TAG);
-    let mapping_keys = scan_prefix_keys(&cluster, &codec, &handle_prefix);
+    let mapping_keys = scan_prefix_keys(&cluster, &codec, &handle_prefix).await?;
     assert_eq!(mapping_keys.len(), 1, "expected 1 HNSW handle mapping row");
     let mapping_key = mapping_keys[0].clone();
 
     let handle = Handle::Int(1);
-    let version = cluster.tso_one();
+    let version = node_a.probe().tso.tso().await?;
     let live_marker = hnsw_intent_key(
       org.org_id.get(),
       db.db_id.get(),
@@ -218,27 +222,32 @@ fn r36p08_replay_keeps_live_hnsw_marker_and_clears_orphan() -> TestResult {
       0,
       &handle.encode_handle(),
     );
-    anydb_catalog::commit_mutation_li(
+    let txn = kv_a.begin(None).await?;
+    commit_txn_mutations(
       &kv_a,
+      txn,
       vec![
-        MutationEntry::delete(&mapping_key),
-        MutationEntry::put(&live_marker, &version.to_be_bytes()),
-        MutationEntry::put(&orphan_marker, &version.to_be_bytes()),
+        CatalogMutation::delete(&mapping_key),
+        CatalogMutation::put(&live_marker, &version.to_be_bytes()),
+        CatalogMutation::put(&orphan_marker, &version.to_be_bytes()),
       ],
-      &live_marker,
       TimeoutBudget::empty(),
-      "r36p08_test",
     )
     .await?;
     assert_eq!(
-      scan_intent_li(&cluster, &codec, org.org_id, db.db_id).len(),
+      scan_intent_li(&cluster, &codec, org.org_id, db.db_id)
+        .await?
+        .len(),
       2
     );
 
     // Build a second engine node whose local directory is completely cold.
-    let node_b = Rc::new(EngineCtx::from_backends(
-      MockTiKvClient::new(cluster.clone(), codec.clone()),
-      MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?),
+    let sys_codec = support::resolve_keyspace(&cluster, &cfg)?;
+    let node_b = Rc::new(EngineCtx::from_backends_with_keyspace(
+      cluster.scoped(codec.clone()),
+      codec.clone(),
+      cluster.scoped(sys_codec.clone()),
+      sys_codec,
       &cfg,
     )?);
     node_b
@@ -247,14 +256,16 @@ fn r36p08_replay_keeps_live_hnsw_marker_and_clears_orphan() -> TestResult {
 
     // Both markers must have been processed: live marker replayed and retired,
     // orphan marker verified absent in authoritative catalog and removed.
-    let remaining = scan_intent_li(&cluster, &codec, org.org_id, db.db_id);
+    let remaining = scan_intent_li(&cluster, &codec, org.org_id, db.db_id).await?;
     assert!(
       remaining.is_empty(),
       "expected all markers to be processed, found {}",
       remaining.len()
     );
     assert!(
-      !scan_prefix_keys(&cluster, &codec, &handle_prefix).is_empty(),
+      !scan_prefix_keys(&cluster, &codec, &handle_prefix)
+        .await?
+        .is_empty(),
       "live HNSW marker must replay its graph mapping instead of being deleted as orphan"
     );
     Ok::<(), Box<dyn error::Error>>(())

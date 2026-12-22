@@ -1,7 +1,7 @@
-//! Unified query execution and `EXPLAIN` bridge over `TiKvPushdownSplitter` + `anydb_exec`.
+//! Unified query execution and `EXPLAIN` bridge over `PushdownSplitter` + `anydb_exec`.
 //!
 //! Every `SELECT` statement, subquery, `LATERAL`, `GROUPING SETS`, `WINDOW`,
-//! recursive CTE, `TableFunc`, `ViewScan`, `SysViewScan`, and `EXPLAIN [ANALYZE | TIKV]`
+//! recursive CTE, `TableFunc`, `ViewScan`, `SysViewScan`, and `EXPLAIN [ANALYZE | SCAN]`
 //! plan compiles through [`Compiler`] into a vectorized [`PhysExec<B>`] pipeline.
 
 use core::{cell::RefCell, fmt, future::Future, ops::Range, pin::Pin};
@@ -14,33 +14,31 @@ pub(super) type LeafOuter<'a> = Option<&'a OuterRowCell>;
 pub use analyze::{check_temp_schema_usage, insert_temp_schema_for_test};
 use anydb_base::{
   ColId, DatabaseId, Error, IndexId, KeyBound, KeyRange, LockStrength as AstLockStrength,
-  LockStrength as StoreLockStrength, LockWait as AstLockWait, LockWait, OrgId, OwnedDatum,
-  RoleScope, SqlDiag, SqlType, TableId, TierPolicy, TimeoutBudget, now_us, strinc,
+  LockStrength as StoreLockStrength, LockWait as AstLockWait, LockWait, OidMap, OrgId, OwnedDatum,
+  PgDiag, RoleScope, SqlDiag, SqlType, TableId, TierPolicy, TimeoutBudget, now_us, strinc,
 };
 use anydb_catalog::{ConstraintKind, IndexMeta, TableMeta};
-use anydb_engine_spi::SessionIdentity;
+use anydb_engine_spi::{PluginFuncDef, PluginScope, PluginVolatility, SessionIdentity};
 use anydb_exec::{
-  AnalyzeExec, ChunkRowsExec, CompiledDag, Compiler, CteStateMap, DEFAULT_CHUNK_ROW_CNT,
-  DagCompileCtx, DataChunk, DataRow, Error as ExecError, EvalEnv, ExecContext, FilterExec,
-  IndexLookUpExec, LeafBuilder, OuterRowCell, PhysExec, PointGetExec, Predicate, RowChunkSource,
-  ScalarExpr, ScanExec, SlotValue, SysEvalHost, SysScanExec, TableFuncExec, TableFuncSpec,
-  TableRangeLi, TableScanExec, TiKvDagExec, ValuesExec, compile_dag_plan, dialect_policy,
-  eval_expr_env, ext_srf_out_ty, table_func_out_ty,
+  AnalyzeExec, ChunkRowsExec, Compiler, CteStateMap, DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow,
+  Error as ExecError, EvalEnv, ExecContext, FilterExec, IndexLookUpExec, LeafBuilder, OuterRowCell,
+  PhysExec, PointGetExec, Predicate, RowChunkSource, ScalarExpr, ScanExec, SlotValue, SysEvalHost,
+  SysScanExec, TableFuncExec, TableFuncSpec, TableRangeLi, TableScanExec, ValuesExec,
+  dialect_policy, eval_expr_env, ext_srf_out_ty, table_func_out_ty,
 };
 use anydb_expr::{BinaryOp, EvalEffect, ExprId, ExprIr, ExprNode, FuncId};
-use anydb_fts::{GinStore, TiKvGinStore};
+use anydb_fts::{GinStore, KvGinStore};
 use anydb_fts_core::{
   TsConfig, TsQuery, phraseto_tsquery, plainto_tsquery, to_tsquery, websearch_to_tsquery,
 };
 use anydb_gen::{
-  ExplainName, ExplainOption, ExplainStat, NodeStat, RelationName, TiKvDag, explain,
+  ExplainName, ExplainOption, ExplainStat, NodeStat, RelationName, ScanExplain, explain,
 };
 use anydb_index::{Handle, IndexKeyBuf, index_prefix};
-use anydb_kv::ReadMode;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{
-  OidMap, PgDiag, PgErr, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
-  SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_UNDEFINED_TABLE,
+  PgErr, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INTERNAL_ERROR,
+  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_plpgsql::{FunctionKind, RetKind, Volatility};
 use anydb_pg_proto::{PgResult, pg_error};
@@ -51,20 +49,18 @@ use anydb_pg_sysview::{
 };
 use anydb_plan::{
   Assignment, BindContext, Error as PlanError, PlanId, PlanIr, PlanNode, PlanRef, RoleContext,
-  ScanRoute, Slot, StmtKind, SysViewScanNode, SystemColumn, TableFunc,
+  Slot, StmtKind, SysViewScanNode, SystemColumn, TableFunc,
   opt::{
-    AnalyzePlan, DagRuntimeStat, IndexPredicate, IndexProbe, LeafPushdown, LocalExec,
-    OptimizerPipeline, PushdownPlan, ReadStrategy, ReplicaRead, SplitterCtx, StaleRead, TiKvExec,
-    TiKvPushdownSplitter, elide_conjunct, prune_columns, prune_columns_narrow_filters,
+    AnalyzePlan, IndexPredicate, IndexProbe, LeafPushdown, OptimizerPipeline, PushdownPlan,
+    PushdownSplitter, ScanRuntimeStat, SplitterCtx, elide_conjunct, prune_columns,
+    prune_columns_narrow_filters,
   },
 };
-use anydb_plugin_spi::{PluginFuncDef, PluginRegistry, PluginScope, PluginVolatility};
+use anydb_plugin_spi::PluginRegistry;
 use anydb_sql_dialect::{PgDialect, SqlDialect};
 use anydb_sql_ir::{JoinKind as AstJoinKind, SortDir};
 use anydb_store::{SqlTxn, TableStore};
-#[doc(hidden)]
-pub use ctx::dag::compile_leaf_scan_dag;
-use hio::sync::Mutex;
+use hio_sync::Mutex;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 #[doc(hidden)]
@@ -117,7 +113,7 @@ pub(crate) use self::{
     exec_query_tracker, exec_spill_dir, execute_query_plan, execute_query_plan_rc,
     execute_query_plan_with_cte, execute_select_into_flat_or_rows, prepare_exec_host,
   },
-  diag::{engine_diag, exec_diag, internal, is_schema_fence_err, store_diag},
+  diag::{catalog_diag, engine_diag, exec_diag, internal, is_schema_fence_err, kv_diag, store_diag},
   dml_correlated::{build_dml_correlated, compile_dml_input},
   exec_provider::{
     EngineHooks, PgExecProvider, PgHostProvider, PgQueryProvider, UnavailableAdvisory,

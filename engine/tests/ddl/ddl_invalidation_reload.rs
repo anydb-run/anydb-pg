@@ -5,13 +5,13 @@ use std::{pin::pin, rc::Rc, time::Duration};
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
-use anydb_kv::KvClient;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
 use auth::login;
-use hio::{MockRuntime, join, time::sleep};
+use hio::{MockRuntime, join};
+use hio_exec::sleep;
 use hio_sync::AbortSource;
 use poll::{poll_once, poll_ready};
 use statement::{cell_str, exec_all, sql};
@@ -23,7 +23,7 @@ type TestResult = Result<(), String>;
 
 /// Applies a non-drop database invalidation and asserts the resident view stays
 /// readable until the next entry point replaces it atomically.
-fn evict_db(engine: &EngineCtx<MockTiKvClient>, org_id: OrgId, db_id: DatabaseId) {
+fn evict_db(engine: &EngineCtx<ScopedMemKvStore>, org_id: OrgId, db_id: DatabaseId) {
   let before = engine.db_inv_gen(org_id, db_id);
   let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
     InvalidationKey::Database { org_id, db_id },
@@ -195,11 +195,11 @@ async fn seed_engine(
   org_name: &str,
 ) -> Result<
   (
-    Rc<EngineCtx<MockTiKvClient>>,
+    Rc<EngineCtx<ScopedMemKvStore>>,
     OrgId,
     DatabaseId,
-    PgOrgAuth<MockTiKvClient>,
-    EmbedSqlSession<MockTiKvClient>,
+    PgOrgAuth<ScopedMemKvStore>,
+    EmbedSqlSession<ScopedMemKvStore>,
   ),
   String,
 > {
@@ -216,7 +216,7 @@ async fn seed_engine(
 
 /// Deletes one database descriptor and every dependent catalog row.
 async fn delete_stored_database(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
 ) -> Result<(), String> {
@@ -230,7 +230,7 @@ async fn delete_stored_database(
 
 /// Deletes one database from catalog storage and evicts its resident scope.
 async fn drop_stored_database(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
 ) -> Result<(), String> {
@@ -320,7 +320,7 @@ fn dropped_database_during_reload_is_not_resurrected() -> TestResult {
     engine.mark_db_stale(org_id, db_id, 0, None);
     let mut load = pin!(engine.ensure_db_loaded(org_id, db_id, TimeoutBudget::empty()));
     assert!(poll_once(load.as_mut()).await.is_pending());
-    let drop_ts = Tso::new(engine.kv_backend().tso().await.map_err(|e| e.to_string())?);
+    let drop_ts = Tso::new(engine.probe().tso.tso().await.map_err(|e| e.to_string())?);
     let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::DatabaseDropped { org_id, db_id },
       drop_ts,
@@ -506,7 +506,7 @@ fn evict_db_scope_clears_database_acl() -> TestResult {
       Some("grp")
     );
 
-    let drop_ts = Tso::new(engine.kv_backend().tso().await.map_err(|e| e.to_string())?);
+    let drop_ts = Tso::new(engine.probe().tso.tso().await.map_err(|e| e.to_string())?);
     let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::DatabaseDropped { org_id, db_id },
       drop_ts,

@@ -5,24 +5,23 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_catalog::{SchemaVer, schema_ver_key};
-use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_catalog::{SYS_SCHEMA_VER, SchemaVer, schema_ver_key, table_prefix_with};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
-use support::SimEngine;
 
-use crate::support;
+use crate::{probe_store::ProbeStore, support};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn diag(error: Box<anydb_pg_err::PgDiag>) -> String {
+fn diag(error: Box<anydb_base::PgDiag>) -> String {
   format!("{} ({})", error.message, error.sqlstate)
 }
 
-async fn exec(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> TestResult {
+async fn exec(session: &mut EmbedSqlSession<ProbeStore>, sql: &str) -> TestResult {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -32,7 +31,7 @@ async fn exec(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> TestR
 }
 
 async fn read_version(
-  session_engine: &anydb_pg_engine::EngineCtx<MockTiKvClient>,
+  session_engine: &EngineCtx<ProbeStore>,
   key: &[u8],
 ) -> Result<u64, Box<dyn error::Error>> {
   let raw = session_engine
@@ -49,8 +48,10 @@ fn pg_catalog_store_advances_schema_version_monotonically_without_scan() -> Test
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let engine = Rc::new(support::mock_engine(&cfg)?);
-    let cluster = engine.sim_cluster().ok_or("missing mock cluster")?;
+    let cluster = MockKvCluster::new();
+    let codec = support::resolve_keyspace(&cluster, &cfg)?;
+    let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(store, codec, &cfg)?);
     let (org, db, role) = engine
       .seed("r5c6_t", "r5c6_db", "admin", TimeoutCeiling::default())
       .await?;
@@ -95,7 +96,14 @@ fn pg_catalog_store_advances_schema_version_monotonically_without_scan() -> Test
       version_after_detach > version_after_mv,
       "partition detach GC rewrite must advance the database schema version monotonically"
     );
-    assert_eq!(cluster.internal_ddl_scan_cnt(), 0);
+    let ver_prefix = table_prefix_with(SYS_SCHEMA_VER, 0);
+    let ver_scan_cnt = metric
+      .scan_range_li
+      .borrow()
+      .iter()
+      .filter(|(start, _)| start.starts_with(&ver_prefix))
+      .count();
+    assert_eq!(ver_scan_cnt, 0);
     Ok(())
   })
 }

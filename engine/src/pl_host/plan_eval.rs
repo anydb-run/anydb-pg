@@ -5,13 +5,13 @@
 //! instead of drifting between the SPI cache and the SQL routine evaluator.
 
 use anydb_base::OwnedDatum;
+use anydb_engine_spi::{PluginErr, Result as PluginResult, plugin_err};
 use anydb_exec::{
   Error as ExecError, EvalEnv, SlotValue, SyncCheckpoint, SysViewHostSpi, eval_expr_env,
   predicate_holds_env,
 };
 use anydb_expr::ExprId;
 use anydb_plan::{PlanRef, ProjectItem};
-use anydb_plugin_spi::{PluginErr, Result as PluginResult, plugin_err};
 
 use super::util::tick;
 

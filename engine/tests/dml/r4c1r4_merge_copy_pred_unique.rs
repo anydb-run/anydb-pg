@@ -17,7 +17,7 @@
 use std::{borrow::Cow, error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, SessionHandle, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -32,13 +32,13 @@ use crate::{outcome, support, worker};
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Session over one shared instance, driven through the owned-query helper.
-type OwnSession = SessionHandle<MockTiKvClient>;
+type OwnSession = SessionHandle<ScopedMemKvStore>;
 
 async fn own_session(inst: &MockInstance) -> Result<OwnSession, String> {
   inst.session().map_err(|error| error.to_string())
 }
 
-async fn spi_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+async fn spi_session() -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (org, database, role) = engine
     .seed(

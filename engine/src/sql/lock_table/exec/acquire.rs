@@ -9,19 +9,22 @@ use anydb_catalog::{
   LeaseOwnerKind, LockWake, MeshLockWake, TableLockAcquire, TableLockHolderId, TableLockScope,
 };
 use anydb_ddl::Error as DdlError;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_err::{
-  SQLSTATE_INTERNAL_ERROR, SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_QUERY_CANCELED,
-  SQLSTATE_T_R_SERIALIZATION_FAILURE, SQLSTATE_UNDEFINED_TABLE,
+  SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_QUERY_CANCELED, SQLSTATE_T_R_SERIALIZATION_FAILURE,
+  SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_parser::TableLockMode;
-use hio::{Either, select, time::timeout};
+use hio::{Either, select};
+use hio_exec::timeout;
 use hio_sync::AbortToken;
 
 use super::super::{
   super::*,
   state::{ReleaseModeReq, local_add_mode, local_has_mode, mode_rank, release_acquired_mode},
 };
+
+use crate::instance::{engine_key_of, has_core_client};
 
 /// Builds the `55P03` diagnostic of an unavailable relation lock.
 fn lock_not_available(rel_name: &str) -> Box<PgDiag> {
@@ -106,34 +109,37 @@ async fn wait_for_wake(
   Ok(())
 }
 
-/// Ensures this core has a live node lease before writing durable holder rows.
+/// Resolves the table-lock owner kind and ensures a live node lease when managed.
 ///
-/// Durable table locks use a node-scoped owner, and confirmation rejects a
-/// holder whose node lease is missing. A standalone or newly booted core must
-/// publish its lease first; otherwise the catalog cancels its own just-written
-/// row as owner-gone and returns conflict with no remaining holder to wake it.
-async fn ensure_table_lock_lease<B: KvClient>(
+/// Instance-managed cores and nodes that already published a lease use
+/// node-scoped ownership so expired nodes can be reclaimed. Unmanaged
+/// standalone cores without a CDC heartbeat use opaque holders so they do not
+/// publish frozen control watermarks that block strong-lock convergence barriers.
+async fn ensure_table_lock_lease<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   budget: TimeoutBudget,
-) -> PgResult<()> {
+) -> PgResult<LeaseOwnerKind> {
   if engine.is_node_lease_live() {
-    return Ok(());
+    return Ok(LeaseOwnerKind::Node);
   }
   engine.sync_worker_lease_from_summary();
   if engine.is_node_lease_live() {
-    return Ok(());
+    return Ok(LeaseOwnerKind::Node);
+  }
+  if !has_core_client(engine_key_of(engine)) {
+    return Ok(LeaseOwnerKind::Opaque);
   }
   engine
     .publish_worker_snapshot(budget)
     .await
-    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    .map_err(engine_diag)?;
   if !engine.is_node_lease_live() {
     return Err(pg_error(
       SQLSTATE_LOCK_NOT_AVAILABLE,
       "node lease unavailable for table lock acquisition",
     ));
   }
-  Ok(())
+  Ok(LeaseOwnerKind::Node)
 }
 
 /// Parameters of one table lock acquisition.
@@ -157,7 +163,7 @@ pub(super) struct LockAcquireReq<'a> {
 }
 
 /// Acquires one durable table lock, waiting for a release unless `nowait`.
-pub(super) async fn acquire_lock<B: KvClient>(
+pub(super) async fn acquire_lock<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   req: LockAcquireReq<'_>,
   budget: TimeoutBudget,
@@ -206,7 +212,7 @@ pub(super) async fn acquire_lock<B: KvClient>(
     if let Some(Some(fence)) = refresh_fence {
       let own_owner = LeaseOwnerId::new(engine.node_owner_raw());
       if fence.owner_id != own_owner {
-        let ts = engine.backend.tso().await.map_err(store_diag)?;
+        let ts = engine.store.tso.tso().await.map_err(store_diag)?;
         if fence.expire_ms > tso_physical_ms(ts) {
           return Err(pg_error(
             SQLSTATE_T_R_SERIALIZATION_FAILURE,
@@ -215,12 +221,12 @@ pub(super) async fn acquire_lock<B: KvClient>(
         }
       }
     }
-    ensure_table_lock_lease(engine, budget).await?;
+    let owner_kind = ensure_table_lock_lease(engine, budget).await?;
     let lock_epoch = wake.epoch();
     let (outcome, epoch) = match engine
       .catalog
       .kv
-      .acquire_table_lock_grant_with_owner_kind(scope, holder, LeaseOwnerKind::Node, mode, budget)
+      .acquire_table_lock_grant_with_owner_kind(scope, holder, owner_kind, mode, budget)
       .await
     {
       Ok(grant) => grant,
@@ -229,18 +235,12 @@ pub(super) async fn acquire_lock<B: KvClient>(
         hio::maybe_yield().await;
         continue;
       }
-      Err(err) => return Err(store_diag(err)),
+      Err(err) => return Err(catalog_diag(err)),
     };
     match outcome {
       TableLockAcquire::Acquired => {
         let already_held = local_has_mode(engine_key, session, key, mode);
-        let acquired_ts = engine
-          .catalog
-          .kv
-          .backend()
-          .tso()
-          .await
-          .map_err(store_diag)?;
+        let acquired_ts = engine.store.tso.tso().await.map_err(kv_diag)?;
         local_add_mode(engine_key, session, key, mode, epoch, acquired_ts);
         if mode >= mode_rank(TableLockMode::Share)
           && !matview_backing
@@ -278,7 +278,7 @@ pub(super) async fn acquire_lock<B: KvClient>(
 
 /// Advances the target table descriptor version and waits for cluster
 /// convergence before a strong table lock is granted.
-async fn bump_strong_lock_version<B: KvClient>(
+async fn bump_strong_lock_version<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: u64,
   db_id: u64,
@@ -370,6 +370,12 @@ async fn bump_strong_lock_version<B: KvClient>(
   }
   engine.evict_table_store(&meta);
   engine
+    .catalog
+    .catalog_snap_cache
+    .evict_db(meta.org_id, meta.db_id);
+  engine.prune_plan_cache(meta.org_id, meta.db_id);
+  engine.advance_db_epoch(meta.org_id, meta.db_id, outcome.commit_ts);
+  engine
     .lease
     .schema_validator
     .apply_invalidation(anydb_catalog::CatalogInvalidation::Table {
@@ -384,7 +390,7 @@ async fn bump_strong_lock_version<B: KvClient>(
 
 /// Checks one autocommit read-only `ACCESS SHARE` request without writing a
 /// durable holder row, waiting for conflicting locks unless cancelled or timed out.
-pub(super) async fn check_read_lock_conflict<B: KvClient>(
+pub(super) async fn check_read_lock_conflict<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   req: LockAcquireReq<'_>,
   budget: TimeoutBudget,
@@ -432,7 +438,7 @@ pub(super) async fn check_read_lock_conflict<B: KvClient>(
         hio::maybe_yield().await;
         continue;
       }
-      Err(err) => return Err(store_diag(err)),
+      Err(err) => return Err(catalog_diag(err)),
     };
     match outcome {
       TableLockAcquire::Acquired => return Ok(()),

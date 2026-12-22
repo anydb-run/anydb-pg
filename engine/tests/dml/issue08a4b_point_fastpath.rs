@@ -1,249 +1,80 @@
 //! Point read/write fast paths: statement snapshots and single-key updates.
 
-use std::{cell::RefCell, collections::VecDeque, error, mem, rc::Rc, time::Instant};
+use std::{error, rc::Rc};
 
-use anydb_base::{AdaptiveWindow, TimeoutBudget, TimeoutCeiling};
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
-  Route, ScanLockReq, ScanLockResp, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvErr;
 use anydb_pg_engine::{EngineCtx, QueryOutcome, SessionHandle, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
-use support::SimEngine;
+use probe_store::{ProbeMetric, ProbeStore};
 
-use crate::support;
+use crate::{probe_store, support};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-/// Phase of one prewrite reaching the forwarding client.
+/// Phase of one commit reaching [`ProbeStore`].
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum PrewritePhase {
+enum CommitPhase {
   /// Catalog mutation, including durable table-lock acquire and release.
   TableLock,
-  /// Data transaction prewrite.
+  /// Data transaction commit.
   Data,
 }
 
-/// Fault injection and phase trace state shared by all clones of one client.
-#[derive(Default)]
-struct PrewriteProbe {
-  /// Prewrite phases observed in call order.
-  phase_li: Vec<PrewritePhase>,
-  /// One-shot failures consumed by the next data prewrites.
-  error_li: VecDeque<KvError>,
+fn take_phase_li(metric: &ProbeMetric) -> Vec<CommitPhase> {
+  metric
+    .commit_is_table_lock_li
+    .borrow_mut()
+    .drain(..)
+    .map(|is_lock| {
+      if is_lock {
+        CommitPhase::TableLock
+      } else {
+        CommitPhase::Data
+      }
+    })
+    .collect()
 }
 
-/// Forwarding simulator client with request-source-filtered prewrite faults.
-#[derive(Clone)]
-struct FaultClient {
-  inner: MockTiKvClient,
-  probe: Rc<RefCell<PrewriteProbe>>,
-}
-
-impl FaultClient {
-  /// Arms one failure for the next data prewrite.
-  fn arm_data_prewrite_error(&self, err: KvError) {
-    self.probe.borrow_mut().error_li.push_back(err);
-  }
-
-  /// Returns and clears the recorded prewrite phase sequence.
-  fn take_phase_li(&self) -> Vec<PrewritePhase> {
-    mem::take(&mut self.probe.borrow_mut().phase_li)
-  }
-}
-
-impl KvIdentity for FaultClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvTxnRpc for FaultClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    let phase = if req.request_source.as_deref() == Some("internal_catalog") {
-      PrewritePhase::TableLock
-    } else {
-      PrewritePhase::Data
-    };
-    let fault = {
-      let mut probe = self.probe.borrow_mut();
-      probe.phase_li.push(phase);
-      (phase == PrewritePhase::Data)
-        .then(|| probe.error_li.pop_front())
-        .flatten()
-    };
-    if let Some(err) = fault {
-      return Err(err);
-    }
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-impl KvClient for FaultClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn scan_byte(&self, req: ScanReq, byte_max: usize) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_byte(req, byte_max).await
-  }
-
-  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
-    self.inner.scan_lock(req).await
-  }
-
-  async fn get_store_safe_ts(
-    &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
-  }
-
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
-  }
-}
-
-/// Builds one single-core engine over the forwarding simulator client so a
-/// test can fail data prewrites without consuming durable table-lock retries.
+/// Builds one single-core engine over [`ProbeStore`] so a test can fail data
+/// commits without consuming durable table-lock retries.
 async fn shared_retry_session()
--> Result<(FaultClient, MockCluster, SessionHandle<FaultClient>), Box<dyn error::Error>> {
+-> Result<(Rc<ProbeMetric>, SessionHandle<ProbeStore>), Box<dyn error::Error>> {
   let cfg = AnyDbConfig::default();
-  let cluster = MockCluster::new();
+  let cluster = MockKvCluster::new();
   let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
-  let client = FaultClient {
-    inner: MockTiKvClient::new(cluster.clone(), keyspace),
-    probe: Rc::new(RefCell::new(PrewriteProbe::default())),
-  };
-  let engine = Rc::new(EngineCtx::from_backend(client.clone(), &cfg)?);
+  let (client, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
+  let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+    client, keyspace, &cfg,
+  )?);
   let (org, db, role) = engine
     .seed("r7e28_org", "r7e28_db", "alice", TimeoutCeiling::default())
     .await?;
   let auth = auth_lookup(org, db, role).identity;
   let bypass_rls = auth.is_superuser;
   let session = SessionHandle::new(engine, auth, bypass_rls);
-  Ok((client, cluster, session))
+  Ok((metric, session))
+}
+
+async fn warm_lease_retry_session()
+-> Result<(Rc<ProbeMetric>, SessionHandle<ProbeStore>), Box<dyn error::Error>> {
+  let cfg = AnyDbConfig::default();
+  let cluster = MockKvCluster::new();
+  let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
+  let (client, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
+  let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+    client, keyspace, &cfg,
+  )?);
+  let (org, db, role) = engine
+    .seed("r7e28_org", "r7e28_db", "alice", TimeoutCeiling::default())
+    .await?;
+  engine.publish_node_lease(TimeoutBudget::empty()).await?;
+  let auth = auth_lookup(org, db, role).identity;
+  let bypass_rls = auth.is_superuser;
+  let session = SessionHandle::new(engine, auth, bypass_rls);
+  Ok((metric, session))
 }
 
 fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> {
@@ -493,8 +324,7 @@ fn duplicate_insert_in_one_transaction_reports_unique_violation() -> TestResult 
 fn point_select_and_update_use_durable_table_lock_protocol() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = support::new_instance(AnyDbConfig::default()).await?;
-    let mut session = instance.session()?;
+    let (metric, mut session) = warm_lease_retry_session().await?;
 
     sql(
       session
@@ -506,10 +336,9 @@ fn point_select_and_update_use_durable_table_lock_protocol() -> TestResult {
         .execute("INSERT INTO lock_io_probe VALUES (1, 'alpha')")
         .await,
     )?;
-    let cluster = instance.engine().sim_cluster().expect("mock engine");
 
-    let prewrite_before = cluster.prewrite_call_cnt();
-    let scan_before = cluster.scan_call_cnt();
+    let commit_before = metric.write_commit_cnt.get();
+    let scan_before = metric.scan_req_cnt.get();
     let selected = sql(
       session
         .execute("SELECT v FROM lock_io_probe WHERE id = 1")
@@ -518,24 +347,24 @@ fn point_select_and_update_use_durable_table_lock_protocol() -> TestResult {
     assert_eq!(cell(&selected, 0, 0), "alpha");
     // The preceding INSERT invalidated the empty table-lock range cache, so
     // the first autocommit read-only SELECT performs one cold scan to refill
-    // it with zero durable table-lock prewrites.
-    assert_eq!(cluster.prewrite_call_cnt() - prewrite_before, 0);
-    assert_eq!(cluster.scan_call_cnt() - scan_before, 1);
+    // it with zero durable table-lock commits.
+    assert_eq!(metric.write_commit_cnt.get() - commit_before, 0);
+    assert_eq!(metric.scan_req_cnt.get() - scan_before, 1);
 
-    let prewrite_before = cluster.prewrite_call_cnt();
-    let scan_before = cluster.scan_call_cnt();
+    let commit_before = metric.write_commit_cnt.get();
+    let scan_before = metric.scan_req_cnt.get();
     let selected = sql(
       session
         .execute("SELECT v FROM lock_io_probe WHERE id = 1")
         .await,
     )?;
     assert_eq!(cell(&selected, 0, 0), "alpha");
-    // On warm cache the second SELECT incurs zero prewrites and zero scans.
-    assert_eq!(cluster.prewrite_call_cnt() - prewrite_before, 0);
-    assert_eq!(cluster.scan_call_cnt() - scan_before, 0);
+    // On warm cache the second SELECT incurs zero commits and zero scans.
+    assert_eq!(metric.write_commit_cnt.get() - commit_before, 0);
+    assert_eq!(metric.scan_req_cnt.get() - scan_before, 0);
 
-    let prewrite_before = cluster.prewrite_call_cnt();
-    let scan_before = cluster.scan_call_cnt();
+    let commit_before = metric.write_commit_cnt.get();
+    let scan_before = metric.scan_req_cnt.get();
     let updated = sql(
       session
         .execute("UPDATE lock_io_probe SET v = 'beta' WHERE id = 1")
@@ -543,9 +372,9 @@ fn point_select_and_update_use_durable_table_lock_protocol() -> TestResult {
     )?;
     assert_eq!(updated.tag, "UPDATE 1");
     // On warm cache, a single-statement implicit point UPDATE skips durable
-    // weak table-lock acquire/release and performs only the single data prewrite.
-    assert_eq!(cluster.prewrite_call_cnt() - prewrite_before, 1);
-    assert_eq!(cluster.scan_call_cnt() - scan_before, 0);
+    // weak table-lock acquire/release and performs only the single data commit.
+    assert_eq!(metric.write_commit_cnt.get() - commit_before, 1);
+    assert_eq!(metric.scan_req_cnt.get() - scan_before, 0);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -555,8 +384,7 @@ fn point_select_and_update_use_durable_table_lock_protocol() -> TestResult {
 fn point_update_autocommit_commits_with_one_pc() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = support::new_instance(AnyDbConfig::default()).await?;
-    let mut session = instance.session()?;
+    let (metric, mut session) = warm_lease_retry_session().await?;
 
     sql(
       session
@@ -569,16 +397,7 @@ fn point_update_autocommit_commits_with_one_pc() -> TestResult {
         .await,
     )?;
 
-    let prewrite_before = instance
-      .engine()
-      .sim_cluster()
-      .expect("mock engine")
-      .prewrite_call_cnt();
-    let commit_before = instance
-      .engine()
-      .sim_cluster()
-      .expect("mock engine")
-      .commit_call_cnt();
+    let commit_before = metric.write_commit_cnt.get();
     let updated = sql(
       session
         .execute("UPDATE fast_update SET v = 'beta' WHERE id = 1")
@@ -586,25 +405,8 @@ fn point_update_autocommit_commits_with_one_pc() -> TestResult {
     )?;
     assert_eq!(updated.tag, "UPDATE 1");
     // The durable table lock acquires and releases one holder row around the
-    // single one-phase data commit.
-    assert_eq!(
-      instance
-        .engine()
-        .sim_cluster()
-        .expect("mock engine")
-        .prewrite_call_cnt()
-        - prewrite_before,
-      3
-    );
-    assert_eq!(
-      instance
-        .engine()
-        .sim_cluster()
-        .expect("mock engine")
-        .commit_call_cnt()
-        - commit_before,
-      0
-    );
+    // single data commit.
+    assert_eq!(metric.write_commit_cnt.get() - commit_before, 3);
 
     let row = sql(
       session
@@ -617,16 +419,15 @@ fn point_update_autocommit_commits_with_one_pc() -> TestResult {
 }
 
 async fn run_data_prewrite_retry(
-  client: &FaultClient,
-  cluster: &MockCluster,
-  session: &mut SessionHandle<FaultClient>,
+  metric: &ProbeMetric,
+  session: &mut SessionHandle<ProbeStore>,
   value: &str,
-  error_li: [KvError; 3],
+  error_li: [KvErr; 3],
 ) -> Result<(), Box<dyn error::Error>> {
-  let _ = client.take_phase_li();
-  let lock_call_before = cluster.lock_call_cnt();
+  let _ = take_phase_li(metric);
+  let lock_call_before = metric.lock_req_cnt.get();
   for error in error_li {
-    client.arm_data_prewrite_error(error);
+    metric.data_commit_fault_q.borrow_mut().push_back(error);
   }
   let updated = sql(
     session
@@ -637,21 +438,20 @@ async fn run_data_prewrite_retry(
   )?;
   assert_eq!(updated.tag, "UPDATE 1");
   // Durable table-lock acquire and release bracket one failed optimistic data
-  // prewrite and three pessimistic data prewrites.
+  // commit and three pessimistic data commits.
   assert_eq!(
-    client.take_phase_li(),
+    take_phase_li(metric),
     vec![
-      PrewritePhase::TableLock,
-      PrewritePhase::Data,
-      PrewritePhase::Data,
-      PrewritePhase::Data,
-      PrewritePhase::Data,
-      PrewritePhase::TableLock,
+      CommitPhase::TableLock,
+      CommitPhase::Data,
+      CommitPhase::Data,
+      CommitPhase::Data,
+      CommitPhase::Data,
+      CommitPhase::TableLock,
     ]
   );
   // Three pessimistic row locks; the table lock is durable.
-  assert_eq!(cluster.lock_call_cnt() - lock_call_before, 3);
-  assert_eq!(cluster.lock_cnt(), 0);
+  assert_eq!(metric.lock_req_cnt.get() - lock_call_before, 3);
   Ok(())
 }
 

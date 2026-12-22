@@ -3,7 +3,7 @@
 use core::cell::Cell;
 
 use anydb_exec::Error;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{
   exec_bridge::{exec_diag, plan_uses_ext},
@@ -19,7 +19,7 @@ pub(super) struct StreamPull {
   pub(super) suspended: bool,
 }
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Returns whether a planned fast-exec statement should stream through `pull_portal`.
   pub(super) fn is_streamable_select(
     &self,
@@ -398,7 +398,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
   }
 }
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   pub(super) async fn bind_inner(&mut self, req: BindReq<'_>) -> PgResult<()> {
     let BindReq {
       portal,

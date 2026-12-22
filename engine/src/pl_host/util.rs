@@ -1,12 +1,11 @@
 //! Shared result and diagnostic helpers for the live PL/pgSQL host.
 
-use anydb_base::OwnedDatum;
-use anydb_engine_spi::SessionIdentity;
+use anydb_base::{OidMap, OwnedDatum, PG_ERR_TABLE};
+use anydb_engine_spi::{Result as PluginResult, SessionIdentity, plugin_err};
 use anydb_exec::SyncCheckpoint;
-use anydb_pg_err::{OidMap, PG_ERR_TABLE, SQLSTATE_INTERNAL_ERROR};
+use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_plpgsql::Error as PlError;
 use anydb_plan::BindContext;
-use anydb_plugin_spi::{Result as PluginResult, plugin_err};
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::{Diagnostic, Error, SqlState};
 use hipstr::LocalHipStr;
@@ -120,7 +119,7 @@ pub(super) fn column_desc(
     .collect()
 }
 
-pub(super) fn pl_diag(diag: Box<anydb_pg_err::PgDiag>) -> PlError {
+pub(super) fn pl_diag(diag: Box<anydb_base::PgDiag>) -> PlError {
   if diag.sqlstate == "25P04" {
     PlError::SequenceRefill
   } else {

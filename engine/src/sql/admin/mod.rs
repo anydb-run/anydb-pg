@@ -2,7 +2,7 @@
 
 use anydb_base::SqlType;
 use anydb_exec::DataRow;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_parser::{Parsed, StmtId};
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::PlanIr;
@@ -41,7 +41,7 @@ fn guc_bool_on(raw: &str) -> bool {
   )
 }
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Whether the session default starts new transactions read-only.
   pub(in crate::sql) fn default_transaction_read_only(&self) -> bool {
     self

@@ -34,10 +34,11 @@ use core::{
 use std::{env, fs as std_fs, path::PathBuf, process, rc::Rc, thread, time::Instant};
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
-  TimeoutBudget,
+  ColId, DatabaseId, IndexId, OidMap, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
+  TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{GeneratedKind, TableMeta};
+use anydb_engine_spi::{PluginFuncDef, PluginVolatility};
 use anydb_exec::AutoIdCache;
 use anydb_expr::FuncId;
 use anydb_fts::{
@@ -46,12 +47,11 @@ use anydb_fts::{
 };
 use anydb_fts_core::{TsConfig, TsQuery, TsVector, parse_or_tokenize_vector};
 use anydb_index::{Handle, KvHnswIndex, VectorMetric};
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_partition::{
   PartBound, PartValue, Partition, PartitionDirectory, PartitionMeta, PartitionScheme,
   PartitionStrategy, SchemeCfg, ValueKind,
 };
-use anydb_pg_err::OidMap;
 use anydb_pg_parser::{
   AstArena, CreateObject, Expr, FunctionDef, Literal, Node, SetExpr, Stmt, parse as parse_pg,
 };
@@ -61,22 +61,21 @@ use anydb_pg_plpgsql::{
 };
 use anydb_pg_server::notify::Notification;
 use anydb_plan::rls::{Cmd as RlsCmd, RlsPlan, RlsPlanner, RlsPolicy, RlsRequest, RlsRow};
-use anydb_plugin_spi::{PluginFuncDef, PluginVolatility};
 use anydb_sql_dialect::PgDialect;
 use anydb_trigger::{
   AfterEvent, AfterQueue, AfterQueueCursor, DEFAULT_INVOKE_BACKOFF_MS, DEFAULT_INVOKE_MAX_RETRY,
   DEFAULT_MAX_STACK_DEPTH, Enable, EngineError, Error as TriggerError, Event, EventSet,
   HostFailure, InvokeOutboxEntry, Level, ReplRole, RowImage, RowView, SpillHandle, StackGuard,
   Timing, TransitionCapture, TransitionName, TransitionSpill, TransitionTable, TriggerHost,
-  TriggerMeta, TriggerRunner, TriggerSet, invoke_outbox_key, is_anydb_invoke_fn,
-  parse_invoke_path, push_json_str, split_invoke_target,
+  TriggerMeta, TriggerRunner, TriggerSet, invoke_outbox_key, is_anydb_invoke_fn, parse_invoke_path,
+  push_json_str, split_invoke_target,
 };
 use hio::fs as hio_fs;
 use hio_sync::{AbortToken, Notify};
 use hipstr::LocalHipStr;
 pub(crate) use hnsw_usage::{HnswGraphConn, record_hnsw_index_usage};
 #[doc(hidden)]
-pub use hnsw_usage::{HnswUsageIndexForTest, graph_conn_hides_heartbeat_hub_for_test};
+pub use hnsw_usage::HnswUsageIndexForTest;
 use ihash::{HashMap, HashSet};
 use itoa::Buffer as ItoaBuffer;
 pub use model::*;

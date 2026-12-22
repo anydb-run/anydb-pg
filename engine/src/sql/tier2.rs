@@ -1,6 +1,6 @@
 //! PL/pgSQL routines, `DO` blocks and Tier-2 statements.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_parser::Literal;
 use anydb_pg_plpgsql::{CallCfg, FunctionKind};
 
@@ -32,7 +32,7 @@ pub(crate) struct SessionStmtTriggerReq<'a> {
   pub(crate) abort: &'a AbortToken,
 }
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Runs Tier-2 PL/pgSQL, `LISTEN`/`NOTIFY` and function/procedure registration.
   pub(super) async fn exec_tier2(&mut self, req: Tier2ExecReq<'_>) -> PgResult<bool> {
     let Tier2ExecReq {

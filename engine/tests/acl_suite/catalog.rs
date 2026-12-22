@@ -4,7 +4,7 @@ use core::str::from_utf8;
 use std::rc::Rc;
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -23,8 +23,8 @@ const ORG: &str = "r4e3c_real_acl_e2e";
 
 async fn setup_session() -> Result<
   (
-    Rc<EngineCtx<MockTiKvClient>>,
-    EmbedSqlSession<MockTiKvClient>,
+    Rc<EngineCtx<ScopedMemKvStore>>,
+    EmbedSqlSession<ScopedMemKvStore>,
   ),
   String,
 > {
@@ -40,7 +40,7 @@ async fn setup_session() -> Result<
 }
 
 async fn query_row_li(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   query: &str,
 ) -> Result<Vec<Vec<Option<String>>>, String> {
   let abort = AbortSource::new();

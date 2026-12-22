@@ -1,16 +1,16 @@
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_runtime::AnyDbConfig;
 
 use crate::{auth::login, support};
 
 pub(super) struct Fixture {
-  pub(super) engine: Rc<EngineCtx<MockTiKvClient>>,
-  pub(super) auth: PgOrgAuth<MockTiKvClient>,
-  pub(super) admin: EmbedSqlSession<MockTiKvClient>,
+  pub(super) engine: Rc<EngineCtx<ScopedMemKvStore>>,
+  pub(super) auth: PgOrgAuth<ScopedMemKvStore>,
+  pub(super) admin: EmbedSqlSession<ScopedMemKvStore>,
   pub(super) org_id: OrgId,
   pub(super) db_id: DatabaseId,
 }
@@ -34,11 +34,11 @@ pub(super) async fn build(org: &str) -> Result<Fixture, String> {
 }
 
 pub(super) async fn session(
-  engine: &Rc<EngineCtx<MockTiKvClient>>,
-  auth: &PgOrgAuth<MockTiKvClient>,
+  engine: &Rc<EngineCtx<ScopedMemKvStore>>,
+  auth: &PgOrgAuth<ScopedMemKvStore>,
   org: &str,
   role: &str,
-) -> Result<EmbedSqlSession<MockTiKvClient>, String> {
+) -> Result<EmbedSqlSession<ScopedMemKvStore>, String> {
   let id = login(auth, org, role, "main_db").await?;
   Ok(EmbedSqlSession::new(Rc::clone(engine), id))
 }

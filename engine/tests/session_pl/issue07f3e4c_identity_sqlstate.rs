@@ -11,7 +11,7 @@ use core::cell::Cell;
 use std::rc::Rc;
 
 use anydb_base::{OwnedDatum, SqlType};
-use anydb_plugin_spi::{PluginFuncDef, PluginScope, PluginVolatility};
+use anydb_engine_spi::{PluginFuncDef, PluginScope, PluginVolatility};
 use hio::MockRuntime;
 use identity::{fixture, make_role, session};
 use pl_sql::{cell_str, exec_all, exec_err};

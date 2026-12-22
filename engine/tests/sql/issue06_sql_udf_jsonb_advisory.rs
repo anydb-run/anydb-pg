@@ -2,8 +2,8 @@
 
 use std::error;
 
-use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_err::OidMap;
+use anydb_base::OidMap;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_runtime::AnyDbConfig;
 use handle::{cell, run};
 use hio::MockRuntime;
@@ -267,7 +267,8 @@ fn advisory_concurrent_wakeup_autocommit_xact_unlock_all_and_null() -> TestResul
   use core::{cell::Cell, future::pending, time::Duration};
   use std::rc::Rc;
 
-  use hio::{Either, select, time::sleep};
+  use hio::{Either, select};
+  use hio_exec::sleep;
 
   let rt = MockRuntime::new()?;
   rt.block_on(async {
@@ -455,7 +456,7 @@ fn language_sql_expr_srf_overload_drop_extended_and_meta() -> TestResult {
   }
 
   async fn exec_simple_one(
-    sess: &mut EmbedSqlSession<MockTiKvClient>,
+    sess: &mut EmbedSqlSession<ScopedMemKvStore>,
     sql: &str,
   ) -> Result<SimpleRes, Box<dyn error::Error>> {
     let abort = AbortSource::new();

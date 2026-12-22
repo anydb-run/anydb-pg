@@ -3,17 +3,18 @@
 use std::rc::Rc;
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth, QueryOutcome, own_output};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
-use hio::{MockRuntime, sync::AbortSource};
+use hio::MockRuntime;
+use hio_sync::AbortSource;
 
 use crate::{auth::login, support};
 
 type TestResult = Result<(), String>;
 
-async fn build(cfg: AnyDbConfig) -> Result<EmbedSqlSession<MockTiKvClient>, String> {
+async fn build(cfg: AnyDbConfig) -> Result<EmbedSqlSession<ScopedMemKvStore>, String> {
   let engine = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
   engine
     .seed("cte_org", "main_db", "admin", TimeoutCeiling::default())
@@ -41,7 +42,7 @@ fn single(out: &QueryOutcome) -> String {
 }
 
 async fn run(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<QueryOutcome, String> {
   let abort = AbortSource::new();

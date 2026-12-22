@@ -7,11 +7,11 @@ use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, now_ms};
 use anydb_catalog::Catalog;
 use anydb_exec::AutoIdCache;
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_pg_sysview::{SequenceState, SetvalRequest};
 use anydb_runtime::{Error, Result};
 
-use super::{OrgCatalog, SequenceEntry, auto_id_key_for_column};
+use super::{OrgCatalog, PendingKvStore, SequenceEntry, auto_id_key_for_column};
 use crate::catalog_store;
 
 /// Namespace and identifier of one sequence lookup.
@@ -52,7 +52,7 @@ impl Drop for SequenceEvalGuard {
 /// The struct owns only `Rc` clones so a system-function host can reserve a
 /// value from an async callback without borrowing the whole engine.
 #[derive(Clone)]
-pub(crate) struct SequenceRuntime<B: KvClient = TiKvClient> {
+pub(crate) struct SequenceRuntime<B: KvStore + Clone + 'static = PendingKvStore> {
   auto_id: Rc<AutoIdCache<B>>,
   catalog: Rc<Catalog<B>>,
   dir: Rc<RefCell<OrgCatalog>>,
@@ -61,7 +61,7 @@ pub(crate) struct SequenceRuntime<B: KvClient = TiKvClient> {
   core_sequence: Option<Rc<RefCell<SequenceState>>>,
 }
 
-impl<B: KvClient> SequenceRuntime<B> {
+impl<B: KvStore + Clone + 'static> SequenceRuntime<B> {
   /// Builds a runtime over the sequence and catalog handles of one engine core.
   pub(crate) fn new(
     auto_id: Rc<AutoIdCache<B>>,

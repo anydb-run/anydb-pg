@@ -6,7 +6,7 @@
 //! remain unchanged. Larger result sets switch to streaming with bounded
 //! `O(chunk)` resident memory across `out_flat_buf` and `out_flat_span_li`.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_proto::{DataRowFieldList, SimpleStreamChunk, SimpleStreamStart};
 
 use super::super::{
@@ -78,7 +78,7 @@ fn build_col_li<'a>(
     .collect()
 }
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Releases any previously parked simple-query stream without leaking its txn.
   pub(super) async fn reap_simple_stream(&mut self) {
     let Some(mut removed) = self.plan.portal.remove(SIMPLE_STREAM_PORTAL) else {
@@ -446,6 +446,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       }
       // Large result set: park the stream and emit the initial buffered chunk.
       let portal = Portal {
+        active: true,
         stream: Some(stream),
         ..Default::default()
       };

@@ -9,7 +9,7 @@ use super::{
 };
 use crate::sql::ddl::alter_constraint::{AttachRekeyReq, rekey_attached_rows_with_ctx};
 
-pub(super) async fn attach_partition<B: KvClient>(
+pub(super) async fn attach_partition<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   bridge: Option<&BridgeCtx<'_, B>>,
   action: &AlterAction,

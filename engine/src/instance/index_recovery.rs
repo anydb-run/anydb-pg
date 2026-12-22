@@ -11,11 +11,10 @@ use std::{
 };
 
 use anydb_base::TimeoutBudget;
-use anydb_ddl::{DdlExecutor, RECOVERY_MAX_JOBS};
-use anydb_kv::{
-  GcBarrier, GcPd, GcState, KvClient, KvError, KvResult, PdClient, TxnSafePointAdvance,
-};
-use hio::{Either, select, time::sleep};
+use anydb_ddl::{DdlExecutor, RECOVERY_MAX_JOBS, SafePointPlane};
+use anydb_kv_spi::KvStore;
+use hio::{Either, select};
+use hio_exec::sleep;
 use hio_sync::AbortToken;
 
 use crate::engine::EngineCtx;
@@ -28,73 +27,12 @@ const RECOVERY_IDLE_MAX_MS: u64 = 10_000;
 /// renewal and per-RPC timeout instead of this budget.
 const RECOVERY_SCAN_BUDGET_MS: u64 = 5_000;
 
-/// Fail-closed PD control plane protecting one recovered index build.
-///
-/// A node that reaches recovery without a configured PD control plane must not
-/// treat missing history protection as success. The adapter mirrors
-/// `EnginePd` so every GC barrier operation is rejected until a PD source is
-/// installed, while a job that needs no barrier can still archive normally.
-#[doc(hidden)]
-pub struct IndexPd<'a> {
-  pd: Option<&'a PdClient>,
-}
-
-impl<'a> IndexPd<'a> {
-  pub fn new(pd: Option<&'a PdClient>) -> Self {
-    Self { pd }
-  }
-
-  fn require(&self) -> KvResult<&PdClient> {
-    self.pd.ok_or(KvError::RegionError(
-      "PD GC control plane is not configured",
-    ))
-  }
-}
-
-impl GcPd for IndexPd<'_> {
-  async fn get_gc_state(&self, keyspace_id: u32) -> KvResult<GcState> {
-    self.require()?.get_gc_state(keyspace_id).await
-  }
-
-  async fn advance_txn_safe_point(
-    &self,
-    keyspace_id: u32,
-    target: u64,
-  ) -> KvResult<TxnSafePointAdvance> {
-    self
-      .require()?
-      .advance_txn_safe_point(keyspace_id, target)
-      .await
-  }
-
-  async fn set_gc_barrier(
-    &self,
-    keyspace_id: u32,
-    barrier_id: &str,
-    barrier_ts: u64,
-    ttl_second: i64,
-  ) -> KvResult<GcBarrier> {
-    self
-      .require()?
-      .set_gc_barrier(keyspace_id, barrier_id, barrier_ts, ttl_second)
-      .await
-  }
-
-  async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<()> {
-    self
-      .require()?
-      .delete_gc_barrier(keyspace_id, barrier_id)
-      .await
-  }
-}
-
 /// Drives durable index recovery until `stop` is aborted.
-pub(crate) async fn run<B: KvClient>(engine: Rc<EngineCtx<B>>, stop: AbortToken) {
+pub(crate) async fn run<B: KvStore + Clone + 'static>(engine: Rc<EngineCtx<B>>, stop: AbortToken) {
   let mut idle_ms = RECOVERY_IDLE_MIN_MS;
   loop {
-    let pd = IndexPd::new(engine.runtime.gc.as_deref());
     let started = match engine.ddl_executor() {
-      Ok(executor) => scan(&executor, &pd, &stop).await,
+      Ok(executor) => scan(&executor, engine.runtime.safe_point.as_ref(), &stop).await,
       Err(err) => {
         log::warn!("anydb: DDL recovery executor unavailable: {err}");
         0
@@ -116,14 +54,18 @@ pub(crate) async fn run<B: KvClient>(engine: Rc<EngineCtx<B>>, stop: AbortToken)
 }
 
 /// Runs one bounded scan with a fresh budget.
-async fn scan<B: KvClient, P: GcPd>(executor: &DdlExecutor<B>, pd: &P, stop: &AbortToken) -> usize {
+async fn scan<B: KvStore + Clone + 'static, P: SafePointPlane>(
+  executor: &DdlExecutor<B>,
+  safe_point: &P,
+  stop: &AbortToken,
+) -> usize {
   let budget = TimeoutBudget::new(
     Some(Instant::now() + Duration::from_millis(RECOVERY_SCAN_BUDGET_MS)),
     None,
     None,
   );
   match executor
-    .recover_index_jobs(pd, budget, stop, RECOVERY_MAX_JOBS)
+    .recover_index_jobs(safe_point, budget, stop, RECOVERY_MAX_JOBS)
     .await
   {
     Ok(cnt) => cnt,

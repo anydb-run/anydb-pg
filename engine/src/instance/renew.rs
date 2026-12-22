@@ -7,8 +7,9 @@ use std::{
 };
 
 use anydb_base::TimeoutBudget;
-use anydb_kv::KvClient;
-use hio::{Either, select, time::sleep_until};
+use anydb_kv_spi::KvStore;
+use hio::{Either, select};
+use hio_exec::sleep_until;
 
 use crate::engine::{ADVISORY_LOCK_TTL_MS, EngineCtx};
 
@@ -19,7 +20,7 @@ use crate::engine::{ADVISORY_LOCK_TTL_MS, EngineCtx};
 /// are held, `next_deadline` persists across activity notifications so short
 /// lock churn or unrelated session disconnects can never reset the timer and
 /// starve long-held locks.
-pub(crate) async fn run_advisory_renewal<B: KvClient>(
+pub(crate) async fn run_advisory_renewal<B: KvStore + Clone + 'static>(
   engine: Rc<EngineCtx<B>>,
   stop: impl Future<Output = ()>,
 ) {
@@ -32,7 +33,7 @@ pub(crate) async fn run_advisory_renewal<B: KvClient>(
 }
 
 /// Runs the advisory lease renewal loop with an explicit renewal period.
-pub(crate) async fn run_advisory_renewal_with_period<B: KvClient>(
+pub(crate) async fn run_advisory_renewal_with_period<B: KvStore + Clone + 'static>(
   engine: Rc<EngineCtx<B>>,
   period: Duration,
   stop: impl Future<Output = ()>,

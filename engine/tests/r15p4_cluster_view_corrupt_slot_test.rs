@@ -7,7 +7,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling, tso_physical_ms};
 use anydb_catalog::{SYS_REPL_SLOT, repl_slot_key, table_prefix_with};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_pg_repl::SlotState;
@@ -28,7 +28,7 @@ fn hex_of(key: &[u8]) -> String {
 }
 
 async fn repl_slot_name_li(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
 ) -> Result<Vec<String>, Box<dyn error::Error>> {
   let abort = AbortSource::new();
   let out_li = session

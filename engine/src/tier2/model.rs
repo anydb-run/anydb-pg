@@ -1,9 +1,9 @@
 //! Type definitions shared by Tier-2 modules.
 
-use anydb_pg_err::PgDiag;
+use anydb_base::PgDiag;
 
 use super::*;
-use crate::pl_host::catalog_sqlstate;
+use crate::{engine::PendingKvStore, pl_host::catalog_sqlstate};
 
 /// Messages raised by one `DO` block.
 pub type NoticeList = Vec<(NoticeLevel, String)>;
@@ -63,7 +63,7 @@ impl Tier2Error {
   }
 
   /// Converts this failure into one client diagnostic.
-  pub(crate) fn to_diag(&self) -> anydb_pg_err::PgDiag {
+  pub(crate) fn to_diag(&self) -> anydb_base::PgDiag {
     match self {
       Self::Message(message) => PgDiag::new("XX000", message.clone()),
       Self::Sql { sqlstate, message } => PgDiag::new(sqlstate, message.clone()),
@@ -343,7 +343,7 @@ pub(crate) type ObjectIdMap = HashMap<(u64, String), u64>;
 pub(crate) type PartMap = HashMap<(OrgId, DatabaseId, anydb_base::TableId), PartitionEntry>;
 
 /// Arguments for firing statement-level triggers with an external [`EmbedRoutineHost<B>`].
-pub(crate) struct StmtTriggerReq<'a, B: KvClient> {
+pub(crate) struct StmtTriggerReq<'a, B: KvStore + Clone + 'static> {
   pub table_id: u64,
   pub meta: &'a TableMeta,
   pub event: Event,
@@ -357,7 +357,7 @@ pub(crate) struct StmtTriggerReq<'a, B: KvClient> {
 }
 
 /// Arguments for firing `BEFORE` row triggers.
-pub(crate) struct BeforeRowReq<'a, B: KvClient> {
+pub(crate) struct BeforeRowReq<'a, B: KvStore + Clone + 'static> {
   pub set: &'a TriggerSet,
   pub meta: &'a TableMeta,
   pub event: Event,
@@ -371,7 +371,7 @@ pub(crate) struct BeforeRowReq<'a, B: KvClient> {
 }
 
 /// Arguments for running the unified `AFTER` phase (`AFTER ROW` + `AFTER STATEMENT`).
-pub(crate) struct AfterPhaseReq<'a, B: KvClient> {
+pub(crate) struct AfterPhaseReq<'a, B: KvStore + Clone + 'static> {
   pub table_id: u64,
   pub meta: &'a TableMeta,
   pub target_col_set_li: Vec<Vec<ColId>>,
@@ -388,7 +388,7 @@ pub(crate) struct AfterPhaseReq<'a, B: KvClient> {
 }
 
 /// One statement-trigger phase invocation.
-pub(crate) struct StatementFire<'a, B: KvClient> {
+pub(crate) struct StatementFire<'a, B: KvStore + Clone + 'static> {
   pub(crate) set: &'a TriggerSet,
   pub(crate) meta: &'a TableMeta,
   pub(crate) event: Event,
@@ -432,7 +432,7 @@ pub struct PartitionChild {
 }
 
 /// Pre-built KV HNSW index registration.
-pub(crate) struct HnswBuiltReq<B: KvClient = TiKvClient> {
+pub(crate) struct HnswBuiltReq<B: KvStore + Clone + 'static = PendingKvStore> {
   /// Owning organization.
   pub org_id: OrgId,
   /// Owning database.

@@ -6,9 +6,10 @@ use core::{
   ops::{Deref, DerefMut},
 };
 
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 
 use super::*;
+use crate::engine::PendingKvStore;
 
 /// Shared HNSW index map of one core.
 type HnswMap<B> = Rc<RefCell<HashMap<GinKey, HnswEntry<B>>>>;
@@ -392,7 +393,7 @@ impl RoutineView {
 /// catalog cell rather than a dozen independently borrowed fields. The maps
 /// keep their own interior cells, so two disjoint maps remain borrowable at
 /// the same time and a long-running write never blocks notification state.
-pub struct Tier2Catalog<B: KvClient = TiKvClient> {
+pub struct Tier2Catalog<B: KvStore = PendingKvStore> {
   /// Listener sets and pending deliveries, keyed by session identifier.
   pub(crate) session_map: RefCell<HashMap<u64, SessionTier2>>,
   /// Unified routine catalog storing both PL/pgSQL and SQL routines.
@@ -417,7 +418,7 @@ pub struct Tier2Catalog<B: KvClient = TiKvClient> {
   pub(crate) gin_applied_ts: Rc<Cell<u64>>,
 }
 
-impl<B: KvClient> Default for Tier2Catalog<B> {
+impl<B: KvStore + Clone + 'static> Default for Tier2Catalog<B> {
   fn default() -> Self {
     Self {
       session_map: RefCell::new(HashMap::default()),
@@ -438,7 +439,7 @@ impl<B: KvClient> Default for Tier2Catalog<B> {
 ///
 /// Field access transparently reaches [`Tier2Catalog`], so existing call sites
 /// keep their borrow discipline while the core sees one cohesive catalog.
-pub struct Tier2State<B: KvClient = TiKvClient> {
+pub struct Tier2State<B: KvStore = PendingKvStore> {
   /// Next session identifier handed to a new login.
   pub(crate) next_session: Cell<u64>,
   /// Whole process-local catalog of this core.
@@ -447,7 +448,7 @@ pub struct Tier2State<B: KvClient = TiKvClient> {
   _client: PhantomData<B>,
 }
 
-impl<B: KvClient> Default for Tier2State<B> {
+impl<B: KvStore + Clone + 'static> Default for Tier2State<B> {
   fn default() -> Self {
     Self {
       next_session: Cell::new(0),
@@ -457,7 +458,7 @@ impl<B: KvClient> Default for Tier2State<B> {
   }
 }
 
-impl<B: KvClient> Deref for Tier2State<B> {
+impl<B: KvStore + Clone + 'static> Deref for Tier2State<B> {
   type Target = Tier2Catalog<B>;
 
   fn deref(&self) -> &Self::Target {
@@ -465,7 +466,7 @@ impl<B: KvClient> Deref for Tier2State<B> {
   }
 }
 
-impl<B: KvClient> DerefMut for Tier2State<B> {
+impl<B: KvStore + Clone + 'static> DerefMut for Tier2State<B> {
   fn deref_mut(&mut self) -> &mut Self::Target {
     &mut self.catalog
   }
@@ -507,7 +508,7 @@ pub(crate) struct GinPending {
 
 impl GinPending {
   /// Captures the indexed text of one row without touching the shared index.
-  pub(crate) fn stage_upsert<B: KvClient>(
+  pub(crate) fn stage_upsert<B: KvStore + Clone + 'static>(
     &mut self,
     tier2: &Tier2State<B>,
     table_id: u64,
@@ -538,7 +539,7 @@ impl GinPending {
   }
 
   /// Stages removal of one document handle from every GIN index of a table.
-  pub(crate) fn stage_delete<B: KvClient>(
+  pub(crate) fn stage_delete<B: KvStore + Clone + 'static>(
     &mut self,
     tier2: &Tier2State<B>,
     table_id: u64,
@@ -619,9 +620,9 @@ pub(crate) struct GinWriteCtx {
 }
 
 /// Adapts the core auto-increment cache to the GIN document sequence.
-pub(crate) struct GinDocAllocator<'a, B: KvClient = TiKvClient>(&'a AutoIdCache<B>);
+pub(crate) struct GinDocAllocator<'a, B: KvStore + Clone + 'static = PendingKvStore>(&'a AutoIdCache<B>);
 
-impl<'a, B: KvClient> GinDocAllocator<'a, B> {
+impl<'a, B: KvStore + Clone + 'static> GinDocAllocator<'a, B> {
   /// Binds the adapter to one per-core cache.
   #[inline]
   pub(crate) fn new(cache: &'a AutoIdCache<B>) -> Self {
@@ -629,7 +630,7 @@ impl<'a, B: KvClient> GinDocAllocator<'a, B> {
   }
 }
 
-impl<B: KvClient> GinDocAlloc for GinDocAllocator<'_, B> {
+impl<B: KvStore + Clone + 'static> GinDocAlloc for GinDocAllocator<'_, B> {
   async fn next_doc_id(
     &self,
     key: GinDocKey,
@@ -642,7 +643,7 @@ impl<B: KvClient> GinDocAlloc for GinDocAllocator<'_, B> {
 }
 
 /// Registered KV HNSW vector index runtime entry.
-pub(crate) struct HnswEntry<B: KvClient = TiKvClient> {
+pub(crate) struct HnswEntry<B: KvStore = PendingKvStore> {
   pub(crate) index: Rc<hio_sync::Mutex<KvHnswIndex<HnswGraphConn<B>>>>,
   pub(crate) org_id: OrgId,
   pub(crate) db_id: DatabaseId,
@@ -670,7 +671,7 @@ pub(crate) struct GinSpec {
   pub index_name: String,
 }
 
-impl<B: KvClient> Tier2State<B> {
+impl<B: KvStore + Clone + 'static> Tier2State<B> {
   /// Clones lightweight handle sharing partition schemes and GIN indexes for replication workers.
   pub fn clone_repl_handle(&self) -> Self {
     let catalog = &self.catalog;

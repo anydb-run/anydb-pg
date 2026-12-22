@@ -1,28 +1,15 @@
-//! Regression tests migrated from `exec_bridge::{analyze, ctx::dag}` inline modules.
+//! Regression tests migrated from `exec_bridge::analyze` inline module.
 
-use core::num::NonZeroU32;
 use std::rc::Rc;
 
-use anydb_base::{
-  ColId, DatabaseId, KeyspaceId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
-  TimeoutCeiling,
-};
-use anydb_catalog::{
-  ColumnMeta, ConstraintKind, ConstraintMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta,
-};
-use anydb_expr::{ExprId, ExprNode};
-use anydb_kv::{ExecNode, KeyspaceCodec};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_base::{RoleId, TimeoutCeiling};
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_pg_engine::{
   EngineCtx,
   auth::auth_lookup,
-  sql::exec_bridge::{check_temp_schema_usage, compile_leaf_scan_dag, insert_temp_schema_for_test},
+  sql::exec_bridge::{check_temp_schema_usage, insert_temp_schema_for_test},
 };
 use anydb_pg_err::SQLSTATE_INSUFFICIENT_PRIVILEGE;
-use anydb_plan::{
-  ExprTy, PlanId, PlanIr, PlanNode, ScanNode, ScanRoute, Slot, SubqueryKind, SubqueryRef,
-  opt::{PushdownPlan, REQ_TYPE_DAG, ReadStrategy, TiKvExec},
-};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 
@@ -31,16 +18,10 @@ fn temp_schema_usage_allows_only_matching_backend_pid() {
   let rt = MockRuntime::new().expect("mock runtime");
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let cluster = MockCluster::new();
-    let ks = cluster.add_keyspace(&cfg.keyspace);
-    let keyspace_id = KeyspaceId::new(ks.id.expect("ks id").min(0x00FF_FFFF)).expect("ks");
-    let engine = Rc::new(
-      EngineCtx::from_backend(
-        MockTiKvClient::new(cluster, KeyspaceCodec::new(keyspace_id, &cfg.keyspace)),
-        &cfg,
-      )
-      .expect("engine"),
-    );
+    let cluster = MockKvCluster::new();
+    let ks = cluster.register_keyspace(&cfg.keyspace).expect("ks");
+    let backend = cluster.scoped(ks.clone());
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(backend, ks, &cfg).expect("engine"));
     let (org, db, role) = engine
       .seed("t_org", "t_db", "t_role", TimeoutCeiling::default())
       .await
@@ -62,173 +43,4 @@ fn temp_schema_usage_allows_only_matching_backend_pid() {
     check_temp_schema_usage(&engine, &auth, schema_id, &role_id_li, Some(owner_pid))
       .expect("owning session backend_pid must be allowed");
   });
-}
-
-fn meta() -> TableMeta {
-  let mut meta = TableMeta {
-    org_id: OrgId::new(1),
-    db_id: DatabaseId::new(2),
-    schema_id: SchemaId::new(3),
-    table_id: TableId::new(4),
-    name: "t".into(),
-    pg_oid: FIRST_USER_OID,
-    phys_table_id: 1024,
-    temporary: false,
-    unlogged: false,
-    replica_identity: ReplicaIdentity::Default,
-    replica_identity_index_id: None,
-    relallfrozen: 0,
-    table_version: 1,
-    identity_col: None,
-    column_li: vec![ColumnMeta::new(ColId::new(1), "id", SqlType::Int8)],
-    constraint_li: Vec::new(),
-    foreign_key_li: Vec::new(),
-    index_li: Vec::new(),
-    tier_policy: TierPolicy::HOT_ONLY,
-    rls: false,
-    force_rls: false,
-    owner: RoleId::new(1),
-  };
-  meta.constraint_li.push(ConstraintMeta {
-    name: "t_pkey".into(),
-    pg_oid: NonZeroU32::new(FIRST_USER_OID + 1).expect("non-zero test OID"),
-    kind: ConstraintKind::PrimaryKey,
-    conenforced: true,
-    conperiod: false,
-    convalidated: true,
-    col_li: vec![ColId::new(1)],
-    expr_raw: None,
-  });
-  meta
-}
-
-fn scan_node(table_id: TableId) -> PlanNode {
-  PlanNode::Scan(Box::new(ScanNode {
-    table_id,
-    schema_sig: 0,
-    col_li: 0..1,
-    key_slot: Some(0),
-    sys_col_li: Vec::new(),
-    filter: None,
-    tier_policy: TierPolicy::HOT_ONLY,
-    order_li: Vec::new(),
-  }))
-}
-
-fn plan_with(nodes: Vec<PlanNode>, root: PlanId) -> PlanIr {
-  let mut plan = PlanIr::new();
-  plan.node_li = nodes;
-  plan.col_ref_li = vec![ColId::new(1)];
-  plan.expr_node_li = vec![ExprNode::Column(0)];
-  plan.expr_ty_li = vec![ExprTy {
-    sql_type: SqlType::Int8,
-    nullable: false,
-  }];
-  plan.root = root;
-  plan
-}
-
-fn pushdown_with(exec_li: Vec<TiKvExec>) -> PushdownPlan {
-  PushdownPlan {
-    exec_li,
-    local_li: Vec::new(),
-    read: ReadStrategy::store_batch(),
-    range_li: Vec::new(),
-    paging_size: 0,
-    has_join: false,
-    runtime_filter: None,
-    output_offset_li: Vec::new(),
-    out_field_li: vec![SqlType::Int8],
-    primary_col_id_li: vec![ColId::new(1)],
-    req_type: REQ_TYPE_DAG,
-    scan_route: ScanRoute::HotTiKv,
-    scan_plan_id: Some(PlanId(0)),
-    scan_table_id: Some(TableId::new(4)),
-  }
-}
-
-fn desc_table_scan() -> TiKvExec {
-  TiKvExec::TableScan {
-    desc: true,
-    primary_col_id_li: vec![ColId::new(1)],
-  }
-}
-
-#[test]
-fn r9p5b_unrelated_subquery_sort_does_not_rewrite_desc_scan() {
-  let mut plan = plan_with(
-    vec![
-      scan_node(TableId::new(4)),
-      PlanNode::Sort {
-        input: PlanId(2),
-        key_li: 0..0,
-      },
-      scan_node(TableId::new(4)),
-    ],
-    PlanId(0),
-  );
-  plan.slot_li.push(Slot::Subquery(SubqueryRef {
-    plan: PlanId(1),
-    kind: SubqueryKind::Scalar,
-    left_li: 0..0,
-    elem_ty: SqlType::Unknown,
-  }));
-  let plan_rc = Rc::new(plan);
-  let result = compile_leaf_scan_dag(
-    &plan_rc,
-    &pushdown_with(vec![desc_table_scan()]),
-    &meta(),
-    &[],
-  )
-  .expect("a descending scan without an own sort must stay local");
-  assert!(
-    result.is_none(),
-    "an unrelated subquery sort must not rewrite the descending scan"
-  );
-}
-
-#[test]
-fn r9p5b_own_sort_allows_desc_rewrite() {
-  let plan_rc = Rc::new(plan_with(
-    vec![
-      scan_node(TableId::new(4)),
-      PlanNode::Sort {
-        input: PlanId(0),
-        key_li: 0..0,
-      },
-    ],
-    PlanId(1),
-  ));
-  let (_, compiled) = compile_leaf_scan_dag(
-    &plan_rc,
-    &pushdown_with(vec![desc_table_scan()]),
-    &meta(),
-    &[],
-  )
-  .expect("compilation succeeds")
-  .expect("the local sort re-establishes the requested order");
-  let ExecNode::TableScan { desc, .. } = &compiled.plan.root else {
-    panic!("expected a table scan root");
-  };
-  assert!(
-    !desc,
-    "the DAG scan is rewritten to ascending below a local sort"
-  );
-}
-
-#[test]
-fn r9p5b_dag_compile_failure_is_reported() {
-  let plan_rc = Rc::new(plan_with(vec![scan_node(TableId::new(4))], PlanId(0)));
-  let pushdown = pushdown_with(vec![
-    TiKvExec::TableScan {
-      desc: false,
-      primary_col_id_li: vec![ColId::new(1)],
-    },
-    TiKvExec::Selection {
-      pred_li: vec![ExprId(99)],
-    },
-  ]);
-  let err = compile_leaf_scan_dag(&plan_rc, &pushdown, &meta(), &[])
-    .expect_err("a DAG compilation failure must surface instead of falling back");
-  assert!(!err.message.is_empty());
 }

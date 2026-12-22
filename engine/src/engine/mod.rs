@@ -14,6 +14,7 @@ mod org;
 mod org_cache;
 mod org_interest;
 mod persist;
+mod placeholder;
 mod plane;
 mod provision;
 mod runtime;
@@ -41,12 +42,12 @@ pub(crate) use acl_types::{
   RoleDefaultPayload, TableAclGrant, TableAclPayload,
 };
 use anydb_autoid::{
-  AutoIdErr, AutoIdKey, AutoIdKind, BoundedAutoIdCache, SysIdAllocator, TiKvAutoIdStore,
+  AutoIdErr, AutoIdKey, AutoIdKind, BoundedAutoIdCache, KvAutoIdStore, SysIdAllocator,
 };
 use anydb_base::{
-  AuthCredential, ColId, DatabaseId, EngineKind, IndexId, KeyspaceSlot, LeaseOwnerId, NodeId,
-  OrgId, RawUsageDelta, RoleId, RoleScope, RootScope, SchemaId, SqlType, TableId, TierPolicy,
-  TimeoutBudget, TimeoutCeiling, Tso, now_ms,
+  AuthCredential, ColId, DatabaseId, EngineKind, IndexId, KeyspaceCodec, KeyspaceId, KeyspaceSlot,
+  LeaseOwnerId, NodeId, OrgId, RawUsageDelta, RoleId, RoleScope, SchemaId, SqlType, TableId,
+  TierPolicy, TimeoutBudget, TimeoutCeiling, Tso, now_ms,
 };
 use anydb_catalog::{
   AdvisoryLockManager, CancelReason, Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta,
@@ -54,17 +55,15 @@ use anydb_catalog::{
   MetaKind, OrgPolicy, RenameDatabaseReq, ReplicaIdentity, SchemaFence, SchemaValidator,
   TableExtList, TableMeta, TxIdAllocator,
 };
-use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask};
+use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask, SafePointSet};
+use anydb_engine_spi::{PluginFuncDef, PluginOpDef, PluginTypeDef};
 use anydb_exec::{AutoIdCache, parallel::ParallelClient};
 use anydb_expr::{CastContext, can_cast};
 use anydb_index::{KvHnsw, KvHnswIndex};
-use anydb_kv::{
-  CoprClient, KeyspaceCodec, KvClient, KvResult, PdClient, TiKvClient, TiKvTransport,
-  connect_transport, resolve_keyspace,
-};
+use anydb_kv_spi::{KvErr, KvResult, KvStore, KvTxn};
 use anydb_net::{PID_CORE_MAX, pid_core};
 use anydb_org::{
-  EnabledEngineSet, EngineAllocation, OrgInvalidation, OrgMeta, OrgRole, RoleMember, TiKvOrgStore,
+  EnabledEngineSet, EngineAllocation, OrgInvalidation, OrgMeta, OrgRole, OrgStore, RoleMember,
 };
 use anydb_pg_sysview::{
   BackendSignal, PublicationMeta, PublicationTableMeta, ReplicationSlotMeta, SequenceState,
@@ -75,23 +74,24 @@ use anydb_plan::{
   resolve_role_member,
 };
 use anydb_plugin::builtin_plugin_set;
-use anydb_plugin_spi::{PluginFuncDef, PluginOpDef, PluginRegistry, PluginSet, PluginTypeDef};
+use anydb_plugin_spi::{PluginRegistry, PluginSet};
 use anydb_runtime::{AnyDbConfig, Error, Result, RuntimeMetric};
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use anydb_trigger::{Event, Level, Timing};
-use anydb_usage::{LocalUsageMap, TiKvUsageStore, UsageSink};
+use anydb_usage::{KvUsageStore, LocalUsageMap, UsageSink};
 pub(crate) use auth_lookup::{
   DbLookupKey, OrgSnapshot, StartupRoleReject, role_can_access_db, role_member_pair_li,
   startup_role_diag, validate_startup_role,
 };
 pub(crate) use catalog_view::{CachedStatsEntry, EmbedCatalog};
-use hio::chan::{MAsyncTx, mpmc};
+use hio_chan::{MAsyncTx, mpmc};
 use hio_sync::{AbortSource, AbortToken, Notify};
 use hipstr::LocalHipStr;
 pub(crate) use id::NodeCoreSlot;
 use ihash::{HashMap, HashSet, hash64};
 pub use invalidation::{RuntimeInvalidation, UserRevoke};
 pub(crate) use org_cache::{PgDbAuth, PgRoleDefault};
+pub use placeholder::PendingKvStore;
 pub use plane::MetadataCacheStats;
 pub(crate) use plane::{LOCAL_USAGE_BATCH_RING_CAP, LOCAL_USAGE_FLUSH_INTERVAL_MS, LocalUsageTx};
 pub use provision::PgProvision;
@@ -103,8 +103,7 @@ pub use util::{normalize_db_name, seed_id};
 pub(crate) use util::{overload_match_score, seed_oid};
 
 use crate::{
-  auth::EmbedOrgPlane,
-  auth::EmbedOrgStore,
+  auth::{EmbedOrgPlane, EmbedOrgStore},
   catalog_store::{self, LoadedDb},
   cluster::{ClusterViewState, LocalAbortHook, PeerDbHook, SessionActivity},
   instance::engine_key_of,
@@ -502,7 +501,7 @@ pub(crate) struct DbState {
   applied_inv_gen: Option<u64>,
   /// Generation at which `evict_db_scope_at` evicted this scope.
   evicted_inv_gen: Option<u64>,
-  /// Highest storage TSO that observed this database existing in TiKV.
+  /// Highest storage TSO that observed this database existing in storage.
   exist_ts: Tso,
   /// Highest `DatabaseDropped` commit TSO applied to this scope.
   dropped_ts: Tso,
@@ -521,7 +520,7 @@ pub(crate) struct CancelReg {
   /// Abort source observed by the owning session.
   pub source: Rc<AbortSource>,
 }
-pub struct EngineCtx<B: KvClient = TiKvClient> {
+pub struct EngineCtx<B: KvStore = PendingKvStore> {
   /// Full compute-node ID for leases and usage. Only backend PIDs project it.
   pub node_id: NodeId,
   /// Active storage backend of this core.
@@ -562,7 +561,7 @@ pub(crate) const fn node_id_wire(node_id: NodeId) -> u32 {
 }
 
 /// Whether the lease map still holds a verification younger than the lease.
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Whether the node-local lease proof accepts `fence` at `now`.
   ///
   /// The validator is zero-RPC: a live lease whose applied version equals the
@@ -682,15 +681,13 @@ impl<B: KvClient> EngineCtx<B> {
 }
 
 /// White-box observation handle over one engine's planes.
-pub struct EngineProbe<'a, B: KvClient> {
+pub struct EngineProbe<'a, B: KvStore + Clone + 'static> {
   /// Resident catalog bound to this core.
   pub kv: &'a Rc<Catalog<B>>,
   /// Lazily loaded per-database catalog view of this core.
   pub dir: &'a Rc<RefCell<OrgCatalog>>,
   /// Per-core auto-increment windows.
   pub auto_id: &'a Rc<AutoIdCache<B>>,
-  /// Shared coprocessor client when targeting real TiKV.
-  pub copr_client: &'a Option<Rc<CoprClient<B>>>,
   /// Resolved keyspace.
   pub keyspace: &'a KeyspaceCodec,
   /// Timestamp source of this core.
@@ -701,28 +698,24 @@ pub struct EngineProbe<'a, B: KvClient> {
   pub sequence: &'a Rc<RefCell<SequenceState>>,
   /// Cached cluster activity and replication rows.
   pub cluster_view: &'a RefCell<ClusterViewState>,
-  /// Shared per-core transport behind every real TiKV client.
-  pub real_transport: &'a Option<TiKvTransport>,
   /// Extension registry of this core.
   pub plugin_reg: &'a Rc<RefCell<PluginRegistry>>,
   /// Table stores opened by DDL and DML of this core.
   pub table_store: &'a RefCell<HashMap<TableId, TableStore>>,
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Projects the observed handles of this engine's planes.
   pub fn probe(&self) -> EngineProbe<'_, B> {
     EngineProbe {
       kv: &self.catalog.kv,
       dir: &self.catalog.dir,
       auto_id: &self.catalog.auto_id,
-      copr_client: &self.store.copr_client,
       keyspace: &self.store.keyspace,
       tso: &self.store.tso,
       advisory: &self.cluster.advisory,
       sequence: &self.catalog.sequence,
       cluster_view: &self.cluster.cluster_view,
-      real_transport: &self.store.real_transport,
       plugin_reg: &self.plugin.reg,
       table_store: &self.catalog.table_store,
     }
@@ -736,9 +729,9 @@ impl<B: KvClient> EngineCtx<B> {
     &self.plugin.reg
   }
 
-  /// Installs the shared coprocessor client of this core.
-  pub fn install_copr_client(&mut self, copr_client: Rc<CoprClient<B>>) {
-    self.store.copr_client = Some(copr_client);
+  /// Returns the runtime safe-point registry of this core.
+  pub fn safe_point(&self) -> &Rc<SafePointSet> {
+    &self.runtime.safe_point
   }
 }
 
@@ -764,12 +757,12 @@ fn init_plugin_set() -> Result<PluginPair> {
 
 /// Timestamp source of one embedded engine.
 ///
-/// The client owns the single micro-batcher of its transport, so every backend
-/// allocates timestamps through the same static `KvClient::tso` seam.
+/// Allocates monotonically ordered timestamps through short-lived read-only
+/// transactions on `KvStore::begin`.
 #[derive(Clone)]
-pub struct EmbedTso<B: KvClient = TiKvClient>(B);
+pub struct EmbedTso<B: KvStore = PendingKvStore>(B);
 
-impl<B: KvClient> EmbedTso<B> {
+impl<B: KvStore> EmbedTso<B> {
   /// Wraps one backend as this core's timestamp source.
   #[must_use]
   pub const fn new(client: B) -> Self {
@@ -780,8 +773,13 @@ impl<B: KvClient> EmbedTso<B> {
   ///
   /// # Errors
   ///
-  /// Forwards the transport or simulator allocation failure.
+  /// Forwards backend or HLC-to-TSO conversion failures.
   pub async fn tso(&self) -> KvResult<u64> {
-    self.0.tso().await
+    let txn = self.0.begin(None).await?;
+    let ts = txn.start_ts();
+    let _ = txn.rollback().await;
+    Tso::compose(ts.physical_ms, u64::from(ts.logical))
+      .map(Tso::get)
+      .map_err(|err| KvErr::Internal(err.to_string().into_boxed_str()))
   }
 }

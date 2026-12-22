@@ -4,14 +4,9 @@ use core::cell::Cell;
 
 use anydb_base::{BoundedLru, KeyspaceLayout, MetaUsageCtx};
 use anydb_exec::parallel::ParallelClient;
-use anydb_kv::GcPd;
-use anydb_kv_proto::pdpb::ServiceMode;
 use anydb_net::{PID_CORE_MAX, PID_NODE_MASK};
 use anydb_plan::plan_cache::shared_plan_cache_bytes;
-use anydb_runtime::{
-  TrafficClass,
-  runtime::{CdcOpen, compression_cfg, unique_node_id},
-};
+use anydb_runtime::runtime::CdcOpen;
 use anydb_usage::LocalMetaUsageMap;
 
 use super::{
@@ -44,12 +39,12 @@ type WeakTxIdEntry<B> = (TxIdScopeGen, Weak<TxIdAllocator<B>>);
 /// transaction still owns it so concurrent callers reuse the same allocator.
 /// Each entry records [`TxIdScopeGen`] so a drop or same-name recreate never
 /// reuses or falsely evicts a mismatched generation.
-pub(crate) struct TxIdAllocCache<B: KvClient> {
+pub(crate) struct TxIdAllocCache<B: KvStore> {
   hot: BoundedLru<(OrgId, DatabaseId), StrongTxIdEntry<B>>,
   weak: BoundedLru<(OrgId, DatabaseId), WeakTxIdEntry<B>>,
 }
 
-impl<B: KvClient> TxIdAllocCache<B> {
+impl<B: KvStore + Clone + 'static> TxIdAllocCache<B> {
   pub(crate) fn new() -> Self {
     Self::with_caps(TXID_ALLOC_CACHE_CAP, TXID_ALLOC_WEAK_CAP)
   }
@@ -131,11 +126,14 @@ impl<B: KvClient> TxIdAllocCache<B> {
 }
 
 /// Optional storage planes bound to one engine context.
-struct Planes<B: KvClient> {
-  /// Control-plane client and keyspace on `_sys`.
+#[derive(Default)]
+struct Planes<B: KvStore + Clone + 'static> {
+  /// Control-plane client on `_sys`.
   sys: Option<B>,
-  /// Real TiKV transport and its PD client.
-  real: Option<(TiKvTransport, Rc<PdClient>)>,
+  /// Explicit data-plane keyspace codec when supplied by the caller.
+  keyspace: Option<KeyspaceCodec>,
+  /// Explicit control-plane keyspace codec when supplied by the caller.
+  sys_keyspace: Option<KeyspaceCodec>,
 }
 
 /// Builds the node-local schema proof and the process-unique lease owner.
@@ -169,14 +167,37 @@ fn core_owner_raw_of(node_id: NodeId, core_id: u32) -> [u8; 16] {
   raw
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Bind the PostgreSQL catalog and the organization directory to distinct clients.
   pub fn from_backends(backend: B, sys: B, cfg: &AnyDbConfig) -> Result<Self> {
     Self::from_parts(
       backend,
       Planes {
         sys: Some(sys),
-        real: None,
+        keyspace: None,
+        sys_keyspace: None,
+      },
+      cfg,
+      1,
+      0,
+      Rc::new(MeshLockWake::new()?),
+    )
+  }
+
+  /// Bind the PostgreSQL catalog and organization directory with explicit keyspaces.
+  pub fn from_backends_with_keyspace(
+    backend: B,
+    keyspace: KeyspaceCodec,
+    sys: B,
+    sys_keyspace: KeyspaceCodec,
+    cfg: &AnyDbConfig,
+  ) -> Result<Self> {
+    Self::from_parts(
+      backend,
+      Planes {
+        sys: Some(sys),
+        keyspace: Some(keyspace),
+        sys_keyspace: Some(sys_keyspace),
       },
       cfg,
       1,
@@ -189,14 +210,37 @@ impl<B: KvClient> EngineCtx<B> {
   ///
   /// The constructor never inspects a storage enum: catalog, auto-increment,
   /// advisory locks and the timestamp source all come from `backend`. The
-  /// caller owns any CDC factory or GC source and passes them to the handles
-  /// that need them.
+  /// caller owns any CDC factory and passes it to the handles that need it.
   ///
   /// # Errors
   ///
   /// Returns a catalog, auto-increment or advisory construction failure.
   pub fn from_backend(backend: B, cfg: &AnyDbConfig) -> Result<Self> {
     Self::from_backend_with_wake(backend, cfg, 1, Rc::new(MeshLockWake::new()?))
+  }
+
+  /// Builds one engine over an injected static backend with an explicit keyspace.
+  ///
+  /// # Errors
+  ///
+  /// Returns a catalog, auto-increment or advisory construction failure.
+  pub fn from_backend_with_keyspace(
+    backend: B,
+    keyspace: KeyspaceCodec,
+    cfg: &AnyDbConfig,
+  ) -> Result<Self> {
+    Self::from_parts(
+      backend,
+      Planes {
+        sys: None,
+        sys_keyspace: Some(keyspace.clone()),
+        keyspace: Some(keyspace),
+      },
+      cfg,
+      1,
+      0,
+      Rc::new(MeshLockWake::new()?),
+    )
   }
 
   /// Builds one engine over an injected static backend with an explicit node
@@ -219,7 +263,31 @@ impl<B: KvClient> EngineCtx<B> {
       backend,
       Planes {
         sys: None,
-        real: None,
+        keyspace: None,
+        sys_keyspace: None,
+      },
+      cfg,
+      node_id,
+      0,
+      lock_wake,
+    )
+  }
+
+  /// Builds one engine over an injected static backend with an explicit keyspace,
+  /// node identity, and advisory release signal.
+  pub fn from_backend_with_keyspace_and_wake(
+    backend: B,
+    keyspace: KeyspaceCodec,
+    cfg: &AnyDbConfig,
+    node_id: u32,
+    lock_wake: Rc<MeshLockWake>,
+  ) -> Result<Self> {
+    Self::from_parts(
+      backend,
+      Planes {
+        sys: None,
+        keyspace: Some(keyspace),
+        sys_keyspace: None,
       },
       cfg,
       node_id,
@@ -247,26 +315,31 @@ impl<B: KvClient> EngineCtx<B> {
     Rc::clone(&self.cluster.lock_wake)
   }
 
-  /// Opens one replication backend over a required GC source.
-  ///
-  /// Both ports stay statically dispatched: a caller may select any
-  /// [`CdcOpen`] feed body and [`GcPd`] source, while the keyspace, catalog and
-  /// org directory always come from this core. The GC handle is mandatory,
-  /// so a slot can never reach a safe-point call without its control plane.
+  /// Opens one replication backend sharing this core's safe-point barrier plane.
   #[must_use]
-  pub fn repl_backend_with<S: CdcOpen<B>, G: GcPd>(
+  pub fn repl_backend_with<S: CdcOpen<B>>(
     &self,
     org_id: u64,
     db_id: u64,
-    gc: Rc<G>,
-  ) -> EmbedReplBackend<B, S, G> {
+  ) -> EmbedReplBackend<B, S> {
+    self.repl_backend_with_safe_point(org_id, db_id, Rc::clone(&self.runtime.safe_point))
+  }
+
+  /// Opens one replication backend bound to an explicit safe-point barrier plane.
+  #[must_use]
+  pub fn repl_backend_with_safe_point<S: CdcOpen<B>>(
+    &self,
+    org_id: u64,
+    db_id: u64,
+    safe_point: Rc<SafePointSet>,
+  ) -> EmbedReplBackend<B, S> {
     EmbedReplBackend::new(
       self.backend.clone(),
       self.store.keyspace.clone(),
       Rc::clone(&self.catalog.kv),
       org_id,
       db_id,
-      gc,
+      safe_point,
     )
     .with_dir(Rc::clone(&self.catalog.dir))
   }
@@ -373,7 +446,11 @@ impl<B: KvClient> EngineCtx<B> {
     core_id: usize,
     lock_wake: Rc<MeshLockWake>,
   ) -> Result<Self> {
-    let Planes { sys, real } = planes;
+    let Planes {
+      sys,
+      keyspace,
+      sys_keyspace,
+    } = planes;
     // The node identity is 32-bit; only its pid projection must be non-zero.
     if node_id & PID_NODE_MASK == 0 {
       return Err(Error::Config(Box::new(String::from(
@@ -387,7 +464,27 @@ impl<B: KvClient> EngineCtx<B> {
     }
     let node_id = NodeId::new(u64::from(node_id))
       .ok_or_else(|| Error::Config(Box::new(String::from("node id must be non-zero"))))?;
-    let keyspace = backend.keyspace().clone();
+    let (keyspace, sys_keyspace) = match (keyspace, sys_keyspace) {
+      (Some(ks), Some(sys_ks)) => (ks, sys_ks),
+      (ks_opt, sys_opt) => {
+        let layout = KeyspaceLayout::new(cfg.keyspace_prefix())
+          .map_err(|err| Error::Config(Box::new(format!("invalid keyspace prefix: {err}"))))?;
+        let sys_id_num =
+          KeyspaceId::new(1).map_err(|err| Error::Config(Box::new(err.to_string())))?;
+        let pg_id_num = if sys.is_some() {
+          KeyspaceId::new(2).map_err(|err| Error::Config(Box::new(err.to_string())))?
+        } else {
+          sys_id_num
+        };
+        let ks = ks_opt
+          .unwrap_or_else(|| KeyspaceCodec::new(pg_id_num, &layout.engine_name(EngineKind::Pg)));
+        let sys_ks = sys_opt.unwrap_or_else(|| match &sys {
+          Some(_) => KeyspaceCodec::new(sys_id_num, &layout.sys_name()),
+          None => ks.clone(),
+        });
+        (ks, sys_ks)
+      }
+    };
     let sys_backend = sys.unwrap_or_else(|| backend.clone());
     // The user auto-increment cache and the identifier allocators all share the
     // control-plane keyspace, matching the online DDL executor's allocator.
@@ -398,13 +495,9 @@ impl<B: KvClient> EngineCtx<B> {
     )?);
     let auto_id = Rc::new(AutoIdCache::new(bounded_auto_id(sys_backend.clone(), cfg)?));
     let sys_id = Rc::new(
-      SysIdAllocator::new(TiKvAutoIdStore::new(sys_backend.clone()), cfg.autoid)
+      SysIdAllocator::new(KvAutoIdStore::new(sys_backend.clone()), cfg.autoid)
         .map_err(Error::from)?,
     );
-    let real_transport = real.as_ref().map(|(transport, _)| transport.clone());
-    let copr_client = real
-      .is_some()
-      .then(|| Rc::new(CoprClient::new(backend.clone())));
     let tso = EmbedTso::new(backend.clone());
     let (plugin_reg, plugin_host) = init_plugin_set()?;
     let schema_validator = node_proof(node_id);
@@ -436,9 +529,8 @@ impl<B: KvClient> EngineCtx<B> {
     };
     let store = StorePlane {
       sys_backend,
-      real_transport,
-      copr_client,
-      keyspace,
+      sys_keyspace,
+      keyspace: keyspace.clone(),
       tso,
     };
     let cluster = ClusterPlane {
@@ -460,6 +552,8 @@ impl<B: KvClient> EngineCtx<B> {
       revoke_gap_floor: Cell::new(0),
       revoke_gap_open: Cell::new(false),
     };
+    let safe_point = Rc::new(SafePointSet::new());
+    safe_point.register(store.keyspace.id().get());
     let runtime = RuntimePlane {
       plan_cache: shared_plan_cache_bytes(PLAN_CACHE_BYTE_CAP, CachedPlanEntry::heap_bytes),
       plan_cache_gen: Cell::new(0),
@@ -474,7 +568,7 @@ impl<B: KvClient> EngineCtx<B> {
       local_usage_tx: RefCell::new(None),
       usage_committed: RefCell::new(BTreeMap::new()),
       gc_queue: RefCell::new(GcQueue::new()),
-      gc: None,
+      safe_point,
     };
     let lease = LeasePlane {
       schema_validator,
@@ -525,114 +619,36 @@ impl<B: KvClient> EngineCtx<B> {
 }
 
 /// Builds one bounded auto-increment cache over `backend`.
-fn bounded_auto_id<B: KvClient>(
+fn bounded_auto_id<B: KvStore + Clone + 'static>(
   backend: B,
   cfg: &AnyDbConfig,
-) -> Result<BoundedAutoIdCache<TiKvAutoIdStore<B>>> {
-  BoundedAutoIdCache::new(TiKvAutoIdStore::new(backend), cfg.autoid).map_err(Error::from)
+) -> Result<BoundedAutoIdCache<KvAutoIdStore<B>>> {
+  BoundedAutoIdCache::new(KvAutoIdStore::new(backend), cfg.autoid).map_err(Error::from)
 }
 
 impl EngineCtx {
-  /// Builds an engine over a real PD/TiKV cluster.
-  ///
-  /// Connects across all configured `pd_endpoint_li` until one responds,
-  /// discovers every live store in the cluster, and installs `.with_store_li`
-  /// on [`TiKvClient`] so range GC and multi-region routing cover the cluster.
+  /// Builds an engine over the local hyperconverged node backend.
   ///
   /// # Errors
   ///
-  /// Returns the PD connection, keyspace resolution, store discovery, catalog
-  /// or auto-increment configuration failure.
+  /// Validates keyspace prefix and resource-group policy, returning
+  /// [`Error::Config`] in Stage 0 until Stage 4 wires the hyperconverged node.
   pub async fn new_real(cfg: &AnyDbConfig) -> Result<Self> {
     Self::new_real_for_core(cfg, 0).await
   }
 
-  /// Builds a real PD/TiKV engine bound to one worker `core_id`.
-  ///
-  /// Resolves `<prefix>_sys` and `<prefix>_pg` from the configured
-  /// `keyspace_prefix`, matching `CoreClusterRuntime` and `anydb doctor`, and
-  /// binds the engine's user and metadata planes to the PostgreSQL slot.
-  /// The data plane carries the configured external resource group while the
-  /// control plane carries the internal one; neither falls back to `default`.
-  ///
-  /// Sibling cores on the same compute node share the node-level schema
-  /// proof owner while carrying distinct `core_id` bytes in their advisory
-  /// lease owner, preventing mutual re-entry across worker cores.
+  /// Builds a local hyperconverged engine bound to one worker `core_id`.
   ///
   /// # Errors
   ///
-  /// Returns an invalid keyspace prefix, the PD connection, keyspace
-  /// resolution, store discovery, catalog or auto-increment configuration
-  /// failure.
-  pub async fn new_real_for_core(cfg: &AnyDbConfig, core_id: usize) -> Result<Self> {
-    if cfg.pd_endpoint_li.is_empty() {
-      return Err(Error::Config(Box::new(String::from(
-        "pd_endpoint_li must not be empty",
-      ))));
-    }
-    let policy = cfg.resource_group_policy()?;
-    // Resolve the control plane and the PostgreSQL data plane from the same
-    // `KeyspaceLayout` that `CoreClusterRuntime` and `anydb doctor` use, so a
-    // real deployment never creates a bare `<prefix>` keyspace.
-    let layout = KeyspaceLayout::new(cfg.keyspace_prefix())
+  /// Validates keyspace prefix and resource-group policy, returning
+  /// [`Error::Config`] in Stage 0 until Stage 4 wires the hyperconverged node.
+  pub async fn new_real_for_core(cfg: &AnyDbConfig, _core_id: usize) -> Result<Self> {
+    let _policy = cfg.resource_group_policy()?;
+    let _layout = KeyspaceLayout::new(cfg.keyspace_prefix())
       .map_err(|err| Error::Config(Box::new(format!("invalid keyspace prefix: {err}"))))?;
-    let pd = PdClient::connect_li(cfg.pd_endpoint_li.clone(), Default::default())
-      .await
-      .map_err(Error::from)?;
-    let compression = compression_cfg(cfg);
-    let pd = Rc::new(pd);
-    let transport = connect_transport(Rc::clone(&pd), compression)
-      .await
-      .map_err(Error::from)?
-      .with_copr_cache_cfg(cfg.copr_cache_cfg());
-    let sys_codec = resolve_keyspace(
-      &*pd,
-      &RootScope::Named(layout.sys_name()),
-      cfg.auto_create_keyspace,
-    )
-    .await
-    .map_err(Error::from)?;
-    let pg_codec = resolve_keyspace(
-      &*pd,
-      &RootScope::Named(layout.engine_name(EngineKind::Pg)),
-      cfg.auto_create_keyspace,
-    )
-    .await
-    .map_err(Error::from)?;
-    if pd.service_mode() == ServiceMode::ApiSvcMode {
-      pd.set_keyspace_id(pg_codec.id().get());
-      pd.refresh_tso_primary().await.map_err(Error::from)?;
-    }
-    transport.register_keyspace(KeyspaceSlot::Sys, sys_codec.clone());
-    transport.register_keyspace(KeyspaceSlot::Engine(EngineKind::Pg), pg_codec.clone());
-    let client = transport
-      .client_for_slot_with(KeyspaceSlot::Engine(EngineKind::Pg), pg_codec.clone())
-      .with_resource_group(policy.group(TrafficClass::External));
-    let sys_client = transport
-      .client_for_slot_with(KeyspaceSlot::Sys, sys_codec.clone())
-      .with_resource_group(policy.group(TrafficClass::Internal));
-    let node_id = match cfg.node_id {
-      Some(node_id) => node_id,
-      None => unique_node_id()?,
-    };
-    let mut engine = Self::from_parts(
-      client,
-      Planes {
-        sys: Some(sys_client),
-        real: Some((transport, Rc::clone(&pd))),
-      },
-      cfg,
-      node_id,
-      core_id,
-      Rc::new(MeshLockWake::new()?),
-    )?;
-    engine.runtime.gc = Some(pd);
-    engine.read_row_take_fn = TiKvClient::take_read_row_cnt;
-    Ok(engine)
-  }
-
-  /// Real TiKV client behind this backend, when it is cluster-backed.
-  pub fn tikv_client(&self) -> Option<&TiKvClient> {
-    Some(&self.backend)
+    Err(Error::Config(Box::new(String::from(
+      "hyperconverged storage backend is pending Stage 4 wiring",
+    ))))
   }
 }

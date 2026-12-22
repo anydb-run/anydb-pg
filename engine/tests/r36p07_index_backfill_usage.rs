@@ -10,28 +10,35 @@ use anydb_base::{ColId, DatabaseId, EngineKind, IndexId, KeyspaceSlot, OrgId, Ti
 use anydb_catalog::{IndexMeta, IndexState, TableMeta};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor, SafePointReq, load_table};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv::{KvClient, ReadMode, ScanReq};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KeyRange as SpiKeyRange, KvStore};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
 use anydb_store::index_range;
-use hio::{MockRuntime, chan::oneshot, yield_now};
+use hio::{MockRuntime, yield_now};
+use hio_chan::oneshot;
 use hio_sync::AbortSource;
+use probe_store::{ProbeMetric, ProbeStore};
+
+#[path = "support/probe_store.rs"]
+mod probe_store;
+#[path = "support/mod.rs"]
+mod support;
 
 type TestError = Box<dyn error::Error>;
 type TestResult = Result<(), TestError>;
 
 struct Ctx {
-  engine: Rc<EngineCtx<MockTiKvClient>>,
-  cluster: MockCluster,
+  engine: Rc<EngineCtx<ProbeStore>>,
+  metric: Rc<ProbeMetric>,
   auth: SessionIdentity,
   org: OrgId,
   db: DatabaseId,
   meta: TableMeta,
 }
 
-async fn run(session: &mut EmbedSqlSession<MockTiKvClient>, sql_text: &str) -> TestResult {
+async fn run(session: &mut EmbedSqlSession<ProbeStore>, sql_text: &str) -> TestResult {
   let abort = AbortSource::new();
   session
     .execute_simple(sql_text, TimeoutBudget::empty(), &abort.token())
@@ -41,12 +48,11 @@ async fn run(session: &mut EmbedSqlSession<MockTiKvClient>, sql_text: &str) -> T
 }
 
 async fn setup() -> Result<Ctx, TestError> {
-  let cluster = MockCluster::new();
-  let codec = cluster.codec("anydb")?;
-  let engine = Rc::new(EngineCtx::from_backend(
-    MockTiKvClient::new(cluster.clone(), codec),
-    &AnyDbConfig::default(),
-  )?);
+  let cluster = MockKvCluster::new();
+  let cfg = AnyDbConfig::default();
+  let codec = support::resolve_keyspace(&cluster, &cfg)?;
+  let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+  let engine = Rc::new(EngineCtx::from_backend_with_keyspace(store, codec, &cfg)?);
   let (org, database, role) = engine
     .seed("acme", "index_usage_db", "alice", Default::default())
     .await?;
@@ -74,7 +80,7 @@ async fn setup() -> Result<Ctx, TestError> {
     .clone();
   Ok(Ctx {
     engine,
-    cluster,
+    metric,
     auth,
     org: org_id,
     db: db_id,
@@ -83,7 +89,7 @@ async fn setup() -> Result<Ctx, TestError> {
 }
 
 async fn load_meta(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ProbeStore>,
   meta: &TableMeta,
 ) -> Result<TableMeta, TestError> {
   load_table(
@@ -106,34 +112,18 @@ fn find_index<'a>(meta: &'a TableMeta, name: &str) -> Option<&'a IndexMeta> {
 }
 
 async fn index_entry_cnt(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ProbeStore>,
   meta: &TableMeta,
 ) -> Result<usize, TestError> {
   let Some(index) = find_index(meta, "idx_name") else {
     return Ok(0);
   };
   let bounds = index_range(meta.phys_table_id, i64::try_from(index.index_id.get())?).to_kv_bounds();
-  Ok(
-    engine
-      .backend
-      .scan(ScanReq {
-        begin: bounds.0,
-        end: bounds.1,
-        limit: 1_000,
-        ts: engine.backend.tso().await?,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: Default::default(),
-        budget: TimeoutBudget::empty(),
-        now: Instant::now(),
-      })
-      .await?
-      .len(),
-  )
+  let range = SpiKeyRange::forward(bounds.0, bounds.1, 1_000);
+  Ok(engine.backend.scan(&range, None, None).await?.len())
 }
 
-fn publish_table_meta(engine: &EngineCtx<MockTiKvClient>, meta: &TableMeta) -> TestResult {
+fn publish_table_meta(engine: &EngineCtx<ProbeStore>, meta: &TableMeta) -> TestResult {
   let mut dir = engine.probe().dir.borrow_mut();
   let embed = dir
     .table_mut_in(meta.org_id, meta.db_id, meta.schema_id, meta.name.as_str())
@@ -157,12 +147,12 @@ fn create_index_with_concurrent_dml_charges_index_bytes_once() -> TestResult {
     assert_ne!(name_col_id, ColId::new(0));
     let pg_oid = ctx.meta.pg_oid.saturating_add(1_000);
     let index = IndexMeta::new(IndexId::new(7001), "idx_name", pg_oid, vec![name_col_id]);
-    ctx.engine.backend.set_yield_each_call(true);
+    ctx.metric.yield_each_call.set(true);
     let (done_tx, mut done_rx) = oneshot::channel::<Result<(u64, u64), String>>();
     let task_backend = ctx.engine.backend.clone();
     let task_sys_backend = ctx.engine.sys_kv_backend();
     let task_node_id = ctx.engine.node_id.get();
-    let task_cluster = ctx.cluster.clone();
+    let task_safe_point = Rc::clone(ctx.engine.safe_point());
     let task_meta = ctx.meta.clone();
     let task = hio::try_spawn_local(async move {
       let executor = match DdlExecutor::new(task_backend, DEFAULT_DDL_SHARD_CNT, 1)
@@ -179,7 +169,7 @@ fn create_index_with_concurrent_dml_charges_index_bytes_once() -> TestResult {
         .with_local_watermark(task_node_id, |commit_ts| commit_ts);
       let token = AbortSource::new().token();
       let req = SafePointReq {
-        pd: &task_cluster,
+        safe_point: task_safe_point.as_ref(),
         req: DdlCall {
           budget: TimeoutBudget::empty(),
           abort: &token,
@@ -202,7 +192,7 @@ fn create_index_with_concurrent_dml_charges_index_bytes_once() -> TestResult {
         task.abort();
         return Err("WriteReorg backfill was not observed".into());
       }
-      ctx.engine.backend.set_yield_each_call(false);
+      ctx.metric.yield_each_call.set(false);
       let meta_now = load_meta(&ctx.engine, &ctx.meta).await?;
       let cnt = index_entry_cnt(&ctx.engine, &meta_now).await?;
       if find_index(&meta_now, "idx_name").is_some_and(|index| index.state == IndexState::WriteReorg)
@@ -211,8 +201,7 @@ fn create_index_with_concurrent_dml_charges_index_bytes_once() -> TestResult {
         publish_table_meta(&ctx.engine, &meta_now)?;
         break cnt;
       }
-      ctx.engine.backend.set_yield_each_call(true);
-      ctx.cluster.grant_yield_call();
+      ctx.metric.yield_each_call.set(true);
       yield_now().await;
     };
 
@@ -233,7 +222,7 @@ fn create_index_with_concurrent_dml_charges_index_bytes_once() -> TestResult {
       "DML must run before the index is published"
     );
 
-    ctx.engine.backend.set_yield_each_call(true);
+    ctx.metric.yield_each_call.set(true);
     let (commit_ts, backfilled_byte) = loop {
       if let Ok(result) = done_rx.try_recv() {
         break result.map_err(|msg| -> Box<dyn error::Error> { msg.into() })?;
@@ -242,10 +231,9 @@ fn create_index_with_concurrent_dml_charges_index_bytes_once() -> TestResult {
         task.abort();
         return Err("index build did not finish after concurrent DML".into());
       }
-      ctx.cluster.grant_yield_call();
       yield_now().await;
     };
-    ctx.engine.backend.set_yield_each_call(false);
+    ctx.metric.yield_each_call.set(false);
     assert!(backfilled_byte > 0, "backfill must report newly written bytes");
     let final_meta = load_meta(&ctx.engine, &ctx.meta).await?;
     assert!(

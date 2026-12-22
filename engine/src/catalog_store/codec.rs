@@ -2,13 +2,12 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{ColId, LeaseOwnerId, Oid, RoleId, SqlType, TableId};
+use anydb_base::{ColId, LeaseOwnerId, Oid, OidMap, RoleId, SqlType, TableId};
 use anydb_catalog::{
   EnumLabelMeta, EnumTypeMeta, IndexKind, IndexMeta, MetaObject, PartitionMeta, PgTableExt,
   TableExt, TableExtList, TableMeta,
 };
 use anydb_partition::PartitionStrategy;
-use anydb_pg_err::OidMap;
 use anydb_plan::{
   ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta, rls::RlsPolicy,
 };

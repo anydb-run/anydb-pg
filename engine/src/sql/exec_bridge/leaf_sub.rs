@@ -2,12 +2,12 @@
 
 use std::rc::Rc;
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_sysview::{CatalogKind, RelSource, RelationSpec};
 
 use super::{prelude::*, *};
 
-pub(super) struct SubLeafCfg<'a, B: KvClient> {
+pub(super) struct SubLeafCfg<'a, B: KvStore + Clone + 'static> {
   pub(super) plan_rc: &'a Rc<PlanIr>,
   pub(super) table_map: &'a HashMap<TableId, TableMeta>,
   pub(super) txn: Rc<Mutex<SqlTxn<B>>>,
@@ -15,7 +15,7 @@ pub(super) struct SubLeafCfg<'a, B: KvClient> {
   pub(super) sys_host: Option<Rc<PgQueryHost<B>>>,
 }
 
-pub(super) fn build_sub_leaf<B: KvClient>(
+pub(super) fn build_sub_leaf<B: KvStore + Clone + 'static>(
   cfg: SubLeafCfg<'_, B>,
 ) -> Rc<RefCell<impl LeafBuilder<B> + 'static>> {
   let table_map = cfg.table_map.clone();
@@ -23,12 +23,12 @@ pub(super) fn build_sub_leaf<B: KvClient>(
   let param_owned = cfg.param_owned.to_vec();
   let plan_for_leaf = Rc::clone(cfg.plan_rc);
   let sys_host = cfg.sys_host;
-  // Route sub-plan scans through the unified `TiKvPushdownSplitter` pipeline
+  // Route sub-plan scans through the unified `PushdownSplitter` pipeline
   // so key ranges and pushdown decisions match top-level execution.
   let mut pushdown_map: HashMap<PlanId, PushdownPlan> = HashMap::new();
   {
     let plan_ref = PlanIr::as_ref(&plan_for_leaf);
-    if let Ok(leaf_li) = TiKvPushdownSplitter::<PgDialect>::new(plan_ref, SplitterCtx::default())
+    if let Ok(leaf_li) = PushdownSplitter::<PgDialect>::new(plan_ref, SplitterCtx::default())
       .split_all_leaves_with(plan_for_leaf.root(), |leaf| {
         splitter_ctx::build_splitter_ctx_from_lookup(
           &plan_ref,
@@ -149,7 +149,7 @@ fn pushdown_handle_range_li(meta: &TableMeta, range_li: &[KeyRange]) -> Option<H
   Some(out)
 }
 
-pub(super) struct SysScanCfg<'a, B: KvClient> {
+pub(super) struct SysScanCfg<'a, B: KvStore + Clone + 'static> {
   pub(super) scan_id: PlanId,
   pub(super) scan: &'a SysViewScanNode,
   /// Session effect collector carrying the statement time zone.
@@ -299,7 +299,7 @@ pub(super) fn collect_conjunct_li(ir: &ExprIr<'_>, pred_li: &[ExprId]) -> Vec<Ex
 }
 
 /// Extracts an equality point lookup on the metadata-declared key column slot.
-pub(super) fn extract_sys_key_u32<B: KvClient>(
+pub(super) fn extract_sys_key_u32<B: KvStore + Clone + 'static>(
   plan: &PlanRef<'_>,
   scan_id: PlanId,
   scan_filter: Option<ExprId>,
@@ -340,7 +340,7 @@ pub(super) fn extract_sys_key_u32<B: KvClient>(
   None
 }
 
-pub(super) fn build_sys_scan_exec<B: KvClient>(
+pub(super) fn build_sys_scan_exec<B: KvStore + Clone + 'static>(
   cfg: SysScanCfg<'_, B>,
 ) -> Result<PhysExec<B>, ExecError> {
   let Some(spec) = relation_by_oid(cfg.scan.view_id) else {
@@ -391,19 +391,4 @@ pub(super) fn build_sys_scan_exec<B: KvClient>(
     exec = PhysExec::Filter(FilterExec::new(Box::new(exec), pred, out_ty));
   }
   Ok(exec)
-}
-
-pub(super) fn dag_read_mode(read: ReadStrategy) -> ReadMode {
-  if !matches!(read.stale_read, StaleRead::None) {
-    ReadMode::StaleRead
-  } else if read.rc_check_ts {
-    ReadMode::RcCheckTs
-  } else if matches!(
-    read.replica_read,
-    ReplicaRead::Follower | ReplicaRead::LeaderAndFollower | ReplicaRead::Learner
-  ) {
-    ReadMode::Follower
-  } else {
-    ReadMode::Leader
-  }
 }

@@ -9,18 +9,19 @@ use core::cell::{Cell, RefCell};
 use std::rc::{Rc, Weak};
 
 use anydb_base::{EngineKind, OwnedDatum, RoleId, SqlType, TimeoutBudget};
-use anydb_engine_spi::SessionIdentity;
+use anydb_engine_spi::{
+  PluginFuncDef, PluginVolatility, Result as PluginResult, SessionIdentity, plugin_err,
+};
 use anydb_exec::{
   EvalEnv, SlotValue, SyncCheckpoint, datum_element_li_tick, dialect_policy, eval_expr_env,
   generate_series_tick, generate_subscripts_tick, jsonb_array_element_li_tick,
   jsonb_each_col_li_tick, jsonb_object_key_li_tick,
 };
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_org::OrgRole;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_sysview::SequenceState;
 use anydb_plan::{AggFunc, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, TableFunc};
-use anydb_plugin_spi::{PluginFuncDef, PluginVolatility, Result as PluginResult, plugin_err};
 use anydb_sql_dialect::PgDialect;
 use hio_sync::AbortToken;
 use ihash::HashMap;
@@ -30,7 +31,7 @@ use super::{
   util::{bind_context, tick},
 };
 use crate::{
-  engine::{EmbedCatalog, EngineCtx},
+  engine::{EmbedCatalog, EngineCtx, PendingKvStore},
   sql::{
     admin::AdminRowMap,
     exec_bridge::{
@@ -53,7 +54,7 @@ const SQL_UDF_DEPTH: u8 = 32;
 pub(crate) type UdfEvalSlot<B> = Rc<RefCell<Option<Weak<SqlUdfEval<B>>>>>;
 
 /// Registration strength of one routine closure set in a plugin registry.
-pub(crate) enum UdfHook<'a, B: KvClient = TiKvClient> {
+pub(crate) enum UdfHook<'a, B: KvStore + Clone + 'static = PendingKvStore> {
   /// Closures own the evaluator, which lives as long as the host.
   Strong(&'a Rc<SqlUdfEval<B>>),
   /// Closures hold the evaluator weakly and upgrade it per call.
@@ -61,7 +62,7 @@ pub(crate) enum UdfHook<'a, B: KvClient = TiKvClient> {
 }
 
 /// Inputs to construct one synchronous `LANGUAGE sql` routine evaluator.
-pub(crate) struct SqlUdfReq<'a, B: KvClient = TiKvClient> {
+pub(crate) struct SqlUdfReq<'a, B: KvStore + Clone + 'static = PendingKvStore> {
   pub(crate) engine: Rc<EngineCtx<B>>,
   pub(crate) auth: &'a SessionIdentity,
   /// Row-security bypass of the calling session, honored at bind time.
@@ -94,7 +95,7 @@ struct SqlUdfDef {
 }
 
 /// Inputs required to build one definer identity's system host lazily.
-struct UdfHostSrc<B: KvClient> {
+struct UdfHostSrc<B: KvStore + Clone + 'static> {
   engine: Rc<EngineCtx<B>>,
   catalog: Rc<EmbedCatalog>,
   sequence: Rc<RefCell<SequenceState>>,
@@ -107,7 +108,7 @@ struct UdfHostSrc<B: KvClient> {
 }
 
 /// Registry and evaluator of every `LANGUAGE sql` routine in one database.
-pub(crate) struct SqlUdfEval<B: KvClient = TiKvClient> {
+pub(crate) struct SqlUdfEval<B: KvStore + Clone + 'static = PendingKvStore> {
   sys_host: Rc<PgHost>,
   def_map: HashMap<String, SqlUdfDef>,
   depth: Cell<u8>,
@@ -122,7 +123,7 @@ pub(crate) struct SqlUdfEval<B: KvClient = TiKvClient> {
   definer_host_map: RefCell<HashMap<RoleId, Rc<PgHost>>>,
 }
 
-impl<B: KvClient> SqlUdfEval<B> {
+impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
   /// Binds every registered SQL routine and builds its base system host.
   pub(crate) fn new(req: SqlUdfReq<'_, B>) -> Rc<Self> {
     let SqlUdfReq {
@@ -600,7 +601,7 @@ impl<B: KvClient> SqlUdfEval<B> {
 }
 
 /// Builds one `LANGUAGE sql` plugin definition over the given registration.
-pub(crate) fn build_udf_def<B: KvClient>(
+pub(crate) fn build_udf_def<B: KvStore + Clone + 'static>(
   routine: &SqlRoutine,
   hook: UdfHook<'_, B>,
 ) -> PluginFuncDef {
@@ -674,7 +675,7 @@ pub(crate) fn build_udf_def<B: KvClient>(
 }
 
 /// Upgrades the late-bound evaluator of one weak registration.
-fn upgrade_udf<B: KvClient>(slot: &UdfEvalSlot<B>) -> PluginResult<Rc<SqlUdfEval<B>>> {
+fn upgrade_udf<B: KvStore + Clone + 'static>(slot: &UdfEvalSlot<B>) -> PluginResult<Rc<SqlUdfEval<B>>> {
   slot
     .borrow()
     .as_ref()

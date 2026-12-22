@@ -12,7 +12,7 @@ use anydb_base::{
   TimeoutCeiling,
 };
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EngineCtx, PgOrgAuth, engine::seed_id};
 use anydb_pg_err::{SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_PASSWORD};
 use anydb_pg_proto::{
@@ -29,7 +29,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 /// Two orgs that each own a database and a login role.
 struct LoginFixture {
   /// Engine over the deterministic simulator.
-  engine: Rc<EngineCtx<MockTiKvClient>>,
+  engine: Rc<EngineCtx<ScopedMemKvStore>>,
   /// Identifier of the seeded org A.
   org_a: OrgId,
   /// Identifier of the freshly created org B.
@@ -42,7 +42,7 @@ struct LoginFixture {
 
 /// Resolves one login through the production authentication adapter.
 async fn resolve(
-  auth: &PgOrgAuth<MockTiKvClient>,
+  auth: &PgOrgAuth<ScopedMemKvStore>,
   req: &EngineLoginReq<'_>,
 ) -> Result<AuthLookup, BaseError> {
   let abort = AbortSource::new();

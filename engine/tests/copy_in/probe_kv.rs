@@ -1,27 +1,23 @@
 //! KV wrapper recording HNSW intent pages and injecting cleanup failures.
 
-use core::cell::{Cell, RefCell};
+use core::{
+  cell::{Cell, RefCell},
+  future::Future,
+};
 use std::time::Instant;
 
-use anydb_base::{AdaptiveWindow, DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::hnsw_intent_db_prefix;
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
-  MutOp, Route, ScanLockReq, ScanLockResp, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  WriteCond, WriteItem, WriteOp,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
+use hlc_clock::HlcTs;
 
 use super::*;
-
-/// One scanned key/value page recorded by the probe wrapper.
-type PairLi = Vec<(Vec<u8>, Vec<u8>)>;
 
 /// Observed intent scans and cleanup faults of one wrapper client.
 pub(crate) struct ProbeMetric {
@@ -42,17 +38,33 @@ impl ProbeMetric {
       fail_cleanup: Cell::new(false),
     }
   }
+
+  fn record_intent_scan(&self, range: &KeyRange, pair_li: &[KvPair]) {
+    let prefix = self.intent_prefix.borrow();
+    if !prefix.is_empty() && range.start.starts_with(prefix.as_slice()) {
+      let byte = pair_li.iter().fold(0_usize, |acc, pair| {
+        acc
+          .saturating_add(pair.key.len())
+          .saturating_add(pair.val.len())
+      });
+      self
+        .intent_scan_limit_li
+        .borrow_mut()
+        .push(u32::try_from(range.limit).unwrap_or(u32::MAX));
+      self.intent_page_byte_li.borrow_mut().push(byte);
+    }
+  }
 }
 
-/// Wrapper around the mock client used by the HNSW regression tests.
+/// Wrapper around the mock store used by the HNSW regression tests.
 #[derive(Clone)]
 pub(crate) struct ProbeKv {
-  inner: MockTiKvClient,
+  inner: ScopedMemKvStore,
   metric: Rc<ProbeMetric>,
 }
 
 impl ProbeKv {
-  fn new(inner: MockTiKvClient) -> (Self, Rc<ProbeMetric>) {
+  fn new(inner: ScopedMemKvStore) -> (Self, Rc<ProbeMetric>) {
     let metric = Rc::new(ProbeMetric::new());
     (
       Self {
@@ -63,207 +75,185 @@ impl ProbeKv {
     )
   }
 
-  fn observes_intent(&self, key: &[u8]) -> bool {
+  fn has_intent_prefix(&self, key: &[u8]) -> bool {
     let prefix = self.metric.intent_prefix.borrow();
     !prefix.is_empty() && key.starts_with(prefix.as_slice())
   }
-
-  fn record_intent_scan(&self, begin: &[u8], limit: u32, pair_li: &PairLi) {
-    if self.observes_intent(begin) {
-      let byte = pair_li.iter().fold(0_usize, |acc, (key, value)| {
-        acc.saturating_add(key.len()).saturating_add(value.len())
-      });
-      self.metric.intent_scan_limit_li.borrow_mut().push(limit);
-      self.metric.intent_page_byte_li.borrow_mut().push(byte);
-    }
-  }
-
-  fn should_fail_cleanup(&self, req: &PrewriteReq) -> bool {
-    if !self.metric.fail_cleanup.get() || req.mutation_li.is_empty() {
-      return false;
-    }
-    let prefix = self.metric.intent_prefix.borrow();
-    !prefix.is_empty()
-      && req
-        .mutation_li
-        .iter()
-        .any(|entry| entry.op == MutOp::Delete && entry.key.starts_with(prefix.as_slice()))
-  }
 }
 
-impl KvIdentity for ProbeKv {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
+/// Transaction handle returned by [`ProbeKv`].
+pub(crate) struct ProbeTxn {
+  inner: <ScopedMemKvStore as KvStore>::Txn,
+  metric: Rc<ProbeMetric>,
+  has_intent_delete: bool,
+  intent_prefix: Vec<u8>,
 }
 
-impl KvTxnRpc for ProbeKv {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    if self.should_fail_cleanup(&req) {
+impl KvTxn for ProbeTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  fn get(
+    &self,
+    key: &[u8],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
+    self.inner.get(key, deadline)
+  }
+
+  fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
+    self.inner.batch_get(key_li, deadline)
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    let pair_li = self.inner.scan(range, deadline).await?;
+    self.metric.record_intent_scan(range, &pair_li);
+    Ok(pair_li)
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    if self.metric.fail_cleanup.get()
+      && !self.intent_prefix.is_empty()
+      && key.starts_with(&self.intent_prefix)
+    {
+      self.has_intent_delete = true;
+    }
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    if self.metric.fail_cleanup.get()
+      && !self.intent_prefix.is_empty()
+      && key.starts_with(&self.intent_prefix)
+    {
+      self.has_intent_delete = true;
+    }
+    self.inner.delete_cond(key, cond)
+  }
+
+  fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<()>> {
+    self.inner.lock_keys(key_li, mode, wait, deadline)
+  }
+
+  fn unlock_keys(&mut self, key_li: &[&[u8]]) -> impl Future<Output = KvResult<()>> {
+    self.inner.unlock_keys(key_li)
+  }
+
+  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    if self.metric.fail_cleanup.get() && self.has_intent_delete {
+      let _ = self.inner.rollback().await;
       self
         .metric
         .cleanup_fail_cnt
         .set(self.metric.cleanup_fail_cnt.get().saturating_add(1));
-      return Err(KvError::RegionError("injected hnsw intent cleanup failure"));
+      return Err(KvErr::Unavailable(
+        "injected hnsw intent cleanup failure".into(),
+      ));
     }
-    self.inner.prewrite(req).await
+    self.inner.commit(deadline).await
   }
 
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
+  fn rollback(self) -> impl Future<Output = KvResult<()>> {
+    self.inner.rollback()
   }
 }
 
-impl KvClient for ProbeKv {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
+impl KvStore for ProbeKv {
+  type Txn = ProbeTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
   }
 
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.get(req).await
+  fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
+    self.inner.get(key, read_ts, deadline)
   }
 
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    let begin = req.begin.clone();
-    let limit = req.limit;
-    let pair_li = self.inner.scan(req).await?;
-    self.record_intent_scan(&begin, limit, &pair_li);
+  fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline)
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    let pair_li = self.inner.scan(range, read_ts, deadline).await?;
+    self.metric.record_intent_scan(range, &pair_li);
     Ok(pair_li)
   }
 
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    if self.metric.fail_cleanup.get()
+      && item_li.iter().any(|item| {
+        matches!(item.op, WriteOp::Delete) && self.has_intent_prefix(&item.key)
+      })
+    {
+      self
+        .metric
+        .cleanup_fail_cnt
+        .set(self.metric.cleanup_fail_cnt.get().saturating_add(1));
+      return Err(KvErr::Unavailable(
+        "injected hnsw intent cleanup failure".into(),
+      ));
+    }
+    self.inner.write_batch(item_li, deadline).await
   }
 
-  async fn scan_byte(&self, req: ScanReq, byte_max: usize) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    let begin = req.begin.clone();
-    let limit = req.limit;
-    let pair_li = self.inner.scan_byte(req, byte_max).await?;
-    self.record_intent_scan(&begin, limit, &pair_li);
-    Ok(pair_li)
-  }
-
-  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
-    self.inner.scan_lock(req).await
-  }
-
-  async fn get_store_safe_ts(
-    &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
-  }
-
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  async fn warm_prefix(
+  fn delete_range(
     &self,
     start: &[u8],
     end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<u64>> {
+    self.inner.delete_range(start, end, deadline)
   }
 
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    Ok(ProbeTxn {
+      inner: self.inner.begin(deadline).await?,
+      metric: Rc::clone(&self.metric),
+      has_intent_delete: false,
+      intent_prefix: self.metric.intent_prefix.borrow().clone(),
+    })
   }
 }
 
-/// Engine, session, cluster and probe statistics of one HNSW test fixture.
+/// Engine, session and probe statistics of one HNSW test fixture.
 pub(crate) struct ProbeFixture {
   pub(crate) engine: Rc<EngineCtx<ProbeKv>>,
   pub(crate) session: EmbedSqlSession<ProbeKv>,
   pub(crate) metric: Rc<ProbeMetric>,
-  pub(crate) cluster: MockCluster,
-  pub(crate) keyspace: KeyspaceCodec,
   pub(crate) org_id: OrgId,
   pub(crate) db_id: DatabaseId,
 }
@@ -272,11 +262,13 @@ pub(crate) async fn new_probe_fixture(
   cfg: AnyDbConfig,
   fail_cleanup: bool,
 ) -> Result<ProbeFixture, TestError> {
-  let cluster = MockCluster::new();
+  let cluster = MockKvCluster::new();
   let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
-  let base = MockTiKvClient::new(cluster.clone(), keyspace.clone());
+  let base = cluster.scoped(keyspace.clone());
   let (probe, metric) = ProbeKv::new(base);
-  let engine = Rc::new(EngineCtx::from_backend(probe, &cfg)?);
+  let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+    probe, keyspace, &cfg,
+  )?);
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
@@ -290,8 +282,6 @@ pub(crate) async fn new_probe_fixture(
     engine,
     session,
     metric,
-    cluster,
-    keyspace,
     org_id,
     db_id,
   })

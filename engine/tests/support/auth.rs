@@ -1,11 +1,11 @@
 use anydb_base::{EngineKind, TimeoutBudget};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::PgOrgAuth;
 use hio_sync::AbortSource;
 
-pub(super) async fn login(
-  auth: &PgOrgAuth<MockTiKvClient>,
+pub(super) async fn login<B: KvStore + Clone + 'static>(
+  auth: &PgOrgAuth<B>,
   org: &str,
   role: &str,
   db: &str,

@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Fires statement triggers of `event` and `timing` against a live session transaction.
   pub(crate) async fn fire_statement(
     &mut self,

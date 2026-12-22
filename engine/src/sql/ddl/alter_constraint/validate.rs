@@ -6,7 +6,7 @@ use super::{
   *,
 };
 
-pub(super) async fn validate_check_expr_and_rows<B: KvClient>(
+pub(super) async fn validate_check_expr_and_rows<B: KvStore + Clone + 'static>(
   req: CheckValidateReq<'_, '_, B>,
 ) -> PgResult<()> {
   let CheckValidateReq {
@@ -74,7 +74,7 @@ pub(super) async fn validate_check_expr_and_rows<B: KvClient>(
   Ok(())
 }
 
-pub(super) async fn backfill_unique_index_in_txn<B: KvClient>(
+pub(super) async fn backfill_unique_index_in_txn<B: KvStore + Clone + 'static>(
   req: UniqueBackfillReq<'_, '_, B>,
 ) -> PgResult<()> {
   let UniqueBackfillReq {
@@ -173,7 +173,7 @@ pub(super) async fn backfill_unique_index_in_txn<B: KvClient>(
   Ok(())
 }
 
-pub(super) async fn propagate_constraint_to_leaves<B: KvClient>(
+pub(super) async fn propagate_constraint_to_leaves<B: KvStore + Clone + 'static>(
   req: LeafPropagateReq<'_, B>,
 ) -> PgResult<()> {
   let LeafPropagateReq {
@@ -274,7 +274,7 @@ pub(super) async fn propagate_constraint_to_leaves<B: KvClient>(
   Ok(())
 }
 
-pub(super) async fn apply_pk_to_child<B: KvClient>(req: ChildPkApplyReq<'_, B>) -> PgResult<()> {
+pub(super) async fn apply_pk_to_child<B: KvStore + Clone + 'static>(req: ChildPkApplyReq<'_, B>) -> PgResult<()> {
   let ChildPkApplyReq {
     engine,
     auth,
@@ -338,7 +338,7 @@ pub(super) async fn apply_pk_to_child<B: KvClient>(req: ChildPkApplyReq<'_, B>) 
 }
 
 /// Validates existing rows of one `NOT VALID` CHECK or FOREIGN KEY constraint.
-pub(in super::super) async fn exec_validate_constraint<B: KvClient>(
+pub(in super::super) async fn exec_validate_constraint<B: KvStore + Clone + 'static>(
   req: ValidateConstraintReq<'_, '_, B>,
 ) -> PgResult<()> {
   let ValidateConstraintReq {
@@ -524,7 +524,7 @@ pub(in super::super) async fn exec_validate_constraint<B: KvClient>(
   Ok(())
 }
 
-async fn mark_constraint_validated_on_leaves<B: KvClient>(
+async fn mark_constraint_validated_on_leaves<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   parent_meta: &TableMeta,

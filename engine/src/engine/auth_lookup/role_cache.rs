@@ -3,14 +3,14 @@
 use std::rc::Rc;
 
 use anydb_base::{OrgId, RoleId};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::snapshot::OrgSnapshot;
 use crate::engine::{EngineCtx, org_cache::SysObserved};
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Returns the cached scoped snapshot of one PG role when still fresh.
-  pub(super) fn cached_pg_role_snapshot(
+  pub(crate) fn cached_pg_role_snapshot(
     &self,
     org_id: OrgId,
     role_id: RoleId,

@@ -1,8 +1,8 @@
 //! Incremental portal execution backed by [`PhysExec::pull_portal`].
 
 use anydb_catalog::SchemaFence;
-use anydb_kv::KvClient;
-use hio::sync::AbortToken;
+use anydb_kv_spi::KvStore;
+use hio_sync::AbortToken;
 
 use super::{
   ctx::{PlanCompileCfg, compile_plan_rc_with_spi, prepare_exec_host},
@@ -16,7 +16,7 @@ use crate::sql::{
 };
 
 /// Ownable incremental query state held inside an extended-protocol portal.
-pub(crate) struct PortalStream<B: KvClient> {
+pub(crate) struct PortalStream<B: KvStore + Clone + 'static> {
   pub(crate) exec: PhysExec<B>,
   pub(crate) exec_ctx: ExecContext<PgDialect, PgQueryProvider<B>, B>,
   pub(crate) guc_update_li: Rc<RefCell<Vec<GucWrite>>>,
@@ -36,7 +36,7 @@ pub(crate) struct PortalStream<B: KvClient> {
 pub(crate) type PortalPullOut = Result<Option<DataChunk>, ExecError>;
 
 #[inline(never)]
-pub(crate) fn pull_portal_fut<'a, B: KvClient>(
+pub(crate) fn pull_portal_fut<'a, B: KvStore + Clone + 'static>(
   exec: &'a mut PhysExec<B>,
   ctx: &'a mut ExecContext<PgDialect, PgQueryProvider<B>, B>,
 ) -> Pin<Box<impl Future<Output = PortalPullOut> + 'a>> {
@@ -55,7 +55,7 @@ pub(crate) struct StreamInit {
 }
 
 /// Compiles a query plan into an incremental [`PortalStream<B>`] without pulling rows yet.
-pub(crate) async fn prepare_query_stream_rc<B: KvClient>(
+pub(crate) async fn prepare_query_stream_rc<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan_rc: Rc<PlanIr>,
   param_li: Vec<OwnedDatum>,
@@ -98,7 +98,7 @@ pub(crate) async fn prepare_query_stream_rc<B: KvClient>(
     sys_host: sys_host.clone(),
     cte_state,
     gin,
-    dag_stat: None,
+    scan_stat: None,
     outer: None,
     sql_srf,
     reorder_report: Some(reorder_report),

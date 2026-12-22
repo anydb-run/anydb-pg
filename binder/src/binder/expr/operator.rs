@@ -1,12 +1,12 @@
 //! Operator, arithmetic and comparison binding.
 
 use anydb_base::SqlType;
+use anydb_engine_spi::PluginOpDef;
 use anydb_expr::{BinaryOp, CastContext, ExprId, ExprNode, FuncId, UnaryOp};
 use anydb_pg_parser::{AstArena, Expr, ExprAstId, Literal, NumKind, UnaryOp as AstUnaryOp};
 use anydb_plan::{
   Error, Result, catalog::CatalogView, common_type, ir::ExprTy, shared::emit_bpchar_text,
 };
-use anydb_plugin_spi::PluginOpDef;
 
 use super::{Binder, OPERATOR_MAP};
 

@@ -5,21 +5,18 @@
 //! transactions leaves a crash window where the row is gone but the range is
 //! never destroyed. These helpers therefore build the whole mutation batch,
 //! including the open task (`drop_ts = 0`, `drop_start_ts = start_ts`), and
-//! commit it with `Assertion::NotExist`. The caller finalises the task with the
+//! commit it with `WriteCond::IfAbsent`. The caller finalises the task with the
 //! returned commit timestamp, exactly like `anydb_ddl`.
 
-use std::time::Instant;
-
-use anydb_base::{EngineKind, KeyspaceSlot, TimeoutBudget};
+use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceSlot, TimeoutBudget};
 use anydb_catalog::{
-  Catalog, CatalogNameKind, Error as AnydbCatalogError, ObjHeader, SchemaDiffKind,
-  SchemaPublishReq, SchemaVerState, TableExtList, TableKey, TableMeta, commit_mutation_li_at,
-  db_key, gc_task_open_key, is_cas_conflict, meta_name_key, obj_key, oid_key, oid_value,
-  schema_publish_li, schema_ver_key,
+  Catalog, CatalogMutation, CatalogNameKind, Error as AnydbCatalogError, ObjHeader, SchemaDiffKind,
+  SchemaPublishReq, SchemaVerState, TableExtList, TableKey, TableMeta, commit_txn_mutations,
+  db_key, gc_task_open_key, hlc_to_tso_u64, is_cas_conflict, meta_name_key, obj_key, oid_key,
+  oid_value, schema_publish_li, schema_ver_key,
 };
 use anydb_ddl::GcTask;
-use anydb_kv::{GetReq, KeyspaceCodec, KvClient, MutationEntry, ReadMode};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
 use anydb_runtime::{Error, Result};
 
 /// Maximum retries when `put_table_with_gc` contends on `SYS_SCHEMA_VER`.
@@ -50,8 +47,9 @@ pub(crate) struct PutTableGcOutcome {
 }
 
 /// Upserts one table descriptor and every open GC task atomically.
-pub(crate) async fn put_table_with_gc<B: KvClient>(
+pub(crate) async fn put_table_with_gc<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
+  keyspace: &KeyspaceCodec,
   req: PutTableGcReq<'_>,
   budget: TimeoutBudget,
 ) -> Result<PutTableGcOutcome> {
@@ -78,34 +76,32 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
   } else {
     1
   };
+  let deadline = budget.effective_deadline();
 
   for attempt in 0..max_attempts {
-    let start_ts = backend.tso().await?;
+    let txn = backend.begin(deadline).await?;
+    let start_ts = hlc_to_tso_u64(txn.start_ts())?;
     for task in &mut task_li {
       task.drop_start_ts = start_ts;
     }
-    let key_li = if bump_schema_ver {
-      vec![db_row_key.clone(), obj.clone(), ver_key.clone()]
+    let raw_li = if bump_schema_ver {
+      txn
+        .batch_get(
+          &[db_row_key.as_slice(), obj.as_slice(), ver_key.as_slice()],
+          deadline,
+        )
+        .await?
     } else {
-      vec![db_row_key.clone(), obj.clone()]
+      txn
+        .batch_get(&[db_row_key.as_slice(), obj.as_slice()], deadline)
+        .await?
     };
-    // Read the database row, descriptor header, and optional schema version at
-    // `start_ts` so explicit CAS guards detect any prior overwrite or conflict.
-    let raw_li = backend
-      .get(GetReq {
-        key_li,
-        ts: start_ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some("internal_ddl".into()),
-      })
-      .await?;
     let mut raw_iter = raw_li.into_iter();
     let db_raw = raw_iter.next().flatten();
     let obj_raw = raw_iter.next().flatten();
     let ver_raw = raw_iter.next().flatten();
     if db_raw.is_none() {
+      let _ = txn.rollback().await;
       return Err(Error::Catalog(Box::new(
         AnydbCatalogError::DatabaseNotFound {
           org_id: meta.org_id,
@@ -116,16 +112,18 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
     let observed = catalog.cache().observed_epoch(key);
     let obj_header = obj_raw.as_deref().map(ObjHeader::decode).transpose()?;
     let mut current_meta = None;
-    let assertion = match (expected_table_version, obj_header) {
+    let cond = match (expected_table_version, obj_header) {
       (Some(expected), Some(header)) => {
         if header.table_version != expected || meta.table_version <= expected {
+          let _ = txn.rollback().await;
           return Err(Error::Catalog(Box::new(AnydbCatalogError::InvalidTable {
             reason: "concurrent ddl changed the table descriptor",
           })));
         }
-        Assertion::Exist
+        WriteCond::IfPresent
       }
       (Some(_), None) => {
+        let _ = txn.rollback().await;
         return Err(Error::Catalog(Box::new(AnydbCatalogError::InvalidTable {
           reason: "table descriptor disappeared before its update",
         })));
@@ -138,15 +136,16 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
           current.table_version = header.table_version;
           current_meta = Some(current);
         }
-        Assertion::Exist
+        WriteCond::IfPresent
       }
       (None, None) => {
         if meta.table_version > 1 {
+          let _ = txn.rollback().await;
           return Err(Error::Catalog(Box::new(AnydbCatalogError::InvalidTable {
             reason: "table descriptor disappeared before its update",
           })));
         }
-        Assertion::NotExist
+        WriteCond::IfAbsent
       }
     };
     let meta = current_meta.as_ref().unwrap_or(meta);
@@ -166,9 +165,9 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
       meta.name.as_str(),
     );
     let mut mutation_li = vec![
-      MutationEntry::lock(&db_row_key),
-      MutationEntry::put(&obj, &encoded_ext).with_assertion(assertion),
-      MutationEntry::put(&name_key, &meta.table_id.get().to_be_bytes()),
+      CatalogMutation::lock(&db_row_key),
+      CatalogMutation::put(&obj, &encoded_ext).with_cond(cond),
+      CatalogMutation::put(&name_key, &meta.table_id.get().to_be_bytes()),
     ];
     if let Some(raw) = obj_raw.as_deref() {
       let old_meta = TableMeta::decode(raw)?;
@@ -180,11 +179,11 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
         old_meta.name.as_str(),
       );
       if old_name_key != name_key {
-        mutation_li.push(MutationEntry::delete(&old_name_key));
+        mutation_li.push(CatalogMutation::delete(&old_name_key));
       }
     }
     if meta.pg_oid != 0 {
-      mutation_li.push(MutationEntry::put(
+      mutation_li.push(CatalogMutation::put(
         &oid_key(meta.org_id.get(), meta.db_id.get(), meta.pg_oid),
         &oid_value(
           meta.org_id.get(),
@@ -211,10 +210,9 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
       mutation_li.extend(publish.mutation_li);
     }
     for task in &mut task_li {
-      push_open_task(&mut mutation_li, backend.keyspace(), task)?;
+      push_open_task(&mut mutation_li, keyspace, task)?;
     }
-    match commit_mutation_li_at(backend, start_ts, mutation_li, &obj, budget, "internal_ddl").await
-    {
+    match commit_txn_mutations(backend, txn, mutation_li, budget).await {
       Ok(commit_ts) => {
         for task in &mut task_li {
           task.drop_ts = commit_ts;
@@ -228,10 +226,10 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
           task_li,
         });
       }
-      Err(err) if bump_schema_ver && attempt + 1 < max_attempts && is_cas_conflict(&err) => {
+      Err(AnydbCatalogError::Kv(err)) if bump_schema_ver && attempt + 1 < max_attempts && is_cas_conflict(&err) => {
         hio::maybe_yield().await;
       }
-      Err(err) => return Err(Error::Kv(Box::new(err))),
+      Err(err) => return Err(err.into()),
     }
   }
   Err(Error::Catalog(Box::new(AnydbCatalogError::InvalidTable {
@@ -239,14 +237,14 @@ pub(crate) async fn put_table_with_gc<B: KvClient>(
   })))
 }
 
-/// Appends the open task row with its not-exist assertion.
+/// Appends the open task row with its not-exist precondition.
 pub(super) fn push_open_task(
-  mutation_li: &mut Vec<MutationEntry>,
+  mutation_li: &mut Vec<CatalogMutation>,
   keyspace: &KeyspaceCodec,
   task: &mut GcTask,
 ) -> Result<()> {
   task.stamp_keyspace(keyspace, KeyspaceSlot::Engine(EngineKind::Pg));
   let key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
-  mutation_li.push(MutationEntry::put(&key, &task.encode()?).with_assertion(Assertion::NotExist));
+  mutation_li.push(CatalogMutation::put(&key, &task.encode()?).with_cond(WriteCond::IfAbsent));
   Ok(())
 }

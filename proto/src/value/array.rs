@@ -1,6 +1,6 @@
 //! Flat `SqlArray` text and binary codecs.
 
-use anydb_pg_err::OidMap;
+use anydb_base::OidMap;
 use zerocopy::IntoBytes;
 
 use super::*;

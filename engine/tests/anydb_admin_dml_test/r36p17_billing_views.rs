@@ -11,7 +11,7 @@ fn r36p17_billing_views_load_materialized_and_hourly_sources() -> TestResult {
 
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let (engine, _pg_client, _store) = admin_provision_engine(&cluster)?;
     let (plat_org, plat_db, plat_root) = engine
       .seed(
@@ -183,7 +183,7 @@ fn r36p27_hourly_snapshot_sees_sealed_raw_before_fold_and_summary_after() -> Tes
 
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let (engine, _pg_client, _store) = admin_provision_engine(&cluster)?;
     let (org, db, root) = engine
       .seed(

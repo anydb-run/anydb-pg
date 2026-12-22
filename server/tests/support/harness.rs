@@ -2,10 +2,11 @@
 
 use std::{io, net::Ipv4Addr};
 
-use anydb_net::TlsMode;
 use anydb_pg_net::NetCfg;
 use anydb_pg_server::{CancelCfg, Incoming, Listener, Server, ServerCfg};
-use hio::{current_net_core, sync::AbortSource};
+use hio::current_net_core;
+use hio_conn::TlsMode;
+use hio_sync::AbortSource;
 
 use super::{
   ORG,

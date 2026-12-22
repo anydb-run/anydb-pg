@@ -1,10 +1,10 @@
 //! Bind parameter decoding and OID merging.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::*;
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Casts one owned parameter datum to the binder-inferred slot type.
   pub(super) fn cast_param_datum(value: &OwnedDatum, to: SqlType) -> Option<OwnedDatum> {
     let ctx = EvalCtx::new(&[], &[]);

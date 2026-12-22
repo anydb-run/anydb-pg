@@ -9,11 +9,11 @@
 use core::{mem::take, pin::pin, slice, time::Duration};
 use std::{borrow::Cow, cell::Cell, rc::Rc, time::Instant};
 
-use anydb_base::{Oid, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutBudget, TimeoutKind};
+use anydb_base::{Oid, PgDiag, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutBudget, TimeoutKind};
 use anydb_engine_spi::{IdleParkReq, SessionIdentity};
 use anydb_net::CancelRegistry;
 use anydb_pg_err::{
-  PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_PROTOCOL_VIOLATION,
+  SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_PROTOCOL_VIOLATION,
   SQLSTATE_QUERY_CANCELED,
 };
 use anydb_pg_net::{Conn, IdleState};
@@ -23,11 +23,9 @@ use anydb_pg_proto::{
   ReplStreamSpi, Severity, SqlSessionSpi, StatementOrPortal, TransactionStatus,
 };
 use anydb_sql_dialect::{PgDialect, SessionVarStore};
-use hio::{
-  Either, select,
-  sync::{AbortSource, AbortToken},
-  time::{sleep_until, timeout},
-};
+use hio::{Either, select};
+use hio_exec::{sleep_until, timeout};
+use hio_sync::{AbortSource, AbortToken};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
 

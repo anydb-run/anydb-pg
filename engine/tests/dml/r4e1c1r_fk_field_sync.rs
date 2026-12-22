@@ -8,10 +8,10 @@
 
 use std::rc::Rc;
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{FkAction, FkMatch, ForeignKeyMeta, TableExt};
-use anydb_kv::KvClient;
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_plan::ForeignKey;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -24,9 +24,9 @@ type TestResult = Result<(), String>;
 
 /// Resident plan-level foreign keys of one table.
 fn resident_fk_li(
-  engine: &anydb_pg_engine::EngineCtx<anydb_kv_mock::MockTiKvClient>,
-  org_id: anydb_base::OrgId,
-  db_id: anydb_base::DatabaseId,
+  engine: &EngineCtx<ScopedMemKvStore>,
+  org_id: OrgId,
+  db_id: DatabaseId,
   table: &str,
 ) -> Result<Vec<ForeignKey>, String> {
   engine
@@ -152,8 +152,7 @@ fn fk_actions_round_trip_and_legacy_payload_rejected() -> TestResult {
 
     let ts = engine
       .probe()
-      .kv
-      .backend()
+      .tso
       .tso()
       .await
       .map_err(|err| err.to_string())?;
@@ -163,7 +162,7 @@ fn fk_actions_round_trip_and_legacy_payload_rejected() -> TestResult {
       .list_table_with_ext_li_at(
         org.org_id,
         db.db_id,
-        anydb_base::Tso(ts),
+        anydb_base::Tso::new(ts),
         TimeoutBudget::empty(),
       )
       .await

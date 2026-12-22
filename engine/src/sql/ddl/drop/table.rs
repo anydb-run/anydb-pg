@@ -1,7 +1,7 @@
 //! DROP TABLE and DROP INDEX execution.
 
-use anydb_exec::AnalyzeResp;
-use anydb_kv::KvClient;
+use anydb_exec::delete_stats_table;
+use anydb_kv_spi::KvStore;
 
 use super::{
   super::{
@@ -14,7 +14,7 @@ use super::{
 };
 use crate::engine::IndexUsageSyncReq;
 
-pub(super) async fn drop_table_li<B: KvClient>(req: DropLiReq<'_, B>) -> PgResult<()> {
+pub(super) async fn drop_table_li<B: KvStore + Clone + 'static>(req: DropLiReq<'_, B>) -> PgResult<()> {
   let DropLiReq {
     engine,
     auth,
@@ -115,13 +115,13 @@ pub(super) async fn drop_table_li<B: KvClient>(req: DropLiReq<'_, B>) -> PgResul
 }
 
 /// Removes `SYS_STATS` rows and local cache entries of one dropped physical table.
-async fn delete_retired_table_stats<B: KvClient>(
+async fn delete_retired_table_stats<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   phys_table_id: i64,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  AnalyzeResp::delete_table_stats(
+  delete_stats_table(
     &engine.catalog.kv,
     auth.org_id,
     auth.db_id,
@@ -137,7 +137,7 @@ async fn delete_retired_table_stats<B: KvClient>(
   Ok(())
 }
 
-pub(super) async fn drop_index_li<B: KvClient>(req: DropLiReq<'_, B>) -> PgResult<()> {
+pub(super) async fn drop_index_li<B: KvStore + Clone + 'static>(req: DropLiReq<'_, B>) -> PgResult<()> {
   let DropLiReq {
     engine,
     auth,

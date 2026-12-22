@@ -9,7 +9,7 @@
 //!
 //! [`encode_datum_text`] writes integers with [`itoa`] and floats with
 //! [`zmij`] straight into the output buffer. Extension and array OIDs come
-//! from [`anydb_base::SqlType`] through [`anydb_pg_err::OidMap`].
+//! from [`anydb_base::SqlType`] through [`anydb_base::OidMap`].
 //!
 //! [`ServerExchange`] and [`ClientExchange`] implement both sides of
 //! `SCRAM-SHA-256`, and [`md5_password`] produces the legacy PostgreSQL MD5
@@ -52,10 +52,7 @@ pub use limit::{
   MAX_ARRAY_LEN, MAX_FIELD_COUNT, MAX_FRAME_LEN, MAX_PARAM_COUNT, MAX_SASL_METHOD,
   MAX_STARTUP_PACKET_LEN, MAX_UNAUTH_FRAME_LEN,
 };
-pub use oid::{
-  DynamicOidMap, FormatCode, array_oid, element_oid, extension_array_element, extension_type,
-  is_array_oid, type_from_oid, type_len, type_oid,
-};
+pub use oid::{DynamicOidMap, FormatCode};
 pub use repl::{
   COLUMN_FLAG_PART_OF_KEY, OldTuple, PgLsn, PgOutputColumn, PgOutputMsg, PgOutputVersion, ReplMsg,
   TupleData, TupleValue,

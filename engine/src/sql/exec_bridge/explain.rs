@@ -1,7 +1,7 @@
 //! `EXPLAIN` rendering and runtime statistics.
 
 use anydb_gen::ExplainFormat;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_plan::{
   ir::SortKey,
   opt::{JoinKindPlan, PlanCost, order::resolve_sort},
@@ -12,7 +12,7 @@ use super::{ctx::split_plan_leaves, prelude::*, *};
 pub(super) type ExplainOptionItem = (Box<str>, Box<str>);
 
 /// Renders `EXPLAIN` / `EXPLAIN (TIKV)` / `EXPLAIN ANALYZE` using real splitter metadata.
-pub(crate) async fn execute_explain<B: KvClient>(
+pub(crate) async fn execute_explain<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanIr,
   option_li: &[ExplainOptionItem],
@@ -54,7 +54,7 @@ pub(crate) async fn execute_explain<B: KvClient>(
     let fallback_pushdown = if leaf_li.is_empty() {
       let split_ctx = build_splitter_ctx_for_leaf(ctx, &inner_ref, opt_root, &param_li);
       Some(
-        TiKvPushdownSplitter::<PgDialect>::new(inner_ref, split_ctx)
+        PushdownSplitter::<PgDialect>::new(inner_ref, split_ctx)
           .split(opt_root)
           .map_err(plan_diag_err)?,
       )
@@ -65,8 +65,8 @@ pub(crate) async fn execute_explain<B: KvClient>(
       .first()
       .map(|leaf| &leaf.plan)
       .or(fallback_pushdown.as_ref());
-    let dag_stat =
-      (option.analyze && option.tikv).then(|| Rc::new(RefCell::new(DagRuntimeStat::default())));
+    let scan_stat =
+      (option.analyze && option.scan).then(|| Rc::new(RefCell::new(ScanRuntimeStat::default())));
 
     let mut explain_plan = inner_plan.clone();
     annotate_explain_index_scans(ctx, &mut explain_plan, &param_li, Some(&stats_cat));
@@ -103,7 +103,7 @@ pub(crate) async fn execute_explain<B: KvClient>(
         ctx.backend_pid,
       )?;
       let started = Instant::now();
-      let row_li = execute_query_plan(ctx, &inner_plan, param_li, None, dag_stat.clone()).await?;
+      let row_li = execute_query_plan(ctx, &inner_plan, param_li, None, scan_stat.clone()).await?;
       let elapsed_ms = started.elapsed().as_secs_f64() * 1000.0;
       AnalyzeStatSrc {
         stat: Some(NodeStat {
@@ -126,20 +126,20 @@ pub(crate) async fn execute_explain<B: KvClient>(
       }
     };
 
-    let stat_guard = dag_stat.as_ref().map(|stat| stat.borrow());
-    let tikv_dag = pushdown.map(|push| TiKvDag::from_pushdown(push, stat_guard.as_deref()));
+    let stat_guard = scan_stat.as_ref().map(|stat| stat.borrow());
+    let scan_explain = pushdown.map(|push| ScanExplain::from_pushdown(push, stat_guard.as_deref()));
     let name_src = build_explain_name_src(ctx.engine, ctx.auth);
     let mut rendered = explain(
       &explain_ref,
       &option,
       &name_src,
       &stat_src,
-      option.tikv.then_some(tikv_dag.as_ref()).flatten(),
+      option.scan.then_some(scan_explain.as_ref()).flatten(),
     )
     .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err.to_string()))?;
-    if option.tikv && option.format == ExplainFormat::Text && leaf_li.len() > 1 {
+    if option.scan && option.format == ExplainFormat::Text && leaf_li.len() > 1 {
       for extra in &leaf_li[1..] {
-        let extra_dag = TiKvDag::from_pushdown(&extra.plan, None);
+        let extra_dag = ScanExplain::from_pushdown(&extra.plan, None);
         if extra_dag.operator_li.is_empty() {
           continue;
         }
@@ -159,7 +159,7 @@ pub(crate) async fn execute_explain<B: KvClient>(
             }
           })
           .collect();
-        rendered.push_str(&format!("\nTiKV Leaf DAG: {}", ops.join(" -> ")));
+        rendered.push_str(&format!("\nLeaf Scan: {}", ops.join(" -> ")));
       }
     }
     Ok(rendered)
@@ -278,7 +278,7 @@ fn apply_explain_sort_bypass(
   plan.root = canonical(plan.root);
 }
 
-pub(super) fn build_explain_name_src<B: KvClient>(
+pub(super) fn build_explain_name_src<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
 ) -> ExplainNameSrc {

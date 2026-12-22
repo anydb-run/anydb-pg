@@ -1,6 +1,6 @@
 //! `SqlSessionSpi` implementation for the embedded session.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_proto::{SimpleStreamChunk, SimpleStreamStart};
 use hio_sync::AbortSource;
 
@@ -10,7 +10,7 @@ mod pl_select;
 mod prepare;
 mod simple_stream;
 
-impl<B: KvClient> SqlSessionSpi for EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> SqlSessionSpi for EmbedSqlSession<B> {
   fn txn_status(&self) -> TransactionStatus {
     self.txn.state
   }

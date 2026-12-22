@@ -14,13 +14,12 @@ use core::{
 };
 use std::time::Instant;
 
-use anydb_base::{EffectiveTimeout, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind};
-use anydb_pg_err::PgDiag;
-use anydb_pg_proto::Severity;
-use hio::{
-  sync::{AbortFut, AbortToken},
-  time::{Sleep, sleep_until},
+use anydb_base::{
+  EffectiveTimeout, PgDiag, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind,
 };
+use anydb_pg_proto::Severity;
+use hio_exec::{Sleep, sleep_until};
+use hio_sync::{AbortFut, AbortToken};
 
 /// Why a race between a session future and its stop condition ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

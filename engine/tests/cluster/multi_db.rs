@@ -3,7 +3,7 @@
 
 use std::error;
 
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::QueryOutcome;
 use anydb_pg_proto::PgResult;
 use anydb_runtime::AnyDbConfig;
@@ -18,7 +18,7 @@ fn sql<T>(out: PgResult<T>) -> Result<T, Box<dyn error::Error>> {
 }
 
 async fn exec(
-  session: &mut anydb_pg_engine::SessionHandle<MockTiKvClient>,
+  session: &mut anydb_pg_engine::SessionHandle<ScopedMemKvStore>,
   statement: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   sql(session.execute(statement).await)

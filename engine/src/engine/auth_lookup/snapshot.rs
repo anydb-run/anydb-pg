@@ -2,12 +2,11 @@
 
 use core::mem::size_of;
 
-use anydb_base::{DatabaseId, EngineKind, RoleId, RoleScope, Tso, UserId};
+use anydb_base::{DatabaseId, EngineKind, PgDiag, RoleId, RoleScope, Tso, UserId};
 use anydb_catalog::DatabaseMeta;
 use anydb_org::{DbGrant, OrgMeta, OrgRole, RoleMember, UserRecord};
 use anydb_pg_err::{
-  PgDiag, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_PARAMETER_VALUE,
-  SQLSTATE_UNDEFINED_OBJECT,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_UNDEFINED_OBJECT,
 };
 use anydb_pg_proto::pg_error;
 use anydb_plan::resolve_role_member;

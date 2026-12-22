@@ -11,8 +11,8 @@ use core::{cell::RefCell, cmp::Ordering, fmt::Display, ops::Range, str::FromStr}
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, LockStrength, LockWait, OwnedDatum, SqlArray, SqlArrayBuilder, SqlDecimal, SqlType,
-  TableId, TimeoutBudget, strinc,
+  ColId, LockStrength, LockWait, OwnedDatum, PgDiag, SqlArray, SqlArrayBuilder, SqlDecimal,
+  SqlType, TableId, TimeoutBudget, strinc,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, EnumTypeMeta, GeneratedKind, IndexKind, SchemaFence, TableMeta,
@@ -25,14 +25,14 @@ use anydb_exec::{
 };
 use anydb_expr::{Error as AnyDbExprError, ExprId, ExprNode, FuncId};
 use anydb_index::{Handle, IndexEntry, IndexKeyBuf, IndexSpec, encode_key_col_into};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_partition::PartValue;
 use anydb_pg_err::{
-  PgDiag, SQLSTATE_ACTIVE_SQL_TRANSACTION, SQLSTATE_CARDINALITY_VIOLATION,
-  SQLSTATE_CHECK_VIOLATION, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR,
-  SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_NOT_NULL_VIOLATION,
-  SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE, SQLSTATE_STRING_DATA_LENGTH_MISMATCH,
-  SQLSTATE_STRING_DATA_RIGHT_TRUNCATION, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
+  SQLSTATE_ACTIVE_SQL_TRANSACTION, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_CHECK_VIOLATION,
+  SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE,
+  SQLSTATE_NOT_NULL_VIOLATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
+  SQLSTATE_STRING_DATA_LENGTH_MISMATCH, SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
+  SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_proto::{
   DecodeBuf, FormatCode, PgResult, datum_matches, decode_pg_array_text, pg_error,
@@ -102,7 +102,7 @@ fn error_diag(err: impl Display) -> Box<PgDiag> {
 
 pub(crate) use constraint::validate_fast_update_row;
 use copy_io::run_copy;
-pub(crate) use copy_io::{run_copy_from, split_record_li};
+pub(crate) use copy_io::run_copy_from;
 pub(crate) use default::{nextval_name_li, prefetch_default_nextval_li};
 #[doc(hidden)]
 pub use encode::is_persistable_type;
@@ -131,7 +131,7 @@ pub(in crate::sql) use view_dml::ViewDmlReq;
 ///
 /// References listed in `skip_li` read the freshly locked target row, so they
 /// are excluded here and rebuilt per row by the DML executor.
-async fn subquery_slot<B: KvClient>(
+async fn subquery_slot<B: KvStore + Clone + 'static>(
   ctx: &DmlExecCtx<'_, B>,
   expr_li: &[ExprId],
   skip_li: &[PlanId],
@@ -243,7 +243,7 @@ fn in_datum(left: &OwnedDatum, row_li: &[DataRow]) -> OwnedDatum {
 }
 
 /// Builds the evaluation slot shared by every expression of one DML statement.
-async fn statement_slot<B: KvClient>(
+async fn statement_slot<B: KvStore + Clone + 'static>(
   ctx: &DmlExecCtx<'_, B>,
   expr_li: &[ExprId],
   skip_li: &[PlanId],
@@ -263,7 +263,7 @@ async fn statement_slot<B: KvClient>(
 /// executor re-evaluates the correlated plans after every row lock (EPQ), so
 /// `WHERE`, `SET`, `RETURNING`, `WITH CHECK` and `MERGE` clauses all observe
 /// the committed row.
-async fn dml_statement_slot<B: KvClient>(
+async fn dml_statement_slot<B: KvStore + Clone + 'static>(
   ctx: &DmlExecCtx<'_, B>,
   expr_li: &[ExprId],
 ) -> PgResult<(SlotValue, Option<DmlCorrelatedSubquery<B>>)> {

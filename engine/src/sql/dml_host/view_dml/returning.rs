@@ -16,7 +16,7 @@ pub(super) struct ReturningPlan {
 type ReturningLayout = (Vec<String>, Vec<SqlType>, Vec<i32>);
 
 /// Inputs of one `RETURNING` row projection.
-pub(super) struct ReturningProjReq<'a, B: KvClient> {
+pub(super) struct ReturningProjReq<'a, B: KvStore + Clone + 'static> {
   pub(super) parsed: &'a Parsed<'a>,
   pub(super) sql: &'a str,
   pub(super) meta: &'a TableMeta,
@@ -83,7 +83,7 @@ impl ReturningPlan {
     (self.name_li.clone(), ty_li, vec![-1; self.name_li.len()])
   }
 
-  pub(super) fn project<B: KvClient>(&self, req: ReturningProjReq<'_, B>) -> PgResult<()> {
+  pub(super) fn project<B: KvStore + Clone + 'static>(&self, req: ReturningProjReq<'_, B>) -> PgResult<()> {
     let ReturningProjReq {
       parsed,
       sql,

@@ -9,7 +9,7 @@ use std::{
 };
 
 use anydb_base::{Oid, RoleScope, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{
   AuthLookup, BindReq, CopyOutStep, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus,
@@ -23,13 +23,13 @@ use crate::{encoded, support};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn diag_code(error: Box<anydb_pg_err::PgDiag>) -> String {
+fn diag_code(error: Box<anydb_base::PgDiag>) -> String {
   error.sqlstate.to_owned()
 }
 
 async fn new_seeded_engine() -> Result<
   (
-    Rc<EngineCtx<MockTiKvClient>>,
+    Rc<EngineCtx<ScopedMemKvStore>>,
     AuthLookup,
     anydb_org::OrgMeta,
     anydb_catalog::DatabaseMeta,
@@ -52,8 +52,8 @@ async fn new_seeded_engine() -> Result<
 
 async fn new_session() -> Result<
   (
-    Rc<EngineCtx<MockTiKvClient>>,
-    EmbedSqlSession<MockTiKvClient>,
+    Rc<EngineCtx<ScopedMemKvStore>>,
+    EmbedSqlSession<ScopedMemKvStore>,
   ),
   Box<dyn error::Error>,
 > {
@@ -63,7 +63,7 @@ async fn new_session() -> Result<
 }
 
 async fn exec_ok(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -94,9 +94,9 @@ async fn exec_ok(
 }
 
 async fn exec_err(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
-) -> Box<anydb_pg_err::PgDiag> {
+) -> Box<anydb_base::PgDiag> {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())

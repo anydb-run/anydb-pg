@@ -2,10 +2,10 @@
 
 use std::rc::Rc;
 
-use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, TiKvAutoIdStore};
+use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, KvAutoIdStore};
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, Tso};
 use anydb_cdc::InvalidationKey;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::RuntimeInvalidation;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -14,10 +14,10 @@ use crate::support;
 
 type TestResult = Result<(), String>;
 
-fn cache() -> Result<BoundedAutoIdCache<TiKvAutoIdStore<MockTiKvClient>>, String> {
+fn cache() -> Result<BoundedAutoIdCache<KvAutoIdStore<ScopedMemKvStore>>, String> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
   BoundedAutoIdCache::new(
-    TiKvAutoIdStore::new(engine.kv_backend()),
+    KvAutoIdStore::new(engine.kv_backend()),
     AutoIdCfg::default(),
   )
   .map_err(|e| e.to_string())

@@ -4,15 +4,16 @@ use core::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, SqlType};
+use anydb_engine_spi::PluginScope;
+#[cfg(feature = "pg_abi")]
+use anydb_engine_spi::PluginVolatility;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{AbiScope, CFuncSpec, ControlInstallReq, PgAbiHost, PreparedControlInstall};
 use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR};
 use anydb_pg_proto::{PgResult, pg_error};
-#[cfg(feature = "pg_abi")]
-use anydb_plugin_spi::PluginVolatility;
 use anydb_plugin_spi::{
-  AvailableExtension, InstallExtOpt, InstalledExtension, PluginRegistry, PluginScope, PluginSet,
-  PluginUndoOp, normalize_ext_name,
+  AvailableExtension, InstallExtOpt, InstalledExtension, PluginRegistry, PluginSet, PluginUndoOp,
+  normalize_ext_name,
 };
 use ihash::HashMap;
 

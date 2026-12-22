@@ -1,8 +1,8 @@
 //! Transaction lifecycle, savepoints and routine staging.
 
 use anydb_catalog::CancelReason;
-use anydb_fts::TiKvGinStore;
-use anydb_kv::KvClient;
+use anydb_fts::KvGinStore;
+use anydb_kv_spi::KvStore;
 
 use super::{prelude::*, *};
 
@@ -18,7 +18,7 @@ pub(super) struct PortalExecMeta {
   pub skip_stmt_now: bool,
 }
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   pub(super) async fn release_xact_advisory(&self) {
     let session = self.advisory_session();
     if !self.engine.has_xact_advisory_lock(session) {

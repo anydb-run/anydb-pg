@@ -77,14 +77,14 @@ pub(super) fn validate_attach_bound_row_li(req: AttachBoundReq<'_>) -> PgResult<
   Ok(())
 }
 
-pub(super) struct AttachValidateReq<'a, 'b, B: KvClient> {
+pub(super) struct AttachValidateReq<'a, 'b, B: KvStore + Clone + 'static> {
   pub(super) bridge: Option<&'a BridgeCtx<'b, B>>,
   pub(super) parent_meta: &'a TableMeta,
   pub(super) child_meta: &'a mut TableMeta,
   pub(super) child_row_li: &'a [ChildRowPair],
 }
 
-pub(super) fn validate_attach_child_row_li<B: KvClient>(
+pub(super) fn validate_attach_child_row_li<B: KvStore + Clone + 'static>(
   req: AttachValidateReq<'_, '_, B>,
 ) -> PgResult<()> {
   let AttachValidateReq {
@@ -362,7 +362,7 @@ pub(in super::super) fn validate_unique_index_row_li(
   Ok(())
 }
 
-pub(super) struct AttachIndexReq<'a, B: KvClient> {
+pub(super) struct AttachIndexReq<'a, B: KvStore + Clone + 'static> {
   pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
   pub(super) parent_meta: &'a TableMeta,
@@ -371,7 +371,7 @@ pub(super) struct AttachIndexReq<'a, B: KvClient> {
   pub(super) budget: TimeoutBudget,
 }
 
-pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
+pub(super) async fn backfill_attached_child_index_li<B: KvStore + Clone + 'static>(
   req: AttachIndexReq<'_, B>,
 ) -> PgResult<()> {
   let AttachIndexReq {
@@ -387,7 +387,7 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   let abort_source = AbortSource::new();
   let abort = abort_source.token();
-  let pd = engine.index_pd();
+  let safe_point = engine.safe_point().as_ref();
   let call = DdlCall {
     budget,
     abort: &abort,
@@ -471,7 +471,7 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
             handle_col(&meta_snapshot),
             1_024,
             SafePointReq {
-              pd: &pd,
+              safe_point,
               req: IndexBuildReq {
                 call,
                 gin: &mut host,
@@ -488,7 +488,7 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
             handle_col(&meta_snapshot),
             1_024,
             SafePointReq {
-              pd: &pd,
+              safe_point,
               req: HnswBuildCall {
                 call,
                 target: HnswBuildTarget {
@@ -506,7 +506,10 @@ pub(super) async fn backfill_attached_child_index_li<B: KvClient>(
             child_idx,
             handle_col(&meta_snapshot),
             1_024,
-            SafePointReq { pd: &pd, req: call },
+            SafePointReq {
+              safe_point,
+              req: call,
+            },
           )
           .await
       }

@@ -4,23 +4,30 @@
 use std::{error, rc::Rc, time::Duration};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_catalog::MeshLockWake;
 use anydb_fts::{GinConfig, GinKeySpace};
 use anydb_index::{HANDLE_TAG, KvHnsw};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{KeyRange, KvStore};
 use anydb_partition::PartitionHost;
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, partition_host::EmbedPartitionHost};
+use anydb_pg_engine::{
+  EmbedSqlSession, EngineCtx, auth::auth_lookup, partition_host::EmbedPartitionHost,
+};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
-use hio::{MockRuntime, time::sleep};
+use hio::MockRuntime;
+use hio_exec::sleep;
 use hio_sync::AbortSource;
-use support::SimEngine;
+use probe_store::ProbeStore;
 
+#[path = "support/probe_store.rs"]
+mod probe_store;
 mod support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn exec_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   text: &str,
 ) -> Result<Vec<Vec<Option<Vec<u8>>>>, Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -47,7 +54,7 @@ fn cell_text(row: &[Option<Vec<u8>>], col: usize) -> Option<String> {
 }
 
 async fn scalar(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let rows = exec_sql(session, sql).await?;
@@ -59,18 +66,19 @@ async fn scalar(
   )
 }
 
-fn raw_key_cnt(
+async fn raw_key_cnt(
   engine: &support::MockEngine,
   prefix: &[u8],
 ) -> Result<usize, Box<dyn error::Error>> {
-  let backend = engine.probe().kv.backend();
-  let codec = backend.keyspace();
   let end = anydb_base::strinc(prefix).ok_or("prefix has no successor")?;
-  let packed = codec.pack_range(prefix, &end);
-  let cluster = backend.cluster();
+  let range = KeyRange::forward(prefix.to_vec(), end, 100_000);
   Ok(
-    cluster
-      .scan_range(&packed.start, &packed.end, cluster.tso_one(), 100_000)
+    engine
+      .probe()
+      .kv
+      .backend()
+      .scan(&range, None, None)
+      .await?
       .len(),
   )
 }
@@ -216,8 +224,8 @@ fn partition_shared_gin_hnsw_lifecycle() -> TestResult {
       hnsw_handle_prefix.push(HANDLE_TAG);
       (gin_handle_prefix, hnsw_handle_prefix)
     };
-    assert!(raw_key_cnt(&engine, &gin_handle_prefix)? > 0);
-    assert!(raw_key_cnt(&engine, &hnsw_handle_prefix)? > 0);
+    assert!(raw_key_cnt(&engine, &gin_handle_prefix).await? > 0);
+    assert!(raw_key_cnt(&engine, &hnsw_handle_prefix).await? > 0);
     assert_eq!(
       scalar(
         &mut session,
@@ -237,12 +245,12 @@ fn partition_shared_gin_hnsw_lifecycle() -> TestResult {
 
     exec_sql(&mut session, "ALTER TABLE p08_p DETACH PARTITION p08_c1").await?;
     assert_eq!(
-      raw_key_cnt(&engine, &gin_handle_prefix)?,
+      raw_key_cnt(&engine, &gin_handle_prefix).await?,
       0,
       "detach must delete shared GIN handle rows"
     );
     assert_eq!(
-      raw_key_cnt(&engine, &hnsw_handle_prefix)?,
+      raw_key_cnt(&engine, &hnsw_handle_prefix).await?,
       0,
       "detach must remove shared HNSW handle mappings"
     );
@@ -299,7 +307,7 @@ fn partition_shared_gin_hnsw_lifecycle() -> TestResult {
       prefix.push(0x03);
       prefix
     };
-    assert!(raw_key_cnt(&engine, &p2_gin_handle_prefix)? > 0);
+    assert!(raw_key_cnt(&engine, &p2_gin_handle_prefix).await? > 0);
     assert_eq!(
       scalar(
         &mut session,
@@ -310,7 +318,7 @@ fn partition_shared_gin_hnsw_lifecycle() -> TestResult {
     );
     exec_sql(&mut session, "TRUNCATE p08_c2").await?;
     assert_eq!(
-      raw_key_cnt(&engine, &p2_gin_handle_prefix)?,
+      raw_key_cnt(&engine, &p2_gin_handle_prefix).await?,
       0,
       "truncate must delete shared GIN handle rows"
     );
@@ -564,10 +572,10 @@ fn detach_purge_pages_large_hnsw_children_and_keeps_sibling_rows() -> TestResult
       prefix.push(HANDLE_TAG);
       prefix
     };
-    assert!(raw_key_cnt(&engine, &hnsw_handle_prefix)? > 1_024);
+    assert!(raw_key_cnt(&engine, &hnsw_handle_prefix).await? > 1_024);
     exec_sql(&mut session, "ALTER TABLE p08h DETACH PARTITION p08h_c1").await?;
     assert_eq!(
-      raw_key_cnt(&engine, &hnsw_handle_prefix)?,
+      raw_key_cnt(&engine, &hnsw_handle_prefix).await?,
       700,
       "paged HNSW purge must remove only target-only handle mappings"
     );
@@ -585,10 +593,24 @@ fn partition_host_barrier_expires_lagging_node_lease() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let engine = Rc::new(support::mock_engine(&cfg)?);
-    let peer = Rc::new(engine.clone_node(&cfg)?);
+    let cluster = MockKvCluster::new();
+    let codec = support::resolve_keyspace(&cluster, &cfg)?;
+    let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace_and_wake(
+      store,
+      codec.clone(),
+      &cfg,
+      1,
+      Rc::new(MeshLockWake::new()?),
+    )?);
+    let peer = Rc::new(EngineCtx::from_backend_with_keyspace_and_wake(
+      cluster.scoped(codec.clone()),
+      codec,
+      &cfg,
+      2,
+      Rc::new(MeshLockWake::new()?),
+    )?);
     peer.publish_node_lease(TimeoutBudget::empty()).await?;
-    let cluster = engine.sim_cluster().ok_or("missing mock cluster")?;
     let host = EmbedPartitionHost::new(&engine, 1, 2, 3);
     let barrier = async {
       host
@@ -599,7 +621,7 @@ fn partition_host_barrier_expires_lagging_node_lease() -> TestResult {
     };
     let expire = async {
       sleep(Duration::from_millis(20)).await;
-      cluster.advance_physical_ms(60_001);
+      metric.ts_offset_ms.set(60_001);
       Ok::<(), Box<dyn error::Error>>(())
     };
     let (barrier_res, expire_res) = hio::join(barrier, expire).await;

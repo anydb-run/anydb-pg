@@ -5,16 +5,14 @@ use core::{
   str::{FromStr, from_utf8},
 };
 
-use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, PgLsn};
+use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, PgLsn, quote_ident};
 
 use super::{PgReplSubscriber, PublishedRowFilter, PublishedTable, SlotCreated};
 use crate::{
   error::{Error, Result},
   subscriber::{
     copy::{BinaryCopyParser, CopyBatch, TextCopyParser},
-    decode::{
-      InboundColumn, InboundRelation, InboundSink, error_text, quote_ident, resolve_wire_type, text,
-    },
+    decode::{InboundColumn, InboundRelation, InboundSink, error_text, resolve_wire_type, text},
   },
 };
 

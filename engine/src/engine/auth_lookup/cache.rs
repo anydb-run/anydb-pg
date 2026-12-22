@@ -5,10 +5,11 @@ use core::{
   pin::pin,
   task::Poll,
 };
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, Tso};
-use anydb_kv::{GetReq, KvClient, ReadMode, ScanReq};
+use anydb_catalog::hlc_to_tso_u64;
+use anydb_kv_spi::{KeyRange, KvStore, KvTxn};
 use anydb_org::{
   DbGrant, Error as OrgError, OrgMeta, OrgMetaRow, OrgRole, RoleMember, UserRecord,
   grant_org_prefix, grant_user_prefix, org_key, org_role_key, org_role_main_prefix,
@@ -18,6 +19,7 @@ use anydb_org::{
 use anydb_runtime::{Error as RuntimeError, Result as RuntimeResult};
 use anydb_tuple::PREFIX_LEN;
 use hipstr::LocalHipStr;
+use hlc_clock::HlcTs;
 use ihash::HashSet;
 
 use super::{
@@ -37,8 +39,6 @@ const ROLE_MEMBER_TAG: u8 = b'm';
 const ROLE_MEMBER_REV_TAG: u8 = b'x';
 /// Fixed byte length of a `(org, tag, engine, role, member)` key.
 const ROLE_MEMBER_KEY_LEN: usize = PREFIX_LEN + 8 + 1 + 1 + 8 + 8;
-/// Request source tag attached to `_sys` control-plane auth reads.
-const AUTH_READ_SOURCE: &str = "pg_org_auth";
 /// Maximum keys returned by one control-plane prefix scan.
 const AUTH_SCAN_LIMIT: u32 = u32::MAX;
 
@@ -129,47 +129,40 @@ struct RawRoleEdge {
   raw: Vec<u8>,
 }
 
-async fn scan_sys_prefix<B: KvClient>(
+async fn backend_hlc_ts<B: KvStore + Clone + 'static>(backend: &B, budget: TimeoutBudget) -> RuntimeResult<HlcTs> {
+  let txn = backend.begin(budget.effective_deadline()).await?;
+  let ts = txn.start_ts();
+  let _ = txn.rollback().await;
+  Ok(ts)
+}
+
+async fn scan_sys_prefix<B: KvStore + Clone + 'static>(
   backend: &B,
   prefix: Vec<u8>,
-  ts: u64,
+  ts: HlcTs,
   budget: TimeoutBudget,
 ) -> RuntimeResult<Vec<(Vec<u8>, Vec<u8>)>> {
   let (begin, end_opt) = PrefixRange::new(&prefix).into_bound();
   let end = end_opt.unwrap_or_default();
-  Ok(
-    backend
-      .scan(ScanReq {
-        begin,
-        end,
-        limit: AUTH_SCAN_LIMIT,
-        ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: false,
-        request_source: AUTH_READ_SOURCE.into(),
-        budget,
-        now: Instant::now(),
-      })
-      .await?,
-  )
+  let pair_li = backend
+    .scan(
+      &KeyRange::forward(begin, end, AUTH_SCAN_LIMIT as usize),
+      Some(ts),
+      budget.effective_deadline(),
+    )
+    .await?;
+  Ok(pair_li.into_iter().map(|pair| (pair.key, pair.val)).collect())
 }
 
-async fn get_sys_org_meta<B: KvClient>(
+async fn get_sys_org_meta<B: KvStore + Clone + 'static>(
   backend: &B,
   org_id: OrgId,
-  ts: u64,
+  ts: HlcTs,
   budget: TimeoutBudget,
 ) -> RuntimeResult<Option<OrgMeta>> {
+  let key = org_key(org_id);
   let mut val_li = backend
-    .get(GetReq {
-      key_li: vec![org_key(org_id)],
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some(AUTH_READ_SOURCE.into()),
-    })
+    .batch_get(&[key.as_slice()], Some(ts), budget.effective_deadline())
     .await?;
   match val_li.pop().flatten() {
     Some(raw) => {
@@ -182,11 +175,11 @@ async fn get_sys_org_meta<B: KvClient>(
   }
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Returns the cached `_sys` role and membership snapshot of one org.
   ///
   /// Concurrent cold misses coalesce through `SingleFlight`, and each load
-  /// issues exactly one PD TSO followed by five concurrent `_sys` reads
+  /// issues one snapshot timestamp followed by five concurrent `_sys` reads
   /// scoped to `EngineKind::Pg` roles.
   ///
   /// # Errors
@@ -240,14 +233,15 @@ impl<B: KvClient> EngineCtx<B> {
     }
   }
 
-  /// Loads one org's PG auth snapshot at a single PD TSO with concurrent scans.
+  /// Loads one org's PG auth snapshot at a single snapshot timestamp with concurrent scans.
   async fn load_org_snapshot_once(
     &self,
     org_id: OrgId,
     budget: TimeoutBudget,
   ) -> RuntimeResult<OrgSnapshot> {
     let backend = &self.store.sys_backend;
-    let read_ts = backend.tso().await?;
+    let read_ts = backend_hlc_ts(backend, budget).await?;
+    let read_tso = hlc_to_tso_u64(read_ts).map_err(RuntimeError::from)?;
     let (org_res, role_res, member_res, user_res, grant_res) = join5(
       get_sys_org_meta(backend, org_id, read_ts, budget),
       scan_sys_prefix(
@@ -301,7 +295,7 @@ impl<B: KvClient> EngineCtx<B> {
     grant_li.dedup();
     Ok(OrgSnapshot::from_sys(
       org_meta,
-      Tso::new(read_ts),
+      Tso::new(read_tso),
       role_li,
       role_member_li,
       user_li,
@@ -312,7 +306,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// Loads only the transitive PG role closure granted to `login_role_id`.
   ///
   /// Uses the reverse membership index `(org, 'x', pg, member, role)` at one
-  /// PD TSO so callers verifying a single login never scan unrelated roles.
+  /// snapshot timestamp so callers verifying a single login never scan unrelated roles.
   ///
   /// # Errors
   ///
@@ -324,7 +318,7 @@ impl<B: KvClient> EngineCtx<B> {
     budget: TimeoutBudget,
   ) -> RuntimeResult<HashSet<RoleId>> {
     let backend = &self.store.sys_backend;
-    let read_ts = backend.tso().await?;
+    let read_ts = backend_hlc_ts(backend, budget).await?;
     let (visited, _) = self
       .load_role_closure_at(org_id, login_role_id, read_ts, budget)
       .await?;
@@ -336,7 +330,7 @@ impl<B: KvClient> EngineCtx<B> {
     &self,
     org_id: OrgId,
     login_role_id: RoleId,
-    read_ts: u64,
+    read_ts: HlcTs,
     budget: TimeoutBudget,
   ) -> RuntimeResult<(HashSet<RoleId>, Vec<RoleMember>)> {
     let backend = &self.store.sys_backend;
@@ -383,15 +377,9 @@ impl<B: KvClient> EngineCtx<B> {
       }
     }
     if !missing_key_li.is_empty() {
+      let key_refs: Vec<&[u8]> = missing_key_li.iter().map(Vec::as_slice).collect();
       let val_li = backend
-        .get(GetReq {
-          key_li: missing_key_li,
-          ts: read_ts,
-          mode: ReadMode::Leader,
-          budget,
-          now: Instant::now(),
-          request_source: Some(AUTH_READ_SOURCE.into()),
-        })
+        .batch_get(&key_refs, Some(read_ts), budget.effective_deadline())
         .await?;
       if val_li.len() != missing_idx_li.len() {
         return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
@@ -425,19 +413,16 @@ impl<B: KvClient> EngineCtx<B> {
     budget: TimeoutBudget,
   ) -> RuntimeResult<Option<OrgSnapshot>> {
     let backend = &self.store.sys_backend;
-    let read_ts = backend.tso().await?;
+    let read_ts = backend_hlc_ts(backend, budget).await?;
+    let read_tso = hlc_to_tso_u64(read_ts).map_err(RuntimeError::from)?;
+    let org_k = org_key(org_id);
+    let role_k = org_role_key(org_id, EngineKind::Pg, role_id);
     let val_li = backend
-      .get(GetReq {
-        key_li: vec![
-          org_key(org_id),
-          org_role_key(org_id, EngineKind::Pg, role_id),
-        ],
-        ts: read_ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(AUTH_READ_SOURCE.into()),
-      })
+      .batch_get(
+        &[org_k.as_slice(), role_k.as_slice()],
+        Some(read_ts),
+        budget.effective_deadline(),
+      )
       .await?;
     let org_meta = match val_li.first().and_then(|value| value.as_ref()) {
       Some(raw) => Some(
@@ -466,19 +451,13 @@ impl<B: KvClient> EngineCtx<B> {
     let mut role_li = Vec::with_capacity(extra_id_li.len().saturating_add(1));
     role_li.push(role);
     if !extra_id_li.is_empty() {
-      let key_li = extra_id_li
+      let key_li: Vec<Vec<u8>> = extra_id_li
         .iter()
         .map(|granted| org_role_key(org_id, EngineKind::Pg, *granted))
         .collect();
+      let key_refs: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
       let extra_li = backend
-        .get(GetReq {
-          key_li,
-          ts: read_ts,
-          mode: ReadMode::Leader,
-          budget,
-          now: Instant::now(),
-          request_source: Some(AUTH_READ_SOURCE.into()),
-        })
+        .batch_get(&key_refs, Some(read_ts), budget.effective_deadline())
         .await?;
       for raw in extra_li.into_iter().flatten() {
         let extra = OrgRole::decode(&raw).map_err(|err| RuntimeError::Org(Box::new(err)))?;
@@ -491,15 +470,9 @@ impl<B: KvClient> EngineCtx<B> {
     let mut user_li = Vec::new();
     let mut grant_li = Vec::new();
     if let Some(user_id) = role_li.first().and_then(|login| login.user_id) {
+      let uk = user_key(org_id, user_id);
       let user_val_li = backend
-        .get(GetReq {
-          key_li: vec![user_key(org_id, user_id)],
-          ts: read_ts,
-          mode: ReadMode::Leader,
-          budget,
-          now: Instant::now(),
-          request_source: Some(AUTH_READ_SOURCE.into()),
-        })
+        .batch_get(&[uk.as_slice()], Some(read_ts), budget.effective_deadline())
         .await?;
       if let Some(raw) = user_val_li.into_iter().next().flatten() {
         let user = UserRecord::decode(&raw).map_err(|err| RuntimeError::Org(Box::new(err)))?;
@@ -526,7 +499,7 @@ impl<B: KvClient> EngineCtx<B> {
     }
     Ok(Some(OrgSnapshot::from_sys(
       org_meta,
-      Tso::new(read_ts),
+      Tso::new(read_tso),
       role_li,
       role_member_li,
       user_li,
@@ -771,5 +744,21 @@ impl<B: KvClient> EngineCtx<B> {
     self.inval.org_cache.borrow_mut().invalidate_pg_org(org_id);
     self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
     self.catalog.catalog_snap_cache.evict_org(org_id);
+  }
+
+  /// Checks `_sys` storage directly for whether `role_id` still exists.
+  pub(crate) async fn pg_role_exists(
+    &self,
+    org_id: OrgId,
+    role_id: RoleId,
+    budget: TimeoutBudget,
+  ) -> RuntimeResult<bool> {
+    let key = org_role_key(org_id, EngineKind::Pg, role_id);
+    let backend = &self.store.sys_backend;
+    let read_ts = backend_hlc_ts(backend, budget).await?;
+    let mut val_li = backend
+      .batch_get(&[key.as_slice()], Some(read_ts), budget.effective_deadline())
+      .await?;
+    Ok(val_li.pop().flatten().is_some())
   }
 }

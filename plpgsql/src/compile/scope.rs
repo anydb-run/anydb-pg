@@ -1,7 +1,6 @@
 //! Compile-time bindings, static type categories and the record-field pre-scan.
 
-use anydb_base::{OwnedDatum, SqlType};
-use anydb_pg_err::OidMap;
+use anydb_base::{OidMap, OwnedDatum, SqlType};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 

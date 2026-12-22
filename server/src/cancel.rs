@@ -24,7 +24,7 @@ use anydb_net::{
   PID_NODE_MASK, PID_SEQ_MASK, constant_time_eq, encode_pid,
 };
 use anydb_pg_proto::PROTOCOL_VERSION_3_2;
-use hio::sync::AbortToken;
+use hio_sync::AbortToken;
 use ihash::HashMap;
 
 use crate::{Error, Result, idle_pool::IdlePoolGroup};

@@ -38,7 +38,7 @@ fn full_row(id: i64, v: i64) -> InboundRow {
   }
 }
 
-async fn create_trigger_fixture(session: &mut EmbedSqlSession<MockTiKvClient>) -> TestResult {
+async fn create_trigger_fixture(session: &mut EmbedSqlSession<ScopedMemKvStore>) -> TestResult {
   run_sql(session, "CREATE TABLE rt_rep (id int8 PRIMARY KEY, v int8)").await?;
   run_sql(session, "CREATE TABLE rlog_rep (msg text, rid int8)").await?;
   run_sql(
@@ -86,7 +86,7 @@ async fn create_trigger_fixture(session: &mut EmbedSqlSession<MockTiKvClient>) -
 }
 
 async fn log_names(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
 ) -> Result<String, Box<dyn error::Error>> {
   let row_li = run_sql(
     session,

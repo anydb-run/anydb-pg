@@ -6,7 +6,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{CopyOutStep, ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -18,7 +18,7 @@ use crate::{support, worker};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn new_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+async fn new_session() -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
@@ -30,7 +30,7 @@ async fn new_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error:
 /// Opens one session whose `work_mem` bounds the `COPY FROM STDIN` buffer.
 async fn new_session_work_mem(
   work_mem: usize,
-) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+) -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let cfg = AnyDbConfig {
     work_mem,
     ..AnyDbConfig::default()
@@ -44,7 +44,7 @@ async fn new_session_work_mem(
 }
 
 async fn run(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<(), Box<dyn error::Error>> {
   session
@@ -56,7 +56,7 @@ async fn run(
 
 /// Collects every `COPY TO STDOUT` text frame.
 async fn copy_out(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<String>, Box<dyn error::Error>> {
   let budget = TimeoutBudget::empty();
@@ -89,7 +89,7 @@ async fn copy_out(
 
 /// Collects every `COPY TO STDOUT` binary frame.
 async fn copy_out_binary(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<u8>, Box<dyn error::Error>> {
   let budget = TimeoutBudget::empty();
@@ -202,6 +202,8 @@ fn copy_to_csv_uses_rfc_4180_quoting() -> TestResult {
       )
       .await?;
       let frame_li = copy_out(&mut session, "COPY cp_csv TO STDOUT WITH (FORMAT csv)").await?;
+      assert_eq!(frame_li.len(), 4);
+      assert!(frame_li.iter().any(|frame| frame == "4,\"x\ny\"\n"));
       let body = frame_li.concat();
       assert!(body.contains("1,plain\n"));
       assert!(body.contains("2,\"a,b\"\n"));
@@ -334,7 +336,7 @@ fn copy_rejects_multibyte_delimiter_and_unknown_format() -> TestResult {
 
 /// Runs one `COPY FROM STDIN` statement over a fixed payload.
 async fn copy_in(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
   payload: &[u8],
 ) -> Result<u64, Box<dyn error::Error>> {
@@ -355,7 +357,7 @@ async fn copy_in(
 
 /// Renders every cell of one query as text.
 async fn select_row_li(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<Vec<String>>, Box<dyn error::Error>> {
   let out = session
@@ -454,6 +456,37 @@ fn copy_text_decodes_hex_and_octal_escapes() -> TestResult {
       assert_eq!(row_cnt, 1);
       let row_li = select_row_li(&mut session, "SELECT v FROM cp_esc").await?;
       assert_eq!(row_li, vec![vec![String::from("AA")]]);
+      Ok::<(), Box<dyn error::Error>>(())
+    })
+    .map_err(|err| err.to_string())?;
+    Ok(())
+  })
+}
+
+#[test]
+fn copy_end_marker_stops_current_and_later_chunks() -> TestResult {
+  on_worker(|| {
+    let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+    rt.block_on(async {
+      let mut session = new_session().await?;
+      run(&mut session, "CREATE TABLE cp_stop (v int)").await?;
+      let budget = TimeoutBudget::empty();
+      let abort = AbortSource::new();
+      let token = abort.token();
+      session
+        .execute_simple("COPY cp_stop FROM STDIN", budget, &token)
+        .await
+        .map_err(diag)?;
+      for part in [b"1\n\\".as_slice(), b".\n2\n", b"3\n"] {
+        session
+          .copy_in_data(part, budget, &token)
+          .await
+          .map_err(diag)?;
+      }
+      assert_eq!(
+        session.copy_in_finish(budget, &token).await.map_err(diag)?,
+        1
+      );
       Ok::<(), Box<dyn error::Error>>(())
     })
     .map_err(|err| err.to_string())?;

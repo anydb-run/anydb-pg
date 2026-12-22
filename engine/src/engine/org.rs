@@ -1,20 +1,20 @@
 //! Org, role, database and usage administration.
 
-use anydb_admin_core::TiKvAdminPlane;
+use anydb_admin_core::KvAdminPlane;
 use anydb_org::{DEFAULT_ORG, seed_org_id};
 
 use super::*;
 use crate::{repl::EmbedReplSlotView, sql::pinned, tier2::view_trigger_rel_id};
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Opens the static `<prefix>_sys` control plane shared across engines.
   ///
   /// The platform organization is the bootstrapped default org, matching the
   /// ledger and bootstrap paths. PostgreSQL is the only data-plane engine this
   /// crate owns, so its backend is registered for usage gap recovery.
   #[must_use]
-  pub fn admin_plane(&self) -> TiKvAdminPlane<B> {
-    TiKvAdminPlane::new(
+  pub fn admin_plane(&self) -> KvAdminPlane<B> {
+    KvAdminPlane::new(
       self.store.sys_backend.clone(),
       seed_org_id(DEFAULT_ORG),
       DEFAULT_ORG,
@@ -26,7 +26,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// Whether `login` is frozen inside `org_id`.
   ///
   /// Warm lookups hit the per-core `org_cache` fenced by the admin plane's
-  /// local generation, performing zero TiKV reads and zero PD TSOs.
+  /// local generation, performing zero KV reads.
   ///
   /// # Errors
   ///
@@ -37,7 +37,7 @@ impl<B: KvClient> EngineCtx<B> {
     login: &str,
     budget: TimeoutBudget,
   ) -> Result<bool> {
-    let observed_gen = TiKvAdminPlane::<B>::frozen_gen();
+    let observed_gen = KvAdminPlane::<B>::frozen_gen();
     if let Some(frozen) = self
       .inval
       .org_cache
@@ -55,7 +55,7 @@ impl<B: KvClient> EngineCtx<B> {
         anydb_admin_core::Error::Kv(err) => err.into(),
         other => anydb_runtime::Error::Runtime(Box::new(other.to_string())),
       })?;
-    let cur_gen = TiKvAdminPlane::<B>::frozen_gen();
+    let cur_gen = KvAdminPlane::<B>::frozen_gen();
     let cache = self.inval.org_cache.borrow();
     if !cache.insert_frozen_if_fresh(org_id, login, frozen, observed_gen, cur_gen)
       && let Some(fresh) = cache.get_frozen(org_id, login, cur_gen)
@@ -68,7 +68,7 @@ impl<B: KvClient> EngineCtx<B> {
   /// Updates the cached frozen-account state from the ordered CDC stream.
   #[inline]
   pub(crate) fn set_account_frozen_cached(&self, org_id: OrgId, login: &str, frozen: bool) {
-    let cur_gen = TiKvAdminPlane::<B>::frozen_gen();
+    let cur_gen = KvAdminPlane::<B>::frozen_gen();
     self
       .inval
       .org_cache
@@ -393,8 +393,8 @@ impl<B: KvClient> EngineCtx<B> {
   /// # Errors
   ///
   /// Returns a configuration failure when no KV backend is reachable.
-  pub fn usage_store(&self) -> Result<TiKvUsageStore<B>> {
-    Ok(TiKvUsageStore::new(self.sys_kv_backend()).with_engine(EngineKind::Pg, self.kv_backend()))
+  pub fn usage_store(&self) -> Result<KvUsageStore<B>> {
+    Ok(KvUsageStore::new(self.sys_kv_backend()).with_engine(EngineKind::Pg, self.kv_backend()))
   }
 
   /// Installs the invalidation producer forwarding local DDL updates to the Infra core.
@@ -409,12 +409,12 @@ impl<B: KvClient> EngineCtx<B> {
     plane_li.push(Rc::downgrade(plane));
   }
 
-  /// Builds the TiKV-backed org control-plane store of this core.
+  /// Builds the KV-backed org control-plane store of this core.
   /// # Errors
   ///
   /// Returns a configuration failure when no KV backend is reachable.
   pub fn org_store(&self) -> Result<EmbedOrgStore<B>> {
-    Ok(TiKvOrgStore::with_meta_usage(
+    Ok(OrgStore::with_meta_usage(
       self.store.sys_backend.clone(),
       self.runtime.meta_usage.clone(),
     ))

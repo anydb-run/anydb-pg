@@ -3,13 +3,12 @@
 use core::{cell::RefCell, str::from_utf8};
 use std::{rc::Rc, time::Duration};
 
-use anydb_net::{Shutdown, TlsMode};
+use anydb_net::Shutdown;
 use anydb_pg_proto::{BeMessage, ClientExchange, FeMessage, SaslInitialResponse, SaslResponse};
 use anydb_pg_server::Server;
-use hio::{
-  join,
-  time::{sleep, timeout, try_set_wall_clock_us},
-};
+use hio::join;
+use hio_conn::TlsMode;
+use hio_exec::{sleep, timeout, try_set_wall_clock_us};
 use support::{
   ORG, PASSWORD, USER,
   auth::{AuthProbe, MockAuth},

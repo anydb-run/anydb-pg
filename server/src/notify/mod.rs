@@ -18,6 +18,7 @@ use core::{future::Future, str::from_utf8};
 
 use anydb_base::{DatabaseId, KeyBound, KeyRange, OrgId, strinc, tso_physical_ms};
 use anydb_catalog::SYS_NOTIFY_LOG;
+use anydb_kv_spi::KvStore;
 use anydb_store::SqlTxn;
 use anydb_tuple::{PREFIX_LEN, SIGN_MARK, TABLE_PREFIX};
 use hipstr::LocalHipStr;
@@ -460,7 +461,7 @@ pub trait NotifyLogWrite {
   fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()>;
 }
 
-impl NotifyLogWrite for SqlTxn {
+impl<B: KvStore> NotifyLogWrite for SqlTxn<B> {
   fn put(&mut self, key: &[u8], value: &[u8]) -> Result<()> {
     SqlTxn::put(self, key, value).map_err(Error::from)
   }
@@ -480,7 +481,7 @@ pub trait NotifyLogStore {
   fn delete(&mut self, key: &[u8]) -> impl Future<Output = Result<()>>;
 }
 
-impl NotifyLogStore for SqlTxn {
+impl<B: KvStore> NotifyLogStore for SqlTxn<B> {
   async fn scan(&mut self, begin: &[u8], end: &[u8], limit: u32) -> Result<Vec<KvPair>> {
     SqlTxn::scan(self, begin, end, limit)
       .await

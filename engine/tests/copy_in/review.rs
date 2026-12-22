@@ -15,7 +15,7 @@ fn push_binary_null_row(buf: &mut Vec<u8>, col_cnt: usize) {
 async fn finish_error(
   session: &mut Session,
   why: &str,
-) -> Result<Box<anydb_pg_err::PgDiag>, TestError> {
+) -> Result<Box<anydb_base::PgDiag>, TestError> {
   let budget = TimeoutBudget::empty();
   let token = AbortSource::new();
   match session.copy_in_finish(budget, &token.token()).await {
@@ -29,7 +29,7 @@ async fn data_or_finish_error(
   session: &mut Session,
   payload: &[u8],
   why: &str,
-) -> Result<Box<anydb_pg_err::PgDiag>, TestError> {
+) -> Result<Box<anydb_base::PgDiag>, TestError> {
   let budget = TimeoutBudget::empty();
   let token = AbortSource::new();
   match session.copy_in_data(payload, budget, &token.token()).await {

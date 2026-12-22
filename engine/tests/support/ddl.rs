@@ -1,7 +1,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, OrgId};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 
@@ -9,8 +9,8 @@ use crate::support;
 
 pub(super) async fn new_session() -> Result<
   (
-    Rc<EngineCtx<MockTiKvClient>>,
-    EmbedSqlSession<MockTiKvClient>,
+    Rc<EngineCtx<ScopedMemKvStore>>,
+    EmbedSqlSession<ScopedMemKvStore>,
     OrgId,
     DatabaseId,
   ),

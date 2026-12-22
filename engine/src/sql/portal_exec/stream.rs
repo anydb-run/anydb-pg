@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Stores one pulled streaming batch into `self`'s flat output buffers and `PortalCache`.
   fn build_stream_cache(
     &mut self,

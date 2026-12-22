@@ -11,7 +11,7 @@ use anydb_partition::{
 };
 use anydb_plan::{
   ForeignKey, PolicyMeta,
-  rls::{PolicyCmd, RlsExpr, RlsPolicy, RlsPred},
+  rls::{RlsExpr, RlsPolicy, RlsPred},
 };
 use anydb_runtime::Result;
 use anydb_sql_ir::PolicyCommand;
@@ -160,11 +160,11 @@ pub(crate) fn encode_rls_policy(w: &mut Vec<u8>, policy: &RlsPolicy) {
   put_u64(w, policy.id);
   put_u64(w, policy.table_id);
   w.push(match policy.cmd {
-    PolicyCmd::All => 0,
-    PolicyCmd::Select => 1,
-    PolicyCmd::Insert => 2,
-    PolicyCmd::Update => 3,
-    PolicyCmd::Delete => 4,
+    PolicyCommand::All => 0,
+    PolicyCommand::Select => 1,
+    PolicyCommand::Insert => 2,
+    PolicyCommand::Update => 3,
+    PolicyCommand::Delete => 4,
   });
   put_bool(w, policy.is_permissive);
   put_len(w, policy.role_li.len());
@@ -180,11 +180,11 @@ pub(crate) fn decode_rls_policy(r: &mut Reader<'_>) -> Result<RlsPolicy> {
   let id = r.u64()?;
   let table_id = r.u64()?;
   let cmd = match r.u8()? {
-    0 => PolicyCmd::All,
-    1 => PolicyCmd::Select,
-    2 => PolicyCmd::Insert,
-    3 => PolicyCmd::Update,
-    4 => PolicyCmd::Delete,
+    0 => PolicyCommand::All,
+    1 => PolicyCommand::Select,
+    2 => PolicyCommand::Insert,
+    3 => PolicyCommand::Update,
+    4 => PolicyCommand::Delete,
     _ => return Err(corrupt("invalid rls cmd")),
   };
   let is_permissive = r.bool()?;

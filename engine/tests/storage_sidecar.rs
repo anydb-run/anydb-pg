@@ -2,6 +2,8 @@
 
 #[path = "storage_sidecar/reconcile.rs"]
 mod reconcile;
+#[path = "support/probe_store.rs"]
+mod probe_store;
 mod support;
 
 use std::{error, rc::Rc};
@@ -9,9 +11,9 @@ use std::{error, rc::Rc};
 use anydb_base::{DatabaseId, OrgId, RawUsageDelta, TimeoutBudget, TimeoutCeiling, UserId, strinc};
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_index::index_prefix;
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KeyRange as SpiKeyRange, KvStore};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
 #[cfg(feature = "pgvector")]
@@ -19,14 +21,16 @@ use anydb_store::row_prefix;
 use anydb_store::{SqlTxn, SqlTxnCfg, sidecar_object_byte};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use probe_store::{ProbeMetric, ProbeStore};
 
 type TestError = Box<dyn error::Error>;
 type TestResult = Result<(), TestError>;
 type RawRow = (Vec<u8>, Vec<u8>);
 type IndexTarget = (TableMeta, IndexMeta, Vec<u8>);
-type EngineParts = (Rc<support::MockEngine>, MockCluster, KeyspaceCodec);
+type SidecarEngine = EngineCtx<ProbeStore>;
+type EngineParts = (Rc<SidecarEngine>, Rc<ProbeMetric>);
 
-async fn run_sql(session: &mut EmbedSqlSession<MockTiKvClient>, stmt: &str) -> TestResult {
+async fn run_sql(session: &mut EmbedSqlSession<ProbeStore>, stmt: &str) -> TestResult {
   session
     .execute_simple(stmt, TimeoutBudget::empty(), &AbortSource::new().token())
     .await
@@ -34,31 +38,29 @@ async fn run_sql(session: &mut EmbedSqlSession<MockTiKvClient>, stmt: &str) -> T
     .map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 
-fn scan_raw(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u8]) -> Vec<RawRow> {
+async fn scan_raw(engine: &SidecarEngine, prefix: &[u8]) -> Vec<RawRow> {
   let Some(end) = strinc(prefix) else {
     return Vec::new();
   };
-  let packed = codec.pack_range(prefix, &end);
-  cluster
-    .scan_range(&packed.start, &packed.end, cluster.tso_one(), 100_000)
+  engine
+    .kv_backend()
+    .inner
+    .scan(&SpiKeyRange::forward(prefix, end, 100_000), None, None)
+    .await
+    .unwrap_or_default()
     .into_iter()
-    .filter_map(|(key, value)| {
-      codec
-        .strip_key(&key)
-        .ok()
-        .map(|logical| (logical.to_vec(), value))
-    })
+    .map(|pair| (pair.key, pair.val))
     .collect()
 }
 
-fn assert_no_owner_keys(cluster: &MockCluster, codec: &KeyspaceCodec) {
+async fn assert_no_owner_keys(engine: &SidecarEngine) {
   assert!(
-    scan_raw(cluster, codec, b"u").is_empty(),
+    scan_raw(engine, b"u").await.is_empty(),
     "zero b'u' owner or marker keys may be persisted"
   );
 }
 
-fn storage_balance(engine: &support::MockEngine, org_id: OrgId, db_id: DatabaseId) -> i128 {
+fn storage_balance(engine: &SidecarEngine, org_id: OrgId, db_id: DatabaseId) -> i128 {
   i128::from(engine.committed_usage(org_id, db_id).storage_byte_delta)
 }
 
@@ -67,7 +69,7 @@ fn apply_delta(balance: &mut i128, delta: &RawUsageDelta) {
 }
 
 fn table_and_index(
-  engine: &Rc<support::MockEngine>,
+  engine: &Rc<SidecarEngine>,
   org_id: anydb_base::OrgId,
   db_id: anydb_base::DatabaseId,
   table_name: &str,
@@ -92,7 +94,7 @@ fn table_and_index(
 }
 
 fn view_table_and_index(
-  engine: &Rc<support::MockEngine>,
+  engine: &Rc<SidecarEngine>,
   org_id: anydb_base::OrgId,
   db_id: anydb_base::DatabaseId,
   view_name: &str,
@@ -122,24 +124,26 @@ fn view_table_and_index(
 }
 
 fn engine_and_cluster(cfg: &AnyDbConfig) -> Result<EngineParts, TestError> {
-  let (engine, cluster) = support::engine_parts(cfg).map_err(|err| err.to_string())?;
+  let cluster = MockKvCluster::new();
   let codec = support::resolve_keyspace(&cluster, cfg).map_err(|err| err.to_string())?;
-  Ok((Rc::new(engine), cluster, codec))
+  let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+  let engine = EngineCtx::from_backend_with_keyspace(store, codec, cfg)
+    .map_err(|err| err.to_string())?;
+  Ok((Rc::new(engine), metric))
 }
 
 #[cfg(feature = "pgvector")]
-fn prefix_byte(cluster: &MockCluster, codec: &KeyspaceCodec, prefix: &[u8]) -> u64 {
-  scan_raw(cluster, codec, prefix)
+async fn prefix_byte(engine: &SidecarEngine, prefix: &[u8]) -> u64 {
+  scan_raw(engine, prefix)
+    .await
     .iter()
     .map(|(key, value)| sidecar_object_byte(key, value))
     .sum()
 }
 
 #[cfg(feature = "pgvector")]
-fn table_physical_byte(
-  engine: &Rc<support::MockEngine>,
-  cluster: &MockCluster,
-  codec: &KeyspaceCodec,
+async fn table_physical_byte(
+  engine: &Rc<SidecarEngine>,
   org_id: OrgId,
   db_id: DatabaseId,
   table_name: &str,
@@ -152,24 +156,22 @@ fn table_physical_byte(
     .ok_or("table not resident")?
     .meta
     .clone();
-  let mut total = prefix_byte(cluster, codec, &row_prefix(meta.phys_table_id));
+  let mut total = prefix_byte(engine, &row_prefix(meta.phys_table_id)).await;
   for index in &meta.index_li {
     let prefix = index_prefix(meta.phys_table_id, index.index_id).map_err(|err| err.to_string())?;
-    total = total.saturating_add(prefix_byte(cluster, codec, &prefix));
+    total = total.saturating_add(prefix_byte(engine, &prefix).await);
   }
   Ok(total)
 }
 
 #[cfg(feature = "pgvector")]
-fn assert_physical_closed(
-  engine: &Rc<support::MockEngine>,
-  cluster: &MockCluster,
-  codec: &KeyspaceCodec,
+async fn assert_physical_closed(
+  engine: &Rc<SidecarEngine>,
   org_id: OrgId,
   db_id: DatabaseId,
   table_name: &str,
 ) -> TestResult {
-  let expected = table_physical_byte(engine, cluster, codec, org_id, db_id, table_name)?;
+  let expected = table_physical_byte(engine, org_id, db_id, table_name).await?;
   let balance = storage_balance(engine, org_id, db_id);
   assert_eq!(
     balance,
@@ -181,9 +183,9 @@ fn assert_physical_closed(
 }
 
 async fn commit_sidecar(
-  engine: &support::MockEngine,
+  engine: &SidecarEngine,
   owner: u64,
-  prefix: &[u8],
+  _prefix: &[u8],
   key: &[u8],
   value: Option<&[u8]>,
 ) -> Result<RawUsageDelta, TestError> {
@@ -193,7 +195,8 @@ async fn commit_sidecar(
   let mut txn = SqlTxn::begin(engine.kv_backend(), cfg)
     .await
     .map_err(|err| err.to_string())?;
-  txn.track_sidecar_prefix(prefix);
+  let before = txn.get(key).await.map_err(|err| err.to_string())?;
+  txn.record_sidecar_object(key, before.as_deref(), value);
   match value {
     Some(value) => txn.put(key, value).map_err(|err| err.to_string())?,
     None => txn.delete(key).map_err(|err| err.to_string())?,
@@ -206,7 +209,7 @@ async fn commit_sidecar(
 fn shared_sidecar_row_tracks_db_delta_and_closes_on_delete() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
+    let (engine, _metric) = engine_and_cluster(&cfg)?;
     let (org, db, role) = engine
       .seed(
         "sidecar_shared",
@@ -251,8 +254,9 @@ fn shared_sidecar_row_tracks_db_delta_and_closes_on_delete() -> TestResult {
     )
     .await
     .map_err(|err| err.to_string())?;
-    rolled.track_sidecar_prefix(&prefix);
+    let before_rolled = rolled.get(&key).await.map_err(|err| err.to_string())?;
     rolled.savepoint("sp").map_err(|err| err.to_string())?;
+    rolled.record_sidecar_object(&key, before_rolled.as_deref(), Some(b"rolled"));
     rolled.put(&key, b"rolled").map_err(|err| err.to_string())?;
     rolled
       .rollback_to_savepoint("sp")
@@ -270,7 +274,7 @@ fn shared_sidecar_row_tracks_db_delta_and_closes_on_delete() -> TestResult {
     let removed = commit_sidecar(&engine, 103, &prefix, &key, None).await?;
     apply_delta(&mut balance, &removed);
     assert_eq!(balance, 0);
-    assert_no_owner_keys(&cluster, &codec);
+    assert_no_owner_keys(&engine).await;
     Ok(())
   }))
 }
@@ -279,7 +283,7 @@ fn shared_sidecar_row_tracks_db_delta_and_closes_on_delete() -> TestResult {
 fn gin_sidecar_delta_matches_persisted_rows_and_closes_on_drop() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
+    let (engine, _metric) = engine_and_cluster(&cfg)?;
     let (org, db, role) = engine
       .seed(
         "sidecar_gin",
@@ -346,7 +350,7 @@ fn gin_sidecar_delta_matches_persisted_rows_and_closes_on_drop() -> TestResult {
       0,
       "dropping the table closes db balance to zero"
     );
-    assert_no_owner_keys(&cluster, &codec);
+    assert_no_owner_keys(&engine).await;
     Ok(())
   }))
 }
@@ -355,7 +359,7 @@ fn gin_sidecar_delta_matches_persisted_rows_and_closes_on_drop() -> TestResult {
 fn gin_backfill_and_rebuild_balance_to_zero_on_drop() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
+    let (engine, _metric) = engine_and_cluster(&cfg)?;
     let (org, db, role) = engine
       .seed(
         "sidecar_gin_bf",
@@ -391,7 +395,7 @@ fn gin_backfill_and_rebuild_balance_to_zero_on_drop() -> TestResult {
       0,
       "index rebuild and drop close db balance to zero"
     );
-    assert_no_owner_keys(&cluster, &codec);
+    assert_no_owner_keys(&engine).await;
     Ok(())
   }))
 }
@@ -400,7 +404,7 @@ fn gin_backfill_and_rebuild_balance_to_zero_on_drop() -> TestResult {
 fn gin_matview_refresh_balances_to_zero_on_drop() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
+    let (engine, _metric) = engine_and_cluster(&cfg)?;
     let (org, db, role) = engine
       .seed(
         "sidecar_gin_mv",
@@ -441,7 +445,7 @@ fn gin_matview_refresh_balances_to_zero_on_drop() -> TestResult {
       0,
       "matview refresh and drop close db balance to zero"
     );
-    assert_no_owner_keys(&cluster, &codec);
+    assert_no_owner_keys(&engine).await;
     Ok(())
   }))
 }
@@ -451,7 +455,7 @@ fn gin_matview_refresh_balances_to_zero_on_drop() -> TestResult {
 fn hnsw_mutations_balance_to_zero_on_drop() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
+    let (engine, _metric) = engine_and_cluster(&cfg)?;
     let (org, db, role) = engine
       .seed(
         "sidecar_hnsw",
@@ -499,7 +503,7 @@ fn hnsw_mutations_balance_to_zero_on_drop() -> TestResult {
       0,
       "dropping the table closes hnsw db balance to zero"
     );
-    assert_no_owner_keys(&cluster, &codec);
+    assert_no_owner_keys(&engine).await;
     Ok(())
   }))
 }
@@ -509,7 +513,7 @@ fn hnsw_mutations_balance_to_zero_on_drop() -> TestResult {
 fn hnsw_backfill_rebuild_and_matview_refresh_balance_to_zero() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
+    let (engine, _metric) = engine_and_cluster(&cfg)?;
     let (org, db, role) = engine
       .seed(
         "sidecar_hnsw_bf",
@@ -561,7 +565,7 @@ fn hnsw_backfill_rebuild_and_matview_refresh_balance_to_zero() -> TestResult {
       0,
       "hnsw rebuild, refresh and drop close to zero"
     );
-    assert_no_owner_keys(&cluster, &codec);
+    assert_no_owner_keys(&engine).await;
     Ok(())
   }))
 }
@@ -571,7 +575,7 @@ fn hnsw_backfill_rebuild_and_matview_refresh_balance_to_zero() -> TestResult {
 fn hnsw_graph_rows_close_data_byte_across_dml_truncate_and_drop() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
+    let (engine, _metric) = engine_and_cluster(&cfg)?;
     let (org, db, role) = engine
       .seed(
         "hnsw_ledger",
@@ -603,71 +607,36 @@ fn hnsw_graph_rows_close_data_byte_across_dml_truncate_and_drop() -> TestResult 
       "hnsw_ledger",
       "hnsw_ledger_emb",
     )?;
-    let index_byte: u64 = prefix_byte(&cluster, &codec, &prefix);
+    let index_byte: u64 = prefix_byte(&engine, &prefix).await;
     assert!(
       index_byte > 0,
       "HNSW graph rows must be persisted after flush"
     );
-    assert_physical_closed(
-      &engine,
-      &cluster,
-      &codec,
-      org.org_id,
-      db.db_id,
-      "hnsw_ledger",
-    )?;
+    assert_physical_closed(&engine, org.org_id, db.db_id, "hnsw_ledger").await?;
     run_sql(
       &mut session,
       "UPDATE hnsw_ledger SET emb = '[0,1,0]' WHERE id = 1",
     )
     .await?;
-    assert_physical_closed(
-      &engine,
-      &cluster,
-      &codec,
-      org.org_id,
-      db.db_id,
-      "hnsw_ledger",
-    )?;
+    assert_physical_closed(&engine, org.org_id, db.db_id, "hnsw_ledger").await?;
     run_sql(
       &mut session,
       "INSERT INTO hnsw_ledger VALUES (2, '[0,0,1]')",
     )
     .await?;
     run_sql(&mut session, "DELETE FROM hnsw_ledger WHERE id = 2").await?;
-    assert_physical_closed(
-      &engine,
-      &cluster,
-      &codec,
-      org.org_id,
-      db.db_id,
-      "hnsw_ledger",
-    )?;
+    assert_physical_closed(&engine, org.org_id, db.db_id, "hnsw_ledger").await?;
     run_sql(&mut session, "TRUNCATE hnsw_ledger").await?;
-    assert_physical_closed(
-      &engine,
-      &cluster,
-      &codec,
-      org.org_id,
-      db.db_id,
-      "hnsw_ledger",
-    )?;
+    assert_physical_closed(&engine, org.org_id, db.db_id, "hnsw_ledger").await?;
     run_sql(
       &mut session,
       "INSERT INTO hnsw_ledger VALUES (3, '[1,1,0]')",
     )
     .await?;
-    assert_physical_closed(
-      &engine,
-      &cluster,
-      &codec,
-      org.org_id,
-      db.db_id,
-      "hnsw_ledger",
-    )?;
+    assert_physical_closed(&engine, org.org_id, db.db_id, "hnsw_ledger").await?;
     run_sql(&mut session, "DROP TABLE hnsw_ledger").await?;
     assert_eq!(storage_balance(&engine, org.org_id, db.db_id), 0);
-    assert_no_owner_keys(&cluster, &codec);
+    assert_no_owner_keys(&engine).await;
     Ok(())
   }))
 }

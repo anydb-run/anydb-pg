@@ -5,7 +5,7 @@ use std::{rc::Rc, str::from_utf8};
 
 use anydb_base::{EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -27,7 +27,7 @@ where
 }
 
 async fn query_row_li(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   query: &str,
 ) -> Result<Vec<RawRow>, String> {
   let abort = AbortSource::new();
@@ -64,7 +64,7 @@ fn cell_str(row_li: &[RawRow], row: usize, col: usize) -> Option<String> {
 }
 
 async fn login_check(
-  auth: &PgOrgAuth<MockTiKvClient>,
+  auth: &PgOrgAuth<ScopedMemKvStore>,
   org: &str,
   role: &str,
   db: &str,

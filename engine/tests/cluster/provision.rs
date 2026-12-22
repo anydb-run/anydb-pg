@@ -3,16 +3,16 @@ use std::{cell::Cell, error};
 
 use anydb_base::{AuthCredential, DatabaseId, EngineKind, KeyspaceId, SchemaId, TimeoutBudget};
 use anydb_catalog::{Catalog, MetaKind, MetaObjectKey};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_org::{
-  DbEngine, DbInstall, DbRequest, Error, InstallFuture, Result as OrgResult, TiKvOrgStore,
+  DbEngine, DbInstall, DbRequest, Error, InstallFuture, OrgStore, Result as OrgResult,
 };
 use anydb_pg_engine::engine::PgProvision;
 use anydb_pg_proto::{SCRAM_DEFAULT_ITERATION, ServerSecret};
 use hio::MockRuntime;
 
 struct Interrupted<'a>(
-  &'a PgProvision<MockTiKvClient>,
+  &'a PgProvision<ScopedMemKvStore>,
   Option<&'a Cell<Option<DatabaseId>>>,
 );
 
@@ -65,11 +65,12 @@ impl DbEngine for FakeValkey {
 fn recover_without_reviving_a_revoked_login_or_deleted_database()
 -> Result<(), Box<dyn error::Error>> {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.add_keyspace("pg");
-    let sys = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let pg = MockTiKvClient::new(cluster.clone(), cluster.codec("pg")?);
-    let store = TiKvOrgStore::new(sys);
+    let cluster = MockKvCluster::new();
+    let anydb_ks = cluster.register_keyspace("anydb")?;
+    let pg_ks = cluster.register_keyspace("pg")?;
+    let sys = cluster.scoped(anydb_ks);
+    let pg = cluster.scoped(pg_ks);
+    let store = OrgStore::new(sys);
     let engine = PgProvision::new(pg.clone(), KeyspaceId::new(3).expect("valid keyspace"));
     let budget = TimeoutBudget::empty();
     let req = DbRequest {
@@ -211,11 +212,12 @@ fn recover_without_reviving_a_revoked_login_or_deleted_database()
 fn provision_is_isolated_from_same_name_valkey_database_and_seeds_strict_acl()
 -> Result<(), Box<dyn error::Error>> {
   MockRuntime::new()?.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.add_keyspace("pg");
-    let sys = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let pg = MockTiKvClient::new(cluster.clone(), cluster.codec("pg")?);
-    let store = TiKvOrgStore::new(sys);
+    let cluster = MockKvCluster::new();
+    let anydb_ks = cluster.register_keyspace("anydb")?;
+    let pg_ks = cluster.register_keyspace("pg")?;
+    let sys = cluster.scoped(anydb_ks);
+    let pg = cluster.scoped(pg_ks);
+    let store = OrgStore::new(sys);
     let engine = PgProvision::new(pg.clone(), KeyspaceId::new(3).expect("valid keyspace"));
     let budget = TimeoutBudget::empty();
     let req = DbRequest {

@@ -4,7 +4,7 @@ use std::rc::Rc;
 
 use anydb_autoid::AutoIdKey;
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSet, PluginSpec};
 use anydb_runtime::AnyDbConfig;
@@ -51,7 +51,7 @@ fn fault_set() -> PluginSet {
 }
 
 fn independent_key(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
   name: &str,

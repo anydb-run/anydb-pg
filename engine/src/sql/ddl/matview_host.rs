@@ -1,4 +1,4 @@
-//! `anydb_ddl::MatViewHost` implementation backed by `EngineCtx` and TiKV.
+//! `anydb_ddl::MatViewHost` implementation backed by `EngineCtx` and KV store.
 
 use std::{
   cell::Cell,
@@ -10,7 +10,8 @@ use anydb_base::{
   SchemaId, TimeoutBudget, UserId, strinc,
 };
 use anydb_catalog::{
-  Error, MetaKind, TableKey, TableMeta, commit_mutation_li_at, gc_task_open_key, meta_object_key,
+  CatalogMutation, Error, MetaKind, TableKey, TableMeta, commit_txn_mutations, gc_task_open_key,
+  meta_object_key, tso_to_hlc_u64,
 };
 use anydb_ddl::{
   DiffOutcome, DiffReq, Error as DdlError, GcQueue, GcTask, MatViewHost, Result as DdlResult,
@@ -18,11 +19,9 @@ use anydb_ddl::{
 };
 use anydb_engine_spi::{DestroyHost, SessionIdentity};
 use anydb_index::{Handle, IndexEntry, IndexSpec, index_prefix};
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode, ScanReq};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::{KeyRange, KvStore, WriteCond};
 use anydb_runtime::Error as EmbedError;
 use anydb_store::{TableStore, decode_canonical_row, encode_canonical_row};
-use hipstr::LocalHipStr;
 
 use super::{compile_index_spec, context::KeyPair};
 use crate::{
@@ -63,7 +62,7 @@ fn embed_to_ddl(err: EmbedError, view_id: u64, expected_epoch: u64) -> DdlError 
 }
 
 /// Embedded materialized-view refresh host bound to one view and engine core.
-pub(super) struct EmbedMatViewHost<'a, B: KvClient> {
+pub(super) struct EmbedMatViewHost<'a, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -78,7 +77,7 @@ pub(super) struct EmbedMatViewHost<'a, B: KvClient> {
   auth: SessionIdentity,
 }
 
-impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
+impl<'a, B: KvStore + Clone + 'static> EmbedMatViewHost<'a, B> {
   pub(super) fn new(
     engine: &'a EngineCtx<B>,
     entry: &ViewEntry,
@@ -205,19 +204,18 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
       phys_table_id,
       range_li,
     );
-    task.stamp_keyspace(backend.keyspace(), KeyspaceSlot::Engine(EngineKind::Pg));
+    task.stamp_keyspace(
+      &self.engine.store.keyspace,
+      KeyspaceSlot::Engine(EngineKind::Pg),
+    );
     let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
     let mutation_li =
-      vec![MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist)];
-    let commit_ts = commit_mutation_li_at(
-      &backend,
-      start_ts,
-      mutation_li,
-      &gc_key,
-      budget,
-      "internal_ddl",
-    )
-    .await?;
+      vec![CatalogMutation::put(&gc_key, &task.encode()?).with_cond(WriteCond::IfAbsent)];
+    let deadline = budget.effective_deadline();
+    let txn = backend.begin(deadline).await?;
+    let commit_ts = commit_txn_mutations(&backend, txn, mutation_li, budget)
+      .await
+      .map_err(|err| DdlError::HostMsg(err.to_string()))?;
     task.drop_ts = commit_ts;
     if let Err(err) = GcQueue::new().finalise(&backend, &task, budget).await {
       log::warn!(
@@ -229,7 +227,7 @@ impl<'a, B: KvClient> EmbedMatViewHost<'a, B> {
   }
 }
 
-impl<B: KvClient> DestroyHost for EmbedMatViewHost<'_, B> {
+impl<B: KvStore + Clone + 'static> DestroyHost for EmbedMatViewHost<'_, B> {
   type Error = DdlError;
 
   async fn enqueue_destroy(&mut self, phys_table_id: i64, budget: TimeoutBudget) -> DdlResult<()> {
@@ -247,7 +245,7 @@ impl<B: KvClient> DestroyHost for EmbedMatViewHost<'_, B> {
   }
 }
 
-impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
+impl<B: KvStore + Clone + 'static> MatViewHost for EmbedMatViewHost<'_, B> {
   async fn swap_phys_table(&mut self, req: SwapPhysReq, budget: TimeoutBudget) -> DdlResult<()> {
     self.renew_if_due(budget).await?;
     let entry = self
@@ -315,6 +313,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
     let fence = self.current_fence()?;
     let Some(outcome) = catalog_store::swap_matview_atomic(
       &self.engine.catalog.kv,
+      &self.engine.store.keyspace,
       catalog_store::SwapMatViewReq {
         fence,
         next_meta: &next_meta,
@@ -407,19 +406,14 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
     begin.extend_from_slice(&idx_prefix);
     begin.extend_from_slice(&req.cursor);
 
+    let read_hlc = tso_to_hlc_u64(req.read_ts);
+    let deadline = budget.effective_deadline();
     let pair_li = backend
-      .scan(ScanReq {
-        begin,
-        end: idx_end,
-        limit: req.limit,
-        ts: req.read_ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: LocalHipStr::borrowed("internal_ddl"),
-        budget,
-        now: Instant::now(),
-      })
+      .scan(
+        &KeyRange::forward(begin, idx_end, req.limit as usize),
+        Some(read_hlc),
+        deadline,
+      )
       .await?;
     let exhausted = pair_li.len() < req.limit as usize;
     if pair_li.is_empty() {
@@ -431,7 +425,9 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
 
     let mut suffix_li = Vec::with_capacity(pair_li.len());
     let mut row_key_li = Vec::with_capacity(pair_li.len());
-    for (raw_idx_key, raw_idx_val) in pair_li {
+    for pair in pair_li {
+      let raw_idx_key = pair.key;
+      let raw_idx_val = pair.val;
       let suffix = raw_idx_key
         .strip_prefix(idx_prefix.as_slice())
         .ok_or(DdlError::Host("matview snapshot key escaped index prefix"))?
@@ -444,16 +440,10 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       suffix_li.push(suffix);
     }
 
-    let keyspace_id = backend.keyspace().id();
+    let keyspace_id = self.engine.store.keyspace.id();
+    let row_key_refs: Vec<&[u8]> = row_key_li.iter().map(Vec::as_slice).collect();
     let raw_row_li = backend
-      .get(GetReq {
-        key_li: row_key_li.clone(),
-        ts: req.read_ts,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(LocalHipStr::borrowed("internal_ddl")),
-      })
+      .batch_get(&row_key_refs, Some(read_hlc), deadline)
       .await?;
     let full_proj = store.full_projection();
     let mut row_li = Vec::with_capacity(suffix_li.len());
@@ -464,7 +454,7 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
       let val_li = store.decode(
         &raw,
         &full_proj,
-        anydb_store::RowKeyAad::new(keyspace_id, row_key),
+        anydb_tuple::RowKeyAad::new(keyspace_id, row_key),
       )?;
       // Canonical tail-less encoding omits the trailer and `xmin`, so identical
       // payloads across the live table and fresh staging table compare byte-equal.
@@ -627,10 +617,16 @@ impl<B: KvClient> MatViewHost for EmbedMatViewHost<'_, B> {
           destroy_ranges,
         ));
       }
-      let Some((next_entry, committed_tasks, commit_ts)) =
-        catalog_store::finish_view_refresh(&self.engine.catalog.kv, fence, true, task_li, budget)
-          .await
-          .map_err(|err| embed_to_ddl(err, req.view_id, req.expected_refresh_epoch))?
+      let Some((next_entry, committed_tasks, commit_ts)) = catalog_store::finish_view_refresh(
+        &self.engine.catalog.kv,
+        &self.engine.store.keyspace,
+        fence,
+        true,
+        task_li,
+        budget,
+      )
+      .await
+      .map_err(|err| embed_to_ddl(err, req.view_id, req.expected_refresh_epoch))?
       else {
         return Err(DdlError::RefreshEpochChanged {
           view_id: req.view_id,

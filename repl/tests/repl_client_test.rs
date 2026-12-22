@@ -12,7 +12,8 @@ use anydb_pg_proto::{
 };
 use anydb_pg_repl::{PgReplClient, ReplCfg};
 use anydb_pg_server::{Incoming, Listener};
-use hio::{current_net_core, time::timeout};
+use hio::current_net_core;
+use hio_exec::timeout;
 
 /// User the client authenticates as.
 const USER: &str = "replicator";

@@ -4,19 +4,19 @@ use std::str::from_utf8;
 
 use anydb_base::{AuthCredential, EngineKind, KeyspaceId, MetaUsageCtx, TimeoutBudget};
 use anydb_catalog::{Catalog, Error as CatalogError, is_cas_conflict};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_org::{DbEngine, DbInstall, Error, InstallFuture, Result};
 use anydb_pg_proto::{SCRAM_DEFAULT_ITERATION, ServerSecret};
 
 use super::database::database_seed;
 
-pub struct PgProvision<B: KvClient> {
+pub struct PgProvision<B: KvStore + Clone + 'static> {
   client: B,
   keyspace: KeyspaceId,
   meta_usage: MetaUsageCtx,
 }
 
-impl<B: KvClient> PgProvision<B> {
+impl<B: KvStore + Clone + 'static> PgProvision<B> {
   pub fn new(client: B, keyspace: KeyspaceId) -> Self {
     Self {
       client,
@@ -42,7 +42,7 @@ fn catalog_error(err: CatalogError) -> Error {
   }
 }
 
-impl<B: KvClient + 'static> DbEngine for PgProvision<B> {
+impl<B: KvStore + Clone + 'static> DbEngine for PgProvision<B> {
   fn kind(&self) -> EngineKind {
     EngineKind::Pg
   }

@@ -18,20 +18,20 @@ fn pushdown_explain_and_advanced_query_semantics() -> TestResult {
     )
     .await?;
 
-    // Real PushdownPlan inside EXPLAIN (TIKV) and EXPLAIN (ANALYZE).
-    let tikv_plan = run_rows(
+    // Real PushdownPlan inside EXPLAIN (SCAN) and EXPLAIN (ANALYZE).
+    let scan_plan = run_rows(
       &mut session,
-      "EXPLAIN (TIKV) SELECT id, salary FROM emp WHERE salary >= 150 ORDER BY id",
+      "EXPLAIN (SCAN) SELECT id, salary FROM emp WHERE salary >= 150 ORDER BY id",
     )
     .await?;
-    let tikv_text: Vec<String> = tikv_plan
+    let scan_text: Vec<String> = scan_plan
       .iter()
       .filter_map(|r| r.first().and_then(|c| c.as_deref()))
       .map(|b| String::from_utf8_lossy(b).into_owned())
       .collect();
     assert!(
-      tikv_text.iter().any(|l| l.contains("TiKvDag") || l.contains("Scan")),
-      "expected TiKvDag pushdown plan in EXPLAIN (TIKV): {tikv_text:?}"
+      scan_text.iter().any(|l| l.contains("Scan")),
+      "expected Scan pushdown plan in EXPLAIN (SCAN): {scan_text:?}"
     );
     let analyze_plan = run_rows(
       &mut session,

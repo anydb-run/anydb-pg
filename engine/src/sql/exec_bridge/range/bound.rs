@@ -1,6 +1,6 @@
 //! Key-range bound construction and expression predicate adaptation.
 
-use anydb_base::{next_key, prefix_end_or_empty};
+use anydb_base::{next_key, strinc};
 use anydb_plan::{
   BoundValue,
   opt::keyrange::{ColumnRange, commute_comparison, comparison_column_range, prefix_key},
@@ -218,7 +218,7 @@ pub(in super::super) fn build_expr_key_bound(
   let base_stop = if base_prefix.is_empty() {
     Vec::new()
   } else {
-    prefix_end_or_empty(base_prefix)
+    strinc(base_prefix).unwrap_or_default()
   };
   let start = match begin {
     KeyBound::Unbounded => base_start,
@@ -246,7 +246,7 @@ pub(super) fn materialize_index_pick(
     });
     let (start, stop) = match entry {
       Some(entry) => build_expr_key_bound(&base_prefix, entry)?,
-      None => (base_prefix.clone(), prefix_end_or_empty(&base_prefix)),
+      None => (base_prefix.clone(), strinc(&base_prefix).unwrap_or_default()),
     };
     return Some(SecondaryIndexPick {
       index: index.clone(),

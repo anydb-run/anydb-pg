@@ -3,18 +3,15 @@
 use core::{mem::take, time::Duration};
 use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
-use anydb_base::{Oid, SqlType, TimeoutBudget, TimeoutCfg, Tso};
-use anydb_pg_err::PgDiag;
+use anydb_base::{Oid, PgDiag, SqlType, TimeoutBudget, TimeoutCfg, Tso};
 use anydb_pg_proto::{
   BindReq, CopyOutStep, ExecOutput, FieldDescription, FormatCode, GucDelta, GucSetting,
   NotificationItem, PgResult, RowBatch, SqlSessionSpi, StmtDescription, TransactionStatus,
   pg_error,
 };
-use hio::{
-  Either, select,
-  sync::{AbortToken, Notify},
-  time::sleep,
-};
+use hio::{Either, select};
+use hio_exec::sleep;
+use hio_sync::{AbortToken, Notify};
 use ihash::HashMap;
 
 use super::{BIG_ROW_CNT, MANY_ROW_LI, big_row};

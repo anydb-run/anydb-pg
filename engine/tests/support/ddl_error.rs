@@ -1,12 +1,11 @@
-use anydb_base::TimeoutBudget;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_base::{PgDiag, TimeoutBudget};
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::EmbedSqlSession;
-use anydb_pg_err::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
 use hio_sync::AbortSource;
 
-pub(super) async fn run_err(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+pub(super) async fn run_err<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   sql_text: &str,
 ) -> Result<Box<PgDiag>, String> {
   let abort = AbortSource::new();

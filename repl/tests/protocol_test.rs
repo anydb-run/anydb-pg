@@ -3,7 +3,8 @@
 use core::num::NonZeroU32;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, IndexId, OidMap, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId,
+  TierPolicy,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, IndexMeta, ReplicaIdentity, TableKey, TableMeta,
@@ -622,7 +623,6 @@ fn begin_prepare_rejected_and_logical_message_consumed() {
 fn extension_types_and_arrays_round_trip_with_oid_collision() {
   use anydb_base::{ColId, DatabaseId, OrgId, OwnedDatum, SchemaId, SqlArray, TableId, TierPolicy};
   use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableMeta};
-  use anydb_pg_err::OidMap;
   use anydb_pg_proto::DynamicOidMap;
   use anydb_pg_repl::{decode_inbound_row, encode_row_cell_li, tuple_data_mixed};
 

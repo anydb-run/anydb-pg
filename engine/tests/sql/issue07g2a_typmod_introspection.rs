@@ -2,10 +2,9 @@
 
 use std::{error, fmt::Display, rc::Rc, str::from_utf8};
 
-use anydb_base::TimeoutBudget;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_base::{PgDiag, TimeoutBudget};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -24,7 +23,7 @@ fn boxed(error: impl Display) -> Box<dyn error::Error> {
 }
 
 async fn exec(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<(), Box<dyn error::Error>> {
   session
@@ -35,7 +34,7 @@ async fn exec(
 }
 
 async fn text_li(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<String>, Box<dyn error::Error>> {
   let out = session
@@ -65,8 +64,8 @@ async fn text_li(
 }
 
 async fn session_of(
-  engine: &Rc<EngineCtx<MockTiKvClient>>,
-) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+  engine: &Rc<EngineCtx<ScopedMemKvStore>>,
+) -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", Default::default())
     .await

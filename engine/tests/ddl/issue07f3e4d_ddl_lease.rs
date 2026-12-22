@@ -1,13 +1,13 @@
 //! A failed online index build must archive its job and release the shard
 //! lease instead of leaving either behind until the lease TTL expires.
 
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{DdlLease, ddl_shard_lease_key};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, DdlJobState};
-use anydb_kv::{GetReq, KvClient, ReadMode};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
@@ -21,7 +21,7 @@ type TestResult = Result<(), String>;
 
 /// Runs one statement expected to fail and returns its `SQLSTATE`.
 async fn exec_err(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   text: &str,
 ) -> Result<String, String> {
   let abort = AbortSource::new();
@@ -36,22 +36,11 @@ async fn exec_err(
 }
 
 /// Reads the durable lease row of one shard.
-async fn read_lease(backend: &MockTiKvClient, shard: u16) -> Result<Option<DdlLease>, String> {
-  let ts = backend.tso().await.map_err(|err| err.to_string())?;
+async fn read_lease(backend: &ScopedMemKvStore, shard: u16) -> Result<Option<DdlLease>, String> {
   let raw = backend
-    .get(GetReq {
-      key_li: vec![ddl_shard_lease_key(shard)],
-      ts,
-      mode: ReadMode::Leader,
-      budget: TimeoutBudget::empty(),
-      now: Instant::now(),
-      request_source: None,
-    })
+    .get(&ddl_shard_lease_key(shard), None, None)
     .await
-    .map_err(|err| err.to_string())?
-    .into_iter()
-    .next()
-    .flatten();
+    .map_err(|err| err.to_string())?;
   raw
     .as_deref()
     .map(DdlLease::decode)
@@ -99,7 +88,7 @@ fn failed_unique_build_archives_the_job_and_releases_the_lease() -> TestResult {
       "the duplicate backfill must report a unique violation"
     );
 
-    let probe_backend = MockTiKvClient::new(cluster, codec);
+    let probe_backend = cluster.scoped(codec);
     let probe = DdlExecutor::new(probe_backend.clone(), DEFAULT_DDL_SHARD_CNT, 0)
       .map_err(|err| err.to_string())?;
     let shard = probe.queue().shard_of(org.org_id.get());

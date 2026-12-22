@@ -5,7 +5,7 @@ use super::{
   *,
 };
 
-pub(in crate::sql::ddl) fn resolve_ref_meta_for_ddl<B: KvClient>(
+pub(in crate::sql::ddl) fn resolve_ref_meta_for_ddl<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   self_meta: &TableMeta,
@@ -181,7 +181,7 @@ pub(in crate::sql::ddl) fn fk_types_compatible(child_ty: SqlType, ref_ty: SqlTyp
     || (text_family(child_ty) && text_family(ref_ty))
 }
 
-pub(super) async fn validate_fk_existing_rows_for_ddl<B: KvClient>(
+pub(super) async fn validate_fk_existing_rows_for_ddl<B: KvStore + Clone + 'static>(
   req: FkExistingReq<'_, '_, B>,
 ) -> PgResult<()> {
   let FkExistingReq {

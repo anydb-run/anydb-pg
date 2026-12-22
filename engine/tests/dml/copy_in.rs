@@ -14,8 +14,7 @@ use std::{
 };
 
 use anydb_base::{Oid, TimeoutBudget, TimeoutCeiling};
-use anydb_kv::KvClient;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, CopyOutStep, ExecOutput, FormatCode, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -24,7 +23,7 @@ use hio_sync::AbortSource;
 
 use crate::support;
 
-type Session = EmbedSqlSession<MockTiKvClient>;
+type Session = EmbedSqlSession<ScopedMemKvStore>;
 type TestError = Box<dyn error::Error>;
 type TestResult = Result<(), TestError>;
 
@@ -306,7 +305,7 @@ where
   })
 }
 
-fn diag(error: Box<anydb_pg_err::PgDiag>) -> TestError {
+fn diag(error: Box<anydb_base::PgDiag>) -> TestError {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 

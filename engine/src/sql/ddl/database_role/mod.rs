@@ -6,7 +6,7 @@ mod usage_owner;
 
 use anydb_base::{AuthCredential, DatabaseId, EngineKind, KeyspaceId, MetaUsageCtx, OrgId};
 use anydb_catalog::{Error as CatalogError, OrgPolicy};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_net::pid_is_broadcast;
 use anydb_org::{DbEngine, DbInstall, InstallFuture, Result as OrgResult};
 use anydb_pg_proto::{ServerSecret, random_salt};
@@ -80,7 +80,7 @@ pub(super) fn require_table_owner(
   }
 }
 
-pub(super) async fn exec_create_database<B: KvClient>(
+pub(super) async fn exec_create_database<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
@@ -159,7 +159,7 @@ pub(super) async fn exec_create_database<B: KvClient>(
   Ok(())
 }
 
-pub(super) async fn exec_alter_database<B: KvClient>(
+pub(super) async fn exec_alter_database<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   def: &anydb_pg_parser::DatabaseDef,
   raw_name: &str,
@@ -270,7 +270,7 @@ pub(super) async fn exec_alter_database<B: KvClient>(
   Ok(())
 }
 
-pub(super) async fn exec_alter_role<B: KvClient>(
+pub(super) async fn exec_alter_role<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
@@ -400,7 +400,7 @@ pub(super) fn apply_timeout_set(timeout_li: &[(TimeoutKind, u64)], ceiling: &mut
 /// wire connection keeps a stable namespace. Physical row ranges are queued for
 /// the GC worker after the directory forgets them.
 #[inline(never)]
-pub(super) async fn exec_drop_database<B: KvClient>(
+pub(super) async fn exec_drop_database<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
@@ -452,7 +452,7 @@ pub(super) async fn exec_drop_database<B: KvClient>(
 }
 
 /// Drops org roles; role names are not schema-qualified.
-pub(super) async fn exec_drop_role<B: KvClient>(
+pub(super) async fn exec_drop_role<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
@@ -495,7 +495,7 @@ pub(super) async fn exec_drop_role<B: KvClient>(
 }
 
 /// Creates one database-scoped or cluster-superuser role.
-pub(super) async fn exec_create_role<B: KvClient>(
+pub(super) async fn exec_create_role<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
@@ -567,7 +567,7 @@ pub(super) async fn exec_create_role<B: KvClient>(
 }
 
 /// Counts active and parked sessions on this core and sibling worker cores.
-async fn active_db_session_cnt<B: KvClient>(
+async fn active_db_session_cnt<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -578,7 +578,7 @@ async fn active_db_session_cnt<B: KvClient>(
 }
 
 /// Delivers termination signals to local, sibling-core, and remote sessions of `db_id`.
-async fn terminate_db_session_li<B: KvClient>(
+async fn terminate_db_session_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -619,7 +619,7 @@ async fn terminate_db_session_li<B: KvClient>(
 /// The wait is bounded by the statement budget and a short local cap, and wakes
 /// as soon as a backend unregisters instead of polling a fixed retry count. A
 /// session that cannot observe its abort token therefore never hangs the drop.
-async fn drain_db_session_li<B: KvClient>(
+async fn drain_db_session_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -708,11 +708,11 @@ fn password_verifier(raw: &[u8]) -> PgResult<Vec<u8>> {
 ///
 /// It reuses the same data keyspace, SCRAM-SHA-256 verifier generator and
 /// catalog database installer as standard `CREATE DATABASE` provisioning.
-pub(crate) struct PgAdminDbEngine<B: KvClient + 'static> {
+pub(crate) struct PgAdminDbEngine<B: KvStore + Clone + 'static> {
   provision: PgProvision<B>,
 }
 
-impl<B: KvClient + 'static> PgAdminDbEngine<B> {
+impl<B: KvStore + Clone + 'static> PgAdminDbEngine<B> {
   fn new(client: B, keyspace: KeyspaceId, meta_usage: MetaUsageCtx) -> Self {
     Self {
       provision: PgProvision::new(client, keyspace).with_meta_usage(meta_usage),
@@ -720,7 +720,7 @@ impl<B: KvClient + 'static> PgAdminDbEngine<B> {
   }
 }
 
-impl<B: KvClient + 'static> DbEngine for PgAdminDbEngine<B> {
+impl<B: KvStore + Clone + 'static> DbEngine for PgAdminDbEngine<B> {
   fn kind(&self) -> EngineKind {
     EngineKind::Pg
   }
@@ -746,7 +746,7 @@ impl<B: KvClient + 'static> DbEngine for PgAdminDbEngine<B> {
   }
 }
 
-impl<B: KvClient + 'static> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Builds the real PostgreSQL provisioning adapter for `anydb.db` DML.
   pub(crate) fn admin_pg_engine(&self) -> PgAdminDbEngine<B> {
     PgAdminDbEngine::new(

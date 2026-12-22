@@ -110,9 +110,6 @@ pub fn parse(src: &str) -> Result<Parsed<'_>> {
 
 /// Parses one or more `;`-separated SQL statements under `opt`.
 pub fn parse_with(src: &str, opt: ParseOpt) -> Result<Parsed<'_>> {
-  if src.len() > u32::MAX as usize {
-    return Err(Error::too_large(src));
-  }
   let mut parser = Parser::new(src, opt)?;
   let mut stmt_li = Vec::new();
   while parser.cur.tag() != Tag::Eof {
@@ -140,9 +137,6 @@ pub fn parse_expression(src: &str) -> Result<(AstArena<'_>, ExprAstId)> {
 
 /// Parses a single expression and returns its arena under `opt`.
 pub fn parse_expression_with(src: &str, opt: ParseOpt) -> Result<(AstArena<'_>, ExprAstId)> {
-  if src.len() > u32::MAX as usize {
-    return Err(Error::too_large(src));
-  }
   let mut parser = Parser::new(src, opt)?;
   let expr = parser.parse_expr()?;
   if parser.arena.over_budget() {
@@ -161,9 +155,6 @@ pub fn parse_type(src: &str) -> Result<ParsedType<'_>> {
 
 /// Parses a single PostgreSQL type name under `opt`.
 pub fn parse_type_with(src: &str, opt: ParseOpt) -> Result<ParsedType<'_>> {
-  if src.len() > u32::MAX as usize {
-    return Err(Error::too_large(src));
-  }
   let mut parser = Parser::new(src, opt)?;
   let root = parser.parse_type_name_value()?;
   if parser.arena.over_budget() {
@@ -177,9 +168,6 @@ pub fn parse_type_with(src: &str, opt: ParseOpt) -> Result<ParsedType<'_>> {
 
 /// Parses a dot-separated SQL identifier chain such as `public."My ""Seq"""`.
 pub fn parse_qualified_name(src: &str) -> Result<Vec<String>> {
-  if src.len() > u32::MAX as usize {
-    return Err(Error::too_large(src));
-  }
   let mut parser = Parser::new(src, ParseOpt::default())?;
   let list = parser.parse_name_any()?;
   if parser.cur.tag() != Tag::Eof {
@@ -217,6 +205,9 @@ pub(crate) struct Parser<'a> {
 impl<'a> Parser<'a> {
   /// Creates a parser positioned on the first token.
   fn new(src: &'a str, opt: ParseOpt) -> Result<Self> {
+    if src.len() > u32::MAX as usize {
+      return Err(Error::too_large(src));
+    }
     let mut lexer = Lexer::new(src);
     let cur = lexer.next_token()?;
     let anchor = 0u8;

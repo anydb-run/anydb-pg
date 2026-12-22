@@ -2,11 +2,12 @@
 
 use std::{io, net::Ipv4Addr};
 
-use anydb_net::TlsMode;
 use anydb_pg_net::{NetCfg, StreamCfg, connect_tcp};
 use anydb_pg_proto::{BeMessage, TransactionStatus};
 use anydb_pg_server::{Incoming, Listener};
-use hio::{buf::WriteRentExt, current_net_core};
+use hio::current_net_core;
+use hio_buf::WriteRentExt;
+use hio_conn::TlsMode;
 
 const STARTUP_CODE: u32 = 0x0003_0000;
 

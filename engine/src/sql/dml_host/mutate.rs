@@ -4,7 +4,7 @@ use anydb_exec::{
   DeleteCfg, DeleteExec, HashJoinExec, JoinKind, MergeActionSpec, MergeCfg, MergeExec, MergeWhen,
   PhysExec, ScalarExpr, UpdateCfg, UpdateExec,
 };
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_plan::MergeActionPlan;
 use ihash::HashMap;
 
@@ -15,7 +15,7 @@ use crate::sql::dml_host::{
 };
 
 /// Compiles the `FROM`/`USING` relations into one streaming cross product.
-async fn extra_input_exec<B: KvClient>(
+async fn extra_input_exec<B: KvStore + Clone + 'static>(
   ctx: &DmlExecCtx<'_, B>,
   plan_id_li: &[PlanId],
 ) -> PgResult<Option<Box<PhysExec<B>>>> {
@@ -58,7 +58,7 @@ async fn extra_input_exec<B: KvClient>(
 }
 
 /// Joins the scanned target rows with the `FROM`/`USING` cross product.
-fn joined_input_exec<B: KvClient>(
+fn joined_input_exec<B: KvStore + Clone + 'static>(
   target: Box<PhysExec<B>>,
   extra: Option<Box<PhysExec<B>>>,
 ) -> Box<PhysExec<B>> {
@@ -81,7 +81,7 @@ fn joined_input_exec<B: KvClient>(
 ///
 /// A `MERGE` pairs the whole target with its source, so the target is
 /// materialized once by the shared operator itself.
-async fn target_row_li<B: KvClient>(
+async fn target_row_li<B: KvStore + Clone + 'static>(
   ctx: &DmlExecCtx<'_, B>,
   table: &TableMeta,
   handle: ColId,
@@ -117,7 +117,7 @@ fn column_slot_map(full: &[ColId]) -> ihash::HashMap<ColId, usize> {
 }
 
 /// Executes one `UPDATE ... [FROM ...]`.
-pub(super) async fn run_update<B: KvClient>(
+pub(super) async fn run_update<B: KvStore + Clone + 'static>(
   ctx: DmlExecCtx<'_, B>,
   update: &UpdateNode,
 ) -> PgResult<DmlOut<B>> {
@@ -229,7 +229,7 @@ pub(super) async fn run_update<B: KvClient>(
 }
 
 /// Executes one `DELETE ... [USING ...]`.
-pub(super) async fn run_delete<B: KvClient>(
+pub(super) async fn run_delete<B: KvStore + Clone + 'static>(
   ctx: DmlExecCtx<'_, B>,
   delete: &DeleteNode,
 ) -> PgResult<DmlOut<B>> {
@@ -316,7 +316,7 @@ pub(super) async fn run_delete<B: KvClient>(
 }
 
 /// Builds the ordered `WHEN` clauses of one merge plan.
-fn merge_when_li<B: KvClient>(
+fn merge_when_li<B: KvStore + Clone + 'static>(
   ctx: &DmlExecCtx<'_, B>,
   plan: &Rc<PlanIr>,
   range: Range<u32>,
@@ -380,7 +380,7 @@ fn merge_when_li<B: KvClient>(
 }
 
 /// Executes one `MERGE`.
-pub(super) async fn run_merge<B: KvClient>(
+pub(super) async fn run_merge<B: KvStore + Clone + 'static>(
   ctx: DmlExecCtx<'_, B>,
   merge: &MergeNode,
 ) -> PgResult<DmlOut<B>> {

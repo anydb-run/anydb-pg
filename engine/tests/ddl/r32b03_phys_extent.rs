@@ -5,7 +5,7 @@ use std::error;
 use anydb_base::{ColId, RoleId, SchemaId, SqlType, TimeoutBudget};
 use anydb_catalog::ColumnMeta;
 use anydb_ddl::GcQueue;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, engine::CreateTableSpec};
 use anydb_pg_proto::SqlSessionSpi;
 use hio::MockRuntime;
@@ -15,7 +15,7 @@ use crate::ddl::new_session;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn run(session: &mut EmbedSqlSession<MockTiKvClient>, text: &str) -> TestResult {
+async fn run(session: &mut EmbedSqlSession<ScopedMemKvStore>, text: &str) -> TestResult {
   let abort = AbortSource::new();
   session
     .execute_simple(text, TimeoutBudget::empty(), &abort.token())

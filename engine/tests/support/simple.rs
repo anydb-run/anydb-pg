@@ -1,12 +1,12 @@
 use std::{error, time::Instant};
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, own_output};
-use anydb_pg_err::PgDiag;
+use anydb_base::PgDiag;
 use anydb_pg_proto::SqlSessionSpi;
 use hio_sync::AbortSource;
 
-pub(super) async fn try_exec<B: KvClient>(
+pub(super) async fn try_exec<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   query: &str,
 ) -> Result<QueryOutcome, Box<PgDiag>> {
@@ -22,7 +22,7 @@ pub(super) async fn try_exec<B: KvClient>(
   )
 }
 
-pub(super) async fn exec<B: KvClient>(
+pub(super) async fn exec<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   query: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {

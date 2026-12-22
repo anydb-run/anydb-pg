@@ -1,11 +1,11 @@
 //! Declarative partition scheme registry and routing.
 
 use anydb_base::TableId;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::*;
 
-impl<B: KvClient> Tier2State<B> {
+impl<B: KvStore + Clone + 'static> Tier2State<B> {
   /// Registers a declarative `RANGE`, `LIST`, or `HASH` partition scheme for `table`.
   pub fn create_partition_scheme(
     &self,

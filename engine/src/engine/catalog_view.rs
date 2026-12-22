@@ -1,8 +1,8 @@
 //! Binder catalog snapshot over one core directory.
 
-use core::cmp::Ordering;
+use core::{cell::Cell, cmp::Ordering};
 
-use anydb_base::WeightedSieve;
+use anydb_base::BoundedLru;
 use anydb_plan::StatsCatalog;
 
 use super::*;
@@ -38,9 +38,12 @@ impl CachedStatsEntry {
   }
 }
 
-/// Byte-weighted SIEVE cache of decoded `SYS_STATS` catalogs owned by one core.
+/// Byte-weighted LRU cache of decoded `SYS_STATS` catalogs owned by one core.
 pub(crate) struct StatsTableCache {
-  sieve: WeightedSieve<Vec<u8>, CachedStatsEntry>,
+  lru: BoundedLru<Vec<u8>, (CachedStatsEntry, usize)>,
+  generation: Cell<u64>,
+  total_bytes: Cell<usize>,
+  max_bytes: usize,
 }
 
 impl StatsTableCache {
@@ -50,7 +53,10 @@ impl StatsTableCache {
 
   pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
     Self {
-      sieve: WeightedSieve::with_limits_clamped(max_entries, max_bytes),
+      lru: BoundedLru::with_capacity_clamped(max_entries),
+      generation: Cell::new(0),
+      total_bytes: Cell::new(0),
+      max_bytes: max_bytes.max(1),
     }
   }
 
@@ -61,13 +67,13 @@ impl StatsTableCache {
     table_version: u64,
     raw: Option<&[u8]>,
   ) -> Option<Option<Rc<StatsCatalog>>> {
-    let hash = WeightedSieve::<Vec<u8>, CachedStatsEntry>::hash_key(key);
+    let hash = BoundedLru::<Vec<u8>, (CachedStatsEntry, usize)>::hash_key(key);
     self
-      .sieve
+      .lru
       .touch_hashed(
         hash,
         |stored| stored.as_slice() == key,
-        |entry| {
+        |(entry, _)| {
           if entry.table_version == table_version && entry.raw.as_deref() == raw {
             Some(entry.stats.clone())
           } else {
@@ -85,13 +91,13 @@ impl StatsTableCache {
     key: &[u8],
     table_version: u64,
   ) -> Option<Option<Rc<StatsCatalog>>> {
-    let hash = WeightedSieve::<Vec<u8>, CachedStatsEntry>::hash_key(key);
+    let hash = BoundedLru::<Vec<u8>, (CachedStatsEntry, usize)>::hash_key(key);
     self
-      .sieve
+      .lru
       .touch_hashed(
         hash,
         |stored| stored.as_slice() == key,
-        |entry| {
+        |(entry, _)| {
           if entry.table_version == table_version {
             Some(entry.stats.clone())
           } else {
@@ -105,48 +111,63 @@ impl StatsTableCache {
   /// Stores one table statistics generation under byte and entry caps.
   pub(crate) fn insert(&self, key: Vec<u8>, entry: CachedStatsEntry) {
     let weight = entry.weight(key.len());
-    let evicted = self.sieve.insert(key, entry, weight);
-    drop(evicted);
+    let evicted = self.lru.insert(key, (entry, weight));
+    let mut total = self.total_bytes.get().saturating_add(weight);
+    if let Some((_, (_, old_w))) = evicted {
+      total = total.saturating_sub(old_w);
+    }
+    while total > self.max_bytes && self.lru.len() > 1 {
+      let Some((_, (_, old_w))) = self.lru.pop_tail() else {
+        break;
+      };
+      total = total.saturating_sub(old_w);
+    }
+    self.total_bytes.set(total);
+  }
+
+  /// A cold read that crosses invalidation cannot repopulate this core's cache.
+  pub(crate) fn generation(&self) -> u64 {
+    self.generation.get()
+  }
+
+  fn evict(&self, matches: impl Fn(&CachedStatsEntry) -> bool) {
+    // Also invalidate reads in flight when the key has not been cached yet.
+    self.generation.set(self.generation.get().wrapping_add(1));
+    let removed = self.lru.remove_where(|_, (e, _)| matches(e));
+    let freed: usize = removed.into_iter().map(|(_, (_, w))| w).sum();
+    self.total_bytes.set(self.total_bytes.get() - freed);
   }
 
   pub(crate) fn evict_table(&self, org_id: OrgId, db_id: DatabaseId, table_id: TableId) {
-    let evicted = self
-      .sieve
-      .remove_where(|_, e| e.org_id == org_id && e.db_id == db_id && e.table_id == table_id);
-    drop(evicted);
+    self.evict(|e| e.org_id == org_id && e.db_id == db_id && e.table_id == table_id);
   }
 
   pub(crate) fn evict_phys_table(&self, org_id: OrgId, db_id: DatabaseId, phys_table_id: i64) {
-    let evicted = self.sieve.remove_where(|_, e| {
-      e.org_id == org_id && e.db_id == db_id && e.phys_table_id == phys_table_id
-    });
-    drop(evicted);
+    self.evict(|e| e.org_id == org_id && e.db_id == db_id && e.phys_table_id == phys_table_id);
   }
 
   pub(crate) fn evict_db(&self, org_id: OrgId, db_id: DatabaseId) {
-    let evicted = self
-      .sieve
-      .remove_where(|_, e| e.org_id == org_id && e.db_id == db_id);
-    drop(evicted);
+    self.evict(|e| e.org_id == org_id && e.db_id == db_id);
   }
 
   pub(crate) fn evict_org(&self, org_id: OrgId) {
-    let evicted = self.sieve.remove_where(|_, e| e.org_id == org_id);
-    drop(evicted);
+    self.evict(|e| e.org_id == org_id);
   }
 
   pub(crate) fn clear(&self) {
-    self.sieve.clear();
+    self.generation.set(self.generation.get().wrapping_add(1));
+    self.lru.clear();
+    self.total_bytes.set(0);
   }
 
   #[inline]
   pub(crate) fn len(&self) -> usize {
-    self.sieve.len()
+    self.lru.len()
   }
 
   #[inline]
   pub(crate) fn size_bytes(&self) -> usize {
-    self.sieve.size_bytes()
+    self.total_bytes.get()
   }
 }
 
@@ -158,9 +179,11 @@ pub(crate) struct CatalogSnapKey {
   pub(crate) epoch: u64,
 }
 
-/// Byte-weighted SIEVE cache sharing base `Rc<EmbedCatalog>` snapshots across sessions.
+/// Byte-weighted LRU cache sharing base `Rc<EmbedCatalog>` snapshots across sessions.
 pub(crate) struct CatalogSnapCache {
-  sieve: WeightedSieve<CatalogSnapKey, Rc<EmbedCatalog>>,
+  lru: BoundedLru<CatalogSnapKey, (Rc<EmbedCatalog>, usize)>,
+  total_bytes: Cell<usize>,
+  max_bytes: usize,
 }
 
 impl CatalogSnapCache {
@@ -170,7 +193,9 @@ impl CatalogSnapCache {
 
   pub(crate) fn with_limits(max_entries: usize, max_bytes: usize) -> Self {
     Self {
-      sieve: WeightedSieve::with_limits_clamped(max_entries, max_bytes),
+      lru: BoundedLru::with_capacity_clamped(max_entries),
+      total_bytes: Cell::new(0),
+      max_bytes: max_bytes.max(1),
     }
   }
 
@@ -180,11 +205,14 @@ impl CatalogSnapCache {
     db_id: DatabaseId,
     epoch: u64,
   ) -> Option<Rc<EmbedCatalog>> {
-    self.sieve.get(&CatalogSnapKey {
-      org_id,
-      db_id,
-      epoch,
-    })
+    self
+      .lru
+      .get(&CatalogSnapKey {
+        org_id,
+        db_id,
+        epoch,
+      })
+      .map(|(cat, _)| cat)
   }
 
   pub(crate) fn insert(
@@ -195,42 +223,58 @@ impl CatalogSnapCache {
     catalog: Rc<EmbedCatalog>,
   ) {
     let weight = catalog.approx_bytes();
-    let evicted = self.sieve.insert(
+    let evicted = self.lru.insert(
       CatalogSnapKey {
         org_id,
         db_id,
         epoch,
       },
-      catalog,
-      weight,
+      (catalog, weight),
     );
-    drop(evicted);
+    let mut total = self.total_bytes.get().saturating_add(weight);
+    if let Some((_, (_, old_w))) = evicted {
+      total = total.saturating_sub(old_w);
+    }
+    while total > self.max_bytes && self.lru.len() > 1 {
+      let Some((_, (_, old_w))) = self.lru.pop_tail() else {
+        break;
+      };
+      total = total.saturating_sub(old_w);
+    }
+    self.total_bytes.set(total);
   }
 
   pub(crate) fn evict_db(&self, org_id: OrgId, db_id: DatabaseId) {
-    let evicted = self
-      .sieve
+    let removed = self
+      .lru
       .remove_where(|k, _| k.org_id == org_id && k.db_id == db_id);
-    drop(evicted);
+    let freed: usize = removed.into_iter().map(|(_, (_, w))| w).sum();
+    self
+      .total_bytes
+      .set(self.total_bytes.get().saturating_sub(freed));
   }
 
   pub(crate) fn evict_org(&self, org_id: OrgId) {
-    let evicted = self.sieve.remove_where(|k, _| k.org_id == org_id);
-    drop(evicted);
+    let removed = self.lru.remove_where(|k, _| k.org_id == org_id);
+    let freed: usize = removed.into_iter().map(|(_, (_, w))| w).sum();
+    self
+      .total_bytes
+      .set(self.total_bytes.get().saturating_sub(freed));
   }
 
   pub(crate) fn clear(&self) {
-    self.sieve.clear();
+    self.lru.clear();
+    self.total_bytes.set(0);
   }
 
   #[inline]
   pub(crate) fn len(&self) -> usize {
-    self.sieve.len()
+    self.lru.len()
   }
 
   #[inline]
   pub(crate) fn size_bytes(&self) -> usize {
-    self.sieve.size_bytes()
+    self.total_bytes.get()
   }
 }
 

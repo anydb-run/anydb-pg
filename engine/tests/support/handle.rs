@@ -1,10 +1,10 @@
 use std::error;
 
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{QueryOutcome, SessionHandle};
 
 pub(super) async fn run(
-  session: &mut SessionHandle<MockTiKvClient>,
+  session: &mut SessionHandle<ScopedMemKvStore>,
   statement: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   session

@@ -7,11 +7,11 @@ mod support;
 use std::{error, rc::Rc, str::from_utf8};
 
 use anydb_admin_core::{
-  AdminIdentity, FrozenAdminSpi, OrgAdminSpi, TiKvAdminPlane, UsageReading, UserAdminSpi,
+  AdminIdentity, FrozenAdminSpi, KvAdminPlane, OrgAdminSpi, UsageReading, UserAdminSpi,
   spi::UsageKeyReq,
 };
 use anydb_base::{EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_org::{DEFAULT_ORG, seed_org_id};
 use anydb_pg_engine::{EmbedOrgStore, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
@@ -34,7 +34,7 @@ fn platform_identity(org_id: OrgId) -> AdminIdentity {
 }
 
 async fn run_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<(Vec<Vec<Option<String>>>, String), (String, String)> {
   let abort = AbortSource::new();
@@ -63,7 +63,7 @@ async fn run_sql(
 }
 
 async fn exec_ok(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<String>>>, Box<dyn error::Error>> {
   run_sql(session, sql)
@@ -73,7 +73,7 @@ async fn exec_ok(
 }
 
 async fn exec_with_tag(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<(Vec<Vec<Option<String>>>, String), Box<dyn error::Error>> {
   run_sql(session, sql)
@@ -81,7 +81,7 @@ async fn exec_with_tag(
     .map_err(|(state, msg)| format!("sql `{sql}` failed ({state}): {msg}").into())
 }
 
-async fn expect_denied(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> TestResult {
+async fn expect_denied(session: &mut EmbedSqlSession<ScopedMemKvStore>, sql: &str) -> TestResult {
   let (sqlstate, msg) = run_sql(session, sql)
     .await
     .expect_err("expected insufficient privilege");
@@ -90,7 +90,7 @@ async fn expect_denied(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str)
 }
 
 async fn exec_extended_ok(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
   params: &[&str],
 ) -> Result<(Vec<Vec<Option<String>>>, String), Box<dyn error::Error>> {
@@ -147,12 +147,14 @@ use anydb_pg_proto::{
 };
 
 type ProvisionOut = (
-  Rc<EngineCtx<MockTiKvClient>>,
-  MockTiKvClient,
-  EmbedOrgStore<MockTiKvClient>,
+  Rc<EngineCtx<ScopedMemKvStore>>,
+  ScopedMemKvStore,
+  EmbedOrgStore<ScopedMemKvStore>,
 );
 
-fn admin_provision_engine(cluster: &MockCluster) -> Result<ProvisionOut, Box<dyn error::Error>> {
+fn admin_provision_engine(
+  cluster: &MockKvCluster,
+) -> Result<ProvisionOut, Box<dyn error::Error>> {
   let sys_cfg = AnyDbConfig {
     keyspace: String::from("anydb_sys_r10a10"),
     ..AnyDbConfig::default()
@@ -168,11 +170,13 @@ fn admin_provision_engine(cluster: &MockCluster) -> Result<ProvisionOut, Box<dyn
     1,
     "provisioning test requires a non-default data keyspace id"
   );
-  let pg_client = MockTiKvClient::new(cluster.clone(), pg_ks);
-  let sys_client = MockTiKvClient::new(cluster.clone(), sys_ks);
-  let engine = Rc::new(EngineCtx::from_backends(
+  let pg_client = cluster.scoped(pg_ks.clone());
+  let sys_client = cluster.scoped(sys_ks.clone());
+  let engine = Rc::new(EngineCtx::from_backends_with_keyspace(
     pg_client.clone(),
+    pg_ks,
     sys_client,
+    sys_ks,
     &pg_cfg,
   )?);
   let store = engine.org_store()?;

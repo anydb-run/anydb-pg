@@ -7,10 +7,11 @@ use std::{
 
 use anydb_pg_net::{PgStream, StreamCfg};
 use hio::{
-  buf::{AsyncReadRent, ReadRentExt},
   current_net_core,
   tcp::{TcpListener, connect},
 };
+use hio_buf::ReadRentExt;
+use hio_trait::AsyncReadRent;
 
 /// Body size that overflows a 4 KiB pool block once a header is prepended.
 const BODY_LEN: usize = 4000;

@@ -9,7 +9,7 @@ use core::result::Result as CoreResult;
 use std::rc::Rc;
 
 use anydb_admin_core::{
-  SYS_ADMIN_ACCOUNT_FROZEN, SYS_ADMIN_USAGE_PUB, TiKvAdminPlane, key::parse_frozen_key,
+  KvAdminPlane, SYS_ADMIN_ACCOUNT_FROZEN, SYS_ADMIN_USAGE_PUB, key::parse_frozen_key,
 };
 use anydb_base::{KeyspaceSlot, OrgId, Tso};
 use anydb_catalog::{
@@ -20,20 +20,15 @@ use anydb_catalog::{
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, DEFAULT_PENDING_CAP, InvalidationKey, PipelineCfg, WatchRouter,
 };
-use anydb_kv::{GcPd, KvClient};
+use anydb_kv_spi::KvStore;
 use anydb_org::{ORG_TABLE_END, SYS_ORG};
 use anydb_runtime::{
   Error, Result, RuntimeCdcFeed,
   runtime::{CdcFeedSpi, CdcOpen, sys_meta_cfg},
 };
-use hio::{
-  Either,
-  chan::{MAsyncRx, mpmc},
-  rt::PlatWake,
-  select,
-  sync::Notify,
-  yield_now,
-};
+use hio::{Either, rt::PlatWake, select, yield_now};
+use hio_chan::{MAsyncRx, mpmc};
+use hio_sync::Notify;
 
 use super::AnyDbInstance;
 use crate::engine::{EngineCtx, RuntimeInvalidation};
@@ -91,14 +86,18 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
     }
   }
 
-  pub(super) fn open<B: KvClient>(engine: &EngineCtx<B>, pg_ts: Tso, sys_ts: Tso) -> Result<Self>
+  pub(super) fn open<B: KvStore + Clone + 'static>(
+    engine: &EngineCtx<B>,
+    pg_ts: Tso,
+    sys_ts: Tso,
+  ) -> Result<Self>
   where
     S: CdcOpen<B>,
   {
     Self::open_with_wake(engine, pg_ts, sys_ts, Rc::new(Notify::new()))
   }
 
-  fn open_with_wake<B: KvClient>(
+  fn open_with_wake<B: KvStore + Clone + 'static>(
     engine: &EngineCtx<B>,
     pg_ts: Tso,
     sys_ts: Tso,
@@ -124,7 +123,7 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
       Rc::clone(&wake),
     )?;
     let client = &engine.store.sys_backend;
-    let sys = if client.keyspace().id() == engine.store.keyspace.id() {
+    let sys = if engine.store.sys_keyspace.id() == engine.store.keyspace.id() {
       None
     } else {
       let mut cfg = PipelineCfg::for_slot(KeyspaceSlot::Sys, sys_ts)
@@ -141,7 +140,7 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
       cfg.old_value = false;
       Some(S::open_with_wake(
         client,
-        client.keyspace(),
+        &engine.store.sys_keyspace,
         cfg,
         Rc::clone(&wake),
       )?)
@@ -156,7 +155,10 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
     })
   }
 
-  pub(super) fn restart<B: KvClient>(&mut self, engine: &EngineCtx<B>) -> Result<()>
+  pub(super) fn restart<B: KvStore + Clone + 'static>(
+    &mut self,
+    engine: &EngineCtx<B>,
+  ) -> Result<()>
   where
     S: CdcOpen<B>,
   {
@@ -165,7 +167,7 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd> AnyDbInstance<B, S, G> {
+impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> AnyDbInstance<B, S> {
   /// Readiness notification fired when the instance has a CDC batch to drain.
   #[must_use]
   pub fn infra_wake(&self) -> Rc<Notify> {
@@ -233,7 +235,7 @@ pub(crate) fn publish_invalidation(
 /// A local DDL wakes the Infra core through `source`, so draining it before
 /// every wait publishes the change to the workers without the periodic RPC
 /// delay.
-pub(crate) fn drain_source_invalidation<B: KvClient>(
+pub(crate) fn drain_source_invalidation<B: KvStore + Clone + 'static>(
   source: &MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
   engine: &EngineCtx<B>,
   watch: &mut WatchRouter<PlatWake>,
@@ -377,7 +379,7 @@ pub(crate) fn extract_control_invalidation_li(
 
 /// Feeds committed node-lease and admin control-plane rows to local watchers
 /// and frozen caches.
-pub(crate) fn apply_node_lease_change_li<B: KvClient>(
+pub(crate) fn apply_node_lease_change_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   change_li: &[CdcChange],
 ) {
@@ -393,7 +395,10 @@ pub(crate) fn apply_node_lease_change_li<B: KvClient>(
 }
 
 /// Applies committed frozen-account (211) CDC rows onto this core's caches.
-pub(crate) fn apply_admin_change_li<B: KvClient>(engine: &EngineCtx<B>, change_li: &[CdcChange]) {
+pub(crate) fn apply_admin_change_li<B: KvStore + Clone + 'static>(
+  engine: &EngineCtx<B>,
+  change_li: &[CdcChange],
+) {
   for change in change_li {
     let Some(table_id) = table_id_of(&change.key) else {
       continue;
@@ -401,7 +406,7 @@ pub(crate) fn apply_admin_change_li<B: KvClient>(engine: &EngineCtx<B>, change_l
     if table_id == SYS_ADMIN_ACCOUNT_FROZEN
       && let Some(part) = parse_frozen_key(&change.key)
     {
-      TiKvAdminPlane::<B>::invalidate_frozen_local();
+      KvAdminPlane::<B>::invalidate_frozen_local();
       engine.set_account_frozen_cached(OrgId::new(part.org_id), part.login, change.value.is_some());
     }
   }

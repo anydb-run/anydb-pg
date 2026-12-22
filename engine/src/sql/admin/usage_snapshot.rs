@@ -2,15 +2,14 @@
 
 use std::collections::BTreeMap;
 
-use anydb_admin_core::{AdminIdentity, TiKvAdminPlane};
+use anydb_admin_core::{AdminIdentity, KvAdminPlane};
 use anydb_base::{
-  DatabaseId, EngineKind, KeyBound, KeyRange, OrgId, PrefixRange, RoleScope, UserId, next_key,
-  now_ms,
+  DatabaseId, EngineKind, KeyBound, KeyRange, OrgId, PgDiag, PrefixRange, RoleScope, UserId,
+  next_key, now_ms,
 };
 use anydb_catalog::table_prefix_with;
-use anydb_kv::KvClient;
+use anydb_kv_spi::{KvStore, KvTxn};
 use anydb_org::{SYS_ORG, UserRecord, parse_org_key, parse_user_key, user_org_prefix};
-use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_pg_sysview::{
   BillingKind, RelSource, UsageBucket, UsageDbSummary, UsageOrgSummary, UsageSnapshot,
@@ -19,12 +18,11 @@ use anydb_pg_sysview::{
 use anydb_plan::{PlanNode, PlanRef};
 use anydb_tuple::ID_LEN;
 use anydb_usage::{
-  DbSummary, Error as UsageError, HOUR_MS, MonthSummary, OrgSpaceSummary, SETTLE_GRACE_MS,
-  SYS_USAGE_DB_SUMMARY,
-  SYS_USAGE_ORG_SUMMARY, SYS_USAGE_USER_SUMMARY, TiKvUsageStore, UsageTarget, UserSpaceSummary,
-  decode_db_summary_key, decode_org_summary_key, decode_raw_delta, decode_raw_hourly_key,
-  decode_user_summary_key, month_of_hour, month_start_hour, raw_hour_range,
-  settleable_hour_from_ms, table_range,
+  DbSummary, Error as UsageError, HOUR_MS, KvUsageStore, MonthSummary, OrgSpaceSummary,
+  SETTLE_GRACE_MS, SYS_USAGE_DB_SUMMARY, SYS_USAGE_ORG_SUMMARY, SYS_USAGE_USER_SUMMARY,
+  UsageTarget, UserSpaceSummary, decode_db_summary_key, decode_org_summary_key, decode_raw_delta,
+  decode_raw_hourly_key, decode_user_summary_key, month_of_hour, month_start_hour,
+  raw_hour_range, settleable_hour_from_ms, table_range,
 };
 
 use super::{admin_err_diag, identity::admin_identity_of};
@@ -40,10 +38,10 @@ struct NeededViews {
 }
 
 /// Shared state for preloading one statement's materialized usage snapshot.
-struct UsageSnapshotCtx<'a, 'b, B: KvClient + Clone + 'static> {
-  store: &'a TiKvUsageStore<B>,
+struct UsageSnapshotCtx<'a, 'b, B: KvStore + Clone + 'static> {
+  store: &'a KvUsageStore<B>,
   target: UsageTarget,
-  plane: &'a TiKvAdminPlane<B>,
+  plane: &'a KvAdminPlane<B>,
   identity: &'a AdminIdentity,
   bridge: &'a BridgeCtx<'b, B>,
   snapshot: &'a mut UsageSnapshot,
@@ -101,18 +99,20 @@ fn summary_range(table_id: i64, org: Option<OrgId>) -> KeyRange {
 }
 
 /// Paginates one control-plane key prefix at a single snapshot timestamp.
-async fn scan_control_prefix<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
+async fn scan_control_prefix<B: KvStore + Clone + 'static>(
+  plane: &KvAdminPlane<B>,
   prefix: &[u8],
   ctx: &BridgeCtx<'_, B>,
   mut on_pair: impl FnMut(&[u8], &[u8]) -> PgResult<()>,
 ) -> PgResult<()> {
   const PAGE_CNT: u32 = 256;
-  let ts = plane
+  let txn = plane
     .control()
-    .tso()
+    .begin(ctx.budget.effective_deadline())
     .await
     .map_err(|err| admin_err_diag(err.into()))?;
+  let ts = txn.start_ts();
+  let _ = txn.rollback().await;
   let end = PrefixRange::new(prefix).end().map(<[u8]>::to_vec);
   let mut begin = prefix.to_vec();
   loop {
@@ -146,7 +146,7 @@ async fn scan_control_prefix<B: KvClient + Clone + 'static>(
 
 /// Loads materialized usage summaries into `ctx.usage_snapshot` when a billing
 /// view is present in the plan. Absent billing views leave the snapshot lazy.
-pub(crate) async fn preload_usage_snapshot<B: KvClient + Clone + 'static>(
+pub(crate) async fn preload_usage_snapshot<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanRef<'_>,
 ) -> PgResult<()> {
@@ -226,8 +226,8 @@ pub(crate) async fn preload_usage_snapshot<B: KvClient + Clone + 'static>(
   Ok(())
 }
 
-async fn load_org_id_li<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
+async fn load_org_id_li<B: KvStore + Clone + 'static>(
+  plane: &KvAdminPlane<B>,
   ctx: &BridgeCtx<'_, B>,
 ) -> PgResult<Vec<OrgId>> {
   let mut prefix = table_prefix_with(SYS_ORG, 1);
@@ -243,7 +243,7 @@ async fn load_org_id_li<B: KvClient + Clone + 'static>(
   Ok(out)
 }
 
-async fn load_org_summaries<B: KvClient + Clone + 'static>(
+async fn load_org_summaries<B: KvStore + Clone + 'static>(
   ctx: &mut UsageSnapshotCtx<'_, '_, B>,
   org_id_li: &[OrgId],
   month: u32,
@@ -294,7 +294,7 @@ async fn load_org_summaries<B: KvClient + Clone + 'static>(
   Ok(())
 }
 
-async fn load_user_name_map<B: KvClient + Clone + 'static>(
+async fn load_user_name_map<B: KvStore + Clone + 'static>(
   ctx: &UsageSnapshotCtx<'_, '_, B>,
 ) -> PgResult<BTreeMap<(u64, u64), String>> {
   let mut map = BTreeMap::new();
@@ -337,7 +337,7 @@ async fn load_user_name_map<B: KvClient + Clone + 'static>(
   Ok(map)
 }
 
-async fn load_user_summaries<B: KvClient + Clone + 'static>(
+async fn load_user_summaries<B: KvStore + Clone + 'static>(
   ctx: &mut UsageSnapshotCtx<'_, '_, B>,
   month: u32,
   now_hour: u64,
@@ -395,7 +395,7 @@ async fn load_user_summaries<B: KvClient + Clone + 'static>(
   Ok(())
 }
 
-async fn load_db_summaries<B: KvClient + Clone + 'static>(
+async fn load_db_summaries<B: KvStore + Clone + 'static>(
   ctx: &mut UsageSnapshotCtx<'_, '_, B>,
 ) -> PgResult<()> {
   let scope = ctx.bridge.auth.scope;
@@ -445,7 +445,7 @@ async fn load_db_summaries<B: KvClient + Clone + 'static>(
   Ok(())
 }
 
-async fn load_buckets<B: KvClient + Clone + 'static>(
+async fn load_buckets<B: KvStore + Clone + 'static>(
   ctx: &mut UsageSnapshotCtx<'_, '_, B>,
   month: u32,
   now_hour: u64,

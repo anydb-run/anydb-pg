@@ -1,7 +1,7 @@
 //! `REASSIGN OWNED` and `DROP OWNED` execution.
 
 use anydb_base::EngineKind;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{
   acl_object::effective_obj_owner,
@@ -14,7 +14,7 @@ use super::{
 use crate::engine::ObjAclKind;
 
 /// Reassigns all schemas and tables owned by `old_role` in the current DB to `new_role`.
-pub(super) async fn exec_reassign_owned<B: KvClient>(
+pub(super) async fn exec_reassign_owned<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
@@ -41,7 +41,7 @@ pub(super) async fn exec_reassign_owned<B: KvClient>(
 }
 
 /// Drops objects owned by the named role(s) in the current database.
-pub(super) async fn exec_drop_owned<B: KvClient>(
+pub(super) async fn exec_drop_owned<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
@@ -72,7 +72,7 @@ pub(super) async fn exec_drop_owned<B: KvClient>(
 
 /// Requires a superuser, or membership in the named role, for a role-wide
 /// `REASSIGN OWNED` / `DROP OWNED` operation.
-async fn require_role_membership<B: KvClient>(
+async fn require_role_membership<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   target: RoleId,
@@ -109,7 +109,7 @@ async fn require_role_membership<B: KvClient>(
   ))
 }
 
-async fn drop_owned_table_li<B: KvClient>(
+async fn drop_owned_table_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   old_id_li: &[RoleId],
@@ -168,7 +168,7 @@ async fn drop_owned_table_li<B: KvClient>(
   Ok(())
 }
 
-async fn drop_owned_view_li<B: KvClient>(
+async fn drop_owned_view_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   old_id_li: &[RoleId],
@@ -249,7 +249,7 @@ async fn drop_owned_view_li<B: KvClient>(
   Ok(())
 }
 
-async fn drop_owned_sequence_li<B: KvClient>(
+async fn drop_owned_sequence_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   old_id_li: &[RoleId],
@@ -323,7 +323,7 @@ async fn drop_owned_sequence_li<B: KvClient>(
   Ok(())
 }
 
-async fn drop_owned_enum_li<B: KvClient>(
+async fn drop_owned_enum_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   old_id_li: &[RoleId],
@@ -412,7 +412,7 @@ async fn drop_owned_enum_li<B: KvClient>(
   Ok(())
 }
 
-async fn drop_owned_schema_li<B: KvClient>(
+async fn drop_owned_schema_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   old_id_li: &[RoleId],
@@ -470,7 +470,7 @@ async fn drop_owned_schema_li<B: KvClient>(
   Ok(())
 }
 
-async fn reassign_schema_and_table_li<B: KvClient>(
+async fn reassign_schema_and_table_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   old_id_li: &[RoleId],

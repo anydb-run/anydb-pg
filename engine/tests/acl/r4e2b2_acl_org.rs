@@ -5,7 +5,7 @@ use std::{error, rc::Rc};
 use anydb_base::{
   AuthCredential, DatabaseId, EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -18,12 +18,12 @@ use crate::{auth, support};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn diag(error: Box<anydb_pg_err::PgDiag>) -> String {
+fn diag(error: Box<anydb_base::PgDiag>) -> String {
   format!("{} ({})", error.message, error.sqlstate)
 }
 
 async fn login_id(
-  auth: &PgOrgAuth<MockTiKvClient>,
+  auth: &PgOrgAuth<ScopedMemKvStore>,
   org: &str,
   role: &str,
   db: &str,
@@ -79,7 +79,7 @@ fn drop_org_removes_databases_and_metadata() -> TestResult {
   Ok(())
 }
 
-async fn run_ok(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> Result<(), String> {
+async fn run_ok(session: &mut EmbedSqlSession<ScopedMemKvStore>, sql: &str) -> Result<(), String> {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -89,7 +89,7 @@ async fn run_ok(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> Res
 }
 
 async fn run_err(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<String, String> {
   let abort = AbortSource::new();
@@ -103,7 +103,7 @@ async fn run_err(
 }
 
 async fn query_col0_li(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<String>, String> {
   let abort = AbortSource::new();

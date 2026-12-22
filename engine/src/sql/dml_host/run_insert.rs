@@ -70,7 +70,7 @@ impl InsertRowMapper {
   }
 }
 
-async fn run_insert<B: KvClient>(
+async fn run_insert<B: KvStore + Clone + 'static>(
   ctx: DmlExecCtx<'_, B>,
   insert: &InsertNode,
   defer_autoid: bool,
@@ -351,7 +351,7 @@ async fn run_insert<B: KvClient>(
 }
 
 /// Columns the conflict `UPDATE` action assigns, used by row triggers.
-fn conflict_update_col_li<B: KvClient>(ctx: &DmlExecCtx<'_, B>, insert: &InsertNode) -> Vec<ColId> {
+fn conflict_update_col_li<B: KvStore + Clone + 'static>(ctx: &DmlExecCtx<'_, B>, insert: &InsertNode) -> Vec<ColId> {
   let Some(conflict) = &insert.on_conflict else {
     return Vec::new();
   };

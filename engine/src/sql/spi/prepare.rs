@@ -2,7 +2,7 @@
 
 use super::{super::plan_cache::param_type_li_from_oid_li, *};
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   pub(super) async fn parse_inner(
     &mut self,
     name: &str,

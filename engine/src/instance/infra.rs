@@ -4,11 +4,24 @@ use std::{collections::BTreeMap, time::Instant};
 
 use anydb_base::{DatabaseId, OrgId, RawUsageDelta, UserId, next_key, strinc};
 use anydb_catalog::{NodeLease, ObjHeader, SYS_META_OBJ, TableMeta, parse_obj_key, table_boundary};
-use anydb_kv::{GcLeaseStamp, GetReq, ReadMode, ScanReq};
+use anydb_ddl::{GcAdvance, GcLeaseStamp, GcQueue};
+use anydb_kv_spi::{KeyRange as SpiKeyRange, KvTxn};
 use anydb_store::{SqlTxn, SqlTxnCfg};
+use hlc_clock::HlcTs;
 
 use super::*;
 use crate::sql::flush_engine_table_locks;
+
+/// Allocates one snapshot HLC timestamp from `backend`.
+async fn backend_hlc_ts<B: KvStore + Clone + 'static>(
+  backend: &B,
+  budget: TimeoutBudget,
+) -> Result<HlcTs> {
+  let txn = backend.begin(budget.effective_deadline()).await?;
+  let ts = txn.start_ts();
+  let _ = txn.rollback().await;
+  Ok(ts)
+}
 
 /// Upper bound of ready CDC batches drained by one infrastructure tick.
 const CDC_TICK_BATCH_CAP: usize = 64;
@@ -55,23 +68,12 @@ impl SsiGcCursor {
   }
 }
 
-/// Encodes a raw KV key as lowercase hex for diagnostic error messages.
-pub(crate) fn format_key_hex(key: &[u8]) -> String {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  let mut out = String::with_capacity(key.len().saturating_mul(2));
-  for &byte in key {
-    out.push(HEX[usize::from(byte >> 4)] as char);
-    out.push(HEX[usize::from(byte & 0x0f)] as char);
-  }
-  out
-}
-
 /// Finishes local table-lock cleanup and then deletes the node lease.
 ///
 /// Both the Infra topology and the embedded instance call this helper after
 /// workers stopped and sessions released, so the lease never disappears while
 /// local holders are still expected to exist.
-pub(crate) async fn finish_node_shutdown<B: KvClient>(engine: &Rc<EngineCtx<B>>) {
+pub(crate) async fn finish_node_shutdown<B: KvStore + Clone + 'static>(engine: &Rc<EngineCtx<B>>) {
   if let Err(err) = flush_engine_table_locks(engine, TimeoutBudget::empty()).await {
     log::warn!("anydb: table lock shutdown cleanup failed: {}", err.message);
   }
@@ -106,19 +108,19 @@ fn decode_obj_entry(key: &[u8], raw: &[u8]) -> Result<(TableMeta, u64)> {
   let Some((org_id, db_id, schema_id, table_id)) = parse_obj_key(key) else {
     return Err(Error::runtime(format!(
       "malformed SYS_META_OBJ key in SSI GC: key={}",
-      format_key_hex(key)
+      pg_bytea::encode_hex(key)
     )));
   };
   let meta = TableMeta::decode(raw).map_err(|err| {
     Error::runtime(format!(
       "corrupt TableMeta in SSI GC for obj=({org_id},{db_id},{schema_id},{table_id}) key={}: {err}",
-      format_key_hex(key)
+      pg_bytea::encode_hex(key)
     ))
   })?;
   let header = ObjHeader::decode(raw).map_err(|err| {
     Error::runtime(format!(
       "corrupt ObjHeader in SSI GC for obj=({org_id},{db_id},{schema_id},{table_id}) key={}: {err}",
-      format_key_hex(key)
+      pg_bytea::encode_hex(key)
     ))
   })?;
   Ok((meta, header.catalog_epoch))
@@ -128,7 +130,7 @@ fn decode_obj_entry(key: &[u8], raw: &[u8]) -> Result<(TableMeta, u64)> {
 ///
 /// Returns `(deleted, completed)` where `completed` is `true` only after the
 /// entire epoch range of `active.phys_table_id` reached end-of-range.
-async fn sweep_active_table<B: KvClient>(
+async fn sweep_active_table<B: KvStore + Clone + 'static>(
   txn: &SqlTxn<B>,
   watermark: u64,
   budget: TimeoutBudget,
@@ -162,22 +164,19 @@ async fn sweep_active_table<B: KvClient>(
 /// Returns `Ok(None)` when the table no longer exists so the caller moves on
 /// to `cursor.catalog_cursor`. A corrupt descriptor returns `Err` without
 /// mutating `cursor`.
-async fn refresh_active_table<B: KvClient>(
+async fn refresh_active_table<B: KvStore + Clone + 'static>(
   backend: &B,
   budget: TimeoutBudget,
   cursor: &mut SsiGcCursor,
   active: &SsiGcTableCursor,
 ) -> Result<Option<SsiGcTableCursor>> {
-  let ts = backend.tso().await?;
+  let ts = backend_hlc_ts(backend, budget).await?;
   let value_li = backend
-    .get(GetReq {
-      key_li: vec![active.table_key.clone()],
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some("internal_ssi_gc".into()),
-    })
+    .batch_get(
+      &[active.table_key.as_slice()],
+      Some(ts),
+      budget.effective_deadline(),
+    )
     .await?;
   let Some(raw) = value_li.into_iter().next().flatten() else {
     cursor.active = None;
@@ -207,7 +206,7 @@ async fn refresh_active_table<B: KvClient>(
 /// fixed safety bound proven by one round: the round ceiling is captured before
 /// reading node leases, every live node incarnation generation is collected,
 /// and the bound is published and re-verified before any page deletes.
-pub async fn gc_ssi_epoch_tick<B: KvClient>(
+pub async fn gc_ssi_epoch_tick<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   stamp: GcLeaseStamp,
   budget: TimeoutBudget,
@@ -222,7 +221,7 @@ pub async fn gc_ssi_epoch_tick<B: KvClient>(
 /// budget or deadline is reached, `cursor` is preserved at the exact next
 /// catalog key or table epoch page so the following round continues without
 /// rescanning the catalog head.
-pub async fn gc_ssi_epoch_tick_with_page_max<B: KvClient>(
+pub async fn gc_ssi_epoch_tick_with_page_max<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   stamp: GcLeaseStamp,
   budget: TimeoutBudget,
@@ -276,20 +275,17 @@ pub async fn gc_ssi_epoch_tick_with_page_max<B: KvClient>(
       cursor.active = None;
       break;
     }
-    let meta_ts = backend.tso().await?;
+    let meta_ts = backend_hlc_ts(&backend, budget).await?;
     let pair_li = backend
-      .scan(ScanReq {
-        begin: scan_begin.clone(),
-        end: catalog_end.clone(),
-        limit: SSI_GC_TABLE_PAGE,
-        ts: meta_ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: "internal_ssi_gc".into(),
-        budget,
-        now: Instant::now(),
-      })
+      .scan(
+        &SpiKeyRange::forward(
+          scan_begin.clone(),
+          catalog_end.clone(),
+          SSI_GC_TABLE_PAGE as usize,
+        ),
+        Some(meta_ts),
+        budget.effective_deadline(),
+      )
       .await?;
     page_left = page_left.saturating_sub(1);
     if pair_li.is_empty() {
@@ -298,7 +294,9 @@ pub async fn gc_ssi_epoch_tick_with_page_max<B: KvClient>(
       break;
     }
     let full_page = pair_li.len() == SSI_GC_TABLE_PAGE as usize;
-    for (key, raw) in pair_li {
+    for pair in pair_li {
+      let key = pair.key;
+      let raw = pair.val;
       if budget.expired_kind(Instant::now()).is_some() {
         return Ok(deleted);
       }
@@ -339,7 +337,7 @@ pub async fn gc_ssi_epoch_tick_with_page_max<B: KvClient>(
   Ok(deleted)
 }
 
-impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
+impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
   /// Whether a slow worker still owes an organization revocation.
   fn org_revocation_blocked(&self) -> bool {
     self
@@ -373,10 +371,10 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     u64::try_from(folded).unwrap_or(u64::MAX)
   }
 
-  /// TiKV-backed usage store of this instance.
+  /// KV-backed usage store of this instance.
   #[inline]
   #[must_use]
-  pub const fn usage_store(&self) -> &TiKvUsageStore<B> {
+  pub const fn usage_store(&self) -> &KvUsageStore<B> {
     &self.usage_store
   }
 
@@ -421,6 +419,7 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
     }
     let mut sent = 0_usize;
     let mut coalesced_li: Vec<(InvalidationKey, Tso)> = Vec::new();
+    let mut control_li: Vec<(InvalidationKey, Tso)> = Vec::new();
     // A slow worker must drain its revocations before we read another batch.
     let mut batch_cnt = 0_usize;
     while batch_cnt < CDC_TICK_BATCH_CAP && !self.org_revocation_blocked() {
@@ -432,11 +431,9 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
           // re-confirmed before the next status query observes it.
           self.engine.end_cdc_gap();
           coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
-          for &(key, commit_ts) in &coalesced_li {
-            self.engine.apply_cdc_invalidation(key, commit_ts);
-            sent = sent.saturating_add(self.publish_key(key, commit_ts));
-          }
-          cdc::extract_control_invalidation_li(&batch.change_li, &mut coalesced_li);
+          cdc::extract_control_invalidation_li(&batch.change_li, &mut control_li);
+          coalesced_li.append(&mut control_li);
+          coalesced_li.sort_by_key(|&(_, commit_ts)| commit_ts);
           for &(key, commit_ts) in &coalesced_li {
             self.engine.apply_cdc_invalidation(key, commit_ts);
             sent = sent.saturating_add(self.publish_key(key, commit_ts));
@@ -490,21 +487,18 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
       )
       .await?;
       if let Some(lease) = lease {
+        let stamp = GcLeaseStamp {
+          keyspace_id,
+          owner_id: lease.owner_id.get(),
+          lease_epoch: lease.lease_epoch,
+        };
         let ts = self.engine.store.tso.tso().await?;
-        let backend = self.engine.kv_backend();
-        let coord = GcCoordinator::new(
-          &self.engine.store.keyspace,
-          anydb_catalog::SYS_GC_LEASE_TABLE,
-        );
         let policy = GcAdvance {
-          stamp: GcLeaseStamp {
-            keyspace_id,
-            owner_id: lease.owner_id.get(),
-            lease_epoch: lease.lease_epoch,
-          },
+          stamp,
           candidate: ts,
           ttl: GC_ADVANCE_TTL_SEC,
         };
+        let backend = self.engine.kv_backend();
         let abort = self.usage_abort.token();
         let gc_budget = infra_rpc_budget();
         let run = GcRun {
@@ -513,20 +507,15 @@ impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
           abort: &abort,
         };
         pinned(|| {
-          advance_gc_with_pd(
+          advance_gc(
             self.engine.gc_queue(),
-            &coord,
-            self.gc.as_ref(),
+            &self.engine.store.keyspace,
+            self.engine.runtime.safe_point.as_ref(),
             &backend,
             run,
           )
         })
         .await?;
-        let stamp = GcLeaseStamp {
-          keyspace_id,
-          owner_id: lease.owner_id.get(),
-          lease_epoch: lease.lease_epoch,
-        };
         if let Err(err) =
           pinned(|| gc_ssi_epoch_tick(&self.engine, stamp, gc_budget, &mut self.gc_ssi_cursor))
             .await
@@ -700,7 +689,7 @@ impl WorkerClient {
 
   /// Flushes pending watermark, snapshot and exit events without dropping on full rings.
   pub(crate) fn flush_pending(&mut self) {
-    use hio::chan::TrySendErr;
+    use hio_chan::TrySendErr;
     use topology::CoreReport;
     self.drain_summary();
     if let Some(ts) = self.pending_watermark {

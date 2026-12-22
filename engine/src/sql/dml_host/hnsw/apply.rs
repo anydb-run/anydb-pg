@@ -1,18 +1,15 @@
 //! Applying committed HNSW sync markers to the graphs.
 
-use core::cmp::Ordering;
-use std::{collections::BTreeMap, rc::Rc, time::Instant};
+use std::{collections::BTreeMap, time::Instant};
 
 use anydb_base::{ColId, IndexId, OwnedDatum, TableId, TimeoutBudget, cas_backoff_wait};
-use anydb_catalog::{handle_col, is_cas_conflict};
+use anydb_catalog::{CatalogMutation, handle_col, is_cas_conflict};
 use anydb_index::{Error as HnswError, Handle, KvHnswIndex, NodeWrite};
-use anydb_kv::{GetReq, KvClient, MutationEntry, ReadMode};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::{KvStore, KvTxn, WriteCond};
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_store::TableStore;
 use hio::yield_now;
-use hipstr::LocalHipStr;
 
 use super::{
   super::{host::EmbedDmlHost, *},
@@ -29,10 +26,8 @@ use crate::{
 const HNSW_FLUSH_BATCH: usize = 256;
 /// Conditional-update attempts before one marker sync is reported failed.
 const MARKER_RETRY_MAX: u32 = 16;
-/// Metrics label of internal marker and main-row reads.
-const MARKER_READ_SOURCE: &str = "internal_hnsw";
 
-impl<B: KvClient> EmbedDmlHost<'_, B> {
+impl<B: KvStore + Clone + 'static> EmbedDmlHost<'_, B> {
   /// Stages one row against every HNSW index of the table.
   pub(crate) fn maintain_hnsw(&mut self, handle: &Handle, old_handle: Option<&Handle>) {
     let root = self.root_index_meta();
@@ -49,7 +44,7 @@ impl<B: KvClient> EmbedDmlHost<'_, B> {
 }
 
 /// Leaf table descriptors sharing one partitioned HNSW and GIN family.
-fn marker_target_meta_li<B: KvClient>(engine: &EngineCtx<B>, root: &TableMeta) -> Vec<TableMeta> {
+fn marker_target_meta_li<B: KvStore + Clone + 'static>(engine: &EngineCtx<B>, root: &TableMeta) -> Vec<TableMeta> {
   if !engine
     .tier2
     .is_partitioned(root.org_id, root.db_id, root.table_id)
@@ -101,7 +96,7 @@ fn marker_column_for(meta: &TableMeta, root: &TableMeta, col_id: ColId) -> Optio
 /// row carries the committing transaction version; the graph write reads the
 /// current main row, atomically retires the marker with the same snapshot, and
 /// retries the whole read after any conflict.
-pub(crate) async fn flush_hnsw<B: KvClient>(
+pub(crate) async fn flush_hnsw<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   pending: &Rc<RefCell<HnswBuffer>>,
   usage: HnswUsageCtx,
@@ -199,14 +194,14 @@ enum MarkerAction {
 type ResolvedMarkerRow = (TableStore, Vec<u8>, Vec<u8>, ColId);
 
 /// Shared context of one marker synchronization run.
-struct MarkerSyncCx<'a, B: KvClient> {
+struct MarkerSyncCx<'a, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   usage: HnswUsageCtx,
   expected_version: Option<u64>,
   budget: TimeoutBudget,
 }
 
-impl<B: KvClient> MarkerSyncCx<'_, B> {
+impl<B: KvStore + Clone + 'static> MarkerSyncCx<'_, B> {
   /// Synchronizes one marker from the current main row and atomically retires it.
   async fn sync(
     &self,
@@ -222,24 +217,39 @@ impl<B: KvClient> MarkerSyncCx<'_, B> {
       budget,
     } = *self;
     let marker_key = encode_marker_key(usage.org_id.get(), usage.db_id.get(), key, handle);
+    let deadline = budget.effective_deadline();
     for attempt in 0..MARKER_RETRY_MAX {
-      let start_ts = engine
+      let txn = engine
         .backend
-        .tso()
+        .begin(deadline)
         .await
         .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-      let Some(marker_raw) = read_key_at(engine, &marker_key, start_ts, budget).await? else {
-        return Ok(false);
+      let start_ts = txn.start_ts();
+      let marker_raw = match read_key_in_txn(&txn, &marker_key, budget).await {
+        Ok(Some(raw)) => raw,
+        Ok(None) => {
+          let _ = txn.rollback().await;
+          return Ok(false);
+        }
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(err);
+        }
       };
-      let version = decode_marker_version(&marker_raw).map_err(|err| {
-        pg_error(
-          SQLSTATE_INTERNAL_ERROR,
-          format!("invalid hnsw marker: {err}"),
-        )
-      })?;
+      let version = match decode_marker_version(&marker_raw) {
+        Ok(version) => version,
+        Err(err) => {
+          let _ = txn.rollback().await;
+          return Err(pg_error(
+            SQLSTATE_INTERNAL_ERROR,
+            format!("invalid hnsw marker: {err}"),
+          ));
+        }
+      };
       if expected_version.is_some_and(|expected| expected != version) {
         // A newer main transaction owns this marker; its flush or recovery
         // synchronizes it from the newer row instead of this late flush.
+        let _ = txn.rollback().await;
         return Ok(false);
       }
       let Some(root_meta) = engine
@@ -249,6 +259,7 @@ impl<B: KvClient> MarkerSyncCx<'_, B> {
         .table_by_id_any(TableId::new(key.0))
         .map(|table| table.meta.clone())
       else {
+        let _ = txn.rollback().await;
         return Ok(false);
       };
       // A partitioned family stores every leaf row under the leaf physical
@@ -256,27 +267,43 @@ impl<B: KvClient> MarkerSyncCx<'_, B> {
       // owning leaf from the marker handle before deciding Tombstone.
       let mut resolved: Option<ResolvedMarkerRow> = None;
       for meta in marker_target_meta_li(engine, &root_meta) {
-        let store = TableStore::new(meta.clone(), handle_col(&meta))
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        let store = match TableStore::new(meta.clone(), handle_col(&meta)) {
+          Ok(store) => store,
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()));
+          }
+        };
         let Some(col) = marker_column_for(&meta, &root_meta, col_id) else {
           continue;
         };
         let row_key = store.row_key(handle);
-        if let Some(raw) = read_key_at(engine, &row_key, start_ts, budget).await? {
-          resolved = Some((store, row_key, raw, col));
-          break;
+        match read_key_in_txn(&txn, &row_key, budget).await {
+          Ok(Some(raw)) => {
+            resolved = Some((store, row_key, raw, col));
+            break;
+          }
+          Ok(None) => {}
+          Err(err) => {
+            let _ = txn.rollback().await;
+            return Err(err);
+          }
         }
       }
       let action = match resolved {
         Some((store, row_key, raw, col)) => {
           let projection = [col];
-          let value_li = store
-            .decode(
-              &raw,
-              &projection,
-              anydb_store::RowKeyAad::new(engine.kv_backend().keyspace().id(), &row_key),
-            )
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+          let value_li = match store.decode(
+            &raw,
+            &projection,
+            anydb_tuple::RowKeyAad::new(engine.store.keyspace.id(), &row_key),
+          ) {
+            Ok(val_li) => val_li,
+            Err(err) => {
+              let _ = txn.rollback().await;
+              return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()));
+            }
+          };
           match value_li.into_iter().next().map(|(_, value)| value) {
             Some(OwnedDatum::Vector(vector)) => MarkerAction::Put(vector),
             _ => MarkerAction::Tombstone,
@@ -284,7 +311,7 @@ impl<B: KvClient> MarkerSyncCx<'_, B> {
         }
         None => MarkerAction::Tombstone,
       };
-      let marker_mutation = MutationEntry::delete(&marker_key).with_assertion(Assertion::Exist);
+      let marker_mutation = CatalogMutation::delete(&marker_key).with_cond(WriteCond::IfPresent);
       // A tombstone must also flush the merge queue so deleted graph rows and
       // their mappings are retired instead of lingering forever.
       let result = match action {
@@ -296,23 +323,29 @@ impl<B: KvClient> MarkerSyncCx<'_, B> {
               neighbor_li: &[],
             }];
             index
-              .put_and_enqueue_batch_at(&write_li, vec![marker_mutation], start_ts, budget)
+              .put_and_enqueue_batch_at(&write_li, vec![marker_mutation], txn, budget)
               .await
           }
-          Err(err) => Err(err),
+          Err(err) => {
+            let _ = txn.rollback().await;
+            Err(err)
+          }
         },
         MarkerAction::Tombstone => match index.node_of_handle_at(handle, start_ts, budget).await {
           Ok(Some(node)) => {
             index
-              .mark_tombstone_at(node, vec![marker_mutation], start_ts, budget)
+              .mark_tombstone_at(node, vec![marker_mutation], txn, budget)
               .await
           }
           Ok(None) => {
             index
-              .commit_marker_delete_at(&marker_key, start_ts, budget)
+              .commit_marker_delete_at(&marker_key, txn, budget)
               .await
           }
-          Err(err) => Err(err),
+          Err(err) => {
+            let _ = txn.rollback().await;
+            Err(err)
+          }
         },
       };
       match result {
@@ -342,26 +375,16 @@ async fn wait_marker_retry(attempt: u32, budget: TimeoutBudget) -> PgResult<()> 
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
 }
 
-/// Reads one row at an explicit snapshot timestamp.
-async fn read_key_at<B: KvClient>(
-  engine: &EngineCtx<B>,
+/// Reads one row inside an active KV transaction.
+async fn read_key_in_txn<T: KvTxn>(
+  txn: &T,
   key: &[u8],
-  ts: u64,
   budget: TimeoutBudget,
 ) -> PgResult<Option<Vec<u8>>> {
-  let value_li = engine
-    .backend
-    .get(GetReq {
-      key_li: vec![key.to_vec()],
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some(LocalHipStr::from(MARKER_READ_SOURCE)),
-    })
+  txn
+    .get(key, budget.effective_deadline())
     .await
-    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-  Ok(value_li.into_iter().next().flatten())
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
 }
 
 /// Whether the resident directory still owns one `(table, index)` pair.
@@ -369,7 +392,7 @@ async fn read_key_at<B: KvClient>(
 /// The registry entry of a live index can only be out of the registry map
 /// across another task's await window, so absence with the pair resident
 /// means wait, while absence with the pair gone means a committed drop.
-pub(super) fn index_registered<B: KvClient>(engine: &EngineCtx<B>, key: HnswKey) -> bool {
+pub(super) fn index_registered<B: KvStore + Clone + 'static>(engine: &EngineCtx<B>, key: HnswKey) -> bool {
   engine
     .catalog
     .dir
@@ -470,7 +493,7 @@ fn dedup_pending_li(pending_li: &[HnswPending]) -> Vec<&HnswPending> {
 ///
 /// A marker whose index generation is no longer resident has no graph to
 /// synchronize, so it is dropped instead of blocking later scans.
-pub(crate) async fn clear_hnsw_intent_li<B: KvClient>(
+pub(crate) async fn clear_hnsw_intent_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   key_li: &[Vec<u8>],
   budget: TimeoutBudget,
@@ -509,7 +532,7 @@ pub(crate) async fn clear_hnsw_intent_li<B: KvClient>(
 
 impl HnswBuffer {
   /// Flushes the HNSW markers of one finished commit.
-  pub(crate) async fn flush_commit<B: KvClient>(
+  pub(crate) async fn flush_commit<B: KvStore + Clone + 'static>(
     engine: &EngineCtx<B>,
     pending: &Rc<RefCell<Self>>,
     start_early: (u64, bool),

@@ -2,10 +2,10 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, OrgId, TimeoutCeiling, biject64, strinc};
+use anydb_base::{DatabaseId, KeyspaceCodec, OrgId, TimeoutCeiling, biject64, strinc};
 use anydb_index::{HANDLE_TAG, Handle, KvHnsw, REVERSE_TAG, decode_vector};
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{KeyRange, KvStore};
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -23,9 +23,9 @@ type HandleMapping = (u8, Vec<u8>);
 /// Engine, session and KV probe handles of one isolated database.
 struct Fx {
   engine: Rc<support::MockEngine>,
-  cluster: MockCluster,
+  cluster: MockKvCluster,
   codec: KeyspaceCodec,
-  session: EmbedSqlSession<MockTiKvClient>,
+  session: EmbedSqlSession<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
 }
@@ -81,63 +81,65 @@ fn marker_key(
 }
 
 /// Every marker row of one database.
-fn marker_li(fx: &Fx) -> Vec<RawRow> {
+async fn marker_li(fx: &Fx) -> Result<Vec<RawRow>,TestError> {
   let begin = anydb_catalog::hnsw_intent_db_prefix(fx.org_id.get(), fx.db_id.get());
-  let Some(end) = strinc(&begin) else {
-    return Vec::new();
-  };
-  let packed = fx.codec.pack_range(&begin, &end);
-  fx.cluster
-    .scan_range(&packed.start, &packed.end, fx.cluster.tso_one(), 100_000)
+  let end = strinc(&begin).ok_or("marker prefix has no successor")?;
+  Ok(fx.engine
+    .kv_backend()
+    .scan(&KeyRange::forward(begin, end, 100_000), None, None)
+    .await
+    .map_err(|err|err.to_string())?
     .into_iter()
-    .filter_map(|(key, value)| {
-      fx.codec
-        .strip_key(&key)
-        .ok()
-        .map(|logical| (logical.to_vec(), value))
-    })
-    .collect()
+    .map(|pair| (pair.key, pair.val))
+    .collect())
 }
 
 /// Reads one raw row inside the test cluster.
-fn raw_value(fx: &Fx, key: &[u8]) -> Result<Option<Vec<u8>>, TestError> {
-  Ok(
-    fx.cluster
-      .get_value(&fx.codec.pack_key(key), fx.cluster.tso_one()),
-  )
+async fn raw_value(fx: &Fx, key: &[u8]) -> Result<Option<Vec<u8>>, TestError> {
+  fx.engine
+    .kv_backend()
+    .get(key, None, None)
+    .await
+    .map_err(|err| -> TestError { err.to_string().into() })
 }
 
 /// Deletes every graph row under `prefix`.
-fn clear_prefix(fx: &Fx, prefix: &[u8]) -> Result<(), TestError> {
+async fn clear_prefix(fx: &Fx, prefix: &[u8]) -> Result<(), TestError> {
   let end = strinc(prefix).ok_or("prefix has no successor")?;
-  let packed = fx.codec.pack_range(prefix, &end);
   let key_li = fx
-    .cluster
-    .scan_range(&packed.start, &packed.end, fx.cluster.tso_one(), 100_000)
+    .engine
+    .kv_backend()
+    .scan(
+      &KeyRange::forward(prefix.to_vec(), end, 100_000),
+      None,
+      None,
+    )
+    .await
+    .map_err(|err| -> TestError { err.to_string().into() })?
     .into_iter()
-    .filter_map(|(key, _)| {
-      fx.codec
-        .strip_key(&key)
-        .ok()
-        .map(|logical| logical.to_vec())
-    })
+    .map(|pair| pair.key)
     .collect::<Vec<_>>();
-  raw_delete_li(&fx.cluster, &fx.codec, &key_li)
+  raw_delete_li(&fx.cluster, &fx.codec, &key_li).await
 }
 
 /// Stored vector of one graph node.
-fn node_vector(fx: &Fx, spec: &KvHnsw, node: u64) -> Result<Option<Vec<f32>>, TestError> {
-  raw_value(fx, &spec.vector_key(node)?)?
+async fn node_vector(fx: &Fx, spec: &KvHnsw, node: u64) -> Result<Option<Vec<f32>>, TestError> {
+  raw_value(fx, &spec.vector_key(node)?)
+    .await?
     .map(|raw| decode_vector(&raw).map_err(|err| -> TestError { err.to_string().into() }))
     .transpose()
 }
 
 /// Forward handle mapping of one node: `(space, handle bytes)`.
-fn forward_mapping(fx: &Fx, spec: &KvHnsw, node: u64) -> Result<Option<HandleMapping>, TestError> {
+async fn forward_mapping(
+  fx: &Fx,
+  spec: &KvHnsw,
+  node: u64,
+) -> Result<Option<HandleMapping>, TestError> {
   let mut key = spec.base_prefix()?;
   key.push(HANDLE_TAG);
   key.extend_from_slice(&biject64(node).to_be_bytes());
-  let Some(raw) = raw_value(fx, &key)? else {
+  let Some(raw) = raw_value(fx, &key).await? else {
     return Ok(None);
   };
   let (&space, handle) = raw.split_first().ok_or("mapping row has no space byte")?;
@@ -145,7 +147,7 @@ fn forward_mapping(fx: &Fx, spec: &KvHnsw, node: u64) -> Result<Option<HandleMap
 }
 
 /// Reverse mapping node of one handle.
-fn reverse_node(
+async fn reverse_node(
   fx: &Fx,
   spec: &KvHnsw,
   space: u8,
@@ -155,7 +157,7 @@ fn reverse_node(
   key.push(REVERSE_TAG);
   key.push(space);
   key.extend_from_slice(handle);
-  let Some(raw) = raw_value(fx, &key)? else {
+  let Some(raw) = raw_value(fx, &key).await? else {
     return Ok(None);
   };
   Ok(Some(u64::from_be_bytes(
@@ -241,18 +243,19 @@ fn old_marker_replays_current_main_row_across_two_cold_loads() -> TestResult {
         &fx.cluster,
         &fx.codec,
         vec![(marker, 777_u64.to_be_bytes().to_vec())],
-      )?;
+      )
+      .await?;
       for _ in 0..2 {
         fx.engine.mark_db_stale(fx.org_id, fx.db_id, 0, None);
         run_sql(&mut fx.session, "SELECT count(*) FROM t").await?;
         assert!(
-          marker_li(&fx).is_empty(),
+          marker_li(&fx).await?.is_empty(),
           "a synchronized marker is retired from storage"
         );
-        assert_eq!(node_vector(&fx, &spec, 1)?, Some(vec![0.0, 1.0, 0.0]));
+        assert_eq!(node_vector(&fx, &spec, 1).await?, Some(vec![0.0, 1.0, 0.0]));
         let raw = Handle::Int(1).encode_handle();
-        assert_eq!(forward_mapping(&fx, &spec, 1)?, Some((0, raw.clone())));
-        assert_eq!(reverse_node(&fx, &spec, 0, &raw)?, Some(1));
+        assert_eq!(forward_mapping(&fx, &spec, 1).await?, Some((0, raw.clone())));
+        assert_eq!(reverse_node(&fx, &spec, 0, &raw).await?, Some(1));
         assert_eq!(main_row_vector(&mut fx, 1).await?, vec![0.0, 1.0, 0.0]);
       }
       Ok::<(), TestError>(())
@@ -263,7 +266,7 @@ fn old_marker_replays_current_main_row_across_two_cold_loads() -> TestResult {
 }
 
 #[test]
-fn marker_for_deleted_main_row_tombstones_node() -> TestResult {
+fn replay_of_deleted_row_keeps_graph_clean() -> TestResult {
   on_worker(|| {
     let rt = MockRuntime::new().map_err(|err| err.to_string())?;
     rt.block_on(async {
@@ -283,11 +286,14 @@ fn marker_for_deleted_main_row_tombstones_node() -> TestResult {
         &fx.cluster,
         &fx.codec,
         vec![(marker, 888_u64.to_be_bytes().to_vec())],
-      )?;
+      )
+      .await?;
       fx.engine.mark_db_stale(fx.org_id, fx.db_id, 0, None);
       run_sql(&mut fx.session, "SELECT count(*) FROM t").await?;
-      assert!(marker_li(&fx).is_empty());
-      assert!(raw_value(&fx, &spec.tombstone_key(1)?)?.is_some());
+      assert!(marker_li(&fx).await?.is_empty());
+      for key in [spec.vector_key(1)?, spec.tombstone_key(1)?, spec.delta_key(1)?] {
+        assert_eq!(raw_value(&fx, &key).await?, None);
+      }
       Ok::<(), TestError>(())
     })
     .map_err(|err| err.to_string())?;
@@ -304,17 +310,17 @@ fn primary_key_change_removes_old_handle() -> TestResult {
       let spec = setup_table(&mut fx).await?;
       run_sql(&mut fx.session, "INSERT INTO t VALUES (1, '[1,0,0]')").await?;
       run_sql(&mut fx.session, "UPDATE t SET id = 2 WHERE id = 1").await?;
-      assert_eq!(node_vector(&fx, &spec, 1)?, None);
-      assert_eq!(forward_mapping(&fx, &spec, 1)?, None);
+      assert_eq!(node_vector(&fx, &spec, 1).await?, None);
+      assert_eq!(forward_mapping(&fx, &spec, 1).await?, None);
       assert_eq!(
-        reverse_node(&fx, &spec, 0, &Handle::Int(1).encode_handle())?,
+        reverse_node(&fx, &spec, 0, &Handle::Int(1).encode_handle()).await?,
         None,
         "the old handle node must leave the graph"
       );
-      assert_eq!(node_vector(&fx, &spec, 2)?, Some(vec![1.0, 0.0, 0.0]));
+      assert_eq!(node_vector(&fx, &spec, 2).await?, Some(vec![1.0, 0.0, 0.0]));
       let raw2 = Handle::Int(2).encode_handle();
-      assert_eq!(forward_mapping(&fx, &spec, 2)?, Some((0, raw2.clone())));
-      assert_eq!(reverse_node(&fx, &spec, 0, &raw2)?, Some(2));
+      assert_eq!(forward_mapping(&fx, &spec, 2).await?, Some((0, raw2.clone())));
+      assert_eq!(reverse_node(&fx, &spec, 0, &raw2).await?, Some(2));
       Ok::<(), TestError>(())
     })
     .map_err(|err| err.to_string())?;
@@ -363,14 +369,15 @@ fn same_name_index_rebuild_drops_old_generation_marker() -> TestResult {
         &fx.cluster,
         &fx.codec,
         vec![(marker, 999_u64.to_be_bytes().to_vec())],
-      )?;
+      )
+      .await?;
       fx.engine.mark_db_stale(fx.org_id, fx.db_id, 0, None);
       run_sql(&mut fx.session, "SELECT count(*) FROM t").await?;
       assert!(
-        marker_li(&fx).is_empty(),
+        marker_li(&fx).await?.is_empty(),
         "the old generation marker is dropped"
       );
-      assert_eq!(node_vector(&fx, &new, 77)?, None);
+      assert_eq!(node_vector(&fx, &new, 77).await?, None);
       Ok::<(), TestError>(())
     })
     .map_err(|err| err.to_string())?;
@@ -387,7 +394,7 @@ fn retirement_failure_keeps_marker_until_next_recovery() -> TestResult {
       let spec = setup_table(&mut fx).await?;
       run_sql(&mut fx.session, "INSERT INTO t VALUES (1, '[1,0,0]')").await?;
       // Empty the graph so recovery has to rebuild the node from the main row.
-      clear_prefix(&fx, &spec.base_prefix()?)?;
+      clear_prefix(&fx, &spec.base_prefix()?).await?;
       let table_id = table_id(&fx)?;
       let marker = marker_key(
         fx.org_id,
@@ -400,7 +407,8 @@ fn retirement_failure_keeps_marker_until_next_recovery() -> TestResult {
         &fx.cluster,
         &fx.codec,
         vec![(marker.clone(), 555_u64.to_be_bytes().to_vec())],
-      )?;
+      )
+      .await?;
       // Forge a conflicting forward mapping for node 1 so binding fails.
       let mut forged_key = spec.base_prefix()?;
       forged_key.push(HANDLE_TAG);
@@ -411,19 +419,20 @@ fn retirement_failure_keeps_marker_until_next_recovery() -> TestResult {
         &fx.cluster,
         &fx.codec,
         vec![(forged_key.clone(), forged_value)],
-      )?;
+      )
+      .await?;
       fx.engine.mark_db_stale(fx.org_id, fx.db_id, 0, None);
       run_sql(&mut fx.session, "SELECT count(*) FROM t").await?;
-      assert_eq!(marker_li(&fx).len(), 1, "a failed sync keeps its marker");
-      assert_eq!(node_vector(&fx, &spec, 1)?, None);
-      raw_delete_li(&fx.cluster, &fx.codec, &[forged_key])?;
+      assert_eq!(marker_li(&fx).await?.len(), 1, "a failed sync keeps its marker");
+      assert_eq!(node_vector(&fx, &spec, 1).await?, None);
+      raw_delete_li(&fx.cluster, &fx.codec, &[forged_key]).await?;
       fx.engine.mark_db_stale(fx.org_id, fx.db_id, 0, None);
       run_sql(&mut fx.session, "SELECT count(*) FROM t").await?;
       assert!(
-        marker_li(&fx).is_empty(),
+        marker_li(&fx).await?.is_empty(),
         "the retried sync retires its marker"
       );
-      assert_eq!(node_vector(&fx, &spec, 1)?, Some(vec![1.0, 0.0, 0.0]));
+      assert_eq!(node_vector(&fx, &spec, 1).await?, Some(vec![1.0, 0.0, 0.0]));
       Ok::<(), TestError>(())
     })
     .map_err(|err| err.to_string())?;
@@ -450,11 +459,12 @@ fn marker_scan_rejects_legacy_intent_layout() -> TestResult {
         &fx.cluster,
         &fx.codec,
         vec![(legacy_key, vec![2_u8, 1_u8, 3])],
-      )?;
+      )
+      .await?;
       fx.engine.mark_db_stale(fx.org_id, fx.db_id, 0, None);
       run_sql(&mut fx.session, "SELECT count(*) FROM t").await?;
       assert_eq!(
-        marker_li(&fx).len(),
+        marker_li(&fx).await?.len(),
         1,
         "a legacy intent row is rejected and preserved"
       );

@@ -1,6 +1,6 @@
 //! Row-level security policy DDL and trigger target resolution.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{
   acl_object::effective_obj_owner,
@@ -11,7 +11,7 @@ use super::{
 };
 use crate::engine::ObjAclKind;
 
-pub(super) async fn exec_create_policy<B: KvClient>(
+pub(super) async fn exec_create_policy<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   def: &PolicyDef,
 ) -> PgResult<()> {
@@ -164,7 +164,7 @@ pub(super) async fn exec_create_policy<B: KvClient>(
 /// Policy and trigger DDL changes plan semantics on the owning table without
 /// rewriting its descriptor; bumping the version makes every cached plan that
 /// pins the table stale for local pruning and peer refresh.
-pub(super) async fn bump_table_version<B: KvClient>(
+pub(super) async fn bump_table_version<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   table_id: TableId,
@@ -208,7 +208,7 @@ pub(super) struct TriggerTargetRel {
   pub(super) column_li: Vec<ColumnMeta>,
 }
 
-pub(super) fn resolve_trigger_relation<B: KvClient>(
+pub(super) fn resolve_trigger_relation<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   table_parts: &[String],

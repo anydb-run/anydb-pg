@@ -5,7 +5,7 @@ use core::fmt::Write as _;
 use std::{error, rc::Rc, thread};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
@@ -22,7 +22,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn setup_cluster_session(
   tag: &str,
-) -> Result<(MockCluster, EmbedSqlSession<MockTiKvClient>), Box<dyn error::Error>> {
+) -> Result<(MockKvCluster, EmbedSqlSession<ScopedMemKvStore>), Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let cluster = engine.sim_cluster().ok_or("mock cluster is unavailable")?;
   let (org, db, role) = engine

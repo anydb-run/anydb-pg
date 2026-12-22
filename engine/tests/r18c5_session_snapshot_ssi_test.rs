@@ -1,231 +1,38 @@
 //! Tests for idle session disconnect fast path, O(log N)/O(1) snapshot tracking,
 //! SSI lease proof reuse, and Infra `PublishSnapshot` group commit (r18c5).
 
+#[path = "support/probe_store.rs"]
+mod probe_store;
+#[path = "support/shared_mock.rs"]
+mod shared_mock;
 mod support;
 
-use std::{
-  cell::{Cell, RefCell},
-  error,
-  rc::Rc,
-  time::{Duration, Instant},
-};
+use std::{error, rc::Rc, time::Duration};
 
-use anydb_base::{AdaptiveWindow, TimeoutBudget, TimeoutCeiling, WindowCfg};
-use anydb_catalog::{Catalog, CatalogInvalidation, LockWake, MeshLockWake, node_lease_key};
+use anydb_base::{KeyspaceCodec, TimeoutBudget, TimeoutCeiling};
+use anydb_catalog::{Catalog, CatalogInvalidation, LockWake, MeshLockWake};
 use anydb_cdc::{CdcChangeBatch, PipelineCfg};
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
-  Route, ScanLockReq, ScanLockResp, ScanReq, TxnHeartbeatHub,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, TopologyRuntime, auth::auth_lookup, run_topology_with_boot,
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{AnyDbConfig, CdcFeedSpi, CdcOpen, Result as RuntimeResult, RuntimeCdcFeed};
-use hio::{
-  MockRuntime,
-  chan::{MRx, MTx, mpmc},
-  time::{sleep, timeout},
-};
+use hio::MockRuntime;
+use hio_chan::mpmc;
+use hio_exec::{sleep, timeout};
 use hio_sync::AbortSource;
+use probe_store::ProbeStore;
+use shared_mock::SharedMockClient;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-#[derive(Default)]
-struct KvCounters {
-  tso_cnt: Cell<usize>,
-  get_cnt: Cell<usize>,
-  scan_cnt: Cell<usize>,
-  prewrite_cnt: Cell<usize>,
-  lease_get_cnt: Cell<usize>,
-  lease_prewrite_cnt: Cell<usize>,
-}
-
-impl KvCounters {
-  fn reset(&self) {
-    self.tso_cnt.set(0);
-    self.get_cnt.set(0);
-    self.scan_cnt.set(0);
-    self.prewrite_cnt.set(0);
-    self.lease_get_cnt.set(0);
-    self.lease_prewrite_cnt.set(0);
-  }
-}
-
-fn is_node_lease_key(key: &[u8], expected: &[u8]) -> bool {
-  !expected.is_empty() && key.ends_with(expected)
-}
-
-#[derive(Clone)]
-struct CountingKv {
-  inner: MockTiKvClient,
-  lease_key: Rc<Vec<u8>>,
-  cnt: Rc<KvCounters>,
-}
-
-impl CountingKv {
-  fn new(inner: MockTiKvClient, node_id: u64) -> Self {
-    Self {
-      inner,
-      lease_key: Rc::new(node_lease_key(node_id)),
-      cnt: Rc::new(KvCounters::default()),
-    }
-  }
-}
-
-impl KvIdentity for CountingKv {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvTxnRpc for CountingKv {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.cnt.prewrite_cnt.set(self.cnt.prewrite_cnt.get() + 1);
-    if req
-      .mutation_li
-      .iter()
-      .any(|m| is_node_lease_key(&m.key, &self.lease_key))
-    {
-      self
-        .cnt
-        .lease_prewrite_cnt
-        .set(self.cnt.lease_prewrite_cnt.get() + 1);
-    }
-    self.inner.prewrite(req).await
-  }
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-impl KvClient for CountingKv {
-  async fn tso(&self) -> KvResult<u64> {
-    self.cnt.tso_cnt.set(self.cnt.tso_cnt.get() + 1);
-    self.inner.tso().await
-  }
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.cnt.get_cnt.set(self.cnt.get_cnt.get() + 1);
-    if req
-      .key_li
-      .iter()
-      .any(|k| is_node_lease_key(k, &self.lease_key))
-    {
-      self.cnt.lease_get_cnt.set(self.cnt.lease_get_cnt.get() + 1);
-    }
-    self.inner.get(req).await
-  }
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.cnt.scan_cnt.set(self.cnt.scan_cnt.get() + 1);
-    self.inner.scan(req).await
-  }
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.cnt.scan_cnt.set(self.cnt.scan_cnt.get() + 1);
-    self.inner.scan_reverse(req).await
-  }
-  async fn scan_byte(&self, req: ScanReq, byte_max: usize) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.cnt.scan_cnt.set(self.cnt.scan_cnt.get() + 1);
-    self.inner.scan_byte(req, byte_max).await
-  }
-  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
-    self.inner.scan_lock(req).await
-  }
-  async fn get_store_safe_ts(
-    &self,
-    s: u64,
-    b: &[u8],
-    e: &[u8],
-    bg: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self.inner.get_store_safe_ts(s, b, e, bg, now).await
-  }
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
-  }
-}
-
-async fn exec<B: KvClient>(session: &mut EmbedSqlSession<B>, sql: &str) -> Result<(), String> {
+async fn exec<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
+  sql: &str,
+) -> Result<(), String> {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -243,12 +50,13 @@ fn idle_disconnects_and_normal_commits_skip_tasks_and_lock_wake() -> TestResult 
       worker_core_cnt: 1,
       ..AnyDbConfig::default()
     };
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let codec = support::resolve_keyspace(&cluster, &cfg)?;
-    let kv = CountingKv::new(MockTiKvClient::new(cluster, codec), 51);
+    let (kv, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
     let wake = Rc::new(MeshLockWake::new()?);
-    let engine = Rc::new(EngineCtx::from_backend_with_wake(
-      kv.clone(),
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace_and_wake(
+      kv,
+      codec,
       &cfg,
       51,
       Rc::clone(&wake),
@@ -265,7 +73,7 @@ fn idle_disconnects_and_normal_commits_skip_tasks_and_lock_wake() -> TestResult 
       hio::yield_now().await;
     }
 
-    kv.cnt.reset();
+    metric.reset();
     let wake_before = wake.epoch();
     for _ in 0..10_000 {
       let idle = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
@@ -279,10 +87,18 @@ fn idle_disconnects_and_normal_commits_skip_tasks_and_lock_wake() -> TestResult 
       wake_before,
       "idle session disconnects must not signal lock_wake"
     );
-    assert_eq!(kv.cnt.get_cnt.get(), 0, "idle disconnects must not hit KV Get");
-    assert_eq!(kv.cnt.scan_cnt.get(), 0, "idle disconnects must not scan KV");
     assert_eq!(
-      kv.cnt.prewrite_cnt.get(),
+      metric.get_req_cnt.get(),
+      0,
+      "idle disconnects must not hit KV Get"
+    );
+    assert_eq!(
+      metric.scan_req_cnt.get(),
+      0,
+      "idle disconnects must not scan KV"
+    );
+    assert_eq!(
+      metric.write_commit_cnt.get(),
       0,
       "idle disconnects must not write KV"
     );
@@ -370,11 +186,12 @@ fn serializable_reuses_published_lease_without_redundant_get_node_lease() -> Tes
       worker_core_cnt: 1,
       ..AnyDbConfig::default()
     };
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let codec = support::resolve_keyspace(&cluster, &cfg)?;
-    let kv = CountingKv::new(MockTiKvClient::new(cluster, codec), 52);
-    let engine = Rc::new(EngineCtx::from_backend_with_wake(
-      kv.clone(),
+    let (kv, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace_and_wake(
+      kv,
+      codec,
       &cfg,
       52,
       Rc::new(MeshLockWake::new()?),
@@ -394,36 +211,36 @@ fn serializable_reuses_published_lease_without_redundant_get_node_lease() -> Tes
 
     // First SERIALIZABLE publishes node lease once; no redundant get_node_lease
     // (only 1 CAS Get inside upsert_node_lease; table_lock adds 1 separate check on table access).
-    kv.cnt.reset();
+    metric.reset();
     exec(&mut s_pin, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
     exec(&mut s_pin, "SELECT id FROM t_ssi").await?;
     let first_ts = engine.oldest_active_start_ts();
     assert!(first_ts > 0);
     assert_eq!(
-      kv.cnt.lease_prewrite_cnt.get(),
+      metric.node_lease_commit_cnt.get(),
       1,
       "first SERIALIZABLE must publish SYS_NODE_LEASE once"
     );
     assert_eq!(
-      kv.cnt.lease_get_cnt.get(),
+      metric.node_lease_get_cnt.get(),
       2,
       "expected 1 upsert_node_lease Get + 1 table_lock Get (0 redundant attach get_node_lease)"
     );
 
     // Subsequent SERIALIZABLE transactions with start_ts >= oldest reuse proof.
     let mut s_fast = EmbedSqlSession::new(Rc::clone(&engine), auth);
-    let mut attach_prewrite = 0_usize;
-    let mut attach_lease_get = 0_usize;
-    let mut commit_lease_get = 0_usize;
+    let mut attach_prewrite = 0_u64;
+    let mut attach_lease_get = 0_u64;
+    let mut commit_lease_get = 0_u64;
     for _ in 0..32 {
-      kv.cnt.reset();
+      metric.reset();
       exec(&mut s_fast, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
       exec(&mut s_fast, "SELECT 1").await?;
-      attach_prewrite += kv.cnt.lease_prewrite_cnt.get();
-      attach_lease_get += kv.cnt.lease_get_cnt.get();
-      kv.cnt.reset();
+      attach_prewrite += metric.node_lease_commit_cnt.get();
+      attach_lease_get += metric.node_lease_get_cnt.get();
+      metric.reset();
       exec(&mut s_fast, "COMMIT").await?;
-      commit_lease_get += kv.cnt.lease_get_cnt.get();
+      commit_lease_get += metric.node_lease_get_cnt.get();
     }
     assert_eq!(
       attach_prewrite, 0,
@@ -437,14 +254,14 @@ fn serializable_reuses_published_lease_without_redundant_get_node_lease() -> Tes
       commit_lease_get, 32,
       "expected exactly 1 SSI commit-time lease verification per commit"
     );
-    kv.cnt.reset();
+    metric.reset();
     for _ in 0..16 {
       exec(&mut s_fast, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
       exec(&mut s_fast, "SELECT id FROM t_ssi").await?;
       exec(&mut s_fast, "COMMIT").await?;
     }
     assert_eq!(
-      kv.cnt.lease_prewrite_cnt.get(),
+      metric.node_lease_commit_cnt.get(),
       0,
       "reused lease proof over table access must still skip SYS_NODE_LEASE writes"
     );
@@ -504,279 +321,6 @@ fn many_concurrent_serializable_snapshots_track_exact_min_in_order() -> TestResu
   })
 }
 
-struct SendMock(MockTiKvClient);
-
-// SAFETY: one token is created and only crosses threads inside a capacity-1 channel.
-unsafe impl Send for SendMock {}
-
-struct ClientGuard<'a> {
-  tx: &'a MTx<mpmc::Ring<SendMock>>,
-  client: Option<SendMock>,
-}
-
-impl ClientGuard<'_> {
-  fn as_client(&self) -> KvResult<&MockTiKvClient> {
-    self
-      .client
-      .as_ref()
-      .map(|inner| &inner.0)
-      .ok_or(KvError::RegionError("shared mock client token missing"))
-  }
-}
-
-impl Drop for ClientGuard<'_> {
-  fn drop(&mut self) {
-    if let Some(client) = self.client.take() {
-      let _ = self.tx.send(client);
-    }
-  }
-}
-
-type WindowList = Vec<(u64, Rc<AdaptiveWindow>)>;
-
-thread_local! {
-  static HUB: RefCell<Option<Rc<TxnHeartbeatHub<SharedClient>>>> =
-    const { RefCell::new(None) };
-  static WINDOW_LI: RefCell<WindowList> =
-    const { RefCell::new(Vec::new()) };
-}
-
-struct SharedClient {
-  keyspace: KeyspaceCodec,
-  cluster_id: u64,
-  client_tx: MTx<mpmc::Ring<SendMock>>,
-  client_rx: MRx<mpmc::Ring<SendMock>>,
-}
-
-impl Clone for SharedClient {
-  fn clone(&self) -> Self {
-    Self {
-      keyspace: KeyspaceCodec::new(self.keyspace.id(), self.keyspace.name()),
-      cluster_id: self.cluster_id,
-      client_tx: self.client_tx.clone(),
-      client_rx: self.client_rx.clone(),
-    }
-  }
-}
-
-// SAFETY: clones rebuild their own `KeyspaceCodec`; the inner mock client token is exclusive.
-unsafe impl Send for SharedClient {}
-// SAFETY: channel endpoints are `Sync` and the inner mock client is never shared concurrently.
-unsafe impl Sync for SharedClient {}
-
-impl SharedClient {
-  fn new(cluster: MockCluster, keyspace: KeyspaceCodec) -> KvResult<Self> {
-    let cluster_id = cluster.cluster_id();
-    let (client_tx, client_rx) = mpmc::bounded_block::<SendMock>(1);
-    client_tx
-      .send(SendMock(MockTiKvClient::new(cluster, keyspace.clone())))
-      .map_err(|_| KvError::RegionError("shared mock token init failed"))?;
-    Ok(Self {
-      keyspace,
-      cluster_id,
-      client_tx,
-      client_rx,
-    })
-  }
-
-  fn lock_client(&self) -> KvResult<ClientGuard<'_>> {
-    let client = self
-      .client_rx
-      .recv_timeout(Duration::from_secs(30))
-      .map_err(|_| KvError::RegionError("shared mock client token timed out"))?;
-    Ok(ClientGuard {
-      tx: &self.client_tx,
-      client: Some(client),
-    })
-  }
-}
-
-impl KvIdentity for SharedClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    &self.keyspace
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.cluster_id
-  }
-}
-
-impl KvTxnRpc for SharedClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.lock_client()?.as_client()?.prewrite(req).await
-  }
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.lock_client()?.as_client()?.commit(req).await
-  }
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.lock_client()?.as_client()?.rollback(req).await
-  }
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.lock_client()?.as_client()?.pessimistic_lock(req).await
-  }
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self
-      .lock_client()?
-      .as_client()?
-      .pessimistic_rollback(req)
-      .await
-  }
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self
-      .lock_client()?
-      .as_client()?
-      .check_secondary_lock(req)
-      .await
-  }
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.lock_client()?.as_client()?.check_txn_status(req).await
-  }
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.lock_client()?.as_client()?.resolve_lock(req).await
-  }
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.lock_client()?.as_client()?.heartbeat(req).await
-  }
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.lock_client()?.as_client()?.flush(req).await
-  }
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.lock_client()?.as_client()?.buffer_get(req).await
-  }
-}
-
-impl KvClient for SharedClient {
-  fn heartbeat_hub(&self) -> Option<Rc<TxnHeartbeatHub<Self>>> {
-    Some(HUB.with(|cell| {
-      cell
-        .borrow_mut()
-        .get_or_insert_with(|| TxnHeartbeatHub::spawn(self.clone()))
-        .clone()
-    }))
-  }
-  async fn tso(&self) -> KvResult<u64> {
-    self.lock_client()?.as_client()?.tso().await
-  }
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.lock_client()?.as_client()?.get(req).await
-  }
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.lock_client()?.as_client()?.scan(req).await
-  }
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.lock_client()?.as_client()?.scan_reverse(req).await
-  }
-  async fn scan_byte(&self, req: ScanReq, byte_max: usize) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self
-      .lock_client()?
-      .as_client()?
-      .scan_byte(req, byte_max)
-      .await
-  }
-  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
-    self.lock_client()?.as_client()?.scan_lock(req).await
-  }
-  async fn get_store_safe_ts(
-    &self,
-    s: u64,
-    b: &[u8],
-    e: &[u8],
-    bg: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .lock_client()?
-      .as_client()?
-      .get_store_safe_ts(s, b, e, bg, now)
-      .await
-  }
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.lock_client()?.as_client()?.coprocessor(req).await
-  }
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.lock_client()?.as_client()?.destroy_range(req).await
-  }
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self
-      .lock_client()
-      .ok()
-      .and_then(|g| g.as_client().ok().map(|c| c.route(start, end)))
-      .unwrap_or_default()
-  }
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    WINDOW_LI.with(|cell| {
-      let mut window_li = cell.borrow_mut();
-      if let Some((_, window)) = window_li.iter().find(|(id, _)| *id == store_id) {
-        return Rc::clone(window);
-      }
-      let window = Rc::new(AdaptiveWindow::new(WindowCfg::new()));
-      window_li.push((store_id, Rc::clone(&window)));
-      window
-    })
-  }
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self
-      .lock_client()
-      .ok()
-      .and_then(|g| {
-        g.as_client()
-          .ok()
-          .map(|c| c.route_prefix(start, end, max_region))
-      })
-      .unwrap_or_default()
-  }
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self
-      .lock_client()
-      .ok()
-      .and_then(|g| {
-        g.as_client()
-          .ok()
-          .map(|c| c.route_suffix(lower, upper, max_region))
-      })
-      .unwrap_or_default()
-  }
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .lock_client()?
-      .as_client()?
-      .warm_prefix(start, end, max_region, budget)
-      .await
-  }
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .lock_client()?
-      .as_client()?
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self
-      .lock_client()
-      .ok()
-      .and_then(|g| g.as_client().ok().and_then(|c| c.region_cnt(key_li)))
-  }
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self
-      .lock_client()?
-      .as_client()?
-      .warm_region_cnt(key_li)
-      .await
-  }
-}
-
 struct SharedCdcFeed;
 
 impl CdcFeedSpi for SharedCdcFeed {
@@ -786,9 +330,9 @@ impl CdcFeedSpi for SharedCdcFeed {
   fn abort(&mut self) {}
 }
 
-impl CdcOpen<SharedClient> for SharedCdcFeed {
+impl CdcOpen<SharedMockClient> for SharedCdcFeed {
   fn open(
-    _client: &SharedClient,
+    _client: &SharedMockClient,
     _keyspace: &KeyspaceCodec,
     _cfg: PipelineCfg,
   ) -> RuntimeResult<RuntimeCdcFeed<Self>> {
@@ -804,9 +348,9 @@ fn multicore_workers_publish_and_reuse_snapshot_lease() -> TestResult {
     worker_core_cnt: 2,
     ..AnyDbConfig::default()
   };
-  let cluster = MockCluster::new();
+  let cluster = MockKvCluster::new();
   let codec = support::resolve_keyspace(&cluster, &cfg)?;
-  let shared = SharedClient::new(cluster, codec)?;
+  let shared = SharedMockClient::new(cluster, codec);
   let check = shared.clone();
   let (stop_tx, stop_rx) = mpmc::null_async();
   let (_source_tx, source_rx) = mpmc::bounded_async::<CatalogInvalidation>(4);
@@ -814,7 +358,7 @@ fn multicore_workers_publish_and_reuse_snapshot_lease() -> TestResult {
   let (w1_done_tx, w1_done_rx) = mpmc::bounded_async::<()>(1);
   let (w2_done_tx, w2_done_rx) = mpmc::bounded_async::<()>(1);
 
-  let _boot_li = run_topology_with_boot::<SharedClient, SharedCdcFeed, _, _, _, _>(
+  let _boot_li = run_topology_with_boot::<SharedMockClient, SharedCdcFeed, _, _, _, _>(
     cfg,
     TopologyRuntime {
       plugin_set: &plugin_set,

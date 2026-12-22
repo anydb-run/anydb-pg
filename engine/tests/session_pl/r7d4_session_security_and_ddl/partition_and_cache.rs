@@ -73,8 +73,9 @@ fn alter_sequence_persists_pg_sequence_immediately_and_across_reload() -> TestRe
 
     // Reload a fresh EngineCtx over the same persisted cluster storage.
     let keyspace = resolve_keyspace(&cluster, &cfg)?;
-    let engine2 = Rc::new(EngineCtx::from_backend(
-      MockTiKvClient::new(cluster, keyspace),
+    let engine2 = Rc::new(EngineCtx::from_backend_with_keyspace(
+      cluster.scoped(keyspace.clone()),
+      keyspace,
       &cfg,
     )?);
     engine2
@@ -306,8 +307,9 @@ fn view_trigger_cache_cleared_on_reload_and_db_drop() -> TestResult {
     );
 
     let keyspace2 = resolve_keyspace(&cluster, &cfg)?;
-    let engine2 = Rc::new(EngineCtx::from_backend(
-      MockTiKvClient::new(cluster.clone(), keyspace2),
+    let engine2 = Rc::new(EngineCtx::from_backend_with_keyspace(
+      cluster.scoped(keyspace2.clone()),
+      keyspace2,
       &cfg,
     )?);
     engine2

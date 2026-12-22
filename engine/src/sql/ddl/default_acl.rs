@@ -2,7 +2,7 @@
 //! persistence, and operator-class validation.
 
 use anydb_base::{DatabaseId, OrgId};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_org::OrgRole;
 
 use super::{
@@ -28,7 +28,7 @@ pub(super) struct RoleDefaultSyncReq<'a> {
 }
 
 /// Persists `ALTER DEFAULT PRIVILEGES ... GRANT|REVOKE ... ON TABLES|SEQUENCES|ROUTINES`.
-pub(super) async fn exec_alter_default_priv<B: KvClient>(
+pub(super) async fn exec_alter_default_priv<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
@@ -145,7 +145,7 @@ pub(super) async fn exec_alter_default_priv<B: KvClient>(
 }
 
 /// Persists or clears a role's startup `SET role` target under org scope.
-pub(super) async fn sync_role_default_guc<B: KvClient>(
+pub(super) async fn sync_role_default_guc<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   req: RoleDefaultSyncReq<'_>,
@@ -232,7 +232,7 @@ pub(super) async fn sync_role_default_guc<B: KvClient>(
 }
 
 /// Enables persisted strict ACL enforcement for `(org_id, db_id)`.
-pub(super) async fn mark_db_acl_strict<B: KvClient>(
+pub(super) async fn mark_db_acl_strict<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -283,7 +283,7 @@ pub(super) fn parse_table_priv_bits(priv_li: &[String]) -> PgResult<u16> {
 }
 
 /// Validates the schema-qualified name of `CREATE OPERATOR CLASS`.
-pub(super) fn validate_operator_class<B: KvClient>(
+pub(super) fn validate_operator_class<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,

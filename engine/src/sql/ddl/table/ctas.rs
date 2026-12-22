@@ -1,12 +1,12 @@
 //! `CREATE TABLE ... AS SELECT` column derivation.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::super::{parse_table::ParsedTable, parse_util::collect_ident_list, prelude::*};
 use crate::sql::dml_host::require_persistable_column_type;
 
 /// Parameters of one `CREATE TABLE ... AS SELECT` column derivation.
-pub(super) struct CtasParseReq<'a, 'ast, B: KvClient> {
+pub(super) struct CtasParseReq<'a, 'ast, B: KvStore + Clone + 'static> {
   pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
   pub(super) arena: &'a AstArena<'ast>,
@@ -17,7 +17,7 @@ pub(super) struct CtasParseReq<'a, 'ast, B: KvClient> {
 }
 
 /// Derives the output columns of `CREATE TABLE ... AS SELECT`.
-pub(super) fn ctas_parsed_table<B: KvClient>(
+pub(super) fn ctas_parsed_table<B: KvStore + Clone + 'static>(
   req: CtasParseReq<'_, '_, B>,
 ) -> PgResult<ParsedTable> {
   let CtasParseReq {

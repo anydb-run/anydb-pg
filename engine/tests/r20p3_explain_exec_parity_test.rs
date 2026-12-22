@@ -1,13 +1,12 @@
 //! End-to-end parity test verifying single-table, multi-table,
 //! `IN (SELECT ... GROUP BY ... HAVING ...)`, and CTE queries share the exact
-//! same pushdown plan between `EXPLAIN (TIKV)` and execution (`r20p3`).
+//! same pushdown plan between `EXPLAIN (SCAN)` and execution (`r20p3`).
 
 use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv::{CoprClient, KvClient};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_kv_spi::KvStore;
+use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -17,11 +16,11 @@ mod support;
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 
-fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
+fn diag(error: Box<anydb_base::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-async fn run_rows<B: KvClient>(
+async fn run_rows<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   sql: &str,
 ) -> TestResult<Vec<Vec<String>>> {
@@ -51,7 +50,7 @@ async fn run_rows<B: KvClient>(
   Ok(rows)
 }
 
-async fn run_explain<B: KvClient>(
+async fn run_explain<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   sql: &str,
 ) -> TestResult<String> {
@@ -64,17 +63,12 @@ async fn run_explain<B: KvClient>(
 }
 
 #[test]
-fn explain_tikv_and_exec_share_pushdown_for_single_join_in_having_and_cte() -> TestResult {
+fn explain_scan_and_exec_share_pushdown_for_single_join_in_having_and_cte() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default().validate()?;
-    let cluster = MockCluster::new();
-    let keyspace = support::resolve_keyspace(&cluster, cfg.as_inner())?;
-    let backend = MockTiKvClient::new(cluster, keyspace);
-    let exec_engine = Rc::new(EngineCtx::from_backend(backend.clone(), cfg.as_inner())?);
-    let mut dag_engine_inner = EngineCtx::from_backend(backend.clone(), cfg.as_inner())?;
-    dag_engine_inner.install_copr_client(Rc::new(CoprClient::new(backend)));
-    let dag_engine = Rc::new(dag_engine_inner);
+    let exec_engine = Rc::new(support::mock_engine(cfg.as_inner())?);
+    let dag_engine = Rc::clone(&exec_engine);
     let (org, database, role) = exec_engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -102,10 +96,10 @@ fn explain_tikv_and_exec_share_pushdown_for_single_join_in_having_and_cte() -> T
         vec!["2".to_owned(), "20".to_owned()],
       ]
     );
-    let single_plan = run_explain(&mut explain_session, &format!("EXPLAIN (TIKV) {q_single}")).await?;
+    let single_plan = run_explain(&mut explain_session, &format!("EXPLAIN (SCAN) {q_single}")).await?;
     assert!(
       single_plan.contains("TableScan") && single_plan.contains("Selection"),
-      "unexpected single-table EXPLAIN (TIKV):\n{single_plan}"
+      "unexpected single-table EXPLAIN (SCAN):\n{single_plan}"
     );
 
     // 2. Multi-table join query.
@@ -121,10 +115,10 @@ fn explain_tikv_and_exec_share_pushdown_for_single_join_in_having_and_cte() -> T
         vec!["5".to_owned(), "1".to_owned()],
       ]
     );
-    let join_plan = run_explain(&mut explain_session, &format!("EXPLAIN (TIKV) {q_join}")).await?;
+    let join_plan = run_explain(&mut explain_session, &format!("EXPLAIN (SCAN) {q_join}")).await?;
     assert!(
-      join_plan.contains("TiKV Leaf DAG:") || join_plan.contains("TableScan"),
-      "expected multi-leaf DAGs in join EXPLAIN (TIKV):\n{join_plan}"
+      join_plan.contains("ScanPushdown") || join_plan.contains("TableScan"),
+      "expected multi-leaf pushdowns in join EXPLAIN (SCAN):\n{join_plan}"
     );
 
     // 3. IN (SELECT ... GROUP BY ... HAVING ...).
@@ -135,10 +129,10 @@ fn explain_tikv_and_exec_share_pushdown_for_single_join_in_having_and_cte() -> T
       in_rows,
       vec![vec!["1".to_owned()], vec!["3".to_owned()]]
     );
-    let in_plan = run_explain(&mut explain_session, &format!("EXPLAIN (TIKV) {q_in}")).await?;
+    let in_plan = run_explain(&mut explain_session, &format!("EXPLAIN (SCAN) {q_in}")).await?;
     assert!(
-      in_plan.contains("PartialAgg") || in_plan.contains("TiKV Leaf DAG:"),
-      "expected subquery leaf DAG in IN+HAVING EXPLAIN (TIKV):\n{in_plan}"
+      in_plan.contains("PartialAgg") || in_plan.contains("ScanPushdown"),
+      "expected subquery leaf pushdown in IN+HAVING EXPLAIN (SCAN):\n{in_plan}"
     );
 
     // 4. Shared CTE referenced twice with distinct filters.
@@ -148,10 +142,10 @@ fn explain_tikv_and_exec_share_pushdown_for_single_join_in_having_and_cte() -> T
        WHERE a.amt = 10 AND b.amt = 20 ORDER BY a.id";
     let cte_rows = run_rows(&mut session, q_cte).await?;
     assert_eq!(cte_rows, vec![vec!["1".to_owned()]]);
-    let cte_plan = run_explain(&mut explain_session, &format!("EXPLAIN (TIKV) {q_cte}")).await?;
+    let cte_plan = run_explain(&mut explain_session, &format!("EXPLAIN (SCAN) {q_cte}")).await?;
     assert!(
       cte_plan.contains("TableScan"),
-      "expected CTE scan DAG in EXPLAIN (TIKV):\n{cte_plan}"
+      "expected CTE scan pushdown in EXPLAIN (SCAN):\n{cte_plan}"
     );
 
     Ok(())

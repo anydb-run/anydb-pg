@@ -1,6 +1,6 @@
 //! Function and routine DDL.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_err::SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE;
 
 use super::{
@@ -20,7 +20,7 @@ mod resolve;
 pub(in crate::sql::ddl) use resolve::expr_unquoted_text;
 pub(crate) use resolve::schema_id_for_name;
 
-pub(crate) fn default_routine_schema<B: KvClient>(
+pub(crate) fn default_routine_schema<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   search_li: &[String],
@@ -42,7 +42,7 @@ pub(crate) fn default_routine_schema<B: KvClient>(
   ))
 }
 
-pub(super) fn parse_drop_func_sig<B: KvClient>(
+pub(super) fn parse_drop_func_sig<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   search_li: &[String],
@@ -77,7 +77,7 @@ pub(super) fn parse_drop_func_sig<B: KvClient>(
 
 /// Resolves one parsed routine argument type against enums, plugins and
 /// built-in scalar types.
-fn resolve_routine_arg_type<B: KvClient>(
+fn resolve_routine_arg_type<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   search_li: &[String],
@@ -102,7 +102,7 @@ fn resolve_routine_arg_type<B: KvClient>(
 }
 
 /// Requires the caller to hold schema creation privileges (`owner`, `CREATE`, or superuser).
-pub(crate) async fn require_schema_create<B: KvClient>(
+pub(crate) async fn require_schema_create<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
@@ -113,7 +113,7 @@ pub(crate) async fn require_schema_create<B: KvClient>(
 }
 
 /// Requires caller ownership before `CREATE OR REPLACE` overwrites an existing routine.
-pub(crate) async fn require_routine_replace_owner<B: KvClient>(
+pub(crate) async fn require_routine_replace_owner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sig_text: &str,
@@ -125,7 +125,7 @@ pub(crate) async fn require_routine_replace_owner<B: KvClient>(
 
 /// Persists one routine row and records its in-memory identity.
 /// The caller decides `owner_role_id`; the catalog row is written first.
-pub(crate) async fn persist_routine_obj<B: KvClient>(
+pub(crate) async fn persist_routine_obj<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sig_text: &str,
@@ -189,7 +189,7 @@ pub(crate) async fn persist_routine_obj<B: KvClient>(
 }
 
 /// Requires the caller to own the schema identified by `schema_id`.
-async fn require_schema_owner<B: KvClient>(
+async fn require_schema_owner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
@@ -216,7 +216,7 @@ async fn require_schema_owner<B: KvClient>(
   super::acl_object::require_schema_owner_strict(engine, auth, schema_id, budget).await
 }
 
-pub(super) async fn exec_drop_function<B: KvClient>(
+pub(super) async fn exec_drop_function<B: KvStore + Clone + 'static>(
   plugin: PluginDdl<'_, B>,
   arena: &AstArena<'_>,
   drop: &DropStmt,
@@ -438,7 +438,7 @@ pub(super) async fn exec_drop_function<B: KvClient>(
   Ok(())
 }
 
-pub(super) async fn exec_create_function<B: KvClient>(
+pub(super) async fn exec_create_function<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   def: &FunctionDef,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
@@ -522,7 +522,7 @@ pub(super) async fn exec_create_function<B: KvClient>(
 
 /// Reverts a statement-scoped plugin log, including its `SYS_META_EXT` rows.
 #[cfg(feature = "pg_abi")]
-pub(super) async fn rollback_statement_plugin_txn<B: KvClient>(
+pub(super) async fn rollback_statement_plugin_txn<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   state_rc: &Rc<RefCell<PluginTxnState>>,
   budget: TimeoutBudget,
@@ -534,7 +534,7 @@ pub(super) async fn rollback_statement_plugin_txn<B: KvClient>(
   revert_plugin_undo(engine, scope, undo_li, budget).await
 }
 
-pub(super) async fn exec_create_c_function<B: KvClient>(
+pub(super) async fn exec_create_c_function<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   def: &FunctionDef,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,

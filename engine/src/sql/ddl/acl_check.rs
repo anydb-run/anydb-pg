@@ -1,7 +1,7 @@
 //! DDL privilege checks for database/schema `CREATE`, schema ownership, and type `USAGE`.
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_plan::resolve_role_member;
 
 use super::prelude::*;
@@ -12,7 +12,7 @@ use crate::{
 
 /// Returns the effective owner of a view, sequence, or enum type, falling back
 /// to the owning schema when no explicit object owner record exists.
-pub(super) fn effective_obj_owner<B: KvClient>(
+pub(super) fn effective_obj_owner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -37,7 +37,7 @@ pub(super) fn effective_obj_owner<B: KvClient>(
 }
 
 /// Collects `auth.role_id` plus every role it transitively inherits in the org.
-pub(super) async fn caller_effective_role_id_li<B: KvClient>(
+pub(super) async fn caller_effective_role_id_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   budget: TimeoutBudget,
@@ -61,7 +61,7 @@ pub(super) async fn caller_effective_role_id_li<B: KvClient>(
 }
 
 /// Validates `CREATE` privilege on the current database when strict ACLs are active.
-pub(super) async fn require_db_create<B: KvClient>(
+pub(super) async fn require_db_create<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   budget: TimeoutBudget,
@@ -112,7 +112,7 @@ pub(super) async fn require_db_create<B: KvClient>(
 }
 
 /// Validates `CREATE` privilege on `schema_id` when strict ACLs are active.
-pub(super) async fn require_schema_create_acl<B: KvClient>(
+pub(super) async fn require_schema_create_acl<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
@@ -125,7 +125,7 @@ pub(super) async fn require_schema_create_acl<B: KvClient>(
 }
 
 /// Validates `CREATE` privilege on `schema_id` unconditionally (owner, DB owner, or `CREATE`).
-pub(super) async fn require_schema_create_strict<B: KvClient>(
+pub(super) async fn require_schema_create_strict<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
@@ -138,7 +138,7 @@ pub(super) async fn require_schema_create_strict<B: KvClient>(
 }
 
 /// Requires caller direct/inherited ownership of `schema_id` (excludes `CREATE` grant).
-pub(super) async fn require_schema_owner_strict<B: KvClient>(
+pub(super) async fn require_schema_owner_strict<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
@@ -166,7 +166,7 @@ pub(super) async fn require_schema_owner_strict<B: KvClient>(
   ))
 }
 
-async fn require_schema_create_inner<B: KvClient>(
+async fn require_schema_create_inner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
@@ -232,7 +232,7 @@ async fn require_schema_create_inner<B: KvClient>(
 }
 
 /// Validates `USAGE` privilege on enum type `enum_oid` when strict ACLs are active.
-pub(super) async fn require_type_usage_acl<B: KvClient>(
+pub(super) async fn require_type_usage_acl<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   enum_oid: u32,

@@ -7,8 +7,9 @@ use std::{
 };
 
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv::KvClient;
-use hio::{time::sleep, yield_now};
+use anydb_kv_spi::KvStore;
+use hio::yield_now;
+use hio_exec::sleep;
 use hipstr::LocalHipStr;
 
 use super::*;
@@ -36,7 +37,7 @@ thread_local! {
     const { RefCell::new(Vec::new()) };
 }
 
-pub(super) fn register_engine_rc<B: KvClient>(
+pub(super) fn register_engine_rc<B: KvStore + Clone + 'static>(
   engine_rc: &Rc<EngineCtx<B>>,
   auth: &SessionIdentity,
 ) {
@@ -56,7 +57,7 @@ pub(super) fn register_engine_rc<B: KvClient>(
   });
 }
 
-pub(super) fn lookup_engine_rc<B: KvClient>(
+pub(super) fn lookup_engine_rc<B: KvStore + Clone + 'static>(
   engine_key: usize,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -78,7 +79,7 @@ pub(super) fn lookup_engine_rc<B: KvClient>(
   })
 }
 
-pub(super) fn register_abort_map<B: KvClient>(engine: &EngineCtx<B>) {
+pub(super) fn register_abort_map<B: KvStore + Clone + 'static>(engine: &EngineCtx<B>) {
   let engine_key = engine_key_of(engine);
   let map = Rc::clone(&engine.cluster.sub_abort);
   SUB_ABORT_MAPS.with(|reg| {
@@ -157,7 +158,9 @@ pub(super) fn subscription_run_oid(run_id: u64) -> u32 {
 }
 
 /// Per-core lease owner base derived from node and worker core ids.
-pub(super) fn subscription_owner_raw(engine: &EngineCtx<impl KvClient>) -> [u8; 16] {
+pub(super) fn subscription_owner_raw(
+  engine: &EngineCtx<impl KvStore + Clone + 'static>,
+) -> [u8; 16] {
   let mut raw = engine.node_owner_raw();
   let core_id = u32::try_from(engine.cluster.core_id.get()).unwrap_or(u32::MAX);
   raw[4..8].copy_from_slice(&core_id.to_be_bytes());

@@ -8,8 +8,7 @@ use std::{error, rc::Rc};
 use anydb_base::{ColId, DatabaseId, IndexId, OrgId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::{DatabaseMeta, IndexKind, IndexMeta, TableMeta};
 use anydb_cdc::InvalidationKey;
-use anydb_kv::KvClient;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_org::{OrgMeta, OrgRole};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
@@ -24,14 +23,14 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 struct Setup {
   cfg: AnyDbConfig,
-  engine: Rc<EngineCtx<MockTiKvClient>>,
-  session: EmbedSqlSession<MockTiKvClient>,
+  engine: Rc<EngineCtx<ScopedMemKvStore>>,
+  session: EmbedSqlSession<ScopedMemKvStore>,
   org: OrgMeta,
   db: DatabaseMeta,
   role: OrgRole,
 }
 
-async fn exec(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> Result<(), String> {
+async fn exec(session: &mut EmbedSqlSession<ScopedMemKvStore>, sql: &str) -> Result<(), String> {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -80,7 +79,7 @@ async fn setup_hnsw() -> Result<Setup, String> {
 }
 
 fn table_meta(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
   name: &str,
@@ -111,8 +110,7 @@ async fn rewrite_table(
   let ts = setup
     .engine
     .probe()
-    .kv
-    .backend()
+    .tso
     .tso()
     .await
     .map_err(|err| err.to_string())?;
@@ -144,7 +142,7 @@ async fn rewrite_table(
   Ok(meta)
 }
 
-fn fresh_node(setup: &Setup) -> Result<Rc<EngineCtx<MockTiKvClient>>, String> {
+fn fresh_node(setup: &Setup) -> Result<Rc<EngineCtx<ScopedMemKvStore>>, String> {
   setup
     .engine
     .clone_node(&setup.cfg)

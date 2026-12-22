@@ -1,11 +1,11 @@
-//! Inbound apply sink backed by one core TiKV client.
+//! Inbound apply sink backed by one core KV store.
 
-use anydb_autoid::{SysIdAllocator, TiKvAutoIdStore};
+use anydb_autoid::{KvAutoIdStore, SysIdAllocator};
 use anydb_base::{RawUsageDelta, TableId};
 use anydb_catalog::TxIdAllocator;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_trigger::RowImage;
-use hio::sync::Mutex;
+use hio_sync::Mutex;
 
 use super::*;
 use crate::sql::dml_host::{HnswBuffer, ReplTriggerRunner};
@@ -18,7 +18,9 @@ mod sync;
 mod txn;
 
 use pending::{CopyCommitTarget, PendingCommit, pending_commit_key};
-use sync::{CopyCtx, SubSyncCtx, copy_cursor_key, decode_copy_cursor};
+use sync::{
+  CopyCtx, SubSyncCtx, copy_cursor_key, decode_copy_cursor, decode_pending_ack, pending_ack_key,
+};
 use txn::TriggerCfg;
 
 /// Callback folding one committed inbound transaction's raw deltas into the
@@ -26,14 +28,14 @@ use txn::TriggerCfg;
 pub(crate) type InboundUsageMeter = Rc<dyn Fn(OrgId, DatabaseId, u64, RawUsageDelta)>;
 
 /// Storage binding of one inbound replication sink.
-pub struct InboundSinkStorage<B: KvClient = TiKvClient> {
+pub struct InboundSinkStorage<B: KvStore + Clone + 'static = PendingKvStore> {
   /// Storage backend of the target database.
   pub backend: B,
 }
 
 /// Applies replicated changes from a remote publisher straight into local
 /// [`TableStore`] with `txn_source = REPL_INBOUND_SOURCE` for loop avoidance.
-pub struct EmbedInboundSink<B: KvClient = TiKvClient> {
+pub struct EmbedInboundSink<B: KvStore + Clone + 'static = PendingKvStore> {
   backend: B,
   dir: Rc<RefCell<OrgCatalog>>,
   org_id: OrgId,
@@ -45,7 +47,7 @@ pub struct EmbedInboundSink<B: KvClient = TiKvClient> {
   tier2: Tier2State<B>,
   auto_id: Rc<AutoIdCache<B>>,
   /// Cluster-global allocator for synthetic row handles of primary-key-less tables.
-  row_id_alloc: Option<Rc<SysIdAllocator<TiKvAutoIdStore<B>>>>,
+  row_id_alloc: Option<Rc<SysIdAllocator<KvAutoIdStore<B>>>>,
   /// Per-database durable write transaction-id allocator.
   txid_alloc: Rc<TxIdAllocator<B>>,
   /// HNSW graph mutations staged until the inbound transaction commits.
@@ -70,7 +72,7 @@ pub struct EmbedInboundSink<B: KvClient = TiKvClient> {
   usage_meter: Option<InboundUsageMeter>,
 }
 
-impl<B: KvClient> Drop for EmbedInboundSink<B> {
+impl<B: KvStore + Clone + 'static> Drop for EmbedInboundSink<B> {
   fn drop(&mut self) {
     if let Some(cfg) = &self.trigger_cfg {
       cfg.engine.tier2.drop_session(cfg.session_id);
@@ -78,7 +80,7 @@ impl<B: KvClient> Drop for EmbedInboundSink<B> {
   }
 }
 
-impl<B: KvClient> EmbedInboundSink<B> {
+impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
   /// Creates an inbound sink targeting one `(org_id, db_id)` database.
   #[must_use]
   pub fn new(
@@ -121,7 +123,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
 
   /// Installs the cluster-global row handle allocator for primary-key-less targets.
   #[must_use]
-  pub fn with_row_id_allocator(mut self, alloc: Rc<SysIdAllocator<TiKvAutoIdStore<B>>>) -> Self {
+  pub fn with_row_id_allocator(mut self, alloc: Rc<SysIdAllocator<KvAutoIdStore<B>>>) -> Self {
     self.row_id_alloc = Some(alloc);
     self
   }
@@ -176,7 +178,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
   }
 }
 
-impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
+impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
   async fn begin(&mut self, txn_source: u64) -> ReplResult<()> {
     self.begin_inbound(txn_source).await
   }
@@ -198,6 +200,9 @@ impl<B: KvClient> InboundSink for EmbedInboundSink<B> {
   }
 
   async fn insert(&mut self, relation: &InboundRelation, row: &InboundRow) -> ReplResult<()> {
+    if self.consume_copy_skip(relation) {
+      return Ok(());
+    }
     if self.trigger_cfg.is_some() && self.active_txn.is_none() {
       let _ = self.ensure_txn_rc().await?;
     }

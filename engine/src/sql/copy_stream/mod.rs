@@ -9,20 +9,21 @@ use core::{cell::RefCell, future::Future, mem::size_of};
 use std::{collections::VecDeque, rc::Rc, time::Instant};
 
 use anydb_base::{Datum, OwnedDatum, SqlDecimal};
-use anydb_exec::{CopyCfg, CopyFormat, CopyParser, DataChunk, DataRow, ExecContext, PhysExec};
+use anydb_exec::{CopyCfg, CopyParser, DataChunk, DataRow, ExecContext, PhysExec};
 use anydb_expr::EvalEffect;
 use anydb_pg_proto::{DecodeBuf, PgResult, encode_datum_binary, pg_error};
 use anydb_pg_sysview::GucWrite;
 use anydb_plan::ir::CopyConfig;
 use anydb_sql_dialect::PgDialect;
-use hio::{Either, JoinHandle, select, time::sleep};
+use hio::{Either, JoinHandle, select};
+use hio_exec::sleep;
 use hio_sync::{AbortSource, AbortToken, Notify};
+use record_boundary::Scanner;
 
 use super::{
   exec_bridge::{PgQueryProvider, exec_diag},
   *,
 };
-use crate::sql::dml_host::split_record_li;
 
 mod codec;
 mod decode;
@@ -37,39 +38,6 @@ pub(crate) use stream::{
 /// Largest slice copied into the raw decoder buffer per append.
 const COPY_IN_CHUNK_BYTE: usize = 64 * 1024;
 
-/// Incremental record-boundary scanner state across inbound chunks.
-struct RecordScan {
-  /// Next unexamined byte in the raw buffer.
-  pos: usize,
-  /// A text backslash consumed the following byte.
-  escape: bool,
-  /// A CSV field is currently inside quotes.
-  quoted: bool,
-  /// A CSV closing quote was seen and the next byte is outside the field.
-  after_quote: bool,
-  /// A CSV field has not seen any byte yet.
-  field_empty: bool,
-  /// A CSV field started with a quote.
-  was_quoted: bool,
-  /// A CSV quote in doubled-quote mode needs its following byte.
-  quote_pending: bool,
-}
-
-impl RecordScan {
-  /// Starts scanning one record at `pos`.
-  fn start(pos: usize) -> Self {
-    Self {
-      pos,
-      escape: false,
-      quoted: false,
-      after_quote: false,
-      field_empty: true,
-      was_quoted: false,
-      quote_pending: false,
-    }
-  }
-}
-
 /// Incremental decoder of one `COPY FROM STDIN` stream.
 ///
 /// Decoded rows stay in a bounded batch and flush once the batch budget is
@@ -77,20 +45,14 @@ impl RecordScan {
 pub(crate) struct CopyInDecoder {
   /// Persistent parse state; options and column types live here once.
   parser: CopyParser<'static>,
-  /// Input format of the active stream.
-  format: CopyFormat,
-  /// CSV delimiter byte.
-  delimiter: u8,
-  /// CSV quote byte.
-  quote: u8,
-  /// CSV escape byte.
-  escape: u8,
   /// Raw text/CSV buffer; consumed bytes before `tail_head` are compacted away.
   tail: Vec<u8>,
   /// Start of unparsed text/CSV bytes in `tail`.
   tail_head: usize,
   /// Incremental record-boundary scanner over `tail`.
-  tail_scan: RecordScan,
+  tail_scan: Option<Scanner>,
+  /// Offset of the next byte to feed, relative to the current tail buffer.
+  tail_pos: usize,
   /// Raw binary buffer; consumed bytes before `bin_head` are compacted away.
   bin_buf: Vec<u8>,
   /// Start of unparsed binary bytes in `bin_buf`.

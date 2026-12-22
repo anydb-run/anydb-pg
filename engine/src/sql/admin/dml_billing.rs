@@ -1,15 +1,15 @@
 //! Usage writes routed from `anydb.usage` DML.
 
 use anydb_admin_core::{
-  AdminIdentity, OrgAdminSpi, TiKvAdminPlane, UsageAdminSpi, UsageField, UsageReading,
+  AdminIdentity, KvAdminPlane, OrgAdminSpi, UsageAdminSpi, UsageField, UsageReading,
   spi::{UsageKeyReq, UsagePendingReq},
 };
-use anydb_base::{DatabaseId, EngineKind, OrgId, OwnedDatum, TimeoutBudget};
-use anydb_kv::KvClient;
+use anydb_base::{DatabaseId, EngineKind, OrgId, OwnedDatum, PgDiag, TimeoutBudget};
+use anydb_kv_spi::KvStore;
 use anydb_org::{
   BillingResource, DbInstall, DbReceipt, DbReservation, Error as OrgError,
 };
-use anydb_pg_err::{PgDiag, SQLSTATE_INVALID_PARAMETER_VALUE};
+use anydb_pg_err::SQLSTATE_INVALID_PARAMETER_VALUE;
 use anydb_pg_proto::{PgResult, pg_error};
 use serde::Deserialize;
 
@@ -75,8 +75,8 @@ fn billing_resource_err(err: OrgError) -> Box<PgDiag> {
 
 /// Finds one persisted directory entry for the exact organization, engine and
 /// database identifiers using one anydb_org snapshot point lookup.
-async fn find_billing_resource<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
+async fn find_billing_resource<B: KvStore + Clone + 'static>(
+  plane: &KvAdminPlane<B>,
   org_id: OrgId,
   engine_kind: EngineKind,
   db_id: DatabaseId,
@@ -161,8 +161,8 @@ fn check_optional<T: Copy + PartialEq>(field: &str, given: Option<T>, trusted: T
   Ok(())
 }
 
-pub(super) async fn exec_usage_write<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
+pub(super) async fn exec_usage_write<B: KvStore + Clone + 'static>(
+  plane: &KvAdminPlane<B>,
   identity: &AdminIdentity,
   pair_li: &[(String, ScalarVal)],
   budget: TimeoutBudget,
@@ -196,8 +196,8 @@ pub(super) async fn exec_usage_write<B: KvClient + Clone + 'static>(
   .await
 }
 
-pub(super) async fn exec_usage_update<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
+pub(super) async fn exec_usage_update<B: KvStore + Clone + 'static>(
+  plane: &KvAdminPlane<B>,
   identity: &AdminIdentity,
   where_pair_li: &[(String, ScalarVal)],
   set_pair_li: &[(String, ScalarVal)],
@@ -253,8 +253,8 @@ fn usage_user_scope_err() -> Box<PgDiag> {
   )
 }
 
-async fn write_usage<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
+async fn write_usage<B: KvStore + Clone + 'static>(
+  plane: &KvAdminPlane<B>,
   identity: &AdminIdentity,
   target: BillingTarget<'_>,
   value_str: &str,

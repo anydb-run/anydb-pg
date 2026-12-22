@@ -1,7 +1,7 @@
 //! ACL and object-owner cloning helpers for `CREATE DATABASE ... TEMPLATE ...`.
 
 use anydb_base::{DatabaseId, OrgId, TableId};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use ihash::HashMap;
 
 use super::prelude::*;
@@ -19,7 +19,7 @@ pub(super) struct CloneIdMap<'a> {
 
 /// Copies database strictness, table ACLs, object ACLs, object owners, and
 /// default privileges from `src_db_id` to `dst_db_id`.
-pub(super) async fn clone_acl_state<B: KvClient>(
+pub(super) async fn clone_acl_state<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   src_db_id: DatabaseId,
@@ -48,7 +48,7 @@ pub(super) async fn clone_acl_state<B: KvClient>(
   clone_default_acl_li(engine, org_id, src_db_id, dst_db_id, budget).await
 }
 
-async fn clone_table_acl_li<B: KvClient>(
+async fn clone_table_acl_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   src_db_id: DatabaseId,
@@ -86,7 +86,7 @@ async fn clone_table_acl_li<B: KvClient>(
   Ok(())
 }
 
-async fn clone_obj_acl_li<B: KvClient>(
+async fn clone_obj_acl_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   src_db_id: DatabaseId,
@@ -124,7 +124,7 @@ async fn clone_obj_acl_li<B: KvClient>(
   Ok(())
 }
 
-async fn clone_obj_owner_li<B: KvClient>(
+async fn clone_obj_owner_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   src_db_id: DatabaseId,
@@ -160,7 +160,7 @@ async fn clone_obj_owner_li<B: KvClient>(
   Ok(())
 }
 
-async fn clone_default_acl_li<B: KvClient>(
+async fn clone_default_acl_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   src_db_id: DatabaseId,

@@ -1,7 +1,7 @@
 //! Session construction, timeouts and usage accounting.
 
 use anydb_base::{RawUsageDelta, UserId, now_ms};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_usage::HOUR_MS;
 
 use super::{prelude::*, *};
@@ -12,7 +12,7 @@ mod guc;
 #[doc(hidden)]
 pub use catalog::sql_reads_replication_slots;
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Opens a session for one authenticated login.
   #[must_use]
   pub fn new(engine: Rc<EngineCtx<B>>, auth: SessionIdentity) -> Self {
@@ -67,7 +67,10 @@ impl<B: KvClient> EmbedSqlSession<B> {
       effective_auth.org_id,
       effective_auth.role_id,
       effective_auth.db_id,
-    ) && let Some(snapshot) = engine.cached_org_snapshot(effective_auth.org_id)
+    ) && let Some(snapshot) = engine
+      .cached_org_snapshot(effective_auth.org_id)
+      .filter(|snapshot| snapshot.pg_role_of(target_id).is_some())
+      .or_else(|| engine.cached_pg_role_snapshot(effective_auth.org_id, effective_auth.role_id))
       && let Some(target) = snapshot.pg_role_of(target_id)
     {
       let member_ok = login_auth.is_superuser
@@ -344,7 +347,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
   }
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Overrides the backend read-row counter hook (test hook).
   #[doc(hidden)]
   pub fn set_read_row_take_fn_for_test(&mut self, f: fn(&B) -> u64) {

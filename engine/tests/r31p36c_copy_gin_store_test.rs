@@ -1,9 +1,9 @@
-//! `r31p36c`: COPY flushes GIN maintenance directly through `TiKvGinStore`.
+//! `r31p36c`: COPY flushes GIN maintenance directly through `KvGinStore`.
 
 use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -15,7 +15,7 @@ mod support;
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn exec_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   text: &str,
 ) -> Result<Vec<Vec<Option<Vec<u8>>>>, Box<dyn error::Error>> {
   let abort = AbortSource::new();

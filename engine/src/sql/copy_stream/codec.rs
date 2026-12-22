@@ -20,7 +20,10 @@ impl CopyInDecoder {
         break;
       }
       let mut pos = row_start;
-      match self.parser.next_row(&self.tail[..record_end], &mut pos) {
+      match self
+        .parser
+        .next_row_final(&self.tail[..record_end], &mut pos)
+      {
         Ok(Some(row)) => {
           let row_byte = decoded_row_byte(&row);
           let first = self.row_li.is_empty() && added.is_empty();
@@ -36,14 +39,14 @@ impl CopyInDecoder {
             return Err(cap_diag());
           }
           if !first && (too_big || over_stage) {
-            self.tail_scan = RecordScan::start(row_start);
+            self.tail_pos = row_start;
             self.flush_requested = true;
             break;
           }
           added_byte = added_byte.saturating_add(row_byte);
           added.push((row, row_byte));
           self.tail_head = pos;
-          self.tail_scan = RecordScan::start(pos);
+          self.tail_pos = pos;
           // A single record may exceed the batch target up to `work_mem`; it
           // becomes a batch of its own so the decoded staging stays bounded.
           if first && (too_big || over_stage) {
@@ -52,13 +55,12 @@ impl CopyInDecoder {
           }
         }
         Ok(None) => {
-          if pos > self.tail_head {
-            self.tail_head = pos;
-            self.tail_scan = RecordScan::start(pos);
-          } else {
-            self.tail_head = record_end;
-            self.tail_scan = RecordScan::start(record_end);
+          if self.parser.ended() {
+            self.clear_tail();
+            break;
           }
+          // Empty lines and headers also consume their framed record.
+          self.tail_head = record_end;
         }
         Err(err) => {
           parse_diag = Some(bad_copy(err));
@@ -80,103 +82,21 @@ impl CopyInDecoder {
 
   /// Advances the incremental scanner to the end of one complete record.
   fn scan_record_end(&mut self) -> Option<usize> {
-    let mut pos = self.tail_scan.pos.max(self.tail_head);
-    if pos > self.tail.len() {
-      pos = self.tail.len();
+    let chunk = &self.tail[self.tail_pos..];
+    let end = self.tail_scan.as_mut()?.feed(chunk);
+    let consumed = end.unwrap_or(chunk.len());
+    self.scan_byte = self.scan_byte.saturating_add(consumed);
+    self.tail_pos += consumed;
+    end.map(|_| self.tail_pos)
+  }
+
+  pub(super) fn clear_tail(&mut self) {
+    self.tail.clear();
+    self.tail_head = 0;
+    self.tail_pos = 0;
+    if let Some(scanner) = &mut self.tail_scan {
+      scanner.reset();
     }
-    match self.format {
-      CopyFormat::Text => {
-        while pos < self.tail.len() {
-          let byte = self.tail[pos];
-          self.scan_byte = self.scan_byte.saturating_add(1);
-          pos += 1;
-          if self.tail_scan.escape {
-            self.tail_scan.escape = false;
-            continue;
-          }
-          if byte == b'\\' {
-            self.tail_scan.escape = true;
-            continue;
-          }
-          if byte == b'\n' {
-            self.tail_scan.pos = pos;
-            return Some(pos);
-          }
-        }
-      }
-      CopyFormat::Csv => {
-        while pos < self.tail.len() {
-          let byte = self.tail[pos];
-          self.scan_byte = self.scan_byte.saturating_add(1);
-          if self.tail_scan.quote_pending {
-            self.tail_scan.quote_pending = false;
-            if byte == self.quote {
-              pos += 1;
-              continue;
-            }
-            self.tail_scan.quoted = false;
-            self.tail_scan.after_quote = true;
-          }
-          if self.tail_scan.quoted {
-            if self.tail_scan.escape {
-              self.tail_scan.escape = false;
-              if byte == self.quote || byte == self.escape {
-                pos += 1;
-                continue;
-              }
-            }
-            if byte == self.escape && self.escape != self.quote {
-              self.tail_scan.escape = true;
-              pos += 1;
-              continue;
-            }
-            if byte == self.quote {
-              if self.escape == self.quote {
-                self.tail_scan.quote_pending = true;
-              } else {
-                self.tail_scan.quoted = false;
-                self.tail_scan.after_quote = true;
-              }
-              pos += 1;
-              continue;
-            }
-            pos += 1;
-            continue;
-          }
-          if self.tail_scan.after_quote {
-            if byte == self.delimiter {
-              self.tail_scan.after_quote = false;
-              self.tail_scan.was_quoted = false;
-              self.tail_scan.field_empty = true;
-            } else if byte == b'\n' {
-              self.tail_scan.pos = pos + 1;
-              return Some(pos + 1);
-            } else if byte != b'\r' {
-              self.tail_scan.after_quote = false;
-              self.tail_scan.field_empty = false;
-            }
-            pos += 1;
-            continue;
-          }
-          if byte == self.quote && self.tail_scan.field_empty && !self.tail_scan.was_quoted {
-            self.tail_scan.quoted = true;
-            self.tail_scan.was_quoted = true;
-          } else if byte == b'\n' {
-            self.tail_scan.pos = pos + 1;
-            return Some(pos + 1);
-          } else if byte == self.delimiter {
-            self.tail_scan.field_empty = true;
-            self.tail_scan.was_quoted = false;
-          } else if byte != b'\r' {
-            self.tail_scan.field_empty = false;
-          }
-          pos += 1;
-        }
-      }
-      CopyFormat::Binary => return None,
-    }
-    self.tail_scan.pos = pos;
-    None
   }
 
   /// Drops the consumed prefix once it reaches half of the text buffer.
@@ -186,9 +106,7 @@ impl CopyInDecoder {
       return;
     }
     if head >= self.tail.len() {
-      self.tail.clear();
-      self.tail_head = 0;
-      self.tail_scan = RecordScan::start(0);
+      self.clear_tail();
       return;
     }
     if head.saturating_mul(2) < self.tail.len() {
@@ -199,7 +117,7 @@ impl CopyInDecoder {
     self.tail.truncate(remain);
     self.copy_byte = self.copy_byte.saturating_add(remain);
     self.tail_head = 0;
-    self.tail_scan.pos = self.tail_scan.pos.saturating_sub(head);
+    self.tail_pos -= head;
   }
 
   /// Drops the consumed prefix once it reaches half of the binary buffer.

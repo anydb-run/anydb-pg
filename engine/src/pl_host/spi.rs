@@ -9,12 +9,14 @@ use std::rc::Rc;
 
 use anydb_base::{ColId, OwnedDatum, SqlType, TableId};
 use anydb_catalog::{ColumnMeta, TableMeta};
-use anydb_engine_spi::SessionIdentity;
+use anydb_engine_spi::{
+  PluginSqlResult, PluginSqlRow, Result as PluginResult, SessionIdentity, plugin_err,
+};
 use anydb_exec::{
   DataRow, EvalEnv, SlotValue, SyncCheckpoint, dialect_policy, predicate_holds_env,
 };
 use anydb_expr::{ExprId, ExprNode, FuncId as ExprFuncId};
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_READ_ONLY_SQL_TRANSACTION};
 use anydb_pg_sysview::PgSysViewProvider;
@@ -22,7 +24,6 @@ use anydb_plan::{
   AggFunc, BindContext, CatalogView, PlanId, PlanIr, PlanNode, PlanRef, RoleContext,
   SequenceCallKind, StmtKind,
 };
-use anydb_plugin_spi::{PluginSqlResult, PluginSqlRow, Result as PluginResult, plugin_err};
 use anydb_sql_dialect::PgDialect;
 use anydb_store::TableStore;
 use ihash::HashMap;
@@ -32,16 +33,13 @@ use super::{
   util::tick,
 };
 use crate::{
-  engine::{EmbedCatalog, EngineCtx},
+  engine::{EmbedCatalog, EngineCtx, PendingKvStore},
   sql::{
     dml_host::scan::scan_table_all,
     exec_bridge::{check_plan_table_priv, exec_diag, handle_col, internal, store_diag},
     util::effective_search_path,
   },
 };
-
-/// One result of a synchronous `SPI_execute` call.
-pub(crate) type SpiOutcome = PluginSqlResult;
 
 type SpiRowPair = (Vec<u8>, Vec<(ColId, OwnedDatum)>);
 
@@ -61,7 +59,7 @@ pub(crate) struct SpiCatalog {
 }
 
 /// Session-scoped cache backing synchronous `SPI_execute`.
-pub(crate) struct SpiCache<B: KvClient = TiKvClient> {
+pub(crate) struct SpiCache<B: KvStore + Clone + 'static = PendingKvStore> {
   engine: Rc<EngineCtx<B>>,
   auth: SessionIdentity,
   bypass_rls: bool,
@@ -73,7 +71,7 @@ pub(crate) struct SpiCache<B: KvClient = TiKvClient> {
   checkpoint: SyncCheckpoint,
 }
 
-impl<B: KvClient> SpiCache<B> {
+impl<B: KvStore + Clone + 'static> SpiCache<B> {
   /// Builds one cache bound to the session identity and catalog.
   pub(crate) fn new(
     engine: Rc<EngineCtx<B>>,
@@ -162,7 +160,7 @@ impl<B: KvClient> SpiCache<B> {
     sql: &str,
     read_only: bool,
     max_row: u64,
-  ) -> PluginResult<SpiOutcome> {
+  ) -> PluginResult<PluginSqlResult> {
     if let Some(active) = SyncCheckpoint::current() {
       self.checkpoint = active;
     } else {
@@ -442,7 +440,7 @@ fn role_context(auth: &SessionIdentity, bypass_rls: bool) -> RoleContext {
   }
 }
 
-fn spi_error(message: &str) -> anydb_plugin_spi::PluginErr {
+fn spi_error(message: &str) -> anydb_engine_spi::PluginErr {
   plugin_err("XX000", message.to_owned())
 }
 

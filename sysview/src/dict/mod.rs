@@ -4,7 +4,7 @@
 //! `pg_collation`, `pg_tablespace`, `pg_aggregate`, `pg_opclass`,
 //! `pg_opfamily`, `pg_amop` and `pg_amproc` are static slices. Name lookups use
 //! `phf`, so no dictionary row is ever built on the heap.
-use anydb_pg_err::OidMap;
+use anydb_base::OidMap;
 
 use crate::relation::DictKind;
 

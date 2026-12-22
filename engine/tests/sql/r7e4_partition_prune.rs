@@ -3,24 +3,29 @@
 use std::{error, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
+use probe_store::{ProbeMetric, ProbeStore};
 
 use crate::{
+  probe_store,
   row::row_li,
   simple::exec,
-  support::{self, SimEngine as _},
+  support,
 };
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn build(
   tag: &str,
-) -> Result<(EmbedSqlSession<MockTiKvClient>, MockCluster), Box<dyn error::Error>> {
-  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-  let cluster = engine.sim_cluster().ok_or("mock cluster is unavailable")?;
+) -> Result<(EmbedSqlSession<ProbeStore>, Rc<ProbeMetric>), Box<dyn error::Error>> {
+  let cfg = AnyDbConfig::default();
+  let cluster = MockKvCluster::new();
+  let codec = support::resolve_keyspace(&cluster, &cfg)?;
+  let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+  let engine = Rc::new(EngineCtx::from_backend_with_keyspace(store, codec, &cfg)?);
   let (org, db, role) = engine
     .seed(
       &format!("r7e4_{tag}"),
@@ -30,26 +35,26 @@ async fn build(
     )
     .await?;
   let auth = auth_lookup(org, db, role).identity;
-  Ok((EmbedSqlSession::new(engine, auth), cluster))
+  Ok((EmbedSqlSession::new(engine, auth), metric))
 }
 
 async fn scan_delta(
-  cluster: &MockCluster,
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  metric: &ProbeMetric,
+  session: &mut EmbedSqlSession<ProbeStore>,
   query: &str,
 ) -> Result<(u64, Vec<Vec<Option<String>>>), Box<dyn error::Error>> {
-  let before = cluster.user_scan_call_cnt();
+  let before = metric.user_scan_req_cnt.get();
   let rows = row_li(session, query)
     .await
     .map_err(|err| -> Box<dyn error::Error> { err.into() })?;
-  Ok((cluster.user_scan_call_cnt().saturating_sub(before), rows))
+  Ok((metric.user_scan_req_cnt.get().saturating_sub(before), rows))
 }
 
 #[test]
 fn range_partition_prunes_static_predicates_and_falls_back() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (mut session, cluster) = build("range").await?;
+    let (mut session, metric) = build("range").await?;
     exec(
       &mut session,
       "CREATE TABLE pr (id bigint PRIMARY KEY, v text) PARTITION BY RANGE (id);
@@ -61,12 +66,12 @@ fn range_partition_prunes_static_predicates_and_falls_back() -> TestResult {
     .await?;
 
     let (scan_cnt, rows) =
-      scan_delta(&cluster, &mut session, "SELECT v FROM pr WHERE id = 15").await?;
+      scan_delta(&metric, &mut session, "SELECT v FROM pr WHERE id = 15").await?;
     assert_eq!(rows, vec![vec![Some(String::from("mid2"))]]);
     assert_eq!(scan_cnt, 1, "equality scans only the matching range leaf");
 
     let (scan_cnt, rows) = scan_delta(
-      &cluster,
+      &metric,
       &mut session,
       "SELECT v FROM pr WHERE id >= 10 AND id < 20 ORDER BY id",
     )
@@ -81,7 +86,7 @@ fn range_partition_prunes_static_predicates_and_falls_back() -> TestResult {
     assert_eq!(scan_cnt, 1, "range scans only the intersecting range leaf");
 
     let (scan_cnt, rows) = scan_delta(
-      &cluster,
+      &metric,
       &mut session,
       "SELECT v FROM pr WHERE id IN (1, 25) ORDER BY id",
     )
@@ -96,7 +101,7 @@ fn range_partition_prunes_static_predicates_and_falls_back() -> TestResult {
     assert_eq!(scan_cnt, 2, "IN scans only the matching range leaves");
 
     let (scan_cnt, rows) = scan_delta(
-      &cluster,
+      &metric,
       &mut session,
       "SELECT v FROM pr WHERE id > 5 AND id < 20 ORDER BY id",
     )
@@ -114,12 +119,12 @@ fn range_partition_prunes_static_predicates_and_falls_back() -> TestResult {
     );
 
     let (scan_cnt, rows) =
-      scan_delta(&cluster, &mut session, "SELECT v FROM pr WHERE id > 5").await?;
+      scan_delta(&metric, &mut session, "SELECT v FROM pr WHERE id > 5").await?;
     assert_eq!(rows.len(), 3);
     assert_eq!(scan_cnt, 3, "unbounded range still touches every leaf");
 
     let (scan_cnt, rows) = scan_delta(
-      &cluster,
+      &metric,
       &mut session,
       "SELECT v FROM pr WHERE id::text = '15'",
     )
@@ -131,7 +136,7 @@ fn range_partition_prunes_static_predicates_and_falls_back() -> TestResult {
     );
 
     let (scan_cnt, rows) =
-      scan_delta(&cluster, &mut session, "SELECT v FROM pr WHERE id + 0 = 15").await?;
+      scan_delta(&metric, &mut session, "SELECT v FROM pr WHERE id + 0 = 15").await?;
     assert_eq!(rows, vec![vec![Some(String::from("mid2"))]]);
     assert_eq!(
       scan_cnt, 3,
@@ -143,7 +148,7 @@ fn range_partition_prunes_static_predicates_and_falls_back() -> TestResult {
       "PREPARE pr_q (bigint) AS SELECT v FROM pr WHERE id = $1",
     )
     .await?;
-    let (scan_cnt, rows) = scan_delta(&cluster, &mut session, "EXECUTE pr_q (15)").await?;
+    let (scan_cnt, rows) = scan_delta(&metric, &mut session, "EXECUTE pr_q (15)").await?;
     assert_eq!(rows, vec![vec![Some(String::from("mid2"))]]);
     assert_eq!(
       scan_cnt, 1,
@@ -151,7 +156,7 @@ fn range_partition_prunes_static_predicates_and_falls_back() -> TestResult {
     );
 
     let (scan_cnt, rows) = scan_delta(
-      &cluster,
+      &metric,
       &mut session,
       "SELECT v FROM pr WHERE id = (SELECT 15)",
     )
@@ -163,7 +168,7 @@ fn range_partition_prunes_static_predicates_and_falls_back() -> TestResult {
     );
 
     let explained = scan_delta(
-      &cluster,
+      &metric,
       &mut session,
       "EXPLAIN ANALYZE SELECT v FROM pr WHERE id = 15",
     )
@@ -184,7 +189,7 @@ fn range_partition_prunes_static_predicates_and_falls_back() -> TestResult {
 fn list_partition_prunes_static_predicates() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (mut session, cluster) = build("list").await?;
+    let (mut session, metric) = build("list").await?;
     exec(
       &mut session,
       "CREATE TABLE pl (k text PRIMARY KEY, v int) PARTITION BY LIST (k);
@@ -196,12 +201,12 @@ fn list_partition_prunes_static_predicates() -> TestResult {
     .await?;
 
     let (scan_cnt, rows) =
-      scan_delta(&cluster, &mut session, "SELECT v FROM pl WHERE k = 'b'").await?;
+      scan_delta(&metric, &mut session, "SELECT v FROM pl WHERE k = 'b'").await?;
     assert_eq!(rows, vec![vec![Some(String::from("2"))]]);
     assert_eq!(scan_cnt, 1, "list equality scans only the matching leaf");
 
     let (scan_cnt, rows) = scan_delta(
-      &cluster,
+      &metric,
       &mut session,
       "SELECT v FROM pl WHERE k IN ('a', 'd') ORDER BY v",
     )
@@ -213,7 +218,7 @@ fn list_partition_prunes_static_predicates() -> TestResult {
     assert_eq!(scan_cnt, 2, "list IN scans only the matching leaves");
 
     let (scan_cnt, rows) = scan_delta(
-      &cluster,
+      &metric,
       &mut session,
       "SELECT v FROM pl WHERE k > 'a' ORDER BY v",
     )
@@ -228,7 +233,7 @@ fn list_partition_prunes_static_predicates() -> TestResult {
     );
 
     let (scan_cnt, rows) =
-      scan_delta(&cluster, &mut session, "SELECT v FROM pl WHERE k = 'd'").await?;
+      scan_delta(&metric, &mut session, "SELECT v FROM pl WHERE k = 'd'").await?;
     assert_eq!(rows, vec![vec![Some(String::from("4"))]]);
     assert_eq!(
       scan_cnt, 1,

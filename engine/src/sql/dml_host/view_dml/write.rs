@@ -10,7 +10,7 @@ use super::{
 };
 
 /// Builds the `INSERT` row and fires the view triggers.
-pub(super) async fn view_insert<B: KvClient>(
+pub(super) async fn view_insert<B: KvStore + Clone + 'static>(
   ctx: &mut ViewWriteCtx<'_, B>,
   insert: &InsertStmt<'_>,
 ) -> PgResult<()> {
@@ -99,7 +99,7 @@ pub(super) async fn view_insert<B: KvClient>(
 }
 
 /// Builds one `UPDATE` row image per selected row and fires the view triggers.
-pub(super) async fn view_update<B: KvClient>(
+pub(super) async fn view_update<B: KvStore + Clone + 'static>(
   ctx: &mut ViewWriteCtx<'_, B>,
   update: &UpdateStmt<'_>,
 ) -> PgResult<()> {
@@ -182,7 +182,7 @@ pub(super) async fn view_update<B: KvClient>(
 }
 
 /// Fires the view `DELETE` triggers for each selected row.
-pub(super) async fn view_delete<B: KvClient>(
+pub(super) async fn view_delete<B: KvStore + Clone + 'static>(
   ctx: &mut ViewWriteCtx<'_, B>,
   delete: &DeleteStmt<'_>,
 ) -> PgResult<()> {

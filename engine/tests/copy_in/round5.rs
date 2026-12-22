@@ -1,5 +1,4 @@
-use anydb_base::TimeoutCeiling;
-use anydb_pg_err::PgDiag;
+use anydb_base::{PgDiag, TimeoutCeiling};
 
 use super::*;
 

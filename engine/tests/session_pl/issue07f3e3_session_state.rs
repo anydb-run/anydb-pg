@@ -6,7 +6,7 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, EngineKind, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
@@ -17,7 +17,7 @@ use crate::support;
 
 type TestResult = Result<(), String>;
 
-async fn exec(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> Result<(), String> {
+async fn exec(session: &mut EmbedSqlSession<ScopedMemKvStore>, sql: &str) -> Result<(), String> {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -29,7 +29,7 @@ async fn exec(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> Resul
 const ORG: &str = "rev07f3e3_state";
 
 async fn login(
-  auth: &PgOrgAuth<MockTiKvClient>,
+  auth: &PgOrgAuth<ScopedMemKvStore>,
   role: &str,
   db: &str,
 ) -> Result<SessionIdentity, String> {
@@ -50,7 +50,7 @@ async fn login(
     .map_err(|err| format!("{err:?}"))
 }
 
-async fn build() -> Result<(Rc<EngineCtx<MockTiKvClient>>, PgOrgAuth<MockTiKvClient>), String> {
+async fn build() -> Result<(Rc<EngineCtx<ScopedMemKvStore>>, PgOrgAuth<ScopedMemKvStore>), String> {
   let cfg = AnyDbConfig::default();
   let engine = Rc::new(support::mock_engine(&cfg).map_err(|err| err.to_string())?);
   engine

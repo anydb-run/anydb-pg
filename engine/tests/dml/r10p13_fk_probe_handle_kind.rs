@@ -4,7 +4,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -14,7 +14,7 @@ use crate::{simple, support};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn setup_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+async fn setup_session() -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (org, db, role) = engine
     .seed(

@@ -6,7 +6,7 @@ use std::{error, rc::Rc, time::Duration};
 use anydb_base::{LeaseOwnerId, TimeoutBudget, TimeoutCeiling, tso_physical_ms};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_net::{PID_NODE_MASK, pid_node_id};
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, QueryOutcome,
@@ -17,7 +17,8 @@ use anydb_pg_proto::{BindReq, ExecOutput, PgResult, SqlSessionSpi};
 use anydb_pg_server::cluster::{CancelListenerSpi, NotifyListenerSpi};
 use anydb_runtime::AnyDbConfig;
 use anydb_runtime_mock::MockCdcFeed;
-use hio::{MockRuntime, time::sleep};
+use hio::MockRuntime;
+use hio_exec::sleep;
 use hio_sync::AbortSource;
 use simple::try_exec;
 use stack::on_test_stack;
@@ -28,12 +29,12 @@ use crate::{simple, stack, support};
 type TestResult = Result<(), Box<dyn error::Error>>;
 type TaskResult = Result<(), Box<dyn error::Error>>;
 
-async fn exec(session: &mut EmbedSqlSession<MockTiKvClient>, query: &str) -> TaskResult {
+async fn exec(session: &mut EmbedSqlSession<ScopedMemKvStore>, query: &str) -> TaskResult {
   simple::exec(session, query).await.map(|_| ())
 }
 
 async fn query_text(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   query: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let out = try_exec(session, query)
@@ -56,9 +57,9 @@ fn cell(res: &QueryOutcome, row: usize, col: usize) -> String {
 }
 
 fn session_for(
-  engine: &Rc<EngineCtx<MockTiKvClient>>,
+  engine: &Rc<EngineCtx<ScopedMemKvStore>>,
   auth: SessionIdentity,
-) -> EmbedSqlSession<MockTiKvClient> {
+) -> EmbedSqlSession<ScopedMemKvStore> {
   EmbedSqlSession::new(Rc::clone(engine), auth)
 }
 

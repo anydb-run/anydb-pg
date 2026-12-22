@@ -17,7 +17,7 @@ pub use cfg::{
   STARTUP_HEAD_LEN, StreamCfg, uds_path,
 };
 pub use conn::Conn;
-pub use dial::{Endpoint, connect_tcp, connect_uds, dial};
+pub use dial::{connect_tcp, connect_uds, dial};
 pub use error::{Error, Result};
 pub use pg_stream::{Frame, IdleState, PgStream, StartupPacket};
 pub use proto::{TLS_ACCEPT, TLS_REJECT};

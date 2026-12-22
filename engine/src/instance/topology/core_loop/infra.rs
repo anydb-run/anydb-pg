@@ -9,30 +9,12 @@ pub(crate) async fn infra_core<B, S, Boot, Bf>(
   boot: &Boot,
 ) -> CoreResult<(), String>
 where
-  B: KvClient,
+  B: KvStore + Clone + 'static,
   S: CdcFeedSpi + CdcOpen<B>,
   Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
   Bf: Future<Output = Result<EngineCtx<B>>>,
 {
   let engine = Rc::new(boot(cfg.clone(), 0).await.map_err(|err| err.to_string())?);
-  let mesh_abort = AbortSource::new();
-  match (
-    input.tso_service.try_recv(),
-    input.region_service.try_recv(),
-    engine.runtime.gc.as_ref().map(Rc::clone),
-  ) {
-    (Ok(tso), Ok(region), Some(pd)) => {
-      let tok = mesh_abort.token();
-      tso(Rc::clone(&pd), tok.clone());
-      region(pd, tok);
-    }
-    // A simulated engine has no PD client; drop the starters so worker rings
-    // close immediately instead of parking on an absent service.
-    (tso, region, _) => {
-      drop(tso);
-      drop(region);
-    }
-  }
   let mut reported_li: Vec<ReportedWake> = (0..input.worker_cnt).map(|_| None).collect();
   let mut reported_cnt = 0_usize;
   while reported_cnt < input.worker_cnt {
@@ -181,13 +163,7 @@ where
   let mut cdc_backoff_ms = 0_u64;
   let mut cdc_retry_at_ms = 0_u64;
   let mut coalesced_li: Vec<(InvalidationKey, Tso)> = Vec::new();
-  // An injected static backend owns its GC control plane; a real cluster always
-  // installs a PD source. Report the absent source once instead of silently
-  // disabling every GC tick.
-  let gc_pd = engine.runtime.gc.as_deref();
-  if gc_pd.is_none() {
-    log::warn!("anydb: infra GC control plane is unavailable; GC advance stays disabled");
-  }
+  let mut control_li: Vec<(InvalidationKey, Tso)> = Vec::new();
   // A dropped source or report channel wakes the loop once; pending keeps the
   // core from busy-spinning on a permanently closed receiver.
   let mut source_open = true;
@@ -306,12 +282,9 @@ where
           // re-confirmed before the next status query observes it.
           engine.end_cdc_gap();
           coalesce_batch_invalidation_li(&batch.change_li, &mut coalesced_li);
-          for &(key, commit_ts) in &coalesced_li {
-            engine.apply_cdc_invalidation(key, commit_ts);
-            cdc::publish_invalidation(&mut watch, key, commit_ts)?;
-            record_published_invalidation(&coordinator, key, commit_ts.get());
-          }
-          cdc::extract_control_invalidation_li(&batch.change_li, &mut coalesced_li);
+          cdc::extract_control_invalidation_li(&batch.change_li, &mut control_li);
+          coalesced_li.append(&mut control_li);
+          coalesced_li.sort_by_key(|&(_, commit_ts)| commit_ts);
           for &(key, commit_ts) in &coalesced_li {
             engine.apply_cdc_invalidation(key, commit_ts);
             cdc::publish_invalidation(&mut watch, key, commit_ts)?;
@@ -513,9 +486,7 @@ where
           }
         };
         let gc_budget = infra_rpc_budget();
-        if let Some(ts) = ts
-          && let Some(pd) = gc_pd
-        {
+        if let Some(ts) = ts {
           let policy = GcAdvance {
             stamp: GcLeaseStamp {
               keyspace_id,
@@ -525,14 +496,21 @@ where
             candidate: ts,
             ttl: GC_ADVANCE_TTL_SEC,
           };
-          let coord = GcCoordinator::new(&engine.store.keyspace, anydb_catalog::SYS_GC_LEASE_TABLE);
           let run = GcRun {
             policy,
             budget: gc_budget,
             abort: &usage_abort_tok,
           };
-          if let Err(err) =
-            pinned(|| advance_gc_with_pd(engine.gc_queue(), &coord, pd, &backend, run)).await
+          if let Err(err) = pinned(|| {
+            advance_gc(
+              engine.gc_queue(),
+              &engine.store.keyspace,
+              engine.runtime.safe_point.as_ref(),
+              &backend,
+              run,
+            )
+          })
+          .await
           {
             log::warn!("anydb: infra GC advance failed: {err}");
           }
@@ -624,7 +602,6 @@ where
     .await
     .map_err(|err| format!("infra shutdown usage flush failed: {err}"));
   shutdown_abort.abort();
-  mesh_abort.abort();
   shutdown_res?;
   Ok(())
 }

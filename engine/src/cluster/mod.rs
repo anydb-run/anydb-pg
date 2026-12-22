@@ -18,7 +18,7 @@ mod registry;
 mod revoke;
 
 use core::{future::Future, marker::PhantomData, slice::from_ref};
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
 use anydb_base::{
   DatabaseId, EngineKind, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, Tso, UserId, now_ms, strinc,
@@ -30,7 +30,7 @@ use anydb_catalog::{
 };
 use anydb_cdc::{Error as AnydbCdcError, PipelineCfg, Result as CdcResult};
 use anydb_engine_spi::ChangeOp;
-use anydb_kv::{KvClient, ReadMode, ScanReq, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_net::{PID_SEQ_BROADCAST, PID_SEQ_MASK, encode_pid, pid_node_id};
 use anydb_pg_repl::SlotState;
 use anydb_pg_server::{
@@ -41,7 +41,7 @@ use anydb_pg_server::{
 use anydb_pg_sysview::{ActivityMeta, BackendSignal, BackendSignalKind, ReplicationMeta};
 use anydb_runtime::{
   Error, Result,
-  runtime::{CdcFeedSpi, CdcOpen, GrpcFeed, RuntimeCdcFeed},
+  runtime::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
 };
 pub(crate) use cancel::SessionCancel;
 pub use cancel::{EmbedCancelListener, EmbedNotifyListener};
@@ -51,7 +51,7 @@ pub(crate) use fanout::{NodeSignalTx, dispatch_infra_signal_li, signal_fanout_pa
 use hio_sync::AbortSource;
 pub use hook::EmbedClusterHook;
 
-use crate::engine::{CancelReg, EngineCtx, node_id_wire};
+use crate::engine::{CancelReg, EngineCtx, PendingKvStore, node_id_wire};
 
 /// Lifetime of one staged cross-node cancel signal.
 pub(crate) const CANCEL_SIGNAL_TTL_MS: u64 = 30_000;
@@ -146,7 +146,7 @@ pub struct RevokeStatus {
   pub complete: bool,
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Stable positive pid that represents this compute node in cluster views.
   #[inline]
   pub fn node_pid(&self) -> i32 {

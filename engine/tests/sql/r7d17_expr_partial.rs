@@ -1,6 +1,6 @@
 //! Expression and partial secondary-index selection.
 
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::EmbedSqlSession;
 use hio::MockRuntime;
 use pl_sql::exec_all as exec;
@@ -10,12 +10,12 @@ use crate::{pl_sql, review, row};
 
 type TestResult = Result<(), String>;
 
-async fn build() -> Result<EmbedSqlSession<MockTiKvClient>, String> {
+async fn build() -> Result<EmbedSqlSession<ScopedMemKvStore>, String> {
   review::build("r7d17", "r7d17_db").await
 }
 
 async fn explain(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<String, String> {
   let rows = row_li(session, sql).await?;

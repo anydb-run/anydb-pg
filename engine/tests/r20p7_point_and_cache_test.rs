@@ -6,9 +6,8 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv::KvClient;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_kv_spi::KvStore;
+use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -18,11 +17,11 @@ mod support;
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 
-fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
+fn diag(error: Box<anydb_base::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-async fn run_rows<B: KvClient>(
+async fn run_rows<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   sql: &str,
 ) -> TestResult<Vec<Vec<String>>> {
@@ -52,7 +51,7 @@ async fn run_rows<B: KvClient>(
   Ok(rows)
 }
 
-async fn run_explain<B: KvClient>(
+async fn run_explain<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   sql: &str,
 ) -> TestResult<String> {
@@ -71,10 +70,8 @@ fn point_get_explain_unique_index_for_update_update_and_numeric_cache() -> TestR
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default().validate()?;
-    let cluster = MockCluster::new();
-    let keyspace = support::resolve_keyspace(&cluster, cfg.as_inner())?;
-    let backend = MockTiKvClient::new(cluster.clone(), keyspace);
-    let engine = Rc::new(EngineCtx::from_backend(backend, cfg.as_inner())?);
+    let (engine, cluster) = support::engine_parts(cfg.as_inner())?;
+    let engine = Rc::new(engine);
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;

@@ -19,15 +19,15 @@ use std::{
 #[cfg(feature = "builtin_all")]
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 #[cfg(feature = "builtin_all")]
-use anydb_kv_mock::MockTiKvClient;
+use anydb_engine_spi::PluginScope;
+#[cfg(feature = "builtin_all")]
+use anydb_kv_mock::spi::ScopedMemKvStore;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::PgAbiHost;
 use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
 #[cfg(feature = "builtin_all")]
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::PgResult;
-#[cfg(feature = "builtin_all")]
-use anydb_plugin_spi::PluginScope;
 #[cfg(all(feature = "builtin_all", feature = "pg_abi"))]
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::AnyDbConfig;
@@ -81,7 +81,7 @@ fn fixture_paths() -> Result<FixturePaths, Box<dyn error::Error>> {
 /// Whether the session's scope currently reports `name` in `pg_extension`.
 #[cfg(feature = "builtin_all")]
 async fn ext_in_session(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   name: &str,
 ) -> Result<bool, Box<dyn error::Error>> {
   let out = exec(
@@ -95,7 +95,7 @@ async fn ext_in_session(
 /// Counts `pg_extension` rows named `name` in the session's database.
 #[cfg(feature = "builtin_all")]
 async fn session_ext_count(
-  session: &mut anydb_pg_engine::SessionHandle<MockTiKvClient>,
+  session: &mut anydb_pg_engine::SessionHandle<ScopedMemKvStore>,
   name: &str,
 ) -> Result<usize, Box<dyn error::Error>> {
   let query = format!("SELECT count(*) FROM pg_extension WHERE extname = '{name}'");

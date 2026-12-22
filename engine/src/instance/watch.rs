@@ -229,7 +229,7 @@ fn push_bounded_all(dirty: &mut VecDeque<(InvalidationKey, Tso)>, commit_ts: Tso
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi, G: GcPd> AnyDbInstance<B, S, G> {
+impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
   /// Broadcasts one catalog invalidation from the Infra core to every worker.
   pub fn broadcast_invalidation(&mut self, msg: CatalogInvalidation) -> usize {
     let invalidation = RuntimeInvalidation::from(msg);

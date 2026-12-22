@@ -1,10 +1,10 @@
 //! PostgreSQL 19 system function evaluation.
 
 use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, RoleScope, TimeoutCeiling,
+  AuthCredential, DatabaseId, EngineKind, OidMap, OrgId, OwnedDatum, RoleId, RoleScope,
+  TimeoutCeiling,
 };
 use anydb_pg_binder::SchemaSnapshotExt;
-use anydb_pg_err::OidMap;
 use anydb_pg_sysview::{
   AdvisoryLockState, MetaSource, PRIV_SELECT, SessionAuth, SnapshotSource, SysContext, SysFuncEval,
   UsageCounter, UsageSnapshot,

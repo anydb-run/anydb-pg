@@ -1,6 +1,7 @@
 //! `r31p07`: concurrent same-core DML must stage HNSW markers while a flush
 //! holds the per-index lock across an await.
 
+use core::future::Future;
 use std::{
   cell::{Cell, RefCell},
   error,
@@ -8,23 +9,19 @@ use std::{
   time::Instant,
 };
 
-use anydb_base::{AdaptiveWindow, TimeoutBudget, TimeoutCeiling, strinc};
+use anydb_base::{TimeoutBudget, TimeoutCeiling, strinc};
 use anydb_catalog::hnsw_intent_db_prefix;
 use anydb_index::{Handle, KvHnswIndex, VectorMetric};
-use anydb_kv::{
-  CoprBatch, CoprClient, CoprReq, DestroyReq, GetReq, KeyLi, KeyPage, KeyspaceCodec, KvClient,
-  KvIdentity, KvResult, Route, ScanLockReq, ScanLockResp, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
+  WriteItem,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use hio::{MockRuntime, spawn_local, yield_now};
 use hio_sync::Notify;
+use hlc_clock::HlcTs;
 use hnsw::{run_sql, scalar_text};
 use mapping::index_spec;
 use worker::on_worker;
@@ -53,202 +50,171 @@ impl FlushGate {
   }
 }
 
-/// Forwarding client that pauses one marker read without blocking the core.
+/// Forwarding store that pauses one marker read without blocking the core.
 #[derive(Clone)]
 struct GateKv {
-  inner: MockTiKvClient,
+  inner: ScopedMemKvStore,
   gate: Rc<FlushGate>,
 }
 
-impl KvIdentity for GateKv {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvTxnRpc for GateKv {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-impl KvClient for GateKv {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
+impl GateKv {
+  async fn maybe_pause(&self, key_li: &[&[u8]]) {
     let prefix = self.gate.prefix.borrow().clone();
     if self.gate.armed.get()
       && !prefix.is_empty()
-      && req.key_li.iter().any(|key| key.starts_with(&prefix))
+      && key_li.iter().any(|key| key.starts_with(&prefix))
     {
       self.gate.armed.set(false);
       self.gate.entered.set(true);
       self.gate.release.notified().await;
     }
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan(req).await
-  }
-
-  async fn scan_multi(&self, req_li: Vec<ScanReq>) -> KvResult<Vec<Vec<(Vec<u8>, Vec<u8>)>>> {
-    self.inner.scan_multi(req_li).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn scan_key(&self, req: ScanReq) -> KvResult<KeyLi> {
-    self.inner.scan_key(req).await
-  }
-
-  async fn scan_key_reverse(&self, req: ScanReq) -> KvResult<KeyLi> {
-    self.inner.scan_key_reverse(req).await
-  }
-
-  async fn scan_key_byte(&self, req: ScanReq, byte_max: usize) -> KvResult<KeyPage> {
-    self.inner.scan_key_byte(req, byte_max).await
-  }
-
-  async fn scan_byte(&self, req: ScanReq, byte_max: usize) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_byte(req, byte_max).await
-  }
-
-  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
-    self.inner.scan_lock(req).await
-  }
-
-  async fn get_store_safe_ts(
-    &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
-  }
-
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
   }
 }
 
-/// Logical marker keys currently stored in the cluster.
-fn marker_keys(
-  cluster: &MockCluster,
-  codec: &KeyspaceCodec,
+struct GateTxn {
+  inner: <ScopedMemKvStore as KvStore>::Txn,
+  kv: GateKv,
+}
+
+impl KvTxn for GateTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    self.kv.maybe_pause(&[key]).await;
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.kv.maybe_pause(key_li).await;
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  fn scan(
+    &self,
+    range: &KeyRange,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Vec<KvPair>>> {
+    self.inner.scan(range, deadline)
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<()>> {
+    self.inner.lock_keys(key_li, mode, wait, deadline)
+  }
+
+  fn unlock_keys(&mut self, key_li: &[&[u8]]) -> impl Future<Output = KvResult<()>> {
+    self.inner.unlock_keys(key_li)
+  }
+
+  fn commit(self, deadline: Option<Instant>) -> impl Future<Output = KvResult<CommitRes>> {
+    self.inner.commit(deadline)
+  }
+
+  fn rollback(self) -> impl Future<Output = KvResult<()>> {
+    self.inner.rollback()
+  }
+}
+
+impl KvStore for GateKv {
+  type Txn = GateTxn;
+
+  fn epoch(&self) -> u64 {
+    self.inner.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.maybe_pause(&[key]).await;
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.maybe_pause(key_li).await;
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<Vec<KvPair>>> {
+    self.inner.scan(range, read_ts, deadline)
+  }
+
+  fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<HlcTs>> {
+    self.inner.write_batch(item_li, deadline)
+  }
+
+  fn delete_range(
+    &self,
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<Instant>,
+  ) -> impl Future<Output = KvResult<u64>> {
+    self.inner.delete_range(start, end, deadline)
+  }
+
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    Ok(GateTxn {
+      inner: self.inner.begin(deadline).await?,
+      kv: self.clone(),
+    })
+  }
+}
+
+/// Logical marker keys currently stored in the store.
+async fn marker_keys(
+  store: &ScopedMemKvStore,
   prefix: &[u8],
 ) -> Result<Vec<Vec<u8>>, Box<dyn error::Error>> {
   let end = strinc(prefix).ok_or("marker prefix has no successor")?;
-  let packed = codec.pack_range(prefix, &end);
   Ok(
-    cluster
-      .scan_range(&packed.start, &packed.end, cluster.tso_one(), 1_000)
+    store
+      .scan(&KeyRange::forward(prefix, end, 1_000), None, None)
+      .await?
       .into_iter()
-      .filter_map(|(key, _)| codec.strip_key(&key).ok().map(|logical| logical.to_vec()))
+      .map(|pair| pair.key)
       .collect(),
   )
 }
@@ -259,15 +225,15 @@ fn concurrent_insert_stages_marker_while_flush_holds_index_lock() -> TestResult 
     let rt = MockRuntime::new().map_err(|err| err.to_string())?;
     rt.block_on(async {
       let cfg = AnyDbConfig::default().validate()?;
-      let cluster = MockCluster::new();
+      let cluster = MockKvCluster::new();
       let codec = support::resolve_keyspace(&cluster, cfg.as_inner())?;
+      let raw_store = cluster.scoped(codec.clone());
       let gate = Rc::new(FlushGate::new());
       let backend = GateKv {
-        inner: MockTiKvClient::new(cluster.clone(), codec.clone()),
+        inner: raw_store.clone(),
         gate: Rc::clone(&gate),
       };
-      let mut engine = EngineCtx::from_backend(backend.clone(), cfg.as_inner())?;
-      engine.install_copr_client(Rc::new(CoprClient::new(backend)));
+      let engine = EngineCtx::from_backend_with_keyspace(backend, codec, cfg.as_inner())?;
       let engine = Rc::new(engine);
       let (org, database, role) = engine
         .seed(
@@ -337,7 +303,7 @@ fn concurrent_insert_stages_marker_while_flush_holds_index_lock() -> TestResult 
       );
       let mut staged_while_paused = false;
       for _ in 0..2_000 {
-        if marker_keys(&cluster, &codec, &intent_prefix)?.contains(&marker_b) {
+        if marker_keys(&raw_store, &intent_prefix).await?.contains(&marker_b) {
           staged_while_paused = true;
           break;
         }
@@ -352,7 +318,7 @@ fn concurrent_insert_stages_marker_while_flush_holds_index_lock() -> TestResult 
       insert_a.await??;
       insert_b.await??;
       assert!(
-        marker_keys(&cluster, &codec, &intent_prefix)?.is_empty(),
+        marker_keys(&raw_store, &intent_prefix).await?.is_empty(),
         "both flush waiters must retire their markers"
       );
       assert_eq!(

@@ -2,7 +2,7 @@
 
 use anydb_base::{DatabaseId, Error as BaseError, OrgId, TimeoutKind};
 use anydb_catalog::Error as CatalogError;
-use anydb_kv::KvError;
+use anydb_kv_spi::KvErr;
 use anydb_org::Error as OrgError;
 use anydb_pg_engine::auth::resolve_auth_error;
 use anydb_runtime::Error as RuntimeError;
@@ -44,13 +44,11 @@ fn transient_storage_failures_keep_their_semantics() -> TestResult {
     BaseError::Canceled
   ));
   assert!(matches!(
-    resolve_auth_error(RuntimeError::Kv(Box::new(KvError::Timeout(
-      TimeoutKind::Lock
-    )))),
+    resolve_auth_error(RuntimeError::Kv(Box::new(KvErr::LockTimeout))),
     BaseError::Timeout(TimeoutKind::Lock)
   ));
   assert!(matches!(
-    resolve_auth_error(RuntimeError::Kv(Box::new(KvError::Conflict))),
+    resolve_auth_error(RuntimeError::Kv(Box::new(KvErr::Conflict))),
     BaseError::Conflict
   ));
   assert!(

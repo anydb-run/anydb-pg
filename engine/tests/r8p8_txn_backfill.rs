@@ -9,7 +9,7 @@ mod support;
 
 use std::error;
 
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{QueryOutcome, SessionHandle};
 use anydb_pg_proto::PgResult;
 use anydb_runtime::AnyDbConfig;
@@ -22,14 +22,14 @@ fn sql<T>(out: PgResult<T>) -> Result<T, Box<dyn error::Error>> {
 }
 
 async fn exec(
-  session: &mut SessionHandle<MockTiKvClient>,
+  session: &mut SessionHandle<ScopedMemKvStore>,
   text: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   sql(session.execute(text).await)
 }
 
 async fn err_state(
-  session: &mut SessionHandle<MockTiKvClient>,
+  session: &mut SessionHandle<ScopedMemKvStore>,
   text: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let err = session
@@ -47,7 +47,7 @@ fn cell(out: &QueryOutcome, row: usize, col: usize) -> String {
 }
 
 async fn scalar(
-  session: &mut SessionHandle<MockTiKvClient>,
+  session: &mut SessionHandle<ScopedMemKvStore>,
   sql_text: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let out = exec(session, sql_text).await?;
@@ -55,7 +55,7 @@ async fn scalar(
 }
 
 async fn index_exists(
-  session: &mut SessionHandle<MockTiKvClient>,
+  session: &mut SessionHandle<ScopedMemKvStore>,
   name: &str,
 ) -> Result<bool, Box<dyn error::Error>> {
   let count = scalar(

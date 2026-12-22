@@ -49,7 +49,7 @@ fn sub_row(id: i64, v: i64) -> InboundRow {
 type TestResult2<T> = Result<T, Box<dyn error::Error>>;
 
 async fn load_sync_state(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   key: &[u8],
 ) -> TestResult2<Option<SubscriptionSyncState>> {
   let raw = engine
@@ -63,12 +63,12 @@ async fn load_sync_state(
 }
 
 fn new_sink(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
   key: Vec<u8>,
   state: SubscriptionSyncState,
-) -> EmbedInboundSink<MockTiKvClient> {
+) -> EmbedInboundSink<ScopedMemKvStore> {
   EmbedInboundSink::new(
     InboundSinkStorage {
       backend: engine.backend.clone(),

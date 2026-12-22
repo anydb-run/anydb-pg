@@ -4,7 +4,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -15,7 +15,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 type RawRow = Vec<Option<Vec<u8>>>;
 type RawTable = Vec<RawRow>;
 
-async fn session_of() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+async fn session_of() -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
@@ -37,7 +37,7 @@ fn text_cell_li(row_li: &RawTable) -> Vec<String> {
 }
 
 async fn explain(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let rows = run_row_li(session, sql).await?;

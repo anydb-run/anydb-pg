@@ -3,10 +3,10 @@
 use std::{env, time::Duration};
 
 use anydb_catalog::Error as CatalogError;
-use anydb_kv::{KvClient, KvError};
+use anydb_kv_spi::{KvErr, KvStore};
 use anydb_org::Error as OrgError;
 use anydb_pg_proto::ServerSecret;
-use hio::time::sleep;
+use hio_exec::sleep;
 
 use super::*;
 
@@ -144,14 +144,12 @@ impl AnyDbBuilder {
   /// # Errors
   ///
   /// Returns a configuration, topology, catalog, plugin or watcher failure.
-  pub async fn build_with_engine<B: KvClient, S: CdcFeedSpi + CdcOpen<B>, G: GcPd>(
+  pub async fn build_with_engine<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>>(
     self,
     engine: EngineCtx<B>,
     cdc_start_ts: Tso,
-    gc: Rc<G>,
-  ) -> Result<AnyDbInstance<B, S, G>> {
-    pinned(|| AnyDbInstance::from_engine(self.cfg, engine, &self.plugin_set, cdc_start_ts, gc))
-      .await
+  ) -> Result<AnyDbInstance<B, S>> {
+    pinned(|| AnyDbInstance::from_engine(self.cfg, engine, &self.plugin_set, cdc_start_ts)).await
   }
 }
 
@@ -161,7 +159,9 @@ impl AnyDbBuilder {
 /// retryable lock or fence conflict is backed off until the winning commit
 /// becomes visible. A fatal failure such as a malformed row or a rejected
 /// configuration is returned immediately instead of being retried.
-pub(crate) async fn bootstrap_default_catalog<B: KvClient>(engine: &EngineCtx<B>) -> Result<()> {
+pub(crate) async fn bootstrap_default_catalog<B: KvStore + Clone + 'static>(
+  engine: &EngineCtx<B>,
+) -> Result<()> {
   let mut attempt = 1;
   loop {
     match pinned(|| seed_default_catalog(engine)).await {
@@ -183,9 +183,13 @@ pub(crate) async fn bootstrap_default_catalog<B: KvClient>(engine: &EngineCtx<B>
 /// same deterministic create race, so the retry observes its committed row.
 fn is_bootstrap_conflict(err: &Error) -> bool {
   match err {
-    Error::Kv(err) => err.is_retryable() || matches!(err.as_ref(), KvError::AlreadyExist),
+    Error::Kv(err) => {
+      anydb_cdc::kv_err_is_retryable(err) || matches!(err.as_ref(), KvErr::AlreadyExists)
+    }
     Error::Catalog(err) => match err.as_ref() {
-      CatalogError::Kv(err) => err.is_retryable() || matches!(err, KvError::AlreadyExist),
+      CatalogError::Kv(err) => {
+        anydb_cdc::kv_err_is_retryable(err) || matches!(err, KvErr::AlreadyExists)
+      }
       other => other.is_retryable(),
     },
     Error::Org(err) => {
@@ -200,7 +204,7 @@ fn is_bootstrap_conflict(err: &Error) -> bool {
 }
 
 /// Performs one idempotent default catalog bootstrap pass.
-async fn seed_default_catalog<B: KvClient>(engine: &EngineCtx<B>) -> Result<()> {
+async fn seed_default_catalog<B: KvStore + Clone + 'static>(engine: &EngineCtx<B>) -> Result<()> {
   let (org, _, mut role) = pinned(|| {
     engine.seed(
       DEFAULT_ORG,

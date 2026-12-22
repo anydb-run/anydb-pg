@@ -1,6 +1,7 @@
 //! Database scope generation tracking, GUC sync and scope teardown.
 
 use anydb_base::{DatabaseId, OrgId, SchemaId};
+use anydb_engine_spi::PluginScope;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::AbiScope;
 #[cfg(feature = "pg_abi")]
@@ -10,7 +11,7 @@ use anydb_pg_proto::PgResult;
 use anydb_pg_proto::pg_error;
 #[cfg(feature = "uuid_ossp")]
 use anydb_plugin::{clear_uuid_v1_db, clear_uuid_v1_scope};
-use anydb_plugin_spi::{PluginRegistry, PluginScope, PluginUndoOp, normalize_ext_name};
+use anydb_plugin_spi::{PluginRegistry, PluginUndoOp, normalize_ext_name};
 
 use super::{EmbedPluginHost, PersistedCFunc, PersistedExtension};
 

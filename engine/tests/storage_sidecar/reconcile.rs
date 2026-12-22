@@ -7,7 +7,7 @@ type SidecarValue = (Vec<u8>, Vec<u8>);
 
 #[cfg(feature = "pgvector")]
 async fn commit_sidecar_values(
-  engine: &support::MockEngine,
+  engine: &SidecarEngine,
   owner: u64,
   prefix: &[u8],
   value_li: &[SidecarValue],
@@ -30,7 +30,7 @@ async fn commit_sidecar_values(
 fn gin_interleaved_transactions_keep_db_balance_and_zero_owner_keys() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
+    let (engine, _metric) = engine_and_cluster(&cfg)?;
     let (org, db, role) = engine
       .seed(
         "sidecar_concurrent_gin",
@@ -68,7 +68,7 @@ fn gin_interleaved_transactions_keep_db_balance_and_zero_owner_keys() -> TestRes
     assert!(storage_balance(&engine, org.org_id, db.db_id) > 0);
     run_sql(&mut session_b, "DROP TABLE conc_gin").await?;
     assert_eq!(storage_balance(&engine, org.org_id, db.db_id), 0);
-    assert_no_owner_keys(&cluster, &codec);
+    assert_no_owner_keys(&engine).await;
     Ok(())
   }))
 }
@@ -78,7 +78,7 @@ fn gin_interleaved_transactions_keep_db_balance_and_zero_owner_keys() -> TestRes
 fn large_hnsw_flush_does_not_scan_the_whole_prefix() -> TestResult {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let (engine, cluster, codec) = engine_and_cluster(&cfg)?;
+    let (engine, metric) = engine_and_cluster(&cfg)?;
     let (org, db, role) = engine
       .seed(
         "sidecar_large_hnsw",
@@ -117,18 +117,18 @@ fn large_hnsw_flush_does_not_scan_the_whole_prefix() -> TestResult {
     }
     commit_sidecar_values(&engine, 101, &prefix, &dummy_li).await?;
 
-    let scans_before = cluster.scan_call_cnt();
+    let scans_before = metric.scan_req_cnt.get();
     run_sql(
       &mut session,
       "UPDATE large_hnsw SET emb = '[0,1,0]' WHERE id = 1",
     )
     .await?;
-    let scan_delta = cluster.scan_call_cnt() - scans_before;
+    let scan_delta = metric.scan_req_cnt.get() - scans_before;
     assert!(
       scan_delta <= 5,
       "incremental reconcile plus table-lock lookups must not scan the 4096-row graph prefix: {scan_delta} scans"
     );
-    assert_no_owner_keys(&cluster, &codec);
+    assert_no_owner_keys(&engine).await;
     Ok(())
   }))
 }

@@ -3,16 +3,13 @@
 use core::time::Duration;
 use std::rc::Rc;
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_runtime::{Error, Result};
 use anydb_usage::{LocalUsageBatch, UsageCollector};
-use hio::{
-  Either,
-  chan::{AsyncTx, MAsyncRx, Mux, mpmc, spsc},
-  select, spawn_local,
-  sync::AbortToken,
-  time::sleep,
-};
+use hio::{Either, select, spawn_local};
+use hio_chan::{AsyncTx, MAsyncRx, Mux, mpmc, spsc};
+use hio_exec::sleep;
+use hio_sync::AbortToken;
 
 use crate::engine::{EngineCtx, LOCAL_USAGE_FLUSH_INTERVAL_MS};
 
@@ -71,7 +68,10 @@ pub(super) fn spsc_batch_mux_slots(
 }
 
 /// Spawns the low-frequency periodic local usage flusher on one SQL worker core.
-pub(super) fn spawn_local_usage_flusher<B: KvClient>(engine: Rc<EngineCtx<B>>, abort: AbortToken) {
+pub(super) fn spawn_local_usage_flusher<B: KvStore + Clone + 'static>(
+  engine: Rc<EngineCtx<B>>,
+  abort: AbortToken,
+) {
   let interval = Duration::from_millis(LOCAL_USAGE_FLUSH_INTERVAL_MS);
   spawn_local(async move {
     loop {

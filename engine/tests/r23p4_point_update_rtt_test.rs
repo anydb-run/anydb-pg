@@ -1,35 +1,22 @@
 //! Regression tests for concurrent first-RTT autocommit point updates,
 //! conflict fallbacks, hot-lease fence suppression, and pipeline atomicity.
 
-use std::{
-  cell::RefCell,
-  error,
-  rc::Rc,
-  time::{Duration, Instant},
-};
+use std::{error, rc::Rc};
 
-use anydb_base::{AdaptiveWindow, KeyspaceId, TimeoutBudget, TimeoutCeiling, Tso};
-use anydb_cdc::{CdcChangeBatch, PipelineCfg};
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyLi, KeyspaceCodec, KvClient, KvError, KvIdentity,
-  KvResult, LockedKey, ReadMode, Route, ScanLockReq, ScanLockResp, ScanReq, TxnHeartbeatHub,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
-use anydb_kv_mock::{MockCluster, MockTiKvClient, PairLi, ValueLi};
-use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KvErr, KvStore};
+use anydb_pg_engine::{AnyDbBuilder, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgResult, SqlSessionSpi};
-use anydb_plugin_spi::PluginSet;
-use anydb_runtime::{AnyDbConfig, CdcFeedSpi, CdcOpen, Result as RuntimeResult, RuntimeCdcFeed};
-use anydb_runtime_mock::MockCdcFeed;
-use hio::{
-  MockRuntime,
-  sync::{AbortSource, AbortToken},
-  time::sleep,
-};
+use anydb_runtime::AnyDbConfig;
+use hio::MockRuntime;
+use hio_sync::{AbortSource, AbortToken};
+use probe_store::{ProbeCdcFeed, ProbeFault, ProbeMetric, ProbeStore};
+
+#[path = "support/probe_store.rs"]
+mod probe_store;
+#[path = "support/mod.rs"]
+mod support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -56,332 +43,23 @@ fn cmd_tag(out: ExecOutput<'_>) -> Option<String> {
   }
 }
 
-#[derive(Default)]
-struct TraceState {
-  tso_cnt: u32,
-  get_li: Vec<(u64, ReadMode, usize)>,
-  prewrite_li: Vec<(bool, usize)>,
-  commit_cnt: u32,
-  pessimistic_cnt: u32,
-  measure_overlap: bool,
-  round1_inflight: u32,
-  max_round1_inflight: u32,
-  lock_max_ts_once: bool,
-  prewrite_write_conflict_once: bool,
-}
-
-impl TraceState {
-  fn reset_counters(&mut self, measure_overlap: bool) {
-    self.tso_cnt = 0;
-    self.get_li.clear();
-    self.prewrite_li.clear();
-    self.commit_cnt = 0;
-    self.pessimistic_cnt = 0;
-    self.measure_overlap = measure_overlap;
-    self.round1_inflight = 0;
-    self.max_round1_inflight = 0;
-  }
-}
-
-#[derive(Clone)]
-struct TraceClient {
-  inner: MockTiKvClient,
-  state: Rc<RefCell<TraceState>>,
-}
-
-impl TraceClient {
-  fn new(inner: MockTiKvClient) -> (Self, Rc<RefCell<TraceState>>) {
-    let state = Rc::new(RefCell::new(TraceState::default()));
-    (
-      Self {
-        inner,
-        state: Rc::clone(&state),
-      },
-      state,
-    )
-  }
-
-  fn dummy_lock(key: Vec<u8>) -> LockedKey {
-    LockedKey {
-      key: key.clone(),
-      lock_ts: 1,
-      primary: key,
-      ttl: 1_000,
-      lock_type: 0,
-      min_commit_ts: 0,
-      use_async_commit: false,
-      secondary_li: Vec::new(),
-      txn_size: 1,
-      for_update_ts: 0,
-      shared_lock_li: Vec::new(),
-    }
-  }
-}
-
-impl KvIdentity for TraceClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvTxnRpc for TraceClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    let inject = {
-      let mut state = self.state.borrow_mut();
-      state
-        .prewrite_li
-        .push((req.try_one_pc, req.mutation_li.len()));
-      if state.prewrite_write_conflict_once {
-        state.prewrite_write_conflict_once = false;
-        Some(KvError::WriteConflict {
-          conflict_ts: req.start_ts.saturating_add(1),
-        })
-      } else {
-        None
-      }
-    };
-    if let Some(err) = inject {
-      return Err(err);
-    }
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.state.borrow_mut().commit_cnt += 1;
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.state.borrow_mut().pessimistic_cnt += 1;
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<ValueLi> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-impl KvClient for TraceClient {
-  async fn tso(&self) -> KvResult<u64> {
-    let measure = {
-      let mut state = self.state.borrow_mut();
-      state.tso_cnt += 1;
-      if state.measure_overlap {
-        state.round1_inflight += 1;
-        state.max_round1_inflight = state.max_round1_inflight.max(state.round1_inflight);
-      }
-      state.measure_overlap
-    };
-    if measure {
-      sleep(Duration::from_millis(5)).await;
-    }
-    let res = self.inner.tso().await;
-    if measure {
-      self.state.borrow_mut().round1_inflight -= 1;
-    }
-    res
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<ValueLi> {
-    let (measure, lock_key) = {
-      let mut state = self.state.borrow_mut();
-      state.get_li.push((req.ts, req.mode, req.key_li.len()));
-      let measure = state.measure_overlap && req.ts == u64::MAX;
-      if measure {
-        state.round1_inflight += 1;
-        state.max_round1_inflight = state.max_round1_inflight.max(state.round1_inflight);
-      }
-      let lock_key = if req.ts == u64::MAX && state.lock_max_ts_once {
-        state.lock_max_ts_once = false;
-        req.key_li.first().cloned()
-      } else {
-        None
-      };
-      (measure, lock_key)
-    };
-    if measure {
-      sleep(Duration::from_millis(5)).await;
-    }
-    let res = match lock_key {
-      Some(key) => Err(KvError::KeyLocked(Box::new(Self::dummy_lock(key)))),
-      None => self.inner.get(req).await,
-    };
-    if measure {
-      self.state.borrow_mut().round1_inflight -= 1;
-    }
-    res
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn scan_key(&self, req: ScanReq) -> KvResult<KeyLi> {
-    self.inner.scan_key(req).await
-  }
-
-  async fn scan_key_reverse(&self, req: ScanReq) -> KvResult<KeyLi> {
-    self.inner.scan_key_reverse(req).await
-  }
-
-  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
-    self.inner.scan_lock(req).await
-  }
-
-  async fn get_store_safe_ts(
-    &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
-  }
-
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
-  }
-
-  fn heartbeat_hub(&self) -> Option<Rc<TxnHeartbeatHub<Self>>> {
-    None
-  }
-}
-
-struct TraceCdcFeed(MockCdcFeed);
-
-impl CdcFeedSpi for TraceCdcFeed {
-  async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
-    self.0.next().await
-  }
-
-  fn abort(&mut self) {
-    self.0.abort();
-  }
-}
-
-impl CdcOpen<TraceClient> for TraceCdcFeed {
-  fn open(
-    client: &TraceClient,
-    keyspace: &KeyspaceCodec,
-    cfg: PipelineCfg,
-  ) -> RuntimeResult<RuntimeCdcFeed<Self>> {
-    Ok(RuntimeCdcFeed::new(Self(MockCdcFeed::new(
-      client.inner.cluster().clone(),
-      keyspace.clone(),
-      cfg,
-    ))))
-  }
-}
-
 async fn setup() -> Result<
   (
-    AnyDbInstance<TraceClient, TraceCdcFeed, MockCluster>,
-    EmbedSqlSession<TraceClient>,
-    EmbedSqlSession<TraceClient>,
-    Rc<RefCell<TraceState>>,
+    AnyDbInstance<ProbeStore, ProbeCdcFeed>,
+    EmbedSqlSession<ProbeStore>,
+    EmbedSqlSession<ProbeStore>,
+    Rc<ProbeMetric>,
   ),
   Box<dyn error::Error>,
 > {
   let cfg = AnyDbConfig::default();
-  let cluster = MockCluster::new();
-  let codec = cluster.add_keyspace(&cfg.keyspace);
-  let id = KeyspaceId::new(codec.id.unwrap_or(1).min(0x00FF_FFFF))?;
-  let keyspace = KeyspaceCodec::new(id, &codec.name);
-  let (client, trace) = TraceClient::new(MockTiKvClient::new(cluster.clone(), keyspace));
-  let engine = EngineCtx::from_backend(client, &cfg)?;
-  let instance =
-    AnyDbInstance::from_engine(cfg, engine, &PluginSet::new(), Tso::ZERO, Rc::new(cluster)).await?;
+  let cluster = MockKvCluster::new();
+  let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
+  let (client, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
+  let engine = EngineCtx::from_backend_with_keyspace(client, keyspace, &cfg)?;
+  let instance = AnyDbBuilder::new(cfg)
+    .build_with_engine(engine, Tso::ZERO)
+    .await?;
   let engine = instance.engine_handle();
   let (org, db, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
@@ -401,10 +79,10 @@ async fn setup() -> Result<
       )
       .await,
   )?;
-  Ok((instance, session, peer, trace))
+  Ok((instance, session, peer, metric))
 }
 
-async fn run_ext<B: KvClient>(
+async fn run_ext<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   portal: &str,
   stmt: &str,
@@ -432,7 +110,7 @@ async fn run_ext<B: KvClient>(
 fn point_update_overlaps_tso_and_max_ts_read_with_one_pc_and_hot_lease() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let (instance, mut session, mut peer, trace) = setup().await?;
+    let (instance, mut session, mut peer, metric) = setup().await?;
     let budget = TimeoutBudget::empty();
     let abort = AbortSource::new().token();
 
@@ -463,74 +141,52 @@ fn point_update_overlaps_tso_and_max_ts_read_with_one_pc_and_hot_lease() -> Test
     sql(session.sync(true).await)?;
 
     // 1. Single-statement implicit extended UPDATE under hot lease:
-    // 1 TSO + 1 concurrent u64::MAX Leader Get + 1 1PC prewrite and no extra fence Get.
-    trace.borrow_mut().reset_counters(true);
+    // 1 latest Get + 1 optimistic write txn commit, no lock calls.
+    metric.reset();
     sql(session.begin_simple_batch(budget, &abort).await)?;
     let p_ext: [Option<&[u8]>; 2] = [Some(b"ext1"), Some(b"k1")];
     let tag = run_ext(&mut session, "p1", "upd", &p_ext, budget, &abort).await?;
     assert_eq!(tag.as_deref(), Some("UPDATE 1"));
     sql(session.sync(true).await)?;
-    {
-      let st = trace.borrow();
-      assert_eq!(
-        st.tso_cnt, 1,
-        "single-stmt extended UPDATE must allocate exactly 1 TSO"
-      );
-      assert_eq!(st.get_li, vec![(u64::MAX, ReadMode::Leader, 1)]);
-      assert_eq!(
-        st.max_round1_inflight, 2,
-        "tso() and u64::MAX Get must overlap concurrently"
-      );
-      assert_eq!(
-        st.prewrite_li,
-        vec![(true, 1)],
-        "must commit via single-mutation 1PC prewrite"
-      );
-      assert_eq!(st.commit_cnt, 0);
-      assert_eq!(st.pessimistic_cnt, 0);
-    }
+    assert_eq!(
+      metric.begin_cnt.get(),
+      1,
+      "single-stmt extended UPDATE must open 1 write txn"
+    );
+    assert_eq!(*metric.get_read_ts_li.borrow(), vec![(1, None)]);
+    assert_eq!(metric.write_commit_cnt.get(), 1);
+    assert_eq!(metric.lock_req_cnt.get(), 0);
 
     // 2. Repeated single-statement extended UPDATE under hot lease keeps
-    // exact 1 TSO + 1 u64::MAX Get + 1 1PC prewrite (no extra fence check).
-    trace.borrow_mut().reset_counters(true);
+    // exact 1 latest Get + 1 optimistic write txn commit (no extra fence check).
+    metric.reset();
     sql(session.begin_simple_batch(budget, &abort).await)?;
     let p_ext2: [Option<&[u8]>; 2] = [Some(b"ext2"), Some(b"k1")];
     let tag2 = run_ext(&mut session, "p2", "upd", &p_ext2, budget, &abort).await?;
     assert_eq!(tag2.as_deref(), Some("UPDATE 1"));
     sql(session.sync(true).await)?;
-    {
-      let st = trace.borrow();
-      assert_eq!(
-        st.tso_cnt, 1,
-        "hot-lease extended UPDATE must allocate exactly 1 TSO"
-      );
-      assert_eq!(st.get_li, vec![(u64::MAX, ReadMode::Leader, 1)]);
-      assert_eq!(
-        st.max_round1_inflight, 2,
-        "tso() and u64::MAX Get must overlap concurrently"
-      );
-      assert_eq!(
-        st.prewrite_li,
-        vec![(true, 1)],
-        "must commit via single-mutation 1PC prewrite"
-      );
-      assert_eq!(st.commit_cnt, 0);
-      assert_eq!(st.pessimistic_cnt, 0);
-    }
+    assert_eq!(
+      metric.begin_cnt.get(),
+      1,
+      "hot-lease extended UPDATE must open 1 write txn"
+    );
+    assert_eq!(*metric.get_read_ts_li.borrow(), vec![(1, None)]);
+    assert_eq!(metric.write_commit_cnt.get(), 1);
+    assert_eq!(metric.lock_req_cnt.get(), 0);
 
-    // 3. Missing row returns UPDATE 0 with zero prewrite/commit.
-    trace.borrow_mut().reset_counters(false);
+    // 3. Missing row returns UPDATE 0 with zero commit/lock.
+    metric.reset();
     sql(session.begin_simple_batch(budget, &abort).await)?;
     let p_miss: [Option<&[u8]>; 2] = [Some(b"ghost"), Some(b"nope")];
     let miss_tag = run_ext(&mut session, "pm", "upd", &p_miss, budget, &abort).await?;
     assert_eq!(miss_tag.as_deref(), Some("UPDATE 0"));
     sql(session.sync(true).await)?;
-    {
-      let st = trace.borrow();
-      assert!(st.prewrite_li.is_empty(), "missing row must not prewrite");
-      assert_eq!(st.commit_cnt, 0);
-      assert_eq!(st.pessimistic_cnt, 0);
-    }
+    assert_eq!(
+      metric.write_commit_cnt.get(),
+      0,
+      "missing row must not commit"
+    );
+    assert_eq!(metric.lock_req_cnt.get(), 0);
 
     let got = sql(
       peer
@@ -551,7 +207,7 @@ fn point_update_overlaps_tso_and_max_ts_read_with_one_pc_and_hot_lease() -> Test
 fn point_update_fallbacks_and_multi_stmt_pipeline_atomicity() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let (instance, mut session, mut peer, trace) = setup().await?;
+    let (instance, mut session, mut peer, metric) = setup().await?;
     let budget = TimeoutBudget::empty();
     let abort = AbortSource::new().token();
 
@@ -600,40 +256,39 @@ fn point_update_fallbacks_and_multi_stmt_pipeline_atomicity() -> TestResult {
         .await,
     )?;
 
-    // 1. KeyLocked on u64::MAX Get falls back cleanly to pessimistic lock path
-    // reusing the start_ts already allocated by the overlapped tso().
-    trace.borrow_mut().reset_counters(false);
-    trace.borrow_mut().lock_max_ts_once = true;
+    // 1. KeyLocked on latest Get falls back cleanly to pessimistic lock path.
+    metric.reset();
+    metric.push_fault(ProbeFault::GetErr(KvErr::KeyLocked));
     let k1: [Option<&[u8]>; 1] = [Some(b"k1")];
     sql(session.begin_simple_batch(budget, &abort).await)?;
     let kl_tag = run_ext(&mut session, "p_kl", "inc", &k1, budget, &abort).await?;
     assert_eq!(kl_tag.as_deref(), Some("UPDATE 1"));
     sql(session.sync(true).await)?;
     assert_eq!(
-      trace.borrow().tso_cnt,
+      metric.begin_cnt.get(),
       1,
-      "KeyLocked fallback must reuse overlapped start_ts without an extra tso()"
+      "KeyLocked fallback must open 1 pessimistic txn"
     );
     assert!(
-      trace.borrow().pessimistic_cnt >= 1,
+      metric.lock_req_cnt.get() >= 1,
       "KeyLocked must trigger pessimistic fallback"
     );
 
-    // 2. WriteConflict on optimistic 1PC prewrite falls back without lost update
-    // and fetches a fresh start_ts for the pessimistic retry.
-    trace.borrow_mut().reset_counters(false);
-    trace.borrow_mut().prewrite_write_conflict_once = true;
+    // 2. Conflict on optimistic commit falls back without lost update
+    // and allocates a fresh txn for the pessimistic retry.
+    metric.reset();
+    metric.push_fault(ProbeFault::CommitErr(KvErr::Conflict));
     sql(session.begin_simple_batch(budget, &abort).await)?;
     let tag = run_ext(&mut session, "p_wc", "inc", &k1, budget, &abort).await?;
     assert_eq!(tag.as_deref(), Some("UPDATE 1"));
     sql(session.sync(true).await)?;
     assert!(
-      trace.borrow().tso_cnt >= 2,
-      "WriteConflict fallback must allocate a fresh start_ts"
+      metric.begin_cnt.get() >= 2,
+      "Conflict fallback must allocate a fresh txn"
     );
     assert!(
-      trace.borrow().pessimistic_cnt >= 1,
-      "WriteConflict on 1PC prewrite must trigger pessimistic fallback"
+      metric.lock_req_cnt.get() >= 1,
+      "Conflict on commit must trigger pessimistic fallback"
     );
     let got_n = sql(
       peer

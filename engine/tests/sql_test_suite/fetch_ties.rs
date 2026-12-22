@@ -1,7 +1,7 @@
 use super::*;
 
 async fn rows(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<String>>>, Box<dyn error::Error>> {
   let out = run_sql(session, sql, TimeoutBudget::empty()).await?;
@@ -43,8 +43,8 @@ async fn session_with(
   cfg: AnyDbConfig,
 ) -> Result<
   (
-    Rc<EngineCtx<MockTiKvClient>>,
-    EmbedSqlSession<MockTiKvClient>,
+    Rc<EngineCtx<ScopedMemKvStore>>,
+    EmbedSqlSession<ScopedMemKvStore>,
   ),
   Box<dyn error::Error>,
 > {

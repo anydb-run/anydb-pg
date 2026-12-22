@@ -3,7 +3,7 @@
 use anydb_base::{OrgId, TimeoutBudget};
 use anydb_catalog::NodeLease;
 use anydb_runtime::{Error, Result};
-use hio::chan::{AsyncRx, AsyncTx, MAsyncTx, OneshotTx, TrySendErr, mpsc, spsc};
+use hio_chan::{AsyncRx, AsyncTx, MAsyncTx, TrySendErr, mpsc, oneshot::OneshotTx, spsc};
 use ihash::{HashMap, HashMapExt};
 
 /// Lightweight node-wide watermark summary broadcast by the Infra core.

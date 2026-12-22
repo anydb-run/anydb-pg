@@ -1,11 +1,11 @@
 //! Node-level cluster hook assembled from the embedded engine.
 
-use hio::chan::{AsyncRx, spsc};
+use hio_chan::{AsyncRx, spsc};
 
 use super::*;
 
 /// Node-level cluster hook assembled from the embedded engine.
-pub struct EmbedClusterHook<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed> {
+pub struct EmbedClusterHook<B: KvStore = PendingKvStore, S: CdcFeedSpi = BackgroundCdcFeed> {
   pub(super) engine: Rc<EngineCtx<B>>,
   /// Cancel-hub core of the listener server built by this hook.
   cancel_core: Option<usize>,
@@ -21,7 +21,7 @@ pub struct EmbedClusterHook<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed> 
   cdc: PhantomData<S>,
 }
 
-impl<B: KvClient> EmbedClusterHook<B, GrpcFeed> {
+impl<B: KvStore + Clone + 'static> EmbedClusterHook<B, BackgroundCdcFeed> {
   /// Builds the hook over one core engine.
   #[must_use]
   pub fn new(engine: Rc<EngineCtx<B>>) -> Self {
@@ -29,7 +29,7 @@ impl<B: KvClient> EmbedClusterHook<B, GrpcFeed> {
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi> EmbedClusterHook<B, S> {
+impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> EmbedClusterHook<B, S> {
   /// Builds the hook over the selected static feed body.
   #[must_use]
   pub fn with_feed(engine: Rc<EngineCtx<B>>) -> Self {
@@ -89,7 +89,9 @@ impl<B: KvClient, S: CdcFeedSpi> EmbedClusterHook<B, S> {
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> ClusterHookSpi for EmbedClusterHook<B, S> {
+impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> ClusterHookSpi
+  for EmbedClusterHook<B, S>
+{
   type Notify = EmbedNotifyListener<B, S>;
   type Cancel = EmbedCancelListener<B, S>;
 

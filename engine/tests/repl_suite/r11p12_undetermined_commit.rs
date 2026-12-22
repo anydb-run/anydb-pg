@@ -1,10 +1,11 @@
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
-use anydb_kv::KvError;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvErr;
 use anydb_pg_engine::engine::{SubTablePhase, SubscriptionSyncState};
 
+use super::probe_store::{ProbeFault, ProbeMetric, ProbeStore};
 use super::*;
-use crate::support::{self, SimEngine};
+use crate::support;
 
 fn sub_relation() -> InboundRelation {
   InboundRelation {
@@ -46,7 +47,7 @@ fn sub_row(id: i64, v: i64) -> InboundRow {
 type TestResult2<T> = Result<T, Box<dyn error::Error>>;
 
 async fn load_sync_state(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ProbeStore>,
   key: &[u8],
 ) -> TestResult2<Option<SubscriptionSyncState>> {
   let raw = engine
@@ -77,12 +78,12 @@ fn pending_commit_key(sync_key: &[u8]) -> Vec<u8> {
 }
 
 fn new_sink(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ProbeStore>,
   org_id: OrgId,
   db_id: DatabaseId,
   key: Vec<u8>,
   state: SubscriptionSyncState,
-) -> EmbedInboundSink<MockTiKvClient> {
+) -> EmbedInboundSink<ProbeStore> {
   EmbedInboundSink::new(
     InboundSinkStorage {
       backend: engine.backend.clone(),
@@ -97,13 +98,17 @@ fn new_sink(
 }
 
 async fn setup() -> TestResult2<(
-  Rc<EngineCtx<MockTiKvClient>>,
-  EmbedSqlSession<MockTiKvClient>,
+  Rc<EngineCtx<ProbeStore>>,
+  EmbedSqlSession<ProbeStore>,
   OrgId,
   DatabaseId,
-  MockCluster,
+  Rc<ProbeMetric>,
 )> {
-  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+  let cfg = AnyDbConfig::default();
+  let cluster = MockKvCluster::new();
+  let codec = support::resolve_keyspace(&cluster, &cfg)?;
+  let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+  let engine = Rc::new(EngineCtx::from_backend_with_keyspace(store, codec, &cfg)?);
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
@@ -116,16 +121,14 @@ async fn setup() -> TestResult2<(
     "CREATE TABLE r11p12_tbl (id int8 PRIMARY KEY, v int8)",
   )
   .await?;
-  let cluster = engine.sim_cluster().ok_or("missing mock cluster")?;
-  Ok((engine, session, org.org_id, database.db_id, cluster))
+  Ok((engine, session, org.org_id, database.db_id, metric))
 }
 
 #[test]
 fn r11p12_committed_reply_loss_resumes_from_durable_position() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, org_id, db_id, cluster) = setup().await?;
-    cluster.set_one_pc(false);
+    let (engine, mut session, org_id, db_id, metric) = setup().await?;
     let key = b"r11p12_committed_sync".to_vec();
     let rel = sub_relation();
     let mut sink = new_sink(
@@ -138,8 +141,9 @@ fn r11p12_committed_reply_loss_resumes_from_durable_position() -> TestResult {
     sink.relation(&rel).await?;
     sink.begin(1).await?;
     sink.insert(&rel, &sub_row(1, 10)).await?;
-    cluster.inject_commit_reply_loss(KvError::RegionError("lost commit reply"));
-    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
+    metric.push_fault(ProbeFault::CommitReplyLoss(KvErr::Unavailable(
+      "lost commit reply".into(),
+    )));
     sink.commit(0x20).await?;
     sink.abort().await?;
 
@@ -159,8 +163,7 @@ fn r11p12_committed_reply_loss_resumes_from_durable_position() -> TestResult {
 fn r11p12_deterministic_failure_replays_once_and_succeeds() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, org_id, db_id, cluster) = setup().await?;
-    cluster.set_one_pc(false);
+    let (engine, mut session, org_id, db_id, metric) = setup().await?;
     let key = b"r11p12_failed_sync".to_vec();
     let rel = sub_relation();
     let mut sink = new_sink(
@@ -173,7 +176,7 @@ fn r11p12_deterministic_failure_replays_once_and_succeeds() -> TestResult {
     sink.relation(&rel).await?;
     sink.begin(1).await?;
     sink.insert(&rel, &sub_row(1, 10)).await?;
-    cluster.inject_prewrite_error(KvError::Conflict);
+    metric.push_fault(ProbeFault::CommitErr(KvErr::Conflict));
     assert!(sink.commit(0x20).await.is_err());
     sink.abort().await?;
     assert!(load_sync_state(&engine, &key).await?.is_none());
@@ -201,8 +204,7 @@ fn r11p12_deterministic_failure_replays_once_and_succeeds() -> TestResult {
 fn r11p12_undetermined_commit_stops_replay_across_restart() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, _session, org_id, db_id, cluster) = setup().await?;
-    cluster.set_one_pc(false);
+    let (engine, _session, org_id, db_id, metric) = setup().await?;
     let key = b"r11p12_pending_sync".to_vec();
     let rel = sub_relation();
     let mut sink = new_sink(
@@ -215,15 +217,22 @@ fn r11p12_undetermined_commit_stops_replay_across_restart() -> TestResult {
     sink.relation(&rel).await?;
     sink.begin(1).await?;
     sink.insert(&rel, &sub_row(1, 10)).await?;
-    cluster.inject_prewrite_error(KvError::Undetermined);
-    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
-    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
+    metric.push_fault(ProbeFault::CommitErr(KvErr::Unavailable(
+      "undetermined commit".into(),
+    )));
+    metric.push_fault(ProbeFault::LockErr(KvErr::Unavailable(
+      "probe unavailable".into(),
+    )));
     assert!(sink.commit(0x20).await.is_err());
     sink.abort().await?;
     assert!(load_sync_state(&engine, &key).await?.is_none());
-    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
+    metric.push_fault(ProbeFault::LockErr(KvErr::Unavailable(
+      "probe unavailable".into(),
+    )));
     assert_eq!(sink.refresh_subscription_sync().await?, None);
-    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
+    metric.push_fault(ProbeFault::LockErr(KvErr::Unavailable(
+      "probe unavailable".into(),
+    )));
     assert!(sink.begin(1).await.is_err());
 
     drop(sink);
@@ -234,9 +243,13 @@ fn r11p12_undetermined_commit_stops_replay_across_restart() -> TestResult {
       key,
       SubscriptionSyncState::default(),
     );
-    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
+    metric.push_fault(ProbeFault::LockErr(KvErr::Unavailable(
+      "probe unavailable".into(),
+    )));
     assert_eq!(restarted.refresh_subscription_sync().await?, None);
-    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
+    metric.push_fault(ProbeFault::LockErr(KvErr::Unavailable(
+      "probe unavailable".into(),
+    )));
     assert!(restarted.begin(1).await.is_err());
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -247,8 +260,7 @@ fn r11p12_undetermined_commit_stops_replay_across_restart() -> TestResult {
 fn r11p12_undetermined_copy_batch_confirms_from_durable_cursor() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, org_id, db_id, cluster) = setup().await?;
-    cluster.set_one_pc(false);
+    let (engine, mut session, org_id, db_id, metric) = setup().await?;
     let key = b"r11p12_copy_pending_sync".to_vec();
     let rel = sub_relation();
     let mut sink = new_sink(
@@ -266,12 +278,17 @@ fn r11p12_undetermined_copy_batch_confirms_from_durable_cursor() -> TestResult {
 
     sink.begin(1).await?;
     sink.insert(&rel, &sub_row(2, 20)).await?;
-    cluster.inject_prewrite_error(KvError::Undetermined);
-    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
-    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
+    metric.push_fault(ProbeFault::CommitErr(KvErr::Unavailable(
+      "undetermined commit".into(),
+    )));
+    metric.push_fault(ProbeFault::LockErr(KvErr::Unavailable(
+      "probe unavailable".into(),
+    )));
     assert!(sink.commit(0).await.is_err());
     sink.abort().await?;
-    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
+    metric.push_fault(ProbeFault::LockErr(KvErr::Unavailable(
+      "probe unavailable".into(),
+    )));
     assert_eq!(sink.refresh_subscription_sync().await?, None);
 
     let loaded = load_sync_state(&engine, &key)
@@ -279,7 +296,9 @@ fn r11p12_undetermined_copy_batch_confirms_from_durable_cursor() -> TestResult {
       .ok_or("sync row missing after first copy batch")?;
     drop(sink);
     let mut restarted = new_sink(&engine, org_id, db_id, key.clone(), loaded);
-    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
+    metric.push_fault(ProbeFault::LockErr(KvErr::Unavailable(
+      "probe unavailable".into(),
+    )));
     assert_eq!(restarted.refresh_subscription_sync().await?, None);
 
     let cursor_key = copy_cursor_key(&key, "public", "r11p12_tbl");
@@ -357,8 +376,7 @@ fn encode_pending_copy_commit(req: PendingCopyCommit<'_>) -> Vec<u8> {
 fn r31p16_undetermined_commit_rolls_back_and_replays_once() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, org_id, db_id, cluster) = setup().await?;
-    cluster.set_one_pc(false);
+    let (engine, mut session, org_id, db_id, metric) = setup().await?;
     let key = b"r31p16_rollback_sync".to_vec();
     let rel = sub_relation();
     let mut sink = new_sink(
@@ -374,8 +392,12 @@ fn r31p16_undetermined_commit_rolls_back_and_replays_once() -> TestResult {
     // The transaction fails before writing any lock. Keep the first probe
     // unavailable so recovery has to resolve it through the durable pending
     // record, then prove the rollback and replay the row exactly once.
-    cluster.inject_prewrite_error(KvError::Undetermined);
-    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
+    metric.push_fault(ProbeFault::CommitErr(KvErr::Unavailable(
+      "undetermined commit".into(),
+    )));
+    metric.push_fault(ProbeFault::LockErr(KvErr::Unavailable(
+      "probe unavailable".into(),
+    )));
     assert!(sink.commit(0x20).await.is_err());
     sink.abort().await?;
     assert!(load_sync_state(&engine, &key).await?.is_none());
@@ -409,8 +431,7 @@ fn r31p16_undetermined_commit_rolls_back_and_replays_once() -> TestResult {
 fn r31p16_copy_probe_advances_in_memory_cursor_before_next_batch() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, _session, org_id, db_id, cluster) = setup().await?;
-    cluster.set_one_pc(false);
+    let (engine, _session, org_id, db_id, _metric) = setup().await?;
     let key = b"r31p16_copy_probe_sync".to_vec();
     let rel = sub_relation();
     let committed_state = {
@@ -421,8 +442,11 @@ fn r31p16_copy_probe_advances_in_memory_cursor_before_next_batch() -> TestResult
     let committed_raw = committed_state.encode();
     let mut txn = engine.begin_aux_txn(TimeoutBudget::empty()).await?;
     let start_ts = txn.start_ts();
+    let mut ack_key = key.clone();
+    ack_key.extend_from_slice(b"pack");
     txn
       .put(&key, &committed_raw)
+      .and_then(|()| txn.put(&ack_key, &start_ts.to_be_bytes()))
       .map_err(|err| err.to_string())?;
     txn.commit().await.map_err(|err| err.to_string())?;
 

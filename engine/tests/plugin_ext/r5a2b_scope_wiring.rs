@@ -15,6 +15,7 @@ use anydb_base::TimeoutCeiling;
 use anydb_base::{DatabaseId, OrgId, Tso};
 #[cfg(feature = "pg_abi")]
 use anydb_cdc::InvalidationKey;
+use anydb_engine_spi::PluginScope;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{PgAbiHost, fn_oid_cnt, guc_scope_cnt};
 #[cfg(feature = "pg_abi")]
@@ -23,7 +24,6 @@ use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth, QueryOutcome, auth::auth_looku
 #[cfg(feature = "pg_abi")]
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin::uuid_v1_scope_cnt;
-use anydb_plugin_spi::PluginScope;
 use anydb_runtime::AnyDbConfig;
 use auth::login;
 use hio::MockRuntime;

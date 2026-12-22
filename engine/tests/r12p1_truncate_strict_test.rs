@@ -7,7 +7,7 @@ use std::{error, rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, OrgId, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
   EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage,
   auth::auth_lookup,
@@ -26,15 +26,15 @@ mod support;
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 struct Fixture {
-  engine: Rc<EngineCtx<MockTiKvClient>>,
-  session: EmbedSqlSession<MockTiKvClient>,
+  engine: Rc<EngineCtx<ScopedMemKvStore>>,
+  session: EmbedSqlSession<ScopedMemKvStore>,
   auth: SessionIdentity,
   org_id: OrgId,
   db_id: DatabaseId,
 }
 
 async fn run_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<Vec<u8>>>>, Box<dyn error::Error>> {
   let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
@@ -89,7 +89,7 @@ fn relation(rel_id: u32, table: &str) -> InboundRelation {
   }
 }
 
-fn new_sink(fx: &Fixture) -> EmbedInboundSink<MockTiKvClient> {
+fn new_sink(fx: &Fixture) -> EmbedInboundSink<ScopedMemKvStore> {
   let key = subscription_state_key(fx.org_id, fx.db_id, 1201);
   EmbedInboundSink::new(
     InboundSinkStorage {

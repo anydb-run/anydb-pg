@@ -24,7 +24,7 @@ fn index_expr_refs_col(index: &IndexMeta, live_col_li: &[ColId], col_id: ColId) 
 
 /// Returns the first child constraint name whose foreign key targets the
 /// primary-key columns of `embed`.
-fn pk_incoming_fk_child<B: KvClient>(
+fn pk_incoming_fk_child<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   embed: &EmbedTable,
@@ -66,7 +66,7 @@ fn pk_incoming_fk_child<B: KvClient>(
   })
 }
 
-pub(super) async fn apply_alter_action<B: KvClient, F: Fn(&[&str]) -> Option<u32>>(
+pub(super) async fn apply_alter_action<B: KvStore + Clone + 'static, F: Fn(&[&str]) -> Option<u32>>(
   ctx: &DdlCtx<'_, '_, B>,
   bridge: Option<&BridgeCtx<'_, B>>,
   target: ActionRef<'_>,

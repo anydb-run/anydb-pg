@@ -4,10 +4,10 @@ use core::cell::Cell;
 use std::{error::Error as StdError, io::Error as IoError, rc::Rc};
 
 use anydb_base::{EngineKind, OrgId, TimeoutBudget};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_engine_spi::OrgDestroySpi;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_org::{
-  OrgDestroyPhase, OrgDestroySpi, OrgLoader, register_org_destroy_handler,
-  unregister_org_destroy_hook,
+  OrgDestroyPhase, OrgLoader, register_org_destroy_handler, unregister_org_destroy_hook,
 };
 use anydb_pg_engine::{EmbedOrgStore, EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::SqlSessionSpi;
@@ -22,7 +22,7 @@ use crate::{
 
 type TestResult = Result<(), Box<dyn StdError>>;
 
-fn diag(error: Box<anydb_pg_err::PgDiag>) -> String {
+fn diag(error: Box<anydb_base::PgDiag>) -> String {
   format!("{} ({})", error.message, error.sqlstate)
 }
 
@@ -120,7 +120,7 @@ fn drop_org_invokes_registered_engine_cleanup_hooks() -> TestResult {
 
 struct PgRecoveryHandler {
   engine: Rc<MockEngine>,
-  store: EmbedOrgStore<MockTiKvClient>,
+  store: EmbedOrgStore<ScopedMemKvStore>,
 }
 
 impl PgRecoveryHandler {

@@ -11,7 +11,8 @@ use anydb_pg_server::{
   CancelSecret, Incoming, OVERLAY_INITIAL_CAPACITY, PendingOverlay, PgIdleSession, Server,
   SessionOpenSpi,
 };
-use hio::{sync::AbortSource, time::sleep};
+use hio_exec::sleep;
+use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
 use support::{
   PASSWORD, USER,

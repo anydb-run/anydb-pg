@@ -2,7 +2,7 @@
 
 use anydb_catalog::{FkAction, FkMatch};
 use anydb_index::Row;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_err::{SQLSTATE_INTERNAL_ERROR, SQLSTATE_UNDEFINED_OBJECT};
 use ihash::{HashMap, HashSet};
 
@@ -56,7 +56,7 @@ fn check_enum_label(item: &EnumTypeMeta, value: &OwnedDatum) -> PgResult<()> {
 ///
 /// Every value is read by its projection slot, so a dropped column that kept
 /// its descriptor slot never shifts the validation onto the wrong column.
-pub(super) fn validate_enum_not_null<B: KvClient>(
+pub(super) fn validate_enum_not_null<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
   projection: &[ColId],
@@ -131,7 +131,7 @@ pub(super) fn validate_enum_not_null<B: KvClient>(
 }
 
 /// Evaluates every enforced `CHECK` constraint over one image.
-pub(super) fn validate_check_li<B: KvClient>(
+pub(super) fn validate_check_li<B: KvStore + Clone + 'static>(
   table: &TableMeta,
   image: &RowImage,
   host: &mut EmbedRoutineHost<B>,
@@ -225,7 +225,7 @@ pub(super) fn resolve_ref_col_li(parent: &TableMeta, fk: &ForeignKey) -> PgResul
 }
 
 /// Resolves the parent table descriptor of `fk`, honoring `ref_schema` when set.
-fn resolve_ref_table_meta<B: KvClient>(
+fn resolve_ref_table_meta<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   child: &TableMeta,
   fk: &ForeignKey,
@@ -318,7 +318,7 @@ pub(super) struct IncomingFkCheck<'a> {
 }
 
 /// Inputs for validating existing child rows against a newly added foreign key.
-pub(in crate::sql) struct FkExistingRowReq<'a, B: KvClient> {
+pub(in crate::sql) struct FkExistingRowReq<'a, B: KvStore + Clone + 'static> {
   pub(in crate::sql) engine: &'a EngineCtx<B>,
   pub(in crate::sql) auth: &'a SessionIdentity,
   pub(in crate::sql) child_meta: &'a TableMeta,
@@ -329,7 +329,7 @@ pub(in crate::sql) struct FkExistingRowReq<'a, B: KvClient> {
 }
 
 /// Validates existing `row_li` of `child_meta` against a new `fk` referencing `ref_meta`.
-pub(in crate::sql) async fn validate_fk_existing_row_li<B: KvClient>(
+pub(in crate::sql) async fn validate_fk_existing_row_li<B: KvStore + Clone + 'static>(
   req: FkExistingRowReq<'_, B>,
   txn: &mut SqlTxn<B>,
 ) -> PgResult<()> {
@@ -403,7 +403,7 @@ pub(in crate::sql) async fn validate_fk_existing_row_li<B: KvClient>(
 }
 
 /// Ensures `cache[idx]` has resolved metadata and leaf stores for `fk`.
-fn ensure_resolved_fk<'a, B: KvClient>(
+fn ensure_resolved_fk<'a, B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
   fk: &ForeignKey,

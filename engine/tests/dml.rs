@@ -18,6 +18,8 @@ mod on_conflict_arbiter;
 mod outcome;
 #[path = "dml/point_fast_autocommit.rs"]
 mod point_fast_autocommit;
+#[path = "support/probe_store.rs"]
+mod probe_store;
 #[path = "dml/r10p13_fk_probe_handle_kind.rs"]
 mod r10p13_fk_probe_handle_kind;
 #[path = "dml/r38_anydb_invoke.rs"]

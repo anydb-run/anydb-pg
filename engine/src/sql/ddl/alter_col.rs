@@ -1,7 +1,7 @@
 //! Column rewrite validation, descriptor CAS helpers, and online `ADD COLUMN`.
 
 use anydb_base::SqlDecimal;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_err::{
   SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_NOT_NULL_VIOLATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
   SQLSTATE_STRING_DATA_LENGTH_MISMATCH, SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
@@ -36,7 +36,7 @@ fn not_null_diag(table_name: &str, col_name: &str) -> Box<PgDiag> {
 }
 
 /// Persists `embed.meta` plus its dialect extensions through `DdlExecutor` CAS.
-pub(super) async fn flush_alter_table_ext<B: KvClient>(
+pub(super) async fn flush_alter_table_ext<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   embed: &mut EmbedTable,
@@ -75,7 +75,7 @@ pub(super) async fn flush_alter_table_ext<B: KvClient>(
 }
 
 /// Inputs of one pre-rewrite column validation.
-pub(super) struct ColumnRewriteReq<'a, 'b, B: KvClient> {
+pub(super) struct ColumnRewriteReq<'a, 'b, B: KvStore + Clone + 'static> {
   pub(super) engine: &'a EngineCtx<B>,
   pub(super) bridge: Option<&'a BridgeCtx<'b, B>>,
   /// Table descriptor as it existed before the `ALTER COLUMN` mutated it.
@@ -344,7 +344,7 @@ pub(super) fn sync_missing_val_for_type(
 }
 
 /// Scans every row through the pre-ALTER descriptor and validates it.
-async fn validate_rewrite_rows<B: KvClient>(
+async fn validate_rewrite_rows<B: KvStore + Clone + 'static>(
   txn: &mut SqlTxn<B>,
   store: &TableStore,
   check: &RewriteCheck<'_>,
@@ -362,7 +362,7 @@ async fn validate_rewrite_rows<B: KvClient>(
     let last_key = page.last().map(|(key, _)| key.clone());
     for (key, raw) in &page {
       let prepared = store
-        .prepare_row(raw, anydb_store::RowKeyAad::new(keyspace_id, key))
+        .prepare_row(raw, anydb_tuple::RowKeyAad::new(keyspace_id, key))
         .map_err(store_diag)?;
       let stored_non_null = prepared.has_non_null(col_id).map_err(store_diag)?;
       let missing_non_null = !stored_non_null
@@ -415,7 +415,7 @@ async fn validate_rewrite_rows<B: KvClient>(
 /// decoded with the type it was written under. A null value rejects
 /// `SET NOT NULL` with `23502`; a type change whose Row v2 payload or index key
 /// encoding differs rejects with `0A000` before the descriptor is published.
-pub(super) async fn exec_validate_column_rewrite<B: KvClient>(
+pub(super) async fn exec_validate_column_rewrite<B: KvStore + Clone + 'static>(
   req: ColumnRewriteReq<'_, '_, B>,
 ) -> PgResult<()> {
   let ColumnRewriteReq {

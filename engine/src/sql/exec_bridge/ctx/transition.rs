@@ -87,7 +87,7 @@ impl RowChunkSource for TransitionChunkSource {
 }
 
 /// Executes a scan over an ephemeral mounted trigger transition table.
-pub(crate) fn transition_scan_exec<B: KvClient>(
+pub(crate) fn transition_scan_exec<B: KvStore + Clone + 'static>(
   map: &TransitionTableMap,
   plan_rc: &Rc<PlanIr>,
   param_owned: &[OwnedDatum],

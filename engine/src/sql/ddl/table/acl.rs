@@ -1,11 +1,11 @@
 //! Default table ACL application after table creation.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::super::prelude::*;
 use crate::engine::{TableAclGrant, TableAclUpdate};
 
-pub(super) async fn apply_default_table_acl<B: KvClient>(
+pub(super) async fn apply_default_table_acl<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   meta: &TableMeta,

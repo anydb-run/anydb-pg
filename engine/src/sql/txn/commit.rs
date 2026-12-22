@@ -1,6 +1,6 @@
 use super::*;
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Persists one transaction and, once durable, registers its staged routines.
   pub(in crate::sql) async fn commit_txn(
     &mut self,
@@ -83,6 +83,11 @@ impl<B: KvClient> EmbedSqlSession<B> {
     }
     if hnsw_early {
       self.txn.hnsw_pending.borrow_mut().clear_pending();
+    }
+    if let Err(err) = self.guard_commit_table_locks(&mut txn, budget).await {
+      let _ = txn.rollback().await;
+      self.gin_discard();
+      return Err(err);
     }
     if let Err(err) = diag::check_deadline(budget) {
       let _ = txn.rollback().await;
@@ -247,7 +252,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
       tso_ms: anydb_base::tso_physical_ms(ts),
       budget,
     };
-    let mut store = TiKvGinStore::new(txn);
+    let mut store = KvGinStore::new(txn);
     let alloc = GinDocAllocator::new(&self.engine.catalog.auto_id);
     self
       .engine

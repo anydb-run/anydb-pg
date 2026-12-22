@@ -1,6 +1,6 @@
 //! Trigger state and rename DDL.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{
   super::{
@@ -20,7 +20,7 @@ pub(crate) struct AlterTriggerStateReq<'a> {
   pub(crate) new_enable: TriggerEnable,
 }
 
-pub(crate) async fn exec_alter_trigger_state<B: KvClient>(
+pub(crate) async fn exec_alter_trigger_state<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   req: AlterTriggerStateReq<'_>,
@@ -80,7 +80,7 @@ pub(crate) async fn exec_alter_trigger_state<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn exec_alter_trigger<B: KvClient>(
+pub(crate) async fn exec_alter_trigger<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   def: &AlterTrigger,
 ) -> PgResult<()> {

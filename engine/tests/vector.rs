@@ -28,6 +28,9 @@ mod mapping;
 #[path = "support/outcome.rs"]
 mod outcome;
 #[cfg(feature = "pgvector")]
+#[path = "support/probe_store.rs"]
+mod probe_store;
+#[cfg(feature = "pgvector")]
 #[path = "vector/r11p16_hnsw_marker_sync.rs"]
 mod r11p16_hnsw_marker_sync;
 #[cfg(feature = "pgvector")]

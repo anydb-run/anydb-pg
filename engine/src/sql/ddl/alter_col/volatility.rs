@@ -4,13 +4,13 @@
 //! and schema qualifier, then walks the entire bound `PlanIr` expression tree
 //! without name guessing or bare-identifier lists.
 
+use anydb_engine_spi::PluginVolatility;
 use anydb_expr::{ExprId, ExprNode, FuncId};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_parser::parse_expression;
 use anydb_pg_plpgsql::Volatility;
 use anydb_plan::{BindContext, PlanIr, PlanNode, PlanRef, RoleContext};
-use anydb_plugin_spi::PluginVolatility;
 use anydb_sql_dialect::PgDialect;
 use ihash::HashSetExt;
 
@@ -28,7 +28,7 @@ pub(super) struct DefaultExprInfo {
 ///
 /// Missing function metadata, unresolved overloads, subqueries, and column
 /// references are rejected before any catalog mutation begins.
-pub(super) fn classify_default_expr<B: KvClient>(
+pub(super) fn classify_default_expr<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   bridge: &BridgeCtx<'_, B>,
@@ -121,7 +121,7 @@ fn collect_root_exprs(plan: &PlanRef<'_>) -> PgResult<Vec<ExprId>> {
 }
 
 /// Iteratively checks every expression node reachable from `roots`.
-fn any_expr_volatile<B: KvClient>(
+fn any_expr_volatile<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   plan: &PlanRef<'_>,
@@ -202,7 +202,7 @@ fn any_expr_volatile<B: KvClient>(
 }
 
 /// Checks volatility strictly from the binder-resolved function identity.
-fn call_is_volatile<B: KvClient>(
+fn call_is_volatile<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   plan: &PlanRef<'_>,
@@ -254,7 +254,7 @@ fn call_is_volatile<B: KvClient>(
 }
 
 /// Looks up one bound user SQL/PL routine by exact canonical overload signature.
-fn routine_sig_is_volatile<B: KvClient>(
+fn routine_sig_is_volatile<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sig_text: &str,

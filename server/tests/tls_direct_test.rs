@@ -3,11 +3,14 @@
 
 use std::{io, net::Ipv4Addr, time::Duration};
 
-use anydb_net::{IoStream, TlsAcceptorSlot, TlsSource};
+use anydb_net::TlsAcceptorSlot;
 use anydb_pg_net::{NetCfg, PgStream, StreamCfg};
 use anydb_pg_server::{Incoming, Listener};
-use hio::{buf::WriteRentExt, current_net_core, tcp::connect, time::timeout, tls::TlsConnector};
+use hio::{current_net_core, tcp::connect, tls::TlsConnector};
+use hio_buf::WriteRentExt;
 use hio_cert::client::client_config_builder;
+use hio_conn::{IoStream, TlsSource};
+use hio_exec::timeout;
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 

@@ -5,7 +5,7 @@
 //! the deterministic failures of the whole queue before executing any of it
 //! keeps an autocommit routine atomic for duplicate or missing objects.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_parser::GrantObject;
 
 use super::{
@@ -41,7 +41,7 @@ struct ObjectState {
 /// the effects of earlier queued statements, so a duplicate `CREATE` or a
 /// mutation of a missing target is reported before the first catalog write
 /// happens.
-pub(crate) fn preflight_ddl_li<B: KvClient>(
+pub(crate) fn preflight_ddl_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   search_li: &[String],
@@ -215,7 +215,7 @@ fn drop_object_kind(kind: DropKind) -> Option<DdlObject> {
 
 /// Reads the simulated existence of one schema-qualified object, seeding from
 /// the directory.
-fn state_exists<B: KvClient>(
+fn state_exists<B: KvStore + Clone + 'static>(
   state_li: &[ObjectState],
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
@@ -259,7 +259,7 @@ fn set_state(
 }
 
 /// Whether the live directory already holds one object in the exact schema.
-fn directory_exists<B: KvClient>(
+fn directory_exists<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   kind: DdlObject,
@@ -292,7 +292,7 @@ fn directory_exists<B: KvClient>(
 /// An explicit schema qualifier resolves the target directly; an unqualified
 /// target is searched across `search_path` before the same directory lookup
 /// the executor performs.
-fn grant_target_exists<B: KvClient>(
+fn grant_target_exists<B: KvStore + Clone + 'static>(
   state_li: &[ObjectState],
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,

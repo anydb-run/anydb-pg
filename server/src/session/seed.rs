@@ -9,7 +9,7 @@ use anydb_engine_spi::{IdleParkReq, SessionIdentity};
 use anydb_net::CancelRegistry;
 use anydb_pg_net::Conn;
 use anydb_sql_dialect::{PgDialect, SessionVarStore};
-use hio::sync::AbortToken;
+use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 use ihash::HashSet;
 

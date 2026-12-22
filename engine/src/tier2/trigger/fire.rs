@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<B: KvClient> Tier2State<B> {
+impl<B: KvStore + Clone + 'static> Tier2State<B> {
   /// Fires one statement-trigger phase once against `host`.
   async fn fire_statement_once(&self, fire: StatementFire<'_, B>) -> Result<u64, Tier2Error> {
     let StatementFire {

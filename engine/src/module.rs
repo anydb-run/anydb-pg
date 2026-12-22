@@ -11,7 +11,7 @@ use anydb_pg_repl::{PgOwnedReplSource, PgReplService, PgReplSink};
 use anydb_pg_server::PgHandler;
 
 use crate::{
-  EmbedReplBackend, EmbedSqlSession, PgOrgAuth, TikvOpener, cluster::EmbedClusterHook,
+  EmbedReplBackend, EmbedSqlSession, KvOpener, PgOrgAuth, cluster::EmbedClusterHook,
   repl_sub::EmbedInboundSink,
 };
 
@@ -29,6 +29,6 @@ impl EngineModuleSpi for PgModule {
     PgReplService<EmbedReplBackend>,
     PgOrgAuth,
     EmbedClusterHook,
-    TikvOpener,
+    KvOpener,
   >;
 }

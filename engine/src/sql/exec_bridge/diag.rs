@@ -1,6 +1,7 @@
 //! Executor error conversion and clock helpers.
 
 use anydb_catalog::Error as CatalogError;
+use anydb_kv_spi::KvErr;
 use anydb_runtime::Error as EmbedError;
 use anydb_store::Error as StoreError;
 
@@ -14,14 +15,26 @@ use super::*;
 /// a client still distinguishes a retryable conflict from a permanent fault.
 pub(crate) fn engine_diag(err: EmbedError) -> Box<PgDiag> {
   match err {
+    EmbedError::Catalog(cat) => catalog_diag(*cat),
+    EmbedError::Ddl(ddl) => pg_error(ddl.sqlstate(), ddl.to_string()),
+    EmbedError::Kv(kv) => kv_diag(*kv),
+    EmbedError::Cdc(cdc) => pg_error(cdc.sqlstate(), cdc.to_string()),
+    EmbedError::Store(store) => pg_error(store.sqlstate(), store.to_string()),
+    EmbedError::AutoId(autoid) => pg_error(autoid.sqlstate(), autoid.to_string()),
+    EmbedError::Usage(usage) => pg_error(usage.sqlstate(), usage.to_string()),
     EmbedError::Org(org_err) => pg_error(org_err.sqlstate(), org_err.to_string()),
-    EmbedError::Kv(kv) => pg_error(kv.sqlstate(), kv.to_string()),
-    EmbedError::Catalog(cat) => match cat.as_ref() {
-      CatalogError::Kv(kv) => pg_error(kv.sqlstate(), kv.to_string()),
-      _ => store_diag(EmbedError::Catalog(cat)),
-    },
     other => store_diag(other),
   }
+}
+
+/// Converts a catalog error into a `PgDiag`, preserving its SQLSTATE.
+pub(crate) fn catalog_diag(err: CatalogError) -> Box<PgDiag> {
+  pg_error(err.sqlstate(), err.to_string())
+}
+
+/// Converts a KV error into a `PgDiag`, preserving its SQLSTATE.
+pub(crate) fn kv_diag(err: KvErr) -> Box<PgDiag> {
+  pg_error(anydb_cdc::kv_err_sqlstate(&err), err.to_string())
 }
 
 /// Whether `err` reports a commit-time schema-fence failure.

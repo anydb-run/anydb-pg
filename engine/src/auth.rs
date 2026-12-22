@@ -10,18 +10,18 @@
 use std::{io, rc::Rc};
 
 use anydb_base::{
-  AuthCredential, EngineKind, Error as BaseError, LeaseOwnerId, MetaUsageCtx, RoleScope,
+  AuthCredential, EngineKind, Error as BaseError, LeaseOwnerId, MetaUsageCtx, PgDiag, RoleScope,
   TimeoutBudget, Tso,
 };
 use anydb_catalog::{DatabaseMeta, Error as CatalogError};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_org::{
   AuthLookup as OrgAuthLookup, Error as OrgError, OrgInvalidation, OrgMeta, OrgPlane, OrgRole,
-  TiKvOrgStore,
+  OrgStore,
 };
 use anydb_pg_err::{
-  PgDiag, SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
   SQLSTATE_INVALID_CATALOG_NAME, SQLSTATE_OBJECT_NOT_IN_PREREQUISITE_STATE,
   SQLSTATE_UNDEFINED_OBJECT,
 };
@@ -34,8 +34,8 @@ use ihash::HashSet;
 pub(crate) use crate::engine::role_member_pair_li;
 use crate::{
   engine::{
-    DbLookupKey, EngineCtx, ObjAclKind, PRIV_DB_CONNECT, StartupRoleReject, normalize_db_name,
-    role_can_access_db, startup_role_diag, validate_startup_role,
+    DbLookupKey, EngineCtx, ObjAclKind, PRIV_DB_CONNECT, PendingKvStore, StartupRoleReject,
+    normalize_db_name, role_can_access_db, startup_role_diag, validate_startup_role,
   },
   sql::exec_bridge::engine_diag,
 };
@@ -44,20 +44,20 @@ use crate::{
 const DEFAULT_ORG_CACHE_CAP: usize = 16_384;
 
 /// Per-core org control-plane store sharing the engine core's metadata context.
-pub type EmbedOrgStore<B = TiKvClient> = TiKvOrgStore<B, MetaUsageCtx>;
+pub type EmbedOrgStore<B = PendingKvStore> = OrgStore<B, MetaUsageCtx>;
 
-/// Per-core org plane over the shared TiKV-backed `<prefix>_sys` store.
-pub type EmbedOrgPlane<B = TiKvClient> = OrgPlane<EmbedOrgStore<B>, EmbedOrgStore<B>>;
+/// Per-core org plane over the shared KV-backed `<prefix>_sys` store.
+pub type EmbedOrgPlane<B = PendingKvStore> = OrgPlane<EmbedOrgStore<B>, EmbedOrgStore<B>>;
 
 /// PostgreSQL authentication adapter over one worker core's org plane.
 #[derive(Clone)]
-pub struct PgOrgAuth<B: KvClient = TiKvClient> {
+pub struct PgOrgAuth<B: KvStore = PendingKvStore> {
   plane: Rc<EmbedOrgPlane<B>>,
   engine: Rc<EngineCtx<B>>,
   default_org: Option<LocalHipStr<'static>>,
 }
 
-impl<B: KvClient> PgOrgAuth<B> {
+impl<B: KvStore + Clone + 'static> PgOrgAuth<B> {
   /// Builds one worker core's org plane and registers it for invalidation.
   ///
   /// Every worker core must pass its own `core_id`; two cores sharing an
@@ -138,7 +138,7 @@ impl<B: KvClient> PgOrgAuth<B> {
   }
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Validates connection, database access, membership, and optional replication privilege.
   ///
   /// Every failure keeps its own SQLSTATE: a KV read fault keeps the storage
@@ -245,13 +245,32 @@ impl<B: KvClient> EngineCtx<B> {
       .resolve_pg_role_default(auth.org_id, auth.role_id, auth.db_id, budget)
       .await
       .map_err(engine_diag)?;
-    validate_startup_role(
+    match validate_startup_role(
       role,
       auth.db_id,
       &snapshot,
       startup_role.as_ref().map(|(id, name)| (*id, name.as_str())),
-    )
-    .map_err(|reject| startup_role_diag(reject, auth.db_name.as_str()))?;
+    ) {
+      Ok(()) => {}
+      Err(StartupRoleReject::Missing(name)) => {
+        let target_exists = match startup_role.as_ref() {
+          Some((target_id, _)) => self
+            .pg_role_exists(auth.org_id, *target_id, budget)
+            .await
+            .map_err(engine_diag)?,
+          None => false,
+        };
+        let reject = if target_exists {
+          StartupRoleReject::NotGranted
+        } else {
+          StartupRoleReject::Missing(name)
+        };
+        return Err(startup_role_diag(reject, auth.db_name.as_str()));
+      }
+      Err(reject) => {
+        return Err(startup_role_diag(reject, auth.db_name.as_str()));
+      }
+    }
     // Verify org engine access and revocation floor against the cached snapshot
     // timestamp; CDC invalidation evicts `org_cache` before any revocation takes effect.
     let admitted = snapshot.read_ts;
@@ -289,12 +308,12 @@ pub fn resolve_auth_error(err: RuntimeError) -> BaseError {
       CatalogError::DatabaseNotFound { .. } => BaseError::Auth,
       other => other.into(),
     },
-    RuntimeError::Kv(err) => (*err).into(),
+    RuntimeError::Kv(err) => anydb_cdc::kv_err_to_base(*err),
     other => BaseError::Io(io::Error::other(other.to_string())),
   }
 }
 
-impl<B: KvClient> EngineAuthSpi for PgOrgAuth<B> {
+impl<B: KvStore + Clone + 'static> EngineAuthSpi for PgOrgAuth<B> {
   type Lookup = AuthLookup;
 
   /// Resolves one login inside the org named by the request.

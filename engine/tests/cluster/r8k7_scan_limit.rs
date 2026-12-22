@@ -9,19 +9,18 @@ use anydb_catalog::{
   CATALOG_SCAN_PAGE_ROW_MAX, CancelAuth, CancelReason, CancelSignal, Catalog, NodeLease,
   cancel_signal_key, node_lease_key, repl_slot_key,
 };
-use anydb_kv::KvError;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KvErr, KvStore};
 use anydb_net::pid_node_id;
 use anydb_pg_engine::{EngineCtx, cluster::EmbedCancelListener};
 use anydb_pg_repl::SlotState;
 use anydb_pg_server::cluster::CancelListenerSpi;
 use anydb_runtime::AnyDbConfig;
-use anydb_runtime_mock::MockCdcFeed;
 use hio::MockRuntime;
+use probe_store::{ProbeCdcFeed, ProbeFault, ProbeStore};
 use shared_mock::{GatePoint, SharedMockClient};
-use support::SimEngine;
 
-use crate::{shared_mock, stack::on_test_stack, support};
+use crate::{probe_store, shared_mock, stack::on_test_stack, support};
 
 type TestResult<T = ()> = Result<T, Box<dyn error::Error>>;
 type RawPair = (Vec<u8>, Vec<u8>);
@@ -47,14 +46,14 @@ fn slot_row(org_id: u64, db_id: u64, idx: usize) -> (Vec<u8>, Vec<u8>) {
   )
 }
 
-async fn put_pairs(catalog: &Catalog<MockTiKvClient>, pair_li: &[RawPair]) -> TestResult {
+async fn put_pairs<B: KvStore + Clone + 'static>(catalog: &Catalog<B>, pair_li: &[RawPair]) -> TestResult {
   for chunk in pair_li.chunks(200) {
     catalog.put_raw_li(chunk, TimeoutBudget::empty()).await?;
   }
   Ok(())
 }
 
-async fn stage_wire_signals(node: &EngineCtx<MockTiKvClient>, cnt: usize) -> TestResult<u64> {
+async fn stage_wire_signals<B: KvStore + Clone + 'static>(node: &EngineCtx<B>, cnt: usize) -> TestResult<u64> {
   let ts = node.probe().tso.tso().await?;
   let target = u64::from(pid_node_id(node.node_pid_u32()));
   let auth = CancelAuth::wire_secret(b"r8k7").ok_or("wire secret")?;
@@ -86,12 +85,15 @@ fn r8k7_cancel_scan_pages_cleans_in_batches_and_keeps_bounded_requests() -> Test
     let rt = MockRuntime::new().map_err(|err| err.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node = Rc::new(support::mock_engine(&cfg)?);
-      let cluster = node.sim_cluster().ok_or("mock cluster")?;
+      let cluster = MockKvCluster::new();
+      let codec = support::resolve_keyspace(&cluster, &cfg)?;
+      let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+      let node = Rc::new(EngineCtx::from_backend_with_keyspace(store, codec, &cfg)?);
       let target = stage_wire_signals(&node, 1_100).await?;
-      let prewrite_before = cluster.prewrite_call_cnt();
+      let prewrite_before = metric.write_commit_cnt.get();
 
-      let mut listener = EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node)).await?;
+      let mut listener =
+        EmbedCancelListener::<ProbeStore, ProbeCdcFeed>::with_feed(Rc::clone(&node)).await?;
       listener.poll().await?;
       let wire_li = listener.take_wire_cancel_li();
       assert_eq!(wire_li.len(), 1_100);
@@ -105,10 +107,10 @@ fn r8k7_cancel_scan_pages_cleans_in_batches_and_keeps_bounded_requests() -> Test
         "every replayed signal row must be reclaimed"
       );
       assert!(
-        cluster.prewrite_call_cnt().saturating_sub(prewrite_before) >= 5,
+        metric.write_commit_cnt.get().saturating_sub(prewrite_before) >= 5,
         "cleanup must commit in bounded delete batches"
       );
-      assert_bounded(&cluster.scan_limit_li(), "cancel scan");
+      assert_bounded(&metric.scan_limit_li.borrow(), "cancel scan");
       Ok::<(), Box<dyn error::Error>>(())
     }))
     .map_err(|err| err.to_string())?;
@@ -122,12 +124,15 @@ fn r8k7_cancel_retry_after_delete_failure_delivers_each_signal_once() -> TestRes
     let rt = MockRuntime::new().map_err(|err| err.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node = Rc::new(support::mock_engine(&cfg)?);
-      let cluster = node.sim_cluster().ok_or("mock cluster")?;
+      let cluster = MockKvCluster::new();
+      let codec = support::resolve_keyspace(&cluster, &cfg)?;
+      let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+      let node = Rc::new(EngineCtx::from_backend_with_keyspace(store, codec, &cfg)?);
       let target = stage_wire_signals(&node, 3).await?;
-      let mut listener = EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node)).await?;
+      let mut listener =
+        EmbedCancelListener::<ProbeStore, ProbeCdcFeed>::with_feed(Rc::clone(&node)).await?;
 
-      cluster.inject_prewrite_error(KvError::DataNotReady);
+      metric.push_fault(ProbeFault::CommitErr(KvErr::Unavailable("injected".into())));
       assert!(
         listener.poll().await.is_err(),
         "a failed reclaim commit must surface"
@@ -156,7 +161,7 @@ fn r8k7_cancel_retry_after_delete_failure_delivers_each_signal_once() -> TestRes
           .await?
           .is_empty()
       );
-      assert_bounded(&cluster.scan_limit_li(), "cancel retry scan");
+      assert_bounded(&metric.scan_limit_li.borrow(), "cancel retry scan");
       Ok::<(), Box<dyn error::Error>>(())
     }))
     .map_err(|err| err.to_string())?;
@@ -170,14 +175,16 @@ fn r8k7_repl_slot_listing_pages_all_bounded_at_one_snapshot() -> TestResult {
     let rt = MockRuntime::new().map_err(|err| err.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let node = Rc::new(support::mock_engine(&cfg)?);
-      let cluster = node.sim_cluster().ok_or("mock cluster")?;
+      let cluster = MockKvCluster::new();
+      let codec = support::resolve_keyspace(&cluster, &cfg)?;
+      let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+      let node = Rc::new(EngineCtx::from_backend_with_keyspace(store, codec, &cfg)?);
       let pair_li: Vec<_> = (0..1_100).map(|idx| slot_row(1, 2, idx)).collect();
       put_pairs(node.probe().kv, &pair_li).await?;
 
       let slot_li = node.repl_backend(1, 2).list_repl_slot_li().await?;
       assert_eq!(slot_li.len(), 1_100);
-      let limit_li = cluster.scan_limit_li();
+      let limit_li = metric.scan_limit_li.borrow().clone();
       assert_bounded(&limit_li, "repl slot scan");
       assert!(
         limit_li.len() >= 2,
@@ -196,9 +203,9 @@ fn r8k7_cluster_refresh_pages_and_swaps_only_a_complete_view() -> TestResult {
     let rt = MockRuntime::new().map_err(|err| err.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
-      let cluster = MockCluster::new();
+      let cluster = MockKvCluster::new();
       let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
-      let client = SharedMockClient::new(cluster.clone(), keyspace);
+      let client = SharedMockClient::new(cluster, keyspace);
       let engine = EngineCtx::from_backend(client.clone(), &cfg)?;
 
       let lease = NodeLease {
@@ -224,7 +231,7 @@ fn r8k7_cluster_refresh_pages_and_swaps_only_a_complete_view() -> TestResult {
         assert_eq!(view.node_lease_li.len(), 1);
         assert_eq!(view.slot_li.len(), 1_100);
       }
-      let limit_li = cluster.scan_limit_li();
+      let limit_li = client.scan_limit_li();
       assert_bounded(&limit_li, "cluster refresh scan");
       assert!(
         limit_li.len() >= 2,

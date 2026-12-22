@@ -4,7 +4,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use ddl::new_session;
@@ -18,8 +18,8 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn session_pair() -> Result<
   (
-    EmbedSqlSession<MockTiKvClient>,
-    EmbedSqlSession<MockTiKvClient>,
+    EmbedSqlSession<ScopedMemKvStore>,
+    EmbedSqlSession<ScopedMemKvStore>,
   ),
   Box<dyn error::Error>,
 > {

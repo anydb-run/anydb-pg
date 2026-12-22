@@ -2,61 +2,67 @@
 //! column validation), r17p6 (case-sensitive IF NOT EXISTS), and r17p2 (stored
 //! generated column backfill).
 
-use std::{error, rc::Rc, time::Instant};
+use std::{error, rc::Rc};
 
 use anydb_base::{ColId, PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{FIRST_NORMAL_TXID, SYS_META_OBJ, TableMeta, handle_col, table_range};
-use anydb_kv::{KvClient, ReadMode, ScanReq};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KeyRange as SpiKeyRange, KvErr, KvStore};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
-use anydb_store::{RowKeyAad, TableStore};
+use anydb_store::TableStore;
+use anydb_tuple::RowKeyAad;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use probe_store::{ProbeFault, ProbeMetric, ProbeStore};
 
+#[path = "support/probe_store.rs"]
+mod probe_store;
 mod support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type RowList = Vec<Vec<Option<Vec<u8>>>>;
 
 async fn new_session_on(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
 ) -> Result<
   (
-    Rc<EngineCtx<MockTiKvClient>>,
-    EmbedSqlSession<MockTiKvClient>,
+    Rc<ProbeMetric>,
+    Rc<EngineCtx<ProbeStore>>,
+    EmbedSqlSession<ProbeStore>,
   ),
   Box<dyn error::Error>,
 > {
   let cfg = AnyDbConfig::default();
   let keyspace = support::resolve_keyspace(cluster, &cfg)?;
-  let engine = Rc::new(EngineCtx::from_backend(
-    MockTiKvClient::new(cluster.clone(), keyspace),
-    &cfg,
+  let (store, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
+  let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+    store, keyspace, &cfg,
   )?);
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
   let auth = auth_lookup(org, database, role).identity.clone();
-  Ok((engine.clone(), EmbedSqlSession::new(engine, auth)))
+  Ok((metric, engine.clone(), EmbedSqlSession::new(engine, auth)))
 }
 
 async fn new_session() -> Result<
   (
-    MockCluster,
-    Rc<EngineCtx<MockTiKvClient>>,
-    EmbedSqlSession<MockTiKvClient>,
+    MockKvCluster,
+    Rc<ProbeMetric>,
+    Rc<EngineCtx<ProbeStore>>,
+    EmbedSqlSession<ProbeStore>,
   ),
   Box<dyn error::Error>,
 > {
-  let cluster = MockCluster::new();
-  let (engine, session) = new_session_on(&cluster).await?;
-  Ok((cluster, engine, session))
+  let cluster = MockKvCluster::new();
+  let (metric, engine, session) = new_session_on(&cluster).await?;
+  Ok((cluster, metric, engine, session))
 }
 
 async fn exec_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ProbeStore>,
   text: &str,
 ) -> Result<RowList, Box<PgDiag>> {
   let abort = AbortSource::new();
@@ -75,7 +81,7 @@ async fn exec_sql(
 }
 
 async fn run_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ProbeStore>,
   text: &str,
 ) -> Result<RowList, Box<dyn error::Error>> {
   exec_sql(session, text)
@@ -91,30 +97,17 @@ fn cell_text(row: &[Option<Vec<u8>>], col: usize) -> Option<String> {
 }
 
 async fn load_persisted_table_meta(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   table_name: &str,
 ) -> Result<TableMeta, Box<dyn error::Error>> {
   let cfg = AnyDbConfig::default();
   let keyspace = support::resolve_keyspace(cluster, &cfg)?;
-  let kv = MockTiKvClient::new(cluster.clone(), keyspace);
-  let ts = kv.tso().await?;
+  let kv = cluster.scoped(keyspace);
   let (begin, end) = table_range(SYS_META_OBJ).to_kv_bounds();
-  let page = kv
-    .scan(ScanReq {
-      begin,
-      end,
-      limit: 1_024,
-      ts,
-      mode: ReadMode::Leader,
-      busy_threshold_ms: 0,
-      not_fill_cache: true,
-      request_source: "test_meta".into(),
-      budget: TimeoutBudget::empty(),
-      now: Instant::now(),
-    })
-    .await?;
-  for (_key, raw) in page {
-    if let Ok((meta, ..)) = TableMeta::decode_with_ext_epoch(&raw)
+  let range = SpiKeyRange::forward(begin, end, 1_024);
+  let page = kv.scan(&range, None, None).await?;
+  for pair in page {
+    if let Ok((meta, ..)) = TableMeta::decode_with_ext_epoch(&pair.val)
       && meta.name.as_str() == table_name
     {
       return Ok(meta);
@@ -124,14 +117,14 @@ async fn load_persisted_table_meta(
 }
 
 async fn load_raw_col_presence(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   table_name: &str,
   col_name: &str,
 ) -> Result<(Vec<bool>, Vec<u32>), Box<dyn error::Error>> {
   let cfg = AnyDbConfig::default();
   let keyspace = support::resolve_keyspace(cluster, &cfg)?;
-  let kv = MockTiKvClient::new(cluster.clone(), keyspace);
-  let ks_id = kv.keyspace().id();
+  let ks_id = keyspace.id();
+  let kv = cluster.scoped(keyspace);
   let meta = load_persisted_table_meta(cluster, table_name).await?;
   let col_id = meta
     .column_li
@@ -141,43 +134,30 @@ async fn load_raw_col_presence(
     .ok_or("missing persisted WriteReorg column")?;
   let store = TableStore::new(meta.clone(), handle_col(&meta))?;
   let span = store.row_range().to_kv_bounds();
-  let ts = kv.tso().await?;
   let mut cursor = span.0;
   let end = span.1;
   let mut has_li = Vec::new();
   let mut xmin_li = Vec::new();
   loop {
-    let page = kv
-      .scan(ScanReq {
-        begin: cursor.clone(),
-        end: end.clone(),
-        limit: 1_024,
-        ts,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: "test_raw".into(),
-        budget: TimeoutBudget::empty(),
-        now: Instant::now(),
-      })
-      .await?;
+    let range = SpiKeyRange::forward(cursor.clone(), end.clone(), 1_024);
+    let page = kv.scan(&range, None, None).await?;
     if page.is_empty() {
       break;
     }
     let short = page.len() < 1_024;
-    for (key, raw) in &page {
-      let aad = RowKeyAad::new(ks_id, key);
-      let prepared = store.prepare_row(raw, aad)?;
+    for pair in &page {
+      let aad = RowKeyAad::new(ks_id, &pair.key);
+      let prepared = store.prepare_row(&pair.val, aad)?;
       has_li.push(prepared.has_col(col_id)?);
       xmin_li.push(prepared.xmin());
     }
     if short {
       break;
     }
-    let Some((last, _)) = page.last() else {
+    let Some(last) = page.last() else {
       break;
     };
-    cursor = anydb_base::next_key(last);
+    cursor = anydb_base::next_key(&last.key);
     if !end.is_empty() && cursor >= end {
       break;
     }
@@ -189,7 +169,7 @@ async fn load_raw_col_presence(
 fn r17p4_overflow_never_persists_null_and_retry_rejects() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (cluster, _engine, mut session) = new_session().await?;
+    let (cluster, metric, _engine, mut session) = new_session().await?;
     run_sql(&mut session, "CREATE TABLE a (id int PRIMARY KEY)").await?;
     run_sql(&mut session, "INSERT INTO a VALUES (1), (2)").await?;
     run_sql(&mut session, "CREATE SEQUENCE s START 32767").await?;
@@ -253,7 +233,7 @@ fn r17p4_overflow_never_persists_null_and_retry_rejects() -> TestResult {
     run_sql(&mut session, "CREATE TABLE ok_t (id int PRIMARY KEY)").await?;
     run_sql(&mut session, "INSERT INTO ok_t VALUES (1), (2)").await?;
     run_sql(&mut session, "CREATE SEQUENCE ok_s START 10").await?;
-    cluster.inject_prewrite_conflict();
+    metric.push_fault(ProbeFault::CommitErr(KvErr::Conflict));
     run_sql(
       &mut session,
       "ALTER TABLE ok_t ADD COLUMN v smallint DEFAULT nextval('ok_s')",
@@ -275,7 +255,7 @@ fn r17p4_overflow_never_persists_null_and_retry_rejects() -> TestResult {
 fn r17p1_not_null_add_column_validates_old_rows() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (cluster, _engine, mut session) = new_session().await?;
+    let (cluster, _metric, _engine, mut session) = new_session().await?;
     run_sql(&mut session, "CREATE TABLE t (id int PRIMARY KEY)").await?;
     run_sql(&mut session, "INSERT INTO t VALUES (1)").await?;
 
@@ -295,7 +275,7 @@ fn r17p1_not_null_add_column_validates_old_rows() -> TestResult {
     assert_eq!(err2.sqlstate, "23502");
 
     // Restarting on the same cluster must see no new column `n`.
-    let (_restarted_engine, mut restarted) = new_session_on(&cluster).await?;
+    let (metric, _restarted_engine, mut restarted) = new_session_on(&cluster).await?;
     let attrs = run_sql(
       &mut restarted,
       "SELECT a.attname FROM pg_attribute a \
@@ -308,13 +288,13 @@ fn r17p1_not_null_add_column_validates_old_rows() -> TestResult {
     assert_eq!(cell_text(&attrs[0], 0).as_deref(), Some("id"));
 
     // Submitting with a non-null constant succeeds without rewriting rows.
-    let scans_before = cluster.internal_ddl_scan_cnt();
+    let scans_before = metric.base_scan_cnt.get();
     run_sql(
       &mut restarted,
       "ALTER TABLE t ADD COLUMN n int NOT NULL DEFAULT 4",
     )
     .await?;
-    assert_eq!(cluster.internal_ddl_scan_cnt(), scans_before);
+    assert_eq!(metric.base_scan_cnt.get(), scans_before);
     let rows = run_sql(&mut restarted, "SELECT id, n FROM t ORDER BY id").await?;
     assert_eq!(cell_text(&rows[0], 0).as_deref(), Some("1"));
     assert_eq!(cell_text(&rows[0], 1).as_deref(), Some("4"));
@@ -342,7 +322,7 @@ fn r17p1_not_null_add_column_validates_old_rows() -> TestResult {
 fn r17p6_if_not_exists_respects_quoted_identifier_case() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (cluster, _engine, mut session) = new_session().await?;
+    let (cluster, _metric, _engine, mut session) = new_session().await?;
     run_sql(&mut session, "CREATE TABLE o (id int PRIMARY KEY)").await?;
     run_sql(&mut session, "ALTER TABLE o ADD COLUMN \"A\" int DEFAULT 1").await?;
     run_sql(
@@ -385,7 +365,7 @@ fn r17p6_if_not_exists_respects_quoted_identifier_case() -> TestResult {
     assert!(!dup_err.sqlstate.is_empty());
 
     // Restarted session still treats repeated IF NOT EXISTS as a no-op.
-    let (_e2, mut restarted) = new_session_on(&cluster).await?;
+    let (_m2, _e2, mut restarted) = new_session_on(&cluster).await?;
     run_sql(
       &mut restarted,
       "ALTER TABLE o ADD COLUMN IF NOT EXISTS \"a\" int DEFAULT 5",
@@ -402,7 +382,7 @@ fn r17p6_if_not_exists_respects_quoted_identifier_case() -> TestResult {
 fn r17p2_stored_generated_column_backfills_and_checks_unique_and_overflow() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (cluster, _engine, mut session) = new_session().await?;
+    let (cluster, _metric, _engine, mut session) = new_session().await?;
     run_sql(&mut session, "CREATE TABLE g (id int PRIMARY KEY)").await?;
     run_sql(&mut session, "INSERT INTO g VALUES (2)").await?;
     run_sql(
@@ -424,7 +404,7 @@ fn r17p2_stored_generated_column_backfills_and_checks_unique_and_overflow() -> T
     assert_eq!(cell_text(&idx_row[0], 1).as_deref(), Some("3"));
 
     // Restart preserves computed generated values.
-    let (_e2, mut restarted) = new_session_on(&cluster).await?;
+    let (_m2, _e2, mut restarted) = new_session_on(&cluster).await?;
     let after_restart = run_sql(&mut restarted, "SELECT id, v FROM g ORDER BY id").await?;
     assert_eq!(cell_text(&after_restart[0], 1).as_deref(), Some("3"));
     assert_eq!(cell_text(&after_restart[1], 1).as_deref(), Some("4"));

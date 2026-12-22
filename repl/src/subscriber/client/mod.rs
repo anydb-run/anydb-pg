@@ -3,7 +3,7 @@
 use core::str::FromStr;
 
 use anydb_engine_spi::{ReplSourceSpi, ReplicaTag};
-use anydb_pg_proto::{DynamicOidMap, PgLsn, PgOutputVersion, ReplMsg};
+use anydb_pg_proto::{DynamicOidMap, PgLsn, PgOutputVersion, ReplMsg, quote_ident};
 use hio::{Either, select};
 use hio_sync::AbortToken;
 
@@ -15,7 +15,7 @@ use crate::{
   source::{PgReplBatch, PgReplSource},
   subscriber::{
     cfg::SubscriberCfg,
-    decode::{InboundSink, error_text, parse_data_row, quote_ident, text},
+    decode::{InboundSink, error_text, parse_data_row, text},
     state::InboundState,
   },
 };

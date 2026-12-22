@@ -7,7 +7,7 @@ use crate::support;
 type TestResult2<T> = Result<T, Box<dyn error::Error>>;
 
 async fn load_sync_state(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   key: &[u8],
 ) -> TestResult2<Option<SubscriptionSyncState>> {
   let raw = engine
@@ -21,13 +21,13 @@ async fn load_sync_state(
 }
 
 fn new_sink(
-  engine: &Rc<EngineCtx<MockTiKvClient>>,
+  engine: &Rc<EngineCtx<ScopedMemKvStore>>,
   auth: &anydb_engine_spi::SessionIdentity,
   org_id: OrgId,
   db_id: DatabaseId,
   key: Vec<u8>,
   state: SubscriptionSyncState,
-) -> EmbedInboundSink<MockTiKvClient> {
+) -> EmbedInboundSink<ScopedMemKvStore> {
   EmbedInboundSink::new(
     InboundSinkStorage {
       backend: engine.backend.clone(),
@@ -44,7 +44,7 @@ fn new_sink(
 
 async fn apply_relation(
   state: &mut InboundState,
-  sink: &mut EmbedInboundSink<MockTiKvClient>,
+  sink: &mut EmbedInboundSink<ScopedMemKvStore>,
 ) -> TestResult2<()> {
   state
     .apply(
@@ -77,7 +77,7 @@ async fn apply_relation(
 
 async fn apply_insert(
   state: &mut InboundState,
-  sink: &mut EmbedInboundSink<MockTiKvClient>,
+  sink: &mut EmbedInboundSink<ScopedMemKvStore>,
   id: i64,
 ) -> TestResult2<()> {
   state

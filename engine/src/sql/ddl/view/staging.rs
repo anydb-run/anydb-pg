@@ -5,7 +5,7 @@ use anydb_ddl::{MATVIEW_COMMIT_BATCH, MatView, UniqueIndex};
 use anydb_fts::gin::{GinConfig, GinDocKey, GinWriteKey, ShardedGin};
 use anydb_fts_core::{TsVector, parse_or_tokenize_vector};
 use anydb_index::NodeWrite;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::super::prelude::*;
 use crate::{
@@ -67,7 +67,7 @@ pub(super) fn build_matview(entry: &ViewEntry, backing_meta: &TableMeta) -> MatV
   matview
 }
 
-pub(super) async fn populate_staging_rows<B: KvClient>(
+pub(super) async fn populate_staging_rows<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   backing_meta: &TableMeta,
@@ -183,7 +183,7 @@ pub(super) async fn populate_staging_rows<B: KvClient>(
       for staging in &staging_gin_li {
         txn.track_sidecar_prefix(staging.gin.key().prefix());
       }
-      let mut gin_store = TiKvGinStore::new(&mut txn);
+      let mut gin_store = KvGinStore::new(&mut txn);
       for (row_id, val_li) in &staged_li {
         let handle = Handle::Int(*row_id);
         for staging in &staging_gin_li {
@@ -227,7 +227,7 @@ pub(super) async fn populate_staging_rows<B: KvClient>(
               .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
             let write_li = [NodeWrite {
               node: node_id,
-              vector,
+              vector: vector.as_slice(),
               neighbor_li: &[],
             }];
             index

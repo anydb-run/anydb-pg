@@ -2,9 +2,7 @@
 
 use core::future::Future;
 
-use anydb_base::{Oid, OwnedDatum, SqlType};
-use anydb_pg_err::OidMap;
-pub(crate) use anydb_pg_proto::quote_ident;
+use anydb_base::{Oid, OidMap, OwnedDatum, SqlType};
 use anydb_pg_proto::{
   COLUMN_FLAG_PART_OF_KEY, DecodeBuf, DynamicOidMap, PgOutputColumn, TupleData, TupleValue,
   decode_pg_array_binary_with, decode_pg_array_text,
@@ -435,10 +433,10 @@ pub fn parse_text_copy_line(line: &[u8], expected_col_cnt: usize) -> Result<Inbo
               out.push(val);
             }
             b'x' => {
-              if let Some(first) = raw_field.get(idx + 1).and_then(|b| hex_nibble(*b)) {
+              if let Some(first) = raw_field.get(idx + 1).copied().and_then(pg_bytea::hex_digit) {
                 idx += 1;
                 let mut val = first;
-                if let Some(second) = raw_field.get(idx + 1).and_then(|b| hex_nibble(*b)) {
+                if let Some(second) = raw_field.get(idx + 1).copied().and_then(pg_bytea::hex_digit) {
                   idx += 1;
                   val = (val << 4) | second;
                 }
@@ -464,16 +462,6 @@ pub fn parse_text_copy_line(line: &[u8], expected_col_cnt: usize) -> Result<Inbo
     value_li,
     binary_li: vec![false; expected_col_cnt],
   })
-}
-
-#[inline]
-const fn hex_nibble(byte: u8) -> Option<u8> {
-  match byte {
-    b'0'..=b'9' => Some(byte - b'0'),
-    b'a'..=b'f' => Some(byte - b'a' + 10),
-    b'A'..=b'F' => Some(byte - b'A' + 10),
-    _ => None,
-  }
 }
 
 /// Decodes a `DataRow` body.

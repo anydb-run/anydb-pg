@@ -1,6 +1,6 @@
 //! Cluster activity, advisory, cancel and notification loop of the embedded engine.
 
-use std::{error, rc::Rc, time::Instant};
+use std::{error, rc::Rc};
 
 use anydb_base::{
   EngineKind, LeaseOwnerId, NodeId, TimeoutBudget, TimeoutCeiling, Tso, tso_physical_ms,
@@ -9,8 +9,8 @@ use anydb_catalog::{
   AdvisoryKind, AdvisoryLockId, CancelAuth, CancelReason, CancelSignal, repl_slot_key,
 };
 use anydb_cdc::{CdcPipeline, PipelineCfg};
-use anydb_kv::{KvClient, ReadMode, ScanReq};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_kv_spi::{KeyRange, KvStore};
 use anydb_net::{CancelHub, CancelRegistry, CancelReq, PID_NODE_MASK, encode_pid, pid_node_id};
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, QueryOutcome,
@@ -282,7 +282,7 @@ fn notify_cdc_listener_delivers_across_nodes() -> TestResult {
       listener.poll().await?;
       let start = node_a.probe().tso.tso().await?;
       let mut raw = CdcPipeline::new(
-        node_a.sim_cluster().expect("mock engine").clone(),
+        node_a.kv_backend(),
         node_a.probe().keyspace.clone(),
         PipelineCfg::new(EngineKind::Pg, Tso::new(start)),
       );
@@ -291,23 +291,11 @@ fn notify_cdc_listener_delivers_across_nodes() -> TestResult {
       let batch = raw.poll().await?;
       assert!(!batch.change_li.is_empty(), "raw CDC saw no notify row");
       let (begin, end) = notify_scan_bound(tid, did, 0);
-      let ts = node_b.probe().tso.tso().await?;
       let pair_li = node_b
         .probe()
         .kv
         .backend()
-        .scan(ScanReq {
-          begin,
-          end,
-          limit: 16,
-          ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: "test".into(),
-          budget: TimeoutBudget::empty(),
-          now: Instant::now(),
-        })
+        .scan(&KeyRange::forward(begin, end, 16), None, None)
         .await?;
       assert!(!pair_li.is_empty(), "notify log row was not persisted");
       listener.poll().await?;
@@ -495,7 +483,7 @@ fn sibling_hook_shares_one_notify_pipeline_and_wakes_shared_registry() -> TestRe
 
 /// Stages one trusted cancel signal for a local session pid.
 async fn stage_cancel(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   pid: u32,
 ) -> Result<(), Box<dyn error::Error>> {
   let ts = engine.probe().tso.tso().await?;

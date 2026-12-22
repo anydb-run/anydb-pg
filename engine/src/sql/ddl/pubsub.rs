@@ -1,6 +1,6 @@
 //! Publication and subscription DDL.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{
   context::DdlCtx,
@@ -15,7 +15,7 @@ use crate::engine::{
 };
 
 /// Creates one publication row and registers it in the directory.
-pub(super) async fn exec_create_publication<B: KvClient>(
+pub(super) async fn exec_create_publication<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   def: &PublicationDef,
 ) -> PgResult<()> {
@@ -92,7 +92,7 @@ pub(super) async fn exec_create_publication<B: KvClient>(
 }
 
 /// Creates one subscription row, registers it and starts its worker.
-pub(super) async fn exec_create_subscription<B: KvClient>(
+pub(super) async fn exec_create_subscription<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   engine_rc: Option<Rc<EngineCtx<B>>>,
   def: &SubscriptionDef,
@@ -178,7 +178,7 @@ pub(super) async fn exec_create_subscription<B: KvClient>(
 }
 
 /// Applies one `ALTER PUBLICATION` action to the stored row.
-pub(super) async fn exec_alter_publication<B: KvClient>(
+pub(super) async fn exec_alter_publication<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   def: &AlterPublication,
 ) -> PgResult<()> {
@@ -264,7 +264,7 @@ fn copy_cursor_key(sync_key: &[u8], schema: &str, table: &str) -> Vec<u8> {
 }
 
 /// Fetches the publisher relation list and reconciles the subscription sync row.
-async fn refresh_subscription_relation<B: KvClient>(
+async fn refresh_subscription_relation<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   entry: &SubscriptionEntry,
@@ -376,7 +376,7 @@ async fn refresh_subscription_relation<B: KvClient>(
 }
 
 /// Applies one `ALTER SUBSCRIPTION` action to the stored row and its worker.
-pub(super) async fn exec_alter_subscription<B: KvClient>(
+pub(super) async fn exec_alter_subscription<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   engine_rc: Option<Rc<EngineCtx<B>>>,
   def: &AlterSubscription,

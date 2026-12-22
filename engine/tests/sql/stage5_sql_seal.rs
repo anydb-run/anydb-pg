@@ -10,12 +10,12 @@ use std::{
 
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleScope, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{DatabaseMeta, TableMeta};
-use anydb_exec::{TABLE_STAT_COL, decode_analyze_resp, stats_key};
-use anydb_kv::{CoprClient, CoprValue};
-use anydb_kv_mock::{CoprRow, MockTiKvClient};
+use anydb_exec::{TABLE_STAT_COL, stats_key};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_org::OrgMeta;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup, tier2::HioSpill};
 use anydb_pg_proto::SqlSessionSpi;
+use anydb_plan::stats::decode_analyze_resp;
 use anydb_runtime::AnyDbConfig;
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::{RoutineOutput, RoutineVm};
@@ -26,7 +26,6 @@ use anydb_trigger::{
 use encoded::{EncodedRow, diag, run_row_li};
 use hio::{MockRuntime, Runtime, fs as hio_fs};
 use hio_sync::AbortSource;
-use support::SimEngine;
 
 use crate::{encoded, support};
 
@@ -40,7 +39,7 @@ mod stage5_suite;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn new_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+async fn new_session() -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
@@ -51,8 +50,8 @@ async fn new_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error:
 
 /// One mock engine plus the session and identity that own it.
 struct TestEngine {
-  engine: Rc<EngineCtx<MockTiKvClient>>,
-  session: EmbedSqlSession<MockTiKvClient>,
+  engine: Rc<EngineCtx<ScopedMemKvStore>>,
+  session: EmbedSqlSession<ScopedMemKvStore>,
   org: OrgMeta,
   database: DatabaseMeta,
   org_id: OrgId,
@@ -60,24 +59,16 @@ struct TestEngine {
 }
 
 impl TestEngine {
-  async fn new(copr: bool) -> Result<Self, Box<dyn error::Error>> {
-    Self::new_cfg(copr, AnyDbConfig::default().work_mem).await
+  async fn new() -> Result<Self, Box<dyn error::Error>> {
+    Self::new_cfg(AnyDbConfig::default().work_mem).await
   }
 
-  async fn new_cfg(copr: bool, work_mem: usize) -> Result<Self, Box<dyn error::Error>> {
+  async fn new_cfg(work_mem: usize) -> Result<Self, Box<dyn error::Error>> {
     let cfg = AnyDbConfig {
       work_mem,
       ..AnyDbConfig::default()
     };
-    let mut engine = support::mock_engine(&cfg)?;
-    if copr {
-      let client = MockTiKvClient::new(
-        engine.sim_cluster().expect("mock engine").clone(),
-        engine.probe().keyspace.clone(),
-      );
-      engine.install_copr_client(Rc::new(CoprClient::new(client)));
-    }
-    let engine = Rc::new(engine);
+    let engine = Rc::new(support::mock_engine(&cfg)?);
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -96,18 +87,18 @@ impl TestEngine {
   }
 
   async fn new_plain() -> Result<Self, Box<dyn error::Error>> {
-    Self::new(false).await
+    Self::new().await
   }
 
   async fn new_copr() -> Result<Self, Box<dyn error::Error>> {
-    Self::new(true).await
+    Self::new().await
   }
 
   /// Opens a session for a fresh non-owner role so row security applies.
   async fn role_session(
     &mut self,
     name: &str,
-  ) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+  ) -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
     let role = self
       .engine
       .create_role(
@@ -147,32 +138,8 @@ impl TestEngine {
   }
 }
 
-/// Seeds the mock coprocessor with the rows the table already holds.
-fn seed_metrics(engine: &TestEngine, meta: &TableMeta) -> Result<(), Box<dyn error::Error>> {
-  let prefix = anydb_store::row_prefix(meta.phys_table_id);
-  let mut row_li = Vec::with_capacity(3);
-  for (id, name, score) in [(1_i64, "a", 10_i64), (2, "b", 20), (3, "c", 30)] {
-    let mut handle = prefix.clone();
-    handle.extend_from_slice(&anydb_tuple::encode_i64(id));
-    row_li.push(CoprRow::new(
-      handle,
-      vec![
-        CoprValue::Int(id),
-        CoprValue::Text(name.into()),
-        CoprValue::Int(score),
-      ],
-    ));
-  }
-  engine
-    .engine
-    .sim_cluster()
-    .expect("mock engine")
-    .seed_table(meta.phys_table_id, row_li);
-  Ok(())
-}
-
 async fn exec_ok(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<(), Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -207,41 +174,40 @@ fn explain_tikv_renders_splitter_pushdown_and_analyze_stat() -> TestResult {
     )
     .await?;
     let meta = te.table_meta("metrics")?;
-    seed_metrics(&te, &meta)?;
 
-    let tikv_li = text_li(
+    let scan_li = text_li(
       &run_row_li(
         &mut te.session,
-        "EXPLAIN (TIKV) SELECT id, name, score FROM metrics WHERE score >= 20",
+        "EXPLAIN (SCAN) SELECT id, name, score FROM metrics WHERE score >= 20",
       )
       .await?,
     );
     assert!(
-      tikv_li.iter().any(|line| line.contains("TableScan")),
-      "planned DAG must expose its scan: {tikv_li:?}"
+      scan_li.iter().any(|line| line.contains("TableScan")),
+      "planned pushdown must expose its scan: {scan_li:?}"
     );
     assert!(
-      tikv_li.iter().any(|line| line.contains("Selection")),
-      "planned DAG must expose the pushed predicate: {tikv_li:?}"
+      scan_li.iter().any(|line| line.contains("Selection")),
+      "planned pushdown must expose the pushed predicate: {scan_li:?}"
     );
 
     let analyze_li = text_li(
       &run_row_li(
         &mut te.session,
-        "EXPLAIN (ANALYZE, TIKV) SELECT id, name, score FROM metrics \
+        "EXPLAIN (ANALYZE, SCAN) SELECT id, name, score FROM metrics \
          WHERE score >= 20 ORDER BY id",
       )
       .await?,
     );
     assert!(
       analyze_li.iter().any(|line| line.contains("TableScan")),
-      "analyzed DAG must keep the coprocessor plan: {analyze_li:?}"
+      "analyzed scan must keep the pushdown plan: {analyze_li:?}"
     );
     assert!(
       analyze_li
         .iter()
-        .any(|line| line.contains("ExecDetailsV2 request_cnt=") && !line.contains("request_cnt=0")),
-      "executed DAG must publish real runtime counters: {analyze_li:?}"
+        .any(|line| line.contains("ExecStats request_cnt=") && !line.contains("request_cnt=0")),
+      "executed scan must publish real runtime counters: {analyze_li:?}"
     );
 
     // The same pushed DAG must return the seeded rows.
@@ -496,21 +462,11 @@ fn dag_scan_reapplies_row_security_predicate() -> TestResult {
     ] {
       exec_ok(&mut te.session, sql).await?;
     }
-    let meta = te.table_meta("rls_gate")?;
-    let prefix = anydb_store::row_prefix(meta.phys_table_id);
-    let mut row_li = Vec::new();
-    for (id, owner) in [(1_i64, "alice"), (2, "bob"), (3, "bob")] {
-      let mut handle = prefix.clone();
-      handle.extend_from_slice(&anydb_tuple::encode_i64(id));
-      row_li.push(CoprRow::new(
-        handle,
-        vec![CoprValue::Int(id), CoprValue::Text(owner.into())],
-      ));
-    }
-    te.engine
-      .sim_cluster()
-      .expect("mock engine")
-      .seed_table(meta.phys_table_id, row_li);
+    exec_ok(
+      &mut te.session,
+      "INSERT INTO rls_gate VALUES (1, 'alice'), (2, 'bob'), (3, 'bob')",
+    )
+    .await?;
     let mut bob = te.role_session("bob").await?;
     assert_eq!(
       run_row_li(&mut bob, "SELECT id FROM rls_gate ORDER BY id").await?,
@@ -523,21 +479,6 @@ fn dag_scan_reapplies_row_security_predicate() -> TestResult {
 
 #[test]
 fn r10p23_analyze_resolves_target_through_search_path() -> TestResult {
-  fn seed_ids(te: &TestEngine, meta: &TableMeta, cnt: i64) -> Result<(), Box<dyn error::Error>> {
-    let prefix = anydb_store::row_prefix(meta.phys_table_id);
-    let mut row_li = Vec::new();
-    for id in 1..=cnt {
-      let mut handle = prefix.clone();
-      handle.extend_from_slice(&anydb_tuple::encode_i64(id));
-      row_li.push(CoprRow::new(handle, vec![CoprValue::Int(id)]));
-    }
-    te.engine
-      .sim_cluster()
-      .expect("mock engine")
-      .seed_table(meta.phys_table_id, row_li);
-    Ok(())
-  }
-
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let mut te = TestEngine::new_copr().await?;
@@ -546,6 +487,8 @@ fn r10p23_analyze_resolves_target_through_search_path() -> TestResult {
       "CREATE SCHEMA s2",
       "CREATE TABLE s1.t (id int8 PRIMARY KEY)",
       "CREATE TABLE s2.t (id int8 PRIMARY KEY)",
+      "INSERT INTO s1.t VALUES (1)",
+      "INSERT INTO s2.t VALUES (1), (2), (3)",
     ] {
       exec_ok(&mut te.session, sql).await?;
     }
@@ -572,8 +515,6 @@ fn r10p23_analyze_resolves_target_through_search_path() -> TestResult {
           .clone(),
       )
     };
-    seed_ids(&te, &s1_meta, 1)?;
-    seed_ids(&te, &s2_meta, 3)?;
     let s1_key = stats_key(te.org_id, te.db_id, s1_meta.phys_table_id, TABLE_STAT_COL);
     let s2_key = stats_key(te.org_id, te.db_id, s2_meta.phys_table_id, TABLE_STAT_COL);
 

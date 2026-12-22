@@ -3,12 +3,12 @@
 use core::{cell::RefCell, future::Future, str};
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, Oid, OrgId, OwnedDatum, SqlArray, SqlType, TimeoutBudget};
+use anydb_base::{DatabaseId, Oid, OidMap, OrgId, OwnedDatum, SqlArray, SqlType, TimeoutBudget};
 use anydb_exec::{DataRow, Error as ExecError, SysViewError, SysViewHostSpi};
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_pg_proto::{
   DecodeBuf, FormatCode, ProtoError, RecordField, RecordFieldValue, decode_record_binary,
-  encode_datum_text, encode_datum_typed, encode_record_binary, type_from_oid, type_oid,
+  encode_datum_text, encode_datum_typed, encode_record_binary,
 };
 use anydb_pg_sysview::{
   AdvisoryCall, AdvisoryOp, AdvisoryReply, Error as SysviewError, GucWrite, PgSysViewProvider,
@@ -18,7 +18,10 @@ use anydb_sql_dialect::SysViewProviderSpi;
 use hipstr::LocalHipStr;
 
 use super::GucUpdateLi;
-use crate::{engine::EngineCtx, pl_host::SpiCache};
+use crate::{
+  engine::{EngineCtx, PendingKvStore},
+  pl_host::SpiCache,
+};
 
 /// Engine handles a query-scoped provider needs for distributed waits.
 ///
@@ -77,7 +80,7 @@ impl SequenceRefill for UnavailableRefill {
 /// while giving the executor a concrete, non-dynamic implementation of both
 /// the compile-time and the session-bound system-view contracts.
 #[derive(Clone)]
-pub(crate) struct PgExecProvider<B: KvClient, A, Q> {
+pub(crate) struct PgExecProvider<B: KvStore + Clone + 'static, A, Q> {
   inner: PgSysViewProvider,
   /// Session sink of staged plugin GUC writes; `None` when no live statement
   /// owns this provider, which drops the assignment at statement end.
@@ -93,9 +96,10 @@ pub(crate) type PgQueryProvider<B> =
   PgExecProvider<B, <EngineCtx<B> as EngineHooks>::Advisory, <EngineCtx<B> as EngineHooks>::Refill>;
 
 /// Standalone routine provider; distributed waits are not driven there.
-pub(crate) type PgHostProvider = PgExecProvider<TiKvClient, UnavailableAdvisory, UnavailableRefill>;
+pub(crate) type PgHostProvider =
+  PgExecProvider<PendingKvStore, UnavailableAdvisory, UnavailableRefill>;
 
-impl<B: KvClient, A, Q> PgExecProvider<B, A, Q> {
+impl<B: KvStore + Clone + 'static, A, Q> PgExecProvider<B, A, Q> {
   /// Builds a query-scoped provider.
   pub(crate) fn new(
     inner: PgSysViewProvider,
@@ -133,7 +137,9 @@ impl<B: KvClient, A, Q> PgExecProvider<B, A, Q> {
   }
 }
 
-impl<B: KvClient, A: 'static, Q: 'static> SysViewProviderSpi for PgExecProvider<B, A, Q> {
+impl<B: KvStore + Clone + 'static, A: 'static, Q: 'static> SysViewProviderSpi
+  for PgExecProvider<B, A, Q>
+{
   fn is_system_schema(schema: &str) -> bool {
     <PgSysViewProvider as SysViewProviderSpi>::is_system_schema(schema)
   }
@@ -183,8 +189,8 @@ impl<B: KvClient, A: 'static, Q: 'static> SysViewProviderSpi for PgExecProvider<
   }
 }
 
-impl<B: KvClient, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static> SysViewHostSpi
-  for PgExecProvider<B, A, Q>
+impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static>
+  SysViewHostSpi for PgExecProvider<B, A, Q>
 {
   type ScanCursor = <PgSysViewProvider as SysViewHostSpi>::ScanCursor;
 
@@ -267,7 +273,7 @@ impl<B: KvClient, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static> SysVie
           .map_err(record_error)?;
         Some(buf)
       };
-      value_li.push(RecordFieldValue::new(type_oid(*ty), payload));
+      value_li.push(RecordFieldValue::new(OidMap::oid(*ty), payload));
     }
     let field_li: Vec<RecordField<'_>> = value_li
       .iter()
@@ -291,7 +297,7 @@ impl<B: KvClient, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static> SysVie
         continue;
       };
       cell.clear();
-      match type_from_oid(field.oid) {
+      match OidMap::from_oid(field.oid) {
         Some(ty) => {
           let datum = decode_buf.decode_binary(ty, raw).map_err(record_error)?;
           encode_datum_text(datum, &mut cell).map_err(record_error)?;
@@ -315,7 +321,7 @@ impl<B: KvClient, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static> SysVie
     let Some(field) = field_li.get(index) else {
       return Err(ExecError::Invalid("record field index out of bounds"));
     };
-    if field.oid != Oid(0) && field.oid != type_oid(target_ty) {
+    if field.oid != Oid(0) && field.oid != OidMap::oid(target_ty) {
       return Err(ExecError::Invalid("record field type mismatch"));
     }
     let Some(raw) = field.payload.as_deref() else {
@@ -332,11 +338,7 @@ impl<B: KvClient, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static> SysVie
     self.inner.setting(name)
   }
 
-  fn open_scan(
-    &self,
-    view_id: u32,
-    key_opt: Option<u32>,
-  ) -> anydb_exec::Result<Self::ScanCursor> {
+  fn open_scan(&self, view_id: u32, key_opt: Option<u32>) -> anydb_exec::Result<Self::ScanCursor> {
     self.inner.open_scan(view_id, key_opt)
   }
 
@@ -353,11 +355,9 @@ impl<B: KvClient, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static> SysVie
     sql: &str,
     read_only: bool,
     max_row: u64,
-  ) -> anydb_exec::PluginResult<anydb_exec::PluginSqlResult> {
+  ) -> anydb_engine_spi::Result<anydb_engine_spi::PluginSqlResult> {
     let Some(cache) = &self.spi_cache else {
-      return Err(anydb_exec::plugin_feature_not_supported(
-        "SPI SQL execution requires an active SQL session host",
-      ));
+      return self.inner.exec_spi(sql, read_only, max_row);
     };
     cache.borrow_mut().exec(sql, read_only, max_row)
   }

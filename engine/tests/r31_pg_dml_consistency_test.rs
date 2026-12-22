@@ -3,7 +3,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -15,7 +15,7 @@ mod support;
 type TestResult = Result<(), Box<dyn error::Error>>;
 type RowList = Vec<Vec<Option<Vec<u8>>>>;
 
-async fn new_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+async fn new_session() -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
@@ -25,7 +25,7 @@ async fn new_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error:
 }
 
 async fn exec_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   text: &str,
 ) -> Result<RowList, Box<PgDiag>> {
   let abort = AbortSource::new();
@@ -44,7 +44,7 @@ async fn exec_sql(
 }
 
 async fn run_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   text: &str,
 ) -> Result<RowList, Box<dyn error::Error>> {
   exec_sql(session, text)
@@ -53,7 +53,7 @@ async fn run_sql(
 }
 
 async fn copy_in(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
   payload: &[u8],
 ) -> Result<u64, Box<dyn error::Error>> {

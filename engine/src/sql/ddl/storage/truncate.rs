@@ -2,8 +2,8 @@
 
 use core::str::from_utf8;
 
-use anydb_exec::AnalyzeResp;
-use anydb_kv::KvClient;
+use anydb_exec::delete_stats_table;
+use anydb_kv_spi::KvStore;
 use anydb_pg_sysview::SetvalRequest;
 
 use super::super::{
@@ -54,7 +54,7 @@ pub(crate) fn encode_truncate_marker(
 }
 
 /// Deletes truncate markers that fell outside the retained version window.
-async fn prune_truncate_markers<B: KvClient>(
+async fn prune_truncate_markers<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   table_id: u64,
@@ -67,13 +67,7 @@ async fn prune_truncate_markers<B: KvClient>(
     &format!("{TRUNCATE_MARKER_PREFIX}{table_id}:"),
   );
   let (begin, end) = anydb_base::KeyRange::prefix_range(&prefix).to_kv_bounds();
-  let ts = engine
-    .catalog
-    .kv
-    .backend()
-    .tso()
-    .await
-    .map_err(store_diag)?;
+  let ts = engine.store.tso.tso().await.map_err(store_diag)?;
   let mut cursor = begin;
   let mut stale_li = Vec::new();
   loop {
@@ -126,7 +120,7 @@ struct IncomingFkRef {
   child_schema_name: String,
 }
 
-fn schema_name_of<B: KvClient>(
+fn schema_name_of<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
@@ -171,7 +165,7 @@ fn push_exec_meta(exec_li: &mut Vec<TableMeta>, meta: TableMeta) -> bool {
 /// snapshots (if any) and its leaf children join the physical swap list. `ONLY`
 /// on a partitioned table is rejected like PostgreSQL instead of silently
 /// expanding to the children.
-fn add_truncate_tree<B: KvClient>(
+fn add_truncate_tree<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   root: TableMeta,
@@ -254,7 +248,7 @@ fn fk_refers_to_target(fk: &ForeignKey, target: &TruncateTarget) -> bool {
 
 /// Collects one deterministic incoming reference per referencing table outside
 /// the current target set, ordered by parent then child name.
-fn incoming_fk_ref_li<B: KvClient>(
+fn incoming_fk_ref_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   target_li: &[TruncateTarget],
@@ -318,7 +312,7 @@ fn truncate_fk_ref_error(parent_name: &str, child_name: &str) -> Box<PgDiag> {
 /// inherited `TRUNCATE` privileges, resolving incoming foreign keys under
 /// `RESTRICT`/`CASCADE`, and optionally resetting owned sequences and
 /// auto-increment watermarks.
-pub(crate) async fn exec_truncate<B: KvClient>(
+pub(crate) async fn exec_truncate<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   trunc: &TruncateStmt,
   bridge: Option<&BridgeCtx<'_, B>>,
@@ -501,7 +495,7 @@ pub(crate) async fn exec_truncate<B: KvClient>(
       .map_err(store_diag)?;
     // The descriptor swap has committed: remove statistics keyed by the
     // retired physical identity and evict any local cached generation.
-    AnalyzeResp::delete_table_stats(
+    delete_stats_table(
       &engine.catalog.kv,
       auth.org_id,
       auth.db_id,
@@ -611,7 +605,7 @@ pub(crate) async fn exec_truncate<B: KvClient>(
 }
 
 /// Fires one `TRUNCATE` statement-trigger phase for every affected table.
-async fn fire_truncate_trigger_li<B: KvClient>(
+async fn fire_truncate_trigger_li<B: KvStore + Clone + 'static>(
   bridge: Option<&BridgeCtx<'_, B>>,
   target_li: &[TruncateTarget],
   timing: TriggerTiming,
@@ -655,7 +649,7 @@ async fn fire_truncate_trigger_li<B: KvClient>(
   Ok(())
 }
 
-pub(crate) fn rebind_ext_after_truncate<B: KvClient>(
+pub(crate) fn rebind_ext_after_truncate<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   meta: &TableMeta,

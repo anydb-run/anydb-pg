@@ -2,7 +2,7 @@
 
 use core::num::NonZeroU32;
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{
   acl_object::effective_obj_owner,
@@ -47,7 +47,7 @@ pub(super) fn rename_to_target(text: &str) -> Option<String> {
 }
 
 /// Applies the modelled `ALTER VIEW` / `ALTER MATERIALIZED VIEW` actions.
-pub(super) async fn exec_alter_view<B: KvClient>(
+pub(super) async fn exec_alter_view<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   tbl: &AlterTable,
   if_exists: bool,
@@ -214,7 +214,7 @@ pub(super) async fn exec_alter_view<B: KvClient>(
 }
 
 /// Renames one table while keeping its identifier, indexes and constraints.
-pub(super) async fn alter_table_rename<B: KvClient>(
+pub(super) async fn alter_table_rename<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
@@ -322,7 +322,7 @@ pub(super) async fn alter_table_rename<B: KvClient>(
 }
 
 #[inline(never)]
-pub(super) async fn alter_table_set_schema<B: KvClient>(
+pub(super) async fn alter_table_set_schema<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   src_schema: SchemaId,
@@ -394,7 +394,7 @@ pub(super) async fn alter_table_set_schema<B: KvClient>(
 
 /// Allocates a monotonic `IndexId` and fresh `pg_oid` strictly above existing
 /// index IDs on `child_meta` so `TableMeta::index_li` remains binary-search sorted.
-pub(super) async fn alloc_child_index_id<B: KvClient>(
+pub(super) async fn alloc_child_index_id<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   child_meta: &TableMeta,

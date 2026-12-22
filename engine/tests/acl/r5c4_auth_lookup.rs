@@ -3,21 +3,16 @@
 //! - Explicit `pg_database` enumeration completeness
 //! - Strict `_sys` vs `_pg` domain invalidation isolation
 
-use std::{cell::Cell, error, rc::Rc, time::Instant};
+#[path = "../support/probe_store.rs"]
+mod probe_store;
 
-use anydb_base::{AdaptiveWindow, DatabaseId, TimeoutBudget, TimeoutCeiling, Tso};
+use std::{error, rc::Rc};
+
+use anydb_base::{DatabaseId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::{DatabaseMeta, FIRST_USER_OID, MeshLockWake, db_key, db_name_key};
 use anydb_cdc::InvalidationKey;
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, Route,
-  ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation, auth::auth_lookup,
 };
@@ -25,22 +20,12 @@ use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hipstr::LocalHipStr;
 use lookup::{exec, login_with};
+use probe_store::{ProbeMetric, ProbeStore};
 use simple::try_exec;
 
 use crate::{lookup, simple, support};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-
-/// Counting wrapper over `MockTiKvClient` to measure exact read key and byte costs.
-#[derive(Clone)]
-struct ProbeKvClient {
-  inner: MockTiKvClient,
-  get_req_cnt: Rc<Cell<u64>>,
-  get_key_cnt: Rc<Cell<u64>>,
-  scan_req_cnt: Rc<Cell<u64>>,
-  scan_row_cnt: Rc<Cell<u64>>,
-  read_byte_cnt: Rc<Cell<u64>>,
-}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 struct ReadStat {
@@ -51,213 +36,31 @@ struct ReadStat {
   read_byte_cnt: u64,
 }
 
+#[derive(Clone)]
+struct ProbeKvClient(ProbeStore);
+
 impl ProbeKvClient {
-  fn new(inner: MockTiKvClient) -> Self {
-    Self {
-      inner,
-      get_req_cnt: Rc::new(Cell::new(0)),
-      get_key_cnt: Rc::new(Cell::new(0)),
-      scan_req_cnt: Rc::new(Cell::new(0)),
-      scan_row_cnt: Rc::new(Cell::new(0)),
-      read_byte_cnt: Rc::new(Cell::new(0)),
-    }
+  fn new(inner: ScopedMemKvStore) -> Self {
+    let (store, _): (ProbeStore, Rc<ProbeMetric>) = ProbeStore::new(inner);
+    Self(store)
   }
 
   fn reset(&self) {
-    self.get_req_cnt.set(0);
-    self.get_key_cnt.set(0);
-    self.scan_req_cnt.set(0);
-    self.scan_row_cnt.set(0);
-    self.read_byte_cnt.set(0);
+    self.0.metric.reset();
   }
 
   fn stat(&self) -> ReadStat {
     ReadStat {
-      get_req_cnt: self.get_req_cnt.get(),
-      get_key_cnt: self.get_key_cnt.get(),
-      scan_req_cnt: self.scan_req_cnt.get(),
-      scan_row_cnt: self.scan_row_cnt.get(),
-      read_byte_cnt: self.read_byte_cnt.get(),
+      get_req_cnt: self.0.metric.get_req_cnt.get(),
+      get_key_cnt: self.0.metric.get_key_cnt.get(),
+      scan_req_cnt: self.0.metric.scan_req_cnt.get(),
+      scan_row_cnt: self.0.metric.scan_row_cnt.get(),
+      read_byte_cnt: self.0.metric.read_byte_cnt.get(),
     }
   }
 }
 
-impl KvIdentity for ProbeKvClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvClient for ProbeKvClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self
-      .get_req_cnt
-      .set(self.get_req_cnt.get().saturating_add(1));
-    self.get_key_cnt.set(
-      self
-        .get_key_cnt
-        .get()
-        .saturating_add(req.key_li.len() as u64),
-    );
-    let out = self.inner.get(req).await?;
-    let bytes: u64 = out
-      .iter()
-      .filter_map(|val| val.as_ref().map(|raw| raw.len() as u64))
-      .sum();
-    self
-      .read_byte_cnt
-      .set(self.read_byte_cnt.get().saturating_add(bytes));
-    Ok(out)
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self
-      .scan_req_cnt
-      .set(self.scan_req_cnt.get().saturating_add(1));
-    let out = self.inner.scan(req).await?;
-    self
-      .scan_row_cnt
-      .set(self.scan_row_cnt.get().saturating_add(out.len() as u64));
-    let bytes: u64 = out.iter().map(|(k, v)| (k.len() + v.len()) as u64).sum();
-    self
-      .read_byte_cnt
-      .set(self.read_byte_cnt.get().saturating_add(bytes));
-    Ok(out)
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn scan_lock(&self, req: anydb_kv::ScanLockReq) -> KvResult<anydb_kv::ScanLockResp> {
-    self.inner.scan_lock(req).await
-  }
-
-  async fn get_store_safe_ts(
-    &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
-  }
-
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
-  }
-}
-
-impl KvTxnRpc for ProbeKvClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-async fn query_text<B: KvClient>(
+async fn query_text<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   query: &str,
 ) -> Result<String, Box<dyn error::Error>> {
@@ -284,9 +87,9 @@ struct ScaleBenchResult {
 
 async fn run_scale_login_bench(db_cnt: usize) -> Result<ScaleBenchResult, Box<dyn error::Error>> {
   let cfg = AnyDbConfig::default();
-  let cluster = MockCluster::new();
+  let cluster = MockKvCluster::new();
   let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
-  let seed_client = ProbeKvClient::new(MockTiKvClient::new(cluster.clone(), keyspace.clone()));
+  let (seed_client, _) = ProbeStore::new(cluster.scoped(keyspace.clone()));
   let seed_engine = Rc::new(EngineCtx::from_backend_with_wake(
     seed_client,
     &cfg,
@@ -350,9 +153,9 @@ async fn run_scale_login_bench(db_cnt: usize) -> Result<ScaleBenchResult, Box<dy
   }
 
   // Fresh cold compute node sharing the cluster, wrapped in a fresh probe.
-  let probe = ProbeKvClient::new(MockTiKvClient::new(cluster, keyspace));
+  let probe = ProbeKvClient::new(cluster.scoped(keyspace));
   let cold_engine = Rc::new(EngineCtx::from_backend_with_wake(
-    probe.clone(),
+    probe.0.clone(),
     &cfg,
     2,
     Rc::new(MeshLockWake::new()?),
@@ -445,11 +248,11 @@ fn sys_and_pg_domain_invalidations_stay_strictly_isolated() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
-    let probe = ProbeKvClient::new(MockTiKvClient::new(cluster, keyspace));
+    let probe = ProbeKvClient::new(cluster.scoped(keyspace));
     let engine = Rc::new(EngineCtx::from_backend_with_wake(
-      probe.clone(),
+      probe.0.clone(),
       &cfg,
       1,
       Rc::new(MeshLockWake::new()?),

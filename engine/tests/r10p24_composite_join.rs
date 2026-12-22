@@ -6,13 +6,13 @@ mod support;
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, Datum, OrgId, PgDiag, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::TableMeta;
-use anydb_exec::{AnalyzeColumnResp, AnalyzeResp, TABLE_STAT_COL, encode_analyze_resp, stats_key};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_exec::{TABLE_STAT_COL, stats_key};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
+use anydb_plan::stats::{AnalyzeColumnResp, AnalyzeResp, encode_sample, frequency_key};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -20,8 +20,8 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 type ColStatSpec<'a> = (i64, u64, &'a [(&'a str, u64)]);
 
 struct TestDb {
-  engine: Rc<EngineCtx<MockTiKvClient>>,
-  session: EmbedSqlSession<MockTiKvClient>,
+  engine: Rc<EngineCtx<ScopedMemKvStore>>,
+  session: EmbedSqlSession<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
 }
@@ -119,13 +119,22 @@ impl TestDb {
           ndv,
           histogram: None,
           sketch: None,
-          mcv_li: mcv.iter().map(|&(k, c)| (k.to_owned(), c)).collect(),
+          mcv_li: mcv
+            .iter()
+            .map(|&(k, c)| {
+              let buf = frequency_key(Datum::Text(k), SqlType::Text).unwrap();
+              (buf.into_vec(), c)
+            })
+            .collect(),
         })
         .collect(),
     };
     let key = stats_key(self.org_id, self.db_id, meta.phys_table_id, TABLE_STAT_COL);
     let mut txn = self.engine.begin_aux_txn(TimeoutBudget::empty()).await?;
-    txn.put(&key, &encode_analyze_resp(&resp))?;
+    txn.put(
+      &key,
+      &encode_sample(resp.table_id, resp.row_cnt, &resp.column_li),
+    )?;
     txn.commit().await?;
     Ok(())
   }

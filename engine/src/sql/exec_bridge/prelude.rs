@@ -5,9 +5,7 @@ pub(super) use super::{
     check_admin_privilege, check_billing_privilege, check_plan_table_priv_with_transition_in,
     check_view_select_priv_in,
   },
-  ctx::{
-    BridgeCtx, PgHost, PgQueryHost, execute_query_plan, pushdown_index_range, pushdown_row_span_li,
-  },
+  ctx::{BridgeCtx, PgHost, PgQueryHost, execute_query_plan, pushdown_index_range},
   diag::{exec_diag, internal, is_schema_fence_err, now_sec, plan_diag_err, store_diag},
   exec_provider::PgQueryProvider,
   explain::{collect_expr_col, compute_scan_used_slot_li, unique_plan_parent},
@@ -19,7 +17,7 @@ pub(super) use super::{
   leaf::{LeafPlan, make_leaf_fn},
   leaf_sub::{
     SubLeafCfg, SysScanCfg, build_sub_leaf, build_sys_scan_exec, collect_conjunct_li,
-    collect_scan_pred_owner_li, dag_read_mode, expr_is_const,
+    collect_scan_pred_owner_li, expr_is_const,
   },
   pk::{
     OrRangeCtx, PkPointCtx, PredTarget, extract_or_pk_range_li,

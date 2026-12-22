@@ -7,7 +7,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -19,7 +19,7 @@ use crate::{support, worker};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn spi_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+async fn spi_session() -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (org, database, role) = engine
     .seed("edge2", "edge2_db", "edge2_user", TimeoutCeiling::default())
@@ -31,8 +31,8 @@ async fn spi_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error:
 /// Opens two sessions over one engine so their transactions can interleave.
 async fn spi_session_pair() -> Result<
   (
-    EmbedSqlSession<MockTiKvClient>,
-    EmbedSqlSession<MockTiKvClient>,
+    EmbedSqlSession<ScopedMemKvStore>,
+    EmbedSqlSession<ScopedMemKvStore>,
   ),
   Box<dyn error::Error>,
 > {
@@ -47,7 +47,7 @@ async fn spi_session_pair() -> Result<
 }
 
 async fn run_spi(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<(), Box<dyn error::Error>> {
   session
@@ -58,7 +58,7 @@ async fn run_spi(
 }
 
 /// Creates the extension and an HNSW-indexed table shared by several cases.
-async fn hnsw_table(session: &mut EmbedSqlSession<MockTiKvClient>, table: &str) -> TestResult {
+async fn hnsw_table(session: &mut EmbedSqlSession<ScopedMemKvStore>, table: &str) -> TestResult {
   run_spi(session, "CREATE EXTENSION IF NOT EXISTS vector").await?;
   run_spi(
     session,
@@ -75,7 +75,7 @@ async fn hnsw_table(session: &mut EmbedSqlSession<MockTiKvClient>, table: &str) 
 
 /// Ids returned by an approximate nearest-neighbour probe.
 async fn ann_id_li(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   table: &str,
 ) -> Result<Vec<String>, Box<dyn error::Error>> {
   let budget = TimeoutBudget::empty();

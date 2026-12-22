@@ -5,7 +5,7 @@
 
 use std::{error, str::from_utf8};
 
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{QueryOutcome, SessionHandle};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -14,19 +14,19 @@ use crate::support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
+fn diag(error: Box<anydb_base::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
 async fn exec(
-  session: &mut SessionHandle<MockTiKvClient>,
+  session: &mut SessionHandle<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   session.execute(sql).await.map_err(diag)
 }
 
 async fn exec_all(
-  session: &mut SessionHandle<MockTiKvClient>,
+  session: &mut SessionHandle<ScopedMemKvStore>,
   sql_li: &[&str],
 ) -> Result<(), Box<dyn error::Error>> {
   for sql in sql_li {
@@ -36,7 +36,7 @@ async fn exec_all(
 }
 
 async fn first_col(
-  session: &mut SessionHandle<MockTiKvClient>,
+  session: &mut SessionHandle<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<String>, Box<dyn error::Error>> {
   let out = exec(session, sql).await?;
@@ -55,7 +55,7 @@ async fn first_col(
 }
 
 async fn scalar(
-  session: &mut SessionHandle<MockTiKvClient>,
+  session: &mut SessionHandle<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let out = exec(session, sql).await?;

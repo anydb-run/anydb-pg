@@ -1,12 +1,11 @@
 //! Composite `record` / `_record` binary codecs and parameter type binding.
 
-use anydb_base::{Datum, JsonbDoc, Oid, OwnedDatum, SqlArray, SqlType};
-use anydb_pg_err::OidMap;
+use anydb_base::{Datum, JsonbDoc, Oid, OidMap, OwnedDatum, SqlArray, SqlType};
 use anydb_pg_proto::{
   ArrayHead, DecodeBuf, FormatCode, ProtoError, RECORD_ARRAY_OID, RECORD_OID, RecordField,
-  decode_pg_array_binary, decode_record_array_binary, decode_record_binary, element_oid,
-  encode_datum_typed, encode_record_array_binary, encode_record_array_shaped, encode_record_binary,
-  is_array_oid, write_pg_array_binary,
+  decode_pg_array_binary, decode_record_array_binary, decode_record_binary, encode_datum_typed,
+  encode_record_array_binary, encode_record_array_shaped, encode_record_binary,
+  write_pg_array_binary,
 };
 
 use super::common::{binary_round_trip, text_round_trip};
@@ -336,8 +335,11 @@ fn record_oid_constants_match_postgresql() {
   assert_eq!(OidMap::oid(SqlType::Record).get(), RECORD_OID);
   assert_eq!(OidMap::oid(SqlType::RecordArray).get(), RECORD_ARRAY_OID);
   assert_eq!(
-    element_oid(Oid::new(RECORD_ARRAY_OID)),
+    OidMap::element_type(Oid::new(RECORD_ARRAY_OID)),
     Some(SqlType::Record)
   );
-  assert!(is_array_oid(Oid::new(RECORD_ARRAY_OID)));
+  assert_eq!(
+    OidMap::array_oid(SqlType::Record),
+    Some(Oid::new(RECORD_ARRAY_OID))
+  );
 }

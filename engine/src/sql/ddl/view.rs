@@ -3,7 +3,7 @@
 use anydb_base::LeaseOwnerId;
 use anydb_ddl::{refresh_concurrently, refresh_full, validate_concurrent};
 use anydb_engine_spi::DestroyHost;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{
   acl_object::{effective_obj_owner, require_schema_create_acl},
@@ -20,7 +20,7 @@ mod staging;
 
 use staging::{StagingTarget, build_matview, populate_staging_rows};
 
-pub(super) struct CreateViewReq<'a, B: KvClient> {
+pub(super) struct CreateViewReq<'a, B: KvStore + Clone + 'static> {
   pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
   pub(super) bypass_rls: bool,
@@ -33,7 +33,7 @@ pub(super) struct CreateViewReq<'a, B: KvClient> {
   pub(super) budget: TimeoutBudget,
 }
 
-pub(super) async fn exec_create_view<B: KvClient>(args: CreateViewReq<'_, B>) -> PgResult<()> {
+pub(super) async fn exec_create_view<B: KvStore + Clone + 'static>(args: CreateViewReq<'_, B>) -> PgResult<()> {
   let CreateViewReq {
     engine,
     auth,
@@ -266,7 +266,7 @@ pub(super) async fn exec_create_view<B: KvClient>(args: CreateViewReq<'_, B>) ->
     if def.materialized {
       let _ = drop_one_table_in(engine, auth, schema_id, &backing_name, budget).await;
     }
-    return Err(store_diag(err));
+    return Err(engine_diag(err));
   }
   engine
     .catalog
@@ -302,7 +302,7 @@ pub(super) async fn exec_create_view<B: KvClient>(args: CreateViewReq<'_, B>) ->
   Ok(())
 }
 
-pub(super) struct RefreshMatViewReq<'a, B: KvClient> {
+pub(super) struct RefreshMatViewReq<'a, B: KvStore + Clone + 'static> {
   pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
   pub(super) bridge: Option<&'a BridgeCtx<'a, B>>,
@@ -314,7 +314,7 @@ pub(super) struct RefreshMatViewReq<'a, B: KvClient> {
   pub(super) budget: TimeoutBudget,
 }
 
-pub(super) async fn exec_refresh_matview<B: KvClient>(
+pub(super) async fn exec_refresh_matview<B: KvStore + Clone + 'static>(
   req: RefreshMatViewReq<'_, B>,
 ) -> PgResult<()> {
   let RefreshMatViewReq {
@@ -436,9 +436,15 @@ pub(super) async fn exec_refresh_matview<B: KvClient>(
     // must rebind them to the fresh physical id even though no rows remain.
     rebind_ext_after_truncate(engine, auth, &backing_meta)?;
 
-    let finish_res =
-      catalog_store::finish_view_refresh(&engine.catalog.kv, fence, false, Vec::new(), budget)
-        .await;
+    let finish_res = catalog_store::finish_view_refresh(
+      &engine.catalog.kv,
+      &engine.store.keyspace,
+      fence,
+      false,
+      Vec::new(),
+      budget,
+    )
+    .await;
     let next_entry = match finish_res {
       Ok(Some((next_entry, ..))) => next_entry,
       Ok(None) => {
@@ -460,7 +466,7 @@ pub(super) async fn exec_refresh_matview<B: KvClient>(
         {
           log::warn!("failed to release matview refresh fence: {abort}");
         }
-        return Err(store_diag(err));
+        return Err(engine_diag(err));
       }
     };
     let mut dir = engine.catalog.dir.borrow_mut();

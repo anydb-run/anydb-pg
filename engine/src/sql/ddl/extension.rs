@@ -1,7 +1,7 @@
 //! CREATE EXTENSION orchestration.
 
 use anydb_catalog::CatalogNameKind;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_plugin_spi::LocalPluginCallCtx;
 
 #[cfg(feature = "pg_abi")]
@@ -22,7 +22,7 @@ use super::{
 /// The in-memory install is recorded in the transaction delta (or a local
 /// delta for implicit statements). If writing `SYS_META_EXT` fails, the
 /// recorded install is rolled back so no extension object or row leaks.
-pub(super) async fn install_builtin_scope<B: KvClient>(
+pub(super) async fn install_builtin_scope<B: KvStore + Clone + 'static>(
   plugin: PluginDdl<'_, B>,
   name: &str,
   opt: InstallExtOpt<'_>,
@@ -86,7 +86,7 @@ pub(super) async fn install_builtin_scope<B: KvClient>(
 }
 
 /// Queues the pre-ALTER extension snapshot so a rollback restores it.
-pub(super) fn record_extension_snapshot<B: KvClient>(
+pub(super) fn record_extension_snapshot<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   scope: PluginScope,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
@@ -111,7 +111,7 @@ pub(super) fn record_extension_snapshot<B: KvClient>(
 
 /// Records one native ABI extension and queues its unload on rollback.
 #[cfg(feature = "pg_abi")]
-pub(super) fn record_installed_scope<B: KvClient>(
+pub(super) fn record_installed_scope<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   ext: InstalledExtension,
@@ -134,7 +134,7 @@ pub(super) fn record_installed_scope<B: KvClient>(
 }
 
 /// Records one C-function locator and queues its previous value on rollback.
-pub(super) fn record_c_func_meta_scope<B: KvClient>(
+pub(super) fn record_c_func_meta_scope<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
@@ -165,7 +165,7 @@ pub(super) fn record_c_func_meta_scope<B: KvClient>(
 ///
 /// When the extension moved to another schema, the updated row is written in
 /// the same `move_meta_object` transaction instead of a read + move pair.
-pub(super) async fn persist_extension_record<B: KvClient>(
+pub(super) async fn persist_extension_record<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   ext: &PersistedExtension,
@@ -233,7 +233,7 @@ pub(super) async fn persist_extension_record<B: KvClient>(
 ///
 /// The check is always scoped to `(auth.org_id, auth.db_id)`; another
 /// database's installation must never satisfy a dependency of this one.
-pub(super) async fn extension_installed_in_db<B: KvClient>(
+pub(super) async fn extension_installed_in_db<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   name: &str,
@@ -267,7 +267,7 @@ pub(super) async fn extension_installed_in_db<B: KvClient>(
 /// The registry checks these conditions again while installing; checking first
 /// keeps a bad `VERSION` or a missing `requires` dependency from leaving a
 /// dangling `SYS_META_EXT` row.
-pub(super) async fn validate_builtin_install<B: KvClient>(
+pub(super) async fn validate_builtin_install<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   name: &str,
@@ -297,7 +297,7 @@ pub(super) async fn validate_builtin_install<B: KvClient>(
   Ok(())
 }
 
-pub(super) struct ExtCreateReq<'a, B: KvClient> {
+pub(super) struct ExtCreateReq<'a, B: KvStore + Clone + 'static> {
   pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
   pub(super) txn: Option<Rc<Mutex<SqlTxn<B>>>>,
@@ -310,7 +310,7 @@ pub(super) struct ExtCreateReq<'a, B: KvClient> {
   pub(super) budget: TimeoutBudget,
 }
 
-pub(super) async fn exec_create_extension<B: KvClient>(args: ExtCreateReq<'_, B>) -> PgResult<()> {
+pub(super) async fn exec_create_extension<B: KvStore + Clone + 'static>(args: ExtCreateReq<'_, B>) -> PgResult<()> {
   let ExtCreateReq {
     engine,
     auth,

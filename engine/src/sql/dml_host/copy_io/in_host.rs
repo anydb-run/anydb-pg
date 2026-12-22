@@ -1,13 +1,13 @@
 use super::*;
 
 /// Host wrapper that defers the statement `AFTER` trigger until the stream ends.
-pub(super) struct CopyInBatchHost<'a, B: KvClient> {
+pub(super) struct CopyInBatchHost<'a, B: KvStore + Clone + 'static> {
   pub(super) inner: EmbedDmlHost<'a, B>,
   pub(super) defer_after: bool,
   pub(super) before_done: bool,
 }
 
-impl<'a, B: KvClient> CopyInBatchHost<'a, B> {
+impl<'a, B: KvStore + Clone + 'static> CopyInBatchHost<'a, B> {
   pub(super) async fn fire_before_stmt(&mut self) -> PgResult<()> {
     self.before_done = true;
     self.inner.fire_before_stmt(DmlEvent::Insert).await
@@ -27,7 +27,7 @@ impl<'a, B: KvClient> CopyInBatchHost<'a, B> {
   }
 }
 
-impl<B: KvClient> DmlHostSpi<B> for CopyInBatchHost<'_, B> {
+impl<B: KvStore + Clone + 'static> DmlHostSpi<B> for CopyInBatchHost<'_, B> {
   fn validate_row(&self, projection: &[ColId], row: &[OwnedDatum]) -> ExecResult<()> {
     self.inner.validate_row(projection, row)
   }

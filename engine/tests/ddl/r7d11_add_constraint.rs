@@ -3,10 +3,9 @@
 //! deduplication, existing-row rejection, partitions, atomic multi-action
 //! rollback, and `pg_constraint` / `pg_get_constraintdef`.
 
-use std::{error, time::Instant};
+use std::error;
 
-use anydb_base::TimeoutBudget;
-use anydb_kv::{KvClient, ReadMode, ScanReq};
+use anydb_kv_spi::{KeyRange, KvStore};
 use anydb_store::index_range;
 use ddl::new_session;
 use ddl_error::run_err;
@@ -439,18 +438,7 @@ fn add_primary_key_rekeys_crossed_handles_without_row_or_index_loss() -> TestRes
         index_range(meta.phys_table_id, i64::try_from(index.index_id.get())?).to_kv_bounds();
       let count = engine
         .kv_backend()
-        .scan(ScanReq {
-          begin,
-          end,
-          limit: 100,
-          ts: engine.kv_backend().tso().await?,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: "r9p2_rekey".into(),
-          budget: TimeoutBudget::empty(),
-          now: Instant::now(),
-        })
+        .scan(&KeyRange::forward(begin, end, 100), None, None)
         .await?
         .len();
       assert_eq!(count, 2, "index {index_name} has {count} entries");

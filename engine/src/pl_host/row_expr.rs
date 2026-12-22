@@ -7,7 +7,7 @@ use anydb_base::{OwnedDatum, SqlArray, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, TableMeta};
 use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{Error as ExecError, EvalEnv, SlotValue, dialect_policy, eval_expr_env};
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_plpgsql::{Error as PlError, Result as PlResult};
 use anydb_pg_sysview::SequenceState;
@@ -21,7 +21,7 @@ use ihash::{HashMap, HashMapExt, hash64};
 
 use super::{EmbedRoutineHost, SqlUdfEval, SqlUdfReq, UdfHook};
 use crate::{
-  engine::{EmbedCatalog, EngineCtx},
+  engine::{EmbedCatalog, EngineCtx, PendingKvStore},
   sql::{
     exec_bridge::{
       GucUpdateLi, PartSysHostReq, PgHost, PgHostProvider, build_sys_host_for_part,
@@ -82,7 +82,7 @@ impl CachedRowExpr {
 }
 
 /// Evaluation inputs shared by every row expression of one host.
-pub(crate) struct RowEvalHost<B: KvClient = TiKvClient> {
+pub(crate) struct RowEvalHost<B: KvStore + Clone + 'static = PendingKvStore> {
   pub(crate) engine: Rc<EngineCtx<B>>,
   pub(crate) auth: SessionIdentity,
   /// Row-security bypass of the owning session, honored at bind time.
@@ -115,7 +115,7 @@ pub(crate) struct EmbedRowEval {
 
 impl EmbedRowEval {
   /// Builds the evaluator and its system-function host.
-  pub(crate) fn new<B: KvClient>(req: RowEvalHost<B>) -> Self {
+  pub(crate) fn new<B: KvStore + Clone + 'static>(req: RowEvalHost<B>) -> Self {
     let search_li = effective_search_path(Some(&req.guc));
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let tz = req.guc.get("timezone").map_or("UTC", String::as_str);
@@ -457,7 +457,7 @@ const fn sql_type_keyword(ty: SqlType) -> &'static str {
 }
 
 /// Executes one typed host operation for the live routine host.
-pub(crate) async fn eval_host_op<B: KvClient>(
+pub(crate) async fn eval_host_op<B: KvStore + Clone + 'static>(
   host: &mut EmbedRoutineHost<B>,
   op: &HostOp,
   arg_li: &[OwnedDatum],

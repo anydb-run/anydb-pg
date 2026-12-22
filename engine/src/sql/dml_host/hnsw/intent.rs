@@ -5,7 +5,7 @@ use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, next_key, strinc};
 use anydb_catalog::{IndexKind, hnsw_intent_db_prefix};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_store::SqlTxn;
@@ -26,7 +26,7 @@ use crate::engine::EngineCtx;
 /// scan is paged by a `work_mem`-derived row budget. A failed marker sync keeps
 /// its marker for recovery and does not turn an already durable commit into a
 /// client-visible failure.
-pub(super) async fn flush_hnsw_intent_ts<B: KvClient>(
+pub(super) async fn flush_hnsw_intent_ts<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   usage: HnswUsageCtx,
   intent_byte: usize,
@@ -66,7 +66,7 @@ fn hnsw_intent_page_row(work_mem: usize, row_byte: usize) -> u32 {
 }
 
 /// Rolls back a scan-only auxiliary transaction without hiding the real error.
-async fn rollback_aux<B: KvClient>(txn: &mut SqlTxn<B>) {
+async fn rollback_aux<B: KvStore + Clone + 'static>(txn: &mut SqlTxn<B>) {
   if let Err(err) = txn.rollback().await {
     log::warn!("hnsw marker auxiliary rollback failed: {err}");
   }
@@ -92,7 +92,7 @@ struct IntentPager {
 /// Every marker is validated and retired inside its graph write transaction,
 /// so the scan never deletes a live marker outside the graph. A marker whose
 /// index generation is no longer resident is dropped as an orphan.
-async fn flush_hnsw_intent_range<B: KvClient>(
+async fn flush_hnsw_intent_range<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   pager: IntentPager,
 ) -> PgResult<()> {
@@ -274,7 +274,7 @@ async fn flush_hnsw_intent_range<B: KvClient>(
 /// marker is synchronized from the current main row and atomically retired in
 /// its graph write transaction, and a marker of a dropped index generation is
 /// removed without touching any graph.
-pub(crate) async fn replay_hnsw_intent_li<B: KvClient>(
+pub(crate) async fn replay_hnsw_intent_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,

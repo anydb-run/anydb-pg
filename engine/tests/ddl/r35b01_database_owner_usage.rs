@@ -3,7 +3,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{EngineKind, MetaUsageDelta, OrgId, RawUsageDelta, TimeoutBudget, UserId};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
@@ -19,7 +19,7 @@ use crate::support;
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn run_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   stmt: &str,
 ) -> Result<(), Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -31,8 +31,8 @@ async fn run_sql(
 }
 
 async fn create_bound_role(
-  engine: &Rc<EngineCtx<MockTiKvClient>>,
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  engine: &Rc<EngineCtx<ScopedMemKvStore>>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   org_id: OrgId,
   name: &str,
 ) -> Result<UserId, Box<dyn error::Error>> {

@@ -1,11 +1,11 @@
 //! Row handle encoding and plan reference helpers.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{prelude::*, *};
 
 /// Builds a raw usage snapshot from the committed scalar counters of this core.
-pub(crate) fn build_usage_snapshot<B: KvClient>(
+pub(crate) fn build_usage_snapshot<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -29,7 +29,7 @@ pub(crate) fn build_usage_snapshot<B: KvClient>(
 }
 
 /// Resolves `table_id` inside the authenticated session's org & database.
-pub(crate) fn table_meta_for<B: KvClient>(
+pub(crate) fn table_meta_for<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   table_id: TableId,
@@ -72,7 +72,7 @@ pub(crate) fn encode_pk_handle(meta: &TableMeta, row: &[(ColId, OwnedDatum)]) ->
 }
 
 /// Computes the storage [`Handle`] for an inserted row, allocating a synthetic id when PK-less.
-pub(crate) async fn row_handle_for_insert<B: KvClient>(
+pub(crate) async fn row_handle_for_insert<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   meta: &TableMeta,
   row: &[(ColId, OwnedDatum)],

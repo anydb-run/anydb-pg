@@ -117,15 +117,7 @@ pub(super) fn push_datum_text_into(out: &mut Vec<u8>, value: Datum<'_>) {
     Datum::Float8(v) => out.extend_from_slice(ZmijBuffer::new().format(v).as_bytes()),
     Datum::Oid(v) => out.extend_from_slice(ItoaBuffer::new().format(v).as_bytes()),
     Datum::Text(v) => out.extend_from_slice(v.as_bytes()),
-    Datum::Bytea(v) => {
-      /// Lower-case hexadecimal digits of the PostgreSQL `bytea` text form.
-      const HEX: &[u8; 16] = b"0123456789abcdef";
-      out.extend_from_slice(b"\\x");
-      for &byte in v {
-        out.push(HEX[usize::from(byte >> 4)]);
-        out.push(HEX[usize::from(byte & 0x0F)]);
-      }
-    }
+    Datum::Bytea(v) => pg_bytea::write(v, out),
     other => {
       if encode_datum_text(other, out).is_err() {
         out.extend_from_slice(format!("{:?}", other.into_owned()).as_bytes());

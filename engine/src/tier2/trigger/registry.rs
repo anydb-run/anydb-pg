@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<B: KvClient> Tier2State<B> {
+impl<B: KvStore + Clone + 'static> Tier2State<B> {
   /// Registers one trigger, replacing a same-named descriptor and rebuilding
   /// the cached [`TriggerSet`] for `table_id`.
   ///

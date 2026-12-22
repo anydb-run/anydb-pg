@@ -2,17 +2,16 @@
 //!
 //! [`PgErr`] carries the hand-written diagnostic builders that encode
 //! PostgreSQL's exact wording for common failures. The protocol-neutral
-//! [`PgDiag`](crate::PgDiag) type holds the fields; this module only supplies
+//! [`PgDiag`] type holds the fields; this module only supplies
 //! the PostgreSQL-specific message text.
 
-use crate::{
-  PgDiag,
-  pg_err_gen::{
-    SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_DIVISION_BY_ZERO, SQLSTATE_DUPLICATE_ALIAS,
-    SQLSTATE_DUPLICATE_TABLE, SQLSTATE_EXCLUSION_VIOLATION, SQLSTATE_INVALID_COLUMN_REFERENCE,
-    SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
-    SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WRONG_OBJECT_TYPE,
-  },
+use anydb_base::PgDiag;
+
+use crate::pg_err_gen::{
+  SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_DIVISION_BY_ZERO, SQLSTATE_DUPLICATE_ALIAS,
+  SQLSTATE_DUPLICATE_TABLE, SQLSTATE_EXCLUSION_VIOLATION, SQLSTATE_INVALID_COLUMN_REFERENCE,
+  SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_TABLE,
+  SQLSTATE_UNIQUE_VIOLATION, SQLSTATE_WRONG_OBJECT_TYPE,
 };
 
 /// Canonical PostgreSQL 19 error constructors.

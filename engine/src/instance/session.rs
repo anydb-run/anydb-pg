@@ -5,13 +5,13 @@ use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, EffectiveTimeout, OrgId, RoleId, TimeoutCfg, Tso};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_pg_proto::{CopyOutStep, ExecOutput, PgResult, SqlSessionSpi, TransactionStatus};
 use anydb_plan::rls::Cmd as RlsCmd;
 use hio_sync::AbortSource;
 
 use crate::{
-  engine::EngineCtx,
+  engine::{EngineCtx, PendingKvStore},
   sql::{EmbedSqlSession, QueryOutcome, SessionStmtTriggerReq},
 };
 
@@ -53,12 +53,12 @@ pub fn own_output(out: ExecOutput<'_>) -> QueryOutcome {
 ///
 /// The handle is `!Send`: a session buffer is borrowed by the executor and must
 /// never move to another core.
-pub struct SessionHandle<B: KvClient = TiKvClient> {
+pub struct SessionHandle<B: KvStore + Clone + 'static = PendingKvStore> {
   session: EmbedSqlSession<B>,
   _not_send: PhantomData<Rc<()>>,
 }
 
-impl<B: KvClient> SessionHandle<B> {
+impl<B: KvStore + Clone + 'static> SessionHandle<B> {
   /// Wraps one authenticated session.
   #[must_use]
   pub fn new(engine: Rc<EngineCtx<B>>, auth: SessionIdentity, bypass_rls: bool) -> Self {

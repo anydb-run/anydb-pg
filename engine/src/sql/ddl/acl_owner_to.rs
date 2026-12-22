@@ -2,7 +2,7 @@
 //! views, sequences, and routines.
 
 use anydb_base::{SchemaId, TableId};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{
   acl_object::effective_obj_owner,
@@ -18,7 +18,7 @@ use crate::{
 };
 
 /// Transfers schema ownership on `ALTER SCHEMA <name> OWNER TO <role>`.
-pub(super) async fn exec_alter_schema_owner<B: KvClient>(
+pub(super) async fn exec_alter_schema_owner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_name: &str,
@@ -52,7 +52,7 @@ pub(super) async fn exec_alter_schema_owner<B: KvClient>(
 }
 
 /// Transfers table ownership on `ALTER TABLE <name> OWNER TO <role>`.
-pub(super) async fn exec_alter_table_owner<B: KvClient>(
+pub(super) async fn exec_alter_table_owner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
@@ -118,7 +118,7 @@ pub(super) struct AlterObjOwnerTarget<'a> {
 
 /// Transfers ownership of one view, sequence, or enum type and persists its
 /// `ObjOwnerPayload` (plus backing table when `backing_table` is present).
-pub(super) async fn exec_alter_obj_owner<B: KvClient>(
+pub(super) async fn exec_alter_obj_owner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   target: AlterObjOwnerTarget<'_>,
@@ -148,7 +148,7 @@ pub(super) async fn exec_alter_obj_owner<B: KvClient>(
   persist_non_table_owner(engine, auth, target.kind, target.obj_id, new_owner, budget).await
 }
 
-pub(super) async fn persist_non_table_owner<B: KvClient>(
+pub(super) async fn persist_non_table_owner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   kind: ObjAclKind,
@@ -180,7 +180,7 @@ pub(super) async fn persist_non_table_owner<B: KvClient>(
 }
 
 /// Removes persisted and cached ACL and owner rows for one dropped non-table object.
-pub(super) async fn purge_obj_acl_and_owner<B: KvClient>(
+pub(super) async fn purge_obj_acl_and_owner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   kind: ObjAclKind,
@@ -210,7 +210,7 @@ pub(super) async fn purge_obj_acl_and_owner<B: KvClient>(
   acl.drop_obj_owner(auth.org_id, auth.db_id, kind, obj_id);
 }
 
-async fn transfer_backing_table_owner<B: KvClient>(
+async fn transfer_backing_table_owner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   table_id: TableId,
@@ -267,7 +267,7 @@ async fn transfer_backing_table_owner<B: KvClient>(
 }
 
 /// Transfers ownership of one routine (`ALTER FUNCTION/PROCEDURE/AGGREGATE ... OWNER TO`).
-pub(super) async fn exec_alter_routine_owner<B: KvClient>(
+pub(super) async fn exec_alter_routine_owner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
@@ -333,7 +333,7 @@ struct RoutineOwnerTarget<'a> {
 /// overload of the same name. The permission check reads the persisted creator
 /// rather than the schema owner, and the new owner is written back to
 /// `SYS_META_EXT` before the in-memory owner registry.
-async fn exec_routine_owner<B: KvClient>(
+async fn exec_routine_owner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   new_owner: RoleId,
@@ -370,7 +370,7 @@ async fn exec_routine_owner<B: KvClient>(
 /// An unqualified name scans the expanded `search_path` one schema at a time and
 /// stops at the first schema that holds a matching overload, mirroring PG name
 /// resolution instead of collecting every same-named routine across schemas.
-fn matching_routine_sig<B: KvClient>(
+fn matching_routine_sig<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   name: &str,

@@ -3,25 +3,23 @@
 use std::{error, mem};
 
 use anydb_base::{EngineKind, KeyspaceSlot, LeaseOwnerId, TimeoutBudget};
-use anydb_catalog::{TableExtList, commit_mutation_li_at, gc_task_open_key, obj_key};
-use anydb_ddl::{GcAdvance, GcDrain, GcQueue, GcRun, GcTarget, GcTask, physical_range_li};
+use anydb_catalog::{CatalogMutation, TableExtList, commit_mutation_li, gc_task_open_key, obj_key};
+use anydb_ddl::{GcAdvance, GcQueue, GcRun, GcTarget, GcTask, SafePointSet, physical_range_li};
 use anydb_index::index_prefix;
-use anydb_kv::{GcLeaseStamp, GcLockCfg, KvClient, MutationEntry};
-use anydb_kv_mock::MockTiKvClient;
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_kv_spi::WriteCond;
 use anydb_pg_engine::EmbedSqlSession;
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use ddl::new_session;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
-use support::SimEngine;
 
-use crate::{ddl, support};
+use crate::ddl;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn run(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   text: &str,
 ) -> Result<(), Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -324,8 +322,8 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
     );
     // Simulate a crash between the descriptor commit and `GcQueue::finalise`:
     // the deletion and the open task share one catalog transaction.
-    let start_ts = backend.tso().await?;
-    let task_id = backend.tso().await?;
+    let start_ts = engine.probe().tso.tso().await?;
+    let task_id = engine.probe().tso.tso().await?;
     let mut task = GcTask::new(
       task_id,
       org.get(),
@@ -338,16 +336,13 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
       KeyspaceSlot::Engine(EngineKind::Pg),
     );
     let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
-    commit_mutation_li_at(
+    commit_mutation_li(
       &backend,
-      start_ts,
       vec![
-        MutationEntry::delete(&obj),
-        MutationEntry::put(&gc_key, &task.encode()?).with_assertion(Assertion::NotExist),
+        CatalogMutation::delete(&obj),
+        CatalogMutation::put(&gc_key, &task.encode()?).with_cond(WriteCond::IfAbsent),
       ],
-      &obj,
       TimeoutBudget::empty(),
-      "internal_ddl",
     )
     .await?;
     let pending = GcQueue::new()
@@ -362,7 +357,6 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
       repaired.is_finalised(),
       "an open task must be repaired from its durable row"
     );
-    let cluster = engine.sim_cluster().expect("mock engine");
     let codec = engine.probe().keyspace.clone();
     let owner = LeaseOwnerId::new([1_u8; 16]);
     let lease = GcQueue::acquire_lease(
@@ -375,52 +369,33 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
     )
     .await?
     .ok_or("gc lease must succeed")?;
-    let stamp = GcLeaseStamp {
+    let stamp = anydb_ddl::GcLeaseStamp {
       keyspace_id: codec.id().get(),
       owner_id: lease.owner_id.get(),
       lease_epoch: lease.lease_epoch,
     };
-    let target = GcTarget::new(KeyspaceSlot::Sys, &backend);
+    let safe_point = SafePointSet::new();
+    safe_point.register(codec.id().get());
+    let target_li = [
+      GcTarget::new(KeyspaceSlot::Sys, codec.clone(), &backend),
+      GcTarget::new(KeyspaceSlot::Engine(EngineKind::Pg), codec.clone(), &backend),
+    ];
     let abort_source = AbortSource::new();
     let abort = abort_source.token();
     // Move the queue out so no `RefMut` is held across the drain round trip.
     let mut queue = mem::take(&mut *engine.gc_queue().borrow_mut());
-    let report = queue
-      .advance_and_resolve_with_lease(
-        &target,
-        &cluster,
-        GcLockCfg::default(),
+    let destroyed = queue
+      .advance_and_drain_routed(
+        &target_li,
+        &codec,
+        &safe_point,
+        &backend,
         GcRun {
           policy: GcAdvance {
             stamp,
             candidate: repaired.drop_ts,
             ttl: 600,
           },
-          budget: TimeoutBudget::empty(),
-          abort: &abort,
-        },
-      )
-      .await?;
-    let proof = report.proof.ok_or("lock proof missing")?;
-    let bound = queue
-      .advance_gc_with_lease(
-        &target,
-        &cluster,
-        &proof,
-        GcDrain {
-          stamp,
-          budget: TimeoutBudget::empty(),
-          abort: &abort,
-        },
-      )
-      .await?;
-    let destroyed = queue
-      .drain(
-        &target.coordinator,
-        &backend,
-        bound,
-        GcDrain {
-          stamp,
           budget: TimeoutBudget::empty(),
           abort: &abort,
         },

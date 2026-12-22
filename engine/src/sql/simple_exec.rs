@@ -1,10 +1,10 @@
 //! Simple-query statement batch execution.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{prelude::*, *};
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Runs the statement batch after [`Self::begin_execution`] marked it active.
   pub(super) async fn execute_simple_inner<'s>(
     &'s mut self,

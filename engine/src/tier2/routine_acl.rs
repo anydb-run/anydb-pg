@@ -7,7 +7,7 @@
 
 use anydb_base::{DatabaseId, OrgId, RoleId, TableId, TimeoutBudget};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_err::SQLSTATE_INSUFFICIENT_PRIVILEGE;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::resolve_role_member;
@@ -52,7 +52,7 @@ fn default_grant_li() -> Vec<TableAclGrant> {
 }
 
 /// Whether an ACL record already exists for `sig_text`.
-fn acl_record_exists<B: KvClient>(
+fn acl_record_exists<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -67,7 +67,7 @@ fn acl_record_exists<B: KvClient>(
 }
 
 /// Mirrors one persisted routine ACL record into the local ACL cache.
-fn sync_local<B: KvClient>(
+fn sync_local<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -87,7 +87,7 @@ fn sync_local<B: KvClient>(
 /// by `DROP SCHEMA ... CASCADE` can never be inherited by a recreated
 /// signature. `CREATE OR REPLACE`, `ALTER ... OWNER TO` and a live row known
 /// from another node keep the stored grants.
-pub(crate) async fn ensure_default_acl<B: KvClient>(
+pub(crate) async fn ensure_default_acl<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -114,7 +114,7 @@ pub(crate) async fn ensure_default_acl<B: KvClient>(
 }
 
 /// Copies the ACL of one routine signature into another database.
-pub(crate) async fn copy_acl<B: KvClient>(
+pub(crate) async fn copy_acl<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   src_db_id: DatabaseId,
@@ -164,7 +164,7 @@ pub(crate) async fn copy_acl<B: KvClient>(
 }
 
 /// Applies one `GRANT`/`REVOKE EXECUTE` delta to a routine ACL record.
-pub(crate) async fn apply_execute_delta<B: KvClient>(
+pub(crate) async fn apply_execute_delta<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -189,7 +189,7 @@ pub(crate) async fn apply_execute_delta<B: KvClient>(
 }
 
 /// Removes the ACL record of one dropped routine.
-pub(crate) async fn drop_acl<B: KvClient>(
+pub(crate) async fn drop_acl<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -212,7 +212,7 @@ pub(crate) async fn drop_acl<B: KvClient>(
 ///
 /// An absent record is the implicit PostgreSQL default. A present record with
 /// only the empty marker grants nothing.
-pub(crate) fn execute_grantee_li<B: KvClient>(
+pub(crate) fn execute_grantee_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -235,7 +235,7 @@ pub(crate) fn execute_grantee_li<B: KvClient>(
 }
 
 /// Whether `auth` holds `EXECUTE` on `sig_text` directly or through a role.
-pub(crate) fn caller_has_execute<B: KvClient>(
+pub(crate) fn caller_has_execute<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sig_text: &str,
@@ -272,7 +272,7 @@ pub(crate) fn caller_has_execute<B: KvClient>(
 ///
 /// A `SECURITY DEFINER` routine is checked before its owner identity is
 /// assumed, so the owner's privileges never authorize the caller's call.
-pub(crate) fn check_execute<B: KvClient>(
+pub(crate) fn check_execute<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sig_text: &str,

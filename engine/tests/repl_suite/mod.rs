@@ -4,10 +4,11 @@ use core::time::Duration;
 use std::{error, rc::Rc, time::Instant};
 
 use anydb_base::{ColId, SqlType, TimeoutBudget, TimeoutCeiling, Tso};
-use anydb_fts::TiKvGinStore;
+use anydb_fts::KvGinStore;
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{
   EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage, auth::auth_lookup,
   parse_conninfo,
@@ -26,20 +27,18 @@ use anydb_runtime_mock::MockCdcFeed;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
-use crate::support::SimEngine;
-
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Searches one committed GIN index through an independent snapshot.
 async fn gin_hit_li(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   parent_id: u64,
   col_id: ColId,
   query: &TsQuery,
 ) -> Result<Vec<Handle>, Box<dyn error::Error>> {
   let mut txn = engine.begin_aux_txn(TimeoutBudget::empty()).await?;
   let budget = txn.budget();
-  let mut store = TiKvGinStore::new(&mut txn);
+  let mut store = KvGinStore::new(&mut txn);
   engine
     .tier2
     .gin_search(&mut store, parent_id, col_id, query, budget)
@@ -55,8 +54,8 @@ fn cell_txt(row: &[Option<Vec<u8>>], idx: usize) -> String {
     .unwrap_or_default()
 }
 
-async fn run_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+async fn run_sql<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<Vec<u8>>>>, Box<dyn error::Error>> {
   let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
@@ -81,6 +80,9 @@ fn push_pgoutput_frame(msg: &PgOutputMsg<'_>) -> Vec<u8> {
   msg.encode(PgOutputVersion::V4, &mut out).expect("encode");
   out
 }
+
+#[path = "../support/probe_store.rs"]
+mod probe_store;
 
 mod backend;
 mod copy_publisher;

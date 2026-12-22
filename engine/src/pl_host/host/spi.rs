@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<B: KvClient> RoutineHostSpi for EmbedRoutineHost<B> {
+impl<B: KvStore + Clone + 'static> RoutineHostSpi for EmbedRoutineHost<B> {
   type Cursor = EmbedCursor<B>;
   type Plan = usize;
 

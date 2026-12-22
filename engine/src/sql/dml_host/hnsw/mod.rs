@@ -5,7 +5,7 @@ use core::{cell::Cell, mem::take};
 use anydb_base::{DatabaseId, OrgId};
 use anydb_catalog::{IndexKind, TableMeta};
 use anydb_index::Handle;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_store::SqlTxn;
 
 use crate::tier2::Tier2State;
@@ -84,7 +84,7 @@ impl HnswBuffer {
   }
 
   /// Stages against the registered runtime entries of one table.
-  pub(crate) fn stage_row<B: KvClient>(&mut self, tier2: &Tier2State<B>, stage: HnswRowStage<'_>) {
+  pub(crate) fn stage_row<B: KvStore + Clone + 'static>(&mut self, tier2: &Tier2State<B>, stage: HnswRowStage<'_>) {
     let entry_li: Vec<HnswKey> = tier2
       .hnsw_map
       .borrow()
@@ -209,7 +209,7 @@ impl HnswBuffer {
   /// and carries the transaction version as its value. The graph itself cannot
   /// join the SQL transaction, so the marker commits with the base row and lets
   /// the post-commit flush or recovery synchronize from the current main row.
-  pub(crate) fn stage_intent_li<B: KvClient>(
+  pub(crate) fn stage_intent_li<B: KvStore + Clone + 'static>(
     &self,
     txn: &mut SqlTxn<B>,
     org_id: OrgId,
@@ -230,7 +230,7 @@ impl HnswBuffer {
   /// Ops covered by an active savepoint stay in memory so a savepoint rollback
   /// cannot discard a mutation that preceded the savepoint. The commit path
   /// stages the remaining memory tail together with the intent rows.
-  pub(crate) fn stage_tail_intent_li<B: KvClient>(
+  pub(crate) fn stage_tail_intent_li<B: KvStore + Clone + 'static>(
     &mut self,
     start: usize,
     txn: &mut SqlTxn<B>,

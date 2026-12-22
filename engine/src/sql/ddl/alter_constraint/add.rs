@@ -3,7 +3,7 @@
 use super::{foreign_key::*, parse::*, rekey::rekey_rows_with_ctx, resolve::*, validate::*, *};
 
 /// Executes one `AlterActionKind::AddConstraint` action against `embed`.
-pub(in super::super) async fn exec_add_constraint<B: KvClient>(
+pub(in super::super) async fn exec_add_constraint<B: KvStore + Clone + 'static>(
   req: AddConstraintReq<'_, '_, B>,
 ) -> PgResult<()> {
   let AddConstraintReq {

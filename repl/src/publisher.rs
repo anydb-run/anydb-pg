@@ -8,9 +8,8 @@
 
 use core::{mem, pin::pin};
 
-use anydb_cdc::ResolvedHeap;
-use anydb_kv::CdcEvent;
-use anydb_pg_err::PgDiag;
+use anydb_cdc::{CdcChange, ResolvedHeap};
+use anydb_base::PgDiag;
 use anydb_pg_proto::{PgOutputVersion, PgResult, ReplFrame, ReplStreamSpi};
 use hio::{Either, select};
 use hio_sync::AbortToken;
@@ -33,7 +32,7 @@ const META_LAST_TS: u64 = u64::MAX;
 #[derive(Debug, Clone, PartialEq, Eq)]
 enum StreamItem {
   /// Committed data change.
-  Data(CdcEvent),
+  Data(CdcChange),
   /// Mode A truncate or DDL invalidation.
   Meta(MetaEvent),
 }
@@ -168,9 +167,11 @@ impl<B: ReplBackend + 'static> PgReplStream<B> {
     self.resolved_ts = self.resolved_ts.max(batch.resolved_ts);
     self.poll_ts = self.poll_ts.max(batch.resolved_ts);
     for event in batch.event_li {
-      self
-        .heap
-        .push(event.commit_ts, event.start_ts, StreamItem::Data(event));
+      self.heap.push(
+        event.commit_ts.get(),
+        event.start_ts.get(),
+        StreamItem::Data(event),
+      );
     }
     for meta in batch.meta_li {
       let start_ts = match &meta {
@@ -200,7 +201,7 @@ impl<B: ReplBackend + 'static> PgReplStream<B> {
       // same commit stay in the heap and are pulled one per `next_frame`, so a
       // large transaction never parks its whole event list in memory.
       let start_ts = match &first.item {
-        StreamItem::Data(event) => event.start_ts,
+        StreamItem::Data(event) => event.start_ts.get(),
         StreamItem::Meta(_) => 0,
       };
       self.txn = Some(TxnPending {
@@ -273,7 +274,7 @@ impl<B: ReplBackend + 'static> PgReplStream<B> {
         match item {
           Some(StreamItem::Meta(meta)) => self.sink.apply_meta(commit_ts, &meta).await?,
           Some(StreamItem::Data(event)) => {
-            let change = RowChange::from_event(&event);
+            let change = RowChange::from_change(&event);
             self.sink.apply_row(commit_ts, &change).await?;
           }
           None => {}
@@ -316,7 +317,7 @@ impl<B: ReplBackend + 'static> ReplStreamSpi for PgReplStream<B> {
           .map_err(|err| Box::new(PgDiag::from(err)))?;
         return Ok(None);
       }
-      // Renew the lease and PD safe point even while one transaction streams
+      // Renew the lease and GC safe point even while one transaction streams
       // for longer than a lease TTL; the call is a no-op until its interval.
       self
         .sink

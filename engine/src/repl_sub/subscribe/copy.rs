@@ -4,7 +4,7 @@ use log::warn;
 
 use super::*;
 
-pub(super) async fn run_initial_copy<B: KvClient>(
+pub(super) async fn run_initial_copy<B: KvStore + Clone + 'static>(
   sub: &mut PgReplSubscriber,
   sink: &mut LeaseGatedSink<'_, B>,
   snapshot_txn: bool,
@@ -83,7 +83,7 @@ pub(super) async fn run_initial_copy<B: KvClient>(
   Ok(())
 }
 
-pub(super) async fn reset_and_pin_slot_snapshot<B: KvClient>(
+pub(super) async fn reset_and_pin_slot_snapshot<B: KvStore + Clone + 'static>(
   sub: &mut PgReplSubscriber,
   sink: &mut LeaseGatedSink<'_, B>,
   entry: &SubscriptionEntry,

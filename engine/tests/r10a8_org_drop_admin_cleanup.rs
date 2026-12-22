@@ -31,7 +31,7 @@ fn platform_identity(org_id: OrgId) -> AdminIdentity {
   }
 }
 
-fn diag(error: Box<anydb_pg_err::PgDiag>) -> String {
+fn diag(error: Box<anydb_base::PgDiag>) -> String {
   format!("{} ({})", error.message, error.sqlstate)
 }
 

@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Refreshes the disconnected watermark when no stale session remains.
   fn mark_revoke_disconnected_if_done(&self, org_id: OrgId, ts: Tso) {
     if ts.get() == 0 || self.local_stale_session_cnt(org_id, ts) != 0 {

@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Drains the pending incremental refresh work of one database.
   pub(super) fn begin_incremental_refresh(
     &self,
@@ -51,7 +51,7 @@ impl<B: KvClient> EngineCtx<B> {
       return Ok(());
     }
     let start_inv_gen = self.db_inv_gen(org_id, DatabaseId::new(0));
-    let read_ts = Tso::new(self.catalog.kv.backend().tso().await?);
+    let read_ts = Tso::new(self.store.tso.tso().await?);
     let (role_default_li, db_acl_li) =
       catalog_store::load_org_acl_li_at(&self.catalog.kv, org_id, read_ts, budget).await?;
     let mut loaded = LoadedAclState::default();

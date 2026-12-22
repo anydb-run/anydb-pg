@@ -4,7 +4,7 @@
 use std::{error, future::Future, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use anydb_store::{SqlTxn, SqlTxnCfg};
@@ -30,7 +30,7 @@ where
 
 async fn open_session_with_kv(
   tag: &str,
-) -> Result<(EmbedSqlSession<MockTiKvClient>, MockTiKvClient), Box<dyn error::Error>> {
+) -> Result<(EmbedSqlSession<ScopedMemKvStore>, ScopedMemKvStore), Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let kv = engine.kv_backend();
   let (org, db, role) = engine
@@ -45,7 +45,7 @@ async fn open_session_with_kv(
   Ok((EmbedSqlSession::new(engine, auth), kv))
 }
 
-async fn scan_outbox(kv: &MockTiKvClient) -> Result<Vec<(Vec<u8>, String)>, Box<dyn error::Error>> {
+async fn scan_outbox(kv: &ScopedMemKvStore) -> Result<Vec<(Vec<u8>, String)>, Box<dyn error::Error>> {
   let mut txn = SqlTxn::begin(kv.clone(), SqlTxnCfg::new()).await?;
   let row_li = txn
     .scan(INVOKE_OUTBOX_PREFIX, INVOKE_OUTBOX_END, 64)

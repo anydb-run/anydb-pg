@@ -7,10 +7,9 @@
 
 use core::time::Duration;
 
-use anydb_net::TlsMode;
 use anydb_pg_net::{DEFAULT_STARTUP_TIMEOUT, NetCfg};
-pub use anydb_pg_proto::StartupParam;
-use anydb_pg_proto::{PROTOCOL_VERSION_3, PROTOCOL_VERSION_3_2, ProtocolVersion};
+use anydb_pg_proto::{PROTOCOL_VERSION_3, PROTOCOL_VERSION_3_2, ProtocolVersion, StartupParam};
+use hio_conn::TlsMode;
 use hipstr::LocalHipStr;
 
 use crate::error::{Error, Result};

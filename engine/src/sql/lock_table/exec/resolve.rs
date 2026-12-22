@@ -59,7 +59,7 @@ pub(in crate::sql) fn node_list_parts(arena: &AstArena<'_>, list: NodeList) -> V
 }
 
 /// Resolves one relation reference against the session search path.
-pub(super) fn resolve_lock_table<B: KvClient>(
+pub(super) fn resolve_lock_table<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   parts: &[String],
@@ -125,7 +125,7 @@ fn lock_schema_id_li(
     .collect()
 }
 
-pub(super) fn resolve_materialized_view_table<B: KvClient>(
+pub(super) fn resolve_materialized_view_table<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   parts: &[String],
@@ -153,7 +153,7 @@ pub(super) fn resolve_materialized_view_table<B: KvClient>(
   ))
 }
 
-pub(super) fn resolve_index_table_li<B: KvClient>(
+pub(super) fn resolve_index_table_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   parts: &[String],
@@ -271,7 +271,7 @@ pub(super) fn resolve_index_table_li<B: KvClient>(
 }
 
 /// Checks whether the caller holds any privilege permitting `mode` on `table`.
-pub(super) fn check_lock_privilege<B: KvClient>(
+pub(super) fn check_lock_privilege<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: Option<&EmbedCatalog>,

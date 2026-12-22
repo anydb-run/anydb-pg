@@ -5,7 +5,8 @@ use std::{io::ErrorKind, rc::Rc, time::Duration};
 use anydb_net::{CancelHub, Shutdown};
 use anydb_pg_proto::FeMessage;
 use anydb_pg_server::{CancelCfg, Listener, Server};
-use hio::{sync::Notify, time::sleep};
+use hio_exec::sleep;
+use hio_sync::Notify;
 use support::{
   PASSWORD, USER,
   auth::MockAuth,

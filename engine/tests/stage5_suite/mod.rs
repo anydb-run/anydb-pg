@@ -251,7 +251,7 @@ fn transition_spill_writes_disk_segment() -> TestResult {
 fn dml_transition_spill_replays_in_statement_trigger() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let mut te = TestEngine::new_cfg(false, 1).await?;
+    let mut te = TestEngine::new_cfg(1).await?;
     exec_ok(
       &mut te.session,
       "CREATE TABLE spill_src (id int8 PRIMARY KEY)",

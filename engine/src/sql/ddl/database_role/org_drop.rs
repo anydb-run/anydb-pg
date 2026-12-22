@@ -1,9 +1,10 @@
 //! `DROP ORG` and the shared per-database physical teardown.
 
 use anydb_base::{DatabaseId, EngineKind, OrgId};
-use anydb_kv::{KvClient, PdClient};
+use anydb_engine_spi::OrgDestroySpi;
+use anydb_kv_spi::KvStore;
 use anydb_org::{
-  OrgDestroySpi, has_org_destroy_handler, register_org_destroy_handler, unregister_org_destroy_hook,
+  has_org_destroy_handler, register_org_destroy_handler, unregister_org_destroy_hook,
 };
 use anydb_usage::{HOUR_MS, UsageCtx, UsageTarget};
 
@@ -21,7 +22,7 @@ const DB_RETIRE_TABLE_BATCH: usize = 8;
 /// An org is a cluster-wide object, so only a cluster superuser may drop it.
 /// Every database is torn down with the same path as `DROP DATABASE`, then the
 /// org control-plane rows are deleted in one transaction.
-pub(crate) async fn exec_drop_org<B: KvClient>(
+pub(crate) async fn exec_drop_org<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   arena: &AstArena<'_>,
@@ -142,7 +143,7 @@ impl OrgDestroySpi for DirectPgOrgDestroy {
 ///
 /// The caller owns the session checks and the drop fence, so an org-wide drop
 /// can reuse the exact per-database teardown of `DROP DATABASE`.
-pub(crate) async fn drop_database_by_id<B: KvClient>(
+pub(crate) async fn drop_database_by_id<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   db_id: DatabaseId,
@@ -214,14 +215,6 @@ pub(crate) async fn drop_database_by_id<B: KvClient>(
       .enqueue_phys_extent_li(auth.org_id, &meta.phys_extent_li, budget)
       .await
       .map_err(|err| engine_diag(err.into()))?;
-    if meta.phys_extent_li.len() >= 2
-      && let Some(pd) = engine.runtime.gc.as_deref()
-    {
-      let group_id = PdClient::database_affinity_group_id(auth.org_id.get(), db_id.get());
-      if let Err(err) = pd.delete_affinity_group(&group_id, true, budget).await {
-        log::warn!("affinity group {group_id} stayed after database drop: {err}");
-      }
-    }
   }
   let drop_ts = engine
     .catalog
@@ -238,7 +231,7 @@ pub(crate) async fn drop_database_by_id<B: KvClient>(
 }
 
 /// Drops one table together with all partition descendants of its tree.
-async fn drop_table_tree<B: KvClient>(
+async fn drop_table_tree<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
@@ -306,7 +299,7 @@ fn retire_session_identity(org_id: OrgId) -> SessionIdentity {
   }
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Freezes one retiring PostgreSQL generation and drains its live sessions.
   pub async fn prepare_database_retire(
     &self,
@@ -321,7 +314,7 @@ impl<B: KvClient> EngineCtx<B> {
     terminate_db_session_li(self, org_id, db_id, budget).await;
     drain_db_session_li(self, org_id, db_id, budget).await;
     self.flush_local_usage();
-    let now_ts = self.kv_backend().tso().await.map_err(store_diag)?;
+    let now_ts = self.store.tso.tso().await.map_err(store_diag)?;
     retire_database_usage(self, org_id, db_id, now_ts, budget).await?;
     Ok(())
   }
@@ -412,7 +405,7 @@ impl<B: KvClient> EngineCtx<B> {
 }
 
 /// Retires one database's materialized summary and owner/org space in O(1).
-async fn retire_database_usage<B: KvClient>(
+async fn retire_database_usage<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -420,7 +413,7 @@ async fn retire_database_usage<B: KvClient>(
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let at_ts = if at_ts == 0 {
-    engine.kv_backend().tso().await.map_err(store_diag)?
+    engine.store.tso.tso().await.map_err(store_diag)?
   } else {
     at_ts
   };

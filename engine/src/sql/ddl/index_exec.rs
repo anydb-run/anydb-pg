@@ -6,9 +6,7 @@
 
 use anydb_base::{RawUsageDelta, UserId};
 use anydb_ddl::{DdlExecutor, SafePointReq};
-use anydb_kv::{
-  GcBarrier, GcPd, GcState, KvClient, KvError, KvResult, PdClient, TxnSafePointAdvance,
-};
+use anydb_kv_spi::KvStore;
 
 use super::{
   alter_col::flush_alter_table_ext,
@@ -20,7 +18,7 @@ use super::{
 use crate::tier2::HnswGraphConn;
 
 /// Evicts one early GIN/HNSW registration when the build fails.
-struct FamilyRegistrationGuard<'a, B: KvClient> {
+struct FamilyRegistrationGuard<'a, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   table_id: u64,
   index_name: &'a str,
@@ -29,7 +27,7 @@ struct FamilyRegistrationGuard<'a, B: KvClient> {
   armed: bool,
 }
 
-impl<B: KvClient> Drop for FamilyRegistrationGuard<'_, B> {
+impl<B: KvStore + Clone + 'static> Drop for FamilyRegistrationGuard<'_, B> {
   fn drop(&mut self) {
     if !self.armed {
       return;
@@ -48,71 +46,8 @@ impl<B: KvClient> Drop for FamilyRegistrationGuard<'_, B> {
   }
 }
 
-/// PD control plane of one online index build.
-///
-/// Every online backfill must be protected by a live GC barrier. A node that
-/// reaches this path without a configured PD control plane is rejected instead
-/// of treating missing history protection as success.
-pub(super) struct EnginePd<'a> {
-  pd: Option<&'a PdClient>,
-}
-
-impl<B: KvClient> EngineCtx<B> {
-  /// PD handle protecting history while this core backfills an index.
-  pub(super) fn index_pd(&self) -> EnginePd<'_> {
-    EnginePd {
-      pd: self.runtime.gc.as_deref(),
-    }
-  }
-}
-
-impl EnginePd<'_> {
-  fn require(&self) -> KvResult<&PdClient> {
-    self.pd.ok_or(KvError::RegionError(
-      "PD GC control plane is not configured",
-    ))
-  }
-}
-
-impl GcPd for EnginePd<'_> {
-  async fn get_gc_state(&self, keyspace_id: u32) -> KvResult<GcState> {
-    self.require()?.get_gc_state(keyspace_id).await
-  }
-
-  async fn advance_txn_safe_point(
-    &self,
-    keyspace_id: u32,
-    target: u64,
-  ) -> KvResult<TxnSafePointAdvance> {
-    self
-      .require()?
-      .advance_txn_safe_point(keyspace_id, target)
-      .await
-  }
-
-  async fn set_gc_barrier(
-    &self,
-    keyspace_id: u32,
-    barrier_id: &str,
-    barrier_ts: u64,
-    ttl_second: i64,
-  ) -> KvResult<GcBarrier> {
-    self
-      .require()?
-      .set_gc_barrier(keyspace_id, barrier_id, barrier_ts, ttl_second)
-      .await
-  }
-
-  async fn delete_gc_barrier(&self, keyspace_id: u32, barrier_id: &str) -> KvResult<()> {
-    self
-      .require()?
-      .delete_gc_barrier(keyspace_id, barrier_id)
-      .await
-  }
-}
-
 /// Inputs of one `CREATE INDEX` executor run.
-pub(super) struct IndexExecReq<'a, B: KvClient> {
+pub(super) struct IndexExecReq<'a, B: KvStore + Clone + 'static> {
   pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
   pub(super) budget: TimeoutBudget,
@@ -132,7 +67,7 @@ pub(super) struct IndexExecReq<'a, B: KvClient> {
 
 /// Builds one index through the online DDL executor and publishes its
 /// family-specific Tier-2 state.
-pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgResult<()> {
+pub(super) async fn run_index_exec<B: KvStore + Clone + 'static>(req: IndexExecReq<'_, B>) -> PgResult<()> {
   let IndexExecReq {
     engine,
     auth,
@@ -377,7 +312,7 @@ pub(super) async fn run_index_exec<B: KvClient>(req: IndexExecReq<'_, B>) -> PgR
 }
 
 /// One executor build bound to a target descriptor.
-struct BuildReq<'a, B: KvClient> {
+struct BuildReq<'a, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   auth: &'a SessionIdentity,
   executor: &'a DdlExecutor<B>,
@@ -391,7 +326,7 @@ struct BuildReq<'a, B: KvClient> {
 }
 
 /// Builds one index on one target descriptor.
-async fn build_one<B: KvClient>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::CreateIndexReport> {
+async fn build_one<B: KvStore + Clone + 'static>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::CreateIndexReport> {
   let BuildReq {
     engine,
     auth,
@@ -404,7 +339,7 @@ async fn build_one<B: KvClient>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::Cre
     hnsw_target,
     is_gin,
   } = req;
-  let pd = engine.index_pd();
+  let safe_point = engine.runtime.safe_point.as_ref();
   let usage_log = Rc::new(RefCell::new(Vec::new()));
   let build = if is_gin {
     let alloc = gin_alloc.ok_or_else(|| {
@@ -422,7 +357,7 @@ async fn build_one<B: KvClient>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::Cre
         handle_col(meta),
         1_024,
         SafePointReq {
-          pd: &pd,
+          safe_point,
           req: IndexBuildReq {
             call,
             gin: &mut host,
@@ -436,7 +371,7 @@ async fn build_one<B: KvClient>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::Cre
         meta,
         index,
         SafePointReq {
-          pd: &pd,
+          safe_point,
           req: HnswBuildCall { call, target },
         },
         &usage_log,
@@ -449,7 +384,10 @@ async fn build_one<B: KvClient>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::Cre
         index,
         handle_col(meta),
         1_024,
-        SafePointReq { pd: &pd, req: call },
+        SafePointReq {
+          safe_point,
+          req: call,
+        },
       )
       .await
   };
@@ -482,7 +420,7 @@ async fn build_one<B: KvClient>(req: BuildReq<'_, B>) -> PgResult<anydb_ddl::Cre
 }
 
 /// Records committed HNSW graph deltas from a failed or shrunk build.
-fn record_hnsw_usage_entries<B: KvClient>(
+fn record_hnsw_usage_entries<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   usage_li: Vec<(i64, u64)>,

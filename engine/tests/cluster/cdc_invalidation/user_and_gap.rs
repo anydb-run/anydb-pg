@@ -4,9 +4,9 @@ use super::*;
 fn cdc_poll_gap_fences_old_sessions_until_the_feed_recovers() -> TestResult {
   rt()?.block_on(async {
     let cfg = AnyDbConfig::default();
-    let (engine, cluster) = support::engine_parts(&cfg)?;
+    let (engine, _cluster) = support::engine_parts(&cfg)?;
     let mut instance = AnyDbBuilder::new(cfg)
-      .build_with_engine::<_, FlakyFeed, _>(engine, Tso::ZERO, Rc::new(cluster))
+      .build_with_engine::<_, FlakyFeed>(engine, Tso::ZERO)
       .await?;
     for _ in 0..8 {
       instance.infra_tick().await?;
@@ -190,27 +190,36 @@ fn disabled_user_rejects_queries_after_org_invalidation_only() -> TestResult {
 #[test]
 fn dual_keyspace_sys_autoid_change_invalidates_peer_cache() -> TestResult {
   rt()?.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.add_keyspace("pg");
-    let sys = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let pg = MockTiKvClient::new(cluster.clone(), cluster.codec("pg")?);
+    let cluster = MockKvCluster::new();
+    let sys_ks = cluster.register_keyspace("anydb")?;
+    let pg_ks = cluster.register_keyspace("pg")?;
+    let sys = cluster.scoped(sys_ks.clone());
+    let pg = cluster.scoped(pg_ks.clone());
     let cfg = AnyDbConfig::default();
-    let engine = support::MockEngine::from_backends(pg, sys, &cfg)?;
+    let engine = support::MockEngine::from_backends_with_keyspace(
+      pg,
+      pg_ks.clone(),
+      sys,
+      sys_ks.clone(),
+      &cfg,
+    )?;
     let cluster_b = cluster.clone();
     let mut instance: support::MockInstance = AnyDbBuilder::new(cfg.clone())
-      .build_with_engine(engine, Tso::ZERO, Rc::new(cluster))
+      .build_with_engine(engine, Tso::ZERO)
       .await?;
     let budget = TimeoutBudget::empty();
     let _ = drain_after_commit(&mut instance).await?;
-    let sys_b = MockTiKvClient::new(cluster_b.clone(), cluster_b.codec("anydb")?);
-    let pg_b = MockTiKvClient::new(cluster_b.clone(), cluster_b.codec("pg")?);
-    let node_b = Rc::new(support::MockEngine::from_backends(
+    let sys_b = cluster_b.scoped(sys_ks.clone());
+    let pg_b = cluster_b.scoped(pg_ks.clone());
+    let node_b = Rc::new(support::MockEngine::from_backends_with_keyspace(
       pg_b,
+      pg_ks,
       sys_b.clone(),
+      sys_ks,
       &cfg,
     )?);
     let key = AutoIdKey::column(1, 2, 3, 4);
-    let store = TiKvAutoIdStore::new(sys_b);
+    let store = KvAutoIdStore::new(sys_b);
     store.rebase(key, 1000, i64::MAX, budget).await?;
     let _ = drain_after_commit(&mut instance).await?;
     let first = node_b

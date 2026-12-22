@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use anydb_base::TimeoutCeiling;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
 use anydb_runtime::AnyDbConfig;
 use auth::login;
@@ -16,7 +16,7 @@ use crate::{auth, pl_sql, support};
 
 type TestResult = Result<(), String>;
 
-async fn session(org: &str) -> Result<EmbedSqlSession<MockTiKvClient>, String> {
+async fn session(org: &str) -> Result<EmbedSqlSession<ScopedMemKvStore>, String> {
   let engine =
     Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|err| err.to_string())?);
   engine

@@ -4,7 +4,7 @@ use super::*;
 fn r10a11_admin_sql_txn_readonly_extended_and_dml_semantics() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let (engine, _pg_client, store) = admin_provision_engine(&cluster)?;
     let (plat_org, plat_db, plat_root) = engine
       .seed(DEFAULT_ORG, "sys_db", "plat_root", TimeoutCeiling::default())
@@ -253,7 +253,7 @@ fn r10a11_admin_sql_txn_readonly_extended_and_dml_semantics() -> TestResult {
 fn r10a11_admin_write_invalidates_org_caches() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let (engine, _pg_client, store) = admin_provision_engine(&cluster)?;
     let (plat_org, plat_db, plat_root) = engine
       .seed(DEFAULT_ORG, "sys_db", "plat_root", TimeoutCeiling::default())

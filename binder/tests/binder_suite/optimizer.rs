@@ -10,7 +10,7 @@ use anydb_plan::{
   Error, PlanIr, PlanNode, SchemaSnapshot,
   ir::{IndexScanNode, ScanNode},
   opt::{
-    LocalExec, SplitterCtx, TiKvExec, TiKvPushdownSplitter, analyze_aggregate,
+    LocalExec, PushdownSplitter, ScanPushdown, SplitterCtx, analyze_aggregate,
     detect_partition_top_n, normalize,
   },
 };
@@ -52,12 +52,12 @@ fn table_scan_exec_carries_primary_columns() -> Result<(), Error> {
   let plan = bind(&schema, "SELECT id FROM shared")?;
   let reference = plan.as_ref();
   let split =
-    TiKvPushdownSplitter::<PgDialect>::new(reference, SplitterCtx::default()).split(plan.root())?;
+    PushdownSplitter::<PgDialect>::new(reference, SplitterCtx::default()).split(plan.root())?;
   let scan = split
     .exec_li
     .iter()
     .find_map(|exec| match exec {
-      TiKvExec::TableScan {
+      ScanPushdown::TableScan {
         primary_col_id_li, ..
       } => Some(primary_col_id_li),
       _ => None,
@@ -69,7 +69,7 @@ fn table_scan_exec_carries_primary_columns() -> Result<(), Error> {
 }
 
 #[test]
-fn projectless_table_scan_reports_output_offset() -> Result<(), Error> {
+fn projectless_table_scan_keeps_scan_node() -> Result<(), Error> {
   let mut plan = PlanIr::new();
   let node = plan.push_node(PlanNode::Scan(Box::new(ScanNode {
     table_id: TableId::new(1),
@@ -82,15 +82,16 @@ fn projectless_table_scan_reports_output_offset() -> Result<(), Error> {
     order_li: Vec::new(),
   })))?;
   let plan = plan.with_root(node);
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
-    .split(plan.root())?;
-  assert_eq!(split.output_offset_li, vec![0, 1, 2]);
+  let split =
+    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  assert_eq!(split.scan_plan_id, Some(node));
+  assert!(split.has_exec(|exec| matches!(exec, ScanPushdown::TableScan { desc: false, .. })));
   assert!(split.primary_col_id_li.is_empty());
   Ok(())
 }
 
 #[test]
-fn projectless_index_scan_reports_handle_and_offset() -> Result<(), Error> {
+fn projectless_index_scan_reports_handle_and_index() -> Result<(), Error> {
   let mut plan = PlanIr::new();
   let node = plan.push_node(PlanNode::IndexScan(Box::new(IndexScanNode {
     table_id: TableId::new(1),
@@ -105,20 +106,22 @@ fn projectless_index_scan_reports_handle_and_offset() -> Result<(), Error> {
     order_li: Vec::new(),
   })))?;
   let plan = plan.with_root(node);
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
-    .split(plan.root())?;
-  assert_eq!(split.output_offset_li, vec![0, 1]);
+  let split =
+    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  assert_eq!(split.scan_plan_id, Some(node));
   let index = split
     .exec_li
     .iter()
     .find_map(|exec| match exec {
-      TiKvExec::IndexScan {
-        primary_col_id_len, ..
-      } => Some(*primary_col_id_len),
+      ScanPushdown::IndexScan {
+        primary_col_id_len,
+        index_id,
+        ..
+      } => Some((*index_id, *primary_col_id_len)),
       _ => None,
     })
     .ok_or(Error::InvalidPlan("missing index scan"))?;
-  assert_eq!(index, 1);
+  assert_eq!(index, (IndexId::new(1), 1));
   Ok(())
 }
 
@@ -149,8 +152,8 @@ fn include_index_routes_to_local_kv_scan() -> Result<(), Error> {
     index_meta: Some(meta),
     ..SplitterCtx::default()
   };
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root())?;
-  assert!(!split.has_exec(|exec| matches!(exec, TiKvExec::IndexScan { .. })));
+  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root())?;
+  assert!(!split.has_exec(|exec| matches!(exec, ScanPushdown::IndexScan { .. })));
   assert!(split.has_local(|local| matches!(local, LocalExec::KvScan)));
   Ok(())
 }
@@ -172,18 +175,20 @@ fn index_without_include_pushes_index_scan() -> Result<(), Error> {
   })))?;
   let plan = plan.with_root(node);
   let ctx = SplitterCtx::default();
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root())?;
+  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root())?;
   let index = split
     .exec_li
     .iter()
     .find_map(|exec| match exec {
-      TiKvExec::IndexScan {
-        primary_col_id_len, ..
-      } => Some(*primary_col_id_len),
+      ScanPushdown::IndexScan {
+        primary_col_id_len,
+        index_id,
+        ..
+      } => Some((*index_id, *primary_col_id_len)),
       _ => None,
     })
     .ok_or(Error::InvalidPlan("missing index scan"))?;
-  assert_eq!(index, 1);
+  assert_eq!(index, (IndexId::new(1), 1));
   Ok(())
 }
 
@@ -201,9 +206,9 @@ fn integer_avg_pushes_with_an_exact_decimal_partial_state() -> Result<(), Error>
   assert!(analysis.pushable);
   assert!(analysis.partial.is_some());
 
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
-    .split(plan.root())?;
-  assert!(split.has_exec(|exec| matches!(exec, TiKvExec::PartialAgg { .. })));
+  let split =
+    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
+  assert!(split.has_exec(|exec| matches!(exec, ScanPushdown::PartialAgg { .. })));
   Ok(())
 }
 
@@ -291,12 +296,12 @@ fn partition_top_n_disables_paging_and_keeps_stage_two() -> Result<(), Error> {
     ],
     ..SplitterCtx::default()
   };
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root())?;
+  let split = PushdownSplitter::<PgDialect>::new(plan.as_ref(), ctx).split(plan.root())?;
   let pushed = split
     .exec_li
     .iter()
     .find_map(|exec| match exec {
-      TiKvExec::TopN {
+      ScanPushdown::TopN {
         partition_by_li,
         paging_size,
         ..
@@ -319,13 +324,13 @@ fn vector_top_n_pushes_without_paging() -> Result<(), Error> {
     &schema,
     "SELECT id FROM plain ORDER BY emb <-> emb ASC NULLS FIRST LIMIT 5",
   )?;
-  let split = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default())
-    .split(plan.root())?;
+  let split =
+    PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default()).split(plan.root())?;
   let topn = split
     .exec_li
     .iter()
     .find_map(|exec| match exec {
-      TiKvExec::TopN {
+      ScanPushdown::TopN {
         vector_metric,
         paging_size,
         ..

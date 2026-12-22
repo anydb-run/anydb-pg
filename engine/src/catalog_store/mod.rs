@@ -23,7 +23,7 @@ use anydb_catalog::{
   Catalog, CatalogNameKind, DatabaseMeta, EnumTypeMeta, MetaKind, MetaObject, MetaObjectKey,
   table_scoped_name,
 };
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_plan::{PolicyMeta, SchemaMeta, rls::RlsPolicy};
 use anydb_runtime::Result;
 use anydb_trigger::TriggerMeta;
@@ -175,7 +175,7 @@ pub(crate) fn meta_obj(key: MetaKey, name: &str, pg_oid: u32, payload: Vec<u8>) 
   }
 }
 
-pub(crate) async fn persist_schema_row<B: KvClient>(
+pub(crate) async fn persist_schema_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   schema: &SchemaMeta,
@@ -186,7 +186,7 @@ pub(crate) async fn persist_schema_row<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn persist_view_row<B: KvClient>(
+pub(crate) async fn persist_view_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -208,7 +208,7 @@ pub(crate) async fn persist_view_row<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn delete_view_row<B: KvClient>(
+pub(crate) async fn delete_view_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -222,7 +222,7 @@ pub(crate) async fn delete_view_row<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn persist_sequence_row<B: KvClient>(
+pub(crate) async fn persist_sequence_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -249,7 +249,7 @@ pub(crate) fn decode_sequence_entry(obj: &MetaObject) -> Result<SequenceEntry> {
   decode_seq_entry(obj)
 }
 
-pub(crate) async fn delete_sequence_row<B: KvClient>(
+pub(crate) async fn delete_sequence_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -263,7 +263,7 @@ pub(crate) async fn delete_sequence_row<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn persist_enum_row<B: KvClient>(
+pub(crate) async fn persist_enum_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -285,7 +285,7 @@ pub(crate) async fn persist_enum_row<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn delete_enum_row<B: KvClient>(
+pub(crate) async fn delete_enum_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -299,7 +299,7 @@ pub(crate) async fn delete_enum_row<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn persist_policy_row<B: KvClient>(
+pub(crate) async fn persist_policy_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   key: MetaKey,
   policy: &PolicyMeta,
@@ -325,7 +325,7 @@ pub(crate) async fn persist_policy_row<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn delete_policy_row<B: KvClient>(
+pub(crate) async fn delete_policy_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   scope: (OrgId, DatabaseId, SchemaId),
   table_id: u64,
@@ -344,7 +344,7 @@ pub(crate) async fn delete_policy_row<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn persist_trigger_row<B: KvClient>(
+pub(crate) async fn persist_trigger_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   key: MetaKey,
   table_id: u64,
@@ -370,7 +370,7 @@ pub(crate) async fn persist_trigger_row<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn delete_trigger_row<B: KvClient>(
+pub(crate) async fn delete_trigger_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   scope: (OrgId, DatabaseId, SchemaId),
   table_id: u64,
@@ -389,7 +389,7 @@ pub(crate) async fn delete_trigger_row<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn persist_publication_row<B: KvClient>(
+pub(crate) async fn persist_publication_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -411,7 +411,7 @@ pub(crate) async fn persist_publication_row<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn delete_publication_row<B: KvClient>(
+pub(crate) async fn delete_publication_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -424,7 +424,7 @@ pub(crate) async fn delete_publication_row<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn persist_subscription_row<B: KvClient>(
+pub(crate) async fn persist_subscription_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -446,7 +446,7 @@ pub(crate) async fn persist_subscription_row<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn delete_subscription_row<B: KvClient>(
+pub(crate) async fn delete_subscription_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -460,7 +460,7 @@ pub(crate) async fn delete_subscription_row<B: KvClient>(
 }
 
 /// Looks up one table-scoped policy object id via O(1) `SYS_META_NAME` point read.
-pub(crate) async fn live_policy_id<B: KvClient>(
+pub(crate) async fn live_policy_id<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   scope: (OrgId, DatabaseId, SchemaId),
   table_id: u64,
@@ -482,7 +482,7 @@ pub(crate) async fn live_policy_id<B: KvClient>(
 }
 
 /// Looks up one table-scoped trigger object id via O(1) `SYS_META_NAME` point read.
-pub(crate) async fn live_trigger_id<B: KvClient>(
+pub(crate) async fn live_trigger_id<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   scope: (OrgId, DatabaseId, SchemaId),
   table_id: u64,
@@ -507,7 +507,7 @@ pub(crate) async fn live_trigger_id<B: KvClient>(
 }
 
 /// Looks up one installed extension anywhere in one database via O(1) `SYS_META_NAME` point read.
-pub(crate) async fn live_extension_record<B: KvClient>(
+pub(crate) async fn live_extension_record<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -527,7 +527,7 @@ pub(crate) async fn live_extension_record<B: KvClient>(
 }
 
 /// Looks up one C function object id in one schema via O(1) `SYS_META_NAME` point read.
-pub(crate) async fn live_c_func_id<B: KvClient>(
+pub(crate) async fn live_c_func_id<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -553,7 +553,7 @@ pub(crate) async fn live_c_func_id<B: KvClient>(
 }
 
 /// Looks up `(object_id, owner_role_id)` of a routine signature via O(1) `SYS_META_NAME` point read.
-pub(crate) async fn live_routine_info<B: KvClient>(
+pub(crate) async fn live_routine_info<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -599,7 +599,7 @@ pub(crate) fn extension_object(
   )
 }
 
-pub(crate) async fn persist_extension_row<B: KvClient>(
+pub(crate) async fn persist_extension_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   obj: &MetaObject,
   budget: TimeoutBudget,
@@ -610,7 +610,7 @@ pub(crate) async fn persist_extension_row<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn persist_c_func_row<B: KvClient>(
+pub(crate) async fn persist_c_func_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   key: MetaKey,
   cf: &PersistedCFunc,
@@ -643,7 +643,7 @@ pub(crate) fn routine_object(
   )
 }
 
-pub(crate) async fn persist_routine_row<B: KvClient>(
+pub(crate) async fn persist_routine_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   obj: &MetaObject,
   sig_text: &str,
@@ -655,7 +655,7 @@ pub(crate) async fn persist_routine_row<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn delete_ext_row<B: KvClient>(
+pub(crate) async fn delete_ext_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -673,7 +673,7 @@ pub(crate) async fn delete_ext_row<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn delete_routine_row<B: KvClient>(
+pub(crate) async fn delete_routine_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -692,7 +692,7 @@ pub(crate) async fn delete_routine_row<B: KvClient>(
   Ok(())
 }
 
-pub(crate) async fn delete_c_func_row<B: KvClient>(
+pub(crate) async fn delete_c_func_row<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,

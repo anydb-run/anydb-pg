@@ -17,7 +17,7 @@ members = [
 
 [workspace.package]
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.100.1"
 license = "MulanPSL-2.0"
 repository = "https://atomgit.com/anydb/anydb-pg"
 homepage = "https://anydb.run"
@@ -138,17 +138,13 @@ version = "0.1.2"
 path = "../../core/int"
 version = "0.1.0"
 
-[workspace.dependencies.anydb_kv]
-path = "../../kv/tikv"
-version = "0.1.3"
-
 [workspace.dependencies.anydb_kv_mock]
 path = "../../dev/kv_mock"
 version = "0.1.0"
 
-[workspace.dependencies.anydb_kv_proto]
-path = "../../kv/proto"
-version = "0.1.2"
+[workspace.dependencies.anydb_kv_spi]
+path = "../../kv/spi"
+version = "0.1.0"
 
 [workspace.dependencies.anydb_net]
 path = "../../net"
@@ -228,10 +224,10 @@ version = "1.0.15"
 version = "0.4.4"
 
 [workspace.dependencies.hio]
-version = "0.2.2"
+version = "0.2.3"
 
 [workspace.dependencies.hio_buf]
-version = "0.2.1"
+version = "0.2.2"
 
 [workspace.dependencies.hio_cert]
 version = "0.2.1"
@@ -243,7 +239,7 @@ version = "0.2.1"
 version = "0.2.1"
 
 [workspace.dependencies.hio_sync]
-version = "0.2.0"
+version = "0.2.1"
 
 [workspace.dependencies.hio_tls]
 version = "0.2.0"

@@ -4,32 +4,30 @@ use core::cell::Cell;
 use std::{error, rc::Rc};
 
 use anydb_base::{
-  DatabaseId, EngineKind, KeyspaceId, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
-  now_us,
+  DatabaseId, EngineKind, KeyspaceCodec, KeyspaceId, OrgId, RoleId, RoleScope, TimeoutBudget,
+  TimeoutCeiling, now_us,
 };
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use anydb_usage::{
   HOUR_MS, UsageStore, UsageTarget, channel_pair, decode_raw_delta, decode_raw_hourly_key,
   raw_hour_range,
 };
-use hio::{MockRuntime, time::try_set_wall_clock_us};
+use hio::MockRuntime;
+use hio_exec::try_set_wall_clock_us;
 use hio_sync::AbortSource;
 use hipstr::LocalHipStr;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn test_engine() -> Rc<EngineCtx<MockTiKvClient>> {
-  let cluster = MockCluster::new();
+fn test_engine() -> Rc<EngineCtx<ScopedMemKvStore>> {
+  let cluster = MockKvCluster::new();
   let keyspace = KeyspaceCodec::new(KeyspaceId::new(1).expect("keyspace id"), "r36p28");
-  let engine = EngineCtx::from_backend(
-    MockTiKvClient::new(cluster, keyspace),
-    &AnyDbConfig::default(),
-  )
-  .expect("test engine");
+  let store = cluster.scoped(keyspace.clone());
+  let engine = EngineCtx::from_backend_with_keyspace(store, keyspace, &AnyDbConfig::default())
+    .expect("engine");
   Rc::new(engine)
 }
 
@@ -70,7 +68,7 @@ thread_local! {
   static READ_ROWS: Cell<u64> = const { Cell::new(0) };
 }
 
-fn take_rows(_: &MockTiKvClient) -> u64 {
+fn take_rows(_: &ScopedMemKvStore) -> u64 {
   READ_ROWS.with(|rows| rows.replace(0))
 }
 
@@ -78,19 +76,17 @@ fn take_rows(_: &MockTiKvClient) -> u64 {
 fn read_rows_and_bytes_use_the_same_statement_hour() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let sys_codec = cluster.codec("anydb")?;
-    let pg_meta = cluster.add_keyspace("anydb_pg");
-    let raw_id = pg_meta.id.ok_or("pg keyspace id")?;
-    let pg_id = KeyspaceId::new(raw_id.min(0x00FF_FFFF))?;
-    let pg_codec = KeyspaceCodec::new(pg_id, &pg_meta.name);
-    let sys_client = MockTiKvClient::new(cluster.clone(), sys_codec);
-    let pg_client = MockTiKvClient::new(cluster.clone(), pg_codec);
+    let cluster = MockKvCluster::new();
+    let sys_codec = cluster.register_keyspace("anydb")?;
+    let pg_codec = cluster.register_keyspace("anydb_pg")?;
+    let sys_client = cluster.scoped(sys_codec.clone());
+    let pg_client = cluster.scoped(pg_codec.clone());
     let cfg = AnyDbConfig {
       keyspace: String::from("anydb_pg"),
       ..AnyDbConfig::default()
     };
-    let mut engine = EngineCtx::from_backends(pg_client, sys_client, &cfg)?;
+    let mut engine =
+      EngineCtx::from_backends_with_keyspace(pg_client, pg_codec, sys_client, sys_codec, &cfg)?;
     engine.set_read_row_take_fn_for_test(take_rows);
     let engine = Rc::new(engine);
     let (sender, receiver) = channel_pair(8);
@@ -104,10 +100,7 @@ fn read_rows_and_bytes_use_the_same_statement_hour() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let mut sess = EmbedSqlSession::new(
-      Rc::clone(&engine),
-      auth_lookup(org, db, root).identity,
-    );
+    let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, root).identity);
     let saved_us = u64::try_from(now_us()).unwrap_or(0);
     let hour_a = 1_000_u64;
     let hour_b = 1_001_u64;

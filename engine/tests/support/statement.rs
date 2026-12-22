@@ -5,8 +5,8 @@ use anydb_pg_proto::ExecOutput;
 include!("execute.rs");
 
 /// Returns the first cell of one query as UTF-8.
-pub async fn cell_str(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+pub async fn cell_str<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   query: &str,
 ) -> Result<Option<String>, String> {
   let abort = AbortSource::new();

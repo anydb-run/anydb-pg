@@ -4,9 +4,9 @@
 //! block and patches each length field in place, so an outbound response is
 //! never staged in a scratch vector first.
 
-use anydb_net::{ManagedFrameRead, RecvBuf};
 use anydb_pg_proto::{BeMessage, WireBuf};
-use hio::buf::{AsyncReadRent, AsyncWriteRentVec};
+use hio_conn::{ManagedFrameRead, RecvBuf};
+use hio_trait::{AsyncReadRent, AsyncWriteRentVec};
 
 use super::{AUTH_TAG, Error, LEN_FIELD_LEN, PgStream, Result};
 
@@ -68,7 +68,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead> PgStream<S> {
   /// configured ceiling, and [`Error::Cancelled`] after a cancelled transfer.
   pub fn push_message(&mut self, message: &BeMessage<'_>) -> Result<()> {
     let need = message.encoded_len().map_err(Error::Proto)?;
-    let max = self.base().max_frame;
+    let max = self.cfg().max_frame;
     let (_, auth_ok) = self.tail_mut(need, |buf| {
       let start = buf.len();
       let mut sink = FrameSink { buf };

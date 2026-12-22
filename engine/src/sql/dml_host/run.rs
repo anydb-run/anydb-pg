@@ -5,11 +5,12 @@ use std::rc::Rc;
 
 use anydb_base::{IndexId, OwnedDatum};
 use anydb_exec::{
-  ConflictActionSpec, ConflictSpec, CopyFormat, DataChunk, DataRow, DeleteExec, ExecContext,
-  InsertCfg, InsertExec, MergeExec, PhysExec, Predicate, ReturningSpec, ScalarExpr, UpdateExec,
-  ValuesExec, deferred_auto_id,
+  ConflictActionSpec, ConflictSpec, DataChunk, DataRow, DeleteExec, ExecContext, InsertCfg,
+  InsertExec, MergeExec, PhysExec, Predicate, ReturningSpec, ScalarExpr, UpdateExec, ValuesExec,
+  deferred_auto_id,
 };
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
+use anydb_plan::ir::CopyFormat;
 use ihash::HashMap;
 
 use super::*;
@@ -37,7 +38,7 @@ pub(crate) struct CopyOutPayload {
 }
 
 /// One live `COPY TO STDOUT` stream and its wire header.
-pub(crate) struct CopyOutPlan<B: KvClient> {
+pub(crate) struct CopyOutPlan<B: KvStore + Clone + 'static> {
   pub payload: CopyOutPayload,
   pub stream: CopyOutStream<B>,
 }
@@ -78,7 +79,7 @@ impl Deref for CopyInPayload {
   }
 }
 
-impl<B: KvClient> Default for DmlOut<B> {
+impl<B: KvStore + Clone + 'static> Default for DmlOut<B> {
   fn default() -> Self {
     Self {
       row_li: Vec::new(),
@@ -93,7 +94,7 @@ impl<B: KvClient> Default for DmlOut<B> {
 
 /// Mutable execution inputs of one DML or `COPY` plan node.
 #[derive(Clone)]
-pub(super) struct DmlExecCtx<'a, B: KvClient> {
+pub(super) struct DmlExecCtx<'a, B: KvStore + Clone + 'static> {
   pub(super) bridge: &'a BridgeCtx<'a, B>,
   pub(super) plan: &'a PlanIr,
   /// Shared handle of `plan`, so operators bind expressions without cloning
@@ -109,7 +110,7 @@ pub(super) struct DmlExecCtx<'a, B: KvClient> {
 }
 
 /// Output of one DML or `COPY` execution.
-pub(crate) struct DmlOut<B: KvClient> {
+pub(crate) struct DmlOut<B: KvStore + Clone + 'static> {
   pub row_li: Vec<DataRow>,
   pub affected_cnt: usize,
   pub tag: String,
@@ -118,7 +119,7 @@ pub(crate) struct DmlOut<B: KvClient> {
   pub copy_in: Option<CopyInPayload>,
 }
 
-struct DmlRunReq<'a, B: KvClient> {
+struct DmlRunReq<'a, B: KvStore + Clone + 'static> {
   bridge: &'a BridgeCtx<'a, B>,
   /// Shared plan handle; `plan` borrows from it, so no copy is ever made.
   plan_rc: &'a Rc<PlanIr>,
@@ -128,7 +129,7 @@ struct DmlRunReq<'a, B: KvClient> {
 }
 
 /// Executes `INSERT`, `UPDATE`, `DELETE`, `MERGE`, or `COPY` plans.
-pub(crate) async fn run_dml<B: KvClient>(
+pub(crate) async fn run_dml<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   plan_rc: &Rc<PlanIr>,
   root: PlanId,
@@ -150,7 +151,7 @@ pub(crate) async fn run_dml<B: KvClient>(
 }
 
 /// Executes one DML plan node with materialized data-modifying CTE state.
-pub(crate) async fn run_dml_cte<B: KvClient>(
+pub(crate) async fn run_dml_cte<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   plan_rc: &Rc<PlanIr>,
   root: PlanId,
@@ -180,7 +181,7 @@ pub(crate) async fn run_dml_cte<B: KvClient>(
   .await
 }
 
-async fn run_dml_inner<B: KvClient>(
+async fn run_dml_inner<B: KvStore + Clone + 'static>(
   req: DmlRunReq<'_, B>,
   cte_state: &CteStateMap,
 ) -> PgResult<DmlOut<B>> {
@@ -288,7 +289,7 @@ pub(super) fn bound_pred(plan: &Rc<PlanIr>, expr: ExprId, slot: &SlotValue) -> P
 }
 
 /// Builds the evaluation-only execution context used by one DML operator.
-pub(super) fn exec_context<B: KvClient>(
+pub(super) fn exec_context<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   sys_host: Option<&Rc<PgQueryHost<B>>>,
 ) -> ExecContext<PgDialect, PgQueryProvider<B>, B> {
@@ -308,7 +309,7 @@ pub(super) fn exec_context<B: KvClient>(
 }
 
 /// Pulls one operator to completion through an explicit host.
-pub(super) async fn pull_exec<B: KvClient, H: anydb_exec::DmlHostSpi<B>>(
+pub(super) async fn pull_exec<B: KvStore + Clone + 'static, H: anydb_exec::DmlHostSpi<B>>(
   exec: &mut impl PullHost<B>,
   host: &mut H,
   ctx: &mut ExecContext<PgDialect, PgQueryProvider<B>, B>,
@@ -331,7 +332,7 @@ fn chunk_row_li(chunk: &DataChunk) -> Vec<DataRow> {
 }
 
 /// One operator that can be pulled with an explicit host.
-pub(super) trait PullHost<B: KvClient> {
+pub(super) trait PullHost<B: KvStore + Clone + 'static> {
   async fn pull<H: anydb_exec::DmlHostSpi<B>>(
     &mut self,
     host: &mut H,
@@ -339,7 +340,7 @@ pub(super) trait PullHost<B: KvClient> {
   ) -> anydb_exec::Result<Option<anydb_exec::DataChunk>>;
 }
 
-impl<B: KvClient> PullHost<B> for InsertExec<B> {
+impl<B: KvStore + Clone + 'static> PullHost<B> for InsertExec<B> {
   async fn pull<H: anydb_exec::DmlHostSpi<B>>(
     &mut self,
     host: &mut H,
@@ -349,7 +350,7 @@ impl<B: KvClient> PullHost<B> for InsertExec<B> {
   }
 }
 
-impl<B: KvClient> PullHost<B> for UpdateExec<B> {
+impl<B: KvStore + Clone + 'static> PullHost<B> for UpdateExec<B> {
   async fn pull<H: anydb_exec::DmlHostSpi<B>>(
     &mut self,
     host: &mut H,
@@ -359,7 +360,7 @@ impl<B: KvClient> PullHost<B> for UpdateExec<B> {
   }
 }
 
-impl<B: KvClient> PullHost<B> for DeleteExec<B> {
+impl<B: KvStore + Clone + 'static> PullHost<B> for DeleteExec<B> {
   async fn pull<H: anydb_exec::DmlHostSpi<B>>(
     &mut self,
     host: &mut H,
@@ -369,7 +370,7 @@ impl<B: KvClient> PullHost<B> for DeleteExec<B> {
   }
 }
 
-impl<B: KvClient> PullHost<B> for MergeExec<B> {
+impl<B: KvStore + Clone + 'static> PullHost<B> for MergeExec<B> {
   async fn pull<H: anydb_exec::DmlHostSpi<B>>(
     &mut self,
     host: &mut H,
@@ -380,7 +381,7 @@ impl<B: KvClient> PullHost<B> for MergeExec<B> {
 }
 
 /// Output width of one `RETURNING` projection.
-pub(super) fn returning_out_ty<B: KvClient>(
+pub(super) fn returning_out_ty<B: KvStore + Clone + 'static>(
   ctx: &DmlExecCtx<'_, B>,
   range: Range<u32>,
 ) -> PgResult<Vec<SqlType>> {
@@ -389,7 +390,7 @@ pub(super) fn returning_out_ty<B: KvClient>(
 }
 
 /// Builds a `VALUES` operator over already materialized rows.
-pub(super) fn values_exec<B: KvClient>(
+pub(super) fn values_exec<B: KvStore + Clone + 'static>(
   out_ty: Vec<SqlType>,
   row_li: Vec<DataRow>,
 ) -> Box<PhysExec<B>> {
@@ -409,7 +410,7 @@ pub(super) fn input_type_li(meta: &TableMeta, projection: &[ColId]) -> Vec<SqlTy
 }
 
 /// Builds the `RETURNING` projection of one statement.
-pub(super) fn returning_spec<B: KvClient>(
+pub(super) fn returning_spec<B: KvStore + Clone + 'static>(
   ctx: &DmlExecCtx<'_, B>,
   plan: &Rc<PlanIr>,
   range: Range<u32>,
@@ -432,7 +433,7 @@ pub(super) fn returning_spec<B: KvClient>(
 /// Builds the `ON CONFLICT` specification of one insert plan.
 type ConflictParts = (ConflictSpec, Vec<ColId>, Vec<IndexId>);
 
-fn conflict_spec<B: KvClient>(
+fn conflict_spec<B: KvStore + Clone + 'static>(
   ctx: &DmlExecCtx<'_, B>,
   plan: &Rc<PlanIr>,
   full: &[ColId],
@@ -482,7 +483,7 @@ fn conflict_spec<B: KvClient>(
 }
 
 /// Builds the deferred identity descriptor of one table.
-pub(super) fn deferred_identity<B: KvClient>(
+pub(super) fn deferred_identity<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
   full: &[ColId],
@@ -512,7 +513,7 @@ pub(super) fn deferred_identity<B: KvClient>(
 }
 
 /// Reserves `cnt` synthetic row handles for a primary-key-less write.
-pub(super) async fn reserve_row_id_li<B: KvClient>(
+pub(super) async fn reserve_row_id_li<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
   cnt: usize,

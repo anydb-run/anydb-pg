@@ -5,13 +5,14 @@
 use std::error;
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, SqlType, TimeoutBudget};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_engine_spi::PluginScope;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx,
   plugin_host::{EmbedPluginHost, PersistedCFunc, PersistedExtension},
 };
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_plugin_spi::{PluginRegistry, PluginScope};
+use anydb_plugin_spi::PluginRegistry;
 use ddl::new_session;
 use ddl_error::run_err;
 use hio::MockRuntime;
@@ -22,7 +23,7 @@ use crate::{ddl, ddl_error};
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn run(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   text: &str,
 ) -> Result<(), Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -55,7 +56,7 @@ fn unknown_declared_type_is_rejected_and_catalog_types_resolve() -> TestResult {
 }
 
 fn column_of(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org: OrgId,
   db: DatabaseId,
   table: &str,

@@ -5,9 +5,8 @@ mod role_fixture;
 
 use core::slice;
 
-use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlArray, SqlType};
+use anydb_base::{DatabaseId, OidMap, OrgId, OwnedDatum, RoleId, SchemaId, SqlArray, SqlType};
 use anydb_pg_binder::SchemaSnapshotExt;
-use anydb_pg_err::OidMap;
 use anydb_pg_sysview::{
   AclExplodeRow, DefaultAclMeta, Lookup, MetaSource, PRIV_INSERT, PRIV_SELECT, PRIV_UPDATE,
   SessionAuth, SnapshotSource, SysContext, VirtualSysTableScan, eval_aclexplode, proc_by_name,

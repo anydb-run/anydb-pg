@@ -80,7 +80,7 @@ pub(super) fn session_stack(tier2_id: u64) -> Rc<StackGuard> {
 }
 
 /// Reads the session replication role carried by the routine host GUC map.
-pub(super) fn host_repl_role<B: KvClient>(host: &EmbedRoutineHost<B>) -> ReplRole {
+pub(super) fn host_repl_role<B: KvStore + Clone + 'static>(host: &EmbedRoutineHost<B>) -> ReplRole {
   host
     .guc
     .borrow()
@@ -107,7 +107,7 @@ pub(crate) struct ParsedSetConstraints {
 }
 
 /// Request parameters for firing `INSTEAD OF` row triggers on a view.
-pub(crate) struct InsteadOfRowReq<'a, B: KvClient> {
+pub(crate) struct InsteadOfRowReq<'a, B: KvStore + Clone + 'static> {
   pub(crate) set: &'a TriggerSet,
   pub(crate) meta: &'a TableMeta,
   pub(crate) event: Event,
@@ -120,7 +120,7 @@ pub(crate) struct InsteadOfRowReq<'a, B: KvClient> {
 }
 
 /// Request parameters for firing pending deferred constraint triggers.
-pub(crate) struct DeferredFireReq<'a, B: KvClient> {
+pub(crate) struct DeferredFireReq<'a, B: KvStore + Clone + 'static> {
   pub(crate) after_trigger: &'a Rc<RefCell<AfterTriggerState>>,
   pub(crate) filter_key_li: Option<&'a [(SchemaId, String)]>,
   pub(crate) host: &'a mut EmbedRoutineHost<B>,
@@ -129,7 +129,7 @@ pub(crate) struct DeferredFireReq<'a, B: KvClient> {
 }
 
 /// Request parameters for applying `SET CONSTRAINTS`.
-pub(crate) struct SetConstraintsReq<'a, B: KvClient> {
+pub(crate) struct SetConstraintsReq<'a, B: KvStore + Clone + 'static> {
   pub(crate) org_id: OrgId,
   pub(crate) db_id: DatabaseId,
   pub(crate) after_trigger: &'a Rc<RefCell<AfterTriggerState>>,

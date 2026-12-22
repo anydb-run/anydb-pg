@@ -1,6 +1,6 @@
 use std::error;
 
-use anydb_pg_err::PgDiag;
+use anydb_base::PgDiag;
 
 /// Runs one engine scenario directly on the calling test thread.
 pub(super) fn on_worker<F>(f: F) -> Result<(), Box<dyn error::Error>>

@@ -19,7 +19,7 @@ pub(crate) fn expr_unquoted_text(
 }
 
 /// Resolves one schema name inside the current database, raising `3F000`.
-pub(crate) fn schema_id_for_name<B: KvClient>(
+pub(crate) fn schema_id_for_name<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema: &str,

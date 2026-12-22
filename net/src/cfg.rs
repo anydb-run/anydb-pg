@@ -3,8 +3,9 @@
 use core::time::Duration;
 use std::path::PathBuf;
 
-use anydb_net::{CancelHub, TlsAcceptorSlot, TlsMode};
+use anydb_net::{CancelHub, TlsAcceptorSlot};
 use hio::net::SockKeepAlive;
+use hio_conn::TlsMode;
 
 /// Bytes requested in one read when the buffer has no larger target.
 pub const DEFAULT_READ_CHUNK: usize = 16 * 1024;

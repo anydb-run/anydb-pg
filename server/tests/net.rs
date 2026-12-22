@@ -12,18 +12,15 @@ use std::{
   time::Duration,
 };
 
-use anydb_net::{IoStream, ManagedFrameRead, Shutdown, TlsAcceptorSlot, TlsSource};
+use anydb_net::{Shutdown, TlsAcceptorSlot};
 use anydb_pg_net::{Conn, Error, NetCfg, PgStream, StreamCfg, connect_tcp, connect_uds};
 use anydb_pg_server::{Incoming, Listener};
-use hio::{
-  buf::{AsyncReadRent, AsyncWriteRent, AsyncWriteRentVec, ReadRentExt, WriteRentExt},
-  current_net_core,
-  net::AsyncReadable,
-  tcp::connect,
-  time::{sleep, timeout},
-  tls::TlsConnector,
-};
+use hio::{PlatDriver, current_net_core, net::AsyncReadable, tcp::connect, tls::TlsConnector};
+use hio_buf::{ReadRentExt, WriteRentExt};
 use hio_cert::client::client_config_builder;
+use hio_conn::{IoStream, ManagedFrameRead, TlsSource};
+use hio_exec::{sleep, timeout};
+use hio_trait::{AsyncReadRent, AsyncWriteRent, AsyncWriteRentVec};
 use rcgen::{CertifiedKey, generate_simple_self_signed};
 use rustls::{ClientConfig, RootCertStore, pki_types::CertificateDer};
 
@@ -171,7 +168,7 @@ async fn tls_dial(
   addr: SocketAddr,
   material: &Material,
   cfg: ClientConfig,
-) -> anydb_pg_net::Result<PgStream<IoStream>> {
+) -> anydb_pg_net::Result<PgStream<IoStream<PlatDriver>>> {
   let host = addr.ip().to_string();
   let mut stream = connect_tcp(&host, addr.port(), StreamCfg::default()).await?;
   assert!(stream.request_ssl().await?);

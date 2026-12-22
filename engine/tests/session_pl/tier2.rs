@@ -3,15 +3,16 @@
 use std::error;
 
 use anydb_base::{DatabaseId, OrgId, TableId};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
   QueryOutcome,
   tier2::{PartitionRoot, Tier2State},
 };
 use anydb_pg_proto::PgResult;
 use anydb_pg_server::notify::Notification;
-use anydb_plan::rls::{Cmd as RlsCmd, PolicyCmd, RlsExpr, RlsPolicy};
+use anydb_plan::rls::{Cmd as RlsCmd, RlsExpr, RlsPolicy};
 use anydb_runtime::AnyDbConfig;
+use anydb_sql_ir::PolicyCommand as PolicyCmd;
 use anydb_trigger::{Event as TriggerEvent, Level as TriggerLevel, Timing as TriggerTiming};
 use hio::MockRuntime;
 

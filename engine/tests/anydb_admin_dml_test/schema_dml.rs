@@ -4,7 +4,7 @@ use super::*;
 fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let pg_cfg = AnyDbConfig::default();
     let sys_cfg = AnyDbConfig {
       keyspace: String::from("anydb_sys"),
@@ -12,15 +12,17 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
     };
     let pg_ks = support::resolve_keyspace(&cluster, &pg_cfg)?;
     let sys_ks = support::resolve_keyspace(&cluster, &sys_cfg)?;
-    let pg_client = MockTiKvClient::new(cluster.clone(), pg_ks);
-    let sys_client = MockTiKvClient::new(cluster, sys_ks);
-    let engine = Rc::new(EngineCtx::from_backends(
+    let pg_client = cluster.scoped(pg_ks.clone());
+    let sys_client = cluster.scoped(sys_ks.clone());
+    let engine = Rc::new(EngineCtx::from_backends_with_keyspace(
       pg_client.clone(),
+      pg_ks,
       sys_client.clone(),
+      sys_ks,
       &pg_cfg,
     )?);
-    // Independent TiKvAdminPlane representing another engine (e.g., Valkey) sharing `<prefix>_sys`.
-    let external_plane = TiKvAdminPlane::new(sys_client.clone(), seed_org_id(DEFAULT_ORG), DEFAULT_ORG);
+    // Independent KvAdminPlane representing another engine (e.g., Valkey) sharing `<prefix>_sys`.
+    let external_plane = KvAdminPlane::new(sys_client.clone(), seed_org_id(DEFAULT_ORG), DEFAULT_ORG);
 
     let (plat_org, plat_db, plat_root) = engine
       .seed(DEFAULT_ORG, "sys_db", "plat_root", TimeoutCeiling::default())
@@ -31,7 +33,7 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
       auth_lookup(plat_org.clone(), plat_db, plat_root).identity.clone(),
     );
 
-    // 1. `anydb.org`: INSERT + UPDATE (suspend/resume) + RETURNING, verified via external TiKvAdminPlane.
+    // 1. `anydb.org`: INSERT + UPDATE (suspend/resume) + RETURNING, verified via external KvAdminPlane.
     let org_row = exec_ok(
       &mut plat_sess,
       "INSERT INTO anydb.org (source, binding) VALUES (55, 1001) RETURNING org_id, source, binding, status",
@@ -190,7 +192,7 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
       .expect("user view");
     assert!(ext_user.enabled);
 
-    // 3. `anydb.db_grant` INSERT / DELETE by OrgAdmin, verified via external TiKvAdminPlane.
+    // 3. `anydb.db_grant` INSERT / DELETE by OrgAdmin, verified via external KvAdminPlane.
     let grant_ret = exec_ok(
       &mut org_sess,
       &format!(
@@ -247,7 +249,7 @@ fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
         .is_none()
     );
 
-    // 6. `usage`, `bill`, `payment` writes via PG SQL verified via external TiKvAdminPlane.
+    // 6. `usage`, `bill`, `payment` writes via PG SQL verified via external KvAdminPlane.
     let month = 202504_u32;
     let mid_ms = 1_744_600_000_000_u64;
     let field = format!("pg:{shop_db_raw}");

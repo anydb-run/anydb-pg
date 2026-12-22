@@ -1,9 +1,8 @@
 //! PostgreSQL diagnostic catalogue, canonical constructor and OID coverage.
 
-use anydb_base::{Oid, SqlType};
+use anydb_base::{Oid, OidMap, PG_ERR_TABLE, PgDiag, SqlType, lookup_condition};
 use anydb_pg_err::{
-  BUILTIN_FUNC_LI, OidMap, PG_ERR_TABLE, PgDiag, PgErr, builtin_func_name, lookup_condition,
-  lookup_errmsg_sqlstate, lookup_sqlstate,
+  BUILTIN_FUNC_LI, PgErr, builtin_func_name, lookup_errmsg_sqlstate, lookup_sqlstate,
 };
 
 /// Every canonical constructor with the SQLSTATE PostgreSQL 19 raises.

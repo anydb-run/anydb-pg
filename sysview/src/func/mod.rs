@@ -8,9 +8,8 @@
 use core::{cell::RefCell, mem::take};
 use std::rc::Rc;
 
-use anydb_base::{ColId, Oid, OrgId, OwnedDatum, RoleScope, SchemaId, SqlArray, SqlType};
+use anydb_base::{ColId, Oid, OidMap, OrgId, OwnedDatum, RoleScope, SchemaId, SqlArray, SqlType};
 use anydb_catalog::{ConstraintMeta, FkAction, FkMatch, IndexMeta, TableMeta};
-use anydb_pg_err::OidMap;
 use anydb_plan::TableSnapshot;
 use ihash::HashSet;
 

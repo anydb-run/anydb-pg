@@ -5,6 +5,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use ddl_error::run_err;
@@ -48,7 +49,7 @@ CREATE TRIGGER v_io INSTEAD OF INSERT OR UPDATE OR DELETE ON public.v
 "#;
 
 async fn assert_table_free(
-  session: &mut EmbedSqlSession<anydb_kv_mock::MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   label: &str,
 ) -> TestResult {
   run(session, "BEGIN").await?;

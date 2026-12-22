@@ -4,9 +4,7 @@ use core::time::Duration;
 use std::{net::SocketAddr, path::Path, rc::Rc};
 
 use anydb_engine_spi::RawConn;
-use anydb_net::{
-  CancelReq, IoStream, ListenerCfg, NetConn, NetListener, Shutdown, TlsAcceptorSlot, TlsMode,
-};
+use anydb_net::{CancelReq, NetConn, NetListener, Shutdown, TlsAcceptorSlot};
 use anydb_pg_net::{
   Conn, Error, LEN_FIELD_LEN, MIN_STARTUP_LEN, NetCfg, PgStream, Result, STARTUP_HEAD_LEN,
   StreamCfg, TLS_ACCEPT, TLS_REJECT,
@@ -16,15 +14,16 @@ use anydb_pg_proto::{
   MAX_UNAUTH_FRAME_LEN, MIN_CANCEL_SECRET_LEN, PROTOCOL_VERSION_3, SSL_REQUEST_CODE,
 };
 use hio::{
-  Either,
-  buf::{AsyncReadRent, AsyncWriteRent, BufPool, ReadRentExt, WriteRentExt},
-  current_net_core,
+  Either, PlatDriver, current_net_core,
   net::{AsDriverSock, NetCore, NetExtDriver, ToSockAddr},
   select,
   tcp::TcpStream,
-  time::timeout,
   uds::UnixStream,
 };
+use hio_buf::{BufPool, ReadRentExt, WriteRentExt};
+use hio_conn::{IoStream, ListenerCfg, TlsMode};
+use hio_exec::timeout;
+use hio_trait::{AsyncReadRent, AsyncWriteRent};
 
 /// Length of a negotiation request, which carries no payload.
 const NEGOTIATION_LEN: u32 = (LEN_FIELD_LEN * 2) as u32;
@@ -395,7 +394,7 @@ async fn negotiate_uds(mut stream: UnixStream, ctx: &AcceptCtx) -> Result<Incomi
 
 /// Wraps a negotiated transport into an incoming packet.
 fn build(
-  io: IoStream,
+  io: IoStream<PlatDriver>,
   head: [u8; STARTUP_HEAD_LEN],
   kind: StartupKind,
   peer: Option<SocketAddr>,

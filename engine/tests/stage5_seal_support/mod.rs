@@ -4,7 +4,7 @@ use std::{cell::RefCell, rc::Rc, str, time::Instant};
 
 use anydb_base::{OwnedDatum, TimeoutBudget};
 use anydb_catalog::TableMeta;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, tier2::Tier2Error};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_sql_vm::{
@@ -205,7 +205,7 @@ impl RoutineHostSpi for SessionRoutineHost {
 }
 
 /// Session slot shared by the trigger and routine hosts.
-pub type SharedSession = Rc<RefCell<Option<EmbedSqlSession<MockTiKvClient>>>>;
+pub type SharedSession = Rc<RefCell<Option<EmbedSqlSession<ScopedMemKvStore>>>>;
 
 /// Trigger host that drains the captured transition table.
 pub struct SpillTriggerHost {
@@ -305,11 +305,11 @@ impl TriggerHost for SpillTriggerHost {
 
 /// Executes one simple-protocol statement and copies its rows out.
 async fn session_exec(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
   budget: TimeoutBudget,
   abort: &AbortToken,
-) -> Result<(String, Vec<EncodedRow>), Box<anydb_pg_err::PgDiag>> {
+) -> Result<(String, Vec<EncodedRow>), Box<anydb_base::PgDiag>> {
   let out = session.execute_simple(sql, budget, abort).await?;
   let mut tag = String::new();
   let mut row_li = Vec::new();
@@ -334,7 +334,7 @@ async fn session_exec(
 }
 
 /// Maps one embedded diagnostic into the routine error type.
-fn vm_diag_err(diag: Box<anydb_pg_err::PgDiag>) -> VmError {
+fn vm_diag_err(diag: Box<anydb_base::PgDiag>) -> VmError {
   VmError::host(
     Diagnostic::from_code(diag.sqlstate, diag.message.clone())
       .expect("valid SQLSTATE from an embedded diagnostic"),

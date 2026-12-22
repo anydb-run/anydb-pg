@@ -7,11 +7,11 @@
 
 use std::borrow::Cow;
 
-use anydb_pg_err::PgDiag;
+use anydb_base::PgDiag;
 use anydb_pg_net::{Conn, Frame};
 use anydb_pg_proto::{
   AuthKind, BeMessage, CopyOutStart, CopyResponse, DataRowFieldList, ErrorResponse, ExecOutput,
-  FeMessage, FieldDescription, RowBatch, Severity, SqlState, TransactionStatus,
+  FeMessage, FieldDescription, Severity, SqlState, TransactionStatus,
 };
 
 use crate::error::Result;
@@ -122,23 +122,6 @@ pub async fn send_row_stream(conn: &mut Conn, row_li: &[DataRowFieldList<'_>]) -
   Ok(())
 }
 
-/// Sends one row set without its `RowDescription`, used by extended-query `Execute`.
-pub async fn send_row_batch_body(conn: &mut Conn, batch: &RowBatch<'_>) -> Result<bool> {
-  send_row_stream(conn, &batch.row_li).await?;
-  if batch.suspended {
-    send_be(conn, &BeMessage::PortalSuspended)?;
-  } else {
-    send_command(conn, &batch.cmd_tag)?;
-  }
-  Ok(batch.suspended)
-}
-
-/// Sends one row set and reports whether its portal is still suspended.
-pub async fn send_row_batch(conn: &mut Conn, batch: &RowBatch<'_>) -> Result<bool> {
-  send_row_description(conn, &batch.col_li)?;
-  send_row_batch_body(conn, batch).await
-}
-
 /// Sends the header of one `COPY ... TO STDOUT` stream.
 pub fn send_copy_out_start(conn: &mut Conn, start: &CopyOutStart<'_>) -> Result<()> {
   send_be(
@@ -164,10 +147,15 @@ async fn send_output_with_mode(
   match out {
     ExecOutput::RowSet(batch) => {
       if include_row_desc {
-        send_row_batch(conn, batch).await
-      } else {
-        send_row_batch_body(conn, batch).await
+        send_row_description(conn, &batch.col_li)?;
       }
+      send_row_stream(conn, &batch.row_li).await?;
+      if batch.suspended {
+        send_be(conn, &BeMessage::PortalSuspended)?;
+      } else {
+        send_command(conn, &batch.cmd_tag)?;
+      }
+      Ok(batch.suspended)
     }
     ExecOutput::Command { cmd_tag } => {
       if cmd_tag.is_empty() {

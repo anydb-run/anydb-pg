@@ -7,7 +7,8 @@ use anydb_pg_server::{
   CancelCfg, Listener, Result, Server, ServerCfg,
   cluster::{CancelListenerSpi, ClusterHookSpi, NotifyListenerSpi, WireCancel},
 };
-use hio::{sync::Notify, time::sleep};
+use hio_exec::sleep;
+use hio_sync::Notify;
 use support::{
   PASSWORD, USER,
   auth::MockAuth,

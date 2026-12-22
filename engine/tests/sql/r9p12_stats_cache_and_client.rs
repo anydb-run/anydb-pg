@@ -1,28 +1,26 @@
-//! `SYS_STATS` core-local cache, corrupt-row diagnostics and shared coprocessor client.
+//! `SYS_STATS` core-local cache and corrupt-row diagnostics.
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::TableMeta;
-use anydb_exec::{AnalyzeColumnResp, AnalyzeResp, TABLE_STAT_COL, encode_analyze_resp, stats_key};
-use anydb_kv::{CoprClient, CoprValue};
-use anydb_kv_mock::{CoprRow, MockTiKvClient};
+use anydb_exec::{TABLE_STAT_COL, stats_key};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
+use anydb_plan::stats::{AnalyzeColumnResp, AnalyzeResp, encode_sample};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
-use support::SimEngine;
 
-use crate::support;
+use crate::{stats_write, support};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type RowMatrix = Vec<Vec<Option<String>>>;
 
 struct TestDb {
-  engine: Rc<EngineCtx<MockTiKvClient>>,
-  session: EmbedSqlSession<MockTiKvClient>,
+  engine: Rc<EngineCtx<ScopedMemKvStore>>,
+  session: EmbedSqlSession<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
 }
@@ -34,7 +32,7 @@ impl TestDb {
   }
 
   async fn from_engine(
-    engine: Rc<EngineCtx<MockTiKvClient>>,
+    engine: Rc<EngineCtx<ScopedMemKvStore>>,
   ) -> Result<Self, Box<dyn error::Error>> {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
@@ -125,8 +123,14 @@ impl TestDb {
         })
         .collect(),
     };
-    let key = stats_key(self.org_id, self.db_id, meta.phys_table_id, TABLE_STAT_COL);
-    self.put_raw(&key, &encode_analyze_resp(&resp)).await
+    stats_write::publish(
+      &self.engine,
+      self.org_id,
+      self.db_id,
+      meta.phys_table_id,
+      &encode_sample(resp.table_id, resp.row_cnt, &resp.column_li),
+    )
+    .await
   }
 
   async fn put_col_stats(
@@ -151,7 +155,12 @@ impl TestDb {
       }],
     };
     let key = stats_key(self.org_id, self.db_id, meta.phys_table_id, col_id);
-    self.put_raw(&key, &encode_analyze_resp(&resp)).await
+    self
+      .put_raw(
+        &key,
+        &encode_sample(resp.table_id, resp.row_cnt, &resp.column_li),
+      )
+      .await
   }
 
   async fn table_key(&self, table_name: &str) -> Result<Vec<u8>, Box<dyn error::Error>> {
@@ -181,18 +190,6 @@ fn diag_box(err: Box<PgDiag>) -> Box<dyn error::Error> {
 
 fn s(val: &str) -> Option<String> {
   Some(val.to_owned())
-}
-
-fn seed_copr_rows(db: &TestDb, table_name: &str, row_li: Vec<Vec<CoprValue>>) -> TestResult {
-  let cluster = db.engine.sim_cluster().ok_or("missing sim cluster")?;
-  let meta = db.table_meta(table_name)?;
-  let copr_li = row_li
-    .into_iter()
-    .enumerate()
-    .map(|(i, cols)| CoprRow::new(format!("r{i}").into_bytes(), cols))
-    .collect();
-  cluster.seed_table(meta.phys_table_id, copr_li);
-  Ok(())
 }
 
 #[test]
@@ -234,8 +231,15 @@ fn stats_cache_hits_columns_and_rejects_corrupt_generation() -> TestResult {
 
     // Changing the table-level payload invalidates the cached generation and
     // surfaces the decode failure instead of silently using defaults.
-    let table_key = db.table_key("c1").await?;
-    db.put_raw(&table_key, b"BAD_TABLE_PAYLOAD").await?;
+    let meta = db.table_meta("c1")?;
+    stats_write::publish(
+      &db.engine,
+      db.org_id,
+      db.db_id,
+      meta.phys_table_id,
+      b"BAD_TABLE_PAYLOAD",
+    )
+    .await?;
     let err = db
       .query(join_sql)
       .await
@@ -259,14 +263,10 @@ fn stats_cache_hits_columns_and_rejects_corrupt_generation() -> TestResult {
 }
 
 #[test]
-fn analyze_reuses_shared_copr_client_across_tables() -> TestResult {
+fn analyze_populates_stats_across_tables() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let mut engine = support::mock_engine(&AnyDbConfig::default())?;
-    let shared = Rc::new(CoprClient::new(engine.kv_backend()));
-    engine.install_copr_client(Rc::clone(&shared));
-    let engine = Rc::new(engine);
-    let mut db = TestDb::from_engine(engine).await?;
+    let mut db = TestDb::new().await?;
 
     db.exec("CREATE TABLE a1 (id int4 PRIMARY KEY, v int4)")
       .await?;
@@ -274,32 +274,19 @@ fn analyze_reuses_shared_copr_client_across_tables() -> TestResult {
       .await?;
     db.exec("CREATE TABLE a3 (id int4 PRIMARY KEY, v int4)")
       .await?;
-    seed_copr_rows(&db, "a1", vec![vec![CoprValue::Int(1), CoprValue::Int(10)]])?;
-    seed_copr_rows(&db, "a2", vec![vec![CoprValue::Int(2), CoprValue::Int(20)]])?;
-    seed_copr_rows(&db, "a3", vec![vec![CoprValue::Int(3), CoprValue::Int(30)]])?;
+    db.exec("INSERT INTO a1 VALUES (1, 10)").await?;
+    db.exec("INSERT INTO a2 VALUES (2, 20)").await?;
+    db.exec("INSERT INTO a3 VALUES (3, 30)").await?;
 
-    assert!(
-      shared.backend().cache().borrow().is_empty(),
-      "shared client must start with a cold region cache"
-    );
-    let calls_before = db
-      .engine
-      .sim_cluster()
-      .ok_or("missing sim cluster")?
-      .copr_call_li()
-      .len();
     db.exec("ANALYZE a1, a2, a3").await?;
-    let calls_after = db
-      .engine
-      .sim_cluster()
-      .ok_or("missing sim cluster")?
-      .copr_call_li()
-      .len();
-    assert_eq!(calls_after - calls_before, 3, "one analyze call per table");
-    assert!(
-      !shared.backend().cache().borrow().is_empty(),
-      "ANALYZE must route through the engine's shared coprocessor client"
-    );
+    for table in ["a1", "a2", "a3"] {
+      let key = db.table_key(table).await?;
+      let mut txn = db.engine.begin_aux_txn(TimeoutBudget::empty()).await?;
+      assert!(
+        txn.get(&key).await?.is_some(),
+        "missing SYS_STATS for {table}"
+      );
+    }
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
   Ok(())

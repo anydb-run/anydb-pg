@@ -6,7 +6,8 @@ use std::{error, rc::Rc};
 use anydb_base::{DatabaseId, OrgId, RoleId, RoleScope, TimeoutCeiling};
 use anydb_catalog::DatabaseMeta;
 use anydb_expr::ExprNode;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvStore;
 use anydb_org::{OrgMeta, OrgRole};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup};
@@ -14,16 +15,17 @@ use anydb_pg_proto::SqlSessionSpi;
 use anydb_plan::{BindContext, OFFLINE_DB_NAME, PlanId, PlanNode, RoleContext, SchemaSnapshot};
 use anydb_runtime::AnyDbConfig;
 use hio::{MockRuntime, join};
+use probe_store::ProbeStore;
 use simple::exec;
 use stack::on_test_stack;
 
-use crate::{simple, stack, support};
+use crate::{probe_store, simple, stack, support};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn new_engine() -> Result<
   (
-    Rc<EngineCtx<MockTiKvClient>>,
+    Rc<EngineCtx<ScopedMemKvStore>>,
     OrgMeta,
     DatabaseMeta,
     OrgRole,
@@ -39,11 +41,11 @@ async fn new_engine() -> Result<
 
 async fn new_pair() -> Result<
   (
-    Rc<EngineCtx<MockTiKvClient>>,
+    Rc<EngineCtx<ScopedMemKvStore>>,
     OrgMeta,
     DatabaseMeta,
-    EmbedSqlSession<MockTiKvClient>,
-    EmbedSqlSession<MockTiKvClient>,
+    EmbedSqlSession<ScopedMemKvStore>,
+    EmbedSqlSession<ScopedMemKvStore>,
   ),
   Box<dyn error::Error>,
 > {
@@ -66,8 +68,8 @@ fn id_li(res: &QueryOutcome) -> Vec<String> {
 }
 
 /// Creates the shared FTS document table and its expression index.
-async fn setup_docs(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+async fn setup_docs<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
 ) -> Result<(), Box<dyn error::Error>> {
   exec(
     session,
@@ -88,8 +90,8 @@ async fn setup_docs(
 }
 
 /// Selects ids whose `simple` expression matches `term`.
-async fn match_ids(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+async fn match_ids<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   term: &str,
 ) -> Result<Vec<String>, Box<dyn error::Error>> {
   let sql = format!(
@@ -564,15 +566,24 @@ fn gin_write_joins_the_base_table_commit() -> TestResult {
     (|| -> TestResult {
       let rt = MockRuntime::new()?;
       rt.block_on(Box::pin(async {
-        let (engine, _, _, mut writer, _) = new_pair().await?;
+        let cfg = AnyDbConfig::default();
+        let cluster = MockKvCluster::new();
+        let codec = support::resolve_keyspace(&cluster, &cfg)?;
+        let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+        let engine = Rc::new(EngineCtx::from_backend_with_keyspace(store, codec, &cfg)?);
+        let (org, db, role) = engine
+          .seed("gin_org", "gin_db", "gin_user", TimeoutCeiling::default())
+          .await?;
+        let auth = auth_lookup(org, db, role).identity.clone();
+        let mut writer = EmbedSqlSession::new(engine, auth);
         setup_docs(&mut writer).await?;
-        let prewrite_before = engine.kv_backend().cluster().prewrite_call_cnt();
+        let commit_before = metric.write_commit_cnt.get();
         exec(&mut writer, "INSERT INTO docs VALUES (3, 'delta token')").await?;
-        let prewrite_after = engine.kv_backend().cluster().prewrite_call_cnt();
+        let commit_after = metric.write_commit_cnt.get();
         assert_eq!(
-          prewrite_after - prewrite_before,
+          commit_after - commit_before,
           3,
-          "one durable table-lock acquire, one shared data prewrite batch for the base row and posting lists, and one lock release"
+          "one durable table-lock acquire, one shared data commit for the base row and posting lists, and one lock release"
         );
         Ok::<(), Box<dyn error::Error>>(())
       }))?;

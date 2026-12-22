@@ -1,6 +1,6 @@
 //! `pg_type` rows and the O(1) OID/name indexes.
 //!
-//! Every numeric field is derived from the shared [`anydb_pg_err::OidMap`]
+//! Every numeric field is derived from the shared [`anydb_base::OidMap`]
 //! metadata, so this catalog table cannot drift from the wire OID or `typlen`
 //! table owned by `db/pg/err`.
 

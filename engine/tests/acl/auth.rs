@@ -10,7 +10,7 @@ use anydb_base::{
   AuthCredential, EngineKind, Error as BaseError, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EngineCtx, PgOrgAuth};
 use anydb_pg_proto::AuthLookup;
 use anydb_runtime::AnyDbConfig;
@@ -22,7 +22,7 @@ use crate::support;
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn lookup(
-  auth: &PgOrgAuth<MockTiKvClient>,
+  auth: &PgOrgAuth<ScopedMemKvStore>,
   req: &EngineLoginReq<'_>,
 ) -> Result<AuthLookup, BaseError> {
   let abort = AbortSource::new();
@@ -50,7 +50,7 @@ fn login_req<'a>(
 /// Builds one mock engine with the `acme` org capped at `max_conn`.
 async fn capped_engine(
   max_conn: u32,
-) -> Result<Rc<EngineCtx<MockTiKvClient>>, Box<dyn error::Error>> {
+) -> Result<Rc<EngineCtx<ScopedMemKvStore>>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (org, ..) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())

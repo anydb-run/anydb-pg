@@ -11,7 +11,8 @@ use anydb_engine_spi::EngineLoginReq;
 use anydb_pg_net::StreamCfg;
 use anydb_pg_proto::ProtocolVersion;
 use anydb_sql_dialect::{PgDialect, SessionVarStore};
-use hio::{current_net_core, sync::AbortFut};
+use hio::current_net_core;
+use hio_sync::AbortFut;
 use ihash::HashSet;
 
 use super::*;

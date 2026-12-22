@@ -73,7 +73,9 @@ impl DecodeBuf {
       }
       SqlType::Record => Ok(Datum::Text(raw_str(raw)?)),
       SqlType::RecordArray => Ok(Datum::Text(raw_str(raw)?)),
-      SqlType::Bytea => Ok(Datum::Bytea(decode_bytea(raw, &mut self.bytea)?)),
+      SqlType::Bytea => pg_bytea::decode(raw, &mut self.bytea)
+        .map(Datum::Bytea)
+        .map_err(|_| ProtoError::BadValue("bytea")),
       SqlType::Uuid => Uuid::parse_str(raw_str(raw)?)
         .map(Datum::Uuid)
         .map_err(|_| ProtoError::BadValue("uuid")),
@@ -421,63 +423,6 @@ fn decode_var_bit<'a>(raw: &'a [u8], scratch: &'a mut String) -> Result<&'a str>
     }
   }
   Ok(scratch.as_str())
-}
-
-fn decode_bytea<'a>(raw: &'a [u8], scratch: &'a mut Vec<u8>) -> Result<&'a [u8]> {
-  scratch.clear();
-  if let Some(hex) = raw
-    .strip_prefix(b"\\x")
-    .or_else(|| raw.strip_prefix(b"\\X"))
-  {
-    if hex.len() % 2 != 0 {
-      return Err(ProtoError::BadValue("bytea"));
-    }
-    scratch.reserve(hex.len() / 2);
-    for &[high, low] in hex.as_chunks::<2>().0 {
-      let high = hex_val(high).ok_or(ProtoError::BadValue("bytea"))?;
-      let low = hex_val(low).ok_or(ProtoError::BadValue("bytea"))?;
-      scratch.push(high << 4 | low);
-    }
-    return Ok(scratch.as_slice());
-  }
-  if memchr(b'\\', raw).is_none() {
-    return Ok(raw);
-  }
-  scratch.reserve(raw.len());
-  let mut byte_iter = raw.iter().copied();
-  while let Some(byte) = byte_iter.next() {
-    if byte != b'\\' {
-      scratch.push(byte);
-      continue;
-    }
-    match byte_iter.next() {
-      Some(b'\\') => scratch.push(b'\\'),
-      // PostgreSQL only accepts octal escapes whose first digit is 0..=3 so
-      // that three digits always fit in one octet.
-      Some(first @ b'0'..=b'3') => {
-        let mut value = first - b'0';
-        for _ in 0..2 {
-          let Some(next @ b'0'..=b'7') = byte_iter.next() else {
-            return Err(ProtoError::BadValue("bytea"));
-          };
-          value = (value << 3) + (next - b'0');
-        }
-        scratch.push(value);
-      }
-      _ => return Err(ProtoError::BadValue("bytea")),
-    }
-  }
-  Ok(scratch.as_slice())
-}
-
-#[inline]
-fn hex_val(byte: u8) -> Option<u8> {
-  match byte {
-    b'0'..=b'9' => Some(byte - b'0'),
-    b'a'..=b'f' => Some(byte - b'a' + 10),
-    b'A'..=b'F' => Some(byte - b'A' + 10),
-    _ => None,
-  }
 }
 
 /// Decodes raw UTF-8 JSON text into an indexed binary [`JsonbDoc`].

@@ -9,18 +9,17 @@ use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::{OwnedDatum, SchemaId, SqlType};
 use anydb_exec::{
-  DEFAULT_CHUNK_ROW_CNT, DataRow, Error as ExecError, PluginResult, PluginSqlResult,
-  Result as ExecResult, RowChunkSource, SysViewHostSpi, plugin_feature_not_supported,
+  DEFAULT_CHUNK_ROW_CNT, DataRow, Error as ExecError, Result as ExecResult, RowChunkSource,
+  SysViewHostSpi,
 };
 use anydb_sql_dialect::SysViewProviderSpi;
-use hio::sync::Notify;
+use hio_sync::Notify;
 
 use crate::{
   ANYDB_SCHEMA, ANYDB_SCHEMA_ID, CRON_SCHEMA, CRON_SCHEMA_ID, Error, INFORMATION_SCHEMA,
-  INFORMATION_SCHEMA_ID, Lookup,
-  PG_CATALOG, PG_CATALOG_SCHEMA_ID, SnapshotSource, SysContext, SysFuncEval, VirtualSysTableScan,
-  is_admin_view, is_billing_view, is_org_scope_view, is_readonly_system_id, is_system_schema,
-  relation_by_oid, relation_in, system_schema_of,
+  INFORMATION_SCHEMA_ID, Lookup, PG_CATALOG, PG_CATALOG_SCHEMA_ID, SnapshotSource, SysContext,
+  SysFuncEval, VirtualSysTableScan, is_admin_view, is_billing_view, is_org_scope_view,
+  is_readonly_system_id, is_system_schema, relation_by_oid, relation_in, system_schema_of,
 };
 
 /// System-view provider carrying one session's catalog snapshot.
@@ -66,7 +65,6 @@ impl PgSysViewProvider {
   pub fn set_advisory_remote(&mut self, remote: Option<Rc<crate::AdvisoryRemote>>) {
     self.ctx.advisory_remote = remote;
   }
-
 }
 
 /// Streaming cursor over one PostgreSQL virtual relation.
@@ -229,12 +227,8 @@ impl SysViewHostSpi for PgSysViewProvider {
     let spec = relation_by_oid(view_id)
       .ok_or_else(|| ExecError::UnknownRelation(view_id.to_string().into()))?;
     let lookup = key_opt.map_or_else(Lookup::none, Lookup::by_attrelid);
-    let inner = VirtualSysTableScan::open_owned(
-      spec,
-      self.source.clone(),
-      self.ctx.clone(),
-      lookup,
-    );
+    let inner =
+      VirtualSysTableScan::open_owned(spec, self.source.clone(), self.ctx.clone(), lookup);
     Ok(PgSysViewScan {
       inner: Box::new(inner),
       pending: VecDeque::new(),
@@ -247,12 +241,6 @@ impl SysViewHostSpi for PgSysViewProvider {
     limit: usize,
   ) -> ExecResult<Option<Vec<DataRow>>> {
     scan.next_chunk_limit(limit)
-  }
-
-  fn exec_spi(&self, _sql: &str, _read_only: bool, _max_row: u64) -> PluginResult<PluginSqlResult> {
-    Err(plugin_feature_not_supported(
-      "SPI SQL execution requires an active SQL session host",
-    ))
   }
 
   fn sync_plugin_guc(&self, _name: &str, _value: &str) {}

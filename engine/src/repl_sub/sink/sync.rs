@@ -2,7 +2,7 @@
 
 use core::result::Result as StdResult;
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_store::TableStore;
 
 use super::{
@@ -19,6 +19,8 @@ use crate::{
 
 /// Key suffix of one table's durable initial-copy batch cursor.
 const COPY_CURSOR_SUFFIX: &[u8] = b"copy";
+/// Key suffix storing the last committed inbound transaction `start_ts`.
+const PENDING_ACK_SUFFIX: &[u8] = b"pack";
 
 /// Durable state of one initial `COPY` table stream.
 pub(super) struct CopyCtx {
@@ -30,6 +32,10 @@ pub(super) struct CopyCtx {
   pub(super) committed: u64,
   /// Rows inserted by the currently open transaction.
   pub(super) pending: u64,
+  /// Whether the durable cursor was already loaded or settled for this stream.
+  pub(super) cursor_loaded: bool,
+  /// Number of leading rows to skip when replaying a partially copied table.
+  pub(super) skip_left: u64,
 }
 
 /// Durable subscription cursor and table phases bound to one inbound sink.
@@ -63,7 +69,21 @@ pub(super) fn decode_copy_cursor(raw: &[u8]) -> StdResult<u64, &'static str> {
   Ok(u64::from_be_bytes(bytes))
 }
 
-impl<B: KvClient> EmbedInboundSink<B> {
+/// Raw key storing the `start_ts` of the latest committed inbound transaction.
+pub(super) fn pending_ack_key(sync_key: &[u8]) -> Vec<u8> {
+  let mut key = Vec::with_capacity(sync_key.len() + PENDING_ACK_SUFFIX.len());
+  key.extend_from_slice(sync_key);
+  key.extend_from_slice(PENDING_ACK_SUFFIX);
+  key
+}
+
+/// Decodes the `start_ts` stored under [`pending_ack_key`].
+pub(super) fn decode_pending_ack(raw: &[u8]) -> Option<u64> {
+  let bytes: [u8; 8] = raw.try_into().ok()?;
+  Some(u64::from_be_bytes(bytes))
+}
+
+impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
   /// Binds durable subscription synchronization state to this sink.
   ///
   /// Every subsequent inbound commit persists `state` in the same TiKV
@@ -85,15 +105,16 @@ impl<B: KvClient> EmbedInboundSink<B> {
     self.sub_sync.as_ref().map(|ctx| &ctx.state)
   }
 
-  /// Whether initial copy still has rows or phases that need a reset before
-  /// another snapshot copy can run.
+  /// Whether initial copy already persisted partial copy progress or a slot
+  /// consistent point without finishing every table, requiring a slot-snapshot
+  /// alignment and reset before another snapshot copy can run.
   #[must_use]
   pub fn initial_copy_needs_reset(&self) -> bool {
-    if self.copy_ctx.is_some() {
+    if self.copy_ctx.as_ref().is_some_and(|ctx| ctx.committed > 0) {
       return true;
     }
     self.sub_sync.as_ref().is_some_and(|ctx| {
-      ctx.committed.table_li.is_empty()
+      (ctx.committed.table_li.is_empty() && ctx.committed.applied_lsn != 0)
         || ctx
           .committed
           .table_li
@@ -123,6 +144,8 @@ impl<B: KvClient> EmbedInboundSink<B> {
       table: table.to_owned(),
       committed: 0,
       pending: 0,
+      cursor_loaded: false,
+      skip_left: 0,
     });
   }
 
@@ -255,6 +278,56 @@ impl<B: KvClient> EmbedInboundSink<B> {
         .as_ref()
         .map_or(0, |ctx| ctx.committed.applied_lsn),
     ))
+  }
+
+  /// Hydrates `committed` and `skip_left` from the durable `COPY` cursor once per copy stream.
+  pub(super) async fn hydrate_copy_cursor(&mut self) -> ReplResult<()> {
+    let Some((schema, table)) = self
+      .copy_ctx
+      .as_ref()
+      .filter(|ctx| !ctx.cursor_loaded)
+      .map(|ctx| (ctx.schema.clone(), ctx.table.clone()))
+    else {
+      return Ok(());
+    };
+    let durable = if let Some(sync_key) = self.sync_key() {
+      let cursor_key = copy_cursor_key(&sync_key, &schema, &table);
+      let raw = self
+        .leader_get_li(&[cursor_key])
+        .await?
+        .into_iter()
+        .next()
+        .flatten();
+      match raw.as_deref() {
+        Some(bytes) => decode_copy_cursor(bytes).map_err(|msg| ReplError::Hook(msg.to_owned()))?,
+        None => 0,
+      }
+    } else {
+      0
+    };
+    if let Some(ctx) = self.copy_ctx.as_mut()
+      && !ctx.cursor_loaded
+      && ctx.schema == schema
+      && ctx.table == table
+    {
+      ctx.committed = ctx.committed.max(durable);
+      ctx.skip_left = ctx.skip_left.max(durable);
+      ctx.cursor_loaded = true;
+    }
+    Ok(())
+  }
+
+  /// Consumes one already-committed row from a resumed `COPY` stream.
+  pub(super) fn consume_copy_skip(&mut self, relation: &InboundRelation) -> bool {
+    if let Some(ctx) = self.copy_ctx.as_mut()
+      && ctx.schema == relation.nspname
+      && ctx.table == relation.relname
+      && ctx.skip_left > 0
+    {
+      ctx.skip_left = ctx.skip_left.saturating_sub(1);
+      return true;
+    }
+    false
   }
 
   /// Counts one applied initial-copy row in the open batch.

@@ -12,7 +12,7 @@
 //!                                                         │
 //!                                     anydb_pg_engine ────┤
 //!                                                         │
-//!                              anydb_runtime ─► engine/catalog, kv/tikv
+//!                              anydb_runtime ─► engine/catalog, kv_spi
 //! ```
 
 pub mod auth;
@@ -35,13 +35,13 @@ pub mod tier2;
 
 pub use auth::{EmbedOrgPlane, EmbedOrgStore, PgOrgAuth, auth_diag, session_identity};
 pub use cluster::RevokeStatus;
-pub use engine::{EngineCtx, MetadataCacheStats, OrgCatalog, RuntimeInvalidation};
+pub use engine::{EngineCtx, MetadataCacheStats, OrgCatalog, PendingKvStore, RuntimeInvalidation};
 pub use instance::{
   AnyDbBuilder, AnyDbInstance, CoreBoot, CoreRole, CoreSpec, SessionHandle, TopologyRuntime,
   WorkerReq, own_output, run_topology, run_topology_with_boot, run_topology_with_plugin_set,
 };
 pub use module::PgModule;
-pub use opener::TikvOpener;
+pub use opener::KvOpener;
 pub use repl::EmbedReplBackend;
 pub use repl_sub::{ConnInfoSpec, EmbedInboundSink, InboundSinkStorage, parse_conninfo};
 pub use sql::{EmbedSqlSession, EmbedTable, QueryOutcome};

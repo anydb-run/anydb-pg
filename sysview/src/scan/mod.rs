@@ -15,18 +15,17 @@ use core::{
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OrgId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlArray, SqlType,
-  TimeoutCeiling,
+  ColId, DatabaseId, IndexId, OidMap, OrgId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlArray,
+  SqlType, TimeoutCeiling,
 };
 use anydb_catalog::{
   ConstraintKind, ConstraintMeta, EnumTypeMeta, FkAction, FkMatch, GeneratedKind, IndexKind,
   IndexMeta, TableMeta, oid_key,
 };
 use anydb_org::OrgRole;
-use anydb_pg_err::OidMap;
 use anydb_plan::{SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta};
 use anydb_sql_ir::PolicyCommand;
-use hio::sync::Notify;
+use hio_sync::Notify;
 use ihash::{HashMap, HashSet};
 
 use crate::{

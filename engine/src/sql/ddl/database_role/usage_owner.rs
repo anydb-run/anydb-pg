@@ -1,13 +1,13 @@
 //! Usage-plane owner registration and transfer for database DDL.
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, UserId};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_usage::{HOUR_MS, UsageCtx, UsageTarget};
 
 use super::super::prelude::*;
 
 /// Resolves the billing user bound to one role, falling back to the caller.
-pub(super) async fn resolve_role_owner_user<B: KvClient>(
+pub(super) async fn resolve_role_owner_user<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   role_id: RoleId,
@@ -28,13 +28,13 @@ pub(super) async fn resolve_role_owner_user<B: KvClient>(
 }
 
 /// Current UTC hour used to settle owner intervals during database DDL.
-async fn current_usage_hour<B: KvClient>(engine: &EngineCtx<B>) -> PgResult<u64> {
-  let ts = engine.kv_backend().tso().await.map_err(store_diag)?;
+async fn current_usage_hour<B: KvStore + Clone + 'static>(engine: &EngineCtx<B>) -> PgResult<u64> {
+  let ts = engine.store.tso.tso().await.map_err(store_diag)?;
   Ok(tso_physical_ms(ts) / HOUR_MS)
 }
 
 /// Registers the owner of a freshly created database in the usage plane.
-pub(super) async fn register_database_usage_owner<B: KvClient>(
+pub(super) async fn register_database_usage_owner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -60,7 +60,7 @@ pub(super) async fn register_database_usage_owner<B: KvClient>(
 }
 
 /// Transfers the folded usage of one database to its new owner.
-pub(super) async fn sync_database_owner_usage<B: KvClient>(
+pub(super) async fn sync_database_owner_usage<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,

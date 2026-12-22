@@ -2,6 +2,7 @@
 
 use std::str::FromStr;
 
+use anydb_base::SqlType;
 use anydb_pg_proto::{
   BeMessage, COLUMN_FLAG_PART_OF_KEY, DynamicOidMap, FeStartupPacket, OldTuple, PgLsn,
   PgOutputColumn, PgOutputMsg, PgOutputVersion, ProtoError, ReplMsg, Result, TupleData, TupleValue,
@@ -441,6 +442,28 @@ fn dynamic_oid_map_resolves_extension_type() {
   assert_eq!(map.oid_of("vector"), Some(16_400));
   assert!(map.resolve(16_400).is_some());
   assert!(map.resolve(16_403).is_none());
+}
+
+#[test]
+fn dynamic_oid_replacement_preserves_only_the_current_element() {
+  let mut map = DynamicOidMap::new();
+  let oid = 16_404;
+  assert_eq!(map.learn(oid, "_vector"), Some(SqlType::AnyArray));
+  assert_eq!(map.resolve_array_elem(oid), Some(SqlType::Vector));
+  assert_eq!(
+    map.insert_array(oid, "_i8", SqlType::Int1),
+    Some(SqlType::Vector)
+  );
+  assert_eq!(
+    map.insert(oid, "vector", SqlType::Vector),
+    Some(SqlType::AnyArray)
+  );
+  assert_eq!(map.resolve_array_elem(oid), None);
+  assert_eq!(map.resolve(oid), Some(SqlType::Vector));
+  assert_eq!(map.insert_array(oid, "_i8", SqlType::Int1), None);
+  assert_eq!(map.resolve(oid), Some(SqlType::AnyArray));
+  assert_eq!(map.resolve_array_elem(oid), Some(SqlType::Int1));
+  assert_eq!(map.len(), 1);
 }
 
 #[test]

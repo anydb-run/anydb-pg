@@ -3,11 +3,10 @@
 use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use anydb_base::{OwnedDatum, SqlType};
+use anydb_base::{OidMap, OwnedDatum, SqlType};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_binder::bind_sql;
-use anydb_pg_err::OidMap;
 use anydb_pg_parser::{Stmt as PgStmt, parse as parse_pg};
 use anydb_pg_plpgsql::{CallCfg, Error as PlError, Result as PlResult};
 use anydb_plan::RoleContext;
@@ -39,7 +38,7 @@ impl Drop for PlDepthGuard {
   }
 }
 
-impl<B: KvClient> EmbedRoutineHost<B> {
+impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   /// Builds an isolated child routine host sharing transaction and session
   /// state while scoping identity, role context, and prepared plans to the callee.
   pub(super) fn child_for_call(&self, identity: Option<(SessionIdentity, bool)>) -> Self {

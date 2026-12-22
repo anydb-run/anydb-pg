@@ -2,20 +2,21 @@
 //! NULLs, covering and non-covering scans, swapped distributions/index ids,
 //! partitioned tables, concurrent sessions and deterministic stage counters.
 
+#[path = "support/probe_store.rs"]
+mod probe_store;
 #[path = "support/mod.rs"]
 mod support;
 
 use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
-use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, SessionHandle, auth::auth_lookup};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome, SessionHandle, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
-
-use crate::support::SimEngine as _;
+use probe_store::{ProbeMetric, ProbeStore};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -24,7 +25,7 @@ fn sql<T>(out: PgResult<T>) -> Result<T, Box<dyn error::Error>> {
 }
 
 async fn exec(
-  session: &mut SessionHandle<MockTiKvClient>,
+  session: &mut SessionHandle<ScopedMemKvStore>,
   text: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   sql(session.execute(text).await)
@@ -44,7 +45,7 @@ fn col_values(out: &QueryOutcome, col: usize) -> Vec<String> {
 }
 
 async fn explain(
-  session: &mut SessionHandle<MockTiKvClient>,
+  session: &mut SessionHandle<ScopedMemKvStore>,
   query: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let out = exec(session, &format!("EXPLAIN {query}")).await?;
@@ -219,7 +220,7 @@ fn r8p5_sql_access_paths_cover_unique_nulls_covering_swaps_partition_and_writers
 }
 
 async fn embed_row_li(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ProbeStore>,
   query: &str,
 ) -> Result<Vec<Vec<String>>, Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -250,9 +251,12 @@ async fn embed_row_li(
 }
 
 async fn counter_session()
--> Result<(EmbedSqlSession<MockTiKvClient>, anydb_kv_mock::MockCluster), Box<dyn error::Error>> {
-  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-  let cluster = engine.sim_cluster().ok_or("mock cluster is unavailable")?;
+-> Result<(EmbedSqlSession<ProbeStore>, Rc<ProbeMetric>), Box<dyn error::Error>> {
+  let cluster = MockKvCluster::new();
+  let cfg = AnyDbConfig::default();
+  let codec = support::resolve_keyspace(&cluster, &cfg)?;
+  let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+  let engine = Rc::new(EngineCtx::from_backend_with_keyspace(store, codec, &cfg)?);
   let (org, db, role) = engine
     .seed(
       "r8p5_counter",
@@ -262,14 +266,14 @@ async fn counter_session()
     )
     .await?;
   let auth = auth_lookup(org, db, role).identity;
-  Ok((EmbedSqlSession::new(engine, auth), cluster))
+  Ok((EmbedSqlSession::new(engine, auth), metric))
 }
 
 #[test]
 fn r8p5_stage_counters_match_unique_covering_and_scan_paths() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (mut session, cluster) = counter_session().await?;
+    let (mut session, metric) = counter_session().await?;
     for sql_text in [
       "CREATE TABLE r8p5_m (id bigint PRIMARY KEY, a bigint, b bigint, payload text)",
       "CREATE UNIQUE INDEX r8p5_m_a ON r8p5_m (a)",
@@ -279,11 +283,11 @@ fn r8p5_stage_counters_match_unique_covering_and_scan_paths() -> TestResult {
       embed_row_li(&mut session, sql_text).await?;
     }
 
-    let before = cluster.user_scan_call_cnt();
+    let before = metric.user_scan_req_cnt.get();
     let point = embed_row_li(&mut session, "SELECT a FROM r8p5_m WHERE id = 2").await?;
     assert_eq!(point[0][0], "20");
     assert_eq!(
-      cluster.user_scan_call_cnt().saturating_sub(before),
+      metric.user_scan_req_cnt.get().saturating_sub(before),
       0,
       "primary-key point lookup must not issue a scan"
     );
@@ -298,10 +302,10 @@ fn r8p5_stage_counters_match_unique_covering_and_scan_paths() -> TestResult {
       .map(|row| row[0].as_str())
       .collect::<Vec<_>>()
       .join("\n");
-    let before = cluster.user_scan_call_cnt();
+    let before = metric.user_scan_req_cnt.get();
     let covered = embed_row_li(&mut session, "SELECT b, payload FROM r8p5_m WHERE b = 1").await?;
     assert_eq!(covered[0][1], "ten");
-    let delta = cluster.user_scan_call_cnt().saturating_sub(before);
+    let delta = metric.user_scan_req_cnt.get().saturating_sub(before);
     assert!(
       plan_text.contains("Index Only Scan") && plan_text.contains("r8p5_m_cov"),
       "covering path must avoid base-table fetch: {plan_text}"
@@ -311,11 +315,11 @@ fn r8p5_stage_counters_match_unique_covering_and_scan_paths() -> TestResult {
       "covering lookup must issue at least one scan stage"
     );
 
-    let before = cluster.user_scan_call_cnt();
+    let before = metric.user_scan_req_cnt.get();
     let full = embed_row_li(&mut session, "SELECT id FROM r8p5_m").await?;
     assert_eq!(full.len(), 3);
     assert_eq!(
-      cluster.user_scan_call_cnt().saturating_sub(before),
+      metric.user_scan_req_cnt.get().saturating_sub(before),
       1,
       "full table scan is one scan stage"
     );

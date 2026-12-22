@@ -8,14 +8,12 @@ use std::{
 };
 
 use anydb_base::{OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling, TimeoutKind};
+use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginVolatility, plugin_err};
 use anydb_exec::SyncCheckpoint;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, TransactionStatus};
-use anydb_plugin_spi::{
-  PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginSet, PluginSpec, PluginVolatility,
-  plugin_err,
-};
+use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSet, PluginSpec};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
@@ -36,7 +34,7 @@ fn set_abort_source(source: Option<Rc<AbortSource>>) {
 fn row_abort_probe(
   _args: &[OwnedDatum],
   _host: &mut dyn PluginHost,
-) -> anydb_plugin_spi::Result<OwnedDatum> {
+) -> anydb_engine_spi::Result<OwnedDatum> {
   ROW_ABORT_SOURCE.with(|slot| {
     if let Some(source) = slot.borrow().as_ref() {
       source.abort();
@@ -48,7 +46,7 @@ fn row_abort_probe(
 fn row_plugin_spin(
   _args: &[OwnedDatum],
   host: &mut dyn PluginHost,
-) -> anydb_plugin_spi::Result<OwnedDatum> {
+) -> anydb_engine_spi::Result<OwnedDatum> {
   ROW_ABORT_SOURCE.with(|slot| {
     if let Some(source) = slot.borrow().as_ref() {
       source.abort();
@@ -94,7 +92,7 @@ impl PgPlugin for RowProbePlugin {
 }
 
 async fn run_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
   budget: TimeoutBudget,
   token: &AbortToken,
@@ -219,8 +217,8 @@ fn row_expressions_observe_cancel_and_statement_timeout() -> TestResult {
 }
 
 async fn setup_ambient_tables(
-  _engine: &Rc<anydb_pg_engine::EngineCtx<MockTiKvClient>>,
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  _engine: &Rc<anydb_pg_engine::EngineCtx<ScopedMemKvStore>>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   token: &AbortToken,
 ) -> TestResult {
   let budget = TimeoutBudget::empty();
@@ -240,7 +238,7 @@ async fn setup_ambient_tables(
 }
 
 async fn suspend_portal(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   portal: &str,
   token: &AbortToken,
 ) -> TestResult {

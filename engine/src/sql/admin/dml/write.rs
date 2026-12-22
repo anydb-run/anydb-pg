@@ -2,10 +2,10 @@
 
 use super::*;
 
-impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   pub(super) async fn exec_admin_insert(
     &self,
-    plane: &TiKvAdminPlane<B>,
+    plane: &KvAdminPlane<B>,
     identity: &AdminIdentity,
     table: &str,
     pair_li: &[(String, ScalarVal)],
@@ -488,7 +488,7 @@ impl<B: KvClient + Clone + 'static> EmbedSqlSession<B> {
 
   pub(super) async fn exec_admin_delete(
     &self,
-    plane: &TiKvAdminPlane<B>,
+    plane: &KvAdminPlane<B>,
     identity: &AdminIdentity,
     table: &str,
     where_pair_li: &[(String, ScalarVal)],

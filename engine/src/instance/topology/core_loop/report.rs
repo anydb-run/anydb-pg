@@ -15,7 +15,7 @@ pub(super) struct LeasePublishStamp {
 type PublishWaiter = (TimeoutBudget, OneshotTx<Result<SnapshotPublishAck>>);
 
 /// Drains queued reports and group-commits pending `PublishSnapshot` waiters.
-pub(super) async fn drain_report_li<B: KvClient>(
+pub(super) async fn drain_report_li<B: KvStore + Clone + 'static>(
   report_rx: &CoreReportRx,
   engine: &EngineCtx<B>,
   coordinator: &RefCell<NodeCoordinator>,

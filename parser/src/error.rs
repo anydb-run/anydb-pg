@@ -2,9 +2,8 @@
 
 use core::result;
 
-use anydb_pg_err::{
-  PgDiag, SQLSTATE_INVALID_ESCAPE_SEQUENCE, SQLSTATE_STATEMENT_TOO_COMPLEX, SQLSTATE_SYNTAX_ERROR,
-};
+use anydb_base::{PgDiag, SQLSTATE_STATEMENT_TOO_COMPLEX};
+use anydb_pg_err::{SQLSTATE_INVALID_ESCAPE_SEQUENCE, SQLSTATE_SYNTAX_ERROR};
 use thiserror::Error;
 
 use crate::span::Span;

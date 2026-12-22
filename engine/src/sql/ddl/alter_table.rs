@@ -4,7 +4,7 @@ use core::slice;
 
 use anydb_base::tso_physical_ms;
 use anydb_ddl::{DdlCall, HnswBuildCall, HnswBuildTarget, IndexBuildReq};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_partition::{
   Error as PartError, PartBound, PartValue, PartitionDirectory, PartitionHost,
 };
@@ -78,7 +78,7 @@ pub(super) enum ActionFlow {
   Stop,
 }
 
-pub(super) async fn exec_alter_table<B: KvClient>(
+pub(super) async fn exec_alter_table<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   bridge: Option<&BridgeCtx<'_, B>>,
   tbl: &AlterTable,
@@ -454,7 +454,7 @@ pub(super) async fn exec_alter_table<B: KvClient>(
 
 pub(super) type ResolvedColumnType = (SqlType, Option<SqlType>, Option<u32>, i32);
 
-pub(super) fn resolve_column_type_node<B: KvClient>(
+pub(super) fn resolve_column_type_node<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   tn: &TypeName,
   arena: &AstArena<'_>,

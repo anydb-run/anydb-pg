@@ -4,7 +4,7 @@ use anydb_catalog::{CATALOG_SCAN_PAGE_ROW_MAX, RawPair};
 use anydb_net::PID_NODE_MASK;
 use anydb_pg_server::cluster::WireCancel;
 use anydb_runtime::runtime::reopen_feed;
-use hio::chan::{AsyncRx, spsc};
+use hio_chan::{AsyncRx, spsc};
 
 use super::{
   fanout::{NodeCancelMsg, NodeNotifyMsg, apply_fanout_cancel, deliver_fanout_notify},
@@ -26,7 +26,7 @@ enum SignalAction {
 }
 
 /// Node prefix owner of one listener, derived from the wire node pid.
-fn local_node_id<B: KvClient>(engine: &EngineCtx<B>) -> u64 {
+fn local_node_id<B: KvStore + Clone + 'static>(engine: &EngineCtx<B>) -> u64 {
   node_id_of_pid(engine.node_pid_u32())
 }
 
@@ -53,7 +53,10 @@ enum CancelSource<S: CdcFeedSpi> {
 }
 
 /// One cross-node cancel-signal listener fed by `SYS_CANCEL_SIGNAL`.
-pub struct EmbedCancelListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed> {
+pub struct EmbedCancelListener<
+  B: KvStore + Clone + 'static = PendingKvStore,
+  S: CdcFeedSpi = BackgroundCdcFeed,
+> {
   engine: Rc<EngineCtx<B>>,
   /// Local backend pids aborted by the latest poll.
   pid_li: Vec<u32>,
@@ -74,7 +77,7 @@ pub struct EmbedCancelListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFee
   started: bool,
 }
 
-impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
+impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
   /// Builds one listener consuming fanned-out events from the Infra core.
   #[must_use]
   pub fn from_fanout(engine: Rc<EngineCtx<B>>, rx: AsyncRx<spsc::Ring<NodeCancelMsg>>) -> Self {
@@ -372,7 +375,9 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListener<B, S> {
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> CancelListenerSpi for EmbedCancelListener<B, S> {
+impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> CancelListenerSpi
+  for EmbedCancelListener<B, S>
+{
   async fn poll(&mut self) -> ServerResult<()> {
     if self.invalid {
       self.rebuild().await?;
@@ -406,7 +411,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> CancelListenerSpi for EmbedCancelL
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi> EmbedClusterHook<B, S> {
+impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> EmbedClusterHook<B, S> {
   /// Persists one wire `CancelRequest` for the target compute node.
   ///
   /// The request is authenticated by the session secret the client received in
@@ -460,7 +465,7 @@ pub(crate) struct SessionCancel {
 
 impl SessionCancel {
   /// Builds and registers one cancel source.
-  pub(crate) fn register<B: KvClient>(
+  pub(crate) fn register<B: KvStore + Clone + 'static>(
     engine: &EngineCtx<B>,
     pid: u32,
     activity: SessionActivity,
@@ -476,7 +481,11 @@ impl SessionCancel {
   /// activity row, the server-side abort hook registration and the recorded
   /// cancel reason of `pid` all survive the rearm; rebuilding the whole
   /// registration would drop them.
-  pub(crate) fn take_cancelled<B: KvClient>(&mut self, engine: &EngineCtx<B>, pid: u32) -> bool {
+  pub(crate) fn take_cancelled<B: KvStore + Clone + 'static>(
+    &mut self,
+    engine: &EngineCtx<B>,
+    pid: u32,
+  ) -> bool {
     if !self.source.is_aborted() {
       return false;
     }
@@ -490,7 +499,7 @@ impl SessionCancel {
   }
 
   /// Moves the registration from `old_pid` to `new_pid`.
-  pub(crate) fn rebind<B: KvClient>(
+  pub(crate) fn rebind<B: KvStore + Clone + 'static>(
     &mut self,
     engine: &EngineCtx<B>,
     old_pid: u32,
@@ -513,7 +522,10 @@ enum NotifySource<S: CdcFeedSpi> {
 }
 
 /// One node-level notification listener fed by the `SYS_NOTIFY_LOG` CDC stream.
-pub struct EmbedNotifyListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed> {
+pub struct EmbedNotifyListener<
+  B: KvStore + Clone + 'static = PendingKvStore,
+  S: CdcFeedSpi = BackgroundCdcFeed,
+> {
   engine: Rc<EngineCtx<B>>,
   source: NotifySource<S>,
   /// Last commit timestamp fully consumed from the stream.
@@ -522,7 +534,7 @@ pub struct EmbedNotifyListener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFee
   invalid: bool,
 }
 
-impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedNotifyListener<B, S> {
+impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> EmbedNotifyListener<B, S> {
   /// Builds one listener consuming fanned-out events from the Infra core.
   #[must_use]
   pub fn from_fanout(engine: Rc<EngineCtx<B>>, rx: AsyncRx<spsc::Ring<NodeNotifyMsg>>) -> Self {
@@ -581,7 +593,9 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> EmbedNotifyListener<B, S> {
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B>> NotifyListenerSpi for EmbedNotifyListener<B, S> {
+impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> NotifyListenerSpi
+  for EmbedNotifyListener<B, S>
+{
   async fn poll(&mut self) -> ServerResult<()> {
     if self.invalid {
       self.rebuild().await?;

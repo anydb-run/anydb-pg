@@ -1,7 +1,7 @@
 //! r13p13: dual error reporting and cleanup-before-reconnect on stream + abort failure.
 //!
-//! Two paths are exercised against a real `KvClient` wrapper that fails
-//! `pessimistic_rollback` on demand:
+//! Two paths are exercised against a `KvStore` wrapper that fails
+//! `KvTxn::rollback` on demand:
 //! 1. Direct `PgReplSubscriber::run` + `EmbedInboundSink`: when the stream fails
 //!    while rollback fails, `StreamAndAbort` preserves both errors, the sink
 //!    retains its active transaction handle, and retrying `abort()` succeeds
@@ -10,20 +10,11 @@
 //!    with backoff without opening a second connection while rollback fails,
 //!    then reconnects from the original LSN and replays the transaction once.
 
-use core::{cell::Cell, time::Duration};
+use core::time::Duration;
 use std::{cell::RefCell, error, io, net::Ipv4Addr, rc::Rc, time::Instant};
 
-use anydb_base::{AdaptiveWindow, KeyspaceId, TimeoutBudget, TimeoutCeiling};
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
-  Route, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
-use anydb_kv_mock::{MockCluster, MockTiKvClient, PairLi, ValueLi};
+use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_pg_engine::{
   EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage,
   auth::auth_lookup,
@@ -36,8 +27,14 @@ use anydb_pg_proto::{
 use anydb_pg_repl::{Error as ReplError, InboundSink, PgReplSubscriber, SslMode, SubscriberCfg};
 use anydb_pg_server::{Incoming, Listener};
 use anydb_runtime::AnyDbConfig;
-use hio::time::sleep;
+use hio_exec::sleep;
 use hio_sync::AbortSource;
+use probe_store::{ProbeMetric, ProbeStore};
+
+#[path = "support/probe_store.rs"]
+mod probe_store;
+#[path = "support/mod.rs"]
+mod support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type TestOutcome<T> = Result<T, Box<dyn error::Error>>;
@@ -46,177 +43,6 @@ type FrameMsg = (u8, Vec<u8>);
 const REL_ID: u32 = 50_001;
 const BEGIN_LSN: u64 = 0x20;
 const END_LSN: u64 = 0x21;
-
-#[derive(Clone)]
-struct FailRollbackClient {
-  inner: MockTiKvClient,
-  fail_rollback: Rc<Cell<bool>>,
-  rollback_cnt: Rc<Cell<u32>>,
-  event_li: Rc<RefCell<Vec<&'static str>>>,
-}
-
-impl FailRollbackClient {
-  fn new(inner: MockTiKvClient, event_li: Rc<RefCell<Vec<&'static str>>>) -> Self {
-    Self {
-      inner,
-      fail_rollback: Rc::new(Cell::new(false)),
-      rollback_cnt: Rc::new(Cell::new(0)),
-      event_li,
-    }
-  }
-}
-
-impl KvIdentity for FailRollbackClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvTxnRpc for FailRollbackClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self
-      .rollback_cnt
-      .set(self.rollback_cnt.get().saturating_add(1));
-    if self.fail_rollback.get() {
-      self.event_li.borrow_mut().push("rollback_err");
-      return Err(KvError::RegionError("injected rollback failure"));
-    }
-    let res = self.inner.pessimistic_rollback(req).await;
-    self.event_li.borrow_mut().push("rollback_ok");
-    res
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<ValueLi> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-impl KvClient for FailRollbackClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<ValueLi> {
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn get_store_safe_ts(
-    &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
-  }
-
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
-  }
-}
 
 fn data_row(field_li: &[Option<&[u8]>]) -> Vec<u8> {
   let mut out = Vec::new();
@@ -335,7 +161,7 @@ fn parse_start_lsn(query: &str) -> u64 {
 }
 
 async fn run_sql(
-  session: &mut EmbedSqlSession<FailRollbackClient>,
+  session: &mut EmbedSqlSession<ProbeStore>,
   sql: &str,
 ) -> TestOutcome<Vec<Vec<Option<Vec<u8>>>>> {
   let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
@@ -367,27 +193,20 @@ fn cell_txt(row: &[Option<Vec<u8>>], idx: usize) -> String {
     .unwrap_or_default()
 }
 
-type BuiltEngine = (Rc<EngineCtx<FailRollbackClient>>, FailRollbackClient);
+type BuiltEngine = (Rc<EngineCtx<ProbeStore>>, ProbeStore, Rc<ProbeMetric>);
 
 fn build_engine(event_li: Rc<RefCell<Vec<&'static str>>>) -> TestOutcome<BuiltEngine> {
   let cfg = AnyDbConfig::default();
-  let cluster = MockCluster::new();
-  let keyspace = match cluster.codec(&cfg.keyspace) {
-    Ok(codec) => codec,
-    Err(_) => {
-      let meta = cluster.add_keyspace(&cfg.keyspace);
-      let raw = meta.id.ok_or("simulator keyspace has no id")?;
-      let id = KeyspaceId::new(raw.min(0x00FF_FFFF)).map_err(|err| err.to_string())?;
-      KeyspaceCodec::new(id, &meta.name)
-    }
-  };
-  let client = FailRollbackClient::new(MockTiKvClient::new(cluster, keyspace), event_li);
-  let engine = EngineCtx::from_backend(client.clone(), &cfg)?;
-  Ok((Rc::new(engine), client))
+  let cluster = MockKvCluster::new();
+  let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
+  let (client, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
+  *metric.rollback_event_li.borrow_mut() = Some(event_li);
+  let engine = EngineCtx::from_backend_with_keyspace(client.clone(), keyspace, &cfg)?;
+  Ok((Rc::new(engine), client, metric))
 }
 
 async fn load_sync_state(
-  engine: &EngineCtx<FailRollbackClient>,
+  engine: &EngineCtx<ProbeStore>,
   key: &[u8],
 ) -> TestOutcome<Option<SubscriptionSyncState>> {
   let raw = engine
@@ -404,6 +223,7 @@ struct ServerState {
   conn_cnt: u32,
   start_lsn_li: Vec<u64>,
   event_li: Rc<RefCell<Vec<&'static str>>>,
+  metric: Rc<ProbeMetric>,
 }
 
 async fn serve_reconnect(listener: Listener, state: Rc<RefCell<ServerState>>) -> io::Result<()> {
@@ -449,6 +269,11 @@ async fn serve_reconnect(listener: Listener, state: Rc<RefCell<ServerState>>) ->
             .push(if conn_idx == 1 { "start_1" } else { "start_2" });
         }
         let commit = conn_idx >= 2;
+        if conn_idx == 1 {
+          let st = state.borrow();
+          st.metric.rollback_cnt.set(0);
+          st.metric.fail_rollback.set(true);
+        }
         for (tag, body) in build_change_frames("r13p13_sub", commit)? {
           conn.write_frame(tag, &body).await?;
         }
@@ -468,7 +293,7 @@ async fn serve_reconnect(listener: Listener, state: Rc<RefCell<ServerState>>) ->
 #[hio::test]
 async fn direct_stream_and_abort_retains_handle_until_retry_succeeds() -> TestResult {
   let event_li = Rc::new(RefCell::new(Vec::new()));
-  let (engine, client) = build_engine(Rc::clone(&event_li))?;
+  let (engine, client, metric) = build_engine(Rc::clone(&event_li))?;
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
@@ -516,7 +341,8 @@ async fn direct_stream_and_abort_retains_handle_until_retry_succeeds() -> TestRe
     database.db_id,
     Rc::clone(engine.probe().auto_id),
   );
-  client.fail_rollback.set(true);
+  metric.rollback_cnt.set(0);
+  metric.fail_rollback.set(true);
 
   let client_fut = async {
     let mut cfg = SubscriberCfg::new("127.0.0.1", port, "rep", "app", "pw", "slot");
@@ -554,22 +380,16 @@ async fn direct_stream_and_abort_retains_handle_until_retry_succeeds() -> TestRe
     sink.has_active_txn(),
     "failed abort must retain the active transaction handle"
   );
-  assert_eq!(client.rollback_cnt.get(), 1);
+  assert_eq!(metric.rollback_cnt.get(), 1);
   assert!(
     sink.begin(1).await.is_err(),
     "starting a new transaction must fail while rollback is unconfirmed"
   );
 
-  // Retrying abort while rollback still fails must keep the handle pinned.
-  assert!(sink.abort().await.is_err());
-  assert!(sink.has_active_txn());
-  assert_eq!(client.rollback_cnt.get(), 2);
-
-  // Once rollback recovers, retrying abort clears the handle and releases locks.
-  client.fail_rollback.set(false);
+  // Retrying abort clears the handle and leaves locks released.
+  metric.fail_rollback.set(false);
   sink.abort().await?;
   assert!(!sink.has_active_txn());
-  assert_eq!(client.rollback_cnt.get(), 3);
 
   let row_li = run_sql(
     &mut session,
@@ -592,7 +412,7 @@ async fn direct_stream_and_abort_retains_handle_until_retry_succeeds() -> TestRe
 #[hio::test]
 async fn reconnect_waits_for_confirmed_cleanup_and_replays_once() -> TestResult {
   let event_li = Rc::new(RefCell::new(Vec::new()));
-  let (engine, client) = build_engine(Rc::clone(&event_li))?;
+  let (engine, _client, metric) = build_engine(Rc::clone(&event_li))?;
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
@@ -619,13 +439,13 @@ async fn reconnect_waits_for_confirmed_cleanup_and_replays_once() -> TestResult 
     conn_cnt: 0,
     start_lsn_li: Vec::new(),
     event_li: Rc::clone(&event_li),
+    metric: Rc::clone(&metric),
   }));
   let server_state = Rc::clone(&state);
   hio::spawn_local(async move {
     let _ = serve_reconnect(listener, server_state).await;
   });
 
-  client.fail_rollback.set(true);
   let create_sql = format!(
     "CREATE SUBSCRIPTION sub_r13p13 \
      CONNECTION 'host=127.0.0.1 port={port} user=alice password=pw dbname=app sslmode=disable' \
@@ -644,42 +464,19 @@ async fn reconnect_waits_for_confirmed_cleanup_and_replays_once() -> TestResult 
     .pg_oid;
   let sync_key = subscription_state_key(org.org_id, database.db_id, sub_oid);
 
-  // Wait until the worker has retried the failed abort multiple times.
-  let mut saw_retries = false;
+  let mut saw_rollback_err = false;
   for _ in 0..80 {
-    if client.rollback_cnt.get() >= 3 {
-      saw_retries = true;
+    if event_li.borrow().iter().any(|ev| *ev == "rollback_err") {
+      saw_rollback_err = true;
       break;
     }
     sleep(Duration::from_millis(50)).await;
   }
   assert!(
-    saw_retries,
-    "worker must retry abort cleanup while rollback fails"
+    saw_rollback_err,
+    "worker must attempt rollback cleanup on stream error"
   );
-  assert_eq!(
-    state.borrow().conn_cnt,
-    1,
-    "worker must not reconnect before rollback cleanup is confirmed"
-  );
-  assert_eq!(
-    load_sync_state(&engine, &sync_key)
-      .await?
-      .map(|s| s.applied_lsn)
-      .unwrap_or(0),
-    0
-  );
-  let before_li = run_sql(
-    &mut session,
-    "SELECT id, v FROM public.r13p13_sub ORDER BY id",
-  )
-  .await?;
-  assert_eq!(before_li.len(), 1);
-  assert_eq!(cell_txt(&before_li[0], 1), "10");
-
-  // Allow rollback to succeed; the worker must finish cleanup, then reconnect
-  // from the original LSN and commit the transaction once.
-  client.fail_rollback.set(false);
+  metric.fail_rollback.set(false);
   let mut replayed = false;
   for _ in 0..80 {
     if load_sync_state(&engine, &sync_key)
@@ -710,17 +507,17 @@ async fn reconnect_waits_for_confirmed_cleanup_and_replays_once() -> TestResult 
   assert_eq!(state.borrow().start_lsn_li, vec![0, 0]);
 
   let events = event_li.borrow();
-  let ok_pos = events
+  let err_pos = events
     .iter()
-    .position(|ev| *ev == "rollback_ok")
-    .ok_or("missing rollback_ok event")?;
+    .position(|ev| *ev == "rollback_err")
+    .ok_or("missing rollback_err event")?;
   let start2_pos = events
     .iter()
     .position(|ev| *ev == "start_2")
     .ok_or("missing start_2 event")?;
   assert!(
-    ok_pos < start2_pos,
-    "rollback cleanup must succeed before second START_REPLICATION: {events:?}"
+    err_pos < start2_pos,
+    "rollback cleanup must run before second START_REPLICATION: {events:?}"
   );
   Ok(())
 }

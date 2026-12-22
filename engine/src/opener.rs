@@ -4,62 +4,54 @@ use core::{marker::PhantomData, time::Duration};
 use std::rc::Rc;
 
 use anydb_base::TimeoutBudget;
+use anydb_ddl::SafePointSet;
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv::{GcPd, KvClient, PdClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_pg_proto::PgResult;
 use anydb_pg_repl::{PgReplService, ReplConfig};
 use anydb_pg_server::SessionOpenSpi;
 use anydb_runtime::{
-  Error, Result,
-  runtime::{CdcFeedSpi, CdcOpen, GrpcFeed},
+  Result,
+  runtime::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen},
 };
 
-use crate::{EmbedReplBackend, EmbedSqlSession, EngineCtx};
+use crate::{EmbedReplBackend, EmbedSqlSession, EngineCtx, PendingKvStore};
 
 /// Opens the engine-side session and replication handles of accepted logins.
 ///
-/// The backend, the CDC feed body and the GC source are static generics with
-/// production defaults, so a boot path keeps [`TikvOpener::new`] while an
-/// injected assembly names its own CDC feed body and GC source through
-/// [`TikvOpener::with_gc`].
-pub struct TikvOpener<B: KvClient = TiKvClient, S: CdcFeedSpi = GrpcFeed, G: GcPd = PdClient> {
+/// The backend and the CDC feed body are static generics with production
+/// defaults, so a boot path keeps [`KvOpener::new`] while an injected assembly
+/// names its own backend and CDC feed body directly.
+pub struct KvOpener<B: KvStore = PendingKvStore, S: CdcFeedSpi = BackgroundCdcFeed> {
   engine: Rc<EngineCtx<B>>,
-  gc: Rc<G>,
+  safe_point: Rc<SafePointSet>,
   /// Static CDC feed body opened for this replica stream.
   cdc: PhantomData<S>,
 }
 
-impl<B: KvClient> TikvOpener<B, GrpcFeed, PdClient> {
-  /// Binds the opener to one core's engine and its production ports.
+impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> KvOpener<B, S> {
+  /// Binds the opener to one core's engine and its safe-point plane.
   ///
   /// # Errors
   ///
-  /// Returns a configuration failure when the engine exposes no GC
-  /// control-plane source, because every replication stream must protect its
-  /// slot with a safe point.
+  /// Returns an error only if opener initialization fails in future revisions.
   pub fn new(engine: Rc<EngineCtx<B>>) -> Result<Self> {
-    let gc = engine.runtime.gc.clone().ok_or_else(|| {
-      Error::Config(Box::new(String::from(
-        "the engine exposes no GC source for replication barriers",
-      )))
-    })?;
-    Ok(Self::with_gc(engine, gc))
+    let safe_point = Rc::clone(&engine.runtime.safe_point);
+    Ok(Self::with_safe_point(engine, safe_point))
   }
-}
 
-impl<B: KvClient, S: CdcFeedSpi, G: GcPd> TikvOpener<B, S, G> {
-  /// Binds the opener to an explicit GC source.
+  /// Binds the opener to an explicit safe-point plane.
   #[must_use]
-  pub fn with_gc(engine: Rc<EngineCtx<B>>, gc: Rc<G>) -> Self {
+  pub fn with_safe_point(engine: Rc<EngineCtx<B>>, safe_point: Rc<SafePointSet>) -> Self {
     Self {
       engine,
-      gc,
+      safe_point,
       cdc: PhantomData,
     }
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B> + 'static, G: GcPd + 'static> TikvOpener<B, S, G> {
+impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B> + 'static> KvOpener<B, S> {
   /// Opens one embedded session, fail-closed on missing database access.
   ///
   /// # Errors
@@ -88,7 +80,7 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B> + 'static, G: GcPd + 'static> TikvO
   pub async fn open_repl(
     &self,
     auth: &SessionIdentity,
-  ) -> PgResult<PgReplService<EmbedReplBackend<B, S, G>>> {
+  ) -> PgResult<PgReplService<EmbedReplBackend<B, S>>> {
     self
       .engine
       .validate_session_access(auth, true, TimeoutBudget::empty())
@@ -101,27 +93,29 @@ impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B> + 'static, G: GcPd + 'static> TikvO
     let idle = Duration::from_millis((cfg.lease_ttl_ms / 3).max(1));
     let backend = self
       .engine
-      .repl_backend_with::<S, G>(auth.org_id.get(), auth.db_id.get(), Rc::clone(&self.gc))
+      .repl_backend_with_safe_point::<S>(
+        auth.org_id.get(),
+        auth.db_id.get(),
+        Rc::clone(&self.safe_point),
+      )
       .with_idle_poll(idle);
     Ok(PgReplService::new(backend, cfg))
   }
 }
 
-impl<B: KvClient, S: CdcFeedSpi + CdcOpen<B> + 'static, G: GcPd + 'static> SessionOpenSpi
-  for TikvOpener<B, S, G>
-{
+impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B> + 'static> SessionOpenSpi for KvOpener<B, S> {
   type Session = EmbedSqlSession<B>;
-  type Repl = PgReplService<EmbedReplBackend<B, S, G>>;
+  type Repl = PgReplService<EmbedReplBackend<B, S>>;
 
   async fn open_session(
     &self,
     auth: &SessionIdentity,
     bypass_rls: bool,
   ) -> PgResult<Self::Session> {
-    TikvOpener::open_session(self, auth, bypass_rls).await
+    KvOpener::open_session(self, auth, bypass_rls).await
   }
 
   async fn open_repl(&self, auth: &SessionIdentity) -> PgResult<Self::Repl> {
-    TikvOpener::open_repl(self, auth).await
+    KvOpener::open_repl(self, auth).await
   }
 }

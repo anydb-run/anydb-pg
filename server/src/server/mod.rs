@@ -14,14 +14,14 @@ use core::{
 };
 use std::{borrow::Cow, io::Error as IoError, rc::Rc, time::Instant};
 
-use anydb_base::{Error as BaseError, TimeoutBudget, TimeoutKind};
+use anydb_base::{Error as BaseError, PgDiag, TimeoutBudget, TimeoutKind};
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, ResumedConn as NetResumedConn, SessionIdentity};
 use anydb_net::{
-  CancelRegistry, CancelReq, CoreCfg, CoreServer, CoreStat, IoStream, PID_NODE_MASK,
-  SessionIdentityTable, Shutdown, is_local_pid, is_valid_session_pid, pid_node_id,
+  CancelRegistry, CancelReq, CoreServer, PID_NODE_MASK, SessionIdentityTable, Shutdown,
+  is_local_pid, is_valid_session_pid, pid_node_id,
 };
 use anydb_pg_err::{
-  PgDiag, SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_CANNOT_CONNECT_NOW,
+  SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_CANNOT_CONNECT_NOW,
   SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_CATALOG_NAME,
   SQLSTATE_TOO_MANY_CONNECTIONS,
 };
@@ -31,14 +31,10 @@ use anydb_pg_proto::{
   SERVER_ENCODING, SERVER_VERSION, SERVER_VERSION_NUM, STANDARD_CONFORMING_STRINGS, Severity,
   SqlSessionSpi, TIME_ZONE, TransactionStatus,
 };
-use hio::{
-  Either, current_net_core,
-  rt::tuning::SchedGroup,
-  select,
-  sync::{AbortSource, AbortToken},
-  time::{sleep, timeout},
-  try_spawn_local_in,
-};
+use hio::{Either, current_net_core, rt::tuning::SchedGroup, select, try_spawn_local_in};
+use hio_conn::{CoreCfg, CoreStat, IoStream};
+use hio_exec::{sleep, timeout};
+use hio_sync::{AbortSource, AbortToken};
 use ihash::HashMap;
 
 use crate::{

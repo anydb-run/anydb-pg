@@ -2,7 +2,8 @@ use anydb_base::{DatabaseId, OrgId, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_pg_engine::{EngineCtx, RuntimeInvalidation, engine::subscription_state_key};
 use anydb_pg_proto::SqlSessionSpi;
-use hio::{MockRuntime, time::sleep};
+use hio::Runtime;
+use hio_exec::sleep;
 use hio_sync::AbortSource;
 
 use super::*;
@@ -10,7 +11,7 @@ use crate::support::{self, SimEngine};
 
 /// Waits until the distributed subscription lease of `pg_oid` is visible.
 async fn wait_sub_lease(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
   pg_oid: u32,
@@ -37,7 +38,7 @@ async fn wait_sub_lease(
 
 /// Waits until the distributed subscription lease is gone.
 async fn wait_sub_lease_gone(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
   pg_oid: u32,
@@ -63,7 +64,7 @@ async fn wait_sub_lease_gone(
 }
 
 fn subscription_oid(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
   name: &str,
@@ -92,7 +93,7 @@ fn subscription_state_keys(org_id: OrgId, db_id: DatabaseId, pg_oid: u32) -> Vec
 
 #[test]
 fn r31p18_restart_reconciles_enabled_subscriptions_and_acquires_lease() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
     let engine = Rc::new(support::mock_engine(&cfg)?);
@@ -207,7 +208,7 @@ fn r31p18_restart_reconciles_enabled_subscriptions_and_acquires_lease() -> TestR
 
 #[test]
 fn r31p18_cross_core_drop_stops_worker_cleans_state_and_reports_missing() -> TestResult {
-  let rt = MockRuntime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
     let engine_a = Rc::new(support::mock_engine(&cfg)?);

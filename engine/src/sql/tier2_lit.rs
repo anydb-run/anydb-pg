@@ -3,7 +3,7 @@
 use core::mem::take;
 
 use anydb_expr::{ExprNode, FuncId};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_parser::{
   AstArena, Expr, ExprAstId, Literal, Node, NodeList, Stmt, StrKind, UnaryOp, parse,
 };
@@ -243,7 +243,7 @@ fn is_pure_sql_udf_node(node: &PlanNode) -> bool {
   }
 }
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Returns whether a scalar `LANGUAGE sql` routine accesses relations, runs
   /// multiple statements, or uses planner nodes outside synchronous `SqlUdfEval`.
   pub(super) async fn sql_routine_needs_live_host(
@@ -673,7 +673,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
   }
 }
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Converts the first row left by [`Self::eval_routine_arg_li`] into datums.
   pub(super) fn take_eval_output(&mut self) -> Vec<OwnedDatum> {
     let col_ty_li = self
@@ -727,7 +727,7 @@ impl<B: KvClient> EmbedSqlSession<B> {
 /// Parameter OIDs and output metadata inferred for one `SELECT pl_fn(...)` call.
 pub(super) type PlSelectDesc = (Rc<Vec<u32>>, Rc<Vec<String>>, Rc<Vec<SqlType>>);
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Describes a top-level `SELECT pl_fn(...)` call for Extended Query `Parse`.
   pub(super) fn pl_select_describe(&self, text: &str) -> Option<PlSelectDesc> {
     let (name, col_label, arg_li) = parse_routine_call_ast(text, true)?;

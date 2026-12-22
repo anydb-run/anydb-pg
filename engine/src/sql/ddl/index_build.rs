@@ -1,7 +1,7 @@
 //! Index key extraction and GIN/HNSW registration helpers.
 
 use anydb_index::compile_expr;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{
   index_expr::is_binary_expr,
@@ -10,7 +10,7 @@ use super::{
 };
 
 /// Registers a named GIN text-search index definition in `Tier2State`.
-pub(super) fn register_gin_index<B: KvClient>(
+pub(super) fn register_gin_index<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   table_meta: &TableMeta,
   new_index: &IndexMeta,

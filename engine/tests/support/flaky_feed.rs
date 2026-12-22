@@ -3,8 +3,8 @@
 use core::cell::Cell;
 
 use anydb_cdc::{CdcChangeBatch, Error};
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_base::KeyspaceCodec;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_runtime::runtime::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed};
 use anydb_runtime_mock::MockCdcFeed;
 
@@ -34,15 +34,15 @@ impl CdcFeedSpi for FlakyFeed {
   }
 }
 
-impl CdcOpen<MockTiKvClient> for FlakyFeed {
+impl CdcOpen<ScopedMemKvStore> for FlakyFeed {
   fn open(
-    client: &MockTiKvClient,
+    store: &ScopedMemKvStore,
     keyspace: &KeyspaceCodec,
     cfg: anydb_cdc::PipelineCfg,
   ) -> anydb_runtime::Result<RuntimeCdcFeed<Self>> {
     OPEN_CNT.set(OPEN_CNT.get() + 1);
     Ok(RuntimeCdcFeed::new(Self {
-      inner: MockCdcFeed::new(client.cluster().clone(), keyspace.clone(), cfg),
+      inner: MockCdcFeed::new(store.clone(), keyspace.clone(), cfg),
     }))
   }
 }

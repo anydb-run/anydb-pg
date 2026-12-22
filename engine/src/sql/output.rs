@@ -2,7 +2,7 @@
 
 use core::mem::size_of;
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{prelude::*, *};
 
@@ -66,7 +66,7 @@ pub(super) fn result_needs_time_zone(col_ty_li: &[SqlType], col_fmt_li: &[Format
     .any(|(&ty, &fmt)| fmt == FormatCode::Text && col_ty_needs_time_zone(ty))
 }
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Flat-encodes statement rows into the output buffers.
   ///
   /// Shared by the generic execution tail and the zero-transaction point

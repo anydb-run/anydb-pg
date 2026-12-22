@@ -6,7 +6,7 @@
 //! runtime knobs and billing, the node lease proofs, the invalidation plumbing
 //! and the plugin registry.
 
-use core::{any::Any, cell::Cell, result::Result as CoreResult, time::Duration};
+use core::{cell::Cell, result::Result as CoreResult, time::Duration};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{
@@ -14,10 +14,8 @@ use anydb_base::{
 };
 use anydb_plan::plan_cache::SharedPlanCache;
 use anydb_usage::{HOUR_MS, LocalMetaUsageBatch, LocalMetaUsageMap, LocalUsageBatch};
-use hio::{
-  chan::{AsyncTx, TrySendErr, spsc},
-  time::{sleep, timeout},
-};
+use hio_chan::{AsyncTx, TrySendErr, spsc};
+use hio_exec::{sleep, timeout};
 
 pub(crate) use super::{
   catalog_view::{CatalogSnapCache, StatsTableCache},
@@ -83,7 +81,7 @@ async fn send_meta_batch_backpressure(
   }
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Whether any worker-to-Infra usage output channel is installed.
   #[inline]
   pub(crate) fn has_usage_output(&self) -> bool {
@@ -166,14 +164,9 @@ impl<B: KvClient> EngineCtx<B> {
 
   /// Reads and clears the backend core's raw read counters.
   ///
-  /// The real TiKV client records both processed rows and processed version
-  /// bytes. Injected test clients without the concrete counter surface fall
-  /// back to the injected read-row hook and report zero read bytes.
+  /// Backends without a concrete counter hook report zero read bytes.
   #[inline]
   pub(crate) fn take_read_usage(&self) -> (u64, u64) {
-    if let Some(client) = (&self.backend as &dyn Any).downcast_ref::<TiKvClient>() {
-      return client.take_read_usage();
-    }
     ((self.read_row_take_fn)(&self.backend), 0)
   }
 
@@ -396,7 +389,7 @@ impl IdleDbTracker {
   }
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Captures the current drop/eviction generation of `(org_id, db_id)`.
   pub(crate) fn txid_scope_gen(&self, org_id: OrgId, db_id: DatabaseId) -> TxIdScopeGen {
     self
@@ -594,8 +587,8 @@ fn trim_tso_map(map: &mut HashMap<OrgId, Tso>, cap: usize) {
 }
 
 /// Resident catalog, allocators and open stores of one core.
-pub(crate) struct CatalogPlane<B: KvClient> {
-  /// Catalog bound to this core's TiKV client.
+pub(crate) struct CatalogPlane<B: KvStore> {
+  /// Catalog bound to this core's KV store.
   pub(crate) kv: Rc<Catalog<B>>,
   /// Lazily loaded per-database catalog view of this core.
   pub(crate) dir: Rc<RefCell<OrgCatalog>>,
@@ -604,7 +597,7 @@ pub(crate) struct CatalogPlane<B: KvClient> {
   /// Per-core auto-increment windows.
   pub(crate) auto_id: Rc<AutoIdCache<B>>,
   /// Cluster-global identifier allocator over `SYS_AUTOID`.
-  pub(crate) sys_id: Rc<SysIdAllocator<TiKvAutoIdStore<B>>>,
+  pub(crate) sys_id: Rc<SysIdAllocator<KvAutoIdStore<B>>>,
   /// Bounded strong+weak cache of per-database durable write-xid allocators.
   pub(crate) txid_alloc_map: RefCell<TxIdAllocCache<B>>,
   /// Byte-weighted SIEVE cache of decoded `SYS_STATS` catalogs.
@@ -624,24 +617,22 @@ pub(crate) struct CatalogPlane<B: KvClient> {
 }
 
 /// Storage wiring of one core: backends, keyspaces and the timestamp source.
-pub(crate) struct StorePlane<B: KvClient> {
+pub(crate) struct StorePlane<B: KvStore> {
   /// Control-plane backend bound to the `<prefix>_sys` keyspace.
   ///
   /// Orgs, roles, the catalog, auto-increment watermarks and coordination
   /// leases live here instead of competing with the user data plane.
   pub(crate) sys_backend: B,
-  /// Shared per-core transport behind every real TiKV client.
-  pub(crate) real_transport: Option<TiKvTransport>,
-  /// Shared per-core coprocessor client (populated when targeting real TiKV).
-  pub(crate) copr_client: Option<Rc<CoprClient<B>>>,
-  /// Resolved keyspace.
+  /// Resolved control-plane keyspace.
+  pub(crate) sys_keyspace: KeyspaceCodec,
+  /// Resolved data-plane keyspace.
   pub(crate) keyspace: KeyspaceCodec,
   /// Timestamp source of this core, backed by its static client.
   pub(crate) tso: EmbedTso<B>,
 }
 
 /// Cluster and session coordination of one core.
-pub(crate) struct ClusterPlane<B: KvClient> {
+pub(crate) struct ClusterPlane<B: KvStore> {
   /// Worker core index of this engine inside its compute node.
   ///
   /// Sibling cores share `node_id` but differ here, so a cluster listener can
@@ -724,10 +715,8 @@ pub(crate) struct RuntimePlane {
   pub(crate) usage_committed: RefCell<UsageBucketMap>,
   /// Pending dropped table ranges queued for GC safe-point drain.
   pub(crate) gc_queue: RefCell<GcQueue>,
-  /// GC control-plane source of this core, installed by the concrete boot path.
-  ///
-  /// A purely injected backend leaves it unset and owns its GC control plane.
-  pub(crate) gc: Option<Rc<PdClient>>,
+  /// Keyspace-namespaced safe-point barrier plane shared by DDL and replication.
+  pub(crate) safe_point: Rc<SafePointSet>,
 }
 
 /// Node lease, schema proofs and transaction snapshot pins of one core.
@@ -756,7 +745,7 @@ pub(crate) struct LeasePlane {
 }
 
 /// Catalog invalidation and org snapshot plumbing of one core.
-pub(crate) struct InvalPlane<B: KvClient> {
+pub(crate) struct InvalPlane<B: KvStore> {
   /// Local DDL invalidations forwarded to the Infra core for cross-worker fan-out.
   pub(crate) inv_tx: RefCell<Option<InvalidationTx>>,
   /// Whether the last targeted forward dropped because the ring was full.

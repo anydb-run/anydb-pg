@@ -2,8 +2,8 @@
 
 use std::rc::Rc;
 
-use anydb_exec::{Error as ExecError, PartialAggLayout, PkScanPart, Result as ExecResult};
-use anydb_kv::{ExecNode, KvClient};
+use anydb_exec::{Error as ExecError, PkScanPart, Result as ExecResult};
+use anydb_kv_spi::KvStore;
 use anydb_partition::PartitionDirectory;
 use anydb_plan::{StatsCatalogSpi, opt::index::is_index_usable};
 use anydb_store::ReadShape;
@@ -20,67 +20,19 @@ mod exists_agg;
 mod op;
 mod scan;
 
-use exists_agg::{ExistsAggCfg, make_exists_partial_agg_fn};
+use exists_agg::make_exists_partial_agg_fn;
 use op::LeafFn;
 use scan::{
   PointGetSpec, TableFuncReq, ViewScanReq, build_point_get_exec, build_table_func_exec,
   build_view_scan_exec,
 };
 
-/// Whether a compiled DAG scans an index in descending order.
-fn dag_scan_is_desc(node: &ExecNode) -> bool {
-  match node {
-    ExecNode::IndexScan { desc, .. } => *desc,
-    ExecNode::TableScan { .. } => false,
-    ExecNode::Selection { child, .. }
-    | ExecNode::Projection { child, .. }
-    | ExecNode::Aggregation { child, .. }
-    | ExecNode::TopN { child, .. }
-    | ExecNode::Limit { child, .. } => dag_scan_is_desc(child),
-  }
-}
-
-/// One half-open logical scan key range.
-type KeySpan = (Vec<u8>, Vec<u8>);
-
-/// Whether key spans are non-empty, strictly ascending and mutually disjoint.
-fn dag_spans_strict_asc(spans: &[KeySpan]) -> bool {
-  spans.iter().all(|(s, e)| e.is_empty() || s < e)
-    && spans
-      .windows(2)
-      .all(|w| !w[0].1.is_empty() && w[0].1 <= w[1].0)
-}
-
-/// Sorts and merges overlapping or adjacent spans into strictly ascending order.
-fn normalize_dag_spans(mut spans: Vec<KeySpan>) -> Vec<KeySpan> {
-  spans.sort_unstable_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
-  let mut out: Vec<KeySpan> = Vec::with_capacity(spans.len());
-  for (s, e) in spans {
-    if !e.is_empty() && s >= e {
-      continue;
-    }
-    if let Some(last) = out.last_mut()
-      && (last.1.is_empty() || s <= last.1)
-    {
-      if e.is_empty() || (!last.1.is_empty() && e > last.1) {
-        last.1 = e;
-      }
-      continue;
-    }
-    out.push((s, e));
-  }
-  out
-}
-
-/// Plan artifacts the leaf builder needs: the bound plan, the splitter output
-/// and the DAG compiled once from it.
+/// Plan artifacts the leaf builder needs: the bound plan and the splitter output.
 pub(super) struct LeafPlan<'a> {
   /// Bound plan the leaf builder resolves nodes against.
   pub(super) plan_rc: &'a Rc<PlanIr>,
   /// Splitter output of every join leaf, keyed by its plan node.
   pub(super) pushdown_map: HashMap<PlanId, PushdownPlan>,
-  /// Precompiled DAG of every pushable leaf, keyed by its scan node.
-  pub(super) scan_dag_map: HashMap<PlanId, CompiledDag>,
   /// Pre-evaluated async `LANGUAGE sql` SRF outputs keyed by `TableFunc` node ID.
   pub(super) sql_srf: sql_srf::SqlSrfMap,
   /// Preloaded `SYS_STATS` snapshot shared with secondary-index selection.
@@ -90,19 +42,7 @@ pub(super) struct LeafPlan<'a> {
 /// Precompiled non-materialized view executors keyed by their `ViewScan` node.
 type ViewExecMap<B> = Rc<RefCell<HashMap<PlanId, PhysExec<B>>>>;
 
-/// Enables the client coprocessor cache on a pushed index-lookup executor.
-fn set_lookup_cop_cache<B: KvClient>(exec: &mut PhysExec<B>, pushdown: Option<&PushdownPlan>) {
-  if !pushdown.is_some_and(|pushdown| pushdown.read.is_cop_cache()) {
-    return;
-  }
-  if let PhysExec::Scan(scan) = exec
-    && let ScanExec::IndexLookUp(lookup) = scan.as_mut()
-  {
-    lookup.set_cop_cache(true);
-  }
-}
-
-pub(super) fn make_leaf_fn<B: KvClient>(
+pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   leaf_plan: LeafPlan<'_>,
   param_li: &[OwnedDatum],
@@ -112,16 +52,9 @@ pub(super) fn make_leaf_fn<B: KvClient>(
   let LeafPlan {
     plan_rc,
     pushdown_map,
-    scan_dag_map,
     sql_srf,
     stats,
   } = leaf_plan;
-  let dag_backend = Some(ctx.engine.kv_backend());
-  let copr_client = ctx.engine.store.copr_client.clone();
-  let overlay_empty = ctx.overlay_empty;
-  let has_real_transport = ctx.engine.store.real_transport.is_some();
-  let cop_cache = ctx.engine.backend.copr_cache_enabled();
-  let txn_start_ts = ctx.txn_start_ts;
   let txn = Rc::clone(&ctx.txn);
   let effect = Rc::clone(&ctx.effect);
   let auth = ctx.auth.clone();
@@ -252,7 +185,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
           sys_host: sys_host.clone(),
           cte_state: HashMap::default(),
           gin: GinPushdown::default(),
-          dag_stat: None,
+          scan_stat: None,
           outer: None,
           sql_srf: HashMap::default(),
           reorder_report: None,
@@ -296,33 +229,6 @@ pub(super) fn make_leaf_fn<B: KvClient>(
     }
   }
 
-  let partial_agg_map = scan_dag_map
-    .iter()
-    .filter_map(|(scan_id, compiled)| {
-      let mut layout = compiled.partial_agg.clone()?;
-      if layout.streamed {
-        layout.streamed = !dag_scan_is_desc(&compiled.plan.root)
-          && plan_ref_scan.node(*scan_id).is_some_and(|node| match node {
-            PlanNode::Scan(scan) => {
-              !part_child_map.contains_key(&scan.table_id)
-                && scan_lock_of(&plan_ref_scan, *scan_id).is_none()
-                && table_map.get(&scan.table_id).is_some_and(|meta| {
-                  let Ok(store) = TableStore::new(meta.clone(), handle_col(meta)) else {
-                    return false;
-                  };
-                  pushdown_map.get(scan_id).is_some_and(|pd| {
-                    pd.range_li.is_empty()
-                      || pushdown_row_span_li(&store, meta, &pd.range_li)
-                        .is_some_and(|spans| !spans.is_empty() && dag_spans_strict_asc(&spans))
-                  })
-                })
-            }
-            _ => false,
-          });
-      }
-      Some((*scan_id, layout))
-    })
-    .collect();
   let pk_plan_cell = Rc::clone(&plan_cell);
   let pk_table_map = Rc::clone(&table_map);
   let pk_txn = Rc::clone(&txn);
@@ -368,22 +274,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
       residual,
     }))
   };
-  let exists_agg_f = make_exists_partial_agg_fn(ExistsAggCfg {
-    overlay_empty,
-    has_real_transport,
-    cop_cache,
-    dag_backend: dag_backend.clone(),
-    copr_client: copr_client.clone(),
-    txn_start_ts,
-    txn: Rc::clone(&txn),
-    effect: Rc::clone(&effect),
-    stmt_now_micro,
-    param_owned: param_owned.clone(),
-    table_map: Rc::clone(&table_map),
-    transition_table_map: transition_table_map.clone(),
-    part_child_map: part_child_map.clone(),
-    pushdown_map: Rc::clone(&pushdown_map),
-  });
+  let exists_agg_f = make_exists_partial_agg_fn::<B>();
   let leaf_fn =
     move |plan: &PlanRef<'_>, id: PlanId, outer: LeafOuter<'_>, plan_for_leaf: &Rc<PlanIr>| {
       let Some(node) = plan.node(id) else {
@@ -427,17 +318,9 @@ pub(super) fn make_leaf_fn<B: KvClient>(
           let child_meta_li = part_child_map.get(&scan.table_id);
           let is_partitioned = child_meta_li.is_some();
           let scan_lock = scan_lock_of(plan, id);
-          let pushed_partial = scan_dag_map
-            .get(&id)
-            .is_some_and(|compiled| compiled.partial_agg.is_some());
-          let dag_out_ty = scan_dag_map
-            .get(&id)
-            .and_then(|compiled| compiled.partial_agg.as_ref())
-            .map_or_else(|| out_ty.clone(), |layout| layout.out_ty.clone());
 
           // 1. GIN candidate pushdown when a `to_tsvector(col) @@ query` or stored `tsvector @@ query` predicate matched.
-          if !pushed_partial
-            && !is_partitioned
+          if !is_partitioned
             && let Some(cand_li) = gin_cand_map.get(&id)
           {
             // A full-text candidate list is a predicate read: rows may appear or
@@ -476,8 +359,7 @@ pub(super) fn make_leaf_fn<B: KvClient>(
             effect: Some(Rc::clone(&effect)),
             ..SlotValue::default()
           };
-          if !pushed_partial
-            && !is_partitioned
+          if !is_partitioned
             && let Some(pk_handle_li) = extract_pk_point_handle_li_with_prefix(
               plan,
               &pred_ctx.direct_pred_li,
@@ -525,14 +407,13 @@ pub(super) fn make_leaf_fn<B: KvClient>(
           };
           if !is_partitioned && range_hint.limit == Some(0) {
             return Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
-              dag_out_ty,
+              out_ty,
               Vec::new(),
             )))));
           }
 
           // 3. Transactional secondary index scan (covering or two-stage lookup).
-          if !pushed_partial
-            && !is_partitioned
+          if !is_partitioned
             && scan.sys_col_li.is_empty()
             && scan_lock.is_none()
             && let Some(idx_pick) = select_best_secondary_index_with_stats(
@@ -543,10 +424,9 @@ pub(super) fn make_leaf_fn<B: KvClient>(
           {
             // `pushdown.range_li` holds primary-key bound derived from the scan
             // key slot, not bound of this locally chosen secondary index.
-            let mut exec = build_secondary_index_exec(SecondaryIndexExecCfg {
+            let exec = build_secondary_index_exec(SecondaryIndexExecCfg {
               store,
               txn: Rc::clone(&txn),
-              copr_client: copr_client.as_ref(),
               meta: &meta,
               index: idx_pick.index.clone(),
               projection,
@@ -559,99 +439,6 @@ pub(super) fn make_leaf_fn<B: KvClient>(
               hint: Some(idx_pick),
               residual,
             })?;
-            set_lookup_cop_cache(&mut exec, pushdown_map.get(&id));
-            return Ok(Some(exec));
-          }
-
-          // 4. Real TiKV coprocessor DAG compiled once from the splitter output.
-          if let (Some(compiled), Some(pushdown)) = (scan_dag_map.get(&id), pushdown_map.get(&id))
-            && !is_partitioned
-            && scan_lock.is_none()
-          {
-            // Consume the splitter's pruned ranges wherever the storage handle
-            // form is known; the locally derived bound cover the remaining
-            // shapes (for example a key bound that cannot be proven).
-            let mut dag_range_li = match pushdown_row_span_li(&store, &meta, &pushdown.range_li) {
-              Some(range_li) if !range_li.is_empty() => range_li,
-              _ => {
-                if !range_hint.range_li.is_empty() {
-                  range_hint
-                    .range_li
-                    .iter()
-                    .map(|(s, e)| store.row_span(s.as_deref(), e.as_deref()))
-                    .filter(|(s, e)| e.is_empty() || s < e)
-                    .collect()
-                } else {
-                  let (s, e) =
-                    store.row_span(range_hint.start.as_deref(), range_hint.stop.as_deref());
-                  if e.is_empty() || s < e {
-                    vec![(s, e)]
-                  } else {
-                    Vec::new()
-                  }
-                }
-              }
-            };
-            if dag_range_li.is_empty() {
-              return Ok(Some(Box::new(PhysExec::Values(ValuesExec::new(
-                dag_out_ty,
-                Vec::new(),
-              )))));
-            }
-            if pushed_partial
-              && compiled.partial_agg.as_ref().is_some_and(|l| l.streamed)
-              && !dag_spans_strict_asc(&dag_range_li)
-            {
-              dag_range_li = normalize_dag_spans(dag_range_li);
-            }
-            // Multi-range `KeyRanges::split` paging (mirroring TiDB `calculateRemain`)
-            // safely resumes half-open pruned ranges without skipping boundary rows;
-            // `TiKvDagExec::paging_size()` still disables paging above TopN/Limit/Agg.
-            let paging_size = compiled.paging_size();
-            let read_mode = dag_read_mode(pushdown.read);
-            let busy_ms = u32::try_from(pushdown.read.busy_threshold_ms).unwrap_or(u32::MAX);
-            let numeric_scale_li: Vec<Option<u16>> = if pushed_partial {
-              // Partial aggregate decimals carry their own TiKV-computed scale.
-              vec![None; dag_out_ty.len()]
-            } else {
-              projection
-                .iter()
-                .map(|col_id| meta.column(*col_id).and_then(|col| col.numeric_scale()))
-                .collect()
-            };
-            let mut dag = TiKvDagExec::new(
-              dag_backend.clone().ok_or(ExecError::Unsupported(
-                "no TiKV client is attached to this engine",
-              ))?,
-              compiled.plan.clone(),
-              dag_range_li[0].0.clone(),
-              dag_range_li[0].1.clone(),
-              txn_start_ts,
-              dag_out_ty,
-            )
-            .with_range_li(dag_range_li)
-            .with_read_mode(read_mode)
-            .with_busy_threshold_ms(busy_ms)
-            .with_paging_size(paging_size)
-            .with_cop_cache(pushdown.read.is_cop_cache())
-            .with_numeric_scale_li(numeric_scale_li)
-            .with_epoch(Rc::clone(&txn), meta.phys_table_id);
-            if let Some(shared_copr) = &copr_client {
-              dag = dag.with_client(Rc::clone(shared_copr));
-            }
-            let exec: Box<PhysExec<B>> = Box::new(PhysExec::Scan(Box::new(ScanExec::Dag(dag))));
-            let needs_local_filter = pushdown
-              .local_li
-              .iter()
-              .any(|local| matches!(local, LocalExec::LocalFilter { .. }));
-            if !pushed_partial
-              && needs_local_filter
-              && let Some(pred) = residual
-            {
-              return Ok(Some(Box::new(PhysExec::Filter(FilterExec::new(
-                exec, pred, out_ty,
-              )))));
-            }
             return Ok(Some(exec));
           }
           let mut table_scan =
@@ -795,10 +582,9 @@ pub(super) fn make_leaf_fn<B: KvClient>(
             let hint = is_index_usable(&index)
               .then(|| build_index_lookup_hint(&hint_ctx, &index))
               .flatten();
-            let mut exec = build_secondary_index_exec(SecondaryIndexExecCfg {
+            let exec = build_secondary_index_exec(SecondaryIndexExecCfg {
               store,
               txn: Rc::clone(&txn),
-              copr_client: copr_client.as_ref(),
               meta: &meta,
               index,
               projection,
@@ -811,7 +597,6 @@ pub(super) fn make_leaf_fn<B: KvClient>(
               hint,
               residual,
             })?;
-            set_lookup_cop_cache(&mut exec, pushdown_map.get(&id));
             return Ok(Some(exec));
           }
           let proj_len = projection.len();
@@ -882,6 +667,5 @@ pub(super) fn make_leaf_fn<B: KvClient>(
     pk_f: pk_fn,
     exists_agg_f,
     plan: plan_cell,
-    partial_agg_map,
   }))
 }

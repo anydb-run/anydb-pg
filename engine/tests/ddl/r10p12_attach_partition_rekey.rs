@@ -1,10 +1,9 @@
 //! Regression coverage for `r10p12`: ATTACH PARTITION rekeying must use the
 //! two-phase shared rekey path so crossed handles never lose rows or indexes.
 
-use std::{error, time::Instant};
+use std::error;
 
-use anydb_base::TimeoutBudget;
-use anydb_kv::{KvClient, ReadMode, ScanReq};
+use anydb_kv_spi::{KeyRange, KvStore};
 use anydb_store::index_range;
 use ddl::new_session;
 use ddl_query::{cell, run};
@@ -14,7 +13,7 @@ use crate::{ddl, ddl_query};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn index_entry_count<B: KvClient>(
+async fn index_entry_count<B: KvStore + Clone + 'static>(
   engine: &anydb_pg_engine::EngineCtx<B>,
   org_id: anydb_base::OrgId,
   db_id: anydb_base::DatabaseId,
@@ -39,18 +38,7 @@ async fn index_entry_count<B: KvClient>(
   Ok(
     engine
       .kv_backend()
-      .scan(ScanReq {
-        begin,
-        end,
-        limit: 100,
-        ts: engine.kv_backend().tso().await?,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: "r10p12_attach_rekey".into(),
-        budget: TimeoutBudget::empty(),
-        now: Instant::now(),
-      })
+      .scan(&KeyRange::forward(begin, end, 100), None, None)
       .await?
       .len(),
   )

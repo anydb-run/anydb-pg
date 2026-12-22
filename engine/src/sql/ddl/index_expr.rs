@@ -6,7 +6,7 @@ use core::ops::Range;
 use anydb_base::{ColId, OwnedDatum};
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_index::{compile_expr, encode_expr_with_params, remap_expr_slots};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_plan::{BoundValue, PlanNode, Slot};
 use anydb_sql_dialect::PgDialect;
 use hipstr::{LocalHipByt, LocalHipStr};
@@ -18,7 +18,7 @@ use super::prelude::*;
 /// Returns `None` for any construct the expression kernel cannot evaluate
 /// deterministically; `CREATE INDEX` rejects such a key with `0A000` because
 /// the storage layer has no SQL-text fallback.
-pub(super) fn compile_index_expr_bytes<B: KvClient>(
+pub(super) fn compile_index_expr_bytes<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: &EmbedCatalog,

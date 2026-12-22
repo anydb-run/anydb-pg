@@ -1,7 +1,7 @@
 [package]
 name = "anydb_pg_engine"
 description = "PostgreSQL 19 embedded engine: catalog, sessions, DDL, DML, replication, routines and tier-2 state"
-keywords = ["postgresql", "engine", "tikv", "embedded", "thread-per-core"]
+keywords = ["postgresql", "engine", "kv", "embedded", "thread-per-core"]
 categories = ["database"]
 version = "0.1.1"
 edition.workspace = true
@@ -40,15 +40,6 @@ hstore = ["anydb_plugin/hstore"]
 pgext = ["anydb_plugin/pgext"]
 
 [dependencies]
-# `hio_time` has no standalone crate: the facade exposes the clock and timers
-# as `hio::time`.
-hio = { workspace = true, default-features = false, features = [
-  "chan",
-  "fs",
-  "net",
-  "sync",
-  "mesh"
-] }
 hio_mesh.workspace = true
 hio_sync.workspace = true
 hipstr.workspace = true
@@ -72,8 +63,6 @@ anydb_fts.workspace = true
 anydb_fts_core.workspace = true
 anydb_gen.workspace = true
 anydb_index.workspace = true
-anydb_kv.workspace = true
-anydb_kv_proto.workspace = true
 anydb_net.workspace = true
 anydb_pg_parser.workspace = true
 anydb_partition.workspace = true
@@ -97,11 +86,24 @@ anydb_org.workspace = true
 anydb_trigger.workspace = true
 anydb_tuple.workspace = true
 anydb_usage.workspace = true
+hio_ctrl = "0.1.0"
+record_boundary = "0.1.0"
+hlc_clock = "0.2.0"
+cron_tick = "0.1.0"
+anydb_kv_spi.workspace = true
+hio_exec = "0.2.3"
+hio_chan = { version = "0.2.2", features = ["rt"] }
+hio_trait = "0.2.1"
+hio = { workspace = true, default-features = false, features = [
+  "fs",
+  "net",
+  "mesh"
+] }
 
 [dev-dependencies]
 anydb_kv_mock.workspace = true
 anydb_runtime_mock.workspace = true
-hio = { workspace = true, features = ["mock", "net", "tcp", "sync"] }
+hio = { workspace = true, features = ["mock", "net", "tcp"] }
 
 [[test]]
 name = "plugin_abi"

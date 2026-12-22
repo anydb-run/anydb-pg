@@ -14,15 +14,14 @@ mod temporal;
 
 use core::{
   fmt::{self, Write as _},
-  iter::repeat_n,
   result::Result as StdResult,
   str::{self, FromStr},
 };
 use std::net::IpAddr;
 
 use anydb_base::{
-  Datum, JsonbDoc, MAX_SMALL_SCALE, MICRO_PER_DAY, OwnedDatum, SqlArray, SqlArrayBuilder,
-  SqlArrayRef, SqlDecimal, SqlInterval, SqlType, write_date, write_time, write_time_tz,
+  Datum, JsonbDoc, MICRO_PER_DAY, OidMap, OwnedDatum, SqlArray, SqlArrayBuilder, SqlArrayRef,
+  SqlDecimal, SqlInterval, SqlType, write_date, write_time, write_time_tz,
 };
 use anydb_int::{
   ExtInt, Int8, Int16, Int32, Int64, Int128, Uint8, Uint16, Uint32, Uint64, Uint128,
@@ -39,9 +38,8 @@ use jiff::{
   fmt::{Write as JiffWrite, strtime::BrokenDownTime},
   tz::{Offset, TimeZone},
 };
-use memchr::memchr;
 use net::{parse_inet, read_inet_binary, require_cidr, write_cidr, write_inet, write_inet_binary};
-use numeric::{read_numeric_binary, write_numeric_binary, write_numeric_text};
+use numeric::{read_numeric_binary, write_numeric_binary};
 pub use record::{
   ArrayDimHead, ArrayHead, RECORD_ARRAY_OID, RECORD_OID, RecordArrayData, RecordField,
   RecordFieldHead, RecordFieldValue, RecordHead, UNKNOWN_OID, decode_record_array_binary,
@@ -60,7 +58,7 @@ use crate::{
   buf::{Reader, nullable_len},
   error::{ProtoError, Result},
   limit::MAX_ARRAY_LEN,
-  oid::{FormatCode, type_oid},
+  oid::FormatCode,
   repl::PgLsn,
 };
 
@@ -111,8 +109,13 @@ pub fn encode_datum_text(datum: Datum<'_>, out: &mut Vec<u8>) -> Result<()> {
     Datum::Float4(value) => write_f32(out, value),
     Datum::Float8(value) => write_f64(out, value),
     Datum::Text(value) => out.extend_from_slice(value.as_bytes()),
-    Datum::Bytea(value) => write_bytea(out, value),
-    Datum::Uuid(value) => write_uuid(out, value.as_bytes()),
+    Datum::Bytea(value) => pg_bytea::write(value, out),
+    Datum::Uuid(value) => out.extend_from_slice(
+      value
+        .as_hyphenated()
+        .encode_lower(&mut Uuid::encode_buffer())
+        .as_bytes(),
+    ),
     Datum::Timestamp(value) => write_timestamp(out, value)?,
     Datum::Date(epoch_day) => {
       write_date(&mut VecWriter(out), epoch_day).map_err(|_| ProtoError::BadValue("date"))?
@@ -129,7 +132,7 @@ pub fn encode_datum_text(datum: Datum<'_>, out: &mut Vec<u8>) -> Result<()> {
     Datum::Oid(value) => push_int(out, value),
     Datum::Jsonb(view) => view.write_json(out),
     Datum::Inet(value) => write_inet(out, &value)?,
-    Datum::Numeric(value) => write_numeric_text(out, value)?,
+    Datum::Numeric(value) => value.write_text_bytes(out),
     Datum::Array(arr) => arr.write_pg_text(out),
   }
   Ok(())
@@ -277,7 +280,6 @@ impl TimeZoneSpec {
 /// are rejected. The `UTC+8`/`GMT-5` spellings are POSIX zones with the
 /// opposite sign convention and are handled by [`TimeZone::posix`] instead.
 fn parse_fixed_offset(raw: &str) -> Option<TimeZone> {
-  let raw = raw.trim();
   let (sign, rest) = if let Some(rest) = raw.strip_prefix('+') {
     (1_i32, rest)
   } else {
@@ -386,9 +388,7 @@ pub fn encode_datum_typed_tz(
     }
     (SqlType::Inet, FormatCode::Text, Datum::Inet(net)) => write_inet(out, &net),
     (_, FormatCode::Binary, Datum::Array(arr)) if sql_type.is_array() => {
-      let elem_oid = sql_type
-        .array_element()
-        .map_or_else(|| type_oid(arr.elem_type()), type_oid);
+      let elem_oid = OidMap::oid(sql_type.array_element().unwrap_or_else(|| arr.elem_type()));
       write_pg_array_binary_oid(arr, elem_oid.0, out)
     }
     _ => encode_datum(datum, format, out),
@@ -696,27 +696,6 @@ fn write_f64(out: &mut Vec<u8>, value: f64) {
     });
   } else {
     out.extend_from_slice(ZmijBuffer::new().format_finite(value).as_bytes());
-  }
-}
-
-fn write_bytea(out: &mut Vec<u8>, raw: &[u8]) {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  out.reserve(2 + raw.len() * 2);
-  out.extend_from_slice(b"\\x");
-  for &byte in raw {
-    out.push(HEX[usize::from(byte >> 4)]);
-    out.push(HEX[usize::from(byte & 0x0f)]);
-  }
-}
-
-fn write_uuid(out: &mut Vec<u8>, uuid: &[u8; 16]) {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  for (index, &byte) in uuid.iter().enumerate() {
-    if matches!(index, 4 | 6 | 8 | 10) {
-      out.push(b'-');
-    }
-    out.push(HEX[usize::from(byte >> 4)]);
-    out.push(HEX[usize::from(byte & 0x0f)]);
   }
 }
 

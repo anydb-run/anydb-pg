@@ -11,7 +11,7 @@ use anydb_plan::{
   PlanIr, PlanNode, RoleContext, SchemaMeta, TableSnapshot,
   ir::{BoundValue, Slot},
   opt::{
-    LocalExec, SplitterCtx, TiKvExec, TiKvPushdownSplitter, factor_or_predicates, reorder_join,
+    LocalExec, PushdownSplitter, ScanPushdown, SplitterCtx, factor_or_predicates, reorder_join,
   },
 };
 use anydb_sql_dialect::PgDialect;
@@ -283,7 +283,7 @@ fn q19_or_common_predicates_reach_lineitem_tikv_selection() -> TestResult {
     "common lineitem predicates must leave the cross-table OR: {on_text:?}"
   );
 
-  let splitter = TiKvPushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default());
+  let splitter = PushdownSplitter::<PgDialect>::new(plan.as_ref(), SplitterCtx::default());
   let leaf_li = splitter.split_per_leaf(plan.root())?;
   let lineitem = leaf_li
     .iter()
@@ -294,15 +294,15 @@ fn q19_or_common_predicates_reach_lineitem_tikv_selection() -> TestResult {
     .exec_li
     .iter()
     .find_map(|exec| match exec {
-      TiKvExec::Selection { pred_li } => Some(pred_li),
+      ScanPushdown::Selection { pred_li } => Some(pred_li),
       _ => None,
     })
-    .ok_or("lineitem must have a TiKV Selection")?;
+    .ok_or("lineitem must have a pushed Selection")?;
   assert!(
     selection
       .iter()
       .any(|&pred| count_func(&plan, pred, |id| id == FuncId::Rtrim) > 0),
-    "lineitem TiKV Selection must carry bpchar Rtrim predicates: {selection:?}"
+    "lineitem pushed Selection must carry bpchar Rtrim predicates: {selection:?}"
   );
   let mut selection_text = Vec::new();
   for &pred in selection {

@@ -32,7 +32,7 @@ const fn ret_tag(ret: RetKind) -> u8 {
 }
 
 /// `pg_proc.prorettype` of one PL function body, memoized on the core.
-pub(crate) fn pl_ret_oid_cached<B: KvClient>(
+pub(crate) fn pl_ret_oid_cached<B: KvStore + Clone + 'static>(
   tier2: &Tier2State<B>,
   src: &str,
   ret: RetKind,

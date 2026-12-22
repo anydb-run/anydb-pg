@@ -6,7 +6,7 @@ use std::rc::Rc;
 use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::MetaKind;
 use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -20,13 +20,13 @@ type TestResult = Result<(), String>;
 const ORG: &str = "rev07f3e3_seq_life";
 
 struct Fixture {
-  engine: Rc<EngineCtx<MockTiKvClient>>,
-  admin: EmbedSqlSession<MockTiKvClient>,
+  engine: Rc<EngineCtx<ScopedMemKvStore>>,
+  admin: EmbedSqlSession<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
 }
 
-async fn login(auth: &PgOrgAuth<MockTiKvClient>, role: &str) -> Result<SessionIdentity, String> {
+async fn login(auth: &PgOrgAuth<ScopedMemKvStore>, role: &str) -> Result<SessionIdentity, String> {
   let abort = AbortSource::new();
   let req = EngineLoginReq {
     engine: EngineKind::Pg,

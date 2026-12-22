@@ -8,7 +8,7 @@ use anydb_pg_proto::{
   BeMessage, BindMessage, CloseMessage, DescribeMessage, ErrorResponse, ExecuteMessage, FeMessage,
   ParseMessage, StatementOrPortal,
 };
-use hio::time::timeout;
+use hio_exec::timeout;
 
 use super::client::{Client, Frame};
 

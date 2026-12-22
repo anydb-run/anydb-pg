@@ -4,7 +4,7 @@ use std::{error, time::Instant};
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget};
 use anydb_catalog::{CatalogInvalidation, SchemaFence};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::EngineCtx;
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -23,12 +23,12 @@ fn sample_fence(version: u64) -> SchemaFence {
   }
 }
 
-fn cold_engine() -> Result<EngineCtx<MockTiKvClient>, Box<dyn error::Error>> {
+fn cold_engine() -> Result<EngineCtx<ScopedMemKvStore>, Box<dyn error::Error>> {
   Ok(support::mock_engine(&AnyDbConfig::default())?)
 }
 
 /// Engine whose node lease is live, so a commit-time proof may be recorded.
-fn mock_engine() -> Result<EngineCtx<MockTiKvClient>, Box<dyn error::Error>> {
+fn mock_engine() -> Result<EngineCtx<ScopedMemKvStore>, Box<dyn error::Error>> {
   let engine = cold_engine()?;
   let rt = MockRuntime::new()?;
   rt.block_on(engine.publish_node_lease(TimeoutBudget::empty()))?;

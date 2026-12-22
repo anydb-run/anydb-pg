@@ -6,16 +6,13 @@ use std::{error, rc::Rc, time::Duration};
 
 use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{Catalog, MeshLockWake, NodeLease};
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
-use hio::{
-  BlockingHandle, MockRuntime,
-  chan::{MRx, MTx, Rx, mpmc, mpsc},
-  spawn_blocking,
-  time::sleep,
-};
+use hio::{BlockingHandle, MockRuntime, spawn_blocking};
+use hio_chan::{MRx, MTx, Rx, mpmc, mpsc};
+use hio_exec::sleep;
 use hio_sync::AbortSource;
 
 use crate::{
@@ -109,7 +106,6 @@ impl Drop for WorkerPeer {
 struct ThreadFixture {
   session: SharedSession,
   client: SharedMockClient,
-  cluster: MockCluster,
   worker: WorkerPeer,
 }
 
@@ -159,7 +155,7 @@ fn expect_sqlstate(res: SqlResult, sqlstate: &str, label: &str) {
   }
 }
 
-fn spawn_worker(client: SharedMockClient, cfg: AnyDbConfig) -> WorkerPeer {
+fn spawn_worker(client: SharedMockClient, cfg: AnyDbConfig, publish_lease: bool) -> WorkerPeer {
   let (cmd_tx, cmd_rx) = cmd_channel::<WorkerCmd>();
   let (ready_tx, ready_rx) = one_channel::<Result<(), String>>();
   let (done_tx, done_rx) = one_channel::<()>();
@@ -182,10 +178,12 @@ fn spawn_worker(client: SharedMockClient, cfg: AnyDbConfig) -> WorkerPeer {
           .seed("r11k2_org", "r11k2_db", "alice", TimeoutCeiling::default())
           .await
           .map_err(|err| err.to_string())?;
-        engine
-          .publish_node_lease(TimeoutBudget::empty())
-          .await
-          .map_err(|err| err.to_string())?;
+        if publish_lease {
+          engine
+            .publish_node_lease(TimeoutBudget::empty())
+            .await
+            .map_err(|err| err.to_string())?;
+        }
         let auth = auth_lookup(org, db, role).identity.clone();
         Ok(EmbedSqlSession::new(engine, auth))
       }
@@ -227,11 +225,13 @@ fn spawn_worker(client: SharedMockClient, cfg: AnyDbConfig) -> WorkerPeer {
   }
 }
 
-async fn thread_fixture() -> Result<ThreadFixture, Box<dyn error::Error>> {
+async fn thread_fixture_with_lease(
+  publish_lease: bool,
+) -> Result<ThreadFixture, Box<dyn error::Error>> {
   let cfg = AnyDbConfig::default();
-  let cluster = MockCluster::new();
+  let cluster = MockKvCluster::new();
   let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
-  let client = SharedMockClient::new(cluster.clone(), keyspace);
+  let client = SharedMockClient::new(cluster, keyspace);
   let wake = Rc::new(MeshLockWake::new()?);
   let engine = Rc::new(EngineCtx::from_backend_with_wake(
     client.clone(),
@@ -244,13 +244,16 @@ async fn thread_fixture() -> Result<ThreadFixture, Box<dyn error::Error>> {
     .await?;
   let auth = auth_lookup(org, db, role).identity.clone();
   let session = EmbedSqlSession::new(engine, auth);
-  let worker = spawn_worker(client.clone(), cfg);
+  let worker = spawn_worker(client.clone(), cfg, publish_lease);
   Ok(ThreadFixture {
     session,
     client,
-    cluster,
     worker,
   })
+}
+
+async fn thread_fixture() -> Result<ThreadFixture, Box<dyn error::Error>> {
+  thread_fixture_with_lease(true).await
 }
 
 /// Renews the worker node's lease as its heartbeat would during a long statement.
@@ -300,7 +303,7 @@ fn long_autocommit_update_keeps_rejecting_exclusive_after_old_ttl() -> TestResul
     }
     // Keep the node alive with heartbeats past the old 60s active-lock TTL.
     for _ in 0..4 {
-      fx.cluster.advance_physical_ms(20_000);
+      fx.client.advance_physical_ms(20_000);
       renew_worker_lease(&fx.client).await?;
     }
     expect_ok(exec_shared(&mut fx.session, "BEGIN").await, "begin lock");
@@ -355,7 +358,7 @@ fn lost_lease_aborts_old_holder_and_publishes_no_write() -> TestResult {
       return Err("autocommit UPDATE never reached row scan".into());
     }
     // Stop the worker heartbeat and let its node lease expire.
-    fx.cluster.advance_physical_ms(60_001);
+    fx.client.advance_physical_ms(60_001);
     // A peer node reclaims the stale holder and takes the exclusive lock.
     expect_ok(exec_shared(&mut fx.session, "BEGIN").await, "begin peer");
     expect_ok(
@@ -406,7 +409,7 @@ fn lost_lease_aborts_old_holder_and_publishes_no_write() -> TestResult {
 fn cancelled_autocommit_update_releases_its_table_lock() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let mut fx = thread_fixture().await?;
+    let mut fx = thread_fixture_with_lease(false).await?;
     expect_ok(
       exec_shared(&mut fx.session, "CREATE TABLE t (id int4, v int4)").await,
       "create t",
@@ -466,7 +469,7 @@ fn cancelled_autocommit_update_releases_its_table_lock() -> TestResult {
 fn autocommit_select_skips_durable_lock_writes_and_blocks_on_exclusive() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let mut fx = thread_fixture().await?;
+    let mut fx = thread_fixture_with_lease(false).await?;
     expect_ok(
       exec_shared(
         &mut fx.session,
@@ -488,27 +491,23 @@ fn autocommit_select_skips_durable_lock_writes_and_blocks_on_exclusive() -> Test
       "main timeout",
     );
 
-    // First autocommit SELECT writes zero durable lock rows (zero prewrite/commit).
-    let prewrite_before = fx.cluster.prewrite_call_cnt();
-    let commit_before = fx.cluster.commit_call_cnt();
+    // First autocommit SELECT writes zero durable lock rows (zero commits).
+    let commit_before = fx.client.commit_call_cnt();
     assert_eq!(
       query_cell(&mut fx.session, "SELECT v FROM ro_t WHERE id = 1").await?,
       "42"
     );
-    assert_eq!(fx.cluster.prewrite_call_cnt(), prewrite_before);
-    assert_eq!(fx.cluster.commit_call_cnt(), commit_before);
+    assert_eq!(fx.client.commit_call_cnt(), commit_before);
 
     // Warm empty-scope cache avoids both durable writes and lock prefix scans.
-    let prewrite_before = fx.cluster.prewrite_call_cnt();
-    let commit_before = fx.cluster.commit_call_cnt();
-    let scan_before = fx.cluster.scan_call_cnt();
+    let commit_before = fx.client.commit_call_cnt();
+    let scan_before = fx.client.scan_call_cnt();
     assert_eq!(
       query_cell(&mut fx.session, "SELECT v FROM ro_t WHERE id = 1").await?,
       "42"
     );
-    assert_eq!(fx.cluster.prewrite_call_cnt(), prewrite_before);
-    assert_eq!(fx.cluster.commit_call_cnt(), commit_before);
-    assert_eq!(fx.cluster.scan_call_cnt(), scan_before);
+    assert_eq!(fx.client.commit_call_cnt(), commit_before);
+    assert_eq!(fx.client.scan_call_cnt(), scan_before);
 
     // Concurrent ACCESS EXCLUSIVE held by the main session still blocks worker SELECT.
     expect_ok(
@@ -530,14 +529,12 @@ fn autocommit_select_skips_durable_lock_writes_and_blocks_on_exclusive() -> Test
     );
 
     // After release, autocommit SELECT succeeds with zero lock writes again.
-    let prewrite_before = fx.cluster.prewrite_call_cnt();
-    let commit_before = fx.cluster.commit_call_cnt();
+    let commit_before = fx.client.commit_call_cnt();
     assert_eq!(
       query_cell(&mut fx.session, "SELECT v FROM ro_t WHERE id = 1").await?,
       "42"
     );
-    assert_eq!(fx.cluster.prewrite_call_cnt(), prewrite_before);
-    assert_eq!(fx.cluster.commit_call_cnt(), commit_before);
+    assert_eq!(fx.client.commit_call_cnt(), commit_before);
 
     // Explicit transaction SELECT still acquires durable ACCESS SHARE blocking DDL/exclusive.
     expect_ok(
@@ -562,7 +559,7 @@ fn autocommit_select_skips_durable_lock_writes_and_blocks_on_exclusive() -> Test
     );
 
     // SELECT ... FOR UPDATE still writes durable lock rows.
-    let prewrite_before = fx.cluster.prewrite_call_cnt();
+    let commit_before = fx.client.commit_call_cnt();
     assert_eq!(
       query_cell(
         &mut fx.session,
@@ -571,7 +568,7 @@ fn autocommit_select_skips_durable_lock_writes_and_blocks_on_exclusive() -> Test
       .await?,
       "42"
     );
-    assert!(fx.cluster.prewrite_call_cnt() > prewrite_before);
+    assert!(fx.client.commit_call_cnt() > commit_before);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

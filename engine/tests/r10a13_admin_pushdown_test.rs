@@ -1,5 +1,7 @@
 //! Admin virtual-table predicate and LIMIT pushdown guards for r10a13.
 
+#[path = "support/probe_store.rs"]
+mod probe_store;
 #[path = "support/mod.rs"]
 mod support;
 
@@ -11,13 +13,15 @@ use anydb_admin_core::{
 use anydb_base::{
   AuthCredential, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling,
 };
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvStore;
 use anydb_org::{DbEngine, DbInstall, DbRequest, InstallFuture, Result as OrgResult};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use probe_store::{ProbeMetric, ProbeStore};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -53,8 +57,8 @@ fn platform_identity(org_id: OrgId) -> AdminIdentity {
   }
 }
 
-async fn query(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+async fn query<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<String>>>, (String, String)> {
   let abort = AbortSource::new();
@@ -84,7 +88,7 @@ async fn query(
 fn usage_point_query_scans_only_target_key_range() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let pg_cfg = AnyDbConfig::default();
     let sys_cfg = AnyDbConfig {
       keyspace: String::from("anydb_sys"),
@@ -92,9 +96,12 @@ fn usage_point_query_scans_only_target_key_range() -> TestResult {
     };
     let pg_ks = support::resolve_keyspace(&cluster, &pg_cfg)?;
     let sys_ks = support::resolve_keyspace(&cluster, &sys_cfg)?;
-    let pg_client = MockTiKvClient::new(cluster.clone(), pg_ks);
-    let sys_client = MockTiKvClient::new(cluster.clone(), sys_ks);
-    let engine = Rc::new(EngineCtx::from_backends(pg_client, sys_client, &pg_cfg)?);
+    let metric = Rc::new(ProbeMetric::default());
+    let pg_store = ProbeStore::with_metric(cluster.scoped(pg_ks.clone()), Rc::clone(&metric));
+    let sys_store = ProbeStore::with_metric(cluster.scoped(sys_ks.clone()), Rc::clone(&metric));
+    let engine = Rc::new(EngineCtx::from_backends_with_keyspace(
+      pg_store, pg_ks, sys_store, sys_ks, &pg_cfg,
+    )?);
     let (plat_org, plat_db, plat_root) = engine
       .seed(
         "platform_sys",
@@ -209,8 +216,8 @@ fn usage_point_query_scans_only_target_key_range() -> TestResult {
       month,
       extra_uid.get()
     );
-    let scan_before = cluster.user_scan_call_cnt();
-    let limit_before = cluster.scan_limit_li().len();
+    let scan_before = metric.user_scan_req_cnt.get();
+    let limit_before = metric.scan_limit_li.borrow().len();
     let rows = query(&mut sess, &sql)
       .await
       .map_err(|(state, msg)| format!("query failed ({state}): {msg}"))?;
@@ -218,12 +225,12 @@ fn usage_point_query_scans_only_target_key_range() -> TestResult {
     assert_eq!(rows[0][0].as_deref(), Some(org_a.get().to_string().as_str()));
     assert_eq!(rows[0][1].as_deref(), Some(month.to_string().as_str()));
     assert_eq!(rows[0][2].as_deref(), Some(extra_uid.get().to_string().as_str()));
-    let scan_delta = cluster.user_scan_call_cnt() - scan_before;
+    let scan_delta = metric.user_scan_req_cnt.get() - scan_before;
     assert!(
       scan_delta <= 9,
       "usage point query must not fan out across other organizations or months: {scan_delta}"
     );
-    let limit_li = cluster.scan_limit_li();
+    let limit_li = metric.scan_limit_li.borrow();
     let new_limit_li = &limit_li[limit_before..];
     let capped_li: Vec<u32> = new_limit_li
       .iter()

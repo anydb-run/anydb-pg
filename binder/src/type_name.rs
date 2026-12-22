@@ -1,7 +1,6 @@
 //! Rendered PostgreSQL type-name resolution.
 
-use anydb_base::SqlType;
-use anydb_pg_err::OidMap;
+use anydb_base::{OidMap, SqlType};
 use anydb_pg_parser::{Node, parse_type};
 
 /// Resolves a rendered type name to a SQL type.

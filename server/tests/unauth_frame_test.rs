@@ -6,7 +6,8 @@ use std::io;
 use anydb_pg_net::{Error, NetCfg};
 use anydb_pg_proto::MAX_UNAUTH_FRAME_LEN;
 use anydb_pg_server::{Incoming, Listener};
-use hio::{buf::WriteRentExt, current_net_core, tcp::connect};
+use hio::{current_net_core, tcp::connect};
+use hio_buf::WriteRentExt;
 
 /// Encodes one startup message naming a user.
 fn startup_message() -> Vec<u8> {

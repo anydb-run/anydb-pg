@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Business activity rows visible to `(org, db)`.
   ///
   /// Only real backend sessions belong to an org scope; cluster compute-node

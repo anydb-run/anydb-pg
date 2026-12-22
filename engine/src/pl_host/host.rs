@@ -10,7 +10,7 @@ use anydb_base::{OwnedDatum, TableId, TimeoutBudget};
 use anydb_catalog::TableMeta;
 use anydb_engine_spi::SessionIdentity;
 use anydb_expr::EvalEffect;
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::SQLSTATE_UNDEFINED_DATABASE;
 use anydb_pg_parser::{Stmt as PgStmt, parse as parse_pg};
@@ -21,8 +21,7 @@ use anydb_plan::{BindContext, PlanIr, RoleContext, StmtKind, TableSnapshot};
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::{Diagnostic, HostOp, Result as VmResult, RoutineHostSpi};
 use anydb_store::{IsolationLevel, SqlTxn};
-use hio::sync::Mutex;
-use hio_sync::AbortToken;
+use hio_sync::{AbortToken, Mutex};
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt};
 
@@ -31,7 +30,7 @@ use super::{
   util::{bind_context, column_desc, is_pl_utility_ddl, pl_diag, vm_error},
 };
 use crate::{
-  engine::{DEFAULT_SCHEMA_ID, EmbedCatalog, EngineCtx},
+  engine::{DEFAULT_SCHEMA_ID, EmbedCatalog, EngineCtx, PendingKvStore},
   sql::{
     ddl::{PluginDdl, try_exec_ddl},
     dml_host::{FkRefCache, HnswBuffer, run_dml},
@@ -49,7 +48,7 @@ pub(super) mod sp_mark;
 mod spi;
 
 /// Inputs copied from one session or bridge context to build a live host.
-pub(crate) struct HostReq<B: KvClient = TiKvClient> {
+pub(crate) struct HostReq<B: KvStore + Clone + 'static = PendingKvStore> {
   pub(crate) engine: Rc<EngineCtx<B>>,
   pub(crate) auth: SessionIdentity,
   pub(crate) login_role_name: String,
@@ -79,7 +78,7 @@ pub(crate) struct HostReq<B: KvClient = TiKvClient> {
   pub(crate) trampoline: RoutineTrampoline,
 }
 
-impl<B: KvClient> HostReq<B> {
+impl<B: KvStore + Clone + 'static> HostReq<B> {
   /// Copies the live execution inputs of one bridge context.
   pub(crate) fn from_bridge(ctx: &BridgeCtx<'_, B>) -> Option<Self> {
     Some(Self {
@@ -115,7 +114,7 @@ impl<B: KvClient> HostReq<B> {
 
 /// Owned bridge snapshot passed into trampoline-scheduled futures so sub-frames
 /// never borrow `&EmbedRoutineHost<B>` or `&BridgeCtx<'_, B>` across `.await`.
-pub(crate) struct OwnedBridge<B: KvClient = TiKvClient> {
+pub(crate) struct OwnedBridge<B: KvStore + Clone + 'static = PendingKvStore> {
   pub(crate) engine: Rc<EngineCtx<B>>,
   pub(crate) auth: SessionIdentity,
   pub(crate) login_role_name: Rc<str>,
@@ -144,7 +143,7 @@ pub(crate) struct OwnedBridge<B: KvClient = TiKvClient> {
   pub(crate) trampoline: RoutineTrampoline,
 }
 
-impl<B: KvClient> OwnedBridge<B> {
+impl<B: KvStore + Clone + 'static> OwnedBridge<B> {
   /// Borrows this owned snapshot as a short-lived execution bridge inside one
   /// trampoline frame.
   pub(crate) fn as_bridge(&self) -> BridgeCtx<'_, B> {
@@ -196,7 +195,7 @@ pub(crate) type SharedTransitionMap = Rc<RefCell<HashMap<String, TransitionBindi
 /// trigger and SQL frames pushed onto [`Self::trampoline`] can own a cheap
 /// `Clone` handle without borrowing `&mut self` across `.await`.
 #[derive(Clone)]
-pub(crate) struct EmbedRoutineHost<B: KvClient = TiKvClient> {
+pub(crate) struct EmbedRoutineHost<B: KvStore + Clone + 'static = PendingKvStore> {
   pub(crate) engine: Rc<EngineCtx<B>>,
   pub(crate) auth: Rc<RefCell<SessionIdentity>>,
   pub(crate) login_role_name: Rc<str>,
@@ -245,7 +244,7 @@ pub(crate) struct EmbedRoutineHost<B: KvClient = TiKvClient> {
   pub(crate) call_depth: Rc<Cell<usize>>,
 }
 
-impl<B: KvClient> EmbedRoutineHost<B> {
+impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   /// Builds a host over one live session transaction.
   pub(crate) fn new(req: HostReq<B>) -> Self {
     let bind_ctx = bind_context(&req.auth, &req.guc);

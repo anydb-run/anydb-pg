@@ -18,16 +18,16 @@ use crate::{
 
 /// Non-zero `txn_source` low byte written by every inbound replication txn.
 ///
-/// TiKV CDC drops events whose `txn_source & 0xFF != 0` when loop filtering is
-/// on, which is what keeps two-way replication from echoing forever.
+/// The CDC pipeline drops events whose `txn_source & 0xFF != 0` when loop
+/// filtering is on, which is what keeps two-way replication from echoing forever.
 pub const REPL_SOURCE_TAG: u8 = ReplicaTag::MIN.get();
 
-/// TiKV `txn_source` value of one inbound replication transaction.
+/// Inbound `txn_source` tag value of one replication transaction.
 pub const REPL_INBOUND_SOURCE: u64 = REPL_SOURCE_TAG as u64;
 
 /// Native batch of decoded `pgoutput` records from one publisher transaction.
 pub struct PgReplBatch<'a> {
-  /// Anti-loop tag the applier writes onto the resulting TiKV mutations.
+  /// Anti-loop tag the applier writes onto the resulting KV mutations.
   pub source_tag: ReplicaTag,
   /// Decoded `pgoutput` frames in publisher order.
   pub record_li: &'a [&'a [u8]],
@@ -38,7 +38,7 @@ pub struct PgReplBatch<'a> {
 /// Applies decoded upstream change records to the inbound sink.
 ///
 /// The batch carries native `pgoutput` frames and a WAL LSN checkpoint; the
-/// TiKV-shaped `LogicalBatch` never reaches the inbound side.
+/// `LogicalBatch` never reaches the inbound side.
 pub struct PgReplSource<'a, S: InboundSink> {
   state: &'a mut InboundState,
   sink: &'a mut S,

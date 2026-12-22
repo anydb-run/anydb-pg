@@ -1,7 +1,7 @@
 //! Database creation, point lookup, atomic rename and creation rollback.
 
 use anydb_catalog::MetaObject;
-use anydb_kv::KvError;
+use anydb_kv_spi::KvErr;
 use anydb_org::Error as OrgError;
 
 use super::*;
@@ -13,7 +13,7 @@ use crate::{
 /// Bounded retry count when a candidate database identifier was already used.
 const DB_CREATE_RETRY_CNT: usize = 8;
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Ensures one database exists, creating it with `owner_role_id` when missing.
   ///
   /// # Errors
@@ -153,7 +153,7 @@ impl<B: KvClient> EngineCtx<B> {
         .await
       {
         Ok(ts) => break (meta, ts),
-        Err(CatalogError::Kv(KvError::AlreadyExist)) if attempt < DB_CREATE_RETRY_CNT => {
+        Err(CatalogError::Kv(KvErr::AlreadyExists)) if attempt < DB_CREATE_RETRY_CNT => {
           // A reused candidate id (renamed holder or a previous generation
           // fence) must never adopt the old generation. Allocate a fresh
           // identifier and retry the same atomic seed transaction.

@@ -1,6 +1,6 @@
 //! DROP VIEW and DROP MATERIALIZED VIEW execution.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{
   super::{
@@ -12,7 +12,7 @@ use super::{
 };
 use crate::engine::ObjAclKind;
 
-pub(super) async fn drop_view_li<B: KvClient>(req: DropLiReq<'_, B>) -> PgResult<()> {
+pub(super) async fn drop_view_li<B: KvStore + Clone + 'static>(req: DropLiReq<'_, B>) -> PgResult<()> {
   let DropLiReq {
     engine,
     auth,

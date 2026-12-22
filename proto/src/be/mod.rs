@@ -5,8 +5,7 @@ mod encode;
 use core::mem::size_of;
 use std::borrow::Cow;
 
-use anydb_base::{Oid, SqlType};
-use anydb_pg_err::OidMap;
+use anydb_base::{Oid, OidMap, SqlType};
 use decode::{decode_data_row, decode_parameter_description, decode_row_description};
 use itoa::Buffer;
 use phf::{Map, phf_map};
@@ -16,7 +15,7 @@ use crate::{
   buf::{Reader, WireBuf, check_field_count, split_tagged, tagged_len, tagged_need, write},
   error::{ProtoError, Result},
   limit::{MAX_FRAME_LEN, MAX_PARAM_COUNT, MAX_SASL_METHOD},
-  oid::{FormatCode, array_oid, type_len},
+  oid::FormatCode,
   sqlstate::SqlState,
   startup::{MAX_CANCEL_SECRET_LEN, MIN_CANCEL_SECRET_LEN, ProtocolVersion},
 };
@@ -55,7 +54,7 @@ impl<'a> FieldDescription<'a> {
       table_oid: Oid::new(0),
       column_attnum: 0,
       type_oid: OidMap::oid(sql_type),
-      type_len: type_len(sql_type),
+      type_len: OidMap::type_len(sql_type),
       type_mod: -1,
       format,
     }
@@ -68,7 +67,7 @@ impl<'a> FieldDescription<'a> {
       name,
       table_oid: Oid::new(0),
       column_attnum: 0,
-      type_oid: array_oid(element)?,
+      type_oid: OidMap::array_oid(element)?,
       type_len: -1,
       type_mod: -1,
       format,

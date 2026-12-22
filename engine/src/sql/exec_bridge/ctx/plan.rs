@@ -2,16 +2,16 @@
 
 use anydb_pg_proto::{FormatCode, TimeZoneSpec};
 
-use super::{dag::build_scan_dag_map, *};
+use super::*;
 use crate::sql::{FLAT_NULL_START, admin::preload_admin_row_map, prelude::encode_row_cell_into};
 
-/// Compiles and pulls one query plan through `TiKvPushdownSplitter` + `anydb_exec`.
-pub(crate) async fn execute_query_plan<B: KvClient>(
+/// Compiles and pulls one query plan through `PushdownSplitter` + `anydb_exec`.
+pub(crate) async fn execute_query_plan<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanIr,
   param_li: Vec<OwnedDatum>,
   root_override: Option<PlanId>,
-  dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
+  scan_stat: Option<Rc<RefCell<ScanRuntimeStat>>>,
 ) -> PgResult<Vec<DataRow>> {
   let effective_plan = match root_override {
     Some(root) => {
@@ -21,11 +21,11 @@ pub(crate) async fn execute_query_plan<B: KvClient>(
     }
     None => Rc::new(plan.clone()),
   };
-  pinned(|| execute_query_plan_rc_outer(ctx, effective_plan, param_li, dag_stat, None, None)).await
+  pinned(|| execute_query_plan_rc_outer(ctx, effective_plan, param_li, scan_stat, None, None)).await
 }
 
 /// Compiles and pulls one subplan or query plan with optional enclosing row and CTE state.
-pub(crate) async fn execute_query_plan_with_cte<B: KvClient>(
+pub(crate) async fn execute_query_plan_with_cte<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanIr,
   param_li: Vec<OwnedDatum>,
@@ -66,7 +66,7 @@ pub(crate) async fn execute_query_plan_with_cte<B: KvClient>(
 /// The C-ABI `SPI_execute` callback is armed only for plans that invoke an
 /// extension function; `LANGUAGE sql` routines evaluate through their bound
 /// expression plans and never need it.
-pub(crate) async fn prepare_exec_host<B: KvClient>(
+pub(crate) async fn prepare_exec_host<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanRef<'_>,
 ) -> PgResult<(Option<Rc<PgQueryHost<B>>>, Option<Rc<RefCell<SpiCache<B>>>>)> {
@@ -93,17 +93,17 @@ pub(crate) async fn prepare_exec_host<B: KvClient>(
   Ok((sys_host, spi_cache))
 }
 /// Compiles and pulls a shared query plan without cloning [`PlanIr`].
-pub(crate) async fn execute_query_plan_rc<B: KvClient>(
+pub(crate) async fn execute_query_plan_rc<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan_rc: Rc<PlanIr>,
   param_li: Vec<OwnedDatum>,
-  dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
+  scan_stat: Option<Rc<RefCell<ScanRuntimeStat>>>,
 ) -> PgResult<Vec<DataRow>> {
-  pinned(|| execute_query_plan_rc_outer(ctx, plan_rc, param_li, dag_stat, None, None)).await
+  pinned(|| execute_query_plan_rc_outer(ctx, plan_rc, param_li, scan_stat, None, None)).await
 }
 
 /// Runs `plan` into flat wire buffers when eligible, otherwise returns owned rows.
-pub(crate) async fn execute_select_into_flat_or_rows<B: KvClient>(
+pub(crate) async fn execute_select_into_flat_or_rows<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   plan: &Rc<PlanIr>,
   param_li: Vec<OwnedDatum>,
@@ -181,7 +181,7 @@ pub(crate) fn encode_chunk_into_flat(
 ///
 /// Falls back to the caller if the plan uses extensions (which may trigger
 /// `SPI_execute` replay).
-pub(crate) async fn execute_query_plan_flat_rc<B: KvClient>(
+pub(crate) async fn execute_query_plan_flat_rc<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan_rc: Rc<PlanIr>,
   param_li: Vec<OwnedDatum>,
@@ -227,7 +227,7 @@ pub(crate) async fn execute_query_plan_flat_rc<B: KvClient>(
       sys_host: sys_host.clone(),
       cte_state,
       gin,
-      dag_stat: None,
+      scan_stat: None,
       outer: None,
       sql_srf,
       reorder_report: Some(reorder_report),
@@ -267,11 +267,11 @@ pub(crate) async fn execute_query_plan_flat_rc<B: KvClient>(
   .await
 }
 
-async fn execute_query_plan_rc_outer<B: KvClient>(
+async fn execute_query_plan_rc_outer<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan_rc: Rc<PlanIr>,
   param_li: Vec<OwnedDatum>,
-  dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
+  scan_stat: Option<Rc<RefCell<ScanRuntimeStat>>>,
   outer: Option<OuterRowCell>,
   cte_state: Option<CteStateMap>,
 ) -> PgResult<Vec<DataRow>> {
@@ -328,7 +328,7 @@ async fn execute_query_plan_rc_outer<B: KvClient>(
         sys_host: sys_host.clone(),
         cte_state: cte_state.clone(),
         gin,
-        dag_stat: dag_stat.clone(),
+        scan_stat: scan_stat.clone(),
         outer: outer.clone(),
         sql_srf: sql_srf.clone(),
         reorder_report: Some(Rc::clone(&reorder_report)),
@@ -351,8 +351,8 @@ async fn execute_query_plan_rc_outer<B: KvClient>(
       if let Some(host) = sys_host.clone() {
         exec_ctx = exec_ctx.with_sys_host(host);
       }
-      if let Some(stat) = dag_stat.clone() {
-        exec_ctx = exec_ctx.with_dag_stat(stat);
+      if let Some(stat) = scan_stat.clone() {
+        exec_ctx = exec_ctx.with_scan_stat(stat);
       }
       let mut row_li = Vec::new();
       while let Some(chunk) = next_chunk_fut(&mut exec, &mut exec_ctx)
@@ -409,13 +409,13 @@ async fn execute_query_plan_rc_outer<B: KvClient>(
 ///
 /// Shared by execution and `EXPLAIN (TIKV)` so both observe the exact same
 /// pushdown plan.
-pub(crate) fn split_plan_leaves<B: KvClient>(
+pub(crate) fn split_plan_leaves<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan_ref: &PlanRef<'_>,
   root: PlanId,
   param_li: &[OwnedDatum],
 ) -> PgResult<Vec<LeafPushdown>> {
-  TiKvPushdownSplitter::<PgDialect>::new(*plan_ref, SplitterCtx::default())
+  PushdownSplitter::<PgDialect>::new(*plan_ref, SplitterCtx::default())
     .split_all_leaves_with(root, |leaf| {
       build_splitter_ctx_for_leaf(ctx, plan_ref, leaf, param_li)
     })
@@ -423,7 +423,7 @@ pub(crate) fn split_plan_leaves<B: KvClient>(
 }
 
 /// Compiles `plan_rc` into a [`PhysExec<B>`] tree backed by live `EngineCtx` leaves.
-pub(crate) fn compile_plan_rc_with_spi<B: KvClient>(
+pub(crate) fn compile_plan_rc_with_spi<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan_rc: Rc<PlanIr>,
   param_li: &[OwnedDatum],
@@ -433,7 +433,7 @@ pub(crate) fn compile_plan_rc_with_spi<B: KvClient>(
     sys_host,
     cte_state,
     gin,
-    dag_stat,
+    scan_stat,
     outer,
     sql_srf,
     reorder_report,
@@ -458,14 +458,11 @@ pub(crate) fn compile_plan_rc_with_spi<B: KvClient>(
       pushdown_map.insert(scan_id, leaf.plan.clone());
     }
   }
-  let scan_dag_map = build_scan_dag_map(ctx, &plan_rc, &leaf_li, param_li)?;
-
   let leaf = make_leaf_fn(
     ctx,
     LeafPlan {
       plan_rc: &plan_rc,
       pushdown_map,
-      scan_dag_map,
       sql_srf,
       stats,
     },
@@ -485,8 +482,8 @@ pub(crate) fn compile_plan_rc_with_spi<B: KvClient>(
   if let Some(host) = sys_host {
     compiler = compiler.with_sys_host(host);
   }
-  if let Some(stat) = dag_stat {
-    compiler = compiler.with_dag_stat(stat);
+  if let Some(stat) = scan_stat {
+    compiler = compiler.with_scan_stat(stat);
   }
   if let Some(report) = reorder_report {
     compiler = compiler.with_reorder_report(report);

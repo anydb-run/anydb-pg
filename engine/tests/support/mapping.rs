@@ -1,18 +1,17 @@
 use std::error;
 
-use anydb_base::IndexId;
+use anydb_base::{IndexId, KeyspaceCodec};
 use anydb_index::KvHnsw;
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KvStore, KvTxn};
 use anydb_pg_engine::EmbedSqlSession;
 
 use crate::hnsw::scalar_text;
 
-type PackedPair = (Vec<u8>, Option<Vec<u8>>);
 type RawPair = (Vec<u8>, Vec<u8>);
 
-pub(super) async fn relation_id(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+pub(super) async fn relation_id<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   relname: &str,
   relkind: &str,
   column: &str,
@@ -25,8 +24,8 @@ pub(super) async fn relation_id(
     .map_err(|err| format!("{column}: {err}").into())
 }
 
-pub(super) async fn index_spec(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+pub(super) async fn index_spec<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   table: &str,
   index: &str,
   relkind: &str,
@@ -47,32 +46,30 @@ pub(super) async fn index_spec(
   })
 }
 
-pub(super) fn raw_put_li(
-  cluster: &MockCluster,
+pub(super) async fn raw_put_li(
+  cluster: &MockKvCluster,
   codec: &KeyspaceCodec,
   pair_li: Vec<RawPair>,
 ) -> Result<(), Box<dyn error::Error>> {
-  let packed_li: Vec<PackedPair> = pair_li
-    .into_iter()
-    .map(|(key, value)| (codec.pack_key(&key), Some(value)))
-    .collect();
-  let start_ts = cluster.tso_one();
-  let commit_ts = cluster.tso_one();
-  cluster.commit_write(packed_li, start_ts, commit_ts, 0);
+  let store = cluster.scoped(codec.clone());
+  let mut txn = store.begin(None).await?;
+  for (key, value) in pair_li {
+    txn.put(key, value)?;
+  }
+  txn.commit(None).await?;
   Ok(())
 }
 
-pub(super) fn raw_delete_li(
-  cluster: &MockCluster,
+pub(super) async fn raw_delete_li(
+  cluster: &MockKvCluster,
   codec: &KeyspaceCodec,
   key_li: &[Vec<u8>],
 ) -> Result<(), Box<dyn error::Error>> {
-  let packed_li: Vec<PackedPair> = key_li
-    .iter()
-    .map(|key| (codec.pack_key(key), None))
-    .collect();
-  let start_ts = cluster.tso_one();
-  let commit_ts = cluster.tso_one();
-  cluster.commit_write(packed_li, start_ts, commit_ts, 0);
+  let store = cluster.scoped(codec.clone());
+  let mut txn = store.begin(None).await?;
+  for key in key_li {
+    txn.delete(key.clone())?;
+  }
+  txn.commit(None).await?;
   Ok(())
 }

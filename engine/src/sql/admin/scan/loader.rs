@@ -38,8 +38,8 @@ fn user_row(user: UserView, dedicated_db: Option<u64>, role_id: Option<u64>) -> 
   row
 }
 
-pub(super) async fn load_org_row_li<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
+pub(super) async fn load_org_row_li<B: KvStore + Clone + 'static>(
+  plane: &KvAdminPlane<B>,
   identity: &AdminIdentity,
   filter: &AdminScanFilter,
   budget: TimeoutBudget,
@@ -85,8 +85,8 @@ pub(super) async fn load_org_row_li<B: KvClient + Clone + 'static>(
   Ok(sink.into_vec())
 }
 
-pub(super) async fn load_db_row_li<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
+pub(super) async fn load_db_row_li<B: KvStore + Clone + 'static>(
+  plane: &KvAdminPlane<B>,
   identity: &AdminIdentity,
   filter: &AdminScanFilter,
   budget: TimeoutBudget,
@@ -160,8 +160,8 @@ pub(super) async fn load_db_row_li<B: KvClient + Clone + 'static>(
   Ok(sink.into_vec())
 }
 
-pub(super) async fn load_user_row_li<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
+pub(super) async fn load_user_row_li<B: KvStore + Clone + 'static>(
+  plane: &KvAdminPlane<B>,
   identity: &AdminIdentity,
   filter: &AdminScanFilter,
   budget: TimeoutBudget,
@@ -263,8 +263,8 @@ pub(super) async fn load_user_row_li<B: KvClient + Clone + 'static>(
   Ok(sink.into_vec())
 }
 
-pub(super) async fn load_grant_row_li<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
+pub(super) async fn load_grant_row_li<B: KvStore + Clone + 'static>(
+  plane: &KvAdminPlane<B>,
   identity: &AdminIdentity,
   filter: &AdminScanFilter,
   budget: TimeoutBudget,
@@ -302,8 +302,8 @@ pub(super) async fn load_grant_row_li<B: KvClient + Clone + 'static>(
   Ok(sink.into_vec())
 }
 
-pub(super) async fn load_frozen_row_li<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
+pub(super) async fn load_frozen_row_li<B: KvStore + Clone + 'static>(
+  plane: &KvAdminPlane<B>,
   identity: &AdminIdentity,
   filter: &AdminScanFilter,
   budget: TimeoutBudget,
@@ -339,8 +339,8 @@ pub(super) async fn load_frozen_row_li<B: KvClient + Clone + 'static>(
   Ok(sink.into_vec())
 }
 
-pub(super) async fn load_usage_row_li<B: KvClient + Clone + 'static>(
-  plane: &TiKvAdminPlane<B>,
+pub(super) async fn load_usage_row_li<B: KvStore + Clone + 'static>(
+  plane: &KvAdminPlane<B>,
   identity: &AdminIdentity,
   filter: &AdminScanFilter,
   budget: TimeoutBudget,

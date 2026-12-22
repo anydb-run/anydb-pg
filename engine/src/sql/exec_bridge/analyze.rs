@@ -1,14 +1,16 @@
 //! `ANALYZE` execution over table stores.
 
+use core::num::NonZeroU32;
+
 use anydb_base::{MetaUsageCtx, RoleId, SchemaId};
 use anydb_catalog::try_handle_col;
-use anydb_kv::{CoprClient, KvClient};
+use anydb_kv_spi::KvStore;
 
 use super::{prelude::*, *};
 use crate::sql::dml_host::MIN_WORK_MEM;
 
 /// Rows sampled per range by one embedded `ANALYZE`.
-pub(super) const ANALYZE_SAMPLE_ROW_CNT: u64 = 10_000;
+pub(super) const ANALYZE_SAMPLE_ROW_CNT: NonZeroU32 = NonZeroU32::new(10_000).unwrap();
 
 /// One relation selected by `ANALYZE`, with its resolved column list.
 pub(crate) struct AnalyzeTarget {
@@ -20,24 +22,13 @@ pub(crate) struct AnalyzeTarget {
 
 /// Collects statistics for every `ANALYZE` target and publishes them to
 /// `SYS_STATS`.
-///
-/// Statistics always come from the native `REQ_TYPE_ANALYZE` coprocessor path;
-/// a response that violates the native schema fails the statement.
-pub(crate) async fn execute_analyze<B: KvClient>(
+pub(crate) async fn execute_analyze<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   txn: Rc<Mutex<SqlTxn<B>>>,
   target_li: &[AnalyzeTarget],
   budget: TimeoutBudget,
   abort: &hio_sync::AbortToken,
 ) -> PgResult<MetaUsageCtx> {
-  // Reuse the core's shared coprocessor client across every target. A core
-  // without a real transport still builds one shared instance for this call
-  // instead of allocating a client per table.
-  let copr = engine
-    .store
-    .copr_client
-    .clone()
-    .unwrap_or_else(|| Rc::new(CoprClient::new(engine.kv_backend())));
   // The caller merges this local context only after the auxiliary transaction
   // commits, so a failed statement never leaks metadata deltas into the engine.
   let meta_usage = MetaUsageCtx::new();
@@ -45,26 +36,13 @@ pub(crate) async fn execute_analyze<B: KvClient>(
     let handle =
       try_handle_col(&target.meta).map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
     let store = TableStore::new(target.meta.clone(), handle).map_err(store_diag)?;
-    let out_field_li = target
-      .column_id_li
-      .iter()
-      .map(|col_id| {
-        target
-          .meta
-          .column(*col_id)
-          .map_or(SqlType::Unknown, |col| col.pg_type)
-      })
-      .collect();
     let plan = AnalyzePlan::column(
       target.meta.phys_table_id,
       target.column_id_li.clone(),
-      handle,
       ANALYZE_SAMPLE_ROW_CNT,
-      out_field_li,
     );
     let mut exec = PhysExec::Analyze(Box::new(
-      AnalyzeExec::new(store, Rc::clone(&txn), Rc::clone(&copr), plan)
-        .with_meta_usage(meta_usage.clone()),
+      AnalyzeExec::new(store, Rc::clone(&txn), plan).with_meta_usage(meta_usage.clone()),
     ));
     let work_mem = engine.runtime.work_mem.max(MIN_WORK_MEM);
     let mut exec_ctx = ExecContext::<PgDialect, PgQueryProvider<B>, B>::new_in(budget)
@@ -140,7 +118,7 @@ pub(crate) fn check_admin_privilege(plan: &PlanIr, auth: &SessionIdentity) -> Pg
 }
 
 /// Checks table-level privileges for every relation touched by `plan` inside ACL-strict DBs.
-pub(crate) fn check_plan_table_priv<B: KvClient>(
+pub(crate) fn check_plan_table_priv<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: Option<&EmbedCatalog>,
@@ -151,7 +129,7 @@ pub(crate) fn check_plan_table_priv<B: KvClient>(
 
 /// Checks table privileges, exempting only the explicitly mounted transition
 /// tables named by `transition`.
-pub(crate) fn check_plan_table_priv_with_transition<B: KvClient>(
+pub(crate) fn check_plan_table_priv_with_transition<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: Option<&EmbedCatalog>,
@@ -162,7 +140,7 @@ pub(crate) fn check_plan_table_priv_with_transition<B: KvClient>(
 }
 
 /// Checks table privileges for one session `backend_pid`.
-pub(super) fn check_plan_table_priv_with_transition_in<B: KvClient>(
+pub(super) fn check_plan_table_priv_with_transition_in<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: Option<&EmbedCatalog>,
@@ -174,7 +152,7 @@ pub(super) fn check_plan_table_priv_with_transition_in<B: KvClient>(
   check_plan_table_priv_with_transition_inner(engine, auth, catalog, plan, transition, pid)
 }
 
-fn check_plan_table_priv_with_transition_inner<B: KvClient>(
+fn check_plan_table_priv_with_transition_inner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: Option<&EmbedCatalog>,
@@ -267,7 +245,7 @@ fn check_plan_table_priv_with_transition_inner<B: KvClient>(
 }
 
 /// Returns whether any expression read by `update` references a target column.
-fn update_reads_table_col<B: KvClient>(
+fn update_reads_table_col<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   plan: &PlanRef<'_>,
@@ -381,7 +359,7 @@ fn expr_reads_target_col(plan: &PlanRef<'_>, root: ExprId, target_width: u32) ->
   false
 }
 
-struct PrivLookupCtx<'a, B: KvClient> {
+struct PrivLookupCtx<'a, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   auth: &'a SessionIdentity,
   catalog: Option<&'a EmbedCatalog>,
@@ -389,7 +367,7 @@ struct PrivLookupCtx<'a, B: KvClient> {
   backend_pid: Option<u32>,
 }
 
-fn check_table_id_priv<B: KvClient>(
+fn check_table_id_priv<B: KvStore + Clone + 'static>(
   ctx: &PrivLookupCtx<'_, B>,
   table_id: TableId,
   required: u16,
@@ -422,7 +400,7 @@ fn check_table_id_priv<B: KvClient>(
 }
 
 /// Checks whether `auth` (including inherited roles and `PUBLIC`) holds `required` on `table`.
-pub(crate) fn check_one_table_priv<B: KvClient>(
+pub(crate) fn check_one_table_priv<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: Option<&EmbedCatalog>,
@@ -433,7 +411,7 @@ pub(crate) fn check_one_table_priv<B: KvClient>(
 }
 
 /// Checks table-level privileges for one session `backend_pid`.
-pub(super) fn check_one_table_priv_in<B: KvClient>(
+pub(super) fn check_one_table_priv_in<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: Option<&EmbedCatalog>,
@@ -445,7 +423,7 @@ pub(super) fn check_one_table_priv_in<B: KvClient>(
   check_one_table_priv_inner(engine, auth, catalog, table, required, pid)
 }
 
-fn check_one_table_priv_inner<B: KvClient>(
+fn check_one_table_priv_inner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: Option<&EmbedCatalog>,
@@ -499,7 +477,7 @@ pub(crate) struct ObjPrivReq<'a> {
 }
 
 /// Checks `SELECT` privilege on a view or materialized view for one session `backend_pid`.
-pub(super) fn check_view_select_priv_in<B: KvClient>(
+pub(super) fn check_view_select_priv_in<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: Option<&EmbedCatalog>,
@@ -510,7 +488,7 @@ pub(super) fn check_view_select_priv_in<B: KvClient>(
   check_view_select_priv_inner(engine, auth, catalog, view_id, pid)
 }
 
-fn check_view_select_priv_inner<B: KvClient>(
+fn check_view_select_priv_inner<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: Option<&EmbedCatalog>,
@@ -567,7 +545,7 @@ fn check_view_select_priv_inner<B: KvClient>(
   res
 }
 
-pub(crate) fn check_obj_priv<B: KvClient>(
+pub(crate) fn check_obj_priv<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: Option<&EmbedCatalog>,
@@ -621,7 +599,7 @@ pub(crate) fn check_obj_priv<B: KvClient>(
   ))
 }
 
-fn check_schema_usage_priv<B: KvClient>(
+fn check_schema_usage_priv<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: Option<&EmbedCatalog>,
@@ -689,7 +667,7 @@ fn check_schema_usage_priv<B: KvClient>(
 
 /// Test hook inserting one temporary schema owned by `owner_pid`.
 #[doc(hidden)]
-pub fn insert_temp_schema_for_test<B: KvClient>(
+pub fn insert_temp_schema_for_test<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   owner_pid: u32,
@@ -709,7 +687,7 @@ pub fn insert_temp_schema_for_test<B: KvClient>(
 
 /// Test hook for temp-schema USAGE authorization with an explicit backend pid.
 #[doc(hidden)]
-pub fn check_temp_schema_usage<B: KvClient>(
+pub fn check_temp_schema_usage<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
@@ -719,7 +697,7 @@ pub fn check_temp_schema_usage<B: KvClient>(
   check_schema_usage_priv(engine, auth, None, schema_id, role_id_li, backend_pid)
 }
 
-fn caller_role_li_with_public<B: KvClient>(
+fn caller_role_li_with_public<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: Option<&EmbedCatalog>,

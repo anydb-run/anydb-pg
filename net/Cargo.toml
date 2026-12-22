@@ -19,7 +19,6 @@ hio = { workspace = true, default-features = false, features = [
   "uds",
   "dns",
   "signal",
-  "sync",
   "tls",
   "ext"
 ] }
@@ -28,6 +27,9 @@ anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_net.workspace = true
 anydb_pg_proto.workspace = true
 thiserror.workspace = true
+hio_conn = "0.1.0"
+hio_buf.workspace = true
+hio_trait = "0.2.1"
 
 [dev-dependencies]
 ctor.workspace = true

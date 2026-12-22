@@ -1,15 +1,15 @@
 use core::str::from_utf8;
 
 use anydb_base::TimeoutBudget;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::EmbedSqlSession;
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use hio_sync::AbortSource;
 
 use crate::pl_sql::sql;
 
-pub(super) async fn row_li(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+pub(super) async fn row_li<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   query: &str,
 ) -> Result<Vec<Vec<Option<String>>>, String> {
   let abort = AbortSource::new();

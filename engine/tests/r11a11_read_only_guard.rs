@@ -4,7 +4,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -16,7 +16,7 @@ mod support;
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn exec(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<(), Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -29,7 +29,7 @@ async fn exec(
 }
 
 async fn expect_state(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
   expected: &str,
 ) -> TestResult {
@@ -49,7 +49,7 @@ async fn expect_state(
 }
 
 async fn exec_extended(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   name: &str,
   sql: &str,
 ) -> Result<Result<(), String>, Box<dyn error::Error>> {
@@ -80,7 +80,7 @@ async fn exec_extended(
 }
 
 async fn scalar(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -102,7 +102,7 @@ async fn scalar(
   )
 }
 
-async fn new_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+async fn new_session() -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (org, db, role) = engine
     .seed("ro_org", "ro_db", "postgres", TimeoutCeiling::default())

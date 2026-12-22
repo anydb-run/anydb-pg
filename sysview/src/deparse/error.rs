@@ -6,10 +6,10 @@
 use core::result::Result as CoreResult;
 
 use anydb_base::{
-  SQLSTATE_INTERNAL_ERROR, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_OBJECT, SqlDiag,
+  SQLSTATE_INTERNAL_ERROR, SQLSTATE_STATEMENT_TOO_COMPLEX, SQLSTATE_SYNTAX_ERROR,
+  SQLSTATE_UNDEFINED_OBJECT, SqlDiag,
 };
 use anydb_gen::Error as GenError;
-use anydb_pg_err::SQLSTATE_STATEMENT_TOO_COMPLEX;
 use thiserror::Error;
 
 /// Deparser failure.

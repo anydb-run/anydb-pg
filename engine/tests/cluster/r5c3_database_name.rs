@@ -4,7 +4,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, engine::normalize_db_name};
 use anydb_pg_proto::{PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -20,7 +20,7 @@ fn sql<T>(out: PgResult<T>) -> Result<T, Box<dyn error::Error>> {
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 
-async fn run_sql(session: &mut EmbedSqlSession<MockTiKvClient>, stmt: &str) -> PgResult<()> {
+async fn run_sql(session: &mut EmbedSqlSession<ScopedMemKvStore>, stmt: &str) -> PgResult<()> {
   let abort = AbortSource::new();
   let token = abort.token();
   session

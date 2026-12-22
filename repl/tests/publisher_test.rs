@@ -4,7 +4,7 @@ use core::num::NonZeroU32;
 
 use anydb_base::{ColId, OrgId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, TableMeta};
-use anydb_kv::CdcOp;
+use anydb_engine_spi::ChangeOp;
 use anydb_pg_proto::{OldTuple, PgOutputMsg, PgOutputVersion, ReplStreamSpi, TupleValue};
 use anydb_pg_repl::{
   ChangeBatch, LsnTsoCodec, MetaEvent, PgReplStream, StreamSetup, StreamingMode,
@@ -28,17 +28,17 @@ fn start_lsn_skips_a_transaction_at_the_boundary() {
       cdc_event(
         100,
         10,
-        CdcOp::Insert,
+        ChangeOp::Put,
         key.clone(),
-        row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]),
+        Some(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))])),
         None,
       ),
       cdc_event(
         101,
         11,
-        CdcOp::Insert,
+        ChangeOp::Put,
         key.clone(),
-        row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(2))]),
+        Some(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(2))])),
         None,
       ),
     ],
@@ -84,20 +84,20 @@ fn publisher_emits_type_relation_and_old_tuple() {
       cdc_event(
         100,
         10,
-        CdcOp::Insert,
+        ChangeOp::Put,
         key.clone(),
-        insert_row.clone(),
+        Some(insert_row.clone()),
         None,
       ),
       cdc_event(
         200,
         20,
-        CdcOp::Update,
+        ChangeOp::Put,
         key.clone(),
-        update_row,
+        Some(update_row),
         Some(insert_row),
       ),
-      cdc_event(300, 30, CdcOp::Delete, key, Vec::new(), Some(delete_row)),
+      cdc_event(300, 30, ChangeOp::Delete, key, None, Some(delete_row)),
     ],
     meta_li: Vec::new(),
     resolved_ts: 300,
@@ -167,9 +167,9 @@ fn truncate_of_one_commit_follows_its_dml() {
     event_li: vec![cdc_event(
       400,
       40,
-      CdcOp::Insert,
+      ChangeOp::Put,
       key.clone(),
-      row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]),
+      Some(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))])),
       None,
     )],
     meta_li: vec![MetaEvent::Truncate {
@@ -208,14 +208,7 @@ fn missing_old_value_fails_instead_of_inserting() {
   backend.insert_table(table_meta());
   let key = row_key(2_048);
   backend.push_batch(ChangeBatch {
-    event_li: vec![cdc_event(
-      100,
-      10,
-      CdcOp::Update,
-      key.clone(),
-      row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]),
-      None,
-    )],
+    event_li: vec![cdc_event(100, 10, ChangeOp::Delete, key, None, None)],
     meta_li: Vec::new(),
     resolved_ts: 100,
   });
@@ -245,9 +238,9 @@ fn stream_buffer_bound_is_enforced() {
     event_li: vec![cdc_event(
       100,
       10,
-      CdcOp::Insert,
+      ChangeOp::Put,
       key.clone(),
-      row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]),
+      Some(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))])),
       None,
     )],
     meta_li: Vec::new(),
@@ -324,9 +317,9 @@ fn key_tuple_is_full_width_when_the_key_is_not_first() {
     event_li: vec![cdc_event(
       100,
       10,
-      CdcOp::Delete,
+      ChangeOp::Delete,
       key,
-      Vec::new(),
+      None,
       Some(value),
     )],
     meta_li: Vec::new(),
@@ -362,16 +355,16 @@ fn unresolved_batch_does_not_end_the_stream() {
     event_li: vec![cdc_event(
       300,
       30,
-      CdcOp::Insert,
+      ChangeOp::Put,
       key.clone(),
-      payload.clone(),
+      Some(payload.clone()),
       None,
     )],
     meta_li: Vec::new(),
     resolved_ts: 100,
   });
   backend.push_batch(ChangeBatch {
-    event_li: vec![cdc_event(200, 20, CdcOp::Insert, key, payload, None)],
+    event_li: vec![cdc_event(200, 20, ChangeOp::Put, key, Some(payload), None)],
     meta_li: Vec::new(),
     resolved_ts: 300,
   });
@@ -400,9 +393,9 @@ fn poll_position_follows_the_resolved_watermark_only() {
     event_li: vec![cdc_event(
       300,
       30,
-      CdcOp::Insert,
+      ChangeOp::Put,
       key.clone(),
-      row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]),
+      Some(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))])),
       None,
     )],
     meta_li: Vec::new(),
@@ -457,9 +450,9 @@ fn publisher_skips_unpublished_table() {
     event_li: vec![cdc_event(
       200,
       20,
-      CdcOp::Insert,
+      ChangeOp::Put,
       key.clone(),
-      row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]),
+      Some(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))])),
       None,
     )],
     meta_li: Vec::new(),
@@ -506,12 +499,19 @@ fn unchanged_identity_key_omits_the_old_tuple() {
       cdc_event(
         100,
         10,
-        CdcOp::Insert,
+        ChangeOp::Put,
         key.clone(),
-        insert_row.clone(),
+        Some(insert_row.clone()),
         None,
       ),
-      cdc_event(200, 20, CdcOp::Update, key, update_row, Some(insert_row)),
+      cdc_event(
+        200,
+        20,
+        ChangeOp::Put,
+        key,
+        Some(update_row),
+        Some(insert_row),
+      ),
     ],
     meta_li: Vec::new(),
     resolved_ts: 200,
@@ -554,9 +554,9 @@ fn large_transaction_streams_each_change_with_the_transaction_id() {
       cdc_event(
         100,
         10,
-        CdcOp::Insert,
+        ChangeOp::Put,
         key.clone(),
-        row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(index))]),
+        Some(row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(index))])),
         None,
       )
     })
@@ -638,12 +638,19 @@ fn streamed_update_with_unchanged_key_omits_the_old_tuple() {
       cdc_event(
         100,
         10,
-        CdcOp::Insert,
+        ChangeOp::Put,
         key.clone(),
-        insert_row.clone(),
+        Some(insert_row.clone()),
         None,
       ),
-      cdc_event(200, 20, CdcOp::Update, key, update_row, Some(insert_row)),
+      cdc_event(
+        200,
+        20,
+        ChangeOp::Put,
+        key,
+        Some(update_row),
+        Some(insert_row),
+      ),
     ],
     meta_li: Vec::new(),
     resolved_ts: 200,

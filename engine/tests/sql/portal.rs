@@ -3,9 +3,10 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{Oid, OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling};
+use anydb_engine_spi::{PluginFuncDef, PluginHost};
 use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus};
-use anydb_plugin_spi::{PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginSpec};
+use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSpec};
 use anydb_runtime::AnyDbConfig;
 use hio::{MockRuntime, Runtime};
 use hio_sync::AbortSource;
@@ -21,7 +22,7 @@ fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> 
 fn spi_count_fn(
   _args: &[OwnedDatum],
   ctx: &mut dyn PluginHost,
-) -> anydb_plugin_spi::Result<OwnedDatum> {
+) -> anydb_engine_spi::Result<OwnedDatum> {
   let out = ctx.exec_sql("SELECT count(*) FROM spi_items", true, 0)?;
   let val = out
     .row_li

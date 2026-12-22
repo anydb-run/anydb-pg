@@ -5,8 +5,8 @@ use std::rc::Rc;
 use anydb_base::{LeaseOwnerId, TimeoutBudget};
 use anydb_catalog::{Catalog, GcLease};
 use anydb_ddl::GcQueue;
-use anydb_fts::TiKvGinStore;
-use anydb_kv::KvClient;
+use anydb_fts::KvGinStore;
+use anydb_kv_spi::KvStore;
 use anydb_pg_server::{
   Error as ServerError, Result as ServerResult,
   notify::{KvPair, NotifyLogStore, gc_expired_page, notify_bucket},
@@ -69,7 +69,7 @@ pub(crate) struct GcLeaseReq<'a> {
 
 /// Renews an already held GC lease to preserve `lease_epoch`, falling back to
 /// acquisition only when unheld or when renewal reports the lease lost.
-pub(crate) async fn ensure_gc_lease<B: KvClient>(
+pub(crate) async fn ensure_gc_lease<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   state: &mut MaintCursorState,
   req: GcLeaseReq<'_>,
@@ -117,7 +117,7 @@ pub(crate) async fn ensure_gc_lease<B: KvClient>(
 }
 
 /// Runs one bounded page of dead-holder advisory lock reclamation when due.
-pub(crate) async fn sweep_expired_holders_tick<B: KvClient>(
+pub(crate) async fn sweep_expired_holders_tick<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   now_ms: u64,
   state: &mut MaintCursorState,
@@ -144,11 +144,11 @@ pub(crate) async fn sweep_expired_holders_tick<B: KvClient>(
 }
 
 /// Adapter exposing any generic `SqlTxn<B>` to the notification-log GC helper.
-struct TxnNotifyStore<'a, B: KvClient> {
+struct TxnNotifyStore<'a, B: KvStore + Clone + 'static> {
   txn: &'a mut SqlTxn<B>,
 }
 
-impl<B: KvClient> NotifyLogStore for TxnNotifyStore<'_, B> {
+impl<B: KvStore + Clone + 'static> NotifyLogStore for TxnNotifyStore<'_, B> {
   async fn scan(&mut self, begin: &[u8], end: &[u8], limit: u32) -> ServerResult<Vec<KvPair>> {
     self
       .txn
@@ -165,7 +165,7 @@ impl<B: KvClient> NotifyLogStore for TxnNotifyStore<'_, B> {
 /// Runs one bounded page of expired `SYS_NOTIFY_LOG` bucket cleanup when due.
 ///
 /// No row is removed until `cutoff_ts` is positive (proven safe point).
-pub(crate) async fn sweep_expired_notify_tick<B: KvClient>(
+pub(crate) async fn sweep_expired_notify_tick<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   now_ms: u64,
   cutoff_ts: u64,
@@ -210,7 +210,7 @@ pub(crate) async fn sweep_expired_notify_tick<B: KvClient>(
 /// The task only runs on the core holding `SYS_GC_LEASE` and commits each index
 /// in its own transaction, so a slow index never holds the lease or another
 /// index's mutations.
-async fn sweep_gin_delta_tick<B: KvClient>(
+async fn sweep_gin_delta_tick<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   now_ms: u64,
   state: &mut MaintCursorState,
@@ -255,7 +255,7 @@ async fn sweep_gin_delta_tick<B: KvClient>(
       .with_request_source("internal_gin_compact");
     let mut txn = SqlTxn::begin(engine.kv_backend(), cfg).await?;
     let report = {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       gin
         .compact_scheduled(
           &mut store,
@@ -281,7 +281,7 @@ async fn sweep_gin_delta_tick<B: KvClient>(
 }
 
 /// Runs both low-frequency GC-lease-holder sweeps and logs transient failures.
-pub(crate) async fn run_holder_sweeps<B: KvClient>(
+pub(crate) async fn run_holder_sweeps<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   now_ms: u64,
   state: &mut MaintCursorState,

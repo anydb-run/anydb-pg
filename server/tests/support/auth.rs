@@ -11,7 +11,7 @@ use anydb_catalog::DatabaseMeta;
 use anydb_engine_spi::{ConnLease, EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_org::{EnabledEngineSet, OrgMeta, OrgRole};
 use anydb_pg_proto::{AuthLookup, ServerSecret};
-use hio::sync::AbortToken;
+use hio_sync::AbortToken;
 
 use super::{DATABASE, ORG, PASSWORD, SALT, USER};
 

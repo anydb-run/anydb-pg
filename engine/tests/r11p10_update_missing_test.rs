@@ -7,10 +7,10 @@ use std::{error, rc::Rc, time::Instant};
 
 use anydb_base::{ColId, DatabaseId, OrgId, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_engine_spi::SessionIdentity;
-use anydb_fts::TiKvGinStore;
+use anydb_fts::KvGinStore;
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
   EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage, auth::auth_lookup,
 };
@@ -27,8 +27,8 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 const TABLE: &str = "r11p10_t";
 
 struct Fixture {
-  engine: Rc<EngineCtx<MockTiKvClient>>,
-  session: EmbedSqlSession<MockTiKvClient>,
+  engine: Rc<EngineCtx<ScopedMemKvStore>>,
+  session: EmbedSqlSession<ScopedMemKvStore>,
   auth: SessionIdentity,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -38,7 +38,7 @@ struct Fixture {
 }
 
 async fn run_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<Vec<u8>>>>, Box<dyn error::Error>> {
   let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
@@ -78,14 +78,14 @@ fn full_row(id: i64, v: i64, body: &str) -> InboundRow {
 }
 
 async fn gin_hit_li(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   parent_id: u64,
   col_id: ColId,
   query: &TsQuery,
 ) -> Result<Vec<Handle>, Box<dyn error::Error>> {
   let mut txn = engine.begin_aux_txn(TimeoutBudget::empty()).await?;
   let budget = txn.budget();
-  let mut store = TiKvGinStore::new(&mut txn);
+  let mut store = KvGinStore::new(&mut txn);
   engine
     .tier2
     .gin_search(&mut store, parent_id, col_id, query, budget)
@@ -192,7 +192,7 @@ async fn setup() -> Result<Fixture, Box<dyn error::Error>> {
   })
 }
 
-fn new_sink(fx: &Fixture) -> EmbedInboundSink<MockTiKvClient> {
+fn new_sink(fx: &Fixture) -> EmbedInboundSink<ScopedMemKvStore> {
   EmbedInboundSink::new(
     InboundSinkStorage {
       backend: fx.engine.backend.clone(),

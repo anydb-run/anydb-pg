@@ -3,17 +3,17 @@
 use core::{cell::RefCell, error};
 use std::{collections::VecDeque, rc::Rc};
 
-use anydb_base::{KeyspaceSlot, OrgId, Tso};
+use anydb_base::{KeyspaceCodec, KeyspaceSlot, OrgId, Tso};
 use anydb_cdc::{CdcChange, CdcChangeBatch, PipelineCfg};
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvStore;
 use anydb_org::org_key;
 use anydb_pg_engine::{AnyDbBuilder, AnyDbInstance};
 use anydb_runtime::{
   AnyDbConfig,
   runtime::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
 };
-use hio::sync::Notify;
+use hio_sync::Notify;
 
 use crate::{cdc::rt, support};
 
@@ -37,9 +37,9 @@ impl CdcFeedSpi for BurstFeed {
   fn abort(&mut self) {}
 }
 
-impl CdcOpen<MockTiKvClient> for BurstFeed {
+impl<B: KvStore + Clone + 'static> CdcOpen<B> for BurstFeed {
   fn open(
-    _client: &MockTiKvClient,
+    _store: &B,
     _keyspace: &KeyspaceCodec,
     _cfg: PipelineCfg,
   ) -> anydb_runtime::Result<RuntimeCdcFeed<Self>> {
@@ -47,7 +47,7 @@ impl CdcOpen<MockTiKvClient> for BurstFeed {
   }
 
   fn open_with_wake(
-    _client: &MockTiKvClient,
+    _store: &B,
     _keyspace: &KeyspaceCodec,
     _cfg: PipelineCfg,
     wake: Rc<Notify>,
@@ -75,17 +75,18 @@ fn one_tick_drains_every_ready_batch_and_shares_the_wake() -> TestResult {
   BATCH_QUEUE.with(|queue| queue.borrow_mut().clear());
   OPENED_WAKE.with(|wake_li| wake_li.borrow_mut().clear());
   rt()?.block_on(async {
-    let cluster = MockCluster::new();
-    cluster.add_keyspace("anydb");
-    cluster.add_keyspace("pg");
-    let sys = MockTiKvClient::new(cluster.clone(), cluster.codec("anydb")?);
-    let pg = MockTiKvClient::new(cluster.clone(), cluster.codec("pg")?);
+    let cluster = MockKvCluster::new();
     let cfg = AnyDbConfig::default();
+    let pg = cluster.scoped(support::resolve_keyspace(&cluster, &cfg)?);
+    let sys_cfg = AnyDbConfig {
+      keyspace: format!("{}_sys", cfg.keyspace_prefix()),
+      ..cfg.clone()
+    };
+    let sys = cluster.scoped(support::resolve_keyspace(&cluster, &sys_cfg)?);
     let engine = support::MockEngine::from_backends(pg, sys, &cfg)?;
-    let mut instance: AnyDbInstance<MockTiKvClient, BurstFeed, MockCluster> =
-      AnyDbBuilder::new(cfg)
-        .build_with_engine(engine, Tso::ZERO, Rc::new(cluster))
-        .await?;
+    let mut instance: AnyDbInstance<ScopedMemKvStore, BurstFeed> = AnyDbBuilder::new(cfg)
+      .build_with_engine(engine, Tso::ZERO)
+      .await?;
     let wake = instance.infra_wake();
     let opened_li = OPENED_WAKE.with(|wake_li| wake_li.borrow().clone());
     assert!(

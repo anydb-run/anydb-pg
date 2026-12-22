@@ -1,7 +1,7 @@
 //! In-memory PostgreSQL object ACLs, object owners, default privileges, and startup role defaults.
 
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TableId};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_plan::resolve_role_member;
 use hipstr::LocalHipStr;
 use ihash::HashMap;
@@ -606,7 +606,7 @@ impl PgAclState {
   }
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Whether explicit table ACL enforcement is active for one database.
   #[inline]
   pub(crate) fn db_acl_strict(&self, org_id: OrgId, db_id: DatabaseId) -> bool {

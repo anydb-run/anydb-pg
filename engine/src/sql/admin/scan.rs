@@ -1,19 +1,18 @@
-//! Preloads `anydb.*` relation rows from [`TiKvAdminPlane`] with row-level org isolation.
+//! Preloads `anydb.*` relation rows from [`KvAdminPlane`] with row-level org isolation.
 
 use core::slice::from_ref;
 use std::rc::Rc;
 
 use anydb_admin_core::{
-  AdminIdentity, DbView, OrgAdminSpi, OrgView, TiKvAdminPlane, UsageAdminSpi, UsageDetailRow,
+  AdminIdentity, DbView, KvAdminPlane, OrgAdminSpi, OrgView, UsageAdminSpi, UsageDetailRow,
   UsageManifestRow, UserAdminSpi, UserView,
   spi::{AdminScanReq, UsageDetailScanReq},
 };
-use anydb_base::{DatabaseId, OrgId, OwnedDatum, TimeoutBudget, UserId};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, PgDiag, TimeoutBudget, UserId};
 use anydb_exec::DataRow;
 use anydb_expr::{BinaryOp, ExprId, ExprNode};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_binder::bind_sql;
-use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_pg_sysview::{AdminKind, RelationSpec, admin_kind_of, is_admin_view, relation_by_oid};
 use anydb_plan::{
@@ -54,7 +53,7 @@ pub(crate) fn has_admin_view(plan: &PlanRef<'_>) -> bool {
 
 /// Recursive collector of `anydb.*` relations reachable through views and SQL
 /// routine bodies, so indirect queries preload every relation they read.
-struct AdminViewCollector<'a, 'b, B: KvClient> {
+struct AdminViewCollector<'a, 'b, B: KvStore + Clone + 'static> {
   ctx: &'a BridgeCtx<'b, B>,
   routine_map: &'a HashMap<String, SqlRoutine>,
   search_li: Vec<String>,
@@ -63,7 +62,7 @@ struct AdminViewCollector<'a, 'b, B: KvClient> {
   view_li: Vec<u32>,
 }
 
-impl<'a, 'b, B: KvClient> AdminViewCollector<'a, 'b, B> {
+impl<'a, 'b, B: KvStore + Clone + 'static> AdminViewCollector<'a, 'b, B> {
   fn new(ctx: &'a BridgeCtx<'b, B>, routine_map: &'a HashMap<String, SqlRoutine>) -> Self {
     Self {
       ctx,
@@ -571,8 +570,8 @@ fn collect_scan_filters(plan: &PlanRef<'_>) -> HashMap<u32, AdminScanFilter> {
 /// scanning. A platform request without an org filter advances through the
 /// sorted org directory one bounded page at a time, so LIMIT can stop before
 /// the remaining organizations are ever read.
-struct OrgIdCursor<'a, B: KvClient + Clone + 'static> {
-  plane: &'a TiKvAdminPlane<B>,
+struct OrgIdCursor<'a, B: KvStore + Clone + 'static> {
+  plane: &'a KvAdminPlane<B>,
   identity: &'a AdminIdentity,
   org_filter: Option<u64>,
   fixed: Option<Vec<u64>>,
@@ -583,9 +582,9 @@ struct OrgIdCursor<'a, B: KvClient + Clone + 'static> {
   page_done: bool,
 }
 
-impl<'a, B: KvClient + Clone + 'static> OrgIdCursor<'a, B> {
+impl<'a, B: KvStore + Clone + 'static> OrgIdCursor<'a, B> {
   fn new(
-    plane: &'a TiKvAdminPlane<B>,
+    plane: &'a KvAdminPlane<B>,
     identity: &'a AdminIdentity,
     org_filter: Option<u64>,
   ) -> Self {
@@ -707,7 +706,7 @@ fn user_view_row(user: UserView) -> DataRow {
 }
 
 /// Preloads any `anydb.*` relations referenced by `plan`, enforcing role permissions.
-pub(crate) async fn preload_admin_row_map<B: KvClient + Clone + 'static>(
+pub(crate) async fn preload_admin_row_map<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanRef<'_>,
 ) -> PgResult<Option<Rc<AdminRowMap>>> {

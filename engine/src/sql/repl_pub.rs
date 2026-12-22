@@ -1,10 +1,9 @@
 //! PostgreSQL 19 `CREATE SUBSCRIPTION` / `tablesync` publisher catalog query responders.
 
-use anydb_base::{ColId, SqlType};
+use anydb_base::{ColId, OidMap, SqlType};
 use anydb_catalog::{GeneratedKind, ReplicaIdentity, TableMeta};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv::KvClient;
-use anydb_pg_err::OidMap;
+use anydb_kv_spi::KvStore;
 use anydb_pg_proto::FormatCode;
 use ihash::{HashSet, HashSetExt};
 
@@ -20,7 +19,7 @@ pub(crate) struct ReplPubResult {
 }
 
 /// Intercepts PostgreSQL 19 `subscriptioncmds.c` / `tablesync.c` `walrcv_exec` queries.
-pub(crate) fn try_exec_repl_pub_query<B: KvClient>(
+pub(crate) fn try_exec_repl_pub_query<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   sql: &str,
@@ -405,7 +404,7 @@ pub(crate) fn try_exec_repl_pub_query<B: KvClient>(
   None
 }
 
-fn pub_included_table_li<B: KvClient>(
+fn pub_included_table_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   req_li: &[String],

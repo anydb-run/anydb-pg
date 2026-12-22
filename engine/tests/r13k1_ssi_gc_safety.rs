@@ -2,14 +2,14 @@
 
 mod support;
 
-use std::{error, rc::Rc, time::Instant};
+use std::{error, rc::Rc};
 
-use anydb_base::{LeaseOwnerId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{KeyspaceCodec, LeaseOwnerId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{Catalog, GcLease, MeshLockWake, NodeLease, node_lease_key};
-use anydb_ddl::GcQueue;
+use anydb_ddl::{GcLeaseStamp, GcQueue};
 use anydb_index::Handle;
-use anydb_kv::{GcLeaseStamp, GetReq, KvClient, ReadMode};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
@@ -20,7 +20,7 @@ use support::SimEngine;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn exec(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> TestResult {
+async fn exec(session: &mut EmbedSqlSession<ScopedMemKvStore>, sql: &str) -> TestResult {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -30,44 +30,34 @@ async fn exec(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> TestR
 }
 
 async fn raw_get(
-  client: &MockTiKvClient,
+  store: &ScopedMemKvStore,
   key: &[u8],
 ) -> Result<Option<Vec<u8>>, Box<dyn error::Error>> {
-  let ts = client.tso().await?;
-  let value_li = client
-    .get(GetReq {
-      key_li: vec![key.to_vec()],
-      ts,
-      mode: ReadMode::Leader,
-      budget: TimeoutBudget::empty(),
-      now: Instant::now(),
-      request_source: None,
-    })
-    .await?;
-  Ok(value_li.into_iter().next().flatten())
+  Ok(store.get(key, None, None).await?)
 }
 
-async fn raw_put(client: &MockTiKvClient, key: &[u8], value: &[u8]) -> TestResult {
-  let catalog = Catalog::new(client.clone())?;
+async fn raw_put(store: &ScopedMemKvStore, key: &[u8], value: &[u8]) -> TestResult {
+  let catalog = Catalog::new(store.clone())?;
   catalog.put_raw(key, value, TimeoutBudget::empty()).await?;
   Ok(())
 }
 
 struct Fixture {
   engine: Rc<support::MockEngine>,
-  cluster: anydb_kv_mock::MockCluster,
-  codec: anydb_kv::KeyspaceCodec,
+  cluster: MockKvCluster,
+  codec: KeyspaceCodec,
   org: anydb_org::OrgMeta,
   db: anydb_catalog::DatabaseMeta,
   role: anydb_org::OrgRole,
 }
 
 async fn fixture(node_id: u32, cfg: AnyDbConfig) -> Result<Fixture, Box<dyn error::Error>> {
-  let cluster = anydb_kv_mock::MockCluster::new();
+  let cluster = MockKvCluster::new();
   let codec = support::resolve_keyspace(&cluster, &cfg)?;
-  let backend = MockTiKvClient::new(cluster.clone(), codec.clone());
-  let engine = Rc::new(support::MockEngine::from_backend_with_wake(
+  let backend = cluster.scoped(codec.clone());
+  let engine = Rc::new(support::MockEngine::from_backend_with_keyspace_and_wake(
     backend,
+    codec.clone(),
     &cfg,
     node_id,
     Rc::new(MeshLockWake::new()?),
@@ -100,11 +90,11 @@ async fn fixture(node_id: u32, cfg: AnyDbConfig) -> Result<Fixture, Box<dyn erro
 }
 
 async fn run_ssi_gc(
-  cluster: &anydb_kv_mock::MockCluster,
-  codec: &anydb_kv::KeyspaceCodec,
+  cluster: &MockKvCluster,
+  codec: &KeyspaceCodec,
   phys_table_id: i64,
 ) -> Result<Option<u64>, Box<dyn error::Error>> {
-  let client = MockTiKvClient::new(cluster.clone(), codec.clone());
+  let client = cluster.scoped(codec.clone());
   let catalog = Catalog::new(client.clone())?;
   let keyspace_id = codec.id().get();
   let owner_id = LeaseOwnerId::new([9; 16]);
@@ -181,7 +171,7 @@ fn no_active_reader_reclaims_history_and_rejects_stale_new_reader() -> TestResul
     };
     let old_key = epoch_key(1);
     let new_key = epoch_key(2);
-    let check = MockTiKvClient::new(f.cluster.clone(), f.codec.clone());
+    let check = f.cluster.scoped(f.codec.clone());
     assert!(raw_get(&check, &old_key).await?.is_some());
     assert!(raw_get(&check, &new_key).await?.is_some());
     // A sweep without a proven fixed bound must not fall back to its own page
@@ -198,7 +188,7 @@ fn no_active_reader_reclaims_history_and_rejects_stale_new_reader() -> TestResul
     f.engine.publish_node_lease(TimeoutBudget::empty()).await?;
     let bound = run_ssi_gc(&f.cluster, &f.codec, phys).await?;
     assert!(bound.is_some(), "GC round must obtain a safety bound");
-    let check = MockTiKvClient::new(f.cluster.clone(), f.codec.clone());
+    let check = f.cluster.scoped(f.codec.clone());
     assert!(
       raw_get(&check, &old_key).await?.is_none(),
       "historical epoch key must be reclaimed when no reader is active"
@@ -260,7 +250,7 @@ fn lost_registration_blocks_commit_without_business_residue() -> TestResult {
       row.extend_from_slice(&Handle::Int(id).encode_handle());
       row
     };
-    let check = MockTiKvClient::new(f.cluster.clone(), f.codec.clone());
+    let check = f.cluster.scoped(f.codec.clone());
     exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
     exec(
       &mut session,
@@ -269,8 +259,9 @@ fn lost_registration_blocks_commit_without_business_residue() -> TestResult {
     .await?;
     // A node restart bumps the durable incarnation generation.
     let node_id = f.engine.node_id.get();
+    let ts = f.engine.probe().tso.tso().await?;
     let generation = Catalog::new(check.clone())?
-      .get_node_generation_at(node_id, check.tso().await?, TimeoutBudget::empty())
+      .get_node_generation_at(node_id, ts, TimeoutBudget::empty())
       .await?;
     raw_put(
       &check,
@@ -328,7 +319,7 @@ fn expired_node_lease_blocks_commit_without_business_residue() -> TestResult {
       key.extend_from_slice(&Handle::Int(id).encode_handle());
       key
     };
-    let check = MockTiKvClient::new(f.cluster.clone(), f.codec.clone());
+    let check = f.cluster.scoped(f.codec.clone());
     exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
     exec(
       &mut session,
@@ -396,7 +387,7 @@ fn two_nodes_keep_later_epoch_and_fail_write_skew() -> TestResult {
     exec(&mut node_b, "SELECT count(*) FROM ssi_proof_t").await?;
     exec(&mut node_b, "INSERT INTO ssi_proof_t (id, v) VALUES (2, 2)").await?;
     exec(&mut node_b, "COMMIT").await?;
-    let check = MockTiKvClient::new(f.cluster.clone(), f.codec.clone());
+    let check = f.cluster.scoped(f.codec.clone());
     assert!(raw_get(&check, &epoch_key(2)).await?.is_some());
     let bound = run_ssi_gc(&f.cluster, &f.codec, phys).await?;
     assert!(bound.is_some(), "GC round must obtain a safety bound");

@@ -1,8 +1,9 @@
 //! GIN candidate pushdown and text-search predicate matching.
 
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 
 use super::{prelude::*, *};
+use crate::engine::PendingKvStore;
 
 /// GIN candidate handles and covered conjuncts collected for one plan.
 #[derive(Default)]
@@ -27,7 +28,7 @@ pub(super) fn plan_has_tsvector_match(plan: &PlanRef<'_>) -> bool {
 }
 
 /// Collects exact GIN index answers plus the predicates they fully cover.
-pub(super) async fn build_gin_pushdown<B: KvClient>(
+pub(super) async fn build_gin_pushdown<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanRef<'_>,
   param_li: &[OwnedDatum],
@@ -59,7 +60,7 @@ pub(super) async fn build_gin_pushdown<B: KvClient>(
   // The index is read from the caller's snapshot, so the search binds directly
   // to the open transaction instead of a process-local copy.
   let mut txn = ctx.txn.lock().await;
-  let mut store = TiKvGinStore::new(&mut txn);
+  let mut store = KvGinStore::new(&mut txn);
   let mut cand_map: HashMap<PlanId, Vec<Handle>> = HashMap::default();
   let mut cover_li: Vec<(PlanId, ExprId)> = Vec::new();
   for (idx, node) in plan.node_li.iter().enumerate() {
@@ -109,7 +110,7 @@ pub(super) async fn build_gin_pushdown<B: KvClient>(
 }
 
 /// Projection, session state, slot, budget and statement timestamp of one GIN lookup.
-type GinExtractOpt<'a, B = TiKvClient> = (
+type GinExtractOpt<'a, B = PendingKvStore> = (
   &'a [ColId],
   &'a Tier2State<B>,
   &'a SlotValue,
@@ -126,7 +127,7 @@ pub(super) struct GinCandidate {
 }
 
 /// Extracts candidate row handles from any `tsvector @@ tsquery` predicate matching a GIN index.
-pub(super) async fn extract_gin_handle_li<B: KvClient>(
+pub(super) async fn extract_gin_handle_li<B: KvStore + Clone + 'static>(
   store: &mut impl GinStore,
   plan: &PlanRef<'_>,
   scan_id: PlanId,

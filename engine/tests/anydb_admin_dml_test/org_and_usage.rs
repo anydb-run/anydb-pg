@@ -4,7 +4,7 @@ use super::*;
 fn r11a2_account_frozen_requires_org_and_scopes_unfreeze() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let (engine, _pg_client, _store) = admin_provision_engine(&cluster)?;
     let (plat_org, plat_db, plat_root) = engine
       .seed(DEFAULT_ORG, "sys_db", "plat_root", TimeoutCeiling::default())
@@ -132,7 +132,7 @@ fn r11a2_account_frozen_requires_org_and_scopes_unfreeze() -> TestResult {
 fn anydb_db_insert_provisions_real_pg_database_and_scram_login() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let (engine, pg_client, store) = admin_provision_engine(&cluster)?;
     let (plat_org, plat_db, plat_root) = engine
       .seed(
@@ -300,7 +300,7 @@ fn anydb_db_insert_provisions_real_pg_database_and_scram_login() -> TestResult {
 fn anydb_usage_write_validates_receipt_and_pending_semantics() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let (engine, _pg_client, store) = admin_provision_engine(&cluster)?;
     let (plat_org, plat_db, plat_root) = engine
       .seed(DEFAULT_ORG, "sys_db", "plat_root", TimeoutCeiling::default())
@@ -526,7 +526,7 @@ fn r35p01_usage_snapshot_preserves_current_unsealed_hour() -> TestResult {
 
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let (engine, _pg_client, _store) = admin_provision_engine(&cluster)?;
     let (org, db, root) = engine
       .seed(

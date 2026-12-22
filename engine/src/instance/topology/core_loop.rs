@@ -1,8 +1,8 @@
 use std::cell::RefCell;
 
 use anydb_cdc::{DEFAULT_PENDING_CAP, WatchRouter};
+use anydb_ddl::GcLeaseStamp;
 use anydb_exec::parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker};
-use anydb_kv::GcLeaseStamp;
 use anydb_usage::{
   SETTLE_GRACE_MS, UsageStore, UsageTarget, meta_retention_range, raw_retention_range,
   settleable_hour_from_ms,
@@ -12,7 +12,7 @@ use super::{usage_batch::*, *};
 use crate::{
   engine::LOCAL_USAGE_FLUSH_INTERVAL_MS,
   instance::{
-    copr_cache, engine_key_of,
+    engine_key_of,
     gc_maint::{GcLeaseReq, MaintCursorState, ensure_gc_lease, run_holder_sweeps},
     index_recovery,
     infra::{CoreClient, SsiGcCursor, finish_node_shutdown, gc_ssi_epoch_tick},
@@ -27,7 +27,7 @@ mod report;
 pub(super) use self::infra::infra_core;
 use self::report::{LeasePublishStamp, drain_report_li};
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Latest GC lease leadership published by the Infra core.
   ///
   /// Returns `Some` for a multi-core worker or Infra engine, and `None` for a
@@ -77,7 +77,7 @@ fn record_published_invalidation(
 }
 
 /// Drains locally submitted invalidations and records their routed targets.
-fn drain_source_invalidation<B: KvClient>(
+fn drain_source_invalidation<B: KvStore + Clone + 'static>(
   source: &MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
   engine: &EngineCtx<B>,
   watch: &mut WatchRouter<PlatWake>,
@@ -103,7 +103,7 @@ fn drain_source_invalidation<B: KvClient>(
 }
 
 /// Flushes local usage, node core state, and signals completion on exit.
-async fn finish_sql_core<B: KvClient>(
+async fn finish_sql_core<B: KvStore + Clone + 'static>(
   engine: &Rc<EngineCtx<B>>,
   core_slot: impl Sized,
   done: &mut DoneTx,
@@ -137,7 +137,7 @@ pub(super) async fn sql_core<B, Boot, Bf, W, Fut>(
   boot: &Boot,
 ) -> CoreResult<(), String>
 where
-  B: KvClient,
+  B: KvStore + Clone + 'static,
   Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
   Bf: Future<Output = Result<EngineCtx<B>>>,
   W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
@@ -160,8 +160,6 @@ where
     send_done(&mut channel.done).await;
     return Err(String::from("Infra core closed the wake channel"));
   }
-  let _copr_guard = copr_cache::install(channel.copr_cache.take());
-  let _mesh_guard = install_node_mesh(channel.tso_mesh.take(), channel.region_mesh.take());
   let engine = match boot(cfg.clone(), ctx.core_idx).await {
     Ok(engine) => {
       if let Err(err) = engine.apply_plugin_set(plugin_set) {

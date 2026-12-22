@@ -1,4 +1,5 @@
 use anydb_base::strinc;
+use anydb_kv_spi::{KeyRange, KvStore};
 
 use super::{
   probe_kv::{new_probe_fixture, probe_cell, probe_exec},
@@ -178,10 +179,11 @@ fn copy_in_hnsw_cleanup_failure_keeps_commit_successful() -> TestResult {
     );
     let prefix = f.metric.intent_prefix.borrow().clone();
     let end = strinc(&prefix).ok_or("intent prefix has no successor")?;
-    let packed = f.keyspace.pack_range(&prefix, &end);
     let intent_li = f
-      .cluster
-      .scan_range(&packed.start, &packed.end, f.cluster.tso_one(), 1024);
+      .engine
+      .kv_backend()
+      .scan(&KeyRange::forward(prefix, end, 1024), None, None)
+      .await?;
     assert!(
       !intent_li.is_empty(),
       "a failed retirement must keep the marker rows for replay"

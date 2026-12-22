@@ -1,12 +1,12 @@
 //! `SET` / `RESET` / `SHOW` and session GUC state.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_parser::{AstArena, Expr, Literal, Node, NodeList, UnaryOp, parse};
 use anydb_trigger::ReplRole;
 
 use super::{prelude::*, *};
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   pub(super) async fn exec_set(&mut self, sql: &str, budget: TimeoutBudget) -> PgResult<()> {
     let parsed = parse(sql).map_err(|err| pg_error(SQLSTATE_SYNTAX_ERROR, err.to_string()))?;
     let Some(&stmt_id) = parsed.stmt_li.first() else {

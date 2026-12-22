@@ -8,7 +8,7 @@ use std::{error, rc::Rc};
 
 use anydb_base::{LeaseOwnerId, TimeoutBudget, TimeoutCeiling, tso_physical_ms};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_net::{encode_pid, pid_node_id};
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx,
@@ -28,14 +28,14 @@ use crate::{flaky_feed, simple, stack, support};
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn exec(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   query: &str,
 ) -> Result<(), Box<dyn error::Error>> {
   simple::exec(session, query).await.map(|_| ())
 }
 
 async fn stage_cancel(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   pid: u32,
 ) -> Result<(), Box<dyn error::Error>> {
   let ts = engine.probe().tso.tso().await?;

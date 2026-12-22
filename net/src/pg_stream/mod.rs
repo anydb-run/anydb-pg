@@ -11,23 +11,18 @@
 //! larger than [`MAX_UNAUTH_FRAME_LEN`]. The wrapper lowers the shared channel
 //! ceiling and raises it again when `AuthenticationOk` is queued.
 
-use anydb_net::Error as AnydbNetError;
 mod out;
 
 use core::{fmt, time::Duration};
 use std::rc::Rc;
 
 use anydb_engine_spi::IdleTls;
-use anydb_net::{
-  FrameCfg, FrameCodec, FrameHead, FramedStream, IdleFramed, IoStream, ManagedFrameRead, RecvBuf,
-};
+use anydb_net::{Error as AnydbNetError, FrameCodec, FramedStream, IdleFramed};
 use anydb_pg_proto::{MAX_STARTUP_PACKET_LEN, MAX_UNAUTH_FRAME_LEN, ProtoError, SSL_REQUEST_CODE};
-use hio::{
-  buf::{AsyncReadRent, AsyncWriteRentVec, BufPool},
-  current_net_core,
-  net::AsyncReadable,
-  tcp::TcpStream,
-};
+use hio::{PlatDriver, current_net_core, net::AsyncReadable, tcp::TcpStream};
+use hio_buf::BufPool;
+use hio_conn::{FRAME_HEAD_MAX, FrameCfg, FrameHead, IoStream, ManagedFrameRead, RecvBuf};
+use hio_trait::{AsyncReadRent, AsyncWriteRentVec};
 
 use crate::{
   cfg::{FRAME_HEADER_LEN, LEN_FIELD_LEN, MIN_STARTUP_LEN, StreamCfg},
@@ -70,7 +65,7 @@ impl FrameCodec for PgCodec {
     })
   }
 
-  fn encode(tag: u8, body_len: usize, head: &mut [u8; anydb_net::FRAME_HEAD_MAX]) {
+  fn encode(tag: u8, body_len: usize, head: &mut [u8; FRAME_HEAD_MAX]) {
     head[0] = tag;
     head[1..FRAME_HEADER_LEN].copy_from_slice(&((body_len + LEN_FIELD_LEN) as u32).to_be_bytes());
   }
@@ -229,12 +224,6 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead> PgStream<S> {
   /// Channel tuning actually configured.
   #[inline]
   pub const fn cfg(&self) -> StreamCfg {
-    self.base
-  }
-
-  /// Channel tuning used by the direct-encode path.
-  #[inline]
-  pub(crate) const fn base(&self) -> StreamCfg {
     self.base
   }
 
@@ -488,7 +477,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead> PgStream<S> {
   }
 }
 
-impl PgStream<IoStream> {
+impl PgStream<IoStream<PlatDriver>> {
   /// Dehydrates an idle channel into its transport and TLS state.
   ///
   /// # Errors

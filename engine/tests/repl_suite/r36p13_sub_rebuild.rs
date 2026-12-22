@@ -4,15 +4,18 @@ use std::{error, io};
 use anydb_base::{DatabaseId, LeaseOwnerId, OrgId, RawUsageDelta, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv::KvError;
-use anydb_kv_mock::MockCluster;
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KvErr, KvStore};
 use anydb_pg_engine::{
   EngineCtx, RuntimeInvalidation,
   engine::{SubscriptionSyncState, subscription_state_key},
 };
-use hio::time::sleep;
+use hio_exec::sleep;
 
-use super::*;
+use super::{
+  probe_store::{ProbeFault, ProbeMetric, ProbeStore},
+  *,
+};
 use crate::support;
 
 type TestResult2<T> = Result<T, Box<dyn error::Error>>;
@@ -55,7 +58,7 @@ fn vec_row(id: i64, emb: &str) -> InboundRow {
 }
 
 async fn wait_lease_owner(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<impl KvStore + Clone + 'static>,
   org_id: OrgId,
   db_id: DatabaseId,
   pg_oid: u32,
@@ -80,7 +83,7 @@ async fn wait_lease_owner(
 }
 
 fn subscription_oid(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<impl KvStore + Clone + 'static>,
   org_id: OrgId,
   db_id: DatabaseId,
   name: &str,
@@ -130,11 +133,7 @@ fn encode_pending_commit_full(
   out
 }
 
-fn encode_pending_recovery(
-  pending: &[u8],
-  usage: RawUsageDelta,
-  had_hnsw: bool,
-) -> Vec<u8> {
+fn encode_pending_recovery(pending: &[u8], usage: RawUsageDelta, had_hnsw: bool) -> Vec<u8> {
   let mut out = Vec::with_capacity(5 + pending.len() + 41);
   out.push(1_u8);
   out.extend_from_slice(&(pending.len() as u32).to_be_bytes());
@@ -149,7 +148,7 @@ fn encode_pending_recovery(
 }
 
 async fn seed_confirmed_recovery(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<impl KvStore + Clone + 'static>,
   key: &[u8],
   applied_lsn: u64,
   usage: RawUsageDelta,
@@ -192,43 +191,18 @@ async fn seed_confirmed_recovery(
 #[hio::test]
 async fn r36p13_pending_reply_loss_meters_usage() -> io::Result<()> {
   let body: TestResult = async {
-    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
-    let (org, database, role) = engine
-      .seed("r36p13_u", "r36p13_db", "alice", TimeoutCeiling::default())
-      .await?;
-    let org_id = org.org_id;
-    let db_id = database.db_id;
-    let auth = auth_lookup(org.clone(), database.clone(), role)
-      .identity
-      .clone();
-    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
-    run_sql(&mut session, "CREATE EXTENSION IF NOT EXISTS vector").await?;
-    run_sql(
-      &mut session,
-      "CREATE TABLE r36p13_vec (id int8 PRIMARY KEY, emb vector(3))",
-    )
-    .await?;
-    let cluster = engine.sim_cluster().ok_or("missing mock cluster")?;
-    cluster.set_one_pc(false);
+    let (engine, mut session, org_id, db_id, auth, metric) =
+      vector_engine_setup("r36p13_u").await?;
     let key = b"r36p13_pending_sync".to_vec();
     let rel = hnsw_relation();
-    let mut sink = EmbedInboundSink::new(
-      InboundSinkStorage {
-        backend: engine.backend.clone(),
-      },
-      Rc::clone(engine.probe().dir),
-      org.org_id,
-      database.db_id,
-      Rc::clone(engine.probe().auto_id),
-    )
-    .with_tier2(engine.tier2.clone_repl_handle())
-    .with_trigger_host(Rc::clone(&engine), auth)
-    .with_subscription_sync(key, SubscriptionSyncState::default());
+    let mut sink = vector_sink(&engine, org_id, db_id, auth, key);
     sink.relation(&rel).await?;
     sink.set_session_replication_role(true).await?;
     sink.begin(1).await?;
     sink.insert(&rel, &vec_row(1, "[1,0,0]")).await?;
-    cluster.inject_commit_reply_loss(KvError::RegionError("lost commit reply"));
+    metric.push_fault(ProbeFault::CommitReplyLoss(KvErr::Unavailable(
+      "lost commit reply".into(),
+    )));
     sink.commit(0x20).await?;
 
     let delta = engine.committed_usage(org_id, db_id);
@@ -439,8 +413,7 @@ async fn r36p23_confirmed_commit_recovery_applies_after_restart() -> io::Result<
       read_byte: 3,
       write_byte: 4,
     };
-    seed_confirmed_recovery(&engine, &begin_key, 0x30, begin_usage, false, false)
-      .await?;
+    seed_confirmed_recovery(&engine, &begin_key, 0x30, begin_usage, false, false).await?;
     let mut restarted = EmbedInboundSink::new(
       InboundSinkStorage {
         backend: engine.backend.clone(),
@@ -493,18 +466,27 @@ async fn vector_engine_setup(
   label: &str,
 ) -> Result<
   (
-    Rc<EngineCtx<MockTiKvClient>>,
-    EmbedSqlSession<MockTiKvClient>,
+    Rc<EngineCtx<ProbeStore>>,
+    EmbedSqlSession<ProbeStore>,
     OrgId,
     DatabaseId,
     SessionIdentity,
-    MockCluster,
+    Rc<ProbeMetric>,
   ),
   Box<dyn error::Error>,
 > {
-  let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+  let cfg = AnyDbConfig::default();
+  let cluster = MockKvCluster::new();
+  let codec = support::resolve_keyspace(&cluster, &cfg)?;
+  let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+  let engine = Rc::new(EngineCtx::from_backend_with_keyspace(store, codec, &cfg)?);
   let (org, database, role) = engine
-    .seed(label, &format!("{label}_db"), "alice", TimeoutCeiling::default())
+    .seed(
+      label,
+      &format!("{label}_db"),
+      "alice",
+      TimeoutCeiling::default(),
+    )
     .await?;
   let org_id = org.org_id;
   let db_id = database.db_id;
@@ -516,18 +498,16 @@ async fn vector_engine_setup(
     "CREATE TABLE r36p13_vec (id int8 PRIMARY KEY, emb vector(3))",
   )
   .await?;
-  let cluster = engine.sim_cluster().ok_or("missing mock cluster")?;
-  cluster.set_one_pc(false);
-  Ok((engine, session, org_id, db_id, auth, cluster))
+  Ok((engine, session, org_id, db_id, auth, metric))
 }
 
 fn vector_sink(
-  engine: &Rc<EngineCtx<MockTiKvClient>>,
+  engine: &Rc<EngineCtx<ProbeStore>>,
   org_id: OrgId,
   db_id: DatabaseId,
   auth: SessionIdentity,
   key: Vec<u8>,
-) -> EmbedInboundSink<MockTiKvClient> {
+) -> EmbedInboundSink<ProbeStore> {
   EmbedInboundSink::new(
     InboundSinkStorage {
       backend: engine.backend.clone(),
@@ -545,7 +525,7 @@ fn vector_sink(
 #[hio::test]
 async fn r36p28_reply_loss_recovery_survives_restart() -> io::Result<()> {
   let body: TestResult = async {
-    let (engine, mut session, org_id, db_id, auth, cluster) =
+    let (engine, mut session, org_id, db_id, auth, metric) =
       vector_engine_setup("r36p28_rec").await?;
     let key = b"r36p28_reply_loss_sync".to_vec();
     let rel = hnsw_relation();
@@ -558,12 +538,15 @@ async fn r36p28_reply_loss_recovery_survives_restart() -> io::Result<()> {
     let baseline = engine.committed_usage(org_id, db_id);
     sink.begin(1).await?;
     sink.insert(&rel, &vec_row(2, "[0,1,0]")).await?;
-    cluster.inject_commit_reply_loss(KvError::RegionError("lost commit reply"));
-    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
-    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
+    metric.push_fault(ProbeFault::CommitReplyLoss(KvErr::Unavailable(
+      "lost commit reply".into(),
+    )));
+    metric.push_fault(ProbeFault::GetErr(KvErr::Unavailable(
+      "probe unavailable".into(),
+    )));
     assert!(
       sink.commit(0x20).await.is_err(),
-      "the reply loss must remain undetermined after two failed probes"
+      "the reply loss must remain undetermined after a failed recovery probe"
     );
     assert!(
       engine
@@ -609,11 +592,7 @@ async fn r36p28_reply_loss_recovery_survives_restart() -> io::Result<()> {
         .is_none(),
       "restart recovery must remove the pending row"
     );
-    let rows = run_sql(
-      &mut session,
-      "SELECT count(*) FROM r36p13_vec",
-    )
-    .await?;
+    let rows = run_sql(&mut session, "SELECT count(*) FROM r36p13_vec").await?;
     assert_eq!(cell_txt(&rows[0], 0), "2");
     Ok::<(), Box<dyn error::Error>>(())
   }
@@ -624,7 +603,7 @@ async fn r36p28_reply_loss_recovery_survives_restart() -> io::Result<()> {
 #[hio::test]
 async fn r36p28_recovery_without_sync_key_applies_side_effects() -> io::Result<()> {
   let body: TestResult = async {
-    let (engine, mut session, org_id, db_id, auth, cluster) =
+    let (engine, mut session, org_id, db_id, auth, metric) =
       vector_engine_setup("r36p28_nosync").await?;
     let rel = hnsw_relation();
     let baseline = engine.committed_usage(org_id, db_id);
@@ -643,8 +622,9 @@ async fn r36p28_recovery_without_sync_key_applies_side_effects() -> io::Result<(
     sink.set_session_replication_role(true).await?;
     sink.begin(1).await?;
     sink.insert(&rel, &vec_row(1, "[1,0,0]")).await?;
-    cluster.inject_commit_reply_loss(KvError::RegionError("lost commit reply"));
-    cluster.inject_check_txn_status_error(KvError::RegionError("probe unavailable"));
+    metric.push_fault(ProbeFault::CommitReplyLoss(KvErr::Unavailable(
+      "lost commit reply".into(),
+    )));
     sink.commit(0x20).await?;
     let after = engine.committed_usage(org_id, db_id);
     assert!(
@@ -668,8 +648,7 @@ async fn r36p28_recovery_without_sync_key_applies_side_effects() -> io::Result<(
 #[hio::test]
 async fn r36p28_failed_recovery_delete_can_be_retried_once() -> io::Result<()> {
   let body: TestResult = async {
-    let (engine, _session, org_id, db_id, auth, cluster) =
-      vector_engine_setup("r36p28_del").await?;
+    let (engine, _session, org_id, db_id, auth, metric) = vector_engine_setup("r36p28_del").await?;
     let key = b"r36p28_delete_sync".to_vec();
     let usage = RawUsageDelta {
       read_row_cnt: 2,
@@ -681,7 +660,7 @@ async fn r36p28_failed_recovery_delete_can_be_retried_once() -> io::Result<()> {
     seed_confirmed_recovery(&engine, &key, 0x20, usage, false, true).await?;
     let baseline = engine.committed_usage(org_id, db_id);
     let mut sink = vector_sink(&engine, org_id, db_id, auth, key.clone());
-    cluster.inject_prewrite_error(KvError::Conflict);
+    metric.push_fault(ProbeFault::CommitErr(KvErr::Conflict));
     assert!(
       sink.refresh_subscription_sync().await.is_err(),
       "the failed recovery delete must surface to the caller"
@@ -726,8 +705,11 @@ async fn r36p28_probe_confirmed_recovery_applies_when_sync_unchanged() -> io::Re
     let key = b"r36p28_unchanged_sync".to_vec();
     let mut txn = engine.begin_aux_txn(TimeoutBudget::empty()).await?;
     let start_ts = txn.start_ts();
+    let mut ack_key = key.clone();
+    ack_key.extend_from_slice(b"pack");
     txn
       .put(b"r36p28_probe_marker", b"1")
+      .and_then(|()| txn.put(&ack_key, &start_ts.to_be_bytes()))
       .map_err(|err| err.to_string())?;
     txn.commit().await.map_err(|err| err.to_string())?;
     let state = SubscriptionSyncState {
@@ -740,13 +722,7 @@ async fn r36p28_probe_confirmed_recovery_applies_when_sync_unchanged() -> io::Re
       .kv
       .put_raw(&key, &sync_raw, TimeoutBudget::empty())
       .await?;
-    let pending = encode_pending_commit_full(
-      start_ts,
-      0x20,
-      0x20,
-      Some(&sync_raw),
-      &sync_raw,
-    );
+    let pending = encode_pending_commit_full(start_ts, 0x20, 0x20, Some(&sync_raw), &sync_raw);
     let usage = RawUsageDelta {
       read_row_cnt: 4,
       write_row_cnt: 5,
@@ -758,11 +734,7 @@ async fn r36p28_probe_confirmed_recovery_applies_when_sync_unchanged() -> io::Re
     engine
       .probe()
       .kv
-      .put_raw(
-        &pending_commit_key(&key),
-        &pending,
-        TimeoutBudget::empty(),
-      )
+      .put_raw(&pending_commit_key(&key), &pending, TimeoutBudget::empty())
       .await?;
     engine
       .probe()

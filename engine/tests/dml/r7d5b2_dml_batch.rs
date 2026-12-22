@@ -4,15 +4,17 @@
 use std::{error, future::Future, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
-use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvStore;
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
+use probe_store::{ProbeMetric, ProbeStore};
 use simple::exec;
 use stack::on_test_stack;
-use support::{SimEngine, mock_engine};
+use support::resolve_keyspace;
 
-use crate::{simple, stack, support};
+use crate::{probe_store, simple, stack, support};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -30,13 +32,17 @@ where
 async fn open_session(
   work_mem: usize,
   tag: &str,
-) -> Result<(MockCluster, EmbedSqlSession<MockTiKvClient>), Box<dyn error::Error>> {
+) -> Result<(Rc<ProbeMetric>, EmbedSqlSession<ProbeStore>), Box<dyn error::Error>> {
   let cfg = AnyDbConfig {
     work_mem,
     ..AnyDbConfig::default()
   };
-  let engine = Rc::new(mock_engine(&cfg)?);
-  let cluster = engine.sim_cluster().ok_or("mock cluster is unavailable")?;
+  let cluster = MockKvCluster::new();
+  let keyspace = resolve_keyspace(&cluster, &cfg)?;
+  let (store, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
+  let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+    store, keyspace, &cfg,
+  )?);
   let (org, database, role) = engine
     .seed(
       &format!("org_{tag}"),
@@ -49,7 +55,7 @@ async fn open_session(
     Rc::clone(&engine),
     auth_lookup(org, database, role).identity,
   );
-  Ok((cluster, session))
+  Ok((metric, session))
 }
 
 fn cell_text(out: &QueryOutcome, row: usize, col: usize) -> String {
@@ -61,7 +67,7 @@ fn cell_text(out: &QueryOutcome, row: usize, col: usize) -> String {
     .map_or_else(String::new, |raw| String::from_utf8_lossy(raw).into_owned())
 }
 
-async fn seed_table(session: &mut EmbedSqlSession<MockTiKvClient>, row_cnt: i64) -> TestResult {
+async fn seed_table<B: KvStore + Clone + 'static>(session: &mut EmbedSqlSession<B>, row_cnt: i64) -> TestResult {
   exec(
     session,
     "CREATE TABLE batch_t (id int8 PRIMARY KEY, v int8)",
@@ -82,12 +88,12 @@ async fn seed_table(session: &mut EmbedSqlSession<MockTiKvClient>, row_cnt: i64)
 fn large_update_and_delete_stream_under_tight_work_mem() -> TestResult {
   run_on_stack(|| async {
     const ROW_CNT: i64 = 10_000;
-    let (cluster, mut session) = open_session(256 * 1024, "dml").await?;
+    let (metric, mut session) = open_session(256 * 1024, "dml").await?;
     seed_table(&mut session, ROW_CNT).await?;
 
-    let before_update = cluster.lock_call_cnt();
+    let before_update = metric.lock_req_cnt.get();
     let updated = exec(&mut session, "UPDATE batch_t SET v = v + 1").await?;
-    let update_lock_cnt = cluster.lock_call_cnt().saturating_sub(before_update);
+    let update_lock_cnt = metric.lock_req_cnt.get().saturating_sub(before_update);
     assert_eq!(updated.tag, format!("UPDATE {ROW_CNT}"));
     assert!(
       update_lock_cnt <= 20,
@@ -96,9 +102,9 @@ fn large_update_and_delete_stream_under_tight_work_mem() -> TestResult {
     let updated_cnt = exec(&mut session, "SELECT count(*) FROM batch_t WHERE v = 1").await?;
     assert_eq!(cell_text(&updated_cnt, 0, 0), ROW_CNT.to_string());
 
-    let before_delete = cluster.lock_call_cnt();
+    let before_delete = metric.lock_req_cnt.get();
     let deleted = exec(&mut session, "DELETE FROM batch_t").await?;
-    let delete_lock_cnt = cluster.lock_call_cnt().saturating_sub(before_delete);
+    let delete_lock_cnt = metric.lock_req_cnt.get().saturating_sub(before_delete);
     assert_eq!(deleted.tag, format!("DELETE {ROW_CNT}"));
     assert!(
       delete_lock_cnt <= 20,

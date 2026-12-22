@@ -162,9 +162,9 @@ fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
 fn non_mock_engine_repl_and_instance_gc_readiness() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    // Empty pd_endpoint_li is rejected cleanly without panicking.
+    // Invalid keyspace prefix is rejected cleanly without panicking.
     let bad_cfg = AnyDbConfig {
-      pd_endpoint_li: Vec::new(),
+      keyspace: String::from("bad/prefix"),
       ..AnyDbConfig::default()
     };
     assert!(EngineCtx::new_real(&bad_cfg).await.is_err());
@@ -172,7 +172,7 @@ fn non_mock_engine_repl_and_instance_gc_readiness() -> TestResult {
     let cfg = AnyDbConfig::default();
     let mut instance = support::new_instance(cfg).await?;
 
-    // EmbedReplBackend<MockTiKvClient> over EngineCtx<MockTiKvClient> supports slot persistence and poll.
+    // EmbedReplBackend<ScopedMemKvStore> over EngineCtx<ScopedMemKvStore> supports slot persistence and poll.
     let mut session = instance.session()?;
     let _ = session
       .execute("CREATE TABLE repl_t (id int8 PRIMARY KEY, v text)")

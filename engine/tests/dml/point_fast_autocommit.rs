@@ -2,9 +2,8 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{SqlType, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OidMap, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
-use anydb_pg_err::OidMap;
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgResult, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;

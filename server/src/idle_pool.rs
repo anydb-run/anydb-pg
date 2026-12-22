@@ -11,8 +11,9 @@ use std::rc::Rc;
 
 use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutCeiling, Tso};
 use anydb_engine_spi::{IdleSlotMeta, SessionIdentity};
-use anydb_net::{IdleSlotHandle, IdleSweepWaker};
-use hio::sync::AbortSource;
+use anydb_net::IdleSlotHandle;
+use hio_conn::IdleSweepWaker;
+use hio_sync::AbortSource;
 
 use crate::{cancel::CancelSecret, idle::PgIdleSession};
 

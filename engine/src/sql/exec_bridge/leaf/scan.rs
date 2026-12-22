@@ -13,7 +13,7 @@ pub(super) struct TableFuncReq<'a, 'p, 'o> {
   pub(super) sql_srf: &'a sql_srf::SqlSrfMap,
 }
 
-pub(super) fn build_table_func_exec<B: KvClient>(
+pub(super) fn build_table_func_exec<B: KvStore + Clone + 'static>(
   req: TableFuncReq<'_, '_, '_>,
 ) -> ExecResult<Option<Box<PhysExec<B>>>> {
   let TableFuncReq {
@@ -76,7 +76,7 @@ pub(super) fn build_table_func_exec<B: KvClient>(
 }
 
 /// Inputs to build one non-materialized or materialized view scan.
-pub(super) struct ViewScanReq<'a, B: KvClient> {
+pub(super) struct ViewScanReq<'a, B: KvStore + Clone + 'static> {
   pub(super) plan_for_leaf: &'a Rc<PlanIr>,
   pub(super) id: PlanId,
   pub(super) view: &'a anydb_plan::ViewScanNode,
@@ -96,7 +96,7 @@ pub(super) struct ViewScanReq<'a, B: KvClient> {
   pub(super) param_owned: &'a [OwnedDatum],
 }
 
-pub(super) fn build_view_scan_exec<B: KvClient>(
+pub(super) fn build_view_scan_exec<B: KvStore + Clone + 'static>(
   req: ViewScanReq<'_, B>,
 ) -> ExecResult<Option<Box<PhysExec<B>>>> {
   let ViewScanReq {
@@ -251,7 +251,7 @@ pub(super) fn build_view_scan_exec<B: KvClient>(
 }
 
 /// Inputs used to assemble a [`PointGetExec`] scan node.
-pub(super) struct PointGetSpec<B: KvClient> {
+pub(super) struct PointGetSpec<B: KvStore + Clone + 'static> {
   pub(super) store: TableStore,
   pub(super) txn: Rc<Mutex<SqlTxn<B>>>,
   pub(super) handle_li: Vec<Handle>,
@@ -264,7 +264,7 @@ pub(super) struct PointGetSpec<B: KvClient> {
 }
 
 /// Builds a [`PointGetExec`] boxed operator with optional residual filter and row locks.
-pub(super) fn build_point_get_exec<B: KvClient>(spec: PointGetSpec<B>) -> Box<PhysExec<B>> {
+pub(super) fn build_point_get_exec<B: KvStore + Clone + 'static>(spec: PointGetSpec<B>) -> Box<PhysExec<B>> {
   let mut point = PointGetExec::new(
     spec.store,
     spec.txn,

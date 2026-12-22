@@ -2,8 +2,9 @@
 //! per-database embedding state.
 
 use anydb_base::{SchemaId, SqlType, TimeoutBudget};
-use anydb_kv::KvClient;
-use anydb_plugin_spi::{PluginDelta, PluginScope, PluginUndoOp};
+use anydb_engine_spi::PluginScope;
+use anydb_kv_spi::KvStore;
+use anydb_plugin_spi::{PluginDelta, PluginUndoOp};
 
 use crate::{
   engine::EngineCtx,
@@ -46,7 +47,7 @@ pub(crate) enum DbUndoOp {
 pub(crate) type PluginTxnState = PluginDelta<DbUndoOp>;
 
 /// Reverts one unified plugin undo list against the registry and the host.
-pub(crate) async fn revert_plugin_undo<B: KvClient>(
+pub(crate) async fn revert_plugin_undo<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   scope: PluginScope,
   op_li: Vec<DbUndoOp>,
@@ -60,7 +61,7 @@ pub(crate) async fn revert_plugin_undo<B: KvClient>(
 }
 
 /// Reverts one unified plugin undo list without awaiting catalog cleanup.
-pub(crate) fn revert_plugin_undo_mem<B: KvClient>(
+pub(crate) fn revert_plugin_undo_mem<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   scope: PluginScope,
   op_li: Vec<DbUndoOp>,
@@ -72,7 +73,7 @@ pub(crate) fn revert_plugin_undo_mem<B: KvClient>(
 }
 
 /// Applies one undo operation, collecting database-view entries for reconciliation.
-fn apply_undo_one<B: KvClient>(
+fn apply_undo_one<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   scope: PluginScope,
   op: &DbUndoOp,

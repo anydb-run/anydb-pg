@@ -1,30 +1,24 @@
 //! Streaming cursor, shared page budget, corrupt descriptor and lease-epoch
 //! reset tests for Infra-core SSI epoch GC (`r13k2` / `r13k3`).
 
+#[path = "support/probe_store.rs"]
+mod probe_store;
 mod support;
 
-use std::{cell::RefCell, error, rc::Rc, time::Instant};
+use std::{error, mem, rc::Rc};
 
 use anydb_base::{
-  AdaptiveWindow, DatabaseId, LeaseOwnerId, NodeId, OrgId, SchemaId, TableId, TimeoutBudget,
-  TimeoutCeiling, next_key,
+  DatabaseId, LeaseOwnerId, NodeId, OrgId, SchemaId, TableId, TimeoutBudget, TimeoutCeiling,
+  next_key,
 };
 use anydb_catalog::{
   Catalog, GcLease, NodeLease, SYS_META_OBJ, TableMeta, gc_lease_key, node_lease_key, obj_key,
   table_boundary, table_prefix_with,
 };
-use anydb_ddl::GcQueue;
+use anydb_ddl::{GcLeaseStamp, GcQueue};
 use anydb_index::Handle;
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GcLeaseStamp, GetReq, KeyspaceCodec, KvClient, KvIdentity,
-  KvResult, ReadMode, Route, ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
-use anydb_kv_mock::{MockCluster, MockTiKvClient, PairLi, ValueLi};
+use anydb_kv_mock::MockKvCluster;
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx,
   auth::auth_lookup,
@@ -37,173 +31,14 @@ use anydb_runtime::AnyDbConfig;
 use anydb_store::{row_prefix, ssi_write_key};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use probe_store::{ProbeMetric, ProbeStore};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-type TraceEngineParts = (EngineCtx<TraceKvClient>, TraceKvClient, MockCluster);
+type TraceEngineParts = (EngineCtx<ProbeStore>, ProbeStore, Rc<ProbeMetric>);
 type RawPair = (Vec<u8>, Vec<u8>);
 
-/// Thin `KvClient` wrapper that records every `scan` request range.
-#[derive(Clone)]
-struct TraceKvClient {
-  inner: MockTiKvClient,
-  scan_log: Rc<RefCell<Vec<Vec<u8>>>>,
-}
-
-impl TraceKvClient {
-  fn new(inner: MockTiKvClient) -> Self {
-    Self {
-      inner,
-      scan_log: Rc::new(RefCell::new(Vec::new())),
-    }
-  }
-
-  fn take_scan_begin_li(&self) -> Vec<Vec<u8>> {
-    self.scan_log.borrow_mut().drain(..).collect()
-  }
-}
-
-impl KvIdentity for TraceKvClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvTxnRpc for TraceKvClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<ValueLi> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-impl KvClient for TraceKvClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<ValueLi> {
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.scan_log.borrow_mut().push(req.begin.clone());
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn get_store_safe_ts(
-    &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
-  }
-
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
-  }
+fn take_scan_begin_li(metric: &ProbeMetric) -> Vec<Vec<u8>> {
+  mem::take(&mut *metric.scan_start_li.borrow_mut())
 }
 
 fn setup_trace_engine() -> Result<TraceEngineParts, Box<dyn error::Error>> {
@@ -212,15 +47,15 @@ fn setup_trace_engine() -> Result<TraceEngineParts, Box<dyn error::Error>> {
     worker_core_cnt: 1,
     ..AnyDbConfig::default()
   };
-  let cluster = MockCluster::new();
-  let codec = support::resolve_keyspace(&cluster, &cfg)?;
-  let client = TraceKvClient::new(MockTiKvClient::new(cluster.clone(), codec));
-  let engine = EngineCtx::from_backend(client.clone(), &cfg)?;
-  Ok((engine, client, cluster))
+  let cluster = MockKvCluster::new();
+  let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
+  let (client, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
+  let engine = EngineCtx::from_backend_with_keyspace(client.clone(), keyspace, &cfg)?;
+  Ok((engine, client, metric))
 }
 
 async fn acquire_stamp(
-  engine: &EngineCtx<TraceKvClient>,
+  engine: &EngineCtx<ProbeStore>,
   owner: LeaseOwnerId,
   prev_epoch: u64,
 ) -> Result<GcLeaseStamp, Box<dyn error::Error>> {
@@ -243,25 +78,14 @@ async fn acquire_stamp(
 }
 
 async fn raw_get(
-  client: &TraceKvClient,
+  client: &ProbeStore,
   key: &[u8],
 ) -> Result<Option<Vec<u8>>, Box<dyn error::Error>> {
-  let ts = client.tso().await?;
-  let value_li = client
-    .get(GetReq {
-      key_li: vec![key.to_vec()],
-      ts,
-      mode: ReadMode::Leader,
-      budget: TimeoutBudget::empty(),
-      now: Instant::now(),
-      request_source: None,
-    })
-    .await?;
-  Ok(value_li.into_iter().next().flatten())
+  Ok(client.get(key, None, None).await?)
 }
 
 async fn write_epoch_key(
-  catalog: &Catalog<TraceKvClient>,
+  catalog: &Catalog<ProbeStore>,
   phys_table_id: i64,
   handle_id: i64,
   epoch: u64,
@@ -330,7 +154,7 @@ fn more_than_256_empty_tables_reclaims_tail_without_rescanning_head() -> TestRes
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let template = template_table_meta(&AnyDbConfig::default()).await?;
-    let (engine, client, _) = setup_trace_engine()?;
+    let (engine, client, metric) = setup_trace_engine()?;
     let catalog = Catalog::new(client.clone())?;
     let empty_cnt = 260_u64;
     let tail_id = empty_cnt + 1;
@@ -351,9 +175,9 @@ fn more_than_256_empty_tables_reclaims_tail_without_rescanning_head() -> TestRes
     let mut cursor = SsiGcCursor::default();
     let head = table_boundary(SYS_META_OBJ);
 
-    client.take_scan_begin_li();
+    take_scan_begin_li(&metric);
     let del_1 = gc_ssi_epoch_tick(&engine, stamp, TimeoutBudget::empty(), &mut cursor).await?;
-    let scans_1 = client.take_scan_begin_li();
+    let scans_1 = take_scan_begin_li(&metric);
     let catalog_scans_1: Vec<&Vec<u8>> = scans_1
       .iter()
       .filter(|key| key.starts_with(&head))
@@ -370,7 +194,7 @@ fn more_than_256_empty_tables_reclaims_tail_without_rescanning_head() -> TestRes
     assert!(raw_get(&client, &tail_ep_1).await?.is_some());
 
     let del_2 = gc_ssi_epoch_tick(&engine, stamp, TimeoutBudget::empty(), &mut cursor).await?;
-    let scans_2 = client.take_scan_begin_li();
+    let scans_2 = take_scan_begin_li(&metric);
     let catalog_scans_2: Vec<&Vec<u8>> = scans_2
       .iter()
       .filter(|key| key.starts_with(&head))
@@ -395,7 +219,7 @@ fn single_large_table_spans_ticks_without_rescanning() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let template = template_table_meta(&AnyDbConfig::default()).await?;
-    let (engine, client, _) = setup_trace_engine()?;
+    let (engine, client, metric) = setup_trace_engine()?;
     let catalog = Catalog::new(client.clone())?;
     let phys_id = 777_001_i64;
     let (t_key, t_raw) = synthetic_meta(&template, 1, phys_id, 1)?;
@@ -416,11 +240,11 @@ fn single_large_table_spans_ticks_without_rescanning() -> TestResult {
     let head = table_boundary(SYS_META_OBJ);
 
     // Tick 1: 1 catalog page + 1 epoch page (256 keys).
-    client.take_scan_begin_li();
+    take_scan_begin_li(&metric);
     let del_1 =
       gc_ssi_epoch_tick_with_page_max(&engine, stamp, TimeoutBudget::empty(), 2, &mut cursor)
         .await?;
-    let scans_1 = client.take_scan_begin_li();
+    let scans_1 = take_scan_begin_li(&metric);
     assert_eq!(del_1, 256);
     assert!(cursor.active.is_some());
     let paused_epoch = cursor
@@ -439,7 +263,7 @@ fn single_large_table_spans_ticks_without_rescanning() -> TestResult {
     let del_2 =
       gc_ssi_epoch_tick_with_page_max(&engine, stamp, TimeoutBudget::empty(), 2, &mut cursor)
         .await?;
-    let scans_2 = client.take_scan_begin_li();
+    let scans_2 = take_scan_begin_li(&metric);
     assert_eq!(del_2, 294);
     assert!(cursor.active.is_none());
     assert_eq!(
@@ -461,7 +285,7 @@ fn single_large_table_spans_ticks_without_rescanning() -> TestResult {
     let del_3 =
       gc_ssi_epoch_tick_with_page_max(&engine, stamp, TimeoutBudget::empty(), 2, &mut cursor)
         .await?;
-    let scans_3 = client.take_scan_begin_li();
+    let scans_3 = take_scan_begin_li(&metric);
     assert_eq!(del_3, 0);
     assert!(cursor.catalog_cursor.is_empty());
     assert!(cursor.active.is_none());
@@ -481,7 +305,7 @@ fn corrupt_descriptor_invalid_key_and_empty_catalog() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let template = template_table_meta(&AnyDbConfig::default()).await?;
-    let (engine, client, _) = setup_trace_engine()?;
+    let (engine, client, metric) = setup_trace_engine()?;
     let catalog = Catalog::new(client.clone())?;
     let owner = LeaseOwnerId::new([3; 16]);
     let stamp = acquire_stamp(&engine, owner, 0).await?;
@@ -526,10 +350,10 @@ fn corrupt_descriptor_invalid_key_and_empty_catalog() -> TestResult {
     catalog
       .put_raw(&k2, &valid_raw2, TimeoutBudget::empty())
       .await?;
-    client.take_scan_begin_li();
+    take_scan_begin_li(&metric);
     let del_repaired =
       gc_ssi_epoch_tick(&engine, stamp, TimeoutBudget::empty(), &mut cursor).await?;
-    let scans = client.take_scan_begin_li();
+    let scans = take_scan_begin_li(&metric);
     let head = table_boundary(SYS_META_OBJ);
     let catalog_scans: Vec<&Vec<u8>> = scans.iter().filter(|key| key.starts_with(&head)).collect();
     assert_eq!(catalog_scans[0], &next_key(&k1));
@@ -573,7 +397,7 @@ fn lease_epoch_change_resets_cursor_and_spares_rebuilt_table() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let template = template_table_meta(&AnyDbConfig::default()).await?;
-    let (engine, client, _) = setup_trace_engine()?;
+    let (engine, client, metric) = setup_trace_engine()?;
     let catalog = Catalog::new(client.clone())?;
     let old_phys = 500_001_i64;
     let new_phys = 500_002_i64;
@@ -608,7 +432,7 @@ fn lease_epoch_change_resets_cursor_and_spares_rebuilt_table() -> TestResult {
     catalog
       .put_raw(&k1, &raw_new, TimeoutBudget::empty())
       .await?;
-    let pin_ts = client.tso().await?;
+    let pin_ts = engine.probe().tso.tso().await?;
     let lease = NodeLease {
       node_id: NodeId::new(88).ok_or("invalid node id")?,
       owner_id: LeaseOwnerId::new([9; 16]),
@@ -641,9 +465,9 @@ fn lease_epoch_change_resets_cursor_and_spares_rebuilt_table() -> TestResult {
       owner_id: owner_b.get(),
       lease_epoch: next_epoch,
     };
-    client.take_scan_begin_li();
+    take_scan_begin_li(&metric);
     let del_b = gc_ssi_epoch_tick(&engine, stamp_b, TimeoutBudget::empty(), &mut cursor).await?;
-    let scans = client.take_scan_begin_li();
+    let scans = take_scan_begin_li(&metric);
     assert_eq!(del_b, 0);
     assert_eq!(cursor.lease_epoch, stamp_b.lease_epoch);
     assert!(cursor.catalog_cursor.is_empty());

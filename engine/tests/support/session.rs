@@ -1,6 +1,6 @@
 //! Default simulated session and SQL diagnostics for the compatibility tests.
 
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::SessionHandle;
 use anydb_pg_proto::PgResult;
 use anydb_runtime::AnyDbConfig;
@@ -8,7 +8,7 @@ use anydb_runtime::AnyDbConfig;
 use crate::support::{MockInstance, new_instance};
 
 /// Keep the instance alive until its session has been dropped.
-pub(super) async fn new_session() -> Result<(MockInstance, SessionHandle<MockTiKvClient>), String> {
+pub(super) async fn new_session() -> Result<(MockInstance, SessionHandle<ScopedMemKvStore>), String> {
   let instance = new_instance(AnyDbConfig::default())
     .await
     .map_err(|error| error.to_string())?;

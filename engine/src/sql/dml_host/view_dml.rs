@@ -12,15 +12,14 @@ use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SqlType, TableId, TierPolicy,
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableMeta};
 use anydb_exec::DataRow;
 use anydb_expr::EvalEffect;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_err::{SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN};
 use anydb_pg_parser::{Alias, Expr, ExprAstId, Node, NodeList, Parsed, Stmt, StmtId};
 use anydb_pg_proto::{FormatCode, TransactionStatus};
 use anydb_plan::ViewMeta;
 use anydb_sql_dialect::PgDialect;
 use anydb_trigger::{Event, Level, RowImage, Timing, TriggerSet};
-use hio::sync::Mutex;
-use hio_sync::AbortToken;
+use hio_sync::{AbortToken, Mutex};
 
 use super::*;
 use crate::{
@@ -75,7 +74,7 @@ struct ViewDmlRunReq<'a> {
 }
 
 /// Shared inputs of one view write handler.
-struct ViewWriteCtx<'a, B: KvClient> {
+struct ViewWriteCtx<'a, B: KvStore + Clone + 'static> {
   bridge: &'a BridgeCtx<'a, B>,
   catalog: &'a Rc<EmbedCatalog>,
   meta: &'a TableMeta,
@@ -92,7 +91,7 @@ struct ViewWriteCtx<'a, B: KvClient> {
 }
 
 /// Inputs of one `INSTEAD OF` row trigger invocation.
-struct ViewFireReq<'a, B: KvClient> {
+struct ViewFireReq<'a, B: KvStore + Clone + 'static> {
   bridge: &'a BridgeCtx<'a, B>,
   meta: &'a TableMeta,
   set: &'a TriggerSet,
@@ -105,7 +104,7 @@ struct ViewFireReq<'a, B: KvClient> {
 }
 
 /// Evaluates a parsed row statement against a view's trigger set.
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Handles a DML statement whose target is a view with an `INSTEAD OF` row
   /// trigger. Returns `false` so callers fall back to the regular binder path
   /// when the statement does not match that shape.

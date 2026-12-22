@@ -2,21 +2,17 @@
 
 use std::{cell::RefCell, mem, rc::Rc};
 
-use anydb_base::{DatabaseId, LeaseOwnerId, OrgId, TableId};
+use anydb_base::{DatabaseId, LeaseOwnerId, LockStrength, LockWait, OrgId, TableId};
 use anydb_catalog::{
   Catalog, Error as CatalogError, SchemaFence, TableLockHolderId, TableLockScope,
   check_schema_fence, table_lock_holder_key,
 };
-use anydb_kv::{GetReq, KvClient, ReadMode};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::KvStore;
 use anydb_pg_parser::TableLockMode;
 use anydb_pg_proto::pg_error;
 use ihash::HashMap;
 
-use super::super::{
-  diag::{internal, store_error_diag},
-  *,
-};
+use super::super::{diag::store_error_diag, *};
 
 /// Relation identity of one held table lock.
 pub(super) type TableLockKey = (u64, u64, u64);
@@ -204,7 +200,7 @@ fn build_durable_op_li(engine_key: usize, session: u64) -> Vec<TableLockOp> {
 }
 
 /// Runs one durable table-lock transition against the registry.
-async fn apply_durable_op<B: KvClient>(
+async fn apply_durable_op<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   op: TableLockOp,
   owner: LeaseOwnerId,
@@ -305,7 +301,7 @@ fn local_guard_li(engine_key: usize, session: u64, owner: LeaseOwnerId) -> Vec<(
 
 /// Reconciles one session's durable rows with its desired modes, keeping any
 /// failed transitions as the remaining difference for a later retry.
-async fn reconcile_session<B: KvClient>(
+async fn reconcile_session<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   engine_key: usize,
   session: u64,
@@ -320,7 +316,7 @@ async fn reconcile_session<B: KvClient>(
   let mut first_err = None;
   for op in op_li {
     if let Err(err) = apply_durable_op(catalog, op, owner, budget).await {
-      first_err.get_or_insert_with(|| store_diag(err));
+      first_err.get_or_insert_with(|| catalog_diag(err));
     } else {
       record_durable_op(engine_key, session, op);
     }
@@ -330,7 +326,7 @@ async fn reconcile_session<B: KvClient>(
 }
 
 /// Drops one newly acquired local mode and releases its durable holder row.
-pub(super) struct ReleaseModeReq<'a, B: KvClient> {
+pub(super) struct ReleaseModeReq<'a, B: KvStore + Clone + 'static> {
   pub(super) catalog: &'a Catalog<B>,
   pub(super) engine_key: usize,
   pub(super) session: u64,
@@ -340,7 +336,7 @@ pub(super) struct ReleaseModeReq<'a, B: KvClient> {
   pub(super) budget: TimeoutBudget,
 }
 
-pub(super) async fn release_acquired_mode<B: KvClient>(req: ReleaseModeReq<'_, B>) -> PgResult<()> {
+pub(super) async fn release_acquired_mode<B: KvStore + Clone + 'static>(req: ReleaseModeReq<'_, B>) -> PgResult<()> {
   let ReleaseModeReq {
     catalog,
     engine_key,
@@ -371,7 +367,7 @@ pub(super) async fn release_acquired_mode<B: KvClient>(req: ReleaseModeReq<'_, B
 }
 
 /// Releases every remaining table lock of one engine key and flushes pending cleanup.
-pub(crate) async fn flush_engine_table_locks<B: KvClient>(
+pub(crate) async fn flush_engine_table_locks<B: KvStore + Clone + 'static>(
   engine: &Rc<EngineCtx<B>>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
@@ -417,7 +413,7 @@ pub(crate) async fn flush_engine_table_locks<B: KvClient>(
   }
 }
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Releases every transaction-scoped table lock locally and starts the
   /// durable cleanup when the session disconnects.
   pub(in crate::sql) fn release_table_locks(&self) {
@@ -585,9 +581,9 @@ impl<B: KvClient> EmbedSqlSession<B> {
     }
   }
 
-  /// Stages one prewrite assertion per held table-lock holder row into the
-  /// statement transaction, so a commit aborts if any row was reclaimed or
-  /// replaced after this transaction started.
+  /// Validates every held table-lock holder row live before executing a
+  /// statement, without taking pre-commit KV locks that would block stale-lease
+  /// reclamation while a long statement runs.
   pub(in crate::sql) async fn guard_statement_table_locks(
     &mut self,
     budget: TimeoutBudget,
@@ -633,39 +629,61 @@ impl<B: KvClient> EmbedSqlSession<B> {
         .await?;
       self.txn.shared = Some(Rc::new(Mutex::new(txn)));
     }
-    let Some(txn_rc) = self.txn.shared.clone() else {
-      return Err(internal("transaction was not started"));
-    };
+    let backend = self.engine.catalog.kv.backend();
+    let guard_refs: Vec<&[u8]> = guard_li.iter().map(|(key, _)| key.as_slice()).collect();
+    let raw_li = backend
+      .batch_get(&guard_refs, None, budget.effective_deadline())
+      .await
+      .map_err(kv_diag)?;
+    if raw_li.iter().any(Option::is_none) {
+      return Err(pg_error("40001", "table lock holder was lost before commit"));
+    }
+    Ok(())
+  }
+
+  /// Verifies and locks every held table-lock holder row immediately before
+  /// transaction commit so an expired/reclaimed holder aborts write publication.
+  pub(in crate::sql) async fn guard_commit_table_locks(
+    &self,
+    txn: &mut SqlTxn<B>,
+    budget: TimeoutBudget,
+  ) -> PgResult<()> {
+    let engine_key = Rc::as_ptr(&self.engine) as usize;
+    let session = self.advisory_session();
+    let owner = self.engine.cluster.advisory.owner_id();
+    let guard_li = local_guard_li(engine_key, session, owner);
+    if guard_li.is_empty() {
+      return Ok(());
+    }
+    let has_writes = txn.is_flushed() || txn.overlay().is_some_and(|overlay| !overlay.is_empty());
     let mut late_li = Vec::new();
-    {
-      let mut txn = txn_rc.lock().await;
+    if has_writes {
       let txn_start_ts = txn.start_ts();
       for (key, acquired_ts) in guard_li {
         if acquired_ts <= txn_start_ts {
-          txn
-            .lock_with_assertion(&key, Assertion::Exist)
+          let held = txn
+            .get_for_update(&key, LockStrength::Update, LockWait::Block)
+            .await
             .map_err(store_error_diag)?;
+          if held.is_none() {
+            return Err(pg_error("40001", "table lock holder was lost before commit"));
+          }
         } else {
           // Holder row committed after this explicit transaction's `start_ts`, so
-          // verify it live at the current TSO rather than asserting invisibly at `start_ts`.
+          // verify it live rather than reading invisibly at `start_ts`.
           late_li.push(key);
         }
       }
+    } else {
+      late_li.extend(guard_li.into_iter().map(|(key, _)| key));
     }
     if !late_li.is_empty() {
       let backend = self.engine.catalog.kv.backend();
-      let probe_ts = backend.tso().await.map_err(store_diag)?;
+      let late_refs: Vec<&[u8]> = late_li.iter().map(Vec::as_slice).collect();
       let raw_li = backend
-        .get(GetReq {
-          key_li: late_li,
-          ts: probe_ts,
-          mode: ReadMode::Leader,
-          budget,
-          now: Instant::now(),
-          request_source: None,
-        })
+        .batch_get(&late_refs, None, budget.effective_deadline())
         .await
-        .map_err(store_diag)?;
+        .map_err(kv_diag)?;
       if raw_li.iter().any(Option::is_none) {
         return Err(pg_error("40001", "table lock holder was lost before commit"));
       }

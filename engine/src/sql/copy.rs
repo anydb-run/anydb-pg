@@ -10,7 +10,7 @@
 use core::cell::Cell;
 
 use anydb_exec::DataRow;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use hio::try_spawn_local;
 use hio_sync::AbortSource;
 
@@ -30,7 +30,7 @@ struct CopyInBatch {
 }
 
 /// Transaction state captured when a `COPY FROM` worker starts.
-struct CopyInStart<B: KvClient> {
+struct CopyInStart<B: KvStore + Clone + 'static> {
   txn: Rc<Mutex<SqlTxn<B>>>,
   catalog: Rc<EmbedCatalog>,
   overlay_empty: bool,
@@ -45,7 +45,7 @@ fn backend_pid_u32(pid: i32) -> u32 {
   value
 }
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Live decoder statistics of the active `COPY FROM STDIN` stream.
   ///
   /// Returns `(batch count, max batch bytes, max batch rows, max staged bytes)`

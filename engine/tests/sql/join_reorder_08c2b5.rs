@@ -4,32 +4,29 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, Datum, OrgId, PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::TableMeta;
-use anydb_exec::{AnalyzeColumnResp, AnalyzeResp, TABLE_STAT_COL, encode_analyze_resp, stats_key};
-use anydb_kv::CoprValue;
-use anydb_kv_mock::{CoprRow, MockTiKvClient};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
+use anydb_plan::stats::{AnalyzeColumnResp, AnalyzeResp, encode_sample, frequency_key};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
-use support::SimEngine;
 
-use crate::support;
+use crate::{stats_write, support};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type RowMatrix = Vec<Vec<Option<String>>>;
-type ColStatSpec<'a> = (i64, u64, &'a [(&'a str, u64)]);
+type ColStatSpec<'a> = (i64, u64, &'a [(Datum<'a>, u64)]);
 
 fn diag(err: Box<PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", err.message, err.sqlstate).into()
 }
 
 struct TestDb {
-  engine: Rc<EngineCtx<MockTiKvClient>>,
-  session: EmbedSqlSession<MockTiKvClient>,
+  engine: Rc<EngineCtx<ScopedMemKvStore>>,
+  session: EmbedSqlSession<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
 }
@@ -130,32 +127,29 @@ impl TestDb {
           ndv,
           histogram: None,
           sketch: None,
-          mcv_li: mcv.iter().map(|&(k, c)| (k.to_owned(), c)).collect(),
+          mcv_li: mcv
+            .iter()
+            .map(|&(k, c)| {
+              let buf = frequency_key(k, k.sql_type().expect("non-null frequent key")).unwrap();
+              (buf.into_vec(), c)
+            })
+            .collect(),
         })
         .collect(),
     };
-    let key = stats_key(self.org_id, self.db_id, meta.phys_table_id, TABLE_STAT_COL);
-    let mut txn = self.engine.begin_aux_txn(TimeoutBudget::empty()).await?;
-    txn.put(&key, &encode_analyze_resp(&resp))?;
-    txn.commit().await?;
-    Ok(())
+    stats_write::publish(
+      &self.engine,
+      self.org_id,
+      self.db_id,
+      meta.phys_table_id,
+      &encode_sample(resp.table_id, resp.row_cnt, &resp.column_li),
+    )
+    .await
   }
 }
 
 fn s(val: &str) -> Option<String> {
   Some(val.to_owned())
-}
-
-fn seed_copr_rows(db: &TestDb, table_name: &str, row_li: Vec<Vec<CoprValue>>) -> TestResult {
-  let cluster = db.engine.sim_cluster().ok_or("missing sim cluster")?;
-  let meta = db.table_meta(table_name)?;
-  let copr_li = row_li
-    .into_iter()
-    .enumerate()
-    .map(|(i, cols)| CoprRow::new(format!("r{i}").into_bytes(), cols))
-    .collect();
-  cluster.seed_table(meta.phys_table_id, copr_li);
-  Ok(())
 }
 
 fn parse_first_rows_estimate(explain: &str) -> Option<f64> {
@@ -172,8 +166,7 @@ fn parse_first_rows_estimate(explain: &str) -> Option<f64> {
 fn tpch_q2_5_way_join_eliminates_cross_joins_and_executes_equivalently() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    // ANALYZE invokes the simulator backend coprocessor directly over
-    // `seed_copr_rows`, while queries read the SQL-inserted KV rows cleanly.
+    // ANALYZE runs over the SQL-inserted KV rows directly on KvStore.
     let mut db = TestDb::new().await?;
     db.exec("CREATE TABLE region (r_regionkey int4 PRIMARY KEY, r_name text)")
       .await?;
@@ -222,43 +215,18 @@ fn tpch_q2_5_way_join_eliminates_cross_joins_and_executes_equivalently() -> Test
     )
     .await?;
 
-    // Run native ANALYZE over seeded copr rows first to verify SYS_STATS E2E.
-    seed_copr_rows(
-      &db,
-      "region",
-      vec![
-        vec![CoprValue::Int(1), CoprValue::Text("EUROPE".into())],
-        vec![CoprValue::Int(2), CoprValue::Text("ASIA".into())],
-      ],
-    )?;
-    seed_copr_rows(
-      &db,
-      "nation",
-      vec![
-        vec![
-          CoprValue::Int(10),
-          CoprValue::Text("FRANCE".into()),
-          CoprValue::Int(1),
-        ],
-        vec![
-          CoprValue::Int(11),
-          CoprValue::Text("GERMANY".into()),
-          CoprValue::Int(1),
-        ],
-        vec![
-          CoprValue::Int(20),
-          CoprValue::Text("JAPAN".into()),
-          CoprValue::Int(2),
-        ],
-      ],
-    )?;
+    // Run native ANALYZE over inserted KV rows first to verify SYS_STATS E2E.
     db.exec("ANALYZE region").await?;
     db.exec("ANALYZE nation").await?;
 
     // Publish SF1-scale stats into SYS_STATS to verify EXPLAIN eliminates the
     // 100,000,000,000-row cross-join explosion.
-    db.put_sys_stats("region", 5, &[(1, 5, &[]), (2, 5, &[("EUROPE", 1)])])
-      .await?;
+    db.put_sys_stats(
+      "region",
+      5,
+      &[(1, 5, &[]), (2, 5, &[(Datum::Text("EUROPE"), 1)])],
+    )
+    .await?;
     db.put_sys_stats("nation", 25, &[(1, 25, &[]), (3, 5, &[])])
       .await?;
     db.put_sys_stats("supplier", 10_000, &[(1, 10_000, &[]), (4, 25, &[])])
@@ -266,11 +234,16 @@ fn tpch_q2_5_way_join_eliminates_cross_joins_and_executes_equivalently() -> Test
     db.put_sys_stats(
       "part",
       200_000,
-      &[(1, 200_000, &[]), (4, 50, &[("15", 4_000)])],
+      &[(1, 200_000, &[]), (4, 50, &[(Datum::Int4(15), 2_000)])],
     )
     .await?;
     db.put_sys_stats("partsupp", 800_000, &[(1, 200_000, &[]), (2, 10_000, &[])])
       .await?;
+
+    let point = db
+      .explain("SELECT p_partkey FROM part WHERE p_size = 15")
+      .await?;
+    assert_eq!(parse_first_rows_estimate(&point), Some(2000.), "{point}");
 
     let q2_join = "\
       SELECT s_acctbal, s_name, n_name, p_partkey, p_mfgr \
@@ -530,10 +503,14 @@ fn missing_sys_stats_fall_back_and_corrupt_rows_error() -> TestResult {
 
     // A corrupt SYS_STATS row must fail planning instead of using defaults.
     let meta = db.table_meta("m1")?;
-    let key = stats_key(db.org_id, db.db_id, meta.phys_table_id, TABLE_STAT_COL);
-    let mut txn = db.engine.begin_aux_txn(TimeoutBudget::empty()).await?;
-    txn.put(&key, b"BAD_PAYLOAD")?;
-    txn.commit().await?;
+    stats_write::publish(
+      &db.engine,
+      db.org_id,
+      db.db_id,
+      meta.phys_table_id,
+      b"BAD_PAYLOAD",
+    )
+    .await?;
 
     let corrupt = db
       .explain("SELECT m1.v, m2.w FROM m1, m2 WHERE m1.id = m2.m1_id")

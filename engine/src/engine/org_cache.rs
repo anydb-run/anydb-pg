@@ -11,9 +11,10 @@
 use core::mem::size_of;
 use std::rc::Rc;
 
-use anydb_base::{BoundedLru, DatabaseId, OrgId, RoleId, SingleFlight};
+use anydb_base::{BoundedLru, DatabaseId, OrgId, RoleId};
 use anydb_catalog::DatabaseMeta;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
+use hio_ctrl::SingleFlight;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
 
@@ -550,7 +551,7 @@ impl OrgAuthCache {
   }
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Overrides the org auth cache limits for integration tests.
   #[doc(hidden)]
   pub fn set_org_cache_limits_for_test(&self, max_entry_cnt: usize, max_byte_cnt: usize) {

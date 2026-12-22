@@ -1,6 +1,6 @@
 use super::*;
 
-async fn setup(session: &mut EmbedSqlSession<MockTiKvClient>) -> Result<(), Box<dyn error::Error>> {
+async fn setup(session: &mut EmbedSqlSession<ScopedMemKvStore>) -> Result<(), Box<dyn error::Error>> {
   let budget = TimeoutBudget::empty();
   run_sql(
     session,
@@ -19,7 +19,7 @@ async fn setup(session: &mut EmbedSqlSession<MockTiKvClient>) -> Result<(), Box<
 }
 
 async fn query(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<String>>>, Box<dyn error::Error>> {
   let out = run_sql(session, sql, TimeoutBudget::empty()).await?;

@@ -4,6 +4,8 @@
 use std::error;
 
 use anydb_base::TimeoutBudget;
+use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_pg_engine::EmbedSqlSession;
 use hio::MockRuntime;
 
 use crate::{
@@ -15,7 +17,7 @@ use crate::{
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn ids(
-  session: &mut anydb_pg_engine::EmbedSqlSession<anydb_kv_mock::MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<String>, Box<dyn error::Error>> {
   let out = run(session, sql).await?;

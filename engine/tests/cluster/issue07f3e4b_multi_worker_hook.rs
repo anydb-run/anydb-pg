@@ -9,7 +9,7 @@ use anydb_base::{
   DatabaseId, LeaseOwnerId, OrgId, TimeoutBudget, TimeoutCeiling, Tso, tso_physical_ms,
 };
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_net::{CancelRegistry, encode_pid, pid_node_id};
 use anydb_pg_engine::{
   EngineCtx,
@@ -26,7 +26,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Registers one token registry as the hook of `worker`.
 fn register(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   worker: usize,
   pid: u32,
   secret: &[u8],
@@ -41,7 +41,7 @@ fn register(
 }
 
 async fn stage(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   pid: u32,
   reason: CancelReason,
 ) -> Result<(), Box<dyn error::Error>> {

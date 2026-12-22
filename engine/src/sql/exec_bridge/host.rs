@@ -2,20 +2,20 @@
 
 use core::{cell::RefCell, time::Duration};
 
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_pg_plpgsql::ParamMode;
 use anydb_pg_sysview::{AdvisoryRemote, DefaultAclMeta, PgSysViewProvider, SequenceState};
 use hio_sync::AbortToken;
 
 use super::{prelude::*, *};
 use crate::{
-  engine::{EngineCtx, ObjAclKind},
+  engine::{EngineCtx, ObjAclKind, PendingKvStore},
   pl_host::{SpiCache, SqlUdfEval, SqlUdfReq, UdfHook, build_udf_def},
   sql::admin::AdminRowMap,
   tier2::{execute_grantee_li, pl_ret_oid_cached},
 };
 
-impl<B: KvClient> BridgeCtx<'_, B> {
+impl<B: KvStore + Clone + 'static> BridgeCtx<'_, B> {
   pub fn sys_context(&self, now_ts: i64) -> SysContext {
     let mut sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
       self.auth.org_id,
@@ -232,7 +232,7 @@ const SYSTEM_SCHEMA_OID_LI: [(&str, u32); 4] = [
   ("cron", CRON_SCHEMA_OID),
 ];
 
-pub(super) fn build_snapshot_source<B: KvClient>(
+pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   catalog: &EmbedCatalog,
@@ -596,7 +596,7 @@ pub(super) fn advisory_session_of(backend_pid: i32) -> u64 {
   u64::try_from(backend_pid.max(1)).unwrap_or(0)
 }
 
-pub(super) fn build_plugin_reg_for_query<B: KvClient>(
+pub(super) fn build_plugin_reg_for_query<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -621,7 +621,7 @@ pub(super) fn build_plugin_reg_for_query<B: KvClient>(
   Rc::new(RefCell::new(merged))
 }
 
-pub(super) fn build_sql_udf_plugin_def<B: KvClient>(
+pub(super) fn build_sql_udf_plugin_def<B: KvStore + Clone + 'static>(
   routine: &SqlRoutine,
   udf_eval: &UdfHook<'_, B>,
 ) -> PluginFuncDef {
@@ -635,7 +635,7 @@ pub(super) fn build_sql_udf_plugin_def<B: KvClient>(
 }
 
 /// Inputs to construct a standalone system-function host without a bridge.
-pub(crate) struct PartSysHostReq<'a, B: KvClient> {
+pub(crate) struct PartSysHostReq<'a, B: KvStore + Clone + 'static> {
   pub(crate) engine: &'a EngineCtx<B>,
   pub(crate) auth: &'a SessionIdentity,
   pub(crate) catalog: &'a EmbedCatalog,
@@ -658,7 +658,7 @@ pub(crate) struct PartSysHostReq<'a, B: KvClient> {
 /// PL/pgSQL, trigger and check evaluation call this so `current_database()`,
 /// `pg_backend_pid()` and other session functions work without a live
 /// transaction bridge.
-pub(crate) fn build_sys_host_for_part<B: KvClient>(req: PartSysHostReq<'_, B>) -> Rc<PgHost> {
+pub(crate) fn build_sys_host_for_part<B: KvStore + Clone + 'static>(req: PartSysHostReq<'_, B>) -> Rc<PgHost> {
   let PartSysHostReq {
     engine,
     auth,
@@ -711,7 +711,8 @@ pub(crate) fn build_sys_host_for_part<B: KvClient>(req: PartSysHostReq<'_, B>) -
     None => sys_ctx,
   };
   let plugin_reg = build_plugin_reg_for_query(engine, auth.org_id, auth.db_id, udf_eval, guc);
-  let mut provider = PgExecProvider::<TiKvClient, UnavailableAdvisory, UnavailableRefill>::base(
+  let mut provider =
+    PgExecProvider::<PendingKvStore, UnavailableAdvisory, UnavailableRefill>::base(
     PgSysViewProvider::new(sys_ctx, source),
     UnavailableAdvisory,
     UnavailableRefill,
@@ -727,7 +728,7 @@ pub(crate) fn build_sys_host_for_part<B: KvClient>(req: PartSysHostReq<'_, B>) -
   Rc::new(host)
 }
 
-pub(super) fn build_sys_host_with_pl<B: KvClient>(
+pub(super) fn build_sys_host_with_pl<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   spi_cache: Option<Rc<RefCell<SpiCache<B>>>>,
   admin_rows: Option<Rc<AdminRowMap>>,
@@ -776,7 +777,7 @@ pub(super) fn build_sys_host_with_pl<B: KvClient>(
   Some(Rc::new(host))
 }
 
-pub(super) fn build_sys_host_if_needed_with_pl<B: KvClient>(
+pub(super) fn build_sys_host_if_needed_with_pl<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanRef<'_>,
   spi_cache: Option<Rc<RefCell<SpiCache<B>>>>,

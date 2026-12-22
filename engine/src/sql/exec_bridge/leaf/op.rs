@@ -12,10 +12,9 @@ pub(super) struct LeafFn<F, G, H> {
   pub(super) pk_f: G,
   pub(super) exists_agg_f: H,
   pub(super) plan: Rc<RefCell<Rc<PlanIr>>>,
-  pub(super) partial_agg_map: HashMap<PlanId, PartialAggLayout>,
 }
 
-impl<F, G, H, B: KvClient> LeafBuilder<B> for LeafFn<F, G, H>
+impl<F, G, H, B: KvStore + Clone + 'static> LeafBuilder<B> for LeafFn<F, G, H>
 where
   F: FnMut(&PlanRef<'_>, PlanId, LeafOuter<'_>, &Rc<PlanIr>) -> ExecResult<Option<Box<PhysExec<B>>>>
     + 'static,
@@ -52,10 +51,6 @@ where
 
   fn sync_plan(&mut self, plan: &Rc<PlanIr>) {
     *self.plan.borrow_mut() = Rc::clone(plan);
-  }
-
-  fn partial_agg_layout(&self, scan_id: PlanId) -> Option<PartialAggLayout> {
-    self.partial_agg_map.get(&scan_id).cloned()
   }
 
   fn build_exists_partial_agg_leaf(

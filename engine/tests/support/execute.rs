@@ -1,5 +1,5 @@
 use anydb_base::TimeoutBudget;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::EmbedSqlSession;
 use anydb_pg_proto::{PgResult, SqlSessionSpi};
 use hio_sync::AbortSource;
@@ -10,8 +10,8 @@ pub fn sql<T>(out: PgResult<T>) -> Result<T, String> {
 }
 
 /// Runs one statement batch on `session`.
-pub async fn exec_all(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+pub async fn exec_all<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   batch: &str,
 ) -> Result<(), String> {
   let abort = AbortSource::new();

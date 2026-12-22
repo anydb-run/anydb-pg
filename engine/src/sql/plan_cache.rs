@@ -2,7 +2,7 @@
 
 use anydb_base::{EngineKind, Oid, SchemaId, TableId};
 use anydb_exec::dialect_policy;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_binder::Binder;
 use anydb_plan::{
   opt::OptimizerPipeline,
@@ -21,7 +21,7 @@ const PLAN_KEY_EPOCH: u64 = 0;
 /// One bound plan plus the literal parameters extracted for execution.
 type PlannedEntry = (Rc<CachedPlanEntry>, Option<Vec<OwnedDatum>>);
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   #[inline]
   pub(super) fn effective_time_zone_str(&self) -> &str {
     self

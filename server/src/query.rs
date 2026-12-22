@@ -6,8 +6,7 @@
 //! fragment keeps its byte offset so an engine diagnostic can report a position
 //! relative to the original query text.
 
-use anydb_base::Oid;
-use anydb_pg_err::PgDiag;
+use anydb_base::{Oid, PgDiag};
 use anydb_pg_parser::{Lexer, Tag, TokenKind};
 use hipstr::LocalHipStr;
 use ihash::HashMap;

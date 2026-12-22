@@ -3,7 +3,7 @@
 
 use std::error;
 
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::EmbedSqlSession;
 use ddl::new_session;
 use ddl_query::{cell, run};
@@ -14,7 +14,7 @@ use crate::{ddl, ddl_query};
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn query_ids(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let out = run(session, sql).await?;

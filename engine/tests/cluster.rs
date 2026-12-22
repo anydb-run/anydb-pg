@@ -40,6 +40,8 @@ mod multi_db;
 mod pl_sql;
 #[path = "support/poll.rs"]
 mod poll;
+#[path = "support/probe_store.rs"]
+mod probe_store;
 #[path = "cluster/provision.rs"]
 mod provision;
 #[path = "cluster/r10p9_plan_cache_invalidation.rs"]

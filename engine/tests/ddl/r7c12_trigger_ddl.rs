@@ -3,6 +3,7 @@
 use std::{error, future::Future, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -24,7 +25,7 @@ fn scalar_text(out: &QueryOutcome) -> String {
 }
 
 async fn err_sqlstate(
-  session: &mut EmbedSqlSession<anydb_kv_mock::MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   match try_exec(session, sql).await {

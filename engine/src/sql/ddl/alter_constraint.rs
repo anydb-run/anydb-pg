@@ -6,7 +6,7 @@ use anydb_catalog::ForeignKeyMeta;
 use anydb_ddl::{DdlCall, load_table};
 use anydb_exec::encode_pk_handle_for_col_li;
 use anydb_index::IndexSpec;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_err::{
   SQLSTATE_CHECK_VIOLATION, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_NOT_NULL_VIOLATION,
 };
@@ -84,7 +84,7 @@ impl AlterRollbackState {
     }
   }
 
-  fn record_child_snapshot<B: KvClient>(
+  fn record_child_snapshot<B: KvStore + Clone + 'static>(
     &mut self,
     engine: &EngineCtx<B>,
     auth: &SessionIdentity,
@@ -110,7 +110,7 @@ impl AlterRollbackState {
 
   /// Reverts any index builds, row re-keys, and descriptor flushes performed by
   /// earlier actions in the same `ALTER TABLE` statement.
-  pub(super) async fn rollback<B: KvClient>(
+  pub(super) async fn rollback<B: KvStore + Clone + 'static>(
     mut self,
     engine: &EngineCtx<B>,
     auth: &SessionIdentity,
@@ -250,7 +250,7 @@ impl AlterRollbackState {
 }
 
 /// Request parameters for executing one `ALTER TABLE ... VALIDATE CONSTRAINT` action.
-pub(super) struct ValidateConstraintReq<'a, 'b, B: KvClient> {
+pub(super) struct ValidateConstraintReq<'a, 'b, B: KvStore + Clone + 'static> {
   pub(super) ctx: &'a DdlCtx<'a, 'a, B>,
   pub(super) bridge: Option<&'a BridgeCtx<'b, B>>,
   pub(super) action: &'a AlterAction,
@@ -260,7 +260,7 @@ pub(super) struct ValidateConstraintReq<'a, 'b, B: KvClient> {
 }
 
 /// Request parameters for executing one `ALTER TABLE ... ADD CONSTRAINT` action.
-pub(super) struct AddConstraintReq<'a, 'b, B: KvClient> {
+pub(super) struct AddConstraintReq<'a, 'b, B: KvStore + Clone + 'static> {
   pub(super) ctx: &'a DdlCtx<'a, 'a, B>,
   pub(super) bridge: Option<&'a BridgeCtx<'b, B>>,
   pub(super) action: &'a AlterAction,
@@ -280,7 +280,7 @@ struct ConstraintAttrs {
   nulls_not_distinct: bool,
 }
 
-struct CheckValidateReq<'a, 'b, B: KvClient> {
+struct CheckValidateReq<'a, 'b, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   auth: &'a SessionIdentity,
   bridge: Option<&'a BridgeCtx<'b, B>>,
@@ -292,7 +292,7 @@ struct CheckValidateReq<'a, 'b, B: KvClient> {
   budget: TimeoutBudget,
 }
 
-struct UniqueBackfillReq<'a, 'b, B: KvClient> {
+struct UniqueBackfillReq<'a, 'b, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   auth: &'a SessionIdentity,
   bridge: Option<&'a BridgeCtx<'b, B>>,
@@ -304,7 +304,7 @@ struct UniqueBackfillReq<'a, 'b, B: KvClient> {
   budget: TimeoutBudget,
 }
 
-struct RekeyRowsReq<'a, 'b, B: KvClient> {
+struct RekeyRowsReq<'a, 'b, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   auth: &'a SessionIdentity,
   bridge: Option<&'a BridgeCtx<'b, B>>,
@@ -316,7 +316,7 @@ struct RekeyRowsReq<'a, 'b, B: KvClient> {
   budget: TimeoutBudget,
 }
 
-struct FkExistingReq<'a, 'b, B: KvClient> {
+struct FkExistingReq<'a, 'b, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   auth: &'a SessionIdentity,
   bridge: Option<&'a BridgeCtx<'b, B>>,
@@ -330,7 +330,7 @@ struct FkExistingReq<'a, 'b, B: KvClient> {
 
 type TargetScanRow = (TableMeta, TableStore, Vec<ChildRowPair>);
 
-struct LeafPropagateReq<'a, B: KvClient> {
+struct LeafPropagateReq<'a, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   auth: &'a SessionIdentity,
   parent_meta: &'a TableMeta,
@@ -340,7 +340,7 @@ struct LeafPropagateReq<'a, B: KvClient> {
   budget: TimeoutBudget,
 }
 
-struct ChildPkApplyReq<'a, B: KvClient> {
+struct ChildPkApplyReq<'a, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   auth: &'a SessionIdentity,
   parent_meta: &'a TableMeta,

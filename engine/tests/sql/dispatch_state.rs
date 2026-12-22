@@ -3,7 +3,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -17,7 +17,7 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 async fn seed_session(
   org_name: &str,
   db_name: &str,
-) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+) -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (org, db, role) = engine
     .seed(org_name, db_name, "postgres", TimeoutCeiling::default())

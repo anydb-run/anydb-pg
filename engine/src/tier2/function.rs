@@ -1,10 +1,10 @@
 //! PL/pgSQL and SQL routine registry.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::*;
 
-impl<B: KvClient> Tier2State<B> {
+impl<B: KvStore + Clone + 'static> Tier2State<B> {
   /// Signature keys registered for one `(org, database)` and routine name.
   pub(crate) fn func_sig_candidate_li(
     &self,

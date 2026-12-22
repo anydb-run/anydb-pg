@@ -1,5 +1,7 @@
 //! Event-ordered publication definitions and shared replication feed ownership.
 
+use anydb_cdc::CdcChangeBatch;
+
 use super::*;
 
 /// Published table names captured at one point of the CDC stream.

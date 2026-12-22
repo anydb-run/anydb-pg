@@ -2,7 +2,7 @@
 
 use core::slice;
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_partition::{Error as PartError, PartitionHost};
 use anydb_pg_err::SQLSTATE_CHECK_VIOLATION;
 
@@ -15,7 +15,7 @@ use super::{
   acl::apply_default_table_acl,
 };
 
-pub(super) struct RegisterPartitionReq<'a, B: KvClient> {
+pub(super) struct RegisterPartitionReq<'a, B: KvStore + Clone + 'static> {
   pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
   pub(super) table_name: &'a str,
@@ -26,7 +26,7 @@ pub(super) struct RegisterPartitionReq<'a, B: KvClient> {
   pub(super) budget: TimeoutBudget,
 }
 
-pub(super) async fn register_partition_scheme<B: KvClient>(
+pub(super) async fn register_partition_scheme<B: KvStore + Clone + 'static>(
   args: RegisterPartitionReq<'_, B>,
 ) -> PgResult<()> {
   let RegisterPartitionReq {
@@ -143,7 +143,7 @@ pub(super) async fn register_partition_scheme<B: KvClient>(
   Ok(())
 }
 
-pub(super) async fn create_table_from_parent<B: KvClient>(
+pub(super) async fn create_table_from_parent<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
@@ -201,7 +201,7 @@ pub(super) async fn create_table_from_parent<B: KvClient>(
   Ok(meta)
 }
 
-pub(super) struct PartitionChildReq<'a, B: KvClient> {
+pub(super) struct PartitionChildReq<'a, B: KvStore + Clone + 'static> {
   pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
   pub(super) search_li: &'a [String],
@@ -213,7 +213,7 @@ pub(super) struct PartitionChildReq<'a, B: KvClient> {
   pub(super) budget: TimeoutBudget,
 }
 
-pub(super) async fn create_partition_child<B: KvClient>(
+pub(super) async fn create_partition_child<B: KvStore + Clone + 'static>(
   arena: &AstArena<'_>,
   req: PartitionChildReq<'_, B>,
 ) -> PgResult<()> {

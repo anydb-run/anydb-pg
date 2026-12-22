@@ -1,9 +1,11 @@
+use anydb_plan::ir::CopyFormat;
+
 use super::*;
 
 /// One streaming `COPY TO STDOUT` cursor.
-pub(crate) struct CopyOutStream<B: KvClient> {
+pub(crate) struct CopyOutStream<B: KvStore + Clone + 'static> {
   exec: PhysExec<B>,
-  config: CopyConfig,
+  binary: bool,
   /// Binary `PGCOPY` header not yet merged into a chunk.
   header: Option<Vec<u8>>,
   /// Binary row-count trailer not yet emitted.
@@ -20,19 +22,20 @@ pub(crate) struct CopyOutStream<B: KvClient> {
   effect: Rc<RefCell<EvalEffect>>,
 }
 
-impl<B: KvClient> CopyOutStream<B> {
+impl<B: KvStore + Clone + 'static> CopyOutStream<B> {
   /// Creates a stream over one formatted or raw scan.
   pub(crate) fn new(
     exec: PhysExec<B>,
-    config: CopyConfig,
+    config: &CopyConfig,
     owns_txn: bool,
     effect: Rc<RefCell<EvalEffect>>,
   ) -> Self {
-    let header_pending = config.header && config.format != CopyFormat::Binary;
-    let header = (config.format == CopyFormat::Binary).then(binary_header);
+    let binary = config.format == CopyFormat::Binary;
+    let header_pending = config.header && !binary;
+    let header = binary.then(binary_header);
     Self {
       exec,
-      config,
+      binary,
       header,
       trailer_sent: false,
       pending: VecDeque::new(),
@@ -64,7 +67,7 @@ impl<B: KvClient> CopyOutStream<B> {
     ctx.now_micro = now_micro;
     loop {
       let Some(chunk) = self.exec.next_chunk(&mut ctx).await.map_err(exec_diag)? else {
-        if self.config.format == CopyFormat::Binary && !self.trailer_sent {
+        if self.binary && !self.trailer_sent {
           self.trailer_sent = true;
           // A zero-row stream still needs its header before the trailer.
           let mut last = Vec::new();
@@ -79,29 +82,22 @@ impl<B: KvClient> CopyOutStream<B> {
       if chunk.is_empty() {
         continue;
       }
-      if self.config.format == CopyFormat::Binary {
+      if self.binary {
         self.row_cnt = self.row_cnt.saturating_add(chunk.row_len());
-        let frame = self.binary_frame(&chunk)?;
-        self.pending.push_back(frame);
-      } else {
-        // One formatted chunk may hold several records. Text escapes embedded
-        // newlines, while CSV keeps quoted newlines, so the split follows the
-        // wire format.
-        for row in 0..chunk.row_len() {
-          for col in 0..chunk.col_len() {
-            let Some(Datum::Text(payload)) = chunk.datum(row, col) else {
-              continue;
-            };
-            for record in split_record_li(payload.as_bytes(), self.config.format, &self.config) {
-              if self.header_pending {
-                self.header_pending = false;
-              } else {
-                self.row_cnt = self.row_cnt.saturating_add(1);
-              }
-              self.pending.push_back(record);
-            }
-          }
+        return self.binary_frame(&chunk).map(Some);
+      }
+      // CopyToExec emits exactly one formatted frame per row, including the header.
+      self.pending.reserve(chunk.row_len());
+      for row in 0..chunk.row_len() {
+        let Some(Datum::Text(payload)) = chunk.datum(row, 0) else {
+          return Err(pg_error(SQLSTATE_BAD_COPY, "expected a formatted COPY row"));
+        };
+        if self.header_pending {
+          self.header_pending = false;
+        } else {
+          self.row_cnt = self.row_cnt.saturating_add(1);
         }
+        self.pending.push_back(payload.as_bytes().to_vec());
       }
       if let Some(record) = self.pending.pop_front() {
         return Ok(Some(record));

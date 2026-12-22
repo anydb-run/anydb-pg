@@ -2,7 +2,7 @@
 
 use core::{future::Future, pin::Pin};
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_plpgsql::Error as PlError;
 use anydb_pg_sysview::SequenceState;
 
@@ -56,7 +56,7 @@ struct PendingSqlSrf {
 /// counter: concurrent statements on the same core each start at depth zero
 /// and cannot poison each other's recursion limit. Nested routine bodies
 /// inherit it through the host GUC copy chain.
-pub(super) fn eval_sql_srf_map<'a, B: KvClient>(
+pub(super) fn eval_sql_srf_map<'a, B: KvStore + Clone + 'static>(
   ctx: &'a BridgeCtx<'a, B>,
   plan_rc: &'a Rc<PlanIr>,
   param_li: &'a [OwnedDatum],
@@ -72,7 +72,7 @@ pub(super) fn eval_sql_srf_map<'a, B: KvClient>(
 }
 
 /// Reads the async SQL SRF nesting depth inherited from the caller host.
-fn sql_srf_depth<B: KvClient>(ctx: &BridgeCtx<'_, B>) -> u8 {
+fn sql_srf_depth<B: KvStore + Clone + 'static>(ctx: &BridgeCtx<'_, B>) -> u8 {
   ctx
     .guc
     .get(SQL_SRF_DEPTH_GUC)
@@ -81,7 +81,7 @@ fn sql_srf_depth<B: KvClient>(ctx: &BridgeCtx<'_, B>) -> u8 {
 }
 
 /// Depth-aware body of [`eval_sql_srf_map`].
-async fn eval_sql_srf_map_at<B: KvClient>(
+async fn eval_sql_srf_map_at<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan_rc: &Rc<PlanIr>,
   param_li: &[OwnedDatum],
@@ -229,7 +229,7 @@ async fn eval_sql_srf_map_at<B: KvClient>(
   Ok(out_map)
 }
 
-async fn exec_sql_srf_body<B: KvClient>(
+async fn exec_sql_srf_body<B: KvStore + Clone + 'static>(
   host: &mut EmbedRoutineHost<B>,
   sequence: &Rc<RefCell<SequenceState>>,
   exec_body: &str,

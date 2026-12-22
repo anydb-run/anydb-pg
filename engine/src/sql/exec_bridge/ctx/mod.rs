@@ -7,18 +7,17 @@ use core::{
 use std::{env, fs, path::PathBuf, rc::Rc};
 
 use anydb_base::{MemTracker, core_mem_tracker_or_init, next_mem_query_id};
-use anydb_kv::{KvClient, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_pg_sysview::{GucWrite, SequenceState};
 use anydb_plan::opt::ReorderReport;
 
 use super::{
-  ctx_key::{index_key_suffix, range_key_suffix, table_has_int_handle},
   prelude::*,
   sql_srf::{SqlSrfMap, eval_sql_srf_map},
   *,
 };
 use crate::{
-  engine::{EmbedCatalog, SequenceEvalGuard},
+  engine::{EmbedCatalog, PendingKvStore, SequenceEvalGuard},
   pl_host::{EmbedRoutineHost, HostReq, RoutineTrampoline, SpiCache},
   sql::dml_host::{FkRefCache, HnswBuffer, MIN_WORK_MEM, run_dml_cte},
 };
@@ -30,17 +29,11 @@ pub(crate) type PgQueryHost<B> = SysEvalHost<PgQueryProvider<B>>;
 /// Mounted trigger transition tables keyed by their synthetic [`TableId`].
 pub(crate) type TransitionTableMap = HashMap<TableId, (TableMeta, Rc<SharedTransitionSource>)>;
 
-/// One half-open storage key span.
-pub(super) type KeySpan = (Vec<u8>, Vec<u8>);
-
-/// Storage key spans of one pushed scan.
-pub(super) type KeySpanLi = Vec<KeySpan>;
-
 /// Session GUC assignments staged by plugin and `set_config` calls.
 pub(crate) type GucUpdateLi = Rc<RefCell<Vec<GucWrite>>>;
 
 /// Shared execution inputs passed from the session into query compilation.
-pub(crate) struct BridgeCtx<'a, B: KvClient = TiKvClient> {
+pub(crate) struct BridgeCtx<'a, B: KvStore + Clone + 'static = PendingKvStore> {
   pub engine: &'a EngineCtx<B>,
   /// Shared engine handle used to build detached routine hosts.
   pub engine_rc: Rc<EngineCtx<B>>,
@@ -111,7 +104,7 @@ pub(crate) struct BridgeCtx<'a, B: KvClient = TiKvClient> {
   pub trampoline: RoutineTrampoline,
 }
 
-impl<B: KvClient> BridgeCtx<'_, B> {
+impl<B: KvStore + Clone + 'static> BridgeCtx<'_, B> {
   /// Builds a live routine host over this bridge when a catalog is available.
   pub(crate) fn routine_host(&self) -> Option<EmbedRoutineHost<B>> {
     HostReq::<B>::from_bridge(self).map(EmbedRoutineHost::<B>::new)
@@ -121,12 +114,10 @@ impl<B: KvClient> BridgeCtx<'_, B> {
     table_meta_for(self.engine, self.auth, table_id)
   }
 }
-
-pub(super) mod dag;
 mod plan;
 mod transition;
 
-pub(crate) use dag::{pushdown_index_range, pushdown_row_span_li};
+pub(crate) use super::ctx_key::pushdown_index_range;
 pub(crate) use plan::{
   FlatStreamOut, compile_plan_rc_with_spi, execute_query_plan, execute_query_plan_rc,
   execute_query_plan_with_cte, execute_select_into_flat_or_rows, prepare_exec_host,
@@ -158,15 +149,15 @@ pub(crate) fn exec_query_tracker(work_mem: usize) -> MemTracker {
 }
 
 /// Session state and optimizer products passed to one plan compilation.
-pub(super) struct PlanCompileCfg<B: KvClient = TiKvClient> {
+pub(super) struct PlanCompileCfg<B: KvStore + Clone + 'static = PendingKvStore> {
   /// Optional PL/SQL and system-view host.
   pub(super) sys_host: Option<Rc<PgQueryHost<B>>>,
   /// Rows already materialized by data-modifying CTEs.
   pub(super) cte_state: CteStateMap,
   /// GIN candidates and the conjuncts they fully cover.
   pub(super) gin: GinPushdown,
-  /// Shared DAG runtime counter sink, when the caller collects it.
-  pub(super) dag_stat: Option<Rc<RefCell<DagRuntimeStat>>>,
+  /// Shared scan runtime counter sink, when the caller collects it.
+  pub(super) scan_stat: Option<Rc<RefCell<ScanRuntimeStat>>>,
   /// Enclosing row stack when the plan is itself a correlated subquery.
   pub(super) outer: Option<OuterRowCell>,
   /// Pre-evaluated async `LANGUAGE sql` SRF outputs keyed by `TableFunc` node ID.
@@ -187,7 +178,7 @@ pub(super) type ChunkOutcome = Result<Option<DataChunk>, ExecError>;
 /// state machine would reserve that much stack per poll. The helper creates and
 /// boxes the future on its own frame, so callers only hold an 8-byte pointer.
 #[inline(never)]
-pub(super) fn next_chunk_fut<'a, B: KvClient>(
+pub(super) fn next_chunk_fut<'a, B: KvStore + Clone + 'static>(
   exec: &'a mut PhysExec<B>,
   ctx: &'a mut ExecContext<PgDialect, PgQueryProvider<B>, B>,
 ) -> Pin<Box<impl Future<Output = ChunkOutcome> + 'a>> {

@@ -1,6 +1,6 @@
 //! DAG descending table scan order under an unrelated subquery sort.
 
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::EmbedSqlSession;
 use hio::MockRuntime;
 use pl_sql::exec_all as exec;
@@ -10,7 +10,7 @@ use crate::{pl_sql, review, row};
 
 type TestResult = Result<(), String>;
 
-async fn build() -> Result<EmbedSqlSession<MockTiKvClient>, String> {
+async fn build() -> Result<EmbedSqlSession<ScopedMemKvStore>, String> {
   review::build("r9p5b", "r9p5b_db").await
 }
 

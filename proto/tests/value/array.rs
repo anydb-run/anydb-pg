@@ -1,10 +1,8 @@
-use anydb_base::{Datum, OwnedDatum, SqlType};
-use anydb_pg_err::OidMap;
+use anydb_base::{Datum, OidMap, OwnedDatum, SqlType};
 use anydb_pg_proto::{
-  DecodeBuf, FormatCode, MAX_ARRAY_LEN, PG_EPOCH_UNIX_DAY, ProtoError, array_oid,
-  decode_array_binary, decode_array_text, decode_pg_array_binary, element_oid, encode_array_binary,
-  encode_array_text, encode_datum_binary, encode_datum_text, encode_datum_typed, type_len,
-  write_pg_array_binary,
+  DecodeBuf, FormatCode, MAX_ARRAY_LEN, PG_EPOCH_UNIX_DAY, ProtoError, decode_array_binary,
+  decode_array_text, decode_pg_array_binary, encode_array_binary, encode_array_text,
+  encode_datum_binary, encode_datum_text, encode_datum_typed, write_pg_array_binary,
 };
 
 use super::common::numeric;
@@ -32,15 +30,15 @@ fn multidimensional_array_is_reported_as_unsupported() {
 #[test]
 fn array_oid_is_distinct() {
   assert_eq!(
-    array_oid(SqlType::Int1),
+    OidMap::array_oid(SqlType::Int1),
     Some(OidMap::oid(SqlType::Int1Array))
   );
   assert_eq!(
-    element_oid(OidMap::oid(SqlType::Int1Array)),
+    OidMap::element_type(OidMap::oid(SqlType::Int1Array)),
     Some(SqlType::Int1)
   );
   assert_eq!(
-    array_oid(SqlType::Uint128),
+    OidMap::array_oid(SqlType::Uint128),
     Some(OidMap::oid(SqlType::Uint128Array))
   );
   assert_ne!(
@@ -48,11 +46,11 @@ fn array_oid_is_distinct() {
     OidMap::oid(SqlType::Uint1Array)
   );
   assert_ne!(OidMap::oid(SqlType::Int1Array).get(), OidMap::EXT_BASE);
-  assert_eq!(type_len(SqlType::Int128), 16);
-  assert_eq!(type_len(SqlType::Date), 4);
-  assert_eq!(type_len(SqlType::Interval), 16);
-  assert_eq!(type_len(SqlType::Name), 64);
-  assert_eq!(type_len(SqlType::Text), -1);
+  assert_eq!(OidMap::type_len(SqlType::Int128), 16);
+  assert_eq!(OidMap::type_len(SqlType::Date), 4);
+  assert_eq!(OidMap::type_len(SqlType::Interval), 16);
+  assert_eq!(OidMap::type_len(SqlType::Name), 64);
+  assert_eq!(OidMap::type_len(SqlType::Text), -1);
 }
 
 #[test]
@@ -206,16 +204,6 @@ fn postgres19_wire_binary_golden_parity() {
   use anydb_base::{SqlArray, SqlArrayBuilder};
   use anydb_pg_proto::decode_pg_array_binary;
 
-  fn hex_encode(raw: &[u8]) -> String {
-    const HEX: &[u8; 16] = b"0123456789abcdef";
-    let mut out = String::with_capacity(raw.len() * 2);
-    for &b in raw {
-      out.push(char::from(HEX[(b >> 4) as usize]));
-      out.push(char::from(HEX[(b & 0x0f) as usize]));
-    }
-    out
-  }
-
   let pg_numeric_cases = [
     ("0", "0000000000000000"),
     ("0.0000", "0000000000000004"),
@@ -233,7 +221,7 @@ fn postgres19_wire_binary_golden_parity() {
     assert!(val.is_small() || lit == "NaN", "{lit}");
     let mut bin = Vec::new();
     encode_datum_binary(Datum::Numeric(&val), &mut bin).unwrap();
-    assert_eq!(hex_encode(&bin), expected_hex, "numeric {lit}");
+    assert_eq!(pg_bytea::encode_hex(&bin), expected_hex, "numeric {lit}");
   }
 
   // `int4[]` wire binary golden vector from PostgreSQL 19.0
@@ -250,7 +238,7 @@ fn postgres19_wire_binary_golden_parity() {
   let mut bin = Vec::new();
   encode_datum_binary(Datum::Array(i_arr.as_ref()), &mut bin).unwrap();
   assert_eq!(
-    hex_encode(&bin),
+    pg_bytea::encode_hex(&bin),
     "0000000100000001000000170000000400000001000000040000000affffffff00000004ffffffd60000000400000000"
   );
 
@@ -258,7 +246,7 @@ fn postgres19_wire_binary_golden_parity() {
   let empty_i = SqlArray::empty(SqlType::Int4);
   bin.clear();
   encode_datum_binary(Datum::Array(empty_i.as_ref()), &mut bin).unwrap();
-  assert_eq!(hex_encode(&bin), "000000000000000000000017");
+  assert_eq!(pg_bytea::encode_hex(&bin), "000000000000000000000017");
 
   // `text[]` wire binary + text golden vector from PostgreSQL 19.0
   let t_arr = SqlArray::from_owned_slice(
@@ -274,7 +262,7 @@ fn postgres19_wire_binary_golden_parity() {
   bin.clear();
   encode_datum_binary(Datum::Array(t_arr.as_ref()), &mut bin).unwrap();
   assert_eq!(
-    hex_encode(&bin),
+    pg_bytea::encode_hex(&bin),
     "000000010000000100000019000000040000000100000000000000044e554c4cffffffff00000007612c6222635c64"
   );
   let mut txt = Vec::new();
@@ -293,7 +281,7 @@ fn postgres19_wire_binary_golden_parity() {
   bin.clear();
   encode_datum_binary(Datum::Array(arr2d.as_ref()), &mut bin).unwrap();
   assert_eq!(
-    hex_encode(&bin),
+    pg_bytea::encode_hex(&bin),
     "000000020000000000000017000000020000000100000002000000010000000400000001000000040000000200000004000000030000000400000004"
   );
   assert_eq!(decode_pg_array_binary(&bin).unwrap(), arr2d);

@@ -1,11 +1,11 @@
 //! Dropping a table, column or sequence removes its durable `SYS_AUTOID` row.
 
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
-use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutCeiling};
 use anydb_catalog::{AUTOID_KIND_COLUMN, autoid_org_end, autoid_org_prefix, parse_autoid_key};
-use anydb_kv::{KvClient, ReadMode, ScanReq};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_kv_spi::{KeyRange, KvStore};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -17,30 +17,22 @@ type TestResult = Result<(), String>;
 
 /// Every user-column `(table_id, col_id)` pair of one org's durable rows.
 async fn autoid_col_li(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org_id: OrgId,
 ) -> Result<Vec<(u64, u64)>, String> {
   let kv = engine.kv_backend();
-  let ts = kv.tso().await.map_err(|e| e.to_string())?;
   let pair_li = kv
-    .scan(ScanReq {
-      begin: autoid_org_prefix(org_id.get()),
-      end: autoid_org_end(org_id.get()),
-      limit: 4_096,
-      ts,
-      mode: ReadMode::Leader,
-      busy_threshold_ms: 0,
-      not_fill_cache: true,
-      request_source: "rev07f3e4a_drop".into(),
-      budget: TimeoutBudget::empty(),
-      now: Instant::now(),
-    })
+    .scan(
+      &KeyRange::forward(autoid_org_prefix(org_id.get()), autoid_org_end(org_id.get()), 4_096),
+      None,
+      None,
+    )
     .await
     .map_err(|e| e.to_string())?;
   Ok(
     pair_li
       .into_iter()
-      .filter_map(|(key, _)| parse_autoid_key(&key))
+      .filter_map(|pair| parse_autoid_key(&pair.key))
       .filter(|row| row.kind == AUTOID_KIND_COLUMN)
       .map(|row| (row.object_id, row.sub_id))
       .collect(),
@@ -49,7 +41,7 @@ async fn autoid_col_li(
 
 /// Logical table id of one table, plus the independent sequence oid.
 fn table_sequence_id(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
   table: &str,

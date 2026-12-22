@@ -2,15 +2,15 @@
 
 use std::{io, net::Ipv4Addr, time::Duration};
 
-use anydb_net::TlsMode;
 use anydb_pg_net::{Conn, Error, IdleState, NetCfg, StreamCfg, connect_tcp};
 use anydb_pg_server::{Incoming, Listener};
 use hio::{
-  buf::WriteRentExt,
   current_net_core,
   idle::{IdleEvent, IdleKey, idle_set},
-  time::{sleep, timeout},
 };
+use hio_buf::WriteRentExt;
+use hio_conn::TlsMode;
+use hio_exec::{sleep, timeout};
 
 const STARTUP_CODE: u32 = 0x0003_0000;
 

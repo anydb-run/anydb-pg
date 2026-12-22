@@ -4,37 +4,41 @@
 //! - r17p5: durable `ADD COLUMN` task identity & heterogeneous conflict rejection
 //! - r17p8: atomic multi-action `ALTER TABLE` with unified rollback
 
-use std::{error, rc::Rc, time::Instant};
+use std::{error, rc::Rc};
 
 use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{ConstraintKind, SYS_META_OBJ, TableMeta, table_range};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor};
-use anydb_kv::{KvClient, ReadMode, ScanReq};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_kv_spi::{KeyRange as SpiKeyRange, KvStore};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use probe_store::{ProbeMetric, ProbeStore};
 
+#[path = "support/probe_store.rs"]
+mod probe_store;
 mod support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type RowList = Vec<Vec<Option<Vec<u8>>>>;
 
 async fn new_session_on(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
 ) -> Result<
   (
-    Rc<EngineCtx<MockTiKvClient>>,
-    EmbedSqlSession<MockTiKvClient>,
+    Rc<EngineCtx<ScopedMemKvStore>>,
+    EmbedSqlSession<ScopedMemKvStore>,
   ),
   Box<dyn error::Error>,
 > {
   let cfg = AnyDbConfig::default();
   let keyspace = support::resolve_keyspace(cluster, &cfg)?;
-  let engine = Rc::new(EngineCtx::from_backend(
-    MockTiKvClient::new(cluster.clone(), keyspace),
+  let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+    cluster.scoped(keyspace.clone()),
+    keyspace,
     &cfg,
   )?);
   let (org, database, role) = engine
@@ -44,21 +48,44 @@ async fn new_session_on(
   Ok((engine.clone(), EmbedSqlSession::new(engine, auth)))
 }
 
-async fn new_session() -> Result<
+async fn new_probe_session_on(
+  cluster: &MockKvCluster,
+) -> Result<
   (
-    MockCluster,
-    Rc<EngineCtx<MockTiKvClient>>,
-    EmbedSqlSession<MockTiKvClient>,
+    Rc<ProbeMetric>,
+    Rc<EngineCtx<ProbeStore>>,
+    EmbedSqlSession<ProbeStore>,
   ),
   Box<dyn error::Error>,
 > {
-  let cluster = MockCluster::new();
+  let cfg = AnyDbConfig::default();
+  let keyspace = support::resolve_keyspace(cluster, &cfg)?;
+  let (store, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
+  let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+    store, keyspace, &cfg,
+  )?);
+  let (org, database, role) = engine
+    .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+    .await?;
+  let auth = auth_lookup(org, database, role).identity.clone();
+  Ok((metric, Rc::clone(&engine), EmbedSqlSession::new(engine, auth)))
+}
+
+async fn new_session() -> Result<
+  (
+    MockKvCluster,
+    Rc<EngineCtx<ScopedMemKvStore>>,
+    EmbedSqlSession<ScopedMemKvStore>,
+  ),
+  Box<dyn error::Error>,
+> {
+  let cluster = MockKvCluster::new();
   let (engine, session) = new_session_on(&cluster).await?;
   Ok((cluster, engine, session))
 }
 
-async fn exec_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+async fn exec_sql<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   text: &str,
 ) -> Result<RowList, Box<PgDiag>> {
   let abort = AbortSource::new();
@@ -76,8 +103,8 @@ async fn exec_sql(
   Ok(row_li)
 }
 
-async fn run_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+async fn run_sql<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   text: &str,
 ) -> Result<RowList, Box<dyn error::Error>> {
   exec_sql(session, text)
@@ -93,30 +120,17 @@ fn cell_text(row: &[Option<Vec<u8>>], col: usize) -> Option<String> {
 }
 
 async fn load_persisted_table_meta(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   table_name: &str,
 ) -> Result<TableMeta, Box<dyn error::Error>> {
   let cfg = AnyDbConfig::default();
   let keyspace = support::resolve_keyspace(cluster, &cfg)?;
-  let kv = MockTiKvClient::new(cluster.clone(), keyspace);
-  let ts = kv.tso().await?;
+  let kv = cluster.scoped(keyspace);
   let (begin, end) = table_range(SYS_META_OBJ).to_kv_bounds();
-  let page = kv
-    .scan(ScanReq {
-      begin,
-      end,
-      limit: 1_024,
-      ts,
-      mode: ReadMode::Leader,
-      busy_threshold_ms: 0,
-      not_fill_cache: true,
-      request_source: "test_meta".into(),
-      budget: TimeoutBudget::empty(),
-      now: Instant::now(),
-    })
-    .await?;
-  for (_key, raw) in page {
-    if let Ok((meta, ..)) = TableMeta::decode_with_ext_epoch(&raw)
+  let range = SpiKeyRange::forward(begin, end, 1_024);
+  let page = kv.scan(&range, None, None).await?;
+  for pair in page {
+    if let Ok((meta, ..)) = TableMeta::decode_with_ext_epoch(&pair.val)
       && meta.name.as_str() == table_name
     {
       return Ok(meta);
@@ -125,8 +139,8 @@ async fn load_persisted_table_meta(
   Err(format!("missing persisted table meta for {table_name}").into())
 }
 
-async fn column_names(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+async fn column_names<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   table_name: &str,
 ) -> Result<Vec<String>, Box<dyn error::Error>> {
   let rows = run_sql(
@@ -146,30 +160,31 @@ async fn column_names(
 fn r17p11_stable_defaults_skip_backfill_and_volatile_uses_bound_identity() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (cluster, _engine, mut session) = new_session().await?;
+    let cluster = MockKvCluster::new();
+    let (metric, _engine, mut session) = new_probe_session_on(&cluster).await?;
     run_sql(&mut session, "CREATE TABLE a (id int PRIMARY KEY)").await?;
     run_sql(&mut session, "INSERT INTO a VALUES (1), (2)").await?;
 
     // Stable time builtins and constants perform zero DDL row scans.
-    let scans_before = cluster.internal_ddl_scan_cnt();
+    let scans_before = metric.base_scan_cnt.get();
     run_sql(
       &mut session,
       "ALTER TABLE a ADD COLUMN t timestamp DEFAULT now()",
     )
     .await?;
-    assert_eq!(cluster.internal_ddl_scan_cnt(), scans_before);
+    assert_eq!(metric.base_scan_cnt.get(), scans_before);
 
-    let scans_stmt = cluster.internal_ddl_scan_cnt();
+    let scans_stmt = metric.base_scan_cnt.get();
     run_sql(
       &mut session,
       "ALTER TABLE a ADD COLUMN st timestamp DEFAULT statement_timestamp()",
     )
     .await?;
-    assert_eq!(cluster.internal_ddl_scan_cnt(), scans_stmt);
+    assert_eq!(metric.base_scan_cnt.get(), scans_stmt);
 
-    let scans_const = cluster.internal_ddl_scan_cnt();
+    let scans_const = metric.base_scan_cnt.get();
     run_sql(&mut session, "ALTER TABLE a ADD COLUMN c int DEFAULT 1").await?;
-    assert_eq!(cluster.internal_ddl_scan_cnt(), scans_const);
+    assert_eq!(metric.base_scan_cnt.get(), scans_const);
 
     let ts_rows = run_sql(&mut session, "SELECT id, t FROM a ORDER BY id").await?;
     assert_eq!(ts_rows.len(), 2);
@@ -178,7 +193,7 @@ fn r17p11_stable_defaults_skip_backfill_and_volatile_uses_bound_identity() -> Te
     assert_eq!(t1, t2);
 
     // Value persists identically across restart.
-    let (_e2, mut restarted) = new_session_on(&cluster).await?;
+    let (restarted_metric, _e2, mut restarted) = new_probe_session_on(&cluster).await?;
     let restarted_rows = run_sql(&mut restarted, "SELECT id, t FROM a ORDER BY id").await?;
     assert_eq!(
       cell_text(&restarted_rows[0], 1).as_deref(),
@@ -196,13 +211,13 @@ fn r17p11_stable_defaults_skip_backfill_and_volatile_uses_bound_identity() -> Te
       "CREATE FUNCTION alt_s.now() RETURNS int LANGUAGE sql VOLATILE AS $$ SELECT 99 $$",
     )
     .await?;
-    let scans_alt = cluster.internal_ddl_scan_cnt();
+    let scans_alt = restarted_metric.base_scan_cnt.get();
     run_sql(
       &mut restarted,
       "ALTER TABLE a ADD COLUMN vn int DEFAULT alt_s.now()",
     )
     .await?;
-    assert!(cluster.internal_ddl_scan_cnt() > scans_alt);
+    assert!(restarted_metric.base_scan_cnt.get() > scans_alt);
 
     // Overloaded routines resolve strictly by bound argument types.
     run_sql(
@@ -215,30 +230,30 @@ fn r17p11_stable_defaults_skip_backfill_and_volatile_uses_bound_identity() -> Te
       "CREATE FUNCTION ov_fn(x text) RETURNS int LANGUAGE sql VOLATILE AS $$ SELECT 7 $$",
     )
     .await?;
-    let scans_ov_stable = cluster.internal_ddl_scan_cnt();
+    let scans_ov_stable = restarted_metric.base_scan_cnt.get();
     run_sql(
       &mut restarted,
       "ALTER TABLE a ADD COLUMN ov_s int DEFAULT ov_fn(10)",
     )
     .await?;
-    assert_eq!(cluster.internal_ddl_scan_cnt(), scans_ov_stable);
+    assert_eq!(restarted_metric.base_scan_cnt.get(), scans_ov_stable);
 
-    let scans_ov_vol = cluster.internal_ddl_scan_cnt();
+    let scans_ov_vol = restarted_metric.base_scan_cnt.get();
     run_sql(
       &mut restarted,
       "ALTER TABLE a ADD COLUMN ov_v int DEFAULT ov_fn('x'::text)",
     )
     .await?;
-    assert!(cluster.internal_ddl_scan_cnt() > scans_ov_vol);
+    assert!(restarted_metric.base_scan_cnt.get() > scans_ov_vol);
 
     // Nested volatile function inside COALESCE still backfills.
-    let scans_nested = cluster.internal_ddl_scan_cnt();
+    let scans_nested = restarted_metric.base_scan_cnt.get();
     run_sql(
       &mut restarted,
       "ALTER TABLE a ADD COLUMN nest_v int DEFAULT COALESCE(1, alt_s.now())",
     )
     .await?;
-    assert!(cluster.internal_ddl_scan_cnt() > scans_nested);
+    assert!(restarted_metric.base_scan_cnt.get() > scans_nested);
 
     // Unresolved function fails before any catalog write.
     let cols_before = column_names(&mut restarted, "a").await?;
@@ -414,7 +429,7 @@ fn r17p5_heterogeneous_retry_conflicts_and_succeeds_after_abort() -> TestResult 
     // Explicitly abort the unfinished job through DdlExecutor.
     let cfg = AnyDbConfig::default();
     let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
-    let kv = MockTiKvClient::new(cluster.clone(), keyspace);
+    let kv = cluster.scoped(keyspace);
     let executor = DdlExecutor::new(kv, DEFAULT_DDL_SHARD_CNT, 1)?;
     let meta = load_persisted_table_meta(&cluster, "a").await?;
     let active = executor

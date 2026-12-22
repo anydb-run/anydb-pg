@@ -2,7 +2,8 @@
 
 use std::net::SocketAddr;
 
-use anydb_net::IoStream;
+use hio::PlatDriver;
+use hio_conn::IoStream;
 
 use crate::{Frame, IdleState, PgStream, StartupPacket, error::Result};
 
@@ -11,7 +12,7 @@ pub struct Conn {
   /// Peer address; `None` for a local socket.
   pub peer: Option<SocketAddr>,
   /// Buffered frame channel over the negotiated transport.
-  pub stream: PgStream<IoStream>,
+  pub stream: PgStream<IoStream<PlatDriver>>,
   /// Client SNI hostname captured during TLS negotiation, if any.
   sni: Option<Box<str>>,
 }
@@ -20,7 +21,7 @@ impl Conn {
   /// Builds a connection from a negotiated channel and captured SNI.
   pub fn from_parts(
     peer: Option<SocketAddr>,
-    stream: PgStream<IoStream>,
+    stream: PgStream<IoStream<PlatDriver>>,
     sni: Option<Box<str>>,
   ) -> Self {
     Self { peer, stream, sni }

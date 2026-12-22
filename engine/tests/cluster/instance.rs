@@ -10,7 +10,8 @@ use anydb_cdc::{ChangeWatcher, InvalidationKey};
 use anydb_pg_engine::{EmbedSqlSession, WorkerReq, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi, TransactionStatus};
 use anydb_runtime::{AnyDbConfig, Error};
-use hio::{MockRuntime, chan::mpmc};
+use hio::MockRuntime;
+use hio_chan::mpmc;
 use hio_sync::AbortSource;
 use support::SimEngine;
 
@@ -415,7 +416,6 @@ fn topology_worker_receives_invalidation_through_the_watcher() -> TestResult {
     table_id: 6,
     new_epoch: 7,
   };
-  src_tx.try_send(msg)?;
   let cfg = AnyDbConfig {
     worker_core_cnt: 1,
     ..AnyDbConfig::default()
@@ -423,11 +423,24 @@ fn topology_worker_receives_invalidation_through_the_watcher() -> TestResult {
   let boot_li =
     support_topology::run_mock_topology(cfg, &stop, &src_rx, move |worker, engine, mut inv| {
       let got_tx = got_tx.clone();
+      let src_tx = src_tx.clone();
       async move {
         assert_eq!(worker, 1);
-        let _ = &engine;
-        let event = inv.recv().await.map_err(|err| err.to_string())?;
-        let key = event.invalidation().ok_or("invalidation payload")?;
+        engine
+          .ensure_org_dbs_loaded(OrgId::new(3), TimeoutBudget::empty())
+          .await
+          .map_err(|err| err.to_string())?;
+        src_tx
+          .send(msg)
+          .await
+          .map_err(|_| String::from("source channel closed"))?;
+        let key = loop {
+          let event = inv.recv().await.map_err(|err| err.to_string())?;
+          let key = event.invalidation().ok_or("invalidation payload")?;
+          if key != InvalidationKey::NodeLease {
+            break key;
+          }
+        };
         got_tx
           .send(key)
           .await
@@ -462,9 +475,13 @@ fn full_worker_ring_degrades_to_a_full_invalidation() -> TestResult {
       table_id: 4,
       new_epoch: 5,
     };
-    // Fill the 2048-slot worker ring and keep publishing past it.
-    for _ in 0..2100 {
+    // Fill the 2048-slot worker ring and overflow distinct org buckets past
+    // the deferred cap so the backlog degrades into a full invalidation.
+    for _ in 0..2048 {
       let _ = instance.broadcast_invalidation(msg);
+    }
+    for org_id in 1..=300 {
+      let _ = instance.broadcast_invalidation(CatalogInvalidation::Org { org_id });
     }
     let first_li = instance.drain_invalidation(1);
     assert_eq!(first_li.len(), 2048);

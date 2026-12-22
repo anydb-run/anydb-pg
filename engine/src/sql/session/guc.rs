@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Applies one undo entry recorded by `SET LOCAL`.
   fn apply_local_undo(&mut self, item: LocalGucUndo) {
     match item {

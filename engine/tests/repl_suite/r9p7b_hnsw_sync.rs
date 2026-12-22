@@ -44,7 +44,7 @@ fn vec_row(id: i64, emb: &str) -> InboundRow {
 }
 
 async fn nearest_id(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   probe: &str,
 ) -> Result<Option<String>, Box<dyn error::Error>> {
   let rows = run_sql(

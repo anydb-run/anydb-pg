@@ -2,7 +2,7 @@
 
 use super::*;
 
-impl<B: KvClient> Tier2State<B> {
+impl<B: KvStore + Clone + 'static> Tier2State<B> {
   /// Whether any PL/pgSQL overload of `name` is registered in the database.
   pub(crate) fn pl_name_exists(&self, org_id: OrgId, db_id: DatabaseId, name: &str) -> bool {
     let lower = name.to_ascii_lowercase();

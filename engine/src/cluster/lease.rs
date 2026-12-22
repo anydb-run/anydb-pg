@@ -3,22 +3,22 @@
 use core::result::Result as CoreResult;
 use std::cell::RefCell;
 
-use anydb_catalog::{CATALOG_SCAN_PAGE_ROW_MAX, parse_repl_slot_key, scan_range_page_req};
-use hio::chan::oneshot;
+use anydb_catalog::{CATALOG_SCAN_PAGE_ROW_MAX, parse_repl_slot_key, scan_range_page};
+use hio_chan::oneshot;
 
 use super::*;
 use crate::{
   engine::NodeCoreSlot,
   instance::{
     bind_snapshot_slot, engine_key_of,
-    infra::{CoreClient, InfraClient, LocalClient, WorkerClient, format_key_hex},
+    infra::{CoreClient, InfraClient, LocalClient, WorkerClient},
     insert_core_client, local_node_min, report_client_applied, store_node_lease,
     topology::{CoreReport, CoreReportTx, NodeCoordinator, SnapshotPublishAck, SummaryRx},
     with_core_client_mut, with_standalone_gen,
   },
 };
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Registers this core as a single-core embedded instance without a topology.
   pub(crate) fn register_applied_control_watermark(&self) -> NodeCoreSlot {
     let engine_key = engine_key_of(self);
@@ -61,7 +61,7 @@ impl<B: KvClient> EngineCtx<B> {
     NodeCoreSlot { engine_key }
   }
 
-  /// Registers a SQL worker core against its per-instance `hio::chan` endpoints.
+  /// Registers a SQL worker core against its per-instance `hio_chan` endpoints.
   pub(crate) fn register_worker_node_core(
     &self,
     core_idx: usize,
@@ -339,7 +339,7 @@ impl<B: KvClient> EngineCtx<B> {
   }
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Publishes this node's lease when its applied control watermark advanced.
   ///
   /// Schema-convergence barriers poll `SYS_NODE_LEASE.applied_control_ts`, so
@@ -468,33 +468,26 @@ impl<B: KvClient> EngineCtx<B> {
     let mut slot_li = Vec::new();
     let mut cursor = begin;
     loop {
-      let (pair_li, next) = scan_range_page_req(
+      let (pair_li, next) = scan_range_page(
         self.catalog.kv.backend(),
-        ScanReq {
-          begin: cursor,
-          end: end.clone(),
-          limit: CATALOG_SCAN_PAGE_ROW_MAX,
-          ts,
-          mode: ReadMode::Leader,
-          busy_threshold_ms: 0,
-          not_fill_cache: true,
-          request_source: "internal_catalog".into(),
-          budget,
-          now: Instant::now(),
-        },
+        cursor,
+        end.clone(),
+        ts,
+        CATALOG_SCAN_PAGE_ROW_MAX,
+        budget,
       )
       .await?;
       for (key, raw) in pair_li {
         let Some((org_id, db_id, _)) = parse_repl_slot_key(&key) else {
           return Err(Error::runtime(format!(
             "malformed SYS_REPL_SLOT key in cluster view refresh: key={}",
-            format_key_hex(&key)
+            pg_bytea::encode_hex(&key)
           )));
         };
         let slot = SlotState::decode(&raw).map_err(|err| {
           Error::runtime(format!(
             "corrupt SlotState in cluster view refresh for scope=({org_id},{db_id}) key={}: {err}",
-            format_key_hex(&key)
+            pg_bytea::encode_hex(&key)
           ))
         })?;
         if slot.is_live(now_ms) {

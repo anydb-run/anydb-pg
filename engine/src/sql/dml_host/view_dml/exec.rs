@@ -9,7 +9,7 @@ use super::*;
 use crate::sql::{diag::plan_diag, exec_bridge::execute_query_plan};
 
 /// Evaluates one row expression through the routine host's binder.
-pub(super) fn eval_expr<B: KvClient>(
+pub(super) fn eval_expr<B: KvStore + Clone + 'static>(
   host: &EmbedRoutineHost<B>,
   meta: &TableMeta,
   expr_sql: &str,
@@ -22,7 +22,7 @@ pub(super) fn eval_expr<B: KvClient>(
 }
 
 /// Runs one `SELECT` through the binder and shared executor.
-pub(super) async fn run_select<B: KvClient>(
+pub(super) async fn run_select<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   catalog: &Rc<EmbedCatalog>,
   sql: &str,
@@ -49,7 +49,7 @@ pub(super) async fn run_select<B: KvClient>(
 }
 
 /// Fires one `INSTEAD OF` trigger chain over a view row.
-pub(super) async fn fire_instead<B: KvClient>(req: ViewFireReq<'_, B>) -> PgResult<Action> {
+pub(super) async fn fire_instead<B: KvStore + Clone + 'static>(req: ViewFireReq<'_, B>) -> PgResult<Action> {
   let ViewFireReq {
     bridge,
     meta,
@@ -80,7 +80,7 @@ pub(super) async fn fire_instead<B: KvClient>(req: ViewFireReq<'_, B>) -> PgResu
 }
 
 /// Fetches the view rows selected by an `UPDATE`/`DELETE` predicate.
-pub(super) async fn fetch_rows<B: KvClient>(
+pub(super) async fn fetch_rows<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   catalog: &Rc<EmbedCatalog>,
   relation_sql: &str,
@@ -97,7 +97,7 @@ pub(super) async fn fetch_rows<B: KvClient>(
 }
 
 /// Evaluates every `VALUES` cell before row construction.
-pub(super) fn eval_values<B: KvClient>(
+pub(super) fn eval_values<B: KvStore + Clone + 'static>(
   parsed: &Parsed<'_>,
   sql: &str,
   meta: &TableMeta,

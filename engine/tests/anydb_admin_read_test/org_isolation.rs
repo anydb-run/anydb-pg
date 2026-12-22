@@ -4,7 +4,7 @@ use super::*;
 fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let pg_cfg = AnyDbConfig::default();
     let sys_cfg = AnyDbConfig {
       keyspace: String::from("anydb_sys"),
@@ -12,9 +12,11 @@ fn anydb_schema_reads_enforce_platform_org_isolation_and_user_denial() -> TestRe
     };
     let pg_ks = support::resolve_keyspace(&cluster, &pg_cfg)?;
     let sys_ks = support::resolve_keyspace(&cluster, &sys_cfg)?;
-    let pg_client = MockTiKvClient::new(cluster.clone(), pg_ks);
-    let sys_client = MockTiKvClient::new(cluster, sys_ks);
-    let engine = Rc::new(EngineCtx::from_backends(pg_client, sys_client, &pg_cfg)?);
+    let pg_client = cluster.scoped(pg_ks.clone());
+    let sys_client = cluster.scoped(sys_ks.clone());
+    let engine = Rc::new(EngineCtx::from_backends_with_keyspace(
+      pg_client, pg_ks, sys_client, sys_ks, &pg_cfg,
+    )?);
 
     // 1. Seed platform org with ClusterSuperuser session.
     let (plat_org, plat_db, plat_root) = engine

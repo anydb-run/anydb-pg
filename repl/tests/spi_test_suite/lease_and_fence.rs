@@ -221,7 +221,7 @@ fn dropped_sink_preserves_advanced_confirmed_position() {
   backend.set_tso(1_000);
   let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
   let key = row_key();
-  let aad = anydb_store::RowKeyAad::new(anydb_base::KeyspaceId::new(3).expect("ks"), &key);
+  let aad = anydb_tuple::RowKeyAad::new(anydb_base::KeyspaceId::new(3).expect("ks"), &key);
   let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0, aad).expect("encode row");
   let abort = AbortSource::new().token();
   let mut last_lsn = 0;
@@ -279,7 +279,7 @@ fn cancelled_resumed_transaction_never_fabricates_a_commit() {
   backend.seed_slot(&slot);
   let mut sink = PgReplSink::new(backend, config(), slot, setup());
   let key = row_key();
-  let aad = anydb_store::RowKeyAad::new(anydb_base::KeyspaceId::new(3).expect("ks"), &key);
+  let aad = anydb_tuple::RowKeyAad::new(anydb_base::KeyspaceId::new(3).expect("ks"), &key);
   let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0, aad).expect("encode row");
   let mutation = LogicalMutation {
     key: &key,

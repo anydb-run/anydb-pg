@@ -12,7 +12,7 @@ use anydb_catalog::{
   CatalogNameKind, MetaKind, MetaObject, TableExt, TableMeta, meta_name_key, meta_object_key,
   obj_key,
 };
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
@@ -34,7 +34,7 @@ fn put_str(w: &mut Vec<u8>, s: &str) -> Result<(), Box<dyn error::Error>> {
 }
 
 async fn exec(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   text: &str,
 ) -> Result<(), Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -53,7 +53,7 @@ struct ExtensionSpec<'a> {
 }
 
 async fn put_extension(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org_id: anydb_base::OrgId,
   db_id: anydb_base::DatabaseId,
   spec: ExtensionSpec<'_>,

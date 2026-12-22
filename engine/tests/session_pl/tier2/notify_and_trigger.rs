@@ -2,7 +2,7 @@ use super::*;
 
 #[test]
 fn notification_reaches_the_issuing_session_with_its_backend_pid() -> TestResult {
-  let tier2 = Tier2State::<MockTiKvClient>::new();
+  let tier2 = Tier2State::<ScopedMemKvStore>::new();
   let session = tier2.new_session();
   let channel = "self_events";
   let org = OrgId::new(1);
@@ -127,7 +127,7 @@ fn dropping_a_session_releases_its_tier2_state() -> TestResult {
 
 #[test]
 fn partition_invalidation_drops_affected_scheme() -> TestResult {
-  let state = Tier2State::<MockTiKvClient>::new();
+  let state = Tier2State::<ScopedMemKvStore>::new();
   let org_id = OrgId::new(1);
   let db_id = DatabaseId::new(2);
   let root = PartitionRoot {

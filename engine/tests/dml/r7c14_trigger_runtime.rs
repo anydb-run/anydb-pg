@@ -4,6 +4,7 @@
 use std::{error, future::Future, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -36,7 +37,7 @@ where
 
 async fn open_session(
   tag: &str,
-) -> Result<EmbedSqlSession<anydb_kv_mock::MockTiKvClient>, Box<dyn error::Error>> {
+) -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (org, db, role) = engine
     .seed(
@@ -272,7 +273,7 @@ fn update_of_column_filter_and_replication_role_filter() -> TestResult {
 }
 
 async fn err_sqlstate(
-  session: &mut EmbedSqlSession<anydb_kv_mock::MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   match try_exec(session, sql).await {

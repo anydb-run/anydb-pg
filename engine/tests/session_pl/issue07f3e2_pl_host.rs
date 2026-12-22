@@ -9,7 +9,7 @@
 use std::rc::Rc;
 
 use anydb_base::{Oid, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -24,9 +24,9 @@ use crate::{auth, pl_sql, support};
 type TestResult = Result<(), String>;
 
 struct Fixture {
-  engine: Rc<EngineCtx<MockTiKvClient>>,
-  auth: PgOrgAuth<MockTiKvClient>,
-  admin: EmbedSqlSession<MockTiKvClient>,
+  engine: Rc<EngineCtx<ScopedMemKvStore>>,
+  auth: PgOrgAuth<ScopedMemKvStore>,
+  admin: EmbedSqlSession<ScopedMemKvStore>,
   db_id: anydb_base::DatabaseId,
   org_id: anydb_base::OrgId,
 }
@@ -521,7 +521,7 @@ fn pl_host_update_generated_always_rejects_and_recomputes() -> TestResult {
 }
 
 async fn ext_rowset(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql_text: &str,
   param_oid_li: &[Oid],
   param_fmt_li: &[FormatCode],

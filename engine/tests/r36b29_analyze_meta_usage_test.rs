@@ -2,24 +2,25 @@
 
 use std::{error, rc::Rc};
 
+#[path = "support/probe_store.rs"]
+mod probe_store;
 #[path = "support/mod.rs"]
 mod support;
 
 use anydb_base::{MetaUsageDelta, TimeoutBudget, TimeoutCeiling, now_ms};
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvErr;
+use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
 use anydb_usage::{HOUR_MS, channel_pair};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
-use support::SimEngine;
+use probe_store::{ProbeFault, ProbeStore};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn exec_ok(
-  session: &mut EmbedSqlSession<anydb_kv_mock::MockTiKvClient>,
-  sql: &str,
-) -> TestResult {
+async fn exec_ok(session: &mut EmbedSqlSession<ProbeStore>, sql: &str) -> TestResult {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -32,7 +33,11 @@ async fn exec_ok(
 fn analyze_merges_metadata_only_after_commit() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let engine = support::mock_engine(&AnyDbConfig::default())?;
+    let cfg = AnyDbConfig::default();
+    let cluster = MockKvCluster::new();
+    let codec = support::resolve_keyspace(&cluster, &cfg)?;
+    let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+    let engine = EngineCtx::from_backend_with_keyspace(store, codec, &cfg)?;
     let (sender, receiver) = channel_pair(64);
     engine.set_usage_sink(sender.sink());
     let mut collector = receiver.into_collector(1);
@@ -53,8 +58,7 @@ fn analyze_merges_metadata_only_after_commit() -> TestResult {
     let key = (org_id, db_id, now_ms() / HOUR_MS);
     let before = collector.meta_batch().get(key).unwrap_or_default();
 
-    let cluster = engine.sim_cluster().ok_or("missing simulator cluster")?;
-    cluster.inject_prewrite_conflict();
+    metric.push_fault(ProbeFault::CommitErr(KvErr::Conflict));
     let abort = AbortSource::new();
     let result = session
       .execute_simple("ANALYZE t", TimeoutBudget::empty(), &abort.token())

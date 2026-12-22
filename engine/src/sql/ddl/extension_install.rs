@@ -1,6 +1,6 @@
 //! Extension install, update and ALTER EXTENSION execution.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 #[cfg(feature = "pg_abi")]
 use super::{
@@ -22,7 +22,7 @@ use super::{
 /// failure of the same native install undoes it before it can leak a
 /// script-declared type.
 #[cfg(feature = "pg_abi")]
-pub(super) fn register_script_type_li<B: KvClient>(
+pub(super) fn register_script_type_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   scope: PluginScope,
   plugin_txn: &Rc<RefCell<PluginTxnState>>,
@@ -55,7 +55,7 @@ pub(super) fn register_script_type_li<B: KvClient>(
 }
 
 #[cfg(feature = "pg_abi")]
-pub(super) struct ExtNameReq<'a, B: KvClient> {
+pub(super) struct ExtNameReq<'a, B: KvStore + Clone + 'static> {
   pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
   pub(super) txn: Option<Rc<Mutex<SqlTxn<B>>>>,
@@ -69,7 +69,7 @@ pub(super) struct ExtNameReq<'a, B: KvClient> {
 }
 
 #[cfg(feature = "pg_abi")]
-pub(super) async fn install_named_extension<B: KvClient>(req: ExtNameReq<'_, B>) -> PgResult<()> {
+pub(super) async fn install_named_extension<B: KvStore + Clone + 'static>(req: ExtNameReq<'_, B>) -> PgResult<()> {
   let ExtNameReq {
     engine,
     auth,
@@ -216,7 +216,7 @@ pub(super) async fn install_named_extension<B: KvClient>(req: ExtNameReq<'_, B>)
 }
 
 #[cfg(feature = "pg_abi")]
-pub(super) async fn run_extension_script_li<B: KvClient>(
+pub(super) async fn run_extension_script_li<B: KvStore + Clone + 'static>(
   plugin: PluginDdl<'_, B>,
   txn: Option<Rc<Mutex<SqlTxn<B>>>>,
   catalog: &EmbedCatalog,
@@ -249,7 +249,7 @@ pub(super) async fn run_extension_script_li<B: KvClient>(
   Ok(())
 }
 
-pub(super) struct ExtAlterReq<'a, B: KvClient> {
+pub(super) struct ExtAlterReq<'a, B: KvStore + Clone + 'static> {
   pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
   pub(super) txn: Option<Rc<Mutex<SqlTxn<B>>>>,
@@ -268,7 +268,7 @@ pub(super) struct ExtAlterReq<'a, B: KvClient> {
 /// extension locally still observes it through a live catalog scan. The found
 /// row is cached in `plugin_host` so the later persist step moves the existing
 /// object instead of allocating a second one.
-pub(super) async fn db_extension_record<B: KvClient>(
+pub(super) async fn db_extension_record<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   name: &str,
@@ -306,7 +306,7 @@ pub(super) fn extension_missing(name: &str) -> PgDiag {
   )
 }
 
-pub(super) async fn exec_alter_extension<B: KvClient>(args: ExtAlterReq<'_, B>) -> PgResult<()> {
+pub(super) async fn exec_alter_extension<B: KvStore + Clone + 'static>(args: ExtAlterReq<'_, B>) -> PgResult<()> {
   let ExtAlterReq {
     engine,
     auth,

@@ -13,7 +13,7 @@ use anydb_engine_spi::{
   DehydratedOverlay, EngineAuthSpi, EngineLoginReq, HandshakeOutcome, IdleParkReq, IdleSessionSpi,
   IdleTls, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
 };
-use anydb_net::{CoreCfg, CoreHook, CoreServer, ListenerCfg, NetListener, Shutdown};
+use anydb_net::{CoreHook, CoreServer, NetListener, Shutdown};
 use anydb_pg_proto::{
   BeMessage, BindMessage, BindReq, CopyOutStep, DataRowFieldList, DescribeMessage, ExecOutput,
   ExecuteMessage, FeMessage, FieldDescription, FormatCode, GucDelta, NotificationItem,
@@ -21,14 +21,12 @@ use anydb_pg_proto::{
   StmtDescription, TransactionStatus,
 };
 use anydb_pg_server::{ActiveSession, Incoming, PrepTable, prep_upsert};
-use hio::{
-  buf::{AsyncReadRent, WriteRentExt},
-  current_net_core, select,
-  sync::{AbortSource, AbortToken},
-  tcp::TcpStream,
-  time::{sleep, timeout},
-  try_join,
-};
+use hio::{current_net_core, select, tcp::TcpStream, try_join};
+use hio_buf::WriteRentExt;
+use hio_conn::{CoreCfg, ListenerCfg};
+use hio_exec::{sleep, timeout};
+use hio_sync::{AbortSource, AbortToken};
+use hio_trait::AsyncReadRent;
 
 use crate::support;
 

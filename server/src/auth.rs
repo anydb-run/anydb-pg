@@ -8,7 +8,8 @@
 use core::str::from_utf8;
 use std::borrow::Cow;
 
-use anydb_pg_err::{PgDiag, SQLSTATE_INVALID_PASSWORD};
+use anydb_base::PgDiag;
+use anydb_pg_err::SQLSTATE_INVALID_PASSWORD;
 use anydb_pg_net::Conn;
 use anydb_pg_proto::{
   AuthKind, BeMessage, FeMessage, SCRAM_METHOD_LI, SCRAM_SHA_256, ServerExchange, ServerSecret,

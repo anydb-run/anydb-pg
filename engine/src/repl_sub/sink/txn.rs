@@ -1,25 +1,20 @@
 //! Inbound transaction lifecycle, staged HNSW/GIN writes, triggers and savepoints.
 
-use anydb_base::{LeaseOwnerId, TimeoutBudget, now_ms};
+use anydb_base::{LeaseOwnerId, LockStrength, LockWait, TimeoutBudget, now_ms};
 use anydb_catalog::{SubLease, sub_lease_key};
-use anydb_kv::{KvClient, KvError};
-use anydb_kv_proto::kvrpcpb::Assertion;
+use anydb_kv_spi::{KvErr, KvStore};
 use anydb_store::Error as StoreError;
-use hio::sync::Mutex;
+use hio_sync::Mutex;
 use log::warn;
 
 use super::{
   CopyCommitTarget, EmbedInboundSink, EngineCtx, GinDocAllocator, GinOp, GinWriteCtx, Handle,
-  PendingCommit, Rc, ReplError, ReplResult, SessionIdentity, SqlTxn, SqlTxnCfg, TiKvGinStore,
-  Tier2State, copy_cursor_key,
-  pending::PendingResolution,
-  tso_physical_ms,
+  KvGinStore, PendingCommit, Rc, ReplError, ReplResult, SessionIdentity, SqlTxn, SqlTxnCfg,
+  Tier2State, copy_cursor_key, pending::PendingResolution, pending_ack_key, tso_physical_ms,
 };
 use crate::{
   engine::SubscriptionSyncState,
-  sql::dml_host::{
-    HnswRowStage, HnswUsageCtx, ReplTriggerRunner, flush_hnsw,
-  },
+  sql::dml_host::{HnswRowStage, HnswUsageCtx, ReplTriggerRunner, flush_hnsw},
 };
 
 /// Savepoint name covering one replicated row's staged index mutations.
@@ -29,26 +24,20 @@ const ROW_SAVEPOINT: &str = "repl_row";
 fn commit_outcome_unknown(err: &StoreError) -> bool {
   matches!(
     err,
-    StoreError::Kv(
-      KvError::Timeout(_)
-        | KvError::Undetermined
-        | KvError::RegionError(_)
-        | KvError::Grpc(_)
-        | KvError::Flow(_)
-        | KvError::Base(_),
-    ) | StoreError::Timeout(_)
+    StoreError::Kv(KvErr::LockTimeout | KvErr::Unavailable(_) | KvErr::Internal(_))
+      | StoreError::Timeout(_)
       | StoreError::Base(_)
   )
 }
 
 /// Persistent trigger capability attached to one inbound sink.
-pub(super) struct TriggerCfg<B: KvClient> {
+pub(super) struct TriggerCfg<B: KvStore + Clone + 'static> {
   pub(super) engine: Rc<EngineCtx<B>>,
   pub(super) auth: SessionIdentity,
   pub(super) session_id: u64,
 }
 
-impl<B: KvClient> EmbedInboundSink<B> {
+impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
   /// HNSW registry consulted for staged row mutations.
   fn hnsw_tier2(&self) -> &Tier2State<B> {
     match &self.trigger_cfg {
@@ -125,11 +114,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
       return Ok(());
     }
     let txn_rc = self.ensure_txn_rc().await?;
-    let ts = self
-      .backend
-      .tso()
-      .await
-      .map_err(|err| ReplError::Backend(err.to_string()))?;
     let mut table_id_li = Vec::new();
     for op in &op_li {
       let table_id = match op {
@@ -140,6 +124,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       }
     }
     let mut txn = txn_rc.lock().await;
+    let ts = txn.start_ts();
     if let Some(cfg) = &self.trigger_cfg {
       for table_id in table_id_li {
         cfg.engine.track_gin_sidecars(&mut txn, table_id);
@@ -153,7 +138,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       ..
     } = self;
     let budget = txn.budget();
-    let mut store = TiKvGinStore::new(&mut *txn);
+    let mut store = KvGinStore::new(&mut *txn);
     let alloc = GinDocAllocator::new(auto_id.as_ref());
     let ctx = GinWriteCtx {
       org_id: *org_id,
@@ -266,6 +251,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
     self.trigger = None;
     self.hnsw_pending.borrow_mut().clear();
     self.clear_copy_pending();
+    self.hydrate_copy_cursor().await?;
     let mut txn = self.begin_txn(txn_source).await?;
     if let Some(ctx) = self.sub_sync.as_ref() {
       // The subscription sync row is the fixed primary lock of every inbound
@@ -300,7 +286,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
     let res: ReplResult<()> = async {
       let mut txn = txn_rc.lock().await;
       let raw = txn
-        .get(&lease_key)
+        .get_for_update(&lease_key, LockStrength::Update, LockWait::Block)
         .await
         .map_err(|err| ReplError::Backend(err.to_string()))?;
       let Some(raw) = raw else {
@@ -316,9 +302,6 @@ impl<B: KvClient> EmbedInboundSink<B> {
           "subscription owner lease no longer belongs to this worker",
         )));
       }
-      txn
-        .lock_with_assertion(&lease_key, Assertion::Exist)
-        .map_err(|err| ReplError::Backend(err.to_string()))?;
       Ok(())
     }
     .await;
@@ -356,7 +339,10 @@ impl<B: KvClient> EmbedInboundSink<B> {
         ctx.state.applied_lsn = ctx.state.applied_lsn.max(end_lsn);
         let key = ctx.key.clone();
         let encoded = ctx.state.encode();
-        txn.put(&key, &encoded)
+        let ack_key = pending_ack_key(&key);
+        txn
+          .put(&key, &encoded)
+          .and_then(|()| txn.put(&ack_key, &start_ts.to_be_bytes()))
       } else {
         Ok(())
       };
@@ -450,16 +436,14 @@ impl<B: KvClient> EmbedInboundSink<B> {
             // pinned until the durable sync row proves its decision.
             self.active_txn = Some(Rc::clone(&txn_rc));
             drop(txn_rc);
-            let recovery_persisted = match self
-              .persist_pending_recovery(pending_usage, had_hnsw)
-              .await
-            {
-              Ok(persisted) => persisted,
-              Err(persist_err) => {
-                warn!("subscription pending recovery persist failed: {persist_err}");
-                false
-              }
-            };
+            let recovery_persisted =
+              match self.persist_pending_recovery(pending_usage, had_hnsw).await {
+                Ok(persisted) => persisted,
+                Err(persist_err) => {
+                  warn!("subscription pending recovery persist failed: {persist_err}");
+                  false
+                }
+              };
             match self.try_resolve_pending_commit_detail().await {
               Ok((PendingResolution::Committed, recovery_applied)) => {
                 if !(recovery_persisted && recovery_applied) {

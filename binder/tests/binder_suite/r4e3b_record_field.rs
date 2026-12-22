@@ -7,13 +7,13 @@ use anydb_base::{
   TableId,
 };
 use anydb_catalog::{DatabaseMeta, EnumTypeMeta};
+use anydb_engine_spi::{PluginFuncDef, PluginFuncHandler, PluginHost, PluginVolatility};
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   CatalogView, Error, PlanIr, SchemaMeta, SchemaSnapshot, SequenceMeta, TableSnapshot, ViewMeta,
   ir::RECORD_FIELD_FUNC,
 };
-use anydb_plugin_spi::{PluginFuncDef, PluginFuncHandler, PluginHost, PluginVolatility};
 
 use crate::support::{ctx, role};
 
@@ -22,7 +22,7 @@ fn record_srf() -> PluginFuncDef {
   fn empty(
     _arg_li: &[OwnedDatum],
     _host: &mut dyn PluginHost,
-  ) -> anydb_plugin_spi::Result<Vec<Vec<OwnedDatum>>> {
+  ) -> anydb_engine_spi::Result<Vec<Vec<OwnedDatum>>> {
     Ok(Vec::new())
   }
   PluginFuncDef {
@@ -115,11 +115,11 @@ impl CatalogView for SrfCatalog {
     symbol: &str,
     left_ty: Option<SqlType>,
     right_ty: SqlType,
-  ) -> Option<anydb_plugin_spi::PluginOpDef> {
+  ) -> Option<anydb_engine_spi::PluginOpDef> {
     CatalogView::plugin_op(&self.inner, symbol, left_ty, right_ty)
   }
 
-  fn plugin_type(&self, name: &str) -> Option<anydb_plugin_spi::PluginTypeDef> {
+  fn plugin_type(&self, name: &str) -> Option<anydb_engine_spi::PluginTypeDef> {
     CatalogView::plugin_type(&self.inner, name)
   }
 }

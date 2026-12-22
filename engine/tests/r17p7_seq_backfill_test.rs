@@ -5,13 +5,17 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvErr;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use probe_store::{ProbeFault, ProbeMetric, ProbeStore};
 
+#[path = "support/probe_store.rs"]
+mod probe_store;
 mod support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -19,28 +23,28 @@ type RowList = Vec<Vec<Option<Vec<u8>>>>;
 
 async fn new_session() -> Result<
   (
-    MockCluster,
-    Rc<EngineCtx<MockTiKvClient>>,
-    EmbedSqlSession<MockTiKvClient>,
+    Rc<ProbeMetric>,
+    Rc<EngineCtx<ProbeStore>>,
+    EmbedSqlSession<ProbeStore>,
   ),
   Box<dyn error::Error>,
 > {
-  let cluster = MockCluster::new();
+  let cluster = MockKvCluster::new();
   let cfg = AnyDbConfig::default();
   let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
-  let engine = Rc::new(EngineCtx::from_backend(
-    MockTiKvClient::new(cluster.clone(), keyspace),
-    &cfg,
+  let (store, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
+  let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+    store, keyspace, &cfg,
   )?);
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
   let auth = auth_lookup(org, database, role).identity.clone();
-  Ok((cluster, engine.clone(), EmbedSqlSession::new(engine, auth)))
+  Ok((metric, engine.clone(), EmbedSqlSession::new(engine, auth)))
 }
 
 async fn exec_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ProbeStore>,
   text: &str,
 ) -> Result<RowList, Box<PgDiag>> {
   let abort = AbortSource::new();
@@ -59,7 +63,7 @@ async fn exec_sql(
 }
 
 async fn run_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ProbeStore>,
   text: &str,
 ) -> Result<RowList, Box<dyn error::Error>> {
   exec_sql(session, text)
@@ -75,7 +79,7 @@ fn cell_text(row: &[Option<Vec<u8>>], col: usize) -> Option<String> {
 }
 
 async fn insert_ids(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ProbeStore>,
   table: &str,
   count: usize,
 ) -> TestResult {
@@ -101,12 +105,12 @@ async fn insert_ids(
 fn r17p7_no_prescan_across_page_boundaries_and_bounded_queue() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (cluster, _engine, mut session) = new_session().await?;
+    let (metric, _engine, mut session) = new_session().await?;
 
     // Expected scan count equals only the backfill page scans (no count_table_rows
     // pass). A full page of 1024 issues one trailing empty page scan.
     for (row_cnt, expected_scans) in [
-      (0_usize, 1_u64),
+      (0_usize, 1_usize),
       (1, 1),
       (1_023, 1),
       (1_024, 2),
@@ -123,15 +127,15 @@ fn r17p7_no_prescan_across_page_boundaries_and_bounded_queue() -> TestResult {
       insert_ids(&mut session, &tbl, row_cnt).await?;
       run_sql(&mut session, &format!("CREATE SEQUENCE {seq} START 1")).await?;
 
-      let scans_before = cluster.internal_ddl_scan_cnt();
-      let limits_before = cluster.scan_limit_li().len();
+      let scans_before = metric.base_scan_cnt.get();
+      let limits_before = metric.base_scan_limit_li.borrow().len();
       run_sql(
         &mut session,
         &format!("ALTER TABLE {tbl} ADD COLUMN v int DEFAULT nextval('{seq}')"),
       )
       .await?;
-      let scan_delta = cluster.internal_ddl_scan_cnt() - scans_before;
-      let new_limits = &cluster.scan_limit_li()[limits_before..];
+      let scan_delta = metric.base_scan_cnt.get() - scans_before;
+      let new_limits = metric.base_scan_limit_li.borrow()[limits_before..].to_vec();
       assert_eq!(
         scan_delta, expected_scans,
         "row_cnt={row_cnt} scan_limits={new_limits:?}"
@@ -166,7 +170,7 @@ fn r17p7_no_prescan_across_page_boundaries_and_bounded_queue() -> TestResult {
     run_sql(&mut session, "CREATE TABLE p7_cf (id int PRIMARY KEY)").await?;
     insert_ids(&mut session, "p7_cf", 5).await?;
     run_sql(&mut session, "CREATE SEQUENCE p7_cf_s START 100").await?;
-    cluster.inject_prewrite_conflict();
+    metric.push_fault(ProbeFault::CommitErr(KvErr::Conflict));
     run_sql(
       &mut session,
       "ALTER TABLE p7_cf ADD COLUMN v int DEFAULT nextval('p7_cf_s')",

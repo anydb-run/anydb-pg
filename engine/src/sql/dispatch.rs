@@ -12,7 +12,7 @@ mod ctas;
 mod locked;
 mod prepare;
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Releases the autocommit statement's durable table locks on every exit
   /// path, preserving the statement outcome when release also fails.
   async fn finish_statement_locks(

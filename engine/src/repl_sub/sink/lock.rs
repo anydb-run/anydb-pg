@@ -36,7 +36,7 @@ struct TargetLookup<'a> {
   leaf_li: Option<&'a [(TableMeta, TableStore)]>,
 }
 
-impl<B: KvClient> EmbedInboundSink<B> {
+impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
   /// Scans one store for the row whose replica-identity columns match `row`.
   pub(super) async fn find_identity_row(
     &mut self,
@@ -92,7 +92,7 @@ impl<B: KvClient> EmbedInboundSink<B> {
       .decode(
         &raw,
         &store.full_projection(),
-        anydb_store::RowKeyAad::new(keyspace_id, &key),
+        anydb_tuple::RowKeyAad::new(keyspace_id, &key),
       )
       .map_err(|err| ReplError::Hook(err.to_string()))?;
     Ok(Some(LockedOldRow {

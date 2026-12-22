@@ -176,7 +176,7 @@ pub(super) fn changed_col_li(
   out
 }
 
-impl<B: KvClient> EmbedInboundSink<B> {
+impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
   /// Resolves the non-empty replica-identity column indices of a relation.
   fn identity_index_li(relation: &InboundRelation) -> ReplResult<Vec<usize>> {
     let key_index_li = relation.key_index_li();

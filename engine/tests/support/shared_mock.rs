@@ -1,91 +1,93 @@
-//! Thread-safe forwarding client used by cross-thread table-lock regression tests.
+//! Thread-safe forwarding store used by cross-thread table-lock regression tests.
 //!
-//! [`MockTiKvClient`] is a single-core handle built on `Rc<RefCell<_>>`, while
+//! [`ScopedMemKvStore`] is a single-core handle built on `Rc<RefCell<_>>`, while
 //! production runs one engine per pinned worker thread. This wrapper keeps the
-//! mock client in a capacity-1 handoff channel so independent OS threads can
-//! take exclusive ownership of it, share the same durable storage, and pause or
-//! fail selected KV calls to make cross-thread interleavings deterministic.
+//! scoped store and open transactions in a capacity-1 handoff channel so independent
+//! OS threads can take exclusive ownership of them, share the same durable storage,
+//! and pause or fail selected KV calls to make cross-thread interleavings deterministic.
 
 use std::{
   cell::RefCell,
-  ops::Deref,
-  rc::Rc,
+  ops::{Deref, DerefMut},
   time::{Duration, Instant},
 };
 
-use anydb_base::{AdaptiveWindow, TimeoutBudget, WindowCfg};
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvError, KvIdentity, KvResult,
-  Route, ScanLockReq, ScanLockResp, ScanReq, TxnHeartbeatHub,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
+use anydb_base::KeyspaceCodec;
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
+use anydb_kv_spi::{
+  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  WriteCond, WriteItem,
 };
-use anydb_kv_mock::MockTiKvClient;
-use hio::chan::{MRx, MTx, mpmc};
+use hio_chan::{MRx, MTx, mpmc};
+use hio_exec::sleep;
+use hlc_clock::HlcTs;
+use ihash::{HashMap, HashMapExt};
 
-/// Per-thread heartbeat hub type of the forwarding client.
-type Hub = Rc<TxnHeartbeatHub<SharedMockClient>>;
-/// Per-store adaptive window cache entry keyed by store id.
-type WindowEntry = (u64, Rc<AdaptiveWindow>);
+/// Capacity-1 blocking sender holding the mock store state token.
+type TokenTx = MTx<mpmc::Ring<SendState>>;
+/// Capacity-1 blocking receiver holding the mock store state token.
+type TokenRx = MRx<mpmc::Ring<SendState>>;
 
-/// Capacity-1 blocking sender holding the mock client token.
-type TokenTx = MTx<mpmc::Ring<SendMock>>;
-/// Capacity-1 blocking receiver holding the mock client token.
-type TokenRx = MRx<mpmc::Ring<SendMock>>;
-
-/// Mock client moved across threads as an exclusive handoff token.
-struct SendMock(MockTiKvClient);
-
-// SAFETY: the mock client is created with one token and only ever crosses
-// threads as the sole element of the capacity-1 channel; a blocking receive
-// grants one thread exclusive ownership until the guard sends it back.
-unsafe impl Send for SendMock {}
-
-/// Exclusive ownership guard of the shared mock client.
-struct ClientGuard<'a> {
-  /// Channel sender used to return the token.
-  tx: &'a TokenTx,
-  /// Owned mock client token.
-  client: Option<SendMock>,
+/// Scoped mock store and open transactions moved across threads as an exclusive token.
+struct SendState {
+  store: ScopedMemKvStore,
+  txns: HashMap<u64, ScopedMemKvTxn>,
+  next_id: u64,
+  ts_offset_ms: u64,
+  scan_limit_li: Vec<u32>,
+  scan_call_cnt: u64,
+  commit_call_cnt: u64,
 }
 
-impl Deref for ClientGuard<'_> {
-  type Target = MockTiKvClient;
+// SAFETY: the state bundle is created with one token and only ever crosses
+// threads as the sole element of the capacity-1 channel; a blocking receive
+// grants one thread exclusive ownership until the guard sends it back.
+unsafe impl Send for SendState {}
 
-  fn deref(&self) -> &MockTiKvClient {
-    &self.client.as_ref().expect("mock client token held").0
+/// Exclusive ownership guard of the shared mock store state.
+struct StateGuard<'a> {
+  tx: &'a TokenTx,
+  state: Option<SendState>,
+}
+
+impl Deref for StateGuard<'_> {
+  type Target = SendState;
+
+  fn deref(&self) -> &SendState {
+    self.state.as_ref().expect("shared mock state token held")
   }
 }
 
-impl Drop for ClientGuard<'_> {
+impl DerefMut for StateGuard<'_> {
+  fn deref_mut(&mut self) -> &mut SendState {
+    self.state.as_mut().expect("shared mock state token held")
+  }
+}
+
+impl Drop for StateGuard<'_> {
   fn drop(&mut self) {
-    if let Some(client) = self.client.take() {
-      let _ = self.tx.send(client);
+    if let Some(state) = self.state.take() {
+      let _ = self.tx.send(state);
     }
   }
 }
 
-/// KV call that a test can gate or fail on one thread.
+/// KV operation point that a test can gate or fail on one thread.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum GatePoint {
-  /// Two-phase-commit prewrite.
+  /// Transaction prewrite phase (checked at commit).
   Prewrite,
-  /// Two-phase-commit commit.
+  /// Transaction commit phase.
   Commit,
   /// Range scan.
   Scan,
-  /// Coprocessor dispatch.
+  /// Legacy scan hook alias.
   Coprocessor,
 }
 
 /// Handle of one armed gate.
 pub struct GateHandle {
-  /// Signalled once the gated thread entered the call.
   entered_rx: MRx<mpmc::Ring<()>>,
-  /// Signalled by the controller to release the gated thread.
   release_tx: MTx<mpmc::Ring<()>>,
 }
 
@@ -103,73 +105,42 @@ impl GateHandle {
 
 /// One armed gate bound to the current thread and call point.
 struct GateEntry {
-  /// Call point that pauses.
   point: GatePoint,
-  /// Remaining matching calls to skip before pausing.
   skip: usize,
-  /// Signalled when the gated thread enters the call.
   entered_tx: MTx<mpmc::Ring<()>>,
-  /// Waited on until the controller releases the gate.
   release_rx: MRx<mpmc::Ring<()>>,
 }
 
 thread_local! {
-  /// Currently armed gate of the calling thread.
   static GATE: RefCell<Option<GateEntry>> = const { RefCell::new(None) };
-  /// One-shot failures armed on the calling thread.
   static FAULTS: RefCell<Vec<GatePoint>> = const { RefCell::new(Vec::new()) };
-  /// Per-thread heartbeat hubs of this forwarding client.
-  static HUB: RefCell<Option<Hub>> = const { RefCell::new(None) };
-  /// Per-thread adaptive windows of this forwarding client.
-  static WINDOW_LI: RefCell<Vec<WindowEntry>> = const { RefCell::new(Vec::new()) };
 }
 
-/// Cloneable thread-safe client over one shared simulator cluster.
+/// Cloneable thread-safe [`KvStore`] over one shared simulator cluster.
+#[derive(Clone)]
 pub struct SharedMockClient {
-  /// Keyspace handle returned through [`KvIdentity`].
-  keyspace: KeyspaceCodec,
-  /// Cluster id cached for [`KvIdentity`].
-  cluster_id: u64,
-  /// Sender returning the exclusive client token.
-  client_tx: TokenTx,
-  /// Receiver acquiring the exclusive client token.
-  client_rx: TokenRx,
+  state_tx: TokenTx,
+  state_rx: TokenRx,
 }
-
-impl Clone for SharedMockClient {
-  fn clone(&self) -> Self {
-    Self {
-      keyspace: KeyspaceCodec::new(self.keyspace.id(), self.keyspace.name()),
-      cluster_id: self.cluster_id,
-      client_tx: self.client_tx.clone(),
-      client_rx: self.client_rx.clone(),
-    }
-  }
-}
-
-// SAFETY: every clone rebuilds its own non-atomic `KeyspaceCodec` handle on the
-// cloning thread, while the shared mock client is only owned by one thread at a
-// time through the capacity-1 handoff channel.
-unsafe impl Send for SharedMockClient {}
-// SAFETY: the handoff channel endpoints are thread-safe and cloneable, and the
-// mock client token is never shared between threads.
-unsafe impl Sync for SharedMockClient {}
 
 impl SharedMockClient {
-  /// Binds a forwarding client to one shared simulator cluster and keyspace.
-  pub fn new(cluster: anydb_kv_mock::MockCluster, keyspace: KeyspaceCodec) -> Self {
-    let cluster_id = cluster.cluster_id();
-    let client = MockTiKvClient::new(cluster, keyspace.clone());
-    let (client_tx, client_rx) = mpmc::bounded_block::<SendMock>(1);
-    if client_tx.send(SendMock(client)).is_err() {
-      panic!("shared mock token channel must accept the initial client");
+  /// Binds a forwarding store to one shared simulator cluster and keyspace.
+  pub fn new(cluster: MockKvCluster, keyspace: KeyspaceCodec) -> Self {
+    let store = cluster.scoped(keyspace);
+    let (state_tx, state_rx) = mpmc::bounded_block::<SendState>(1);
+    let init = SendState {
+      store,
+      txns: HashMap::new(),
+      next_id: 1,
+      ts_offset_ms: 0,
+      scan_limit_li: Vec::new(),
+      scan_call_cnt: 0,
+      commit_call_cnt: 0,
+    };
+    if state_tx.send(init).is_err() {
+      panic!("shared mock token channel must accept the initial store");
     }
-    Self {
-      keyspace,
-      cluster_id,
-      client_tx,
-      client_rx,
-    }
+    Self { state_tx, state_rx }
   }
 
   /// Arms a gate on the current thread for the next matching `point` call.
@@ -195,6 +166,32 @@ impl SharedMockClient {
     FAULTS.with(|cell| cell.borrow_mut().push(point));
   }
 
+  /// Returns recorded scan page limits since the last clear.
+  pub fn scan_limit_li(&self) -> Vec<u32> {
+    self.lock_state().scan_limit_li.clone()
+  }
+
+  /// Clears recorded scan page limits.
+  pub fn clear_scan_limit_li(&self) {
+    self.lock_state().scan_limit_li.clear();
+  }
+
+  /// Advances the simulated physical clock for subsequent transactions and TSO reads.
+  pub fn advance_physical_ms(&self, delta_ms: u64) {
+    let mut guard = self.lock_state();
+    guard.ts_offset_ms = guard.ts_offset_ms.saturating_add(delta_ms);
+  }
+
+  /// Number of committed write transactions observed by this shared store.
+  pub fn commit_call_cnt(&self) -> u64 {
+    self.lock_state().commit_call_cnt
+  }
+
+  /// Number of range scan calls observed by this shared store.
+  pub fn scan_call_cnt(&self) -> u64 {
+    self.lock_state().scan_call_cnt
+  }
+
   /// Consumes a fault or pauses at a gate matching `point` on this thread.
   fn hit_hook(&self, point: GatePoint) -> KvResult<()> {
     let fault = FAULTS.with(|cell| {
@@ -207,7 +204,7 @@ impl SharedMockClient {
       }
     });
     if fault {
-      return Err(KvError::RegionError("injected table-lock failure"));
+      return Err(KvErr::Unavailable("injected table-lock failure".into()));
     }
     let wait = GATE.with(|cell| {
       let mut slot = cell.borrow_mut();
@@ -232,212 +229,265 @@ impl SharedMockClient {
     Ok(())
   }
 
-  /// Acquires exclusive ownership of the shared mock client.
-  fn lock_client(&self) -> ClientGuard<'_> {
-    let client = self
-      .client_rx
+  /// Acquires exclusive ownership of the shared mock store state.
+  fn lock_state(&self) -> StateGuard<'_> {
+    let state = self
+      .state_rx
       .recv_timeout(Duration::from_secs(30))
-      .expect("shared mock client token timed out");
-    ClientGuard {
-      tx: &self.client_tx,
-      client: Some(client),
+      .expect("shared mock state token timed out");
+    StateGuard {
+      tx: &self.state_tx,
+      state: Some(state),
     }
   }
 }
 
-impl KvIdentity for SharedMockClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    &self.keyspace
-  }
+/// Active transaction handle managed inside [`SharedMockClient`].
+pub struct SharedMockTxn {
+  client: SharedMockClient,
+  id: u64,
+  start_ts: HlcTs,
+  done: bool,
+}
 
-  fn cluster_id(&self) -> u64 {
-    self.cluster_id
+impl Drop for SharedMockTxn {
+  fn drop(&mut self) {
+    if !self.done {
+      let mut guard = self.client.lock_state();
+      guard.txns.remove(&self.id);
+    }
   }
 }
 
-impl KvTxnRpc for SharedMockClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.hit_hook(GatePoint::Prewrite)?;
-    let client = self.lock_client();
-    client.prewrite(req).await
+impl KvTxn for SharedMockTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.start_ts
   }
 
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.hit_hook(GatePoint::Commit)?;
-    let client = self.lock_client();
-    client.commit(req).await
+  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+    let guard = self.client.lock_state();
+    let txn = guard
+      .txns
+      .get(&self.id)
+      .ok_or_else(|| KvErr::Internal("missing shared mock txn".into()))?;
+    txn.get(key, deadline).await
   }
 
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    let client = self.lock_client();
-    client.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    let client = self.lock_client();
-    client.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    let client = self.lock_client();
-    client.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    let client = self.lock_client();
-    client.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    let client = self.lock_client();
-    client.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    let client = self.lock_client();
-    client.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    let client = self.lock_client();
-    client.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    let client = self.lock_client();
-    client.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    let client = self.lock_client();
-    client.buffer_get(req).await
-  }
-}
-
-impl KvClient for SharedMockClient {
-  fn heartbeat_hub(&self) -> Option<Rc<TxnHeartbeatHub<Self>>> {
-    Some(HUB.with(|cell| {
-      cell
-        .borrow_mut()
-        .get_or_insert_with(|| TxnHeartbeatHub::spawn(self.clone()))
-        .clone()
-    }))
-  }
-
-  async fn tso(&self) -> KvResult<u64> {
-    let client = self.lock_client();
-    client.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    let client = self.lock_client();
-    client.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.hit_hook(GatePoint::Scan)?;
-    let client = self.lock_client();
-    client.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.hit_hook(GatePoint::Scan)?;
-    let client = self.lock_client();
-    client.scan_reverse(req).await
-  }
-
-  async fn scan_byte(&self, req: ScanReq, byte_max: usize) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.hit_hook(GatePoint::Scan)?;
-    let client = self.lock_client();
-    client.scan_byte(req, byte_max).await
-  }
-
-  async fn scan_lock(&self, req: ScanLockReq) -> KvResult<ScanLockResp> {
-    let client = self.lock_client();
-    client.scan_lock(req).await
-  }
-
-  async fn get_store_safe_ts(
+  async fn batch_get(
     &self,
-    store_id: u64,
+    key_li: &[&[u8]],
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    let guard = self.client.lock_state();
+    let txn = guard
+      .txns
+      .get(&self.id)
+      .ok_or_else(|| KvErr::Internal("missing shared mock txn".into()))?;
+    txn.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+    self.client.hit_hook(GatePoint::Scan)?;
+    let mut guard = self.client.lock_state();
+    guard
+      .scan_limit_li
+      .push(u32::try_from(range.limit).unwrap_or(u32::MAX));
+    let txn = guard
+      .txns
+      .get(&self.id)
+      .ok_or_else(|| KvErr::Internal("missing shared mock txn".into()))?;
+    txn.scan(range, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    let mut guard = self.client.lock_state();
+    let txn = guard
+      .txns
+      .get_mut(&self.id)
+      .ok_or_else(|| KvErr::Internal("missing shared mock txn".into()))?;
+    txn.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    let mut guard = self.client.lock_state();
+    let txn = guard
+      .txns
+      .get_mut(&self.id)
+      .ok_or_else(|| KvErr::Internal("missing shared mock txn".into()))?;
+    txn.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    let mut guard = self.client.lock_state();
+    let txn = guard
+      .txns
+      .get_mut(&self.id)
+      .ok_or_else(|| KvErr::Internal("missing shared mock txn".into()))?;
+    txn.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    let mut guard = self.client.lock_state();
+    let txn = guard
+      .txns
+      .get_mut(&self.id)
+      .ok_or_else(|| KvErr::Internal("missing shared mock txn".into()))?;
+    txn.delete_cond(key, cond)
+  }
+
+  async fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<Instant>,
+  ) -> KvResult<()> {
+    loop {
+      let attempt = {
+        let mut guard = self.client.lock_state();
+        let txn = guard
+          .txns
+          .get_mut(&self.id)
+          .ok_or_else(|| KvErr::Internal("missing shared mock txn".into()))?;
+        txn
+          .lock_keys(key_li, mode, LockWaitPolicy::NoWait, deadline)
+          .await
+      };
+      match attempt {
+        Err(KvErr::KeyLocked) if wait == LockWaitPolicy::Block => {
+          if let Some(limit) = deadline
+            && Instant::now() >= limit
+          {
+            return Err(KvErr::LockTimeout);
+          }
+          sleep(Duration::from_millis(2)).await;
+        }
+        other => return other,
+      }
+    }
+  }
+
+  async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
+    let mut guard = self.client.lock_state();
+    let txn = guard
+      .txns
+      .get_mut(&self.id)
+      .ok_or_else(|| KvErr::Internal("missing shared mock txn".into()))?;
+    txn.unlock_keys(key_li).await
+  }
+
+  async fn commit(mut self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+    self.client.hit_hook(GatePoint::Prewrite)?;
+    self.client.hit_hook(GatePoint::Commit)?;
+    self.done = true;
+    let mut guard = self.client.lock_state();
+    guard.commit_call_cnt = guard.commit_call_cnt.saturating_add(1);
+    let txn = guard
+      .txns
+      .remove(&self.id)
+      .ok_or_else(|| KvErr::Internal("missing shared mock txn".into()))?;
+    txn.commit(deadline).await
+  }
+
+  async fn rollback(mut self) -> KvResult<()> {
+    self.done = true;
+    let mut guard = self.client.lock_state();
+    let txn = guard
+      .txns
+      .remove(&self.id)
+      .ok_or_else(|| KvErr::Internal("missing shared mock txn".into()))?;
+    txn.rollback().await
+  }
+}
+
+impl KvStore for SharedMockClient {
+  type Txn = SharedMockTxn;
+
+  fn epoch(&self) -> u64 {
+    self.lock_state().store.epoch()
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    let guard = self.lock_state();
+    guard.store.get(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    let guard = self.lock_state();
+    guard.store.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<Instant>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.hit_hook(GatePoint::Scan)?;
+    let mut guard = self.lock_state();
+    guard.scan_call_cnt = guard.scan_call_cnt.saturating_add(1);
+    guard
+      .scan_limit_li
+      .push(u32::try_from(range.limit).unwrap_or(u32::MAX));
+    guard.store.scan(range, read_ts, deadline).await
+  }
+
+  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+    let guard = self.lock_state();
+    guard.store.write_batch(item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
     start: &[u8],
     end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
+    deadline: Option<Instant>,
   ) -> KvResult<u64> {
-    let client = self.lock_client();
-    client
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
+    let guard = self.lock_state();
+    guard.store.delete_range(start, end, deadline).await
   }
 
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.hit_hook(GatePoint::Coprocessor)?;
-    let client = self.lock_client();
-    client.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    let client = self.lock_client();
-    client.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    let client = self.lock_client();
-    client.route(start, end)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    WINDOW_LI.with(|cell| {
-      let mut window_li = cell.borrow_mut();
-      if let Some((_, window)) = window_li.iter().find(|(id, _)| *id == store_id) {
-        return Rc::clone(window);
-      }
-      let window = Rc::new(AdaptiveWindow::new(WindowCfg::new()));
-      window_li.push((store_id, Rc::clone(&window)));
-      window
+  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+    let mut guard = self.lock_state();
+    let txn = guard.store.begin(deadline).await?;
+    let mut start_ts = txn.start_ts();
+    start_ts.physical_ms = start_ts.physical_ms.saturating_add(guard.ts_offset_ms);
+    let id = guard.next_id;
+    guard.next_id = guard.next_id.saturating_add(1);
+    guard.txns.insert(id, txn);
+    Ok(SharedMockTxn {
+      client: self.clone(),
+      id,
+      start_ts,
+      done: false,
     })
   }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    let client = self.lock_client();
-    client.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    let client = self.lock_client();
-    client.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    let client = self.lock_client();
-    client.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    let client = self.lock_client();
-    client.warm_suffix(lower, upper, max_region, budget).await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    let client = self.lock_client();
-    client.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    let client = self.lock_client();
-    client.warm_region_cnt(key_li).await
-  }
 }
+
+const _: () = {
+  let _ = (
+    GatePoint::Prewrite,
+    GatePoint::Commit,
+    GatePoint::Scan,
+    GatePoint::Coprocessor,
+  );
+  let _ = GateHandle::wait_entered;
+  let _ = GateHandle::release;
+  let _ = SharedMockClient::arm_gate_current;
+  let _ = SharedMockClient::arm_fault_current;
+  let _ = SharedMockClient::scan_limit_li;
+  let _ = SharedMockClient::clear_scan_limit_li;
+  let _ = SharedMockClient::commit_call_cnt;
+  let _ = SharedMockClient::scan_call_cnt;
+  let _ = SharedMockClient::advance_physical_ms;
+};

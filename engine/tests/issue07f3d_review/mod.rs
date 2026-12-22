@@ -6,7 +6,7 @@ mod part_b;
 use std::rc::Rc;
 
 use anydb_base::TimeoutCeiling;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_runtime::AnyDbConfig;
 use auth::login;
@@ -16,9 +16,9 @@ use crate::{pl_sql, support};
 type TestResult = Result<(), String>;
 
 struct Fixture {
-  engine: Rc<EngineCtx<MockTiKvClient>>,
-  auth: PgOrgAuth<MockTiKvClient>,
-  admin: EmbedSqlSession<MockTiKvClient>,
+  engine: Rc<EngineCtx<ScopedMemKvStore>>,
+  auth: PgOrgAuth<ScopedMemKvStore>,
+  admin: EmbedSqlSession<ScopedMemKvStore>,
   org_id: anydb_base::OrgId,
 }
 

@@ -5,7 +5,7 @@ use std::{rc::Rc, time::Duration};
 
 use anydb_net::Shutdown;
 use anydb_pg_server::Server;
-use hio::time::sleep;
+use hio_exec::sleep;
 use support::{
   PASSWORD, USER,
   auth::MockAuth,

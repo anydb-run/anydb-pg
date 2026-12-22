@@ -1,7 +1,7 @@
 //! Table storage teardown and partition detach staging.
 
 use anydb_autoid::AutoIdKey;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::prelude::*;
 use crate::engine::auto_id_key_for_column;
@@ -11,7 +11,7 @@ mod truncate;
 pub(super) use truncate::{exec_truncate, rebind_ext_after_truncate};
 
 /// Removes one sequence's durable `SYS_AUTOID` row and resident windows.
-pub(super) async fn remove_sequence_watermark<B: KvClient>(
+pub(super) async fn remove_sequence_watermark<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   key: AutoIdKey,
   budget: TimeoutBudget,
@@ -28,7 +28,7 @@ pub(super) async fn remove_sequence_watermark<B: KvClient>(
 }
 
 #[inline(never)]
-pub(super) async fn drop_one_table_in<B: KvClient>(
+pub(super) async fn drop_one_table_in<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
@@ -41,7 +41,7 @@ pub(super) async fn drop_one_table_in<B: KvClient>(
 /// Removes one table without a per-table GC task because the owning database
 /// extent task already covers its physical range.
 #[inline(never)]
-pub(super) async fn drop_one_table_in_no_gc<B: KvClient>(
+pub(super) async fn drop_one_table_in_no_gc<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
@@ -51,7 +51,7 @@ pub(super) async fn drop_one_table_in_no_gc<B: KvClient>(
   drop_one_table_in_with_gc(engine, auth, schema_id, name, false, budget).await
 }
 
-async fn drop_one_table_in_with_gc<B: KvClient>(
+async fn drop_one_table_in_with_gc<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
@@ -73,7 +73,7 @@ async fn drop_one_table_in_with_gc<B: KvClient>(
 }
 
 #[inline(never)]
-pub(super) async fn drop_table_storage<B: KvClient>(
+pub(super) async fn drop_table_storage<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
@@ -83,7 +83,7 @@ pub(super) async fn drop_table_storage<B: KvClient>(
   drop_table_storage_with_gc(engine, auth, schema_id, embed, true, budget).await
 }
 
-async fn drop_table_storage_with_gc<B: KvClient>(
+async fn drop_table_storage_with_gc<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,
@@ -276,7 +276,7 @@ async fn drop_table_storage_with_gc<B: KvClient>(
 }
 
 /// Deletes every catalog and resident sequence owned by one dropped column.
-pub(super) async fn drop_owned_sequence_li<B: KvClient>(
+pub(super) async fn drop_owned_sequence_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   table_id: TableId,
@@ -363,7 +363,7 @@ pub(super) async fn drop_owned_sequence_li<B: KvClient>(
 
 /// Persists a parent's partition snapshot without `table_name` before the
 /// in-memory scheme is detached from the dropped child.
-pub(super) async fn stage_partition_detach<B: KvClient>(
+pub(super) async fn stage_partition_detach<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   table_id: TableId,

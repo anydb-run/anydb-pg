@@ -7,32 +7,21 @@
 //! fallbacks, and transactional overlay/savepoint/rollback/isolation/abort.
 
 use core::fmt::Write as _;
-use std::{
-  cell::{Cell, RefCell},
-  collections::BTreeSet,
-  error,
-  rc::Rc,
-  time::Instant,
-};
+use std::{error, rc::Rc};
 
-use anydb_base::{AdaptiveWindow, TimeoutBudget, TimeoutCeiling};
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, Route,
-  ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
-use crate::support;
+use crate::{
+  probe_store::{ProbeMetric, ProbeStore},
+  support,
+};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -44,304 +33,40 @@ struct MetricSnap {
   base_get_key_cnt: usize,
   base_scan_cnt: usize,
   index_scan_cnt: usize,
-  copr_rpc_cnt: usize,
-  copr_index_rpc_cnt: usize,
-  copr_table_rpc_cnt: usize,
-  copr_region_cnt: usize,
-  copr_processed_byte_cnt: u64,
-  copr_handle_byte_cnt: usize,
-  copr_value_cnt: usize,
-  copr_row_max: usize,
 }
 
-#[derive(Default)]
 struct RecordLog {
-  cnt: Cell<MetricSnap>,
-  table_key_set: RefCell<BTreeSet<Vec<u8>>>,
-  index_key_set: RefCell<BTreeSet<Vec<u8>>>,
+  metric: Rc<ProbeMetric>,
 }
 
 impl RecordLog {
   fn reset(&self) {
-    self.cnt.set(MetricSnap::default());
+    self.metric.reset();
   }
 
   fn snap(&self) -> MetricSnap {
-    self.cnt.get()
-  }
-
-  fn update(&self, f: impl FnOnce(&mut MetricSnap)) {
-    let mut m = self.cnt.get();
-    f(&mut m);
-    self.cnt.set(m);
-  }
-
-  fn clear_written(&self) {
-    self.table_key_set.borrow_mut().clear();
-    self.index_key_set.borrow_mut().clear();
-  }
-}
-
-#[derive(Clone)]
-struct RecordingClient {
-  inner: MockTiKvClient,
-  log: Rc<RecordLog>,
-}
-
-impl RecordingClient {
-  fn is_user_table_key(key: &[u8]) -> bool {
-    key.starts_with(b"t") && !Self::is_index_key(key)
-  }
-
-  fn is_index_key(key: &[u8]) -> bool {
-    key.windows(2).any(|win| win == b"_i")
-  }
-}
-
-impl KvIdentity for RecordingClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvTxnRpc for RecordingClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    {
-      let mut t_set = self.log.table_key_set.borrow_mut();
-      let mut i_set = self.log.index_key_set.borrow_mut();
-      for entry in req.mutation_li.iter() {
-        if Self::is_index_key(&entry.key) {
-          i_set.insert(entry.key.clone());
-        } else if Self::is_user_table_key(&entry.key) {
-          t_set.insert(entry.key.clone());
-        }
-      }
+    MetricSnap {
+      base_get_key_cnt: self.metric.base_get_key_cnt.get(),
+      base_scan_cnt: self.metric.base_scan_cnt.get(),
+      index_scan_cnt: self.metric.index_scan_cnt.get(),
     }
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-impl KvClient for RecordingClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    if !matches!(
-      req.request_source.as_deref(),
-      Some("internal_catalog" | "internal_stats")
-    ) {
-      let base_cnt = req
-        .key_li
-        .iter()
-        .filter(|key| Self::is_user_table_key(key))
-        .count();
-      self
-        .log
-        .update(|m| m.base_get_key_cnt = m.base_get_key_cnt.saturating_add(base_cnt));
-    }
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    if !matches!(
-      req.request_source.as_str(),
-      "internal_catalog" | "internal_stats"
-    ) {
-      self.log.update(|m| {
-        if Self::is_index_key(&req.begin) {
-          m.index_scan_cnt = m.index_scan_cnt.saturating_add(1);
-        } else if Self::is_user_table_key(&req.begin) {
-          m.base_scan_cnt = m.base_scan_cnt.saturating_add(1);
-        }
-      });
-    }
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    if !matches!(
-      req.request_source.as_str(),
-      "internal_catalog" | "internal_stats"
-    ) {
-      self.log.update(|m| {
-        if Self::is_index_key(&req.begin) {
-          m.index_scan_cnt = m.index_scan_cnt.saturating_add(1);
-        } else if Self::is_user_table_key(&req.begin) {
-          m.base_scan_cnt = m.base_scan_cnt.saturating_add(1);
-        }
-      });
-    }
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn scan_lock(&self, req: anydb_kv::ScanLockReq) -> KvResult<anydb_kv::ScanLockResp> {
-    self.inner.scan_lock(req).await
-  }
-
-  async fn get_store_safe_ts(
-    &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
-  }
-
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    let (mut is_index, mut is_table) = (false, false);
-    for task in &req.task_li {
-      if let Ok(logical) = self.inner.keyspace().strip_key(&task.range.start) {
-        is_index |= Self::is_index_key(logical);
-        is_table |= Self::is_user_table_key(logical);
-      }
-    }
-    let batch = self.inner.coprocessor(req).await?;
-    let row_cnt = batch
-      .value_li
-      .len()
-      .checked_div(batch.col_cnt)
-      .unwrap_or_else(|| batch.handle_off.len().saturating_sub(1));
-    self.log.update(|m| {
-      m.copr_rpc_cnt = m.copr_rpc_cnt.saturating_add(1);
-      m.copr_index_rpc_cnt = m.copr_index_rpc_cnt.saturating_add(usize::from(is_index));
-      m.copr_table_rpc_cnt = m.copr_table_rpc_cnt.saturating_add(usize::from(is_table));
-      m.copr_region_cnt = m.copr_region_cnt.saturating_add(batch.region_cnt);
-      m.copr_processed_byte_cnt = m
-        .copr_processed_byte_cnt
-        .saturating_add(batch.usage.processed_byte_cnt);
-      m.copr_handle_byte_cnt = m
-        .copr_handle_byte_cnt
-        .saturating_add(batch.handle_buf.len());
-      m.copr_value_cnt = m.copr_value_cnt.saturating_add(batch.value_li.len());
-      m.copr_row_max = m.copr_row_max.max(row_cnt);
-    });
-    Ok(batch)
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
   }
 }
 
 struct Fixture {
-  cluster: MockCluster,
-  keyspace: KeyspaceCodec,
-  log: Rc<RecordLog>,
-  session_a: EmbedSqlSession<RecordingClient>,
-  session_b: EmbedSqlSession<RecordingClient>,
+  log: RecordLog,
+  session_a: EmbedSqlSession<ProbeStore>,
+  session_b: EmbedSqlSession<ProbeStore>,
 }
 
 impl Fixture {
   async fn new() -> Result<Self, Box<dyn error::Error>> {
     let cfg = AnyDbConfig::default();
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
-    let base = MockTiKvClient::new(cluster.clone(), keyspace.clone());
-    let log = Rc::new(RecordLog::default());
-    let engine = EngineCtx::from_backend(
-      RecordingClient {
-        inner: base,
-        log: Rc::clone(&log),
-      },
-      &cfg,
-    )?;
+    let (store, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
+    let log = RecordLog { metric };
+    let engine = EngineCtx::from_backend_with_keyspace(store, keyspace, &cfg)?;
     let engine = Rc::new(engine);
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
@@ -355,33 +80,18 @@ impl Fixture {
       auth_lookup(org, database, role).identity,
     );
     Ok(Self {
-      cluster,
-      keyspace,
       log,
       session_a,
       session_b,
     })
   }
-
-  fn split_collected_regions(&self) {
-    let split_list = |li: Vec<Vec<u8>>| {
-      if li.len() >= 4 {
-        for idx in [li.len() / 4, li.len() / 2, (li.len() * 3) / 4] {
-          let physical = self.keyspace.pack_key(&li[idx]);
-          self.cluster.split_region(&physical);
-        }
-      }
-    };
-    split_list(self.log.table_key_set.borrow().iter().cloned().collect());
-    split_list(self.log.index_key_set.borrow().iter().cloned().collect());
-  }
 }
 
-fn diag(err: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
+fn diag(err: Box<anydb_base::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", err.message, err.sqlstate).into()
 }
 
-async fn exec_ok(session: &mut EmbedSqlSession<RecordingClient>, sql: &str) -> TestResult {
+async fn exec_ok<B: KvStore + Clone + 'static>(session: &mut EmbedSqlSession<B>, sql: &str) -> TestResult {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -390,8 +100,8 @@ async fn exec_ok(session: &mut EmbedSqlSession<RecordingClient>, sql: &str) -> T
   Ok(())
 }
 
-async fn exec_rows(
-  session: &mut EmbedSqlSession<RecordingClient>,
+async fn exec_rows<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<String>>>, Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -417,8 +127,8 @@ async fn exec_rows(
   Ok(out)
 }
 
-async fn exec_explain(
-  session: &mut EmbedSqlSession<RecordingClient>,
+async fn exec_explain<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   sql: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let row_li = exec_rows(session, sql).await?;
@@ -435,12 +145,10 @@ async fn exec_explain(
 fn assert_zero_base(snap: MetricSnap, ctx: &str) {
   assert_eq!(snap.base_get_key_cnt, 0, "{ctx}: base_get_key_cnt");
   assert_eq!(snap.base_scan_cnt, 0, "{ctx}: base_scan_cnt");
-  assert_eq!(snap.copr_table_rpc_cnt, 0, "{ctx}: copr_table_rpc_cnt");
-  assert_eq!(snap.copr_handle_byte_cnt, 0, "{ctx}: copr_handle_byte_cnt");
 }
 
-async fn batch_insert_item(
-  session: &mut EmbedSqlSession<RecordingClient>,
+async fn batch_insert_item<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   table: &str,
   row_cnt: usize,
   hotspot_mod: i64,
@@ -491,9 +199,7 @@ fn three_way_comparison_and_explain_plan() -> TestResult {
     ] {
       exec_ok(&mut f.session_a, sql).await?;
     }
-    f.log.clear_written();
     batch_insert_item(&mut f.session_a, "item", 300, 100, 3).await?;
-    f.split_collected_regions();
 
     let exp_key = exec_explain(
       &mut f.session_a,
@@ -541,7 +247,7 @@ fn three_way_comparison_and_explain_plan() -> TestResult {
       seq_all.iter().map(|r| vec![r[0].clone()]).collect();
     assert_eq!(rows_key, expected_key);
     assert_zero_base(snap_key, "key_only");
-    assert!(snap_key.index_scan_cnt > 0 || snap_key.copr_index_rpc_cnt > 0);
+    assert!(snap_key.index_scan_cnt > 0);
 
     // 2. Key + INCLUDE covering scan.
     f.log.reset();
@@ -558,7 +264,7 @@ fn three_way_comparison_and_explain_plan() -> TestResult {
       .collect();
     assert_eq!(rows_inc, expected_inc);
     assert_zero_base(snap_inc, "key_include");
-    assert!(snap_inc.index_scan_cnt > 0 || snap_inc.copr_index_rpc_cnt > 0);
+    assert!(snap_inc.index_scan_cnt > 0);
 
     // 3. Non-covering lookup (`body`).
     f.log.reset();
@@ -571,7 +277,7 @@ fn three_way_comparison_and_explain_plan() -> TestResult {
     rows_full.sort();
     assert_eq!(rows_full, seq_all);
     assert!(snap_full.base_get_key_cnt > 0);
-    assert!(snap_full.index_scan_cnt > 0 || snap_full.copr_handle_byte_cnt > 0);
+    assert!(snap_full.index_scan_cnt > 0);
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
   Ok(())
@@ -599,9 +305,7 @@ fn cardinalities_hotspot_interleaved_regions_reverse_residual_limit() -> TestRes
         &format!("CREATE INDEX idx_{name}_k_x ON {name} (k) INCLUDE (x)"),
       )
       .await?;
-      f.log.clear_written();
       batch_insert_item(&mut f.session_a, name, cnt, mod_k, stride).await?;
-      f.split_collected_regions();
 
       // Forward + residual filter.
       let expected_all =
@@ -656,9 +360,7 @@ fn cardinalities_hotspot_interleaved_regions_reverse_residual_limit() -> TestRes
     ] {
       exec_ok(&mut f.session_a, sql).await?;
     }
-    f.log.clear_written();
     batch_insert_item(&mut f.session_a, "hotspot", 600, 0, 5).await?;
-    f.split_collected_regions();
 
     f.log.reset();
     let got_hot = exec_rows(&mut f.session_a, "SELECT k, x FROM hotspot WHERE k = 42").await?;

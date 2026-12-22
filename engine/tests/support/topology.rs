@@ -4,18 +4,19 @@ use core::{future::Future, result::Result as CoreResult};
 use std::rc::Rc;
 
 use anydb_catalog::CatalogInvalidation;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
   CoreBoot, EngineCtx, TopologyRuntime, instance::InvalidationRx, run_topology_with_boot,
 };
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::AnyDbConfig;
 use anydb_runtime_mock::MockCdcFeed;
-use hio::chan::{MAsyncRx, mpmc};
+use hio_chan::{MAsyncRx, mpmc};
 
 use crate::support::mock_engine;
 
 /// Type of the simulator client used by the topology.
-type SimClient = anydb_kv_mock::MockTiKvClient;
+type SimClient = ScopedMemKvStore;
 
 /// Runs the pinned topology over simulator engines.
 ///

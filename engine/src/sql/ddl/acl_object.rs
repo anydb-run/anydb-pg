@@ -1,7 +1,7 @@
 //! Non-routine, non-database object `GRANT` / `REVOKE` resolution and persistence.
 
 use anydb_base::{RoleId, TableId};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_parser::{GrantFamily, GrantObject, GrantStmt};
 
 pub(super) use super::acl_check::{
@@ -50,7 +50,7 @@ struct GrantAuthCheck<'a> {
   is_table_msg: bool,
 }
 
-struct RelationLookup<'a, B: KvClient> {
+struct RelationLookup<'a, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   auth: &'a SessionIdentity,
   search_li: &'a [String],
@@ -64,7 +64,7 @@ struct RelationLookup<'a, B: KvClient> {
 
 /// Validates and applies `GRANT`/`REVOKE` for tables, views, sequences, schemas,
 /// and enum types.
-pub(super) async fn exec_non_routine_object_grant<B: KvClient>(
+pub(super) async fn exec_non_routine_object_grant<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   grant: &GrantStmt,
   grantee_id_li: &[RoleId],
@@ -104,7 +104,7 @@ pub(super) async fn exec_non_routine_object_grant<B: KvClient>(
   Ok(())
 }
 
-fn resolve_targets<B: KvClient>(
+fn resolve_targets<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   grant: &GrantStmt,
   priv_li: &[String],
@@ -388,7 +388,7 @@ fn resolve_targets<B: KvClient>(
   Ok(target_li)
 }
 
-fn resolve_relation_target<B: KvClient>(req: &RelationLookup<'_, B>) -> PgResult<GrantTarget> {
+fn resolve_relation_target<B: KvStore + Clone + 'static>(req: &RelationLookup<'_, B>) -> PgResult<GrantTarget> {
   let engine = req.engine;
   let auth = req.auth;
   if let Some((sid, tname)) =
@@ -532,7 +532,7 @@ fn resolve_relation_target<B: KvClient>(req: &RelationLookup<'_, B>) -> PgResult
   ))
 }
 
-async fn apply_target_grant<B: KvClient>(
+async fn apply_target_grant<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   grant: &GrantStmt,
   grantee_id_li: &[RoleId],
@@ -629,7 +629,7 @@ async fn apply_target_grant<B: KvClient>(
   Ok(())
 }
 
-fn authorize_grant<B: KvClient>(
+fn authorize_grant<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   caller_role_li: &[RoleId],

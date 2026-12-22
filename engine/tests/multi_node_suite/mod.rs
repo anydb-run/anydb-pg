@@ -1,4 +1,4 @@
-//! Two independent `EngineCtx<MockTiKvClient>` nodes sharing one `MockCluster`.
+//! Two independent `EngineCtx<ScopedMemKvStore>` nodes sharing one `MockKvCluster`.
 //!
 //! Each node owns its own catalog cache, Tier-2 state and transaction
 //! coordinator; the only shared resource is the storage cluster. The tests

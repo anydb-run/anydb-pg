@@ -8,7 +8,7 @@
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_runtime::AnyDbConfig;
 use auth::login;
@@ -20,9 +20,9 @@ use crate::{auth, pl_sql, support};
 type TestResult = Result<(), String>;
 
 struct Fixture {
-  engine: Rc<EngineCtx<MockTiKvClient>>,
-  auth: PgOrgAuth<MockTiKvClient>,
-  admin: EmbedSqlSession<MockTiKvClient>,
+  engine: Rc<EngineCtx<ScopedMemKvStore>>,
+  auth: PgOrgAuth<ScopedMemKvStore>,
+  admin: EmbedSqlSession<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
 }
@@ -48,7 +48,7 @@ async fn build(org: &str) -> Result<Fixture, String> {
 /// Asserts the next sequence value, so a denied statement that pre-ran its
 /// data-modifying CTE is visible even though its rows rolled back.
 async fn next_value(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   seq: &str,
 ) -> Result<String, String> {
   cell_str(session, &format!("SELECT nextval('{seq}');"))

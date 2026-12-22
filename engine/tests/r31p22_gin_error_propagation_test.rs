@@ -8,9 +8,9 @@ use std::{
 };
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_fts::{GinConfig, GinKeySpace, GinStore, TiKvGinStore};
+use anydb_fts::{GinConfig, GinKeySpace, GinStore, KvGinStore};
 use anydb_fts_core::TsQuery;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -22,7 +22,7 @@ mod support;
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn exec_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   text: &str,
 ) -> Result<(), Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -93,7 +93,7 @@ fn gin_search_expired_budget_returns_structured_timeout() -> TestResult {
     assert_eq!(sql_err.sqlstate, "57014");
     let mut txn = engine.begin_aux_txn(TimeoutBudget::empty()).await?;
     let ok_budget = txn.budget();
-    let mut store = TiKvGinStore::new(&mut txn);
+    let mut store = KvGinStore::new(&mut txn);
     let expired = TimeoutBudget::new(
       Some(Instant::now() - Duration::from_secs(1)),
       None,
@@ -156,7 +156,7 @@ fn gin_corrupt_row_returns_data_corrupted() -> TestResult {
     corrupt_key.extend_from_slice(&[0, 0, 0, 0, 1]);
     let mut txn = engine.begin_aux_txn(TimeoutBudget::empty()).await?;
     {
-      let mut store = TiKvGinStore::new(&mut txn);
+      let mut store = KvGinStore::new(&mut txn);
       store
         .put(&corrupt_key, &[1], TimeoutBudget::empty())
         .await?;

@@ -1,11 +1,11 @@
 //! `DECLARE` / `FETCH` / `MOVE` / `CLOSE` cursor statements.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_parser::{AstArena, CursorDirection, Node, NodeList, Stmt, parse};
 
 use super::*;
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Materializes `DECLARE ... CURSOR FOR <query>` into the statement output.
   pub(super) async fn exec_declare(
     &mut self,

@@ -2,7 +2,7 @@ use anydb_base::UserId;
 
 use super::*;
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Starts or keeps the transaction of an explicit `BEGIN` block.
   pub(in crate::sql) async fn exec_begin(
     &mut self,

@@ -13,7 +13,7 @@ use crate::{
   sql::{admin::AdminDmlReq, dml_host::ViewDmlReq},
 };
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Runs one statement whose implicit table locks are already acquired.
   /// Early returns and `?` both unwind to the caller's single autocommit lock
   /// release path.

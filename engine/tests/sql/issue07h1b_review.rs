@@ -1,7 +1,7 @@
 //! `07h1b`: checked `reg*` resolution, `oidvector` subscripts, view reltype
 //! joins, rewrite origins, privilege masks and `parse_ident` folding.
 
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::EmbedSqlSession;
 use hio::MockRuntime;
 use pl_sql::{exec_all as exec, exec_err};
@@ -11,7 +11,7 @@ use crate::{pl_sql, review};
 
 type TestResult = Result<(), String>;
 
-async fn build() -> Result<EmbedSqlSession<MockTiKvClient>, String> {
+async fn build() -> Result<EmbedSqlSession<ScopedMemKvStore>, String> {
   review::build("h1b", "h1b_db").await
 }
 

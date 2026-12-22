@@ -2,13 +2,14 @@
 
 use std::{
   cell::Cell,
+  rc::Rc,
   time::{Duration, Instant},
 };
 
 use anydb_base::{EngineKind, KeyspaceSlot, Tso};
 use anydb_cdc::SafePointRegistration;
-use anydb_ddl::{Error as DdlError, Result as DdlResult};
-use anydb_kv::KvClient;
+use anydb_ddl::{Error as DdlError, Result as DdlResult, SafePointPlane, SafePointSet};
+use anydb_kv_spi::KvStore;
 
 use crate::engine::EngineCtx;
 
@@ -16,55 +17,64 @@ use crate::engine::EngineCtx;
 const MATVIEW_GC_BARRIER_TTL_S: i64 = 600;
 /// Age at which a long-running concurrent refresh renews its GC barrier.
 const MATVIEW_GC_BARRIER_RENEW_SEC: u64 = 300;
-/// PD GC barrier protecting the snapshot timestamps of one refresh.
+/// Safe-point barrier protecting the snapshot timestamps of one refresh.
 pub(super) struct RefreshGcBarrier {
   reg: SafePointRegistration,
+  safe_point: Rc<SafePointSet>,
   ts: Tso,
   last: Cell<Instant>,
 }
 impl RefreshGcBarrier {
-  pub(super) async fn arm<B: KvClient>(
+  pub(super) async fn arm<B: KvStore + Clone + 'static>(
     engine: &EngineCtx<B>,
     ts: u64,
     view: u32,
   ) -> DdlResult<Self> {
     let reg = SafePointRegistration::new(
-      engine.kv_backend().keyspace(),
+      &engine.store.keyspace,
       KeyspaceSlot::Engine(EngineKind::Pg),
       u64::from(view),
       ts,
     );
-    let pd = engine.index_pd();
-    reg
-      .arm(&pd, Tso::new(ts), MATVIEW_GC_BARRIER_TTL_S)
-      .await
+    let safe_point = Rc::clone(&engine.runtime.safe_point);
+    safe_point
+      .set_barrier(
+        reg.keyspace_id(),
+        reg.service_id(),
+        ts,
+        MATVIEW_GC_BARRIER_TTL_S,
+        Instant::now(),
+      )
       .map_err(|err| DdlError::HostMsg(err.to_string()))?;
     Ok(Self {
       reg,
+      safe_point,
       ts: Tso::new(ts),
       last: Cell::new(Instant::now()),
     })
   }
 
-  pub(super) async fn renew_if_due<B: KvClient>(&self, engine: &EngineCtx<B>) -> DdlResult<()> {
+  pub(super) async fn renew_if_due<B: KvStore + Clone + 'static>(&self, _engine: &EngineCtx<B>) -> DdlResult<()> {
     if self.last.get().elapsed() < Duration::from_secs(MATVIEW_GC_BARRIER_RENEW_SEC) {
       return Ok(());
     }
-    let pd = engine.index_pd();
     self
-      .reg
-      .arm(&pd, self.ts, MATVIEW_GC_BARRIER_TTL_S)
-      .await
+      .safe_point
+      .set_barrier(
+        self.reg.keyspace_id(),
+        self.reg.service_id(),
+        self.ts.get(),
+        MATVIEW_GC_BARRIER_TTL_S,
+        Instant::now(),
+      )
       .map_err(|err| DdlError::HostMsg(err.to_string()))?;
     self.last.set(Instant::now());
     Ok(())
   }
-  pub(super) async fn release<B: KvClient>(self, engine: &EngineCtx<B>) -> DdlResult<()> {
-    let pd = engine.index_pd();
+  pub(super) async fn release<B: KvStore + Clone + 'static>(self, _engine: &EngineCtx<B>) -> DdlResult<()> {
     self
-      .reg
-      .release(&pd)
-      .await
+      .safe_point
+      .delete_barrier(self.reg.keyspace_id(), self.reg.service_id(), Instant::now())
       .map_err(|err| DdlError::HostMsg(err.to_string()))?;
     Ok(())
   }

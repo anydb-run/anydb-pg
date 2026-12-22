@@ -6,8 +6,8 @@ use std::{error, rc::Rc};
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::TableMeta;
 use anydb_engine_spi::SessionIdentity;
-use anydb_exec::{AnalyzeResp, TABLE_STAT_COL, stats_key};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_exec::{TABLE_STAT_COL, delete_stats_table, stats_key};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
@@ -19,14 +19,14 @@ mod support;
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 struct Fixture {
-  engine: Rc<EngineCtx<MockTiKvClient>>,
-  session: EmbedSqlSession<MockTiKvClient>,
+  engine: Rc<EngineCtx<ScopedMemKvStore>>,
+  session: EmbedSqlSession<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
 }
 
 async fn run_sql(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<Vec<u8>>>>, Box<dyn error::Error>> {
   let abort = AbortSource::new().token();
@@ -241,7 +241,7 @@ fn prefix_delete_covers_all_column_keys_of_one_phys_table_only() -> TestResult {
     )
     .await?;
 
-    AnalyzeResp::delete_table_stats(
+    delete_stats_table(
       fx.engine.probe().kv.as_ref(),
       fx.org_id,
       fx.db_id,

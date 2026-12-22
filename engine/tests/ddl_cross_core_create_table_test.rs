@@ -2,37 +2,40 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{KeyspaceId, TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_base::{KeyspaceId, PgDiag, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::InvalidationKey;
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_base::KeyspaceCodec;
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup};
-use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-type MockEngine = Rc<EngineCtx<MockTiKvClient>>;
+type MockEngine = Rc<EngineCtx<ScopedMemKvStore>>;
 
 fn diag(error: Box<PgDiag>) -> String {
   format!("{} ({})", error.message, error.sqlstate)
 }
 
-fn core_on(cluster: &MockCluster, cfg: &AnyDbConfig) -> Result<MockEngine, Box<dyn error::Error>> {
+fn core_on(
+  cluster: &MockKvCluster,
+  cfg: &AnyDbConfig,
+) -> Result<MockEngine, Box<dyn error::Error>> {
   let codec = cluster.codec(&cfg.keyspace).expect("keyspace");
   let id = KeyspaceId::new(codec.id().get().min(0x00FF_FFFF))?;
   let keyspace = KeyspaceCodec::new(id, codec.name());
-  Ok(Rc::new(EngineCtx::from_backend(
-    MockTiKvClient::new(cluster.clone(), keyspace),
+  Ok(Rc::new(EngineCtx::from_backend_with_keyspace(
+    cluster.scoped(keyspace.clone()),
+    keyspace,
     cfg,
   )?))
 }
 
 async fn exec_rows(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<Vec<u8>>>>, String> {
   let out_li = session
@@ -54,9 +57,9 @@ async fn exec_rows(
 fn database_invalidation_reloads_created_and_recreated_tables_on_sibling_core() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cfg = AnyDbConfig::default();
-    let _ = cluster.add_keyspace(&cfg.keyspace);
+    let _ = cluster.register_keyspace(&cfg.keyspace)?;
     let core_a = core_on(&cluster, &cfg)?;
     let core_b = core_on(&cluster, &cfg)?;
     let (org, db, role) = core_a

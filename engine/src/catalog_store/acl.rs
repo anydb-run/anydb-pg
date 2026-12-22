@@ -8,7 +8,7 @@
 
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TableId, TimeoutBudget, Tso};
 use anydb_catalog::{Catalog, Error as CatalogError, MetaKind, MetaObject, meta_object_key};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_runtime::{Error, Result};
 
 use super::{
@@ -117,7 +117,7 @@ fn apply_grant_delta_li(grant_li: &mut Vec<TableAclGrant>, delta_li: &[TableAclD
 }
 
 /// Marks `(org_id, db_id)` as ACL-strict in the reserved namespace.
-pub(crate) async fn persist_db_acl_strict<B: KvClient>(
+pub(crate) async fn persist_db_acl_strict<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -130,7 +130,7 @@ pub(crate) async fn persist_db_acl_strict<B: KvClient>(
 }
 
 /// Applies one table-level ACL update to the table's single grant record.
-pub(crate) async fn persist_table_acl<B: KvClient>(
+pub(crate) async fn persist_table_acl<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -183,7 +183,7 @@ pub(crate) async fn persist_table_acl<B: KvClient>(
 }
 
 /// Applies one non-table object ACL update with CAS merge.
-pub(crate) async fn persist_obj_acl<B: KvClient>(
+pub(crate) async fn persist_obj_acl<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   target: ObjAclTarget,
   update: TableAclUpdate,
@@ -247,7 +247,7 @@ pub(crate) async fn persist_obj_acl<B: KvClient>(
 }
 
 /// Deletes the single ACL record owned by `table_id`.
-pub(crate) async fn delete_table_acl_li<B: KvClient>(
+pub(crate) async fn delete_table_acl_li<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -260,7 +260,7 @@ pub(crate) async fn delete_table_acl_li<B: KvClient>(
 }
 
 /// Deletes the ACL record of one non-table object.
-pub(crate) async fn delete_obj_acl<B: KvClient>(
+pub(crate) async fn delete_obj_acl<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -275,7 +275,7 @@ pub(crate) async fn delete_obj_acl<B: KvClient>(
 }
 
 /// Persists the owner role of one non-table object `(kind, obj_id)`.
-pub(crate) async fn persist_obj_owner<B: KvClient>(
+pub(crate) async fn persist_obj_owner<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -300,7 +300,7 @@ pub(crate) async fn persist_obj_owner<B: KvClient>(
 }
 
 /// Deletes the persisted owner record of one non-table object `(kind, obj_id)`.
-pub(crate) async fn delete_obj_owner<B: KvClient>(
+pub(crate) async fn delete_obj_owner<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -315,7 +315,7 @@ pub(crate) async fn delete_obj_owner<B: KvClient>(
 }
 
 /// Persists or deletes one `ALTER DEFAULT PRIVILEGES` entry in the reserved namespace.
-pub(crate) async fn persist_default_acl<B: KvClient>(
+pub(crate) async fn persist_default_acl<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -353,7 +353,7 @@ pub(crate) async fn persist_default_acl<B: KvClient>(
 /// Persists or deletes a role's startup `SET role` target under the org-level
 /// ACL namespace (`db_id = 0, schema_id = 0`) so dropping user databases never
 /// discards org-wide defaults.
-pub(crate) async fn persist_role_default_role<B: KvClient>(
+pub(crate) async fn persist_role_default_role<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   role_id: RoleId,
@@ -389,7 +389,7 @@ pub(crate) async fn persist_role_default_role<B: KvClient>(
 
 /// Loads every org-level startup `SET role` and database ACL entry stored
 /// under `(org_id, 0, 0)` at an existing snapshot.
-pub(crate) async fn load_org_acl_li_at<B: KvClient>(
+pub(crate) async fn load_org_acl_li_at<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   ts: Tso,

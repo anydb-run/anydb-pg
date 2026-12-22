@@ -6,7 +6,7 @@ use hipstr::LocalHipStr;
 use memchr::{memchr, memchr2};
 
 use super::{
-  Lexer, hex_val, invalid_surrogate, invalid_unicode, is_ident_start, truncate_byte,
+  Lexer, invalid_surrogate, invalid_unicode, is_ident_start, truncate_byte,
   truncate_owned, unterminated_string, zero_ident,
 };
 use crate::{
@@ -132,7 +132,7 @@ impl<'a> Lexer<'a> {
       return Ok(Some('\\'));
     }
     self.pos += 1;
-    if self.byte(0) != Some(b'+') && self.byte(0).and_then(hex_val).is_none() {
+    if self.byte(0) != Some(b'+') && self.byte(0).and_then(pg_bytea::hex_digit).is_none() {
       return Ok(Some('\\'));
     }
     let mut digit = 4;
@@ -145,10 +145,10 @@ impl<'a> Lexer<'a> {
       let Some(b) = self.byte(0) else {
         return Err(invalid_unicode(self.src, token_start));
       };
-      let Some(digit) = hex_val(b) else {
+      let Some(digit) = pg_bytea::hex_digit(b) else {
         return Err(invalid_unicode(self.src, token_start));
       };
-      value = value * 16 + digit;
+      value = value * 16 + u32::from(digit);
       self.pos += 1;
     }
     match char::from_u32(value) {
@@ -329,10 +329,10 @@ impl<'a> Lexer<'a> {
         let mut value = 0u32;
         let mut count = 0;
         for _ in 0..2 {
-          let Some(digit) = self.byte(0).and_then(hex_val) else {
+          let Some(digit) = self.byte(0).and_then(pg_bytea::hex_digit) else {
             break;
           };
-          value = value * 16 + digit;
+          value = value * 16 + u32::from(digit);
           self.pos += 1;
           count += 1;
         }
@@ -417,10 +417,10 @@ impl<'a> Lexer<'a> {
   fn read_escape_hex(&mut self, digit: usize, token_start: usize) -> Result<u32> {
     let mut value = 0u32;
     for _ in 0..digit {
-      let Some(digit) = self.byte(0).and_then(hex_val) else {
+      let Some(digit) = self.byte(0).and_then(pg_bytea::hex_digit) else {
         return Err(invalid_unicode(self.src, token_start));
       };
-      value = value * 16 + digit;
+      value = value * 16 + u32::from(digit);
       self.pos += 1;
     }
     Ok(value)

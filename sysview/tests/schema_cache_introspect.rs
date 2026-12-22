@@ -1,8 +1,7 @@
 //! `07h1b` regression coverage for catalog introspection details.
 
-use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType};
+use anydb_base::{DatabaseId, OidMap, OrgId, OwnedDatum, RoleId, SchemaId, SqlType};
 use anydb_pg_binder::SchemaSnapshotExt;
-use anydb_pg_err::OidMap;
 use anydb_pg_sysview::{
   AvailableExtensionMeta, ExtensionMeta, Lookup, MetaSource, RoutineMeta, SessionAuth,
   SnapshotSource, SysContext, SysFuncEval, VirtualSysTableScan, relation_in, schema_pg_oid,

@@ -2,7 +2,7 @@
 
 use core::slice::from_ref;
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_err::SQLSTATE_PROGRAM_LIMIT_EXCEEDED;
 
 use super::{
@@ -27,7 +27,7 @@ use partition::{
   PartitionChildReq, RegisterPartitionReq, create_partition_child, register_partition_scheme,
 };
 
-pub(super) async fn exec_create_table<B: KvClient>(
+pub(super) async fn exec_create_table<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   def: &TableDef,
 ) -> PgResult<()> {
@@ -306,7 +306,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
           .kv
           .table_exists_by_name(auth.org_id, auth.db_id, schema_id, &parsed.name, budget)
           .await
-          .map_err(store_diag)?;
+          .map_err(catalog_diag)?;
       if def.if_not_exists && exists_now {
         if def.query.is_some() {
           return Err(pg_error(
@@ -316,7 +316,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
         }
         return Ok(());
       }
-      return Err(store_diag(err));
+      return Err(engine_diag(err));
     }
   };
   engine.catalog.dir.borrow_mut().insert_table(
@@ -441,7 +441,7 @@ pub(super) async fn exec_create_table<B: KvClient>(
 /// The identity sequence must own its name exclusively, so an existing
 /// same-named sequence, table or view forces a numeric suffix instead of
 /// sharing a name that PostgreSQL would reject.
-fn unique_sequence_name<B: KvClient>(
+fn unique_sequence_name<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   schema_id: SchemaId,

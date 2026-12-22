@@ -13,13 +13,13 @@
 
 use core::{fmt, str::from_utf8};
 
-use anydb_net::IoStream;
 use anydb_pg_net::{Error, FRAME_HEADER_LEN, PgStream, Result, StreamCfg};
 use anydb_pg_proto::{
   ClientExchange, FeMessage, FeStartupPacket, ProtoError, ProtocolVersion, ReplMsg, SCRAM_SHA_256,
   SaslInitialResponse, SaslResponse, StartupParamBuilder,
 };
-use hio::{current_net_core, tcp::connect_host, tls::TlsConnector};
+use hio::{PlatDriver, current_net_core, tcp::connect_host, tls::TlsConnector};
+use hio_conn::IoStream;
 use hipstr::LocalHipStr;
 
 /// Connection and authentication settings of one replication client.
@@ -92,7 +92,7 @@ impl ReplCfg {
 /// Authenticated logical replication connection.
 pub struct PgReplClient {
   /// Framed transport after startup and authentication.
-  stream: PgStream<IoStream>,
+  stream: PgStream<IoStream<PlatDriver>>,
   /// Backend pid issued by `BackendKeyData`.
   process_id: i32,
   /// Cancellation secret issued by `BackendKeyData`.
@@ -206,7 +206,7 @@ impl PgReplClient {
   /// The caller must already be in the `CopyBoth` phase; use it for commands
   /// such as `IDENTIFY_SYSTEM` or a `CREATE_REPLICATION_SLOT` round trip.
   #[inline]
-  pub fn stream_mut(&mut self) -> &mut PgStream<IoStream> {
+  pub fn stream_mut(&mut self) -> &mut PgStream<IoStream<PlatDriver>> {
     &mut self.stream
   }
 
@@ -375,7 +375,7 @@ impl OwnedReplMsg {
 }
 
 /// Writes the `replication=database` startup message.
-async fn send_startup(stream: &mut PgStream<IoStream>, cfg: &ReplCfg) -> Result<()> {
+async fn send_startup(stream: &mut PgStream<IoStream<PlatDriver>>, cfg: &ReplCfg) -> Result<()> {
   let mut param = StartupParamBuilder::new();
   param.insert("user", cfg.user.as_str())?;
   param.insert("database", cfg.database.as_str())?;
@@ -409,7 +409,10 @@ enum AuthState {
 }
 
 /// Runs `SCRAM-SHA-256` until `ReadyForQuery`.
-async fn authenticate(stream: &mut PgStream<IoStream>, cfg: &ReplCfg) -> Result<(i32, Vec<u8>)> {
+async fn authenticate(
+  stream: &mut PgStream<IoStream<PlatDriver>>,
+  cfg: &ReplCfg,
+) -> Result<(i32, Vec<u8>)> {
   let mut exchange: Option<ClientExchange> = None;
   let mut process_id = 0i32;
   let mut secret = Vec::new();
@@ -547,7 +550,7 @@ async fn authenticate(stream: &mut PgStream<IoStream>, cfg: &ReplCfg) -> Result<
 
 /// Encodes and writes one frontend message through the frame channel.
 async fn send_fe(
-  stream: &mut PgStream<IoStream>,
+  stream: &mut PgStream<IoStream<PlatDriver>>,
   out: &mut Vec<u8>,
   msg: &FeMessage<'_>,
 ) -> Result<()> {

@@ -9,7 +9,7 @@ use anydb_pg_proto::{
   FieldDescription, FormatCode, PgResult, ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi,
 };
 use anydb_pg_server::SessionOpenSpi;
-use hio::sync::AbortToken;
+use hio_sync::AbortToken;
 
 use super::session::{MockSession, Probe};
 

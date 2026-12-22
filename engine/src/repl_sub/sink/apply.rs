@@ -9,7 +9,7 @@ use super::{
 };
 use crate::sql::dml_host::{HnswRowStage, scan::TablePageCursor};
 
-impl<B: KvClient> EmbedInboundSink<B> {
+impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
   /// Whether one table declares any generated column.
   fn has_generated(meta: &TableMeta) -> bool {
     meta

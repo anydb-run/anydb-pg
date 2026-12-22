@@ -42,6 +42,8 @@ mod partition_host_cas;
 mod pl_sql;
 #[path = "support/poll.rs"]
 mod poll;
+#[path = "support/probe_store.rs"]
+mod probe_store;
 #[path = "ddl/r10p11_alter_drop_integrity.rs"]
 mod r10p11_alter_drop_integrity;
 #[path = "ddl/r10p12_attach_partition_rekey.rs"]

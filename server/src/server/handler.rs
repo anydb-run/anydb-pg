@@ -11,11 +11,9 @@ use anydb_engine_spi::{
 use anydb_net::{CancelReq, CoreHook};
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::{AuthLookup, ReplHandlerSpi, SqlSessionSpi};
-use hio::{
-  Either, select,
-  sync::AbortToken,
-  time::{sleep, timeout},
-};
+use hio::{Either, select};
+use hio_exec::{sleep, timeout};
+use hio_sync::AbortToken;
 
 use super::*;
 use crate::{Incoming, cancel::CancelMatch, negotiate, session::seed::pinned};

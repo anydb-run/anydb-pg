@@ -1,9 +1,8 @@
 use std::{error, fmt::Display, rc::Rc, str::from_utf8};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_pg_err::PgDiag;
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
 use hio_sync::AbortSource;
 
@@ -16,7 +15,7 @@ fn boxed(error: impl Display) -> Box<dyn error::Error> {
 }
 
 pub(super) async fn exec(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -36,7 +35,7 @@ pub(super) async fn exec(
 }
 
 pub(super) async fn query(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<Vec<Option<Vec<u8>>>>, Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -61,7 +60,7 @@ pub(super) async fn query(
 }
 
 pub(super) async fn text_li(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<String>, Box<dyn error::Error>> {
   Ok(
@@ -81,7 +80,7 @@ pub(super) async fn text_li(
 }
 
 pub(super) async fn row_text_li(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<Vec<Vec<String>>, Box<dyn error::Error>> {
   Ok(
@@ -103,7 +102,7 @@ pub(super) async fn row_text_li(
 }
 
 pub(super) async fn expect_sqlstate(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
   sqlstate: &str,
 ) -> Result<(), Box<dyn error::Error>> {
@@ -124,8 +123,8 @@ pub(super) async fn expect_sqlstate(
 }
 
 pub(super) async fn superuser_session(
-  engine: &Rc<EngineCtx<MockTiKvClient>>,
-) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+  engine: &Rc<EngineCtx<ScopedMemKvStore>>,
+) -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await
@@ -135,7 +134,7 @@ pub(super) async fn superuser_session(
 }
 
 pub(super) async fn portal_tag(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   name: &str,
   sql: &str,
 ) -> Result<String, Box<dyn error::Error>> {

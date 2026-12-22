@@ -8,7 +8,7 @@ use core::{
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, LockStrength, LockWait, OwnedDatum, SqlType, TableId, TimeoutBudget, strinc,
+  ColId, LockStrength, LockWait, OwnedDatum, PgDiag, SqlType, TableId, TimeoutBudget, strinc,
 };
 use anydb_catalog::{FkAction, FkMatch, TableMeta};
 use anydb_engine_spi::SessionIdentity;
@@ -18,13 +18,12 @@ use anydb_exec::{
 };
 use anydb_expr::EvalEffect;
 use anydb_index::{Handle, IndexEntry};
-use anydb_kv::KvClient;
-use anydb_pg_err::{PgDiag, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR};
+use anydb_kv_spi::KvStore;
+use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR};
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_pg_sysview::{GucWrite, SequenceState};
 use anydb_store::{SqlTxn, TableStore};
-use hio::sync::Mutex;
-use hio_sync::AbortToken;
+use hio_sync::{AbortToken, Mutex};
 use ihash::{HashMap, HashSet, HashSetExt};
 
 use super::{
@@ -102,7 +101,7 @@ impl Drop for CascadeFrameGuard {
 
 /// Executes post-write referential actions (`CASCADE`, `SET NULL`,
 /// `SET DEFAULT`) and `NO ACTION` validation for one deleted or re-keyed parent row.
-pub(super) async fn apply_incoming_fk_li<B: KvClient>(
+pub(super) async fn apply_incoming_fk_li<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   incoming_li: &[IncomingFk],
   cache: &mut [Option<ResolvedIncomingFk>],
@@ -394,7 +393,7 @@ pub(super) async fn apply_incoming_fk_li<B: KvClient>(
 }
 
 /// Finds all rows in `leaf_store` whose `child_parent_col_li` match `old_val_li`.
-async fn find_matching_child_rows<B: KvClient>(
+async fn find_matching_child_rows<B: KvStore + Clone + 'static>(
   txn: &mut SqlTxn<B>,
   child_parent_meta: &TableMeta,
   leaf_meta: &TableMeta,
@@ -432,7 +431,7 @@ async fn find_matching_child_rows<B: KvClient>(
       .decode(
         &raw,
         &leaf_full,
-        anydb_store::RowKeyAad::new(txn.keyspace_id(), &key),
+        anydb_tuple::RowKeyAad::new(txn.keyspace_id(), &key),
       )
       .map_err(store_error_diag)?;
     return Ok(vec![(handle, val_li)]);
@@ -513,7 +512,7 @@ struct CascadeActionSpec {
   op: CascadeOpSpec,
 }
 
-struct CascadeSpecReq<'a, B: KvClient> {
+struct CascadeSpecReq<'a, B: KvStore + Clone + 'static> {
   bridge: &'a BridgeCtx<'a, B>,
   child_meta: &'a TableMeta,
   fk_col_li: &'a [ColId],
@@ -525,7 +524,7 @@ struct CascadeSpecReq<'a, B: KvClient> {
   new_val_li: Option<&'a [OwnedDatum]>,
 }
 
-fn build_cascade_action_spec<B: KvClient>(
+fn build_cascade_action_spec<B: KvStore + Clone + 'static>(
   req: CascadeSpecReq<'_, B>,
 ) -> PgResult<CascadeActionSpec> {
   let CascadeSpecReq {
@@ -617,7 +616,7 @@ fn build_cascade_action_spec<B: KvClient>(
   })
 }
 
-async fn run_cascade_action<B: KvClient>(
+async fn run_cascade_action<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   spec: CascadeActionSpec,
   cascade_state: Rc<RefCell<CascadeState>>,

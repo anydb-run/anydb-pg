@@ -1,12 +1,12 @@
 //! Template cloning must never lower a durable sequence watermark.
 
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
 use anydb_autoid::AutoIdKey;
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::autoid_key;
-use anydb_kv::{GetReq, KvClient, ReadMode};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -18,35 +18,27 @@ use crate::{statement as pl_sql, support};
 type TestResult = Result<(), String>;
 
 /// Reads one durable `SYS_AUTOID` watermark without advancing it.
-async fn watermark(engine: &EngineCtx<MockTiKvClient>, key: AutoIdKey) -> Result<i64, String> {
+async fn watermark(engine: &EngineCtx<ScopedMemKvStore>, key: AutoIdKey) -> Result<i64, String> {
   let kv = engine.kv_backend();
-  let ts = kv.tso().await.map_err(|e| e.to_string())?;
-  let value_li = kv
-    .get(GetReq {
-      key_li: vec![autoid_key(
-        key.org_id(),
-        key.db_id(),
-        key.kind(),
-        key.object_id(),
-        key.sub_id(),
-      )],
-      ts,
-      mode: ReadMode::Leader,
-      budget: TimeoutBudget::empty(),
-      now: Instant::now(),
-      request_source: Some("rev07f3e4a_clone".into()),
-    })
+  let raw_key = autoid_key(
+    key.org_id(),
+    key.db_id(),
+    key.kind(),
+    key.object_id(),
+    key.sub_id(),
+  );
+  let value = kv
+    .get(&raw_key, None, None)
     .await
     .map_err(|e| e.to_string())?;
-  value_li
-    .first()
-    .and_then(|value| value.as_deref())
+  value
+    .as_deref()
     .and_then(|raw| raw.try_into().ok().map(i64::from_be_bytes))
     .ok_or_else(|| String::from("missing durable watermark"))
 }
 
 fn independent_key(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org: OrgId,
   db: DatabaseId,
   name: &str,

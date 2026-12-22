@@ -6,13 +6,15 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{DatabaseId, OrgId, SchemaId, TableId};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget};
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::InvalidationKey;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EngineCtx, instance::InvalidationRx};
 use anydb_runtime::AnyDbConfig;
-use hio::{MockRuntime, chan::mpmc, time::sleep};
+use hio::MockRuntime;
+use hio_chan::mpmc;
+use hio_exec::sleep;
 
 use crate::topology as support_topology;
 
@@ -56,10 +58,14 @@ fn local_invalidation_wakes_the_infra_core_without_sleep_latency() -> TestResult
       ..AnyDbConfig::default()
     };
     let worker =
-      move |_worker: usize, _engine: Rc<EngineCtx<MockTiKvClient>>, mut inv: InvalidationRx| {
+      move |_worker: usize, engine: Rc<EngineCtx<ScopedMemKvStore>>, mut inv: InvalidationRx| {
         let src_tx = src_tx.clone();
         let round_tx = round_tx.clone();
         async move {
+          engine
+            .ensure_org_dbs_loaded(OrgId::new(3), TimeoutBudget::empty())
+            .await
+            .map_err(|err| err.to_string())?;
           let mut round_dur_li = Vec::with_capacity(ROUND_CNT - 1);
           for round in 0..ROUND_CNT {
             let start = Instant::now();
@@ -120,10 +126,11 @@ fn dropped_source_shuts_the_infra_core_down_cleanly() -> TestResult {
       worker_core_cnt: 1,
       ..AnyDbConfig::default()
     };
-    let worker = |_worker: usize, _engine: Rc<EngineCtx<MockTiKvClient>>, _inv: InvalidationRx| async move {
-      sleep(Duration::from_millis(30)).await;
-      Ok::<(), String>(())
-    };
+    let worker =
+      |_worker: usize, _engine: Rc<EngineCtx<ScopedMemKvStore>>, _inv: InvalidationRx| async move {
+        sleep(Duration::from_millis(30)).await;
+        Ok::<(), String>(())
+      };
     let boot_li = support_topology::run_mock_topology(cfg, &stop, &src_rx, worker)?;
     assert_eq!(boot_li.len(), 2);
     Ok::<(), Box<dyn error::Error>>(())

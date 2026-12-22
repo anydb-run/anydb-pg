@@ -2,7 +2,7 @@
 
 use anydb_base::{TimeoutBudget, next_key, tso_physical_ms};
 use anydb_engine_spi::SessionIdentity;
-use anydb_fts::{ShardedGin, TiKvGinStore};
+use anydb_fts::{KvGinStore, ShardedGin};
 use anydb_index::Handle;
 use anydb_store::TableStore;
 
@@ -17,7 +17,7 @@ const HNSW_CLEANUP_FLUSH_BATCH: usize = 256;
 /// Handles scanned and probed per bounded partition purge batch.
 const PURGE_HANDLE_BATCH: u32 = 1_024;
 
-pub(super) async fn detach_partition<B: KvClient>(
+pub(super) async fn detach_partition<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   bridge: Option<&BridgeCtx<'_, B>>,
   action: &AlterAction,
@@ -156,7 +156,7 @@ pub(super) async fn detach_partition<B: KvClient>(
   Ok(ActionFlow::Stop)
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Collects the shared parent GIN documents and HNSW nodes that one
   /// partition child will retire once its truncate or detach commits.
   ///
@@ -252,7 +252,7 @@ impl<B: KvClient> EngineCtx<B> {
       }
       let tso_ms = tso_physical_ms(self.store.tso.tso().await.map_err(store_diag)?);
       {
-        let mut store = TiKvGinStore::new(&mut txn);
+        let mut store = KvGinStore::new(&mut txn);
         for gin in &gin_li {
           for handle in handle_li {
             gin
@@ -309,7 +309,7 @@ impl<B: KvClient> EngineCtx<B> {
 }
 
 /// Enumerates every leaf descriptor in the subtree rooted at `table`.
-fn partition_leaf_meta_li<B: KvClient>(
+fn partition_leaf_meta_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   table: &TableMeta,
@@ -347,7 +347,7 @@ fn partition_leaf_meta_li<B: KvClient>(
 
 /// Scans target leaf handles in bounded pages and drops handles also present in
 /// any sibling leaf, probing only the current page against sibling row keys.
-async fn collect_survivor_handle_li<B: KvClient>(
+async fn collect_survivor_handle_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   target_leaf_li: &[TableMeta],
   sibling_leaf_li: &[TableMeta],

@@ -1,207 +1,30 @@
 //! r14p1: durable epoch-tagged write transaction ids eliminate 32-bit TSO truncation.
 
-use std::{
-  cell::{Cell, RefCell},
-  collections::VecDeque,
-  error,
-  rc::Rc,
-  time::Instant,
-};
+use std::{error, rc::Rc};
 
-use anydb_base::{AdaptiveWindow, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{Catalog, FIRST_NORMAL_TXID, TxIdWatermark, txid_watermark_key};
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, Route,
-  ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
-use anydb_kv_mock::{MockCluster, MockTiKvClient, PairLi, ValueLi};
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
+use probe_store::ProbeStore;
 
+#[path = "support/probe_store.rs"]
+mod probe_store;
 mod support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type RowList = Vec<Vec<Option<Vec<u8>>>>;
 
-/// Wrapper that returns scripted PD TSO values before delegating to the mock cluster.
-#[derive(Clone)]
-struct ScriptedTsoClient {
-  inner: MockTiKvClient,
-  queue: Rc<RefCell<VecDeque<u64>>>,
-  last_ts: Rc<Cell<u64>>,
-}
-
-impl KvIdentity for ScriptedTsoClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvTxnRpc for ScriptedTsoClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<ValueLi> {
-    self.inner.buffer_get(req).await
-  }
-}
-
-impl KvClient for ScriptedTsoClient {
-  async fn tso(&self) -> KvResult<u64> {
-    let next = if let Some(ts) = self.queue.borrow_mut().pop_front() {
-      let prev = self.last_ts.get();
-      assert!(
-        ts > prev,
-        "scripted TSO must strictly increase: {ts} <= {prev}"
-      );
-      ts
-    } else {
-      self
-        .inner
-        .tso()
-        .await?
-        .max(self.last_ts.get().saturating_add(1))
-    };
-    self.last_ts.set(next);
-    Ok(next)
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<ValueLi> {
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<PairLi> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn get_store_safe_ts(
-    &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
-  }
-
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
-  }
-}
-
 fn compose_tso(physical_ms: u64, logical: u64) -> u64 {
   (physical_ms << 18) | logical
 }
 
-async fn run_sql<B: KvClient>(
+async fn run_sql<B: KvStore + Clone + 'static>(
   session: &mut EmbedSqlSession<B>,
   text: &str,
 ) -> Result<RowList, Box<dyn error::Error>> {
@@ -241,17 +64,11 @@ fn cell_i64(row: &[Option<Vec<u8>>], col: usize) -> Result<i64, Box<dyn error::E
 fn colliding_low32_tso_and_reserved_low32_get_distinct_normal_xmin() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cfg = AnyDbConfig::default();
     let codec = support::resolve_keyspace(&cluster, &cfg)?;
-    let base_client = MockTiKvClient::new(cluster.clone(), codec);
-    let ts_queue = Rc::new(RefCell::new(VecDeque::new()));
-    let client = ScriptedTsoClient {
-      inner: base_client,
-      queue: Rc::clone(&ts_queue),
-      last_ts: Rc::new(Cell::new(0)),
-    };
-    let engine = Rc::new(EngineCtx::from_backend(client, &cfg)?);
+    let (client, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(client, codec, &cfg)?);
     let (org, db, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -270,9 +87,9 @@ fn colliding_low32_tso_and_reserved_low32_get_distinct_normal_xmin() -> TestResu
     assert_eq!(ts_b.wrapping_sub(ts_a), 1_u64 << 32);
     assert_eq!(ts_a as u32, ts_b as u32);
 
-    ts_queue.borrow_mut().push_back(ts_a);
+    metric.scripted_tso_q.borrow_mut().push_back(ts_a);
     run_sql(&mut session, "INSERT INTO r14p1_t VALUES (1, 10)").await?;
-    ts_queue.borrow_mut().push_back(ts_b);
+    metric.scripted_tso_q.borrow_mut().push_back(ts_b);
     run_sql(&mut session, "INSERT INTO r14p1_t VALUES (2, 20)").await?;
 
     let rows = run_sql(&mut session, "SELECT id, xmin FROM r14p1_t ORDER BY id").await?;
@@ -298,9 +115,9 @@ fn colliding_low32_tso_and_reserved_low32_get_distinct_normal_xmin() -> TestResu
     assert_eq!(reserved_1 as u32, 1);
     assert_eq!(reserved_2 as u32, 2);
 
-    ts_queue.borrow_mut().push_back(reserved_1);
+    metric.scripted_tso_q.borrow_mut().push_back(reserved_1);
     run_sql(&mut session, "INSERT INTO r14p1_t VALUES (3, 30)").await?;
-    ts_queue.borrow_mut().push_back(reserved_2);
+    metric.scripted_tso_q.borrow_mut().push_back(reserved_2);
     run_sql(&mut session, "INSERT INTO r14p1_t VALUES (4, 40)").await?;
 
     let res_rows = run_sql(
@@ -338,11 +155,12 @@ fn colliding_low32_tso_and_reserved_low32_get_distinct_normal_xmin() -> TestResu
 fn restart_advances_xmin_and_exhaustion_leaves_no_business_writes() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let cfg = AnyDbConfig::default();
     let codec = support::resolve_keyspace(&cluster, &cfg)?;
-    let engine_a = Rc::new(EngineCtx::from_backend(
-      MockTiKvClient::new(cluster.clone(), codec.clone()),
+    let engine_a = Rc::new(EngineCtx::from_backend_with_keyspace(
+      cluster.scoped(codec.clone()),
+      codec.clone(),
       &cfg,
     )?);
     let (org, db, role) = engine_a
@@ -365,8 +183,9 @@ fn restart_advances_xmin_and_exhaustion_leaves_no_business_writes() -> TestResul
     drop(engine_a);
 
     // Simulated restart against the same durable cluster.
-    let engine_b = Rc::new(EngineCtx::from_backend(
-      MockTiKvClient::new(cluster.clone(), codec.clone()),
+    let engine_b = Rc::new(EngineCtx::from_backend_with_keyspace(
+      cluster.scoped(codec.clone()),
+      codec.clone(),
       &cfg,
     )?);
     let mut sess_b = EmbedSqlSession::new(Rc::clone(&engine_b), auth.clone());
@@ -378,7 +197,7 @@ fn restart_advances_xmin_and_exhaustion_leaves_no_business_writes() -> TestResul
     // Exhaust the durable watermark on a fresh engine so its local cache is empty.
     drop(sess_b);
     drop(engine_b);
-    let raw_client = MockTiKvClient::new(cluster, codec);
+    let raw_client = cluster.scoped(codec.clone());
     let catalog = Catalog::new(raw_client.clone())?;
     let near_end = TxIdWatermark {
       org_id,
@@ -394,7 +213,9 @@ fn restart_advances_xmin_and_exhaustion_leaves_no_business_writes() -> TestResul
       )
       .await?;
 
-    let engine_c = Rc::new(EngineCtx::from_backend(raw_client, &cfg)?);
+    let engine_c = Rc::new(EngineCtx::from_backend_with_keyspace(
+      raw_client, codec, &cfg,
+    )?);
     let mut sess_c = EmbedSqlSession::new(engine_c, auth);
     let failed = run_sql(&mut sess_c, "INSERT INTO r14p1_r VALUES (3, 30)").await;
     assert!(failed.is_err());

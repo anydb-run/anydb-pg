@@ -5,7 +5,7 @@ use std::{pin::pin, rc::Rc};
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation, engine::seed_id,
 };
@@ -23,11 +23,11 @@ async fn setup_recreated_site_db(
   org_name: &str,
 ) -> Result<
   (
-    Rc<EngineCtx<MockTiKvClient>>,
+    Rc<EngineCtx<ScopedMemKvStore>>,
     OrgId,
     DatabaseId,
     Tso,
-    PgOrgAuth<MockTiKvClient>,
+    PgOrgAuth<ScopedMemKvStore>,
   ),
   String,
 > {

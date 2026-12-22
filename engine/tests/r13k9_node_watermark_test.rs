@@ -5,11 +5,10 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{OrgId, TimeoutBudget, Tso, UserId};
+use anydb_base::{KeyspaceCodec, OrgId, TimeoutBudget, Tso, UserId};
 use anydb_catalog::{CatalogInvalidation, MeshLockWake};
 use anydb_cdc::InvalidationKey;
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
   EngineCtx, RuntimeInvalidation, TopologyRuntime,
   engine::UserRevoke,
@@ -22,21 +21,20 @@ use anydb_pg_engine::{
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{AnyDbConfig, Error as RuntimeError, Result as RuntimeResult};
 use anydb_runtime_mock::MockCdcFeed;
-use hio::{
-  MockRuntime,
-  chan::{mpmc, oneshot, spsc},
-  time::sleep,
-};
+use hio::MockRuntime;
+use hio_chan::{mpmc, oneshot, spsc};
+use hio_exec::sleep;
 
 fn test_engine(
-  cluster: &MockCluster,
+  cluster: &MockKvCluster,
   codec: &KeyspaceCodec,
   node_id: u32,
   core_id: usize,
-) -> RuntimeResult<EngineCtx<MockTiKvClient>> {
-  let client = MockTiKvClient::new(cluster.clone(), codec.clone());
-  let engine = EngineCtx::from_backend_with_wake(
+) -> RuntimeResult<EngineCtx<ScopedMemKvStore>> {
+  let client = cluster.scoped(codec.clone());
+  let engine = EngineCtx::from_backend_with_keyspace_and_wake(
     client,
+    codec.clone(),
     &AnyDbConfig::default(),
     node_id,
     Rc::new(MeshLockWake::new()?),
@@ -45,7 +43,7 @@ fn test_engine(
   Ok(engine)
 }
 
-fn advance(engine: &EngineCtx<MockTiKvClient>, ts: u64) {
+fn advance(engine: &EngineCtx<ScopedMemKvStore>, ts: u64) {
   let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
     InvalidationKey::Org {
       org_id: OrgId::new(1),
@@ -258,15 +256,23 @@ fn worker_observes_gc_lease_leadership_from_summary() -> RuntimeResult<()> {
     let plugin_set = PluginSet::new();
     let (stop_tx, stop_rx) = mpmc::null_async();
     let (_source_tx, source_rx) = mpmc::bounded_async::<CatalogInvalidation>(4);
-    let _boot_li = run_topology_with_boot::<MockTiKvClient, MockCdcFeed, _, _, _, _>(
+    let _boot_li = run_topology_with_boot::<ScopedMemKvStore, MockCdcFeed, _, _, _, _>(
       cfg,
       TopologyRuntime {
         plugin_set: &plugin_set,
         boot: |cfg, _core| async move {
-          let cluster = MockCluster::new();
-          let codec = cluster.codec("anydb")?;
-          let client = MockTiKvClient::new(cluster, codec);
-          EngineCtx::from_backend_with_wake(client, &cfg, 78, Rc::new(MeshLockWake::new()?))
+          let cluster = MockKvCluster::new();
+          let codec = cluster
+            .register_keyspace("anydb")
+            .map_err(|err| RuntimeError::config(err.to_string()))?;
+          let client = cluster.scoped(codec.clone());
+          EngineCtx::from_backend_with_keyspace_and_wake(
+            client,
+            codec,
+            &cfg,
+            78,
+            Rc::new(MeshLockWake::new()?),
+          )
         },
       },
       &stop_rx,
@@ -403,15 +409,23 @@ fn two_instances_with_identical_node_id_stay_isolated() -> RuntimeResult<()> {
     let plugin_set = PluginSet::new();
     let (stop_tx, stop_rx) = mpmc::null_async();
     let (_source_tx, source_rx) = mpmc::bounded_async::<CatalogInvalidation>(4);
-    let _boot_li = run_topology_with_boot::<MockTiKvClient, MockCdcFeed, _, _, _, _>(
+    let _boot_li = run_topology_with_boot::<ScopedMemKvStore, MockCdcFeed, _, _, _, _>(
       cfg,
       TopologyRuntime {
         plugin_set: &plugin_set,
         boot: |cfg, _core| async move {
-          let cluster = MockCluster::new();
-          let codec = cluster.codec("anydb")?;
-          let client = MockTiKvClient::new(cluster, codec);
-          EngineCtx::from_backend_with_wake(client, &cfg, 77, Rc::new(MeshLockWake::new()?))
+          let cluster = MockKvCluster::new();
+          let codec = cluster
+            .register_keyspace("anydb")
+            .map_err(|err| RuntimeError::config(err.to_string()))?;
+          let client = cluster.scoped(codec.clone());
+          EngineCtx::from_backend_with_keyspace_and_wake(
+            client,
+            codec,
+            &cfg,
+            77,
+            Rc::new(MeshLockWake::new()?),
+          )
         },
       },
       &stop_rx,
@@ -458,10 +472,12 @@ fn two_instances_with_identical_node_id_stay_isolated() -> RuntimeResult<()> {
 fn consumed_watermark_ignores_revocation_races_and_replayed_stale_events() -> RuntimeResult<()> {
   let rt = MockRuntime::new().map_err(|err| RuntimeError::runtime(err.to_string()))?;
   rt.block_on(async {
-    let cluster = MockCluster::new();
-    let codec = cluster.codec("anydb")?;
+    let cluster = MockKvCluster::new();
+    let codec = cluster
+      .register_keyspace("anydb")
+      .map_err(|err| RuntimeError::config(err.to_string()))?;
     let core0 = test_engine(&cluster, &codec, 709, 0)?;
-    let published = async |engine: &EngineCtx<MockTiKvClient>| -> RuntimeResult<u64> {
+    let published = async |engine: &EngineCtx<ScopedMemKvStore>| -> RuntimeResult<u64> {
       engine.publish_node_lease(TimeoutBudget::empty()).await?;
       Ok(
         engine
@@ -555,15 +571,23 @@ fn sql_worker_core_configures_256_net_buf_pool_cap() -> RuntimeResult<()> {
   let plugin_set = PluginSet::new();
   let (stop_tx, stop_rx) = mpmc::null_async();
   let (_source_tx, source_rx) = mpmc::bounded_async::<CatalogInvalidation>(4);
-  let _boot_li = run_topology_with_boot::<MockTiKvClient, MockCdcFeed, _, _, _, _>(
+  let _boot_li = run_topology_with_boot::<ScopedMemKvStore, MockCdcFeed, _, _, _, _>(
     cfg,
     TopologyRuntime {
       plugin_set: &plugin_set,
       boot: |cfg, _core| async move {
-        let cluster = MockCluster::new();
-        let codec = cluster.codec("anydb")?;
-        let client = MockTiKvClient::new(cluster, codec);
-        EngineCtx::from_backend_with_wake(client, &cfg, 78, Rc::new(MeshLockWake::new()?))
+        let cluster = MockKvCluster::new();
+        let codec = cluster
+          .register_keyspace("anydb")
+          .map_err(|err| RuntimeError::config(err.to_string()))?;
+        let client = cluster.scoped(codec.clone());
+        EngineCtx::from_backend_with_keyspace_and_wake(
+          client,
+          codec,
+          &cfg,
+          78,
+          Rc::new(MeshLockWake::new()?),
+        )
       },
     },
     &stop_rx,

@@ -1,7 +1,7 @@
 //! Per-row correlated subquery plans for embedded DML statements.
 
 use anydb_exec::DmlCorrelatedSubquery;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{
   ctx::{PlanCompileCfg, compile_plan_rc_with_spi},
@@ -15,7 +15,7 @@ use super::{
 /// The shared subquery cell is seeded by the caller with the pre-evaluated
 /// uncorrelated subqueries, so every DML clause reads one consistent slot
 /// space. Correlated plans are rebuilt per locked row by the executor.
-pub(crate) async fn build_dml_correlated<B: KvClient>(
+pub(crate) async fn build_dml_correlated<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanIr,
   root: PlanId,
@@ -35,7 +35,6 @@ pub(crate) async fn build_dml_correlated<B: KvClient>(
     LeafPlan {
       plan_rc: &plan_rc,
       pushdown_map: HashMap::default(),
-      scan_dag_map: HashMap::default(),
       sql_srf,
       stats: None,
     },
@@ -58,7 +57,7 @@ pub(crate) async fn build_dml_correlated<B: KvClient>(
 ///
 /// `INSERT ... SELECT` feeds the source pipeline straight into the insert
 /// executor, so the host never materializes a second copy of the source rows.
-pub(crate) async fn compile_dml_input<B: KvClient>(
+pub(crate) async fn compile_dml_input<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanIr,
   root: PlanId,
@@ -86,7 +85,7 @@ pub(crate) async fn compile_dml_input<B: KvClient>(
     sys_host,
     cte_state: cte_state.clone(),
     gin,
-    dag_stat: None,
+    scan_stat: None,
     outer: None,
     sql_srf,
     reorder_report: None,

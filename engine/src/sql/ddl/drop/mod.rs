@@ -1,6 +1,6 @@
 //! DROP execution dispatch.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::{
   acl_object::effective_obj_owner,
@@ -20,7 +20,7 @@ mod table;
 mod view;
 
 /// Request shared by the per-kind relation drop handlers.
-pub(super) struct DropLiReq<'a, B: KvClient> {
+pub(super) struct DropLiReq<'a, B: KvStore + Clone + 'static> {
   pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
   pub(super) search_li: &'a [String],
@@ -34,7 +34,7 @@ pub(super) struct DropLiReq<'a, B: KvClient> {
 ///
 /// The schema qualifier and the session search path both take part, so a
 /// same-named relation in another schema never receives the drop.
-fn resolve_dropped_table<B: KvClient>(
+fn resolve_dropped_table<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   table_parts: &[String],
@@ -65,7 +65,7 @@ fn resolve_dropped_table<B: KvClient>(
   })
 }
 
-pub(super) async fn exec_drop<B: KvClient>(
+pub(super) async fn exec_drop<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   drop: &DropStmt,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,

@@ -57,6 +57,8 @@ mod pl_sql;
 mod portal;
 #[path = "sql/portal.rs"]
 mod portal_test;
+#[path = "support/probe_store.rs"]
+mod probe_store;
 #[path = "sql/r10k9_index_expr_col_id.rs"]
 mod r10k9_index_expr_col_id;
 #[path = "sql/r1j1_engine_consistency.rs"]
@@ -132,4 +134,6 @@ mod sql_test_suite;
 mod stack;
 #[path = "sql/stage5_sql_seal.rs"]
 mod stage5_sql_seal;
+#[path = "support/stats_write.rs"]
+mod stats_write;
 mod support;

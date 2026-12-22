@@ -18,11 +18,11 @@ use std::{
 };
 
 use anydb_base::{EngineKind, OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling};
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, PluginFuncDef, PluginHost};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, PgOrgAuth, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_plugin_spi::{PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginSpec};
+use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSpec};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -42,7 +42,7 @@ fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> 
 
 /// Runs one statement batch and fails the test on error.
 async fn run(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   batch: &str,
 ) -> Result<(), Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -57,7 +57,7 @@ async fn run(
 
 /// Runs one statement expected to fail and returns its `SQLSTATE`.
 async fn fail_state(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   text: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   fail_message(session, text).await.map(|(state, _)| state)
@@ -65,7 +65,7 @@ async fn fail_state(
 
 /// Runs one statement expected to fail and returns its `SQLSTATE` and message.
 async fn fail_message(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   text: &str,
 ) -> Result<(String, String), Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -81,7 +81,7 @@ async fn fail_message(
 
 /// Returns the first cell of one query as UTF-8 text.
 async fn cell(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   query: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -106,10 +106,10 @@ async fn cell(
 
 /// Resolves one plain login of the seeded org through the auth plane.
 async fn login_as(
-  engine: &Rc<EngineCtx<MockTiKvClient>>,
+  engine: &Rc<EngineCtx<ScopedMemKvStore>>,
   org: &str,
   role: &str,
-) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+) -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let auth = PgOrgAuth::new(Rc::clone(engine), 0, Some(org))
     .map_err(|err| format!("auth plane: {err:?}"))?;
   let req = EngineLoginReq {
@@ -131,8 +131,8 @@ async fn login_as(
 
 /// Admin session and engine of one seeded simulator instance.
 struct Suite {
-  engine: Rc<EngineCtx<MockTiKvClient>>,
-  admin: EmbedSqlSession<MockTiKvClient>,
+  engine: Rc<EngineCtx<ScopedMemKvStore>>,
+  admin: EmbedSqlSession<ScopedMemKvStore>,
 }
 
 async fn build_suite(plugin: bool) -> Result<Suite, Box<dyn error::Error>> {
@@ -165,7 +165,7 @@ struct SpiProbePlugin;
 fn spi_read_fn(
   _args: &[OwnedDatum],
   ctx: &mut dyn PluginHost,
-) -> anydb_plugin_spi::Result<OwnedDatum> {
+) -> anydb_engine_spi::Result<OwnedDatum> {
   let out = ctx.exec_sql("SELECT count(*) FROM r4_spi_t", true, 0)?;
   Ok(
     out
@@ -179,7 +179,7 @@ fn spi_read_fn(
 fn spi_write_ro_fn(
   _args: &[OwnedDatum],
   ctx: &mut dyn PluginHost,
-) -> anydb_plugin_spi::Result<OwnedDatum> {
+) -> anydb_engine_spi::Result<OwnedDatum> {
   ctx.exec_sql("INSERT INTO r4_spi_t VALUES (99)", true, 0)?;
   Ok(OwnedDatum::Int8(0))
 }
@@ -187,7 +187,7 @@ fn spi_write_ro_fn(
 fn spi_write_rw_fn(
   _args: &[OwnedDatum],
   ctx: &mut dyn PluginHost,
-) -> anydb_plugin_spi::Result<OwnedDatum> {
+) -> anydb_engine_spi::Result<OwnedDatum> {
   ctx.exec_sql("INSERT INTO r4_spi_t VALUES (99)", false, 0)?;
   Ok(OwnedDatum::Int8(0))
 }
@@ -195,7 +195,7 @@ fn spi_write_rw_fn(
 fn spi_explain_insert_fn(
   _args: &[OwnedDatum],
   ctx: &mut dyn PluginHost,
-) -> anydb_plugin_spi::Result<OwnedDatum> {
+) -> anydb_engine_spi::Result<OwnedDatum> {
   ctx.exec_sql("EXPLAIN ANALYZE INSERT INTO r4_spi_t VALUES (99)", true, 0)?;
   Ok(OwnedDatum::Int8(0))
 }
@@ -203,7 +203,7 @@ fn spi_explain_insert_fn(
 fn spi_echo_fn(
   args: &[OwnedDatum],
   _ctx: &mut dyn PluginHost,
-) -> anydb_plugin_spi::Result<OwnedDatum> {
+) -> anydb_engine_spi::Result<OwnedDatum> {
   Ok(args.first().cloned().unwrap_or(OwnedDatum::Null))
 }
 

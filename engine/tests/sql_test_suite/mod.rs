@@ -7,10 +7,9 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{Oid, RoleScope, SqlType, TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_base::{Oid, OidMap, RoleScope, SqlType, TimeoutBudget, TimeoutCeiling};
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_pg_err::OidMap;
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -24,14 +23,14 @@ fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> 
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 
-fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
+fn diag(error: Box<anydb_base::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
 async fn new_session() -> Result<
   (
-    Rc<EngineCtx<MockTiKvClient>>,
-    EmbedSqlSession<MockTiKvClient>,
+    Rc<EngineCtx<ScopedMemKvStore>>,
+    EmbedSqlSession<ScopedMemKvStore>,
   ),
   Box<dyn error::Error>,
 > {
@@ -45,7 +44,7 @@ async fn new_session() -> Result<
 }
 
 async fn run_sql<'a>(
-  session: &'a mut EmbedSqlSession<MockTiKvClient>,
+  session: &'a mut EmbedSqlSession<ScopedMemKvStore>,
   text: &str,
   budget: TimeoutBudget,
 ) -> Result<Vec<ExecOutput<'a>>, Box<dyn error::Error>> {

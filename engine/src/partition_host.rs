@@ -1,4 +1,4 @@
-//! Partition host over the embedded catalog and TiKV backend.
+//! Partition host over the embedded catalog and KV backend.
 //!
 //! `anydb_partition` owns the routing algebra and the detached-range
 //! lifecycle; this module supplies the two host seams it needs. Every durable
@@ -10,12 +10,13 @@
 use std::time::Instant;
 
 use anydb_base::{
-  ColId, DatabaseId, EngineKind, KeyBound, KeyspaceSlot, OrgId, TableId, TimeoutBudget, TimeoutKind,
+  ColId, DatabaseId, EngineKind, Error as BaseError, KeyBound, KeyspaceSlot, OrgId, TableId,
+  TimeoutBudget, TimeoutKind,
 };
-use anydb_catalog::TableMeta;
+use anydb_catalog::{TableMeta, tso_to_hlc_u64};
 use anydb_ddl::{Error as DdlError, GcQueue, GcTask, SchemaEpoch, physical_range_li};
 use anydb_engine_spi::DestroyHost;
-use anydb_kv::{KvClient, ReadMode, ScanReq as KvScanReq, TiKvClient};
+use anydb_kv_spi::{KeyRange, KvErr, KvStore};
 use anydb_partition::{
   Error as AnydbPartitionError, PartBound, PartitionCatalogReq, PartitionHost, PartitionState,
   ScanPartOutcome, ScanReq, ScanRow,
@@ -23,15 +24,18 @@ use anydb_partition::{
 use anydb_runtime::{Error, Result};
 use anydb_store::{Error as StoreError, TableStore};
 use hio_sync::{AbortSource, AbortToken};
-use hipstr::LocalHipStr;
 
-use crate::{engine::EngineCtx, sql::exec_bridge::handle_col, tier2::datum_to_part_value};
+use crate::{
+  engine::{EngineCtx, PendingKvStore},
+  sql::exec_bridge::handle_col,
+  tier2::datum_to_part_value,
+};
 
 /// Bounded page size when scanning a default partition during attach validation.
 const MATCH_SCAN_PAGE: u32 = 1_024;
 
 /// Host implementation bound to one root table of one embedded engine.
-pub struct EmbedPartitionHost<'a, B: KvClient = TiKvClient> {
+pub struct EmbedPartitionHost<'a, B: KvStore + Clone + 'static = PendingKvStore> {
   engine: &'a EngineCtx<B>,
   org_id: u64,
   db_id: u64,
@@ -39,7 +43,7 @@ pub struct EmbedPartitionHost<'a, B: KvClient = TiKvClient> {
   abort: Option<AbortToken>,
 }
 
-impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
+impl<'a, B: KvStore + Clone + 'static> EmbedPartitionHost<'a, B> {
   /// Binds the host to one logical root table.
   pub fn new(engine: &'a EngineCtx<B>, org_id: u64, db_id: u64, root_table_id: u64) -> Self {
     Self {
@@ -136,13 +140,15 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
       phys_table_id,
       physical_range_li(phys_table_id),
     );
-    task.stamp_keyspace(backend.keyspace(), KeyspaceSlot::Engine(EngineKind::Pg));
+    task.stamp_keyspace(&self.engine.store.keyspace, KeyspaceSlot::Engine(EngineKind::Pg));
     // The queue is stateless; a local instance avoids holding the engine's
     // `RefCell` borrow across the storage round trip.
     let queue = GcQueue::new();
-    queue.persist(&backend, &task, budget).await?;
+    queue
+      .persist(&self.engine.store.keyspace, &backend, &task, budget)
+      .await?;
     let finalised = GcTask {
-      drop_ts: backend.tso().await?,
+      drop_ts: self.engine.store.tso.tso().await?,
       ..task
     };
     queue.finalise(&backend, &finalised, budget).await?;
@@ -160,33 +166,37 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
     // a concurrent commit cannot make the sibling scans disagree on row
     // visibility. Sibling scans run as independent core-local tasks so the
     // fan-out latency is the slowest partition instead of their sum.
-    let ts = backend.tso().await?;
+    let ts = self.engine.store.tso.tso().await?;
+    let read_ts = tso_to_hlc_u64(ts);
     let mut handle_li = Vec::with_capacity(req_li.len());
     for req in req_li {
       let backend = backend.clone();
       handle_li.push(hio::spawn_local(async move {
+        req.budget.check(Instant::now()).map_err(|kind| {
+          if matches!(kind, BaseError::Timeout(TimeoutKind::Lock)) {
+            KvErr::LockTimeout
+          } else {
+            KvErr::Unavailable("partition scan deadline expired".into())
+          }
+        })?;
         let (begin, end) = scan_bound(&req);
         let limit = req.limit.unwrap_or(u32::MAX);
         let pair_li = backend
-          .scan(KvScanReq {
-            begin,
-            end,
-            limit,
-            ts,
-            mode: ReadMode::Leader,
-            busy_threshold_ms: 0,
-            not_fill_cache: true,
-            request_source: LocalHipStr::borrowed("internal_partition"),
-            budget: req.budget,
-            now: Instant::now(),
-          })
+          .scan(
+            &KeyRange::forward(begin, end, limit as usize),
+            Some(read_ts),
+            req.budget.effective_deadline(),
+          )
           .await?;
         let exhausted = pair_li.len() < limit as usize;
-        Ok::<_, anydb_kv::KvError>(ScanPartOutcome {
+        Ok::<_, KvErr>(ScanPartOutcome {
           phys_table_id: req.phys_table_id,
           row_li: pair_li
             .into_iter()
-            .map(|(key, value)| ScanRow { key, value })
+            .map(|pair| ScanRow {
+              key: pair.key,
+              value: pair.val,
+            })
             .collect(),
           exhausted,
         })
@@ -270,7 +280,7 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
         let val_li = store.decode(
           &raw,
           &key_col_li,
-          anydb_store::RowKeyAad::new(txn.keyspace_id(), &key),
+          anydb_tuple::RowKeyAad::new(txn.keyspace_id(), &key),
         )?;
         let mut tuple = Vec::with_capacity(key_col_li.len());
         let mut complete = true;
@@ -451,7 +461,7 @@ impl<'a, B: KvClient> EmbedPartitionHost<'a, B> {
   }
 }
 
-impl<B: KvClient> DestroyHost for EmbedPartitionHost<'_, B> {
+impl<B: KvStore + Clone + 'static> DestroyHost for EmbedPartitionHost<'_, B> {
   type Error = AnydbPartitionError;
 
   async fn enqueue_destroy(
@@ -466,7 +476,7 @@ impl<B: KvClient> DestroyHost for EmbedPartitionHost<'_, B> {
   }
 }
 
-impl<B: KvClient> PartitionHost for EmbedPartitionHost<'_, B> {
+impl<B: KvStore + Clone + 'static> PartitionHost for EmbedPartitionHost<'_, B> {
   async fn scan_window(
     &self,
     req_li: Vec<ScanReq>,

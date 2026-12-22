@@ -15,8 +15,8 @@
 use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::now_us;
+use anydb_cdc::CdcChange;
 use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalMutation};
-use anydb_kv::{CdcEvent, CdcOp};
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
@@ -75,20 +75,20 @@ pub struct RowChange<'a> {
 }
 
 impl<'a> RowChange<'a> {
-  /// Projects one owned CDC event.
+  /// Projects one owned CDC change.
   #[must_use]
-  pub fn from_event(event: &'a CdcEvent) -> Self {
-    let op = match event.op {
-      CdcOp::Insert => RowOp::Insert,
-      CdcOp::Update => RowOp::Update,
-      CdcOp::Delete => RowOp::Delete,
+  pub fn from_change(change: &'a CdcChange) -> Self {
+    let op = match (change.op, change.old_value.as_deref()) {
+      (ChangeOp::Delete, _) => RowOp::Delete,
+      (ChangeOp::Put, Some(_)) => RowOp::Update,
+      (ChangeOp::Put, None) => RowOp::Insert,
     };
     Self {
       op,
-      key: &event.key,
-      value: (op != RowOp::Delete).then_some(event.value.as_slice()),
-      old_value: event.old_value.as_deref(),
-      origin: CdcOrigin::from_txn_source(event.txn_source),
+      key: &change.key,
+      value: change.value.as_deref(),
+      old_value: change.old_value.as_deref(),
+      origin: change.origin,
     }
   }
 

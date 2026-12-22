@@ -1,13 +1,13 @@
 //! Partition child enumeration and row routing for DML statements.
 
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::*;
 
 pub(in crate::sql) type TargetStoreSpec = (String, TableMeta, TableStore);
 
 /// Every leaf store a statement may read or write, including partition children.
-pub(super) fn collect_target_store_li<B: KvClient>(
+pub(super) fn collect_target_store_li<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
   handle: ColId,
@@ -16,7 +16,7 @@ pub(super) fn collect_target_store_li<B: KvClient>(
 }
 
 /// Every leaf store of `table`, including nested partitions, without needing a bridge.
-pub(in crate::sql) fn collect_leaf_store_li<B: KvClient>(
+pub(in crate::sql) fn collect_leaf_store_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   table: &TableMeta,
@@ -57,7 +57,7 @@ pub(in crate::sql) fn collect_leaf_store_li<B: KvClient>(
 }
 
 /// Routes one row down to its leaf partition and returns that child's store.
-pub(super) fn resolve_target_partition<B: KvClient>(
+pub(super) fn resolve_target_partition<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   parent: &TableMeta,
   row: &[(ColId, OwnedDatum)],
@@ -166,7 +166,7 @@ pub(super) fn resolve_target_partition<B: KvClient>(
 /// no child scheme of its own. Every ancestor partition must route the same
 /// row back down to this exact physical table, otherwise the row would be
 /// invisible to parent scans and could duplicate another leaf's key.
-pub(super) fn validate_partition_boundary<B: KvClient>(
+pub(super) fn validate_partition_boundary<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
   projection: &[ColId],

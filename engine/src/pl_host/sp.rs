@@ -4,8 +4,8 @@ use core::mem::take;
 use std::rc::Rc;
 
 use anydb_base::{TimeoutBudget, tso_physical_ms};
-use anydb_fts::TiKvGinStore;
-use anydb_kv::KvClient;
+use anydb_fts::KvGinStore;
+use anydb_kv_spi::KvStore;
 use anydb_pg_plpgsql::{Error as PlError, Result as PlResult};
 use anydb_pg_proto::PgResult;
 use anydb_pg_server::notify::{
@@ -22,7 +22,7 @@ use crate::{
   tier2::{AfterTriggerState, DeferredFireReq, GinDocAllocator, GinOp, GinWriteCtx},
 };
 
-impl<B: KvClient> EmbedRoutineHost<B> {
+impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   /// Opens a real transaction savepoint plus its staging counterparts.
   pub(crate) async fn push_live_sp(&mut self) -> PlResult<()> {
     let next_id = self.next_sp_id.get();
@@ -313,20 +313,14 @@ impl<B: KvClient> EmbedRoutineHost<B> {
     for table_id in table_id_li {
       self.engine.track_gin_sidecars(txn, table_id);
     }
-    let ts = self
-      .engine
-      .store
-      .tso
-      .tso()
-      .await
-      .map_err(|err| PlError::raise("XX000", err.to_string()))?;
+    let ts = txn.start_ts();
     let ctx = GinWriteCtx {
       org_id,
       db_id,
       tso_ms: tso_physical_ms(ts),
       budget: self.budget,
     };
-    let mut store = TiKvGinStore::new(txn);
+    let mut store = KvGinStore::new(txn);
     let alloc = GinDocAllocator::new(&self.engine.catalog.auto_id);
     self
       .engine

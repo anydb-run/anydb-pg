@@ -3,7 +3,7 @@
 
 use anydb_catalog::SchemaState;
 use anydb_ddl::{AddColumnJobReq, AddColumnMode, BackfillDiag, Error as DdlError};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_plpgsql::Error as PlError;
 use anydb_trigger::RowImage;
 
@@ -31,20 +31,20 @@ use crate::{
 const SQLSTATE_DDL_TASK_CONFLICT: &str = "55006";
 
 /// Immutable engine/session environment passed through `ADD COLUMN` helpers.
-pub(in crate::sql::ddl) struct AddColEnv<'a, 'b, B: KvClient> {
+pub(in crate::sql::ddl) struct AddColEnv<'a, 'b, B: KvStore + Clone + 'static> {
   pub(in crate::sql::ddl) engine: &'a EngineCtx<B>,
   pub(in crate::sql::ddl) auth: &'a SessionIdentity,
   pub(in crate::sql::ddl) bridge: Option<&'a BridgeCtx<'b, B>>,
   pub(in crate::sql::ddl) budget: TimeoutBudget,
 }
 
-impl<B: KvClient> Clone for AddColEnv<'_, '_, B> {
+impl<B: KvStore + Clone + 'static> Clone for AddColEnv<'_, '_, B> {
   fn clone(&self) -> Self {
     *self
   }
 }
 
-impl<B: KvClient> Copy for AddColEnv<'_, '_, B> {}
+impl<B: KvStore + Clone + 'static> Copy for AddColEnv<'_, '_, B> {}
 
 /// Mutable statement state threaded through one `ADD COLUMN` step.
 pub(in crate::sql::ddl) struct AddColCtx<'a> {
@@ -95,7 +95,7 @@ fn is_validation_failure(err: &DdlError) -> bool {
 
 /// Clears unconsumed sequence allocations queued for `default_sql` without
 /// rolling back sequence watermarks.
-fn clear_backfill_pending<B: KvClient>(
+fn clear_backfill_pending<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   bridge: &BridgeCtx<'_, B>,
@@ -158,7 +158,7 @@ fn build_row_image(table: &TableMeta, row_li: &[(ColId, OwnedDatum)]) -> RowImag
 
 /// Evaluates one volatile default expression for a single missing row,
 /// allocating distributed sequence values strictly on demand.
-async fn eval_volatile_row_default<B: KvClient>(
+async fn eval_volatile_row_default<B: KvStore + Clone + 'static>(
   bridge_ctx: &BridgeCtx<'_, B>,
   pl_host: &EmbedRoutineHost<B>,
   table: &TableMeta,
@@ -184,7 +184,7 @@ async fn eval_volatile_row_default<B: KvClient>(
 /// catalog write occurs: binds defaults and checks volatility from the bound
 /// `PlanIr`, evaluates immutable/stable defaults once at statement time, and
 /// validates inline column constraints.
-pub(in crate::sql::ddl) async fn prepare_add_column<B: KvClient>(
+pub(in crate::sql::ddl) async fn prepare_add_column<B: KvStore + Clone + 'static>(
   env: AddColEnv<'_, '_, B>,
   table_meta: &TableMeta,
   mut col_meta: ColumnMeta,
@@ -254,7 +254,7 @@ pub(in crate::sql::ddl) async fn prepare_add_column<B: KvClient>(
 }
 
 /// Runs a single-action `ADD COLUMN` through durable `DdlExecutor` jobs.
-pub(in crate::sql::ddl) async fn exec_add_column_online<B: KvClient>(
+pub(in crate::sql::ddl) async fn exec_add_column_online<B: KvStore + Clone + 'static>(
   env: AddColEnv<'_, '_, B>,
   ctx: AddColCtx<'_>,
   prepared: PreparedAddCol,
@@ -323,7 +323,7 @@ pub(in crate::sql::ddl) async fn exec_add_column_online<B: KvClient>(
 /// Stages one `ADD COLUMN` inside a multi-action `ALTER TABLE` statement
 /// without publishing it early; all staged jobs and metadata changes become
 /// visible together in the statement's single final `publish_alter_table_batch`.
-pub(in crate::sql::ddl) async fn stage_and_apply_add_column<B: KvClient>(
+pub(in crate::sql::ddl) async fn stage_and_apply_add_column<B: KvStore + Clone + 'static>(
   env: AddColEnv<'_, '_, B>,
   ctx: AddColCtx<'_>,
   prepared: PreparedAddCol,
@@ -377,7 +377,7 @@ pub(in crate::sql::ddl) async fn stage_and_apply_add_column<B: KvClient>(
   .await
 }
 
-async fn run_add_column_with_task<B: KvClient>(
+async fn run_add_column_with_task<B: KvStore + Clone + 'static>(
   env: AddColEnv<'_, '_, B>,
   ctx: AddColCtx<'_>,
   prepared: PreparedAddCol,

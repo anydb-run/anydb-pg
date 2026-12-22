@@ -6,12 +6,11 @@ use std::rc::Rc;
 use anydb_base::{ColId, TimeoutBudget, now_us};
 use anydb_catalog::{GeneratedKind, TableMeta};
 use anydb_engine_spi::SessionIdentity;
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_pg_sysview::GucWrite;
 use anydb_store::{IsolationLevel, SqlTxn};
 use anydb_trigger::{Action, Event, Level, ReplRole, RowImage, Timing, TransitionCapture};
-use hio::sync::Mutex;
-use hio_sync::{AbortSource, AbortToken};
+use hio_sync::{AbortSource, AbortToken, Mutex};
 use ihash::HashMap;
 
 use super::{FkRefCache, HnswBuffer};
@@ -25,7 +24,7 @@ use crate::{
 };
 
 /// Trigger execution state of one inbound replication transaction.
-pub(crate) struct ReplTriggerRunner<B: KvClient> {
+pub(crate) struct ReplTriggerRunner<B: KvStore + Clone + 'static> {
   engine: Rc<EngineCtx<B>>,
   host: EmbedRoutineHost<B>,
   after_trigger: Rc<RefCell<AfterTriggerState>>,
@@ -35,7 +34,7 @@ pub(crate) struct ReplTriggerRunner<B: KvClient> {
   work_mem: usize,
 }
 
-impl<B: KvClient> ReplTriggerRunner<B> {
+impl<B: KvStore + Clone + 'static> ReplTriggerRunner<B> {
   /// Builds the trigger host over the shared inbound transaction.
   pub(crate) async fn new(
     engine: Rc<EngineCtx<B>>,

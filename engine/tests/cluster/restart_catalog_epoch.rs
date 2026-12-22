@@ -6,14 +6,14 @@
 //! seed its in-memory epoch from that value before it rewrites any descriptor,
 //! otherwise every migration DDL fails with `catalog epoch regressed`.
 
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
 use anydb_base::{
   ColId, DatabaseId, OrgId, SchemaId, SqlType, TableId, TimeoutBudget, TimeoutCeiling,
 };
 use anydb_catalog::{ColumnMeta, ObjHeader, TableExtList, obj_key};
-use anydb_kv::{GetReq, KvClient, ReadMode};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
+use anydb_kv_spi::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::CreateTableSpec};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -25,7 +25,7 @@ use crate::{statement, support};
 type TestResult = Result<(), String>;
 
 fn table_id(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
   name: &str,
@@ -40,7 +40,7 @@ fn table_id(
 }
 
 fn schema_of(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
   name: &str,
@@ -56,33 +56,18 @@ fn schema_of(
 
 /// Epoch stored in the live `events` descriptor header.
 async fn persisted_epoch(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org_id: OrgId,
   db_id: DatabaseId,
   schema_id: SchemaId,
   table_id: TableId,
 ) -> Result<u64, String> {
   let backend = engine.probe().kv.backend();
-  let ts = backend.tso().await.map_err(|err| err.to_string())?;
+  let key = obj_key(org_id.get(), db_id.get(), schema_id.get(), table_id.get());
   let raw = backend
-    .get(GetReq {
-      key_li: vec![obj_key(
-        org_id.get(),
-        db_id.get(),
-        schema_id.get(),
-        table_id.get(),
-      )],
-      ts,
-      mode: ReadMode::Leader,
-      budget: TimeoutBudget::empty(),
-      now: Instant::now(),
-      request_source: None,
-    })
+    .get(&key, None, None)
     .await
     .map_err(|err| err.to_string())?
-    .into_iter()
-    .next()
-    .flatten()
     .ok_or_else(|| String::from("events descriptor is missing"))?;
   ObjHeader::decode(&raw)
     .map(|header| header.catalog_epoch)

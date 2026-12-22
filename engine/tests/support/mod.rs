@@ -1,54 +1,45 @@
 //! Simulator fixtures shared by the PostgreSQL engine suites.
 //!
 //! Every helper builds a real, statically dispatched engine over
-//! [`anydb_kv_mock::MockTiKvClient`] and installs the simulator CDC body, so a
-//! suite exercises the same generic code paths as production without a PD
-//! connection.
+//! [`anydb_kv_mock::spi::ScopedMemKvStore`] and installs the simulator CDC body, so a
+//! suite exercises the same generic code paths as production without external storage.
 
 use core::future::Future;
 use std::rc::Rc;
 
-use anydb_base::{KeyspaceId, Tso};
+use anydb_base::{KeyspaceCodec, Tso};
 use anydb_catalog::MeshLockWake;
-use anydb_kv::KeyspaceCodec;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{AnyDbBuilder, AnyDbInstance, EngineCtx};
 use anydb_runtime::{AnyDbConfig, Error, Result, runtime::unique_node_id};
 use anydb_runtime_mock::MockCdcFeed;
 
-/// Engine context over the simulator client.
-pub type MockEngine = EngineCtx<MockTiKvClient>;
+/// Engine context over the simulator store.
+pub type MockEngine = EngineCtx<ScopedMemKvStore>;
 
-/// Embedded instance over the simulator client and its CDC body.
-pub type MockInstance = AnyDbInstance<MockTiKvClient, MockCdcFeed, MockCluster>;
+/// Embedded instance over the simulator store and its CDC body.
+pub type MockInstance = AnyDbInstance<ScopedMemKvStore, MockCdcFeed>;
 
 /// Resolves the configured keyspace against a simulator cluster.
-///
-/// Only a missing keyspace may be auto-created; a keyspace the control plane
-/// disabled or archived is reported instead of being silently re-created under
-/// a fresh identifier.
-pub fn resolve_keyspace(cluster: &MockCluster, cfg: &AnyDbConfig) -> Result<KeyspaceCodec> {
+pub fn resolve_keyspace(cluster: &MockKvCluster, cfg: &AnyDbConfig) -> Result<KeyspaceCodec> {
   match cluster.codec(&cfg.keyspace) {
     Ok(codec) => Ok(codec),
     Err(err) if cfg.auto_create_keyspace => {
-      let meta = cluster.add_keyspace(&cfg.keyspace);
-      let raw = meta
-        .id
-        .ok_or_else(|| Error::config("simulator keyspace has no id"))?;
-      let id = KeyspaceId::new(raw.min(0x00FF_FFFF))
-        .map_err(|err| Error::config(format!("invalid simulator keyspace id: {err}")))?;
       let _ = err;
-      Ok(KeyspaceCodec::new(id, &meta.name))
+      cluster
+        .register_keyspace(&cfg.keyspace)
+        .map_err(|err| Error::config(err.to_string()))
     }
-    Err(err) => Err(Error::from(err)),
+    Err(err) => Err(Error::config(err.to_string())),
   }
 }
 
 /// Builds one engine and its backing cluster.
-pub fn engine_parts(cfg: &AnyDbConfig) -> Result<(MockEngine, MockCluster)> {
-  let cluster = MockCluster::new();
+pub fn engine_parts(cfg: &AnyDbConfig) -> Result<(MockEngine, MockKvCluster)> {
+  let cluster = MockKvCluster::new();
   let keyspace = resolve_keyspace(&cluster, cfg)?;
-  let engine = EngineCtx::from_backend(MockTiKvClient::new(cluster.clone(), keyspace), cfg)?;
+  let engine =
+    EngineCtx::from_backend_with_keyspace(cluster.scoped(keyspace.clone()), keyspace, cfg)?;
   Ok((engine, cluster))
 }
 
@@ -73,10 +64,8 @@ pub async fn new_instance(cfg: AnyDbConfig) -> Result<MockInstance> {
 /// Returns a configuration, topology, catalog, plugin or watcher failure.
 pub async fn boot(builder: AnyDbBuilder) -> Result<MockInstance> {
   let cfg = builder.cfg().clone();
-  let (engine, cluster) = engine_parts(&cfg)?;
-  builder
-    .build_with_engine(engine, Tso::ZERO, Rc::new(cluster))
-    .await
+  let (engine, _cluster) = engine_parts(&cfg)?;
+  builder.build_with_engine(engine, Tso::ZERO).await
 }
 
 /// Simulator boot of a configured builder.
@@ -94,7 +83,7 @@ impl BuildMock for AnyDbBuilder {
 /// Simulator-only helpers of an engine context.
 pub trait SimEngine {
   /// Backing simulator cluster of this engine.
-  fn sim_cluster(&self) -> Option<MockCluster>;
+  fn sim_cluster(&self) -> Option<MockKvCluster>;
 
   /// Creates a sibling core sharing this cluster and advisory signal.
   ///
@@ -121,14 +110,14 @@ const _: () = {
   let _ = <AnyDbBuilder as BuildMock>::build_mock;
   let _: Option<MockEngine> = None;
   let _: Option<MockInstance> = None;
-  let _ = <EngineCtx<MockTiKvClient> as SimEngine>::sim_cluster;
-  let _ = <EngineCtx<MockTiKvClient> as SimEngine>::clone_core;
-  let _ = <EngineCtx<MockTiKvClient> as SimEngine>::clone_node;
+  let _ = <EngineCtx<ScopedMemKvStore> as SimEngine>::sim_cluster;
+  let _ = <EngineCtx<ScopedMemKvStore> as SimEngine>::clone_core;
+  let _ = <EngineCtx<ScopedMemKvStore> as SimEngine>::clone_node;
 };
 
-impl SimEngine for EngineCtx<MockTiKvClient> {
-  fn sim_cluster(&self) -> Option<MockCluster> {
-    Some(self.backend.cluster().clone())
+impl SimEngine for EngineCtx<ScopedMemKvStore> {
+  fn sim_cluster(&self) -> Option<MockKvCluster> {
+    Some(MockKvCluster::with_store(self.backend.inner_store().clone()))
   }
 
   fn clone_core(&self, cfg: &AnyDbConfig) -> Result<MockEngine> {

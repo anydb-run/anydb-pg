@@ -13,7 +13,7 @@ fn two_nodes_converge_on_ddl_and_respect_rollback() -> TestResult {
       let (org, db, role) = node_a
         .seed("multi_t", "multi_db", "multi_u", TimeoutCeiling::default())
         .await?;
-      // A second independent node over the same MockCluster.
+      // A second independent node over the same MockKvCluster.
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
       assert_ne!(node_a.node_id, node_b.node_id, "node ids must be unique");
       node_b.mark_db_stale(org.org_id, db.db_id, 0, None);

@@ -10,33 +10,35 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{DatabaseId, IndexId, OrgId, TimeoutBudget};
+use anydb_base::{DatabaseId, IndexId, KeyspaceCodec, OrgId, TimeoutBudget};
 use anydb_catalog::{
-  CatalogInvalidation, FIRST_USER_OID, IndexMeta, IndexState, commit_mutation_li, try_handle_col,
+  CatalogInvalidation, CatalogMutation, FIRST_USER_OID, IndexMeta, IndexState, commit_mutation_li,
+  try_handle_col,
 };
 use anydb_ddl::{
   DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor, DdlJobState, DdlKind, RECOVERY_MAX_JOBS,
   SafePointReq, load_table, table_lock_key,
 };
-use anydb_kv::{GcPd, GetReq, KeyspaceCodec, KvClient, KvError, MutationEntry, ReadMode, ScanReq};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::MockKvCluster;
+use anydb_kv_spi::{KeyRange, KvStore};
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, TopologyRuntime, auth::auth_lookup, instance::IndexRecoveryPd,
-  run_topology_with_boot,
+  EmbedSqlSession, EngineCtx, TopologyRuntime, auth::auth_lookup, run_topology_with_boot,
 };
 use anydb_plugin_spi::PluginSet;
 use anydb_runtime::{AnyDbConfig, CdcFeedSpi, CdcOpen, RuntimeCdcFeed};
 use anydb_store::index_range;
 use ddl_run::run;
-use hio::{
-  MockRuntime,
-  chan::{mpmc, oneshot},
-  time::sleep,
-  yield_now,
-};
+use hio::{MockRuntime, yield_now};
+use hio_chan::{mpmc, oneshot};
+use hio_exec::sleep;
 use hio_sync::AbortSource;
 
-use crate::{ddl_run, shared_mock::SharedMockClient, support};
+use crate::{
+  ddl_run,
+  probe_store::{ProbeMetric, ProbeStore},
+  shared_mock::SharedMockClient,
+  support,
+};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -51,9 +53,9 @@ impl CdcFeedSpi for IdleCdcFeed {
   fn abort(&mut self) {}
 }
 
-impl CdcOpen<SharedMockClient> for IdleCdcFeed {
+impl<B: KvStore + Clone + 'static> CdcOpen<B> for IdleCdcFeed {
   fn open(
-    _client: &SharedMockClient,
+    _client: &B,
     _keyspace: &KeyspaceCodec,
     _cfg: anydb_cdc::PipelineCfg,
   ) -> anydb_runtime::Result<RuntimeCdcFeed<Self>> {
@@ -75,7 +77,9 @@ enum Phase {
 }
 
 struct Ctx {
-  engine: Rc<EngineCtx<MockTiKvClient>>,
+  engine: Rc<EngineCtx<ProbeStore>>,
+  cluster: MockKvCluster,
+  metric: Rc<ProbeMetric>,
   org: OrgId,
   db: DatabaseId,
   schema_id: u64,
@@ -83,8 +87,14 @@ struct Ctx {
 }
 
 async fn setup() -> Result<Ctx, Box<dyn error::Error>> {
+  let cfg = AnyDbConfig::default();
+  let cluster = MockKvCluster::new();
+  let codec =
+    support::resolve_keyspace(&cluster, &cfg).map_err(|err| format!("keyspace: {err}"))?;
+  let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
   let engine = Rc::new(
-    support::mock_engine(&AnyDbConfig::default()).map_err(|err| format!("mock engine: {err}"))?,
+    EngineCtx::from_backend_with_keyspace(store, codec, &cfg)
+      .map_err(|err| format!("mock engine: {err}"))?,
   );
   let (org, database, role) = engine
     .seed("acme", "recovery_db", "alice", Default::default())
@@ -122,6 +132,8 @@ async fn setup() -> Result<Ctx, Box<dyn error::Error>> {
   .ok_or("table is missing")?;
   Ok(Ctx {
     engine,
+    cluster,
+    metric,
     org: org_id,
     db: db_id,
     schema_id: meta.schema_id.get(),
@@ -130,7 +142,7 @@ async fn setup() -> Result<Ctx, Box<dyn error::Error>> {
 }
 
 async fn table_id_of(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ProbeStore>,
   org: OrgId,
   db: DatabaseId,
   name: &str,
@@ -144,7 +156,7 @@ async fn table_id_of(
     .ok_or_else(|| format!("table {name} is missing").into())
 }
 
-fn test_executor(ctx: &Ctx) -> Result<DdlExecutor<MockTiKvClient>, Box<dyn error::Error>> {
+fn test_executor(ctx: &Ctx) -> Result<DdlExecutor<ProbeStore>, Box<dyn error::Error>> {
   let node_id = ctx.engine.node_id.get();
   Ok(
     DdlExecutor::new(ctx.engine.backend.clone(), DEFAULT_DDL_SHARD_CNT, 1)?
@@ -205,18 +217,7 @@ async fn index_entry_cnt(ctx: &Ctx) -> Result<usize, Box<dyn error::Error>> {
     ctx
       .engine
       .backend
-      .scan(ScanReq {
-        begin: range.0,
-        end: range.1,
-        limit: 1_000,
-        ts: ctx.engine.backend.tso().await?,
-        mode: ReadMode::Leader,
-        busy_threshold_ms: 0,
-        not_fill_cache: true,
-        request_source: Default::default(),
-        budget: TimeoutBudget::empty(),
-        now: Instant::now(),
-      })
+      .scan(&KeyRange::forward(range.0, range.1, 1_000), None, None)
       .await?
       .len(),
   )
@@ -224,22 +225,7 @@ async fn index_entry_cnt(ctx: &Ctx) -> Result<usize, Box<dyn error::Error>> {
 
 async fn expire_table_lease(ctx: &Ctx) -> Result<(), Box<dyn error::Error>> {
   let key = table_lock_key(ctx.org.get(), ctx.db.get(), ctx.table_id);
-  let ts = ctx.engine.backend.tso().await?;
-  let raw = ctx
-    .engine
-    .backend
-    .get(GetReq {
-      key_li: vec![key.clone()],
-      ts,
-      mode: ReadMode::Leader,
-      budget: TimeoutBudget::empty(),
-      now: Instant::now(),
-      request_source: None,
-    })
-    .await?
-    .into_iter()
-    .next()
-    .flatten();
+  let raw = ctx.engine.backend.get(&key, None, None).await?;
   let Some(raw) = raw else {
     return Ok(());
   };
@@ -250,10 +236,8 @@ async fn expire_table_lease(ctx: &Ctx) -> Result<(), Box<dyn error::Error>> {
   }
   commit_mutation_li(
     &ctx.engine.backend,
-    vec![MutationEntry::put(&key, &expired)],
-    &key,
+    vec![CatalogMutation::put(&key, &expired)],
     TimeoutBudget::empty(),
-    "index_recovery_test",
   )
   .await?;
   Ok(())
@@ -272,7 +256,7 @@ async fn wait_phase(
     if Instant::now() >= deadline {
       return Err(format!("phase {phase:?} was not observed").into());
     }
-    ctx.engine.backend.set_yield_each_call(false);
+    ctx.metric.yield_each_call.set(false);
     let job = active_job(ctx).await?;
     let index = index_meta(ctx).await?;
     let observed = match phase {
@@ -293,11 +277,11 @@ async fn wait_phase(
             .is_some_and(|i| i.state == IndexState::Public)
       }
     };
-    ctx.engine.backend.set_yield_each_call(true);
+    ctx.metric.yield_each_call.set(true);
     if observed {
       return Ok(());
     }
-    ctx.engine.backend.cluster().grant_yield_call();
+    ctx.cluster.grant_yield_call();
     yield_now().await;
   }
 }
@@ -353,10 +337,10 @@ async fn interrupt_phase(phase: Phase) -> Result<Ctx, Box<dyn error::Error>> {
     FIRST_USER_OID + 50_000 + u32::try_from(index_id)?,
     vec![key_col],
   );
-  ctx.engine.backend.set_yield_each_call(true);
+  ctx.metric.yield_each_call.set(true);
   let (done_tx, mut done_rx) = oneshot::channel();
   let executor = test_executor(&ctx)?;
-  let cluster = ctx.engine.backend.cluster().clone();
+  let safe_point = Rc::clone(ctx.engine.safe_point());
   let task = hio::try_spawn_local(async move {
     let abort = AbortSource::new();
     let out = executor
@@ -366,7 +350,7 @@ async fn interrupt_phase(phase: Phase) -> Result<Ctx, Box<dyn error::Error>> {
         handle_col,
         1_024,
         SafePointReq {
-          pd: &cluster,
+          safe_point: safe_point.as_ref(),
           req: DdlCall {
             budget: TimeoutBudget::empty(),
             abort: &abort.token(),
@@ -384,7 +368,7 @@ async fn interrupt_phase(phase: Phase) -> Result<Ctx, Box<dyn error::Error>> {
   for _ in 0..16 {
     yield_now().await;
   }
-  ctx.engine.backend.set_yield_each_call(false);
+  ctx.metric.yield_each_call.set(false);
   expire_table_lease(&ctx).await?;
   Ok(ctx)
 }
@@ -409,14 +393,13 @@ async fn assert_terminal_job(ctx: &Ctx, phase: Phase) -> TestResult {
 
 async fn run_phase(phase: Phase) -> TestResult {
   let ctx = interrupt_phase(phase).await?;
-  let cluster = ctx.engine.backend.cluster().clone();
   let executor = test_executor(&ctx)?;
   let abort = AbortSource::new();
   let deadline = Instant::now() + Duration::from_secs(30);
   loop {
     executor
       .recover_index_jobs(
-        &cluster,
+        ctx.engine.safe_point().as_ref(),
         TimeoutBudget::empty(),
         &abort.token(),
         RECOVERY_MAX_JOBS,
@@ -468,7 +451,7 @@ fn multi_core_topology_takes_over_published_index_job() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let ctx = interrupt_phase(Phase::Published).await?;
-    let cluster = ctx.engine.backend.cluster().clone();
+    let cluster = MockKvCluster::with_store(ctx.engine.backend.inner.inner_store().clone());
     let cfg = AnyDbConfig {
       worker_core_cnt: 1,
       ..AnyDbConfig::default()
@@ -517,32 +500,6 @@ fn multi_core_topology_takes_over_published_index_job() -> TestResult {
     drop(shared);
     wait_recovered(&ctx).await?;
     assert_terminal_job(&ctx, Phase::Published).await?;
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
-}
-
-#[test]
-fn missing_pd_rejects_every_gc_barrier_operation() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let pd = IndexRecoveryPd::new(None);
-    assert!(matches!(
-      pd.get_gc_state(1).await,
-      Err(KvError::RegionError(_))
-    ));
-    assert!(matches!(
-      pd.advance_txn_safe_point(1, 10).await,
-      Err(KvError::RegionError(_))
-    ));
-    assert!(matches!(
-      pd.set_gc_barrier(1, "barrier", 10, 60).await,
-      Err(KvError::RegionError(_))
-    ));
-    assert!(matches!(
-      pd.delete_gc_barrier(1, "barrier").await,
-      Err(KvError::RegionError(_))
-    ));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

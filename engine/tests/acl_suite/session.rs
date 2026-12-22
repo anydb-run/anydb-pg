@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use anydb_base::TimeoutCeiling;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -20,9 +20,9 @@ type TestResult = Result<(), String>;
 const ORG: &str = "rev07f3e3_session_role";
 
 type Fixture = (
-  Rc<EngineCtx<MockTiKvClient>>,
-  EmbedSqlSession<MockTiKvClient>,
-  PgOrgAuth<MockTiKvClient>,
+  Rc<EngineCtx<ScopedMemKvStore>>,
+  EmbedSqlSession<ScopedMemKvStore>,
+  PgOrgAuth<ScopedMemKvStore>,
 );
 
 async fn build() -> Result<Fixture, String> {

@@ -6,18 +6,15 @@ use std::{error, rc::Rc, time::Duration};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::MeshLockWake;
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
 use ddl_error::run_err;
 use ddl_query::run;
-use hio::{
-  BlockingHandle, MockRuntime,
-  chan::{MRx, MTx, Rx, mpmc, mpsc},
-  spawn_blocking,
-  time::sleep,
-};
+use hio::{BlockingHandle, MockRuntime, spawn_blocking};
+use hio_chan::{MRx, MTx, Rx, mpmc, mpsc};
+use hio_exec::sleep;
 use hio_sync::AbortSource;
 use support::SimEngine;
 
@@ -47,7 +44,7 @@ fn cmd_channel<T: Send>() -> (CmdTx<T>, CmdRx<T>) {
 }
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-type Session = EmbedSqlSession<MockTiKvClient>;
+type Session = EmbedSqlSession<ScopedMemKvStore>;
 type SharedSession = EmbedSqlSession<SharedMockClient>;
 type SqlResult = Result<(), (String, String)>;
 
@@ -223,7 +220,7 @@ fn spawn_worker(client: SharedMockClient, cfg: AnyDbConfig) -> WorkerPeer {
 /// Builds the main-thread engine/session and spawns the worker thread.
 async fn thread_fixture() -> Result<ThreadFixture, Box<dyn error::Error>> {
   let cfg = AnyDbConfig::default();
-  let cluster = MockCluster::new();
+  let cluster = MockKvCluster::new();
   let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
   let client = SharedMockClient::new(cluster, keyspace);
   let wake = Rc::new(MeshLockWake::new()?);
@@ -270,8 +267,8 @@ const CONFLICT: [[bool; 8]; 8] = [
 
 async fn cross_core_pair() -> Result<
   (
-    Rc<EngineCtx<MockTiKvClient>>,
-    Rc<EngineCtx<MockTiKvClient>>,
+    Rc<EngineCtx<ScopedMemKvStore>>,
+    Rc<EngineCtx<ScopedMemKvStore>>,
     Session,
     Session,
   ),
@@ -467,7 +464,7 @@ fn savepoint_rollback_releases_and_downgrades_table_locks() -> TestResult {
 fn dml_and_ddl_conflict_with_table_locks() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (_core_a, _core_b, mut s1, mut s2) = cross_core_pair().await?;
+    let (_core_a, core_b, mut s1, mut s2) = cross_core_pair().await?;
     run(&mut s1, "CREATE TABLE t (id int4)").await?;
     run(&mut s2, "SET lock_timeout = '50ms'").await?;
 
@@ -494,6 +491,13 @@ fn dml_and_ddl_conflict_with_table_locks() -> TestResult {
     );
     run(&mut s2, "ROLLBACK").await?;
     run(&mut s1, "ROLLBACK").await?;
+    // `cross_core_pair` has no CDC loop; sync `core_b` after `ACCESS EXCLUSIVE`
+    // bumped `t`'s descriptor `table_version`.
+    let auth_b = s2.auth().clone();
+    core_b.mark_db_stale(auth_b.org_id, auth_b.db_id, 0, None);
+    core_b
+      .ensure_db_loaded(auth_b.org_id, auth_b.db_id, TimeoutBudget::empty())
+      .await?;
 
     // DML holds its implicit table lock until the transaction ends.
     run(&mut s1, "BEGIN").await?;

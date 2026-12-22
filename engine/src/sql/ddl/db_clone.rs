@@ -1,11 +1,10 @@
 //! Template database cloning for `CREATE DATABASE ... TEMPLATE ...`.
 
-use std::time::Instant;
-
 use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{DatabaseId, EngineKind, IndexId, OrgId, TableId};
 use anydb_catalog::autoid_key;
-use anydb_kv::{GetReq, KvClient, ReadMode};
+use anydb_catalog::tso_to_hlc_u64;
+use anydb_kv_spi::KvStore;
 use ihash::{HashMap, HashMapExt};
 
 use super::{
@@ -23,7 +22,7 @@ use crate::{
 
 /// Copies schemas, enums, tables (+ rows), sequences, views, extensions and routines
 /// from `src_db_id` into the newly created `dst_db_id`.
-pub(super) async fn clone_database_from_template<B: KvClient>(
+pub(super) async fn clone_database_from_template<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   src_db_id: DatabaseId,
@@ -88,7 +87,7 @@ pub(super) async fn clone_database_from_template<B: KvClient>(
   Ok(())
 }
 
-async fn clone_schema_li<B: KvClient>(
+async fn clone_schema_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   src_db_id: DatabaseId,
@@ -120,7 +119,7 @@ async fn clone_schema_li<B: KvClient>(
 }
 
 /// Clones every enum type and returns the source-to-target OID mapping.
-async fn clone_enum_li<B: KvClient>(
+async fn clone_enum_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   src_db_id: DatabaseId,
@@ -158,7 +157,7 @@ async fn clone_enum_li<B: KvClient>(
   Ok(oid_map)
 }
 
-async fn clone_sequence_li<B: KvClient>(
+async fn clone_sequence_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   src_db_id: DatabaseId,
@@ -255,7 +254,7 @@ async fn clone_sequence_li<B: KvClient>(
 /// persisted binding and the already cloned table instead of a lookup. Only a
 /// sequence created for a `SERIAL`/identity column shares the column key; an
 /// `OWNED BY` association alone keeps the independent `(0, pg_oid)` key.
-fn cloned_sequence_key<B: KvClient>(
+fn cloned_sequence_key<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -279,13 +278,15 @@ fn cloned_sequence_key<B: KvClient>(
 }
 
 /// Reads the durable KV `AutoId` watermark of one sequence or identity key.
-async fn read_autoid_watermark<B: KvClient>(
+async fn read_autoid_watermark<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   key: AutoIdKey,
   budget: TimeoutBudget,
 ) -> PgResult<Option<i64>> {
   let kv = engine.kv_backend();
-  let ts = kv
+  let ts = engine
+    .store
+    .tso
     .tso()
     .await
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
@@ -297,14 +298,11 @@ async fn read_autoid_watermark<B: KvClient>(
     key.sub_id(),
   );
   let val_li = kv
-    .get(GetReq {
-      key_li: vec![raw_key],
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some("db_clone_autoid".into()),
-    })
+    .batch_get(
+      &[raw_key.as_slice()],
+      Some(tso_to_hlc_u64(ts)),
+      budget.effective_deadline(),
+    )
     .await
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
   Ok(
@@ -316,7 +314,7 @@ async fn read_autoid_watermark<B: KvClient>(
 }
 
 /// Reads the durable state behind one in-memory sequence, when a row exists.
-async fn persisted_sequence_entry<B: KvClient>(
+async fn persisted_sequence_entry<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   src_db_id: DatabaseId,
@@ -350,7 +348,7 @@ struct CloneScope {
   dst_db_id: DatabaseId,
 }
 
-async fn clone_table_li<B: KvClient>(
+async fn clone_table_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   scope: CloneScope,
   enum_map: &HashMap<u32, u32>,
@@ -455,7 +453,7 @@ async fn clone_table_li<B: KvClient>(
 }
 
 /// Clones the row-security policies of one table and registers them in Tier-2.
-async fn clone_table_policy_li<B: KvClient>(
+async fn clone_table_policy_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   dst_db_id: DatabaseId,
@@ -508,7 +506,7 @@ async fn clone_table_policy_li<B: KvClient>(
   Ok(out)
 }
 
-async fn copy_table_rows<B: KvClient>(
+async fn copy_table_rows<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   txn: &mut SqlTxn<B>,
   src_meta: &TableMeta,
@@ -536,7 +534,7 @@ async fn copy_table_rows<B: KvClient>(
   Ok(())
 }
 
-async fn open_ephemeral_txn<B: KvClient>(
+async fn open_ephemeral_txn<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -550,7 +548,7 @@ async fn open_ephemeral_txn<B: KvClient>(
   Ok(txn)
 }
 
-async fn clone_view_li<B: KvClient>(
+async fn clone_view_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   src_db_id: DatabaseId,
@@ -589,7 +587,7 @@ async fn clone_view_li<B: KvClient>(
   Ok(view_map)
 }
 
-async fn clone_extension_li<B: KvClient>(
+async fn clone_extension_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   dst_auth: &SessionIdentity,
   org_id: OrgId,
@@ -644,7 +642,7 @@ async fn clone_extension_li<B: KvClient>(
   Ok(())
 }
 
-async fn clone_routine_li<B: KvClient>(
+async fn clone_routine_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   dst_auth: &SessionIdentity,
   org_id: OrgId,
@@ -705,7 +703,7 @@ async fn clone_routine_li<B: KvClient>(
 }
 
 /// Resolves one database by name via at most two catalog point lookups.
-pub(super) async fn resolve_database_id<B: KvClient>(
+pub(super) async fn resolve_database_id<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   name: &str,
@@ -734,7 +732,7 @@ pub(super) async fn resolve_database_id<B: KvClient>(
 }
 
 /// Ensures `org_store` has a role record using the engine kind constant.
-pub(super) async fn resolve_role_by_name<B: KvClient>(
+pub(super) async fn resolve_role_by_name<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   name: &str,

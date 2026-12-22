@@ -10,7 +10,7 @@ use anydb_autoid::{AutoIdKey, AutoIdSlot};
 use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, Tso, UserId};
 use anydb_catalog::{AUTOID_KIND_TXID, CatalogInvalidation, TableLockScope};
 use anydb_cdc::{CdcChange, InvalidationKey, WatchEvent, WatchPayload};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 use anydb_org::{OrgInvalidation, OrgInvalidationTarget, UserRecord, parse_user_key};
 
 use super::{DEFAULT_SCHEMA_ID, EngineCtx};
@@ -191,7 +191,7 @@ impl From<WatchEvent> for RuntimeInvalidation {
   }
 }
 
-impl<B: KvClient> EngineCtx<B> {
+impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Applies one committed invalidation without echoing it back onto `inv_tx`.
   ///
   /// Returns the epoch of the targeted database, or zero for a full wipe.

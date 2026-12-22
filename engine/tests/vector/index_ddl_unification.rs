@@ -7,7 +7,7 @@ use std::error;
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_catalog::{IndexKind, IndexMeta};
 use anydb_index::EXPR_MAGIC;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx};
 use ddl::new_session;
 use ddl_error::run_err;
@@ -19,7 +19,7 @@ use crate::{ddl, ddl_error, ddl_query};
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 fn index_of(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org: OrgId,
   db: DatabaseId,
   table: &str,
@@ -42,7 +42,7 @@ fn index_of(
 }
 
 fn index_in(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org: OrgId,
   db: DatabaseId,
   schema: &str,
@@ -67,7 +67,7 @@ fn index_in(
 }
 
 fn table_id(
-  engine: &EngineCtx<MockTiKvClient>,
+  engine: &EngineCtx<ScopedMemKvStore>,
   org: OrgId,
   db: DatabaseId,
   name: &str,
@@ -86,7 +86,7 @@ fn is_binary(raw: &[u8]) -> bool {
 }
 
 async fn nearest_phnsw(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   probe: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let sql =

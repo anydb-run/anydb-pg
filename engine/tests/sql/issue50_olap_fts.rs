@@ -7,7 +7,8 @@ use anydb_base::{Oid, TimeoutBudget};
 use anydb_pg_engine::{EmbedSqlSession, QueryOutcome};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
 use anydb_runtime::AnyDbConfig;
-use hio::{MockRuntime, sync::AbortSource};
+use hio::MockRuntime;
+use hio_sync::AbortSource;
 
 use crate::support;
 

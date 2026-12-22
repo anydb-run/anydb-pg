@@ -1,7 +1,7 @@
 //! DML target row discovery and partition remapping.
 
 use anydb_exec::{PhysExec, ScanExec, TableScanExec};
-use anydb_kv::KvClient;
+use anydb_kv_spi::KvStore;
 
 use super::*;
 use crate::sql::ddl::compile_index_spec;
@@ -39,7 +39,7 @@ pub(super) struct TargetFetchReq<'a> {
 ///
 /// The returned count reserves synthetic handles for a primary-key-less
 /// target, whose scan rows carry no storage handle of their own.
-pub(super) async fn target_input_exec<B: KvClient>(
+pub(super) async fn target_input_exec<B: KvStore + Clone + 'static>(
   ctx: &DmlExecCtx<'_, B>,
   table: &TableMeta,
   handle: ColId,
@@ -152,7 +152,7 @@ impl TablePageCursor {
   }
 
   /// Returns the next bounded page of decoded projection-order rows.
-  pub(crate) async fn next_page<B: KvClient>(
+  pub(crate) async fn next_page<B: KvStore + Clone + 'static>(
     &mut self,
     txn: &mut SqlTxn<B>,
     store: &TableStore,
@@ -198,7 +198,7 @@ impl TablePageCursor {
           .decode_projected(
             &raw,
             projection,
-            anydb_store::RowKeyAad::new(keyspace_id, &raw_key),
+            anydb_tuple::RowKeyAad::new(keyspace_id, &raw_key),
           )
           .map_err(store_error_diag)?;
         self.observe_row(row_byte);
@@ -230,7 +230,7 @@ impl TablePageCursor {
 }
 
 /// Reads every row of `store` through fixed-size pages.
-pub(crate) async fn scan_table_all<B: KvClient>(
+pub(crate) async fn scan_table_all<B: KvStore + Clone + 'static>(
   txn: &mut SqlTxn<B>,
   store: &TableStore,
   projection: &[ColId],
@@ -241,7 +241,7 @@ pub(crate) async fn scan_table_all<B: KvClient>(
 /// Reads one handle range of `store` through fixed-size pages.
 ///
 /// The bounds use the handle encoding expected by [`TableStore::scan`].
-pub(crate) async fn scan_table_range_all<B: KvClient>(
+pub(crate) async fn scan_table_range_all<B: KvStore + Clone + 'static>(
   txn: &mut SqlTxn<B>,
   store: &TableStore,
   begin: Option<&[u8]>,
@@ -274,7 +274,7 @@ pub(crate) async fn scan_table_range_all<B: KvClient>(
 /// Reads a descriptor-scoped raw key range through fixed-size pages.
 ///
 /// `start` is inclusive and `stop` exclusive.
-pub(crate) async fn scan_key_range_all<B: KvClient>(
+pub(crate) async fn scan_key_range_all<B: KvStore + Clone + 'static>(
   txn: &mut SqlTxn<B>,
   target: i64,
   start: &[u8],
@@ -333,7 +333,7 @@ pub(super) fn target_input_row_li(
 }
 
 /// Materializes every target row of one statement.
-pub(super) async fn load_dml_target_row_li<B: KvClient>(
+pub(super) async fn load_dml_target_row_li<B: KvStore + Clone + 'static>(
   txn: &mut SqlTxn<B>,
   req: TargetFetchReq<'_>,
 ) -> PgResult<Vec<DmlTargetRow>> {
@@ -407,7 +407,7 @@ struct PushdownReq<'a> {
 ///
 /// Returns `None` when none of them applies, leaving the caller to choose a
 /// full scan.
-async fn load_dml_target_row_li_pushdown<B: KvClient>(
+async fn load_dml_target_row_li_pushdown<B: KvStore + Clone + 'static>(
   txn: &mut SqlTxn<B>,
   req: PushdownReq<'_>,
 ) -> PgResult<Option<Vec<DmlTargetRow>>> {

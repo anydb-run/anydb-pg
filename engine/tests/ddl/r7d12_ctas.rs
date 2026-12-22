@@ -3,7 +3,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
 use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
@@ -15,7 +15,7 @@ use crate::{
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn seed_session() -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+async fn seed_session() -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
   let (org, db, role) = engine
     .seed("ctas_org", "ctas_db", "alice", TimeoutCeiling::default())
@@ -45,7 +45,7 @@ fn col(out: &QueryOutcome, col: usize) -> Vec<String> {
 }
 
 async fn outcome(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<QueryOutcome, Box<dyn error::Error>> {
   try_exec(session, sql)
@@ -54,7 +54,7 @@ async fn outcome(
 }
 
 async fn err_sqlstate(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
   sql: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   match try_exec(session, sql).await {

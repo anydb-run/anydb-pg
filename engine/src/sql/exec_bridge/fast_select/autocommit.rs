@@ -2,25 +2,28 @@
 
 use core::mem::take;
 
-use anydb_base::{Datum, KeyspaceId, SqlType, apply_numeric_scale, cold_pin as pinned};
+use anydb_base::{Datum, KeyspaceId, SqlType, apply_numeric_scale};
 use anydb_exec::predicate_holds_env;
 use anydb_index::decode_unique_value;
-use anydb_kv::{GetReq, KeyspaceCodec, KvClient, KvError, TiKvClient};
+use anydb_kv_spi::KvStore;
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{FormatCode, TimeZoneSpec, pg_error};
 use anydb_sql_dialect::NoSysView;
-use anydb_store::{DecodedCell, RowKeyAad, decode_v2_col_borrowed, default_value};
-use anydb_tuple::{Error as TupleError, RowCell, RowV2};
+use anydb_store::{DecodedCell, decode_v2_col_borrowed, default_value};
+use anydb_tuple::{Error as TupleError, RowCell, RowKeyAad, RowV2};
 
-use super::{
+use super::plan::{
   PointProbe, PointSelectFastPlan, is_point_unique_key_type, resolve_fast_limit,
   resolve_point_probe,
 };
-use crate::sql::{
-  FLAT_NULL_START,
-  diag::store_error_diag,
-  exec_bridge::{prelude::*, *},
-  prelude::encode_row_cell_into,
+use crate::{
+  engine::PendingKvStore,
+  sql::{
+    FLAT_NULL_START,
+    diag::store_error_diag,
+    exec_bridge::{prelude::*, *},
+    prelude::encode_row_cell_into,
+  },
 };
 
 struct OneRowCtx<'a> {
@@ -329,106 +332,39 @@ fn decode_filter_encode_one(
 }
 
 /// Session facts the autocommit fast path needs before the bridge exists.
-pub(crate) struct AutocommitSelectCtx<'a, B: KvClient = TiKvClient> {
+pub(crate) struct AutocommitSelectCtx<'a, B: KvStore + Clone + 'static = PendingKvStore> {
   /// Engine owning the storage backend.
   pub engine: &'a EngineCtx<B>,
   /// Effective session `timezone`, used by calendar predicates.
   pub time_zone: &'a str,
 }
 
-/// Cold TSO fallback executed only when an autocommit read hits `KeyLocked`.
-#[cold]
-async fn autocommit_get_one_tso<B: KvClient>(
-  backend: &B,
-  key: Vec<u8>,
-  budget: TimeoutBudget,
-) -> PgResult<Option<Vec<u8>>> {
-  let ts = backend
-    .tso()
-    .await
-    .map_err(|err| store_error_diag(err.into()))?;
-  let raw_li = backend
-    .get(GetReq {
-      key_li: vec![key],
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some(KeyspaceCodec::SOURCE_OLTP_HIGH.into()),
-    })
-    .await
-    .map_err(|err| store_error_diag(err.into()))?;
-  Ok(raw_li.into_iter().next().flatten())
-}
-
-/// Performs a single-key leader read at `u64::MAX`, falling back to a real TSO on `KeyLocked`.
-async fn autocommit_get_one<B: KvClient>(
+/// Performs a single-key autocommit read at the latest visible snapshot.
+async fn autocommit_get_one<B: KvStore + Clone + 'static>(
   backend: &B,
   key: &[u8],
   budget: TimeoutBudget,
 ) -> PgResult<Option<Vec<u8>>> {
-  match backend
-    .get(GetReq {
-      key_li: vec![key.to_vec()],
-      ts: u64::MAX,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some(KeyspaceCodec::SOURCE_OLTP_HIGH.into()),
-    })
+  backend
+    .get(key, None, budget.effective_deadline())
     .await
-  {
-    Ok(raw_li) => Ok(raw_li.into_iter().next().flatten()),
-    Err(KvError::KeyLocked(_)) => {
-      pinned(|| autocommit_get_one_tso(backend, key.to_vec(), budget)).await
-    }
-    Err(err) => Err(store_error_diag(err.into())),
-  }
+    .map_err(|err| store_error_diag(err.into()))
 }
 
-/// Performs a single-region multi-key leader read at `u64::MAX`, falling back
-/// to a real TSO on `KeyLocked` or when the keys are not known to share one region.
-async fn autocommit_get_many<B: KvClient>(
+/// Performs a multi-key autocommit batch read at the latest visible snapshot.
+async fn autocommit_get_many<B: KvStore + Clone + 'static>(
   backend: &B,
   key_li: &[Vec<u8>],
   budget: TimeoutBudget,
 ) -> PgResult<Vec<Option<Vec<u8>>>> {
   let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
-  if backend.region_cnt(&key_ref_li) == Some(1) {
-    match backend
-      .get(GetReq {
-        key_li: key_li.to_vec(),
-        ts: u64::MAX,
-        mode: ReadMode::Leader,
-        budget,
-        now: Instant::now(),
-        request_source: Some(KeyspaceCodec::SOURCE_OLTP_HIGH.into()),
-      })
-      .await
-    {
-      Ok(raw_li) => return Ok(raw_li),
-      Err(KvError::KeyLocked(_)) => {}
-      Err(err) => return Err(store_error_diag(err.into())),
-    }
-  }
-  let ts = backend
-    .tso()
-    .await
-    .map_err(|err| store_error_diag(err.into()))?;
   backend
-    .get(GetReq {
-      key_li: key_li.to_vec(),
-      ts,
-      mode: ReadMode::Leader,
-      budget,
-      now: Instant::now(),
-      request_source: Some(KeyspaceCodec::SOURCE_OLTP_HIGH.into()),
-    })
+    .batch_get(&key_ref_li, None, budget.effective_deadline())
     .await
     .map_err(|err| store_error_diag(err.into()))
 }
 
-struct AutocommitManyReq<'a, B: KvClient> {
+struct AutocommitManyReq<'a, B: KvStore + Clone + 'static> {
   backend: &'a B,
   fast: &'a PointSelectFastPlan,
   plan: &'a Rc<PlanIr>,
@@ -440,7 +376,7 @@ struct AutocommitManyReq<'a, B: KvClient> {
   limit: Option<usize>,
 }
 
-async fn execute_autocommit_many<B: KvClient>(
+async fn execute_autocommit_many<B: KvStore + Clone + 'static>(
   req: AutocommitManyReq<'_, B>,
   handle_li: Vec<Handle>,
   out: &mut FastFlatOut<'_>,
@@ -484,7 +420,7 @@ async fn execute_autocommit_many<B: KvClient>(
   Ok(Some(emitted))
 }
 
-async fn execute_autocommit_unique<B: KvClient>(
+async fn execute_autocommit_unique<B: KvStore + Clone + 'static>(
   req: AutocommitManyReq<'_, B>,
   key: Vec<u8>,
   out: &mut FastFlatOut<'_>,
@@ -517,7 +453,7 @@ async fn execute_autocommit_unique<B: KvClient>(
 
 /// Executes a cached unlocked point select without opening a transaction,
 /// flat-encoding rows straight into `out` to avoid intermediate `Vec<DataRow>`.
-pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
+pub(crate) async fn execute_point_select_autocommit<B: KvStore + Clone + 'static>(
   ctx: AutocommitSelectCtx<'_, B>,
   fast: &PointSelectFastPlan,
   plan: &Rc<PlanIr>,
@@ -559,7 +495,7 @@ pub(crate) async fn execute_point_select_autocommit<B: KvClient>(
     return Ok(None);
   };
   let backend = engine.kv_backend();
-  let keyspace_id = backend.keyspace().id();
+  let keyspace_id = engine.store.keyspace.id();
   match probe {
     PointProbe::Pk(handle_li) => {
       if handle_li.is_empty() {

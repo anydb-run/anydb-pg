@@ -7,7 +7,7 @@ use core::time::Duration;
 use std::{cell::RefCell, error, io, net::Ipv4Addr, rc::Rc, time::Instant};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx,
   auth::auth_lookup,
@@ -17,14 +17,14 @@ use anydb_pg_proto::SqlSessionSpi;
 use anydb_pg_repl::lsn_text;
 use anydb_pg_server::{Incoming, Listener};
 use anydb_runtime::AnyDbConfig;
-use hio::time::sleep;
+use hio_exec::sleep;
 use hio_sync::AbortSource;
 
 mod support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 type TestOutcome<T> = Result<T, Box<dyn error::Error>>;
-type EngineHandle = Rc<EngineCtx<MockTiKvClient>>;
+type EngineHandle = Rc<EngineCtx<ScopedMemKvStore>>;
 type FrameMsg = (u8, Vec<u8>);
 
 #[derive(Default)]
@@ -149,7 +149,7 @@ async fn serve(listener: Listener, state: Rc<RefCell<ServerState>>) -> io::Resul
   }
 }
 
-async fn run_sql(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> TestOutcome<()> {
+async fn run_sql(session: &mut EmbedSqlSession<ScopedMemKvStore>, sql: &str) -> TestOutcome<()> {
   let budget = TimeoutBudget::new(Some(Instant::now() + Duration::from_secs(5)), None, None);
   let abort = AbortSource::new().token();
   let _ = session
@@ -165,7 +165,7 @@ async fn setup_subscription(
   copy_data: bool,
 ) -> TestOutcome<(
   EngineHandle,
-  EmbedSqlSession<MockTiKvClient>,
+  EmbedSqlSession<ScopedMemKvStore>,
   Rc<RefCell<ServerState>>,
   Vec<u8>,
 )> {

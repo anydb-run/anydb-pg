@@ -7,7 +7,7 @@ use anydb_engine_spi::SessionIdentity;
 use anydb_net::{CancelHub, Shutdown};
 use anydb_pg_proto::{FeMessage, PgResult};
 use anydb_pg_server::{CancelCfg, Listener, Server, SessionOpenSpi};
-use hio::time::sleep;
+use hio_exec::sleep;
 use support::{
   PASSWORD, USER,
   auth::MockAuth,

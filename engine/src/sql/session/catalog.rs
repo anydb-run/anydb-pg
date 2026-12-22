@@ -14,7 +14,7 @@ pub fn sql_reads_replication_slots(sql: &str) -> bool {
     .any(|window| window.eq_ignore_ascii_case(NEEDLE))
 }
 
-impl<B: KvClient> EmbedSqlSession<B> {
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Whether the active statement reads `pg_replication_slots` and therefore
   /// needs a fresh slot scan instead of a slot-free cached catalog.
   fn active_statement_reads_replication_slots(&self) -> bool {

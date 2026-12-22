@@ -4,7 +4,7 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_runtime::AnyDbConfig;
@@ -15,11 +15,11 @@ use crate::support;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-fn diag(error: Box<anydb_pg_err::PgDiag>) -> Box<dyn error::Error> {
+fn diag(error: Box<anydb_base::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-async fn run(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> TestResult {
+async fn run(session: &mut EmbedSqlSession<ScopedMemKvStore>, sql: &str) -> TestResult {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -29,8 +29,8 @@ async fn run(session: &mut EmbedSqlSession<MockTiKvClient>, sql: &str) -> TestRe
 }
 
 async fn new_session(
-  engine: &Rc<EngineCtx<MockTiKvClient>>,
-) -> Result<EmbedSqlSession<MockTiKvClient>, Box<dyn error::Error>> {
+  engine: &Rc<EngineCtx<ScopedMemKvStore>>,
+) -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
   let (org, database, role) = engine
     .seed("r1j1", "r1j1_db", "r1j1_user", TimeoutCeiling::default())
     .await?;

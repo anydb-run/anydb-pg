@@ -4,27 +4,18 @@
 //! - ACL role closure inheritance and cache invalidation
 //! - Drop-database cleanup of directory domains and ACL state
 
-use std::{cell::Cell, error, rc::Rc, time::Instant};
+use std::{error, rc::Rc};
 
 use anydb_base::{
-  AdaptiveWindow, ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy,
-  TimeoutBudget, TimeoutCeiling, Tso,
+  ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
+  TimeoutCeiling, Tso,
 };
 use anydb_catalog::{
   ColumnMeta, FIRST_USER_OID, FIRST_USER_PHYS_TABLE_ID, MeshLockWake, ReplicaIdentity,
   TableExtList, TableMeta, obj_key,
 };
 use anydb_cdc::InvalidationKey;
-use anydb_kv::{
-  CoprBatch, CoprReq, DestroyReq, GetReq, KeyspaceCodec, KvClient, KvIdentity, KvResult, Route,
-  ScanReq,
-  rpc::{
-    BufferGetReq, CheckSecondaryReq, CheckSecondaryResp, CheckTxnStatusReq, CheckTxnStatusResp,
-    CommitReq, CommitResp, FlushReq, HeartbeatReq, KvTxnRpc, PessimisticReq, PessimisticResp,
-    PrewriteReq, PrewriteResp, ResolveLockReq, RollbackReq,
-  },
-};
-use anydb_kv_mock::{MockCluster, MockTiKvClient};
+use anydb_kv_mock::spi::MockKvCluster;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation, auth::auth_lookup,
 };
@@ -32,191 +23,12 @@ use anydb_runtime::AnyDbConfig;
 use auth::login;
 use hio::MockRuntime;
 use pl_sql::{cell_str, exec_all, exec_err};
+use probe_store::ProbeStore;
 use support::{mock_engine, resolve_keyspace};
 
-use crate::{auth, pl_sql, support};
+use crate::{auth, pl_sql, probe_store, support};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-
-/// Counting wrapper over `MockTiKvClient` measuring point reads and range scans.
-#[derive(Clone)]
-struct ProbeKvClient {
-  inner: MockTiKvClient,
-  get_req_cnt: Rc<Cell<u64>>,
-  scan_req_cnt: Rc<Cell<u64>>,
-}
-
-impl ProbeKvClient {
-  fn new(inner: MockTiKvClient) -> Self {
-    Self {
-      inner,
-      get_req_cnt: Rc::new(Cell::new(0)),
-      scan_req_cnt: Rc::new(Cell::new(0)),
-    }
-  }
-
-  fn reset(&self) {
-    self.get_req_cnt.set(0);
-    self.scan_req_cnt.set(0);
-  }
-
-  fn stat(&self) -> (u64, u64) {
-    (self.get_req_cnt.get(), self.scan_req_cnt.get())
-  }
-}
-
-impl KvIdentity for ProbeKvClient {
-  fn keyspace(&self) -> &KeyspaceCodec {
-    self.inner.keyspace()
-  }
-
-  fn cluster_id(&self) -> u64 {
-    self.inner.cluster_id()
-  }
-}
-
-impl KvClient for ProbeKvClient {
-  async fn tso(&self) -> KvResult<u64> {
-    self.inner.tso().await
-  }
-
-  async fn get(&self, req: GetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self
-      .get_req_cnt
-      .set(self.get_req_cnt.get().saturating_add(1));
-    self.inner.get(req).await
-  }
-
-  async fn scan(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self
-      .scan_req_cnt
-      .set(self.scan_req_cnt.get().saturating_add(1));
-    self.inner.scan(req).await
-  }
-
-  async fn scan_reverse(&self, req: ScanReq) -> KvResult<Vec<(Vec<u8>, Vec<u8>)>> {
-    self.inner.scan_reverse(req).await
-  }
-
-  async fn scan_lock(&self, req: anydb_kv::ScanLockReq) -> KvResult<anydb_kv::ScanLockResp> {
-    self.inner.scan_lock(req).await
-  }
-
-  async fn get_store_safe_ts(
-    &self,
-    store_id: u64,
-    start: &[u8],
-    end: &[u8],
-    budget: TimeoutBudget,
-    now: Instant,
-  ) -> KvResult<u64> {
-    self
-      .inner
-      .get_store_safe_ts(store_id, start, end, budget, now)
-      .await
-  }
-
-  async fn coprocessor(&self, req: CoprReq) -> KvResult<CoprBatch> {
-    self.inner.coprocessor(req).await
-  }
-
-  async fn destroy_range(&self, req: DestroyReq) -> KvResult<()> {
-    self.inner.destroy_range(req).await
-  }
-
-  fn route(&self, start: &[u8], end: &[u8]) -> Vec<Route> {
-    self.inner.route(start, end)
-  }
-
-  fn route_prefix(&self, start: &[u8], end: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_prefix(start, end, max_region)
-  }
-
-  fn route_suffix(&self, lower: &[u8], upper: &[u8], max_region: usize) -> Vec<Route> {
-    self.inner.route_suffix(lower, upper, max_region)
-  }
-
-  fn window(&self, store_id: u64) -> Rc<AdaptiveWindow> {
-    self.inner.window(store_id)
-  }
-
-  async fn warm_prefix(
-    &self,
-    start: &[u8],
-    end: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self.inner.warm_prefix(start, end, max_region, budget).await
-  }
-
-  async fn warm_suffix(
-    &self,
-    lower: &[u8],
-    upper: &[u8],
-    max_region: usize,
-    budget: TimeoutBudget,
-  ) -> KvResult<()> {
-    self
-      .inner
-      .warm_suffix(lower, upper, max_region, budget)
-      .await
-  }
-
-  fn region_cnt(&self, key_li: &[&[u8]]) -> Option<usize> {
-    self.inner.region_cnt(key_li)
-  }
-
-  async fn warm_region_cnt(&self, key_li: &[&[u8]]) -> KvResult<usize> {
-    self.inner.warm_region_cnt(key_li).await
-  }
-}
-
-impl KvTxnRpc for ProbeKvClient {
-  async fn prewrite(&self, req: PrewriteReq) -> KvResult<PrewriteResp> {
-    self.inner.prewrite(req).await
-  }
-
-  async fn commit(&self, req: CommitReq) -> KvResult<CommitResp> {
-    self.inner.commit(req).await
-  }
-
-  async fn rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.rollback(req).await
-  }
-
-  async fn pessimistic_lock(&self, req: PessimisticReq) -> KvResult<PessimisticResp> {
-    self.inner.pessimistic_lock(req).await
-  }
-
-  async fn pessimistic_rollback(&self, req: RollbackReq) -> KvResult<()> {
-    self.inner.pessimistic_rollback(req).await
-  }
-
-  async fn check_secondary_lock(&self, req: CheckSecondaryReq) -> KvResult<CheckSecondaryResp> {
-    self.inner.check_secondary_lock(req).await
-  }
-
-  async fn check_txn_status(&self, req: CheckTxnStatusReq) -> KvResult<CheckTxnStatusResp> {
-    self.inner.check_txn_status(req).await
-  }
-
-  async fn resolve_lock(&self, req: ResolveLockReq) -> KvResult<()> {
-    self.inner.resolve_lock(req).await
-  }
-
-  async fn heartbeat(&self, req: HeartbeatReq) -> KvResult<u64> {
-    self.inner.heartbeat(req).await
-  }
-
-  async fn flush(&self, req: FlushReq) -> KvResult<()> {
-    self.inner.flush(req).await
-  }
-
-  async fn buffer_get(&self, req: BufferGetReq) -> KvResult<Vec<Option<Vec<u8>>>> {
-    self.inner.buffer_get(req).await
-  }
-}
 
 fn table_meta_for(
   org_id: OrgId,
@@ -257,11 +69,11 @@ fn thousand_table_alter_refreshes_only_one_object() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let cluster = MockCluster::new();
+    let cluster = MockKvCluster::new();
     let keyspace = resolve_keyspace(&cluster, &cfg)?;
-    let probe = ProbeKvClient::new(MockTiKvClient::new(cluster, keyspace));
+    let (probe, metric) = ProbeStore::new(cluster.scoped(keyspace));
     let engine = Rc::new(EngineCtx::from_backend_with_wake(
-      probe.clone(),
+      probe,
       &cfg,
       1,
       Rc::new(MeshLockWake::new()?),
@@ -328,7 +140,7 @@ fn thousand_table_alter_refreshes_only_one_object() -> TestResult {
         TimeoutBudget::empty(),
       )
       .await?;
-    probe.reset();
+    metric.reset();
     let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::Table {
         org_id,
@@ -345,7 +157,8 @@ fn thousand_table_alter_refreshes_only_one_object() -> TestResult {
         .ensure_db_loaded(org_id, db_id, TimeoutBudget::empty())
         .await?
     );
-    let (get_cnt, scan_cnt) = probe.stat();
+    let get_cnt = metric.get_req_cnt.get();
+    let scan_cnt = metric.scan_req_cnt.get();
     assert_eq!(
       scan_cnt, 0,
       "single-table incremental refresh must not range-scan catalog tables"

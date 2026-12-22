@@ -38,7 +38,7 @@ pub(super) struct LeaseScope {
 }
 
 /// Durable target and lease template of one subscription renewal loop.
-pub(super) struct RenewReq<B: KvClient> {
+pub(super) struct RenewReq<B: KvStore + Clone + 'static> {
   pub(super) catalog: Rc<Catalog<B>>,
   pub(super) org_id: OrgId,
   pub(super) db_id: DatabaseId,
@@ -131,12 +131,12 @@ impl SubscriptionLeaseGuard {
 }
 
 /// Sink wrapper that fences every replicated write on live lease ownership.
-pub(super) struct LeaseGatedSink<'a, B: KvClient> {
+pub(super) struct LeaseGatedSink<'a, B: KvStore + Clone + 'static> {
   pub(super) inner: &'a mut EmbedInboundSink<B>,
   pub(super) guard: Rc<SubscriptionLeaseGuard>,
 }
 
-impl<'a, B: KvClient> Deref for LeaseGatedSink<'a, B> {
+impl<'a, B: KvStore + Clone + 'static> Deref for LeaseGatedSink<'a, B> {
   type Target = EmbedInboundSink<B>;
 
   fn deref(&self) -> &Self::Target {
@@ -144,13 +144,13 @@ impl<'a, B: KvClient> Deref for LeaseGatedSink<'a, B> {
   }
 }
 
-impl<'a, B: KvClient> DerefMut for LeaseGatedSink<'a, B> {
+impl<'a, B: KvStore + Clone + 'static> DerefMut for LeaseGatedSink<'a, B> {
   fn deref_mut(&mut self) -> &mut Self::Target {
     self.inner
   }
 }
 
-impl<'a, B: KvClient> InboundSink for LeaseGatedSink<'a, B> {
+impl<'a, B: KvStore + Clone + 'static> InboundSink for LeaseGatedSink<'a, B> {
   async fn begin(&mut self, txn_source: u64) -> ReplResult<()> {
     self.guard.check()?;
     self.inner.begin(txn_source).await
@@ -213,7 +213,7 @@ impl<'a, B: KvClient> InboundSink for LeaseGatedSink<'a, B> {
 }
 
 /// Acquires or waits for the distributed owner lease of one subscription.
-pub(super) async fn acquire_subscription_lease<B: KvClient>(
+pub(super) async fn acquire_subscription_lease<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -261,7 +261,7 @@ pub(super) async fn acquire_subscription_lease<B: KvClient>(
 }
 
 /// Renews the owner lease until stopped, losing ownership, or expiry.
-pub(super) async fn renew_subscription_lease<B: KvClient>(
+pub(super) async fn renew_subscription_lease<B: KvStore + Clone + 'static>(
   req: RenewReq<B>,
   abort: AbortToken,
   lease_stop: Rc<AbortSource>,

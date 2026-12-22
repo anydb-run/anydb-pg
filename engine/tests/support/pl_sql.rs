@@ -3,8 +3,8 @@
 include!("statement.rs");
 
 /// Runs one statement expected to fail and returns its `SQLSTATE`.
-pub async fn exec_err(
-  session: &mut EmbedSqlSession<MockTiKvClient>,
+pub async fn exec_err<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   text: &str,
 ) -> Result<String, String> {
   let abort = AbortSource::new();

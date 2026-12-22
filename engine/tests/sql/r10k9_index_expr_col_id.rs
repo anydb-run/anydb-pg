@@ -1,7 +1,7 @@
 //! r10k9: persisted index expression columns keep permanent column ids after
 //! unrelated columns are dropped.
 
-use anydb_kv_mock::MockTiKvClient;
+use anydb_kv_mock::spi::ScopedMemKvStore;
 use anydb_pg_engine::EmbedSqlSession;
 use hio::MockRuntime;
 use pl_sql::{exec_all, exec_err};
@@ -11,7 +11,7 @@ use crate::{pl_sql, review, row};
 
 type TestResult = Result<(), String>;
 
-async fn build() -> Result<EmbedSqlSession<MockTiKvClient>, String> {
+async fn build() -> Result<EmbedSqlSession<ScopedMemKvStore>, String> {
   review::build("r10k9", "r10k9_db").await
 }
 

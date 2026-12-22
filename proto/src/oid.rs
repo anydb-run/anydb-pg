@@ -1,14 +1,11 @@
 //! Wire type OIDs, array OIDs and format codes.
 //!
-//! Scalar and array OIDs come from [`anydb_pg_err::OidMap`], the single
+//! Scalar and array OIDs come from [`anydb_base::OidMap`], the single
 //! PostgreSQL OID source shared with the diagnostics layer.
 
-use anydb_base::{Oid, SqlType};
-use anydb_pg_err::OidMap;
+use anydb_base::{OidMap, SqlType};
 use hipstr::LocalHipStr;
 use ihash::HashMap;
-
-use crate::value::RECORD_ARRAY_OID;
 
 /// Format of a parameter or result column.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -45,53 +42,28 @@ impl FormatCode {
   }
 }
 
-/// PostgreSQL wire OID of `sql_type`.
-///
-/// Kept as a protocol-crate alias for the CLI and embedded front ends; the
-/// table itself lives in [`anydb_pg_err::OidMap`].
-#[inline]
-pub const fn type_oid(sql_type: SqlType) -> Oid {
-  OidMap::oid(sql_type)
+/// Each remote OID has a single current interpretation.
+#[derive(Debug, Clone, Copy)]
+enum RemoteType {
+  Scalar(SqlType),
+  Array(SqlType),
 }
 
-/// Reverse of [`type_oid`].
-#[inline]
-pub const fn type_from_oid(oid: Oid) -> Option<SqlType> {
-  OidMap::from_oid(oid)
-}
-
-/// OID of the one-dimensional array of `sql_type`.
-#[inline]
-pub const fn array_oid(sql_type: SqlType) -> Option<Oid> {
-  OidMap::array_oid(sql_type)
-}
-
-/// Element type of a one-dimensional array OID.
-///
-/// `_record` has no scalar [`SqlType`] pair, so its anonymous `record` element
-/// is reported explicitly.
-#[inline]
-pub const fn element_oid(array_oid: Oid) -> Option<SqlType> {
-  if array_oid.0 == RECORD_ARRAY_OID {
-    return Some(SqlType::Record);
+impl RemoteType {
+  fn sql_type(self) -> SqlType {
+    match self {
+      Self::Scalar(ty) => ty,
+      Self::Array(_) => SqlType::AnyArray,
+    }
   }
-  OidMap::element_type(array_oid)
-}
 
-/// Whether `oid` names a one-dimensional array.
-#[inline]
-pub const fn is_array_oid(oid: Oid) -> bool {
-  element_oid(oid).is_some()
+  fn element(self) -> Option<SqlType> {
+    match self {
+      Self::Scalar(_) => None,
+      Self::Array(ty) => Some(ty),
+    }
+  }
 }
-
-/// `typlen` advertised in `RowDescription`, `-1` for variable width.
-#[inline]
-pub const fn type_len(sql_type: SqlType) -> i16 {
-  OidMap::type_len(sql_type)
-}
-
-/// Extension type named `name`, or `None` for a standard PostgreSQL type.
-pub use anydb_pg_err::{extension_array_element, extension_type};
 
 /// Session-local extension type OIDs learned from a logical replication stream.
 ///
@@ -102,10 +74,7 @@ pub use anydb_pg_err::{extension_array_element, extension_type};
 /// a `Type` frame can be recorded by name.
 #[derive(Debug, Clone, Default)]
 pub struct DynamicOidMap {
-  /// Remote OID to the local scalar type (or [`SqlType::AnyArray`] for arrays).
-  oid_map: HashMap<u32, SqlType>,
-  /// Remote array OID to the local extension element type.
-  array_elem_map: HashMap<u32, SqlType>,
+  oid_map: HashMap<u32, RemoteType>,
   /// Type name to the remote OID that announced it.
   name_map: HashMap<LocalHipStr<'static>, u32>,
 }
@@ -122,25 +91,22 @@ impl DynamicOidMap {
   ///
   /// A name outside the extension set is ignored and reported as `None`.
   pub fn learn(&mut self, remote_oid: u32, typname: &str) -> Option<SqlType> {
-    if let Some(elem_ty) = extension_array_element(typname) {
-      self.array_elem_map.insert(remote_oid, elem_ty);
-      self.oid_map.insert(remote_oid, SqlType::AnyArray);
-      self.name_map.insert(LocalHipStr::from(typname), remote_oid);
+    if let Some(elem_ty) = OidMap::extension_array_element(typname) {
+      self.insert_array(remote_oid, typname, elem_ty);
       return Some(SqlType::AnyArray);
     }
-    let sql_type = extension_type(typname)?;
-    self.array_elem_map.remove(&remote_oid);
-    self.oid_map.insert(remote_oid, sql_type);
-    self.name_map.insert(LocalHipStr::from(typname), remote_oid);
+    let sql_type = OidMap::extension_type(typname)?;
+    self.insert(remote_oid, typname, sql_type);
     Some(sql_type)
   }
 
   /// Records an explicit scalar mapping learned from a `pg_type` query.
   pub fn insert(&mut self, remote_oid: u32, typname: &str, sql_type: SqlType) -> Option<SqlType> {
-    // Overwriting an OID with a scalar drops any stale array element mapping.
-    self.array_elem_map.remove(&remote_oid);
     self.name_map.insert(LocalHipStr::from(typname), remote_oid);
-    self.oid_map.insert(remote_oid, sql_type)
+    self
+      .oid_map
+      .insert(remote_oid, RemoteType::Scalar(sql_type))
+      .map(RemoteType::sql_type)
   }
 
   /// Records an explicit extension array mapping learned from a `pg_type` query.
@@ -151,20 +117,30 @@ impl DynamicOidMap {
     elem_type: SqlType,
   ) -> Option<SqlType> {
     self.name_map.insert(LocalHipStr::from(typname), remote_oid);
-    self.oid_map.insert(remote_oid, SqlType::AnyArray);
-    self.array_elem_map.insert(remote_oid, elem_type)
+    self
+      .oid_map
+      .insert(remote_oid, RemoteType::Array(elem_type))
+      .and_then(RemoteType::element)
   }
 
   /// Local type previously learned for `remote_oid`.
   #[inline]
   pub fn resolve(&self, remote_oid: u32) -> Option<SqlType> {
-    self.oid_map.get(&remote_oid).copied()
+    self
+      .oid_map
+      .get(&remote_oid)
+      .copied()
+      .map(RemoteType::sql_type)
   }
 
   /// Local array element type previously learned for `remote_oid`.
   #[inline]
   pub fn resolve_array_elem(&self, remote_oid: u32) -> Option<SqlType> {
-    self.array_elem_map.get(&remote_oid).copied()
+    self
+      .oid_map
+      .get(&remote_oid)
+      .copied()
+      .and_then(RemoteType::element)
   }
 
   /// Remote OID previously learned for `typname`.
