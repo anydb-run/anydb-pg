@@ -112,7 +112,7 @@ impl KvTxn for ConflictOnceTxn {
 impl KvStore for ConflictOnceStore {
   type Txn = ConflictOnceTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

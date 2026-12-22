@@ -43,8 +43,9 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
- "anydb_kv_spi",
  "anydb_org",
+ "anydb_spi_kv",
+ "anydb_spi_type",
  "anydb_tuple",
  "anydb_usage",
  "hlc_clock",
@@ -62,7 +63,8 @@ version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_catalog",
- "anydb_kv_spi",
+ "anydb_spi_kv",
+ "anydb_spi_type",
  "hio",
  "hio_ctrl",
  "hio_exec",
@@ -105,7 +107,8 @@ version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_cdc",
- "anydb_kv_spi",
+ "anydb_spi_kv",
+ "anydb_spi_type",
  "anydb_tuple",
  "crc32fast",
  "hio",
@@ -126,7 +129,7 @@ version = "0.1.2"
 dependencies = [
  "anydb_base",
  "anydb_engine_spi",
- "anydb_kv_spi",
+ "anydb_spi_kv",
  "hio",
  "hio_chan",
  "hio_mesh",
@@ -134,15 +137,6 @@ dependencies = [
  "hio_trait",
  "hlc_clock",
  "ihash",
- "thiserror",
-]
-
-[[package]]
-name = "anydb_cron_spi"
-version = "0.1.0"
-dependencies = [
- "anydb_worker_spi",
- "cron_tick",
  "thiserror",
 ]
 
@@ -157,7 +151,8 @@ dependencies = [
  "anydb_engine_spi",
  "anydb_fts",
  "anydb_index",
- "anydb_kv_spi",
+ "anydb_spi_kv",
+ "anydb_spi_type",
  "anydb_store",
  "anydb_tuple",
  "hio",
@@ -192,8 +187,9 @@ dependencies = [
  "anydb_engine_spi",
  "anydb_expr",
  "anydb_index",
- "anydb_kv_spi",
  "anydb_plan",
+ "anydb_spi_kv",
+ "anydb_spi_type",
  "anydb_sql_dialect",
  "anydb_sql_ir",
  "anydb_store",
@@ -265,7 +261,7 @@ dependencies = [
  "anydb_base",
  "anydb_fts_core",
  "anydb_index",
- "anydb_kv_spi",
+ "anydb_spi_kv",
  "anydb_store",
  "eliasfano",
  "log",
@@ -311,7 +307,8 @@ dependencies = [
  "anydb_catalog",
  "anydb_expr",
  "anydb_int",
- "anydb_kv_spi",
+ "anydb_spi_kv",
+ "anydb_spi_type",
  "anydb_tuple",
  "hipstr",
  "hlc_clock",
@@ -332,24 +329,17 @@ dependencies = [
 ]
 
 [[package]]
-name = "anydb_kv_mock"
+name = "anydb_mock_kv"
 version = "0.1.0"
 dependencies = [
  "anydb_base",
- "anydb_kv_spi",
+ "anydb_spi_kv",
+ "anydb_spi_type",
  "hio",
  "hio_exec",
  "hlc_clock",
  "ihash",
  "smallvec",
-]
-
-[[package]]
-name = "anydb_kv_spi"
-version = "0.1.0"
-dependencies = [
- "hlc_clock",
- "thiserror",
 ]
 
 [[package]]
@@ -379,7 +369,8 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_engine_spi",
- "anydb_kv_spi",
+ "anydb_spi_kv",
+ "anydb_spi_type",
  "anydb_tuple",
  "byte_wild",
  "hio",
@@ -401,7 +392,7 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_engine_spi",
- "anydb_kv_spi",
+ "anydb_spi_kv",
  "anydb_tuple",
  "hipstr",
  "ihash",
@@ -453,7 +444,6 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_cdc",
- "anydb_cron_spi",
  "anydb_ddl",
  "anydb_engine_spi",
  "anydb_exec",
@@ -462,8 +452,7 @@ dependencies = [
  "anydb_fts_core",
  "anydb_gen",
  "anydb_index",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
  "anydb_net",
  "anydb_org",
  "anydb_partition",
@@ -481,13 +470,16 @@ dependencies = [
  "anydb_plugin_spi",
  "anydb_runtime",
  "anydb_runtime_mock",
+ "anydb_spi_cron",
+ "anydb_spi_kv",
+ "anydb_spi_tenant",
+ "anydb_spi_type",
  "anydb_sql_dialect",
  "anydb_sql_ir",
  "anydb_sql_vm",
  "anydb_store",
  "anydb_sys_table",
  "anydb_tenant",
- "anydb_tenant_spi",
  "anydb_trigger",
  "anydb_tuple",
  "anydb_usage",
@@ -599,7 +591,7 @@ dependencies = [
  "memchr",
  "pbkdf2",
  "pg_bytea",
- "pg_numeric_wire",
+ "pg_numeric_wire 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
  "phf",
  "sha2 0.11.3",
  "smallvec",
@@ -643,13 +635,13 @@ dependencies = [
  "anydb_catalog",
  "anydb_cdc",
  "anydb_engine_spi",
- "anydb_kv_spi",
  "anydb_net",
  "anydb_org",
  "anydb_pg_err",
  "anydb_pg_net",
  "anydb_pg_parser",
  "anydb_pg_proto",
+ "anydb_spi_kv",
  "anydb_sql_dialect",
  "anydb_store",
  "anydb_tuple",
@@ -762,9 +754,9 @@ dependencies = [
  "anydb_catalog",
  "anydb_cdc",
  "anydb_ddl",
- "anydb_kv_spi",
  "anydb_net",
  "anydb_org",
+ "anydb_spi_kv",
  "anydb_store",
  "anydb_usage",
  "hio",
@@ -783,9 +775,42 @@ version = "0.1.0"
 dependencies = [
  "anydb_base",
  "anydb_cdc",
- "anydb_kv_mock",
- "anydb_kv_spi",
+ "anydb_mock_kv",
  "anydb_runtime",
+ "anydb_spi_kv",
+]
+
+[[package]]
+name = "anydb_spi_cron"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_type",
+ "cron_tick",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_spi_kv"
+version = "0.1.0"
+dependencies = [
+ "anydb_spi_type",
+ "hlc_clock",
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_spi_tenant"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
+]
+
+[[package]]
+name = "anydb_spi_type"
+version = "0.1.0"
+dependencies = [
+ "hlc_clock",
+ "thiserror",
 ]
 
 [[package]]
@@ -823,7 +848,8 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_index",
- "anydb_kv_spi",
+ "anydb_spi_kv",
+ "anydb_spi_type",
  "anydb_tuple",
  "hipstr",
  "hlc_clock",
@@ -840,8 +866,8 @@ dependencies = [
 name = "anydb_sys_table"
 version = "0.1.0"
 dependencies = [
- "anydb_kv_spi",
- "anydb_tenant_spi",
+ "anydb_spi_kv",
+ "anydb_spi_tenant",
  "icode",
  "ihash",
  "ordkey",
@@ -851,17 +877,13 @@ dependencies = [
 name = "anydb_tenant"
 version = "0.1.0"
 dependencies = [
- "anydb_kv_spi",
+ "anydb_spi_kv",
+ "anydb_spi_tenant",
  "anydb_sys_table",
- "anydb_tenant_spi",
  "icode",
  "ihash",
  "ordkey",
 ]
-
-[[package]]
-name = "anydb_tenant_spi"
-version = "0.1.0"
 
 [[package]]
 name = "anydb_trigger"
@@ -897,7 +919,8 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_engine_spi",
- "anydb_kv_spi",
+ "anydb_spi_kv",
+ "anydb_spi_type",
  "anydb_tuple",
  "hio",
  "hio_chan",
@@ -906,16 +929,6 @@ dependencies = [
  "hlc_clock",
  "ihash",
  "ordkey",
- "thiserror",
-]
-
-[[package]]
-name = "anydb_worker_spi"
-version = "0.1.0"
-dependencies = [
- "anydb_kv_spi",
- "anydb_tenant_spi",
- "hlc_clock",
  "thiserror",
 ]
 
@@ -2669,6 +2682,13 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c46ad204cc6e3fe737d87da1514b946de276bb500b09c6ad1525aaf1598f4aa"
 dependencies = [
  "memchr",
+]
+
+[[package]]
+name = "pg_numeric_wire"
+version = "0.1.0"
+dependencies = [
+ "thiserror",
 ]
 
 [[package]]

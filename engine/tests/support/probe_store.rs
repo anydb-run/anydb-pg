@@ -569,7 +569,7 @@ impl KvTxn for ProbeTxn {
 impl KvStore for ProbeStore {
   type Txn = ProbeTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

@@ -403,7 +403,7 @@ impl KvTxn for SharedMockTxn {
 impl KvStore for SharedMockClient {
   type Txn = SharedMockTxn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.lock_state().store.epoch()
   }
 

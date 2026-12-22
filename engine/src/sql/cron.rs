@@ -281,7 +281,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let expr = CronExpr::parse(expr_str)
       .map_err(|e| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, e.to_string()))?;
     let org_id = self.identity.auth.org_id.get();
-    let action = parse_action(db_name, command, org_id)
+    let action = parse_action(db_name, command)
       .map_err(|e| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, e.to_string()))?;
     let is_worker = matches!(action, CronAction::WorkerFn { .. });
     let now_sec = now_us() / 1_000_000;

@@ -85,8 +85,8 @@ impl KvTxn for PendingKvTxn {
 impl KvStore for PendingKvStore {
   type Txn = PendingKvTxn;
 
-  fn epoch(&self) -> u64 {
-    0
+  fn epoch(&self) -> anydb_spi_type::Epoch {
+    anydb_spi_type::Epoch::new(0)
   }
 
   async fn get(

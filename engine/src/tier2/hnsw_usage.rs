@@ -96,7 +96,7 @@ impl<B: KvStore + Clone + 'static> HnswUsageIndexForTest<B> {
 impl<B: KvStore> KvStore for HnswGraphConn<B> {
   type Txn = B::Txn;
 
-  fn epoch(&self) -> u64 {
+  fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
 

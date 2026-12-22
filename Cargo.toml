@@ -217,6 +217,10 @@ version = "0.1.1"
 path = "../../spi/tenant"
 version = "0.1.0"
 
+[workspace.dependencies.anydb_spi_type]
+path = "../../spi/type"
+version = "0.1.0"
+
 [workspace.dependencies.anydb_tenant]
 path = "../../tenant/core"
 version = "0.1.0"

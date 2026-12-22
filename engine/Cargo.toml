@@ -61,6 +61,7 @@ anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_cdc.workspace = true
 anydb_spi_cron.workspace = true
+anydb_spi_type.workspace = true
 anydb_ddl.workspace = true
 anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_exec.workspace = true

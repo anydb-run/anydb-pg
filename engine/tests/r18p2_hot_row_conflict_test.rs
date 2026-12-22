@@ -327,10 +327,7 @@ fn autocommit_insert_retries_transient_errors_but_not_unique_or_undetermined() -
     metric.reset();
     {
       let mut q = metric.data_commit_fault_q.borrow_mut();
-      q.push_back(KvErr::StaleEpoch {
-        expected: 2,
-        actual: 1,
-      });
+      q.push_back(KvErr::StaleEpoch { expected: anydb_spi_type::Epoch::new(2), actual: anydb_spi_type::Epoch::new(1) });
       q.push_back(KvErr::KeyLocked);
     }
     sql(
