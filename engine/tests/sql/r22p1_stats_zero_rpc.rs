@@ -85,6 +85,7 @@ fn warm_stats_and_invalidation_zero_rpc_under_live_lease() -> TestResult {
           ndv: 2,
           histogram: None,
           sketch: None,
+          distribution: Default::default(),
           mcv_li: Vec::new(),
         },
         AnalyzeColumnResp {
@@ -94,6 +95,7 @@ fn warm_stats_and_invalidation_zero_rpc_under_live_lease() -> TestResult {
           ndv: 2,
           histogram: None,
           sketch: None,
+          distribution: Default::default(),
           mcv_li: Vec::new(),
         },
       ],

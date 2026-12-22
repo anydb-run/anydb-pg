@@ -296,6 +296,7 @@ dependencies = [
  "anydb_sql_ir",
  "ihash",
  "itoa",
+ "pg_bytea",
  "thiserror",
  "zmij",
 ]
@@ -496,6 +497,7 @@ dependencies = [
  "ihash",
  "itoa",
  "log",
+ "pg_bytea",
  "record_boundary",
  "serde",
  "sonic-rs",
@@ -539,6 +541,7 @@ dependencies = [
  "hipstr",
  "log_init",
  "memchr",
+ "pg_bytea",
  "phf",
  "smallvec",
  "strum",
@@ -613,6 +616,7 @@ dependencies = [
  "hio_sync",
  "hipstr",
  "ihash",
+ "pg_bytea",
  "smallvec",
  "thiserror",
 ]
@@ -1364,9 +1368,9 @@ checksum = "77ce24cb58228fbb8aa041425bb1050850ac19177686ea6e0f41a70416f56fdb"
 
 [[package]]
 name = "freq_sketch"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2e634f6a5c463ef5659b1312ab3204491ce6bad2547b39587dfe7590a562dacb"
+checksum = "3c175944f500255805d8e6643ffc620ae2b005301817032cbf19c54854653524"
 dependencies = [
  "ihash",
 ]
@@ -2507,9 +2511,9 @@ checksum = "c08d65885ee38876c4f86fa503fb49d7b507c2b62552df7c70b2fce627e06381"
 
 [[package]]
 name = "ord_histogram"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38fe78c919d548e13d1999d9192f1a3c41d545b145b1e20d76b52dfeab7ef408"
+checksum = "9e1dda082bc5434f19831fc0394034c2c33f84b3f2ac250a505263d226b5d322"
 
 [[package]]
 name = "parking_lot"
@@ -2546,9 +2550,9 @@ dependencies = [
 
 [[package]]
 name = "pg_bytea"
-version = "0.1.0"
+version = "0.1.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a358db5b3c08aa6b1a5c3b57fb8206d55ce76312f7f7ee20a4f932bbcb866782"
+checksum = "1c46ad204cc6e3fe737d87da1514b946de276bb500b09c6ad1525aaf1598f4aa"
 dependencies = [
  "memchr",
 ]

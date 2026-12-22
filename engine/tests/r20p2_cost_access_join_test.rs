@@ -91,6 +91,7 @@ async fn put_sys_stats<B: KvStore + Clone + 'static>(
         ndv,
         histogram: None,
         sketch: None,
+        distribution: Default::default(),
         mcv_li: Vec::new(),
       })
       .collect(),

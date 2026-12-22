@@ -119,6 +119,7 @@ impl TestDb {
           ndv,
           histogram: None,
           sketch: None,
+          distribution: Default::default(),
           mcv_li: mcv
             .iter()
             .map(|&(k, c)| {

@@ -83,16 +83,6 @@ fn backfill_err(diag: Box<PgDiag>) -> DdlError {
   DdlError::Backfill(Box::new(BackfillDiag::from_diag(&diag)))
 }
 
-/// Whether a backfill error is a deterministic row-validation violation that
-/// cannot succeed on retry and must roll back its unpublished column.
-fn is_validation_failure(err: &DdlError) -> bool {
-  matches!(
-    err,
-    DdlError::Backfill(diag)
-      if diag.sqlstate.starts_with("22") || diag.sqlstate.starts_with("23")
-  )
-}
-
 /// Clears unconsumed sequence allocations queued for `default_sql` without
 /// rolling back sequence watermarks.
 fn clear_backfill_pending<B: KvStore + Clone + 'static>(
@@ -515,33 +505,10 @@ async fn run_add_column_with_task<B: KvStore + Clone + 'static>(
           if !is_generated {
             clear_backfill_pending(env.engine, env.auth, bridge_ctx, &job_default_sql);
           }
-          // A single-action validation failure can never succeed on retry, so
-          // remove its unpublished column and archive the job immediately;
-          // multi-action statements abort through `rollback.staged_add_job_li`.
-          if !defer_publish
-            && is_validation_failure(&err)
-            && let Some(jid) = job_id
-          {
-            let cleanup_abort = AbortSource::new();
-            let cleanup_call = DdlCall {
-              budget: env.budget,
-              abort: &cleanup_abort.token(),
-            };
-            if let Ok(reverted) = executor
-              .abort_add_column_job(&report.meta, jid, cleanup_call)
-              .await
-            {
-              merge_version_after_abort(ctx.embed, &reverted, job_col.col_id);
-              ctx.rollback.staged_add_job_li.retain(|id| *id != jid);
-              env.engine.catalog.dir.borrow_mut().insert_table(
-                env.auth.org_id,
-                env.auth.db_id,
-                ctx.embed.meta.name.to_string(),
-                ctx.embed.clone(),
-              );
-              env.engine.evict_table_store(&ctx.embed.meta);
-            }
-          }
+          // Leave single-action staged WriteReorg columns and jobs persisted so
+          // partial backfill progress remains resumable (or explicitly abortable)
+          // and heterogeneous retries reject cleanly until aborted; multi-action
+          // statements still roll back via `rollback.staged_add_job_li`.
           return Err(ddl_err_diag(err));
         }
       }

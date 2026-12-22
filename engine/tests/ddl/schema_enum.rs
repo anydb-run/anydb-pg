@@ -107,6 +107,7 @@ fn search_path_selects_between_same_named_tables() -> TestResult {
       vec![
         String::from("anydb"),
         String::from("app"),
+        String::from("cron"),
         String::from("information_schema"),
         String::from("pg_catalog"),
         String::from("public"),
@@ -121,6 +122,7 @@ fn search_path_selects_between_same_named_tables() -> TestResult {
       vec![
         String::from("anydb"),
         String::from("app"),
+        String::from("cron"),
         String::from("information_schema"),
         String::from("pg_catalog"),
         String::from("public"),

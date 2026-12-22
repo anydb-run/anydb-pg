@@ -119,6 +119,7 @@ impl TestDb {
           ndv,
           histogram: None,
           sketch: None,
+          distribution: Default::default(),
           mcv_li: Vec::new(),
         })
         .collect(),
@@ -151,6 +152,7 @@ impl TestDb {
         ndv,
         histogram: None,
         sketch: None,
+        distribution: Default::default(),
         mcv_li: Vec::new(),
       }],
     };

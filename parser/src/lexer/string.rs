@@ -6,8 +6,8 @@ use hipstr::LocalHipStr;
 use memchr::{memchr, memchr2};
 
 use super::{
-  Lexer, invalid_surrogate, invalid_unicode, is_ident_start, truncate_byte,
-  truncate_owned, unterminated_string, zero_ident,
+  Lexer, invalid_surrogate, invalid_unicode, is_ident_start, truncate_byte, truncate_owned,
+  unterminated_string, zero_ident,
 };
 use crate::{
   error::{Error, ErrorKind, Result},

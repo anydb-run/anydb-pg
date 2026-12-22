@@ -160,6 +160,12 @@ pub(super) struct LockAcquireReq<'a> {
   pub(super) nowait: bool,
   /// Relation name for diagnostics.
   pub(super) rel_name: &'a str,
+  /// Whether acquiring `Share` or stronger advances `table_version`.
+  ///
+  /// Standalone strong locks (`LOCK TABLE`) bump `table_version` to fence weak
+  /// readers before returning; DDL statements advance `table_version` when
+  /// they publish descriptor changes so no-op or multi-action DDL never double-bumps.
+  pub(super) bump_strong_version: bool,
 }
 
 /// Acquires one durable table lock, waiting for a release unless `nowait`.
@@ -178,6 +184,7 @@ pub(super) async fn acquire_lock<B: KvStore + Clone + 'static>(
     mode,
     nowait,
     rel_name,
+    bump_strong_version,
   } = req;
   let key = (org_id, db_id, table_id);
   let owner = engine.cluster.advisory.owner_id();
@@ -242,7 +249,8 @@ pub(super) async fn acquire_lock<B: KvStore + Clone + 'static>(
         let already_held = local_has_mode(engine_key, session, key, mode);
         let acquired_ts = engine.store.tso.tso().await.map_err(kv_diag)?;
         local_add_mode(engine_key, session, key, mode, epoch, acquired_ts);
-        if mode >= mode_rank(TableLockMode::Share)
+        if bump_strong_version
+          && mode >= mode_rank(TableLockMode::Share)
           && !matview_backing
           && let Err(diag) =
             bump_strong_lock_version(engine, org_id, db_id, table_id, budget, cancel).await

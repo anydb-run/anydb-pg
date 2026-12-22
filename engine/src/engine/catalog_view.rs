@@ -34,7 +34,7 @@ impl CachedStatsEntry {
     key_len
       .saturating_add(size_of::<Self>())
       .saturating_add(self.raw.as_ref().map_or(0, Vec::capacity))
-      .saturating_add(usize::from(self.stats.is_some()) * STATS_CATALOG_OVERHEAD_BYTES)
+      .saturating_add(self.stats.as_ref().map_or(0, |s| STATS_CATALOG_OVERHEAD_BYTES + s.column_bytes()))
   }
 }
 
@@ -111,6 +111,10 @@ impl StatsTableCache {
   /// Stores one table statistics generation under byte and entry caps.
   pub(crate) fn insert(&self, key: Vec<u8>, entry: CachedStatsEntry) {
     let weight = entry.weight(key.len());
+    if weight > self.max_bytes {
+      self.evict_phys_table(entry.org_id, entry.db_id, entry.phys_table_id);
+      return;
+    }
     let evicted = self.lru.insert(key, (entry, weight));
     let mut total = self.total_bytes.get().saturating_add(weight);
     if let Some((_, (_, old_w))) = evicted {

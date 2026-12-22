@@ -278,10 +278,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let weak_mode_mask = access_share_mask
       | (1_u8 << mode_rank(TableLockMode::RowShare))
       | (1_u8 << mode_rank(TableLockMode::RowExclusive));
+    let is_ddl = is_ddl_stmt(parsed.stmt(stmt_id));
     let autocommit = self.txn.state == TransactionStatus::Idle
       && !self.txn.explicit
       && !select_has_into(parsed, stmt_id)
-      && !is_ddl_stmt(parsed.stmt(stmt_id));
+      && !is_ddl;
     let autocommit_read_only = autocommit && !ast_writes(parsed, stmt_id);
     if autocommit {
       self.engine.sync_worker_lease_from_summary();
@@ -374,6 +375,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             mode: rank,
             nowait: false,
             rel_name: &name,
+            bump_strong_version: !is_ddl,
           },
           budget,
           cancel.as_ref(),
@@ -450,6 +452,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           mode: mode_rank(mode),
           nowait,
           rel_name: &name,
+          bump_strong_version: true,
         },
         budget,
         cancel.as_ref(),

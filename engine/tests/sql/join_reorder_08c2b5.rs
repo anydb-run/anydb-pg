@@ -127,6 +127,7 @@ impl TestDb {
           ndv,
           histogram: None,
           sketch: None,
+          distribution: Default::default(),
           mcv_li: mcv
             .iter()
             .map(|&(k, c)| {
@@ -529,4 +530,79 @@ fn missing_sys_stats_fall_back_and_corrupt_rows_error() -> TestResult {
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
   Ok(())
+}
+
+#[test]
+fn analyze_restores_frequency_and_ranges_beyond_heavy_hitters() -> TestResult {
+  use anydb_base::{ColId, Tso};
+  use anydb_cdc::InvalidationKey;
+  use anydb_exec::{TABLE_STAT_COL, stats_key};
+  use anydb_pg_engine::RuntimeInvalidation;
+  use anydb_plan::{StatsCatalog, StatsCatalogSpi, stats::TableSample};
+
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let mut db = TestDb::new().await?;
+    db.exec("CREATE TABLE tail_stats (id int4 PRIMARY KEY, qty int4, label text)")
+      .await?;
+    // Eight keys occur five times each. The ninth has three rows and no MCV entry.
+    let rows = (0..53)
+      .map(|i| {
+        let qty = match i {
+          0..40 => i / 5 + 1,
+          40..43 => 9,
+          _ => i - 33,
+        };
+        format!("({i},{qty},'v{i:03}')")
+      })
+      .collect::<Vec<_>>()
+      .join(",");
+    db.exec(&format!(
+      "INSERT INTO tail_stats VALUES {rows},(53,NULL,NULL)"
+    ))
+    .await?;
+    db.exec("ANALYZE tail_stats").await?;
+    let meta = db.table_meta("tail_stats")?;
+    let key = stats_key(db.org_id, db.db_id, meta.phys_table_id, TABLE_STAT_COL);
+    let mut txn = db.engine.begin_aux_txn(TimeoutBudget::empty()).await?;
+    let raw = txn.get(&key).await?.ok_or("missing analyzed table")?;
+    txn.rollback().await?;
+    let mut catalog = StatsCatalog::new();
+    catalog.insert_sample(meta.table_id, Some(&meta), TableSample::decode(&raw)?)?;
+    let qty = catalog
+      .col_stat(meta.table_id, ColId::new(2))
+      .ok_or("missing qty")?;
+    let encoded = frequency_key(Datum::Int4(9), qty.kind)?;
+    assert_eq!(qty.top_n.as_ref().unwrap().count(&encoded), None);
+    assert_eq!(qty.sketch.as_ref().unwrap().total(), 53);
+    assert!((qty.selectivity_eq(9.) * 54. - 3.).abs() < 1e-8);
+    let label = catalog
+      .col_stat(meta.table_id, ColId::new(3))
+      .ok_or("missing label")?;
+    assert_eq!(label.byte_histogram.as_ref().unwrap().total(), 53);
+    db.engine
+      .apply_runtime_invalidation(RuntimeInvalidation::from_key(
+        InvalidationKey::Stats {
+          org_id: db.org_id,
+          db_id: db.db_id,
+          phys_table_id: meta.phys_table_id,
+        },
+        Tso::new(100),
+      ));
+    for (filter, expected) in [
+      ("qty = 9", 3),
+      ("label LIKE 'v04%'", 10),
+      ("label >= 'v050'", 3),
+    ] {
+      let sql = format!("SELECT id FROM tail_stats WHERE {filter}");
+      let explain = db.explain(&sql).await?;
+      assert_eq!(
+        parse_first_rows_estimate(&explain),
+        Some(expected as f64),
+        "{sql}: {explain}"
+      );
+      assert_eq!(db.rows(&sql).await?.len(), expected);
+    }
+    Ok(())
+  }))
 }

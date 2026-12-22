@@ -99,6 +99,7 @@ hio = { workspace = true, default-features = false, features = [
   "net",
   "mesh"
 ] }
+pg_bytea = "0.1.1"
 
 [dev-dependencies]
 anydb_kv_mock.workspace = true

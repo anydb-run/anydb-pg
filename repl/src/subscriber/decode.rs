@@ -433,10 +433,18 @@ pub fn parse_text_copy_line(line: &[u8], expected_col_cnt: usize) -> Result<Inbo
               out.push(val);
             }
             b'x' => {
-              if let Some(first) = raw_field.get(idx + 1).copied().and_then(pg_bytea::hex_digit) {
+              if let Some(first) = raw_field
+                .get(idx + 1)
+                .copied()
+                .and_then(pg_bytea::hex_digit)
+              {
                 idx += 1;
                 let mut val = first;
-                if let Some(second) = raw_field.get(idx + 1).copied().and_then(pg_bytea::hex_digit) {
+                if let Some(second) = raw_field
+                  .get(idx + 1)
+                  .copied()
+                  .and_then(pg_bytea::hex_digit)
+                {
                   idx += 1;
                   val = (val << 4) | second;
                 }

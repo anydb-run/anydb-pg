@@ -30,6 +30,7 @@ anydb_tuple.workspace = true
 thiserror.workspace = true
 smallvec.workspace = true
 hio_conn = "0.1.0"
+pg_bytea = "0.1.1"
 
 [dev-dependencies]
 anydb_pg_server.workspace = true
