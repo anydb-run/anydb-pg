@@ -2,6 +2,7 @@
 
 use anydb_exec::{PhysExec, ScanExec, TableScanExec};
 use anydb_spi_kv::KvStore;
+use anydb_tuple::RowKeyAad;
 
 use super::*;
 use crate::sql::ddl::compile_index_spec;
@@ -195,11 +196,7 @@ impl TablePageCursor {
           .decode_row_handle(&raw_key)
           .map_err(store_error_diag)?;
         let val_li = store
-          .decode_projected(
-            &raw,
-            projection,
-            anydb_tuple::RowKeyAad::new(keyspace_id, &raw_key),
-          )
+          .decode_projected(&raw, projection, RowKeyAad::new(keyspace_id, &raw_key))
           .map_err(store_error_diag)?;
         self.observe_row(row_byte);
         page_byte = page_byte.saturating_add(row_byte);

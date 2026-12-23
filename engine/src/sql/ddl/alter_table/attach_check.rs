@@ -1,9 +1,10 @@
 //! Partition attach validation, rekey and index backfill helpers.
 
-use anydb_base::UserId;
+use anydb_base::DatabaseId;
 use anydb_ddl::SafePointReq;
 
 use super::*;
+use crate::engine::OrgId;
 
 pub(super) struct AttachBoundReq<'a> {
   pub(super) part_dir: &'a PartitionDirectory,
@@ -454,12 +455,12 @@ pub(super) async fn backfill_attached_child_index_li<B: KvStore + Clone + 'stati
             index_id: child_index_id.get(),
             tokenizer,
             expression,
-            org_id: auth.org_id.get(),
+            org_id: auth.tenant_id.get(),
             db_id: auth.db_id.get(),
             registrable: child_gin_registrable,
             col_id: Some(col_id),
             now_ms: gin_now_ms,
-            owner: auth.user_id.map(UserId::get),
+            owner: Some(auth.principal_id.get()),
           },
           alloc,
         )
@@ -517,17 +518,26 @@ pub(super) async fn backfill_attached_child_index_li<B: KvStore + Clone + 'stati
     let report = match report {
       Ok(report) => report,
       Err(err) => {
-        engine.mark_db_stale(auth.org_id, auth.db_id, 0, None);
+        engine.mark_db_stale(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          0,
+          None,
+        );
         let _ = engine
-          .ensure_db_loaded(auth.org_id, auth.db_id, budget)
+          .ensure_db_loaded(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            budget,
+          )
           .await;
         return Err(pg_error(err.sqlstate(), err.to_string()));
       }
     };
     child_embed.meta = report.meta;
     if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       child_embed.meta.schema_id,
       child_embed.meta.name.as_str(),
     ) {

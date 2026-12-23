@@ -2,16 +2,14 @@
 
 use core::cell::Cell;
 
+use anydb_base::DatabaseId;
 use anydb_pg_err::SQLSTATE_DUPLICATE_TABLE;
 
 use super::{
   ctas::{ctas_info, fill_ctas_rows, merge_ctas_cleanup_error},
   *,
 };
-use crate::{
-  pl_host::RoutineTrampoline,
-  sql::{admin::AdminDmlReq, dml_host::ViewDmlReq},
-};
+use crate::{engine::OrgId, pl_host::RoutineTrampoline, sql::dml_host::ViewDmlReq};
 
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Runs one statement whose implicit table locks are already acquired.
@@ -61,9 +59,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             engine_rc: Rc::clone(&self.engine),
             auth: &self.identity.auth,
             auth_clone: self.identity.auth.clone(),
-            login_role_name: self.identity.login_auth.role_name.as_str(),
+            login_role_name: self.identity.login_auth.principal_name.as_ref(),
             bypass_rls: self.identity.bypass_rls,
             txn: Rc::clone(rc),
+            static_rel_txn: Some(Rc::clone(&self.txn.static_rel_txn)),
             overlay_empty,
             explicit_txn: explicit,
             txn_start_ts,
@@ -87,8 +86,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             stale_schema: Cell::new(false),
             listening_channel_li: self.engine.tier2.listening_channel_li(
               self.env.tier2_id,
-              self.identity.auth.org_id,
-              self.identity.auth.db_id,
+              OrgId::new(self.identity.auth.tenant_id.get()),
+              DatabaseId::new(self.identity.auth.db_id.get()),
             ),
             tier2_id: self.env.tier2_id,
             trampoline: RoutineTrampoline::default(),
@@ -206,13 +205,13 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             self.apply_guc_write_li(guc_write_li, budget).await?;
             // Publish the new epoch only after the storage commit succeeded.
             self.engine.bump_catalog_epoch(
-              self.identity.auth.org_id,
-              self.identity.auth.db_id,
+              OrgId::new(self.identity.auth.tenant_id.get()),
+              DatabaseId::new(self.identity.auth.db_id.get()),
               None,
             );
             self.plan.cached_catalog = None;
-            let org_id = self.identity.auth.org_id;
-            let db_id = self.identity.auth.db_id;
+            let org_id = OrgId::new(self.identity.auth.tenant_id.get());
+            let db_id = DatabaseId::new(self.identity.auth.db_id.get());
             let temp_owner = u32::try_from(self.advisory_session()).unwrap_or(0);
             self.plan.has_temp_table = temp_owner != 0
               && self
@@ -278,32 +277,6 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           Ok(None) => {}
           Err(diag) => {
             let _ = pinned(|| self.abort_statement()).await;
-            return Err(diag);
-          }
-        }
-      }
-
-      if matches!(
-        parsed.stmt(stmt_id),
-        Stmt::Insert(_) | Stmt::Update(_) | Stmt::Delete(_)
-      ) {
-        let admin_res = pinned(|| {
-          self.try_exec_admin_dml(AdminDmlReq {
-            parsed,
-            stmt_id,
-            param_li: &param_li,
-            budget,
-            result_fmt_li,
-          })
-        })
-        .await;
-        match admin_res {
-          Ok(true) => return Ok(()),
-          Ok(false) => {}
-          Err(diag) => {
-            if self.txn.state == TransactionStatus::InTransaction {
-              let _ = pinned(|| self.abort_statement()).await;
-            }
             return Err(diag);
           }
         }

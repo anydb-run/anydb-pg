@@ -1,9 +1,9 @@
 //! View and materialized view DDL.
 
-use anydb_base::LeaseOwnerId;
-use anydb_ddl::{refresh_concurrently, refresh_full, validate_concurrent};
-use anydb_engine_spi::DestroyHost;
+use anydb_base::{DatabaseId, LeaseOwnerId};
+use anydb_ddl::{MatViewHost, refresh_concurrently, refresh_full, validate_concurrent};
 use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::CapMask;
 
 use super::{
   acl_object::{effective_obj_owner, require_schema_create_acl},
@@ -14,7 +14,7 @@ use super::{
   prelude::*,
   storage::{drop_one_table_in, rebind_ext_after_truncate},
 };
-use crate::engine::ObjAclKind;
+use crate::engine::{ObjAclKind, OrgId, RoleId};
 
 mod staging;
 
@@ -55,15 +55,20 @@ pub(super) async fn exec_create_view<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .view_in(auth.org_id, auth.db_id, schema_id, &name)
+    .view_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+      &name,
+    )
     .cloned();
   if let Some(prev) = &existing
     && replace
   {
     let owner = effective_obj_owner(
       engine,
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       ObjAclKind::View,
       u64::from(prev.meta.view_id),
       schema_id,
@@ -80,7 +85,11 @@ pub(super) async fn exec_create_view<B: KvStore + Clone + 'static>(
     .kv
     .get_meta_object_by_name(
       MetaKind::View,
-      (auth.org_id, auth.db_id, schema_id),
+      (
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+      ),
       &name,
       budget,
     )
@@ -92,7 +101,12 @@ pub(super) async fn exec_create_view<B: KvStore + Clone + 'static>(
       .catalog
       .dir
       .borrow()
-      .table_in(auth.org_id, auth.db_id, schema_id, &backing_name)
+      .table_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+        &backing_name,
+      )
       .is_some();
   if def.materialized {
     if existing.is_some() || live_view.is_some() || backing_exists {
@@ -121,17 +135,21 @@ pub(super) async fn exec_create_view<B: KvStore + Clone + 'static>(
   if !query_sql.is_empty() {
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let bind_ctx = BindContext::new(
-      auth.org_id,
-      auth.db_id,
-      auth.db_name.as_str(),
-      auth.role_name.as_str(),
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      auth.db_name.as_ref(),
+      auth.principal_name.as_ref(),
     )
     .with_search_path(&path_ref_li);
     let role_ctx = RoleContext {
-      role_id: auth.role_id,
+      role_id: RoleId::new(auth.principal_id.get()),
       is_superuser: auth.is_superuser,
       bypass_rls,
-      scope: auth.scope,
+      cap_mask: if auth.is_superuser {
+        CapMask::ALL
+      } else {
+        CapMask::from_raw(0)
+      },
     };
     let plan = bind_sql(catalog, bind_ctx, role_ctx, &query_sql).map_err(|err| err.to_diag())?;
     let explicit_li = collect_ident_list(arena, def.column_li);
@@ -186,15 +204,15 @@ pub(super) async fn exec_create_view<B: KvStore + Clone + 'static>(
     };
     let meta = engine
       .create_table_with_ext(
-        auth.org_id,
-        auth.db_id,
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
         CreateTableSpec {
           schema_id,
           name: backing_name.clone(),
           column_li: col_meta_li,
           constraint_li: Vec::new(),
           index_li: Vec::new(),
-          owner: auth.role_id,
+          owner: RoleId::new(auth.principal_id.get()),
           temporary: false,
           unlogged: false,
         },
@@ -209,8 +227,8 @@ pub(super) async fn exec_create_view<B: KvStore + Clone + 'static>(
       .map_err(store_diag)?;
     let tid = meta.table_id;
     engine.catalog.dir.borrow_mut().insert_table(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       backing_name.clone(),
       EmbedTable {
         meta,
@@ -239,7 +257,11 @@ pub(super) async fn exec_create_view<B: KvStore + Clone + 'static>(
   let view_id = match reuse_view_id {
     Some(id) if replace || def.materialized => id,
     _ => engine
-      .alloc_view_id(auth.org_id, auth.db_id, budget)
+      .alloc_view_id(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        budget,
+      )
       .await
       .map_err(store_diag)?,
   };
@@ -259,9 +281,14 @@ pub(super) async fn exec_create_view<B: KvStore + Clone + 'static>(
     refresh_epoch: 0,
     refresh_fence: None,
   };
-  if let Err(err) =
-    catalog_store::persist_view_row(&engine.catalog.kv, auth.org_id, auth.db_id, &entry, budget)
-      .await
+  if let Err(err) = catalog_store::persist_view_row(
+    &engine.catalog.kv,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    &entry,
+    budget,
+  )
+  .await
   {
     // A materialized view creates its backing table before the view row; clean
     // it up when the view row cannot be persisted.
@@ -270,18 +297,18 @@ pub(super) async fn exec_create_view<B: KvStore + Clone + 'static>(
     }
     return Err(engine_diag(err));
   }
-  engine
-    .catalog
-    .dir
-    .borrow_mut()
-    .insert_view(auth.org_id, auth.db_id, entry);
+  engine.catalog.dir.borrow_mut().insert_view(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    entry,
+  );
   if existing.is_none() {
     persist_non_table_owner(
       engine,
       auth,
       ObjAclKind::View,
       u64::from(view_id),
-      auth.role_id,
+      RoleId::new(auth.principal_id.get()),
       budget,
     )
     .await?;
@@ -341,7 +368,12 @@ pub(super) async fn exec_refresh_matview<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .view_in(auth.org_id, auth.db_id, schema_id, name)
+    .view_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+      name,
+    )
     .cloned()
     .ok_or_else(|| {
       PgDiag::new(
@@ -362,7 +394,11 @@ pub(super) async fn exec_refresh_matview<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .table_by_id(auth.org_id, auth.db_id, backing_id)
+    .table_by_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      backing_id,
+    )
     .map(|e| e.meta.clone())
     .ok_or_else(|| internal("backing table for materialized view is missing"))?;
 
@@ -373,8 +409,8 @@ pub(super) async fn exec_refresh_matview<B: KvStore + Clone + 'static>(
     let fence_token = engine.store.tso.tso().await.map_err(store_diag)?;
     let owner_id = LeaseOwnerId::new(engine.node_owner_raw());
     let fence = catalog_store::ViewRefreshFence {
-      org_id: auth.org_id,
-      db_id: auth.db_id,
+      org_id: OrgId::new(auth.tenant_id.get()),
+      db_id: DatabaseId::new(auth.db_id.get()),
       schema_id: entry.meta.schema_id,
       view_id: entry.meta.view_id,
       expected_epoch: entry.refresh_epoch,
@@ -390,11 +426,11 @@ pub(super) async fn exec_refresh_matview<B: KvStore + Clone + 'static>(
         "materialized view refresh epoch changed",
       ));
     };
-    engine
-      .catalog
-      .dir
-      .borrow_mut()
-      .insert_view(auth.org_id, auth.db_id, claimed);
+    engine.catalog.dir.borrow_mut().insert_view(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      claimed,
+    );
     let old_meta = backing_meta.clone();
     let executor = engine
       .ddl_executor()
@@ -419,8 +455,8 @@ pub(super) async fn exec_refresh_matview<B: KvStore + Clone + 'static>(
       backing_meta.phys_table_id = new_phys;
     }
     engine.catalog.kv.cache().remove(TableKey::new(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       backing_meta.schema_id,
       backing_meta.table_id,
     ));
@@ -430,7 +466,7 @@ pub(super) async fn exec_refresh_matview<B: KvStore + Clone + 'static>(
       .borrow_mut()
       .remove(&backing_meta.table_id);
     engine.catalog.auto_id.0.invalidate_table(
-      auth.org_id.get(),
+      auth.tenant_id.get(),
       auth.db_id.get(),
       backing_meta.table_id.get(),
     );
@@ -473,14 +509,18 @@ pub(super) async fn exec_refresh_matview<B: KvStore + Clone + 'static>(
     };
     let mut dir = engine.catalog.dir.borrow_mut();
     if let Some(slot) = dir.table_mut_in(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       backing_meta.schema_id,
       backing_meta.name.as_str(),
     ) {
       slot.meta = backing_meta;
     }
-    dir.insert_view(auth.org_id, auth.db_id, next_entry);
+    dir.insert_view(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      next_entry,
+    );
     return Ok(());
   }
 
@@ -496,17 +536,21 @@ pub(super) async fn exec_refresh_matview<B: KvStore + Clone + 'static>(
     let search_li = effective_search_path(Some(bridge_ctx.guc));
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let bind_ctx = BindContext::new(
-      auth.org_id,
-      auth.db_id,
-      auth.db_name.as_str(),
-      auth.role_name.as_str(),
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      auth.db_name.as_ref(),
+      auth.principal_name.as_ref(),
     )
     .with_search_path(&path_ref_li);
     let role_ctx = RoleContext {
-      role_id: auth.role_id,
+      role_id: RoleId::new(auth.principal_id.get()),
       is_superuser: auth.is_superuser,
       bypass_rls,
-      scope: auth.scope,
+      cap_mask: if auth.is_superuser {
+        CapMask::ALL
+      } else {
+        CapMask::from_raw(0)
+      },
     };
     let sub_plan =
       bind_sql(catalog, bind_ctx, role_ctx, &entry.query_sql).map_err(|err| err.to_diag())?;
@@ -515,7 +559,12 @@ pub(super) async fn exec_refresh_matview<B: KvStore + Clone + 'static>(
 
   let now_ms = tso_physical_ms(engine.store.tso.tso().await.map_err(store_diag)?);
   let staging_phys_table_id = engine
-    .reserve_database_phys_table_id(auth.org_id, auth.db_id, now_ms, budget)
+    .reserve_database_phys_table_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      now_ms,
+      budget,
+    )
     .await
     .map_err(store_diag)?;
   let unique_index_id = matview
@@ -530,8 +579,8 @@ pub(super) async fn exec_refresh_matview<B: KvStore + Clone + 'static>(
     let fence_token = engine.store.tso.tso().await.map_err(store_diag)?;
     let owner_id = LeaseOwnerId::new(engine.node_owner_raw());
     let fence = catalog_store::ViewRefreshFence {
-      org_id: auth.org_id,
-      db_id: auth.db_id,
+      org_id: OrgId::new(auth.tenant_id.get()),
+      db_id: DatabaseId::new(auth.db_id.get()),
       schema_id: entry.meta.schema_id,
       view_id: entry.meta.view_id,
       expected_epoch: entry.refresh_epoch,
@@ -547,11 +596,11 @@ pub(super) async fn exec_refresh_matview<B: KvStore + Clone + 'static>(
         "materialized view refresh epoch changed",
       ));
     };
-    engine
-      .catalog
-      .dir
-      .borrow_mut()
-      .insert_view(auth.org_id, auth.db_id, claimed);
+    engine.catalog.dir.borrow_mut().insert_view(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      claimed,
+    );
     Some(fence)
   };
   let mut host = EmbedMatViewHost::new(
@@ -607,8 +656,8 @@ pub(super) async fn exec_refresh_matview<B: KvStore + Clone + 'static>(
     let updated_meta = host.backing_meta().clone();
     rebind_ext_after_truncate(engine, auth, &updated_meta)?;
     if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       updated_meta.schema_id,
       updated_meta.name.as_str(),
     ) {

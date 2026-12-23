@@ -1,376 +1,108 @@
+use anydb_pg_engine::CreateRoleSpec;
+
 use super::*;
 
 #[test]
-fn anydb_schema_dml_and_cross_db_shared_sys_consistency() -> TestResult {
+fn r14_write_policies_and_controlled_direct_validation() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let cluster = MockKvCluster::new();
-    let pg_cfg = AnyDbConfig::default();
-    let sys_cfg = AnyDbConfig {
-      keyspace: String::from("anydb_sys"),
-      ..AnyDbConfig::default()
-    };
-    let pg_ks = support::resolve_keyspace(&cluster, &pg_cfg)?;
-    let sys_ks = support::resolve_keyspace(&cluster, &sys_cfg)?;
-    let pg_client = cluster.scoped(pg_ks.clone());
-    let sys_client = cluster.scoped(sys_ks.clone());
-    let engine = Rc::new(EngineCtx::from_backends_with_keyspace(
-      pg_client.clone(),
-      pg_ks,
-      sys_client.clone(),
-      sys_ks,
-      &pg_cfg,
-    )?);
-    // Independent KvAdminPlane representing another engine (e.g., Valkey) sharing `<prefix>_sys`.
-    let external_plane = KvAdminPlane::new(sys_client.clone(), seed_org_id(DEFAULT_ORG), DEFAULT_ORG);
-
-    let (plat_org, plat_db, plat_root) = engine
-      .seed(DEFAULT_ORG, "sys_db", "plat_root", TimeoutCeiling::default())
-      .await?;
-
-    let mut plat_sess = EmbedSqlSession::new(
-      Rc::clone(&engine),
-      auth_lookup(plat_org.clone(), plat_db, plat_root).identity.clone(),
-    );
-
-    // 1. `anydb.org`: INSERT + UPDATE (suspend/resume) + RETURNING, verified via external KvAdminPlane.
-    let org_row = exec_ok(
-      &mut plat_sess,
-      "INSERT INTO anydb.org (source, binding) VALUES (55, 1001) RETURNING org_id, source, binding, status",
-    )
-    .await?;
-    assert_eq!(org_row[0][1].as_deref(), Some("55"));
-    assert_eq!(org_row[0][2].as_deref(), Some("1001"));
-    assert_eq!(org_row[0][3].as_deref(), Some("active"));
-    let tenant_org_raw: u64 = org_row[0][0].as_ref().expect("org_id").parse()?;
-    let tenant_org_id = OrgId::new(tenant_org_raw);
-
-    let ext_plat = platform_identity(plat_org.org_id);
-    assert_eq!(
-      external_plane
-        .org_get(&ext_plat, 55, 1001, TimeoutBudget::empty())
-        .await?,
-      Some(tenant_org_id)
-    );
-
-    let susp = exec_ok(
-      &mut plat_sess,
-      &format!("UPDATE anydb.org SET status = 'suspended' WHERE org_id = {tenant_org_raw} RETURNING status"),
-    )
-    .await?;
-    assert_eq!(susp[0][0].as_deref(), Some("suspended"));
-    assert!(
-      external_plane
-        .org_view(&ext_plat, tenant_org_id, TimeoutBudget::empty())
-        .await?
-        .expect("org view")
-        .suspended
-    );
-
-    let resumed = exec_ok(
-      &mut plat_sess,
-      "UPDATE anydb.org SET status = 'active' WHERE source = 55 AND binding = 1001 RETURNING status",
-    )
-    .await?;
-    assert_eq!(resumed[0][0].as_deref(), Some("active"));
-
-    // Prepare tenant org PG session (OrgAdmin + ordinary DatabaseScoped user).
-    let store = engine.org_store()?;
-    let tenant_meta = store
-      .get_org(tenant_org_id, TimeoutBudget::empty())
-      .await?
-      .expect("tenant meta");
-    let db_ins = exec_ok(
-      &mut plat_sess,
-      &format!(
-        "INSERT INTO anydb.db (org_id, namespace, engine, name, ticket, password) \
-         VALUES ({tenant_org_raw}, 1, 'pg', 'shop_db', 7701, 'pw_init') \
-         RETURNING db_id, org_id, engine, name, default_user"
-      ),
-    )
-    .await?;
-    let shop_db_raw: u64 = db_ins[0][0].as_ref().expect("db_id").parse()?;
-    assert_eq!(db_ins[0][2].as_deref(), Some("pg"));
-    assert_eq!(db_ins[0][3].as_deref(), Some("shop_db"));
-    let default_uid: u64 = db_ins[0][4].as_ref().expect("default_user").parse()?;
-
-    let db_view = external_plane
-      .db_view(&ext_plat, DatabaseId::new(shop_db_raw), TimeoutBudget::empty())
-      .await?
-      .expect("db_view in sys");
-    assert_eq!(db_view.name, "shop_db");
-
-    let tenant_pg_db = engine
-      .ensure_database(tenant_org_id, "shop_pg_meta", RoleId::new(1))
-      .await?;
-    let org_admin_role = engine
-      .create_role(
-        tenant_org_id,
-        tenant_pg_db.db_id,
-        "shop_admin",
-        RoleScope::OrgAdmin,
-        None,
+    let (engine, _pg_client) = admin_provision_engine(&cluster)?;
+    let (tenant, db, admin_role) = engine
+      .seed(
+        "policy_org",
+        "policy_db",
+        "policy_admin",
+        TimeoutCeiling::default(),
       )
       .await?;
+    let org_id = OrgId::new(tenant.tenant_id);
     let plain_role = engine
-      .create_role(
-        tenant_org_id,
-        tenant_pg_db.db_id,
-        "shop_reader",
-        RoleScope::DatabaseScoped,
+      .create_role(CreateRoleSpec::login(
+        org_id,
+        db.db_id,
+        "plain_user",
+        false,
+        CapMask::from_raw(0),
         None,
-      )
-      .await?;
-    let bindable_role = engine
-      .create_role(
-        tenant_org_id,
-        tenant_pg_db.db_id,
-        "shop_worker",
-        RoleScope::DatabaseScoped,
-        None,
-      )
+      ))
       .await?;
 
-    let mut org_sess = EmbedSqlSession::new(
+    let mut admin_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant_meta.clone(), tenant_pg_db.clone(), org_admin_role)
-        .identity
-        .clone(),
+      auth_lookup(tenant.clone(), db.clone(), admin_role).identity,
     );
-    let mut user_sess = EmbedSqlSession::new(
+    let mut plain_sess = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(tenant_meta, tenant_pg_db, plain_role)
-        .identity
-        .clone(),
+      auth_lookup(tenant.clone(), db, plain_role).identity,
     );
+    let tid = tenant.tenant_id;
 
-    // 2. OrgAdmin creates DB user, toggles enabled, binds role, rotates password, grants & revokes DB access.
-    let user_ins = exec_ok(
-      &mut org_sess,
+    // 1. WritePolicy::ReadOnly rejects direct SQL DML (`42501`).
+    expect_denied(
+      &mut admin_sess,
       &format!(
-        "INSERT INTO anydb.org_user (org_id, name) VALUES ({tenant_org_raw}, 'dana') \
-         RETURNING user_id, org_id, name, enabled"
+        "INSERT INTO anydb.database_ext (database_id, tenant_id, owner_id, collation, ctype) \
+         VALUES (99, {tid}, 1, 'C', 'C')"
       ),
     )
     .await?;
-    let dana_uid_raw: u64 = user_ins[0][0].as_ref().expect("dana uid").parse()?;
-    assert_eq!(user_ins[0][2].as_deref(), Some("dana"));
-    assert_eq!(user_ins[0][3].as_deref(), Some("f"));
+    expect_denied(
+      &mut admin_sess,
+      "UPDATE anydb.principal_pg SET superuser = true WHERE principal_id = 1",
+    )
+    .await?;
+    expect_denied(&mut admin_sess, "DELETE FROM anydb.principal_pg").await?;
 
-    let bind_out = exec_ok(
-      &mut org_sess,
-      &format!(
-        "UPDATE anydb.org_user SET role_id = {}, engine = 'pg' WHERE user_id = {dana_uid_raw} RETURNING user_id, enabled",
-        bindable_role.role_id.get()
-      ),
+    // 2. WritePolicy::ControlPlaneOnly rejects direct SQL DML (`42501`).
+    expect_denied(
+      &mut admin_sess,
+      "INSERT INTO anydb.tenant (tenant_id, parent_id, depth, ancestor_path, name, suspended, require_tls, quota_exceeded, engine_mask, timeout_ceiling, child_limit, resource_limit, epoch, has_local_rule_mask, has_subtree_sys_rule, created_ms, updated_ms) \
+       VALUES (888, 1, 1, '{}', 'illegal', false, false, false, 1, 0, 0, 0, 1, 0, false, 1, 1)",
     )
     .await?;
-    assert_eq!(bind_out[0][1].as_deref(), Some("t"));
+    expect_denied(
+      &mut admin_sess,
+      &format!("UPDATE anydb.tenant SET suspended = true WHERE tenant_id = {tid}"),
+    )
+    .await?;
+    expect_denied(&mut admin_sess, "DELETE FROM anydb.credential").await?;
 
-    let dis_out = exec_ok(
-      &mut org_sess,
-      &format!("UPDATE anydb.org_user SET enabled = false WHERE user_id = {dana_uid_raw} RETURNING enabled"),
-    )
-    .await?;
-    assert_eq!(dis_out[0][0].as_deref(), Some("f"));
-    let en_out = exec_ok(
-      &mut org_sess,
-      &format!("UPDATE anydb.org_user SET enabled = true WHERE user_id = {dana_uid_raw} RETURNING enabled"),
-    )
-    .await?;
-    assert_eq!(en_out[0][0].as_deref(), Some("t"));
-    exec_ok(
-      &mut org_sess,
+    // 3. WritePolicy::ControlledDirect runs shared validation inside RelTxn.
+    let (bad_state, bad_msg) = run_sql(
+      &mut admin_sess,
       &format!(
-        "UPDATE anydb.org_user SET password = 'rotated_secret_v2', engine = 'pg' WHERE user_id = {dana_uid_raw}"
-      ),
-    )
-    .await?;
-    let ext_user = external_plane
-      .user_view(&ext_plat, UserId::new(dana_uid_raw), TimeoutBudget::empty())
-      .await?
-      .expect("user view");
-    assert!(ext_user.enabled);
-
-    // 3. `anydb.db_grant` INSERT / DELETE by OrgAdmin, verified via external KvAdminPlane.
-    let grant_ret = exec_ok(
-      &mut org_sess,
-      &format!(
-        "INSERT INTO anydb.db_grant (org_id, db_id, user_id) VALUES ({tenant_org_raw}, {shop_db_raw}, {dana_uid_raw}) RETURNING db_id, user_id"
-      ),
-    )
-    .await?;
-    assert_eq!(grant_ret[0][1].as_deref(), Some(&dana_uid_raw.to_string() as &str));
-    assert_eq!(
-      external_plane
-        .db_grant_list(&ext_plat, Some(tenant_org_id), TimeoutBudget::empty())
-        .await?
-        .len(),
-      1
-    );
-    exec_ok(
-      &mut org_sess,
-      &format!("DELETE FROM anydb.db_grant WHERE db_id = {shop_db_raw} AND user_id = {dana_uid_raw}"),
-    )
-    .await?;
-    assert!(
-      external_plane
-        .db_grant_list(&ext_plat, Some(tenant_org_id), TimeoutBudget::empty())
-        .await?
-        .is_empty()
-    );
-
-    // 5. `account_frozen` INSERT / DELETE.
-    let frozen_ins = exec_ok(
-      &mut plat_sess,
-      &format!(
-        "INSERT INTO anydb.account_frozen (login, frozen, org_id) VALUES ('bad_login', true, {tenant_org_raw}) RETURNING login, frozen"
-      ),
-    )
-    .await?;
-    assert_eq!(frozen_ins[0][1].as_deref(), Some("t"));
-    assert_eq!(
-      external_plane
-        .get_frozen_org(&ext_plat, "bad_login", tenant_org_id, TimeoutBudget::empty())
-        .await?,
-      Some(tenant_org_raw)
-    );
-    exec_ok(
-      &mut plat_sess,
-      &format!(
-        "DELETE FROM anydb.account_frozen WHERE login = 'bad_login' AND org_id = {tenant_org_raw}"
-      ),
-    )
-    .await?;
-    assert!(
-      external_plane
-        .get_frozen_org(&ext_plat, "bad_login", tenant_org_id, TimeoutBudget::empty())
-        .await?
-        .is_none()
-    );
-
-    // 6. `usage`, `bill`, `payment` writes via PG SQL verified via external KvAdminPlane.
-    let month = 202504_u32;
-    let mid_ms = 1_744_600_000_000_u64;
-    let field = format!("pg:{shop_db_raw}");
-    let reading = UsageReading::from_cumulative(mid_ms, 500_000, 4096, 86_400_000);
-    let usage_payload = sonic_rs::to_string(&sonic_rs::json!({
-      "name": "shop_db",
-      "source": 55,
-      "binding": 1001,
-      "share_li": [[default_uid, reading]]
-    }))?;
-    exec_ok(
-      &mut plat_sess,
-      &format!(
-        "INSERT INTO anydb.usage (org_id, month, field, value) VALUES ({tenant_org_raw}, {month}, '{}', '{}')",
-        sq(&field),
-        sq(&usage_payload)
-      ),
-    )
-    .await?;
-    // UPDATE on billing tables accepts only SET value and never rewrites the
-    // WHERE key columns.
-    let (state, msg) = run_sql(
-      &mut plat_sess,
-      &format!(
-        "UPDATE anydb.usage SET org_id = {}, value = '{}' WHERE org_id = {tenant_org_raw} AND month = {month} AND field = '{}'",
-        tenant_org_raw + 1,
-        sq(&usage_payload),
-        sq(&field)
+        "INSERT INTO anydb.principal (principal_id, tenant_id, name, kind, disabled, frozen, created_ms, updated_ms) \
+         VALUES (8001, {tid}, '   ', 0, false, false, 1, 1)"
       ),
     )
     .await
-    .expect_err("SET org_id must be rejected on anydb.usage");
-    assert_eq!(state, "0A000", "unexpected error: {msg}");
+    .expect_err("empty principal name must fail validation");
+    assert_eq!(bad_state, "23514", "unexpected error: {bad_msg}");
 
-    // A matching row updates its value and reports UPDATE 1.
-    let updated_ms = mid_ms + 60_000;
-    let updated_reading =
-      UsageReading::from_cumulative(updated_ms, 600_000, 8192, 86_400_000);
-    let updated_usage_payload = sonic_rs::to_string(&sonic_rs::json!({
-      "name": "shop_db",
-      "source": 55,
-      "binding": 1001,
-      "share_li": [[default_uid, updated_reading]]
-    }))?;
-    let (_, tag) = exec_with_tag(
-      &mut plat_sess,
+    exec_ok(
+      &mut admin_sess,
       &format!(
-        "UPDATE anydb.usage SET value = '{}' WHERE org_id = {tenant_org_raw} AND month = {month} AND field = '{}'",
-        sq(&updated_usage_payload),
-        sq(&field)
+        "INSERT INTO anydb.principal (principal_id, tenant_id, name, kind, disabled, frozen, created_ms, updated_ms) \
+         VALUES (8002, {tid}, 'valid_direct', 0, false, false, 1, 1)"
       ),
     )
     .await?;
-    assert_eq!(tag, "UPDATE 1");
-    let manifest = external_plane
-      .get_usage_manifest(UsageKeyReq {
-        identity: &ext_plat,
-        org_id: Some(tenant_org_id),
-        month,
-        engine: EngineKind::Pg,
-        db_id: DatabaseId::new(shop_db_raw),
-        budget: TimeoutBudget::empty(),
-      })
-      .await?
-      .expect("updated usage manifest");
-    let updated_usage = manifest.usage.as_ref().expect("confirmed usage");
-    assert_eq!(updated_usage.read_row_cnt, 600_000);
-    assert_eq!(updated_usage.storage_byte, 86_400_000);
-    // Missing target rows report UPDATE 0 and do not create new rows.
-    for sql in [
-      format!(
-        "UPDATE anydb.usage SET value = '{}' WHERE org_id = {tenant_org_raw} AND month = {} AND field = 'pg:999999'",
-        sq(&updated_usage_payload),
-        month + 1
-      ),
-    ] {
-      let (_, tag) = exec_with_tag(&mut plat_sess, &sql).await?;
-      assert_eq!(tag, "UPDATE 0", "unexpected tag for `{sql}`");
-    }
-    assert!(
-      external_plane
-        .get_usage_manifest(UsageKeyReq {
-          identity: &ext_plat,
-          org_id: Some(tenant_org_id),
-          month: month + 1,
-          engine: EngineKind::Pg,
-          db_id: DatabaseId::new(999_999),
-          budget: TimeoutBudget::empty(),
-        })
-        .await?
-        .is_none()
-    );
 
-    // 8. Permission matrix: normal user & org admin cross-org / platform-only denials (42501).
-    for denied_sql in [
-      "INSERT INTO anydb.org (source, binding) VALUES (99, 1)",
-      "INSERT INTO anydb.account_frozen (login) VALUES ('evil')",
-      &format!(
-        "INSERT INTO anydb.usage (org_id, month, field, value) VALUES ({tenant_org_raw}, {month}, '{}', '{}')",
-        sq(&field),
-        sq(&usage_payload)
-      ),
-    ] {
-      expect_denied(&mut org_sess, denied_sql).await?;
-      expect_denied(&mut user_sess, denied_sql).await?;
-    }
+    // 4. Non-superuser lacks ControlledDirect write privilege (`42501`).
     expect_denied(
-      &mut org_sess,
+      &mut plain_sess,
       &format!(
-        "INSERT INTO anydb.org_user (org_id, name) VALUES ({}, 'cross_org')",
-        plat_org.org_id.get()
+        "INSERT INTO anydb.principal (principal_id, tenant_id, name, kind, disabled, frozen, created_ms, updated_ms) \
+         VALUES (8003, {tid}, 'unpriv', 0, false, false, 1, 1)"
       ),
     )
     .await?;
     expect_denied(
-      &mut user_sess,
-      &format!("INSERT INTO anydb.org_user (org_id, name) VALUES ({tenant_org_raw}, 'no_priv')"),
+      &mut plain_sess,
+      "UPDATE anydb.principal SET frozen = true WHERE principal_id = 8002",
     )
     .await?;
-
-    Ok::<(), Box<dyn error::Error>>(())
-  })?;
-  Ok(())
+    Ok(())
+  })
 }

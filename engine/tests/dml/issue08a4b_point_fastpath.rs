@@ -6,7 +6,7 @@ use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_spi_kv::KvErr;
 use anydb_pg_engine::{EngineCtx, QueryOutcome, SessionHandle, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use probe_store::{ProbeMetric, ProbeStore};
 
@@ -345,11 +345,11 @@ fn point_select_and_update_use_durable_table_lock_protocol() -> TestResult {
         .await,
     )?;
     assert_eq!(cell(&selected, 0, 0), "alpha");
-    // The preceding INSERT invalidated the empty table-lock range cache, so
-    // the first autocommit read-only SELECT performs one cold scan to refill
-    // it with zero durable table-lock commits.
+    // `restore_if_unchanged` restores the warm empty table-lock range cache
+    // after the preceding INSERT releases its lock, so the autocommit SELECT
+    // avoids both durable lock commits and cold table-lock range scans.
     assert_eq!(metric.write_commit_cnt.get() - commit_before, 0);
-    assert_eq!(metric.scan_req_cnt.get() - scan_before, 1);
+    assert_eq!(metric.scan_req_cnt.get() - scan_before, 0);
 
     let commit_before = metric.write_commit_cnt.get();
     let scan_before = metric.scan_req_cnt.get();
@@ -404,9 +404,9 @@ fn point_update_autocommit_commits_with_one_pc() -> TestResult {
         .await,
     )?;
     assert_eq!(updated.tag, "UPDATE 1");
-    // The durable table lock acquires and releases one holder row around the
-    // single data commit.
-    assert_eq!(metric.write_commit_cnt.get() - commit_before, 3);
+    // With `table_lock_empty` restored warm after the preceding INSERT, the
+    // single-statement autocommit point UPDATE commits with 1-PC directly.
+    assert_eq!(metric.write_commit_cnt.get() - commit_before, 1);
 
     let row = sql(
       session

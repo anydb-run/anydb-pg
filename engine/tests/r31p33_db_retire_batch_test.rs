@@ -3,11 +3,10 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -35,7 +34,7 @@ fn database_retire_batches_tables_and_removes_catalog_row() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),

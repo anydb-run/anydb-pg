@@ -102,15 +102,6 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
       let state = replace(&mut self.state, State::Done);
       let (row, next_state) = match state {
         State::Done => (None, State::Done),
-        State::AdminRowsMissing(oid) => {
-          if self.error.is_none() {
-            self.error = Some(Error::Backend {
-              sqlstate: anydb_base::SQLSTATE_INTERNAL_ERROR,
-              message: format!("preloaded rows for anydb relation oid {oid} are missing"),
-            });
-          }
-          (None, State::Done)
-        }
         State::Buffer { mut row_li, next } => {
           let row = row_li.get_mut(next).map(take);
           let next = next + 1;
@@ -148,10 +139,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
               // `pg_database` names every database in the caller's org even
               // when the role is database-scoped; the clamp protects row data,
               // not the catalog listing PostgreSQL exposes to all roles.
-              let org_visible = match self.ctx.session.scope {
-                RoleScope::ClusterSuperuser => true,
-                RoleScope::OrgAdmin | RoleScope::DatabaseScoped => org == self.ctx.session.org_id,
-              };
+              let org_visible = self.ctx.session.is_superuser || org == self.ctx.session.org_id;
               let row =
                 org_visible.then(|| database_row(self.source, Scope { org, db: db.db_id }, &db));
               (
@@ -197,13 +185,23 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
             )
           } else {
             match self.source.schema_at(pos.org, pos.db, index - sys_offset) {
-              Some(schema) => (
-                Some(namespace_row(self.source, pos, &schema)),
-                State::Schema {
-                  scope,
-                  index: index + 1,
-                },
-              ),
+              Some(schema) => {
+                let row = (!matches!(
+                  schema.schema_id,
+                  crate::PG_CATALOG_SCHEMA_ID
+                    | crate::INFORMATION_SCHEMA_ID
+                    | crate::ANYDB_SCHEMA_ID
+                    | crate::CRON_SCHEMA_ID
+                ))
+                .then(|| namespace_row(self.source, pos, &schema));
+                (
+                  row,
+                  State::Schema {
+                    scope,
+                    index: index + 1,
+                  },
+                )
+              }
               None => self.advance_scope(scope, State::Schema { scope, index: 0 }),
             }
           }
@@ -311,12 +309,22 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
           } else {
             match self.source.schema_at(pos.org, pos.db, index - sys_offset) {
               Some(schema) => {
-                let owner = self
-                  .source
-                  .role_by_id(pos.org, schema.owner_role_id)
-                  .map_or_else(String::new, |role| role.name.as_str().to_owned());
+                let row = (!matches!(
+                  schema.schema_id,
+                  crate::PG_CATALOG_SCHEMA_ID
+                    | crate::INFORMATION_SCHEMA_ID
+                    | crate::ANYDB_SCHEMA_ID
+                    | crate::CRON_SCHEMA_ID
+                ))
+                .then(|| {
+                  let owner = self
+                    .source
+                    .role_by_id(pos.org, schema.owner_role_id)
+                    .map_or_else(String::new, |role| role.name.as_str().to_owned());
+                  schemata_row(schema.name.as_str(), owner.as_str())
+                });
                 (
-                  Some(schemata_row(schema.name.as_str(), owner.as_str())),
+                  row,
                   State::InfoSchema {
                     scope,
                     index: index + 1,

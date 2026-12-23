@@ -1,17 +1,19 @@
 //! `SYS_STATS` loading and join-order optimization bridge.
 
 use core::fmt;
-use std::rc::Rc;
+use std::{rc::Rc, time::Instant};
 
+use anydb_base::DatabaseId;
 use anydb_exec::{TABLE_STAT_COL, stats_key};
-use anydb_spi_kv::{KvErr, KvStore, KvTxn};
 use anydb_plan::{
   StatsCatalog, StatsCatalogSpi,
   opt::{ColumnStat, ReorderReport, TableStat, fold::specialize_params},
   stats::TableSample,
 };
+use anydb_spi_kv::{KvErr, KvStore, KvTxn};
 
 use super::{prelude::*, *};
+use crate::engine::OrgId;
 
 /// Only tables with a decoded cache miss can request extra column payloads.
 struct PendingStats<'a> {
@@ -62,7 +64,7 @@ fn stats_payload_err(meta: &TableMeta, message: impl fmt::Display) -> Box<PgDiag
 
 /// Maps one storage read failure to its PostgreSQL recovery class.
 fn kv_diag(err: KvErr) -> Box<PgDiag> {
-  pg_error(anydb_cdc::kv_err_sqlstate(&err), err.to_string())
+  pg_error(anydb_spi_kv::kv_err_sqlstate(&err), err.to_string())
 }
 
 /// Loads persisted `ANALYZE` statistics from `SYS_STATS` into a query-local
@@ -99,7 +101,11 @@ pub(super) async fn load_stats_catalog<B: KvStore + Clone + 'static>(
       .iter()
       .filter_map(|&tid| {
         dir
-          .table_by_id(ctx.auth.org_id, ctx.auth.db_id, tid)
+          .table_by_id(
+            OrgId::new(ctx.auth.tenant_id.get()),
+            DatabaseId::new(ctx.auth.db_id.get()),
+            tid,
+          )
           .map(|entry| entry.meta.clone())
       })
       .collect()
@@ -128,7 +134,7 @@ pub(super) async fn load_stats_catalog<B: KvStore + Clone + 'static>(
   // cached catalog never inherits an older isolation snapshot or its overlay.
   let generation = stats_cache.generation();
   let backend = ctx.engine.kv_backend();
-  let deadline = ctx.budget.effective_deadline();
+  let deadline = ctx.budget.effective_deadline_ms(Instant::now());
   let txn = backend.begin(deadline).await.map_err(kv_diag)?;
   let keys: Vec<_> = misses.iter().map(|(_, key)| key.as_slice()).collect();
   let raw_li = txn.batch_get(&keys, deadline).await.map_err(kv_diag)?;

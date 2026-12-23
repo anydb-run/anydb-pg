@@ -2,9 +2,8 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::TimeoutCeiling;
-use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
+use anydb_base::{OrgId, TimeoutCeiling};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::auth_lookup};
 use hio::MockRuntime;
 use simple::{exec, try_exec};
 use stack::on_test_stack;
@@ -71,7 +70,7 @@ fn temporary_table_is_private_and_reclaimed_on_disconnect() -> TestResult {
             .probe()
             .dir
             .borrow()
-            .table_li(org.org_id, db.db_id)
+            .table_li(OrgId::new(org.tenant_id), db.db_id)
             .filter(|(_, table)| table.temp_owner.is_some())
             .count();
           if live_temp == 1 {

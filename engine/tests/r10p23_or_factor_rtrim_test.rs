@@ -4,7 +4,7 @@ use std::error;
 
 use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy};
 use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
-use anydb_expr::{ExprId, ExprNode, FuncId};
+use anydb_expr::{BinaryOp, ExprId, ExprNode, FuncId};
 use anydb_pg_binder::bind_sql;
 use anydb_plan::{
   BindContext, CatalogSnapshotView, NoStatsCatalog, OFFLINE_DB_ID, OFFLINE_DB_NAME, OFFLINE_ORG_ID,
@@ -202,7 +202,7 @@ fn is_join_key(plan: &PlanIr, root: ExprId) -> bool {
   let mut found = false;
   walk_expr(plan, root, &mut |_, node| {
     if let ExprNode::Binary {
-      op: anydb_expr::BinaryOp::Eq,
+      op: BinaryOp::Eq,
       left,
       right,
     } = node

@@ -1,7 +1,7 @@
 //! Composite record field selection and star expansion.
 
 use anydb_base::{SQLSTATE_WRONG_OBJECT_TYPE, SqlDiag, SqlType};
-use anydb_engine_spi::PluginFuncDef;
+use anydb_spi_plugin::PluginFuncDef;
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_plan::{
   Error, Result,
@@ -11,7 +11,7 @@ use anydb_plan::{
 use hipstr::LocalHipStr;
 
 use super::Binder;
-use crate::binder::RecordField;
+use crate::binder::{RecordField, to_base_ty};
 
 /// One expanded field of a composite value.
 pub(crate) struct RecordOutput {
@@ -123,7 +123,7 @@ impl<C: CatalogView> Binder<'_, C> {
 
   /// Marks one resolved call as set-returning and records its output fields.
   pub(crate) fn attach_set_returning(&mut self, expr: ExprId, def: &PluginFuncDef) -> Result<()> {
-    if !def.returns_set() {
+    if !def.returns_set {
       return Ok(());
     }
     self.plan.mark_set_returning(expr)?;
@@ -133,9 +133,9 @@ impl<C: CatalogView> Binder<'_, C> {
     let field_li = def
       .out_col_li
       .iter()
-      .map(|(name, sql_type)| RecordField {
-        name: LocalHipStr::from(String::from(name.as_ref())),
-        sql_type: *sql_type,
+      .map(|col| RecordField {
+        name: LocalHipStr::from(String::from(col.name.as_ref())),
+        sql_type: to_base_ty(col.ty),
         nullable: true,
       })
       .collect();

@@ -4,13 +4,14 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::KvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup};
+use anydb_pg_engine::{
+  AnyDbConfig, EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup,
+};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use probe_store::{ProbeMetric, ProbeStore};
@@ -32,7 +33,10 @@ fn lock_write_cnt(log: &ProbeMetric) -> usize {
     .count()
 }
 
-async fn run_ok<B: KvStore + Clone + 'static>(session: &mut EmbedSqlSession<B>, sql: &str) -> TestResult {
+async fn run_ok<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
+  sql: &str,
+) -> TestResult {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -69,7 +73,7 @@ fn warm_autocommit_dml_skips_table_lock_writes_and_keeps_one_pc() -> TestResult 
     let (org, database, role) = engine
       .seed("r22p2_org", "r22p2_db", "alice", TimeoutCeiling::default())
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let auth = auth_lookup(org, database, role).identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());

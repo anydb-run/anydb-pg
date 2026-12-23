@@ -6,27 +6,27 @@ use std::{
 };
 
 use anydb_base::{
-  DatabaseId, EngineKind, IndexId, KeyspaceSlot, LeaseOwnerId, LockStrength, LockWait, OrgId,
-  SchemaId, TimeoutBudget, UserId,
+  DatabaseId, IndexId, LeaseOwnerId, LockStrength, LockWait, OrgId, SchemaId, TimeoutBudget,
 };
 use anydb_catalog::{
-  CatalogMutation, Error, MetaKind, TableKey, TableMeta, commit_txn_mutations, gc_task_open_key,
-  meta_object_key, tso_to_hlc_u64,
+  CatalogMutation, Error as CatalogError, MetaKind, TableKey, TableMeta, commit_txn_mutations,
+  gc_task_open_key, meta_object_key, tso_to_hlc_u64,
 };
 use anydb_ddl::{
   DiffOutcome, DiffReq, Error as DdlError, GcQueue, GcTask, MatViewHost, Result as DdlResult,
   SnapshotPage, SnapshotPageReq, SnapshotRow, SwapPhysReq, physical_range_li,
 };
-use anydb_engine_spi::{DestroyHost, SessionIdentity};
 use anydb_index::{Handle, IndexEntry, IndexSpec, index_prefix};
 use anydb_spi_kv::{KeyRange, KvStore, WriteCond};
-use anydb_runtime::Error as EmbedError;
+use anydb_spi_tenant::SessionIdentity;
+use anydb_spi_type::{EngineId, KeyspaceSlot};
 use anydb_store::{TableStore, decode_canonical_row, encode_canonical_row};
+use anydb_tuple::RowKeyAad;
 use ordkey::prefix_end;
 
 use super::{compile_index_spec, context::KeyPair};
 use crate::{
-  catalog_store,
+  Error as EmbedError, catalog_store,
   engine::{EngineCtx, MATVIEW_REFRESH_RENEW_MS, ViewEntry},
   sql::exec_bridge::handle_col,
 };
@@ -42,7 +42,7 @@ fn embed_to_ddl(err: EmbedError, view_id: u64, expected_epoch: u64) -> DdlError 
     EmbedError::Catalog(cat) => {
       if matches!(
         cat.as_ref(),
-        Error::InvalidTable { .. } | Error::SchemaFence { .. }
+        CatalogError::InvalidTable { .. } | CatalogError::SchemaFence { .. }
       ) {
         DdlError::RefreshEpochChanged {
           view_id,
@@ -207,12 +207,12 @@ impl<'a, B: KvStore + Clone + 'static> EmbedMatViewHost<'a, B> {
     );
     task.stamp_keyspace(
       &self.engine.store.keyspace,
-      KeyspaceSlot::Engine(EngineKind::Pg),
+      KeyspaceSlot::Engine(EngineId::PG),
     );
     let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
     let mutation_li =
       vec![CatalogMutation::put(&gc_key, &task.encode()?).with_cond(WriteCond::IfAbsent)];
-    let deadline = budget.effective_deadline();
+    let deadline = budget.effective_deadline_ms(Instant::now());
     let txn = backend.begin(deadline).await?;
     let commit_ts = commit_txn_mutations(&backend, txn, mutation_li, budget)
       .await
@@ -228,9 +228,7 @@ impl<'a, B: KvStore + Clone + 'static> EmbedMatViewHost<'a, B> {
   }
 }
 
-impl<B: KvStore + Clone + 'static> DestroyHost for EmbedMatViewHost<'_, B> {
-  type Error = DdlError;
-
+impl<B: KvStore + Clone + 'static> MatViewHost for EmbedMatViewHost<'_, B> {
   async fn enqueue_destroy(&mut self, phys_table_id: i64, budget: TimeoutBudget) -> DdlResult<()> {
     let range_li = physical_range_li(phys_table_id);
     let commit_ts = self
@@ -244,9 +242,7 @@ impl<B: KvStore + Clone + 'static> DestroyHost for EmbedMatViewHost<'_, B> {
       .await
       .map_err(|err| DdlError::HostMsg(err.to_string()))
   }
-}
 
-impl<B: KvStore + Clone + 'static> MatViewHost for EmbedMatViewHost<'_, B> {
   async fn swap_phys_table(&mut self, req: SwapPhysReq, budget: TimeoutBudget) -> DdlResult<()> {
     self.renew_if_due(budget).await?;
     let entry = self
@@ -408,7 +404,7 @@ impl<B: KvStore + Clone + 'static> MatViewHost for EmbedMatViewHost<'_, B> {
     begin.extend_from_slice(&req.cursor);
 
     let read_hlc = tso_to_hlc_u64(req.read_ts);
-    let deadline = budget.effective_deadline();
+    let deadline = budget.effective_deadline_ms(Instant::now());
     let pair_li = backend
       .scan(
         &KeyRange::forward(begin, idx_end, req.limit as usize),
@@ -452,11 +448,7 @@ impl<B: KvStore + Clone + 'static> MatViewHost for EmbedMatViewHost<'_, B> {
       let raw = raw_opt.ok_or(DdlError::Host(
         "matview base row missing during snapshot scan",
       ))?;
-      let val_li = store.decode(
-        &raw,
-        &full_proj,
-        anydb_tuple::RowKeyAad::new(keyspace_id, row_key),
-      )?;
+      let val_li = store.decode(&raw, &full_proj, RowKeyAad::new(keyspace_id, row_key))?;
       // Canonical tail-less encoding omits the trailer and `xmin`, so identical
       // payloads across the live table and fresh staging table compare byte-equal.
       let value = encode_canonical_row(&val_li)?;
@@ -510,7 +502,7 @@ impl<B: KvStore + Clone + 'static> MatViewHost for EmbedMatViewHost<'_, B> {
           self.org_id,
           self.db_id,
           budget,
-          self.auth.user_id.map(UserId::get),
+          Some(self.auth.principal_id.get()),
         )
         .await
         .map_err(|err| embed_to_ddl(err, req.view_id, req.expected_refresh_epoch))?;

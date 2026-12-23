@@ -1,12 +1,12 @@
 //! PostgreSQL 19 bidirectional logical replication over CDC.
 //!
-//! The outbound half is a concrete [`anydb_engine_spi::ReplSinkSpi`] client of
+//! The outbound half is a concrete [`anydb_spi_sql::ReplSinkSpi`] client of
 //! `engine/cdc`: it subscribes to the shared ordered `LogicalBatch`, maps a cluster
 //! commit timestamp to a monotonic PostgreSQL LSN, and emits `pgoutput` v1-v4
 //! frames for a standard PostgreSQL 19 subscriber. The inbound half consumes a
 //! standard publisher over [`PgReplClient`] and applies decoded
-//! batches through [`anydb_engine_spi::ReplSourceSpi`] with
-//! [`anydb_engine_spi::CdcOrigin::Replica`] tagging.
+//! batches through [`anydb_spi_sql::ReplSourceSpi`] with
+//! [`anydb_spi_sql::CdcOrigin::Replica`] tagging.
 //!
 //! [`PgReplService`] implements [`anydb_pg_proto::ReplHandlerSpi`], so `db/pg/server`
 //! owns the socket and routes only replication commands here; the two crates

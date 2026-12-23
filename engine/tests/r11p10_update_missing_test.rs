@@ -6,17 +6,16 @@ use core::time::Duration;
 use std::{error, rc::Rc, time::Instant};
 
 use anydb_base::{ColId, DatabaseId, OrgId, SqlType, TimeoutBudget, TimeoutCeiling};
-use anydb_engine_spi::SessionIdentity;
 use anydb_fts::store::KvGinStore;
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
-  EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage, auth::auth_lookup,
+  AnyDbConfig, EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage, auth::auth_lookup,
 };
 use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, ExecOutput, SqlSessionSpi};
 use anydb_pg_repl::{InboundColumn, InboundRelation, InboundRow, InboundSink};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_tenant::SessionIdentity;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -137,7 +136,7 @@ async fn setup() -> Result<Fixture, Box<dyn error::Error>> {
   let (parent_table_id, body_col_id) = {
     let dir = engine.probe().dir.borrow();
     let embed = dir
-      .table(org.org_id, database.db_id, TABLE)
+      .table(OrgId::new(org.tenant_id), database.db_id, TABLE)
       .ok_or("missing r11p10 table")?;
     let body_id = embed
       .meta
@@ -184,7 +183,7 @@ async fn setup() -> Result<Fixture, Box<dyn error::Error>> {
     engine,
     session,
     auth,
-    org_id: org.org_id,
+    org_id: OrgId::new(org.tenant_id),
     db_id: database.db_id,
     rel,
     parent_table_id,

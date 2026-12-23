@@ -9,7 +9,7 @@ use anydb_catalog::MeshLockWake;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use ddl_error::run_err;
 use ddl_query::run;
 use hio::MockRuntime;

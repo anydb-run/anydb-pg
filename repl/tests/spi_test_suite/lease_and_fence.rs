@@ -1,5 +1,7 @@
 //! Lease renewal, fencing and creation-identity checks.
 
+use anydb_tuple::RowKeyAad;
+
 use super::*;
 
 #[test]
@@ -221,29 +223,29 @@ fn dropped_sink_preserves_advanced_confirmed_position() {
   backend.set_tso(1_000);
   let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
   let key = row_key();
-  let aad = anydb_tuple::RowKeyAad::new(anydb_base::KeyspaceId::new(3).expect("ks"), &key);
+  let aad = RowKeyAad::new(KeyspaceId::new(3).expect("ks"), &key);
   let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0, aad).expect("encode row");
-  let abort = AbortSource::new().token();
   let mut last_lsn = 0;
   for commit_ts in [100_u64, 200, 300] {
+    let commit_ts_u32 = u32::try_from(commit_ts).expect("u32");
     let mutation = LogicalMutation {
+      table_id: SpiTableId::new(4_096),
       key: &key,
       change: MutationChange::Put(&value),
       old_value: None,
-      start_ts: Tso::new(commit_ts - 1),
-      commit_ts: Tso::new(commit_ts),
+      start_ts: CommitTs::from_part(0, commit_ts_u32 - 1),
+      commit_ts: CommitTs::from_part(0, commit_ts_u32),
       origin: CdcOrigin::Local,
     };
     let batch = LogicalBatch {
-      engine: EngineKind::Pg,
-      resolved_ts: Tso::new(commit_ts),
+      engine: EngineId::PG,
+      tenant_id: TenantId::new(1).expect("tenant"),
+      db_id: SpiDatabaseId::new(1),
+      resolved_ts: CommitTs::from_part(0, commit_ts_u32),
       mutation_li: slice::from_ref(&mutation),
     };
     runtime.block_on(async {
-      sink
-        .encode_batch(&batch, TimeoutBudget::empty(), &abort)
-        .await
-        .expect("encode batch");
+      sink.encode_batch(&batch).await.expect("encode batch");
       last_lsn = LsnTsoCodec::end_lsn(commit_ts);
       let mut body = Vec::new();
       ReplMsg::StandbyStatusUpdate {
@@ -279,25 +281,28 @@ fn cancelled_resumed_transaction_never_fabricates_a_commit() {
   backend.seed_slot(&slot);
   let mut sink = PgReplSink::new(backend, config(), slot, setup());
   let key = row_key();
-  let aad = anydb_tuple::RowKeyAad::new(anydb_base::KeyspaceId::new(3).expect("ks"), &key);
+  let aad = RowKeyAad::new(KeyspaceId::new(3).expect("ks"), &key);
   let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0, aad).expect("encode row");
   let mutation = LogicalMutation {
+    table_id: SpiTableId::new(4_096),
     key: &key,
     change: MutationChange::Put(&value),
     old_value: None,
-    start_ts: Tso::new(10),
-    commit_ts: Tso::new(100),
+    start_ts: CommitTs::from_part(0, 10),
+    commit_ts: CommitTs::from_part(0, 100),
     origin: CdcOrigin::Local,
   };
   let abort = AbortSource::new();
   let first_batch = LogicalBatch {
-    engine: EngineKind::Pg,
-    resolved_ts: Tso::new(50),
+    engine: EngineId::PG,
+    tenant_id: TenantId::new(1).expect("tenant"),
+    db_id: SpiDatabaseId::new(1),
+    resolved_ts: CommitTs::from_part(0, 50),
     mutation_li: slice::from_ref(&mutation),
   };
   let first_body_li = runtime.block_on(async {
     sink
-      .encode_batch(&first_batch, TimeoutBudget::empty(), &abort.token())
+      .encode_batch_abortable(&first_batch, Some(&abort.token()))
       .await
       .expect("encode")
       .expect("frames")
@@ -318,13 +323,15 @@ fn cancelled_resumed_transaction_never_fabricates_a_commit() {
   // of it, so the stream must fail and be replayed instead.
   abort.abort();
   let second_batch = LogicalBatch {
-    engine: EngineKind::Pg,
-    resolved_ts: Tso::new(100),
+    engine: EngineId::PG,
+    tenant_id: TenantId::new(1).expect("tenant"),
+    db_id: SpiDatabaseId::new(1),
+    resolved_ts: CommitTs::from_part(0, 100),
     mutation_li: slice::from_ref(&mutation),
   };
   let result = runtime.block_on(async {
     sink
-      .encode_batch(&second_batch, TimeoutBudget::empty(), &abort.token())
+      .encode_batch_abortable(&second_batch, Some(&abort.token()))
       .await
   });
   assert!(

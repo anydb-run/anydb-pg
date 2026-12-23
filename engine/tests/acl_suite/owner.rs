@@ -3,9 +3,8 @@
 
 use std::rc::Rc;
 
-use anydb_base::{SchemaId, TimeoutCeiling};
-use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
-use anydb_runtime::AnyDbConfig;
+use anydb_base::{OrgId, SchemaId, TimeoutCeiling};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth};
 use hio::MockRuntime;
 
 use super::login;
@@ -114,18 +113,18 @@ fn drop_policy_and_trigger_resolve_a_schema_qualified_table() -> TestResult {
     {
       let dir = engine.probe().dir.borrow();
       let schema_id = dir
-        .schema(org.org_id, db.db_id, "policy_s")
+        .schema(OrgId::new(org.tenant_id), db.db_id, "policy_s")
         .ok_or("policy_s missing")?
         .schema_id;
       let target = dir
-        .table_in(org.org_id, db.db_id, schema_id, "qt")
+        .table_in(OrgId::new(org.tenant_id), db.db_id, schema_id, "qt")
         .ok_or("policy_s.qt missing")?;
       assert!(
         target.policy_li.is_empty(),
         "the schema-qualified DROP POLICY must remove the targeted policy"
       );
       let shadowed = dir
-        .table_in(org.org_id, db.db_id, SchemaId::new(1), "qt")
+        .table_in(OrgId::new(org.tenant_id), db.db_id, SchemaId::new(1), "qt")
         .ok_or("public.qt missing")?;
       assert_eq!(
         shadowed.policy_li.len(),

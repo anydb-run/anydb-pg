@@ -6,7 +6,7 @@ use std::error;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::QueryOutcome;
 use anydb_pg_proto::PgResult;
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 
 use crate::support;
@@ -32,7 +32,7 @@ fn create_and_drop_database_route_superuser_sessions() -> TestResult {
 
     // The compatibility database SQLancer enters through must already exist.
     {
-      let mut test = sql(instance.session_as("anydb", "test", "anydb").await)?;
+      let mut test = sql(instance.session_as("default", "test", "anydb").await)?;
       assert_eq!(
         exec(&mut test, "SELECT current_database()").await?.row_li,
         vec![vec![Some(b"test".to_vec())]]
@@ -51,7 +51,7 @@ fn create_and_drop_database_route_superuser_sessions() -> TestResult {
     }
 
     {
-      let mut extra = sql(instance.session_as("anydb", "extra", "anydb").await)?;
+      let mut extra = sql(instance.session_as("default", "extra", "anydb").await)?;
       exec(&mut extra, "CREATE TABLE routed (id int8)").await?;
       exec(&mut extra, "INSERT INTO routed VALUES (7)").await?;
       assert_eq!(
@@ -82,7 +82,7 @@ fn create_and_drop_database_route_superuser_sessions() -> TestResult {
 
     assert!(
       instance
-        .session_as("anydb", "extra", "anydb")
+        .session_as("default", "extra", "anydb")
         .await
         .is_err(),
       "a dropped database must no longer accept logins"

@@ -17,7 +17,7 @@ use anydb_base::{
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, EnumTypeMeta, GeneratedKind, IndexKind, SchemaFence, TableMeta,
 };
-use anydb_engine_spi::SessionIdentity;
+use anydb_spi_tenant::SessionIdentity;
 use anydb_exec::{
   CteStateMap, DataRow, DmlCorrelatedSubquery, DmlEvent, Error as AnyDbExecError, EvalEnv,
   EvalScratch, IndexHandle, SlotValue, cmp_datum, dialect_policy, dml_correlated_subquery_li,
@@ -118,12 +118,10 @@ pub(crate) use hnsw::{
   HnswBuffer, HnswRowStage, HnswUsageCtx, clear_hnsw_intent_li, flush_hnsw, replay_hnsw_intent_li,
 };
 pub(crate) use repl_trigger::ReplTriggerRunner;
-pub(crate) use run::{
-  CopyInPayload, CopyOutPayload, CopyOutPlan, pl_diag_err, run_dml, run_dml_cte,
-};
+pub(crate) use run::{CopyInPayload, CopyOutPayload, CopyOutPlan, DmlExecCtx, DmlOut, pl_diag_err, run_dml, run_dml_cte};
 use run::{
-  DmlExecCtx, DmlOut, bound_expr, bound_pred, exec_context, input_type_li, pull_exec,
-  reserve_row_id_li, returning_out_ty, returning_spec, tier2_diag, values_exec,
+  bound_expr, bound_pred, exec_context, input_type_li, pull_exec, reserve_row_id_li,
+  returning_out_ty, returning_spec, tier2_diag, values_exec,
 };
 pub(in crate::sql) use view_dml::ViewDmlReq;
 

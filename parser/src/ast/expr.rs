@@ -49,7 +49,7 @@ pub enum UnaryOp<'a> {
 /// One expression node.
 #[derive(Debug, Clone)]
 pub enum Expr<'a> {
-  /// Qualified column reference; fields are [`Node::Ident`] or [`Node::Star`].
+  /// Qualified column reference; fields are [`crate::Node::Ident`] or [`crate::Node::Star`].
   ColumnRef {
     /// Identifier chain.
     field_li: NodeList,

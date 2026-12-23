@@ -3,12 +3,12 @@
 
 use std::{rc::Rc, str::from_utf8};
 
-use anydb_base::{EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling};
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
+use anydb_spi_type::EngineId;
 use execute::{exec_all, sql};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -68,20 +68,20 @@ async fn login_check(
   org: &str,
   role: &str,
   db: &str,
-) -> Result<anydb_engine_spi::SessionIdentity, String> {
+) -> Result<anydb_spi_tenant::SessionIdentity, String> {
   let abort = AbortSource::new();
   let token = abort.token();
   let req = EngineLoginReq {
-    engine: EngineKind::Pg,
-    role_name: role,
+    engine_id: EngineId::PG,
+    principal_name: role,
     database_name: db,
-    org_hint: Some(org),
+    tenant_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_org: Some(org),
+    default_tenant: Some(org),
   };
   auth
-    .resolve_auth(&req, TimeoutBudget::empty(), &token)
+    .resolve_auth(&req, None, &token)
     .await
     .map(|lookup| lookup.identity)
     .map_err(|err| format!("{err:?}"))
@@ -375,9 +375,8 @@ fn base0_pg_control_and_site_lifecycle_e2e() -> TestResult {
       "#,
     )
     .await?;
-    assert_eq!(
-      login_check(&auth, "base0", "site$1$app", "site$1").await?.scope,
-      RoleScope::DatabaseScoped
+    assert!(
+      !login_check(&auth, "base0", "site$1$app", "site$1").await?.is_superuser
     );
     assert!(
       login_check(&auth, "base0", "site$1$app", "site$0").await.is_err(),
@@ -554,7 +553,11 @@ fn pg_stateless_peer_ha_acl_seq_template_e2e() -> TestResult {
       // 3. Peer Node B lazily loads the database and observes ACL, default
       // role, cloned routines, and sequence reset.
       node_b
-        .ensure_db_loaded(_org.org_id, _db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(
+          OrgId::new(_org.tenant_id),
+          _db.db_id,
+          TimeoutBudget::empty(),
+        )
         .await
         .map_err(|e| e.to_string())?;
       let dev_b_id = login_check(&auth_b, "ha_pg", "site$5$dev", "site$5").await?;

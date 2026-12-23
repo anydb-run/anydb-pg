@@ -1,5 +1,6 @@
 //! Trigger state and rename DDL.
 
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 
 use super::{
@@ -11,6 +12,7 @@ use super::{
   },
   resolve_trigger_relation,
 };
+use crate::engine::OrgId;
 
 pub(crate) struct AlterTriggerStateReq<'a> {
   pub(crate) schema_id: SchemaId,
@@ -52,7 +54,11 @@ pub(crate) async fn exec_alter_trigger_state<B: KvStore + Clone + 'static>(
     if trig_li[idx].oid == 0 {
       trig_li[idx].oid = u64::from(
         engine
-          .alloc_oid(auth.org_id, auth.db_id, budget)
+          .alloc_oid(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            budget,
+          )
           .await
           .map_err(store_diag)?,
       );
@@ -60,8 +66,8 @@ pub(crate) async fn exec_alter_trigger_state<B: KvStore + Clone + 'static>(
     catalog_store::persist_trigger_row(
       &engine.catalog.kv,
       catalog_store::MetaKey {
-        org_id: auth.org_id,
-        db_id: auth.db_id,
+        org_id: OrgId::new(auth.tenant_id.get()),
+        db_id: DatabaseId::new(auth.db_id.get()),
         schema_id,
         object_id: trig_li[idx].oid,
       },
@@ -140,7 +146,11 @@ pub(crate) async fn exec_alter_trigger<B: KvStore + Clone + 'static>(
   if trig_li[idx].oid == 0 {
     trig_li[idx].oid = u64::from(
       engine
-        .alloc_oid(auth.org_id, auth.db_id, budget)
+        .alloc_oid(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          budget,
+        )
         .await
         .map_err(store_diag)?,
     );
@@ -151,8 +161,8 @@ pub(crate) async fn exec_alter_trigger<B: KvStore + Clone + 'static>(
   catalog_store::persist_trigger_row(
     &engine.catalog.kv,
     catalog_store::MetaKey {
-      org_id: auth.org_id,
-      db_id: auth.db_id,
+      org_id: OrgId::new(auth.tenant_id.get()),
+      db_id: DatabaseId::new(auth.db_id.get()),
       schema_id: target.schema_id,
       object_id: trig_li[idx].oid,
     },

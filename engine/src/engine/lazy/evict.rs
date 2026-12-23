@@ -1,6 +1,7 @@
 //! Database scope eviction, staleness marking and drop tombstones.
 
-use anydb_engine_spi::PluginScope;
+use anydb_plugin_core::PluginScope;
+use anydb_spi_type::{DatabaseId as SpiDatabaseId, TenantId};
 
 use super::*;
 use crate::tier2::view_trigger_rel_id;
@@ -21,7 +22,12 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Builds the [`PluginScope`] carrying the current generation of `(org_id, db_id)`.
   #[inline]
   pub fn plugin_scope(&self, org_id: OrgId, db_id: DatabaseId) -> PluginScope {
-    PluginScope::with_gen(org_id, db_id, self.db_plugin_gen(org_id, db_id))
+    let tenant_id = TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT);
+    PluginScope::with_gen(
+      tenant_id,
+      SpiDatabaseId::new(db_id.get()),
+      self.db_plugin_gen(org_id, db_id),
+    )
   }
   /// Marks one database stale after a non-drop invalidation.
   ///

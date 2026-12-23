@@ -7,14 +7,15 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling, TimeoutKind};
-use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginVolatility, plugin_err};
+use anydb_base::{TimeoutBudget, TimeoutCeiling, TimeoutKind};
+use anydb_plugin_core::{PluginFuncDef, PluginHost, PluginVolatility, plugin_err};
+use anydb_spi_type::{OwnedDatum, SqlType};
 use anydb_exec::SyncCheckpoint;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, TransactionStatus};
-use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSet, PluginSpec};
-use anydb_runtime::AnyDbConfig;
+use anydb_plugin_core::{PgPlugin, PluginManifest, PluginSet, PluginSpec};
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
 
@@ -34,7 +35,7 @@ fn set_abort_source(source: Option<Rc<AbortSource>>) {
 fn row_abort_probe(
   _args: &[OwnedDatum],
   _host: &mut dyn PluginHost,
-) -> anydb_engine_spi::Result<OwnedDatum> {
+) -> anydb_plugin_core::Result<OwnedDatum> {
   ROW_ABORT_SOURCE.with(|slot| {
     if let Some(source) = slot.borrow().as_ref() {
       source.abort();
@@ -46,7 +47,7 @@ fn row_abort_probe(
 fn row_plugin_spin(
   _args: &[OwnedDatum],
   host: &mut dyn PluginHost,
-) -> anydb_engine_spi::Result<OwnedDatum> {
+) -> anydb_plugin_core::Result<OwnedDatum> {
   ROW_ABORT_SOURCE.with(|slot| {
     if let Some(source) = slot.borrow().as_ref() {
       source.abort();
@@ -73,18 +74,18 @@ impl PgPlugin for RowProbePlugin {
       "Row-expression cancellation and timeout probe",
     ))
     .with_func_li(vec![
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::scalar(
         "row_abort_probe",
         Vec::new(),
         SqlType::Int4,
-        row_abort_probe,
+        Rc::new(row_abort_probe),
       )
       .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::scalar_fn(
+      PluginFuncDef::scalar(
         "row_plugin_spin",
         Vec::new(),
         SqlType::Int8,
-        row_plugin_spin,
+        Rc::new(row_plugin_spin),
       )
       .with_volatility(PluginVolatility::Volatile),
     ])

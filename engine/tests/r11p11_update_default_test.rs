@@ -8,16 +8,16 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{DatabaseId, KeyspaceCodec, OrgId, SqlType, TableId, TimeoutBudget, TimeoutCeiling};
-use anydb_engine_spi::SessionIdentity;
+use anydb_base::{DatabaseId, OrgId, SqlType, TableId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::{KeyRange as SpiKeyRange, KvStore};
 use anydb_pg_engine::{
-  EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage, auth::auth_lookup,
+  AnyDbConfig, EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage, auth::auth_lookup,
 };
 use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, ExecOutput, SqlSessionSpi};
 use anydb_pg_repl::{InboundColumn, InboundRelation, InboundRow, InboundSink};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_kv::{KeyRange as SpiKeyRange, KvStore};
+use anydb_spi_tenant::SessionIdentity;
+use anydb_spi_type::KeyspaceCodec;
 use anydb_store::index_range;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -62,7 +62,7 @@ impl Fixture {
       keyspace,
       session,
       auth,
-      org_id: org.org_id,
+      org_id: OrgId::new(org.tenant_id),
       db_id: database.db_id,
     })
   }

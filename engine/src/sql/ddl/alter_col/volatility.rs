@@ -4,13 +4,15 @@
 //! and schema qualifier, then walks the entire bound `PlanIr` expression tree
 //! without name guessing or bare-identifier lists.
 
-use anydb_engine_spi::PluginVolatility;
+use anydb_base::DatabaseId;
 use anydb_expr::{ExprId, ExprNode, FuncId};
-use anydb_spi_kv::KvStore;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_parser::parse_expression;
 use anydb_pg_plpgsql::Volatility;
 use anydb_plan::{BindContext, PlanIr, PlanNode, PlanRef, RoleContext};
+use anydb_plugin_core::PluginVolatility;
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::CapMask;
 use anydb_sql_dialect::PgDialect;
 use ihash::HashSetExt;
 
@@ -40,19 +42,25 @@ pub(super) fn classify_default_expr<B: KvStore + Clone + 'static>(
   let search_li = effective_search_path(Some(bridge.guc));
   let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
   let tz = bridge.guc.get("timezone").map_or("UTC", String::as_str);
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let role_id = RoleId::new(auth.principal_id.get());
   let bind_ctx = BindContext::new(
-    auth.org_id,
-    auth.db_id,
-    auth.db_name.as_str(),
-    auth.role_name.as_str(),
+    org_id,
+    DatabaseId::new(auth.db_id.get()),
+    auth.db_name.as_ref(),
+    auth.principal_name.as_ref(),
   )
   .with_search_path(&path_ref_li)
   .with_time_zone(tz);
   let role_ctx = RoleContext {
-    role_id: auth.role_id,
+    role_id,
     is_superuser: auth.is_superuser,
     bypass_rls: bridge.bypass_rls,
-    scope: auth.scope,
+    cap_mask: if auth.is_superuser {
+      CapMask::ALL
+    } else {
+      CapMask::from_raw(0)
+    },
   };
   // A bare SQL `NULL` literal has no indeterminate function call and always
   // evaluates non-volatilely under the target column's type.
@@ -259,9 +267,10 @@ fn routine_sig_is_volatile<B: KvStore + Clone + 'static>(
   auth: &SessionIdentity,
   sig_text: &str,
 ) -> PgResult<bool> {
+  let org_id = OrgId::new(auth.tenant_id.get());
   let catalog = engine.tier2.func_map.borrow();
   let matched = catalog
-    .sig_li(auth.org_id, auth.db_id)
+    .sig_li(org_id, DatabaseId::new(auth.db_id.get()))
     .into_iter()
     .find(|key| key.sig_text() == sig_text);
   let Some(key) = matched else {
@@ -270,7 +279,7 @@ fn routine_sig_is_volatile<B: KvStore + Clone + 'static>(
       format!("missing metadata for routine \"{sig_text}\" in default expression"),
     ));
   };
-  let Some(entry) = catalog.entry(auth.org_id, auth.db_id, &key) else {
+  let Some(entry) = catalog.entry(org_id, DatabaseId::new(auth.db_id.get()), &key) else {
     return Err(pg_error(
       SQLSTATE_UNDEFINED_FUNCTION,
       format!("missing metadata for routine \"{sig_text}\" in default expression"),

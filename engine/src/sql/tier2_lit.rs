@@ -2,8 +2,8 @@
 
 use core::mem::take;
 
+use anydb_base::DatabaseId;
 use anydb_expr::{ExprNode, FuncId};
-use anydb_spi_kv::KvStore;
 use anydb_pg_parser::{
   AstArena, Expr, ExprAstId, Literal, Node, NodeList, Stmt, StrKind, UnaryOp, parse,
 };
@@ -12,6 +12,8 @@ use anydb_pg_plpgsql::{
   parse_do,
 };
 use anydb_plan::{Slot, TableFunc};
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::CapMask;
 use hipstr::LocalHipStr;
 
 use super::{
@@ -22,6 +24,7 @@ use super::{
   *,
 };
 use crate::{
+  engine::OrgId,
   pl_host::EmbedRoutineHost,
   tier2::{SqlRoutine, check_execute, definer_identity, type_pg_oid},
 };
@@ -259,18 +262,22 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let tz = self.effective_time_zone();
     let bind_ctx = BindContext::new(
-      self.identity.auth.org_id,
-      self.identity.auth.db_id,
-      self.identity.auth.db_name.as_str(),
-      self.identity.auth.role_name.as_str(),
+      OrgId::new(self.identity.auth.tenant_id.get()),
+      DatabaseId::new(self.identity.auth.db_id.get()),
+      self.identity.auth.db_name.as_ref(),
+      self.identity.auth.principal_name.as_ref(),
     )
     .with_search_path(&path_ref_li)
     .with_time_zone(&tz);
     let role_ctx = RoleContext {
-      role_id: self.identity.auth.role_id,
+      role_id: RoleId::new(self.identity.auth.principal_id.get()),
       is_superuser: self.identity.auth.is_superuser,
       bypass_rls: self.identity.bypass_rls,
-      scope: self.identity.auth.scope,
+      cap_mask: if self.identity.auth.is_superuser {
+        CapMask::ALL
+      } else {
+        CapMask::from_raw(0)
+      },
     };
     let mut stmt_cnt = 0_usize;
     for stmt in util::split_sql_stmt_li(&routine.exec_body) {
@@ -322,8 +329,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .eval_routine_arg_li(text, param_li, budget, abort)
       .await?;
     let Some(routine) = self.engine.tier2.resolve_sql_call(
-      self.identity.auth.org_id,
-      self.identity.auth.db_id,
+      OrgId::new(self.identity.auth.tenant_id.get()),
+      DatabaseId::new(self.identity.auth.db_id.get()),
       name,
       search_path,
       &arg_li,
@@ -403,9 +410,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       drop(eval_guard);
       if let Some(diag) = exec_err {
         if host.ddl_changed.get() {
-          self
-            .engine
-            .bump_catalog_epoch(self.identity.auth.org_id, self.identity.auth.db_id, None);
+          self.engine.bump_catalog_epoch(
+            OrgId::new(self.identity.auth.tenant_id.get()),
+            DatabaseId::new(self.identity.auth.db_id.get()),
+            None,
+          );
           self.plan.cached_catalog = None;
         }
         if explicit {
@@ -443,8 +452,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           let committed = self.txn.notify_buf.commit();
           self.engine.tier2.deliver_from(
             u32::try_from(self.backend_pid()).unwrap_or(0),
-            self.identity.auth.org_id,
-            self.identity.auth.db_id,
+            OrgId::new(self.identity.auth.tenant_id.get()),
+            DatabaseId::new(self.identity.auth.db_id.get()),
             &committed,
           );
         }
@@ -636,9 +645,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     allow_local_guc: bool,
   ) -> PgResult<()> {
     if host.ddl_changed.get() {
-      self
-        .engine
-        .bump_catalog_epoch(self.identity.auth.org_id, self.identity.auth.db_id, None);
+      self.engine.bump_catalog_epoch(
+        OrgId::new(self.identity.auth.tenant_id.get()),
+        DatabaseId::new(self.identity.auth.db_id.get()),
+        None,
+      );
       self.plan.cached_catalog = None;
     }
     let effect = take(&mut *host.effect.borrow_mut());
@@ -715,7 +726,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .into_iter()
       .map(|entry| {
         if entry == "$user" {
-          self.identity.auth.role_name.as_str().to_owned()
+          self.identity.auth.principal_name.as_ref().to_owned()
         } else {
           entry
         }
@@ -741,8 +752,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .max()
       .unwrap_or(0);
     let cand_li = self.engine.tier2.pl_call_candidate_li(
-      self.identity.auth.org_id,
-      self.identity.auth.db_id,
+      OrgId::new(self.identity.auth.tenant_id.get()),
+      DatabaseId::new(self.identity.auth.db_id.get()),
       &name,
       &search_path,
       arg_li.len(),

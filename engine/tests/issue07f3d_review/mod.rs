@@ -1,5 +1,7 @@
 //! Split modules of the `07f3d` review suite.
 
+use anydb_base::OrgId;
+
 use crate::auth;
 mod part_a;
 mod part_b;
@@ -7,8 +9,7 @@ use std::rc::Rc;
 
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth};
 use auth::login;
 
 use crate::{pl_sql, support};
@@ -34,6 +35,6 @@ async fn build() -> Result<Fixture, String> {
     engine: Rc::clone(&engine),
     auth,
     admin: EmbedSqlSession::new(engine, admin_id),
-    org_id: org.org_id,
+    org_id: OrgId::new(org.tenant_id),
   })
 }

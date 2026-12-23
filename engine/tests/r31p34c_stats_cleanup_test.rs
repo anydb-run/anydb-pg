@@ -5,12 +5,11 @@ use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::TableMeta;
-use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{TABLE_STAT_COL, delete_stats_table, stats_key};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_tenant::SessionIdentity;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -57,7 +56,7 @@ async fn setup() -> Result<Fixture, Box<dyn error::Error>> {
   Ok(Fixture {
     engine,
     session,
-    org_id: org.org_id,
+    org_id: OrgId::new(org.tenant_id),
     db_id: database.db_id,
   })
 }

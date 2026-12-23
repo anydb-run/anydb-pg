@@ -3,10 +3,10 @@
 
 use std::{rc::Rc, time::Duration};
 
-use anydb_engine_spi::SessionIdentity;
 use anydb_net::Shutdown;
 use anydb_pg_proto::PgResult;
 use anydb_pg_server::{Server, SessionOpenSpi};
+use anydb_spi_tenant::SessionIdentity;
 use hio_exec::sleep;
 use hio_sync::Notify;
 use support::{

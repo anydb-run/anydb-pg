@@ -6,8 +6,9 @@ use std::{
   time::Instant,
 };
 
-use anydb_engine_spi::SessionIdentity;
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::SessionIdentity;
 use hio::yield_now;
 use hio_exec::sleep;
 use hipstr::LocalHipStr;
@@ -52,7 +53,10 @@ pub(super) fn register_engine_rc<B: KvStore + Clone + 'static>(
       auth_li: HashMap::default(),
     });
     entry.weak = weak;
-    let auth_key = (auth.org_id, auth.db_id);
+    let auth_key = (
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+    );
     entry.auth_li.insert(auth_key, auth.clone());
   });
 }

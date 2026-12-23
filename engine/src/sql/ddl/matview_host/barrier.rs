@@ -6,10 +6,11 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{EngineKind, KeyspaceSlot, Tso};
+use anydb_base::Tso;
 use anydb_cdc::SafePointRegistration;
 use anydb_ddl::{Error as DdlError, Result as DdlResult, SafePointPlane, SafePointSet};
 use anydb_spi_kv::KvStore;
+use anydb_spi_type::{EngineId, KeyspaceSlot};
 
 use crate::engine::EngineCtx;
 
@@ -32,7 +33,7 @@ impl RefreshGcBarrier {
   ) -> DdlResult<Self> {
     let reg = SafePointRegistration::new(
       &engine.store.keyspace,
-      KeyspaceSlot::Engine(EngineKind::Pg),
+      KeyspaceSlot::Engine(EngineId::PG),
       u64::from(view),
       ts,
     );

@@ -2,9 +2,10 @@
 
 use core::slice;
 
-use anydb_spi_kv::KvStore;
+use anydb_base::DatabaseId;
 use anydb_partition::{Error as PartError, PartitionHost};
 use anydb_pg_err::SQLSTATE_CHECK_VIOLATION;
+use anydb_spi_kv::KvStore;
 
 use super::{
   super::{
@@ -14,6 +15,7 @@ use super::{
   },
   acl::apply_default_table_acl,
 };
+use crate::engine::{OrgId, RoleId};
 
 pub(super) struct RegisterPartitionReq<'a, B: KvStore + Clone + 'static> {
   pub(super) engine: &'a EngineCtx<B>,
@@ -71,8 +73,8 @@ pub(super) async fn register_partition_scheme<B: KvStore + Clone + 'static>(
       .tier2
       .create_partition_scheme(
         PartitionRoot {
-          org_id: auth.org_id,
-          db_id: auth.db_id,
+          org_id: OrgId::new(auth.tenant_id.get()),
+          db_id: DatabaseId::new(auth.db_id.get()),
           table: table_name,
           root_table_id: meta.table_id.get(),
           root_phys_table_id: meta.phys_table_id,
@@ -91,8 +93,8 @@ pub(super) async fn register_partition_scheme<B: KvStore + Clone + 'static>(
         .tier2
         .attach_partition(
           PartitionRoot {
-            org_id: auth.org_id,
-            db_id: auth.db_id,
+            org_id: OrgId::new(auth.tenant_id.get()),
+            db_id: DatabaseId::new(auth.db_id.get()),
             table: table_name,
             root_table_id: meta.table_id.get(),
             root_phys_table_id: meta.phys_table_id,
@@ -123,8 +125,8 @@ pub(super) async fn register_partition_scheme<B: KvStore + Clone + 'static>(
       .tier2
       .create_partition_scheme(
         PartitionRoot {
-          org_id: auth.org_id,
-          db_id: auth.db_id,
+          org_id: OrgId::new(auth.tenant_id.get()),
+          db_id: DatabaseId::new(auth.db_id.get()),
           table: table_name,
           root_table_id: meta.table_id.get(),
           root_phys_table_id: meta.phys_table_id,
@@ -137,7 +139,13 @@ pub(super) async fn register_partition_scheme<B: KvStore + Clone + 'static>(
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
   }
   engine
-    .persist_table(auth.org_id, auth.db_id, meta.schema_id, table_name, budget)
+    .persist_table(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      meta.schema_id,
+      table_name,
+      budget,
+    )
     .await
     .map_err(store_diag)?;
   Ok(())
@@ -156,7 +164,11 @@ pub(super) async fn create_table_from_parent<B: KvStore + Clone + 'static>(
   let mut constraint_li = Vec::with_capacity(parent.constraint_li.len());
   for constraint in &parent.constraint_li {
     let pg_oid = engine
-      .alloc_nonzero_oid(auth.org_id, auth.db_id, budget)
+      .alloc_nonzero_oid(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        budget,
+      )
       .await
       .map_err(store_diag)?;
     let mut copy = constraint.clone();
@@ -165,15 +177,15 @@ pub(super) async fn create_table_from_parent<B: KvStore + Clone + 'static>(
   }
   let meta = engine
     .create_table_with_ext(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       CreateTableSpec {
         schema_id,
         name: name.to_owned(),
         column_li: parent.column_li.clone(),
         constraint_li,
         index_li: parent.index_li.clone(),
-        owner: auth.role_id,
+        owner: RoleId::new(auth.principal_id.get()),
         temporary: false,
         unlogged: false,
       },
@@ -187,8 +199,8 @@ pub(super) async fn create_table_from_parent<B: KvStore + Clone + 'static>(
     .await
     .map_err(store_diag)?;
   engine.catalog.dir.borrow_mut().insert_table(
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     name.to_owned(),
     EmbedTable {
       meta: meta.clone(),
@@ -234,7 +246,12 @@ pub(super) async fn create_partition_child<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .table_in(auth.org_id, auth.db_id, schema_id, name)
+        .table_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          name,
+        )
         .is_some()
     })
     .and_then(|(schema_id, name)| {
@@ -242,7 +259,12 @@ pub(super) async fn create_partition_child<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .table_in(auth.org_id, auth.db_id, schema_id, &name)
+        .table_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          &name,
+        )
         .map(|e| e.meta.clone())
     })
     .ok_or_else(|| {
@@ -258,13 +280,24 @@ pub(super) async fn create_partition_child<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .table_in(auth.org_id, auth.db_id, child_schema_id, child_name)
+    .table_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      child_schema_id,
+      child_name,
+    )
     .is_some();
   let live_exists = !exists_in_dir
     && engine
       .catalog
       .kv
-      .table_exists_by_name(auth.org_id, auth.db_id, child_schema_id, child_name, budget)
+      .table_exists_by_name(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        child_schema_id,
+        child_name,
+        budget,
+      )
       .await
       .map_err(store_diag)?;
   if exists_in_dir || live_exists {
@@ -278,7 +311,11 @@ pub(super) async fn create_partition_child<B: KvStore + Clone + 'static>(
     .transpose()?;
   let part_dir = engine
     .tier2
-    .partition_directory(auth.org_id, auth.db_id, parent_meta.table_id)
+    .partition_directory(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      parent_meta.table_id,
+    )
     .ok_or_else(|| {
       pg_error(
         SQLSTATE_INVALID_OBJECT_DEFINITION,
@@ -287,7 +324,11 @@ pub(super) async fn create_partition_child<B: KvStore + Clone + 'static>(
     })?;
   let key_kind_li = engine
     .tier2
-    .part_snapshot_for_table(auth.org_id, auth.db_id, parent_meta.table_id.get())
+    .part_snapshot_for_table(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      parent_meta.table_id.get(),
+    )
     .map(|snap| snap.key_kind_li)
     .unwrap_or_default();
   let bound = part_bound_from_ast(arena, bound, &key_kind_li)?;
@@ -303,7 +344,7 @@ pub(super) async fn create_partition_child<B: KvStore + Clone + 'static>(
   {
     let host = EmbedPartitionHost::new(
       engine,
-      auth.org_id.get(),
+      auth.tenant_id.get(),
       auth.db_id.get(),
       parent_meta.table_id.get(),
     );
@@ -337,8 +378,8 @@ pub(super) async fn create_partition_child<B: KvStore + Clone + 'static>(
     .tier2
     .attach_partition(
       PartitionRoot {
-        org_id: auth.org_id,
-        db_id: auth.db_id,
+        org_id: OrgId::new(auth.tenant_id.get()),
+        db_id: DatabaseId::new(auth.db_id.get()),
         table: parent_meta.name.as_str(),
         root_table_id: parent_meta.table_id.get(),
         root_phys_table_id: parent_meta.phys_table_id,
@@ -353,8 +394,8 @@ pub(super) async fn create_partition_child<B: KvStore + Clone + 'static>(
     .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
   engine
     .persist_table(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       parent_meta.schema_id,
       parent_meta.name.as_str(),
       budget,

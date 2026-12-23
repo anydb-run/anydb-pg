@@ -1,15 +1,16 @@
 //! Column rewrite validation, descriptor CAS helpers, and online `ADD COLUMN`.
 
-use anydb_base::SqlDecimal;
-use anydb_spi_kv::KvStore;
+use anydb_base::{DatabaseId, SqlDecimal};
 use anydb_pg_err::{
   SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_NOT_NULL_VIOLATION, SQLSTATE_NUMERIC_VALUE_OUT_OF_RANGE,
   SQLSTATE_STRING_DATA_LENGTH_MISMATCH, SQLSTATE_STRING_DATA_RIGHT_TRUNCATION,
 };
 use anydb_plan::numeric_bounds;
+use anydb_spi_kv::KvStore;
+use anydb_tuple::RowKeyAad;
 
 use super::prelude::*;
-use crate::sql::dml_host::coerce_for_column;
+use crate::{engine::OrgId, sql::dml_host::coerce_for_column};
 
 mod add;
 mod constraints;
@@ -43,9 +44,11 @@ pub(super) async fn flush_alter_table_ext<B: KvStore + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let tid = embed.meta.table_id.get();
-  let part_entry = engine
-    .tier2
-    .part_snapshot_for_table(auth.org_id, auth.db_id, tid);
+  let part_entry = engine.tier2.part_snapshot_for_table(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    tid,
+  );
   let ext_li = catalog_store::encode_table_ext(
     embed.identity_col,
     &embed.fk_li,
@@ -61,8 +64,8 @@ pub(super) async fn flush_alter_table_ext<B: KvStore + Clone + 'static>(
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   embed.meta.table_version = outcome.table_version;
   engine.catalog.kv.cache().remove(TableKey::new(
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     embed.meta.schema_id,
     embed.meta.table_id,
   ));
@@ -362,7 +365,7 @@ async fn validate_rewrite_rows<B: KvStore + Clone + 'static>(
     let last_key = page.last().map(|(key, _)| key.clone());
     for (key, raw) in &page {
       let prepared = store
-        .prepare_row(raw, anydb_tuple::RowKeyAad::new(keyspace_id, key))
+        .prepare_row(raw, RowKeyAad::new(keyspace_id, key))
         .map_err(store_diag)?;
       let stored_non_null = prepared.has_non_null(col_id).map_err(store_diag)?;
       let missing_non_null = !stored_non_null

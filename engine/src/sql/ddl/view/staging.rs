@@ -1,6 +1,6 @@
 //! Materialized view staging table population and descriptor construction.
 
-use anydb_base::UserId;
+use anydb_base::DatabaseId;
 use anydb_ddl::{MATVIEW_COMMIT_BATCH, MatView, UniqueIndex};
 use anydb_fts::{
   gin::ShardedGin,
@@ -13,7 +13,7 @@ use anydb_spi_kv::KvStore;
 
 use super::super::prelude::*;
 use crate::{
-  engine::MATVIEW_REFRESH_RENEW_MS,
+  engine::{MATVIEW_REFRESH_RENEW_MS, OrgId},
   tier2::{HnswGraphConn, record_hnsw_index_usage},
 };
 
@@ -137,7 +137,14 @@ pub(super) async fn populate_staging_rows<B: KvStore + Clone + 'static>(
   let hnsw_before_ts = engine.store.tso.tso().await.map_err(store_diag)?;
   let now_ms = tso_physical_ms(hnsw_before_ts);
   let alloc = GinDocAllocator::new(engine.catalog.auto_id.as_ref());
-  let write = GinWriteKey::new(GinDocKey::new(auth.org_id, auth.db_id), now_ms, budget);
+  let write = GinWriteKey::new(
+    GinDocKey::new(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+    ),
+    now_ms,
+    budget,
+  );
   let mut last_renew = Instant::now();
 
   for chunk in row_li.chunks(MATVIEW_COMMIT_BATCH) {
@@ -159,17 +166,21 @@ pub(super) async fn populate_staging_rows<B: KvStore + Clone + 'static>(
     }
     let mut txn = engine
       .begin_aux_txn_for_db(
-        auth.org_id,
-        auth.db_id,
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
         budget,
-        auth.user_id.map(UserId::get),
+        Some(auth.principal_id.get()),
       )
       .await
       .map_err(store_diag)?;
     let mut staged_li = Vec::with_capacity(chunk.len());
     for row in chunk {
       let row_id = engine
-        .alloc_row_id(auth.org_id, auth.db_id, budget)
+        .alloc_row_id(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          budget,
+        )
         .await
         .map_err(store_diag)?;
       let val_li: Vec<(ColId, OwnedDatum)> = full_proj
@@ -243,7 +254,12 @@ pub(super) async fn populate_staging_rows<B: KvStore + Clone + 'static>(
         Ok(())
       }
       .await;
-      record_hnsw_index_usage(engine, auth.org_id, auth.db_id, &*index);
+      record_hnsw_index_usage(
+        engine,
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        &*index,
+      );
       result?;
     }
   }
@@ -258,7 +274,12 @@ pub(super) async fn populate_staging_rows<B: KvStore + Clone + 'static>(
       Ok(())
     }
     .await;
-    record_hnsw_index_usage(engine, auth.org_id, auth.db_id, &*index);
+    record_hnsw_index_usage(
+      engine,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      &*index,
+    );
     result?;
   }
   Ok(())

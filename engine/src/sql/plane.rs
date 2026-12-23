@@ -8,12 +8,11 @@ use core::cell::RefCell;
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{SqlType, TimeoutBudget, TimeoutCfg, Tso};
-use anydb_engine_spi::SessionIdentity;
-use anydb_spi_kv::KvStore;
 use anydb_pg_proto::{FormatCode, TransactionStatus};
 use anydb_pg_server::notify::NotifyBuffer;
-use anydb_runtime::RuntimeMetric;
-use anydb_store::{IsolationLevel, SqlTxn};
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::SessionIdentity;
+use anydb_store::{IsolationLevel, KvRelTxn, SqlTxn};
 use hio_sync::{Mutex, Notify};
 use ihash::HashMap;
 
@@ -22,6 +21,7 @@ use super::{
   PendingRoutine, Portal, Prepared, SqlCursor, copy_stream,
 };
 use crate::{
+  RuntimeMetric,
   cluster::SessionCancel,
   engine::EmbedCatalog,
   plugin_txn::PluginTxnState,
@@ -45,6 +45,8 @@ pub(super) struct IdentityPlane {
 pub(super) struct TxnPlane<B: KvStore> {
   /// Shared handle of the open transaction, when one is running.
   pub(super) shared: Option<Rc<Mutex<SqlTxn<B>>>>,
+  /// Open static control-plane relational transaction inside an explicit `BEGIN` block.
+  pub(super) static_rel_txn: Rc<Mutex<Option<KvRelTxn<B>>>>,
   /// Wall-clock instant the transaction started.
   pub(super) start: Option<Instant>,
   /// Wire-visible transaction status.

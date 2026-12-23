@@ -33,6 +33,16 @@ mod sys_func_arg;
 mod sys_func_name;
 
 pub use dml::{canonical_index_elem, canonical_index_expr, encode_index_expr_raw, index_elem_attr};
+
+/// Converts a zero-dependency `anydb_spi_type::SqlType` into `anydb_base::SqlType`.
+#[inline]
+#[must_use]
+pub(crate) const fn to_base_ty(ty: anydb_spi_type::SqlType) -> SqlType {
+  match SqlType::from_type_id(ty.type_id()) {
+    Some(base) => base,
+    None => SqlType::Unknown,
+  }
+}
 pub use scope::find_col_by_slot;
 pub use sys_func::is_sys_func_name;
 

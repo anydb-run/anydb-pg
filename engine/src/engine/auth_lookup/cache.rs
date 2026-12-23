@@ -1,186 +1,115 @@
-//! Targeted `_sys` and `_pg` authentication cache lookups.
+//! Targeted `_sys` role-graph and `_pg` single-database authentication lookups.
 
-use core::{
-  future::{Future, poll_fn},
-  pin::pin,
-  task::Poll,
-};
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, PrefixRange, RoleId, TimeoutBudget, Tso};
-use anydb_catalog::hlc_to_tso_u64;
-use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
-use anydb_org::{
-  DbGrant, Error as OrgError, OrgMeta, OrgMetaRow, OrgRole, RoleMember, UserRecord,
-  grant_org_prefix, grant_user_prefix, org_key, org_role_key, org_role_main_prefix,
-  org_role_member_key, org_role_member_org_prefix, org_role_member_rev_prefix, parse_grant_key,
-  parse_grant_rev_key, user_key, user_org_prefix,
+use anydb_base::{DatabaseId, OrgId, RoleId, TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_rel_sys::{
+  CredentialRow, GrantRow, PrincipalPgRow, PrincipalRow, PrincipalRowKey, TenantRow, TenantRowKey,
 };
-use anydb_runtime::{Error as RuntimeError, Result as RuntimeResult};
-use anydb_tuple::PREFIX_LEN;
+use anydb_spi_kv::KvStore;
+use anydb_spi_rel::{
+  RelRow, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey, SpiRowCodec,
+};
+use anydb_spi_tenant::CapMask;
+use anydb_spi_type::{
+  DatabaseId as AnydbSpiTypeDatabaseId, EngineId, RowCodec, RowRef, RowScratch, SchemaId, TenantId,
+};
+use anydb_store::KvRelEngine;
+use anydb_tenant::TenantMeta;
 use hipstr::LocalHipStr;
-use hlc_clock::HlcTs;
-use ihash::HashSet;
+use ihash::HashMap;
 
 use super::{
   payload::{
     db_obj_acl_meta_key, decode_db_obj_acl_payload, decode_role_default_payload,
     role_default_meta_key,
   },
-  snapshot::OrgSnapshot,
+  snapshot::{OrgSnapshot, PgDbGrant, PgRoleMember, PgRoleRecord},
 };
-use crate::engine::{EngineCtx, PRIV_DB_CONNECT, PgDbAuth, PgRoleDefault};
+use crate::{
+  Error as RuntimeError, Result as RuntimeResult,
+  engine::{
+    EngineCtx, PRIV_DB_CONNECT,
+    org_cache::{PgDbAuth, PgRoleDefault},
+    seed_oid,
+  },
+};
 
-/// Bounded reload attempts when a concurrent invalidation lands across an await.
-const AUTH_RELOAD_RETRY: u32 = 3;
-/// Forward membership row tag inside `SYS_ORG_ROLE`.
-const ROLE_MEMBER_TAG: u8 = b'm';
-/// Reverse membership row tag inside `SYS_ORG_ROLE`.
-const ROLE_MEMBER_REV_TAG: u8 = b'x';
-/// Fixed byte length of a `(org, tag, engine, role, member)` key.
-const ROLE_MEMBER_KEY_LEN: usize = PREFIX_LEN + 8 + 1 + 1 + 8 + 8;
-/// Maximum keys returned by one control-plane prefix scan.
-const AUTH_SCAN_LIMIT: u32 = u32::MAX;
+const AUTH_SCAN_LIMIT: usize = 4_096;
+const AUTH_RELOAD_RETRY: usize = 4;
 
-/// Targeted lookup key for a single `_pg` database.
+pub(crate) fn tenant_meta_from_row(row: TenantRow) -> TenantMeta {
+  TenantMeta {
+    tenant_id: row.tenant_id,
+    parent_id: row.parent_id,
+    ancestor_li: row.ancestor_path,
+    name: row.name,
+    route_slug: row.route_slug,
+    suspended: row.suspended,
+    require_tls: row.require_tls,
+    quota_exceeded: row.quota_exceeded,
+    engine_mask: row.engine_mask,
+    timeout_ceiling: row.timeout_ceiling,
+    child_limit: row.child_limit,
+    resource_limit: row.resource_limit,
+    epoch: row.epoch,
+    has_local_rule_mask: row.has_local_rule_mask,
+    has_subtree_sys_rule: row.has_subtree_sys_rule,
+    created_ms: row.created_ms,
+    updated_ms: row.updated_ms,
+  }
+}
+
+/// Selector passed to [`EngineCtx::resolve_pg_db_auth`].
 #[derive(Clone, Copy)]
 pub(crate) enum DbLookupKey<'a> {
   Name(&'a str),
   Id(DatabaseId),
 }
 
-/// Polls five futures concurrently on the current task without spawning.
-async fn join5<T0, T1, T2, T3, T4, F0, F1, F2, F3, F4>(
-  f0: F0,
-  f1: F1,
-  f2: F2,
-  f3: F3,
-  f4: F4,
-) -> (T0, T1, T2, T3, T4)
-where
-  F0: Future<Output = T0>,
-  F1: Future<Output = T1>,
-  F2: Future<Output = T2>,
-  F3: Future<Output = T3>,
-  F4: Future<Output = T4>,
-{
-  let (mut f0, mut f1, mut f2, mut f3, mut f4) = (pin!(f0), pin!(f1), pin!(f2), pin!(f3), pin!(f4));
-  let (mut r0, mut r1, mut r2, mut r3, mut r4) = (None, None, None, None, None);
-  poll_fn(|cx| {
-    if r0.is_none()
-      && let Poll::Ready(v) = f0.as_mut().poll(cx)
-    {
-      r0 = Some(v);
-    }
-    if r1.is_none()
-      && let Poll::Ready(v) = f1.as_mut().poll(cx)
-    {
-      r1 = Some(v);
-    }
-    if r2.is_none()
-      && let Poll::Ready(v) = f2.as_mut().poll(cx)
-    {
-      r2 = Some(v);
-    }
-    if r3.is_none()
-      && let Poll::Ready(v) = f3.as_mut().poll(cx)
-    {
-      r3 = Some(v);
-    }
-    if r4.is_none()
-      && let Poll::Ready(v) = f4.as_mut().poll(cx)
-    {
-      r4 = Some(v);
-    }
-    if r0.is_some() && r1.is_some() && r2.is_some() && r3.is_some() && r4.is_some() {
-      match (r0.take(), r1.take(), r2.take(), r3.take(), r4.take()) {
-        (Some(v0), Some(v1), Some(v2), Some(v3), Some(v4)) => Poll::Ready((v0, v1, v2, v3, v4)),
-        _ => Poll::Pending,
-      }
-    } else {
-      Poll::Pending
-    }
-  })
-  .await
-}
-
-fn decode_u64_at(key: &[u8], off: usize) -> Option<u64> {
-  let raw: [u8; 8] = key.get(off..off + 8)?.try_into().ok()?;
-  Some(u64::from_be_bytes(raw))
-}
-
-fn parse_pg_member_edge(key: &[u8], expected_tag: u8) -> Option<(OrgId, RoleId, RoleId)> {
-  if key.len() != ROLE_MEMBER_KEY_LEN || key[PREFIX_LEN + 8] != expected_tag {
-    return None;
+fn decode_static_row<R: RelRow>(raw: &[u8]) -> RuntimeResult<R> {
+  let mut scratch = RowScratch::new();
+  let decoded = SpiRowCodec
+    .decode_row(&[], raw, &[], &mut scratch)
+    .map_err(|_| RuntimeError::Config(Box::new(String::from("static row decode failed"))))?;
+  let mut col_id_li = Vec::with_capacity(decoded.len());
+  let mut datum_li = Vec::with_capacity(decoded.len());
+  for (col_id, datum) in decoded.iter() {
+    col_id_li.push(col_id);
+    datum_li.push(datum);
   }
-  if EngineKind::from_tag(key[PREFIX_LEN + 9]) != Some(EngineKind::Pg) {
-    return None;
-  }
-  let org_id = OrgId::new(decode_u64_at(key, PREFIX_LEN)?);
-  let first = RoleId::new(decode_u64_at(key, PREFIX_LEN + 10)?);
-  let second = RoleId::new(decode_u64_at(key, PREFIX_LEN + 18)?);
-  Some((org_id, first, second))
+  let row_ref = RowRef::new(&col_id_li, &datum_li);
+  R::decode(&row_ref)
+    .map_err(|_| RuntimeError::Config(Box::new(String::from("typed static row decode failed"))))
 }
 
-/// One parsed reverse membership edge before its flag value is resolved.
-struct RawRoleEdge {
-  granted_id: RoleId,
-  member_id: RoleId,
-  raw: Vec<u8>,
-}
-
-async fn backend_hlc_ts<B: KvStore + Clone + 'static>(backend: &B, budget: TimeoutBudget) -> RuntimeResult<HlcTs> {
-  let txn = backend.begin(budget.effective_deadline()).await?;
-  let ts = txn.start_ts();
-  let _ = txn.rollback().await;
-  Ok(ts)
-}
-
-async fn scan_sys_prefix<B: KvStore + Clone + 'static>(
-  backend: &B,
-  prefix: Vec<u8>,
-  ts: HlcTs,
-  budget: TimeoutBudget,
-) -> RuntimeResult<Vec<(Vec<u8>, Vec<u8>)>> {
-  let (begin, end_opt) = PrefixRange::new(&prefix).into_bound();
-  let end = end_opt.unwrap_or_default();
-  let pair_li = backend
-    .scan(
-      &KeyRange::forward(begin, end, AUTH_SCAN_LIMIT as usize),
-      Some(ts),
-      budget.effective_deadline(),
-    )
-    .await?;
-  Ok(pair_li.into_iter().map(|pair| (pair.key, pair.val)).collect())
-}
-
-async fn get_sys_org_meta<B: KvStore + Clone + 'static>(
-  backend: &B,
-  org_id: OrgId,
-  ts: HlcTs,
-  budget: TimeoutBudget,
-) -> RuntimeResult<Option<OrgMeta>> {
-  let key = org_key(org_id);
-  let mut val_li = backend
-    .batch_get(&[key.as_slice()], Some(ts), budget.effective_deadline())
-    .await?;
-  match val_li.pop().flatten() {
-    Some(raw) => {
-      let meta = OrgMetaRow::decode(&raw)
-        .map_err(|err| RuntimeError::Org(Box::new(err)))?
-        .meta;
-      Ok(Some(meta))
+pub(super) async fn scan_tenant_table<R: RelStaticTable, T: RelTxn>(
+  txn: &T,
+  tenant_id: TenantId,
+) -> RuntimeResult<Vec<R>> {
+  let shard = ShardKey::from_u64(tenant_id.get());
+  let range = RowRange::all_in_shard(shard, usize::MAX);
+  let mut scan = txn
+    .scan(R::TABLE, &range)
+    .await
+    .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
+  let mut batch = RowBatch::new();
+  let mut out = Vec::new();
+  while scan
+    .next_batch(&mut batch, AUTH_SCAN_LIMIT)
+    .await
+    .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?
+    > 0
+  {
+    for raw in batch.iter() {
+      out.push(decode_static_row::<R>(raw.val)?);
     }
-    None => Ok(None),
   }
+  Ok(out)
 }
 
 impl<B: KvStore + Clone + 'static> EngineCtx<B> {
-  /// Returns the cached `_sys` role and membership snapshot of one org.
-  ///
-  /// Concurrent cold misses coalesce through `SingleFlight`, and each load
-  /// issues one snapshot timestamp followed by five concurrent `_sys` reads
-  /// scoped to `EngineKind::Pg` roles.
+  /// Returns the cached `_sys` role and membership snapshot of one tenant.
   ///
   /// # Errors
   ///
@@ -188,7 +117,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   pub(crate) async fn org_snapshot(
     &self,
     org_id: OrgId,
-    budget: TimeoutBudget,
+    _budget: TimeoutBudget,
   ) -> RuntimeResult<Rc<OrgSnapshot>> {
     if let Some(snapshot) = self.inval.org_cache.borrow_mut().get_sys(org_id) {
       return Ok(snapshot);
@@ -208,7 +137,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         continue;
       };
       let observed = self.inval.org_cache.borrow().observe_sys(org_id);
-      let loaded = self.load_org_snapshot_once(org_id, budget).await;
+      let loaded = self.load_org_snapshot_once(org_id).await;
       let snapshot = match loaded {
         Ok(snap) => Rc::new(snap),
         Err(err) => {
@@ -229,288 +158,159 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     }
     match latest {
       Some(snapshot) => Ok(snapshot),
-      None => Ok(Rc::new(self.load_org_snapshot_once(org_id, budget).await?)),
+      None => Ok(Rc::new(self.load_org_snapshot_once(org_id).await?)),
     }
   }
 
-  /// Loads one org's PG auth snapshot at a single snapshot timestamp with concurrent scans.
-  async fn load_org_snapshot_once(
-    &self,
-    org_id: OrgId,
-    budget: TimeoutBudget,
-  ) -> RuntimeResult<OrgSnapshot> {
-    let backend = &self.store.sys_backend;
-    let read_ts = backend_hlc_ts(backend, budget).await?;
-    let read_tso = hlc_to_tso_u64(read_ts).map_err(RuntimeError::from)?;
-    let (org_res, role_res, member_res, user_res, grant_res) = join5(
-      get_sys_org_meta(backend, org_id, read_ts, budget),
-      scan_sys_prefix(
-        backend,
-        org_role_main_prefix(org_id, EngineKind::Pg),
-        read_ts,
-        budget,
-      ),
-      scan_sys_prefix(backend, org_role_member_org_prefix(org_id), read_ts, budget),
-      scan_sys_prefix(backend, user_org_prefix(org_id), read_ts, budget),
-      scan_sys_prefix(backend, grant_org_prefix(org_id), read_ts, budget),
-    )
-    .await;
-    let org_meta = org_res?;
-    let mut role_li = Vec::new();
-    for (_, raw) in role_res? {
-      role_li.push(OrgRole::decode(&raw).map_err(|err| RuntimeError::Org(Box::new(err)))?);
-    }
-    let mut role_member_li = Vec::new();
-    for (key, raw) in member_res? {
-      let Some((key_org, role_id, member_id)) = parse_pg_member_edge(&key, ROLE_MEMBER_TAG) else {
-        continue;
-      };
-      if key_org != org_id {
-        return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
-      }
-      role_member_li.push(
-        RoleMember::decode_flag(key_org, EngineKind::Pg, role_id, member_id, &raw)
-          .map_err(|err| RuntimeError::Org(Box::new(err)))?,
-      );
-    }
-    let mut user_li = Vec::new();
-    for (_, raw) in user_res? {
-      user_li.push(UserRecord::decode(&raw).map_err(|err| RuntimeError::Org(Box::new(err)))?);
-    }
+  async fn load_org_snapshot_once(&self, org_id: OrgId) -> RuntimeResult<OrgSnapshot> {
+    let Some(tenant_id) = TenantId::new(org_id.get()) else {
+      return Ok(OrgSnapshot::from_sys(
+        None,
+        Tso::ZERO,
+        Vec::new(),
+        Vec::new(),
+        Vec::new(),
+      ));
+    };
+    let plane = self.tenant_plane();
+    let rel: &KvRelEngine<B> = plane.rel();
+    let txn = rel
+      .begin(
+        tenant_id,
+        AnydbSpiTypeDatabaseId::new(0),
+        SchemaId::new(0),
+        PrincipalRow::TABLE,
+      )
+      .await
+      .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
+    let read_tso = anydb_cdc::hlc_to_tso(txn.start_ts().get()).unwrap_or(Tso::ZERO);
+    let dirty = self.inval.org_cache.borrow().is_tenant_meta_dirty(org_id);
+    let org_meta = if !dirty && let Some(cached) = plane.cached_tenant(tenant_id) {
+      Some(cached)
+    } else {
+      let loaded = TenantRow::get(
+        &txn,
+        &TenantRowKey {
+          tenant_id: tenant_id.get(),
+        },
+      )
+      .await
+      .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?
+      .map(tenant_meta_from_row);
+      self
+        .inval
+        .org_cache
+        .borrow_mut()
+        .mark_tenant_meta_clean(org_id);
+      loaded
+    };
+    let principal_li = scan_tenant_table::<PrincipalRow, _>(&txn, tenant_id).await?;
+    let pg_li = scan_tenant_table::<PrincipalPgRow, _>(&txn, tenant_id).await?;
+    let raw_member_li =
+      scan_tenant_table::<anydb_rel_sys::PrincipalMemberRow, _>(&txn, tenant_id).await?;
+    let raw_grant_li = scan_tenant_table::<GrantRow, _>(&txn, tenant_id).await?;
+    let cred_li = scan_tenant_table::<CredentialRow, _>(&txn, tenant_id).await?;
+    let _ = txn.rollback().await;
+
+    let pg_map: HashMap<u64, &PrincipalPgRow> =
+      pg_li.iter().map(|row| (row.principal_id, row)).collect();
+    let mut cap_map: HashMap<u64, u64> = HashMap::default();
+    let mut dedicated_db_map: HashMap<u64, Vec<DatabaseId>> = HashMap::default();
     let mut grant_li = Vec::new();
-    for (key, raw) in grant_res? {
-      let Some((key_org, db_id, user_id)) = parse_grant_key(&key) else {
-        return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
-      };
-      if key_org != org_id || !raw.is_empty() {
-        return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
+    for grant in &raw_grant_li {
+      if grant.resource_id == 0 {
+        cap_map
+          .entry(grant.principal_id)
+          .and_modify(|mask| *mask |= grant.cap_mask)
+          .or_insert(grant.cap_mask);
+      } else {
+        let db_id = DatabaseId::new(grant.resource_id);
+        let role_id = RoleId::new(grant.principal_id);
+        grant_li.push(PgDbGrant {
+          org_id,
+          db_id,
+          role_id,
+        });
+        dedicated_db_map
+          .entry(grant.principal_id)
+          .or_default()
+          .push(db_id);
       }
-      grant_li.push(DbGrant {
+    }
+
+    let mut cred_map: HashMap<u64, Vec<u8>> = HashMap::default();
+    for cred in &cred_li {
+      if cred.engine_id == EngineId::PG.get() && !cred.disabled && !cred.verifier.is_empty() {
+        cred_map
+          .entry(cred.principal_id)
+          .or_insert_with(|| cred.verifier.clone());
+      }
+    }
+
+    let tenant_timeout = org_meta
+      .as_ref()
+      .map(|meta| {
+        let mut ceiling = TimeoutCeiling::default();
+        if meta.timeout_ceiling != 0 {
+          ceiling.statement_ms = meta.timeout_ceiling;
+        }
+        ceiling
+      })
+      .unwrap_or_default();
+
+    let mut role_li = Vec::with_capacity(principal_li.len());
+    for principal in principal_li {
+      let pg = pg_map.get(&principal.principal_id).copied();
+      let cap_mask = CapMask::from_raw(cap_map.get(&principal.principal_id).copied().unwrap_or(0));
+      let allowed_db_id = dedicated_db_map
+        .get(&principal.principal_id)
+        .filter(|li| li.len() == 1 && !pg.is_some_and(|p| p.superuser))
+        .map(|li| li[0]);
+      role_li.push(PgRoleRecord {
+        role_id: RoleId::new(principal.principal_id),
         org_id,
-        db_id,
-        user_id,
+        pg_oid: pg.map_or_else(|| seed_oid(&principal.name), |p| p.pg_oid),
+        name: principal.name,
+        superuser: pg.is_some_and(|p| p.superuser),
+        cap_mask,
+        allowed_db_id,
+        can_login: pg.is_some_and(|p| p.can_login),
+        can_create_db: pg.is_some_and(|p| p.can_create_db),
+        can_create_role: pg.is_some_and(|p| p.can_create_role),
+        bypass_rls: pg.is_some_and(|p| p.bypass_rls),
+        can_replicate: pg.is_some_and(|p| p.can_replicate),
+        conn_limit: pg.map_or(-1, |p| p.conn_limit),
+        valid_until_us: pg.and_then(|p| p.valid_until_us),
+        timeout_ceiling: tenant_timeout,
+        disabled: principal.disabled,
+        frozen: principal.frozen,
+        scram_verifier: cred_map.remove(&principal.principal_id),
+        created_ms: principal.created_ms,
+        updated_ms: principal.updated_ms,
       });
     }
-    grant_li.sort_unstable();
-    grant_li.dedup();
+
+    let role_member_li: Vec<PgRoleMember> = raw_member_li
+      .into_iter()
+      .map(|edge| PgRoleMember {
+        org_id,
+        role_id: RoleId::new(edge.role_id),
+        member_id: RoleId::new(edge.member_id),
+        grantor_id: RoleId::new(edge.grantor_id),
+        admin_option: false,
+      })
+      .collect();
+
     Ok(OrgSnapshot::from_sys(
       org_meta,
-      Tso::new(read_tso),
+      read_tso,
       role_li,
       role_member_li,
-      user_li,
       grant_li,
     ))
   }
 
-  /// Loads only the transitive PG role closure granted to `login_role_id`.
-  ///
-  /// Uses the reverse membership index `(org, 'x', pg, member, role)` at one
-  /// snapshot timestamp so callers verifying a single login never scan unrelated roles.
-  ///
-  /// # Errors
-  ///
-  /// Returns the first `_sys` control-plane read failure.
-  pub async fn load_role_closure(
-    &self,
-    org_id: OrgId,
-    login_role_id: RoleId,
-    budget: TimeoutBudget,
-  ) -> RuntimeResult<HashSet<RoleId>> {
-    let backend = &self.store.sys_backend;
-    let read_ts = backend_hlc_ts(backend, budget).await?;
-    let (visited, _) = self
-      .load_role_closure_at(org_id, login_role_id, read_ts, budget)
-      .await?;
-    Ok(visited)
-  }
-
-  /// Scans the transitive reverse membership closure at one fixed timestamp.
-  async fn load_role_closure_at(
-    &self,
-    org_id: OrgId,
-    login_role_id: RoleId,
-    read_ts: HlcTs,
-    budget: TimeoutBudget,
-  ) -> RuntimeResult<(HashSet<RoleId>, Vec<RoleMember>)> {
-    let backend = &self.store.sys_backend;
-    let mut visited = HashSet::default();
-    let mut raw_edge_li = Vec::new();
-    let mut missing_idx_li = Vec::new();
-    let mut missing_key_li = Vec::new();
-    let mut queue = vec![login_role_id];
-    visited.insert(login_role_id);
-    while let Some(member_id) = queue.pop() {
-      let pair_li = scan_sys_prefix(
-        backend,
-        org_role_member_rev_prefix(org_id, EngineKind::Pg, member_id),
-        read_ts,
-        budget,
-      )
-      .await?;
-      for (key, raw) in pair_li {
-        let Some((key_org, key_member, granted_id)) =
-          parse_pg_member_edge(&key, ROLE_MEMBER_REV_TAG)
-        else {
-          continue;
-        };
-        if key_org != org_id || key_member != member_id {
-          continue;
-        }
-        if raw.is_empty() {
-          missing_idx_li.push(raw_edge_li.len());
-          missing_key_li.push(org_role_member_key(
-            org_id,
-            EngineKind::Pg,
-            granted_id,
-            member_id,
-          ));
-        }
-        raw_edge_li.push(RawRoleEdge {
-          granted_id,
-          member_id,
-          raw,
-        });
-        if visited.insert(granted_id) {
-          queue.push(granted_id);
-        }
-      }
-    }
-    if !missing_key_li.is_empty() {
-      let key_refs: Vec<&[u8]> = missing_key_li.iter().map(Vec::as_slice).collect();
-      let val_li = backend
-        .batch_get(&key_refs, Some(read_ts), budget.effective_deadline())
-        .await?;
-      if val_li.len() != missing_idx_li.len() {
-        return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
-      }
-      for (idx, raw_opt) in missing_idx_li.into_iter().zip(val_li) {
-        let raw = raw_opt.ok_or_else(|| RuntimeError::Org(Box::new(OrgError::CorruptKey)))?;
-        raw_edge_li[idx].raw = raw;
-      }
-    }
-    let mut edge_li = Vec::with_capacity(raw_edge_li.len());
-    for edge in raw_edge_li {
-      edge_li.push(
-        RoleMember::decode_flag(
-          org_id,
-          EngineKind::Pg,
-          edge.granted_id,
-          edge.member_id,
-          &edge.raw,
-        )
-        .map_err(|err| RuntimeError::Org(Box::new(err)))?,
-      );
-    }
-    Ok((visited, edge_li))
-  }
-
-  /// Loads only the rows needed to authorize one PG role.
-  async fn load_pg_role_snapshot_once(
-    &self,
-    org_id: OrgId,
-    role_id: RoleId,
-    budget: TimeoutBudget,
-  ) -> RuntimeResult<Option<OrgSnapshot>> {
-    let backend = &self.store.sys_backend;
-    let read_ts = backend_hlc_ts(backend, budget).await?;
-    let read_tso = hlc_to_tso_u64(read_ts).map_err(RuntimeError::from)?;
-    let org_k = org_key(org_id);
-    let role_k = org_role_key(org_id, EngineKind::Pg, role_id);
-    let val_li = backend
-      .batch_get(
-        &[org_k.as_slice(), role_k.as_slice()],
-        Some(read_ts),
-        budget.effective_deadline(),
-      )
-      .await?;
-    let org_meta = match val_li.first().and_then(|value| value.as_ref()) {
-      Some(raw) => Some(
-        OrgMetaRow::decode(raw)
-          .map_err(|err| RuntimeError::Org(Box::new(err)))?
-          .meta,
-      ),
-      None => None,
-    };
-    let Some(role_raw) = val_li.get(1).and_then(|value| value.as_ref()) else {
-      return Ok(None);
-    };
-    let role = OrgRole::decode(role_raw).map_err(|err| RuntimeError::Org(Box::new(err)))?;
-    if role.org_id != org_id || role.engine != EngineKind::Pg || role.role_id != role_id {
-      return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
-    }
-    let (visited, role_member_li) = self
-      .load_role_closure_at(org_id, role_id, read_ts, budget)
-      .await?;
-    let mut extra_id_li: Vec<RoleId> = visited
-      .iter()
-      .copied()
-      .filter(|granted| *granted != role_id)
-      .collect();
-    extra_id_li.sort_unstable();
-    let mut role_li = Vec::with_capacity(extra_id_li.len().saturating_add(1));
-    role_li.push(role);
-    if !extra_id_li.is_empty() {
-      let key_li: Vec<Vec<u8>> = extra_id_li
-        .iter()
-        .map(|granted| org_role_key(org_id, EngineKind::Pg, *granted))
-        .collect();
-      let key_refs: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
-      let extra_li = backend
-        .batch_get(&key_refs, Some(read_ts), budget.effective_deadline())
-        .await?;
-      for raw in extra_li.into_iter().flatten() {
-        let extra = OrgRole::decode(&raw).map_err(|err| RuntimeError::Org(Box::new(err)))?;
-        if extra.org_id != org_id || extra.engine != EngineKind::Pg {
-          return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
-        }
-        role_li.push(extra);
-      }
-    }
-    let mut user_li = Vec::new();
-    let mut grant_li = Vec::new();
-    if let Some(user_id) = role_li.first().and_then(|login| login.user_id) {
-      let uk = user_key(org_id, user_id);
-      let user_val_li = backend
-        .batch_get(&[uk.as_slice()], Some(read_ts), budget.effective_deadline())
-        .await?;
-      if let Some(raw) = user_val_li.into_iter().next().flatten() {
-        let user = UserRecord::decode(&raw).map_err(|err| RuntimeError::Org(Box::new(err)))?;
-        if user.org_id != org_id || user.user_id != user_id {
-          return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
-        }
-        user_li.push(user);
-      }
-      let pair_li =
-        scan_sys_prefix(backend, grant_user_prefix(org_id, user_id), read_ts, budget).await?;
-      for (rev_key, rev_raw) in pair_li {
-        let Some((key_org, key_user, db_id)) = parse_grant_rev_key(&rev_key) else {
-          return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
-        };
-        if key_org != org_id || key_user != user_id || !rev_raw.is_empty() {
-          return Err(RuntimeError::Org(Box::new(OrgError::CorruptKey)));
-        }
-        grant_li.push(DbGrant {
-          org_id,
-          db_id,
-          user_id,
-        });
-      }
-    }
-    Ok(Some(OrgSnapshot::from_sys(
-      org_meta,
-      Tso::new(read_tso),
-      role_li,
-      role_member_li,
-      user_li,
-      grant_li,
-    )))
-  }
-
   /// Loads or reuses the scoped `_sys` snapshot of one PG role.
-  ///
-  /// A warm entry needs no storage read; concurrent misses on the same org
-  /// coalesce through the `_sys` single-flight table.
   pub(crate) async fn pg_role_snapshot(
     &self,
     org_id: OrgId,
@@ -721,6 +521,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// mark of one org after a database DDL or database-level ACL change.
   pub fn invalidate_org_cache(&self, org_id: OrgId) {
     self.invalidate_pg_org_cache(org_id);
+    self.inval.org_cache.borrow().invalidate_frozen_org(org_id);
   }
 
   /// Drops only the `_sys` role and membership snapshot of `org_id`.
@@ -746,19 +547,37 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     self.catalog.catalog_snap_cache.evict_org(org_id);
   }
 
-  /// Checks `_sys` storage directly for whether `role_id` still exists.
+  /// Checks `_sys` storage directly for whether `principal_id` still exists.
   pub(crate) async fn pg_role_exists(
     &self,
     org_id: OrgId,
     role_id: RoleId,
-    budget: TimeoutBudget,
+    _budget: TimeoutBudget,
   ) -> RuntimeResult<bool> {
-    let key = org_role_key(org_id, EngineKind::Pg, role_id);
-    let backend = &self.store.sys_backend;
-    let read_ts = backend_hlc_ts(backend, budget).await?;
-    let mut val_li = backend
-      .batch_get(&[key.as_slice()], Some(read_ts), budget.effective_deadline())
-      .await?;
-    Ok(val_li.pop().flatten().is_some())
+    let Some(tenant_id) = TenantId::new(org_id.get()) else {
+      return Ok(false);
+    };
+    let txn = self
+      .tenant_plane()
+      .rel()
+      .begin(
+        tenant_id,
+        AnydbSpiTypeDatabaseId::new(0),
+        SchemaId::new(0),
+        PrincipalRow::TABLE,
+      )
+      .await
+      .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
+    let row = PrincipalRow::get(
+      &txn,
+      &PrincipalRowKey {
+        tenant_id: tenant_id.get(),
+        principal_id: role_id.get(),
+      },
+    )
+    .await
+    .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
+    let _ = txn.rollback().await;
+    Ok(row.is_some())
   }
 }

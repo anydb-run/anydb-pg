@@ -5,14 +5,15 @@
 //! commands still parse and validate their targets against the live catalog,
 //! and `VACUUM ANALYZE` collects statistics through the regular analyze path.
 
-use anydb_spi_kv::KvStore;
+use anydb_base::DatabaseId;
 use anydb_pg_err::SQLSTATE_UNDEFINED_DATABASE;
 use anydb_pg_parser::ReindexKind;
+use anydb_spi_kv::KvStore;
 use hio_sync::AbortToken;
 
 use super::{context::resolve_object_schema, prelude::*};
 use crate::{
-  engine::OrgCatalog,
+  engine::{OrgCatalog, OrgId, RoleId},
   sql::{
     EmbedSqlSession,
     maintenance::{analyze_spec_li, resolve_relation_meta},
@@ -235,7 +236,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           .map(String::as_str)
           .unwrap_or_default();
         if dir
-          .schema(self.identity.auth.org_id, self.identity.auth.db_id, schema)
+          .schema(
+            OrgId::new(self.identity.auth.tenant_id.get()),
+            DatabaseId::new(self.identity.auth.db_id.get()),
+            schema,
+          )
           .is_none()
         {
           return Err(pg_error(
@@ -250,7 +255,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           .map(String::as_str)
           .unwrap_or_default();
         if !dir
-          .database_name(self.identity.auth.org_id, self.identity.auth.db_id)
+          .database_name(
+            OrgId::new(self.identity.auth.tenant_id.get()),
+            DatabaseId::new(self.identity.auth.db_id.get()),
+          )
           .is_some_and(|db_name| db_name.eq_ignore_ascii_case(name))
         {
           return Err(pg_error(
@@ -297,7 +305,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     };
     let dir = self.engine.catalog.dir.borrow();
     if !dir
-      .database_name(self.identity.auth.org_id, self.identity.auth.db_id)
+      .database_name(
+        OrgId::new(self.identity.auth.tenant_id.get()),
+        DatabaseId::new(self.identity.auth.db_id.get()),
+      )
       .is_some_and(|db_name| db_name.eq_ignore_ascii_case(name))
     {
       return Err(pg_error(
@@ -318,7 +329,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     };
     let dir = self.engine.catalog.dir.borrow();
     if dir
-      .schema(self.identity.auth.org_id, self.identity.auth.db_id, schema)
+      .schema(
+        OrgId::new(self.identity.auth.tenant_id.get()),
+        DatabaseId::new(self.identity.auth.db_id.get()),
+        schema,
+      )
       .is_none()
     {
       return Err(pg_error(
@@ -368,7 +383,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
 
   /// Enforces superuser or table-owner privilege on a maintenance target.
   fn require_owner(&self, meta: &TableMeta) -> PgResult<()> {
-    if !self.identity.auth.is_superuser && meta.owner != self.identity.auth.role_id {
+    if !self.identity.auth.is_superuser
+      && meta.owner != RoleId::new(self.identity.auth.principal_id.get())
+    {
       return Err(pg_error(
         SQLSTATE_INSUFFICIENT_PRIVILEGE,
         format!("must be owner of table {}", meta.name.as_str()),
@@ -388,8 +405,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       Some(
         dir
           .schema(
-            self.identity.auth.org_id,
-            self.identity.auth.db_id,
+            OrgId::new(self.identity.auth.tenant_id.get()),
+            DatabaseId::new(self.identity.auth.db_id.get()),
             schema_name,
           )?
           .schema_id,
@@ -398,7 +415,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       None
     };
     dir
-      .table_li(self.identity.auth.org_id, self.identity.auth.db_id)
+      .table_li(
+        OrgId::new(self.identity.auth.tenant_id.get()),
+        DatabaseId::new(self.identity.auth.db_id.get()),
+      )
       .find(|(_, embed)| {
         schema_filter.is_none_or(|sid| embed.meta.schema_id == sid)
           && embed
@@ -444,7 +464,12 @@ fn view_exists<B: KvStore + Clone + 'static>(
       .catalog
       .dir
       .borrow()
-      .view_in(auth.org_id, auth.db_id, schema_id, name)
+      .view_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+        name,
+      )
       .is_some()
   })
   .is_some()

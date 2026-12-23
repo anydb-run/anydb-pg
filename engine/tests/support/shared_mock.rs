@@ -9,17 +9,17 @@
 use std::{
   cell::RefCell,
   ops::{Deref, DerefMut},
-  time::{Duration, Instant},
+  time::Duration,
 };
 
-use anydb_base::KeyspaceCodec;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
-  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
-  WriteCond, WriteItem,
+  CommitRes, DeadlineMs, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
+  LockWaitPolicy, ScanStatus, WriteCond, WriteItem,
 };
+use anydb_spi_type::KeyspaceCodec;
 use hio_chan::{MRx, MTx, mpmc};
-use hio_exec::sleep;
+use hio_exec::{sleep, try_now_ms};
 use hlc_clock::HlcTs;
 use ihash::{HashMap, HashMapExt};
 
@@ -264,7 +264,7 @@ impl KvTxn for SharedMockTxn {
     self.start_ts
   }
 
-  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
     let guard = self.client.lock_state();
     let txn = guard
       .txns
@@ -276,7 +276,7 @@ impl KvTxn for SharedMockTxn {
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     let guard = self.client.lock_state();
     let txn = guard
@@ -286,7 +286,7 @@ impl KvTxn for SharedMockTxn {
     txn.batch_get(key_li, deadline).await
   }
 
-  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
     self.client.hit_hook(GatePoint::Scan)?;
     let mut guard = self.client.lock_state();
     guard
@@ -297,6 +297,24 @@ impl KvTxn for SharedMockTxn {
       .get(&self.id)
       .ok_or_else(|| KvErr::Internal("missing shared mock txn".into()))?;
     txn.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.client.hit_hook(GatePoint::Scan)?;
+    let mut guard = self.client.lock_state();
+    guard
+      .scan_limit_li
+      .push(u32::try_from(range.limit).unwrap_or(u32::MAX));
+    let txn = guard
+      .txns
+      .get(&self.id)
+      .ok_or_else(|| KvErr::Internal("missing shared mock txn".into()))?;
+    txn.scan_into(range, out, deadline).await
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -340,7 +358,7 @@ impl KvTxn for SharedMockTxn {
     key_li: &[&[u8]],
     mode: LockMode,
     wait: LockWaitPolicy,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<()> {
     loop {
       let attempt = {
@@ -356,7 +374,7 @@ impl KvTxn for SharedMockTxn {
       match attempt {
         Err(KvErr::KeyLocked) if wait == LockWaitPolicy::Block => {
           if let Some(limit) = deadline
-            && Instant::now() >= limit
+            && (limit.get() == 0 || try_now_ms().is_ok_and(|now| now >= limit.get()))
           {
             return Err(KvErr::LockTimeout);
           }
@@ -376,7 +394,7 @@ impl KvTxn for SharedMockTxn {
     txn.unlock_keys(key_li).await
   }
 
-  async fn commit(mut self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+  async fn commit(mut self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     self.client.hit_hook(GatePoint::Prewrite)?;
     self.client.hit_hook(GatePoint::Commit)?;
     self.done = true;
@@ -411,7 +429,7 @@ impl KvStore for SharedMockClient {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     let guard = self.lock_state();
     guard.store.get(key, read_ts, deadline).await
@@ -421,7 +439,7 @@ impl KvStore for SharedMockClient {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     let guard = self.lock_state();
     guard.store.batch_get(key_li, read_ts, deadline).await
@@ -431,7 +449,7 @@ impl KvStore for SharedMockClient {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     self.hit_hook(GatePoint::Scan)?;
     let mut guard = self.lock_state();
@@ -442,7 +460,27 @@ impl KvStore for SharedMockClient {
     guard.store.scan(range, read_ts, deadline).await
   }
 
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.hit_hook(GatePoint::Scan)?;
+    let mut guard = self.lock_state();
+    guard.scan_call_cnt = guard.scan_call_cnt.saturating_add(1);
+    guard
+      .scan_limit_li
+      .push(u32::try_from(range.limit).unwrap_or(u32::MAX));
+    guard.store.scan_into(range, read_ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
     let guard = self.lock_state();
     guard.store.write_batch(item_li, deadline).await
   }
@@ -451,13 +489,13 @@ impl KvStore for SharedMockClient {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     let guard = self.lock_state();
     guard.store.delete_range(start, end, deadline).await
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     let mut guard = self.lock_state();
     let txn = guard.store.begin(deadline).await?;
     let mut start_ts = txn.start_ts();

@@ -15,10 +15,11 @@ use anydb_fts::{
 };
 use anydb_fts_core::{TsConfig, TsVector, parse_or_tokenize_vector};
 use anydb_spi_kv::KvStore;
-use anydb_runtime::Error as EmbedError;
+use anydb_store::Error;
+use anydb_tuple::RowKeyAad;
 use hio_sync::AbortToken;
 
-use crate::engine::EngineCtx;
+use crate::{Error as EmbedError, engine::EngineCtx};
 
 /// Conditional-update attempts of one GIN page against concurrent DML.
 const GIN_PAGE_RETRY_MAX: u32 = 16;
@@ -106,7 +107,7 @@ fn gin_conflict(err: &DdlError) -> bool {
     DdlError::Kv(kv) => is_cas_conflict(kv),
     DdlError::Store(store) => matches!(
       store.as_ref(),
-      anydb_store::Error::Kv(kv) if is_cas_conflict(kv)
+      Error::Kv(kv) if is_cas_conflict(kv)
     ),
     _ => false,
   }
@@ -173,11 +174,10 @@ impl<A: GinDocAlloc, B: KvStore + Clone + 'static> GinBackfillHost for EmbedGinH
             continue;
           }
           let handle = page.store.decode_row_handle(key)?;
-          let value_li = page.store.decode_projected(
-            &current,
-            &[col_id],
-            anydb_tuple::RowKeyAad::new(keyspace_id, key),
-          )?;
+          let value_li =
+            page
+              .store
+              .decode_projected(&current, &[col_id], RowKeyAad::new(keyspace_id, key))?;
           let vector = match value_li.first() {
             Some(OwnedDatum::Text(text)) => {
               // Expression indexes tokenize raw text; a stored `tsvector`

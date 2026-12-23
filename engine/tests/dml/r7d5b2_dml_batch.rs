@@ -7,7 +7,7 @@ use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use probe_store::{ProbeMetric, ProbeStore};
 use simple::exec;

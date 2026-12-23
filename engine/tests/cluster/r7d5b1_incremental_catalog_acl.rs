@@ -17,9 +17,8 @@ use anydb_catalog::{
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation, auth::auth_lookup,
 };
-use anydb_runtime::AnyDbConfig;
 use auth::login;
 use hio::MockRuntime;
 use pl_sql::{cell_str, exec_all, exec_err};
@@ -81,7 +80,7 @@ fn thousand_table_alter_refreshes_only_one_object() -> TestResult {
     let (org, db, role) = engine
       .seed("thousand_t", "big_db", "admin", TimeoutCeiling::default())
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = db.db_id;
     let schema_id = SchemaId::new(1);
     let table_cnt = 1_000_u64;
@@ -212,14 +211,14 @@ fn reverse_fk_index_tracks_children_and_renames() -> TestResult {
     let parent_id = {
       let dir = engine.probe().dir.borrow();
       dir
-        .table(org.org_id, db.db_id, "parent")
+        .table(OrgId::new(org.tenant_id), db.db_id, "parent")
         .ok_or("missing parent")?
         .meta
         .table_id
     };
     {
       let dir = engine.probe().dir.borrow();
-      let incoming = dir.incoming_fk_li(org.org_id, db.db_id, parent_id);
+      let incoming = dir.incoming_fk_li(OrgId::new(org.tenant_id), db.db_id, parent_id);
       assert_eq!(incoming.len(), 1);
       assert_eq!(incoming[0].child.name.as_str(), "child");
       assert_eq!(incoming[0].fk.ref_table.as_str(), "parent");
@@ -228,7 +227,7 @@ fn reverse_fk_index_tracks_children_and_renames() -> TestResult {
     exec_all(&mut session, "ALTER TABLE child RENAME TO kid").await?;
     {
       let dir = engine.probe().dir.borrow();
-      let incoming = dir.incoming_fk_li(org.org_id, db.db_id, parent_id);
+      let incoming = dir.incoming_fk_li(OrgId::new(org.tenant_id), db.db_id, parent_id);
       assert_eq!(incoming.len(), 1);
       assert_eq!(incoming[0].child.name.as_str(), "kid");
     }
@@ -236,7 +235,7 @@ fn reverse_fk_index_tracks_children_and_renames() -> TestResult {
     let dir = engine.probe().dir.borrow();
     assert!(
       dir
-        .incoming_fk_li(org.org_id, db.db_id, parent_id)
+        .incoming_fk_li(OrgId::new(org.tenant_id), db.db_id, parent_id)
         .is_empty()
     );
     Ok::<(), Box<dyn error::Error>>(())
@@ -306,7 +305,12 @@ fn drop_database_cleans_domain_fk_index_and_acl() -> TestResult {
       auth_lookup(org.clone(), main_db, role.clone()).identity,
     );
     let doomed = engine
-      .create_database_budget(org.org_id, "doomed", role.role_id, TimeoutBudget::empty())
+      .create_database_budget(
+        OrgId::new(org.tenant_id),
+        "doomed",
+        role.role_id,
+        TimeoutBudget::empty(),
+      )
       .await?;
     {
       let mut doomed_sess = EmbedSqlSession::new(
@@ -328,26 +332,45 @@ fn drop_database_cleans_domain_fk_index_and_acl() -> TestResult {
     let parent_id = {
       let dir = engine.probe().dir.borrow();
       let parent = dir
-        .table(org.org_id, doomed.db_id, "p")
+        .table(OrgId::new(org.tenant_id), doomed.db_id, "p")
         .ok_or("missing doomed parent")?
         .meta
         .table_id;
       assert_eq!(
-        dir.incoming_fk_li(org.org_id, doomed.db_id, parent).len(),
+        dir
+          .incoming_fk_li(OrgId::new(org.tenant_id), doomed.db_id, parent)
+          .len(),
         1
       );
-      assert_eq!(dir.table_id_li(org.org_id, doomed.db_id).len(), 2);
+      assert_eq!(
+        dir
+          .table_id_li(OrgId::new(org.tenant_id), doomed.db_id)
+          .len(),
+        2
+      );
       parent
     };
     exec_all(&mut admin, "DROP DATABASE doomed").await?;
     let dir = engine.probe().dir.borrow();
-    assert!(dir.database_meta(org.org_id, doomed.db_id).is_none());
-    assert!(dir.schema(org.org_id, doomed.db_id, "public").is_none());
-    assert!(dir.table_id_li(org.org_id, doomed.db_id).is_empty());
+    assert!(
+      dir
+        .database_meta(OrgId::new(org.tenant_id), doomed.db_id)
+        .is_none()
+    );
+    assert!(
+      dir
+        .schema(OrgId::new(org.tenant_id), doomed.db_id, "public")
+        .is_none()
+    );
+    assert!(
+      dir
+        .table_id_li(OrgId::new(org.tenant_id), doomed.db_id)
+        .is_empty()
+    );
     assert!(dir.table_by_id_any(parent_id).is_none());
     assert!(
       dir
-        .incoming_fk_li(org.org_id, doomed.db_id, parent_id)
+        .incoming_fk_li(OrgId::new(org.tenant_id), doomed.db_id, parent_id)
         .is_empty()
     );
     Ok::<(), Box<dyn error::Error>>(())

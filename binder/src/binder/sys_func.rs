@@ -162,6 +162,10 @@ pub(crate) enum PgSysFunc {
   HashTextExtended,
   /// `aclexplode`
   AclExplode,
+  /// `anydb_cron_cmd`
+  AnydbCronCmd,
+  /// `anydb_cron_db`
+  AnydbCronDb,
 }
 
 impl PgSysFunc {
@@ -244,6 +248,8 @@ impl PgSysFunc {
       Self::HashText => "hashtext",
       Self::HashTextExtended => "hashtextextended",
       Self::AclExplode => "aclexplode",
+      Self::AnydbCronCmd => "anydb_cron_cmd",
+      Self::AnydbCronDb => "anydb_cron_db",
     }
   }
 
@@ -608,6 +614,11 @@ impl PgSysFunc {
       Self::AclExplode => FuncSig {
         arg_li: &[SqlType::AclItemArray],
         ret: SqlType::Record,
+        variadic: false,
+      },
+      Self::AnydbCronCmd | Self::AnydbCronDb => FuncSig {
+        arg_li: &[SqlType::Bytea],
+        ret: SqlType::Text,
         variadic: false,
       },
     }

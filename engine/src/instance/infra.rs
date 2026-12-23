@@ -18,7 +18,9 @@ async fn backend_hlc_ts<B: KvStore + Clone + 'static>(
   backend: &B,
   budget: TimeoutBudget,
 ) -> Result<HlcTs> {
-  let txn = backend.begin(budget.effective_deadline()).await?;
+  let txn = backend
+    .begin(budget.effective_deadline_ms(Instant::now()))
+    .await?;
   let ts = txn.start_ts();
   let _ = txn.rollback().await;
   Ok(ts)
@@ -176,7 +178,7 @@ async fn refresh_active_table<B: KvStore + Clone + 'static>(
     .batch_get(
       &[active.table_key.as_slice()],
       Some(ts),
-      budget.effective_deadline(),
+      budget.effective_deadline_ms(Instant::now()),
     )
     .await?;
   let Some(raw) = value_li.into_iter().next().flatten() else {
@@ -285,7 +287,7 @@ pub async fn gc_ssi_epoch_tick_with_page_max<B: KvStore + Clone + 'static>(
           SSI_GC_TABLE_PAGE as usize,
         ),
         Some(meta_ts),
-        budget.effective_deadline(),
+        budget.effective_deadline_ms(Instant::now()),
       )
       .await?;
     page_left = page_left.saturating_sub(1);
@@ -456,6 +458,9 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
     // heartbeat, unless a slow worker still owes revocations.
     if batch_cnt >= CDC_TICK_BATCH_CAP && !self.org_revocation_blocked() {
       self.cdc.ready_wake().notify_one();
+    }
+    if !self.engine.cdc_gap_open() {
+      let _ = self.engine.tenant_plane().apply_cdc(&[]).await;
     }
     let pumped = self.pump_watch();
     sent = sent.saturating_add(pumped);

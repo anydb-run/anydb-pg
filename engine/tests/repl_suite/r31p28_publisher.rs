@@ -1,3 +1,4 @@
+use anydb_base::OrgId;
 use anydb_pg_repl::{MetaEvent, parse_event_key};
 
 use super::*;
@@ -73,10 +74,8 @@ fn r31p28_truncate_emits_metadata_event_with_restart_identity() -> TestResult {
     .await?;
     run_sql(&mut session, "CREATE PUBLICATION pub_all FOR ALL TABLES").await?;
 
-    let mut backend = engine.repl_backend_with::<MockCdcFeed>(
-      org.org_id.get(),
-      database.db_id.get(),
-    );
+    let mut backend =
+      engine.repl_backend_with::<BackgroundCdcFeed>(org.tenant_id, database.db_id.get());
     backend
       .set_publication_name_li(&[String::from("pub_all")])
       .await?;
@@ -85,7 +84,7 @@ fn r31p28_truncate_emits_metadata_event_with_restart_identity() -> TestResult {
     let meta = {
       let dir = engine.probe().dir.borrow();
       dir
-        .table(org.org_id, database.db_id, "t_trunc")
+        .table(OrgId::new(org.tenant_id), database.db_id, "t_trunc")
         .map(|table| table.meta.clone())
         .ok_or("missing truncated table")?
     };
@@ -126,10 +125,8 @@ fn r31p28_all_tables_publishes_table_created_after_stream_start() -> TestResult 
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     run_sql(&mut session, "CREATE PUBLICATION pub_all FOR ALL TABLES").await?;
 
-    let mut backend = engine.repl_backend_with::<MockCdcFeed>(
-      org.org_id.get(),
-      database.db_id.get(),
-    );
+    let mut backend =
+      engine.repl_backend_with::<BackgroundCdcFeed>(org.tenant_id, database.db_id.get());
     backend
       .set_publication_name_li(&[String::from("pub_all")])
       .await?;
@@ -143,7 +140,7 @@ fn r31p28_all_tables_publishes_table_created_after_stream_start() -> TestResult 
     let late_phys = {
       let dir = engine.probe().dir.borrow();
       dir
-        .table(org.org_id, database.db_id, "t_late")
+        .table(OrgId::new(org.tenant_id), database.db_id, "t_late")
         .map(|table| table.meta.phys_table_id)
         .ok_or("missing late table")?
     };
@@ -187,10 +184,8 @@ fn r36p12_drop_publication_with_old_value_stops_delivery() -> TestResult {
     )
     .await?;
 
-    let mut backend = engine.repl_backend_with::<MockCdcFeed>(
-      org.org_id.get(),
-      database.db_id.get(),
-    );
+    let mut backend =
+      engine.repl_backend_with::<BackgroundCdcFeed>(org.tenant_id, database.db_id.get());
     backend
       .set_publication_name_li(&[String::from("pub_drop")])
       .await?;
@@ -204,7 +199,7 @@ fn r36p12_drop_publication_with_old_value_stops_delivery() -> TestResult {
     let phys = {
       let dir = engine.probe().dir.borrow();
       dir
-        .table(org.org_id, database.db_id, "t_pub_drop")
+        .table(OrgId::new(org.tenant_id), database.db_id, "t_pub_drop")
         .map(|table| table.meta.phys_table_id)
         .ok_or("missing publication table")?
     };

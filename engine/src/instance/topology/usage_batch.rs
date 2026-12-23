@@ -4,7 +4,7 @@ use core::time::Duration;
 use std::rc::Rc;
 
 use anydb_spi_kv::KvStore;
-use anydb_runtime::{Error, Result};
+use crate::{Error, Result};
 use anydb_usage::{LocalUsageBatch, UsageCollector};
 use hio::{Either, select, spawn_local};
 use hio_chan::{AsyncTx, MAsyncRx, Mux, mpmc, spsc};

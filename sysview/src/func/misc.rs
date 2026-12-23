@@ -442,19 +442,11 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
         .role_li(org)
         .iter()
         .find(|role| role.name.as_str().eq_ignore_ascii_case(raw))
-        .map(|role| {
-          (
-            role.name.as_str().to_owned(),
-            role.scope == RoleScope::ClusterSuperuser,
-          )
-        });
+        .map(|role| (role.name.as_str().to_owned(), role.superuser));
     }
     let oid = datum::as_i64(arg).and_then(|raw| u32::try_from(raw).ok())?;
     let role = self.source.role_by_oid(org, oid)?;
-    Some((
-      role.name.as_str().to_owned(),
-      role.scope == RoleScope::ClusterSuperuser,
-    ))
+    Some((role.name.as_str().to_owned(), role.superuser))
   }
 }
 

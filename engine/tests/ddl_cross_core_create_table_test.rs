@@ -2,14 +2,15 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{KeyspaceId, PgDiag, TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_base::{OrgId, PgDiag, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::InvalidationKey;
-use anydb_base::KeyspaceCodec;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup};
+use anydb_pg_engine::{
+  AnyDbConfig, EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup,
+};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_type::{KeyspaceCodec, KeyspaceId};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -68,10 +69,10 @@ fn database_invalidation_reloads_created_and_recreated_tables_on_sibling_core() 
 
     // Both cores warm the database into resident state (`applied_inv_gen.is_some()`).
     let _ = core_a
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await?;
     let _ = core_b
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await?;
 
     let mut sess_a = EmbedSqlSession::new(
@@ -89,12 +90,9 @@ fn database_invalidation_reloads_created_and_recreated_tables_on_sibling_core() 
     )
     .await?;
     // Simulate the Database invalidation emitted by `bump_catalog_epoch(org, db, None)`.
-    let _ = core_b.apply_invalidation(CatalogInvalidation::database(
-      org.org_id.get(),
-      db.db_id.get(),
-    ));
+    let _ = core_b.apply_invalidation(CatalogInvalidation::database(org.tenant_id, db.db_id.get()));
     let _ = core_b
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await?;
     exec_rows(&mut sess_b, "INSERT INTO usertable VALUES ('k1', 'v1');").await?;
     let rows = exec_rows(
@@ -113,13 +111,13 @@ fn database_invalidation_reloads_created_and_recreated_tables_on_sibling_core() 
     .await?;
     let _ = core_b.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::Database {
-        org_id: org.org_id,
+        org_id: OrgId::new(org.tenant_id),
         db_id: db.db_id,
       },
       Tso::new(200),
     ));
     let _ = core_b
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await?;
     exec_rows(&mut sess_b, "INSERT INTO usertable VALUES ('k2', 'v2');").await?;
     let rows = exec_rows(

@@ -21,16 +21,13 @@ use core::{future::Future, marker::PhantomData, slice::from_ref};
 use std::rc::Rc;
 
 use anydb_base::{
-  DatabaseId, EngineKind, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, Tso, UserId, now_ms,
-  tso_physical_ms,
+  DatabaseId, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, Tso, UserId, now_ms, tso_physical_ms,
 };
 use anydb_catalog::{
   CancelAuth, CancelReason, CancelSignal, NodeLease, SYS_NOTIFY_LOG, SYS_REPL_SLOT,
   cancel_signal_prefix, table_boundary, table_prefix_with,
 };
 use anydb_cdc::{Error as AnydbCdcError, PipelineCfg, Result as CdcResult};
-use anydb_engine_spi::ChangeOp;
-use anydb_spi_kv::KvStore;
 use anydb_net::{PID_SEQ_BROADCAST, PID_SEQ_MASK, encode_pid, pid_node_id};
 use anydb_pg_repl::SlotState;
 use anydb_pg_server::{
@@ -39,10 +36,9 @@ use anydb_pg_server::{
   notify::{decode_notification_tag, parse_notify_log_key},
 };
 use anydb_pg_sysview::{ActivityMeta, BackendSignal, BackendSignalKind, ReplicationMeta};
-use anydb_runtime::{
-  Error, Result,
-  runtime::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
-};
+use anydb_spi_kv::KvStore;
+use anydb_spi_sql::ChangeOp;
+use anydb_spi_type::EngineId;
 pub(crate) use cancel::SessionCancel;
 pub use cancel::{EmbedCancelListener, EmbedNotifyListener};
 pub use db_session::{IdleDbAction, LocalAbortHook, PeerDbHook, PeerDbReplyRx, PeerDbReq};
@@ -52,7 +48,11 @@ use hio_sync::AbortSource;
 pub use hook::EmbedClusterHook;
 use ordkey::prefix_end;
 
-use crate::engine::{CancelReg, EngineCtx, PendingKvStore, node_id_wire};
+use crate::{
+  Error, Result,
+  cdc_feed::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
+  engine::{CancelReg, EngineCtx, PendingKvStore, node_id_wire},
+};
 
 /// Lifetime of one staged cross-node cancel signal.
 pub(crate) const CANCEL_SIGNAL_TTL_MS: u64 = 30_000;

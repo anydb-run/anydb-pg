@@ -1,8 +1,10 @@
 //! Autocommit unlocked point-select fast path with direct flat encoding.
 
 use core::mem::take;
+use std::time::Instant;
 
-use anydb_base::{Datum, KeyspaceId, SqlType, apply_numeric_scale};
+use anydb_base::{Datum, SqlType, apply_numeric_scale};
+use anydb_spi_type::KeyspaceId;
 use anydb_exec::predicate_holds_env;
 use anydb_index::decode_unique_value;
 use anydb_spi_kv::KvStore;
@@ -346,7 +348,11 @@ async fn autocommit_get_one<B: KvStore + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> PgResult<Option<Vec<u8>>> {
   backend
-    .get(key, None, budget.effective_deadline())
+    .get(
+      key,
+      None,
+      budget.effective_deadline_ms(Instant::now()),
+    )
     .await
     .map_err(|err| store_error_diag(err.into()))
 }
@@ -359,7 +365,11 @@ async fn autocommit_get_many<B: KvStore + Clone + 'static>(
 ) -> PgResult<Vec<Option<Vec<u8>>>> {
   let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
   backend
-    .batch_get(&key_ref_li, None, budget.effective_deadline())
+    .batch_get(
+      &key_ref_li,
+      None,
+      budget.effective_deadline_ms(Instant::now()),
+    )
     .await
     .map_err(|err| store_error_diag(err.into()))
 }

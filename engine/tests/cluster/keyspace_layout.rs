@@ -2,9 +2,8 @@
 
 use std::error;
 
-use anydb_base::{EngineKind, KeyspaceLayout};
-use anydb_pg_engine::EngineCtx;
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EngineCtx};
+use anydb_spi_type::{EngineId, KeyspaceLayout};
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -39,12 +38,12 @@ fn keyspace_layout_separates_sys_and_engine_names() -> TestResult {
   };
   let layout = KeyspaceLayout::new(cfg.keyspace_prefix())?;
   assert_ne!(
-    layout.sys_name().as_str(),
-    layout.engine_name(EngineKind::Pg).as_str()
+    layout.sys_name(),
+    layout.engine_name(EngineId::PG)
   );
   assert_ne!(
-    layout.engine_name(EngineKind::Valkey).as_str(),
-    layout.engine_name(EngineKind::Pg).as_str()
+    layout.engine_name(EngineId::VALKEY),
+    layout.engine_name(EngineId::PG)
   );
   Ok(())
 }

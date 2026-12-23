@@ -3,13 +3,13 @@
 use core::cell::{Cell, RefCell};
 use std::rc::Rc;
 
-use anydb_base::{OidMap, OwnedDatum, SqlType};
-use anydb_engine_spi::SessionIdentity;
-use anydb_spi_kv::KvStore;
+use anydb_base::{DatabaseId, OidMap, OwnedDatum, RoleId, SqlType};
 use anydb_pg_binder::bind_sql;
 use anydb_pg_parser::{Stmt as PgStmt, parse as parse_pg};
 use anydb_pg_plpgsql::{CallCfg, Error as PlError, Result as PlResult};
 use anydb_plan::RoleContext;
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::{CapMask, SessionIdentity};
 use anydb_trigger::DEFAULT_MAX_STACK_DEPTH;
 use ihash::{HashMap, HashMapExt};
 
@@ -18,6 +18,7 @@ use super::{
   util::{ColumnDesc, bind_context, pl_diag},
 };
 use crate::{
+  engine::OrgId,
   sql::{
     ParsedRoutineArg, parse_routine_call_ast,
     util::{effective_search_path, split_sql_stmt_li},
@@ -49,10 +50,14 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     let guc_map = self.guc.borrow().clone();
     let bind_ctx = bind_context(&auth, &guc_map);
     let role_ctx = RoleContext {
-      role_id: auth.role_id,
+      role_id: RoleId::new(auth.principal_id.get()),
       is_superuser: auth.is_superuser,
       bypass_rls,
-      scope: auth.scope,
+      cap_mask: if auth.is_superuser {
+        CapMask::ALL
+      } else {
+        CapMask::from_raw(0)
+      },
     };
     let base_catalog = Rc::clone(&self.base_catalog.borrow());
     let catalog = Rc::clone(&self.catalog.borrow());
@@ -162,7 +167,12 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     );
     let (org_id, db_id, caller_auth, caller_bypass) = {
       let auth = self.auth.borrow();
-      (auth.org_id, auth.db_id, auth.clone(), self.bypass_rls.get())
+      (
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        auth.clone(),
+        self.bypass_rls.get(),
+      )
     };
     let search_path: Vec<String> = {
       let guc_map = self.guc.borrow();
@@ -170,7 +180,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
         .into_iter()
         .map(|entry| {
           if entry == "$user" {
-            caller_auth.role_name.as_str().to_owned()
+            caller_auth.principal_name.as_ref().to_owned()
           } else {
             entry
           }

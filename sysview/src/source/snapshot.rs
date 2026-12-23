@@ -74,7 +74,7 @@ pub struct SnapshotSource {
   pub(super) db_index: HashMap<u64, usize>,
   pub(super) schema_key_set: HashSet<(u64, u64, u64)>,
   pub(super) schema_db_map: HashMap<u64, DatabaseId>,
-  pub(super) role_li: Vec<OrgRole>,
+  pub(super) role_li: Vec<PgRoleMeta>,
   pub(super) role_member_li: Vec<(String, String)>,
   pub(super) role_oid_index: RoleOidIndex,
   pub(super) role_id_index: RoleIdIndex,
@@ -490,7 +490,7 @@ impl SnapshotSource {
   ///
   /// A source models exactly one org, so roles of other orgs are dropped
   /// rather than widening the isolation boundary the point indexes enforce.
-  pub fn with_role_li(mut self, mut role_li: Vec<OrgRole>) -> Self {
+  pub fn with_role_li(mut self, mut role_li: Vec<PgRoleMeta>) -> Self {
     role_li.retain(|role| role.org_id == self.org_id);
     self.role_li = role_li;
     self.rebuild_role_index();
@@ -498,7 +498,7 @@ impl SnapshotSource {
   }
 
   /// Registers one more role and refreshes the role indexes incrementally.
-  pub fn push_role(&mut self, role: OrgRole) {
+  pub fn push_role(&mut self, role: PgRoleMeta) {
     if role.org_id != self.org_id {
       return;
     }

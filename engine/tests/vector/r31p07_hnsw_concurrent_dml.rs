@@ -6,19 +6,17 @@ use std::{
   cell::{Cell, RefCell},
   error,
   rc::Rc,
-  time::Instant,
 };
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::hnsw_intent_db_prefix;
 use anydb_index::{Handle, KvHnswIndex, VectorMetric};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_spi_kv::{
-  CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
-  WriteItem,
+  CommitRes, DeadlineMs, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode,
+  LockWaitPolicy, ScanStatus, WriteCond, WriteItem,
 };
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
 use hio::{MockRuntime, spawn_local, yield_now};
 use hio_sync::Notify;
 use hlc_clock::HlcTs;
@@ -82,7 +80,7 @@ impl KvTxn for GateTxn {
     self.inner.start_ts()
   }
 
-  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
     self.kv.maybe_pause(&[key]).await;
     self.inner.get(key, deadline).await
   }
@@ -90,7 +88,7 @@ impl KvTxn for GateTxn {
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.kv.maybe_pause(key_li).await;
     self.inner.batch_get(key_li, deadline).await
@@ -99,9 +97,18 @@ impl KvTxn for GateTxn {
   fn scan(
     &self,
     range: &KeyRange,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Vec<KvPair>>> {
     self.inner.scan(range, deadline)
+  }
+
+  fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = KvResult<ScanStatus>> {
+    self.inner.scan_into(range, out, deadline)
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -125,7 +132,7 @@ impl KvTxn for GateTxn {
     key_li: &[&[u8]],
     mode: LockMode,
     wait: LockWaitPolicy,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<()>> {
     self.inner.lock_keys(key_li, mode, wait, deadline)
   }
@@ -134,7 +141,7 @@ impl KvTxn for GateTxn {
     self.inner.unlock_keys(key_li)
   }
 
-  fn commit(self, deadline: Option<Instant>) -> impl Future<Output = KvResult<CommitRes>> {
+  fn commit(self, deadline: Option<DeadlineMs>) -> impl Future<Output = KvResult<CommitRes>> {
     self.inner.commit(deadline)
   }
 
@@ -154,7 +161,7 @@ impl KvStore for GateKv {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.maybe_pause(&[key]).await;
     self.inner.get(key, read_ts, deadline).await
@@ -164,7 +171,7 @@ impl KvStore for GateKv {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.maybe_pause(key_li).await;
     self.inner.batch_get(key_li, read_ts, deadline).await
@@ -174,15 +181,25 @@ impl KvStore for GateKv {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Vec<KvPair>>> {
     self.inner.scan(range, read_ts, deadline)
+  }
+
+  fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = KvResult<ScanStatus>> {
+    self.inner.scan_into(range, read_ts, out, deadline)
   }
 
   fn write_batch(
     &self,
     item_li: &[WriteItem],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<HlcTs>> {
     self.inner.write_batch(item_li, deadline)
   }
@@ -191,12 +208,12 @@ impl KvStore for GateKv {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<u64>> {
     self.inner.delete_range(start, end, deadline)
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     Ok(GateTxn {
       inner: self.inner.begin(deadline).await?,
       kv: self.clone(),
@@ -245,7 +262,7 @@ fn concurrent_insert_stages_marker_while_flush_holds_index_lock() -> TestResult 
         )
         .await
         .map_err(|err| err.to_string())?;
-      let org_id = org.org_id;
+      let org_id = OrgId::new(org.tenant_id);
       let db_id = database.db_id;
       let auth = auth_lookup(org, database, role).identity;
       let mut setup = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
@@ -304,7 +321,10 @@ fn concurrent_insert_stages_marker_while_flush_holds_index_lock() -> TestResult 
       );
       let mut staged_while_paused = false;
       for _ in 0..2_000 {
-        if marker_keys(&raw_store, &intent_prefix).await?.contains(&marker_b) {
+        if marker_keys(&raw_store, &intent_prefix)
+          .await?
+          .contains(&marker_b)
+        {
           staged_while_paused = true;
           break;
         }

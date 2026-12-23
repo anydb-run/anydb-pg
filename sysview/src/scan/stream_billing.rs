@@ -114,19 +114,29 @@ pub(super) fn database_usage_row<S: MetaSource>(source: &S, ctx: &SysContext, sc
   let counter = ctx
     .usage
     .current_for(&ctx.session, scope.org, scope.db, ctx.now_ts);
-  let summary = ctx
-    .usage
-    .db_summary_for(scope.org, scope.db)
-    .cloned()
-    .unwrap_or_default();
-  let data_bytes = summary.data_byte;
-  let meta_bytes = summary.meta_byte;
-  let total_bytes = summary.total_byte();
+  let (table_cnt, data_bytes, meta_bytes, total_bytes) =
+    match ctx.usage.db_summary_for(scope.org, scope.db) {
+      Some(summary) => (
+        summary.table_cnt,
+        summary.data_byte,
+        summary.meta_byte,
+        summary.total_byte(),
+      ),
+      None => {
+        let live_bytes = u64::try_from(counter.storage_byte).unwrap_or(0);
+        (
+          source.table_count(scope.org, scope.db),
+          live_bytes,
+          0,
+          live_bytes,
+        )
+      }
+    };
   vec![
     datum::int(scope.org.get() as i64),
     datum::int(scope.db.get() as i64),
     datum::text(database_name(source, scope)),
-    datum::int(summary.table_cnt as i64),
+    datum::int(table_cnt as i64),
     datum::int(data_bytes as i64),
     datum::int(data_bytes as i64),
     datum::int(meta_bytes as i64),
@@ -145,14 +155,14 @@ pub(super) fn current_row(ctx: &SysContext, scope: Scope) -> Row {
   let counter = ctx
     .usage
     .current_for(&ctx.session, scope.org, scope.db, ctx.now_ts);
-  let summary = ctx
-    .usage
-    .db_summary_for(scope.org, scope.db)
-    .cloned()
-    .unwrap_or_default();
-  let data_bytes = summary.data_byte;
-  let meta_bytes = summary.meta_byte;
-  let total_bytes = summary.total_byte();
+  let (data_bytes, meta_bytes, total_bytes) =
+    match ctx.usage.db_summary_for(scope.org, scope.db) {
+      Some(summary) => (summary.data_byte, summary.meta_byte, summary.total_byte()),
+      None => {
+        let live_bytes = u64::try_from(counter.storage_byte).unwrap_or(0);
+        (live_bytes, 0, live_bytes)
+      }
+    };
   vec![
     datum::int(scope.org.get() as i64),
     datum::int(scope.db.get() as i64),
@@ -176,10 +186,10 @@ fn user_usage_row_li(ctx: &SysContext) -> Vec<Row> {
     if !session.admits(summary.org_id, session.db_id) {
       continue;
     }
-    if session.scope == RoleScope::OrgAdmin && summary.org_id != session.org_id {
+    if !session.is_superuser && session.cap_mask.raw() != 0 && summary.org_id != session.org_id {
       continue;
     }
-    if session.scope == RoleScope::DatabaseScoped
+    if session.is_db_scoped()
       && session
         .user_id
         .is_some_and(|user_id| user_id != summary.user_id)

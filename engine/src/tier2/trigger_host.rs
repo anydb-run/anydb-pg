@@ -1,6 +1,7 @@
 //! Trigger host adapter and row bridge helpers.
 
-use anydb_engine_spi::SessionIdentity;
+use anydb_spi_tenant::SessionIdentity;
+use anydb_spi_type::{EngineId, TenantId};
 
 use super::*;
 
@@ -203,31 +204,40 @@ impl<B: KvStore + Clone + 'static> TriggerHostImpl<'_, B> {
     let event_id = self.host.txn_start_ts.wrapping_shl(16) | (seq & 0xffff);
     let ts_ms = u64::try_from((self.host.stmt_now_micro / 1_000).max(0)).unwrap_or(0);
     let tenant_id = self.meta.org_id.get();
-    let origin = anydb_spi_type::TenantId::new(tenant_id)
-      .ok_or_else(|| Tier2Error::message("trigger tenant id is zero"))?;
-    let entry = OutboxEntry {
-      event_id,
+    let origin =
+      TenantId::new(tenant_id).ok_or_else(|| Tier2Error::message("trigger tenant id is zero"))?;
+    let envelope = OutboxEnvelope {
       origin_tenant_id: tenant_id,
       runner_tenant_id: tenant_id,
-      engine_id: anydb_spi_type::EngineId::PG.get(),
+      engine_id: EngineId::PG.get(),
       source_path,
       event_kind,
       commit_ts: ts_ms,
       trace_id: event_id,
-      hop_depth: 0,
-      truncated: false,
-      locator: Vec::new(),
       inline_payload: payload,
-      next_attempt_ms: ts_ms,
-      rule_id: 0,
+      locator: Vec::new(),
       target_module,
       target_sub_path,
       target_version: None,
-      attempt: 1,
+      max_depth: 0,
       max_retry: DEFAULT_INVOKE_MAX_RETRY,
       base_backoff_ms: DEFAULT_INVOKE_BACKOFF_MS,
       is_alert_rule: false,
     };
+    let entry = OutboxEntry {
+      next_attempt_ms: ts_ms,
+      event_id,
+      tenant_id,
+      rule_id: 0,
+      hop_depth: 0,
+      attempt: 1,
+      payload: Vec::new(),
+      truncated: false,
+      enqueued_ms: ts_ms,
+      claim_owner: 0,
+      claim_gen: 0,
+    }
+    .with_envelope(&envelope);
     let (key, val) = encode_outbox_row(origin, &entry);
     let mut txn = self.host.txn.lock().await;
     txn
@@ -483,6 +493,32 @@ fn push_datum_json(out: &mut String, datum: &OwnedDatum) {
     OwnedDatum::Numeric(n) => push_json_str(out, &n.to_string()),
     other => push_json_str(out, &format!("{other:?}")),
   }
+}
+
+/// Default base exponential backoff delay in milliseconds for async trigger outbox entries.
+const DEFAULT_INVOKE_BACKOFF_MS: u64 = 1_000;
+
+fn split_invoke_target(path: &str) -> (String, String) {
+  (path.trim_start_matches('/').to_owned(), String::from("/"))
+}
+
+fn push_json_str(out: &mut String, s: &str) {
+  use core::fmt::Write as _;
+  out.push('"');
+  for ch in s.chars() {
+    match ch {
+      '"' => out.push_str("\\\""),
+      '\\' => out.push_str("\\\\"),
+      '\n' => out.push_str("\\n"),
+      '\r' => out.push_str("\\r"),
+      '\t' => out.push_str("\\t"),
+      c if c < ' ' => {
+        let _ = write!(out, "\\u{:04x}", u32::from(c));
+      }
+      c => out.push(c),
+    }
+  }
+  out.push('"');
 }
 
 /// Uppercase trigger event keyword exposed as `TG_OP`.

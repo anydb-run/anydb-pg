@@ -1,27 +1,122 @@
-//! `DROP ORG` and the shared per-database physical teardown.
+//! `DROP ORG` and the shared per-database physical teardown via `TenantDestroySpi`.
 
-use anydb_base::{DatabaseId, EngineKind, OrgId};
-use anydb_engine_spi::OrgDestroySpi;
+use std::time::{Duration, Instant};
+
+use anydb_base::{DatabaseId, DatabaseId as AnydbBaseDatabaseId, OrgId, now_ms};
 use anydb_spi_kv::KvStore;
-use anydb_org::{
-  has_org_destroy_handler, register_org_destroy_handler, unregister_org_destroy_hook,
+use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
+use anydb_spi_tenant::{Error as SpiError, Result as SpiResult, TenantDestroySpi};
+use anydb_spi_type::{
+  DatabaseId as AnydbSpiTypeDatabaseId, DeadlineMs, EngineId, PrincipalId, SchemaId, TenantId,
 };
 use anydb_usage::{HOUR_MS, UsageCtx, UsageTarget};
 
-use super::{drain_db_session_li, require_superuser, terminate_db_session_li};
+use super::{
+  active_db_session_cnt, drain_db_session_li, require_superuser, terminate_db_session_li,
+};
 use crate::{
+  database_ext::{DatabaseExtRow, DatabaseExtRowKey},
   engine::ObjAclKind,
   sql::ddl::{context::node_id_part_li, prelude::*, storage::drop_one_table_in_no_gc},
 };
 
 /// Maximum root table trees physically dropped by one retirement cleanup call.
 const DB_RETIRE_TABLE_BATCH: usize = 8;
+const RETIRE_PRINCIPAL_ID: PrincipalId = match PrincipalId::new(1) {
+  Some(id) => id,
+  None => unreachable!(),
+};
 
-/// Drops one org and every database it owns.
-///
-/// An org is a cluster-wide object, so only a cluster superuser may drop it.
-/// Every database is torn down with the same path as `DROP DATABASE`, then the
-/// org control-plane rows are deleted in one transaction.
+/// Static-dispatch PostgreSQL implementation of [`TenantDestroySpi`].
+pub struct PgTenantDestroy<'a, B: KvStore + Clone + 'static> {
+  engine: &'a EngineCtx<B>,
+}
+
+impl<'a, B: KvStore + Clone + 'static> PgTenantDestroy<'a, B> {
+  /// Binds a two-phase tenant destroy handler to `engine`.
+  #[inline]
+  #[must_use]
+  pub const fn new(engine: &'a EngineCtx<B>) -> Self {
+    Self { engine }
+  }
+}
+
+fn budget_from_deadline(deadline: Option<DeadlineMs>) -> TimeoutBudget {
+  match deadline {
+    Some(dl) => {
+      let rem_ms = dl.get().saturating_sub(now_ms());
+      TimeoutBudget::new(
+        Some(Instant::now() + Duration::from_millis(rem_ms)),
+        None,
+        None,
+      )
+    }
+    None => TimeoutBudget::empty(),
+  }
+}
+
+fn to_spi_err(err: Box<PgDiag>) -> SpiError {
+  SpiError::Backend(err.message.to_string().into_boxed_str())
+}
+
+impl<B: KvStore + Clone + 'static> TenantDestroySpi for PgTenantDestroy<'_, B> {
+  async fn prepare_tenant_destroy(
+    &self,
+    tenant_id: TenantId,
+    deadline: Option<DeadlineMs>,
+  ) -> SpiResult<u64> {
+    let org_id = OrgId::new(tenant_id.get());
+    let budget = budget_from_deadline(deadline);
+    self
+      .engine
+      .tenant_plane()
+      .set_suspended(TenantId::ROOT, tenant_id, true)
+      .await
+      .map_err(|err| SpiError::Backend(err.to_string().into_boxed_str()))?;
+    self
+      .engine
+      .ensure_org_dbs_loaded(org_id, budget)
+      .await
+      .map_err(|err| SpiError::Backend(err.to_string().into_boxed_str()))?;
+    let db_id_li: Vec<DatabaseId> = self
+      .engine
+      .catalog
+      .dir
+      .borrow()
+      .database_li(org_id)
+      .map(|(_, db_id)| db_id)
+      .collect();
+    let drained = u64::try_from(db_id_li.len()).unwrap_or(u64::MAX);
+    for db_id in db_id_li {
+      terminate_db_session_li(self.engine, org_id, db_id, budget).await;
+      drain_db_session_li(self.engine, org_id, db_id, budget).await;
+      if active_db_session_cnt(self.engine, org_id, db_id, budget).await > 0 {
+        return Err(SpiError::Backend(Box::from(
+          "tenant database still has active sessions",
+        )));
+      }
+    }
+    Ok(drained)
+  }
+
+  async fn finish_tenant_destroy(
+    &self,
+    tenant_id: TenantId,
+    _reclaim_token: u64,
+    deadline: Option<DeadlineMs>,
+  ) -> SpiResult<()> {
+    let org_id = OrgId::new(tenant_id.get());
+    let budget = budget_from_deadline(deadline);
+    self
+      .engine
+      .recover_org_destroy(org_id, budget)
+      .await
+      .map_err(to_spi_err)?;
+    Ok(())
+  }
+}
+
+/// Drops one tenant and every PostgreSQL database it owns.
 pub(crate) async fn exec_drop_org<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
@@ -30,21 +125,17 @@ pub(crate) async fn exec_drop_org<B: KvStore + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   require_superuser(auth, "drop org")?;
+  let destroy = PgTenantDestroy::new(engine);
+  let now = Instant::now();
+  let deadline = budget.effective_deadline().map(|dl| {
+    DeadlineMs::new(now_ms().saturating_add(dl.saturating_duration_since(now).as_millis() as u64))
+  });
   for &node_id in arena.list_slice(drop.name_li) {
     let parts = node_id_part_li(arena, node_id);
     let Some(name) = parts.last().cloned() else {
       continue;
     };
-    let org_li = engine
-      .org_store()
-      .map_err(engine_diag)?
-      .list_org_li(budget)
-      .await
-      .map_err(|err| engine_diag(err.into()))?;
-    let Some(meta) = org_li
-      .into_iter()
-      .find(|meta| meta.name.as_str().eq_ignore_ascii_case(&name))
-    else {
+    let Some(tenant_id) = engine.resolve_tenant_id(&name).await.map_err(engine_diag)? else {
       if drop.if_exists {
         continue;
       }
@@ -53,117 +144,70 @@ pub(crate) async fn exec_drop_org<B: KvStore + Clone + 'static>(
         format!("org \"{name}\" does not exist"),
       ));
     };
-    let org_id = meta.org_id;
-    if org_id == auth.org_id {
+    if tenant_id == auth.tenant_id || tenant_id == TenantId::ROOT {
       return Err(pg_error(
         SQLSTATE_OBJECT_IN_USE,
-        "cannot drop the currently open org",
+        "cannot drop the currently open or root org",
       ));
     }
-    let store = engine.org_store().map_err(engine_diag)?;
-    // Persist the deletion intent and freeze login, database creation and old
-    // sessions before the per-database teardown below becomes irreversible.
-    store
-      .begin_org_destroy(org_id, budget)
-      .await
-      .map_err(|err| engine_diag(err.into()))?;
-    engine
-      .ensure_org_dbs_loaded(org_id, budget)
-      .await
-      .map_err(engine_diag)?;
-    let db_id_li: Vec<DatabaseId> = engine
-      .catalog
-      .dir
-      .borrow()
-      .database_li(org_id)
-      .map(|(_, db_id)| db_id)
-      .collect();
-    let org_auth = SessionIdentity {
-      org_id,
-      ..auth.clone()
-    };
-    for db_id in db_id_li {
-      terminate_db_session_li(engine, org_id, db_id, budget).await;
-      drain_db_session_li(engine, org_id, db_id, budget).await;
-      drop_database_by_id(engine, &org_auth, db_id, budget).await?;
-    }
-    store
-      .mark_org_destroy_dbs_cleared(org_id, budget)
-      .await
-      .map_err(|err| engine_diag(err.into()))?;
-    engine
-      .admin_plane()
-      .purge_org_admin_rows(org_id, budget)
+    let token = destroy
+      .prepare_tenant_destroy(tenant_id, deadline)
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-    // The database teardown above already finished this engine's cleanup. When
-    // no runtime registered a PostgreSQL org-destroy hook on this thread (an
-    // embedded engine without the module listener), install a local no-op hook
-    // for this call so the durable task can complete; a production hook stays
-    // authoritative when present.
-    let local_hook = !has_org_destroy_handler(EngineKind::Pg);
-    if local_hook {
-      register_org_destroy_handler(EngineKind::Pg, Rc::new(DirectPgOrgDestroy));
+    destroy
+      .finish_tenant_destroy(tenant_id, token, deadline)
+      .await
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    let completed = engine
+      .tenant_plane()
+      .delete_tenant(TenantId::ROOT, tenant_id, false)
+      .await
+      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    if !completed {
+      let _ = engine
+        .tenant_plane()
+        .delete_tenant(TenantId::ROOT, tenant_id, true)
+        .await
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+      for _ in 0..64 {
+        if !engine
+          .tenant_plane()
+          .retire_step()
+          .await
+          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
+        {
+          break;
+        }
+      }
     }
-    let result = store.delete_org(org_id, budget).await;
-    if local_hook {
-      unregister_org_destroy_hook(EngineKind::Pg);
-    }
-    result.map_err(|err| engine_diag(err.into()))?;
+    engine.invalidate_sys_org_cache(OrgId::new(tenant_id.get()));
   }
   Ok(())
 }
 
-/// Local no-op PostgreSQL destroy hook used when embedded `DROP ORG` has no
-/// module runtime hook. Its databases were already torn down by the caller.
-struct DirectPgOrgDestroy;
-
-impl OrgDestroySpi for DirectPgOrgDestroy {
-  type Error = String;
-
-  async fn prepare_org_destroy(
-    &self,
-    _org_id: OrgId,
-    _budget: TimeoutBudget,
-  ) -> Result<u64, Self::Error> {
-    Ok(0)
-  }
-
-  async fn finish_org_destroy(
-    &self,
-    _org_id: OrgId,
-    _reclaim_token: u64,
-    _budget: TimeoutBudget,
-  ) -> Result<(), Self::Error> {
-    Ok(())
-  }
-}
-
 /// Physically removes one already-resolved and drained database.
-///
-/// The caller owns the session checks and the drop fence, so an org-wide drop
-/// can reuse the exact per-database teardown of `DROP DATABASE`.
 pub(crate) async fn drop_database_by_id<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   db_id: DatabaseId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
+  let org_id = OrgId::new(auth.tenant_id.get());
   engine
-    .ensure_db_loaded(auth.org_id, db_id, budget)
+    .ensure_db_loaded(org_id, db_id, budget)
     .await
     .map_err(engine_diag)?;
 
   let db_meta = engine
     .catalog
     .kv
-    .get_database(auth.org_id, db_id, budget)
+    .get_database(org_id, db_id, budget)
     .await
     .map_err(store_diag)?;
   let (table_li, sub_name_li) = {
     let dir = engine.catalog.dir.borrow();
-    let table_li: Vec<(SchemaId, TableId, String)> = dir
-      .table_li(auth.org_id, db_id)
+    let table_li: Vec<(anydb_base::SchemaId, TableId, String)> = dir
+      .table_li(org_id, db_id)
       .map(|(table_name, embed)| {
         (
           embed.meta.schema_id,
@@ -173,16 +217,16 @@ pub(crate) async fn drop_database_by_id<B: KvStore + Clone + 'static>(
       })
       .collect();
     let sub_name_li: Vec<String> = dir
-      .subscription_li(auth.org_id, db_id)
+      .subscription_li(org_id, db_id)
       .map(|entry| entry.name.clone())
       .collect();
     (table_li, sub_name_li)
   };
   for sub_name in &sub_name_li {
-    engine.stop_subscription(auth.org_id, db_id, sub_name);
+    engine.stop_subscription(org_id, db_id, sub_name);
   }
   let db_auth = SessionIdentity {
-    db_id,
+    db_id: AnydbSpiTypeDatabaseId::new(db_id.get()),
     ..auth.clone()
   };
   for (schema_id, table_id, table_name) in &table_li {
@@ -191,7 +235,7 @@ pub(crate) async fn drop_database_by_id<B: KvStore + Clone + 'static>(
 
   catalog_store::delete_obj_acl(
     &engine.catalog.kv,
-    auth.org_id,
+    org_id,
     db_id,
     ObjAclKind::Database,
     db_id.get(),
@@ -199,12 +243,11 @@ pub(crate) async fn drop_database_by_id<B: KvStore + Clone + 'static>(
   )
   .await
   .map_err(engine_diag)?;
-  engine.catalog.acl.borrow_mut().drop_obj_acl(
-    auth.org_id,
-    db_id,
-    ObjAclKind::Database,
-    db_id.get(),
-  );
+  engine
+    .catalog
+    .acl
+    .borrow_mut()
+    .drop_obj_acl(org_id, db_id, ObjAclKind::Database, db_id.get());
   if let Some(meta) = db_meta.as_ref()
     && !meta.phys_extent_li.is_empty()
   {
@@ -212,21 +255,39 @@ pub(crate) async fn drop_database_by_id<B: KvStore + Clone + 'static>(
       .ddl_executor()
       .map_err(|err| engine_diag(err.into()))?;
     executor
-      .enqueue_phys_extent_li(auth.org_id, &meta.phys_extent_li, budget)
+      .enqueue_phys_extent_li(org_id, &meta.phys_extent_li, budget)
       .await
       .map_err(|err| engine_diag(err.into()))?;
   }
   let drop_ts = engine
     .catalog
     .kv
-    .delete_database_ts(auth.org_id, db_id, budget)
+    .delete_database_ts(org_id, db_id, budget)
     .await
-    .map_err(|err| engine_diag(err.into()))?;
-  retire_database_usage(engine, auth.org_id, db_id, drop_ts.0, budget).await?;
-  // A concurrent recreate may have advanced the existence fence across the
-  // delete await; its local objects must not be evicted by this older drop.
-  super::rollback::evict_dropped_db(engine, auth.org_id, db_id, drop_ts);
-  engine.invalidate_org_cache(auth.org_id);
+    .map_err(store_diag)?;
+  if let Ok(mut rel_txn) = engine
+    .rel_catalog()
+    .begin(
+      auth.tenant_id,
+      AnydbSpiTypeDatabaseId::new(0),
+      SchemaId::new(0),
+      DatabaseExtRow::TABLE,
+    )
+    .await
+  {
+    let _ = DatabaseExtRow::remove(
+      &mut rel_txn,
+      &DatabaseExtRowKey {
+        tenant_id: auth.tenant_id.get(),
+        database_id: db_id.get(),
+      },
+    )
+    .await;
+    let _ = rel_txn.commit().await;
+  }
+  retire_database_usage(engine, org_id, db_id, drop_ts.0, budget).await?;
+  super::rollback::evict_dropped_db(engine, org_id, db_id, drop_ts);
+  engine.invalidate_org_cache(org_id);
   Ok(())
 }
 
@@ -234,26 +295,28 @@ pub(crate) async fn drop_database_by_id<B: KvStore + Clone + 'static>(
 async fn drop_table_tree<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
-  schema_id: SchemaId,
+  schema_id: anydb_base::SchemaId,
   table_id: TableId,
   table_name: &str,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
+  let org_id = OrgId::new(auth.tenant_id.get());
   let mut child_route_li = Vec::new();
-  let mut stack = engine
-    .tier2
-    .partition_child_li(auth.org_id, auth.db_id, table_id);
+  let mut stack =
+    engine
+      .tier2
+      .partition_child_li(org_id, AnydbBaseDatabaseId::new(auth.db_id.get()), table_id);
   while let Some(route) = stack.pop() {
     let child_id = TableId::new(route.table_id);
     if engine
       .tier2
-      .is_partitioned(auth.org_id, auth.db_id, child_id)
+      .is_partitioned(org_id, AnydbBaseDatabaseId::new(auth.db_id.get()), child_id)
     {
-      stack.extend(
-        engine
-          .tier2
-          .partition_child_li(auth.org_id, auth.db_id, child_id),
-      );
+      stack.extend(engine.tier2.partition_child_li(
+        org_id,
+        AnydbBaseDatabaseId::new(auth.db_id.get()),
+        child_id,
+      ));
     }
     child_route_li.push(route);
   }
@@ -262,7 +325,11 @@ async fn drop_table_tree<B: KvStore + Clone + 'static>(
       .catalog
       .dir
       .borrow()
-      .table_by_id(auth.org_id, auth.db_id, TableId::new(route.table_id))
+      .table_by_id(
+        org_id,
+        AnydbBaseDatabaseId::new(auth.db_id.get()),
+        TableId::new(route.table_id),
+      )
       .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string()));
     if let Some((child_schema, child_name)) = child {
       let _ = drop_one_table_in_no_gc(engine, auth, child_schema, &child_name, budget).await?;
@@ -271,31 +338,30 @@ async fn drop_table_tree<B: KvStore + Clone + 'static>(
   let _ = drop_one_table_in_no_gc(engine, auth, schema_id, table_name, budget).await?;
   engine
     .tier2
-    .drop_partition_scheme(auth.org_id, auth.db_id, table_id);
-  engine
-    .tier2
-    .detach_partition_child_parent(auth.org_id, auth.db_id, table_id);
+    .drop_partition_scheme(org_id, AnydbBaseDatabaseId::new(auth.db_id.get()), table_id);
+  engine.tier2.detach_partition_child_parent(
+    org_id,
+    AnydbBaseDatabaseId::new(auth.db_id.get()),
+    table_id,
+  );
   Ok(())
 }
 
 /// Builds the cluster-superuser session identity used by retirement teardown.
 fn retire_session_identity(org_id: OrgId) -> SessionIdentity {
   SessionIdentity {
-    engine: EngineKind::Pg,
-    org_id,
-    org_name: LocalHipStr::from(""),
-    db_id: DatabaseId::new(0),
-    db_name: LocalHipStr::from(""),
-    role_id: RoleId::new(1),
-    user_id: None,
-    role_name: LocalHipStr::from(""),
-    scope: RoleScope::ClusterSuperuser,
+    engine_id: EngineId::PG,
+    tenant_id: TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT),
+    tenant_name: Box::from(""),
+    db_id: AnydbSpiTypeDatabaseId::new(0),
+    db_name: Box::from(""),
+    principal_id: RETIRE_PRINCIPAL_ID,
+    principal_name: Box::from(""),
     is_superuser: true,
+    is_system: true,
     can_replicate: false,
     require_tls: false,
-    org_ceiling: TimeoutCeiling::default(),
-    db_ceiling: TimeoutCeiling::default(),
-    role_ceiling: TimeoutCeiling::default(),
+    timeout_ceiling_ms: u64::MAX,
   }
 }
 
@@ -320,9 +386,6 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   }
 
   /// Drops one bounded batch of PostgreSQL tables and finalizes the database.
-  ///
-  /// The cursor stores the last dropped table id; returning `done = true`
-  /// means the catalog database row and remaining metadata were also removed.
   pub async fn cleanup_database_retire_batch(
     &self,
     org_id: OrgId,
@@ -345,9 +408,9 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       })?;
       u64::from_be_bytes(raw)
     };
-    let table_li: Vec<(SchemaId, TableId, String)> = {
+    let table_li: Vec<(anydb_base::SchemaId, TableId, String)> = {
       let dir = self.catalog.dir.borrow();
-      let mut table_li: Vec<(SchemaId, TableId, String)> = dir
+      let mut table_li: Vec<(anydb_base::SchemaId, TableId, String)> = dir
         .table_li(org_id, db_id)
         .filter(|(_, embed)| embed.meta.table_id.get() > cursor_id)
         .map(|(table_name, embed)| {
@@ -376,12 +439,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     Ok((Vec::new(), true))
   }
 
-  /// Finishes any PostgreSQL database teardown left by an interrupted
-  /// `DROP ORG`, driven by the org-destroy recovery hook.
-  ///
-  /// Each remaining database descriptor still present in the catalog is the
-  /// durable progress marker; dropping it is idempotent and resumes from the
-  /// last database that was not fully removed.
+  /// Finishes any PostgreSQL database teardown left by an interrupted `DROP ORG`.
   pub async fn recover_org_destroy(&self, org_id: OrgId, budget: TimeoutBudget) -> PgResult<()> {
     self
       .ensure_org_dbs_loaded(org_id, budget)
@@ -421,7 +479,7 @@ async fn retire_database_usage<B: KvStore + Clone + 'static>(
   let abort_source = AbortSource::new();
   let abort = abort_source.token();
   let ctx = UsageCtx {
-    target: UsageTarget::Engine(EngineKind::Pg),
+    target: UsageTarget::Engine(EngineId::PG),
     org_id,
     budget,
     abort: &abort,

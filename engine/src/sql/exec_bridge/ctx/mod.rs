@@ -7,9 +7,10 @@ use core::{
 use std::{env, fs, path::PathBuf, rc::Rc};
 
 use anydb_base::{MemTracker, core_mem_tracker_or_init, next_mem_query_id};
-use anydb_spi_kv::KvStore;
 use anydb_pg_sysview::{GucWrite, SequenceState};
 use anydb_plan::opt::ReorderReport;
+use anydb_spi_kv::KvStore;
+use anydb_store::KvRelTxn;
 
 use super::{
   prelude::*,
@@ -20,6 +21,7 @@ use crate::{
   engine::{EmbedCatalog, PendingKvStore, SequenceEvalGuard},
   pl_host::{EmbedRoutineHost, HostReq, RoutineTrampoline, SpiCache},
   sql::dml_host::{FkRefCache, HnswBuffer, MIN_WORK_MEM, run_dml_cte},
+  static_rel::StaticScanMap,
 };
 
 /// System-view host used by standalone routine evaluation.
@@ -31,6 +33,7 @@ pub(crate) type TransitionTableMap = HashMap<TableId, (TableMeta, Rc<SharedTrans
 
 /// Session GUC assignments staged by plugin and `set_config` calls.
 pub(crate) type GucUpdateLi = Rc<RefCell<Vec<GucWrite>>>;
+pub(crate) type StaticRelTxnHandle<B> = Rc<Mutex<Option<KvRelTxn<B>>>>;
 
 /// Shared execution inputs passed from the session into query compilation.
 pub(crate) struct BridgeCtx<'a, B: KvStore + Clone + 'static = PendingKvStore> {
@@ -44,6 +47,7 @@ pub(crate) struct BridgeCtx<'a, B: KvStore + Clone + 'static = PendingKvStore> {
   pub login_role_name: &'a str,
   pub bypass_rls: bool,
   pub txn: Rc<Mutex<SqlTxn<B>>>,
+  pub static_rel_txn: Option<StaticRelTxnHandle<B>>,
   pub overlay_empty: bool,
   /// Whether the statement runs inside a client `BEGIN` block.
   ///
@@ -117,13 +121,14 @@ impl<B: KvStore + Clone + 'static> BridgeCtx<'_, B> {
 mod plan;
 mod transition;
 
-pub(crate) use super::ctx_key::pushdown_index_range;
 pub(crate) use plan::{
   FlatStreamOut, compile_plan_rc_with_spi, execute_query_plan, execute_query_plan_rc,
   execute_query_plan_with_cte, execute_select_into_flat_or_rows, prepare_exec_host,
   split_plan_leaves,
 };
 pub(crate) use transition::transition_scan_exec;
+
+pub(crate) use super::ctx_key::pushdown_index_range;
 
 /// Returns the default spill directory for executor operators, creating it once per core.
 pub(crate) fn exec_spill_dir() -> PathBuf {
@@ -166,6 +171,8 @@ pub(super) struct PlanCompileCfg<B: KvStore + Clone + 'static = PendingKvStore> 
   pub(super) reorder_report: Option<Rc<ReorderReport>>,
   /// Preloaded `SYS_STATS` snapshot shared with secondary-index selection.
   pub(super) stats: Option<Rc<stats::LoadedStats>>,
+  /// Preloaded native `anydb.*` static control-plane table scans.
+  pub(super) static_scans: Option<Rc<StaticScanMap>>,
 }
 
 /// One executor pull result.

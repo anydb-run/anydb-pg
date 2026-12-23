@@ -1,10 +1,9 @@
 //! Transaction-scoped plugin undo log shared by the extension registry and the
 //! per-database embedding state.
 
-use anydb_base::{SchemaId, SqlType, TimeoutBudget};
-use anydb_engine_spi::PluginScope;
+use anydb_base::{DatabaseId, OrgId, SchemaId, SqlType, TimeoutBudget};
+use anydb_plugin_core::{PluginDelta, PluginScope, PluginUndoOp};
 use anydb_spi_kv::KvStore;
-use anydb_plugin_spi::{PluginDelta, PluginUndoOp};
 
 use crate::{
   engine::EngineCtx,
@@ -104,7 +103,10 @@ pub(crate) fn apply_db_undo_op(host: &EmbedPluginHost, op: &DbUndoOp) {
       prev,
       next: _,
     } => {
-      let (org_id, db_id) = (scope.org_id, scope.db_id);
+      let (org_id, db_id) = (
+        OrgId::new(scope.tenant_id.get()),
+        DatabaseId::new(scope.db_id.get()),
+      );
       match prev {
         Some((schema_id, object_id, record)) => {
           host.record_ext_meta(org_id, db_id, name, *schema_id, *object_id);
@@ -122,7 +124,10 @@ pub(crate) fn apply_db_undo_op(host: &EmbedPluginHost, op: &DbUndoOp) {
       prev,
       next: _,
     } => {
-      let (org_id, db_id) = (scope.org_id, scope.db_id);
+      let (org_id, db_id) = (
+        OrgId::new(scope.tenant_id.get()),
+        DatabaseId::new(scope.db_id.get()),
+      );
       match prev {
         Some((schema_id, object_id)) => {
           host.record_c_func_meta(org_id, db_id, name, *schema_id, *object_id);

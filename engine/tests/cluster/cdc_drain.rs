@@ -3,16 +3,17 @@
 use core::{cell::RefCell, error};
 use std::{collections::VecDeque, rc::Rc};
 
-use anydb_base::{KeyspaceCodec, KeyspaceSlot, OrgId, Tso};
+use anydb_base::{OrgId, Tso};
 use anydb_cdc::{CdcChange, CdcChangeBatch, PipelineCfg};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::KvStore;
-use anydb_org::org_key;
-use anydb_pg_engine::{AnyDbBuilder, AnyDbInstance};
-use anydb_runtime::{
-  AnyDbConfig,
-  runtime::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
+use anydb_pg_engine::{
+  AnyDbBuilder, AnyDbConfig, AnyDbInstance,
+  cdc_feed::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
 };
+use anydb_rel_sys::{TenantRow, TenantRowKey};
+use anydb_spi_kv::KvStore;
+use anydb_spi_rel::{RelKey, RelRow};
+use anydb_spi_type::{KeyspaceCodec, KeyspaceSlot};
 use hio_sync::Notify;
 
 use crate::{cdc::rt, support};
@@ -42,7 +43,7 @@ impl<B: KvStore + Clone + 'static> CdcOpen<B> for BurstFeed {
     _store: &B,
     _keyspace: &KeyspaceCodec,
     _cfg: PipelineCfg,
-  ) -> anydb_runtime::Result<RuntimeCdcFeed<Self>> {
+  ) -> anydb_pg_engine::Result<RuntimeCdcFeed<Self>> {
     Ok(RuntimeCdcFeed::new(Self))
   }
 
@@ -51,10 +52,24 @@ impl<B: KvStore + Clone + 'static> CdcOpen<B> for BurstFeed {
     _keyspace: &KeyspaceCodec,
     _cfg: PipelineCfg,
     wake: Rc<Notify>,
-  ) -> anydb_runtime::Result<RuntimeCdcFeed<Self>> {
+  ) -> anydb_pg_engine::Result<RuntimeCdcFeed<Self>> {
     OPENED_WAKE.with(|wake_li| wake_li.borrow_mut().push(wake));
     Ok(RuntimeCdcFeed::new(Self))
   }
+}
+
+fn tenant_put_key(org: u64) -> Vec<u8> {
+  let key = TenantRowKey { tenant_id: org };
+  let shard = key.shard_key();
+  let handle = key.to_handle();
+  let mut out = Vec::with_capacity(2 + shard.len() + 9 + handle.len());
+  out.push(b's');
+  out.push(u8::try_from(shard.len()).unwrap_or(0));
+  out.extend_from_slice(shard.as_slice());
+  out.extend_from_slice(&TenantRow::TABLE.get().to_be_bytes());
+  out.push(b'r');
+  out.extend_from_slice(&handle);
+  out
 }
 
 fn org_batch(org: u64, ts: Tso) -> CdcChangeBatch {
@@ -62,7 +77,7 @@ fn org_batch(org: u64, ts: Tso) -> CdcChangeBatch {
     slot: KeyspaceSlot::Sys,
     resolved_ts: ts,
     change_li: vec![CdcChange::put(
-      org_key(OrgId::new(org)),
+      tenant_put_key(org),
       vec![b'x'],
       Tso::ZERO,
       ts,

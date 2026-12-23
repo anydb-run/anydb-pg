@@ -25,7 +25,7 @@ memchr.workspace = true
 pbkdf2.workspace = true
 anydb_base.workspace = true
 anydb_int.workspace = true
-anydb_engine_spi = { workspace = true, default-features = false }
+anydb_spi_tenant.workspace = true
 anydb_pg_err.workspace = true
 hio_sync.workspace = true
 phf = { workspace = true, features = ["macros"] }
@@ -37,7 +37,7 @@ uuid.workspace = true
 zerocopy.workspace = true
 zmij.workspace = true
 pg_numeric_wire = "0.1.0"
-pg_bytea = "0.1.1"
+pg_bytea.workspace = true
 
 [dev-dependencies]
 ctor.workspace = true

@@ -1,12 +1,15 @@
 //! DDL privilege checks for database/schema `CREATE`, schema ownership, and type `USAGE`.
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId};
-use anydb_spi_kv::KvStore;
+use anydb_base::{DatabaseId, OrgId, RoleId};
 use anydb_plan::resolve_role_member;
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::CapMask;
+use anydb_tenant::CAP_TENANT_ADMIN;
 
 use super::prelude::*;
 use crate::{
   auth::role_member_pair_li,
+  engine,
   engine::{ObjAclKind, PRIV_DB_CREATE, PRIV_SCHEMA_CREATE, PRIV_TYPE_USAGE, PUBLIC_ROLE_ID},
 };
 
@@ -42,16 +45,17 @@ pub(super) async fn caller_effective_role_id_li<B: KvStore + Clone + 'static>(
   auth: &SessionIdentity,
   budget: TimeoutBudget,
 ) -> Vec<RoleId> {
-  let mut out = vec![auth.role_id];
-  if auth.is_superuser {
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let role_id = RoleId::new(auth.principal_id.get());
+  let mut out = vec![role_id];
+  if auth.is_superuser || auth.is_system {
     return out;
   }
-  if let Ok(snapshot) = engine.org_snapshot(auth.org_id, budget).await {
+  if let Ok(snapshot) = engine.org_snapshot(org_id, budget).await {
     let pair_li = role_member_pair_li(&snapshot);
     for role in &snapshot.role_li {
-      if role.engine == EngineKind::Pg
-        && role.role_id != auth.role_id
-        && resolve_role_member(pair_li, auth.role_name.as_str(), role.name.as_str())
+      if role.role_id != role_id
+        && resolve_role_member(pair_li, auth.principal_name.as_ref(), role.name.as_str())
       {
         out.push(role.role_id);
       }
@@ -66,20 +70,30 @@ pub(super) async fn require_db_create<B: KvStore + Clone + 'static>(
   auth: &SessionIdentity,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  if auth.is_superuser || auth.scope != RoleScope::DatabaseScoped {
+  if auth.is_superuser || auth.is_system {
     return Ok(());
   }
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let role_id = RoleId::new(auth.principal_id.get());
+  if let Ok(snapshot) = engine.org_snapshot(org_id, budget).await
+    && snapshot
+      .pg_role_of(role_id)
+      .is_some_and(|r| r.cap_mask.contains(CapMask::from_raw(CAP_TENANT_ADMIN)))
+  {
+    return Ok(());
+  }
+  let db_id = DatabaseId::new(auth.db_id.get());
   let caller_li = caller_effective_role_id_li(engine, auth, budget).await;
   let db_owner = engine
     .catalog
     .dir
     .borrow()
-    .database_meta(auth.org_id, auth.db_id)
+    .database_meta(org_id, db_id)
     .map_or(RoleId::new(0), |meta| meta.owner_role_id);
   if caller_li.contains(&db_owner) {
     return Ok(());
   }
-  if !engine.db_acl_strict(auth.org_id, auth.db_id) {
+  if !engine.db_acl_strict(org_id, db_id) {
     return Err(pg_error(
       SQLSTATE_INSUFFICIENT_PRIVILEGE,
       format!("permission denied for database \"{}\"", auth.db_name),
@@ -87,20 +101,14 @@ pub(super) async fn require_db_create<B: KvStore + Clone + 'static>(
   }
   let acl = engine.catalog.acl.borrow();
   let mut bits = acl.obj_priv_bits(
-    auth.org_id,
-    auth.db_id,
+    org_id,
+    db_id,
     ObjAclKind::Database,
-    auth.db_id.get(),
+    db_id.get(),
     PUBLIC_ROLE_ID,
   );
   for rid in caller_li {
-    bits |= acl.obj_priv_bits(
-      auth.org_id,
-      auth.db_id,
-      ObjAclKind::Database,
-      auth.db_id.get(),
-      rid,
-    );
+    bits |= acl.obj_priv_bits(org_id, db_id, ObjAclKind::Database, db_id.get(), rid);
   }
   if bits & PRIV_DB_CREATE != 0 {
     return Ok(());
@@ -151,7 +159,11 @@ pub(super) async fn require_schema_owner_strict<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .schema_by_id(auth.org_id, auth.db_id, schema_id)
+    .schema_by_id(
+      engine::OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+    )
     .cloned();
   let Some(schema) = schema else {
     return Ok(());
@@ -173,11 +185,13 @@ async fn require_schema_create_inner<B: KvStore + Clone + 'static>(
   allow_public_db_owner: bool,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
+  let org_id = engine::OrgId::new(auth.tenant_id.get());
+  let db_id = DatabaseId::new(auth.db_id.get());
   let schema = engine
     .catalog
     .dir
     .borrow()
-    .schema_by_id(auth.org_id, auth.db_id, schema_id)
+    .schema_by_id(org_id, db_id, schema_id)
     .cloned();
   let Some(schema) = schema else {
     return Ok(());
@@ -190,37 +204,31 @@ async fn require_schema_create_inner<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .database_meta(auth.org_id, auth.db_id)
+    .database_meta(org_id, db_id)
     .map_or(RoleId::new(0), |meta| meta.owner_role_id);
   let acl = engine.catalog.acl.borrow();
   if allow_public_db_owner
     && schema.name.as_str() == "public"
-    && !acl.has_obj_acl(auth.org_id, auth.db_id, ObjAclKind::Schema, schema_id.get())
+    && !acl.has_obj_acl(org_id, db_id, ObjAclKind::Schema, schema_id.get())
     && caller_li.contains(&db_owner)
   {
     return Ok(());
   }
-  if !engine.db_acl_strict(auth.org_id, auth.db_id) {
+  if !engine.db_acl_strict(org_id, db_id) {
     return Err(pg_error(
       SQLSTATE_INSUFFICIENT_PRIVILEGE,
       format!("permission denied for schema {}", schema.name),
     ));
   }
   let mut bits = acl.obj_priv_bits(
-    auth.org_id,
-    auth.db_id,
+    org_id,
+    db_id,
     ObjAclKind::Schema,
     schema_id.get(),
     PUBLIC_ROLE_ID,
   );
   for rid in caller_li {
-    bits |= acl.obj_priv_bits(
-      auth.org_id,
-      auth.db_id,
-      ObjAclKind::Schema,
-      schema_id.get(),
-      rid,
-    );
+    bits |= acl.obj_priv_bits(org_id, db_id, ObjAclKind::Schema, schema_id.get(), rid);
   }
   if bits & PRIV_SCHEMA_CREATE != 0 {
     return Ok(());
@@ -241,11 +249,13 @@ pub(super) async fn require_type_usage_acl<B: KvStore + Clone + 'static>(
   if auth.is_superuser {
     return Ok(());
   }
+  let org_id = engine::OrgId::new(auth.tenant_id.get());
+  let db_id = DatabaseId::new(auth.db_id.get());
   let meta = engine
     .catalog
     .dir
     .borrow()
-    .enum_li(auth.org_id, auth.db_id)
+    .enum_li(org_id, db_id)
     .find(|item| item.pg_oid == enum_oid)
     .cloned();
   let Some(meta) = meta else {
@@ -255,8 +265,8 @@ pub(super) async fn require_type_usage_acl<B: KvStore + Clone + 'static>(
   let caller_li = caller_effective_role_id_li(engine, auth, budget).await;
   if effective_obj_owner(
     engine,
-    auth.org_id,
-    auth.db_id,
+    org_id,
+    db_id,
     ObjAclKind::Type,
     obj_id,
     meta.schema_id,
@@ -265,25 +275,25 @@ pub(super) async fn require_type_usage_acl<B: KvStore + Clone + 'static>(
   {
     return Ok(());
   }
-  if !engine.db_acl_strict(auth.org_id, auth.db_id) {
+  if !engine.db_acl_strict(org_id, db_id) {
     return Err(pg_error(
       SQLSTATE_INSUFFICIENT_PRIVILEGE,
       format!("permission denied for type {}", meta.name),
     ));
   }
   let acl = engine.catalog.acl.borrow();
-  if !acl.has_obj_acl(auth.org_id, auth.db_id, ObjAclKind::Type, obj_id) {
+  if !acl.has_obj_acl(org_id, db_id, ObjAclKind::Type, obj_id) {
     return Ok(());
   }
-  let mut bits = acl.obj_priv_bits(
-    auth.org_id,
-    auth.db_id,
-    ObjAclKind::Type,
-    obj_id,
-    PUBLIC_ROLE_ID,
-  );
+  let mut bits = acl.obj_priv_bits(org_id, db_id, ObjAclKind::Type, obj_id, PUBLIC_ROLE_ID);
   for rid in caller_li {
-    bits |= acl.obj_priv_bits(auth.org_id, auth.db_id, ObjAclKind::Type, obj_id, rid);
+    bits |= acl.obj_priv_bits(
+      engine::OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      ObjAclKind::Type,
+      obj_id,
+      rid,
+    );
   }
   if bits & PRIV_TYPE_USAGE != 0 {
     return Ok(());

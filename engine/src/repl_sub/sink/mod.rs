@@ -13,6 +13,7 @@ use crate::sql::dml_host::{HnswBuffer, ReplTriggerRunner};
 mod apply;
 mod lock;
 mod pending;
+mod resolve;
 mod row;
 mod sync;
 mod txn;

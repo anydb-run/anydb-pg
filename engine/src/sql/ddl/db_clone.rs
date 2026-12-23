@@ -1,9 +1,12 @@
 //! Template database cloning for `CREATE DATABASE ... TEMPLATE ...`.
 
+use std::time::Instant;
+
 use anydb_autoid::{AutoIdKey, AutoIdKind};
-use anydb_base::{DatabaseId, EngineKind, IndexId, OrgId, TableId};
+use anydb_base::{DatabaseId, IndexId, OrgId, TableId};
 use anydb_catalog::{autoid_key, tso_to_hlc_u64};
 use anydb_spi_kv::KvStore;
+use anydb_spi_type::{DatabaseId as AnydbSpiTypeDatabaseId, PrincipalId};
 use ihash::{HashMap, HashMapExt};
 
 use super::{
@@ -14,7 +17,8 @@ use super::{
   routine::persist_routine_obj,
 };
 use crate::{
-  engine::{SequenceEntry, auto_id_key_for_column, normalize_db_name},
+  engine,
+  engine::{PgRoleRecord, SequenceEntry, auto_id_key_for_column, normalize_db_name},
   sql::{dml_host::scan::scan_table_all, exec_bridge::row_handle_for_insert},
   tier2::copy_acl,
 };
@@ -29,10 +33,10 @@ pub(super) async fn clone_database_from_template<B: KvStore + Clone + 'static>(
   dst_owner_role_id: RoleId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let org_id = auth.org_id;
+  let org_id = engine::OrgId::new(auth.tenant_id.get());
   let dst_auth = SessionIdentity {
-    db_id: dst_db_id,
-    role_id: dst_owner_role_id,
+    db_id: AnydbSpiTypeDatabaseId::new(dst_db_id.get()),
+    principal_id: PrincipalId::new(dst_owner_role_id.get()).unwrap_or(auth.principal_id),
     ..auth.clone()
   };
 
@@ -300,7 +304,7 @@ async fn read_autoid_watermark<B: KvStore + Clone + 'static>(
     .batch_get(
       &[raw_key.as_slice()],
       Some(tso_to_hlc_u64(ts)),
-      budget.effective_deadline(),
+      budget.effective_deadline_ms(Instant::now()),
     )
     .await
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
@@ -730,19 +734,17 @@ pub(super) async fn resolve_database_id<B: KvStore + Clone + 'static>(
   Ok(None)
 }
 
-/// Ensures `org_store` has a role record using the engine kind constant.
+/// Resolves a role record by name inside `org_id`.
 pub(super) async fn resolve_role_by_name<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   name: &str,
   budget: TimeoutBudget,
-) -> PgResult<anydb_org::OrgRole> {
+) -> PgResult<PgRoleRecord> {
   engine
-    .org_store()
-    .map_err(engine_diag)?
-    .get_role_by_name(org_id, EngineKind::Pg, name, budget)
+    .get_role_by_name(org_id, name, budget)
     .await
-    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?
+    .map_err(engine_diag)?
     .ok_or_else(|| {
       PgDiag::new(
         SQLSTATE_UNDEFINED_OBJECT,

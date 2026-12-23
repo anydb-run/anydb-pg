@@ -8,7 +8,9 @@
 //! commit it with `WriteCond::IfAbsent`. The caller finalises the task with the
 //! returned commit timestamp, exactly like `anydb_ddl`.
 
-use anydb_base::{EngineKind, KeyspaceCodec, KeyspaceSlot, TimeoutBudget};
+use std::time::Instant;
+
+use anydb_base::TimeoutBudget;
 use anydb_catalog::{
   Catalog, CatalogMutation, CatalogNameKind, Error as AnydbCatalogError, ObjHeader, SchemaDiffKind,
   SchemaPublishReq, SchemaVerState, TableExtList, TableKey, TableMeta, commit_txn_mutations,
@@ -17,7 +19,9 @@ use anydb_catalog::{
 };
 use anydb_ddl::GcTask;
 use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
-use anydb_runtime::{Error, Result};
+use anydb_spi_type::{EngineId, KeyspaceCodec, KeyspaceSlot};
+
+use crate::{Error, Result};
 
 /// Maximum retries when `put_table_with_gc` contends on `SYS_SCHEMA_VER`.
 const SCHEMA_CAS_RETRY_CNT: u32 = 4;
@@ -76,7 +80,7 @@ pub(crate) async fn put_table_with_gc<B: KvStore + Clone + 'static>(
   } else {
     1
   };
-  let deadline = budget.effective_deadline();
+  let deadline = budget.effective_deadline_ms(Instant::now());
 
   for attempt in 0..max_attempts {
     let txn = backend.begin(deadline).await?;
@@ -243,7 +247,7 @@ pub(super) fn push_open_task(
   keyspace: &KeyspaceCodec,
   task: &mut GcTask,
 ) -> Result<()> {
-  task.stamp_keyspace(keyspace, KeyspaceSlot::Engine(EngineKind::Pg));
+  task.stamp_keyspace(keyspace, KeyspaceSlot::Engine(EngineId::PG));
   let key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
   mutation_li.push(CatalogMutation::put(&key, &task.encode()?).with_cond(WriteCond::IfAbsent));
   Ok(())

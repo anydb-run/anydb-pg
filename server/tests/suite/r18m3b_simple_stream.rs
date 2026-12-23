@@ -4,13 +4,13 @@ use core::cell::Cell;
 use std::{borrow::Cow, rc::Rc};
 
 use anydb_base::{Oid, SQLSTATE_OUT_OF_MEMORY, SqlType, TimeoutBudget, TimeoutCfg, Tso};
-use anydb_engine_spi::SessionIdentity;
 use anydb_pg_proto::{
   BindReq, CopyOutStep, DataRowFieldList, ExecOutput, FeMessage, FieldDescription, FormatCode,
   GucDelta, NotificationItem, PgResult, SimpleStreamChunk, SimpleStreamStart, SqlSessionSpi,
   StmtDescription, TransactionStatus, pg_error,
 };
 use anydb_pg_server::{Incoming, Server, SessionOpenSpi};
+use anydb_spi_tenant::SessionIdentity;
 use hio_sync::{AbortSource, AbortToken};
 use support::{
   PASSWORD, USER,

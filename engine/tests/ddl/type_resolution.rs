@@ -5,14 +5,14 @@
 use std::error;
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, SqlType, TimeoutBudget};
-use anydb_engine_spi::PluginScope;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx,
   plugin_host::{EmbedPluginHost, PersistedCFunc, PersistedExtension},
 };
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_plugin_spi::PluginRegistry;
+use anydb_plugin_core::{PluginRegistry, PluginScope};
+use anydb_spi_type::{DatabaseId as AnydbSpiTypeDatabaseId, TenantId};
 use ddl::new_session;
 use ddl_error::run_err;
 use hio::MockRuntime;
@@ -299,7 +299,10 @@ fn plugin_restore_failure_clears_the_half_registered_scope() -> TestResult {
   let host = EmbedPluginHost::new();
   let mut registry = PluginRegistry::new();
   let (org_id, db_id) = (OrgId::new(7), DatabaseId::new(8));
-  let scope = PluginScope::new(org_id, db_id);
+  let scope = PluginScope::new(
+    TenantId::new(7).expect("tenant"),
+    AnydbSpiTypeDatabaseId::new(8),
+  );
   let ext = PersistedExtension {
     name: String::from("ghost_ext"),
     schema: String::from("public"),

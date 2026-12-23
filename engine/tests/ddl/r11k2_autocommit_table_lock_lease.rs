@@ -9,7 +9,7 @@ use anydb_catalog::{Catalog, MeshLockWake, NodeLease};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::{BlockingHandle, MockRuntime, spawn_blocking};
 use hio_chan::{MRx, MTx, Rx, mpmc, mpsc};
 use hio_exec::sleep;

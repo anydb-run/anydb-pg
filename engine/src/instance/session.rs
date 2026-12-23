@@ -4,10 +4,10 @@ use core::{marker::PhantomData, result::Result as CoreResult};
 use std::{rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, EffectiveTimeout, OrgId, RoleId, TimeoutCfg, Tso};
-use anydb_engine_spi::SessionIdentity;
-use anydb_spi_kv::KvStore;
 use anydb_pg_proto::{CopyOutStep, ExecOutput, PgResult, SqlSessionSpi, TransactionStatus};
 use anydb_plan::rls::Cmd as RlsCmd;
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::SessionIdentity;
 use hio_sync::AbortSource;
 
 use crate::{
@@ -104,19 +104,19 @@ impl<B: KvStore + Clone + 'static> SessionHandle<B> {
   /// Org currently selected.
   #[inline]
   pub const fn org_id(&self) -> OrgId {
-    self.session.auth().org_id
+    OrgId::new(self.session.auth().tenant_id.get())
   }
 
   /// Database currently selected.
   #[inline]
   pub const fn database_id(&self) -> DatabaseId {
-    self.session.auth().db_id
+    DatabaseId::new(self.session.auth().db_id.get())
   }
 
   /// Role currently selected.
   #[inline]
   pub const fn role_id(&self) -> RoleId {
-    self.session.auth().role_id
+    RoleId::new(self.session.auth().principal_id.get())
   }
 
   /// Notifications delivered to this session by `NOTIFY`.

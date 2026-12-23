@@ -1,9 +1,9 @@
 //! Row-level change projection into `pgoutput` insert, update and delete
 //! messages.
 
-use anydb_base::KeyspaceId;
 use anydb_catalog::{ReplicaIdentity, TableMeta};
 use anydb_pg_proto::{OldTuple, PgOutputMsg};
+use anydb_spi_type::KeyspaceId;
 use anydb_store::decode_row;
 use anydb_tuple::RowKeyAad;
 

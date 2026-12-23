@@ -1,3 +1,5 @@
+use hio::Runtime;
+
 use super::*;
 
 async fn rows(
@@ -500,7 +502,7 @@ fn fetch_with_ties_works_on_point_index_and_parameterized_paths() -> TestResult 
 
 #[test]
 fn fetch_with_ties_spills_under_tiny_work_mem() -> TestResult {
-  let rt = hio::Runtime::new()?;
+  let rt = Runtime::new()?;
   rt.block_on(async {
     let cfg = AnyDbConfig {
       work_mem: 1024,

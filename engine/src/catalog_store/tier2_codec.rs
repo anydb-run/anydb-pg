@@ -13,7 +13,7 @@ use anydb_plan::{
   ForeignKey, PolicyMeta,
   rls::{RlsExpr, RlsPolicy, RlsPred},
 };
-use anydb_runtime::Result;
+use crate::Result;
 use anydb_sql_ir::PolicyCommand;
 use hipstr::LocalHipStr;
 

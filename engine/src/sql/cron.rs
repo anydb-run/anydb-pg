@@ -1,42 +1,34 @@
 //! `pg_cron`-compatible SQL functions (`cron.schedule`, `cron.schedule_in_database`,
-//! `cron.unschedule`) and tenant-scoped `cron.job` / `cron.job_run_details` loaders.
+//! `cron.unschedule`) backed natively by R03 `anydb.cron_job` and `anydb.cron_run`.
 
-use anydb_base::{OwnedDatum, TimeoutBudget, now_us};
-use anydb_spi_cron::{CronAction, parse_action};
-use anydb_spi_kv::KvStore;
-use anydb_pg_err::SQLSTATE_INVALID_PARAMETER_VALUE;
+use std::borrow::Cow;
+
+use anydb_base::{DatabaseId, TimeoutBudget, now_us};
+use anydb_cron_sched::KvCronStore;
+use anydb_pg_err::{SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE};
 use anydb_pg_parser::{Expr, Literal, Node, Parsed, SetExpr, Stmt};
 use anydb_pg_proto::{PgResult, pg_error};
-use anydb_store::{SqlTxn, SqlTxnCfg};
+use anydb_rel_sys::{CRON_RUN_FAILED, CRON_RUN_SCHEMA, CRON_RUN_SUCCEEDED, CronRunRow};
+use anydb_spi_cron::{CronJobMeta, CronStore, parse_action};
+use anydb_spi_kv::KvStore;
+use anydb_spi_rel::{ColumnMeta, IndexMeta, RelStaticTable, RelTxn, TableMeta, TableSchema};
+use anydb_spi_tenant::sys_table_id;
+use anydb_spi_type::{
+  DatabaseId as SpiDatabaseId, JobId, OrgId as SpiOrgId, SchemaId as SpiSchemaId, SchemaVer,
+  TenantId,
+};
+use anydb_store::KvRelEngine;
 use cron_tick::CronExpr;
-use serde::{Deserialize, Serialize};
 
 use super::{EmbedSqlSession, pinned, store_diag};
+use crate::engine::OrgId;
 
-const CRON_JOB_PREFIX: &str = "cron/job/";
-const CRON_RUN_PREFIX: &str = "cron/run/";
-const DEFAULT_NODE: &str = "localhost";
-const DEFAULT_PORT: i32 = 5432;
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-pub struct StoredCronJob {
-  pub job_id: u64,
-  pub org_id: u64,
-  pub db_name: String,
-  pub username: String,
-  pub name: String,
-  pub schedule: String,
-  pub command: String,
-  pub is_worker: bool,
-  pub active: bool,
-  pub next_fire_sec: i64,
-}
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
+/// Execution history record written into `anydb.cron_run` (table ID 21).
+#[derive(Debug, Clone)]
 pub struct StoredCronRun {
   pub job_id: u64,
   pub run_id: u64,
-  pub org_id: u64,
+  pub tenant_id: u64,
   pub job_pid: i32,
   pub db_name: String,
   pub username: String,
@@ -47,116 +39,99 @@ pub struct StoredCronRun {
   pub end_time: i64,
 }
 
-fn job_org_prefix(org_id: u64) -> Vec<u8> {
-  format!("{CRON_JOB_PREFIX}{org_id:020}/").into_bytes()
+fn schema_to_table_meta(schema: &TableSchema) -> TableMeta {
+  let column_li = schema
+    .col_li
+    .iter()
+    .map(|col| {
+      let mut meta = ColumnMeta::new(col.col_id, Cow::Borrowed(col.name), col.ty);
+      meta.not_null = col.not_null;
+      meta
+    })
+    .collect();
+  let index_li = schema
+    .index_li
+    .iter()
+    .map(|idx| {
+      IndexMeta::new(idx.index_id, idx.name, idx.key_col_li.to_vec()).with_unique(idx.unique)
+    })
+    .collect();
+  TableMeta {
+    org_id: SpiOrgId::new(0),
+    db_id: SpiDatabaseId::new(0),
+    schema_id: SpiSchemaId::new(0),
+    table_id: schema.table_id,
+    name: schema.name.to_owned(),
+    kind: schema.kind,
+    version: SchemaVer::new(1),
+    handle: schema.handle.to_handle_layout(),
+    shard_by: schema.shard_by.to_vec(),
+    colocation_group: None,
+    column_li,
+    index_li,
+    partition: None,
+    rls: false,
+    force_rls: false,
+  }
 }
 
-fn job_org_end(org_id: u64) -> Vec<u8> {
-  format!("{CRON_JOB_PREFIX}{:020}/", org_id.saturating_add(1)).into_bytes()
-}
-
-fn job_key(org_id: u64, job_id: u64) -> Vec<u8> {
-  format!("{CRON_JOB_PREFIX}{org_id:020}/{job_id:020}").into_bytes()
-}
-
-fn run_org_prefix(org_id: u64) -> Vec<u8> {
-  format!("{CRON_RUN_PREFIX}{org_id:020}/").into_bytes()
-}
-
-fn run_org_end(org_id: u64) -> Vec<u8> {
-  format!("{CRON_RUN_PREFIX}{:020}/", org_id.saturating_add(1)).into_bytes()
-}
-
-fn run_key(org_id: u64, job_id: u64, run_id: u64) -> Vec<u8> {
-  format!("{CRON_RUN_PREFIX}{org_id:020}/{job_id:020}/{run_id:020}").into_bytes()
-}
-
-/// Persists a `cron.job_run_details` history record for `org_id`.
+/// Persists a `cron.job_run_details` history record into `anydb.cron_run` scoped to `tenant_id`.
 pub async fn record_cron_run<B: KvStore + Clone + 'static>(
   backend: B,
   run: &StoredCronRun,
-  budget: TimeoutBudget,
+  _budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let key = run_key(run.org_id, run.job_id, run.run_id);
-  let val =
-    sonic_rs::to_vec(run).map_err(|e| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, e.to_string()))?;
-  let mut txn = SqlTxn::begin(backend, SqlTxnCfg::new().with_budget(budget))
+  let Some(job_id) = JobId::new(run.job_id) else {
+    return Err(pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "cron job_id must be positive",
+    ));
+  };
+  let Some(tenant_id) = TenantId::new(run.tenant_id) else {
+    return Err(pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "cron tenant_id must be positive",
+    ));
+  };
+  let ok = run.status.eq_ignore_ascii_case("succeeded");
+  let state = if ok {
+    CRON_RUN_SUCCEEDED
+  } else {
+    CRON_RUN_FAILED
+  };
+  let rel = KvRelEngine::new(backend);
+  rel.register_static_table(&CRON_RUN_SCHEMA);
+  rel.register_table(schema_to_table_meta(&CRON_RUN_SCHEMA));
+  let mut txn = rel
+    .begin(
+      tenant_id,
+      SpiDatabaseId::new(0),
+      SpiSchemaId::new(0),
+      sys_table_id::CRON_RUN,
+    )
     .await
-    .map_err(store_diag)?;
-  txn.put(&key, &val).map_err(store_diag)?;
-  txn.commit().await.map_err(store_diag)?;
-  Ok(())
-}
-
-/// Loads `cron.job` rows strictly scoped to `org_id`.
-pub(super) async fn load_job_row_li<B: KvStore + Clone + 'static>(
-  backend: B,
-  org_id: u64,
-  budget: TimeoutBudget,
-) -> PgResult<Vec<Vec<OwnedDatum>>> {
-  let mut txn = SqlTxn::begin(backend, SqlTxnCfg::new().with_budget(budget))
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+  let row = CronRunRow {
+    job_id: job_id.get(),
+    fire_sec: i64::try_from(run.run_id).unwrap_or(run.start_time / 1_000_000),
+    tenant_id: tenant_id.get(),
+    node_id: 0,
+    state,
+    claim_gen: 1,
+    lease_until_ms: 0,
+    attempt: 1,
+    finished_sec: run.end_time / 1_000_000,
+    ok,
+    err_msg: run.return_message.clone(),
+  };
+  CronRunRow::put(&mut txn, &row)
     .await
-    .map_err(store_diag)?;
-  let raw_li = txn
-    .scan(&job_org_prefix(org_id), &job_org_end(org_id), 1024)
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+  txn
+    .commit()
     .await
-    .map_err(store_diag)?;
-  txn.rollback().await.map_err(store_diag)?;
-  let mut out = Vec::with_capacity(raw_li.len());
-  for (_, val) in raw_li {
-    let Ok(job) = sonic_rs::from_slice::<StoredCronJob>(&val) else {
-      continue;
-    };
-    out.push(vec![
-      OwnedDatum::Int8(job.job_id as i64),
-      OwnedDatum::Text(job.schedule.into()),
-      OwnedDatum::Text(job.command.into()),
-      OwnedDatum::Text(DEFAULT_NODE.into()),
-      OwnedDatum::Int4(DEFAULT_PORT),
-      OwnedDatum::Text(job.db_name.into()),
-      OwnedDatum::Text(job.username.into()),
-      OwnedDatum::Bool(job.active),
-      OwnedDatum::Text(job.name.into()),
-    ]);
-  }
-  Ok(out)
-}
-
-/// Loads `cron.job_run_details` rows strictly scoped to `org_id`.
-pub(super) async fn load_run_row_li<B: KvStore + Clone + 'static>(
-  backend: B,
-  org_id: u64,
-  budget: TimeoutBudget,
-) -> PgResult<Vec<Vec<OwnedDatum>>> {
-  let mut txn = SqlTxn::begin(backend, SqlTxnCfg::new().with_budget(budget))
-    .await
-    .map_err(store_diag)?;
-  let raw_li = txn
-    .scan(&run_org_prefix(org_id), &run_org_end(org_id), 1024)
-    .await
-    .map_err(store_diag)?;
-  txn.rollback().await.map_err(store_diag)?;
-  let mut out = Vec::with_capacity(raw_li.len());
-  for (_, val) in raw_li {
-    let Ok(rec) = sonic_rs::from_slice::<StoredCronRun>(&val) else {
-      continue;
-    };
-    out.push(vec![
-      OwnedDatum::Int8(rec.job_id as i64),
-      OwnedDatum::Int8(rec.run_id as i64),
-      OwnedDatum::Int4(rec.job_pid),
-      OwnedDatum::Text(rec.db_name.into()),
-      OwnedDatum::Text(rec.username.into()),
-      OwnedDatum::Text(rec.command.into()),
-      OwnedDatum::Text(rec.status.into()),
-      rec
-        .return_message
-        .map_or(OwnedDatum::Null, |m| OwnedDatum::Text(m.into())),
-      OwnedDatum::Int8(rec.start_time),
-      OwnedDatum::Int8(rec.end_time),
-    ]);
-  }
-  Ok(out)
+    .map(|_| ())
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
 }
 
 enum CronArg {
@@ -254,7 +229,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       "schedule_in_database" => {
         pinned(|| self.exec_cron_schedule_in_db(&call.arg_li, budget)).await?
       }
-      "unschedule" => pinned(|| self.exec_cron_unschedule(&call.arg_li, budget)).await?,
+      "unschedule" => pinned(|| self.exec_cron_unschedule(&call.arg_li)).await?,
       _ => return Ok(false),
     };
     self.set_single_text_column(&call.alias, &out);
@@ -265,8 +240,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   fn current_db_name(&self) -> String {
     let dir = self.engine.catalog.dir.borrow();
     dir
-      .database_li(self.identity.auth.org_id)
-      .find(|(_, id)| *id == self.identity.auth.db_id)
+      .database_li(OrgId::new(self.identity.auth.tenant_id.get()))
+      .find(|(_, id)| *id == DatabaseId::new(self.identity.auth.db_id.get()))
       .map_or_else(|| String::from("postgres"), |(name, _)| name.to_string())
   }
 
@@ -280,67 +255,64 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   ) -> PgResult<u64> {
     let expr = CronExpr::parse(expr_str)
       .map_err(|e| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, e.to_string()))?;
-    let org_id = self.identity.auth.org_id.get();
+    let tenant_id = self.identity.auth.tenant_id;
     let action = parse_action(db_name, command)
       .map_err(|e| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, e.to_string()))?;
-    let is_worker = matches!(action, CronAction::WorkerFn { .. });
     let now_sec = now_us() / 1_000_000;
     let next_fire_sec = expr
       .next_fire_sec(now_sec, 0)
       .map_err(|e| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, e.to_string()))?;
-    let username = self.identity.auth.role_name.to_string();
 
-    let mut txn = SqlTxn::begin(
-      self.engine.kv_backend(),
-      SqlTxnCfg::new().with_budget(budget),
-    )
-    .await
-    .map_err(store_diag)?;
-    let mut job_id = None;
+    let store = KvCronStore::new(self.engine.kv_backend());
+    let mut existing_job_id = None;
     if let Some(target_name) = name {
-      let existing = txn
-        .scan(&job_org_prefix(org_id), &job_org_end(org_id), 1024)
+      let existing = store
+        .list_job(tenant_id)
         .await
-        .map_err(store_diag)?;
-      for (_, val) in existing {
-        if let Ok(job) = sonic_rs::from_slice::<StoredCronJob>(&val)
-          && job.name == target_name
-        {
-          job_id = Some(job.job_id);
-          break;
-        }
+        .map_err(|e| pg_error(SQLSTATE_INTERNAL_ERROR, e.to_string()))?;
+      if let Some(found) = existing
+        .into_iter()
+        .find(|job| job.name.as_ref() == target_name)
+      {
+        existing_job_id = Some(found.job_id.get());
       }
     }
-    let job_id = match job_id {
+    let job_id_raw = match existing_job_id {
       Some(id) => id,
       None => u64::from(
         self
           .engine
-          .alloc_oid(self.identity.auth.org_id, self.identity.auth.db_id, budget)
+          .alloc_oid(
+            OrgId::new(tenant_id.get()),
+            DatabaseId::new(self.identity.auth.db_id.get()),
+            budget,
+          )
           .await
           .map_err(store_diag)?,
       ),
     };
-    let final_name = name.map_or_else(|| format!("job_{job_id}"), str::to_owned);
-    let job = StoredCronJob {
+    let Some(job_id) = JobId::new(job_id_raw) else {
+      return Err(pg_error(
+        SQLSTATE_INTERNAL_ERROR,
+        "allocated cron job_id was zero",
+      ));
+    };
+    let final_name = name.map_or_else(|| format!("job_{job_id_raw}"), str::to_owned);
+    let job = CronJobMeta {
       job_id,
-      org_id,
-      db_name: db_name.to_owned(),
-      username,
-      name: final_name,
-      schedule: expr_str.to_owned(),
-      command: command.to_owned(),
-      is_worker,
-      active: true,
+      tenant_id,
+      name: Box::from(final_name),
+      expr: Box::from(expr_str),
+      tz_offset_sec: 0,
+      action,
+      enabled: true,
       next_fire_sec,
     };
-    let val = sonic_rs::to_vec(&job)
+    store
+      .upsert_job(job)
+      .await
       .map_err(|e| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, e.to_string()))?;
-    txn
-      .put(&job_key(org_id, job_id), &val)
-      .map_err(store_diag)?;
-    txn.commit().await.map_err(store_diag)?;
-    Ok(job_id)
+    Ok(job_id_raw)
   }
 
   async fn exec_cron_schedule(&self, args: &[CronArg], budget: TimeoutBudget) -> PgResult<String> {
@@ -389,59 +361,37 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     Ok(job_id.to_string())
   }
 
-  async fn exec_cron_unschedule(
-    &self,
-    args: &[CronArg],
-    budget: TimeoutBudget,
-  ) -> PgResult<String> {
-    let org_id = self.identity.auth.org_id.get();
-    let mut txn = SqlTxn::begin(
-      self.engine.kv_backend(),
-      SqlTxnCfg::new().with_budget(budget),
-    )
-    .await
-    .map_err(store_diag)?;
+  async fn exec_cron_unschedule(&self, args: &[CronArg]) -> PgResult<String> {
+    let tenant_id = self.identity.auth.tenant_id;
+    let store = KvCronStore::new(self.engine.kv_backend());
     let removed = match args {
       [CronArg::Int(id)] => {
-        let Ok(job_id) = u64::try_from(*id) else {
-          txn.rollback().await.map_err(store_diag)?;
+        let Some(job_id) = u64::try_from(*id).ok().and_then(JobId::new) else {
           return Ok(String::from("f"));
         };
-        let key = job_key(org_id, job_id);
-        if txn.get(&key).await.map_err(store_diag)?.is_some() {
-          txn.delete(&key).map_err(store_diag)?;
-          txn.commit().await.map_err(store_diag)?;
-          true
-        } else {
-          txn.rollback().await.map_err(store_diag)?;
-          false
-        }
+        store
+          .remove_job(tenant_id, job_id)
+          .await
+          .map_err(|e| pg_error(SQLSTATE_INTERNAL_ERROR, e.to_string()))?
       }
       [CronArg::Str(name)] => {
-        let raw_li = txn
-          .scan(&job_org_prefix(org_id), &job_org_end(org_id), 1024)
+        let jobs = store
+          .list_job(tenant_id)
           .await
-          .map_err(store_diag)?;
-        let mut hit = None;
-        for (k, v) in raw_li {
-          if let Ok(job) = sonic_rs::from_slice::<StoredCronJob>(&v)
-            && job.name == *name
-          {
-            hit = Some(k);
-            break;
-          }
-        }
-        if let Some(key) = hit {
-          txn.delete(&key).map_err(store_diag)?;
-          txn.commit().await.map_err(store_diag)?;
-          true
+          .map_err(|e| pg_error(SQLSTATE_INTERNAL_ERROR, e.to_string()))?;
+        if let Some(found) = jobs
+          .into_iter()
+          .find(|job| job.name.as_ref() == name.as_str())
+        {
+          store
+            .remove_job(tenant_id, found.job_id)
+            .await
+            .map_err(|e| pg_error(SQLSTATE_INTERNAL_ERROR, e.to_string()))?
         } else {
-          txn.rollback().await.map_err(store_diag)?;
           false
         }
       }
       _ => {
-        txn.rollback().await.map_err(store_diag)?;
         return Err(pg_error(
           SQLSTATE_INVALID_PARAMETER_VALUE,
           "cron.unschedule() expects (jobid) or (jobname)",

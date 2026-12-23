@@ -1,6 +1,9 @@
 //! Leaf builders for table functions and view scans.
 
+use anydb_base::DatabaseId;
+
 use super::*;
+use crate::static_rel::StaticScanMap;
 
 /// Inputs to build one table-function leaf operator.
 pub(super) struct TableFuncReq<'a, 'p, 'o> {
@@ -94,6 +97,7 @@ pub(super) struct ViewScanReq<'a, B: KvStore + Clone + 'static> {
   pub(super) backend_pid: i32,
   pub(super) sys_host: Option<Rc<PgQueryHost<B>>>,
   pub(super) param_owned: &'a [OwnedDatum],
+  pub(super) static_scans: Option<Rc<StaticScanMap>>,
 }
 
 pub(super) fn build_view_scan_exec<B: KvStore + Clone + 'static>(
@@ -117,6 +121,7 @@ pub(super) fn build_view_scan_exec<B: KvStore + Clone + 'static>(
     backend_pid,
     sys_host,
     param_owned,
+    static_scans,
   } = req;
   if let Some(exec) = view_exec_map.borrow_mut().remove(&id) {
     let mut base_exec = exec;
@@ -186,23 +191,29 @@ pub(super) fn build_view_scan_exec<B: KvStore + Clone + 'static>(
     && let Some(catalog) = catalog_opt.as_ref()
   {
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
+    let org_id = OrgId::new(auth.tenant_id.get());
+    let role_id = RoleId::new(auth.principal_id.get());
+    let cap_mask = if auth.is_superuser || auth.is_system {
+      CapMask::from_raw(CAP_TENANT_ADMIN)
+    } else {
+      CapMask::from_raw(0)
+    };
     let bind_ctx = BindContext::new(
-      auth.org_id,
-      auth.db_id,
-      auth.db_name.as_str(),
-      auth.role_name.as_str(),
+      org_id,
+      DatabaseId::new(auth.db_id.get()),
+      auth.db_name.as_ref(),
+      auth.principal_name.as_ref(),
     )
     .with_search_path(&path_ref_li);
     let role_ctx = RoleContext {
-      role_id: auth.role_id,
+      role_id,
       is_superuser: auth.is_superuser,
       bypass_rls,
-      scope: auth.scope,
+      cap_mask,
     };
     let mut sub_plan = bind_sql(catalog.as_ref(), bind_ctx, role_ctx, &entry.query_sql)
       .map_err(|_err| ExecError::Unsupported("view definition could not bind"))?;
     check_billing_privilege(&sub_plan, auth).map_err(ExecError::Diag)?;
-    check_admin_privilege(&sub_plan, auth).map_err(ExecError::Diag)?;
     // The view definition may read tables the statement never named, so
     // its freshly bound subplan is checked before it compiles or runs.
     check_plan_table_priv_with_transition_in(
@@ -224,6 +235,8 @@ pub(super) fn build_view_scan_exec<B: KvStore + Clone + 'static>(
       txn: Rc::clone(&txn),
       param_owned,
       sys_host: sys_host.clone(),
+      engine_rc: Rc::clone(&engine_rc),
+      static_scans,
     });
     let mut compiler = Compiler::<PgDialect, PgQueryProvider<B>, _, B>::new_rc(sub_rc, sub_leaf)
       .with_param_li(param_owned.to_vec())
@@ -264,7 +277,9 @@ pub(super) struct PointGetSpec<B: KvStore + Clone + 'static> {
 }
 
 /// Builds a [`PointGetExec`] boxed operator with optional residual filter and row locks.
-pub(super) fn build_point_get_exec<B: KvStore + Clone + 'static>(spec: PointGetSpec<B>) -> Box<PhysExec<B>> {
+pub(super) fn build_point_get_exec<B: KvStore + Clone + 'static>(
+  spec: PointGetSpec<B>,
+) -> Box<PhysExec<B>> {
   let mut point = PointGetExec::new(
     spec.store,
     spec.txn,

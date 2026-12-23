@@ -1,6 +1,9 @@
 //! Routine name and identifier resolution helpers.
 
+use anydb_base::DatabaseId;
+
 use super::*;
+use crate::engine::OrgId;
 
 pub(crate) fn expr_unquoted_text(
   arena: &AstArena<'_>,
@@ -28,7 +31,11 @@ pub(crate) fn schema_id_for_name<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .schema(auth.org_id, auth.db_id, schema)
+    .schema(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema,
+    )
     .map(|meta| meta.schema_id)
     .ok_or_else(|| pg_error("3F000", format!("schema \"{schema}\" does not exist")))
 }

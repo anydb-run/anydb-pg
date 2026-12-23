@@ -1,11 +1,13 @@
 //! One-database lazy load over a single consistent catalog snapshot.
 
+use std::time::Instant;
+
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget, Tso};
 use anydb_catalog::{
   Catalog, MetaKind, MetaObject, TableMeta, hlc_to_tso_u64, obj_key, schema_key, tso_to_hlc_u64,
 };
 use anydb_spi_kv::{KvStore, KvTxn};
-use anydb_runtime::Result;
+use crate::Result;
 
 use super::{
   DecodedPolicy, DecodedTrigger, LoadedAclState, LoadedDb, LoadedPolicy, LoadedSchema, LoadedTable,
@@ -220,7 +222,9 @@ pub(crate) async fn load_table_point_li<B: KvStore + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> Result<Vec<Option<LoadedTable>>> {
   let backend = catalog.backend();
-  let txn = backend.begin(budget.effective_deadline()).await?;
+  let txn = backend
+    .begin(budget.effective_deadline_ms(Instant::now()))
+    .await?;
   let ts = txn.start_ts();
   let key_li: Vec<Vec<u8>> = req_li
     .iter()
@@ -230,7 +234,10 @@ pub(crate) async fn load_table_point_li<B: KvStore + Clone + 'static>(
     .collect();
   let key_refs: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
   let raw_li = txn
-    .batch_get(&key_refs, budget.effective_deadline())
+    .batch_get(
+      &key_refs,
+      budget.effective_deadline_ms(Instant::now()),
+    )
     .await;
   let _ = txn.rollback().await;
   let raw_li = raw_li?;
@@ -268,7 +275,11 @@ async fn get_raw_at<B: KvStore + Clone + 'static>(
 ) -> Result<Option<Vec<u8>>> {
   let mut raw_li = catalog
     .backend()
-    .batch_get(&[key], Some(tso_to_hlc_u64(ts)), budget.effective_deadline())
+    .batch_get(
+      &[key],
+      Some(tso_to_hlc_u64(ts)),
+      budget.effective_deadline_ms(Instant::now()),
+    )
     .await?;
   Ok(raw_li.pop().flatten())
 }
@@ -286,7 +297,10 @@ pub(crate) async fn load_schema_point<B: KvStore + Clone + 'static>(
   schema_id: SchemaId,
   budget: TimeoutBudget,
 ) -> Result<LoadedSchema> {
-  let txn = catalog.backend().begin(budget.effective_deadline()).await?;
+  let txn = catalog
+    .backend()
+    .begin(budget.effective_deadline_ms(Instant::now()))
+    .await?;
   let read_ts = Tso::new(hlc_to_tso_u64(txn.start_ts())?);
   let _ = txn.rollback().await;
   let mut loaded = LoadedSchema {

@@ -1,10 +1,12 @@
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::KvErr;
 use anydb_pg_engine::engine::{SubTablePhase, SubscriptionSyncState};
+use anydb_spi_kv::KvErr;
 
-use super::probe_store::{ProbeFault, ProbeMetric, ProbeStore};
-use super::*;
+use super::{
+  probe_store::{ProbeFault, ProbeMetric, ProbeStore},
+  *,
+};
 use crate::support;
 
 fn sub_relation() -> InboundRelation {
@@ -121,7 +123,13 @@ async fn setup() -> TestResult2<(
     "CREATE TABLE r11p12_tbl (id int8 PRIMARY KEY, v int8)",
   )
   .await?;
-  Ok((engine, session, org.org_id, database.db_id, metric))
+  Ok((
+    engine,
+    session,
+    OrgId::new(org.tenant_id),
+    database.db_id,
+    metric,
+  ))
 }
 
 #[test]

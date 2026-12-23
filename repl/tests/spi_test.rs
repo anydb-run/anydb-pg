@@ -4,21 +4,23 @@ use core::{cell::RefCell, num::NonZeroU32, slice};
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
-  TimeoutBudget, Tso,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy, Tso,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
-use anydb_engine_spi::{
-  CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi, ReplSourceSpi, ReplicaTag,
-};
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion, ReplMsg};
 use anydb_pg_repl::{
   ChangeBatch, Error, InboundRelation, InboundRow, InboundSink, InboundState, LsnTsoCodec, Origin,
   PgOwnedReplSource, PgReplBatch, PgReplSink, PgReplSource, REPL_SOURCE_TAG, ReplBackend,
   ReplConfig, ReplWrite, Result, SlotState, StreamSetup, StreamingMode, slot_key,
 };
+use anydb_spi_sql::{
+  CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi, ReplSourceSpi, ReplicaTag,
+};
+use anydb_spi_type::{
+  CommitTs, DatabaseId as SpiDatabaseId, EngineId, KeyspaceId, TableId as SpiTableId, TenantId,
+};
 use anydb_store::encode_row_xmin;
-use anydb_tuple::record_prefix_arr;
+use anydb_tuple::{RowKeyAad, record_prefix_arr};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use ihash::HashMap;
@@ -213,7 +215,7 @@ fn table_meta() -> TableMeta {
     table_id: TableId::new(1),
     name: "orders".into(),
     pg_oid: 20_000,
-    phys_table_id: 2_048,
+    phys_table_id: 4_096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -242,7 +244,7 @@ fn table_meta() -> TableMeta {
 }
 
 fn row_key() -> Vec<u8> {
-  let mut key = record_prefix_arr(2_048).to_vec();
+  let mut key = record_prefix_arr(4_096).to_vec();
   key.extend_from_slice(b"\x00\x00\x00\x00\x00\x00\x00\x01");
   key
 }
@@ -276,32 +278,34 @@ fn sink_encodes_a_logical_batch_and_arms_the_safe_point() {
   backend.seed_slot(&slot);
   let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
   let key = row_key();
-  let aad = anydb_tuple::RowKeyAad::new(anydb_base::KeyspaceId::new(3).expect("ks"), &key);
+  let aad = RowKeyAad::new(KeyspaceId::new(3).expect("ks"), &key);
   let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0, aad).expect("encode row");
   let mutation = LogicalMutation {
+    table_id: SpiTableId::new(4_096),
     key: &key,
     change: MutationChange::Put(&value),
     old_value: None,
-    start_ts: Tso::new(10),
-    commit_ts: Tso::new(100),
+    start_ts: CommitTs::from_part(0, 10),
+    commit_ts: CommitTs::from_part(0, 100),
     origin: CdcOrigin::Local,
   };
   let batch = LogicalBatch {
-    engine: EngineKind::Pg,
-    resolved_ts: Tso::new(100),
+    engine: EngineId::PG,
+    tenant_id: TenantId::new(1).expect("tenant"),
+    db_id: SpiDatabaseId::new(1),
+    resolved_ts: CommitTs::from_part(0, 100),
     mutation_li: &[mutation],
   };
-  let abort = AbortSource::new().token();
   let mut body_li = Vec::new();
   runtime.block_on(async {
     let frame_li = sink
-      .encode_batch(&batch, TimeoutBudget::empty(), &abort)
+      .encode_batch(&batch)
       .await
       .expect("encode batch")
       .expect("encoded frames");
     body_li.extend(frame_li);
     sink
-      .ack_watermark(Tso::new(100), TimeoutBudget::empty(), &abort)
+      .ack_watermark(CommitTs::from_part(0, 100))
       .await
       .expect("ack");
   });
@@ -432,10 +436,9 @@ fn source_applies_a_tagged_batch_and_rejects_local_origins() {
     record_li: &record_li,
     checkpoint_lsn: 100,
   };
-  let abort = AbortSource::new().token();
   let checkpoint = runtime.block_on(async {
     let mut source = PgReplSource::new(&mut state, &mut sink);
-    source.apply_batch(&batch, &abort).await
+    source.apply_batch(&batch).await
   });
   // Only the durable commit advances the checkpoint; the publisher WAL hint is
   // not trusted on its own.
@@ -449,11 +452,7 @@ fn source_applies_a_tagged_batch_and_rejects_local_origins() {
     checkpoint_lsn: 100,
   };
   let mut source = PgReplSource::new(&mut state, &mut sink);
-  assert!(
-    runtime
-      .block_on(source.apply_batch(&local_batch, &abort))
-      .is_err()
-  );
+  assert!(runtime.block_on(source.apply_batch(&local_batch)).is_err());
 }
 
 /// Encodes one `Begin` frame carrying `final_lsn`.
@@ -496,12 +495,11 @@ fn tagged_batch<'a>(record_li: &'a [&'a [u8]]) -> PgReplBatch<'a> {
 fn owned_source_advances_the_checkpoint_on_commit() {
   let runtime = MockRuntime::new().expect("runtime");
   let mut source = PgOwnedReplSource::new(RecordSink::default(), 0);
-  let abort = AbortSource::new().token();
   let begin = begin_frame(100);
   let commit = commit_frame(100, 101);
   let record_li = [begin.as_slice(), commit.as_slice()];
   let checkpoint = runtime
-    .block_on(source.apply_batch(&tagged_batch(&record_li), &abort))
+    .block_on(source.apply_batch(&tagged_batch(&record_li)))
     .expect("apply batch");
   assert_eq!(checkpoint, 101);
   assert_eq!(source.checkpoint(), 101);
@@ -512,11 +510,10 @@ fn owned_source_advances_the_checkpoint_on_commit() {
 fn owned_source_keeps_the_checkpoint_on_an_open_transaction() {
   let runtime = MockRuntime::new().expect("runtime");
   let mut source = PgOwnedReplSource::new(RecordSink::default(), 7);
-  let abort = AbortSource::new().token();
   let begin = begin_frame(100);
   let record_li = [begin.as_slice()];
   let checkpoint = runtime
-    .block_on(source.apply_batch(&tagged_batch(&record_li), &abort))
+    .block_on(source.apply_batch(&tagged_batch(&record_li)))
     .expect("apply batch");
   assert_eq!(checkpoint, 7);
   assert_eq!(source.checkpoint(), 7);
@@ -531,7 +528,6 @@ fn owned_source_tracks_the_applied_lsn_after_a_partial_batch() {
     ..Default::default()
   };
   let mut source = PgOwnedReplSource::new(sink, 0);
-  let abort = AbortSource::new().token();
   let begin_1 = begin_frame(100);
   let commit_1 = commit_frame(100, 101);
   let begin_2 = begin_frame(200);
@@ -544,7 +540,7 @@ fn owned_source_tracks_the_applied_lsn_after_a_partial_batch() {
   ];
   assert!(
     runtime
-      .block_on(source.apply_batch(&tagged_batch(&record_li), &abort))
+      .block_on(source.apply_batch(&tagged_batch(&record_li)))
       .is_err()
   );
   // The first transaction committed before the injected failure, so the
@@ -576,7 +572,7 @@ fn owned_source_tracks_the_applied_lsn_after_a_mid_batch_abort() {
   ];
   assert!(
     runtime
-      .block_on(source.apply_batch(&tagged_batch(&record_li), &token))
+      .block_on(source.apply_batch_abortable(&tagged_batch(&record_li), Some(&token)))
       .is_err()
   );
   assert!(abort.is_aborted());

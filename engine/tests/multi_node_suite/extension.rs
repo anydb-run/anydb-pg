@@ -1,3 +1,4 @@
+use anydb_base::{DatabaseId, OrgId};
 use support::SimEngine;
 
 use super::*;
@@ -14,7 +15,7 @@ fn multi_database_isolation_for_extensions_and_indexes() -> TestResult {
         .seed("iso_t", "iso_db", "iso_u", TimeoutCeiling::default())
         .await?;
       let db2 = node_a
-        .create_database(org.org_id, "iso_db2", role.role_id)
+        .create_database(OrgId::new(org.tenant_id), "iso_db2", role.role_id)
         .await?;
       let auth1 = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
       let auth2 = auth_lookup(org, db2, role).identity;
@@ -71,16 +72,19 @@ fn multi_database_isolation_for_extensions_and_indexes() -> TestResult {
         )
         .await?;
       }
+      let auth1_org = OrgId::new(auth1.tenant_id.get());
+      let auth1_db = DatabaseId::new(auth1.db_id.get());
+      let auth2_db = DatabaseId::new(auth2.db_id.get());
       let table_id = |db_id| {
         node_a
           .probe()
           .dir
           .borrow()
-          .table(auth1.org_id, db_id, "iso_docs")
+          .table(auth1_org, db_id, "iso_docs")
           .map(|embed| embed.meta.table_id.get())
       };
-      let t1 = table_id(auth1.db_id).ok_or("missing iso_docs in db1")?;
-      let t2 = table_id(auth2.db_id).ok_or("missing iso_docs in db2")?;
+      let t1 = table_id(auth1_db).ok_or("missing iso_docs in db1")?;
+      let t2 = table_id(auth2_db).ok_or("missing iso_docs in db2")?;
       assert!(node_a.tier2.has_gin(t1) && node_a.tier2.has_gin(t2));
       exec(&mut sess1, "DROP INDEX iso_gin").await?;
       assert!(!node_a.tier2.has_gin(t1));
@@ -91,11 +95,11 @@ fn multi_database_isolation_for_extensions_and_indexes() -> TestResult {
           .probe()
           .dir
           .borrow()
-          .table(auth1.org_id, db_id, "iso_vec")
+          .table(auth1_org, db_id, "iso_vec")
           .map(|embed| embed.meta.table_id.get())
       };
-      let v1 = vec_id(auth1.db_id).ok_or("missing iso_vec in db1")?;
-      let v2 = vec_id(auth2.db_id).ok_or("missing iso_vec in db2")?;
+      let v1 = vec_id(auth1_db).ok_or("missing iso_vec in db1")?;
+      let v2 = vec_id(auth2_db).ok_or("missing iso_vec in db2")?;
       assert!(node_a.tier2.has_hnsw(v1) && node_a.tier2.has_hnsw(v2));
       exec(&mut sess1, "DROP INDEX iso_hnsw").await?;
       assert!(!node_a.tier2.has_hnsw(v1));
@@ -128,7 +132,7 @@ fn extension_names_are_unique_per_database_across_schemas() -> TestResult {
         .seed("xdb_t", "xdb_db", "xdb_u", TimeoutCeiling::default())
         .await?;
       let db2 = node_a
-        .create_database(org.org_id, "xdb_db2", role.role_id)
+        .create_database(OrgId::new(org.tenant_id), "xdb_db2", role.role_id)
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
       let auth1 = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
@@ -174,12 +178,14 @@ fn extension_names_are_unique_per_database_across_schemas() -> TestResult {
       );
 
       // No stray row was written into the rejected target schema.
+      let auth1_org = OrgId::new(auth1.tenant_id.get());
+      let auth1_db = DatabaseId::new(auth1.db_id.get());
       let schema_id = |name: &str| {
         node_a
           .probe()
           .dir
           .borrow()
-          .schema(auth1.org_id, auth1.db_id, name)
+          .schema(auth1_org, auth1_db, name)
           .map(|schema| schema.schema_id)
       };
       let s1_id = schema_id("s1").ok_or("missing schema s1")?;
@@ -187,14 +193,14 @@ fn extension_names_are_unique_per_database_across_schemas() -> TestResult {
       let s1_cnt = node_a
         .probe()
         .kv
-        .list_extension_li(auth1.org_id, auth1.db_id, s1_id, TimeoutBudget::empty())
+        .list_extension_li(auth1_org, auth1_db, s1_id, TimeoutBudget::empty())
         .await
         .map_err(|err| err.to_string())?
         .len();
       let s2_cnt = node_a
         .probe()
         .kv
-        .list_extension_li(auth1.org_id, auth1.db_id, s2_id, TimeoutBudget::empty())
+        .list_extension_li(auth1_org, auth1_db, s2_id, TimeoutBudget::empty())
         .await
         .map_err(|err| err.to_string())?
         .len();
@@ -236,17 +242,19 @@ fn failed_builtin_extension_install_leaves_no_row() -> TestResult {
         !node.probe().plugin_reg.borrow().is_installed("hstore"),
         "failed install left the registry entry behind"
       );
+      let auth_org = OrgId::new(auth.tenant_id.get());
+      let auth_db = DatabaseId::new(auth.db_id.get());
       let schema_id = node
         .probe()
         .dir
         .borrow()
-        .schema(auth.org_id, auth.db_id, "public")
+        .schema(auth_org, auth_db, "public")
         .map(|schema| schema.schema_id)
         .ok_or("missing public schema")?;
       let ext_cnt = node
         .probe()
         .kv
-        .list_extension_li(auth.org_id, auth.db_id, schema_id, TimeoutBudget::empty())
+        .list_extension_li(auth_org, auth_db, schema_id, TimeoutBudget::empty())
         .await
         .map_err(|err| err.to_string())?
         .len();
@@ -277,15 +285,17 @@ fn cross_node_plpgsql_function_conflict_and_replace() -> TestResult {
         "CREATE FUNCTION plx_fn() RETURNS int8 LANGUAGE plpgsql AS $$ BEGIN RETURN 1; END $$",
       )
       .await?;
+      let auth_org = OrgId::new(auth.tenant_id.get());
+      let auth_db = DatabaseId::new(auth.db_id.get());
       let schema_id = node_a.probe().dir
         .borrow()
-        .schema(auth.org_id, auth.db_id, "public")
+        .schema(auth_org, auth_db, "public")
         .map(|schema| schema.schema_id)
         .ok_or("missing public schema")?;
       let before = node_a.probe().kv
         .list_extension_li(
-          auth.org_id,
-          auth.db_id,
+          auth_org,
+          auth_db,
           schema_id,
           TimeoutBudget::empty(),
         )
@@ -319,8 +329,8 @@ fn cross_node_plpgsql_function_conflict_and_replace() -> TestResult {
       .await?;
       let after = node_a.probe().kv
         .list_extension_li(
-          auth.org_id,
-          auth.db_id,
+          auth_org,
+          auth_db,
           schema_id,
           TimeoutBudget::empty(),
         )

@@ -15,7 +15,7 @@ use anydb_net::pid_node_id;
 use anydb_pg_engine::{EngineCtx, cluster::EmbedCancelListener};
 use anydb_pg_repl::SlotState;
 use anydb_pg_server::cluster::CancelListenerSpi;
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use probe_store::{ProbeCdcFeed, ProbeFault, ProbeStore};
 use shared_mock::{GatePoint, SharedMockClient};

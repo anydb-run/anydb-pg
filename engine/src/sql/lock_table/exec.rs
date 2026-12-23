@@ -2,10 +2,10 @@
 
 use std::rc::Rc;
 
-use anydb_base::TableId;
+use anydb_base::{DatabaseId, TableId};
 use anydb_catalog::{SchemaFence, TableLockScope};
-use anydb_spi_kv::KvStore;
 use anydb_pg_parser::{NodeId, Stmt, StmtId, TableLockMode};
+use anydb_spi_kv::KvStore;
 use hio_sync::AbortToken;
 use ihash::HashMap;
 
@@ -20,6 +20,7 @@ use super::{
     TableLockKey, local_has_durable_guards, local_has_mode, local_record_weak_lock, mode_rank,
   },
 };
+use crate::engine::OrgId;
 
 /// Sorted `(table_id, mode_mask)` pairs captured for a compiled plan.
 type TableLockReqSlice = Box<[(TableId, u8)]>;
@@ -123,8 +124,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let req_li = meta.req_li.as_deref()?;
     let engine_key = Rc::as_ptr(&self.engine) as usize;
     let session = self.advisory_session();
-    let org_id = self.identity.auth.org_id;
-    let db_id = self.identity.auth.db_id;
+    let org_id = OrgId::new(self.identity.auth.tenant_id.get());
+    let db_id = DatabaseId::new(self.identity.auth.db_id.get());
     let in_txn = self.txn.state == TransactionStatus::InTransaction;
     if req_li.is_empty() {
       if !in_txn || (!self.txn.explicit && self.txn.shared.is_none()) {
@@ -252,7 +253,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       let bit = 1_u8 << mode_rank(mode);
       for meta in meta_li {
         let key = (
-          self.identity.auth.org_id.get(),
+          self.identity.auth.tenant_id.get(),
           self.identity.auth.db_id.get(),
           meta.table_id.get(),
         );
@@ -424,8 +425,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           continue;
         }
         for route in self.engine.tier2.partition_child_li(
-          self.identity.auth.org_id,
-          self.identity.auth.db_id,
+          OrgId::new(self.identity.auth.tenant_id.get()),
+          DatabaseId::new(self.identity.auth.db_id.get()),
           TableId::new(table_id),
         ) {
           queue.push((route.table_id, route.child_name));
@@ -446,7 +447,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         self.engine.as_ref(),
         LockAcquireReq {
           engine_key,
-          org_id: self.identity.auth.org_id.get(),
+          org_id: self.identity.auth.tenant_id.get(),
           db_id: self.identity.auth.db_id.get(),
           session,
           table_id,

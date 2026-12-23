@@ -1,3 +1,12 @@
+use anydb_base::{DatabaseId, OrgId, SchemaId};
+use anydb_pg_engine::CreateRoleSpec;
+use anydb_rel_sys::{PrincipalRow, PrincipalRowKey};
+use anydb_spi_kv::{KvStore, KvTxn};
+use anydb_spi_tenant::CapMask;
+use anydb_spi_type::{
+  DatabaseId as SpiDatabaseId, EngineId, PrincipalId, SchemaId as SpiSchemaId, TenantId,
+};
+
 use super::*;
 
 #[test]
@@ -9,28 +18,34 @@ fn suspended_org_terminates_only_its_sessions_even_when_resumed_in_same_batch() 
     let sys = cluster.scoped(sys_ks.clone());
     let pg = cluster.scoped(pg_ks.clone());
     let cfg = AnyDbConfig::default();
-    let engine =
-      support::MockEngine::from_backends_with_keyspace(pg, pg_ks, sys, sys_ks, &cfg)?;
+    let engine = support::MockEngine::from_backends_with_keyspace(pg, pg_ks, sys, sys_ks, &cfg)?;
     let mut instance: support::MockInstance = AnyDbBuilder::new(cfg)
       .build_with_engine(engine, Tso::ZERO)
       .await?;
     let engine = instance.engine_handle();
-    let store = engine.org_store()?;
-    let budget = TimeoutBudget::empty();
-    let id = store.ensure_bound_org(9, 42, budget).await?;
+    let (susp_org, susp_db, susp_role) = engine
+      .seed("susp_t", "susp_db", "susp_admin", TimeoutCeiling::default())
+      .await?;
+    let id = OrgId::new(susp_org.tenant_id);
+    let susp_tid = TenantId::new(susp_org.tenant_id).ok_or("zero tenant")?;
     let (org, db, role) = engine
       .seed("other", "shop", "app", TimeoutCeiling::default())
       .await?;
-    let mut auth = auth_lookup(org, db, role).identity;
-    let peer = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
-    auth.org_id = id;
+    let peer = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let mut auth = auth_lookup(susp_org, susp_db, susp_role).identity;
     let first = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
-    auth.db_id = DatabaseId::new(991);
+    auth.db_id = SpiDatabaseId::new(991);
     let second = EmbedSqlSession::new(Rc::clone(&engine), auth);
-    store.set_org_suspended(9, 42, true, budget).await?;
-    store.set_org_suspended(9, 42, false, budget).await?;
+    engine
+      .tenant_plane()
+      .set_suspended(TenantId::ROOT, susp_tid, true)
+      .await?;
+    engine
+      .tenant_plane()
+      .set_suspended(TenantId::ROOT, susp_tid, false)
+      .await?;
     // Simulate a post-resume admission before the earlier revocation reaches this worker.
-    let (_, admitted) = store.org_snapshot_at_read(id, budget).await?;
+    let admitted = Tso::new(engine.probe().tso.tso().await?);
     let idle = IdlePoolGroup::default();
     let db_id = DatabaseId::new(991);
     for (pid, ts) in [(41, Tso::ZERO), (42, admitted)] {
@@ -89,7 +104,6 @@ fn created_user_keeps_session_until_disabled() -> TestResult {
       }
     }
     let engine = instance.engine_handle();
-    let store = engine.org_store()?;
     let budget = TimeoutBudget::empty();
     let (org, db, role) = engine
       .seed("user_revoke", "user_db", "admin", TimeoutCeiling::default())
@@ -100,37 +114,70 @@ fn created_user_keeps_session_until_disabled() -> TestResult {
         let _ = instance.drain_watch(core);
       }
     }
-    let (user, _) = store
-      .create_user(org.org_id, "member", None, budget)
+    let org_id = OrgId::new(org.tenant_id);
+    let tenant_id = TenantId::new(org.tenant_id).ok_or("zero tenant")?;
+    let caller = anydb_spi_tenant::AuthSession {
+      tenant_id,
+      principal_id: PrincipalId::new(role.role_id.get()).ok_or("zero role")?,
+      engine_id: EngineId::PG,
+      cap_mask: CapMask::from_raw(anydb_tenant::CAP_TENANT_ADMIN),
+      trigger_ctx: Default::default(),
+      is_system: false,
+    };
+    let member = engine
+      .tenant_plane()
+      .create_principal(&caller, "member", CapMask::EMPTY)
       .await?;
-    let org_id = org.org_id;
     let base_identity = auth_lookup(org, db, role).identity;
     let mut identity = base_identity.clone();
-    identity.user_id = Some(user.user_id);
+    identity.principal_id = PrincipalId::new(member.principal_id).ok_or("zero")?;
     let session = EmbedSqlSession::new(Rc::clone(&engine), identity);
     drain_after_commit(&mut instance).await?;
     assert!(
       !session.is_terminated(),
       "creating a user must keep its new session"
     );
-    store
-      .set_user_disabled(org_id, user.user_id, true, budget)
+    engine
+      .tenant_plane()
+      .disable_principal(&caller, member.principal_id)
       .await?;
     drain_after_commit(&mut instance).await?;
     assert!(
       session.is_terminated(),
       "disabling a user must revoke its session"
     );
-    let (other, _) = store.create_user(org_id, "other", None, budget).await?;
+    let other = engine
+      .tenant_plane()
+      .create_principal(&caller, "other", CapMask::EMPTY)
+      .await?;
     let mut other_identity = base_identity;
-    other_identity.user_id = Some(other.user_id);
+    other_identity.principal_id = PrincipalId::new(other.principal_id).ok_or("zero")?;
     let other_session = EmbedSqlSession::new(Rc::clone(&engine), other_identity);
     drain_after_commit(&mut instance).await?;
     assert!(
       !other_session.is_terminated(),
       "creating another user must keep its new session"
     );
-    store.delete_user(org_id, other.user_id, budget).await?;
+    use anydb_spi_rel::{RelRow as _, RelStaticTable as _, RelTxn as _};
+    let mut txn = engine
+      .rel_catalog()
+      .begin(
+        tenant_id,
+        SpiDatabaseId::new(0),
+        SpiSchemaId::new(0),
+        PrincipalRow::TABLE,
+      )
+      .await?;
+    PrincipalRow::remove(
+      &mut txn,
+      &PrincipalRowKey {
+        tenant_id: tenant_id.get(),
+        principal_id: other.principal_id,
+      },
+    )
+    .await?;
+    txn.commit().await?;
+    let _ = (org_id, budget);
     drain_after_commit(&mut instance).await?;
     assert!(
       other_session.is_terminated(),
@@ -155,23 +202,24 @@ fn cdc_invalidation_covers_every_family_in_commit_order() -> TestResult {
       .create_org("cdc_t", TimeoutCeiling::default())
       .await?;
     let db = engine
-      .create_database(org.org_id, "cdc_db", RoleId::new(1))
+      .create_database(OrgId::new(org.tenant_id), "cdc_db", RoleId::new(1))
       .await
       .map_err(|err| err.to_string())?;
     let role = engine
-      .create_role(
-        org.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(org.tenant_id),
         db.db_id,
         "cdc_u",
-        RoleScope::ClusterSuperuser,
+        true,
+        CapMask::from_raw(anydb_tenant::CAP_TENANT_ADMIN),
         None,
-      )
+      ))
       .await?;
     let mut renamed = org.clone();
-    renamed.name = LocalHipStr::from("cdc_t2");
+    renamed.name = String::from("cdc_t2");
     engine.update_org(&renamed).await?;
     let mut renamed_role = role.clone();
-    renamed_role.name = LocalHipStr::from("cdc_u2");
+    renamed_role.name = String::from("cdc_u2");
     engine.alter_role(&renamed_role).await?;
 
     let auth = auth_lookup(org.clone(), db.clone(), role.clone())
@@ -253,7 +301,7 @@ fn cdc_invalidation_covers_every_family_in_commit_order() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table(org.org_id, db.db_id, "cdc_items")
+      .table(OrgId::new(org.tenant_id), db.db_id, "cdc_items")
       .ok_or("missing cdc_items")?
       .meta
       .clone();
@@ -423,7 +471,9 @@ fn cdc_checkpoint_advances_on_empty_frames() -> TestResult {
       }
     }
     let engine = instance.engine_handle();
-    engine.probe().tso.tso().await?;
+    let mut txn = engine.kv_backend().begin(None).await?;
+    txn.put(b"u/non_meta".to_vec(), b"1".to_vec())?;
+    let _ = txn.commit(None).await?;
     let before = instance.cdc_checkpoint();
     instance.infra_tick().await?;
     assert!(

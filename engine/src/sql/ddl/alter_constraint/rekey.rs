@@ -1,12 +1,16 @@
 //! Row rekeying for primary-key backfills.
 
-use anydb_base::{DatabaseId, OrgId, UserId};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_catalog::hnsw_intent_key;
 use anydb_fts::store::KvGinStore;
 use anydb_index::NodeWrite;
 
 use super::{resolve::scan_rows_with_ctx, *};
-use crate::{sql::dml_host::clear_hnsw_intent_li, tier2::GinOp};
+use crate::{
+  engine,
+  sql::{dml_host::clear_hnsw_intent_li},
+  tier2::GinOp,
+};
 
 /// Nodes merged per bounded post-commit HNSW flush step.
 const HNSW_FLUSH_BATCH: usize = 256;
@@ -154,7 +158,13 @@ fn stage_rekey_hnsw_intent_li<B: KvStore + Clone + 'static>(
   meta: &TableMeta,
   handle_pair_li: &[(Handle, Handle)],
 ) -> PgResult<()> {
-  let marker_li = hnsw_rekey_marker_li(engine, auth.org_id, auth.db_id, meta, handle_pair_li);
+  let marker_li = hnsw_rekey_marker_li(
+    engine,
+    engine::OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    meta,
+    handle_pair_li,
+  );
   if marker_li.is_empty() {
     return Ok(());
   }
@@ -222,8 +232,8 @@ async fn rekey_gin_in_txn<B: KvStore + Clone + 'static>(
   engine.track_gin_sidecars(txn, table_id);
   let tso_ms = tso_physical_ms(engine.store.tso.tso().await.map_err(store_diag)?);
   let write_ctx = GinWriteCtx {
-    org_id: auth.org_id,
-    db_id: auth.db_id,
+    org_id: engine::OrgId::new(auth.tenant_id.get()),
+    db_id: DatabaseId::new(auth.db_id.get()),
     tso_ms,
     budget,
   };
@@ -353,7 +363,13 @@ async fn rekey_hnsw_after_commit<B: KvStore + Clone + 'static>(
     }
   }
   if result.is_ok() {
-    let marker_li = hnsw_rekey_marker_li(engine, auth.org_id, auth.db_id, meta, handle_pair_li);
+    let marker_li = hnsw_rekey_marker_li(
+      engine,
+      engine::OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      meta,
+      handle_pair_li,
+    );
     clear_hnsw_intent_li(engine, &marker_li, budget).await?;
   }
   result
@@ -429,7 +445,7 @@ pub(super) async fn rekey_rows_with_ctx<B: KvStore + Clone + 'static>(
   } else {
     let cfg = SqlTxnCfg::new()
       .with_budget(budget)
-      .with_owner(auth.user_id.map(UserId::get));
+      .with_owner(Some(auth.principal_id.get()));
     let mut eph = SqlTxn::begin(engine.backend.clone(), cfg)
       .await
       .map_err(store_diag)?;
@@ -518,7 +534,7 @@ pub(in crate::sql::ddl) async fn rekey_back_to_implicit<B: KvStore + Clone + 'st
   } else {
     let cfg = SqlTxnCfg::new()
       .with_budget(budget)
-      .with_owner(auth.user_id.map(UserId::get));
+      .with_owner(Some(auth.principal_id.get()));
     let mut eph = SqlTxn::begin(engine.backend.clone(), cfg)
       .await
       .map_err(store_diag)?;

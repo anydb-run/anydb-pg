@@ -3,7 +3,10 @@
 use anydb_pg_proto::{FormatCode, TimeZoneSpec};
 
 use super::*;
-use crate::sql::{FLAT_NULL_START, admin::preload_admin_row_map, prelude::encode_row_cell_into};
+use crate::{
+  sql::{FLAT_NULL_START, prelude::encode_row_cell_into, usage_snapshot::preload_usage_snapshot},
+  static_rel::{StaticScanMap, preload_static_scans},
+};
 
 /// Compiles and pulls one query plan through `PushdownSplitter` + `anydb_exec`.
 pub(crate) async fn execute_query_plan<B: KvStore + Clone + 'static>(
@@ -69,7 +72,12 @@ pub(crate) async fn execute_query_plan_with_cte<B: KvStore + Clone + 'static>(
 pub(crate) async fn prepare_exec_host<B: KvStore + Clone + 'static>(
   ctx: &BridgeCtx<'_, B>,
   plan: &PlanRef<'_>,
-) -> PgResult<(Option<Rc<PgQueryHost<B>>>, Option<Rc<RefCell<SpiCache<B>>>>)> {
+  param_li: &[OwnedDatum],
+) -> PgResult<(
+  Option<Rc<PgQueryHost<B>>>,
+  Option<Rc<RefCell<SpiCache<B>>>>,
+  Option<Rc<StaticScanMap>>,
+)> {
   let spi_cache = if plan_uses_ext(plan) {
     // An extension call must resolve against the real snapshot; a fabricated
     // empty catalog would silently hide the table it needs.
@@ -88,9 +96,12 @@ pub(crate) async fn prepare_exec_host<B: KvStore + Clone + 'static>(
   } else {
     None
   };
-  let admin_row_map = pinned(|| preload_admin_row_map(ctx, plan)).await?;
-  let sys_host = build_sys_host_if_needed_with_pl(ctx, plan, spi_cache.clone(), admin_row_map);
-  Ok((sys_host, spi_cache))
+  pinned(|| preload_usage_snapshot(ctx, plan)).await?;
+  let static_scans = pinned(|| preload_static_scans(ctx, plan, param_li))
+    .await?
+    .map(Rc::new);
+  let sys_host = build_sys_host_if_needed_with_pl(ctx, plan, spi_cache.clone());
+  Ok((sys_host, spi_cache, static_scans))
 }
 /// Compiles and pulls a shared query plan without cloning [`PlanIr`].
 pub(crate) async fn execute_query_plan_rc<B: KvStore + Clone + 'static>(
@@ -189,7 +200,6 @@ pub(crate) async fn execute_query_plan_flat_rc<B: KvStore + Clone + 'static>(
 ) -> PgResult<()> {
   Box::pin(async move {
     check_billing_privilege(&plan_rc, ctx.auth)?;
-    check_admin_privilege(&plan_rc, ctx.auth)?;
     check_plan_table_priv_with_transition_in(
       ctx.engine,
       ctx.auth,
@@ -209,9 +219,9 @@ pub(crate) async fn execute_query_plan_flat_rc<B: KvStore + Clone + 'static>(
     let (plan_rc, reorder_report, loaded_stats) =
       pinned(|| stats::optimize_query_plan(ctx, plan_rc, &param_li)).await?;
     let reorder_report = Rc::new(reorder_report);
-    let (sys_host, _spi_cache) = {
+    let (sys_host, _spi_cache, static_scans) = {
       let plan_ref = PlanIr::as_ref(&plan_rc);
-      pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
+      pinned(|| prepare_exec_host(ctx, &plan_ref, &param_li)).await?
     };
     let sql_srf = pinned(|| eval_sql_srf_map(ctx, &plan_rc, &param_li, sys_host.as_ref())).await?;
     let _seq_scope = SequenceEvalGuard::new(Rc::clone(&ctx.sequence));
@@ -232,6 +242,7 @@ pub(crate) async fn execute_query_plan_flat_rc<B: KvStore + Clone + 'static>(
       sql_srf,
       reorder_report: Some(reorder_report),
       stats: loaded_stats,
+      static_scans,
     };
     let mut exec = compile_plan_rc_with_spi(ctx, Rc::clone(&plan_rc), &param_li, compile_cfg)?;
     let work_mem = ctx.engine.runtime.work_mem.max(MIN_WORK_MEM);
@@ -279,7 +290,6 @@ async fn execute_query_plan_rc_outer<B: KvStore + Clone + 'static>(
     // Privileges are enforced before any data-modifying CTE can touch storage,
     // so no execution path can write a row and only then report a denial.
     check_billing_privilege(&plan_rc, ctx.auth)?;
-    check_admin_privilege(&plan_rc, ctx.auth)?;
     check_plan_table_priv_with_transition_in(
       ctx.engine,
       ctx.auth,
@@ -301,9 +311,9 @@ async fn execute_query_plan_rc_outer<B: KvStore + Clone + 'static>(
     let (plan_rc, reorder_report, loaded_stats) =
       pinned(|| stats::optimize_query_plan(ctx, plan_rc, &param_li)).await?;
     let reorder_report = Rc::new(reorder_report);
-    let (sys_host, spi_cache) = {
+    let (sys_host, spi_cache, static_scans) = {
       let plan_ref = PlanIr::as_ref(&plan_rc);
-      pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
+      pinned(|| prepare_exec_host(ctx, &plan_ref, &param_li)).await?
     };
     let sql_srf = pinned(|| eval_sql_srf_map(ctx, &plan_rc, &param_li, sys_host.as_ref())).await?;
     // A native extension may call `SPI_execute` with a relation the statement
@@ -333,6 +343,7 @@ async fn execute_query_plan_rc_outer<B: KvStore + Clone + 'static>(
         sql_srf: sql_srf.clone(),
         reorder_report: Some(Rc::clone(&reorder_report)),
         stats: loaded_stats.clone(),
+        static_scans: static_scans.clone(),
       };
       let mut exec = compile_plan_rc_with_spi(ctx, Rc::clone(&plan_rc), &param_li, compile_cfg)?;
       let work_mem = ctx.engine.runtime.work_mem.max(MIN_WORK_MEM);
@@ -438,6 +449,7 @@ pub(crate) fn compile_plan_rc_with_spi<B: KvStore + Clone + 'static>(
     sql_srf,
     reorder_report,
     stats,
+    static_scans,
   } = cfg;
   // A covering GIN index answers its expression predicate exactly, so drop
   // that conjunct from the residual filter before compilation.
@@ -465,6 +477,7 @@ pub(crate) fn compile_plan_rc_with_spi<B: KvStore + Clone + 'static>(
       pushdown_map,
       sql_srf,
       stats,
+      static_scans,
     },
     param_li,
     sys_host.clone(),

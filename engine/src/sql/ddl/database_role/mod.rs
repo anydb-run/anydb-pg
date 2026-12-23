@@ -4,15 +4,16 @@ mod org_drop;
 mod rollback;
 mod usage_owner;
 
-use anydb_base::{AuthCredential, DatabaseId, EngineKind, KeyspaceId, MetaUsageCtx, OrgId};
+use anydb_base::{DatabaseId, OrgId, UserId};
 use anydb_catalog::{Error as CatalogError, OrgPolicy};
-use anydb_spi_kv::KvStore;
 use anydb_net::pid_is_broadcast;
-use anydb_org::{DbEngine, DbInstall, InstallFuture, Result as OrgResult};
 use anydb_pg_proto::{ServerSecret, random_salt};
 use anydb_pg_sysview::{BackendSignal, BackendSignalKind};
-use anydb_runtime::Error as EmbedError;
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::CapMask;
+use anydb_tenant::CAP_TENANT_ADMIN;
 use hio::{Either, select};
+pub use org_drop::PgTenantDestroy;
 pub(super) use org_drop::{drop_database_by_id, exec_drop_org};
 use rollback::rollback_created_database;
 use usage_owner::{
@@ -31,17 +32,15 @@ use super::{
     sql_has_with_force,
   },
 };
-use crate::engine::{PgProvision, normalize_db_name};
+use crate::{Error as EmbedError, engine::normalize_db_name};
 
 const ROLE_PASSWORD_ITER: u32 = 4_096;
-/// Maximum accepted cleartext password length for provisioned database logins.
-const DB_PASSWORD_MAX_LEN: usize = 1024;
 /// Upper bound of the wait for terminated local sessions to unregister.
 const DB_SESSION_DRAIN_MS: u64 = 500;
 
 /// Rejects a cluster-wide administrative command issued by a non-superuser.
 pub(super) fn require_superuser(auth: &SessionIdentity, action: &str) -> PgResult<()> {
-  if auth.is_superuser {
+  if auth.is_superuser || auth.is_system {
     Ok(())
   } else {
     Err(pg_error(
@@ -51,16 +50,30 @@ pub(super) fn require_superuser(auth: &SessionIdentity, action: &str) -> PgResul
   }
 }
 
-/// Rejects an org-level administrative command issued by a database-scoped role.
-pub(super) fn require_org_admin(auth: &SessionIdentity, action: &str) -> PgResult<()> {
-  if auth.scope == RoleScope::DatabaseScoped {
-    Err(pg_error(
-      SQLSTATE_INSUFFICIENT_PRIVILEGE,
-      format!("permission denied to {action}"),
-    ))
-  } else {
-    Ok(())
+/// Allows superusers and roles holding `CAP_TENANT_ADMIN`.
+pub(super) async fn require_tenant_admin<B: KvStore + Clone + 'static>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  action: &str,
+  budget: TimeoutBudget,
+) -> PgResult<()> {
+  if auth.is_superuser || auth.is_system {
+    return Ok(());
   }
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let role_id = RoleId::new(auth.principal_id.get());
+  if let Some(role) = engine
+    .get_role(org_id, role_id, budget)
+    .await
+    .map_err(engine_diag)?
+    && role.cap_mask.contains(CapMask::from_raw(CAP_TENANT_ADMIN))
+  {
+    return Ok(());
+  }
+  Err(pg_error(
+    SQLSTATE_INSUFFICIENT_PRIVILEGE,
+    format!("permission denied to {action}"),
+  ))
 }
 
 /// Rejects a policy or row-security change by a role that does not own `table`.
@@ -70,7 +83,7 @@ pub(super) fn require_table_owner(
   table: &str,
   action: &str,
 ) -> PgResult<()> {
-  if auth.is_superuser || owner == auth.role_id {
+  if auth.is_superuser || auth.is_system || owner == RoleId::new(auth.principal_id.get()) {
     Ok(())
   } else {
     Err(pg_error(
@@ -88,9 +101,11 @@ pub(super) async fn exec_create_database<B: KvStore + Clone + 'static>(
   sql: &str,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let role_id = RoleId::new(auth.principal_id.get());
   let raw_name = node_list_name(arena, def.name)?;
   let name = normalize_db_name(&raw_name).to_owned();
-  if resolve_database_id(engine, auth.org_id, &name, budget)
+  if resolve_database_id(engine, org_id, &name, budget)
     .await?
     .is_some()
   {
@@ -102,17 +117,15 @@ pub(super) async fn exec_create_database<B: KvStore + Clone + 'static>(
   let (template_name, owner_name) = parse_create_db_opt(sql);
   let owner_role = match owner_name.as_deref() {
     Some(owner) if !owner.eq_ignore_ascii_case("default") => {
-      Some(resolve_role_by_name(engine, auth.org_id, owner, budget).await?)
+      Some(resolve_role_by_name(engine, org_id, owner, budget).await?)
     }
     _ => None,
   };
-  let owner_role_id = owner_role
-    .as_ref()
-    .map_or(auth.role_id, |role| role.role_id);
+  let owner_role_id = owner_role.as_ref().map_or(role_id, |role| role.role_id);
 
   let template_db_id = match template_name.as_deref() {
     Some(tpl) => {
-      let cached = resolve_database_id(engine, auth.org_id, tpl, budget).await?;
+      let cached = resolve_database_id(engine, org_id, tpl, budget).await?;
       if cached.is_none()
         && !tpl.eq_ignore_ascii_case("template0")
         && !tpl.eq_ignore_ascii_case("template1")
@@ -127,10 +140,8 @@ pub(super) async fn exec_create_database<B: KvStore + Clone + 'static>(
     None => None,
   };
 
-  let owner_user_id = owner_role
-    .as_ref()
-    .map_or(auth.user_id, |role| role.user_id);
-  let created = pinned(|| engine.create_database_budget(auth.org_id, &name, owner_role_id, budget))
+  let owner_user_id = Some(UserId::new(owner_role_id.get()));
+  let created = pinned(|| engine.create_database_budget(org_id, &name, owner_role_id, budget))
     .await
     .map_err(|err| map_database_err(err, &name))?;
   if let Some(src_db_id) = template_db_id
@@ -144,14 +155,13 @@ pub(super) async fn exec_create_database<B: KvStore + Clone + 'static>(
     ))
     .await
   {
-    // A failed clone must not leave a half-populated database behind.
     rollback_created_database(engine, auth, created.db_id, budget).await;
     return Err(err);
   }
   if let Some(owner_user_id) = owner_user_id
     && owner_user_id.get() != 0
     && let Err(err) =
-      register_database_usage_owner(engine, auth.org_id, created.db_id, owner_user_id, budget).await
+      register_database_usage_owner(engine, org_id, created.db_id, owner_user_id, budget).await
   {
     rollback_created_database(engine, auth, created.db_id, budget).await;
     return Err(err);
@@ -172,9 +182,10 @@ pub(super) async fn exec_alter_database<B: KvStore + Clone + 'static>(
     budget,
     ..
   } = *ctx;
-  require_org_admin(auth, "alter database")?;
+  let org_id = OrgId::new(auth.tenant_id.get());
+  require_tenant_admin(engine, auth, "alter database", budget).await?;
   let name = normalize_db_name(raw_name);
-  let Some(db_id) = resolve_database_id(engine, auth.org_id, name, budget).await? else {
+  let Some(db_id) = resolve_database_id(engine, org_id, name, budget).await? else {
     return Err(pg_error(
       SQLSTATE_UNDEFINED_DATABASE,
       format!("database \"{name}\" does not exist"),
@@ -182,14 +193,14 @@ pub(super) async fn exec_alter_database<B: KvStore + Clone + 'static>(
   };
   if let Some(raw_target) = parse_alter_db_rename(arena, def.option_li) {
     let target = normalize_db_name(&raw_target);
-    if db_id == auth.db_id {
+    if db_id == DatabaseId::new(auth.db_id.get()) {
       return Err(pg_error(
         SQLSTATE_OBJECT_IN_USE,
         "cannot rename the currently open database",
       ));
     }
     if target != name
-      && resolve_database_id(engine, auth.org_id, target, budget)
+      && resolve_database_id(engine, org_id, target, budget)
         .await?
         .is_some()
     {
@@ -199,7 +210,7 @@ pub(super) async fn exec_alter_database<B: KvStore + Clone + 'static>(
       ));
     }
     engine
-      .rename_database_budget(auth.org_id, db_id, target, budget)
+      .rename_database_budget(org_id, db_id, target, budget)
       .await
       .map_err(|err| map_database_err(err, target))?;
     return Ok(());
@@ -207,7 +218,7 @@ pub(super) async fn exec_alter_database<B: KvStore + Clone + 'static>(
   let Some(mut db_meta) = engine
     .catalog
     .kv
-    .get_database(auth.org_id, db_id, budget)
+    .get_database(org_id, db_id, budget)
     .await
     .map_err(|err| engine_diag(err.into()))?
   else {
@@ -221,11 +232,9 @@ pub(super) async fn exec_alter_database<B: KvStore + Clone + 'static>(
   if let Some(owner_li) = def.owner {
     let owner_name = node_list_name(arena, owner_li)?;
     let new_owner = resolve_owner_target(engine, auth, &owner_name, budget).await?;
-    let fallback = (new_owner == auth.role_id)
-      .then_some(auth.user_id)
-      .flatten();
+    let fallback = Some(UserId::new(new_owner.get()));
     new_owner_user_id =
-      Some(resolve_role_owner_user(engine, auth.org_id, new_owner, fallback, budget).await?);
+      Some(resolve_role_owner_user(engine, org_id, new_owner, fallback, budget).await?);
     db_meta.owner_role_id = new_owner;
   }
   if let Some(val) = parse_db_bool_opt(sql, "is_template") {
@@ -236,37 +245,35 @@ pub(super) async fn exec_alter_database<B: KvStore + Clone + 'static>(
   }
   apply_timeout_set(&parse_timeout_set_li(sql), &mut db_meta.timeout_ceiling);
   let org_policy = engine
-    .org_store()
-    .map_err(engine_diag)?
-    .get_org(auth.org_id, budget)
+    .get_org(org_id, budget)
     .await
-    .map_err(|err| engine_diag(err.into()))?
-    .map(|org| OrgPolicy::new(org.timeout_ceiling, org.max_conn));
+    .map_err(engine_diag)?
+    .map(|org| {
+      let mut ceiling = TimeoutCeiling::default();
+      if org.timeout_ceiling != 0 {
+        ceiling.statement_ms = org.timeout_ceiling;
+      }
+      OrgPolicy::new(ceiling, 0)
+    });
   engine
     .catalog
     .kv
-    .update_database(auth.org_id, &db_meta, org_policy, budget)
+    .update_database(org_id, &db_meta, org_policy, budget)
     .await
     .map_err(|err| engine_diag(err.into()))?;
+  let _ = engine.sync_database_ext_row(org_id, &db_meta).await;
   engine
     .catalog
     .dir
     .borrow_mut()
-    .insert_database_meta(auth.org_id, db_meta.clone());
+    .insert_database_meta(org_id, db_meta.clone());
   if db_meta.owner_role_id != old_owner_role_id
     && let Some(new_owner_user_id) = new_owner_user_id
   {
-    sync_database_owner_usage(
-      engine,
-      auth.org_id,
-      db_meta.db_id,
-      new_owner_user_id,
-      budget,
-    )
-    .await?;
+    sync_database_owner_usage(engine, org_id, db_meta.db_id, new_owner_user_id, budget).await?;
   }
-  engine.bump_catalog_epoch(auth.org_id, db_meta.db_id, None);
-  engine.invalidate_org_cache(auth.org_id);
+  engine.bump_catalog_epoch(org_id, db_meta.db_id, None);
+  engine.invalidate_org_cache(org_id);
   Ok(())
 }
 
@@ -278,47 +285,31 @@ pub(super) async fn exec_alter_role<B: KvStore + Clone + 'static>(
   sql: &str,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
+  let org_id = OrgId::new(auth.tenant_id.get());
   let name = node_list_name(arena, def.name)?;
   let opts = parse_role_def_opt(arena, def, sql)?;
-  let self_target = name.eq_ignore_ascii_case(auth.role_name.as_str());
+  let self_target = name.eq_ignore_ascii_case(auth.principal_name.as_ref());
   if !auth.is_superuser && !self_target {
     return Err(pg_error(
       SQLSTATE_INSUFFICIENT_PRIVILEGE,
       format!("permission denied to alter role \"{name}\""),
     ));
   }
-  // Only a superuser may grant or revoke superuser and row-security bypass.
-  if !auth.is_superuser && (opts.superuser.is_some() || opts.bypass_rls.is_some()) {
+  if !auth.is_superuser
+    && (opts.superuser.is_some() || opts.bypass_rls.is_some() || opts.touches_role_attr())
+  {
     return Err(pg_error(
       SQLSTATE_INSUFFICIENT_PRIVILEGE,
       "permission denied to alter role attributes",
     ));
   }
-  // Role attributes gate login, database creation, role administration and
-  // replication, so PostgreSQL refuses to let any role widen its own set: a
-  // plain role and a `CREATEROLE` holder alike may only self-alter non-
-  // privilege state such as a password or a session default.
-  if !auth.is_superuser && self_target && opts.touches_role_attr() {
-    return Err(pg_error(
-      SQLSTATE_INSUFFICIENT_PRIVILEGE,
-      format!("role \"{name}\" cannot alter its own role attributes"),
-    ));
-  }
-  // A role's timeout ceiling bounds every later session of that role, so a
-  // database-scoped role must not raise or lower its own ceiling. Only a
-  // superuser or an org administrator may rewrite it.
-  if !opts.timeout_li.is_empty() && !auth.is_superuser && auth.scope == RoleScope::DatabaseScoped {
-    return Err(pg_error(
-      SQLSTATE_INSUFFICIENT_PRIVILEGE,
-      "permission denied to alter role timeout",
-    ));
+  if !opts.timeout_li.is_empty() && !auth.is_superuser {
+    require_tenant_admin(engine, auth, "alter role timeout", budget).await?;
   }
   let Some(mut role) = engine
-    .org_store()
-    .map_err(engine_diag)?
-    .get_role_by_name(auth.org_id, EngineKind::Pg, &name, budget)
+    .get_role_by_name(org_id, &name, budget)
     .await
-    .map_err(|err| engine_diag(err.into()))?
+    .map_err(engine_diag)?
   else {
     return Err(pg_error(
       SQLSTATE_UNDEFINED_OBJECT,
@@ -338,16 +329,15 @@ pub(super) async fn exec_alter_role<B: KvStore + Clone + 'static>(
     role.can_replicate = can_replicate;
   }
   if let Some(pw_opt) = opts.password {
-    let verifier = match pw_opt {
+    role.scram_verifier = match pw_opt {
       Some(pw) => Some(password_verifier(pw.as_bytes())?),
       None => None,
     };
-    role.set_scram_verifier(verifier);
   }
   if let Some(target_role) = opts.set_role {
     let db_id = match opts.in_database {
       Some(db_name) => Some(
-        resolve_database_id(engine, auth.org_id, &db_name, budget)
+        resolve_database_id(engine, org_id, &db_name, budget)
           .await?
           .ok_or_else(|| {
             pg_error(
@@ -369,11 +359,10 @@ pub(super) async fn exec_alter_role<B: KvStore + Clone + 'static>(
     role.bypass_rls = bypass_rls;
   }
   if let Some(superuser) = opts.superuser {
-    role.scope = if superuser {
-      RoleScope::ClusterSuperuser
-    } else {
-      RoleScope::DatabaseScoped
-    };
+    role.superuser = superuser;
+    if superuser {
+      role.cap_mask = CapMask::ALL;
+    }
   }
   apply_timeout_set(&opts.timeout_li, &mut role.timeout_ceiling);
   engine
@@ -408,7 +397,8 @@ pub(super) async fn exec_drop_database<B: KvStore + Clone + 'static>(
   sql: &str,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  require_org_admin(auth, "drop database")?;
+  let org_id = OrgId::new(auth.tenant_id.get());
+  require_tenant_admin(engine, auth, "drop database", budget).await?;
   let force = drop.force || sql_has_with_force(sql);
   for &node_id in arena.list_slice(drop.name_li) {
     let parts = node_id_part_li(arena, node_id);
@@ -416,7 +406,7 @@ pub(super) async fn exec_drop_database<B: KvStore + Clone + 'static>(
       continue;
     };
     let name = normalize_db_name(&raw_name);
-    let db_id = resolve_database_id(engine, auth.org_id, name, budget)
+    let db_id = resolve_database_id(engine, org_id, name, budget)
       .await?
       .ok_or_else(|| {
         PgDiag::new(
@@ -429,21 +419,21 @@ pub(super) async fn exec_drop_database<B: KvStore + Clone + 'static>(
       Err(_) if drop.if_exists => continue,
       Err(diag) => return Err(diag.into()),
     };
-    if db_id == auth.db_id {
+    if db_id == DatabaseId::new(auth.db_id.get()) {
       return Err(pg_error(
         SQLSTATE_OBJECT_IN_USE,
         "cannot drop the currently open database",
       ));
     }
-    if !force && active_db_session_cnt(engine, auth.org_id, db_id, budget).await > 0 {
+    if !force && active_db_session_cnt(engine, org_id, db_id, budget).await > 0 {
       return Err(pg_error(
         SQLSTATE_OBJECT_IN_USE,
         format!("database \"{name}\" is being accessed by other users"),
       ));
     }
     if force {
-      terminate_db_session_li(engine, auth.org_id, db_id, budget).await;
-      drain_db_session_li(engine, auth.org_id, db_id, budget).await;
+      terminate_db_session_li(engine, org_id, db_id, budget).await;
+      drain_db_session_li(engine, org_id, db_id, budget).await;
     }
 
     drop_database_by_id(engine, auth, db_id, budget).await?;
@@ -459,18 +449,17 @@ pub(super) async fn exec_drop_role<B: KvStore + Clone + 'static>(
   drop: &DropStmt,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  require_org_admin(auth, "drop role")?;
+  let org_id = OrgId::new(auth.tenant_id.get());
+  require_tenant_admin(engine, auth, "drop role", budget).await?;
   for id in arena.list_slice(drop.name_li) {
     let part_li = node_id_part_li(arena, *id);
     let Some(name) = part_li.last().cloned() else {
       continue;
     };
     let Some(role) = engine
-      .org_store()
-      .map_err(engine_diag)?
-      .get_role_by_name(auth.org_id, EngineKind::Pg, &name, budget)
+      .get_role_by_name(org_id, &name, budget)
       .await
-      .map_err(|err| engine_diag(err.into()))?
+      .map_err(engine_diag)?
     else {
       if drop.if_exists {
         continue;
@@ -480,14 +469,14 @@ pub(super) async fn exec_drop_role<B: KvStore + Clone + 'static>(
         format!("role \"{name}\" does not exist"),
       ));
     };
-    if role.scope == RoleScope::ClusterSuperuser && !auth.is_superuser {
+    if role.superuser && !auth.is_superuser {
       return Err(pg_error(
         SQLSTATE_INSUFFICIENT_PRIVILEGE,
         format!("permission denied to drop role \"{name}\""),
       ));
     }
     engine
-      .drop_role_budget(auth.org_id, role.role_id, budget)
+      .drop_role_budget(org_id, role.role_id, budget)
       .await
       .map_err(engine_diag)?;
   }
@@ -503,16 +492,14 @@ pub(super) async fn exec_create_role<B: KvStore + Clone + 'static>(
   sql: &str,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  require_org_admin(auth, "create role")?;
-  // `CREATEROLE` is an explicit catalog privilege; an org administrator
-  // without the flag must not mint roles for the org.
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let role_id = RoleId::new(auth.principal_id.get());
+  require_tenant_admin(engine, auth, "create role", budget).await?;
   if !auth.is_superuser {
     let creator = engine
-      .org_store()
-      .map_err(engine_diag)?
-      .get_role(auth.org_id, EngineKind::Pg, auth.role_id, budget)
+      .get_role(org_id, role_id, budget)
       .await
-      .map_err(|err| engine_diag(err.into()))?;
+      .map_err(engine_diag)?;
     if !creator.is_some_and(|role| role.can_create_role) {
       return Err(pg_error(
         SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -523,17 +510,16 @@ pub(super) async fn exec_create_role<B: KvStore + Clone + 'static>(
   let opts = parse_role_def_opt(arena, def, sql)?;
   let superuser = opts.superuser.unwrap_or(false);
   let bypass_rls = opts.bypass_rls.unwrap_or(false);
-  // A non-superuser must not mint a superuser or a row-security bypass role.
   if (superuser || bypass_rls) && !auth.is_superuser {
     return Err(pg_error(
       SQLSTATE_INSUFFICIENT_PRIVILEGE,
       "permission denied to create superuser role",
     ));
   }
-  let scope = if superuser {
-    RoleScope::ClusterSuperuser
+  let cap_mask = if superuser {
+    CapMask::ALL
   } else {
-    RoleScope::DatabaseScoped
+    CapMask::from_raw(0)
   };
   let can_login = opts.can_login.unwrap_or(opts.is_user);
   let can_create_db = superuser || opts.can_create_db.unwrap_or(false);
@@ -547,10 +533,11 @@ pub(super) async fn exec_create_role<B: KvStore + Clone + 'static>(
   pinned(|| {
     engine.create_role_budget(
       CreateRoleSpec {
-        org_id: auth.org_id,
+        org_id,
         allowed_db_id: None,
         name: &name,
-        scope,
+        superuser,
+        cap_mask,
         can_login,
         can_create_db,
         can_create_role,
@@ -702,57 +689,4 @@ fn password_verifier(raw: &[u8]) -> PgResult<Vec<u8>> {
       .encode()
       .into_bytes(),
   )
-}
-
-/// Real PostgreSQL [`DbEngine`] adapter backing `anydb.db` provisioning.
-///
-/// It reuses the same data keyspace, SCRAM-SHA-256 verifier generator and
-/// catalog database installer as standard `CREATE DATABASE` provisioning.
-pub(crate) struct PgAdminDbEngine<B: KvStore + Clone + 'static> {
-  provision: PgProvision<B>,
-}
-
-impl<B: KvStore + Clone + 'static> PgAdminDbEngine<B> {
-  fn new(client: B, keyspace: KeyspaceId, meta_usage: MetaUsageCtx) -> Self {
-    Self {
-      provision: PgProvision::new(client, keyspace).with_meta_usage(meta_usage),
-    }
-  }
-}
-
-impl<B: KvStore + Clone + 'static> DbEngine for PgAdminDbEngine<B> {
-  fn kind(&self) -> EngineKind {
-    EngineKind::Pg
-  }
-
-  fn keyspace_id(&self) -> u32 {
-    self.provision.keyspace_id()
-  }
-
-  fn credential(&self, password: &[u8]) -> OrgResult<AuthCredential> {
-    if password.is_empty() || password.len() > DB_PASSWORD_MAX_LEN {
-      return Err(anydb_org::Error::InvalidReservation);
-    }
-    let verifier = password_verifier(password).map_err(|_| anydb_org::Error::InvalidReservation)?;
-    self.provision.credential(&verifier)
-  }
-
-  fn valid_login(&self, credential: &AuthCredential) -> bool {
-    self.provision.valid_login(credential)
-  }
-
-  fn install<'a>(&'a self, job: &'a DbInstall, budget: TimeoutBudget) -> InstallFuture<'a> {
-    self.provision.install(job, budget)
-  }
-}
-
-impl<B: KvStore + Clone + 'static> EngineCtx<B> {
-  /// Builds the real PostgreSQL provisioning adapter for `anydb.db` DML.
-  pub(crate) fn admin_pg_engine(&self) -> PgAdminDbEngine<B> {
-    PgAdminDbEngine::new(
-      self.backend.clone(),
-      self.store.keyspace.id(),
-      self.runtime.meta_usage.clone(),
-    )
-  }
 }

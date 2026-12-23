@@ -13,10 +13,10 @@
 use core::time::Duration;
 use std::{cell::RefCell, error, io, net::Ipv4Addr, rc::Rc, time::Instant};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
-  EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage,
+  AnyDbConfig, EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage,
   auth::auth_lookup,
   engine::{SubscriptionSyncState, subscription_state_key},
 };
@@ -26,7 +26,6 @@ use anydb_pg_proto::{
 };
 use anydb_pg_repl::{Error as ReplError, InboundSink, PgReplSubscriber, SslMode, SubscriberCfg};
 use anydb_pg_server::{Incoming, Listener};
-use anydb_runtime::AnyDbConfig;
 use hio_exec::sleep;
 use hio_sync::AbortSource;
 use probe_store::{ProbeMetric, ProbeStore};
@@ -337,7 +336,7 @@ async fn direct_stream_and_abort_retains_handle_until_retry_succeeds() -> TestRe
       backend: client.clone(),
     },
     Rc::clone(engine.probe().dir),
-    org.org_id,
+    OrgId::new(org.tenant_id),
     database.db_id,
     Rc::clone(engine.probe().auto_id),
   );
@@ -458,11 +457,11 @@ async fn reconnect_waits_for_confirmed_cleanup_and_replays_once() -> TestResult 
     .probe()
     .dir
     .borrow()
-    .subscription_li(org.org_id, database.db_id)
+    .subscription_li(OrgId::new(org.tenant_id), database.db_id)
     .find(|entry| entry.name == "sub_r13p13")
     .ok_or("subscription catalog entry missing")?
     .pg_oid;
-  let sync_key = subscription_state_key(org.org_id, database.db_id, sub_oid);
+  let sync_key = subscription_state_key(OrgId::new(org.tenant_id), database.db_id, sub_oid);
 
   let mut saw_rollback_err = false;
   for _ in 0..80 {

@@ -1,10 +1,14 @@
 //! `ANALYZE` target parsing and catalog resolution.
 
-use anydb_spi_kv::KvStore;
+use anydb_base::DatabaseId;
 use anydb_pg_parser::{AstArena, Node, NodeList, Stmt, parse};
+use anydb_spi_kv::KvStore;
 
 use super::*;
-use crate::sql::{ddl::context::resolve_object_schema, util::effective_search_path};
+use crate::{
+  engine::{OrgId, RoleId},
+  sql::{ddl::context::resolve_object_schema, util::effective_search_path},
+};
 
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Collects statistics for `ANALYZE` / `ANALYSE`.
@@ -78,8 +82,13 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     if spec_li.is_empty() {
       let dir = self.engine.catalog.dir.borrow();
       let mut out = Vec::new();
-      for (_, embed) in dir.table_li(self.identity.auth.org_id, self.identity.auth.db_id) {
-        if self.identity.auth.is_superuser || embed.meta.owner == self.identity.auth.role_id {
+      for (_, embed) in dir.table_li(
+        OrgId::new(self.identity.auth.tenant_id.get()),
+        DatabaseId::new(self.identity.auth.db_id.get()),
+      ) {
+        if self.identity.auth.is_superuser
+          || embed.meta.owner == RoleId::new(self.identity.auth.principal_id.get())
+        {
           out.push(analyze_target(embed.meta.clone(), &[])?);
         }
       }
@@ -104,19 +113,22 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   }
 
   /// Resolves one target and enforces ownership.
-  fn resolve_target_relation(&self, spec: &AnalyzeSpec, search_li: &[String]) -> PgResult<TableMeta> {
-    let Some(meta) = resolve_relation_meta(
-      &self.engine,
-      &self.identity.auth,
-      &spec.part_li,
-      search_li,
-    ) else {
+  fn resolve_target_relation(
+    &self,
+    spec: &AnalyzeSpec,
+    search_li: &[String],
+  ) -> PgResult<TableMeta> {
+    let Some(meta) =
+      resolve_relation_meta(&self.engine, &self.identity.auth, &spec.part_li, search_li)
+    else {
       return Err(pg_error(
         SQLSTATE_UNDEFINED_TABLE,
         format!("relation \"{}\" does not exist", spec.part_li.join(".")),
       ));
     };
-    if !self.identity.auth.is_superuser && meta.owner != self.identity.auth.role_id {
+    if !self.identity.auth.is_superuser
+      && meta.owner != RoleId::new(self.identity.auth.principal_id.get())
+    {
       return Err(pg_error(
         SQLSTATE_INSUFFICIENT_PRIVILEGE,
         format!("must be owner of table {}", meta.name.as_str()),
@@ -174,19 +186,30 @@ pub(super) fn resolve_relation_meta<B: KvStore + Clone + 'static>(
   part_li: &[String],
   search_li: &[String],
 ) -> Option<TableMeta> {
-  let (schema_id, name) = resolve_object_schema(engine, auth, part_li, search_li, |schema_id, name| {
-    engine
-      .catalog
-      .dir
-      .borrow()
-      .table_in(auth.org_id, auth.db_id, schema_id, name)
-      .is_some()
-  })?;
+  let (schema_id, name) =
+    resolve_object_schema(engine, auth, part_li, search_li, |schema_id, name| {
+      engine
+        .catalog
+        .dir
+        .borrow()
+        .table_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          name,
+        )
+        .is_some()
+    })?;
   engine
     .catalog
     .dir
     .borrow()
-    .table_in(auth.org_id, auth.db_id, schema_id, &name)
+    .table_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+      &name,
+    )
     .map(|embed| embed.meta.clone())
 }
 

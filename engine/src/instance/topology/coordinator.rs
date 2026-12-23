@@ -2,7 +2,7 @@
 
 use anydb_base::{OrgId, TimeoutBudget};
 use anydb_catalog::NodeLease;
-use anydb_runtime::{Error, Result};
+use crate::{Error, Result};
 use hio_chan::{AsyncRx, AsyncTx, MAsyncTx, TrySendErr, mpsc, oneshot::OneshotTx, spsc};
 use ihash::{HashMap, HashMapExt};
 

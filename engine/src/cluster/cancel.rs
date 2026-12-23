@@ -3,13 +3,13 @@ use std::mem::take;
 use anydb_catalog::{CATALOG_SCAN_PAGE_ROW_MAX, RawPair};
 use anydb_net::PID_NODE_MASK;
 use anydb_pg_server::cluster::WireCancel;
-use anydb_runtime::runtime::reopen_feed;
 use hio_chan::{AsyncRx, spsc};
 
 use super::{
   fanout::{NodeCancelMsg, NodeNotifyMsg, apply_fanout_cancel, deliver_fanout_notify},
   *,
 };
+use crate::cdc_feed::reopen_feed;
 
 /// Maximum reclaim writes committed by one cancel-signal cleanup batch.
 const CANCEL_SIGNAL_DELETE_BATCH: usize = 256;
@@ -38,7 +38,7 @@ fn local_node_id<B: KvStore + Clone + 'static>(engine: &EngineCtx<B>) -> u64 {
 fn cancel_cfg(start: Tso, local_node: u64) -> CdcResult<PipelineCfg> {
   let begin = cancel_signal_prefix(local_node);
   let end = prefix_end(&begin).ok_or(AnydbCdcError::Aborted)?;
-  let mut cfg = PipelineCfg::new(EngineKind::Pg, start);
+  let mut cfg = PipelineCfg::new(EngineId::PG, start);
   cfg.old_value = false;
   cfg.filter_loop = false;
   Ok(cfg.with_key_range(begin, end))
@@ -667,7 +667,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> NotifyListenerSpi
 /// The listener only projects `SYS_NOTIFY_LOG` rows. Narrowing the range stops
 /// every core from decoding user-row writes during a write burst.
 fn notify_cfg(start: Tso) -> PipelineCfg {
-  let mut cfg = PipelineCfg::new(EngineKind::Pg, start);
+  let mut cfg = PipelineCfg::new(EngineId::PG, start);
   cfg.old_value = false;
   cfg.filter_loop = false;
   cfg.with_key_range(

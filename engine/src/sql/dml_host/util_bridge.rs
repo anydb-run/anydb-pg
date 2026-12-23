@@ -2,11 +2,12 @@
 
 use core::ops::Range;
 
+use anydb_base::DatabaseId;
 use anydb_exec::unnest_item_li;
 use anydb_spi_kv::KvStore;
 
 use super::*;
-use crate::engine::IncomingFk;
+use crate::engine::{IncomingFk, OrgId};
 
 /// Evaluates one expression, reserving distributed sequence values on demand.
 pub(super) async fn eval_expr_with_refill<B: KvStore + Clone + 'static>(
@@ -140,7 +141,11 @@ pub(super) fn table_fk_li<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .table_by_id(auth.org_id, auth.db_id, table_id)
+    .table_by_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      table_id,
+    )
     .map(|table| table.fk_li.clone())
     .unwrap_or_default()
 }
@@ -156,15 +161,24 @@ pub(super) fn referencing_fk_li<B: KvStore + Clone + 'static>(
   parent: &TableMeta,
 ) -> Vec<IncomingFk> {
   let dir = engine.catalog.dir.borrow();
-  let mut out = dir.incoming_fk_li(auth.org_id, auth.db_id, parent.table_id);
+  let mut out = dir.incoming_fk_li(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    parent.table_id,
+  );
   // If `parent` is a partition leaf, also include FKs targeting its partition
   // ancestors so direct DML on a leaf enforces/cascades parent constraints.
   let mut cur_id = parent.table_id;
-  while let Some(anc_id) = engine
-    .tier2
-    .parent_of_child(auth.org_id, auth.db_id, cur_id)
-  {
-    for item in dir.incoming_fk_li(auth.org_id, auth.db_id, anc_id) {
+  while let Some(anc_id) = engine.tier2.parent_of_child(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    cur_id,
+  ) {
+    for item in dir.incoming_fk_li(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      anc_id,
+    ) {
       if !out.iter().any(|existing| {
         existing.child.table_id == item.child.table_id
           && existing
@@ -182,7 +196,11 @@ pub(super) fn referencing_fk_li<B: KvStore + Clone + 'static>(
   // child's catalog entry without rebuilding `incoming_fk`, so resolve the
   // current child `TableMeta` to keep secondary index and column metadata live.
   for item in &mut out {
-    if let Some(live) = dir.table_by_id(auth.org_id, auth.db_id, item.child.table_id) {
+    if let Some(live) = dir.table_by_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      item.child.table_id,
+    ) {
       item.child = live.meta.clone();
     }
   }
@@ -203,7 +221,11 @@ pub(super) fn referencing_fk_li<B: KvStore + Clone + 'static>(
     out.retain(|item| {
       let fk_name = item.fk.name.as_str().to_ascii_lowercase();
       let mut cid = item.child.table_id;
-      while let Some(anc_id) = engine.tier2.parent_of_child(auth.org_id, auth.db_id, cid) {
+      while let Some(anc_id) = engine.tier2.parent_of_child(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        cid,
+      ) {
         if present
           .iter()
           .any(|(tid, name)| *tid == anc_id && *name == fk_name)

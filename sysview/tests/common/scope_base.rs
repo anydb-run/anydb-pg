@@ -1,13 +1,14 @@
 //! Catalog fixtures shared by the multi-scope virtual view tests.
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, ConstraintMeta, DatabaseMeta, ReplicaIdentity, TableMeta};
 use anydb_pg_sysview::{
   Lookup, SessionAuth, SnapshotSource, SysContext, VirtualSysTableScan, relation_in,
 };
 use anydb_plan::{SchemaMeta, TableSnapshot, ViewColumn, ViewMeta};
+use anydb_spi_tenant::CapMask;
 use hipstr::LocalHipStr;
 
 pub trait DatumExt {
@@ -138,7 +139,7 @@ pub fn org_admin_ctx() -> SysContext {
     "org_a",
     "alice",
   )
-  .with_scope(RoleScope::OrgAdmin);
+  .with_cap_mask(CapMask::ALL);
   SysContext::new(session, 1_700_000_000, 4242)
 }
 

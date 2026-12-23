@@ -4,14 +4,15 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_exec::{TABLE_STAT_COL, stats_key};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup};
+use anydb_pg_engine::{
+  AnyDbConfig, EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup,
+};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_plan::stats::{AnalyzeColumnResp, AnalyzeResp, encode_sample};
-use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use probe_store::ProbeStore;
@@ -34,7 +35,7 @@ fn warm_stats_and_invalidation_zero_rpc_under_live_lease() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),

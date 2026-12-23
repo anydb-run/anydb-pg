@@ -2,10 +2,12 @@
 
 use std::rc::Rc;
 
-use anydb_spi_kv::KvStore;
 use anydb_pg_sysview::{CatalogKind, RelSource, RelationSpec};
+use anydb_spi_kv::KvStore;
+use anydb_spi_type::TableId as SpiTableId;
 
 use super::{prelude::*, *};
+use crate::static_rel::{StaticRowChunkSource, StaticScanMap};
 
 pub(super) struct SubLeafCfg<'a, B: KvStore + Clone + 'static> {
   pub(super) plan_rc: &'a Rc<PlanIr>,
@@ -13,6 +15,8 @@ pub(super) struct SubLeafCfg<'a, B: KvStore + Clone + 'static> {
   pub(super) txn: Rc<Mutex<SqlTxn<B>>>,
   pub(super) param_owned: &'a [OwnedDatum],
   pub(super) sys_host: Option<Rc<PgQueryHost<B>>>,
+  pub(super) engine_rc: Rc<EngineCtx<B>>,
+  pub(super) static_scans: Option<Rc<StaticScanMap>>,
 }
 
 pub(super) fn build_sub_leaf<B: KvStore + Clone + 'static>(
@@ -23,6 +27,8 @@ pub(super) fn build_sub_leaf<B: KvStore + Clone + 'static>(
   let param_owned = cfg.param_owned.to_vec();
   let plan_for_leaf = Rc::clone(cfg.plan_rc);
   let sys_host = cfg.sys_host;
+  let engine_rc = cfg.engine_rc;
+  let static_scans = cfg.static_scans;
   // Route sub-plan scans through the unified `PushdownSplitter` pipeline
   // so key ranges and pushdown decisions match top-level execution.
   let mut pushdown_map: HashMap<PlanId, PushdownPlan> = HashMap::new();
@@ -55,8 +61,6 @@ pub(super) fn build_sub_leaf<B: KvStore + Clone + 'static>(
         let Some(meta) = table_map.get(&scan.table_id).cloned() else {
           return Err(ExecError::Invalid("scanned relation is not in catalog"));
         };
-        let handle = handle_col(&meta);
-        let store = TableStore::new(meta.clone(), handle).map_err(ExecError::from)?;
         let projection = extract_col_ref_li(plan, scan.col_li.clone())?;
         let mut out_ty: Vec<SqlType> = projection
           .iter()
@@ -69,6 +73,39 @@ pub(super) fn build_sub_leaf<B: KvStore + Clone + 'static>(
         for sys in &scan.sys_col_li {
           out_ty.push(sys.sql_type());
         }
+        if scan.table_id.get() <= SpiTableId::STATIC_MAX
+          && let Some(schema) = engine_rc.static_schema(scan.table_id)
+        {
+          let rows = static_scans
+            .as_ref()
+            .and_then(|map| map.rows(scan.table_id))
+            .map(<[_]>::to_vec)
+            .unwrap_or_default();
+          let mut exec = PhysExec::Scan(Box::new(ScanExec::Chunk(ChunkRowsExec::new(
+            out_ty.clone(),
+            Box::new(StaticRowChunkSource::new(
+              rows,
+              projection,
+              scan.sys_col_li.clone(),
+              schema,
+            )),
+          ))));
+          if let Some(expr) = scan.filter {
+            let pred = Predicate::Bound(ScalarExpr::Bound(Box::new(anydb_exec::BoundScalar {
+              plan: Rc::clone(&plan_for_leaf),
+              expr,
+              slot: Rc::new(SlotValue {
+                param_li: param_owned.clone(),
+                ..SlotValue::default()
+              }),
+            })));
+            let exec_schema = exec.schema().to_vec();
+            exec = PhysExec::Filter(FilterExec::new(Box::new(exec), pred, exec_schema));
+          }
+          return Ok(Some(Box::new(exec)));
+        }
+        let handle = handle_col(&meta);
+        let store = TableStore::new(meta.clone(), handle).map_err(ExecError::from)?;
         let mut table_scan = TableScanExec::new(store, Rc::clone(&txn), projection.clone(), out_ty)
           .with_sys_col_li(scan.sys_col_li.clone());
         if let Some(pushdown) = pushdown_map.get(&id)

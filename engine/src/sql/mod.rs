@@ -7,22 +7,25 @@
 //! while invalidating cached snapshots via `catalog_epoch` and cached plans
 //! via per-table version vectors.
 
+use anydb_base::DatabaseId;
 use anydb_pg_parser::{CreateObject, Node};
 use anydb_pg_proto::pg_error;
 
 use crate::{
   catalog_store::{MetaKey, extension_object, live_routine_info, persist_c_func_row},
   cluster::{SessionActivity, SessionCancel, embedded_pid},
+  engine,
 };
-pub(crate) mod admin;
 pub mod cron;
 pub(crate) mod ddl;
+pub use ddl::PgTenantDestroy;
 pub(crate) mod dml_host;
 #[doc(hidden)]
 pub mod exec_bridge;
 mod portal_stream;
 mod repl_pub;
 pub(crate) use tier2::SessionStmtTriggerReq;
+pub(crate) mod usage_snapshot;
 pub(crate) mod util;
 use core::{
   cell::{OnceCell, RefCell},
@@ -35,14 +38,12 @@ use std::{borrow::Cow, rc::Rc, time::Instant};
 
 pub(crate) use anydb_base::cold_pin as pinned;
 use anydb_base::{
-  ColId, Datum, EffectiveTimeout, EngineKind, Oid, OidMap, OwnedDatum, PgDiag, RoleId, RoleScope,
-  SchemaId, SqlType, TableId, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind, Tso, now_us,
+  ColId, Datum, EffectiveTimeout, Oid, OidMap, OrgId, OwnedDatum, PgDiag, RoleId, SchemaId,
+  SqlType, TableId, TimeoutBudget, TimeoutCfg, TimeoutKind, Tso, UserId, now_us,
 };
 use anydb_catalog::{SchemaFence, TableMeta};
-use anydb_engine_spi::{PluginScope, SessionIdentity};
 use anydb_exec::DataChunk;
 use anydb_expr::{EvalCtx, EvalEffect, cast_datum};
-use anydb_spi_kv::KvStore;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{
   SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
@@ -70,6 +71,9 @@ use anydb_plan::{
   BindContext, CatalogView, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta,
   RoleContext, StmtKind, plan_cache::normalize_sql, resolve_role_member, rls::Cmd as RlsCmd,
 };
+use anydb_plugin_core::PluginScope;
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::SessionIdentity;
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TxnOutcome};
 use hio::{Either, select, spawn_local, try_current_driver};
 use hio_exec::{sleep, timeout_at};
@@ -662,8 +666,8 @@ impl<B: KvStore + Clone + 'static> Drop for EmbedSqlSession<B> {
     self.engine.release_active_txn(pid);
     self.engine.unregister_session(pid);
     self.release_table_locks();
-    let org = self.identity.auth.org_id;
-    let db = self.identity.auth.db_id;
+    let org = engine::OrgId::new(self.identity.auth.tenant_id.get());
+    let db = DatabaseId::new(self.identity.auth.db_id.get());
     let _ = self.engine.unpin_db(org, db);
     let session = self.advisory_session();
     let has_adv = self.engine.take_advisory_on_drop(session);

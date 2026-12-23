@@ -4,7 +4,7 @@ use anydb_base::{DatabaseId, OidMap, RoleId, SchemaId};
 use anydb_catalog::MetaObject;
 use anydb_fts_core::TsConfig;
 use anydb_index::VectorMetric;
-use anydb_runtime::Result;
+use crate::Result;
 
 use super::{
   acl_codec::{

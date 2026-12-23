@@ -3,10 +3,7 @@ use std::cell::RefCell;
 use anydb_cdc::{DEFAULT_PENDING_CAP, WatchRouter};
 use anydb_ddl::GcLeaseStamp;
 use anydb_exec::parallel::{PARALLEL_QUEUE_CAP, ParallelEndpoint, spawn_worker};
-use anydb_usage::{
-  SETTLE_GRACE_MS, UsageStore, UsageTarget, meta_retention_range, raw_retention_range,
-  settleable_hour_from_ms,
-};
+use anydb_usage::{SETTLE_GRACE_MS, UsageTarget, settleable_hour_from_ms};
 
 use super::{usage_batch::*, *};
 use crate::{

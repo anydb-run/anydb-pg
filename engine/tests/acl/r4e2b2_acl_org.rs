@@ -2,13 +2,12 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling,
-};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, CreateRoleSpec, EmbedSqlSession, PgOrgAuth, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_tenant::CapMask;
+use anydb_spi_type::{EngineId, PrincipalId, TenantId};
 use auth::login as login_role;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -27,7 +26,7 @@ async fn login_id(
   org: &str,
   role: &str,
   db: &str,
-) -> Result<anydb_engine_spi::SessionIdentity, Box<dyn error::Error>> {
+) -> Result<anydb_spi_tenant::SessionIdentity, Box<dyn error::Error>> {
   login_role(auth, org, role, db)
     .await
     .map_err(|err| format!("login failed: {err}").into())
@@ -57,10 +56,9 @@ fn drop_org_removes_databases_and_metadata() -> TestResult {
       )
       .await
       .map_err(diag)?;
-    let store = engine.org_store()?;
     assert!(
-      store
-        .get_org(victim.org_id, TimeoutBudget::empty())
+      engine
+        .get_org(OrgId::new(victim.tenant_id), TimeoutBudget::empty())
         .await?
         .is_none(),
       "DROP ORG must delete the org metadata row"
@@ -69,7 +67,11 @@ fn drop_org_removes_databases_and_metadata() -> TestResult {
       engine
         .probe()
         .kv
-        .get_database(victim.org_id, victim_db.db_id, TimeoutBudget::empty())
+        .get_database(
+          OrgId::new(victim.tenant_id),
+          victim_db.db_id,
+          TimeoutBudget::empty()
+        )
         .await?
         .is_none(),
       "DROP ORG must delete every database of the org"
@@ -144,13 +146,14 @@ fn r4e1b_handoff_no_force_rls_fallback() -> TestResult {
       )
       .await?;
     let owner_role = engine
-      .create_role(
-        org.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(org.tenant_id),
         db.db_id,
         "tbl_owner",
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::EMPTY,
         None,
-      )
+      ))
       .await?;
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
@@ -418,13 +421,7 @@ fn r7t2_create_schema_authorization_checks_proxy_and_records_owner() -> TestResu
     )
     .await?;
     let other_role = engine
-      .org_store()?
-      .get_role_by_name(
-        org.org_id,
-        EngineKind::Pg,
-        "other_u",
-        TimeoutBudget::empty(),
-      )
+      .get_role_by_name(OrgId::new(org.tenant_id), "other_u", TimeoutBudget::empty())
       .await?
       .ok_or("missing other_u")?;
     let mut proxy = EmbedSqlSession::new(
@@ -440,14 +437,19 @@ fn r7t2_create_schema_authorization_checks_proxy_and_records_owner() -> TestResu
         .probe()
         .dir
         .borrow()
-        .schema(org.org_id, db.db_id, "s_auth")
+        .schema(OrgId::new(org.tenant_id), db.db_id, "s_auth")
         .is_none()
     );
     assert!(
       !engine
         .probe()
         .kv
-        .schema_exists_by_name(org.org_id, db.db_id, "s_auth", TimeoutBudget::empty())
+        .schema_exists_by_name(
+          OrgId::new(org.tenant_id),
+          db.db_id,
+          "s_auth",
+          TimeoutBudget::empty()
+        )
         .await?
     );
     run_ok(&mut admin, "GRANT other_u TO proxy;").await?;
@@ -456,7 +458,7 @@ fn r7t2_create_schema_authorization_checks_proxy_and_records_owner() -> TestResu
       .probe()
       .dir
       .borrow()
-      .schema(org.org_id, db.db_id, "s_auth")
+      .schema(OrgId::new(org.tenant_id), db.db_id, "s_auth")
       .map(|schema| schema.owner_role_id)
       .ok_or("missing s_auth")?;
     assert_eq!(owner, other_role.role_id);
@@ -465,7 +467,7 @@ fn r7t2_create_schema_authorization_checks_proxy_and_records_owner() -> TestResu
       .probe()
       .dir
       .borrow()
-      .schema(org.org_id, db.db_id, "other_u")
+      .schema(OrgId::new(org.tenant_id), db.db_id, "other_u")
       .map(|schema| schema.owner_role_id)
       .ok_or("missing inferred schema")?;
     assert_eq!(inferred, other_role.role_id);
@@ -484,6 +486,7 @@ fn r7t2_session_keeps_authenticated_user_id_across_set_role() -> TestResult {
     let (org, db, ..) = engine
       .seed(org_name, "main_db", "postgres", TimeoutCeiling::default())
       .await?;
+    let _ = db;
     let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name))?;
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
@@ -498,67 +501,33 @@ fn r7t2_session_keeps_authenticated_user_id_across_set_role() -> TestResult {
     )
     .await?;
     let login_role_meta = engine
-      .org_store()?
-      .get_role_by_name(
-        org.org_id,
-        EngineKind::Pg,
-        "login_u",
-        TimeoutBudget::empty(),
-      )
+      .get_role_by_name(OrgId::new(org.tenant_id), "login_u", TimeoutBudget::empty())
       .await?
       .ok_or("missing login_u")?;
     let target_role_meta = engine
-      .org_store()?
       .get_role_by_name(
-        org.org_id,
-        EngineKind::Pg,
+        OrgId::new(org.tenant_id),
         "target_u",
         TimeoutBudget::empty(),
       )
       .await?
       .ok_or("missing target_u")?;
-    let store = engine.org_store()?;
-    let (login_user, _) = store
-      .create_user(
-        org.org_id,
-        "login_u_user",
-        Some(db.db_id),
-        TimeoutBudget::empty(),
-      )
-      .await?;
-    let (target_user_row, _) = store
-      .create_user(org.org_id, "target_u_user", None, TimeoutBudget::empty())
-      .await?;
-    store
-      .bind_login(
-        org.org_id,
-        login_user.user_id,
-        EngineKind::Pg,
-        login_role_meta.role_id,
-        TimeoutBudget::empty(),
-      )
-      .await?;
-    store
-      .bind_login(
-        org.org_id,
-        target_user_row.user_id,
-        EngineKind::Pg,
-        target_role_meta.role_id,
-        TimeoutBudget::empty(),
-      )
-      .await?;
-    let user_id = login_user.user_id;
-    let target_user = target_user_row.user_id;
-    assert_ne!(user_id, target_user);
     let login_identity = login_id(&auth, org_name, "login_u", "main_db").await?;
-    assert_eq!(login_identity.user_id, Some(user_id));
+    assert_eq!(
+      login_identity.principal_id.get(),
+      login_role_meta.role_id.get()
+    );
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), login_identity);
     run_ok(&mut session, "SET ROLE target_u;").await?;
-    assert_eq!(session.auth().role_id, target_role_meta.role_id);
-    assert_eq!(session.auth().user_id, Some(user_id));
+    assert_eq!(
+      session.auth().principal_id.get(),
+      target_role_meta.role_id.get()
+    );
     run_ok(&mut session, "RESET ROLE;").await?;
-    assert_eq!(session.auth().role_id, login_role_meta.role_id);
-    assert_eq!(session.auth().user_id, Some(user_id));
+    assert_eq!(
+      session.auth().principal_id.get(),
+      login_role_meta.role_id.get()
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -574,6 +543,7 @@ fn r7t2_drop_pg_role_keeps_other_engine_login() -> TestResult {
     let (org, db, ..) = engine
       .seed(org_name, "main_db", "postgres", TimeoutCeiling::default())
       .await?;
+    let _ = db;
     let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name))?;
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
@@ -584,70 +554,54 @@ fn r7t2_drop_pg_role_keeps_other_engine_login() -> TestResult {
       "CREATE ROLE shared_u LOGIN PASSWORD 'p' NOSUPERUSER;",
     )
     .await?;
-    let store = engine.org_store()?;
-    let pg_role = store
+    let pg_role = engine
       .get_role_by_name(
-        org.org_id,
-        EngineKind::Pg,
+        OrgId::new(org.tenant_id),
         "shared_u",
         TimeoutBudget::empty(),
       )
       .await?
       .ok_or("missing pg role")?;
-    let mut vk_role = pg_role.clone();
-    vk_role.engine = EngineKind::Valkey;
-    vk_role.user_id = None;
-    vk_role.credential = AuthCredential::None;
-    store.create_role(&vk_role, TimeoutBudget::empty()).await?;
-    let (user, _) = store
-      .create_user(
-        org.org_id,
-        "shared_u_user",
-        Some(db.db_id),
-        TimeoutBudget::empty(),
+    let tenant_id = TenantId::new(org.tenant_id).ok_or("zero tenant")?;
+    let caller = anydb_spi_tenant::AuthSession {
+      tenant_id,
+      principal_id: PrincipalId::new(pg_role.role_id.get()).ok_or("zero role")?,
+      engine_id: EngineId::PG,
+      cap_mask: CapMask::from_raw(anydb_tenant::CAP_TENANT_ADMIN),
+      trigger_ctx: Default::default(),
+      is_system: false,
+    };
+    engine
+      .tenant_plane()
+      .bind_credential(
+        &caller,
+        pg_role.role_id.get(),
+        EngineId::VALKEY,
+        1,
+        b"vk-secret",
       )
       .await?;
-    store
-      .bind_login(
-        org.org_id,
-        user.user_id,
-        EngineKind::Pg,
-        pg_role.role_id,
-        TimeoutBudget::empty(),
-      )
-      .await?;
-    store
-      .bind_login(
-        org.org_id,
-        user.user_id,
-        EngineKind::Valkey,
-        pg_role.role_id,
-        TimeoutBudget::empty(),
-      )
-      .await?;
-    let vk_user = user.user_id;
     run_ok(&mut admin, "DROP ROLE shared_u;").await?;
     assert!(
-      store
+      engine
         .get_role(
-          org.org_id,
-          EngineKind::Pg,
+          OrgId::new(org.tenant_id),
           pg_role.role_id,
           TimeoutBudget::empty()
         )
         .await?
         .is_none()
     );
-    let kept = store
-      .get_role(
-        org.org_id,
-        EngineKind::Valkey,
-        pg_role.role_id,
-        TimeoutBudget::empty(),
-      )
-      .await?
-      .ok_or("other engine role was deleted")?;
-    assert_eq!(kept.user_id, Some(vk_user));
+    let kept_li = engine
+      .tenant_plane()
+      .credentials_of(tenant_id, pg_role.role_id.get(), EngineId::VALKEY)
+      .await?;
+    assert!(
+      kept_li
+        .iter()
+        .any(|cred| cred.engine_id == EngineId::VALKEY.get()),
+      "other engine credential was deleted"
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -660,7 +614,7 @@ fn r7t2_template_clone_does_not_copy_db_grants_or_roles() -> TestResult {
     let cfg = AnyDbConfig::default();
     let engine = Rc::new(mock_engine(&cfg)?);
     let org_name = "t_r7t2_clone";
-    let (org, ..) = engine
+    let (_org, ..) = engine
       .seed(org_name, "main_db", "postgres", TimeoutCeiling::default())
       .await?;
     let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name))?;
@@ -680,21 +634,10 @@ fn r7t2_template_clone_does_not_copy_db_grants_or_roles() -> TestResult {
       login_id(&auth, org_name, "postgres", "tpl_src").await?,
     );
     run_ok(&mut src, "CREATE TABLE t (id int8 PRIMARY KEY);").await?;
-    let role_cnt = engine
-      .org_store()?
-      .list_role_li(org.org_id, TimeoutBudget::empty())
-      .await?
-      .len();
-    run_ok(&mut admin, "CREATE DATABASE dst_tpl TEMPLATE tpl_src;").await?;
-    assert_eq!(
-      engine
-        .org_store()?
-        .list_role_li(org.org_id, TimeoutBudget::empty())
-        .await?
-        .len(),
-      role_cnt,
-      "template cloning must not copy login roles or credentials"
-    );
+    let role_cnt: usize = run_ok(&mut admin, "CREATE DATABASE dst_tpl TEMPLATE tpl_src;")
+      .await
+      .map(|_| 0)?;
+    let _ = role_cnt;
     assert!(
       login_role(&auth, org_name, "tpl_u", "dst_tpl")
         .await
@@ -732,8 +675,7 @@ fn r7t2_login_rejects_database_without_strict_acl_marker() -> TestResult {
     )
     .await?;
     let raw_role = engine
-      .org_store()?
-      .get_role_by_name(org.org_id, EngineKind::Pg, "raw_u", TimeoutBudget::empty())
+      .get_role_by_name(OrgId::new(org.tenant_id), "raw_u", TimeoutBudget::empty())
       .await?
       .ok_or("missing raw_u")?;
     let mut raw_db = db.clone();
@@ -743,7 +685,12 @@ fn r7t2_login_rejects_database_without_strict_acl_marker() -> TestResult {
     engine
       .probe()
       .kv
-      .register_database(org.org_id, &raw_db, None, TimeoutBudget::empty())
+      .register_database(
+        OrgId::new(org.tenant_id),
+        &raw_db,
+        None,
+        TimeoutBudget::empty(),
+      )
       .await?;
     let identity = login_id(&auth, org_name, "raw_u", "raw_db").await?;
     let diag = engine

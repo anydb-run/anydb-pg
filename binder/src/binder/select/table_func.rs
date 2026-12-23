@@ -14,6 +14,7 @@ use super::{
   super::expr::order_named_arg, Binder, BoundColumn, FromOut, RelationBinding, ResolvedRelation,
   name_text,
 };
+use crate::binder::to_base_ty;
 
 impl<C: CatalogView> Binder<'_, C> {
   pub(super) fn bind_table_func_from(
@@ -172,7 +173,7 @@ impl<C: CatalogView> Binder<'_, C> {
         .collect();
       let Some(def) = self
         .resolve_plugin_func(schema_opt.as_deref(), &name, &arg_ty_li)
-        .filter(|d| d.returns_set())
+        .filter(|d| d.returns_set)
       else {
         return self.bind_scalar_from(arena, expr, &name, ordinality);
       };
@@ -185,7 +186,8 @@ impl<C: CatalogView> Binder<'_, C> {
           },
         )));
       }
-      for (index, &target) in def.arg_ty_li.iter().enumerate() {
+      for (index, &raw_target) in def.arg_ty_li.iter().enumerate() {
+        let target = to_base_ty(raw_target);
         if let Some(arg) = arg_id_li.get_mut(index)
           && !matches!(
             target,
@@ -212,10 +214,10 @@ impl<C: CatalogView> Binder<'_, C> {
     let mut col_li = Vec::new();
     if let Some(def) = &ext_def {
       if !def.out_col_li.is_empty() {
-        for (idx, (cname, cty)) in def.out_col_li.iter().enumerate() {
+        for (idx, col) in def.out_col_li.iter().enumerate() {
           col_li.push(BoundColumn {
-            name: LocalHipStr::from(cname.as_ref()),
-            sql_type: *cty,
+            name: LocalHipStr::from(col.name.as_ref()),
+            sql_type: to_base_ty(col.ty),
             typmod: -1,
             nullable: true,
             slot: u32::try_from(idx).unwrap_or(u32::MAX),
@@ -229,7 +231,7 @@ impl<C: CatalogView> Binder<'_, C> {
       } else {
         col_li.push(BoundColumn {
           name: LocalHipStr::from(name.as_str()),
-          sql_type: def.ret_ty,
+          sql_type: to_base_ty(def.ret_ty),
           typmod: -1,
           nullable: true,
           slot: 0,

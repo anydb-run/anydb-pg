@@ -2,15 +2,16 @@
 
 use core::{mem::take, slice};
 
+use anydb_base::DatabaseId;
 use anydb_catalog::ForeignKeyMeta;
 use anydb_ddl::{DdlCall, load_table};
 use anydb_exec::encode_pk_handle_for_col_li;
 use anydb_index::IndexSpec;
-use anydb_spi_kv::KvStore;
 use anydb_pg_err::{
   SQLSTATE_CHECK_VIOLATION, SQLSTATE_DUPLICATE_OBJECT, SQLSTATE_NOT_NULL_VIOLATION,
 };
 use anydb_pg_parser::{AlterAction, Constraint, TableConstraint};
+use anydb_spi_kv::KvStore;
 use anydb_trigger::RowImage;
 use ihash::HashSet;
 
@@ -29,17 +30,21 @@ use super::{
   parse_util::{collect_ident_list, node_list_name, node_name},
   prelude::*,
 };
-use crate::sql::{
-  dml_host::{
-    constraint::{FkExistingRowReq, validate_fk_existing_row_li},
-    pl_diag_err,
-    scan::scan_table_all,
+use crate::{
+  engine::OrgId,
+  sql::{
+    dml_host::{
+      constraint::{FkExistingRowReq, validate_fk_existing_row_li},
+      pl_diag_err,
+      scan::scan_table_all,
+    },
+    exec_bridge::target_pk_col_li,
   },
-  exec_bridge::target_pk_col_li,
 };
 
 mod add;
 mod foreign_key;
+mod not_null;
 mod parse;
 mod rekey;
 mod resolve;
@@ -70,6 +75,7 @@ pub(super) struct AlterRollbackState {
   /// published; rollback aborts every one of them on failure or cancellation.
   pub(super) staged_add_job_li: Vec<u64>,
   pub(super) flushed_kv: bool,
+  pub(super) kv_touched: bool,
 }
 
 impl AlterRollbackState {
@@ -81,6 +87,7 @@ impl AlterRollbackState {
       rekeyed_li: Vec::new(),
       staged_add_job_li: Vec::new(),
       flushed_kv: false,
+      kv_touched: false,
     }
   }
 
@@ -101,7 +108,11 @@ impl AlterRollbackState {
       .catalog
       .dir
       .borrow()
-      .table_by_id(auth.org_id, auth.db_id, child_id)
+      .table_by_id(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        child_id,
+      )
       .cloned()
     {
       self.saved_child_li.push(child);
@@ -118,6 +129,7 @@ impl AlterRollbackState {
     budget: TimeoutBudget,
   ) {
     if !self.flushed_kv
+      && !self.kv_touched
       && self.created_index_li.is_empty()
       && self.rekeyed_li.is_empty()
       && self.staged_add_job_li.is_empty()
@@ -157,14 +169,18 @@ impl AlterRollbackState {
           .catalog
           .dir
           .borrow()
-          .table_by_id(auth.org_id, auth.db_id, table_id)
+          .table_by_id(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            table_id,
+          )
           .map(|entry| entry.meta.clone());
         if let Some(meta) = current_meta
           && let Ok(report) = executor.drop_index(&meta, index_id, call).await
         {
           if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
-            auth.org_id,
-            auth.db_id,
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
             report.meta.schema_id,
             report.meta.name.as_str(),
           ) {
@@ -181,7 +197,11 @@ impl AlterRollbackState {
       .catalog
       .dir
       .borrow()
-      .table_by_id(auth.org_id, auth.db_id, self.saved_parent.meta.table_id)
+      .table_by_id(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        self.saved_parent.meta.table_id,
+      )
       .map_or(self.saved_parent.meta.table_version, |entry| {
         entry.meta.table_version
       });
@@ -193,7 +213,7 @@ impl AlterRollbackState {
       if let Ok(executor) = engine.ddl_executor()
         && let Ok(Some(live)) = load_table(
           executor.backend(),
-          auth.org_id.get(),
+          auth.tenant_id.get(),
           auth.db_id.get(),
           self.saved_parent.meta.schema_id.get(),
           self.saved_parent.meta.table_id.get(),
@@ -205,8 +225,8 @@ impl AlterRollbackState {
       }
       let saved_name = self.saved_parent.meta.name.to_string();
       engine.catalog.dir.borrow_mut().insert_table(
-        auth.org_id,
-        auth.db_id,
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
         saved_name,
         self.saved_parent.clone(),
       );
@@ -217,8 +237,8 @@ impl AlterRollbackState {
     {
       let saved_name = self.saved_parent.meta.name.to_string();
       engine.catalog.dir.borrow_mut().insert_table(
-        auth.org_id,
-        auth.db_id,
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
         saved_name,
         self.saved_parent.clone(),
       );
@@ -229,7 +249,11 @@ impl AlterRollbackState {
         .catalog
         .dir
         .borrow()
-        .table_by_id(auth.org_id, auth.db_id, child.meta.table_id)
+        .table_by_id(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          child.meta.table_id,
+        )
         .map_or(child.meta.table_version, |entry| entry.meta.table_version);
       child.meta.table_version = current_child_ver.max(child.meta.table_version);
       if flush_alter_table_ext(engine, auth, &mut child, budget)
@@ -238,8 +262,8 @@ impl AlterRollbackState {
       {
         let child_name = child.meta.name.to_string();
         engine.catalog.dir.borrow_mut().insert_table(
-          auth.org_id,
-          auth.db_id,
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
           child_name,
           child.clone(),
         );

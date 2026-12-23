@@ -8,12 +8,14 @@ use core::{
 };
 use std::{alloc::System, borrow::Cow, io, net::Ipv4Addr, rc::Rc};
 
-use anydb_base::{EngineKind, Error as BaseError, Oid, SqlType, TimeoutBudget, TimeoutCfg};
-use anydb_engine_spi::{
-  DehydratedOverlay, EngineAuthSpi, EngineLoginReq, HandshakeOutcome, IdleParkReq, IdleSessionSpi,
-  IdleTls, InlineOutcome, ProtocolServerSpi, RawConn, ResumedConn, RunOutcome,
+use anydb_base::{Error as BaseError, Oid, SqlType, TimeoutBudget, TimeoutCfg};
+use anydb_net::{
+  CoreHook, CoreServer, IdleParkReq, IdleTls, NetListener, ProtocolServerSpi, RawConn,
+  ResumedConn, RunOutcome, Shutdown,
 };
-use anydb_net::{CoreHook, CoreServer, NetListener, Shutdown};
+use anydb_spi_net::{DehydratedOverlay, HandshakeOutcome, IdleSessionSpi, InlineOutcome, NetResult};
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
+use anydb_spi_type::EngineId;
 use anydb_pg_proto::{
   BeMessage, BindMessage, BindReq, CopyOutStep, DataRowFieldList, DescribeMessage, ExecOutput,
   ExecuteMessage, FeMessage, FieldDescription, FormatCode, GucDelta, NotificationItem,
@@ -423,15 +425,15 @@ async fn active_session_extended_query_is_zero_alloc() -> io::Result<()> {
   let lookup = auth
     .resolve_auth(
       &EngineLoginReq {
-        engine: EngineKind::Pg,
-        role_name: support::USER,
+        engine_id: EngineId::PG,
+        principal_name: support::USER,
         database_name: support::DATABASE,
-        org_hint: Some(support::ORG),
+        tenant_hint: Some(support::ORG),
         sni_host: None,
         is_tls: false,
-        default_org: None,
+        default_tenant: None,
       },
-      TimeoutBudget::empty(),
+      None,
       &token,
     )
     .await
@@ -491,7 +493,7 @@ impl IdleSessionSpi for InlineIdle {
     None
   }
 
-  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> Result<(), BaseError> {
+  fn rehydrate_overlay(&mut self, _payload: &[u8]) -> NetResult<()> {
     Ok(())
   }
 }

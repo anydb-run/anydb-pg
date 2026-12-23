@@ -5,13 +5,15 @@
 //! the deterministic failures of the whole queue before executing any of it
 //! keeps an autocommit routine atomic for duplicate or missing objects.
 
-use anydb_spi_kv::KvStore;
+use anydb_base::DatabaseId;
 use anydb_pg_parser::GrantObject;
+use anydb_spi_kv::KvStore;
 
 use super::{
   context::{node_id_part_li, node_list_part_li},
   prelude::*,
 };
+use crate::engine::OrgId;
 
 /// Schema assumed for an unqualified object name.
 const DEFAULT_SCHEMA: &str = "public";
@@ -268,12 +270,25 @@ fn directory_exists<B: KvStore + Clone + 'static>(
 ) -> bool {
   let dir = engine.catalog.dir.borrow();
   if kind == DdlObject::Schema {
-    return dir.schema(auth.org_id, auth.db_id, name).is_some();
+    return dir
+      .schema(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        name,
+      )
+      .is_some();
   }
-  let Some(schema) = dir.schema(auth.org_id, auth.db_id, schema) else {
+  let Some(schema) = dir.schema(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    schema,
+  ) else {
     return false;
   };
-  let (org_id, db_id) = (auth.org_id, auth.db_id);
+  let (org_id, db_id) = (
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+  );
   match kind {
     DdlObject::Table => dir
       .table_in(org_id, db_id, schema.schema_id, name)
@@ -322,7 +337,7 @@ fn grant_target_exists<B: KvStore + Clone + 'static>(
     .iter()
     .map(|entry| {
       if entry == "$user" {
-        auth.role_name.as_str()
+        auth.principal_name.as_ref()
       } else {
         entry.as_str()
       }
@@ -339,7 +354,10 @@ fn grant_target_exists<B: KvStore + Clone + 'static>(
     return true;
   }
   let dir = engine.catalog.dir.borrow();
-  let (org_id, db_id) = (auth.org_id, auth.db_id);
+  let (org_id, db_id) = (
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+  );
   schema_name_li.iter().any(|schema_name| {
     let Some(schema) = dir.schema(org_id, db_id, schema_name) else {
       return false;

@@ -22,8 +22,8 @@ use anydb_pg_repl::{
   ReplBackend, ReplConfig, SlotState, SnapshotRecord, SslMode, StreamSetup, StreamingMode,
   slot_key, snapshot_key,
 };
-use anydb_runtime::AnyDbConfig;
-use anydb_runtime_mock::MockCdcFeed;
+use anydb_pg_engine::AnyDbConfig;
+use anydb_pg_engine::cdc_feed::BackgroundCdcFeed;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 

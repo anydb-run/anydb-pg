@@ -6,10 +6,9 @@ use core::time::Duration;
 use std::{error, rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, OrgId, SqlType, TimeoutBudget, TimeoutCeiling};
-use anydb_engine_spi::SessionIdentity;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
-  EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage,
+  AnyDbConfig, EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage,
   auth::auth_lookup,
   engine::{SubscriptionSyncState, subscription_state_key},
 };
@@ -17,7 +16,7 @@ use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_pg_repl::{
   InboundColumn, InboundRelation, InboundSink, TRUNCATE_CASCADE, TRUNCATE_RESTART_IDENTITY,
 };
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_tenant::SessionIdentity;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -67,7 +66,7 @@ async fn setup() -> Result<Fixture, Box<dyn error::Error>> {
     engine,
     session,
     auth,
-    org_id: org.org_id,
+    org_id: OrgId::new(org.tenant_id),
     db_id: database.db_id,
   })
 }

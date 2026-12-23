@@ -5,9 +5,8 @@ use std::rc::Rc;
 use anydb_autoid::AutoIdKey;
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSet, PluginSpec};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_plugin_core::{PgPlugin, PluginManifest, PluginSet, PluginSpec};
 use hio::MockRuntime;
 use pl_sql::exec_all;
 use support::SimEngine;
@@ -94,16 +93,16 @@ fn one_changed_sequence_keeps_the_other_window() -> TestResult {
        SELECT nextval('a_seq'); SELECT nextval('b_seq');",
     )
     .await?;
-    let a_key = independent_key(&node_a, org.org_id, db_id, "a_seq")?;
-    let b_key = independent_key(&node_a, org.org_id, db_id, "b_seq")?;
+    let a_key = independent_key(&node_a, OrgId::new(org.tenant_id), db_id, "a_seq")?;
+    let b_key = independent_key(&node_a, OrgId::new(org.tenant_id), db_id, "b_seq")?;
     assert!(node_a.probe().auto_id.0.slot_of(a_key).is_some());
     assert!(node_a.probe().auto_id.0.slot_of(b_key).is_some());
-    let b_last =
-      node_a
-        .probe()
-        .sequence
-        .borrow()
-        .last_val(org.org_id, db_id, SchemaId::new(1), "b_seq");
+    let b_last = node_a.probe().sequence.borrow().last_val(
+      OrgId::new(org.tenant_id),
+      db_id,
+      SchemaId::new(1),
+      "b_seq",
+    );
     assert!(b_last.is_some());
 
     // A sibling core alters only `a_seq`; the local core still holds the old
@@ -115,9 +114,9 @@ fn one_changed_sequence_keeps_the_other_window() -> TestResult {
     );
     exec_all(&mut sess_b, "ALTER SEQUENCE a_seq INCREMENT BY 5").await?;
 
-    node_a.mark_db_stale(org.org_id, db_id, 0, None);
+    node_a.mark_db_stale(OrgId::new(org.tenant_id), db_id, 0, None);
     node_a
-      .ensure_db_loaded(org.org_id, db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db_id, TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?;
 
@@ -130,20 +129,22 @@ fn one_changed_sequence_keeps_the_other_window() -> TestResult {
       "an unchanged sequence window must survive the reload"
     );
     assert_eq!(
-      node_a
-        .probe()
-        .sequence
-        .borrow()
-        .last_val(org.org_id, db_id, SchemaId::new(1), "a_seq"),
+      node_a.probe().sequence.borrow().last_val(
+        OrgId::new(org.tenant_id),
+        db_id,
+        SchemaId::new(1),
+        "a_seq"
+      ),
       None,
       "the changed sequence local cursor must be dropped"
     );
     assert_eq!(
-      node_a
-        .probe()
-        .sequence
-        .borrow()
-        .last_val(org.org_id, db_id, SchemaId::new(1), "b_seq"),
+      node_a.probe().sequence.borrow().last_val(
+        OrgId::new(org.tenant_id),
+        db_id,
+        SchemaId::new(1),
+        "b_seq"
+      ),
       b_last,
       "an unchanged sequence local cursor must survive the reload"
     );
@@ -181,14 +182,19 @@ fn failed_plugin_restore_still_invalidates_changed_sequence() -> TestResult {
        SELECT nextval('fault_seq');",
     )
     .await?;
-    let key = independent_key(&node_a, org.org_id, db_id, "fault_seq")?;
+    let key = independent_key(&node_a, OrgId::new(org.tenant_id), db_id, "fault_seq")?;
     assert!(node_a.probe().auto_id.0.slot_of(key).is_some());
     assert!(
       node_a
         .probe()
         .sequence
         .borrow()
-        .last_val(org.org_id, db_id, SchemaId::new(1), "fault_seq")
+        .last_val(
+          OrgId::new(org.tenant_id),
+          db_id,
+          SchemaId::new(1),
+          "fault_seq"
+        )
         .is_some()
     );
 
@@ -215,9 +221,9 @@ fn failed_plugin_restore_still_invalidates_changed_sequence() -> TestResult {
       .plugin_reg
       .borrow_mut()
       .set_next_oid(u32::MAX);
-    node_a.mark_db_stale(org.org_id, db_id, 0, None);
+    node_a.mark_db_stale(OrgId::new(org.tenant_id), db_id, 0, None);
     let reload = node_a
-      .ensure_db_loaded(org.org_id, db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db_id, TimeoutBudget::empty())
       .await;
     assert!(reload.is_err(), "the injected plugin restore must fail");
 
@@ -226,11 +232,12 @@ fn failed_plugin_restore_still_invalidates_changed_sequence() -> TestResult {
       "a failed plugin restore must not keep the stale sequence window"
     );
     assert_eq!(
-      node_a
-        .probe()
-        .sequence
-        .borrow()
-        .last_val(org.org_id, db_id, SchemaId::new(1), "fault_seq"),
+      node_a.probe().sequence.borrow().last_val(
+        OrgId::new(org.tenant_id),
+        db_id,
+        SchemaId::new(1),
+        "fault_seq"
+      ),
       None,
       "a failed plugin restore must not keep the stale local cursor"
     );

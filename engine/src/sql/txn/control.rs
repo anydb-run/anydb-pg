@@ -1,6 +1,8 @@
-use anydb_base::UserId;
+use anydb_base::DatabaseId;
+use anydb_spi_rel::RelTxn;
 
 use super::*;
+use crate::engine::OrgId;
 
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Starts or keeps the transaction of an explicit `BEGIN` block.
@@ -234,8 +236,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .apply_set_constraints(
         &self.engine,
         SetConstraintsReq {
-          org_id: self.identity.auth.org_id,
-          db_id: self.identity.auth.db_id,
+          org_id: OrgId::new(self.identity.auth.tenant_id.get()),
+          db_id: DatabaseId::new(self.identity.auth.db_id.get()),
           after_trigger: &after_trigger,
           host: &mut host,
           sql,
@@ -328,6 +330,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       {
         log::warn!("transaction rollback failed: {err}");
       }
+      if let Some(rel_txn) = self.txn.static_rel_txn.lock().await.take() {
+        let _ = rel_txn.rollback().await;
+      }
       // Transaction-level advisory locks are released only after the rollback
       // completed, so a waiter never observes the lock before the abort.
       self.engine.release_active_txn(pid);
@@ -356,6 +361,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       {
         log::warn!("transaction rollback failed: {rollback_err}");
       }
+      if let Some(rel_txn) = self.txn.static_rel_txn.lock().await.take() {
+        let _ = rel_txn.rollback().await;
+      }
       self.engine.release_active_txn(pid);
       if self.engine.cluster.advisory.held_cnt() > 0 {
         pinned(|| self.release_xact_advisory()).await;
@@ -380,6 +388,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         // Detach only after the failed commit settled; a cancelled commit
         // keeps the handle so the session Drop can still roll it back.
         self.txn.shared = None;
+        if let Some(rel_txn) = self.txn.static_rel_txn.lock().await.take() {
+          let _ = rel_txn.rollback().await;
+        }
         self.engine.release_active_txn(pid);
         if self.engine.cluster.advisory.held_cnt() > 0 {
           pinned(|| self.release_xact_advisory()).await;
@@ -403,6 +414,12 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         routine_err = pinned(|| self.flush_pending_routine_li(budget)).await.err();
       }
     }
+    if let Some(rel_txn) = self.txn.static_rel_txn.lock().await.take() {
+      rel_txn
+        .commit()
+        .await
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+    }
     // The commit is durable before the transaction-level locks disappear, so
     // a waiter that acquires them observes this transaction's writes.
     self.engine.release_active_txn(pid);
@@ -416,8 +433,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let committed = self.txn.notify_buf.commit();
     self.engine.tier2.deliver_from(
       u32::try_from(self.backend_pid()).unwrap_or(0),
-      self.identity.auth.org_id,
-      self.identity.auth.db_id,
+      OrgId::new(self.identity.auth.tenant_id.get()),
+      DatabaseId::new(self.identity.auth.db_id.get()),
       &committed,
     );
     self.txn.state = TransactionStatus::Idle;
@@ -438,6 +455,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     } else {
       None
     };
+    if let Some(rel_txn) = self.txn.static_rel_txn.lock().await.take() {
+      let _ = rel_txn.rollback().await;
+    }
     self
       .engine
       .release_active_txn(u32::try_from(self.advisory_session()).unwrap_or(0));
@@ -498,6 +518,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       {
         log::warn!("transaction rollback failed: {err}");
       }
+      if let Some(rel_txn) = self.txn.static_rel_txn.lock().await.take() {
+        let _ = rel_txn.rollback().await;
+      }
       // Releasing after the rollback keeps an aborted statement from exposing
       // its transaction-level locks before its writes are gone.
       self.release_xact_advisory().await;
@@ -537,7 +560,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .with_lock_wait_ms(self.effective_timeout().lock_ms)
       .with_isolation(isolation)
       .with_rc_check_ts(self.engine.runtime.enable_rc_check_ts)
-      .with_owner(self.identity.login_auth.user_id.map(UserId::get));
+      .with_owner(Some(self.identity.login_auth.principal_id.get()));
     if let Some(ts) = snapshot_ts {
       cfg = cfg.with_snapshot_ts(ts);
     }
@@ -547,8 +570,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     self.engine.attach_schema_validator(&mut txn);
     self.engine.attach_txid_allocator(
       &mut txn,
-      self.identity.auth.org_id,
-      self.identity.auth.db_id,
+      OrgId::new(self.identity.auth.tenant_id.get()),
+      DatabaseId::new(self.identity.auth.db_id.get()),
     );
     if isolation.is_serializable() {
       pinned(|| self.engine.attach_ssi_snapshot_proof(&mut txn, budget))

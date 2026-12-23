@@ -14,12 +14,11 @@ use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_net::pid_node_id;
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation,
   cluster::{IdleDbAction, PeerDbHook, PeerDbReq},
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_pg_sysview::{Error, SetvalRequest};
-use anydb_runtime::AnyDbConfig;
 use auth::login;
 use hio::{MockRuntime, join, spawn_local};
 use hio_chan::mpmc;
@@ -55,7 +54,7 @@ async fn build(org_name: &str) -> Result<Fixture, String> {
     auth,
     admin: EmbedSqlSession::new(engine, admin_id),
     db_id: db.db_id,
-    org_id: org.org_id,
+    org_id: OrgId::new(org.tenant_id),
   })
 }
 

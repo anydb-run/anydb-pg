@@ -1,8 +1,9 @@
 //! View DML expression evaluation and row fetching.
 
-use anydb_base::OwnedDatum;
+use anydb_base::{DatabaseId, OwnedDatum};
 use anydb_pg_binder::bind_sql;
 use anydb_plan::{BindContext, RoleContext};
+use anydb_spi_tenant::CapMask;
 use anydb_trigger::Action;
 
 use super::*;
@@ -31,25 +32,31 @@ pub(super) async fn run_select<B: KvStore + Clone + 'static>(
   let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
   let tz = bridge.guc.get("timezone").map_or("UTC", String::as_str);
   let ctx = BindContext::new(
-    bridge.auth.org_id,
-    bridge.auth.db_id,
-    bridge.auth.db_name.as_str(),
-    bridge.auth.role_name.as_str(),
+    OrgId::new(bridge.auth.tenant_id.get()),
+    DatabaseId::new(bridge.auth.db_id.get()),
+    bridge.auth.db_name.as_ref(),
+    bridge.auth.principal_name.as_ref(),
   )
   .with_search_path(&path_ref_li)
   .with_time_zone(tz);
   let role = RoleContext {
-    role_id: bridge.auth.role_id,
+    role_id: RoleId::new(bridge.auth.principal_id.get()),
     is_superuser: bridge.auth.is_superuser,
     bypass_rls: bridge.bypass_rls,
-    scope: bridge.auth.scope,
+    cap_mask: if bridge.auth.is_superuser {
+      CapMask::ALL
+    } else {
+      CapMask::from_raw(0)
+    },
   };
   let plan = bind_sql(catalog.as_ref(), ctx, role, sql).map_err(plan_diag)?;
   execute_query_plan(bridge, &plan, Vec::new(), None, None).await
 }
 
 /// Fires one `INSTEAD OF` trigger chain over a view row.
-pub(super) async fn fire_instead<B: KvStore + Clone + 'static>(req: ViewFireReq<'_, B>) -> PgResult<Action> {
+pub(super) async fn fire_instead<B: KvStore + Clone + 'static>(
+  req: ViewFireReq<'_, B>,
+) -> PgResult<Action> {
   let ViewFireReq {
     bridge,
     meta,

@@ -10,10 +10,9 @@ use std::{error, rc::Rc};
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::MockKvCluster;
-use anydb_spi_kv::KvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_kv::KvStore;
 use anydb_store::row_prefix;
 use anydb_tuple::{BYTEA_TAG, encode_memcmp};
 use hio::MockRuntime;
@@ -64,7 +63,7 @@ impl Fixture {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let session = EmbedSqlSession::new(
       Rc::clone(&engine),

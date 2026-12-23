@@ -184,15 +184,19 @@ impl MetaSource for CountingSource {
     self.inner.role_member_li(org)
   }
 
-  fn role_li(&self, org: OrgId) -> &[anydb_org::OrgRole] {
+  fn role_li(&self, org: OrgId) -> &[anydb_pg_sysview::PgRoleMeta] {
     self.inner.role_li(org)
   }
 
-  fn role_by_oid(&self, org: OrgId, oid: u32) -> Option<anydb_org::OrgRole> {
+  fn role_by_oid(&self, org: OrgId, oid: u32) -> Option<anydb_pg_sysview::PgRoleMeta> {
     self.inner.role_by_oid(org, oid)
   }
 
-  fn role_by_id(&self, org: OrgId, role_id: anydb_base::RoleId) -> Option<anydb_org::OrgRole> {
+  fn role_by_id(
+    &self,
+    org: OrgId,
+    role_id: anydb_base::RoleId,
+  ) -> Option<anydb_pg_sysview::PgRoleMeta> {
     self.inner.role_by_id(org, role_id)
   }
 

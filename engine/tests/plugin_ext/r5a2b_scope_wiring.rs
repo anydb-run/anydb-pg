@@ -10,21 +10,21 @@ use std::{
 };
 use std::{error, rc::Rc};
 
-use anydb_base::TimeoutCeiling;
 #[cfg(feature = "pg_abi")]
 use anydb_base::{DatabaseId, OrgId, Tso};
+use anydb_base::{DatabaseId as AnydbBaseDatabaseId, TimeoutCeiling};
 #[cfg(feature = "pg_abi")]
 use anydb_cdc::InvalidationKey;
-use anydb_engine_spi::PluginScope;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{PgAbiHost, fn_oid_cnt, guc_scope_cnt};
 #[cfg(feature = "pg_abi")]
 use anydb_pg_engine::RuntimeInvalidation;
-use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth, QueryOutcome, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth, QueryOutcome, auth::auth_lookup};
 #[cfg(feature = "pg_abi")]
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin::uuid_v1_scope_cnt;
-use anydb_runtime::AnyDbConfig;
+use anydb_plugin_core::PluginScope;
+use anydb_spi_type::{DatabaseId as AnydbSpiTypeDatabaseId, TenantId};
 use auth::login;
 use hio::MockRuntime;
 use simple::exec;
@@ -91,8 +91,12 @@ fn interleaved_same_name_db_uuid_ossp_drop_and_recreate() -> TestResult {
     let auth = PgOrgAuth::new(Rc::clone(&engine), 0, None)?;
     let id_a = login(&auth, "r5a2b_ta", "admin_a", "shared_app").await?;
     let id_b = login(&auth, "r5a2b_tb", "admin_b", "shared_app").await?;
-    let db_a_id = id_a.db_id;
-    let db_b_id = id_b.db_id;
+    let db_a_id = AnydbBaseDatabaseId::new(id_a.db_id.get());
+    let db_b_id = AnydbBaseDatabaseId::new(id_b.db_id.get());
+    let oid_a = OrgId::new(org_a.tenant_id);
+    let oid_b = OrgId::new(org_b.tenant_id);
+    let tid_a = TenantId::new(oid_a.get()).ok_or("zero tenant")?;
+    let tid_b = TenantId::new(oid_b.get()).ok_or("zero tenant")?;
 
     let mut sess_a = EmbedSqlSession::new(Rc::clone(&engine), id_a);
     let mut sess_b = EmbedSqlSession::new(Rc::clone(&engine), id_b);
@@ -100,10 +104,16 @@ fn interleaved_same_name_db_uuid_ossp_drop_and_recreate() -> TestResult {
     exec(&mut sess_a, "CREATE EXTENSION \"uuid-ossp\"").await?;
     exec(&mut sess_b, "CREATE EXTENSION \"uuid-ossp\"").await?;
 
-    let scope_a_gen0 = engine.plugin_scope(org_a.org_id, db_a_id);
-    let scope_b_gen0 = engine.plugin_scope(org_b.org_id, db_b_id);
-    assert_eq!(scope_a_gen0, PluginScope::new(org_a.org_id, db_a_id));
-    assert_eq!(scope_b_gen0, PluginScope::new(org_b.org_id, db_b_id));
+    let scope_a_gen0 = engine.plugin_scope(oid_a, db_a_id);
+    let scope_b_gen0 = engine.plugin_scope(oid_b, db_b_id);
+    assert_eq!(
+      scope_a_gen0,
+      PluginScope::new(tid_a, AnydbSpiTypeDatabaseId::new(db_a_id.get()))
+    );
+    assert_eq!(
+      scope_b_gen0,
+      PluginScope::new(tid_b, AnydbSpiTypeDatabaseId::new(db_b_id.get()))
+    );
 
     let base_uuid_cnt = uuid_v1_scope_cnt();
     for _ in 0..8 {
@@ -145,11 +155,11 @@ fn interleaved_same_name_db_uuid_ossp_drop_and_recreate() -> TestResult {
     // Recreate same-name database in org A -> fresh db_id, strictly newer db_gen.
     exec(&mut admin_a, "CREATE DATABASE shared_app").await?;
     let id_a2 = login(&auth, "r5a2b_ta", "admin_a", "shared_app").await?;
-    assert_ne!(id_a2.db_id, db_a_id);
-    let db_a2_id = id_a2.db_id;
+    assert_ne!(id_a2.db_id.get(), db_a_id.get());
+    let db_a2_id = AnydbBaseDatabaseId::new(id_a2.db_id.get());
     let mut sess_a2 = EmbedSqlSession::new(Rc::clone(&engine), id_a2);
     exec(&mut sess_a2, "CREATE EXTENSION \"uuid-ossp\"").await?;
-    let scope_a_rebuilt = engine.plugin_scope(org_a.org_id, db_a2_id);
+    let scope_a_rebuilt = engine.plugin_scope(oid_a, db_a2_id);
     assert_ne!(scope_a_rebuilt, scope_a_gen0);
     assert!(!engine.plugin_reg().borrow().has_scope(scope_a_gen0));
     assert!(engine.plugin_reg().borrow().has_scope(scope_a_rebuilt));
@@ -245,8 +255,10 @@ CREATE FUNCTION guc_label_len() RETURNS int4 AS 'MODULE_PATHNAME', 'guc_label_le
     let auth = PgOrgAuth::new(Rc::clone(&engine), 0, None)?;
     let id_a = login(&auth, "r5a2b_c_ta", "admin_a", "app_db").await?;
     let id_b = login(&auth, "r5a2b_c_tb", "admin_b", "app_db").await?;
-    let db_a_id: DatabaseId = id_a.db_id;
-    let oid_a: OrgId = org_a.org_id;
+    let db_a_id = AnydbBaseDatabaseId::new(id_a.db_id.get());
+    let spi_db_a_id = id_a.db_id;
+    let oid_a: OrgId = OrgId::new(org_a.tenant_id);
+    let tid_a = anydb_spi_type::TenantId::new(oid_a.get()).ok_or("zero tenant")?;
 
     let mut sess_a = EmbedSqlSession::new(Rc::clone(&engine), id_a.clone());
     let mut sess_b = EmbedSqlSession::new(Rc::clone(&engine), id_b);
@@ -363,13 +375,13 @@ CREATE FUNCTION guc_label_len() RETURNS int4 AS 'MODULE_PATHNAME', 'guc_label_le
       engine
         .plugin_reg()
         .borrow()
-        .has_scope(PluginScope::with_gen(oid_a, db_a_id, gen_after_evict))
+        .has_scope(PluginScope::with_gen(tid_a, spi_db_a_id, gen_after_evict))
     );
     assert!(
       !engine
         .plugin_reg()
         .borrow()
-        .has_scope(PluginScope::with_gen(oid_a, db_a_id, gen0))
+        .has_scope(PluginScope::with_gen(tid_a, spi_db_a_id, gen0))
     );
 
     // Drop and recreate org A's app_db under a fresh database id.
@@ -378,16 +390,16 @@ CREATE FUNCTION guc_label_len() RETURNS int4 AS 'MODULE_PATHNAME', 'guc_label_le
     exec(&mut admin_a, "DROP DATABASE app_db WITH (FORCE)").await?;
     exec(&mut admin_a, "CREATE DATABASE app_db").await?;
     let id_a_rebuilt = login(&auth, "r5a2b_c_ta", "admin_a", "app_db").await?;
-    assert_ne!(id_a_rebuilt.db_id, db_a_id);
+    assert_ne!(id_a_rebuilt.db_id.get(), db_a_id.get());
     assert_eq!(
-      engine.plugin_scope(oid_a, id_a_rebuilt.db_id),
-      PluginScope::new(oid_a, id_a_rebuilt.db_id)
+      engine.plugin_scope(oid_a, DatabaseId::new(id_a_rebuilt.db_id.get())),
+      PluginScope::new(tid_a, id_a_rebuilt.db_id)
     );
     assert!(
       !engine
         .plugin_reg()
         .borrow()
-        .has_scope(PluginScope::with_gen(oid_a, db_a_id, gen_after_evict))
+        .has_scope(PluginScope::with_gen(tid_a, spi_db_a_id, gen_after_evict))
     );
 
     let mut rebuilt_a = EmbedSqlSession::new(Rc::clone(&engine), id_a_rebuilt);

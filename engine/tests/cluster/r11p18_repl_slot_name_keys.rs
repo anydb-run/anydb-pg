@@ -2,11 +2,10 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling, tso_physical_ms};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling, tso_physical_ms};
 use anydb_catalog::repl_slot_key;
-use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::auth_lookup};
 use anydb_pg_repl::SlotState;
-use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 
 use crate::{
@@ -44,7 +43,7 @@ fn cluster_view_lists_distinct_slot_names_after_restart() -> TestResult {
           TimeoutCeiling::default(),
         )
         .await?;
-      let tid = org.org_id;
+      let tid = OrgId::new(org.tenant_id);
       let did = db.db_id;
       let mut auth = auth_lookup(org, db, role).identity.clone();
       auth.is_superuser = true;

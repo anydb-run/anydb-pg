@@ -324,10 +324,11 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
           if !session.admits(summary.org_id, session.db_id) {
             continue;
           }
-          if session.scope == RoleScope::OrgAdmin && summary.org_id != session.org_id {
+          if !session.is_superuser && session.cap_mask.raw() != 0 && summary.org_id != session.org_id
+          {
             continue;
           }
-          if session.scope == RoleScope::DatabaseScoped
+          if session.is_db_scoped()
             && session
               .user_id
               .is_some_and(|user_id| user_id != summary.user_id)

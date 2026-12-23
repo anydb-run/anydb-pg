@@ -1,6 +1,6 @@
 //! Inbound transaction lifecycle, staged HNSW/GIN writes, triggers and savepoints.
 
-use anydb_base::{LeaseOwnerId, LockStrength, LockWait, TimeoutBudget, now_ms};
+use anydb_base::{DatabaseId, LeaseOwnerId, LockStrength, LockWait, TimeoutBudget, now_ms};
 use anydb_catalog::{SubLease, sub_lease_key};
 use anydb_spi_kv::{KvErr, KvStore};
 use anydb_store::Error as StoreError;
@@ -13,7 +13,7 @@ use super::{
   Tier2State, copy_cursor_key, pending::PendingResolution, pending_ack_key, tso_physical_ms,
 };
 use crate::{
-  engine::SubscriptionSyncState,
+  engine::{OrgId, SubscriptionSyncState},
   sql::dml_host::{HnswRowStage, HnswUsageCtx, ReplTriggerRunner, flush_hnsw},
 };
 
@@ -493,8 +493,8 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
             .record_txn_usage(&outcome.usage, &cfg.auth, outcome.commit_ts);
         }
         let usage = HnswUsageCtx {
-          org_id: cfg.auth.org_id,
-          db_id: cfg.auth.db_id,
+          org_id: OrgId::new(cfg.auth.tenant_id.get()),
+          db_id: DatabaseId::new(cfg.auth.db_id.get()),
         };
         let flush_res = flush_hnsw(
           cfg.engine.as_ref(),

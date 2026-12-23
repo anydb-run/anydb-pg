@@ -9,7 +9,7 @@ use anydb_catalog::Catalog;
 use anydb_exec::AutoIdCache;
 use anydb_spi_kv::KvStore;
 use anydb_pg_sysview::{SequenceState, SetvalRequest};
-use anydb_runtime::{Error, Result};
+use crate::{Error, Result};
 
 use super::{OrgCatalog, PendingKvStore, SequenceEntry, auto_id_key_for_column};
 use crate::catalog_store;

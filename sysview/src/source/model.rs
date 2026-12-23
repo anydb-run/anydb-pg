@@ -19,6 +19,48 @@ impl PhysicalClamp {
   }
 }
 
+/// PostgreSQL-projected role metadata exposed in `pg_roles` / `pg_authid`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgRoleMeta {
+  /// Role identifier inside the tenant.
+  pub role_id: RoleId,
+  /// Owning tenant identifier.
+  pub org_id: OrgId,
+  /// Derived PostgreSQL OID in `pg_roles`.
+  pub pg_oid: u32,
+  /// Role name.
+  pub name: String,
+  /// Whether this role has cluster superuser authority.
+  pub superuser: bool,
+  /// Administrative capability bit mask.
+  pub cap_mask: CapMask,
+  /// Optional database boundary pinned to the role.
+  pub allowed_db_id: Option<DatabaseId>,
+  /// `ROL CANLOGIN` flag.
+  pub can_login: bool,
+  /// `ROL CREATEDB` flag.
+  pub can_create_db: bool,
+  /// `ROL CREATEROLE` flag.
+  pub can_create_role: bool,
+  /// `ROL BYPASSRLS` flag.
+  pub bypass_rls: bool,
+  /// `ROL REPLICATION` flag.
+  pub can_replicate: bool,
+  /// Connection limit (`-1` means unlimited).
+  pub conn_limit: i32,
+  /// Optional expiration timestamp in microseconds since UNIX epoch.
+  pub valid_until_us: Option<i64>,
+  /// Timeout ceiling attached to the role.
+  pub timeout_ceiling: TimeoutCeiling,
+}
+
+impl PgRoleMeta {
+  /// Whether this role has cluster-wide or tenant-wide administrative breadth.
+  pub const fn is_tenant_admin(&self) -> bool {
+    self.superuser || self.cap_mask.raw() != 0
+  }
+}
+
 /// Immutable authenticated identity of one session.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct SessionAuth {
@@ -28,8 +70,8 @@ pub struct SessionAuth {
   pub db_id: DatabaseId,
   /// Authenticated role.
   pub role_id: RoleId,
-  /// Administrative breadth.
-  pub scope: RoleScope,
+  /// Capability mask granting tenant-wide operations when non-empty.
+  pub cap_mask: CapMask,
   /// Bare database name matching `pg_database.datname`.
   pub db_name: String,
   /// Org name.
@@ -61,7 +103,7 @@ impl SessionAuth {
       org_id,
       db_id,
       role_id,
-      scope: RoleScope::DatabaseScoped,
+      cap_mask: CapMask::EMPTY,
       db_name: db_name.into(),
       org_name: org_name.into(),
       login_user_name: user_name.clone(),
@@ -79,10 +121,10 @@ impl SessionAuth {
     self
   }
 
-  /// Replaces the administrative breadth.
+  /// Sets the session capability mask.
   #[must_use]
-  pub const fn with_scope(mut self, scope: RoleScope) -> Self {
-    self.scope = scope;
+  pub const fn with_cap_mask(mut self, cap_mask: CapMask) -> Self {
+    self.cap_mask = cap_mask;
     self
   }
 
@@ -107,21 +149,33 @@ impl SessionAuth {
     self
   }
 
+  /// Whether this session spans all databases of its tenant (either superuser or cap-scoped).
+  pub const fn is_tenant_admin(&self) -> bool {
+    self.is_superuser || self.cap_mask.raw() != 0
+  }
+
+  /// Whether this session is strictly clamped to its current database.
+  pub const fn is_db_scoped(&self) -> bool {
+    !self.is_superuser && self.cap_mask.raw() == 0
+  }
+
   /// Derives the immutable physical clamp.
   pub const fn clamp(&self) -> PhysicalClamp {
-    match self.scope {
-      RoleScope::ClusterSuperuser => PhysicalClamp {
+    if self.is_superuser {
+      PhysicalClamp {
         org: None,
         db: None,
-      },
-      RoleScope::OrgAdmin => PhysicalClamp {
+      }
+    } else if self.cap_mask.raw() != 0 {
+      PhysicalClamp {
         org: Some(self.org_id),
         db: None,
-      },
-      RoleScope::DatabaseScoped => PhysicalClamp {
+      }
+    } else {
+      PhysicalClamp {
         org: Some(self.org_id),
         db: Some(self.db_id),
-      },
+      }
     }
   }
 

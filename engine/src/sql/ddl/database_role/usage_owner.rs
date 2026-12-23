@@ -1,7 +1,8 @@
 //! Usage-plane owner registration and transfer for database DDL.
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, UserId};
+use anydb_base::{DatabaseId, OrgId, UserId};
 use anydb_spi_kv::KvStore;
+use anydb_spi_type::EngineId;
 use anydb_usage::{HOUR_MS, UsageCtx, UsageTarget};
 
 use super::super::prelude::*;
@@ -15,14 +16,11 @@ pub(super) async fn resolve_role_owner_user<B: KvStore + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> PgResult<UserId> {
   if let Some(role) = engine
-    .org_store()
-    .map_err(engine_diag)?
-    .get_role(org_id, EngineKind::Pg, role_id, budget)
+    .get_role(org_id, role_id, budget)
     .await
-    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?
-    && let Some(user_id) = role.user_id
+    .map_err(engine_diag)?
   {
-    return Ok(user_id);
+    return Ok(UserId::new(role.role_id.get()));
   }
   Ok(fallback.unwrap_or(UserId::new(0)))
 }
@@ -45,7 +43,7 @@ pub(super) async fn register_database_usage_owner<B: KvStore + Clone + 'static>(
   let abort_source = AbortSource::new();
   let abort = abort_source.token();
   let ctx = UsageCtx {
-    target: UsageTarget::Engine(EngineKind::Pg),
+    target: UsageTarget::Engine(EngineId::PG),
     org_id,
     budget,
     abort: &abort,
@@ -71,7 +69,7 @@ pub(super) async fn sync_database_owner_usage<B: KvStore + Clone + 'static>(
   let abort_source = AbortSource::new();
   let abort = abort_source.token();
   let store = engine.usage_store().map_err(engine_diag)?;
-  let target = UsageTarget::Engine(EngineKind::Pg);
+  let target = UsageTarget::Engine(EngineId::PG);
   let ctx = UsageCtx {
     target,
     org_id,

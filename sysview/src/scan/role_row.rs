@@ -3,6 +3,7 @@
 use anydb_base::SqlArray;
 
 use super::*;
+use crate::source::PgRoleMeta;
 
 pub(super) fn role_row_li<S: MetaSource>(
   kind: CatalogKind,
@@ -51,7 +52,7 @@ pub(super) fn role_org_li<S: MetaSource>(
   source: &S,
   scope_li: &[Scope],
 ) -> Vec<OrgId> {
-  if !matches!(ctx.session.scope, RoleScope::ClusterSuperuser) {
+  if !ctx.session.is_superuser {
     return vec![ctx.session.org_id];
   }
   let mut org_li = Vec::new();
@@ -69,12 +70,10 @@ pub(super) fn role_org_li<S: MetaSource>(
 }
 
 /// Builds one `pg_roles`, `pg_user` or `pg_authid` row from role metadata.
-pub(super) fn role_row_for(kind: CatalogKind, rel_name: &str, role: &OrgRole) -> Row {
-  let is_super = matches!(role.scope, RoleScope::ClusterSuperuser);
+pub(super) fn role_row_for(kind: CatalogKind, rel_name: &str, role: &PgRoleMeta) -> Row {
+  let is_super = role.superuser;
   let conn_limit = i64::from(role.conn_limit);
-  let valid_until = role.valid_until_us.map_or(OwnedDatum::Null, |value| {
-    OwnedDatum::Int8(i64::try_from(value).unwrap_or(i64::MAX))
-  });
+  let valid_until = role.valid_until_us.map_or(OwnedDatum::Null, OwnedDatum::Int8);
   match (kind, rel_name) {
     (CatalogKind::Role, "pg_user") => vec![
       datum::text(role.name.as_str()),

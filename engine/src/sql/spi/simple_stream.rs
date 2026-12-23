@@ -6,8 +6,10 @@
 //! remain unchanged. Larger result sets switch to streaming with bounded
 //! `O(chunk)` resident memory across `out_flat_buf` and `out_flat_span_li`.
 
-use anydb_spi_kv::KvStore;
+use anydb_base::DatabaseId;
+use anydb_exec::Error;
 use anydb_pg_proto::{DataRowFieldList, SimpleStreamChunk, SimpleStreamStart};
+use anydb_spi_kv::KvStore;
 
 use super::super::{
   exec_bridge::{exec_diag, is_schema_fence_err, plan_uses_ext, pull_portal_fut},
@@ -16,6 +18,7 @@ use super::super::{
   prelude::*,
   *,
 };
+use crate::engine::OrgId;
 
 /// Internal portal key holding an active simple-query stream.
 ///
@@ -197,7 +200,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           break;
         }
         Err(err) => {
-          if let anydb_exec::Error::Store(ref store_err) = err
+          if let Error::Store(ref store_err) = err
             && is_schema_fence_err(store_err)
           {
             self.txn.stale_schema_hit = true;
@@ -290,7 +293,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       self.sync_plugin_scope();
       if self
         .engine
-        .ensure_db_loaded(self.identity.auth.org_id, self.identity.auth.db_id, budget)
+        .ensure_db_loaded(
+          OrgId::new(self.identity.auth.tenant_id.get()),
+          DatabaseId::new(self.identity.auth.db_id.get()),
+          budget,
+        )
         .await
         .is_err()
       {

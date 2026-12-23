@@ -7,16 +7,12 @@
 
 use std::rc::Rc;
 
-use anydb_base::{ColId, OwnedDatum, SqlType, TableId};
+use anydb_base::{ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SqlType, TableId};
 use anydb_catalog::{ColumnMeta, TableMeta};
-use anydb_engine_spi::{
-  PluginSqlResult, PluginSqlRow, Result as PluginResult, SessionIdentity, plugin_err,
-};
 use anydb_exec::{
   DataRow, EvalEnv, SlotValue, SyncCheckpoint, dialect_policy, predicate_holds_env,
 };
 use anydb_expr::{ExprId, ExprNode, FuncId as ExprFuncId};
-use anydb_spi_kv::KvStore;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_READ_ONLY_SQL_TRANSACTION};
 use anydb_pg_sysview::PgSysViewProvider;
@@ -24,6 +20,11 @@ use anydb_plan::{
   AggFunc, BindContext, CatalogView, PlanId, PlanIr, PlanNode, PlanRef, RoleContext,
   SequenceCallKind, StmtKind,
 };
+use anydb_plugin_core::{
+  PluginErr, PluginSqlResult, PluginSqlRow, Result as PluginResult, plugin_err,
+};
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::{CapMask, SessionIdentity};
 use anydb_sql_dialect::PgDialect;
 use anydb_store::TableStore;
 use ihash::HashMap;
@@ -39,6 +40,7 @@ use crate::{
     exec_bridge::{check_plan_table_priv, exec_diag, handle_col, internal, store_diag},
     util::effective_search_path,
   },
+  static_rel::{base_to_spi_datum, base_to_spi_sql_type},
 };
 
 type SpiRowPair = (Vec<u8>, Vec<(ColId, OwnedDatum)>);
@@ -225,8 +227,11 @@ impl<B: KvStore + Clone + 'static> SpiCache<B> {
         }
       }
       return Ok(PluginSqlResult {
-        col_name_li,
-        col_ty_li,
+        col_name_li: col_name_li
+          .into_iter()
+          .map(String::into_boxed_str)
+          .collect(),
+        col_ty_li: col_ty_li.into_iter().map(base_to_spi_sql_type).collect(),
         row_li: Vec::new(),
         affected_row_cnt: 0,
       });
@@ -239,11 +244,16 @@ impl<B: KvStore + Clone + 'static> SpiCache<B> {
     let mut plugin_row_li = Vec::with_capacity(row_li.len());
     for (row_idx, value_li) in row_li.into_iter().enumerate() {
       tick(&self.checkpoint, row_idx)?;
-      plugin_row_li.push(PluginSqlRow { value_li });
+      plugin_row_li.push(PluginSqlRow {
+        value_li: value_li.into_iter().map(base_to_spi_datum).collect(),
+      });
     }
     Ok(PluginSqlResult {
-      col_name_li,
-      col_ty_li,
+      col_name_li: col_name_li
+        .into_iter()
+        .map(String::into_boxed_str)
+        .collect(),
+      col_ty_li: col_ty_li.into_iter().map(base_to_spi_sql_type).collect(),
       row_li: plugin_row_li,
       affected_row_cnt,
     })
@@ -422,10 +432,10 @@ fn bind_context(auth: &SessionIdentity, guc: &HashMap<String, String>) -> BindCo
   let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
   let tz = guc.get("timezone").map_or("UTC", String::as_str);
   BindContext::new(
-    auth.org_id,
-    auth.db_id,
-    auth.db_name.as_str(),
-    auth.role_name.as_str(),
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    auth.db_name.as_ref(),
+    auth.principal_name.as_ref(),
   )
   .with_search_path(&path_ref_li)
   .with_time_zone(tz)
@@ -433,14 +443,18 @@ fn bind_context(auth: &SessionIdentity, guc: &HashMap<String, String>) -> BindCo
 
 fn role_context(auth: &SessionIdentity, bypass_rls: bool) -> RoleContext {
   RoleContext {
-    role_id: auth.role_id,
+    role_id: RoleId::new(auth.principal_id.get()),
     is_superuser: auth.is_superuser,
     bypass_rls,
-    scope: auth.scope,
+    cap_mask: if auth.is_superuser {
+      CapMask::ALL
+    } else {
+      CapMask::from_raw(0)
+    },
   }
 }
 
-fn spi_error(message: &str) -> anydb_engine_spi::PluginErr {
+fn spi_error(message: &str) -> PluginErr {
   plugin_err("XX000", message.to_owned())
 }
 

@@ -64,7 +64,6 @@ pub(crate) async fn prepare_query_stream_rc<B: KvStore + Clone + 'static>(
   // The stream pre-runs data-modifying CTEs before compiling, so the guards
   // must run first or a denied statement could already have written rows.
   check_billing_privilege(&plan_rc, ctx.auth)?;
-  check_admin_privilege(&plan_rc, ctx.auth)?;
   check_plan_table_priv_with_transition_in(
     ctx.engine,
     ctx.auth,
@@ -81,9 +80,9 @@ pub(crate) async fn prepare_query_stream_rc<B: KvStore + Clone + 'static>(
   let (plan_rc, reorder_report, loaded_stats) =
     pinned(|| stats::optimize_query_plan(ctx, plan_rc, &param_li)).await?;
   let reorder_report = Rc::new(reorder_report);
-  let (sys_host, _spi_cache) = {
+  let (sys_host, _spi_cache, static_scans) = {
     let plan_ref = PlanIr::as_ref(&plan_rc);
-    pinned(|| prepare_exec_host(ctx, &plan_ref)).await?
+    pinned(|| prepare_exec_host(ctx, &plan_ref, &param_li)).await?
   };
   let sql_srf = eval_sql_srf_map(ctx, &plan_rc, &param_li, sys_host.as_ref()).await?;
   let gin = {
@@ -103,6 +102,7 @@ pub(crate) async fn prepare_query_stream_rc<B: KvStore + Clone + 'static>(
     sql_srf,
     reorder_report: Some(reorder_report),
     stats: loaded_stats,
+    static_scans,
   };
   let exec = compile_plan_rc_with_spi(ctx, plan_rc, &param_li, compile_cfg)?;
   let work_mem = ctx.engine.runtime.work_mem.max(MIN_WORK_MEM);

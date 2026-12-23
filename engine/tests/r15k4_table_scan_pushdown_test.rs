@@ -4,12 +4,11 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{OwnedDatum, SqlDecimal, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OrgId, OwnedDatum, SqlDecimal, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::ScopedMemKvStore;
-use anydb_spi_kv::KvStore;
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -46,7 +45,10 @@ async fn run_row_li<B: KvStore + Clone + 'static>(
   }
 }
 
-async fn run_explain<B: KvStore + Clone + 'static>(session: &mut EmbedSqlSession<B>, sql: &str) -> TestResult<String> {
+async fn run_explain<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
+  sql: &str,
+) -> TestResult<String> {
   let rows = run_row_li(session, sql).await?;
   let lines: Vec<String> = rows
     .into_iter()
@@ -56,7 +58,10 @@ async fn run_explain<B: KvStore + Clone + 'static>(session: &mut EmbedSqlSession
   Ok(lines.join("\n"))
 }
 
-async fn exec_ok<B: KvStore + Clone + 'static>(session: &mut EmbedSqlSession<B>, sql: &str) -> TestResult {
+async fn exec_ok<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
+  sql: &str,
+) -> TestResult {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -74,7 +79,7 @@ fn add_column_default_evaluates_missing_val_and_gates_non_finite_pushdown() -> T
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let mut session: EmbedSqlSession<ScopedMemKvStore> = EmbedSqlSession::new(
       Rc::clone(&engine),

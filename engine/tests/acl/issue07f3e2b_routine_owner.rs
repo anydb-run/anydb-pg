@@ -9,7 +9,7 @@ use std::rc::Rc;
 
 use anydb_base::TimeoutBudget;
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use auth::login;
 use hio::MockRuntime;
 use owner::{build, session};

@@ -10,22 +10,21 @@
 use std::time::Instant;
 
 use anydb_base::{
-  ColId, DatabaseId, EngineKind, Error as BaseError, KeyBound, KeyspaceSlot, OrgId, TableId,
-  TimeoutBudget, TimeoutKind,
+  ColId, DatabaseId, Error as BaseError, KeyBound, OrgId, TableId, TimeoutBudget, TimeoutKind,
 };
 use anydb_catalog::{TableMeta, tso_to_hlc_u64};
-use anydb_ddl::{Error as DdlError, GcQueue, GcTask, SchemaEpoch, physical_range_li};
-use anydb_engine_spi::DestroyHost;
-use anydb_spi_kv::{KeyRange, KvErr, KvStore};
+use anydb_ddl::{Error as DdlError, GcTask, SchemaEpoch, physical_range_li};
 use anydb_partition::{
   Error as AnydbPartitionError, PartBound, PartitionCatalogReq, PartitionHost, PartitionState,
   ScanPartOutcome, ScanReq, ScanRow,
 };
-use anydb_runtime::{Error, Result};
+use anydb_spi_kv::{KeyRange, KvErr, KvStore};
 use anydb_store::{Error as StoreError, TableStore};
+use anydb_tuple::RowKeyAad;
 use hio_sync::{AbortSource, AbortToken};
 
 use crate::{
+  Error, Result,
   engine::{EngineCtx, PendingKvStore},
   sql::exec_bridge::handle_col,
   tier2::datum_to_part_value,
@@ -125,36 +124,6 @@ impl<'a, B: KvStore + Clone + 'static> EmbedPartitionHost<'a, B> {
     None
   }
 
-  /// Applies one durable destroy request outside a catalog transition.
-  async fn enqueue_destroy_inner(
-    &mut self,
-    phys_table_id: i64,
-    budget: TimeoutBudget,
-  ) -> Result<()> {
-    let backend = self.engine.kv_backend();
-    let task_id = self.engine.store.tso.tso().await?;
-    let mut task = GcTask::new(
-      task_id,
-      self.org_id,
-      0,
-      phys_table_id,
-      physical_range_li(phys_table_id),
-    );
-    task.stamp_keyspace(&self.engine.store.keyspace, KeyspaceSlot::Engine(EngineKind::Pg));
-    // The queue is stateless; a local instance avoids holding the engine's
-    // `RefCell` borrow across the storage round trip.
-    let queue = GcQueue::new();
-    queue
-      .persist(&self.engine.store.keyspace, &backend, &task, budget)
-      .await?;
-    let finalised = GcTask {
-      drop_ts: self.engine.store.tso.tso().await?,
-      ..task
-    };
-    queue.finalise(&backend, &finalised, budget).await?;
-    Ok(())
-  }
-
   /// Runs one bounded window of raw physical scans.
   async fn scan_window_inner(
     &self,
@@ -185,7 +154,7 @@ impl<'a, B: KvStore + Clone + 'static> EmbedPartitionHost<'a, B> {
           .scan(
             &KeyRange::forward(begin, end, limit as usize),
             Some(read_ts),
-            req.budget.effective_deadline(),
+            req.budget.effective_deadline_ms(Instant::now()),
           )
           .await?;
         let exhausted = pair_li.len() < limit as usize;
@@ -277,11 +246,7 @@ impl<'a, B: KvStore + Clone + 'static> EmbedPartitionHost<'a, B> {
         break;
       };
       for (key, raw) in pair_li {
-        let val_li = store.decode(
-          &raw,
-          &key_col_li,
-          anydb_tuple::RowKeyAad::new(txn.keyspace_id(), &key),
-        )?;
+        let val_li = store.decode(&raw, &key_col_li, RowKeyAad::new(txn.keyspace_id(), &key))?;
         let mut tuple = Vec::with_capacity(key_col_li.len());
         let mut complete = true;
         for col_id in &key_col_li {
@@ -458,21 +423,6 @@ impl<'a, B: KvStore + Clone + 'static> EmbedPartitionHost<'a, B> {
       embed.meta = meta;
     }
     Ok(commit_ts)
-  }
-}
-
-impl<B: KvStore + Clone + 'static> DestroyHost for EmbedPartitionHost<'_, B> {
-  type Error = AnydbPartitionError;
-
-  async fn enqueue_destroy(
-    &mut self,
-    phys_table_id: i64,
-    budget: TimeoutBudget,
-  ) -> anydb_partition::Result<()> {
-    self
-      .enqueue_destroy_inner(phys_table_id, budget)
-      .await
-      .map_err(part_err)
   }
 }
 

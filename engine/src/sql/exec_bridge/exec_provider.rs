@@ -5,7 +5,6 @@ use std::rc::Rc;
 
 use anydb_base::{DatabaseId, Oid, OidMap, OrgId, OwnedDatum, SqlArray, SqlType, TimeoutBudget};
 use anydb_exec::{DataRow, Error as ExecError, SysViewError, SysViewHostSpi};
-use anydb_spi_kv::KvStore;
 use anydb_pg_proto::{
   DecodeBuf, FormatCode, ProtoError, RecordField, RecordFieldValue, decode_record_binary,
   encode_datum_text, encode_datum_typed, encode_record_binary,
@@ -14,6 +13,11 @@ use anydb_pg_sysview::{
   AdvisoryCall, AdvisoryOp, AdvisoryReply, Error as SysviewError, GucWrite, PgSysViewProvider,
   SequenceRefill, SequenceState, eval_aclexplode,
 };
+use anydb_plugin_core::{
+  PluginAbort, PluginErr, PluginHost, PluginRegistry, PluginResult, PluginScope, PluginSqlResult,
+};
+use anydb_spi_kv::KvStore;
+use anydb_spi_plugin::PluginFuncDef as SpiPluginFuncDef;
 use anydb_sql_dialect::SysViewProviderSpi;
 use hipstr::LocalHipStr;
 
@@ -21,6 +25,7 @@ use super::GucUpdateLi;
 use crate::{
   engine::{EngineCtx, PendingKvStore},
   pl_host::SpiCache,
+  static_rel::{base_to_spi_datum, spi_to_base_datum},
 };
 
 /// Engine handles a query-scoped provider needs for distributed waits.
@@ -89,6 +94,8 @@ pub(crate) struct PgExecProvider<B: KvStore + Clone + 'static, A, Q> {
   advisory_call: A,
   sequence_refill: Q,
   acl_strict: bool,
+  abort: PluginAbort,
+  plugin_reg: Option<Rc<RefCell<PluginRegistry>>>,
 }
 
 /// Query-scoped provider with the engine's real distributed hooks.
@@ -115,6 +122,8 @@ impl<B: KvStore + Clone + 'static, A, Q> PgExecProvider<B, A, Q> {
       advisory_call,
       sequence_refill,
       acl_strict: false,
+      abort: PluginAbort::none(),
+      plugin_reg: None,
     }
   }
 
@@ -127,12 +136,26 @@ impl<B: KvStore + Clone + 'static, A, Q> PgExecProvider<B, A, Q> {
       advisory_call,
       sequence_refill,
       acl_strict: false,
+      abort: PluginAbort::none(),
+      plugin_reg: None,
     }
   }
 
   /// Marks whether database strict ACL checks apply to builtin sequence calls.
   pub(crate) fn with_acl_strict(mut self, acl_strict: bool) -> Self {
     self.acl_strict = acl_strict;
+    self
+  }
+
+  /// Attaches a cooperative abort handle observed by plugin host calls.
+  pub(crate) fn with_abort(mut self, abort: PluginAbort) -> Self {
+    self.abort = abort;
+    self
+  }
+
+  /// Attaches the query plugin registry carrying live Rust/SQL/C function handlers.
+  pub(crate) fn with_plugin_reg(mut self, reg: Rc<RefCell<PluginRegistry>>) -> Self {
+    self.plugin_reg = Some(reg);
     self
   }
 }
@@ -195,6 +218,35 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
   type ScanCursor = <PgSysViewProvider as SysViewHostSpi>::ScanCursor;
 
   fn eval_builtin(&self, name: &str, arg_li: &[OwnedDatum]) -> anydb_exec::Result<OwnedDatum> {
+    if name.eq_ignore_ascii_case("anydb_cron_cmd") || name.eq_ignore_ascii_case("anydb_cron_db") {
+      #[derive(icode::Decode)]
+      enum CronWireAction {
+        DbCmd { db_name: String, cmd: String },
+        WorkerFn { target: String, payload: Vec<u8> },
+      }
+      let raw = match arg_li.first() {
+        Some(OwnedDatum::Bytea(b)) => b.as_slice(),
+        Some(OwnedDatum::Null) | None => return Ok(OwnedDatum::Null),
+        _ => return Err(ExecError::Invalid("invalid cron action argument")),
+      };
+      let decoded: CronWireAction =
+        icode::decode(raw).map_err(|_| ExecError::Invalid("corrupt cron action payload"))?;
+      let text = if name.eq_ignore_ascii_case("anydb_cron_cmd") {
+        match decoded {
+          CronWireAction::DbCmd { cmd, .. } => cmd,
+          CronWireAction::WorkerFn { target, payload } => {
+            let _ = payload;
+            format!("worker:///{target}")
+          }
+        }
+      } else {
+        match decoded {
+          CronWireAction::DbCmd { db_name, .. } => db_name,
+          CronWireAction::WorkerFn { .. } => String::new(),
+        }
+      };
+      return Ok(OwnedDatum::Text(text.into()));
+    }
     if name.eq_ignore_ascii_case("aclexplode") {
       let row_li =
         eval_aclexplode(&self.inner.ctx, &self.inner.source, arg_li).map_err(to_exec_error)?;
@@ -355,11 +407,74 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
     sql: &str,
     read_only: bool,
     max_row: u64,
-  ) -> anydb_engine_spi::Result<anydb_engine_spi::PluginSqlResult> {
+  ) -> anydb_spi_plugin::PluginResult<anydb_spi_plugin::PluginSqlResult> {
     let Some(cache) = &self.spi_cache else {
       return self.inner.exec_spi(sql, read_only, max_row);
     };
     cache.borrow_mut().exec(sql, read_only, max_row)
+  }
+
+  fn eval_plugin_scalar(
+    &self,
+    name: &str,
+    arg_li: &[OwnedDatum],
+    _func_def: &SpiPluginFuncDef,
+    scope: PluginScope,
+  ) -> anydb_exec::Result<OwnedDatum> {
+    let core_def = self.plugin_reg.as_ref().and_then(|reg| {
+      reg
+        .borrow()
+        .resolve_func_in(scope, name, arg_li.len())
+        .cloned()
+    });
+    let Some(core_def) = core_def else {
+      return self.inner.eval_builtin(name, arg_li);
+    };
+    let spi_args: Vec<_> = arg_li.iter().cloned().map(base_to_spi_datum).collect();
+    let mut host = ExecPluginHost {
+      provider: self,
+      scope,
+    };
+    core_def
+      .handler
+      .call_scalar(name, &spi_args, &mut host)
+      .map(spi_to_base_datum)
+      .map_err(plugin_err_to_exec)
+  }
+
+  fn eval_plugin_set(
+    &self,
+    name: &str,
+    arg_li: &[OwnedDatum],
+    _func_def: &SpiPluginFuncDef,
+    scope: PluginScope,
+  ) -> anydb_exec::Result<Vec<Vec<OwnedDatum>>> {
+    let core_def = self.plugin_reg.as_ref().and_then(|reg| {
+      reg
+        .borrow()
+        .resolve_func_in(scope, name, arg_li.len())
+        .cloned()
+    });
+    let Some(core_def) = core_def else {
+      return Err(ExecError::Unsupported(
+        "extension set-returning functions require a plugin host",
+      ));
+    };
+    let spi_args: Vec<_> = arg_li.iter().cloned().map(base_to_spi_datum).collect();
+    let mut host = ExecPluginHost {
+      provider: self,
+      scope,
+    };
+    let rows = core_def
+      .handler
+      .call_set(name, &spi_args, &mut host)
+      .map_err(plugin_err_to_exec)?;
+    Ok(
+      rows
+        .into_iter()
+        .map(|row| row.into_iter().map(spi_to_base_datum).collect())
+        .collect(),
+    )
   }
 
   fn sync_plugin_guc(&self, name: &str, value: &str) {
@@ -416,6 +531,81 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
 
   fn finish_eval(&self) {
     self.inner.finish_eval();
+  }
+}
+
+struct ExecPluginHost<'a, B: KvStore + Clone + 'static, A, Q> {
+  provider: &'a PgExecProvider<B, A, Q>,
+  scope: PluginScope,
+}
+
+impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static>
+  PluginHost for ExecPluginHost<'_, B, A, Q>
+{
+  fn scope(&self) -> PluginScope {
+    self.scope
+  }
+
+  fn get_guc(&self, name: &str) -> Option<String> {
+    if let Some(staged) = &self.provider.guc_update_li {
+      for write in staged.borrow().iter().rev() {
+        if write.key.eq_ignore_ascii_case(name) {
+          return write.value.clone();
+        }
+      }
+    }
+    if let Some(val) = self.provider.setting(name) {
+      return Some(val);
+    }
+    self.provider.plugin_reg.as_ref().and_then(|reg| {
+      reg
+        .borrow()
+        .get_guc(&name.to_ascii_lowercase())
+        .map(str::to_owned)
+    })
+  }
+
+  fn set_guc(&mut self, name: &str, value: &str) -> PluginResult<()> {
+    self.provider.sync_plugin_guc(name, value);
+    Ok(())
+  }
+
+  fn exec_sql(
+    &mut self,
+    sql: &str,
+    read_only: bool,
+    max_row: u64,
+  ) -> PluginResult<PluginSqlResult> {
+    self.provider.exec_spi(sql, read_only, max_row)
+  }
+
+  fn abort(&self) -> &PluginAbort {
+    &self.provider.abort
+  }
+}
+
+fn plugin_err_to_exec(err: PluginErr) -> ExecError {
+  match err {
+    PluginErr::Diag(diag) => match diag.sqlstate {
+      "XXS01" => ExecError::SequenceRefill,
+      "XXA01" => ExecError::AdvisoryLockWait,
+      _ => ExecError::SysView(Box::new(SysViewError {
+        sqlstate: diag.sqlstate,
+        message: diag.msg,
+      })),
+    },
+    PluginErr::Aborted => ExecError::Canceled,
+    PluginErr::UnsupportedType(_) => ExecError::Unsupported("unsupported plugin type"),
+    PluginErr::NotFound(_) | PluginErr::ArityMismatch { .. } => {
+      ExecError::SysView(Box::new(SysViewError {
+        sqlstate: "42883",
+        message: err.to_string().into(),
+      }))
+    }
+    other => ExecError::SysView(Box::new(SysViewError {
+      sqlstate: "XX000",
+      message: other.to_string().into(),
+    })),
   }
 }
 

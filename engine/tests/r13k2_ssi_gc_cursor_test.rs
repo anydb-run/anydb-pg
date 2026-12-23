@@ -17,16 +17,15 @@ use anydb_catalog::{
 use anydb_ddl::{GcLeaseStamp, GcQueue};
 use anydb_index::Handle;
 use anydb_mock_kv::MockKvCluster;
-use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx,
+  AnyDbConfig, EmbedSqlSession, EngineCtx,
   auth::auth_lookup,
   instance::infra::{
     SSI_GC_TICK_PAGE_MAX, SsiGcCursor, gc_ssi_epoch_tick, gc_ssi_epoch_tick_with_page_max,
   },
 };
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_kv::KvStore;
 use anydb_store::{row_prefix, ssi_write_key};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -121,7 +120,7 @@ async fn template_table_meta(cfg: &AnyDbConfig) -> Result<TableMeta, Box<dyn err
   let meta = {
     let dir = engine.probe().dir.borrow();
     dir
-      .table(org.org_id, db.db_id, "tmpl_t")
+      .table(OrgId::new(org.tenant_id), db.db_id, "tmpl_t")
       .ok_or("template table missing")?
       .meta
       .clone()

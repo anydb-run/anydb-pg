@@ -1,15 +1,13 @@
 //! PostgreSQL 19 system function evaluation.
 
-use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, OidMap, OrgId, OwnedDatum, RoleId, RoleScope,
-  TimeoutCeiling,
-};
+use anydb_base::{DatabaseId, OidMap, OrgId, OwnedDatum, RoleId, TimeoutCeiling};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_sysview::{
-  AdvisoryLockState, MetaSource, PRIV_SELECT, SessionAuth, SnapshotSource, SysContext, SysFuncEval,
-  UsageCounter, UsageSnapshot,
+  AdvisoryLockState, MetaSource, PRIV_SELECT, PgRoleMeta, SessionAuth, SnapshotSource, SysContext,
+  SysFuncEval, UsageCounter, UsageSnapshot,
 };
 use anydb_plan::SchemaSnapshot;
+use anydb_spi_tenant::CapMask;
 
 const DDL: &str = "CREATE TABLE public.orders (id bigint NOT NULL, name text);";
 
@@ -590,13 +588,13 @@ fn pg_proc_and_functiondef_reflect_routine_meta() {
 #[test]
 fn pg_get_userbyid_resolves_catalog_roles() {
   let (source, ctx) = setup();
-  let source = source.with_role_li(vec![anydb_org::OrgRole {
-    user_id: None,
+  let source = source.with_role_li(vec![PgRoleMeta {
     role_id: RoleId::new(10),
     org_id: OrgId::new(1),
     pg_oid: 1_010,
     name: "alice".into(),
-    scope: RoleScope::DatabaseScoped,
+    superuser: false,
+    cap_mask: CapMask::EMPTY,
     allowed_db_id: Some(DatabaseId::new(1)),
     can_login: true,
     can_create_db: false,
@@ -605,8 +603,6 @@ fn pg_get_userbyid_resolves_catalog_roles() {
     can_replicate: false,
     conn_limit: -1,
     valid_until_us: None,
-    engine: EngineKind::Pg,
-    credential: AuthCredential::None,
     timeout_ceiling: TimeoutCeiling::default(),
   }]);
   let mut eval = SysFuncEval::new(&ctx, &source);

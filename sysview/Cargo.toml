@@ -31,7 +31,7 @@ anydb_pg_parser.workspace = true
 anydb_plan.workspace = true
 anydb_sql_dialect.workspace = true
 anydb_sql_ir.workspace = true
-anydb_org.workspace = true
+anydb_spi_tenant.workspace = true
 bigdecimal.workspace = true
 phf = { workspace = true, features = ["macros"] }
 thiserror.workspace = true

@@ -6,14 +6,15 @@
 //! `ensure_db_loaded` path replaces the resident view before the caller rebinds
 //! or re-executes once.
 
-use anydb_spi_kv::KvStore;
-use anydb_base::PgDiag;
+use anydb_base::{DatabaseId, PgDiag};
 use anydb_pg_err::{
   SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_UNDEFINED_FUNCTION, SQLSTATE_UNDEFINED_SCHEMA,
   SQLSTATE_UNDEFINED_TABLE,
 };
+use anydb_spi_kv::KvStore;
 
 use super::*;
+use crate::engine::OrgId;
 
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Whether one bind diagnostic may retry once against a refreshed snapshot.
@@ -62,9 +63,12 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     &mut self,
     budget: TimeoutBudget,
   ) -> PgResult<Rc<EmbedCatalog>> {
-    self
-      .engine
-      .mark_db_stale(self.identity.auth.org_id, self.identity.auth.db_id, 0, None);
+    self.engine.mark_db_stale(
+      OrgId::new(self.identity.auth.tenant_id.get()),
+      DatabaseId::new(self.identity.auth.db_id.get()),
+      0,
+      None,
+    );
     self.plan.cached_catalog = None;
     pinned(|| self.catalog_snapshot(budget)).await
   }

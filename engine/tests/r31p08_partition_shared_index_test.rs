@@ -3,18 +3,17 @@
 
 use std::{error, rc::Rc, time::Duration};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::MeshLockWake;
 use anydb_fts::key::{GinConfig, GinKeySpace};
 use anydb_index::{HANDLE_TAG, KvHnsw};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_partition::PartitionHost;
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, auth::auth_lookup, partition_host::EmbedPartitionHost,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup, partition_host::EmbedPartitionHost,
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_kv::{KeyRange, KvStore};
 use hio::MockRuntime;
 use hio_exec::sleep;
 use hio_sync::AbortSource;
@@ -92,7 +91,7 @@ fn partition_shared_gin_hnsw_lifecycle() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let mut session =
       EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, database, role).identity);
@@ -557,7 +556,7 @@ fn detach_purge_pages_large_hnsw_children_and_keeps_sibling_rows() -> TestResult
     let hnsw_handle_prefix = {
       let dir = engine.probe().dir.borrow();
       let table = dir
-        .table(org.org_id, database.db_id, "p08h")
+        .table(OrgId::new(org.tenant_id), database.db_id, "p08h")
         .ok_or("missing p08h metadata")?;
       let hnsw_idx = table
         .meta

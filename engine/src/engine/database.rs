@@ -2,11 +2,13 @@
 
 use anydb_catalog::MetaObject;
 use anydb_spi_kv::KvErr;
-use anydb_org::Error as OrgError;
+use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
+use anydb_spi_type::{DatabaseId as SpiDatabaseId, SchemaId as SpiSchemaId, TenantId};
 
 use super::*;
 use crate::{
   catalog_store::{schema_object, strict_marker},
+  database_ext::DatabaseExtRow,
   sql::pinned,
 };
 
@@ -103,6 +105,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       .await?;
     }
     let db_id = meta.db_id;
+    let _ = self.sync_database_ext_row(org_id, &meta).await;
     self
       .catalog
       .dir
@@ -139,8 +142,19 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   ) -> Result<DatabaseMeta> {
     let normalized = normalize_db_name(name);
     let prior_local = self.catalog.dir.borrow().database(org_id, normalized);
-    if self.org_store()?.get_org(org_id, budget).await?.is_none() {
-      return Err(Error::Org(Box::new(OrgError::UnknownOrg)));
+    let tenant_id = TenantId::new(org_id.get())
+      .ok_or_else(|| Error::Runtime(Box::new(String::from("zero tenant id"))))?;
+    if self
+      .tenant_plane()
+      .load_tenant(tenant_id)
+      .await
+      .map_err(|err| Error::Runtime(Box::new(err.to_string())))?
+      .is_none()
+    {
+      return Err(Error::Runtime(Box::new(format!(
+        "unknown tenant {}",
+        org_id.get()
+      ))));
     }
     let mut db_id = DatabaseId::new(seed_id(&format!("{}.db", org_id.get()), normalized));
     let mut attempt = 0;
@@ -175,6 +189,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     // delivered later must observe the new generation as newer instead of
     // briefly evicting the fresh database.
     self.record_db_created(org_id, meta.db_id, create_ts);
+    let _ = self.sync_database_ext_row(org_id, &meta).await;
     let public_schema = SchemaMeta {
       schema_id: DEFAULT_SCHEMA_ID,
       db_id: meta.db_id,
@@ -210,11 +225,20 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     budget: TimeoutBudget,
   ) -> Result<DatabaseMeta> {
     let normalized = normalize_db_name(new_name);
+    let tenant_id = TenantId::new(org_id.get())
+      .ok_or_else(|| Error::Runtime(Box::new(String::from("zero tenant id"))))?;
     let org = self
-      .org_store()?
-      .get_org(org_id, budget)
-      .await?
-      .map(|org| OrgPolicy::new(org.timeout_ceiling, org.max_conn));
+      .tenant_plane()
+      .load_tenant(tenant_id)
+      .await
+      .map_err(|err| Error::Runtime(Box::new(err.to_string())))?
+      .map(|tenant| {
+        let mut ceiling = TimeoutCeiling::default();
+        if tenant.timeout_ceiling != 0 {
+          ceiling.statement_ms = tenant.timeout_ceiling;
+        }
+        OrgPolicy::new(ceiling, 0)
+      });
     let (updated, _) = self
       .catalog
       .kv
@@ -234,9 +258,48 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       dir.rename_database(org_id, updated.clone());
       dir.clear_org_dbs_loaded(org_id);
     }
+    let _ = self.sync_database_ext_row(org_id, &updated).await;
     self.invalidate_pg_db_cache(org_id, db_id);
     let _ = self.bump_catalog_epoch(org_id, db_id, None);
     Ok(updated)
+  }
+
+  /// Persists the R14 `anydb.database_ext` (table 22) row for `meta`.
+  pub(crate) async fn sync_database_ext_row(
+    &self,
+    org_id: OrgId,
+    meta: &DatabaseMeta,
+  ) -> Result<()> {
+    let Some(tenant_id) = TenantId::new(org_id.get()) else {
+      return Ok(());
+    };
+    let mut txn = self
+      .rel_catalog()
+      .begin(
+        tenant_id,
+        SpiDatabaseId::new(0),
+        SpiSchemaId::new(0),
+        DatabaseExtRow::TABLE,
+      )
+      .await
+      .map_err(|err| Error::Runtime(Box::new(err.to_string())))?;
+    let row = DatabaseExtRow {
+      database_id: meta.db_id.get(),
+      tenant_id: org_id.get(),
+      owner_id: meta.owner_role_id.get(),
+      collation: meta.collate.to_string(),
+      ctype: meta.ctype.to_string(),
+      template_id: None,
+      quota_byte: None,
+    };
+    DatabaseExtRow::put(&mut txn, &row)
+      .await
+      .map_err(|err| Error::Runtime(Box::new(err.to_string())))?;
+    txn
+      .commit()
+      .await
+      .map_err(|err| Error::Runtime(Box::new(err.to_string())))?;
+    Ok(())
   }
 }
 

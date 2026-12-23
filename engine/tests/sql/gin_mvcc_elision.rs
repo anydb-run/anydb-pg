@@ -3,17 +3,20 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, OrgId, RoleId, RoleScope, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, RoleId, TimeoutCeiling};
 use anydb_catalog::DatabaseMeta;
 use anydb_expr::ExprNode;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::KvStore;
-use anydb_org::{OrgMeta, OrgRole};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup};
+use anydb_pg_engine::{
+  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, EngineCtx, PgRoleRecord, QueryOutcome,
+  auth::auth_lookup,
+};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_plan::{BindContext, OFFLINE_DB_NAME, PlanId, PlanNode, RoleContext, SchemaSnapshot};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::CapMask;
+use anydb_tenant::TenantMeta;
 use hio::{MockRuntime, join};
 use probe_store::ProbeStore;
 use simple::exec;
@@ -26,9 +29,9 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 async fn new_engine() -> Result<
   (
     Rc<EngineCtx<ScopedMemKvStore>>,
-    OrgMeta,
+    TenantMeta,
     DatabaseMeta,
-    OrgRole,
+    PgRoleRecord,
   ),
   Box<dyn error::Error>,
 > {
@@ -42,7 +45,7 @@ async fn new_engine() -> Result<
 async fn new_pair() -> Result<
   (
     Rc<EngineCtx<ScopedMemKvStore>>,
-    OrgMeta,
+    TenantMeta,
     DatabaseMeta,
     EmbedSqlSession<ScopedMemKvStore>,
     EmbedSqlSession<ScopedMemKvStore>,
@@ -270,7 +273,7 @@ fn jsonb_gin_index_is_not_registered_as_expression_gin() -> TestResult {
         let table_id = {
           let dir = engine.probe().dir.borrow();
           dir
-            .table(org.org_id, db.db_id, "payload_docs")
+            .table(OrgId::new(org.tenant_id), db.db_id, "payload_docs")
             .ok_or("missing payload_docs")?
             .meta
             .table_id
@@ -335,13 +338,14 @@ fn rls_filter_over_scan_keeps_gin_elision_guard() -> TestResult {
         }
 
         let bob_role = engine
-          .create_role(
-            org.org_id,
+          .create_role(CreateRoleSpec::login(
+            OrgId::new(org.tenant_id),
             db.db_id,
             "bob",
-            RoleScope::DatabaseScoped,
+            false,
+            CapMask::from_raw(0),
             None,
-)
+          ))
           .await?;
         exec(&mut owner, "GRANT USAGE ON SCHEMA public TO bob").await?;
         exec(&mut owner, "GRANT SELECT ON rls_docs TO bob").await?;

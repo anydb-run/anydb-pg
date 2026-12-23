@@ -6,15 +6,16 @@ use anydb_base::{
   DatabaseId, LeaseOwnerId, OrgId, TableId, TimeoutBudget, TimeoutKind, tso_physical_ms,
 };
 use anydb_catalog::{
-  LeaseOwnerKind, LockWake, MeshLockWake, TableLockAcquire, TableLockHolderId, TableLockScope,
+  CatalogInvalidation, LeaseOwnerKind, LockWake, MeshLockWake, TableLockAcquire, TableLockHolderId,
+  TableLockScope,
 };
 use anydb_ddl::Error as DdlError;
-use anydb_spi_kv::KvStore;
 use anydb_pg_err::{
   SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_QUERY_CANCELED, SQLSTATE_T_R_SERIALIZATION_FAILURE,
   SQLSTATE_UNDEFINED_TABLE,
 };
 use anydb_pg_parser::TableLockMode;
+use anydb_spi_kv::KvStore;
 use hio::{Either, select};
 use hio_exec::timeout;
 use hio_sync::AbortToken;
@@ -23,7 +24,6 @@ use super::super::{
   super::*,
   state::{ReleaseModeReq, local_add_mode, local_has_mode, mode_rank, release_acquired_mode},
 };
-
 use crate::instance::{engine_key_of, has_core_client};
 
 /// Builds the `55P03` diagnostic of an unavailable relation lock.
@@ -386,7 +386,7 @@ async fn bump_strong_lock_version<B: KvStore + Clone + 'static>(
   engine
     .lease
     .schema_validator
-    .apply_invalidation(anydb_catalog::CatalogInvalidation::Table {
+    .apply_invalidation(CatalogInvalidation::Table {
       org_id,
       db_id,
       schema_id: meta.schema_id.get(),

@@ -98,7 +98,7 @@ impl Conn {
   ///
   /// # Errors
   ///
-  /// Returns [`Error::IdleWouldBlock`] while the channel still buffers bytes.
+  /// Returns [`crate::Error::IdleWouldBlock`] while the channel still buffers bytes.
   pub fn into_idle(self) -> Result<IdleState> {
     self.stream.into_idle()
   }

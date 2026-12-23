@@ -109,19 +109,19 @@ async fn r9p7_subscription_sync_state_persists_and_skips_ready_copy_after_restar
     let entry = {
       let dir = engine.probe().dir.borrow();
       dir
-        .subscription_li(org.org_id, database.db_id)
+        .subscription_li(OrgId::new(org.tenant_id), database.db_id)
         .find(|entry| entry.name == "r9p7_sub")
         .cloned()
         .ok_or("missing r9p7 subscription entry")?
     };
-    let state_key = subscription_state_key(org.org_id, database.db_id, entry.pg_oid);
+    let state_key = subscription_state_key(OrgId::new(org.tenant_id), database.db_id, entry.pg_oid);
     let rel = sub_relation();
 
     // First run: snapshot copy marks DATA_COPY in the same transaction as the
     // copied rows, then READY once the table copy finishes.
     let mut sink = new_sink(
       &engine,
-      org.org_id,
+      OrgId::new(org.tenant_id),
       database.db_id,
       state_key.clone(),
       SubscriptionSyncState::default(),
@@ -200,7 +200,7 @@ async fn r9p7_subscription_sync_state_persists_and_skips_ready_copy_after_restar
 
     let mut resumed = new_sink(
       &engine,
-      org.org_id,
+      OrgId::new(org.tenant_id),
       database.db_id,
       state_key.clone(),
       loaded,
@@ -265,7 +265,7 @@ fn r10p16_incremental_commit_persists_applied_lsn_without_manual_set() -> TestRe
     let key = b"r10p16_sub_sync".to_vec();
     let mut sink = new_sink(
       &engine,
-      org.org_id,
+      OrgId::new(org.tenant_id),
       database.db_id,
       key.clone(),
       SubscriptionSyncState::default(),
@@ -368,7 +368,7 @@ fn r10p16_interleaved_begin_inside_open_stream_is_rejected() -> TestResult {
     let key = b"r10p16_stream_sync".to_vec();
     let mut sink = new_sink(
       &engine,
-      org.org_id,
+      OrgId::new(org.tenant_id),
       database.db_id,
       key.clone(),
       SubscriptionSyncState::default(),

@@ -4,11 +4,11 @@
 use core::cell::Cell;
 use std::rc::Rc;
 
-use anydb_base::{OwnedDatum, SqlType, TimeoutCeiling};
-use anydb_engine_spi::{PluginFuncDef, PluginScope, PluginVolatility};
+use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_plugin_core::{PluginFuncDef, PluginScope, PluginVolatility};
+use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use hio::MockRuntime;
 use statement::{cell_str, exec_all};
 
@@ -79,18 +79,26 @@ fn builtin_wrapped_extension_call_runs_exactly_once_per_statement() -> TestResul
       )
       .await
       .map_err(|err| err.to_string())?;
-    let hit_cnt = Rc::new(Cell::new(0_u32));
-    let hit_cnt_fn = Rc::clone(&hit_cnt);
+    thread_local! {
+      static HIT_CNT: Cell<u32> = const { Cell::new(0) };
+    }
+    fn count_ping_fn(
+      _arg_li: &[OwnedDatum],
+      _ctx: &mut dyn anydb_plugin_core::PluginHost,
+    ) -> anydb_plugin_core::Result<OwnedDatum> {
+      HIT_CNT.with(|c| c.set(c.get().saturating_add(1)));
+      Ok(OwnedDatum::Int4(1))
+    }
+    HIT_CNT.with(|c| c.set(0));
+    let scope_tid = TenantId::new(org.tenant_id).ok_or("zero tenant")?;
+    let scope_did = DatabaseId::new(db.db_id.get());
     engine.probe().plugin_reg.borrow_mut().register_func_in(
-      PluginScope::new(org.org_id, db.db_id),
+      PluginScope::new(scope_tid, scope_did),
       PluginFuncDef::scalar(
         "count_ping",
         Vec::new(),
         SqlType::Int4,
-        Rc::new(move |_arg_li, _ctx| {
-          hit_cnt_fn.set(hit_cnt_fn.get().saturating_add(1));
-          Ok(OwnedDatum::Int4(1))
-        }),
+        Rc::new(count_ping_fn),
       )
       .with_volatility(PluginVolatility::Volatile),
     );
@@ -101,7 +109,7 @@ fn builtin_wrapped_extension_call_runs_exactly_once_per_statement() -> TestResul
     )
     .await?;
     assert_eq!(
-      hit_cnt.get(),
+      HIT_CNT.with(Cell::get),
       0,
       "creating the routine must not evaluate the wrapped call"
     );
@@ -112,7 +120,7 @@ fn builtin_wrapped_extension_call_runs_exactly_once_per_statement() -> TestResul
       Some("1")
     );
     assert_eq!(
-      hit_cnt.get(),
+      HIT_CNT.with(Cell::get),
       1,
       "a top-level call must evaluate the wrapped extension exactly once"
     );
@@ -123,7 +131,7 @@ fn builtin_wrapped_extension_call_runs_exactly_once_per_statement() -> TestResul
       Some("1")
     );
     assert_eq!(
-      hit_cnt.get(),
+      HIT_CNT.with(Cell::get),
       2,
       "a nested expression must evaluate the wrapped extension exactly once"
     );
@@ -134,7 +142,7 @@ fn builtin_wrapped_extension_call_runs_exactly_once_per_statement() -> TestResul
       Some("1")
     );
     assert_eq!(
-      hit_cnt.get(),
+      HIT_CNT.with(Cell::get),
       3,
       "a builtin around the routine must evaluate the wrapped extension exactly once"
     );

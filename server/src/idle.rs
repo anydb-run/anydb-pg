@@ -6,10 +6,12 @@ use core::{
 };
 use std::{net::SocketAddr, rc::Rc};
 
-use anydb_base::{Error, Oid, Tso};
-use anydb_engine_spi::{DehydratedOverlay, IdleSessionSpi, IdleSlotMeta, SessionIdentity};
+use anydb_base::{Oid, Tso};
 use anydb_net::{OverlayReader, OverlayWriter};
 use anydb_pg_proto::{GucDelta, GucSetting};
+use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, IdleSlotMeta, NetErr, NetResult};
+use anydb_spi_tenant::SessionIdentity;
+use anydb_spi_type::{DeadlineMs, OrgId as SpiOrgId, Tso as SpiTso};
 use hipstr::LocalHipStr;
 use ihash::HashMap;
 
@@ -108,14 +110,15 @@ impl IdleSessionSpi for PgIdleSession {
     Some(DehydratedOverlay { payload })
   }
 
-  fn rehydrate_overlay(&mut self, payload: &[u8]) -> Result<(), anydb_base::Error> {
+  fn rehydrate_overlay(&mut self, payload: &[u8]) -> NetResult<()> {
     let Some((head, rest)) = payload.split_first_chunk::<8>() else {
-      return Err(Error::Codec("corrupt idle overlay"));
+      return Err(NetErr::Protocol("corrupt idle overlay".into()));
     };
     if u64::from_be_bytes(*head) != self.conn_epoch {
-      return Err(Error::Codec("idle overlay epoch mismatch"));
+      return Err(NetErr::Protocol("idle overlay epoch mismatch".into()));
     }
-    let (guc, prep) = decode_overlay(rest).map_err(|_| Error::Codec("corrupt idle overlay"))?;
+    let (guc, prep) =
+      decode_overlay(rest).map_err(|_| NetErr::Protocol("corrupt idle overlay".into()))?;
     self.pending =
       (guc.is_some() || prep.is_some()).then(|| Box::new(PendingOverlay { guc, prep }));
     Ok(())
@@ -124,9 +127,14 @@ impl IdleSessionSpi for PgIdleSession {
   fn idle_meta(&self) -> Option<IdleSlotMeta> {
     Some(IdleSlotMeta {
       pid: self.pid,
-      org_id: self.auth.org_id,
+      tenant_id: self.auth.tenant_id,
+      org_id: SpiOrgId::new(self.auth.tenant_id.get()),
       db_id: self.auth.db_id,
-      admitted: self.admitted,
+      admitted: SpiTso::from_part(
+        self.admitted.physical_ms(),
+        (self.admitted.get() & 0x3_ffff) as u32,
+      ),
+      deadline_ms: DeadlineMs::new(self.idle_timeout_ms),
     })
   }
 

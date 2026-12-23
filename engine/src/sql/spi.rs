@@ -1,10 +1,12 @@
 //! `SqlSessionSpi` implementation for the embedded session.
 
-use anydb_spi_kv::KvStore;
+use anydb_base::DatabaseId;
 use anydb_pg_proto::{SimpleStreamChunk, SimpleStreamStart};
+use anydb_spi_kv::KvStore;
 use hio_sync::AbortSource;
 
 use super::{prelude::*, tier2::PlSelectDesc, *};
+use crate::engine::OrgId;
 
 mod pl_select;
 mod prepare;
@@ -30,7 +32,7 @@ impl<B: KvStore + Clone + 'static> SqlSessionSpi for EmbedSqlSession<B> {
         .any(|prepared| prepared.from_sql)
       && !self.sequence.borrow().has_session_value()
       && !self.engine.cluster.advisory.session_holds(
-        self.identity.auth.org_id.get(),
+        self.identity.auth.tenant_id.get(),
         self.identity.auth.db_id.get(),
         self.advisory_session(),
       )
@@ -262,8 +264,8 @@ impl<B: KvStore + Clone + 'static> SqlSessionSpi for EmbedSqlSession<B> {
           let committed = self.txn.notify_buf.commit();
           self.engine.tier2.deliver_from(
             u32::try_from(self.backend_pid()).unwrap_or(0),
-            self.identity.auth.org_id,
-            self.identity.auth.db_id,
+            OrgId::new(self.identity.auth.tenant_id.get()),
+            DatabaseId::new(self.identity.auth.db_id.get()),
             &committed,
           );
         }
@@ -411,13 +413,13 @@ impl<B: KvStore + Clone + 'static> SqlSessionSpi for EmbedSqlSession<B> {
     };
     let activity = SessionActivity {
       admitted: self.env.admitted,
-      org_id: self.identity.auth.org_id,
-      db_id: self.identity.auth.db_id,
+      org_id: OrgId::new(self.identity.auth.tenant_id.get()),
+      db_id: DatabaseId::new(self.identity.auth.db_id.get()),
       datid: u32::try_from(self.identity.auth.db_id.get()).unwrap_or(u32::MAX),
       datname: self.identity.auth.db_name.to_string(),
-      usename: self.identity.auth.role_name.to_string(),
-      usesysid: u32::try_from(self.identity.auth.role_id.get()).unwrap_or(u32::MAX),
-      user_id: self.identity.auth.user_id,
+      usename: self.identity.auth.principal_name.to_string(),
+      usesysid: u32::try_from(self.identity.auth.principal_id.get()).unwrap_or(u32::MAX),
+      user_id: Some(UserId::new(self.identity.auth.principal_id.get())),
       application_name: String::new(),
       backend_start: now_us() / 1_000_000,
       query: None,

@@ -1,12 +1,11 @@
 //! Role catalog views and org-scoped role lookup.
 
-use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, RoleScope, TimeoutCeiling,
-};
-use anydb_org::OrgRole;
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, TimeoutCeiling};
 use anydb_pg_sysview::{
-  Lookup, MetaSource, SessionAuth, SnapshotSource, SysContext, VirtualSysTableScan, relation,
+  Lookup, MetaSource, PgRoleMeta, SessionAuth, SnapshotSource, SysContext, VirtualSysTableScan,
+  relation,
 };
+use anydb_spi_tenant::CapMask;
 
 #[path = "common/role_fixture.rs"]
 mod role_fixture;
@@ -28,7 +27,7 @@ fn superuser_ctx() -> SysContext {
     "org_a",
     "alice",
   )
-  .with_scope(RoleScope::ClusterSuperuser)
+  .with_cap_mask(CapMask::ALL)
   .with_superuser(true);
   SysContext::new(session, 1_700_000_000, 4242)
 }
@@ -86,13 +85,13 @@ fn role_metadata_drives_pg_role_and_db_role_setting() {
     Vec::new(),
   )
   .with_role_li(vec![
-    OrgRole {
-      user_id: None,
+    PgRoleMeta {
       role_id: RoleId::new(10),
       org_id: org,
       pg_oid: 1_010,
       name: "alice".into(),
-      scope: RoleScope::OrgAdmin,
+      superuser: false,
+      cap_mask: CapMask::ALL,
       allowed_db_id: None,
       can_login: true,
       can_create_db: true,
@@ -101,20 +100,18 @@ fn role_metadata_drives_pg_role_and_db_role_setting() {
       can_replicate: false,
       conn_limit: -1,
       valid_until_us: None,
-      engine: EngineKind::Pg,
-      credential: AuthCredential::None,
       timeout_ceiling: TimeoutCeiling {
         statement_ms: 2_000,
         ..TimeoutCeiling::default()
       },
     },
-    OrgRole {
-      user_id: None,
+    PgRoleMeta {
       role_id: RoleId::new(11),
       org_id: org,
       pg_oid: 1_011,
       name: "bob".into(),
-      scope: RoleScope::DatabaseScoped,
+      superuser: false,
+      cap_mask: CapMask::EMPTY,
       allowed_db_id: Some(DatabaseId::new(1)),
       can_login: true,
       can_create_db: false,
@@ -123,8 +120,6 @@ fn role_metadata_drives_pg_role_and_db_role_setting() {
       can_replicate: false,
       conn_limit: 5,
       valid_until_us: None,
-      engine: EngineKind::Pg,
-      credential: AuthCredential::None,
       timeout_ceiling: TimeoutCeiling::default(),
     },
   ]);
@@ -183,13 +178,13 @@ fn role_metadata_drives_pg_role_and_db_role_setting() {
 #[test]
 fn role_oid_lookup_miss_does_not_fabricate_row() {
   let org = OrgId::new(1);
-  let source = multi_db_source().with_role_li(vec![OrgRole {
-    user_id: None,
+  let source = multi_db_source().with_role_li(vec![PgRoleMeta {
     role_id: RoleId::new(10),
     org_id: org,
     pg_oid: 1_010,
     name: "alice".into(),
-    scope: RoleScope::OrgAdmin,
+    superuser: false,
+    cap_mask: CapMask::ALL,
     allowed_db_id: None,
     can_login: true,
     can_create_db: false,
@@ -198,8 +193,6 @@ fn role_oid_lookup_miss_does_not_fabricate_row() {
     can_replicate: false,
     conn_limit: -1,
     valid_until_us: None,
-    engine: EngineKind::Pg,
-    credential: AuthCredential::None,
     timeout_ceiling: TimeoutCeiling::default(),
   }]);
   let ctx = org_admin_ctx();
@@ -224,13 +217,13 @@ fn role_oid_lookup_miss_does_not_fabricate_row() {
 fn role_of_another_org_is_dropped() {
   let source = multi_db_source().with_role_li(vec![
     role(10, 1_010, "alice"),
-    OrgRole {
-      user_id: None,
+    PgRoleMeta {
       role_id: RoleId::new(20),
       org_id: OrgId::new(2),
       pg_oid: 2_020,
       name: "bob".into(),
-      scope: RoleScope::OrgAdmin,
+      superuser: false,
+      cap_mask: CapMask::ALL,
       allowed_db_id: None,
       can_login: true,
       can_create_db: false,
@@ -239,8 +232,6 @@ fn role_of_another_org_is_dropped() {
       can_replicate: false,
       conn_limit: -1,
       valid_until_us: None,
-      engine: EngineKind::Pg,
-      credential: AuthCredential::None,
       timeout_ceiling: TimeoutCeiling::default(),
     },
   ]);

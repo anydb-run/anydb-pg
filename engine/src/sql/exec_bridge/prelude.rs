@@ -2,8 +2,7 @@
 
 pub(super) use super::{
   analyze::{
-    check_admin_privilege, check_billing_privilege, check_plan_table_priv_with_transition_in,
-    check_view_select_priv_in,
+    check_billing_privilege, check_plan_table_priv_with_transition_in, check_view_select_priv_in,
   },
   ctx::{BridgeCtx, PgHost, PgQueryHost, execute_query_plan, pushdown_index_range},
   diag::{exec_diag, internal, is_schema_fence_err, now_sec, plan_diag_err, store_diag},

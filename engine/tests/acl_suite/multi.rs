@@ -4,10 +4,9 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{SchemaId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OrgId, RoleId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{MetaKind, MetaObject, meta_object_key};
-use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth};
 use hio::MockRuntime;
 
 use super::login;
@@ -96,9 +95,9 @@ fn grant_option_delegation_revoke_grant_option_and_legacy_codec() -> TestResult 
 
     // Reload on a second core and verify grant_option survived persistence.
     let node_b = Rc::new(engine.clone_core(&cfg)?);
-    node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+    node_b.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
     node_b
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await?;
     let auth_b = PgOrgAuth::new(Rc::clone(&node_b), 1, Some(org_name))?;
     let mut bob_b = EmbedSqlSession::new(
@@ -145,20 +144,25 @@ fn grant_option_delegation_revoke_grant_option_and_legacy_codec() -> TestResult 
       .probe()
       .dir
       .borrow()
-      .table(org.org_id, db.db_id, "legacy_t")
+      .table(OrgId::new(org.tenant_id), db.db_id, "legacy_t")
       .ok_or("missing legacy_t")?
       .meta
       .table_id;
-    let dave_id = login(&auth, org_name, "dave", "main_db").await?.role_id;
+    let dave_id = RoleId::new(
+      login(&auth, org_name, "dave", "main_db")
+        .await?
+        .principal_id
+        .get(),
+    );
     let raw_key = meta_object_key(
       MetaKind::Extension.table_id(),
-      org.org_id.get(),
+      org.tenant_id,
       db.db_id.get(),
       0,
       legacy_tid.get(),
     );
     let obj = MetaObject {
-      org_id: org.org_id,
+      org_id: OrgId::new(org.tenant_id),
       db_id: db.db_id,
       schema_id: SchemaId::new(0),
       object_id: legacy_tid.get(),
@@ -174,10 +178,10 @@ fn grant_option_delegation_revoke_grant_option_and_legacy_codec() -> TestResult 
       .await?;
 
     let node_c = Rc::new(engine.clone_core(&cfg)?);
-    node_c.mark_db_stale(org.org_id, db.db_id, 0, None);
+    node_c.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
     assert!(
       node_c
-        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
         .await
         .is_err(),
       "legacy v1 table ACL payload must be rejected"
@@ -377,9 +381,9 @@ fn view_matview_sequence_schema_type_acl_and_owner_to_persistence() -> TestResul
     .await?;
 
     let node_b = Rc::new(engine.clone_core(&cfg)?);
-    node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+    node_b.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
     node_b
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await?;
     let auth_b = PgOrgAuth::new(Rc::clone(&node_b), 1, Some(org_name))?;
     let mut bob_b = EmbedSqlSession::new(

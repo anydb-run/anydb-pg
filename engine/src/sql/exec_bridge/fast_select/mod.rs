@@ -3,10 +3,11 @@ use core::mem::replace;
 
 use anydb_exec::predicate_holds_env;
 use anydb_index::decode_unique_value;
-use anydb_spi_kv::KvStore;
 use anydb_plan::StmtKind;
+use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::NoSysView;
 use anydb_store::ReadShape;
+use anydb_tuple::RowKeyAad;
 
 use super::{prelude::*, *};
 use crate::{engine::PRIV_SELECT, sql::diag::store_error_diag};
@@ -15,8 +16,10 @@ mod autocommit;
 mod plan;
 
 pub(crate) use autocommit::{AutocommitSelectCtx, FastFlatOut, execute_point_select_autocommit};
-pub(crate) use plan::{PointSelectFastPlan, expr_needs_effect, has_slot_param, plain_pred, slots_within};
 use plan::{PointProbe, resolve_fast_limit, resolve_point_probe};
+pub(crate) use plan::{
+  PointSelectFastPlan, expr_needs_effect, has_slot_param, plain_pred, slots_within,
+};
 
 /// Projects a decoded row into output order without cloning untouched columns.
 ///
@@ -188,7 +191,7 @@ pub(crate) async fn execute_point_select_fast<B: KvStore + Clone + 'static>(
           let Some(raw) = raw else {
             continue;
           };
-          let aad = anydb_tuple::RowKeyAad::new(keyspace_id, key);
+          let aad = RowKeyAad::new(keyspace_id, key);
           out.push(Some(
             fast
               .store
@@ -230,7 +233,7 @@ pub(crate) async fn execute_point_select_fast<B: KvStore + Clone + 'static>(
       let Some(raw) = raw else {
         return Ok(Some(Vec::new()));
       };
-      let aad = anydb_tuple::RowKeyAad::new(keyspace_id, &row_key);
+      let aad = RowKeyAad::new(keyspace_id, &row_key);
       let row = fast
         .store
         .decode_projected(&raw, &fast.projection, aad)

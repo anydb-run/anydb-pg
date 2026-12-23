@@ -1,6 +1,7 @@
 //! Per-process engine instance and the `N + 1` core topology.
 
 use core::future::Future;
+use std::io;
 
 use cdc::CatalogFeed;
 mod builder;
@@ -21,19 +22,16 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{EngineKind, Error as BaseError, LeaseOwnerId, TimeoutBudget, Tso};
+use anydb_base::{Error as BaseError, LeaseOwnerId, OrgId, TimeoutBudget, Tso};
 use anydb_catalog::{CatalogInvalidation, DatabaseMeta, NodeLease};
 use anydb_cdc::{InvalidationKey, WatchEvent, WatchKind, WatchPayload};
 use anydb_ddl::GcRun;
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_spi_kv::KvStore;
-use anydb_org::{OrgMeta, OrgRole};
 use anydb_pg_proto::PgResult;
-use anydb_plugin_spi::PluginSet;
-use anydb_runtime::{
-  AnyDbConfig, Error, Result,
-  runtime::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen, advance_gc, coalesce_batch_invalidation_li},
-};
+use anydb_plugin_core::PluginSet;
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_spi_type::EngineId;
+use anydb_tenant::TenantMeta;
 use anydb_usage::{KvUsageStore, UsageCollector, channel_pair};
 use hio::{
   spawn_local,
@@ -50,7 +48,11 @@ pub use topology::{
   InvalidationRx, run_topology, run_topology_with_boot, run_topology_with_plugin_set,
 };
 
-use crate::engine::PendingKvStore;
+use crate::{
+  AnyDbConfig, Error, Result,
+  cdc_feed::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen, advance_gc, coalesce_batch_invalidation_li},
+  engine::{PendingKvStore, PgRoleRecord},
+};
 
 /// One pinned core of the instance.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -118,7 +120,7 @@ use crate::{
 };
 
 /// Org created for an embedded instance that starts from an empty cluster.
-pub const DEFAULT_ORG: &str = anydb_org::DEFAULT_ORG;
+pub const DEFAULT_ORG: &str = "default";
 /// Lease TTL granted to the active GC coordinator core (in milliseconds).
 pub(crate) const GC_LEASE_TTL_MS: u64 = 60_000;
 /// Safety-point barrier TTL passed to `GcAdvance`, in seconds.
@@ -193,7 +195,7 @@ pub struct AnyDbInstance<
   /// Registration guard of this core in the node watermark registry.
   _node_core_slot: NodeCoreSlot,
   auth: PgOrgAuth<B>,
-  default_auth: SessionIdentity,
+  default_auth: Option<SessionIdentity>,
   default_bypass_rls: bool,
   /// Directed invalidation mesh of the Infra core.
   watch: MeshSpscMatrix<WatchEvent>,
@@ -247,13 +249,17 @@ impl AnyDbInstance<PendingKvStore, BackgroundCdcFeed> {
   }
 
   /// Boots an embedded instance applying `plugin_set` during engine initialization.
-  async fn build_with_plugin_set(cfg: AnyDbConfig, plugin_set: &PluginSet) -> Result<Self> {
+  async fn build_with_plugin_set(
+    cfg: AnyDbConfig,
+    plugin_set: &PluginSet,
+    seed: bool,
+  ) -> Result<Self> {
     let cfg = cfg.validate()?;
     let engine = pinned(|| EngineCtx::new_real(&cfg)).await?;
     // Capture the feed start before any database is loaded lazily, so an
     // object event committed between boot and the first load is replayed.
     let cdc_start_ts = Tso::new(engine.store.tso.tso().await?);
-    pinned(|| Self::from_engine(cfg.into_inner(), engine, plugin_set, cdc_start_ts)).await
+    pinned(|| Self::from_engine_opt(cfg.into_inner(), engine, plugin_set, cdc_start_ts, seed)).await
   }
 }
 
@@ -277,28 +283,55 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
   where
     S: CdcOpen<B>,
   {
+    pinned(|| Self::from_engine_opt(cfg, engine, plugin_set, cdc_start_ts, true)).await
+  }
+
+  /// Boots an instance over an already built engine with optional default catalog seeding.
+  ///
+  /// Passing `seed = false` leaves the tenant root uninitialized so `admin_uds`
+  /// bootstrap can enforce its startup gate on a fresh cluster.
+  ///
+  /// # Errors
+  ///
+  /// Returns a configuration, topology, catalog, plugin or watcher failure. A
+  /// second live instance in the same process reports
+  /// [`Error::DuplicateInstance`].
+  pub async fn from_engine_opt(
+    cfg: AnyDbConfig,
+    engine: EngineCtx<B>,
+    plugin_set: &PluginSet,
+    cdc_start_ts: Tso,
+    seed: bool,
+  ) -> Result<Self>
+  where
+    S: CdcOpen<B>,
+  {
     let cfg = cfg.validate()?;
     let guard = SingletonGuard::acquire()?;
     let core_li = select_core_li(&cfg)?;
     engine.apply_plugin_set(plugin_set)?;
     let node_core_slot = engine.register_applied_control_watermark();
     let engine = Rc::new(engine);
-    let (org, database, role) = pinned(|| {
-      engine.seed(
-        DEFAULT_ORG,
-        DEFAULT_DATABASE,
-        DEFAULT_ROLE,
-        cfg.default_org_timeout,
-      )
-    })
-    .await?;
-    // Standard PostgreSQL tools and upstream fuzzers expect `/postgres` and
-    // `/test` alongside the default org database.
-    pinned(|| engine.ensure_database(org.org_id, DEFAULT_PG_DATABASE, role.role_id)).await?;
-    pinned(|| engine.ensure_database(org.org_id, DEFAULT_TEST_DATABASE, role.role_id)).await?;
+    let (default_auth, default_bypass_rls) = if seed {
+      let (org, database, role) = pinned(|| {
+        engine.seed(
+          DEFAULT_ORG,
+          DEFAULT_DATABASE,
+          DEFAULT_ROLE,
+          cfg.default_org_timeout,
+        )
+      })
+      .await?;
+      // Standard PostgreSQL tools and upstream fuzzers expect `/postgres` and
+      // `/test` alongside the default org database.
+      let org_id = OrgId::new(org.tenant_id);
+      pinned(|| engine.ensure_database(org_id, DEFAULT_PG_DATABASE, role.role_id)).await?;
+      pinned(|| engine.ensure_database(org_id, DEFAULT_TEST_DATABASE, role.role_id)).await?;
+      (Some(session_auth(&org, &database, &role)), role.bypass_rls)
+    } else {
+      (None, false)
+    };
     let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(DEFAULT_ORG))?;
-    let default_auth = session_auth(&org, &database, &role);
-    let default_bypass_rls = role.bypass_rls;
     let watch = MeshSpscMatrix::new(core_li.len(), MESH_RING_CAP)?;
     let watch_dirty_li = vec![VecDeque::new(); core_li.len()];
     let (usage_sender, usage_receiver) = channel_pair(USAGE_RING_CAP);
@@ -309,7 +342,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
     let usage_abort = AbortSource::new();
     let usage_collector = usage_receiver
       .into_collector(engine.node_id.get())
-      .with_engine(EngineKind::Pg);
+      .with_engine(EngineId::PG);
     let (control_tx, control_rx) = mpsc::bounded_async(CONTROL_RING_CAP);
     // Advisory leases outlive individual statements, so this core renews them
     // on the engine lifecycle instead of only at statement boundaries.
@@ -416,11 +449,17 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
   ///
   /// # Errors
   ///
-  /// Returns the session construction failure.
+  /// Returns [`Error::Runtime`] when the instance booted without default catalog
+  /// seeding, or the session construction failure.
   pub fn session(&self) -> Result<SessionHandle<B>> {
+    let default_auth = self.default_auth.clone().ok_or_else(|| {
+      Error::Runtime(Box::new(String::from(
+        "embedded session unavailable: instance booted without catalog seed",
+      )))
+    })?;
     Ok(SessionHandle::new(
       Rc::clone(&self.engine),
-      self.default_auth.clone(),
+      default_auth,
       self.default_bypass_rls,
     ))
   }
@@ -434,24 +473,22 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
     role: &str,
   ) -> PgResult<SessionHandle<B>> {
     let req = EngineLoginReq {
-      engine: EngineKind::Pg,
-      role_name: role,
+      engine_id: EngineId::PG,
+      principal_name: role,
       database_name: database,
-      org_hint: Some(org),
+      tenant_hint: Some(org),
       sni_host: None,
       is_tls: false,
-      default_org: Some(DEFAULT_ORG),
+      default_tenant: Some(DEFAULT_ORG),
     };
     let abort = AbortSource::new();
     let token = abort.token();
     let lookup = self
       .auth
-      .resolve_auth(&req, TimeoutBudget::empty(), &token)
+      .resolve_auth(&req, None, &token)
       .await
-      .map_err(auth_diag)?;
-    // The wire layer rejects the verifier-less placeholder as `28P01`; an
-    // embedded session has no handshake, so it must fail closed here.
-    if lookup.identity.role_id.get() == 0 {
+      .map_err(|err| auth_diag(BaseError::Io(io::Error::other(err.to_string()))))?;
+    if lookup.identity.principal_id.get() == 0 {
       return Err(auth_diag(BaseError::Auth));
     }
     let admitted = self

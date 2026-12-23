@@ -4,17 +4,14 @@ use core::{
   cell::{Cell, RefCell},
   future::Future,
 };
-use std::time::Instant;
-
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::hnsw_intent_db_prefix;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_spi_kv::{
-  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
-  WriteCond, WriteItem, WriteOp,
+  CommitRes, DeadlineMs, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
+  LockWaitPolicy, ScanStatus, WriteCond, WriteItem, WriteOp,
 };
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
 use hlc_clock::HlcTs;
 
 use super::*;
@@ -39,20 +36,24 @@ impl ProbeMetric {
     }
   }
 
-  fn record_intent_scan(&self, range: &KeyRange, pair_li: &[KvPair]) {
+  fn record_intent_scan_stats(&self, range: &KeyRange, byte: usize) {
     let prefix = self.intent_prefix.borrow();
     if !prefix.is_empty() && range.start.starts_with(prefix.as_slice()) {
-      let byte = pair_li.iter().fold(0_usize, |acc, pair| {
-        acc
-          .saturating_add(pair.key.len())
-          .saturating_add(pair.val.len())
-      });
       self
         .intent_scan_limit_li
         .borrow_mut()
         .push(u32::try_from(range.limit).unwrap_or(u32::MAX));
       self.intent_page_byte_li.borrow_mut().push(byte);
     }
+  }
+
+  fn record_intent_scan(&self, range: &KeyRange, pair_li: &[KvPair]) {
+    let byte = pair_li.iter().fold(0_usize, |acc, pair| {
+      acc
+        .saturating_add(pair.key.len())
+        .saturating_add(pair.val.len())
+    });
+    self.record_intent_scan_stats(range, byte);
   }
 }
 
@@ -97,7 +98,7 @@ impl KvTxn for ProbeTxn {
   fn get(
     &self,
     key: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
     self.inner.get(key, deadline)
   }
@@ -105,15 +106,29 @@ impl KvTxn for ProbeTxn {
   fn batch_get(
     &self,
     key_li: &[&[u8]],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
     self.inner.batch_get(key_li, deadline)
   }
 
-  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
     let pair_li = self.inner.scan(range, deadline).await?;
     self.metric.record_intent_scan(range, &pair_li);
     Ok(pair_li)
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    let before_byte = out.byte_len();
+    let status = self.inner.scan_into(range, out, deadline).await?;
+    self
+      .metric
+      .record_intent_scan_stats(range, out.byte_len().saturating_sub(before_byte));
+    Ok(status)
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -149,7 +164,7 @@ impl KvTxn for ProbeTxn {
     key_li: &[&[u8]],
     mode: LockMode,
     wait: LockWaitPolicy,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<()>> {
     self.inner.lock_keys(key_li, mode, wait, deadline)
   }
@@ -158,7 +173,7 @@ impl KvTxn for ProbeTxn {
     self.inner.unlock_keys(key_li)
   }
 
-  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     if self.metric.fail_cleanup.get() && self.has_intent_delete {
       let _ = self.inner.rollback().await;
       self
@@ -188,7 +203,7 @@ impl KvStore for ProbeKv {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
     self.inner.get(key, read_ts, deadline)
   }
@@ -197,7 +212,7 @@ impl KvStore for ProbeKv {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
     self.inner.batch_get(key_li, read_ts, deadline)
   }
@@ -206,18 +221,37 @@ impl KvStore for ProbeKv {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     let pair_li = self.inner.scan(range, read_ts, deadline).await?;
     self.metric.record_intent_scan(range, &pair_li);
     Ok(pair_li)
   }
 
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    let before_byte = out.byte_len();
+    let status = self.inner.scan_into(range, read_ts, out, deadline).await?;
+    self
+      .metric
+      .record_intent_scan_stats(range, out.byte_len().saturating_sub(before_byte));
+    Ok(status)
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
     if self.metric.fail_cleanup.get()
-      && item_li.iter().any(|item| {
-        matches!(item.op, WriteOp::Delete) && self.has_intent_prefix(&item.key)
-      })
+      && item_li
+        .iter()
+        .any(|item| matches!(item.op, WriteOp::Delete) && self.has_intent_prefix(&item.key))
     {
       self
         .metric
@@ -234,12 +268,12 @@ impl KvStore for ProbeKv {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<u64>> {
     self.inner.delete_range(start, end, deadline)
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     Ok(ProbeTxn {
       inner: self.inner.begin(deadline).await?,
       metric: Rc::clone(&self.metric),
@@ -272,7 +306,7 @@ pub(crate) async fn new_probe_fixture(
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
-  let org_id = org.org_id;
+  let org_id = OrgId::new(org.tenant_id);
   let db_id = database.db_id;
   *metric.intent_prefix.borrow_mut() = hnsw_intent_db_prefix(org_id.get(), db_id.get());
   metric.fail_cleanup.set(fail_cleanup);

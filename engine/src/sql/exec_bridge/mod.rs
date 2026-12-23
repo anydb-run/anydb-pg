@@ -13,12 +13,14 @@ pub(super) type LeafOuter<'a> = Option<&'a OuterRowCell>;
 #[doc(hidden)]
 pub use analyze::{check_temp_schema_usage, insert_temp_schema_for_test};
 use anydb_base::{
-  ColId, DatabaseId, Error, IndexId, KeyBound, KeyRange, LockStrength as AstLockStrength,
+  ColId, Error, IndexId, KeyBound, KeyRange, LockStrength as AstLockStrength,
   LockStrength as StoreLockStrength, LockWait as AstLockWait, LockWait, OidMap, OrgId, OwnedDatum,
-  PgDiag, RoleScope, SqlDiag, SqlType, TableId, TierPolicy, TimeoutBudget, now_us,
+  PgDiag, RoleId, SqlDiag, SqlType, TableId, TierPolicy, TimeoutBudget, now_us,
 };
 use anydb_catalog::{ConstraintKind, IndexMeta, TableMeta};
-use anydb_engine_spi::{PluginFuncDef, PluginScope, PluginVolatility, SessionIdentity};
+use anydb_plugin_core::{PluginFuncDef, PluginRegistry, PluginScope, PluginVolatility};
+use anydb_spi_tenant::{CapMask, SessionIdentity};
+use anydb_tenant::CAP_TENANT_ADMIN;
 use anydb_exec::{
   AnalyzeExec, ChunkRowsExec, Compiler, CteStateMap, DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow,
   Error as ExecError, EvalEnv, ExecContext, FilterExec, IndexLookUpExec, LeafBuilder, OuterRowCell,
@@ -56,7 +58,6 @@ use anydb_plan::{
     prune_columns_narrow_filters,
   },
 };
-use anydb_plugin_spi::PluginRegistry;
 use anydb_sql_dialect::{PgDialect, SqlDialect};
 use anydb_sql_ir::{JoinKind as AstJoinKind, SortDir};
 use anydb_store::{SqlTxn, TableStore};
@@ -97,6 +98,7 @@ mod pk_bound;
 mod pred;
 mod prelude;
 mod range;
+mod sys_host;
 mod row;
 mod splitter_ctx;
 mod sql_srf;
@@ -105,9 +107,8 @@ mod stream;
 
 pub(crate) use self::{
   analyze::{
-    AnalyzeTarget, ObjPrivReq, check_admin_privilege, check_billing_privilege, check_obj_priv,
-    check_one_table_priv, check_plan_table_priv, check_plan_table_priv_with_transition,
-    execute_analyze,
+    AnalyzeTarget, ObjPrivReq, check_billing_privilege, check_obj_priv, check_one_table_priv,
+    check_plan_table_priv, check_plan_table_priv_with_transition, execute_analyze,
   },
   ctx::{
     BridgeCtx, FlatStreamOut, GucUpdateLi, PgHost, PgQueryHost, TransitionTableMap,

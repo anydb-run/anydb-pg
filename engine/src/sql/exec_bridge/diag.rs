@@ -2,7 +2,7 @@
 
 use anydb_catalog::Error as CatalogError;
 use anydb_spi_kv::KvErr;
-use anydb_runtime::Error as EmbedError;
+use crate::Error as EmbedError;
 use anydb_store::Error as StoreError;
 
 use super::*;
@@ -21,8 +21,11 @@ pub(crate) fn engine_diag(err: EmbedError) -> Box<PgDiag> {
     EmbedError::Cdc(cdc) => pg_error(cdc.sqlstate(), cdc.to_string()),
     EmbedError::Store(store) => pg_error(store.sqlstate(), store.to_string()),
     EmbedError::AutoId(autoid) => pg_error(autoid.sqlstate(), autoid.to_string()),
-    EmbedError::Usage(usage) => pg_error(usage.sqlstate(), usage.to_string()),
-    EmbedError::Org(org_err) => pg_error(org_err.sqlstate(), org_err.to_string()),
+    EmbedError::Usage(usage) => pg_error(
+      usage.sqlstate().unwrap_or(SQLSTATE_INTERNAL_ERROR),
+      usage.to_string(),
+    ),
+    EmbedError::Tenant(tenant_err) => pg_error("XX000", tenant_err.to_string()),
     other => store_diag(other),
   }
 }
@@ -34,7 +37,7 @@ pub(crate) fn catalog_diag(err: CatalogError) -> Box<PgDiag> {
 
 /// Converts a KV error into a `PgDiag`, preserving its SQLSTATE.
 pub(crate) fn kv_diag(err: KvErr) -> Box<PgDiag> {
-  pg_error(anydb_cdc::kv_err_sqlstate(&err), err.to_string())
+  pg_error(anydb_spi_kv::kv_err_sqlstate(&err), err.to_string())
 }
 
 /// Whether `err` reports a commit-time schema-fence failure.

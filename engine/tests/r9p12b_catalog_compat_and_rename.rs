@@ -2,6 +2,8 @@
 //! decode failures abort the update, and renames remove stale name keys.
 
 use std::io::Error;
+
+use anydb_base::OrgId;
 #[path = "support/mod.rs"]
 mod support;
 
@@ -13,9 +15,10 @@ use anydb_catalog::{
   obj_key,
 };
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID};
+use anydb_pg_engine::{
+  AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID,
+};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use support::{SimEngine, mock_engine};
@@ -123,14 +126,14 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .table(org.org_id, db.db_id, "legacy_acl")
+        .table(OrgId::new(org.tenant_id), db.db_id, "legacy_acl")
         .ok_or_else(|| boxed("missing legacy_acl"))?
         .meta
         .table_id;
       let payload = legacy_table_acl_v1(table_id.get(), RoleId::new(1).get(), 1);
       put_extension(
         &engine,
-        org.org_id,
+        OrgId::new(org.tenant_id),
         db.db_id,
         ExtensionSpec {
           schema_id: SchemaId::new(0),
@@ -141,10 +144,10 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
       )
       .await?;
       let node = Rc::new(engine.clone_core(&cfg)?);
-      node.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
       assert!(
         node
-          .ensure_db_loaded(org.org_id, db.db_id, budget)
+          .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, budget)
           .await
           .is_err(),
         "legacy v1 table ACL payload must be rejected"
@@ -174,12 +177,12 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .table(org.org_id, db.db_id, "legacy_tail")
+        .table(OrgId::new(org.tenant_id), db.db_id, "legacy_tail")
         .ok_or_else(|| boxed("missing legacy_tail"))?
         .meta
         .table_id;
       let raw_key = obj_key(
-        org.org_id.get(),
+        org.tenant_id,
         db.db_id.get(),
         DEFAULT_SCHEMA_ID.get(),
         table_id.get(),
@@ -206,10 +209,10 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
         .put_raw(&raw_key, &mutated, budget)
         .await?;
       let node = Rc::new(engine.clone_core(&cfg)?);
-      node.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
       assert!(
         node
-          .ensure_db_loaded(org.org_id, db.db_id, budget)
+          .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, budget)
           .await
           .is_err(),
         "table extension without its trailing field must be rejected"
@@ -232,7 +235,7 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
       put_str(&mut payload, "SELECT 1")?;
       put_extension(
         &engine,
-        org.org_id,
+        OrgId::new(org.tenant_id),
         db.db_id,
         ExtensionSpec {
           schema_id: DEFAULT_SCHEMA_ID,
@@ -243,10 +246,10 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
       )
       .await?;
       let node = Rc::new(engine.clone_core(&cfg)?);
-      node.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
       assert!(
         node
-          .ensure_db_loaded(org.org_id, db.db_id, budget)
+          .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, budget)
           .await
           .is_err(),
         "routine payload without an owner tag must be rejected"
@@ -271,7 +274,7 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
       put_str(&mut payload, "alice")?;
       put_extension(
         &engine,
-        org.org_id,
+        OrgId::new(org.tenant_id),
         db.db_id,
         ExtensionSpec {
           schema_id: DEFAULT_SCHEMA_ID,
@@ -282,10 +285,10 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
       )
       .await?;
       let node = Rc::new(engine.clone_core(&cfg)?);
-      node.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
       assert!(
         node
-          .ensure_db_loaded(org.org_id, db.db_id, budget)
+          .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, budget)
           .await
           .is_err(),
         "role-default payload without its trailing option must be rejected"
@@ -317,27 +320,41 @@ fn r9p12b_rename_preserves_quoted_case_and_deletes_stale_name_key() -> TestResul
       .probe()
       .dir
       .borrow()
-      .table_in(org.org_id, db.db_id, DEFAULT_SCHEMA_ID, "Foo")
+      .table_in(
+        OrgId::new(org.tenant_id),
+        db.db_id,
+        DEFAULT_SCHEMA_ID,
+        "Foo",
+      )
       .ok_or_else(|| boxed("missing Foo"))?
       .meta
       .table_id;
 
     exec(&mut session, "ALTER TABLE \"Foo\" RENAME TO \"foo\"").await?;
     let foo_key = meta_name_key(
-      org.org_id.get(),
+      org.tenant_id,
       db.db_id.get(),
       DEFAULT_SCHEMA_ID.get(),
       CatalogNameKind::Table,
       "Foo",
     );
     let lower_key = meta_name_key(
-      org.org_id.get(),
+      org.tenant_id,
       db.db_id.get(),
       DEFAULT_SCHEMA_ID.get(),
       CatalogNameKind::Table,
       "foo",
     );
-    assert_eq!(foo_key, lower_key);
+    assert_ne!(foo_key, lower_key);
+    assert!(
+      engine
+        .probe()
+        .kv
+        .get_raw(&foo_key, TimeoutBudget::empty())
+        .await?
+        .is_none(),
+      "old case-sensitive name key must be deleted on rename"
+    );
     let stored = engine
       .probe()
       .kv
@@ -350,7 +367,12 @@ fn r9p12b_rename_preserves_quoted_case_and_deletes_stale_name_key() -> TestResul
         .probe()
         .dir
         .borrow()
-        .table_in(org.org_id, db.db_id, DEFAULT_SCHEMA_ID, "foo")
+        .table_in(
+          OrgId::new(org.tenant_id),
+          db.db_id,
+          DEFAULT_SCHEMA_ID,
+          "foo"
+        )
         .is_some(),
       "quoted lowercase table must resolve after rename"
     );
@@ -358,14 +380,14 @@ fn r9p12b_rename_preserves_quoted_case_and_deletes_stale_name_key() -> TestResul
     // A rename that changes the normalized name key removes the old key.
     exec(&mut session, "ALTER TABLE \"foo\" RENAME TO \"Bar\"").await?;
     let old_key = meta_name_key(
-      org.org_id.get(),
+      org.tenant_id,
       db.db_id.get(),
       DEFAULT_SCHEMA_ID.get(),
       CatalogNameKind::Table,
       "foo",
     );
     let new_key = meta_name_key(
-      org.org_id.get(),
+      org.tenant_id,
       db.db_id.get(),
       DEFAULT_SCHEMA_ID.get(),
       CatalogNameKind::Table,
@@ -414,12 +436,17 @@ fn r9p12b_rename_rejects_corrupt_old_descriptor() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table_in(org.org_id, db.db_id, DEFAULT_SCHEMA_ID, "corrupt_t")
+      .table_in(
+        OrgId::new(org.tenant_id),
+        db.db_id,
+        DEFAULT_SCHEMA_ID,
+        "corrupt_t",
+      )
       .ok_or_else(|| boxed("missing corrupt_t"))?
       .meta
       .table_id;
     let raw_key = obj_key(
-      org.org_id.get(),
+      org.tenant_id,
       db.db_id.get(),
       DEFAULT_SCHEMA_ID.get(),
       table_id.get(),
@@ -447,14 +474,14 @@ fn r9p12b_rename_rejects_corrupt_old_descriptor() -> TestResult {
       "a corrupt old descriptor must abort the rename"
     );
     let old_key = meta_name_key(
-      org.org_id.get(),
+      org.tenant_id,
       db.db_id.get(),
       DEFAULT_SCHEMA_ID.get(),
       CatalogNameKind::Table,
       "corrupt_t",
     );
     let new_key = meta_name_key(
-      org.org_id.get(),
+      org.tenant_id,
       db.db_id.get(),
       DEFAULT_SCHEMA_ID.get(),
       CatalogNameKind::Table,

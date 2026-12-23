@@ -1,20 +1,26 @@
 //! Plan eligibility recognition and row validation for fast point updates.
 
+use anydb_base::DatabaseId;
 use anydb_catalog::{EnumTypeMeta, GeneratedKind, IndexState};
 use anydb_exec::predicate_holds_env;
-use anydb_spi_kv::KvStore;
 use anydb_pg_err::SQLSTATE_NOT_NULL_VIOLATION;
 use anydb_plan::{CatalogView, StmtKind};
+use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::NoSysView;
 
-use super::UpdateExecCtx;
-use super::super::{
-  diag::store_diag,
-  fast_select::{expr_needs_effect, has_slot_param, plain_pred, slots_within},
-  prelude::*,
-  *,
+use super::{
+  super::{
+    diag::store_diag,
+    fast_select::{expr_needs_effect, has_slot_param, plain_pred, slots_within},
+    prelude::*,
+    *,
+  },
+  UpdateExecCtx,
 };
-use crate::sql::dml_host::{coerce_for_column, validate_fast_update_row};
+use crate::{
+  engine::OrgId,
+  sql::dml_host::{coerce_for_column, validate_fast_update_row},
+};
 
 pub(super) type RowValueLi = Vec<(ColId, OwnedDatum)>;
 
@@ -88,13 +94,21 @@ impl PointUpdateFastPlan {
         .is_partitioned(meta.org_id, meta.db_id, meta.table_id)
       || engine
         .tier2
-        .parent_of_child(auth.org_id, auth.db_id, meta.table_id)
+        .parent_of_child(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          meta.table_id,
+        )
         .is_some()
       || engine
         .catalog
         .dir
         .borrow()
-        .table_by_id(auth.org_id, auth.db_id, update.table_id)
+        .table_by_id(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          update.table_id,
+        )
         .is_some_and(|table| !table.fk_li.is_empty())
     {
       return None;
@@ -250,7 +264,11 @@ fn validate_fast_update_row_direct<B: KvStore + Clone + 'static>(
     }
     if let Some(dir) = dir.as_deref()
       && let Some(oid) = column.enum_type_oid
-      && let Some(item) = dir.enum_by_oid(auth.org_id, auth.db_id, oid)
+      && let Some(item) = dir.enum_by_oid(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        oid,
+      )
     {
       check_enum_label(item, value)?;
     }

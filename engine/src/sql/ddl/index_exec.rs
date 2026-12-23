@@ -4,7 +4,7 @@
 //! cursor and family-specific paging. This module only binds the embed
 //! context, the GIN host and the parent/child descriptor fan-out.
 
-use anydb_base::{RawUsageDelta, UserId};
+use anydb_base::{DatabaseId, RawUsageDelta};
 use anydb_ddl::{DdlExecutor, SafePointReq};
 use anydb_spi_kv::KvStore;
 
@@ -15,7 +15,7 @@ use super::{
   index_build::register_gin_index,
   prelude::*,
 };
-use crate::tier2::HnswGraphConn;
+use crate::{engine::OrgId, tier2::HnswGraphConn};
 
 /// Evicts one early GIN/HNSW registration when the build fails.
 struct FamilyRegistrationGuard<'a, B: KvStore + Clone + 'static> {
@@ -134,8 +134,8 @@ pub(super) async fn run_index_exec<B: KvStore + Clone + 'static>(
     )
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     engine.tier2.register_hnsw_built(HnswBuiltReq {
-      org_id: auth.org_id,
-      db_id: auth.db_id,
+      org_id: OrgId::new(auth.tenant_id.get()),
+      db_id: DatabaseId::new(auth.db_id.get()),
       table_id: table_meta.table_id.get(),
       index_id: new_index.index_id.get(),
       col_id,
@@ -185,20 +185,20 @@ pub(super) async fn run_index_exec<B: KvStore + Clone + 'static>(
           index_id: new_index.index_id.get(),
           tokenizer: (is_gin && gin_registrable).then_some(gin_cfg),
           expression: gin_expression,
-          org_id: auth.org_id.get(),
+          org_id: auth.tenant_id.get(),
           db_id: auth.db_id.get(),
           registrable: is_gin && gin_registrable,
           col_id: gin_col_id,
           now_ms: gin_now_ms,
-          owner: auth.user_id.map(UserId::get),
+          owner: Some(auth.principal_id.get()),
         },
         is_gin,
       })
       .await?;
       engine.record_index_backfill_storage_usage(auth, report.commit_ts, report.backfilled_byte);
       if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
-        auth.org_id,
-        auth.db_id,
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
         report.meta.schema_id,
         report.meta.name.as_str(),
       ) {
@@ -213,8 +213,8 @@ pub(super) async fn run_index_exec<B: KvStore + Clone + 'static>(
       .dir
       .borrow()
       .table_in(
-        auth.org_id,
-        auth.db_id,
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
         table_meta.schema_id,
         table_meta.name.as_str(),
       )
@@ -237,8 +237,8 @@ pub(super) async fn run_index_exec<B: KvStore + Clone + 'static>(
       .dir
       .borrow()
       .table_in(
-        auth.org_id,
-        auth.db_id,
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
         parent_meta.schema_id,
         parent_meta.name.as_str(),
       )
@@ -252,8 +252,8 @@ pub(super) async fn run_index_exec<B: KvStore + Clone + 'static>(
     parent_embed.meta = parent_meta;
     flush_alter_table_ext(engine, auth, &mut parent_embed, budget).await?;
     if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       parent_embed.meta.schema_id,
       parent_embed.meta.name.as_str(),
     ) {
@@ -280,7 +280,7 @@ pub(super) async fn run_index_exec<B: KvStore + Clone + 'static>(
       index_id: new_index.index_id.get(),
       tokenizer: (is_gin && gin_registrable).then_some(gin_cfg),
       expression: gin_expression,
-      org_id: auth.org_id.get(),
+      org_id: auth.tenant_id.get(),
       db_id: auth.db_id.get(),
       registrable: is_gin && gin_registrable,
       col_id: if is_gin {
@@ -294,15 +294,15 @@ pub(super) async fn run_index_exec<B: KvStore + Clone + 'static>(
         None
       },
       now_ms: gin_now_ms,
-      owner: auth.user_id.map(UserId::get),
+      owner: Some(auth.principal_id.get()),
     },
     is_gin,
   })
   .await?;
   engine.record_index_backfill_storage_usage(auth, report.commit_ts, report.backfilled_byte);
   if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     report.meta.schema_id,
     report.meta.name.as_str(),
   ) {
@@ -413,9 +413,18 @@ async fn build_one<B: KvStore + Clone + 'static>(
       // bumped the descriptor version before rolling back. Mark the scope
       // stale so the next entry point installs one fresh snapshot and a retry
       // does not run against a stale version.
-      engine.mark_db_stale(auth.org_id, auth.db_id, 0, None);
+      engine.mark_db_stale(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        0,
+        None,
+      );
       let _ = engine
-        .ensure_db_loaded(auth.org_id, auth.db_id, call.budget)
+        .ensure_db_loaded(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          call.budget,
+        )
         .await;
       return Err(pg_error(err.sqlstate(), err.to_string()));
     }
@@ -432,8 +441,8 @@ fn record_hnsw_usage_entries<B: KvStore + Clone + 'static>(
   for (delta, commit_ts) in usage_li {
     if delta != 0 {
       engine.record_sidecar_usage(
-        auth.org_id,
-        auth.db_id,
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
         &RawUsageDelta::new(0, 0, delta),
         commit_ts,
       );

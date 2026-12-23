@@ -3,18 +3,19 @@
 use core::mem::take;
 use std::rc::Rc;
 
-use anydb_base::{TimeoutBudget, tso_physical_ms};
+use anydb_base::{DatabaseId, TimeoutBudget, tso_physical_ms};
 use anydb_fts::store::KvGinStore;
-use anydb_spi_kv::KvStore;
 use anydb_pg_plpgsql::{Error as PlError, Result as PlResult};
 use anydb_pg_proto::PgResult;
 use anydb_pg_server::notify::{
   Notification, NotifySender, encode_notification_tagged, notify_log_key,
 };
+use anydb_spi_kv::KvStore;
 use anydb_store::{SqlTxn, SqlTxnCfg};
 
 use super::host::{EmbedRoutineHost, sp_mark::SpMark};
 use crate::{
+  engine::OrgId,
   sql::{
     dml_host::{HnswUsageCtx, flush_hnsw},
     exec_bridge::store_diag,
@@ -140,7 +141,10 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     let pid = u32::try_from(self.backend_pid).unwrap_or(0);
     let (org_id, db_id) = {
       let auth = self.auth.borrow();
-      (auth.org_id, auth.db_id)
+      (
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+      )
     };
     let outcome = {
       let mut guard = self.txn.lock().await;
@@ -210,8 +214,8 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     let hnsw_usage = {
       let auth = self.auth.borrow();
       HnswUsageCtx {
-        org_id: auth.org_id,
-        db_id: auth.db_id,
+        org_id: OrgId::new(auth.tenant_id.get()),
+        db_id: DatabaseId::new(auth.db_id.get()),
       }
     };
     let flush_res = flush_hnsw(
@@ -255,7 +259,10 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     self.guc_update_li.borrow_mut().retain(|w| !w.is_local);
     let (org_id, db_id) = {
       let auth = self.auth.borrow();
-      (auth.org_id, auth.db_id)
+      (
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+      )
     };
     self.release_live_advisory(org_id, db_id).await;
     self.savepoint_li.borrow_mut().clear();
@@ -288,7 +295,10 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     self.engine.attach_schema_validator(&mut txn);
     let (org_id, db_id) = {
       let auth = self.auth.borrow();
-      (auth.org_id, auth.db_id)
+      (
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+      )
     };
     self.engine.attach_txid_allocator(&mut txn, org_id, db_id);
     Ok(txn)

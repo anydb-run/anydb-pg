@@ -6,12 +6,11 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, RuntimeInvalidation, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, RuntimeInvalidation, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use support::mock_engine;
@@ -47,7 +46,7 @@ fn replication_phys_index_resolves_tables() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = db.db_id;
     let mut session = EmbedSqlSession::new(
       Rc::clone(&engine),
@@ -100,7 +99,9 @@ fn node_lease_reports_control_ts_across_databases() -> TestResult {
     // reports the control-plane CDC watermark this node consumed instead.
     let ts1 = Tso::new(engine.probe().tso.tso().await?);
     engine.apply_invalidation(RuntimeInvalidation::from_key(
-      InvalidationKey::Org { org_id: org.org_id },
+      InvalidationKey::Org {
+        org_id: OrgId::new(org.tenant_id),
+      },
       ts1,
     ));
     engine.publish_node_lease(TimeoutBudget::empty()).await?;
@@ -139,14 +140,14 @@ fn node_lease_reports_control_ts_across_databases() -> TestResult {
     let ts2 = Tso::new(engine.probe().tso.tso().await?);
     engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::Org {
-        org_id: org2.org_id,
+        org_id: OrgId::new(org2.tenant_id),
       },
       ts2,
     ));
     // A stale control event must not regress the reported watermark.
     engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::Org {
-        org_id: org2.org_id,
+        org_id: OrgId::new(org2.tenant_id),
       },
       ts1,
     ));

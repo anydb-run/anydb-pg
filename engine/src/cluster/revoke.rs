@@ -52,6 +52,18 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     self.cluster.revoke_gap_open.set(false);
   }
 
+  /// Whether a feed reconnect gap is currently open.
+  #[inline]
+  pub(crate) fn cdc_gap_open(&self) -> bool {
+    self.cluster.revoke_gap_open.get()
+  }
+
+  /// Whether a continuous background CDC loop drives this core.
+  #[inline]
+  pub(crate) fn continuous_cdc_loop(&self) -> bool {
+    self.cluster.continuous_cdc_loop.get()
+  }
+
   /// Monotonic admission floor of one organization on this core.
   ///
   /// An admission snapshot below this floor was read before a revocation or a

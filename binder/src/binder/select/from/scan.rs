@@ -1,6 +1,5 @@
 //! Base relation, system view and view scan binding.
 
-use anydb_base::RoleScope;
 use anydb_pg_parser::{AstArena, FromKind, Node, NodeId, NodeList, SetExpr, Stmt};
 use anydb_pg_sysview::is_org_scope_view;
 use anydb_plan::{
@@ -141,7 +140,9 @@ impl<C: CatalogView> Binder<'_, C> {
 
   /// Rejects an org-wide metering view for a database-scoped role.
   pub(super) fn check_view_scope(&self, table: &TableSnapshot) -> Result<()> {
-    if is_org_scope_view(table.meta.pg_oid) && matches!(self.role.scope, RoleScope::DatabaseScoped)
+    if is_org_scope_view(table.meta.pg_oid)
+      && !self.role.is_superuser
+      && self.role.cap_mask.raw() == 0
     {
       return Err(Error::InsufficientPrivilege(Box::new(
         anydb_plan::InsufficientPrivilegeError {
@@ -221,8 +222,9 @@ impl<C: CatalogView> Binder<'_, C> {
       Some(view_id) => self.make_node(PlanNode::SysViewScan(Box::new(SysViewScanNode {
         view_id,
         col_len,
-        scope: self.role.scope,
-        db_filter: matches!(self.role.scope, RoleScope::DatabaseScoped).then_some(self.ctx.db_id),
+        cap_mask: self.role.cap_mask,
+        db_filter: (!self.role.is_superuser && self.role.cap_mask.raw() == 0)
+          .then_some(self.ctx.db_id),
         bucket_time_range: None,
         filter,
       })))?,

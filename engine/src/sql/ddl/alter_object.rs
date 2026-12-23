@@ -2,6 +2,7 @@
 
 use core::num::NonZeroU32;
 
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 
 use super::{
@@ -14,7 +15,7 @@ use super::{
   prelude::*,
   role_sql::has_word_ci,
 };
-use crate::engine::ObjAclKind;
+use crate::engine::{ObjAclKind, OrgId};
 
 /// Extracts `(old, new)` from `RENAME [COLUMN] old TO new`.
 pub(super) fn rename_column_target(text: &str) -> Option<(String, String)> {
@@ -68,7 +69,12 @@ pub(super) async fn exec_alter_view<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .view_in(auth.org_id, auth.db_id, schema_id, name)
+        .view_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          name,
+        )
         .is_some()
     })
   else {
@@ -96,7 +102,12 @@ pub(super) async fn exec_alter_view<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .view_in(auth.org_id, auth.db_id, schema_id, &view_name)
+        .view_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          &view_name,
+        )
         .map(|v| (v.meta.view_id, v.backing_table));
       let Some((view_id, backing)) = view_meta else {
         return Ok(());
@@ -136,10 +147,20 @@ pub(super) async fn exec_alter_view<B: KvStore + Clone + 'static>(
     let mut entry = {
       let dir = engine.catalog.dir.borrow();
       if dir
-        .view_in(auth.org_id, auth.db_id, schema_id, &new_name)
+        .view_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          &new_name,
+        )
         .is_some()
         || dir
-          .table_in(auth.org_id, auth.db_id, schema_id, &new_name)
+          .table_in(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            schema_id,
+            &new_name,
+          )
           .is_some()
       {
         return Err(pg_error(
@@ -148,7 +169,12 @@ pub(super) async fn exec_alter_view<B: KvStore + Clone + 'static>(
         ));
       }
       dir
-        .view_in(auth.org_id, auth.db_id, schema_id, &view_name)
+        .view_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          &view_name,
+        )
         .cloned()
         .ok_or_else(|| {
           PgDiag::new(
@@ -161,8 +187,8 @@ pub(super) async fn exec_alter_view<B: KvStore + Clone + 'static>(
     // a materialized view also requires the owner of the backing table.
     let view_owner = effective_obj_owner(
       engine,
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       ObjAclKind::View,
       u64::from(entry.meta.view_id),
       schema_id,
@@ -179,7 +205,11 @@ pub(super) async fn exec_alter_view<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .table_by_id(auth.org_id, auth.db_id, backing_id)
+        .table_by_id(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          backing_id,
+        )
         .map(|table| (table.meta.owner, table.meta.name.to_string()));
       if let Some((owner, backing_name)) = backing {
         require_table_owner(auth, owner, &backing_name, "alter materialized view")?;
@@ -188,20 +218,35 @@ pub(super) async fn exec_alter_view<B: KvStore + Clone + 'static>(
     entry.meta.name = LocalHipStr::from(new_name.as_str());
     catalog_store::delete_view_row(
       &engine.catalog.kv,
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       schema_id,
       entry.meta.view_id,
       budget,
     )
     .await
     .map_err(store_diag)?;
-    catalog_store::persist_view_row(&engine.catalog.kv, auth.org_id, auth.db_id, &entry, budget)
-      .await
-      .map_err(store_diag)?;
+    catalog_store::persist_view_row(
+      &engine.catalog.kv,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      &entry,
+      budget,
+    )
+    .await
+    .map_err(store_diag)?;
     let mut dir = engine.catalog.dir.borrow_mut();
-    dir.drop_view_in(auth.org_id, auth.db_id, schema_id, &view_name);
-    dir.insert_view(auth.org_id, auth.db_id, entry);
+    dir.drop_view_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+      &view_name,
+    );
+    dir.insert_view(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      entry,
+    );
     return Ok(());
   }
   if arena.list_slice(tbl.action_li).is_empty() {
@@ -228,7 +273,12 @@ pub(super) async fn alter_table_rename<B: KvStore + Clone + 'static>(
   let embed = {
     let dir = engine.catalog.dir.borrow();
     if dir
-      .table_in(auth.org_id, auth.db_id, schema_id, new_name)
+      .table_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+        new_name,
+      )
       .is_some()
     {
       return Err(pg_error(
@@ -237,7 +287,12 @@ pub(super) async fn alter_table_rename<B: KvStore + Clone + 'static>(
       ));
     }
     dir
-      .table_in(auth.org_id, auth.db_id, schema_id, table_name)
+      .table_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+        table_name,
+      )
       .cloned()
       .ok_or_else(|| {
         PgDiag::new(
@@ -254,19 +309,28 @@ pub(super) async fn alter_table_rename<B: KvStore + Clone + 'static>(
   // in-memory mutation.
   let parent_update = engine
     .tier2
-    .parent_of_child(auth.org_id, auth.db_id, meta.table_id)
+    .parent_of_child(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      meta.table_id,
+    )
     .and_then(|parent_id| {
       let parent = engine
         .catalog
         .dir
         .borrow()
-        .table_by_id(auth.org_id, auth.db_id, parent_id)
+        .table_by_id(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          parent_id,
+        )
         .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string()))?;
       let (parent_schema, parent_name) = parent;
-      let mut snapshot =
-        engine
-          .tier2
-          .part_snapshot_for_table(auth.org_id, auth.db_id, parent_id.get())?;
+      let mut snapshot = engine.tier2.part_snapshot_for_table(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        parent_id.get(),
+      )?;
       for (child_name, child_meta, _) in &mut snapshot.child_li {
         if child_meta.table_id == meta.table_id.get() {
           *child_name = new_name.to_owned();
@@ -275,23 +339,30 @@ pub(super) async fn alter_table_rename<B: KvStore + Clone + 'static>(
       }
       Some((parent_schema, parent_name, snapshot))
     });
-  let mut self_part =
-    engine
-      .tier2
-      .part_snapshot_for_table(auth.org_id, auth.db_id, meta.table_id.get());
+  let mut self_part = engine.tier2.part_snapshot_for_table(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    meta.table_id.get(),
+  );
   if let Some(snapshot) = self_part.as_mut() {
     snapshot.parent = new_name.to_owned();
   }
   engine
-    .persist_table_meta_with_part(auth.org_id, auth.db_id, &meta, self_part.as_ref(), budget)
+    .persist_table_meta_with_part(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      &meta,
+      self_part.as_ref(),
+      budget,
+    )
     .await
     .map_err(store_diag)?;
   if let Some((parent_schema, parent_name, snapshot)) = &parent_update {
     engine
       .persist_table_with_part(
         TableRef {
-          org_id: auth.org_id,
-          db_id: auth.db_id,
+          org_id: OrgId::new(auth.tenant_id.get()),
+          db_id: DatabaseId::new(auth.db_id.get()),
           schema_id: *parent_schema,
           name: parent_name,
         },
@@ -301,20 +372,34 @@ pub(super) async fn alter_table_rename<B: KvStore + Clone + 'static>(
       .await
       .map_err(store_diag)?;
   }
-  engine
-    .tier2
-    .rename_partition_table(auth.org_id, auth.db_id, meta.table_id, new_name);
+  engine.tier2.rename_partition_table(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    meta.table_id,
+    new_name,
+  );
   {
     let mut dir = engine.catalog.dir.borrow_mut();
     dir
-      .rename_table(auth.org_id, auth.db_id, schema_id, table_name, new_name)
+      .rename_table(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+        table_name,
+        new_name,
+      )
       .ok_or_else(|| {
         PgDiag::new(
           SQLSTATE_UNDEFINED_TABLE,
           format!("relation \"{table_name}\" does not exist"),
         )
       })?;
-    if let Some(slot) = dir.table_mut_in(auth.org_id, auth.db_id, schema_id, new_name) {
+    if let Some(slot) = dir.table_mut_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+      new_name,
+    ) {
       slot.meta = meta;
     }
   }
@@ -333,7 +418,11 @@ pub(super) async fn alter_table_set_schema<B: KvStore + Clone + 'static>(
   let (dst_schema, dst_owner, src_owner) = {
     let dir = engine.catalog.dir.borrow();
     let (dst_schema, dst_owner) = dir
-      .schema(auth.org_id, auth.db_id, dst_schema_name)
+      .schema(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        dst_schema_name,
+      )
       .map(|schema| (schema.schema_id, schema.owner_role_id))
       .ok_or_else(|| {
         PgDiag::new(
@@ -345,7 +434,12 @@ pub(super) async fn alter_table_set_schema<B: KvStore + Clone + 'static>(
       return Ok(());
     }
     if dir
-      .table_in(auth.org_id, auth.db_id, dst_schema, table_name)
+      .table_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        dst_schema,
+        table_name,
+      )
       .is_some()
     {
       return Err(pg_error(
@@ -354,7 +448,12 @@ pub(super) async fn alter_table_set_schema<B: KvStore + Clone + 'static>(
       ));
     }
     let src_owner = dir
-      .table_in(auth.org_id, auth.db_id, src_schema, table_name)
+      .table_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        src_schema,
+        table_name,
+      )
       .map(|table| table.meta.owner)
       .ok_or_else(|| {
         PgDiag::new(
@@ -373,8 +472,8 @@ pub(super) async fn alter_table_set_schema<B: KvStore + Clone + 'static>(
   engine
     .move_table_persisted(
       TableRef {
-        org_id: auth.org_id,
-        db_id: auth.db_id,
+        org_id: OrgId::new(auth.tenant_id.get()),
+        db_id: DatabaseId::new(auth.db_id.get()),
         schema_id: src_schema,
         name: table_name,
       },
@@ -409,13 +508,21 @@ pub(super) async fn alloc_child_index_id<B: KvStore + Clone + 'static>(
     .unwrap_or(0)
     .max(min_after_id);
   let mut pg_oid = engine
-    .alloc_oid(auth.org_id, auth.db_id, budget)
+    .alloc_oid(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      budget,
+    )
     .await
     .map_err(store_diag)?;
   if u64::from(pg_oid) <= max_existing {
     for _ in 0..8 {
       let next = engine
-        .alloc_oid(auth.org_id, auth.db_id, budget)
+        .alloc_oid(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          budget,
+        )
         .await
         .map_err(store_diag)?;
       pg_oid = next;

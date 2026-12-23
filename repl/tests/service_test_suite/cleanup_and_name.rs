@@ -371,8 +371,8 @@ fn config_for(org_id: u64, db_id: u64) -> ReplConfig {
 
 fn session_for(org_id: u64, db_id: u64) -> SessionIdentity {
   let mut identity = session(true);
-  identity.org_id = OrgId::new(org_id);
-  identity.db_id = DatabaseId::new(db_id);
+  identity.tenant_id = TenantId::new(org_id).expect("tenant");
+  identity.db_id = SpiDatabaseId::new(db_id);
   identity
 }
 

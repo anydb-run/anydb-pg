@@ -1,5 +1,6 @@
 //! Infra-core periodic reclamation of historical SSI epoch keys.
 
+use anydb_base::OrgId;
 mod support;
 
 use std::{error, rc::Rc};
@@ -8,10 +9,9 @@ use anydb_base::{LeaseOwnerId, NodeId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::{Catalog, NodeLease, node_lease_key};
 use anydb_index::Handle;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_spi_kv::KvStore;
-use anydb_pg_engine::{AnyDbBuilder, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_kv::KvStore;
 use anydb_store::{row_prefix, ssi_write_key};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -68,7 +68,7 @@ fn infra_tick_reclaims_historical_ssi_epochs_and_keeps_active_window() -> TestRe
     let phys = {
       let dir = engine.probe().dir.borrow();
       let table = dir
-        .table(org.org_id, db.db_id, "ssi_gc_t")
+        .table(OrgId::new(org.tenant_id), db.db_id, "ssi_gc_t")
         .ok_or("created table is missing")?;
       table.meta.phys_table_id
     };

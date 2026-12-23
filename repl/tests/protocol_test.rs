@@ -15,8 +15,9 @@ use anydb_pg_proto::{
   TupleValue,
 };
 use anydb_pg_repl::{
-  InboundRelation, InboundRow, InboundSink, InboundState, InboundValue, Result, TypeAnnouncer,
-  encode_value_li, key_col_li, parse_text_copy_line, relation, stream_abort, tuple_data,
+  Error, InboundRelation, InboundRow, InboundSink, InboundState, InboundValue, Result,
+  TypeAnnouncer, encode_value_li, key_col_li, parse_text_copy_line, relation, stream_abort,
+  tuple_data,
 };
 use hio::MockRuntime;
 
@@ -30,7 +31,7 @@ fn table_meta() -> TableMeta {
     table_id: TableId::new(4),
     name: "orders".into(),
     pg_oid: 20_000,
-    phys_table_id: 2_048,
+    phys_table_id: 4_096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -581,7 +582,7 @@ fn begin_prepare_rejected_and_logical_message_consumed() {
       .await
       .expect_err("unnegotiated begin prepare must fail");
     assert!(
-      matches!(begin_err, anydb_pg_repl::Error::Protocol(_)),
+      matches!(begin_err, Error::Protocol(_)),
       "unexpected error: {begin_err}"
     );
     assert_eq!(sink.begin_cnt, 0);
@@ -613,7 +614,7 @@ fn begin_prepare_rejected_and_logical_message_consumed() {
       .await
       .expect_err("unnegotiated prepare must fail");
     assert!(
-      matches!(prepare_err, anydb_pg_repl::Error::Protocol(_)),
+      matches!(prepare_err, Error::Protocol(_)),
       "unexpected error: {prepare_err}"
     );
   });

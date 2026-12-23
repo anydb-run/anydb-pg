@@ -7,7 +7,7 @@ use anydb_index::{KvHnsw, NodeWrite, VectorMetric};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_pg_engine::{EngineCtx, tier2::HnswUsageIndexForTest};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use ordkey::prefix_end;
 
@@ -36,7 +36,7 @@ fn hnsw_usage_delta_closes_against_physical_rows() -> Result<(), Box<dyn Error>>
     let backend = cluster.scoped(codec.clone());
     let engine = EngineCtx::from_backend_with_keyspace(backend.clone(), codec, &cfg)?;
     let spec = KvHnsw {
-      phys_table_id: 1024,
+      phys_table_id: 4096,
       index_id: IndexId::new(7),
     };
     let prefix = spec.base_prefix()?;

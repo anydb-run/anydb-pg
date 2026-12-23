@@ -6,19 +6,17 @@ use std::{
   cell::{Cell, RefCell},
   error,
   rc::Rc,
-  time::Instant,
 };
 
-use anydb_base::{ColId, OwnedDatum, PgDiag, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{ColId, DatabaseId, OrgId, OwnedDatum, PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{MetaKind, hnsw_intent_db_prefix, meta_object_key};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
-use anydb_spi_kv::{
-  CommitRes, KeyRange, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy, WriteCond,
-  WriteItem, WriteOp,
-};
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, engine::EngineCtx};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup, engine::EngineCtx};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_kv::{
+  CommitRes, DeadlineMs, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode,
+  LockWaitPolicy, ScanStatus, WriteCond, WriteItem, WriteOp,
+};
 use anydb_store::{decode_canonical_row, encode_canonical_row};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -156,7 +154,11 @@ fn r36p01_int4_persistable_and_alter_ctas_reject_unsupported() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table(auth.org_id, auth.db_id, "r36_int")
+      .table(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        "r36_int",
+      )
       .ok_or("r36_int missing from catalog")?
       .meta
       .clone();
@@ -241,7 +243,7 @@ fn r36p05_drop_pk_hnsw_explicit_guard_and_partition_rekey() -> TestResult {
       "20"
     );
     let backend = engine.probe().kv.backend();
-    let prefix = hnsw_intent_db_prefix(auth.org_id.get(), auth.db_id.get());
+    let prefix = hnsw_intent_db_prefix(auth.tenant_id.get(), auth.db_id.get());
     let end = prefix_end(&prefix).ok_or("intent prefix has no successor")?;
     let leftover = backend
       .scan(&KeyRange::forward(prefix, end, 1_000), None, None)
@@ -293,20 +295,29 @@ impl KvTxn for HijackFenceTxn {
     self.inner.start_ts()
   }
 
-  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, deadline).await
   }
 
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, deadline).await
   }
 
-  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
     self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, out, deadline).await
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -334,7 +345,7 @@ impl KvTxn for HijackFenceTxn {
     key_li: &[&[u8]],
     mode: LockMode,
     wait: LockWaitPolicy,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<()> {
     self.inner.lock_keys(key_li, mode, wait, deadline).await
   }
@@ -343,7 +354,7 @@ impl KvTxn for HijackFenceTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     if self.armed.get() && !self.hijacked.get() && self.has_view_write {
       let seen = self.seen_commit_cnt.get() + 1;
       self.seen_commit_cnt.set(seen);
@@ -400,7 +411,7 @@ impl KvStore for HijackFenceKv {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, read_ts, deadline).await
   }
@@ -409,7 +420,7 @@ impl KvStore for HijackFenceKv {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, read_ts, deadline).await
   }
@@ -418,15 +429,25 @@ impl KvStore for HijackFenceKv {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, read_ts, out, deadline).await
   }
 
   async fn write_batch(
     &self,
     item_li: &[WriteItem],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
     self.inner.write_batch(item_li, deadline).await
   }
@@ -435,12 +456,12 @@ impl KvStore for HijackFenceKv {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     let inner = self.inner.begin(deadline).await?;
     Ok(HijackFenceTxn {
       inner,
@@ -500,13 +521,16 @@ fn r36p06_refresh_matview_with_no_data_is_atomic_and_fenced() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .view_li(auth.org_id, auth.db_id)
+      .view_li(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+      )
       .find(|entry| entry.meta.name.as_str() == "r36_mv")
       .ok_or("matview missing")?
       .clone();
     let raw_key = meta_object_key(
       MetaKind::View.table_id(),
-      auth.org_id.get(),
+      auth.tenant_id.get(),
       auth.db_id.get(),
       view.meta.schema_id.get(),
       u64::from(view.meta.view_id),
@@ -523,7 +547,10 @@ fn r36p06_refresh_matview_with_no_data_is_atomic_and_fenced() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .view_li(auth.org_id, auth.db_id)
+      .view_li(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+      )
       .find(|entry| entry.meta.name.as_str() == "r36_mv")
       .ok_or("matview missing after WITH NO DATA")?
       .clone();

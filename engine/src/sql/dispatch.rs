@@ -1,12 +1,13 @@
 //! Simple-statement dispatch and maintenance command handling.
 
+use anydb_base::DatabaseId;
 use anydb_pg_parser::{DiscardKind, TransactionKind};
 
 use super::{
   lock_table::lock_savepoint_name, prelude::*, text::transaction_mode_read_only,
   tier2::Tier2ExecReq, *,
 };
-use crate::engine::temp_schema_name;
+use crate::engine::{OrgId, temp_schema_name};
 
 mod ctas;
 mod locked;
@@ -72,7 +73,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       // session lazily loads exactly that scope before dispatch continues.
       self
         .engine
-        .ensure_db_loaded(self.identity.auth.org_id, self.identity.auth.db_id, budget)
+        .ensure_db_loaded(
+          OrgId::new(self.identity.auth.tenant_id.get()),
+          DatabaseId::new(self.identity.auth.db_id.get()),
+          budget,
+        )
         .await
         .map_err(store_diag)?;
       let parsed_ast = parse(text).ok();
@@ -152,7 +157,13 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           Stmt::Set(_) => return pinned(|| self.exec_set(text, budget)).await,
           Stmt::Reset(_) => return self.exec_reset(text),
           Stmt::Show(_) => {
-            let value = if self.admin_read_only() { "on" } else { "off" };
+            let value = if self.txn.read_only
+              || (self.txn.state == TransactionStatus::Idle && self.default_transaction_read_only())
+            {
+              "on"
+            } else {
+              "off"
+            };
             let previous = self
               .guc
               .map
@@ -269,8 +280,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
                   .tier2
                   .unlisten(
                     self.env.tier2_id,
-                    self.identity.auth.org_id,
-                    self.identity.auth.db_id,
+                    OrgId::new(self.identity.auth.tenant_id.get()),
+                    DatabaseId::new(self.identity.auth.db_id.get()),
                     None,
                   )
                   .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
@@ -279,7 +290,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
                   .cluster
                   .advisory
                   .release_all(
-                    self.identity.auth.org_id.get(),
+                    self.identity.auth.tenant_id.get(),
                     self.identity.auth.db_id.get(),
                     self.advisory_session(),
                     TimeoutBudget::empty(),
@@ -362,13 +373,6 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           }
         }
 
-        if let Err(diag) = self.reject_admin_cte_write(parsed, stmt_id) {
-          if self.txn.state == TransactionStatus::InTransaction {
-            let _ = pinned(|| self.abort_statement()).await;
-          }
-          return Err(diag);
-        }
-
         if let Some(res) = try_exec_repl_pub_query(&self.engine, &self.identity.auth, text) {
           let col_cnt = res.col_ty_li.len();
           self.output.col_name_li = Some(Rc::new(res.col_name_li));
@@ -442,8 +446,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     if temp_owner == 0 {
       return Ok(());
     }
-    let org_id = self.identity.auth.org_id;
-    let db_id = self.identity.auth.db_id;
+    let org_id = OrgId::new(self.identity.auth.tenant_id.get());
+    let db_id = DatabaseId::new(self.identity.auth.db_id.get());
     let had_temp = self
       .engine
       .catalog

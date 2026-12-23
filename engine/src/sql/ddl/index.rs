@@ -1,5 +1,6 @@
 //! Index creation, including GIN and HNSW backfill.
 
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 use anydb_sql_ir::{NullOrder, SortDir};
 
@@ -14,6 +15,7 @@ use super::{
   parse_util::{collect_ident_list, node_list_name},
   prelude::*,
 };
+use crate::engine::OrgId;
 
 pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
@@ -40,10 +42,20 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
     |schema_id, name| {
       let dir = engine.catalog.dir.borrow();
       dir
-        .table_in(auth.org_id, auth.db_id, schema_id, name)
+        .table_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          name,
+        )
         .is_some()
         || dir
-          .view_in(auth.org_id, auth.db_id, schema_id, name)
+          .view_in(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            schema_id,
+            name,
+          )
           .is_some_and(|entry| entry.materialized && entry.backing_table.is_some())
     },
   )
@@ -61,13 +73,29 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
   // CONCURRENTLY` requires for its unique index.
   let (table_schema_id, table_name, target_table_id) = {
     let dir = engine.catalog.dir.borrow();
-    if let Some(entry) = dir.table_in(auth.org_id, auth.db_id, schema_id, &object_name) {
+    if let Some(entry) = dir.table_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+      &object_name,
+    ) {
       (schema_id, object_name.clone(), entry.meta.table_id)
     } else {
       dir
-        .view_in(auth.org_id, auth.db_id, schema_id, &object_name)
+        .view_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          &object_name,
+        )
         .and_then(|entry| entry.backing_table)
-        .and_then(|backing_id| dir.table_by_id(auth.org_id, auth.db_id, backing_id))
+        .and_then(|backing_id| {
+          dir.table_by_id(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            backing_id,
+          )
+        })
         .map(|entry| {
           (
             entry.meta.schema_id,
@@ -152,15 +180,22 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
     }
   }
   let include_name_li = collect_ident_list(arena, def.include_li);
-  let is_partitioned = engine
-    .tier2
-    .is_partitioned(auth.org_id, auth.db_id, target_table_id);
+  let is_partitioned = engine.tier2.is_partitioned(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    target_table_id,
+  );
   let is_only_part = def.only && is_partitioned;
 
   let (table_meta, key_col_li, include_col_li, is_gin, gin_expression, gin_registrable) = {
     let dir = engine.catalog.dir.borrow();
     let embed = dir
-      .table_in(auth.org_id, auth.db_id, schema_id, &table_name)
+      .table_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+        &table_name,
+      )
       .ok_or_else(|| {
         PgDiag::new(
           SQLSTATE_UNDEFINED_TABLE,
@@ -313,7 +348,11 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
     ));
   }
   let idx_oid = engine
-    .alloc_oid(auth.org_id, auth.db_id, budget)
+    .alloc_oid(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      budget,
+    )
     .await
     .map_err(store_diag)?;
   let idx_id = IndexId::new(u64::from(idx_oid));
@@ -410,25 +449,32 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
   // Backfill existing rows (including leaf partitions) using the active or an
   // ephemeral transaction.
   let target_meta_li: Vec<TableMeta> = if is_partitioned {
-    let mut stack = engine
-      .tier2
-      .partition_child_li(auth.org_id, auth.db_id, table_meta.table_id);
+    let mut stack = engine.tier2.partition_child_li(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      table_meta.table_id,
+    );
     let dir = engine.catalog.dir.borrow();
     let mut out_li = Vec::new();
     while let Some(route) = stack.pop() {
       let child_id = TableId::new(route.table_id);
-      if engine
-        .tier2
-        .is_partitioned(auth.org_id, auth.db_id, child_id)
-      {
-        stack.extend(
-          engine
-            .tier2
-            .partition_child_li(auth.org_id, auth.db_id, child_id),
-        );
+      if engine.tier2.is_partitioned(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        child_id,
+      ) {
+        stack.extend(engine.tier2.partition_child_li(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          child_id,
+        ));
         continue;
       }
-      if let Some(child_embed) = dir.table_by_id(auth.org_id, auth.db_id, child_id) {
+      if let Some(child_embed) = dir.table_by_id(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        child_id,
+      ) {
         out_li.push(child_embed.meta.clone());
       }
     }
@@ -497,8 +543,8 @@ async fn publish_index_descriptor<B: KvStore + Clone + 'static>(
     .dir
     .borrow()
     .table_in(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       table_meta.schema_id,
       table_meta.name.as_str(),
     )
@@ -516,8 +562,8 @@ async fn publish_index_descriptor<B: KvStore + Clone + 'static>(
   }
   flush_alter_table_ext(engine, auth, &mut parent_embed, budget).await?;
   if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     parent_embed.meta.schema_id,
     parent_embed.meta.name.as_str(),
   ) {
@@ -535,7 +581,11 @@ async fn publish_index_descriptor<B: KvStore + Clone + 'static>(
       .catalog
       .dir
       .borrow()
-      .table_by_id(auth.org_id, auth.db_id, target_meta.table_id)
+      .table_by_id(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        target_meta.table_id,
+      )
       .cloned()
     else {
       continue;
@@ -556,8 +606,8 @@ async fn publish_index_descriptor<B: KvStore + Clone + 'static>(
     }
     flush_alter_table_ext(engine, auth, &mut child_embed, budget).await?;
     if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       child_embed.meta.schema_id,
       child_embed.meta.name.as_str(),
     ) {

@@ -2,9 +2,8 @@
 
 use anydb_base::{DatabaseId, SchemaId};
 use anydb_pg_sysview::{
-  ANYDB_SCHEMA, ANYDB_SCHEMA_ID, CRON_SCHEMA, CRON_SCHEMA_ID, INFORMATION_SCHEMA,
-  INFORMATION_SCHEMA_ID, PG_CATALOG, PG_CATALOG_SCHEMA_ID, is_system_schema, system_schema_of,
-  virtual_relation,
+  ANYDB_SCHEMA, CRON_SCHEMA, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, PG_CATALOG,
+  PG_CATALOG_SCHEMA_ID, is_system_schema, system_schema_of, virtual_relation,
 };
 use anydb_plan::{Error, Result, catalog::CatalogView};
 
@@ -103,8 +102,6 @@ impl<'c, C: CatalogView> Binder<'c, C> {
   pub(crate) fn relation_of(&self, relation: &RelationRef) -> Result<ResolvedRelation<'c>> {
     if relation.schema_id == PG_CATALOG_SCHEMA_ID
       || relation.schema_id == INFORMATION_SCHEMA_ID
-      || relation.schema_id == ANYDB_SCHEMA_ID
-      || relation.schema_id == CRON_SCHEMA_ID
       || is_system_schema(
         self
           .catalog
@@ -115,12 +112,8 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     {
       let schema_name = if relation.schema_id == PG_CATALOG_SCHEMA_ID {
         PG_CATALOG
-      } else if relation.schema_id == INFORMATION_SCHEMA_ID {
-        INFORMATION_SCHEMA
-      } else if relation.schema_id == CRON_SCHEMA_ID {
-        CRON_SCHEMA
       } else {
-        ANYDB_SCHEMA
+        INFORMATION_SCHEMA
       };
       let table =
         virtual_relation(schema_name, &relation.name).ok_or_else(|| Error::UndefinedTable {
@@ -166,7 +159,14 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     for entry in &self.ctx.search_path {
       let raw = entry.as_str();
       let schema_name = if raw == "\"$user\"" || raw == "$user" {
-        self.ctx.user_name.as_str()
+        let user = self.ctx.user_name.as_str();
+        if is_system_schema(user)
+          || user.eq_ignore_ascii_case(ANYDB_SCHEMA)
+          || user.eq_ignore_ascii_case(CRON_SCHEMA)
+        {
+          continue;
+        }
+        user
       } else {
         raw
       };

@@ -1,7 +1,7 @@
 //! Operator, arithmetic and comparison binding.
 
 use anydb_base::SqlType;
-use anydb_engine_spi::PluginOpDef;
+use anydb_spi_plugin::PluginOpDef;
 use anydb_expr::{BinaryOp, CastContext, ExprId, ExprNode, FuncId, UnaryOp};
 use anydb_pg_parser::{AstArena, Expr, ExprAstId, Literal, NumKind, UnaryOp as AstUnaryOp};
 use anydb_plan::{
@@ -9,6 +9,7 @@ use anydb_plan::{
 };
 
 use super::{Binder, OPERATOR_MAP};
+use crate::binder::to_base_ty;
 
 impl<C: CatalogView> Binder<'_, C> {
   pub(super) fn finish_unary(
@@ -91,7 +92,7 @@ impl<C: CatalogView> Binder<'_, C> {
               arg_li,
             },
             ExprTy {
-              sql_type: op_def.ret_ty,
+              sql_type: to_base_ty(op_def.ret_ty),
               nullable: arg_ty.nullable,
             },
           )?;
@@ -629,7 +630,7 @@ impl<C: CatalogView> Binder<'_, C> {
     right: ExprId,
     op_def: PluginOpDef,
   ) -> Result<ExprId> {
-    let left = match op_def.left_ty {
+    let left = match op_def.left_ty.map(to_base_ty) {
       Some(ty)
         if !matches!(
           ty,
@@ -640,11 +641,12 @@ impl<C: CatalogView> Binder<'_, C> {
       }
       _ => left,
     };
+    let right_ty = to_base_ty(op_def.right_ty);
     let right = if !matches!(
-      op_def.right_ty,
+      right_ty,
       SqlType::AnyElement | SqlType::AnyArray | SqlType::Unknown
     ) {
-      self.cast_expr(right, op_def.right_ty, CastContext::Implicit)?
+      self.cast_expr(right, right_ty, CastContext::Implicit)?
     } else {
       right
     };
@@ -660,7 +662,7 @@ impl<C: CatalogView> Binder<'_, C> {
         arg_li,
       },
       ExprTy {
-        sql_type: op_def.ret_ty,
+        sql_type: to_base_ty(op_def.ret_ty),
         nullable: left_ty.nullable || right_ty.nullable,
       },
     )?;

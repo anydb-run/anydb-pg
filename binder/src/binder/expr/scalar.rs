@@ -5,6 +5,7 @@ use anydb_expr::{BinaryOp, CastContext, ExprId, ExprNode, FuncId};
 use anydb_pg_parser::{
   AstArena, Expr, ExprAstId, Literal, Node, NodeId, NodeList, TypeName, UnaryOp,
 };
+use anydb_pg_sysview::{ANYDB_SCHEMA, CRON_SCHEMA, is_system_schema};
 use anydb_plan::{
   Error, Result,
   catalog::CatalogView,
@@ -18,7 +19,7 @@ use super::{
   literal::{niladic_sys_func, strip_pg_catalog},
 };
 use crate::{
-  binder::{ColumnTypeMeta, name_text, sys_func::PgSysFunc},
+  binder::{ColumnTypeMeta, name_text, sys_func::PgSysFunc, to_base_ty},
   resolve_type_text,
 };
 
@@ -226,7 +227,12 @@ impl<C: CatalogView> Binder<'_, C> {
           let text = part_li.join(" ");
           let base = resolve_type_text(&text)
             .or_else(|| resolve_type_text(&part_li.join(".")))
-            .or_else(|| self.catalog.plugin_type(&text).map(|t| t.base_ty))
+            .or_else(|| {
+              self
+                .catalog
+                .plugin_type(&text)
+                .map(|t| to_base_ty(t.base_ty))
+            })
             .ok_or(Error::Unsupported("unresolved type name"))?;
           (base, None)
         }
@@ -360,7 +366,14 @@ impl<C: CatalogView> Binder<'_, C> {
       [name] => self.ctx.search_path.iter().find_map(|entry| {
         let raw = entry.as_str();
         let schema_name = if raw == "\"$user\"" || raw == "$user" {
-          self.ctx.user_name.as_str()
+          let user = self.ctx.user_name.as_str();
+          if is_system_schema(user)
+            || user.eq_ignore_ascii_case(ANYDB_SCHEMA)
+            || user.eq_ignore_ascii_case(CRON_SCHEMA)
+          {
+            return None;
+          }
+          user
         } else {
           raw
         };
@@ -392,7 +405,14 @@ impl<C: CatalogView> Binder<'_, C> {
         for entry in &self.ctx.search_path {
           let raw = entry.as_str();
           let schema_name = if raw == "\"$user\"" || raw == "$user" {
-            self.ctx.user_name.as_str()
+            let user = self.ctx.user_name.as_str();
+            if is_system_schema(user)
+              || user.eq_ignore_ascii_case(ANYDB_SCHEMA)
+              || user.eq_ignore_ascii_case(CRON_SCHEMA)
+            {
+              continue;
+            }
+            user
           } else {
             raw
           };

@@ -1,6 +1,9 @@
 //! ADD CONSTRAINT execution.
 
+use anydb_base::DatabaseId;
+
 use super::{foreign_key::*, parse::*, rekey::rekey_rows_with_ctx, resolve::*, validate::*, *};
+use crate::engine::OrgId;
 
 /// Executes one `AlterActionKind::AddConstraint` action against `embed`.
 pub(in super::super) async fn exec_add_constraint<B: KvStore + Clone + 'static>(
@@ -48,9 +51,11 @@ pub(in super::super) async fn exec_add_constraint<B: KvStore + Clone + 'static>(
 
   let explicit_name = tc.name.as_ref().map(|ident| ident.as_str().to_owned());
   let explicit_txn = bridge.is_some_and(|b| b.explicit_txn);
-  let is_partitioned = engine
-    .tier2
-    .is_partitioned(auth.org_id, auth.db_id, embed.meta.table_id);
+  let is_partitioned = engine.tier2.is_partitioned(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    embed.meta.table_id,
+  );
 
   match &tc.constraint {
     Constraint::Check(expr_id) => {
@@ -86,7 +91,11 @@ pub(in super::super) async fn exec_add_constraint<B: KvStore + Clone + 'static>(
       .await?;
 
       let pg_oid = engine
-        .alloc_nonzero_oid(auth.org_id, auth.db_id, budget)
+        .alloc_nonzero_oid(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          budget,
+        )
         .await
         .map_err(store_diag)?;
       let con = ConstraintMeta {
@@ -153,7 +162,11 @@ pub(in super::super) async fn exec_add_constraint<B: KvStore + Clone + 'static>(
         true,
       )?;
       let con_oid = engine
-        .alloc_nonzero_oid(auth.org_id, auth.db_id, budget)
+        .alloc_nonzero_oid(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          budget,
+        )
         .await
         .map_err(store_diag)?;
       let (index_id, index_pg_oid) =
@@ -169,8 +182,8 @@ pub(in super::super) async fn exec_add_constraint<B: KvStore + Clone + 'static>(
           rollback.flushed_kv = true;
           let embed_name = embed.meta.name.to_string();
           engine.catalog.dir.borrow_mut().insert_table(
-            auth.org_id,
-            auth.db_id,
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
             embed_name,
             embed.clone(),
           );
@@ -206,7 +219,11 @@ pub(in super::super) async fn exec_add_constraint<B: KvStore + Clone + 'static>(
           .catalog
           .dir
           .borrow()
-          .table_by_id(auth.org_id, auth.db_id, embed.meta.table_id)
+          .table_by_id(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            embed.meta.table_id,
+          )
           .cloned()
         {
           embed.meta = updated.meta;
@@ -216,17 +233,15 @@ pub(in super::super) async fn exec_add_constraint<B: KvStore + Clone + 'static>(
           .push((embed.meta.table_id, new_index.index_id));
         if is_partitioned {
           for child_meta in &target_meta_li {
-            if let Some(live_child) =
-              engine
-                .catalog
-                .dir
-                .borrow()
-                .table_by_id(auth.org_id, auth.db_id, child_meta.table_id)
-              && let Some(cidx) = live_child
-                .meta
-                .index_li
-                .iter()
-                .find(|idx| idx.name.as_str().eq_ignore_ascii_case(&name))
+            if let Some(live_child) = engine.catalog.dir.borrow().table_by_id(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              child_meta.table_id,
+            ) && let Some(cidx) = live_child
+              .meta
+              .index_li
+              .iter()
+              .find(|idx| idx.name.as_str().eq_ignore_ascii_case(&name))
             {
               rollback
                 .created_index_li
@@ -412,7 +427,11 @@ pub(in super::super) async fn exec_add_constraint<B: KvStore + Clone + 'static>(
             false,
           )?;
           let nn_oid = engine
-            .alloc_nonzero_oid(auth.org_id, auth.db_id, budget)
+            .alloc_nonzero_oid(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              budget,
+            )
             .await
             .map_err(store_diag)?;
           embed.meta.constraint_li.push(ConstraintMeta {
@@ -428,7 +447,11 @@ pub(in super::super) async fn exec_add_constraint<B: KvStore + Clone + 'static>(
         }
       }
       let pk_oid = engine
-        .alloc_nonzero_oid(auth.org_id, auth.db_id, budget)
+        .alloc_nonzero_oid(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          budget,
+        )
         .await
         .map_err(store_diag)?;
       let pk_con = ConstraintMeta {
@@ -453,7 +476,11 @@ pub(in super::super) async fn exec_add_constraint<B: KvStore + Clone + 'static>(
             .catalog
             .dir
             .borrow()
-            .table_by_id(auth.org_id, auth.db_id, old_child_meta.table_id)
+            .table_by_id(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              old_child_meta.table_id,
+            )
             .cloned()
           else {
             continue;
@@ -495,8 +522,8 @@ pub(in super::super) async fn exec_add_constraint<B: KvStore + Clone + 'static>(
           rollback.flushed_kv = true;
           let child_name = child_embed.meta.name.to_string();
           engine.catalog.dir.borrow_mut().insert_table(
-            auth.org_id,
-            auth.db_id,
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
             child_name,
             child_embed.clone(),
           );
@@ -626,7 +653,11 @@ pub(in super::super) async fn exec_add_constraint<B: KvStore + Clone + 'static>(
         .await?;
       }
       let con_oid = engine
-        .alloc_nonzero_oid(auth.org_id, auth.db_id, budget)
+        .alloc_nonzero_oid(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          budget,
+        )
         .await
         .map_err(store_diag)?;
       let con = ConstraintMeta {
@@ -671,97 +702,22 @@ pub(in super::super) async fn exec_add_constraint<B: KvStore + Clone + 'static>(
       Ok(())
     }
     Constraint::NotNull => {
-      if attrs.not_valid {
-        return Err(pg_error(
-          SQLSTATE_FEATURE_NOT_SUPPORTED,
-          "NOT NULL constraints cannot be marked NOT VALID",
-        ));
-      }
-      let col_li = resolve_local_col_li(arena, &embed.meta, tc.column_li)?;
-      let [cid] = col_li.as_slice() else {
-        return Err(pg_error(
-          SQLSTATE_SYNTAX_ERROR,
-          "NOT NULL constraint requires exactly one column",
-        ));
-      };
-      let col_name = embed
-        .meta
-        .column(*cid)
-        .map_or("col", |c| c.name.as_str())
-        .to_owned();
-      let name = resolve_constraint_name(
-        engine,
-        auth,
-        &embed.meta,
-        explicit_name.as_deref(),
-        &format!("{}_{}_not_null", embed.meta.name.as_str(), col_name),
-        false,
-      )?;
-      let target_meta_li = collect_target_meta_li(engine, auth, &embed.meta, is_partitioned);
-      for target_meta in &target_meta_li {
-        let store =
-          TableStore::new(target_meta.clone(), handle_col(target_meta)).map_err(store_diag)?;
-        let target_cid = if target_meta.table_id == embed.meta.table_id {
-          *cid
-        } else {
-          map_parent_col_id(&embed.meta, target_meta, *cid)
-        };
-        let row_li = scan_rows_with_ctx(engine, bridge, &store, &[target_cid], budget).await?;
-        for (_, val_li) in &row_li {
-          if val_li
-            .iter()
-            .find(|(id, _)| *id == target_cid)
-            .is_none_or(|(_, val)| val.is_null())
-          {
-            let target_col_name = target_meta
-              .column(target_cid)
-              .map_or(col_name.as_str(), |c| c.name.as_str());
-            return Err(Box::new(
-              PgDiag::new(
-                SQLSTATE_NOT_NULL_VIOLATION,
-                format!(
-                  "column \"{target_col_name}\" of relation \"{}\" contains null values",
-                  target_meta.name.as_str()
-                ),
-              )
-              .with_table(target_meta.name.as_str())
-              .with_column(target_col_name),
-            ));
-          }
-        }
-      }
-      if let Some(col) = embed.meta.column_li.iter_mut().find(|c| c.col_id == *cid) {
-        col.not_null = true;
-      }
-      let con_oid = engine
-        .alloc_nonzero_oid(auth.org_id, auth.db_id, budget)
-        .await
-        .map_err(store_diag)?;
-      let con = ConstraintMeta {
-        name: LocalHipStr::from(name.as_str()),
-        pg_oid: con_oid,
-        kind: ConstraintKind::NotNull,
-        conenforced: true,
-        conperiod: false,
-        convalidated: true,
-        col_li: vec![*cid],
-        expr_raw: None,
-      };
-      embed.meta.constraint_li.push(con.clone());
-      *dirty = true;
-      if is_partitioned && !attrs.no_inherit {
-        propagate_constraint_to_leaves(LeafPropagateReq {
-          engine,
-          auth,
-          parent_meta: &embed.meta,
-          con: &con,
-          fk: None,
+      super::not_null::exec_add_not_null(
+        AddConstraintReq {
+          ctx,
+          bridge,
+          action,
+          text,
+          embed,
+          dirty,
           rollback,
-          budget,
-        })
-        .await?;
-      }
-      Ok(())
+        },
+        tc,
+        &attrs,
+        explicit_name.as_deref(),
+        is_partitioned,
+      )
+      .await
     }
     Constraint::Generated { .. }
     | Constraint::Default(_)

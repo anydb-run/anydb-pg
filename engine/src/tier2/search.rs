@@ -4,6 +4,7 @@ use std::rc::Rc;
 
 use anydb_fts::error::Error as FtsError;
 use anydb_spi_kv::KvStore;
+use hio_sync::Mutex;
 
 use super::*;
 
@@ -49,7 +50,7 @@ fn build_hnsw_entry<B: KvStore + Clone + 'static>(req: HnswBuiltReq<B>) -> (GinK
   let key = (req.table_id, req.index_id);
   let phys_table_id = req.index.spec().phys_table_id;
   let entry = HnswEntry {
-    index: Rc::new(hio_sync::Mutex::new(req.index)),
+    index: Rc::new(Mutex::new(req.index)),
     org_id: req.org_id,
     db_id: req.db_id,
     phys_table_id,

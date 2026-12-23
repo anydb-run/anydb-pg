@@ -1,8 +1,9 @@
 //! CREATE EXTENSION orchestration.
 
+use anydb_base::DatabaseId;
 use anydb_catalog::CatalogNameKind;
+use anydb_plugin_core::{LocalPluginCallCtx, PluginErr};
 use anydb_spi_kv::KvStore;
-use anydb_plugin_spi::LocalPluginCallCtx;
 
 #[cfg(feature = "pg_abi")]
 use super::extension_install::{
@@ -22,6 +23,14 @@ use super::{
 /// The in-memory install is recorded in the transaction delta (or a local
 /// delta for implicit statements). If writing `SYS_META_EXT` fails, the
 /// recorded install is rolled back so no extension object or row leaks.
+pub(super) fn plugin_err_diag(err: anydb_plugin_core::PluginErr) -> Box<PgDiag> {
+  match err {
+    PluginErr::Diag(diag) => pg_error(diag.sqlstate, diag.msg.as_ref()),
+    PluginErr::Aborted => pg_error("57014", err.to_string()),
+    other => pg_error(SQLSTATE_INTERNAL_ERROR, other.to_string()),
+  }
+}
+
 pub(super) async fn install_builtin_scope<B: KvStore + Clone + 'static>(
   plugin: PluginDdl<'_, B>,
   name: &str,
@@ -34,10 +43,11 @@ pub(super) async fn install_builtin_scope<B: KvStore + Clone + 'static>(
     txn: plugin_txn,
     budget,
   } = plugin;
-  let scope = engine.plugin_scope(auth.org_id, auth.db_id);
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let scope = engine.plugin_scope(org_id, DatabaseId::new(auth.db_id.get()));
   let mut local_delta = PluginDelta::new(scope);
   let mark = plugin_txn.map(|state| state.borrow().savepoint());
-  let mut host = LocalPluginCallCtx::new(None, None).with_scope(scope);
+  let mut host = LocalPluginCallCtx::default().with_scope(scope);
   {
     let mut registry = engine.plugin.reg.borrow_mut();
     if !registry.is_installed_in(scope, name) {
@@ -46,7 +56,7 @@ pub(super) async fn install_builtin_scope<B: KvStore + Clone + 'static>(
           let mut delta = PluginDelta::new(scope);
           registry
             .install_builtin_recorded(name, opt, Some(&mut host), &mut delta)
-            .map_err(|err| *err)?;
+            .map_err(plugin_err_diag)?;
           let mut state = state_rc.borrow_mut();
           for op in delta.into_op_li() {
             state.push(DbUndoOp::Registry(op));
@@ -55,7 +65,7 @@ pub(super) async fn install_builtin_scope<B: KvStore + Clone + 'static>(
         None => {
           registry
             .install_builtin_recorded(name, opt, Some(&mut host), &mut local_delta)
-            .map_err(|err| *err)?;
+            .map_err(plugin_err_diag)?;
         }
       }
     }
@@ -117,14 +127,16 @@ pub(super) fn record_installed_scope<B: KvStore + Clone + 'static>(
   ext: InstalledExtension,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
 ) -> PgResult<()> {
-  let scope = engine.plugin_scope(auth.org_id, auth.db_id);
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let db_id = anydb_base::DatabaseId::new(auth.db_id.get());
+  let scope = engine.plugin_scope(org_id, db_id);
   let key = normalize_ext_name(&ext.name);
   engine
     .plugin
     .reg
     .borrow_mut()
     .record_installed_in(scope, ext)
-    .map_err(|err| *err)?;
+    .map_err(plugin_err_diag)?;
   if let Some(state_rc) = plugin_txn {
     state_rc
       .borrow_mut()
@@ -142,12 +154,13 @@ pub(super) fn record_c_func_meta_scope<B: KvStore + Clone + 'static>(
   schema_id: SchemaId,
   object_id: u64,
 ) {
+  let org_id = OrgId::new(auth.tenant_id.get());
   if let Some(state_rc) = plugin_txn {
-    let scope = engine.plugin_scope(auth.org_id, auth.db_id);
+    let scope = engine.plugin_scope(org_id, DatabaseId::new(auth.db_id.get()));
     let prev = engine
       .plugin
       .host
-      .c_func_meta_of(auth.org_id, auth.db_id, name);
+      .c_func_meta_of(org_id, DatabaseId::new(auth.db_id.get()), name);
     state_rc.borrow_mut().push(DbUndoOp::CFuncMeta {
       scope,
       name: name.to_ascii_lowercase(),
@@ -155,10 +168,13 @@ pub(super) fn record_c_func_meta_scope<B: KvStore + Clone + 'static>(
       next: Some((schema_id, object_id)),
     });
   }
-  engine
-    .plugin
-    .host
-    .record_c_func_meta(auth.org_id, auth.db_id, name, schema_id, object_id);
+  engine.plugin.host.record_c_func_meta(
+    org_id,
+    DatabaseId::new(auth.db_id.get()),
+    name,
+    schema_id,
+    object_id,
+  );
 }
 
 /// Commits one extension record before any in-memory registry mutation.
@@ -172,16 +188,18 @@ pub(super) async fn persist_extension_record<B: KvStore + Clone + 'static>(
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
+  let org_id = OrgId::new(auth.tenant_id.get());
   let schema_id = schema_id_for_name(engine, auth, &ext.schema)?;
-  let existing = engine
-    .plugin
-    .host
-    .ext_meta_of(auth.org_id, auth.db_id, &ext.name);
+  let existing =
+    engine
+      .plugin
+      .host
+      .ext_meta_of(org_id, DatabaseId::new(auth.db_id.get()), &ext.name);
   let object_id = match existing {
     Some((_, object_id)) => object_id,
     None => u64::from(
       engine
-        .alloc_oid(auth.org_id, auth.db_id, budget)
+        .alloc_oid(org_id, DatabaseId::new(auth.db_id.get()), budget)
         .await
         .map_err(store_diag)?,
     ),
@@ -191,17 +209,23 @@ pub(super) async fn persist_extension_record<B: KvStore + Clone + 'static>(
       engine
         .plugin
         .host
-        .ext_record_of(auth.org_id, auth.db_id, &ext.name)
+        .ext_record_of(org_id, DatabaseId::new(auth.db_id.get()), &ext.name)
         .map(|record| (prev_schema, prev_object, record))
     });
     state_rc.borrow_mut().push(DbUndoOp::Ext {
-      scope: engine.plugin_scope(auth.org_id, auth.db_id),
+      scope: engine.plugin_scope(org_id, DatabaseId::new(auth.db_id.get())),
       name: normalize_ext_name(&ext.name),
       prev,
       next: Some((schema_id, object_id)),
     });
   }
-  let obj = catalog_store::extension_object(auth.org_id, auth.db_id, schema_id, object_id, ext);
+  let obj = catalog_store::extension_object(
+    org_id,
+    DatabaseId::new(auth.db_id.get()),
+    schema_id,
+    object_id,
+    ext,
+  );
   match existing {
     Some((old_schema, _)) if old_schema != schema_id => {
       engine
@@ -217,14 +241,17 @@ pub(super) async fn persist_extension_record<B: KvStore + Clone + 'static>(
         .map_err(store_diag)?;
     }
   }
+  engine.plugin.host.record_ext_meta(
+    org_id,
+    DatabaseId::new(auth.db_id.get()),
+    &ext.name,
+    schema_id,
+    object_id,
+  );
   engine
     .plugin
     .host
-    .record_ext_meta(auth.org_id, auth.db_id, &ext.name, schema_id, object_id);
-  engine
-    .plugin
-    .host
-    .record_ext_record(auth.org_id, auth.db_id, ext);
+    .record_ext_record(org_id, DatabaseId::new(auth.db_id.get()), ext);
   Ok(())
 }
 
@@ -239,10 +266,11 @@ pub(super) async fn extension_installed_in_db<B: KvStore + Clone + 'static>(
   name: &str,
   budget: TimeoutBudget,
 ) -> PgResult<bool> {
+  let org_id = OrgId::new(auth.tenant_id.get());
   if engine
     .plugin
     .host
-    .is_ext_installed(auth.org_id, auth.db_id, name)
+    .is_ext_installed(org_id, DatabaseId::new(auth.db_id.get()), name)
   {
     return Ok(true);
   }
@@ -250,8 +278,8 @@ pub(super) async fn extension_installed_in_db<B: KvStore + Clone + 'static>(
     pinned(|| {
       catalog_store::live_extension_record(
         &engine.catalog.kv,
-        auth.org_id,
-        auth.db_id,
+        org_id,
+        DatabaseId::new(auth.db_id.get()),
         name,
         budget,
       )
@@ -277,7 +305,7 @@ pub(super) async fn validate_builtin_install<B: KvStore + Clone + 'static>(
 ) -> PgResult<()> {
   let manifest = engine.plugin.reg.borrow().builtin_manifest(name);
   if let (Some(requested), Some(manifest)) = (version, manifest.as_ref())
-    && requested != manifest.default_version.as_str()
+    && requested != manifest.default_version.as_ref()
   {
     return Err(pg_error(
       "22000",
@@ -285,7 +313,7 @@ pub(super) async fn validate_builtin_install<B: KvStore + Clone + 'static>(
     ));
   }
   if !cascade && let Some(manifest) = manifest.as_ref() {
-    for dep in &manifest.require_li {
+    for dep in manifest.require_li.iter() {
       if !extension_installed_in_db(engine, auth, dep, budget).await? {
         return Err(pg_error(
           SQLSTATE_UNDEFINED_OBJECT,
@@ -335,18 +363,20 @@ pub(super) async fn exec_create_extension<B: KvStore + Clone + 'static>(
     let _ = schema_id_for_name(engine, auth, schema_name)?;
   }
 
+  let org_id = OrgId::new(auth.tenant_id.get());
   let has_builtin = engine.plugin.reg.borrow().has_builtin(&name);
   if has_builtin {
-    let local_exists = engine
-      .plugin
-      .host
-      .is_ext_installed(auth.org_id, auth.db_id, &name);
+    let local_exists =
+      engine
+        .plugin
+        .host
+        .is_ext_installed(org_id, DatabaseId::new(auth.db_id.get()), &name);
     let live_exists = !local_exists
       && pinned(|| {
         catalog_store::live_extension_record(
           &engine.catalog.kv,
-          auth.org_id,
-          auth.db_id,
+          org_id,
+          DatabaseId::new(auth.db_id.get()),
           &name,
           budget,
         )
@@ -372,14 +402,18 @@ pub(super) async fn exec_create_extension<B: KvStore + Clone + 'static>(
       (
         schema
           .clone()
-          .or_else(|| manifest.as_ref().and_then(|m| m.schema.clone()))
+          .or_else(|| {
+            manifest
+              .as_ref()
+              .and_then(|m| m.schema.as_deref().map(str::to_owned))
+          })
           .unwrap_or_else(|| String::from("public")),
         version
           .clone()
-          .or_else(|| manifest.as_ref().map(|m| m.default_version.clone()))
+          .or_else(|| manifest.as_ref().map(|m| m.default_version.to_string()))
           .unwrap_or_default(),
         manifest.as_ref().is_none_or(|m| m.relocatable),
-        manifest.map(|m| m.comment).unwrap_or_default(),
+        manifest.map(|m| m.comment.into_owned()).unwrap_or_default(),
       )
     };
     let pext = PersistedExtension {
@@ -414,30 +448,23 @@ pub(super) async fn exec_create_extension<B: KvStore + Clone + 'static>(
   {
     // Autocommit has no session plugin log, so the whole native install runs
     // against a statement-scoped log that is rolled back as one unit.
+    let org_id = OrgId::new(auth.tenant_id.get());
+    let db_id = anydb_base::DatabaseId::new(auth.db_id.get());
     let own_txn = plugin_txn.is_none();
     let owned_txn;
     let plugin_txn = if let Some(txn) = plugin_txn {
       txn
     } else {
       owned_txn = Rc::new(RefCell::new(PluginTxnState::new(
-        engine.plugin_scope(auth.org_id, auth.db_id),
+        engine.plugin_scope(org_id, db_id),
       )));
       &owned_txn
     };
     let result: PgResult<()> = async {
-      let local_exists = engine
-        .plugin
-        .host
-        .is_ext_installed(auth.org_id, auth.db_id, &name);
+      let local_exists = engine.plugin.host.is_ext_installed(org_id, db_id, &name);
       let live_exists = !local_exists
         && pinned(|| {
-          catalog_store::live_extension_record(
-            &engine.catalog.kv,
-            auth.org_id,
-            auth.db_id,
-            &name,
-            budget,
-          )
+          catalog_store::live_extension_record(&engine.catalog.kv, org_id, db_id, &name, budget)
         })
         .await
         .map_err(store_diag)?
@@ -490,7 +517,7 @@ pub(super) async fn exec_create_extension<B: KvStore + Clone + 'static>(
       };
       // Run the install script first: if it fails no `SYS_META_EXT` row exists,
       // so the extension never appears installed without its objects.
-      let scope = engine.plugin_scope(auth.org_id, auth.db_id);
+      let scope = engine.plugin_scope(org_id, db_id);
       let needs_script = !engine.plugin.reg.borrow().is_installed_in(scope, &name);
       let before_func_li = needs_script.then(|| {
         engine

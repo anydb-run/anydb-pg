@@ -14,10 +14,8 @@ use anydb_plan::{OFFLINE_DB_ID, OFFLINE_ORG_ID, SysCatalogProvider, TableSnapsho
 use anydb_sql_dialect::SysViewProviderSpi;
 
 use crate::{
-  ANYDB_SCHEMA, ANYDB_SCHEMA_ID, CRON_SCHEMA, CRON_SCHEMA_ID, INFORMATION_SCHEMA,
-  INFORMATION_SCHEMA_ID, PG_CATALOG,
-  PG_CATALOG_SCHEMA_ID, is_admin_view, is_billing_view, is_org_scope_view, is_readonly_system_id,
-  is_system_schema, relation_in, system_schema_of,
+  INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, PG_CATALOG, PG_CATALOG_SCHEMA_ID, is_billing_view,
+  is_org_scope_view, is_readonly_system_id, is_system_schema, relation_in, system_schema_of,
 };
 
 /// Base logical table identifier assigned to a synthesized relation.
@@ -34,10 +32,6 @@ pub fn virtual_relation(schema: &str, name: &str) -> Option<TableSnapshot> {
     PG_CATALOG_SCHEMA_ID
   } else if spec.schema.eq_ignore_ascii_case(INFORMATION_SCHEMA) {
     INFORMATION_SCHEMA_ID
-  } else if spec.schema.eq_ignore_ascii_case(ANYDB_SCHEMA) {
-    ANYDB_SCHEMA_ID
-  } else if spec.schema.eq_ignore_ascii_case(CRON_SCHEMA) {
-    CRON_SCHEMA_ID
   } else {
     return None;
   };
@@ -118,10 +112,6 @@ impl SysViewProviderSpi for PgSysCatalog {
       Some(PG_CATALOG)
     } else if schema.eq_ignore_ascii_case(INFORMATION_SCHEMA) {
       Some(INFORMATION_SCHEMA)
-    } else if schema.eq_ignore_ascii_case(ANYDB_SCHEMA) {
-      Some(ANYDB_SCHEMA)
-    } else if schema.eq_ignore_ascii_case(CRON_SCHEMA) {
-      Some(CRON_SCHEMA)
     } else {
       None
     }
@@ -132,10 +122,6 @@ impl SysViewProviderSpi for PgSysCatalog {
       Some(PG_CATALOG)
     } else if schema_id == INFORMATION_SCHEMA_ID {
       Some(INFORMATION_SCHEMA)
-    } else if schema_id == ANYDB_SCHEMA_ID {
-      Some(ANYDB_SCHEMA)
-    } else if schema_id == CRON_SCHEMA_ID {
-      Some(CRON_SCHEMA)
     } else {
       None
     }
@@ -154,7 +140,7 @@ impl SysViewProviderSpi for PgSysCatalog {
   }
 
   fn is_readonly_system_id(id: u32) -> bool {
-    is_readonly_system_id(id) || is_billing_view(id) || is_admin_view(id)
+    is_readonly_system_id(id) || is_billing_view(id)
   }
 
   fn is_typeof_fn(name: &str) -> bool {

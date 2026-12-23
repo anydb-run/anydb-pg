@@ -1,8 +1,8 @@
 //! Non-routine, non-database object `GRANT` / `REVOKE` resolution and persistence.
 
-use anydb_base::{RoleId, TableId};
-use anydb_spi_kv::KvStore;
+use anydb_base::{DatabaseId, RoleId, TableId};
 use anydb_pg_parser::{GrantFamily, GrantObject, GrantStmt};
+use anydb_spi_kv::KvStore;
 
 pub(super) use super::acl_check::{
   caller_effective_role_id_li, effective_obj_owner, require_db_create, require_schema_create_acl,
@@ -15,9 +15,12 @@ use super::{
   default_acl::{mark_db_acl_strict, parse_table_priv_bits},
   prelude::*,
 };
-use crate::engine::{
-  ObjAclKind, ObjAclTarget, PRIV_SCHEMA_ALL, PRIV_SCHEMA_CREATE, PRIV_SCHEMA_USAGE, PUBLIC_ROLE_ID,
-  TableAclGrant, TableAclUpdate,
+use crate::{
+  engine,
+  engine::{
+    ObjAclKind, ObjAclTarget, OrgId, PRIV_SCHEMA_ALL, PRIV_SCHEMA_CREATE, PRIV_SCHEMA_USAGE,
+    PUBLIC_ROLE_ID, TableAclGrant, TableAclUpdate,
+  },
 };
 
 enum GrantTarget {
@@ -94,7 +97,13 @@ pub(super) async fn exec_non_routine_object_grant<B: KvStore + Clone + 'static>(
     return Ok(());
   }
 
-  mark_db_acl_strict(engine, auth.org_id, auth.db_id, budget).await?;
+  mark_db_acl_strict(
+    engine,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    budget,
+  )
+  .await?;
   if grantee_id_li.is_empty() {
     return Ok(());
   }
@@ -136,19 +145,26 @@ fn resolve_targets<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .schema(auth.org_id, auth.db_id, &schema_name)
+        .schema(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          &schema_name,
+        )
         .cloned()
         .ok_or_else(|| PgDiag::new("3F000", format!("schema \"{schema_name}\" does not exist")))?;
       require_object_owner(auth, schema.owner_role_id, &schema_name)?;
       let dir = engine.catalog.dir.borrow();
       if is_seq {
-        for seq in dir.sequence_li(auth.org_id, auth.db_id) {
+        for seq in dir.sequence_li(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+        ) {
           if seq.meta.schema_id == schema.schema_id {
             let oid = u64::from(seq.meta.pg_oid.get());
             let owner = effective_obj_owner(
               engine,
-              auth.org_id,
-              auth.db_id,
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
               ObjAclKind::Sequence,
               oid,
               schema.schema_id,
@@ -166,7 +182,10 @@ fn resolve_targets<B: KvStore + Clone + 'static>(
           }
         }
       } else {
-        for (_, embed) in dir.table_li(auth.org_id, auth.db_id) {
+        for (_, embed) in dir.table_li(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+        ) {
           if embed.meta.schema_id == schema.schema_id {
             target_li.push(GrantTarget::Table {
               table_id: embed.meta.table_id,
@@ -174,13 +193,16 @@ fn resolve_targets<B: KvStore + Clone + 'static>(
             });
           }
         }
-        for view in dir.view_li(auth.org_id, auth.db_id) {
+        for view in dir.view_li(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+        ) {
           if view.meta.schema_id == schema.schema_id {
             let view_id = u64::from(view.meta.view_id);
             let owner = effective_obj_owner(
               engine,
-              auth.org_id,
-              auth.db_id,
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
               ObjAclKind::View,
               view_id,
               schema.schema_id,
@@ -212,7 +234,11 @@ fn resolve_targets<B: KvStore + Clone + 'static>(
           .catalog
           .dir
           .borrow()
-          .schema(auth.org_id, auth.db_id, name)
+          .schema(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            name,
+          )
           .cloned()
           .ok_or_else(|| PgDiag::new("3F000", format!("schema \"{name}\" does not exist")))?;
         let match_any = authorize_grant(
@@ -249,7 +275,12 @@ fn resolve_targets<B: KvStore + Clone + 'static>(
             .catalog
             .dir
             .borrow()
-            .sequence_in(auth.org_id, auth.db_id, sid, sname)
+            .sequence_in(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              sid,
+              sname,
+            )
             .is_some()
         })
         .and_then(|(sid, sname)| {
@@ -257,7 +288,12 @@ fn resolve_targets<B: KvStore + Clone + 'static>(
             .catalog
             .dir
             .borrow()
-            .sequence_in(auth.org_id, auth.db_id, sid, &sname)
+            .sequence_in(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              sid,
+              &sname,
+            )
             .cloned()
         })
         .ok_or_else(|| {
@@ -269,8 +305,8 @@ fn resolve_targets<B: KvStore + Clone + 'static>(
         let oid = u64::from(seq.meta.pg_oid.get());
         let owner = effective_obj_owner(
           engine,
-          auth.org_id,
-          auth.db_id,
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
           ObjAclKind::Sequence,
           oid,
           seq.meta.schema_id,
@@ -306,7 +342,12 @@ fn resolve_targets<B: KvStore + Clone + 'static>(
             .catalog
             .dir
             .borrow()
-            .enum_in(auth.org_id, auth.db_id, sid, ename)
+            .enum_in(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              sid,
+              ename,
+            )
             .is_some()
         })
         .and_then(|(sid, ename)| {
@@ -314,7 +355,12 @@ fn resolve_targets<B: KvStore + Clone + 'static>(
             .catalog
             .dir
             .borrow()
-            .enum_in(auth.org_id, auth.db_id, sid, &ename)
+            .enum_in(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              sid,
+              &ename,
+            )
             .cloned()
         })
         .ok_or_else(|| {
@@ -326,8 +372,8 @@ fn resolve_targets<B: KvStore + Clone + 'static>(
         let oid = u64::from(enum_meta.pg_oid);
         let owner = effective_obj_owner(
           engine,
-          auth.org_id,
-          auth.db_id,
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
           ObjAclKind::Type,
           oid,
           enum_meta.schema_id,
@@ -399,14 +445,20 @@ fn resolve_relation_target<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .table_in(auth.org_id, auth.db_id, sid, rel)
+        .table_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          sid,
+          rel,
+        )
         .is_some()
     })
-    && let Some(embed) = engine
-      .catalog
-      .dir
-      .borrow()
-      .table_in(auth.org_id, auth.db_id, sid, &tname)
+    && let Some(embed) = engine.catalog.dir.borrow().table_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      sid,
+      &tname,
+    )
   {
     let priv_bits = parse_table_priv_bits(req.priv_li)?;
     let match_any = authorize_grant(
@@ -433,22 +485,32 @@ fn resolve_relation_target<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .view_in(auth.org_id, auth.db_id, sid, rel)
+        .view_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          sid,
+          rel,
+        )
         .is_some()
     })
     && let Some(view) = engine
       .catalog
       .dir
       .borrow()
-      .view_in(auth.org_id, auth.db_id, sid, &vname)
+      .view_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        sid,
+        &vname,
+      )
       .cloned()
   {
     let priv_bits = parse_table_priv_bits(req.priv_li)?;
     let view_id = u64::from(view.meta.view_id);
     let owner = effective_obj_owner(
       engine,
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       ObjAclKind::View,
       view_id,
       view.meta.schema_id,
@@ -484,22 +546,32 @@ fn resolve_relation_target<B: KvStore + Clone + 'static>(
           .catalog
           .dir
           .borrow()
-          .sequence_in(auth.org_id, auth.db_id, sid, rel)
+          .sequence_in(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            sid,
+            rel,
+          )
           .is_some()
       })
     && let Some(seq) = engine
       .catalog
       .dir
       .borrow()
-      .sequence_in(auth.org_id, auth.db_id, sid, &sname)
+      .sequence_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        sid,
+        &sname,
+      )
       .cloned()
   {
     let priv_bits = parse_seq_priv_bits(req.priv_li)?;
     let oid = u64::from(seq.meta.pg_oid.get());
     let owner = effective_obj_owner(
       engine,
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       ObjAclKind::Sequence,
       oid,
       seq.meta.schema_id,
@@ -558,26 +630,27 @@ async fn apply_target_grant<B: KvStore + Clone + 'static>(
       }
       let delta_li = build_acl_delta_li(
         grantee_id_li,
-        auth.role_id,
+        engine::RoleId::new(auth.principal_id.get()),
         priv_bits,
         grant,
         match_any_grantor,
       );
       let merged_li = catalog_store::persist_table_acl(
         &engine.catalog.kv,
-        auth.org_id,
-        auth.db_id,
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
         table_id,
         TableAclUpdate::DeltaList(delta_li),
         budget,
       )
       .await
       .map_err(engine_diag)?;
-      engine
-        .catalog
-        .acl
-        .borrow_mut()
-        .set_table_acl(auth.org_id, auth.db_id, table_id, &merged_li);
+      engine.catalog.acl.borrow_mut().set_table_acl(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        table_id,
+        &merged_li,
+      );
     }
     GrantTarget::Obj {
       kind,
@@ -593,7 +666,7 @@ async fn apply_target_grant<B: KvStore + Clone + 'static>(
       }
       let delta_li = build_acl_delta_li(
         grantee_id_li,
-        auth.role_id,
+        engine::RoleId::new(auth.principal_id.get()),
         priv_bits,
         grant,
         match_any_grantor,
@@ -612,8 +685,8 @@ async fn apply_target_grant<B: KvStore + Clone + 'static>(
         TableAclUpdate::DeltaList(delta_li)
       };
       let target = ObjAclTarget {
-        org_id: auth.org_id,
-        db_id: auth.db_id,
+        org_id: OrgId::new(auth.tenant_id.get()),
+        db_id: DatabaseId::new(auth.db_id.get()),
         kind,
         obj_id,
       };
@@ -644,22 +717,44 @@ fn authorize_grant<B: KvStore + Clone + 'static>(
   let (grant_opt, granted_any) = match check.target {
     AclAuthTarget::Table(table_id) => {
       let opt = caller_role_li.iter().fold(0_u16, |acc, &rid| {
-        acc | acl.table_grant_option_bits(auth.org_id, auth.db_id, table_id, rid)
+        acc
+          | acl.table_grant_option_bits(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            table_id,
+            rid,
+          )
       });
       let granted = check.is_revoke
         && acl
-          .table_acl_grant_li(auth.org_id, auth.db_id, table_id)
+          .table_acl_grant_li(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            table_id,
+          )
           .iter()
           .any(|item| caller_role_li.contains(&item.grantor) && (item.bits & check.priv_bits) != 0);
       (opt, granted)
     }
     AclAuthTarget::Obj(kind, obj_id) => {
       let opt = caller_role_li.iter().fold(0_u16, |acc, &rid| {
-        acc | acl.obj_grant_option_bits(auth.org_id, auth.db_id, kind, obj_id, rid)
+        acc
+          | acl.obj_grant_option_bits(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            kind,
+            obj_id,
+            rid,
+          )
       });
       let granted = check.is_revoke
         && acl
-          .obj_acl_grant_li(auth.org_id, auth.db_id, kind, obj_id)
+          .obj_acl_grant_li(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            kind,
+            obj_id,
+          )
           .iter()
           .any(|item| caller_role_li.contains(&item.grantor) && (item.bits & check.priv_bits) != 0);
       (opt, granted)

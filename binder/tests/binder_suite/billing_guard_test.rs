@@ -1,8 +1,9 @@
 //! Read-only isolation of system catalogs and the virtual billing views.
 
 use anydb_base::{
-  DatabaseId, RoleId, RoleScope, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
+  DatabaseId, RoleId, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
 };
+use anydb_spi_tenant::CapMask;
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_pg_sysview::{
   BILLING_CURRENT_OID, BILLING_DATABASE_USAGE_OID, BILLING_ORG_USAGE_OID, BILLING_USAGE_DAILY_OID,
@@ -99,13 +100,13 @@ fn read_only_exports_and_queries_stay_allowed() {
 #[test]
 fn database_scope_cannot_read_org_metering() {
   let schema = schema();
-  let database = RoleContext::role(RoleId::new(1)).with_scope(RoleScope::DatabaseScoped);
+  let database = RoleContext::role(RoleId::new(1)).with_cap_mask(CapMask::EMPTY);
   assert_privilege(
     bind_as(&schema, database, "SELECT * FROM pg_stat_org_usage"),
     "org usage",
   );
 
-  let org_admin = RoleContext::role(RoleId::new(1)).with_scope(RoleScope::OrgAdmin);
+  let org_admin = RoleContext::role(RoleId::new(1)).with_cap_mask(CapMask::ALL);
   assert!(bind_as(&schema, org_admin, "SELECT * FROM pg_stat_org_usage").is_ok());
   // Database-scoped roles keep access to per-database usage.
   assert!(bind_as(&schema, database, "SELECT * FROM pg_billing_current").is_ok());
@@ -133,13 +134,13 @@ fn sys_view_scan(plan: &PlanIr, id: PlanId) -> Option<&SysViewScanNode> {
 #[test]
 fn db_filter_follows_role_scope() {
   let schema = schema();
-  let org_admin = RoleContext::role(RoleId::new(1)).with_scope(RoleScope::OrgAdmin);
+  let org_admin = RoleContext::role(RoleId::new(1)).with_cap_mask(CapMask::ALL);
   let plan =
     bind_as(&schema, org_admin, "SELECT org_id FROM pg_billing_current").expect("org admin plan");
   let view = sys_view_scan(&plan, plan.root()).expect("sys view scan");
   assert_eq!(view.db_filter, None);
 
-  let database = RoleContext::role(RoleId::new(1)).with_scope(RoleScope::DatabaseScoped);
+  let database = RoleContext::role(RoleId::new(1)).with_cap_mask(CapMask::EMPTY);
   let plan =
     bind_as(&schema, database, "SELECT org_id FROM pg_billing_current").expect("database plan");
   let view = sys_view_scan(&plan, plan.root()).expect("sys view scan");

@@ -9,6 +9,7 @@ use super::{
   retry::{StaleRebindOut, StaleRebindReq},
   *,
 };
+use crate::engine::OrgId;
 
 mod stream;
 
@@ -124,8 +125,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       return None;
     }
     let cached = self.plan.cached_catalog.as_ref()?;
-    let org_id = self.identity.auth.org_id;
-    let db_id = self.identity.auth.db_id;
+    let org_id = OrgId::new(self.identity.auth.tenant_id.get());
+    let db_id = DatabaseId::new(self.identity.auth.db_id.get());
     if !self.engine.db_loaded(org_id, db_id)
       || self.engine.db_epoch(org_id, db_id) != self.plan.cached_epoch
       || !self.engine.catalog.dir.borrow().org_dbs_loaded(org_id)

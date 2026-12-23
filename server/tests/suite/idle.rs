@@ -3,17 +3,18 @@
 use core::cell::Cell;
 use std::{rc::Rc, time::Duration};
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutCeiling, Tso};
-use anydb_engine_spi::{IdleSessionSpi, SessionIdentity};
+use anydb_base::Tso;
 use anydb_net::Shutdown;
 use anydb_pg_proto::{BeMessage, FeMessage, GucDelta, GucSetting, PgResult};
 use anydb_pg_server::{
   CancelSecret, Incoming, OVERLAY_INITIAL_CAPACITY, PendingOverlay, PgIdleSession, Server,
   SessionOpenSpi,
 };
+use anydb_spi_net::IdleSessionSpi;
+use anydb_spi_tenant::SessionIdentity;
+use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, PrincipalId, TenantId, Tso as SpiTso};
 use hio_exec::sleep;
 use hio_sync::AbortSource;
-use hipstr::LocalHipStr;
 use support::{
   PASSWORD, USER,
   auth::MockAuth,
@@ -93,21 +94,18 @@ impl SessionOpenSpi for CountingOpen {
 /// Authentication facts for a manually constructed idle session.
 fn idle_auth() -> SessionIdentity {
   SessionIdentity {
-    user_id: None,
-    engine: EngineKind::Pg,
-    org_id: OrgId::new(1),
-    org_name: LocalHipStr::from("org-a"),
-    db_id: DatabaseId::new(1),
-    db_name: LocalHipStr::from("db-a"),
-    role_id: RoleId::new(1),
-    role_name: LocalHipStr::from("role-a"),
-    scope: RoleScope::DatabaseScoped,
+    engine_id: EngineId::PG,
+    tenant_id: TenantId::new(1).expect("tenant"),
+    tenant_name: "org-a".into(),
+    db_id: SpiDatabaseId::new(1),
+    db_name: "db-a".into(),
+    principal_id: PrincipalId::new(1).expect("principal"),
+    principal_name: "role-a".into(),
     is_superuser: false,
+    is_system: false,
     can_replicate: false,
     require_tls: false,
-    org_ceiling: TimeoutCeiling::default(),
-    db_ceiling: TimeoutCeiling::default(),
-    role_ceiling: TimeoutCeiling::default(),
+    timeout_ceiling_ms: u64::MAX,
   }
 }
 
@@ -592,7 +590,7 @@ async fn parked_connection_answers_a_bare_sync_in_place() {
     let mut meta_li = Vec::new();
     idle.meta_li(&mut meta_li);
     let admitted = meta_li.first().expect("parked again").admitted;
-    assert_eq!(admitted, Tso::new(1));
+    assert_eq!(admitted, SpiTso::from_part(0, 1));
     client_stop.trigger();
   };
   hio::join(server_task, client).await;

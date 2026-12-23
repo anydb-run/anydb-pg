@@ -5,6 +5,7 @@ use anydb_pg_sysview::{
   Lookup, MetaSource, UsageBucket, UsageCounter, UsageDbSummary, UsageOrgSummary, UsageSnapshot,
   UsageUserSummary, VirtualSysTableScan, relation_in,
 };
+use anydb_spi_tenant::CapMask;
 use ihash::HashMap;
 
 #[path = "common/scope_base.rs"]
@@ -369,10 +370,7 @@ fn user_usage_hides_other_users_for_database_scope() {
   let source = multi_db_source();
   let mut ctx = org_admin_ctx();
   ctx.session = ctx.session.clone().with_user_id(7);
-  ctx.session = ctx
-    .session
-    .clone()
-    .with_scope(anydb_base::RoleScope::DatabaseScoped);
+  ctx.session = ctx.session.clone().with_cap_mask(CapMask::EMPTY);
   ctx.usage = UsageSnapshot {
     user_summary_li: vec![
       UsageUserSummary {

@@ -2,12 +2,12 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, KeyspaceCodec, OrgId, TimeoutCeiling, biject64};
+use anydb_base::{DatabaseId, OrgId, TimeoutCeiling, biject64};
 use anydb_index::{HANDLE_TAG, Handle, KvHnsw, REVERSE_TAG, decode_vector};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
 use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_type::KeyspaceCodec;
 use hio::MockRuntime;
 use hnsw::{run_sql, scalar_text};
 use mapping::{index_spec, raw_delete_li, raw_put_li};
@@ -44,7 +44,7 @@ async fn fixture(tag: &str) -> Result<Fx, TestError> {
     )
     .await
     .map_err(|err| err.to_string())?;
-  let org_id = org.org_id;
+  let org_id = OrgId::new(org.tenant_id);
   let db_id = database.db_id;
   let auth = auth_lookup(org, database, role).identity;
   let codec = support::resolve_keyspace(&cluster, &cfg).map_err(|err| err.to_string())?;
@@ -82,7 +82,7 @@ fn marker_key(
 }
 
 /// Every marker row of one database.
-async fn marker_li(fx: &Fx) -> Result<Vec<RawRow>,TestError> {
+async fn marker_li(fx: &Fx) -> Result<Vec<RawRow>, TestError> {
   let begin = anydb_catalog::hnsw_intent_db_prefix(fx.org_id.get(), fx.db_id.get());
   let end = prefix_end(&begin).ok_or("marker prefix has no successor")?;
   Ok(
@@ -257,7 +257,10 @@ fn old_marker_replays_current_main_row_across_two_cold_loads() -> TestResult {
         );
         assert_eq!(node_vector(&fx, &spec, 1).await?, Some(vec![0.0, 1.0, 0.0]));
         let raw = Handle::Int(1).encode_handle();
-        assert_eq!(forward_mapping(&fx, &spec, 1).await?, Some((0, raw.clone())));
+        assert_eq!(
+          forward_mapping(&fx, &spec, 1).await?,
+          Some((0, raw.clone()))
+        );
         assert_eq!(reverse_node(&fx, &spec, 0, &raw).await?, Some(1));
         assert_eq!(main_row_vector(&mut fx, 1).await?, vec![0.0, 1.0, 0.0]);
       }
@@ -294,7 +297,11 @@ fn replay_of_deleted_row_keeps_graph_clean() -> TestResult {
       fx.engine.mark_db_stale(fx.org_id, fx.db_id, 0, None);
       run_sql(&mut fx.session, "SELECT count(*) FROM t").await?;
       assert!(marker_li(&fx).await?.is_empty());
-      for key in [spec.vector_key(1)?, spec.tombstone_key(1)?, spec.delta_key(1)?] {
+      for key in [
+        spec.vector_key(1)?,
+        spec.tombstone_key(1)?,
+        spec.delta_key(1)?,
+      ] {
         assert_eq!(raw_value(&fx, &key).await?, None);
       }
       Ok::<(), TestError>(())
@@ -322,7 +329,10 @@ fn primary_key_change_removes_old_handle() -> TestResult {
       );
       assert_eq!(node_vector(&fx, &spec, 2).await?, Some(vec![1.0, 0.0, 0.0]));
       let raw2 = Handle::Int(2).encode_handle();
-      assert_eq!(forward_mapping(&fx, &spec, 2).await?, Some((0, raw2.clone())));
+      assert_eq!(
+        forward_mapping(&fx, &spec, 2).await?,
+        Some((0, raw2.clone()))
+      );
       assert_eq!(reverse_node(&fx, &spec, 0, &raw2).await?, Some(2));
       Ok::<(), TestError>(())
     })

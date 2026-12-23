@@ -1,32 +1,35 @@
 //! Validation and catalog registration of inline constraints declared on
 //! `ALTER TABLE ... ADD COLUMN` (`UNIQUE`, `PRIMARY KEY`, `CHECK`, `REFERENCES`).
 
-use anydb_base::UserId;
+use anydb_base::DatabaseId;
 use anydb_catalog::{FkAction, FkMatch, ForeignKeyMeta, SchemaState};
 use anydb_ddl::AddColumnMode;
-use anydb_spi_kv::KvStore;
 use anydb_pg_err::{
   SQLSTATE_CHECK_VIOLATION, SQLSTATE_FOREIGN_KEY_VIOLATION, SQLSTATE_NOT_NULL_VIOLATION,
 };
+use anydb_spi_kv::KvStore;
 use anydb_trigger::RowImage;
 
 use super::AddColEnv;
-use crate::sql::{
-  ddl::{
-    alter_constraint::{
-      AlterRollbackState, ApplyRekeyReq, alloc_parent_index_id, apply_rekey_in_txn,
-      collect_btree_sec_specs, fk_types_compatible, ref_has_matching_unique,
-      resolve_constraint_name, resolve_ref_col_li_for_ddl, resolve_ref_meta_for_ddl,
-      scan_rows_with_ctx, validate_index_cols_supported,
+use crate::{
+  engine::OrgId,
+  sql::{
+    ddl::{
+      alter_constraint::{
+        AlterRollbackState, ApplyRekeyReq, alloc_parent_index_id, apply_rekey_in_txn,
+        collect_btree_sec_specs, fk_types_compatible, ref_has_matching_unique,
+        resolve_constraint_name, resolve_ref_col_li_for_ddl, resolve_ref_meta_for_ddl,
+        scan_rows_with_ctx, validate_index_cols_supported,
+      },
+      alter_table::{ChildRowPair, validate_unique_index_row_li},
+      alter_table_util::PendingColConstraint,
+      index_build::{compile_index_spec, index_row_from_val_li},
+      prelude::*,
     },
-    alter_table::{ChildRowPair, validate_unique_index_row_li},
-    alter_table_util::PendingColConstraint,
-    index_build::{compile_index_spec, index_row_from_val_li},
-    prelude::*,
-  },
-  dml_host::{
-    constraint::{FkExistingRowReq, validate_fk_existing_row_li},
-    pl_diag_err,
+    dml_host::{
+      constraint::{FkExistingRowReq, validate_fk_existing_row_li},
+      pl_diag_err,
+    },
   },
 };
 
@@ -260,7 +263,11 @@ pub(super) async fn materialize_col_constraints<B: KvStore + Clone + 'static>(
         }
         let con_oid = env
           .engine
-          .alloc_nonzero_oid(env.auth.org_id, env.auth.db_id, env.budget)
+          .alloc_nonzero_oid(
+            OrgId::new(env.auth.tenant_id.get()),
+            DatabaseId::new(env.auth.db_id.get()),
+            env.budget,
+          )
           .await
           .map_err(store_diag)?;
         let (index_id, index_pg_oid) =
@@ -299,7 +306,11 @@ pub(super) async fn materialize_col_constraints<B: KvStore + Clone + 'static>(
         )?;
         let pk_oid = env
           .engine
-          .alloc_nonzero_oid(env.auth.org_id, env.auth.db_id, env.budget)
+          .alloc_nonzero_oid(
+            OrgId::new(env.auth.tenant_id.get()),
+            DatabaseId::new(env.auth.db_id.get()),
+            env.budget,
+          )
           .await
           .map_err(store_diag)?;
         let has_nn = embed
@@ -322,7 +333,11 @@ pub(super) async fn materialize_col_constraints<B: KvStore + Clone + 'static>(
           )?;
           let nn_oid = env
             .engine
-            .alloc_nonzero_oid(env.auth.org_id, env.auth.db_id, env.budget)
+            .alloc_nonzero_oid(
+              OrgId::new(env.auth.tenant_id.get()),
+              DatabaseId::new(env.auth.db_id.get()),
+              env.budget,
+            )
             .await
             .map_err(store_diag)?;
           embed.meta.constraint_li.push(ConstraintMeta::not_null(
@@ -385,7 +400,11 @@ pub(super) async fn materialize_col_constraints<B: KvStore + Clone + 'static>(
         )?;
         let con_oid = env
           .engine
-          .alloc_nonzero_oid(env.auth.org_id, env.auth.db_id, env.budget)
+          .alloc_nonzero_oid(
+            OrgId::new(env.auth.tenant_id.get()),
+            DatabaseId::new(env.auth.db_id.get()),
+            env.budget,
+          )
           .await
           .map_err(store_diag)?;
         embed.meta.constraint_li.push(ConstraintMeta {
@@ -412,7 +431,11 @@ pub(super) async fn materialize_col_constraints<B: KvStore + Clone + 'static>(
         )?;
         let con_oid = env
           .engine
-          .alloc_nonzero_oid(env.auth.org_id, env.auth.db_id, env.budget)
+          .alloc_nonzero_oid(
+            OrgId::new(env.auth.tenant_id.get()),
+            DatabaseId::new(env.auth.db_id.get()),
+            env.budget,
+          )
           .await
           .map_err(store_diag)?;
         let fk = ForeignKey {
@@ -635,7 +658,7 @@ async fn backfill_inline_unique_index<B: KvStore + Clone + 'static>(
   let spec = compile_index_spec(meta, index)?;
   let cfg = SqlTxnCfg::new()
     .with_budget(env.budget)
-    .with_owner(env.auth.user_id.map(UserId::get));
+    .with_owner(Some(env.auth.principal_id.get()));
   let mut txn = SqlTxn::begin(env.engine.backend.clone(), cfg)
     .await
     .map_err(store_diag)?;
@@ -671,7 +694,7 @@ async fn rekey_for_new_pk<B: KvStore + Clone + 'static>(
   let sec_spec_li = collect_btree_sec_specs(old_meta, new_meta)?;
   let cfg = SqlTxnCfg::new()
     .with_budget(env.budget)
-    .with_owner(env.auth.user_id.map(UserId::get));
+    .with_owner(Some(env.auth.principal_id.get()));
   let mut txn = SqlTxn::begin(env.engine.backend.clone(), cfg)
     .await
     .map_err(store_diag)?;

@@ -70,6 +70,7 @@ impl<B: KvStore + Clone + 'static> OwnedCascadeBridge<B> {
       login_role_name: &self.login_role_name,
       bypass_rls: self.bypass_rls,
       txn: Rc::clone(&self.txn),
+      static_rel_txn: None,
       overlay_empty: self.overlay_empty,
       explicit_txn: self.explicit_txn,
       txn_start_ts: self.txn_start_ts,

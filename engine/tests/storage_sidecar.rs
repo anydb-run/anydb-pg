@@ -1,5 +1,6 @@
 //! Database-level Tier-2 GIN and HNSW sidecar byte accounting without `b'u'` keys.
 
+use anydb_spi_type::PrincipalId;
 #[path = "support/probe_store.rs"]
 mod probe_store;
 #[path = "storage_sidecar/reconcile.rs"]
@@ -8,14 +9,15 @@ mod support;
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, OrgId, RawUsageDelta, TimeoutBudget, TimeoutCeiling, UserId};
+use anydb_base::{DatabaseId, OrgId, RawUsageDelta, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_index::index_prefix;
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::{KeyRange as SpiKeyRange, KvStore};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID};
+use anydb_pg_engine::{
+  AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID,
+};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_kv::{KeyRange as SpiKeyRange, KvStore};
 #[cfg(feature = "pgvector")]
 use anydb_store::row_prefix;
 use anydb_store::{SqlTxn, SqlTxnCfg, sidecar_object_byte};
@@ -128,8 +130,8 @@ fn engine_and_cluster(cfg: &AnyDbConfig) -> Result<EngineParts, TestError> {
   let cluster = MockKvCluster::new();
   let codec = support::resolve_keyspace(&cluster, cfg).map_err(|err| err.to_string())?;
   let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
-  let engine = EngineCtx::from_backend_with_keyspace(store, codec, cfg)
-    .map_err(|err| err.to_string())?;
+  let engine =
+    EngineCtx::from_backend_with_keyspace(store, codec, cfg).map_err(|err| err.to_string())?;
   Ok((Rc::new(engine), metric))
 }
 
@@ -221,7 +223,7 @@ fn shared_sidecar_row_tracks_db_delta_and_closes_on_delete() -> TestResult {
       .await
       .map_err(|err| err.to_string())?;
     let mut auth = auth_lookup(org.clone(), db.clone(), role).identity;
-    auth.user_id = Some(UserId::new(101));
+    auth.principal_id = PrincipalId::new(101).expect("principal");
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     for stmt in [
       "CREATE TABLE shared_t (id bigint primary key, body text)",
@@ -229,8 +231,13 @@ fn shared_sidecar_row_tracks_db_delta_and_closes_on_delete() -> TestResult {
     ] {
       run_sql(&mut session, stmt).await?;
     }
-    let (_, _, prefix) =
-      table_and_index(&engine, org.org_id, db.db_id, "shared_t", "shared_t_body")?;
+    let (_, _, prefix) = table_and_index(
+      &engine,
+      OrgId::new(org.tenant_id),
+      db.db_id,
+      "shared_t",
+      "shared_t_body",
+    )?;
     let mut key = prefix.clone();
     key.push(0x00);
     key.extend_from_slice(b"shared-term");
@@ -295,9 +302,9 @@ fn gin_sidecar_delta_matches_persisted_rows_and_closes_on_drop() -> TestResult {
       .await
       .map_err(|err| err.to_string())?;
     let mut auth_a = auth_lookup(org.clone(), db.clone(), role).identity;
-    auth_a.user_id = Some(UserId::new(101));
+    auth_a.principal_id = PrincipalId::new(101).expect("principal");
     let mut auth_b = auth_a.clone();
-    auth_b.user_id = Some(UserId::new(102));
+    auth_b.principal_id = PrincipalId::new(102).expect("principal");
     let mut session_a = EmbedSqlSession::new(Rc::clone(&engine), auth_a);
     let mut session_b = EmbedSqlSession::new(Rc::clone(&engine), auth_b);
     for stmt in [
@@ -327,7 +334,7 @@ fn gin_sidecar_delta_matches_persisted_rows_and_closes_on_drop() -> TestResult {
     ] {
       run_sql(&mut session_a, stmt).await?;
     }
-    let before_rollback = storage_balance(&engine, org.org_id, db.db_id);
+    let before_rollback = storage_balance(&engine, OrgId::new(org.tenant_id), db.db_id);
     for stmt in [
       "BEGIN",
       "INSERT INTO gin_t VALUES (4, 'rolled back')",
@@ -336,7 +343,7 @@ fn gin_sidecar_delta_matches_persisted_rows_and_closes_on_drop() -> TestResult {
       run_sql(&mut session_a, stmt).await?;
     }
     assert_eq!(
-      storage_balance(&engine, org.org_id, db.db_id),
+      storage_balance(&engine, OrgId::new(org.tenant_id), db.db_id),
       before_rollback
     );
     run_sql(
@@ -347,7 +354,7 @@ fn gin_sidecar_delta_matches_persisted_rows_and_closes_on_drop() -> TestResult {
     run_sql(&mut session_b, "DELETE FROM gin_t WHERE id >= 1").await?;
     run_sql(&mut session_b, "DROP TABLE gin_t").await?;
     assert_eq!(
-      storage_balance(&engine, org.org_id, db.db_id),
+      storage_balance(&engine, OrgId::new(org.tenant_id), db.db_id),
       0,
       "dropping the table closes db balance to zero"
     );
@@ -371,7 +378,7 @@ fn gin_backfill_and_rebuild_balance_to_zero_on_drop() -> TestResult {
       .await
       .map_err(|err| err.to_string())?;
     let mut auth = auth_lookup(org.clone(), db.clone(), role).identity;
-    auth.user_id = Some(UserId::new(101));
+    auth.principal_id = PrincipalId::new(101).expect("principal");
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     for stmt in [
       "CREATE TABLE gin_bf (id bigint primary key, body text)",
@@ -392,7 +399,7 @@ fn gin_backfill_and_rebuild_balance_to_zero_on_drop() -> TestResult {
     .await?;
     run_sql(&mut session, "DROP TABLE gin_bf").await?;
     assert_eq!(
-      storage_balance(&engine, org.org_id, db.db_id),
+      storage_balance(&engine, OrgId::new(org.tenant_id), db.db_id),
       0,
       "index rebuild and drop close db balance to zero"
     );
@@ -416,7 +423,7 @@ fn gin_matview_refresh_balances_to_zero_on_drop() -> TestResult {
       .await
       .map_err(|err| err.to_string())?;
     let mut auth = auth_lookup(org.clone(), db.clone(), role).identity;
-    auth.user_id = Some(UserId::new(101));
+    auth.principal_id = PrincipalId::new(101).expect("principal");
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     for stmt in [
       "CREATE TABLE gin_mv_src (id bigint primary key, body text)",
@@ -426,11 +433,21 @@ fn gin_matview_refresh_balances_to_zero_on_drop() -> TestResult {
     ] {
       run_sql(&mut session, stmt).await?;
     }
-    let (_, _, first_prefix) =
-      view_table_and_index(&engine, org.org_id, db.db_id, "gin_mv", "gin_mv_body")?;
+    let (_, _, first_prefix) = view_table_and_index(
+      &engine,
+      OrgId::new(org.tenant_id),
+      db.db_id,
+      "gin_mv",
+      "gin_mv_body",
+    )?;
     run_sql(&mut session, "REFRESH MATERIALIZED VIEW gin_mv").await?;
-    let (_, _, refreshed_prefix) =
-      view_table_and_index(&engine, org.org_id, db.db_id, "gin_mv", "gin_mv_body")?;
+    let (_, _, refreshed_prefix) = view_table_and_index(
+      &engine,
+      OrgId::new(org.tenant_id),
+      db.db_id,
+      "gin_mv",
+      "gin_mv_body",
+    )?;
     assert_ne!(refreshed_prefix, first_prefix);
     run_sql(
       &mut session,
@@ -442,7 +459,7 @@ fn gin_matview_refresh_balances_to_zero_on_drop() -> TestResult {
       run_sql(&mut session, stmt).await?;
     }
     assert_eq!(
-      storage_balance(&engine, org.org_id, db.db_id),
+      storage_balance(&engine, OrgId::new(org.tenant_id), db.db_id),
       0,
       "matview refresh and drop close db balance to zero"
     );
@@ -467,9 +484,9 @@ fn hnsw_mutations_balance_to_zero_on_drop() -> TestResult {
       .await
       .map_err(|err| err.to_string())?;
     let mut auth_a = auth_lookup(org.clone(), db.clone(), role).identity;
-    auth_a.user_id = Some(UserId::new(101));
+    auth_a.principal_id = anydb_spi_type::PrincipalId::new(101).expect("principal");
     let mut auth_b = auth_a.clone();
-    auth_b.user_id = Some(UserId::new(102));
+    auth_b.principal_id = anydb_spi_type::PrincipalId::new(102).expect("principal");
     let mut session_a = EmbedSqlSession::new(Rc::clone(&engine), auth_a);
     let mut session_b = EmbedSqlSession::new(Rc::clone(&engine), auth_b);
     for stmt in [
@@ -488,19 +505,19 @@ fn hnsw_mutations_balance_to_zero_on_drop() -> TestResult {
     run_sql(&mut session_b, "INSERT INTO hnsw_t VALUES (2, '[0,0,1]')").await?;
     run_sql(&mut session_b, "DELETE FROM hnsw_t WHERE id = 1").await?;
     run_sql(&mut session_b, "INSERT INTO hnsw_t VALUES (3, '[1,1,0]')").await?;
-    let before_duplicate = storage_balance(&engine, org.org_id, db.db_id);
+    let before_duplicate = storage_balance(&engine, OrgId::new(org.tenant_id), db.db_id);
     assert!(
       run_sql(&mut session_a, "INSERT INTO hnsw_t VALUES (3, '[0,0,1]')")
         .await
         .is_err()
     );
     assert_eq!(
-      storage_balance(&engine, org.org_id, db.db_id),
+      storage_balance(&engine, OrgId::new(org.tenant_id), db.db_id),
       before_duplicate
     );
     run_sql(&mut session_b, "DROP TABLE hnsw_t").await?;
     assert_eq!(
-      storage_balance(&engine, org.org_id, db.db_id),
+      storage_balance(&engine, OrgId::new(org.tenant_id), db.db_id),
       0,
       "dropping the table closes hnsw db balance to zero"
     );
@@ -525,7 +542,7 @@ fn hnsw_backfill_rebuild_and_matview_refresh_balance_to_zero() -> TestResult {
       .await
       .map_err(|err| err.to_string())?;
     let mut auth = auth_lookup(org.clone(), db.clone(), role).identity;
-    auth.user_id = Some(UserId::new(101));
+    auth.principal_id = anydb_spi_type::PrincipalId::new(101).expect("principal");
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     for stmt in [
       "CREATE EXTENSION IF NOT EXISTS vector",
@@ -562,7 +579,7 @@ fn hnsw_backfill_rebuild_and_matview_refresh_balance_to_zero() -> TestResult {
       run_sql(&mut session, stmt).await?;
     }
     assert_eq!(
-      storage_balance(&engine, org.org_id, db.db_id),
+      storage_balance(&engine, OrgId::new(org.tenant_id), db.db_id),
       0,
       "hnsw rebuild, refresh and drop close to zero"
     );
@@ -587,7 +604,7 @@ fn hnsw_graph_rows_close_data_byte_across_dml_truncate_and_drop() -> TestResult 
       .await
       .map_err(|err| err.to_string())?;
     let mut auth = auth_lookup(org.clone(), db.clone(), role).identity;
-    auth.user_id = Some(UserId::new(101));
+    auth.principal_id = anydb_spi_type::PrincipalId::new(101).expect("principal");
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     for stmt in [
       "CREATE EXTENSION IF NOT EXISTS vector",
@@ -603,7 +620,7 @@ fn hnsw_graph_rows_close_data_byte_across_dml_truncate_and_drop() -> TestResult 
     .await?;
     let (_, _, prefix) = table_and_index(
       &engine,
-      org.org_id,
+      OrgId::new(org.tenant_id),
       db.db_id,
       "hnsw_ledger",
       "hnsw_ledger_emb",
@@ -613,30 +630,33 @@ fn hnsw_graph_rows_close_data_byte_across_dml_truncate_and_drop() -> TestResult 
       index_byte > 0,
       "HNSW graph rows must be persisted after flush"
     );
-    assert_physical_closed(&engine, org.org_id, db.db_id, "hnsw_ledger").await?;
+    assert_physical_closed(&engine, OrgId::new(org.tenant_id), db.db_id, "hnsw_ledger").await?;
     run_sql(
       &mut session,
       "UPDATE hnsw_ledger SET emb = '[0,1,0]' WHERE id = 1",
     )
     .await?;
-    assert_physical_closed(&engine, org.org_id, db.db_id, "hnsw_ledger").await?;
+    assert_physical_closed(&engine, OrgId::new(org.tenant_id), db.db_id, "hnsw_ledger").await?;
     run_sql(
       &mut session,
       "INSERT INTO hnsw_ledger VALUES (2, '[0,0,1]')",
     )
     .await?;
     run_sql(&mut session, "DELETE FROM hnsw_ledger WHERE id = 2").await?;
-    assert_physical_closed(&engine, org.org_id, db.db_id, "hnsw_ledger").await?;
+    assert_physical_closed(&engine, OrgId::new(org.tenant_id), db.db_id, "hnsw_ledger").await?;
     run_sql(&mut session, "TRUNCATE hnsw_ledger").await?;
-    assert_physical_closed(&engine, org.org_id, db.db_id, "hnsw_ledger").await?;
+    assert_physical_closed(&engine, OrgId::new(org.tenant_id), db.db_id, "hnsw_ledger").await?;
     run_sql(
       &mut session,
       "INSERT INTO hnsw_ledger VALUES (3, '[1,1,0]')",
     )
     .await?;
-    assert_physical_closed(&engine, org.org_id, db.db_id, "hnsw_ledger").await?;
+    assert_physical_closed(&engine, OrgId::new(org.tenant_id), db.db_id, "hnsw_ledger").await?;
     run_sql(&mut session, "DROP TABLE hnsw_ledger").await?;
-    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), 0);
+    assert_eq!(
+      storage_balance(&engine, OrgId::new(org.tenant_id), db.db_id),
+      0
+    );
     assert_no_owner_keys(&engine).await;
     Ok(())
   }))

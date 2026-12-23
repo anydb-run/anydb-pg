@@ -6,11 +6,10 @@ use std::{error, rc::Rc};
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_exec::{TABLE_STAT_COL, stats_key};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::KvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_plan::stats::{AnalyzeColumnResp, AnalyzeResp, encode_sample};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -122,7 +121,7 @@ fn stats_driven_access_path_and_join_selection() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let identity = auth_lookup(org, database, role).identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), identity);

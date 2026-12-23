@@ -16,15 +16,13 @@
 
 use std::{cmp::Ordering, collections::BTreeMap, error, rc::Rc};
 
-use anydb_base::{
-  DatabaseId, KeyspaceCodec, OrgId, TimeoutBudget, TimeoutCeiling, biject64, unbiject64,
-};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling, biject64, unbiject64};
 use anydb_index::{HANDLE_TAG, KvHnsw, decode_vector};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_kv::{KeyRange, KvStore};
+use anydb_spi_type::KeyspaceCodec;
 use anydb_tuple::decode_i64;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -79,7 +77,7 @@ async fn fixture(tag: &str) -> Result<Fx, TestError> {
     )
     .await
     .map_err(|err| err.to_string())?;
-  let org_id = org.org_id;
+  let org_id = OrgId::new(org.tenant_id);
   let db_id = database.db_id;
   let auth = auth_lookup(org, database, role).identity;
   let session = EmbedSqlSession::new(Rc::clone(&engine), auth);

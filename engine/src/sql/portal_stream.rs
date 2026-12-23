@@ -2,8 +2,11 @@
 
 use core::cell::Cell;
 
+use anydb_base::DatabaseId;
 use anydb_exec::Error;
 use anydb_spi_kv::KvStore;
+use anydb_spi_rel::RelTxn;
+use anydb_spi_type::TableId;
 
 use super::{
   exec_bridge::{exec_diag, plan_uses_ext},
@@ -11,7 +14,7 @@ use super::{
   prelude::*,
   *,
 };
-use crate::pl_host::RoutineTrampoline;
+use crate::{engine::OrgId, pl_host::RoutineTrampoline};
 
 /// Outcome of pulling one batch from a [`PortalStream<B>`].
 pub(super) struct StreamPull {
@@ -122,7 +125,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       guard.set_lock_wait_ms(self.effective_timeout().lock_ms);
       if fence_armed {
         for fence in &fence_li {
-          guard.set_schema_fence(*fence);
+          if fence.table_id.get() > TableId::STATIC_MAX {
+            guard.set_schema_fence(*fence);
+          }
         }
       }
       let snap = if explicit && !fresh_txn {
@@ -161,9 +166,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         engine_rc: Rc::clone(&self.engine),
         auth: &self.identity.auth,
         auth_clone: self.identity.auth.clone(),
-        login_role_name: self.identity.login_auth.role_name.as_str(),
+        login_role_name: self.identity.login_auth.principal_name.as_ref(),
         bypass_rls: self.identity.bypass_rls,
         txn: txn_rc,
+        static_rel_txn: Some(Rc::clone(&self.txn.static_rel_txn)),
         overlay_empty,
         explicit_txn: explicit,
         txn_start_ts: stmt_read_ts,
@@ -187,8 +193,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         stale_schema: Cell::new(false),
         listening_channel_li: self.engine.tier2.listening_channel_li(
           self.env.tier2_id,
-          self.identity.auth.org_id,
-          self.identity.auth.db_id,
+          OrgId::new(self.identity.auth.tenant_id.get()),
+          DatabaseId::new(self.identity.auth.db_id.get()),
         ),
         tier2_id: self.env.tier2_id,
         trampoline: RoutineTrampoline::default(),
@@ -361,8 +367,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         let committed = self.txn.notify_buf.commit();
         self.engine.tier2.deliver_from(
           u32::try_from(self.backend_pid()).unwrap_or(0),
-          self.identity.auth.org_id,
-          self.identity.auth.db_id,
+          OrgId::new(self.identity.auth.tenant_id.get()),
+          DatabaseId::new(self.identity.auth.db_id.get()),
           &committed,
         );
       }
@@ -382,6 +388,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   pub(super) async fn discard_idle_txn(&mut self, budget: TimeoutBudget) {
     if let Some(txn_rc) = self.txn.shared.take() {
       let _ = txn_rc.lock().await.rollback().await;
+    }
+    if let Some(rel_txn) = self.txn.static_rel_txn.lock().await.take() {
+      let _ = rel_txn.rollback().await;
     }
     self.release_xact_advisory().await;
     self.gin_discard();
@@ -423,9 +432,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       pinned(|| self.refresh_prepared_on_bind(stmt)).await?;
     }
     let already_active = self.plan.portal.get(portal).is_some_and(|p| p.active);
-    if !already_active
-      && self.plan.portal.values().filter(|p| p.active).count() >= PORTAL_CAP
-    {
+    if !already_active && self.plan.portal.values().filter(|p| p.active).count() >= PORTAL_CAP {
       return Err(pg_error("54000", "too many open portals in this session"));
     }
     let col_cnt = self

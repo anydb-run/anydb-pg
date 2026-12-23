@@ -1,3 +1,4 @@
+use anydb_base::{DatabaseId, OrgId};
 use support::SimEngine;
 
 use super::*;
@@ -31,9 +32,9 @@ fn routines_round_trip_into_non_public_schema() -> TestResult {
       )
       .await?;
 
-      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_b.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
         .await?;
       assert_eq!(
         scalar(&exec(&mut sess_b, "SELECT s1.fn_local(1)").await?),
@@ -64,8 +65,8 @@ fn alter_table_set_schema_moves_policies_and_triggers() -> TestResult {
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
       let auth = auth_lookup(org.clone(), db.clone(), role).identity.clone();
-      let org_id = auth.org_id;
-      let db_id = auth.db_id;
+      let org_id = OrgId::new(auth.tenant_id.get());
+      let db_id = DatabaseId::new(auth.db_id.get());
       let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
       let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
       exec(&mut sess_a, "CREATE SCHEMA moved").await?;
@@ -103,8 +104,8 @@ fn alter_table_set_schema_moves_policies_and_triggers() -> TestResult {
         1
       );
 
-      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
-      node_b.ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty()).await?;
+      node_b.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
+      node_b.ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty()).await?;
       assert_eq!(
         node_b.probe().dir
           .borrow()
@@ -196,9 +197,10 @@ fn drop_database_evicts_extension_and_routine_state() -> TestResult {
         .seed("evict_t", "evict_db", "evict_u", TimeoutCeiling::default())
         .await?;
       let db2 = node
-        .create_database(org.org_id, "evict_db2", role.role_id)
+        .create_database(OrgId::new(org.tenant_id), "evict_db2", role.role_id)
         .await?;
-      let tid = org.org_id;
+      let tid = OrgId::new(org.tenant_id);
+      let db2_id = db2.db_id;
       let auth1 = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
       let auth2 = auth_lookup(org, db2, role).identity;
       let mut sess1 = EmbedSqlSession::new(Rc::clone(&node), auth1.clone());
@@ -217,11 +219,11 @@ fn drop_database_evicts_extension_and_routine_state() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .schema(tid, auth2.db_id, "public")
+        .schema(tid, db2_id, "public")
         .map(|schema| schema.schema_id)
         .ok_or("missing db2 public schema")?;
       assert!(
-        !node.tier2.pl_function_li(tid, auth2.db_id).is_empty(),
+        !node.tier2.pl_function_li(tid, db2_id).is_empty(),
         "db2 routine was not registered"
       );
       assert!(
@@ -229,7 +231,7 @@ fn drop_database_evicts_extension_and_routine_state() -> TestResult {
           .probe()
           .sequence
           .borrow()
-          .last_val(tid, auth2.db_id, db2_schema, "evict_seq")
+          .last_val(tid, db2_id, db2_schema, "evict_seq")
           .is_some(),
         "db2 sequence state was not registered"
       );
@@ -237,7 +239,7 @@ fn drop_database_evicts_extension_and_routine_state() -> TestResult {
       // Another session is attached to the target, so the drop must force it.
       exec(&mut sess1, "DROP DATABASE evict_db2 WITH (FORCE)").await?;
       assert!(
-        node.tier2.pl_function_li(tid, auth2.db_id).is_empty(),
+        node.tier2.pl_function_li(tid, db2_id).is_empty(),
         "DROP DATABASE left compiled routines behind"
       );
       assert!(
@@ -245,7 +247,7 @@ fn drop_database_evicts_extension_and_routine_state() -> TestResult {
           .probe()
           .sequence
           .borrow()
-          .last_val(tid, auth2.db_id, db2_schema, "evict_seq")
+          .last_val(tid, db2_id, db2_schema, "evict_seq")
           .is_none(),
         "DROP DATABASE left sequence counters behind"
       );

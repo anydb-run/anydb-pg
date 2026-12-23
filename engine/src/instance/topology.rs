@@ -8,17 +8,14 @@ use core::{
 };
 use std::{env, rc::Rc, time::Instant};
 
-use anydb_base::{EngineKind, TimeoutBudget, Tso};
+use anydb_base::{TimeoutBudget, Tso};
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{ChangeWatcher, InvalidationKey, WatchWorker};
 use anydb_ddl::{GcAdvance, GcRun};
 use anydb_exec::parallel::ParallelEndpoint;
+use anydb_plugin_core::PluginSet;
 use anydb_spi_kv::KvStore;
-use anydb_plugin_spi::PluginSet;
-use anydb_runtime::{
-  AnyDbConfig, Error, Result,
-  runtime::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen, advance_gc, coalesce_batch_invalidation_li},
-};
+use anydb_spi_type::EngineId;
 use anydb_usage::{HOUR_MS, UsageReceiver, UsageSender, channel_pair};
 use hio::{
   CoreCtx, Either,
@@ -51,6 +48,10 @@ use core_loop::{infra_core, sql_core};
 use usage_batch::{UsageBatchMuxRx, handoff_one, spsc_batch_mux_slots, spsc_mux_slots};
 
 use crate::{
+  AnyDbConfig, Error, Result,
+  cdc_feed::{
+    BackgroundCdcFeed, CdcFeedSpi, CdcOpen, advance_gc, coalesce_batch_invalidation_li,
+  },
   cluster::{
     NODE_LEASE_TTL_MS, NodeSignalRx, NodeSignalTx, dispatch_infra_signal_li, signal_fanout_pair,
   },

@@ -48,12 +48,20 @@ itoa.workspace = true
 log.workspace = true
 serde.workspace = true
 sonic-rs.workspace = true
+thiserror.workspace = true
+uuid.workspace = true
 zmij.workspace = true
-anydb_admin_core.workspace = true
 anydb_tenant.workspace = true
 anydb_spi_tenant.workspace = true
-anydb_sys_table.workspace = true
-drs_kdf.workspace = true
+anydb_spi_proto.workspace = true
+anydb_spi_rel.workspace = true
+anydb_spi_sql.workspace = true
+anydb_spi_plugin.workspace = true
+anydb_spi_net.workspace = true
+anydb_rel_sys.workspace = true
+rel_derive.workspace = true
+anydb_plugin_core.workspace = true
+anydb_cron_sched.workspace = true
 icode.workspace = true
 ipnet.workspace = true
 anydb_autoid.workspace = true
@@ -63,7 +71,6 @@ anydb_cdc.workspace = true
 anydb_spi_cron.workspace = true
 anydb_spi_type.workspace = true
 anydb_ddl.workspace = true
-anydb_engine_spi = { workspace = true, features = ["server"] }
 anydb_exec.workspace = true
 anydb_expr.workspace = true
 anydb_fts.workspace = true
@@ -81,39 +88,39 @@ anydb_pg_repl.workspace = true
 anydb_pg_server.workspace = true
 anydb_plan.workspace = true
 anydb_plugin = { workspace = true, default-features = false }
-anydb_plugin_spi.workspace = true
 anydb_pg_plpgsql.workspace = true
-anydb_runtime.workspace = true
 anydb_sql_dialect.workspace = true
 anydb_sql_ir.workspace = true
 anydb_sql_vm.workspace = true
 anydb_store.workspace = true
 anydb_pg_sysview.workspace = true
-anydb_org.workspace = true
 anydb_trigger.workspace = true
 anydb_tuple.workspace = true
 anydb_usage.workspace = true
-hio_ctrl = "0.1.1"
-record_boundary = "0.1.0"
-hlc_clock = "0.2.0"
-cron_tick = "0.1.0"
+hio_ctrl.workspace = true
+hio_conn.workspace = true
+record_boundary.workspace = true
+hlc_clock.workspace = true
+cron_tick.workspace = true
 anydb_spi_kv.workspace = true
-hio_exec = "0.2.4"
-hio_chan = { version = "0.2.2", features = ["rt"] }
-hio_trait = "0.2.2"
+hio_exec.workspace = true
+hio_chan = { workspace = true, features = ["rt"] }
+hio_trait.workspace = true
 hio = { workspace = true, default-features = false, features = [
   "fs",
   "net",
   "mesh"
 ] }
-pg_bytea = "0.1.1"
-ordkey = "0.1.0"
-wsieve = "0.1.1"
-byte_wild = "0.2.0"
+pg_bytea.workspace = true
+ordkey.workspace = true
+wsieve.workspace = true
+byte_wild.workspace = true
 
 [dev-dependencies]
 anydb_mock_kv.workspace = true
-anydb_runtime_mock.workspace = true
+anydb_mock_tenant.workspace = true
+anydb_mock_rel.workspace = true
+anydb_mock_plugin.workspace = true
 hio = { workspace = true, features = ["mock", "net", "tcp"] }
 
 [[test]]

@@ -1,6 +1,6 @@
 //! Relation, materialized-view and index resolution for table-lock targets.
 
-use anydb_base::{SchemaId, TableId};
+use anydb_base::{DatabaseId, SchemaId, TableId};
 use anydb_pg_err::{
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_TABLE,
 };
@@ -10,8 +10,8 @@ use ihash::HashSet;
 use super::super::super::*;
 use crate::{
   engine::{
-    EmbedCatalog, EngineCtx, OrgCatalog, PRIV_DELETE, PRIV_INSERT, PRIV_SELECT, PRIV_TRUNCATE,
-    PRIV_UPDATE,
+    EmbedCatalog, EngineCtx, OrgCatalog, OrgId, PRIV_DELETE, PRIV_INSERT, PRIV_SELECT,
+    PRIV_TRUNCATE, PRIV_UPDATE,
   },
   sql::exec_bridge::check_one_table_priv,
 };
@@ -71,21 +71,35 @@ pub(super) fn resolve_lock_table<B: KvStore + Clone + 'static>(
   let dir = engine.catalog.dir.borrow();
   if parts.len() >= 2 {
     let schema_name = parts[parts.len() - 2].as_str();
-    if let Some(schema) = dir.schema(auth.org_id, auth.db_id, schema_name)
-      && let Some(embed) = dir.table_in(auth.org_id, auth.db_id, schema.schema_id, name)
-    {
+    if let Some(schema) = dir.schema(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_name,
+    ) && let Some(embed) = dir.table_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema.schema_id,
+      name,
+    ) {
       return Ok(embed.meta.clone());
     }
   } else {
     for entry in search_li {
       let candidate = if entry == "$user" {
-        auth.role_name.as_str()
+        auth.principal_name.as_ref()
       } else {
         entry.as_str()
       };
-      if let Some(schema) = dir.schema(auth.org_id, auth.db_id, candidate)
-        && let Some(embed) = dir.table_in(auth.org_id, auth.db_id, schema.schema_id, name)
-      {
+      if let Some(schema) = dir.schema(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        candidate,
+      ) && let Some(embed) = dir.table_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema.schema_id,
+        name,
+      ) {
         return Ok(embed.meta.clone());
       }
     }
@@ -105,7 +119,11 @@ fn lock_schema_id_li(
   if parts.len() >= 2 {
     let schema_name = parts[parts.len() - 2].as_str();
     return dir
-      .schema(auth.org_id, auth.db_id, schema_name)
+      .schema(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_name,
+      )
       .map(|schema| schema.schema_id)
       .into_iter()
       .collect();
@@ -114,12 +132,16 @@ fn lock_schema_id_li(
     .iter()
     .filter_map(|entry| {
       let name = if entry == "$user" {
-        auth.role_name.as_str()
+        auth.principal_name.as_ref()
       } else {
         entry.as_str()
       };
       dir
-        .schema(auth.org_id, auth.db_id, name)
+        .schema(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          name,
+        )
         .map(|s| s.schema_id)
     })
     .collect()
@@ -137,9 +159,20 @@ pub(super) fn resolve_materialized_view_table<B: KvStore + Clone + 'static>(
   let dir = engine.catalog.dir.borrow();
   let backing = |schema_id: SchemaId| {
     dir
-      .view_in(auth.org_id, auth.db_id, schema_id, name)
+      .view_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+        name,
+      )
       .and_then(|entry| entry.backing_table)
-      .and_then(|id| dir.table_by_id(auth.org_id, auth.db_id, id))
+      .and_then(|id| {
+        dir.table_by_id(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          id,
+        )
+      })
       .map(|embed| embed.meta.clone())
   };
   for schema_id in lock_schema_id_li(&dir, auth, parts, search_li) {
@@ -171,7 +204,10 @@ pub(super) fn resolve_index_table_li<B: KvStore + Clone + 'static>(
   };
   for schema_id in lock_schema_id_li(&dir, auth, parts, search_li) {
     let mut candidate_li: Vec<TableMeta> = dir
-      .table_li(auth.org_id, auth.db_id)
+      .table_li(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+      )
       .filter(|(_, embed)| embed.meta.schema_id == schema_id && matches_index_name(&embed.meta))
       .map(|(_, embed)| embed.meta.clone())
       .collect();
@@ -184,21 +220,28 @@ pub(super) fn resolve_index_table_li<B: KvStore + Clone + 'static>(
     let mut anchor = candidate_li
       .iter()
       .find(|meta| {
-        engine
-          .tier2
-          .is_partitioned(auth.org_id, auth.db_id, meta.table_id)
+        engine.tier2.is_partitioned(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          meta.table_id,
+        )
       })
       .cloned()
       .unwrap_or_else(|| candidate_li[0].clone());
     for _ in 0..64 {
-      let Some(parent_id) = engine
-        .tier2
-        .parent_of_child(auth.org_id, auth.db_id, anchor.table_id)
-      else {
+      let Some(parent_id) = engine.tier2.parent_of_child(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        anchor.table_id,
+      ) else {
         break;
       };
       let Some(parent) = dir
-        .table_by_id(auth.org_id, auth.db_id, parent_id)
+        .table_by_id(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          parent_id,
+        )
         .map(|embed| embed.meta.clone())
       else {
         break;
@@ -218,13 +261,18 @@ pub(super) fn resolve_index_table_li<B: KvStore + Clone + 'static>(
       }
     }
     let mut descendant_table_set: HashSet<u64> = HashSet::default();
-    if engine
-      .tier2
-      .is_partitioned(auth.org_id, auth.db_id, anchor.table_id)
-    {
+    if engine.tier2.is_partitioned(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      anchor.table_id,
+    ) {
       let mut stack: Vec<u64> = engine
         .tier2
-        .partition_child_li(auth.org_id, auth.db_id, anchor.table_id)
+        .partition_child_li(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          anchor.table_id,
+        )
         .into_iter()
         .map(|route| route.table_id)
         .collect();
@@ -232,14 +280,19 @@ pub(super) fn resolve_index_table_li<B: KvStore + Clone + 'static>(
         if !descendant_table_set.insert(child_id) {
           continue;
         }
-        if engine
-          .tier2
-          .is_partitioned(auth.org_id, auth.db_id, TableId::new(child_id))
-        {
+        if engine.tier2.is_partitioned(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          TableId::new(child_id),
+        ) {
           stack.extend(
             engine
               .tier2
-              .partition_child_li(auth.org_id, auth.db_id, TableId::new(child_id))
+              .partition_child_li(
+                OrgId::new(auth.tenant_id.get()),
+                DatabaseId::new(auth.db_id.get()),
+                TableId::new(child_id),
+              )
               .into_iter()
               .map(|route| route.table_id),
           );
@@ -247,7 +300,10 @@ pub(super) fn resolve_index_table_li<B: KvStore + Clone + 'static>(
       }
     }
     let table_li: Vec<TableMeta> = dir
-      .table_li(auth.org_id, auth.db_id)
+      .table_li(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+      )
       .filter(|(_, embed)| {
         embed.meta.table_id == anchor.table_id
           || embed

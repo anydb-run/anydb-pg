@@ -8,11 +8,10 @@
 
 use std::rc::Rc;
 
-use anydb_base::{Oid, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{Oid, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
 use auth::login;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -51,7 +50,7 @@ async fn build() -> Result<Fixture, String> {
     auth,
     admin: EmbedSqlSession::new(engine, admin_id),
     db_id: db.db_id,
-    org_id: org.org_id,
+    org_id: OrgId::new(org.tenant_id),
   })
 }
 

@@ -6,7 +6,7 @@ use std::{error, rc::Rc};
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use simple::{exec, try_exec};
 use stack::on_test_stack;

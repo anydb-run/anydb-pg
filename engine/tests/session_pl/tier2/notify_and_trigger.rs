@@ -316,7 +316,7 @@ fn after_insert_and_before_delete_triggers_skip_before_insert_mask() -> TestResu
 
     let table_id = {
       let dir = engine.probe().dir.borrow();
-      let org = dir.org("anydb").expect("org");
+      let org = dir.org("default").expect("org");
       let db = dir.database(org, "anydb").expect("database");
       dir
         .table(org, db, "skip_bi")

@@ -80,4 +80,6 @@ pub(super) static SYS_FUNC_BY_NAME: Map<&'static str, PgSysFunc> = phf_map! {
   "hashtext" => PgSysFunc::HashText,
   "hashtextextended" => PgSysFunc::HashTextExtended,
   "aclexplode" => PgSysFunc::AclExplode,
+  "anydb_cron_cmd" => PgSysFunc::AnydbCronCmd,
+  "anydb_cron_db" => PgSysFunc::AnydbCronDb,
 };

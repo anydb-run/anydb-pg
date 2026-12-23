@@ -6,9 +6,8 @@ use std::{pin::pin, rc::Rc, time::Duration};
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
 use auth::login;
 use hio::{MockRuntime, join};
 use hio_exec::sleep;
@@ -75,38 +74,48 @@ fn database_invalidation_keeps_resident_view_until_atomic_reload() -> TestResult
       Some(String::from("42"))
     );
 
-    evict_db(&engine, org.org_id, db.db_id);
+    evict_db(&engine, OrgId::new(org.tenant_id), db.db_id);
     assert!(
       engine
         .probe()
         .dir
         .borrow()
-        .sequence_in(org.org_id, db.db_id, SchemaId::new(1), "items_seq")
+        .sequence_in(
+          OrgId::new(org.tenant_id),
+          db.db_id,
+          SchemaId::new(1),
+          "items_seq"
+        )
         .is_some(),
       "a non-drop invalidation must keep the resident sequence cache"
     );
     assert!(
       engine
         .tier2
-        .sql_function(org.org_id, db.db_id, "uid_get")
+        .sql_function(OrgId::new(org.tenant_id), db.db_id, "uid_get")
         .is_some(),
       "a non-drop invalidation must keep the resident routine cache"
     );
 
     assert!(
       engine
-        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
         .await
         .map_err(|e| e.to_string())?,
       "the next entry point must reload a stale database"
     );
-    assert!(engine.db_loaded(org.org_id, db.db_id));
+    assert!(engine.db_loaded(OrgId::new(org.tenant_id), db.db_id));
     assert!(
       engine
         .probe()
         .dir
         .borrow()
-        .sequence_in(org.org_id, db.db_id, SchemaId::new(1), "items_seq")
+        .sequence_in(
+          OrgId::new(org.tenant_id),
+          db.db_id,
+          SchemaId::new(1),
+          "items_seq"
+        )
         .is_some(),
       "the atomic reload must leave the sequence resident"
     );
@@ -144,33 +153,33 @@ fn ddl_owner_and_grant_survive_database_eviction() -> TestResult {
     .await?;
 
     // Evict DB state and verify every owner/grant DDL path reloads cleanly.
-    evict_db(&engine, org.org_id, db.db_id);
+    evict_db(&engine, OrgId::new(org.tenant_id), db.db_id);
     exec_all(&mut admin, "ALTER SCHEMA public OWNER TO site_rw").await?;
 
-    evict_db(&engine, org.org_id, db.db_id);
+    evict_db(&engine, OrgId::new(org.tenant_id), db.db_id);
     exec_all(&mut admin, "ALTER TABLE items OWNER TO site_rw").await?;
 
-    evict_db(&engine, org.org_id, db.db_id);
+    evict_db(&engine, OrgId::new(org.tenant_id), db.db_id);
     exec_all(&mut admin, "ALTER FUNCTION uid_get() OWNER TO site_rw").await?;
 
-    evict_db(&engine, org.org_id, db.db_id);
+    evict_db(&engine, OrgId::new(org.tenant_id), db.db_id);
     exec_all(
       &mut admin,
       "ALTER DEFAULT PRIVILEGES IN SCHEMA public GRANT SELECT ON TABLES TO site_ro",
     )
     .await?;
 
-    evict_db(&engine, org.org_id, db.db_id);
+    evict_db(&engine, OrgId::new(org.tenant_id), db.db_id);
     exec_all(
       &mut admin,
       "GRANT SELECT ON ALL TABLES IN SCHEMA public TO site_ro",
     )
     .await?;
 
-    evict_db(&engine, org.org_id, db.db_id);
+    evict_db(&engine, OrgId::new(org.tenant_id), db.db_id);
     exec_all(&mut admin, "GRANT CONNECT ON DATABASE app_db TO site_ro").await?;
 
-    evict_db(&engine, org.org_id, db.db_id);
+    evict_db(&engine, OrgId::new(org.tenant_id), db.db_id);
     exec_all(&mut admin, "REASSIGN OWNED BY site_rw TO admin").await?;
 
     // Verify site_ro retains the granted SELECT privilege on `items`.
@@ -181,10 +190,10 @@ fn ddl_owner_and_grant_survive_database_eviction() -> TestResult {
       Some(String::from("42"))
     );
 
-    evict_db(&engine, org.org_id, db.db_id);
+    evict_db(&engine, OrgId::new(org.tenant_id), db.db_id);
     exec_all(&mut admin, "CREATE TABLE temp_owned(id int PRIMARY KEY)").await?;
     exec_all(&mut admin, "ALTER TABLE temp_owned OWNER TO site_rw").await?;
-    evict_db(&engine, org.org_id, db.db_id);
+    evict_db(&engine, OrgId::new(org.tenant_id), db.db_id);
     exec_all(&mut admin, "DROP OWNED BY site_rw").await?;
     Ok::<(), String>(())
   })
@@ -211,7 +220,7 @@ async fn seed_engine(
   let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name)).map_err(|e| e.to_string())?;
   let identity = login(&auth, org_name, "admin", "app_db").await?;
   let admin = EmbedSqlSession::new(Rc::clone(&engine), identity);
-  Ok((engine, org.org_id, db.db_id, auth, admin))
+  Ok((engine, OrgId::new(org.tenant_id), db.db_id, auth, admin))
 }
 
 /// Deletes one database descriptor and every dependent catalog row.
@@ -256,7 +265,7 @@ async fn cold_load_invalidation_case(case: u8) -> TestResult {
     .seed("ddl_inv_cold", "app_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|e| e.to_string())?;
-  let (org_id, db_id) = (org.org_id, db.db_id);
+  let (org_id, db_id) = (OrgId::new(org.tenant_id), db.db_id);
   assert!(
     !engine.db_loaded(org_id, db_id),
     "the seeded database stays cold"

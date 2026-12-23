@@ -4,17 +4,20 @@ use core::{
   cell::{Cell, RefCell},
   future::Future,
 };
-use std::{collections::VecDeque, rc::Rc, time::Instant};
+use std::{collections::VecDeque, rc::Rc};
 
-use anydb_base::{KeyspaceCodec, TSO_LOGICAL_BIT, Tso};
+use anydb_base::{TSO_LOGICAL_BIT, Tso};
 use anydb_cdc::{CdcChangeBatch, PipelineCfg};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_spi_kv::{
-  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
-  WriteCond, WriteItem,
+use anydb_pg_engine::{
+  Result as RuntimeResult,
+  cdc_feed::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
 };
-use anydb_runtime::{CdcFeedSpi, CdcOpen, Result as RuntimeResult, RuntimeCdcFeed};
-use anydb_runtime_mock::MockCdcFeed;
+use anydb_spi_kv::{
+  CommitRes, DeadlineMs, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
+  LockWaitPolicy, ScanStatus, WriteCond, WriteItem,
+};
+use anydb_spi_type::KeyspaceCodec;
 use hio_sync::Notify;
 use hlc_clock::HlcTs;
 
@@ -204,6 +207,20 @@ impl ProbeMetric {
   }
 
   fn record_scan(&self, range: &KeyRange, read_ts: Option<HlcTs>, pair_li: &[KvPair]) {
+    let bytes: usize = pair_li
+      .iter()
+      .map(|pair| pair.key.len().saturating_add(pair.val.len()))
+      .sum();
+    self.record_scan_stats(range, read_ts, pair_li.len(), bytes);
+  }
+
+  fn record_scan_stats(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    row_cnt: usize,
+    bytes: usize,
+  ) {
     let limit = u32::try_from(range.limit).unwrap_or(u32::MAX);
     self
       .scan_req_cnt
@@ -238,11 +255,7 @@ impl ProbeMetric {
     }
     self
       .scan_row_cnt
-      .set(self.scan_row_cnt.get().saturating_add(pair_li.len() as u64));
-    let bytes: usize = pair_li
-      .iter()
-      .map(|pair| pair.key.len().saturating_add(pair.val.len()))
-      .sum();
+      .set(self.scan_row_cnt.get().saturating_add(row_cnt as u64));
     self
       .read_byte_cnt
       .set(self.read_byte_cnt.get().saturating_add(bytes as u64));
@@ -283,8 +296,8 @@ impl ProbeStore {
   }
 }
 
-/// CDC feed wrapper opening [`MockCdcFeed`] over [`ProbeStore`].
-pub struct ProbeCdcFeed(MockCdcFeed);
+/// CDC feed wrapper opening [`BackgroundCdcFeed`] over [`ProbeStore`].
+pub struct ProbeCdcFeed(BackgroundCdcFeed);
 
 impl CdcFeedSpi for ProbeCdcFeed {
   async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
@@ -302,7 +315,7 @@ impl CdcOpen<ProbeStore> for ProbeCdcFeed {
     keyspace: &KeyspaceCodec,
     cfg: PipelineCfg,
   ) -> RuntimeResult<RuntimeCdcFeed<Self>> {
-    Ok(RuntimeCdcFeed::new(Self(MockCdcFeed::new(
+    Ok(RuntimeCdcFeed::new(Self(BackgroundCdcFeed::from_source(
       store.inner.clone(),
       keyspace.clone(),
       cfg,
@@ -325,7 +338,7 @@ impl KvTxn for ProbeTxn {
     self.assigned_ts
   }
 
-  async fn get(&self, key: &[u8], deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
     if self.metric.yield_each_call.get() {
       hio::yield_now().await;
     }
@@ -346,7 +359,7 @@ impl KvTxn for ProbeTxn {
   async fn batch_get(
     &self,
     key_li: &[&[u8]],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     if let Some(ProbeFault::GetErr(err)) = self
       .metric
@@ -369,7 +382,7 @@ impl KvTxn for ProbeTxn {
     Ok(out)
   }
 
-  async fn scan(&self, range: &KeyRange, deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
     if self.metric.yield_each_call.get() {
       hio::yield_now().await;
     }
@@ -387,6 +400,38 @@ impl KvTxn for ProbeTxn {
     let out = self.inner.scan(range, deadline).await?;
     self.metric.record_scan(range, Some(self.start_ts()), &out);
     Ok(out)
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    if self.metric.yield_each_call.get() {
+      hio::yield_now().await;
+    }
+    let gate = self.metric.scan_gate.borrow_mut().take();
+    if let Some((entered, resume)) = gate {
+      entered.notify_one();
+      resume.notified().await;
+    }
+    if let Some(ProbeFault::ScanErr(err)) = self
+      .metric
+      .pop_matching(|f| matches!(f, ProbeFault::ScanErr(_)))
+    {
+      return Err(err);
+    }
+    let before_len = out.len();
+    let before_byte = out.byte_len();
+    let status = self.inner.scan_into(range, out, deadline).await?;
+    self.metric.record_scan_stats(
+      range,
+      Some(self.start_ts()),
+      out.len().saturating_sub(before_len),
+      out.byte_len().saturating_sub(before_byte),
+    );
+    Ok(status)
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -447,7 +492,7 @@ impl KvTxn for ProbeTxn {
     key_li: &[&[u8]],
     mode: LockMode,
     wait: LockWaitPolicy,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<()> {
     self
       .metric
@@ -469,7 +514,7 @@ impl KvTxn for ProbeTxn {
     self.inner.unlock_keys(key_li)
   }
 
-  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     if self.metric.yield_each_call.get() {
       hio::yield_now().await;
     }
@@ -577,7 +622,7 @@ impl KvStore for ProbeStore {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     if let Some(ProbeFault::GetErr(err)) = self
       .metric
@@ -595,7 +640,7 @@ impl KvStore for ProbeStore {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     if let Some(ProbeFault::GetErr(err)) = self
       .metric
@@ -620,7 +665,7 @@ impl KvStore for ProbeStore {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     if self.metric.yield_each_call.get() {
       hio::yield_now().await;
@@ -641,7 +686,44 @@ impl KvStore for ProbeStore {
     Ok(out)
   }
 
-  async fn write_batch(&self, item_li: &[WriteItem], deadline: Option<Instant>) -> KvResult<HlcTs> {
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    if self.metric.yield_each_call.get() {
+      hio::yield_now().await;
+    }
+    let gate = self.metric.scan_gate.borrow_mut().take();
+    if let Some((entered, resume)) = gate {
+      entered.notify_one();
+      resume.notified().await;
+    }
+    if let Some(ProbeFault::ScanErr(err)) = self
+      .metric
+      .pop_matching(|f| matches!(f, ProbeFault::ScanErr(_)))
+    {
+      return Err(err);
+    }
+    let before_len = out.len();
+    let before_byte = out.byte_len();
+    let status = self.inner.scan_into(range, read_ts, out, deadline).await?;
+    self.metric.record_scan_stats(
+      range,
+      read_ts,
+      out.len().saturating_sub(before_len),
+      out.byte_len().saturating_sub(before_byte),
+    );
+    Ok(status)
+  }
+
+  async fn write_batch(
+    &self,
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
     if let Some(ProbeFault::CommitErr(err)) = self
       .metric
       .pop_matching(|f| matches!(f, ProbeFault::CommitErr(_)))
@@ -668,7 +750,7 @@ impl KvStore for ProbeStore {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     self
       .metric
@@ -677,7 +759,7 @@ impl KvStore for ProbeStore {
     self.inner.delete_range(start, end, deadline).await
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     if self.metric.yield_each_call.get() {
       hio::yield_now().await;
     }

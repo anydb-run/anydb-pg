@@ -10,7 +10,6 @@
 //! Lease timestamps use PD TSO physical milliseconds, so two stateless compute
 //! nodes agree on expiry without sharing a wall clock.
 
-use anydb_base::EngineKind;
 use anydb_catalog::repl_slot_key;
 use ihash::hash64;
 
@@ -351,8 +350,7 @@ pub fn service_id(
   creation_gen: u64,
 ) -> String {
   format!(
-    "anydb_ks{keyspace_id}_{}_o{org_id}_d{db_id}_slot_{slot_id}_gen_{creation_gen}",
-    EngineKind::Pg.as_str()
+    "anydb_ks{keyspace_id}_pg_o{org_id}_d{db_id}_slot_{slot_id}_gen_{creation_gen}",
   )
 }
 

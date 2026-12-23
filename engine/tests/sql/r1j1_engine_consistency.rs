@@ -7,7 +7,7 @@ use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -103,15 +103,15 @@ fn rehydrated_session_restores_the_effective_role() -> TestResult {
     let mut session = new_session(&engine).await?;
     run(&mut session, "CREATE ROLE bob LOGIN").await?;
     run(&mut session, "SET ROLE bob").await?;
-    assert_eq!(session.auth().role_name.as_str(), "bob");
+    assert_eq!(session.auth().principal_name.as_ref(), "bob");
     let delta = session.guc_delta();
     drop(session);
 
     let mut resumed = new_session(&engine).await?;
-    assert_eq!(resumed.auth().role_name.as_str(), "r1j1_user");
+    assert_eq!(resumed.auth().principal_name.as_ref(), "r1j1_user");
     resumed.restore_guc_delta(&delta).await.map_err(diag)?;
     assert_eq!(
-      resumed.auth().role_name.as_str(),
+      resumed.auth().principal_name.as_ref(),
       "bob",
       "the dehydrated session must restore the role through the membership check"
     );

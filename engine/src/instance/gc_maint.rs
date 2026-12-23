@@ -11,7 +11,7 @@ use anydb_pg_server::{
   Error as ServerError, Result as ServerResult,
   notify::{KvPair, NotifyLogStore, gc_expired_page, notify_bucket},
 };
-use anydb_runtime::{Error, Result};
+use crate::{Error, Result};
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use ihash::HashMap;
 

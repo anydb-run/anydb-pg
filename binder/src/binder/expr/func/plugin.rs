@@ -1,4 +1,7 @@
+use anydb_pg_sysview::{ANYDB_SCHEMA, CRON_SCHEMA, is_system_schema};
+
 use super::*;
+use crate::binder::to_base_ty;
 
 impl<C: CatalogView> Binder<'_, C> {
   #[inline(never)]
@@ -43,24 +46,26 @@ impl<C: CatalogView> Binder<'_, C> {
         },
       )));
     }
-    for (index, &target) in plugin_fn.arg_ty_li.iter().enumerate() {
+      for (index, &raw_target) in plugin_fn.arg_ty_li.iter().enumerate() {
+      let target = to_base_ty(raw_target);
       if let Some(expr) = arg_id_li.get_mut(index)
         && !is_any(target)
       {
         *expr = self.cast_expr(*expr, target, CastContext::Implicit)?;
       }
     }
+    let raw_ret_ty = to_base_ty(plugin_fn.ret_ty);
     let ret = if plugin_fn.out_col_li.len() > 1 {
       SqlType::Record
-    } else if plugin_fn.out_col_li.len() == 1 && plugin_fn.ret_ty != SqlType::Record {
-      plugin_fn.out_col_li[0].1
-    } else if is_any(plugin_fn.ret_ty) {
+    } else if plugin_fn.out_col_li.len() == 1 && raw_ret_ty != SqlType::Record {
+      to_base_ty(plugin_fn.out_col_li[0].ty)
+    } else if is_any(raw_ret_ty) {
       arg_id_li
         .first()
         .map(|expr| self.ty_of(*expr).sql_type)
         .unwrap_or(SqlType::Text)
     } else {
-      plugin_fn.ret_ty
+      raw_ret_ty
     };
     let nullable = arg_id_li.iter().any(|expr| self.ty_of(*expr).nullable);
     let start = self.plan.expr_arg_li.len();
@@ -96,7 +101,14 @@ impl<C: CatalogView> Binder<'_, C> {
     for entry in &self.ctx.search_path {
       let raw = entry.as_str();
       let candidate = if raw == "\"$user\"" || raw == "$user" {
-        self.ctx.user_name.as_str()
+        let user = self.ctx.user_name.as_str();
+        if is_system_schema(user)
+          || user.eq_ignore_ascii_case(ANYDB_SCHEMA)
+          || user.eq_ignore_ascii_case(CRON_SCHEMA)
+        {
+          continue;
+        }
+        user
       } else {
         raw
       };

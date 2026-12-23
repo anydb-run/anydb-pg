@@ -1,34 +1,27 @@
 //! Static PostgreSQL engine module registration.
 //!
-//! Every type below is a real protocol implementation: the org auth plane,
-//! the owned inbound applier, the `pgoutput` sink, and the wire server that
-//! drives the embedded session. The descriptor performs no dispatch at runtime,
-//! so `app/embed` can register the module without a single placeholder.
+//! Exposes [`PgModule`] for compile-time protocol server registration and
+//! dialect static table schema discovery (`database_ext`, table ID 22).
 
-use anydb_base::EngineKind;
-use anydb_engine_spi::EngineModuleSpi;
-use anydb_pg_repl::{PgOwnedReplSource, PgReplService, PgReplSink};
-use anydb_pg_server::PgHandler;
+use anydb_spi_proto::ServerModule;
+use anydb_spi_rel::TableSchema;
+use anydb_spi_type::EngineId;
 
-use crate::{
-  EmbedReplBackend, EmbedSqlSession, KvOpener, PgOrgAuth, cluster::EmbedClusterHook,
-  repl_sub::EmbedInboundSink,
-};
+use crate::database_ext::PG_STATIC_SCHEMA_LI;
 
 /// Statically registered PostgreSQL module.
-#[derive(Debug, Clone, Copy, Default)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct PgModule;
 
-impl EngineModuleSpi for PgModule {
-  const KIND: EngineKind = EngineKind::Pg;
-  type Auth = PgOrgAuth;
-  type ReplSource = PgOwnedReplSource<EmbedInboundSink>;
-  type ReplSink = PgReplSink<EmbedReplBackend>;
-  type Server = PgHandler<
-    EmbedSqlSession,
-    PgReplService<EmbedReplBackend>,
-    PgOrgAuth,
-    EmbedClusterHook,
-    KvOpener,
-  >;
+impl ServerModule for PgModule {
+  const ENGINE: EngineId = EngineId::PG;
+  const NAME: &'static str = "pg";
+  const CONF_KEY: &'static str = "pg";
+  const DEFAULT_PORT: u16 = 5432;
+  type ProtocolServer = ();
+
+  #[inline]
+  fn static_schema_li(&self) -> &'static [TableSchema] {
+    PG_STATIC_SCHEMA_LI
+  }
 }

@@ -3,15 +3,17 @@
 
 use core::ops::Range;
 
-use anydb_base::{ColId, OwnedDatum};
+use anydb_base::{ColId, DatabaseId, OwnedDatum};
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_index::{compile_expr, encode_expr_with_params, remap_expr_slots};
-use anydb_spi_kv::KvStore;
 use anydb_plan::{BoundValue, PlanNode, Slot};
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::CapMask;
 use anydb_sql_dialect::PgDialect;
 use hipstr::{LocalHipByt, LocalHipStr};
 
 use super::prelude::*;
+use crate::engine::OrgId;
 
 /// Compiles one index expression or predicate into its binary payload.
 ///
@@ -30,7 +32,11 @@ pub(super) fn compile_index_expr_bytes<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .schema_by_id(auth.org_id, auth.db_id, table.schema_id)
+    .schema_by_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      table.schema_id,
+    )
     .map_or_else(|| String::from("public"), |schema| schema.name.to_string());
   let sql = format!(
     "SELECT ({expr_sql}) FROM {}.{}",
@@ -38,16 +44,16 @@ pub(super) fn compile_index_expr_bytes<B: KvStore + Clone + 'static>(
     anydb_gen::quote_ident::<PgDialect>(table.name.as_str())
   );
   let bind_ctx = BindContext::new(
-    auth.org_id,
-    auth.db_id,
-    auth.db_name.as_str(),
-    auth.role_name.as_str(),
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    auth.db_name.as_ref(),
+    auth.principal_name.as_ref(),
   );
   let role = RoleContext {
-    role_id: auth.role_id,
+    role_id: RoleId::new(auth.principal_id.get()),
     is_superuser: true,
     bypass_rls: true,
-    scope: auth.scope,
+    cap_mask: CapMask::ALL,
   };
   let plan = bind_sql(catalog, bind_ctx, role, &sql).ok()?;
   let PlanNode::Project { input, item_li } = plan.node(plan.root())? else {

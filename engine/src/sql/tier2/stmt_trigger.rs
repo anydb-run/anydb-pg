@@ -1,6 +1,9 @@
 //! Statement-level trigger firing of one embedded session.
 
+use anydb_base::DatabaseId;
+
 use super::*;
+use crate::engine::OrgId;
 
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Fires statement triggers of `event` and `timing` against a live session transaction.
@@ -58,9 +61,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       Ok(cnt) => cnt,
       Err(err) => {
         if host.ddl_changed.get() {
-          self
-            .engine
-            .bump_catalog_epoch(self.identity.auth.org_id, self.identity.auth.db_id, None);
+          self.engine.bump_catalog_epoch(
+            OrgId::new(self.identity.auth.tenant_id.get()),
+            DatabaseId::new(self.identity.auth.db_id.get()),
+            None,
+          );
           self.plan.cached_catalog = None;
         }
         if !explicit {
@@ -89,8 +94,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         let committed = self.txn.notify_buf.commit();
         self.engine.tier2.deliver_from(
           u32::try_from(self.backend_pid()).unwrap_or(0),
-          self.identity.auth.org_id,
-          self.identity.auth.db_id,
+          OrgId::new(self.identity.auth.tenant_id.get()),
+          DatabaseId::new(self.identity.auth.db_id.get()),
           &committed,
         );
       }

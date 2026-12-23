@@ -4,26 +4,24 @@
 //! an increment, and through two concurrent sessions to prove a merged table
 //! ACL record keeps every grantee.
 
-use crate::support::SimEngine as _;
 use core::{cell::Cell, future::Future};
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::Catalog;
 use anydb_mock_kv::spi::ScopedMemKvStore;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, Error, PgOrgAuth};
 use anydb_spi_kv::{
-  CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
-  WriteCond, WriteItem,
+  CommitRes, DeadlineMs, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
+  LockWaitPolicy, ScanStatus, WriteCond, WriteItem,
 };
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
-use anydb_runtime::{AnyDbConfig, Error};
 use hio::{MockRuntime, join};
 use hlc_clock::HlcTs;
 
 use super::login;
 use crate::{
   pl_sql::{exec_all, exec_err},
-  support::mock_engine,
+  support::{SimEngine as _, mock_engine},
 };
 
 #[derive(Clone)]
@@ -45,7 +43,7 @@ impl KvTxn for ConflictOnceTxn {
   fn get(
     &self,
     key: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
     self.inner.get(key, deadline)
   }
@@ -53,7 +51,7 @@ impl KvTxn for ConflictOnceTxn {
   fn batch_get(
     &self,
     key_li: &[&[u8]],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
     self.inner.batch_get(key_li, deadline)
   }
@@ -61,9 +59,18 @@ impl KvTxn for ConflictOnceTxn {
   fn scan(
     &self,
     range: &KeyRange,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Vec<KvPair>>> {
     self.inner.scan(range, deadline)
+  }
+
+  fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = KvResult<ScanStatus>> {
+    self.inner.scan_into(range, out, deadline)
   }
 
   fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
@@ -87,7 +94,7 @@ impl KvTxn for ConflictOnceTxn {
     key_li: &[&[u8]],
     mode: LockMode,
     wait: LockWaitPolicy,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<()>> {
     self.inner.lock_keys(key_li, mode, wait, deadline)
   }
@@ -96,7 +103,7 @@ impl KvTxn for ConflictOnceTxn {
     self.inner.unlock_keys(key_li)
   }
 
-  async fn commit(self, deadline: Option<Instant>) -> KvResult<CommitRes> {
+  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     if self.fail_commit.replace(false) {
       let _ = self.inner.rollback().await;
       return Err(KvErr::Conflict);
@@ -120,7 +127,7 @@ impl KvStore for ConflictOnceStore {
     &self,
     key: &[u8],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
     self.inner.get(key, read_ts, deadline)
   }
@@ -129,7 +136,7 @@ impl KvStore for ConflictOnceStore {
     &self,
     key_li: &[&[u8]],
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Vec<Option<Vec<u8>>>>> {
     self.inner.batch_get(key_li, read_ts, deadline)
   }
@@ -138,15 +145,25 @@ impl KvStore for ConflictOnceStore {
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Vec<KvPair>>> {
     self.inner.scan(range, read_ts, deadline)
+  }
+
+  fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = KvResult<ScanStatus>> {
+    self.inner.scan_into(range, read_ts, out, deadline)
   }
 
   fn write_batch(
     &self,
     item_li: &[WriteItem],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<HlcTs>> {
     self.inner.write_batch(item_li, deadline)
   }
@@ -155,12 +172,12 @@ impl KvStore for ConflictOnceStore {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<u64>> {
     self.inner.delete_range(start, end, deadline)
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     Ok(ConflictOnceTxn {
       inner: self.inner.begin(deadline).await?,
       fail_commit: Rc::clone(&self.fail_commit),
@@ -278,9 +295,9 @@ fn concurrent_grants_keep_every_grantee_in_one_table_record() -> TestResult {
     b?;
 
     // A cold reload rebuilds both grants from the single merged record.
-    engine.mark_db_stale(org.org_id, db.db_id, 0, None);
+    engine.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
     engine
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?;
     // `GRANT` enabled strict ACL enforcement, so each grantee keeps exactly
@@ -370,7 +387,7 @@ fn concurrent_same_role_grants_compose_both_privileges() -> TestResult {
     left?;
     right?;
 
-    reload(engine_a.as_ref(), org.org_id, db.db_id).await?;
+    reload(engine_a.as_ref(), OrgId::new(org.tenant_id), db.db_id).await?;
     let shared_id = login(&auth_a, ORG, "shared_r", "main_db").await?;
     let mut shared = EmbedSqlSession::new(Rc::clone(&engine_a), shared_id);
     exec_all(&mut shared, "SELECT * FROM share_t").await?;
@@ -419,7 +436,7 @@ fn concurrent_grant_and_revoke_keep_the_surviving_bits() -> TestResult {
     left?;
     right?;
 
-    reload(engine_a.as_ref(), org.org_id, db.db_id).await?;
+    reload(engine_a.as_ref(), OrgId::new(org.tenant_id), db.db_id).await?;
     let rw_id = login(&auth_a, ORG, "rw_r", "main_db").await?;
     let mut rw = EmbedSqlSession::new(Rc::clone(&engine_a), rw_id);
     exec_all(&mut rw, "INSERT INTO rw_t VALUES (1)").await?;

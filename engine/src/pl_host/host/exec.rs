@@ -1,6 +1,9 @@
 //! SQL preparation, plan execution and utility statement dispatch.
 
+use anydb_base::DatabaseId;
+
 use super::{spi::is_set_constraints_sql, *};
+use crate::engine::{OrgId, RoleId};
 
 impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   /// Binds one SQL statement, caching the compiled plan by text.
@@ -117,7 +120,10 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   async fn ensure_live_catalog(&self) -> PlResult<()> {
     let (org_id, db_id) = {
       let auth = self.auth.borrow();
-      (auth.org_id, auth.db_id)
+      (
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+      )
     };
     let cold = self
       .engine
@@ -175,7 +181,10 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
         let after_trigger = Rc::clone(&host.after_trigger);
         let (org_id, db_id) = {
           let auth = host.auth.borrow();
-          (auth.org_id, auth.db_id)
+          (
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+          )
         };
         let budget = host.budget;
         let abort = host.abort.clone();
@@ -245,7 +254,11 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   fn reload_catalog(&self) -> PgResult<Rc<EmbedCatalog>> {
     let (org_id, db_id, role_id) = {
       let auth = self.auth.borrow();
-      (auth.org_id, auth.db_id, auth.role_id)
+      (
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        RoleId::new(auth.principal_id.get()),
+      )
     };
     let db = self
       .engine

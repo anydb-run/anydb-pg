@@ -1,21 +1,22 @@
 //! Autocommit point-update fast path overlapping snapshot setup and leader read.
 
 use core::cell::Cell;
+use std::time::Instant;
 
-use anydb_base::UserId;
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 use anydb_store::{IsolationLevel, SqlTxnCfg};
 use anydb_tuple::RowKeyAad;
 use hio_sync::AbortToken;
 
 use super::{
+  super::{AutocommitSelectCtx, *},
   FastFence, PointUpdateFastPlan, PointUpdateOutcome, UpdateExecCtx, build_slot, check_abort,
   execute_update_pessimistic, finish_optimistic_update, is_fast_update_kv_retryable,
   plan::{apply_assignments, mark_non_finite_numeric_if_needed},
 };
-use super::super::{AutocommitSelectCtx, *};
 use crate::{
-  engine::{PRIV_SELECT, PRIV_UPDATE, PendingKvStore},
+  engine::{OrgId, PRIV_SELECT, PRIV_UPDATE, PendingKvStore},
   sql::diag::store_error_diag,
 };
 
@@ -121,7 +122,11 @@ pub(crate) async fn execute_point_update_autocommit<B: KvStore + Clone + 'static
   let backend = ctx.engine.kv_backend();
   let keyspace_id = ctx.engine.store.keyspace.id();
   let raw = match backend
-    .get(&key, None, ctx.budget.effective_deadline())
+    .get(
+      &key,
+      None,
+      ctx.budget.effective_deadline_ms(Instant::now()),
+    )
     .await
   {
     Ok(Some(raw)) => raw,
@@ -154,14 +159,16 @@ pub(crate) async fn execute_point_update_autocommit<B: KvStore + Clone + 'static
     .with_isolation(IsolationLevel::ReadCommitted)
     .with_lock_wait_ms(ctx.lock_timeout_ms)
     .with_rc_check_ts(ctx.engine.runtime.enable_rc_check_ts)
-    .with_owner(ctx.auth.user_id.map(UserId::get));
+    .with_owner(Some(ctx.auth.principal_id.get()));
   let mut txn = SqlTxn::begin(ctx.engine.backend.clone(), cfg)
     .await
     .map_err(store_error_diag)?;
   ctx.engine.attach_schema_validator(&mut txn);
-  ctx
-    .engine
-    .attach_txid_allocator(&mut txn, ctx.auth.org_id, ctx.auth.db_id);
+  ctx.engine.attach_txid_allocator(
+    &mut txn,
+    OrgId::new(ctx.auth.tenant_id.get()),
+    DatabaseId::new(ctx.auth.db_id.get()),
+  );
   txn.set_budget(ctx.budget);
   txn.set_lock_wait_ms(ctx.lock_timeout_ms);
   if fence.armed

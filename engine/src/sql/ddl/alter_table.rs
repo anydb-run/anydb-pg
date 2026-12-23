@@ -2,9 +2,8 @@
 
 use core::slice;
 
-use anydb_base::tso_physical_ms;
+use anydb_base::{DatabaseId, tso_physical_ms};
 use anydb_ddl::{DdlCall, HnswBuildCall, HnswBuildTarget, IndexBuildReq};
-use anydb_spi_kv::KvStore;
 use anydb_partition::{
   Error as PartError, PartBound, PartValue, PartitionDirectory, PartitionHost,
 };
@@ -12,6 +11,7 @@ use anydb_pg_err::{
   SQLSTATE_ACTIVE_SQL_TRANSACTION, SQLSTATE_CHECK_VIOLATION, SQLSTATE_NOT_NULL_VIOLATION,
 };
 use anydb_pg_parser::{AlterAction, AlterActionDetail, RlsToggle, parse};
+use anydb_spi_kv::KvStore;
 use anydb_trigger::RowImage;
 
 use super::{
@@ -42,6 +42,7 @@ use super::{
   storage::drop_owned_sequence_li,
 };
 use crate::{
+  engine::OrgId,
   sql::dml_host::{pl_diag_err, require_persistable_column_type, scan::scan_table_all},
   tier2::{GinDocAllocator, datum_to_part_value},
 };
@@ -112,7 +113,12 @@ pub(super) async fn exec_alter_table<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .table_in(auth.org_id, auth.db_id, schema_id, name)
+        .table_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          name,
+        )
         .is_some()
     });
   if resolved_table.is_none() && all_trigger_state {
@@ -205,11 +211,17 @@ pub(super) async fn exec_alter_table<B: KvStore + Clone + 'static>(
   let (schema_lookup, enum_lookup) = {
     let dir = engine.catalog.dir.borrow();
     let schema_lookup: Vec<(String, SchemaId)> = dir
-      .schema_li(auth.org_id, auth.db_id)
+      .schema_li(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+      )
       .map(|schema| (schema.name.as_str().to_owned(), schema.schema_id))
       .collect();
     let enum_lookup: Vec<(SchemaId, String, u32)> = dir
-      .enum_li(auth.org_id, auth.db_id)
+      .enum_li(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+      )
       .map(|item| (item.schema_id, item.name.as_str().to_owned(), item.pg_oid))
       .collect();
     (schema_lookup, enum_lookup)
@@ -226,7 +238,7 @@ pub(super) async fn exec_alter_table<B: KvStore + Clone + 'static>(
       let mut found = None;
       for entry in search_li {
         let candidate = if entry == "$user" {
-          auth.role_name.as_str()
+          auth.principal_name.as_ref()
         } else {
           entry.as_str()
         };
@@ -252,7 +264,12 @@ pub(super) async fn exec_alter_table<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .table_in(auth.org_id, auth.db_id, schema_id, &table_name)
+    .table_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+      &table_name,
+    )
     .cloned()
     .ok_or_else(|| {
       PgDiag::new(
@@ -292,7 +309,48 @@ pub(super) async fn exec_alter_table<B: KvStore + Clone + 'static>(
         prepared_add_li.push(None);
         continue;
       };
+      if action.kind == AlterActionKind::DropColumn {
+        let drop_name = node_list_name(arena, action.name).unwrap_or_default();
+        if !drop_name.is_empty() {
+          pre_names.retain(|existing| !existing.eq_ignore_ascii_case(&drop_name));
+        }
+        prepared_add_li.push(None);
+        continue;
+      }
       if action.kind != AlterActionKind::AddColumn {
+        match action.kind {
+          AlterActionKind::RowLevelSecurity
+          | AlterActionKind::AlterColumn
+          | AlterActionKind::DropConstraint
+          | AlterActionKind::Owner
+          | AlterActionKind::AttachPartition
+          | AlterActionKind::DetachPartition
+          | AlterActionKind::AddConstraint
+          | AlterActionKind::ValidateConstraint => {}
+          AlterActionKind::Rename => {
+            let text = action.span.slice(sql);
+            if rename_column_target(text).is_none() {
+              return Err(pg_error(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                "unsupported RENAME clause",
+              ));
+            }
+          }
+          AlterActionKind::TriggerState => {
+            if !matches!(action.detail, AlterActionDetail::TriggerState { .. }) {
+              return Err(pg_error(
+                SQLSTATE_FEATURE_NOT_SUPPORTED,
+                format!("unsupported ALTER TABLE action: {}", action.span.slice(sql).trim()),
+              ));
+            }
+          }
+          _ => {
+            return Err(pg_error(
+              SQLSTATE_FEATURE_NOT_SUPPORTED,
+              format!("unsupported ALTER TABLE action: {}", action.span.slice(sql).trim()),
+            ));
+          }
+        }
         prepared_add_li.push(None);
         continue;
       }
@@ -403,9 +461,11 @@ pub(super) async fn exec_alter_table<B: KvStore + Clone + 'static>(
     }
     if dirty || !rollback.staged_add_job_li.is_empty() {
       let tid = embed.meta.table_id.get();
-      let part_entry = engine
-        .tier2
-        .part_snapshot_for_table(auth.org_id, auth.db_id, tid);
+      let part_entry = engine.tier2.part_snapshot_for_table(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        tid,
+      );
       let ext_li = catalog_store::encode_table_ext(
         embed.identity_col,
         &embed.fk_li,
@@ -444,8 +504,8 @@ pub(super) async fn exec_alter_table<B: KvStore + Clone + 'static>(
     }
   }
   engine.catalog.dir.borrow_mut().insert_table(
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     embed.meta.name.to_string(),
     embed,
   );

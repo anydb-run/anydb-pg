@@ -4,7 +4,7 @@ use std::error;
 
 use anydb_base::OidMap;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use handle::{cell, run};
 use hio::MockRuntime;
 

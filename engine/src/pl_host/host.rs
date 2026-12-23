@@ -6,11 +6,9 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{OwnedDatum, TableId, TimeoutBudget};
+use anydb_base::{OwnedDatum, RoleId, TableId, TimeoutBudget};
 use anydb_catalog::TableMeta;
-use anydb_engine_spi::SessionIdentity;
 use anydb_expr::EvalEffect;
-use anydb_spi_kv::KvStore;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_err::SQLSTATE_UNDEFINED_DATABASE;
 use anydb_pg_parser::{Stmt as PgStmt, parse as parse_pg};
@@ -18,6 +16,8 @@ use anydb_pg_plpgsql::{Error as PlError, NoticeLevel, Result as PlResult};
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_pg_sysview::{GucWrite, SequenceState};
 use anydb_plan::{BindContext, PlanIr, RoleContext, StmtKind, TableSnapshot};
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::{CapMask, SessionIdentity};
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::{Diagnostic, HostOp, Result as VmResult, RoutineHostSpi};
 use anydb_store::{IsolationLevel, SqlTxn};
@@ -155,6 +155,7 @@ impl<B: KvStore + Clone + 'static> OwnedBridge<B> {
       login_role_name: &self.login_role_name,
       bypass_rls: self.bypass_rls,
       txn: Rc::clone(&self.txn),
+      static_rel_txn: None,
       overlay_empty: self.overlay_empty,
       // A routine inherits the caller's transaction state, so an HNSW write
       // nested through a function or trigger is rejected in an explicit block.
@@ -249,10 +250,14 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   pub(crate) fn new(req: HostReq<B>) -> Self {
     let bind_ctx = bind_context(&req.auth, &req.guc);
     let role_ctx = RoleContext {
-      role_id: req.auth.role_id,
+      role_id: RoleId::new(req.auth.principal_id.get()),
       is_superuser: req.auth.is_superuser,
       bypass_rls: req.bypass_rls,
-      scope: req.auth.scope,
+      cap_mask: if req.auth.is_superuser {
+        CapMask::ALL
+      } else {
+        CapMask::from_raw(0)
+      },
     };
     let row_eval = EmbedRowEval::new(RowEvalHost {
       engine: Rc::clone(&req.engine),
@@ -327,10 +332,14 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     let guc = self.guc.borrow().clone();
     *self.bind_ctx.borrow_mut() = bind_context(auth, &guc);
     self.role_ctx.set(RoleContext {
-      role_id: auth.role_id,
+      role_id: RoleId::new(auth.principal_id.get()),
       is_superuser: auth.is_superuser,
       bypass_rls,
-      scope: auth.scope,
+      cap_mask: if auth.is_superuser {
+        CapMask::ALL
+      } else {
+        CapMask::from_raw(0)
+      },
     });
     let catalog = Rc::clone(&self.catalog.borrow());
     let listening_channel_li = self.listening_channel_li.borrow().clone();

@@ -5,9 +5,8 @@ use std::rc::Rc;
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutCeiling};
 use anydb_catalog::{AUTOID_KIND_COLUMN, autoid_org_end, autoid_org_prefix, parse_autoid_key};
 use anydb_mock_kv::spi::ScopedMemKvStore;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use pl_sql::exec_all;
 
@@ -23,7 +22,11 @@ async fn autoid_col_li(
   let kv = engine.kv_backend();
   let pair_li = kv
     .scan(
-      &KeyRange::forward(autoid_org_prefix(org_id.get()), autoid_org_end(org_id.get()), 4_096),
+      &KeyRange::forward(
+        autoid_org_prefix(org_id.get()),
+        autoid_org_end(org_id.get()),
+        4_096,
+      ),
       None,
       None,
     )
@@ -90,12 +93,21 @@ fn drop_table_purges_column_and_owned_sequence_row() -> TestResult {
        SELECT nextval('own_seq');",
     )
     .await?;
-    let (table_key, own_oid) =
-      table_sequence_id(&engine, org.org_id, db.db_id, "drop_t", "own_seq")?;
-    assert!(!autoid_col_li(&engine, org.org_id).await?.is_empty());
+    let (table_key, own_oid) = table_sequence_id(
+      &engine,
+      OrgId::new(org.tenant_id),
+      db.db_id,
+      "drop_t",
+      "own_seq",
+    )?;
+    assert!(
+      !autoid_col_li(&engine, OrgId::new(org.tenant_id))
+        .await?
+        .is_empty()
+    );
 
     exec_all(&mut sess, "DROP TABLE drop_t").await?;
-    let col_li = autoid_col_li(&engine, org.org_id).await?;
+    let col_li = autoid_col_li(&engine, OrgId::new(org.tenant_id)).await?;
     assert!(
       !col_li.iter().any(|(obj_id, _)| *obj_id == table_key),
       "the dropped table kept its column watermark rows: {col_li:?}"
@@ -133,11 +145,16 @@ fn drop_column_purges_the_owned_column_row() -> TestResult {
        INSERT INTO drop_c (v) VALUES (1), (2);",
     )
     .await?;
-    let (table_key, _) =
-      table_sequence_id(&engine, org.org_id, db.db_id, "drop_c", "drop_c_id_seq")?;
+    let (table_key, _) = table_sequence_id(
+      &engine,
+      OrgId::new(org.tenant_id),
+      db.db_id,
+      "drop_c",
+      "drop_c_id_seq",
+    )?;
 
     exec_all(&mut sess, "ALTER TABLE drop_c DROP COLUMN id").await?;
-    let col_li = autoid_col_li(&engine, org.org_id).await?;
+    let col_li = autoid_col_li(&engine, OrgId::new(org.tenant_id)).await?;
     assert!(
       !col_li.iter().any(|(obj_id, _)| *obj_id == table_key),
       "the dropped column kept its durable row: {col_li:?}"
@@ -173,15 +190,21 @@ fn drop_sequence_cascade_purges_the_independent_row() -> TestResult {
        SELECT nextval('ind_seq');",
     )
     .await?;
-    let (_, ind_oid) = table_sequence_id(&engine, org.org_id, db.db_id, "drop_s", "ind_seq")?;
+    let (_, ind_oid) = table_sequence_id(
+      &engine,
+      OrgId::new(org.tenant_id),
+      db.db_id,
+      "drop_s",
+      "ind_seq",
+    )?;
     assert!(
-      autoid_col_li(&engine, org.org_id)
+      autoid_col_li(&engine, OrgId::new(org.tenant_id))
         .await?
         .contains(&(0, ind_oid))
     );
 
     exec_all(&mut sess, "DROP SEQUENCE ind_seq CASCADE").await?;
-    let col_li = autoid_col_li(&engine, org.org_id).await?;
+    let col_li = autoid_col_li(&engine, OrgId::new(org.tenant_id)).await?;
     assert!(
       !col_li.contains(&(0, ind_oid)),
       "DROP SEQUENCE CASCADE kept the durable row: {col_li:?}"

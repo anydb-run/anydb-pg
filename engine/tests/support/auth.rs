@@ -1,7 +1,7 @@
-use anydb_base::{EngineKind, TimeoutBudget};
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_spi_kv::KvStore;
 use anydb_pg_engine::PgOrgAuth;
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_spi_type::EngineId;
 use hio_sync::AbortSource;
 
 pub(super) async fn login<B: KvStore + Clone + 'static>(
@@ -12,16 +12,16 @@ pub(super) async fn login<B: KvStore + Clone + 'static>(
 ) -> Result<SessionIdentity, String> {
   let abort = AbortSource::new();
   let req = EngineLoginReq {
-    engine: EngineKind::Pg,
-    role_name: role,
+    engine_id: EngineId::PG,
+    principal_name: role,
     database_name: db,
-    org_hint: Some(org),
+    tenant_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_org: Some(org),
+    default_tenant: Some(org),
   };
   auth
-    .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
+    .resolve_auth(&req, None, &abort.token())
     .await
     .map(|lookup| lookup.identity)
     .map_err(|err| format!("{err:?}"))

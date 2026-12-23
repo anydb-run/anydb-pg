@@ -2,9 +2,10 @@
 
 use core::str::from_utf8;
 
+use anydb_base::{DatabaseId, KeyRange};
 use anydb_exec::delete_stats_table;
-use anydb_spi_kv::KvStore;
 use anydb_pg_sysview::SetvalRequest;
+use anydb_spi_kv::KvStore;
 
 use super::super::{
   context::{DdlCtx, node_id_part_li, resolve_object_schema},
@@ -12,7 +13,7 @@ use super::super::{
 };
 use crate::{
   auth::role_member_pair_li,
-  engine::PRIV_TRUNCATE,
+  engine::{OrgId, PRIV_TRUNCATE},
   sql::{exec_bridge::check_one_table_priv, util::unix_now_ms},
   tier2::{HioSpill, StmtTriggerReq},
 };
@@ -73,11 +74,11 @@ async fn prune_truncate_markers<B: KvStore + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let prefix = anydb_catalog::repl_snapshot_key(
-    auth.org_id.get(),
+    auth.tenant_id.get(),
     auth.db_id.get(),
     &format!("{TRUNCATE_MARKER_PREFIX}{table_id}:"),
   );
-  let (begin, end) = anydb_base::KeyRange::prefix_range(&prefix).to_kv_bounds();
+  let (begin, end) = KeyRange::prefix_range(&prefix).to_kv_bounds();
   let ts = engine.store.tso.tso().await.map_err(store_diag)?;
   let mut cursor = begin;
   let mut stale_li = Vec::new();
@@ -140,7 +141,11 @@ fn schema_name_of<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .schema_by_id(auth.org_id, auth.db_id, schema_id)
+    .schema_by_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+    )
     .map_or_else(String::new, |schema| schema.name.to_string())
 }
 
@@ -187,9 +192,11 @@ fn add_truncate_tree<B: KvStore + Clone + 'static>(
   let mut work_li = vec![(root, only)];
   let mut visited = HashSet::default();
   while let Some((meta, only)) = work_li.pop() {
-    let partitioned = engine
-      .tier2
-      .is_partitioned(auth.org_id, auth.db_id, meta.table_id);
+    let partitioned = engine.tier2.is_partitioned(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      meta.table_id,
+    );
     if partitioned && only {
       return Err(Box::new(
         PgDiag::new(
@@ -221,16 +228,22 @@ fn add_truncate_tree<B: KvStore + Clone + 'static>(
     if parent_has_ext {
       push_exec_meta(exec_li, meta.clone());
     }
-    let route_li = engine
-      .tier2
-      .partition_child_li(auth.org_id, auth.db_id, meta.table_id);
+    let route_li = engine.tier2.partition_child_li(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      meta.table_id,
+    );
     let child_li = {
       let dir = engine.catalog.dir.borrow();
       route_li
         .iter()
         .filter_map(|route| {
           dir
-            .table_by_id(auth.org_id, auth.db_id, TableId::new(route.table_id))
+            .table_by_id(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              TableId::new(route.table_id),
+            )
             .map(|child| child.meta.clone())
         })
         .collect::<Vec<_>>()
@@ -267,7 +280,10 @@ fn incoming_fk_ref_li<B: KvStore + Clone + 'static>(
   let dir = engine.catalog.dir.borrow();
   let mut out = Vec::new();
   let mut seen_child = HashSet::default();
-  for (_, child) in dir.table_li(auth.org_id, auth.db_id) {
+  for (_, child) in dir.table_li(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+  ) {
     if child.fk_li.is_empty()
       || target_li
         .iter()
@@ -286,7 +302,11 @@ fn incoming_fk_ref_li<B: KvStore + Clone + 'static>(
       continue;
     }
     let child_schema_name = dir
-      .schema_by_id(auth.org_id, auth.db_id, child.meta.schema_id)
+      .schema_by_id(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        child.meta.schema_id,
+      )
       .map_or_else(String::new, |schema| schema.name.to_string());
     out.push(IncomingFkRef {
       parent_name: target.meta.name.to_string(),
@@ -349,10 +369,20 @@ pub(crate) async fn exec_truncate<B: KvStore + Clone + 'static>(
     let resolved = resolve_object_schema(engine, auth, &part_li, search_li, |schema_id, name| {
       let dir = engine.catalog.dir.borrow();
       dir
-        .table_in(auth.org_id, auth.db_id, schema_id, name)
+        .table_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          name,
+        )
         .is_some()
         || dir
-          .view_in(auth.org_id, auth.db_id, schema_id, name)
+          .view_in(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            schema_id,
+            name,
+          )
           .is_some()
     });
     let Some((schema_id, name)) = resolved else {
@@ -364,7 +394,12 @@ pub(crate) async fn exec_truncate<B: KvStore + Clone + 'static>(
     let meta = {
       let dir = engine.catalog.dir.borrow();
       dir
-        .table_in(auth.org_id, auth.db_id, schema_id, &name)
+        .table_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          &name,
+        )
         .map(|entry| entry.meta.clone())
     };
     let Some(meta) = meta else {
@@ -382,7 +417,7 @@ pub(crate) async fn exec_truncate<B: KvStore + Clone + 'static>(
     add_truncate_tree(engine, auth, meta, only, &mut target_li, &mut exec_li)?;
   }
   let snapshot = engine
-    .org_snapshot(auth.org_id, budget)
+    .org_snapshot(OrgId::new(auth.tenant_id.get()), budget)
     .await
     .map_err(engine_diag)?;
   let role_member_li = role_member_pair_li(&snapshot).to_vec();
@@ -449,7 +484,7 @@ pub(crate) async fn exec_truncate<B: KvStore + Clone + 'static>(
     // Publish the versioned truncate flags before the descriptor swap so a
     // publisher observing the new table version never races the marker write.
     let marker_key = truncate_marker_key(
-      auth.org_id.get(),
+      auth.tenant_id.get(),
       auth.db_id.get(),
       meta.table_id.get(),
       expected_version,
@@ -466,7 +501,7 @@ pub(crate) async fn exec_truncate<B: KvStore + Clone + 'static>(
       .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
     if outcome.table_version != expected_version {
       let actual_key = truncate_marker_key(
-        auth.org_id.get(),
+        auth.tenant_id.get(),
         auth.db_id.get(),
         meta.table_id.get(),
         outcome.table_version,
@@ -508,25 +543,26 @@ pub(crate) async fn exec_truncate<B: KvStore + Clone + 'static>(
     // retired physical identity and evict any local cached generation.
     delete_stats_table(
       &engine.catalog.kv,
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       old_meta.phys_table_id,
       budget,
     )
     .await
     .map_err(store_diag)?;
-    engine
-      .catalog
-      .stats_cache
-      .evict_phys_table(auth.org_id, auth.db_id, old_meta.phys_table_id);
+    engine.catalog.stats_cache.evict_phys_table(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      old_meta.phys_table_id,
+    );
     let mut next_meta = meta;
     next_meta.table_version = outcome.table_version;
     if let Some(new_phys) = outcome.new_phys_table_id {
       next_meta.phys_table_id = new_phys;
     }
     engine.catalog.kv.cache().remove(TableKey::new(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       next_meta.schema_id,
       next_meta.table_id,
     ));
@@ -536,7 +572,7 @@ pub(crate) async fn exec_truncate<B: KvStore + Clone + 'static>(
       .borrow_mut()
       .remove(&next_meta.table_id);
     engine.catalog.auto_id.0.invalidate_table(
-      auth.org_id.get(),
+      auth.tenant_id.get(),
       auth.db_id.get(),
       next_meta.table_id.get(),
     );
@@ -544,8 +580,8 @@ pub(crate) async fn exec_truncate<B: KvStore + Clone + 'static>(
     rebind_ext_after_truncate(engine, auth, &next_meta)?;
 
     if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       next_meta.schema_id,
       next_meta.name.as_str(),
     ) {
@@ -562,7 +598,7 @@ pub(crate) async fn exec_truncate<B: KvStore + Clone + 'static>(
         .await
         .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
       engine.catalog.auto_id.0.invalidate_table(
-        auth.org_id.get(),
+        auth.tenant_id.get(),
         auth.db_id.get(),
         meta.table_id.get(),
       );
@@ -573,7 +609,10 @@ pub(crate) async fn exec_truncate<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .sequence_li(auth.org_id, auth.db_id)
+        .sequence_li(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+        )
         .filter(|entry| {
           entry
             .owned_by
@@ -598,8 +637,8 @@ pub(crate) async fn exec_truncate<B: KvStore + Clone + 'static>(
       engine
         .reset_sequence(
           &SetvalRequest {
-            org_id: auth.org_id,
-            db_id: auth.db_id,
+            org_id: OrgId::new(auth.tenant_id.get()),
+            db_id: DatabaseId::new(auth.db_id.get()),
             schema_id,
             name: seq_name,
             value: min_val,
@@ -668,7 +707,11 @@ pub(crate) fn rebind_ext_after_truncate<B: KvStore + Clone + 'static>(
   let tid = meta.table_id.get();
   if engine
     .tier2
-    .parent_of_child(auth.org_id, auth.db_id, meta.table_id)
+    .parent_of_child(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      meta.table_id,
+    )
     .is_some()
   {
     // A partition child only owns transient aliases pointing at the parent
@@ -687,8 +730,8 @@ pub(crate) fn rebind_ext_after_truncate<B: KvStore + Clone + 'static>(
   // payload. Re-encoding the same payload through a second CAS would only bump
   // the version again, so the cache invalidation below is all that remains.
   engine.catalog.kv.cache().remove(TableKey::new(
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     meta.schema_id,
     meta.table_id,
   ));
@@ -719,8 +762,8 @@ pub(crate) fn rebind_ext_after_truncate<B: KvStore + Clone + 'static>(
     let index = KvHnswIndex::new(HnswGraphConn::new(backend), kv_spec, hnsw.metric, 4096)
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     engine.tier2.register_hnsw_built(HnswBuiltReq {
-      org_id: auth.org_id,
-      db_id: auth.db_id,
+      org_id: OrgId::new(auth.tenant_id.get()),
+      db_id: DatabaseId::new(auth.db_id.get()),
       table_id: tid,
       index_id: hnsw.index_id,
       col_id: hnsw.col_id,

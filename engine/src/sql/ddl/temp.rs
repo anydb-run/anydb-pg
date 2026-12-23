@@ -6,13 +6,14 @@
 //! `SYS_NODE_LEASE`; a session of this node is live exactly while its cancel
 //! registration exists.
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, DatabaseId as AnydbBaseDatabaseId, OrgId, RoleId, TimeoutBudget};
 use anydb_spi_kv::KvStore;
-use hipstr::LocalHipStr;
+use anydb_spi_type::{DatabaseId as AnydbSpiTypeDatabaseId, EngineId, PrincipalId, TenantId};
 
 use super::{prelude::*, storage::drop_table_storage};
 use crate::{
   cluster::node_id_of_pid,
+  engine,
   engine::{temp_schema_id, temp_schema_name},
   sql::util::unix_now_ms,
 };
@@ -28,7 +29,10 @@ pub(crate) async fn drop_session_temp_tables<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .table_li(auth.org_id, auth.db_id)
+    .table_li(
+      engine::OrgId::new(auth.tenant_id.get()),
+      AnydbBaseDatabaseId::new(auth.db_id.get()),
+    )
     .filter(|(_, table)| table.temp_owner == Some(owner))
     .map(|(_, table)| (table.meta.schema_id, table.clone()))
     .collect();
@@ -42,15 +46,20 @@ pub(crate) async fn drop_session_temp_tables<B: KvStore + Clone + 'static>(
   engine
     .catalog
     .kv
-    .delete_schema(auth.org_id, auth.db_id, schema_id, budget)
+    .delete_schema(
+      engine::OrgId::new(auth.tenant_id.get()),
+      AnydbBaseDatabaseId::new(auth.db_id.get()),
+      schema_id,
+      budget,
+    )
     .await
     .map_err(store_diag)?;
   let schema_name = temp_schema_name(owner);
-  engine
-    .catalog
-    .dir
-    .borrow_mut()
-    .drop_schema(auth.org_id, auth.db_id, &schema_name);
+  engine.catalog.dir.borrow_mut().drop_schema(
+    engine::OrgId::new(auth.tenant_id.get()),
+    AnydbBaseDatabaseId::new(auth.db_id.get()),
+    &schema_name,
+  );
   Ok(())
 }
 
@@ -109,23 +118,25 @@ pub(crate) async fn sweep_stale_temp_tables<B: KvStore + Clone + 'static>(
   Ok(())
 }
 
+const CLEANUP_PRINCIPAL_ID: PrincipalId = match PrincipalId::new(1) {
+  Some(id) => id,
+  None => unreachable!(),
+};
+
 /// Internal identity used to reclaim objects no live session owns any more.
 fn cleanup_identity(org_id: OrgId, db_id: DatabaseId, role_id: RoleId) -> SessionIdentity {
   SessionIdentity {
-    user_id: None,
-    engine: EngineKind::Pg,
-    org_id,
-    org_name: LocalHipStr::from(""),
-    db_id,
-    db_name: LocalHipStr::from(""),
-    role_id,
-    role_name: LocalHipStr::from(""),
-    scope: RoleScope::ClusterSuperuser,
+    engine_id: EngineId::PG,
+    tenant_id: TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT),
+    tenant_name: Box::from(""),
+    db_id: AnydbSpiTypeDatabaseId::new(db_id.get()),
+    db_name: Box::from(""),
+    principal_id: PrincipalId::new(role_id.get()).unwrap_or(CLEANUP_PRINCIPAL_ID),
+    principal_name: Box::from(""),
     is_superuser: true,
+    is_system: true,
     can_replicate: false,
     require_tls: false,
-    org_ceiling: TimeoutCeiling::default(),
-    db_ceiling: TimeoutCeiling::default(),
-    role_ceiling: TimeoutCeiling::default(),
+    timeout_ceiling_ms: u64::MAX,
   }
 }

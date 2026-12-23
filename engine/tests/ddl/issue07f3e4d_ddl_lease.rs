@@ -10,7 +10,7 @@ use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use execute::exec_all;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -91,7 +91,7 @@ fn failed_unique_build_archives_the_job_and_releases_the_lease() -> TestResult {
     let probe_backend = cluster.scoped(codec);
     let probe = DdlExecutor::new(probe_backend.clone(), DEFAULT_DDL_SHARD_CNT, 0)
       .map_err(|err| err.to_string())?;
-    let shard = probe.queue().shard_of(org.org_id.get());
+    let shard = probe.queue().shard_of(org.tenant_id);
     let budget = TimeoutBudget::empty();
     assert!(
       probe

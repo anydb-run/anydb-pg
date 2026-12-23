@@ -8,12 +8,13 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
 use anydb_cdc::CdcChange;
-use anydb_engine_spi::{CdcOrigin, ChangeOp};
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion, ReplFrame, ReplMsg, ReplStreamSpi};
 use anydb_pg_repl::{
   ChangeBatch, Origin, PgReplStream, ReplBackend, ReplConfig, ReplWrite, Result, SlotState,
   StreamSetup, StreamingMode, slot_key,
 };
+use anydb_spi_sql::{CdcOrigin, ChangeOp};
+use anydb_spi_type::KeyspaceId;
 use anydb_store::encode_row_xmin;
 use anydb_tuple::{RowKeyAad, record_prefix_arr};
 use hio::MockRuntime;
@@ -186,7 +187,7 @@ pub fn table_meta() -> TableMeta {
     table_id: TableId::new(1),
     name: "orders".into(),
     pg_oid: 20_000,
-    phys_table_id: 2_048,
+    phys_table_id: 4_096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -224,7 +225,7 @@ pub fn row_key(phys_table_id: i64) -> Vec<u8> {
 }
 
 pub fn row_value(key: &[u8], value_li: &[(ColId, OwnedDatum)]) -> Vec<u8> {
-  let aad = RowKeyAad::new(anydb_base::KeyspaceId::new(3).expect("ks"), key);
+  let aad = RowKeyAad::new(KeyspaceId::new(3).expect("ks"), key);
   encode_row_xmin(value_li, 0, aad).expect("encode row")
 }
 

@@ -1,10 +1,10 @@
 use std::error;
 
-use anydb_base::{EngineKind, TimeoutBudget};
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::AuthLookup;
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, Error as TenantErr};
+use anydb_spi_type::EngineId;
 use hio_sync::AbortSource;
 
 use crate::simple;
@@ -21,21 +21,21 @@ pub(super) async fn login_with<B: KvStore + Clone + 'static>(
   role: &str,
   database: &str,
   org: &str,
-) -> Result<AuthLookup, anydb_base::Error> {
+) -> Result<AuthLookup, TenantErr> {
   let abort = AbortSource::new();
   let token = abort.token();
   auth
     .resolve_auth(
       &EngineLoginReq {
-        engine: EngineKind::Pg,
-        role_name: role,
+        engine_id: EngineId::PG,
+        principal_name: role,
         database_name: database,
-        org_hint: Some(org),
+        tenant_hint: Some(org),
         sni_host: None,
         is_tls: false,
-        default_org: Some(org),
+        default_tenant: Some(org),
       },
-      TimeoutBudget::empty(),
+      None,
       &token,
     )
     .await

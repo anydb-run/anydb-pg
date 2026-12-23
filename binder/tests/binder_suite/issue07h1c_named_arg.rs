@@ -1,17 +1,16 @@
 //! `07h1c`: named-argument resolution for system functions and `LATERAL`
 //! routine-backed set-returning functions.
 
-use anydb_base::{DatabaseId, OwnedDatum, RoleId, SchemaId, SqlType, TableId};
+use anydb_base::{DatabaseId, RoleId, SchemaId, SqlType, TableId};
 use anydb_catalog::{DatabaseMeta, EnumTypeMeta};
-use anydb_engine_spi::{
-  PluginFuncDef, PluginHost, PluginOpDef, PluginTypeDef, Result as PluginResult,
-};
 use anydb_expr::{ExprId, ExprNode};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   BoundValue, CatalogView, Error, PlanIr, PlanNode, RoleContext, SchemaMeta, SchemaSnapshot,
   SequenceMeta, Slot, TableSnapshot, ViewMeta,
 };
+use anydb_spi_plugin::{PluginFuncDef, PluginOpDef, PluginTypeDef};
+use anydb_spi_type::SqlType as AnydbSpiTypeSqlType;
 
 use crate::support::ctx;
 
@@ -159,13 +158,6 @@ struct RoutineCatalog {
   base: SchemaSnapshot,
 }
 
-fn empty_set(
-  _arg_li: &[OwnedDatum],
-  _host: &mut dyn PluginHost,
-) -> PluginResult<Vec<Vec<OwnedDatum>>> {
-  Ok(Vec::new())
-}
-
 impl CatalogView for RoutineCatalog {
   fn database_by_id(&self, db_id: DatabaseId) -> Option<&DatabaseMeta> {
     self.base.database_by_id(db_id)
@@ -226,11 +218,11 @@ impl CatalogView for RoutineCatalog {
     {
       return None;
     }
-    Some(PluginFuncDef::set_fn(
+    Some(PluginFuncDef::static_set(
       "set_func",
-      vec![SqlType::Int4, SqlType::Int4],
-      SqlType::Int4,
-      empty_set,
+      &[AnydbSpiTypeSqlType::Int4, AnydbSpiTypeSqlType::Int4],
+      AnydbSpiTypeSqlType::Int4,
+      &[],
     ))
   }
 

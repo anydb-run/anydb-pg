@@ -1,11 +1,19 @@
 //! Session construction, timeouts and usage accounting.
 
-use anydb_base::{RawUsageDelta, UserId, now_ms};
+use anydb_base::{DatabaseId, RawUsageDelta, TimeoutCeiling, UserId, now_ms};
 use anydb_spi_kv::KvStore;
+use anydb_spi_type::PrincipalId;
 use anydb_usage::HOUR_MS;
 
 use super::{prelude::*, *};
-use crate::{auth::role_member_pair_li, engine::temp_schema_name, sql::dml_host::FkRefCache};
+use crate::{
+  auth::role_member_pair_li,
+  engine::{OrgId, RoleId, temp_schema_name},
+  sql::{
+    dml_host::FkRefCache,
+    text::{ReadOnlyViolation, ast_read_only_violation, plan_read_only_violation},
+  },
+};
 
 mod catalog;
 mod guc;
@@ -31,71 +39,71 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let mut bypass_rls = login_bypass_rls;
     let login_auth = auth.clone();
     let session_pid = embedded_pid(engine.node_id, engine.cluster.core_id.get(), tier2_id);
+    let auth_org_id = OrgId::new(auth.tenant_id.get());
+    let auth_role_id = RoleId::new(auth.principal_id.get());
     let activity = SessionActivity {
       admitted,
-      org_id: auth.org_id,
-      db_id: auth.db_id,
+      org_id: auth_org_id,
+      db_id: DatabaseId::new(auth.db_id.get()),
       datid: u32::try_from(auth.db_id.get()).unwrap_or(u32::MAX),
       datname: auth.db_name.to_string(),
-      usename: auth.role_name.to_string(),
-      usesysid: u32::try_from(auth.role_id.get()).unwrap_or(u32::MAX),
-      user_id: auth.user_id,
+      usename: auth.principal_name.to_string(),
+      usesysid: u32::try_from(auth.principal_id.get()).unwrap_or(u32::MAX),
+      user_id: Some(UserId::new(auth.principal_id.get())),
       application_name: String::new(),
       backend_start: now_us() / 1_000_000,
       query: None,
       state: String::from("idle"),
     };
     let cancel = Some(SessionCancel::register(&engine, session_pid, activity));
-    // `session_user` is rewritten to this setting so it survives `SET ROLE`.
     let mut guc = HashMap::new();
     guc.insert(
       String::from("session_authorization"),
-      login_auth.role_name.to_string(),
+      login_auth.principal_name.to_string(),
     );
-    // Temporary relations are searched before every explicit `search_path`
-    // entry, matching PostgreSQL's implicit `pg_temp` position.
     guc.insert(
       String::from("search_path"),
       format!("{}, \"$user\", public", temp_schema_name(session_pid)),
     );
     let mut effective_auth = auth;
-    // `validate_session_access` rejects a configured startup role that lost its
-    // membership or database scope, so an opened session only re-applies a role
-    // that survived that recheck. A direct constructor still verifies the same
-    // invariants before it can widen the login identity.
     if let Some((target_id, _)) = engine.catalog.acl.borrow().role_default_role(
-      effective_auth.org_id,
-      effective_auth.role_id,
-      effective_auth.db_id,
+      auth_org_id,
+      auth_role_id,
+      DatabaseId::new(effective_auth.db_id.get()),
     ) && let Some(snapshot) = engine
-      .cached_org_snapshot(effective_auth.org_id)
+      .cached_org_snapshot(auth_org_id)
       .filter(|snapshot| snapshot.pg_role_of(target_id).is_some())
-      .or_else(|| engine.cached_pg_role_snapshot(effective_auth.org_id, effective_auth.role_id))
+      .or_else(|| engine.cached_pg_role_snapshot(auth_org_id, auth_role_id))
       && let Some(target) = snapshot.pg_role_of(target_id)
     {
       let member_ok = login_auth.is_superuser
-        || (target.scope != RoleScope::ClusterSuperuser
+        || (!target.superuser
           && resolve_role_member(
             role_member_pair_li(&snapshot),
-            login_auth.role_name.as_str(),
+            login_auth.principal_name.as_ref(),
             target.name.as_str(),
           ));
       let db_ok = target.allowed_db_id.is_none_or(|allowed| {
-        allowed == effective_auth.db_id || target.scope == RoleScope::ClusterSuperuser
+        allowed == DatabaseId::new(effective_auth.db_id.get()) || target.superuser
       });
       if member_ok && db_ok {
-        effective_auth.role_id = target.role_id;
-        effective_auth.role_name = target.name.clone();
-        effective_auth.scope = target.scope;
-        effective_auth.is_superuser = target.scope == RoleScope::ClusterSuperuser;
+        if let Some(pid) = PrincipalId::new(target.role_id.get()) {
+          effective_auth.principal_id = pid;
+        }
+        effective_auth.principal_name = Box::from(target.name.as_str());
+        effective_auth.is_superuser = target.superuser;
         effective_auth.can_replicate = target.can_replicate;
-        effective_auth.role_ceiling = target.timeout_ceiling;
+        if target.timeout_ceiling.statement_ms != 0
+          && target.timeout_ceiling.statement_ms != u64::MAX
+        {
+          effective_auth.timeout_ceiling_ms = target.timeout_ceiling.statement_ms;
+        }
         bypass_rls = target.bypass_rls || effective_auth.is_superuser;
         guc.insert(String::from("role"), target.name.to_string());
       }
     }
     let after_work_mem = engine.runtime.work_mem;
-    engine.pin_db(effective_auth.org_id, effective_auth.db_id);
+    engine.pin_db(auth_org_id, DatabaseId::new(effective_auth.db_id.get()));
     Self {
       engine,
       identity: IdentityPlane {
@@ -106,6 +114,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       },
       txn: TxnPlane {
         shared: None,
+        static_rel_txn: Rc::new(Mutex::new(None)),
         start: None,
         state: TransactionStatus::Idle,
         explicit: false,
@@ -186,7 +195,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   #[must_use]
   pub fn with_bypass_rls(mut self, bypass_rls: bool) -> Self {
     self.identity.login_bypass_rls = bypass_rls;
-    if self.identity.auth.role_id == self.identity.login_auth.role_id {
+    if RoleId::new(self.identity.auth.principal_id.get())
+      == RoleId::new(self.identity.login_auth.principal_id.get())
+    {
       self.identity.bypass_rls = bypass_rls;
     }
     self
@@ -199,11 +210,15 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .catalog
       .dir
       .borrow()
-      .table(self.identity.auth.org_id, self.identity.auth.db_id, table)
+      .table(
+        OrgId::new(self.identity.auth.tenant_id.get()),
+        DatabaseId::new(self.identity.auth.db_id.get()),
+        table,
+      )
       .map(|embed| embed.meta.table_id)?;
     self.engine.tier2.partition_for(
-      self.identity.auth.org_id,
-      self.identity.auth.db_id,
+      OrgId::new(self.identity.auth.tenant_id.get()),
+      DatabaseId::new(self.identity.auth.db_id.get()),
       table_id,
       key,
     )
@@ -221,14 +236,18 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .catalog
       .dir
       .borrow()
-      .table(self.identity.auth.org_id, self.identity.auth.db_id, table)
+      .table(
+        OrgId::new(self.identity.auth.tenant_id.get()),
+        DatabaseId::new(self.identity.auth.db_id.get()),
+        table,
+      )
       .map(|embed| embed.meta.table_id.get())?;
-    Some(
-      self
-        .engine
-        .tier2
-        .rls_visible(table_id, self.identity.auth.role_id, cmd, pred_li),
-    )
+    Some(self.engine.tier2.rls_visible(
+      table_id,
+      RoleId::new(self.identity.auth.principal_id.get()),
+      cmd,
+      pred_li,
+    ))
   }
 
   /// Authentication facts of the session.
@@ -253,10 +272,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let (rows, read_byte) = self.engine.take_read_usage();
     if rows > 0 || read_byte > 0 {
       let hour = now_ms() / HOUR_MS;
-      let user = self.identity.auth.user_id.unwrap_or_else(|| UserId::new(0));
+      let user = UserId::new(self.identity.auth.principal_id.get());
       self.engine.record_local_usage_delta(
-        self.identity.auth.org_id,
-        self.identity.auth.db_id,
+        OrgId::new(self.identity.auth.tenant_id.get()),
+        DatabaseId::new(self.identity.auth.db_id.get()),
         user,
         hour,
         RawUsageDelta::new(rows, 0, 0).with_io_byte(read_byte, 0),
@@ -271,11 +290,19 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Effective deadlines after the org, database, role and session layers.
   #[must_use]
   pub fn effective_timeout(&self) -> EffectiveTimeout {
+    let ceiling = if self.identity.auth.timeout_ceiling_ms == u64::MAX {
+      TimeoutCeiling::default()
+    } else {
+      TimeoutCeiling {
+        statement_ms: self.identity.auth.timeout_ceiling_ms,
+        ..TimeoutCeiling::default()
+      }
+    };
     EffectiveTimeout::resolve(
       self.env.session_timeout,
-      self.identity.auth.org_ceiling,
-      self.identity.auth.db_ceiling,
-      self.identity.auth.role_ceiling,
+      ceiling,
+      TimeoutCeiling::default(),
+      TimeoutCeiling::default(),
     )
   }
 
@@ -313,6 +340,72 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     }
   }
 
+  /// Default read-only flag configured via `default_transaction_read_only`.
+  pub(super) fn default_transaction_read_only(&self) -> bool {
+    self
+      .guc
+      .map
+      .get("default_transaction_read_only")
+      .is_some_and(|val| {
+        val.eq_ignore_ascii_case("on") || val.eq_ignore_ascii_case("true") || val == "1"
+      })
+  }
+
+  /// Checks whether the active or default transaction mode is read-only.
+  #[inline]
+  pub(super) fn is_read_only_txn(&self) -> bool {
+    if self.txn.state == TransactionStatus::Idle {
+      self.default_transaction_read_only()
+    } else {
+      self.txn.read_only
+    }
+  }
+
+  /// Rejects read-only violations detected on the parsed AST.
+  pub(super) fn check_read_only_ast(
+    &self,
+    parsed: &anydb_pg_parser::Parsed<'_>,
+    stmt_id: anydb_pg_parser::StmtId,
+  ) -> PgResult<()> {
+    if !self.is_read_only_txn() {
+      return Ok(());
+    }
+    if let Some(violation) = ast_read_only_violation(parsed, stmt_id) {
+      return Err(read_only_diag(violation));
+    }
+    Ok(())
+  }
+
+  /// Rejects read-only violations detected on the bound plan.
+  pub(super) fn check_read_only_plan(&self, plan: &anydb_plan::PlanIr) -> PgResult<()> {
+    if !self.is_read_only_txn() {
+      return Ok(());
+    }
+    if let Some(violation) = plan_read_only_violation(plan) {
+      return Err(read_only_diag(violation));
+    }
+    Ok(())
+  }
+}
+
+fn read_only_diag(violation: ReadOnlyViolation) -> Box<PgDiag> {
+  match violation {
+    ReadOnlyViolation::Write => pg_error(
+      anydb_pg_err::SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+      "cannot execute INSERT/UPDATE/DELETE/DDL in a read-only transaction",
+    ),
+    ReadOnlyViolation::RowLock => pg_error(
+      anydb_pg_err::SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+      "cannot execute SELECT FOR UPDATE/SHARE in a read-only transaction",
+    ),
+    ReadOnlyViolation::Sequence(fn_name) => pg_error(
+      anydb_pg_err::SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+      format!("cannot execute {fn_name}() in a read-only transaction"),
+    ),
+  }
+}
+
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   pub(super) fn flush_usage(&mut self) {
     if !self.engine.has_usage_output() {
       self.usage.pending_read_rows = 0;
@@ -327,10 +420,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     self.usage.stmt_since_flush = 0;
     if rows > 0 || read_byte > 0 {
       let hour = now_ms() / HOUR_MS;
-      let user = self.identity.auth.user_id.unwrap_or_else(|| UserId::new(0));
+      let user = UserId::new(self.identity.auth.principal_id.get());
       self.engine.record_local_usage_delta(
-        self.identity.auth.org_id,
-        self.identity.auth.db_id,
+        OrgId::new(self.identity.auth.tenant_id.get()),
+        DatabaseId::new(self.identity.auth.db_id.get()),
         user,
         hour,
         RawUsageDelta::new(rows, 0, 0).with_io_byte(read_byte, 0),

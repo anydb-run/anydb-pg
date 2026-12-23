@@ -1,5 +1,6 @@
 //! DROP TABLE and DROP INDEX execution.
 
+use anydb_base::DatabaseId;
 use anydb_exec::delete_stats_table;
 use anydb_spi_kv::KvStore;
 
@@ -12,7 +13,7 @@ use super::{
   },
   DropLiReq,
 };
-use crate::engine::IndexUsageSyncReq;
+use crate::engine::{IndexUsageSyncReq, OrgId};
 
 pub(super) async fn drop_table_li<B: KvStore + Clone + 'static>(
   req: DropLiReq<'_, B>,
@@ -38,7 +39,12 @@ pub(super) async fn drop_table_li<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .table_in(auth.org_id, auth.db_id, schema_id, name)
+        .table_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          name,
+        )
         .is_some()
     });
     let Some((schema_id, table_name)) = resolved else {
@@ -52,7 +58,12 @@ pub(super) async fn drop_table_li<B: KvStore + Clone + 'static>(
     };
     let (owner, table_id, old_phys_table_id) = {
       let dir = engine.catalog.dir.borrow();
-      let Some(entry) = dir.table_in(auth.org_id, auth.db_id, schema_id, &table_name) else {
+      let Some(entry) = dir.table_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+        &table_name,
+      ) else {
         continue;
       };
       (
@@ -65,20 +76,23 @@ pub(super) async fn drop_table_li<B: KvStore + Clone + 'static>(
     // Resolve every descendant by logical table id so children living in
     // another schema are dropped by their exact qualified name.
     let mut child_route_li = Vec::new();
-    let mut stack = engine
-      .tier2
-      .partition_child_li(auth.org_id, auth.db_id, table_id);
+    let mut stack = engine.tier2.partition_child_li(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      table_id,
+    );
     while let Some(route) = stack.pop() {
       let child_id = TableId::new(route.table_id);
-      if engine
-        .tier2
-        .is_partitioned(auth.org_id, auth.db_id, child_id)
-      {
-        stack.extend(
-          engine
-            .tier2
-            .partition_child_li(auth.org_id, auth.db_id, child_id),
-        );
+      if engine.tier2.is_partitioned(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        child_id,
+      ) {
+        stack.extend(engine.tier2.partition_child_li(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          child_id,
+        ));
       }
       child_route_li.push(route);
     }
@@ -92,7 +106,11 @@ pub(super) async fn drop_table_li<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .table_by_id(auth.org_id, auth.db_id, TableId::new(route.table_id))
+        .table_by_id(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          TableId::new(route.table_id),
+        )
         .map(|entry| {
           (
             entry.meta.schema_id,
@@ -106,12 +124,16 @@ pub(super) async fn drop_table_li<B: KvStore + Clone + 'static>(
         delete_retired_table_stats(engine, auth, child_phys, budget).await?;
       }
     }
-    engine
-      .tier2
-      .drop_partition_scheme(auth.org_id, auth.db_id, table_id);
-    engine
-      .tier2
-      .detach_partition_child_parent(auth.org_id, auth.db_id, table_id);
+    engine.tier2.drop_partition_scheme(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      table_id,
+    );
+    engine.tier2.detach_partition_child_parent(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      table_id,
+    );
   }
   Ok(())
 }
@@ -125,17 +147,18 @@ async fn delete_retired_table_stats<B: KvStore + Clone + 'static>(
 ) -> PgResult<()> {
   delete_stats_table(
     &engine.catalog.kv,
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     phys_table_id,
     budget,
   )
   .await
   .map_err(store_diag)?;
-  engine
-    .catalog
-    .stats_cache
-    .evict_phys_table(auth.org_id, auth.db_id, phys_table_id);
+  engine.catalog.stats_cache.evict_phys_table(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    phys_table_id,
+  );
   Ok(())
 }
 
@@ -173,7 +196,11 @@ pub(super) async fn drop_index_li<B: KvStore + Clone + 'static>(
           .map(String::as_str)
           .unwrap_or_default();
         dir
-          .schema(auth.org_id, auth.db_id, schema_name)
+          .schema(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            schema_name,
+          )
           .map(|schema| schema.schema_id)
           .into_iter()
           .collect()
@@ -182,12 +209,16 @@ pub(super) async fn drop_index_li<B: KvStore + Clone + 'static>(
           .iter()
           .filter_map(|entry| {
             let candidate = if entry == "$user" {
-              auth.role_name.as_str()
+              auth.principal_name.as_ref()
             } else {
               entry.as_str()
             };
             dir
-              .schema(auth.org_id, auth.db_id, candidate)
+              .schema(
+                OrgId::new(auth.tenant_id.get()),
+                DatabaseId::new(auth.db_id.get()),
+                candidate,
+              )
               .map(|schema| schema.schema_id)
           })
           .collect()
@@ -198,7 +229,10 @@ pub(super) async fn drop_index_li<B: KvStore + Clone + 'static>(
       let mut found = false;
       for schema_id in &schema_id_li {
         let mut candidate_li: Vec<_> = dir
-          .table_li(auth.org_id, auth.db_id)
+          .table_li(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+          )
           .filter(|(_, embed)| {
             embed.meta.schema_id == *schema_id
               && embed
@@ -220,20 +254,26 @@ pub(super) async fn drop_index_li<B: KvStore + Clone + 'static>(
           .iter()
           .copied()
           .find(|embed| {
-            engine
-              .tier2
-              .is_partitioned(auth.org_id, auth.db_id, embed.meta.table_id)
+            engine.tier2.is_partitioned(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              embed.meta.table_id,
+            )
           })
           .unwrap_or(candidate_li[0]);
         for _ in 0..64 {
-          let Some(parent_id) =
-            engine
-              .tier2
-              .parent_of_child(auth.org_id, auth.db_id, anchor.meta.table_id)
-          else {
+          let Some(parent_id) = engine.tier2.parent_of_child(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            anchor.meta.table_id,
+          ) else {
             break;
           };
-          let Some(parent_embed) = dir.table_by_id(auth.org_id, auth.db_id, parent_id) else {
+          let Some(parent_embed) = dir.table_by_id(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            parent_id,
+          ) else {
             break;
           };
           if !parent_embed
@@ -254,27 +294,30 @@ pub(super) async fn drop_index_li<B: KvStore + Clone + 'static>(
             target_index_set.insert(index.index_id);
           }
         }
-        if engine
-          .tier2
-          .is_partitioned(auth.org_id, auth.db_id, anchor.meta.table_id)
-        {
-          let mut stack =
-            engine
-              .tier2
-              .partition_child_li(auth.org_id, auth.db_id, anchor.meta.table_id);
+        if engine.tier2.is_partitioned(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          anchor.meta.table_id,
+        ) {
+          let mut stack = engine.tier2.partition_child_li(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            anchor.meta.table_id,
+          );
           let idx_lower = idx_name.to_ascii_lowercase();
           while let Some(route) = stack.pop() {
             let child_id = TableId::new(route.table_id);
             descendant_name_set.insert((child_id, idx_lower.clone()));
-            if engine
-              .tier2
-              .is_partitioned(auth.org_id, auth.db_id, child_id)
-            {
-              stack.extend(
-                engine
-                  .tier2
-                  .partition_child_li(auth.org_id, auth.db_id, child_id),
-              );
+            if engine.tier2.is_partitioned(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              child_id,
+            ) {
+              stack.extend(engine.tier2.partition_child_li(
+                OrgId::new(auth.tenant_id.get()),
+                DatabaseId::new(auth.db_id.get()),
+                child_id,
+              ));
             }
           }
         }
@@ -290,7 +333,10 @@ pub(super) async fn drop_index_li<B: KvStore + Clone + 'static>(
     }
     // Every partition child stores a remapped copy of the parent index;
     // match both shared index IDs and inherited partition child index names.
-    for (_, embed) in dir.table_li(auth.org_id, auth.db_id) {
+    for (_, embed) in dir.table_li(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+    ) {
       let mut index_id_li = Vec::new();
       for index in &embed.meta.index_li {
         if target_index_set.contains(&index.index_id)
@@ -342,9 +388,18 @@ pub(super) async fn drop_index_li<B: KvStore + Clone + 'static>(
           Err(err) => {
             // The executor may have persisted an intermediate reverse state
             // before failing, so the resident descriptor version is stale.
-            engine.mark_db_stale(auth.org_id, auth.db_id, 0, None);
+            engine.mark_db_stale(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              0,
+              None,
+            );
             if let Err(reload) = engine
-              .ensure_db_loaded(auth.org_id, auth.db_id, budget)
+              .ensure_db_loaded(
+                OrgId::new(auth.tenant_id.get()),
+                DatabaseId::new(auth.db_id.get()),
+                budget,
+              )
               .await
             {
               log::warn!("failed to reload database after DROP INDEX failure: {reload}");
@@ -383,8 +438,8 @@ pub(super) async fn drop_index_li<B: KvStore + Clone + 'static>(
       }
       engine.evict_table_store(&meta);
       if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
-        auth.org_id,
-        auth.db_id,
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
         meta.schema_id,
         meta.name.as_str(),
       ) {

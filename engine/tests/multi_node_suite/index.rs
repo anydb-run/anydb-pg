@@ -1,3 +1,4 @@
+use anydb_base::{DatabaseId, OrgId};
 use support::SimEngine;
 
 use super::*;
@@ -33,14 +34,18 @@ fn hnsw_index_survives_catalog_reload() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .table(auth.org_id, auth.db_id, "vec_docs")
+        .table(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          "vec_docs",
+        )
         .map(|embed| embed.meta.table_id.get())
         .ok_or("missing vec_docs")?;
       assert!(node_a.tier2.has_hnsw(table_id));
 
-      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_b.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
         .await?;
       assert!(
         node_b.tier2.has_hnsw(table_id),
@@ -48,9 +53,9 @@ fn hnsw_index_survives_catalog_reload() -> TestResult {
       );
       exec(&mut sess_a, "DROP INDEX vec_docs_hnsw").await?;
 
-      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_b.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
         .await?;
       assert!(
         !node_b.tier2.has_hnsw(table_id),

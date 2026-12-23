@@ -3,10 +3,10 @@
 
 use std::{cell::RefCell, rc::Rc, time::Duration};
 
-use anydb_engine_spi::SessionIdentity;
 use anydb_net::{CancelHub, Shutdown};
 use anydb_pg_proto::{FeMessage, PgResult};
 use anydb_pg_server::{CancelCfg, Listener, Server, SessionOpenSpi};
+use anydb_spi_tenant::SessionIdentity;
 use hio_exec::sleep;
 use support::{
   PASSWORD, USER,

@@ -1,14 +1,13 @@
 //! `r4e1c` regression: catalog rows carry the real sequence, index and
 //! ownership metadata instead of hardcoded placeholders.
 
-use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, RoleScope, TimeoutCeiling,
-};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, TimeoutCeiling};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_sysview::{
-  Lookup, SessionAuth, SnapshotSource, SysContext, VirtualSysTableScan, relation_in,
+  Lookup, PgRoleMeta, SessionAuth, SnapshotSource, SysContext, VirtualSysTableScan, relation_in,
 };
 use anydb_plan::SchemaSnapshot;
+use anydb_spi_tenant::CapMask;
 
 const DDL: &str = "
   CREATE TABLE public.orders (id bigint NOT NULL, name text);
@@ -19,14 +18,13 @@ const DDL: &str = "
 fn setup() -> (SnapshotSource, SysContext) {
   let snapshot = SchemaSnapshot::from_ddl(DDL).expect("snapshot");
   let source = SnapshotSource::from_snapshot(&snapshot).with_role_li(vec![
-    anydb_org::OrgRole {
-      user_id: None,
+    PgRoleMeta {
       org_id: OrgId::new(1),
       role_id: RoleId::new(1),
       pg_oid: 1_001,
       name: "postgres".into(),
-      engine: EngineKind::Pg,
-      scope: RoleScope::DatabaseScoped,
+      superuser: false,
+      cap_mask: CapMask::EMPTY,
       allowed_db_id: None,
       can_login: true,
       can_create_db: false,
@@ -35,17 +33,15 @@ fn setup() -> (SnapshotSource, SysContext) {
       can_replicate: false,
       conn_limit: -1,
       valid_until_us: None,
-      credential: AuthCredential::None,
       timeout_ceiling: TimeoutCeiling::default(),
     },
-    anydb_org::OrgRole {
-      user_id: None,
+    PgRoleMeta {
       org_id: OrgId::new(1),
       role_id: RoleId::new(10),
       pg_oid: 1_010,
       name: "alice".into(),
-      engine: EngineKind::Pg,
-      scope: RoleScope::DatabaseScoped,
+      superuser: false,
+      cap_mask: CapMask::EMPTY,
       allowed_db_id: Some(DatabaseId::new(1)),
       can_login: true,
       can_create_db: false,
@@ -54,7 +50,6 @@ fn setup() -> (SnapshotSource, SysContext) {
       can_replicate: false,
       conn_limit: -1,
       valid_until_us: None,
-      credential: AuthCredential::None,
       timeout_ceiling: TimeoutCeiling::default(),
     },
   ]);

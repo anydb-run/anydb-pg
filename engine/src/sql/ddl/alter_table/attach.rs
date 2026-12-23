@@ -1,5 +1,7 @@
 //! ATTACH PARTITION action handler.
 
+use anydb_base::DatabaseId;
+
 use super::{
   attach_check::{
     AttachBoundReq, AttachIndexReq, AttachValidateReq, backfill_attached_child_index_li,
@@ -7,7 +9,10 @@ use super::{
   },
   *,
 };
-use crate::sql::ddl::alter_constraint::{AttachRekeyReq, rekey_attached_rows_with_ctx};
+use crate::{
+  engine::OrgId,
+  sql::ddl::alter_constraint::{AttachRekeyReq, rekey_attached_rows_with_ctx},
+};
 
 pub(super) async fn attach_partition<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
@@ -58,7 +63,12 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static>(
           .catalog
           .dir
           .borrow()
-          .table_in(auth.org_id, auth.db_id, sid, name)
+          .table_in(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            sid,
+            name,
+          )
           .is_some()
       })
       .ok_or_else(|| {
@@ -71,7 +81,12 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static>(
       .catalog
       .dir
       .borrow()
-      .table_in(auth.org_id, auth.db_id, child_schema_id, &child_name)
+      .table_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        child_schema_id,
+        &child_name,
+      )
       .cloned()
       .ok_or_else(|| {
         PgDiag::new(
@@ -87,7 +102,11 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static>(
     }
     let mut part_dir = engine
       .tier2
-      .partition_directory(auth.org_id, auth.db_id, parent_meta.table_id)
+      .partition_directory(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        parent_meta.table_id,
+      )
       .ok_or_else(|| {
         pg_error(
           SQLSTATE_INVALID_OBJECT_DEFINITION,
@@ -105,7 +124,11 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static>(
     }
     let key_kind_li = engine
       .tier2
-      .part_snapshot_for_table(auth.org_id, auth.db_id, parent_meta.table_id.get())
+      .part_snapshot_for_table(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        parent_meta.table_id.get(),
+      )
       .map(|snap| snap.key_kind_li)
       .unwrap_or_default();
     let bound = part_bound_from_ast(arena, bound, &key_kind_li)?;
@@ -128,7 +151,7 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static>(
     {
       let pre_host = EmbedPartitionHost::new(
         engine,
-        auth.org_id.get(),
+        auth.tenant_id.get(),
         auth.db_id.get(),
         embed.meta.table_id.get(),
       );
@@ -177,7 +200,11 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static>(
     };
     let part_key_col_li = engine
       .tier2
-      .partition_key_col_li(auth.org_id, auth.db_id, parent_meta.table_id)
+      .partition_key_col_li(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        parent_meta.table_id,
+      )
       .unwrap_or_default();
     validate_attach_bound_row_li(AttachBoundReq {
       part_dir: &part_dir,
@@ -212,7 +239,11 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static>(
         })
       {
         let pg_oid = engine
-          .alloc_nonzero_oid(auth.org_id, auth.db_id, budget)
+          .alloc_nonzero_oid(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            budget,
+          )
           .await
           .map_err(store_diag)?;
         let remapped =
@@ -227,8 +258,8 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static>(
     let saved_child_meta = old_child_meta.clone();
     flush_alter_table_ext(engine, auth, &mut child_embed, budget).await?;
     if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       child_embed.meta.schema_id,
       child_embed.meta.name.as_str(),
     ) {
@@ -316,7 +347,7 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static>(
     if post_err.is_none() {
       let mut host = EmbedPartitionHost::new(
         engine,
-        auth.org_id.get(),
+        auth.tenant_id.get(),
         auth.db_id.get(),
         embed.meta.table_id.get(),
       );
@@ -327,9 +358,18 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static>(
     if let Some(err) = post_err {
       // Reload the latest durable descriptor so rollback sees the current
       // `table_version` and any partially created/absent indexes from backfill.
-      engine.mark_db_stale(auth.org_id, auth.db_id, 0, None);
+      engine.mark_db_stale(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        0,
+        None,
+      );
       if let Err(reload_err) = engine
-        .ensure_db_loaded(auth.org_id, auth.db_id, budget)
+        .ensure_db_loaded(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          budget,
+        )
         .await
       {
         return Err(pg_error(
@@ -344,7 +384,11 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .table_by_id(auth.org_id, auth.db_id, child_embed.meta.table_id)
+        .table_by_id(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          child_embed.meta.table_id,
+        )
         .cloned()
       {
         child_embed = latest;
@@ -406,8 +450,8 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static>(
         ));
       }
       if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
-        auth.org_id,
-        auth.db_id,
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
         child_embed.meta.schema_id,
         child_embed.meta.name.as_str(),
       ) {
@@ -416,14 +460,21 @@ pub(super) async fn attach_partition<B: KvStore + Clone + 'static>(
       engine.evict_table_store(&child_embed.meta);
       return Err(err);
     }
-    engine
-      .tier2
-      .store_partition_directory(auth.org_id, auth.db_id, embed.meta.table_id, part_dir);
+    engine.tier2.store_partition_directory(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      embed.meta.table_id,
+      part_dir,
+    );
     if let Some(persisted) = engine
       .catalog
       .dir
       .borrow()
-      .table_by_id(auth.org_id, auth.db_id, embed.meta.table_id)
+      .table_by_id(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        embed.meta.table_id,
+      )
       .map(|entry| entry.meta.table_version)
     {
       embed.meta.table_version = persisted;

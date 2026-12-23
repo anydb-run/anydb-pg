@@ -3,9 +3,10 @@
 use std::{env, time::Duration};
 
 use anydb_catalog::Error as CatalogError;
-use anydb_spi_kv::{KvErr, KvStore};
-use anydb_org::Error as OrgError;
 use anydb_pg_proto::ServerSecret;
+use anydb_spi_kv::{KvErr, KvStore};
+use anydb_spi_rel::RelErr;
+use anydb_tenant::Error as TenantError;
 use hio_exec::sleep;
 
 use super::*;
@@ -27,6 +28,7 @@ const DEFAULT_PASSWORD_ITERATION: u32 = 4096;
 pub struct AnyDbBuilder {
   cfg: AnyDbConfig,
   plugin_set: PluginSet,
+  seed: bool,
 }
 
 impl AnyDbBuilder {
@@ -36,7 +38,15 @@ impl AnyDbBuilder {
     Self {
       cfg,
       plugin_set: anydb_plugin::builtin_plugin_set(),
+      seed: true,
     }
+  }
+
+  /// Controls whether the default `org`/`db`/`role` catalog is seeded on boot.
+  #[must_use]
+  pub const fn with_seed(mut self, seed: bool) -> Self {
+    self.seed = seed;
+    self
   }
 
   /// Controls whether feature-enabled built-in extensions (`pg_trgm`, `pgvector`, etc.) are included.
@@ -56,11 +66,11 @@ impl AnyDbBuilder {
     self
   }
 
-  /// Registers a custom Rust [`anydb_plugin_spi::PgPlugin`] as available for `CREATE EXTENSION`.
+  /// Registers a custom Rust [`anydb_plugin_core::PgPlugin`] as available for `CREATE EXTENSION`.
   #[must_use]
   pub fn with_plugin<P>(mut self, plugin: P) -> Self
   where
-    P: anydb_plugin_spi::PgPlugin + Clone + Send + Sync + 'static,
+    P: anydb_plugin_core::PgPlugin + Clone + Send + Sync + 'static,
   {
     self.plugin_set = self.plugin_set.with_plugin(plugin);
     self
@@ -70,7 +80,7 @@ impl AnyDbBuilder {
   #[must_use]
   pub fn with_auto_plugin<P>(mut self, plugin: P) -> Self
   where
-    P: anydb_plugin_spi::PgPlugin + Clone + Send + Sync + 'static,
+    P: anydb_plugin_core::PgPlugin + Clone + Send + Sync + 'static,
   {
     self.plugin_set = self.plugin_set.with_auto_plugin(plugin);
     self
@@ -80,7 +90,7 @@ impl AnyDbBuilder {
   #[must_use]
   pub fn with_plugin_factory<P, F>(mut self, factory: F) -> Self
   where
-    P: anydb_plugin_spi::PgPlugin + 'static,
+    P: anydb_plugin_core::PgPlugin + 'static,
     F: Fn() -> P + Send + Sync + 'static,
   {
     self.plugin_set = self.plugin_set.with_plugin_factory(factory);
@@ -91,7 +101,7 @@ impl AnyDbBuilder {
   #[must_use]
   pub fn with_auto_plugin_factory<P, F>(mut self, factory: F) -> Self
   where
-    P: anydb_plugin_spi::PgPlugin + 'static,
+    P: anydb_plugin_core::PgPlugin + 'static,
     F: Fn() -> P + Send + Sync + 'static,
   {
     self.plugin_set = self.plugin_set.with_auto_plugin_factory(factory);
@@ -132,7 +142,7 @@ impl AnyDbBuilder {
   ///
   /// Returns a configuration, topology, catalog, plugin or watcher failure.
   pub async fn build(self) -> Result<AnyDbInstance> {
-    pinned(|| AnyDbInstance::build_with_plugin_set(self.cfg, &self.plugin_set)).await
+    pinned(|| AnyDbInstance::build_with_plugin_set(self.cfg, &self.plugin_set, self.seed)).await
   }
 
   /// Boots the instance over an already built engine.
@@ -149,7 +159,10 @@ impl AnyDbBuilder {
     engine: EngineCtx<B>,
     cdc_start_ts: Tso,
   ) -> Result<AnyDbInstance<B, S>> {
-    pinned(|| AnyDbInstance::from_engine(self.cfg, engine, &self.plugin_set, cdc_start_ts)).await
+    pinned(|| {
+      AnyDbInstance::from_engine_opt(self.cfg, engine, &self.plugin_set, cdc_start_ts, self.seed)
+    })
+    .await
   }
 }
 
@@ -181,24 +194,34 @@ pub(crate) async fn bootstrap_default_catalog<B: KvStore + Clone + 'static>(
 /// A retryable lock or fence conflict clears once the winning commit becomes
 /// visible. An `AlreadyExist` or taken-name failure means a sibling core won the
 /// same deterministic create race, so the retry observes its committed row.
+fn is_rel_conflict(err: &RelErr) -> bool {
+  matches!(
+    err,
+    RelErr::AlreadyExists(_) | RelErr::UniqueViolation { .. }
+  ) || matches!(
+    err,
+    RelErr::Kv(kv) if kv.is_retryable() || matches!(kv.as_ref(), KvErr::AlreadyExists)
+  )
+}
+
+fn is_tenant_conflict(err: &TenantError) -> bool {
+  match err {
+    TenantError::Conflict | TenantError::GateBlocked => true,
+    TenantError::Kv(kv) => kv.is_retryable() || matches!(kv, KvErr::AlreadyExists),
+    TenantError::Rel(rel) => is_rel_conflict(rel),
+    _ => false,
+  }
+}
+
 fn is_bootstrap_conflict(err: &Error) -> bool {
   match err {
-    Error::Kv(err) => {
-      anydb_cdc::kv_err_is_retryable(err) || matches!(err.as_ref(), KvErr::AlreadyExists)
-    }
+    Error::Kv(err) => err.is_retryable() || matches!(err.as_ref(), KvErr::AlreadyExists),
     Error::Catalog(err) => match err.as_ref() {
-      CatalogError::Kv(err) => {
-        anydb_cdc::kv_err_is_retryable(err) || matches!(err, KvErr::AlreadyExists)
-      }
+      CatalogError::Kv(err) => err.is_retryable() || matches!(err, KvErr::AlreadyExists),
       other => other.is_retryable(),
     },
-    Error::Org(err) => {
-      err.is_retryable()
-        || matches!(
-          err.as_ref(),
-          OrgError::OrgNameTaken { .. } | OrgError::RoleExists { .. }
-        )
-    }
+    Error::Tenant(err) => is_tenant_conflict(err.as_ref()),
+    Error::Rel(err) => is_rel_conflict(err.as_ref()),
     _ => false,
   }
 }
@@ -214,9 +237,10 @@ async fn seed_default_catalog<B: KvStore + Clone + 'static>(engine: &EngineCtx<B
     )
   })
   .await?;
+  let org_id = OrgId::new(org.tenant_id);
   // Seed standard `/postgres` and `/test` databases alongside `DEFAULT_DATABASE`.
-  pinned(|| engine.ensure_database(org.org_id, DEFAULT_PG_DATABASE, role.role_id)).await?;
-  pinned(|| engine.ensure_database(org.org_id, DEFAULT_TEST_DATABASE, role.role_id)).await?;
+  pinned(|| engine.ensure_database(org_id, DEFAULT_PG_DATABASE, role.role_id)).await?;
+  pinned(|| engine.ensure_database(org_id, DEFAULT_TEST_DATABASE, role.role_id)).await?;
   if role.scram_verifier().is_none() {
     let pass = env::var("ANYDB_POSTGRESQL_PASSWORD").unwrap_or_else(|_| String::from("secret"));
     let secret = ServerSecret::from_password(
@@ -225,16 +249,16 @@ async fn seed_default_catalog<B: KvStore + Clone + 'static>(engine: &EngineCtx<B
       DEFAULT_PASSWORD_ITERATION,
     )
     .map_err(|err| Error::Session(Box::new(err.to_string())))?;
-    role.set_scram_verifier(Some(secret.encode().into_bytes()));
+    role.scram_verifier = Some(secret.encode().into_bytes());
     engine.alter_role(&role).await?;
   }
   Ok(())
 }
 
 pub(crate) fn session_auth(
-  org: &OrgMeta,
+  org: &TenantMeta,
   database: &DatabaseMeta,
-  role: &OrgRole,
+  role: &PgRoleRecord,
 ) -> SessionIdentity {
   session_identity(org, database, role)
 }

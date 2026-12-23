@@ -1,9 +1,12 @@
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, OrgId, RoleScope, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::{
+  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, EngineCtx, PgRoleRecord, auth::auth_lookup,
+};
+use anydb_spi_tenant::CapMask;
+use anydb_tenant::TenantMeta;
 
 use crate::support;
 
@@ -11,21 +14,28 @@ pub(super) struct Fixture {
   pub(super) engine: Rc<EngineCtx<ScopedMemKvStore>>,
   pub(super) org_id: OrgId,
   pub(super) db_id: DatabaseId,
-  pub(super) org: anydb_org::OrgMeta,
+  pub(super) org: TenantMeta,
   pub(super) database: anydb_catalog::DatabaseMeta,
-  pub(super) admin_role: anydb_org::OrgRole,
+  pub(super) admin_role: PgRoleRecord,
 }
 
-pub(super) fn session(f: &Fixture, role: &anydb_org::OrgRole) -> EmbedSqlSession<ScopedMemKvStore> {
+pub(super) fn session(f: &Fixture, role: &PgRoleRecord) -> EmbedSqlSession<ScopedMemKvStore> {
   EmbedSqlSession::new(
     Rc::clone(&f.engine),
     auth_lookup(f.org.clone(), f.database.clone(), role.clone()).identity,
   )
 }
 
-pub(super) async fn make_role(f: &Fixture, name: &str) -> Result<anydb_org::OrgRole, String> {
+pub(super) async fn make_role(f: &Fixture, name: &str) -> Result<PgRoleRecord, String> {
   f.engine
-    .create_role(f.org_id, f.db_id, name, RoleScope::DatabaseScoped, None)
+    .create_role(CreateRoleSpec::login(
+      f.org_id,
+      f.db_id,
+      name,
+      false,
+      CapMask::from_raw(0),
+      None,
+    ))
     .await
     .map_err(|err| err.to_string())
 }
@@ -40,7 +50,7 @@ pub(super) async fn fixture(
     .map_err(|e| e.to_string())?;
   let f = Fixture {
     engine,
-    org_id: org_meta.org_id,
+    org_id: OrgId::new(org_meta.tenant_id),
     db_id: db_meta.db_id,
     org: org_meta,
     database: db_meta,

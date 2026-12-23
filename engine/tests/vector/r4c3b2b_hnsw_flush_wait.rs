@@ -9,13 +9,12 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling, biject64};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling, biject64};
 use anydb_index::{HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, VectorMetric};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SessionExecSpi;
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_kv::{KeyRange, KvStore};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use hnsw::{run_sql, scalar_text};
@@ -126,8 +125,7 @@ fn flush_error_keeps_intents_for_replay() -> TestResult {
       );
 
       // The failure keeps the single intent row of the insert for the replay.
-      let intent_begin =
-        anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
+      let intent_begin = anydb_catalog::hnsw_intent_db_prefix(org.tenant_id, database.db_id.get());
       let intent_end = prefix_end(&intent_begin).ok_or("intent prefix has no end")?;
       let intent_li = engine
         .kv_backend()
@@ -147,7 +145,7 @@ fn flush_error_keeps_intents_for_replay() -> TestResult {
 
       // Recovery: the forged row is gone, so the replay binds normally.
       raw_delete_li(&cluster, &codec, &[forged_key]).await?;
-      engine.mark_db_stale(org.org_id, database.db_id, 0, None);
+      engine.mark_db_stale(OrgId::new(org.tenant_id), database.db_id, 0, None);
       run_sql(&mut session, "SELECT count(*) FROM it_stuck").await?;
       let budget = TimeoutBudget::empty();
       let probe = KvHnswIndex::new(engine.kv_backend(), spec.clone(), VectorMetric::L2, 16)
@@ -174,7 +172,11 @@ fn flush_error_keeps_intents_for_replay() -> TestResult {
       assert!(
         engine
           .kv_backend()
-          .scan(&KeyRange::forward(intent_begin, intent_end, 100), None, None)
+          .scan(
+            &KeyRange::forward(intent_begin, intent_end, 100),
+            None,
+            None
+          )
           .await
           .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?
           .is_empty(),
@@ -231,7 +233,7 @@ fn dropped_index_intent_skips_without_error() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .table(org.org_id, database.db_id, "dp_idx")
+        .table(OrgId::new(org.tenant_id), database.db_id, "dp_idx")
         .ok_or("table dp_idx is not resident")?
         .meta
         .table_id
@@ -249,7 +251,7 @@ fn dropped_index_intent_skips_without_error() -> TestResult {
       // A marker addressed to the dropped generation: the rebuilt index owns
       // a different pair, so the old generation is dropped as an orphan.
       let intent_key = anydb_catalog::hnsw_intent_key(
-        org.org_id.get(),
+        org.tenant_id,
         database.db_id.get(),
         table_id,
         index_a,
@@ -261,15 +263,18 @@ fn dropped_index_intent_skips_without_error() -> TestResult {
 
       // The cold load replays the batch: the flush drops the mutations of the
       // dropped pair and stays a success, so the replay clears its row.
-      engine.mark_db_stale(org.org_id, database.db_id, 0, None);
+      engine.mark_db_stale(OrgId::new(org.tenant_id), database.db_id, 0, None);
       run_sql(&mut session, "SELECT count(*) FROM dp_idx").await?;
-      let intent_begin =
-        anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
+      let intent_begin = anydb_catalog::hnsw_intent_db_prefix(org.tenant_id, database.db_id.get());
       let intent_end = prefix_end(&intent_begin).ok_or("intent prefix has no end")?;
       assert!(
         engine
           .kv_backend()
-          .scan(&KeyRange::forward(intent_begin, intent_end, 100), None, None)
+          .scan(
+            &KeyRange::forward(intent_begin, intent_end, 100),
+            None,
+            None
+          )
           .await
           .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?
           .is_empty(),
@@ -329,7 +334,7 @@ fn replay_intent_li_pages_beyond_work_mem() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .table(org.org_id, database.db_id, "it_paged")
+        .table(OrgId::new(org.tenant_id), database.db_id, "it_paged")
         .ok_or("table it_paged is not resident")?
         .meta
         .table_id
@@ -354,7 +359,7 @@ fn replay_intent_li_pages_beyond_work_mem() -> TestResult {
         let id = 1_000 + seq;
         let handle = Handle::Int(id);
         let key = anydb_catalog::hnsw_intent_key(
-          org.org_id.get(),
+          org.tenant_id,
           database.db_id.get(),
           table_id,
           index_id,
@@ -367,10 +372,11 @@ fn replay_intent_li_pages_beyond_work_mem() -> TestResult {
       raw_put_li(&cluster, &codec, pair_li).await?;
 
       // Isolate replay from catalog reload and the SELECT's own table scan.
-      let intent_begin =
-        anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
-      metric.scan_prefix_filter.replace(Some(intent_begin.clone()));
-      engine.mark_db_stale(org.org_id, database.db_id, 0, None);
+      let intent_begin = anydb_catalog::hnsw_intent_db_prefix(org.tenant_id, database.db_id.get());
+      metric
+        .scan_prefix_filter
+        .replace(Some(intent_begin.clone()));
+      engine.mark_db_stale(OrgId::new(org.tenant_id), database.db_id, 0, None);
       run_sql(&mut session, "SELECT count(*) FROM it_paged").await?;
       let scan_li = metric.filtered_scan_limit_li.take();
       assert!(
@@ -387,7 +393,11 @@ fn replay_intent_li_pages_beyond_work_mem() -> TestResult {
       assert!(
         engine
           .kv_backend()
-          .scan(&KeyRange::forward(intent_begin, intent_end, 1_000), None, None)
+          .scan(
+            &KeyRange::forward(intent_begin, intent_end, 1_000),
+            None,
+            None
+          )
           .await
           .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?
           .is_empty(),

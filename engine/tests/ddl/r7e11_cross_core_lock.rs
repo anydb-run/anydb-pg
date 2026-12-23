@@ -4,12 +4,11 @@
 
 use std::{error, rc::Rc, time::Duration};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::MeshLockWake;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
 use ddl_error::run_err;
 use ddl_query::run;
 use hio::{BlockingHandle, MockRuntime, spawn_blocking};
@@ -494,9 +493,11 @@ fn dml_and_ddl_conflict_with_table_locks() -> TestResult {
     // `cross_core_pair` has no CDC loop; sync `core_b` after `ACCESS EXCLUSIVE`
     // bumped `t`'s descriptor `table_version`.
     let auth_b = s2.auth().clone();
-    core_b.mark_db_stale(auth_b.org_id, auth_b.db_id, 0, None);
+    let org_b = OrgId::new(auth_b.tenant_id.get());
+    let db_b = DatabaseId::new(auth_b.db_id.get());
+    core_b.mark_db_stale(org_b, db_b, 0, None);
     core_b
-      .ensure_db_loaded(auth_b.org_id, auth_b.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(org_b, db_b, TimeoutBudget::empty())
       .await?;
 
     // DML holds its implicit table lock until the transaction ends.

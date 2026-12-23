@@ -3,22 +3,20 @@
 use core::cell::Cell;
 use std::{error, rc::Rc};
 
-use anydb_base::{
-  DatabaseId, EngineKind, KeyspaceCodec, KeyspaceId, OrgId, RoleId, RoleScope, TimeoutBudget,
-  TimeoutCeiling, now_us,
-};
-use anydb_engine_spi::SessionIdentity;
+use anydb_base::{DatabaseId as AnydbBaseDatabaseId, OrgId, TimeoutBudget, TimeoutCeiling, now_us};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_rel_sys::UsageDeltaRow;
+use anydb_spi_rel::RelRow;
+use anydb_spi_tenant::SessionIdentity;
+use anydb_spi_type::{DatabaseId, EngineId, KeyspaceCodec, KeyspaceId, PrincipalId, TenantId};
 use anydb_usage::{
-  HOUR_MS, UsageStore, UsageTarget, channel_pair, decode_raw_delta, decode_raw_hourly_key,
-  raw_hour_range,
+  HOUR_MS, UsageStore, UsageTarget, all_colocated_range, channel_pair, decode_usage_delta_row,
+  parse_colocated_usage_key,
 };
 use hio::MockRuntime;
 use hio_exec::try_set_wall_clock_us;
 use hio_sync::AbortSource;
-use hipstr::LocalHipStr;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
@@ -33,21 +31,18 @@ fn test_engine() -> Rc<EngineCtx<ScopedMemKvStore>> {
 
 fn test_auth() -> SessionIdentity {
   SessionIdentity {
-    engine: EngineKind::Pg,
-    org_id: OrgId::new(1),
-    org_name: LocalHipStr::from("org"),
+    engine_id: EngineId::PG,
+    tenant_id: TenantId::ROOT,
+    tenant_name: Box::from("org"),
     db_id: DatabaseId::new(1),
-    db_name: LocalHipStr::from("db"),
-    role_id: RoleId::new(1),
-    user_id: None,
-    role_name: LocalHipStr::from("role"),
-    scope: RoleScope::DatabaseScoped,
+    db_name: Box::from("db"),
+    principal_id: PrincipalId::new(1).expect("principal"),
+    principal_name: Box::from("role"),
     is_superuser: false,
+    is_system: false,
     can_replicate: false,
     require_tls: false,
-    org_ceiling: TimeoutCeiling::default(),
-    db_ceiling: TimeoutCeiling::default(),
-    role_ceiling: TimeoutCeiling::default(),
+    timeout_ceiling_ms: u64::MAX,
   }
 }
 
@@ -58,7 +53,10 @@ fn register_engine_refreshes_existing_weak() {
   let auth = test_auth();
   EngineCtx::seed_stale_subscription_engine_for_test(&old, &new);
   EngineCtx::register_subscription_engine_for_test(&new, &auth);
-  let (found, found_auth) = new.lookup_subscription_engine_for_test(auth.org_id, auth.db_id);
+  let (found, found_auth) = new.lookup_subscription_engine_for_test(
+    OrgId::new(auth.tenant_id.get()),
+    AnydbBaseDatabaseId::new(auth.db_id.get()),
+  );
   let found = found.expect("registered engine");
   assert!(Rc::ptr_eq(&found, &new));
   assert!(found_auth.is_some());
@@ -91,7 +89,7 @@ fn read_rows_and_bytes_use_the_same_statement_hour() -> TestResult {
     let engine = Rc::new(engine);
     let (sender, receiver) = channel_pair(8);
     engine.set_usage_sink(sender.sink());
-    let mut collector = receiver.into_collector_with_id(1, 1, EngineKind::Pg);
+    let mut collector = receiver.into_collector_with_id(1, 1, EngineId::PG);
     let (org, db, root) = engine
       .seed(
         "usage_org",
@@ -116,20 +114,25 @@ fn read_rows_and_bytes_use_the_same_statement_hour() -> TestResult {
     let abort = abort_source.token();
     let store = engine.usage_store()?;
     assert!(collector.flush(&store, budget, &abort).await? >= 2);
-    let target = UsageTarget::Engine(EngineKind::Pg);
+    let target = UsageTarget::Engine(EngineId::PG);
     let rows = store
-      .scan_range(target, &raw_hour_range(hour_a, hour_b + 1), budget, &abort)
+      .scan_range(target, &all_colocated_range(), budget, &abort)
       .await?;
     let mut saw_a = false;
     let mut saw_b = false;
     for row in rows {
-      let key = decode_raw_hourly_key(&row.key).ok_or("raw key")?;
-      let delta = decode_raw_delta(&row.value)?;
-      if key.hour == hour_a {
-        assert_eq!(delta.read_row_cnt, 2);
+      let Some((_, table_id, tag)) = parse_colocated_usage_key(&row.key) else {
+        continue;
+      };
+      if tag != b'r' || table_id != UsageDeltaRow::TABLE {
+        continue;
+      }
+      let delta = decode_usage_delta_row(&row.value)?;
+      if delta.hour_ts == hour_a {
+        assert_eq!(delta.req_cnt, 2);
         saw_a = true;
-      } else if key.hour == hour_b {
-        assert_eq!(delta.read_row_cnt, 3);
+      } else if delta.hour_ts == hour_b {
+        assert_eq!(delta.req_cnt, 3);
         saw_b = true;
       }
     }

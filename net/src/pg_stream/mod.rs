@@ -16,8 +16,7 @@ mod out;
 use core::{fmt, time::Duration};
 use std::rc::Rc;
 
-use anydb_engine_spi::IdleTls;
-use anydb_net::{Error as AnydbNetError, FrameCodec, FramedStream, IdleFramed};
+use anydb_net::{Error as AnydbNetError, FrameCodec, FramedStream, IdleFramed, IdleTls};
 use anydb_pg_proto::{MAX_STARTUP_PACKET_LEN, MAX_UNAUTH_FRAME_LEN, ProtoError, SSL_REQUEST_CODE};
 use hio::{PlatDriver, current_net_core, net::AsyncReadable, tcp::TcpStream};
 use hio_buf::BufPool;

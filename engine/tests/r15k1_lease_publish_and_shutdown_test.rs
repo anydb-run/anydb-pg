@@ -9,9 +9,8 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{
-  EngineKind, KeyspaceCodec, LeaseOwnerId, NodeId, OrgId, TimeoutBudget, TimeoutCeiling, Tso,
-};
+use anydb_base::{LeaseOwnerId, NodeId, OrgId, TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_spi_type::{EngineId, KeyspaceCodec};
 use anydb_catalog::{Catalog, CatalogInvalidation, MeshLockWake, NodeLease};
 use anydb_cdc::{CdcChangeBatch, InvalidationKey, PipelineCfg};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
@@ -26,9 +25,10 @@ use anydb_pg_engine::{
   run_topology_with_boot,
 };
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_plugin_spi::PluginSet;
-use anydb_runtime::{AnyDbConfig, CdcFeedSpi, CdcOpen, Result as RuntimeResult, RuntimeCdcFeed};
-use anydb_usage::{KvUsageStore, UsageStore, UsageTarget, raw_hour_range};
+use anydb_plugin_core::PluginSet;
+use anydb_pg_engine::cdc_feed::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed};
+use anydb_pg_engine::{AnyDbConfig, Error as RuntimeError, Result as RuntimeResult};
+use anydb_usage::{KvUsageStore, UsageStore, UsageTarget, all_colocated_range};
 use hio::MockRuntime;
 use hio_chan::{MAsyncRx, mpmc, spsc};
 use hio_exec::sleep;
@@ -78,7 +78,7 @@ async fn seed_table<B: KvStore + Clone + 'static>(
   org_name: &str,
   db_name: &str,
   table_name: &str,
-) -> Result<(EmbedSqlSession<B>, anydb_engine_spi::SessionIdentity), String> {
+) -> Result<(EmbedSqlSession<B>, anydb_spi_tenant::SessionIdentity), String> {
   let (org, db, role) = engine
     .seed(org_name, db_name, "admin", TimeoutCeiling::default())
     .await
@@ -148,7 +148,7 @@ fn boot_local(
   node_id: u32,
 ) -> RuntimeResult<EngineCtx<ScopedMemKvStore>> {
   let codec = support::resolve_keyspace(cluster, cfg)
-    .map_err(|err| anydb_runtime::Error::config(err.to_string()))?;
+    .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
   let client = cluster.scoped(codec);
   EngineCtx::from_backend_with_wake(client, cfg, node_id, Rc::new(MeshLockWake::new()?))
 }
@@ -193,10 +193,12 @@ fn closed_report_channel_aborts_serializable_publish_without_mutating_lease() ->
         exec(&mut session, "COMMIT").await?;
 
         // Stop Infra and wait until the lease is released, proving `report_rx` was dropped.
+        // `infra` waits up to `USAGE_FLUSH_TIMEOUT_MS` (5s) for worker exit before
+        // calling `finish_node_shutdown`, so allow >5s here.
         drop(stop_tx);
         let catalog = Catalog::new(check).map_err(|err| err.to_string())?;
         let mut released = false;
-        for _ in 0..100 {
+        for _ in 0..160 {
           if catalog
             .get_node_lease(u64::from(node_id), TimeoutBudget::empty())
             .await
@@ -206,7 +208,7 @@ fn closed_report_channel_aborts_serializable_publish_without_mutating_lease() ->
             released = true;
             break;
           }
-          sleep(Duration::from_millis(5)).await;
+          sleep(Duration::from_millis(50)).await;
         }
         if !released {
           return Err(String::from(
@@ -284,8 +286,8 @@ fn concurrent_workers_keep_oldest_snapshot_and_monotonic_watermark() -> TestResu
   let shared = new_shared_client(&cfg)?;
   let check = shared.clone();
   let (stop_tx, stop_rx) = mpmc::null_async();
-  let (w1_ready_tx, w1_ready_rx) = mpmc::bounded_async::<u64>(1);
-  let (w2_done_tx, w2_done_rx) = mpmc::bounded_async::<()>(1);
+  let (w1_ready_tx, w1_ready_rx) = mpmc::bounded_async::<Result<u64, String>>(1);
+  let (w2_done_tx, w2_done_rx) = mpmc::bounded_async::<Result<(), String>>(1);
   run_shared(
     SharedRunCfg {
       node_id,
@@ -303,33 +305,48 @@ fn concurrent_workers_keep_oldest_snapshot_and_monotonic_watermark() -> TestResu
       let w2_done_rx = w2_done_rx.clone();
       async move {
         if core == 1 {
-          let (mut session, _) = seed_table(
-            &engine,
-            "r15k1_conc_w1",
-            "r15k1_conc_w1_db",
-            "r15k1_conc_w1_t",
-          )
-          .await?;
-          let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
-            InvalidationKey::Org {
-              org_id: OrgId::new(1),
-            },
-            Tso::new(300),
-          ));
-          exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
-          exec(&mut session, "SELECT id FROM r15k1_conc_w1_t").await?;
-          let ts1 = engine.oldest_active_start_ts();
-          if ts1 == 0 {
-            return Err(String::from("worker 1 snapshot timestamp must be nonzero"));
+          let setup = async {
+            let (mut session, _) = seed_table(
+              &engine,
+              "r15k1_conc_w1",
+              "r15k1_conc_w1_db",
+              "r15k1_conc_w1_t",
+            )
+            .await?;
+            let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
+              InvalidationKey::Org {
+                org_id: OrgId::new(1),
+              },
+              Tso::new(300),
+            ));
+            exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
+            exec(&mut session, "SELECT id FROM r15k1_conc_w1_t").await?;
+            let ts1 = engine.oldest_active_start_ts();
+            if ts1 == 0 {
+              return Err(String::from("worker 1 snapshot timestamp must be nonzero"));
+            }
+            Ok((session, ts1))
           }
-          w1_ready_tx
-            .send(ts1)
-            .await
-            .map_err(|_| String::from("failed to notify worker 2"))?;
-          w2_done_rx
+          .await;
+          let (mut session, _ts1) = match setup {
+            Ok((session, ts1)) => {
+              w1_ready_tx
+                .send(Ok(ts1))
+                .await
+                .map_err(|_| String::from("failed to notify worker 2"))?;
+              (session, ts1)
+            }
+            Err(err) => {
+              let _ = w1_ready_tx.send(Err(err.clone())).await;
+              drop(stop_tx);
+              return Err(err);
+            }
+          };
+          let w2_res = w2_done_rx
             .recv()
             .await
             .map_err(|_| String::from("worker 2 dropped before verification"))?;
+          w2_res?;
           exec(&mut session, "COMMIT").await?;
           drop(stop_tx);
           Ok(())
@@ -337,63 +354,76 @@ fn concurrent_workers_keep_oldest_snapshot_and_monotonic_watermark() -> TestResu
           let ts1 = w1_ready_rx
             .recv()
             .await
-            .map_err(|_| String::from("worker 1 dropped before pinning snapshot"))?;
-          let (mut session, _) = seed_table(
-            &engine,
-            "r15k1_conc_w2",
-            "r15k1_conc_w2_db",
-            "r15k1_conc_w2_t",
-          )
-          .await?;
-          let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
-            InvalidationKey::Org {
-              org_id: OrgId::new(1),
-            },
-            Tso::new(100),
-          ));
-          exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
-          exec(&mut session, "SELECT id FROM r15k1_conc_w2_t").await?;
+            .map_err(|_| String::from("worker 1 dropped before pinning snapshot"))??;
+          let run = async {
+            let (mut session, _) = seed_table(
+              &engine,
+              "r15k1_conc_w2",
+              "r15k1_conc_w2_db",
+              "r15k1_conc_w2_t",
+            )
+            .await?;
+            let _ = engine.apply_invalidation(RuntimeInvalidation::from_key(
+              InvalidationKey::Org {
+                org_id: OrgId::new(1),
+              },
+              Tso::new(100),
+            ));
+            exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
+            exec(&mut session, "SELECT id FROM r15k1_conc_w2_t").await?;
 
-          let catalog = Catalog::new(check).map_err(|err| err.to_string())?;
-          let first_lease = catalog
-            .get_node_lease(u64::from(node_id), TimeoutBudget::empty())
-            .await
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| String::from("node lease missing after worker 2 publish"))?;
-          if first_lease.oldest_active_start_ts != ts1 {
-            return Err(format!(
-              "worker 2 overwrote worker 1 snapshot: expected {ts1}, got {}",
-              first_lease.oldest_active_start_ts
-            ));
-          }
-          let prev = first_lease.applied_control_ts;
-          exec(&mut session, "COMMIT").await?;
+            let catalog = Catalog::new(check).map_err(|err| err.to_string())?;
+            let first_lease = catalog
+              .get_node_lease(u64::from(node_id), TimeoutBudget::empty())
+              .await
+              .map_err(|err| err.to_string())?
+              .ok_or_else(|| String::from("node lease missing after worker 2 publish"))?;
+            if first_lease.oldest_active_start_ts != ts1 {
+              return Err(format!(
+                "worker 2 overwrote worker 1 snapshot: expected {ts1}, got {}",
+                first_lease.oldest_active_start_ts
+              ));
+            }
+            let prev = first_lease.applied_control_ts;
+            exec(&mut session, "COMMIT").await?;
 
-          exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
-          exec(&mut session, "SELECT id FROM r15k1_conc_w2_t").await?;
-          let second_lease = catalog
-            .get_node_lease(u64::from(node_id), TimeoutBudget::empty())
-            .await
-            .map_err(|err| err.to_string())?
-            .ok_or_else(|| String::from("node lease missing after second publish"))?;
-          if second_lease.applied_control_ts < prev {
-            return Err(format!(
-              "applied_control_ts regressed from {prev} to {}",
-              second_lease.applied_control_ts
-            ));
+            exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
+            exec(&mut session, "SELECT id FROM r15k1_conc_w2_t").await?;
+            let second_lease = catalog
+              .get_node_lease(u64::from(node_id), TimeoutBudget::empty())
+              .await
+              .map_err(|err| err.to_string())?
+              .ok_or_else(|| String::from("node lease missing after second publish"))?;
+            if second_lease.applied_control_ts < prev {
+              return Err(format!(
+                "applied_control_ts regressed from {prev} to {}",
+                second_lease.applied_control_ts
+              ));
+            }
+            if second_lease.oldest_active_start_ts != ts1 {
+              return Err(format!(
+                "oldest_active_start_ts drifted from {ts1} to {}",
+                second_lease.oldest_active_start_ts
+              ));
+            }
+            exec(&mut session, "COMMIT").await?;
+            Ok(())
           }
-          if second_lease.oldest_active_start_ts != ts1 {
-            return Err(format!(
-              "oldest_active_start_ts drifted from {ts1} to {}",
-              second_lease.oldest_active_start_ts
-            ));
+          .await;
+          match run {
+            Ok(()) => {
+              w2_done_tx
+                .send(Ok(()))
+                .await
+                .map_err(|_| String::from("failed to notify worker 1"))?;
+              Ok(())
+            }
+            Err(err) => {
+              let _ = w2_done_tx.send(Err(err.clone())).await;
+              drop(stop_tx);
+              Err(err)
+            }
           }
-          exec(&mut session, "COMMIT").await?;
-          w2_done_tx
-            .send(())
-            .await
-            .map_err(|_| String::from("failed to notify worker 1"))?;
-          Ok(())
         }
       }
     },
@@ -566,11 +596,11 @@ fn shutdown_with_pending_snapshot_rpc_drains_fast_and_flushes_usage() -> TestRes
       None,
       None,
     );
-    let store = KvUsageStore::new(verify_client.clone()).with_engine(EngineKind::Pg, verify_client);
+    let store = KvUsageStore::new(verify_client.clone()).with_engine(EngineId::PG, verify_client);
     store
       .scan_range(
-        UsageTarget::Engine(EngineKind::Pg),
-        &raw_hour_range(0, u64::MAX),
+        UsageTarget::Engine(EngineId::PG),
+        &all_colocated_range(),
         budget,
         &abort.token(),
       )

@@ -1,5 +1,6 @@
 //! Trigger creation DDL.
 
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 
 use super::{
@@ -11,6 +12,7 @@ use super::{
   },
   resolve_trigger_relation,
 };
+use crate::{engine::OrgId, static_rel::spi_to_base_sql_type};
 
 pub(crate) async fn exec_create_trigger<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
@@ -160,7 +162,12 @@ pub(crate) async fn exec_create_trigger<B: KvStore + Clone + 'static>(
           .catalog
           .dir
           .borrow()
-          .table_in(auth.org_id, auth.db_id, sid, tbl)
+          .table_in(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            sid,
+            tbl,
+          )
           .is_some()
       })
       .ok_or_else(|| {
@@ -173,7 +180,12 @@ pub(crate) async fn exec_create_trigger<B: KvStore + Clone + 'static>(
       .catalog
       .dir
       .borrow()
-      .table_in(auth.org_id, auth.db_id, from_schema, &from_name)
+      .table_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        from_schema,
+        &from_name,
+      )
       .map(|embed| embed.meta.table_id)
       .ok_or_else(|| {
         PgDiag::new(
@@ -263,13 +275,19 @@ pub(crate) async fn exec_create_trigger<B: KvStore + Clone + 'static>(
     }
     let target_id = TableId::new(target.rel_id);
     let is_partitioned = !target.is_view
-      && engine
-        .tier2
-        .is_partitioned(auth.org_id, auth.db_id, target_id);
+      && engine.tier2.is_partitioned(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        target_id,
+      );
     let is_partition_child = !target.is_view
       && engine
         .tier2
-        .parent_of_child(auth.org_id, auth.db_id, target_id)
+        .parent_of_child(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          target_id,
+        )
         .is_some();
     if is_partitioned || is_partition_child {
       return Err(pg_error(
@@ -320,7 +338,11 @@ pub(crate) async fn exec_create_trigger<B: KvStore + Clone + 'static>(
           .catalog
           .dir
           .borrow()
-          .schema(auth.org_id, auth.db_id, schema)
+          .schema(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            schema,
+          )
           .is_none()
         {
           return Err(pg_error(
@@ -341,15 +363,15 @@ pub(crate) async fn exec_create_trigger<B: KvStore + Clone + 'static>(
       .iter()
       .map(|entry| {
         if entry == "$user" {
-          auth.role_name.to_string()
+          auth.principal_name.to_string()
         } else {
           entry.clone()
         }
       })
       .collect();
     match engine.tier2.resolve_trigger_function(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       func_schema_opt,
       func_name,
       &resolved_search,
@@ -358,7 +380,10 @@ pub(crate) async fn exec_create_trigger<B: KvStore + Clone + 'static>(
       Err((sqlstate, message)) => {
         // Also check plugin-registered functions so a non-trigger plugin function reports
         // `42P17` rather than `42883`.
-        let plugin_scope = engine.plugin_scope(auth.org_id, auth.db_id);
+        let plugin_scope = engine.plugin_scope(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+        );
         if let Some(plugin_fn) =
           engine
             .plugin
@@ -366,7 +391,7 @@ pub(crate) async fn exec_create_trigger<B: KvStore + Clone + 'static>(
             .borrow()
             .resolve_func_in(plugin_scope, func_name, 0)
         {
-          if plugin_fn.ret_ty != SqlType::Trigger {
+          if spi_to_base_sql_type(plugin_fn.ret_ty) != SqlType::Trigger {
             return Err(pg_error(
               SQLSTATE_INVALID_OBJECT_DEFINITION,
               format!("function {func_name}() must return type trigger"),
@@ -428,7 +453,11 @@ pub(crate) async fn exec_create_trigger<B: KvStore + Clone + 'static>(
   let live_id = if local_id.is_none() {
     catalog_store::live_trigger_id(
       &engine.catalog.kv,
-      (auth.org_id, auth.db_id, target.schema_id),
+      (
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        target.schema_id,
+      ),
       target.rel_id,
       &name,
       budget,
@@ -451,7 +480,11 @@ pub(crate) async fn exec_create_trigger<B: KvStore + Clone + 'static>(
     Some(id) => id,
     None => u64::from(
       engine
-        .alloc_oid(auth.org_id, auth.db_id, budget)
+        .alloc_oid(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          budget,
+        )
         .await
         .map_err(store_diag)?,
     ),
@@ -460,8 +493,8 @@ pub(crate) async fn exec_create_trigger<B: KvStore + Clone + 'static>(
   catalog_store::persist_trigger_row(
     &engine.catalog.kv,
     catalog_store::MetaKey {
-      org_id: auth.org_id,
-      db_id: auth.db_id,
+      org_id: OrgId::new(auth.tenant_id.get()),
+      db_id: DatabaseId::new(auth.db_id.get()),
       schema_id: target.schema_id,
       object_id: trig_id,
     },

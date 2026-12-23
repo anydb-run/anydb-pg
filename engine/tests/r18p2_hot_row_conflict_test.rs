@@ -10,11 +10,13 @@ use std::{
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::{KvErr, KvStore};
-use anydb_pg_engine::{AnyDbBuilder, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{
+  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup,
+  cdc_feed::BackgroundCdcFeed,
+};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgResult, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
-use anydb_runtime_mock::MockCdcFeed;
+use anydb_spi_kv::{KvErr, KvStore};
+use anydb_spi_type::Epoch;
 use hio::{JoinHandle, MockRuntime, try_spawn_local};
 use hio_sync::{AbortSource, AbortToken};
 use probe_store::{ProbeCdcFeed, ProbeFault, ProbeMetric, ProbeStore};
@@ -55,7 +57,7 @@ async fn setup_conflict_instance() -> Result<
   (
     AnyDbInstance<ProbeStore, ProbeCdcFeed>,
     Rc<EngineCtx<ProbeStore>>,
-    anydb_engine_spi::SessionIdentity,
+    anydb_spi_tenant::SessionIdentity,
     Rc<ProbeMetric>,
   ),
   Box<dyn error::Error>,
@@ -91,9 +93,9 @@ async fn setup_conflict_instance() -> Result<
 
 async fn setup_mock_instance() -> Result<
   (
-    AnyDbInstance<ScopedMemKvStore, MockCdcFeed>,
+    AnyDbInstance<ScopedMemKvStore, BackgroundCdcFeed>,
     Rc<EngineCtx<ScopedMemKvStore>>,
-    anydb_engine_spi::SessionIdentity,
+    anydb_spi_tenant::SessionIdentity,
   ),
   Box<dyn error::Error>,
 > {
@@ -327,7 +329,10 @@ fn autocommit_insert_retries_transient_errors_but_not_unique_or_undetermined() -
     metric.reset();
     {
       let mut q = metric.data_commit_fault_q.borrow_mut();
-      q.push_back(KvErr::StaleEpoch { expected: anydb_spi_type::Epoch::new(2), actual: anydb_spi_type::Epoch::new(1) });
+      q.push_back(KvErr::StaleEpoch {
+        expected: Epoch::new(2),
+        actual: Epoch::new(1),
+      });
       q.push_back(KvErr::KeyLocked);
     }
     sql(
@@ -363,7 +368,9 @@ fn autocommit_insert_retries_transient_errors_but_not_unique_or_undetermined() -
     metric
       .data_commit_fault_q
       .borrow_mut()
-      .push_back(KvErr::Unavailable("transaction outcome undetermined".into()));
+      .push_back(KvErr::Unavailable(
+        "transaction outcome undetermined".into(),
+      ));
     let before = data_commit_cnt(&metric);
     let undet_err = sql(
       session

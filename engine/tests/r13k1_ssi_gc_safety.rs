@@ -4,7 +4,8 @@ mod support;
 
 use std::{error, rc::Rc};
 
-use anydb_base::{KeyspaceCodec, LeaseOwnerId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{LeaseOwnerId, OrgId, TimeoutBudget, TimeoutCeiling};
+use anydb_spi_type::KeyspaceCodec;
 use anydb_catalog::{Catalog, GcLease, MeshLockWake, NodeLease, node_lease_key};
 use anydb_ddl::{GcLeaseStamp, GcQueue};
 use anydb_index::Handle;
@@ -12,7 +13,7 @@ use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use anydb_store::{SqlTxn, SqlTxnCfg, row_prefix, ssi_write_key};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -46,9 +47,9 @@ struct Fixture {
   engine: Rc<support::MockEngine>,
   cluster: MockKvCluster,
   codec: KeyspaceCodec,
-  org: anydb_org::OrgMeta,
+  org: anydb_tenant::TenantMeta,
   db: anydb_catalog::DatabaseMeta,
-  role: anydb_org::OrgRole,
+  role: anydb_pg_engine::PgRoleRecord,
 }
 
 async fn fixture(node_id: u32, cfg: AnyDbConfig) -> Result<Fixture, Box<dyn error::Error>> {
@@ -160,7 +161,7 @@ fn no_active_reader_reclaims_history_and_rejects_stale_new_reader() -> TestResul
     let phys = {
       let dir = f.engine.probe().dir.borrow();
       let table = dir
-        .table(f.org.org_id, f.db.db_id, "ssi_proof_t")
+        .table(OrgId::new(f.org.tenant_id), f.db.db_id, "ssi_proof_t")
         .ok_or("created table is missing")?;
       table.meta.phys_table_id
     };
@@ -241,7 +242,7 @@ fn lost_registration_blocks_commit_without_business_residue() -> TestResult {
     let phys = {
       let dir = f.engine.probe().dir.borrow();
       let table = dir
-        .table(f.org.org_id, f.db.db_id, "ssi_proof_t")
+        .table(OrgId::new(f.org.tenant_id), f.db.db_id, "ssi_proof_t")
         .ok_or("created table is missing")?;
       table.meta.phys_table_id
     };
@@ -310,7 +311,7 @@ fn expired_node_lease_blocks_commit_without_business_residue() -> TestResult {
     let phys = {
       let dir = f.engine.probe().dir.borrow();
       let table = dir
-        .table(f.org.org_id, f.db.db_id, "ssi_proof_t")
+        .table(OrgId::new(f.org.tenant_id), f.db.db_id, "ssi_proof_t")
         .ok_or("created table is missing")?;
       table.meta.phys_table_id
     };
@@ -357,9 +358,9 @@ fn two_nodes_keep_later_epoch_and_fail_write_skew() -> TestResult {
     };
     let f = fixture(223, cfg.clone()).await?;
     let peer = Rc::new(f.engine.clone_core(&cfg)?);
-    peer.mark_db_stale(f.org.org_id, f.db.db_id, 0, None);
+    peer.mark_db_stale(OrgId::new(f.org.tenant_id), f.db.db_id, 0, None);
     peer
-      .ensure_db_loaded(f.org.org_id, f.db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(f.org.tenant_id), f.db.db_id, TimeoutBudget::empty())
       .await?;
     let mut node_a = EmbedSqlSession::new(
       Rc::clone(&f.engine),
@@ -372,7 +373,7 @@ fn two_nodes_keep_later_epoch_and_fail_write_skew() -> TestResult {
     let phys = {
       let dir = f.engine.probe().dir.borrow();
       let table = dir
-        .table(f.org.org_id, f.db.db_id, "ssi_proof_t")
+        .table(OrgId::new(f.org.tenant_id), f.db.db_id, "ssi_proof_t")
         .ok_or("created table is missing")?;
       table.meta.phys_table_id
     };

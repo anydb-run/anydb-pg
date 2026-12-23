@@ -2,15 +2,14 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_spi_kv::KvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
-use probe_store::{ProbeMetric, ProbeStore};
+use probe_store::{ProbeCdcFeed, ProbeMetric, ProbeStore};
 use worker::{diag, on_worker};
 
 use crate::{probe_store, support, worker};
@@ -18,21 +17,27 @@ use crate::{probe_store, support, worker};
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 async fn new_session() -> Result<
-  (EmbedSqlSession<ProbeStore>, Rc<ProbeMetric>),
+  (
+    AnyDbInstance<ProbeStore, ProbeCdcFeed>,
+    EmbedSqlSession<ProbeStore>,
+    Rc<ProbeMetric>,
+  ),
   Box<dyn error::Error>,
 > {
   let cfg = AnyDbConfig::default();
   let cluster = MockKvCluster::new();
   let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
   let (client, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
-  let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
-    client, keyspace, &cfg,
-  )?);
+  let engine = EngineCtx::from_backend_with_keyspace(client, keyspace, &cfg)?;
+  let instance = AnyDbBuilder::new(cfg)
+    .build_with_engine(engine, Tso::ZERO)
+    .await?;
+  let engine = instance.engine_handle();
   let (org, database, role) = engine
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
   let auth = auth_lookup(org, database, role).identity.clone();
-  Ok((EmbedSqlSession::new(engine, auth), metric))
+  Ok((instance, EmbedSqlSession::new(engine, auth), metric))
 }
 
 async fn exec_ok<'s, B: KvStore + Clone + 'static>(
@@ -85,7 +90,7 @@ fn r6s5_pg_insert_and_copy_batch_probe_counts_and_equivalence() -> TestResult {
   on_worker(|| {
     let rt = MockRuntime::new().map_err(|err| err.to_string())?;
     rt.block_on(async {
-      let (mut session, metric) = new_session().await?;
+      let (instance, mut session, metric) = new_session().await?;
       exec_ok(
         &mut session,
         "CREATE TABLE t_ins (id int PRIMARY KEY, u1 text UNIQUE, u2 int UNIQUE)",
@@ -126,7 +131,14 @@ fn r6s5_pg_insert_and_copy_batch_probe_counts_and_equivalence() -> TestResult {
           .await
           .map_err(diag)?;
         assert_eq!(copied, u64::try_from(cnt).unwrap_or(0));
-        assert_eq!(metric.batch_get_req_cnt.get(), expected_round);
+        // The first non-pristine write to `t_cp` verifies its schema fence once
+        // (+1 batch_get); later COPY rounds reuse the verified node-lease proof.
+        let expected_copy_round = if cnt == 1 {
+          expected_round + 1
+        } else {
+          expected_round
+        };
+        assert_eq!(metric.batch_get_req_cnt.get(), expected_copy_round);
       }
 
       // Equivalence on duplicate rejection (first error + final row count).
@@ -170,6 +182,7 @@ fn r6s5_pg_insert_and_copy_batch_probe_counts_and_equivalence() -> TestResult {
       let cp_cnt = first_cell_text(&exec_ok(&mut session, "SELECT count(*) FROM t_cp").await?)?;
       assert_eq!(ins_cnt, "1");
       assert_eq!(cp_cnt, "1");
+      instance.shutdown().await?;
       Ok::<(), Box<dyn error::Error>>(())
     })
     .map_err(|err| err.to_string())?;
@@ -182,7 +195,7 @@ fn r6s5_pg_insert_select_returning_over_chunk_and_partition() -> TestResult {
   on_worker(|| {
     let rt = MockRuntime::new().map_err(|err| err.to_string())?;
     rt.block_on(async {
-      let (mut session, metric) = new_session().await?;
+      let (instance, mut session, metric) = new_session().await?;
       exec_ok(
         &mut session,
         "CREATE TABLE src_t (id int PRIMARY KEY, u1 text, u2 int)",
@@ -201,10 +214,12 @@ fn r6s5_pg_insert_select_returning_over_chunk_and_partition() -> TestResult {
         "INSERT INTO dst_t SELECT id, u1, u2 FROM src_t ORDER BY id RETURNING id",
       )
       .await?;
+      // 12 batch probe rounds (ceil(1500/128)) + 4 first-write checks on
+      // unverified `dst_t` (1 schema fence batch_get + 3 durable table-lock checks).
       assert_eq!(
         metric.batch_get_req_cnt.get(),
-        12,
-        "ceil(1500/128) == 12 batches"
+        16,
+        "ceil(1500/128) == 12 batches plus initial fence/table-lock checks"
       );
       let [ExecOutput::RowSet(batch)] = out.as_slice() else {
         return Err("returning row set expected".into());
@@ -238,15 +253,17 @@ fn r6s5_pg_insert_select_returning_over_chunk_and_partition() -> TestResult {
       }
       metric.reset();
       exec_ok(&mut session, &ins_pt).await?;
+      // 2 batch probe rounds + 1 initial schema-fence check for leaf partitions `pt_a`/`pt_b`.
       assert_eq!(
         metric.batch_get_req_cnt.get(),
-        2,
-        "256 rows across partitions = 2 rounds"
+        3,
+        "256 rows across partitions = 2 probe rounds + 1 initial partition fence check"
       );
       assert_eq!(
         first_cell_text(&exec_ok(&mut session, "SELECT count(*) FROM pt").await?)?,
         "256"
       );
+      instance.shutdown().await?;
       Ok::<(), Box<dyn error::Error>>(())
     })
     .map_err(|err| err.to_string())?;
@@ -259,7 +276,7 @@ fn r6s5_pg_savepoint_conflict_update_nextval_and_trigger_fallback() -> TestResul
   on_worker(|| {
     let rt = MockRuntime::new().map_err(|err| err.to_string())?;
     rt.block_on(async {
-      let (mut session, metric) = new_session().await?;
+      let (instance, mut session, metric) = new_session().await?;
       exec_ok(
         &mut session,
         "CREATE TABLE sp_t (id int PRIMARY KEY, u1 text UNIQUE)",
@@ -368,6 +385,7 @@ fn r6s5_pg_savepoint_conflict_update_nextval_and_trigger_fallback() -> TestResul
         first_cell_text(&exec_ok(&mut session, "SELECT note FROM trig_t WHERE id = 3").await?)?,
         "c_ok"
       );
+      instance.shutdown().await?;
       Ok::<(), Box<dyn error::Error>>(())
     })
     .map_err(|err| err.to_string())?;

@@ -1,3 +1,5 @@
+use anydb_base::OrgId;
+
 use super::*;
 use crate::support;
 
@@ -9,10 +11,8 @@ fn catalog_rows_support_lease_style_compare_and_put() -> TestResult {
     let (org, database, _role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let mut backend = engine.repl_backend_with::<MockCdcFeed>(
-      org.org_id.get(),
-      database.db_id.get(),
-    );
+    let mut backend =
+      engine.repl_backend_with::<BackgroundCdcFeed>(org.tenant_id, database.db_id.get());
     assert_eq!(backend.keyspace_id(), engine.probe().keyspace.id().get());
     assert_eq!(backend.cluster_id(), 1);
     let key = b"repl/slot/s1";
@@ -92,7 +92,7 @@ fn subscription_ddl_parses_options_and_cleans_up() -> TestResult {
     {
       let dir = engine.probe().dir.borrow();
       let entry = dir
-        .subscription_li(org.org_id, database.db_id)
+        .subscription_li(OrgId::new(org.tenant_id), database.db_id)
         .find(|s| s.name == "sub_opts")
         .ok_or("missing subscription entry")?;
       assert!(!entry.enabled);
@@ -107,7 +107,7 @@ fn subscription_ddl_parses_options_and_cleans_up() -> TestResult {
       engine
         .probe().dir
         .borrow()
-        .subscription_li(org.org_id, database.db_id)
+        .subscription_li(OrgId::new(org.tenant_id), database.db_id)
         .next()
         .is_none()
     );
@@ -124,14 +124,12 @@ fn replication_slot_listing_reads_persisted_slots() -> TestResult {
     let (org, database, _role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let backend = engine.repl_backend_with::<MockCdcFeed>(
-      org.org_id.get(),
-      database.db_id.get(),
-    );
+    let backend =
+      engine.repl_backend_with::<BackgroundCdcFeed>(org.tenant_id, database.db_id.get());
     let slot = SlotState::new("slot_a", "pgoutput", 0x10_0000_0010);
     backend
       .put(
-        &slot_key(org.org_id.get(), database.db_id.get(), "slot_a"),
+        &slot_key(org.tenant_id, database.db_id.get(), "slot_a"),
         &slot.encode()?,
       )
       .await?;

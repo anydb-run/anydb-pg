@@ -3,17 +3,16 @@
 use core::{cell::RefCell, mem::take};
 use std::rc::Rc;
 
-use anydb_base::{
-  DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling, Tso,
-};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, Tso};
 use anydb_catalog::TableMeta;
-use anydb_engine_spi::SessionIdentity;
 use anydb_pg_proto::{PgOutputVersion, ReplHandlerSpi, ReplMsg, ReplOutcome, ReplStreamSpi};
 use anydb_pg_repl::{
   ChangeBatch, Error, LsnTsoCodec, Origin, PgReplService, PgReplSink, PgReplStream, ReplBackend,
   ReplConfig, ReplWrite, Result, SlotState, SnapshotRecord, StreamSetup, StreamingMode, service_id,
   slot_id, slot_key, snapshot_key, system_id,
 };
+use anydb_spi_tenant::SessionIdentity;
+use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, PrincipalId, TenantId};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use ihash::HashMap;
@@ -203,21 +202,18 @@ fn config() -> ReplConfig {
 
 fn session(can_replicate: bool) -> SessionIdentity {
   SessionIdentity {
-    user_id: None,
-    engine: EngineKind::Pg,
-    org_id: OrgId::new(1),
-    org_name: "org".into(),
-    db_id: DatabaseId::new(1),
+    engine_id: EngineId::PG,
+    tenant_id: TenantId::new(1).expect("tenant"),
+    tenant_name: "org".into(),
+    db_id: SpiDatabaseId::new(1),
     db_name: "app".into(),
-    role_id: RoleId::new(1),
-    role_name: "repl".into(),
-    scope: RoleScope::ClusterSuperuser,
+    principal_id: PrincipalId::new(1).expect("principal"),
+    principal_name: "repl".into(),
     is_superuser: can_replicate,
+    is_system: false,
     can_replicate,
     require_tls: false,
-    org_ceiling: TimeoutCeiling::default(),
-    db_ceiling: TimeoutCeiling::default(),
-    role_ceiling: TimeoutCeiling::default(),
+    timeout_ceiling_ms: u64::MAX,
   }
 }
 

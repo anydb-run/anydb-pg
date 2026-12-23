@@ -3,20 +3,19 @@
 
 use std::{error, rc::Rc, time::Duration};
 
-use anydb_base::{LeaseOwnerId, TimeoutBudget, TimeoutCeiling, tso_physical_ms};
+use anydb_base::{LeaseOwnerId, OrgId, TimeoutBudget, TimeoutCeiling, tso_physical_ms};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal};
-use anydb_engine_spi::SessionIdentity;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_net::{PID_NODE_MASK, pid_node_id};
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, QueryOutcome,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome,
   auth::auth_lookup,
+  cdc_feed::BackgroundCdcFeed,
   cluster::{EmbedCancelListener, EmbedNotifyListener},
 };
 use anydb_pg_proto::{BindReq, ExecOutput, PgResult, SqlSessionSpi};
 use anydb_pg_server::cluster::{CancelListenerSpi, NotifyListenerSpi};
-use anydb_runtime::AnyDbConfig;
-use anydb_runtime_mock::MockCdcFeed;
+use anydb_spi_tenant::SessionIdentity;
 use hio::MockRuntime;
 use hio_exec::sleep;
 use hio_sync::AbortSource;
@@ -333,7 +332,7 @@ fn notify_isolated_between_org_and_database() -> TestResult {
         .seed("iso_tb", "iso_db", "iso_ub", TimeoutCeiling::default())
         .await?;
       let db_a2 = engine
-        .ensure_database(org_a.org_id, "iso_da2", role_a.role_id)
+        .ensure_database(OrgId::new(org_a.tenant_id), "iso_da2", role_a.role_id)
         .await?;
       let auth_a = auth_lookup(org_a.clone(), db_a, role_a.clone()).identity;
       let auth_a2 = auth_lookup(org_a, db_a2, role_a).identity;
@@ -372,7 +371,7 @@ fn disconnected_sender_still_suppresses_local_echo() -> TestResult {
       let mut listener_sess = session_for(&engine, auth.clone());
       exec(&mut listener_sess, "LISTEN echo_chan").await?;
       let mut listener =
-        EmbedNotifyListener::<_, MockCdcFeed>::with_feed(Rc::clone(&engine)).await?;
+        EmbedNotifyListener::<_, BackgroundCdcFeed>::with_feed(Rc::clone(&engine)).await?;
       listener.poll().await?;
 
       let mut sender = session_for(&engine, auth);
@@ -410,7 +409,7 @@ fn remote_cancel_aborts_an_in_flight_query() -> TestResult {
         )
         .await?;
 
-      let _tid = org.org_id;
+      let _tid = OrgId::new(org.tenant_id);
       let _did = db.db_id;
       let auth = auth_lookup(org, db, role).identity;
       let mut sess = session_for(&node_b, auth);
@@ -442,7 +441,7 @@ fn remote_cancel_aborts_an_in_flight_query() -> TestResult {
           )
           .await?;
         let mut listener =
-          EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node_b)).await?;
+          EmbedCancelListener::<_, BackgroundCdcFeed>::with_feed(Rc::clone(&node_b)).await?;
         listener.poll().await?;
         Ok::<(), Box<dyn error::Error>>(())
       };
@@ -471,7 +470,7 @@ fn remote_terminate_marks_the_session_permanently() -> TestResult {
         .seed("term2_t", "term2_db", "term2_u", TimeoutCeiling::default())
         .await?;
 
-      let _tid = org.org_id;
+      let _tid = OrgId::new(org.tenant_id);
       let _did = db.db_id;
       let auth = auth_lookup(org, db, role).identity;
       let mut sess = session_for(&node_b, auth);
@@ -503,7 +502,7 @@ fn remote_terminate_marks_the_session_permanently() -> TestResult {
           )
           .await?;
         let mut listener =
-          EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&node_b)).await?;
+          EmbedCancelListener::<_, BackgroundCdcFeed>::with_feed(Rc::clone(&node_b)).await?;
         listener.poll().await?;
         Ok::<(), Box<dyn error::Error>>(())
       };
@@ -540,7 +539,7 @@ fn extended_query_runs_the_cluster_hooks_and_restores_idle() -> TestResult {
         )
         .await?;
       role.bypass_rls = true;
-      let tid = org.org_id;
+      let tid = OrgId::new(org.tenant_id);
       let did = db.db_id;
       let mut auth = auth_lookup(org, db, role).identity;
       auth.is_superuser = true;

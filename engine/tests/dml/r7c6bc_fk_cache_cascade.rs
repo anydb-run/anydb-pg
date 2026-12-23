@@ -8,7 +8,7 @@ use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use simple::{exec, try_exec};

@@ -8,12 +8,11 @@
 
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::{FkAction, FkMatch, ForeignKeyMeta, TableExt};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_plan::ForeignKey;
-use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use statement::{cell_str as query_one, exec_all};
 use support::{SimEngine, mock_engine};
@@ -108,7 +107,7 @@ fn fk_actions_round_trip_and_legacy_payload_rejected() -> TestResult {
     )
     .await?;
 
-    let persisted = resident_fk_li(&engine, org.org_id, db.db_id, "fk_child")?;
+    let persisted = resident_fk_li(&engine, OrgId::new(org.tenant_id), db.db_id, "fk_child")?;
     let persisted = persisted.first().ok_or("child foreign key is missing")?;
     assert_eq!(persisted.on_update, FkAction::Cascade);
     assert_eq!(persisted.on_delete, FkAction::SetNull);
@@ -118,10 +117,10 @@ fn fk_actions_round_trip_and_legacy_payload_rejected() -> TestResult {
     // instead of the in-memory binder snapshot.
     let restarted = Rc::new(engine.clone_node(&cfg).map_err(|err| err.to_string())?);
     restarted
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await
       .map_err(|err| format!("reload: {err:?}"))?;
-    let reloaded = resident_fk_li(&restarted, org.org_id, db.db_id, "fk_child")?;
+    let reloaded = resident_fk_li(&restarted, OrgId::new(org.tenant_id), db.db_id, "fk_child")?;
     let reloaded = reloaded.first().ok_or("reloaded foreign key is missing")?;
     assert_eq!(reloaded.on_update, FkAction::Cascade);
     assert_eq!(reloaded.on_delete, FkAction::SetNull);
@@ -134,7 +133,7 @@ fn fk_actions_round_trip_and_legacy_payload_rejected() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table(org.org_id, db.db_id, "fk_parent")
+      .table(OrgId::new(org.tenant_id), db.db_id, "fk_parent")
       .map(|entry| entry.meta.clone())
       .ok_or("parent table is not resident")?;
     let ref_col_li = reloaded
@@ -160,9 +159,9 @@ fn fk_actions_round_trip_and_legacy_payload_rejected() -> TestResult {
       .probe()
       .kv
       .list_table_with_ext_li_at(
-        org.org_id,
+        OrgId::new(org.tenant_id),
         db.db_id,
-        anydb_base::Tso::new(ts),
+        Tso::new(ts),
         TimeoutBudget::empty(),
       )
       .await
@@ -193,7 +192,7 @@ fn fk_actions_round_trip_and_legacy_payload_rejected() -> TestResult {
 
     let canonical = Rc::new(engine.clone_node(&cfg).map_err(|err| err.to_string())?);
     canonical
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await
       .map_err(|err| format!("canonical reload: {err:?}"))?;
     let mut canonical_session = EmbedSqlSession::new(
@@ -212,7 +211,7 @@ fn fk_actions_round_trip_and_legacy_payload_rejected() -> TestResult {
       "pg_constraint must render the declared update/delete/match characters"
     );
 
-    let decoded = resident_fk_li(&canonical, org.org_id, db.db_id, "fk_child")?;
+    let decoded = resident_fk_li(&canonical, OrgId::new(org.tenant_id), db.db_id, "fk_child")?;
     let decoded = decoded.first().ok_or("canonical foreign key is missing")?;
     assert_eq!(decoded.on_update, FkAction::Cascade);
     assert_eq!(decoded.on_delete, FkAction::SetNull);
@@ -234,7 +233,7 @@ fn fk_actions_round_trip_and_legacy_payload_rejected() -> TestResult {
       .map_err(|err| format!("legacy rewrite: {err:?}"))?;
     let legacy = Rc::new(engine.clone_node(&cfg).map_err(|err| err.to_string())?);
     let reload_err = match legacy
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await
     {
       Ok(_) => return Err("legacy foreign-key payload must be rejected".to_owned()),

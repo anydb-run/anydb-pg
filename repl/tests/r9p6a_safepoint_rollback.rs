@@ -4,21 +4,24 @@ use core::{cell::RefCell, num::NonZeroU32, slice};
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlType, TableId,
-  TierPolicy, TimeoutBudget, TimeoutCeiling, Tso,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
+  TimeoutBudget,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
-use anydb_engine_spi::{
-  CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi, SessionIdentity,
-};
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion, ReplHandlerSpi, ReplMsg, ReplOutcome};
 use anydb_pg_repl::{
   ChangeBatch, Error, LsnTsoCodec, Origin, PgReplService, PgReplSink, ReplBackend, ReplConfig,
   ReplWrite, Result, SlotState, StreamSetup, StreamingMode, safe_point, service_id, slot_id,
   slot_key, snapshot_key,
 };
+use anydb_spi_sql::{CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi};
+use anydb_spi_tenant::SessionIdentity;
+use anydb_spi_type::{
+  CommitTs, DatabaseId as SpiDatabaseId, EngineId, KeyspaceId, PrincipalId, TableId as SpiTableId,
+  TenantId,
+};
 use anydb_store::encode_row_xmin;
-use anydb_tuple::record_prefix_arr;
+use anydb_tuple::{RowKeyAad, record_prefix_arr};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use ihash::HashMap;
@@ -178,7 +181,7 @@ fn table_meta() -> TableMeta {
     table_id: TableId::new(1),
     name: "orders".into(),
     pg_oid: 20_000,
-    phys_table_id: 2_048,
+    phys_table_id: 4_096,
     temporary: false,
     unlogged: false,
     replica_identity: ReplicaIdentity::Default,
@@ -212,21 +215,18 @@ fn config() -> ReplConfig {
 
 fn session() -> SessionIdentity {
   SessionIdentity {
-    user_id: None,
-    engine: EngineKind::Pg,
-    org_id: OrgId::new(1),
-    org_name: "org".into(),
-    db_id: DatabaseId::new(1),
+    engine_id: EngineId::PG,
+    tenant_id: TenantId::new(1).expect("tenant"),
+    tenant_name: "org".into(),
+    db_id: SpiDatabaseId::new(1),
     db_name: "app".into(),
-    role_id: RoleId::new(1),
-    role_name: "repl".into(),
-    scope: RoleScope::ClusterSuperuser,
+    principal_id: PrincipalId::new(1).expect("principal"),
+    principal_name: "repl".into(),
     is_superuser: true,
+    is_system: false,
     can_replicate: true,
     require_tls: false,
-    org_ceiling: TimeoutCeiling::default(),
-    db_ceiling: TimeoutCeiling::default(),
-    role_ceiling: TimeoutCeiling::default(),
+    timeout_ceiling_ms: u64::MAX,
   }
 }
 
@@ -244,7 +244,7 @@ fn setup() -> StreamSetup {
 }
 
 fn row_key() -> Vec<u8> {
-  let mut key = record_prefix_arr(2_048).to_vec();
+  let mut key = record_prefix_arr(4_096).to_vec();
   key.extend_from_slice(b"\x00\x00\x00\x00\x00\x00\x00\x01");
   key
 }
@@ -348,53 +348,55 @@ fn apply_row_failure_discards_the_half_open_transaction() {
   );
   let mut sink = PgReplSink::new(backend, config(), slot, setup());
   let key = row_key();
-  let aad = anydb_tuple::RowKeyAad::new(anydb_base::KeyspaceId::new(3).expect("ks"), &key);
+  let aad = RowKeyAad::new(KeyspaceId::new(3).expect("ks"), &key);
   let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0, aad).expect("encode row");
   let insert = LogicalMutation {
+    table_id: SpiTableId::new(4_096),
     key: &key,
     change: MutationChange::Put(&value),
     old_value: None,
-    start_ts: Tso::new(10),
-    commit_ts: Tso::new(100),
+    start_ts: CommitTs::from_part(0, 10),
+    commit_ts: CommitTs::from_part(0, 100),
     origin: CdcOrigin::Local,
   };
   let broken_delete = LogicalMutation {
+    table_id: SpiTableId::new(4_096),
     key: &key,
     change: MutationChange::Delete,
     old_value: None,
-    start_ts: Tso::new(10),
-    commit_ts: Tso::new(100),
+    start_ts: CommitTs::from_part(0, 10),
+    commit_ts: CommitTs::from_part(0, 100),
     origin: CdcOrigin::Local,
   };
   let failed_batch = LogicalBatch {
-    engine: EngineKind::Pg,
-    resolved_ts: Tso::new(50),
+    engine: EngineId::PG,
+    tenant_id: TenantId::new(1).expect("tenant"),
+    db_id: SpiDatabaseId::new(1),
+    resolved_ts: CommitTs::from_part(0, 50),
     mutation_li: &[insert, broken_delete],
   };
-  let abort = AbortSource::new().token();
-  let result = runtime.block_on(async {
-    sink
-      .encode_batch(&failed_batch, TimeoutBudget::empty(), &abort)
-      .await
-  });
+  let result = runtime.block_on(async { sink.encode_batch(&failed_batch).await });
   assert!(result.is_err());
   assert_eq!(sink.queued_cnt(), 0);
 
   let next = LogicalMutation {
+    table_id: SpiTableId::new(4_096),
     key: &key,
     change: MutationChange::Put(&value),
     old_value: None,
-    start_ts: Tso::new(190),
-    commit_ts: Tso::new(200),
+    start_ts: CommitTs::from_part(0, 190),
+    commit_ts: CommitTs::from_part(0, 200),
     origin: CdcOrigin::Local,
   };
   let next_batch = LogicalBatch {
-    engine: EngineKind::Pg,
-    resolved_ts: Tso::new(200),
+    engine: EngineId::PG,
+    tenant_id: TenantId::new(1).expect("tenant"),
+    db_id: SpiDatabaseId::new(1),
+    resolved_ts: CommitTs::from_part(0, 200),
     mutation_li: slice::from_ref(&next),
   };
   let body_li = runtime
-    .block_on(sink.encode_batch(&next_batch, TimeoutBudget::empty(), &abort))
+    .block_on(sink.encode_batch(&next_batch))
     .expect("next batch")
     .expect("frames");
   let message_li: Vec<PgOutputMsg<'_>> = body_li

@@ -1,19 +1,22 @@
 //! Plugin transaction scope, savepoints and undo.
 
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 
 use super::*;
 use crate::{
   catalog_store,
+  engine::OrgId,
   plugin_txn::{revert_plugin_undo, revert_plugin_undo_mem},
 };
 
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Database scope owned by this authenticated session.
   pub(super) fn plugin_scope(&self) -> PluginScope {
-    self
-      .engine
-      .plugin_scope(self.identity.auth.org_id, self.identity.auth.db_id)
+    self.engine.plugin_scope(
+      OrgId::new(self.identity.auth.tenant_id.get()),
+      DatabaseId::new(self.identity.auth.db_id.get()),
+    )
   }
 
   /// Selects this session's database view for scope-less registry lookups.
@@ -116,7 +119,9 @@ pub(crate) async fn reconcile_plugin_undo<B: KvStore + Clone + 'static>(
         next,
       } => match prev {
         Some((schema_id, object_id, record)) => {
-          let obj = extension_object(scope.org_id, scope.db_id, *schema_id, *object_id, record);
+          let org_id = OrgId::new(scope.tenant_id.get());
+          let db_id = DatabaseId::new(scope.db_id.get());
+          let obj = extension_object(org_id, db_id, *schema_id, *object_id, record);
           catalog_store::persist_extension_row(&engine.catalog.kv, &obj, budget)
             .await
             .map_err(store_diag)?;
@@ -125,8 +130,8 @@ pub(crate) async fn reconcile_plugin_undo<B: KvStore + Clone + 'static>(
           {
             catalog_store::delete_ext_row(
               &engine.catalog.kv,
-              scope.org_id,
-              scope.db_id,
+              org_id,
+              db_id,
               *next_schema,
               *next_object,
               budget,
@@ -137,10 +142,12 @@ pub(crate) async fn reconcile_plugin_undo<B: KvStore + Clone + 'static>(
         }
         None => {
           if let Some((schema_id, object_id)) = next {
+            let org_id = OrgId::new(scope.tenant_id.get());
+            let db_id = DatabaseId::new(scope.db_id.get());
             catalog_store::delete_ext_row(
               &engine.catalog.kv,
-              scope.org_id,
-              scope.db_id,
+              org_id,
+              db_id,
               *schema_id,
               *object_id,
               budget,
@@ -160,14 +167,12 @@ pub(crate) async fn reconcile_plugin_undo<B: KvStore + Clone + 'static>(
         // in-memory record is re-encoded at its original locator so a later
         // catalog reload keeps the function alive.
         Some((schema_id, object_id)) => {
-          if let Some(record) = engine
-            .plugin
-            .host
-            .c_func_record_of(scope.org_id, scope.db_id, name)
-          {
+          let org_id = OrgId::new(scope.tenant_id.get());
+          let db_id = DatabaseId::new(scope.db_id.get());
+          if let Some(record) = engine.plugin.host.c_func_record_of(org_id, db_id, name) {
             let key = MetaKey {
-              org_id: scope.org_id,
-              db_id: scope.db_id,
+              org_id,
+              db_id,
               schema_id: *schema_id,
               object_id: *object_id,
             };
@@ -180,8 +185,8 @@ pub(crate) async fn reconcile_plugin_undo<B: KvStore + Clone + 'static>(
           {
             catalog_store::delete_c_func_row(
               &engine.catalog.kv,
-              scope.org_id,
-              scope.db_id,
+              org_id,
+              db_id,
               *next_schema,
               *next_object,
               budget,
@@ -192,10 +197,12 @@ pub(crate) async fn reconcile_plugin_undo<B: KvStore + Clone + 'static>(
         }
         None => {
           if let Some((schema_id, object_id)) = next {
+            let org_id = OrgId::new(scope.tenant_id.get());
+            let db_id = DatabaseId::new(scope.db_id.get());
             catalog_store::delete_c_func_row(
               &engine.catalog.kv,
-              scope.org_id,
-              scope.db_id,
+              org_id,
+              db_id,
               *schema_id,
               *object_id,
               budget,

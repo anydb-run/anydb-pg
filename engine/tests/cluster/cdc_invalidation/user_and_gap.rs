@@ -1,3 +1,7 @@
+use anydb_base::OrgId;
+use anydb_spi_tenant::CapMask;
+use anydb_spi_type::{EngineId, PrincipalId, TenantId};
+
 use super::*;
 
 #[test]
@@ -21,7 +25,7 @@ fn cdc_poll_gap_fences_old_sessions_until_the_feed_recovers() -> TestResult {
     let idle = IdlePoolGroup::default();
     idle.test_insert(
       61,
-      org.org_id,
+      OrgId::new(org.tenant_id),
       db.db_id,
       Tso::ZERO,
       CancelSecret::Mac([7; 4]),
@@ -41,18 +45,18 @@ fn cdc_poll_gap_fences_old_sessions_until_the_feed_recovers() -> TestResult {
       "a reconnect gap must fence sessions admitted before its checkpoint"
     );
     assert!(idle.test_is_aborted(61));
-    let gap = engine.revoke_status(org.org_id);
+    let gap = engine.revoke_status(OrgId::new(org.tenant_id));
     assert!(
       !gap.complete,
       "an unrecovered feed gap must not claim full delivery"
     );
-    assert!(!engine.admission_allowed(org.org_id, Tso::ZERO));
+    assert!(!engine.admission_allowed(OrgId::new(org.tenant_id), Tso::ZERO));
     let checkpoint = instance.cdc_checkpoint();
-    assert!(engine.admission_allowed(org.org_id, Tso::new(checkpoint)));
+    assert!(engine.admission_allowed(OrgId::new(org.tenant_id), Tso::new(checkpoint)));
 
     instance.infra_tick().await?;
     assert!(
-      engine.revoke_status(org.org_id).complete,
+      engine.revoke_status(OrgId::new(org.tenant_id)).complete,
       "the next committed batch re-confirms the gap"
     );
     Ok::<(), Box<dyn error::Error>>(())
@@ -65,21 +69,25 @@ fn disabled_user_terminates_pg_sessions_and_keeps_other_users() -> TestResult {
   rt()?.block_on(async {
     let mut instance = support::new_instance(AnyDbConfig::default()).await?;
     let engine = instance.engine_handle();
-    let (org, db, _admin) = engine
+    let (org, db, admin) = engine
       .seed("reap_t", "reap_db", "admin", TimeoutCeiling::default())
       .await?;
     let (alice_id, mut alice) =
       bind_disabled_user_session(&engine, &mut instance, &org, &db, "alice_login", "alice").await?;
     let (_bob_id, mut bob) =
       bind_disabled_user_session(&engine, &mut instance, &org, &db, "bob_login", "bob").await?;
-    let store = engine.org_store()?;
-    assert!(
-      store
-        .set_user_disabled(org.org_id, alice_id, true, TimeoutBudget::empty())
-        .await?
-        .is_some(),
-      "disabling an active user must commit"
-    );
+    let caller = anydb_spi_tenant::AuthSession {
+      tenant_id: TenantId::new(org.tenant_id).ok_or("zero tenant")?,
+      principal_id: PrincipalId::new(admin.role_id.get()).ok_or("zero role")?,
+      engine_id: EngineId::PG,
+      cap_mask: CapMask::from_raw(anydb_tenant::CAP_TENANT_ADMIN),
+      trigger_ctx: Default::default(),
+      is_system: false,
+    };
+    engine
+      .tenant_plane()
+      .disable_principal(&caller, alice_id.get())
+      .await?;
     for (_, event) in drain_after_commit(&mut instance).await? {
       engine.apply_invalidation(event);
     }
@@ -107,7 +115,7 @@ fn disabled_user_rejects_queries_after_org_invalidation_only() -> TestResult {
     let cfg = AnyDbConfig::default();
     let mut instance = support::new_instance(cfg.clone()).await?;
     let engine = instance.engine_handle();
-    let (org, db, _admin) = engine
+    let (org, db, admin) = engine
       .seed(
         "reap_peer_t",
         "reap_peer_db",
@@ -135,20 +143,16 @@ fn disabled_user_rejects_queries_after_org_invalidation_only() -> TestResult {
     .await?;
     let peer = Rc::new(engine.clone_node(&cfg)?);
     let alice_role = engine
-      .org_store()?
       .get_role_by_name(
-        org.org_id,
-        EngineKind::Pg,
+        OrgId::new(org.tenant_id),
         "alice_peer_login",
         TimeoutBudget::empty(),
       )
       .await?
       .ok_or("missing alice role")?;
     let bob_role = engine
-      .org_store()?
       .get_role_by_name(
-        org.org_id,
-        EngineKind::Pg,
+        OrgId::new(org.tenant_id),
         "bob_peer_login",
         TimeoutBudget::empty(),
       )
@@ -164,13 +168,23 @@ fn disabled_user_rejects_queries_after_org_invalidation_only() -> TestResult {
     );
     exec(&mut peer_alice, "SELECT 1").await?;
     exec(&mut peer_bob, "SELECT 1").await?;
+    let caller = anydb_spi_tenant::AuthSession {
+      tenant_id: TenantId::new(org.tenant_id).ok_or("zero tenant")?,
+      principal_id: PrincipalId::new(admin.role_id.get()).ok_or("zero role")?,
+      engine_id: EngineId::PG,
+      cap_mask: CapMask::from_raw(anydb_tenant::CAP_TENANT_ADMIN),
+      trigger_ctx: Default::default(),
+      is_system: false,
+    };
     engine
-      .org_store()?
-      .set_user_disabled(org.org_id, alice_id, true, TimeoutBudget::empty())
+      .tenant_plane()
+      .disable_principal(&caller, alice_id.get())
       .await?;
     let ts = Tso::new(engine.probe().tso.tso().await?);
     peer.apply_invalidation(RuntimeInvalidation::from_key(
-      InvalidationKey::Org { org_id: org.org_id },
+      InvalidationKey::Org {
+        org_id: OrgId::new(org.tenant_id),
+      },
       ts,
     ));
     assert!(

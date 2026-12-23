@@ -9,9 +9,13 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, RoleId, RoleScope, TimeoutCeiling, Tso};
-use anydb_engine_spi::{IdleSlotMeta, SessionIdentity};
+use anydb_base::{DatabaseId, OrgId, Tso};
 use anydb_net::IdleSlotHandle;
+use anydb_spi_net::IdleSlotMeta;
+use anydb_spi_tenant::SessionIdentity;
+use anydb_spi_type::{
+  DatabaseId as SpiDatabaseId, EngineId, OrgId as SpiOrgId, PrincipalId, TenantId, Tso as SpiTso,
+};
 use hio_conn::IdleSweepWaker;
 use hio_sync::AbortSource;
 
@@ -108,12 +112,16 @@ impl IdlePoolGroup {
     db_id: Option<DatabaseId>,
     before: Option<Tso>,
   ) -> usize {
+    let spi_org = SpiOrgId::new(org_id.get());
+    let spi_db = db_id.map(|id| SpiDatabaseId::new(id.get()));
+    let spi_before = before
+      .map(|tso| SpiTso::from_part(tso.physical_ms(), (tso.get() & 0x3_ffff) as u32));
     self
       .0
       .borrow()
       .link_li
       .iter()
-      .map(|link| link.slots.count_scope(org_id, db_id, before))
+      .map(|link| link.slots.count_scope(spi_org, spi_db, spi_before))
       .sum()
   }
 
@@ -124,10 +132,14 @@ impl IdlePoolGroup {
     db_id: Option<DatabaseId>,
     before: Option<Tso>,
   ) -> usize {
+    let spi_org = SpiOrgId::new(org_id.get());
+    let spi_db = db_id.map(|id| SpiDatabaseId::new(id.get()));
+    let spi_before = before
+      .map(|tso| SpiTso::from_part(tso.physical_ms(), (tso.get() & 0x3_ffff) as u32));
     let state = self.0.borrow();
     let mut cnt = 0_usize;
     for link in &state.link_li {
-      cnt += link.slots.abort_scope(org_id, db_id, before);
+      cnt += link.slots.abort_scope(spi_org, spi_db, spi_before);
     }
     if cnt > 0 {
       for link in &state.link_li {
@@ -167,22 +179,23 @@ impl IdlePoolGroup {
         state.link_li.len() - 1
       }
     };
+    const FALLBACK_PRINCIPAL: PrincipalId = match PrincipalId::new(1) {
+      Some(id) => id,
+      None => unreachable!(),
+    };
     let auth = Rc::new(SessionIdentity {
-      user_id: None,
-      engine: EngineKind::Pg,
-      org_id,
-      org_name: "org".into(),
-      db_id,
+      engine_id: EngineId::PG,
+      tenant_id: TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT),
+      tenant_name: "org".into(),
+      db_id: SpiDatabaseId::new(db_id.get()),
       db_name: "db".into(),
-      role_id: RoleId::new(1),
-      role_name: "role".into(),
-      scope: RoleScope::DatabaseScoped,
+      principal_id: FALLBACK_PRINCIPAL,
+      principal_name: "role".into(),
       is_superuser: false,
+      is_system: false,
       can_replicate: false,
       require_tls: false,
-      org_ceiling: TimeoutCeiling::default(),
-      db_ceiling: TimeoutCeiling::default(),
-      role_ceiling: TimeoutCeiling::default(),
+      timeout_ceiling_ms: u64::MAX,
     });
     let session = PgIdleSession {
       pid,

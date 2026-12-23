@@ -11,7 +11,7 @@ use anydb_partition::PartitionStrategy;
 use anydb_plan::{
   ForeignKey, PolicyMeta, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta, rls::RlsPolicy,
 };
-use anydb_runtime::Result;
+use crate::Result;
 use anydb_trigger::TriggerMeta;
 
 use super::{

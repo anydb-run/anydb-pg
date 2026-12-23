@@ -1,9 +1,10 @@
 //! Default table ACL application after table creation.
 
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 
 use super::super::prelude::*;
-use crate::engine::{TableAclGrant, TableAclUpdate};
+use crate::engine::{OrgId, TableAclGrant, TableAclUpdate};
 
 pub(super) async fn apply_default_table_acl<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
@@ -15,7 +16,12 @@ pub(super) async fn apply_default_table_acl<B: KvStore + Clone + 'static>(
     .catalog
     .acl
     .borrow()
-    .matching_default_table_grantee_li(auth.org_id, auth.db_id, meta.owner, meta.schema_id);
+    .matching_default_table_grantee_li(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      meta.owner,
+      meta.schema_id,
+    );
   if default_li.is_empty() {
     return Ok(());
   }
@@ -33,18 +39,19 @@ pub(super) async fn apply_default_table_acl<B: KvStore + Clone + 'static>(
     .collect();
   catalog_store::persist_table_acl(
     &engine.catalog.kv,
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     meta.table_id,
     TableAclUpdate::Full(grant_li.clone()),
     budget,
   )
   .await
   .map_err(engine_diag)?;
-  engine
-    .catalog
-    .acl
-    .borrow_mut()
-    .set_table_acl(auth.org_id, auth.db_id, meta.table_id, &grant_li);
+  engine.catalog.acl.borrow_mut().set_table_acl(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    meta.table_id,
+    &grant_li,
+  );
   Ok(())
 }

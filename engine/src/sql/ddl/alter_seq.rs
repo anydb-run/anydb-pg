@@ -1,7 +1,8 @@
 //! `ALTER SEQUENCE` execution and sequence option/ownership helpers.
 
-use anydb_spi_kv::KvStore;
+use anydb_base::DatabaseId;
 use anydb_pg_parser::SequenceSpec;
+use anydb_spi_kv::KvStore;
 
 use super::{
   acl_object::effective_obj_owner,
@@ -11,7 +12,7 @@ use super::{
   parse_util::node_list_name,
   prelude::*,
 };
-use crate::engine::ObjAclKind;
+use crate::engine::{ObjAclKind, OrgId};
 
 /// Applies `ALTER SEQUENCE` options, `RESTART`, `OWNED BY`, and `OWNER TO`.
 pub(super) async fn exec_alter_sequence<B: KvStore + Clone + 'static>(
@@ -34,7 +35,12 @@ pub(super) async fn exec_alter_sequence<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .sequence_in(auth.org_id, auth.db_id, schema_id, name)
+        .sequence_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          name,
+        )
         .is_some()
     })
     .ok_or_else(|| {
@@ -50,15 +56,20 @@ pub(super) async fn exec_alter_sequence<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .sequence_in(auth.org_id, auth.db_id, schema_id, &name)
+    .sequence_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+      &name,
+    )
     .cloned()
   else {
     return Ok(());
   };
   let seq_owner = effective_obj_owner(
     engine,
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     ObjAclKind::Sequence,
     u64::from(entry.meta.pg_oid.get()),
     schema_id,
@@ -201,19 +212,31 @@ pub(super) async fn exec_alter_sequence<B: KvStore + Clone + 'static>(
   }
   // Persist the updated options before mutating in-memory sequence state.
   entry.revision = entry.revision.saturating_add(1);
-  catalog_store::persist_sequence_row(&engine.catalog.kv, auth.org_id, auth.db_id, &entry, budget)
-    .await
-    .map_err(engine_diag)?;
-  engine
-    .catalog
-    .dir
-    .borrow_mut()
-    .insert_sequence(auth.org_id, auth.db_id, entry.clone());
+  catalog_store::persist_sequence_row(
+    &engine.catalog.kv,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    &entry,
+    budget,
+  )
+  .await
+  .map_err(engine_diag)?;
+  engine.catalog.dir.borrow_mut().insert_sequence(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    entry.clone(),
+  );
   let owned_rebase =
     owned_changed && previous_binds_column_auto_id && (entry.called || entry.current_val != 0);
   if restart.is_some() || owned_rebase || options_changed {
     let (key, kind) = engine
-      .sequence_auto_key(auth.org_id, auth.db_id, schema_id, &name, entry.meta.pg_oid)
+      .sequence_auto_key(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+        &name,
+        entry.meta.pg_oid,
+      )
       .map_err(engine_diag)?;
     if restart.is_some() || owned_rebase {
       let base_val = if entry.called {
@@ -266,11 +289,12 @@ pub(super) async fn exec_alter_sequence<B: KvStore + Clone + 'static>(
         .await
         .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
     }
-    engine
-      .catalog
-      .sequence
-      .borrow_mut()
-      .invalidate_seq(auth.org_id, auth.db_id, schema_id, &name);
+    engine.catalog.sequence.borrow_mut().invalidate_seq(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+      &name,
+    );
   }
   Ok(())
 }
@@ -509,7 +533,12 @@ fn resolve_sequence_owner<B: KvStore + Clone + 'static>(
       .catalog
       .dir
       .borrow()
-      .table_in(auth.org_id, auth.db_id, schema_id, name)
+      .table_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+        name,
+      )
       .is_some()
   })
   .ok_or_else(|| {
@@ -526,7 +555,12 @@ fn resolve_sequence_owner<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .table_in(auth.org_id, auth.db_id, schema_id, &table_name)
+    .table_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+      &table_name,
+    )
     .cloned()
     .ok_or_else(|| {
       PgDiag::new(

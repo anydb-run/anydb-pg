@@ -2,8 +2,9 @@
 
 use core::slice::from_ref;
 
-use anydb_spi_kv::KvStore;
+use anydb_base::DatabaseId;
 use anydb_pg_err::SQLSTATE_PROGRAM_LIMIT_EXCEEDED;
+use anydb_spi_kv::KvStore;
 
 use super::{
   acl_object::{require_schema_create_acl, require_type_usage_acl},
@@ -14,7 +15,8 @@ use super::{
   prelude::*,
 };
 use crate::engine::{
-  ObjAclKind, ObjAclTarget, TableAclGrant, TableAclUpdate, temp_schema_id, temp_schema_name,
+  ObjAclKind, ObjAclTarget, OrgId, RoleId, TableAclGrant, TableAclUpdate, temp_schema_id,
+  temp_schema_name,
 };
 
 mod acl;
@@ -73,25 +75,35 @@ pub(super) async fn exec_create_table<B: KvStore + Clone + 'static>(
     let exists = engine
       .catalog
       .kv
-      .get_schema(auth.org_id, auth.db_id, schema_id, budget)
+      .get_schema(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+        budget,
+      )
       .await
       .map_err(store_diag)?
       .is_some();
     if !exists {
       let schema = SchemaMeta {
         schema_id,
-        db_id: auth.db_id,
+        db_id: DatabaseId::new(auth.db_id.get()),
         name: LocalHipStr::from(schema_name),
-        owner_role_id: auth.role_id,
+        owner_role_id: RoleId::new(auth.principal_id.get()),
       };
-      catalog_store::persist_schema_row(&engine.catalog.kv, auth.org_id, &schema, budget)
-        .await
-        .map_err(store_diag)?;
+      catalog_store::persist_schema_row(
+        &engine.catalog.kv,
+        OrgId::new(auth.tenant_id.get()),
+        &schema,
+        budget,
+      )
+      .await
+      .map_err(store_diag)?;
       engine
         .catalog
         .dir
         .borrow_mut()
-        .insert_schema(auth.org_id, schema);
+        .insert_schema(OrgId::new(auth.tenant_id.get()), schema);
     }
     let name = part_li
       .last()
@@ -138,7 +150,11 @@ pub(super) async fn exec_create_table<B: KvStore + Clone + 'static>(
       .catalog
       .dir
       .borrow()
-      .table(auth.org_id, auth.db_id, &source_name)
+      .table(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        &source_name,
+      )
       .map(|entry| entry.meta.clone())
       .ok_or_else(|| {
         PgDiag::new(
@@ -185,7 +201,11 @@ pub(super) async fn exec_create_table<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .schema_by_id(auth.org_id, auth.db_id, schema_id)
+    .schema_by_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+    )
     .map(|schema| schema.name.clone());
   for fk in &mut parsed.fk_li {
     if fk.ref_schema.is_some() {
@@ -202,7 +222,12 @@ pub(super) async fn exec_create_table<B: KvStore + Clone + 'static>(
           .catalog
           .dir
           .borrow()
-          .table_in(auth.org_id, auth.db_id, sid, name)
+          .table_in(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            sid,
+            name,
+          )
           .is_some()
       })
     {
@@ -210,7 +235,11 @@ pub(super) async fn exec_create_table<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .schema_by_id(auth.org_id, auth.db_id, ref_sid)
+        .schema_by_id(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          ref_sid,
+        )
         .map(|schema| schema.name.clone());
     }
   }
@@ -218,13 +247,24 @@ pub(super) async fn exec_create_table<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .table_in(auth.org_id, auth.db_id, schema_id, &parsed.name)
+    .table_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+      &parsed.name,
+    )
     .is_some();
   let live_exists = !exists_in_dir
     && engine
       .catalog
       .kv
-      .table_exists_by_name(auth.org_id, auth.db_id, schema_id, &parsed.name, budget)
+      .table_exists_by_name(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+        &parsed.name,
+        budget,
+      )
       .await
       .map_err(store_diag)?;
   if exists_in_dir || live_exists {
@@ -255,7 +295,11 @@ pub(super) async fn exec_create_table<B: KvStore + Clone + 'static>(
   });
   for idx in &mut parsed.index_li {
     let oid = engine
-      .alloc_oid(auth.org_id, auth.db_id, budget)
+      .alloc_oid(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        budget,
+      )
       .await
       .map_err(store_diag)?;
     idx.pg_oid = oid;
@@ -264,22 +308,26 @@ pub(super) async fn exec_create_table<B: KvStore + Clone + 'static>(
   let mut constraint_li = Vec::with_capacity(parsed.constraint_li.len());
   for constraint in parsed.constraint_li {
     let pg_oid = engine
-      .alloc_nonzero_oid(auth.org_id, auth.db_id, budget)
+      .alloc_nonzero_oid(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        budget,
+      )
       .await
       .map_err(store_diag)?;
     constraint_li.push(constraint.into_meta(pg_oid));
   }
   let create_res = engine
     .create_table_with_ext(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       CreateTableSpec {
         schema_id,
         name: parsed.name.clone(),
         column_li: parsed.column_li,
         constraint_li,
         index_li: parsed.index_li,
-        owner: auth.role_id,
+        owner: RoleId::new(auth.principal_id.get()),
         temporary: def.temporary,
         unlogged: def.unlogged,
       },
@@ -298,13 +346,24 @@ pub(super) async fn exec_create_table<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .table_in(auth.org_id, auth.db_id, schema_id, &parsed.name)
+        .table_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          &parsed.name,
+        )
         .is_some();
       let exists_now = in_dir
         || engine
           .catalog
           .kv
-          .table_exists_by_name(auth.org_id, auth.db_id, schema_id, &parsed.name, budget)
+          .table_exists_by_name(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            schema_id,
+            &parsed.name,
+            budget,
+          )
           .await
           .map_err(catalog_diag)?;
       if def.if_not_exists && exists_now {
@@ -320,8 +379,8 @@ pub(super) async fn exec_create_table<B: KvStore + Clone + 'static>(
     }
   };
   engine.catalog.dir.borrow_mut().insert_table(
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     parsed.name.clone(),
     EmbedTable {
       meta: meta.clone(),
@@ -336,7 +395,11 @@ pub(super) async fn exec_create_table<B: KvStore + Clone + 'static>(
     // sequence: a same-named independent sequence forces a numeric suffix.
     let seq_name = unique_sequence_name(engine, auth, schema_id, &base_name)?;
     let pg_oid = engine
-      .alloc_nonzero_oid(auth.org_id, auth.db_id, budget)
+      .alloc_nonzero_oid(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        budget,
+      )
       .await
       .map_err(engine_diag)?;
     let entry = SequenceEntry {
@@ -358,8 +421,8 @@ pub(super) async fn exec_create_table<B: KvStore + Clone + 'static>(
     };
     catalog_store::persist_sequence_row(
       &engine.catalog.kv,
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       &entry,
       budget,
     )
@@ -370,14 +433,14 @@ pub(super) async fn exec_create_table<B: KvStore + Clone + 'static>(
       auth,
       ObjAclKind::Sequence,
       u64::from(pg_oid.get()),
-      auth.role_id,
+      RoleId::new(auth.principal_id.get()),
       budget,
     )
     .await?;
     let def_seq_li = engine.catalog.acl.borrow().matching_default_grantee_li(
-      auth.org_id,
-      auth.db_id,
-      auth.role_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      RoleId::new(auth.principal_id.get()),
       schema_id,
       1,
     );
@@ -388,12 +451,12 @@ pub(super) async fn exec_create_table<B: KvStore + Clone + 'static>(
           role_id,
           bits,
           grant_option_bits: 0,
-          grantor: auth.role_id,
+          grantor: RoleId::new(auth.principal_id.get()),
         })
         .collect();
       let target = ObjAclTarget {
-        org_id: auth.org_id,
-        db_id: auth.db_id,
+        org_id: OrgId::new(auth.tenant_id.get()),
+        db_id: DatabaseId::new(auth.db_id.get()),
         kind: ObjAclKind::Sequence,
         obj_id: u64::from(pg_oid.get()),
       };
@@ -412,11 +475,11 @@ pub(super) async fn exec_create_table<B: KvStore + Clone + 'static>(
         .borrow_mut()
         .set_obj_acl(target, &merged_li, !merged_li.is_empty());
     }
-    engine
-      .catalog
-      .dir
-      .borrow_mut()
-      .insert_sequence(auth.org_id, auth.db_id, entry);
+    engine.catalog.dir.borrow_mut().insert_sequence(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      entry,
+    );
   }
 
   if let Some(part_clause) = part_clause {
@@ -450,13 +513,28 @@ fn unique_sequence_name<B: KvStore + Clone + 'static>(
   let dir = engine.catalog.dir.borrow();
   let is_free = |name: &str| {
     dir
-      .sequence_in(auth.org_id, auth.db_id, schema_id, name)
+      .sequence_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+        name,
+      )
       .is_none()
       && dir
-        .table_in(auth.org_id, auth.db_id, schema_id, name)
+        .table_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          name,
+        )
         .is_none()
       && dir
-        .view_in(auth.org_id, auth.db_id, schema_id, name)
+        .view_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          name,
+        )
         .is_none()
   };
   if is_free(base) {

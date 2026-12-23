@@ -2,11 +2,10 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{SqlType, TimeoutCeiling};
+use anydb_base::{OrgId, SqlType, TimeoutCeiling};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup};
 use anydb_spi_kv::KvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use probe_store::ProbeStore;
 
@@ -178,7 +177,9 @@ fn ctas_preserves_array_enum_and_typmod_metadata() -> TestResult {
       "22P02"
     );
     let dir = engine.probe().dir.borrow();
-    let dst = dir.table(org.org_id, db.db_id, "dst").expect("dst table");
+    let dst = dir
+      .table(OrgId::new(org.tenant_id), db.db_id, "dst")
+      .expect("dst table");
     let col_of = |name: &str| {
       dst
         .meta
@@ -255,7 +256,9 @@ fn ctas_failure_propagates_cleanup_error() -> TestResult {
     let cluster = MockKvCluster::new();
     let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
     let (client, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
-    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(client, keyspace, &cfg)?);
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+      client, keyspace, &cfg,
+    )?);
     let (org, db, role) = engine
       .seed(
         "ctas_cleanup",

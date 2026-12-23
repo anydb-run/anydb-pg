@@ -1,4 +1,7 @@
+use anydb_base::DatabaseId;
+
 use super::*;
+use crate::engine::OrgId;
 
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Persists one transaction and, once durable, registers its staged routines.
@@ -31,8 +34,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let start_ts = txn.start_ts();
     for (seq, notification) in self.txn.notify_buf.pending_li().enumerate() {
       let key = notify_log_key(
-        self.identity.auth.org_id,
-        self.identity.auth.db_id,
+        OrgId::new(self.identity.auth.tenant_id.get()),
+        DatabaseId::new(self.identity.auth.db_id.get()),
         start_ts,
         u64::try_from(seq).unwrap_or(0),
       );
@@ -68,8 +71,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       } else {
         pending.stage_intent_li(
           &mut txn,
-          self.identity.auth.org_id,
-          self.identity.auth.db_id,
+          OrgId::new(self.identity.auth.tenant_id.get()),
+          DatabaseId::new(self.identity.auth.db_id.get()),
           start_ts,
         )
       }
@@ -119,8 +122,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       self.engine.tier2.gin_note_applied(outcome.commit_ts);
     }
     let hnsw_usage = HnswUsageCtx {
-      org_id: self.identity.login_auth.org_id,
-      db_id: self.identity.login_auth.db_id,
+      org_id: OrgId::new(self.identity.login_auth.tenant_id.get()),
+      db_id: DatabaseId::new(self.identity.login_auth.db_id.get()),
     };
     Box::pin(HnswBuffer::flush_commit(
       self.engine.as_ref(),
@@ -166,8 +169,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       // `OR REPLACE` updates that row instead of allocating a duplicate.
       if let Some(object_id) = item.live_object_id {
         self.engine.tier2.record_routine_meta(
-          self.identity.auth.org_id,
-          self.identity.auth.db_id,
+          OrgId::new(self.identity.auth.tenant_id.get()),
+          DatabaseId::new(self.identity.auth.db_id.get()),
           &item.sig_text,
           item.schema_id,
           object_id,
@@ -192,8 +195,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       // later routine in this batch fails to register.
       registered = true;
       if let Err(err) = self.engine.tier2.register_function_sig_in(
-        self.identity.auth.org_id,
-        self.identity.auth.db_id,
+        OrgId::new(self.identity.auth.tenant_id.get()),
+        DatabaseId::new(self.identity.auth.db_id.get()),
         &item.text,
         &item.schema_name,
         true,
@@ -203,9 +206,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       }
     }
     if registered {
-      self
-        .engine
-        .bump_catalog_epoch(self.identity.auth.org_id, self.identity.auth.db_id, None);
+      self.engine.bump_catalog_epoch(
+        OrgId::new(self.identity.auth.tenant_id.get()),
+        DatabaseId::new(self.identity.auth.db_id.get()),
+        None,
+      );
       self.plan.cached_catalog = None;
     }
     result
@@ -247,8 +252,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     let ctx = GinWriteCtx {
-      org_id: self.identity.auth.org_id,
-      db_id: self.identity.auth.db_id,
+      org_id: OrgId::new(self.identity.auth.tenant_id.get()),
+      db_id: DatabaseId::new(self.identity.auth.db_id.get()),
       tso_ms: anydb_base::tso_physical_ms(ts),
       budget,
     };

@@ -4,21 +4,35 @@
 //! [`anydb_mock_kv::spi::ScopedMemKvStore`] and installs the simulator CDC body, so a
 //! suite exercises the same generic code paths as production without external storage.
 
-use core::future::Future;
+use core::{cell::Cell, future::Future};
 use std::rc::Rc;
 
-use anydb_base::{KeyspaceCodec, Tso};
+use anydb_base::Tso;
 use anydb_catalog::MeshLockWake;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{AnyDbBuilder, AnyDbInstance, EngineCtx};
-use anydb_runtime::{AnyDbConfig, Error, Result, runtime::unique_node_id};
-use anydb_runtime_mock::MockCdcFeed;
+use anydb_pg_engine::{
+  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EngineCtx, Error, Result,
+  cdc_feed::BackgroundCdcFeed,
+};
+use anydb_spi_type::KeyspaceCodec;
+
+thread_local! {
+  static NEXT_NODE_ID: Cell<u32> = const { Cell::new(2) };
+}
+
+pub fn unique_node_id() -> Result<u32> {
+  Ok(NEXT_NODE_ID.with(|slot| {
+    let next = slot.get();
+    slot.set(next.saturating_add(1));
+    next
+  }))
+}
 
 /// Engine context over the simulator store.
 pub type MockEngine = EngineCtx<ScopedMemKvStore>;
 
 /// Embedded instance over the simulator store and its CDC body.
-pub type MockInstance = AnyDbInstance<ScopedMemKvStore, MockCdcFeed>;
+pub type MockInstance = AnyDbInstance<ScopedMemKvStore, BackgroundCdcFeed>;
 
 /// Resolves the configured keyspace against a simulator cluster.
 pub fn resolve_keyspace(cluster: &MockKvCluster, cfg: &AnyDbConfig) -> Result<KeyspaceCodec> {
@@ -28,9 +42,9 @@ pub fn resolve_keyspace(cluster: &MockKvCluster, cfg: &AnyDbConfig) -> Result<Ke
       let _ = err;
       cluster
         .register_keyspace(&cfg.keyspace)
-        .map_err(|err| Error::config(err.to_string()))
+        .map_err(|err| Error::Config(Box::new(err.to_string())))
     }
-    Err(err) => Err(Error::config(err.to_string())),
+    Err(err) => Err(Error::Config(Box::new(err.to_string()))),
   }
 }
 

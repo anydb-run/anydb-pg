@@ -3,14 +3,14 @@
 use std::time::Instant;
 
 use anydb_base::{
-  DatabaseId, EngineKind, KeyRange, KeyspaceSlot, OrgId, RawUsageDelta, TimeoutBudget, UserId,
-  tso_physical_ms,
+  DatabaseId, KeyRange, OrgId, RawUsageDelta, TimeoutBudget, UserId, tso_physical_ms,
 };
 use anydb_catalog::{IndexMeta, TableMeta, tso_to_hlc_u64};
 use anydb_ddl::{GcQueue, GcRange, GcTask};
-use anydb_engine_spi::SessionIdentity;
 use anydb_index::index_prefix;
 use anydb_spi_kv::{KeyRange as SpiKeyRange, KvStore};
+use anydb_spi_tenant::SessionIdentity;
+use anydb_spi_type::{EngineId, KeyspaceSlot};
 use anydb_store::{row_prefix, sidecar_object_byte};
 use anydb_usage::HOUR_MS;
 
@@ -67,8 +67,8 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     let signed = i64::try_from(byte_cnt).unwrap_or(i64::MAX);
     let delta = RawUsageDelta::new(0, 0, signed);
     self.record_local_usage_delta(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       UserId::new(0),
       tso_physical_ms(commit_ts) / HOUR_MS,
       delta,
@@ -115,8 +115,8 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       let signed = i64::try_from(total_byte).unwrap_or(i64::MAX);
       let delta = RawUsageDelta::new(0, 0, if adding { signed } else { -signed });
       self.record_local_usage_delta(
-        auth.org_id,
-        auth.db_id,
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
         UserId::new(0),
         tso_physical_ms(commit_ts) / HOUR_MS,
         delta,
@@ -164,7 +164,12 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       .scan_range_byte_total(begin, end, ts, budget, &mut page_left)
       .await?;
     if total_byte > 0 {
-      self.record_storage_deduction(auth.org_id, auth.db_id, commit_ts, total_byte);
+      self.record_storage_deduction(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        commit_ts,
+        total_byte,
+      );
     }
     if let Some(range) = remaining {
       self
@@ -233,7 +238,12 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       }
     }
     if total_byte > 0 {
-      self.record_storage_deduction(auth.org_id, auth.db_id, commit_ts, total_byte);
+      self.record_storage_deduction(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        commit_ts,
+        total_byte,
+      );
     }
     if !remaining.is_empty() {
       self
@@ -260,10 +270,10 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     if usage.is_zero() {
       return;
     }
-    let user = auth.user_id.unwrap_or_else(|| UserId::new(0));
+    let user = UserId::new(auth.principal_id.get());
     self.record_local_usage_delta(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       user,
       tso_physical_ms(commit_ts) / HOUR_MS,
       *usage,
@@ -316,7 +326,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         .scan(
           &SpiKeyRange::forward(cursor.clone(), end.clone(), SYNC_USAGE_PAGE_SIZE as usize),
           Some(tso_to_hlc_u64(ts)),
-          budget.effective_deadline(),
+          budget.effective_deadline_ms(Instant::now()),
         )
         .await?;
       let Some(last) = page.last() else {
@@ -350,7 +360,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     let at_hour = tso_physical_ms(commit_ts) / HOUR_MS;
     let mut task = GcTask::usage(anydb_ddl::GcTaskCtx {
       task_id,
-      org_id: auth.org_id.get(),
+      org_id: auth.tenant_id.get(),
       drop_start_ts: commit_ts,
       phys_table_id,
       db_id: auth.db_id.get(),
@@ -361,7 +371,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     // Accounting scans the pre-drop snapshot and never destroys data, so it
     // can run before the table's real GC task becomes safe-point eligible.
     task.drop_ts = 1;
-    task.stamp_keyspace(&self.store.keyspace, KeyspaceSlot::Engine(EngineKind::Pg));
+    task.stamp_keyspace(&self.store.keyspace, KeyspaceSlot::Engine(EngineId::PG));
     let backend = self.kv_backend();
     GcQueue::new()
       .persist(&self.store.keyspace, &backend, &task, budget)

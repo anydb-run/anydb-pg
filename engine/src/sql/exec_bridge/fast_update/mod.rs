@@ -1,14 +1,16 @@
 //! Cached primary-key point update fast path.
 use core::{cell::Cell, time::Duration};
 
-use anydb_base::{AbortableBackoff, Error as BaseError, UserId};
+use anydb_base::{AbortableBackoff, DatabaseId, Error as BaseError};
 use anydb_catalog::SchemaFence;
-use anydb_spi_kv::{KvErr, KvStore};
 use anydb_pg_err::SQLSTATE_QUERY_CANCELED;
+use anydb_spi_kv::{KvErr, KvStore};
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxnCfg};
 use anydb_tuple::RowKeyAad;
 use hio_ctrl::ExpBackoff;
 use hio_sync::AbortToken;
+
+use crate::engine::OrgId;
 
 mod autocommit;
 mod plan;
@@ -491,7 +493,7 @@ async fn begin_fast_txn<B: KvStore + Clone + 'static>(
     .with_isolation(IsolationLevel::ReadCommitted)
     .with_lock_wait_ms(ctx.lock_timeout_ms)
     .with_rc_check_ts(ctx.engine.runtime.enable_rc_check_ts)
-    .with_owner(ctx.auth.user_id.map(UserId::get))
+    .with_owner(Some(ctx.auth.principal_id.get()))
     .pessimistic();
   let mut txn = match start_ts {
     Some(ts) => SqlTxn::begin_with_start_ts(ctx.engine.backend.clone(), cfg, ts).await,
@@ -499,9 +501,11 @@ async fn begin_fast_txn<B: KvStore + Clone + 'static>(
   }
   .map_err(store_error_diag)?;
   ctx.engine.attach_schema_validator(&mut txn);
-  ctx
-    .engine
-    .attach_txid_allocator(&mut txn, ctx.auth.org_id, ctx.auth.db_id);
+  ctx.engine.attach_txid_allocator(
+    &mut txn,
+    OrgId::new(ctx.auth.tenant_id.get()),
+    DatabaseId::new(ctx.auth.db_id.get()),
+  );
   txn.pin_autocommit_snapshot().map_err(store_error_diag)?;
   Ok(txn)
 }

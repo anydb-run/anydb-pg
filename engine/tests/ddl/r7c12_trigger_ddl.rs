@@ -2,10 +2,9 @@
 
 use std::{error, future::Future, rc::Rc};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::auth_lookup};
 use hio::MockRuntime;
 use simple::{exec, try_exec};
 use stack::on_test_stack;
@@ -350,9 +349,9 @@ fn trigger_ddl_roundtrip_enable_rename_and_catalog_reload() -> TestResult {
 
     // Reload catalog cleanly on an independent second node sharing the cluster.
     let node_b = Rc::new(node_a.clone_core(&cfg)?);
-    node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+    node_b.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
     node_b
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await?;
     let mut sess_b = EmbedSqlSession::new(Rc::clone(&node_b), auth);
 

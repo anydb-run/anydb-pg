@@ -1,14 +1,13 @@
 //! Regression coverage for the `07f3d` review fixes.
 
-use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, RoleScope, SqlArray,
-  TimeoutCeiling,
-};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SqlArray, TimeoutCeiling};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_sysview::{
-  PROC_LI, SessionAuth, SnapshotSource, SysContext, SysFuncEval, proc_by_name, proc_by_oid,
+  PROC_LI, PgRoleMeta, SessionAuth, SnapshotSource, SysContext, SysFuncEval, proc_by_name,
+  proc_by_oid,
 };
 use anydb_plan::SchemaSnapshot;
+use anydb_spi_tenant::CapMask;
 use ihash::{HashSet, HashSetExt};
 
 fn setup() -> (SnapshotSource, SysContext) {
@@ -34,16 +33,14 @@ fn int(value: i64) -> OwnedDatum {
   OwnedDatum::Int8(value)
 }
 
-fn role(id: u64, name: &str, scope: RoleScope) -> anydb_org::OrgRole {
-  anydb_org::OrgRole {
-    user_id: None,
+fn role(id: u64, name: &str, cap_mask: CapMask) -> PgRoleMeta {
+  PgRoleMeta {
     org_id: OrgId::new(1),
     role_id: RoleId::new(id),
-    engine: EngineKind::Pg,
     pg_oid: 9_000 + id as u32,
     name: name.into(),
-    credential: AuthCredential::None,
-    scope,
+    superuser: false,
+    cap_mask,
     allowed_db_id: Some(DatabaseId::new(1)),
     can_login: true,
     can_create_db: false,
@@ -103,9 +100,9 @@ fn has_role_validates_privileges_and_resolves_multi_hop_membership() {
   let (source, ctx) = setup();
   let source = source
     .with_role_li(vec![
-      role(1, "alice", RoleScope::DatabaseScoped),
-      role(2, "mid", RoleScope::DatabaseScoped),
-      role(3, "boss", RoleScope::DatabaseScoped),
+      role(1, "alice", CapMask::EMPTY),
+      role(2, "mid", CapMask::EMPTY),
+      role(3, "boss", CapMask::EMPTY),
     ])
     .with_role_member_li(vec![(String::from("boss"), String::from("mid"))]);
   // One edge lives in the session context and one in the catalog source; the

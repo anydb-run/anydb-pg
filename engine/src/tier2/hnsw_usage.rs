@@ -1,10 +1,9 @@
 //! HNSW graph connection and storage byte metering helpers.
 
-use std::time::Instant;
-
 use anydb_base::{DatabaseId, OrgId, RawUsageDelta, TimeoutBudget};
 use anydb_index::{KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
-use anydb_spi_kv::{KeyRange, KvPair, KvResult, KvStore, WriteItem};
+use anydb_spi_kv::{KeyRange, KvBatch, KvPair, KvResult, KvStore, ScanStatus, WriteItem};
+use anydb_spi_type::DeadlineMs;
 use hlc_clock::HlcTs;
 
 use crate::engine::EngineCtx;
@@ -100,7 +99,7 @@ impl<B: KvStore> KvStore for HnswGraphConn<B> {
     self.inner.epoch()
   }
 
-  async fn begin(&self, deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     self.inner.begin(deadline).await
   }
 
@@ -108,7 +107,7 @@ impl<B: KvStore> KvStore for HnswGraphConn<B> {
     &self,
     key: &[u8],
     ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, ts, deadline).await
   }
@@ -117,7 +116,7 @@ impl<B: KvStore> KvStore for HnswGraphConn<B> {
     &self,
     key_li: &[&[u8]],
     ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     self.inner.batch_get(key_li, ts, deadline).await
   }
@@ -126,15 +125,25 @@ impl<B: KvStore> KvStore for HnswGraphConn<B> {
     &self,
     range: &KeyRange,
     ts: Option<HlcTs>,
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
     self.inner.scan(range, ts, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, ts, out, deadline).await
   }
 
   async fn write_batch(
     &self,
     item_li: &[WriteItem],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
     self.inner.write_batch(item_li, deadline).await
   }
@@ -143,7 +152,7 @@ impl<B: KvStore> KvStore for HnswGraphConn<B> {
     &self,
     start: &[u8],
     end: &[u8],
-    deadline: Option<Instant>,
+    deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     self.inner.delete_range(start, end, deadline).await
   }

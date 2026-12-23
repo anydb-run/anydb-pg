@@ -7,8 +7,8 @@ use core::slice::from_ref;
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, Tso, tso_physical_ms};
 use anydb_catalog::{CancelAuth, CancelReason, CancelSignal, WireSecret, cancel_signal_prefix};
 use anydb_cdc::CdcChange;
-use anydb_engine_spi::ChangeOp;
 use anydb_spi_kv::KvStore;
+use anydb_spi_sql::ChangeOp;
 use anydb_pg_server::{
   Error as AnydbPgServerError, Result as ServerResult,
   cluster::WireCancel,

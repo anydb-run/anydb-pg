@@ -4,7 +4,7 @@ use core::str::from_utf8;
 
 use anydb_base::{DatabaseId, OrgId, RoleId};
 use anydb_catalog::{MetaKind, MetaObject, MetaObjectKey};
-use anydb_runtime::{Error as RuntimeError, Result as RuntimeResult};
+use crate::{Error as RuntimeError, Result as RuntimeResult};
 use hipstr::LocalHipStr;
 
 use crate::engine::{ObjAclKind, SchemaId, TableAclGrant, seed_id};

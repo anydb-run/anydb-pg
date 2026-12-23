@@ -3,24 +3,22 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{
-  DatabaseId, EngineKind, KeyspaceCodec, OrgId, TimeoutBudget, TimeoutCeiling, Tso,
-};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::{
   Catalog, CatalogMutation, IndexKind, commit_txn_mutations, hnsw_intent_db_prefix, hnsw_intent_key,
 };
 use anydb_cdc::InvalidationKey;
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
 use anydb_index::{HANDLE_TAG, Handle, KvHnsw};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_pg_engine::{
-  EmbedSqlSession,
+  AnyDbConfig, EmbedSqlSession,
   auth::{PgOrgAuth, auth_lookup},
   engine::{EngineCtx, RuntimeInvalidation},
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_kv::{KeyRange, KvStore};
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
+use anydb_spi_type::{EngineId, KeyspaceCodec};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use ordkey::prefix_end;
@@ -98,32 +96,30 @@ fn r36p04_cold_login_registers_and_org_revoked_closes_session() -> TestResult {
     let auth_spi = PgOrgAuth::new(Rc::clone(&engine), 0, None)?;
     let abort = AbortSource::new();
     let req = EngineLoginReq {
-      engine: EngineKind::Pg,
-      role_name: "alice@r36p04_org",
+      engine_id: EngineId::PG,
+      principal_name: "alice@r36p04_org",
       database_name: "r36p04_db",
-      default_org: None,
-      org_hint: Some("r36p04_org"),
+      tenant_hint: Some("r36p04_org"),
       sni_host: None,
       is_tls: false,
+      default_tenant: None,
     };
-    let lookup = auth_spi
-      .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
-      .await?;
-    assert_eq!(lookup.identity.org_id, org.org_id);
-    assert_eq!(lookup.identity.db_id, db.db_id);
+    let lookup = auth_spi.resolve_auth(&req, None, &abort.token()).await?;
+    assert_eq!(lookup.identity.tenant_id.get(), org.tenant_id);
+    assert_eq!(lookup.identity.db_id.get(), db.db_id.get());
 
     // Pinning keeps the org resident even when a sibling idle DB is reclaimed.
     let db2 = engine
-      .create_database(org.org_id, "r36p04_db2", role.role_id)
+      .create_database(OrgId::new(org.tenant_id), "r36p04_db2", role.role_id)
       .await?;
     engine
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await?;
     engine
-      .ensure_db_loaded(org.org_id, db2.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db2.db_id, TimeoutBudget::empty())
       .await?;
-    engine.pin_db(org.org_id, db.db_id);
-    assert!(engine.reclaim_idle_db(org.org_id, db2.db_id));
+    engine.pin_db(OrgId::new(org.tenant_id), db.db_id);
+    assert!(engine.reclaim_idle_db(OrgId::new(org.tenant_id), db2.db_id));
 
     // Apply `OrgRevoked` and verify admission fails for the pre-revocation timestamp.
     let admitted = engine
@@ -133,13 +129,13 @@ fn r36p04_cold_login_registers_and_org_revoked_closes_session() -> TestResult {
     let revoke_ts = Tso::new(admitted.get().saturating_add(10));
     engine.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::OrgRevoked {
-        org_id: org.org_id,
-        engine: EngineKind::Pg,
+        org_id: OrgId::new(org.tenant_id),
+        engine: EngineId::PG,
       },
       revoke_ts,
     ));
-    let _ = engine.unpin_db(org.org_id, db.db_id);
-    assert!(engine.reclaim_idle_db(org.org_id, db.db_id));
+    let _ = engine.unpin_db(OrgId::new(org.tenant_id), db.db_id);
+    assert!(engine.reclaim_idle_db(OrgId::new(org.tenant_id), db.db_id));
     let _ = auth_lookup(org, db, role);
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -187,7 +183,7 @@ fn r36p08_replay_keeps_live_hnsw_marker_and_clears_orphan() -> TestResult {
     let kv_a: ScopedMemKvStore = cluster.scoped(codec.clone());
     let catalog_a = Catalog::new(kv_a.clone())?;
     let table_li = catalog_a
-      .list_table_li(org.org_id, db.db_id, TimeoutBudget::empty())
+      .list_table_li(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await?;
     let root_meta = table_li
       .iter()
@@ -212,7 +208,7 @@ fn r36p08_replay_keeps_live_hnsw_marker_and_clears_orphan() -> TestResult {
     let handle = Handle::Int(1);
     let version = node_a.probe().tso.tso().await?;
     let live_marker = hnsw_intent_key(
-      org.org_id.get(),
+      org.tenant_id,
       db.db_id.get(),
       root_meta.table_id.get(),
       hnsw_idx.index_id.get(),
@@ -220,7 +216,7 @@ fn r36p08_replay_keeps_live_hnsw_marker_and_clears_orphan() -> TestResult {
       &handle.encode_handle(),
     );
     let orphan_marker = hnsw_intent_key(
-      org.org_id.get(),
+      org.tenant_id,
       db.db_id.get(),
       root_meta.table_id.get() + 9_999,
       hnsw_idx.index_id.get() + 9_999,
@@ -240,7 +236,7 @@ fn r36p08_replay_keeps_live_hnsw_marker_and_clears_orphan() -> TestResult {
     )
     .await?;
     assert_eq!(
-      scan_intent_li(&cluster, &codec, org.org_id, db.db_id)
+      scan_intent_li(&cluster, &codec, OrgId::new(org.tenant_id), db.db_id)
         .await?
         .len(),
       2
@@ -256,12 +252,12 @@ fn r36p08_replay_keeps_live_hnsw_marker_and_clears_orphan() -> TestResult {
       &cfg,
     )?);
     node_b
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await?;
 
     // Both markers must have been processed: live marker replayed and retired,
     // orphan marker verified absent in authoritative catalog and removed.
-    let remaining = scan_intent_li(&cluster, &codec, org.org_id, db.db_id).await?;
+    let remaining = scan_intent_li(&cluster, &codec, OrgId::new(org.tenant_id), db.db_id).await?;
     assert!(
       remaining.is_empty(),
       "expected all markers to be processed, found {}",

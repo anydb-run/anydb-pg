@@ -3,8 +3,7 @@
 use core::time::Duration;
 use std::{net::SocketAddr, path::Path, rc::Rc};
 
-use anydb_engine_spi::RawConn;
-use anydb_net::{CancelReq, NetConn, NetListener, Shutdown, TlsAcceptorSlot};
+use anydb_net::{CancelReq, NetConn, NetListener, RawConn, Shutdown, TlsAcceptorSlot};
 use anydb_pg_net::{
   Conn, Error, LEN_FIELD_LEN, MIN_STARTUP_LEN, NetCfg, PgStream, Result, STARTUP_HEAD_LEN,
   StreamCfg, TLS_ACCEPT, TLS_REJECT,
@@ -59,7 +58,7 @@ pub enum Incoming {
 /// Bound TCP or Unix-socket listener for one hio core.
 ///
 /// Every core of an `hio` `mode = "each"` runtime builds its own listener on
-/// the same TCP address through [`TcpListener::bind_reused`]. The kernel spreads
+/// the same TCP address through [`NetListener::bind_tcp`]. The kernel spreads
 /// accepted connections across the per-core queues, so a connection never
 /// leaves the core that accepted it.
 pub struct Listener {

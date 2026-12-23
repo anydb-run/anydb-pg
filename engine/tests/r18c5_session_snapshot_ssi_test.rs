@@ -1,6 +1,7 @@
 //! Tests for idle session disconnect fast path, O(log N)/O(1) snapshot tracking,
 //! SSI lease proof reuse, and Infra `PublishSnapshot` group commit (r18c5).
 
+use anydb_base::OrgId;
 #[path = "support/probe_store.rs"]
 mod probe_store;
 #[path = "support/shared_mock.rs"]
@@ -9,17 +10,20 @@ mod support;
 
 use std::{error, rc::Rc, time::Duration};
 
-use anydb_base::{KeyspaceCodec, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{Catalog, CatalogInvalidation, LockWake, MeshLockWake};
 use anydb_cdc::{CdcChangeBatch, PipelineCfg};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, TopologyRuntime, auth::auth_lookup, run_topology_with_boot,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, Result as RuntimeResult, TopologyRuntime,
+  auth::auth_lookup,
+  cdc_feed::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
+  run_topology_with_boot,
 };
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_plugin_spi::PluginSet;
-use anydb_runtime::{AnyDbConfig, CdcFeedSpi, CdcOpen, Result as RuntimeResult, RuntimeCdcFeed};
+use anydb_plugin_core::PluginSet;
+use anydb_spi_kv::KvStore;
+use anydb_spi_type::KeyspaceCodec;
 use hio::MockRuntime;
 use hio_chan::mpmc;
 use hio_exec::{sleep, timeout};
@@ -165,7 +169,7 @@ fn idle_disconnects_and_normal_commits_skip_tasks_and_lock_wake() -> TestResult 
         .probe()
         .dir
         .borrow()
-        .table_li(org.org_id, db.db_id)
+        .table_li(OrgId::new(org.tenant_id), db.db_id)
         .filter(|(_, table)| table.temp_owner.is_some())
         .count();
       if remaining == 0 {
@@ -355,8 +359,8 @@ fn multicore_workers_publish_and_reuse_snapshot_lease() -> TestResult {
   let (stop_tx, stop_rx) = mpmc::null_async();
   let (_source_tx, source_rx) = mpmc::bounded_async::<CatalogInvalidation>(4);
   let plugin_set = PluginSet::new();
-  let (w1_done_tx, w1_done_rx) = mpmc::bounded_async::<()>(1);
-  let (w2_done_tx, w2_done_rx) = mpmc::bounded_async::<()>(1);
+  let (w1_done_tx, w1_done_rx) = mpmc::bounded_async::<Result<(), String>>(1);
+  let (w2_done_tx, w2_done_rx) = mpmc::bounded_async::<Result<(), String>>(1);
 
   let _boot_li = run_topology_with_boot::<SharedMockClient, SharedCdcFeed, _, _, _, _>(
     cfg,
@@ -379,56 +383,79 @@ fn multicore_workers_publish_and_reuse_snapshot_lease() -> TestResult {
       let w2_done_tx = w2_done_tx.clone();
       let w2_done_rx = w2_done_rx.clone();
       async move {
-        let (org, db, role) = engine
-          .seed(
-            &format!("r18c5_mc_{core}"),
-            &format!("r18c5_mc_db_{core}"),
-            "admin",
-            TimeoutCeiling::default(),
-          )
-          .await
-          .map_err(|err| err.to_string())?;
-        let auth = auth_lookup(org, db, role).identity;
-        let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
-        exec(&mut session, "CREATE TABLE t_mc (id int8 PRIMARY KEY)").await?;
-        for _ in 0..16 {
-          exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
-          exec(&mut session, "SELECT id FROM t_mc").await?;
-          exec(&mut session, "COMMIT").await?;
+        let work = async {
+          let (org, db, role) = engine
+            .seed(
+              &format!("r18c5_mc_{core}"),
+              &format!("r18c5_mc_db_{core}"),
+              "admin",
+              TimeoutCeiling::default(),
+            )
+            .await
+            .map_err(|err| err.to_string())?;
+          let auth = auth_lookup(org, db, role).identity;
+          let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+          exec(&mut session, "CREATE TABLE t_mc (id int8 PRIMARY KEY)").await?;
+          for _ in 0..16 {
+            exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
+            exec(&mut session, "SELECT id FROM t_mc").await?;
+            exec(&mut session, "COMMIT").await?;
+          }
+          let catalog = Catalog::new(check).map_err(|err| err.to_string())?;
+          let lease = catalog
+            .get_node_lease(u64::from(node_id), TimeoutBudget::empty())
+            .await
+            .map_err(|err| err.to_string())?
+            .ok_or_else(|| String::from("node lease missing after multicore SSI burst"))?;
+          if lease.oldest_active_start_ts == 0 {
+            return Err(String::from(
+              "published node lease must record oldest_active_start_ts",
+            ));
+          }
+          Ok(())
         }
-        let catalog = Catalog::new(check).map_err(|err| err.to_string())?;
-        let lease = catalog
-          .get_node_lease(u64::from(node_id), TimeoutBudget::empty())
-          .await
-          .map_err(|err| err.to_string())?
-          .ok_or_else(|| String::from("node lease missing after multicore SSI burst"))?;
-        if lease.oldest_active_start_ts == 0 {
-          return Err(String::from(
-            "published node lease must record oldest_active_start_ts",
-          ));
-        }
+        .await;
         if core == 1 {
-          w1_done_tx
-            .send(())
-            .await
-            .map_err(|_| String::from("w1 signal failed"))?;
-          w2_done_rx
-            .recv()
-            .await
-            .map_err(|_| String::from("w2 dropped"))?;
-          sleep(Duration::from_millis(5)).await;
-          drop(stop_tx);
+          match work {
+            Ok(()) => {
+              w1_done_tx
+                .send(Ok(()))
+                .await
+                .map_err(|_| String::from("w1 signal failed"))?;
+              w2_done_rx
+                .recv()
+                .await
+                .map_err(|_| String::from("w2 dropped"))??;
+              sleep(Duration::from_millis(5)).await;
+              drop(stop_tx);
+              Ok(())
+            }
+            Err(err) => {
+              let _ = w1_done_tx.send(Err(err.clone())).await;
+              drop(stop_tx);
+              Err(err)
+            }
+          }
         } else {
-          w2_done_tx
-            .send(())
-            .await
-            .map_err(|_| String::from("w2 signal failed"))?;
-          w1_done_rx
-            .recv()
-            .await
-            .map_err(|_| String::from("w1 dropped"))?;
+          match work {
+            Ok(()) => {
+              w2_done_tx
+                .send(Ok(()))
+                .await
+                .map_err(|_| String::from("w2 signal failed"))?;
+              w1_done_rx
+                .recv()
+                .await
+                .map_err(|_| String::from("w1 dropped"))??;
+              Ok(())
+            }
+            Err(err) => {
+              let _ = w2_done_tx.send(Err(err.clone())).await;
+              drop(stop_tx);
+              Err(err)
+            }
+          }
         }
-        Ok(())
       }
     },
   )?;

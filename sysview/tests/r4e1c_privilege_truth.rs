@@ -4,12 +4,13 @@
 //! connect matrix mirrors the login boundary, and sequences carry their own
 //! ownership chain instead of inheriting table grants.
 
-use anydb_base::{
-  AuthCredential, DatabaseId, EngineKind, OrgId, OwnedDatum, RoleId, RoleScope, TimeoutCeiling,
-};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, TimeoutCeiling};
 use anydb_pg_binder::SchemaSnapshotExt;
-use anydb_pg_sysview::{RoutineMeta, SessionAuth, SnapshotSource, SysContext, SysFuncEval};
+use anydb_pg_sysview::{
+  PgRoleMeta, RoutineMeta, SessionAuth, SnapshotSource, SysContext, SysFuncEval,
+};
 use anydb_plan::SchemaSnapshot;
+use anydb_spi_tenant::CapMask;
 
 const DDL: &str = "
   CREATE TABLE public.orders (id bigint NOT NULL, name text);
@@ -18,15 +19,14 @@ const DDL: &str = "
 
 /// Database owner (role 1, schema `public` owner), the session role and a
 /// role confined to the database by its boundary grant.
-fn role(role_id: u64, name: &str, allowed_db_id: Option<DatabaseId>) -> anydb_org::OrgRole {
-  anydb_org::OrgRole {
-    user_id: None,
+fn role(role_id: u64, name: &str, allowed_db_id: Option<DatabaseId>) -> PgRoleMeta {
+  PgRoleMeta {
     org_id: OrgId::new(1),
     role_id: RoleId::new(role_id),
     pg_oid: 1_000 + u32::try_from(role_id).unwrap_or(0),
     name: name.into(),
-    engine: EngineKind::Pg,
-    scope: RoleScope::DatabaseScoped,
+    superuser: false,
+    cap_mask: CapMask::EMPTY,
     allowed_db_id,
     can_login: true,
     can_create_db: false,
@@ -35,7 +35,6 @@ fn role(role_id: u64, name: &str, allowed_db_id: Option<DatabaseId>) -> anydb_or
     can_replicate: false,
     conn_limit: -1,
     valid_until_us: None,
-    credential: AuthCredential::None,
     timeout_ceiling: TimeoutCeiling::default(),
   }
 }
@@ -228,7 +227,7 @@ fn sequence_privilege_reads_its_own_ownership_chain() {
 fn connect_role_reaches_excludes_inherited_org_admin_and_honors_db_acl() {
   let snapshot = SchemaSnapshot::from_ddl(DDL).expect("snapshot");
   let mut ta = role(30, "org_adm", None);
-  ta.scope = RoleScope::OrgAdmin;
+  ta.cap_mask = CapMask::ALL;
   let member_db_scoped = role(31, "scoped_member", None);
   let other_scoped = role(32, "direct_grantee", None);
 

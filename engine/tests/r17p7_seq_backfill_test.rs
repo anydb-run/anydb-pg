@@ -4,12 +4,12 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, PgDiag, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::KvErr;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_sysview::SequenceState;
+use anydb_spi_kv::KvErr;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use probe_store::{ProbeFault, ProbeMetric, ProbeStore};
@@ -186,10 +186,10 @@ fn r17p7_no_prescan_across_page_boundaries_and_bounded_queue() -> TestResult {
 
     // SequenceState unit check: pending queue is cleared on failure without
     // rolling back last observed value.
-    let mut seq_state = anydb_pg_sysview::SequenceState::new();
-    let org = anydb_base::OrgId::new(1);
-    let db = anydb_base::DatabaseId::new(1);
-    let schema = anydb_base::SchemaId::new(1);
+    let mut seq_state = SequenceState::new();
+    let org = OrgId::new(1);
+    let db = DatabaseId::new(1);
+    let schema = SchemaId::new(1);
     seq_state.push_allocated(org, db, schema, "s", 10);
     seq_state.push_allocated(org, db, schema, "s", 11);
     assert_eq!(seq_state.pending_len(), 2);

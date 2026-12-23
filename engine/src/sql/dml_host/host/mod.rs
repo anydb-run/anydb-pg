@@ -5,6 +5,7 @@ use core::{
   mem::{replace, take},
 };
 
+use anydb_base::DatabaseId;
 use anydb_exec::{
   BeforeOutcome, DmlHostSpi, Error as ExecError, PartitionTarget, Result as ExecResult,
   defer_default_for,
@@ -13,7 +14,10 @@ use anydb_spi_kv::KvStore;
 use anydb_trigger::{Enable, Level, ReplRole, TriggerMask, TriggerSet};
 
 use super::{cascade::CascadeState, *};
-use crate::{engine::IncomingFk, tier2::GinSpec};
+use crate::{
+  engine::{IncomingFk, OrgId},
+  tier2::GinSpec,
+};
 
 /// Layout of one row handed to a host hook: `(store, projection)`.
 type RowView<'a> = (&'a TableStore, &'a [ColId]);
@@ -101,9 +105,15 @@ pub(super) struct EmbedDmlHost<'a, B: KvStore + Clone + 'static> {
 /// Shared GIN and HNSW indexes are registered on the root physical table, so
 /// child DML must resolve the same descriptor before deciding whether index
 /// maintenance applies.
-fn partition_root_meta<B: KvStore + Clone + 'static>(bridge: &BridgeCtx<'_, B>, table: &TableMeta) -> TableMeta {
+fn partition_root_meta<B: KvStore + Clone + 'static>(
+  bridge: &BridgeCtx<'_, B>,
+  table: &TableMeta,
+) -> TableMeta {
   let tier2 = &bridge.engine.tier2;
-  let (org_id, db_id) = (bridge.auth.org_id, bridge.auth.db_id);
+  let (org_id, db_id) = (
+    OrgId::new(bridge.auth.tenant_id.get()),
+    DatabaseId::new(bridge.auth.db_id.get()),
+  );
   let mut root = table.clone();
   for _ in 0..64 {
     let Some(parent_id) = tier2.parent_of_child(org_id, db_id, root.table_id) else {

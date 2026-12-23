@@ -1,10 +1,11 @@
 //! Online `ADD COLUMN` planning, durable job execution, constraint validation,
 //! and pre-publish `NOT NULL` checks.
 
+use anydb_base::DatabaseId;
 use anydb_catalog::SchemaState;
 use anydb_ddl::{AddColumnJobReq, AddColumnMode, BackfillDiag, Error as DdlError};
-use anydb_spi_kv::KvStore;
 use anydb_pg_plpgsql::Error as PlError;
+use anydb_spi_kv::KvStore;
 use anydb_trigger::RowImage;
 
 use super::{
@@ -17,6 +18,7 @@ use super::{
   volatility::classify_default_expr,
 };
 use crate::{
+  engine::OrgId,
   pl_host::EmbedRoutineHost,
   sql::{
     ddl::{
@@ -103,20 +105,35 @@ fn clear_backfill_pending<B: KvStore + Clone + 'static>(
       .filter_map(|raw| {
         let part_li = anydb_pg_parser::parse_qualified_name(raw).ok()?;
         match part_li.as_slice() {
-          [schema_name, seq_name] => {
-            dir
-              .schema(auth.org_id, auth.db_id, schema_name)
-              .and_then(|schema| {
-                dir
-                  .sequence_in(auth.org_id, auth.db_id, schema.schema_id, seq_name)
-                  .map(|entry| (schema.schema_id, entry.meta.name.to_string()))
-              })
-          }
+          [schema_name, seq_name] => dir
+            .schema(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              schema_name,
+            )
+            .and_then(|schema| {
+              dir
+                .sequence_in(
+                  OrgId::new(auth.tenant_id.get()),
+                  DatabaseId::new(auth.db_id.get()),
+                  schema.schema_id,
+                  seq_name,
+                )
+                .map(|entry| (schema.schema_id, entry.meta.name.to_string()))
+            }),
           [seq_name] => dir
-            .sequence_in(auth.org_id, auth.db_id, DEFAULT_SCHEMA_ID, seq_name)
+            .sequence_in(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              DEFAULT_SCHEMA_ID,
+              seq_name,
+            )
             .or_else(|| {
               dir
-                .sequence_li(auth.org_id, auth.db_id)
+                .sequence_li(
+                  OrgId::new(auth.tenant_id.get()),
+                  DatabaseId::new(auth.db_id.get()),
+                )
                 .find(|entry| entry.meta.name.as_str().eq_ignore_ascii_case(seq_name))
             })
             .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string())),
@@ -127,7 +144,12 @@ fn clear_backfill_pending<B: KvStore + Clone + 'static>(
   };
   let mut seq = bridge.sequence.borrow_mut();
   for (schema_id, seq_name) in resolved_li {
-    seq.clear_pending_seq(auth.org_id, auth.db_id, schema_id, &seq_name);
+    seq.clear_pending_seq(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+      &seq_name,
+    );
   }
 }
 
@@ -450,8 +472,8 @@ async fn run_add_column_with_task<B: KvStore + Clone + 'static>(
               merge_version_after_abort(ctx.embed, &reverted, job_col.col_id);
               ctx.rollback.staged_add_job_li.retain(|id| *id != jid);
               env.engine.catalog.dir.borrow_mut().insert_table(
-                env.auth.org_id,
-                env.auth.db_id,
+                OrgId::new(env.auth.tenant_id.get()),
+                DatabaseId::new(env.auth.db_id.get()),
                 ctx.embed.meta.name.to_string(),
                 ctx.embed.clone(),
               );
@@ -540,8 +562,8 @@ async fn run_add_column_with_task<B: KvStore + Clone + 'static>(
             merge_version_after_abort(ctx.embed, &reverted, job_col.col_id);
             ctx.rollback.staged_add_job_li.retain(|id| *id != jid);
             env.engine.catalog.dir.borrow_mut().insert_table(
-              env.auth.org_id,
-              env.auth.db_id,
+              OrgId::new(env.auth.tenant_id.get()),
+              DatabaseId::new(env.auth.db_id.get()),
               ctx.embed.meta.name.to_string(),
               ctx.embed.clone(),
             );
@@ -612,8 +634,8 @@ async fn run_add_column_with_task<B: KvStore + Clone + 'static>(
   }
 
   env.engine.catalog.kv.cache().remove(TableKey::new(
-    env.auth.org_id,
-    env.auth.db_id,
+    OrgId::new(env.auth.tenant_id.get()),
+    DatabaseId::new(env.auth.db_id.get()),
     ctx.embed.meta.schema_id,
     ctx.embed.meta.table_id,
   ));

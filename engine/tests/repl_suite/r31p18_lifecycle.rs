@@ -105,7 +105,7 @@ fn r31p18_restart_reconciles_enabled_subscriptions_and_acquires_lease() -> TestR
         TimeoutCeiling::default(),
       )
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let auth = auth_lookup(org, database, role).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
@@ -220,7 +220,7 @@ fn r31p18_cross_core_drop_stops_worker_cleans_state_and_reports_missing() -> Tes
         TimeoutCeiling::default(),
       )
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let auth = auth_lookup(org, database, role).identity.clone();
     let mut session_a = EmbedSqlSession::new(Rc::clone(&engine_a), auth.clone());

@@ -1,7 +1,7 @@
 //! Function overload resolution and `COALESCE`/`NULLIF`.
 
 use anydb_base::SqlType;
-use anydb_engine_spi::PluginFuncDef;
+use anydb_spi_plugin::PluginFuncDef;
 use anydb_expr::{CastContext, ExprId, ExprNode, FuncId};
 use anydb_pg_parser::{
   AstArena, Distinct, Expr, ExprAstId, FromKind, Node, NodeId, NodeList, SelectCore, SetExpr, Stmt,

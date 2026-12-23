@@ -1,8 +1,9 @@
 //! Rollback and eviction helpers shared by database DDL paths.
 
 use anydb_base::{DatabaseId, OrgId, Tso};
-use anydb_engine_spi::SessionIdentity;
 use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::SessionIdentity;
+use anydb_spi_type::DatabaseId as AnydbSpiTypeDatabaseId;
 
 use crate::{
   engine::ObjAclKind,
@@ -17,15 +18,16 @@ pub(super) async fn rollback_created_database<B: KvStore + Clone + 'static>(
   db_id: DatabaseId,
   budget: TimeoutBudget,
 ) {
+  let org_id = OrgId::new(auth.tenant_id.get());
   let table_name_li: Vec<String> = engine
     .catalog
     .dir
     .borrow()
-    .table_li(auth.org_id, db_id)
+    .table_li(org_id, db_id)
     .map(|(table_name, _)| table_name.to_owned())
     .collect();
   let db_auth = SessionIdentity {
-    db_id,
+    db_id: AnydbSpiTypeDatabaseId::new(db_id.get()),
     ..auth.clone()
   };
   for table_name in table_name_li {
@@ -33,7 +35,7 @@ pub(super) async fn rollback_created_database<B: KvStore + Clone + 'static>(
       .catalog
       .dir
       .borrow()
-      .table(auth.org_id, db_id, &table_name)
+      .table(org_id, db_id, &table_name)
       .map(|entry| entry.meta.schema_id);
     if let Some(schema_id) = schema_id
       && let Err(err) = drop_one_table_in(engine, &db_auth, schema_id, &table_name, budget).await
@@ -46,48 +48,36 @@ pub(super) async fn rollback_created_database<B: KvStore + Clone + 'static>(
       );
     }
   }
-  // Database-level grants live in the org-wide ACL namespace rather than the
-  // database child prefixes, so sweep them explicitly before removing the
-  // descriptor.
   let _ = catalog_store::delete_obj_acl(
     &engine.catalog.kv,
-    auth.org_id,
+    org_id,
     db_id,
     ObjAclKind::Database,
     db_id.get(),
     budget,
   )
   .await;
-  engine.catalog.acl.borrow_mut().drop_obj_acl(
-    auth.org_id,
-    db_id,
-    ObjAclKind::Database,
-    db_id.get(),
-  );
+  engine
+    .catalog
+    .acl
+    .borrow_mut()
+    .drop_obj_acl(org_id, db_id, ObjAclKind::Database, db_id.get());
   match engine
     .catalog
     .kv
-    .delete_database_ts(auth.org_id, db_id, budget)
+    .delete_database_ts(org_id, db_id, budget)
     .await
   {
-    Ok(drop_ts) => evict_dropped_db(engine, auth.org_id, db_id, drop_ts),
+    Ok(drop_ts) => evict_dropped_db(engine, org_id, db_id, drop_ts),
     Err(err) => {
-      // The durable rows may still exist, so the next load will observe them;
-      // the local partial view must not survive the failed creation. The
-      // existence and drop fences are preserved: zeroing them would let a
-      // delayed `DatabaseDropped` evict a later recreation of this database.
       log::warn!(
         "anydb: rollback failed to delete database {} of org {}: {err}",
         db_id.get(),
-        auth.org_id.get()
+        org_id.get()
       );
-      engine.evict_stale_db_gen(auth.org_id, db_id);
-      engine
-        .catalog
-        .dir
-        .borrow_mut()
-        .drop_database(auth.org_id, db_id);
-      engine.invalidate_org_cache(auth.org_id);
+      engine.evict_stale_db_gen(org_id, db_id);
+      engine.catalog.dir.borrow_mut().drop_database(org_id, db_id);
+      engine.invalidate_org_cache(org_id);
     }
   }
 }

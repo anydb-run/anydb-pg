@@ -1,7 +1,7 @@
 //! `OWNER TO` validation and ownership-transfer handlers for schemas, tables,
 //! views, sequences, and routines.
 
-use anydb_base::{SchemaId, TableId};
+use anydb_base::{DatabaseId, SchemaId, TableId};
 use anydb_spi_kv::KvStore;
 
 use super::{
@@ -13,7 +13,7 @@ use super::{
   routine::{parse_drop_func_sig, persist_routine_obj},
 };
 use crate::{
-  engine::{ObjAclKind, ObjOwnerPayload},
+  engine::{ObjAclKind, ObjOwnerPayload, OrgId, RoleId},
   tier2::require_routine_owner,
 };
 
@@ -30,24 +30,33 @@ pub(super) async fn exec_alter_schema_owner<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .schema(auth.org_id, auth.db_id, schema_name)
+    .schema(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_name,
+    )
     .cloned()
     .ok_or_else(|| PgDiag::new("3F000", format!("schema \"{schema_name}\" does not exist")))?;
-  if !auth.is_superuser && schema.owner_role_id != auth.role_id {
+  if !auth.is_superuser && schema.owner_role_id != RoleId::new(auth.principal_id.get()) {
     return Err(pg_error(
       SQLSTATE_INSUFFICIENT_PRIVILEGE,
       format!("must be owner of schema {schema_name}"),
     ));
   }
   schema.owner_role_id = new_owner;
-  catalog_store::persist_schema_row(&engine.catalog.kv, auth.org_id, &schema, budget)
-    .await
-    .map_err(store_diag)?;
+  catalog_store::persist_schema_row(
+    &engine.catalog.kv,
+    OrgId::new(auth.tenant_id.get()),
+    &schema,
+    budget,
+  )
+  .await
+  .map_err(store_diag)?;
   engine
     .catalog
     .dir
     .borrow_mut()
-    .insert_schema(auth.org_id, schema);
+    .insert_schema(OrgId::new(auth.tenant_id.get()), schema);
   Ok(())
 }
 
@@ -65,7 +74,12 @@ pub(super) async fn exec_alter_table_owner<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .table_in(auth.org_id, auth.db_id, schema_id, table_name)
+    .table_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+      table_name,
+    )
     .cloned()
   else {
     return Err(pg_error(
@@ -73,7 +87,7 @@ pub(super) async fn exec_alter_table_owner<B: KvStore + Clone + 'static>(
       format!("relation \"{table_name}\" does not exist"),
     ));
   };
-  if !auth.is_superuser && embed.meta.owner != auth.role_id {
+  if !auth.is_superuser && embed.meta.owner != RoleId::new(auth.principal_id.get()) {
     return Err(pg_error(
       SQLSTATE_INSUFFICIENT_PRIVILEGE,
       format!("must be owner of table {table_name}"),
@@ -81,27 +95,27 @@ pub(super) async fn exec_alter_table_owner<B: KvStore + Clone + 'static>(
   }
   embed.meta.owner = new_owner;
   embed.meta.table_version = embed.meta.table_version.saturating_add(1);
-  let part_entry =
-    engine
-      .tier2
-      .part_snapshot_for_table(auth.org_id, auth.db_id, embed.meta.table_id.get());
+  let part_entry = engine.tier2.part_snapshot_for_table(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    embed.meta.table_id.get(),
+  );
   engine
     .persist_table_meta_with_part(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       &embed.meta,
       part_entry.as_ref(),
       budget,
     )
     .await
     .map_err(store_diag)?;
-  if let Some(slot) =
-    engine
-      .catalog
-      .dir
-      .borrow_mut()
-      .table_mut_in(auth.org_id, auth.db_id, schema_id, table_name)
-  {
+  if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    schema_id,
+    table_name,
+  ) {
     slot.meta = embed.meta;
   }
   Ok(())
@@ -131,8 +145,8 @@ pub(super) async fn exec_alter_obj_owner<B: KvStore + Clone + 'static>(
   } else {
     let current_owner = effective_obj_owner(
       engine,
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       target.kind,
       target.obj_id,
       target.schema_id,
@@ -163,19 +177,25 @@ pub(super) async fn persist_non_table_owner<B: KvStore + Clone + 'static>(
   };
   catalog_store::persist_obj_owner(
     &engine.catalog.kv,
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     &payload,
     budget,
   )
   .await
   .map_err(store_diag)?;
-  engine
-    .catalog
-    .acl
-    .borrow_mut()
-    .set_obj_owner(auth.org_id, auth.db_id, kind, obj_id, new_owner);
-  engine.bump_catalog_epoch(auth.org_id, auth.db_id, None);
+  engine.catalog.acl.borrow_mut().set_obj_owner(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    kind,
+    obj_id,
+    new_owner,
+  );
+  engine.bump_catalog_epoch(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    None,
+  );
   Ok(())
 }
 
@@ -189,8 +209,8 @@ pub(super) async fn purge_obj_acl_and_owner<B: KvStore + Clone + 'static>(
 ) {
   let _ = catalog_store::delete_obj_acl(
     &engine.catalog.kv,
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     kind,
     obj_id,
     budget,
@@ -198,16 +218,26 @@ pub(super) async fn purge_obj_acl_and_owner<B: KvStore + Clone + 'static>(
   .await;
   let _ = catalog_store::delete_obj_owner(
     &engine.catalog.kv,
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     kind,
     obj_id,
     budget,
   )
   .await;
   let mut acl = engine.catalog.acl.borrow_mut();
-  acl.drop_obj_acl(auth.org_id, auth.db_id, kind, obj_id);
-  acl.drop_obj_owner(auth.org_id, auth.db_id, kind, obj_id);
+  acl.drop_obj_acl(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    kind,
+    obj_id,
+  );
+  acl.drop_obj_owner(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    kind,
+    obj_id,
+  );
 }
 
 async fn transfer_backing_table_owner<B: KvStore + Clone + 'static>(
@@ -221,7 +251,11 @@ async fn transfer_backing_table_owner<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .table_by_id(auth.org_id, auth.db_id, table_id)
+    .table_by_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      table_id,
+    )
     .map(|entry| {
       (
         entry.meta.schema_id,
@@ -241,7 +275,12 @@ async fn transfer_backing_table_owner<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .table_in(auth.org_id, auth.db_id, schema_id, &table_name)
+    .table_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+      &table_name,
+    )
     .cloned()
     .ok_or_else(|| {
       PgDiag::new(
@@ -251,16 +290,21 @@ async fn transfer_backing_table_owner<B: KvStore + Clone + 'static>(
     })?;
   embed.meta.owner = new_owner;
   engine
-    .persist_table_meta_with_part(auth.org_id, auth.db_id, &embed.meta, None, budget)
+    .persist_table_meta_with_part(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      &embed.meta,
+      None,
+      budget,
+    )
     .await
     .map_err(store_diag)?;
-  if let Some(slot) =
-    engine
-      .catalog
-      .dir
-      .borrow_mut()
-      .table_mut_in(auth.org_id, auth.db_id, schema_id, &table_name)
-  {
+  if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    schema_id,
+    &table_name,
+  ) {
     slot.meta = embed.meta;
   }
   Ok(())
@@ -349,13 +393,19 @@ async fn exec_routine_owner<B: KvStore + Clone + 'static>(
     target.arg_sig,
     search_li,
   )?;
-  let owner = engine
-    .tier2
-    .routine_owner_of(auth.org_id, auth.db_id, &sig_text);
+  let owner = engine.tier2.routine_owner_of(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    &sig_text,
+  );
   require_routine_owner(engine, auth, &sig_text, owner, budget).await?;
   let src = engine
     .tier2
-    .routine_src_of(auth.org_id, auth.db_id, &sig_text)
+    .routine_src_of(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      &sig_text,
+    )
     .ok_or_else(|| {
       PgDiag::new(
         SQLSTATE_INTERNAL_ERROR,
@@ -381,13 +431,19 @@ fn matching_routine_sig<B: KvStore + Clone + 'static>(
   let hit_li = match qualifier {
     Some(schema) => engine
       .tier2
-      .matching_function_sig_li(auth.org_id, auth.db_id, Some(schema), name, Some(arg_ty_li))
+      .matching_function_sig_li(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        Some(schema),
+        name,
+        Some(arg_ty_li),
+      )
       .map_err(|err| pg_error("42725", err))?,
     None => {
       let mut resolved_li = Vec::new();
       for entry in search_li {
         let candidate = if entry == "$user" {
-          auth.role_name.as_str()
+          auth.principal_name.as_ref()
         } else {
           entry.as_str()
         };
@@ -395,7 +451,11 @@ fn matching_routine_sig<B: KvStore + Clone + 'static>(
           .catalog
           .dir
           .borrow()
-          .schema(auth.org_id, auth.db_id, candidate)
+          .schema(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            candidate,
+          )
           .is_none()
         {
           continue;
@@ -403,8 +463,8 @@ fn matching_routine_sig<B: KvStore + Clone + 'static>(
         let candidate_li = engine
           .tier2
           .matching_function_sig_li(
-            auth.org_id,
-            auth.db_id,
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
             Some(candidate),
             name,
             Some(arg_ty_li),
@@ -441,7 +501,7 @@ pub(super) fn require_object_owner(
   current_owner: RoleId,
   object_name: &str,
 ) -> PgResult<()> {
-  if auth.is_superuser || current_owner == auth.role_id {
+  if auth.is_superuser || current_owner == RoleId::new(auth.principal_id.get()) {
     Ok(())
   } else {
     Err(pg_error(

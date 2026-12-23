@@ -232,19 +232,19 @@ impl MetaSource for SnapshotSource {
     &self.role_member_li
   }
 
-  fn role_li(&self, org: OrgId) -> &[OrgRole] {
+  fn role_li(&self, org: OrgId) -> &[PgRoleMeta] {
     if org != self.org_id {
       return &[];
     }
     &self.role_li
   }
 
-  fn role_by_oid(&self, org: OrgId, oid: u32) -> Option<OrgRole> {
+  fn role_by_oid(&self, org: OrgId, oid: u32) -> Option<PgRoleMeta> {
     let slot = self.role_oid_index.get(&(org.get(), oid))?;
     self.role_li.get(*slot).cloned()
   }
 
-  fn role_by_id(&self, org: OrgId, role_id: RoleId) -> Option<OrgRole> {
+  fn role_by_id(&self, org: OrgId, role_id: RoleId) -> Option<PgRoleMeta> {
     let slot = self.role_id_index.get(&(org.get(), role_id.get()))?;
     self.role_li.get(*slot).cloned()
   }

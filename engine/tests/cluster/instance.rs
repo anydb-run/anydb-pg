@@ -2,14 +2,14 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{
-  DatabaseId, OrgId, RoleId, RoleScope, SchemaId, TableId, TimeoutBudget, TimeoutCeiling,
-};
+use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TableId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::{ChangeWatcher, InvalidationKey};
-use anydb_pg_engine::{EmbedSqlSession, WorkerReq, auth::auth_lookup};
+use anydb_pg_engine::{
+  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, Error, WorkerReq, auth::auth_lookup,
+};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi, TransactionStatus};
-use anydb_runtime::{AnyDbConfig, Error};
+use anydb_spi_tenant::CapMask;
 use hio::MockRuntime;
 use hio_chan::mpmc;
 use hio_sync::AbortSource;
@@ -156,17 +156,18 @@ fn four_layer_timeout_never_exceeds_the_org_ceiling() -> TestResult {
     let org = instance.engine().create_org("acme", ceiling).await?;
     let db = instance
       .engine()
-      .create_database(org.org_id, "acme_db", RoleId::new(9))
+      .create_database(OrgId::new(org.tenant_id), "acme_db", RoleId::new(9))
       .await?;
     instance
       .engine()
-      .create_role(
-        org.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(org.tenant_id),
         db.db_id,
         "alice",
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::EMPTY,
         None,
-      )
+      ))
       .await?;
     let mut session = sql(instance.session_as("acme", "acme_db", "alice").await)?;
     assert_eq!(session.effective_timeout().statement_ms, 100);
@@ -193,17 +194,18 @@ fn billing_views_require_privilege() -> TestResult {
       .await?;
     let db = instance
       .engine()
-      .create_database(org.org_id, "acme_db", RoleId::new(9))
+      .create_database(OrgId::new(org.tenant_id), "acme_db", RoleId::new(9))
       .await?;
     instance
       .engine()
-      .create_role(
-        org.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(org.tenant_id),
         db.db_id,
         "reader",
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::EMPTY,
         None,
-      )
+      ))
       .await?;
     let mut session = sql(instance.session_as("acme", "acme_db", "reader").await)?;
     let err = session

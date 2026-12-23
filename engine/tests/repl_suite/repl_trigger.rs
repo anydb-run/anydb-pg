@@ -1,3 +1,5 @@
+use anydb_base::OrgId;
+
 use super::*;
 use crate::support;
 
@@ -121,7 +123,7 @@ fn inbound_sink_fires_replica_and_always_row_triggers() -> TestResult {
         backend: engine.backend.clone(),
       },
       Rc::clone(engine.probe().dir),
-      org.org_id,
+      OrgId::new(org.tenant_id),
       database.db_id,
       Rc::clone(engine.probe().auto_id),
     )
@@ -212,7 +214,7 @@ fn inbound_sink_trigger_failure_rolls_back_row_and_transaction() -> TestResult {
         backend: engine.backend.clone(),
       },
       Rc::clone(engine.probe().dir),
-      org.org_id,
+      OrgId::new(org.tenant_id),
       database.db_id,
       Rc::clone(engine.probe().auto_id),
     )

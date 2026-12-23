@@ -1,5 +1,8 @@
 //! Publication and subscription DDL.
 
+use anydb_base::DatabaseId;
+use anydb_pg_proto::PgOutputVersion;
+use anydb_pg_repl::{PgReplSubscriber, SubscriberCfg};
 use anydb_spi_kv::KvStore;
 
 use super::{
@@ -11,7 +14,7 @@ use super::{
   prelude::*,
 };
 use crate::engine::{
-  SubTablePhase, SubTableSyncState, SubscriptionSyncState, subscription_state_key,
+  OrgId, SubTablePhase, SubTableSyncState, SubscriptionSyncState, subscription_state_key,
 };
 
 /// Creates one publication row and registers it in the directory.
@@ -29,18 +32,22 @@ pub(super) async fn exec_create_publication<B: KvStore + Clone + 'static>(
   let name = node_list_name(arena, def.name)?;
   reject_publication_clause(def.schema_li, def.except_li, def.option_li)?;
   let table_name_li = collect_pub_table_name_li(arena, def.table_li)?;
-  let exists_in_dir = engine
-    .catalog
-    .dir
-    .borrow()
-    .has_publication(auth.org_id, auth.db_id, &name);
+  let exists_in_dir = engine.catalog.dir.borrow().has_publication(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    &name,
+  );
   let live_exists = !exists_in_dir
     && engine
       .catalog
       .kv
       .meta_object_exists_by_name(
         MetaKind::Publication,
-        (auth.org_id, auth.db_id, DEFAULT_SCHEMA_ID),
+        (
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          DEFAULT_SCHEMA_ID,
+        ),
         &name,
         budget,
       )
@@ -56,15 +63,24 @@ pub(super) async fn exec_create_publication<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .publication_li(auth.org_id, auth.db_id)
+    .publication_li(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+    )
     .find(|p| p.name == name)
     .map(|p| p.pg_oid)
     .filter(|oid| *oid != 0);
   let pg_oid = match existing_oid {
     Some(oid) => oid,
-    None => pinned(|| engine.alloc_oid(auth.org_id, auth.db_id, budget))
-      .await
-      .map_err(store_diag)?,
+    None => pinned(|| {
+      engine.alloc_oid(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        budget,
+      )
+    })
+    .await
+    .map_err(store_diag)?,
   };
   let entry = PublicationEntry {
     pg_oid,
@@ -75,19 +91,19 @@ pub(super) async fn exec_create_publication<B: KvStore + Clone + 'static>(
   pinned(|| {
     catalog_store::persist_publication_row(
       &engine.catalog.kv,
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       &entry,
       budget,
     )
   })
   .await
   .map_err(store_diag)?;
-  engine
-    .catalog
-    .dir
-    .borrow_mut()
-    .insert_publication(auth.org_id, auth.db_id, entry);
+  engine.catalog.dir.borrow_mut().insert_publication(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    entry,
+  );
   Ok(())
 }
 
@@ -106,18 +122,22 @@ pub(super) async fn exec_create_subscription<B: KvStore + Clone + 'static>(
     ..
   } = *ctx;
   let name = node_list_name(arena, def.name)?;
-  let exists_in_dir = engine
-    .catalog
-    .dir
-    .borrow()
-    .has_subscription(auth.org_id, auth.db_id, &name);
+  let exists_in_dir = engine.catalog.dir.borrow().has_subscription(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    &name,
+  );
   let live_exists = !exists_in_dir
     && engine
       .catalog
       .kv
       .meta_object_exists_by_name(
         MetaKind::Subscription,
-        (auth.org_id, auth.db_id, DEFAULT_SCHEMA_ID),
+        (
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          DEFAULT_SCHEMA_ID,
+        ),
         &name,
         budget,
       )
@@ -129,9 +149,15 @@ pub(super) async fn exec_create_subscription<B: KvStore + Clone + 'static>(
       format!("subscription \"{name}\" already exists"),
     ));
   }
-  let pg_oid = pinned(|| engine.alloc_oid(auth.org_id, auth.db_id, budget))
-    .await
-    .map_err(store_diag)?;
+  let pg_oid = pinned(|| {
+    engine.alloc_oid(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      budget,
+    )
+  })
+  .await
+  .map_err(store_diag)?;
   let conninfo = def
     .conninfo
     .map(|expr| {
@@ -159,20 +185,24 @@ pub(super) async fn exec_create_subscription<B: KvStore + Clone + 'static>(
   pinned(|| {
     catalog_store::persist_subscription_row(
       &engine.catalog.kv,
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       &entry,
       budget,
     )
   })
   .await
   .map_err(store_diag)?;
-  engine
-    .catalog
-    .dir
-    .borrow_mut()
-    .insert_subscription(auth.org_id, auth.db_id, entry.clone());
-  engine.bump_catalog_epoch(auth.org_id, auth.db_id, None);
+  engine.catalog.dir.borrow_mut().insert_subscription(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    entry.clone(),
+  );
+  engine.bump_catalog_epoch(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    None,
+  );
   engine.launch_subscription(engine_rc.clone(), auth, &entry);
   Ok(())
 }
@@ -197,7 +227,10 @@ pub(super) async fn exec_alter_publication<B: KvStore + Clone + 'static>(
   let persisted = {
     let dir = engine.catalog.dir.borrow();
     let found = dir
-      .publication_li(auth.org_id, auth.db_id)
+      .publication_li(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+      )
       .find(|p| p.name == name)
       .cloned();
     found.map(|mut updated| {
@@ -232,8 +265,8 @@ pub(super) async fn exec_alter_publication<B: KvStore + Clone + 'static>(
     pinned(|| {
       catalog_store::persist_publication_row(
         &engine.catalog.kv,
-        auth.org_id,
-        auth.db_id,
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
         &entry,
         budget,
       )
@@ -242,9 +275,17 @@ pub(super) async fn exec_alter_publication<B: KvStore + Clone + 'static>(
     .map_err(store_diag)?;
     let mut dir = engine.catalog.dir.borrow_mut();
     if entry.name != name {
-      dir.drop_publication(auth.org_id, auth.db_id, &name);
+      dir.drop_publication(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        &name,
+      );
     }
-    dir.insert_publication(auth.org_id, auth.db_id, entry);
+    dir.insert_publication(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      entry,
+    );
   }
   Ok(())
 }
@@ -272,7 +313,7 @@ async fn refresh_subscription_relation<B: KvStore + Clone + 'static>(
 ) -> PgResult<()> {
   let spec = crate::parse_conninfo(&entry.conninfo)
     .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err))?;
-  let mut cfg = anydb_pg_repl::SubscriberCfg::new(
+  let mut cfg = SubscriberCfg::new(
     &spec.host,
     spec.port,
     &spec.user,
@@ -282,12 +323,10 @@ async fn refresh_subscription_relation<B: KvStore + Clone + 'static>(
   );
   cfg.ssl_mode = spec.ssl_mode;
   cfg.application_name = spec.application_name;
-  cfg.proto_version = anydb_pg_proto::PgOutputVersion::V4;
+  cfg.proto_version = PgOutputVersion::V4;
   cfg.publication_li = entry.pub_li.clone();
   cfg.binary = entry.binary;
-  let mut sub = anydb_pg_repl::PgReplSubscriber::connect(cfg)
-    .await
-    .map_err(store_diag)?;
+  let mut sub = PgReplSubscriber::connect(cfg).await.map_err(store_diag)?;
   let published_li = sub
     .discover_publication_table_li()
     .await
@@ -297,10 +336,19 @@ async fn refresh_subscription_relation<B: KvStore + Clone + 'static>(
     .map(|table| (table.schema, table.table))
     .collect();
   engine
-    .stop_subscription_and_wait(auth.org_id, auth.db_id, &entry.name, budget)
+    .stop_subscription_and_wait(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      &entry.name,
+      budget,
+    )
     .await
     .map_err(store_diag)?;
-  let sync_key = subscription_state_key(auth.org_id, auth.db_id, entry.pg_oid);
+  let sync_key = subscription_state_key(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    entry.pg_oid,
+  );
   let raw = engine
     .catalog
     .kv
@@ -395,7 +443,13 @@ pub(super) async fn exec_alter_subscription<B: KvStore + Clone + 'static>(
   {
     let new_name = node_list_name(arena, new_node)?;
     let dir = engine.catalog.dir.borrow();
-    if new_name != name && dir.has_subscription(auth.org_id, auth.db_id, &new_name) {
+    if new_name != name
+      && dir.has_subscription(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        &new_name,
+      )
+    {
       return Err(pg_error(
         "42710",
         format!("subscription \"{new_name}\" already exists"),
@@ -407,7 +461,10 @@ pub(super) async fn exec_alter_subscription<B: KvStore + Clone + 'static>(
   let updated_entry = {
     let dir = engine.catalog.dir.borrow();
     let Some(mut entry) = dir
-      .subscription_li(auth.org_id, auth.db_id)
+      .subscription_li(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+      )
       .find(|entry| entry.name == name)
       .cloned()
     else {
@@ -451,8 +508,8 @@ pub(super) async fn exec_alter_subscription<B: KvStore + Clone + 'static>(
     pinned(|| {
       catalog_store::persist_subscription_row(
         &engine.catalog.kv,
-        auth.org_id,
-        auth.db_id,
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
         &entry,
         budget,
       )
@@ -462,20 +519,41 @@ pub(super) async fn exec_alter_subscription<B: KvStore + Clone + 'static>(
     {
       let mut dir = engine.catalog.dir.borrow_mut();
       if entry.name != name {
-        dir.drop_subscription(auth.org_id, auth.db_id, &name);
+        dir.drop_subscription(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          &name,
+        );
       }
-      dir.insert_subscription(auth.org_id, auth.db_id, entry.clone());
+      dir.insert_subscription(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        entry.clone(),
+      );
     }
-    engine.bump_catalog_epoch(auth.org_id, auth.db_id, None);
+    engine.bump_catalog_epoch(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      None,
+    );
     if entry.name != name {
-      engine.rename_subscription_abort(auth.org_id, auth.db_id, &name, &entry.name);
+      engine.rename_subscription_abort(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        &name,
+        &entry.name,
+      );
     }
     if matches!(def.action, SubscriptionAction::RefreshPublication) {
       refresh_subscription_relation(engine, auth, &entry, budget).await?;
     }
     match def.action {
       SubscriptionAction::Disable => {
-        engine.stop_subscription(auth.org_id, auth.db_id, &entry.name);
+        engine.stop_subscription(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          &entry.name,
+        );
       }
       SubscriptionAction::Enable
       | SubscriptionAction::SetPublication
@@ -485,7 +563,11 @@ pub(super) async fn exec_alter_subscription<B: KvStore + Clone + 'static>(
         if entry.enabled {
           engine.launch_subscription(engine_rc.clone(), auth, &entry);
         } else {
-          engine.stop_subscription(auth.org_id, auth.db_id, &entry.name);
+          engine.stop_subscription(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            &entry.name,
+          );
         }
       }
       _ => {}

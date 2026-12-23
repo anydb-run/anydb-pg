@@ -24,7 +24,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     if !self.engine.has_xact_advisory_lock(session) {
       return;
     }
-    let org = self.identity.auth.org_id.get();
+    let org = self.identity.auth.tenant_id.get();
     let db = self.identity.auth.db_id.get();
     match self
       .engine
@@ -227,8 +227,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     if let Err(diag) = self.check_cancel_and_clear_portal(session_pid) {
       return Ok(Err(diag));
     }
-    if let Some(user_id) = self.identity.login_auth.user_id {
-      let org_id = self.identity.login_auth.org_id;
+    {
+      let role_id = RoleId::new(self.identity.login_auth.principal_id.get());
+      let org_id = OrgId::new(self.identity.login_auth.tenant_id.get());
       let Some(snapshot) = reuse_ro_snap
         .then(|| self.engine.cached_org_snapshot(org_id))
         .flatten()
@@ -236,8 +237,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         return Err(sql);
       };
       if snapshot
-        .user(user_id)
-        .is_some_and(|user| user.org_id == org_id && user.disabled)
+        .pg_role_of(role_id)
+        .is_some_and(|role| role.org_id == org_id && (role.disabled || role.frozen))
       {
         let _ = self
           .engine
@@ -259,8 +260,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     reuse_ro_snap: bool,
   ) -> PgResult<()> {
     self.check_cancel_and_clear_portal(session_pid)?;
-    if let Some(user_id) = self.identity.login_auth.user_id {
-      let org_id = self.identity.login_auth.org_id;
+    {
+      let role_id = RoleId::new(self.identity.login_auth.principal_id.get());
+      let org_id = OrgId::new(self.identity.login_auth.tenant_id.get());
       let cached = reuse_ro_snap
         .then(|| self.engine.cached_org_snapshot(org_id))
         .flatten();
@@ -271,8 +273,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?,
       };
       if snapshot
-        .user(user_id)
-        .is_some_and(|user| user.org_id == org_id && user.disabled)
+        .pg_role_of(role_id)
+        .is_some_and(|role| role.org_id == org_id && (role.disabled || role.frozen))
       {
         let _ = self
           .engine

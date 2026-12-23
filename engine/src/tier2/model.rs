@@ -1,9 +1,14 @@
 //! Type definitions shared by Tier-2 modules.
 
+use std::{borrow::Cow, rc::Rc};
+
 use anydb_base::PgDiag;
+use anydb_plugin_core::PluginFuncDef as CorePluginFuncDef;
+use anydb_spi_plugin::{PluginFuncDef, PluginOutCol};
+use anydb_spi_type::OwnedDatum;
 
 use super::*;
-use crate::{engine::PendingKvStore, pl_host::catalog_sqlstate};
+use crate::{engine::PendingKvStore, pl_host::catalog_sqlstate, static_rel::base_to_spi_sql_type};
 
 /// Messages raised by one `DO` block.
 pub type NoticeList = Vec<(NoticeLevel, String)>;
@@ -310,24 +315,39 @@ impl SqlRoutine {
       's' => PluginVolatility::Stable,
       _ => PluginVolatility::Volatile,
     };
+    let arg_ty_li: Vec<_> = self
+      .arg_ty_li
+      .iter()
+      .copied()
+      .map(base_to_spi_sql_type)
+      .collect();
+    let ret_ty = base_to_spi_sql_type(self.ret_ty);
     let mut def = if self.returns_set {
-      PluginFuncDef::set_fn(
+      let out_col_li: Vec<_> = self
+        .out_col_li
+        .iter()
+        .map(|(name, ty)| PluginOutCol {
+          name: Cow::Owned(name.clone()),
+          ty: base_to_spi_sql_type(*ty),
+        })
+        .collect();
+      CorePluginFuncDef::set(
         self.runtime_key(),
-        self.arg_ty_li.clone(),
-        self.ret_ty,
-        |_, _| Ok(Vec::new()),
+        arg_ty_li,
+        ret_ty,
+        out_col_li,
+        Rc::new(|_, _| Ok(Vec::new())),
       )
-      .with_out_col_li(self.out_col_li.clone())
     } else {
-      PluginFuncDef::scalar_fn(
+      CorePluginFuncDef::scalar(
         self.runtime_key(),
-        self.arg_ty_li.clone(),
-        self.ret_ty,
-        |_, _| Ok(OwnedDatum::Null),
+        arg_ty_li,
+        ret_ty,
+        Rc::new(|_, _| Ok(OwnedDatum::Null)),
       )
     };
     def = def.with_strict(self.strict).with_volatility(vol);
-    def
+    def.to_spi_def()
   }
 }
 

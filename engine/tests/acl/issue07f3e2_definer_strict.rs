@@ -9,8 +9,7 @@ use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth};
 use auth::login;
 use hio::MockRuntime;
 use pl_sql::{cell_str, exec_all, exec_err};
@@ -40,7 +39,7 @@ async fn build(org: &str) -> Result<Fixture, String> {
     admin: EmbedSqlSession::new(Rc::clone(&engine), admin_id),
     engine,
     auth,
-    org_id: org_meta.org_id,
+    org_id: OrgId::new(org_meta.tenant_id),
     db_id: db_meta.db_id,
   })
 }

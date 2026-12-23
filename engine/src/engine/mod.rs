@@ -3,6 +3,7 @@
 mod acl;
 mod acl_types;
 mod auth_lookup;
+mod catalog_snap_build;
 mod catalog_view;
 mod database;
 mod directory;
@@ -13,9 +14,11 @@ mod lazy;
 mod org;
 mod org_cache;
 mod org_interest;
+mod org_role;
 mod persist;
 mod placeholder;
 mod plane;
+mod probe;
 mod provision;
 mod runtime;
 mod sequence;
@@ -23,6 +26,7 @@ mod storage_usage;
 mod sub_sync;
 mod subscription;
 mod table;
+mod tso;
 mod util;
 
 use core::cell::{Cell, RefCell};
@@ -44,10 +48,10 @@ pub(crate) use acl_types::{
 use anydb_autoid::{
   AutoIdErr, AutoIdKey, AutoIdKind, BoundedAutoIdCache, KvAutoIdStore, SysIdAllocator,
 };
+pub(crate) use anydb_base::{OrgId, RoleId};
 use anydb_base::{
-  AuthCredential, ColId, DatabaseId, EngineKind, IndexId, KeyspaceCodec, KeyspaceId, KeyspaceSlot,
-  LeaseOwnerId, NodeId, OrgId, RawUsageDelta, RoleId, RoleScope, SchemaId, SqlType, TableId,
-  TierPolicy, TimeoutBudget, TimeoutCeiling, Tso, now_ms,
+  ColId, DatabaseId, IndexId, LeaseOwnerId, NodeId, RawUsageDelta, SchemaId,
+  SqlType, TableId, TierPolicy, TimeoutBudget, TimeoutCeiling, Tso, now_ms,
 };
 use anydb_catalog::{
   AdvisoryLockManager, CancelReason, Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta,
@@ -56,32 +60,31 @@ use anydb_catalog::{
   TableExtList, TableMeta, TxIdAllocator,
 };
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlExecutor, GcQueue, GcTask, SafePointSet};
-use anydb_engine_spi::{PluginFuncDef, PluginOpDef, PluginTypeDef};
 use anydb_exec::{AutoIdCache, parallel::ParallelClient};
 use anydb_expr::{CastContext, can_cast};
 use anydb_index::{KvHnsw, KvHnswIndex};
-use anydb_spi_kv::{KvErr, KvResult, KvStore, KvTxn};
 use anydb_net::{PID_CORE_MAX, pid_core};
-use anydb_org::{
-  EnabledEngineSet, EngineAllocation, OrgInvalidation, OrgMeta, OrgRole, OrgStore, RoleMember,
-};
 use anydb_pg_sysview::{
-  BackendSignal, PublicationMeta, PublicationTableMeta, ReplicationSlotMeta, SequenceState,
+  BackendSignal, PublicationMeta, ReplicationSlotMeta, SequenceState,
   SetvalRequest, SubscriptionMeta, TriggerMeta,
 };
 use anydb_plan::{
   CatalogView, ForeignKey, SchemaMeta, SequenceMeta, SharedPlanCache, TableSnapshot, ViewMeta,
   resolve_role_member,
 };
-use anydb_plugin::builtin_plugin_set;
-use anydb_plugin_spi::{PluginRegistry, PluginSet};
-use anydb_runtime::{AnyDbConfig, Error, Result, RuntimeMetric};
-use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
-use anydb_trigger::{Event, Level, Timing};
-use anydb_usage::{KvUsageStore, LocalUsageMap, UsageSink};
+use anydb_plugin_core::{PluginRegistry, PluginSet};
+use anydb_spi_kv::KvStore;
+use anydb_spi_plugin::{PluginOpDef, PluginTypeDef};
+use anydb_spi_rel::TableSchema;
+use anydb_spi_tenant::CapMask;
+use anydb_spi_type::{KeyspaceCodec, KeyspaceId, KeyspaceSlot};
+use anydb_store::{KvRelEngine, SqlTxn, SqlTxnCfg, TableStore};
+use anydb_tenant::TenantPlane;
+use anydb_usage::{LocalUsageMap, UsageSink};
+pub use auth_lookup::{PgRoleMember, PgRoleRecord};
 pub(crate) use auth_lookup::{
-  DbLookupKey, OrgSnapshot, StartupRoleReject, role_can_access_db, role_member_pair_li,
-  startup_role_diag, validate_startup_role,
+  DbLookupKey, OrgSnapshot, StartupRoleReject,
+  role_can_access_db, role_member_pair_li, startup_role_diag, validate_startup_role,
 };
 pub(crate) use catalog_view::EmbedCatalog;
 use hio_chan::{MAsyncTx, mpmc};
@@ -90,11 +93,10 @@ use hipstr::LocalHipStr;
 pub(crate) use id::NodeCoreSlot;
 use ihash::{HashMap, HashSet, hash64};
 pub use invalidation::{RuntimeInvalidation, UserRevoke};
-pub(crate) use org_cache::{PgDbAuth, PgRoleDefault};
 pub use placeholder::PendingKvStore;
 pub use plane::MetadataCacheStats;
 pub(crate) use plane::{LOCAL_USAGE_BATCH_RING_CAP, LOCAL_USAGE_FLUSH_INTERVAL_MS, LocalUsageTx};
-pub use provision::PgProvision;
+pub use provision::{PgDbInstall, PgProvision};
 pub(crate) use storage_usage::IndexUsageSyncReq;
 pub use sub_sync::{
   SubTablePhase, SubTableSyncState, SubscriptionSyncState, subscription_state_key,
@@ -103,7 +105,7 @@ pub use util::{normalize_db_name, seed_id};
 pub(crate) use util::{overload_match_score, seed_oid};
 
 use crate::{
-  auth::{EmbedOrgPlane, EmbedOrgStore},
+  AnyDbConfig, Error, Result, RuntimeMetric,
   catalog_store::{self, LoadedDb},
   cluster::{ClusterViewState, LocalAbortHook, PeerDbHook, SessionActivity},
   instance::engine_key_of,
@@ -366,7 +368,7 @@ impl SequenceSpecSig {
 ///
 /// The catalog keys orgs and databases by id, while a login names them. This
 /// view holds only the databases a session actually touched; every entry is
-/// loaded on demand from [`catalog_store::load_database`]. A scope-local
+/// loaded on demand from `catalog_store::load_database`. A scope-local
 /// invalidation only marks the scope stale, so the resident rows stay readable
 /// until the next entry point replaces them atomically.
 #[derive(Debug, Default)]
@@ -434,8 +436,10 @@ pub struct CreateRoleSpec<'a> {
   pub allowed_db_id: Option<DatabaseId>,
   /// Role name.
   pub name: &'a str,
-  /// Privilege scope.
-  pub scope: RoleScope,
+  /// Whether this role has superuser privileges.
+  pub superuser: bool,
+  /// Unified control-plane capability bitmask.
+  pub cap_mask: CapMask,
   /// Whether the role may log in.
   pub can_login: bool,
   /// `rolcreatedb` equivalent.
@@ -448,6 +452,33 @@ pub struct CreateRoleSpec<'a> {
   pub can_replicate: bool,
   /// SCRAM verifier, when the role can log in.
   pub scram_verifier: Option<Vec<u8>>,
+}
+
+impl<'a> CreateRoleSpec<'a> {
+  /// Builds one login-role spec with PG superuser/default login capabilities.
+  #[must_use]
+  pub fn login(
+    org_id: OrgId,
+    db_id: DatabaseId,
+    name: &'a str,
+    superuser: bool,
+    cap_mask: CapMask,
+    scram_verifier: Option<Vec<u8>>,
+  ) -> Self {
+    Self {
+      org_id,
+      allowed_db_id: Some(db_id),
+      name,
+      superuser,
+      cap_mask,
+      can_login: true,
+      can_create_db: superuser,
+      can_create_role: superuser,
+      bypass_rls: superuser,
+      can_replicate: true,
+      scram_verifier,
+    }
+  }
 }
 
 /// Builds the shared distributed identity of one serial column.
@@ -543,7 +574,7 @@ pub struct EngineCtx<B: KvStore = PendingKvStore> {
   /// Node lease, schema proofs and transaction snapshot pins of this core.
   pub(crate) lease: LeasePlane,
   /// Catalog invalidation and org snapshot plumbing of this core.
-  pub(crate) inval: InvalPlane<B>,
+  pub(crate) inval: InvalPlane,
   /// Plugin registry and native host of this core.
   pub(crate) plugin: PluginPlane,
   /// Cross-core query scheduler client installed by the topology boot.
@@ -680,47 +711,10 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   }
 }
 
-/// White-box observation handle over one engine's planes.
-pub struct EngineProbe<'a, B: KvStore + Clone + 'static> {
-  /// Resident catalog bound to this core.
-  pub kv: &'a Rc<Catalog<B>>,
-  /// Lazily loaded per-database catalog view of this core.
-  pub dir: &'a Rc<RefCell<OrgCatalog>>,
-  /// Per-core auto-increment windows.
-  pub auto_id: &'a Rc<AutoIdCache<B>>,
-  /// Resolved keyspace.
-  pub keyspace: &'a KeyspaceCodec,
-  /// Timestamp source of this core.
-  pub tso: &'a EmbedTso<B>,
-  /// Advisory-lease manager of this core.
-  pub advisory: &'a Rc<AdvisoryLockManager<B>>,
-  /// Per-core replay buffer of reserved sequence values.
-  pub sequence: &'a Rc<RefCell<SequenceState>>,
-  /// Cached cluster activity and replication rows.
-  pub cluster_view: &'a RefCell<ClusterViewState>,
-  /// Extension registry of this core.
-  pub plugin_reg: &'a Rc<RefCell<PluginRegistry>>,
-  /// Table stores opened by DDL and DML of this core.
-  pub table_store: &'a RefCell<HashMap<TableId, TableStore>>,
-}
+use probe::init_plugin_set;
+pub use probe::EngineProbe;
 
 impl<B: KvStore + Clone + 'static> EngineCtx<B> {
-  /// Projects the observed handles of this engine's planes.
-  pub fn probe(&self) -> EngineProbe<'_, B> {
-    EngineProbe {
-      kv: &self.catalog.kv,
-      dir: &self.catalog.dir,
-      auto_id: &self.catalog.auto_id,
-      keyspace: &self.store.keyspace,
-      tso: &self.store.tso,
-      advisory: &self.cluster.advisory,
-      sequence: &self.catalog.sequence,
-      cluster_view: &self.cluster.cluster_view,
-      plugin_reg: &self.plugin.reg,
-      table_store: &self.catalog.table_store,
-    }
-  }
-
   /// Returns the plugin registry of this core.
   ///
   /// The registry is core-local state shared by the DDL, executor and catalog
@@ -733,53 +727,37 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   pub fn safe_point(&self) -> &Rc<SafePointSet> {
     &self.runtime.safe_point
   }
-}
 
-/// Registry and lifecycle host of the builtin plugin set.
-type PluginPair = (Rc<RefCell<PluginRegistry>>, Rc<EmbedPluginHost>);
-
-/// Builds the builtin plugin registry and host of one core.
-///
-/// # Errors
-///
-/// Returns a configuration failure when an auto-installed plugin cannot be
-/// registered; a silently empty registry would hide the broken builtin set.
-fn init_plugin_set() -> Result<PluginPair> {
-  let set = builtin_plugin_set();
-  let mut reg = PluginRegistry::new();
-  let host = EmbedPluginHost::new();
-  host.configure_from_set(&set);
-  set
-    .populate(&mut reg)
-    .map_err(|err| Error::Config(Box::new(err.message.to_string())))?;
-  Ok((Rc::new(RefCell::new(reg)), Rc::new(host)))
-}
-
-/// Timestamp source of one embedded engine.
-///
-/// Allocates monotonically ordered timestamps through short-lived read-only
-/// transactions on `KvStore::begin`.
-#[derive(Clone)]
-pub struct EmbedTso<B: KvStore = PendingKvStore>(B);
-
-impl<B: KvStore> EmbedTso<B> {
-  /// Wraps one backend as this core's timestamp source.
-  #[must_use]
-  pub const fn new(client: B) -> Self {
-    Self(client)
+  /// Control-plane tenant manager of this core.
+  #[inline]
+  pub fn tenant_plane(&self) -> &Rc<TenantPlane<B>> {
+    &self.catalog.tenant_plane
   }
 
-  /// Allocates one timestamp from the active source.
-  ///
-  /// # Errors
-  ///
-  /// Forwards backend or HLC-to-TSO conversion failures.
-  pub async fn tso(&self) -> KvResult<u64> {
-    let txn = self.0.begin(None).await?;
-    let ts = txn.start_ts();
-    let _ = txn.rollback().await;
-    Tso::compose(ts.physical_ms, u64::from(ts.logical))
-      .map(Tso::get)
-      .map_err(|err| KvErr::Internal(err.to_string().into_boxed_str()))
+  /// Per-core static & dynamic relational engine bound to `_sys`.
+  #[inline]
+  pub fn rel_catalog(&self) -> &KvRelEngine<B> {
+    self.catalog.tenant_plane.rel()
+  }
+
+  /// Registers additional R14 static table schemas (for example from a `ServerModule`).
+  pub fn register_static_schemas(&self, schemas: &[&'static TableSchema]) {
+    let mut reg = self.catalog.static_rel.borrow_mut();
+    reg.register_refs(schemas);
+    reg.mount_into_rel_engine(self.catalog.tenant_plane.rel());
+  }
+
+  /// Returns all mounted static table schemas.
+  #[inline]
+  pub fn static_schemas(&self) -> Vec<&'static TableSchema> {
+    self.catalog.static_rel.borrow().as_slice().to_vec()
+  }
+
+  /// Looks up a mounted static table schema by [`TableId`].
+  #[inline]
+  pub fn static_schema(&self, table_id: TableId) -> Option<&'static TableSchema> {
+    self.catalog.static_rel.borrow().get(table_id)
   }
 }
+
+pub use self::tso::EmbedTso;

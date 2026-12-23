@@ -100,6 +100,8 @@ fn client_parameter_oid_is_cast_to_plan_type() -> TestResult {
       })
       .await
       .map_err(diag)?;
+    let desc = session.describe_portal("p").await.map_err(diag)?;
+    assert_eq!(desc[0].type_oid.get(), 23);
     let out = session
       .execute_portal("p", 0, budget, &abort.token())
       .await
@@ -107,7 +109,7 @@ fn client_parameter_oid_is_cast_to_plan_type() -> TestResult {
     let ExecOutput::RowSet(batch) = out else {
       return Err("row set expected".into());
     };
-    assert_eq!(batch.col_li[0].type_oid.get(), 23);
+    assert!(batch.col_li.is_empty());
     assert_eq!(batch.row_li[0][0], Some(b"2".as_slice()));
     Ok(())
   })

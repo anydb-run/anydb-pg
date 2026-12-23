@@ -10,8 +10,8 @@
 use core::cell::Cell;
 use std::rc::Rc;
 
-use anydb_base::{OwnedDatum, SqlType};
-use anydb_engine_spi::{PluginFuncDef, PluginScope, PluginVolatility};
+use anydb_plugin_core::{PluginFuncDef, PluginScope, PluginVolatility};
+use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use hio::MockRuntime;
 use identity::{fixture, make_role, session};
 use pl_sql::{cell_str, exec_all, exec_err};
@@ -138,18 +138,26 @@ fn builtin_wrapping_an_extension_call_evaluates_it_once() -> TestResult {
   let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
     let (f, mut admin) = fixture("id_once").await?;
-    let hit_cnt = Rc::new(Cell::new(0_u32));
-    let hit_cnt_fn = Rc::clone(&hit_cnt);
+    thread_local! {
+      static HIT_CNT: Cell<u32> = const { Cell::new(0) };
+    }
+    fn count_ping_fn(
+      _arg_li: &[OwnedDatum],
+      _ctx: &mut dyn anydb_plugin_core::PluginHost,
+    ) -> anydb_plugin_core::Result<OwnedDatum> {
+      HIT_CNT.with(|c| c.set(c.get().saturating_add(1)));
+      Ok(OwnedDatum::Int4(1))
+    }
+    HIT_CNT.with(|c| c.set(0));
+    let scope_tid = TenantId::new(f.org_id.get()).ok_or("zero tenant")?;
+    let scope_did = DatabaseId::new(f.db_id.get());
     f.engine.probe().plugin_reg.borrow_mut().register_func_in(
-      PluginScope::new(f.org_id, f.db_id),
+      PluginScope::new(scope_tid, scope_did),
       PluginFuncDef::scalar(
         "count_ping",
         Vec::new(),
         SqlType::Int4,
-        Rc::new(move |_arg_li, _ctx| {
-          hit_cnt_fn.set(hit_cnt_fn.get().saturating_add(1));
-          Ok(OwnedDatum::Int4(1))
-        }),
+        Rc::new(count_ping_fn),
       )
       .with_volatility(PluginVolatility::Volatile),
     );
@@ -163,7 +171,7 @@ fn builtin_wrapping_an_extension_call_evaluates_it_once() -> TestResult {
       Some(String::from("1"))
     );
     assert_eq!(
-      hit_cnt.get(),
+      HIT_CNT.with(Cell::get),
       1,
       "the wrapped extension call must run exactly once"
     );

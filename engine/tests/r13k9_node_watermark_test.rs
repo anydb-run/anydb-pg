@@ -5,7 +5,8 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{KeyspaceCodec, OrgId, TimeoutBudget, Tso, UserId};
+use anydb_base::{OrgId, TimeoutBudget, Tso, UserId};
+use anydb_spi_type::KeyspaceCodec;
 use anydb_catalog::{CatalogInvalidation, MeshLockWake};
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
@@ -18,9 +19,9 @@ use anydb_pg_engine::{
   },
   run_topology_with_boot,
 };
-use anydb_plugin_spi::PluginSet;
-use anydb_runtime::{AnyDbConfig, Error as RuntimeError, Result as RuntimeResult};
-use anydb_runtime_mock::MockCdcFeed;
+use anydb_plugin_core::PluginSet;
+use anydb_pg_engine::{AnyDbConfig, Error as RuntimeError, Result as RuntimeResult};
+use anydb_pg_engine::cdc_feed::BackgroundCdcFeed;
 use hio::MockRuntime;
 use hio_chan::{mpmc, oneshot, spsc};
 use hio_exec::sleep;
@@ -256,7 +257,7 @@ fn worker_observes_gc_lease_leadership_from_summary() -> RuntimeResult<()> {
     let plugin_set = PluginSet::new();
     let (stop_tx, stop_rx) = mpmc::null_async();
     let (_source_tx, source_rx) = mpmc::bounded_async::<CatalogInvalidation>(4);
-    let _boot_li = run_topology_with_boot::<ScopedMemKvStore, MockCdcFeed, _, _, _, _>(
+    let _boot_li = run_topology_with_boot::<ScopedMemKvStore, BackgroundCdcFeed, _, _, _, _>(
       cfg,
       TopologyRuntime {
         plugin_set: &plugin_set,
@@ -409,7 +410,7 @@ fn two_instances_with_identical_node_id_stay_isolated() -> RuntimeResult<()> {
     let plugin_set = PluginSet::new();
     let (stop_tx, stop_rx) = mpmc::null_async();
     let (_source_tx, source_rx) = mpmc::bounded_async::<CatalogInvalidation>(4);
-    let _boot_li = run_topology_with_boot::<ScopedMemKvStore, MockCdcFeed, _, _, _, _>(
+    let _boot_li = run_topology_with_boot::<ScopedMemKvStore, BackgroundCdcFeed, _, _, _, _>(
       cfg,
       TopologyRuntime {
         plugin_set: &plugin_set,
@@ -571,7 +572,7 @@ fn sql_worker_core_configures_256_net_buf_pool_cap() -> RuntimeResult<()> {
   let plugin_set = PluginSet::new();
   let (stop_tx, stop_rx) = mpmc::null_async();
   let (_source_tx, source_rx) = mpmc::bounded_async::<CatalogInvalidation>(4);
-  let _boot_li = run_topology_with_boot::<ScopedMemKvStore, MockCdcFeed, _, _, _, _>(
+  let _boot_li = run_topology_with_boot::<ScopedMemKvStore, BackgroundCdcFeed, _, _, _, _>(
     cfg,
     TopologyRuntime {
       plugin_set: &plugin_set,

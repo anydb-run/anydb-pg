@@ -1,6 +1,7 @@
 //! Replica-identity row scan and pessimistic lock helpers for inbound apply.
 
 use anydb_base::{LockStrength, LockWait};
+use anydb_tuple::RowKeyAad;
 
 use super::{row::IdentityProof, *};
 use crate::sql::dml_host::scan::TablePageCursor;
@@ -92,7 +93,7 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
       .decode(
         &raw,
         &store.full_projection(),
-        anydb_tuple::RowKeyAad::new(keyspace_id, &key),
+        RowKeyAad::new(keyspace_id, &key),
       )
       .map_err(|err| ReplError::Hook(err.to_string()))?;
     Ok(Some(LockedOldRow {

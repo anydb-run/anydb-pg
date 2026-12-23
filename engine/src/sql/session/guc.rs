@@ -1,5 +1,8 @@
 //! Session GUC assignments, role switching and `SET LOCAL` undo log.
 
+use anydb_base::DatabaseId;
+use anydb_spi_type::PrincipalId;
+
 use super::*;
 
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
@@ -21,12 +24,12 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         self.identity.bypass_rls = bypass_rls;
         // `SHOW role` must agree with the restored effective role: the login
         // role clears the setting, any other role restores its name.
-        if self.identity.auth.role_id == self.identity.login_auth.role_id {
+        if self.identity.auth.principal_id == self.identity.login_auth.principal_id {
           self.guc.map.remove("role");
         } else {
           self.guc.map.insert(
             String::from("role"),
-            self.identity.auth.role_name.to_string(),
+            self.identity.auth.principal_name.to_string(),
           );
         }
       }
@@ -179,9 +182,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         let target = catalog
           .role_li
           .iter()
-          .find(|role| {
-            role.engine == EngineKind::Pg && role.name.as_str().eq_ignore_ascii_case(name)
-          })
+          .find(|role| role.name.as_str().eq_ignore_ascii_case(name))
           .cloned()
           .ok_or_else(|| {
             pg_error(
@@ -192,7 +193,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         if !self.identity.login_auth.is_superuser {
           if !resolve_role_member(
             &catalog.role_member_li,
-            self.identity.login_auth.role_name.as_str(),
+            self.identity.login_auth.principal_name.as_ref(),
             target.name.as_str(),
           ) {
             return Err(pg_error(
@@ -200,7 +201,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
               format!("permission denied to set role \"{name}\""),
             ));
           }
-          if target.scope == RoleScope::ClusterSuperuser {
+          if target.superuser {
             return Err(pg_error(
               SQLSTATE_INSUFFICIENT_PRIVILEGE,
               format!("permission denied to set role \"{name}\""),
@@ -208,20 +209,25 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           }
         }
         if let Some(allowed) = target.allowed_db_id
-          && allowed != self.identity.auth.db_id
-          && target.scope != RoleScope::ClusterSuperuser
+          && allowed != DatabaseId::new(self.identity.auth.db_id.get())
+          && !target.superuser
         {
           return Err(pg_error(
             SQLSTATE_INVALID_PARAMETER_VALUE,
             format!("cannot set role \"{name}\" in this database"),
           ));
         }
-        self.identity.auth.role_id = target.role_id;
-        self.identity.auth.role_name = target.name.clone();
-        self.identity.auth.scope = target.scope;
-        self.identity.auth.is_superuser = target.scope == RoleScope::ClusterSuperuser;
+        if let Some(pid) = PrincipalId::new(target.role_id.get()) {
+          self.identity.auth.principal_id = pid;
+        }
+        self.identity.auth.principal_name = Box::from(target.name.as_str());
+        self.identity.auth.is_superuser = target.superuser;
         self.identity.auth.can_replicate = target.can_replicate;
-        self.identity.auth.role_ceiling = target.timeout_ceiling;
+        if target.timeout_ceiling.statement_ms != 0
+          && target.timeout_ceiling.statement_ms != u64::MAX
+        {
+          self.identity.auth.timeout_ceiling_ms = target.timeout_ceiling.statement_ms;
+        }
         self.identity.bypass_rls = target.bypass_rls || self.identity.auth.is_superuser;
         self
           .guc
@@ -254,7 +260,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       GUC_IDLE_TXN => TimeoutKind::IdleInTransaction,
       _ => return Ok(()),
     };
-    let parent = self.identity.auth.org_ceiling.limit(kind);
+    let parent = if self.identity.auth.timeout_ceiling_ms == u64::MAX {
+      0
+    } else {
+      self.identity.auth.timeout_ceiling_ms
+    };
     TimeoutCeiling::validate_explicit_set(kind, ms, parent)
       .map_err(|_| PgDiag::new(SQLSTATE_INSUFFICIENT_PRIVILEGE, "timeout exceeds org limit"))?;
     match kind {

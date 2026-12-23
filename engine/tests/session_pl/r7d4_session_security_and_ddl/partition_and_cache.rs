@@ -1,3 +1,5 @@
+use anydb_base::OrgId;
+
 use super::*;
 
 #[test]
@@ -79,7 +81,7 @@ fn alter_sequence_persists_pg_sequence_immediately_and_across_reload() -> TestRe
       &cfg,
     )?);
     engine2
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await?;
     let mut s2 = EmbedSqlSession::new(Rc::clone(&engine2), auth);
     let row2 = exec(
@@ -283,7 +285,7 @@ fn view_trigger_cache_cleared_on_reload_and_db_drop() -> TestResult {
     let (org, db, role) = engine1
       .seed("vt_org", "vt_db", "postgres", TimeoutCeiling::default())
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = db.db_id;
     let auth1 = auth_lookup(org, db, role).identity;
     let mut s1 = EmbedSqlSession::new(Rc::clone(&engine1), auth1.clone());
@@ -377,7 +379,7 @@ fn attach_partition_preserves_sorted_index_li_with_two_child_indexes() -> TestRe
         TimeoutCeiling::default(),
       )
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = db.db_id;
     let auth = auth_lookup(org, db, role).identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);

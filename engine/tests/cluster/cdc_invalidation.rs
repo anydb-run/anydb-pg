@@ -9,23 +9,24 @@ use std::{error, rc::Rc};
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, KvAutoIdStore};
 use anydb_base::{
-  ColId, DatabaseId, EngineKind, Error, OrgId, RoleId, RoleScope, SchemaId, SqlType, TableId,
-  TierPolicy, TimeoutBudget, TimeoutCeiling, Tso, now_ms,
+  ColId, DatabaseId, OrgId, RoleId, SchemaId, SqlType, TableId, TierPolicy, TimeoutBudget,
+  TimeoutCeiling, Tso, UserId, now_ms,
 };
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableKey};
 use anydb_cdc::{InvalidationKey, WatchPayload};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_net::CancelRegistry;
 use anydb_pg_engine::{
-  AnyDbBuilder, EmbedSqlSession, RuntimeInvalidation, auth::auth_lookup, cluster::LocalAbortHook,
+  AnyDbBuilder, AnyDbConfig, CreateRoleSpec, EmbedSqlSession, Error as AnydbError,
+  RuntimeInvalidation, auth::auth_lookup, cluster::LocalAbortHook,
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_pg_server::{CancelSecret, IdlePoolGroup};
-use anydb_runtime::{AnyDbConfig, Error as AnydbError};
+use anydb_spi_tenant::CapMask;
+use anydb_spi_type::EngineId;
 use cdc::{rt, scalar};
 use flaky_feed::FlakyFeed;
 use hio_sync::AbortSource;
-use hipstr::LocalHipStr;
 use simple::exec;
 use support::SimEngine;
 use watch::{drain_after_commit, drain_in_order};
@@ -74,22 +75,23 @@ async fn lookup(
   role: &str,
   database: &str,
   org: &str,
-) -> Result<anydb_pg_proto::AuthLookup, anydb_base::Error> {
-  use anydb_engine_spi::EngineAuthSpi;
+) -> Result<anydb_pg_proto::AuthLookup, anydb_spi_tenant::Error> {
+  let _ = (CancelRegistry::new(), CancelSecret::Mac([7; 4]));
+  use anydb_spi_tenant::EngineAuthSpi;
   let abort = AbortSource::new();
   let token = abort.token();
   auth
     .resolve_auth(
-      &anydb_engine_spi::EngineLoginReq {
-        engine: EngineKind::Pg,
-        role_name: role,
+      &anydb_spi_tenant::EngineLoginReq {
+        engine_id: EngineId::PG,
+        principal_name: role,
         database_name: database,
-        org_hint: Some(org),
+        tenant_hint: Some(org),
         sni_host: None,
         is_tls: false,
-        default_org: Some(org),
+        default_tenant: Some(org),
       },
-      TimeoutBudget::empty(),
+      None,
       &token,
     )
     .await
@@ -98,10 +100,10 @@ async fn lookup(
 async fn bind_disabled_user_session(
   engine: &Rc<support::MockEngine>,
   instance: &mut support::MockInstance,
-  org: &anydb_org::OrgMeta,
+  org: &anydb_tenant::TenantMeta,
   db: &anydb_catalog::DatabaseMeta,
   role_name: &str,
-  user_name: &str,
+  _user_name: &str,
 ) -> Result<
   (
     anydb_base::UserId,
@@ -109,42 +111,25 @@ async fn bind_disabled_user_session(
   ),
   Box<dyn error::Error>,
 > {
-  let store = engine.org_store()?;
-  let budget = TimeoutBudget::empty();
   let role = engine
-    .create_role(
-      org.org_id,
+    .create_role(CreateRoleSpec::login(
+      OrgId::new(org.tenant_id),
       db.db_id,
       role_name,
-      RoleScope::DatabaseScoped,
+      false,
+      CapMask::EMPTY,
       None,
-    )
+    ))
     .await?;
-  let (user, _) = store
-    .create_user(org.org_id, user_name, Some(db.db_id), budget)
-    .await?;
-  store
-    .bind_login(
-      org.org_id,
-      user.user_id,
-      EngineKind::Pg,
-      role.role_id,
-      budget,
-    )
-    .await?;
-  let bound = store
-    .get_role(org.org_id, EngineKind::Pg, role.role_id, budget)
-    .await?
-    .ok_or("missing bound role")?;
-  let auth = auth_lookup(org.clone(), db.clone(), bound).identity;
-  assert_eq!(auth.user_id, Some(user.user_id));
+  let auth = auth_lookup(org.clone(), db.clone(), role.clone()).identity;
+  let user_id = UserId::new(role.role_id.get());
   let event_li = drain_after_commit(instance).await?;
   for (_, event) in event_li {
     engine.apply_invalidation(event);
   }
   let mut session = EmbedSqlSession::new(Rc::clone(engine), auth);
   exec(&mut session, "SELECT 1").await?;
-  Ok((user.user_id, session))
+  Ok((user_id, session))
 }
 
 #[path = "cdc_invalidation/core_cases.rs"]

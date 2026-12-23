@@ -3,10 +3,10 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{RoleScope, TimeoutCeiling};
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_base::{OrgId, TimeoutCeiling};
+use anydb_pg_engine::{AnyDbConfig, CreateRoleSpec, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_tenant::CapMask;
 use hio::MockRuntime;
 use support::SimEngine;
 
@@ -35,13 +35,14 @@ fn cdc_metadata_changes_invalidate_peer_plans_for_rls_trigger_view_and_revoke() 
     let mut admin_a = EmbedSqlSession::new(Rc::clone(&node_a), admin_auth.clone());
 
     let reader_role = node_a
-      .create_role(
-        org.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(org.tenant_id),
         db.db_id,
         "reader",
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::EMPTY,
         None,
-      )
+      ))
       .await?;
     let reader_auth = auth_lookup(org.clone(), db.clone(), reader_role.clone()).identity;
 
@@ -160,7 +161,14 @@ fn revoke_role_cdc_invalidates_cached_plan_on_peer() -> TestResult {
 
     exec(&mut admin_a, "CREATE ROLE reader_group NOLOGIN;").await?;
     let bob_role = node_a
-      .create_role(org.org_id, db.db_id, "bob", RoleScope::DatabaseScoped, None)
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(org.tenant_id),
+        db.db_id,
+        "bob",
+        false,
+        CapMask::EMPTY,
+        None,
+      ))
       .await?;
     let bob_auth = auth_lookup(org.clone(), db.clone(), bob_role).identity;
     exec(

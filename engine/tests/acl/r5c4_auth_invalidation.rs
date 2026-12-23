@@ -5,10 +5,12 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{TimeoutCeiling, Tso};
+use anydb_base::{DatabaseId, OrgId, TimeoutCeiling, Tso};
 use anydb_cdc::{InvalidationKey, WatchPayload};
-use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth, RuntimeInvalidation, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::{
+  AnyDbConfig, EmbedSqlSession, PgOrgAuth, RuntimeInvalidation, auth::auth_lookup,
+};
+use anydb_spi_tenant::Error;
 use hio::MockRuntime;
 use lookup::{exec, login_with};
 use support::SimEngine;
@@ -65,7 +67,7 @@ fn cross_node_revoke_updates_auth_across_sys_and_pg_domains() -> TestResult {
     let err = login_with(&auth_b, "u_member", "rev_db", "rev_t")
       .await
       .expect_err("revoked member must be denied on peer node");
-    assert_eq!(err.sqlstate(), "28000");
+    assert!(matches!(err, Error::InvalidCredential));
 
     // Case 2: `_pg` database CONNECT revoke on node A denies `u_direct` on node B.
     exec(
@@ -79,7 +81,7 @@ fn cross_node_revoke_updates_auth_across_sys_and_pg_domains() -> TestResult {
     let err = login_with(&auth_b, "u_direct", "rev_db", "rev_t")
       .await
       .expect_err("revoked CONNECT privilege must be denied on peer node");
-    assert_eq!(err.sqlstate(), "28000");
+    assert!(matches!(err, Error::InvalidCredential));
 
     // Case 3: cross-node startup-role revoke denies `u_startup` until `SET role = NONE`.
     exec(&mut admin_a, "REVOKE grp_r FROM u_startup;").await?;
@@ -89,14 +91,14 @@ fn cross_node_revoke_updates_auth_across_sys_and_pg_domains() -> TestResult {
     let startup_err = login_with(&auth_b, "u_startup", "rev_db", "rev_t")
       .await
       .expect_err("revoked startup role must deny login");
-    assert_eq!(startup_err.sqlstate(), "42501");
+    assert!(matches!(startup_err, Error::PermissionDenied));
 
     exec(&mut admin_a, "ALTER ROLE u_startup SET role = NONE;").await?;
     for (_, ev) in drain_after_commit(&mut instance).await? {
       let _ = node_b.apply_invalidation(ev);
     }
     let ok = login_with(&auth_b, "u_startup", "rev_db", "rev_t").await?;
-    assert_eq!(ok.identity.role_name.as_str(), "u_startup");
+    assert_eq!(ok.identity.principal_name.as_ref(), "u_startup");
 
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
@@ -124,7 +126,7 @@ fn drop_recreate_database_updates_pg_generation_and_blocks_stale_drop() -> TestR
     let auth_b = PgOrgAuth::new(Rc::clone(&node_b), 1, Some("dr_t"))?;
 
     let first_lookup = login_with(&auth_b, "dr_admin", "site_db", "dr_t").await?;
-    let site_db_id = first_lookup.identity.db_id;
+    let site_db_id = DatabaseId::new(first_lookup.identity.db_id.get());
 
     // Drop and recreate under the same name (the new generation receives a
     // fresh DatabaseId), then disable connections on the new generation.
@@ -159,7 +161,7 @@ fn drop_recreate_database_updates_pg_generation_and_blocks_stale_drop() -> TestR
     let closed_err = login_with(&auth_b, "dr_admin", "site_db", "dr_t")
       .await
       .expect_err("recreated DB with ALLOW_CONNECTIONS=false must deny login");
-    assert_eq!(closed_err.sqlstate(), "28000");
+    assert!(matches!(closed_err, Error::PermissionDenied));
 
     // Re-enable connections and verify login succeeds on the new generation.
     exec(
@@ -171,20 +173,20 @@ fn drop_recreate_database_updates_pg_generation_and_blocks_stale_drop() -> TestR
       let _ = node_b.apply_invalidation(ev);
     }
     let second_lookup = login_with(&auth_b, "dr_admin", "site_db", "dr_t").await?;
-    let recreated_db_id = second_lookup.identity.db_id;
+    let recreated_db_id = DatabaseId::new(second_lookup.identity.db_id.get());
     assert_ne!(recreated_db_id, site_db_id);
 
     // A stale delayed DatabaseDropped from before recreation must not evict
     // the freshly resolved `PgDb` entry even when replayed for the new id.
     let _ = node_b.apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::DatabaseDropped {
-        org_id: org.org_id,
+        org_id: OrgId::new(org.tenant_id),
         db_id: recreated_db_id,
       },
       old_drop_ts,
     ));
     let after_stale = login_with(&auth_b, "dr_admin", "site_db", "dr_t").await?;
-    assert_eq!(after_stale.identity.db_id, recreated_db_id);
+    assert_eq!(after_stale.identity.db_id.get(), recreated_db_id.get());
 
     Ok::<(), Box<dyn error::Error>>(())
   }))?;

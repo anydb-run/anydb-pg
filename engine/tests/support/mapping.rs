@@ -1,6 +1,7 @@
 use std::error;
 
-use anydb_base::{IndexId, KeyspaceCodec};
+use anydb_base::IndexId;
+use anydb_spi_type::KeyspaceCodec;
 use anydb_index::KvHnsw;
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_spi_kv::{KvStore, KvTxn};

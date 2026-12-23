@@ -14,12 +14,13 @@
 
 use core::str::from_utf8;
 
-use anydb_engine_spi::SessionIdentity;
+use anydb_base::{DatabaseId, OrgId};
 use anydb_pg_parser::{AstArena, Expr, Literal, Node, NodeId, NodeList, Stmt, parse};
 use anydb_pg_proto::{
   CLIENT_ENCODING, DATE_STYLE, GucDelta, GucSetting, STANDARD_CONFORMING_STRINGS, SqlSessionSpi,
   TIME_ZONE,
 };
+use anydb_spi_tenant::SessionIdentity;
 use anydb_sql_dialect::{PgDialect, SessionVarStore, VarValue};
 use hipstr::LocalHipStr;
 
@@ -55,7 +56,10 @@ pub const GUC_OFF: &str = "off";
 /// Builds the wire store seeded with the PostgreSQL 19 defaults and login facts.
 #[must_use]
 pub fn store_new(auth: &SessionIdentity) -> SessionVarStore<PgDialect> {
-  let mut store = SessionVarStore::new(auth.org_id, auth.db_id);
+  let mut store = SessionVarStore::new(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+  );
   for &(_, key) in &PARAM_STATUS_KEY_LI {
     store.set_global(key, default_parameter(auth, key));
   }
@@ -163,7 +167,7 @@ fn default_parameter<'a>(auth: &'a SessionIdentity, key: &str) -> &'a str {
         GUC_OFF
       }
     }
-    "session_authorization" => auth.role_name.as_str(),
+    "session_authorization" => auth.principal_name.as_ref(),
     _ => "",
   }
 }

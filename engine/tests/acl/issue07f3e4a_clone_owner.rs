@@ -4,8 +4,7 @@ use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, RoleId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use hio::MockRuntime;
 use pl_sql::{cell_str, exec_all};
 
@@ -46,7 +45,7 @@ fn clone_preserves_owner_and_table_acl() -> TestResult {
       .await
       .map_err(|e| e.to_string())?;
     let tpl = engine
-      .create_database(org.org_id, "tpl_own", admin_role.role_id)
+      .create_database(OrgId::new(org.tenant_id), "tpl_own", admin_role.role_id)
       .await
       .map_err(|e| e.to_string())?;
     let mut admin = EmbedSqlSession::new(
@@ -65,7 +64,7 @@ fn clone_preserves_owner_and_table_acl() -> TestResult {
     )
     .await?;
 
-    let src_owner = owner_pair(&engine, org.org_id, tpl.db_id)?;
+    let src_owner = owner_pair(&engine, OrgId::new(org.tenant_id), tpl.db_id)?;
     assert_eq!(
       cell_str(
         &mut admin,
@@ -84,7 +83,7 @@ fn clone_preserves_owner_and_table_acl() -> TestResult {
     let dst = engine
       .probe()
       .kv
-      .list_database_li(org.org_id, TimeoutBudget::empty())
+      .list_database_li(OrgId::new(org.tenant_id), TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?
       .into_iter()
@@ -95,7 +94,7 @@ fn clone_preserves_owner_and_table_acl() -> TestResult {
       auth_lookup(org.clone(), dst.clone(), admin_role).identity,
     );
 
-    let dst_owner = owner_pair(&engine, org.org_id, dst.db_id)?;
+    let dst_owner = owner_pair(&engine, OrgId::new(org.tenant_id), dst.db_id)?;
     assert_eq!(
       dst_owner, src_owner,
       "a clone must keep the source schema and table owners"

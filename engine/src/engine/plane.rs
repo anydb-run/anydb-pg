@@ -21,6 +21,7 @@ use super::{
   catalog_view::{CatalogSnapCache, StatsTableCache},
   runtime::{TxIdAllocCache, TxIdScopeGen},
 };
+use crate::static_rel::StaticSchemaRegistry;
 
 /// Snapshot of bounded per-core metadata cache occupancy.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -560,6 +561,10 @@ pub(crate) struct CatalogPlane<B: KvStore> {
   pub(crate) kv: Rc<Catalog<B>>,
   /// Lazily loaded per-database catalog view of this core.
   pub(crate) dir: Rc<RefCell<OrgCatalog>>,
+  /// Per-core relational tenant plane backed by the `_sys` KV store.
+  pub(crate) tenant_plane: Rc<TenantPlane<B>>,
+  /// Static R14 control-plane and module schema registry.
+  pub(crate) static_rel: RefCell<StaticSchemaRegistry>,
   /// Per-core PostgreSQL table ACL, default-privilege, and default-role table.
   pub(crate) acl: RefCell<PgAclState>,
   /// Per-core auto-increment windows.
@@ -650,6 +655,10 @@ pub(crate) struct ClusterPlane<B: KvStore> {
   pub(crate) revoke_gap_floor: Cell<u64>,
   /// Whether the latest feed reconnect gap has not been re-confirmed yet.
   pub(crate) revoke_gap_open: Cell<bool>,
+  /// Whether a continuous background CDC loop (`run_infra_core`) drives this core.
+  pub(crate) continuous_cdc_loop: Cell<bool>,
+  /// Active PostgreSQL connection slots currently held per tenant on this node.
+  pub(crate) conn_slot_map: RefCell<HashMap<u64, usize>>,
 }
 
 /// Runtime knobs, billing and GC control of one core.
@@ -713,7 +722,7 @@ pub(crate) struct LeasePlane {
 }
 
 /// Catalog invalidation and org snapshot plumbing of one core.
-pub(crate) struct InvalPlane<B: KvStore> {
+pub(crate) struct InvalPlane {
   /// Local DDL invalidations forwarded to the Infra core for cross-worker fan-out.
   pub(crate) inv_tx: RefCell<Option<InvalidationTx>>,
   /// Whether the last targeted forward dropped because the ring was full.
@@ -727,9 +736,6 @@ pub(crate) struct InvalPlane<B: KvStore> {
   pub(crate) idle_db: RefCell<IdleDbTracker>,
   /// Bounded dual-limit cache for `_sys` role graphs and `_pg` single-database auth entries.
   pub(crate) org_cache: RefCell<org_cache::OrgAuthCache>,
-  /// Weak handles of every org plane registered on this core.
-  pub(crate) org_plane_li: RefCell<Vec<Weak<EmbedOrgPlane<B>>>>,
-  /// Monotonic id generator for inbound subscription worker registrations.
   /// Cross-core organization cache interest registration state.
   pub(crate) org_interest: RefCell<org_interest::OrgInterestState>,
 }

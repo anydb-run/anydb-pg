@@ -1,3 +1,7 @@
+use anydb_base::OrgId;
+use anydb_pg_engine::CreateRoleSpec;
+use anydb_spi_tenant::CapMask;
+
 use super::*;
 
 #[test]
@@ -6,13 +10,14 @@ fn rls_permissive_restrictive_and_force_owner_vs_non_owner() -> TestResult {
   rt.block_on(Box::pin(async {
     let (engine, alice_lookup, alice_org, alice_database, _role) = new_seeded_engine().await?;
     let owner_role = engine
-      .create_role(
-        alice_org.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(alice_org.tenant_id),
         alice_database.db_id,
         "doc_owner",
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::EMPTY,
         None,
-      )
+      ))
       .await?;
     let owner_lookup = auth_lookup(alice_org.clone(), alice_database.clone(), owner_role);
     let mut owner_session = EmbedSqlSession::new(Rc::clone(&engine), owner_lookup.identity);
@@ -54,13 +59,14 @@ fn rls_permissive_restrictive_and_force_owner_vs_non_owner() -> TestResult {
 
     // Non-owner session is subject to permissive & restrictive policies immediately.
     let bob_role = engine
-      .create_role(
-        alice_org.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(alice_org.tenant_id),
         alice_database.db_id,
         "bob",
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::EMPTY,
         None,
-      )
+      ))
       .await?;
     exec_ok(&mut grantor, "GRANT USAGE ON SCHEMA public TO bob").await?;
     exec_ok(&mut grantor, "GRANT SELECT ON TABLE public.docs TO bob").await?;

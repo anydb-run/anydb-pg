@@ -3,6 +3,7 @@
 use anydb_base::{SqlDecimal, SqlType};
 use anydb_expr::{CastContext, ExprId, ExprNode, FuncId};
 use anydb_pg_parser::{AstArena, ExprAstId, Literal, Node, NodeList, NumKind, StrKind};
+use anydb_pg_sysview::{ANYDB_SCHEMA, CRON_SCHEMA, is_system_schema};
 use anydb_plan::{
   Error, Result,
   catalog::CatalogView,
@@ -98,7 +99,14 @@ impl<C: CatalogView> Binder<'_, C> {
       PgSysFunc::CurrentSchema => {
         let schema = self.ctx.search_path.iter().find_map(|entry| {
           let name = if entry == "$user" || entry == "\"$user\"" {
-            self.ctx.user_name.as_str()
+            let user = self.ctx.user_name.as_str();
+            if is_system_schema(user)
+              || user.eq_ignore_ascii_case(ANYDB_SCHEMA)
+              || user.eq_ignore_ascii_case(CRON_SCHEMA)
+            {
+              return None;
+            }
+            user
           } else {
             entry.as_str()
           };

@@ -22,7 +22,7 @@ async fn load_sync_state(
 
 fn new_sink(
   engine: &Rc<EngineCtx<ScopedMemKvStore>>,
-  auth: &anydb_engine_spi::SessionIdentity,
+  auth: &anydb_spi_tenant::SessionIdentity,
   org_id: OrgId,
   db_id: DatabaseId,
   key: Vec<u8>,
@@ -129,7 +129,7 @@ fn r11p3_disconnect_at_any_apply_point_replays_exactly_once_on_the_same_worker()
       let mut sink = new_sink(
         &engine,
         &auth,
-        org.org_id,
+        OrgId::new(org.tenant_id),
         database.db_id,
         key.clone(),
         SubscriptionSyncState::default(),

@@ -9,10 +9,11 @@ use anydb_base::{ColId, DatabaseId, IndexId, OrgId, TimeoutBudget, TimeoutCeilin
 use anydb_catalog::{DatabaseMeta, IndexKind, IndexMeta, TableMeta};
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_org::{OrgMeta, OrgRole};
+use anydb_pg_engine::PgRoleRecord;
+use anydb_tenant::TenantMeta;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, RuntimeInvalidation, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use support::{SimEngine, mock_engine};
@@ -25,9 +26,9 @@ struct Setup {
   cfg: AnyDbConfig,
   engine: Rc<EngineCtx<ScopedMemKvStore>>,
   session: EmbedSqlSession<ScopedMemKvStore>,
-  org: OrgMeta,
+  org: TenantMeta,
   db: DatabaseMeta,
-  role: OrgRole,
+  role: PgRoleRecord,
 }
 
 async fn exec(session: &mut EmbedSqlSession<ScopedMemKvStore>, sql: &str) -> Result<(), String> {
@@ -119,7 +120,7 @@ async fn rewrite_table(
     .probe()
     .kv
     .list_table_with_ext_li_at(
-      setup.org.org_id,
+      OrgId::new(setup.org.tenant_id),
       db_id,
       Tso::new(ts),
       TimeoutBudget::empty(),
@@ -153,7 +154,7 @@ fn fresh_node(setup: &Setup) -> Result<Rc<EngineCtx<ScopedMemKvStore>>, String> 
 async fn assert_cold_rejects(setup: &Setup, table: &str, expect: &str) -> Result<(), String> {
   let fresh = fresh_node(setup)?;
   let err = match fresh
-    .ensure_db_loaded(setup.org.org_id, setup.db.db_id, TimeoutBudget::empty())
+    .ensure_db_loaded(OrgId::new(setup.org.tenant_id), setup.db.db_id, TimeoutBudget::empty())
     .await
   {
     Ok(_) => return Err("corrupt descriptor must be rejected on cold load".into()),
@@ -165,7 +166,7 @@ async fn assert_cold_rejects(setup: &Setup, table: &str, expect: &str) -> Result
   );
   let dir = fresh.probe().dir.borrow();
   assert!(
-    dir.table(setup.org.org_id, setup.db.db_id, table).is_none(),
+    dir.table(OrgId::new(setup.org.tenant_id), setup.db.db_id, table).is_none(),
     "a failed cold load must not publish a partial table snapshot"
   );
   Ok(())
@@ -179,12 +180,12 @@ async fn assert_incremental_rejects(
   write_sql: &str,
   expect: &str,
 ) -> Result<(), String> {
-  let meta = table_meta(&setup.engine, setup.org.org_id, setup.db.db_id, table)?;
+  let meta = table_meta(&setup.engine, OrgId::new(setup.org.tenant_id), setup.db.db_id, table)?;
   let _ = setup
     .engine
     .apply_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::Table {
-        org_id: setup.org.org_id,
+        org_id: OrgId::new(setup.org.tenant_id),
         db_id: setup.db.db_id,
         schema_id: meta.schema_id,
         table_id: meta.table_id,
@@ -192,10 +193,10 @@ async fn assert_incremental_rejects(
       },
       Tso::new(100),
     ));
-  assert!(!setup.engine.db_loaded(setup.org.org_id, setup.db.db_id));
+  assert!(!setup.engine.db_loaded(OrgId::new(setup.org.tenant_id), setup.db.db_id));
   let err = match setup
     .engine
-    .ensure_db_loaded(setup.org.org_id, setup.db.db_id, TimeoutBudget::empty())
+    .ensure_db_loaded(OrgId::new(setup.org.tenant_id), setup.db.db_id, TimeoutBudget::empty())
     .await
   {
     Ok(_) => return Err("corrupt descriptor must be rejected on incremental refresh".into()),
@@ -205,8 +206,8 @@ async fn assert_incremental_rejects(
     err.contains(expect),
     "incremental reload error {err:?} must contain {expect:?}"
   );
-  assert!(!setup.engine.db_loaded(setup.org.org_id, setup.db.db_id));
-  let resident = table_meta(&setup.engine, setup.org.org_id, setup.db.db_id, table)?;
+  assert!(!setup.engine.db_loaded(OrgId::new(setup.org.tenant_id), setup.db.db_id));
+  let resident = table_meta(&setup.engine, OrgId::new(setup.org.tenant_id), setup.db.db_id, table)?;
   assert_eq!(
     resident.table_version, old_version,
     "a failed refresh must not publish a partial table descriptor"
@@ -238,7 +239,7 @@ fn gin_unknown_tag_and_truncated_payload_are_rejected() -> TestResult {
     ] {
       let mut setup = setup_gin().await?;
       let old_version =
-        table_meta(&setup.engine, setup.org.org_id, setup.db.db_id, "docs")?.table_version;
+        table_meta(&setup.engine, OrgId::new(setup.org.tenant_id), setup.db.db_id, "docs")?.table_version;
       let new_meta = rewrite_table(&setup, setup.db.db_id, "docs", |meta| {
         let index = index_mut(meta, "docs_gin")?;
         if let IndexKind::Gin { raw: value } = &mut index.kind {
@@ -273,7 +274,7 @@ fn hnsw_invalid_metric_and_truncated_payload_are_rejected() -> TestResult {
     ] {
       let mut setup = setup_hnsw().await?;
       let old_version =
-        table_meta(&setup.engine, setup.org.org_id, setup.db.db_id, "vecs")?.table_version;
+        table_meta(&setup.engine, OrgId::new(setup.org.tenant_id), setup.db.db_id, "vecs")?.table_version;
       let new_meta = rewrite_table(&setup, setup.db.db_id, "vecs", |meta| {
         let index = index_mut(meta, "vecs_hnsw")?;
         if let IndexKind::Hnsw { raw: value } = &mut index.kind {
@@ -304,7 +305,7 @@ fn missing_or_invalid_required_key_columns_are_rejected() -> TestResult {
   rt.block_on(async {
     let mut setup = setup_gin().await?;
     let old_version =
-      table_meta(&setup.engine, setup.org.org_id, setup.db.db_id, "docs")?.table_version;
+      table_meta(&setup.engine, OrgId::new(setup.org.tenant_id), setup.db.db_id, "docs")?.table_version;
     let new_meta = rewrite_table(&setup, setup.db.db_id, "docs", |meta| {
       index_mut(meta, "docs_gin")?.key_col_li.clear();
       Ok(())
@@ -324,7 +325,7 @@ fn missing_or_invalid_required_key_columns_are_rejected() -> TestResult {
 
     let mut setup = setup_hnsw().await?;
     let old_version =
-      table_meta(&setup.engine, setup.org.org_id, setup.db.db_id, "vecs")?.table_version;
+      table_meta(&setup.engine, OrgId::new(setup.org.tenant_id), setup.db.db_id, "vecs")?.table_version;
     let new_meta = rewrite_table(&setup, setup.db.db_id, "vecs", |meta| {
       index_mut(meta, "vecs_hnsw")?.key_col_li = vec![ColId::new(99)];
       Ok(())
@@ -352,7 +353,7 @@ fn registration_failure_does_not_publish_partial_snapshot() -> TestResult {
   rt.block_on(async {
     let mut setup = setup_gin().await?;
     let old_version =
-      table_meta(&setup.engine, setup.org.org_id, setup.db.db_id, "docs")?.table_version;
+      table_meta(&setup.engine, OrgId::new(setup.org.tenant_id), setup.db.db_id, "docs")?.table_version;
     let new_meta = rewrite_table(&setup, setup.db.db_id, "docs", |meta| {
       index_mut(meta, "docs_gin")?.index_id = IndexId::new(u64::MAX);
       Ok(())
@@ -372,7 +373,7 @@ fn registration_failure_does_not_publish_partial_snapshot() -> TestResult {
 
     let mut setup = setup_hnsw().await?;
     let old_version =
-      table_meta(&setup.engine, setup.org.org_id, setup.db.db_id, "vecs")?.table_version;
+      table_meta(&setup.engine, OrgId::new(setup.org.tenant_id), setup.db.db_id, "vecs")?.table_version;
     let new_meta = rewrite_table(&setup, setup.db.db_id, "vecs", |meta| {
       index_mut(meta, "vecs_hnsw")?.index_id = IndexId::new(u64::MAX);
       Ok(())
@@ -410,7 +411,7 @@ fn valid_child_non_registrable_and_sibling_scope_survive_reload() -> TestResult 
        CREATE INDEX phnsw_hnsw ON phnsw USING hnsw (emb vector_l2_ops);",
     )
     .await?;
-    let org_id = setup.org.org_id;
+    let org_id = OrgId::new(setup.org.tenant_id);
     let db_id = setup.db.db_id;
     let payload_id = table_meta(&setup.engine, org_id, db_id, "payload_docs")?
       .table_id

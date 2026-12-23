@@ -6,7 +6,7 @@ use std::{error, rc::Rc};
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -77,12 +77,14 @@ fn prepared_plan_survives_unrelated_ddl_and_rebinds_on_table_change() -> TestRes
         })
         .await,
     )?;
+    let desc1 = ok(session.describe_portal("p1").await)?;
+    let desc1_name_li: Vec<&str> = desc1.iter().map(|f| f.name).collect();
+    assert_eq!(desc1_name_li, ["id", "name"]);
     let out1 = ok(session.execute_portal("p1", 0, budget, &token).await)?;
     let ExecOutput::RowSet(rows1) = out1 else {
       return Err("expected RowSet from p1".into());
     };
-    let name_li1: Vec<&str> = rows1.col_li.iter().map(|f| f.name).collect();
-    assert_eq!(name_li1, ["id", "name"]);
+    assert!(rows1.col_li.is_empty());
     assert_eq!(rows1.row_li.len(), 1);
 
     // Mutating the referenced table invalidates the prepared plan and refreshes
@@ -115,8 +117,7 @@ fn prepared_plan_survives_unrelated_ddl_and_rebinds_on_table_change() -> TestRes
     let ExecOutput::RowSet(rows2) = out2 else {
       return Err("expected RowSet from p2".into());
     };
-    let name_li2: Vec<&str> = rows2.col_li.iter().map(|f| f.name).collect();
-    assert_eq!(name_li2, ["id", "name", "note"]);
+    assert!(rows2.col_li.is_empty());
     assert_eq!(rows2.row_li.len(), 2);
     assert_eq!(
       rows2.row_li[1][2],

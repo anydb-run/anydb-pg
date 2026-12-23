@@ -25,9 +25,12 @@ pub(crate) async fn build_dml_correlated<B: KvStore + Clone + 'static>(
 ) -> PgResult<Option<DmlCorrelatedSubquery<B>>> {
   let plan_rc = Rc::new(plan.clone());
   let plan_ref = PlanIr::as_ref(&plan_rc);
-  let sys_host = match prebuilt_host {
-    Some(host) => Some(host),
-    None => pinned(|| prepare_exec_host(ctx, &plan_ref)).await?.0,
+  let (sys_host, static_scans) = match prebuilt_host {
+    Some(host) => (Some(host), None),
+    None => {
+      let (host, _, scans) = pinned(|| prepare_exec_host(ctx, &plan_ref, param_li)).await?;
+      (host, scans)
+    }
   };
   let sql_srf = eval_sql_srf_map(ctx, &plan_rc, param_li, sys_host.as_ref()).await?;
   let leaf = make_leaf_fn(
@@ -37,6 +40,7 @@ pub(crate) async fn build_dml_correlated<B: KvStore + Clone + 'static>(
       pushdown_map: HashMap::default(),
       sql_srf,
       stats: None,
+      static_scans,
     },
     param_li,
     sys_host.clone(),
@@ -71,9 +75,12 @@ pub(crate) async fn compile_dml_input<B: KvStore + Clone + 'static>(
     .retain(|(cte_id, _)| cte_state.contains_key(cte_id));
   let plan_rc = Rc::new(sub_plan);
   let plan_ref = PlanIr::as_ref(&plan_rc);
-  let sys_host = match prebuilt_host {
-    Some(host) => Some(host),
-    None => pinned(|| prepare_exec_host(ctx, &plan_ref)).await?.0,
+  let (sys_host, static_scans) = match prebuilt_host {
+    Some(host) => (Some(host), None),
+    None => {
+      let (host, _, scans) = pinned(|| prepare_exec_host(ctx, &plan_ref, param_li)).await?;
+      (host, scans)
+    }
   };
   let sql_srf = eval_sql_srf_map(ctx, &plan_rc, param_li, sys_host.as_ref()).await?;
   let gin = if plan_has_tsvector_match(&plan_ref) {
@@ -90,6 +97,7 @@ pub(crate) async fn compile_dml_input<B: KvStore + Clone + 'static>(
     sql_srf,
     reorder_report: None,
     stats: None,
+    static_scans,
   };
   let exec = compile_plan_rc_with_spi(ctx, plan_rc, param_li, cfg)?;
   Ok(Box::new(exec))

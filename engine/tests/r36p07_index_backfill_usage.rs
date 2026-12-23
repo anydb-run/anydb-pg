@@ -6,15 +6,15 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{ColId, DatabaseId, EngineKind, IndexId, KeyspaceSlot, OrgId, TimeoutBudget};
+use anydb_base::{ColId, DatabaseId, IndexId, OrgId, TimeoutBudget};
 use anydb_catalog::{IndexMeta, IndexState, TableMeta};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor, SafePointReq, load_table};
-use anydb_engine_spi::SessionIdentity;
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::{KeyRange as SpiKeyRange, KvStore};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_kv::{KeyRange as SpiKeyRange, KvStore};
+use anydb_spi_tenant::SessionIdentity;
+use anydb_spi_type::{EngineId, KeyspaceSlot};
 use anydb_store::index_range;
 use hio::{MockRuntime, yield_now};
 use hio_chan::oneshot;
@@ -56,7 +56,7 @@ async fn setup() -> Result<Ctx, TestError> {
   let (org, database, role) = engine
     .seed("acme", "index_usage_db", "alice", Default::default())
     .await?;
-  let org_id = org.org_id;
+  let org_id = OrgId::new(org.tenant_id);
   let db_id = database.db_id;
   let auth = auth_lookup(org, database, role).identity.clone();
   let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
@@ -165,7 +165,7 @@ fn create_index_with_concurrent_dml_charges_index_bytes_once() -> TestResult {
         }
       };
       let executor = executor
-        .with_keyspace_slot(KeyspaceSlot::Engine(EngineKind::Pg))
+        .with_keyspace_slot(KeyspaceSlot::Engine(EngineId::PG))
         .with_local_watermark(task_node_id, |commit_ts| commit_ts);
       let token = AbortSource::new().token();
       let req = SafePointReq {

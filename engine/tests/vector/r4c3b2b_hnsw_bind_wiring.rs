@@ -9,14 +9,13 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{IndexId, TimeoutBudget, TimeoutCeiling, unbiject64};
+use anydb_base::{IndexId, OrgId, TimeoutBudget, TimeoutCeiling, unbiject64};
 use anydb_index::{
   HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, VectorMetric, decode_vector, hnsw_node_id,
 };
 use anydb_mock_kv::spi::ScopedMemKvStore;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
 use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
 use anydb_tuple::decode_i64;
 use hio::MockRuntime;
 use hnsw::{run_sql, scalar_text};
@@ -198,8 +197,14 @@ fn common_rows_keep_their_mapping_across_updates_and_deletes() -> TestResult {
       // The synchronous merge retires both the deleted vector and its mapping.
       run_sql(&mut session, "DELETE FROM hv_bind WHERE id = 'q'").await?;
       assert!(!tombstone_exists(&engine.kv_backend(), &spec, node_q).await?);
-      assert_eq!(vector_of_node(&engine.kv_backend(), &spec, node_q).await?, None);
-      assert_eq!(mapping_pair_li(&engine.kv_backend(), &spec).await?, vec![(node_r, 1, raw_r)]);
+      assert_eq!(
+        vector_of_node(&engine.kv_backend(), &spec, node_q).await?,
+        None
+      );
+      assert_eq!(
+        mapping_pair_li(&engine.kv_backend(), &spec).await?,
+        vec![(node_r, 1, raw_r)]
+      );
       assert!(!tombstone_exists(&engine.kv_backend(), &spec, node_r).await?);
       assert_eq!(
         vector_of_node(&engine.kv_backend(), &spec, node_r).await?,
@@ -209,8 +214,15 @@ fn common_rows_keep_their_mapping_across_updates_and_deletes() -> TestResult {
       // The second deletion leaves neither vectors nor mappings.
       run_sql(&mut session, "DELETE FROM hv_bind WHERE id = 'r'").await?;
       assert!(!tombstone_exists(&engine.kv_backend(), &spec, node_r).await?);
-      assert_eq!(vector_of_node(&engine.kv_backend(), &spec, node_r).await?, None);
-      assert!(mapping_pair_li(&engine.kv_backend(), &spec).await?.is_empty());
+      assert_eq!(
+        vector_of_node(&engine.kv_backend(), &spec, node_r).await?,
+        None
+      );
+      assert!(
+        mapping_pair_li(&engine.kv_backend(), &spec)
+          .await?
+          .is_empty()
+      );
       assert_eq!(
         probe
           .node_of_handle(&Handle::Common(raw_q), budget)
@@ -336,7 +348,7 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
         .probe()
         .dir
         .borrow()
-        .table(org.org_id, database.db_id, "it_wired")
+        .table(OrgId::new(org.tenant_id), database.db_id, "it_wired")
         .ok_or("table it_wired is not resident")?
         .meta
         .table_id
@@ -351,7 +363,11 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
       let base_end = prefix_end(&base_prefix).ok_or("index prefix has no end")?;
       let graph_key_li: Vec<Vec<u8>> = engine
         .kv_backend()
-        .scan(&KeyRange::forward(base_prefix, base_end, 10_000), None, None)
+        .scan(
+          &KeyRange::forward(base_prefix, base_end, 10_000),
+          None,
+          None,
+        )
         .await
         .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?
         .into_iter()
@@ -359,7 +375,7 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
         .collect();
       raw_delete_li(&cluster, &codec, &graph_key_li).await?;
 
-      let db_prefix = anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
+      let db_prefix = anydb_catalog::hnsw_intent_db_prefix(org.tenant_id, database.db_id.get());
       // Legacy `(start_ts, seq)` marker key with an old layout payload.
       let mut legacy_key = db_prefix.clone();
       legacy_key.extend_from_slice(&101_u64.to_be_bytes());
@@ -367,7 +383,7 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
       let stale = vec![1_u8, 2, 3, 4];
       // Valid key shape with a malformed version value.
       let unknown_key = anydb_catalog::hnsw_intent_key(
-        org.org_id.get(),
+        org.tenant_id,
         database.db_id.get(),
         table_id,
         index_id,
@@ -377,7 +393,7 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
       let unknown = vec![9_u8, 1, 2, 3, 4];
       // Valid marker for row 88.
       let bound_key = anydb_catalog::hnsw_intent_key(
-        org.org_id.get(),
+        org.tenant_id,
         database.db_id.get(),
         table_id,
         index_id,
@@ -396,13 +412,12 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
       // intents. The load stays usable, but the replay fails on the stale
       // layout before applying the batch, so every intent row survives and no
       // graph or mapping row is written.
-      engine.mark_db_stale(org.org_id, database.db_id, 0, None);
+      engine.mark_db_stale(OrgId::new(org.tenant_id), database.db_id, 0, None);
       run_sql(&mut session, "SELECT count(*) FROM it_wired").await?;
 
       let probe = KvHnswIndex::new(engine.kv_backend(), spec.clone(), VectorMetric::L2, 16)
         .map_err(|err| err.to_string())?;
-      let intent_begin =
-        anydb_catalog::hnsw_intent_db_prefix(org.org_id.get(), database.db_id.get());
+      let intent_begin = anydb_catalog::hnsw_intent_db_prefix(org.tenant_id, database.db_id.get());
       let intent_end = prefix_end(&intent_begin).ok_or("intent prefix has no end")?;
       assert_eq!(
         engine
@@ -425,12 +440,16 @@ fn intent_replay_rejects_stale_layout_and_applies_bound_layout() -> TestResult {
 
       // Removing the bad rows lets the next reload apply the valid marker.
       raw_delete_li(&cluster, &codec, &[legacy_key, unknown_key]).await?;
-      engine.mark_db_stale(org.org_id, database.db_id, 0, None);
+      engine.mark_db_stale(OrgId::new(org.tenant_id), database.db_id, 0, None);
       run_sql(&mut session, "SELECT count(*) FROM it_wired").await?;
       assert!(
         engine
           .kv_backend()
-          .scan(&KeyRange::forward(intent_begin, intent_end, 100), None, None)
+          .scan(
+            &KeyRange::forward(intent_begin, intent_end, 100),
+            None,
+            None
+          )
           .await
           .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?
           .is_empty(),

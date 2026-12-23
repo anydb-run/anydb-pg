@@ -2,11 +2,12 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{Oid, TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_base::{Oid, OrgId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
-use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, RuntimeInvalidation, auth::auth_lookup};
+use anydb_pg_engine::{
+  AnyDbConfig, AnyDbInstance, EmbedSqlSession, RuntimeInvalidation, auth::auth_lookup,
+};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -38,7 +39,7 @@ fn extended_point_select_reuses_snapshots_and_respects_invalidation() -> TestRes
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let auth = auth_lookup(org, database, role).identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     let token = AbortSource::new().token();

@@ -4,10 +4,12 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{RoleScope, TimeoutBudget};
+use anydb_base::{OrgId, TimeoutBudget};
 use anydb_ddl::{GcQueue, physical_range_li};
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::{
+  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID,
+};
+use anydb_spi_tenant::CapMask;
 use ddl::new_session;
 use ddl_error::run_err;
 use ddl_query::{cell, run};
@@ -519,13 +521,14 @@ fn maintenance_tier2_visibility_owner_checks_and_drop_unsupported() -> TestResul
       .seed("acme", "acme_db", "alice", Default::default())
       .await?;
     let bob = engine
-      .create_role(
-        org.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(org.tenant_id),
         database.db_id,
         "bob",
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::EMPTY,
         None,
-      )
+      ))
       .await?;
     let mut alice_sess = EmbedSqlSession::new(
       Rc::clone(&engine),

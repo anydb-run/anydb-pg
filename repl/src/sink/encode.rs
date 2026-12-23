@@ -1,8 +1,9 @@
 //! `ReplSinkSpi` entry points over the shared `engine/cdc` batch contract.
 
-use anydb_base::{EngineKind, TimeoutBudget, Tso};
-use anydb_engine_spi::{LogicalBatch, LogicalMutation, ReplSinkSpi};
+use anydb_cdc::hlc_to_tso;
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion};
+use anydb_spi_sql::{LogicalBatch, LogicalMutation, ReplSinkSpi, SqlErr, SqlResult};
+use anydb_spi_type::{CommitTs, EngineId};
 use hio_sync::AbortToken;
 
 use crate::{
@@ -11,21 +12,14 @@ use crate::{
   sink::{OutboundTxnState, PgReplSink, ReplBackend, RowChange},
 };
 
-impl<B: ReplBackend + 'static> ReplSinkSpi for PgReplSink<B> {
-  const ENGINE: EngineKind = EngineKind::Pg;
-
-  type Frame<'a>
-    = Vec<Vec<u8>>
-  where
-    B: 'a;
-
-  async fn encode_batch<'b>(
+impl<B: ReplBackend + 'static> PgReplSink<B> {
+  /// Encodes one ordered logical batch with optional cancellation polling.
+  pub async fn encode_batch_abortable(
     &mut self,
-    batch: &'b LogicalBatch<'b>,
-    _timeout: TimeoutBudget,
-    abort: &'b AbortToken,
-  ) -> anydb_base::Result<Option<Vec<Vec<u8>>>> {
-    if abort.is_aborted() {
+    batch: &LogicalBatch<'_>,
+    abort: Option<&AbortToken>,
+  ) -> Result<Option<Vec<Vec<u8>>>> {
+    if abort.is_some_and(AbortToken::is_aborted) {
       // A transaction whose `Begin` left in an earlier batch is already on the
       // wire. A streamed transaction can still be closed legally, but a plain
       // one cannot: see `close_cancelled_txn`.
@@ -37,29 +31,48 @@ impl<B: ReplBackend + 'static> ReplSinkSpi for PgReplSink<B> {
       return Ok(None);
     }
     if batch.engine != Self::ENGINE {
-      return Err(Error::Protocol("logical batch belongs to another engine".into()).into());
+      return Err(Error::Protocol("logical batch belongs to another engine".into()));
     }
+    let resolved_ts = hlc_to_tso(batch.resolved_ts.get())
+      .map_err(|err| Error::Protocol(err.to_string()))?
+      .get();
     let batch_base = self.queued.len();
     let result = self
-      .encode_mutation_li(batch.mutation_li, batch.resolved_ts.get(), abort)
+      .encode_mutation_li(batch.mutation_li, resolved_ts, abort)
       .await;
     if let Err(err) = result {
       self.truncate_queued(batch_base);
       self.discard_txn();
-      return Err(err.into());
+      return Err(err);
     }
     Ok(self.take_queued())
   }
+}
 
-  async fn ack_watermark(
+impl<B: ReplBackend + 'static> ReplSinkSpi for PgReplSink<B> {
+  const ENGINE: EngineId = EngineId::PG;
+
+  type Frame<'a>
+    = Vec<Vec<u8>>
+  where
+    B: 'a;
+
+  async fn encode_batch<'b>(
     &mut self,
-    confirmed_ts: Tso,
-    _timeout: TimeoutBudget,
-    _abort: &AbortToken,
-  ) -> anydb_base::Result<()> {
-    let flush_lsn = LsnTsoCodec::commit_lsn(confirmed_ts.get());
-    self.confirm(flush_lsn).await?;
-    Ok(())
+    batch: &'b LogicalBatch<'b>,
+  ) -> SqlResult<Option<Vec<Vec<u8>>>> {
+    self
+      .encode_batch_abortable(batch, None)
+      .await
+      .map_err(SqlErr::from)
+  }
+
+  async fn ack_watermark(&mut self, confirmed_ts: CommitTs) -> SqlResult<()> {
+    let ts_u64 = hlc_to_tso(confirmed_ts.get())
+      .map_err(|err| SqlErr::from(Error::Protocol(err.to_string())))?
+      .get();
+    let flush_lsn = LsnTsoCodec::commit_lsn(ts_u64);
+    self.confirm(flush_lsn).await.map_err(SqlErr::from)
   }
 }
 
@@ -69,13 +82,18 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     &mut self,
     mutation_li: &[LogicalMutation<'_>],
     resolved_ts: u64,
-    abort: &AbortToken,
+    abort: Option<&AbortToken>,
   ) -> Result<()> {
     let mut index = 0_usize;
     let mut txn_frame_base = 0_usize;
     while index < mutation_li.len() {
-      let commit_ts = mutation_li[index].commit_ts.get();
-      let start_ts = mutation_li[index].start_ts.get();
+      let raw_commit_ts = mutation_li[index].commit_ts;
+      let commit_ts = hlc_to_tso(raw_commit_ts.get())
+        .map_err(|err| Error::Protocol(err.to_string()))?
+        .get();
+      let start_ts = hlc_to_tso(mutation_li[index].start_ts.get())
+        .map_err(|err| Error::Protocol(err.to_string()))?
+        .get();
       let resumed = self.open_commit_ts == Some(commit_ts);
       if !resumed {
         if let Some(open) = self.open_commit_ts {
@@ -88,11 +106,11 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
         self.open_commit_ts = Some(commit_ts);
         txn_frame_base = self.queued.len();
       }
-      while index < mutation_li.len() && mutation_li[index].commit_ts.get() == commit_ts {
+      while index < mutation_li.len() && mutation_li[index].commit_ts == raw_commit_ts {
         let change = RowChange::from_mutation(&mutation_li[index]);
         self.apply_row(commit_ts, &change).await?;
         index += 1;
-        if abort.is_aborted() {
+        if abort.is_some_and(AbortToken::is_aborted) {
           self.close_cancelled_txn(commit_ts, txn_frame_base, resumed)?;
           return Ok(());
         }

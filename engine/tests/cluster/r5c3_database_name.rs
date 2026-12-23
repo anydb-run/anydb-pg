@@ -3,11 +3,10 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{EngineKind, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup, engine::normalize_db_name};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup, engine::normalize_db_name};
 use anydb_pg_proto::{PgResult, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use support::SimEngine;
@@ -150,7 +149,11 @@ fn pg_dialect_normalization_cross_org_rename_drop_and_rollback() -> TestResult {
     let found = eng_a
       .probe()
       .kv
-      .get_database_by_name(org_a.org_id, "rollback_db", TimeoutBudget::empty())
+      .get_database_by_name(
+        OrgId::new(org_a.tenant_id),
+        "rollback_db",
+        TimeoutBudget::empty(),
+      )
       .await?;
     assert!(found.is_some());
     Ok::<(), Box<dyn error::Error>>(())
@@ -178,12 +181,11 @@ fn rollback_after_seed_failure_cleans_up_name_key() -> TestResult {
         eng
           .probe()
           .kv
-          .get_database_by_name(org.org_id, "tpl_src", TimeoutBudget::empty())
+          .get_database_by_name(OrgId::new(org.tenant_id), "tpl_src", TimeoutBudget::empty())
           .await?
           .ok_or("tpl_src missing")?,
         eng
-          .org_store()?
-          .get_role_by_name(org.org_id, EngineKind::Pg, "admin", TimeoutBudget::empty())
+          .get_role_by_name(OrgId::new(org.tenant_id), "admin", TimeoutBudget::empty())
           .await?
           .ok_or("admin missing")?,
       )

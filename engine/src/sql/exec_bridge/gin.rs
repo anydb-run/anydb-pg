@@ -1,9 +1,10 @@
 //! GIN candidate pushdown and text-search predicate matching.
 
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 
 use super::{prelude::*, *};
-use crate::engine::PendingKvStore;
+use crate::engine::{OrgId, PendingKvStore};
 
 /// GIN candidate handles and covered conjuncts collected for one plan.
 #[derive(Default)]
@@ -50,7 +51,10 @@ pub(super) async fn build_gin_pushdown<B: KvStore + Clone + 'static>(
   let table_map: HashMap<TableId, TableMeta> = {
     let dir = ctx.engine.catalog.dir.borrow();
     dir
-      .table_li(ctx.auth.org_id, ctx.auth.db_id)
+      .table_li(
+        OrgId::new(ctx.auth.tenant_id.get()),
+        DatabaseId::new(ctx.auth.db_id.get()),
+      )
       .filter(|(_, embed)| ref_table_id_li.contains(&embed.meta.table_id))
       .map(|(_, embed)| (embed.meta.table_id, embed.meta.clone()))
       .collect()

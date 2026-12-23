@@ -128,13 +128,6 @@ pub(super) fn resolve_state<S: MetaSource>(
       table: None,
       inner: 0,
     },
-    RelSource::Admin(_) => match ctx.admin_row_map.get(&spec.oid) {
-      Some(row_li) => State::Buffer {
-        row_li: row_li.clone(),
-        next: 0,
-      },
-      None => State::AdminRowsMissing(spec.oid),
-    },
   }
 }
 

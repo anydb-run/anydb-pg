@@ -2,15 +2,19 @@
 
 use core::num::NonZeroU32;
 
-use anydb_base::{MetaUsageCtx, RoleId, SchemaId};
+use anydb_base::{DatabaseId, MetaUsageCtx, RoleId, SchemaId};
 use anydb_catalog::try_handle_col;
 use anydb_spi_kv::KvStore;
+use anydb_spi_type::TableId as SpiTableId;
+use hipstr::LocalHipStr;
 
 use super::{prelude::*, *};
-use crate::sql::dml_host::MIN_WORK_MEM;
+use crate::{
+  engine, engine::OrgId, sql::dml_host::MIN_WORK_MEM, static_rel::check_static_table_access,
+};
 
 /// Rows sampled per range by one embedded `ANALYZE`.
-pub(super) const ANALYZE_SAMPLE_ROW_CNT: NonZeroU32 = NonZeroU32::new(10_000).unwrap();
+pub(super) const ANALYZE_SAMPLE_ROW_CNT: NonZeroU32 = NonZeroU32::MIN.saturating_add(9_999);
 
 /// One relation selected by `ANALYZE`, with its resolved column list.
 pub(crate) struct AnalyzeTarget {
@@ -63,17 +67,13 @@ pub(crate) async fn execute_analyze<B: KvStore + Clone + 'static>(
 
 use anydb_plan::ConflictAction;
 
-use crate::{
-  engine::{
-    ObjAclKind, PRIV_DELETE, PRIV_INSERT, PRIV_SCHEMA_USAGE, PRIV_SELECT, PRIV_UPDATE,
-    temp_schema_id,
-  },
-  sql::admin::{admin_err_diag, admin_identity_of, has_admin_view},
+use crate::engine::{
+  ObjAclKind, PRIV_DELETE, PRIV_INSERT, PRIV_SCHEMA_USAGE, PRIV_SELECT, PRIV_UPDATE, temp_schema_id,
 };
 
 /// Enforces AST/plan-based executor privilege guard for billing views.
 pub(crate) fn check_billing_privilege(plan: &PlanIr, auth: &SessionIdentity) -> PgResult<()> {
-  if auth.is_superuser || !matches!(auth.scope, RoleScope::DatabaseScoped) {
+  if auth.is_superuser || auth.is_system {
     return Ok(());
   }
   for node in PlanIr::as_ref(plan).node_li {
@@ -91,30 +91,6 @@ pub(crate) fn check_billing_privilege(plan: &PlanIr, auth: &SessionIdentity) -> 
     }
   }
   Ok(())
-}
-
-/// Rejects ordinary database-scoped sessions reading `anydb.*` control-plane relations.
-pub(crate) fn check_admin_privilege(plan: &PlanIr, auth: &SessionIdentity) -> PgResult<()> {
-  if !has_admin_view(&PlanIr::as_ref(plan)) {
-    return Ok(());
-  }
-  if auth.scope == RoleScope::DatabaseScoped && auth.user_id.is_some() {
-    let usage_only = PlanIr::as_ref(plan).node_li.iter().all(|node| {
-      !matches!(
-        node,
-        PlanNode::SysViewScan(scan)
-          if anydb_pg_sysview::is_admin_view(scan.view_id)
-            && anydb_pg_sysview::admin_kind_of(scan.view_id)
-              != Some(anydb_pg_sysview::AdminKind::Usage)
-      )
-    });
-    if usage_only {
-      return Ok(());
-    }
-  }
-  admin_identity_of(auth)
-    .require_viewer()
-    .map_err(admin_err_diag)
 }
 
 /// Checks table-level privileges for every relation touched by `plan` inside ACL-strict DBs.
@@ -161,11 +137,10 @@ fn check_plan_table_priv_with_transition_inner<B: KvStore + Clone + 'static>(
   backend_pid: Option<u32>,
 ) -> PgResult<()> {
   if auth.is_superuser
-    || !engine
-      .catalog
-      .acl
-      .borrow()
-      .is_db_acl_strict(auth.org_id, auth.db_id)
+    || !engine.catalog.acl.borrow().is_db_acl_strict(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+    )
   {
     return Ok(());
   }
@@ -254,7 +229,11 @@ fn update_reads_table_col<B: KvStore + Clone + 'static>(
   let target_width = {
     let dir = engine.catalog.dir.borrow();
     dir
-      .table_by_id(auth.org_id, auth.db_id, update.table_id)
+      .table_by_id(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        update.table_id,
+      )
       .map_or(0, |entry| {
         u32::try_from(
           entry
@@ -382,10 +361,20 @@ fn check_table_id_priv<B: KvStore + Clone + 'static>(
   let meta = {
     let dir = engine.catalog.dir.borrow();
     dir
-      .table_by_id(auth.org_id, auth.db_id, table_id)
+      .table_by_id(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        table_id,
+      )
       .map(|entry| entry.meta.clone())
   };
   let Some(meta) = meta else {
+    if table_id.get() <= SpiTableId::STATIC_MAX
+      && let Some(schema) = engine.static_schema(table_id)
+    {
+      let is_write = (required & (PRIV_INSERT | PRIV_UPDATE | PRIV_DELETE)) != 0;
+      return check_static_table_access(schema, auth, is_write);
+    }
     // Only a mounted trigger transition table is a legitimate scan target
     // without a catalog row; every other missing relation is a real error.
     if transition.is_some_and(|map| map.contains_key(&table_id)) {
@@ -433,11 +422,10 @@ fn check_one_table_priv_inner<B: KvStore + Clone + 'static>(
 ) -> PgResult<()> {
   if auth.is_superuser
     || required == 0
-    || !engine
-      .catalog
-      .acl
-      .borrow()
-      .is_db_acl_strict(auth.org_id, auth.db_id)
+    || !engine.catalog.acl.borrow().is_db_acl_strict(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+    )
   {
     return Ok(());
   }
@@ -456,7 +444,12 @@ fn check_one_table_priv_inner<B: KvStore + Clone + 'static>(
   let acl = engine.catalog.acl.borrow();
   let mut granted = 0_u16;
   for role_id in role_id_li {
-    granted |= acl.table_priv_bits(auth.org_id, auth.db_id, table.table_id, role_id);
+    granted |= acl.table_priv_bits(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      table.table_id,
+      role_id,
+    );
   }
   if (granted & required) == required {
     return Ok(());
@@ -498,7 +491,10 @@ fn check_view_select_priv_inner<B: KvStore + Clone + 'static>(
   let entry = {
     let dir = engine.catalog.dir.borrow();
     dir
-      .view_li(auth.org_id, auth.db_id)
+      .view_li(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+      )
       .find(|entry| entry.meta.view_id == view_id)
       .map(|entry| {
         (
@@ -534,7 +530,11 @@ fn check_view_select_priv_inner<B: KvStore + Clone + 'static>(
       .catalog
       .dir
       .borrow()
-      .table_by_id(auth.org_id, auth.db_id, backing_id)
+      .table_by_id(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        backing_id,
+      )
       .map(|t| t.meta.clone());
     if let Some(meta) = backing_meta
       && check_one_table_priv_inner(engine, auth, catalog, &meta, PRIV_SELECT, backend_pid).is_ok()
@@ -554,11 +554,10 @@ pub(crate) fn check_obj_priv<B: KvStore + Clone + 'static>(
 ) -> PgResult<()> {
   if auth.is_superuser
     || req.required == 0
-    || !engine
-      .catalog
-      .acl
-      .borrow()
-      .is_db_acl_strict(auth.org_id, auth.db_id)
+    || !engine.catalog.acl.borrow().is_db_acl_strict(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+    )
   {
     return Ok(());
   }
@@ -567,11 +566,20 @@ pub(crate) fn check_obj_priv<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .schema_by_id(auth.org_id, auth.db_id, req.schema_id)
+    .schema_by_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      req.schema_id,
+    )
     .map(|schema| schema.owner_role_id);
   let acl = engine.catalog.acl.borrow();
   let owner = acl
-    .obj_owner(auth.org_id, auth.db_id, req.kind, req.obj_id)
+    .obj_owner(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      req.kind,
+      req.obj_id,
+    )
     .or(schema_owner);
   if owner.is_some_and(|id| role_id_li.contains(&id)) {
     return Ok(());
@@ -588,7 +596,13 @@ pub(crate) fn check_obj_priv<B: KvStore + Clone + 'static>(
   let acl = engine.catalog.acl.borrow();
   let mut granted = 0_u16;
   for role_id in role_id_li {
-    granted |= acl.obj_priv_bits(auth.org_id, auth.db_id, req.kind, req.obj_id, role_id);
+    granted |= acl.obj_priv_bits(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      req.kind,
+      req.obj_id,
+      role_id,
+    );
   }
   if (granted & req.required) == req.required {
     return Ok(());
@@ -614,7 +628,11 @@ fn check_schema_usage_priv<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .schema_by_id(auth.org_id, auth.db_id, schema_id)
+    .schema_by_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+    )
     .cloned();
   let Some(schema) = schema else {
     return Ok(());
@@ -642,15 +660,20 @@ fn check_schema_usage_priv<B: KvStore + Clone + 'static>(
   }
   let acl = engine.catalog.acl.borrow();
   if schema.name.as_str() == "public"
-    && !acl.has_obj_acl(auth.org_id, auth.db_id, ObjAclKind::Schema, schema_id.get())
+    && !acl.has_obj_acl(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      ObjAclKind::Schema,
+      schema_id.get(),
+    )
   {
     return Ok(());
   }
   let mut granted = 0_u16;
   for &role_id in role_id_li {
     granted |= acl.obj_priv_bits(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       ObjAclKind::Schema,
       schema_id.get(),
       role_id,
@@ -674,12 +697,12 @@ pub fn insert_temp_schema_for_test<B: KvStore + Clone + 'static>(
 ) -> SchemaId {
   let schema_id = temp_schema_id(owner_pid);
   engine.catalog.dir.borrow_mut().insert_schema(
-    auth.org_id,
+    OrgId::new(auth.tenant_id.get()),
     anydb_plan::SchemaMeta {
       schema_id,
-      db_id: auth.db_id,
-      name: hipstr::LocalHipStr::from(format!("pg_temp_{owner_pid}")),
-      owner_role_id: auth.role_id,
+      db_id: DatabaseId::new(auth.db_id.get()),
+      name: LocalHipStr::from(format!("pg_temp_{owner_pid}")),
+      owner_role_id: engine::RoleId::new(auth.principal_id.get()),
     },
   );
   schema_id
@@ -703,9 +726,9 @@ fn caller_role_li_with_public<B: KvStore + Clone + 'static>(
   catalog: Option<&EmbedCatalog>,
 ) -> Vec<RoleId> {
   engine.catalog.acl.borrow_mut().effective_role_li(
-    auth.org_id,
-    auth.role_id,
-    auth.role_name.as_str(),
+    OrgId::new(auth.tenant_id.get()),
+    engine::RoleId::new(auth.principal_id.get()),
+    auth.principal_name.as_ref(),
     catalog,
   )
 }

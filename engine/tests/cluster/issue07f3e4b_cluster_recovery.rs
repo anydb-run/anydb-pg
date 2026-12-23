@@ -17,7 +17,7 @@ use anydb_pg_engine::{
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_pg_server::cluster::{CancelListenerSpi, NotifyListenerSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use flaky_feed::FlakyFeed;
 use hio::MockRuntime;
 use simple::try_exec;

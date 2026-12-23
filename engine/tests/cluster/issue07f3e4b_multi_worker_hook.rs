@@ -16,8 +16,8 @@ use anydb_pg_engine::{
   cluster::{EmbedCancelListener, LocalAbortHook},
 };
 use anydb_pg_server::{CancelSecret, IdlePoolGroup, cluster::CancelListenerSpi};
-use anydb_runtime::AnyDbConfig;
-use anydb_runtime_mock::MockCdcFeed;
+use anydb_pg_engine::AnyDbConfig;
+use anydb_pg_engine::cdc_feed::BackgroundCdcFeed;
 use hio::MockRuntime;
 use stack::on_test_stack;
 
@@ -91,7 +91,7 @@ fn later_worker_registration_keeps_the_earlier_hook() -> TestResult {
       // one registered.
       stage(&engine, node_pid, CancelReason::Terminate).await?;
       let mut listener =
-        EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&engine)).await?;
+        EmbedCancelListener::<_, BackgroundCdcFeed>::with_feed(Rc::clone(&engine)).await?;
       listener.poll().await?;
       assert!(
         token_a.is_aborted(),
@@ -125,7 +125,7 @@ fn targeted_pid_aborts_only_its_owning_worker() -> TestResult {
       let token_b = register(&engine, 1, pid_b, b"bbbb");
       stage(&engine, pid_a, CancelReason::Cancel).await?;
       let mut listener =
-        EmbedCancelListener::<_, MockCdcFeed>::with_feed(Rc::clone(&engine)).await?;
+        EmbedCancelListener::<_, BackgroundCdcFeed>::with_feed(Rc::clone(&engine)).await?;
       listener.poll().await?;
       assert!(token_a.is_aborted(), "the owning worker must be aborted");
       assert!(

@@ -5,9 +5,8 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
-use anydb_pg_proto::{BindReq, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -89,7 +88,7 @@ async fn scalar(
     .execute_simple(sql, TimeoutBudget::empty(), &token)
     .await
     .map_err(|diag| format!("`{sql}` failed ({}): {}", diag.sqlstate, diag.message))?;
-  let Some(anydb_pg_proto::ExecOutput::RowSet(batch)) = out_li.into_iter().next() else {
+  let Some(ExecOutput::RowSet(batch)) = out_li.into_iter().next() else {
     return Ok(String::new());
   };
   Ok(

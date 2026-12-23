@@ -9,7 +9,7 @@ use anydb_pg_engine::{
   EmbedSqlSession, QueryOutcome, auth::auth_lookup,
   sql::cron::{StoredCronRun, record_cron_run},
 };
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 
 #[path = "support/mod.rs"]
@@ -42,7 +42,7 @@ fn pg_cron_schedule_unschedule_views_and_tenant_isolation() -> TestResult {
       .seed("cron_org_b", "cron_db_b", "bob", TimeoutCeiling::default())
       .await?;
     let kv = engine.kv_backend();
-    let org_a_id = org_a.org_id.get();
+    let org_a_id = org_a.tenant_id;
 
     let mut sess_a = EmbedSqlSession::new(
       Rc::clone(&engine),
@@ -118,7 +118,7 @@ fn pg_cron_schedule_unschedule_views_and_tenant_isolation() -> TestResult {
       &StoredCronRun {
         job_id: job_id_2,
         run_id: 1,
-        org_id: org_a_id,
+        tenant_id: org_a_id,
         job_pid: 42,
         db_name: String::from("cron_db_a"),
         username: String::from("alice"),

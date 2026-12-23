@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use anydb_autoid::AutoIdKey;
-use anydb_base::{EngineKind, RoleScope, SchemaId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::EmbedSqlSession;
 use hio::MockRuntime;
 
@@ -75,7 +75,12 @@ fn template_clone_clears_the_reserved_sequence_watermark() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .sequence_in(f.org_id, tpl_db, SchemaId::new(1), "seq")
+      .sequence_in(
+        f.org_id,
+        DatabaseId::new(tpl_db.get()),
+        SchemaId::new(1),
+        "seq",
+      )
       .map(|entry| entry.meta.pg_oid.get())
       .ok_or("template sequence is not resident")?;
     let key = AutoIdKey::column(f.org_id.get(), tpl_db.get(), 0, pg_oid);
@@ -204,18 +209,14 @@ fn alter_role_ignores_literals_and_role_name_substrings() -> TestResult {
       "ALTER ROLE my_superuser PASSWORD 'statement_timeout = 1ms';",
     )
     .await?;
-    let store = f.engine.org_store().map_err(|e| e.to_string())?;
-    let role = store
-      .get_role_by_name(
-        f.org_id,
-        EngineKind::Pg,
-        "my_superuser",
-        TimeoutBudget::empty(),
-      )
+    let role = f
+      .engine
+      .get_role_by_name(f.org_id, "my_superuser", TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?
       .ok_or_else(|| String::from("my_superuser role missing"))?;
-    assert_eq!(role.scope, RoleScope::DatabaseScoped);
+    assert!(!role.superuser);
+    assert_eq!(role.cap_mask.raw(), 0);
     assert!(!role.bypass_rls);
     assert_eq!(role.timeout_ceiling, TimeoutCeiling::default());
     Ok::<(), String>(())

@@ -3,15 +3,16 @@
 use core::num::NonZeroU32;
 
 use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlType, TableId, TierPolicy,
+  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
 };
 use anydb_catalog::{ColumnMeta, ConstraintMeta, ReplicaIdentity, TableMeta};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_sysview::{
-  ANYDB_SCHEMA, CRON_SCHEMA, Lookup, MetaSource, OID_START, SnapshotSource, SysContext, SysPredicate,
-  UsageCounter, UsageDbSummary, UsageSnapshot, VirtualSysTableScan, relation, relation_in,
+  Lookup, MetaSource, OID_START, SnapshotSource, SysContext, SysPredicate, UsageCounter,
+  UsageDbSummary, UsageSnapshot, VirtualSysTableScan, relation, relation_in,
 };
 use anydb_plan::{SchemaSnapshot, TableSnapshot};
+use anydb_spi_tenant::CapMask;
 use hipstr::LocalHipStr;
 
 mod common;
@@ -32,15 +33,7 @@ fn user_class_row_li(source: &SnapshotSource, ctx: &SysContext) -> Vec<Vec<Owned
     .expect("relname");
   row_li_for("pg_catalog", "pg_class", source, ctx, Lookup::none())
     .into_iter()
-    .filter(|row| {
-      row[name_col]
-        .as_text()
-        .is_none_or(|name| {
-          relation(name).is_none()
-            && relation_in(ANYDB_SCHEMA, name).is_none()
-            && relation_in(CRON_SCHEMA, name).is_none()
-        })
-    })
+    .filter(|row| row[name_col].as_text().is_none_or(|name| relation(name).is_none()))
     .collect()
 }
 
@@ -374,10 +367,10 @@ fn session_clamp_is_unbypassable() {
   let scoped = session();
   assert!(!scoped.admits(OrgId::new(2), DatabaseId::new(1)));
   assert!(scoped.admits(OrgId::new(1), DatabaseId::new(1)));
-  let admin = scoped.clone().with_scope(RoleScope::OrgAdmin);
+  let admin = scoped.clone().with_cap_mask(CapMask::ALL);
   assert!(admin.admits(OrgId::new(1), DatabaseId::new(2)));
   assert!(!admin.admits(OrgId::new(2), DatabaseId::new(2)));
-  let superuser = admin.clone().with_scope(RoleScope::ClusterSuperuser);
+  let superuser = admin.clone().with_superuser(true);
   assert!(superuser.admits(OrgId::new(9), DatabaseId::new(9)));
   assert!(scoped.reject_write("pg_class").is_err());
 }

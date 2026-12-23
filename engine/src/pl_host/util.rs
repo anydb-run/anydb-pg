@@ -1,11 +1,12 @@
 //! Shared result and diagnostic helpers for the live PL/pgSQL host.
 
-use anydb_base::{OidMap, OwnedDatum, PG_ERR_TABLE};
-use anydb_engine_spi::{Result as PluginResult, SessionIdentity, plugin_err};
+use anydb_base::{DatabaseId, OidMap, OrgId, OwnedDatum, PG_ERR_TABLE};
 use anydb_exec::SyncCheckpoint;
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_plpgsql::Error as PlError;
 use anydb_plan::BindContext;
+use anydb_plugin_core::{Result as PluginResult, plugin_err};
+use anydb_spi_tenant::SessionIdentity;
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::{Diagnostic, Error, SqlState};
 use hipstr::LocalHipStr;
@@ -88,10 +89,10 @@ pub(super) fn bind_context(
   let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
   let tz = guc.get("timezone").map_or("UTC", String::as_str);
   BindContext::new(
-    auth.org_id,
-    auth.db_id,
-    auth.db_name.as_str(),
-    auth.role_name.as_str(),
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    auth.db_name.as_ref(),
+    auth.principal_name.as_ref(),
   )
   .with_search_path(&path_ref_li)
   .with_time_zone(tz)

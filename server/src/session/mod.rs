@@ -9,9 +9,11 @@
 use core::{mem::take, pin::pin, slice, time::Duration};
 use std::{borrow::Cow, cell::Cell, rc::Rc, time::Instant};
 
-use anydb_base::{Oid, PgDiag, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutBudget, TimeoutKind};
-use anydb_engine_spi::{IdleParkReq, SessionIdentity};
-use anydb_net::CancelRegistry;
+use anydb_base::{
+  Oid, PgDiag, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutBudget, TimeoutCeiling, TimeoutKind,
+};
+use anydb_net::{CancelRegistry, IdleParkReq};
+use anydb_spi_tenant::SessionIdentity;
 use anydb_pg_err::{
   SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_PROTOCOL_VIOLATION,
   SQLSTATE_QUERY_CANCELED,
@@ -197,11 +199,12 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       pending_parse,
       driver_abort,
     } = seed;
+    let ceiling = identity_ceiling(auth.timeout_ceiling_ms);
     let timeout = TimeoutState::resolve(
       session.timeout_cfg(),
-      auth.org_ceiling,
-      auth.db_ceiling,
-      auth.role_ceiling,
+      ceiling,
+      TimeoutCeiling::default(),
+      TimeoutCeiling::default(),
     );
     Self {
       conn,
@@ -745,11 +748,23 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Re-resolves the timeout policy after a GUC change.
   fn refresh_timeout(&mut self) {
     let cfg = self.session.timeout_cfg();
+    let ceiling = identity_ceiling(self.auth.timeout_ceiling_ms);
     self.timeout.refresh(
       cfg,
-      self.auth.org_ceiling,
-      self.auth.db_ceiling,
-      self.auth.role_ceiling,
+      ceiling,
+      TimeoutCeiling::default(),
+      TimeoutCeiling::default(),
     );
+  }
+}
+
+fn identity_ceiling(ms: u64) -> TimeoutCeiling {
+  if ms == 0 || ms == u64::MAX {
+    TimeoutCeiling::default()
+  } else {
+    TimeoutCeiling {
+      statement_ms: ms,
+      ..TimeoutCeiling::default()
+    }
   }
 }

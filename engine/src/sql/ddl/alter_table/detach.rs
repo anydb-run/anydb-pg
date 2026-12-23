@@ -1,15 +1,15 @@
 //! DETACH PARTITION action handler.
 
-use anydb_base::{TimeoutBudget, tso_physical_ms};
-use anydb_engine_spi::SessionIdentity;
+use anydb_base::{DatabaseId, TimeoutBudget, tso_physical_ms};
 use anydb_fts::{gin::ShardedGin, store::KvGinStore};
 use anydb_index::Handle;
+use anydb_spi_tenant::SessionIdentity;
 use anydb_store::TableStore;
 use ordkey::next_key;
 
 use super::*;
 use crate::{
-  engine::EngineCtx,
+  engine::{EngineCtx, OrgId},
   sql::exec_bridge::{engine_diag, handle_col, store_diag},
 };
 
@@ -47,11 +47,11 @@ pub(super) async fn detach_partition<B: KvStore + Clone + 'static>(
   }
   let child_parts = node_list_part_li(arena, *child);
   let child_name = child_parts.last().cloned().unwrap_or_default();
-  let Some(mut part_dir) =
-    engine
-      .tier2
-      .partition_directory(auth.org_id, auth.db_id, embed.meta.table_id)
-  else {
+  let Some(mut part_dir) = engine.tier2.partition_directory(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    embed.meta.table_id,
+  ) else {
     return Err(pg_error(
       SQLSTATE_INVALID_OBJECT_DEFINITION,
       format!("table \"{table_name}\" is not partitioned"),
@@ -72,7 +72,7 @@ pub(super) async fn detach_partition<B: KvStore + Clone + 'static>(
   let child_table_id = part_dir.root().part_li()[idx].meta.table_id;
   let mut host = EmbedPartitionHost::new(
     engine,
-    auth.org_id.get(),
+    auth.tenant_id.get(),
     auth.db_id.get(),
     embed.meta.table_id.get(),
   );
@@ -105,7 +105,11 @@ pub(super) async fn detach_partition<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .table_by_id(auth.org_id, auth.db_id, TableId::new(child_table_id))
+    .table_by_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      TableId::new(child_table_id),
+    )
     .map(|embed| embed.meta.clone());
   let purge_plan = if let Some(child_meta) = &child_meta {
     engine
@@ -149,7 +153,11 @@ pub(super) async fn detach_partition<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .table_by_id(auth.org_id, auth.db_id, embed.meta.table_id)
+    .table_by_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      embed.meta.table_id,
+    )
     .map(|entry| entry.meta.table_version)
   {
     embed.meta.table_version = persisted;
@@ -172,10 +180,11 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     child: &TableMeta,
     budget: TimeoutBudget,
   ) -> PgResult<Option<(TableId, Vec<Handle>)>> {
-    let Some(mut root_id) = self
-      .tier2
-      .parent_of_child(auth.org_id, auth.db_id, child.table_id)
-    else {
+    let Some(mut root_id) = self.tier2.parent_of_child(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      child.table_id,
+    ) else {
       return Ok(None);
     };
     let root_meta = loop {
@@ -183,15 +192,20 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         .catalog
         .dir
         .borrow()
-        .table_by_id(auth.org_id, auth.db_id, root_id)
+        .table_by_id(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          root_id,
+        )
         .map(|embed| embed.meta.clone())
       else {
         return Ok(None);
       };
-      if let Some(parent_id) = self
-        .tier2
-        .parent_of_child(auth.org_id, auth.db_id, parent.table_id)
-      {
+      if let Some(parent_id) = self.tier2.parent_of_child(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        parent.table_id,
+      ) {
         root_id = parent_id;
         continue;
       }
@@ -245,7 +259,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     };
     if !gin_li.is_empty() {
       let mut txn = self
-        .begin_aux_txn_with_owner(budget, auth.user_id.map(|user| user.get()))
+        .begin_aux_txn_with_owner(budget, Some(auth.principal_id.get()))
         .await
         .map_err(engine_diag)?;
       for gin in &gin_li {
@@ -339,7 +353,11 @@ fn partition_leaf_meta_li<B: KvStore + Clone + 'static>(
       );
       continue;
     }
-    if let Some(embed) = dir.table_by_id(auth.org_id, auth.db_id, child_id) {
+    if let Some(embed) = dir.table_by_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      child_id,
+    ) {
       out.push(embed.meta.clone());
     }
   }

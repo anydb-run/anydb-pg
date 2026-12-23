@@ -3,19 +3,20 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_base::{ColId, TimeoutBudget, now_us};
+use anydb_base::{ColId, DatabaseId, TimeoutBudget, now_us};
 use anydb_catalog::{GeneratedKind, TableMeta};
-use anydb_engine_spi::SessionIdentity;
-use anydb_spi_kv::KvStore;
 use anydb_pg_sysview::GucWrite;
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::SessionIdentity;
 use anydb_store::{IsolationLevel, SqlTxn};
 use anydb_trigger::{Action, Event, Level, ReplRole, RowImage, Timing, TransitionCapture};
 use hio_sync::{AbortSource, AbortToken, Mutex};
+use hipstr::LocalHipStr;
 use ihash::HashMap;
 
 use super::{FkRefCache, HnswBuffer};
 use crate::{
-  engine::EngineCtx,
+  engine::{EngineCtx, OrgId, RoleId},
   pl_host::{EmbedRoutineHost, HostReq, RoutineTrampoline},
   tier2::{
     AfterPhaseReq, AfterTriggerState, BeforeRowReq, DeferredFireReq, GinOp, GinPending, HioSpill,
@@ -45,8 +46,8 @@ impl<B: KvStore + Clone + 'static> ReplTriggerRunner<B> {
   ) -> Result<Self, String> {
     let budget = TimeoutBudget::empty();
     let abort = AbortSource::new().token();
-    let org_id = auth.org_id;
-    let db_id = auth.db_id;
+    let org_id = OrgId::new(auth.tenant_id.get());
+    let db_id = DatabaseId::new(auth.db_id.get());
     engine
       .ensure_db_loaded(org_id, db_id, budget)
       .await
@@ -62,10 +63,16 @@ impl<B: KvStore + Clone + 'static> ReplTriggerRunner<B> {
       .org_snapshot(org_id, budget)
       .await
       .map_err(|err| err.to_string())?;
-    let mut catalog = engine.build_catalog_snapshot(org_id, db_id, database, auth.role_id, None);
-    let mut role_name_by_id = HashMap::default();
+    let mut catalog = engine.build_catalog_snapshot(
+      org_id,
+      db_id,
+      database,
+      RoleId::new(auth.principal_id.get()),
+      None,
+    );
+    let mut role_name_by_id: HashMap<RoleId, hipstr::LocalHipStr<'static>> = HashMap::default();
     for role in &snapshot.role_li {
-      role_name_by_id.insert(role.role_id, role.name.clone());
+      role_name_by_id.insert(role.role_id, LocalHipStr::from(role.name.as_str()));
     }
     catalog.role_member_li = snapshot
       .role_member_li
@@ -86,7 +93,7 @@ impl<B: KvStore + Clone + 'static> ReplTriggerRunner<B> {
       role.name().to_owned(),
     );
     let txn_start_ts = txn.lock().await.start_ts();
-    let login_role_name = auth.role_name.as_str().to_owned();
+    let login_role_name = auth.principal_name.as_ref().to_owned();
     let bypass_rls = auth.is_superuser;
     let after_trigger = Rc::new(RefCell::new(AfterTriggerState::new(work_mem)));
     let host = EmbedRoutineHost::new(HostReq {

@@ -1,45 +1,29 @@
 //! r4e3b: composite field selection, record star expansion and target SRFs.
 
-use std::borrow::Cow;
-
 use anydb_base::{
-  DatabaseId, OwnedDatum, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_WRONG_OBJECT_TYPE, SchemaId, SqlType,
-  TableId,
+  DatabaseId, SQLSTATE_UNDEFINED_COLUMN, SQLSTATE_WRONG_OBJECT_TYPE, SchemaId, SqlType, TableId,
 };
 use anydb_catalog::{DatabaseMeta, EnumTypeMeta};
-use anydb_engine_spi::{PluginFuncDef, PluginFuncHandler, PluginHost, PluginVolatility};
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{
   CatalogView, Error, PlanIr, SchemaMeta, SchemaSnapshot, SequenceMeta, TableSnapshot, ViewMeta,
   ir::RECORD_FIELD_FUNC,
 };
+use anydb_spi_plugin::{PluginFuncDef, PluginOpDef, PluginOutCol, PluginTypeDef};
+use anydb_spi_type::SqlType as AnydbSpiTypeSqlType;
 
 use crate::support::{ctx, role};
 
 /// Zero-argument set-returning routine with a named composite output.
 fn record_srf() -> PluginFuncDef {
-  fn empty(
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> anydb_engine_spi::Result<Vec<Vec<OwnedDatum>>> {
-    Ok(Vec::new())
-  }
-  PluginFuncDef {
-    name: Cow::Borrowed("acl_probe"),
-    arg_ty_li: Cow::Borrowed(&[]),
-    ret_ty: SqlType::Record,
-    out_col_li: Cow::Owned(vec![
-      (Cow::Borrowed("grantor"), SqlType::Int4),
-      (Cow::Borrowed("grantee"), SqlType::Int4),
-      (Cow::Borrowed("privilege_type"), SqlType::Text),
-      (Cow::Borrowed("is_grantable"), SqlType::Bool),
-    ]),
-    variadic: false,
-    strict: true,
-    volatility: PluginVolatility::Immutable,
-    handler: PluginFuncHandler::SetReturningPtr(empty),
-  }
+  const OUT_COL_LI: &[PluginOutCol] = &[
+    PluginOutCol::static_def("grantor", AnydbSpiTypeSqlType::Int4),
+    PluginOutCol::static_def("grantee", AnydbSpiTypeSqlType::Int4),
+    PluginOutCol::static_def("privilege_type", AnydbSpiTypeSqlType::Text),
+    PluginOutCol::static_def("is_grantable", AnydbSpiTypeSqlType::Bool),
+  ];
+  PluginFuncDef::static_set("acl_probe", &[], AnydbSpiTypeSqlType::Record, OUT_COL_LI)
 }
 
 /// Snapshot catalog that also exposes one composite set-returning routine.
@@ -115,11 +99,11 @@ impl CatalogView for SrfCatalog {
     symbol: &str,
     left_ty: Option<SqlType>,
     right_ty: SqlType,
-  ) -> Option<anydb_engine_spi::PluginOpDef> {
+  ) -> Option<PluginOpDef> {
     CatalogView::plugin_op(&self.inner, symbol, left_ty, right_ty)
   }
 
-  fn plugin_type(&self, name: &str) -> Option<anydb_engine_spi::PluginTypeDef> {
+  fn plugin_type(&self, name: &str) -> Option<PluginTypeDef> {
     CatalogView::plugin_type(&self.inner, name)
   }
 }

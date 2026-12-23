@@ -1,6 +1,6 @@
 //! Outbound `pgoutput` sink driven by the shared `engine/cdc` change stream.
 //!
-//! [`PgReplSink`] is the concrete [`ReplSinkSpi`](anydb_engine_spi::ReplSinkSpi)
+//! [`PgReplSink`] is the concrete [`ReplSinkSpi`](anydb_spi_sql::ReplSinkSpi)
 //! client of `anydb_cdc`: it
 //! consumes an already ordered, old-value-complete `LogicalBatch` and encodes
 //! `pgoutput` v1-v4 frames. Ordering, the `OldValueCache` fallback and the
@@ -10,14 +10,14 @@
 //! The encoding rules live in sibling modules: row projection in [`row`],
 //! relation caching in [`relation`], frame buffering in [`frame`], lease and
 //! PD barrier maintenance in [`lease`], and the
-//! [`ReplSinkSpi`](anydb_engine_spi::ReplSinkSpi) entry points in [`encode`].
+//! [`ReplSinkSpi`](anydb_spi_sql::ReplSinkSpi) entry points in [`encode`].
 
 use std::{collections::VecDeque, rc::Rc};
 
 use anydb_base::now_us;
 use anydb_cdc::CdcChange;
-use anydb_engine_spi::{CdcOrigin, ChangeOp, LogicalMutation};
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion};
+use anydb_spi_sql::{CdcOrigin, ChangeOp, LogicalMutation};
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{

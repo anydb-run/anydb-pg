@@ -12,7 +12,7 @@
 //! result set.
 //!
 //! ```text
-//! core/base, engine/spi, db/pg/err, db/pg/proto
+//! core/base, spi/tenant, db/pg/err, db/pg/proto
 //!                    |
 //!            db/pg/proto::spi
 //!                    |
@@ -23,8 +23,8 @@ use core::{future::Future, mem::size_of};
 use std::{borrow::Cow, result::Result as StdResult};
 
 use anydb_base::{AuthCredential, Oid, PgDiag, TimeoutBudget, TimeoutCfg, Tso};
-use anydb_engine_spi::SessionIdentity;
 use anydb_pg_err::SQLSTATE_TOO_MANY_CONNECTIONS;
+use anydb_spi_tenant::SessionIdentity;
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 

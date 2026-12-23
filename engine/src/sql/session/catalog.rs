@@ -3,7 +3,7 @@
 use anydb_base::{DatabaseId, OrgId, tso_physical_ms};
 
 use super::*;
-use crate::sql::diag::internal;
+use crate::{engine, engine::RoleId, sql::diag::internal};
 
 /// Whether the active statement text mentions `pg_replication_slots`.
 #[doc(hidden)]
@@ -38,8 +38,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     &mut self,
     budget: TimeoutBudget,
   ) -> PgResult<Rc<EmbedCatalog>> {
-    let org_id = self.identity.auth.org_id;
-    let db_id = self.identity.auth.db_id;
+    let org_id = engine::OrgId::new(self.identity.auth.tenant_id.get());
+    let db_id = DatabaseId::new(self.identity.auth.db_id.get());
     pinned(|| self.engine.ensure_db_loaded(org_id, db_id, budget))
       .await
       .map_err(store_diag)?;
@@ -147,7 +147,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let role_li = snapshot.role_li.clone();
     let mut role_name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();
     for role in &role_li {
-      role_name_by_id.insert(role.role_id, role.name.clone());
+      role_name_by_id.insert(role.role_id, LocalHipStr::from(role.name.as_str()));
     }
     let role_member_li = snapshot
       .role_member_li
@@ -200,7 +200,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       org_id,
       db_id,
       database,
-      self.identity.auth.role_id,
+      RoleId::new(self.identity.auth.principal_id.get()),
       temp_owner,
     );
     built.role_member_li = role_member_li;

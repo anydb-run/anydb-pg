@@ -7,7 +7,7 @@
 use core::{mem, str};
 
 use anydb_base::{WireReader, WireWriter};
-use anydb_runtime::{Error, Result};
+use crate::{Error, Result};
 use hipstr::LocalHipStr;
 
 /// Payload format version across all object tables.

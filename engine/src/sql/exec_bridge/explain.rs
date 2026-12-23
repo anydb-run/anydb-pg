@@ -1,13 +1,15 @@
 //! `EXPLAIN` rendering and runtime statistics.
 
+use anydb_base::DatabaseId;
 use anydb_gen::ExplainFormat;
-use anydb_spi_kv::KvStore;
 use anydb_plan::{
   ir::SortKey,
   opt::{JoinKindPlan, PlanCost, order::resolve_sort},
 };
+use anydb_spi_kv::KvStore;
 
 use super::{ctx::split_plan_leaves, prelude::*, *};
+use crate::engine::OrgId;
 
 pub(super) type ExplainOptionItem = (Box<str>, Box<str>);
 
@@ -28,7 +30,6 @@ pub(crate) async fn execute_explain<B: KvStore + Clone + 'static>(
       .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
 
     check_billing_privilege(plan, ctx.auth)?;
-    check_admin_privilege(plan, ctx.auth)?;
     let mut inner_plan = plan.clone().with_root(inner_root);
     if !matches!(
       inner_plan.node(inner_root),
@@ -285,9 +286,16 @@ pub(super) fn build_explain_name_src<B: KvStore + Clone + 'static>(
   let dir = engine.catalog.dir.borrow();
   let mut relation_li = HashMap::new();
   let mut index_li = HashMap::new();
-  for (name, table) in dir.table_li(auth.org_id, auth.db_id) {
+  for (name, table) in dir.table_li(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+  ) {
     let schema = dir
-      .schema_by_id(auth.org_id, auth.db_id, table.meta.schema_id)
+      .schema_by_id(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        table.meta.schema_id,
+      )
       .map_or("public", |schema| schema.name.as_str());
     relation_li.insert(table.meta.table_id, RelationName::new(schema, name));
     for index in &table.meta.index_li {

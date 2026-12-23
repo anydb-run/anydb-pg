@@ -5,9 +5,9 @@ use std::{cell::Cell, rc::Rc};
 
 use anydb_base::TimeoutKind;
 pub(crate) use anydb_base::cold_pin as pinned;
-use anydb_engine_spi::{IdleParkReq, SessionIdentity};
-use anydb_net::CancelRegistry;
+use anydb_net::{CancelRegistry, IdleParkReq};
 use anydb_pg_net::Conn;
+use anydb_spi_tenant::SessionIdentity;
 use anydb_sql_dialect::{PgDialect, SessionVarStore};
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;

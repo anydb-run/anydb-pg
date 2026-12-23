@@ -2,7 +2,7 @@
 //! non-table object ACLs, and non-table object owners.
 
 use anydb_base::{RoleId, TableId};
-use anydb_runtime::Result;
+use crate::Result;
 
 use super::wire::{Reader, corrupt, put_len, put_u32, put_u64};
 use crate::engine::{ObjAclKind, ObjAclPayload, ObjOwnerPayload, TableAclGrant, TableAclPayload};

@@ -3,12 +3,12 @@
 
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::MetaKind;
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth};
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_spi_type::EngineId;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use pl_sql::{cell_str, exec_all, exec_err};
@@ -29,16 +29,16 @@ struct Fixture {
 async fn login(auth: &PgOrgAuth<ScopedMemKvStore>, role: &str) -> Result<SessionIdentity, String> {
   let abort = AbortSource::new();
   let req = EngineLoginReq {
-    engine: EngineKind::Pg,
-    role_name: role,
+    engine_id: EngineId::PG,
+    principal_name: role,
     database_name: "main_db",
-    org_hint: Some(ORG),
+    tenant_hint: Some(ORG),
     sni_host: None,
     is_tls: false,
-    default_org: Some(ORG),
+    default_tenant: Some(ORG),
   };
   auth
-    .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
+    .resolve_auth(&req, None, &abort.token())
     .await
     .map(|lookup| lookup.identity)
     .map_err(|err| format!("{err:?}"))
@@ -55,7 +55,7 @@ async fn build() -> Result<Fixture, String> {
   Ok(Fixture {
     admin: EmbedSqlSession::new(Rc::clone(&engine), admin_id),
     engine,
-    org_id: org.org_id,
+    org_id: OrgId::new(org.tenant_id),
     db_id: db.db_id,
   })
 }

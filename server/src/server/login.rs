@@ -6,11 +6,11 @@ use core::{
   task::{Context, Poll},
 };
 
-use anydb_base::EngineKind;
-use anydb_engine_spi::EngineLoginReq;
 use anydb_pg_net::StreamCfg;
 use anydb_pg_proto::ProtocolVersion;
 use anydb_sql_dialect::{PgDialect, SessionVarStore};
+use anydb_spi_tenant::{EngineLoginReq, Error as TenantErr};
+use anydb_spi_type::{DeadlineMs, EngineId};
 use hio::current_net_core;
 use hio_sync::AbortFut;
 use ihash::HashSet;
@@ -65,18 +65,18 @@ impl LoginFacts {
 
   fn login_req<'a>(
     &'a self,
-    default_org: Option<&'a str>,
+    default_tenant: Option<&'a str>,
     sni_host: Option<&'a str>,
     is_tls: bool,
   ) -> EngineLoginReq<'a> {
     EngineLoginReq {
-      engine: EngineKind::Pg,
-      role_name: &self.user,
+      engine_id: EngineId::PG,
+      principal_name: &self.user,
       database_name: &self.database,
-      org_hint: self.org_hint.as_deref(),
+      tenant_hint: self.org_hint.as_deref(),
       sni_host,
       is_tls,
-      default_org,
+      default_tenant,
     }
   }
 }
@@ -158,12 +158,14 @@ where
     let default_org = self.cfg.default_org.as_deref();
     let login_req = facts.login_req(default_org, sni_host, is_tls);
     let rem = deadline.saturating_duration_since(Instant::now());
-    let startup_budget = TimeoutBudget::new(Some(deadline), None, None);
+    let startup_deadline = Some(DeadlineMs::new(
+      anydb_base::now_ms().saturating_add(u64::try_from(rem.as_millis()).unwrap_or(u64::MAX)),
+    ));
     let lookup = match timeout(
       rem,
       race_cancel(
         abort,
-        pinned(|| self.auth.resolve_auth(&login_req, startup_budget, abort)),
+        pinned(|| self.auth.resolve_auth(&login_req, startup_deadline, abort)),
       ),
     )
     .await
@@ -217,7 +219,12 @@ where
     // The lease acquisition owns its own deadline and cancellation protocol:
     // wrapping it in an outer `timeout` would drop an in-flight acquisition
     // after it already reserved a slot, leaking one quota per cancelled login.
-    let guard = match pinned(|| self.auth.acquire_conn_lease(&lookup, startup_budget, abort)).await
+    let guard = match pinned(|| {
+      self
+        .auth
+        .acquire_conn_lease(&lookup, startup_deadline, abort)
+    })
+    .await
     {
       Ok(guard) => guard,
       Err(err) => {
@@ -701,20 +708,33 @@ where
 }
 
 /// Maps a login resolution failure to its PostgreSQL wire diagnostic.
-fn auth_error_diag(err: BaseError) -> PgDiag {
+fn auth_error_diag(err: TenantErr) -> PgDiag {
   match err {
-    BaseError::Catalog(_) => PgDiag::new(SQLSTATE_INVALID_CATALOG_NAME, "database does not exist"),
-    other => other.to_diag(),
+    TenantErr::NotFound => PgDiag::new(SQLSTATE_INVALID_CATALOG_NAME, "database does not exist"),
+    TenantErr::InvalidCredential | TenantErr::GateBlocked | TenantErr::PermissionDenied => {
+      PgDiag::new(
+        SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION,
+        "authentication failed",
+      )
+    }
+    TenantErr::QuotaExceeded => {
+      PgDiag::new(SQLSTATE_TOO_MANY_CONNECTIONS, "too many connections")
+    }
+    TenantErr::Timeout => startup_timeout_diag(),
+    TenantErr::Cancelled => PgDiag::new(SQLSTATE_ADMIN_SHUTDOWN, ADMIN_SHUTDOWN_MSG),
+    other => PgDiag::new(anydb_base::SQLSTATE_INTERNAL_ERROR, other.to_string()),
   }
 }
 
 /// Maps an admission failure to its PostgreSQL wire diagnostic.
-fn lease_error_diag(err: BaseError) -> PgDiag {
+fn lease_error_diag(err: TenantErr) -> PgDiag {
   match err {
-    BaseError::LimitExceeded(_) => {
+    TenantErr::QuotaExceeded => {
       PgDiag::new(SQLSTATE_TOO_MANY_CONNECTIONS, "too many connections")
     }
-    other => other.to_diag(),
+    TenantErr::Timeout => startup_timeout_diag(),
+    TenantErr::Cancelled => PgDiag::new(SQLSTATE_ADMIN_SHUTDOWN, ADMIN_SHUTDOWN_MSG),
+    other => PgDiag::new(anydb_base::SQLSTATE_INTERNAL_ERROR, other.to_string()),
   }
 }
 

@@ -2,35 +2,39 @@
 
 use core::{cell::RefCell, time::Duration};
 
-use anydb_spi_kv::KvStore;
+use anydb_base::DatabaseId;
 use anydb_pg_plpgsql::ParamMode;
-use anydb_pg_sysview::{AdvisoryRemote, DefaultAclMeta, PgSysViewProvider, SequenceState};
-use hio_sync::AbortToken;
+use anydb_pg_sysview::{AdvisoryRemote, DefaultAclMeta};
+use anydb_spi_kv::KvStore;
 
 use super::{prelude::*, *};
 use crate::{
-  engine::{EngineCtx, ObjAclKind, PendingKvStore},
-  pl_host::{SpiCache, SqlUdfEval, SqlUdfReq, UdfHook, build_udf_def},
-  sql::admin::AdminRowMap,
+  engine::{EngineCtx, ObjAclKind, PgRoleRecord},
+  pl_host::{UdfHook, build_udf_def},
+  static_rel::spi_to_base_sql_type,
   tier2::{execute_grantee_li, pl_ret_oid_cached},
 };
 
 impl<B: KvStore + Clone + 'static> BridgeCtx<'_, B> {
   pub fn sys_context(&self, now_ts: i64) -> SysContext {
-    let mut sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
-      self.auth.org_id,
-      self.auth.db_id,
-      self.auth.role_id,
-      self.auth.db_name.as_str(),
-      self.auth.org_name.as_str(),
-      self.auth.role_name.as_str(),
+    let org_id = OrgId::new(self.auth.tenant_id.get());
+    let role_id = RoleId::new(self.auth.principal_id.get());
+    let cap_mask = if self.auth.is_superuser || self.auth.is_system {
+      CapMask::from_raw(CAP_TENANT_ADMIN)
+    } else {
+      CapMask::from_raw(0)
+    };
+    let sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
+      org_id,
+      DatabaseId::new(self.auth.db_id.get()),
+      role_id,
+      self.auth.db_name.as_ref(),
+      self.auth.tenant_name.as_ref(),
+      self.auth.principal_name.as_ref(),
     )
-    .with_scope(self.auth.scope)
+    .with_cap_mask(cap_mask)
     .with_superuser(self.auth.is_superuser)
     .with_login_user(self.login_role_name);
-    if let Some(user_id) = self.auth.user_id {
-      sys_auth = sys_auth.with_user_id(user_id.get());
-    }
     let mut base = SysContext::new(sys_auth, now_ts, self.backend_pid);
     for (key, value) in self.guc {
       if let Some(entry) = base
@@ -52,7 +56,9 @@ impl<B: KvStore + Clone + 'static> BridgeCtx<'_, B> {
     });
     let usage = self
       .usage_snapshot
-      .get_or_init(|| build_usage_snapshot(self.engine, self.auth.org_id, self.auth.db_id))
+      .get_or_init(|| {
+        build_usage_snapshot(self.engine, org_id, DatabaseId::new(self.auth.db_id.get()))
+      })
       .clone();
     base
       .with_listening_channel_li(self.listening_channel_li.clone())
@@ -76,8 +82,8 @@ impl<B: KvStore + Clone + 'static> BridgeCtx<'_, B> {
   /// Builds the lease-store callback of the current statement.
   pub(crate) fn advisory_call(&self) -> <EngineCtx<B> as EngineHooks>::Advisory {
     self.engine.advisory_call(
-      self.auth.org_id,
-      self.auth.db_id,
+      OrgId::new(self.auth.tenant_id.get()),
+      DatabaseId::new(self.auth.db_id.get()),
       advisory_session_of(self.backend_pid),
       self.advisory_budget(),
     )
@@ -237,6 +243,8 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
   auth: &SessionIdentity,
   catalog: &EmbedCatalog,
 ) -> SnapshotSource {
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let role_id = RoleId::new(auth.principal_id.get());
   let dir = engine.catalog.dir.borrow();
   let schema_oids = SchemaOidMap::build(catalog);
   let schema_oid = |name: &str| schema_oids.oid_of(name);
@@ -246,30 +254,31 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
     .map(|table| (table.meta.table_id.get(), table.meta.pg_oid))
     .collect();
   let source = SnapshotSource::new(
-    auth.org_id,
+    org_id,
     catalog.db_li.clone(),
     catalog.schema_li.clone(),
     catalog.table_li.clone(),
     catalog.view_li.clone(),
     catalog.sequence_li.clone(),
   )
-  .with_catalog_epoch(engine.db_epoch(auth.org_id, auth.db_id));
+  .with_catalog_epoch(engine.db_epoch(org_id, DatabaseId::new(auth.db_id.get())));
   let role_member_li: Vec<(String, String)> = catalog
     .role_member_li
     .iter()
     .map(|(grant, member)| (grant.to_string(), member.to_string()))
     .collect();
   let mut source = source.with_role_member_li(role_member_li);
-  for view in dir.view_li(auth.org_id, auth.db_id) {
+  for view in dir.view_li(org_id, DatabaseId::new(auth.db_id.get())) {
     source = source.with_view_definition(view.meta.view_id, view.query_sql.clone());
   }
   let (ext_meta_li, avail_meta_li, ext_func_li, ext_installed_li) = {
     let reg = engine.plugin.reg.borrow();
-    let installed_li = engine
-      .plugin
-      .host
-      .installed_extension_li(&reg, auth.org_id, auth.db_id);
-    let owner_oid = u32::try_from(auth.role_id.get()).unwrap_or(10);
+    let installed_li =
+      engine
+        .plugin
+        .host
+        .installed_extension_li(&reg, org_id, DatabaseId::new(auth.db_id.get()));
+    let owner_oid = u32::try_from(role_id.get()).unwrap_or(10);
     let ext_meta_li: Vec<ExtensionMeta> = installed_li
       .iter()
       .map(|ext| {
@@ -304,7 +313,10 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
   // settings, so those columns stay empty; PL/pgSQL parameters keep
   // `has_default`, which is enough for the `pronargdefaults` count.
   let mut routine_li: Vec<RoutineMeta> = Vec::new();
-  for routine in engine.tier2.sql_function_li(auth.org_id, auth.db_id) {
+  for routine in engine
+    .tier2
+    .sql_function_li(org_id, DatabaseId::new(auth.db_id.get()))
+  {
     let sig_text = routine.sig_text();
     let namespace_oid = schema_oid(&routine.schema);
     let arg_ty_li = routine.pg_arg_oid_li();
@@ -321,10 +333,12 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
       all_arg_ty_li.clear();
       arg_mode_li.clear();
     }
-    let mut execute_li = execute_grantee_li(engine, auth.org_id, auth.db_id, &sig_text);
-    if let Some(owner) = engine
-      .tier2
-      .routine_owner_of(auth.org_id, auth.db_id, &sig_text)
+    let mut execute_li =
+      execute_grantee_li(engine, org_id, DatabaseId::new(auth.db_id.get()), &sig_text);
+    if let Some(owner) =
+      engine
+        .tier2
+        .routine_owner_of(org_id, DatabaseId::new(auth.db_id.get()), &sig_text)
       && !execute_li.contains(&owner)
     {
       execute_li.push(owner);
@@ -351,7 +365,10 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
       execute_grantee_li: execute_li,
     });
   }
-  for (sig, func) in engine.tier2.pl_function_entry_li(auth.org_id, auth.db_id) {
+  for (sig, func) in engine
+    .tier2
+    .pl_function_entry_li(org_id, DatabaseId::new(auth.db_id.get()))
+  {
     let namespace_oid = schema_oid(&sig.schema);
     let arg_ty_li = sig
       .arg_ty_li
@@ -376,10 +393,12 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
     let retset = matches!(func.ret, RetKind::SetOfScalar | RetKind::Table);
     let rettype = pl_ret_oid_cached(&engine.tier2, &func.source, func.ret);
     let sig_text = sig.sig_text();
-    let mut execute_li = execute_grantee_li(engine, auth.org_id, auth.db_id, &sig_text);
-    if let Some(owner) = engine
-      .tier2
-      .routine_owner_of(auth.org_id, auth.db_id, &sig_text)
+    let mut execute_li =
+      execute_grantee_li(engine, org_id, DatabaseId::new(auth.db_id.get()), &sig_text);
+    if let Some(owner) =
+      engine
+        .tier2
+        .routine_owner_of(org_id, DatabaseId::new(auth.db_id.get()), &sig_text)
       && !execute_li.contains(&owner)
     {
       execute_li.push(owner);
@@ -435,7 +454,11 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
       .find(|ext| ext.func_name_li.iter().any(|f| f == &func.name))
       .map_or("public", |ext| ext.schema.as_str());
     let namespace_oid = schema_oid(schema_name);
-    let arg_ty_li: Vec<u32> = func.arg_ty_li.iter().map(|t| OidMap::oid(*t).0).collect();
+    let arg_ty_li: Vec<u32> = func
+      .arg_ty_li
+      .iter()
+      .map(|t| OidMap::oid(spi_to_base_sql_type(*t)).0)
+      .collect();
     let volatile = match func.volatility {
       PluginVolatility::Immutable => 'i',
       PluginVolatility::Stable => 's',
@@ -460,7 +483,7 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
       arg_default_li: Vec::new(),
       narg_defaults: 0,
       config_li: Vec::new(),
-      rettype: OidMap::oid(func.ret_ty).0,
+      rettype: OidMap::oid(spi_to_base_sql_type(func.ret_ty)).0,
       kind: 'f',
       retset: func.returns_set(),
       volatile,
@@ -478,7 +501,11 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
   for table in &catalog.table_li {
     for (slot, route) in engine
       .tier2
-      .partition_child_li(auth.org_id, auth.db_id, table.meta.table_id)
+      .partition_child_li(
+        org_id,
+        DatabaseId::new(auth.db_id.get()),
+        table.meta.table_id,
+      )
       .iter()
       .enumerate()
     {
@@ -495,27 +522,28 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
   let activity_li = engine.cluster_activity_all_li();
   let replication_li = engine.cluster_replication_li();
   let mut org_name_map: HashMap<u64, String> = HashMap::new();
-  org_name_map.insert(auth.org_id.get(), auth.org_name.to_string());
-  for org_id in activity_li
+  org_name_map.insert(org_id.get(), auth.tenant_name.to_string());
+  for cid in activity_li
     .iter()
     .map(|row| row.org_id)
     .chain(replication_li.iter().map(|row| row.org_id))
   {
-    if let Some(name) = dir.org_name(org_id) {
+    if let Some(name) = dir.org_name(cid) {
       org_name_map
-        .entry(org_id.get())
+        .entry(cid.get())
         .or_insert_with(|| name.to_string());
     }
   }
-  // `has_*_privilege` reads explicit grants and object owners from the source,
-  // so every resident ACL and owner entry of the session database must be
-  // mirrored into it.
   {
     let acl = engine.catalog.acl.borrow();
     for table in &catalog.table_li {
-      for grant in acl.table_acl_grant_li(auth.org_id, auth.db_id, table.meta.table_id) {
+      for grant in acl.table_acl_grant_li(
+        org_id,
+        DatabaseId::new(auth.db_id.get()),
+        table.meta.table_id,
+      ) {
         source.push_table_acl_grant(
-          auth.db_id,
+          DatabaseId::new(auth.db_id.get()),
           table.meta.table_id,
           (
             grant.role_id,
@@ -527,8 +555,7 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
       }
     }
     for db in &catalog.db_li {
-      for grant in acl.obj_acl_grant_li(auth.org_id, db.db_id, ObjAclKind::Database, db.db_id.get())
-      {
+      for grant in acl.obj_acl_grant_li(org_id, db.db_id, ObjAclKind::Database, db.db_id.get()) {
         source.push_obj_acl_grant(
           db.db_id,
           ObjAclKind::Database.tag(),
@@ -542,11 +569,15 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
         );
       }
     }
-    for item in acl.db_obj_acl_li(auth.org_id, auth.db_id) {
-      source.mark_obj_acl_explicit(auth.db_id, item.kind.tag(), item.obj_id);
+    for item in acl.db_obj_acl_li(org_id, DatabaseId::new(auth.db_id.get())) {
+      source.mark_obj_acl_explicit(
+        DatabaseId::new(auth.db_id.get()),
+        item.kind.tag(),
+        item.obj_id,
+      );
       for grant in item.grant_li {
         source.push_obj_acl_grant(
-          auth.db_id,
+          DatabaseId::new(auth.db_id.get()),
           item.kind.tag(),
           item.obj_id,
           (
@@ -558,12 +589,17 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
         );
       }
     }
-    for item in acl.db_obj_owner_li(auth.org_id, auth.db_id) {
-      source.set_obj_owner(auth.db_id, item.kind.tag(), item.obj_id, item.owner_role_id);
+    for item in acl.db_obj_owner_li(org_id, DatabaseId::new(auth.db_id.get())) {
+      source.set_obj_owner(
+        DatabaseId::new(auth.db_id.get()),
+        item.kind.tag(),
+        item.obj_id,
+        item.owner_role_id,
+      );
     }
-    for item in acl.default_acl_entry_li(auth.org_id, auth.db_id) {
+    for item in acl.default_acl_entry_li(org_id, DatabaseId::new(auth.db_id.get())) {
       source.push_default_acl(
-        auth.db_id,
+        DatabaseId::new(auth.db_id.get()),
         DefaultAclMeta {
           owner_id: item.owner_id,
           schema_id: item.schema_id,
@@ -576,8 +612,14 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
   }
   source
     .with_enum_li(catalog.enum_li.clone())
-    .with_inherit_li_for(auth.db_id, inherit_li)
-    .with_role_li(catalog.role_li.clone())
+    .with_inherit_li_for(DatabaseId::new(auth.db_id.get()), inherit_li)
+    .with_role_li(
+      catalog
+        .role_li
+        .iter()
+        .map(PgRoleRecord::to_pg_role_meta)
+        .collect(),
+    )
     .with_trigger_li(catalog.trigger_li.clone())
     .with_publication_li(catalog.publication_li.clone())
     .with_subscription_li(catalog.subscription_li.clone())
@@ -634,156 +676,5 @@ pub(super) fn build_sql_udf_plugin_def<B: KvStore + Clone + 'static>(
   )
 }
 
-/// Inputs to construct a standalone system-function host without a bridge.
-pub(crate) struct PartSysHostReq<'a, B: KvStore + Clone + 'static> {
-  pub(crate) engine: &'a EngineCtx<B>,
-  pub(crate) auth: &'a SessionIdentity,
-  pub(crate) catalog: &'a EmbedCatalog,
-  pub(crate) sequence: &'a Rc<RefCell<SequenceState>>,
-  pub(crate) guc: &'a HashMap<String, String>,
-  /// Session sink of staged GUC writes, when a live statement owns the host.
-  pub(crate) guc_update_li: Option<GucUpdateLi>,
-  pub(crate) backend_pid: i32,
-  pub(crate) listening_channel_li: &'a [String],
-  /// Strength of the `LANGUAGE sql` routine registration, if any.
-  pub(crate) udf_eval: UdfHook<'a, B>,
-  /// Cancellation token of the statement owning this host, if any.
-  pub(crate) abort: Option<AbortToken>,
-  /// Preloaded control-plane rows inherited from an enclosing statement host.
-  pub(crate) admin_rows: Option<Rc<AdminRowMap>>,
-}
-
-/// Builds a system function host from explicit session inputs, without a `BridgeCtx`.
-///
-/// PL/pgSQL, trigger and check evaluation call this so `current_database()`,
-/// `pg_backend_pid()` and other session functions work without a live
-/// transaction bridge.
-pub(crate) fn build_sys_host_for_part<B: KvStore + Clone + 'static>(req: PartSysHostReq<'_, B>) -> Rc<PgHost> {
-  let PartSysHostReq {
-    engine,
-    auth,
-    catalog,
-    sequence,
-    guc,
-    guc_update_li,
-    backend_pid,
-    listening_channel_li,
-    udf_eval,
-    abort,
-    admin_rows,
-  } = req;
-  let source = build_snapshot_source(engine, auth, catalog);
-  let sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
-    auth.org_id,
-    auth.db_id,
-    auth.role_id,
-    auth.db_name.as_str(),
-    auth.org_name.as_str(),
-    auth.role_name.as_str(),
-  )
-  .with_scope(auth.scope)
-  .with_superuser(auth.is_superuser);
-  let mut sys_ctx = SysContext::new(sys_auth, now_sec(), backend_pid);
-  for (key, value) in guc {
-    if let Some(entry) = sys_ctx
-      .setting_li
-      .iter_mut()
-      .find(|(existing, _)| existing.eq_ignore_ascii_case(key))
-    {
-      entry.1 = value.clone();
-    } else {
-      sys_ctx.setting_li.push((key.clone(), value.clone()));
-    }
-  }
-  // The synchronous routine host has no executor to drive a parked advisory
-  // request, so it deliberately leaves the distributed facade unattached.
-  let mut sys_ctx = sys_ctx
-    .with_listening_channel_li(listening_channel_li.to_vec())
-    .with_usage(UsageSnapshot::default())
-    .with_sequence(Rc::clone(sequence));
-  if let Some(admin_rows) = admin_rows {
-    sys_ctx = sys_ctx.with_admin_row_map(admin_rows);
-  }
-  let sys_ctx = match &guc_update_li {
-    // `set_config` inside a synchronous routine body stages through the
-    // owning session exactly like executor-hosted calls.
-    Some(sink) => sys_ctx.with_guc_sink(Rc::clone(sink)),
-    None => sys_ctx,
-  };
-  let plugin_reg = build_plugin_reg_for_query(engine, auth.org_id, auth.db_id, udf_eval, guc);
-  let mut provider =
-    PgExecProvider::<PendingKvStore, UnavailableAdvisory, UnavailableRefill>::base(
-    PgSysViewProvider::new(sys_ctx, source),
-    UnavailableAdvisory,
-    UnavailableRefill,
-  )
-  .with_acl_strict(engine.db_acl_strict(auth.org_id, auth.db_id));
-  // Plugin `set_config` calls inside a synchronous routine body stage through
-  // the owning session exactly like executor-hosted calls.
-  provider.guc_update_li = guc_update_li.clone();
-  let mut host = SysEvalHost::new(provider).with_plugin_reg(plugin_reg);
-  if let Some(abort) = abort {
-    host = host.with_abort(abort);
-  }
-  Rc::new(host)
-}
-
-pub(super) fn build_sys_host_with_pl<B: KvStore + Clone + 'static>(
-  ctx: &BridgeCtx<'_, B>,
-  spi_cache: Option<Rc<RefCell<SpiCache<B>>>>,
-  admin_rows: Option<Rc<AdminRowMap>>,
-) -> Option<Rc<PgQueryHost<B>>> {
-  let catalog = ctx.catalog.clone()?;
-  let source = build_snapshot_source(ctx.engine, ctx.auth, catalog.as_ref());
-  let udf_eval = SqlUdfEval::new(SqlUdfReq {
-    engine: Rc::clone(&ctx.engine_rc),
-    auth: ctx.auth,
-    bypass_rls: ctx.bypass_rls,
-    catalog: Rc::clone(&catalog),
-    sequence: &ctx.sequence,
-    guc: ctx.guc,
-    guc_update_li: Some(Rc::clone(&ctx.guc_update_li)),
-    listening_channel_li: &ctx.listening_channel_li,
-    backend_pid: ctx.backend_pid,
-    now_micro: ctx.stmt_now_micro,
-    abort: Some(ctx.abort.clone()),
-    admin_rows: admin_rows.clone(),
-  });
-  let plugin_reg = build_plugin_reg_for_query(
-    ctx.engine,
-    ctx.auth.org_id,
-    ctx.auth.db_id,
-    UdfHook::Strong(&udf_eval),
-    ctx.guc,
-  );
-  let mut sys_ctx = ctx.sys_context(now_sec());
-  if let Some(admin_rows) = admin_rows {
-    sys_ctx = sys_ctx.with_admin_row_map(admin_rows);
-  }
-  let advisory_call = ctx.advisory_call();
-  let sequence_refill = ctx.sequence_refill();
-  let provider = PgQueryProvider::<B>::new(
-    PgSysViewProvider::new(sys_ctx, source),
-    Some(Rc::clone(&ctx.guc_update_li)),
-    spi_cache,
-    advisory_call,
-    sequence_refill,
-  )
-  .with_acl_strict(ctx.engine.db_acl_strict(ctx.auth.org_id, ctx.auth.db_id));
-  let host = SysEvalHost::new(provider)
-    .with_plugin_reg(plugin_reg)
-    .with_abort(ctx.abort.clone())
-    .with_effect(Rc::clone(&ctx.effect));
-  Some(Rc::new(host))
-}
-
-pub(super) fn build_sys_host_if_needed_with_pl<B: KvStore + Clone + 'static>(
-  ctx: &BridgeCtx<'_, B>,
-  plan: &PlanRef<'_>,
-  spi_cache: Option<Rc<RefCell<SpiCache<B>>>>,
-  admin_rows: Option<Rc<AdminRowMap>>,
-) -> Option<Rc<PgQueryHost<B>>> {
-  plan_needs_sys_host(plan)
-    .then(|| build_sys_host_with_pl(ctx, spi_cache, admin_rows))
-    .flatten()
-}
+pub(crate) use super::sys_host::{PartSysHostReq, build_sys_host_for_part};
+pub(super) use super::sys_host::build_sys_host_if_needed_with_pl;

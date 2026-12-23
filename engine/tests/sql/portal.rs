@@ -2,12 +2,11 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{Oid, OwnedDatum, SqlType, TimeoutBudget, TimeoutCeiling};
-use anydb_engine_spi::{PluginFuncDef, PluginHost};
-use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, auth::auth_lookup};
+use anydb_base::{Oid, TimeoutBudget, TimeoutCeiling};
+use anydb_pg_engine::{AnyDbConfig, AnyDbInstance, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus};
-use anydb_plugin_spi::{PgPlugin, PluginManifest, PluginSpec};
-use anydb_runtime::AnyDbConfig;
+use anydb_plugin_core::{PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginResult, PluginSpec};
+use anydb_spi_type::{OwnedDatum as SpiOwnedDatum, SqlType as SpiSqlType};
 use hio::{MockRuntime, Runtime};
 use hio_sync::AbortSource;
 
@@ -20,22 +19,22 @@ fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> 
 }
 
 fn spi_count_fn(
-  _args: &[OwnedDatum],
+  _args: &[SpiOwnedDatum],
   ctx: &mut dyn PluginHost,
-) -> anydb_engine_spi::Result<OwnedDatum> {
+) -> PluginResult<SpiOwnedDatum> {
   let out = ctx.exec_sql("SELECT count(*) FROM spi_items", true, 0)?;
   let val = out
     .row_li
     .first()
     .and_then(|row| row.value_li.first())
     .cloned()
-    .unwrap_or(OwnedDatum::Int8(0));
+    .unwrap_or(SpiOwnedDatum::Int8(0));
   let cnt = match val {
-    OwnedDatum::Int8(v) => v,
-    OwnedDatum::Int4(v) => i64::from(v),
+    SpiOwnedDatum::Int8(v) => v,
+    SpiOwnedDatum::Int4(v) => i64::from(v),
     _ => 0,
   };
-  Ok(OwnedDatum::Int8(cnt))
+  Ok(SpiOwnedDatum::Int8(cnt))
 }
 
 #[derive(Clone, Default)]
@@ -48,10 +47,10 @@ impl PgPlugin for PortalSpiPlugin {
       "1.0",
       "Portal SPI test plugin",
     ))
-    .with_func_li(vec![PluginFuncDef::scalar_fn(
+    .with_func_li(vec![PluginFuncDef::static_scalar(
       "portal_spi_cnt",
-      Vec::new(),
-      SqlType::Int8,
+      &[],
+      SpiSqlType::Int8,
       spi_count_fn,
     )])
   }

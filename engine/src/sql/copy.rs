@@ -9,6 +9,7 @@
 
 use core::cell::Cell;
 
+use anydb_base::DatabaseId;
 use anydb_exec::DataRow;
 use anydb_spi_kv::KvStore;
 use hio::try_spawn_local;
@@ -16,6 +17,7 @@ use hio_sync::AbortSource;
 
 use super::{prelude::*, *};
 use crate::{
+  engine::OrgId,
   pl_host::RoutineTrampoline,
   sql::{
     copy_stream::{CopyInDecoder, CopyInMailbox, CopyInStream},
@@ -233,7 +235,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let worker_mailbox = Rc::clone(&mailbox);
     let engine = Rc::clone(&self.engine);
     let auth = self.identity.auth.clone();
-    let login_role_name = self.identity.login_auth.role_name.to_string();
+    let login_role_name = self.identity.login_auth.principal_name.to_string();
     let bypass_rls = self.identity.bypass_rls;
     let explicit_txn = self.txn.explicit;
     let stmt_now_micro = self.env.stmt_now_micro;
@@ -250,8 +252,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let backend_pid = self.backend_pid();
     let listening_channel_li = self.engine.tier2.listening_channel_li(
       self.env.tier2_id,
-      self.identity.auth.org_id,
-      self.identity.auth.db_id,
+      OrgId::new(self.identity.auth.tenant_id.get()),
+      DatabaseId::new(self.identity.auth.db_id.get()),
     );
     let tier2_id = self.env.tier2_id;
     let time_zone = self.effective_time_zone();
@@ -266,6 +268,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         login_role_name: &login_role_name,
         bypass_rls,
         txn: Rc::clone(&txn_rc),
+        static_rel_txn: None,
         overlay_empty,
         explicit_txn,
         txn_start_ts,
@@ -382,7 +385,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .await?;
     if owns_txn {
       self
-        .copy_in_commit_owned(timeout, abort, done.gin_flushed)
+        .copy_in_commit_owned(timeout, abort, done.gin_flushed, payload.fence)
         .await?;
     }
     Ok(done.row_cnt)
@@ -456,6 +459,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     timeout: TimeoutBudget,
     abort: &AbortToken,
     gin_flushed: bool,
+    fence: SchemaFence,
   ) -> PgResult<()> {
     if self.txn.shared.is_some()
       && self.txn.after_trigger.borrow().has_pending_deferred()
@@ -481,7 +485,14 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let mut commit_ts = None;
     if !pristine {
       match pinned(|| self.commit_txn(txn_rc, timeout)).await {
-        Ok(outcome) => commit_ts = Some(outcome.commit_ts),
+        Ok(outcome) => {
+          commit_ts = Some(outcome.commit_ts);
+          if fence.table_id.get() > anydb_spi_type::TableId::STATIC_MAX {
+            self
+              .engine
+              .record_schema_fence_verified(&fence, Instant::now());
+          }
+        }
         Err(err) => {
           self.txn.shared = None;
           self.gin_discard();
@@ -500,8 +511,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       let committed = self.txn.notify_buf.commit();
       self.engine.tier2.deliver_from(
         backend_pid_u32(self.backend_pid()),
-        self.identity.auth.org_id,
-        self.identity.auth.db_id,
+        OrgId::new(self.identity.auth.tenant_id.get()),
+        DatabaseId::new(self.identity.auth.db_id.get()),
         &committed,
       );
     }
@@ -537,8 +548,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       let committed = self.txn.notify_buf.commit();
       self.engine.tier2.deliver_from(
         backend_pid_u32(self.backend_pid()),
-        self.identity.auth.org_id,
-        self.identity.auth.db_id,
+        OrgId::new(self.identity.auth.tenant_id.get()),
+        DatabaseId::new(self.identity.auth.db_id.get()),
         &committed,
       );
     }

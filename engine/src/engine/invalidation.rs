@@ -7,11 +7,14 @@
 //! caches serving a stale descriptor.
 
 use anydb_autoid::{AutoIdKey, AutoIdSlot};
-use anydb_base::{DatabaseId, EngineKind, OrgId, SchemaId, TableId, Tso, UserId};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, Tso, UserId};
 use anydb_catalog::{AUTOID_KIND_TXID, CatalogInvalidation, TableLockScope};
 use anydb_cdc::{CdcChange, InvalidationKey, WatchEvent, WatchPayload};
+use anydb_rel_sys::PrincipalRow;
 use anydb_spi_kv::KvStore;
-use anydb_org::{OrgInvalidation, OrgInvalidationTarget, UserRecord, parse_user_key};
+use anydb_spi_rel::{RelRow, SpiRowCodec, StaticTable};
+use anydb_spi_tenant::sys_table_id;
+use anydb_spi_type::{EngineId, RowCodec, RowRef, RowScratch};
 
 use super::{DEFAULT_SCHEMA_ID, EngineCtx};
 
@@ -30,14 +33,55 @@ pub struct UserRevoke {
 /// keep their r7e40 org-cache classification and never trigger session kills.
 /// A created or re-enabled user keeps its live sessions; only a disabled or
 /// deleted user row revokes them. A corrupt row stays on the revoking side.
+fn parse_principal_row_key(key: &[u8]) -> Option<(OrgId, UserId)> {
+  // Colocated row key layout: b's' || u8(8) || u64_be(tenant_id) || u64_be(table_id) || b'r' || ...
+  if key.len() < 19 || key[0] != b's' || key[1] != 8 {
+    return None;
+  }
+  let tenant_raw: [u8; 8] = key[2..10].try_into().ok()?;
+  let table_raw: [u8; 8] = key[10..18].try_into().ok()?;
+  let table_id = TableId::new(u64::from_be_bytes(table_raw));
+  if table_id.get() != sys_table_id::PRINCIPAL.get() || key[18] != b'r' {
+    return None;
+  }
+  let org_id = OrgId::new(u64::from_be_bytes(tenant_raw));
+  let tail = &key[19..];
+  if tail.len() >= 9 && tail[0] == 0x16 {
+    // OrdKey tagged integer handle if encoded with ordkey::u64
+    let mut bytes = [0u8; 8];
+    bytes.copy_from_slice(&tail[1..9]);
+    return Some((org_id, UserId::new(u64::from_be_bytes(bytes))));
+  }
+  if tail.len() >= 8 {
+    let bytes: [u8; 8] = tail[tail.len() - 8..].try_into().ok()?;
+    return Some((org_id, UserId::new(u64::from_be_bytes(bytes) ^ (1u64 << 63))));
+  }
+  None
+}
+
+fn decode_principal_revokes(raw: &[u8]) -> bool {
+  let mut scratch = RowScratch::new();
+  let Ok(decoded) = SpiRowCodec.decode_row(PrincipalRow::SCHEMA.col_li, raw, &[], &mut scratch) else {
+    return true;
+  };
+  let mut col_id_li = Vec::with_capacity(decoded.len());
+  let mut datum_li = Vec::with_capacity(decoded.len());
+  for (col_id, datum) in decoded.iter() {
+    col_id_li.push(col_id);
+    datum_li.push(datum);
+  }
+  let row_ref = RowRef::new(&col_id_li, &datum_li);
+  PrincipalRow::decode(&row_ref).map_or(true, |row| row.disabled || row.frozen)
+}
+
 #[must_use]
 pub(crate) fn user_revoke_li(change_li: &[CdcChange]) -> Vec<(UserRevoke, Tso)> {
   let mut out: Vec<(UserRevoke, Tso)> = Vec::new();
   for change in change_li {
-    if let Some((org_id, user_id)) = parse_user_key(&change.key) {
+    if let Some((org_id, user_id)) = parse_principal_row_key(&change.key) {
       let revokes = match change.value.as_deref() {
         None => true,
-        Some(raw) => UserRecord::decode(raw).map_or(true, |user| user.disabled),
+        Some(raw) => decode_principal_revokes(raw),
       };
       if !revokes {
         continue;
@@ -169,17 +213,6 @@ impl From<CatalogInvalidation> for RuntimeInvalidation {
   }
 }
 
-impl From<OrgInvalidation> for RuntimeInvalidation {
-  fn from(msg: OrgInvalidation) -> Self {
-    let key = match msg.target {
-      OrgInvalidationTarget::Org(org_id) => InvalidationKey::Org { org_id },
-      OrgInvalidationTarget::NameHash(name_hash) => InvalidationKey::OrgName { name_hash },
-      OrgInvalidationTarget::All => InvalidationKey::All,
-    };
-    Self::from_key(key, msg.commit_ts)
-  }
-}
-
 impl From<WatchEvent> for RuntimeInvalidation {
   fn from(event: WatchEvent) -> Self {
     match event.payload {
@@ -267,6 +300,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
           self.inval.db_state.borrow().keys().copied().collect();
         self.stop_all_subscription();
         self.clear_metadata(msg.new_epoch, ts);
+        self.inval.org_cache.borrow_mut().mark_all_tenant_meta_dirty();
         for (org_id, db_id) in db_li {
           self.schedule_subscription_reconcile(org_id, db_id);
         }
@@ -364,7 +398,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       InvalidationKey::Org { org_id } | InvalidationKey::OrgRevoked { org_id, .. } => {
         if matches!(
           msg.key,
-          InvalidationKey::OrgRevoked { engine, .. } if engine == EngineKind::Pg
+          InvalidationKey::OrgRevoked { engine, .. } if engine == EngineId::PG
         ) {
           self.record_org_revocation(org_id, ts);
         }
@@ -374,7 +408,13 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         // schema and database keys. Resident database descriptors stay until a
         // reload or `apply_org_dbs` replaces them.
         self.apply_catalog_invalidation(CatalogInvalidation::org(org_id.get()));
-        self.catalog.dir.borrow_mut().evict_org(org_id);
+        if matches!(msg.key, InvalidationKey::OrgRevoked { .. }) {
+          self.catalog.dir.borrow_mut().evict_org(org_id);
+        } else {
+          let mut dir = self.catalog.dir.borrow_mut();
+          dir.clear_org_dbs_loaded(org_id);
+          dir.evict_org_names(org_id);
+        }
         self.invalidate_sys_org_cache(org_id);
         self
           .catalog
@@ -397,12 +437,14 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         self.catalog.catalog_snap_cache.evict_org(org_id);
         self.trim_auxiliary_maps();
         self.clear_plan_cache();
-        self.invalidate_org_plane_li(OrgInvalidation::org(org_id, ts));
+        self.invalidate_sys_org_cache(org_id);
+        self.inval.org_cache.borrow_mut().mark_tenant_meta_dirty(org_id);
         self.cluster.lock_wake.signal();
         0
       }
-      InvalidationKey::OrgName { name_hash } => {
-        self.invalidate_org_plane_li(OrgInvalidation::name_hash(name_hash, ts));
+      InvalidationKey::OrgName { .. } => {
+        self.catalog.dir.borrow_mut().clear_all_org_names();
+        self.inval.org_cache.borrow_mut().mark_all_tenant_meta_dirty();
         0
       }
       InvalidationKey::AutoId {
@@ -502,7 +544,9 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     };
     // The separate user-revocation stream can overtake the ordered watch
     // stream, so only the watch copy proves the contiguous consumed progress.
-    if msg.user_revoke.is_none() {
+    // Self-emitted `NodeLease` heartbeats must not bump `applied_control_ts`
+    // or `heartbeat_node_lease` would chase its own commit TSO in a loop.
+    if msg.user_revoke.is_none() && !matches!(msg.key, InvalidationKey::NodeLease) {
       self.note_control_ts(ts);
       self.report_applied_control_ts();
     }
@@ -556,7 +600,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     self.catalog.kv.clear_table_lock_empty();
     self.catalog.txid_alloc_map.borrow_mut().prune_dead_weak();
     self.trim_auxiliary_maps();
-    self.invalidate_org_plane_li(OrgInvalidation::all(commit_ts));
+    let _ = commit_ts;
     self.clear_auto_id();
     self.clear_plan_cache();
     self.cluster.lock_wake.signal();

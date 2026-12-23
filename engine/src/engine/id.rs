@@ -10,6 +10,8 @@ use anydb_catalog::{AdvisoryKind, AdvisoryLockId, LockMode, LockReq};
 use anydb_pg_sysview::{
   AdvisoryCall, AdvisoryKey, AdvisoryOp, AdvisoryReply, Error as SysviewError, SequenceRefill,
 };
+use anydb_spi_type::EngineId;
+use anydb_store::Error as StoreError;
 use hio::Either;
 
 use super::*;
@@ -169,7 +171,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         // embedded, Infra and Local clients publish directly inside this helper.
         let (committed, generation) = self.publish_worker_snapshot(budget).await?;
         let Some(lease) = committed else {
-          return Err(Error::Store(Box::new(anydb_store::Error::Serialization(
+          return Err(Error::Store(Box::new(StoreError::Serialization(
             "snapshot registration lost",
           ))));
         };
@@ -179,7 +181,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
           && lease.oldest_active_start_ts != 0
           && lease.oldest_active_start_ts <= reg.start_ts)
         {
-          return Err(Error::Store(Box::new(anydb_store::Error::Serialization(
+          return Err(Error::Store(Box::new(StoreError::Serialization(
             "snapshot registration lost",
           ))));
         }
@@ -194,7 +196,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       .await?
       > reg.start_ts
     {
-      return Err(Error::Store(Box::new(anydb_store::Error::Serialization(
+      return Err(Error::Store(Box::new(StoreError::Serialization(
         "snapshot below GC safe point",
       ))));
     }
@@ -276,7 +278,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         DEFAULT_DDL_SHARD_CNT,
         self.applied_control_ts(),
       )?
-      .with_keyspace_slot(KeyspaceSlot::Engine(EngineKind::Pg))
+      .with_keyspace_slot(KeyspaceSlot::Engine(EngineId::PG))
       .with_meta_usage(self.runtime.meta_usage.clone())
       .with_sys_backend(self.store.sys_backend.clone())?
       .with_local_watermark(node_id, move |commit_ts| {
@@ -599,7 +601,7 @@ fn sequence_error(err: Error) -> SysviewError {
   match err {
     Error::Catalog(inner) => SysviewError::Catalog(*inner),
     Error::Kv(inner) => SysviewError::Backend {
-      sqlstate: anydb_cdc::kv_err_sqlstate(&inner),
+      sqlstate: anydb_spi_kv::kv_err_sqlstate(&inner),
       message: inner.to_string(),
     },
     Error::Store(inner) => SysviewError::Backend {

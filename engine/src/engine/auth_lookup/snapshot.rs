@@ -1,182 +1,291 @@
-//! Cached `_sys` org snapshots and role access validation.
+//! Cached tenant identity snapshot, membership closure and PG access rules.
 
-use core::mem::size_of;
+use core::mem::{size_of, size_of_val};
 
-use anydb_base::{DatabaseId, EngineKind, PgDiag, RoleId, RoleScope, Tso, UserId};
+use anydb_base::{DatabaseId, OrgId, PgDiag, RoleId, TimeoutCeiling, Tso};
 use anydb_catalog::DatabaseMeta;
-use anydb_org::{DbGrant, OrgMeta, OrgRole, RoleMember, UserRecord};
 use anydb_pg_err::{
   SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_PARAMETER_VALUE, SQLSTATE_UNDEFINED_OBJECT,
 };
 use anydb_pg_proto::pg_error;
+use anydb_pg_sysview::PgRoleMeta;
 use anydb_plan::resolve_role_member;
+use anydb_rel_sys::{PrincipalPgRow, PrincipalRow};
+use anydb_spi_tenant::CapMask;
+use anydb_tenant::{CAP_TENANT_ADMIN, TenantMeta};
 use hipstr::LocalHipStr;
-use ihash::{HashMap, HashSet, HashSetExt};
+use ihash::{HashMap, HashSet};
 
-use crate::engine::PUBLIC_ROLE_ID;
+use crate::engine::{PUBLIC_ROLE_ID, seed_oid};
 
-/// Cached `_sys` role and membership graph of one org.
+/// PostgreSQL-enriched principal role record loaded from R03 static tables
+/// (`principal`, `principal_pg`, `credential`, and `grant`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgRoleRecord {
+  /// Principal/role identifier.
+  pub role_id: RoleId,
+  /// Owning tenant identifier.
+  pub org_id: OrgId,
+  /// PostgreSQL catalog OID.
+  pub pg_oid: u32,
+  /// Role name unique within the tenant.
+  pub name: String,
+  /// `rolsuper` flag.
+  pub superuser: bool,
+  /// Unified control-plane capability bitmask.
+  pub cap_mask: CapMask,
+  /// Optional database restriction derived from dedicated grants.
+  pub allowed_db_id: Option<DatabaseId>,
+  /// `rolcanlogin` flag.
+  pub can_login: bool,
+  /// `rolcreatedb` flag.
+  pub can_create_db: bool,
+  /// `rolcreaterole` flag.
+  pub can_create_role: bool,
+  /// `rolbypassrls` flag.
+  pub bypass_rls: bool,
+  /// `rolreplication` flag.
+  pub can_replicate: bool,
+  /// `rolconnlimit` (`-1` inherits outer caps).
+  pub conn_limit: i32,
+  /// Password expiration timestamp in microseconds.
+  pub valid_until_us: Option<i64>,
+  /// Effective per-role timeout ceiling.
+  pub timeout_ceiling: TimeoutCeiling,
+  /// Administrative disable flag from `principal.disabled`.
+  pub disabled: bool,
+  /// Frozen account flag from `principal.frozen`.
+  pub frozen: bool,
+  /// Active SCRAM-SHA-256 verifier bytes if bound.
+  pub scram_verifier: Option<Vec<u8>>,
+  /// Creation timestamp (epoch ms).
+  pub created_ms: u64,
+  /// Last update timestamp (epoch ms).
+  pub updated_ms: u64,
+}
+
+impl PgRoleRecord {
+  /// Projects this record onto `anydb_pg_sysview`'s role metadata view.
+  #[must_use]
+  pub fn to_pg_role_meta(&self) -> PgRoleMeta {
+    PgRoleMeta {
+      role_id: self.role_id,
+      org_id: self.org_id,
+      pg_oid: self.pg_oid,
+      name: self.name.clone(),
+      superuser: self.superuser,
+      cap_mask: self.cap_mask,
+      allowed_db_id: self.allowed_db_id,
+      can_login: self.can_login,
+      can_create_db: self.can_create_db,
+      can_create_role: self.can_create_role,
+      bypass_rls: self.bypass_rls,
+      can_replicate: self.can_replicate,
+      conn_limit: self.conn_limit,
+      valid_until_us: self.valid_until_us,
+      timeout_ceiling: self.timeout_ceiling,
+    }
+  }
+
+  /// SCRAM-SHA-256 verifier bytes when present.
+  #[inline]
+  #[must_use]
+  pub fn scram_verifier(&self) -> Option<&[u8]> {
+    self.scram_verifier.as_deref()
+  }
+
+  /// Builds the `principal` static table row representing this role.
+  #[must_use]
+  pub fn to_principal_row(&self, now_ms: u64) -> PrincipalRow {
+    PrincipalRow {
+      principal_id: self.role_id.get(),
+      tenant_id: self.org_id.get(),
+      name: self.name.clone(),
+      kind: 1,
+      disabled: self.disabled,
+      frozen: self.frozen,
+      created_ms: if self.created_ms == 0 {
+        now_ms
+      } else {
+        self.created_ms
+      },
+      updated_ms: now_ms,
+    }
+  }
+
+  /// Builds the `principal_pg` extension row representing this role.
+  #[must_use]
+  pub fn to_principal_pg_row(&self) -> PrincipalPgRow {
+    PrincipalPgRow {
+      principal_id: self.role_id.get(),
+      tenant_id: self.org_id.get(),
+      pg_oid: if self.pg_oid != 0 {
+        self.pg_oid
+      } else {
+        seed_oid(&self.name)
+      },
+      can_login: self.can_login,
+      superuser: self.superuser,
+      can_create_db: self.can_create_db,
+      can_create_role: self.can_create_role,
+      bypass_rls: self.bypass_rls,
+      can_replicate: self.can_replicate,
+      conn_limit: self.conn_limit,
+      valid_until_us: self.valid_until_us,
+    }
+  }
+}
+
+/// Role membership edge (`role_id` granted to `member_id`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PgRoleMember {
+  /// Owning tenant identifier.
+  pub org_id: OrgId,
+  /// Granted role identifier.
+  pub role_id: RoleId,
+  /// Member principal identifier.
+  pub member_id: RoleId,
+  /// Grantor principal identifier.
+  pub grantor_id: RoleId,
+  /// Whether `WITH ADMIN OPTION` was granted.
+  pub admin_option: bool,
+}
+
+/// Explicit database connect grant loaded from `grant` (`resource_id != 0`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct PgDbGrant {
+  /// Owning tenant identifier.
+  pub org_id: OrgId,
+  /// Target database identifier.
+  pub db_id: DatabaseId,
+  /// Grantee role identifier.
+  pub role_id: RoleId,
+}
+
+/// Immutable tenant-wide `_sys` snapshot cached per worker core.
 ///
-/// Database descriptors are deliberately excluded so neither cold nor warm
-/// logins load or clone all `D` databases of an org; full database listing
-/// lives exclusively in [`EngineCtx::ensure_org_dbs_loaded`] for `pg_database`.
-#[derive(Debug)]
+/// The snapshot comes from one HLC snapshot timestamp across `tenant`,
+/// `principal`, `principal_pg`, `principal_member`, `grant`, and `credential`.
+#[derive(Debug, Clone)]
 pub(crate) struct OrgSnapshot {
-  /// Organization metadata row observed at `read_ts`.
-  pub org_meta: Option<OrgMeta>,
-  /// Single PD TSO snapshot timestamp at which this entry was loaded.
+  pub org_meta: Option<TenantMeta>,
   pub read_ts: Tso,
-  /// Live roles of the org.
-  pub role_li: Vec<OrgRole>,
-  /// Role membership edges of the org.
-  pub role_member_li: Vec<RoleMember>,
-  /// User master records of the org.
-  pub user_li: Vec<UserRecord>,
-  /// Database admission grants of the org.
-  pub grant_li: Vec<DbGrant>,
-  /// Position of each role id in `role_li` (first occurrence wins).
-  role_pos_by_id: HashMap<RoleId, usize>,
-  /// `Pg` membership adjacency; one BFS walk is `O(V + E)` without rebuilds.
-  pg_edge_map: HashMap<RoleId, Vec<RoleId>>,
-  /// `(granted, member)` name pairs of `Pg` roles, built once at load.
-  pg_pair_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)>,
-  /// Estimated resident byte size of this snapshot and its indices.
-  byte_cnt: usize,
+  pub role_li: Vec<PgRoleRecord>,
+  pub role_idx_map: HashMap<RoleId, usize>,
+  pub role_member_li: Vec<PgRoleMember>,
+  pub pg_edge_map: HashMap<RoleId, Vec<RoleId>>,
+  pub pg_pair_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)>,
+  pub grant_set: HashSet<(DatabaseId, RoleId)>,
+  pub approx_bytes: usize,
 }
 
 impl OrgSnapshot {
-  /// Builds one `_sys` role/membership snapshot and computes its byte footprint.
-  pub(super) fn from_sys(
-    org_meta: Option<OrgMeta>,
+  pub(crate) fn from_sys(
+    org_meta: Option<TenantMeta>,
     read_ts: Tso,
-    role_li: Vec<OrgRole>,
-    role_member_li: Vec<RoleMember>,
-    user_li: Vec<UserRecord>,
-    grant_li: Vec<DbGrant>,
+    role_li: Vec<PgRoleRecord>,
+    role_member_li: Vec<PgRoleMember>,
+    grant_li: Vec<PgDbGrant>,
   ) -> Self {
-    // Role IDs are local to an engine, even in a shared org snapshot.
-    let role_pos_by_id = role_li
-      .iter()
-      .enumerate()
-      .filter(|(_, role)| role.engine == EngineKind::Pg)
-      .map(|(index, role)| (role.role_id, index))
-      .collect();
-    let pg_edge_map = role_member_li.iter().fold(
-      HashMap::default(),
-      |mut map: HashMap<RoleId, Vec<RoleId>>, member| {
-        if member.engine == EngineKind::Pg {
-          map
-            .entry(member.member_id)
-            .or_default()
-            .push(member.role_id);
-        }
-        map
-      },
-    );
-    let mut name_by_id: HashMap<RoleId, LocalHipStr<'static>> = HashMap::default();
-    for role in role_li.iter().filter(|role| role.engine == EngineKind::Pg) {
-      name_by_id.insert(role.role_id, role.name.clone());
+    let mut role_idx_map = HashMap::default();
+    let mut pg_name_map: HashMap<RoleId, &str> = HashMap::default();
+    for (idx, role) in role_li.iter().enumerate() {
+      role_idx_map.insert(role.role_id, idx);
+      pg_name_map.insert(role.role_id, role.name.as_str());
     }
-    let pg_pair_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)> = role_member_li
-      .iter()
-      .filter(|edge| edge.engine == EngineKind::Pg)
-      .filter_map(|edge| {
-        Some((
-          name_by_id.get(&edge.role_id)?.clone(),
-          name_by_id.get(&edge.member_id)?.clone(),
-        ))
-      })
-      .collect();
-    let byte_cnt = snapshot_byte_cnt(
+    let mut pg_edge_map: HashMap<RoleId, Vec<RoleId>> = HashMap::default();
+    let mut pg_pair_li = Vec::with_capacity(role_member_li.len());
+    for member in &role_member_li {
+      pg_edge_map
+        .entry(member.member_id)
+        .or_default()
+        .push(member.role_id);
+      if let (Some(granted), Some(holder)) = (
+        pg_name_map.get(&member.role_id),
+        pg_name_map.get(&member.member_id),
+      ) {
+        pg_pair_li.push((LocalHipStr::from(*granted), LocalHipStr::from(*holder)));
+      }
+    }
+    drop(pg_name_map);
+    let mut grant_set = HashSet::default();
+    for grant in &grant_li {
+      grant_set.insert((grant.db_id, grant.role_id));
+    }
+    let approx_bytes = snapshot_approx_bytes(
       org_meta.as_ref(),
       &role_li,
       &role_member_li,
       &pg_pair_li,
-      &user_li,
       &grant_li,
     );
     Self {
       org_meta,
       read_ts,
       role_li,
+      role_idx_map,
       role_member_li,
-      user_li,
-      grant_li,
-      role_pos_by_id,
       pg_edge_map,
       pg_pair_li,
-      byte_cnt,
+      grant_set,
+      approx_bytes,
     }
   }
 
-  /// Finds one user master record by identifier.
-  pub(crate) fn user(&self, user_id: UserId) -> Option<&UserRecord> {
-    self.user_li.iter().find(|user| user.user_id == user_id)
-  }
-
-  /// Whether one database grant exists for one user.
-  pub(crate) fn has_grant(&self, db_id: DatabaseId, user_id: UserId) -> bool {
-    self
-      .grant_li
-      .iter()
-      .any(|grant| grant.db_id == db_id && grant.user_id == user_id)
-  }
-
-  /// Estimated resident byte footprint of this snapshot.
+  /// Weight charged to `OrgAuthCache`.
   #[inline]
-  pub(crate) fn byte_cnt(&self) -> usize {
-    self.byte_cnt
+  pub(crate) const fn approx_bytes(&self) -> usize {
+    self.approx_bytes
   }
 
-  /// Role of one id, resolved through the resident position index.
-  pub(crate) fn role_of(&self, role_id: RoleId) -> Option<&OrgRole> {
+  #[inline]
+  pub(crate) fn role_of(&self, role_id: RoleId) -> Option<&PgRoleRecord> {
     self
-      .role_pos_by_id
+      .role_idx_map
       .get(&role_id)
-      .and_then(|pos| self.role_li.get(*pos))
+      .and_then(|idx| self.role_li.get(*idx))
   }
 
-  /// `Pg` role of one id, resolved through the resident position index.
-  pub(crate) fn pg_role_of(&self, role_id: RoleId) -> Option<&OrgRole> {
-    self
-      .role_of(role_id)
-      .filter(|role| role.engine == EngineKind::Pg)
+  #[inline]
+  pub(crate) fn pg_role_of(&self, role_id: RoleId) -> Option<&PgRoleRecord> {
+    self.role_of(role_id)
+  }
+
+  #[inline]
+  pub(crate) fn has_grant(&self, db_id: DatabaseId, role_id: RoleId) -> bool {
+    self.grant_set.contains(&(db_id, role_id))
   }
 }
 
-/// Estimates resident bytes of one `_sys` role/membership snapshot.
-fn snapshot_byte_cnt(
-  org_meta: Option<&OrgMeta>,
-  role_li: &[OrgRole],
-  role_member_li: &[RoleMember],
+fn snapshot_approx_bytes(
+  org_meta: Option<&TenantMeta>,
+  role_li: &[PgRoleRecord],
+  role_member_li: &[PgRoleMember],
   pg_pair_li: &[(LocalHipStr<'static>, LocalHipStr<'static>)],
-  user_li: &[UserRecord],
-  grant_li: &[DbGrant],
+  grant_li: &[PgDbGrant],
 ) -> usize {
   let mut total = size_of::<OrgSnapshot>();
   if let Some(meta) = org_meta {
-    total += size_of::<OrgMeta>() + meta.name.len();
+    total += size_of::<TenantMeta>() + meta.name.len();
   }
   for role in role_li {
-    total += size_of::<OrgRole>()
+    total += size_of::<PgRoleRecord>()
       + role.name.len()
       + role.scram_verifier().map_or(0, <[u8]>::len)
       + size_of::<(RoleId, usize)>();
   }
-  total += role_member_li.len() * (size_of::<RoleMember>() + size_of::<RoleId>());
+  total += role_member_li.len() * (size_of::<PgRoleMember>() + size_of::<RoleId>());
   for (granted, member) in pg_pair_li {
     total +=
       size_of::<(LocalHipStr<'static>, LocalHipStr<'static>)>() + granted.len() + member.len();
   }
-  for user in user_li {
-    total += size_of::<UserRecord>() + user.name.len();
-  }
   total += size_of_val(grant_li);
   total
 }
+
 /// Rejection reason of a configured `ALTER ROLE ... SET role` target.
 pub(crate) enum StartupRoleReject<'a> {
-  /// The configured target role no longer exists in the org.
+  /// The configured target role no longer exists in the tenant.
   Missing(&'a str),
   /// The login role is no longer a member of the configured target role.
   NotGranted,
@@ -184,50 +293,34 @@ pub(crate) enum StartupRoleReject<'a> {
   DatabaseScope,
 }
 
-/// `(granted role, member role)` name pairs of one org snapshot.
+/// `(granted role, member role)` name pairs of one tenant snapshot.
 pub(crate) fn role_member_pair_li(
   snapshot: &OrgSnapshot,
 ) -> &[(LocalHipStr<'static>, LocalHipStr<'static>)] {
   &snapshot.pg_pair_li
 }
 
-/// Whether `role` may open `database` through ownership or membership.
+/// Whether `role` may open `database` through ownership, cap mask, grant, or membership.
 pub(crate) fn role_can_access_db(
-  role: &OrgRole,
+  role: &PgRoleRecord,
   database: &DatabaseMeta,
   snapshot: &OrgSnapshot,
   connect_role_set: &HashSet<RoleId>,
 ) -> bool {
-  // A login explicitly bound to a user record is admitted by the directory:
-  // a default user only into its dedicated database, and an ordinary user only
-  // into databases carrying an explicit grant. Schema and object privileges
-  // remain separate engine checks.
-  if let Some(user_id) = role.user_id {
-    let Some(user) = snapshot
-      .user(user_id)
-      .filter(|user| user.org_id == role.org_id)
-    else {
-      return false;
-    };
-    if user.disabled {
-      return false;
-    }
-    if let Some(dedicated) = user.dedicated_db_id {
-      return dedicated == database.db_id;
-    }
-    return snapshot.has_grant(database.db_id, user_id);
+  if role.disabled || role.frozen {
+    return false;
   }
-  if matches!(
-    role.scope,
-    RoleScope::ClusterSuperuser | RoleScope::OrgAdmin
-  ) || database.owner_role_id == role.role_id
+  if role.superuser
+    || (role.cap_mask.raw() & CAP_TENANT_ADMIN) != 0
+    || database.owner_role_id == role.role_id
     || role.allowed_db_id == Some(database.db_id)
     || connect_role_set.contains(&role.role_id)
     || connect_role_set.contains(&PUBLIC_ROLE_ID)
+    || snapshot.has_grant(database.db_id, role.role_id)
   {
     return true;
   }
-  let mut visited: HashSet<RoleId> = HashSet::new();
+  let mut visited: HashSet<RoleId> = HashSet::default();
   let mut queue = vec![role.role_id];
   visited.insert(role.role_id);
   while let Some(cur) = queue.pop() {
@@ -240,9 +333,12 @@ pub(crate) fn role_can_access_db(
       }
       if connect_role_set.contains(&next)
         || next == database.owner_role_id
-        || snapshot
-          .pg_role_of(next)
-          .is_some_and(|granted| granted.allowed_db_id == Some(database.db_id))
+        || snapshot.has_grant(database.db_id, next)
+        || snapshot.pg_role_of(next).is_some_and(|granted| {
+          granted.superuser
+            || (granted.cap_mask.raw() & CAP_TENANT_ADMIN) != 0
+            || granted.allowed_db_id == Some(database.db_id)
+        })
       {
         return true;
       }
@@ -254,7 +350,7 @@ pub(crate) fn role_can_access_db(
 
 /// Rechecks a configured startup role before a session may assume it.
 pub(crate) fn validate_startup_role<'a>(
-  login: &OrgRole,
+  login: &PgRoleRecord,
   db_id: DatabaseId,
   snapshot: &OrgSnapshot,
   target: Option<(RoleId, &'a str)>,
@@ -265,8 +361,8 @@ pub(crate) fn validate_startup_role<'a>(
   let role = snapshot
     .pg_role_of(target_id)
     .ok_or(StartupRoleReject::Missing(target_name))?;
-  if login.scope != RoleScope::ClusterSuperuser {
-    if role.scope == RoleScope::ClusterSuperuser {
+  if !login.superuser {
+    if role.superuser {
       return Err(StartupRoleReject::NotGranted);
     }
     if !resolve_role_member(
@@ -279,7 +375,7 @@ pub(crate) fn validate_startup_role<'a>(
   }
   if let Some(allowed) = role.allowed_db_id
     && allowed != db_id
-    && role.scope != RoleScope::ClusterSuperuser
+    && !role.superuser
   {
     return Err(StartupRoleReject::DatabaseScope);
   }

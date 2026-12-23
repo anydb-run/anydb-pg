@@ -11,7 +11,7 @@ use anydb_catalog::CatalogInvalidation;
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EngineCtx, instance::InvalidationRx};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use hio_chan::mpmc;
 use hio_exec::sleep;

@@ -9,10 +9,10 @@ use core::mem::take;
 use std::borrow::Cow;
 
 use anydb_base::{PgDiag, SqlType, tso_physical_ms};
-use anydb_engine_spi::SessionIdentity;
 use anydb_pg_proto::{
   FieldDescription, FormatCode, PgOutputVersion, PgResult, ReplHandlerSpi, ReplOutcome,
 };
+use anydb_spi_tenant::SessionIdentity;
 use hio_sync::AbortToken;
 
 use crate::{
@@ -473,7 +473,9 @@ impl<B: ReplBackend + 'static> ReplHandlerSpi for PgReplService<B> {
     if !session.can_replicate && !session.is_superuser {
       return Err(Box::new(PgDiag::from(Error::PermissionDenied)));
     }
-    if session.org_id != self.cfg.org_id || session.db_id != self.cfg.db_id {
+    if session.tenant_id.get() != self.cfg.org_id.get()
+      || session.db_id.get() != self.cfg.db_id.get()
+    {
       return Err(Box::new(PgDiag::from(Error::PermissionDenied)));
     }
     match parse(cmd).map_err(|err| Box::new(PgDiag::from(err)))? {

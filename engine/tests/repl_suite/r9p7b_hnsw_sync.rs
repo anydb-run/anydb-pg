@@ -1,5 +1,7 @@
 use std::io;
 
+use anydb_base::OrgId;
+
 use super::{
   copy_publisher::{CopyColumn, CopyPublisher, copy_initial_table, text_copy_frames},
   *,
@@ -90,7 +92,7 @@ async fn r9p7b_inbound_sink_syncs_hnsw_on_copy_incremental_and_failed_rollback()
         backend: engine.backend.clone(),
       },
       Rc::clone(engine.probe().dir),
-      org.org_id,
+      OrgId::new(org.tenant_id),
       database.db_id,
       Rc::clone(engine.probe().auto_id),
     )

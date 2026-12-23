@@ -3,12 +3,14 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling, tso_physical_ms};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling, tso_physical_ms};
 use anydb_catalog::MeshLockWake;
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID};
-use anydb_runtime::{AnyDbConfig, runtime::unique_node_id};
+use anydb_pg_engine::{
+  AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID,
+};
 use hio::MockRuntime;
+use support::unique_node_id;
 
 use crate::{
   ddl_error::run_err,
@@ -116,7 +118,12 @@ fn crashed_refresh_lease_expires_and_peer_takes_over() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .view_in(org.org_id, db.db_id, DEFAULT_SCHEMA_ID, "mv_lease")
+      .view_in(
+        OrgId::new(org.tenant_id),
+        db.db_id,
+        DEFAULT_SCHEMA_ID,
+        "mv_lease",
+      )
       .cloned()
       .ok_or("missing mv_lease")?;
     let view_id = u64::from(view.meta.view_id);
@@ -125,7 +132,13 @@ fn crashed_refresh_lease_expires_and_peer_takes_over() -> TestResult {
     let obj = engine
       .probe()
       .kv
-      .get_view(org.org_id, db.db_id, DEFAULT_SCHEMA_ID, view_id, budget)
+      .get_view(
+        OrgId::new(org.tenant_id),
+        db.db_id,
+        DEFAULT_SCHEMA_ID,
+        view_id,
+        budget,
+      )
       .await?
       .ok_or("missing persisted mv_lease row")?;
     let now_ms = tso_physical_ms(engine.probe().tso.tso().await?);
@@ -146,8 +159,10 @@ fn crashed_refresh_lease_expires_and_peer_takes_over() -> TestResult {
       unique_node_id()?,
       Rc::new(MeshLockWake::new()?),
     )?);
-    peer.mark_db_stale(org.org_id, db.db_id, 0, None);
-    peer.ensure_db_loaded(org.org_id, db.db_id, budget).await?;
+    peer.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
+    peer
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, budget)
+      .await?;
     let mut peer_session = EmbedSqlSession::new(Rc::clone(&peer), auth);
     let rejected = run_err(&mut peer_session, "REFRESH MATERIALIZED VIEW mv_lease").await?;
     assert_eq!(
@@ -171,7 +186,12 @@ fn crashed_refresh_lease_expires_and_peer_takes_over() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .view_in(org.org_id, db.db_id, DEFAULT_SCHEMA_ID, "mv_lease")
+      .view_in(
+        OrgId::new(org.tenant_id),
+        db.db_id,
+        DEFAULT_SCHEMA_ID,
+        "mv_lease",
+      )
       .cloned()
       .ok_or("missing refreshed mv_lease")?;
     assert!(after.refresh_fence.is_none());
@@ -218,9 +238,9 @@ fn standalone_refresh_does_not_wait_for_schema_barrier() -> TestResult {
     .await?;
 
     let peer = Rc::new(engine.clone_node(&cfg)?);
-    peer.mark_db_stale(org.org_id, db.db_id, 0, None);
+    peer.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
     peer
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await?;
     let mut peer_session = EmbedSqlSession::new(Rc::clone(&peer), auth);
     run(&mut peer_session, "REFRESH MATERIALIZED VIEW mv_standalone").await?;

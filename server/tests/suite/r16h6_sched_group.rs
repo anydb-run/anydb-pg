@@ -3,13 +3,13 @@
 use core::cell::Cell;
 use std::{rc::Rc, time::Duration};
 
-use anydb_engine_spi::SessionIdentity;
 use anydb_net::Shutdown;
 use anydb_pg_proto::{PROTOCOL_VERSION_3, PgResult};
 use anydb_pg_server::{
   Result, Server, SessionOpenSpi,
   cluster::{CancelListenerSpi, ClusterHookSpi, NotifyListenerSpi, WireCancel},
 };
+use anydb_spi_tenant::SessionIdentity;
 use hio::{
   rt::tuning::{DEFAULT_SHARE, SchedGroup, group_share, sched_group},
   spawn_local,

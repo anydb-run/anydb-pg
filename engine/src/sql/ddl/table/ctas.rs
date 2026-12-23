@@ -1,9 +1,11 @@
 //! `CREATE TABLE ... AS SELECT` column derivation.
 
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::CapMask;
 
 use super::super::{parse_table::ParsedTable, parse_util::collect_ident_list, prelude::*};
-use crate::sql::dml_host::require_persistable_column_type;
+use crate::{engine::OrgId, sql::dml_host::require_persistable_column_type};
 
 /// Parameters of one `CREATE TABLE ... AS SELECT` column derivation.
 pub(super) struct CtasParseReq<'a, 'ast, B: KvStore + Clone + 'static> {
@@ -49,7 +51,10 @@ pub(super) fn ctas_parsed_table<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .database_meta(auth.org_id, auth.db_id)
+    .database_meta(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+    )
     .cloned()
     .ok_or_else(|| {
       pg_error(
@@ -57,21 +62,32 @@ pub(super) fn ctas_parsed_table<B: KvStore + Clone + 'static>(
         format!("database \"{}\" does not exist", auth.db_name),
       )
     })?;
-  let catalog =
-    engine.build_catalog_snapshot(auth.org_id, auth.db_id, database, auth.role_id, temp_owner);
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let role_id = RoleId::new(auth.principal_id.get());
+  let catalog = engine.build_catalog_snapshot(
+    org_id,
+    DatabaseId::new(auth.db_id.get()),
+    database,
+    role_id,
+    temp_owner,
+  );
   let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
   let bind_ctx = BindContext::new(
-    auth.org_id,
-    auth.db_id,
-    auth.db_name.as_str(),
-    auth.role_name.as_str(),
+    org_id,
+    DatabaseId::new(auth.db_id.get()),
+    auth.db_name.as_ref(),
+    auth.principal_name.as_ref(),
   )
   .with_search_path(&path_ref_li);
   let role_ctx = RoleContext {
-    role_id: auth.role_id,
+    role_id,
     is_superuser: auth.is_superuser,
     bypass_rls: auth.is_superuser,
-    scope: auth.scope,
+    cap_mask: if auth.is_superuser {
+      CapMask::ALL
+    } else {
+      CapMask::from_raw(0)
+    },
   };
   let plan = bind_sql(&catalog, bind_ctx, role_ctx, query_sql).map_err(|err| err.to_diag())?;
   let explicit_li = collect_ident_list(arena, def.column_li);

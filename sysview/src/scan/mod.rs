@@ -15,14 +15,13 @@ use core::{
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, DatabaseId, IndexId, OidMap, OrgId, OwnedDatum, RoleId, RoleScope, SchemaId, SqlArray,
-  SqlType, TimeoutCeiling,
+  ColId, DatabaseId, IndexId, OidMap, OrgId, OwnedDatum, RoleId, SchemaId, SqlArray, SqlType,
+  TimeoutCeiling,
 };
 use anydb_catalog::{
   ConstraintKind, ConstraintMeta, EnumTypeMeta, FkAction, FkMatch, GeneratedKind, IndexKind,
   IndexMeta, TableMeta, oid_key,
 };
-use anydb_org::OrgRole;
 use anydb_plan::{SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta};
 use anydb_sql_ir::PolicyCommand;
 use hio_sync::Notify;
@@ -102,8 +101,6 @@ pub struct SysContext {
   pub listening_channel_li: Vec<String>,
   /// Derived-OID map cached for one catalog epoch.
   pub(crate) oid_cache: RefCell<Option<EpochOidMap>>,
-  /// Preloaded control-plane rows for `anydb.*` relations keyed by OID.
-  pub admin_row_map: Rc<HashMap<u32, Vec<Row>>>,
 }
 
 impl SysContext {
@@ -157,15 +154,7 @@ impl SysContext {
       role_member_li: Vec::new(),
       listening_channel_li: Vec::new(),
       oid_cache: RefCell::new(None),
-      admin_row_map: Rc::new(HashMap::default()),
     }
-  }
-
-  /// Attaches preloaded control-plane rows for `anydb.*` virtual tables.
-  #[must_use]
-  pub fn with_admin_row_map(mut self, admin_row_map: Rc<HashMap<u32, Vec<Row>>>) -> Self {
-    self.admin_row_map = admin_row_map;
-    self
   }
 
   /// Attaches the session sink that receives `set_config` writes.
@@ -227,33 +216,27 @@ impl SysContext {
   pub(crate) fn scope_li<S: MetaSource>(&self, source: &S) -> Vec<(OrgId, DatabaseId)> {
     let clamp = self.session.clamp();
     let mut scope_li = Vec::new();
-    match self.session.scope {
-      RoleScope::ClusterSuperuser => {
-        let mut org_index = 0;
-        while let Some(org) = source.org_at(org_index) {
-          let mut db_index = 0;
-          while let Some(db) = source.database_at(org, db_index) {
-            scope_li.push((org, db.db_id));
-            db_index += 1;
-          }
-          org_index += 1;
-        }
-      }
-      RoleScope::OrgAdmin => {
+    if self.session.is_superuser {
+      let mut org_index = 0;
+      while let Some(org) = source.org_at(org_index) {
         let mut db_index = 0;
-        while let Some(db) = source.database_at(self.session.org_id, db_index) {
-          scope_li.push((self.session.org_id, db.db_id));
+        while let Some(db) = source.database_at(org, db_index) {
+          scope_li.push((org, db.db_id));
           db_index += 1;
         }
-        if scope_li.is_empty() {
-          scope_li.push((self.session.org_id, self.session.db_id));
-        }
+        org_index += 1;
       }
-      RoleScope::DatabaseScoped => {
-        if clamp.admits(self.session.org_id, self.session.db_id) {
-          scope_li.push((self.session.org_id, self.session.db_id));
-        }
+    } else if self.session.cap_mask.raw() != 0 {
+      let mut db_index = 0;
+      while let Some(db) = source.database_at(self.session.org_id, db_index) {
+        scope_li.push((self.session.org_id, db.db_id));
+        db_index += 1;
       }
+      if scope_li.is_empty() {
+        scope_li.push((self.session.org_id, self.session.db_id));
+      }
+    } else if clamp.admits(self.session.org_id, self.session.db_id) {
+      scope_li.push((self.session.org_id, self.session.db_id));
     }
     scope_li
   }
@@ -499,8 +482,6 @@ enum State {
   InfoRoleGrant(Box<InfoRoleGrantCursor>),
   /// `pg_stat_database` enumeration, one row per visible database.
   StatDatabase { scope: usize },
-  /// Preloaded control-plane rows of an `anydb.*` relation are missing.
-  AdminRowsMissing(u32),
   /// Nothing to emit.
   Done,
 }

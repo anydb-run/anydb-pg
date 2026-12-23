@@ -4,11 +4,11 @@ use core::{cell::Cell, future::pending};
 use std::{borrow::Cow, cell::RefCell, rc::Rc};
 
 use anydb_base::{SqlType, TimeoutBudget};
-use anydb_engine_spi::SessionIdentity;
 use anydb_pg_proto::{
   FieldDescription, FormatCode, PgResult, ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi,
 };
 use anydb_pg_server::SessionOpenSpi;
+use anydb_spi_tenant::SessionIdentity;
 use hio_sync::AbortToken;
 
 use super::session::{MockSession, Probe};

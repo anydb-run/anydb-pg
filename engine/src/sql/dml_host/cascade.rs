@@ -11,18 +11,19 @@ use anydb_base::{
   ColId, LockStrength, LockWait, OwnedDatum, PgDiag, SqlType, TableId, TimeoutBudget,
 };
 use anydb_catalog::{FkAction, FkMatch, TableMeta};
-use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{
   DataRow, DeleteCfg, DeleteExec, PhysExec, ScalarExpr, UpdateCfg, UpdateExec, ValuesExec,
   cmp_datum,
 };
 use anydb_expr::EvalEffect;
 use anydb_index::{Handle, IndexEntry};
-use anydb_spi_kv::KvStore;
 use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR};
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_pg_sysview::{GucWrite, SequenceState};
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::SessionIdentity;
 use anydb_store::{SqlTxn, TableStore};
+use anydb_tuple::RowKeyAad;
 use hio_sync::{AbortToken, Mutex};
 use ihash::{HashMap, HashSet, HashSetExt};
 use ordkey::prefix_end;
@@ -429,11 +430,7 @@ async fn find_matching_child_rows<B: KvStore + Clone + 'static>(
       return Ok(Vec::new());
     };
     let val_li = leaf_store
-      .decode(
-        &raw,
-        &leaf_full,
-        anydb_tuple::RowKeyAad::new(txn.keyspace_id(), &key),
-      )
+      .decode(&raw, &leaf_full, RowKeyAad::new(txn.keyspace_id(), &key))
       .map_err(store_error_diag)?;
     return Ok(vec![(handle, val_li)]);
   }

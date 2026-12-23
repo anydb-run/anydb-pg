@@ -1,3 +1,4 @@
+use anydb_base::OrgId;
 use support::SimEngine;
 
 use super::*;
@@ -23,9 +24,9 @@ fn concurrent_serial_inserts_produce_disjoint_ids() -> TestResult {
       )
       .await?;
 
-      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_b.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
         .await?;
       for _ in 0..5 {
         exec(&mut sess_a, "INSERT INTO serial_t (node) VALUES ('a')").await?;
@@ -71,9 +72,9 @@ fn distributed_nextval_sequence_round_trip() -> TestResult {
         "4"
       );
 
-      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_b.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
         .await?;
       // The second node reserves its own disjoint window, so the exact
       // successor may skip values; it must still advance past the first node.
@@ -95,9 +96,9 @@ fn distributed_nextval_sequence_round_trip() -> TestResult {
         "50"
       );
 
-      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_b.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
         .await?;
       // Node A already reserved its own window past 50, so the next node
       // continues above it without ever reusing a value.
@@ -116,9 +117,9 @@ fn distributed_nextval_sequence_round_trip() -> TestResult {
       .await?;
       exec(&mut sess_a, "INSERT INTO seq_rows (v) VALUES ('a')").await?;
 
-      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_b.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
         .await?;
       exec(&mut sess_b, "INSERT INTO seq_rows (v) VALUES ('b')").await?;
       exec(&mut sess_a, "INSERT INTO seq_rows (v) VALUES ('c')").await?;
@@ -140,9 +141,9 @@ fn distributed_nextval_sequence_round_trip() -> TestResult {
       )
       .await?;
 
-      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_b.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
         .await?;
       assert_eq!(
         scalar(&exec(&mut sess_b, "SELECT nextval('seq_rows_id_seq'::regclass)").await?),
@@ -237,9 +238,9 @@ fn plpgsql_nextval_function_refills_across_nodes() -> TestResult {
       assert_eq!(scalar(&exec(&mut sess_a, "SELECT next_fn()").await?), "1");
       assert_eq!(scalar(&exec(&mut sess_a, "SELECT next_fn()").await?), "2");
 
-      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_b.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
         .await?;
       let from_b = scalar(&exec(&mut sess_b, "SELECT next_fn()").await?);
       let from_b_value = from_b.parse::<i64>()?;
@@ -358,9 +359,9 @@ fn alter_sequence_without_restart_never_rewinds_shared_watermark() -> TestResult
         scalar(&exec(&mut sess_a, "SELECT nextval('shared_seq'::regclass)").await?),
         "1"
       );
-      node_b.mark_db_stale(org.org_id, db.db_id, 0, None);
+      node_b.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
       node_b
-        .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
         .await?;
       let from_b = scalar(&exec(&mut sess_b, "SELECT nextval('shared_seq'::regclass)").await?)
         .parse::<i64>()?;

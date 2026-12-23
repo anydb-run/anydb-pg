@@ -2,7 +2,7 @@
 
 use core::{result::Result as StdResult, slice::from_ref, str::from_utf8};
 
-use anydb_base::{RawUsageDelta, TimeoutBudget};
+use anydb_base::{DatabaseId, RawUsageDelta, TimeoutBudget};
 use anydb_spi_kv::{KvErr, KvStore, KvTxn, LockMode, LockWaitPolicy};
 use log::warn;
 
@@ -11,7 +11,7 @@ use super::{
   decode_pending_ack, pending_ack_key, tso_physical_ms,
 };
 use crate::{
-  engine::SubscriptionSyncState,
+  engine::{OrgId, SubscriptionSyncState},
   sql::dml_host::{HnswUsageCtx, flush_hnsw, replay_hnsw_intent_li},
 };
 
@@ -288,10 +288,13 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
     usage_delta: RawUsageDelta,
     had_hnsw: bool,
   ) -> ReplResult<()> {
-    let trigger = self
-      .trigger_cfg
-      .as_ref()
-      .map(|cfg| (Rc::clone(&cfg.engine), cfg.auth.org_id, cfg.auth.db_id));
+    let trigger = self.trigger_cfg.as_ref().map(|cfg| {
+      (
+        Rc::clone(&cfg.engine),
+        OrgId::new(cfg.auth.tenant_id.get()),
+        DatabaseId::new(cfg.auth.db_id.get()),
+      )
+    });
     let Some((engine, org_id, db_id)) = trigger else {
       self.hnsw_pending.borrow_mut().clear();
       self.record_pending_usage(start_ts, usage_delta);
@@ -565,7 +568,7 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
   }
 
   /// Resolves one pending commit and reports whether recovery side effects ran.
-  async fn resolve_pending_with_sync_detail(
+  pub(super) async fn resolve_pending_with_sync_detail(
     &mut self,
     sync_raw: Option<&[u8]>,
   ) -> ReplResult<(PendingResolution, bool)> {
@@ -616,7 +619,12 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
         }
       };
       match probe_txn
-        .lock_keys(&[&sync_key], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+        .lock_keys(
+          &[&sync_key],
+          LockMode::Exclusive,
+          LockWaitPolicy::NoWait,
+          None,
+        )
         .await
       {
         Ok(()) => {}
@@ -702,9 +710,7 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
         }
         self.active_txn = None;
         self.pending_commit = None;
-        let applied = self
-          .settle_pending_commit_recovery_with(Some(true))
-          .await?;
+        let applied = self.settle_pending_commit_recovery_with(Some(true)).await?;
         if pending.persisted
           && let Err(err) = self.clear_pending_commit_row(&sync_key).await
         {
@@ -760,40 +766,12 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
     // the undetermined transaction identity is no longer needed.
     self.active_txn = None;
     self.pending_commit = None;
-    let applied = self
-      .settle_pending_commit_recovery_with(Some(true))
-      .await?;
+    let applied = self.settle_pending_commit_recovery_with(Some(true)).await?;
     if pending.persisted
       && let Err(err) = self.clear_pending_commit_row(&sync_key).await
     {
       warn!("failed to clear pending subscription commit row: {err}");
     }
     Ok((PendingResolution::Committed, applied))
-  }
-
-  /// Attempts to resolve a pending commit without trusting an in-memory lsn.
-  pub(super) async fn try_resolve_pending_commit(&mut self) -> ReplResult<PendingResolution> {
-    self
-      .try_resolve_pending_commit_detail()
-      .await
-      .map(|(resolution, _)| resolution)
-  }
-
-  /// Attempts to resolve a pending commit and reports whether recovery applied.
-  pub(super) async fn try_resolve_pending_commit_detail(
-    &mut self,
-  ) -> ReplResult<(PendingResolution, bool)> {
-    let Some(sync_key) = self.sync_key() else {
-      self.active_txn = None;
-      self.pending_commit = None;
-      return Ok((PendingResolution::Committed, false));
-    };
-    let raw = self
-      .leader_get_li(&[sync_key])
-      .await?
-      .into_iter()
-      .next()
-      .flatten();
-    self.resolve_pending_with_sync_detail(raw.as_deref()).await
   }
 }

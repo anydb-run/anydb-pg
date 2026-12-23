@@ -1,8 +1,10 @@
 //! DDL statement context, object-name resolution helpers and shared limits.
 
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 
 use super::{parse_util::node_name, prelude::*};
+use crate::engine::OrgId;
 
 /// Encoded `(start, end)` key range of one index scope.
 pub(super) type KeyPair = (Vec<u8>, Vec<u8>);
@@ -58,17 +60,25 @@ pub(super) fn resolve_create_schema<B: KvStore + Clone + 'static>(
     // Reserved system schemas can never host user-created objects.
     check_schema_name(schema_name)?;
     let schema = dir
-      .schema(auth.org_id, auth.db_id, schema_name)
+      .schema(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_name,
+      )
       .ok_or_else(|| PgDiag::new("3F000", format!("schema \"{schema_name}\" does not exist")))?;
     return Ok((schema.schema_id, name));
   }
   for entry in search_li {
     let candidate = if entry == "$user" {
-      auth.role_name.as_str()
+      auth.principal_name.as_ref()
     } else {
       entry.as_str()
     };
-    if let Some(schema) = dir.schema(auth.org_id, auth.db_id, candidate) {
+    if let Some(schema) = dir.schema(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      candidate,
+    ) {
       return Ok((schema.schema_id, name));
     }
   }
@@ -94,17 +104,24 @@ where
   let dir = engine.catalog.dir.borrow();
   if parts.len() >= 2 {
     let schema_name = parts.get(parts.len() - 2)?;
-    let schema = dir.schema(auth.org_id, auth.db_id, schema_name)?;
+    let schema = dir.schema(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_name,
+    )?;
     return exists(schema.schema_id, &name).then_some((schema.schema_id, name));
   }
   for entry in search_li {
     let candidate = if entry == "$user" {
-      auth.role_name.as_str()
+      auth.principal_name.as_ref()
     } else {
       entry.as_str()
     };
-    if let Some(schema) = dir.schema(auth.org_id, auth.db_id, candidate)
-      && exists(schema.schema_id, &name)
+    if let Some(schema) = dir.schema(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      candidate,
+    ) && exists(schema.schema_id, &name)
     {
       return Some((schema.schema_id, name));
     }
@@ -124,20 +141,36 @@ pub(super) fn enum_oid_of<B: KvStore + Clone + 'static>(
   let dir = engine.catalog.dir.borrow();
   if parts.len() >= 2 {
     let schema_name = parts.get(parts.len() - 2)?;
-    let schema = dir.schema(auth.org_id, auth.db_id, schema_name)?;
+    let schema = dir.schema(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_name,
+    )?;
     return dir
-      .enum_in(auth.org_id, auth.db_id, schema.schema_id, name)
+      .enum_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema.schema_id,
+        name,
+      )
       .map(|item| item.pg_oid);
   }
   for entry in search_li {
     let candidate = if entry == "$user" {
-      auth.role_name.as_str()
+      auth.principal_name.as_ref()
     } else {
       entry.as_str()
     };
-    if let Some(schema) = dir.schema(auth.org_id, auth.db_id, candidate)
-      && let Some(item) = dir.enum_in(auth.org_id, auth.db_id, schema.schema_id, name)
-    {
+    if let Some(schema) = dir.schema(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      candidate,
+    ) && let Some(item) = dir.enum_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema.schema_id,
+      name,
+    ) {
       return Some(item.pg_oid);
     }
   }

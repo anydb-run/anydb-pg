@@ -1,3 +1,4 @@
+use anydb_base::OrgId;
 use anydb_pg_repl::LsnTsoCodec;
 
 use super::*;
@@ -39,7 +40,7 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
     let mut sink = EmbedInboundSink::new(
       InboundSinkStorage { backend: engine.backend.clone() },
       Rc::clone(engine.probe().dir),
-      org.org_id,
+      OrgId::new(org.tenant_id),
       database.db_id,
       Rc::clone(engine.probe().auto_id),
     );
@@ -309,17 +310,17 @@ fn inbound_sink_applies_extension_scalars_and_arrays_text_and_binary_with_zero_e
     assert_eq!(cell_txt(&left[0], 0), "1");
 
     // 5) Outbound CDC stream with Origin::None must emit ZERO data frames for REPL_INBOUND_SOURCE writes!
-    let repl_backend = engine.repl_backend_with::<MockCdcFeed>(
-      org.org_id.get(),
+    let repl_backend = engine.repl_backend_with::<BackgroundCdcFeed>(
+      org.tenant_id,
       database.db_id.get(),
     );
-    let cfg = ReplConfig::new(org.org_id, database.db_id, "acme_db");
+    let cfg = ReplConfig::new(OrgId::new(org.tenant_id), database.db_id, "acme_db");
     let mut slot = SlotState::new("slot_loop_check", "pgoutput", LsnTsoCodec::commit_lsn(2));
     let now_ms = anydb_base::tso_physical_ms(repl_backend.current_tso().await?);
     slot.acquire(cfg.owner_id, now_ms, cfg.lease_ttl_ms)?;
     repl_backend
       .put(
-        &slot_key(org.org_id.get(), database.db_id.get(), "slot_loop_check"),
+        &slot_key(org.tenant_id, database.db_id.get(), "slot_loop_check"),
         &slot.encode()?,
       )
       .await?;
@@ -387,7 +388,7 @@ fn inbound_composite_pk_missing_or_null_part_is_a_hook_error() -> TestResult {
         backend: engine.backend.clone(),
       },
       Rc::clone(engine.probe().dir),
-      org.org_id,
+      OrgId::new(org.tenant_id),
       database.db_id,
       Rc::clone(engine.probe().auto_id),
     );
@@ -523,7 +524,7 @@ fn inbound_null_first_column_allocates_synthetic_row_handle() -> TestResult {
         backend: engine.backend.clone(),
       },
       Rc::clone(engine.probe().dir),
-      org.org_id,
+      OrgId::new(org.tenant_id),
       database.db_id,
       Rc::clone(engine.probe().auto_id),
     )

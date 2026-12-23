@@ -7,9 +7,8 @@ use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation, engine::seed_id,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation, engine::seed_id,
 };
-use anydb_runtime::AnyDbConfig;
 use auth::login;
 use execute::exec_all;
 use hio::MockRuntime;
@@ -36,7 +35,7 @@ async fn setup_recreated_site_db(
     .seed(org_name, "postgres", "admin", TimeoutCeiling::default())
     .await
     .map_err(|e| e.to_string())?;
-  let org_id = org.org_id;
+  let org_id = OrgId::new(org.tenant_id);
   let db_id = DatabaseId::new(seed_id(&format!("{}.db", org_id.get()), "site$0"));
 
   let initial = engine

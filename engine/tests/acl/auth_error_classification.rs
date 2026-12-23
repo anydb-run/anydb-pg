@@ -1,24 +1,15 @@
 //! Login must not report a failover-window storage failure as a bad password.
 
-use anydb_base::{DatabaseId, Error as BaseError, OrgId, TimeoutKind};
+use anydb_base::{DatabaseId, OrgId};
 use anydb_catalog::Error as CatalogError;
+use anydb_pg_engine::{Error as RuntimeError, auth::resolve_auth_error};
 use anydb_spi_kv::KvErr;
-use anydb_org::Error as OrgError;
-use anydb_pg_engine::auth::resolve_auth_error;
-use anydb_runtime::Error as RuntimeError;
+use anydb_spi_tenant::Error as TenantErr;
 
 type TestResult = Result<(), String>;
 
 #[test]
-fn missing_identity_maps_to_auth() {
-  assert!(matches!(
-    resolve_auth_error(RuntimeError::Org(Box::new(OrgError::UnknownOrg))),
-    BaseError::Auth
-  ));
-  assert!(matches!(
-    resolve_auth_error(RuntimeError::Org(Box::new(OrgError::RoleNotAuthorized))),
-    BaseError::Auth
-  ));
+fn missing_identity_maps_to_not_found() {
   assert!(matches!(
     resolve_auth_error(RuntimeError::Catalog(Box::new(
       CatalogError::DatabaseNotFound {
@@ -26,37 +17,26 @@ fn missing_identity_maps_to_auth() {
         db_id: DatabaseId::new(2),
       }
     ))),
-    BaseError::Auth
+    TenantErr::NotFound
   ));
 }
 
 #[test]
 fn transient_storage_failures_keep_their_semantics() -> TestResult {
-  let timeout = resolve_auth_error(RuntimeError::Org(Box::new(OrgError::Timeout(
-    TimeoutKind::Statement,
-  ))));
+  let timeout = resolve_auth_error(RuntimeError::Kv(Box::new(KvErr::LockTimeout)));
   assert!(
-    matches!(timeout, BaseError::Timeout(TimeoutKind::Statement)),
-    "an org read deadline must stay a timeout"
+    matches!(timeout, TenantErr::Timeout),
+    "a KV lock timeout must stay a timeout"
   );
   assert!(matches!(
-    resolve_auth_error(RuntimeError::Org(Box::new(OrgError::Canceled))),
-    BaseError::Canceled
-  ));
-  assert!(matches!(
-    resolve_auth_error(RuntimeError::Kv(Box::new(KvErr::LockTimeout))),
-    BaseError::Timeout(TimeoutKind::Lock)
+    resolve_auth_error(RuntimeError::Kv(Box::new(KvErr::Unavailable(
+      "unavailable".into()
+    )))),
+    TenantErr::Backend(_)
   ));
   assert!(matches!(
     resolve_auth_error(RuntimeError::Kv(Box::new(KvErr::Conflict))),
-    BaseError::Conflict
+    TenantErr::Backend(_)
   ));
-  assert!(
-    matches!(
-      resolve_auth_error(RuntimeError::Org(Box::new(OrgError::OrgNotResident))),
-      BaseError::Protocol(_)
-    ),
-    "a local cache miss is not an authentication failure"
-  );
   Ok(())
 }

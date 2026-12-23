@@ -11,7 +11,7 @@ use anydb_pg_engine::{
 use anydb_pg_proto::PgResult;
 use anydb_pg_server::notify::Notification;
 use anydb_plan::rls::{Cmd as RlsCmd, RlsExpr, RlsPolicy};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use anydb_sql_ir::PolicyCommand as PolicyCmd;
 use anydb_trigger::{Event as TriggerEvent, Level as TriggerLevel, Timing as TriggerTiming};
 use hio::MockRuntime;
@@ -33,6 +33,7 @@ fn plpgsql_do_and_routines_run() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
     let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let _engine = instance.engine_handle();
     let mut session = instance.session()?;
 
     let out = sql(
@@ -87,7 +88,7 @@ fn statement_trigger_fires_around_insert() -> TestResult {
         )
         .await,
     )?;
-    let org = engine.probe().dir.borrow().org("anydb").expect("org");
+    let org = engine.probe().dir.borrow().org("default").expect("org");
     let db = engine
       .probe()
       .dir
@@ -120,6 +121,7 @@ fn hash_partition_routes_a_key() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
     let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let _engine = instance.engine_handle();
     let mut session = instance.session()?;
     let out = sql(
       session
@@ -146,7 +148,7 @@ fn row_security_policies_gate_visibility() -> TestResult {
     let mut session = instance.session()?;
     sql(session.execute("CREATE TABLE secured (id int)").await)?;
 
-    let org = engine.probe().dir.borrow().org("anydb").expect("org");
+    let org = engine.probe().dir.borrow().org("default").expect("org");
     let db = engine
       .probe()
       .dir
@@ -250,7 +252,7 @@ fn statement_trigger_fires_once_per_timing() -> TestResult {
 
     let (table_id, meta) = {
       let dir = engine.probe().dir.borrow();
-      let org = dir.org("anydb").expect("org");
+      let org = dir.org("default").expect("org");
       let db = dir.database(org, "anydb").expect("database");
       let embed = dir.table(org, db, "counters").expect("counters");
       (embed.meta.table_id.get(), embed.meta.clone())
@@ -285,6 +287,7 @@ fn create_or_replace_and_drop_if_exists() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
     let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let _engine = instance.engine_handle();
     let mut session = instance.session()?;
 
     sql(
@@ -323,6 +326,7 @@ fn text_search_splits_arguments_at_top_level_commas() -> TestResult {
   let rt = rt()?;
   rt.block_on(async {
     let instance = support::new_instance(AnyDbConfig::default()).await?;
+    let _engine = instance.engine_handle();
     let mut session = instance.session()?;
 
     let out = sql(

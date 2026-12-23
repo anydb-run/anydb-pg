@@ -1,6 +1,6 @@
 //! Top-level DDL statement dispatch over the parsed AST.
 
-use anydb_base::EngineKind;
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 
 use super::{
@@ -18,7 +18,7 @@ use super::{
   },
   database_role::{
     exec_alter_database, exec_alter_role, exec_create_database, exec_create_role,
-    exec_drop_database, exec_drop_role, require_org_admin, require_superuser,
+    exec_drop_database, exec_drop_role, require_superuser, require_tenant_admin,
   },
   default_acl::{exec_alter_default_priv, validate_operator_class},
   drop::exec_drop,
@@ -38,7 +38,7 @@ use super::{
   table::exec_create_table,
   view::{CreateViewReq, RefreshMatViewReq, exec_create_view, exec_refresh_matview},
 };
-use crate::engine::{ObjAclKind, ObjAclTarget, TableAclGrant, TableAclUpdate};
+use crate::engine::{ObjAclKind, ObjAclTarget, OrgId, RoleId, TableAclGrant, TableAclUpdate};
 
 /// Attempts to execute a DDL statement directly from its parsed AST.
 ///
@@ -82,7 +82,11 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
       }
     }
     engine
-      .ensure_db_loaded(auth.org_id, auth.db_id, budget)
+      .ensure_db_loaded(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        budget,
+      )
       .await
       .map_err(store_diag)?;
     let Ok(parsed) = parse(sql) else {
@@ -112,7 +116,10 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
       .catalog
       .dir
       .borrow()
-      .table_li(auth.org_id, auth.db_id)
+      .table_li(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+      )
       .map(|(_, embed)| (embed.meta.table_id, embed.meta.table_version))
       .collect();
     let tag = match parsed.stmt(stmt_id) {
@@ -126,14 +133,12 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
           Some(String::from("CREATE ORG"))
         }
         CreateObject::Database(def) => {
-          require_org_admin(auth, "create database")?;
-          // `CREATEDB` is an explicit catalog privilege; an org administrator
-          // without the flag must not create databases.
+          require_tenant_admin(engine, auth, "create database", budget).await?;
           if !auth.is_superuser {
+            let org_id = OrgId::new(auth.tenant_id.get());
+            let role_id = RoleId::new(auth.principal_id.get());
             let creator = engine
-              .org_store()
-              .map_err(store_diag)?
-              .get_role(auth.org_id, EngineKind::Pg, auth.role_id, budget)
+              .get_role(org_id, role_id, budget)
               .await
               .map_err(store_diag)?;
             if !creator.is_some_and(|role| role.can_create_db) {
@@ -196,13 +201,22 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
             .catalog
             .dir
             .borrow()
-            .sequence_in(auth.org_id, auth.db_id, schema_id, &name)
+            .sequence_in(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              schema_id,
+              &name,
+            )
             .is_some();
           let live_exists = !exists_in_dir
             && pinned(|| {
               engine.catalog.kv.meta_object_exists_by_name(
                 MetaKind::Sequence,
-                (auth.org_id, auth.db_id, schema_id),
+                (
+                  OrgId::new(auth.tenant_id.get()),
+                  DatabaseId::new(auth.db_id.get()),
+                  schema_id,
+                ),
                 &name,
                 budget,
               )
@@ -220,9 +234,15 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
           }
           let option = sequence_option_from_spec(arena, &def.spec)?;
           let param = resolve_sequence_option(option, SequenceParam::create_default(), true)?;
-          let pg_oid = pinned(|| engine.alloc_nonzero_oid(auth.org_id, auth.db_id, budget))
-            .await
-            .map_err(store_diag)?;
+          let pg_oid = pinned(|| {
+            engine.alloc_nonzero_oid(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              budget,
+            )
+          })
+          .await
+          .map_err(store_diag)?;
           let entry = SequenceEntry {
             meta: SequenceMeta {
               pg_oid,
@@ -243,8 +263,8 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
           pinned(|| {
             catalog_store::persist_sequence_row(
               &engine.catalog.kv,
-              auth.org_id,
-              auth.db_id,
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
               &entry,
               budget,
             )
@@ -257,15 +277,15 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
               auth,
               ObjAclKind::Sequence,
               u64::from(pg_oid.get()),
-              auth.role_id,
+              RoleId::new(auth.principal_id.get()),
               budget,
             )
           })
           .await?;
           let def_seq_li = engine.catalog.acl.borrow().matching_default_grantee_li(
-            auth.org_id,
-            auth.db_id,
-            auth.role_id,
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            RoleId::new(auth.principal_id.get()),
             schema_id,
             1,
           );
@@ -276,12 +296,12 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
                 role_id,
                 bits,
                 grant_option_bits: 0,
-                grantor: auth.role_id,
+                grantor: RoleId::new(auth.principal_id.get()),
               })
               .collect();
             let target = ObjAclTarget {
-              org_id: auth.org_id,
-              db_id: auth.db_id,
+              org_id: OrgId::new(auth.tenant_id.get()),
+              db_id: DatabaseId::new(auth.db_id.get()),
               kind: ObjAclKind::Sequence,
               obj_id: u64::from(pg_oid.get()),
             };
@@ -304,7 +324,13 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
           }
           if param.start != 1 || param.increment != 1 {
             let (key, kind) = engine
-              .sequence_auto_key(auth.org_id, auth.db_id, schema_id, &name, pg_oid)
+              .sequence_auto_key(
+                OrgId::new(auth.tenant_id.get()),
+                DatabaseId::new(auth.db_id.get()),
+                schema_id,
+                &name,
+                pg_oid,
+              )
               .map_err(store_diag)?;
             engine
               .catalog
@@ -314,17 +340,21 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
               .map_err(store_diag)?;
           }
           engine.catalog.sequence.borrow_mut().invalidate_seq(
-            auth.org_id,
-            auth.db_id,
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
             schema_id,
             &name,
           );
-          engine
-            .catalog
-            .dir
-            .borrow_mut()
-            .insert_sequence(auth.org_id, auth.db_id, entry);
-          engine.bump_catalog_epoch(auth.org_id, auth.db_id, None);
+          engine.catalog.dir.borrow_mut().insert_sequence(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            entry,
+          );
+          engine.bump_catalog_epoch(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            None,
+          );
           Some(String::from("CREATE SEQUENCE"))
         }
         CreateObject::Policy(def) => {
@@ -520,7 +550,12 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
               .catalog
               .dir
               .borrow()
-              .view_in(auth.org_id, auth.db_id, schema_id, name)
+              .view_in(
+                OrgId::new(auth.tenant_id.get()),
+                DatabaseId::new(auth.db_id.get()),
+                schema_id,
+                name,
+              )
               .is_some()
           })
           .ok_or_else(|| {
@@ -568,7 +603,11 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
         version_snapshot_li
           .into_iter()
           .filter_map(|(table_id, planned_version)| {
-            match dir.table_by_id(auth.org_id, auth.db_id, table_id) {
+            match dir.table_by_id(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              table_id,
+            ) {
               Some(embed) if embed.meta.table_version != planned_version => {
                 Some((table_id, Some(embed.meta.clone())))
               }

@@ -1,6 +1,9 @@
 //! Prepared statement parsing and plan cache binding.
 
+use anydb_base::DatabaseId;
+
 use super::{super::plan_cache::param_type_li_from_oid_li, *};
+use crate::engine::OrgId;
 
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   pub(super) async fn parse_inner(
@@ -30,7 +33,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let needs_cluster_view = Self::needs_cluster_view(text);
     self
       .engine
-      .ensure_db_loaded(self.identity.auth.org_id, self.identity.auth.db_id, timeout)
+      .ensure_db_loaded(
+        OrgId::new(self.identity.auth.tenant_id.get()),
+        DatabaseId::new(self.identity.auth.db_id.get()),
+        timeout,
+      )
       .await
       .map_err(store_diag)?;
     let normalized = normalize_sql(text);
@@ -92,31 +99,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         )
       })
     });
-    if let Some(parsed) = parsed_stmt.as_ref()
-      && let Some(&stmt_id) = parsed.stmt_li.first()
-      && let Some(desc) = self.describe_admin_stmt(parsed, stmt_id)?
-    {
-      let inferred = Rc::new(desc.param_oid_li);
-      let tymod_li = Rc::new(vec![-1; desc.col_ty_li.len()]);
-      let slot = Prepared {
-        trimmed_sql: Rc::from(text),
-        can_fast_exec: false,
-        from_sql: false,
-        needs_cluster_view,
-        param_oid_li: merge_param_oid_li(param_oid_li, &inferred),
-        cache_param_type_li: Vec::new(),
-        col_name_li: Rc::new(desc.col_name_li),
-        col_ty_li: Rc::new(desc.col_ty_li),
-        col_tymod_li: tymod_li,
-        cached_plan: None,
-      };
-      if let Some(existing) = self.plan.prepared.get_mut(name) {
-        *existing = slot;
-      } else {
-        self.plan.prepared.insert(name.to_owned(), slot);
-      }
-      return Ok(());
-    }
+    let _ = needs_cluster_view;
     let mut catalog = self.catalog_snapshot(timeout).await?;
     if let Some(desc) = self.pl_select_describe(text) {
       self.store_pl_select_prepared(name, text, needs_cluster_view, param_oid_li, desc);

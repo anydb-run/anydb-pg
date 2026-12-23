@@ -11,7 +11,7 @@ use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_pg_repl::SlotState;
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -67,7 +67,7 @@ fn refresh_cluster_view_rejects_malformed_slot_key() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let org_id = org.org_id.get();
+    let org_id = org.tenant_id;
     let db_id = db.db_id.get();
     let mut auth = auth_lookup(org, db, role).identity.clone();
     auth.is_superuser = true;
@@ -153,7 +153,7 @@ fn refresh_cluster_view_rejects_corrupt_slot_state() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let org_id = org.org_id.get();
+    let org_id = org.tenant_id;
     let db_id = db.db_id.get();
     let mut auth = auth_lookup(org, db, role).identity.clone();
     auth.is_superuser = true;

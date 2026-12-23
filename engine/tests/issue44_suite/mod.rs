@@ -8,13 +8,15 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{Oid, RoleScope, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{Oid, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{
+  AnyDbConfig, EmbedSqlSession, EngineCtx, PgRoleRecord, auth::auth_lookup,
+};
 use anydb_pg_proto::{
   AuthLookup, BindReq, CopyOutStep, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus,
 };
-use anydb_runtime::AnyDbConfig;
+use anydb_tenant::TenantMeta;
 use encoded::{diag, run_row_li as run_rows};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -31,9 +33,9 @@ async fn new_seeded_engine() -> Result<
   (
     Rc<EngineCtx<ScopedMemKvStore>>,
     AuthLookup,
-    anydb_org::OrgMeta,
+    TenantMeta,
     anydb_catalog::DatabaseMeta,
-    anydb_org::OrgRole,
+    PgRoleRecord,
   ),
   Box<dyn error::Error>,
 > {

@@ -9,8 +9,8 @@ use anydb_exec::{
   InsertExec, MergeExec, PhysExec, Predicate, ReturningSpec, ScalarExpr, UpdateExec, ValuesExec,
   deferred_auto_id,
 };
-use anydb_spi_kv::KvStore;
 use anydb_plan::ir::CopyFormat;
+use anydb_spi_kv::KvStore;
 use ihash::HashMap;
 
 use super::*;
@@ -23,11 +23,9 @@ use crate::{
       host::EmbedDmlHost,
       mutate::{run_delete, run_merge, run_update},
     },
-    exec_bridge::{
-      PgQueryProvider, check_admin_privilege, check_billing_privilege, exec_query_tracker,
-      exec_spill_dir,
-    },
+    exec_bridge::{PgQueryProvider, check_billing_privilege, exec_query_tracker, exec_spill_dir},
   },
+  static_rel::try_run_static_dml,
 };
 
 /// Header of one `COPY TO STDOUT` stream.
@@ -94,19 +92,19 @@ impl<B: KvStore + Clone + 'static> Default for DmlOut<B> {
 
 /// Mutable execution inputs of one DML or `COPY` plan node.
 #[derive(Clone)]
-pub(super) struct DmlExecCtx<'a, B: KvStore + Clone + 'static> {
-  pub(super) bridge: &'a BridgeCtx<'a, B>,
-  pub(super) plan: &'a PlanIr,
+pub(crate) struct DmlExecCtx<'a, B: KvStore + Clone + 'static> {
+  pub(crate) bridge: &'a BridgeCtx<'a, B>,
+  pub(crate) plan: &'a PlanIr,
   /// Shared handle of `plan`, so operators bind expressions without cloning
   /// the whole [`PlanIr`] per statement.
-  pub(super) plan_rc: &'a Rc<PlanIr>,
-  pub(super) plan_ref: &'a PlanRef<'a>,
+  pub(crate) plan_rc: &'a Rc<PlanIr>,
+  pub(crate) plan_ref: &'a PlanRef<'a>,
   /// Plan node of the DML statement being executed (top-level or CTE).
-  pub(super) root: PlanId,
-  pub(super) slot: &'a SlotValue,
-  pub(super) sys_host: Option<Rc<PgQueryHost<B>>>,
-  pub(super) param_li: &'a [OwnedDatum],
-  pub(super) cte_state: &'a CteStateMap,
+  pub(crate) root: PlanId,
+  pub(crate) slot: &'a SlotValue,
+  pub(crate) sys_host: Option<Rc<PgQueryHost<B>>>,
+  pub(crate) param_li: &'a [OwnedDatum],
+  pub(crate) cte_state: &'a CteStateMap,
 }
 
 /// Output of one DML or `COPY` execution.
@@ -195,7 +193,6 @@ async fn run_dml_inner<B: KvStore + Clone + 'static>(
   let plan: &PlanIr = plan_rc.as_ref();
   if root == plan.root() {
     check_billing_privilege(plan, bridge.auth)?;
-    check_admin_privilege(plan, bridge.auth)?;
     super::super::exec_bridge::check_plan_table_priv_with_transition(
       bridge.engine,
       bridge.auth,
@@ -207,6 +204,38 @@ async fn run_dml_inner<B: KvStore + Clone + 'static>(
   let Some(node) = plan.node(root).cloned() else {
     return Err(internal("plan node is missing"));
   };
+  let mut local_cte = cte_state.clone();
+  if root == plan.root() {
+    for &(cte_plan, _) in &plan.dml_cte_li {
+      if cte_plan == root {
+        continue;
+      }
+      let out = pinned(|| run_dml_cte(bridge, plan_rc, cte_plan, param_li, &local_cte)).await?;
+      local_cte.insert(cte_plan, Rc::new(RefCell::new(Some(out.row_li))));
+    }
+  }
+  let plan_ref = PlanIr::as_ref(plan);
+  let slot = SlotValue {
+    param_li: param_li.to_vec(),
+    effect: Some(Rc::clone(&bridge.effect)),
+    ..SlotValue::default()
+  };
+  let (sys_host, _spi_cache, _static_scans) =
+    pinned(|| prepare_exec_host(bridge, &plan_ref, param_li)).await?;
+  let ctx = DmlExecCtx {
+    bridge,
+    plan,
+    plan_rc,
+    plan_ref: &plan_ref,
+    root,
+    slot: &slot,
+    sys_host,
+    param_li,
+    cte_state: &local_cte,
+  };
+  if let Some(out) = pinned(|| try_run_static_dml(&ctx, &node)).await? {
+    return Ok(out);
+  }
   // Every executed target table, including a data-modifying CTE target, pins
   // its descriptor version so a concurrent online DDL rejects the commit.
   if let Some(table_id) = dml_target_table_id(&node) {
@@ -224,34 +253,6 @@ async fn run_dml_inner<B: KvStore + Clone + 'static>(
     let mut txn = bridge.txn.lock().await;
     txn.set_schema_fence(SchemaFence::from_meta(&table));
   }
-  let mut local_cte = cte_state.clone();
-  if root == plan.root() {
-    for &(cte_plan, _) in &plan.dml_cte_li {
-      if cte_plan == root {
-        continue;
-      }
-      let out = pinned(|| run_dml_cte(bridge, plan_rc, cte_plan, param_li, &local_cte)).await?;
-      local_cte.insert(cte_plan, Rc::new(RefCell::new(Some(out.row_li))));
-    }
-  }
-  let plan_ref = PlanIr::as_ref(plan);
-  let slot = SlotValue {
-    param_li: param_li.to_vec(),
-    effect: Some(Rc::clone(&bridge.effect)),
-    ..SlotValue::default()
-  };
-  let (sys_host, _spi_cache) = pinned(|| prepare_exec_host(bridge, &plan_ref)).await?;
-  let ctx = DmlExecCtx {
-    bridge,
-    plan,
-    plan_rc,
-    plan_ref: &plan_ref,
-    root,
-    slot: &slot,
-    sys_host,
-    param_li,
-    cte_state: &local_cte,
-  };
   match node {
     PlanNode::Insert(insert) => pinned(|| run_insert(ctx, &insert, defer_autoid)).await,
     PlanNode::Update(update) => pinned(|| run_update(ctx, &update)).await,

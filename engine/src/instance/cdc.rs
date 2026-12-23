@@ -8,10 +8,7 @@
 use core::result::Result as CoreResult;
 use std::rc::Rc;
 
-use anydb_admin_core::{
-  KvAdminPlane, SYS_ADMIN_ACCOUNT_FROZEN, SYS_ADMIN_USAGE_PUB, key::parse_frozen_key,
-};
-use anydb_base::{KeyspaceSlot, OrgId, Tso};
+use anydb_base::{DatabaseId, OrgId, Tso};
 use anydb_catalog::{
   CatalogInvalidation, SYS_AUTOID, SYS_NODE_LEASE, SYS_NOTIFY_LOG, SYS_STATS,
   decode_table_lock_guard_mask, parse_table_lock_guard_key, parse_table_lock_holder_key,
@@ -20,18 +17,22 @@ use anydb_catalog::{
 use anydb_cdc::{
   CdcChange, CdcChangeBatch, DEFAULT_PENDING_CAP, InvalidationKey, PipelineCfg, WatchRouter,
 };
-use anydb_spi_kv::KvStore;
-use anydb_org::{ORG_TABLE_END, SYS_ORG};
-use anydb_runtime::{
-  Error, Result, RuntimeCdcFeed,
-  runtime::{CdcFeedSpi, CdcOpen, sys_meta_cfg},
-};
+use anydb_rel_sys::PrincipalRow;
+use anydb_spi_kv::{CdcEvent, CdcOp, KvStore};
+use anydb_spi_rel::{RelRow, SpiRowCodec, StaticTable};
+use anydb_spi_sql::ChangeOp;
+use anydb_spi_tenant::sys_table_id;
+use anydb_spi_type::{KeyspaceSlot, RowCodec, RowRef, RowScratch, TableId};
 use hio::{Either, rt::PlatWake, select, yield_now};
 use hio_chan::{MAsyncRx, mpmc};
 use hio_sync::Notify;
 
 use super::AnyDbInstance;
-use crate::engine::{EngineCtx, RuntimeInvalidation};
+use crate::{
+  Error, Result,
+  cdc_feed::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed, sys_meta_cfg},
+  engine::{EngineCtx, RuntimeInvalidation},
+};
 
 /// Poll each physical keyspace once, with independent replay checkpoints.
 pub(super) struct CatalogFeed<S: CdcFeedSpi> {
@@ -53,7 +54,7 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
   }
 
   pub(super) async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
-    let (batch, ts) = if let Some(sys) = &mut self.sys {
+    if let Some(sys) = &mut self.sys {
       // A busy data feed must not starve access revocations.
       self.sys_first = !self.sys_first;
       let (left, right) = if self.sys_first {
@@ -62,16 +63,62 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
         ((&mut self.pg, &mut self.pg_ts), (sys, &mut self.sys_ts))
       };
       match select(left.0.next(), right.0.next()).await {
-        Either::Left(batch) => (batch?, left.1),
-        Either::Right(batch) => (batch?, right.1),
+        Either::Left(batch) => {
+          let batch = batch?;
+          *left.1 = batch
+            .as_ref()
+            .map_or(*left.1, |b| (*left.1).max(b.resolved_ts));
+          if batch.as_ref().is_some_and(CdcChangeBatch::is_empty) {
+            for _ in 0..8 {
+              match select(right.0.next(), yield_now()).await {
+                Either::Left(other) => {
+                  let other = other?;
+                  *right.1 = other
+                    .as_ref()
+                    .map_or(*right.1, |b| (*right.1).max(b.resolved_ts));
+                  if other.is_some() {
+                    return Ok(other);
+                  }
+                  break;
+                }
+                Either::Right(()) => {}
+              }
+            }
+          }
+          Ok(batch)
+        }
+        Either::Right(batch) => {
+          let batch = batch?;
+          *right.1 = batch
+            .as_ref()
+            .map_or(*right.1, |b| (*right.1).max(b.resolved_ts));
+          if batch.as_ref().is_some_and(CdcChangeBatch::is_empty) {
+            for _ in 0..8 {
+              match select(left.0.next(), yield_now()).await {
+                Either::Left(other) => {
+                  let other = other?;
+                  *left.1 = other
+                    .as_ref()
+                    .map_or(*left.1, |b| (*left.1).max(b.resolved_ts));
+                  if other.is_some() {
+                    return Ok(other);
+                  }
+                  break;
+                }
+                Either::Right(()) => {}
+              }
+            }
+          }
+          Ok(batch)
+        }
       }
     } else {
-      (self.pg.next().await?, &mut self.pg_ts)
-    };
-    if let Some(batch) = &batch {
-      *ts = (*ts).max(batch.resolved_ts);
+      let batch = self.pg.next().await?;
+      if let Some(b) = &batch {
+        self.pg_ts = self.pg_ts.max(b.resolved_ts);
+      }
+      Ok(batch)
     }
-    Ok(batch)
   }
 
   /// Readiness signal shared by every feed of this instance.
@@ -116,6 +163,10 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
         table_boundary(SYS_NOTIFY_LOG),
         table_boundary(SYS_NOTIFY_LOG.saturating_add(1)),
       );
+    let single_keyspace = engine.store.sys_keyspace.id() == engine.store.keyspace.id();
+    if single_keyspace {
+      pg_cfg = pg_cfg.with_key_range(b"s".to_vec(), b"u".to_vec());
+    }
     let pg = S::open_with_wake(
       &engine.backend,
       &engine.store.keyspace,
@@ -123,18 +174,14 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
       Rc::clone(&wake),
     )?;
     let client = &engine.store.sys_backend;
-    let sys = if engine.store.sys_keyspace.id() == engine.store.keyspace.id() {
+    let sys = if single_keyspace {
       None
     } else {
       let mut cfg = PipelineCfg::for_slot(KeyspaceSlot::Sys, sys_ts)
-        .with_key_range(table_boundary(SYS_ORG), table_boundary(ORG_TABLE_END))
+        .with_key_range(b"s".to_vec(), b"u".to_vec())
         .with_key_range(
           table_boundary(SYS_AUTOID),
           table_boundary(SYS_AUTOID.saturating_add(1)),
-        )
-        .with_key_range(
-          table_boundary(SYS_ADMIN_ACCOUNT_FROZEN),
-          table_boundary(SYS_ADMIN_USAGE_PUB.saturating_add(1)),
         );
       cfg.filter_loop = false;
       cfg.old_value = false;
@@ -266,7 +313,7 @@ fn parse_stats_key_table(key: &[u8]) -> Option<(OrgId, anydb_base::DatabaseId, i
   let phys_table_id = i64::try_from(phys_u64).ok()?;
   Some((
     OrgId::new(u64::from_be_bytes(org_raw)),
-    anydb_base::DatabaseId::new(u64::from_be_bytes(db_raw)),
+    DatabaseId::new(u64::from_be_bytes(db_raw)),
     phys_table_id,
   ))
 }
@@ -301,7 +348,7 @@ pub(crate) fn extract_control_invalidation_li(
       };
       let key = InvalidationKey::TableLock {
         org_id: OrgId::new(org_id),
-        db_id: anydb_base::DatabaseId::new(db_id),
+        db_id: DatabaseId::new(db_id),
         table_id,
         guard_mask,
       };
@@ -349,7 +396,7 @@ pub(crate) fn extract_control_invalidation_li(
           Some((seen, ts)) => {
             *seen = InvalidationKey::TableLock {
               org_id: OrgId::new(org_id),
-              db_id: anydb_base::DatabaseId::new(db_id),
+              db_id: DatabaseId::new(db_id),
               table_id,
               guard_mask: None,
             };
@@ -358,7 +405,7 @@ pub(crate) fn extract_control_invalidation_li(
           None => out_li.push((
             InvalidationKey::TableLock {
               org_id: OrgId::new(org_id),
-              db_id: anydb_base::DatabaseId::new(db_id),
+              db_id: DatabaseId::new(db_id),
               table_id,
               guard_mask: None,
             },
@@ -394,21 +441,70 @@ pub(crate) fn apply_node_lease_change_li<B: KvStore + Clone + 'static>(
   }
 }
 
-/// Applies committed frozen-account (211) CDC rows onto this core's caches.
+/// Applies committed control-plane principal & tenant CDC rows onto this core's caches.
 pub(crate) fn apply_admin_change_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   change_li: &[CdcChange],
 ) {
+  let mut has_tenant_row = false;
   for change in change_li {
-    let Some(table_id) = table_id_of(&change.key) else {
+    let key = change.key.as_slice();
+    if key.len() < 19 || key[0] != b's' || key[1] != 8 || key[18] != b'r' {
+      continue;
+    }
+    let Ok(tenant_raw) = <[u8; 8]>::try_from(&key[2..10]) else {
       continue;
     };
-    if table_id == SYS_ADMIN_ACCOUNT_FROZEN
-      && let Some(part) = parse_frozen_key(&change.key)
+    let Ok(table_raw) = <[u8; 8]>::try_from(&key[10..18]) else {
+      continue;
+    };
+    let tenant_id = u64::from_be_bytes(tenant_raw);
+    let table_id = TableId::new(u64::from_be_bytes(table_raw));
+    if table_id == sys_table_id::TENANT {
+      has_tenant_row = true;
+    } else if table_id == sys_table_id::PRINCIPAL
+      && let Some(raw) = change.value.as_deref()
     {
-      KvAdminPlane::<B>::invalidate_frozen_local();
-      engine.set_account_frozen_cached(OrgId::new(part.org_id), part.login, change.value.is_some());
+      let mut scratch = RowScratch::new();
+      if let Ok(decoded) =
+        SpiRowCodec.decode_row(PrincipalRow::SCHEMA.col_li, raw, &[], &mut scratch)
+      {
+        let mut col_id_li = Vec::with_capacity(decoded.len());
+        let mut datum_li = Vec::with_capacity(decoded.len());
+        for (col_id, datum) in decoded.iter() {
+          col_id_li.push(col_id);
+          datum_li.push(datum);
+        }
+        if let Ok(row) = PrincipalRow::decode(&RowRef::new(&col_id_li, &datum_li)) {
+          engine.set_account_frozen_cached(
+            OrgId::new(tenant_id),
+            &row.name,
+            row.frozen || row.disabled,
+          );
+        }
+      }
     }
+  }
+  if has_tenant_row {
+    let raw_li: Vec<CdcEvent> = change_li
+      .iter()
+      .enumerate()
+      .map(|(seq, c)| CdcEvent {
+        commit_ts: anydb_cdc::tso_to_hlc(c.commit_ts),
+        seq: seq as u32,
+        txn_source: 0,
+        op: match c.op {
+          ChangeOp::Put => CdcOp::Put,
+          ChangeOp::Delete => CdcOp::Delete,
+        },
+        key: c.key.clone(),
+        val: c.value.clone(),
+      })
+      .collect();
+    let plane = Rc::clone(engine.tenant_plane());
+    hio::spawn_local(async move {
+      let _ = plane.apply_cdc(&raw_li).await;
+    });
   }
 }
 

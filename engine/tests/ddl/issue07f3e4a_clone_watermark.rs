@@ -6,9 +6,8 @@ use anydb_autoid::AutoIdKey;
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::autoid_key;
 use anydb_mock_kv::spi::ScopedMemKvStore;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_spi_kv::KvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use pl_sql::{cell_str, exec_all};
 use support::SimEngine;
@@ -71,7 +70,7 @@ fn hot_core_clone_keeps_the_source_durable_watermark() -> TestResult {
       .await
       .map_err(|e| e.to_string())?;
     let tpl = node_a
-      .create_database(org.org_id, "tpl_hot", role.role_id)
+      .create_database(OrgId::new(org.tenant_id), "tpl_hot", role.role_id)
       .await
       .map_err(|e| e.to_string())?;
     let tpl_id = tpl.db_id;
@@ -101,7 +100,7 @@ fn hot_core_clone_keeps_the_source_durable_watermark() -> TestResult {
       .map_err(|e| format!("bad peer nextval: {e}"))?;
     assert!(from_b > 1);
 
-    let key = independent_key(&node_a, org.org_id, tpl_id, "hot_seq")?;
+    let key = independent_key(&node_a, OrgId::new(org.tenant_id), tpl_id, "hot_seq")?;
     let source_wm = watermark(&node_a, key).await?;
     assert!(source_wm >= from_b);
 
@@ -113,7 +112,7 @@ fn hot_core_clone_keeps_the_source_durable_watermark() -> TestResult {
     let dst = node_a
       .probe()
       .kv
-      .list_database_li(org.org_id, TimeoutBudget::empty())
+      .list_database_li(OrgId::new(org.tenant_id), TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?
       .into_iter()
@@ -150,7 +149,7 @@ fn hot_core_serial_clone_keeps_the_identity_watermark() -> TestResult {
       .await
       .map_err(|e| e.to_string())?;
     let tpl = node_a
-      .create_database(org.org_id, "tpl_ser", role.role_id)
+      .create_database(OrgId::new(org.tenant_id), "tpl_ser", role.role_id)
       .await
       .map_err(|e| e.to_string())?;
     let tpl_id = tpl.db_id;
@@ -178,7 +177,12 @@ fn hot_core_serial_clone_keeps_the_identity_watermark() -> TestResult {
     let (table, col_id) = {
       let dir = node_a.probe().dir.borrow();
       let entry = dir
-        .sequence_in(org.org_id, tpl_id, SchemaId::new(1), "hot_ser_id_seq")
+        .sequence_in(
+          OrgId::new(org.tenant_id),
+          tpl_id,
+          SchemaId::new(1),
+          "hot_ser_id_seq",
+        )
         .cloned()
         .ok_or("hot_ser_id_seq is not resident")?;
       assert!(
@@ -187,13 +191,13 @@ fn hot_core_serial_clone_keeps_the_identity_watermark() -> TestResult {
       );
       let (table_id, col_id) = entry.owned_by.ok_or("identity sequence lost its owner")?;
       let table = dir
-        .table_by_id(org.org_id, tpl_id, table_id)
+        .table_by_id(OrgId::new(org.tenant_id), tpl_id, table_id)
         .cloned()
         .ok_or("owning table of hot_ser_id_seq is not resident")?;
       (table, col_id)
     };
     let column_key = AutoIdKey::column(
-      org.org_id.get(),
+      org.tenant_id,
       tpl_id.get(),
       table.meta.table_id.get(),
       col_id.get(),
@@ -208,7 +212,7 @@ fn hot_core_serial_clone_keeps_the_identity_watermark() -> TestResult {
     let dst = node_a
       .probe()
       .kv
-      .list_database_li(org.org_id, TimeoutBudget::empty())
+      .list_database_li(OrgId::new(org.tenant_id), TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?
       .into_iter()
@@ -248,7 +252,7 @@ fn cold_core_clone_inherits_the_durable_watermark() -> TestResult {
       .await
       .map_err(|e| e.to_string())?;
     let tpl = node_a
-      .create_database(org.org_id, "tpl_cold", role.role_id)
+      .create_database(OrgId::new(org.tenant_id), "tpl_cold", role.role_id)
       .await
       .map_err(|e| e.to_string())?;
     let tpl_id = tpl.db_id;
@@ -263,7 +267,7 @@ fn cold_core_clone_inherits_the_durable_watermark() -> TestResult {
         .as_deref(),
       Some("1")
     );
-    let key = independent_key(&node_a, org.org_id, tpl_id, "cold_seq")?;
+    let key = independent_key(&node_a, OrgId::new(org.tenant_id), tpl_id, "cold_seq")?;
     let source_wm = watermark(&node_a, key).await?;
 
     // A fresh core never observed the source `nextval`, so its `called` flag is
@@ -277,7 +281,7 @@ fn cold_core_clone_inherits_the_durable_watermark() -> TestResult {
     let dst = node_c
       .probe()
       .kv
-      .list_database_li(org.org_id, TimeoutBudget::empty())
+      .list_database_li(OrgId::new(org.tenant_id), TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?
       .into_iter()

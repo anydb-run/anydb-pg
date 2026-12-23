@@ -6,23 +6,25 @@
 //! belong to the asynchronous host path.
 
 use core::cell::{Cell, RefCell};
-use std::rc::{Rc, Weak};
-
-use anydb_base::{EngineKind, OwnedDatum, RoleId, SqlType, TimeoutBudget};
-use anydb_engine_spi::{
-  PluginFuncDef, PluginVolatility, Result as PluginResult, SessionIdentity, plugin_err,
+use std::{
+  borrow::Cow,
+  rc::{Rc, Weak},
 };
+
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SqlType, TimeoutBudget};
 use anydb_exec::{
   EvalEnv, SlotValue, SyncCheckpoint, datum_element_li_tick, dialect_policy, eval_expr_env,
   generate_series_tick, generate_subscripts_tick, jsonb_array_element_li_tick,
   jsonb_each_col_li_tick, jsonb_object_key_li_tick,
 };
-use anydb_spi_kv::KvStore;
-use anydb_org::OrgRole;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_sysview::SequenceState;
 use anydb_plan::{AggFunc, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, TableFunc};
+use anydb_plugin_core::{PluginFuncDef, PluginResult, PluginVolatility, plugin_err};
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::{CapMask, SessionIdentity};
 use anydb_sql_dialect::PgDialect;
+use anydb_tenant::CAP_TENANT_ADMIN;
 use hio_sync::AbortToken;
 use ihash::HashMap;
 
@@ -31,14 +33,12 @@ use super::{
   util::{bind_context, tick},
 };
 use crate::{
-  engine::{EmbedCatalog, EngineCtx, PendingKvStore},
-  sql::{
-    admin::AdminRowMap,
-    exec_bridge::{
-      GucUpdateLi, PartSysHostReq, PgHost, PgHostProvider, build_sys_host_for_part,
-      check_admin_privilege, check_billing_privilege,
-    },
+  engine::{EmbedCatalog, EngineCtx, PendingKvStore, PgRoleRecord},
+  sql::exec_bridge::{
+    GucUpdateLi, PartSysHostReq, PgHost, PgHostProvider, build_sys_host_for_part,
+    check_billing_privilege,
   },
+  static_rel::{base_to_spi_datum, base_to_spi_sql_type, spi_to_base_datum},
   tier2::{SqlRoutine, check_execute, definer_identity_in},
 };
 
@@ -77,8 +77,6 @@ pub(crate) struct SqlUdfReq<'a, B: KvStore + Clone + 'static = PendingKvStore> {
   pub(crate) now_micro: i64,
   /// Cancellation token of the statement owning this evaluator.
   pub(crate) abort: Option<AbortToken>,
-  /// Preloaded control-plane rows inherited from the enclosing statement host.
-  pub(crate) admin_rows: Option<Rc<AdminRowMap>>,
 }
 
 /// One pre-bound `LANGUAGE sql` routine.
@@ -104,7 +102,6 @@ struct UdfHostSrc<B: KvStore + Clone + 'static> {
   listening_channel_li: Vec<String>,
   backend_pid: i32,
   abort: Option<AbortToken>,
-  admin_rows: Option<Rc<AdminRowMap>>,
 }
 
 /// Registry and evaluator of every `LANGUAGE sql` routine in one database.
@@ -138,20 +135,21 @@ impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
       backend_pid,
       now_micro,
       abort,
-      admin_rows,
     } = req;
+    let org_id = OrgId::new(auth.tenant_id.get());
     let caller = auth.clone();
     let bind_ctx = bind_context(auth, guc);
-    // The caller's own row-security bypass decides how routine bodies bind;
-    // a superuser grants no implicit bypass here.
+    let cap_mask = if auth.is_superuser || auth.is_system {
+      CapMask::from_raw(CAP_TENANT_ADMIN)
+    } else {
+      CapMask::from_raw(0)
+    };
     let role_ctx = RoleContext {
-      role_id: auth.role_id,
+      role_id: RoleId::new(auth.principal_id.get()),
       is_superuser: auth.is_superuser,
       bypass_rls,
-      scope: auth.scope,
+      cap_mask,
     };
-    // The internal hosts register the routine closures over a weak slot, so
-    // nested `LANGUAGE sql` calls resolve without closing a reference cycle.
     let udf_slot: UdfEvalSlot<B> = Rc::new(RefCell::new(None));
     let sys_host = build_sys_host_for_part(PartSysHostReq {
       engine: engine.as_ref(),
@@ -164,7 +162,6 @@ impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
       listening_channel_li,
       udf_eval: UdfHook::Weak(Rc::clone(&udf_slot)),
       abort: abort.clone(),
-      admin_rows: admin_rows.clone(),
     });
     let host_src = UdfHostSrc {
       engine: Rc::clone(&engine),
@@ -175,16 +172,17 @@ impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
       listening_channel_li: listening_channel_li.to_vec(),
       backend_pid,
       abort: abort.clone(),
-      admin_rows,
     };
-    let snapshot = engine.cached_org_snapshot(auth.org_id);
-    let role_li: &[OrgRole] = snapshot
+    let snapshot = engine.cached_org_snapshot(org_id);
+    let role_li: &[PgRoleRecord] = snapshot
       .as_deref()
       .map_or(catalog.role_li.as_slice(), |snapshot| {
         snapshot.role_li.as_slice()
       });
     let mut def_map = HashMap::default();
-    let tier2_li = engine.tier2.sql_function_li(auth.org_id, auth.db_id);
+    let tier2_li = engine
+      .tier2
+      .sql_function_li(org_id, DatabaseId::new(auth.db_id.get()));
     for routine in &tier2_li {
       let sig_text = routine.sig_text();
       let key = routine.runtime_key();
@@ -192,14 +190,12 @@ impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
         continue;
       }
       let (owner, definer_error) = if routine.security_definer {
-        let owner_id = engine
-          .tier2
-          .routine_owner_of(auth.org_id, auth.db_id, &sig_text);
-        let role = owner_id.and_then(|owner_id| {
-          role_li
-            .iter()
-            .find(|role| role.engine == EngineKind::Pg && role.role_id == owner_id)
-        });
+        let owner_id =
+          engine
+            .tier2
+            .routine_owner_of(org_id, DatabaseId::new(auth.db_id.get()), &sig_text);
+        let role =
+          owner_id.and_then(|owner_id| role_li.iter().find(|role| role.role_id == owner_id));
         match definer_identity_in(auth, &sig_text, owner_id, role, now_micro) {
           Ok((identity, bypass)) => (Some((identity, bypass)), None),
           Err(diag) => (None, Some((diag.sqlstate, diag.message.to_string()))),
@@ -211,10 +207,14 @@ impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
         Some((identity, bypass)) => (
           bind_context(identity, guc),
           RoleContext {
-            role_id: identity.role_id,
+            role_id: RoleId::new(identity.principal_id.get()),
             is_superuser: identity.is_superuser,
             bypass_rls: *bypass,
-            scope: identity.scope,
+            cap_mask: if identity.is_superuser || identity.is_system {
+              CapMask::from_raw(CAP_TENANT_ADMIN)
+            } else {
+              CapMask::from_raw(0)
+            },
           },
         ),
         None => (bind_ctx.clone(), role_ctx),
@@ -267,7 +267,8 @@ impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
     let Some(owner) = &def.owner else {
       return Ok(Rc::clone(&self.sys_host));
     };
-    if let Some(host) = self.definer_host_map.borrow().get(&owner.role_id).cloned() {
+    let owner_role_id = RoleId::new(owner.principal_id.get());
+    if let Some(host) = self.definer_host_map.borrow().get(&owner_role_id).cloned() {
       return Ok(host);
     }
     let self_weak = Rc::clone(&*self.self_weak.borrow());
@@ -282,7 +283,6 @@ impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
       listening_channel_li: &self.host_src.listening_channel_li,
       udf_eval: UdfHook::Weak(self_weak),
       abort: self.host_src.abort.clone(),
-      admin_rows: self.host_src.admin_rows.clone(),
     });
     if let Some(budget) = self.budget.get() {
       host.set_budget(budget);
@@ -290,7 +290,7 @@ impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
     self
       .definer_host_map
       .borrow_mut()
-      .insert(owner.role_id, Rc::clone(&host));
+      .insert(owner_role_id, Rc::clone(&host));
     Ok(host)
   }
 
@@ -334,8 +334,6 @@ impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
     }
     let check_auth = def.owner.as_ref().unwrap_or(&self.caller);
     check_billing_privilege(&def.plan, check_auth)
-      .map_err(|diag| plugin_err(diag.sqlstate, diag.message.to_string()))?;
-    check_admin_privilege(&def.plan, check_auth)
       .map_err(|diag| plugin_err(diag.sqlstate, diag.message.to_string()))?;
     // `EXECUTE` is checked against the caller before any definer identity is
     // assumed, so the owner's privileges never authorize the call itself.
@@ -611,33 +609,64 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static>(
     _ => PluginVolatility::Volatile,
   };
   let key = routine.runtime_key();
+  let arg_ty_li: Vec<_> = routine
+    .arg_ty_li
+    .iter()
+    .copied()
+    .map(base_to_spi_sql_type)
+    .collect();
+  let ret_ty = base_to_spi_sql_type(routine.ret_ty);
   if routine.returns_set {
+    let out_col_li: Vec<_> = routine
+      .out_col_li
+      .iter()
+      .map(|(name, ty)| anydb_spi_plugin::PluginOutCol {
+        name: Cow::Owned(name.clone()),
+        ty: base_to_spi_sql_type(*ty),
+      })
+      .collect();
     match hook {
       UdfHook::Strong(eval) => {
         let cell = Rc::clone(eval);
         let runtime_key = key.clone();
-        PluginFuncDef::set_returning(
+        PluginFuncDef::set(
           key,
-          routine.arg_ty_li.clone(),
-          routine.ret_ty,
-          Rc::new(move |arg_li, _ctx| cell.eval_set(&runtime_key, arg_li)),
+          arg_ty_li,
+          ret_ty,
+          out_col_li,
+          Rc::new(move |arg_li, _ctx| {
+            let base_args: Vec<_> = arg_li.iter().cloned().map(spi_to_base_datum).collect();
+            let rows = cell.eval_set(&runtime_key, &base_args)?;
+            Ok(
+              rows
+                .into_iter()
+                .map(|r| r.into_iter().map(base_to_spi_datum).collect())
+                .collect(),
+            )
+          }),
         )
-        .with_out_col_li(routine.out_col_li.clone())
         .with_strict(routine.strict)
         .with_volatility(vol)
       }
       UdfHook::Weak(slot) => {
         let runtime_key = key.clone();
-        PluginFuncDef::set_returning(
+        PluginFuncDef::set(
           key,
-          routine.arg_ty_li.clone(),
-          routine.ret_ty,
+          arg_ty_li,
+          ret_ty,
+          out_col_li,
           Rc::new(move |arg_li, _ctx| {
             let cell = upgrade_udf(&slot)?;
-            cell.eval_set(&runtime_key, arg_li)
+            let base_args: Vec<_> = arg_li.iter().cloned().map(spi_to_base_datum).collect();
+            let rows = cell.eval_set(&runtime_key, &base_args)?;
+            Ok(
+              rows
+                .into_iter()
+                .map(|r| r.into_iter().map(base_to_spi_datum).collect())
+                .collect(),
+            )
           }),
         )
-        .with_out_col_li(routine.out_col_li.clone())
         .with_strict(routine.strict)
         .with_volatility(vol)
       }
@@ -649,9 +678,13 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static>(
         let runtime_key = key.clone();
         PluginFuncDef::scalar(
           key,
-          routine.arg_ty_li.clone(),
-          routine.ret_ty,
-          Rc::new(move |arg_li, _ctx| cell.eval_scalar(&runtime_key, arg_li)),
+          arg_ty_li,
+          ret_ty,
+          Rc::new(move |arg_li, _ctx| {
+            let base_args: Vec<_> = arg_li.iter().cloned().map(spi_to_base_datum).collect();
+            let out = cell.eval_scalar(&runtime_key, &base_args)?;
+            Ok(base_to_spi_datum(out))
+          }),
         )
         .with_strict(routine.strict)
         .with_volatility(vol)
@@ -660,11 +693,13 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static>(
         let runtime_key = key.clone();
         PluginFuncDef::scalar(
           key,
-          routine.arg_ty_li.clone(),
-          routine.ret_ty,
+          arg_ty_li,
+          ret_ty,
           Rc::new(move |arg_li, _ctx| {
             let cell = upgrade_udf(&slot)?;
-            cell.eval_scalar(&runtime_key, arg_li)
+            let base_args: Vec<_> = arg_li.iter().cloned().map(spi_to_base_datum).collect();
+            let out = cell.eval_scalar(&runtime_key, &base_args)?;
+            Ok(base_to_spi_datum(out))
           }),
         )
         .with_strict(routine.strict)
@@ -675,7 +710,9 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static>(
 }
 
 /// Upgrades the late-bound evaluator of one weak registration.
-fn upgrade_udf<B: KvStore + Clone + 'static>(slot: &UdfEvalSlot<B>) -> PluginResult<Rc<SqlUdfEval<B>>> {
+fn upgrade_udf<B: KvStore + Clone + 'static>(
+  slot: &UdfEvalSlot<B>,
+) -> PluginResult<Rc<SqlUdfEval<B>>> {
   slot
     .borrow()
     .as_ref()

@@ -78,8 +78,8 @@ fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResul
 
     // 4) `SET TRANSACTION SNAPSHOT` pins read timestamp to exported snapshot_ts.
     let snap_ts = engine.probe().tso.tso().await?;
-    let backend = engine.repl_backend_with::<MockCdcFeed>(
-      org.org_id.get(),
+    let backend = engine.repl_backend_with::<BackgroundCdcFeed>(
+      org.tenant_id,
       database.db_id.get(),
     );
     let snap_now_ms = Tso::new(snap_ts).physical_ms();
@@ -92,7 +92,7 @@ fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResul
     );
     backend
       .put(
-        &snapshot_key(org.org_id.get(), database.db_id.get(), "slot_snap"),
+        &snapshot_key(org.tenant_id, database.db_id.get(), "slot_snap"),
         &snap_rec.encode()?,
       )
       .await?;
@@ -108,7 +108,7 @@ fn publisher_discovery_snapshot_pin_merge_and_sub_ddl_regressions() -> TestResul
     backend
       .put(
         &snapshot_key(
-          org.org_id.get(),
+          org.tenant_id,
           database.db_id.get(),
           "slot_expired",
         ),

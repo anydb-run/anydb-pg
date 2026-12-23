@@ -1,6 +1,6 @@
 //! Object privilege, updatability and comment introspection functions.
 
-use anydb_base::{OrgId, RoleId, RoleScope};
+use anydb_base::{OrgId, RoleId};
 use anydb_catalog::DatabaseMeta;
 use anydb_plan::{SchemaMeta, TableSnapshot, ViewMeta};
 
@@ -185,7 +185,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
     Ok(PrivilegeSubject {
       role_id: role.role_id.get(),
       name: role.name.to_string(),
-      superuser: role.scope == RoleScope::ClusterSuperuser,
+      superuser: role.superuser,
     })
   }
 
@@ -247,10 +247,8 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       .source
       .role_by_id(org, RoleId::new(subject.role_id))
       .is_some_and(|role| {
-        matches!(
-          role.scope,
-          RoleScope::OrgAdmin | RoleScope::ClusterSuperuser
-        ) || role.allowed_db_id == Some(meta.db_id)
+        role.is_tenant_admin()
+          || role.allowed_db_id == Some(meta.db_id)
           || role.role_id == meta.owner_role_id
           || has_db_connect(role.role_id)
       })

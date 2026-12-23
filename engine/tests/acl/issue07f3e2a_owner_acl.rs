@@ -10,9 +10,9 @@
 
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, EngineKind, TimeoutBudget};
+use anydb_base::{DatabaseId, TimeoutBudget};
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use auth::login;
 use hio::MockRuntime;
 use owner::{build, session};
@@ -546,10 +546,10 @@ fn definer_owner_out_of_database_and_expired_are_rejected() -> TestResult {
       ),
     )
     .await?;
-    let store = f.engine.org_store().map_err(|err| err.to_string())?;
     let budget = TimeoutBudget::empty();
-    let mut cross = store
-      .get_role_by_name(f.org_id, EngineKind::Pg, "cross_u", budget)
+    let mut cross = f
+      .engine
+      .get_role_by_name(f.org_id, "cross_u", budget)
       .await
       .map_err(|err| err.to_string())?
       .ok_or("cross_u missing")?;
@@ -558,8 +558,9 @@ fn definer_owner_out_of_database_and_expired_are_rejected() -> TestResult {
       .alter_role_budget(&cross, budget)
       .await
       .map_err(|err| err.to_string())?;
-    let mut expired = store
-      .get_role_by_name(f.org_id, EngineKind::Pg, "expired_u", budget)
+    let mut expired = f
+      .engine
+      .get_role_by_name(f.org_id, "expired_u", budget)
       .await
       .map_err(|err| err.to_string())?
       .ok_or("expired_u missing")?;

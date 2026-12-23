@@ -1,3 +1,7 @@
+use anydb_base::OrgId;
+use anydb_pg_engine::CreateRoleSpec;
+use anydb_spi_tenant::CapMask;
+
 use super::*;
 use crate::support;
 
@@ -25,13 +29,14 @@ fn merge_and_on_conflict_enforce_rls_filters_and_checks() -> TestResult {
     }
 
     let bob_role = engine
-      .create_role(
-        org.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(org.tenant_id),
         database.db_id,
         "bob",
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::EMPTY,
         None,
-      )
+      ))
       .await?;
     for stmt in [
       "GRANT USAGE ON SCHEMA public TO bob",

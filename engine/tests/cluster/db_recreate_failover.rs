@@ -12,11 +12,13 @@ use anydb_catalog::{
   schema_ver_key,
 };
 use anydb_cdc::InvalidationKey;
-use anydb_engine_spi::SessionIdentity;
+use anydb_pg_engine::{
+  AnyDbConfig, EmbedSqlSession, PgRoleRecord, RuntimeInvalidation, auth::auth_lookup,
+  engine::seed_id,
+};
 use anydb_spi_kv::{KvStore, KvTxn, LockMode, LockWaitPolicy};
-use anydb_org::org_key;
-use anydb_pg_engine::{EmbedSqlSession, RuntimeInvalidation, auth::auth_lookup, engine::seed_id};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_tenant::SessionIdentity;
+use anydb_tenant::TenantMeta;
 use execute::exec_all;
 use hio::MockRuntime;
 use poll::{poll_once, poll_ready};
@@ -27,9 +29,9 @@ use crate::{execute, poll, support};
 type TestResult = Result<(), String>;
 
 fn session_identity(
-  org: &anydb_org::OrgMeta,
+  org: &TenantMeta,
   db: &anydb_catalog::DatabaseMeta,
-  role: &anydb_org::OrgRole,
+  role: &PgRoleRecord,
 ) -> SessionIdentity {
   auth_lookup(org.clone(), db.clone(), role.clone()).identity
 }
@@ -76,7 +78,7 @@ fn local_recreate_evicts_old_generation_and_ignores_delayed_drop() -> TestResult
       )
       .await
       .map_err(|err| err.to_string())?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = db.db_id;
     let auth = session_identity(&org, &db, &role);
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
@@ -178,7 +180,7 @@ fn ensure_database_evicts_old_generation_seen_by_a_sibling_core() -> TestResult 
       )
       .await
       .map_err(|err| err.to_string())?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = db.db_id;
     let auth = session_identity(&org, &db, &role);
     let mut sess_a = EmbedSqlSession::new(Rc::clone(&node_a), auth.clone());
@@ -300,7 +302,7 @@ fn older_same_generation_load_does_not_overwrite_a_newer_snapshot() -> TestResul
       )
       .await
       .map_err(|err| err.to_string())?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = db.db_id;
     engine
       .probe()
@@ -380,7 +382,7 @@ fn drop_database_sql_removes_rows_and_evicts_the_scope() -> TestResult {
       .seed("drop_sql", "postgres", "admin", TimeoutCeiling::default())
       .await
       .map_err(|err| err.to_string())?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let auth = session_identity(&org, &db, &role);
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
     exec_all(&mut sess, "CREATE DATABASE scratch").await?;
@@ -433,7 +435,7 @@ fn failed_rollback_keeps_the_existence_fence() -> TestResult {
       )
       .await
       .map_err(|err| err.to_string())?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let auth = session_identity(&org, &db, &role);
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
     exec_all(
@@ -455,7 +457,6 @@ fn failed_rollback_keeps_the_existence_fence() -> TestResult {
     // hits the table name lock and fails, and the rollback deletion also hits
     // the schema-version lock, so the descriptor row survives.
     let lock_key_li = [
-      org_key(org_id),
       meta_name_key(
         org_id.get(),
         db_id.get(),
@@ -472,7 +473,12 @@ fn failed_rollback_keeps_the_existence_fence() -> TestResult {
       .map_err(|err| err.to_string())?;
     let lock_ref_li: Vec<&[u8]> = lock_key_li.iter().map(Vec::as_slice).collect();
     lock_txn
-      .lock_keys(&lock_ref_li, LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+      .lock_keys(
+        &lock_ref_li,
+        LockMode::Exclusive,
+        LockWaitPolicy::NoWait,
+        None,
+      )
       .await
       .map_err(|err| err.to_string())?;
 
@@ -529,7 +535,7 @@ fn template_clone_failure_cleans_install_and_allocates_new_generation() -> TestR
       )
       .await
       .map_err(|err| err.to_string())?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let auth = session_identity(&org, &db, &role);
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
     exec_all(
@@ -554,7 +560,12 @@ fn template_clone_failure_cleans_install_and_allocates_new_generation() -> TestR
       .await
       .map_err(|err| err.to_string())?;
     lock_txn
-      .lock_keys(&[key.as_slice()], LockMode::Exclusive, LockWaitPolicy::NoWait, None)
+      .lock_keys(
+        &[key.as_slice()],
+        LockMode::Exclusive,
+        LockWaitPolicy::NoWait,
+        None,
+      )
       .await
       .map_err(|err| err.to_string())?;
     let out = exec_all(&mut sess, "CREATE DATABASE tpl_fail_dst TEMPLATE postgres").await;

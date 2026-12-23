@@ -4,12 +4,12 @@
 
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{DatabaseId, EngineKind, TimeoutBudget, TimeoutCeiling};
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_base::{DatabaseId as AnydbBaseDatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
+use anydb_spi_type::{DatabaseId as AnydbSpiTypeDatabaseId, EngineId};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -35,16 +35,16 @@ async fn login(
 ) -> Result<SessionIdentity, String> {
   let abort = AbortSource::new();
   let req = EngineLoginReq {
-    engine: EngineKind::Pg,
-    role_name: role,
+    engine_id: EngineId::PG,
+    principal_name: role,
     database_name: db,
-    org_hint: Some(ORG),
+    tenant_hint: Some(ORG),
     sni_host: None,
     is_tls: false,
-    default_org: Some(ORG),
+    default_tenant: Some(ORG),
   };
   auth
-    .resolve_auth(&req, TimeoutBudget::empty(), &abort.token())
+    .resolve_auth(&req, None, &abort.token())
     .await
     .map(|lookup| lookup.identity)
     .map_err(|err| format!("{err:?}"))
@@ -83,7 +83,7 @@ fn validate_session_access_reports_exact_sqlstate() -> TestResult {
       .map_err(|diag| diag.message.to_string())?;
 
     let mut missing = gate_id.clone();
-    missing.db_id = DatabaseId::new(9_999);
+    missing.db_id = AnydbSpiTypeDatabaseId::new(9_999);
     let diag = engine
       .validate_session_access(&missing, false, TimeoutBudget::empty())
       .await
@@ -92,7 +92,12 @@ fn validate_session_access_reports_exact_sqlstate() -> TestResult {
 
     // An expired budget faults the first catalog read. The KV timeout class
     // must pass through instead of collapsing into an internal error.
-    engine.mark_db_stale(gate_id.org_id, gate_id.db_id, 0, None);
+    engine.mark_db_stale(
+      OrgId::new(gate_id.tenant_id.get()),
+      AnydbBaseDatabaseId::new(gate_id.db_id.get()),
+      0,
+      None,
+    );
     let expired = TimeoutBudget::new(Some(Instant::now()), None, None);
     let diag = engine
       .validate_session_access(&gate_id, false, expired)
@@ -153,14 +158,11 @@ fn startup_role_missing_and_database_scope_report_exact_sqlstate() -> TestResult
       .probe()
       .dir
       .borrow()
-      .database(admin_id.org_id, "db_a")
+      .database(OrgId::new(admin_id.tenant_id.get()), "db_a")
       .ok_or("db_a missing")?;
     let mut scoped_role = engine
-      .org_store()
-      .map_err(|err| err.to_string())?
       .get_role_by_name(
-        admin_id.org_id,
-        EngineKind::Pg,
+        OrgId::new(admin_id.tenant_id.get()),
         "scope_r",
         TimeoutBudget::empty(),
       )
@@ -190,10 +192,10 @@ fn startup_role_missing_and_database_scope_report_exact_sqlstate() -> TestResult
       .probe()
       .dir
       .borrow()
-      .database(miss_id.org_id, "db_b")
+      .database(OrgId::new(miss_id.tenant_id.get()), "db_b")
       .ok_or("db_b missing")?;
     let mut in_b = session_a;
-    in_b.db_id = db_b_id;
+    in_b.db_id = AnydbSpiTypeDatabaseId::new(db_b_id.get());
     let diag = engine
       .validate_session_access(&in_b, false, TimeoutBudget::empty())
       .await

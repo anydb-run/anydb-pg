@@ -7,18 +7,15 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{
-  DatabaseId, EngineKind, Error as BaseError, OrgId, RoleId, RoleScope, TimeoutBudget,
-  TimeoutCeiling,
-};
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
+use anydb_base::{DatabaseId, OrgId, RoleId, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EngineCtx, PgOrgAuth, engine::seed_id};
-use anydb_pg_err::{SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_PASSWORD};
+use anydb_pg_engine::{AnyDbConfig, CreateRoleSpec, EngineCtx, PgOrgAuth, engine::seed_id};
 use anydb_pg_proto::{
   AuthLookup, ClientExchange, SCRAM_DEFAULT_ITERATION, ScramError, ServerExchange, ServerSecret,
 };
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq, Error};
+use anydb_spi_type::EngineId;
+use anydb_tenant::CAP_TENANT_ADMIN;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -44,26 +41,26 @@ struct LoginFixture {
 async fn resolve(
   auth: &PgOrgAuth<ScopedMemKvStore>,
   req: &EngineLoginReq<'_>,
-) -> Result<AuthLookup, BaseError> {
+) -> Result<AuthLookup, anydb_spi_tenant::Error> {
   let abort = AbortSource::new();
   let token = abort.token();
-  auth.resolve_auth(req, TimeoutBudget::empty(), &token).await
+  auth.resolve_auth(req, None, &token).await
 }
 
 /// Builds one login request with an optional org hint and default org.
 fn login_req<'a>(
   role: &'a str,
   org_hint: Option<&'a str>,
-  default_org: Option<&'a str>,
+  default_tenant: Option<&'a str>,
 ) -> EngineLoginReq<'a> {
   EngineLoginReq {
-    engine: EngineKind::Pg,
-    role_name: role,
+    engine_id: EngineId::PG,
+    principal_name: role,
     database_name: "",
-    org_hint,
+    tenant_hint: org_hint,
     sni_host: None,
     is_tls: false,
-    default_org,
+    default_tenant,
   }
 }
 
@@ -76,23 +73,23 @@ async fn two_org_engine() -> Result<LoginFixture, Box<dyn error::Error>> {
   let org_b = engine
     .create_org("org_b", TimeoutCeiling::default())
     .await?;
+  let org_b_id = OrgId::new(org_b.tenant_id);
   let owner_b = RoleId::new(seed_id("org_b.role", "admin_b"));
-  let database_b = engine
-    .create_database(org_b.org_id, "db_b", owner_b)
-    .await?;
+  let database_b = engine.create_database(org_b_id, "db_b", owner_b).await?;
   let role_b = engine
-    .create_role(
-      org_b.org_id,
+    .create_role(CreateRoleSpec::login(
+      org_b_id,
       database_b.db_id,
       "admin_b",
-      RoleScope::OrgAdmin,
+      false,
+      CapMask::from_raw(CAP_TENANT_ADMIN),
       None,
-    )
+    ))
     .await?;
   Ok(LoginFixture {
     engine,
-    org_a: org_a.org_id,
-    org_b: org_b.org_id,
+    org_a: OrgId::new(org_a.tenant_id),
+    org_b: org_b_id,
     db_a: database_a.db_id,
     role_b: role_b.role_id,
   })
@@ -109,23 +106,21 @@ fn same_org_role_logs_in_while_cross_org_role_is_denied() -> TestResult {
     let own = resolve(&auth, &login_req("admin_b", Some("org_b"), None))
       .await
       .map_err(|err| format!("own-org login must succeed: {err}"))?;
-    assert_eq!(own.identity.role_id, fixture.role_b);
-    assert_eq!(own.identity.org_id, fixture.org_b);
+    assert_eq!(own.identity.principal_id.get(), fixture.role_b.get());
+    assert_eq!(own.identity.tenant_id.get(), fixture.org_b.get());
 
     // The identical role name is rejected in org A: no verifier, no empty
     // role and no fallback to the deployment default org.
     let err = resolve(&auth, &login_req("admin_b", Some("org_a"), Some("org_b")))
       .await
       .expect_err("cross-org login must be rejected");
-    assert_eq!(err.sqlstate(), SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION);
-    assert_ne!(err.sqlstate(), SQLSTATE_INVALID_PASSWORD);
+    assert!(matches!(err, Error::InvalidCredential));
 
     // A role that exists in neither org is rejected the same way.
     let err = resolve(&auth, &login_req("ghost", Some("org_a"), None))
       .await
       .expect_err("an absent role must be rejected");
-    assert_eq!(err.sqlstate(), SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION);
-    assert_ne!(err.sqlstate(), SQLSTATE_INVALID_PASSWORD);
+    assert!(matches!(err, Error::InvalidCredential));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -142,13 +137,13 @@ fn explicit_hint_wins_over_the_deployment_default_org() -> TestResult {
     let defaulted = resolve(&auth, &login_req("admin_b", None, Some("org_b")))
       .await
       .map_err(|err| format!("default-org routing must succeed: {err}"))?;
-    assert_eq!(defaulted.identity.role_id, fixture.role_b);
+    assert_eq!(defaulted.identity.principal_id.get(), fixture.role_b.get());
 
     // An explicit hint never falls back to that default org.
     let err = resolve(&auth, &login_req("admin_b", Some("org_a"), Some("org_b")))
       .await
       .expect_err("the hint must not fall back to the default org");
-    assert_eq!(err.sqlstate(), SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION);
+    assert!(matches!(err, Error::InvalidCredential));
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -163,13 +158,14 @@ fn wrong_password_fails_the_scram_handshake() -> TestResult {
       ServerSecret::from_password(b"right-password", b"org-a-salt", SCRAM_DEFAULT_ITERATION)?;
     let role = fixture
       .engine
-      .create_role(
+      .create_role(CreateRoleSpec::login(
         fixture.org_a,
         fixture.db_a,
         "pw_a",
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::EMPTY,
         Some(secret.encode().into_bytes()),
-      )
+      ))
       .await?;
     let auth = PgOrgAuth::new(Rc::clone(&fixture.engine), 0, None)?;
 
@@ -177,7 +173,7 @@ fn wrong_password_fails_the_scram_handshake() -> TestResult {
     let lookup = resolve(&auth, &login_req("pw_a", Some("org_a"), None))
       .await
       .map_err(|err| format!("the password role must resolve: {err}"))?;
-    assert_eq!(lookup.identity.role_id, role.role_id);
+    assert_eq!(lookup.identity.principal_id.get(), role.role_id.get());
     assert!(lookup.scram_verifier().is_some());
 
     // A wrong password fails the handshake; the wire renders `28P01`, never

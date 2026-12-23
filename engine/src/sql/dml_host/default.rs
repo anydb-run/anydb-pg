@@ -1,9 +1,11 @@
 //! Column default evaluation and distributed sequence prefetching.
 
-use anydb_spi_kv::KvStore;
+use anydb_base::DatabaseId;
 use anydb_pg_parser::{AstArena, Expr, ExprAstId, Literal, Node, NodeList};
+use anydb_spi_kv::KvStore;
 
 use super::*;
+use crate::engine::OrgId;
 
 /// Rejects explicit updates to a `GENERATED ALWAYS` column.
 pub(super) fn reject_generated_update_col(table: &TableMeta, col_id: ColId) -> PgResult<()> {
@@ -53,20 +55,35 @@ pub(crate) async fn prefetch_default_nextval_li<B: KvStore + Clone + 'static>(
     let resolved = {
       let dir = engine.catalog.dir.borrow();
       match part_li.as_slice() {
-        [schema_name, seq_name] => {
-          dir
-            .schema(auth.org_id, auth.db_id, schema_name)
-            .and_then(|schema| {
-              dir
-                .sequence_in(auth.org_id, auth.db_id, schema.schema_id, seq_name)
-                .map(|entry| (schema.schema_id, entry.meta.name.to_string()))
-            })
-        }
+        [schema_name, seq_name] => dir
+          .schema(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            schema_name,
+          )
+          .and_then(|schema| {
+            dir
+              .sequence_in(
+                OrgId::new(auth.tenant_id.get()),
+                DatabaseId::new(auth.db_id.get()),
+                schema.schema_id,
+                seq_name,
+              )
+              .map(|entry| (schema.schema_id, entry.meta.name.to_string()))
+          }),
         [seq_name] => dir
-          .sequence_in(auth.org_id, auth.db_id, DEFAULT_SCHEMA_ID, seq_name)
+          .sequence_in(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            DEFAULT_SCHEMA_ID,
+            seq_name,
+          )
           .or_else(|| {
             dir
-              .sequence_li(auth.org_id, auth.db_id)
+              .sequence_li(
+                OrgId::new(auth.tenant_id.get()),
+                DatabaseId::new(auth.db_id.get()),
+              )
               .find(|entry| entry.meta.name.as_str().eq_ignore_ascii_case(seq_name))
           })
           .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string())),
@@ -79,14 +96,19 @@ pub(crate) async fn prefetch_default_nextval_li<B: KvStore + Clone + 'static>(
     let value = engine
       .alloc_sequence_nextval_for(
         &bridge.sequence,
-        (auth.org_id, auth.db_id, schema_id, &seq_name),
+        (
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          &seq_name,
+        ),
         bridge.budget,
       )
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     bridge.sequence.borrow_mut().push_allocated(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       schema_id,
       &seq_name,
       value,

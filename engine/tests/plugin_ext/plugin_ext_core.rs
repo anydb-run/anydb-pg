@@ -1,6 +1,6 @@
 //! End-to-end tests for Rust-as-config `PgPlugin`, built-in feature plugins, and PG 19 C-ABI extensions.
 
-use std::error;
+use std::{borrow::Cow, error, rc::Rc};
 #[cfg(feature = "pg_abi")]
 use std::{
   env::temp_dir,
@@ -10,16 +10,16 @@ use std::{
   time::{SystemTime, UNIX_EPOCH},
 };
 
-use anydb_base::{OwnedDatum, SqlType};
-use anydb_engine_spi::{PluginFuncDef, PluginHost, PluginOpDef};
 #[cfg(feature = "builtin_all")]
 use anydb_mock_kv::spi::ScopedMemKvStore;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};
-use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
+use anydb_pg_engine::{AnyDbConfig, AnyDbInstance, QueryOutcome};
 use anydb_pg_proto::PgResult;
-use anydb_plugin_spi::{PgPlugin, PluginGucDef, PluginManifest, PluginSpec};
-use anydb_runtime::AnyDbConfig;
+use anydb_plugin_core::{
+  PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginManifest, PluginOpDef, PluginSpec,
+};
+use anydb_spi_type::{OwnedDatum, SqlType};
 use hio::MockRuntime;
 
 #[cfg(feature = "builtin_all")]
@@ -52,11 +52,11 @@ impl PgPlugin for CustomMathPlugin {
       "1.0",
       "Custom Rust plugin test extension",
     ))
-    .with_func_li(vec![PluginFuncDef::scalar_fn(
+    .with_func_li(vec![PluginFuncDef::scalar(
       "custom_scale_add",
       vec![SqlType::Int4, SqlType::Int4],
       SqlType::Int8,
-      fn_custom_scale_add,
+      Rc::new(fn_custom_scale_add),
     )])
     .with_op_li(vec![PluginOpDef {
       symbol: "#+#".into(),
@@ -76,7 +76,7 @@ impl PgPlugin for CustomMathPlugin {
 fn fn_custom_scale_add(
   args: &[OwnedDatum],
   ctx: &mut dyn PluginHost,
-) -> anydb_engine_spi::Result<OwnedDatum> {
+) -> anydb_plugin_core::Result<OwnedDatum> {
   let a = match args[0] {
     OwnedDatum::Int4(v) => i64::from(v),
     OwnedDatum::Int8(v) => v,
@@ -113,7 +113,7 @@ struct DepUserPlugin;
 impl PgPlugin for DepUserPlugin {
   fn spec(&self) -> PluginSpec {
     let mut manifest = PluginManifest::simple("dep_user", "1.0", "Depends on dep_base");
-    manifest.require_li = vec![String::from("dep_base")];
+    manifest.require_li = Cow::Owned(vec![Cow::Borrowed("dep_base")]);
     PluginSpec::new(manifest)
   }
 }
@@ -135,7 +135,7 @@ fn builtin_dependency_check_is_database_scoped() -> TestResult {
     sql(db1.execute("CREATE EXTENSION dep_base").await)?;
     sql(db1.execute("CREATE EXTENSION dep_user").await)?;
 
-    let mut db2 = sql(instance.session_as("anydb", "dep_other", "anydb").await)?;
+    let mut db2 = sql(instance.session_as("default", "dep_other", "anydb").await)?;
     let diag = db2
       .execute("CREATE EXTENSION dep_user")
       .await
@@ -362,8 +362,8 @@ fn builtin_extensions_sql_lifecycle_e2e() -> TestResult {
       .probe().dir
       .borrow()
       .table(
-        session.auth().org_id,
-        session.auth().db_id,
+        anydb_base::OrgId::new(session.auth().tenant_id.get()),
+        anydb_base::DatabaseId::new(session.auth().db_id.get()),
         "docs_vec",
       )
       .unwrap()
@@ -481,7 +481,7 @@ fn extension_state_is_database_scoped() -> TestResult {
     let mut db1 = instance.session()?;
     sql(db1.execute("CREATE DATABASE iso_other").await)?;
     sql(db1.execute("CREATE EXTENSION hstore").await)?;
-    let mut db2 = sql(instance.session_as("anydb", "iso_other", "anydb").await)?;
+    let mut db2 = sql(instance.session_as("default", "iso_other", "anydb").await)?;
 
     assert_eq!(ext_count(&mut db1, "hstore").await?, 1);
     assert_eq!(

@@ -1,5 +1,7 @@
 use std::io;
 
+use anydb_base::OrgId;
+
 use super::{
   copy_publisher::{CopyColumn, CopyPublisher, copy_initial_table, text_copy_frames},
   *,
@@ -42,7 +44,7 @@ async fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() ->
     let (parent_id, body_col_id) = {
       let dir = engine.probe().dir.borrow();
       let embed = dir
-        .table(org.org_id, database.db_id, "p_docs")
+        .table(OrgId::new(org.tenant_id), database.db_id, "p_docs")
         .ok_or("missing parent table")?;
       let body_id = embed
         .meta
@@ -84,7 +86,7 @@ async fn inbound_sink_routes_partitions_maintains_gin_and_applies_copy_rows() ->
         backend: engine.backend.clone(),
       },
       Rc::clone(engine.probe().dir),
-      org.org_id,
+      OrgId::new(org.tenant_id),
       database.db_id,
       Rc::clone(engine.probe().auto_id),
     )
@@ -227,7 +229,7 @@ async fn r10p16_truncate_pages_through_a_large_table() -> io::Result<()> {
         backend: engine.backend.clone(),
       },
       Rc::clone(engine.probe().dir),
-      org.org_id,
+      OrgId::new(org.tenant_id),
       database.db_id,
       Rc::clone(engine.probe().auto_id),
     )

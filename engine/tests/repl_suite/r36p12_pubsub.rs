@@ -1,5 +1,6 @@
 use std::{cell::RefCell, io, net::Ipv4Addr};
 
+use anydb_base::OrgId;
 use anydb_pg_engine::engine::{SubTablePhase, SubscriptionSyncState, subscription_state_key};
 use anydb_pg_server::{Incoming, Listener};
 
@@ -139,12 +140,12 @@ async fn r36p12_refresh_publication_reconciles_relations_and_cursors() -> io::Re
     let pg_oid = {
       let dir = engine.probe().dir.borrow();
       dir
-        .subscription_li(org.org_id, database.db_id)
+        .subscription_li(OrgId::new(org.tenant_id), database.db_id)
         .find(|entry| entry.name == "r36p12_sub")
         .map(|entry| entry.pg_oid)
         .ok_or("missing refresh subscription entry")?
     };
-    let sync_key = subscription_state_key(org.org_id, database.db_id, pg_oid);
+    let sync_key = subscription_state_key(OrgId::new(org.tenant_id), database.db_id, pg_oid);
     let mut state = SubscriptionSyncState {
       applied_lsn: 77,
       table_li: Vec::new(),

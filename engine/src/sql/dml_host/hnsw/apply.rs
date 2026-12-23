@@ -5,10 +5,11 @@ use std::{collections::BTreeMap, time::Instant};
 use anydb_base::{ColId, IndexId, OwnedDatum, TableId, TimeoutBudget, cas_backoff_wait};
 use anydb_catalog::{CatalogMutation, handle_col, is_cas_conflict};
 use anydb_index::{Error as HnswError, Handle, KvHnswIndex, NodeWrite};
-use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{PgResult, pg_error};
+use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
 use anydb_store::TableStore;
+use anydb_tuple::RowKeyAad;
 use hio::yield_now;
 
 use super::{
@@ -44,7 +45,10 @@ impl<B: KvStore + Clone + 'static> EmbedDmlHost<'_, B> {
 }
 
 /// Leaf table descriptors sharing one partitioned HNSW and GIN family.
-fn marker_target_meta_li<B: KvStore + Clone + 'static>(engine: &EngineCtx<B>, root: &TableMeta) -> Vec<TableMeta> {
+fn marker_target_meta_li<B: KvStore + Clone + 'static>(
+  engine: &EngineCtx<B>,
+  root: &TableMeta,
+) -> Vec<TableMeta> {
   if !engine
     .tier2
     .is_partitioned(root.org_id, root.db_id, root.table_id)
@@ -217,7 +221,7 @@ impl<B: KvStore + Clone + 'static> MarkerSyncCx<'_, B> {
       budget,
     } = *self;
     let marker_key = encode_marker_key(usage.org_id.get(), usage.db_id.get(), key, handle);
-    let deadline = budget.effective_deadline();
+    let deadline = budget.effective_deadline_ms(Instant::now());
     for attempt in 0..MARKER_RETRY_MAX {
       let txn = engine
         .backend
@@ -296,7 +300,7 @@ impl<B: KvStore + Clone + 'static> MarkerSyncCx<'_, B> {
           let value_li = match store.decode(
             &raw,
             &projection,
-            anydb_tuple::RowKeyAad::new(engine.store.keyspace.id(), &row_key),
+            RowKeyAad::new(engine.store.keyspace.id(), &row_key),
           ) {
             Ok(val_li) => val_li,
             Err(err) => {
@@ -382,7 +386,7 @@ async fn read_key_in_txn<T: KvTxn>(
   budget: TimeoutBudget,
 ) -> PgResult<Option<Vec<u8>>> {
   txn
-    .get(key, budget.effective_deadline())
+    .get(key, budget.effective_deadline_ms(Instant::now()))
     .await
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
 }
@@ -392,7 +396,10 @@ async fn read_key_in_txn<T: KvTxn>(
 /// The registry entry of a live index can only be out of the registry map
 /// across another task's await window, so absence with the pair resident
 /// means wait, while absence with the pair gone means a committed drop.
-pub(super) fn index_registered<B: KvStore + Clone + 'static>(engine: &EngineCtx<B>, key: HnswKey) -> bool {
+pub(super) fn index_registered<B: KvStore + Clone + 'static>(
+  engine: &EngineCtx<B>,
+  key: HnswKey,
+) -> bool {
   engine
     .catalog
     .dir

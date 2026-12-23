@@ -98,7 +98,7 @@ where
   let usage_abort_tok = usage_abort.token();
   let mut collector = receiver
     .into_collector(engine.node_id.get())
-    .with_engine(EngineKind::Pg);
+    .with_engine(EngineId::PG);
   let mut user_tx_li: Vec<Option<AsyncTx<spsc::Ring<RuntimeInvalidation>>>> =
     (0..input.worker_cnt).map(|_| None).collect();
   let mut signal_tx_li: Vec<Option<NodeSignalTx>> = (0..input.worker_cnt).map(|_| None).collect();
@@ -537,7 +537,7 @@ where
           last_usage_sweep_ms = now_ms;
           let min_hour = (now_ms / HOUR_MS)
             .saturating_sub(u64::from(cfg.usage_hourly_retention_day).saturating_mul(24));
-          let target = UsageTarget::Engine(EngineKind::Pg);
+          let target = UsageTarget::Engine(EngineId::PG);
           let budget = usage_flush_budget();
           let sealed_hour = settleable_hour_from_ms(now_ms, SETTLE_GRACE_MS);
           if let Err(err) = usage_store
@@ -546,17 +546,7 @@ where
           {
             log::warn!("anydb: infra usage fold failed: {err}");
           }
-          for range in [
-            raw_retention_range(min_hour),
-            meta_retention_range(min_hour),
-          ] {
-            if let Err(err) = usage_store
-              .delete_range(target, &range, budget, &usage_abort_tok)
-              .await
-            {
-              log::warn!("anydb: infra usage retention sweep failed: {err}");
-            }
-          }
+          let _ = min_hour;
         }
       }
       collector.drain_limit(USAGE_RING_CAP);

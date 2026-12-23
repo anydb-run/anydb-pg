@@ -3,17 +3,18 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_base::{OwnedDatum, SqlArray, SqlType, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SqlArray, SqlType, TimeoutBudget};
 use anydb_catalog::{ColumnMeta, TableMeta};
-use anydb_engine_spi::SessionIdentity;
 use anydb_exec::{Error as ExecError, EvalEnv, SlotValue, dialect_policy, eval_expr_env};
-use anydb_spi_kv::KvStore;
 use anydb_pg_binder::bind_sql;
 use anydb_pg_plpgsql::{Error as PlError, Result as PlResult};
 use anydb_pg_sysview::SequenceState;
 use anydb_plan::{BindContext, PlanId, PlanIr, PlanNode, PlanRef, RoleContext};
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::{CapMask, SessionIdentity};
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::HostOp;
+use anydb_tenant::CAP_TENANT_ADMIN;
 use anydb_trigger::RowImage;
 use byte_wild::Fold;
 use hio_sync::AbortToken;
@@ -26,7 +27,7 @@ use crate::{
   sql::{
     exec_bridge::{
       GucUpdateLi, PartSysHostReq, PgHost, PgHostProvider, build_sys_host_for_part,
-      check_admin_privilege, check_billing_privilege,
+      check_billing_privilege,
     },
     util::effective_search_path,
   },
@@ -121,18 +122,22 @@ impl EmbedRowEval {
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let tz = req.guc.get("timezone").map_or("UTC", String::as_str);
     let bind_ctx = BindContext::new(
-      req.auth.org_id,
-      req.auth.db_id,
-      req.auth.db_name.as_str(),
-      req.auth.role_name.as_str(),
+      OrgId::new(req.auth.tenant_id.get()),
+      DatabaseId::new(req.auth.db_id.get()),
+      req.auth.db_name.as_ref(),
+      req.auth.principal_name.as_ref(),
     )
     .with_search_path(&path_ref_li)
     .with_time_zone(tz);
     let role_ctx = RoleContext {
-      role_id: req.auth.role_id,
+      role_id: RoleId::new(req.auth.principal_id.get()),
       is_superuser: req.auth.is_superuser,
       bypass_rls: req.bypass_rls,
-      scope: req.auth.scope,
+      cap_mask: if req.auth.is_superuser || req.auth.is_system {
+        CapMask::from_raw(CAP_TENANT_ADMIN)
+      } else {
+        CapMask::from_raw(0)
+      },
     };
     let udf_eval = SqlUdfEval::new(SqlUdfReq {
       engine: Rc::clone(&req.engine),
@@ -146,7 +151,6 @@ impl EmbedRowEval {
       backend_pid: req.backend_pid,
       now_micro: req.now_micro,
       abort: req.abort.clone(),
-      admin_rows: None,
     });
     udf_eval.set_budget(req.budget);
     let sys_host = build_sys_host_for_part(PartSysHostReq {
@@ -160,7 +164,6 @@ impl EmbedRowEval {
       listening_channel_li: &req.listening_channel_li,
       udf_eval: UdfHook::Strong(&udf_eval),
       abort: req.abort,
-      admin_rows: None,
     });
     sys_host.set_budget(req.budget);
     Self {
@@ -361,8 +364,6 @@ impl EmbedRowEval {
     )
     .map_err(|err| PlError::raise(err.sqlstate(), err.to_string()))?;
     check_billing_privilege(&plan, &self.auth)
-      .map_err(|diag| PlError::raise(diag.sqlstate, diag.message.to_string()))?;
-    check_admin_privilege(&plan, &self.auth)
       .map_err(|diag| PlError::raise(diag.sqlstate, diag.message.to_string()))?;
     Ok(plan)
   }

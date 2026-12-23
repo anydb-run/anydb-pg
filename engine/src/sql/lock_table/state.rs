@@ -1,6 +1,6 @@
 //! Session-local table-lock state, savepoint snapshots and durable transitions.
 
-use std::{cell::RefCell, mem, rc::Rc};
+use std::{cell::RefCell, mem, rc::Rc, time::Instant};
 
 use anydb_base::{DatabaseId, LeaseOwnerId, LockStrength, LockWait, OrgId, TableId};
 use anydb_catalog::{
@@ -632,7 +632,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let backend = self.engine.catalog.kv.backend();
     let guard_refs: Vec<&[u8]> = guard_li.iter().map(|(key, _)| key.as_slice()).collect();
     let raw_li = backend
-      .batch_get(&guard_refs, None, budget.effective_deadline())
+      .batch_get(
+        &guard_refs,
+        None,
+        budget.effective_deadline_ms(Instant::now()),
+      )
       .await
       .map_err(kv_diag)?;
     if raw_li.iter().any(Option::is_none) {
@@ -681,7 +685,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       let backend = self.engine.catalog.kv.backend();
       let late_refs: Vec<&[u8]> = late_li.iter().map(Vec::as_slice).collect();
       let raw_li = backend
-        .batch_get(&late_refs, None, budget.effective_deadline())
+        .batch_get(
+          &late_refs,
+          None,
+          budget.effective_deadline_ms(Instant::now()),
+        )
         .await
         .map_err(kv_diag)?;
       if raw_li.iter().any(Option::is_none) {

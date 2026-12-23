@@ -1,14 +1,13 @@
 //! Distributed inbound subscription ownership and lifecycle coordination.
 
 use core::{any::Any, cell::Cell};
-use std::rc::Rc;
+use std::{rc::Rc, time::Instant};
 
 use anydb_autoid::{KvAutoIdStore, SysIdAllocator};
-use anydb_base::{KeyRange, LeaseOwnerId};
+use anydb_base::{DatabaseId, KeyRange, LeaseOwnerId};
 use anydb_catalog::{Catalog, CatalogInvalidation, hlc_to_tso_u64};
-use anydb_engine_spi::SessionIdentity;
-use anydb_exec::AutoIdCache;
 use anydb_spi_kv::{KvStore, KvTxn};
+use anydb_spi_tenant::SessionIdentity;
 use hio::{try_spawn_local, yield_now};
 use hipstr::LocalHipStr;
 
@@ -329,7 +328,7 @@ async fn cleanup_subscription_state_in_catalog<B: KvStore + Clone + 'static>(
   let mut cursor = begin;
   let txn = catalog
     .backend()
-    .begin(budget.effective_deadline())
+    .begin(budget.effective_deadline_ms(Instant::now()))
     .await
     .map_err(CatalogError::Kv)?;
   let ts = hlc_to_tso_u64(txn.start_ts())?;
@@ -463,11 +462,16 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     if !entry.enabled || entry.conninfo.trim().is_empty() {
       return;
     }
+    let org_id = OrgId::new(auth.tenant_id.get());
     let handles = SubscriptionHandles::from_engine(self);
-    let (run_id, abort, done) =
-      self.register_subscription_abort(auth.org_id, auth.db_id, entry.pg_oid, &entry.name);
+    let (run_id, abort, done) = self.register_subscription_abort(
+      org_id,
+      DatabaseId::new(auth.db_id.get()),
+      entry.pg_oid,
+      &entry.name,
+    );
     handles.launch_registered(
-      (auth.org_id, auth.db_id, entry),
+      (org_id, DatabaseId::new(auth.db_id.get()), entry),
       (run_id, abort, done),
       engine_rc,
       Some(auth.clone()),

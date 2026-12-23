@@ -3,7 +3,6 @@
 
 use anydb_base::{DatabaseId, OrgId};
 use anydb_spi_kv::KvStore;
-use anydb_org::OrgRole;
 
 use super::{
   acl_owner::{parse_seq_priv_bits, resolve_owner_target},
@@ -14,15 +13,17 @@ use super::{
 };
 use crate::{
   auth::role_member_pair_li,
+  engine,
   engine::{
     DefaultAclKey, DefaultAclPayload, PRIV_ALL_TABLE, PRIV_DELETE, PRIV_INSERT, PRIV_REFERENCES,
-    PRIV_SELECT, PRIV_TRIGGER, PRIV_TRUNCATE, PRIV_UPDATE, PUBLIC_ROLE_ID, RoleDefaultPayload,
+    PRIV_SELECT, PRIV_TRIGGER, PRIV_TRUNCATE, PRIV_UPDATE, PUBLIC_ROLE_ID, PgRoleRecord,
+    RoleDefaultPayload, RoleId,
   },
 };
 
 /// Inputs for persisting or clearing one `ALTER ROLE ... SET role` default.
 pub(super) struct RoleDefaultSyncReq<'a> {
-  pub role: &'a OrgRole,
+  pub role: &'a PgRoleRecord,
   pub db_id: Option<DatabaseId>,
   pub target_role: &'a str,
 }
@@ -35,12 +36,13 @@ pub(super) async fn exec_alter_default_priv<B: KvStore + Clone + 'static>(
   def: &AlterDefaultPrivileges,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
+  let role_id = RoleId::new(auth.principal_id.get());
   let owner_id = match def.owner_role {
     Some(role_li) => {
       let name = node_list_name(arena, role_li)?;
       resolve_owner_target(engine, auth, &name, budget).await?
     }
-    None => auth.role_id,
+    None => role_id,
   };
   let schema_id = match def.schema {
     Some(schema_li) => {
@@ -49,7 +51,11 @@ pub(super) async fn exec_alter_default_priv<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .schema(auth.org_id, auth.db_id, &name)
+        .schema(
+          engine::OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          &name,
+        )
         .map(|schema| (schema.schema_id, schema.owner_role_id));
       let Some((schema_id, owner)) = found else {
         return Err(pg_error(
@@ -57,7 +63,7 @@ pub(super) async fn exec_alter_default_priv<B: KvStore + Clone + 'static>(
           format!("schema \"{name}\" does not exist"),
         ));
       };
-      if !auth.is_superuser && owner != auth.role_id {
+      if !auth.is_superuser && owner != RoleId::new(auth.principal_id.get()) {
         return Err(pg_error(
           SQLSTATE_INSUFFICIENT_PRIVILEGE,
           format!("must be owner of schema {name}"),
@@ -80,11 +86,23 @@ pub(super) async fn exec_alter_default_priv<B: KvStore + Clone + 'static>(
     if grantee.eq_ignore_ascii_case("public") {
       grantee_id_li.push(PUBLIC_ROLE_ID);
     } else {
-      let role = resolve_role_by_name(engine, auth.org_id, grantee, budget).await?;
+      let role = resolve_role_by_name(
+        engine,
+        engine::OrgId::new(auth.tenant_id.get()),
+        grantee,
+        budget,
+      )
+      .await?;
       grantee_id_li.push(role.role_id);
     }
   }
-  mark_db_acl_strict(engine, auth.org_id, auth.db_id, budget).await?;
+  mark_db_acl_strict(
+    engine,
+    engine::OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    budget,
+  )
+  .await?;
   let obj_kind = match def.object {
     DefaultPrivilegeObject::Table => 0,
     DefaultPrivilegeObject::Sequence => 1,
@@ -97,8 +115,8 @@ pub(super) async fn exec_alter_default_priv<B: KvStore + Clone + 'static>(
   };
   for grantee_id in grantee_id_li {
     let key = DefaultAclKey {
-      org_id: auth.org_id,
-      db_id: auth.db_id,
+      org_id: engine::OrgId::new(auth.tenant_id.get()),
+      db_id: DatabaseId::new(auth.db_id.get()),
       owner_id,
       schema_id,
       obj_kind,
@@ -119,8 +137,8 @@ pub(super) async fn exec_alter_default_priv<B: KvStore + Clone + 'static>(
     };
     catalog_store::persist_default_acl(
       &engine.catalog.kv,
-      auth.org_id,
-      auth.db_id,
+      engine::OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       &payload,
       budget,
     )
@@ -140,7 +158,11 @@ pub(super) async fn exec_alter_default_priv<B: KvStore + Clone + 'static>(
         .grant_default_priv(key, bits);
     }
   }
-  engine.bump_catalog_epoch(auth.org_id, auth.db_id, None);
+  engine.bump_catalog_epoch(
+    engine::OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    None,
+  );
   Ok(())
 }
 
@@ -156,10 +178,11 @@ pub(super) async fn sync_role_default_guc<B: KvStore + Clone + 'static>(
     db_id,
     target_role,
   } = req;
+  let org_id = OrgId::new(auth.tenant_id.get());
   if target_role.eq_ignore_ascii_case("none") || target_role.eq_ignore_ascii_case("default") {
     catalog_store::persist_role_default_role(
       &engine.catalog.kv,
-      auth.org_id,
+      org_id,
       role.role_id,
       db_id,
       None,
@@ -171,18 +194,18 @@ pub(super) async fn sync_role_default_guc<B: KvStore + Clone + 'static>(
       .catalog
       .acl
       .borrow_mut()
-      .clear_role_default_role(auth.org_id, role.role_id, db_id);
+      .clear_role_default_role(org_id, role.role_id, db_id);
   } else {
-    let target = resolve_role_by_name(engine, auth.org_id, target_role, budget).await?;
+    let target = resolve_role_by_name(engine, org_id, target_role, budget).await?;
     if !auth.is_superuser {
-      if target.scope == RoleScope::ClusterSuperuser {
+      if target.superuser {
         return Err(pg_error(
           SQLSTATE_INSUFFICIENT_PRIVILEGE,
           format!("permission denied to set role \"{target_role}\""),
         ));
       }
       let snapshot = engine
-        .org_snapshot(auth.org_id, budget)
+        .org_snapshot(org_id, budget)
         .await
         .map_err(engine_diag)?;
       let member_li = role_member_pair_li(&snapshot);
@@ -196,7 +219,7 @@ pub(super) async fn sync_role_default_guc<B: KvStore + Clone + 'static>(
     if let Some(allowed) = target.allowed_db_id
       && let Some(scope_db) = db_id
       && allowed != scope_db
-      && target.scope != RoleScope::ClusterSuperuser
+      && !target.superuser
     {
       return Err(pg_error(
         SQLSTATE_INVALID_PARAMETER_VALUE,
@@ -211,7 +234,7 @@ pub(super) async fn sync_role_default_guc<B: KvStore + Clone + 'static>(
     };
     catalog_store::persist_role_default_role(
       &engine.catalog.kv,
-      auth.org_id,
+      org_id,
       role.role_id,
       db_id,
       Some(&entry),
@@ -220,14 +243,18 @@ pub(super) async fn sync_role_default_guc<B: KvStore + Clone + 'static>(
     .await
     .map_err(engine_diag)?;
     engine.catalog.acl.borrow_mut().set_role_default_role(
-      auth.org_id,
+      engine::OrgId::new(auth.tenant_id.get()),
       role.role_id,
       db_id,
       target.role_id,
       target.name,
     );
   }
-  engine.bump_catalog_epoch(auth.org_id, auth.db_id, None);
+  engine.bump_catalog_epoch(
+    engine::OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    None,
+  );
   Ok(())
 }
 
@@ -310,7 +337,11 @@ pub(super) fn validate_operator_class<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .schema(auth.org_id, auth.db_id, schema_name)
+    .schema(
+      engine::OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_name,
+    )
     .map(|schema| schema.owner_role_id);
   let Some(owner) = owner else {
     return Err(pg_error(
@@ -318,7 +349,7 @@ pub(super) fn validate_operator_class<B: KvStore + Clone + 'static>(
       format!("schema \"{schema_name}\" does not exist"),
     ));
   };
-  if !auth.is_superuser && owner != auth.role_id {
+  if !auth.is_superuser && owner != RoleId::new(auth.principal_id.get()) {
     return Err(pg_error(
       SQLSTATE_INSUFFICIENT_PRIVILEGE,
       format!("must be owner of schema {schema_name}"),

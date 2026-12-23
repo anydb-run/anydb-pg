@@ -5,9 +5,10 @@ use std::time::Instant;
 
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, Tso};
 use anydb_catalog::CancelReason;
-use anydb_spi_kv::KvStore;
 use anydb_net::CancelRegistry;
 use anydb_pg_server::IdlePoolGroup;
+use anydb_spi_kv::KvStore;
+use anydb_spi_type::Tso as AnydbSpiTypeTso;
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};
 use hio_exec::timeout;
 
@@ -105,11 +106,13 @@ impl LocalAbortHook {
   fn parked_session_li(&self, out: &mut Vec<(u32, OrgId, DatabaseId)>) {
     let mut meta_li = Vec::new();
     self.idle.meta_li(&mut meta_li);
-    out.extend(
-      meta_li
-        .into_iter()
-        .map(|meta| (meta.pid, meta.org_id, meta.db_id)),
-    );
+    out.extend(meta_li.into_iter().map(|meta| {
+      (
+        meta.pid,
+        OrgId::new(meta.org_id.get()),
+        DatabaseId::new(meta.db_id.get()),
+      )
+    }));
   }
 
   /// Counts or terminates the parked sessions attached to one database.
@@ -141,12 +144,16 @@ impl LocalAbortHook {
 
   /// Distinct organizations holding a parked session older than `before`.
   fn stale_idle_org_li(&self, before: Tso) -> Vec<OrgId> {
+    let before_spi = AnydbSpiTypeTso::from_part(
+      before.physical_ms(),
+      u32::try_from(before.get() & 0x3_ffff).unwrap_or(u32::MAX),
+    );
     let mut meta_li = Vec::new();
     self.idle.meta_li(&mut meta_li);
     let mut org_li: Vec<OrgId> = meta_li
       .into_iter()
-      .filter(|meta| meta.admitted < before)
-      .map(|meta| meta.org_id)
+      .filter(|meta| meta.admitted < before_spi)
+      .map(|meta| OrgId::new(meta.org_id.get()))
       .collect();
     org_li.sort_unstable_by_key(|org| org.get());
     org_li.dedup();

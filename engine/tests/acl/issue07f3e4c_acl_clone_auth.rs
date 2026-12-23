@@ -8,9 +8,10 @@
 
 use std::rc::Rc;
 
-use anydb_base::{EngineKind, RoleScope, TimeoutBudget};
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
+use anydb_base::TimeoutBudget;
 use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth, auth::auth_lookup, engine::CreateRoleSpec};
+use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq, Error};
+use anydb_spi_type::EngineId;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use identity::{fixture, make_role, session};
@@ -22,13 +23,13 @@ type TestResult = Result<(), String>;
 
 fn login_req<'a>(role: &'a str, org: &'a str) -> EngineLoginReq<'a> {
   EngineLoginReq {
-    engine: EngineKind::Pg,
-    role_name: role,
+    engine_id: EngineId::PG,
+    principal_name: role,
     database_name: "main_db",
-    org_hint: Some(org),
+    tenant_hint: Some(org),
     sni_host: None,
     is_tls: false,
-    default_org: Some(org),
+    default_tenant: Some(org),
   }
 }
 
@@ -131,7 +132,8 @@ fn template_clone_keeps_routine_owner_and_acl() -> TestResult {
           org_id: f.org_id,
           allowed_db_id: None,
           name: "low_u",
-          scope: RoleScope::DatabaseScoped,
+          superuser: false,
+          cap_mask: CapMask::EMPTY,
           can_login: true,
           can_create_db: false,
           can_create_role: false,
@@ -233,36 +235,24 @@ fn missing_role_login_is_denied_with_28000() -> TestResult {
     let token = abort.token();
 
     let denied = auth
-      .resolve_auth(
-        &login_req("ghost_u", "auth_enum"),
-        TimeoutBudget::empty(),
-        &token,
-      )
+      .resolve_auth(&login_req("ghost_u", "auth_enum"), None, &token)
       .await
       .expect_err("a missing role must be rejected instead of becoming an empty role");
-    assert_eq!(denied.sqlstate(), "28000");
+    assert!(matches!(denied, Error::InvalidCredential));
 
     // An existing `NOLOGIN` role keeps its precise `28000`.
     exec_all(&mut admin, "CREATE ROLE nologin_u NOLOGIN;").await?;
     let err = auth
-      .resolve_auth(
-        &login_req("nologin_u", "auth_enum"),
-        TimeoutBudget::empty(),
-        &token,
-      )
+      .resolve_auth(&login_req("nologin_u", "auth_enum"), None, &token)
       .await
       .expect_err("a NOLOGIN role keeps the precise authorization failure");
-    assert_eq!(err.sqlstate(), "28000");
+    assert!(matches!(err, Error::InvalidCredential));
 
     let err = auth
-      .resolve_auth(
-        &login_req("admin", "ghost_org"),
-        TimeoutBudget::empty(),
-        &token,
-      )
+      .resolve_auth(&login_req("admin", "ghost_org"), None, &token)
       .await
       .expect_err("an unknown org keeps the precise authorization failure");
-    assert_eq!(err.sqlstate(), "28000");
+    assert!(matches!(err, Error::InvalidCredential));
 
     Ok::<(), String>(())
   })?;

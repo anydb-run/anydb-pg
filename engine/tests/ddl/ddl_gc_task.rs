@@ -1,25 +1,26 @@
 //! Dropped table and index ranges are queued for safe-point destruction.
 
-use std::{error, mem};
+use std::{error, mem, rc::Rc};
 
-use anydb_base::{EngineKind, KeyspaceSlot, LeaseOwnerId, TimeoutBudget};
+use anydb_base::{LeaseOwnerId, OrgId, TimeoutBudget, TimeoutCeiling};
+use anydb_spi_type::{EngineId, KeyspaceSlot};
 use anydb_catalog::{CatalogMutation, TableExtList, commit_mutation_li, gc_task_open_key, obj_key};
 use anydb_ddl::{GcAdvance, GcQueue, GcRun, GcTarget, GcTask, SafePointSet, physical_range_li};
 use anydb_index::index_prefix;
-use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_spi_kv::WriteCond;
-use anydb_pg_engine::EmbedSqlSession;
+use anydb_mock_kv::spi::MockKvCluster;
+use anydb_spi_kv::{KvStore, WriteCond};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use ddl::new_session;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
-use crate::ddl;
+use crate::{ddl, probe_store::ProbeStore, support};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn run(
-  session: &mut EmbedSqlSession<ScopedMemKvStore>,
+async fn run<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
   text: &str,
 ) -> Result<(), Box<dyn error::Error>> {
   let abort = AbortSource::new();
@@ -286,7 +287,7 @@ fn ddl_executor_gc_tasks_carry_the_pg_engine_slot() -> TestResult {
     let task = pending.last().ok_or("dropped table task was not queued")?;
     assert_eq!(
       task.slot,
-      KeyspaceSlot::Engine(EngineKind::Pg),
+      KeyspaceSlot::Engine(EngineId::PG),
       "PG DDL tasks must carry the PG engine keyspace slot"
     );
     assert_eq!(
@@ -303,7 +304,23 @@ fn ddl_executor_gc_tasks_carry_the_pg_engine_slot() -> TestResult {
 fn open_gc_task_is_repaired_and_drained() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let (engine, mut session, org, db) = new_session().await?;
+    let cfg = AnyDbConfig::default();
+    let cluster = MockKvCluster::new();
+    let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
+    let (store, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
+    metric.ts_offset_ms.set(1_000_000);
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+      store, keyspace, &cfg,
+    )?);
+    let (org_meta, db_meta, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let org = OrgId::new(org_meta.tenant_id);
+    let db = db_meta.db_id;
+    let mut session = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      auth_lookup(org_meta, db_meta, role).identity,
+    );
     run(&mut session, "CREATE TABLE t (id int8)").await?;
     let table = engine
       .probe()
@@ -333,7 +350,7 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
     );
     task.stamp_keyspace(
       engine.probe().keyspace,
-      KeyspaceSlot::Engine(EngineKind::Pg),
+      KeyspaceSlot::Engine(EngineId::PG),
     );
     let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
     commit_mutation_li(
@@ -359,11 +376,13 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
     );
     let codec = engine.probe().keyspace.clone();
     let owner = LeaseOwnerId::new([1_u8; 16]);
+    // Advance past the 600s GC lifetime horizon so `repaired.drop_ts` is eligible.
+    metric.ts_offset_ms.set(2_000_000);
     let lease = GcQueue::acquire_lease(
       engine.probe().kv,
       codec.id().get(),
       owner,
-      0,
+      2_000_000,
       60_000,
       TimeoutBudget::empty(),
     )
@@ -378,7 +397,7 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
     safe_point.register(codec.id().get());
     let target_li = [
       GcTarget::new(KeyspaceSlot::Sys, codec.clone(), &backend),
-      GcTarget::new(KeyspaceSlot::Engine(EngineKind::Pg), codec.clone(), &backend),
+      GcTarget::new(KeyspaceSlot::Engine(EngineId::PG), codec.clone(), &backend),
     ];
     let abort_source = AbortSource::new();
     let abort = abort_source.token();

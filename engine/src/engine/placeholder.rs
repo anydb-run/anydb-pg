@@ -1,11 +1,10 @@
 //! Placeholder [`KvStore`] implementation pending Stage 4 node store assembly.
 
-use std::time::Instant;
-
 use anydb_spi_kv::{
-  CdcEvent, CdcSource, CommitRes, KeyRange, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
-  LockWaitPolicy, WriteCond, WriteItem,
+  CdcCursor, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore,
+  KvTxn, LockMode, LockWaitPolicy, ScanStatus, WriteCond, WriteItem,
 };
+use anydb_spi_type::{DeadlineMs, Epoch};
 use hlc_clock::HlcTs;
 
 const UNWIRED_MSG: &str = "node storage backend is pending Stage 4 hyperconverged assembly";
@@ -27,19 +26,28 @@ impl KvTxn for PendingKvTxn {
     HlcTs::ZERO
   }
 
-  async fn get(&self, _key: &[u8], _deadline: Option<Instant>) -> KvResult<Option<Vec<u8>>> {
+  async fn get(&self, _key: &[u8], _deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
     unwired_err()
   }
 
   async fn batch_get(
     &self,
     _key_li: &[&[u8]],
-    _deadline: Option<Instant>,
+    _deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     unwired_err()
   }
 
-  async fn scan(&self, _range: &KeyRange, _deadline: Option<Instant>) -> KvResult<Vec<KvPair>> {
+  async fn scan(&self, _range: &KeyRange, _deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
+    unwired_err()
+  }
+
+  async fn scan_into(
+    &self,
+    _range: &KeyRange,
+    _out: &mut KvBatch,
+    _deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
     unwired_err()
   }
 
@@ -64,7 +72,7 @@ impl KvTxn for PendingKvTxn {
     _key_li: &[&[u8]],
     _mode: LockMode,
     _wait: LockWaitPolicy,
-    _deadline: Option<Instant>,
+    _deadline: Option<DeadlineMs>,
   ) -> KvResult<()> {
     unwired_err()
   }
@@ -73,7 +81,7 @@ impl KvTxn for PendingKvTxn {
     unwired_err()
   }
 
-  async fn commit(self, _deadline: Option<Instant>) -> KvResult<CommitRes> {
+  async fn commit(self, _deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     unwired_err()
   }
 
@@ -86,14 +94,14 @@ impl KvStore for PendingKvStore {
   type Txn = PendingKvTxn;
 
   fn epoch(&self) -> anydb_spi_type::Epoch {
-    anydb_spi_type::Epoch::new(0)
+    Epoch::new(0)
   }
 
   async fn get(
     &self,
     _key: &[u8],
     _read_ts: Option<HlcTs>,
-    _deadline: Option<Instant>,
+    _deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     unwired_err()
   }
@@ -102,7 +110,7 @@ impl KvStore for PendingKvStore {
     &self,
     _key_li: &[&[u8]],
     _read_ts: Option<HlcTs>,
-    _deadline: Option<Instant>,
+    _deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<Option<Vec<u8>>>> {
     unwired_err()
   }
@@ -111,15 +119,25 @@ impl KvStore for PendingKvStore {
     &self,
     _range: &KeyRange,
     _read_ts: Option<HlcTs>,
-    _deadline: Option<Instant>,
+    _deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
+    unwired_err()
+  }
+
+  async fn scan_into(
+    &self,
+    _range: &KeyRange,
+    _read_ts: Option<HlcTs>,
+    _out: &mut KvBatch,
+    _deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
     unwired_err()
   }
 
   async fn write_batch(
     &self,
     _item_li: &[WriteItem],
-    _deadline: Option<Instant>,
+    _deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
     unwired_err()
   }
@@ -128,12 +146,12 @@ impl KvStore for PendingKvStore {
     &self,
     _start: &[u8],
     _end: &[u8],
-    _deadline: Option<Instant>,
+    _deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     unwired_err()
   }
 
-  async fn begin(&self, _deadline: Option<Instant>) -> KvResult<Self::Txn> {
+  async fn begin(&self, _deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     unwired_err()
   }
 }
@@ -141,10 +159,10 @@ impl KvStore for PendingKvStore {
 impl CdcSource for PendingKvStore {
   async fn poll_cdc(
     &self,
-    _after_ts: HlcTs,
+    _after: CdcCursor,
     _limit: usize,
-    _deadline: Option<Instant>,
-  ) -> KvResult<Vec<CdcEvent>> {
+    _deadline: Option<DeadlineMs>,
+  ) -> KvResult<CdcPage> {
     unwired_err()
   }
 }

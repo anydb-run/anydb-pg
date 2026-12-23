@@ -8,7 +8,7 @@ pub(super) use std::{
 };
 
 pub(super) use anydb_base::{
-  ColId, IndexId, OwnedDatum, PgDiag, RoleId, RoleScope, SchemaId, SqlType, TableId, TierPolicy,
+  ColId, IndexId, OrgId, OwnedDatum, PgDiag, RoleId, SchemaId, SqlType, TableId, TierPolicy,
   TimeoutBudget, TimeoutCeiling, TimeoutKind, tso_physical_ms,
 };
 pub(super) use anydb_catalog::{
@@ -16,9 +16,15 @@ pub(super) use anydb_catalog::{
   IndexKeyAttr, IndexKind, IndexMeta, IndexState, MetaKind, SchemaFence, TableKey, TableMeta,
 };
 pub(super) use anydb_ddl::{DdlCall, HnswBuildCall, HnswBuildTarget, IndexBuildReq};
+pub(super) use anydb_plugin_core::PluginScope;
 #[cfg(feature = "pg_abi")]
-pub(super) use anydb_engine_spi::PluginTypeDef;
-pub(super) use anydb_engine_spi::{PluginScope, SessionIdentity};
+pub(super) use anydb_plugin_core::{FuncSig, InstalledExtension};
+pub(super) use anydb_plugin_core::{
+  InstallExtOpt, PluginDelta, PluginRegistry, PluginUndoOp, normalize_ext_name,
+};
+#[cfg(feature = "pg_abi")]
+pub(super) use anydb_spi_plugin::PluginTypeDef;
+pub(super) use anydb_spi_tenant::SessionIdentity;
 pub(super) use anydb_exec::DataRow;
 pub(super) use anydb_fts_core::TsConfig;
 pub(super) use anydb_index::{
@@ -60,11 +66,6 @@ pub(super) use anydb_pg_sysview::relation as sysview_relation;
 pub(super) use anydb_plan::{
   BindContext, ForeignKey, PolicyMeta, RoleContext, SchemaMeta, SequenceMeta, ViewColumn, ViewMeta,
   rls::RlsPolicy,
-};
-#[cfg(feature = "pg_abi")]
-pub(super) use anydb_plugin_spi::{FuncSig, InstalledExtension};
-pub(super) use anydb_plugin_spi::{
-  InstallExtOpt, PluginDelta, PluginRegistry, PluginUndoOp, normalize_ext_name,
 };
 pub(super) use anydb_sql_ir::{PolicyCommand, PolicyCommand as PolicyCmd};
 pub(super) use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};

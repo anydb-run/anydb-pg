@@ -5,7 +5,7 @@ use core::{
   mem::{size_of_val, take},
 };
 
-use anydb_base::tso_physical_ms;
+use anydb_base::{DatabaseId, tso_physical_ms};
 use anydb_catalog::SchemaFence;
 use anydb_exec::{
   BeforeOutcome, ConflictSpec, CopyCfg, CopyFromExec, CopyToExec, DeferredAutoId, DmlHostSpi,
@@ -13,9 +13,9 @@ use anydb_exec::{
   ValuesExec,
 };
 use anydb_fts::store::KvGinStore;
-use anydb_spi_kv::KvStore;
 use anydb_pg_err::SQLSTATE_QUERY_CANCELED;
 use anydb_plan::ir::CopyFormat;
+use anydb_spi_kv::KvStore;
 use hio::{Either, select};
 
 use super::{
@@ -23,6 +23,7 @@ use super::{
   *,
 };
 use crate::{
+  engine::OrgId,
   sql::copy_stream::{
     CopyInMailbox, CopyInOutcome, CopyInRequest, CopyInSpec, CopyOutStream, decoded_row_byte,
     recv_copy_in_request,
@@ -360,8 +361,8 @@ impl<'a, B: KvStore + Clone + 'static> CopyInRunner<'a, B> {
       .stage_tail_intent_li(
         before,
         &mut txn,
-        self.bridge.auth.org_id,
-        self.bridge.auth.db_id,
+        OrgId::new(self.bridge.auth.tenant_id.get()),
+        DatabaseId::new(self.bridge.auth.db_id.get()),
         start_ts,
       )
       .map_err(store_error_diag)?;
@@ -369,7 +370,9 @@ impl<'a, B: KvStore + Clone + 'static> CopyInRunner<'a, B> {
   }
 }
 
-async fn flush_gin_pending<B: KvStore + Clone + 'static>(bridge: &BridgeCtx<'_, B>) -> PgResult<bool> {
+async fn flush_gin_pending<B: KvStore + Clone + 'static>(
+  bridge: &BridgeCtx<'_, B>,
+) -> PgResult<bool> {
   let op_li = bridge.gin_pending.borrow_mut().take();
   if op_li.is_empty() {
     return Ok(false);
@@ -382,8 +385,8 @@ async fn flush_gin_pending<B: KvStore + Clone + 'static>(bridge: &BridgeCtx<'_, 
     .await
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
   let ctx = GinWriteCtx {
-    org_id: bridge.auth.org_id,
-    db_id: bridge.auth.db_id,
+    org_id: OrgId::new(bridge.auth.tenant_id.get()),
+    db_id: DatabaseId::new(bridge.auth.db_id.get()),
     tso_ms: tso_physical_ms(ts),
     budget: bridge.budget,
   };
@@ -411,7 +414,9 @@ async fn flush_gin_pending<B: KvStore + Clone + 'static>(bridge: &BridgeCtx<'_, 
   Ok(true)
 }
 
-fn check_side_effect_limit<B: KvStore + Clone + 'static>(bridge: &BridgeCtx<'_, B>) -> PgResult<()> {
+fn check_side_effect_limit<B: KvStore + Clone + 'static>(
+  bridge: &BridgeCtx<'_, B>,
+) -> PgResult<()> {
   let limit = bridge.engine.runtime.work_mem.max(1);
   let notify_byte = bridge
     .effect
@@ -500,7 +505,10 @@ pub(crate) async fn run_copy_from<'a, B: KvStore + Clone + 'static>(
   }
 }
 
-async fn race_worker<B: KvStore + Clone + 'static, T, F>(bridge: &BridgeCtx<'_, B>, future: F) -> PgResult<T>
+async fn race_worker<B: KvStore + Clone + 'static, T, F>(
+  bridge: &BridgeCtx<'_, B>,
+  future: F,
+) -> PgResult<T>
 where
   F: Future<Output = PgResult<T>>,
 {

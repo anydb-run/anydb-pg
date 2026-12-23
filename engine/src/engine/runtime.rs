@@ -2,11 +2,12 @@
 
 use core::cell::Cell;
 
-use anydb_base::{BoundedLru, KeyspaceLayout, MetaUsageCtx};
+use anydb_base::{BoundedLru, MetaUsageCtx};
 use anydb_exec::parallel::ParallelClient;
 use anydb_net::{PID_CORE_MAX, PID_NODE_MASK};
 use anydb_plan::plan_cache::shared_plan_cache_bytes;
-use anydb_runtime::runtime::CdcOpen;
+use anydb_spi_type::{EngineId, KeyspaceLayout, KeyspaceSlot};
+use anydb_tenant::TenantPlane;
 use anydb_usage::LocalMetaUsageMap;
 
 use super::{
@@ -14,7 +15,7 @@ use super::{
   plane::{IDLE_DB_CACHE_CAP, IdleDbTracker, PLAN_CACHE_BYTE_CAP},
   *,
 };
-use crate::sql::CachedPlanEntry;
+use crate::{cdc_feed::CdcOpen, sql::CachedPlanEntry, static_rel::StaticSchemaRegistry};
 
 /// Maximum strong `TxIdAllocator` entries cached per core.
 pub(crate) const TXID_ALLOC_CACHE_CAP: usize = 1_024;
@@ -424,7 +425,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     let mut fresh = PluginRegistry::new();
     set
       .populate(&mut fresh)
-      .map_err(|err| Error::Config(Box::new(err.message.to_string())))?;
+      .map_err(|err| Error::Config(Box::new(err.to_string())))?;
     *self.plugin.reg.borrow_mut() = fresh;
     self.plugin.host.configure_from_set(set);
     Ok(())
@@ -475,16 +476,23 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         } else {
           sys_id_num
         };
-        let ks = ks_opt
-          .unwrap_or_else(|| KeyspaceCodec::new(pg_id_num, &layout.engine_name(EngineKind::Pg)));
+        let ks = ks_opt.unwrap_or_else(|| {
+          KeyspaceCodec::new(pg_id_num, &layout.name_for(KeyspaceSlot::Engine(EngineId::PG)))
+        });
         let sys_ks = sys_opt.unwrap_or_else(|| match &sys {
-          Some(_) => KeyspaceCodec::new(sys_id_num, &layout.sys_name()),
+          Some(_) => KeyspaceCodec::new(sys_id_num, &layout.name_for(KeyspaceSlot::Sys)),
           None => ks.clone(),
         });
         (ks, sys_ks)
       }
     };
     let sys_backend = sys.unwrap_or_else(|| backend.clone());
+    let static_rel = StaticSchemaRegistry::new(&[]);
+    let tenant_plane = Rc::new(
+      TenantPlane::new(sys_backend.clone())
+        .map_err(|err| Error::Config(Box::new(err.to_string())))?,
+    );
+    static_rel.mount_into_rel_engine(tenant_plane.rel());
     // The user auto-increment cache and the identifier allocators all share the
     // control-plane keyspace, matching the online DDL executor's allocator.
     let meta_usage = MetaUsageCtx::new();
@@ -516,6 +524,8 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     let catalog = CatalogPlane {
       kv: catalog,
       dir: Rc::new(RefCell::new(OrgCatalog::default())),
+      tenant_plane,
+      static_rel: RefCell::new(static_rel),
       acl: RefCell::new(PgAclState::default()),
       auto_id,
       sys_id,
@@ -552,6 +562,8 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       revoke_disconnected_tso: RefCell::new(HashMap::default()),
       revoke_gap_floor: Cell::new(0),
       revoke_gap_open: Cell::new(false),
+      continuous_cdc_loop: Cell::new(false),
+      conn_slot_map: RefCell::new(HashMap::default()),
     };
     let safe_point = Rc::new(SafePointSet::new());
     safe_point.register(store.keyspace.id().get());
@@ -586,7 +598,6 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       db_state: RefCell::new(HashMap::default()),
       idle_db: RefCell::new(IdleDbTracker::new(IDLE_DB_CACHE_CAP)),
       org_cache: RefCell::new(org_cache::OrgAuthCache::default()),
-      org_plane_li: RefCell::new(Vec::new()),
       org_interest: RefCell::new(org_interest::OrgInterestState::default()),
     };
     Ok(Self {

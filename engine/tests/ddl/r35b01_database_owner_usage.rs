@@ -2,14 +2,14 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{EngineKind, MetaUsageDelta, OrgId, RawUsageDelta, TimeoutBudget, UserId};
+use anydb_base::{MetaUsageDelta, OrgId, RawUsageDelta, TimeoutBudget, UserId};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_type::EngineId;
 use anydb_usage::{
-  MetaUsageKey, RawUsageKey, UsageRow, UsageStore, UsageTarget, encode_meta_delta,
-  encode_raw_delta, meta_ledger_key, raw_hourly_key,
+  SUBJECT_DB, UsageRow, UsageStore, UsageTarget, delta_to_usage_row, encode_usage_delta_row,
+  encode_usage_meta_delta_row, meta_delta_to_row, usage_delta_key, usage_meta_delta_key,
 };
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -37,17 +37,11 @@ async fn create_bound_role(
   name: &str,
 ) -> Result<UserId, Box<dyn error::Error>> {
   run_sql(session, &format!("CREATE ROLE {name} LOGIN")).await?;
-  let store = engine.org_store()?;
-  let budget = TimeoutBudget::empty();
-  let (user, _) = store.create_user(org_id, name, None, budget).await?;
-  let role = store
-    .get_role_by_name(org_id, EngineKind::Pg, name, budget)
+  let role = engine
+    .get_role_by_name(org_id, name, TimeoutBudget::empty())
     .await?
     .ok_or("created role missing")?;
-  store
-    .bind_login(org_id, user.user_id, EngineKind::Pg, role.role_id, budget)
-    .await?;
-  Ok(user.user_id)
+  Ok(UserId::new(role.role_id.get()))
 }
 
 #[test]
@@ -59,7 +53,7 @@ fn ddl_database_owner_registers_transfers_and_retires_usage() -> TestResult {
     let (org, db, admin_role) = engine
       .seed("owner_org", "owner_db", "admin", Default::default())
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
       auth_lookup(org, db, admin_role).identity,
@@ -70,7 +64,7 @@ fn ddl_database_owner_registers_transfers_and_retires_usage() -> TestResult {
     run_sql(&mut admin, "CREATE DATABASE owned_db OWNER owner_u").await?;
 
     let store = engine.usage_store()?;
-    let target = UsageTarget::Engine(EngineKind::Pg);
+    let target = UsageTarget::Engine(EngineId::PG);
     let budget = TimeoutBudget::empty();
     let abort_source = AbortSource::new();
     let abort = abort_source.token();
@@ -88,31 +82,32 @@ fn ddl_database_owner_registers_transfers_and_retires_usage() -> TestResult {
     assert_eq!(registered.owner_user_id, owner.get());
 
     let hour = 100_u64;
-    let raw_key = raw_hourly_key(&RawUsageKey {
+    let raw_row = delta_to_usage_row(
+      org_id.get(),
+      SUBJECT_DB,
+      db_id.get(),
+      EngineId::PG,
       hour,
-      org_id: org_id.get(),
-      db_id: db_id.get(),
-      user_id: owner.get(),
-      node_id: 1,
-      boot_epoch: 2,
-    });
-    let meta_key = meta_ledger_key(&MetaUsageKey {
+      RawUsageDelta::new(1, 2, 8_192),
+    );
+    let meta_row = meta_delta_to_row(
+      org_id.get(),
+      db_id.get(),
+      1,
+      2,
       hour,
-      org_id: org_id.get(),
-      db_id: db_id.get(),
-      node_id: 1,
-      boot_epoch: 2,
-    });
+      MetaUsageDelta::new(1_024, 1, 2, 3),
+    );
     let rows = vec![
       UsageRow::from_parts(
         target,
-        raw_key.as_slice(),
-        &encode_raw_delta(RawUsageDelta::new(1, 2, 8_192)),
+        &usage_delta_key(org_id.get(), SUBJECT_DB, db_id.get(), EngineId::PG.get(), hour),
+        &encode_usage_delta_row(&raw_row),
       ),
       UsageRow::from_parts(
         target,
-        meta_key.as_slice(),
-        &encode_meta_delta(MetaUsageDelta::new(1_024, 1, 2, 3)),
+        &usage_meta_delta_key(org_id.get(), db_id.get(), 1, 2, hour),
+        &encode_usage_meta_delta_row(&meta_row),
       ),
     ];
     store.write_target(target, &rows, budget, &abort).await?;
@@ -197,19 +192,20 @@ fn alter_owner_before_first_fold_moves_registered_pointer() -> TestResult {
     let (org, db, admin_role) = engine
       .seed("owner_org2", "owner_db2", "admin", Default::default())
       .await?;
+    let org_id = OrgId::new(org.tenant_id);
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
-      auth_lookup(org.clone(), db, admin_role).identity,
+      auth_lookup(org, db, admin_role).identity,
     );
-    let owner = create_bound_role(&engine, &mut admin, org.org_id, "early_u").await?;
-    let next_owner = create_bound_role(&engine, &mut admin, org.org_id, "later_u").await?;
+    let owner = create_bound_role(&engine, &mut admin, org_id, "early_u").await?;
+    let next_owner = create_bound_role(&engine, &mut admin, org_id, "later_u").await?;
     run_sql(&mut admin, "CREATE DATABASE early_db OWNER early_u").await?;
     run_sql(&mut admin, "ALTER DATABASE early_db OWNER TO later_u").await?;
 
     let db_id = engine
       .probe()
       .kv
-      .get_database_by_name(org.org_id, "early_db", TimeoutBudget::empty())
+      .get_database_by_name(org_id, "early_db", TimeoutBudget::empty())
       .await?
       .ok_or("early_db missing")?
       .db_id;
@@ -217,8 +213,8 @@ fn alter_owner_before_first_fold_moves_registered_pointer() -> TestResult {
     let abort_source = AbortSource::new();
     let summary = store
       .read_db_summary(
-        UsageTarget::Engine(EngineKind::Pg),
-        org.org_id,
+        UsageTarget::Engine(EngineId::PG),
+        org_id,
         db_id,
         TimeoutBudget::empty(),
         &abort_source.token(),

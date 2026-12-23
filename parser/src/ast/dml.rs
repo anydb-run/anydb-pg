@@ -36,7 +36,7 @@ pub struct InsertStmt<'a> {
 /// Source of inserted rows.
 #[derive(Debug, Clone)]
 pub enum InsertSource {
-  /// `VALUES (...), (...)`; nodes are [`Expr::Row`].
+  /// `VALUES (...), (...)`; nodes are [`crate::Expr::Row`].
   Values(NodeList),
   /// `INSERT ... SELECT`.
   Query(StmtId),

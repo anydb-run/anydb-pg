@@ -1,10 +1,12 @@
 //! ALTER TABLE non-partition action handlers.
 
+use anydb_base::DatabaseId;
 use anydb_index::compile_expr;
 
 use super::*;
-use crate::sql::ddl::{
-  alter_col::sync_missing_val_for_type, alter_constraint::rekey_back_to_implicit,
+use crate::{
+  engine::OrgId,
+  sql::ddl::{alter_col::sync_missing_val_for_type, alter_constraint::rekey_back_to_implicit},
 };
 
 /// Whether an index expression or partial predicate references `col_id`.
@@ -34,12 +36,11 @@ fn pk_incoming_fk_child<B: KvStore + Clone + 'static>(
     .iter()
     .filter_map(|cid| embed.meta.column(*cid).map(|col| col.name.as_str()))
     .collect();
-  let incoming =
-    engine
-      .catalog
-      .dir
-      .borrow()
-      .incoming_fk_li(auth.org_id, auth.db_id, embed.meta.table_id);
+  let incoming = engine.catalog.dir.borrow().incoming_fk_li(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    embed.meta.table_id,
+  );
   incoming.into_iter().find_map(|item| {
     let fk = &item.fk;
     let targets_pk = fk.ref_col_name_li.is_empty()
@@ -244,6 +245,7 @@ pub(super) async fn apply_alter_action<
       if !col_name.is_empty() {
         if *dirty && !defer_publish {
           flush_alter_table_ext(engine, auth, embed, budget).await?;
+          rollback.kv_touched = true;
           *dirty = false;
         }
         let prepared = match prepared_add {
@@ -337,6 +339,7 @@ pub(super) async fn apply_alter_action<
       if let Some(col_id) = dropped_col {
         if *dirty {
           flush_alter_table_ext(engine, auth, embed, budget).await?;
+          rollback.kv_touched = true;
           *dirty = false;
         }
         // PostgreSQL drops every index and constraint that depends on the
@@ -429,6 +432,7 @@ pub(super) async fn apply_alter_action<
             .drop_index(&embed.meta, index_id, call)
             .await
             .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+          rollback.kv_touched = true;
           embed.meta = report.meta;
         }
         // If the dropped column belongs to the primary key, rekey rows back to
@@ -440,21 +444,24 @@ pub(super) async fn apply_alter_action<
           implicit_meta.constraint_li = retained_constraint_li.clone();
           implicit_meta.foreign_key_li = retained_foreign_key_li.clone();
           rekey_back_to_implicit(engine, auth, bridge, &pk_meta, &implicit_meta, budget).await?;
+          rollback.kv_touched = true;
           embed.meta = implicit_meta;
           flush_alter_table_ext(engine, auth, embed, budget).await?;
         } else if constraints_changed || fk_changed {
           embed.meta.constraint_li = retained_constraint_li;
           embed.meta.foreign_key_li = retained_foreign_key_li;
           flush_alter_table_ext(engine, auth, embed, budget).await?;
+          rollback.kv_touched = true;
         }
         let report = executor
           .drop_column(&embed.meta, col_id, call)
           .await
           .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+        rollback.kv_touched = true;
         embed.meta = report.meta;
         engine.catalog.kv.cache().remove(TableKey::new(
-          auth.org_id,
-          auth.db_id,
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
           embed.meta.schema_id,
           embed.meta.table_id,
         ));
@@ -517,6 +524,7 @@ pub(super) async fn apply_alter_action<
           if let Some(index) = backing_index {
             if *dirty {
               flush_alter_table_ext(engine, auth, embed, budget).await?;
+              rollback.kv_touched = true;
               *dirty = false;
             }
             let executor = engine
@@ -532,6 +540,7 @@ pub(super) async fn apply_alter_action<
               .drop_index(&embed.meta, index.index_id, call)
               .await
               .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+            rollback.kv_touched = true;
             embed.meta = report.meta;
             embed
               .meta
@@ -558,12 +567,14 @@ pub(super) async fn apply_alter_action<
           }
           if *dirty {
             flush_alter_table_ext(engine, auth, embed, budget).await?;
+            rollback.kv_touched = true;
             *dirty = false;
           }
           let pk_meta = embed.meta.clone();
           let mut implicit_meta = embed.meta.clone();
           implicit_meta.constraint_li.remove(con_idx);
           rekey_back_to_implicit(engine, auth, bridge, &pk_meta, &implicit_meta, budget).await?;
+          rollback.kv_touched = true;
           embed.meta = implicit_meta;
           *dirty = true;
         }
@@ -583,16 +594,23 @@ pub(super) async fn apply_alter_action<
       let owner_name = node_list_name(arena, *role_li)?;
       if *dirty {
         flush_alter_table_ext(engine, auth, embed, budget).await?;
+        rollback.kv_touched = true;
         *dirty = false;
       }
       // `OWNER TO` commits directly to storage; refresh local owner & version
       // so later actions in the same statement CAS against the new version.
       exec_alter_table_owner(engine, auth, schema_id, table_name, &owner_name, budget).await?;
+      rollback.kv_touched = true;
       if let Some((owner, table_version)) = engine
         .catalog
         .dir
         .borrow()
-        .table_in(auth.org_id, auth.db_id, schema_id, table_name)
+        .table_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          table_name,
+        )
         .map(|entry| (entry.meta.owner, entry.meta.table_version))
       {
         embed.meta.owner = owner;
@@ -635,6 +653,7 @@ pub(super) async fn apply_alter_action<
       }
       if *dirty {
         flush_alter_table_ext(engine, auth, embed, budget).await?;
+        rollback.kv_touched = true;
         *dirty = false;
       }
       let new_enable = match enable {
@@ -660,6 +679,7 @@ pub(super) async fn apply_alter_action<
         budget,
       )
       .await?;
+      rollback.kv_touched = true;
     }
     AlterActionKind::AddConstraint => {
       exec_add_constraint(AddConstraintReq {

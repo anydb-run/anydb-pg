@@ -2,13 +2,14 @@
 
 use core::{future::Future, pin::Pin};
 
-use anydb_spi_kv::KvStore;
+use anydb_base::DatabaseId;
 use anydb_pg_plpgsql::Error as PlError;
 use anydb_pg_sysview::SequenceState;
+use anydb_spi_kv::KvStore;
 
 use super::{prelude::*, *};
 use crate::{
-  engine::SequenceEvalGuard,
+  engine::{OrgId, SequenceEvalGuard},
   pl_host::{EmbedRoutineHost, HostReq},
   sql::util,
   tier2::{Tier2Error, definer_identity},
@@ -103,10 +104,10 @@ async fn eval_sql_srf_map_at<B: KvStore + Clone + 'static>(
     return Ok(HashMap::default());
   }
 
-  let routine_li = ctx
-    .engine
-    .tier2
-    .sql_function_li(ctx.auth.org_id, ctx.auth.db_id);
+  let routine_li = ctx.engine.tier2.sql_function_li(
+    OrgId::new(ctx.auth.tenant_id.get()),
+    DatabaseId::new(ctx.auth.db_id.get()),
+  );
   let mut routine_map = HashMap::with_capacity(routine_li.len());
   for routine in routine_li {
     routine_map.insert(routine.runtime_key(), routine);

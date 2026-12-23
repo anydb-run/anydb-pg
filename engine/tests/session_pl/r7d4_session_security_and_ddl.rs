@@ -9,11 +9,13 @@
 
 use std::{error, future::Future, rc::Rc};
 
-use anydb_base::{AuthCredential, EngineKind, TimeoutBudget, TimeoutCeiling};
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
+use anydb_base::{AuthCredential, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth, QueryOutcome, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::{
+  AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, QueryOutcome, auth::auth_lookup,
+};
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, Error};
+use anydb_spi_type::EngineId;
 use auth::login;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -305,20 +307,20 @@ fn alter_role_ast_and_create_role_default_attributes() -> TestResult {
     let denied_login = org_auth
       .resolve_auth(
         &EngineLoginReq {
-          engine: EngineKind::Pg,
-          role_name: "r_default",
+          engine_id: EngineId::PG,
+          principal_name: "r_default",
           database_name: "ar_db",
-          org_hint: Some("ar_org"),
+          tenant_hint: Some("ar_org"),
           sni_host: None,
           is_tls: false,
-          default_org: Some("ar_org"),
+          default_tenant: Some("ar_org"),
         },
-        TimeoutBudget::empty(),
+        None,
         &abort.token(),
       )
       .await
       .expect_err("CREATE ROLE default NOLOGIN must reject login");
-    assert_eq!(denied_login.sqlstate(), "28000");
+    assert!(matches!(denied_login, Error::InvalidCredential));
 
     // Role named `createdb` + escaped PASSWORD containing `SUPERUSER` keyword:
     // AST parsing must treat `createdb` strictly as role name and `SUPERUSER` inside
@@ -361,15 +363,15 @@ fn alter_role_ast_and_create_role_default_attributes() -> TestResult {
     let lookup = org_auth
       .resolve_auth(
         &EngineLoginReq {
-          engine: EngineKind::Pg,
-          role_name: "createdb",
+          engine_id: EngineId::PG,
+          principal_name: "createdb",
           database_name: "ar_db",
-          org_hint: Some("ar_org"),
+          tenant_hint: Some("ar_org"),
           sni_host: None,
           is_tls: false,
-          default_org: Some("ar_org"),
+          default_tenant: Some("ar_org"),
         },
-        TimeoutBudget::empty(),
+        None,
         &abort.token(),
       )
       .await?;

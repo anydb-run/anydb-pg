@@ -1,8 +1,11 @@
 //! `CREATE TABLE AS SELECT` target resolution and row filling.
 
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::CapMask;
 
 use super::*;
+use crate::engine::{OrgId, RoleId};
 
 /// One `CREATE TABLE AS SELECT` statement whose target rows must be filled.
 pub(super) struct CtasInfo {
@@ -82,7 +85,10 @@ pub(super) async fn fill_ctas_rows<'a, B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .database_meta(auth.org_id, auth.db_id)
+    .database_meta(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+    )
     .cloned()
     .ok_or_else(|| {
       pg_error(
@@ -91,10 +97,10 @@ pub(super) async fn fill_ctas_rows<'a, B: KvStore + Clone + 'static>(
       )
     })?;
   let catalog = Rc::new(engine.build_catalog_snapshot(
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     database,
-    auth.role_id,
+    RoleId::new(auth.principal_id.get()),
     temp_owner,
   ));
   if let Some(bridge) = bridge_owned.as_mut() {
@@ -103,18 +109,22 @@ pub(super) async fn fill_ctas_rows<'a, B: KvStore + Clone + 'static>(
   let search_li = util::effective_search_path(Some(guc));
   let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
   let bind_ctx = BindContext::new(
-    auth.org_id,
-    auth.db_id,
-    auth.db_name.as_str(),
-    auth.role_name.as_str(),
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    auth.db_name.as_ref(),
+    auth.principal_name.as_ref(),
   )
   .with_search_path(&path_ref_li)
   .with_time_zone(time_zone);
   let role_ctx = RoleContext {
-    role_id: auth.role_id,
+    role_id: RoleId::new(auth.principal_id.get()),
     is_superuser: auth.is_superuser,
     bypass_rls,
-    scope: auth.scope,
+    cap_mask: if auth.is_superuser {
+      CapMask::ALL
+    } else {
+      CapMask::from_raw(0)
+    },
   };
   let insert_sql = format!("INSERT INTO {} {}", ctas.target_sql, ctas.query_sql);
   let plan =

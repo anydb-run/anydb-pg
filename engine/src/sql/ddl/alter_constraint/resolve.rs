@@ -1,6 +1,9 @@
 //! Column, constraint and target relation resolution.
 
+use anydb_base::DatabaseId;
+
 use super::*;
+use crate::engine::OrgId;
 
 pub(super) fn resolve_local_col_li(
   arena: &AstArena<'_>,
@@ -27,10 +30,7 @@ pub(super) fn resolve_local_col_li(
   Ok(col_li)
 }
 
-pub(in crate::sql::ddl) fn validate_index_cols_supported(
-  meta: &TableMeta,
-  col_li: &[ColId],
-) -> PgResult<()> {
+pub(in crate::sql::ddl) fn validate_index_cols_supported(meta: &TableMeta, col_li: &[ColId]) -> PgResult<()> {
   for cid in col_li {
     if let Some(col) = meta.column(*cid)
       && !index_key_supported(col.pg_type)
@@ -123,25 +123,45 @@ pub(super) fn relation_or_index_exists<B: KvStore + Clone + 'static>(
   }
   let dir = engine.catalog.dir.borrow();
   if dir
-    .table_in(auth.org_id, auth.db_id, meta.schema_id, name)
+    .table_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      meta.schema_id,
+      name,
+    )
     .is_some()
     || dir
-      .view_in(auth.org_id, auth.db_id, meta.schema_id, name)
+      .view_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        meta.schema_id,
+        name,
+      )
       .is_some()
     || dir
-      .sequence_in(auth.org_id, auth.db_id, meta.schema_id, name)
+      .sequence_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        meta.schema_id,
+        name,
+      )
       .is_some()
   {
     return true;
   }
-  dir.table_li(auth.org_id, auth.db_id).any(|(_, tbl)| {
-    tbl.meta.schema_id == meta.schema_id
-      && tbl
-        .meta
-        .index_li
-        .iter()
-        .any(|idx| idx.name.as_str().eq_ignore_ascii_case(name))
-  })
+  dir
+    .table_li(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+    )
+    .any(|(_, tbl)| {
+      tbl.meta.schema_id == meta.schema_id
+        && tbl
+          .meta
+          .index_li
+          .iter()
+          .any(|idx| idx.name.as_str().eq_ignore_ascii_case(name))
+    })
 }
 
 pub(in crate::sql::ddl) async fn alloc_parent_index_id<B: KvStore + Clone + 'static>(
@@ -157,7 +177,11 @@ pub(in crate::sql::ddl) async fn alloc_parent_index_id<B: KvStore + Clone + 'sta
     .max()
     .unwrap_or(0);
   let raw_oid = engine
-    .alloc_oid(auth.org_id, auth.db_id, budget)
+    .alloc_oid(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      budget,
+    )
     .await
     .map_err(store_diag)?;
   let id = u64::from(raw_oid).max(max_existing.saturating_add(1));
@@ -173,25 +197,32 @@ pub(super) fn collect_target_meta_li<B: KvStore + Clone + 'static>(
   if !is_partitioned {
     return vec![table_meta.clone()];
   }
-  let mut stack = engine
-    .tier2
-    .partition_child_li(auth.org_id, auth.db_id, table_meta.table_id);
+  let mut stack = engine.tier2.partition_child_li(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    table_meta.table_id,
+  );
   let dir = engine.catalog.dir.borrow();
   let mut out_li = Vec::new();
   while let Some(route) = stack.pop() {
     let child_id = TableId::new(route.table_id);
-    if engine
-      .tier2
-      .is_partitioned(auth.org_id, auth.db_id, child_id)
-    {
-      stack.extend(
-        engine
-          .tier2
-          .partition_child_li(auth.org_id, auth.db_id, child_id),
-      );
+    if engine.tier2.is_partitioned(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      child_id,
+    ) {
+      stack.extend(engine.tier2.partition_child_li(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        child_id,
+      ));
       continue;
     }
-    if let Some(child_embed) = dir.table_by_id(auth.org_id, auth.db_id, child_id) {
+    if let Some(child_embed) = dir.table_by_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      child_id,
+    ) {
       out_li.push(child_embed.meta.clone());
     }
   }

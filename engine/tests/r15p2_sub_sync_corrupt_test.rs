@@ -6,17 +6,16 @@
 use core::time::Duration;
 use std::{cell::RefCell, error, io, net::Ipv4Addr, rc::Rc, time::Instant};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx,
+  AnyDbConfig, EmbedSqlSession, EngineCtx,
   auth::auth_lookup,
   engine::{SubTablePhase, SubscriptionSyncState, subscription_state_key},
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_pg_repl::lsn_text;
 use anydb_pg_server::{Incoming, Listener};
-use anydb_runtime::AnyDbConfig;
 use hio_exec::sleep;
 use hio_sync::AbortSource;
 
@@ -211,12 +210,12 @@ async fn setup_subscription(
   let pg_oid = {
     let dir = engine.probe().dir.borrow();
     dir
-      .subscription_li(org.org_id, database.db_id)
+      .subscription_li(OrgId::new(org.tenant_id), database.db_id)
       .find(|entry| entry.name == sub_name)
       .map(|entry| entry.pg_oid)
       .ok_or("missing subscription entry")?
   };
-  let sync_key = subscription_state_key(org.org_id, database.db_id, pg_oid);
+  let sync_key = subscription_state_key(OrgId::new(org.tenant_id), database.db_id, pg_oid);
   Ok((engine, session, state, sync_key))
 }
 

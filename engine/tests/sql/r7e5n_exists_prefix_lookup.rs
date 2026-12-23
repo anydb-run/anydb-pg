@@ -5,7 +5,7 @@ use std::rc::Rc;
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use pl_sql::{cell_str, exec_all};
 use probe_store::{ProbeMetric, ProbeStore};

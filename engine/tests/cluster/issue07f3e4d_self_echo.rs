@@ -4,10 +4,9 @@
 use std::{error, rc::Rc};
 
 use anydb_autoid::AutoIdKey;
-use anydb_base::{SchemaId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_cdc::InvalidationKey;
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
 use cdc::{rt, scalar};
 use simple::exec;
 use support::SimEngine;
@@ -28,7 +27,7 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
       .seed("echo_t", "site0", "admin", TimeoutCeiling::default())
       .await?;
     let tpl_db = engine
-      .create_database(org.org_id, "site_tpl", role.role_id)
+      .create_database(OrgId::new(org.tenant_id), "site_tpl", role.role_id)
       .await
       .map_err(|err| err.to_string())?;
     let mut tpl_sess = EmbedSqlSession::new(
@@ -49,7 +48,7 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
     exec(&mut site0_sess, "CREATE DATABASE site_dst TEMPLATE site_tpl").await?;
     let dst_db = engine
       .probe().kv
-      .list_database_li(org.org_id, TimeoutBudget::empty())
+      .list_database_li(OrgId::new(org.tenant_id), TimeoutBudget::empty())
       .await?
       .into_iter()
       .find(|db| db.name.as_str() == "site_dst")
@@ -83,11 +82,11 @@ fn template_clone_delayed_cdc_self_echo_keeps_cloned_db_autoid_window() -> TestR
     let seq_oid = node_b
       .probe().dir
       .borrow()
-      .sequence_in(org.org_id, dst_db.db_id, SchemaId::new(1), "u_seq")
+      .sequence_in(OrgId::new(org.tenant_id), dst_db.db_id, SchemaId::new(1), "u_seq")
       .ok_or("missing u_seq")?
       .meta
       .pg_oid;
-    let seq_key = AutoIdKey::column(org.org_id.get(), dst_db.db_id.get(), 0, seq_oid.get());
+    let seq_key = AutoIdKey::column(org.tenant_id, dst_db.db_id.get(), 0, seq_oid.get());
 
     drop(dst_sess);
     drop(node_b_sess);

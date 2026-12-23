@@ -4,20 +4,21 @@ use core::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, SqlType};
-use anydb_engine_spi::PluginScope;
-#[cfg(feature = "pg_abi")]
-use anydb_engine_spi::PluginVolatility;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{AbiScope, CFuncSpec, ControlInstallReq, PgAbiHost, PreparedControlInstall};
 use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR};
 use anydb_pg_proto::{PgResult, pg_error};
-use anydb_plugin_spi::{
-  AvailableExtension, InstallExtOpt, InstalledExtension, PluginRegistry, PluginSet, PluginUndoOp,
-  normalize_ext_name,
+#[cfg(feature = "pg_abi")]
+use anydb_plugin_core::PluginVolatility;
+use anydb_plugin_core::{
+  AvailableExtension, InstallExtOpt, InstalledExtension, PluginRegistry, PluginScope, PluginSet,
+  PluginUndoOp, normalize_ext_name,
 };
+use anydb_spi_type::{DatabaseId as AnydbSpiTypeDatabaseId, TenantId};
 use ihash::HashMap;
 
 use crate::plugin_txn::CFuncLoadReq;
+use crate::static_rel::base_to_spi_sql_type;
 
 mod scope;
 mod state;
@@ -63,7 +64,9 @@ impl EmbedPluginHost {
 
   /// Applies native directory search paths and ABI toggle from `set`.
   pub fn configure_from_set(&self, set: &PluginSet) {
-    self.native_abi_enabled.set(set.native_abi_enabled());
+    self.native_abi_enabled.set(
+      set.native_abi_enabled() || (cfg!(feature = "pg_abi") && !set.native_dir_li().is_empty()),
+    );
     for dir in set.native_dir_li() {
       self.add_native_dir(dir.clone());
     }
@@ -113,8 +116,13 @@ impl EmbedPluginHost {
             sql_name: &req.sql_name,
             mod_spec: &req.module_path,
             link_symbol: &req.link_symbol,
-            arg_ty_li: req.arg_ty_li.clone(),
-            ret_ty: req.ret_ty,
+            arg_ty_li: req
+              .arg_ty_li
+              .iter()
+              .copied()
+              .map(base_to_spi_sql_type)
+              .collect(),
+            ret_ty: base_to_spi_sql_type(req.ret_ty),
             strict: req.strict,
             returns_set: req.returns_set,
             volatility,
@@ -333,7 +341,8 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> bool {
-    let target = PluginScope::new(org_id, db_id);
+    let tenant_id = TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT);
+    let target = PluginScope::new(tenant_id, AnydbSpiTypeDatabaseId::new(db_id.get()));
     let key = name.to_ascii_lowercase();
     self.state_map.borrow().iter().any(|(other, state)| {
       !other.same_db(target)
@@ -611,7 +620,13 @@ impl EmbedPluginHost {
           new.name.eq_ignore_ascii_case(cf.name.as_str()) && new.arg_ty_li == cf.arg_ty_li
         });
         if !live {
-          registry.remove_func_in(scope, &cf.name, &cf.arg_ty_li, false);
+          let arg_li: Vec<_> = cf
+            .arg_ty_li
+            .iter()
+            .copied()
+            .map(base_to_spi_sql_type)
+            .collect();
+          registry.remove_func_in(scope, &cf.name, &arg_li, false);
         }
       }
       let undo_li: Vec<_> = previous
@@ -651,7 +666,7 @@ impl EmbedPluginHost {
                 require_li: Vec::new(),
               },
             )
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.message.to_string()))?;
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
         }
       } else if registry.has_builtin(&ext.name) {
         if let Some(existing) = registry.installed_in(scope, &key)
@@ -672,7 +687,7 @@ impl EmbedPluginHost {
               },
               None,
             )
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.message.to_string()))?;
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
         }
       }
     }
@@ -697,7 +712,11 @@ impl EmbedPluginHost {
           volatility: cf.volatility,
           db_scope: scope,
           #[cfg(feature = "pg_abi")]
-          scope: AbiScope::with_gen(org_id, db_id, scope.db_gen()),
+          scope: AbiScope::with_gen(
+            TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT),
+            AnydbSpiTypeDatabaseId::new(db_id.get()),
+            scope.db_gen,
+          ),
         },
         registry,
         true,

@@ -3,13 +3,13 @@ use std::{error, io};
 
 use anydb_base::{DatabaseId, LeaseOwnerId, OrgId, RawUsageDelta, Tso};
 use anydb_cdc::InvalidationKey;
-use anydb_engine_spi::SessionIdentity;
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::{KvErr, KvStore};
 use anydb_pg_engine::{
   EngineCtx, RuntimeInvalidation,
   engine::{SubscriptionSyncState, subscription_state_key},
 };
+use anydb_spi_kv::{KvErr, KvStore};
+use anydb_spi_tenant::SessionIdentity;
 use hio_exec::sleep;
 
 use super::{
@@ -235,7 +235,7 @@ async fn r36p13_public_ddl_invalidation_keeps_active_subscription_running() -> i
         TimeoutCeiling::default(),
       )
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let auth = auth_lookup(org, database, role).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
@@ -306,7 +306,7 @@ async fn r36p13_drop_removes_pending_recovery_row_family() -> io::Result<()> {
         TimeoutCeiling::default(),
       )
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let auth = auth_lookup(org, database, role).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
@@ -355,7 +355,7 @@ async fn r36p23_confirmed_commit_recovery_applies_after_restart() -> io::Result<
         TimeoutCeiling::default(),
       )
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let auth = auth_lookup(org, database, role).identity.clone();
     let baseline = engine.committed_usage(org_id, db_id);
@@ -488,7 +488,7 @@ async fn vector_engine_setup(
       TimeoutCeiling::default(),
     )
     .await?;
-  let org_id = org.org_id;
+  let org_id = OrgId::new(org.tenant_id);
   let db_id = database.db_id;
   let auth = auth_lookup(org, database, role).identity.clone();
   let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());

@@ -25,7 +25,7 @@ use anydb_catalog::{
 };
 use anydb_spi_kv::KvStore;
 use anydb_plan::{PolicyMeta, SchemaMeta, rls::RlsPolicy};
-use anydb_runtime::Result;
+use crate::Result;
 use anydb_trigger::TriggerMeta;
 use hipstr::LocalHipStr;
 

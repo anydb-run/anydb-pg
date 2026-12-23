@@ -1,10 +1,13 @@
 //! CHECK, UNIQUE backfill and leaf propagation validation.
 
+use anydb_base::DatabaseId;
+
 use super::{
   foreign_key::validate_fk_existing_rows_for_ddl,
   resolve::{collect_target_meta_li, resolve_constraint_name, scan_rows_with_ctx},
   *,
 };
+use crate::engine::OrgId;
 
 pub(super) async fn validate_check_expr_and_rows<B: KvStore + Clone + 'static>(
   req: CheckValidateReq<'_, '_, B>,
@@ -146,7 +149,11 @@ pub(super) async fn backfill_unique_index_in_txn<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .table_by_id(auth.org_id, auth.db_id, target_meta.table_id)
+        .table_by_id(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          target_meta.table_id,
+        )
         .cloned()
       else {
         continue;
@@ -162,8 +169,8 @@ pub(super) async fn backfill_unique_index_in_txn<B: KvStore + Clone + 'static>(
       rollback.flushed_kv = true;
       let child_name = child_embed.meta.name.to_string();
       engine.catalog.dir.borrow_mut().insert_table(
-        auth.org_id,
-        auth.db_id,
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
         child_name,
         child_embed.clone(),
       );
@@ -194,7 +201,11 @@ pub(super) async fn propagate_constraint_to_leaves<B: KvStore + Clone + 'static>
       .catalog
       .dir
       .borrow()
-      .table_by_id(auth.org_id, auth.db_id, child_meta.table_id)
+      .table_by_id(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        child_meta.table_id,
+      )
       .cloned()
     else {
       continue;
@@ -207,7 +218,11 @@ pub(super) async fn propagate_constraint_to_leaves<B: KvStore + Clone + 'static>
       .any(|c| c.name.as_str().eq_ignore_ascii_case(con.name.as_str()))
     {
       let pg_oid = engine
-        .alloc_nonzero_oid(auth.org_id, auth.db_id, budget)
+        .alloc_nonzero_oid(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          budget,
+        )
         .await
         .map_err(store_diag)?;
       let remapped = remap_constraint_for_child(parent_meta, &child_embed.meta, con, pg_oid);
@@ -264,8 +279,8 @@ pub(super) async fn propagate_constraint_to_leaves<B: KvStore + Clone + 'static>
     rollback.flushed_kv = true;
     let child_name = child_embed.meta.name.to_string();
     engine.catalog.dir.borrow_mut().insert_table(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       child_name,
       child_embed.clone(),
     );
@@ -315,7 +330,11 @@ pub(super) async fn apply_pk_to_child<B: KvStore + Clone + 'static>(
         false,
       )?;
       let nn_oid = engine
-        .alloc_nonzero_oid(auth.org_id, auth.db_id, budget)
+        .alloc_nonzero_oid(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          budget,
+        )
         .await
         .map_err(store_diag)?;
       child_embed.meta.constraint_li.push(ConstraintMeta {
@@ -331,7 +350,11 @@ pub(super) async fn apply_pk_to_child<B: KvStore + Clone + 'static>(
     }
   }
   let pg_oid = engine
-    .alloc_nonzero_oid(auth.org_id, auth.db_id, budget)
+    .alloc_nonzero_oid(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      budget,
+    )
     .await
     .map_err(store_diag)?;
   let remapped = remap_constraint_for_child(parent_meta, &child_embed.meta, pk_con, pg_oid);
@@ -386,9 +409,11 @@ pub(in super::super) async fn exec_validate_constraint<B: KvStore + Clone + 'sta
   if con.convalidated {
     return Ok(());
   }
-  let is_partitioned = engine
-    .tier2
-    .is_partitioned(auth.org_id, auth.db_id, embed.meta.table_id);
+  let is_partitioned = engine.tier2.is_partitioned(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    embed.meta.table_id,
+  );
   match con.kind {
     ConstraintKind::Check => {
       let expr_sql = con
@@ -437,7 +462,11 @@ pub(in super::super) async fn exec_validate_constraint<B: KvStore + Clone + 'sta
       let ref_meta = {
         let dir = engine.catalog.dir.borrow();
         let ref_meta = dir
-          .table_by_id(auth.org_id, auth.db_id, fk_meta.ref_table_id)
+          .table_by_id(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            fk_meta.ref_table_id,
+          )
           .map(|entry| entry.meta.clone())
           .ok_or_else(|| {
             pg_error(
@@ -542,7 +571,11 @@ async fn mark_constraint_validated_on_leaves<B: KvStore + Clone + 'static>(
       .catalog
       .dir
       .borrow()
-      .table_by_id(auth.org_id, auth.db_id, child_meta.table_id)
+      .table_by_id(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        child_meta.table_id,
+      )
       .cloned()
     else {
       continue;
@@ -564,8 +597,8 @@ async fn mark_constraint_validated_on_leaves<B: KvStore + Clone + 'static>(
     rollback.flushed_kv = true;
     let child_name = child_embed.meta.name.to_string();
     engine.catalog.dir.borrow_mut().insert_table(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       child_name,
       child_embed.clone(),
     );

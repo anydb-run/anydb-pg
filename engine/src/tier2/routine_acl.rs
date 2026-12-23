@@ -6,15 +6,15 @@
 //! core restart and a database clone can copy it like any other object ACL.
 
 use anydb_base::{DatabaseId, OrgId, RoleId, TableId, TimeoutBudget};
-use anydb_engine_spi::SessionIdentity;
-use anydb_spi_kv::KvStore;
 use anydb_pg_err::SQLSTATE_INSUFFICIENT_PRIVILEGE;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plan::resolve_role_member;
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::SessionIdentity;
 
 use crate::{
   auth::role_member_pair_li,
-  catalog_store,
+  catalog_store, engine,
   engine::{EngineCtx, PUBLIC_ROLE_ID, TableAclDelta, TableAclGrant, TableAclUpdate, seed_id},
   sql::exec_bridge::store_diag,
 };
@@ -243,28 +243,40 @@ pub(crate) fn caller_has_execute<B: KvStore + Clone + 'static>(
   if auth.is_superuser {
     return true;
   }
-  let mut granted_li = execute_grantee_li(engine, auth.org_id, auth.db_id, sig_text);
-  if let Some(owner) = engine
-    .tier2
-    .routine_owner_of(auth.org_id, auth.db_id, sig_text)
-    && !granted_li.contains(&owner)
+  let mut granted_li = execute_grantee_li(
+    engine,
+    engine::OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    sig_text,
+  );
+  if let Some(owner) = engine.tier2.routine_owner_of(
+    engine::OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    sig_text,
+  ) && !granted_li.contains(&owner)
   {
     granted_li.push(owner);
   }
-  if granted_li
-    .iter()
-    .any(|role_id| *role_id == PUBLIC_ROLE_ID || *role_id == auth.role_id)
+  if granted_li.is_empty() {
+    return false;
+  }
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let auth_role_id = RoleId::new(auth.principal_id.get());
+  if auth.is_superuser
+    || granted_li
+      .iter()
+      .any(|role_id| *role_id == PUBLIC_ROLE_ID || *role_id == auth_role_id)
   {
     return true;
   }
-  let Some(snapshot) = engine.cached_org_snapshot(auth.org_id) else {
+  let Some(snapshot) = engine.cached_org_snapshot(org_id) else {
     return false;
   };
   let pair_li = role_member_pair_li(&snapshot);
   granted_li.iter().any(|role_id| {
-    snapshot
-      .pg_role_of(*role_id)
-      .is_some_and(|role| resolve_role_member(pair_li, auth.role_name.as_str(), role.name.as_str()))
+    snapshot.pg_role_of(*role_id).is_some_and(|role| {
+      resolve_role_member(pair_li, auth.principal_name.as_ref(), role.name.as_str())
+    })
   })
 }
 

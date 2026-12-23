@@ -2,7 +2,7 @@
 
 use std::rc::Rc;
 
-use anydb_base::{EngineKind, RoleScope, TimeoutBudget};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_pg_engine::EmbedSqlSession;
 use hio::MockRuntime;
 
@@ -28,13 +28,14 @@ fn password_literals_never_flip_role_attributes() -> TestResult {
       "ALTER ROLE victim PASSWORD 'superuser bypassrls login';",
     )
     .await?;
-    let store = f.engine.org_store().map_err(|e| e.to_string())?;
-    let role = store
-      .get_role_by_name(f.org_id, EngineKind::Pg, "victim", TimeoutBudget::empty())
+    let role = f
+      .engine
+      .get_role_by_name(f.org_id, "victim", TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?
       .ok_or_else(|| String::from("victim role missing"))?;
-    assert_eq!(role.scope, RoleScope::DatabaseScoped);
+    assert!(!role.superuser);
+    assert_eq!(role.cap_mask.raw(), 0);
     assert!(!role.bypass_rls);
     assert!(role.can_login);
     Ok::<(), String>(())
@@ -191,11 +192,17 @@ fn template_clone_remaps_enum_and_policy_state() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table(tpl.org_id, tpl.db_id, "mood_log")
+      .table(
+        OrgId::new(tpl.tenant_id.get()),
+        DatabaseId::new(tpl.db_id.get()),
+        "mood_log",
+      )
       .cloned()
       .ok_or_else(|| String::from("source table missing"))?;
     exec_all(&mut f.admin, "CREATE DATABASE clone_db TEMPLATE tpl_db;").await?;
     let clone = login(&f.auth, "review", "admin", "clone_db").await?;
+    let clone_org = OrgId::new(clone.tenant_id.get());
+    let clone_db = DatabaseId::new(clone.db_id.get());
     let mut clone_session = EmbedSqlSession::new(Rc::clone(&f.engine), clone.clone());
     let value = cell_str(
       &mut clone_session,
@@ -208,7 +215,7 @@ fn template_clone_remaps_enum_and_policy_state() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table(clone.org_id, clone.db_id, "mood_log")
+      .table(clone_org, clone_db, "mood_log")
       .cloned()
       .ok_or_else(|| String::from("cloned table missing"))?;
     assert_ne!(clone_meta.meta.table_id, src_meta.meta.table_id);
@@ -224,7 +231,7 @@ fn template_clone_remaps_enum_and_policy_state() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .enum_by_oid(clone.org_id, clone.db_id, enum_oid)
+      .enum_by_oid(clone_org, clone_db, enum_oid)
       .map(|item| item.pg_oid);
     assert_eq!(cloned_enum, Some(enum_oid));
     // Row-security policies are persisted and registered in Tier-2, with the
@@ -234,7 +241,7 @@ fn template_clone_remaps_enum_and_policy_state() -> TestResult {
       .probe()
       .dir
       .borrow()
-      .table(clone.org_id, clone.db_id, "policy_tbl")
+      .table(clone_org, clone_db, "policy_tbl")
       .cloned()
       .ok_or_else(|| String::from("cloned policy table missing"))?;
     assert_eq!(policy_tbl.policy_li.len(), 1);
@@ -244,8 +251,8 @@ fn template_clone_remaps_enum_and_policy_state() -> TestResult {
       .probe()
       .kv
       .list_policy_li(
-        clone.org_id,
-        clone.db_id,
+        clone_org,
+        clone_db,
         policy_tbl.meta.schema_id,
         TimeoutBudget::empty(),
       )

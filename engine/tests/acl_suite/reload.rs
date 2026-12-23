@@ -7,9 +7,8 @@
 
 use std::rc::Rc;
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
-use anydb_runtime::AnyDbConfig;
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth};
 use hio::MockRuntime;
 
 use super::login;
@@ -54,9 +53,9 @@ fn peer_reload_drops_a_reset_org_wide_startup_role() -> TestResult {
         .map_err(|e| e.to_string())?,
     );
     let peer_auth = PgOrgAuth::new(Rc::clone(&peer), 0, Some(ORG)).map_err(|e| e.to_string())?;
-    peer.mark_db_stale(org.org_id, db.db_id, 0, None);
+    peer.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
     peer
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?;
     let before_id = login(&peer_auth, ORG, "sess_u", "main_db").await?;
@@ -70,9 +69,9 @@ fn peer_reload_drops_a_reset_org_wide_startup_role() -> TestResult {
 
     // Reset it, then force the peer through a cold reload of the same database.
     exec_all(&mut admin, "ALTER ROLE sess_u RESET role").await?;
-    peer.mark_db_stale(org.org_id, db.db_id, 0, None);
+    peer.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
     peer
-      .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?;
 

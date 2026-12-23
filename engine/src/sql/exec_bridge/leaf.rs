@@ -2,10 +2,12 @@
 
 use std::rc::Rc;
 
+use anydb_base::DatabaseId;
 use anydb_exec::{Error as ExecError, PkScanPart, Result as ExecResult};
-use anydb_spi_kv::KvStore;
 use anydb_partition::PartitionDirectory;
 use anydb_plan::{StatsCatalogSpi, opt::index::is_index_usable};
+use anydb_spi_kv::KvStore;
+use anydb_spi_type::TableId as SpiTableId;
 use anydb_store::ReadShape;
 
 use super::{
@@ -15,6 +17,7 @@ use super::{
   range::prune_partition_phys_li,
   *,
 };
+use crate::static_rel::{StaticRowChunkSource, StaticScanMap, cron_view_entries, to_pg_table_meta};
 
 mod exists_agg;
 mod op;
@@ -37,6 +40,8 @@ pub(super) struct LeafPlan<'a> {
   pub(super) sql_srf: sql_srf::SqlSrfMap,
   /// Preloaded `SYS_STATS` snapshot shared with secondary-index selection.
   pub(super) stats: Option<Rc<stats::LoadedStats>>,
+  /// Preloaded native `anydb.*` static table rows.
+  pub(super) static_scans: Option<Rc<StaticScanMap>>,
 }
 
 /// Precompiled non-materialized view executors keyed by their `ViewScan` node.
@@ -54,10 +59,18 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
     pushdown_map,
     sql_srf,
     stats,
+    static_scans,
   } = leaf_plan;
   let txn = Rc::clone(&ctx.txn);
   let effect = Rc::clone(&ctx.effect);
   let auth = ctx.auth.clone();
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let role_id = RoleId::new(auth.principal_id.get());
+  let cap_mask = if auth.is_superuser || auth.is_system {
+    CapMask::from_raw(CAP_TENANT_ADMIN)
+  } else {
+    CapMask::from_raw(0)
+  };
   let bypass_rls = ctx.bypass_rls;
   let search_li = util::effective_search_path(Some(ctx.guc));
   let param_owned = param_li.to_vec();
@@ -98,10 +111,11 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
     .cloned();
   let view_li: Vec<ViewEntry> = if has_view_or_sys_scan {
     let dir_borrow = dir.borrow();
-    let collected: Vec<ViewEntry> = dir_borrow
-      .view_li(auth.org_id, auth.db_id)
+    let mut collected: Vec<ViewEntry> = dir_borrow
+      .view_li(org_id, DatabaseId::new(auth.db_id.get()))
       .cloned()
       .collect();
+    collected.extend(cron_view_entries());
     for view in &collected {
       if let Some(backing_id) = view.backing_table
         && !ref_table_id_li.contains(&backing_id)
@@ -116,11 +130,21 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
   let pushdown_map = Rc::new(pushdown_map);
   let table_map: Rc<HashMap<TableId, TableMeta>> = Rc::new({
     let dir_borrow = dir.borrow();
-    dir_borrow
-      .table_li(auth.org_id, auth.db_id)
+    let mut map: HashMap<TableId, TableMeta> = dir_borrow
+      .table_li(org_id, DatabaseId::new(auth.db_id.get()))
       .filter(|(_, embed)| has_view_or_sys_scan || ref_table_id_li.contains(&embed.meta.table_id))
       .map(|(_, embed)| (embed.meta.table_id, embed.meta.clone()))
-      .collect()
+      .collect();
+    for schema in engine_rc.static_schemas() {
+      let tid = TableId::new(schema.table_id.get());
+      if has_view_or_sys_scan || ref_table_id_li.contains(&tid) {
+        map.insert(
+          tid,
+          to_pg_table_meta(schema, org_id, DatabaseId::new(auth.db_id.get())),
+        );
+      }
+    }
+    map
   });
   // Non-materialized views are bound and compiled once per ViewScan node up
   // front, so their subplans take the same constant folding and TiKV DAG
@@ -143,25 +167,23 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
         continue;
       }
       let bind_ctx = BindContext::new(
-        auth.org_id,
-        auth.db_id,
-        auth.db_name.as_str(),
-        auth.role_name.as_str(),
+        org_id,
+        DatabaseId::new(auth.db_id.get()),
+        auth.db_name.as_ref(),
+        auth.principal_name.as_ref(),
       )
       .with_search_path(&path_ref_li);
       let role_ctx = RoleContext {
-        role_id: auth.role_id,
+        role_id,
         is_superuser: auth.is_superuser,
         bypass_rls,
-        scope: auth.scope,
+        cap_mask,
       };
       let Ok(mut sub_plan) = bind_sql(catalog.as_ref(), bind_ctx, role_ctx, &entry.query_sql)
       else {
         continue;
       };
-      if check_billing_privilege(&sub_plan, &auth).is_err()
-        || check_admin_privilege(&sub_plan, &auth).is_err()
-      {
+      if check_billing_privilege(&sub_plan, &auth).is_err() {
         continue;
       }
       if check_plan_table_priv_with_transition_in(
@@ -190,6 +212,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
           sql_srf: HashMap::default(),
           reorder_report: None,
           stats: None,
+          static_scans: static_scans.clone(),
         },
       ) else {
         continue;
@@ -216,7 +239,9 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
           stack.extend(tier2_snapshot.partition_child_li(meta.org_id, meta.db_id, child_id));
           continue;
         }
-        if let Some(child) = dir_borrow.table_by_id(auth.org_id, auth.db_id, child_id) {
+        if let Some(child) =
+          dir_borrow.table_by_id(org_id, DatabaseId::new(auth.db_id.get()), child_id)
+        {
           child_li.push(child.meta.clone());
         }
       }
@@ -244,7 +269,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
       .is_some_and(|map| map.contains_key(&scan.table_id));
     let is_partitioned = pk_part_child_map.contains_key(&scan.table_id);
     let has_lock = scan_lock_of(plan, id).is_some();
-    if in_transition || is_partitioned || has_lock {
+    if scan.table_id.get() <= SpiTableId::STATIC_MAX || in_transition || is_partitioned || has_lock {
       return Ok(None);
     }
     let Some(meta) = pk_table_map.get(&scan.table_id).cloned() else {
@@ -291,8 +316,6 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
           let Some(meta) = table_map.get(&scan.table_id).cloned() else {
             return Err(ExecError::Invalid("scanned relation is not in catalog"));
           };
-          let handle = handle_col(&meta);
-          let store = TableStore::new(meta.clone(), handle).map_err(ExecError::from)?;
           let projection = extract_col_ref_li(plan, scan.col_li.clone())?;
           let mut out_ty: Vec<SqlType> = projection
             .iter()
@@ -315,14 +338,37 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
               }),
             })))
           });
+          if scan.table_id.get() <= SpiTableId::STATIC_MAX
+            && let Some(schema) = engine_rc.static_schema(scan.table_id)
+          {
+            let rows = static_scans
+              .as_ref()
+              .and_then(|map| map.rows(scan.table_id))
+              .map(<[_]>::to_vec)
+              .unwrap_or_default();
+            let mut exec = PhysExec::Scan(Box::new(ScanExec::Chunk(ChunkRowsExec::new(
+              out_ty.clone(),
+              Box::new(StaticRowChunkSource::new(
+                rows,
+                projection,
+                scan.sys_col_li.clone(),
+                schema,
+              )),
+            ))));
+            if let Some(pred) = residual {
+              let exec_schema = exec.schema().to_vec();
+              exec = PhysExec::Filter(FilterExec::new(Box::new(exec), pred, exec_schema));
+            }
+            return Ok(Some(Box::new(exec)));
+          }
+          let handle = handle_col(&meta);
+          let store = TableStore::new(meta.clone(), handle).map_err(ExecError::from)?;
           let child_meta_li = part_child_map.get(&scan.table_id);
           let is_partitioned = child_meta_li.is_some();
           let scan_lock = scan_lock_of(plan, id);
 
           // 1. GIN candidate pushdown when a `to_tsvector(col) @@ query` or stored `tsvector @@ query` predicate matched.
-          if !is_partitioned
-            && let Some(cand_li) = gin_cand_map.get(&id)
-          {
+          if !is_partitioned && let Some(cand_li) = gin_cand_map.get(&id) {
             // A full-text candidate list is a predicate read: rows may appear or
             // disappear between the candidate scan and this lookup, so the table
             // epoch must stay tracked even though the lookup itself is by handle.
@@ -658,6 +704,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
           backend_pid,
           sys_host: sys_host.clone(),
           param_owned: &param_owned,
+          static_scans: static_scans.clone(),
         }),
         _ => Ok(None),
       }

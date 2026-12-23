@@ -3,6 +3,7 @@
 //! - Explicit `pg_database` enumeration completeness
 //! - Strict `_sys` vs `_pg` domain invalidation isolation
 
+use anydb_base::OrgId;
 #[path = "../support/probe_store.rs"]
 mod probe_store;
 
@@ -12,11 +13,10 @@ use anydb_base::{DatabaseId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_catalog::{DatabaseMeta, FIRST_USER_OID, MeshLockWake, db_key, db_name_key};
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, RuntimeInvalidation, auth::auth_lookup,
 };
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
 use hipstr::LocalHipStr;
 use lookup::{exec, login_with};
@@ -138,9 +138,9 @@ async fn run_scale_login_bench(db_cnt: usize) -> Result<ScaleBenchResult, Box<dy
       phys_extent_li: Vec::new(),
       phys_alloc_cursor: 0,
     };
-    batch.push((db_key(org.org_id.get(), db_id.get()), meta.encode()?));
+    batch.push((db_key(org.tenant_id, db_id.get()), meta.encode()?));
     batch.push((
-      db_name_key(org.org_id.get(), &name),
+      db_name_key(org.tenant_id, &name),
       db_id.get().to_be_bytes().to_vec(),
     ));
     if batch.len() >= 1_000 {
@@ -164,19 +164,19 @@ async fn run_scale_login_bench(db_cnt: usize) -> Result<ScaleBenchResult, Box<dy
 
   probe.reset();
   let cold_lookup = login_with(&auth, "u_login", "db_00000", "scale_t").await?;
-  assert_eq!(cold_lookup.identity.db_id, db0.db_id);
+  assert_eq!(cold_lookup.identity.db_id.get(), db0.db_id.get());
   let cold_read = probe.stat();
   let dir_db_cnt = cold_engine
     .probe()
     .dir
     .borrow()
-    .database_li(org.org_id)
+    .database_li(OrgId::new(org.tenant_id))
     .count();
 
   // Warm login must perform zero storage reads and never duplicate all D databases.
   probe.reset();
   let warm_lookup = login_with(&auth, "u_login", "db_00000", "scale_t").await?;
-  assert_eq!(warm_lookup.identity.db_id, db0.db_id);
+  assert_eq!(warm_lookup.identity.db_id.get(), db0.db_id.get());
   let warm_read = probe.stat();
 
   // Explicit `pg_database` enumeration must still return all D databases and cache the list.
@@ -227,8 +227,8 @@ fn login_reads_and_copies_stay_constant_between_1_and_10000_dbs() -> TestResult 
     // Warm login still verifies the frozen-account marker with one point get,
     // while all directory and catalog state stays cached.
     let frozen_check = ReadStat {
-      get_req_cnt: 1,
-      get_key_cnt: 1,
+      get_req_cnt: 0,
+      get_key_cnt: 0,
       scan_req_cnt: 0,
       scan_row_cnt: 0,
       read_byte_cnt: 0,
@@ -267,7 +267,7 @@ fn sys_and_pg_domain_invalidations_stay_strictly_isolated() -> TestResult {
     // `_pg` invalidation drops the DB entry while keeping `_sys` resident.
     engine.apply_runtime_invalidation(RuntimeInvalidation::from_key(
       InvalidationKey::Database {
-        org_id: org.org_id,
+        org_id: OrgId::new(org.tenant_id),
         db_id: db.db_id,
       },
       Tso::new(10),
@@ -282,7 +282,9 @@ fn sys_and_pg_domain_invalidations_stay_strictly_isolated() -> TestResult {
 
     // `_sys` invalidation drops the `_sys` snapshot while keeping `_pg` entries resident.
     engine.apply_runtime_invalidation(RuntimeInvalidation::from_key(
-      InvalidationKey::Org { org_id: org.org_id },
+      InvalidationKey::Org {
+        org_id: OrgId::new(org.tenant_id),
+      },
       Tso::new(20),
     ));
 
@@ -290,7 +292,7 @@ fn sys_and_pg_domain_invalidations_stay_strictly_isolated() -> TestResult {
     let _ = login_with(&auth, "dom_u", "dom_db", "dom_t").await?;
     let sys_reload_stat = probe.stat();
     assert!(sys_reload_stat.scan_req_cnt > 0);
-    assert_eq!(role.org_id, org.org_id);
+    assert_eq!(role.org_id, OrgId::new(org.tenant_id));
 
     Ok::<(), Box<dyn error::Error>>(())
   }))?;

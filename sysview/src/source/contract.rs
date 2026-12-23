@@ -91,11 +91,11 @@ pub trait MetaSource {
   /// Role membership pairs `(granted role, member role)` of one org.
   fn role_member_li(&self, org: OrgId) -> &[(String, String)];
   /// Every role of `org`, in catalog order.
-  fn role_li(&self, org: OrgId) -> &[OrgRole];
+  fn role_li(&self, org: OrgId) -> &[PgRoleMeta];
   /// Role by PostgreSQL OID inside one org.
-  fn role_by_oid(&self, org: OrgId, oid: u32) -> Option<OrgRole>;
+  fn role_by_oid(&self, org: OrgId, oid: u32) -> Option<PgRoleMeta>;
   /// Role by catalog role identifier, resolved through the role index.
-  fn role_by_id(&self, org: OrgId, role_id: RoleId) -> Option<OrgRole>;
+  fn role_by_id(&self, org: OrgId, role_id: RoleId) -> Option<PgRoleMeta>;
   /// Defining SQL recorded for a view, if the catalog stores it.
   fn view_definition(&self, org: OrgId, db: DatabaseId, view_id: u32) -> Option<String>;
   /// Trigger descriptor addressed by its PostgreSQL OID.
@@ -258,9 +258,9 @@ pub trait CatalogSource {
 /// Role and membership slice used by `pg_roles` and privilege checks.
 pub trait RoleSource {
   fn role_member_li(&self, org: OrgId) -> &[(String, String)];
-  fn role_li(&self, org: OrgId) -> &[OrgRole];
-  fn role_by_oid(&self, org: OrgId, oid: u32) -> Option<OrgRole>;
-  fn role_by_id(&self, org: OrgId, role_id: RoleId) -> Option<OrgRole>;
+  fn role_li(&self, org: OrgId) -> &[PgRoleMeta];
+  fn role_by_oid(&self, org: OrgId, oid: u32) -> Option<PgRoleMeta>;
+  fn role_by_id(&self, org: OrgId, role_id: RoleId) -> Option<PgRoleMeta>;
 }
 
 /// Routine and extension slice used by `pg_proc` and `pg_extension`.
@@ -402,13 +402,13 @@ impl<T: MetaSource + ?Sized> RoleSource for T {
   fn role_member_li(&self, org: OrgId) -> &[(String, String)] {
     MetaSource::role_member_li(self, org)
   }
-  fn role_li(&self, org: OrgId) -> &[OrgRole] {
+  fn role_li(&self, org: OrgId) -> &[PgRoleMeta] {
     MetaSource::role_li(self, org)
   }
-  fn role_by_oid(&self, org: OrgId, oid: u32) -> Option<OrgRole> {
+  fn role_by_oid(&self, org: OrgId, oid: u32) -> Option<PgRoleMeta> {
     MetaSource::role_by_oid(self, org, oid)
   }
-  fn role_by_id(&self, org: OrgId, role_id: RoleId) -> Option<OrgRole> {
+  fn role_by_id(&self, org: OrgId, role_id: RoleId) -> Option<PgRoleMeta> {
     MetaSource::role_by_id(self, org, role_id)
   }
 }

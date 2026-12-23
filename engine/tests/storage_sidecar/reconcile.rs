@@ -1,5 +1,8 @@
 //! Sidecar concurrency and scaling tests without persistent `b'u'` owner keys.
 
+use anydb_base::OrgId;
+use anydb_spi_type::PrincipalId;
+
 use super::*;
 
 #[cfg(feature = "pgvector")]
@@ -41,9 +44,9 @@ fn gin_interleaved_transactions_keep_db_balance_and_zero_owner_keys() -> TestRes
       .await
       .map_err(|err| err.to_string())?;
     let mut auth_a = auth_lookup(org.clone(), db.clone(), role).identity;
-    auth_a.user_id = Some(UserId::new(101));
+    auth_a.principal_id = PrincipalId::new(101).expect("principal");
     let mut auth_b = auth_a.clone();
-    auth_b.user_id = Some(UserId::new(102));
+    auth_b.principal_id = PrincipalId::new(102).expect("principal");
     let mut session_a = EmbedSqlSession::new(Rc::clone(&engine), auth_a);
     let mut session_b = EmbedSqlSession::new(Rc::clone(&engine), auth_b);
     for stmt in [
@@ -65,9 +68,12 @@ fn gin_interleaved_transactions_keep_db_balance_and_zero_owner_keys() -> TestRes
     )
     .await?;
     run_sql(&mut session_a, "COMMIT").await?;
-    assert!(storage_balance(&engine, org.org_id, db.db_id) > 0);
+    assert!(storage_balance(&engine, OrgId::new(org.tenant_id), db.db_id) > 0);
     run_sql(&mut session_b, "DROP TABLE conc_gin").await?;
-    assert_eq!(storage_balance(&engine, org.org_id, db.db_id), 0);
+    assert_eq!(
+      storage_balance(&engine, OrgId::new(org.tenant_id), db.db_id),
+      0
+    );
     assert_no_owner_keys(&engine).await;
     Ok(())
   }))
@@ -89,7 +95,7 @@ fn large_hnsw_flush_does_not_scan_the_whole_prefix() -> TestResult {
       .await
       .map_err(|err| err.to_string())?;
     let mut auth = auth_lookup(org.clone(), db.clone(), role).identity;
-    auth.user_id = Some(UserId::new(101));
+    auth.principal_id = anydb_spi_type::PrincipalId::new(101).ok_or("zero principal")?;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
     for stmt in [
       "CREATE EXTENSION IF NOT EXISTS vector",
@@ -101,7 +107,7 @@ fn large_hnsw_flush_does_not_scan_the_whole_prefix() -> TestResult {
     }
     let (_, _, prefix) = table_and_index(
       &engine,
-      org.org_id,
+      anydb_base::OrgId::new(org.tenant_id),
       db.db_id,
       "large_hnsw",
       "large_hnsw_emb",

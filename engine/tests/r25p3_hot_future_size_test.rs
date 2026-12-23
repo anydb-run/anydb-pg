@@ -7,9 +7,9 @@ use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgResult, SqlSessionSpi};
-use anydb_plugin_spi::PluginSet;
-use anydb_runtime::AnyDbConfig;
-use anydb_runtime_mock::MockCdcFeed;
+use anydb_plugin_core::PluginSet;
+use anydb_pg_engine::AnyDbConfig;
+use anydb_pg_engine::cdc_feed::BackgroundCdcFeed;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -41,7 +41,7 @@ fn row_text_li(out: ExecOutput<'_>) -> Vec<Vec<Option<String>>> {
 
 async fn setup_session() -> Result<
   (
-    AnyDbInstance<ScopedMemKvStore, MockCdcFeed>,
+    AnyDbInstance<ScopedMemKvStore, BackgroundCdcFeed>,
     EmbedSqlSession<ScopedMemKvStore>,
   ),
   Box<dyn error::Error>,

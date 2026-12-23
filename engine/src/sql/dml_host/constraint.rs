@@ -1,9 +1,10 @@
 //! Row constraint validation: enums, NOT NULL, CHECK and foreign keys.
 
+use anydb_base::DatabaseId;
 use anydb_catalog::{FkAction, FkMatch};
 use anydb_index::Row;
-use anydb_spi_kv::KvStore;
 use anydb_pg_err::{SQLSTATE_INTERNAL_ERROR, SQLSTATE_UNDEFINED_OBJECT};
+use anydb_spi_kv::KvStore;
 use ihash::{HashMap, HashSet};
 
 use super::{
@@ -11,7 +12,10 @@ use super::{
   partition::TargetStoreSpec,
   *,
 };
-use crate::{engine::IncomingFk, pl_host::EmbedRoutineHost};
+use crate::{
+  engine::{IncomingFk, OrgId},
+  pl_host::EmbedRoutineHost,
+};
 
 mod fk_probe;
 
@@ -79,7 +83,11 @@ pub(super) fn validate_enum_not_null<B: KvStore + Clone + 'static>(
     };
     if has_enum
       && let Some(oid) = column.enum_type_oid
-      && let Some(item) = dir.enum_by_oid(bridge.auth.org_id, bridge.auth.db_id, oid)
+      && let Some(item) = dir.enum_by_oid(
+        OrgId::new(bridge.auth.tenant_id.get()),
+        DatabaseId::new(bridge.auth.db_id.get()),
+        oid,
+      )
     {
       check_enum_label(item, value)?;
     }
@@ -231,8 +239,8 @@ fn resolve_ref_table_meta<B: KvStore + Clone + 'static>(
   fk: &ForeignKey,
 ) -> PgResult<TableMeta> {
   let dir = bridge.engine.catalog.dir.borrow();
-  let org_id = bridge.auth.org_id;
-  let db_id = bridge.auth.db_id;
+  let org_id = OrgId::new(bridge.auth.tenant_id.get());
+  let db_id = DatabaseId::new(bridge.auth.db_id.get());
   let ref_name = fk.ref_table.as_str();
   let found = match &fk.ref_schema {
     Some(schema_name) => {

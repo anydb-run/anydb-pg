@@ -12,7 +12,7 @@ use std::error;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{QueryOutcome, SessionHandle};
 use anydb_pg_proto::PgResult;
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
@@ -171,7 +171,7 @@ fn r8p4_pk_paths_agree_and_invalid_keys_keep_pg_diagnostics() -> TestResult {
     exec(&mut session, "CREATE DATABASE r8p4_clone TEMPLATE anydb").await?;
     let mut clone = sql(
       instance
-        .session_as("anydb", "r8p4_clone", "anydb")
+        .session_as("default", "r8p4_clone", "anydb")
         .await,
     )?;
     let cloned = exec(

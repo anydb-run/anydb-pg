@@ -10,7 +10,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{DatabaseId, IndexId, KeyspaceCodec, OrgId, TimeoutBudget};
+use anydb_base::{DatabaseId, IndexId, OrgId, TimeoutBudget};
 use anydb_catalog::{
   CatalogInvalidation, CatalogMutation, FIRST_USER_OID, IndexMeta, IndexState, commit_mutation_li,
   try_handle_col,
@@ -20,12 +20,15 @@ use anydb_ddl::{
   SafePointReq, load_table, table_lock_key,
 };
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, TopologyRuntime, auth::auth_lookup, run_topology_with_boot,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, TopologyRuntime,
+  auth::auth_lookup,
+  cdc_feed::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
+  run_topology_with_boot,
 };
-use anydb_plugin_spi::PluginSet;
-use anydb_runtime::{AnyDbConfig, CdcFeedSpi, CdcOpen, RuntimeCdcFeed};
+use anydb_plugin_core::PluginSet;
+use anydb_spi_kv::{KeyRange, KvStore};
+use anydb_spi_type::KeyspaceCodec;
 use anydb_store::index_range;
 use ddl_run::run;
 use hio::{MockRuntime, yield_now};
@@ -58,7 +61,7 @@ impl<B: KvStore + Clone + 'static> CdcOpen<B> for IdleCdcFeed {
     _client: &B,
     _keyspace: &KeyspaceCodec,
     _cfg: anydb_cdc::PipelineCfg,
-  ) -> anydb_runtime::Result<RuntimeCdcFeed<Self>> {
+  ) -> anydb_pg_engine::Result<RuntimeCdcFeed<Self>> {
     Ok(RuntimeCdcFeed::new(IdleCdcFeed))
   }
 }
@@ -100,7 +103,7 @@ async fn setup() -> Result<Ctx, Box<dyn error::Error>> {
     .seed("acme", "recovery_db", "alice", Default::default())
     .await
     .map_err(|err| format!("seed: {err}"))?;
-  let org_id = org.org_id;
+  let org_id = OrgId::new(org.tenant_id);
   let db_id = database.db_id;
   let auth = auth_lookup(org, database, role).identity.clone();
   let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);

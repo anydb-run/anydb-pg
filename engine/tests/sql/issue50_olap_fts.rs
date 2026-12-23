@@ -6,7 +6,7 @@ use std::error;
 use anydb_base::{Oid, TimeoutBudget};
 use anydb_pg_engine::{EmbedSqlSession, QueryOutcome};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 

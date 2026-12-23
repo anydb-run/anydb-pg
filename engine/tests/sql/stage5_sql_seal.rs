@@ -8,17 +8,19 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleScope, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{DatabaseMeta, TableMeta};
 use anydb_exec::{TABLE_STAT_COL, stats_key};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_org::OrgMeta;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup, tier2::HioSpill};
+use anydb_pg_engine::{
+  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, EngineCtx, auth::auth_lookup, tier2::HioSpill,
+};
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_plan::stats::decode_analyze_resp;
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_tenant::CapMask;
 use anydb_sql_dialect::PgDialect;
 use anydb_sql_vm::{RoutineOutput, RoutineVm};
+use anydb_tenant::TenantMeta;
 use anydb_trigger::{
   Event, EventSet, Level, ReplRole, RowImage, StackGuard, Timing, TransitionCapture, TriggerMeta,
   TriggerRunner, TriggerSet,
@@ -52,7 +54,7 @@ async fn new_session() -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn erro
 struct TestEngine {
   engine: Rc<EngineCtx<ScopedMemKvStore>>,
   session: EmbedSqlSession<ScopedMemKvStore>,
-  org: OrgMeta,
+  org: TenantMeta,
   database: DatabaseMeta,
   org_id: OrgId,
   db_id: DatabaseId,
@@ -72,7 +74,7 @@ impl TestEngine {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let lookup = auth_lookup(org.clone(), database.clone(), role);
     let session = EmbedSqlSession::new(Rc::clone(&engine), lookup.identity);
@@ -101,13 +103,14 @@ impl TestEngine {
   ) -> Result<EmbedSqlSession<ScopedMemKvStore>, Box<dyn error::Error>> {
     let role = self
       .engine
-      .create_role(
+      .create_role(CreateRoleSpec::login(
         self.org_id,
         self.db_id,
         name,
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::from_raw(0),
         None,
-      )
+      ))
       .await?;
     exec_ok(
       &mut self.session,
@@ -462,11 +465,6 @@ fn dag_scan_reapplies_row_security_predicate() -> TestResult {
     ] {
       exec_ok(&mut te.session, sql).await?;
     }
-    exec_ok(
-      &mut te.session,
-      "INSERT INTO rls_gate VALUES (1, 'alice'), (2, 'bob'), (3, 'bob')",
-    )
-    .await?;
     let mut bob = te.role_session("bob").await?;
     assert_eq!(
       run_row_li(&mut bob, "SELECT id FROM rls_gate ORDER BY id").await?,

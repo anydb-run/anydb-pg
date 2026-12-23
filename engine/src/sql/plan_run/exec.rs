@@ -2,11 +2,15 @@
 
 use core::cell::Cell;
 
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
+use anydb_spi_type::TableId;
 
-use super::budget::{delay_abortable, run_with_budget};
-use super::super::{prelude::*, *};
-use crate::pl_host::RoutineTrampoline;
+use super::{
+  super::{prelude::*, *},
+  budget::{delay_abortable, run_with_budget},
+};
+use crate::{engine::OrgId, pl_host::RoutineTrampoline};
 
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   pub(super) async fn run_plan_point_update(
@@ -112,7 +116,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       guard.set_lock_wait_ms(self.effective_timeout().lock_ms);
       if fence_armed {
         for fence in &fence_li {
-          guard.set_schema_fence(*fence);
+          if fence.table_id.get() > TableId::STATIC_MAX {
+            guard.set_schema_fence(*fence);
+          }
         }
       }
       // One statement reads one snapshot. A freshly opened transaction or
@@ -146,9 +152,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       engine_rc: Rc::clone(&self.engine),
       auth: &self.identity.auth,
       auth_clone: self.identity.auth.clone(),
-      login_role_name: self.identity.login_auth.role_name.as_str(),
+      login_role_name: self.identity.login_auth.principal_name.as_ref(),
       bypass_rls: self.identity.bypass_rls,
       txn: txn_rc,
+      static_rel_txn: Some(Rc::clone(&self.txn.static_rel_txn)),
       overlay_empty,
       explicit_txn: explicit,
       txn_start_ts: stmt_read_ts,
@@ -172,8 +179,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       stale_schema: Cell::new(false),
       listening_channel_li: self.engine.tier2.listening_channel_li(
         self.env.tier2_id,
-        self.identity.auth.org_id,
-        self.identity.auth.db_id,
+        OrgId::new(self.identity.auth.tenant_id.get()),
+        DatabaseId::new(self.identity.auth.db_id.get()),
       ),
       tier2_id: self.env.tier2_id,
       trampoline: RoutineTrampoline::default(),
@@ -452,8 +459,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
               let committed = self.txn.notify_buf.commit();
               self.engine.tier2.deliver_from(
                 u32::try_from(self.backend_pid()).unwrap_or(0),
-                self.identity.auth.org_id,
-                self.identity.auth.db_id,
+                OrgId::new(self.identity.auth.tenant_id.get()),
+                DatabaseId::new(self.identity.auth.db_id.get()),
                 &committed,
               );
             }

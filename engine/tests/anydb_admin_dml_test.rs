@@ -1,37 +1,21 @@
-//! E2E DML, permission enforcement, and cross-DB shared `<prefix>_sys` tests.
+//! E2E R14 native `anydb.*` static-table DML, write-policy enforcement, and R03 usage tests.
 
-use anydb_base::{DatabaseId, UserId};
 #[path = "support/mod.rs"]
 mod support;
 
-use std::{error, rc::Rc, str::from_utf8};
+use std::{error, rc::Rc};
 
-use anydb_admin_core::{
-  AdminIdentity, FrozenAdminSpi, KvAdminPlane, OrgAdminSpi, UsageReading, UserAdminSpi,
-  spi::UsageKeyReq,
-};
-use anydb_base::{EngineKind, OrgId, RoleId, RoleScope, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_org::{DEFAULT_ORG, seed_org_id};
-use anydb_pg_engine::{EmbedOrgStore, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgModule, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_proto::ServerModule;
+use anydb_spi_tenant::CapMask;
+use anydb_spi_type::EngineId;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), Box<dyn error::Error>>;
-
-fn platform_identity(org_id: OrgId) -> AdminIdentity {
-  AdminIdentity {
-    org_id,
-    org_name: String::from("sys"),
-    role_id: RoleId::new(1),
-    role_name: String::from("root"),
-    user_id: None,
-    scope: RoleScope::ClusterSuperuser,
-    platform: true,
-  }
-}
 
 async fn run_sql(
   session: &mut EmbedSqlSession<ScopedMemKvStore>,
@@ -134,23 +118,7 @@ async fn exec_extended_ok(
   }
 }
 
-fn sq(text: &str) -> String {
-  text.replace('\'', "''")
-}
-
-use anydb_admin_core::UsageAdminSpi as _;
-use anydb_catalog::Catalog;
-use anydb_engine_spi::{EngineAuthSpi, EngineLoginReq};
-use anydb_pg_engine::PgOrgAuth;
-use anydb_pg_proto::{
-  ClientExchange, SCRAM_DEFAULT_ITERATION, ScramError, ServerExchange, ServerSecret,
-};
-
-type ProvisionOut = (
-  Rc<EngineCtx<ScopedMemKvStore>>,
-  ScopedMemKvStore,
-  EmbedOrgStore<ScopedMemKvStore>,
-);
+type ProvisionOut = (Rc<EngineCtx<ScopedMemKvStore>>, ScopedMemKvStore);
 
 fn admin_provision_engine(
   cluster: &MockKvCluster,
@@ -179,8 +147,9 @@ fn admin_provision_engine(
     sys_ks,
     &pg_cfg,
   )?);
-  let store = engine.org_store()?;
-  Ok((engine, pg_client, store))
+  let pg_schemas: Vec<_> = PgModule.static_schema_li().iter().collect();
+  engine.register_static_schemas(&pg_schemas);
+  Ok((engine, pg_client))
 }
 
 #[path = "anydb_admin_dml_test/org_and_usage.rs"]

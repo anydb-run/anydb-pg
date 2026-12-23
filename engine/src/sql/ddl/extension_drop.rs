@@ -1,7 +1,8 @@
 //! Extension drop ordering and scope teardown.
 
+use anydb_base::DatabaseId;
+use anydb_plugin_core::LocalPluginCallCtx;
 use anydb_spi_kv::KvStore;
-use anydb_plugin_spi::LocalPluginCallCtx;
 
 use super::prelude::*;
 
@@ -38,10 +39,12 @@ pub(super) fn persisted_ext_record<B: KvStore + Clone + 'static>(
   auth: &SessionIdentity,
   name: &str,
 ) -> Option<PersistedExtension> {
-  if let Some(record) = engine
-    .plugin
-    .host
-    .ext_record_of(auth.org_id, auth.db_id, name)
+  let org_id = OrgId::new(auth.tenant_id.get());
+  if let Some(record) =
+    engine
+      .plugin
+      .host
+      .ext_record_of(org_id, DatabaseId::new(auth.db_id.get()), name)
   {
     return Some(record);
   }
@@ -49,7 +52,10 @@ pub(super) fn persisted_ext_record<B: KvStore + Clone + 'static>(
     .plugin
     .reg
     .borrow()
-    .installed_in(engine.plugin_scope(auth.org_id, auth.db_id), name)
+    .installed_in(
+      engine.plugin_scope(org_id, DatabaseId::new(auth.db_id.get())),
+      name,
+    )
     .map(|ext| PersistedExtension {
       name: ext.name.clone(),
       schema: ext.schema.clone(),
@@ -73,7 +79,8 @@ pub(super) async fn drop_extension_scope<B: KvStore + Clone + 'static>(
   cascade: bool,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let scope = engine.plugin_scope(auth.org_id, auth.db_id);
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let scope = engine.plugin_scope(org_id, DatabaseId::new(auth.db_id.get()));
   let mut order_li = Vec::new();
   {
     let registry = engine.plugin.reg.borrow();
@@ -91,14 +98,14 @@ pub(super) async fn drop_extension_scope<B: KvStore + Clone + 'static>(
       let prev = engine
         .plugin
         .host
-        .ext_meta_of(auth.org_id, auth.db_id, key)
+        .ext_meta_of(org_id, DatabaseId::new(auth.db_id.get()), key)
         .and_then(|(schema_id, object_id)| {
           persisted_ext_record(engine, auth, key).map(|record| (schema_id, object_id, record))
         });
       (key.clone(), prev)
     })
     .collect();
-  let mut host = LocalPluginCallCtx::new(None, None).with_scope(scope);
+  let mut host = LocalPluginCallCtx::default().with_scope(scope);
   match plugin_txn {
     Some(state_rc) => {
       let mut delta = PluginDelta::new(scope);
@@ -107,7 +114,7 @@ pub(super) async fn drop_extension_scope<B: KvStore + Clone + 'static>(
         .reg
         .borrow_mut()
         .drop_extension_recorded(name, true, cascade, Some(&mut host), &mut delta)
-        .map_err(|err| *err)?;
+        .map_err(super::extension::plugin_err_diag)?;
       let mut state = state_rc.borrow_mut();
       for op in delta.into_op_li() {
         state.push(DbUndoOp::Registry(op));
@@ -119,15 +126,15 @@ pub(super) async fn drop_extension_scope<B: KvStore + Clone + 'static>(
         .reg
         .borrow_mut()
         .drop_extension_cascade_in(scope, name, true, Some(&mut host), cascade)
-        .map_err(|err| *err)?;
+        .map_err(super::extension::plugin_err_diag)?;
     }
   }
   for (key, prev) in prev_li {
     if let Some((schema_id, object_id, _)) = &prev {
       catalog_store::delete_ext_row(
         &engine.catalog.kv,
-        auth.org_id,
-        auth.db_id,
+        org_id,
+        DatabaseId::new(auth.db_id.get()),
         *schema_id,
         *object_id,
         budget,
@@ -146,11 +153,11 @@ pub(super) async fn drop_extension_scope<B: KvStore + Clone + 'static>(
     let _ = engine
       .plugin
       .host
-      .take_ext_meta(auth.org_id, auth.db_id, &key);
+      .take_ext_meta(org_id, DatabaseId::new(auth.db_id.get()), &key);
     let _ = engine
       .plugin
       .host
-      .take_ext_record(auth.org_id, auth.db_id, &key);
+      .take_ext_record(org_id, DatabaseId::new(auth.db_id.get()), &key);
   }
   if plugin_txn.is_none() {
     let mut reg = engine.plugin.reg.borrow_mut();

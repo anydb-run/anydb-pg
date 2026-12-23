@@ -12,18 +12,18 @@ use anydb_base::{ColId, DatabaseId, OrgId, RoleId, SqlType, TableId, TierPolicy,
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableMeta};
 use anydb_exec::DataRow;
 use anydb_expr::EvalEffect;
-use anydb_spi_kv::KvStore;
 use anydb_pg_err::{SQLSTATE_SYNTAX_ERROR, SQLSTATE_UNDEFINED_COLUMN};
 use anydb_pg_parser::{Alias, Expr, ExprAstId, Node, NodeList, Parsed, Stmt, StmtId};
 use anydb_pg_proto::{FormatCode, TransactionStatus};
 use anydb_plan::ViewMeta;
+use anydb_spi_kv::KvStore;
 use anydb_sql_dialect::PgDialect;
 use anydb_trigger::{Event, Level, RowImage, Timing, TriggerSet};
 use hio_sync::{AbortToken, Mutex};
 
 use super::*;
 use crate::{
-  EmbedSqlSession,
+  EmbedSqlSession, engine,
   engine::{
     EmbedCatalog, ObjAclKind, PRIV_DELETE, PRIV_INSERT, PRIV_SELECT, PRIV_UPDATE, ViewEntry,
   },
@@ -143,8 +143,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     };
     let required = view_required_priv(parsed, stmt_id, &view.meta, event);
     let rel_id = view_trigger_rel_id(
-      self.identity.auth.org_id,
-      self.identity.auth.db_id,
+      engine::OrgId::new(self.identity.auth.tenant_id.get()),
+      DatabaseId::new(self.identity.auth.db_id.get()),
       view.entry_meta.view_id,
     );
     let Some(trigger_set) = self.engine.tier2.trigger_set(rel_id) else {
@@ -233,9 +233,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       engine_rc: Rc::clone(&self.engine),
       auth: &self.identity.auth,
       auth_clone: self.identity.auth.clone(),
-      login_role_name: self.identity.login_auth.role_name.as_str(),
+      login_role_name: self.identity.login_auth.principal_name.as_ref(),
       bypass_rls: self.identity.bypass_rls,
       txn: Rc::clone(&txn_rc),
+      static_rel_txn: Some(Rc::clone(&self.txn.static_rel_txn)),
       overlay_empty,
       explicit_txn: explicit,
       txn_start_ts: stmt_read_ts,
@@ -259,8 +260,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       stale_schema: Cell::new(false),
       listening_channel_li: self.engine.tier2.listening_channel_li(
         self.env.tier2_id,
-        self.identity.auth.org_id,
-        self.identity.auth.db_id,
+        engine::OrgId::new(self.identity.auth.tenant_id.get()),
+        DatabaseId::new(self.identity.auth.db_id.get()),
       ),
       tier2_id: self.env.tier2_id,
       trampoline: RoutineTrampoline::default(),
@@ -373,8 +374,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         let committed = self.txn.notify_buf.commit();
         self.engine.tier2.deliver_from(
           u32::try_from(self.backend_pid()).unwrap_or(0),
-          self.identity.auth.org_id,
-          self.identity.auth.db_id,
+          engine::OrgId::new(self.identity.auth.tenant_id.get()),
+          DatabaseId::new(self.identity.auth.db_id.get()),
           &committed,
         );
       }
@@ -409,8 +410,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   ) -> Option<ResolvedView> {
     let parts = node_list_idents(arena, relation)?;
     let lower: Vec<String> = parts.iter().map(|part| part.to_ascii_lowercase()).collect();
-    let org_id = self.identity.auth.org_id;
-    let db_id = self.identity.auth.db_id;
+    let org_id = engine::OrgId::new(self.identity.auth.tenant_id.get());
+    let db_id = DatabaseId::new(self.identity.auth.db_id.get());
     let dir = self.engine.catalog.dir.borrow();
     let mut found: Option<(ViewEntry, String)> = None;
     if lower.len() > 1 {
@@ -436,7 +437,12 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     if entry.materialized {
       return None;
     }
-    let meta = view_table_meta(&entry, org_id, db_id, self.identity.auth.role_id);
+    let meta = view_table_meta(
+      &entry,
+      org_id,
+      db_id,
+      engine::RoleId::new(self.identity.auth.principal_id.get()),
+    );
     let query_sql = entry.query_sql.trim().trim_end_matches(';').trim();
     let from_sql = if query_sql.is_empty() || entry.meta.col_li.is_empty() {
       format!(

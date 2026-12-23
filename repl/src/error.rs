@@ -122,6 +122,12 @@ impl From<Error> for PgDiag {
   }
 }
 
+impl From<Error> for anydb_spi_sql::SqlErr {
+  fn from(err: Error) -> Self {
+    Self::ReplFail(err.to_string().into())
+  }
+}
+
 impl From<Error> for BaseError {
   /// Maps one replication failure onto the engine SPI error surface.
   ///

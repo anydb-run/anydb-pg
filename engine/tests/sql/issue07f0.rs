@@ -2,11 +2,12 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{EngineKind, RoleScope, TimeoutBudget, TimeoutCeiling};
-use anydb_org::RoleMember;
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
+use anydb_pg_engine::{
+  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, PgRoleMember, auth::auth_lookup,
+};
 use anydb_pg_proto::{BindReq, SqlSessionSpi, TransactionStatus};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_tenant::CapMask;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use portal::{diag, exec, expect_sqlstate, portal_tag, row_text_li, superuser_session, text_li};
@@ -24,13 +25,14 @@ fn database_scoped_role_is_denied_admin_commands() -> TestResult {
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let bob = engine
-      .create_role(
-        org.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(org.tenant_id),
         database.db_id,
         "bob",
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::from_raw(0),
         None,
-      )
+      ))
       .await?;
     let auth = auth_lookup(org, database, bob).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
@@ -133,24 +135,23 @@ fn set_role_switches_current_user_and_keeps_session_user() -> TestResult {
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let bob = engine
-      .create_role(
-        org.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(org.tenant_id),
         database.db_id,
         "bob",
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::from_raw(0),
         None,
-      )
+      ))
       .await?;
     engine
       .grant_role_member(
-        &RoleMember {
-          org_id: org.org_id,
-          engine: EngineKind::Pg,
+        &PgRoleMember {
+          org_id: OrgId::new(org.tenant_id),
           role_id: bob.role_id,
           member_id: alice.role_id,
+          grantor_id: alice.role_id,
           admin_option: false,
-          inherit_option: true,
-          set_option: true,
         },
         TimeoutBudget::empty(),
       )

@@ -1,8 +1,10 @@
 //! Row handle encoding and plan reference helpers.
 
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 
 use super::{prelude::*, *};
+use crate::engine::OrgId;
 
 /// Builds a raw usage snapshot from the committed scalar counters of this core.
 pub(crate) fn build_usage_snapshot<B: KvStore + Clone + 'static>(
@@ -38,7 +40,11 @@ pub(crate) fn table_meta_for<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .table_by_id(auth.org_id, auth.db_id, table_id)
+    .table_by_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      table_id,
+    )
     .map(|table| table.meta.clone())
     .ok_or_else(|| {
       pg_error(

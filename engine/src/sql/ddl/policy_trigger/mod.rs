@@ -1,5 +1,6 @@
 //! Row-level security policy DDL and trigger target resolution.
 
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 
 use super::{
@@ -9,7 +10,7 @@ use super::{
   parse_util::{collect_ident_list, node_list_name},
   prelude::*,
 };
-use crate::engine::ObjAclKind;
+use crate::engine::{ObjAclKind, OrgId};
 
 pub(super) async fn exec_create_policy<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
@@ -31,7 +32,12 @@ pub(super) async fn exec_create_policy<B: KvStore + Clone + 'static>(
         .catalog
         .dir
         .borrow()
-        .table_in(auth.org_id, auth.db_id, schema_id, name)
+        .table_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          name,
+        )
         .is_some()
     })
     .ok_or_else(|| {
@@ -60,7 +66,12 @@ pub(super) async fn exec_create_policy<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .table_in(auth.org_id, auth.db_id, schema_id, &table_name)
+    .table_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+      &table_name,
+    )
     .map(|embed| (embed.meta.table_id, embed.meta.owner))
     .ok_or_else(|| {
       PgDiag::new(
@@ -74,7 +85,11 @@ pub(super) async fn exec_create_policy<B: KvStore + Clone + 'static>(
   let live_pid = if local_pid.is_none() {
     catalog_store::live_policy_id(
       &engine.catalog.kv,
-      (auth.org_id, auth.db_id, schema_id),
+      (
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+      ),
       table_id.get(),
       &policy_name,
       budget,
@@ -94,7 +109,11 @@ pub(super) async fn exec_create_policy<B: KvStore + Clone + 'static>(
     Some(id) => id,
     None => u64::from(
       engine
-        .alloc_oid(auth.org_id, auth.db_id, budget)
+        .alloc_oid(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          budget,
+        )
         .await
         .map_err(store_diag)?,
     ),
@@ -124,8 +143,8 @@ pub(super) async fn exec_create_policy<B: KvStore + Clone + 'static>(
   catalog_store::persist_policy_row(
     &engine.catalog.kv,
     catalog_store::MetaKey {
-      org_id: auth.org_id,
-      db_id: auth.db_id,
+      org_id: OrgId::new(auth.tenant_id.get()),
+      db_id: DatabaseId::new(auth.db_id.get()),
       schema_id,
       object_id: pid,
     },
@@ -139,7 +158,12 @@ pub(super) async fn exec_create_policy<B: KvStore + Clone + 'static>(
   {
     let mut dir = engine.catalog.dir.borrow_mut();
     let embed = dir
-      .table_mut_in(auth.org_id, auth.db_id, schema_id, &table_name)
+      .table_mut_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+        &table_name,
+      )
       .ok_or_else(|| {
         PgDiag::new(
           SQLSTATE_UNDEFINED_TABLE,
@@ -174,22 +198,34 @@ pub(super) async fn bump_table_version<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .table_by_id(auth.org_id, auth.db_id, table_id)
+    .table_by_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      table_id,
+    )
     .map(|table| table.meta.clone())
   else {
     return Ok(());
   };
   meta.table_version = meta.table_version.saturating_add(1);
-  let part_entry = engine
-    .tier2
-    .part_snapshot_for_table(auth.org_id, auth.db_id, table_id.get());
+  let part_entry = engine.tier2.part_snapshot_for_table(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    table_id.get(),
+  );
   engine
-    .persist_table_meta_with_part(auth.org_id, auth.db_id, &meta, part_entry.as_ref(), budget)
+    .persist_table_meta_with_part(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      &meta,
+      part_entry.as_ref(),
+      budget,
+    )
     .await
     .map_err(store_diag)?;
   if let Some(slot) = engine.catalog.dir.borrow_mut().table_mut_in(
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     meta.schema_id,
     meta.name.as_str(),
   ) {
@@ -219,10 +255,20 @@ pub(super) fn resolve_trigger_relation<B: KvStore + Clone + 'static>(
     resolve_object_schema(engine, auth, table_parts, search_li, |schema_id, name| {
       let dir = engine.catalog.dir.borrow();
       dir
-        .table_in(auth.org_id, auth.db_id, schema_id, name)
+        .table_in(
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          name,
+        )
         .is_some()
         || dir
-          .view_in(auth.org_id, auth.db_id, schema_id, name)
+          .view_in(
+            OrgId::new(auth.tenant_id.get()),
+            DatabaseId::new(auth.db_id.get()),
+            schema_id,
+            name,
+          )
           .is_some()
     })
     .ok_or_else(|| {
@@ -232,7 +278,12 @@ pub(super) fn resolve_trigger_relation<B: KvStore + Clone + 'static>(
       )
     })?;
   let dir = engine.catalog.dir.borrow();
-  if let Some(embed) = dir.table_in(auth.org_id, auth.db_id, schema_id, &name) {
+  if let Some(embed) = dir.table_in(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    schema_id,
+    &name,
+  ) {
     return Ok(TriggerTargetRel {
       schema_id,
       name,
@@ -243,14 +294,19 @@ pub(super) fn resolve_trigger_relation<B: KvStore + Clone + 'static>(
       column_li: embed.meta.column_li.clone(),
     });
   }
-  if let Some(view) = dir.view_in(auth.org_id, auth.db_id, schema_id, &name) {
+  if let Some(view) = dir.view_in(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    schema_id,
+    &name,
+  ) {
     let view_id = view.meta.view_id;
     let is_materialized = view.materialized;
     drop(dir);
     let owner = effective_obj_owner(
       engine,
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       ObjAclKind::View,
       u64::from(view_id),
       schema_id,
@@ -259,7 +315,11 @@ pub(super) fn resolve_trigger_relation<B: KvStore + Clone + 'static>(
     return Ok(TriggerTargetRel {
       schema_id,
       name,
-      rel_id: view_trigger_rel_id(auth.org_id, auth.db_id, view_id),
+      rel_id: view_trigger_rel_id(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        view_id,
+      ),
       owner,
       is_view: true,
       is_materialized,

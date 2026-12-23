@@ -130,8 +130,19 @@ impl OrgCatalog {
   /// the next reload or `apply_org_dbs` replaces the descriptors atomically.
   pub(crate) fn evict_org(&mut self, org_id: OrgId) {
     self.org_dbs_loaded.remove(&org_id);
+    self.evict_org_names(org_id);
+  }
+
+  /// Drops cached name <-> id entries of one org.
+  pub(crate) fn evict_org_names(&mut self, org_id: OrgId) {
     self.org_name.remove(&org_id);
     self.org_by_name.retain(|_, id| *id != org_id);
+  }
+
+  /// Drops every cached org name <-> id entry.
+  pub(crate) fn clear_all_org_names(&mut self) {
+    self.org_name.clear();
+    self.org_by_name.clear();
   }
 
   /// Stable identifiers of every table resident in one database.

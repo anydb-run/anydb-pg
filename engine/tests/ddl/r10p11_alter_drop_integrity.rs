@@ -233,3 +233,35 @@ fn r10p11_drop_not_null_rejects_primary_key_column() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn r10p11_failing_multi_action_keeps_dir_and_kv_synced() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let (_engine, mut session, _org_id, _db_id) = new_session().await?;
+    run(
+      &mut session,
+      "CREATE TABLE parted_conflict_test (a int unique, b char) PARTITION BY LIST (a)",
+    )
+    .await?;
+    run(
+      &mut session,
+      "CREATE TABLE parted_conflict_test_1 PARTITION OF parted_conflict_test (b unique) FOR VALUES IN (1, 2)",
+    )
+    .await?;
+    let err = run_err(
+      &mut session,
+      "ALTER TABLE parted_conflict_test DROP b, ADD b char",
+    )
+    .await?;
+    assert_eq!(err.sqlstate, "0A000");
+    run(
+      &mut session,
+      "INSERT INTO parted_conflict_test (a, b) VALUES (1, 'a')",
+    )
+    .await?;
+    run(&mut session, "DROP TABLE parted_conflict_test").await?;
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

@@ -2,13 +2,12 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OrgId, PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{
   DataRowFieldList, ExecOutput, SimpleStreamChunk, SimpleStreamStart, SqlSessionSpi,
 };
-use anydb_runtime::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -201,7 +200,7 @@ fn simple_stream_runs_stats_opt_and_enforces_txn_guards() -> TestResult {
     let (org, database, role) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
     let identity = auth_lookup(org, database, role).identity;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), identity);

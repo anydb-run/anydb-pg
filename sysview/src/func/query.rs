@@ -285,7 +285,15 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
 
   pub(super) fn expand_schema(&self, schema: &str) -> String {
     if schema == "$user" {
-      self.ctx.session.user_name.clone()
+      let user = self.ctx.session.user_name.as_str();
+      if crate::is_system_schema(user)
+        || user.eq_ignore_ascii_case(ANYDB_SCHEMA)
+        || user.eq_ignore_ascii_case(CRON_SCHEMA)
+      {
+        String::new()
+      } else {
+        self.ctx.session.user_name.clone()
+      }
     } else {
       String::from(schema)
     }
@@ -372,7 +380,7 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
 
   /// Orgs the session may enumerate.
   pub(super) fn visible_org_li(&self) -> Vec<OrgId> {
-    if !matches!(self.ctx.session.scope, RoleScope::ClusterSuperuser) {
+    if !self.ctx.session.is_superuser {
       return vec![self.ctx.session.org_id];
     }
     let mut org_li = Vec::new();

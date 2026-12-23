@@ -1,8 +1,11 @@
 //! Binder catalog snapshot over one core directory.
 
-use core::{cell::Cell, cmp::Ordering, hash::Hash, result::Result as CoreResult};
+use core::{cell::Cell, cmp::Ordering, fmt, hash::Hash, result::Result as CoreResult};
 
 use anydb_plan::StatsCatalog;
+use anydb_plugin_core::PluginFuncDef as CorePluginFuncDef;
+use anydb_spi_plugin::PluginFuncDef;
+use anydb_spi_type::SqlType as SpiSqlType;
 use wsieve::WSieve;
 
 use super::*;
@@ -262,7 +265,7 @@ impl CatalogSnapCache {
 }
 
 /// Binder catalog snapshot over one core's directory.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub(crate) struct EmbedCatalog {
   pub db_li: Vec<DatabaseMeta>,
   pub schema_li: Vec<SchemaMeta>,
@@ -270,7 +273,7 @@ pub(crate) struct EmbedCatalog {
   pub view_li: Vec<ViewMeta>,
   pub sequence_li: Vec<SequenceMeta>,
   pub enum_li: Vec<EnumTypeMeta>,
-  pub role_li: Vec<OrgRole>,
+  pub role_li: Vec<PgRoleRecord>,
   pub role_member_li: Vec<(LocalHipStr<'static>, LocalHipStr<'static>)>,
   pub trigger_li: Vec<TriggerMeta>,
   pub publication_li: Vec<PublicationMeta>,
@@ -278,6 +281,16 @@ pub(crate) struct EmbedCatalog {
   pub replication_slot_li: Vec<ReplicationSlotMeta>,
   pub plugin_reg: Option<Rc<RefCell<PluginRegistry>>>,
   pub sql_func_li: Vec<SqlRoutine>,
+}
+
+impl fmt::Debug for EmbedCatalog {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("EmbedCatalog")
+      .field("db_cnt", &self.db_li.len())
+      .field("table_cnt", &self.table_li.len())
+      .field("view_cnt", &self.view_li.len())
+      .finish_non_exhaustive()
+  }
 }
 
 impl EmbedCatalog {
@@ -292,7 +305,7 @@ impl EmbedCatalog {
       .saturating_add(self.view_li.capacity() * size_of::<ViewMeta>())
       .saturating_add(self.sequence_li.capacity() * size_of::<SequenceMeta>())
       .saturating_add(self.enum_li.capacity() * size_of::<EnumTypeMeta>())
-      .saturating_add(self.role_li.capacity() * size_of::<OrgRole>())
+      .saturating_add(self.role_li.capacity() * size_of::<PgRoleRecord>())
       .saturating_add(
         self.role_member_li.capacity() * size_of::<(LocalHipStr<'static>, LocalHipStr<'static>)>(),
       )
@@ -472,10 +485,12 @@ impl CatalogView for EmbedCatalog {
         return None;
       }
     }
-    self
-      .plugin_reg
-      .as_ref()
-      .and_then(|reg| reg.borrow().resolve_func(name, arg_ty_li.len()).cloned())
+    self.plugin_reg.as_ref().and_then(|reg| {
+      reg
+        .borrow()
+        .resolve_func(name, arg_ty_li.len())
+        .map(CorePluginFuncDef::to_spi_def)
+    })
   }
 
   fn plugin_op(
@@ -484,10 +499,13 @@ impl CatalogView for EmbedCatalog {
     left_ty: Option<SqlType>,
     right_ty: SqlType,
   ) -> Option<PluginOpDef> {
-    self
-      .plugin_reg
-      .as_ref()
-      .and_then(|reg| reg.borrow().resolve_op(symbol, left_ty, right_ty).cloned())
+    let to_spi = |ty: SqlType| SpiSqlType::from_type_id(ty.type_id()).unwrap_or(SpiSqlType::Unknown);
+    self.plugin_reg.as_ref().and_then(|reg| {
+      reg
+        .borrow()
+        .resolve_op(symbol, left_ty.map(to_spi), to_spi(right_ty))
+        .cloned()
+    })
   }
 
   fn plugin_type(&self, name: &str) -> Option<PluginTypeDef> {

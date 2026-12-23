@@ -2,8 +2,8 @@
 
 use core::str::FromStr;
 
-use anydb_engine_spi::{ReplSourceSpi, ReplicaTag};
 use anydb_pg_proto::{DynamicOidMap, PgLsn, PgOutputVersion, ReplMsg, quote_ident};
+use anydb_spi_sql::ReplicaTag;
 use hio::{Either, select};
 use hio_sync::AbortToken;
 
@@ -354,7 +354,7 @@ impl PgReplSubscriber {
           };
           let mut source = PgReplSource::new(&mut self.state, &mut *sink);
           source
-            .apply_batch(&batch, abort)
+            .apply_batch_abortable(&batch, Some(abort))
             .await
             .map_err(|err| Error::Backend(err.to_string()))?;
           applied = true;

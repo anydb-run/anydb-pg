@@ -14,12 +14,12 @@ use core::{
 };
 use std::{borrow::Cow, io::Error as IoError, rc::Rc, time::Instant};
 
-use anydb_base::{Error as BaseError, PgDiag, TimeoutBudget, TimeoutKind};
-use anydb_engine_spi::{ConnLease, EngineAuthSpi, ResumedConn as NetResumedConn, SessionIdentity};
+use anydb_base::{Error as BaseError, PgDiag, TimeoutKind};
 use anydb_net::{
-  CancelRegistry, CancelReq, CoreServer, PID_NODE_MASK, SessionIdentityTable, Shutdown,
-  is_local_pid, is_valid_session_pid, pid_node_id,
+  CancelRegistry, CancelReq, CoreServer, PID_NODE_MASK, ResumedConn as NetResumedConn,
+  SessionIdentityTable, Shutdown, is_local_pid, is_valid_session_pid, pid_node_id,
 };
+use anydb_spi_tenant::{ConnLease, EngineAuthSpi, SessionIdentity};
 use anydb_pg_err::{
   SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_CANNOT_CONNECT_NOW,
   SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_CATALOG_NAME,

@@ -1,3 +1,7 @@
+use anydb_base::OrgId;
+use anydb_pg_engine::CreateRoleSpec;
+use anydb_spi_tenant::CapMask;
+
 use super::*;
 use crate::support;
 
@@ -7,7 +11,7 @@ fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
   rt.block_on(Box::pin(async {
     let (engine, lookup, org, database, _role) = new_seeded_engine().await?;
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), lookup.identity.clone());
-    let epoch0 = engine.db_epoch(org.org_id, database.db_id);
+    let epoch0 = engine.db_epoch(OrgId::new(org.tenant_id), database.db_id);
 
     // strip_comments with nested block & line comments.
     let c_rows = run_rows(
@@ -33,7 +37,7 @@ fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
       "CREATE INDEX idx_widgets_label ON widgets (label)",
     )
     .await?;
-    assert!(engine.db_epoch(org.org_id, database.db_id) > epoch0);
+    assert!(engine.db_epoch(OrgId::new(org.tenant_id), database.db_id) > epoch0);
 
     exec_ok(
       &mut session,
@@ -101,13 +105,14 @@ fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
         .is_empty()
     );
     let bob_role = engine
-      .create_role(
-        org.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(org.tenant_id),
         database.db_id,
         "billing_reader",
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::EMPTY,
         None,
-      )
+      ))
       .await?;
     let bob_lookup = auth_lookup(org.clone(), database.clone(), bob_role);
     let mut bob_session = EmbedSqlSession::new(Rc::clone(&engine), bob_lookup.identity);

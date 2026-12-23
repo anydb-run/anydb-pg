@@ -3,7 +3,7 @@
 use std::error;
 
 use anydb_pg_proto::PgResult;
-use anydb_runtime::AnyDbConfig;
+use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use ihash::HashSet;
 
@@ -30,7 +30,7 @@ fn hash_partition_children_get_distinct_constraint_oid() -> TestResult {
         .await,
     )?;
     let dir = engine.probe().dir.borrow();
-    let org = dir.org("anydb").expect("org");
+    let org = dir.org("default").expect("org");
     let db = dir.database(org, "anydb").expect("database");
     let mut oid_li = Vec::new();
     for name in ["parts", "parts_p0", "parts_p1", "parts_p2", "parts_p3"] {
@@ -77,7 +77,7 @@ fn attach_partition_gives_the_child_a_fresh_constraint_oid() -> TestResult {
     )?;
     let child_before = {
       let dir = engine.probe().dir.borrow();
-      let org = dir.org("anydb").expect("org");
+      let org = dir.org("default").expect("org");
       let db = dir.database(org, "anydb").expect("database");
       dir
         .table(org, db, "child")
@@ -90,7 +90,7 @@ fn attach_partition_gives_the_child_a_fresh_constraint_oid() -> TestResult {
         .await,
     )?;
     let dir = engine.probe().dir.borrow();
-    let org = dir.org("anydb").expect("org");
+    let org = dir.org("default").expect("org");
     let db = dir.database(org, "anydb").expect("database");
     let parent_oid_li: HashSet<u32> = dir
       .table(org, db, "parent")

@@ -1,9 +1,12 @@
 //! Foreign-key reference resolution and validation.
 
+use anydb_base::DatabaseId;
+
 use super::{
   resolve::{collect_target_meta_li, scan_rows_with_ctx},
   *,
 };
+use crate::engine::OrgId;
 
 pub(in crate::sql::ddl) fn resolve_ref_meta_for_ddl<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
@@ -23,7 +26,12 @@ pub(in crate::sql::ddl) fn resolve_ref_meta_for_ddl<B: KvStore + Clone + 'static
             .catalog
             .dir
             .borrow()
-            .table_in(auth.org_id, auth.db_id, sid, name)
+            .table_in(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              sid,
+              name,
+            )
             .is_some()
       });
     if let Some((sid, _)) = target_schema_matches
@@ -33,8 +41,11 @@ pub(in crate::sql::ddl) fn resolve_ref_meta_for_ddl<B: KvStore + Clone + 'static
     }
   } else if ref_parts.len() == 2 {
     let dir = engine.catalog.dir.borrow();
-    if let Some(schema) = dir.schema(auth.org_id, auth.db_id, &ref_parts[0])
-      && schema.schema_id == self_meta.schema_id
+    if let Some(schema) = dir.schema(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      &ref_parts[0],
+    ) && schema.schema_id == self_meta.schema_id
       && ref_parts[1].eq_ignore_ascii_case(self_meta.name.as_str())
     {
       return Ok(self_meta.clone());
@@ -46,7 +57,12 @@ pub(in crate::sql::ddl) fn resolve_ref_meta_for_ddl<B: KvStore + Clone + 'static
       .catalog
       .dir
       .borrow()
-      .table_in(auth.org_id, auth.db_id, sid, name)
+      .table_in(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        sid,
+        name,
+      )
       .is_some()
   });
   let Some((sid, tbl_name)) = resolved else {
@@ -62,7 +78,12 @@ pub(in crate::sql::ddl) fn resolve_ref_meta_for_ddl<B: KvStore + Clone + 'static
     .catalog
     .dir
     .borrow()
-    .table_in(auth.org_id, auth.db_id, sid, &tbl_name)
+    .table_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      sid,
+      &tbl_name,
+    )
     .map(|embed| embed.meta.clone())
     .ok_or_else(|| {
       pg_error(
@@ -109,10 +130,7 @@ pub(in crate::sql::ddl) fn resolve_ref_col_li_for_ddl(
   Ok(out)
 }
 
-pub(in crate::sql::ddl) fn ref_has_matching_unique(
-  ref_meta: &TableMeta,
-  ref_col_li: &[ColId],
-) -> bool {
+pub(in crate::sql::ddl) fn ref_has_matching_unique(ref_meta: &TableMeta, ref_col_li: &[ColId]) -> bool {
   if ref_col_li.is_empty() {
     return false;
   }

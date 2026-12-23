@@ -18,6 +18,7 @@ mod db_clone_acl;
 mod default_acl;
 mod dispatch;
 mod drop;
+mod enum_type;
 mod extension;
 mod extension_drop;
 mod extension_install;
@@ -37,6 +38,7 @@ mod prelude;
 mod pubsub;
 mod role_sql;
 mod routine;
+mod routine_c;
 mod schema_type;
 pub(crate) mod storage;
 mod table;
@@ -54,3 +56,4 @@ pub(crate) use self::{
   },
   temp::{drop_session_temp_tables, sweep_stale_temp_tables},
 };
+pub use self::database_role::PgTenantDestroy;

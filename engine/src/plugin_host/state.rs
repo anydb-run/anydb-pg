@@ -10,7 +10,7 @@ pub(crate) type ExtMap = HashMap<String, PersistedExtension>;
 pub(crate) type MetaLocMap = HashMap<String, MetaLoc>;
 /// Runtime extension state owned by exactly one [`PluginScope`].
 ///
-/// The compiled-in [`anydb_plugin_spi::BuiltinCatalog`] is shared by every
+/// The compiled-in [`anydb_plugin_core::BuiltinCatalog`] is shared by every
 /// database on a worker core; everything that can differ per database lives
 /// here so no record, locator or loaded C function leaks across scopes.
 #[derive(Default, Clone)]

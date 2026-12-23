@@ -1,16 +1,19 @@
 //! Bound plan cache and plan lookup over the shared `anydb_plan` cache.
 
-use anydb_base::{EngineKind, Oid, SchemaId, TableId};
+use anydb_base::{DatabaseId, Oid, SchemaId, TableId};
 use anydb_exec::dialect_policy;
-use anydb_spi_kv::KvStore;
 use anydb_pg_binder::Binder;
 use anydb_plan::{
   opt::OptimizerPipeline,
   plan_cache::{NormalizedSql, PlanKey, PlanScope, PlanScopeRef, normalize_sql, normalize_sql_key},
 };
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::CapMask;
+use anydb_spi_type::EngineId;
 use anydb_sql_dialect::{MariaDbSqlMode, PgDialect, SQL_MODE_VAR};
 
 use super::{prelude::*, tier2::Tier2ExecReq, *};
+use crate::engine::{OrgId, RoleId};
 
 /// Epoch component of every key in this core-local cache.
 ///
@@ -73,11 +76,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .get(SQL_MODE_VAR)
       .map_or(0, |text| u64::from(MariaDbSqlMode::parse(text).0.bits()));
     PlanScopeRef {
-      engine: EngineKind::Pg,
+      engine: EngineId::PG,
       epoch: PLAN_KEY_EPOCH,
-      org_id: self.identity.auth.org_id,
-      db_id: self.identity.auth.db_id,
-      role_id: self.identity.auth.role_id,
+      org_id: OrgId::new(self.identity.auth.tenant_id.get()),
+      db_id: DatabaseId::new(self.identity.auth.db_id.get()),
+      role_id: RoleId::new(self.identity.auth.principal_id.get()),
       bypass_rls: self.identity.bypass_rls,
       mode_bits,
       schema_path: search_path,
@@ -116,8 +119,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     if entry.table_ver_li.is_empty() {
       return true;
     }
-    let org_id = self.identity.auth.org_id;
-    let db_id = self.identity.auth.db_id;
+    let org_id = OrgId::new(self.identity.auth.tenant_id.get());
+    let db_id = DatabaseId::new(self.identity.auth.db_id.get());
     let dir = self.engine.catalog.dir.borrow();
     entry.table_ver_li.iter().all(|(table_id, version)| {
       dir
@@ -131,7 +134,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     CachedPlan {
       entry,
       cache_gen: self.engine.plan_cache_gen(),
-      role_id: self.identity.auth.role_id,
+      role_id: RoleId::new(self.identity.auth.principal_id.get()),
       bypass_rls: self.identity.bypass_rls,
       search_path: self.plan_search_path().to_owned(),
       time_zone: self.effective_time_zone_str().to_owned(),
@@ -142,7 +145,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   pub(super) fn cached_plan_entry(&self, prepared: &Prepared) -> Option<Rc<CachedPlanEntry>> {
     let cached = prepared.cached_plan.as_ref()?;
     if cached.cache_gen != self.engine.plan_cache_gen()
-      || cached.role_id != self.identity.auth.role_id
+      || cached.role_id != RoleId::new(self.identity.auth.principal_id.get())
       || cached.bypass_rls != self.identity.bypass_rls
       || cached.search_path != self.plan_search_path()
       || cached.time_zone != self.effective_time_zone_str()
@@ -268,18 +271,22 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let tz = self.effective_time_zone_str();
     let ctx = BindContext::new(
-      self.identity.auth.org_id,
-      self.identity.auth.db_id,
-      self.identity.auth.db_name.as_str(),
-      self.identity.auth.role_name.as_str(),
+      OrgId::new(self.identity.auth.tenant_id.get()),
+      DatabaseId::new(self.identity.auth.db_id.get()),
+      self.identity.auth.db_name.as_ref(),
+      self.identity.auth.principal_name.as_ref(),
     )
     .with_search_path(&path_ref_li)
     .with_time_zone(tz);
     let role = RoleContext {
-      role_id: self.identity.auth.role_id,
+      role_id: RoleId::new(self.identity.auth.principal_id.get()),
       is_superuser: self.identity.auth.is_superuser,
       bypass_rls: self.identity.bypass_rls,
-      scope: self.identity.auth.scope,
+      cap_mask: if self.identity.auth.is_superuser {
+        CapMask::ALL
+      } else {
+        CapMask::from_raw(0)
+      },
     };
     (ctx, role)
   }

@@ -7,9 +7,8 @@
 //! after every resident cache entry and active session of that organization
 //! has been removed and no cold load remains in flight.
 
-use anydb_base::{OrgId, Tso};
+use anydb_base::OrgId;
 use anydb_catalog::CatalogInvalidation;
-use anydb_org::OrgInvalidation;
 use hio_chan::{TrySendErr, oneshot};
 use ihash::{HashMap, HashSet};
 
@@ -182,7 +181,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     self.catalog.dir.borrow_mut().evict_org(org_id);
     self.inval.org_cache.borrow_mut().evict_org_all(org_id);
     self.clear_role_snapshot_cache_org(org_id);
-    self.invalidate_org_plane_li(OrgInvalidation::org(org_id, Tso::ZERO));
+    self.invalidate_sys_org_cache(org_id);
     self
       .catalog
       .kv

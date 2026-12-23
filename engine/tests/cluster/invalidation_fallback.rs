@@ -9,12 +9,11 @@ use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget, TimeoutCei
 use anydb_catalog::{CatalogInvalidation, SchemaFence};
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_org::{EnabledEngineSet, OrgMeta};
 use anydb_pg_engine::{
-  EngineCtx, RuntimeInvalidation,
+  AnyDbConfig, EngineCtx, RuntimeInvalidation,
   instance::topology::{CoreReport, NodeCoordinator},
 };
-use anydb_runtime::AnyDbConfig;
+use anydb_tenant::TenantMeta;
 use hio::MockRuntime;
 use hio_chan::{MAsyncRx, mpmc, oneshot};
 use hio_exec::timeout;
@@ -185,14 +184,10 @@ fn org_mutation_forwards_a_org_invalidation() -> TestResult {
     let (tx, mut rx) = mpmc::bounded_async::<CatalogInvalidation>(8);
     engine.set_invalidation_tx(tx);
     let org_id = OrgId::new(7);
-    let org = OrgMeta {
-      org_id,
+    let org = TenantMeta {
+      tenant_id: org_id.get(),
       name: "org".into(),
-      timeout_ceiling: TimeoutCeiling::default(),
-      max_conn: 0,
-      require_tls: false,
-      suspended: false,
-      enabled_engine_set: EnabledEngineSet::ALL,
+      ..TenantMeta::default()
     };
     engine
       .update_org(&org)
@@ -265,7 +260,7 @@ fn recreated_database_survives_the_tombstone_cap() -> TestResult {
       )
       .await
       .map_err(|err| err.to_string())?;
-    let org_id = org.org_id;
+    let org_id = OrgId::new(org.tenant_id);
     let db_id = db.db_id;
     let drop_ts = engine
       .probe()
@@ -476,11 +471,11 @@ fn four_core_org_routing_drops_cold_orgs_and_hits_only_active_cores() -> TestRes
                 .await
                 .map_err(|err| err.to_string())?;
               engine
-                .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+                .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
                 .await
                 .map_err(|err| err.to_string())?;
               ready_tx
-                .send((1, org.org_id, db.db_id))
+                .send((1, OrgId::new(org.tenant_id), db.db_id))
                 .await
                 .map_err(|_| String::from("ready channel closed"))?;
               go1_rx
@@ -497,7 +492,7 @@ fn four_core_org_routing_drops_cold_orgs_and_hits_only_active_cores() -> TestRes
                 }
               };
               let expected = InvalidationKey::Table {
-                org_id: org.org_id,
+                org_id: OrgId::new(org.tenant_id),
                 db_id: db.db_id,
                 schema_id: SchemaId::new(1),
                 table_id: TableId::new(9_001),
@@ -523,11 +518,11 @@ fn four_core_org_routing_drops_cold_orgs_and_hits_only_active_cores() -> TestRes
                 .await
                 .map_err(|err| err.to_string())?;
               engine
-                .ensure_db_loaded(org.org_id, db.db_id, TimeoutBudget::empty())
+                .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
                 .await
                 .map_err(|err| err.to_string())?;
               ready_tx
-                .send((2, org.org_id, db.db_id))
+                .send((2, OrgId::new(org.tenant_id), db.db_id))
                 .await
                 .map_err(|_| String::from("ready channel closed"))?;
               go2_rx
@@ -544,7 +539,7 @@ fn four_core_org_routing_drops_cold_orgs_and_hits_only_active_cores() -> TestRes
                 }
               };
               let expected = InvalidationKey::Table {
-                org_id: org.org_id,
+                org_id: OrgId::new(org.tenant_id),
                 db_id: db.db_id,
                 schema_id: SchemaId::new(1),
                 table_id: TableId::new(9_002),

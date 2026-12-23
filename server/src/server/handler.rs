@@ -4,14 +4,19 @@ use core::{result::Result as StdResult, time::Duration};
 use std::rc::Rc;
 
 use anydb_base::Error as BaseError;
-use anydb_engine_spi::{
-  EngineAuthSpi, HandshakeOutcome, InlineOutcome, ProtocolServerSpi, RawConn,
-  ResumedConn as NetResumedConn, RunOutcome,
+use anydb_net::{
+  CancelReq, CoreHook, IdleTls, NetTcpStream, NetUdsStream, ProtocolServerSpi, RawConn,
+  ResumedConn as NetResumedConn, Result as NetLayerResult, RunOutcome,
 };
-use anydb_net::{CancelReq, CoreHook};
+use anydb_spi_net::{
+  HandshakeOutcome, IdleParkReq as SpiIdleParkReq, IdleSessionSpi, IdleTls as SpiIdleTls,
+  InlineOutcome, NetErr, ProtocolServerSpi as SpiProtocolServer, RawConn as SpiRawConn,
+  RunOutcome as SpiRunOutcome, SpiResumedConn, SpiRunOutcome as SpiServerRunOutcome,
+};
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::{AuthLookup, ReplHandlerSpi, SqlSessionSpi};
-use hio::{Either, select};
+use anydb_spi_tenant::EngineAuthSpi;
+use hio::{Either, select, tls::TlsState};
 use hio_exec::{sleep, timeout};
 use hio_sync::AbortToken;
 
@@ -35,7 +40,15 @@ pub struct PgHandler<S, R, A, H, O> {
   pub(super) net: NetCfg,
 }
 
-impl<S, R, A, H, O> ProtocolServerSpi for PgHandler<S, R, A, H, O>
+impl<S, R, A, H, O> PgHandler<S, R, A, H, O> {
+  /// Builds a protocol handler around shared server state, opener, and network config.
+  #[must_use]
+  pub fn new(server: Rc<Server<S, R, A, H>>, open: O, net: NetCfg) -> Self {
+    Self { server, open, net }
+  }
+}
+
+impl<S, R, A, H, O> PgHandler<S, R, A, H, O>
 where
   S: SqlSessionSpi + 'static,
   R: ReplHandlerSpi + 'static,
@@ -43,14 +56,11 @@ where
   H: ClusterHookSpi + 'static,
   O: SessionOpenSpi<Session = S, Repl = R> + 'static,
 {
-  type Conn = PgConn<S, R>;
-  type Idle = PgIdleSession;
-
-  async fn handshake(
+  async fn handshake_inner(
     &self,
     raw: RawConn,
     abort: AbortToken,
-  ) -> StdResult<HandshakeOutcome<Self::Conn>, BaseError> {
+  ) -> StdResult<HandshakeOutcome<PgConn<S, R>>, BaseError> {
     // The source address is only available before `negotiate` consumes the
     // transport. A Unix-socket peer is a trusted local source.
     let source = match &raw {
@@ -109,12 +119,12 @@ where
     }
   }
 
-  async fn run_active(
+  async fn run_active_inner(
     &self,
-    mut conn: Self::Conn,
+    mut conn: PgConn<S, R>,
     abort: AbortToken,
     idle_park_delay: Duration,
-  ) -> RunOutcome<Self::Idle> {
+  ) -> RunOutcome<PgIdleSession> {
     let pid = conn.pid;
     // The driver owns the shutdown grace timer; wiring its token and grace
     // period into the session keeps one cancellation channel instead of two
@@ -132,11 +142,11 @@ where
     }
   }
 
-  async fn resume(
+  async fn resume_inner(
     &self,
-    idle: NetResumedConn<Self::Idle>,
+    idle: NetResumedConn<PgIdleSession>,
     abort: AbortToken,
-  ) -> StdResult<Self::Conn, BaseError> {
+  ) -> StdResult<PgConn<S, R>, BaseError> {
     pinned(|| {
       self
         .server
@@ -146,12 +156,7 @@ where
     .map_err(to_base)
   }
 
-  fn try_inline_idle(
-    &self,
-    _slot: &mut Self::Idle,
-    rx_buf: &[u8],
-    tx_buf: &mut Vec<u8>,
-  ) -> InlineOutcome {
+  fn try_inline_idle_inner(&self, rx_buf: &[u8], tx_buf: &mut Vec<u8>) -> InlineOutcome {
     let mut off = 0usize;
     while off < rx_buf.len() {
       let Some(&tag) = rx_buf.get(off) else {
@@ -198,12 +203,167 @@ where
     }
   }
 
-  fn handle_cancel(&self, id: u64, secret: &[u8]) -> bool {
+  fn handle_cancel_inner(&self, id: u64, secret: &[u8]) -> bool {
     let Ok(pid) = u32::try_from(id) else {
       return false;
     };
     CancelReq::new(pid, secret)
       .is_some_and(|req| self.server.dispatch_cancel(&req) != CancelMatch::Miss)
+  }
+}
+
+fn base_to_net_err(err: BaseError) -> NetErr {
+  match err {
+    BaseError::Io(io_err) => NetErr::Io(io_err.to_string().into()),
+    other => NetErr::Protocol(other.to_string().into()),
+  }
+}
+
+impl<S, R, A, H, O> ProtocolServerSpi for PgHandler<S, R, A, H, O>
+where
+  S: SqlSessionSpi + 'static,
+  R: ReplHandlerSpi + 'static,
+  A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
+  H: ClusterHookSpi + 'static,
+  O: SessionOpenSpi<Session = S, Repl = R> + 'static,
+{
+  type Conn = PgConn<S, R>;
+  type Idle = PgIdleSession;
+
+  async fn handshake(
+    &self,
+    raw: RawConn,
+    abort: AbortToken,
+  ) -> StdResult<HandshakeOutcome<Self::Conn>, BaseError> {
+    self.handshake_inner(raw, abort).await
+  }
+
+  async fn run_active(
+    &self,
+    conn: Self::Conn,
+    abort: AbortToken,
+    idle_park_delay: Duration,
+  ) -> RunOutcome<Self::Idle> {
+    self.run_active_inner(conn, abort, idle_park_delay).await
+  }
+
+  async fn resume(
+    &self,
+    idle: NetResumedConn<Self::Idle>,
+    abort: AbortToken,
+  ) -> StdResult<Self::Conn, BaseError> {
+    self.resume_inner(idle, abort).await
+  }
+
+  fn try_inline_idle(
+    &self,
+    _slot: &mut Self::Idle,
+    rx_buf: &[u8],
+    tx_buf: &mut Vec<u8>,
+  ) -> InlineOutcome {
+    self.try_inline_idle_inner(rx_buf, tx_buf)
+  }
+
+  fn handle_cancel(&self, id: u64, secret: &[u8]) -> bool {
+    self.handle_cancel_inner(id, secret)
+  }
+}
+
+impl<S, R, A, H, O> SpiProtocolServer for PgHandler<S, R, A, H, O>
+where
+  S: SqlSessionSpi + 'static,
+  R: ReplHandlerSpi + 'static,
+  A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
+  H: ClusterHookSpi + 'static,
+  O: SessionOpenSpi<Session = S, Repl = R> + 'static,
+{
+  type TcpStream = NetTcpStream;
+  type UdsStream = NetUdsStream;
+  type Conn = PgConn<S, R>;
+  type Session = PgIdleSession;
+  type UserTls = Box<TlsState>;
+
+  async fn handshake(
+    &self,
+    raw: SpiRawConn<Self::TcpStream, Self::UdsStream>,
+    abort: AbortToken,
+  ) -> StdResult<HandshakeOutcome<Self::Conn>, NetErr> {
+    let raw = match raw {
+      SpiRawConn::Tcp(stream, peer) => RawConn::Tcp(stream.into_inner(), peer),
+      SpiRawConn::Uds(stream) => RawConn::Uds(stream.into_inner()),
+    };
+    self
+      .handshake_inner(raw, abort)
+      .await
+      .map_err(base_to_net_err)
+  }
+
+  async fn run_active(
+    &self,
+    conn: Self::Conn,
+    abort: AbortToken,
+    idle_park_delay: Duration,
+  ) -> SpiServerRunOutcome<Self> {
+    match self.run_active_inner(conn, abort, idle_park_delay).await {
+      RunOutcome::Closed => SpiRunOutcome::Closed,
+      RunOutcome::Idle(park) => {
+        let park = *park;
+        let idle_timeout_ms = park.session.idle_timeout_ms();
+        let meta = park.session.idle_meta();
+        let tls = match park.tls {
+          IdleTls::Plain => SpiIdleTls::Plain,
+          IdleTls::Ktls => SpiIdleTls::Ktls,
+          IdleTls::UserTls(state) => SpiIdleTls::UserTls(state),
+        };
+        SpiRunOutcome::Idle(Box::new(SpiIdleParkReq {
+          io: NetTcpStream::new(park.io),
+          tls,
+          abort: park.abort,
+          session: park.session,
+          idle_timeout_ms,
+          deep_delay_ms: park.deep_delay_ms,
+          tenant_id: meta.map(|m| m.tenant_id),
+          deadline_ms: meta.map(|m| m.deadline_ms),
+        }))
+      }
+    }
+  }
+
+  async fn resume(
+    &self,
+    idle: SpiResumedConn<Self>,
+    abort: AbortToken,
+  ) -> StdResult<Self::Conn, NetErr> {
+    let tls = match idle.tls {
+      SpiIdleTls::Plain => IdleTls::Plain,
+      SpiIdleTls::Ktls => IdleTls::Ktls,
+      SpiIdleTls::UserTls(state) => IdleTls::UserTls(state),
+    };
+    let net_idle = NetResumedConn {
+      id: idle.id,
+      io: idle.io.into_inner(),
+      tls,
+      abort: idle.abort,
+      rx_prefix: idle.rx_prefix,
+      session: idle.session,
+    };
+    self
+      .resume_inner(net_idle, abort)
+      .await
+      .map_err(base_to_net_err)
+  }
+
+  fn try_inline_idle(
+    &self,
+    _slot: &mut Self::Session,
+    rx_buf: &[u8],
+    tx_buf: &mut Vec<u8>,
+  ) -> InlineOutcome {
+    self.try_inline_idle_inner(rx_buf, tx_buf)
+  }
+
+  fn handle_cancel(&self, id: u64, secret: &[u8]) -> bool {
+    self.handle_cancel_inner(id, secret)
   }
 }
 
@@ -253,9 +413,18 @@ where
   H: ClusterHookSpi + 'static,
   O: SessionOpenSpi<Session = S, Repl = R> + 'static,
 {
+  fn conn_accept(&self, _id: u64) -> NetLayerResult<()> {
+    if self.server.shutting_down.get() {
+      return Err(anydb_net::Error::State("shutting down"));
+    }
+    Ok(())
+  }
+
   fn conn_started(&self, id: u64, conn: &mut PgConn<S, R>) {
     self.server.id_pid.borrow_mut().insert(id, conn.pid);
   }
+
+  fn conn_resumed(&self, _id: u64, _conn: &mut PgConn<S, R>) {}
 
   async fn conn_closed(&self, id: u64) {
     let pid = self.server.id_pid.borrow_mut().remove(&id);

@@ -1,8 +1,10 @@
 //! Partition child enumeration and row routing for DML statements.
 
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 
 use super::*;
+use crate::engine::OrgId;
 
 pub(in crate::sql) type TargetStoreSpec = (String, TableMeta, TableStore);
 
@@ -44,7 +46,11 @@ pub(in crate::sql) fn collect_leaf_store_li<B: KvStore + Clone + 'static>(
         );
         continue;
       }
-      if let Some(child_embed) = dir.table_by_id(auth.org_id, auth.db_id, child_id) {
+      if let Some(child_embed) = dir.table_by_id(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        child_id,
+      ) {
         let store = TableStore::new(child_embed.meta.clone(), handle_col(&child_embed.meta))
           .map_err(store_error_diag)?;
         out.push((route.child_name, child_embed.meta.clone(), store));
@@ -134,8 +140,8 @@ pub(super) fn resolve_target_partition<B: KvStore + Clone + 'static>(
       .dir
       .borrow()
       .table_by_id(
-        bridge.auth.org_id,
-        bridge.auth.db_id,
+        OrgId::new(bridge.auth.tenant_id.get()),
+        DatabaseId::new(bridge.auth.db_id.get()),
         TableId::new(route.table_id),
       )
       .map(|embed| embed.meta.clone())
@@ -174,12 +180,11 @@ pub(super) fn validate_partition_boundary<B: KvStore + Clone + 'static>(
 ) -> PgResult<()> {
   let mut child_id = table.table_id;
   let mut depth = 0_u32;
-  while let Some(parent_id) =
-    bridge
-      .engine
-      .tier2
-      .parent_of_child(bridge.auth.org_id, bridge.auth.db_id, child_id)
-  {
+  while let Some(parent_id) = bridge.engine.tier2.parent_of_child(
+    OrgId::new(bridge.auth.tenant_id.get()),
+    DatabaseId::new(bridge.auth.db_id.get()),
+    child_id,
+  ) {
     depth = depth.saturating_add(1);
     if depth > 64 {
       return Err(pg_error(
@@ -192,7 +197,11 @@ pub(super) fn validate_partition_boundary<B: KvStore + Clone + 'static>(
       .catalog
       .dir
       .borrow()
-      .table_by_id(bridge.auth.org_id, bridge.auth.db_id, parent_id)
+      .table_by_id(
+        OrgId::new(bridge.auth.tenant_id.get()),
+        DatabaseId::new(bridge.auth.db_id.get()),
+        parent_id,
+      )
       .map(|embed| embed.meta.clone())
       .ok_or_else(|| {
         pg_error(
@@ -227,12 +236,11 @@ pub(super) fn validate_partition_boundary<B: KvStore + Clone + 'static>(
     let mut hops = 0_u32;
     while !in_target_subtree && hops < 64 {
       hops = hops.saturating_add(1);
-      let Some(ancestor_id) =
-        bridge
-          .engine
-          .tier2
-          .parent_of_child(bridge.auth.org_id, bridge.auth.db_id, routed_id)
-      else {
+      let Some(ancestor_id) = bridge.engine.tier2.parent_of_child(
+        OrgId::new(bridge.auth.tenant_id.get()),
+        DatabaseId::new(bridge.auth.db_id.get()),
+        routed_id,
+      ) else {
         break;
       };
       if ancestor_id == table.table_id {

@@ -12,23 +12,19 @@ use core::{
 };
 use std::rc::Rc;
 
-use anydb_base::{
-  DatabaseId, EngineKind, KeyspaceCodec, OrgId, SchemaId, TableId, TimeoutBudget, Tso,
-};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget, Tso};
 use anydb_catalog::{
   CATALOG_SCAN_PAGE_ROW_MAX, Catalog, MetaKind, MetaObject, MetaStream, TableMeta, hlc_to_tso_u64,
   is_cas_conflict, parse_meta_object_key, parse_obj_key, repl_slot_prefix, scan_range_page,
 };
 use anydb_cdc::{CdcChange, PipelineCfg};
 use anydb_ddl::SafePointSet;
-use anydb_engine_spi::ChangeOp;
-use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_pg_repl::{
   ChangeBatch, Error, MetaEvent, ReplBackend, ReplWrite, Result, SlotState, parse_event_key,
 };
-use anydb_runtime::runtime::{
-  BackgroundCdcFeed, CdcFeedSpi, CdcOpen, RuntimeCdcFeed, delete_gc_barrier, set_gc_barrier,
-};
+use anydb_spi_kv::{KvStore, KvTxn};
+use anydb_spi_sql::ChangeOp;
+use anydb_spi_type::{EngineId, KeyspaceCodec};
 use anydb_store::{Error as AnydbStoreError, SqlTxn, SqlTxnCfg};
 use hio::{Either, select};
 use hio_exec::sleep;
@@ -37,6 +33,9 @@ use ordkey::prefix_end;
 
 use crate::{
   catalog_store::codec::decode_publication_entry,
+  cdc_feed::{
+    BackgroundCdcFeed, CdcFeedSpi, CdcOpen, RuntimeCdcFeed, delete_gc_barrier, set_gc_barrier,
+  },
   engine::{DEFAULT_SCHEMA_ID, OrgCatalog, PendingKvStore, PublicationEntry},
   sql::ddl::storage::{decode_truncate_marker, truncate_marker_key},
 };
@@ -50,7 +49,7 @@ use self::pub_state::{FeedGuard, PublicationState};
 /// A tablesync worker may lag behind the publisher while it performs the
 /// initial `COPY`; keep a wider ordered buffer than the CDC default.
 fn repl_pipeline_cfg(start_ts: u64) -> PipelineCfg {
-  PipelineCfg::new(EngineKind::Pg, Tso::new(start_ts))
+  PipelineCfg::new(EngineId::PG, Tso::new(start_ts))
 }
 
 /// Allocates one cluster timestamp from `backend` without holding an open write set.

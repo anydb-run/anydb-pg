@@ -3,19 +3,18 @@
 use core::{marker::PhantomData, time::Duration};
 use std::rc::Rc;
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_ddl::SafePointSet;
-use anydb_engine_spi::SessionIdentity;
-use anydb_spi_kv::KvStore;
 use anydb_pg_proto::PgResult;
 use anydb_pg_repl::{PgReplService, ReplConfig};
 use anydb_pg_server::SessionOpenSpi;
-use anydb_runtime::{
-  Result,
-  runtime::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen},
-};
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::SessionIdentity;
 
-use crate::{EmbedReplBackend, EmbedSqlSession, EngineCtx, PendingKvStore};
+use crate::{
+  EmbedReplBackend, EmbedSqlSession, EngineCtx, PendingKvStore, Result,
+  cdc_feed::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen},
+};
 
 /// Opens the engine-side session and replication handles of accepted logins.
 ///
@@ -85,7 +84,12 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B> + 'static> KvOpene
       .engine
       .validate_session_access(auth, true, TimeoutBudget::empty())
       .await?;
-    let cfg = ReplConfig::new(auth.org_id, auth.db_id, auth.db_name.as_str());
+    let org_id = OrgId::new(auth.tenant_id.get());
+    let cfg = ReplConfig::new(
+      org_id,
+      DatabaseId::new(auth.db_id.get()),
+      auth.db_name.as_ref(),
+    );
     // The feed itself parks until a change arrives, so the idle window only
     // bounds how long one `poll` waits before returning a keepalive batch. Waking
     // at the keepalive cadence instead of a fixed 10ms tick removes the busy
@@ -94,7 +98,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B> + 'static> KvOpene
     let backend = self
       .engine
       .repl_backend_with_safe_point::<S>(
-        auth.org_id.get(),
+        org_id.get(),
         auth.db_id.get(),
         Rc::clone(&self.safe_point),
       )
@@ -103,7 +107,9 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B> + 'static> KvOpene
   }
 }
 
-impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B> + 'static> SessionOpenSpi for KvOpener<B, S> {
+impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B> + 'static> SessionOpenSpi
+  for KvOpener<B, S>
+{
   type Session = EmbedSqlSession<B>;
   type Repl = PgReplService<EmbedReplBackend<B, S>>;
 

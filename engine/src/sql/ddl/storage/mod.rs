@@ -1,10 +1,11 @@
 //! Table storage teardown and partition detach staging.
 
 use anydb_autoid::AutoIdKey;
+use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 
 use super::prelude::*;
-use crate::engine::auto_id_key_for_column;
+use crate::engine::{OrgId, auto_id_key_for_column};
 
 mod truncate;
 
@@ -64,7 +65,12 @@ async fn drop_one_table_in_with_gc<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .table_in(auth.org_id, auth.db_id, schema_id, name)
+    .table_in(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      schema_id,
+      name,
+    )
     .cloned()
   else {
     return Ok(false);
@@ -115,7 +121,10 @@ async fn drop_table_storage_with_gc<B: KvStore + Clone + 'static>(
   let owned_seq_li: Vec<(SchemaId, LocalHipStr<'static>, u32, AutoIdKey)> = {
     let dir = engine.catalog.dir.borrow();
     let mut out = Vec::new();
-    for entry in dir.sequence_li(auth.org_id, auth.db_id) {
+    for entry in dir.sequence_li(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+    ) {
       let Some((table_id, col_id)) = entry.owned_by else {
         continue;
       };
@@ -128,7 +137,7 @@ async fn drop_table_storage_with_gc<B: KvStore + Clone + 'static>(
           .0
       } else {
         AutoIdKey::column(
-          auth.org_id.get(),
+          auth.tenant_id.get(),
           auth.db_id.get(),
           0,
           entry.meta.pg_oid.get(),
@@ -166,7 +175,12 @@ async fn drop_table_storage_with_gc<B: KvStore + Clone + 'static>(
     .catalog
     .kv
     .delete_table_name_entry(
-      TableKey::new(auth.org_id, auth.db_id, schema_id, embed.meta.table_id),
+      TableKey::new(
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+        embed.meta.table_id,
+      ),
       embed.meta.name.as_str(),
       budget,
     )
@@ -176,19 +190,19 @@ async fn drop_table_storage_with_gc<B: KvStore + Clone + 'static>(
   // Evict local caches immediately after the descriptor drop commits and
   // converges, so a transient cleanup error cannot leave a dropped table live.
   engine.catalog.kv.cache().remove(TableKey::new(
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     schema_id,
     embed.meta.table_id,
   ));
-  engine
-    .catalog
-    .acl
-    .borrow_mut()
-    .drop_table_acl(auth.org_id, auth.db_id, embed.meta.table_id);
+  engine.catalog.acl.borrow_mut().drop_table_acl(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    embed.meta.table_id,
+  );
   engine.catalog.dir.borrow_mut().drop_table_in(
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     schema_id,
     embed.meta.name.as_str(),
   );
@@ -201,14 +215,14 @@ async fn drop_table_storage_with_gc<B: KvStore + Clone + 'static>(
     .catalog
     .auto_id
     .0
-    .invalidate_table(auth.org_id.get(), auth.db_id.get(), tid);
+    .invalidate_table(auth.tenant_id.get(), auth.db_id.get(), tid);
   // Also ensure the durable column watermarks are removed under the exact
   // `(org, db, column_domain, table_id)` prefix.
   engine
     .catalog
     .auto_id
     .0
-    .remove_table_budget(auth.org_id.get(), auth.db_id.get(), tid, budget)
+    .remove_table_budget(auth.tenant_id.get(), auth.db_id.get(), tid, budget)
     .await
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   let _ = engine.tier2.take_table_policy_id_li(tid);
@@ -220,7 +234,11 @@ async fn drop_table_storage_with_gc<B: KvStore + Clone + 'static>(
   for policy_id in policy_id_li {
     catalog_store::delete_policy_row(
       &engine.catalog.kv,
-      (auth.org_id, auth.db_id, schema_id),
+      (
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+      ),
       tid,
       policy_id,
       budget,
@@ -231,7 +249,11 @@ async fn drop_table_storage_with_gc<B: KvStore + Clone + 'static>(
   for trigger_id in trigger_id_li {
     catalog_store::delete_trigger_row(
       &engine.catalog.kv,
-      (auth.org_id, auth.db_id, schema_id),
+      (
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+      ),
       tid,
       trigger_id,
       budget,
@@ -241,8 +263,8 @@ async fn drop_table_storage_with_gc<B: KvStore + Clone + 'static>(
   }
   catalog_store::delete_table_acl_li(
     &engine.catalog.kv,
-    auth.org_id,
-    auth.db_id,
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
     embed.meta.table_id,
     budget,
   )
@@ -251,8 +273,8 @@ async fn drop_table_storage_with_gc<B: KvStore + Clone + 'static>(
   for (seq_schema, seq_name, seq_oid, seq_key) in owned_seq_li {
     catalog_store::delete_sequence_row(
       &engine.catalog.kv,
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       seq_schema,
       seq_oid,
       budget,
@@ -260,14 +282,14 @@ async fn drop_table_storage_with_gc<B: KvStore + Clone + 'static>(
     .await
     .map_err(engine_diag)?;
     engine.catalog.dir.borrow_mut().drop_sequence_in(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       seq_schema,
       &seq_name,
     );
     engine.catalog.sequence.borrow_mut().invalidate_seq(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       seq_schema,
       &seq_name,
     );
@@ -288,12 +310,19 @@ pub(super) async fn drop_owned_sequence_li<B: KvStore + Clone + 'static>(
     .catalog
     .dir
     .borrow()
-    .table_by_id(auth.org_id, auth.db_id, table_id)
+    .table_by_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      table_id,
+    )
     .map(|table| table.meta.clone());
   let owned_seq_li: Vec<(SchemaId, LocalHipStr<'static>, u32, AutoIdKey)> = {
     let dir = engine.catalog.dir.borrow();
     let mut out = Vec::new();
-    for entry in dir.sequence_li(auth.org_id, auth.db_id) {
+    for entry in dir.sequence_li(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+    ) {
       let Some((owner_table, owner_col)) = entry.owned_by else {
         continue;
       };
@@ -310,7 +339,7 @@ pub(super) async fn drop_owned_sequence_li<B: KvStore + Clone + 'static>(
               entry.meta.name.as_str()
             );
             AutoIdKey::column(
-              auth.org_id.get(),
+              auth.tenant_id.get(),
               auth.db_id.get(),
               0,
               entry.meta.pg_oid.get(),
@@ -319,7 +348,7 @@ pub(super) async fn drop_owned_sequence_li<B: KvStore + Clone + 'static>(
         }
       } else {
         AutoIdKey::column(
-          auth.org_id.get(),
+          auth.tenant_id.get(),
           auth.db_id.get(),
           0,
           entry.meta.pg_oid.get(),
@@ -337,8 +366,8 @@ pub(super) async fn drop_owned_sequence_li<B: KvStore + Clone + 'static>(
   for (seq_schema, seq_name, seq_oid, seq_key) in owned_seq_li {
     catalog_store::delete_sequence_row(
       &engine.catalog.kv,
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       seq_schema,
       seq_oid,
       budget,
@@ -346,14 +375,14 @@ pub(super) async fn drop_owned_sequence_li<B: KvStore + Clone + 'static>(
     .await
     .map_err(engine_diag)?;
     engine.catalog.dir.borrow_mut().drop_sequence_in(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       seq_schema,
       &seq_name,
     );
     engine.catalog.sequence.borrow_mut().invalidate_seq(
-      auth.org_id,
-      auth.db_id,
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
       seq_schema,
       &seq_name,
     );
@@ -370,26 +399,31 @@ pub(super) async fn stage_partition_detach<B: KvStore + Clone + 'static>(
   table_id: TableId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
-  let Some(parent_id) = engine
-    .tier2
-    .parent_of_child(auth.org_id, auth.db_id, table_id)
-  else {
+  let Some(parent_id) = engine.tier2.parent_of_child(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    table_id,
+  ) else {
     return Ok(());
   };
   let parent = engine
     .catalog
     .dir
     .borrow()
-    .table_by_id(auth.org_id, auth.db_id, parent_id)
+    .table_by_id(
+      OrgId::new(auth.tenant_id.get()),
+      DatabaseId::new(auth.db_id.get()),
+      parent_id,
+    )
     .map(|entry| (entry.meta.schema_id, entry.meta.name.to_string()));
   let Some((parent_schema, parent_name)) = parent else {
     return Ok(());
   };
-  let Some(mut snapshot) =
-    engine
-      .tier2
-      .part_snapshot_for_table(auth.org_id, auth.db_id, parent_id.get())
-  else {
+  let Some(mut snapshot) = engine.tier2.part_snapshot_for_table(
+    OrgId::new(auth.tenant_id.get()),
+    DatabaseId::new(auth.db_id.get()),
+    parent_id.get(),
+  ) else {
     return Ok(());
   };
   snapshot
@@ -398,8 +432,8 @@ pub(super) async fn stage_partition_detach<B: KvStore + Clone + 'static>(
   engine
     .persist_table_with_part(
       TableRef {
-        org_id: auth.org_id,
-        db_id: auth.db_id,
+        org_id: OrgId::new(auth.tenant_id.get()),
+        db_id: DatabaseId::new(auth.db_id.get()),
         schema_id: parent_schema,
         name: &parent_name,
       },

@@ -6,13 +6,13 @@
 //! local `engine/cdc` feed filters the applied writes and bidirectional
 //! replication can never echo.
 
-use anydb_base::{EngineKind, Error as BaseError, Result as BaseResult};
-use anydb_engine_spi::{ReplSourceSpi, ReplicaTag};
+use anydb_spi_sql::{ReplSourceSpi, ReplicaTag, SqlErr, SqlResult};
+use anydb_spi_type::EngineId;
 use anydb_pg_proto::PgOutputVersion;
 use hio_sync::AbortToken;
 
 use crate::{
-  error::Error,
+  error::{Error, Result},
   subscriber::{decode::InboundSink, state::InboundState},
 };
 
@@ -62,10 +62,38 @@ impl<'a, S: InboundSink> PgReplSource<'a, S> {
   pub const fn applied_lsn(&self) -> u64 {
     self.state.applied_lsn()
   }
+
+  /// Applies a decoded upstream batch with cooperative cancellation polling.
+  pub async fn apply_batch_abortable(
+    &mut self,
+    batch: &PgReplBatch<'_>,
+    abort: Option<&AbortToken>,
+  ) -> Result<u64> {
+    if batch.source_tag != ReplicaTag::MIN {
+      return Err(Error::Protocol(
+        "inbound batch is not tagged as a replica write".into(),
+      ));
+    }
+    for record in batch.record_li {
+      if abort.is_some_and(AbortToken::is_aborted) {
+        return Err(Error::Protocol(
+          "inbound apply aborted before the batch completed".into(),
+        ));
+      }
+      self
+        .state
+        .apply_with_tag(record, self.sink, REPL_SOURCE_TAG)
+        .await?;
+    }
+    // Only a durable commit advances the decoder position; a batch that ends in
+    // an open `Begin` must not checkpoint past it.
+    self.checkpoint = self.state.applied_lsn().max(self.checkpoint);
+    Ok(self.checkpoint)
+  }
 }
 
 impl<'p, S: InboundSink> ReplSourceSpi for PgReplSource<'p, S> {
-  const ENGINE: EngineKind = EngineKind::Pg;
+  const ENGINE: EngineId = EngineId::PG;
   type Batch<'b> = PgReplBatch<'b>;
   type Checkpoint = u64;
 
@@ -74,32 +102,11 @@ impl<'p, S: InboundSink> ReplSourceSpi for PgReplSource<'p, S> {
     ReplicaTag::MIN
   }
 
-  async fn apply_batch<'b>(
-    &mut self,
-    batch: &'b PgReplBatch<'b>,
-    abort: &'b AbortToken,
-  ) -> BaseResult<u64> {
-    if batch.source_tag != self.txn_source_tag() {
-      return Err(BaseError::from(Error::Protocol(
-        "inbound batch is not tagged as a replica write".into(),
-      )));
-    }
-    for record in batch.record_li {
-      if abort.is_aborted() {
-        return Err(BaseError::from(Error::Protocol(
-          "inbound apply aborted before the batch completed".into(),
-        )));
-      }
-      self
-        .state
-        .apply_with_tag(record, self.sink, REPL_SOURCE_TAG)
-        .await
-        .map_err(BaseError::from)?;
-    }
-    // Only a durable commit advances the decoder position; a batch that ends in
-    // an open `Begin` must not checkpoint past it.
-    self.checkpoint = self.state.applied_lsn().max(self.checkpoint);
-    Ok(self.checkpoint)
+  async fn apply_batch<'b>(&mut self, batch: &'b PgReplBatch<'b>) -> SqlResult<u64> {
+    self
+      .apply_batch_abortable(batch, None)
+      .await
+      .map_err(SqlErr::from)
   }
 
   #[inline]
@@ -112,7 +119,7 @@ impl<'p, S: InboundSink> ReplSourceSpi for PgReplSource<'p, S> {
 ///
 /// [`PgReplSource`] borrows both the decoding state and the sink for the
 /// lifetime of one batch. A static module association such as
-/// `EngineModuleSpi::ReplSource` needs a self-contained value instead, so this
+/// `ServerModule` needs a self-contained value instead, so this
 /// wrapper owns the state and the sink and delegates every batch to a
 /// short-lived [`PgReplSource`]. The applied LSN of `state` is the single
 /// source of truth for [`ReplSourceSpi::checkpoint`], so a batch that fails
@@ -141,10 +148,21 @@ impl<S: InboundSink> PgOwnedReplSource<S> {
   pub const fn applied_lsn(&self) -> u64 {
     self.state.applied_lsn()
   }
+
+  /// Applies a decoded upstream batch with cooperative cancellation polling.
+  pub async fn apply_batch_abortable(
+    &mut self,
+    batch: &PgReplBatch<'_>,
+    abort: Option<&AbortToken>,
+  ) -> Result<u64> {
+    PgReplSource::new(&mut self.state, &mut self.sink)
+      .apply_batch_abortable(batch, abort)
+      .await
+  }
 }
 
 impl<S: InboundSink> ReplSourceSpi for PgOwnedReplSource<S> {
-  const ENGINE: EngineKind = EngineKind::Pg;
+  const ENGINE: EngineId = EngineId::PG;
   type Batch<'b> = PgReplBatch<'b>;
   type Checkpoint = u64;
 
@@ -153,14 +171,11 @@ impl<S: InboundSink> ReplSourceSpi for PgOwnedReplSource<S> {
     ReplicaTag::MIN
   }
 
-  async fn apply_batch<'b>(
-    &mut self,
-    batch: &'b PgReplBatch<'b>,
-    abort: &'b AbortToken,
-  ) -> BaseResult<u64> {
-    PgReplSource::new(&mut self.state, &mut self.sink)
-      .apply_batch(batch, abort)
+  async fn apply_batch<'b>(&mut self, batch: &'b PgReplBatch<'b>) -> SqlResult<u64> {
+    self
+      .apply_batch_abortable(batch, None)
       .await
+      .map_err(SqlErr::from)
   }
 
   #[inline]

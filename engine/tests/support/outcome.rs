@@ -1,6 +1,5 @@
-use anydb_pg_engine::QueryOutcome;
+use anydb_pg_engine::{AnyDbConfig, QueryOutcome};
 use anydb_pg_proto::PgResult;
-use anydb_runtime::AnyDbConfig;
 
 use crate::support::{self, MockInstance};
 

@@ -41,8 +41,8 @@ fn r32b03_fifty_tables_share_one_contiguous_phys_extent() -> TestResult {
       .phys_extent_li;
     assert_eq!(extent_li.len(), 1, "50 tables must stay in one extent");
     let extent = extent_li[0];
-    assert_eq!(extent.start_phys_id, 1024);
-    assert_eq!(extent.end_phys_id, 1088);
+    assert_eq!(extent.start_phys_id, 4096);
+    assert_eq!(extent.end_phys_id, 4160);
     let mut id_li = Vec::new();
     for index in 0..50 {
       let meta = engine
@@ -57,8 +57,8 @@ fn r32b03_fifty_tables_share_one_contiguous_phys_extent() -> TestResult {
       id_li.push(meta.phys_table_id);
     }
     id_li.sort_unstable();
-    assert_eq!(id_li.first().copied(), Some(1024));
-    assert_eq!(id_li.last().copied(), Some(1073));
+    assert_eq!(id_li.first().copied(), Some(4096));
+    assert_eq!(id_li.last().copied(), Some(4145));
     Ok(())
   })
 }

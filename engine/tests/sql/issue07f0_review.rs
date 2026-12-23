@@ -2,11 +2,13 @@
 
 use std::{error, rc::Rc, str::from_utf8};
 
-use anydb_base::{EngineKind, Oid, RoleScope, TimeoutBudget, TimeoutCeiling};
-use anydb_org::RoleMember;
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_base::{Oid, OrgId, TimeoutBudget, TimeoutCeiling};
+use anydb_pg_engine::{
+  AnyDbConfig, CreateRoleSpec, EmbedSqlSession, PgRoleMember, auth::auth_lookup,
+};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi};
-use anydb_runtime::AnyDbConfig;
+use anydb_spi_tenant::CapMask;
+use anydb_tenant::CAP_TENANT_ADMIN;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use portal::{
@@ -44,24 +46,23 @@ fn session_set_role_supersedes_local_undo() -> TestResult {
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let bob = engine
-      .create_role(
-        org.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(org.tenant_id),
         database.db_id,
         "bob",
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::from_raw(0),
         None,
-      )
+      ))
       .await?;
     engine
       .grant_role_member(
-        &RoleMember {
-          org_id: org.org_id,
-          engine: EngineKind::Pg,
+        &PgRoleMember {
+          org_id: OrgId::new(org.tenant_id),
           role_id: bob.role_id,
           member_id: alice.role_id,
+          grantor_id: alice.role_id,
           admin_option: false,
-          inherit_option: true,
-          set_option: true,
         },
         TimeoutBudget::empty(),
       )
@@ -112,13 +113,14 @@ fn superuser_set_config_role_skips_membership_check() -> TestResult {
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     engine
-      .create_role(
-        org.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(org.tenant_id),
         database.db_id,
         "bob",
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::from_raw(0),
         None,
-      )
+      ))
       .await?;
     let auth = auth_lookup(org, database, _root).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
@@ -141,13 +143,14 @@ fn database_scoped_role_cannot_raise_own_timeout_ceiling() -> TestResult {
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let bob = engine
-      .create_role(
-        org.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(org.tenant_id),
         database.db_id,
         "bob",
-        RoleScope::DatabaseScoped,
+        false,
+        CapMask::EMPTY,
         None,
-      )
+      ))
       .await?;
     let auth = auth_lookup(org, database, bob).identity.clone();
     let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
@@ -171,13 +174,14 @@ fn org_admin_without_flags_cannot_create_roles_or_databases() -> TestResult {
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let admin = engine
-      .create_role(
-        org.org_id,
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(org.tenant_id),
         database.db_id,
         "admin",
-        RoleScope::OrgAdmin,
+        false,
+        CapMask::from_raw(CAP_TENANT_ADMIN),
         None,
-      )
+      ))
       .await?;
     let auth = auth_lookup(org.clone(), database.clone(), admin.clone())
       .identity
