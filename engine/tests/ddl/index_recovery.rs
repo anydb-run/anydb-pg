@@ -163,11 +163,14 @@ async fn table_id_of(
     .ok_or_else(|| format!("table {name} is missing").into())
 }
 
-fn test_executor(ctx: &Ctx) -> Result<DdlExecutor<ProbeStore>, Box<dyn error::Error>> {
+type TestExecutor = DdlExecutor<ProbeStore, fn(Option<u64>) -> Option<u64>>;
+
+fn test_executor(ctx: &Ctx) -> Result<TestExecutor, Box<dyn error::Error>> {
   let node_id = ctx.engine.node_id.get();
+  let passthrough: fn(Option<u64>) -> Option<u64> = |commit_ts| commit_ts;
   Ok(
     DdlExecutor::new(ctx.engine.backend.clone(), DEFAULT_DDL_SHARD_CNT, 1)?
-      .with_local_watermark(node_id, |commit_ts| commit_ts),
+      .with_local_watermark(node_id, passthrough),
   )
 }
 
@@ -373,8 +376,7 @@ async fn interrupt_phase(phase: Phase) -> Result<Ctx, Box<dyn error::Error>> {
   let wait_ctx = ctx.clone();
   // Run the observer as a local task so `yield_now()` alternates FIFO turns
   // with the spawned index build inside `drive_budget_entered`.
-  hio::try_spawn_local(async move { wait_phase(&wait_ctx, phase, &mut done_rx).await })?
-    .await??;
+  hio::try_spawn_local(async move { wait_phase(&wait_ctx, phase, &mut done_rx).await })?.await??;
   task.abort();
   for _ in 0..16 {
     yield_now().await;

@@ -348,6 +348,8 @@ impl<B: KvStore + Clone + 'static> EngineAuthSpi for PgOrgAuth<B> {
       .borrow()
       .is_tenant_meta_dirty(OrgId::new(tenant_id.get()))
       && self.plane.cached_tenant(tenant_id).is_some()
+      && !self.plane.gate_is_stale()
+      && self.plane.cached_gate_if_present(tenant_id).is_some()
     {
       self.plane.check_gate_fresh(tenant_id)
     } else {

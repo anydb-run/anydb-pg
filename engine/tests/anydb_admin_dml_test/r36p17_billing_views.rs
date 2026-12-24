@@ -1,4 +1,3 @@
-use super::*;
 use anydb_base::RawUsageDelta;
 use anydb_rel_sys::{UsageDeltaRow, UsagePubRow, UsageRollupRow};
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
@@ -8,6 +7,8 @@ use anydb_usage::{
   UsageRow, UsageStore, UsageTarget, delta_to_usage_row, encode_usage_delta_row, month_of_hour,
   usage_delta_key,
 };
+
+use super::*;
 
 #[test]
 fn r36p17_billing_views_load_materialized_and_hourly_sources() -> TestResult {
@@ -54,7 +55,7 @@ fn r36p17_billing_views_load_materialized_and_hourly_sources() -> TestResult {
         &[UsageRow::from_parts(
           target,
           &usage_delta_key(org_raw, SUBJECT_USER, user_raw, EngineId::PG.get(), hour),
-          &encode_usage_delta_row(&delta_row),
+          &encode_usage_delta_row(&delta_row)?,
         )],
         budget,
         &abort,
@@ -65,7 +66,12 @@ fn r36p17_billing_views_load_materialized_and_hourly_sources() -> TestResult {
     let tid = TenantId::new(org_raw).ok_or("non-zero tenant")?;
     let mut txn = engine
       .rel_catalog()
-      .begin(tid, DatabaseId::new(0), SchemaId::new(0), UsageRollupRow::TABLE)
+      .begin(
+        tid,
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        UsageRollupRow::TABLE,
+      )
       .await?;
     UsageRollupRow::put(
       &mut txn,
@@ -159,24 +165,14 @@ fn r36p17_billing_views_load_materialized_and_hourly_sources() -> TestResult {
 
     let pub_rows = exec_ok(
       &mut sess,
-      &format!(
-        "SELECT period_ts, subject_id FROM anydb.usage_pub WHERE tenant_id = {org_raw}"
-      ),
+      &format!("SELECT period_ts, subject_id FROM anydb.usage_pub WHERE tenant_id = {org_raw}"),
     )
     .await?;
     assert_eq!(pub_rows.len(), 1);
 
     // Usage static tables enforce ReadOnly write policy.
-    expect_denied(
-      &mut sess,
-      "DELETE FROM anydb.usage_rollup",
-    )
-    .await?;
-    expect_denied(
-      &mut sess,
-      "DELETE FROM anydb.usage_delta",
-    )
-    .await?;
+    expect_denied(&mut sess, "DELETE FROM anydb.usage_rollup").await?;
+    expect_denied(&mut sess, "DELETE FROM anydb.usage_delta").await?;
     Ok(())
   })
 }

@@ -253,6 +253,10 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       .catalog
       .catalog_snap_cache
       .evict_db(table.org_id, table.db_id);
+    self
+      .catalog
+      .sysview_snap_cache
+      .evict_db(table.org_id, table.db_id);
     self.prune_plan_cache(table.org_id, table.db_id);
     Ok(true)
   }

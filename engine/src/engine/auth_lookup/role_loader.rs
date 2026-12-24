@@ -135,11 +135,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       &[Datum::Uint8(tenant_id.get()), Datum::Text(name)],
     );
     let deadline = budget.effective_deadline_ms(Instant::now())?;
-    let handle_opt = self
-      .store
-      .sys_backend
-      .get(&ukey, None, deadline)
-      .await?;
+    let handle_opt = self.store.sys_backend.get(&ukey, None, deadline).await?;
     if let Some(handle) = handle_opt {
       let pk = PrincipalRowKey::decode(&handle)
         .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;

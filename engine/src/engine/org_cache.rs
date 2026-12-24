@@ -8,8 +8,7 @@
 //! stay strictly separate so a database DDL never drops the role graph and a
 //! role grant never drops unaffected database entries.
 
-use core::cell::Cell;
-use core::mem::size_of;
+use core::{cell::Cell, mem::size_of};
 use std::rc::Rc;
 
 use anydb_base::{BoundedLru, DatabaseId, OrgId, RoleId};
@@ -157,6 +156,7 @@ pub(crate) struct OrgAuthCache {
   pg_clear_gen: u64,
   sys_gen_map: HashMap<OrgId, u64>,
   pg_gen_map: HashMap<OrgId, u64>,
+  sys_org_epoch: u64,
   frozen_gen: Cell<u64>,
   tenant_meta_epoch: u64,
   dirty_tenant_meta: HashSet<OrgId>,
@@ -186,6 +186,7 @@ impl OrgAuthCache {
       pg_clear_gen: 0,
       sys_gen_map: HashMap::default(),
       pg_gen_map: HashMap::default(),
+      sys_org_epoch: 0,
       frozen_gen: Cell::new(1),
       tenant_meta_epoch: 0,
       dirty_tenant_meta: HashSet::default(),
@@ -195,7 +196,8 @@ impl OrgAuthCache {
 
   /// Marks `org_id`'s `TenantPlane.meta_cache` entry stale so the next lookup reloads from KV.
   pub(crate) fn mark_tenant_meta_dirty(&mut self, org_id: OrgId) {
-    if self.dirty_tenant_meta.len() >= GEN_TRACK_BOUND && !self.dirty_tenant_meta.contains(&org_id) {
+    if self.dirty_tenant_meta.len() >= GEN_TRACK_BOUND && !self.dirty_tenant_meta.contains(&org_id)
+    {
       self.mark_all_tenant_meta_dirty();
       return;
     }
@@ -227,7 +229,9 @@ impl OrgAuthCache {
       {
         self.clean_tenant_meta.clear();
       }
-      self.clean_tenant_meta.insert(org_id, self.tenant_meta_epoch);
+      self
+        .clean_tenant_meta
+        .insert(org_id, self.tenant_meta_epoch);
     }
   }
 
@@ -492,8 +496,15 @@ impl OrgAuthCache {
     let _ = self.frozen_lru.remove_where(|(tid, _), _| *tid == org_id);
   }
 
+  /// Monotonic generation bumped on any `_sys` org/role snapshot invalidation.
+  #[inline]
+  pub(crate) fn sys_org_epoch(&self) -> u64 {
+    self.sys_org_epoch
+  }
+
   /// Invalidates only the `_sys` domain of `org_id`, leaving `_pg` entries intact.
   pub(crate) fn invalidate_sys_org(&mut self, org_id: OrgId) {
+    self.sys_org_epoch = self.sys_org_epoch.wrapping_add(1);
     Self::bump_gen_map(&mut self.sys_gen_map, &mut self.sys_clear_gen, org_id);
     self.invalidate_frozen_org(org_id);
     self.role_name_index.retain(|(tid, _), _| *tid != org_id);
@@ -540,6 +551,7 @@ impl OrgAuthCache {
 
   /// Drops every `_sys`, `_pg`, and frozen-account cache entry owned by `org_id`.
   pub(crate) fn evict_org_all(&mut self, org_id: OrgId) {
+    self.sys_org_epoch = self.sys_org_epoch.wrapping_add(1);
     Self::bump_gen_map(&mut self.sys_gen_map, &mut self.sys_clear_gen, org_id);
     Self::bump_gen_map(&mut self.pg_gen_map, &mut self.pg_clear_gen, org_id);
     let removed_li = self.lru.remove_where(|key, _| {
@@ -561,6 +573,7 @@ impl OrgAuthCache {
 
   /// Drops every entry across both domains and advances both clear generations.
   pub(crate) fn clear_all(&mut self) {
+    self.sys_org_epoch = self.sys_org_epoch.wrapping_add(1);
     self.sys_clear_gen = self.sys_clear_gen.saturating_add(1);
     self.pg_clear_gen = self.pg_clear_gen.saturating_add(1);
     self.sys_gen_map.clear();

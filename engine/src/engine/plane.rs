@@ -583,7 +583,7 @@ pub(crate) struct CatalogPlane<B: KvStore> {
   /// Table stores opened by DDL and DML of this core.
   pub(crate) table_store: RefCell<HashMap<TableId, TableStore>>,
   /// Shared online DDL executor of this core, created on first use.
-  pub(crate) ddl_exec: RefCell<Option<Rc<DdlExecutor<B>>>>,
+  pub(crate) ddl_exec: RefCell<Option<Rc<PgDdlExecutor<B>>>>,
   /// Per-core replay buffer shared by every session of this core.
   ///
   /// Values are reserved from the cluster-global `SYS_AUTOID` allocator; the

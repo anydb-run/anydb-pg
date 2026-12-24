@@ -192,6 +192,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     let _ = self.catalog.sys_id.invalidate_org(org_id.get());
     self.catalog.stats_cache.evict_org(org_id);
     self.catalog.catalog_snap_cache.evict_org(org_id);
+    self.catalog.sysview_snap_cache.evict_org(org_id);
     self.catalog.kv.invalidate_table_lock_org(org_id.get());
   }
 

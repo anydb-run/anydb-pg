@@ -10,7 +10,7 @@ use anydb_pg_sysview::{
 use anydb_plan::{PlanNode, PlanRef};
 use anydb_rel_sys::{USAGE_DELTA_SCHEMA, USAGE_ROLLUP_SCHEMA, UsageDeltaRow, UsageRollupRow};
 use anydb_spi_kv::KvStore;
-use anydb_spi_rel::RelStaticTable;
+use anydb_spi_rel::RelRow;
 use anydb_spi_type::EngineId;
 use anydb_usage::{
   Error as UsageError, GRANULARITY_LIFETIME, HOUR_MS, KvUsageStore, MonthSummary, OrgSpaceSummary,

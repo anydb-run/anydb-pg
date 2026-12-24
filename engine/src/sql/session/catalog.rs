@@ -51,10 +51,12 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         .map_err(store_diag)?
     };
     let epoch = self.engine.db_epoch(org_id, db_id);
+    let org_epoch = self.engine.sys_org_epoch();
     let reads_slots = self.active_statement_reads_replication_slots();
     if !reads_slots
       && !db_list_refreshed
       && self.plan.cached_epoch == epoch
+      && self.plan.cached_org_epoch == org_epoch
       && let Some(cached) = &self.plan.cached_catalog
     {
       return Ok(Rc::clone(cached));
@@ -106,6 +108,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         )
       });
       self.plan.cached_epoch = epoch;
+      self.plan.cached_org_epoch = org_epoch;
       self.plan.cached_catalog = Some(Rc::clone(&shared));
       if layout_changed {
         self.engine.clear_plan_cache();
@@ -139,6 +142,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           format!("database \"{}\" does not exist", self.identity.auth.db_name),
         )
       })?;
+    let built_org_epoch = self.engine.sys_org_epoch();
     let snapshot = self
       .engine
       .org_snapshot(org_id, budget)
@@ -236,6 +240,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         .map_err(|err| internal(&err.to_string()))?;
     }
     self.plan.cached_epoch = built_epoch;
+    self.plan.cached_org_epoch = built_org_epoch;
     self.plan.cached_catalog = Some(Rc::clone(&built));
     if layout_changed {
       self.engine.clear_plan_cache();

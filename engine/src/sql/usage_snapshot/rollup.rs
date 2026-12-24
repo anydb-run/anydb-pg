@@ -2,6 +2,7 @@
 
 use core::{
   future::{Future, poll_fn},
+  mem::take,
   pin::Pin,
   task::{Context, Poll},
 };
@@ -33,6 +34,7 @@ use crate::{sql::exec_bridge::BridgeCtx, static_rel::is_root_admin};
 const SCAN_WAVE_CONCURRENCY: usize = 32;
 
 type WaveFut<'a, T> = Pin<Box<dyn Future<Output = PgResult<T>> + 'a>>;
+type UserNameRow = (u64, u64, String);
 
 #[derive(Default)]
 struct RollupSlotAcc {
@@ -60,7 +62,7 @@ async fn join_wave<'a, T>(mut fut_li: Vec<WaveFut<'a, T>>) -> PgResult<Vec<T>> {
       }
     }
     if pending == 0 {
-      Poll::Ready(Ok(out.into_iter().flatten().collect()))
+      Poll::Ready(Ok(take(&mut out).into_iter().flatten().collect()))
     } else {
       Poll::Pending
     }
@@ -91,8 +93,9 @@ pub(super) async fn load_tenant_id_li<B: KvStore + Clone + 'static>(
     idx = end;
     for chunk in parents.chunks(SCAN_WAVE_CONCURRENCY) {
       let mut fut_li: Vec<WaveFut<'_, Vec<TenantId>>> = Vec::with_capacity(chunk.len());
+      let txn = &txn;
       for &parent_id in chunk {
-        fut_li.push(Box::pin(async {
+        fut_li.push(Box::pin(async move {
           let mut scan = txn
             .scan(
               TenantChildRow::TABLE,
@@ -347,9 +350,10 @@ async fn load_user_name_map<B: KvStore + Clone + 'static>(
     .await
     .map_err(|err| pg_error("58000", err.to_string()))?;
   for chunk in tenant_li.chunks(SCAN_WAVE_CONCURRENCY) {
-    let mut fut_li: Vec<WaveFut<'_, Vec<(u64, u64, String)>>> = Vec::with_capacity(chunk.len());
+    let mut fut_li: Vec<WaveFut<'_, Vec<UserNameRow>>> = Vec::with_capacity(chunk.len());
+    let txn = &txn;
     for &tenant_id in chunk {
-      fut_li.push(Box::pin(async {
+      fut_li.push(Box::pin(async move {
         let mut scan = txn
           .scan(
             PrincipalRow::TABLE,
@@ -516,6 +520,6 @@ pub(super) async fn load_user_summaries<B: KvStore + Clone + 'static>(
   ctx
     .snapshot
     .user_summary_li
-    .sort_unstable_by_key(|row| (row.org_id.get(), row.user_id.get()));
+    .sort_unstable_by_key(|row| (row.org_id.get(), row.user_id));
   Ok(())
 }

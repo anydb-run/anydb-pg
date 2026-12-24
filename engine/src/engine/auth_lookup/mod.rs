@@ -7,8 +7,8 @@ mod role_loader;
 mod snapshot;
 
 pub(crate) use cache::DbLookupKey;
-pub use snapshot::{PgRoleMember, PgRoleRecord};
 pub(crate) use snapshot::{
-  OrgSnapshot, StartupRoleReject, role_can_access_db,
-  role_member_pair_li, startup_role_diag, validate_startup_role,
+  OrgSnapshot, StartupRoleReject, role_can_access_db, role_member_pair_li, startup_role_diag,
+  validate_startup_role,
 };
+pub use snapshot::{PgRoleMember, PgRoleRecord};

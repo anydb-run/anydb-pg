@@ -3,7 +3,7 @@
 use core::cell::RefCell;
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, OrgId, RoleId};
+use anydb_base::{DatabaseId, Datum, OrgId, RoleId};
 use anydb_exec::SysViewHostSpi;
 use anydb_pg_sysview::{
   ActivityMeta, BackendSignal, ClusterRuntime, ClusterSource, Lookup, PgSysViewProvider,
@@ -91,12 +91,15 @@ fn cluster_runtime_serves_live_activity_without_rebuilding_snapshot() {
   let pid_col = spec.column_index("pid").expect("pid col");
   // Initial scan sees only the local fallback backend.
   let mut first = provider.open_scan(spec.oid, None).expect("open scan");
+  assert_eq!(Rc::strong_count(&source), 3);
   let first_rows = provider
     .next_scan_chunk(&mut first, 8)
     .expect("chunk")
     .unwrap_or_default();
+  drop(first);
+  assert_eq!(Rc::strong_count(&source), 2);
   assert_eq!(first_rows.len(), 1);
-  assert_eq!(first_rows[0][pid_col].as_datum().as_i64(), Some(4242));
+  assert_eq!(first_rows[0][pid_col].as_datum(), Datum::Int4(4242));
 
   // Adding a live backend to the cluster hook becomes visible immediately on the
   // next scan while reusing the exact same `Rc<SnapshotSource>`.
@@ -127,11 +130,13 @@ fn cluster_runtime_serves_live_activity_without_rebuilding_snapshot() {
     backend_type: String::from("client backend"),
   });
   let mut second = provider.open_scan(spec.oid, None).expect("open scan");
+  assert_eq!(Rc::strong_count(&source), 3);
   let second_rows = provider
     .next_scan_chunk(&mut second, 8)
     .expect("chunk")
     .unwrap_or_default();
+  drop(second);
   assert_eq!(second_rows.len(), 1);
-  assert_eq!(second_rows[0][pid_col].as_datum().as_i64(), Some(9001));
-  assert!(Rc::ptr_eq(&provider.source, &source));
+  assert_eq!(second_rows[0][pid_col].as_datum(), Datum::Int4(9001));
+  assert_eq!(Rc::strong_count(&source), 2);
 }

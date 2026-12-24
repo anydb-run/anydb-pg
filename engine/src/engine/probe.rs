@@ -15,11 +15,7 @@ use anydb_store::TableStore;
 use ihash::HashMap;
 
 use super::{EmbedTso, EngineCtx, OrgCatalog};
-use crate::{
-  Error, Result,
-  cluster::ClusterViewState,
-  plugin_host::EmbedPluginHost,
-};
+use crate::{Error, Result, cluster::ClusterViewState, plugin_host::EmbedPluginHost};
 
 /// White-box observation handle over one engine's planes.
 pub struct EngineProbe<'a, B: KvStore + Clone + 'static> {

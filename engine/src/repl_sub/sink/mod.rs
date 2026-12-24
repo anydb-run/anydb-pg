@@ -301,7 +301,7 @@ impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
           }
           continue;
         }
-        let leaf_handle = self.identity_handle(relation, key, leaf_meta, &leaf_proof)?;
+        let leaf_handle = self.identity_handle(relation, key, leaf_meta, leaf_proof)?;
         let proj = leaf_store.full_projection();
         if let Some(stored) = leaf_store
           .get(&mut *txn, &leaf_handle, &proj)

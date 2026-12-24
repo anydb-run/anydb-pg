@@ -381,6 +381,10 @@ async fn bump_strong_lock_version<B: KvStore + Clone + 'static>(
     .catalog
     .catalog_snap_cache
     .evict_db(meta.org_id, meta.db_id);
+  engine
+    .catalog
+    .sysview_snap_cache
+    .evict_db(meta.org_id, meta.db_id);
   engine.prune_plan_cache(meta.org_id, meta.db_id);
   engine.advance_db_epoch(meta.org_id, meta.db_id, outcome.commit_ts);
   engine

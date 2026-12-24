@@ -47,11 +47,11 @@ pub(crate) use acl_types::{
 use anydb_autoid::{
   AutoIdErr, AutoIdKey, AutoIdKind, BoundedAutoIdCache, KvAutoIdStore, SysIdAllocator,
 };
-pub(crate) use anydb_base::{OrgId, RoleId};
 use anydb_base::{
-  ColId, DatabaseId, IndexId, LeaseOwnerId, NodeId, RawUsageDelta, SchemaId,
-  SqlType, TableId, TierPolicy, TimeoutBudget, TimeoutCeiling, Tso, now_ms,
+  ColId, DatabaseId, IndexId, LeaseOwnerId, NodeId, RawUsageDelta, SchemaId, SqlType, TableId,
+  TierPolicy, TimeoutBudget, TimeoutCeiling, Tso, now_ms,
 };
+pub(crate) use anydb_base::{OrgId, RoleId};
 use anydb_catalog::{
   AdvisoryLockManager, CancelReason, Catalog, CatalogInvalidation, ColumnMeta, ConstraintMeta,
   DatabaseMeta, EnumTypeMeta, Error as CatalogError, FIRST_USER_OID, IndexMeta, MeshLockWake,
@@ -64,8 +64,8 @@ use anydb_expr::{CastContext, can_cast};
 use anydb_index::{KvHnsw, KvHnswIndex};
 use anydb_net::{PID_CORE_MAX, pid_core};
 use anydb_pg_sysview::{
-  BackendSignal, PublicationMeta, ReplicationSlotMeta, SequenceState,
-  SetvalRequest, SubscriptionMeta, TriggerMeta,
+  BackendSignal, PublicationMeta, ReplicationSlotMeta, SequenceState, SetvalRequest,
+  SubscriptionMeta, TriggerMeta,
 };
 use anydb_plan::{
   CatalogView, ForeignKey, SchemaMeta, SequenceMeta, SharedPlanCache, TableSnapshot, ViewMeta,
@@ -80,16 +80,16 @@ use anydb_spi_type::{KeyspaceCodec, KeyspaceId, KeyspaceSlot};
 use anydb_store::{KvRelEngine, SqlTxn, SqlTxnCfg, TableStore};
 use anydb_tenant::TenantPlane;
 use anydb_usage::{LocalUsageMap, UsageSink};
-pub use auth_lookup::{PgRoleMember, PgRoleRecord};
 pub(crate) use auth_lookup::{
-  DbLookupKey, OrgSnapshot, StartupRoleReject,
-  role_can_access_db, role_member_pair_li, startup_role_diag, validate_startup_role,
+  DbLookupKey, OrgSnapshot, StartupRoleReject, role_can_access_db, role_member_pair_li,
+  startup_role_diag, validate_startup_role,
 };
-pub(crate) use catalog_view::EmbedCatalog;
+pub use auth_lookup::{PgRoleMember, PgRoleRecord};
+pub(crate) use catalog_view::{EmbedCatalog, SysViewSnapKey};
 use hio_chan::{MAsyncTx, mpmc};
 use hio_sync::{AbortSource, AbortToken, Notify};
 use hipstr::LocalHipStr;
-pub(crate) use id::NodeCoreSlot;
+pub(crate) use id::{NodeCoreSlot, PgDdlExecutor};
 use ihash::{HashMap, HashSet, hash64};
 pub use invalidation::{RuntimeInvalidation, UserRevoke};
 pub use plane::MetadataCacheStats;
@@ -682,6 +682,12 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     self.runtime.plan_cache_gen.get()
   }
 
+  /// Generation counter incremented whenever `_sys` org/role snapshots invalidate.
+  #[inline]
+  pub(crate) fn sys_org_epoch(&self) -> u64 {
+    self.inval.org_cache.borrow().sys_org_epoch()
+  }
+
   /// Drops cached plans whose table versions changed in one database.
   pub(crate) fn prune_plan_cache(&self, org_id: OrgId, db_id: DatabaseId) {
     let table_ver_li: Vec<(TableId, u64)> = self
@@ -709,8 +715,8 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   }
 }
 
-use probe::init_plugin_set;
 pub use probe::EngineProbe;
+use probe::init_plugin_set;
 
 impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Returns the plugin registry of this core.

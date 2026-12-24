@@ -137,11 +137,14 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     let _interest = self.begin_org_load(org_id).await?;
     let observed_pg = self.inval.org_cache.borrow().observe_pg(org_id, 0);
     let db_li = self.catalog.kv.list_database_li(org_id, budget).await?;
-    let mut dir = self.catalog.dir.borrow_mut();
-    dir.apply_org_dbs(org_id, db_li);
-    if !self.inval.org_cache.borrow().is_pg_db_fresh(observed_pg) {
-      dir.clear_org_dbs_loaded(org_id);
+    {
+      let mut dir = self.catalog.dir.borrow_mut();
+      dir.apply_org_dbs(org_id, db_li);
+      if !self.inval.org_cache.borrow().is_pg_db_fresh(observed_pg) {
+        dir.clear_org_dbs_loaded(org_id);
+      }
     }
+    self.catalog.sysview_snap_cache.evict_org(org_id);
     Ok(true)
   }
 

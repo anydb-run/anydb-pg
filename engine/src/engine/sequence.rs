@@ -7,12 +7,11 @@ use anydb_autoid::{AutoIdKey, AutoIdKind};
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, now_ms};
 use anydb_catalog::Catalog;
 use anydb_exec::AutoIdCache;
-use anydb_spi_kv::KvStore;
 use anydb_pg_sysview::{SequenceState, SetvalRequest};
-use crate::{Error, Result};
+use anydb_spi_kv::KvStore;
 
 use super::{OrgCatalog, SequenceEntry, auto_id_key_for_column};
-use crate::catalog_store;
+use crate::{Error, Result, catalog_store};
 
 /// Namespace and identifier of one sequence lookup.
 #[derive(Clone, Copy)]

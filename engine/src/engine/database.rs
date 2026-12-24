@@ -113,6 +113,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       .insert_database_meta(org_id, meta.clone());
     self.invalidate_pg_db_cache(org_id, db_id);
     self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
+    self.catalog.sysview_snap_cache.evict_org(org_id);
     Ok(meta)
   }
 
@@ -208,6 +209,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       .borrow_mut()
       .mark_db_strict(org_id, meta.db_id);
     self.invalidate_pg_db_cache(org_id, meta.db_id);
+    self.catalog.sysview_snap_cache.evict_org(org_id);
     let _ = self.bump_catalog_epoch(org_id, meta.db_id, None);
     Ok(meta)
   }
@@ -260,6 +262,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     }
     let _ = self.sync_database_ext_row(org_id, &updated).await;
     self.invalidate_pg_db_cache(org_id, db_id);
+    self.catalog.sysview_snap_cache.evict_org(org_id);
     let _ = self.bump_catalog_epoch(org_id, db_id, None);
     Ok(updated)
   }

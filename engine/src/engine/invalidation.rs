@@ -341,7 +341,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
         self.catalog.stats_cache.evict_db(org_id, db_id);
         self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
-        self.catalog.sysview_snap_cache.evict_db(org_id, db_id);
+        self.catalog.sysview_snap_cache.evict_org(org_id);
         self.clear_plan_cache();
         // A database-scoped invalidation covers DDL that adds or removes
         // tables, views, or sequences, so the next entry reloads the full DB
@@ -365,7 +365,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
             .evict_db(org_id, db_id);
           self.catalog.stats_cache.evict_db(org_id, db_id);
           self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
-          self.catalog.sysview_snap_cache.evict_db(org_id, db_id);
+          self.catalog.sysview_snap_cache.evict_org(org_id);
           self.inval.idle_db.borrow_mut().remove(org_id, db_id);
           self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
           self.stop_db_subscriptions(org_id, db_id);
@@ -511,6 +511,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         } else {
           self.mark_db_stale(org_id, db_id, 0, Some(table_id))
         };
+        self.catalog.sysview_snap_cache.evict_db(org_id, db_id);
         self.clear_plan_cache();
         next
       }
@@ -577,6 +578,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       let org = OrgId::new(org_id);
       self.invalidate_pg_db_cache(org, DatabaseId::new(db_id));
       self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org);
+      self.catalog.sysview_snap_cache.evict_org(org);
     }
     self.cluster.lock_wake.signal();
   }

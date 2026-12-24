@@ -101,13 +101,19 @@ fn ddl_database_owner_registers_transfers_and_retires_usage() -> TestResult {
     let rows = vec![
       UsageRow::from_parts(
         target,
-        &usage_delta_key(org_id.get(), SUBJECT_DB, db_id.get(), EngineId::PG.get(), hour),
-        &encode_usage_delta_row(&raw_row),
+        &usage_delta_key(
+          org_id.get(),
+          SUBJECT_DB,
+          db_id.get(),
+          EngineId::PG.get(),
+          hour,
+        ),
+        &encode_usage_delta_row(&raw_row)?,
       ),
       UsageRow::from_parts(
         target,
         &usage_meta_delta_key(org_id.get(), db_id.get(), 1, 2, hour),
-        &encode_usage_meta_delta_row(&meta_row),
+        &encode_usage_meta_delta_row(&meta_row)?,
       ),
     ];
     store.write_target(target, &rows, budget, &abort).await?;

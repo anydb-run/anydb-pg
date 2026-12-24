@@ -460,7 +460,7 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
   }
   for func in ext_func_li {
     let schema_name = ext_schema_by_func
-      .get(func.name.as_str())
+      .get(func.name.as_ref())
       .copied()
       .unwrap_or("public");
     let namespace_oid = schema_oid(schema_name);

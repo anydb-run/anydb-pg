@@ -5,7 +5,7 @@
 //! context, the GIN host and the parent/child descriptor fan-out.
 
 use anydb_base::{DatabaseId, RawUsageDelta};
-use anydb_ddl::{DdlExecutor, SafePointReq};
+use anydb_ddl::{DdlExecutor, LocalWatermarkSource, SafePointReq};
 use anydb_spi_kv::KvStore;
 
 use super::{
@@ -314,10 +314,10 @@ pub(super) async fn run_index_exec<B: KvStore + Clone + 'static>(
 }
 
 /// One executor build bound to a target descriptor.
-struct BuildReq<'a, B: KvStore + Clone + 'static> {
+struct BuildReq<'a, B: KvStore + Clone + 'static, W: LocalWatermarkSource> {
   engine: &'a EngineCtx<B>,
   auth: &'a SessionIdentity,
-  executor: &'a DdlExecutor<B>,
+  executor: &'a DdlExecutor<B, W>,
   gin_alloc: Option<&'a GinDocAllocator<'a, B>>,
   call: DdlCall<'a>,
   meta: &'a TableMeta,
@@ -328,8 +328,8 @@ struct BuildReq<'a, B: KvStore + Clone + 'static> {
 }
 
 /// Builds one index on one target descriptor.
-async fn build_one<B: KvStore + Clone + 'static>(
-  req: BuildReq<'_, B>,
+async fn build_one<B: KvStore + Clone + 'static, W: LocalWatermarkSource>(
+  req: BuildReq<'_, B, W>,
 ) -> PgResult<anydb_ddl::CreateIndexReport> {
   let BuildReq {
     engine,

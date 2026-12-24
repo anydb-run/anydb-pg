@@ -130,6 +130,8 @@ pub(super) struct GucPlane {
 pub(super) struct PlanPlane<B: KvStore + Clone + 'static> {
   /// Epoch of the resident [`EmbedCatalog`] snapshot.
   pub(super) cached_epoch: u64,
+  /// `_sys` org/role epoch observed when `cached_catalog` was captured.
+  pub(super) cached_org_epoch: u64,
   /// Resident catalog snapshot, rebuilt when `cached_epoch` falls behind.
   pub(super) cached_catalog: Option<Rc<EmbedCatalog>>,
   /// Whether this session currently owns at least one temporary table.

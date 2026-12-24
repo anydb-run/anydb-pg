@@ -153,6 +153,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       },
       plan: PlanPlane {
         cached_epoch: 0,
+        cached_org_epoch: 0,
         cached_catalog: None,
         has_temp_table: false,
         prepared: HashMap::new(),

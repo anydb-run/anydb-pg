@@ -12,23 +12,24 @@ use anydb_base::{OrgId, RawUsageDelta, SqlType, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
   AnyDbConfig, CreateRoleSpec, EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage,
-  PgModule, auth::auth_lookup,
+  PgModule, PgOrgAuth, auth::auth_lookup,
 };
 use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, ExecOutput, SqlSessionSpi};
 use anydb_pg_repl::{InboundColumn, InboundRelation, InboundRow, InboundSink};
 use anydb_rel_sys::{
-  PrincipalRow, PrincipalRowKey, TenantChildRow, TenantChildRowKey, UsageDeltaRow, UsageRollupRow,
+  PrincipalRow, PrincipalRowKey, TenantChildRow, TenantChildRowKey, UsageRollupRow,
 };
 use anydb_spi_proto::ServerModule;
 use anydb_spi_rel::{
-  PutMode, RelKey, RelRow, RelStaticTable, RelTxn, RowBuilder, RowBytes, ShardKey, StaticTable,
+  PutMode, RelKey, RelRow, RelStaticTable, RelTxn, RowBuilder, RowBytes, ShardKey,
 };
-use anydb_spi_tenant::CapMask;
+use anydb_spi_tenant::{CapMask, EngineAuthSpi, EngineLoginReq};
 use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, SchemaId as SpiSchemaId, TenantId};
 use anydb_usage::{
   GRANULARITY_LIFETIME, GRANULARITY_MONTH, HOUR_MS, SETTLE_GRACE_MS, SUBJECT_DB, SUBJECT_TENANT,
   SUBJECT_USER, UsageRow, UsageStore, UsageTarget, delta_to_usage_row, encode_usage_delta_row,
-  month_of_hour, settleable_hour_from_ms, usage_delta_key,
+  encode_usage_rollup_row, month_of_hour, settleable_hour_from_ms, usage_delta_key,
+  usage_rollup_key,
 };
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -71,10 +72,12 @@ async fn exec_ok(
     .map_err(|(state, msg)| format!("sql `{sql}` failed ({state}): {msg}").into())
 }
 
+type TestEngine = Rc<EngineCtx<ScopedMemKvStore>>;
+
 fn admin_provision_engine(
   cluster: &MockKvCluster,
   tag: &str,
-) -> Result<Rc<EngineCtx<ScopedMemKvStore>>, Box<dyn error::Error>> {
+) -> Result<TestEngine, Box<dyn error::Error>> {
   let sys_cfg = AnyDbConfig {
     keyspace: format!("anydb_sys_{tag}"),
     ..AnyDbConfig::default()
@@ -196,12 +199,7 @@ fn rv9_02_billing_rollup_scans_skip_fold_and_reject_corrupt_rows() -> TestResult
     let cluster = MockKvCluster::new();
     let engine = admin_provision_engine(&cluster, "rv9_02")?;
     let (plat_org, plat_db, plat_root) = engine
-      .seed(
-        "rv9_billing_org",
-        "sys_db",
-        "plat_root",
-        TimeoutCeiling::default(),
-      )
+      .seed("root", "sys_db", "plat_root", TimeoutCeiling::default())
       .await?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),
@@ -243,14 +241,14 @@ fn rv9_02_billing_rollup_scans_skip_fold_and_reject_corrupt_rows() -> TestResult
         &[UsageRow::from_parts(
           target,
           &delta_key,
-          &encode_usage_delta_row(&unsealed_delta),
+          &encode_usage_delta_row(&unsealed_delta)?,
         )],
         budget,
         &abort,
       )
       .await?;
 
-    // Seed child tenants + principals + tenant/user/db rollups.
+    // Seed child tenants + principals in RelCatalog and tenant/user/db rollups in KvUsageStore.
     let mut txn = engine
       .rel_catalog()
       .begin(
@@ -260,6 +258,7 @@ fn rv9_02_billing_rollup_scans_skip_fold_and_reject_corrupt_rows() -> TestResult
         TenantChildRow::TABLE,
       )
       .await?;
+    let mut rollup_rows = Vec::new();
     for offset in 0..10_u64 {
       let child_id = 5_000 + offset;
       TenantChildRow::put(
@@ -271,41 +270,127 @@ fn rv9_02_billing_rollup_scans_skip_fold_and_reject_corrupt_rows() -> TestResult
         },
       )
       .await?;
-      UsageRollupRow::put(
-        &mut txn,
-        &UsageRollupRow {
-          tenant_id: child_id,
-          subject_kind: SUBJECT_TENANT,
-          subject_id: child_id,
-          engine_id: EngineId::PG.get(),
-          granularity: GRANULARITY_LIFETIME,
-          period_ts: 0,
-          obj_cnt: 3,
-          byte_cnt: 4_096,
-          req_cnt: 1,
-          in_byte: now_hour,
-          out_byte: 0,
-        },
-      )
-      .await?;
-      UsageRollupRow::put(
-        &mut txn,
-        &UsageRollupRow {
-          tenant_id: child_id,
-          subject_kind: SUBJECT_TENANT,
-          subject_id: child_id,
-          engine_id: EngineId::PG.get(),
-          granularity: GRANULARITY_MONTH,
-          period_ts: month,
-          obj_cnt: 0,
-          byte_cnt: 0,
-          req_cnt: 11 + offset,
-          in_byte: 0,
-          out_byte: 0,
-        },
-      )
-      .await?;
+      let life_row = UsageRollupRow {
+        tenant_id: child_id,
+        subject_kind: SUBJECT_TENANT,
+        subject_id: child_id,
+        engine_id: EngineId::PG.get(),
+        granularity: GRANULARITY_LIFETIME,
+        period_ts: 0,
+        obj_cnt: 3,
+        byte_cnt: 4_096,
+        req_cnt: 1,
+        in_byte: now_hour,
+        out_byte: 0,
+      };
+      rollup_rows.push(UsageRow::from_parts(
+        target,
+        &usage_rollup_key(
+          child_id,
+          SUBJECT_TENANT,
+          child_id,
+          EngineId::PG.get(),
+          GRANULARITY_LIFETIME,
+          0,
+        ),
+        &encode_usage_rollup_row(&life_row)?,
+      ));
+      let month_row = UsageRollupRow {
+        tenant_id: child_id,
+        subject_kind: SUBJECT_TENANT,
+        subject_id: child_id,
+        engine_id: EngineId::PG.get(),
+        granularity: GRANULARITY_MONTH,
+        period_ts: month,
+        obj_cnt: 0,
+        byte_cnt: 0,
+        req_cnt: 11 + offset,
+        in_byte: 0,
+        out_byte: 0,
+      };
+      rollup_rows.push(UsageRow::from_parts(
+        target,
+        &usage_rollup_key(
+          child_id,
+          SUBJECT_TENANT,
+          child_id,
+          EngineId::PG.get(),
+          GRANULARITY_MONTH,
+          month,
+        ),
+        &encode_usage_rollup_row(&month_row)?,
+      ));
     }
+    // Include a diamond child reachable from two parents (tests O(1) dedup)
+    // plus a rollup for `org_raw` (returned through `pg_stat_org_usage`).
+    TenantChildRow::put(
+      &mut txn,
+      &TenantChildRow {
+        parent_id: 5_000,
+        name: String::from("shared_grandchild"),
+        child_id: 5_010,
+      },
+    )
+    .await?;
+    TenantChildRow::put(
+      &mut txn,
+      &TenantChildRow {
+        parent_id: 5_001,
+        name: String::from("shared_grandchild"),
+        child_id: 5_010,
+      },
+    )
+    .await?;
+    let root_life = UsageRollupRow {
+      tenant_id: org_raw,
+      subject_kind: SUBJECT_TENANT,
+      subject_id: org_raw,
+      engine_id: EngineId::PG.get(),
+      granularity: GRANULARITY_LIFETIME,
+      period_ts: 0,
+      obj_cnt: 3,
+      byte_cnt: 4_096,
+      req_cnt: 1,
+      in_byte: now_hour,
+      out_byte: 0,
+    };
+    rollup_rows.push(UsageRow::from_parts(
+      target,
+      &usage_rollup_key(
+        org_raw,
+        SUBJECT_TENANT,
+        org_raw,
+        EngineId::PG.get(),
+        GRANULARITY_LIFETIME,
+        0,
+      ),
+      &encode_usage_rollup_row(&root_life)?,
+    ));
+    let root_month = UsageRollupRow {
+      tenant_id: org_raw,
+      subject_kind: SUBJECT_TENANT,
+      subject_id: org_raw,
+      engine_id: EngineId::PG.get(),
+      granularity: GRANULARITY_MONTH,
+      period_ts: month,
+      obj_cnt: 0,
+      byte_cnt: 0,
+      req_cnt: 11,
+      in_byte: 0,
+      out_byte: 0,
+    };
+    rollup_rows.push(UsageRow::from_parts(
+      target,
+      &usage_rollup_key(
+        org_raw,
+        SUBJECT_TENANT,
+        org_raw,
+        EngineId::PG.get(),
+        GRANULARITY_MONTH,
+        month,
+      ),
+      &encode_usage_rollup_row(&root_month)?,
+    ));
     PrincipalRow::put(
       &mut txn,
       &PrincipalRow {
@@ -320,49 +405,68 @@ fn rv9_02_billing_rollup_scans_skip_fold_and_reject_corrupt_rows() -> TestResult
       },
     )
     .await?;
-    UsageRollupRow::put(
-      &mut txn,
-      &UsageRollupRow {
-        tenant_id: org_raw,
-        subject_kind: SUBJECT_USER,
-        subject_id: 777,
-        engine_id: EngineId::PG.get(),
-        granularity: GRANULARITY_MONTH,
-        period_ts: month,
-        obj_cnt: 0,
-        byte_cnt: 0,
-        req_cnt: 42,
-        in_byte: 100,
-        out_byte: 50,
-      },
-    )
-    .await?;
-    UsageRollupRow::put(
-      &mut txn,
-      &UsageRollupRow {
-        tenant_id: org_raw,
-        subject_kind: SUBJECT_DB,
-        subject_id: db_raw,
-        engine_id: EngineId::PG.get(),
-        granularity: GRANULARITY_LIFETIME,
-        period_ts: 0,
-        obj_cnt: 4,
-        byte_cnt: 2_048,
-        req_cnt: now_hour,
-        in_byte: 1,
-        out_byte: u64::MAX,
-      },
-    )
-    .await?;
+    let user_row = UsageRollupRow {
+      tenant_id: org_raw,
+      subject_kind: SUBJECT_USER,
+      subject_id: 777,
+      engine_id: EngineId::PG.get(),
+      granularity: GRANULARITY_MONTH,
+      period_ts: month,
+      obj_cnt: 0,
+      byte_cnt: 0,
+      req_cnt: 42,
+      in_byte: 100,
+      out_byte: 50,
+    };
+    rollup_rows.push(UsageRow::from_parts(
+      target,
+      &usage_rollup_key(
+        org_raw,
+        SUBJECT_USER,
+        777,
+        EngineId::PG.get(),
+        GRANULARITY_MONTH,
+        month,
+      ),
+      &encode_usage_rollup_row(&user_row)?,
+    ));
+    let db_row = UsageRollupRow {
+      tenant_id: org_raw,
+      subject_kind: SUBJECT_DB,
+      subject_id: db_raw,
+      engine_id: EngineId::PG.get(),
+      granularity: GRANULARITY_LIFETIME,
+      period_ts: 0,
+      obj_cnt: 4,
+      byte_cnt: 2_048,
+      req_cnt: now_hour,
+      in_byte: 1,
+      out_byte: u64::MAX,
+    };
+    rollup_rows.push(UsageRow::from_parts(
+      target,
+      &usage_rollup_key(
+        org_raw,
+        SUBJECT_DB,
+        db_raw,
+        EngineId::PG.get(),
+        GRANULARITY_LIFETIME,
+        0,
+      ),
+      &encode_usage_rollup_row(&db_row)?,
+    ));
     txn.commit().await?;
+    store
+      .write_target(target, &rollup_rows, budget, &abort)
+      .await?;
 
     let org_rows = exec_ok(
       &mut sess,
-      "SELECT org_id, data_bytes, read_row_cnt FROM pg_stat_org_usage WHERE org_id >= 5000 ORDER BY org_id",
+      "SELECT org_id, data_bytes, read_row_cnt FROM pg_stat_org_usage ORDER BY org_id",
     )
     .await?;
-    assert_eq!(org_rows.len(), 10);
-    assert_eq!(org_rows[0][0].as_deref(), Some("5000"));
+    assert_eq!(org_rows.len(), 1);
+    assert_eq!(org_rows[0][0].as_deref(), Some("1"));
     assert_eq!(org_rows[0][1].as_deref(), Some("4096"));
     assert_eq!(org_rows[0][2].as_deref(), Some("11"));
 
@@ -376,11 +480,7 @@ fn rv9_02_billing_rollup_scans_skip_fold_and_reject_corrupt_rows() -> TestResult
       vec![vec![Some(String::from("bob_u")), Some(String::from("42"))]]
     );
 
-    let db_rows = exec_ok(
-      &mut sess,
-      "SELECT data_bytes FROM pg_stat_database_usage",
-    )
-    .await?;
+    let db_rows = exec_ok(&mut sess, "SELECT data_bytes FROM pg_stat_database_usage").await?;
     assert!(!db_rows.is_empty());
 
     // Confirm read-only org/user/database queries did not trigger `fold_sealed_hours`.
@@ -611,6 +711,52 @@ fn rv9_03_wide_table_repl_caches_col_map_and_invalidates_on_schema_change() -> T
       vec![vec![Some(String::from("10027")), Some(String::from("77"))]]
     );
 
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn resolve_auth_loads_gate_when_meta_cache_is_warm_and_gate_cache_is_empty() -> TestResult {
+  use support::SimEngine as _;
+
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let warm_engine = Rc::new(support::mock_engine(&cfg)?);
+    let (org, _db, _alice) = warm_engine
+      .seed("cold_org", "cold_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let tid = TenantId::new(org.tenant_id).ok_or("non-zero tenant")?;
+
+    // Build a cold sibling core whose `meta_cache` gets warmed via `load_tenant`
+    // (simulating `resolve_tenant_id`) while `gate_cache` remains empty.
+    let cold_engine = Rc::new(warm_engine.clone_core(&cfg)?);
+    let cold_auth = PgOrgAuth::new(Rc::clone(&cold_engine), Some("cold_org"));
+    let loaded_meta = cold_auth.plane().load_tenant(tid).await?;
+    assert!(loaded_meta.is_some());
+    assert!(cold_auth.plane().cached_tenant(tid).is_some());
+    assert!(cold_auth.plane().cached_gate_if_present(tid).is_none());
+
+    let abort = AbortSource::new();
+    let token = abort.token();
+    let lookup = cold_auth
+      .resolve_auth(
+        &EngineLoginReq {
+          engine_id: EngineId::PG,
+          principal_name: "alice",
+          database_name: "cold_db",
+          tenant_hint: Some("cold_org"),
+          sni_host: None,
+          is_tls: false,
+          default_tenant: Some("cold_org"),
+        },
+        None,
+        &token,
+      )
+      .await?;
+    assert_eq!(lookup.identity.tenant_id, tid);
+    assert!(cold_auth.plane().cached_gate_if_present(tid).is_some());
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

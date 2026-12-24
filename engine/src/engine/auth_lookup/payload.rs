@@ -4,10 +4,12 @@ use core::str::from_utf8;
 
 use anydb_base::{DatabaseId, OrgId, RoleId};
 use anydb_catalog::{MetaKind, MetaObject, MetaObjectKey};
-use crate::{Error as RuntimeError, Result as RuntimeResult};
 use hipstr::LocalHipStr;
 
-use crate::engine::{ObjAclKind, SchemaId, TableAclGrant, seed_id};
+use crate::{
+  Error as RuntimeError, Result as RuntimeResult,
+  engine::{ObjAclKind, SchemaId, TableAclGrant, seed_id},
+};
 
 const ACL_SCHEMA_ID: SchemaId = SchemaId::new(0);
 /// Reserved database identifier of org-wide ACL rows in `SYS_META_EXT`.

@@ -95,6 +95,9 @@ struct SnapshotReg {
   start_ts: u64,
 }
 
+pub(crate) type PgWatermarkSource = Box<dyn Fn(Option<u64>) -> Option<u64>>;
+pub(crate) type PgDdlExecutor<B> = DdlExecutor<B, PgWatermarkSource>;
+
 impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Returns the durable incarnation generation of this node for the process.
   ///
@@ -266,12 +269,14 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// # Errors
   ///
   /// Returns the executor configuration failure.
-  pub(crate) fn ddl_executor(&self) -> anydb_ddl::Result<Rc<DdlExecutor<B>>> {
+  pub(crate) fn ddl_executor(&self) -> anydb_ddl::Result<Rc<PgDdlExecutor<B>>> {
     if let Some(executor) = self.catalog.ddl_exec.borrow().clone() {
       return Ok(executor);
     }
     let node_id = self.node_id.get();
     let engine_key = engine_key_of(self);
+    let applied: PgWatermarkSource =
+      Box::new(move |commit_ts| local_node_min_with_commit(engine_key, commit_ts));
     let executor = Rc::new(
       DdlExecutor::new(
         self.backend.clone(),
@@ -281,9 +286,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       .with_keyspace_slot(KeyspaceSlot::Engine(EngineId::PG))
       .with_meta_usage(self.runtime.meta_usage.clone())
       .with_sys_backend(self.store.sys_backend.clone())?
-      .with_local_watermark(node_id, move |commit_ts| {
-        local_node_min_with_commit(engine_key, commit_ts)
-      }),
+      .with_local_watermark(node_id, applied),
     );
     *self.catalog.ddl_exec.borrow_mut() = Some(Rc::clone(&executor));
     Ok(executor)

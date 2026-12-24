@@ -521,6 +521,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   pub(crate) fn invalidate_sys_org_cache(&self, org_id: OrgId) {
     self.inval.org_cache.borrow_mut().invalidate_sys_org(org_id);
     self.catalog.catalog_snap_cache.evict_org(org_id);
+    self.catalog.sysview_snap_cache.evict_org(org_id);
   }
 
   /// Drops one `_pg` database auth entry of `org_id` without touching `_sys`.
@@ -531,6 +532,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       .borrow_mut()
       .invalidate_pg_db(org_id, db_id);
     self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
+    self.catalog.sysview_snap_cache.evict_db(org_id, db_id);
   }
 
   /// Drops every `_pg` auth entry and complete-list mark of `org_id`.
@@ -538,6 +540,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     self.inval.org_cache.borrow_mut().invalidate_pg_org(org_id);
     self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
     self.catalog.catalog_snap_cache.evict_org(org_id);
+    self.catalog.sysview_snap_cache.evict_org(org_id);
   }
 
   /// Checks `_sys` storage directly for whether `principal_id` still exists.

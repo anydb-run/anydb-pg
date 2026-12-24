@@ -11,7 +11,7 @@ use std::{
 };
 
 use anydb_base::TimeoutBudget;
-use anydb_ddl::{DdlExecutor, RECOVERY_MAX_JOBS, SafePointPlane};
+use anydb_ddl::{DdlExecutor, LocalWatermarkSource, RECOVERY_MAX_JOBS, SafePointPlane};
 use anydb_spi_kv::KvStore;
 use hio::{Either, select};
 use hio_exec::sleep;
@@ -54,8 +54,8 @@ pub(crate) async fn run<B: KvStore + Clone + 'static>(engine: Rc<EngineCtx<B>>, 
 }
 
 /// Runs one bounded scan with a fresh budget.
-async fn scan<B: KvStore + Clone + 'static, P: SafePointPlane>(
-  executor: &DdlExecutor<B>,
+async fn scan<B: KvStore + Clone + 'static, P: SafePointPlane, W: LocalWatermarkSource>(
+  executor: &DdlExecutor<B, W>,
   safe_point: &P,
   stop: &AbortToken,
 ) -> usize {

@@ -4,7 +4,6 @@
 #[cfg(feature = "pg_trgm")]
 use core::cell::Cell;
 use core::{
-  borrow::Borrow,
   cell::RefCell,
   hash::{Hash, Hasher},
 };
@@ -139,9 +138,15 @@ impl Hash for OwnedScalarKey {
   }
 }
 
-impl<'a> Borrow<dyn ScalarKey + 'a> for OwnedScalarKey {
-  fn borrow(&self) -> &(dyn ScalarKey + 'a) {
-    self
+mod key_borrow {
+  use core::borrow::Borrow;
+
+  use super::{OwnedScalarKey, ScalarKey};
+
+  impl<'a> Borrow<dyn ScalarKey + 'a> for OwnedScalarKey {
+    fn borrow(&self) -> &(dyn ScalarKey + 'a) {
+      self
+    }
   }
 }
 

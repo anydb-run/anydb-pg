@@ -129,6 +129,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let db_id = DatabaseId::new(self.identity.auth.db_id.get());
     if !self.engine.db_loaded(org_id, db_id)
       || self.engine.db_epoch(org_id, db_id) != self.plan.cached_epoch
+      || self.engine.sys_org_epoch() != self.plan.cached_org_epoch
       || !self.engine.catalog.dir.borrow().org_dbs_loaded(org_id)
     {
       return None;
