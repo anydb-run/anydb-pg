@@ -3,22 +3,27 @@
 use core::cell::{Cell, RefCell};
 use std::path::PathBuf;
 
-use anydb_base::{DatabaseId, OrgId, SchemaId, SqlType};
+use anydb_base::{DatabaseId, OrgId, SchemaId};
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{AbiScope, CFuncSpec, ControlInstallReq, PgAbiHost, PreparedControlInstall};
 use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR};
 use anydb_pg_proto::{PgResult, pg_error};
 #[cfg(feature = "pg_abi")]
-use anydb_plugin_core::PluginVolatility;
+use anydb_spi_plugin::PluginVolatility;
 use anydb_plugin_core::{
-  AvailableExtension, InstallExtOpt, InstalledExtension, PluginRegistry, PluginScope, PluginSet,
-  PluginUndoOp, normalize_ext_name,
+  AvailableExtension,
+  InstallExtOpt,
+  InstalledExtension,
+  PluginRegistry,
+  PluginSet,
+  PluginUndoOp,
+  normalize_ext_name,
 };
-use anydb_spi_type::{DatabaseId as AnydbSpiTypeDatabaseId, TenantId};
+use anydb_spi_plugin::PluginScope;
+use anydb_spi_type::TenantId;
 use ihash::HashMap;
 
 use crate::plugin_txn::CFuncLoadReq;
-use crate::static_rel::base_to_spi_sql_type;
 
 mod scope;
 mod state;
@@ -116,13 +121,8 @@ impl EmbedPluginHost {
             sql_name: &req.sql_name,
             mod_spec: &req.module_path,
             link_symbol: &req.link_symbol,
-            arg_ty_li: req
-              .arg_ty_li
-              .iter()
-              .copied()
-              .map(base_to_spi_sql_type)
-              .collect(),
-            ret_ty: base_to_spi_sql_type(req.ret_ty),
+            arg_ty_li: req.arg_ty_li.clone(),
+            ret_ty: req.ret_ty,
             strict: req.strict,
             returns_set: req.returns_set,
             volatility,
@@ -342,7 +342,7 @@ impl EmbedPluginHost {
     name: &str,
   ) -> bool {
     let tenant_id = TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT);
-    let target = PluginScope::new(tenant_id, AnydbSpiTypeDatabaseId::new(db_id.get()));
+    let target = PluginScope::new(tenant_id, db_id);
     let key = name.to_ascii_lowercase();
     self.state_map.borrow().iter().any(|(other, state)| {
       !other.same_db(target)
@@ -620,13 +620,7 @@ impl EmbedPluginHost {
           new.name.eq_ignore_ascii_case(cf.name.as_str()) && new.arg_ty_li == cf.arg_ty_li
         });
         if !live {
-          let arg_li: Vec<_> = cf
-            .arg_ty_li
-            .iter()
-            .copied()
-            .map(base_to_spi_sql_type)
-            .collect();
-          registry.remove_func_in(scope, &cf.name, &arg_li, false);
+          registry.remove_func_in(scope, &cf.name, &cf.arg_ty_li, false);
         }
       }
       let undo_li: Vec<_> = previous
@@ -714,7 +708,7 @@ impl EmbedPluginHost {
           #[cfg(feature = "pg_abi")]
           scope: AbiScope::with_gen(
             TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT),
-            AnydbSpiTypeDatabaseId::new(db_id.get()),
+            db_id,
             scope.db_gen,
           ),
         },

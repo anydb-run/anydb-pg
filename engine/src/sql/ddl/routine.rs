@@ -13,7 +13,6 @@ use super::{
 use crate::plugin_txn::revert_plugin_undo;
 use crate::{
   engine::{OrgId, RoleId},
-  static_rel::base_to_spi_sql_type,
   tier2::{drop_acl, ensure_default_acl, require_routine_owner},
 };
 
@@ -446,17 +445,11 @@ pub(super) async fn exec_drop_function<B: KvStore + Clone + 'static>(
         name,
       );
       let func = prev_loaded.as_ref().and_then(|record| {
-        let arg_li: Vec<_> = record
-          .arg_ty_li
-          .iter()
-          .copied()
-          .map(base_to_spi_sql_type)
-          .collect();
         engine
           .plugin
           .reg
           .borrow()
-          .resolve_func_typed_in(scope, name, &arg_li)
+          .resolve_func_typed_in(scope, name, &record.arg_ty_li)
           .cloned()
       });
       if let Some(state_rc) = plugin_txn {

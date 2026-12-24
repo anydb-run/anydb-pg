@@ -10,7 +10,8 @@
 use core::cell::Cell;
 use std::rc::Rc;
 
-use anydb_plugin_core::{PluginFuncDef, PluginScope, PluginVolatility};
+use anydb_plugin_core::PluginFuncDef;
+use anydb_spi_plugin::{PluginScope, PluginVolatility};
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use hio::MockRuntime;
 use identity::{fixture, make_role, session};
@@ -143,8 +144,8 @@ fn builtin_wrapping_an_extension_call_evaluates_it_once() -> TestResult {
     }
     fn count_ping_fn(
       _arg_li: &[anydb_spi_type::Datum<'_>],
-      _ctx: &mut dyn anydb_plugin_core::PluginHost,
-    ) -> anydb_plugin_core::Result<OwnedDatum> {
+      _ctx: &mut dyn anydb_spi_plugin::PluginHost,
+    ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
       HIT_CNT.with(|c| c.set(c.get().saturating_add(1)));
       Ok(OwnedDatum::Int4(1))
     }

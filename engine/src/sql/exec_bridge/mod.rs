@@ -18,7 +18,8 @@ use anydb_base::{
   PgDiag, RoleId, SqlDiag, SqlType, TableId, TierPolicy, TimeoutBudget, now_us,
 };
 use anydb_catalog::{ConstraintKind, IndexMeta, TableMeta};
-use anydb_plugin_core::{PluginFuncDef, PluginRegistry, PluginScope, PluginVolatility};
+use anydb_plugin_core::{PluginFuncDef, PluginRegistry};
+use anydb_spi_plugin::{PluginScope, PluginVolatility};
 use anydb_spi_tenant::{CapMask, SessionIdentity};
 use anydb_tenant::CAP_TENANT_ADMIN;
 use anydb_exec::{
@@ -69,6 +70,12 @@ use ordkey::prefix_end;
 pub use pred::ScanPredContext as ScanPredContextForTest;
 #[doc(hidden)]
 pub use range::build_composite_key_bound as build_composite_key_bound_for_test;
+#[cfg(feature = "pg_trgm")]
+#[doc(hidden)]
+pub use scalar_cache::{TrgmGucProbeStat, reset_trgm_guc_probe_stat, trgm_guc_probe_stat};
+#[cfg(feature = "pg_trgm")]
+#[doc(hidden)]
+pub use sys_host::build_trgm_probe_host_for_test;
 
 use super::{pinned, resolve_exact_type_and_elem, util, util::pg_config_name};
 use crate::{

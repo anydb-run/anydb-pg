@@ -8,8 +8,13 @@ use std::{
 };
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling, TimeoutKind};
-use anydb_plugin_core::{
-  PgPlugin, PluginHost, PluginManifest, PluginSet, PluginVolatility, SpiPluginFuncDef, plugin_err,
+use anydb_plugin_core::{PluginSet, plugin_err};
+use anydb_spi_plugin::{
+  PgPlugin,
+  PluginHost,
+  PluginManifest,
+  PluginVolatility,
+  PluginFuncDef as SpiPluginFuncDef,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use anydb_exec::SyncCheckpoint;
@@ -35,7 +40,7 @@ fn set_abort_source(source: Option<Rc<AbortSource>>) {
 fn row_abort_probe(
   _args: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> anydb_plugin_core::Result<OwnedDatum> {
+) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   ROW_ABORT_SOURCE.with(|slot| {
     if let Some(source) = slot.borrow().as_ref() {
       source.abort();
@@ -47,7 +52,7 @@ fn row_abort_probe(
 fn row_plugin_spin(
   _args: &[Datum<'_>],
   host: &mut dyn PluginHost,
-) -> anydb_plugin_core::Result<OwnedDatum> {
+) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   ROW_ABORT_SOURCE.with(|slot| {
     if let Some(source) = slot.borrow().as_ref() {
       source.abort();
@@ -96,7 +101,7 @@ impl PgPlugin for RowProbePlugin {
     name: &str,
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
-  ) -> anydb_plugin_core::Result<OwnedDatum> {
+  ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
     match name {
       "row_abort_probe" => row_abort_probe(arg_li, host),
       "row_plugin_spin" => row_plugin_spin(arg_li, host),
@@ -109,7 +114,7 @@ impl PgPlugin for RowProbePlugin {
     _name: &str,
     _arg_li: &[OwnedDatum],
     _host: &mut dyn PluginHost,
-  ) -> anydb_plugin_core::Result<Vec<Vec<OwnedDatum>>> {
+  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<OwnedDatum>>> {
     Ok(Vec::new())
   }
 }

@@ -9,8 +9,12 @@ use anydb_pg_engine::{
   AnyDbBuilder, AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::auth_lookup, own_output,
 };
 use anydb_pg_proto::{PgResult, SqlSessionSpi};
-use anydb_plugin_core::{
-  PgPlugin, PluginErr, PluginHost, PluginManifest, SpiPluginFuncDef,
+use anydb_spi_plugin::{
+  PgPlugin,
+  PluginErr,
+  PluginHost,
+  PluginManifest,
+  PluginFuncDef as SpiPluginFuncDef,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use hio::MockRuntime;
@@ -86,7 +90,7 @@ impl PgPlugin for If80V1Plugin {
     name: &str,
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
-  ) -> anydb_plugin_core::Result<OwnedDatum> {
+  ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
     match name {
       "if80_scale_add" => {
         V1_CALLS.with(|c| c.set(c.get() + 1));
@@ -125,7 +129,7 @@ impl PgPlugin for If80V1Plugin {
     _name: &str,
     _arg_li: &[OwnedDatum],
     _host: &mut dyn PluginHost,
-  ) -> anydb_plugin_core::Result<Vec<Vec<OwnedDatum>>> {
+  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<OwnedDatum>>> {
     Ok(Vec::new())
   }
 }
@@ -157,7 +161,7 @@ impl PgPlugin for If80V2Plugin {
     name: &str,
     arg_li: &[Datum<'_>],
     _host: &mut dyn PluginHost,
-  ) -> anydb_plugin_core::Result<OwnedDatum> {
+  ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
     if name == "if80_scale_add" {
       V2_CALLS.with(|c| c.set(c.get() + 1));
       let a = match arg_li.first() {
@@ -180,7 +184,7 @@ impl PgPlugin for If80V2Plugin {
     _name: &str,
     _arg_li: &[OwnedDatum],
     _host: &mut dyn PluginHost,
-  ) -> anydb_plugin_core::Result<Vec<Vec<OwnedDatum>>> {
+  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<OwnedDatum>>> {
     Ok(Vec::new())
   }
 }

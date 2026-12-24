@@ -164,3 +164,55 @@ fn pg_cron_schedule_unschedule_views_and_tenant_isolation() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn rel_cron_store_over_1024_jobs_list_and_unschedule_parity() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (org, db, role) = engine
+      .seed("cron_1024_org", "cron_1024_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let mut sess = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      auth_lookup(org, db, role).identity.clone(),
+    );
+
+    // Schedule 1050 unnamed jobs (>1024) plus a named tail job so RelCronStore::list_job
+    // must traverse all pages without truncating at 1024.
+    for idx in 0..1050_usize {
+      let _ = exec(
+        &mut sess,
+        &format!("SELECT cron.schedule('* * * * *', 'SELECT {idx}')"),
+      )
+      .await?;
+    }
+    let tail_1 = exec(
+      &mut sess,
+      "SELECT cron.schedule('tail_1051', '0 4 * * *', 'SELECT 1051')",
+    )
+    .await?;
+    let tail_id: u64 = cell(&tail_1, 0, 0).parse()?;
+
+    // Re-scheduling by name must look up all >1024 jobs via RelCronStore::list_job and reuse tail_id.
+    let tail_2 = exec(
+      &mut sess,
+      "SELECT cron.schedule('tail_1051', '5 4 * * *', 'SELECT 1052')",
+    )
+    .await?;
+    assert_eq!(cell(&tail_2, 0, 0).parse::<u64>()?, tail_id);
+
+    let all_jobs = exec(&mut sess, "SELECT jobid FROM cron.job ORDER BY jobid").await?;
+    assert_eq!(all_jobs.row_li.len(), 1051);
+    assert_eq!(cell(&all_jobs, 1050, 0).parse::<u64>()?, tail_id);
+
+    // Unschedule by name at index >1024 must succeed.
+    let removed = exec(&mut sess, "SELECT cron.unschedule('tail_1051')").await?;
+    assert_eq!(cell(&removed, 0, 0), "t");
+    let after_jobs = exec(&mut sess, "SELECT count(*) FROM cron.job").await?;
+    assert_eq!(cell(&after_jobs, 0, 0), "1050");
+
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

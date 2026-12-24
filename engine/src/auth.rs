@@ -366,7 +366,15 @@ impl<B: KvStore + Clone + 'static> EngineAuthSpi for PgOrgAuth<B> {
         }
       }
       match self.plane.load_gate(tenant_id).await {
-        Ok(_) => self.plane.check_gate_fresh(tenant_id),
+        Ok(_) => {
+          if !self.engine.cdc_gap_open()
+            && !self.engine.continuous_cdc_loop()
+            && self.plane.gate_is_stale()
+          {
+            let _ = self.plane.apply_cdc(&[]).await;
+          }
+          self.plane.check_gate_fresh(tenant_id)
+        }
         Err(Error::NotFound) => return Err(TenantErr::InvalidCredential),
         Err(Error::GateBlocked) => return Err(TenantErr::GateBlocked),
         Err(err) => return Err(TenantErr::Backend(err.to_string().into_boxed_str())),
@@ -518,6 +526,7 @@ impl<B: KvStore + Clone + 'static> EngineAuthSpi for PgOrgAuth<B> {
       }
     }
     let plane_lookup = EngineAuthLookup {
+      engine_id: EngineId::PG,
       tenant: TenantMeta {
         tenant_id,
         name: lookup.identity.tenant_name.to_string(),
@@ -546,10 +555,25 @@ impl<B: KvStore + Clone + 'static> EngineAuthSpi for PgOrgAuth<B> {
     {
       let _ = self.plane.apply_cdc(&[]).await;
     }
-    let lease = self
+    let lease = match self
       .plane
       .acquire_conn_lease(&plane_lookup, deadline, abort)
-      .await?;
+      .await
+    {
+      Ok(lease) => lease,
+      Err(TenantErr::GateBlocked)
+        if !self.engine.cdc_gap_open()
+          && !self.engine.continuous_cdc_loop()
+          && self.plane.gate_is_stale() =>
+      {
+        let _ = self.plane.apply_cdc(&[]).await;
+        self
+          .plane
+          .acquire_conn_lease(&plane_lookup, deadline, abort)
+          .await?
+      }
+      Err(err) => return Err(err),
+    };
     let mut slots = self.engine.cluster.conn_slot_map.borrow_mut();
     *slots.entry(tenant_id).or_insert(0) += 1;
     Ok(lease)

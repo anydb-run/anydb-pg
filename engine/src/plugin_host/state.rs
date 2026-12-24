@@ -1,5 +1,7 @@
 //! Persisted extension and C-function records per database scope.
 
+use anydb_spi_type::SqlType;
+
 use super::*;
 
 /// Persisted `(schema, object)` locator of one extension object.

@@ -11,7 +11,8 @@ use anydb_exec::{
 };
 use anydb_expr::ExprId;
 use anydb_plan::{PlanRef, ProjectItem};
-use anydb_plugin_core::{PluginErr, Result as PluginResult, plugin_err};
+use anydb_plugin_core::plugin_err;
+use anydb_spi_plugin::{PluginErr, PluginResult};
 
 use super::util::tick;
 

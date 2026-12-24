@@ -124,25 +124,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anydb_cron_sched"
-version = "0.1.0"
-dependencies = [
- "anydb_rel_sys",
- "anydb_spi_cron",
- "anydb_spi_kv",
- "anydb_spi_rel",
- "anydb_spi_tenant",
- "anydb_spi_type",
- "anydb_spi_worker",
- "anydb_store",
- "cron_tick",
- "hlc_clock",
- "icode",
- "ihash",
- "ordkey",
-]
-
-[[package]]
 name = "anydb_ddl"
 version = "0.1.2"
 dependencies = [
@@ -445,7 +426,6 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_cdc",
- "anydb_cron_sched",
  "anydb_ddl",
  "anydb_exec",
  "anydb_expr",
@@ -474,7 +454,6 @@ dependencies = [
  "anydb_rel_sys",
  "anydb_spi_cron",
  "anydb_spi_kv",
- "anydb_spi_net",
  "anydb_spi_plugin",
  "anydb_spi_proto",
  "anydb_spi_rel",
@@ -797,16 +776,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "anydb_spi_obj"
-version = "0.1.0"
-dependencies = [
- "anydb_spi_type",
- "crc32c_simd",
- "crc32fast",
- "thiserror",
-]
-
-[[package]]
 name = "anydb_spi_plugin"
 version = "0.1.0"
 dependencies = [
@@ -819,7 +788,6 @@ dependencies = [
 name = "anydb_spi_proto"
 version = "0.1.0"
 dependencies = [
- "anydb_spi_net",
  "anydb_spi_rel",
  "anydb_spi_tenant",
  "anydb_spi_type",
@@ -839,7 +807,6 @@ dependencies = [
 name = "anydb_spi_sql"
 version = "0.1.0"
 dependencies = [
- "anydb_spi_rel",
  "anydb_spi_type",
  "thiserror",
 ]
@@ -857,18 +824,6 @@ dependencies = [
 name = "anydb_spi_type"
 version = "0.1.0"
 dependencies = [
- "hlc_clock",
- "thiserror",
-]
-
-[[package]]
-name = "anydb_spi_worker"
-version = "0.1.0"
-dependencies = [
- "anydb_spi_kv",
- "anydb_spi_obj",
- "anydb_spi_tenant",
- "anydb_spi_type",
  "hlc_clock",
  "thiserror",
 ]
@@ -980,7 +935,6 @@ dependencies = [
  "anydb_rel_sys",
  "anydb_spi_kv",
  "anydb_spi_rel",
- "anydb_spi_tenant",
  "anydb_spi_type",
  "anydb_store",
  "flat_ht",

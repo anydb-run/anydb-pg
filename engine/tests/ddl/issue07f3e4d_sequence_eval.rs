@@ -7,7 +7,8 @@ use std::rc::Rc;
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
-use anydb_plugin_core::{PluginFuncDef, PluginScope, PluginVolatility};
+use anydb_plugin_core::PluginFuncDef;
+use anydb_spi_plugin::{PluginScope, PluginVolatility};
 use anydb_spi_type::{DatabaseId, OwnedDatum, SqlType, TenantId};
 use hio::MockRuntime;
 use statement::{cell_str, exec_all};
@@ -84,8 +85,8 @@ fn builtin_wrapped_extension_call_runs_exactly_once_per_statement() -> TestResul
     }
     fn count_ping_fn(
       _arg_li: &[anydb_spi_type::Datum<'_>],
-      _ctx: &mut dyn anydb_plugin_core::PluginHost,
-    ) -> anydb_plugin_core::Result<OwnedDatum> {
+      _ctx: &mut dyn anydb_spi_plugin::PluginHost,
+    ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
       HIT_CNT.with(|c| c.set(c.get().saturating_add(1)));
       Ok(OwnedDatum::Int4(1))
     }

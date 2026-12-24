@@ -23,7 +23,7 @@ use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth, QueryOutcome, aut
 #[cfg(feature = "pg_abi")]
 use anydb_plugin::builtin_plugin_set;
 use anydb_plugin::uuid_v1_scope_cnt;
-use anydb_plugin_core::PluginScope;
+use anydb_spi_plugin::PluginScope;
 use anydb_spi_type::{DatabaseId as AnydbSpiTypeDatabaseId, TenantId};
 use auth::login;
 use hio::MockRuntime;

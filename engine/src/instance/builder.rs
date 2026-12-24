@@ -66,11 +66,11 @@ impl AnyDbBuilder {
     self
   }
 
-  /// Registers a custom Rust [`anydb_plugin_core::PgPlugin`] as available for `CREATE EXTENSION`.
+  /// Registers a custom Rust [`anydb_spi_plugin::PgPlugin`] as available for `CREATE EXTENSION`.
   #[must_use]
   pub fn with_plugin<P>(mut self, plugin: P) -> Self
   where
-    P: anydb_plugin_core::PgPlugin + Clone + Send + Sync + 'static,
+    P: anydb_spi_plugin::PgPlugin + Clone + Send + Sync + 'static,
   {
     self.plugin_set = self.plugin_set.with_plugin(plugin);
     self
@@ -80,7 +80,7 @@ impl AnyDbBuilder {
   #[must_use]
   pub fn with_auto_plugin<P>(mut self, plugin: P) -> Self
   where
-    P: anydb_plugin_core::PgPlugin + Clone + Send + Sync + 'static,
+    P: anydb_spi_plugin::PgPlugin + Clone + Send + Sync + 'static,
   {
     self.plugin_set = self.plugin_set.with_auto_plugin(plugin);
     self
@@ -90,7 +90,7 @@ impl AnyDbBuilder {
   #[must_use]
   pub fn with_plugin_factory<P, F>(mut self, factory: F) -> Self
   where
-    P: anydb_plugin_core::PgPlugin + 'static,
+    P: anydb_spi_plugin::PgPlugin + 'static,
     F: Fn() -> P + Send + Sync + 'static,
   {
     self.plugin_set = self.plugin_set.with_plugin_factory(factory);
@@ -101,7 +101,7 @@ impl AnyDbBuilder {
   #[must_use]
   pub fn with_auto_plugin_factory<P, F>(mut self, factory: F) -> Self
   where
-    P: anydb_plugin_core::PgPlugin + 'static,
+    P: anydb_spi_plugin::PgPlugin + 'static,
     F: Fn() -> P + Send + Sync + 'static,
   {
     self.plugin_set = self.plugin_set.with_auto_plugin_factory(factory);

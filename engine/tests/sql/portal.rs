@@ -5,7 +5,13 @@ use std::{error, rc::Rc};
 use anydb_base::{Oid, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus};
-use anydb_plugin_core::{PgPlugin, PluginHost, PluginManifest, PluginResult, SpiPluginFuncDef};
+use anydb_spi_plugin::{
+  PgPlugin,
+  PluginHost,
+  PluginManifest,
+  PluginResult,
+  PluginFuncDef as SpiPluginFuncDef,
+};
 use anydb_spi_type::{Datum as SpiDatum, OwnedDatum as SpiOwnedDatum, SqlType as SpiSqlType};
 use hio::{MockRuntime, Runtime};
 use hio_sync::AbortSource;

@@ -1,6 +1,11 @@
 //! Static system-view provider carrying the plugin SPI sink of one statement.
 
-use core::{cell::RefCell, future::Future, mem::take, str};
+use core::{
+  cell::{Cell, RefCell},
+  future::Future,
+  mem::take,
+  str,
+};
 use std::{borrow::Cow, rc::Rc};
 
 use anydb_base::{DatabaseId, Oid, OidMap, OrgId, OwnedDatum, SqlArray, SqlType, TimeoutBudget};
@@ -13,9 +18,10 @@ use anydb_pg_sysview::{
   AdvisoryCall, AdvisoryOp, AdvisoryReply, Error as SysviewError, GucWrite, PgSysViewProvider,
   SequenceRefill, SequenceState, eval_aclexplode,
 };
-use anydb_plugin_core::{
-  PluginAbort, PluginErr, PluginHost, PluginRegistry, PluginResult, PluginScope, PluginSqlResult,
-};
+#[cfg(feature = "pg_trgm")]
+use anydb_plugin::PgTrgmPlugin;
+use anydb_plugin_core::{PluginAbort, PluginRegistry};
+use anydb_spi_plugin::{PluginErr, PluginHost, PluginResult, PluginScope, PluginSqlResult};
 use anydb_spi_kv::KvStore;
 use anydb_spi_plugin::PluginFuncDef as SpiPluginFuncDef;
 use anydb_spi_type::{
@@ -25,9 +31,14 @@ use anydb_sql_dialect::SysViewProviderSpi;
 use hio_sync::{AbortSource, AbortToken};
 use hipstr::LocalHipStr;
 
+#[cfg(feature = "pg_trgm")]
+use super::scalar_cache::{TrgmCacheCtx, prewarm_trgm_thresh_slot, resolve_trgm_thresh_cached};
 use super::{
   GucUpdateLi,
-  scalar_cache::{CachedScalarDispatch, INLINE_SCALAR_ARG_CAP, NumericSpan, ScalarTargetCache},
+  scalar_cache::{
+    CachedScalarDispatch, INLINE_SCALAR_ARG_CAP, NumericSpan, ScalarTargetCache, note_trgm_dyn_guc,
+    note_trgm_guc_read, note_trgm_str_clone, resolve_or_cache_scalar,
+  },
 };
 use crate::{
   engine::EngineCtx,
@@ -106,6 +117,7 @@ pub(crate) struct PgExecProvider<B: KvStore + Clone + 'static, A, Q> {
   abort: PluginAbort,
   plugin_reg: Option<Rc<RefCell<PluginRegistry>>>,
   scalar_cache: RefCell<ScalarTargetCache>,
+  guc_epoch: Cell<u64>,
   spi_args_buf: RefCell<Vec<SpiOwnedDatum>>,
   numeric_scratch: RefCell<Vec<u8>>,
   numeric_span_scratch: RefCell<Vec<NumericSpan>>,
@@ -137,6 +149,7 @@ impl<B: KvStore + Clone + 'static, A, Q> PgExecProvider<B, A, Q> {
       abort: PluginAbort::none(),
       plugin_reg: None,
       scalar_cache: RefCell::new(ScalarTargetCache::default()),
+      guc_epoch: Cell::new(0),
       spi_args_buf: RefCell::new(Vec::new()),
       numeric_scratch: RefCell::new(Vec::new()),
       numeric_span_scratch: RefCell::new(Vec::new()),
@@ -145,20 +158,7 @@ impl<B: KvStore + Clone + 'static, A, Q> PgExecProvider<B, A, Q> {
 
   /// Builds a provider for standalone routine hosts without an SPI cache.
   pub(crate) fn base(inner: PgSysViewProvider, advisory_call: A, sequence_refill: Q) -> Self {
-    Self {
-      inner,
-      guc_update_li: None,
-      spi_cache: None,
-      advisory_call,
-      sequence_refill,
-      acl_strict: false,
-      abort: PluginAbort::none(),
-      plugin_reg: None,
-      scalar_cache: RefCell::new(ScalarTargetCache::default()),
-      spi_args_buf: RefCell::new(Vec::new()),
-      numeric_scratch: RefCell::new(Vec::new()),
-      numeric_span_scratch: RefCell::new(Vec::new()),
-    }
+    Self::new(inner, None, None, advisory_call, sequence_refill)
   }
 
   fn resolve_cached_scalar(
@@ -167,20 +167,71 @@ impl<B: KvStore + Clone + 'static, A, Q> PgExecProvider<B, A, Q> {
     arg_cnt: usize,
     scope: PluginScope,
   ) -> Option<CachedScalarDispatch> {
-    if let Some(hit) = self.scalar_cache.borrow().get(scope, name, arg_cnt) {
-      return hit;
+    resolve_or_cache_scalar(
+      &self.scalar_cache,
+      self.plugin_reg.as_ref(),
+      scope,
+      name,
+      arg_cnt,
+    )
+  }
+
+  #[cfg(feature = "pg_trgm")]
+  fn trgm_cache_ctx(&self, scope: PluginScope) -> TrgmCacheCtx<'_> {
+    TrgmCacheCtx {
+      cache: &self.scalar_cache,
+      guc_update_li: self.guc_update_li.as_ref(),
+      plugin_reg: self.plugin_reg.as_ref(),
+      guc_epoch: self.guc_epoch.get(),
+      scope,
     }
-    let resolved = self.plugin_reg.as_ref().and_then(|reg| {
-      reg
-        .borrow()
-        .resolve_func_in(scope, name, arg_cnt)
-        .and_then(|def| CachedScalarDispatch::from_handler(&def.handler))
-    });
-    self
-      .scalar_cache
-      .borrow_mut()
-      .insert(scope, name, arg_cnt, resolved.clone());
-    resolved
+  }
+
+  #[cfg(feature = "pg_trgm")]
+  pub(super) fn prewarm_trgm_scalar(
+    &self,
+    name: &str,
+    arg_cnt: usize,
+    scope: PluginScope,
+    seen_mask: &mut u8,
+  ) {
+    prewarm_trgm_thresh_slot(
+      self.trgm_cache_ctx(scope),
+      name,
+      arg_cnt,
+      seen_mask,
+      |key| self.inner.setting(key),
+    );
+  }
+
+  fn invoke_cached_target(
+    &self,
+    target: &CachedScalarDispatch,
+    args: &[SpiDatum<'_>],
+    scope: PluginScope,
+  ) -> PluginResult<SpiOwnedDatum>
+  where
+    A: AdvisoryCall + 'static,
+    Q: SequenceRefill + 'static,
+  {
+    #[cfg(feature = "pg_trgm")]
+    if let CachedScalarDispatch::TrgmThresh { op_kind, slot } = target {
+      let thresh = resolve_trgm_thresh_cached(self.trgm_cache_ctx(scope), *slot, |key| {
+        self.inner.setting(key)
+      })?;
+      return PgTrgmPlugin::eval_thresh_op(*op_kind, args, thresh);
+    }
+    let mut host = ExecPluginHost {
+      provider: self,
+      scope,
+    };
+    match target {
+      #[cfg(feature = "pg_trgm")]
+      CachedScalarDispatch::TrgmThresh { .. } => Ok(SpiOwnedDatum::Null),
+      CachedScalarDispatch::Ptr(ptr) => ptr(args, &mut host),
+      CachedScalarDispatch::Tagged(ptr, tag) => ptr(*tag, args, &mut host),
+      CachedScalarDispatch::Dynamic(func) => func(args, &mut host),
+    }
   }
 
   /// Marks whether database strict ACL checks apply to builtin sequence calls.
@@ -190,10 +241,7 @@ impl<B: KvStore + Clone + 'static, A, Q> PgExecProvider<B, A, Q> {
   }
 
   /// Attaches a cooperative abort handle observed by plugin host calls.
-  pub(crate) fn with_abort(mut self, abort: PluginAbort) -> Self {
-    self.abort = abort;
-    self
-  }
+  pub(crate) fn with_abort(mut self, abort: PluginAbort) -> Self { self.abort = abort; self }
 
   /// Attaches the query plugin registry carrying live Rust/SQL/C function handlers.
   pub(crate) fn with_plugin_reg(mut self, reg: Rc<RefCell<PluginRegistry>>) -> Self {
@@ -205,53 +253,18 @@ impl<B: KvStore + Clone + 'static, A, Q> PgExecProvider<B, A, Q> {
 impl<B: KvStore + Clone + 'static, A: 'static, Q: 'static> SysViewProviderSpi
   for PgExecProvider<B, A, Q>
 {
-  fn is_system_schema(schema: &str) -> bool {
-    <PgSysViewProvider as SysViewProviderSpi>::is_system_schema(schema)
-  }
-
-  fn implicit_system_schema() -> Option<&'static str> {
-    <PgSysViewProvider as SysViewProviderSpi>::implicit_system_schema()
-  }
-
-  fn system_schema_id() -> anydb_base::SchemaId {
-    <PgSysViewProvider as SysViewProviderSpi>::system_schema_id()
-  }
-
-  fn system_schema_name() -> &'static str {
-    <PgSysViewProvider as SysViewProviderSpi>::system_schema_name()
-  }
-
-  fn system_schema_of(schema: &str) -> Option<anydb_base::SchemaId> {
-    <PgSysViewProvider as SysViewProviderSpi>::system_schema_of(schema)
-  }
-
-  fn system_schema_name_of(schema: &str) -> Option<&'static str> {
-    <PgSysViewProvider as SysViewProviderSpi>::system_schema_name_of(schema)
-  }
-
-  fn system_schema_name_of_id(schema_id: anydb_base::SchemaId) -> Option<&'static str> {
-    <PgSysViewProvider as SysViewProviderSpi>::system_schema_name_of_id(schema_id)
-  }
-
-  fn is_system_relation(schema: &str, name: &str) -> bool {
-    <PgSysViewProvider as SysViewProviderSpi>::is_system_relation(schema, name)
-  }
-
-  fn is_billing_view(view_id: u32) -> bool {
-    <PgSysViewProvider as SysViewProviderSpi>::is_billing_view(view_id)
-  }
-
-  fn is_org_scope_view(view_id: u32) -> bool {
-    <PgSysViewProvider as SysViewProviderSpi>::is_org_scope_view(view_id)
-  }
-
-  fn is_readonly_system_id(id: u32) -> bool {
-    <PgSysViewProvider as SysViewProviderSpi>::is_readonly_system_id(id)
-  }
-
-  fn is_typeof_fn(name: &str) -> bool {
-    <PgSysViewProvider as SysViewProviderSpi>::is_typeof_fn(name)
-  }
+  fn is_system_schema(schema: &str) -> bool { <PgSysViewProvider as SysViewProviderSpi>::is_system_schema(schema) }
+  fn implicit_system_schema() -> Option<&'static str> { <PgSysViewProvider as SysViewProviderSpi>::implicit_system_schema() }
+  fn system_schema_id() -> anydb_base::SchemaId { <PgSysViewProvider as SysViewProviderSpi>::system_schema_id() }
+  fn system_schema_name() -> &'static str { <PgSysViewProvider as SysViewProviderSpi>::system_schema_name() }
+  fn system_schema_of(schema: &str) -> Option<anydb_base::SchemaId> { <PgSysViewProvider as SysViewProviderSpi>::system_schema_of(schema) }
+  fn system_schema_name_of(schema: &str) -> Option<&'static str> { <PgSysViewProvider as SysViewProviderSpi>::system_schema_name_of(schema) }
+  fn system_schema_name_of_id(schema_id: anydb_base::SchemaId) -> Option<&'static str> { <PgSysViewProvider as SysViewProviderSpi>::system_schema_name_of_id(schema_id) }
+  fn is_system_relation(schema: &str, name: &str) -> bool { <PgSysViewProvider as SysViewProviderSpi>::is_system_relation(schema, name) }
+  fn is_billing_view(view_id: u32) -> bool { <PgSysViewProvider as SysViewProviderSpi>::is_billing_view(view_id) }
+  fn is_org_scope_view(view_id: u32) -> bool { <PgSysViewProvider as SysViewProviderSpi>::is_org_scope_view(view_id) }
+  fn is_readonly_system_id(id: u32) -> bool { <PgSysViewProvider as SysViewProviderSpi>::is_readonly_system_id(id) }
+  fn is_typeof_fn(name: &str) -> bool { <PgSysViewProvider as SysViewProviderSpi>::is_typeof_fn(name) }
 }
 
 impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static>
@@ -336,6 +349,9 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
           }
         }
       }
+    }
+    if name.eq_ignore_ascii_case("set_config") {
+      self.guc_epoch.set(self.guc_epoch.get().wrapping_add(1));
     }
     self.inner.eval_builtin(name, arg_li)
   }
@@ -452,6 +468,7 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
   ) -> anydb_spi_plugin::PluginResult<anydb_spi_plugin::PluginSqlResult> {
     if !read_only {
       self.scalar_cache.borrow_mut().clear();
+      self.guc_epoch.set(self.guc_epoch.get().wrapping_add(1));
     }
     let Some(cache) = &self.spi_cache else {
       return self.inner.exec_spi(sql, read_only, max_row);
@@ -485,27 +502,15 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
       None => (&[], &[]),
     };
 
-    let mut host = ExecPluginHost {
-      provider: self,
-      scope,
-    };
     let outcome = if arg_li.len() <= INLINE_SCALAR_ARG_CAP {
       let mut stack_args = [SpiDatum::Null; INLINE_SCALAR_ARG_CAP];
       let borrowed = &mut stack_args[..arg_li.len()];
       fill_borrowed_spi_args(arg_li, borrowed, numeric_slice, span_slice);
-      match &target {
-        CachedScalarDispatch::Ptr(ptr) => ptr(borrowed, &mut host),
-        CachedScalarDispatch::Tagged(ptr, tag) => ptr(*tag, borrowed, &mut host),
-        CachedScalarDispatch::Dynamic(func) => func(borrowed, &mut host),
-      }
+      self.invoke_cached_target(&target, borrowed, scope)
     } else {
       let mut heap_args = vec![SpiDatum::Null; arg_li.len()];
       fill_borrowed_spi_args(arg_li, &mut heap_args, numeric_slice, span_slice);
-      match &target {
-        CachedScalarDispatch::Ptr(ptr) => ptr(&heap_args, &mut host),
-        CachedScalarDispatch::Tagged(ptr, tag) => ptr(*tag, &heap_args, &mut host),
-        CachedScalarDispatch::Dynamic(func) => func(&heap_args, &mut host),
-      }
+      self.invoke_cached_target(&target, &heap_args, scope)
     };
 
     if let Some((mut buf, mut spans)) = num_buf.take() {
@@ -570,6 +575,7 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
   }
 
   fn sync_plugin_guc(&self, name: &str, value: &str) {
+    self.guc_epoch.set(self.guc_epoch.get().wrapping_add(1));
     if let Some(staged) = &self.guc_update_li {
       // Never write the core-shared registry: stage the assignment so the
       // owning session can apply it to its private GUC map after the statement.
@@ -647,21 +653,27 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
   }
 
   fn get_guc(&self, name: &str) -> Option<Cow<'_, str>> {
+    note_trgm_dyn_guc();
+    note_trgm_guc_read();
     if let Some(staged) = &self.provider.guc_update_li {
       for write in staged.borrow().iter().rev() {
         if write.key.eq_ignore_ascii_case(name) {
+          if write.value.is_some() {
+            note_trgm_str_clone();
+          }
           return write.value.clone().map(Cow::Owned);
         }
       }
     }
     if let Some(val) = self.provider.setting(name) {
+      note_trgm_str_clone();
       return Some(Cow::Owned(val));
     }
     self.provider.plugin_reg.as_ref().and_then(|reg| {
-      reg
-        .borrow()
-        .get_guc(&name.to_ascii_lowercase())
-        .map(|v| Cow::Owned(v.to_owned()))
+      reg.borrow().get_guc_in(self.scope, name).map(|v| {
+        note_trgm_str_clone();
+        Cow::Owned(v.to_owned())
+      })
     })
   }
 

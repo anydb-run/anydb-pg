@@ -1,7 +1,6 @@
 //! AST name, option and column-type parsing helpers.
 
 use super::{context::node_list_part_li, prelude::*};
-use crate::static_rel::spi_to_base_sql_type;
 
 /// Resolves one plugin type and enforces its schema qualifier rules.
 ///
@@ -9,7 +8,7 @@ use crate::static_rel::spi_to_base_sql_type;
 /// `public`, `pg_catalog`, or the schema that installed the owning extension.
 pub(super) fn plugin_base_type(reg: &PluginRegistry, part_li: &[&str]) -> Option<SqlType> {
   let name = *part_li.last()?;
-  let base_ty = spi_to_base_sql_type(reg.resolve_type(name)?.base_ty);
+  let base_ty = reg.resolve_type(name)?.base_ty;
   if part_li.len() < 2 {
     return Some(base_ty);
   }

@@ -15,7 +15,7 @@ workspace = true
 
 [features]
 default = ["builtin_all"]
-cron = ["dep:anydb_cron_sched", "dep:anydb_spi_cron", "dep:cron_tick"]
+cron = ["dep:anydb_spi_cron", "dep:cron_tick"]
 builtin_all = [
   "pg_trgm",
   "pgcrypto",
@@ -58,11 +58,9 @@ anydb_spi_proto.workspace = true
 anydb_spi_rel.workspace = true
 anydb_spi_sql.workspace = true
 anydb_spi_plugin.workspace = true
-anydb_spi_net.workspace = true
 anydb_rel_sys.workspace = true
 rel_derive.workspace = true
 anydb_plugin_core.workspace = true
-anydb_cron_sched = { workspace = true, optional = true }
 icode.workspace = true
 ipnet.workspace = true
 anydb_autoid.workspace = true

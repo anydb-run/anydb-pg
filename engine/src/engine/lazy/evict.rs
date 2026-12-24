@@ -1,6 +1,6 @@
 //! Database scope eviction, staleness marking and drop tombstones.
 
-use anydb_plugin_core::PluginScope;
+use anydb_spi_plugin::PluginScope;
 use anydb_spi_type::{DatabaseId as SpiDatabaseId, TenantId};
 
 use super::*;

@@ -20,9 +20,8 @@ use anydb_plan::{
   AggFunc, BindContext, CatalogView, PlanId, PlanIr, PlanNode, PlanRef, RoleContext,
   SequenceCallKind, StmtKind,
 };
-use anydb_plugin_core::{
-  PluginErr, PluginSqlResult, PluginSqlRow, Result as PluginResult, plugin_err,
-};
+use anydb_plugin_core::plugin_err;
+use anydb_spi_plugin::{PluginErr, PluginSqlResult, PluginSqlRow, PluginResult};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{CapMask, SessionIdentity};
 use anydb_sql_dialect::PgDialect;
@@ -40,7 +39,7 @@ use crate::{
     exec_bridge::{check_plan_table_priv, exec_diag, handle_col, internal, store_diag},
     util::effective_search_path,
   },
-  static_rel::{base_to_spi_datum, base_to_spi_sql_type},
+  static_rel::base_to_spi_datum,
 };
 
 type SpiRowPair = (Vec<u8>, Vec<(ColId, OwnedDatum)>);
@@ -231,7 +230,7 @@ impl<B: KvStore + Clone + 'static> SpiCache<B> {
           .into_iter()
           .map(String::into_boxed_str)
           .collect(),
-        col_ty_li: col_ty_li.into_iter().map(base_to_spi_sql_type).collect(),
+        col_ty_li,
         row_li: Vec::new(),
         affected_row_cnt: 0,
       });
@@ -253,7 +252,7 @@ impl<B: KvStore + Clone + 'static> SpiCache<B> {
         .into_iter()
         .map(String::into_boxed_str)
         .collect(),
-      col_ty_li: col_ty_li.into_iter().map(base_to_spi_sql_type).collect(),
+      col_ty_li,
       row_li: plugin_row_li,
       affected_row_cnt,
     })

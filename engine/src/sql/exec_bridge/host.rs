@@ -11,7 +11,6 @@ use super::{prelude::*, *};
 use crate::{
   engine::{EngineCtx, ObjAclKind, PgRoleRecord},
   pl_host::{UdfHook, build_udf_def},
-  static_rel::spi_to_base_sql_type,
   tier2::{execute_grantee_li, pl_ret_oid_cached},
 };
 
@@ -454,11 +453,7 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
       .find(|ext| ext.func_name_li.iter().any(|f| f == &func.name))
       .map_or("public", |ext| ext.schema.as_str());
     let namespace_oid = schema_oid(schema_name);
-    let arg_ty_li: Vec<u32> = func
-      .arg_ty_li
-      .iter()
-      .map(|t| OidMap::oid(spi_to_base_sql_type(*t)).0)
-      .collect();
+    let arg_ty_li: Vec<u32> = func.arg_ty_li.iter().map(|t| OidMap::oid(*t).0).collect();
     let volatile = match func.volatility {
       PluginVolatility::Immutable => 'i',
       PluginVolatility::Stable => 's',
@@ -483,7 +478,7 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
       arg_default_li: Vec::new(),
       narg_defaults: 0,
       config_li: Vec::new(),
-      rettype: OidMap::oid(spi_to_base_sql_type(func.ret_ty)).0,
+      rettype: OidMap::oid(func.ret_ty).0,
       kind: 'f',
       retset: func.returns_set(),
       volatile,

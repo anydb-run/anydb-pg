@@ -1,10 +1,15 @@
-//! Per-provider `(scope, name, arity)` cache of static/tagged/dynamic scalar plugin targets.
+//! Per-provider `(scope, name, arity)` cache of static/tagged/dynamic scalar plugin targets
+//! and scope/epoch-invalidated `pg_trgm` threshold values.
 
+use core::cell::RefCell;
+#[cfg(feature = "pg_trgm")]
+use core::cell::Cell;
 use std::rc::Rc;
 
-use anydb_plugin_core::{
-  PluginFuncHandler, PluginScope, ScalarPluginFn, ScalarPluginFnPtr, ScalarTaggedFnPtr,
-};
+#[cfg(feature = "pg_trgm")]
+use anydb_plugin::PgTrgmPlugin;
+use anydb_plugin_core::{PluginFuncHandler, PluginRegistry, ScalarPluginFn};
+use anydb_spi_plugin::{PluginScope, ScalarPluginFnPtr, ScalarTaggedFnPtr};
 
 /// Maximum number of per-(scope, name, arity) scalar targets cached on one provider.
 const MAX_SCALAR_TARGET_CACHE: usize = 32;
@@ -16,6 +21,11 @@ pub(super) type NumericSpan = (usize, usize, usize);
 #[derive(Clone)]
 pub(super) enum CachedScalarDispatch {
   Ptr(ScalarPluginFnPtr),
+  #[cfg(feature = "pg_trgm")]
+  TrgmThresh {
+    op_kind: u8,
+    slot: usize,
+  },
   Tagged(ScalarTaggedFnPtr, u64),
   Dynamic(ScalarPluginFn),
 }
@@ -23,7 +33,13 @@ pub(super) enum CachedScalarDispatch {
 impl CachedScalarDispatch {
   pub(super) fn from_handler(handler: &PluginFuncHandler) -> Option<Self> {
     match handler {
-      PluginFuncHandler::ScalarPtr(ptr) => Some(Self::Ptr(*ptr)),
+      PluginFuncHandler::ScalarPtr(ptr) => {
+        #[cfg(feature = "pg_trgm")]
+        if let Some((op_kind, slot)) = PgTrgmPlugin::match_thresh_scalar(*ptr) {
+          return Some(Self::TrgmThresh { op_kind, slot });
+        }
+        Some(Self::Ptr(*ptr))
+      }
       PluginFuncHandler::ScalarTagged(ptr, tag) => Some(Self::Tagged(*ptr, *tag)),
       PluginFuncHandler::Scalar(func) => Some(Self::Dynamic(Rc::clone(func))),
       PluginFuncHandler::SetReturning(_) | PluginFuncHandler::SetReturningPtr(_) => None,
@@ -39,9 +55,20 @@ struct CachedScalarTarget {
   target: Option<CachedScalarDispatch>,
 }
 
+#[cfg(feature = "pg_trgm")]
+#[derive(Clone, Default)]
+struct TrgmThreshCache {
+  scope: Option<PluginScope>,
+  guc_epoch: u64,
+  staged_len: usize,
+  val_li: [Option<f32>; 3],
+}
+
 #[derive(Clone, Default)]
 pub(super) struct ScalarTargetCache {
   entry_li: Vec<CachedScalarTarget>,
+  #[cfg(feature = "pg_trgm")]
+  trgm_thresh: TrgmThreshCache,
 }
 
 impl ScalarTargetCache {
@@ -80,7 +107,229 @@ impl ScalarTargetCache {
     });
   }
 
+  #[cfg(feature = "pg_trgm")]
+  pub(super) fn trgm_thresh(
+    &self,
+    scope: PluginScope,
+    guc_epoch: u64,
+    staged_len: usize,
+    slot: usize,
+  ) -> Option<f32> {
+    if self.trgm_thresh.scope == Some(scope)
+      && self.trgm_thresh.guc_epoch == guc_epoch
+      && self.trgm_thresh.staged_len == staged_len
+    {
+      self.trgm_thresh.val_li.get(slot).copied().flatten()
+    } else {
+      None
+    }
+  }
+
+  #[cfg(feature = "pg_trgm")]
+  pub(super) fn store_trgm_thresh(
+    &mut self,
+    scope: PluginScope,
+    guc_epoch: u64,
+    staged_len: usize,
+    slot: usize,
+    val: f32,
+  ) {
+    if self.trgm_thresh.scope != Some(scope)
+      || self.trgm_thresh.guc_epoch != guc_epoch
+      || self.trgm_thresh.staged_len != staged_len
+    {
+      self.trgm_thresh.scope = Some(scope);
+      self.trgm_thresh.guc_epoch = guc_epoch;
+      self.trgm_thresh.staged_len = staged_len;
+      self.trgm_thresh.val_li = [None; 3];
+    }
+    if let Some(target) = self.trgm_thresh.val_li.get_mut(slot) {
+      *target = Some(val);
+    }
+  }
+
   pub(super) fn clear(&mut self) {
     self.entry_li.clear();
+    #[cfg(feature = "pg_trgm")]
+    {
+      self.trgm_thresh = TrgmThreshCache::default();
+    }
   }
+}
+
+#[cfg(feature = "pg_trgm")]
+pub(super) struct TrgmCacheCtx<'a> {
+  pub(super) cache: &'a RefCell<ScalarTargetCache>,
+  pub(super) guc_update_li: Option<&'a super::GucUpdateLi>,
+  pub(super) plugin_reg: Option<&'a Rc<RefCell<PluginRegistry>>>,
+  pub(super) guc_epoch: u64,
+  pub(super) scope: PluginScope,
+}
+
+#[cfg(feature = "pg_trgm")]
+pub(super) fn prewarm_trgm_thresh_slot(
+  ctx: TrgmCacheCtx<'_>,
+  name: &str,
+  arg_cnt: usize,
+  seen_mask: &mut u8,
+  read_setting: impl FnOnce(&str) -> Option<String>,
+) {
+  let target = resolve_or_cache_scalar(ctx.cache, ctx.plugin_reg, ctx.scope, name, arg_cnt);
+  if let Some(CachedScalarDispatch::TrgmThresh { slot, .. }) = target {
+    let bit = 1_u8 << slot;
+    if *seen_mask & bit == 0 {
+      *seen_mask |= bit;
+      // Ignore parse failures during preparation so STRICT NULL / empty inputs
+      // still follow lazy per-row evaluation semantics.
+      let _ = resolve_trgm_thresh_cached(ctx, slot, read_setting);
+    }
+  }
+}
+
+pub(super) fn resolve_or_cache_scalar(
+  cache: &RefCell<ScalarTargetCache>,
+  plugin_reg: Option<&Rc<RefCell<PluginRegistry>>>,
+  scope: PluginScope,
+  name: &str,
+  arg_cnt: usize,
+) -> Option<CachedScalarDispatch> {
+  if let Some(hit) = cache.borrow().get(scope, name, arg_cnt) {
+    return hit;
+  }
+  let resolved = plugin_reg.and_then(|reg| {
+    reg
+      .borrow()
+      .resolve_func_in(scope, name, arg_cnt)
+      .and_then(|def| CachedScalarDispatch::from_handler(&def.handler))
+  });
+  cache.borrow_mut().insert(scope, name, arg_cnt, resolved.clone());
+  resolved
+}
+
+#[cfg(feature = "pg_trgm")]
+pub(super) fn resolve_trgm_thresh_cached(
+  ctx: TrgmCacheCtx<'_>,
+  slot: usize,
+  read_setting: impl FnOnce(&str) -> Option<String>,
+) -> anydb_spi_plugin::PluginResult<f32> {
+  let staged_len = ctx.guc_update_li.map_or(0, |li| li.borrow().len());
+  if let Some(val) = ctx
+    .cache
+    .borrow()
+    .trgm_thresh(ctx.scope, ctx.guc_epoch, staged_len, slot)
+  {
+    return Ok(val);
+  }
+  let val = load_trgm_thresh(
+    ctx.guc_update_li,
+    ctx.plugin_reg,
+    ctx.scope,
+    slot,
+    read_setting,
+  )?;
+  ctx
+    .cache
+    .borrow_mut()
+    .store_trgm_thresh(ctx.scope, ctx.guc_epoch, staged_len, slot, val);
+  Ok(val)
+}
+
+#[cfg(feature = "pg_trgm")]
+fn load_trgm_thresh(
+  guc_update_li: Option<&super::GucUpdateLi>,
+  plugin_reg: Option<&Rc<RefCell<PluginRegistry>>>,
+  scope: PluginScope,
+  slot: usize,
+  read_setting: impl FnOnce(&str) -> Option<String>,
+) -> anydb_spi_plugin::PluginResult<f32> {
+  let (key, default) = PgTrgmPlugin::thresh_guc(slot);
+  note_trgm_guc_read();
+  if let Some(staged) = guc_update_li {
+    for write in staged.borrow().iter().rev() {
+      if write.key.eq_ignore_ascii_case(key) {
+        return PgTrgmPlugin::parse_threshold(key, write.value.as_deref(), default);
+      }
+    }
+  }
+  if let Some(val) = read_setting(key) {
+    note_trgm_str_clone();
+    return PgTrgmPlugin::parse_threshold(key, Some(val.as_str()), default);
+  }
+  if let Some(reg) = plugin_reg {
+    let reg = reg.borrow();
+    return PgTrgmPlugin::parse_threshold(key, reg.get_guc_in(scope, key), default);
+  }
+  Ok(default)
+}
+
+#[cfg(feature = "pg_trgm")]
+thread_local! {
+  static TRGM_GUC_READ_CNT: Cell<u64> = const { Cell::new(0) };
+  static TRGM_STR_CLONE_CNT: Cell<u64> = const { Cell::new(0) };
+  static TRGM_DYN_HOST_GUC_CNT: Cell<u64> = const { Cell::new(0) };
+}
+
+#[cfg(feature = "pg_trgm")]
+#[inline]
+pub(super) fn note_trgm_guc_read() {
+  TRGM_GUC_READ_CNT.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(not(feature = "pg_trgm"))]
+#[inline]
+pub(super) fn note_trgm_guc_read() {}
+
+#[cfg(feature = "pg_trgm")]
+#[inline]
+pub(super) fn note_trgm_str_clone() {
+  TRGM_STR_CLONE_CNT.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(not(feature = "pg_trgm"))]
+#[inline]
+pub(super) fn note_trgm_str_clone() {}
+
+#[cfg(feature = "pg_trgm")]
+#[inline]
+pub(super) fn note_trgm_dyn_guc() {
+  TRGM_DYN_HOST_GUC_CNT.with(|c| c.set(c.get() + 1));
+}
+
+#[cfg(not(feature = "pg_trgm"))]
+#[inline]
+pub(super) fn note_trgm_dyn_guc() {}
+
+/// Quantitative `pg_trgm` GUC resolution counters exposed for IF80/IF188 tests.
+#[cfg(feature = "pg_trgm")]
+#[doc(hidden)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct TrgmGucProbeStat {
+  pub guc_read_cnt: u64,
+  pub parse_cnt: u64,
+  pub str_clone_cnt: u64,
+  pub dyn_host_guc_cnt: u64,
+}
+
+/// Returns current `pg_trgm` GUC read, parse, string-clone, and dynamic-host GUC call counts.
+#[cfg(feature = "pg_trgm")]
+#[doc(hidden)]
+#[must_use]
+pub fn trgm_guc_probe_stat() -> TrgmGucProbeStat {
+  let (parse_cnt, plugin_dyn) = PgTrgmPlugin::probe_cnt_for_test();
+  TrgmGucProbeStat {
+    guc_read_cnt: TRGM_GUC_READ_CNT.with(Cell::get),
+    parse_cnt,
+    str_clone_cnt: TRGM_STR_CLONE_CNT.with(Cell::get),
+    dyn_host_guc_cnt: TRGM_DYN_HOST_GUC_CNT.with(Cell::get) + plugin_dyn,
+  }
+}
+
+/// Resets `pg_trgm` GUC probe counters to zero.
+#[cfg(feature = "pg_trgm")]
+#[doc(hidden)]
+pub fn reset_trgm_guc_probe_stat() {
+  TRGM_GUC_READ_CNT.with(|c| c.set(0));
+  TRGM_STR_CLONE_CNT.with(|c| c.set(0));
+  TRGM_DYN_HOST_GUC_CNT.with(|c| c.set(0));
+  PgTrgmPlugin::reset_probe_cnt_for_test();
 }

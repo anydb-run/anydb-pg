@@ -1,9 +1,7 @@
 //! Native WritePolicy enforcement (`ReadOnly`, `ControlledDirect`, `ControlPlaneOnly`)
 //! and transactional R03 validation for `anydb.*` static control-plane tables.
 
-use anydb_base::{ColId, OwnedDatum, SqlType as AnydbBaseSqlType};
-#[cfg(feature = "cron")]
-use anydb_cron_sched::validate_cron_job_row;
+use anydb_base::{ColId, OwnedDatum};
 use anydb_exec::{EvalEnv, EvalScratch, dialect_policy, eval_expr_with_env};
 use anydb_expr::ExprId;
 use anydb_pg_err::{
@@ -34,8 +32,9 @@ use anydb_tenant::{
 
 use super::{
   base_to_spi_datum, check_static_table_access, is_root_admin, spi_to_base_datum,
-  spi_to_base_sql_type,
 };
+#[cfg(feature = "cron")]
+use crate::sql::cron::validate_cron_job_row;
 use crate::sql::{
   dml_host::{DmlExecCtx, DmlOut},
   exec_bridge::{assignment_li, col_ref_li, execute_query_plan_with_cte, expr_ref_li},
@@ -192,7 +191,7 @@ async fn run_static_insert<B: KvStore + Clone + 'static>(
         if col.name == "tenant_id" && matches!(val, OwnedDatum::Null) {
           val = OwnedDatum::Uint8(ctx.bridge.auth.tenant_id.get());
         }
-        val = coerce_datum(val, spi_to_base_sql_type(col.ty))?;
+        val = coerce_datum(val, col.ty)?;
         pairs.push((col.col_id, base_to_spi_datum(val)));
       }
 
@@ -288,7 +287,7 @@ async fn run_static_update<B: KvStore + Clone + 'static>(
           .iter()
           .find(|c| c.col_id == target_cid)
           .ok_or_else(|| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, "unknown target column"))?;
-        let coerced = coerce_datum(new_val, spi_to_base_sql_type(col.ty))?;
+        let coerced = coerce_datum(new_val, col.ty)?;
         let spi_val = base_to_spi_datum(coerced);
         if let Some((_, slot)) = updated_pairs.iter_mut().find(|(id, _)| *id == target_cid) {
           *slot = spi_val;
@@ -520,18 +519,18 @@ fn default_col_value(
   if name == "tenant_id" {
     return OwnedDatum::Uint8(auth.tenant_id.get());
   }
-  match spi_to_base_sql_type(ty) {
-    AnydbBaseSqlType::Bool => OwnedDatum::Bool(false),
-    AnydbBaseSqlType::Int1 => OwnedDatum::Int1(0),
-    AnydbBaseSqlType::Uint1 => OwnedDatum::Uint1(0),
-    AnydbBaseSqlType::Int2 => OwnedDatum::Int2(0),
-    AnydbBaseSqlType::Uint2 => OwnedDatum::Uint2(0),
-    AnydbBaseSqlType::Int4 => OwnedDatum::Int4(0),
-    AnydbBaseSqlType::Uint4 => OwnedDatum::Uint4(0),
-    AnydbBaseSqlType::Int8 => OwnedDatum::Int8(0),
-    AnydbBaseSqlType::Uint8 => OwnedDatum::Uint8(0),
-    AnydbBaseSqlType::Text => OwnedDatum::Text(String::new().into()),
-    AnydbBaseSqlType::Bytea => OwnedDatum::Bytea(Vec::new().into()),
+  match ty {
+    SqlType::Bool => OwnedDatum::Bool(false),
+    SqlType::Int1 => OwnedDatum::Int1(0),
+    SqlType::Uint1 => OwnedDatum::Uint1(0),
+    SqlType::Int2 => OwnedDatum::Int2(0),
+    SqlType::Uint2 => OwnedDatum::Uint2(0),
+    SqlType::Int4 => OwnedDatum::Int4(0),
+    SqlType::Uint4 => OwnedDatum::Uint4(0),
+    SqlType::Int8 => OwnedDatum::Int8(0),
+    SqlType::Uint8 => OwnedDatum::Uint8(0),
+    SqlType::Text => OwnedDatum::Text(String::new().into()),
+    SqlType::Bytea => OwnedDatum::Bytea(Vec::new().into()),
     _ => OwnedDatum::Null,
   }
 }

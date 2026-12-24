@@ -10,7 +10,7 @@ use super::{
   prelude::*,
   routine::{expr_unquoted_text, require_schema_create, require_schema_owner},
 };
-use crate::{engine::OrgId, static_rel::base_to_spi_sql_type};
+use crate::engine::OrgId;
 
 pub(super) async fn exec_create_c_function<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
@@ -131,17 +131,11 @@ pub(super) async fn exec_create_c_function<B: KvStore + Clone + 'static>(
     DatabaseId::new(auth.db_id.get()),
   );
   let prev_func = prev_c_func.as_ref().and_then(|record| {
-    let arg_li: Vec<_> = record
-      .arg_ty_li
-      .iter()
-      .copied()
-      .map(base_to_spi_sql_type)
-      .collect();
     engine
       .plugin
       .reg
       .borrow()
-      .resolve_func_typed_in(scope, &record.name, &arg_li)
+      .resolve_func_typed_in(scope, &record.name, &record.arg_ty_li)
       .cloned()
   });
   // Resolve the locator before loading so an existing live row is reused.
@@ -198,22 +192,14 @@ pub(super) async fn exec_create_c_function<B: KvStore + Clone + 'static>(
     // mutations before reporting the persistence failure.
     let undo_li = match &prev_func {
       Some(func) => vec![PluginUndoOp::RestoreFunc(func.clone())],
-      None => {
-        let arg_li: Vec<_> = persisted
-          .arg_ty_li
-          .iter()
-          .copied()
-          .map(base_to_spi_sql_type)
-          .collect();
-        engine
-          .plugin
-          .reg
-          .borrow()
-          .resolve_func_typed_in(scope, &persisted.name, &arg_li)
-          .cloned()
-          .map(|func| vec![PluginUndoOp::RemoveFunc(func)])
-          .unwrap_or_default()
-      }
+      None => engine
+        .plugin
+        .reg
+        .borrow()
+        .resolve_func_typed_in(scope, &persisted.name, &persisted.arg_ty_li)
+        .cloned()
+        .map(|func| vec![PluginUndoOp::RemoveFunc(func)])
+        .unwrap_or_default(),
     };
     engine
       .plugin
@@ -244,17 +230,11 @@ pub(super) async fn exec_create_c_function<B: KvStore + Clone + 'static>(
     match prev_func {
       Some(func) => state.push(DbUndoOp::Registry(PluginUndoOp::RestoreFunc(func))),
       None => {
-        let arg_li: Vec<_> = persisted
-          .arg_ty_li
-          .iter()
-          .copied()
-          .map(base_to_spi_sql_type)
-          .collect();
         if let Some(func) = engine
           .plugin
           .reg
           .borrow()
-          .resolve_func_typed_in(scope, &persisted.name, &arg_li)
+          .resolve_func_typed_in(scope, &persisted.name, &persisted.arg_ty_li)
           .cloned()
         {
           state.push(DbUndoOp::Registry(PluginUndoOp::RemoveFunc(func)));

@@ -72,7 +72,7 @@ use anydb_plan::{
   BindContext, CatalogView, Error as PlanError, ForeignKey, PlanIr, PlanNode, PolicyMeta,
   RoleContext, StmtKind, plan_cache::normalize_sql, resolve_role_member, rls::Cmd as RlsCmd,
 };
-use anydb_plugin_core::PluginScope;
+use anydb_spi_plugin::PluginScope;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::SessionIdentity;
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxn, SqlTxnCfg, TxnOutcome};

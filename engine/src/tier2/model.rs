@@ -8,7 +8,7 @@ use anydb_spi_plugin::{PluginFuncDef, PluginOutCol};
 use anydb_spi_type::OwnedDatum;
 
 use super::*;
-use crate::{pl_host::catalog_sqlstate, static_rel::base_to_spi_sql_type};
+use crate::pl_host::catalog_sqlstate;
 
 /// Messages raised by one `DO` block.
 pub type NoticeList = Vec<(NoticeLevel, String)>;
@@ -315,20 +315,15 @@ impl SqlRoutine {
       's' => PluginVolatility::Stable,
       _ => PluginVolatility::Volatile,
     };
-    let arg_ty_li: Vec<_> = self
-      .arg_ty_li
-      .iter()
-      .copied()
-      .map(base_to_spi_sql_type)
-      .collect();
-    let ret_ty = base_to_spi_sql_type(self.ret_ty);
+    let arg_ty_li = self.arg_ty_li.clone();
+    let ret_ty = self.ret_ty;
     let mut def = if self.returns_set {
       let out_col_li: Vec<_> = self
         .out_col_li
         .iter()
         .map(|(name, ty)| PluginOutCol {
           name: Cow::Owned(name.clone()),
-          ty: base_to_spi_sql_type(*ty),
+          ty: *ty,
         })
         .collect();
       CorePluginFuncDef::set(

@@ -2,7 +2,8 @@
 //! per-database embedding state.
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, SqlType, TimeoutBudget};
-use anydb_plugin_core::{PluginDelta, PluginScope, PluginUndoOp};
+use anydb_plugin_core::{PluginDelta, PluginUndoOp};
+use anydb_spi_plugin::PluginScope;
 use anydb_spi_kv::KvStore;
 
 use crate::{

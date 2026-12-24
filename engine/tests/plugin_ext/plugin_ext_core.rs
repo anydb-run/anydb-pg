@@ -16,8 +16,13 @@ use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};
 use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, QueryOutcome};
 use anydb_pg_proto::PgResult;
-use anydb_plugin_core::{
-  PgPlugin, PluginGucDef, PluginHost, PluginManifest, PluginOpDef, SpiPluginFuncDef,
+use anydb_spi_plugin::{
+  PgPlugin,
+  PluginGucDef,
+  PluginHost,
+  PluginManifest,
+  PluginOpDef,
+  PluginFuncDef as SpiPluginFuncDef,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use hio::MockRuntime;
@@ -86,7 +91,7 @@ impl PgPlugin for CustomMathPlugin {
     name: &str,
     arg_li: &[Datum<'_>],
     host: &mut dyn PluginHost,
-  ) -> anydb_plugin_core::Result<OwnedDatum> {
+  ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
     if name == "custom_scale_add" {
       return fn_custom_scale_add(arg_li, host);
     }
@@ -98,7 +103,7 @@ impl PgPlugin for CustomMathPlugin {
     _name: &str,
     _arg_li: &[OwnedDatum],
     _host: &mut dyn PluginHost,
-  ) -> anydb_plugin_core::Result<Vec<Vec<OwnedDatum>>> {
+  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<OwnedDatum>>> {
     Ok(Vec::new())
   }
 }
@@ -106,7 +111,7 @@ impl PgPlugin for CustomMathPlugin {
 fn fn_custom_scale_add(
   args: &[Datum<'_>],
   ctx: &mut dyn PluginHost,
-) -> anydb_plugin_core::Result<OwnedDatum> {
+) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   let a = match args[0] {
     Datum::Int4(v) => i64::from(v),
     Datum::Int8(v) => v,
@@ -139,7 +144,7 @@ impl PgPlugin for DepBasePlugin {
     _name: &str,
     _arg_li: &[Datum<'_>],
     _host: &mut dyn PluginHost,
-  ) -> anydb_plugin_core::Result<OwnedDatum> {
+  ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
     Ok(OwnedDatum::Null)
   }
 
@@ -148,7 +153,7 @@ impl PgPlugin for DepBasePlugin {
     _name: &str,
     _arg_li: &[OwnedDatum],
     _host: &mut dyn PluginHost,
-  ) -> anydb_plugin_core::Result<Vec<Vec<OwnedDatum>>> {
+  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<OwnedDatum>>> {
     Ok(Vec::new())
   }
 }
@@ -178,7 +183,7 @@ impl PgPlugin for DepUserPlugin {
     _name: &str,
     _arg_li: &[Datum<'_>],
     _host: &mut dyn PluginHost,
-  ) -> anydb_plugin_core::Result<OwnedDatum> {
+  ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
     Ok(OwnedDatum::Null)
   }
 
@@ -187,7 +192,7 @@ impl PgPlugin for DepUserPlugin {
     _name: &str,
     _arg_li: &[OwnedDatum],
     _host: &mut dyn PluginHost,
-  ) -> anydb_plugin_core::Result<Vec<Vec<OwnedDatum>>> {
+  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<OwnedDatum>>> {
     Ok(Vec::new())
   }
 }

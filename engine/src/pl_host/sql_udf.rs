@@ -20,7 +20,8 @@ use anydb_exec::{
 use anydb_pg_binder::bind_sql;
 use anydb_pg_sysview::SequenceState;
 use anydb_plan::{AggFunc, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, TableFunc};
-use anydb_plugin_core::{PluginFuncDef, PluginResult, PluginVolatility, plugin_err};
+use anydb_plugin_core::{PluginFuncDef, plugin_err};
+use anydb_spi_plugin::{PluginResult, PluginVolatility};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{CapMask, SessionIdentity};
 use anydb_sql_dialect::PgDialect;
@@ -38,7 +39,7 @@ use crate::{
     GucUpdateLi, PartSysHostReq, PgHost, PgHostProvider, build_sys_host_for_part,
     check_billing_privilege,
   },
-  static_rel::{base_to_spi_datum, base_to_spi_sql_type, spi_datum_to_base, spi_to_base_datum},
+  static_rel::{base_to_spi_datum, spi_datum_to_base, spi_to_base_datum},
   tier2::{SqlRoutine, check_execute, definer_identity_in},
 };
 
@@ -612,20 +613,15 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static>(
     _ => PluginVolatility::Volatile,
   };
   let key = routine.runtime_key();
-  let arg_ty_li: Vec<_> = routine
-    .arg_ty_li
-    .iter()
-    .copied()
-    .map(base_to_spi_sql_type)
-    .collect();
-  let ret_ty = base_to_spi_sql_type(routine.ret_ty);
+  let arg_ty_li = routine.arg_ty_li.clone();
+  let ret_ty = routine.ret_ty;
   if routine.returns_set {
     let out_col_li: Vec<_> = routine
       .out_col_li
       .iter()
       .map(|(name, ty)| anydb_spi_plugin::PluginOutCol {
         name: Cow::Owned(name.clone()),
-        ty: base_to_spi_sql_type(*ty),
+        ty: *ty,
       })
       .collect();
     match hook {

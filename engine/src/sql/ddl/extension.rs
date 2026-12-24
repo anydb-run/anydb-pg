@@ -2,7 +2,8 @@
 
 use anydb_base::DatabaseId;
 use anydb_catalog::CatalogNameKind;
-use anydb_plugin_core::{LocalPluginCallCtx, PluginErr};
+use anydb_plugin_core::LocalPluginCallCtx;
+use anydb_spi_plugin::PluginErr;
 use anydb_spi_kv::KvStore;
 
 #[cfg(feature = "pg_abi")]
@@ -23,7 +24,7 @@ use super::{
 /// The in-memory install is recorded in the transaction delta (or a local
 /// delta for implicit statements). If writing `SYS_META_EXT` fails, the
 /// recorded install is rolled back so no extension object or row leaks.
-pub(super) fn plugin_err_diag(err: anydb_plugin_core::PluginErr) -> Box<PgDiag> {
+pub(super) fn plugin_err_diag(err: anydb_spi_plugin::PluginErr) -> Box<PgDiag> {
   match err {
     PluginErr::Diag(diag) => pg_error(diag.sqlstate, diag.msg.as_ref()),
     PluginErr::Aborted => pg_error("57014", err.to_string()),

@@ -16,11 +16,15 @@ pub(super) use anydb_catalog::{
   IndexKeyAttr, IndexKind, IndexMeta, IndexState, MetaKind, SchemaFence, TableKey, TableMeta,
 };
 pub(super) use anydb_ddl::{DdlCall, HnswBuildCall, HnswBuildTarget, IndexBuildReq};
-pub(super) use anydb_plugin_core::PluginScope;
+pub(super) use anydb_spi_plugin::PluginScope;
 #[cfg(feature = "pg_abi")]
 pub(super) use anydb_plugin_core::{FuncSig, InstalledExtension};
 pub(super) use anydb_plugin_core::{
-  InstallExtOpt, PluginDelta, PluginRegistry, PluginUndoOp, normalize_ext_name,
+  InstallExtOpt,
+  PluginDelta,
+  PluginRegistry,
+  PluginUndoOp,
+  normalize_ext_name,
 };
 #[cfg(feature = "pg_abi")]
 pub(super) use anydb_spi_plugin::PluginTypeDef;

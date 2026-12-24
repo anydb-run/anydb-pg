@@ -19,7 +19,7 @@ use std::{
 #[cfg(feature = "builtin_all")]
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 #[cfg(feature = "builtin_all")]
-use anydb_plugin_core::PluginScope;
+use anydb_spi_plugin::PluginScope;
 #[cfg(feature = "builtin_all")]
 use anydb_mock_kv::spi::ScopedMemKvStore;
 #[cfg(feature = "pg_abi")]

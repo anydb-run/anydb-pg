@@ -11,7 +11,8 @@ use anydb_pg_engine::{
   plugin_host::{EmbedPluginHost, PersistedCFunc, PersistedExtension},
 };
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_plugin_core::{PluginRegistry, PluginScope};
+use anydb_plugin_core::PluginRegistry;
+use anydb_spi_plugin::PluginScope;
 use anydb_spi_type::{DatabaseId as AnydbSpiTypeDatabaseId, TenantId};
 use ddl::new_session;
 use ddl_error::run_err;

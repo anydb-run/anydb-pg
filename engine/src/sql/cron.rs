@@ -3,25 +3,286 @@
 
 use std::borrow::Cow;
 
-use anydb_base::{DatabaseId, TimeoutBudget, now_us};
-use anydb_cron_sched::KvCronStore;
+use anydb_base::{DatabaseId, TimeoutBudget, now_ms, now_us};
 use anydb_pg_err::{SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE};
 use anydb_pg_parser::{Expr, Literal, Node, Parsed, SetExpr, Stmt};
 use anydb_pg_proto::{PgResult, pg_error};
-use anydb_rel_sys::{CRON_RUN_FAILED, CRON_RUN_SCHEMA, CRON_RUN_SUCCEEDED, CronRunRow};
-use anydb_spi_cron::{CronJobMeta, CronStore, parse_action};
-use anydb_spi_kv::KvStore;
-use anydb_spi_rel::{ColumnMeta, IndexMeta, RelStaticTable, RelTxn, TableMeta, TableSchema};
+use anydb_rel_sys::{
+  CRON_RUN_FAILED, CRON_RUN_SCHEMA, CRON_RUN_SUCCEEDED, CronJobRow, CronJobRowKey, CronRunRow,
+};
+use anydb_spi_cron::{
+  CronAction, CronClaim, CronClaimReq, CronErr, CronJobMeta, CronResult, CronRunRecord,
+  CronRunStatus, CronStore, parse_action, validate_cron_job_spec,
+};
+use anydb_spi_kv::{KvErr, KvStore};
+use anydb_spi_rel::{
+  ColumnMeta, IndexMeta, RelErr, RelScan, RelStaticTable, RelTxn, RowBatch, RowRange, ShardKey,
+  TableMeta, TableSchema, decode_static_row_with,
+};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{
-  DatabaseId as SpiDatabaseId, JobId, OrgId as SpiOrgId, SchemaId as SpiSchemaId, SchemaVer,
-  TenantId,
+  DatabaseId as SpiDatabaseId, JobId, OrgId as SpiOrgId, RowScratch, SchemaId as SpiSchemaId,
+  SchemaVer, TenantId,
 };
 use anydb_store::KvRelEngine;
 use cron_tick::CronExpr;
 
 use super::{EmbedSqlSession, pinned, store_diag};
 use crate::engine::OrgId;
+
+#[derive(Debug, icode::Encode, icode::Decode)]
+enum CronWireAction {
+  DbCmd { db_name: String, cmd: String },
+  WorkerFn { target: String, payload: Vec<u8> },
+}
+
+impl From<&CronAction> for CronWireAction {
+  fn from(action: &CronAction) -> Self {
+    match action {
+      CronAction::DbCmd { db_name, cmd } => Self::DbCmd {
+        db_name: db_name.as_ref().to_owned(),
+        cmd: cmd.as_ref().to_owned(),
+      },
+      CronAction::WorkerFn { target, payload } => Self::WorkerFn {
+        target: target.as_ref().to_owned(),
+        payload: payload.clone(),
+      },
+    }
+  }
+}
+
+impl From<CronWireAction> for CronAction {
+  fn from(wire: CronWireAction) -> Self {
+    match wire {
+      CronWireAction::DbCmd { db_name, cmd } => Self::DbCmd {
+        db_name: db_name.into_boxed_str(),
+        cmd: cmd.into_boxed_str(),
+      },
+      CronWireAction::WorkerFn { target, payload } => Self::WorkerFn {
+        target: target.into_boxed_str(),
+        payload,
+      },
+    }
+  }
+}
+
+fn map_rel_err(err: RelErr) -> CronErr {
+  match err {
+    RelErr::Kv(ref kv_err) if matches!(kv_err.as_ref(), KvErr::StaleEpoch { .. }) => {
+      CronErr::EpochFenced
+    }
+    RelErr::Kv(ref kv_err) if matches!(kv_err.as_ref(), KvErr::KeyLocked) => CronErr::KeyLocked,
+    other => CronErr::Store(other.to_string().into()),
+  }
+}
+
+fn row_to_job(row: CronJobRow) -> CronResult<CronJobMeta> {
+  let (job_id, tenant_id) =
+    validate_cron_job_spec(row.job_id, row.tenant_id, &row.name, &row.expr)?;
+  let wire: CronWireAction = icode::decode(&row.action)
+    .map_err(|err| CronErr::Store(format!("invalid cron action: {err}").into()))?;
+  Ok(CronJobMeta {
+    job_id,
+    tenant_id,
+    name: row.name.into_boxed_str(),
+    expr: row.expr.into_boxed_str(),
+    tz_offset_sec: row.tz_offset_sec,
+    action: CronAction::from(wire),
+    enabled: row.enabled,
+    next_fire_sec: row.next_fire_sec,
+  })
+}
+
+/// Validates a `CronJobRow` before a `ControlledDirect` DML mutation inside `RelTxn`.
+pub(crate) fn validate_cron_job_row(row: &CronJobRow) -> CronResult<CronJobMeta> {
+  row_to_job(row.clone())
+}
+
+/// Engine-local [`CronStore`] adapter over `KvRelEngine` preserving the `spi/cron` boundary.
+struct RelCronStore<'a, B> {
+  rel: &'a KvRelEngine<B>,
+}
+
+impl<'a, B: KvStore + Clone> RelCronStore<'a, B> {
+  const fn new(rel: &'a KvRelEngine<B>) -> Self {
+    Self { rel }
+  }
+}
+
+impl<B: KvStore + Clone> CronStore for RelCronStore<'_, B> {
+  async fn upsert_job(&self, job: CronJobMeta) -> CronResult<()> {
+    let mut txn = self
+      .rel
+      .begin(
+        job.tenant_id,
+        SpiDatabaseId::new(0),
+        SpiSchemaId::new(0),
+        sys_table_id::CRON_JOB,
+      )
+      .await
+      .map_err(map_rel_err)?;
+    let existing = CronJobRow::get(
+      &txn,
+      &CronJobRowKey {
+        tenant_id: job.tenant_id.get(),
+        job_id: job.job_id.get(),
+      },
+    )
+    .await
+    .map_err(map_rel_err)?;
+    let ts = now_ms();
+    let owner_epoch = self.rel.kv().epoch().get();
+    let row = CronJobRow {
+      job_id: job.job_id.get(),
+      tenant_id: job.tenant_id.get(),
+      name: job.name.as_ref().to_owned(),
+      expr: job.expr.as_ref().to_owned(),
+      tz_offset_sec: job.tz_offset_sec,
+      action: icode::encode(&CronWireAction::from(&job.action)),
+      enabled: job.enabled,
+      next_fire_sec: job.next_fire_sec,
+      owner_epoch: existing
+        .as_ref()
+        .map_or(owner_epoch, |old| old.owner_epoch.max(owner_epoch)),
+      lease_until_ms: existing.as_ref().map_or(0, |old| old.lease_until_ms),
+      created_ms: existing.as_ref().map_or(ts, |old| old.created_ms),
+      updated_ms: ts,
+    };
+    CronJobRow::put(&mut txn, &row).await.map_err(map_rel_err)?;
+    txn.commit().await.map(|_| ()).map_err(map_rel_err)
+  }
+
+  async fn remove_job(&self, tenant_id: TenantId, job_id: JobId) -> CronResult<bool> {
+    let mut txn = self
+      .rel
+      .begin(
+        tenant_id,
+        SpiDatabaseId::new(0),
+        SpiSchemaId::new(0),
+        sys_table_id::CRON_JOB,
+      )
+      .await
+      .map_err(map_rel_err)?;
+    let key = CronJobRowKey {
+      tenant_id: tenant_id.get(),
+      job_id: job_id.get(),
+    };
+    if CronJobRow::get(&txn, &key)
+      .await
+      .map_err(map_rel_err)?
+      .is_none()
+    {
+      txn.rollback().await.map_err(map_rel_err)?;
+      return Ok(false);
+    }
+    CronJobRow::remove(&mut txn, &key)
+      .await
+      .map_err(map_rel_err)?;
+    txn.commit().await.map(|_| true).map_err(map_rel_err)
+  }
+
+  async fn get_job(&self, tenant_id: TenantId, job_id: JobId) -> CronResult<Option<CronJobMeta>> {
+    let txn = self
+      .rel
+      .begin(
+        tenant_id,
+        SpiDatabaseId::new(0),
+        SpiSchemaId::new(0),
+        sys_table_id::CRON_JOB,
+      )
+      .await
+      .map_err(map_rel_err)?;
+    let row = CronJobRow::get(
+      &txn,
+      &CronJobRowKey {
+        tenant_id: tenant_id.get(),
+        job_id: job_id.get(),
+      },
+    )
+    .await
+    .map_err(map_rel_err)?;
+    txn.rollback().await.map_err(map_rel_err)?;
+    row.map(row_to_job).transpose()
+  }
+
+  async fn list_job(&self, tenant_id: TenantId) -> CronResult<Vec<CronJobMeta>> {
+    let txn = self
+      .rel
+      .begin(
+        tenant_id,
+        SpiDatabaseId::new(0),
+        SpiSchemaId::new(0),
+        sys_table_id::CRON_JOB,
+      )
+      .await
+      .map_err(map_rel_err)?;
+    let shard = ShardKey::from_u64(tenant_id.get());
+    let range = RowRange::all_in_shard(shard, usize::MAX);
+    let mut scan = txn
+      .scan(sys_table_id::CRON_JOB, &range)
+      .await
+      .map_err(map_rel_err)?;
+    let mut batch = RowBatch::new();
+    let mut scratch = RowScratch::new();
+    let mut out = Vec::new();
+    while scan.next_batch(&mut batch, 256).await.map_err(map_rel_err)? > 0 {
+      for row_bytes in batch.iter() {
+        let row: CronJobRow = decode_static_row_with::<CronJobRow>(row_bytes.val, &mut scratch)
+          .map_err(|err| CronErr::Store(err.to_string().into()))?;
+        out.push(row_to_job(row)?);
+      }
+    }
+    txn.rollback().await.map_err(map_rel_err)?;
+    out.sort_by_key(|job| job.job_id);
+    Ok(out)
+  }
+
+  async fn poll_due(&self, _now_sec: i64, _limit: usize) -> CronResult<Vec<CronJobMeta>> {
+    Err(CronErr::Store(Box::from(
+      "poll_due is only supported on shard cron scheduler",
+    )))
+  }
+
+  async fn poll_expired_run(
+    &self,
+    _now_ms: u64,
+    _limit: usize,
+  ) -> CronResult<Vec<CronRunRecord>> {
+    Err(CronErr::Store(Box::from(
+      "poll_expired_run is only supported on shard cron scheduler",
+    )))
+  }
+
+  async fn claim_due(&self, _req: CronClaimReq) -> CronResult<Option<CronClaim>> {
+    Err(CronErr::Store(Box::from(
+      "claim_due is only supported on shard cron scheduler",
+    )))
+  }
+
+  async fn complete_run(
+    &self,
+    _claim: &CronClaim,
+    _finished_sec: i64,
+    _status: CronRunStatus,
+    _err_msg: Option<Box<str>>,
+  ) -> CronResult<()> {
+    Err(CronErr::Store(Box::from(
+      "complete_run is only supported on shard cron scheduler",
+    )))
+  }
+
+  async fn list_run(
+    &self,
+    _tenant_id: TenantId,
+    _job_id: JobId,
+    _before_fire_sec: Option<i64>,
+    _limit: usize,
+  ) -> CronResult<Vec<CronRunRecord>> {
+    Err(CronErr::Store(Box::from(
+      "list_run is only supported on shard cron scheduler",
+    )))
+  }
+}
 
 /// Execution history record written into `anydb.cron_run` (table ID 21).
 #[derive(Debug, Clone)]
@@ -213,6 +474,14 @@ fn parse_cron_call(parsed: &Parsed<'_>, stmt_id: anydb_pg_parser::StmtId) -> Opt
   })
 }
 
+struct CronUpsertReq<'a> {
+  name: Option<&'a str>,
+  expr_str: &'a str,
+  command: &'a str,
+  db_name: &'a str,
+  budget: TimeoutBudget,
+}
+
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Intercepts and executes `SELECT cron.schedule/schedule_in_database/unschedule(...)`.
   pub(super) async fn try_exec_cron_select(
@@ -247,12 +516,24 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
 
   async fn upsert_cron_job(
     &self,
-    name: Option<&str>,
-    expr_str: &str,
-    command: &str,
-    db_name: &str,
-    budget: TimeoutBudget,
+    req: CronUpsertReq<'_>,
   ) -> PgResult<u64> {
+    let store = RelCronStore::new(self.engine.rel_catalog());
+    self.upsert_cron_job_in_store(&store, req).await
+  }
+
+  async fn upsert_cron_job_in_store<C: CronStore>(
+    &self,
+    store: &C,
+    req: CronUpsertReq<'_>,
+  ) -> PgResult<u64> {
+    let CronUpsertReq {
+      name,
+      expr_str,
+      command,
+      db_name,
+      budget,
+    } = req;
     let expr = CronExpr::parse(expr_str)
       .map_err(|e| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, e.to_string()))?;
     let tenant_id = self.identity.auth.tenant_id;
@@ -263,7 +544,6 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .next_fire_sec(now_sec, 0)
       .map_err(|e| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, e.to_string()))?;
 
-    let store = KvCronStore::new(self.engine.kv_backend());
     let mut existing_job_id = None;
     if let Some(target_name) = name {
       let existing = store
@@ -320,12 +600,24 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let job_id = match args {
       [CronArg::Str(expr), CronArg::Str(cmd)] => {
         self
-          .upsert_cron_job(None, expr, cmd, &db_name, budget)
+          .upsert_cron_job(CronUpsertReq {
+            name: None,
+            expr_str: expr,
+            command: cmd,
+            db_name: &db_name,
+            budget,
+          })
           .await?
       }
       [CronArg::Str(name), CronArg::Str(expr), CronArg::Str(cmd)] => {
         self
-          .upsert_cron_job(Some(name), expr, cmd, &db_name, budget)
+          .upsert_cron_job(CronUpsertReq {
+            name: Some(name),
+            expr_str: expr,
+            command: cmd,
+            db_name: &db_name,
+            budget,
+          })
           .await?
       }
       _ => {
@@ -356,14 +648,28 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       ));
     };
     let job_id = self
-      .upsert_cron_job(Some(name), expr, cmd, db_name, budget)
+      .upsert_cron_job(CronUpsertReq {
+        name: Some(name),
+        expr_str: expr,
+        command: cmd,
+        db_name,
+        budget,
+      })
       .await?;
     Ok(job_id.to_string())
   }
 
   async fn exec_cron_unschedule(&self, args: &[CronArg]) -> PgResult<String> {
+    let store = RelCronStore::new(self.engine.rel_catalog());
+    self.exec_cron_unschedule_in_store(&store, args).await
+  }
+
+  async fn exec_cron_unschedule_in_store<C: CronStore>(
+    &self,
+    store: &C,
+    args: &[CronArg],
+  ) -> PgResult<String> {
     let tenant_id = self.identity.auth.tenant_id;
-    let store = KvCronStore::new(self.engine.kv_backend());
     let removed = match args {
       [CronArg::Int(id)] => {
         let Some(job_id) = u64::try_from(*id).ok().and_then(JobId::new) else {

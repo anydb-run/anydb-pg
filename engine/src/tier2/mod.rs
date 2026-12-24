@@ -38,7 +38,7 @@ use anydb_base::{
   TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{GeneratedKind, TableMeta};
-use anydb_plugin_core::PluginVolatility;
+use anydb_spi_plugin::PluginVolatility;
 use anydb_exec::AutoIdCache;
 use anydb_expr::FuncId;
 use anydb_fts::{

@@ -6,21 +6,11 @@
 //! filtered out. `cron.job` and `cron.job_run_details` are mounted as SQL
 //! `VIEW`s over `anydb.cron_job` and `anydb.cron_run`.
 
-use anydb_base::{JsonbDoc, SqlArray};
-use anydb_spi_rel::{ColumnMeta as AnydbSpiRelColumnMeta, IndexKind, IndexState};
-use anydb_spi_type::{
-  ArrayRef, DatabaseId as AnydbSpiTypeDatabaseId, Datum as SpiDatum, DecimalRef, InetAddr,
-  JsonbRef, OrgId as AnydbSpiTypeOrgId, OwnedArray, OwnedDecimal, OwnedJsonb,
-  SqlType as AnydbSpiTypeSqlType,
-};
-use ipnet::{IpNet, Ipv4Net, Ipv6Net};
-mod dml;
-mod scan;
-
 use core::num::NonZeroU32;
 
 use anydb_base::{
-  DatabaseId, OrgId, RoleId, SqlType, StorageTier, TableId, TierPolicy, TierWritePolicy,
+  DatabaseId, JsonbDoc, OrgId, RoleId, SqlArray, SqlType, StorageTier, TableId, TierPolicy,
+  TierWritePolicy,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, ConstraintMeta, GeneratedKind, ReplicaIdentity, SchemaState,
@@ -33,17 +23,24 @@ use anydb_plan::{TableSnapshot, ViewColumn, ViewMeta};
 use anydb_rel_sys::CONTROL_PLANE_SCHEMA_LI;
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
-  RelCatalog, StaticHandleLayout, TableKind as RelTableKind, TableMeta as RelTableMeta,
-  TableSchema, WritePolicy,
+  ColumnMeta as AnydbSpiRelColumnMeta, IndexKind, IndexState, RelCatalog, StaticHandleLayout,
+  TableKind as RelTableKind, TableMeta as RelTableMeta, TableSchema, WritePolicy,
 };
 use anydb_spi_tenant::{SessionIdentity, sys_table_id};
-use anydb_spi_type::{SchemaId, SchemaVer, TenantId};
+use anydb_spi_type::{
+  ArrayRef, Datum as SpiDatum, DecimalRef, InetAddr, JsonbRef, OwnedDecimal, SchemaId, SchemaVer,
+  TenantId,
+};
 use anydb_store::KvRelEngine;
 pub(crate) use dml::try_run_static_dml;
 use hipstr::LocalHipStr;
+use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 pub(crate) use scan::{StaticRowChunkSource, StaticScanMap, preload_static_scans};
 
 use crate::{database_ext::PG_STATIC_SCHEMA_LI, engine::ViewEntry};
+
+mod dml;
+mod scan;
 
 /// Reserved view OID for `cron.job` (`SELECT ... FROM anydb.cron_job`).
 pub(crate) const CRON_JOB_VIEW_ID: u32 = 16_100;
@@ -103,7 +100,7 @@ impl StaticSchemaRegistry {
       .schema_li
       .iter()
       .copied()
-      .find(|schema| schema.table_id.get() == table_id.get())
+      .find(|schema| schema.table_id == table_id)
   }
 
   /// Mounts every static schema into `rel` for direct `KvRelTxn` reads and writes.
@@ -144,8 +141,8 @@ pub(crate) fn to_rel_table_meta(schema: &'static TableSchema) -> RelTableMeta {
     })
     .collect();
   RelTableMeta {
-    org_id: AnydbSpiTypeOrgId::new(1),
-    db_id: AnydbSpiTypeDatabaseId::new(0),
+    org_id: OrgId::new(1),
+    db_id: DatabaseId::new(0),
     schema_id: SchemaId::new(0),
     table_id: schema.table_id,
     name: schema.name.to_owned(),
@@ -178,24 +175,6 @@ pub(crate) fn to_rel_table_meta(schema: &'static TableSchema) -> RelTableMeta {
     partition: None,
     rls: false,
     force_rls: false,
-  }
-}
-
-/// Converts a zero-dependency `anydb_spi_type::SqlType` into `anydb_base::SqlType`.
-#[inline]
-pub(crate) const fn spi_to_base_sql_type(ty: anydb_spi_type::SqlType) -> SqlType {
-  match SqlType::from_type_id(ty.type_id()) {
-    Some(base) => base,
-    None => SqlType::Unknown,
-  }
-}
-
-/// Converts `anydb_base::SqlType` into zero-dependency `anydb_spi_type::SqlType`.
-#[inline]
-pub(crate) const fn base_to_spi_sql_type(ty: SqlType) -> anydb_spi_type::SqlType {
-  match AnydbSpiTypeSqlType::from_type_id(ty.type_id()) {
-    Some(spi) => spi,
-    None => AnydbSpiTypeSqlType::Unknown,
   }
 }
 
@@ -247,51 +226,16 @@ pub(crate) fn spi_datum_to_base(datum: SpiDatum<'_>) -> anydb_base::OwnedDatum {
   }
 }
 
-/// Converts a zero-dependency `anydb_spi_type::OwnedDatum` into `anydb_base::OwnedDatum`.
+/// Converts an owned `anydb_spi_type::OwnedDatum` into `anydb_base::OwnedDatum`,
+/// moving owned text/bytea/vector buffers without extra copies.
 pub(crate) fn spi_to_base_datum(datum: anydb_spi_type::OwnedDatum) -> anydb_base::OwnedDatum {
-  use anydb_base::{CompactI128, CompactU128, OwnedDatum as B, SqlInterval};
+  use anydb_base::OwnedDatum as B;
   use anydb_spi_type::OwnedDatum as S;
-  use uuid::Uuid;
   match datum {
-    S::Null => B::Null,
-    S::Bool(v) => B::Bool(v),
-    S::Int1(v) => B::Int1(v),
-    S::Uint1(v) => B::Uint1(v),
-    S::Int2(v) => B::Int2(v),
-    S::Uint2(v) => B::Uint2(v),
-    S::Int4(v) => B::Int4(v),
-    S::Uint4(v) => B::Uint4(v),
-    S::Int8(v) => B::Int8(v),
-    S::Uint8(v) => B::Uint8(v),
-    S::Int128(v) => B::Int128(CompactI128::new(v.get())),
-    S::Uint128(v) => B::Uint128(CompactU128::new(v.get())),
-    S::Float4(v) => B::Float4(v),
-    S::Float8(v) => B::Float8(v),
     S::Text(v) => B::Text(v.into_string().into()),
     S::Bytea(v) => B::Bytea(v.into_vec().into()),
-    S::Uuid(v) => B::Uuid(Uuid::from_bytes(v.0)),
-    S::Timestamp(v) => B::timestamp_micros(v).unwrap_or(B::Null),
-    S::Date(v) => B::Date(v),
-    S::Time(v) => B::Time(v),
-    S::TimeTz(t, z) => B::TimeTz(t, z),
-    S::Interval(i) => B::Interval(SqlInterval {
-      month: i.month,
-      day: i.day,
-      micro: i.micro,
-    }),
     S::Vector(v) => B::Vector(v.into_vec()),
-    S::Oid(v) => B::Oid(v),
-    S::Jsonb(v) => JsonbDoc::from_vec(v.as_bytes().to_vec()).map_or(B::Null, B::Jsonb),
-    S::Inet(v) => match v {
-      InetAddr::V4 { addr, prefix } => {
-        Ipv4Net::new(addr.into(), prefix).map_or(B::Null, |net| B::Inet(net.into()))
-      }
-      InetAddr::V6 { addr, prefix } => {
-        Ipv6Net::new(addr.into(), prefix).map_or(B::Null, |net| B::Inet(net.into()))
-      }
-    },
-    S::Numeric(v) => anydb_tuple::decode_decimal(v.as_bytes()).map_or(B::Null, B::Numeric),
-    S::Array(v) => SqlArray::from_raw_bytes(v.as_bytes().to_vec().into()).map_or(B::Null, B::Array),
+    other => spi_datum_to_base(other.as_datum()),
   }
 }
 
@@ -400,45 +344,9 @@ pub(crate) fn fill_borrowed_spi_args<'a>(
 /// Converts `anydb_base::OwnedDatum` into `anydb_spi_type::OwnedDatum`.
 pub(crate) fn base_to_spi_datum(datum: anydb_base::OwnedDatum) -> anydb_spi_type::OwnedDatum {
   use anydb_base::OwnedDatum as B;
-  use anydb_spi_type::{CompactI128, CompactU128, OwnedDatum as S, SqlInterval, UuidBytes};
+  use anydb_spi_type::OwnedDatum as S;
   match datum {
-    B::Null => S::Null,
-    B::Bool(v) => S::Bool(v),
-    B::Int1(v) => S::Int1(v),
-    B::Uint1(v) => S::Uint1(v),
-    B::Int2(v) => S::Int2(v),
-    B::Uint2(v) => S::Uint2(v),
-    B::Int4(v) => S::Int4(v),
-    B::Uint4(v) => S::Uint4(v),
-    B::Int8(v) => S::Int8(v),
-    B::Uint8(v) => S::Uint8(v),
-    B::Int128(v) => S::Int128(CompactI128::from_i128(v.get())),
-    B::Uint128(v) => S::Uint128(CompactU128::from_u128(v.get())),
-    B::Float4(v) => S::Float4(v),
-    B::Float8(v) => S::Float8(v),
-    B::Text(v) => S::Text(v.as_str().into()),
-    B::Bytea(v) => S::Bytea(v.as_slice().into()),
-    B::Uuid(v) => S::Uuid(UuidBytes::new(*v.as_bytes())),
-    B::Timestamp(v) => S::Timestamp(v.as_microsecond()),
-    B::Date(v) => S::Date(v),
-    B::Time(v) => S::Time(v),
-    B::TimeTz(t, z) => S::TimeTz(t, z),
-    B::Interval(i) => S::Interval(SqlInterval {
-      month: i.month,
-      day: i.day,
-      micro: i.micro,
-    }),
     B::Vector(v) => S::Vector(v.into_boxed_slice()),
-    B::Oid(v) => S::Oid(v),
-    B::Jsonb(v) => S::Jsonb(OwnedJsonb::from(v.as_bytes().to_vec())),
-    B::Inet(v) => match v {
-      IpNet::V4(net) => {
-        InetAddr::v4(net.addr().octets(), net.prefix_len()).map_or(S::Null, S::Inet)
-      }
-      IpNet::V6(net) => {
-        InetAddr::v6(net.addr().octets(), net.prefix_len()).map_or(S::Null, S::Inet)
-      }
-    },
     B::Numeric(v) => {
       let mut raw = Vec::new();
       if anydb_tuple::encode_decimal_value(&v, &mut raw).is_ok() {
@@ -447,7 +355,7 @@ pub(crate) fn base_to_spi_datum(datum: anydb_base::OwnedDatum) -> anydb_spi_type
         S::Null
       }
     }
-    B::Array(v) => S::Array(OwnedArray::from(v.as_bytes().to_vec())),
+    other => base_to_spi_datum_borrowed(&other).map_or(S::Null, |borrowed| borrowed.to_owned()),
   }
 }
 
@@ -468,7 +376,7 @@ pub(crate) fn to_pg_table_meta(
     column_li.push(ColumnMeta {
       col_id: ColId::new(col.col_id.get()),
       name: LocalHipStr::from(col.name),
-      pg_type: spi_to_base_sql_type(col.ty),
+      pg_type: col.ty,
       elem_type: None,
       typmod: -1,
       not_null: col.not_null,

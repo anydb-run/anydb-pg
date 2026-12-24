@@ -12,7 +12,7 @@ use super::{
   },
   resolve_trigger_relation,
 };
-use crate::{engine::OrgId, static_rel::spi_to_base_sql_type};
+use crate::engine::OrgId;
 
 pub(crate) async fn exec_create_trigger<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
@@ -391,7 +391,7 @@ pub(crate) async fn exec_create_trigger<B: KvStore + Clone + 'static>(
             .borrow()
             .resolve_func_in(plugin_scope, func_name, 0)
         {
-          if spi_to_base_sql_type(plugin_fn.ret_ty) != SqlType::Trigger {
+          if plugin_fn.ret_ty != SqlType::Trigger {
             return Err(pg_error(
               SQLSTATE_INVALID_OBJECT_DEFINITION,
               format!("function {func_name}() must return type trigger"),

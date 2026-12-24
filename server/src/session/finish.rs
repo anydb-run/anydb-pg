@@ -95,6 +95,13 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       IdleTls::Ktls => SpiIdleTls::Ktls,
       IdleTls::UserTls(state) => SpiIdleTls::UserTls(state),
     };
+    let deadline_ms = (idle_timeout_ms > 0)
+      .then(|| {
+        hio_exec::try_now_ms()
+          .ok()
+          .map(|now| DeadlineMs::new(now.saturating_add(idle_timeout_ms)))
+      })
+      .flatten();
     Ok(RunEnd::Idle(Box::new(SpiIdleParkReq {
       io: NetTcpStream::new(io),
       tls,
@@ -103,7 +110,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       idle_timeout_ms,
       deep_delay_ms,
       tenant_id,
-      deadline_ms: Some(DeadlineMs::new(idle_timeout_ms)),
+      deadline_ms,
     })))
   }
 

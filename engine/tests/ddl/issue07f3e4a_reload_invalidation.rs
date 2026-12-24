@@ -6,7 +6,8 @@ use anydb_autoid::AutoIdKey;
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_plugin_core::{PgPlugin, PluginManifest, PluginSet};
+use anydb_plugin_core::PluginSet;
+use anydb_spi_plugin::{PgPlugin, PluginManifest};
 use hio::MockRuntime;
 use pl_sql::exec_all;
 use support::SimEngine;
@@ -30,8 +31,8 @@ impl PgPlugin for FaultPlugin {
     &self,
     _name: &str,
     _arg_li: &[anydb_spi_type::Datum<'_>],
-    _host: &mut dyn anydb_plugin_core::PluginHost,
-  ) -> anydb_plugin_core::Result<anydb_spi_type::OwnedDatum> {
+    _host: &mut dyn anydb_spi_plugin::PluginHost,
+  ) -> anydb_spi_plugin::PluginResult<anydb_spi_type::OwnedDatum> {
     Ok(anydb_spi_type::OwnedDatum::Null)
   }
 
@@ -39,8 +40,8 @@ impl PgPlugin for FaultPlugin {
     &self,
     _name: &str,
     _arg_li: &[anydb_spi_type::OwnedDatum],
-    _host: &mut dyn anydb_plugin_core::PluginHost,
-  ) -> anydb_plugin_core::Result<Vec<Vec<anydb_spi_type::OwnedDatum>>> {
+    _host: &mut dyn anydb_spi_plugin::PluginHost,
+  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<anydb_spi_type::OwnedDatum>>> {
     Ok(Vec::new())
   }
 }
@@ -60,8 +61,8 @@ impl PgPlugin for FaultPlugin2 {
     &self,
     _name: &str,
     _arg_li: &[anydb_spi_type::Datum<'_>],
-    _host: &mut dyn anydb_plugin_core::PluginHost,
-  ) -> anydb_plugin_core::Result<anydb_spi_type::OwnedDatum> {
+    _host: &mut dyn anydb_spi_plugin::PluginHost,
+  ) -> anydb_spi_plugin::PluginResult<anydb_spi_type::OwnedDatum> {
     Ok(anydb_spi_type::OwnedDatum::Null)
   }
 
@@ -69,8 +70,8 @@ impl PgPlugin for FaultPlugin2 {
     &self,
     _name: &str,
     _arg_li: &[anydb_spi_type::OwnedDatum],
-    _host: &mut dyn anydb_plugin_core::PluginHost,
-  ) -> anydb_plugin_core::Result<Vec<Vec<anydb_spi_type::OwnedDatum>>> {
+    _host: &mut dyn anydb_spi_plugin::PluginHost,
+  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<anydb_spi_type::OwnedDatum>>> {
     Ok(Vec::new())
   }
 }

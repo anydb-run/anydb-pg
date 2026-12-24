@@ -18,22 +18,38 @@ use std::{
 
 mod support;
 
+#[cfg(feature = "pg_trgm")]
+use anydb_base::OwnedDatum as BaseOwnedDatum;
 use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::CatalogInvalidation;
+#[cfg(feature = "pg_trgm")]
+use anydb_exec::SysViewHostSpi;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+#[cfg(feature = "pg_trgm")]
+use anydb_pg_engine::sql::exec_bridge::{
+  TrgmGucProbeStat, build_trgm_probe_host_for_test, reset_trgm_guc_probe_stat, trgm_guc_probe_stat,
+};
 use anydb_pg_engine::{
   AnyDbBuilder, AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, TopologyRuntime,
   auth::auth_lookup, cdc_feed::BackgroundCdcFeed, own_output, run_topology_unpinned_with_boot_io,
 };
 use anydb_pg_proto::{PgResult, SqlSessionSpi};
-use anydb_plugin_core::{
-  InstallExtOpt, PgPlugin, PluginErr, PluginFuncHandler, PluginHost, PluginManifest,
-  PluginRegistry, PluginScalarDispatch, PluginScope, PluginSet, SpiPluginFuncDef,
+use anydb_plugin_core::{InstallExtOpt, PluginFuncHandler, PluginRegistry, PluginSet};
+use anydb_spi_plugin::{
+  PgPlugin,
+  PluginErr,
+  PluginHost,
+  PluginManifest,
+  PluginScalarDispatch,
+  PluginScope,
+  PluginFuncDef as SpiPluginFuncDef,
 };
 use anydb_spi_type::{DatabaseId as SpiDatabaseId, Datum, KeyspaceCodec, OwnedDatum, SqlType, TenantId};
 use hio::{MockRuntime, rt::CoreIoCtxCfg};
 use hio_chan::mpmc;
 use hio_sync::{AbortSource, AbortToken};
+#[cfg(feature = "pg_trgm")]
+use ihash::HashMap;
 
 use crate::support::BuildMock as _;
 
@@ -201,7 +217,7 @@ fn reset_probe_counters() {
 fn scalar_fixed_sum(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> anydb_plugin_core::Result<OwnedDatum> {
+) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   PTR_FIXED_CALLS.with(|c| c.set(c.get() + 1));
   let a = match arg_li.first() {
     Some(Datum::Int8(v)) => *v,
@@ -219,7 +235,7 @@ fn scalar_fixed_sum(
 fn scalar_text_probe(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> anydb_plugin_core::Result<OwnedDatum> {
+) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   PTR_TEXT_CALLS.with(|c| c.set(c.get() + 1));
   let Some(Datum::Text(lhs)) = arg_li.first() else {
     return Err(PluginErr::diag("22023", "expected text arg 0"));
@@ -234,7 +250,7 @@ fn scalar_text_probe(
 fn scalar_bytea_probe(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> anydb_plugin_core::Result<OwnedDatum> {
+) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   PTR_BYTEA_CALLS.with(|c| c.set(c.get() + 1));
   let Some(Datum::Bytea(raw)) = arg_li.first() else {
     return Err(PluginErr::diag("22023", "expected bytea arg 0"));
@@ -247,7 +263,7 @@ fn scalar_bytea_probe(
 fn scalar_overload_1(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> anydb_plugin_core::Result<OwnedDatum> {
+) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   PTR_OVERLOAD_1_CALLS.with(|c| c.set(c.get() + 1));
   let Some(Datum::Text(txt)) = arg_li.first() else {
     return Ok(OwnedDatum::Int4(-1));
@@ -258,7 +274,7 @@ fn scalar_overload_1(
 fn scalar_overload_2(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> anydb_plugin_core::Result<OwnedDatum> {
+) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   PTR_OVERLOAD_2_CALLS.with(|c| c.set(c.get() + 1));
   let Some(Datum::Text(a)) = arg_li.first() else {
     return Ok(OwnedDatum::Int4(-1));
@@ -274,7 +290,7 @@ fn scalar_overload_2(
 fn scalar_strict_abort_check(
   arg_li: &[Datum<'_>],
   host: &mut dyn PluginHost,
-) -> anydb_plugin_core::Result<OwnedDatum> {
+) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   if host.is_aborted() {
     return Err(PluginErr::Aborted);
   }
@@ -327,7 +343,7 @@ impl PgPlugin for If80ProbePlugin {
   }
 
   fn scalar_dispatch(&self, func_idx: usize) -> Option<PluginScalarDispatch> {
-    const PTR_LI: &[anydb_plugin_core::ScalarPluginFnPtr] = &[
+    const PTR_LI: &[anydb_spi_plugin::ScalarPluginFnPtr] = &[
       scalar_fixed_sum,
       scalar_text_probe,
       scalar_bytea_probe,
@@ -343,7 +359,7 @@ impl PgPlugin for If80ProbePlugin {
     _name: &str,
     _arg_li: &[Datum<'_>],
     _host: &mut dyn PluginHost,
-  ) -> anydb_plugin_core::Result<OwnedDatum> {
+  ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
     DYN_PROBE_CALLS.with(|c| c.set(c.get() + 1));
     Err(PluginErr::diag("XX000", "unexpected dynamic fallback call"))
   }
@@ -353,7 +369,7 @@ impl PgPlugin for If80ProbePlugin {
     _name: &str,
     _arg_li: &[OwnedDatum],
     _host: &mut dyn PluginHost,
-  ) -> anydb_plugin_core::Result<Vec<Vec<OwnedDatum>>> {
+  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<OwnedDatum>>> {
     Ok(Vec::new())
   }
 }
@@ -361,7 +377,7 @@ impl PgPlugin for If80ProbePlugin {
 fn scalar_fixed_sum_v2(
   arg_li: &[Datum<'_>],
   _host: &mut dyn PluginHost,
-) -> anydb_plugin_core::Result<OwnedDatum> {
+) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
   V2_PTR_CALLS.with(|c| c.set(c.get() + 1));
   let a = match arg_li.first() {
     Some(Datum::Int8(v)) => *v,
@@ -411,7 +427,7 @@ impl PgPlugin for If80V2StaticPlugin {
     _name: &str,
     _arg_li: &[Datum<'_>],
     _host: &mut dyn PluginHost,
-  ) -> anydb_plugin_core::Result<OwnedDatum> {
+  ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
     V2_DYN_CALLS.with(|c| c.set(c.get() + 1));
     Err(PluginErr::diag("XX000", "unexpected dynamic v2 fallback"))
   }
@@ -421,7 +437,7 @@ impl PgPlugin for If80V2StaticPlugin {
     _name: &str,
     _arg_li: &[OwnedDatum],
     _host: &mut dyn PluginHost,
-  ) -> anydb_plugin_core::Result<Vec<Vec<OwnedDatum>>> {
+  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<OwnedDatum>>> {
     Ok(Vec::new())
   }
 }
@@ -452,7 +468,7 @@ impl PluginHost for NoopPluginHost {
     _sql: &str,
     _read_only: bool,
     _max_row: u64,
-  ) -> anydb_plugin_core::Result<anydb_spi_plugin::PluginSqlResult> {
+  ) -> anydb_spi_plugin::PluginResult<anydb_spi_plugin::PluginSqlResult> {
     Err(PluginErr::diag("0A000", "no sql host"))
   }
 }
@@ -563,7 +579,7 @@ fn if80_probe_10k_fixed_and_4k_text_bytea_zero_alloc_zero_copy() -> TestResult {
   );
   reset_probe_counters();
 
-  let (_, fixed_alloc_cnt, fixed_alloc_bytes) = measure_allocs(|| -> anydb_plugin_core::Result<()> {
+  let (_, fixed_alloc_cnt, fixed_alloc_bytes) = measure_allocs(|| -> anydb_spi_plugin::PluginResult<()> {
     for i in 0_i64..10_000 {
       let args = [Datum::Int8(i), Datum::Int8(5)];
       let out = fn_fixed.invoke_scalar(&args, &mut host)?;
@@ -578,7 +594,7 @@ fn if80_probe_10k_fixed_and_4k_text_bytea_zero_alloc_zero_copy() -> TestResult {
   assert_eq!(PTR_FIXED_CALLS.with(Cell::get), 20_000);
   assert_eq!(DYN_PROBE_CALLS.with(Cell::get), 0);
 
-  let (_, text_alloc_cnt, text_alloc_bytes) = measure_allocs(|| -> anydb_plugin_core::Result<()> {
+  let (_, text_alloc_cnt, text_alloc_bytes) = measure_allocs(|| -> anydb_spi_plugin::PluginResult<()> {
     for _ in 0..10_000 {
       let out = fn_text.eval_scalar(&owned_text, &mut host)?;
       assert_eq!(out, OwnedDatum::Bool(true));
@@ -595,7 +611,7 @@ fn if80_probe_10k_fixed_and_4k_text_bytea_zero_alloc_zero_copy() -> TestResult {
   );
   assert_eq!(DYN_PROBE_CALLS.with(Cell::get), 0);
 
-  let (_, bytea_alloc_cnt, bytea_alloc_bytes) = measure_allocs(|| -> anydb_plugin_core::Result<()> {
+  let (_, bytea_alloc_cnt, bytea_alloc_bytes) = measure_allocs(|| -> anydb_spi_plugin::PluginResult<()> {
     for _ in 0..10_000 {
       let out = fn_bytea.eval_scalar(&owned_bytea, &mut host)?;
       assert_eq!(out, OwnedDatum::Int8(4096));
@@ -852,7 +868,7 @@ fn if80_builtin_scalars_zero_alloc_and_unaccent_overload() -> TestResult {
   let _ = citext_eq.eval_scalar(&citext_args, &mut host)?;
   let _ = pgext_add.eval_scalar(&pgext_args, &mut host)?;
 
-  let (_, citext_allocs, citext_bytes) = measure_allocs(|| -> anydb_plugin_core::Result<()> {
+  let (_, citext_allocs, citext_bytes) = measure_allocs(|| -> anydb_spi_plugin::PluginResult<()> {
     for _ in 0..10_000 {
       assert_eq!(
         citext_eq.eval_scalar(&citext_args, &mut host)?,
@@ -864,7 +880,7 @@ fn if80_builtin_scalars_zero_alloc_and_unaccent_overload() -> TestResult {
   assert_eq!(citext_allocs, 0);
   assert_eq!(citext_bytes, 0);
 
-  let (_, pgext_allocs, pgext_bytes) = measure_allocs(|| -> anydb_plugin_core::Result<()> {
+  let (_, pgext_allocs, pgext_bytes) = measure_allocs(|| -> anydb_spi_plugin::PluginResult<()> {
     for _ in 0..10_000 {
       assert_eq!(
         pgext_add.eval_scalar(&pgext_args, &mut host)?,
@@ -1059,6 +1075,469 @@ fn if80_dual_core_unload_reload_and_unpinned_io_cfg() -> TestResult {
     assert_eq!(V2_PTR_CALLS.with(Cell::get), 2);
     assert_eq!(DYN_PROBE_CALLS.with(Cell::get), 0);
     assert_eq!(V2_DYN_CALLS.with(Cell::get), 0);
+
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[cfg(feature = "pg_trgm")]
+#[test]
+fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
+  let _guard = serial_test_guard();
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbBuilder::new(AnyDbConfig::default())
+      .build_mock()
+      .await?;
+    let engine = instance.engine_handle();
+    let (org_a, db_a, role_a) = engine
+      .seed("if80_trgm_a", "if80_trgm_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let (org_b, db_b, role_b) = engine
+      .seed("if80_trgm_b", "if80_trgm_db", "bob", TimeoutCeiling::default())
+      .await?;
+
+    let auth_a = auth_lookup(org_a, db_a, role_a).identity;
+    let auth_b = auth_lookup(org_b, db_b, role_b).identity;
+    let mut sess_a = EmbedSqlSession::new(Rc::clone(&engine), auth_a.clone());
+    let mut sess_b = EmbedSqlSession::new(Rc::clone(&engine), auth_b.clone());
+
+    sql(try_exec(&mut sess_a, "CREATE EXTENSION pg_trgm").await)?;
+    sql(try_exec(&mut sess_b, "CREATE EXTENSION pg_trgm").await)?;
+
+    // Part 1: Direct provider/executor scope: 10,000 calls after warmup do zero
+    // config reads, zero float parses, zero string clones, and zero dyn PluginHost calls.
+    let (host, probe_reg) =
+      build_trgm_probe_host_for_test(&engine, &auth_a, &HashMap::default());
+    let scope_a = PluginScope::new(auth_a.tenant_id, auth_a.db_id);
+    let scope_b = PluginScope::new(auth_b.tenant_id, auth_b.db_id);
+    {
+      let mut reg = probe_reg.borrow_mut();
+      reg.install_builtin_in(scope_b, "pg_trgm", InstallExtOpt::default(), None)?;
+      reg.set_guc_in(scope_b, "pg_trgm.similarity_threshold", "0.95");
+      reg.set_guc_in(scope_b, "pg_trgm.word_similarity_threshold", "0.95");
+      reg.set_guc_in(scope_b, "pg_trgm.strict_word_similarity_threshold", "0.95");
+    }
+
+    let (sim_def, word_def, strict_def, show_def, set_def) = {
+      let reg_view = probe_reg.borrow();
+      let sim_def = reg_view
+        .resolve_func("similarity_op", 2)
+        .ok_or("missing similarity_op")?
+        .to_spi_def();
+      let word_def = reg_view
+        .resolve_func("word_similarity_op", 2)
+        .ok_or("missing word_similarity_op")?
+        .to_spi_def();
+      let strict_def = reg_view
+        .resolve_func("strict_word_similarity_op", 2)
+        .ok_or("missing strict_word_similarity_op")?
+        .to_spi_def();
+      let show_def = reg_view
+        .resolve_func("show_limit", 0)
+        .ok_or("missing show_limit")?
+        .to_spi_def();
+      let set_def = reg_view
+        .resolve_func("set_limit", 1)
+        .ok_or("missing set_limit")?
+        .to_spi_def();
+      (sim_def, word_def, strict_def, show_def, set_def)
+    };
+
+    let sim_args = [
+      BaseOwnedDatum::Text("word".into()),
+      BaseOwnedDatum::Text("two words".into()),
+    ];
+    let strict_args = [
+      BaseOwnedDatum::Text("Alaikallupoddakulam".into()),
+      BaseOwnedDatum::Text("Alaikallupodda Alankulam".into()),
+    ];
+
+    // Warmup each threshold slot once on scope_a.
+    assert_eq!(
+      host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
+      BaseOwnedDatum::Bool(true)
+    );
+    assert_eq!(
+      host.provider.eval_plugin_scalar("word_similarity_op", &sim_args, &word_def, scope_a)?,
+      BaseOwnedDatum::Bool(true)
+    );
+    assert_eq!(
+      host.provider.eval_plugin_scalar(
+        "strict_word_similarity_op",
+        &strict_args,
+        &strict_def,
+        scope_a,
+      )?,
+      BaseOwnedDatum::Bool(true)
+    );
+
+    reset_trgm_guc_probe_stat();
+    for _ in 0..10_000 {
+      assert_eq!(
+        host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
+        BaseOwnedDatum::Bool(true)
+      );
+      assert_eq!(
+        host.provider.eval_plugin_scalar("word_similarity_op", &sim_args, &word_def, scope_a)?,
+        BaseOwnedDatum::Bool(true)
+      );
+      assert_eq!(
+        host.provider.eval_plugin_scalar(
+          "strict_word_similarity_op",
+          &strict_args,
+          &strict_def,
+          scope_a,
+        )?,
+        BaseOwnedDatum::Bool(true)
+      );
+    }
+    assert_eq!(trgm_guc_probe_stat(), TrgmGucProbeStat::default());
+
+    // Scope switch invalidates cached thresholds immediately.
+    assert_eq!(
+      host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_b)?,
+      BaseOwnedDatum::Bool(false)
+    );
+    assert_eq!(
+      host.provider.eval_plugin_scalar("word_similarity_op", &sim_args, &word_def, scope_b)?,
+      BaseOwnedDatum::Bool(false)
+    );
+    assert_eq!(
+      host.provider.eval_plugin_scalar(
+        "strict_word_similarity_op",
+        &strict_args,
+        &strict_def,
+        scope_b,
+      )?,
+      BaseOwnedDatum::Bool(false)
+    );
+    assert_eq!(
+      host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
+      BaseOwnedDatum::Bool(true)
+    );
+
+    // Mid-provider `set_limit` and `set_config` invalidate cached thresholds immediately.
+    let _ = host.provider.eval_plugin_scalar(
+      "set_limit",
+      &[BaseOwnedDatum::Float4(0.95)],
+      &set_def,
+      scope_a,
+    )?;
+    assert_eq!(
+      host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
+      BaseOwnedDatum::Bool(false)
+    );
+    assert_eq!(
+      host.provider.eval_plugin_scalar("show_limit", &[], &show_def, scope_a)?,
+      BaseOwnedDatum::Float4(0.95)
+    );
+    reset_trgm_guc_probe_stat();
+    for _ in 0..1_000 {
+      assert_eq!(
+        host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
+        BaseOwnedDatum::Bool(false)
+      );
+    }
+    assert_eq!(trgm_guc_probe_stat(), TrgmGucProbeStat::default());
+
+    let _ = host.eval_builtin(
+      "set_config",
+      &[
+        BaseOwnedDatum::Text("pg_trgm.word_similarity_threshold".into()),
+        BaseOwnedDatum::Text("0.95".into()),
+        BaseOwnedDatum::Bool(false),
+      ],
+    )?;
+    assert_eq!(
+      host.provider.eval_plugin_scalar("word_similarity_op", &sim_args, &word_def, scope_a)?,
+      BaseOwnedDatum::Bool(false)
+    );
+
+    // Invalid GUC threshold surfaces SQLSTATE 22023.
+    let _ = host.eval_builtin(
+      "set_config",
+      &[
+        BaseOwnedDatum::Text("pg_trgm.similarity_threshold".into()),
+        BaseOwnedDatum::Text("not-a-number".into()),
+        BaseOwnedDatum::Bool(false),
+      ],
+    )?;
+    let bad_err = host
+      .provider
+      .eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)
+      .err()
+      .ok_or("invalid threshold must error")?;
+    assert_eq!(bad_err.sqlstate(), "22023");
+
+    // Part 2: End-to-end SQL 10,000-row scan, session switching, set_limit, and error parity.
+    sql(try_exec(&mut sess_a, "CREATE TABLE t10k_trgm (id int8 PRIMARY KEY, doc text)").await)?;
+    for batch_start in (1_i64..=10_000).step_by(500) {
+      let mut insert_sql = String::from("INSERT INTO t10k_trgm VALUES ");
+      for offset in 0..500_i64 {
+        if offset > 0 {
+          insert_sql.push(',');
+        }
+        let id = batch_start + offset;
+        let doc = if id % 2 == 0 {
+          "two words"
+        } else {
+          "Alaikallupodda Alankulam"
+        };
+        insert_sql.push_str(&format!("({id}, '{doc}')"));
+      }
+      sql(try_exec(&mut sess_a, &insert_sql).await)?;
+    }
+
+    let scan_sql = "SELECT sum(CASE WHEN 'word' % doc THEN 1 ELSE 0 END), \
+      sum(CASE WHEN 'word' <% doc THEN 1 ELSE 0 END), \
+      sum(CASE WHEN 'Alaikallupoddakulam' <<% doc THEN 1 ELSE 0 END) FROM t10k_trgm";
+    reset_trgm_guc_probe_stat();
+    let one_out = sql(try_exec(&mut sess_a, &format!("{scan_sql} WHERE id = 2")).await)?;
+    assert_eq!(cell_text(&one_out, 0, 0), "1");
+    assert_eq!(cell_text(&one_out, 0, 1), "1");
+    assert_eq!(cell_text(&one_out, 0, 2), "0");
+    let base_stat = trgm_guc_probe_stat();
+    assert_eq!(base_stat.dyn_host_guc_cnt, 0);
+
+    reset_trgm_guc_probe_stat();
+    let full_out = sql(try_exec(&mut sess_a, scan_sql).await)?;
+    let scan_stat = trgm_guc_probe_stat();
+    assert_eq!(cell_text(&full_out, 0, 0), "5000");
+    assert_eq!(cell_text(&full_out, 0, 1), "5000");
+    assert_eq!(cell_text(&full_out, 0, 2), "5000");
+    assert_eq!(scan_stat.guc_read_cnt, base_stat.guc_read_cnt);
+    assert_eq!(scan_stat.parse_cnt, base_stat.parse_cnt);
+    assert_eq!(scan_stat.str_clone_cnt, base_stat.str_clone_cnt);
+    assert_eq!(scan_stat.dyn_host_guc_cnt, 0);
+
+    let comm_out = sql(
+      try_exec(
+        &mut sess_a,
+        "SELECT 'two words' %> 'word', 'Alaikallupodda Alankulam' %>> 'Alaikallupoddakulam'",
+      )
+      .await,
+    )?;
+    assert_eq!(cell_text(&comm_out, 0, 0), "t");
+    assert_eq!(cell_text(&comm_out, 0, 1), "t");
+
+    // Session isolation + `set_limit` / `SET` / `RESET` updates.
+    sql(try_exec(&mut sess_a, "SELECT set_limit(0.95)").await)?;
+    let a_hi = sql(try_exec(&mut sess_a, "SELECT count(*) FROM t10k_trgm WHERE 'word' % doc").await)?;
+    assert_eq!(cell_text(&a_hi, 0, 0), "0");
+    let b_ok = sql(try_exec(&mut sess_b, "SELECT show_limit(), 'word' % 'two words'").await)?;
+    assert_eq!(cell_text(&b_ok, 0, 0), "0.3");
+    assert_eq!(cell_text(&b_ok, 0, 1), "t");
+
+    sql(try_exec(&mut sess_a, "SET pg_trgm.word_similarity_threshold = '0.95'").await)?;
+    sql(try_exec(&mut sess_a, "SET pg_trgm.strict_word_similarity_threshold = '0.95'").await)?;
+    let word_zero =
+      sql(try_exec(&mut sess_a, "SELECT count(*) FROM t10k_trgm WHERE 'word' <% doc").await)?;
+    let strict_zero = sql(
+      try_exec(
+        &mut sess_a,
+        "SELECT count(*) FROM t10k_trgm WHERE 'Alaikallupoddakulam' <<% doc",
+      )
+      .await,
+    )?;
+    assert_eq!(cell_text(&word_zero, 0, 0), "0");
+    assert_eq!(cell_text(&strict_zero, 0, 0), "0");
+
+    let mid_stmt = sql(
+      try_exec(
+        &mut sess_a,
+        "SELECT show_limit(), set_limit(0.2), show_limit(), 'word' % 'two words'",
+      )
+      .await,
+    )?;
+    assert_eq!(cell_text(&mid_stmt, 0, 0), "0.95");
+    assert_eq!(cell_text(&mid_stmt, 0, 1), "0.2");
+    assert_eq!(cell_text(&mid_stmt, 0, 2), "0.2");
+    assert_eq!(cell_text(&mid_stmt, 0, 3), "t");
+
+    sql(try_exec(&mut sess_a, "RESET ALL").await)?;
+    let reset_out = sql(try_exec(&mut sess_a, "SELECT show_limit(), 'word' % 'two words'").await)?;
+    assert_eq!(cell_text(&reset_out, 0, 0), "0.3");
+    assert_eq!(cell_text(&reset_out, 0, 1), "t");
+
+    // Invalid thresholds error with SQLSTATE 22023 while NULL input still yields NULL.
+    for invalid in ["NaN", "-0.1", "1.5", "not-a-number"] {
+      sql(
+        try_exec(
+          &mut sess_a,
+          &format!("SET pg_trgm.similarity_threshold = '{invalid}'"),
+        )
+        .await,
+      )?;
+      let err_op = try_exec(&mut sess_a, "SELECT 'word' % 'two words'")
+        .await
+        .err()
+        .ok_or("invalid similarity_threshold must fail")?;
+      assert_eq!(err_op.sqlstate, "22023");
+      let err_show = try_exec(&mut sess_a, "SELECT show_limit()")
+        .await
+        .err()
+        .ok_or("invalid similarity_threshold in show_limit must fail")?;
+      assert_eq!(err_show.sqlstate, "22023");
+      let null_ok = sql(try_exec(&mut sess_a, "SELECT NULL::text % 'two words'").await)?;
+      assert_cell_is_null(&null_ok, 0, 0);
+    }
+
+    sql(try_exec(&mut sess_a, "SET pg_trgm.word_similarity_threshold = 'bad'").await)?;
+    let err_word = try_exec(&mut sess_a, "SELECT 'word' <% 'two words'")
+      .await
+      .err()
+      .ok_or("invalid word_similarity_threshold must fail")?;
+    assert_eq!(err_word.sqlstate, "22023");
+
+    sql(try_exec(&mut sess_a, "SET pg_trgm.strict_word_similarity_threshold = '2.0'").await)?;
+    let err_strict = try_exec(&mut sess_a, "SELECT 'foo bar' <<% 'hello foo bar world'")
+      .await
+      .err()
+      .ok_or("invalid strict_word_similarity_threshold must fail")?;
+    assert_eq!(err_strict.sqlstate, "22023");
+
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[cfg(feature = "pg_trgm")]
+#[test]
+fn if188_pg_trgm_multi_row_dynamic_guc_and_validation_boundaries() -> TestResult {
+  let _guard = serial_test_guard();
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let instance = AnyDbBuilder::new(AnyDbConfig::default())
+      .build_mock()
+      .await?;
+    let engine = instance.engine_handle();
+    let (org, db, role) = engine
+      .seed("if188_bnd_org", "if188_bnd_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let mut sess = EmbedSqlSession::new(engine, auth_lookup(org, db, role).identity);
+    sql(try_exec(&mut sess, "CREATE EXTENSION pg_trgm").await)?;
+
+    sql(try_exec(&mut sess, "CREATE TABLE t_bnd (id int8 PRIMARY KEY, doc text)").await)?;
+    sql(
+      try_exec(
+        &mut sess,
+        "INSERT INTO t_bnd VALUES (1, 'two words'), (2, 'two words'), (3, 'two words')",
+      )
+      .await,
+    )?;
+
+    // 1. Mid-query multi-row GUC change via set_config & set_limit must invalidate per-row cache immediately.
+    sql(try_exec(&mut sess, "SET pg_trgm.similarity_threshold = '0.2'").await)?;
+    let mid_cfg = sql(
+      try_exec(
+        &mut sess,
+        "SELECT id, 'word' % doc, set_config('pg_trgm.similarity_threshold', CASE WHEN id = 1 THEN '0.95' ELSE '0.2' END, false) FROM t_bnd ORDER BY id",
+      )
+      .await,
+    )?;
+    assert_eq!(cell_text(&mid_cfg, 0, 1), "t");
+    assert_eq!(cell_text(&mid_cfg, 1, 1), "f");
+    assert_eq!(cell_text(&mid_cfg, 2, 1), "t");
+
+    let mid_lim = sql(
+      try_exec(
+        &mut sess,
+        "SELECT id, set_limit(CASE WHEN id = 2 THEN 0.95 ELSE 0.2 END), 'word' % doc FROM t_bnd ORDER BY id",
+      )
+      .await,
+    )?;
+    assert_eq!(cell_text(&mid_lim, 0, 2), "t");
+    assert_eq!(cell_text(&mid_lim, 1, 2), "f");
+    assert_eq!(cell_text(&mid_lim, 2, 2), "t");
+
+    // 2. SET LOCAL + ROLLBACK and single-GUC RESET must invalidate cached threshold cleanly.
+    sql(try_exec(&mut sess, "SET pg_trgm.similarity_threshold = '0.3'").await)?;
+    sql(try_exec(&mut sess, "BEGIN").await)?;
+    sql(try_exec(&mut sess, "SET LOCAL pg_trgm.similarity_threshold = '0.95'").await)?;
+    let in_tx = sql(try_exec(&mut sess, "SELECT 'word' % 'two words'").await)?;
+    assert_eq!(cell_text(&in_tx, 0, 0), "f");
+    sql(try_exec(&mut sess, "ROLLBACK").await)?;
+    let after_rb = sql(try_exec(&mut sess, "SELECT show_limit(), 'word' % 'two words'").await)?;
+    assert_eq!(cell_text(&after_rb, 0, 0), "0.3");
+    assert_eq!(cell_text(&after_rb, 0, 1), "t");
+
+    sql(try_exec(&mut sess, "SET pg_trgm.similarity_threshold = '0.95'").await)?;
+    sql(try_exec(&mut sess, "RESET pg_trgm.similarity_threshold").await)?;
+    let reset_sim = sql(try_exec(&mut sess, "SELECT show_limit(), 'word' % 'two words'").await)?;
+    assert_eq!(cell_text(&reset_sim, 0, 0), "0.3");
+    assert_eq!(cell_text(&reset_sim, 0, 1), "t");
+
+    sql(try_exec(&mut sess, "SET pg_trgm.word_similarity_threshold = '0.95'").await)?;
+    sql(try_exec(&mut sess, "RESET pg_trgm.word_similarity_threshold").await)?;
+    let reset_word = sql(try_exec(&mut sess, "SELECT 'word' <% 'two words'").await)?;
+    assert_eq!(cell_text(&reset_word, 0, 0), "t");
+
+    sql(try_exec(&mut sess, "SET pg_trgm.strict_word_similarity_threshold = '0.95'").await)?;
+    sql(try_exec(&mut sess, "RESET pg_trgm.strict_word_similarity_threshold").await)?;
+    let reset_strict = sql(
+      try_exec(
+        &mut sess,
+        "SELECT 'Alaikallupoddakulam' <<% 'Alaikallupodda Alankulam'",
+      )
+      .await,
+    )?;
+    assert_eq!(cell_text(&reset_strict, 0, 0), "t");
+
+    // 3. Valid boundary thresholds ('0.0', '1.0', ' 0.3 ') and set_limit(-0.0).
+    sql(try_exec(&mut sess, "SET pg_trgm.similarity_threshold = '0.0'").await)?;
+    let zero_out = sql(try_exec(&mut sess, "SELECT 'abc' % 'xyz'").await)?;
+    assert_eq!(cell_text(&zero_out, 0, 0), "t");
+
+    sql(try_exec(&mut sess, "SET pg_trgm.similarity_threshold = '1.0'").await)?;
+    let one_miss = sql(try_exec(&mut sess, "SELECT 'word' % 'two words'").await)?;
+    assert_eq!(cell_text(&one_miss, 0, 0), "f");
+    let one_hit = sql(try_exec(&mut sess, "SELECT 'word' % 'word'").await)?;
+    assert_eq!(cell_text(&one_hit, 0, 0), "t");
+
+    sql(try_exec(&mut sess, "SET pg_trgm.similarity_threshold = ' 0.3 '").await)?;
+    let trim_out = sql(try_exec(&mut sess, "SELECT show_limit()").await)?;
+    assert_eq!(cell_text(&trim_out, 0, 0), "0.3");
+
+    let neg_zero_lim = sql(try_exec(&mut sess, "SELECT set_limit((-0.0)::float4), show_limit()").await)?;
+    assert_eq!(cell_text(&neg_zero_lim, 0, 0), "0.0");
+    assert_eq!(cell_text(&neg_zero_lim, 0, 1), "0.0");
+
+    // 4. Invalid boundary thresholds via SET and set_limit must fail with SQLSTATE 22023.
+    for bad in ["inf", "-inf", "Infinity", "-0.0001", "1.0001", "NaN"] {
+      sql(
+        try_exec(
+          &mut sess,
+          &format!("SET pg_trgm.similarity_threshold = '{bad}'"),
+        )
+        .await,
+      )?;
+      let err = try_exec(&mut sess, "SELECT 'word' % 'two words'")
+        .await
+        .err()
+        .ok_or_else(|| format!("expected 22023 for {bad}"))?;
+      assert_eq!(err.sqlstate, "22023");
+    }
+    for bad_lim in ["'NaN'::float4", "'Infinity'::float4", "'-Infinity'::float4", "-0.001::float4", "1.001::float4"] {
+      let err = try_exec(&mut sess, &format!("SELECT set_limit({bad_lim})"))
+        .await
+        .err()
+        .ok_or_else(|| format!("expected 22023 for set_limit({bad_lim})"))?;
+      assert_eq!(err.sqlstate, "22023");
+    }
+
+    // 5. Mixed NULL + non-NULL rows under invalid threshold: all-NULL succeeds, mixed fails cleanly.
+    sql(try_exec(&mut sess, "CREATE TABLE t_null (id int8 PRIMARY KEY, doc text)").await)?;
+    sql(try_exec(&mut sess, "INSERT INTO t_null VALUES (1, NULL), (2, 'two words')").await)?;
+    sql(try_exec(&mut sess, "SET pg_trgm.similarity_threshold = 'bad'").await)?;
+    let all_null = sql(try_exec(&mut sess, "SELECT 'word' % doc FROM t_null WHERE id = 1").await)?;
+    assert_cell_is_null(&all_null, 0, 0);
+    let mixed_err = try_exec(&mut sess, "SELECT 'word' % doc FROM t_null ORDER BY id")
+      .await
+      .err()
+      .ok_or("mixed NULL + non-NULL with invalid threshold must fail")?;
+    assert_eq!(mixed_err.sqlstate, "22023");
 
     Ok::<(), Box<dyn error::Error>>(())
   })?;
