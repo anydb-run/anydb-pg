@@ -148,3 +148,53 @@ fn pred_cache_isolates_orgs_databases_and_table_versions() -> Result<(), Error> 
   )?;
   Ok(())
 }
+
+#[test]
+fn corrupt_index_expr_or_pred_returns_typed_error_instead_of_no_match() -> Result<(), Error> {
+  let org = OrgId::new(1);
+  let db = DatabaseId::new(1);
+  let ddl = "CREATE TABLE bad_idx_t (id int8 PRIMARY KEY, flag int8, v text);\
+             CREATE UNIQUE INDEX bad_expr_idx ON bad_idx_t ((flag + 1));\
+             CREATE UNIQUE INDEX bad_pred_idx ON bad_idx_t (id) WHERE flag > 0;";
+  let mut snap = SchemaSnapshot::from_ddl_full(ddl, org, db, OFFLINE_DB_NAME)?;
+  let mut meta = table_of(&snap, "bad_idx_t").meta.clone();
+  for idx in &mut meta.index_li {
+    if idx.name.as_str() == "bad_expr_idx" {
+      idx.expr_raw = Some(vec![0xff, 0xfe, 0xfd]);
+    }
+    if idx.name.as_str() == "bad_pred_idx" {
+      idx.pred_raw = Some(vec![0xff, 0xfe, 0xfd]);
+    }
+  }
+  snap.with_table(TableSnapshot::from_meta(meta));
+  let ctx = BindContext::<PgDialect>::new(org, db, OFFLINE_DB_NAME, "alice");
+
+  let expr_err = bind_sql(
+    &snap,
+    ctx.clone(),
+    role(),
+    "INSERT INTO bad_idx_t VALUES (1, 1, 'a') \
+     ON CONFLICT ((flag + 1)) DO UPDATE SET v = excluded.v",
+  )
+  .expect_err("corrupt index expression must not fall back to constraint mismatch");
+  assert_eq!(expr_err.sqlstate(), "XX000");
+  assert!(
+    matches!(expr_err, Error::CorruptIndexMeta(ref info) if info.index.as_ref() == "bad_expr_idx"),
+    "expected CorruptIndexMeta for bad_expr_idx, got {expr_err:?}"
+  );
+
+  let pred_err = bind_sql(
+    &snap,
+    ctx,
+    role(),
+    "INSERT INTO bad_idx_t VALUES (1, 1, 'a') \
+     ON CONFLICT (id) WHERE flag > 0 DO UPDATE SET v = excluded.v",
+  )
+  .expect_err("corrupt partial predicate must not fall back to constraint mismatch");
+  assert_eq!(pred_err.sqlstate(), "XX000");
+  assert!(
+    matches!(pred_err, Error::CorruptIndexMeta(ref info) if info.index.as_ref() == "bad_pred_idx"),
+    "expected CorruptIndexMeta for bad_pred_idx, got {pred_err:?}"
+  );
+  Ok(())
+}

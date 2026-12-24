@@ -37,7 +37,7 @@ type ColumnType = (SqlType, Option<SqlType>, Option<u32>);
 /// First OID the offline builder hands out; reserved at compile time.
 const FIRST_BINDER_OID: NonZeroU32 = NonZeroU32::MIN.saturating_add(FIRST_USER_OID + 10_000 - 1);
 /// The saturated construction must still yield the intended first free OID.
-const _: () = assert!(FIRST_BINDER_OID.get() == FIRST_USER_OID + 10_000);
+const _: [(); 1] = [(); (FIRST_BINDER_OID.get() == FIRST_USER_OID + 10_000) as usize];
 
 fn hip(text: impl AsRef<str>) -> LocalHipStr<'static> {
   LocalHipStr::from(String::from(text.as_ref()))

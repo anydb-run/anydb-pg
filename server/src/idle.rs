@@ -81,7 +81,7 @@ pub struct PgIdleSession {
 }
 
 /// A parked protocol session must stay inside one 112-byte slot.
-const _: () = assert!(size_of::<PgIdleSession>() <= 112);
+const _: [(); 1] = [(); (size_of::<PgIdleSession>() <= 112) as usize];
 
 impl IdleSessionSpi for PgIdleSession {
   #[inline]

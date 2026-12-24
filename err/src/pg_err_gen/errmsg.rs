@@ -48,11 +48,11 @@ const TPL_ENTRY_CNT: usize = TPL_A.len() + TPL_B.len() + TPL_C.len();
 
 /// The bucket index must cover every first byte.
 #[cfg(feature = "errmsg-lookup")]
-const _: () = assert!(PG_ERRMSG_BUCKET_RANGE_LI.len() == 256);
+const _: [(); 256] = [(); PG_ERRMSG_BUCKET_RANGE_LI.len()];
 
 /// The unscoped bucket range must end at the last template entry.
 #[cfg(feature = "errmsg-lookup")]
-const _: () = assert!(PG_ERRMSG_ANY_RANGE.1 == TPL_ENTRY_CNT);
+const _: [(); 1] = [(); (PG_ERRMSG_ANY_RANGE.1 == TPL_ENTRY_CNT) as usize];
 
 /// Resolves a primary error message to its SQLSTATE.
 ///

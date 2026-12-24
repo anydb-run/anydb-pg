@@ -4,12 +4,17 @@
 //! resulting return type OID, so a `pg_proc` snapshot never re-parses routine
 //! sources on every query.
 
+use core::mem::size_of;
+
 use ihash::hash64;
+use wsieve::WSieve;
 
 use super::*;
 
 /// Cache entry cap of the return-type memo.
 const RET_OID_CAP: usize = 1_024;
+/// Byte budget of the return-type memo (512 KiB).
+const RET_OID_BYTE_CAP: usize = 512 * 1024;
 
 /// One memoized `prorettype` resolution of a PL function body.
 pub(crate) struct RetOidEntry {
@@ -39,24 +44,40 @@ pub(crate) fn pl_ret_oid_cached<B: KvStore + Clone + 'static>(
 ) -> u32 {
   let key = (hash64(src.as_bytes()), ret_tag(ret));
   {
-    let map = tier2.ret_oid_map.borrow();
-    if let Some(entry) = map.get(&key)
+    let mut map = tier2.ret_oid_map.borrow_mut();
+    if let Some(cache) = map.as_mut()
+      && let Some(entry) = cache.get(&key)
       && entry.src == src
     {
       return entry.oid;
     }
   }
   let oid = pl_return_oid(src, ret);
+  let weight = size_of::<(u64, u8)>()
+    .saturating_add(size_of::<RetOidEntry>())
+    .saturating_add(src.len());
   let mut map = tier2.ret_oid_map.borrow_mut();
-  if map.len() >= RET_OID_CAP {
-    map.clear();
+  let cache = match map.as_mut() {
+    Some(cache) => cache,
+    None => {
+      let Ok(created) = WSieve::try_new(RET_OID_CAP, RET_OID_BYTE_CAP) else {
+        return oid;
+      };
+      map.insert(created)
+    }
+  };
+  if weight > cache.max_weight() {
+    cache.remove(&key);
+    return oid;
   }
-  map.insert(
+  let _ = cache.insert_on_evict(
     key,
     RetOidEntry {
       src: String::from(src),
       oid,
     },
+    weight,
+    |_, _, _| {},
   );
   oid
 }

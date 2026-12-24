@@ -7,7 +7,7 @@ use super::*;
 
 /// A routine statement node stays within 1.5 cache lines; the loop variants
 /// carry their statement body inline, which dominates the size.
-const _: () = assert!(size_of::<Stmt>() <= 80);
+const _: [(); 1] = [(); (size_of::<Stmt>() <= 80) as usize];
 
 thread_local! {
   static DROPPING_AST: Cell<bool> = const { Cell::new(false) };

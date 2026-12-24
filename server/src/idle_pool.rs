@@ -68,32 +68,25 @@ impl IdlePoolGroup {
   /// Marks the parked slot of `pid` aborted and wakes its owning core.
   pub fn abort_pid(&self, pid: u32) -> bool {
     let state = self.0.borrow();
-    let mut hit = false;
     for link in &state.link_li {
       if link.slots.abort_pid(pid) {
-        hit = true;
-        break;
-      }
-    }
-    if hit {
-      for link in &state.link_li {
         if let Some(wake) = &link.wake {
           wake.wake();
         }
+        return true;
       }
     }
-    hit
+    false
   }
 
-  /// Marks every parked slot of the group aborted and wakes every core.
+  /// Marks every parked slot of the group aborted and wakes every core with aborted slots.
   pub fn abort_all(&self) -> usize {
     let state = self.0.borrow();
     let mut cnt = 0_usize;
     for link in &state.link_li {
-      cnt += link.slots.abort_all();
-    }
-    if cnt > 0 {
-      for link in &state.link_li {
+      let aborted = link.slots.abort_all();
+      if aborted > 0 {
+        cnt += aborted;
         if let Some(wake) = &link.wake {
           wake.wake();
         }
@@ -109,35 +102,46 @@ impl IdlePoolGroup {
     db_id: Option<DatabaseId>,
     before: Option<Tso>,
   ) -> usize {
+    let tenant = (db_id.is_none() && before.is_none())
+      .then(|| TenantId::new(org_id.get()))
+      .flatten();
     self
       .0
       .borrow()
       .link_li
       .iter()
-      .map(|link| {
-        link
+      .map(|link| match tenant {
+        // Production listener links index parked slots by `TenantId`; synthetic
+        // test links (`wake.is_none()`) insert sessions without an index entry.
+        Some(tenant_id) if link.wake.is_some() => link.slots.count_tenant(tenant_id),
+        _ => link
           .slots
-          .count_where(|session| scope_matches(session, org_id, db_id, before))
+          .count_where(|session| scope_matches(session, org_id, db_id, before)),
       })
       .sum()
   }
 
-  /// Marks matching parked slots aborted and wakes every core.
+  /// Marks matching parked slots aborted and wakes only the cores with aborted slots.
   pub fn abort_scope(
     &self,
     org_id: OrgId,
     db_id: Option<DatabaseId>,
     before: Option<Tso>,
   ) -> usize {
+    let tenant = (db_id.is_none() && before.is_none())
+      .then(|| TenantId::new(org_id.get()))
+      .flatten();
     let state = self.0.borrow();
     let mut cnt = 0_usize;
     for link in &state.link_li {
-      cnt += link
-        .slots
-        .abort_where(|session| scope_matches(session, org_id, db_id, before));
-    }
-    if cnt > 0 {
-      for link in &state.link_li {
+      let aborted = match tenant {
+        Some(tenant_id) if link.wake.is_some() => link.slots.abort_tenant(tenant_id),
+        _ => link
+          .slots
+          .abort_where(|session| scope_matches(session, org_id, db_id, before)),
+      };
+      if aborted > 0 {
+        cnt += aborted;
         if let Some(wake) = &link.wake {
           wake.wake();
         }

@@ -251,3 +251,36 @@ fn cancel_dispatch_wakes_exactly_the_addressed_parked_pid() {
     started.elapsed()
   );
 }
+
+#[test]
+fn idle_pool_scope_count_and_abort_isolate_tenants_and_pids() {
+  let idle = IdlePoolGroup::default();
+  let org_a = OrgId::new(10);
+  let org_b = OrgId::new(20);
+  let db_1 = DatabaseId::new(1);
+  let db_2 = DatabaseId::new(2);
+  let pid_a1 = encode_pid(1, 0, 1);
+  let pid_a2 = encode_pid(1, 0, 2);
+  let pid_b1 = encode_pid(1, 0, 3);
+
+  idle.test_insert(pid_a1, org_a, db_1, Tso::new(10), CancelSecret::Mac(mac_secret(pid_a1)));
+  idle.test_insert(pid_a2, org_a, db_2, Tso::new(20), CancelSecret::Mac(mac_secret(pid_a2)));
+  idle.test_insert(pid_b1, org_b, db_1, Tso::new(10), CancelSecret::Mac(mac_secret(pid_b1)));
+
+  assert_eq!(idle.count_scope(org_a, None, None), 2);
+  assert_eq!(idle.count_scope(org_b, None, None), 1);
+  assert_eq!(idle.count_scope(org_a, Some(db_1), None), 1);
+  assert_eq!(idle.count_scope(org_a, None, Some(Tso::new(15))), 1);
+
+  assert!(idle.abort_pid(pid_a1));
+  assert!(idle.test_is_aborted(pid_a1));
+  assert!(!idle.test_is_aborted(pid_a2));
+  assert!(!idle.test_is_aborted(pid_b1));
+  assert!(!idle.abort_pid(encode_pid(1, 0, 999)));
+
+  assert_eq!(idle.abort_scope(org_a, None, None), 2);
+  assert!(idle.test_is_aborted(pid_a2));
+  assert!(!idle.test_is_aborted(pid_b1));
+  assert_eq!(idle.abort_scope(org_b, None, None), 1);
+  assert!(idle.test_is_aborted(pid_b1));
+}

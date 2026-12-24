@@ -103,7 +103,7 @@ pub enum Error {
   State(&'static str),
 }
 
-const _: () = assert!(size_of::<Error>() <= 96);
+const _: [(); 1] = [(); (size_of::<Error>() <= 96) as usize];
 
 impl Error {
   /// Standard I/O kind a caller can branch on.

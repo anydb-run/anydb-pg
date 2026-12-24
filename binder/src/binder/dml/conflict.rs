@@ -11,7 +11,7 @@ use anydb_pg_parser::{
   Stmt, parse,
 };
 use anydb_plan::{
-  Error, Result,
+  CorruptIndexMetaError, Error, Result,
   catalog::{CatalogView, TableSnapshot},
   conflict_constraint,
   ir::{ConflictAction, OnConflictPlan},
@@ -365,10 +365,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         if arbiter_pred_li.is_empty() {
           continue;
         }
-        let Some(idx_conjunct_li) = cached_pred_conjunct_li(table, index.index_id, pred_byte_li)
-        else {
-          continue;
-        };
+        let idx_conjunct_li = cached_pred_conjunct_li(table, index, pred_byte_li)?;
         if idx_conjunct_li.is_empty()
           || !idx_conjunct_li
             .iter()
@@ -384,9 +381,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         continue;
       }
       if has_expr && let Some(raw) = &index.expr_raw {
-        let Some(canonical_li) = cached_index_expr_li(table, index, raw) else {
-          continue;
-        };
+        let canonical_li = cached_index_expr_li(table, index, raw)?;
         let idx_elem_li: Vec<(&str, &str, &str)> =
           canonical_li.iter().map(|s| split_elem(s)).collect();
         let all_idx_matched = idx_elem_li
@@ -456,28 +451,35 @@ fn pred_cache_key(table: &TableSnapshot, index_id: IndexId, is_expr: bool) -> Pr
   )
 }
 
+fn corrupt_index_meta(index: &IndexMeta, reason: impl Into<Box<str>>) -> Error {
+  Error::CorruptIndexMeta(Box::new(CorruptIndexMetaError {
+    index: Box::from(index.name.as_str()),
+    reason: reason.into(),
+  }))
+}
+
 fn cached_pred_conjunct_li(
   table: &TableSnapshot,
-  index_id: IndexId,
+  index: &IndexMeta,
   pred_raw: &[u8],
-) -> Option<Rc<[String]>> {
-  let key = pred_cache_key(table, index_id, false);
+) -> Result<Rc<[String]>> {
+  let key = pred_cache_key(table, index.index_id, false);
   PRED_CACHE.with(|cache| {
     {
       let cache = cache.borrow();
       if let Some((raw, conjunct_li)) = cache.get(&key)
         && raw == pred_raw
       {
-        return Some(Rc::clone(conjunct_li));
+        return Ok(Rc::clone(conjunct_li));
       }
     }
-    let conjunct_li = parse_pred_conjunct_li(table, pred_raw)?;
+    let conjunct_li = parse_pred_conjunct_li(table, index, pred_raw)?;
     let mut cache = cache.borrow_mut();
     if cache.len() >= PRED_CACHE_LIMIT {
       cache.clear();
     }
     cache.insert(key, (pred_raw.to_vec(), Rc::clone(&conjunct_li)));
-    Some(conjunct_li)
+    Ok(conjunct_li)
   })
 }
 
@@ -485,7 +487,7 @@ fn cached_index_expr_li(
   table: &TableSnapshot,
   index: &IndexMeta,
   expr_raw: &[u8],
-) -> Option<Rc<[String]>> {
+) -> Result<Rc<[String]>> {
   let key = pred_cache_key(table, index.index_id, true);
   PRED_CACHE.with(|cache| {
     {
@@ -493,7 +495,7 @@ fn cached_index_expr_li(
       if let Some((raw, expr_li)) = cache.get(&key)
         && raw == expr_raw
       {
-        return Some(Rc::clone(expr_li));
+        return Ok(Rc::clone(expr_li));
       }
     }
     let expr_li: Rc<[String]> = canonical_index_expr_li(table, index, expr_raw)?.into();
@@ -502,13 +504,17 @@ fn cached_index_expr_li(
       cache.clear();
     }
     cache.insert(key, (expr_raw.to_vec(), Rc::clone(&expr_li)));
-    Some(expr_li)
+    Ok(expr_li)
   })
 }
 
-fn decode_binary_expr_sql(table: &TableSnapshot, raw: &[u8]) -> Option<String> {
+fn decode_binary_expr_sql(
+  table: &TableSnapshot,
+  index: &IndexMeta,
+  raw: &[u8],
+) -> Result<Option<String>> {
   if !raw.starts_with(&EXPR_MAGIC.to_le_bytes()) {
-    return None;
+    return Ok(None);
   }
   let slot_col_li = table
     .meta
@@ -517,57 +523,82 @@ fn decode_binary_expr_sql(table: &TableSnapshot, raw: &[u8]) -> Option<String> {
     .filter(|col| !col.dropped)
     .map(|col| col.col_id)
     .collect();
-  let plan = compile_expr(raw, slot_col_li).ok()?;
-  deparse_expr(&plan, |col_id| {
+  let plan = compile_expr(raw, slot_col_li)
+    .map_err(|err| corrupt_index_meta(index, format!("binary expression compile failed: {err}")))?;
+  let sql = deparse_expr(&plan, |col_id| {
     table
       .col_by_id(col_id)
       .map(|col| String::from(col.name.as_str()))
   })
-  .ok()
+  .map_err(|err| corrupt_index_meta(index, format!("binary expression deparse failed: {err}")))?;
+  Ok(Some(sql))
 }
 
 fn canonical_index_expr_li(
   table: &TableSnapshot,
   index: &IndexMeta,
   raw: &[u8],
-) -> Option<Vec<String>> {
-  if let Some(sql) = decode_binary_expr_sql(table, raw) {
+) -> Result<Vec<String>> {
+  if let Some(sql) = decode_binary_expr_sql(table, index, raw)? {
     let query = format!("SELECT {sql}");
-    let parsed = parse(&query).ok()?;
-    let &stmt_id = parsed.stmt_li.first()?;
+    let parsed = parse(&query)
+      .map_err(|err| corrupt_index_meta(index, format!("index expression parse failed: {err}")))?;
+    let &stmt_id = parsed
+      .stmt_li
+      .first()
+      .ok_or_else(|| corrupt_index_meta(index, "empty parsed index expression"))?;
     let Stmt::Select(sel) = parsed.arena.stmt(stmt_id) else {
-      return None;
+      return Err(corrupt_index_meta(index, "index expression did not parse as SELECT"));
     };
     let Node::SetExpr(SetExpr::Select(core)) = parsed.arena.node(sel.body) else {
-      return None;
+      return Err(corrupt_index_meta(index, "index expression missing SELECT core"));
     };
-    let &target_id = parsed.arena.list_slice(core.target_li).first()?;
+    let &target_id = parsed
+      .arena
+      .list_slice(core.target_li)
+      .first()
+      .ok_or_else(|| corrupt_index_meta(index, "index expression missing target item"))?;
     let Node::Target(target) = parsed.arena.node(target_id) else {
-      return None;
+      return Err(corrupt_index_meta(index, "index expression missing target node"));
     };
     let expr_key = canonical_index_expr(&parsed.arena, target.expr);
     let (coll, opclass) = index.key_attr_li.first().map_or(("", ""), |attr| {
       (attr.collation.as_str(), attr.opclass.as_str())
     });
-    return Some(vec![format!("{expr_key}\x1f{coll}\x1f{opclass}")]);
+    return Ok(vec![format!("{expr_key}\x1f{coll}\x1f{opclass}")]);
   }
-  let raw_str = from_utf8(raw).ok()?;
-  Some(raw_str.split('\0').map(String::from).collect())
+  let raw_str = from_utf8(raw)
+    .map_err(|err| corrupt_index_meta(index, format!("non-UTF-8 index expression: {err}")))?;
+  Ok(raw_str.split('\0').map(String::from).collect())
 }
 
-fn parse_pred_conjunct_li(table: &TableSnapshot, pred_raw: &[u8]) -> Option<Rc<[String]>> {
-  let pred_sql = match decode_binary_expr_sql(table, pred_raw) {
+fn parse_pred_conjunct_li(
+  table: &TableSnapshot,
+  index: &IndexMeta,
+  pred_raw: &[u8],
+) -> Result<Rc<[String]>> {
+  let pred_sql = match decode_binary_expr_sql(table, index, pred_raw)? {
     Some(sql) => format!("SELECT 1 WHERE {sql}"),
-    None => format!("SELECT 1 WHERE {}", String::from_utf8_lossy(pred_raw)),
+    None => {
+      let pred_text = from_utf8(pred_raw)
+        .map_err(|err| corrupt_index_meta(index, format!("non-UTF-8 partial predicate: {err}")))?;
+      format!("SELECT 1 WHERE {pred_text}")
+    }
   };
-  let parsed = parse(&pred_sql).ok()?;
-  let &stmt_id = parsed.stmt_li.first()?;
+  let parsed = parse(&pred_sql)
+    .map_err(|err| corrupt_index_meta(index, format!("partial predicate parse failed: {err}")))?;
+  let &stmt_id = parsed
+    .stmt_li
+    .first()
+    .ok_or_else(|| corrupt_index_meta(index, "empty parsed partial predicate"))?;
   let Stmt::Select(sel) = parsed.arena.stmt(stmt_id) else {
-    return None;
+    return Err(corrupt_index_meta(index, "partial predicate did not parse as SELECT"));
   };
   let Node::SetExpr(SetExpr::Select(core)) = parsed.arena.node(sel.body) else {
-    return None;
+    return Err(corrupt_index_meta(index, "partial predicate missing SELECT core"));
   };
-  let pred_expr = core.where_clause?;
-  Some(canonical_pred_conjunct_li(&parsed.arena, pred_expr).into())
+  let pred_expr = core
+    .where_clause
+    .ok_or_else(|| corrupt_index_meta(index, "partial predicate missing WHERE clause"))?;
+  Ok(canonical_pred_conjunct_li(&parsed.arena, pred_expr).into())
 }

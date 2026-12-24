@@ -647,4 +647,4 @@ use self::{
 };
 
 /// A scan state stays within one cache line.
-const _: () = assert!(size_of::<State>() <= 48);
+const _: [(); 1] = [(); (size_of::<State>() <= 48) as usize];

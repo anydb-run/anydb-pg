@@ -36,7 +36,7 @@ use crate::TransactionStatus;
 /// stops the payload from inflating each enclosing async state machine.
 pub type PgResult<T> = StdResult<T, Box<PgDiag>>;
 
-const _: () = assert!(size_of::<PgResult<()>>() == size_of::<usize>());
+const _: [(); size_of::<usize>()] = [(); size_of::<PgResult<()>>()];
 
 /// Builds one boxed PostgreSQL diagnostic.
 #[inline]

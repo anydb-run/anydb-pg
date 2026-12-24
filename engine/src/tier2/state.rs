@@ -422,7 +422,7 @@ impl<B: KvStore + Clone + 'static> Default for Tier2Catalog<B> {
     Self {
       session_map: RefCell::new(HashMap::default()),
       func_map: RoutineView::default(),
-      ret_oid_map: RefCell::new(HashMap::default()),
+      ret_oid_map: RefCell::new(None),
       trigger_map: RefCell::new(HashMap::default()),
       policy_map: RefCell::new(HashMap::default()),
       policy_id_map: RefCell::new(ObjectIdMap::default()),

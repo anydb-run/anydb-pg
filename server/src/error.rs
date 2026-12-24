@@ -98,7 +98,7 @@ impl From<NetError> for Error {
 }
 
 /// A session failure stays within one cache line.
-const _: () = assert!(size_of::<Error>() <= 48);
+const _: [(); 1] = [(); (size_of::<Error>() <= 48) as usize];
 
 impl Error {
   /// Maps a server-local failure to a wire diagnostic.

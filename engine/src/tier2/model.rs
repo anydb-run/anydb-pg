@@ -351,7 +351,7 @@ pub(crate) type GinKey = (u64, u64);
 /// `(org, database, object name)` key of one Tier-2 object.
 pub(crate) type ScopeKey = (OrgId, DatabaseId, String);
 /// Memoized `pg_proc.prorettype` entries keyed by `(body digest, return shape)`.
-pub(crate) type RetOidMap = HashMap<(u64, u8), RetOidEntry>;
+pub(crate) type RetOidMap = Option<wsieve::WSieve<(u64, u8), RetOidEntry>>;
 /// Catalog object identifiers keyed by `(table_id, lower_name)`.
 pub(crate) type ObjectIdMap = HashMap<(u64, String), u64>;
 /// Declarative partition schemes keyed by `(org_id, db_id, parent_table_id)`.

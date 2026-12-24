@@ -739,7 +739,7 @@ pub enum StmtOptionValue<'a> {
 }
 
 /// A statement node is pointer-sized plus its tag.
-const _: () = assert!(size_of::<Stmt<'static>>() <= 48);
+const _: [(); 1] = [(); (size_of::<Stmt<'static>>() <= 48) as usize];
 
 /// Table lock mode of a `LOCK TABLE` statement.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

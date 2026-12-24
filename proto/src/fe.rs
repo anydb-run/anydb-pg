@@ -348,7 +348,7 @@ pub enum FeMessage<'a> {
 }
 
 /// A decoded frame stays pointer-sized plus its tag.
-const _: () = assert!(size_of::<FeMessage<'static>>() <= 48);
+const _: [(); 1] = [(); (size_of::<FeMessage<'static>>() <= 48) as usize];
 
 impl<'a, 'b> PartialEq<FeMessage<'b>> for FeMessage<'a> {
   fn eq(&self, other: &FeMessage<'b>) -> bool {

@@ -530,7 +530,7 @@ pub enum BeMessage<'a> {
 
 /// The cold `ErrorResponse` payload is boxed, so the hot variants are not
 /// inflated by it.
-const _: () = assert!(size_of::<BeMessage<'static>>() <= 40);
+const _: [(); 1] = [(); (size_of::<BeMessage<'static>>() <= 40) as usize];
 
 impl<'a> BeMessage<'a> {
   /// Decodes one message from the front of `input`.

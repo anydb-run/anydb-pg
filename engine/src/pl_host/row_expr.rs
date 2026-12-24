@@ -1,6 +1,6 @@
 //! Row-expression evaluation and typed host operations.
 
-use core::cell::RefCell;
+use core::{cell::RefCell, mem::size_of};
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SqlArray, SqlType, TimeoutBudget};
@@ -19,7 +19,8 @@ use anydb_trigger::RowImage;
 use byte_wild::Fold;
 use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
-use ihash::{HashMap, HashMapExt, hash64};
+use ihash::{HashMap, hash64};
+use wsieve::WSieve;
 
 use super::{EmbedRoutineHost, SqlUdfEval, SqlUdfReq, UdfHook};
 use crate::{
@@ -38,6 +39,8 @@ type BoundRowExpr = (Rc<CachedRowExpr>, Vec<OwnedDatum>, SlotValue);
 
 /// Cache entry cap of the per-host row-expression bind cache.
 const ROW_EXPR_CACHE_CAP: usize = 256;
+/// Byte budget of the per-host row-expression bind cache (2 MiB).
+const ROW_EXPR_CACHE_BYTE_CAP: usize = 2 * 1024 * 1024;
 
 /// Image selector of one cached alias: `IMG_OLD` mounts `OLD`, `IMG_NEW` mounts `NEW`.
 const IMG_OLD: u8 = 0;
@@ -48,6 +51,8 @@ const RETRY_SHAPE: u8 = 4;
 
 /// Cache key of one row expression: table, expression hash and image shape.
 type RowExprKey = (u64, u64, u8);
+/// Bounded SIEVE cache storing compiled row-expression plans.
+type RowExprBindCache = WSieve<RowExprKey, Rc<CachedRowExpr>>;
 
 /// One row expression bound once per host and reused for every row.
 ///
@@ -112,7 +117,7 @@ pub(crate) struct EmbedRowEval<B: KvStore + Clone + 'static> {
   sys_host: Rc<PgHost<B>>,
   now_micro: i64,
   /// Row expressions bound once per host, keyed by table, digest and shape.
-  bind_cache: RefCell<HashMap<RowExprKey, Rc<CachedRowExpr>>>,
+  bind_cache: RefCell<Option<RowExprBindCache>>,
 }
 
 impl<B: KvStore + Clone + 'static> EmbedRowEval<B> {
@@ -173,7 +178,7 @@ impl<B: KvStore + Clone + 'static> EmbedRowEval<B> {
       role_ctx,
       sys_host,
       now_micro: req.now_micro,
-      bind_cache: RefCell::new(HashMap::new()),
+      bind_cache: RefCell::new(None),
     }
   }
 
@@ -324,8 +329,9 @@ impl<B: KvStore + Clone + 'static> EmbedRowEval<B> {
   /// Returns the cached binding of `(table, expr, shape)` when resident.
   fn cached_expr(&self, meta: &TableMeta, expr_sql: &str, shape: u8) -> Option<Rc<CachedRowExpr>> {
     let key = (meta.table_id.get(), hash64(expr_sql.as_bytes()), shape);
-    let cache = self.bind_cache.borrow();
+    let mut cache = self.bind_cache.borrow_mut();
     cache
+      .as_mut()?
       .get(&key)
       .filter(|entry| entry.expr_sql == expr_sql)
       .cloned()
@@ -341,17 +347,40 @@ impl<B: KvStore + Clone + 'static> EmbedRowEval<B> {
     alias_li: Vec<(u8, Vec<usize>)>,
   ) -> PlResult<Rc<CachedRowExpr>> {
     let plan = Rc::new(self.bind(&sql)?);
+    let alias_bytes: usize = alias_li
+      .iter()
+      .map(|(_, pos_li)| {
+        size_of::<(u8, Vec<usize>)>()
+          .saturating_add(pos_li.len().saturating_mul(size_of::<usize>()))
+      })
+      .sum();
+    let weight = size_of::<RowExprKey>()
+      .saturating_add(size_of::<Rc<CachedRowExpr>>())
+      .saturating_add(size_of::<CachedRowExpr>())
+      .saturating_add(expr_sql.len())
+      .saturating_add(plan.node_li.len().saturating_mul(size_of::<PlanNode>()))
+      .saturating_add(alias_bytes);
     let entry = Rc::new(CachedRowExpr {
       expr_sql: String::from(expr_sql),
       alias_li,
       plan,
     });
     let key = (meta.table_id.get(), hash64(expr_sql.as_bytes()), shape);
-    let mut cache = self.bind_cache.borrow_mut();
-    if cache.len() >= ROW_EXPR_CACHE_CAP {
-      cache.clear();
+    let mut slot = self.bind_cache.borrow_mut();
+    let cache = match slot.as_mut() {
+      Some(cache) => cache,
+      None => {
+        let Ok(created) = WSieve::try_new(ROW_EXPR_CACHE_CAP, ROW_EXPR_CACHE_BYTE_CAP) else {
+          return Ok(entry);
+        };
+        slot.insert(created)
+      }
+    };
+    if weight > cache.max_weight() {
+      cache.remove(&key);
+      return Ok(entry);
     }
-    cache.insert(key, Rc::clone(&entry));
+    let _ = cache.insert_on_evict(key, Rc::clone(&entry), weight, |_, _, _| {});
     Ok(entry)
   }
 

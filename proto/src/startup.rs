@@ -41,7 +41,7 @@ struct StartupHead {
   code: U32,
 }
 
-const _: () = assert!(size_of::<StartupHead>() == 8);
+const _: [(); 8] = [(); size_of::<StartupHead>()];
 
 /// Fixed big-endian `CancelRequest` prefix before the variable secret.
 #[repr(C)]
@@ -52,7 +52,7 @@ struct CancelFixed {
   pid: I32,
 }
 
-const _: () = assert!(size_of::<CancelFixed>() == CANCEL_FIXED_LEN);
+const _: [(); CANCEL_FIXED_LEN] = [(); size_of::<CancelFixed>()];
 
 /// Reserved major version PostgreSQL uses to reject invalid request codes.
 const RESERVED_INVALID_MAJOR: u16 = 1_234;
