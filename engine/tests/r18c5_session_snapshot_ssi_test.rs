@@ -14,11 +14,14 @@ use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{Catalog, CatalogInvalidation, LockWake, MeshLockWake};
 use anydb_cdc::{CdcChangeBatch, PipelineCfg};
 use anydb_mock_kv::spi::MockKvCluster;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use anydb_pg_engine::run_topology_unpinned_with_boot as run_test_topology;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+use anydb_pg_engine::run_topology_with_boot as run_test_topology;
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, EngineCtx, Result as RuntimeResult, TopologyRuntime,
   auth::auth_lookup,
   cdc_feed::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
-  run_topology_with_boot,
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_plugin_core::PluginSet;
@@ -362,7 +365,7 @@ fn multicore_workers_publish_and_reuse_snapshot_lease() -> TestResult {
   let (w1_done_tx, w1_done_rx) = mpmc::bounded_async::<Result<(), String>>(1);
   let (w2_done_tx, w2_done_rx) = mpmc::bounded_async::<Result<(), String>>(1);
 
-  let _boot_li = run_topology_with_boot::<SharedMockClient, SharedCdcFeed, _, _, _, _>(
+  let _boot_li = run_test_topology::<SharedMockClient, SharedCdcFeed, _, _, _, _>(
     cfg,
     TopologyRuntime {
       plugin_set: &plugin_set,

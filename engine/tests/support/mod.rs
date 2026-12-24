@@ -68,7 +68,7 @@ pub fn mock_engine(cfg: &AnyDbConfig) -> Result<MockEngine> {
 ///
 /// Returns a configuration, topology, catalog, plugin or watcher failure.
 pub async fn new_instance(cfg: AnyDbConfig) -> Result<MockInstance> {
-  boot(AnyDbInstance::builder(cfg)).await
+  boot(AnyDbBuilder::new(cfg)).await
 }
 
 /// Boots a configured builder over a fresh simulator cluster.

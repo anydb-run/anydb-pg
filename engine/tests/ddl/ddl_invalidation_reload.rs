@@ -58,7 +58,7 @@ fn database_invalidation_keeps_resident_view_until_atomic_reload() -> TestResult
       .await
       .map_err(|e| e.to_string())?;
     let auth =
-      PgOrgAuth::new(Rc::clone(&engine), 0, Some("ddl_inv_res")).map_err(|e| e.to_string())?;
+      PgOrgAuth::new(Rc::clone(&engine), Some("ddl_inv_res"));
     let admin_id = login(&auth, "ddl_inv_res", "admin", "app_db").await?;
     let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id);
 
@@ -138,7 +138,7 @@ fn ddl_owner_and_grant_survive_database_eviction() -> TestResult {
       .await
       .map_err(|e| e.to_string())?;
     let auth =
-      PgOrgAuth::new(Rc::clone(&engine), 0, Some("ddl_inv_t")).map_err(|e| e.to_string())?;
+      PgOrgAuth::new(Rc::clone(&engine), Some("ddl_inv_t"));
     let admin_id = login(&auth, "ddl_inv_t", "admin", "app_db").await?;
     let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id);
 
@@ -217,7 +217,7 @@ async fn seed_engine(
     .seed(org_name, "app_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|e| e.to_string())?;
-  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name)).map_err(|e| e.to_string())?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), Some(org_name));
   let identity = login(&auth, org_name, "admin", "app_db").await?;
   let admin = EmbedSqlSession::new(Rc::clone(&engine), identity);
   Ok((engine, OrgId::new(org.tenant_id), db.db_id, auth, admin))
@@ -564,7 +564,7 @@ fn reload_refreshes_the_database_scoped_role_default() -> TestResult {
         .map_err(|e| e.to_string())?,
     );
     let peer_auth =
-      PgOrgAuth::new(Rc::clone(&peer), 0, Some("ddl_inv_role")).map_err(|e| e.to_string())?;
+      PgOrgAuth::new(Rc::clone(&peer), Some("ddl_inv_role"));
     let peer_identity = login(&peer_auth, "ddl_inv_role", "admin", "app_db").await?;
     let mut peer_admin = EmbedSqlSession::new(Rc::clone(&peer), peer_identity);
     exec_all(

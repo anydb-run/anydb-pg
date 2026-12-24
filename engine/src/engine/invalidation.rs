@@ -14,7 +14,7 @@ use anydb_rel_sys::PrincipalRow;
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{RelRow, SpiRowCodec, StaticTable};
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{EngineId, RowCodec, RowRef, RowScratch};
+use anydb_spi_type::{EngineId, RowCodec, RowScratch};
 
 use super::{DEFAULT_SCHEMA_ID, EngineCtx};
 
@@ -64,14 +64,7 @@ fn decode_principal_revokes(raw: &[u8]) -> bool {
   let Ok(decoded) = SpiRowCodec.decode_row(PrincipalRow::SCHEMA.col_li, raw, &[], &mut scratch) else {
     return true;
   };
-  let mut col_id_li = Vec::with_capacity(decoded.len());
-  let mut datum_li = Vec::with_capacity(decoded.len());
-  for (col_id, datum) in decoded.iter() {
-    col_id_li.push(col_id);
-    datum_li.push(datum);
-  }
-  let row_ref = RowRef::new(&col_id_li, &datum_li);
-  PrincipalRow::decode(&row_ref).map_or(true, |row| row.disabled || row.frozen)
+  PrincipalRow::decode(&decoded).map_or(true, |row| row.disabled || row.frozen)
 }
 
 #[must_use]

@@ -43,7 +43,7 @@ async fn build() -> Result<Fixture, String> {
     .await
     .map_err(|e| e.to_string())?;
   let auth =
-    PgOrgAuth::new(Rc::clone(&engine), 0, Some("review07f3e2")).map_err(|e| e.to_string())?;
+    PgOrgAuth::new(Rc::clone(&engine), Some("review07f3e2"));
   let admin_id = login(&auth, "review07f3e2", "admin", "main_db").await?;
   Ok(Fixture {
     engine: Rc::clone(&engine),

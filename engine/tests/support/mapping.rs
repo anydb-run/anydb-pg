@@ -54,10 +54,15 @@ pub(super) async fn raw_put_li(
 ) -> Result<(), Box<dyn error::Error>> {
   let store = cluster.scoped(codec.clone());
   let mut txn = store.begin(None).await?;
+  let mut fence_li = Vec::new();
   for (key, value) in pair_li {
+    let fence = store.shard_fence(&key)?;
+    if !fence_li.contains(&fence) {
+      fence_li.push(fence);
+    }
     txn.put(key, value)?;
   }
-  txn.commit(None).await?;
+  txn.commit(&fence_li, None).await?;
   Ok(())
 }
 
@@ -68,9 +73,14 @@ pub(super) async fn raw_delete_li(
 ) -> Result<(), Box<dyn error::Error>> {
   let store = cluster.scoped(codec.clone());
   let mut txn = store.begin(None).await?;
+  let mut fence_li = Vec::new();
   for key in key_li {
+    let fence = store.shard_fence(key)?;
+    if !fence_li.contains(&fence) {
+      fence_li.push(fence);
+    }
     txn.delete(key.clone())?;
   }
-  txn.commit(None).await?;
+  txn.commit(&fence_li, None).await?;
   Ok(())
 }

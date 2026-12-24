@@ -221,7 +221,9 @@ impl<B: KvStore + Clone + 'static> MarkerSyncCx<'_, B> {
       budget,
     } = *self;
     let marker_key = encode_marker_key(usage.org_id.get(), usage.db_id.get(), key, handle);
-    let deadline = budget.effective_deadline_ms(Instant::now());
+    let deadline = budget
+      .effective_deadline_ms(Instant::now())
+      .map_err(|err| Box::new(err.to_diag()))?;
     for attempt in 0..MARKER_RETRY_MAX {
       let txn = engine
         .backend
@@ -385,8 +387,11 @@ async fn read_key_in_txn<T: KvTxn>(
   key: &[u8],
   budget: TimeoutBudget,
 ) -> PgResult<Option<Vec<u8>>> {
+  let deadline = budget
+    .effective_deadline_ms(Instant::now())
+    .map_err(|err| Box::new(err.to_diag()))?;
   txn
-    .get(key, budget.effective_deadline_ms(Instant::now()))
+    .get(key, deadline)
     .await
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
 }

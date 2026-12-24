@@ -36,7 +36,7 @@ use crate::{
   cdc_feed::{
     BackgroundCdcFeed, CdcFeedSpi, CdcOpen, RuntimeCdcFeed, delete_gc_barrier, set_gc_barrier,
   },
-  engine::{DEFAULT_SCHEMA_ID, OrgCatalog, PendingKvStore, PublicationEntry},
+  engine::{DEFAULT_SCHEMA_ID, OrgCatalog, PublicationEntry},
   sql::ddl::storage::{decode_truncate_marker, truncate_marker_key},
 };
 
@@ -64,7 +64,7 @@ async fn backend_tso<B: KvStore + Clone + 'static>(backend: &B) -> Result<u64> {
 ///
 /// Safe-point barriers live in the shared runtime `SafePointSet` so every
 /// replication slot pins its watermark without a remote PD sidecar.
-pub struct EmbedReplBackend<B: KvStore = PendingKvStore, S: CdcFeedSpi = BackgroundCdcFeed> {
+pub struct EmbedReplBackend<B: KvStore, S: CdcFeedSpi = BackgroundCdcFeed> {
   backend: B,
   keyspace: KeyspaceCodec,
   catalog: Rc<Catalog<B>>,
@@ -136,7 +136,7 @@ pub(crate) async fn scan_repl_slot_li<B: KvStore + Clone + 'static>(
 }
 
 /// Read-only view of the logical replication slots of one org and database.
-pub struct EmbedReplSlotView<B: KvStore + Clone + 'static = PendingKvStore> {
+pub struct EmbedReplSlotView<B: KvStore + Clone + 'static> {
   backend: B,
   org_id: u64,
   db_id: u64,

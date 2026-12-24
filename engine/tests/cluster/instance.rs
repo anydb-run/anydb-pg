@@ -276,15 +276,22 @@ fn n_plus_one_pinned_topology_boots_and_reaches_every_core() -> TestResult {
 
 #[test]
 fn hio_run_each_smoke() -> TestResult {
+  #[cfg(target_os = "macos")]
+  use hio::rt::run_each_unpinned_with;
+  #[cfg(not(target_os = "macos"))]
   use hio::topo::Placement;
   let (tx, rx) = mpmc::bounded_async::<usize>(3);
-  let out = hio::run_each(3, Placement::Auto, |ctx| {
+  let body = |ctx: hio::CoreCtx| {
     let tx = &tx;
     async move {
       let sent = tx.send(ctx.core_idx).await.is_ok();
       (ctx.core_idx, sent)
     }
-  })?;
+  };
+  #[cfg(target_os = "macos")]
+  let out = run_each_unpinned_with(3, |_, _, b| b, body)?;
+  #[cfg(not(target_os = "macos"))]
+  let out = hio::run_each(3, Placement::Auto, body)?;
   assert_eq!(out, vec![(0, true), (1, true), (2, true)]);
   let mut got = Vec::new();
   while let Ok(v) = rx.try_recv() {
@@ -297,12 +304,15 @@ fn hio_run_each_smoke() -> TestResult {
 #[test]
 fn broadcast_invalidation_wakes_every_worker_gate() -> TestResult {
   use anydb_base::Tso;
-  use hio::{
-    rt::tuning::{CORE_NOTIFIED, CORE_SLEEPING, CoreState},
-    run_each,
-    topo::Placement,
-  };
+  #[cfg(target_os = "macos")]
+  use hio::rt::run_each_unpinned_with;
+  #[cfg(not(target_os = "macos"))]
+  use hio::{run_each, topo::Placement};
+  use hio::rt::tuning::{CORE_NOTIFIED, CORE_SLEEPING, CoreState};
 
+  #[cfg(target_os = "macos")]
+  let wake_li = run_each_unpinned_with(3, |_, _, b| b, |ctx| async move { ctx.local_wake() })?;
+  #[cfg(not(target_os = "macos"))]
   let wake_li = run_each(3, Placement::Auto, |ctx| async move { ctx.local_wake() })?;
   let state_li = [CoreState::new(), CoreState::new(), CoreState::new()];
   for state in &state_li {

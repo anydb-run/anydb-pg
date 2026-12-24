@@ -631,12 +631,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     }
     let backend = self.engine.catalog.kv.backend();
     let guard_refs: Vec<&[u8]> = guard_li.iter().map(|(key, _)| key.as_slice()).collect();
+    let deadline = budget
+      .effective_deadline_ms(Instant::now())
+      .map_err(|err| Box::new(err.to_diag()))?;
     let raw_li = backend
-      .batch_get(
-        &guard_refs,
-        None,
-        budget.effective_deadline_ms(Instant::now()),
-      )
+      .batch_get(&guard_refs, None, deadline)
       .await
       .map_err(kv_diag)?;
     if raw_li.iter().any(Option::is_none) {
@@ -684,12 +683,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     if !late_li.is_empty() {
       let backend = self.engine.catalog.kv.backend();
       let late_refs: Vec<&[u8]> = late_li.iter().map(Vec::as_slice).collect();
+      let deadline = budget
+        .effective_deadline_ms(Instant::now())
+        .map_err(|err| Box::new(err.to_diag()))?;
       let raw_li = backend
-        .batch_get(
-          &late_refs,
-          None,
-          budget.effective_deadline_ms(Instant::now()),
-        )
+        .batch_get(&late_refs, None, deadline)
         .await
         .map_err(kv_diag)?;
       if raw_li.iter().any(Option::is_none) {

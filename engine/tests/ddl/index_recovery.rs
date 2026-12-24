@@ -20,11 +20,14 @@ use anydb_ddl::{
   SafePointReq, load_table, table_lock_key,
 };
 use anydb_mock_kv::spi::MockKvCluster;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use anydb_pg_engine::run_topology_unpinned_with_boot as run_test_topology;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+use anydb_pg_engine::run_topology_with_boot as run_test_topology;
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, EngineCtx, TopologyRuntime,
   auth::auth_lookup,
   cdc_feed::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
-  run_topology_with_boot,
 };
 use anydb_plugin_core::PluginSet;
 use anydb_spi_kv::{KeyRange, KvStore};
@@ -79,6 +82,7 @@ enum Phase {
   Published,
 }
 
+#[derive(Clone)]
 struct Ctx {
   engine: Rc<EngineCtx<ProbeStore>>,
   cluster: MockKvCluster,
@@ -366,7 +370,11 @@ async fn interrupt_phase(phase: Phase) -> Result<Ctx, Box<dyn error::Error>> {
       Err(err) => Err(err.to_string()),
     });
   })?;
-  wait_phase(&ctx, phase, &mut done_rx).await?;
+  let wait_ctx = ctx.clone();
+  // Run the observer as a local task so `yield_now()` alternates FIFO turns
+  // with the spawned index build inside `drive_budget_entered`.
+  hio::try_spawn_local(async move { wait_phase(&wait_ctx, phase, &mut done_rx).await })?
+    .await??;
   task.abort();
   for _ in 0..16 {
     yield_now().await;
@@ -496,7 +504,7 @@ fn multi_core_topology_takes_over_published_index_job() -> TestResult {
     };
     let (_close, stop) = mpmc::null_async();
     let (_src_tx, src_rx) = mpmc::bounded_async::<CatalogInvalidation>(8);
-    let boot_li = run_topology_with_boot::<SharedMockClient, IdleCdcFeed, _, _, _, _>(
+    let boot_li = run_test_topology::<SharedMockClient, IdleCdcFeed, _, _, _, _>(
       cfg, runtime, &stop, &src_rx, worker,
     )?;
     assert_eq!(boot_li.len(), 2);

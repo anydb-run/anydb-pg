@@ -11,7 +11,7 @@ use anydb_spi_kv::KvStore;
 use anydb_pg_sysview::{SequenceState, SetvalRequest};
 use crate::{Error, Result};
 
-use super::{OrgCatalog, PendingKvStore, SequenceEntry, auto_id_key_for_column};
+use super::{OrgCatalog, SequenceEntry, auto_id_key_for_column};
 use crate::catalog_store;
 
 /// Namespace and identifier of one sequence lookup.
@@ -52,7 +52,7 @@ impl Drop for SequenceEvalGuard {
 /// The struct owns only `Rc` clones so a system-function host can reserve a
 /// value from an async callback without borrowing the whole engine.
 #[derive(Clone)]
-pub(crate) struct SequenceRuntime<B: KvStore + Clone + 'static = PendingKvStore> {
+pub(crate) struct SequenceRuntime<B: KvStore + Clone + 'static> {
   auto_id: Rc<AutoIdCache<B>>,
   catalog: Rc<Catalog<B>>,
   dir: Rc<RefCell<OrgCatalog>>,

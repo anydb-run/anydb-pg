@@ -587,9 +587,14 @@ async fn parked_connection_answers_a_bare_sync_in_place() {
     assert_eq!(expect_ready(&mut client).await, b'I');
     sleep(Duration::from_millis(40)).await;
     assert!(open_cnt.get() > open_before);
-    let mut meta_li = Vec::new();
-    idle.meta_li(&mut meta_li);
-    let admitted = meta_li.first().expect("parked again").admitted;
+    let mut admitted_li = Vec::new();
+    idle.for_each(|session| {
+      admitted_li.push(SpiTso::from_part(
+        session.admitted.physical_ms(),
+        (session.admitted.get() & 0x3_ffff) as u32,
+      ));
+    });
+    let admitted = admitted_li.first().copied().expect("parked again");
     assert_eq!(admitted, SpiTso::from_part(0, 1));
     client_stop.trigger();
   };

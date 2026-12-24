@@ -36,7 +36,7 @@ async fn setup(
     .await
     .map_err(|e| e.to_string())?;
   let org_auth =
-    PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name)).map_err(|e| e.to_string())?;
+    PgOrgAuth::new(Rc::clone(&engine), Some(org_name));
   let admin = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
   Ok((engine, admin, org_auth))
 }

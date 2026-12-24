@@ -29,14 +29,14 @@ use txn::TriggerCfg;
 pub(crate) type InboundUsageMeter = Rc<dyn Fn(OrgId, DatabaseId, u64, RawUsageDelta)>;
 
 /// Storage binding of one inbound replication sink.
-pub struct InboundSinkStorage<B: KvStore + Clone + 'static = PendingKvStore> {
+pub struct InboundSinkStorage<B: KvStore + Clone + 'static> {
   /// Storage backend of the target database.
   pub backend: B,
 }
 
 /// Applies replicated changes from a remote publisher straight into local
 /// [`TableStore`] with `txn_source = REPL_INBOUND_SOURCE` for loop avoidance.
-pub struct EmbedInboundSink<B: KvStore + Clone + 'static = PendingKvStore> {
+pub struct EmbedInboundSink<B: KvStore + Clone + 'static> {
   backend: B,
   dir: Rc<RefCell<OrgCatalog>>,
   org_id: OrgId,

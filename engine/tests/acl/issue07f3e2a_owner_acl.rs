@@ -76,7 +76,7 @@ fn cross_node_replace_checks_and_preserves_routine_owner() -> TestResult {
         .map_err(|err| err.to_string())?,
     );
     let peer_auth =
-      PgOrgAuth::new(Rc::clone(&peer), 0, Some(org)).map_err(|err| err.to_string())?;
+      PgOrgAuth::new(Rc::clone(&peer), Some(org));
     let peer_admin_id = login(&peer_auth, org, "admin", "main_db").await?;
     let mut peer_admin = EmbedSqlSession::new(Rc::clone(&peer), peer_admin_id);
     let peer_bob_id = login(&peer_auth, org, "bob", "main_db").await?;
@@ -233,7 +233,7 @@ fn alter_function_owner_checks_creator_and_persists() -> TestResult {
       .await
       .map_err(|err| err.to_string())?;
     let peer_auth =
-      PgOrgAuth::new(Rc::clone(&peer), 0, Some(org)).map_err(|err| err.to_string())?;
+      PgOrgAuth::new(Rc::clone(&peer), Some(org));
     let peer_carol_id = login(&peer_auth, org, "carol", "main_db").await?;
     let mut peer_carol = EmbedSqlSession::new(Rc::clone(&peer), peer_carol_id);
     assert_eq!(

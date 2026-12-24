@@ -134,7 +134,10 @@ pub(super) async fn load_stats_catalog<B: KvStore + Clone + 'static>(
   // cached catalog never inherits an older isolation snapshot or its overlay.
   let generation = stats_cache.generation();
   let backend = ctx.engine.kv_backend();
-  let deadline = ctx.budget.effective_deadline_ms(Instant::now());
+  let deadline = ctx
+    .budget
+    .effective_deadline_ms(Instant::now())
+    .map_err(|err| Box::new(err.to_diag()))?;
   let txn = backend.begin(deadline).await.map_err(kv_diag)?;
   let keys: Vec<_> = misses.iter().map(|(_, key)| key.as_slice()).collect();
   let raw_li = txn.batch_get(&keys, deadline).await.map_err(kv_diag)?;

@@ -4,9 +4,9 @@
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_rel_sys::{OutboxEntry, OutboxEnvelope};
-use anydb_spi_rel::{RelRow, RelScan, RelTxn, RowBatch, RowRange, ShardKey, decode_spi_row};
-use anydb_spi_type::{DatabaseId, Datum, RowRef, SchemaId, TenantId};
+use anydb_rel_sys::{OUTBOX_SCHEMA, OutboxEntry, OutboxEnvelope};
+use anydb_spi_rel::{RelScan, RelTxn, RowBatch, RowRange, ShardKey, decode_static_row_with};
+use anydb_spi_type::{DatabaseId, RowScratch, SchemaId, TenantId};
 
 use std::{error, future::Future, rc::Rc};
 
@@ -59,10 +59,10 @@ async fn scan_outbox(
 ) -> Result<Vec<(Vec<u8>, OutboxEntry, OutboxEnvelope)>, Box<dyn error::Error>> {
   let txn = engine
     .rel_catalog()
-    .begin(origin, DatabaseId::new(0), SchemaId::new(0), OutboxEntry::TABLE)
+    .begin(origin, DatabaseId::new(0), SchemaId::new(0), OUTBOX_SCHEMA.table_id)
     .await?;
   let range = RowRange::all_in_shard(ShardKey::from_u64(origin.get()), 64);
-  let mut cursor = txn.scan(OutboxEntry::TABLE, &range).await?;
+  let mut cursor = txn.scan(OUTBOX_SCHEMA.table_id, &range).await?;
   let mut batch = RowBatch::new();
   let mut out = Vec::new();
   loop {
@@ -70,12 +70,9 @@ async fn scan_outbox(
     if n == 0 {
       break;
     }
+    let mut scratch = RowScratch::new();
     for raw in batch.iter() {
-      let pairs = decode_spi_row(raw.val)?;
-      let col_ids: Vec<_> = pairs.iter().map(|(c, _)| *c).collect();
-      let datums: Vec<Datum<'_>> = pairs.iter().map(|(_, d)| d.as_datum()).collect();
-      let row_ref = RowRef::new(&col_ids, &datums);
-      let entry = OutboxEntry::decode(&row_ref)?;
+      let entry: OutboxEntry = decode_static_row_with(raw.val, &mut scratch)?;
       let env: OutboxEnvelope = icode::decode(&entry.payload)?;
       out.push((raw.handle.to_vec(), entry, env));
     }
@@ -169,7 +166,7 @@ fn anydb_invoke_commit_triggers_and_rollback_zero_leak() -> TestResult {
       assert_eq!(env.event_kind, "insert");
       assert_eq!(env.source_path, "pg/public/cert_item");
       assert_eq!(entry.hop_depth, 0);
-      assert_eq!(env.max_retry, anydb_trigger::DEFAULT_INVOKE_MAX_RETRY);
+      assert_eq!(env.max_attempts, anydb_trigger::DEFAULT_INVOKE_MAX_RETRY);
     }
     Ok(())
   })

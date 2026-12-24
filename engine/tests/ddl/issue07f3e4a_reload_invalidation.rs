@@ -6,7 +6,7 @@ use anydb_autoid::AutoIdKey;
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_plugin_core::{PgPlugin, PluginManifest, PluginSet, PluginSpec};
+use anydb_plugin_core::{PgPlugin, PluginManifest, PluginSet};
 use hio::MockRuntime;
 use pl_sql::exec_all;
 use support::SimEngine;
@@ -20,12 +20,28 @@ type TestResult = Result<(), String>;
 struct FaultPlugin;
 
 impl PgPlugin for FaultPlugin {
-  fn spec(&self) -> PluginSpec {
-    PluginSpec::new(PluginManifest::simple(
-      "fault_ext",
-      "1.0",
-      "fault injection extension",
-    ))
+  fn manifest(&self) -> &PluginManifest {
+    static MANIFEST: PluginManifest =
+      PluginManifest::static_simple("fault_ext", "1.0", "fault injection extension");
+    &MANIFEST
+  }
+
+  fn invoke_scalar(
+    &self,
+    _name: &str,
+    _arg_li: &[anydb_spi_type::Datum<'_>],
+    _host: &mut dyn anydb_plugin_core::PluginHost,
+  ) -> anydb_plugin_core::Result<anydb_spi_type::OwnedDatum> {
+    Ok(anydb_spi_type::OwnedDatum::Null)
+  }
+
+  fn invoke_set(
+    &self,
+    _name: &str,
+    _arg_li: &[anydb_spi_type::OwnedDatum],
+    _host: &mut dyn anydb_plugin_core::PluginHost,
+  ) -> anydb_plugin_core::Result<Vec<Vec<anydb_spi_type::OwnedDatum>>> {
+    Ok(Vec::new())
   }
 }
 
@@ -34,12 +50,28 @@ impl PgPlugin for FaultPlugin {
 struct FaultPlugin2;
 
 impl PgPlugin for FaultPlugin2 {
-  fn spec(&self) -> PluginSpec {
-    PluginSpec::new(PluginManifest::simple(
-      "fault_ext2",
-      "1.0",
-      "remote fault injection extension",
-    ))
+  fn manifest(&self) -> &PluginManifest {
+    static MANIFEST: PluginManifest =
+      PluginManifest::static_simple("fault_ext2", "1.0", "remote fault injection extension");
+    &MANIFEST
+  }
+
+  fn invoke_scalar(
+    &self,
+    _name: &str,
+    _arg_li: &[anydb_spi_type::Datum<'_>],
+    _host: &mut dyn anydb_plugin_core::PluginHost,
+  ) -> anydb_plugin_core::Result<anydb_spi_type::OwnedDatum> {
+    Ok(anydb_spi_type::OwnedDatum::Null)
+  }
+
+  fn invoke_set(
+    &self,
+    _name: &str,
+    _arg_li: &[anydb_spi_type::OwnedDatum],
+    _host: &mut dyn anydb_plugin_core::PluginHost,
+  ) -> anydb_plugin_core::Result<Vec<Vec<anydb_spi_type::OwnedDatum>>> {
+    Ok(Vec::new())
   }
 }
 

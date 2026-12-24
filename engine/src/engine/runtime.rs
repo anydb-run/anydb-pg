@@ -637,30 +637,3 @@ fn bounded_auto_id<B: KvStore + Clone + 'static>(
 ) -> Result<BoundedAutoIdCache<KvAutoIdStore<B>>> {
   BoundedAutoIdCache::new(KvAutoIdStore::new(backend), cfg.autoid).map_err(Error::from)
 }
-
-impl EngineCtx {
-  /// Builds an engine over the local hyperconverged node backend.
-  ///
-  /// # Errors
-  ///
-  /// Validates keyspace prefix and resource-group policy, returning
-  /// [`Error::Config`] in Stage 0 until Stage 4 wires the hyperconverged node.
-  pub async fn new_real(cfg: &AnyDbConfig) -> Result<Self> {
-    Self::new_real_for_core(cfg, 0).await
-  }
-
-  /// Builds a local hyperconverged engine bound to one worker `core_id`.
-  ///
-  /// # Errors
-  ///
-  /// Validates keyspace prefix and resource-group policy, returning
-  /// [`Error::Config`] in Stage 0 until Stage 4 wires the hyperconverged node.
-  pub async fn new_real_for_core(cfg: &AnyDbConfig, _core_id: usize) -> Result<Self> {
-    let _policy = cfg.resource_group_policy()?;
-    let _layout = KeyspaceLayout::new(cfg.keyspace_prefix())
-      .map_err(|err| Error::Config(Box::new(format!("invalid keyspace prefix: {err}"))))?;
-    Err(Error::Config(Box::new(String::from(
-      "hyperconverged storage backend is pending Stage 4 wiring",
-    ))))
-  }
-}

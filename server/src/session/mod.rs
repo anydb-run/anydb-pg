@@ -12,8 +12,10 @@ use std::{borrow::Cow, cell::Cell, rc::Rc, time::Instant};
 use anydb_base::{
   Oid, PgDiag, SQLSTATE_ACTIVE_SQL_TXN, SqlType, TimeoutBudget, TimeoutCeiling, TimeoutKind,
 };
-use anydb_net::{CancelRegistry, IdleParkReq};
+use anydb_net::{CancelRegistry, IdleTls, NetTcpStream};
+use anydb_spi_net::{IdleParkReq as SpiIdleParkReq, IdleTls as SpiIdleTls};
 use anydb_spi_tenant::SessionIdentity;
+use anydb_spi_type::DeadlineMs;
 use anydb_pg_err::{
   SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_PROTOCOL_VIOLATION,
   SQLSTATE_QUERY_CANCELED,

@@ -16,7 +16,6 @@ mod org_cache;
 mod org_interest;
 mod org_role;
 mod persist;
-mod placeholder;
 mod plane;
 mod probe;
 mod provision;
@@ -93,7 +92,6 @@ use hipstr::LocalHipStr;
 pub(crate) use id::NodeCoreSlot;
 use ihash::{HashMap, HashSet, hash64};
 pub use invalidation::{RuntimeInvalidation, UserRevoke};
-pub use placeholder::PendingKvStore;
 pub use plane::MetadataCacheStats;
 pub(crate) use plane::{LOCAL_USAGE_BATCH_RING_CAP, LOCAL_USAGE_FLUSH_INTERVAL_MS, LocalUsageTx};
 pub use provision::{PgDbInstall, PgProvision};
@@ -551,7 +549,7 @@ pub(crate) struct CancelReg {
   /// Abort source observed by the owning session.
   pub source: Rc<AbortSource>,
 }
-pub struct EngineCtx<B: KvStore = PendingKvStore> {
+pub struct EngineCtx<B: KvStore> {
   /// Full compute-node ID for leases and usage. Only backend PIDs project it.
   pub node_id: NodeId,
   /// Active storage backend of this core.

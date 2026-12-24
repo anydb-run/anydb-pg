@@ -44,7 +44,7 @@ fn r14_principal_freeze_and_cross_tenant_write_isolation() -> TestResult {
     assert_eq!(updated, vec![vec![Some(String::from("t"))]]);
     engine.invalidate_org_cache(OrgId::new(org_a.tenant_id));
 
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_a.name.as_str()))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some(org_a.name.as_str()));
     let req = EngineLoginReq {
       engine_id: EngineId::PG,
       principal_name: "alice",

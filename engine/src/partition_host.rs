@@ -25,7 +25,7 @@ use hio_sync::{AbortSource, AbortToken};
 
 use crate::{
   Error, Result,
-  engine::{EngineCtx, PendingKvStore},
+  engine::EngineCtx,
   sql::exec_bridge::handle_col,
   tier2::datum_to_part_value,
 };
@@ -34,7 +34,7 @@ use crate::{
 const MATCH_SCAN_PAGE: u32 = 1_024;
 
 /// Host implementation bound to one root table of one embedded engine.
-pub struct EmbedPartitionHost<'a, B: KvStore + Clone + 'static = PendingKvStore> {
+pub struct EmbedPartitionHost<'a, B: KvStore + Clone + 'static> {
   engine: &'a EngineCtx<B>,
   org_id: u64,
   db_id: u64,
@@ -150,11 +150,18 @@ impl<'a, B: KvStore + Clone + 'static> EmbedPartitionHost<'a, B> {
         })?;
         let (begin, end) = scan_bound(&req);
         let limit = req.limit.unwrap_or(u32::MAX);
+        let deadline = req.budget.effective_deadline_ms(Instant::now()).map_err(|kind| {
+          if matches!(kind, BaseError::Timeout(TimeoutKind::Lock)) {
+            KvErr::LockTimeout
+          } else {
+            KvErr::Unavailable("partition scan deadline expired".into())
+          }
+        })?;
         let pair_li = backend
           .scan(
             &KeyRange::forward(begin, end, limit as usize),
             Some(read_ts),
-            req.budget.effective_deadline_ms(Instant::now()),
+            deadline,
           )
           .await?;
         let exhausted = pair_li.len() < limit as usize;

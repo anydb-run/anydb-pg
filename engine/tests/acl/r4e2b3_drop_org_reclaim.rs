@@ -136,7 +136,7 @@ fn suspended_tenant_rejects_login_with_55000() -> TestResult {
       org.tenant_id,
     )));
 
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("susp_org"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some("susp_org"));
     let abort = AbortSource::new();
     let err = auth
       .resolve_auth(

@@ -58,7 +58,7 @@ fn frozen_account_is_rejected_by_pg_login_and_restored_after_unfreeze() -> TestR
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("freeze_org"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some("freeze_org"));
     let req = EngineLoginReq {
       engine_id: EngineId::PG,
       principal_name: "alice",

@@ -326,9 +326,10 @@ async fn cleanup_subscription_state_in_catalog<B: KvStore + Clone + 'static>(
   let range = KeyRange::prefix_range(&sync_key);
   let (begin, end) = range.to_kv_bounds();
   let mut cursor = begin;
+  let deadline = budget.effective_deadline_ms(Instant::now())?;
   let txn = catalog
     .backend()
-    .begin(budget.effective_deadline_ms(Instant::now()))
+    .begin(deadline)
     .await
     .map_err(CatalogError::Kv)?;
   let ts = hlc_to_tso_u64(txn.start_ts())?;

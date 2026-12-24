@@ -234,7 +234,7 @@ fn default_partition_conflict_scan_maps_columns_by_name() -> TestResult {
     )
     .await
     .expect_err("default partition row with k = 5 must overlap [0, 10)");
-    assert_eq!(bad.sqlstate, "42P17");
+    assert_eq!(bad.sqlstate, "23514");
     Ok::<(), Box<dyn error::Error>>(())
   })
 }

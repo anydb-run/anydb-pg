@@ -9,13 +9,10 @@ use anydb_sql_vm::{Diagnostic, Error, Result as VmResult, RoutineCursorSpi, SqlS
 use hipstr::LocalHipStr;
 
 use super::SqlOutcome;
-use crate::{
-  engine::PendingKvStore,
-  sql::exec_bridge::{PortalStream, exec_diag, pull_portal_fut},
-};
+use crate::sql::exec_bridge::{PortalStream, exec_diag, pull_portal_fut};
 
 /// Forward-only cursor returned by [`super::EmbedRoutineHost<B>`].
-pub(crate) enum EmbedCursor<B: KvStore + Clone + 'static = PendingKvStore> {
+pub(crate) enum EmbedCursor<B: KvStore + Clone + 'static> {
   /// Rows materialized by a non-query statement or a closed stream.
   Rows {
     /// Column names of the result set.

@@ -300,12 +300,11 @@ async fn read_autoid_watermark<B: KvStore + Clone + 'static>(
     key.object_id(),
     key.sub_id(),
   );
+  let deadline = budget
+    .effective_deadline_ms(Instant::now())
+    .map_err(|err| Box::new(err.to_diag()))?;
   let val_li = kv
-    .batch_get(
-      &[raw_key.as_slice()],
-      Some(tso_to_hlc_u64(ts)),
-      budget.effective_deadline_ms(Instant::now()),
-    )
+    .batch_get(&[raw_key.as_slice()], Some(tso_to_hlc_u64(ts)), deadline)
     .await
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
   Ok(

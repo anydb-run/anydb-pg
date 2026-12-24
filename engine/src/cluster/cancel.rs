@@ -54,7 +54,7 @@ enum CancelSource<S: CdcFeedSpi> {
 
 /// One cross-node cancel-signal listener fed by `SYS_CANCEL_SIGNAL`.
 pub struct EmbedCancelListener<
-  B: KvStore + Clone + 'static = PendingKvStore,
+  B: KvStore + Clone + 'static,
   S: CdcFeedSpi = BackgroundCdcFeed,
 > {
   engine: Rc<EngineCtx<B>>,
@@ -523,7 +523,7 @@ enum NotifySource<S: CdcFeedSpi> {
 
 /// One node-level notification listener fed by the `SYS_NOTIFY_LOG` CDC stream.
 pub struct EmbedNotifyListener<
-  B: KvStore + Clone + 'static = PendingKvStore,
+  B: KvStore + Clone + 'static,
   S: CdcFeedSpi = BackgroundCdcFeed,
 > {
   engine: Rc<EngineCtx<B>>,

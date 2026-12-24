@@ -3,14 +3,12 @@
 use anydb_base::Tso;
 use anydb_spi_kv::{KvErr, KvResult, KvStore, KvTxn};
 
-use super::PendingKvStore;
-
 /// Timestamp source of one embedded engine.
 ///
 /// Allocates monotonically ordered timestamps through short-lived read-only
 /// transactions on `KvStore::begin`.
 #[derive(Clone)]
-pub struct EmbedTso<B: KvStore = PendingKvStore>(B);
+pub struct EmbedTso<B: KvStore>(B);
 
 impl<B: KvStore> EmbedTso<B> {
   /// Wraps one backend as this core's timestamp source.

@@ -84,11 +84,12 @@ async fn scan_sys_non_unique_handles<B: KvStore + Clone + 'static>(
     return Ok(Vec::new());
   };
   let prefix_len = prefix.len();
+  let deadline = budget.effective_deadline_ms(Instant::now())?;
   let pair_li = backend
     .scan(
       &KvKeyRange::forward(prefix, end, ROLE_SCAN_LIMIT),
       Some(read_ts.get()),
-      budget.effective_deadline_ms(Instant::now()),
+      deadline,
     )
     .await?;
   let mut out = Vec::with_capacity(pair_li.len());
@@ -133,14 +134,11 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       IndexId::new(1),
       &[Datum::Uint8(tenant_id.get()), Datum::Text(name)],
     );
+    let deadline = budget.effective_deadline_ms(Instant::now())?;
     let handle_opt = self
       .store
       .sys_backend
-      .get(
-        &ukey,
-        None,
-        budget.effective_deadline_ms(Instant::now()),
-      )
+      .get(&ukey, None, deadline)
       .await?;
     if let Some(handle) = handle_opt {
       let pk = PrincipalRowKey::decode(&handle)

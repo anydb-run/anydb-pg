@@ -76,7 +76,7 @@ fn discard_all_resets_role_bypass_rls_temp_search_path_and_sequences() -> TestRe
     let (org, db, _root_role) = engine
       .seed("d_org", "d_db", "postgres", TimeoutCeiling::default())
       .await?;
-    let org_auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("d_org"))?;
+    let org_auth = PgOrgAuth::new(Rc::clone(&engine), Some("d_org"));
     let admin_id = login(&org_auth, "d_org", "postgres", "d_db").await?;
     let mut admin_sess = EmbedSqlSession::new(Rc::clone(&engine), admin_id);
 
@@ -302,7 +302,7 @@ fn alter_role_ast_and_create_role_default_attributes() -> TestResult {
     assert_eq!(cell(&u_row, 0, 1), "f");
 
     // Non-login role must be rejected at login.
-    let org_auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("ar_org"))?;
+    let org_auth = PgOrgAuth::new(Rc::clone(&engine), Some("ar_org"));
     let abort = AbortSource::new();
     let denied_login = org_auth
       .resolve_auth(

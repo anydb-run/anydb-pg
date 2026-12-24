@@ -24,7 +24,7 @@ use anydb_plugin_core::PluginScope;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::PgAbiHost;
-use anydb_pg_engine::{AnyDbInstance, QueryOutcome};
+use anydb_pg_engine::{AnyDbBuilder, QueryOutcome};
 #[cfg(feature = "builtin_all")]
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::PgResult;
@@ -448,7 +448,7 @@ fn failed_c_function_leaves_no_catalog_row_or_handler() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let instance = support::BuildMock::build_mock(
-      AnyDbInstance::builder(AnyDbConfig::default()).with_native_dir(fixture_dir),
+      AnyDbBuilder::new(AnyDbConfig::default()).with_native_dir(fixture_dir),
     )
     .await?;
     let mut session = instance.session()?;
@@ -545,7 +545,7 @@ fn failed_script_rolls_back_repeated_c_func_mutations_in_lifo_order() -> TestRes
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let instance = support::BuildMock::build_mock(
-      AnyDbInstance::builder(AnyDbConfig::default())
+      AnyDbBuilder::new(AnyDbConfig::default())
         .with_native_dir(&ext_dir.path)
         .with_native_dir(&fixture_dir),
     )

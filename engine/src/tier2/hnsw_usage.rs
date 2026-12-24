@@ -2,7 +2,9 @@
 
 use anydb_base::{DatabaseId, OrgId, RawUsageDelta, TimeoutBudget};
 use anydb_index::{KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
-use anydb_spi_kv::{KeyRange, KvBatch, KvPair, KvResult, KvStore, ScanStatus, WriteItem};
+use anydb_spi_kv::{
+  KeyRange, KvBatch, KvPair, KvResult, KvStore, ScanStatus, ShardFence, VersionedVal, WriteItem,
+};
 use anydb_spi_type::DeadlineMs;
 use hlc_clock::HlcTs;
 
@@ -99,6 +101,10 @@ impl<B: KvStore> KvStore for HnswGraphConn<B> {
     self.inner.epoch()
   }
 
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
     self.inner.begin(deadline).await
   }
@@ -110,6 +116,15 @@ impl<B: KvStore> KvStore for HnswGraphConn<B> {
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, ts, deadline).await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    self.inner.get_versioned(key, ts, deadline).await
   }
 
   async fn batch_get(
@@ -142,18 +157,20 @@ impl<B: KvStore> KvStore for HnswGraphConn<B> {
 
   async fn write_batch(
     &self,
+    fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
-    self.inner.write_batch(item_li, deadline).await
+    self.inner.write_batch(fence_li, item_li, deadline).await
   }
 
   async fn delete_range(
     &self,
+    fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(start, end, deadline).await
+    self.inner.delete_range(fence_li, start, end, deadline).await
   }
 }

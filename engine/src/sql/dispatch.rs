@@ -142,6 +142,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         }
 
         match parsed.stmt(stmt_id) {
+          #[cfg(feature = "cron")]
           Stmt::Select(_) => {
             if pinned(|| self.try_exec_cron_select(parsed, stmt_id, budget)).await? {
               return Ok(());

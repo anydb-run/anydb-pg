@@ -30,7 +30,7 @@ fn peer_reload_drops_a_reset_org_wide_startup_role() -> TestResult {
       .seed(ORG, "main_db", "admin", TimeoutCeiling::default())
       .await
       .map_err(|e| e.to_string())?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(ORG)).map_err(|e| e.to_string())?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some(ORG));
     let admin_id = login(&auth, ORG, "admin", "main_db").await?;
     let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id);
     exec_all(
@@ -52,7 +52,7 @@ fn peer_reload_drops_a_reset_org_wide_startup_role() -> TestResult {
         .clone_core(&AnyDbConfig::default())
         .map_err(|e| e.to_string())?,
     );
-    let peer_auth = PgOrgAuth::new(Rc::clone(&peer), 0, Some(ORG)).map_err(|e| e.to_string())?;
+    let peer_auth = PgOrgAuth::new(Rc::clone(&peer), Some(ORG));
     peer.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
     peer
       .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())

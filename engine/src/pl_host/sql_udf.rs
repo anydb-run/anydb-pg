@@ -33,12 +33,12 @@ use super::{
   util::{bind_context, tick},
 };
 use crate::{
-  engine::{EmbedCatalog, EngineCtx, PendingKvStore, PgRoleRecord},
+  engine::{EmbedCatalog, EngineCtx, PgRoleRecord},
   sql::exec_bridge::{
     GucUpdateLi, PartSysHostReq, PgHost, PgHostProvider, build_sys_host_for_part,
     check_billing_privilege,
   },
-  static_rel::{base_to_spi_datum, base_to_spi_sql_type, spi_to_base_datum},
+  static_rel::{base_to_spi_datum, base_to_spi_sql_type, spi_datum_to_base, spi_to_base_datum},
   tier2::{SqlRoutine, check_execute, definer_identity_in},
 };
 
@@ -54,7 +54,7 @@ const SQL_UDF_DEPTH: u8 = 32;
 pub(crate) type UdfEvalSlot<B> = Rc<RefCell<Option<Weak<SqlUdfEval<B>>>>>;
 
 /// Registration strength of one routine closure set in a plugin registry.
-pub(crate) enum UdfHook<'a, B: KvStore + Clone + 'static = PendingKvStore> {
+pub(crate) enum UdfHook<'a, B: KvStore + Clone + 'static> {
   /// Closures own the evaluator, which lives as long as the host.
   Strong(&'a Rc<SqlUdfEval<B>>),
   /// Closures hold the evaluator weakly and upgrade it per call.
@@ -62,7 +62,7 @@ pub(crate) enum UdfHook<'a, B: KvStore + Clone + 'static = PendingKvStore> {
 }
 
 /// Inputs to construct one synchronous `LANGUAGE sql` routine evaluator.
-pub(crate) struct SqlUdfReq<'a, B: KvStore + Clone + 'static = PendingKvStore> {
+pub(crate) struct SqlUdfReq<'a, B: KvStore + Clone + 'static> {
   pub(crate) engine: Rc<EngineCtx<B>>,
   pub(crate) auth: &'a SessionIdentity,
   /// Row-security bypass of the calling session, honored at bind time.
@@ -104,9 +104,12 @@ struct UdfHostSrc<B: KvStore + Clone + 'static> {
   abort: Option<AbortToken>,
 }
 
+/// System hosts of definer owners keyed by role id.
+type DefinerHostMap<B> = RefCell<HashMap<RoleId, Rc<PgHost<B>>>>;
+
 /// Registry and evaluator of every `LANGUAGE sql` routine in one database.
-pub(crate) struct SqlUdfEval<B: KvStore + Clone + 'static = PendingKvStore> {
-  sys_host: Rc<PgHost>,
+pub(crate) struct SqlUdfEval<B: KvStore + Clone + 'static> {
+  sys_host: Rc<PgHost<B>>,
   def_map: HashMap<String, SqlUdfDef>,
   depth: Cell<u8>,
   pub(super) now_micro: i64,
@@ -117,7 +120,7 @@ pub(crate) struct SqlUdfEval<B: KvStore + Clone + 'static = PendingKvStore> {
   /// Weak self handle shared with the registered routine closures.
   self_weak: RefCell<UdfEvalSlot<B>>,
   /// System hosts of definer owners, built on first use.
-  definer_host_map: RefCell<HashMap<RoleId, Rc<PgHost>>>,
+  definer_host_map: DefinerHostMap<B>,
 }
 
 impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
@@ -263,7 +266,7 @@ impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
   }
 
   /// System host of one routine's execution identity.
-  fn def_host(&self, def: &SqlUdfDef) -> PluginResult<Rc<PgHost>> {
+  fn def_host(&self, def: &SqlUdfDef) -> PluginResult<Rc<PgHost<B>>> {
     let Some(owner) = &def.owner else {
       return Ok(Rc::clone(&self.sys_host));
     };
@@ -369,7 +372,7 @@ impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
   /// The host is the common executor dispatch: nested `__sql_udf:` calls
   /// resolve through its plugin registry, builtin and plugin GUC writes go
   /// through the real session staging, and diagnostics keep their SQLSTATE.
-  fn eval_env<'a>(&self, host: &'a PgHost) -> EvalEnv<'a, PgHostProvider> {
+  fn eval_env<'a>(&self, host: &'a PgHost<B>) -> EvalEnv<'a, PgHostProvider<B>> {
     EvalEnv {
       host: Some(host),
       policy: dialect_policy::<PgDialect>(),
@@ -382,7 +385,7 @@ impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
     &self,
     def: &SqlUdfDef,
     arg_li: &[OwnedDatum],
-    env: &EvalEnv<'_, PgHostProvider>,
+    env: &EvalEnv<'_, PgHostProvider<B>>,
     checkpoint: &SyncCheckpoint,
   ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
     let plan_ref = PlanIr::as_ref(&def.plan);
@@ -413,7 +416,7 @@ impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
     plan: &PlanRef<'_>,
     id: PlanId,
     slot: &SlotValue,
-    env: &EvalEnv<'_, PgHostProvider>,
+    env: &EvalEnv<'_, PgHostProvider<B>>,
     checkpoint: &SyncCheckpoint,
   ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
     let Some(node) = plan.node(id) else {
@@ -504,7 +507,7 @@ impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
     plan: &PlanRef<'_>,
     func: &anydb_plan::TableFuncNode,
     slot: &SlotValue,
-    env: &EvalEnv<'_, PgHostProvider>,
+    env: &EvalEnv<'_, PgHostProvider<B>>,
     checkpoint: &SyncCheckpoint,
   ) -> PluginResult<Vec<Vec<OwnedDatum>>> {
     let expr_li = plan
@@ -681,7 +684,7 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static>(
           arg_ty_li,
           ret_ty,
           Rc::new(move |arg_li, _ctx| {
-            let base_args: Vec<_> = arg_li.iter().cloned().map(spi_to_base_datum).collect();
+            let base_args: Vec<_> = arg_li.iter().copied().map(spi_datum_to_base).collect();
             let out = cell.eval_scalar(&runtime_key, &base_args)?;
             Ok(base_to_spi_datum(out))
           }),
@@ -697,7 +700,7 @@ pub(crate) fn build_udf_def<B: KvStore + Clone + 'static>(
           ret_ty,
           Rc::new(move |arg_li, _ctx| {
             let cell = upgrade_udf(&slot)?;
-            let base_args: Vec<_> = arg_li.iter().cloned().map(spi_to_base_datum).collect();
+            let base_args: Vec<_> = arg_li.iter().copied().map(spi_datum_to_base).collect();
             let out = cell.eval_scalar(&runtime_key, &base_args)?;
             Ok(base_to_spi_datum(out))
           }),

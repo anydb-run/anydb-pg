@@ -75,24 +75,35 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let guc = (!guc_delta.setting_li.is_empty()).then(|| Box::new(guc_delta));
     let prep = (!prep.is_empty()).then(|| Box::new(prep));
     let pending = (guc.is_some() || prep.is_some()).then(|| Box::new(PendingOverlay { guc, prep }));
-    Ok(RunEnd::Idle(Box::new(IdleParkReq {
-      io,
+    let idle_timeout_ms = timeout.effective.idle_session_ms;
+    let tenant_id = Some(auth.tenant_id);
+    let session = PgIdleSession {
+      pid,
+      conn_epoch,
+      proto_ver,
+      replication,
+      secret,
+      auth,
+      bypass_rls,
+      pending,
+      peer,
+      idle_timeout_ms,
+      admitted,
+    };
+    let tls = match tls {
+      IdleTls::Plain => SpiIdleTls::Plain,
+      IdleTls::Ktls => SpiIdleTls::Ktls,
+      IdleTls::UserTls(state) => SpiIdleTls::UserTls(state),
+    };
+    Ok(RunEnd::Idle(Box::new(SpiIdleParkReq {
+      io: NetTcpStream::new(io),
       tls,
       abort: driver_abort,
-      session: PgIdleSession {
-        pid,
-        conn_epoch,
-        proto_ver,
-        replication,
-        secret,
-        auth,
-        bypass_rls,
-        pending,
-        peer,
-        idle_timeout_ms: timeout.effective.idle_session_ms,
-        admitted,
-      },
+      session,
+      idle_timeout_ms,
       deep_delay_ms,
+      tenant_id,
+      deadline_ms: Some(DeadlineMs::new(idle_timeout_ms)),
     })))
   }
 

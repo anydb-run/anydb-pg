@@ -30,7 +30,7 @@ use super::{
   util::{bind_context, column_desc, is_pl_utility_ddl, pl_diag, vm_error},
 };
 use crate::{
-  engine::{DEFAULT_SCHEMA_ID, EmbedCatalog, EngineCtx, PendingKvStore},
+  engine::{DEFAULT_SCHEMA_ID, EmbedCatalog, EngineCtx},
   sql::{
     ddl::{PluginDdl, try_exec_ddl},
     dml_host::{FkRefCache, HnswBuffer, run_dml},
@@ -48,7 +48,7 @@ pub(super) mod sp_mark;
 mod spi;
 
 /// Inputs copied from one session or bridge context to build a live host.
-pub(crate) struct HostReq<B: KvStore + Clone + 'static = PendingKvStore> {
+pub(crate) struct HostReq<B: KvStore + Clone + 'static> {
   pub(crate) engine: Rc<EngineCtx<B>>,
   pub(crate) auth: SessionIdentity,
   pub(crate) login_role_name: String,
@@ -114,7 +114,7 @@ impl<B: KvStore + Clone + 'static> HostReq<B> {
 
 /// Owned bridge snapshot passed into trampoline-scheduled futures so sub-frames
 /// never borrow `&EmbedRoutineHost<B>` or `&BridgeCtx<'_, B>` across `.await`.
-pub(crate) struct OwnedBridge<B: KvStore + Clone + 'static = PendingKvStore> {
+pub(crate) struct OwnedBridge<B: KvStore + Clone + 'static> {
   pub(crate) engine: Rc<EngineCtx<B>>,
   pub(crate) auth: SessionIdentity,
   pub(crate) login_role_name: Rc<str>,
@@ -196,7 +196,7 @@ pub(crate) type SharedTransitionMap = Rc<RefCell<HashMap<String, TransitionBindi
 /// trigger and SQL frames pushed onto [`Self::trampoline`] can own a cheap
 /// `Clone` handle without borrowing `&mut self` across `.await`.
 #[derive(Clone)]
-pub(crate) struct EmbedRoutineHost<B: KvStore + Clone + 'static = PendingKvStore> {
+pub(crate) struct EmbedRoutineHost<B: KvStore + Clone + 'static> {
   pub(crate) engine: Rc<EngineCtx<B>>,
   pub(crate) auth: Rc<RefCell<SessionIdentity>>,
   pub(crate) login_role_name: Rc<str>,
@@ -240,7 +240,7 @@ pub(crate) struct EmbedRoutineHost<B: KvStore + Clone + 'static = PendingKvStore
   pub(crate) plan_cache: Rc<RefCell<HashMap<String, usize>>>,
   /// Prepared plans kept behind shared handles so execution never deep-copies.
   pub(crate) plan_li: Rc<RefCell<Vec<Rc<PlanIr>>>>,
-  pub(crate) row_eval: Rc<RefCell<EmbedRowEval>>,
+  pub(crate) row_eval: Rc<RefCell<EmbedRowEval<B>>>,
   pub(crate) trampoline: RoutineTrampoline,
   pub(crate) call_depth: Rc<Cell<usize>>,
 }

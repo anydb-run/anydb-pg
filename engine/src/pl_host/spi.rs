@@ -34,7 +34,7 @@ use super::{
   util::tick,
 };
 use crate::{
-  engine::{EmbedCatalog, EngineCtx, PendingKvStore},
+  engine::{EmbedCatalog, EngineCtx},
   sql::{
     dml_host::scan::scan_table_all,
     exec_bridge::{check_plan_table_priv, exec_diag, handle_col, internal, store_diag},
@@ -61,7 +61,7 @@ pub(crate) struct SpiCatalog {
 }
 
 /// Session-scoped cache backing synchronous `SPI_execute`.
-pub(crate) struct SpiCache<B: KvStore + Clone + 'static = PendingKvStore> {
+pub(crate) struct SpiCache<B: KvStore + Clone + 'static> {
   engine: Rc<EngineCtx<B>>,
   auth: SessionIdentity,
   bypass_rls: bool,

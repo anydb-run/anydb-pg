@@ -19,7 +19,7 @@ use anydb_spi_rel::{
 };
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{
-  DatabaseId, RowCodec, RowRef, RowScratch, SchemaId, TableId as SpiTableId, TenantId,
+  DatabaseId, RowCodec, RowScratch, SchemaId, TableId as SpiTableId, TenantId,
 };
 use anydb_sql_dialect::NoSysView;
 use anydb_store::KvRelEngine;
@@ -415,13 +415,7 @@ async fn collect_all_tenant_shards<B: KvStore + Clone>(
           let decoded = anydb_spi_rel::SpiRowCodec
             .decode_row(TenantChildRow::SCHEMA.col_li, raw.val, &[], &mut scratch)
             .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-          let mut col_ids = Vec::with_capacity(decoded.len());
-          let mut datums = Vec::with_capacity(decoded.len());
-          for (cid, datum) in decoded.iter() {
-            col_ids.push(cid);
-            datums.push(datum);
-          }
-          if let Ok(child) = TenantChildRow::decode(&RowRef::new(&col_ids, &datums))
+          if let Ok(child) = TenantChildRow::decode(&decoded)
             && visited.insert(child.child_id)
           {
             queue.push_back(child.child_id);

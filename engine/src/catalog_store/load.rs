@@ -222,9 +222,8 @@ pub(crate) async fn load_table_point_li<B: KvStore + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> Result<Vec<Option<LoadedTable>>> {
   let backend = catalog.backend();
-  let txn = backend
-    .begin(budget.effective_deadline_ms(Instant::now()))
-    .await?;
+  let deadline = budget.effective_deadline_ms(Instant::now())?;
+  let txn = backend.begin(deadline).await?;
   let ts = txn.start_ts();
   let key_li: Vec<Vec<u8>> = req_li
     .iter()
@@ -233,12 +232,7 @@ pub(crate) async fn load_table_point_li<B: KvStore + Clone + 'static>(
     })
     .collect();
   let key_refs: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
-  let raw_li = txn
-    .batch_get(
-      &key_refs,
-      budget.effective_deadline_ms(Instant::now()),
-    )
-    .await;
+  let raw_li = txn.batch_get(&key_refs, deadline).await;
   let _ = txn.rollback().await;
   let raw_li = raw_li?;
   let mut out = Vec::with_capacity(raw_li.len());
@@ -273,13 +267,10 @@ async fn get_raw_at<B: KvStore + Clone + 'static>(
   ts: u64,
   budget: TimeoutBudget,
 ) -> Result<Option<Vec<u8>>> {
+  let deadline = budget.effective_deadline_ms(Instant::now())?;
   let mut raw_li = catalog
     .backend()
-    .batch_get(
-      &[key],
-      Some(tso_to_hlc_u64(ts)),
-      budget.effective_deadline_ms(Instant::now()),
-    )
+    .batch_get(&[key], Some(tso_to_hlc_u64(ts)), deadline)
     .await?;
   Ok(raw_li.pop().flatten())
 }
@@ -297,10 +288,8 @@ pub(crate) async fn load_schema_point<B: KvStore + Clone + 'static>(
   schema_id: SchemaId,
   budget: TimeoutBudget,
 ) -> Result<LoadedSchema> {
-  let txn = catalog
-    .backend()
-    .begin(budget.effective_deadline_ms(Instant::now()))
-    .await?;
+  let deadline = budget.effective_deadline_ms(Instant::now())?;
+  let txn = catalog.backend().begin(deadline).await?;
   let read_ts = Tso::new(hlc_to_tso_u64(txn.start_ts())?);
   let _ = txn.rollback().await;
   let mut loaded = LoadedSchema {

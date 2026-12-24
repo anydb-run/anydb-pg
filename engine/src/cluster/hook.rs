@@ -5,7 +5,7 @@ use hio_chan::{AsyncRx, spsc};
 use super::*;
 
 /// Node-level cluster hook assembled from the embedded engine.
-pub struct EmbedClusterHook<B: KvStore = PendingKvStore, S: CdcFeedSpi = BackgroundCdcFeed> {
+pub struct EmbedClusterHook<B: KvStore, S: CdcFeedSpi = BackgroundCdcFeed> {
   pub(super) engine: Rc<EngineCtx<B>>,
   /// Cancel-hub core of the listener server built by this hook.
   cancel_core: Option<usize>,

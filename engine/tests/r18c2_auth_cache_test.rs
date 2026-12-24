@@ -76,7 +76,7 @@ fn warm_pg_login_performs_zero_kv_reads_and_zero_tso() -> TestResult {
     let (org, db, _role) = engine
       .seed("warm_org", "warm_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("warm_org"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some("warm_org"));
     let req = EngineLoginReq {
       engine_id: EngineId::PG,
       principal_name: "alice",
@@ -128,7 +128,7 @@ fn frozen_account_invalidation_rejects_and_restores_login() -> TestResult {
     let (org, db, role) = engine
       .seed("frz_org", "frz_db", "bob", TimeoutCeiling::default())
       .await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("frz_org"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some("frz_org"));
     let req = EngineLoginReq {
       engine_id: EngineId::PG,
       principal_name: "bob",
@@ -216,7 +216,7 @@ fn single_flight_coalesces_concurrent_cold_org_snapshot_loads_to_one_tso() -> Te
     );
 
     // Now test concurrent `validate_session_access` coalescing through `org_snapshot`.
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("sf_org"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some("sf_org"));
     let req = EngineLoginReq {
       engine_id: EngineId::PG,
       principal_name: "alice",

@@ -60,7 +60,7 @@ async fn setup_recreated_site_db(
     .await
     .map_err(|e| e.to_string())?;
   assert_ne!(recreated.db_id, db_id);
-  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name)).map_err(|e| e.to_string())?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), Some(org_name));
   Ok((engine, org_id, recreated.db_id, drop_ts, auth))
 }
 

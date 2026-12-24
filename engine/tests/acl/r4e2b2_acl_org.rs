@@ -247,7 +247,7 @@ fn r4e1b_handoff_grant_distinguishes_role_vs_privilege_keyword_and_ast_names() -
     let (_org, _db, _) = engine
       .seed("t_kw_grant", "main_db", "admin", TimeoutCeiling::default())
       .await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("t_kw_grant"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some("t_kw_grant"));
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
       login_role(&auth, "t_kw_grant", "admin", "main_db").await?,
@@ -315,7 +315,7 @@ fn r7t2_schema_and_object_acl_enforced_from_first_connection() -> TestResult {
     let (..) = engine
       .seed(org_name, "main_db", "postgres", TimeoutCeiling::default())
       .await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some(org_name));
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
       login_id(&auth, org_name, "postgres", "main_db").await?,
@@ -408,7 +408,7 @@ fn r7t2_create_schema_authorization_checks_proxy_and_records_owner() -> TestResu
     let (org, db, _) = engine
       .seed(org_name, "main_db", "postgres", TimeoutCeiling::default())
       .await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some(org_name));
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
       login_id(&auth, org_name, "postgres", "main_db").await?,
@@ -487,7 +487,7 @@ fn r7t2_session_keeps_authenticated_user_id_across_set_role() -> TestResult {
       .seed(org_name, "main_db", "postgres", TimeoutCeiling::default())
       .await?;
     let _ = db;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some(org_name));
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
       login_id(&auth, org_name, "postgres", "main_db").await?,
@@ -544,7 +544,7 @@ fn r7t2_drop_pg_role_keeps_other_engine_login() -> TestResult {
       .seed(org_name, "main_db", "postgres", TimeoutCeiling::default())
       .await?;
     let _ = db;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some(org_name));
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
       login_id(&auth, org_name, "postgres", "main_db").await?,
@@ -617,7 +617,7 @@ fn r7t2_template_clone_does_not_copy_db_grants_or_roles() -> TestResult {
     let (_org, ..) = engine
       .seed(org_name, "main_db", "postgres", TimeoutCeiling::default())
       .await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some(org_name));
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
       login_id(&auth, org_name, "postgres", "main_db").await?,
@@ -664,7 +664,7 @@ fn r7t2_login_rejects_database_without_strict_acl_marker() -> TestResult {
     let (org, db, _) = engine
       .seed(org_name, "main_db", "postgres", TimeoutCeiling::default())
       .await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some(org_name));
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
       login_id(&auth, org_name, "postgres", "main_db").await?,

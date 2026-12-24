@@ -36,16 +36,15 @@ pub(crate) use crate::engine::role_member_pair_li;
 use crate::{
   Error as RuntimeError,
   engine::{
-    DbLookupKey, EngineCtx, ObjAclKind, PRIV_DB_CONNECT, PendingKvStore, PgRoleRecord,
-    StartupRoleReject, normalize_db_name, role_can_access_db, startup_role_diag,
-    validate_startup_role,
+    DbLookupKey, EngineCtx, ObjAclKind, PRIV_DB_CONNECT, PgRoleRecord, StartupRoleReject,
+    normalize_db_name, role_can_access_db, startup_role_diag, validate_startup_role,
   },
   sql::exec_bridge::engine_diag,
 };
 
 /// PostgreSQL authentication adapter over one worker core's tenant plane.
 #[derive(Clone)]
-pub struct PgOrgAuth<B: KvStore = PendingKvStore> {
+pub struct PgOrgAuth<B: KvStore> {
   plane: Rc<TenantPlane<B>>,
   engine: Rc<EngineCtx<B>>,
   default_org: Option<LocalHipStr<'static>>,
@@ -53,17 +52,14 @@ pub struct PgOrgAuth<B: KvStore = PendingKvStore> {
 
 impl<B: KvStore + Clone + 'static> PgOrgAuth<B> {
   /// Builds one worker core's auth adapter bound to `engine.tenant_plane()`.
-  pub fn new(
-    engine: Rc<EngineCtx<B>>,
-    _core_id: u32,
-    default_org: Option<&str>,
-  ) -> crate::Result<Self> {
+  #[must_use]
+  pub fn new(engine: Rc<EngineCtx<B>>, default_org: Option<&str>) -> Self {
     let plane = Rc::clone(engine.tenant_plane());
-    Ok(Self {
+    Self {
       plane,
       engine,
       default_org: default_org.map(LocalHipStr::from),
-    })
+    }
   }
 
   /// Control-plane tenant plane owned by this worker core.
@@ -397,6 +393,12 @@ impl<B: KvStore + Clone + 'static> EngineAuthSpi for PgOrgAuth<B> {
       .await
       .map_err(resolve_auth_error)?
       .ok_or(TenantErr::InvalidCredential)?;
+    let snapshot = self
+      .engine
+      .pg_role_snapshot(org_id, role_id, budget)
+      .await
+      .map_err(resolve_auth_error)?
+      .ok_or(TenantErr::InvalidCredential)?;
     if self
       .engine
       .is_account_frozen_by_id(org_id, role_id, resolved.principal_name, budget)
@@ -405,12 +407,6 @@ impl<B: KvStore + Clone + 'static> EngineAuthSpi for PgOrgAuth<B> {
     {
       return Err(TenantErr::InvalidCredential);
     }
-    let snapshot = self
-      .engine
-      .pg_role_snapshot(org_id, role_id, budget)
-      .await
-      .map_err(resolve_auth_error)?
-      .ok_or(TenantErr::InvalidCredential)?;
     let tenant = snapshot
       .org_meta
       .as_ref()

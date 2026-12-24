@@ -11,7 +11,7 @@ use anydb_spi_tenant::SessionIdentity;
 use hio_sync::AbortSource;
 
 use crate::{
-  engine::{EngineCtx, PendingKvStore},
+  engine::EngineCtx,
   sql::{EmbedSqlSession, QueryOutcome, SessionStmtTriggerReq},
 };
 
@@ -53,7 +53,7 @@ pub fn own_output(out: ExecOutput<'_>) -> QueryOutcome {
 ///
 /// The handle is `!Send`: a session buffer is borrowed by the executor and must
 /// never move to another core.
-pub struct SessionHandle<B: KvStore + Clone + 'static = PendingKvStore> {
+pub struct SessionHandle<B: KvStore + Clone + 'static> {
   session: EmbedSqlSession<B>,
   _not_send: PhantomData<Rc<()>>,
 }

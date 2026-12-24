@@ -88,7 +88,7 @@ impl ViewRefreshFence {
     budget: TimeoutBudget,
   ) -> Result<Option<ViewEntry>> {
     let backend = catalog.backend();
-    let deadline = budget.effective_deadline_ms(Instant::now());
+    let deadline = budget.effective_deadline_ms(Instant::now())?;
     let txn = backend.begin(deadline).await?;
     let start_ts = hlc_to_tso_u64(txn.start_ts())?;
     let now_ms = tso_physical_ms(start_ts);
@@ -126,9 +126,8 @@ async fn read_live_view_in_txn<T: KvTxn>(
   key: &[u8],
   budget: TimeoutBudget,
 ) -> Result<Option<(MetaObject, ViewEntry)>> {
-  let Some(raw) = txn
-    .get(key, budget.effective_deadline_ms(Instant::now()))
-    .await?
+  let deadline = budget.effective_deadline_ms(Instant::now())?;
+  let Some(raw) = txn.get(key, deadline).await?
   else {
     return Ok(None);
   };
@@ -144,7 +143,7 @@ pub(crate) async fn claim_view_refresh<B: KvStore + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> Result<Option<ViewEntry>> {
   let backend = catalog.backend();
-  let deadline = budget.effective_deadline_ms(Instant::now());
+  let deadline = budget.effective_deadline_ms(Instant::now())?;
   let txn = backend.begin(deadline).await?;
   let start_ts = hlc_to_tso_u64(txn.start_ts())?;
   let now_ms = tso_physical_ms(start_ts);
@@ -183,7 +182,7 @@ pub(crate) async fn verify_view_refresh_fence<B: KvStore + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> Result<bool> {
   let backend = catalog.backend();
-  let deadline = budget.effective_deadline_ms(Instant::now());
+  let deadline = budget.effective_deadline_ms(Instant::now())?;
   let txn = backend.begin(deadline).await?;
   let start_ts = hlc_to_tso_u64(txn.start_ts())?;
   let now_ms = tso_physical_ms(start_ts);
@@ -207,7 +206,7 @@ pub(crate) async fn finish_view_refresh<B: KvStore + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> Result<Option<(ViewEntry, Vec<GcTask>, u64)>> {
   let backend = catalog.backend();
-  let deadline = budget.effective_deadline_ms(Instant::now());
+  let deadline = budget.effective_deadline_ms(Instant::now())?;
   let txn = backend.begin(deadline).await?;
   let start_ts = hlc_to_tso_u64(txn.start_ts())?;
   let now_ms = tso_physical_ms(start_ts);
@@ -252,7 +251,7 @@ pub(crate) async fn abort_view_refresh<B: KvStore + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> Result<Option<ViewEntry>> {
   let backend = catalog.backend();
-  let deadline = budget.effective_deadline_ms(Instant::now());
+  let deadline = budget.effective_deadline_ms(Instant::now())?;
   let txn = backend.begin(deadline).await?;
   let view_key = fence.object_key();
   let Some((_, mut live)) = read_live_view_in_txn(&txn, &view_key, budget).await? else {
@@ -330,7 +329,7 @@ pub(crate) async fn swap_matview_atomic<B: KvStore + Clone + 'static>(
     mut task_li,
   } = req;
   let backend = catalog.backend();
-  let deadline = budget.effective_deadline_ms(Instant::now());
+  let deadline = budget.effective_deadline_ms(Instant::now())?;
   let txn = backend.begin(deadline).await?;
   let start_ts = hlc_to_tso_u64(txn.start_ts())?;
   let now_ms = tso_physical_ms(start_ts);

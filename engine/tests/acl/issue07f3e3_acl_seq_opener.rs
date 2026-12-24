@@ -47,7 +47,7 @@ async fn build(org_name: &str) -> Result<Fixture, String> {
     .seed(org_name, "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|e| e.to_string())?;
-  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name)).map_err(|e| e.to_string())?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), Some(org_name));
   let admin_id = login(&auth, org_name, "admin", "main_db").await?;
   Ok(Fixture {
     engine: Rc::clone(&engine),
@@ -156,7 +156,7 @@ fn role_default_guc_enforces_switch_rules_db_scope_and_revocation() -> TestResul
       .await
       .map_err(|e| e.to_string())?;
     let peer_auth =
-      PgOrgAuth::new(Rc::clone(&peer), 0, Some("rev07f3e3_role")).map_err(|e| e.to_string())?;
+      PgOrgAuth::new(Rc::clone(&peer), Some("rev07f3e3_role"));
     let id_peer = login(&peer_auth, "rev07f3e3_role", "self_u", "db_b").await?;
     let mut sess_peer = EmbedSqlSession::new(Rc::clone(&peer), id_peer);
     assert_eq!(

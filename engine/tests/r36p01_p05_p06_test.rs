@@ -14,9 +14,10 @@ use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup, engine::EngineCtx};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_spi_kv::{
-  CommitRes, DeadlineMs, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode,
-  LockWaitPolicy, ScanStatus, WriteCond, WriteItem, WriteOp,
+  CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
 };
+use anydb_spi_type::DeadlineMs;
 use anydb_store::{decode_canonical_row, encode_canonical_row};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -340,6 +341,10 @@ impl KvTxn for HijackFenceTxn {
     self.inner.delete_cond(key, cond)
   }
 
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
   async fn lock_keys(
     &mut self,
     key_li: &[&[u8]],
@@ -354,7 +359,7 @@ impl KvTxn for HijackFenceTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(self, fence_li: &[ShardFence], deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
     if self.armed.get() && !self.hijacked.get() && self.has_view_write {
       let seen = self.seen_commit_cnt.get() + 1;
       self.seen_commit_cnt.set(seen);
@@ -379,9 +384,11 @@ impl KvTxn for HijackFenceTxn {
           *last ^= 0x01;
         }
         *self.hijacked_val.borrow_mut() = Some(hijacked_bytes.clone());
+        let fence = self.inner_store.shard_fence(&raw_key)?;
         self
           .inner_store
           .write_batch(
+            &[fence],
             &[WriteItem {
               key: raw_key,
               op: WriteOp::Put(hijacked_bytes),
@@ -392,7 +399,7 @@ impl KvTxn for HijackFenceTxn {
           .await?;
       }
     }
-    self.inner.commit(deadline).await
+    self.inner.commit(fence_li, deadline).await
   }
 
   async fn rollback(self) -> KvResult<()> {
@@ -402,6 +409,10 @@ impl KvTxn for HijackFenceTxn {
 
 impl KvStore for HijackFenceKv {
   type Txn = HijackFenceTxn;
+
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
 
   fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
@@ -414,6 +425,15 @@ impl KvStore for HijackFenceKv {
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Option<Vec<u8>>> {
     self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    self.inner.get_versioned(key, read_ts, deadline).await
   }
 
   async fn batch_get(
@@ -446,19 +466,21 @@ impl KvStore for HijackFenceKv {
 
   async fn write_batch(
     &self,
+    fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
-    self.inner.write_batch(item_li, deadline).await
+    self.inner.write_batch(fence_li, item_li, deadline).await
   }
 
   async fn delete_range(
     &self,
+    fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(start, end, deadline).await
+    self.inner.delete_range(fence_li, start, end, deadline).await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

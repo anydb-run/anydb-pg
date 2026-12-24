@@ -8,12 +8,12 @@ use core::{
 };
 use std::{alloc::System, borrow::Cow, io, net::Ipv4Addr, rc::Rc};
 
-use anydb_base::{Error as BaseError, Oid, SqlType, TimeoutBudget, TimeoutCfg};
-use anydb_net::{
-  CoreHook, CoreServer, IdleParkReq, IdleTls, NetListener, ProtocolServerSpi, RawConn,
-  ResumedConn, RunOutcome, Shutdown,
+use anydb_base::{Oid, SqlType, TimeoutBudget, TimeoutCfg};
+use anydb_net::{CoreHook, CoreServer, NetListener, NetTcpStream, NetUdsStream, Shutdown};
+use anydb_spi_net::{
+  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome, NetErr,
+  NetResult, ProtocolServerSpi, RawConn, RunOutcome, SpiResumedConn, SpiRunOutcome,
 };
-use anydb_spi_net::{DehydratedOverlay, HandshakeOutcome, IdleSessionSpi, InlineOutcome, NetResult};
 use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
 use anydb_spi_type::EngineId;
 use anydb_pg_proto::{
@@ -523,20 +523,23 @@ struct InlineHandler {
 }
 
 impl ProtocolServerSpi for InlineHandler {
+  type TcpStream = NetTcpStream;
+  type UdsStream = NetUdsStream;
   type Conn = InlineConn;
-  type Idle = InlineIdle;
+  type Session = InlineIdle;
+  type UserTls = ();
 
   async fn handshake(
     &self,
-    raw: RawConn,
+    raw: RawConn<Self::TcpStream, Self::UdsStream>,
     _abort: AbortToken,
-  ) -> Result<HandshakeOutcome<Self::Conn>, BaseError> {
+  ) -> Result<HandshakeOutcome<Self::Conn>, NetErr> {
     match raw {
       RawConn::Tcp(io, _peer) => Ok(HandshakeOutcome::Conn(InlineConn {
-        io,
+        io: io.into_inner(),
         prefix: Vec::new(),
       })),
-      RawConn::Uds(_) => Err(BaseError::Protocol("inline mock accepts TCP only")),
+      RawConn::Uds(_) => Err(NetErr::Protocol("inline mock accepts TCP only".into())),
     }
   }
 
@@ -545,7 +548,7 @@ impl ProtocolServerSpi for InlineHandler {
     mut conn: Self::Conn,
     abort: AbortToken,
     idle_park_delay: Duration,
-  ) -> RunOutcome<Self::Idle> {
+  ) -> SpiRunOutcome<Self> {
     let mut got = conn.prefix;
     while got.is_empty() {
       let (res, buf) = conn.io.read(vec![0_u8; 1]).await;
@@ -564,28 +567,31 @@ impl ProtocolServerSpi for InlineHandler {
       return RunOutcome::Closed;
     }
     RunOutcome::Idle(Box::new(IdleParkReq {
-      io: conn.io,
+      io: NetTcpStream::new(conn.io),
       tls: IdleTls::Plain,
       abort,
       session: InlineIdle,
+      idle_timeout_ms: 0,
       deep_delay_ms: 0,
+      tenant_id: None,
+      deadline_ms: None,
     }))
   }
 
   async fn resume(
     &self,
-    idle: ResumedConn<Self::Idle>,
+    idle: SpiResumedConn<Self>,
     _abort: AbortToken,
-  ) -> Result<Self::Conn, BaseError> {
+  ) -> Result<Self::Conn, NetErr> {
     Ok(InlineConn {
-      io: idle.io,
+      io: idle.io.into_inner(),
       prefix: idle.rx_prefix,
     })
   }
 
   fn try_inline_idle(
     &self,
-    _slot: &mut Self::Idle,
+    _slot: &mut Self::Session,
     rx_buf: &[u8],
     tx_buf: &mut Vec<u8>,
   ) -> InlineOutcome {

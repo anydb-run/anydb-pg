@@ -1,6 +1,6 @@
 //! End-to-end tests for Rust-as-config `PgPlugin`, built-in feature plugins, and PG 19 C-ABI extensions.
 
-use std::{borrow::Cow, error, rc::Rc};
+use std::{borrow::Cow, error};
 #[cfg(feature = "pg_abi")]
 use std::{
   env::temp_dir,
@@ -14,12 +14,12 @@ use std::{
 use anydb_mock_kv::spi::ScopedMemKvStore;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};
-use anydb_pg_engine::{AnyDbConfig, AnyDbInstance, QueryOutcome};
+use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, QueryOutcome};
 use anydb_pg_proto::PgResult;
 use anydb_plugin_core::{
-  PgPlugin, PluginFuncDef, PluginGucDef, PluginHost, PluginManifest, PluginOpDef, PluginSpec,
+  PgPlugin, PluginGucDef, PluginHost, PluginManifest, PluginOpDef, SpiPluginFuncDef,
 };
-use anydb_spi_type::{OwnedDatum, SqlType};
+use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use hio::MockRuntime;
 
 #[cfg(feature = "builtin_all")]
@@ -46,45 +46,75 @@ fn cell_text(out: &QueryOutcome, row: usize, col: usize) -> String {
 struct CustomMathPlugin;
 
 impl PgPlugin for CustomMathPlugin {
-  fn spec(&self) -> PluginSpec {
-    PluginSpec::new(PluginManifest::simple(
-      "custom_math",
-      "1.0",
-      "Custom Rust plugin test extension",
-    ))
-    .with_func_li(vec![PluginFuncDef::scalar(
+  fn manifest(&self) -> &PluginManifest {
+    static MANIFEST: PluginManifest =
+      PluginManifest::static_simple("custom_math", "1.0", "Custom Rust plugin test extension");
+    &MANIFEST
+  }
+
+  fn func_li(&self) -> &'static [SpiPluginFuncDef] {
+    const FUNCS: &[SpiPluginFuncDef] = &[SpiPluginFuncDef::static_scalar(
       "custom_scale_add",
-      vec![SqlType::Int4, SqlType::Int4],
+      &[SqlType::Int4, SqlType::Int4],
       SqlType::Int8,
-      Rc::new(fn_custom_scale_add),
-    )])
-    .with_op_li(vec![PluginOpDef {
-      symbol: "#+#".into(),
+    )];
+    FUNCS
+  }
+
+  fn op_li(&self) -> &'static [PluginOpDef] {
+    const OPS: &[PluginOpDef] = &[PluginOpDef {
+      symbol: Cow::Borrowed("#+#"),
       left_ty: Some(SqlType::Int4),
       right_ty: SqlType::Int4,
       ret_ty: SqlType::Int8,
-      func_name: "custom_scale_add".into(),
-    }])
-    .with_guc_li(vec![PluginGucDef {
-      name: "custom_math.scale".into(),
-      default_val: "3".into(),
-      short_desc: "Scale factor for custom_scale_add".into(),
-    }])
+      func_name: Cow::Borrowed("custom_scale_add"),
+    }];
+    OPS
+  }
+
+  fn guc_li(&self) -> &'static [PluginGucDef] {
+    const GUCS: &[PluginGucDef] = &[PluginGucDef {
+      name: Cow::Borrowed("custom_math.scale"),
+      default_val: Cow::Borrowed("3"),
+      short_desc: Cow::Borrowed("Scale factor for custom_scale_add"),
+    }];
+    GUCS
+  }
+
+  fn invoke_scalar(
+    &self,
+    name: &str,
+    arg_li: &[Datum<'_>],
+    host: &mut dyn PluginHost,
+  ) -> anydb_plugin_core::Result<OwnedDatum> {
+    if name == "custom_scale_add" {
+      return fn_custom_scale_add(arg_li, host);
+    }
+    Ok(OwnedDatum::Null)
+  }
+
+  fn invoke_set(
+    &self,
+    _name: &str,
+    _arg_li: &[OwnedDatum],
+    _host: &mut dyn PluginHost,
+  ) -> anydb_plugin_core::Result<Vec<Vec<OwnedDatum>>> {
+    Ok(Vec::new())
   }
 }
 
 fn fn_custom_scale_add(
-  args: &[OwnedDatum],
+  args: &[Datum<'_>],
   ctx: &mut dyn PluginHost,
 ) -> anydb_plugin_core::Result<OwnedDatum> {
   let a = match args[0] {
-    OwnedDatum::Int4(v) => i64::from(v),
-    OwnedDatum::Int8(v) => v,
+    Datum::Int4(v) => i64::from(v),
+    Datum::Int8(v) => v,
     _ => 0,
   };
   let b = match args[1] {
-    OwnedDatum::Int4(v) => i64::from(v),
-    OwnedDatum::Int8(v) => v,
+    Datum::Int4(v) => i64::from(v),
+    Datum::Int8(v) => v,
     _ => 0,
   };
   let scale = ctx
@@ -98,12 +128,28 @@ fn fn_custom_scale_add(
 struct DepBasePlugin;
 
 impl PgPlugin for DepBasePlugin {
-  fn spec(&self) -> PluginSpec {
-    PluginSpec::new(PluginManifest::simple(
-      "dep_base",
-      "1.0",
-      "Dependency target for install checks",
-    ))
+  fn manifest(&self) -> &PluginManifest {
+    static MANIFEST: PluginManifest =
+      PluginManifest::static_simple("dep_base", "1.0", "Dependency target for install checks");
+    &MANIFEST
+  }
+
+  fn invoke_scalar(
+    &self,
+    _name: &str,
+    _arg_li: &[Datum<'_>],
+    _host: &mut dyn PluginHost,
+  ) -> anydb_plugin_core::Result<OwnedDatum> {
+    Ok(OwnedDatum::Null)
+  }
+
+  fn invoke_set(
+    &self,
+    _name: &str,
+    _arg_li: &[OwnedDatum],
+    _host: &mut dyn PluginHost,
+  ) -> anydb_plugin_core::Result<Vec<Vec<OwnedDatum>>> {
+    Ok(Vec::new())
   }
 }
 
@@ -111,10 +157,38 @@ impl PgPlugin for DepBasePlugin {
 struct DepUserPlugin;
 
 impl PgPlugin for DepUserPlugin {
-  fn spec(&self) -> PluginSpec {
-    let mut manifest = PluginManifest::simple("dep_user", "1.0", "Depends on dep_base");
-    manifest.require_li = Cow::Owned(vec![Cow::Borrowed("dep_base")]);
-    PluginSpec::new(manifest)
+  fn manifest(&self) -> &PluginManifest {
+    const REQUIRES: &[Cow<'static, str>] = &[Cow::Borrowed("dep_base")];
+    static MANIFEST: PluginManifest = PluginManifest {
+      name: Cow::Borrowed("dep_user"),
+      default_version: Cow::Borrowed("1.0"),
+      comment: Cow::Borrowed("Depends on dep_base"),
+      relocatable: true,
+      superuser: false,
+      schema: None,
+      require_li: Cow::Borrowed(REQUIRES),
+      module_pathname: None,
+      feature_name: None,
+    };
+    &MANIFEST
+  }
+
+  fn invoke_scalar(
+    &self,
+    _name: &str,
+    _arg_li: &[Datum<'_>],
+    _host: &mut dyn PluginHost,
+  ) -> anydb_plugin_core::Result<OwnedDatum> {
+    Ok(OwnedDatum::Null)
+  }
+
+  fn invoke_set(
+    &self,
+    _name: &str,
+    _arg_li: &[OwnedDatum],
+    _host: &mut dyn PluginHost,
+  ) -> anydb_plugin_core::Result<Vec<Vec<OwnedDatum>>> {
+    Ok(Vec::new())
   }
 }
 
@@ -122,7 +196,7 @@ impl PgPlugin for DepUserPlugin {
 fn builtin_dependency_check_is_database_scoped() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let mut instance = AnyDbInstance::builder(AnyDbConfig::default())
+    let mut instance = AnyDbBuilder::new(AnyDbConfig::default())
       .with_plugin_factory(|| DepBasePlugin)
       .with_plugin_factory(|| DepUserPlugin)
       .build_mock()
@@ -167,7 +241,7 @@ fn builtin_dependency_check_is_database_scoped() -> TestResult {
 fn custom_rust_plugin_builder_e2e() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::builder(AnyDbConfig::default())
+    let instance = AnyDbBuilder::new(AnyDbConfig::default())
       .with_auto_plugin(CustomMathPlugin)
       .build_mock()
       .await?;
@@ -548,7 +622,7 @@ fn extension_install_rolls_back_with_the_transaction() -> TestResult {
 fn failed_extension_install_leaks_nothing() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::builder(AnyDbConfig::default())
+    let instance = AnyDbBuilder::new(AnyDbConfig::default())
       .with_plugin_factory(|| DepBasePlugin)
       .with_plugin_factory(|| DepUserPlugin)
       .build_mock()

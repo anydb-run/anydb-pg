@@ -18,7 +18,7 @@ use super::{
   *,
 };
 use crate::{
-  engine::{EmbedCatalog, EngineCtx, PendingKvStore},
+  engine::EmbedCatalog,
   pl_host::{SpiCache, SqlUdfEval, SqlUdfReq, UdfHook},
 };
 
@@ -41,7 +41,7 @@ pub(crate) struct PartSysHostReq<'a, B: KvStore + Clone + 'static> {
 
 pub(crate) fn build_sys_host_for_part<B: KvStore + Clone + 'static>(
   req: PartSysHostReq<'_, B>,
-) -> Rc<PgHost> {
+) -> Rc<PgHost<B>> {
   let PartSysHostReq {
     engine,
     auth,
@@ -99,8 +99,7 @@ pub(crate) fn build_sys_host_for_part<B: KvStore + Clone + 'static>(
     udf_eval,
     guc,
   );
-  let mut provider =
-    PgExecProvider::<PendingKvStore, UnavailableAdvisory, UnavailableRefill>::base(
+  let mut provider = PgExecProvider::<B, UnavailableAdvisory, UnavailableRefill>::base(
       PgSysViewProvider::new(sys_ctx, source),
       UnavailableAdvisory,
       UnavailableRefill,

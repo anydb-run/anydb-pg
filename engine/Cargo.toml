@@ -14,7 +14,8 @@ homepage.workspace = true
 workspace = true
 
 [features]
-default = []
+default = ["builtin_all"]
+cron = ["dep:anydb_cron_sched", "dep:anydb_spi_cron", "dep:cron_tick"]
 builtin_all = [
   "pg_trgm",
   "pgcrypto",
@@ -61,14 +62,14 @@ anydb_spi_net.workspace = true
 anydb_rel_sys.workspace = true
 rel_derive.workspace = true
 anydb_plugin_core.workspace = true
-anydb_cron_sched.workspace = true
+anydb_cron_sched = { workspace = true, optional = true }
 icode.workspace = true
 ipnet.workspace = true
 anydb_autoid.workspace = true
 anydb_base.workspace = true
 anydb_catalog.workspace = true
 anydb_cdc.workspace = true
-anydb_spi_cron.workspace = true
+anydb_spi_cron = { workspace = true, optional = true }
 anydb_spi_type.workspace = true
 anydb_ddl.workspace = true
 anydb_exec.workspace = true
@@ -101,7 +102,7 @@ hio_ctrl.workspace = true
 hio_conn.workspace = true
 record_boundary.workspace = true
 hlc_clock.workspace = true
-cron_tick.workspace = true
+cron_tick = { workspace = true, optional = true }
 anydb_spi_kv.workspace = true
 hio_exec.workspace = true
 hio_chan = { workspace = true, features = ["rt"] }
@@ -137,3 +138,8 @@ required-features = ["pgvector"]
 name = "pgext"
 path = "tests/pgext.rs"
 required-features = ["pgext"]
+
+[[test]]
+name = "r38_pg_cron_test"
+path = "tests/r38_pg_cron_test.rs"
+required-features = ["cron"]

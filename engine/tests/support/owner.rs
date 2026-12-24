@@ -21,7 +21,7 @@ pub(super) async fn build(org: &str) -> Result<Fixture, String> {
     .seed(org, "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|err| err.to_string())?;
-  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org)).map_err(|err| err.to_string())?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), Some(org));
   let admin_id = login(&auth, org, "admin", "main_db").await?;
   Ok(Fixture {
     admin: EmbedSqlSession::new(Rc::clone(&engine), admin_id),

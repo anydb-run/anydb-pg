@@ -22,7 +22,7 @@ use anydb_spi_kv::{CdcEvent, CdcOp, KvStore};
 use anydb_spi_rel::{RelRow, SpiRowCodec, StaticTable};
 use anydb_spi_sql::ChangeOp;
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{KeyspaceSlot, RowCodec, RowRef, RowScratch, TableId};
+use anydb_spi_type::{KeyspaceSlot, RowCodec, RowScratch, TableId};
 use hio::{Either, rt::PlatWake, select, yield_now};
 use hio_chan::{MAsyncRx, mpmc};
 use hio_sync::Notify;
@@ -468,20 +468,13 @@ pub(crate) fn apply_admin_change_li<B: KvStore + Clone + 'static>(
       let mut scratch = RowScratch::new();
       if let Ok(decoded) =
         SpiRowCodec.decode_row(PrincipalRow::SCHEMA.col_li, raw, &[], &mut scratch)
+        && let Ok(row) = PrincipalRow::decode(&decoded)
       {
-        let mut col_id_li = Vec::with_capacity(decoded.len());
-        let mut datum_li = Vec::with_capacity(decoded.len());
-        for (col_id, datum) in decoded.iter() {
-          col_id_li.push(col_id);
-          datum_li.push(datum);
-        }
-        if let Ok(row) = PrincipalRow::decode(&RowRef::new(&col_id_li, &datum_li)) {
-          engine.set_account_frozen_cached(
-            OrgId::new(tenant_id),
-            &row.name,
-            row.frozen || row.disabled,
-          );
-        }
+        engine.set_account_frozen_cached(
+          OrgId::new(tenant_id),
+          &row.name,
+          row.frozen || row.disabled,
+        );
       }
     }
   }

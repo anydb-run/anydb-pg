@@ -45,13 +45,15 @@ use infra::{CoreClient, CoreSnapshotState};
 pub use session::{SessionHandle, own_output};
 use topology::{CONTROL_RING_CAP, MESH_RING_CAP, USAGE_RING_CAP, usage_flush_budget};
 pub use topology::{
-  InvalidationRx, run_topology, run_topology_with_boot, run_topology_with_plugin_set,
+  InvalidationRx, resolve_topology_plan, run_topology_unpinned_with_boot,
+  run_topology_unpinned_with_boot_io, run_topology_with_boot, run_topology_with_resolved,
+  run_topology_with_resolved_io,
 };
 
 use crate::{
   AnyDbConfig, Error, Result,
   cdc_feed::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen, advance_gc, coalesce_batch_invalidation_li},
-  engine::{PendingKvStore, PgRoleRecord},
+  engine::PgRoleRecord,
 };
 
 /// One pinned core of the instance.
@@ -186,7 +188,7 @@ impl Drop for SingletonGuard {
 /// so a boot path may inject the simulator or a recording source without naming
 /// any storage enum.
 pub struct AnyDbInstance<
-  B: KvStore + Clone + 'static = PendingKvStore,
+  B: KvStore + Clone + 'static,
   S: CdcFeedSpi = BackgroundCdcFeed,
 > {
   cfg: AnyDbConfig,
@@ -229,38 +231,6 @@ pub struct AnyDbInstance<
   last_gc_ms: u64,
   shutdown: bool,
   _guard: SingletonGuard,
-}
-
-impl AnyDbInstance<PendingKvStore, BackgroundCdcFeed> {
-  /// Starts a fluent builder for customizing plugins and native C-ABI search paths.
-  #[must_use]
-  pub fn builder(cfg: AnyDbConfig) -> AnyDbBuilder {
-    AnyDbBuilder::new(cfg)
-  }
-
-  /// Creates the instance from `cfg` over the configured local storage backend.
-  ///
-  /// # Errors
-  ///
-  /// Returns a configuration, topology, catalog or watcher failure. A second
-  /// live instance in the same process reports [`Error::DuplicateInstance`].
-  pub async fn new(cfg: AnyDbConfig) -> Result<Self> {
-    pinned(|| Self::builder(cfg).build()).await
-  }
-
-  /// Boots an embedded instance applying `plugin_set` during engine initialization.
-  async fn build_with_plugin_set(
-    cfg: AnyDbConfig,
-    plugin_set: &PluginSet,
-    seed: bool,
-  ) -> Result<Self> {
-    let cfg = cfg.validate()?;
-    let engine = pinned(|| EngineCtx::new_real(&cfg)).await?;
-    // Capture the feed start before any database is loaded lazily, so an
-    // object event committed between boot and the first load is replayed.
-    let cdc_start_ts = Tso::new(engine.store.tso.tso().await?);
-    pinned(|| Self::from_engine_opt(cfg.into_inner(), engine, plugin_set, cdc_start_ts, seed)).await
-  }
 }
 
 impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
@@ -331,7 +301,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
     } else {
       (None, false)
     };
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(DEFAULT_ORG))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some(DEFAULT_ORG));
     let watch = MeshSpscMatrix::new(core_li.len(), MESH_RING_CAP)?;
     let watch_dirty_li = vec![VecDeque::new(); core_li.len()];
     let (usage_sender, usage_receiver) = channel_pair(USAGE_RING_CAP);

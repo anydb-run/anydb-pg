@@ -16,6 +16,7 @@ use crate::{
   cluster::{SessionActivity, SessionCancel, embedded_pid},
   engine,
 };
+#[cfg(feature = "cron")]
 pub mod cron;
 pub(crate) mod ddl;
 pub use ddl::PgTenantDestroy;
@@ -97,7 +98,7 @@ use self::{
   repl_pub::try_exec_repl_pub_query,
 };
 use crate::{
-  engine::{EmbedCatalog, EngineCtx, PendingKvStore, SequenceEvalGuard},
+  engine::{EmbedCatalog, EngineCtx, SequenceEvalGuard},
   plugin_txn::{DbUndoOp, PluginTxnState},
   tier2::{AfterTriggerState, GinDocAllocator, GinOp, GinPending, GinWriteCtx, Tier2Error},
 };
@@ -169,7 +170,7 @@ struct Prepared {
 }
 
 /// One bound portal.
-struct Portal<B: KvStore + Clone + 'static = PendingKvStore> {
+struct Portal<B: KvStore + Clone + 'static> {
   active: bool,
   stmt: String,
   param_format_li: Vec<FormatCode>,
@@ -603,7 +604,7 @@ impl SqlCursor {
 }
 
 /// Embedded executor bound to one authenticated session.
-pub struct EmbedSqlSession<B: KvStore + Clone + 'static = PendingKvStore> {
+pub struct EmbedSqlSession<B: KvStore + Clone + 'static> {
   engine: Rc<EngineCtx<B>>,
   /// Effective and login identity of the session.
   identity: IdentityPlane,

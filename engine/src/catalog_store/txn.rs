@@ -80,7 +80,7 @@ pub(crate) async fn put_table_with_gc<B: KvStore + Clone + 'static>(
   } else {
     1
   };
-  let deadline = budget.effective_deadline_ms(Instant::now());
+  let deadline = budget.effective_deadline_ms(Instant::now())?;
 
   for attempt in 0..max_attempts {
     let txn = backend.begin(deadline).await?;

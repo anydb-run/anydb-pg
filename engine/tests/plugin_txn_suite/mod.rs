@@ -51,7 +51,7 @@ fn rollback_restores_dropped_c_func_catalog_row() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let instance = support::BuildMock::build_mock(
-      AnyDbInstance::builder(AnyDbConfig::default()).with_native_dir(fixture_dir),
+      AnyDbBuilder::new(AnyDbConfig::default()).with_native_dir(fixture_dir),
     )
     .await?;
     let mut session = instance.session()?;
@@ -119,7 +119,7 @@ fn rollback_restores_replaced_c_func_handler() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let instance = support::BuildMock::build_mock(
-      AnyDbInstance::builder(AnyDbConfig::default()).with_native_dir(fixture_dir),
+      AnyDbBuilder::new(AnyDbConfig::default()).with_native_dir(fixture_dir),
     )
     .await?;
     let mut session = instance.session()?;

@@ -14,10 +14,10 @@ use anydb_pg_engine::{
   cdc_feed::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
 };
 use anydb_spi_kv::{
-  CommitRes, DeadlineMs, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
-  LockWaitPolicy, ScanStatus, WriteCond, WriteItem,
+  CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
-use anydb_spi_type::KeyspaceCodec;
+use anydb_spi_type::{DeadlineMs, KeyspaceCodec};
 use hio_sync::Notify;
 use hlc_clock::HlcTs;
 
@@ -75,6 +75,7 @@ pub struct ProbeMetric {
   pub scripted_tso_q: RefCell<VecDeque<u64>>,
   pub last_hlc: Cell<Option<HlcTs>>,
   pub scan_gate: RefCell<Option<ScanGatePair>>,
+  pub pause_gate: RefCell<Option<Rc<Notify>>>,
   pub write_commit_cnt: Cell<u64>,
   pub rollback_cnt: Cell<u64>,
   pub delete_range_cnt: Cell<u64>,
@@ -99,6 +100,19 @@ pub struct ProbeMetric {
 }
 
 impl ProbeMetric {
+  pub(crate) async fn wait_yield_or_pause(&self) {
+    if self.yield_each_call.get() {
+      hio::yield_now().await;
+    }
+    loop {
+      let gate = self.pause_gate.borrow().clone();
+      let Some(gate) = gate else {
+        break;
+      };
+      gate.notified().await;
+    }
+  }
+
   /// Resets every counter and clears recorded scan vectors.
   pub fn reset(&self) {
     self.begin_cnt.set(0);
@@ -339,9 +353,7 @@ impl KvTxn for ProbeTxn {
   }
 
   async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
-    if self.metric.yield_each_call.get() {
-      hio::yield_now().await;
-    }
+    self.metric.wait_yield_or_pause().await;
     if let Some(ProbeFault::GetErr(err)) = self
       .metric
       .pop_matching(|f| matches!(f, ProbeFault::GetErr(_)))
@@ -383,9 +395,7 @@ impl KvTxn for ProbeTxn {
   }
 
   async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
-    if self.metric.yield_each_call.get() {
-      hio::yield_now().await;
-    }
+    self.metric.wait_yield_or_pause().await;
     let gate = self.metric.scan_gate.borrow_mut().take();
     if let Some((entered, resume)) = gate {
       entered.notify_one();
@@ -408,9 +418,7 @@ impl KvTxn for ProbeTxn {
     out: &mut KvBatch,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<ScanStatus> {
-    if self.metric.yield_each_call.get() {
-      hio::yield_now().await;
-    }
+    self.metric.wait_yield_or_pause().await;
     let gate = self.metric.scan_gate.borrow_mut().take();
     if let Some((entered, resume)) = gate {
       entered.notify_one();
@@ -510,14 +518,16 @@ impl KvTxn for ProbeTxn {
     self.inner.lock_keys(key_li, mode, wait, deadline).await
   }
 
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
   fn unlock_keys(&mut self, key_li: &[&[u8]]) -> impl Future<Output = KvResult<()>> {
     self.inner.unlock_keys(key_li)
   }
 
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
-    if self.metric.yield_each_call.get() {
-      hio::yield_now().await;
-    }
+  async fn commit(self, fence_li: &[ShardFence], deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+    self.metric.wait_yield_or_pause().await;
     self
       .metric
       .commit_is_table_lock_li
@@ -560,11 +570,11 @@ impl KvTxn for ProbeTxn {
           return Err(err);
         }
         ProbeFault::CommitReplyLoss(err) => {
-          let _ = self.inner.commit(deadline).await?;
+          let _ = self.inner.commit(fence_li, deadline).await?;
           return Err(err);
         }
         ProbeFault::CommitReplyLossThenGetErr(commit_err, get_err) => {
-          let _ = self.inner.commit(deadline).await?;
+          let _ = self.inner.commit(fence_li, deadline).await?;
           self.metric.push_fault(ProbeFault::GetErr(get_err));
           return Err(commit_err);
         }
@@ -581,7 +591,7 @@ impl KvTxn for ProbeTxn {
       .metric
       .write_commit_cnt
       .set(self.metric.write_commit_cnt.get().saturating_add(1));
-    let res = self.inner.commit(deadline).await?;
+    let res = self.inner.commit(fence_li, deadline).await?;
     if let Ok(tso) = anydb_cdc::hlc_to_tso(res.commit_ts) {
       self
         .metric
@@ -614,6 +624,10 @@ impl KvTxn for ProbeTxn {
 impl KvStore for ProbeStore {
   type Txn = ProbeTxn;
 
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
   fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
   }
@@ -634,6 +648,21 @@ impl KvStore for ProbeStore {
     let byte = out.as_ref().map_or(0_u64, |v| v.len() as u64);
     self.metric.record_get_keys(&[key], read_ts, byte);
     Ok(out)
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    if let Some(ProbeFault::GetErr(err)) = self
+      .metric
+      .pop_matching(|f| matches!(f, ProbeFault::GetErr(_)))
+    {
+      return Err(err);
+    }
+    self.inner.get_versioned(key, read_ts, deadline).await
   }
 
   async fn batch_get(
@@ -667,9 +696,7 @@ impl KvStore for ProbeStore {
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<Vec<KvPair>> {
-    if self.metric.yield_each_call.get() {
-      hio::yield_now().await;
-    }
+    self.metric.wait_yield_or_pause().await;
     let gate = self.metric.scan_gate.borrow_mut().take();
     if let Some((entered, resume)) = gate {
       entered.notify_one();
@@ -693,9 +720,7 @@ impl KvStore for ProbeStore {
     out: &mut KvBatch,
     deadline: Option<DeadlineMs>,
   ) -> KvResult<ScanStatus> {
-    if self.metric.yield_each_call.get() {
-      hio::yield_now().await;
-    }
+    self.metric.wait_yield_or_pause().await;
     let gate = self.metric.scan_gate.borrow_mut().take();
     if let Some((entered, resume)) = gate {
       entered.notify_one();
@@ -721,6 +746,7 @@ impl KvStore for ProbeStore {
 
   async fn write_batch(
     &self,
+    fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
@@ -743,11 +769,12 @@ impl KvStore for ProbeStore {
       .metric
       .write_commit_cnt
       .set(self.metric.write_commit_cnt.get().saturating_add(1));
-    self.inner.write_batch(item_li, deadline).await
+    self.inner.write_batch(fence_li, item_li, deadline).await
   }
 
   async fn delete_range(
     &self,
+    fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
@@ -756,13 +783,14 @@ impl KvStore for ProbeStore {
       .metric
       .delete_range_cnt
       .set(self.metric.delete_range_cnt.get().saturating_add(1));
-    self.inner.delete_range(start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
-    if self.metric.yield_each_call.get() {
-      hio::yield_now().await;
-    }
+    self.metric.wait_yield_or_pause().await;
     self
       .metric
       .begin_cnt

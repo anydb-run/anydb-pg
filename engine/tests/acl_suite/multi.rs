@@ -38,7 +38,7 @@ fn grant_option_delegation_revoke_grant_option_and_legacy_codec() -> TestResult 
     let (org, db, _) = engine
       .seed(org_name, "main_db", "admin", TimeoutCeiling::default())
       .await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some(org_name));
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
       login(&auth, org_name, "admin", "main_db").await?,
@@ -99,7 +99,7 @@ fn grant_option_delegation_revoke_grant_option_and_legacy_codec() -> TestResult 
     node_b
       .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await?;
-    let auth_b = PgOrgAuth::new(Rc::clone(&node_b), 1, Some(org_name))?;
+    let auth_b = PgOrgAuth::new(Rc::clone(&node_b), Some(org_name));
     let mut bob_b = EmbedSqlSession::new(
       Rc::clone(&node_b),
       login(&auth_b, org_name, "bob", "main_db").await?,
@@ -201,7 +201,7 @@ fn multi_database_acl_and_create_schema() -> TestResult {
     let (org, ..) = engine
       .seed(org_name, "db_a", "admin", TimeoutCeiling::default())
       .await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some(org_name));
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
       login(&auth, org_name, "admin", "db_a").await?,
@@ -236,7 +236,7 @@ fn multi_database_acl_and_create_schema() -> TestResult {
 
     // Verify multi-DB grants survive a fresh core reload.
     let node_b = Rc::new(engine.clone_core(&cfg)?);
-    let auth_b = PgOrgAuth::new(Rc::clone(&node_b), 1, Some(org_name))?;
+    let auth_b = PgOrgAuth::new(Rc::clone(&node_b), Some(org_name));
     assert!(login(&auth_b, org_name, "scoped", "db_a").await.is_err());
     let _ = login(&auth_b, org_name, "scoped", "db_b").await?;
     let _ = org;
@@ -255,7 +255,7 @@ fn view_matview_sequence_schema_type_acl_and_owner_to_persistence() -> TestResul
     let (org, db, _) = engine
       .seed(org_name, "main_db", "admin", TimeoutCeiling::default())
       .await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org_name))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some(org_name));
     let mut admin = EmbedSqlSession::new(
       Rc::clone(&engine),
       login(&auth, org_name, "admin", "main_db").await?,
@@ -385,7 +385,7 @@ fn view_matview_sequence_schema_type_acl_and_owner_to_persistence() -> TestResul
     node_b
       .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
       .await?;
-    let auth_b = PgOrgAuth::new(Rc::clone(&node_b), 1, Some(org_name))?;
+    let auth_b = PgOrgAuth::new(Rc::clone(&node_b), Some(org_name));
     let mut bob_b = EmbedSqlSession::new(
       Rc::clone(&node_b),
       login(&auth_b, org_name, "bob", "main_db").await?,

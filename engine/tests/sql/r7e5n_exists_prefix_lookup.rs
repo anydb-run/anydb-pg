@@ -32,7 +32,7 @@ async fn build() -> Result<(EmbedSqlSession<ProbeStore>, Rc<ProbeMetric>), Strin
     .await
     .map_err(|e| e.to_string())?;
   let auth =
-    PgOrgAuth::new(Rc::clone(&engine), 0, Some("exists_prefix_org")).map_err(|e| e.to_string())?;
+    PgOrgAuth::new(Rc::clone(&engine), Some("exists_prefix_org"));
   let admin = auth::login(&auth, "exists_prefix_org", "admin", "main_db").await?;
   Ok((EmbedSqlSession::new(engine, admin), metric))
 }

@@ -57,7 +57,7 @@ impl<C: CatalogView> Binder<'_, C> {
   }
 
   fn has_nested_srf(&self, id: ExprId) -> bool {
-    if self.plan.as_ref().is_set_returning(id) {
+    if self.plan.as_ref().is_srf_node(id) {
       return false;
     }
     self.plan.as_ref().expr_contains_srf(id)
@@ -149,7 +149,7 @@ impl<C: CatalogView> Binder<'_, C> {
     lower_item_li: &mut Vec<ProjectItem>,
     lower_map: &mut HashMap<u32, u32>,
   ) -> Result<ExprId> {
-    if self.plan.as_ref().is_set_returning(id) {
+    if self.plan.as_ref().is_srf_node(id) {
       return self.push_lower_expr(id, lower_item_li, lower_map);
     }
     if !self.plan.as_ref().expr_contains_srf(id) {

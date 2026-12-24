@@ -18,14 +18,14 @@ use super::{
   *,
 };
 use crate::{
-  engine::{EmbedCatalog, PendingKvStore, SequenceEvalGuard},
+  engine::{EmbedCatalog, SequenceEvalGuard},
   pl_host::{EmbedRoutineHost, HostReq, RoutineTrampoline, SpiCache},
   sql::dml_host::{FkRefCache, HnswBuffer, MIN_WORK_MEM, run_dml_cte},
   static_rel::StaticScanMap,
 };
 
 /// System-view host used by standalone routine evaluation.
-pub(crate) type PgHost = SysEvalHost<PgHostProvider>;
+pub(crate) type PgHost<B> = SysEvalHost<PgHostProvider<B>>;
 /// System-view host provider used by one compiled statement.
 pub(crate) type PgQueryHost<B> = SysEvalHost<PgQueryProvider<B>>;
 /// Mounted trigger transition tables keyed by their synthetic [`TableId`].
@@ -36,7 +36,7 @@ pub(crate) type GucUpdateLi = Rc<RefCell<Vec<GucWrite>>>;
 pub(crate) type StaticRelTxnHandle<B> = Rc<Mutex<Option<KvRelTxn<B>>>>;
 
 /// Shared execution inputs passed from the session into query compilation.
-pub(crate) struct BridgeCtx<'a, B: KvStore + Clone + 'static = PendingKvStore> {
+pub(crate) struct BridgeCtx<'a, B: KvStore + Clone + 'static> {
   pub engine: &'a EngineCtx<B>,
   /// Shared engine handle used to build detached routine hosts.
   pub engine_rc: Rc<EngineCtx<B>>,
@@ -154,7 +154,7 @@ pub(crate) fn exec_query_tracker(work_mem: usize) -> MemTracker {
 }
 
 /// Session state and optimizer products passed to one plan compilation.
-pub(super) struct PlanCompileCfg<B: KvStore + Clone + 'static = PendingKvStore> {
+pub(super) struct PlanCompileCfg<B: KvStore + Clone + 'static> {
   /// Optional PL/SQL and system-view host.
   pub(super) sys_host: Option<Rc<PgQueryHost<B>>>,
   /// Rows already materialized by data-modifying CTEs.

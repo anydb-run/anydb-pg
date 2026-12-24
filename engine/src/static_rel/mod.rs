@@ -9,8 +9,9 @@
 use anydb_base::{JsonbDoc, SqlArray};
 use anydb_spi_rel::{ColumnMeta as AnydbSpiRelColumnMeta, IndexKind, IndexState};
 use anydb_spi_type::{
-  DatabaseId as AnydbSpiTypeDatabaseId, InetAddr, OrgId as AnydbSpiTypeOrgId, OwnedArray,
-  OwnedDecimal, OwnedJsonb, SqlType as AnydbSpiTypeSqlType,
+  ArrayRef, DatabaseId as AnydbSpiTypeDatabaseId, Datum as SpiDatum, DecimalRef, InetAddr,
+  JsonbRef, OrgId as AnydbSpiTypeOrgId, OwnedArray, OwnedDecimal, OwnedJsonb,
+  SqlType as AnydbSpiTypeSqlType,
 };
 use ipnet::{IpNet, Ipv4Net, Ipv6Net};
 mod dml;
@@ -198,6 +199,54 @@ pub(crate) const fn base_to_spi_sql_type(ty: SqlType) -> anydb_spi_type::SqlType
   }
 }
 
+/// Converts a borrowed zero-copy `anydb_spi_type::Datum` into `anydb_base::OwnedDatum`.
+pub(crate) fn spi_datum_to_base(datum: SpiDatum<'_>) -> anydb_base::OwnedDatum {
+  use anydb_base::{CompactI128, CompactU128, OwnedDatum as B, SqlInterval};
+  use anydb_spi_type::Datum as S;
+  use uuid::Uuid;
+  match datum {
+    S::Null => B::Null,
+    S::Bool(v) => B::Bool(v),
+    S::Int1(v) => B::Int1(v),
+    S::Uint1(v) => B::Uint1(v),
+    S::Int2(v) => B::Int2(v),
+    S::Uint2(v) => B::Uint2(v),
+    S::Int4(v) => B::Int4(v),
+    S::Uint4(v) => B::Uint4(v),
+    S::Int8(v) => B::Int8(v),
+    S::Uint8(v) => B::Uint8(v),
+    S::Int128(v) => B::Int128(CompactI128::new(v.get())),
+    S::Uint128(v) => B::Uint128(CompactU128::new(v.get())),
+    S::Float4(v) => B::Float4(v),
+    S::Float8(v) => B::Float8(v),
+    S::Text(v) => B::Text(v.into()),
+    S::Bytea(v) => B::Bytea(v.into()),
+    S::Uuid(v) => B::Uuid(Uuid::from_bytes(v.0)),
+    S::Timestamp(v) => B::timestamp_micros(v).unwrap_or(B::Null),
+    S::Date(v) => B::Date(v),
+    S::Time(v) => B::Time(v),
+    S::TimeTz(t, z) => B::TimeTz(t, z),
+    S::Interval(i) => B::Interval(SqlInterval {
+      month: i.month,
+      day: i.day,
+      micro: i.micro,
+    }),
+    S::Vector(v) => B::Vector(v.to_vec()),
+    S::Oid(v) => B::Oid(v),
+    S::Jsonb(v) => JsonbDoc::from_vec(v.as_bytes().to_vec()).map_or(B::Null, B::Jsonb),
+    S::Inet(v) => match v {
+      InetAddr::V4 { addr, prefix } => {
+        Ipv4Net::new(addr.into(), prefix).map_or(B::Null, |net| B::Inet(net.into()))
+      }
+      InetAddr::V6 { addr, prefix } => {
+        Ipv6Net::new(addr.into(), prefix).map_or(B::Null, |net| B::Inet(net.into()))
+      }
+    },
+    S::Numeric(v) => anydb_tuple::decode_decimal(v.as_bytes()).map_or(B::Null, B::Numeric),
+    S::Array(v) => SqlArray::from_raw_bytes(v.as_bytes().to_vec().into()).map_or(B::Null, B::Array),
+  }
+}
+
 /// Converts a zero-dependency `anydb_spi_type::OwnedDatum` into `anydb_base::OwnedDatum`.
 pub(crate) fn spi_to_base_datum(datum: anydb_spi_type::OwnedDatum) -> anydb_base::OwnedDatum {
   use anydb_base::{CompactI128, CompactU128, OwnedDatum as B, SqlInterval};
@@ -243,6 +292,108 @@ pub(crate) fn spi_to_base_datum(datum: anydb_spi_type::OwnedDatum) -> anydb_base
     },
     S::Numeric(v) => anydb_tuple::decode_decimal(v.as_bytes()).map_or(B::Null, B::Numeric),
     S::Array(v) => SqlArray::from_raw_bytes(v.as_bytes().to_vec().into()).map_or(B::Null, B::Array),
+  }
+}
+
+/// Borrows `anydb_base::OwnedDatum` zero-copy into `anydb_spi_type::Datum`.
+///
+/// Returns `None` only for `OwnedDatum::Numeric`, which requires encoding into
+/// a caller-supplied temporary byte scratch buffer.
+#[inline]
+pub(crate) fn base_to_spi_datum_borrowed(datum: &anydb_base::OwnedDatum) -> Option<SpiDatum<'_>> {
+  use anydb_base::OwnedDatum as B;
+  use anydb_spi_type::{CompactI128, CompactU128, SqlInterval, UuidBytes};
+  Some(match datum {
+    B::Null => SpiDatum::Null,
+    B::Bool(v) => SpiDatum::Bool(*v),
+    B::Int1(v) => SpiDatum::Int1(*v),
+    B::Uint1(v) => SpiDatum::Uint1(*v),
+    B::Int2(v) => SpiDatum::Int2(*v),
+    B::Uint2(v) => SpiDatum::Uint2(*v),
+    B::Int4(v) => SpiDatum::Int4(*v),
+    B::Uint4(v) => SpiDatum::Uint4(*v),
+    B::Int8(v) => SpiDatum::Int8(*v),
+    B::Uint8(v) => SpiDatum::Uint8(*v),
+    B::Int128(v) => SpiDatum::Int128(CompactI128::from_i128(v.get())),
+    B::Uint128(v) => SpiDatum::Uint128(CompactU128::from_u128(v.get())),
+    B::Float4(v) => SpiDatum::Float4(*v),
+    B::Float8(v) => SpiDatum::Float8(*v),
+    B::Text(v) => SpiDatum::Text(v.as_str()),
+    B::Bytea(v) => SpiDatum::Bytea(v.as_slice()),
+    B::Uuid(v) => SpiDatum::Uuid(UuidBytes::new(*v.as_bytes())),
+    B::Timestamp(v) => SpiDatum::Timestamp(v.as_microsecond()),
+    B::Date(v) => SpiDatum::Date(*v),
+    B::Time(v) => SpiDatum::Time(*v),
+    B::TimeTz(t, z) => SpiDatum::TimeTz(*t, *z),
+    B::Interval(i) => SpiDatum::Interval(SqlInterval {
+      month: i.month,
+      day: i.day,
+      micro: i.micro,
+    }),
+    B::Vector(v) => SpiDatum::Vector(v.as_slice()),
+    B::Oid(v) => SpiDatum::Oid(*v),
+    B::Jsonb(v) => SpiDatum::Jsonb(JsonbRef::new(v.as_bytes())),
+    B::Inet(v) => match v {
+      IpNet::V4(net) => {
+        InetAddr::v4(net.addr().octets(), net.prefix_len()).map_or(SpiDatum::Null, SpiDatum::Inet)
+      }
+      IpNet::V6(net) => {
+        InetAddr::v6(net.addr().octets(), net.prefix_len()).map_or(SpiDatum::Null, SpiDatum::Inet)
+      }
+    },
+    B::Numeric(_) => return None,
+    B::Array(v) => SpiDatum::Array(ArrayRef::new(v.as_bytes())),
+  })
+}
+
+/// Encodes any `OwnedDatum::Numeric` entries in `arg_li` into `numeric_scratch` and
+/// returns `(arg_idx, start, end)` spans so the caller can populate borrowed [`SpiDatum`] views.
+pub(crate) fn encode_base_numerics(
+  arg_li: &[anydb_base::OwnedDatum],
+  numeric_scratch: &mut Vec<u8>,
+  span_li: &mut Vec<(usize, usize, usize)>,
+) {
+  numeric_scratch.clear();
+  span_li.clear();
+  for (idx, datum) in arg_li.iter().enumerate() {
+    if let anydb_base::OwnedDatum::Numeric(dec) = datum {
+      let start = numeric_scratch.len();
+      if anydb_tuple::encode_decimal_value(dec, numeric_scratch).is_ok() {
+        span_li.push((idx, start, numeric_scratch.len()));
+      } else {
+        numeric_scratch.truncate(start);
+        span_li.push((idx, start, start));
+      }
+    }
+  }
+}
+
+/// Builds borrowed [`SpiDatum`] views for `arg_li` into `out`, using `numeric_buf`
+/// and `span_li` only when `OwnedDatum::Numeric` is present.
+#[inline]
+pub(crate) fn fill_borrowed_spi_args<'a>(
+  arg_li: &'a [anydb_base::OwnedDatum],
+  out: &mut [SpiDatum<'a>],
+  numeric_buf: &'a [u8],
+  span_li: &[(usize, usize, usize)],
+) {
+  debug_assert_eq!(arg_li.len(), out.len());
+  let mut span_cursor = 0usize;
+  for (idx, datum) in arg_li.iter().enumerate() {
+    out[idx] = if let Some(borrowed) = base_to_spi_datum_borrowed(datum) {
+      borrowed
+    } else if let Some(&(span_idx, start, end)) = span_li.get(span_cursor)
+      && span_idx == idx
+    {
+      span_cursor += 1;
+      if start == end {
+        SpiDatum::Null
+      } else {
+        SpiDatum::Numeric(DecimalRef::new(&numeric_buf[start..end]))
+      }
+    } else {
+      SpiDatum::Null
+    };
   }
 }
 

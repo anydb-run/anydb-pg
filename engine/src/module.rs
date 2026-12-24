@@ -18,7 +18,6 @@ impl ServerModule for PgModule {
   const NAME: &'static str = "pg";
   const CONF_KEY: &'static str = "pg";
   const DEFAULT_PORT: u16 = 5432;
-  type ProtocolServer = ();
 
   #[inline]
   fn static_schema_li(&self) -> &'static [TableSchema] {

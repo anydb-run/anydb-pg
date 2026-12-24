@@ -9,7 +9,6 @@ use core::{
 use anydb_spi_kv::KvStore;
 
 use super::*;
-use crate::engine::PendingKvStore;
 
 /// Shared HNSW index map of one core.
 type HnswMap<B> = Rc<RefCell<HashMap<GinKey, HnswEntry<B>>>>;
@@ -393,7 +392,7 @@ impl RoutineView {
 /// catalog cell rather than a dozen independently borrowed fields. The maps
 /// keep their own interior cells, so two disjoint maps remain borrowable at
 /// the same time and a long-running write never blocks notification state.
-pub struct Tier2Catalog<B: KvStore = PendingKvStore> {
+pub struct Tier2Catalog<B: KvStore> {
   /// Listener sets and pending deliveries, keyed by session identifier.
   pub(crate) session_map: RefCell<HashMap<u64, SessionTier2>>,
   /// Unified routine catalog storing both PL/pgSQL and SQL routines.
@@ -439,7 +438,7 @@ impl<B: KvStore + Clone + 'static> Default for Tier2Catalog<B> {
 ///
 /// Field access transparently reaches [`Tier2Catalog`], so existing call sites
 /// keep their borrow discipline while the core sees one cohesive catalog.
-pub struct Tier2State<B: KvStore = PendingKvStore> {
+pub struct Tier2State<B: KvStore> {
   /// Next session identifier handed to a new login.
   pub(crate) next_session: Cell<u64>,
   /// Whole process-local catalog of this core.
@@ -620,7 +619,7 @@ pub(crate) struct GinWriteCtx {
 }
 
 /// Adapts the core auto-increment cache to the GIN document sequence.
-pub(crate) struct GinDocAllocator<'a, B: KvStore + Clone + 'static = PendingKvStore>(&'a AutoIdCache<B>);
+pub(crate) struct GinDocAllocator<'a, B: KvStore + Clone + 'static>(&'a AutoIdCache<B>);
 
 impl<'a, B: KvStore + Clone + 'static> GinDocAllocator<'a, B> {
   /// Binds the adapter to one per-core cache.
@@ -643,7 +642,7 @@ impl<B: KvStore + Clone + 'static> GinDocAlloc for GinDocAllocator<'_, B> {
 }
 
 /// Registered KV HNSW vector index runtime entry.
-pub(crate) struct HnswEntry<B: KvStore = PendingKvStore> {
+pub(crate) struct HnswEntry<B: KvStore> {
   pub(crate) index: Rc<hio_sync::Mutex<KvHnswIndex<HnswGraphConn<B>>>>,
   pub(crate) org_id: OrgId,
   pub(crate) db_id: DatabaseId,

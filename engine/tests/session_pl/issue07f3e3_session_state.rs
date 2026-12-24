@@ -57,7 +57,7 @@ async fn build() -> Result<(Rc<EngineCtx<ScopedMemKvStore>>, PgOrgAuth<ScopedMem
     .seed(ORG, "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|err| err.to_string())?;
-  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(ORG)).map_err(|err| err.to_string())?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), Some(ORG));
   Ok((engine, auth))
 }
 

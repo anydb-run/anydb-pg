@@ -188,7 +188,7 @@ dependencies = [
  "anydb_store",
  "anydb_tuple",
  "bigdecimal",
- "crc32fast",
+ "crc32c_simd",
  "enum_dispatch",
  "equi_depth",
  "freq_sketch",
@@ -202,7 +202,6 @@ dependencies = [
  "itoa",
  "jiff 1.1.1",
  "loser_tree",
- "lz4_frame",
  "ord_histogram",
  "ordkey",
  "pg_bytea",
@@ -210,6 +209,7 @@ dependencies = [
  "sampled_ndv",
  "smallvec",
  "thiserror",
+ "tier_codec",
  "uuid",
  "xor_filter",
  "zmij",
@@ -792,7 +792,6 @@ name = "anydb_spi_net"
 version = "0.1.0"
 dependencies = [
  "anydb_spi_type",
- "hio_buf",
  "hio_sync",
  "thiserror",
 ]
@@ -802,8 +801,8 @@ name = "anydb_spi_obj"
 version = "0.1.0"
 dependencies = [
  "anydb_spi_type",
+ "crc32c_simd",
  "crc32fast",
- "hio_trait",
  "thiserror",
 ]
 
@@ -879,7 +878,6 @@ name = "anydb_sql_dialect"
 version = "0.1.2"
 dependencies = [
  "anydb_base",
- "anydb_spi_sql",
  "anydb_spi_type",
  "phf",
 ]
@@ -952,11 +950,12 @@ dependencies = [
  "anydb_base",
  "anydb_catalog",
  "anydb_sql_dialect",
+ "crc32c_simd",
  "hio_sync",
  "hipstr",
  "log",
- "lz4_frame",
  "thiserror",
+ "tier_codec",
 ]
 
 [[package]]
@@ -1263,6 +1262,10 @@ checksum = "792875f53bfca91efff5671af88fdc4e2522c9f2252002f23045316c3aaaba4f"
 dependencies = [
  "libc",
 ]
+
+[[package]]
+name = "crc32c_simd"
+version = "0.1.0"
 
 [[package]]
 name = "crc32fast"
@@ -1772,6 +1775,7 @@ dependencies = [
  "hio_buf",
  "hio_slab",
  "hio_trait",
+ "libc",
  "thiserror",
 ]
 
@@ -2400,19 +2404,6 @@ name = "lz4_flex"
 version = "0.14.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "f56455fff36934a9500d69062aec1c77037179b6f0669e4d5d6b72b84722d6a3"
-dependencies = [
- "twox-hash",
-]
-
-[[package]]
-name = "lz4_frame"
-version = "0.1.1"
-dependencies = [
- "crc32fast",
- "lz4_flex",
- "thiserror",
- "zerocopy",
-]
 
 [[package]]
 name = "mcut"
@@ -3281,6 +3272,16 @@ dependencies = [
 ]
 
 [[package]]
+name = "tier_codec"
+version = "0.1.0"
+dependencies = [
+ "fearless_simd",
+ "lz4_flex",
+ "mzstd",
+ "thiserror",
+]
+
+[[package]]
 name = "time"
 version = "0.3.55"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -3315,12 +3316,6 @@ name = "tinyvec"
 version = "1.13.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "fd3ca314f692efd6c868f8408f53fe444634a845f96c028b97d35f6a1f79f0ee"
-
-[[package]]
-name = "twox-hash"
-version = "2.1.5"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86a801b3cea342a06d468c8710662aa29e5e05e4f5c0d62f00bbb7f2ad7941c2"
 
 [[package]]
 name = "typeid"

@@ -98,8 +98,7 @@ fn base0_pg_control_and_site_lifecycle_e2e() -> TestResult {
       .await
       .map_err(|e| e.to_string())?;
 
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("base0"))
-      .map_err(|e| e.to_string())?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some("base0"));
     let admin_id = login_check(&auth, "base0", &superuser.name, "postgres").await?;
     let mut ctrl = EmbedSqlSession::new(Rc::clone(&engine), admin_id.clone());
 
@@ -481,9 +480,9 @@ fn pg_stateless_peer_ha_acl_seq_template_e2e() -> TestResult {
       let node_b = Rc::new(node_a.clone_core(&cfg).map_err(|e| e.to_string())?);
 
       let auth_a =
-        PgOrgAuth::new(Rc::clone(&node_a), 0, Some("ha_pg")).map_err(|e| e.to_string())?;
+        PgOrgAuth::new(Rc::clone(&node_a), Some("ha_pg"));
       let auth_b =
-        PgOrgAuth::new(Rc::clone(&node_b), 1, Some("ha_pg")).map_err(|e| e.to_string())?;
+        PgOrgAuth::new(Rc::clone(&node_b), Some("ha_pg"));
       let admin_a_id = login_check(&auth_a, "ha_pg", &superuser.name, "postgres").await?;
       let mut admin_a = EmbedSqlSession::new(Rc::clone(&node_a), admin_a_id);
 

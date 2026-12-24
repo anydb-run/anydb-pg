@@ -321,12 +321,13 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         return Ok((total, Some((cursor, end))));
       }
       *page_left = page_left.saturating_sub(1);
+      let deadline = budget.effective_deadline_ms(Instant::now())?;
       let page = self
         .kv_backend()
         .scan(
           &SpiKeyRange::forward(cursor.clone(), end.clone(), SYNC_USAGE_PAGE_SIZE as usize),
           Some(tso_to_hlc_u64(ts)),
-          budget.effective_deadline_ms(Instant::now()),
+          deadline,
         )
         .await?;
       let Some(last) = page.last() else {

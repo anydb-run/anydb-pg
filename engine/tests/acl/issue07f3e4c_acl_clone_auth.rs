@@ -230,7 +230,7 @@ fn missing_role_login_is_denied_with_28000() -> TestResult {
   rt.block_on(async {
     let (f, mut admin) = fixture("auth_enum").await?;
     let auth =
-      PgOrgAuth::new(Rc::clone(&f.engine), 0, Some("auth_enum")).map_err(|err| err.to_string())?;
+      PgOrgAuth::new(Rc::clone(&f.engine), Some("auth_enum"));
     let abort = AbortSource::new();
     let token = abort.token();
 

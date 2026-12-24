@@ -12,7 +12,7 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::SessionIdentity;
 
 use crate::{
-  EmbedReplBackend, EmbedSqlSession, EngineCtx, PendingKvStore, Result,
+  EmbedReplBackend, EmbedSqlSession, EngineCtx,
   cdc_feed::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen},
 };
 
@@ -21,7 +21,7 @@ use crate::{
 /// The backend and the CDC feed body are static generics with production
 /// defaults, so a boot path keeps [`KvOpener::new`] while an injected assembly
 /// names its own backend and CDC feed body directly.
-pub struct KvOpener<B: KvStore = PendingKvStore, S: CdcFeedSpi = BackgroundCdcFeed> {
+pub struct KvOpener<B: KvStore, S: CdcFeedSpi = BackgroundCdcFeed> {
   engine: Rc<EngineCtx<B>>,
   safe_point: Rc<SafePointSet>,
   /// Static CDC feed body opened for this replica stream.
@@ -30,13 +30,10 @@ pub struct KvOpener<B: KvStore = PendingKvStore, S: CdcFeedSpi = BackgroundCdcFe
 
 impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> KvOpener<B, S> {
   /// Binds the opener to one core's engine and its safe-point plane.
-  ///
-  /// # Errors
-  ///
-  /// Returns an error only if opener initialization fails in future revisions.
-  pub fn new(engine: Rc<EngineCtx<B>>) -> Result<Self> {
+  #[must_use]
+  pub fn new(engine: Rc<EngineCtx<B>>) -> Self {
     let safe_point = Rc::clone(&engine.runtime.safe_point);
-    Ok(Self::with_safe_point(engine, safe_point))
+    Self::with_safe_point(engine, safe_point)
   }
 
   /// Binds the opener to an explicit safe-point plane.

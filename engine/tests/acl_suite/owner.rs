@@ -26,7 +26,7 @@ fn non_owner_relation_policy_and_trigger_changes_are_rejected() -> TestResult {
       .seed(ORG, "main_db", "admin", TimeoutCeiling::default())
       .await
       .map_err(|e| e.to_string())?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(ORG)).map_err(|e| e.to_string())?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some(ORG));
     let admin_id = login(&auth, ORG, "admin", "main_db").await?;
     let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id);
     exec_all(
@@ -87,7 +87,7 @@ fn drop_policy_and_trigger_resolve_a_schema_qualified_table() -> TestResult {
       .seed(ORG, "main_db", "admin", TimeoutCeiling::default())
       .await
       .map_err(|e| e.to_string())?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(ORG)).map_err(|e| e.to_string())?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some(ORG));
     let admin_id = login(&auth, ORG, "admin", "main_db").await?;
     let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id);
     exec_all(

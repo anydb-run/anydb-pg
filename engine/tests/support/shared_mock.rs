@@ -14,10 +14,10 @@ use std::{
 
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore, ScopedMemKvTxn};
 use anydb_spi_kv::{
-  CommitRes, DeadlineMs, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
-  LockWaitPolicy, ScanStatus, WriteCond, WriteItem,
+  CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
-use anydb_spi_type::KeyspaceCodec;
+use anydb_spi_type::{DeadlineMs, KeyspaceCodec};
 use hio_chan::{MRx, MTx, mpmc};
 use hio_exec::{sleep, try_now_ms};
 use hlc_clock::HlcTs;
@@ -385,6 +385,13 @@ impl KvTxn for SharedMockTxn {
     }
   }
 
+  fn set_txn_source(&mut self, txn_source: u64) {
+    let mut guard = self.client.lock_state();
+    if let Some(txn) = guard.txns.get_mut(&self.id) {
+      txn.set_txn_source(txn_source);
+    }
+  }
+
   async fn unlock_keys(&mut self, key_li: &[&[u8]]) -> KvResult<()> {
     let mut guard = self.client.lock_state();
     let txn = guard
@@ -394,7 +401,11 @@ impl KvTxn for SharedMockTxn {
     txn.unlock_keys(key_li).await
   }
 
-  async fn commit(mut self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(
+    mut self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
     self.client.hit_hook(GatePoint::Prewrite)?;
     self.client.hit_hook(GatePoint::Commit)?;
     self.done = true;
@@ -404,7 +415,7 @@ impl KvTxn for SharedMockTxn {
       .txns
       .remove(&self.id)
       .ok_or_else(|| KvErr::Internal("missing shared mock txn".into()))?;
-    txn.commit(deadline).await
+    txn.commit(fence_li, deadline).await
   }
 
   async fn rollback(mut self) -> KvResult<()> {
@@ -421,6 +432,10 @@ impl KvTxn for SharedMockTxn {
 impl KvStore for SharedMockClient {
   type Txn = SharedMockTxn;
 
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.lock_state().store.shard_fence(key)
+  }
+
   fn epoch(&self) -> anydb_spi_type::Epoch {
     self.lock_state().store.epoch()
   }
@@ -433,6 +448,16 @@ impl KvStore for SharedMockClient {
   ) -> KvResult<Option<Vec<u8>>> {
     let guard = self.lock_state();
     guard.store.get(key, read_ts, deadline).await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    let guard = self.lock_state();
+    guard.store.get_versioned(key, read_ts, deadline).await
   }
 
   async fn batch_get(
@@ -478,21 +503,26 @@ impl KvStore for SharedMockClient {
 
   async fn write_batch(
     &self,
+    fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
     let guard = self.lock_state();
-    guard.store.write_batch(item_li, deadline).await
+    guard.store.write_batch(fence_li, item_li, deadline).await
   }
 
   async fn delete_range(
     &self,
+    fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
     let guard = self.lock_state();
-    guard.store.delete_range(start, end, deadline).await
+    guard
+      .store
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

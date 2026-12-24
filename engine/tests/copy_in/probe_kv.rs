@@ -9,9 +9,10 @@ use anydb_catalog::hnsw_intent_db_prefix;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_spi_kv::{
-  CommitRes, DeadlineMs, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
-  LockWaitPolicy, ScanStatus, WriteCond, WriteItem, WriteOp,
+  CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem, WriteOp,
 };
+use anydb_spi_type::DeadlineMs;
 use hlc_clock::HlcTs;
 
 use super::*;
@@ -169,11 +170,19 @@ impl KvTxn for ProbeTxn {
     self.inner.lock_keys(key_li, mode, wait, deadline)
   }
 
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
   fn unlock_keys(&mut self, key_li: &[&[u8]]) -> impl Future<Output = KvResult<()>> {
     self.inner.unlock_keys(key_li)
   }
 
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
     if self.metric.fail_cleanup.get() && self.has_intent_delete {
       let _ = self.inner.rollback().await;
       self
@@ -184,7 +193,7 @@ impl KvTxn for ProbeTxn {
         "injected hnsw intent cleanup failure".into(),
       ));
     }
-    self.inner.commit(deadline).await
+    self.inner.commit(fence_li, deadline).await
   }
 
   fn rollback(self) -> impl Future<Output = KvResult<()>> {
@@ -199,6 +208,10 @@ impl KvStore for ProbeKv {
     self.inner.epoch()
   }
 
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
   fn get(
     &self,
     key: &[u8],
@@ -206,6 +219,15 @@ impl KvStore for ProbeKv {
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
     self.inner.get(key, read_ts, deadline)
+  }
+
+  fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = KvResult<Option<VersionedVal>>> {
+    self.inner.get_versioned(key, read_ts, deadline)
   }
 
   fn batch_get(
@@ -245,6 +267,7 @@ impl KvStore for ProbeKv {
 
   async fn write_batch(
     &self,
+    fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
@@ -261,16 +284,17 @@ impl KvStore for ProbeKv {
         "injected hnsw intent cleanup failure".into(),
       ));
     }
-    self.inner.write_batch(item_li, deadline).await
+    self.inner.write_batch(fence_li, item_li, deadline).await
   }
 
   fn delete_range(
     &self,
+    fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<u64>> {
-    self.inner.delete_range(start, end, deadline)
+    self.inner.delete_range(fence_li, start, end, deadline)
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

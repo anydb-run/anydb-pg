@@ -165,6 +165,7 @@ fn full_ddl_views_matviews_comments_sysviews_and_txn_abort() -> TestResult {
 
 #[test]
 fn non_mock_engine_repl_and_instance_gc_readiness() -> TestResult {
+  use anydb_mock_kv::spi::MockKvCluster;
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     // Invalid keyspace prefix is rejected cleanly without panicking.
@@ -172,7 +173,9 @@ fn non_mock_engine_repl_and_instance_gc_readiness() -> TestResult {
       keyspace: String::from("bad/prefix"),
       ..AnyDbConfig::default()
     };
-    assert!(EngineCtx::new_real(&bad_cfg).await.is_err());
+    let cluster = MockKvCluster::new();
+    let codec = cluster.register_keyspace("default")?;
+    assert!(EngineCtx::from_backend(cluster.scoped(codec), &bad_cfg).is_err());
 
     let cfg = AnyDbConfig::default();
     let mut instance = support::new_instance(cfg).await?;

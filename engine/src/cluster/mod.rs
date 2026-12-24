@@ -51,7 +51,7 @@ use ordkey::prefix_end;
 use crate::{
   Error, Result,
   cdc_feed::{BackgroundCdcFeed, CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
-  engine::{CancelReg, EngineCtx, PendingKvStore, node_id_wire},
+  engine::{CancelReg, EngineCtx, node_id_wire},
 };
 
 /// Lifetime of one staged cross-node cancel signal.

@@ -2,7 +2,7 @@
 //!
 //! The generic driver owns acceptance, idle dehydration, inline serving, the
 //! one-hertz sweep and graceful shutdown. This module implements
-//! [`ProtocolServerSpi`] for the PostgreSQL wire protocol and a [`CoreHook`]
+//! [`anydb_spi_net::ProtocolServerSpi`] for the PostgreSQL wire protocol and a [`CoreHook`]
 //! that releases admission slots and delivers the shutdown diagnostic.
 
 use core::{

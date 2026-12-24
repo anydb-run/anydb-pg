@@ -100,6 +100,7 @@ mod prelude;
 mod range;
 mod sys_host;
 mod row;
+mod scalar_cache;
 mod splitter_ctx;
 mod sql_srf;
 mod stats;

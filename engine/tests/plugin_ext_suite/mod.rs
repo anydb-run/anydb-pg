@@ -69,7 +69,7 @@ CREATE FUNCTION spi_eval_int(text) RETURNS int4 AS 'MODULE_PATHNAME', 'spi_eval_
     .ok_or("fixture path has no parent directory")?;
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let mut builder = AnyDbInstance::builder(AnyDbConfig::default())
+    let mut builder = AnyDbBuilder::new(AnyDbConfig::default())
       .with_native_dir(&ext_dir.path)
       .with_native_dir(fixture_dir);
     if let Some(dir) = &upstream {

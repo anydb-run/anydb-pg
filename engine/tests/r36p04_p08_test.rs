@@ -93,7 +93,7 @@ fn r36p04_cold_login_registers_and_org_revoked_closes_session() -> TestResult {
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth_spi = PgOrgAuth::new(Rc::clone(&engine), 0, None)?;
+    let auth_spi = PgOrgAuth::new(Rc::clone(&engine), None);
     let abort = AbortSource::new();
     let req = EngineLoginReq {
       engine_id: EngineId::PG,

@@ -160,7 +160,7 @@ async fn run_scale_login_bench(db_cnt: usize) -> Result<ScaleBenchResult, Box<dy
     2,
     Rc::new(MeshLockWake::new()?),
   )?);
-  let auth = PgOrgAuth::new(Rc::clone(&cold_engine), 0, Some("scale_t"))?;
+  let auth = PgOrgAuth::new(Rc::clone(&cold_engine), Some("scale_t"));
 
   probe.reset();
   let cold_lookup = login_with(&auth, "u_login", "db_00000", "scale_t").await?;
@@ -260,7 +260,7 @@ fn sys_and_pg_domain_invalidations_stay_strictly_isolated() -> TestResult {
     let (org, db, role) = engine
       .seed("dom_t", "dom_db", "dom_u", TimeoutCeiling::default())
       .await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("dom_t"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some("dom_t"));
 
     let _ = login_with(&auth, "dom_u", "dom_db", "dom_t").await?;
 

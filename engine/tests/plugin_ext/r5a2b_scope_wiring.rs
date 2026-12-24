@@ -11,8 +11,8 @@ use std::{
 use std::{error, rc::Rc};
 
 #[cfg(feature = "pg_abi")]
-use anydb_base::{DatabaseId, OrgId, Tso};
-use anydb_base::{DatabaseId as AnydbBaseDatabaseId, TimeoutCeiling};
+use anydb_base::{DatabaseId, Tso};
+use anydb_base::{DatabaseId as AnydbBaseDatabaseId, OrgId, TimeoutCeiling};
 #[cfg(feature = "pg_abi")]
 use anydb_cdc::InvalidationKey;
 #[cfg(feature = "pg_abi")]
@@ -88,7 +88,7 @@ fn interleaved_same_name_db_uuid_ossp_drop_and_recreate() -> TestResult {
     exec(&mut admin_a, "CREATE DATABASE shared_app").await?;
     exec(&mut admin_b, "CREATE DATABASE shared_app").await?;
 
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, None)?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), None);
     let id_a = login(&auth, "r5a2b_ta", "admin_a", "shared_app").await?;
     let id_b = login(&auth, "r5a2b_tb", "admin_b", "shared_app").await?;
     let db_a_id = AnydbBaseDatabaseId::new(id_a.db_id.get());
@@ -252,7 +252,7 @@ CREATE FUNCTION guc_label_len() RETURNS int4 AS 'MODULE_PATHNAME', 'guc_label_le
     exec(&mut admin_a, "CREATE DATABASE app_db").await?;
     exec(&mut admin_b, "CREATE DATABASE app_db").await?;
 
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, None)?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), None);
     let id_a = login(&auth, "r5a2b_c_ta", "admin_a", "app_db").await?;
     let id_b = login(&auth, "r5a2b_c_tb", "admin_b", "app_db").await?;
     let db_a_id = AnydbBaseDatabaseId::new(id_a.db_id.get());

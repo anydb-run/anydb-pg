@@ -100,7 +100,7 @@ fn same_org_role_logs_in_while_cross_org_role_is_denied() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let fixture = two_org_engine().await?;
-    let auth = PgOrgAuth::new(Rc::clone(&fixture.engine), 0, None)?;
+    let auth = PgOrgAuth::new(Rc::clone(&fixture.engine), None);
 
     // The role resolves inside its own org through the startup hint.
     let own = resolve(&auth, &login_req("admin_b", Some("org_b"), None))
@@ -131,7 +131,7 @@ fn explicit_hint_wins_over_the_deployment_default_org() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let fixture = two_org_engine().await?;
-    let auth = PgOrgAuth::new(Rc::clone(&fixture.engine), 0, None)?;
+    let auth = PgOrgAuth::new(Rc::clone(&fixture.engine), None);
 
     // An absent hint may use the deployment default org.
     let defaulted = resolve(&auth, &login_req("admin_b", None, Some("org_b")))
@@ -167,7 +167,7 @@ fn wrong_password_fails_the_scram_handshake() -> TestResult {
         Some(secret.encode().into_bytes()),
       ))
       .await?;
-    let auth = PgOrgAuth::new(Rc::clone(&fixture.engine), 0, None)?;
+    let auth = PgOrgAuth::new(Rc::clone(&fixture.engine), None);
 
     // An existing role with a verifier takes the SCRAM password path.
     let lookup = resolve(&auth, &login_req("pw_a", Some("org_a"), None))

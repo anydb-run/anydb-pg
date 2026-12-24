@@ -12,7 +12,7 @@ use anydb_spi_rel::{
 };
 use anydb_spi_tenant::CapMask;
 use anydb_spi_type::{
-  DatabaseId as AnydbSpiTypeDatabaseId, EngineId, RowCodec, RowRef, RowScratch, SchemaId, TenantId,
+  DatabaseId as AnydbSpiTypeDatabaseId, EngineId, RowCodec, RowScratch, SchemaId, TenantId,
 };
 use anydb_store::KvRelEngine;
 use anydb_tenant::TenantMeta;
@@ -72,14 +72,7 @@ fn decode_static_row<R: RelRow>(raw: &[u8]) -> RuntimeResult<R> {
   let decoded = SpiRowCodec
     .decode_row(&[], raw, &[], &mut scratch)
     .map_err(|_| RuntimeError::Config(Box::new(String::from("static row decode failed"))))?;
-  let mut col_id_li = Vec::with_capacity(decoded.len());
-  let mut datum_li = Vec::with_capacity(decoded.len());
-  for (col_id, datum) in decoded.iter() {
-    col_id_li.push(col_id);
-    datum_li.push(datum);
-  }
-  let row_ref = RowRef::new(&col_id_li, &datum_li);
-  R::decode(&row_ref)
+  R::decode(&decoded)
     .map_err(|_| RuntimeError::Config(Box::new(String::from("typed static row decode failed"))))
 }
 

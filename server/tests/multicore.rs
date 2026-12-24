@@ -8,7 +8,7 @@ use std::{
   env, fs, io,
   net::{Ipv4Addr, SocketAddr},
   path::PathBuf,
-  process::{self, ExitCode, Termination},
+  process,
   sync::OnceLock,
   time::Duration,
 };
@@ -18,6 +18,10 @@ use anydb_net::{
 };
 use anydb_pg_net::{Conn, Error, NetCfg, PgStream, StreamCfg, connect_tcp, connect_uds};
 use anydb_pg_server::Listener;
+#[cfg(not(target_os = "macos"))]
+use hio::{run_each, topo::Placement};
+#[cfg(target_os = "macos")]
+use hio::rt::run_each_unpinned_with;
 use hio::{PlatDriver, current_net_core, net::AsyncReadable, tls::TlsConnector};
 use hio_buf::WriteRentExt;
 use hio_cert::client::client_config_builder;
@@ -40,19 +44,6 @@ const EXCHANGE_TIMEOUT: Duration = Duration::from_secs(15);
 #[ctor::ctor(unsafe)]
 fn init() {
   log_init::init();
-}
-
-/// Success value of a symmetric test.
-///
-/// `mode = "each"` returns the first core's value, and a unit value would make
-/// the expanded wrapper bind `()`. A dedicated termination marker keeps the
-/// result non-unit without being `must_use` like `ExitCode`.
-struct Pass;
-
-impl Termination for Pass {
-  fn report(self) -> ExitCode {
-    ExitCode::SUCCESS
-  }
 }
 
 /// Addresses and certificate material shared by the symmetric cores.
@@ -319,13 +310,25 @@ async fn serve_core(core: usize) -> io::Result<Vec<hio::JoinHandle<anydb_pg_net:
   Ok(task_li)
 }
 
-#[hio::test(core_cnt = 2, mode = "each")]
-async fn reuse_bind_serves_plain_tls_uds(ctx: hio::CoreCtx) -> io::Result<Pass> {
-  let task_li = serve_core(ctx.core_idx).await?;
-  for task in task_li {
-    task.await.expect("join")?;
+/// Runs `reuse_bind_serves_plain_tls_uds` unpinned on macOS (no hard CPU pinning)
+/// and pinned on hosts that support hard CPU pinning.
+#[test]
+fn reuse_bind_serves_plain_tls_uds() -> io::Result<()> {
+  let body = |ctx: hio::CoreCtx| async move {
+    let task_li = serve_core(ctx.core_idx).await?;
+    for task in task_li {
+      task.await.expect("join")?;
+    }
+    Ok::<_, io::Error>(())
+  };
+  #[cfg(target_os = "macos")]
+  let out = run_each_unpinned_with(CORE_CNT, |_, _, b| b, body)?;
+  #[cfg(not(target_os = "macos"))]
+  let out = run_each(CORE_CNT, Placement::Auto, body)?;
+  for res in out {
+    res?;
   }
-  Ok(Pass)
+  Ok(())
 }
 
 /// Waits until both cores created their cancel inbox.
@@ -335,65 +338,75 @@ async fn cancel_ready() {
   }
 }
 
-#[hio::test(core_cnt = 2, mode = "each")]
-async fn cancel_request_routes_across_cores(ctx: hio::CoreCtx) -> io::Result<Pass> {
-  let core = ctx.core_idx;
-  if core == 0 {
-    let (hub, port_li) = CancelHub::new(CORE_CNT).expect("valid core count");
-    let _ = HUB.set(hub);
-    let _ = PORT_LI.set(
-      port_li
-        .into_iter()
-        .map(|port| {
-          let (tx, rx) = mpmc::bounded_async::<CancelPort>(1);
-          let _ = tx.try_send(port);
-          rx
-        })
-        .collect(),
-    );
-    let _ = CANCEL_SYNC.set(Gate::new(CORE_CNT));
-  }
-  cancel_ready().await;
-
-  let hub = HUB.get().expect("hub").clone();
-  let port = PORT_LI.get().expect("ports")[core]
-    .try_recv()
-    .expect("core cancel port");
-  let reg = CancelRegistry::new().expect("OS CSPRNG");
-  let pid = hub.pid_for(core, 0).expect("core inside the hub");
-  let secret = [0x5A_u8; 16];
-  let token = reg.register(pid, &secret);
-  assert_eq!(hub.owner_of(pid), core);
-
-  let stop = Shutdown::new();
-  let task_stop = stop.clone();
-  let task_reg = reg.clone();
-  let service = hio::spawn_local(async move {
-    serve_cancel(port, task_reg, task_stop).await;
-  });
-
-  // Both registrations are in place before any request is routed.
-  CANCEL_SYNC.get().expect("gate").wait(core).await;
-
-  let other = (core + 1) % CORE_CNT;
-  let req = CancelReq::new(hub.pid_for(other, 0).expect("core inside the hub"), &secret)
-    .expect("cancel request");
-  assert!(hub.route(&req));
-
-  let aborted = timeout(EXCHANGE_TIMEOUT, async {
-    while !token.is_aborted() {
-      sleep(Duration::from_millis(2)).await;
+#[test]
+fn cancel_request_routes_across_cores() -> io::Result<()> {
+  let body = |ctx: hio::CoreCtx| async move {
+    let core = ctx.core_idx;
+    if core == 0 {
+      let (hub, port_li) = CancelHub::new(CORE_CNT).expect("valid core count");
+      let _ = HUB.set(hub);
+      let _ = PORT_LI.set(
+        port_li
+          .into_iter()
+          .map(|port| {
+            let (tx, rx) = mpmc::bounded_async::<CancelPort>(1);
+            let _ = tx.try_send(port);
+            rx
+          })
+          .collect(),
+      );
+      let _ = CANCEL_SYNC.set(Gate::new(CORE_CNT));
     }
-  })
-  .await;
-  assert!(
-    aborted.is_ok(),
-    "cancel request never reached the owning core"
-  );
+    cancel_ready().await;
 
-  stop.trigger();
-  service.await.expect("join");
-  Ok(Pass)
+    let hub = HUB.get().expect("hub").clone();
+    let port = PORT_LI.get().expect("ports")[core]
+      .try_recv()
+      .expect("core cancel port");
+    let reg = CancelRegistry::new().expect("OS CSPRNG");
+    let pid = hub.pid_for(core, 0).expect("core inside the hub");
+    let secret = [0x5A_u8; 16];
+    let token = reg.register(pid, &secret);
+    assert_eq!(hub.owner_of(pid), core);
+
+    let stop = Shutdown::new();
+    let task_stop = stop.clone();
+    let task_reg = reg.clone();
+    let service = hio::spawn_local(async move {
+      serve_cancel(port, task_reg, task_stop).await;
+    });
+
+    // Both registrations are in place before any request is routed.
+    CANCEL_SYNC.get().expect("gate").wait(core).await;
+
+    let other = (core + 1) % CORE_CNT;
+    let req = CancelReq::new(hub.pid_for(other, 0).expect("core inside the hub"), &secret)
+      .expect("cancel request");
+    assert!(hub.route(&req));
+
+    let aborted = timeout(EXCHANGE_TIMEOUT, async {
+      while !token.is_aborted() {
+        sleep(Duration::from_millis(2)).await;
+      }
+    })
+    .await;
+    assert!(
+      aborted.is_ok(),
+      "cancel request never reached the owning core"
+    );
+
+    stop.trigger();
+    service.await.expect("join");
+    Ok::<_, io::Error>(())
+  };
+  #[cfg(target_os = "macos")]
+  let out = run_each_unpinned_with(CORE_CNT, |_, _, b| b, body)?;
+  #[cfg(not(target_os = "macos"))]
+  let out = run_each(CORE_CNT, Placement::Auto, body)?;
+  for res in out {
+    res?;
+  }
+  Ok(())
 }
 
 #[hio::test]

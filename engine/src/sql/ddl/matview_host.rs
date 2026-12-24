@@ -212,7 +212,9 @@ impl<'a, B: KvStore + Clone + 'static> EmbedMatViewHost<'a, B> {
     let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
     let mutation_li =
       vec![CatalogMutation::put(&gc_key, &task.encode()?).with_cond(WriteCond::IfAbsent)];
-    let deadline = budget.effective_deadline_ms(Instant::now());
+    let deadline = budget
+      .effective_deadline_ms(Instant::now())
+      .map_err(|err| DdlError::HostMsg(err.to_string()))?;
     let txn = backend.begin(deadline).await?;
     let commit_ts = commit_txn_mutations(&backend, txn, mutation_li, budget)
       .await
@@ -404,7 +406,9 @@ impl<B: KvStore + Clone + 'static> MatViewHost for EmbedMatViewHost<'_, B> {
     begin.extend_from_slice(&req.cursor);
 
     let read_hlc = tso_to_hlc_u64(req.read_ts);
-    let deadline = budget.effective_deadline_ms(Instant::now());
+    let deadline = budget
+      .effective_deadline_ms(Instant::now())
+      .map_err(|err| DdlError::HostMsg(err.to_string()))?;
     let pair_li = backend
       .scan(
         &KeyRange::forward(begin, idx_end, req.limit as usize),

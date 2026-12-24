@@ -252,7 +252,7 @@ fn acl_role_closure_inherits_and_reacts_to_revoke() -> TestResult {
     let (_org, _db, _) = engine
       .seed("acl_chain", "main_db", "admin", TimeoutCeiling::default())
       .await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acl_chain"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some("acl_chain"));
     let admin_id = login(&auth, "acl_chain", "admin", "main_db").await?;
     let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id);
     exec_all(

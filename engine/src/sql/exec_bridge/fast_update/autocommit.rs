@@ -16,12 +16,12 @@ use super::{
   plan::{apply_assignments, mark_non_finite_numeric_if_needed},
 };
 use crate::{
-  engine::{OrgId, PRIV_SELECT, PRIV_UPDATE, PendingKvStore},
+  engine::{OrgId, PRIV_SELECT, PRIV_UPDATE},
   sql::diag::store_error_diag,
 };
 
 /// Session facts the autocommit point-update fast path needs before the bridge exists.
-pub(crate) struct AutocommitUpdateCtx<'a, B: KvStore + Clone + 'static = PendingKvStore> {
+pub(crate) struct AutocommitUpdateCtx<'a, B: KvStore + Clone + 'static> {
   pub engine: &'a EngineCtx<B>,
   pub auth: &'a SessionIdentity,
   pub catalog: &'a EmbedCatalog,
@@ -121,13 +121,11 @@ pub(crate) async fn execute_point_update_autocommit<B: KvStore + Clone + 'static
   let key = fast.store.row_key(handle);
   let backend = ctx.engine.kv_backend();
   let keyspace_id = ctx.engine.store.keyspace.id();
-  let raw = match backend
-    .get(
-      &key,
-      None,
-      ctx.budget.effective_deadline_ms(Instant::now()),
-    )
-    .await
+  let deadline = ctx
+    .budget
+    .effective_deadline_ms(Instant::now())
+    .map_err(|err| Box::new(err.to_diag()))?;
+  let raw = match backend.get(&key, None, deadline).await
   {
     Ok(Some(raw)) => raw,
     Ok(None) => return Ok(Some(PointUpdateOutcome::none(true))),

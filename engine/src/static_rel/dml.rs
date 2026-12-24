@@ -2,6 +2,7 @@
 //! and transactional R03 validation for `anydb.*` static control-plane tables.
 
 use anydb_base::{ColId, OwnedDatum, SqlType as AnydbBaseSqlType};
+#[cfg(feature = "cron")]
 use anydb_cron_sched::validate_cron_job_row;
 use anydb_exec::{EvalEnv, EvalScratch, dialect_policy, eval_expr_with_env};
 use anydb_expr::ExprId;
@@ -16,8 +17,8 @@ use anydb_rel_sys::{
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
-  Handle, KeyBuilder, RelRow, RelScan, RelTxn, RowBatch, RowBytes, RowRange, ShardKey, SpiRowCodec,
-  StaticHandleLayout, TableSchema, decode_spi_row, encode_spi_row,
+  Handle, KeyBuilder, PutMode, RelRow, RelScan, RelTxn, RowBatch, RowBytes, RowRange, ShardKey,
+  SpiRowCodec, StaticHandleLayout, TableSchema, decode_spi_row, encode_spi_row,
 };
 use anydb_spi_tenant::{SessionIdentity, sys_table_id};
 use anydb_spi_type::{
@@ -206,7 +207,12 @@ async fn run_static_insert<B: KvStore + Clone + 'static>(
         ShardKey::from_u64(tenant_id)
       };
       txn
-        .insert(schema.table_id, &shard, RowBytes::new(&handle, &encoded))
+        .put(
+          schema.table_id,
+          &shard,
+          RowBytes::new(&handle, &encoded),
+          PutMode::Insert,
+        )
         .await
         .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
       count = count.saturating_add(1);
@@ -296,11 +302,11 @@ async fn run_static_update<B: KvStore + Clone + 'static>(
         .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
       let _ = validate_controlled_row(schema, &encoded)?;
       txn
-        .update(
+        .put(
           schema.table_id,
           &shard,
-          &Handle::new(handle),
-          RowBytes::from_val(&encoded),
+          RowBytes::new(&handle, &encoded),
+          PutMode::Update,
         )
         .await
         .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
@@ -607,18 +613,9 @@ fn validate_controlled_row(schema: &TableSchema, encoded: &[u8]) -> PgResult<Vec
   let decoded = SpiRowCodec
     .decode_row(schema.col_li, encoded, &[], &mut scratch)
     .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
-  let mut col_ids = Vec::with_capacity(decoded.len());
-  let mut datums = Vec::with_capacity(decoded.len());
-  for (cid, datum) in decoded.iter() {
-    col_ids.push(cid);
-    datums.push(datum);
-  }
-  let row_ref = RowRef::new(&col_ids, &datums);
-  let row_ref = &row_ref;
-
   let handle = match schema.table_id {
     id if id == sys_table_id::PRINCIPAL => {
-      let row = PrincipalRow::decode(row_ref)
+      let row = PrincipalRow::decode(&decoded)
         .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
       validate_principal_row(&row)
         .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
@@ -626,7 +623,7 @@ fn validate_controlled_row(schema: &TableSchema, encoded: &[u8]) -> PgResult<Vec
       row.key().to_handle().into_vec()
     }
     id if id == sys_table_id::PRINCIPAL_MEMBER => {
-      let row = PrincipalMemberRow::decode(row_ref)
+      let row = PrincipalMemberRow::decode(&decoded)
         .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
       validate_principal_member_row(&row)
         .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
@@ -634,7 +631,7 @@ fn validate_controlled_row(schema: &TableSchema, encoded: &[u8]) -> PgResult<Vec
       row.key().to_handle().into_vec()
     }
     id if id == sys_table_id::GRANT => {
-      let row = GrantRow::decode(row_ref)
+      let row = GrantRow::decode(&decoded)
         .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
       validate_grant_row(&row)
         .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
@@ -642,7 +639,7 @@ fn validate_controlled_row(schema: &TableSchema, encoded: &[u8]) -> PgResult<Vec
       row.key().to_handle().into_vec()
     }
     id if id == sys_table_id::RESOURCE => {
-      let row = ResourceRow::decode(row_ref)
+      let row = ResourceRow::decode(&decoded)
         .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
       validate_resource_row(&row)
         .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
@@ -650,22 +647,41 @@ fn validate_controlled_row(schema: &TableSchema, encoded: &[u8]) -> PgResult<Vec
       row.key().to_handle().into_vec()
     }
     id if id == sys_table_id::TRIGGER_RULE => {
-      let row = TriggerRuleRecord::decode(row_ref)
+      let row = TriggerRuleRecord::decode(&decoded)
         .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
       validate_trigger_rule_row(&row)
         .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
       use anydb_spi_rel::RelKey;
       row.key().to_handle().into_vec()
     }
+    #[cfg(feature = "cron")]
     id if id == sys_table_id::CRON_JOB => {
-      let row = CronJobRow::decode(row_ref)
+      let row = CronJobRow::decode(&decoded)
         .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
       validate_cron_job_row(&row)
         .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
       use anydb_spi_rel::RelKey;
       row.key().to_handle().into_vec()
     }
-    _ => derive_static_handle(schema, row_ref)?,
+    #[cfg(not(feature = "cron"))]
+    id if id == sys_table_id::CRON_JOB => {
+      let _ = CronJobRow::decode(&decoded)
+        .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string()))?;
+      return Err(pg_error(
+        SQLSTATE_FEATURE_NOT_SUPPORTED,
+        "pg_cron requires the cron feature",
+      ));
+    }
+    _ => {
+      let mut col_ids = Vec::with_capacity(decoded.len());
+      let mut datums = Vec::with_capacity(decoded.len());
+      for (cid, datum) in decoded.iter() {
+        col_ids.push(cid);
+        datums.push(datum);
+      }
+      let row_ref = RowRef::new(&col_ids, &datums);
+      derive_static_handle(schema, &row_ref)?
+    }
   };
   Ok(handle)
 }

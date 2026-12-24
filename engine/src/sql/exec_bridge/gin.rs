@@ -4,7 +4,7 @@ use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 
 use super::{prelude::*, *};
-use crate::engine::{OrgId, PendingKvStore};
+use crate::engine::OrgId;
 
 /// GIN candidate handles and covered conjuncts collected for one plan.
 #[derive(Default)]
@@ -114,7 +114,7 @@ pub(super) async fn build_gin_pushdown<B: KvStore + Clone + 'static>(
 }
 
 /// Projection, session state, slot, budget and statement timestamp of one GIN lookup.
-type GinExtractOpt<'a, B = PendingKvStore> = (
+type GinExtractOpt<'a, B> = (
   &'a [ColId],
   &'a Tier2State<B>,
   &'a SlotValue,

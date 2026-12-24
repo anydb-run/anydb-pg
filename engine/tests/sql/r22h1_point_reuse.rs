@@ -5,7 +5,7 @@ use std::{error, rc::Rc};
 use anydb_base::{Oid, OrgId, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_pg_engine::{
-  AnyDbConfig, AnyDbInstance, EmbedSqlSession, RuntimeInvalidation, auth::auth_lookup,
+  AnyDbBuilder, AnyDbConfig, EmbedSqlSession, RuntimeInvalidation, auth::auth_lookup,
 };
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi};
 use hio::MockRuntime;
@@ -32,7 +32,7 @@ fn single_cell_bytes(out: ExecOutput<'_>) -> Result<Vec<u8>, Box<dyn error::Erro
 fn extended_point_select_reuses_snapshots_and_respects_invalidation() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let instance = AnyDbInstance::builder(AnyDbConfig::default())
+    let instance = AnyDbBuilder::new(AnyDbConfig::default())
       .build_mock()
       .await?;
     let engine = instance.engine_handle();

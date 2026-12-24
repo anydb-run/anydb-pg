@@ -15,6 +15,10 @@ use anydb_catalog::{Catalog, CatalogInvalidation, MeshLockWake, NodeLease};
 use anydb_cdc::{CdcChangeBatch, InvalidationKey, PipelineCfg};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_spi_kv::KvStore;
+#[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+use anydb_pg_engine::run_topology_unpinned_with_boot as run_test_topology;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+use anydb_pg_engine::run_topology_with_boot as run_test_topology;
 use anydb_pg_engine::{
   EmbedSqlSession, EngineCtx, RuntimeInvalidation, TopologyRuntime,
   auth::auth_lookup,
@@ -22,7 +26,6 @@ use anydb_pg_engine::{
     InvalidationRx,
     topology::{CoreReport, NodeCoordinator, NodeWatermarkSummary},
   },
-  run_topology_with_boot,
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_plugin_core::PluginSet;
@@ -124,7 +127,7 @@ where
   let plugin_set = PluginSet::new();
   let (_source_tx, source_rx) = mpmc::bounded_async::<CatalogInvalidation>(4);
   let node_id = run_cfg.node_id;
-  let _boot_li = run_topology_with_boot::<SharedMockClient, SharedCdcFeed, _, _, _, _>(
+  let _boot_li = run_test_topology::<SharedMockClient, SharedCdcFeed, _, _, _, _>(
     cfg,
     TopologyRuntime {
       plugin_set: &plugin_set,

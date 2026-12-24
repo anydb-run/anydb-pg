@@ -358,11 +358,13 @@ pub(super) async fn create_partition_child<B: KvStore + Clone + 'static>(
       .map_err(partition_diag)?
       != 0
     {
-      let err = PartError::PartitionOverlap {
-        existing: default_part.meta.name.clone(),
-        incoming: LocalHipStr::from(child_name),
-      };
-      return Err(partition_diag(err));
+      return Err(pg_error(
+        SQLSTATE_CHECK_VIOLATION,
+        format!(
+          "updated partition constraint for default partition \"{}\" would be violated by some row",
+          default_part.meta.name.as_str()
+        ),
+      ));
     }
   }
   let child_meta = create_table_from_parent(
@@ -421,10 +423,5 @@ pub(super) async fn create_partition_child<B: KvStore + Clone + 'static>(
 
 /// Translates one partition failure into its PostgreSQL diagnostic.
 fn partition_diag(err: PartError) -> Box<PgDiag> {
-  match err {
-    err @ (PartError::PartitionOverlap { .. } | PartError::DuplicateDefault(_)) => {
-      pg_error(SQLSTATE_CHECK_VIOLATION, err.to_string())
-    }
-    other => pg_error(other.sqlstate(), other.to_string()),
-  }
+  pg_error(err.sqlstate(), err.to_string())
 }

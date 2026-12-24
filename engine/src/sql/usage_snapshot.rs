@@ -19,7 +19,7 @@ use anydb_spi_rel::{
   RelRow, RelScan, RelTxn, RowBatch, RowRange, ShardKey, SpiRowCodec, StaticTable,
 };
 use anydb_spi_type::{
-  DatabaseId as AnydbSpiTypeDatabaseId, EngineId, RowCodec, RowRef, RowScratch, SchemaId, TenantId,
+  DatabaseId as AnydbSpiTypeDatabaseId, EngineId, RowCodec, RowScratch, SchemaId, TenantId,
 };
 use anydb_usage::{
   Error as UsageError, GRANULARITY_LIFETIME, HOUR_MS, KvUsageStore, MonthSummary, OrgSpaceSummary,
@@ -205,13 +205,7 @@ async fn load_tenant_id_li<B: KvStore + Clone + 'static>(
         let decoded = SpiRowCodec
           .decode_row(TenantChildRow::SCHEMA.col_li, raw.val, &[], &mut scratch)
           .map_err(|err| pg_error("58000", err.to_string()))?;
-        let mut cids = Vec::with_capacity(decoded.len());
-        let mut datums = Vec::with_capacity(decoded.len());
-        for (cid, d) in decoded.iter() {
-          cids.push(cid);
-          datums.push(d);
-        }
-        if let Ok(child) = TenantChildRow::decode(&RowRef::new(&cids, &datums))
+        if let Ok(child) = TenantChildRow::decode(&decoded)
           && let Some(cid) = TenantId::new(child.child_id)
           && !out.contains(&cid)
         {
@@ -314,13 +308,7 @@ async fn load_user_name_map<B: KvStore + Clone + 'static>(
         let decoded = SpiRowCodec
           .decode_row(PrincipalRow::SCHEMA.col_li, raw.val, &[], &mut scratch)
           .map_err(|err| pg_error("58000", err.to_string()))?;
-        let mut cids = Vec::with_capacity(decoded.len());
-        let mut datums = Vec::with_capacity(decoded.len());
-        for (cid, d) in decoded.iter() {
-          cids.push(cid);
-          datums.push(d);
-        }
-        if let Ok(row) = PrincipalRow::decode(&RowRef::new(&cids, &datums)) {
+        if let Ok(row) = PrincipalRow::decode(&decoded) {
           map.insert((row.tenant_id, row.principal_id), row.name);
         }
       }

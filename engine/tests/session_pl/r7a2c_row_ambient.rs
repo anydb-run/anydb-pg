@@ -8,14 +8,14 @@ use std::{
 };
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling, TimeoutKind};
-use anydb_plugin_core::{PluginFuncDef, PluginHost, PluginVolatility, plugin_err};
-use anydb_spi_type::{OwnedDatum, SqlType};
+use anydb_plugin_core::{
+  PgPlugin, PluginHost, PluginManifest, PluginSet, PluginVolatility, SpiPluginFuncDef, plugin_err,
+};
+use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use anydb_exec::SyncCheckpoint;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, TransactionStatus};
-use anydb_plugin_core::{PgPlugin, PluginManifest, PluginSet, PluginSpec};
-use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
 
@@ -33,7 +33,7 @@ fn set_abort_source(source: Option<Rc<AbortSource>>) {
 }
 
 fn row_abort_probe(
-  _args: &[OwnedDatum],
+  _args: &[Datum<'_>],
   _host: &mut dyn PluginHost,
 ) -> anydb_plugin_core::Result<OwnedDatum> {
   ROW_ABORT_SOURCE.with(|slot| {
@@ -45,7 +45,7 @@ fn row_abort_probe(
 }
 
 fn row_plugin_spin(
-  _args: &[OwnedDatum],
+  _args: &[Datum<'_>],
   host: &mut dyn PluginHost,
 ) -> anydb_plugin_core::Result<OwnedDatum> {
   ROW_ABORT_SOURCE.with(|slot| {
@@ -55,8 +55,13 @@ fn row_plugin_spin(
   });
   let mut step = 0u64;
   while step < 5_000_000 {
-    if let Some(reason) = host.abort_reason() {
-      return Err(plugin_err(reason.sqlstate(), reason.message()));
+    if host.is_aborted() {
+      let msg = if host.abort_token().is_aborted() {
+        "canceling statement due to user request"
+      } else {
+        "canceling statement due to statement timeout"
+      };
+      return Err(plugin_err("57014", msg));
     }
     step = step.saturating_add(1);
   }
@@ -67,28 +72,45 @@ fn row_plugin_spin(
 struct RowProbePlugin;
 
 impl PgPlugin for RowProbePlugin {
-  fn spec(&self) -> PluginSpec {
-    PluginSpec::new(PluginManifest::simple(
+  fn manifest(&self) -> &PluginManifest {
+    static MANIFEST: PluginManifest = PluginManifest::static_simple(
       "row_probe_ext",
       "1.0",
       "Row-expression cancellation and timeout probe",
-    ))
-    .with_func_li(vec![
-      PluginFuncDef::scalar(
-        "row_abort_probe",
-        Vec::new(),
-        SqlType::Int4,
-        Rc::new(row_abort_probe),
-      )
-      .with_volatility(PluginVolatility::Volatile),
-      PluginFuncDef::scalar(
-        "row_plugin_spin",
-        Vec::new(),
-        SqlType::Int8,
-        Rc::new(row_plugin_spin),
-      )
-      .with_volatility(PluginVolatility::Volatile),
-    ])
+    );
+    &MANIFEST
+  }
+
+  fn func_li(&self) -> &'static [SpiPluginFuncDef] {
+    const FUNCS: &[SpiPluginFuncDef] = &[
+      SpiPluginFuncDef::static_scalar("row_abort_probe", &[], SqlType::Int4)
+        .with_volatility(PluginVolatility::Volatile),
+      SpiPluginFuncDef::static_scalar("row_plugin_spin", &[], SqlType::Int8)
+        .with_volatility(PluginVolatility::Volatile),
+    ];
+    FUNCS
+  }
+
+  fn invoke_scalar(
+    &self,
+    name: &str,
+    arg_li: &[Datum<'_>],
+    host: &mut dyn PluginHost,
+  ) -> anydb_plugin_core::Result<OwnedDatum> {
+    match name {
+      "row_abort_probe" => row_abort_probe(arg_li, host),
+      "row_plugin_spin" => row_plugin_spin(arg_li, host),
+      _ => Ok(OwnedDatum::Null),
+    }
+  }
+
+  fn invoke_set(
+    &self,
+    _name: &str,
+    _arg_li: &[OwnedDatum],
+    _host: &mut dyn PluginHost,
+  ) -> anydb_plugin_core::Result<Vec<Vec<OwnedDatum>>> {
+    Ok(Vec::new())
   }
 }
 

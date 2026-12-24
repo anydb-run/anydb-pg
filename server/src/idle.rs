@@ -11,7 +11,7 @@ use anydb_net::{OverlayReader, OverlayWriter};
 use anydb_pg_proto::{GucDelta, GucSetting};
 use anydb_spi_net::{DehydratedOverlay, IdleSessionSpi, IdleSlotMeta, NetErr, NetResult};
 use anydb_spi_tenant::SessionIdentity;
-use anydb_spi_type::{DeadlineMs, OrgId as SpiOrgId, Tso as SpiTso};
+use anydb_spi_type::DeadlineMs;
 use hipstr::LocalHipStr;
 use ihash::HashMap;
 
@@ -127,13 +127,6 @@ impl IdleSessionSpi for PgIdleSession {
   fn idle_meta(&self) -> Option<IdleSlotMeta> {
     Some(IdleSlotMeta {
       pid: self.pid,
-      tenant_id: self.auth.tenant_id,
-      org_id: SpiOrgId::new(self.auth.tenant_id.get()),
-      db_id: self.auth.db_id,
-      admitted: SpiTso::from_part(
-        self.admitted.physical_ms(),
-        (self.admitted.get() & 0x3_ffff) as u32,
-      ),
       deadline_ms: DeadlineMs::new(self.idle_timeout_ms),
     })
   }

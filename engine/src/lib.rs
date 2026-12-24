@@ -42,13 +42,15 @@ pub use auth::{PgOrgAuth, auth_diag, session_identity};
 pub use cluster::RevokeStatus;
 pub use config::AnyDbConfig;
 pub use engine::{
-  CreateRoleSpec, EngineCtx, MetadataCacheStats, OrgCatalog, PendingKvStore, PgDbInstall,
-  PgProvision, PgRoleMember, PgRoleRecord, RuntimeInvalidation,
+  CreateRoleSpec, EngineCtx, MetadataCacheStats, OrgCatalog, PgDbInstall, PgProvision,
+  PgRoleMember, PgRoleRecord, RuntimeInvalidation,
 };
 pub use error::{Error, Result};
 pub use instance::{
   AnyDbBuilder, AnyDbInstance, CoreBoot, CoreRole, CoreSpec, SessionHandle, TopologyRuntime,
-  WorkerReq, own_output, run_topology, run_topology_with_boot, run_topology_with_plugin_set,
+  WorkerReq, own_output, resolve_topology_plan, run_topology_unpinned_with_boot,
+  run_topology_unpinned_with_boot_io, run_topology_with_boot, run_topology_with_resolved,
+  run_topology_with_resolved_io,
 };
 pub use metric::RuntimeMetric;
 pub use module::PgModule;

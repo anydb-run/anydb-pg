@@ -23,7 +23,7 @@ fn org_role_rename_and_conn_limit_follow_cdc_invalidation() -> TestResult {
     node_a.update_org(&capped).await?;
 
     let node_b = Rc::new(node_a.clone_core(&cfg)?);
-    let auth = PgOrgAuth::new(Rc::clone(&node_b), 1, Some("acme"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&node_b), Some("acme"));
     let first = lookup(&auth, "alice", "acme_db", "acme").await?;
     let abort = AbortSource::new();
     let token = abort.token();
@@ -284,8 +284,8 @@ fn login_binding_refreshes_local_and_peer_authentication() -> TestResult {
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
     let peer = Rc::new(node.clone_core(&cfg)?);
-    let local = PgOrgAuth::new(Rc::clone(&node), 0, Some("acme"))?;
-    let remote = PgOrgAuth::new(Rc::clone(&peer), 1, Some("acme"))?;
+    let local = PgOrgAuth::new(Rc::clone(&node), Some("acme"));
+    let remote = PgOrgAuth::new(Rc::clone(&peer), Some("acme"));
     for auth in [&local, &remote] {
       assert_eq!(
         lookup(auth, "alice", "acme_db", "acme")

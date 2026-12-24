@@ -51,7 +51,7 @@ fn cross_node_revoke_updates_auth_across_sys_and_pg_domains() -> TestResult {
     let _ = drain_after_commit(&mut instance).await?;
 
     let node_b = Rc::new(node_a.clone_core(&cfg)?);
-    let auth_b = PgOrgAuth::new(Rc::clone(&node_b), 1, Some("rev_t"))?;
+    let auth_b = PgOrgAuth::new(Rc::clone(&node_b), Some("rev_t"));
 
     // Warm `_sys`, `_pg` DB auth, and startup role entries on node B.
     let _ = login_with(&auth_b, "u_member", "rev_db", "rev_t").await?;
@@ -123,7 +123,7 @@ fn drop_recreate_database_updates_pg_generation_and_blocks_stale_drop() -> TestR
     let _ = drain_after_commit(&mut instance).await?;
 
     let node_b = Rc::new(node_a.clone_core(&cfg)?);
-    let auth_b = PgOrgAuth::new(Rc::clone(&node_b), 1, Some("dr_t"))?;
+    let auth_b = PgOrgAuth::new(Rc::clone(&node_b), Some("dr_t"));
 
     let first_lookup = login_with(&auth_b, "dr_admin", "site_db", "dr_t").await?;
     let site_db_id = DatabaseId::new(first_lookup.identity.db_id.get());

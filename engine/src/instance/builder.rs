@@ -136,15 +136,6 @@ impl AnyDbBuilder {
     &self.cfg
   }
 
-  /// Boots the [`AnyDbInstance`] with the configured plugins and native ABI directories.
-  ///
-  /// # Errors
-  ///
-  /// Returns a configuration, topology, catalog, plugin or watcher failure.
-  pub async fn build(self) -> Result<AnyDbInstance> {
-    pinned(|| AnyDbInstance::build_with_plugin_set(self.cfg, &self.plugin_set, self.seed)).await
-  }
-
   /// Boots the instance over an already built engine.
   ///
   /// The configured plugin set is applied to the injected engine, so an

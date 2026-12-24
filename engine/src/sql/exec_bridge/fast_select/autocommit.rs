@@ -19,7 +19,6 @@ use super::plan::{
   resolve_point_probe,
 };
 use crate::{
-  engine::PendingKvStore,
   sql::{
     FLAT_NULL_START,
     diag::store_error_diag,
@@ -334,7 +333,7 @@ fn decode_filter_encode_one(
 }
 
 /// Session facts the autocommit fast path needs before the bridge exists.
-pub(crate) struct AutocommitSelectCtx<'a, B: KvStore + Clone + 'static = PendingKvStore> {
+pub(crate) struct AutocommitSelectCtx<'a, B: KvStore + Clone + 'static> {
   /// Engine owning the storage backend.
   pub engine: &'a EngineCtx<B>,
   /// Effective session `timezone`, used by calendar predicates.
@@ -347,12 +346,11 @@ async fn autocommit_get_one<B: KvStore + Clone + 'static>(
   key: &[u8],
   budget: TimeoutBudget,
 ) -> PgResult<Option<Vec<u8>>> {
+  let deadline = budget
+    .effective_deadline_ms(Instant::now())
+    .map_err(|err| Box::new(err.to_diag()))?;
   backend
-    .get(
-      key,
-      None,
-      budget.effective_deadline_ms(Instant::now()),
-    )
+    .get(key, None, deadline)
     .await
     .map_err(|err| store_error_diag(err.into()))
 }
@@ -364,12 +362,11 @@ async fn autocommit_get_many<B: KvStore + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> PgResult<Vec<Option<Vec<u8>>>> {
   let key_ref_li: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
+  let deadline = budget
+    .effective_deadline_ms(Instant::now())
+    .map_err(|err| Box::new(err.to_diag()))?;
   backend
-    .batch_get(
-      &key_ref_li,
-      None,
-      budget.effective_deadline_ms(Instant::now()),
-    )
+    .batch_get(&key_ref_li, None, deadline)
     .await
     .map_err(|err| store_error_diag(err.into()))
 }

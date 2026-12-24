@@ -333,7 +333,7 @@ fn view_trigger_cache_cleared_on_reload_and_db_drop() -> TestResult {
     );
 
     exec(&mut s1, "CREATE DATABASE vt_drop_db").await?;
-    let org_auth = PgOrgAuth::new(Rc::clone(&engine1), 1, Some("vt_org"))?;
+    let org_auth = PgOrgAuth::new(Rc::clone(&engine1), Some("vt_org"));
     let auth_drop = login(&org_auth, "vt_org", "postgres", "vt_drop_db").await?;
     let mut s_drop = EmbedSqlSession::new(Rc::clone(&engine1), auth_drop);
     exec(

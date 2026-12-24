@@ -18,9 +18,8 @@ async fn backend_hlc_ts<B: KvStore + Clone + 'static>(
   backend: &B,
   budget: TimeoutBudget,
 ) -> Result<HlcTs> {
-  let txn = backend
-    .begin(budget.effective_deadline_ms(Instant::now()))
-    .await?;
+  let deadline = budget.effective_deadline_ms(Instant::now())?;
+  let txn = backend.begin(deadline).await?;
   let ts = txn.start_ts();
   let _ = txn.rollback().await;
   Ok(ts)
@@ -174,12 +173,9 @@ async fn refresh_active_table<B: KvStore + Clone + 'static>(
   active: &SsiGcTableCursor,
 ) -> Result<Option<SsiGcTableCursor>> {
   let ts = backend_hlc_ts(backend, budget).await?;
+  let deadline = budget.effective_deadline_ms(Instant::now())?;
   let value_li = backend
-    .batch_get(
-      &[active.table_key.as_slice()],
-      Some(ts),
-      budget.effective_deadline_ms(Instant::now()),
-    )
+    .batch_get(&[active.table_key.as_slice()], Some(ts), deadline)
     .await?;
   let Some(raw) = value_li.into_iter().next().flatten() else {
     cursor.active = None;
@@ -279,6 +275,7 @@ pub async fn gc_ssi_epoch_tick_with_page_max<B: KvStore + Clone + 'static>(
       break;
     }
     let meta_ts = backend_hlc_ts(&backend, budget).await?;
+    let deadline = budget.effective_deadline_ms(Instant::now())?;
     let pair_li = backend
       .scan(
         &SpiKeyRange::forward(
@@ -287,7 +284,7 @@ pub async fn gc_ssi_epoch_tick_with_page_max<B: KvStore + Clone + 'static>(
           SSI_GC_TABLE_PAGE as usize,
         ),
         Some(meta_ts),
-        budget.effective_deadline_ms(Instant::now()),
+        deadline,
       )
       .await?;
     page_left = page_left.saturating_sub(1);

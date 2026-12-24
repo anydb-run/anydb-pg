@@ -64,6 +64,9 @@ fn collect_sort_probe(ctx: &ScanHintCtx<'_>) -> SortProbe {
         else {
           return empty();
         };
+        if slice.iter().any(|item| plan.expr_contains_srf(item.expr)) {
+          return empty();
+        }
         let mut next_map = Vec::with_capacity(slice.len());
         let mut next_expr = Vec::with_capacity(slice.len());
         for item in slice {

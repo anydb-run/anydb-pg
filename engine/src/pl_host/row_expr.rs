@@ -23,7 +23,7 @@ use ihash::{HashMap, HashMapExt, hash64};
 
 use super::{EmbedRoutineHost, SqlUdfEval, SqlUdfReq, UdfHook};
 use crate::{
-  engine::{EmbedCatalog, EngineCtx, PendingKvStore},
+  engine::{EmbedCatalog, EngineCtx},
   sql::{
     exec_bridge::{
       GucUpdateLi, PartSysHostReq, PgHost, PgHostProvider, build_sys_host_for_part,
@@ -84,7 +84,7 @@ impl CachedRowExpr {
 }
 
 /// Evaluation inputs shared by every row expression of one host.
-pub(crate) struct RowEvalHost<B: KvStore + Clone + 'static = PendingKvStore> {
+pub(crate) struct RowEvalHost<B: KvStore + Clone + 'static> {
   pub(crate) engine: Rc<EngineCtx<B>>,
   pub(crate) auth: SessionIdentity,
   /// Row-security bypass of the owning session, honored at bind time.
@@ -104,20 +104,20 @@ pub(crate) struct RowEvalHost<B: KvStore + Clone + 'static = PendingKvStore> {
 }
 
 /// Synchronous row-expression evaluator bound to one session catalog.
-pub(crate) struct EmbedRowEval {
+pub(crate) struct EmbedRowEval<B: KvStore + Clone + 'static> {
   catalog: Rc<EmbedCatalog>,
   auth: SessionIdentity,
   bind_ctx: BindContext<PgDialect>,
   role_ctx: RoleContext,
-  sys_host: Rc<PgHost>,
+  sys_host: Rc<PgHost<B>>,
   now_micro: i64,
   /// Row expressions bound once per host, keyed by table, digest and shape.
   bind_cache: RefCell<HashMap<RowExprKey, Rc<CachedRowExpr>>>,
 }
 
-impl EmbedRowEval {
+impl<B: KvStore + Clone + 'static> EmbedRowEval<B> {
   /// Builds the evaluator and its system-function host.
-  pub(crate) fn new<B: KvStore + Clone + 'static>(req: RowEvalHost<B>) -> Self {
+  pub(crate) fn new(req: RowEvalHost<B>) -> Self {
     let search_li = effective_search_path(Some(&req.guc));
     let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let tz = req.guc.get("timezone").map_or("UTC", String::as_str);
@@ -203,7 +203,7 @@ impl EmbedRowEval {
     id: PlanId,
     row: &[OwnedDatum],
     slot: &SlotValue,
-    env: EvalEnv<'_, PgHostProvider>,
+    env: EvalEnv<'_, PgHostProvider<B>>,
   ) -> PlResult<Vec<OwnedDatum>> {
     let Some(node) = plan.node(id) else {
       return Err(PlError::raise("XX000", "row expression plan is empty"));

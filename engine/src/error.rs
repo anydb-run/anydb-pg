@@ -80,6 +80,13 @@ boxed_from!(Rel, anydb_spi_rel::RelErr);
 boxed_from!(Sql, anydb_spi_sql::SqlErr);
 boxed_from!(Mesh, hio_mesh::MeshError);
 
+impl From<anydb_base::Error> for Error {
+  #[inline]
+  fn from(err: anydb_base::Error) -> Self {
+    Self::Catalog(Box::new(anydb_catalog::Error::from(err)))
+  }
+}
+
 impl Error {
   /// Builds an invalid-configuration failure.
   #[must_use]

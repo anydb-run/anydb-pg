@@ -8,7 +8,7 @@ use anydb_spi_plugin::{PluginFuncDef, PluginOutCol};
 use anydb_spi_type::OwnedDatum;
 
 use super::*;
-use crate::{engine::PendingKvStore, pl_host::catalog_sqlstate, static_rel::base_to_spi_sql_type};
+use crate::{pl_host::catalog_sqlstate, static_rel::base_to_spi_sql_type};
 
 /// Messages raised by one `DO` block.
 pub type NoticeList = Vec<(NoticeLevel, String)>;
@@ -452,7 +452,7 @@ pub struct PartitionChild {
 }
 
 /// Pre-built KV HNSW index registration.
-pub(crate) struct HnswBuiltReq<B: KvStore + Clone + 'static = PendingKvStore> {
+pub(crate) struct HnswBuiltReq<B: KvStore + Clone + 'static> {
   /// Owning organization.
   pub org_id: OrgId,
   /// Owning database.

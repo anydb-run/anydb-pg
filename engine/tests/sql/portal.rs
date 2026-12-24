@@ -3,10 +3,10 @@
 use std::{error, rc::Rc};
 
 use anydb_base::{Oid, TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{AnyDbConfig, AnyDbInstance, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus};
-use anydb_plugin_core::{PgPlugin, PluginFuncDef, PluginHost, PluginManifest, PluginResult, PluginSpec};
-use anydb_spi_type::{OwnedDatum as SpiOwnedDatum, SqlType as SpiSqlType};
+use anydb_plugin_core::{PgPlugin, PluginHost, PluginManifest, PluginResult, SpiPluginFuncDef};
+use anydb_spi_type::{Datum as SpiDatum, OwnedDatum as SpiOwnedDatum, SqlType as SpiSqlType};
 use hio::{MockRuntime, Runtime};
 use hio_sync::AbortSource;
 
@@ -19,7 +19,7 @@ fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> 
 }
 
 fn spi_count_fn(
-  _args: &[SpiOwnedDatum],
+  _args: &[SpiDatum<'_>],
   ctx: &mut dyn PluginHost,
 ) -> PluginResult<SpiOwnedDatum> {
   let out = ctx.exec_sql("SELECT count(*) FROM spi_items", true, 0)?;
@@ -41,18 +41,40 @@ fn spi_count_fn(
 struct PortalSpiPlugin;
 
 impl PgPlugin for PortalSpiPlugin {
-  fn spec(&self) -> PluginSpec {
-    PluginSpec::new(PluginManifest::simple(
-      "portal_spi_ext",
-      "1.0",
-      "Portal SPI test plugin",
-    ))
-    .with_func_li(vec![PluginFuncDef::static_scalar(
+  fn manifest(&self) -> &PluginManifest {
+    static MANIFEST: PluginManifest =
+      PluginManifest::static_simple("portal_spi_ext", "1.0", "Portal SPI test plugin");
+    &MANIFEST
+  }
+
+  fn func_li(&self) -> &'static [SpiPluginFuncDef] {
+    const FUNCS: &[SpiPluginFuncDef] = &[SpiPluginFuncDef::static_scalar(
       "portal_spi_cnt",
       &[],
       SpiSqlType::Int8,
-      spi_count_fn,
-    )])
+    )];
+    FUNCS
+  }
+
+  fn invoke_scalar(
+    &self,
+    name: &str,
+    arg_li: &[SpiDatum<'_>],
+    host: &mut dyn PluginHost,
+  ) -> PluginResult<SpiOwnedDatum> {
+    if name == "portal_spi_cnt" {
+      return spi_count_fn(arg_li, host);
+    }
+    Ok(SpiOwnedDatum::Null)
+  }
+
+  fn invoke_set(
+    &self,
+    _name: &str,
+    _arg_li: &[SpiOwnedDatum],
+    _host: &mut dyn PluginHost,
+  ) -> PluginResult<Vec<Vec<SpiOwnedDatum>>> {
+    Ok(Vec::new())
   }
 }
 
@@ -60,7 +82,7 @@ impl PgPlugin for PortalSpiPlugin {
 fn portal_stream_errors_and_extension_spi_keep_txn_clean() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let instance = AnyDbInstance::builder(AnyDbConfig::default())
+    let instance = AnyDbBuilder::new(AnyDbConfig::default())
       .with_auto_plugin(PortalSpiPlugin)
       .build_mock()
       .await?;

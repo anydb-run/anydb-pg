@@ -473,7 +473,8 @@ fn cdc_checkpoint_advances_on_empty_frames() -> TestResult {
     let engine = instance.engine_handle();
     let mut txn = engine.kv_backend().begin(None).await?;
     txn.put(b"u/non_meta".to_vec(), b"1".to_vec())?;
-    let _ = txn.commit(None).await?;
+    let fence = engine.kv_backend().shard_fence(b"u/non_meta")?;
+    let _ = txn.commit(&[fence], None).await?;
     let before = instance.cdc_checkpoint();
     instance.infra_tick().await?;
     assert!(

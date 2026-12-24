@@ -22,11 +22,11 @@ use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_pg_repl::{ReplBackend, service_id};
 use anydb_plugin_core::PluginSet;
 use anydb_spi_kv::{
-  CdcCursor, CdcPage, CdcSource, CommitRes, DeadlineMs, KeyRange, KvBatch, KvPair, KvResult,
-  KvStore, KvTxn, LockMode, LockWaitPolicy, ScanStatus, WriteCond, WriteItem,
+  CdcCursor, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvPair, KvResult, KvStore, KvTxn,
+  LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
 use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, SessionIdentity};
-use anydb_spi_type::{EngineId, Epoch, KeyspaceCodec};
+use anydb_spi_type::{DeadlineMs, EngineId, Epoch, KeyspaceCodec};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use hlc_clock::HlcTs;
@@ -123,7 +123,7 @@ fn static_generic_auth_plane_resolves_a_login() -> TestResult {
       &AnyDbConfig::default(),
     )?);
     seed(&engine).await?;
-    let auth: PgOrgAuth<ScopedMemKvStore> = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
+    let auth: PgOrgAuth<ScopedMemKvStore> = PgOrgAuth::new(Rc::clone(&engine), Some("acme"));
     let abort = AbortSource::new();
     let lookup = auth
       .resolve_auth(&login_req("appdb"), None, &abort.token())
@@ -294,6 +294,10 @@ impl KvTxn for ClockShiftedTxn {
     self.inner.delete_cond(key, cond)
   }
 
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
   async fn lock_keys(
     &mut self,
     key_li: &[&[u8]],
@@ -308,8 +312,8 @@ impl KvTxn for ClockShiftedTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
-    let mut res = self.inner.commit(deadline).await?;
+  async fn commit(self, fence_li: &[ShardFence], deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+    let mut res = self.inner.commit(fence_li, deadline).await?;
     res.commit_ts = HlcTs::new(
       res.commit_ts.physical_ms.saturating_add(self.offset_ms),
       res.commit_ts.logical,
@@ -325,6 +329,10 @@ impl KvTxn for ClockShiftedTxn {
 impl KvStore for ClockShiftedStore {
   type Txn = ClockShiftedTxn;
 
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
   fn epoch(&self) -> Epoch {
     self.inner.epoch()
   }
@@ -338,6 +346,18 @@ impl KvStore for ClockShiftedStore {
     self
       .inner
       .get(key, read_ts.map(|ts| self.unshift(ts)), deadline)
+      .await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    self
+      .inner
+      .get_versioned(key, read_ts.map(|ts| self.unshift(ts)), deadline)
       .await
   }
 
@@ -380,20 +400,22 @@ impl KvStore for ClockShiftedStore {
 
   async fn write_batch(
     &self,
+    fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<HlcTs> {
-    let ts = self.inner.write_batch(item_li, deadline).await?;
+    let ts = self.inner.write_batch(fence_li, item_li, deadline).await?;
     Ok(self.shift(ts))
   }
 
   async fn delete_range(
     &self,
+    fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(start, end, deadline).await
+    self.inner.delete_range(fence_li, start, end, deadline).await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

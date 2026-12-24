@@ -318,7 +318,7 @@ fn database_allow_connections_false_reaches_peer_login() -> TestResult {
       .seed("conn_t", "conn_db", "conn_u", TimeoutCeiling::default())
       .await?;
     let node_b = Rc::new(node_a.clone_core(&cfg)?);
-    let auth = PgOrgAuth::new(Rc::clone(&node_b), 1, Some("conn_t"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&node_b), Some("conn_t"));
     // Consume the bootstrap stream first, so only the ALTER below can invalidate
     // the peer snapshot primed by the next login.
     let _ = drain_after_commit(&mut instance).await?;

@@ -25,9 +25,7 @@ use anydb_rel_sys::TenantRow;
 use anydb_spi_kv::{CdcSource, KvStore};
 use anydb_spi_rel::{RelRow, SpiRowCodec, StaticTable};
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{
-  EngineId, EngineMask, KeyspaceCodec, KeyspaceSlot, RowCodec, RowRef, RowScratch,
-};
+use anydb_spi_type::{EngineId, EngineMask, KeyspaceCodec, KeyspaceSlot, RowCodec, RowScratch};
 use hio::{Either, JoinHandle, select, spawn_local, yield_now};
 use hio_chan::{MAsyncRx, mpmc};
 use hio_exec::sleep;
@@ -356,14 +354,7 @@ fn decode_tenant_revokes(raw: &[u8]) -> bool {
   let Ok(decoded) = SpiRowCodec.decode_row(TenantRow::SCHEMA.col_li, raw, &[], &mut scratch) else {
     return true;
   };
-  let mut col_id_li = Vec::with_capacity(decoded.len());
-  let mut datum_li = Vec::with_capacity(decoded.len());
-  for (col_id, datum) in decoded.iter() {
-    col_id_li.push(col_id);
-    datum_li.push(datum);
-  }
-  let row_ref = RowRef::new(&col_id_li, &datum_li);
-  TenantRow::decode(&row_ref).map_or(true, |row| {
+  TenantRow::decode(&decoded).map_or(true, |row| {
     row.suspended || !EngineMask::from_raw(row.engine_mask).contains(EngineId::PG)
   })
 }

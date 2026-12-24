@@ -12,9 +12,10 @@ use anydb_catalog::Catalog;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, Error, PgOrgAuth};
 use anydb_spi_kv::{
-  CommitRes, DeadlineMs, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode,
-  LockWaitPolicy, ScanStatus, WriteCond, WriteItem,
+  CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore, KvTxn, LockMode, LockWaitPolicy,
+  ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
 };
+use anydb_spi_type::DeadlineMs;
 use hio::{MockRuntime, join};
 use hlc_clock::HlcTs;
 
@@ -99,16 +100,24 @@ impl KvTxn for ConflictOnceTxn {
     self.inner.lock_keys(key_li, mode, wait, deadline)
   }
 
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
   fn unlock_keys(&mut self, key_li: &[&[u8]]) -> impl Future<Output = KvResult<()>> {
     self.inner.unlock_keys(key_li)
   }
 
-  async fn commit(self, deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
     if self.fail_commit.replace(false) {
       let _ = self.inner.rollback().await;
       return Err(KvErr::Conflict);
     }
-    self.inner.commit(deadline).await
+    self.inner.commit(fence_li, deadline).await
   }
 
   fn rollback(self) -> impl Future<Output = KvResult<()>> {
@@ -118,6 +127,10 @@ impl KvTxn for ConflictOnceTxn {
 
 impl KvStore for ConflictOnceStore {
   type Txn = ConflictOnceTxn;
+
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
 
   fn epoch(&self) -> anydb_spi_type::Epoch {
     self.inner.epoch()
@@ -130,6 +143,15 @@ impl KvStore for ConflictOnceStore {
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<Option<Vec<u8>>>> {
     self.inner.get(key, read_ts, deadline)
+  }
+
+  fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = KvResult<Option<VersionedVal>>> {
+    self.inner.get_versioned(key, read_ts, deadline)
   }
 
   fn batch_get(
@@ -162,19 +184,21 @@ impl KvStore for ConflictOnceStore {
 
   fn write_batch(
     &self,
+    fence_li: &[ShardFence],
     item_li: &[WriteItem],
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<HlcTs>> {
-    self.inner.write_batch(item_li, deadline)
+    self.inner.write_batch(fence_li, item_li, deadline)
   }
 
   fn delete_range(
     &self,
+    fence_li: &[ShardFence],
     start: &[u8],
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> impl Future<Output = KvResult<u64>> {
-    self.inner.delete_range(start, end, deadline)
+    self.inner.delete_range(fence_li, start, end, deadline)
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
@@ -270,7 +294,7 @@ fn concurrent_grants_keep_every_grantee_in_one_table_record() -> TestResult {
       .seed(ORG, "main_db", "admin", TimeoutCeiling::default())
       .await
       .map_err(|e| e.to_string())?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(ORG)).map_err(|e| e.to_string())?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some(ORG));
     let admin_id = login(&auth, ORG, "admin", "main_db").await?;
     let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id.clone());
     exec_all(
@@ -355,7 +379,7 @@ fn concurrent_same_role_grants_compose_both_privileges() -> TestResult {
       .seed(ORG, "main_db", "admin", TimeoutCeiling::default())
       .await
       .map_err(|e| e.to_string())?;
-    let auth_a = PgOrgAuth::new(Rc::clone(&engine_a), 0, Some(ORG)).map_err(|e| e.to_string())?;
+    let auth_a = PgOrgAuth::new(Rc::clone(&engine_a), Some(ORG));
     let mut admin_a = EmbedSqlSession::new(
       Rc::clone(&engine_a),
       login(&auth_a, ORG, "admin", "main_db").await?,
@@ -371,7 +395,7 @@ fn concurrent_same_role_grants_compose_both_privileges() -> TestResult {
     )
     .await?;
     let engine_b = sibling_core(&engine_a, &cfg)?;
-    let auth_b = PgOrgAuth::new(Rc::clone(&engine_b), 0, Some(ORG)).map_err(|e| e.to_string())?;
+    let auth_b = PgOrgAuth::new(Rc::clone(&engine_b), Some(ORG));
     let mut admin_b = EmbedSqlSession::new(
       Rc::clone(&engine_b),
       login(&auth_b, ORG, "admin", "main_db").await?,
@@ -406,7 +430,7 @@ fn concurrent_grant_and_revoke_keep_the_surviving_bits() -> TestResult {
       .seed(ORG, "main_db", "admin", TimeoutCeiling::default())
       .await
       .map_err(|e| e.to_string())?;
-    let auth_a = PgOrgAuth::new(Rc::clone(&engine_a), 0, Some(ORG)).map_err(|e| e.to_string())?;
+    let auth_a = PgOrgAuth::new(Rc::clone(&engine_a), Some(ORG));
     let mut admin_a = EmbedSqlSession::new(
       Rc::clone(&engine_a),
       login(&auth_a, ORG, "admin", "main_db").await?,
@@ -423,7 +447,7 @@ fn concurrent_grant_and_revoke_keep_the_surviving_bits() -> TestResult {
     )
     .await?;
     let engine_b = sibling_core(&engine_a, &cfg)?;
-    let auth_b = PgOrgAuth::new(Rc::clone(&engine_b), 0, Some(ORG)).map_err(|e| e.to_string())?;
+    let auth_b = PgOrgAuth::new(Rc::clone(&engine_b), Some(ORG));
     let mut admin_b = EmbedSqlSession::new(
       Rc::clone(&engine_b),
       login(&auth_b, ORG, "admin", "main_db").await?,

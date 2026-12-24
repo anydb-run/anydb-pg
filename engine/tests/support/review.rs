@@ -19,7 +19,7 @@ pub(super) async fn build(org: &str, db: &str) -> Result<EmbedSqlSession<ScopedM
     .seed(org, db, "admin", TimeoutCeiling::default())
     .await
     .map_err(|e| e.to_string())?;
-  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some(org)).map_err(|e| e.to_string())?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), Some(org));
   let id = login(&auth, org, "admin", db).await?;
   Ok(EmbedSqlSession::new(engine, id))
 }

@@ -19,7 +19,7 @@ async fn build() -> Result<EmbedSqlSession<ScopedMemKvStore>, String> {
     .seed("dec_org", "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|e| e.to_string())?;
-  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("dec_org")).map_err(|e| e.to_string())?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), Some("dec_org"));
   let admin = auth::login(&auth, "dec_org", "admin", "main_db").await?;
   Ok(EmbedSqlSession::new(engine, admin))
 }

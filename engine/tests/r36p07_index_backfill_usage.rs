@@ -18,8 +18,8 @@ use anydb_spi_type::{EngineId, KeyspaceSlot};
 use anydb_store::index_range;
 use hio::{MockRuntime, yield_now};
 use hio_chan::oneshot;
-use hio_sync::AbortSource;
-use probe_store::{ProbeMetric, ProbeStore};
+use hio_sync::{AbortSource, Notify};
+use probe_store::ProbeStore;
 
 #[path = "support/probe_store.rs"]
 mod probe_store;
@@ -31,7 +31,6 @@ type TestResult = Result<(), TestError>;
 
 struct Ctx {
   engine: Rc<EngineCtx<ProbeStore>>,
-  metric: Rc<ProbeMetric>,
   auth: SessionIdentity,
   org: OrgId,
   db: DatabaseId,
@@ -51,7 +50,7 @@ async fn setup() -> Result<Ctx, TestError> {
   let cluster = MockKvCluster::new();
   let cfg = AnyDbConfig::default();
   let codec = support::resolve_keyspace(&cluster, &cfg)?;
-  let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
+  let (store, _metric) = ProbeStore::new(cluster.scoped(codec.clone()));
   let engine = Rc::new(EngineCtx::from_backend_with_keyspace(store, codec, &cfg)?);
   let (org, database, role) = engine
     .seed("acme", "index_usage_db", "alice", Default::default())
@@ -80,7 +79,6 @@ async fn setup() -> Result<Ctx, TestError> {
     .clone();
   Ok(Ctx {
     engine,
-    metric,
     auth,
     org: org_id,
     db: db_id,
@@ -136,7 +134,8 @@ fn publish_table_meta(engine: &EngineCtx<ProbeStore>, meta: &TableMeta) -> TestR
 fn create_index_with_concurrent_dml_charges_index_bytes_once() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
-    let ctx = setup().await?;
+    hio::try_spawn_local(async {
+      let ctx = setup().await?;
     let name_col_id = ctx
       .meta
       .column_li
@@ -147,9 +146,10 @@ fn create_index_with_concurrent_dml_charges_index_bytes_once() -> TestResult {
     assert_ne!(name_col_id, ColId::new(0));
     let pg_oid = ctx.meta.pg_oid.saturating_add(1_000);
     let index = IndexMeta::new(IndexId::new(7001), "idx_name", pg_oid, vec![name_col_id]);
-    ctx.metric.yield_each_call.set(true);
+    let (task_backend, task_metric) = ProbeStore::new(ctx.engine.backend.inner.clone());
+    task_metric.yield_each_call.set(true);
+    let resume_gate = Rc::new(Notify::new());
     let (done_tx, mut done_rx) = oneshot::channel::<Result<(u64, u64), String>>();
-    let task_backend = ctx.engine.backend.clone();
     let task_sys_backend = ctx.engine.sys_kv_backend();
     let task_node_id = ctx.engine.node_id.get();
     let task_safe_point = Rc::clone(ctx.engine.safe_point());
@@ -192,16 +192,16 @@ fn create_index_with_concurrent_dml_charges_index_bytes_once() -> TestResult {
         task.abort();
         return Err("WriteReorg backfill was not observed".into());
       }
-      ctx.metric.yield_each_call.set(false);
       let meta_now = load_meta(&ctx.engine, &ctx.meta).await?;
       let cnt = index_entry_cnt(&ctx.engine, &meta_now).await?;
       if find_index(&meta_now, "idx_name").is_some_and(|index| index.state == IndexState::WriteReorg)
         && cnt > 0
       {
         publish_table_meta(&ctx.engine, &meta_now)?;
+        *task_metric.pause_gate.borrow_mut() = Some(Rc::clone(&resume_gate));
+        task_metric.yield_each_call.set(false);
         break cnt;
       }
-      ctx.metric.yield_each_call.set(true);
       yield_now().await;
     };
 
@@ -222,7 +222,8 @@ fn create_index_with_concurrent_dml_charges_index_bytes_once() -> TestResult {
       "DML must run before the index is published"
     );
 
-    ctx.metric.yield_each_call.set(true);
+    *task_metric.pause_gate.borrow_mut() = None;
+    resume_gate.notify_one();
     let (commit_ts, backfilled_byte) = loop {
       if let Ok(result) = done_rx.try_recv() {
         break result.map_err(|msg| -> Box<dyn error::Error> { msg.into() })?;
@@ -233,7 +234,6 @@ fn create_index_with_concurrent_dml_charges_index_bytes_once() -> TestResult {
       }
       yield_now().await;
     };
-    ctx.metric.yield_each_call.set(false);
     assert!(backfilled_byte > 0, "backfill must report newly written bytes");
     let final_meta = load_meta(&ctx.engine, &ctx.meta).await?;
     assert!(
@@ -258,7 +258,9 @@ fn create_index_with_concurrent_dml_charges_index_bytes_once() -> TestResult {
       remaining, 0,
       "net storage delta must be zero after dropping the index and table"
     );
-    Ok::<(), Box<dyn error::Error>>(())
+      Ok::<(), Box<dyn error::Error>>(())
+    })?
+    .await?
   })?;
   Ok(())
 }

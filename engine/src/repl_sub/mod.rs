@@ -30,7 +30,7 @@ use ihash::HashMap;
 use log::{debug, warn};
 
 use crate::{
-  engine::{EngineCtx, OrgCatalog, PendingKvStore, SubscriptionEntry},
+  engine::{EngineCtx, OrgCatalog, SubscriptionEntry},
   sql::{
     dml_host::{coerce_for_column, col_pos_map, remap_row_if_needed},
     exec_bridge::{encode_pk_handle, handle_col, pk_col_li},

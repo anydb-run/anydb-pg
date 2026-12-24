@@ -20,7 +20,7 @@ async fn build(cfg: AnyDbConfig) -> Result<EmbedSqlSession<ScopedMemKvStore>, St
     .seed("cte_org", "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|e| e.to_string())?;
-  let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("cte_org")).map_err(|e| e.to_string())?;
+  let auth = PgOrgAuth::new(Rc::clone(&engine), Some("cte_org"));
   let admin = login(&auth, "cte_org", "admin", "main_db").await?;
   Ok(EmbedSqlSession::new(engine, admin))
 }

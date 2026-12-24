@@ -67,7 +67,7 @@ fn login_route_selects_the_expected_org() -> TestResult {
     engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some("acme"));
 
     let default = lookup(&auth, &login_req("alice", "acme_db", None, None)).await?;
     assert_eq!(default.identity.tenant_name.as_ref(), "acme");
@@ -100,7 +100,7 @@ fn unknown_org_is_rejected_with_28000() -> TestResult {
     engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, None)?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), None);
     let err = lookup(&auth, &login_req("alice", "acme_db", Some("ghost"), None))
       .await
       .expect_err("unknown org must fail");
@@ -141,7 +141,7 @@ fn non_login_role_is_rejected() -> TestResult {
       updated_ms: 0,
     };
     engine.register_role(&group).await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some("acme"));
     let err = lookup(&auth, &login_req("grp", "acme_db", None, None))
       .await
       .expect_err("a group role cannot log in");
@@ -156,7 +156,7 @@ fn connection_slot_respects_the_org_cap() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = capped_engine(1).await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some("acme"));
     let info = lookup(&auth, &login_req("alice", "acme_db", None, None)).await?;
     let abort = AbortSource::new();
     let token = abort.token();
@@ -186,7 +186,7 @@ fn zero_role_conn_limit_denies_every_login() -> TestResult {
       .await?;
     role.conn_limit = 0;
     engine.alter_role(&role).await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some("acme"));
     let info = lookup(&auth, &login_req("alice", "acme_db", None, None)).await?;
     assert_eq!(
       info.role_cap,
@@ -209,7 +209,7 @@ fn cancelled_acquire_does_not_leak_a_slot() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = capped_engine(1).await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some("acme"));
     let info = lookup(&auth, &login_req("alice", "acme_db", None, None)).await?;
     let abort = AbortSource::new();
     abort.abort();
@@ -235,7 +235,7 @@ fn timed_out_acquire_does_not_leak_a_slot() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = capped_engine(1).await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), Some("acme"));
     let info = lookup(&auth, &login_req("alice", "acme_db", None, None)).await?;
     let abort = AbortSource::new();
     let _ = (Instant::now(), Duration::from_millis(1));
@@ -262,8 +262,8 @@ fn distributed_lease_coordinates_the_connection_cap() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let engine = capped_engine(1).await?;
-    let auth_a = PgOrgAuth::new(Rc::clone(&engine), 0, Some("acme"))?;
-    let auth_b = PgOrgAuth::new(Rc::clone(&engine), 1, Some("acme"))?;
+    let auth_a = PgOrgAuth::new(Rc::clone(&engine), Some("acme"));
+    let auth_b = PgOrgAuth::new(Rc::clone(&engine), Some("acme"));
     let req = login_req("alice", "acme_db", None, None);
     let info_a = lookup(&auth_a, &req).await?;
     let info_b = lookup(&auth_b, &req).await?;
@@ -299,7 +299,7 @@ fn resolve_auth_defers_the_database_scope_load() -> TestResult {
     let (org, database, ..) = engine
       .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = PgOrgAuth::new(Rc::clone(&engine), 0, None)?;
+    let auth = PgOrgAuth::new(Rc::clone(&engine), None);
     let before = engine.db_loaded(OrgId::new(org.tenant_id), database.db_id);
     let resolved = lookup(&auth, &login_req("alice", "acme_db", None, None)).await?;
     assert_eq!(resolved.identity.db_id.get(), database.db_id.get());

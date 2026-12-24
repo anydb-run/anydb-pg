@@ -9,6 +9,8 @@ mod issue09c2a_collapse;
 #[cfg(feature = "pg_trgm")]
 #[path = "support/lookup.rs"]
 mod lookup;
+#[path = "plugin_ext/if80_scalar_cache.rs"]
+mod if80_scalar_cache;
 #[cfg(feature = "hstore")]
 mod multi_node_suite;
 #[path = "plugin_ext/plugin_ext_core.rs"]

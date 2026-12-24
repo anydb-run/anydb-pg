@@ -1,7 +1,7 @@
 //! Static system-view provider carrying the plugin SPI sink of one statement.
 
-use core::{cell::RefCell, future::Future, str};
-use std::rc::Rc;
+use core::{cell::RefCell, future::Future, mem::take, str};
+use std::{borrow::Cow, rc::Rc};
 
 use anydb_base::{DatabaseId, Oid, OidMap, OrgId, OwnedDatum, SqlArray, SqlType, TimeoutBudget};
 use anydb_exec::{DataRow, Error as ExecError, SysViewError, SysViewHostSpi};
@@ -18,14 +18,23 @@ use anydb_plugin_core::{
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_plugin::PluginFuncDef as SpiPluginFuncDef;
+use anydb_spi_type::{
+  DatabaseId as SpiDatabaseId, Datum as SpiDatum, OwnedDatum as SpiOwnedDatum, TenantId,
+};
 use anydb_sql_dialect::SysViewProviderSpi;
+use hio_sync::{AbortSource, AbortToken};
 use hipstr::LocalHipStr;
 
-use super::GucUpdateLi;
+use super::{
+  GucUpdateLi,
+  scalar_cache::{CachedScalarDispatch, INLINE_SCALAR_ARG_CAP, NumericSpan, ScalarTargetCache},
+};
 use crate::{
-  engine::{EngineCtx, PendingKvStore},
+  engine::EngineCtx,
   pl_host::SpiCache,
-  static_rel::{base_to_spi_datum, spi_to_base_datum},
+  static_rel::{
+    base_to_spi_datum, encode_base_numerics, fill_borrowed_spi_args, spi_to_base_datum,
+  },
 };
 
 /// Engine handles a query-scoped provider needs for distributed waits.
@@ -96,6 +105,10 @@ pub(crate) struct PgExecProvider<B: KvStore + Clone + 'static, A, Q> {
   acl_strict: bool,
   abort: PluginAbort,
   plugin_reg: Option<Rc<RefCell<PluginRegistry>>>,
+  scalar_cache: RefCell<ScalarTargetCache>,
+  spi_args_buf: RefCell<Vec<SpiOwnedDatum>>,
+  numeric_scratch: RefCell<Vec<u8>>,
+  numeric_span_scratch: RefCell<Vec<NumericSpan>>,
 }
 
 /// Query-scoped provider with the engine's real distributed hooks.
@@ -103,8 +116,7 @@ pub(crate) type PgQueryProvider<B> =
   PgExecProvider<B, <EngineCtx<B> as EngineHooks>::Advisory, <EngineCtx<B> as EngineHooks>::Refill>;
 
 /// Standalone routine provider; distributed waits are not driven there.
-pub(crate) type PgHostProvider =
-  PgExecProvider<PendingKvStore, UnavailableAdvisory, UnavailableRefill>;
+pub(crate) type PgHostProvider<B> = PgExecProvider<B, UnavailableAdvisory, UnavailableRefill>;
 
 impl<B: KvStore + Clone + 'static, A, Q> PgExecProvider<B, A, Q> {
   /// Builds a query-scoped provider.
@@ -124,6 +136,10 @@ impl<B: KvStore + Clone + 'static, A, Q> PgExecProvider<B, A, Q> {
       acl_strict: false,
       abort: PluginAbort::none(),
       plugin_reg: None,
+      scalar_cache: RefCell::new(ScalarTargetCache::default()),
+      spi_args_buf: RefCell::new(Vec::new()),
+      numeric_scratch: RefCell::new(Vec::new()),
+      numeric_span_scratch: RefCell::new(Vec::new()),
     }
   }
 
@@ -138,7 +154,33 @@ impl<B: KvStore + Clone + 'static, A, Q> PgExecProvider<B, A, Q> {
       acl_strict: false,
       abort: PluginAbort::none(),
       plugin_reg: None,
+      scalar_cache: RefCell::new(ScalarTargetCache::default()),
+      spi_args_buf: RefCell::new(Vec::new()),
+      numeric_scratch: RefCell::new(Vec::new()),
+      numeric_span_scratch: RefCell::new(Vec::new()),
     }
+  }
+
+  fn resolve_cached_scalar(
+    &self,
+    name: &str,
+    arg_cnt: usize,
+    scope: PluginScope,
+  ) -> Option<CachedScalarDispatch> {
+    if let Some(hit) = self.scalar_cache.borrow().get(scope, name, arg_cnt) {
+      return hit;
+    }
+    let resolved = self.plugin_reg.as_ref().and_then(|reg| {
+      reg
+        .borrow()
+        .resolve_func_in(scope, name, arg_cnt)
+        .and_then(|def| CachedScalarDispatch::from_handler(&def.handler))
+    });
+    self
+      .scalar_cache
+      .borrow_mut()
+      .insert(scope, name, arg_cnt, resolved.clone());
+    resolved
   }
 
   /// Marks whether database strict ACL checks apply to builtin sequence calls.
@@ -408,6 +450,9 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
     read_only: bool,
     max_row: u64,
   ) -> anydb_spi_plugin::PluginResult<anydb_spi_plugin::PluginSqlResult> {
+    if !read_only {
+      self.scalar_cache.borrow_mut().clear();
+    }
     let Some(cache) = &self.spi_cache else {
       return self.inner.exec_spi(sql, read_only, max_row);
     };
@@ -421,23 +466,62 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
     _func_def: &SpiPluginFuncDef,
     scope: PluginScope,
   ) -> anydb_exec::Result<OwnedDatum> {
-    let core_def = self.plugin_reg.as_ref().and_then(|reg| {
-      reg
-        .borrow()
-        .resolve_func_in(scope, name, arg_li.len())
-        .cloned()
-    });
-    let Some(core_def) = core_def else {
+    let Some(target) = self.resolve_cached_scalar(name, arg_li.len(), scope) else {
       return self.inner.eval_builtin(name, arg_li);
     };
-    let spi_args: Vec<_> = arg_li.iter().cloned().map(base_to_spi_datum).collect();
+    let has_numeric = arg_li
+      .iter()
+      .any(|datum| matches!(datum, OwnedDatum::Numeric(_)));
+    let mut num_buf = if has_numeric {
+      let mut buf = take(&mut *self.numeric_scratch.borrow_mut());
+      let mut spans = take(&mut *self.numeric_span_scratch.borrow_mut());
+      encode_base_numerics(arg_li, &mut buf, &mut spans);
+      Some((buf, spans))
+    } else {
+      None
+    };
+    let (numeric_slice, span_slice): (&[u8], &[NumericSpan]) = match num_buf.as_ref() {
+      Some((buf, spans)) => (buf.as_slice(), spans.as_slice()),
+      None => (&[], &[]),
+    };
+
     let mut host = ExecPluginHost {
       provider: self,
       scope,
     };
-    core_def
-      .handler
-      .call_scalar(name, &spi_args, &mut host)
+    let outcome = if arg_li.len() <= INLINE_SCALAR_ARG_CAP {
+      let mut stack_args = [SpiDatum::Null; INLINE_SCALAR_ARG_CAP];
+      let borrowed = &mut stack_args[..arg_li.len()];
+      fill_borrowed_spi_args(arg_li, borrowed, numeric_slice, span_slice);
+      match &target {
+        CachedScalarDispatch::Ptr(ptr) => ptr(borrowed, &mut host),
+        CachedScalarDispatch::Tagged(ptr, tag) => ptr(*tag, borrowed, &mut host),
+        CachedScalarDispatch::Dynamic(func) => func(borrowed, &mut host),
+      }
+    } else {
+      let mut heap_args = vec![SpiDatum::Null; arg_li.len()];
+      fill_borrowed_spi_args(arg_li, &mut heap_args, numeric_slice, span_slice);
+      match &target {
+        CachedScalarDispatch::Ptr(ptr) => ptr(&heap_args, &mut host),
+        CachedScalarDispatch::Tagged(ptr, tag) => ptr(*tag, &heap_args, &mut host),
+        CachedScalarDispatch::Dynamic(func) => func(&heap_args, &mut host),
+      }
+    };
+
+    if let Some((mut buf, mut spans)) = num_buf.take() {
+      buf.clear();
+      spans.clear();
+      let mut buf_slot = self.numeric_scratch.borrow_mut();
+      if buf.capacity() > buf_slot.capacity() {
+        *buf_slot = buf;
+      }
+      let mut span_slot = self.numeric_span_scratch.borrow_mut();
+      if spans.capacity() > span_slot.capacity() {
+        *span_slot = spans;
+      }
+    }
+
+    outcome
       .map(spi_to_base_datum)
       .map_err(plugin_err_to_exec)
   }
@@ -460,15 +544,23 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
         "extension set-returning functions require a plugin host",
       ));
     };
-    let spi_args: Vec<_> = arg_li.iter().cloned().map(base_to_spi_datum).collect();
+    let mut spi_args = take(&mut *self.spi_args_buf.borrow_mut());
+    spi_args.clear();
+    spi_args.extend(arg_li.iter().cloned().map(base_to_spi_datum));
     let mut host = ExecPluginHost {
       provider: self,
       scope,
     };
-    let rows = core_def
+    let res = core_def
       .handler
       .call_set(name, &spi_args, &mut host)
-      .map_err(plugin_err_to_exec)?;
+      .map_err(plugin_err_to_exec);
+    spi_args.clear();
+    let mut slot = self.spi_args_buf.borrow_mut();
+    if spi_args.capacity() > slot.capacity() {
+      *slot = spi_args;
+    }
+    let rows = res?;
     Ok(
       rows
         .into_iter()
@@ -542,32 +634,39 @@ struct ExecPluginHost<'a, B: KvStore + Clone + 'static, A, Q> {
 impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static>
   PluginHost for ExecPluginHost<'_, B, A, Q>
 {
+  fn tenant_id(&self) -> TenantId {
+    self.scope.tenant_id
+  }
+
+  fn db_id(&self) -> SpiDatabaseId {
+    self.scope.db_id
+  }
+
   fn scope(&self) -> PluginScope {
     self.scope
   }
 
-  fn get_guc(&self, name: &str) -> Option<String> {
+  fn get_guc(&self, name: &str) -> Option<Cow<'_, str>> {
     if let Some(staged) = &self.provider.guc_update_li {
       for write in staged.borrow().iter().rev() {
         if write.key.eq_ignore_ascii_case(name) {
-          return write.value.clone();
+          return write.value.clone().map(Cow::Owned);
         }
       }
     }
     if let Some(val) = self.provider.setting(name) {
-      return Some(val);
+      return Some(Cow::Owned(val));
     }
     self.provider.plugin_reg.as_ref().and_then(|reg| {
       reg
         .borrow()
         .get_guc(&name.to_ascii_lowercase())
-        .map(str::to_owned)
+        .map(|v| Cow::Owned(v.to_owned()))
     })
   }
 
-  fn set_guc(&mut self, name: &str, value: &str) -> PluginResult<()> {
+  fn set_guc(&mut self, name: &str, value: &str) {
     self.provider.sync_plugin_guc(name, value);
-    Ok(())
   }
 
   fn exec_sql(
@@ -579,8 +678,17 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
     self.provider.exec_spi(sql, read_only, max_row)
   }
 
-  fn abort(&self) -> &PluginAbort {
-    &self.provider.abort
+  fn abort_token(&self) -> AbortToken {
+    self
+      .provider
+      .abort
+      .token()
+      .cloned()
+      .unwrap_or_else(|| AbortSource::new().token())
+  }
+
+  fn is_aborted(&self) -> bool {
+    self.provider.abort.is_aborted()
   }
 }
 

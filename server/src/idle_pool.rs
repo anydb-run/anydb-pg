@@ -11,11 +11,8 @@ use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, Tso};
 use anydb_net::IdleSlotHandle;
-use anydb_spi_net::IdleSlotMeta;
 use anydb_spi_tenant::SessionIdentity;
-use anydb_spi_type::{
-  DatabaseId as SpiDatabaseId, EngineId, OrgId as SpiOrgId, PrincipalId, TenantId, Tso as SpiTso,
-};
+use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, PrincipalId, TenantId};
 use hio_conn::IdleSweepWaker;
 use hio_sync::AbortSource;
 
@@ -112,16 +109,16 @@ impl IdlePoolGroup {
     db_id: Option<DatabaseId>,
     before: Option<Tso>,
   ) -> usize {
-    let spi_org = SpiOrgId::new(org_id.get());
-    let spi_db = db_id.map(|id| SpiDatabaseId::new(id.get()));
-    let spi_before = before
-      .map(|tso| SpiTso::from_part(tso.physical_ms(), (tso.get() & 0x3_ffff) as u32));
     self
       .0
       .borrow()
       .link_li
       .iter()
-      .map(|link| link.slots.count_scope(spi_org, spi_db, spi_before))
+      .map(|link| {
+        link
+          .slots
+          .count_where(|session| scope_matches(session, org_id, db_id, before))
+      })
       .sum()
   }
 
@@ -132,14 +129,12 @@ impl IdlePoolGroup {
     db_id: Option<DatabaseId>,
     before: Option<Tso>,
   ) -> usize {
-    let spi_org = SpiOrgId::new(org_id.get());
-    let spi_db = db_id.map(|id| SpiDatabaseId::new(id.get()));
-    let spi_before = before
-      .map(|tso| SpiTso::from_part(tso.physical_ms(), (tso.get() & 0x3_ffff) as u32));
     let state = self.0.borrow();
     let mut cnt = 0_usize;
     for link in &state.link_li {
-      cnt += link.slots.abort_scope(spi_org, spi_db, spi_before);
+      cnt += link
+        .slots
+        .abort_where(|session| scope_matches(session, org_id, db_id, before));
     }
     if cnt > 0 {
       for link in &state.link_li {
@@ -151,10 +146,10 @@ impl IdlePoolGroup {
     cnt
   }
 
-  /// Appends the cancel-facing metadata of every parked slot.
-  pub fn meta_li(&self, out: &mut Vec<IdleSlotMeta>) {
+  /// Visits every parked session across all registered listener tables.
+  pub fn for_each(&self, mut f: impl FnMut(&PgIdleSession)) {
     for link in &self.0.borrow().link_li {
-      link.slots.meta_li(out);
+      link.slots.for_each_session(&mut f);
     }
   }
 
@@ -237,4 +232,22 @@ impl IdlePoolGroup {
       .iter()
       .any(|link| link.slots.test_is_aborted(pid))
   }
+}
+
+fn scope_matches(
+  session: &PgIdleSession,
+  org_id: OrgId,
+  db_id: Option<DatabaseId>,
+  before: Option<Tso>,
+) -> bool {
+  if session.auth.tenant_id.get() != org_id.get() {
+    return false;
+  }
+  if db_id.is_some_and(|id| session.auth.db_id.get() != id.get()) {
+    return false;
+  }
+  if before.is_some_and(|limit| session.admitted >= limit) {
+    return false;
+  }
+  true
 }

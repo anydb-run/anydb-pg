@@ -220,7 +220,7 @@ impl<B: KvStore + Clone + 'static> TriggerHostImpl<'_, B> {
       target_sub_path,
       target_version: None,
       max_depth: 0,
-      max_retry: DEFAULT_INVOKE_MAX_RETRY,
+      max_attempts: DEFAULT_INVOKE_MAX_RETRY,
       base_backoff_ms: DEFAULT_INVOKE_BACKOFF_MS,
       is_alert_rule: false,
     };
@@ -238,7 +238,8 @@ impl<B: KvStore + Clone + 'static> TriggerHostImpl<'_, B> {
       claim_gen: 0,
     }
     .with_envelope(&envelope);
-    let (key, val) = encode_outbox_row(origin, &entry);
+    let (key, val) =
+      encode_outbox_row(origin, &entry).map_err(|err| Tier2Error::message(err.to_string()))?;
     let mut txn = self.host.txn.lock().await;
     txn
       .put(&key, &val)

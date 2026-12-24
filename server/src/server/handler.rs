@@ -5,13 +5,13 @@ use std::rc::Rc;
 
 use anydb_base::Error as BaseError;
 use anydb_net::{
-  CancelReq, CoreHook, IdleTls, NetTcpStream, NetUdsStream, ProtocolServerSpi, RawConn,
-  ResumedConn as NetResumedConn, Result as NetLayerResult, RunOutcome,
+  CancelReq, CoreHook, IdleTls, NetTcpStream, NetUdsStream, RawConn,
+  ResumedConn as NetResumedConn, Result as NetLayerResult,
 };
 use anydb_spi_net::{
-  HandshakeOutcome, IdleParkReq as SpiIdleParkReq, IdleSessionSpi, IdleTls as SpiIdleTls,
-  InlineOutcome, NetErr, ProtocolServerSpi as SpiProtocolServer, RawConn as SpiRawConn,
-  RunOutcome as SpiRunOutcome, SpiResumedConn, SpiRunOutcome as SpiServerRunOutcome,
+  HandshakeOutcome, IdleTls as SpiIdleTls, InlineOutcome, NetErr,
+  ProtocolServerSpi as SpiProtocolServer, RawConn as SpiRawConn, RunOutcome as SpiRunOutcome,
+  SpiResumedConn, SpiRunOutcome as SpiServerRunOutcome,
 };
 use anydb_pg_net::NetCfg;
 use anydb_pg_proto::{AuthLookup, ReplHandlerSpi, SqlSessionSpi};
@@ -124,7 +124,7 @@ where
     mut conn: PgConn<S, R>,
     abort: AbortToken,
     idle_park_delay: Duration,
-  ) -> RunOutcome<PgIdleSession> {
+  ) -> SpiServerRunOutcome<Self> {
     let pid = conn.pid;
     // The driver owns the shutdown grace timer; wiring its token and grace
     // period into the session keeps one cancellation channel instead of two
@@ -132,12 +132,15 @@ where
     conn.driver_abort = abort;
     conn.idle_park_delay = idle_park_delay;
     match pinned(|| ActiveSession::new(conn).run()).await {
-      Ok(RunEnd::Idle(park)) => RunOutcome::Idle(park),
-      Ok(RunEnd::Closed { .. }) => RunOutcome::Closed,
+      Ok(RunEnd::Idle(park)) => SpiRunOutcome::Idle(park),
+      Ok(RunEnd::Closed { pid }) => {
+        self.server.release_pid(pid).await;
+        SpiRunOutcome::Closed
+      }
       Err(err) => {
         log::debug!("anydb_pg_server: session ended: {err:?}");
-        self.server.registry.remove(pid);
-        RunOutcome::Closed
+        self.server.release_pid(pid).await;
+        SpiRunOutcome::Closed
       }
     }
   }
@@ -219,56 +222,6 @@ fn base_to_net_err(err: BaseError) -> NetErr {
   }
 }
 
-impl<S, R, A, H, O> ProtocolServerSpi for PgHandler<S, R, A, H, O>
-where
-  S: SqlSessionSpi + 'static,
-  R: ReplHandlerSpi + 'static,
-  A: EngineAuthSpi<Lookup = AuthLookup> + 'static,
-  H: ClusterHookSpi + 'static,
-  O: SessionOpenSpi<Session = S, Repl = R> + 'static,
-{
-  type Conn = PgConn<S, R>;
-  type Idle = PgIdleSession;
-
-  async fn handshake(
-    &self,
-    raw: RawConn,
-    abort: AbortToken,
-  ) -> StdResult<HandshakeOutcome<Self::Conn>, BaseError> {
-    self.handshake_inner(raw, abort).await
-  }
-
-  async fn run_active(
-    &self,
-    conn: Self::Conn,
-    abort: AbortToken,
-    idle_park_delay: Duration,
-  ) -> RunOutcome<Self::Idle> {
-    self.run_active_inner(conn, abort, idle_park_delay).await
-  }
-
-  async fn resume(
-    &self,
-    idle: NetResumedConn<Self::Idle>,
-    abort: AbortToken,
-  ) -> StdResult<Self::Conn, BaseError> {
-    self.resume_inner(idle, abort).await
-  }
-
-  fn try_inline_idle(
-    &self,
-    _slot: &mut Self::Idle,
-    rx_buf: &[u8],
-    tx_buf: &mut Vec<u8>,
-  ) -> InlineOutcome {
-    self.try_inline_idle_inner(rx_buf, tx_buf)
-  }
-
-  fn handle_cancel(&self, id: u64, secret: &[u8]) -> bool {
-    self.handle_cancel_inner(id, secret)
-  }
-}
-
 impl<S, R, A, H, O> SpiProtocolServer for PgHandler<S, R, A, H, O>
 where
   S: SqlSessionSpi + 'static,
@@ -304,29 +257,7 @@ where
     abort: AbortToken,
     idle_park_delay: Duration,
   ) -> SpiServerRunOutcome<Self> {
-    match self.run_active_inner(conn, abort, idle_park_delay).await {
-      RunOutcome::Closed => SpiRunOutcome::Closed,
-      RunOutcome::Idle(park) => {
-        let park = *park;
-        let idle_timeout_ms = park.session.idle_timeout_ms();
-        let meta = park.session.idle_meta();
-        let tls = match park.tls {
-          IdleTls::Plain => SpiIdleTls::Plain,
-          IdleTls::Ktls => SpiIdleTls::Ktls,
-          IdleTls::UserTls(state) => SpiIdleTls::UserTls(state),
-        };
-        SpiRunOutcome::Idle(Box::new(SpiIdleParkReq {
-          io: NetTcpStream::new(park.io),
-          tls,
-          abort: park.abort,
-          session: park.session,
-          idle_timeout_ms,
-          deep_delay_ms: park.deep_delay_ms,
-          tenant_id: meta.map(|m| m.tenant_id),
-          deadline_ms: meta.map(|m| m.deadline_ms),
-        }))
-      }
-    }
+    self.run_active_inner(conn, abort, idle_park_delay).await
   }
 
   async fn resume(

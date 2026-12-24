@@ -180,7 +180,9 @@ fn extended_point_select_uses_single_tso_and_preserves_pipeline_and_explicit_txn
     sql(session.sync(true).await)?;
 
     // 3. Explicit BEGIN; SELECT ... WHERE k = $1; COMMIT; must return the row
-    // and reuse the freshly opened transaction's start_ts (1 begin, not 2).
+    // and reuse the freshly opened transaction's start_ts (1 SqlTxn::begin, not
+    // a second begin_stmt_snapshot; the first statement in an explicit txn also
+    // acquires its durable AccessShare table lock: 3 lock txns + 1 SqlTxn = 4).
     sql(session.execute_simple("BEGIN", budget, &abort).await)?;
     metric.reset();
     sql(
@@ -198,8 +200,44 @@ fn extended_point_select_uses_single_tso_and_preserves_pipeline_and_explicit_txn
     assert_eq!(first_cell_text(exp_out).as_deref(), Some("v2"));
     assert_eq!(
       metric.begin_cnt.get(),
+      4,
+      "first select in a fresh explicit transaction should open 1 SqlTxn after 3 durable AccessShare lock begins"
+    );
+    assert_eq!(
+      metric.user_scan_req_cnt.get(),
+      0,
+      "explicit extended point select should bypass table scan"
+    );
+    let last_tso = metric
+      .last_hlc
+      .get()
+      .and_then(|hlc| anydb_cdc::hlc_to_tso(hlc).ok())
+      .map(|tso| tso.get());
+    assert_eq!(
+      Some(metric.last_user_read_ts.get()),
+      last_tso,
+      "first select in explicit txn must read at SqlTxn::start_ts without an extra snapshot begin"
+    );
+    // A second select in the same explicit txn already holds AccessShare and
+    // refreshes its statement snapshot with exactly 1 begin.
+    metric.reset();
+    sql(
+      session
+        .bind(BindReq {
+          portal: "pe2",
+          stmt: "sel",
+          param_format_li: &text_fmt,
+          param_val_li: &k2_param,
+          result_format_li: &text_fmt,
+        })
+        .await,
+    )?;
+    let exp_out2 = sql(session.execute_portal("pe2", 0, budget, &abort).await)?;
+    assert_eq!(first_cell_text(exp_out2).as_deref(), Some("v2"));
+    assert_eq!(
+      metric.begin_cnt.get(),
       1,
-      "first select in a fresh explicit transaction should open exactly 1 txn"
+      "subsequent select in same explicit txn must only open 1 statement snapshot"
     );
     sql(session.execute_simple("COMMIT", budget, &abort).await)?;
 

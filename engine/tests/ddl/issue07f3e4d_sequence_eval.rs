@@ -83,7 +83,7 @@ fn builtin_wrapped_extension_call_runs_exactly_once_per_statement() -> TestResul
       static HIT_CNT: Cell<u32> = const { Cell::new(0) };
     }
     fn count_ping_fn(
-      _arg_li: &[OwnedDatum],
+      _arg_li: &[anydb_spi_type::Datum<'_>],
       _ctx: &mut dyn anydb_plugin_core::PluginHost,
     ) -> anydb_plugin_core::Result<OwnedDatum> {
       HIT_CNT.with(|c| c.set(c.get().saturating_add(1)));
