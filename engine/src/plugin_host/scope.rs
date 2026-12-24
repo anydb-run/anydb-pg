@@ -143,6 +143,7 @@ impl EmbedPluginHost {
     }
     #[cfg(feature = "uuid_ossp")]
     clear_uuid_v1_scope(scope);
+    self.bump_epoch();
   }
 
   /// Releases all generations of `(org_id, db_id)` across `state_map`,
@@ -183,6 +184,7 @@ impl EmbedPluginHost {
     }
     #[cfg(feature = "uuid_ossp")]
     clear_uuid_v1_db(tenant_id, db_id);
+    self.bump_epoch();
   }
 
   /// Clears every runtime record a failed restore could have created for a scope.

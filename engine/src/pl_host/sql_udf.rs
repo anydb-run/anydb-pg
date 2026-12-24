@@ -21,8 +21,8 @@ use anydb_pg_binder::bind_sql;
 use anydb_pg_sysview::SequenceState;
 use anydb_plan::{AggFunc, PlanId, PlanIr, PlanNode, PlanRef, RoleContext, TableFunc};
 use anydb_plugin_core::{PluginFuncDef, plugin_err};
-use anydb_spi_plugin::{PluginResult, PluginVolatility};
 use anydb_spi_kv::KvStore;
+use anydb_spi_plugin::{PluginResult, PluginVolatility};
 use anydb_spi_tenant::{CapMask, SessionIdentity};
 use anydb_sql_dialect::PgDialect;
 use anydb_tenant::CAP_TENANT_ADMIN;
@@ -156,7 +156,7 @@ impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
     };
     let udf_slot: UdfEvalSlot<B> = Rc::new(RefCell::new(None));
     let sys_host = build_sys_host_for_part(PartSysHostReq {
-      engine: engine.as_ref(),
+      engine: &engine,
       auth,
       catalog: catalog.as_ref(),
       sequence,
@@ -277,7 +277,7 @@ impl<B: KvStore + Clone + 'static> SqlUdfEval<B> {
     }
     let self_weak = Rc::clone(&*self.self_weak.borrow());
     let host = build_sys_host_for_part(PartSysHostReq {
-      engine: self.host_src.engine.as_ref(),
+      engine: &self.host_src.engine,
       auth: owner,
       catalog: self.host_src.catalog.as_ref(),
       sequence: &self.host_src.sequence,

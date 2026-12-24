@@ -1,8 +1,7 @@
 //! Usage-view row synthesis.
 
-use crate::UsageUserSummary;
-
 use super::*;
+use crate::UsageUserSummary;
 
 pub(super) fn billing_row_li<S: MetaSource>(
   kind: BillingKind,
@@ -80,11 +79,7 @@ pub(super) fn billing_row_li<S: MetaSource>(
 }
 
 /// Builds one organization usage row from the O(1) materialized summary.
-pub(super) fn org_usage_row<S: MetaSource>(
-  source: &S,
-  ctx: &SysContext,
-  org: OrgId,
-) -> Row {
+pub(super) fn org_usage_row<S: MetaSource>(source: &S, ctx: &SysContext, org: OrgId) -> Row {
   let summary = ctx.usage.org_summary_for(org).cloned().unwrap_or_default();
   let data_bytes = summary.data_byte;
   let meta_bytes = summary.meta_byte;
@@ -155,14 +150,13 @@ pub(super) fn current_row(ctx: &SysContext, scope: Scope) -> Row {
   let counter = ctx
     .usage
     .current_for(&ctx.session, scope.org, scope.db, ctx.now_ts);
-  let (data_bytes, meta_bytes, total_bytes) =
-    match ctx.usage.db_summary_for(scope.org, scope.db) {
-      Some(summary) => (summary.data_byte, summary.meta_byte, summary.total_byte()),
-      None => {
-        let live_bytes = u64::try_from(counter.storage_byte).unwrap_or(0);
-        (live_bytes, 0, live_bytes)
-      }
-    };
+  let (data_bytes, meta_bytes, total_bytes) = match ctx.usage.db_summary_for(scope.org, scope.db) {
+    Some(summary) => (summary.data_byte, summary.meta_byte, summary.total_byte()),
+    None => {
+      let live_bytes = u64::try_from(counter.storage_byte).unwrap_or(0);
+      (live_bytes, 0, live_bytes)
+    }
+  };
   vec![
     datum::int(scope.org.get() as i64),
     datum::int(scope.db.get() as i64),

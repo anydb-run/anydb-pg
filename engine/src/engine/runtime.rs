@@ -11,7 +11,7 @@ use anydb_tenant::TenantPlane;
 use anydb_usage::LocalMetaUsageMap;
 
 use super::{
-  catalog_view::{CatalogSnapCache, StatsTableCache},
+  catalog_view::{CatalogSnapCache, StatsTableCache, SysViewSnapCache},
   plane::{IDLE_DB_CACHE_CAP, IdleDbTracker, PLAN_CACHE_BYTE_CAP},
   *,
 };
@@ -428,6 +428,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       .map_err(|err| Error::Config(Box::new(err.to_string())))?;
     *self.plugin.reg.borrow_mut() = fresh;
     self.plugin.host.configure_from_set(set);
+    self.plugin.host.bump_epoch();
     Ok(())
   }
 
@@ -477,7 +478,10 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
           sys_id_num
         };
         let ks = ks_opt.unwrap_or_else(|| {
-          KeyspaceCodec::new(pg_id_num, &layout.name_for(KeyspaceSlot::Engine(EngineId::PG)))
+          KeyspaceCodec::new(
+            pg_id_num,
+            &layout.name_for(KeyspaceSlot::Engine(EngineId::PG)),
+          )
         });
         let sys_ks = sys_opt.unwrap_or_else(|| match &sys {
           Some(_) => KeyspaceCodec::new(sys_id_num, &layout.name_for(KeyspaceSlot::Sys)),
@@ -533,6 +537,8 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       stats_cache: StatsTableCache::new()
         .map_err(|err| Error::Config(Box::new(err.to_string())))?,
       catalog_snap_cache: CatalogSnapCache::new()
+        .map_err(|err| Error::Config(Box::new(err.to_string())))?,
+      sysview_snap_cache: SysViewSnapCache::new()
         .map_err(|err| Error::Config(Box::new(err.to_string())))?,
       table_store: RefCell::new(HashMap::default()),
       ddl_exec: RefCell::new(None),

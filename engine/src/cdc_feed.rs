@@ -339,16 +339,6 @@ fn rel_table_id_from_key(key: &[u8]) -> Option<(Option<u64>, u64)> {
   }
 }
 
-/// Stable FNV-1a 64-bit hash for tenant routing / name invalidation keys.
-fn fnv1a_64(bytes: &[u8]) -> u64 {
-  let mut hash = 0xcbf2_9ce4_8422_2325_u64;
-  for &byte in bytes {
-    hash ^= u64::from(byte);
-    hash = hash.wrapping_mul(0x0100_0000_01b3);
-  }
-  hash
-}
-
 fn decode_tenant_revokes(raw: &[u8]) -> bool {
   let mut scratch = RowScratch::new();
   let Ok(decoded) = SpiRowCodec.decode_row(TenantRow::SCHEMA.col_li, raw, &[], &mut scratch) else {
@@ -381,7 +371,7 @@ pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<I
         || rel_table_id == sys_table_id::GLOBAL_NAME.get()
       {
         out_li.push(InvalidationKey::OrgName {
-          name_hash: fnv1a_64(key),
+          name_hash: ihash::hash64(key),
         });
       }
       if let Some(raw_tid) = tenant_opt {

@@ -87,10 +87,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
             datum::boolean(true),
             datum::boolean(true),
           ];
-          return (
-            Some(row),
-            streaming_state(kind, scope, index, 0),
-          );
+          return (Some(row), streaming_state(kind, scope, index, 0));
         }
         scope += 1;
         index = 0;
@@ -111,10 +108,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
           && (!login_only || role.can_login)
         {
           let row = role_row_for(kind, self.spec.name, &role);
-          return (
-            Some(row),
-            streaming_state(kind, scope + 1, 0, 0),
-          );
+          return (Some(row), streaming_state(kind, scope + 1, 0, 0));
         }
         scope += 1;
         index = 0;
@@ -156,7 +150,10 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
           index = 0;
           break;
         };
-        if self.scope_li[..scope].iter().any(|seen| seen.org == pos.org) {
+        if self.scope_li[..scope]
+          .iter()
+          .any(|seen| seen.org == pos.org)
+        {
           scope += 1;
           index = 0;
           continue;
@@ -324,7 +321,9 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
           if !session.admits(summary.org_id, session.db_id) {
             continue;
           }
-          if !session.is_superuser && session.cap_mask.raw() != 0 && summary.org_id != session.org_id
+          if !session.is_superuser
+            && session.cap_mask.raw() != 0
+            && summary.org_id != session.org_id
           {
             continue;
           }

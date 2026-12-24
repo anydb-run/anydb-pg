@@ -4,12 +4,15 @@ use core::{cell::RefCell, time::Duration};
 
 use anydb_base::DatabaseId;
 use anydb_pg_plpgsql::ParamMode;
-use anydb_pg_sysview::{AdvisoryRemote, DefaultAclMeta};
+use anydb_pg_sysview::{
+  ActivityMeta, AdvisoryRemote, BackendSignal, ClusterRuntime, ClusterSource, DefaultAclMeta,
+  ReplicationMeta,
+};
 use anydb_spi_kv::KvStore;
 
 use super::{prelude::*, *};
 use crate::{
-  engine::{EngineCtx, ObjAclKind, PgRoleRecord},
+  engine::{EngineCtx, ObjAclKind, PgRoleRecord, SysViewSnapKey},
   pl_host::{UdfHook, build_udf_def},
   tier2::{execute_grantee_li, pl_ret_oid_cached},
 };
@@ -447,11 +450,19 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
       execute_grantee_li: execute_li,
     });
   }
+  let mut ext_schema_by_func: HashMap<&str, &str> = HashMap::default();
+  for ext in &ext_installed_li {
+    for func_name in &ext.func_name_li {
+      ext_schema_by_func
+        .entry(func_name.as_str())
+        .or_insert(ext.schema.as_str());
+    }
+  }
   for func in ext_func_li {
-    let schema_name = ext_installed_li
-      .iter()
-      .find(|ext| ext.func_name_li.iter().any(|f| f == &func.name))
-      .map_or("public", |ext| ext.schema.as_str());
+    let schema_name = ext_schema_by_func
+      .get(func.name.as_str())
+      .copied()
+      .unwrap_or("public");
     let namespace_oid = schema_oid(schema_name);
     let arg_ty_li: Vec<u32> = func.arg_ty_li.iter().map(|t| OidMap::oid(*t).0).collect();
     let volatile = match func.volatility {
@@ -512,21 +523,6 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
           false,
         ));
       }
-    }
-  }
-  let activity_li = engine.cluster_activity_all_li();
-  let replication_li = engine.cluster_replication_li();
-  let mut org_name_map: HashMap<u64, String> = HashMap::new();
-  org_name_map.insert(org_id.get(), auth.tenant_name.to_string());
-  for cid in activity_li
-    .iter()
-    .map(|row| row.org_id)
-    .chain(replication_li.iter().map(|row| row.org_id))
-  {
-    if let Some(name) = dir.org_name(cid) {
-      org_name_map
-        .entry(cid.get())
-        .or_insert_with(|| name.to_string());
     }
   }
   {
@@ -622,10 +618,70 @@ pub(super) fn build_snapshot_source<B: KvStore + Clone + 'static>(
     .with_extension_li(ext_meta_li)
     .with_available_extension_li(avail_meta_li)
     .with_routine_li(routine_li)
-    .with_activity_li(activity_li)
-    .with_replication_li(replication_li)
-    .with_org_name_map(org_name_map)
-    .with_signal_li(Rc::clone(&engine.cluster.signal_li))
+}
+
+/// Live cluster runtime hook supplying volatile activity, replication, signals and org names
+/// without folding them into the epoch-cached catalog snapshot.
+pub(super) struct EngineClusterRuntime<B: KvStore + Clone + 'static>(pub(super) Rc<EngineCtx<B>>);
+
+impl<B: KvStore + Clone + 'static> ClusterSource for EngineClusterRuntime<B> {
+  fn activity_li(&self) -> Vec<ActivityMeta> {
+    self.0.cluster_activity_all_li()
+  }
+
+  fn replication_li(&self) -> Vec<ReplicationMeta> {
+    self.0.cluster_replication_li()
+  }
+
+  fn signal_backend(&self, request: BackendSignal) -> bool {
+    self.0.cluster.signal_li.borrow_mut().push(request);
+    true
+  }
+}
+
+impl<B: KvStore + Clone + 'static> ClusterRuntime for EngineClusterRuntime<B> {
+  fn org_name(&self, org: OrgId) -> Option<String> {
+    self.0.catalog.dir.borrow().org_name(org).map(str::to_owned)
+  }
+}
+
+/// Returns an epoch-cached shared [`SnapshotSource`] for `catalog`, rebuilding
+/// only when one of the governing catalog, ACL, routine, partition, or plugin epochs changed.
+pub(super) fn cached_snapshot_source<B: KvStore + Clone + 'static>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  catalog: &EmbedCatalog,
+) -> Rc<SnapshotSource> {
+  if !catalog.is_shared {
+    return Rc::new(build_snapshot_source(engine, auth, catalog));
+  }
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let db_id = DatabaseId::new(auth.db_id.get());
+  let role_id = RoleId::new(auth.principal_id.get());
+  let (routine_epoch, part_epoch) = engine.tier2.sysview_epoch();
+  let key = SysViewSnapKey {
+    org_id,
+    db_id,
+    role_id,
+    catalog_epoch: engine.db_epoch(org_id, db_id),
+    acl_epoch: engine.catalog.acl.borrow().epoch(),
+    routine_epoch,
+    part_epoch,
+    plugin_epoch: engine.plugin.host.epoch(),
+  };
+  if let Some(cached) = engine.catalog.sysview_snap_cache.get(&key) {
+    return cached;
+  }
+  let built = Rc::new(build_snapshot_source(engine, auth, catalog));
+  if let Err(err) =
+    engine
+      .catalog
+      .sysview_snap_cache
+      .insert(key, Rc::clone(&built), catalog.approx_bytes())
+  {
+    log::debug!("sysview snapshot cache insert skipped: {err:?}");
+  }
+  built
 }
 
 /// Advisory session identity matching the synchronous builtin facade.
@@ -671,5 +727,5 @@ pub(super) fn build_sql_udf_plugin_def<B: KvStore + Clone + 'static>(
   )
 }
 
-pub(crate) use super::sys_host::{PartSysHostReq, build_sys_host_for_part};
 pub(super) use super::sys_host::build_sys_host_if_needed_with_pl;
+pub(crate) use super::sys_host::{PartSysHostReq, build_sys_host_for_part};

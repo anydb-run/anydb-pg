@@ -1,7 +1,23 @@
 //! Inbound row handle resolution, column mapping and trigger images.
 
+use core::mem::replace;
+
 use super::*;
-use crate::sql::dml_host::col_value;
+
+/// Cached mapping between one replicated relation's columns and a local table generation.
+#[derive(Debug, Clone)]
+pub(super) struct RelationColMap {
+  /// Target table schema generation this column map was compiled for.
+  pub(super) table_version: u64,
+  /// Source relation width at compile time.
+  pub(super) rel_col_len: usize,
+  /// Maps each source relation column index to its target `meta.column_li` ordinal.
+  pub(super) col_ord_li: Vec<usize>,
+  /// Maps each target `meta.column_li` ordinal to its first matching source column index.
+  pub(super) meta_to_rel_li: Vec<Option<usize>>,
+  /// Maps each live target `ColId` to its `meta.column_li` ordinal.
+  pub(super) col_id_to_ord: HashMap<ColId, usize>,
+}
 
 /// Proof that a source relation identity covers every local key column of a
 /// target table generation.
@@ -9,6 +25,8 @@ use crate::sql::dml_host::col_value;
 pub(super) struct IdentityProof {
   /// Target table schema generation the proof was established for.
   pub(super) table_version: u64,
+  /// Cached column mapping shared with tuple decoding.
+  pub(super) col_map: Rc<RelationColMap>,
   /// Target columns receiving the source replica-identity tuple.
   pub(super) identity_col_li: Vec<ColId>,
   /// Local primary-key columns, all covered by `identity_col_li`.
@@ -55,85 +73,62 @@ fn inbound_handle(meta: &TableMeta, val_li: &[(ColId, OwnedDatum)]) -> ReplResul
   })
 }
 
-/// Finds one live target column by exact PostgreSQL identifier match.
-fn target_column<'a>(
-  meta: &'a TableMeta,
-  relation: &InboundRelation,
-  name: &str,
-) -> ReplResult<&'a anydb_catalog::ColumnMeta> {
-  meta
-    .column_li
-    .iter()
-    .find(|col| !col.dropped && col.name.as_str() == name)
-    .ok_or_else(|| {
-      ReplError::Hook(format!(
-        "target table \"{}.{}\" is missing replicated column \"{}\"",
-        relation.nspname, relation.relname, name
-      ))
-    })
-}
-
-/// One relation column resolved to its exact target column and decoded value.
-struct MappedValue<'a> {
-  /// Exact-match target column.
-  target: &'a anydb_catalog::ColumnMeta,
-  /// Decoded inbound value; `OwnedDatum::Null` represents an explicit SQL NULL.
-  datum: OwnedDatum,
-}
-
-/// Decodes one full-width inbound row and pairs every relation column
-/// descriptor with its exact-match target column and decoded value.
-fn decode_mapped_row<'a>(
-  meta: &'a TableMeta,
-  relation: &InboundRelation,
-  row: &InboundRow,
-  oid_map: &DynamicOidMap,
-) -> ReplResult<Vec<MappedValue<'a>>> {
-  let width = row.value_li.len();
-  if width != relation.col_li.len() {
-    return Err(ReplError::Protocol(format!(
-      "replica tuple width {width} does not match {} relation columns",
-      relation.col_li.len()
-    )));
-  }
-  let target_li = relation
-    .col_li
-    .iter()
-    .map(|col| target_column(meta, relation, &col.name))
-    .collect::<ReplResult<Vec<_>>>()?;
-  let decoded_li = decode_inbound_row(relation, row, oid_map)?;
-  Ok(
-    target_li
-      .into_iter()
-      .zip(decoded_li)
-      .map(|(target, datum)| MappedValue { target, datum })
-      .collect(),
-  )
-}
-
-/// Builds a catalog-order image from column-keyed row values.
+/// Builds a catalog-order image from column-keyed row values in `O(C)`.
 pub(super) fn image_of_pair_li(meta: &TableMeta, val_li: &[(ColId, OwnedDatum)]) -> RowImage {
   let mut out_li = Vec::with_capacity(meta.column_li.len());
+  let mut pair_idx = 0usize;
+  let mut aligned = true;
   for col in &meta.column_li {
     if col.dropped {
       out_li.push(OwnedDatum::Null);
       continue;
     }
-    let value = val_li
-      .iter()
-      .find(|(cid, _)| *cid == col.col_id)
-      .map_or(OwnedDatum::Null, |(_, datum)| datum.clone());
-    out_li.push(value);
+    if let Some((cid, datum)) = val_li.get(pair_idx)
+      && *cid == col.col_id
+    {
+      out_li.push(datum.clone());
+      pair_idx += 1;
+    } else {
+      aligned = false;
+      break;
+    }
+  }
+  if aligned && pair_idx == val_li.len() {
+    return RowImage::new(out_li);
+  }
+  out_li.clear();
+  let mut by_cid: HashMap<ColId, &OwnedDatum> = HashMap::default();
+  by_cid.reserve(val_li.len());
+  for (cid, datum) in val_li {
+    by_cid.entry(*cid).or_insert(datum);
+  }
+  for col in &meta.column_li {
+    if col.dropped {
+      out_li.push(OwnedDatum::Null);
+    } else {
+      out_li.push(
+        by_cid
+          .get(&col.col_id)
+          .copied()
+          .cloned()
+          .unwrap_or(OwnedDatum::Null),
+      );
+    }
   }
   RowImage::new(out_li)
 }
 
-/// Writes a trigger-rewritten image back into column-keyed row values.
+/// Writes a trigger-rewritten image back into column-keyed row values in `O(C)`.
 pub(super) fn apply_image_to_pair_li(
   meta: &TableMeta,
   image: &RowImage,
   val_li: &mut Vec<(ColId, OwnedDatum)>,
 ) {
+  let mut pos_by_cid: HashMap<ColId, usize> = HashMap::default();
+  pos_by_cid.reserve(val_li.len());
+  for (idx, (cid, _)) in val_li.iter().enumerate() {
+    pos_by_cid.entry(*cid).or_insert(idx);
+  }
   for (ord, col) in meta.column_li.iter().enumerate() {
     if col.dropped {
       continue;
@@ -146,9 +141,10 @@ pub(super) fn apply_image_to_pair_li(
     let Some(value) = image.val_li.get(ord) else {
       continue;
     };
-    if let Some(entry) = val_li.iter_mut().find(|(cid, _)| *cid == col.col_id) {
-      entry.1 = value.clone();
+    if let Some(&idx) = pos_by_cid.get(&col.col_id) {
+      val_li[idx].1 = value.clone();
     } else {
+      pos_by_cid.insert(col.col_id, val_li.len());
       val_li.push((col.col_id, value.clone()));
     }
   }
@@ -189,6 +185,53 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
     Ok(key_index_li)
   }
 
+  /// Resolves and caches the `O(1)` column mapping between `relation` and `meta`.
+  pub(super) fn relation_col_map(
+    &mut self,
+    relation: &InboundRelation,
+    meta: &TableMeta,
+  ) -> ReplResult<Rc<RelationColMap>> {
+    let key = (relation.rel_id, meta.table_id);
+    if let Some(cached) = self.col_map_cache.get(&key)
+      && cached.table_version == meta.table_version
+      && cached.rel_col_len == relation.col_li.len()
+    {
+      return Ok(Rc::clone(cached));
+    }
+    let mut name_to_ord: HashMap<&str, usize> = HashMap::default();
+    name_to_ord.reserve(meta.column_li.len());
+    let mut col_id_to_ord: HashMap<ColId, usize> = HashMap::default();
+    col_id_to_ord.reserve(meta.column_li.len());
+    for (ord, col) in meta.column_li.iter().enumerate() {
+      if col.dropped {
+        continue;
+      }
+      name_to_ord.entry(col.name.as_str()).or_insert(ord);
+      col_id_to_ord.insert(col.col_id, ord);
+    }
+    let mut col_ord_li = Vec::with_capacity(relation.col_li.len());
+    let mut meta_to_rel_li = vec![None; meta.column_li.len()];
+    for (rel_idx, rel_col) in relation.col_li.iter().enumerate() {
+      let Some(&ord) = name_to_ord.get(rel_col.name.as_str()) else {
+        return Err(ReplError::Hook(format!(
+          "target table \"{}.{}\" is missing replicated column \"{}\"",
+          relation.nspname, relation.relname, rel_col.name
+        )));
+      };
+      col_ord_li.push(ord);
+      meta_to_rel_li[ord].get_or_insert(rel_idx);
+    }
+    let col_map = Rc::new(RelationColMap {
+      table_version: meta.table_version,
+      rel_col_len: relation.col_li.len(),
+      col_ord_li,
+      meta_to_rel_li,
+      col_id_to_ord,
+    });
+    self.col_map_cache.insert(key, Rc::clone(&col_map));
+    Ok(col_map)
+  }
+
   /// Establishes the updatability proof of one relation against one target
   /// table generation, rejecting a local key column absent from the source
   /// replica identity.
@@ -196,22 +239,24 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
     &mut self,
     relation: &InboundRelation,
     meta: &TableMeta,
-  ) -> ReplResult<IdentityProof> {
+  ) -> ReplResult<Rc<IdentityProof>> {
     let key = (relation.rel_id, meta.table_id);
     if let Some(proof) = self.identity_proof_map.get(&key)
       && proof.table_version == meta.table_version
+      && proof.col_map.rel_col_len == relation.col_li.len()
     {
-      return Ok(proof.clone());
+      return Ok(Rc::clone(proof));
     }
     let key_index_li = Self::identity_index_li(relation)?;
+    let col_map = self.relation_col_map(relation, meta)?;
     let mut identity_col_li = Vec::with_capacity(key_index_li.len());
     for idx in key_index_li {
-      let rel_col = relation
-        .col_li
-        .get(idx)
-        .ok_or_else(|| ReplError::Protocol(String::from("missing identity column descriptor")))?;
-      let target = target_column(meta, relation, &rel_col.name)?;
-      identity_col_li.push(target.col_id);
+      let Some(&ord) = col_map.col_ord_li.get(idx) else {
+        return Err(ReplError::Protocol(String::from(
+          "missing identity column descriptor",
+        )));
+      };
+      identity_col_li.push(meta.column_li[ord].col_id);
     }
     let pk_col_li = pk_col_li(meta).map(<[ColId]>::to_vec);
     if let Some(pk_li) = &pk_col_li {
@@ -227,12 +272,13 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
         }
       }
     }
-    let proof = IdentityProof {
+    let proof = Rc::new(IdentityProof {
       table_version: meta.table_version,
+      col_map,
       identity_col_li,
       pk_col_li,
-    };
-    self.identity_proof_map.insert(key, proof.clone());
+    });
+    self.identity_proof_map.insert(key, Rc::clone(&proof));
     Ok(proof)
   }
 
@@ -242,7 +288,7 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
   /// used to locate the old row, so a source identity that does not cover the
   /// local key cannot silently address another row.
   pub(super) fn identity_handle(
-    &self,
+    &mut self,
     relation: &InboundRelation,
     row: &InboundRow,
     meta: &TableMeta,
@@ -395,31 +441,69 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
     parent: &TableMeta,
     val_li: &[(ColId, OwnedDatum)],
   ) -> Vec<OwnedDatum> {
-    parent
-      .column_li
-      .iter()
-      .map(|col| {
-        val_li
-          .iter()
-          .find(|(cid, _)| *cid == col.col_id)
-          .map_or(OwnedDatum::Null, |(_, d)| d.clone())
-      })
-      .collect()
+    let mut out = Vec::with_capacity(parent.column_li.len());
+    let mut pair_idx = 0usize;
+    let mut aligned = true;
+    for col in &parent.column_li {
+      if col.dropped {
+        out.push(OwnedDatum::Null);
+        continue;
+      }
+      if let Some((cid, datum)) = val_li.get(pair_idx)
+        && *cid == col.col_id
+      {
+        out.push(datum.clone());
+        pair_idx += 1;
+      } else {
+        aligned = false;
+        break;
+      }
+    }
+    if aligned && pair_idx == val_li.len() {
+      return out;
+    }
+    out.clear();
+    let mut by_cid: HashMap<ColId, &OwnedDatum> = HashMap::default();
+    by_cid.reserve(val_li.len());
+    for (cid, datum) in val_li {
+      by_cid.entry(*cid).or_insert(datum);
+    }
+    for col in &parent.column_li {
+      if col.dropped {
+        out.push(OwnedDatum::Null);
+      } else {
+        out.push(
+          by_cid
+            .get(&col.col_id)
+            .copied()
+            .cloned()
+            .unwrap_or(OwnedDatum::Null),
+        );
+      }
+    }
+    out
   }
 
   pub(super) fn encode_inbound_row(
+    &mut self,
     relation: &InboundRelation,
     meta: &TableMeta,
     stored: &[(ColId, OwnedDatum)],
   ) -> ReplResult<InboundRow> {
+    let col_map = self.relation_col_map(relation, meta)?;
+    let mut by_cid: HashMap<ColId, &OwnedDatum> = HashMap::default();
+    by_cid.reserve(stored.len());
+    for (cid, datum) in stored {
+      by_cid.entry(*cid).or_insert(datum);
+    }
     let mut value_li = Vec::with_capacity(relation.col_li.len());
     let mut binary_li = Vec::with_capacity(relation.col_li.len());
-    for col in &relation.col_li {
-      let target = target_column(meta, relation, &col.name)?;
-      let datum = stored
-        .iter()
-        .find(|(id, _)| *id == target.col_id)
-        .map_or(&OwnedDatum::Null, |(_, d)| d);
+    for &ord in &col_map.col_ord_li {
+      let target = &meta.column_li[ord];
+      let datum = by_cid
+        .get(&target.col_id)
+        .copied()
+        .unwrap_or(&OwnedDatum::Null);
       if datum.is_null() {
         value_li.push(None);
       } else {
@@ -441,22 +525,30 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
   /// A full-width tuple is aligned with the relation columns; a key-width tuple
   /// carries only the relation's identity columns in identity order.
   pub(super) fn identity_pair_li(
-    &self,
+    &mut self,
     relation: &InboundRelation,
     row: &InboundRow,
     meta: &TableMeta,
   ) -> ReplResult<Vec<(ColId, OwnedDatum)>> {
     let key_idx_li = Self::identity_index_li(relation)?;
+    let col_map = self.relation_col_map(relation, meta)?;
     if row.value_li.len() == relation.col_li.len() {
-      let mapped_li = decode_mapped_row(meta, relation, row, &self.oid_map)?;
+      let mut decoded_li = decode_inbound_row(relation, row, &self.oid_map)?;
       let mut out = Vec::with_capacity(key_idx_li.len());
       for idx in key_idx_li {
-        let mapped = mapped_li
-          .get(idx)
+        let Some(&ord) = col_map.col_ord_li.get(idx) else {
+          return Err(ReplError::Protocol(String::from(
+            "missing identity column descriptor",
+          )));
+        };
+        let target = &meta.column_li[ord];
+        let datum = decoded_li
+          .get_mut(idx)
+          .map(|slot| replace(slot, OwnedDatum::Null))
           .ok_or_else(|| ReplError::Protocol(String::from("missing identity column descriptor")))?;
-        let coerced = coerce_for_column(mapped.target, mapped.datum.clone())
+        let coerced = coerce_for_column(target, datum)
           .map_err(|diag| ReplError::Hook(diag.message.to_string()))?;
-        out.push((mapped.target.col_id, coerced));
+        out.push((target.col_id, coerced));
       }
       return Ok(out);
     }
@@ -468,12 +560,19 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
       )));
     }
     let mut key_col_li = Vec::with_capacity(key_idx_li.len());
-    for idx in &key_idx_li {
+    let mut key_ord_li = Vec::with_capacity(key_idx_li.len());
+    for &idx in &key_idx_li {
       let col = relation
         .col_li
-        .get(*idx)
+        .get(idx)
         .ok_or_else(|| ReplError::Protocol(String::from("missing key column descriptor")))?;
+      let Some(&ord) = col_map.col_ord_li.get(idx) else {
+        return Err(ReplError::Protocol(String::from(
+          "missing key column descriptor",
+        )));
+      };
       key_col_li.push(col.clone());
+      key_ord_li.push(ord);
     }
     let key_rel = InboundRelation {
       rel_id: relation.rel_id,
@@ -482,26 +581,35 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
       replica_identity: relation.replica_identity,
       col_li: key_col_li,
     };
-    let mapped_li = decode_mapped_row(meta, &key_rel, row, &self.oid_map)?;
-    let mut out = Vec::with_capacity(mapped_li.len());
-    for mapped in mapped_li {
-      let coerced = coerce_for_column(mapped.target, mapped.datum)
+    let decoded_li = decode_inbound_row(&key_rel, row, &self.oid_map)?;
+    let mut out = Vec::with_capacity(decoded_li.len());
+    for (ord, datum) in key_ord_li.into_iter().zip(decoded_li) {
+      let target = &meta.column_li[ord];
+      let coerced = coerce_for_column(target, datum)
         .map_err(|diag| ReplError::Hook(diag.message.to_string()))?;
-      out.push((mapped.target.col_id, coerced));
+      out.push((target.col_id, coerced));
     }
     Ok(out)
   }
 
   /// Resolves the full inbound tuple into column values without encoding a handle.
   pub(super) fn map_full_val_li(
-    &self,
+    &mut self,
     relation: &InboundRelation,
     row: &InboundRow,
     meta: &TableMeta,
   ) -> ReplResult<Vec<(ColId, OwnedDatum)>> {
-    let mapped_li = decode_mapped_row(meta, relation, row, &self.oid_map)?;
+    let width = row.value_li.len();
+    if width != relation.col_li.len() {
+      return Err(ReplError::Protocol(format!(
+        "replica tuple width {width} does not match {} relation columns",
+        relation.col_li.len()
+      )));
+    }
+    let col_map = self.relation_col_map(relation, meta)?;
+    let mut decoded_li = decode_inbound_row(relation, row, &self.oid_map)?;
     let mut val_li: Vec<(ColId, OwnedDatum)> = Vec::with_capacity(meta.column_li.len());
-    for col_meta in &meta.column_li {
+    for (ord, col_meta) in meta.column_li.iter().enumerate() {
       if col_meta.dropped {
         continue;
       }
@@ -511,12 +619,12 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
         val_li.push((col_meta.col_id, OwnedDatum::Null));
         continue;
       }
-      let matched = mapped_li
-        .iter()
-        .find(|mapped| mapped.target.col_id == col_meta.col_id);
-      let datum = match matched {
-        Some(mapped) => coerce_for_column(col_meta, mapped.datum.clone())
-          .map_err(|diag| ReplError::Hook(diag.message.to_string()))?,
+      let datum = match col_map.meta_to_rel_li[ord] {
+        Some(rel_idx) => {
+          let raw_datum = replace(&mut decoded_li[rel_idx], OwnedDatum::Null);
+          coerce_for_column(col_meta, raw_datum)
+            .map_err(|diag| ReplError::Hook(diag.message.to_string()))?
+        }
         None => {
           // Catalog defaults are stored as SQL expression text; parse them into
           // the target column type so the row checksum matches the catalog type.
@@ -539,30 +647,44 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
   /// columns are already resolved by the subscriber before reaching the sink,
   /// so they arrive as stored payloads and overwrite with the same value.
   pub(super) fn map_update_val_li(
-    &self,
+    &mut self,
     relation: &InboundRelation,
     row: &InboundRow,
     meta: &TableMeta,
     old_li: &[(ColId, OwnedDatum)],
   ) -> ReplResult<Vec<(ColId, OwnedDatum)>> {
-    let mapped_li = decode_mapped_row(meta, relation, row, &self.oid_map)?;
+    let width = row.value_li.len();
+    if width != relation.col_li.len() {
+      return Err(ReplError::Protocol(format!(
+        "replica tuple width {width} does not match {} relation columns",
+        relation.col_li.len()
+      )));
+    }
+    let col_map = self.relation_col_map(relation, meta)?;
+    let mut decoded_li = decode_inbound_row(relation, row, &self.oid_map)?;
+    let mut old_by_ord: Vec<Option<&OwnedDatum>> = vec![None; meta.column_li.len()];
+    for (cid, datum) in old_li {
+      if let Some(&ord) = col_map.col_id_to_ord.get(cid) {
+        old_by_ord[ord] = Some(datum);
+      }
+    }
     let mut val_li = Vec::with_capacity(meta.column_li.len());
-    for col_meta in &meta.column_li {
+    for (ord, col_meta) in meta.column_li.iter().enumerate() {
       if col_meta.dropped {
         continue;
       }
       let datum = if col_meta.attgenerated != GeneratedKind::None {
         // A publisher-sent generated value is ignored; local recomputation
         // overwrites this placeholder from the final updated row.
-        col_value(old_li, col_meta.col_id)
+        old_by_ord[ord].cloned().unwrap_or(OwnedDatum::Null)
       } else {
-        let matched = mapped_li
-          .iter()
-          .find(|mapped| mapped.target.col_id == col_meta.col_id);
-        match matched {
-          Some(mapped) => coerce_for_column(col_meta, mapped.datum.clone())
-            .map_err(|diag| ReplError::Hook(diag.message.to_string()))?,
-          None => col_value(old_li, col_meta.col_id),
+        match col_map.meta_to_rel_li[ord] {
+          Some(rel_idx) => {
+            let raw_datum = replace(&mut decoded_li[rel_idx], OwnedDatum::Null);
+            coerce_for_column(col_meta, raw_datum)
+              .map_err(|diag| ReplError::Hook(diag.message.to_string()))?
+          }
+          None => old_by_ord[ord].cloned().unwrap_or(OwnedDatum::Null),
         }
       };
       val_li.push((col_meta.col_id, datum));

@@ -73,7 +73,9 @@ pub(super) fn role_org_li<S: MetaSource>(
 pub(super) fn role_row_for(kind: CatalogKind, rel_name: &str, role: &PgRoleMeta) -> Row {
   let is_super = role.superuser;
   let conn_limit = i64::from(role.conn_limit);
-  let valid_until = role.valid_until_us.map_or(OwnedDatum::Null, OwnedDatum::Int8);
+  let valid_until = role
+    .valid_until_us
+    .map_or(OwnedDatum::Null, OwnedDatum::Int8);
   match (kind, rel_name) {
     (CatalogKind::Role, "pg_user") => vec![
       datum::text(role.name.as_str()),

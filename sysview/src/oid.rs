@@ -101,10 +101,7 @@ impl DerivedOidMap {
 
   /// Returns the cached derived-OID map for cache identity tests.
   #[doc(hidden)]
-  pub fn cached_oid_map_for_test<S: MetaSource>(
-    ctx: &SysContext,
-    source: &S,
-  ) -> Rc<DerivedOidMap> {
+  pub fn cached_oid_map_for_test<S: MetaSource>(ctx: &SysContext, source: &S) -> Rc<DerivedOidMap> {
     cached_oid_map(ctx, source)
   }
 }
@@ -306,16 +303,7 @@ fn seed(tag: u32, left: u32, right: u32) -> u32 {
   raw[..4].copy_from_slice(&tag.to_le_bytes());
   raw[4..8].copy_from_slice(&left.to_le_bytes());
   raw[8..].copy_from_slice(&right.to_le_bytes());
-  fnv1a(&raw)
-}
-
-fn fnv1a(raw: &[u8]) -> u32 {
-  let mut hash: u32 = 0x811c_9dc5;
-  for byte in raw {
-    hash ^= u32::from(*byte);
-    hash = hash.wrapping_mul(0x0100_0193);
-  }
-  hash
+  ihash::hash32(&raw)
 }
 
 fn alloc(used: &mut HashSet<u32>, mut oid: u32) -> u32 {

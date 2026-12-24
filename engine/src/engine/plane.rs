@@ -18,7 +18,7 @@ use hio_chan::{AsyncTx, TrySendErr, spsc};
 use hio_exec::{sleep, timeout};
 
 use super::{
-  catalog_view::{CatalogSnapCache, StatsTableCache},
+  catalog_view::{CatalogSnapCache, StatsTableCache, SysViewSnapCache},
   runtime::{TxIdAllocCache, TxIdScopeGen},
 };
 use crate::static_rel::StaticSchemaRegistry;
@@ -472,6 +472,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       .evict_db(org_id, db_id);
     self.catalog.stats_cache.evict_db(org_id, db_id);
     self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
+    self.catalog.sysview_snap_cache.evict_db(org_id, db_id);
     self
       .catalog
       .auto_id
@@ -577,6 +578,8 @@ pub(crate) struct CatalogPlane<B: KvStore> {
   pub(crate) stats_cache: StatsTableCache,
   /// Byte-weighted SIEVE cache of shared base `EmbedCatalog` snapshots.
   pub(crate) catalog_snap_cache: CatalogSnapCache,
+  /// Byte-weighted SIEVE cache of epoch-keyed `SnapshotSource` system-view snapshots.
+  pub(crate) sysview_snap_cache: SysViewSnapCache,
   /// Table stores opened by DDL and DML of this core.
   pub(crate) table_store: RefCell<HashMap<TableId, TableStore>>,
   /// Shared online DDL executor of this core, created on first use.

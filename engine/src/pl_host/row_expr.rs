@@ -159,7 +159,7 @@ impl<B: KvStore + Clone + 'static> EmbedRowEval<B> {
     });
     udf_eval.set_budget(req.budget);
     let sys_host = build_sys_host_for_part(PartSysHostReq {
-      engine: req.engine.as_ref(),
+      engine: &req.engine,
       auth: &req.auth,
       catalog: req.catalog.as_ref(),
       sequence: &req.sequence,

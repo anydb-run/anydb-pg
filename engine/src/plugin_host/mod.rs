@@ -8,18 +8,13 @@ use anydb_base::{DatabaseId, OrgId, SchemaId};
 use anydb_pg_abi::{AbiScope, CFuncSpec, ControlInstallReq, PgAbiHost, PreparedControlInstall};
 use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR};
 use anydb_pg_proto::{PgResult, pg_error};
-#[cfg(feature = "pg_abi")]
-use anydb_spi_plugin::PluginVolatility;
 use anydb_plugin_core::{
-  AvailableExtension,
-  InstallExtOpt,
-  InstalledExtension,
-  PluginRegistry,
-  PluginSet,
-  PluginUndoOp,
+  AvailableExtension, InstallExtOpt, InstalledExtension, PluginRegistry, PluginSet, PluginUndoOp,
   normalize_ext_name,
 };
 use anydb_spi_plugin::PluginScope;
+#[cfg(feature = "pg_abi")]
+use anydb_spi_plugin::PluginVolatility;
 use anydb_spi_type::TenantId;
 use ihash::HashMap;
 
@@ -43,6 +38,8 @@ pub struct EmbedPluginHost {
   db_gen_map: RefCell<DbGenMap>,
   /// Per-`(org, database, generation)` runtime extension state.
   state_map: RefCell<HashMap<PluginScope, EmbedDbState>>,
+  /// Monotonic per-core generation bumped on any extension or C-function change.
+  epoch: Cell<u64>,
 }
 
 impl Default for EmbedPluginHost {
@@ -64,7 +61,20 @@ impl EmbedPluginHost {
       active_scope: Cell::new(PluginScope::default()),
       db_gen_map: RefCell::new(HashMap::default()),
       state_map: RefCell::new(HashMap::default()),
+      epoch: Cell::new(0),
     }
+  }
+
+  /// Monotonic per-core generation bumped on any plugin or C-function mutation.
+  #[inline]
+  pub(crate) fn epoch(&self) -> u64 {
+    self.epoch.get()
+  }
+
+  /// Advances the plugin generation so derived sysview snapshots invalidate.
+  #[inline]
+  pub(crate) fn bump_epoch(&self) {
+    self.epoch.set(self.epoch.get().wrapping_add(1));
   }
 
   /// Applies native directory search paths and ABI toggle from `set`.
@@ -134,6 +144,7 @@ impl EmbedPluginHost {
       registry.set_scope(prev_scope);
       let func_def = loaded?;
       registry.register_func_in(req.db_scope, func_def);
+      self.bump_epoch();
 
       if record {
         let persisted = PersistedCFunc {
@@ -287,6 +298,7 @@ impl EmbedPluginHost {
       .or_default()
       .ext_map
       .insert(normalize_ext_name(&ext.name), ext.clone());
+    self.bump_epoch();
   }
 
   /// Removes one local installation record.
@@ -303,6 +315,9 @@ impl EmbedPluginHost {
       .and_then(|state| state.ext_map.remove(&normalize_ext_name(name)));
     if state_map.get(&scope).is_some_and(EmbedDbState::is_empty) {
       state_map.remove(&scope);
+    }
+    if removed.is_some() {
+      self.bump_epoch();
     }
     removed
   }
@@ -393,6 +408,7 @@ impl EmbedPluginHost {
       .or_default()
       .ext_meta_map
       .insert(normalize_ext_name(name), (schema_id, object_id));
+    self.bump_epoch();
   }
 
   /// Returns `(schema_id, object_id)` of a persisted extension.
@@ -425,6 +441,9 @@ impl EmbedPluginHost {
       .and_then(|state| state.ext_meta_map.remove(&normalize_ext_name(name)));
     if state_map.get(&scope).is_some_and(EmbedDbState::is_empty) {
       state_map.remove(&scope);
+    }
+    if removed.is_some() {
+      self.bump_epoch();
     }
     removed
   }
@@ -468,6 +487,7 @@ impl EmbedPluginHost {
       .or_default()
       .c_func_meta_map
       .insert(name.to_ascii_lowercase(), (schema_id, object_id));
+    self.bump_epoch();
   }
 
   /// Returns `(schema_id, object_id)` of a persisted C function.
@@ -500,6 +520,9 @@ impl EmbedPluginHost {
       .and_then(|state| state.c_func_meta_map.remove(&name.to_ascii_lowercase()));
     if state_map.get(&scope).is_some_and(EmbedDbState::is_empty) {
       state_map.remove(&scope);
+    }
+    if removed.is_some() {
+      self.bump_epoch();
     }
     removed
   }
@@ -534,6 +557,7 @@ impl EmbedPluginHost {
       if state.is_empty() {
         state_map.remove(&scope);
       }
+      self.bump_epoch();
     }
   }
 
@@ -561,13 +585,17 @@ impl EmbedPluginHost {
   ) {
     let mut state_map = self.state_map.borrow_mut();
     match prev {
-      Some(record) => state_map.entry(scope).or_default().record_c_func(record),
+      Some(record) => {
+        state_map.entry(scope).or_default().record_c_func(record);
+        self.bump_epoch();
+      }
       None => {
         if let Some(state) = state_map.get_mut(&scope) {
           state.remove_c_func(name);
           if state.is_empty() {
             state_map.remove(&scope);
           }
+          self.bump_epoch();
         }
       }
     }
@@ -591,6 +619,7 @@ impl EmbedPluginHost {
     if result.is_err() {
       self.reset_db_ext_scope(org_id, db_id, ext_li, c_li, registry);
     }
+    self.bump_epoch();
     result
   }
 

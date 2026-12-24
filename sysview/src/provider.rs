@@ -5,35 +5,260 @@
 //! builtin evaluation and relation materialization lives on [`PgSysViewProvider`]
 //! through [`SysViewHostSpi`], so the executor never names a PostgreSQL type.
 
-use std::{collections::VecDeque, rc::Rc};
+use core::fmt;
+use std::rc::Rc;
 
-use anydb_base::{OwnedDatum, SchemaId, SqlType};
+use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId};
+use anydb_catalog::{DatabaseMeta, EnumTypeMeta};
 use anydb_exec::{
   DEFAULT_CHUNK_ROW_CNT, DataRow, Error as ExecError, Result as ExecResult, RowChunkSource,
   SysViewHostSpi,
 };
+use anydb_plan::{SchemaMeta, SequenceMeta, TableSnapshot, ViewMeta};
 use anydb_sql_dialect::SysViewProviderSpi;
 use hio_sync::Notify;
 
 use crate::{
-  Error, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, Lookup, PG_CATALOG, PG_CATALOG_SCHEMA_ID,
-  SnapshotSource, SysContext, SysFuncEval, VirtualSysTableScan, is_billing_view, is_org_scope_view,
-  is_readonly_system_id, is_system_schema, relation_by_oid, relation_in, system_schema_of,
+  ActivityMeta, AvailableExtensionMeta, BackendSignal, ClusterRuntime, DefaultAclMeta, Error,
+  ExtensionMeta, INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, Lookup, MetaSource, PG_CATALOG,
+  PG_CATALOG_SCHEMA_ID, PgRoleMeta, PublicationMeta, ReplicationMeta, ReplicationSlotMeta,
+  RoutineMeta, SnapshotSource, SubscriptionMeta, SysContext, SysFuncEval, TableAclEntry,
+  TriggerMeta, VirtualSysTableScan,
+  deparse::{PartitionBound, PartitionStrategy, RuleMeta, TriggerMeta as DeparseTriggerMeta},
+  is_billing_view, is_org_scope_view, is_readonly_system_id, is_system_schema, relation_by_oid,
+  relation_in,
+  scan::{OwnedVirtualSysTableScan, owned_exec_error},
+  source::TableAclGrantEntry,
+  system_schema_of,
 };
 
-/// System-view provider carrying one session's catalog snapshot.
-#[derive(Debug, Clone)]
+/// Composite source combining an epoch-cached catalog snapshot with an optional
+/// live cluster runtime hook (`pg_stat_activity`, `pg_stat_replication`, signals).
+#[derive(Clone)]
+pub struct LiveMetaSource {
+  catalog: Rc<SnapshotSource>,
+  cluster: Option<Rc<dyn ClusterRuntime>>,
+}
+
+impl MetaSource for LiveMetaSource {
+  fn org_at(&self, index: usize) -> Option<OrgId> {
+    self.catalog.org_at(index)
+  }
+  fn org_name(&self, org: OrgId) -> Option<String> {
+    self
+      .cluster
+      .as_ref()
+      .and_then(|cluster| cluster.org_name(org))
+      .or_else(|| self.catalog.org_name(org))
+  }
+  fn database_at(&self, org: OrgId, index: usize) -> Option<DatabaseMeta> {
+    self.catalog.database_at(org, index)
+  }
+  fn database_by_id(&self, org: OrgId, db: DatabaseId) -> Option<DatabaseMeta> {
+    self.catalog.database_by_id(org, db)
+  }
+  fn schema_at(&self, org: OrgId, db: DatabaseId, index: usize) -> Option<SchemaMeta> {
+    self.catalog.schema_at(org, db, index)
+  }
+  fn schema_by_id(&self, org: OrgId, db: DatabaseId, schema_id: SchemaId) -> Option<SchemaMeta> {
+    self.catalog.schema_by_id(org, db, schema_id)
+  }
+  fn table_at(&self, org: OrgId, db: DatabaseId, index: usize) -> Option<TableSnapshot> {
+    self.catalog.table_at(org, db, index)
+  }
+  fn table_count(&self, org: OrgId, db: DatabaseId) -> u64 {
+    self.catalog.table_count(org, db)
+  }
+  fn table_by_oid(&self, org: OrgId, db: DatabaseId, oid: u32) -> Option<TableSnapshot> {
+    self.catalog.table_by_oid(org, db, oid)
+  }
+  fn table_by_name(
+    &self,
+    org: OrgId,
+    db: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+  ) -> Option<TableSnapshot> {
+    self.catalog.table_by_name(org, db, schema_id, name)
+  }
+  fn table_acl_li(&self, org: OrgId, db: DatabaseId, table_id: TableId) -> &[TableAclEntry] {
+    self.catalog.table_acl_li(org, db, table_id)
+  }
+  fn table_acl_grant_li(
+    &self,
+    org: OrgId,
+    db: DatabaseId,
+    table_id: TableId,
+  ) -> &[TableAclGrantEntry] {
+    self.catalog.table_acl_grant_li(org, db, table_id)
+  }
+  fn obj_acl_grant_li(
+    &self,
+    org: OrgId,
+    db: DatabaseId,
+    kind: u8,
+    obj_id: u64,
+  ) -> &[TableAclGrantEntry] {
+    self.catalog.obj_acl_grant_li(org, db, kind, obj_id)
+  }
+  fn has_obj_acl_record(&self, org: OrgId, db: DatabaseId, kind: u8, obj_id: u64) -> bool {
+    self.catalog.has_obj_acl_record(org, db, kind, obj_id)
+  }
+  fn obj_owner_id(&self, org: OrgId, db: DatabaseId, kind: u8, obj_id: u64) -> Option<RoleId> {
+    self.catalog.obj_owner_id(org, db, kind, obj_id)
+  }
+  fn default_acl_li(&self, org: OrgId, db: DatabaseId) -> &[DefaultAclMeta] {
+    self.catalog.default_acl_li(org, db)
+  }
+  fn catalog_epoch(&self, org: OrgId, db: DatabaseId) -> u64 {
+    self.catalog.catalog_epoch(org, db)
+  }
+  fn view_at(&self, org: OrgId, db: DatabaseId, index: usize) -> Option<ViewMeta> {
+    self.catalog.view_at(org, db, index)
+  }
+  fn view_by_oid(&self, org: OrgId, db: DatabaseId, oid: u32) -> Option<ViewMeta> {
+    self.catalog.view_by_oid(org, db, oid)
+  }
+  fn sequence_at(&self, org: OrgId, db: DatabaseId, index: usize) -> Option<SequenceMeta> {
+    self.catalog.sequence_at(org, db, index)
+  }
+  fn enum_at(&self, org: OrgId, db: DatabaseId, index: usize) -> Option<EnumTypeMeta> {
+    self.catalog.enum_at(org, db, index)
+  }
+  fn enum_by_oid(&self, org: OrgId, db: DatabaseId, oid: u32) -> Option<EnumTypeMeta> {
+    self.catalog.enum_by_oid(org, db, oid)
+  }
+  fn enum_by_name(
+    &self,
+    org: OrgId,
+    db: DatabaseId,
+    schema_id: SchemaId,
+    name: &str,
+  ) -> Option<EnumTypeMeta> {
+    self.catalog.enum_by_name(org, db, schema_id, name)
+  }
+  fn role_member_li(&self, org: OrgId) -> &[(String, String)] {
+    self.catalog.role_member_li(org)
+  }
+  fn role_li(&self, org: OrgId) -> &[PgRoleMeta] {
+    self.catalog.role_li(org)
+  }
+  fn role_by_oid(&self, org: OrgId, oid: u32) -> Option<PgRoleMeta> {
+    self.catalog.role_by_oid(org, oid)
+  }
+  fn role_by_id(&self, org: OrgId, role_id: RoleId) -> Option<PgRoleMeta> {
+    self.catalog.role_by_id(org, role_id)
+  }
+  fn view_definition(&self, org: OrgId, db: DatabaseId, view_id: u32) -> Option<String> {
+    self.catalog.view_definition(org, db, view_id)
+  }
+  fn trigger_by_oid(&self, org: OrgId, db: DatabaseId, oid: u32) -> Option<DeparseTriggerMeta> {
+    self.catalog.trigger_by_oid(org, db, oid)
+  }
+  fn rule_by_oid(&self, org: OrgId, db: DatabaseId, oid: u32) -> Option<RuleMeta> {
+    self.catalog.rule_by_oid(org, db, oid)
+  }
+  fn partition_key(
+    &self,
+    org: OrgId,
+    db: DatabaseId,
+    table_oid: u32,
+  ) -> Option<(PartitionStrategy, Vec<String>)> {
+    self.catalog.partition_key(org, db, table_oid)
+  }
+  fn partition_bound(&self, org: OrgId, db: DatabaseId, table_oid: u32) -> Option<PartitionBound> {
+    self.catalog.partition_bound(org, db, table_oid)
+  }
+  fn inherits_li(&self, org: OrgId, db: DatabaseId) -> Vec<(u32, u32, i32, bool)> {
+    self.catalog.inherits_li(org, db)
+  }
+  fn trigger_li(&self, org: OrgId, db: DatabaseId) -> Vec<TriggerMeta> {
+    self.catalog.trigger_li(org, db)
+  }
+  fn trigger_li_for_table(&self, org: OrgId, db: DatabaseId, table_oid: u32) -> Vec<TriggerMeta> {
+    self.catalog.trigger_li_for_table(org, db, table_oid)
+  }
+  fn publication_li(&self, org: OrgId, db: DatabaseId) -> Vec<PublicationMeta> {
+    self.catalog.publication_li(org, db)
+  }
+  fn subscription_li(&self, org: OrgId, db: DatabaseId) -> Vec<SubscriptionMeta> {
+    self.catalog.subscription_li(org, db)
+  }
+  fn replication_slot_li(&self, org: OrgId, db: DatabaseId) -> Vec<ReplicationSlotMeta> {
+    self.catalog.replication_slot_li(org, db)
+  }
+  fn routine_li(&self, org: OrgId, db: DatabaseId) -> Vec<RoutineMeta> {
+    self.catalog.routine_li(org, db)
+  }
+  fn extension_li(&self, org: OrgId, db: DatabaseId) -> Vec<ExtensionMeta> {
+    self.catalog.extension_li(org, db)
+  }
+  fn available_extension_li(&self, org: OrgId, db: DatabaseId) -> Vec<AvailableExtensionMeta> {
+    self.catalog.available_extension_li(org, db)
+  }
+  fn activity_li(&self) -> Vec<ActivityMeta> {
+    match &self.cluster {
+      Some(cluster) => cluster.activity_li(),
+      None => self.catalog.activity_li(),
+    }
+  }
+  fn replication_li(&self) -> Vec<ReplicationMeta> {
+    match &self.cluster {
+      Some(cluster) => cluster.replication_li(),
+      None => self.catalog.replication_li(),
+    }
+  }
+  fn signal_backend(&self, request: BackendSignal) -> bool {
+    match &self.cluster {
+      Some(cluster) => cluster.signal_backend(request),
+      None => self.catalog.signal_backend(request),
+    }
+  }
+}
+
+/// System-view provider carrying one session's shared catalog snapshot.
+#[derive(Clone)]
 pub struct PgSysViewProvider {
   /// Session identity, settings and metering snapshot.
   pub ctx: SysContext,
-  /// Catalog snapshot of visible objects.
-  pub source: SnapshotSource,
+  /// Shared catalog snapshot of visible objects.
+  pub source: Rc<SnapshotSource>,
+  /// Optional live cluster view for volatile runtime views and signals.
+  cluster: Option<Rc<dyn ClusterRuntime>>,
+}
+
+impl fmt::Debug for PgSysViewProvider {
+  fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+    f.debug_struct("PgSysViewProvider")
+      .field("ctx", &self.ctx)
+      .field("source", &self.source)
+      .field("has_cluster", &self.cluster.is_some())
+      .finish()
+  }
 }
 
 impl PgSysViewProvider {
   /// Builds a provider over one session and catalog snapshot.
-  pub fn new(ctx: SysContext, source: SnapshotSource) -> Self {
-    Self { ctx, source }
+  pub fn new(ctx: SysContext, source: impl Into<Rc<SnapshotSource>>) -> Self {
+    Self {
+      ctx,
+      source: source.into(),
+      cluster: None,
+    }
+  }
+
+  /// Attaches a live cluster runtime hook for activity, replication and signals.
+  #[must_use]
+  pub fn with_cluster(mut self, cluster: Rc<dyn ClusterRuntime>) -> Self {
+    self.cluster = Some(cluster);
+    self
+  }
+
+  fn live_source(&self) -> LiveMetaSource {
+    LiveMetaSource {
+      catalog: Rc::clone(&self.source),
+      cluster: self.cluster.clone(),
+    }
   }
 
   /// Ends the transaction-local GUC overlay on commit.
@@ -68,29 +293,15 @@ impl PgSysViewProvider {
 
 /// Streaming cursor over one PostgreSQL virtual relation.
 pub struct PgSysViewScan {
-  inner: Box<dyn RowChunkSource>,
-  pending: VecDeque<DataRow>,
+  inner: OwnedVirtualSysTableScan<LiveMetaSource>,
 }
 
 impl PgSysViewScan {
   fn next_chunk_limit(&mut self, limit: usize) -> ExecResult<Option<Vec<DataRow>>> {
-    let cap = limit.max(1);
-    let mut out = Vec::with_capacity(cap);
-    while out.len() < cap {
-      if self.pending.is_empty() {
-        match self.inner.next_chunk()? {
-          Some(row_li) => self.pending.extend(row_li),
-          None => break,
-        }
-      }
-      let take = (cap - out.len()).min(self.pending.len());
-      out.extend(self.pending.drain(..take));
-    }
-    if out.is_empty() {
-      Ok(None)
-    } else {
-      Ok(Some(out))
-    }
+    self
+      .inner
+      .next_chunk(limit.max(1))
+      .map_err(owned_exec_error)
   }
 }
 
@@ -166,24 +377,25 @@ impl SysViewHostSpi for PgSysViewProvider {
   type ScanCursor = PgSysViewScan;
 
   fn eval_builtin(&self, name: &str, arg_li: &[OwnedDatum]) -> ExecResult<OwnedDatum> {
-    let mut eval = SysFuncEval::new(&self.ctx, &self.source);
+    let live = self.live_source();
+    let mut eval = SysFuncEval::new(&self.ctx, &live);
     eval.eval(name, arg_li).map_err(to_exec_error)
   }
 
   fn resolve_relation_id(&self, text: &str) -> ExecResult<u32> {
-    let eval = SysFuncEval::new(&self.ctx, &self.source);
+    let eval = SysFuncEval::new(&self.ctx, self.source.as_ref());
     eval
       .regclass_oid(text)
       .ok_or_else(|| ExecError::UnknownRelation(text.into()))
   }
 
   fn resolve_reg_id(&self, target: SqlType, text: &str) -> ExecResult<u32> {
-    let eval = SysFuncEval::new(&self.ctx, &self.source);
+    let eval = SysFuncEval::new(&self.ctx, self.source.as_ref());
     eval.resolve_reg_id(target, text).map_err(to_exec_error)
   }
 
   fn render_reg_name(&self, target: SqlType, oid: u32) -> ExecResult<String> {
-    let eval = SysFuncEval::new(&self.ctx, &self.source);
+    let eval = SysFuncEval::new(&self.ctx, self.source.as_ref());
     eval.render_reg_name(target, oid).map_err(to_exec_error)
   }
 
@@ -202,7 +414,7 @@ impl SysViewHostSpi for PgSysViewProvider {
   fn resolve_namespace_id(&self, text: &str) -> ExecResult<u32> {
     // Share the `regnamespace` resolver so numeric OIDs are validated and
     // quoted identifiers keep their case exactly like every other `reg*` cast.
-    let eval = SysFuncEval::new(&self.ctx, &self.source);
+    let eval = SysFuncEval::new(&self.ctx, self.source.as_ref());
     eval
       .resolve_reg_id(SqlType::Regnamespace, text)
       .map_err(to_exec_error)
@@ -218,12 +430,8 @@ impl SysViewHostSpi for PgSysViewProvider {
     let spec = relation_by_oid(view_id)
       .ok_or_else(|| ExecError::UnknownRelation(view_id.to_string().into()))?;
     let lookup = key_opt.map_or_else(Lookup::none, Lookup::by_attrelid);
-    let inner =
-      VirtualSysTableScan::open_owned(spec, self.source.clone(), self.ctx.clone(), lookup);
-    Ok(PgSysViewScan {
-      inner: Box::new(inner),
-      pending: VecDeque::new(),
-    })
+    let inner = VirtualSysTableScan::open_owned(spec, self.live_source(), self.ctx.clone(), lookup);
+    Ok(PgSysViewScan { inner })
   }
 
   fn next_scan_chunk(

@@ -638,12 +638,15 @@ mod stream_billing;
 mod timezone;
 mod type_row;
 
-pub(crate) use self::catalog_row::effective_index_li;
-pub use self::info_row::{billing_scan, count_row};
 use self::{
   billing::*, billing_time::*, catalog_row::*, class_row::*, cluster::*, column_row::*,
   info_row::*, oid_state::*, policy_row::*, replication::*, role_member::*, role_row::*,
   stream_billing::*, type_row::*,
+};
+pub(crate) use self::{catalog_row::effective_index_li, stream::owned_exec_error};
+pub use self::{
+  info_row::{billing_scan, count_row},
+  stream::OwnedVirtualSysTableScan,
 };
 
 /// A scan state stays within one cache line.

@@ -11,8 +11,7 @@ use anydb_base::Tso;
 use anydb_catalog::MeshLockWake;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
-  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EngineCtx, Error, Result,
-  cdc_feed::BackgroundCdcFeed,
+  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EngineCtx, Error, Result, cdc_feed::BackgroundCdcFeed,
 };
 use anydb_spi_type::KeyspaceCodec;
 
@@ -131,7 +130,9 @@ const _: () = {
 
 impl SimEngine for EngineCtx<ScopedMemKvStore> {
   fn sim_cluster(&self) -> Option<MockKvCluster> {
-    Some(MockKvCluster::with_store(self.backend.inner_store().clone()))
+    Some(MockKvCluster::with_store(
+      self.backend.inner_store().clone(),
+    ))
   }
 
   fn clone_core(&self, cfg: &AnyDbConfig) -> Result<MockEngine> {

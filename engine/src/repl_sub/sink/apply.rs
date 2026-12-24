@@ -38,14 +38,20 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
     runner
       .recompute_generated(meta, &mut image)
       .map_err(ReplError::Hook)?;
+    let mut pos_by_cid: HashMap<ColId, usize> = HashMap::default();
+    pos_by_cid.reserve(val_li.len());
+    for (idx, (cid, _)) in val_li.iter().enumerate() {
+      pos_by_cid.entry(*cid).or_insert(idx);
+    }
     for (ord, column) in meta.column_li.iter().enumerate() {
       if column.dropped || column.attgenerated == GeneratedKind::None {
         continue;
       }
       let value = image.val_li.get(ord).cloned().unwrap_or(OwnedDatum::Null);
-      if let Some(entry) = val_li.iter_mut().find(|(cid, _)| *cid == column.col_id) {
-        entry.1 = value;
+      if let Some(&idx) = pos_by_cid.get(&column.col_id) {
+        val_li[idx].1 = value;
       } else {
+        pos_by_cid.insert(column.col_id, val_li.len());
         val_li.push((column.col_id, value));
       }
     }

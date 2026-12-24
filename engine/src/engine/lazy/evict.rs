@@ -206,6 +206,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       .evict_db(org_id, db_id);
     self.catalog.stats_cache.evict_db(org_id, db_id);
     self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
+    self.catalog.sysview_snap_cache.evict_db(org_id, db_id);
     self.inval.idle_db.borrow_mut().remove(org_id, db_id);
     self
       .catalog

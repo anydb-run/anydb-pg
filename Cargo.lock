@@ -1615,6 +1615,7 @@ dependencies = [
  "rustls",
  "rustls-graviola-quic",
  "rustls-pemfile",
+ "s3fifo",
  "thiserror",
  "webpki-roots",
 ]
@@ -2970,6 +2971,13 @@ name = "rustversion"
 version = "1.0.23"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
+
+[[package]]
+name = "s3fifo"
+version = "0.1.1"
+dependencies = [
+ "ihash",
+]
 
 [[package]]
 name = "sampled_ndv"

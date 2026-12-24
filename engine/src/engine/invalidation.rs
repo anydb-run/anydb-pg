@@ -54,14 +54,18 @@ fn parse_principal_row_key(key: &[u8]) -> Option<(OrgId, UserId)> {
   }
   if tail.len() >= 8 {
     let bytes: [u8; 8] = tail[tail.len() - 8..].try_into().ok()?;
-    return Some((org_id, UserId::new(u64::from_be_bytes(bytes) ^ (1u64 << 63))));
+    return Some((
+      org_id,
+      UserId::new(u64::from_be_bytes(bytes) ^ (1u64 << 63)),
+    ));
   }
   None
 }
 
 fn decode_principal_revokes(raw: &[u8]) -> bool {
   let mut scratch = RowScratch::new();
-  let Ok(decoded) = SpiRowCodec.decode_row(PrincipalRow::SCHEMA.col_li, raw, &[], &mut scratch) else {
+  let Ok(decoded) = SpiRowCodec.decode_row(PrincipalRow::SCHEMA.col_li, raw, &[], &mut scratch)
+  else {
     return true;
   };
   PrincipalRow::decode(&decoded).map_or(true, |row| row.disabled || row.frozen)
@@ -293,7 +297,11 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
           self.inval.db_state.borrow().keys().copied().collect();
         self.stop_all_subscription();
         self.clear_metadata(msg.new_epoch, ts);
-        self.inval.org_cache.borrow_mut().mark_all_tenant_meta_dirty();
+        self
+          .inval
+          .org_cache
+          .borrow_mut()
+          .mark_all_tenant_meta_dirty();
         for (org_id, db_id) in db_li {
           self.schedule_subscription_reconcile(org_id, db_id);
         }
@@ -320,6 +328,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
           .stats_cache
           .evict_table(org_id, db_id, table_id);
         self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
+        self.catalog.sysview_snap_cache.evict_db(org_id, db_id);
         let drop_autoid = (new_epoch == 0).then_some(table_id);
         if schema_id.get() == 0 {
           self.mark_db_stale(org_id, db_id, new_epoch, drop_autoid)
@@ -332,6 +341,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
         self.catalog.stats_cache.evict_db(org_id, db_id);
         self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
+        self.catalog.sysview_snap_cache.evict_db(org_id, db_id);
         self.clear_plan_cache();
         // A database-scoped invalidation covers DDL that adds or removes
         // tables, views, or sequences, so the next entry reloads the full DB
@@ -355,6 +365,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
             .evict_db(org_id, db_id);
           self.catalog.stats_cache.evict_db(org_id, db_id);
           self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
+          self.catalog.sysview_snap_cache.evict_db(org_id, db_id);
           self.inval.idle_db.borrow_mut().remove(org_id, db_id);
           self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
           self.stop_db_subscriptions(org_id, db_id);
@@ -385,6 +396,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
           self.schedule_subscription_reconcile(org_id, db_id);
         }
         self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
+        self.catalog.sysview_snap_cache.evict_db(org_id, db_id);
         self.clear_plan_cache();
         self.mark_schema_pending(org_id, db_id, schema_id)
       }
@@ -428,16 +440,25 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         }
         self.catalog.stats_cache.evict_org(org_id);
         self.catalog.catalog_snap_cache.evict_org(org_id);
+        self.catalog.sysview_snap_cache.evict_org(org_id);
         self.trim_auxiliary_maps();
         self.clear_plan_cache();
         self.invalidate_sys_org_cache(org_id);
-        self.inval.org_cache.borrow_mut().mark_tenant_meta_dirty(org_id);
+        self
+          .inval
+          .org_cache
+          .borrow_mut()
+          .mark_tenant_meta_dirty(org_id);
         self.cluster.lock_wake.signal();
         0
       }
       InvalidationKey::OrgName { .. } => {
         self.catalog.dir.borrow_mut().clear_all_org_names();
-        self.inval.org_cache.borrow_mut().mark_all_tenant_meta_dirty();
+        self
+          .inval
+          .org_cache
+          .borrow_mut()
+          .mark_all_tenant_meta_dirty();
         0
       }
       InvalidationKey::AutoId {
@@ -590,6 +611,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     self.catalog.dir.borrow_mut().clear_all_org_dbs_loaded();
     self.catalog.stats_cache.clear();
     self.catalog.catalog_snap_cache.clear();
+    self.catalog.sysview_snap_cache.clear();
     self.catalog.kv.clear_table_lock_empty();
     self.catalog.txid_alloc_map.borrow_mut().prune_dead_weak();
     self.trim_auxiliary_maps();

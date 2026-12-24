@@ -1,15 +1,13 @@
-use super::*;
-
 use anydb_exec::{
   DEFAULT_CHUNK_ROW_CNT, Error as ExecError, Result as ExecResult, RowChunkSource, SysViewError,
 };
 
-use crate::source::SnapshotSource;
+use super::*;
 
 /// Streaming scan that owns its source and session context.
 ///
-/// Production hosts box this cursor and pull bounded chunks without retaining
-/// the materialized result set of a virtual relation.
+/// Production hosts wrap this cursor without boxing or deep-cloning snapshots,
+/// pulling bounded chunks on demand.
 pub struct OwnedVirtualSysTableScan<S: MetaSource> {
   source: S,
   ctx: SysContext,
@@ -23,12 +21,7 @@ pub struct OwnedVirtualSysTableScan<S: MetaSource> {
 
 impl<S: MetaSource> OwnedVirtualSysTableScan<S> {
   /// Builds an owning scan over one relation.
-  pub fn new(
-    spec: &'static RelationSpec,
-    source: S,
-    ctx: SysContext,
-    lookup: Lookup,
-  ) -> Self {
+  pub fn new(spec: &'static RelationSpec, source: S, ctx: SysContext, lookup: Lookup) -> Self {
     let (scope_li, point, state, oid_map) = scan_parts(spec, &source, &ctx, lookup.clone());
     Self {
       source,
@@ -78,7 +71,8 @@ impl<S: MetaSource> RowChunkSource for OwnedVirtualSysTableScan<S> {
   }
 }
 
-fn owned_exec_error(err: Error) -> ExecError {
+/// Converts a sysview scan error into an executor error.
+pub(crate) fn owned_exec_error(err: Error) -> ExecError {
   match err {
     Error::LockNotAvailable(_) => ExecError::AdvisoryLockWait,
     Error::SequenceRefill => ExecError::SequenceRefill,
@@ -89,15 +83,14 @@ fn owned_exec_error(err: Error) -> ExecError {
   }
 }
 
-impl VirtualSysTableScan<'static, SnapshotSource> {
+impl<S: MetaSource> VirtualSysTableScan<'static, S> {
   /// Builds an owning streaming cursor for the PostgreSQL provider.
   pub fn open_owned(
     spec: &'static RelationSpec,
-    source: SnapshotSource,
+    source: S,
     ctx: SysContext,
     lookup: Lookup,
-  ) -> impl RowChunkSource {
+  ) -> OwnedVirtualSysTableScan<S> {
     OwnedVirtualSysTableScan::new(spec, source, ctx, lookup)
   }
 }
-

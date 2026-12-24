@@ -490,6 +490,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
       .part_map
       .borrow_mut()
       .retain(|(org, db, _), _| !(*org == org_id && *db == db_id));
+    self.bump_part_epoch();
   }
 
   /// Drops every table-scoped entry of the listed identifiers.

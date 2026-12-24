@@ -4,22 +4,24 @@ use core::cell::RefCell;
 use std::rc::Rc;
 
 use anydb_base::DatabaseId;
+use anydb_exec::SysEvalHost;
 #[cfg(feature = "pg_trgm")]
 use anydb_exec::SysViewHostSpi;
-use anydb_exec::SysEvalHost;
 #[cfg(feature = "pg_trgm")]
 use anydb_pg_sysview::SnapshotSource;
 use anydb_pg_sysview::{PgSysViewProvider, SequenceState, SysContext, UsageSnapshot};
+use anydb_plugin_core::PluginAbort;
 #[cfg(feature = "pg_trgm")]
 use anydb_plugin_core::PluginRegistry;
-use anydb_plugin_core::PluginAbort;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{CapMask, SessionIdentity};
 use anydb_tenant::CAP_TENANT_ADMIN;
 use hio_sync::AbortToken;
 
 use super::{
-  host::{build_plugin_reg_for_query, build_snapshot_source, plan_needs_sys_host},
+  host::{
+    EngineClusterRuntime, build_plugin_reg_for_query, cached_snapshot_source, plan_needs_sys_host,
+  },
   prelude::*,
   *,
 };
@@ -30,7 +32,7 @@ use crate::{
 
 /// Inputs to construct a standalone system-function host without a bridge.
 pub(crate) struct PartSysHostReq<'a, B: KvStore + Clone + 'static> {
-  pub(crate) engine: &'a EngineCtx<B>,
+  pub(crate) engine: &'a Rc<EngineCtx<B>>,
   pub(crate) auth: &'a SessionIdentity,
   pub(crate) catalog: &'a EmbedCatalog,
   pub(crate) sequence: &'a Rc<RefCell<SequenceState>>,
@@ -67,7 +69,7 @@ pub(crate) fn build_sys_host_for_part<B: KvStore + Clone + 'static>(
   } else {
     CapMask::from_raw(0)
   };
-  let source = build_snapshot_source(engine, auth, catalog);
+  let source = cached_snapshot_source(engine.as_ref(), auth, catalog);
   let sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
     org_id,
     DatabaseId::new(auth.db_id.get()),
@@ -106,12 +108,13 @@ pub(crate) fn build_sys_host_for_part<B: KvStore + Clone + 'static>(
     guc,
   );
   let mut provider = PgExecProvider::<B, UnavailableAdvisory, UnavailableRefill>::base(
-      PgSysViewProvider::new(sys_ctx, source),
-      UnavailableAdvisory,
-      UnavailableRefill,
-    )
-    .with_acl_strict(engine.db_acl_strict(org_id, DatabaseId::new(auth.db_id.get())))
-    .with_plugin_reg(Rc::clone(&plugin_reg));
+    PgSysViewProvider::new(sys_ctx, source)
+      .with_cluster(Rc::new(EngineClusterRuntime(Rc::clone(engine)))),
+    UnavailableAdvisory,
+    UnavailableRefill,
+  )
+  .with_acl_strict(engine.db_acl_strict(org_id, DatabaseId::new(auth.db_id.get())))
+  .with_plugin_reg(Rc::clone(&plugin_reg));
   provider.guc_update_li = guc_update_li.clone();
   if let Some(ref token) = abort {
     provider = provider.with_abort(PluginAbort::from_token(token.clone()));
@@ -129,7 +132,7 @@ pub(super) fn build_sys_host_with_pl<B: KvStore + Clone + 'static>(
 ) -> Option<Rc<PgQueryHost<B>>> {
   let org_id = OrgId::new(ctx.auth.tenant_id.get());
   let catalog = ctx.catalog.clone()?;
-  let source = build_snapshot_source(ctx.engine, ctx.auth, catalog.as_ref());
+  let source = cached_snapshot_source(ctx.engine, ctx.auth, catalog.as_ref());
   let udf_eval = SqlUdfEval::new(SqlUdfReq {
     engine: Rc::clone(&ctx.engine_rc),
     auth: ctx.auth,
@@ -154,7 +157,8 @@ pub(super) fn build_sys_host_with_pl<B: KvStore + Clone + 'static>(
   let advisory_call = ctx.advisory_call();
   let sequence_refill = ctx.sequence_refill();
   let provider = PgQueryProvider::<B>::new(
-    PgSysViewProvider::new(sys_ctx, source),
+    PgSysViewProvider::new(sys_ctx, source)
+      .with_cluster(Rc::new(EngineClusterRuntime(Rc::clone(&ctx.engine_rc)))),
     Some(Rc::clone(&ctx.guc_update_li)),
     spi_cache,
     advisory_call,
@@ -206,7 +210,10 @@ fn prewarm_trgm_thresh<B: KvStore + Clone + 'static>(host: &PgQueryHost<B>, plan
     let Some(name) = plan.func_name(ExprId(expr_idx)) else {
       continue;
     };
-    let arg_cnt = plan.expr.arg_slice(arg_li.clone()).map_or(0, <[ExprId]>::len);
+    let arg_cnt = plan
+      .expr
+      .arg_slice(arg_li.clone())
+      .map_or(0, <[ExprId]>::len);
     let Some((_, scope)) = host.resolve_func_cached(name, arg_cnt) else {
       continue;
     };
@@ -223,7 +230,10 @@ pub fn build_trgm_probe_host_for_test<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
   guc: &HashMap<String, String>,
-) -> (Rc<SysEvalHost<impl SysViewHostSpi>>, Rc<RefCell<PluginRegistry>>) {
+) -> (
+  Rc<SysEvalHost<impl SysViewHostSpi>>,
+  Rc<RefCell<PluginRegistry>>,
+) {
   let org_id = OrgId::new(auth.tenant_id.get());
   let db_id = DatabaseId::new(auth.db_id.get());
   let sys_auth = AnyDbSysviewSessionIdentity::database_scoped(

@@ -1,8 +1,6 @@
 //! Preloads materialized usage summaries for billing views using R03 `KvUsageStore`
 //! and `KvRelEngine`.
 
-use std::collections::BTreeMap;
-
 use anydb_base::{DatabaseId, OrgId, UserId, now_ms};
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_pg_sysview::{
@@ -10,33 +8,31 @@ use anydb_pg_sysview::{
   UsageUserSummary, relation_by_oid,
 };
 use anydb_plan::{PlanNode, PlanRef};
-use anydb_rel_sys::{
-  PrincipalRow, TenantChildRow, USAGE_DELTA_SCHEMA, USAGE_ROLLUP_SCHEMA, UsageDeltaRow,
-  UsageRollupRow,
-};
+use anydb_rel_sys::{USAGE_DELTA_SCHEMA, USAGE_ROLLUP_SCHEMA, UsageDeltaRow, UsageRollupRow};
 use anydb_spi_kv::KvStore;
-use anydb_spi_rel::{
-  RelRow, RelScan, RelTxn, RowBatch, RowRange, ShardKey, SpiRowCodec, StaticTable,
-};
-use anydb_spi_type::{
-  DatabaseId as AnydbSpiTypeDatabaseId, EngineId, RowCodec, RowScratch, SchemaId, TenantId,
-};
+use anydb_spi_rel::RelStaticTable;
+use anydb_spi_type::EngineId;
 use anydb_usage::{
   Error as UsageError, GRANULARITY_LIFETIME, HOUR_MS, KvUsageStore, MonthSummary, OrgSpaceSummary,
-  SETTLE_GRACE_MS, SUBJECT_DB, UsageCtx, UsageTarget, UserSpaceSummary, all_colocated_range,
+  SETTLE_GRACE_MS, SUBJECT_DB, UsageTarget, UserSpaceSummary, all_colocated_range,
   decode_usage_delta_row, decode_usage_rollup_row, month_of_hour, month_start_hour,
   parse_colocated_usage_key, raw_delta_from_row, settleable_hour_from_ms, tenant_table_range,
 };
+use ihash::HashMap;
 
 use crate::{
   sql::exec_bridge::{BridgeCtx, build_usage_snapshot},
   static_rel::is_root_admin,
 };
 
-/// Secondary granularity slot storing metadata bytes & table count alongside lifetime rollups.
-const GRANULARITY_META_EXTRA: u8 = 4;
+mod rollup;
 
-type UsageRollupPairMap = BTreeMap<(u64, u64), (Option<UsageRollupRow>, Option<UsageRollupRow>)>;
+use rollup::{load_org_summaries, load_tenant_id_li, load_user_summaries};
+
+/// Secondary granularity slot storing metadata bytes & table count alongside lifetime rollups.
+pub(super) const GRANULARITY_META_EXTRA: u8 = 4;
+
+type UsageRollupPairMap = HashMap<(u64, u64), (Option<UsageRollupRow>, Option<UsageRollupRow>)>;
 
 #[derive(Default)]
 struct NeededViews {
@@ -47,21 +43,21 @@ struct NeededViews {
   daily: bool,
 }
 
-struct UsageSnapshotCtx<'a, 'b, B: KvStore + Clone + 'static> {
-  store: &'a KvUsageStore<B>,
-  target: UsageTarget,
-  bridge: &'a BridgeCtx<'b, B>,
-  snapshot: &'a mut UsageSnapshot,
+pub(super) struct UsageSnapshotCtx<'a, 'b, B: KvStore + Clone + 'static> {
+  pub(super) store: &'a KvUsageStore<B>,
+  pub(super) target: UsageTarget,
+  pub(super) bridge: &'a BridgeCtx<'b, B>,
+  pub(super) snapshot: &'a mut UsageSnapshot,
 }
 
-struct UserSummaryInput {
-  org_id: OrgId,
-  user_id: UserId,
-  user_name: String,
-  space: Option<UserSpaceSummary>,
-  month_summary: Option<MonthSummary>,
-  now_hour: u64,
-  month: u32,
+pub(super) struct UserSummaryInput {
+  pub(super) org_id: OrgId,
+  pub(super) user_id: UserId,
+  pub(super) user_name: String,
+  pub(super) space: Option<UserSpaceSummary>,
+  pub(super) month_summary: Option<MonthSummary>,
+  pub(super) now_hour: u64,
+  pub(super) month: u32,
 }
 
 fn needed_views(plan: &PlanRef<'_>) -> NeededViews {
@@ -87,7 +83,7 @@ fn needed_views(plan: &PlanRef<'_>) -> NeededViews {
   needed
 }
 
-fn usage_diag(err: UsageError) -> Box<anydb_base::PgDiag> {
+pub(super) fn usage_diag(err: UsageError) -> Box<anydb_base::PgDiag> {
   pg_error("58000", format!("usage summary read failed: {err}"))
 }
 
@@ -127,11 +123,11 @@ pub(crate) async fn preload_usage_snapshot<B: KvStore + Clone + 'static>(
       snapshot: &mut snapshot,
     };
     load_buckets(&mut bucket_ctx, month, now_hour, sealed_hour).await?;
+    store
+      .fold_sealed_hours([target], sealed_hour, ctx.budget, ctx.abort)
+      .await
+      .map_err(usage_diag)?;
   }
-  store
-    .fold_sealed_hours([target], sealed_hour, ctx.budget, ctx.abort)
-    .await
-    .map_err(usage_diag)?;
 
   let tenant_id_li = if needed.org {
     let mut ids = if is_root_admin(ctx.auth) {
@@ -165,211 +161,6 @@ pub(crate) async fn preload_usage_snapshot<B: KvStore + Clone + 'static>(
     }
   }
   let _ = ctx.usage_snapshot.set(snapshot);
-  Ok(())
-}
-
-async fn load_tenant_id_li<B: KvStore + Clone + 'static>(
-  ctx: &BridgeCtx<'_, B>,
-) -> PgResult<Vec<TenantId>> {
-  let rel = ctx.engine.rel_catalog();
-  let txn = rel
-    .begin(
-      TenantId::ROOT,
-      AnydbSpiTypeDatabaseId::new(0),
-      SchemaId::new(0),
-      TenantChildRow::TABLE,
-    )
-    .await
-    .map_err(|err| pg_error("58000", err.to_string()))?;
-  let mut out = vec![TenantId::ROOT];
-  let mut idx = 0usize;
-  let mut scratch = RowScratch::new();
-  while idx < out.len() {
-    let parent_id = out[idx];
-    idx = idx.saturating_add(1);
-    let mut scan = txn
-      .scan(
-        TenantChildRow::TABLE,
-        &RowRange::all_in_shard(ShardKey::from_u64(parent_id.get()), usize::MAX),
-      )
-      .await
-      .map_err(|err| pg_error("58000", err.to_string()))?;
-    let mut batch = RowBatch::new();
-    while scan
-      .next_batch(&mut batch, 256)
-      .await
-      .map_err(|err| pg_error("58000", err.to_string()))?
-      > 0
-    {
-      for raw in batch.iter() {
-        let decoded = SpiRowCodec
-          .decode_row(TenantChildRow::SCHEMA.col_li, raw.val, &[], &mut scratch)
-          .map_err(|err| pg_error("58000", err.to_string()))?;
-        if let Ok(child) = TenantChildRow::decode(&decoded)
-          && let Some(cid) = TenantId::new(child.child_id)
-          && !out.contains(&cid)
-        {
-          out.push(cid);
-        }
-      }
-    }
-  }
-  txn
-    .rollback()
-    .await
-    .map_err(|err| pg_error("58000", err.to_string()))?;
-  Ok(out)
-}
-
-async fn load_org_summaries<B: KvStore + Clone + 'static>(
-  ctx: &mut UsageSnapshotCtx<'_, '_, B>,
-  tenant_id_li: &[TenantId],
-  month: u32,
-  now_hour: u64,
-) -> PgResult<()> {
-  let budget = ctx.bridge.budget;
-  let abort = ctx.bridge.abort;
-  for tenant in tenant_id_li {
-    let org_id = OrgId::new(tenant.get());
-    let space = ctx
-      .store
-      .read_org_space(ctx.target, org_id, budget, abort)
-      .await
-      .map_err(usage_diag)?;
-    let month_summary = ctx
-      .store
-      .read_org_month(
-        UsageCtx {
-          target: ctx.target,
-          org_id,
-          budget,
-          abort,
-        },
-        month,
-        now_hour,
-      )
-      .await
-      .map_err(usage_diag)?;
-    ctx.snapshot.org_summary_li.push(build_org_summary(
-      org_id,
-      space,
-      month_summary,
-      now_hour,
-      month,
-    ));
-  }
-  Ok(())
-}
-
-async fn load_user_name_map<B: KvStore + Clone + 'static>(
-  ctx: &UsageSnapshotCtx<'_, '_, B>,
-) -> PgResult<BTreeMap<(u64, u64), String>> {
-  let mut map = BTreeMap::new();
-  let auth = ctx.bridge.auth;
-  if !auth.is_superuser && !auth.is_system {
-    map.insert(
-      (auth.tenant_id.get(), auth.principal_id.get()),
-      auth.principal_name.to_string(),
-    );
-    return Ok(map);
-  }
-  let tenant_li = if is_root_admin(auth) {
-    load_tenant_id_li(ctx.bridge).await?
-  } else {
-    vec![auth.tenant_id]
-  };
-  let rel = ctx.bridge.engine.rel_catalog();
-  let txn = rel
-    .begin(
-      auth.tenant_id,
-      AnydbSpiTypeDatabaseId::new(0),
-      SchemaId::new(0),
-      PrincipalRow::TABLE,
-    )
-    .await
-    .map_err(|err| pg_error("58000", err.to_string()))?;
-  let mut scratch = RowScratch::new();
-  for tenant_id in tenant_li {
-    let mut scan = txn
-      .scan(
-        PrincipalRow::TABLE,
-        &RowRange::all_in_shard(ShardKey::from_u64(tenant_id.get()), usize::MAX),
-      )
-      .await
-      .map_err(|err| pg_error("58000", err.to_string()))?;
-    let mut batch = RowBatch::new();
-    while scan
-      .next_batch(&mut batch, 256)
-      .await
-      .map_err(|err| pg_error("58000", err.to_string()))?
-      > 0
-    {
-      for raw in batch.iter() {
-        let decoded = SpiRowCodec
-          .decode_row(PrincipalRow::SCHEMA.col_li, raw.val, &[], &mut scratch)
-          .map_err(|err| pg_error("58000", err.to_string()))?;
-        if let Ok(row) = PrincipalRow::decode(&decoded) {
-          map.insert((row.tenant_id, row.principal_id), row.name);
-        }
-      }
-    }
-  }
-  txn
-    .rollback()
-    .await
-    .map_err(|err| pg_error("58000", err.to_string()))?;
-  Ok(map)
-}
-
-async fn load_user_summaries<B: KvStore + Clone + 'static>(
-  ctx: &mut UsageSnapshotCtx<'_, '_, B>,
-  month: u32,
-  now_hour: u64,
-) -> PgResult<()> {
-  let auth = ctx.bridge.auth;
-  let db_scoped = !auth.is_superuser && !auth.is_system;
-  let name_map = load_user_name_map(ctx).await?;
-  let budget = ctx.bridge.budget;
-  let abort = ctx.bridge.abort;
-  for ((org, user_id), user_name) in name_map {
-    if db_scoped && user_id != auth.principal_id.get() {
-      continue;
-    }
-    let org_id = OrgId::new(org);
-    let uid = UserId::new(user_id);
-    let space = ctx
-      .store
-      .read_user_space(ctx.target, org_id, uid, budget, abort)
-      .await
-      .map_err(usage_diag)?;
-    let month_summary = ctx
-      .store
-      .read_user_month(
-        UsageCtx {
-          target: ctx.target,
-          org_id,
-          budget,
-          abort,
-        },
-        uid,
-        month,
-        now_hour,
-      )
-      .await
-      .map_err(usage_diag)?;
-    ctx
-      .snapshot
-      .user_summary_li
-      .push(build_user_summary(UserSummaryInput {
-        org_id,
-        user_id: uid,
-        user_name,
-        space,
-        month_summary,
-        now_hour,
-        month,
-      }));
-  }
   Ok(())
 }
 
@@ -412,7 +203,7 @@ async fn load_db_summaries<B: KvStore + Clone + 'static>(
     Some(tid) => tenant_table_range(tid.get(), &USAGE_ROLLUP_SCHEMA),
     None => all_colocated_range(),
   };
-  let mut acc: UsageRollupPairMap = BTreeMap::new();
+  let mut acc: UsageRollupPairMap = HashMap::default();
   let engine_id = EngineId::PG.get();
   let store = ctx.store;
   let target = ctx.target;
@@ -474,6 +265,10 @@ async fn load_db_summaries<B: KvStore + Clone + 'static>(
       obj_cnt: u64::try_from(base.obj_cnt.max(0)).unwrap_or(0),
     });
   }
+  ctx
+    .snapshot
+    .db_summary_li
+    .sort_unstable_by_key(|row| (row.org_id.get(), row.db_id.get()));
   Ok(())
 }
 
@@ -497,7 +292,7 @@ async fn load_buckets<B: KvStore + Clone + 'static>(
     tenant_table_range(auth.tenant_id.get(), &USAGE_DELTA_SCHEMA)
   };
   let engine_id = EngineId::PG.get();
-  let mut map: BTreeMap<(u64, u64, u64), UsageBucket> = BTreeMap::new();
+  let mut map: HashMap<(u64, u64, u64), UsageBucket> = HashMap::default();
   let store = ctx.store;
   let target = ctx.target;
   let budget = ctx.bridge.budget;
@@ -545,10 +340,14 @@ async fn load_buckets<B: KvStore + Clone + 'static>(
     .await
     .map_err(usage_diag)?;
   ctx.snapshot.bucket_li.extend(map.into_values());
+  ctx
+    .snapshot
+    .bucket_li
+    .sort_unstable_by_key(|row| (row.org_id.get(), row.db_id.get(), row.bucket_start));
   Ok(())
 }
 
-fn build_org_summary(
+pub(super) fn build_org_summary(
   org_id: OrgId,
   space: Option<OrgSpaceSummary>,
   month_summary: Option<MonthSummary>,
@@ -580,7 +379,7 @@ fn build_org_summary(
   }
 }
 
-fn build_user_summary(input: UserSummaryInput) -> UsageUserSummary {
+pub(super) fn build_user_summary(input: UserSummaryInput) -> UsageUserSummary {
   let UserSummaryInput {
     org_id,
     user_id,

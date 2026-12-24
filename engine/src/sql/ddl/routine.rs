@@ -477,6 +477,7 @@ pub(super) async fn exec_drop_function<B: KvStore + Clone + 'static>(
           .reg
           .borrow_mut()
           .apply_undo_li_in(scope, vec![PluginUndoOp::RemoveFunc(func)]);
+        engine.plugin.host.bump_epoch();
       }
       engine.plugin.host.remove_c_func(scope, name);
       let _ = engine.plugin.host.take_c_func_meta(

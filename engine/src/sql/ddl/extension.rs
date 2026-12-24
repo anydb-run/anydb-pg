@@ -3,8 +3,8 @@
 use anydb_base::DatabaseId;
 use anydb_catalog::CatalogNameKind;
 use anydb_plugin_core::LocalPluginCallCtx;
-use anydb_spi_plugin::PluginErr;
 use anydb_spi_kv::KvStore;
+use anydb_spi_plugin::PluginErr;
 
 #[cfg(feature = "pg_abi")]
 use super::extension_install::{
@@ -58,6 +58,7 @@ pub(super) async fn install_builtin_scope<B: KvStore + Clone + 'static>(
           registry
             .install_builtin_recorded(name, opt, Some(&mut host), &mut delta)
             .map_err(plugin_err_diag)?;
+          engine.plugin.host.bump_epoch();
           let mut state = state_rc.borrow_mut();
           for op in delta.into_op_li() {
             state.push(DbUndoOp::Registry(op));
@@ -67,6 +68,7 @@ pub(super) async fn install_builtin_scope<B: KvStore + Clone + 'static>(
           registry
             .install_builtin_recorded(name, opt, Some(&mut host), &mut local_delta)
             .map_err(plugin_err_diag)?;
+          engine.plugin.host.bump_epoch();
         }
       }
     }
@@ -91,6 +93,7 @@ pub(super) async fn install_builtin_scope<B: KvStore + Clone + 'static>(
         registry.apply_undo_li_in(scope, undo_li);
       }
     }
+    engine.plugin.host.bump_epoch();
     return Err(err);
   }
   Ok(())
@@ -138,6 +141,7 @@ pub(super) fn record_installed_scope<B: KvStore + Clone + 'static>(
     .borrow_mut()
     .record_installed_in(scope, ext)
     .map_err(plugin_err_diag)?;
+  engine.plugin.host.bump_epoch();
   if let Some(state_rc) = plugin_txn {
     state_rc
       .borrow_mut()

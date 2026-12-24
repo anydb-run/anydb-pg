@@ -63,6 +63,7 @@ pub(crate) struct RoutineCatalog {
   sig_index: HashMap<(OrgId, DatabaseId), Vec<FuncSigKey>>,
   text_key_map: HashMap<ScopeKey, FuncSigKey>,
   pending_aux: HashMap<ScopeKey, RoutineAux>,
+  pub(crate) epoch: u64,
 }
 
 impl RoutineCatalog {
@@ -145,6 +146,7 @@ impl RoutineCatalog {
     kind: RoutineKind,
     src: String,
   ) {
+    self.epoch = self.epoch.wrapping_add(1);
     let sig_text = key.sig_text();
     let aux = match self.entries.get(&(org_id, db_id, key.clone())) {
       Some(entry) => RoutineAux {
@@ -178,6 +180,7 @@ impl RoutineCatalog {
     db_id: DatabaseId,
     key: &FuncSigKey,
   ) -> Option<RoutineEntry> {
+    self.epoch = self.epoch.wrapping_add(1);
     let sig_text = key.sig_text();
     self.text_key_map.remove(&(org_id, db_id, sig_text.clone()));
     self.pending_aux.remove(&(org_id, db_id, sig_text));
@@ -208,6 +211,7 @@ impl RoutineCatalog {
     schema_id: SchemaId,
     object_id: u64,
   ) {
+    self.epoch = self.epoch.wrapping_add(1);
     let scope = (org_id, db_id, sig_text.to_owned());
     let Some(key) = self.text_key_map.get(&scope).cloned() else {
       self.pending_aux.entry(scope).or_default().meta = Some((schema_id, object_id));
@@ -292,6 +296,7 @@ impl RoutineCatalog {
     sig_text: &str,
     owner_role_id: RoleId,
   ) {
+    self.epoch = self.epoch.wrapping_add(1);
     let scope = (org_id, db_id, sig_text.to_owned());
     let Some(key) = self.text_key_map.get(&scope).cloned() else {
       self.pending_aux.entry(scope).or_default().owner = Some(owner_role_id);
@@ -332,6 +337,7 @@ impl RoutineCatalog {
 
   /// Drops every routine, signature and metadata record of one database.
   pub(crate) fn evict_db(&mut self, org_id: OrgId, db_id: DatabaseId) {
+    self.epoch = self.epoch.wrapping_add(1);
     self
       .entries
       .retain(|(org, db, _), _| !(*org == org_id && *db == db_id));
@@ -346,6 +352,7 @@ impl RoutineCatalog {
 
   /// Drops every routine whose persisted object metadata belongs to `schema_id`.
   pub(crate) fn evict_schema(&mut self, org_id: OrgId, db_id: DatabaseId, schema_id: SchemaId) {
+    self.epoch = self.epoch.wrapping_add(1);
     let sig_li = self.meta_li_for_schema(org_id, db_id, schema_id);
     for (sig_text, ..) in &sig_li {
       self.remove_by_text(org_id, db_id, sig_text);
@@ -409,6 +416,8 @@ pub struct Tier2Catalog<B: KvStore> {
   /// Declarative partition schemes keyed by
   /// `(org_id, db_id, parent_table_id)`.
   pub(crate) part_map: Rc<RefCell<PartMap>>,
+  /// Monotonic generation bumped on any partition scheme mutation.
+  pub(crate) part_epoch: Rc<Cell<u64>>,
   /// Sharded GIN indexes keyed by `(table_id, index_id)`.
   pub(crate) gin_map: Rc<RefCell<HashMap<GinKey, GinEntry>>>,
   /// KV-backed HNSW vector indexes keyed by `(table_id, index_id)`.
@@ -427,6 +436,7 @@ impl<B: KvStore + Clone + 'static> Default for Tier2Catalog<B> {
       policy_map: RefCell::new(HashMap::default()),
       policy_id_map: RefCell::new(ObjectIdMap::default()),
       part_map: Rc::new(RefCell::new(PartMap::default())),
+      part_epoch: Rc::new(Cell::new(0)),
       gin_map: Rc::new(RefCell::new(HashMap::default())),
       hnsw_map: Rc::new(RefCell::new(HashMap::default())),
       gin_applied_ts: Rc::new(Cell::new(0)),
@@ -671,11 +681,24 @@ pub(crate) struct GinSpec {
 }
 
 impl<B: KvStore + Clone + 'static> Tier2State<B> {
+  /// Monotonic `(routine_epoch, partition_epoch)` pair governing derived sysview snapshots.
+  #[inline]
+  pub(crate) fn sysview_epoch(&self) -> (u64, u64) {
+    (self.func_map.borrow().epoch, self.part_epoch.get())
+  }
+
+  /// Advances the partition scheme epoch on mutation.
+  #[inline]
+  pub(crate) fn bump_part_epoch(&self) {
+    self.part_epoch.set(self.part_epoch.get().wrapping_add(1));
+  }
+
   /// Clones lightweight handle sharing partition schemes and GIN indexes for replication workers.
   pub fn clone_repl_handle(&self) -> Self {
     let catalog = &self.catalog;
     let cloned = Tier2Catalog::<B> {
       part_map: Rc::clone(&catalog.part_map),
+      part_epoch: Rc::clone(&catalog.part_epoch),
       gin_map: Rc::clone(&catalog.gin_map),
       ..Tier2Catalog::default()
     };

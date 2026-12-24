@@ -330,6 +330,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       replication_slot_li: Vec::new(),
       plugin_reg: Some(Rc::clone(&self.plugin.reg)),
       sql_func_li: self.tier2.sql_function_li(org_id, db_id),
+      is_shared: false,
     }
   }
 }

@@ -53,6 +53,8 @@ pub const fn schema_pg_oid(schema_id: SchemaId) -> u32 {
   }
 }
 
+// `schema_pg_oid` is `pub const fn` and `ihash::hash64` is not const-evaluable;
+// keep this single compile-time hash for sharded 64-bit fallback OIDs only.
 const fn fnv_u64(raw: u64) -> u64 {
   let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
   let byte_li = raw.to_le_bytes();

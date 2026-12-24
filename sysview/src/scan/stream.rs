@@ -2,6 +2,9 @@ use super::*;
 
 mod owned;
 
+pub use self::owned::OwnedVirtualSysTableScan;
+pub(crate) use self::owned::owned_exec_error;
+
 /// Computes the scope list, initial cursor state and derived-OID map of one scan.
 fn scan_parts<S: MetaSource>(
   spec: &'static RelationSpec,
@@ -214,9 +217,9 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
           inner,
         } => match self.spec.source {
           RelSource::Billing(billing) => self.step_billing(billing, scope, index, inner),
-          RelSource::Catalog(kind @ (CatalogKind::Role | CatalogKind::AuthId | CatalogKind::AuthMember)) => {
-            self.step_role(kind, scope, index)
-          }
+          RelSource::Catalog(
+            kind @ (CatalogKind::Role | CatalogKind::AuthId | CatalogKind::AuthMember),
+          ) => self.step_role(kind, scope, index),
           RelSource::Catalog(CatalogKind::DbRoleSetting) => {
             self.step_db_role_setting(scope, index, inner)
           }

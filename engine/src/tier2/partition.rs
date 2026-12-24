@@ -46,6 +46,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
         child_li: Vec::new(),
       },
     );
+    self.bump_part_epoch();
     Ok(())
   }
 
@@ -82,6 +83,8 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     let dir = build_partition_dir(entry, &entry.parent, &child_li)?;
     entry.child_li = child_li;
     entry.dir = dir;
+    drop(map);
+    self.bump_part_epoch();
     Ok(())
   }
 
@@ -130,6 +133,8 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
       }
     }
     let _ = map.remove(&(org_id, db_id, child_table_id));
+    drop(map);
+    self.bump_part_epoch();
     parent_id
   }
 
@@ -178,6 +183,8 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
         entry.dir = dir;
       }
     }
+    drop(map);
+    self.bump_part_epoch();
   }
 
   /// Restores a persisted partition snapshot losslessly, preserving `schema_epoch`,
@@ -193,6 +200,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
       .part_map
       .borrow_mut()
       .insert((org_id, db_id, TableId::new(part.root_table_id)), entry);
+    self.bump_part_epoch();
     Ok(())
   }
 
@@ -269,6 +277,8 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
         })
         .collect();
       entry.dir = dir;
+      drop(map);
+      self.bump_part_epoch();
     }
   }
 

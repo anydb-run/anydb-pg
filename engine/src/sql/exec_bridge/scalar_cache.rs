@@ -1,15 +1,20 @@
 //! Per-provider `(scope, name, arity)` cache of static/tagged/dynamic scalar plugin targets
 //! and scope/epoch-invalidated `pg_trgm` threshold values.
 
-use core::cell::RefCell;
 #[cfg(feature = "pg_trgm")]
 use core::cell::Cell;
+use core::{
+  borrow::Borrow,
+  cell::RefCell,
+  hash::{Hash, Hasher},
+};
 use std::rc::Rc;
 
 #[cfg(feature = "pg_trgm")]
 use anydb_plugin::PgTrgmPlugin;
 use anydb_plugin_core::{PluginFuncHandler, PluginRegistry, ScalarPluginFn};
 use anydb_spi_plugin::{PluginScope, ScalarPluginFnPtr, ScalarTaggedFnPtr};
+use wsieve::WSieve;
 
 /// Maximum number of per-(scope, name, arity) scalar targets cached on one provider.
 const MAX_SCALAR_TARGET_CACHE: usize = 32;
@@ -47,12 +52,97 @@ impl CachedScalarDispatch {
   }
 }
 
+trait ScalarKey {
+  fn scope(&self) -> PluginScope;
+  fn name(&self) -> &str;
+  fn arg_cnt(&self) -> usize;
+}
+
+impl PartialEq for dyn ScalarKey + '_ {
+  fn eq(&self, other: &Self) -> bool {
+    self.scope() == other.scope()
+      && self.arg_cnt() == other.arg_cnt()
+      && self.name().eq_ignore_ascii_case(other.name())
+  }
+}
+
+impl Eq for dyn ScalarKey + '_ {}
+
+impl Hash for dyn ScalarKey + '_ {
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    self.scope().hash(state);
+    self.arg_cnt().hash(state);
+    for &byte in self.name().as_bytes() {
+      byte.to_ascii_lowercase().hash(state);
+    }
+  }
+}
+
+struct BorrowedScalarKey<'a> {
+  scope: PluginScope,
+  name: &'a str,
+  arg_cnt: usize,
+}
+
+impl ScalarKey for BorrowedScalarKey<'_> {
+  #[inline]
+  fn scope(&self) -> PluginScope {
+    self.scope
+  }
+
+  #[inline]
+  fn name(&self) -> &str {
+    self.name
+  }
+
+  #[inline]
+  fn arg_cnt(&self) -> usize {
+    self.arg_cnt
+  }
+}
+
 #[derive(Clone)]
-struct CachedScalarTarget {
+struct OwnedScalarKey {
   scope: PluginScope,
   name: Box<str>,
   arg_cnt: usize,
-  target: Option<CachedScalarDispatch>,
+}
+
+impl ScalarKey for OwnedScalarKey {
+  #[inline]
+  fn scope(&self) -> PluginScope {
+    self.scope
+  }
+
+  #[inline]
+  fn name(&self) -> &str {
+    &self.name
+  }
+
+  #[inline]
+  fn arg_cnt(&self) -> usize {
+    self.arg_cnt
+  }
+}
+
+impl PartialEq for OwnedScalarKey {
+  fn eq(&self, other: &Self) -> bool {
+    (self as &dyn ScalarKey).eq(other as &dyn ScalarKey)
+  }
+}
+
+impl Eq for OwnedScalarKey {}
+
+impl Hash for OwnedScalarKey {
+  fn hash<H: Hasher>(&self, state: &mut H) {
+    (self as &dyn ScalarKey).hash(state);
+  }
+}
+
+impl<'a> Borrow<dyn ScalarKey + 'a> for OwnedScalarKey {
+  fn borrow(&self) -> &(dyn ScalarKey + 'a) {
+    self
+  }
 }
 
 #[cfg(feature = "pg_trgm")]
@@ -64,29 +154,50 @@ struct TrgmThreshCache {
   val_li: [Option<f32>; 3],
 }
 
-#[derive(Clone, Default)]
+#[derive(Default)]
 pub(super) struct ScalarTargetCache {
-  entry_li: Vec<CachedScalarTarget>,
+  entry_cache: Option<WSieve<OwnedScalarKey, Option<CachedScalarDispatch>>>,
   #[cfg(feature = "pg_trgm")]
   trgm_thresh: TrgmThreshCache,
 }
 
+impl Clone for ScalarTargetCache {
+  fn clone(&self) -> Self {
+    let mut cloned = Self {
+      entry_cache: None,
+      #[cfg(feature = "pg_trgm")]
+      trgm_thresh: self.trgm_thresh.clone(),
+    };
+    if let Some(src) = &self.entry_cache
+      && let Ok(mut dst) = WSieve::try_new(src.max_entry(), src.max_weight())
+    {
+      for (key, value, weight) in src.iter() {
+        if dst
+          .insert_on_evict(key.clone(), value.clone(), weight, |_, _, _| {})
+          .is_err()
+        {
+          break;
+        }
+      }
+      cloned.entry_cache = Some(dst);
+    }
+    cloned
+  }
+}
+
 impl ScalarTargetCache {
   pub(super) fn get(
-    &self,
+    &mut self,
     scope: PluginScope,
     name: &str,
     arg_cnt: usize,
   ) -> Option<Option<CachedScalarDispatch>> {
-    self
-      .entry_li
-      .iter()
-      .find(|entry| {
-        entry.scope == scope
-          && entry.arg_cnt == arg_cnt
-          && (entry.name.as_ref() == name || entry.name.eq_ignore_ascii_case(name))
-      })
-      .map(|entry| entry.target.clone())
+    let lookup: &dyn ScalarKey = &BorrowedScalarKey {
+      scope,
+      name,
+      arg_cnt,
+    };
+    self.entry_cache.as_mut()?.get(lookup).cloned()
   }
 
   pub(super) fn insert(
@@ -96,15 +207,27 @@ impl ScalarTargetCache {
     arg_cnt: usize,
     target: Option<CachedScalarDispatch>,
   ) {
-    if self.entry_li.len() >= MAX_SCALAR_TARGET_CACHE {
-      self.entry_li.remove(0);
-    }
-    self.entry_li.push(CachedScalarTarget {
-      scope,
-      name: Box::from(name),
-      arg_cnt,
+    let cache = match &mut self.entry_cache {
+      Some(cache) => cache,
+      None => {
+        let Ok(created) = WSieve::try_new(MAX_SCALAR_TARGET_CACHE, MAX_SCALAR_TARGET_CACHE) else {
+          return;
+        };
+        self.entry_cache.insert(created)
+      }
+    };
+    if let Err(err) = cache.insert_on_evict(
+      OwnedScalarKey {
+        scope,
+        name: Box::from(name),
+        arg_cnt,
+      },
       target,
-    });
+      1,
+      |_, _, _| {},
+    ) {
+      log::debug!("scalar target cache insert skipped: {err:?}");
+    }
   }
 
   #[cfg(feature = "pg_trgm")]
@@ -149,7 +272,9 @@ impl ScalarTargetCache {
   }
 
   pub(super) fn clear(&mut self) {
-    self.entry_li.clear();
+    if let Some(cache) = &mut self.entry_cache {
+      cache.clear();
+    }
     #[cfg(feature = "pg_trgm")]
     {
       self.trgm_thresh = TrgmThreshCache::default();
@@ -193,7 +318,7 @@ pub(super) fn resolve_or_cache_scalar(
   name: &str,
   arg_cnt: usize,
 ) -> Option<CachedScalarDispatch> {
-  if let Some(hit) = cache.borrow().get(scope, name, arg_cnt) {
+  if let Some(hit) = cache.borrow_mut().get(scope, name, arg_cnt) {
     return hit;
   }
   let resolved = plugin_reg.and_then(|reg| {
@@ -202,7 +327,9 @@ pub(super) fn resolve_or_cache_scalar(
       .resolve_func_in(scope, name, arg_cnt)
       .and_then(|def| CachedScalarDispatch::from_handler(&def.handler))
   });
-  cache.borrow_mut().insert(scope, name, arg_cnt, resolved.clone());
+  cache
+    .borrow_mut()
+    .insert(scope, name, arg_cnt, resolved.clone());
   resolved
 }
 

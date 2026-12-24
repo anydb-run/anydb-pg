@@ -16,6 +16,7 @@ impl PgAclState {
 
   /// Grants default privileges for `(owner_id, schema_id, obj_kind, grantee_id)`.
   pub(crate) fn grant_default_priv(&mut self, req: DefaultAclKey, bits: u16) -> u16 {
+    self.bump_epoch();
     let key = (req.owner_id, req.schema_id, req.obj_kind, req.grantee_id);
     let entry = self
       .domain_mut(req.org_id, req.db_id)
@@ -28,6 +29,7 @@ impl PgAclState {
 
   /// Revokes default privileges for `(owner_id, schema_id, obj_kind, grantee_id)`.
   pub(crate) fn revoke_default_priv(&mut self, req: DefaultAclKey, bits: u16) -> u16 {
+    self.bump_epoch();
     let key = (req.owner_id, req.schema_id, req.obj_kind, req.grantee_id);
     let Some(domain) = self.domain_map.get_mut(&(req.org_id, req.db_id)) else {
       return 0;
@@ -184,6 +186,7 @@ impl PgAclState {
 
   /// Drops all ACL and default-privilege entries belonging to one database.
   pub(crate) fn clear_db(&mut self, org_id: OrgId, db_id: DatabaseId) {
+    self.bump_epoch();
     self.domain_map.remove(&(org_id, db_id));
     if let Some(map) = self.role_default_role.get_mut(&org_id) {
       map.retain(|(_, scope_db), _| *scope_db != Some(db_id));

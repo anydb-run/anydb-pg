@@ -52,6 +52,7 @@ pub(super) fn register_script_type_li<B: KvStore + Clone + 'static>(
           ty.name.to_string(),
         )));
     }
+    engine.plugin.host.bump_epoch();
   }
   type_li.into_iter().map(|ty| ty.name.to_string()).collect()
 }
@@ -87,11 +88,11 @@ pub(super) async fn install_named_extension<B: KvStore + Clone + 'static>(
     budget,
   } = req;
   let db_id = anydb_base::DatabaseId::new(auth.db_id.get());
-  if engine.plugin.host.is_ext_installed(
-    OrgId::new(auth.tenant_id.get()),
-    db_id,
-    name,
-  ) {
+  if engine
+    .plugin
+    .host
+    .is_ext_installed(OrgId::new(auth.tenant_id.get()), db_id, name)
+  {
     return Ok(());
   }
   let has_builtin = engine.plugin.reg.borrow().has_builtin(name);

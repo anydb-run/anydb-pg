@@ -3,8 +3,8 @@
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, SqlType, TimeoutBudget};
 use anydb_plugin_core::{PluginDelta, PluginUndoOp};
-use anydb_spi_plugin::PluginScope;
 use anydb_spi_kv::KvStore;
+use anydb_spi_plugin::PluginScope;
 
 use crate::{
   engine::EngineCtx,
@@ -86,6 +86,7 @@ fn apply_undo_one<B: KvStore + Clone + 'static>(
         .reg
         .borrow_mut()
         .apply_undo_li_in(scope, vec![op.clone()]);
+      engine.plugin.host.bump_epoch();
     }
     other => {
       apply_db_undo_op(&engine.plugin.host, other);

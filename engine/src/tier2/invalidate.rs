@@ -30,7 +30,12 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
           .iter()
           .any(|(_, meta, _)| meta.table_id == table_id)
     });
-    before - map.len()
+    let removed = before - map.len();
+    drop(map);
+    if removed > 0 {
+      self.bump_part_epoch();
+    }
+    removed
   }
 
   /// Drops every partition scheme of one `(org, database)` pair.
@@ -38,7 +43,12 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     let mut map = self.part_map.borrow_mut();
     let before = map.len();
     map.retain(|(org, db, _), _| *org != org_id || *db != db_id);
-    before - map.len()
+    let removed = before - map.len();
+    drop(map);
+    if removed > 0 {
+      self.bump_part_epoch();
+    }
+    removed
   }
 
   /// Drops every partition scheme of one org.
@@ -46,7 +56,12 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     let mut map = self.part_map.borrow_mut();
     let before = map.len();
     map.retain(|(org, ..), _| *org != org_id);
-    before - map.len()
+    let removed = before - map.len();
+    drop(map);
+    if removed > 0 {
+      self.bump_part_epoch();
+    }
+    removed
   }
 
   /// Drops every partition scheme after a full-cache invalidation.
@@ -54,6 +69,10 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     let mut map = self.part_map.borrow_mut();
     let dropped = map.len();
     map.clear();
+    drop(map);
+    if dropped > 0 {
+      self.bump_part_epoch();
+    }
     dropped
   }
 }

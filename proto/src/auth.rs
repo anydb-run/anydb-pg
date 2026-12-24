@@ -53,22 +53,16 @@ pub fn md5_password(password: &[u8], user: &str, salt: [u8; 4]) -> Md5Password {
   inner_hasher.update(password);
   inner_hasher.update(user.as_bytes());
   let inner = inner_hasher.finalize();
-  let mut inner_hex = [0_u8; 32];
-  encode_hex(&inner, &mut inner_hex);
+  let mut hex_buf = Vec::with_capacity(32);
+  pg_bytea::write_hex(&inner, &mut hex_buf);
   let mut outer_hasher = Md5::new();
-  outer_hasher.update(&inner_hex);
+  outer_hasher.update(&hex_buf);
   outer_hasher.update(&salt);
   let outer = outer_hasher.finalize();
+  hex_buf.clear();
+  pg_bytea::write_hex(&outer, &mut hex_buf);
   let mut response = [0_u8; MD5_PASSWORD_LEN];
   response[..3].copy_from_slice(b"md5");
-  encode_hex(&outer, &mut response[3..]);
+  response[3..].copy_from_slice(&hex_buf);
   Md5Password(response)
-}
-
-fn encode_hex(raw: &[u8], out: &mut [u8]) {
-  const HEX: &[u8; 16] = b"0123456789abcdef";
-  for (index, &byte) in raw.iter().enumerate() {
-    out[index * 2] = HEX[usize::from(byte >> 4)];
-    out[index * 2 + 1] = HEX[usize::from(byte & 0x0f)];
-  }
 }

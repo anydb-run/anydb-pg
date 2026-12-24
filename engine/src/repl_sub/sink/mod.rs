@@ -67,8 +67,10 @@ pub struct EmbedInboundSink<B: KvStore + Clone + 'static> {
   pending_commit: Option<PendingCommit>,
   /// Whether the durable pending record was checked by this sink.
   pending_checked: bool,
+  /// Cached source-to-target column ordinal mappings keyed by `(relation OID, target table id)`.
+  col_map_cache: HashMap<(u32, TableId), Rc<row::RelationColMap>>,
   /// Updatability proofs keyed by `(relation OID, target table id)`.
-  identity_proof_map: HashMap<(u32, TableId), row::IdentityProof>,
+  identity_proof_map: HashMap<(u32, TableId), Rc<row::IdentityProof>>,
   /// Lightweight raw usage callback invoked once per committed inbound txn.
   usage_meter: Option<InboundUsageMeter>,
 }
@@ -117,6 +119,7 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
       copy_ctx: None,
       pending_commit: None,
       pending_checked: false,
+      col_map_cache: HashMap::default(),
       identity_proof_map: HashMap::default(),
       usage_meter: None,
     }
@@ -194,6 +197,9 @@ impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
 
   async fn relation(&mut self, relation: &InboundRelation) -> ReplResult<()> {
     self.rel_table.insert(relation.rel_id, relation.clone());
+    self
+      .col_map_cache
+      .retain(|(rel_id, _), _| *rel_id != relation.rel_id);
     self
       .identity_proof_map
       .retain(|(rel_id, _), _| *rel_id != relation.rel_id);
@@ -288,22 +294,22 @@ impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
             .find_identity_row(relation, key, leaf_meta, leaf_store, &mut txn)
             .await?
           {
-            return Ok(Some(Self::encode_inbound_row(
-              relation, leaf_meta, &pair_li,
-            )?));
+            drop(txn);
+            return Ok(Some(
+              self.encode_inbound_row(relation, leaf_meta, &pair_li)?,
+            ));
           }
           continue;
         }
-        let leaf_handle = self.identity_handle(relation, key, leaf_meta, leaf_proof)?;
+        let leaf_handle = self.identity_handle(relation, key, leaf_meta, &leaf_proof)?;
         let proj = leaf_store.full_projection();
         if let Some(stored) = leaf_store
           .get(&mut *txn, &leaf_handle, &proj)
           .await
           .map_err(|err| ReplError::Hook(err.to_string()))?
         {
-          return Ok(Some(Self::encode_inbound_row(
-            relation, leaf_meta, &stored,
-          )?));
+          drop(txn);
+          return Ok(Some(self.encode_inbound_row(relation, leaf_meta, &stored)?));
         }
       }
       return Ok(None);
@@ -317,7 +323,8 @@ impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
       else {
         return Ok(None);
       };
-      return Ok(Some(Self::encode_inbound_row(relation, &meta, &pair_li)?));
+      drop(txn);
+      return Ok(Some(self.encode_inbound_row(relation, &meta, &pair_li)?));
     }
     let handle = self.identity_handle(relation, key, &meta, &proof)?;
     let proj = store.full_projection();
@@ -330,7 +337,8 @@ impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
     else {
       return Ok(None);
     };
-    Ok(Some(Self::encode_inbound_row(relation, &meta, &stored)?))
+    drop(txn);
+    Ok(Some(self.encode_inbound_row(relation, &meta, &stored)?))
   }
 
   async fn set_session_replication_role(&mut self, replica: bool) -> ReplResult<()> {

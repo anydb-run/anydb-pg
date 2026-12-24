@@ -3,8 +3,8 @@
 use core::hash::Hasher;
 
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TableId};
-use anydb_spi_kv::KvStore;
 use anydb_plan::resolve_role_member;
+use anydb_spi_kv::KvStore;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, IHasher};
 
@@ -106,9 +106,22 @@ pub struct PgAclState {
   role_default_gen: HashMap<OrgId, u64>,
   role_closure: HashMap<(OrgId, RoleId), Vec<RoleId>>,
   role_closure_sig: HashMap<OrgId, u64>,
+  epoch: u64,
 }
 
 impl PgAclState {
+  /// Monotonic per-core generation bumped on any ACL, owner, or default-privilege change.
+  #[inline]
+  pub(crate) fn epoch(&self) -> u64 {
+    self.epoch
+  }
+
+  /// Advances the ACL generation so derived sysview snapshots invalidate.
+  #[inline]
+  pub(super) fn bump_epoch(&mut self) {
+    self.epoch = self.epoch.wrapping_add(1);
+  }
+
   /// Returns the ACL domain of one `(org_id, db_id)`, creating it on demand.
   fn domain_mut(&mut self, org_id: OrgId, db_id: DatabaseId) -> &mut DbAclDomain {
     self.domain_map.entry((org_id, db_id)).or_default()
@@ -128,6 +141,7 @@ impl PgAclState {
 
   /// Enables strict table ACL enforcement for `(org_id, db_id)`.
   pub(crate) fn mark_db_strict(&mut self, org_id: OrgId, db_id: DatabaseId) {
+    self.bump_epoch();
     self.domain_mut(org_id, db_id).strict = true;
   }
 
@@ -139,6 +153,7 @@ impl PgAclState {
     table_id: TableId,
     grant_li: &[TableAclGrant],
   ) {
+    self.bump_epoch();
     let grants = DbAclDomain::grant_map_of(grant_li);
     let domain = self.domain_mut(org_id, db_id);
     if grants.is_empty() {
@@ -223,6 +238,7 @@ impl PgAclState {
 
   /// Drops every ACL entry attached to `table_id`.
   pub(crate) fn drop_table_acl(&mut self, org_id: OrgId, db_id: DatabaseId, table_id: TableId) {
+    self.bump_epoch();
     if let Some(domain) = self.domain_map.get_mut(&(org_id, db_id)) {
       domain.table_acl.remove(&table_id);
     }
@@ -235,6 +251,7 @@ impl PgAclState {
     grant_li: &[TableAclGrant],
     explicit: bool,
   ) {
+    self.bump_epoch();
     let ObjAclTarget {
       org_id,
       db_id,
@@ -263,6 +280,7 @@ impl PgAclState {
     kind: ObjAclKind,
     obj_id: u64,
   ) {
+    self.bump_epoch();
     if let Some(domain) = self.domain_map.get_mut(&(org_id, db_id)) {
       domain.obj_acl.remove(&(kind, obj_id));
     }
@@ -364,6 +382,7 @@ impl PgAclState {
     obj_id: u64,
     owner: RoleId,
   ) {
+    self.bump_epoch();
     self
       .domain_mut(org_id, db_id)
       .obj_owner
@@ -378,6 +397,7 @@ impl PgAclState {
     kind: ObjAclKind,
     obj_id: u64,
   ) {
+    self.bump_epoch();
     if let Some(domain) = self.domain_map.get_mut(&(org_id, db_id)) {
       domain.obj_owner.remove(&(kind, obj_id));
     }
@@ -513,6 +533,7 @@ impl PgAclState {
     db_id: DatabaseId,
     loaded: &LoadedAclState,
   ) {
+    self.bump_epoch();
     let domain = Self::build_db_domain(org_id, db_id, loaded);
     self.domain_map.insert((org_id, db_id), domain);
     self.apply_org_db_acl_loaded(org_id, loaded);
@@ -530,6 +551,7 @@ impl PgAclState {
     db_id: DatabaseId,
     loaded: &LoadedAclState,
   ) {
+    self.bump_epoch();
     let mut domain = Self::build_db_domain(org_id, db_id, loaded);
     if let Some(old) = self.domain_map.get(&(org_id, db_id)) {
       for ((kind, obj_id), entry) in &old.obj_acl {
@@ -550,6 +572,7 @@ impl PgAclState {
   /// Replaces org-level database ACLs and startup role defaults from the
   /// reserved `(org_id, 0, 0)` namespace.
   pub(crate) fn apply_org_acl_loaded(&mut self, org_id: OrgId, loaded: &LoadedAclState) {
+    self.bump_epoch();
     self.apply_org_db_acl_loaded(org_id, loaded);
     self.apply_org_role_defaults_loaded(org_id, loaded);
   }
@@ -599,6 +622,7 @@ impl PgAclState {
 
   /// Drops every cached ACL domain, role default and role closure owned by `org_id`.
   pub(crate) fn clear_org(&mut self, org_id: OrgId) {
+    self.bump_epoch();
     self.domain_map.retain(|(org, _), _| *org != org_id);
     self.clear_org_role_default(org_id);
     self.invalidate_role_closure(org_id);

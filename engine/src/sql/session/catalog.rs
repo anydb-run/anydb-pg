@@ -160,10 +160,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .collect();
     let db_oid = database.pg_oid;
     let db_name = database.name.to_string();
+    let reads_slots = self.active_statement_reads_replication_slots();
     // Slot rows live in a separate keyspace, so ordinary catalog rebuilds
     // must not pay a TSO plus scan for them. Only materialize them when the
     // active statement actually reads `pg_replication_slots`.
-    let replication_slot_li = if self.active_statement_reads_replication_slots() {
+    let replication_slot_li = if reads_slots {
       let slot_li = self
         .engine
         .repl_backend(org_id.get(), db_id.get())
@@ -206,6 +207,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     built.role_member_li = role_member_li;
     built.role_li = role_li;
     built.replication_slot_li = replication_slot_li;
+    built.is_shared = !has_temp && !reads_slots;
     let layout_changed = self.plan.cached_catalog.as_ref().is_some_and(|prev| {
       super::super::plan_cache::table_layout_changed(
         prev.table_li.iter().map(|table| {

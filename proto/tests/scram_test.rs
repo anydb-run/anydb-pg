@@ -211,3 +211,12 @@ fn client_final_accepts_server_extensions() {
     Err(ScramError::BadState)
   ));
 }
+
+#[test]
+fn md5_password_matches_postgresql_wire_vector() {
+  use anydb_pg_proto::md5_password;
+
+  let actual = md5_password(b"pencil", "user", [1, 2, 3, 4]);
+  assert_eq!(actual.as_str(), "md54376eb6913b38f9aaff38dc7cf19ca76");
+  assert_eq!(actual.as_bytes().len(), 35);
+}

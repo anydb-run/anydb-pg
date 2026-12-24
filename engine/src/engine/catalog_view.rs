@@ -264,6 +264,62 @@ impl CatalogSnapCache {
   }
 }
 
+/// Key identifying one shared [`anydb_pg_sysview::SnapshotSource`] across queries.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub(crate) struct SysViewSnapKey {
+  pub(crate) org_id: OrgId,
+  pub(crate) db_id: DatabaseId,
+  pub(crate) role_id: RoleId,
+  pub(crate) catalog_epoch: u64,
+  pub(crate) acl_epoch: u64,
+  pub(crate) routine_epoch: u64,
+  pub(crate) part_epoch: u64,
+  pub(crate) plugin_epoch: u64,
+}
+
+/// Byte-weighted SIEVE sharing built `SnapshotSource` instances across queries.
+pub(crate) struct SysViewSnapCache {
+  cache: RefCell<WSieve<SysViewSnapKey, Rc<anydb_pg_sysview::SnapshotSource>>>,
+}
+
+impl SysViewSnapCache {
+  pub(crate) fn new() -> CoreResult<Self, wsieve::Error> {
+    Ok(Self {
+      cache: RefCell::new(WSieve::try_new(
+        CATALOG_SNAP_ENTRY_CAP,
+        CATALOG_SNAP_BYTE_CAP,
+      )?),
+    })
+  }
+
+  pub(crate) fn get(&self, key: &SysViewSnapKey) -> Option<Rc<anydb_pg_sysview::SnapshotSource>> {
+    self.cache.borrow_mut().get(key).cloned()
+  }
+
+  pub(crate) fn insert(
+    &self,
+    key: SysViewSnapKey,
+    source: Rc<anydb_pg_sysview::SnapshotSource>,
+    weight: usize,
+  ) -> CoreResult<(), wsieve::Error> {
+    cache_insert(&mut self.cache.borrow_mut(), key, source, weight.max(1))
+  }
+
+  pub(crate) fn evict_db(&self, org_id: OrgId, db_id: DatabaseId) {
+    evict_matching(&mut self.cache.borrow_mut(), |k, _| {
+      k.org_id == org_id && k.db_id == db_id
+    });
+  }
+
+  pub(crate) fn evict_org(&self, org_id: OrgId) {
+    evict_matching(&mut self.cache.borrow_mut(), |k, _| k.org_id == org_id);
+  }
+
+  pub(crate) fn clear(&self) {
+    self.cache.borrow_mut().clear();
+  }
+}
+
 /// Binder catalog snapshot over one core's directory.
 #[derive(Clone, Default)]
 pub(crate) struct EmbedCatalog {
@@ -281,6 +337,9 @@ pub(crate) struct EmbedCatalog {
   pub replication_slot_li: Vec<ReplicationSlotMeta>,
   pub plugin_reg: Option<Rc<RefCell<PluginRegistry>>>,
   pub sql_func_li: Vec<SqlRoutine>,
+  /// True when this snapshot is free of session-private temp tables and live
+  /// replication slots, making derived sysview snapshots safe to share across queries.
+  pub is_shared: bool,
 }
 
 impl fmt::Debug for EmbedCatalog {
@@ -499,7 +558,8 @@ impl CatalogView for EmbedCatalog {
     left_ty: Option<SqlType>,
     right_ty: SqlType,
   ) -> Option<PluginOpDef> {
-    let to_spi = |ty: SqlType| SpiSqlType::from_type_id(ty.type_id()).unwrap_or(SpiSqlType::Unknown);
+    let to_spi =
+      |ty: SqlType| SpiSqlType::from_type_id(ty.type_id()).unwrap_or(SpiSqlType::Unknown);
     self.plugin_reg.as_ref().and_then(|reg| {
       reg
         .borrow()
