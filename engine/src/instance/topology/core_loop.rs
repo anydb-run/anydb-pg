@@ -181,7 +181,9 @@ where
   if let Some(batch_tx) = channel.usage_batch.take() {
     engine.set_local_usage_tx(batch_tx);
   }
-  if let Err(err) = pinned(|| builder::bootstrap_default_catalog(&engine)).await {
+  if channel.seed
+    && let Err(err) = pinned(|| builder::bootstrap_default_catalog(&engine)).await
+  {
     finish_sql_core(&engine, core_slot, &mut channel.done).await;
     return Err(err.to_string());
   }

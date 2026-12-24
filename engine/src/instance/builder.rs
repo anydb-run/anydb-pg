@@ -185,20 +185,24 @@ pub(crate) async fn bootstrap_default_catalog<B: KvStore + Clone + 'static>(
 /// A retryable lock or fence conflict clears once the winning commit becomes
 /// visible. An `AlreadyExist` or taken-name failure means a sibling core won the
 /// same deterministic create race, so the retry observes its committed row.
+fn is_kv_bootstrap_conflict(err: &KvErr) -> bool {
+  err.is_retryable() || matches!(err, KvErr::AlreadyExists | KvErr::LockTimeout)
+}
+
 fn is_rel_conflict(err: &RelErr) -> bool {
   matches!(
     err,
     RelErr::AlreadyExists(_) | RelErr::UniqueViolation { .. }
   ) || matches!(
     err,
-    RelErr::Kv(kv) if kv.is_retryable() || matches!(kv.as_ref(), KvErr::AlreadyExists)
+    RelErr::Kv(kv) if is_kv_bootstrap_conflict(kv)
   )
 }
 
 fn is_tenant_conflict(err: &TenantError) -> bool {
   match err {
     TenantError::Conflict | TenantError::GateBlocked => true,
-    TenantError::Kv(kv) => kv.is_retryable() || matches!(kv, KvErr::AlreadyExists),
+    TenantError::Kv(kv) => is_kv_bootstrap_conflict(kv),
     TenantError::Rel(rel) => is_rel_conflict(rel),
     _ => false,
   }
@@ -206,9 +210,9 @@ fn is_tenant_conflict(err: &TenantError) -> bool {
 
 fn is_bootstrap_conflict(err: &Error) -> bool {
   match err {
-    Error::Kv(err) => err.is_retryable() || matches!(err.as_ref(), KvErr::AlreadyExists),
+    Error::Kv(err) => is_kv_bootstrap_conflict(err),
     Error::Catalog(err) => match err.as_ref() {
-      CatalogError::Kv(err) => err.is_retryable() || matches!(err, KvErr::AlreadyExists),
+      CatalogError::Kv(err) => is_kv_bootstrap_conflict(err),
       other => other.is_retryable(),
     },
     Error::Tenant(err) => is_tenant_conflict(err.as_ref()),

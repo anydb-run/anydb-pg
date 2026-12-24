@@ -208,6 +208,8 @@ struct SqlChannel<'a> {
   done: DoneTx,
   /// Shutdown receiver observed by the core's background advisory renewal.
   stop: &'a StopRx,
+  /// Whether SQL core startup should seed the default org/db/role catalog.
+  seed: bool,
 }
 
 /// Inputs of the dedicated Infra core.
@@ -344,9 +346,34 @@ where
   Fut: Future<Output = CoreResult<(), String>>,
 {
   let (topo, cpu_li, io_cfg) = plan;
+  run_topology_with_resolved_io_seeded::<B, S, Boot, Bf, W, Fut>(cfg, (topo, cpu_li, io_cfg, true), runtime, stop, source, worker)
+}
+
+/// Boots the pinned topology over a pre-resolved `(topo, cpu_li)` plan with explicit [`CoreIoCtxCfg`] and catalog seed flag.
+///
+/// # Errors
+///
+/// Returns a configuration, CPU pinning, engine, watcher or worker failure.
+pub fn run_topology_with_resolved_io_seeded<B, S, Boot, Bf, W, Fut>(
+  cfg: AnyDbConfig,
+  plan: (&PlatTopo, &[CpuInfo], CoreIoCtxCfg, bool),
+  runtime: TopologyRuntime<'_, Boot>,
+  stop: &StopRx,
+  source: &MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
+  worker: W,
+) -> Result<Vec<CoreBoot>>
+where
+  B: KvStore + Clone + 'static,
+  S: CdcFeedSpi + CdcOpen<B>,
+  Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
+  Bf: Future<Output = Result<EngineCtx<B>>>,
+  W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
+  Fut: Future<Output = CoreResult<(), String>>,
+{
+  let (topo, cpu_li, io_cfg, seed) = plan;
   run_topology_with_mode::<B, S, Boot, Bf, W, Fut>(
     cfg,
-    (TopoRunMode::Resolved { topo, cpu_li }, io_cfg),
+    (TopoRunMode::Resolved { topo, cpu_li }, io_cfg, seed),
     runtime,
     stop,
     source,
@@ -405,26 +432,17 @@ where
   W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
   Fut: Future<Output = CoreResult<(), String>>,
 {
-  let cfg = cfg.validate()?;
-  let core_cnt = cfg.core_cnt();
-  if core_cnt < 2 {
-    return Err(Error::Runtime(Box::new(String::from(
-      "the N + 1 topology needs one Infra and at least one SQL core",
-    ))));
-  }
-  run_topology_with_mode::<B, S, Boot, Bf, W, Fut>(
-    cfg.into_inner(),
-    (TopoRunMode::Unpinned { core_cnt }, io_cfg),
-    runtime,
-    stop,
-    source,
-    worker,
-  )
+  run_topology_unpinned_with_boot_io_seeded::<B, S, Boot, Bf, W, Fut>(cfg, (io_cfg, true), runtime, stop, source, worker)
 }
 
-fn run_topology_with_mode<B, S, Boot, Bf, W, Fut>(
+/// Boots the `N + 1` topology without hard OS CPU pinning with explicit [`CoreIoCtxCfg`] and catalog seed flag.
+///
+/// # Errors
+///
+/// Returns a configuration, engine, watcher or worker failure.
+pub fn run_topology_unpinned_with_boot_io_seeded<B, S, Boot, Bf, W, Fut>(
   cfg: AnyDbConfig,
-  mode_io: (TopoRunMode<'_>, CoreIoCtxCfg),
+  io_seed: (CoreIoCtxCfg, bool),
   runtime: TopologyRuntime<'_, Boot>,
   stop: &StopRx,
   source: &MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
@@ -438,7 +456,41 @@ where
   W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
   Fut: Future<Output = CoreResult<(), String>>,
 {
-  let (mode, io_cfg) = mode_io;
+  let (io_cfg, seed) = io_seed;
+  let cfg = cfg.validate()?;
+  let core_cnt = cfg.core_cnt();
+  if core_cnt < 2 {
+    return Err(Error::Runtime(Box::new(String::from(
+      "the N + 1 topology needs one Infra and at least one SQL core",
+    ))));
+  }
+  run_topology_with_mode::<B, S, Boot, Bf, W, Fut>(
+    cfg.into_inner(),
+    (TopoRunMode::Unpinned { core_cnt }, io_cfg, seed),
+    runtime,
+    stop,
+    source,
+    worker,
+  )
+}
+
+fn run_topology_with_mode<B, S, Boot, Bf, W, Fut>(
+  cfg: AnyDbConfig,
+  mode_io: (TopoRunMode<'_>, CoreIoCtxCfg, bool),
+  runtime: TopologyRuntime<'_, Boot>,
+  stop: &StopRx,
+  source: &MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
+  worker: W,
+) -> Result<Vec<CoreBoot>>
+where
+  B: KvStore + Clone + 'static,
+  S: CdcFeedSpi + CdcOpen<B>,
+  Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
+  Bf: Future<Output = Result<EngineCtx<B>>>,
+  W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
+  Fut: Future<Output = CoreResult<(), String>>,
+{
+  let (mode, io_cfg, seed) = mode_io;
   let (core_cnt, require_pin) = match &mode {
     TopoRunMode::Resolved { cpu_li, .. } => (cpu_li.len(), true),
     TopoRunMode::Unpinned { core_cnt } => (*core_cnt, false),
@@ -557,6 +609,7 @@ where
               wake,
               done,
               stop,
+              seed,
             };
             pinned(|| {
               sql_core(
@@ -587,18 +640,61 @@ where
       result.len()
     ))));
   }
-  let mut boot_li = Vec::with_capacity(result.len());
-  let mut failure = None;
-  for (boot, outcome) in result {
-    boot_li.push(boot);
-    if let Err(err) = outcome
-      && (failure.is_none() || boot.role == CoreRole::Sql)
-    {
-      failure = Some(err);
-    }
-  }
+  let (boot_li, failure) = pick_root_failure(result);
   match failure {
     Some(err) => Err(Error::Runtime(Box::new(err))),
     None => Ok(boot_li),
   }
+}
+
+fn is_infra_symptom(err: &str) -> bool {
+  err.contains("SQL worker did not report")
+    || err.contains("dropped its invalidation endpoint")
+    || err.contains("aborted on stop")
+}
+
+fn is_sql_symptom(err: &str) -> bool {
+  err.contains("Infra core closed")
+    || err.contains("Infra core did not publish")
+    || err.contains("aborted on stop")
+}
+
+fn failure_priority(role: CoreRole, err: &str) -> u8 {
+  match role {
+    CoreRole::Infra if !is_infra_symptom(err) => 0,
+    CoreRole::Sql if !is_sql_symptom(err) => 1,
+    CoreRole::Sql => 2,
+    CoreRole::Infra => 3,
+  }
+}
+
+/// One core boot record paired with its execution outcome.
+#[doc(hidden)]
+pub type CoreBootOutcome = (CoreBoot, CoreResult<(), String>);
+
+fn pick_root_failure(result: Vec<CoreBootOutcome>) -> (Vec<CoreBoot>, Option<String>) {
+  let mut boot_li = Vec::with_capacity(result.len());
+  let mut failure: Option<(u8, String)> = None;
+  for (boot, outcome) in result {
+    let role = boot.role;
+    let core_idx = boot.core_idx;
+    boot_li.push(boot);
+    if let Err(err) = outcome {
+      log::error!("anydb: {role:?} core {core_idx} failed: {err}");
+      let prio = failure_priority(role, &err);
+      if failure
+        .as_ref()
+        .is_none_or(|(best_prio, _)| prio < *best_prio)
+      {
+        failure = Some((prio, err));
+      }
+    }
+  }
+  (boot_li, failure.map(|(_, err)| err))
+}
+
+/// Hidden test helper exposing root-cause failure selection to integration tests.
+#[doc(hidden)]
+pub fn pick_root_failure_for_test(result: Vec<CoreBootOutcome>) -> (Vec<CoreBoot>, Option<String>) {
+  pick_root_failure(result)
 }
