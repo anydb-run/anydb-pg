@@ -14,7 +14,7 @@ use anydb_pg_proto::{
   BeMessage, BindMessage, BindReq, CopyOutStep, DataRowFieldList, DescribeMessage, ExecOutput,
   ExecuteMessage, FeMessage, FieldDescription, FormatCode, GucDelta, NotificationItem,
   PROTOCOL_VERSION_3, ParseMessage, PgResult, RowBatch, SqlSessionSpi, StatementOrPortal,
-  StmtDescription, TransactionStatus,
+  StmtDescription, TransactionStatus, decode_bind_into, decode_parse_into,
 };
 use anydb_pg_server::{ActiveSession, Incoming, PrepTable, prep_upsert};
 use anydb_spi_net::{
@@ -469,6 +469,194 @@ async fn active_session_extended_query_is_zero_alloc() -> io::Result<()> {
   assert_eq!(
     alloc_cnt, 0,
     "steady-state extended query allocated {alloc_cnt} times"
+  );
+
+  let expected = *b"12TDCZ";
+  for _ in 0..8 {
+    for tag in expected {
+      let frame = client.frame().await?;
+      assert_eq!(frame.tag(), tag, "unexpected extended-query response");
+    }
+  }
+  Ok(())
+}
+
+/// Builds an extended-query pipeline carrying parameterized `Parse` and `Bind`
+/// frames with up to eight parameters (inline `SmallVec` fast path).
+fn gate_param_frame_li() -> Vec<(u8, Vec<u8>)> {
+  let oid_li = vec![
+    Oid::new(23),
+    Oid::new(20),
+    Oid::new(25),
+    Oid::new(16),
+    Oid::new(17),
+    Oid::new(701),
+    Oid::new(2950),
+    Oid::new(1114),
+  ];
+  let float_bytes = 1.5_f64.to_be_bytes();
+  let param_li: Vec<Option<&[u8]>> = vec![
+    Some(&b"\0\0\0\x01"[..]),
+    Some(&b"\0\0\0\0\0\0\0\x02"[..]),
+    Some(b"alice"),
+    None,
+    Some(b"\xde\xad\xbe\xef"),
+    Some(&float_bytes[..]),
+    None,
+    Some(&b"\0\0\0\0\0\0\0\x09"[..]),
+  ];
+  let raw_li = [
+    support::wire::fe(&FeMessage::Parse(
+      ParseMessage {
+        statement: GATE_STMT,
+        query: GATE_SQL,
+        param_oid_li: oid_li.into(),
+      }
+      .into(),
+    )),
+    support::wire::fe(&FeMessage::Bind(
+      BindMessage {
+        portal: GATE_PORTAL,
+        statement: GATE_STMT,
+        param_format_li: vec![FormatCode::Binary, FormatCode::Text].into(),
+        param_li: param_li.into(),
+        result_format_li: vec![FormatCode::Binary].into(),
+      }
+      .into(),
+    )),
+    support::wire::fe(&FeMessage::Describe(DescribeMessage {
+      target: StatementOrPortal::Portal,
+      name: GATE_PORTAL,
+    })),
+    support::wire::fe(&FeMessage::Execute(ExecuteMessage {
+      portal: GATE_PORTAL,
+      max_row: 0,
+    })),
+    support::wire::fe(&FeMessage::Sync),
+  ];
+  raw_li
+    .into_iter()
+    .map(|raw| (raw[0], raw[5..].to_vec()))
+    .collect()
+}
+
+#[test]
+fn steady_state_proto_into_decoders_do_not_allocate() {
+  let frame_li = gate_param_frame_li();
+  let parse_body = &frame_li[0].1;
+  let bind_body = &frame_li[1].1;
+
+  // Exercise both 1..=8 inline paths and >8 heap-reused paths after warm-up.
+  let wide_oids = (1..=12).map(Oid::new).collect::<Vec<_>>();
+  let wide_parse_raw = support::wire::fe(&FeMessage::Parse(
+    ParseMessage {
+      statement: GATE_STMT,
+      query: GATE_SQL,
+      param_oid_li: wide_oids.into(),
+    }
+    .into(),
+  ));
+  let wide_vals: Vec<Option<&[u8]>> = vec![Some(b"x"); 12];
+  let wide_bind_raw = support::wire::fe(&FeMessage::Bind(
+    BindMessage {
+      portal: GATE_PORTAL,
+      statement: GATE_STMT,
+      param_format_li: vec![FormatCode::Binary; 4].into(),
+      param_li: wide_vals.into(),
+      result_format_li: vec![FormatCode::Text; 3].into(),
+    }
+    .into(),
+  ));
+
+  let mut parse = ParseMessage::default();
+  let mut bind = BindMessage::default();
+  let mut inline_parse = ParseMessage::default();
+  let mut inline_bind = BindMessage::default();
+  decode_parse_into(&mut parse, &wide_parse_raw[5..]).unwrap();
+  decode_bind_into(&mut bind, &wide_bind_raw[5..]).unwrap();
+
+  let base = arm();
+  for _ in 0..500 {
+    decode_parse_into(&mut inline_parse, parse_body).unwrap();
+    decode_bind_into(&mut inline_bind, bind_body).unwrap();
+    decode_parse_into(&mut parse, &wide_parse_raw[5..]).unwrap();
+    decode_bind_into(&mut bind, &wide_bind_raw[5..]).unwrap();
+  }
+  let alloc_cnt = disarm(base);
+  assert_eq!(
+    alloc_cnt, 0,
+    "borrowed Parse/Bind into decoders allocated {alloc_cnt} times"
+  );
+}
+
+#[hio::test]
+async fn active_session_parameterized_extended_query_is_zero_alloc() -> io::Result<()> {
+  let listener = support::harness::bind(&support::harness::cfg(false), None)?;
+  let addr = listener.tcp_addr().map_err(io::Error::other)?;
+  let mut client = support::client::Client::dial(addr).await?;
+  client
+    .startup(
+      &[("user", support::USER)],
+      u32::try_from(PROTOCOL_VERSION_3).expect("protocol version"),
+    )
+    .await?;
+  let Incoming::Conn(conn) = listener.accept().await.map_err(io::Error::other)? else {
+    panic!("expected a startup connection");
+  };
+  let mut conn = *conn;
+  {
+    let _startup = conn.read_startup().await.map_err(io::Error::other)?;
+  }
+
+  let auth = support::auth::MockAuth::new();
+  let abort = AbortSource::new();
+  let token = abort.token();
+  let lookup = auth
+    .resolve_auth(
+      &EngineLoginReq {
+        engine_id: EngineId::PG,
+        principal_name: support::USER,
+        database_name: support::DATABASE,
+        tenant_hint: Some(support::ORG),
+        sni_host: None,
+        is_tls: false,
+        default_tenant: None,
+      },
+      None,
+      &token,
+    )
+    .await
+    .expect("login metadata");
+  let session_auth = lookup.identity;
+  let mut session = ActiveSession::<GateSession, support::repl::MockRepl>::for_gate(
+    conn,
+    session_auth,
+    GateSession,
+  )
+  .expect("active session");
+  let frame_li = gate_param_frame_li();
+
+  for _ in 0..4 {
+    gate_dispatch(&mut session, &frame_li).await;
+    session.flush().await.expect("warm flush");
+  }
+  for _ in 0..4 {
+    let mut frame = client.frame().await?;
+    while frame.tag() != b'Z' {
+      frame = client.frame().await?;
+    }
+  }
+
+  let mut alloc_cnt = 0;
+  for _ in 0..8 {
+    let base = arm();
+    gate_dispatch(&mut session, &frame_li).await;
+    alloc_cnt += disarm(base);
+    session.flush().await.expect("flush");
+  }
+  assert_eq!(
+    alloc_cnt, 0,
+    "steady-state parameterized extended query allocated {alloc_cnt} times"
   );
 
   let expected = *b"12TDCZ";

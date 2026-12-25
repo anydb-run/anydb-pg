@@ -216,8 +216,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let Self {
       conn,
       session,
-      portal_stmt,
-      unnamed_portal_stmt,
+      portals,
       pending_parse,
       read_buf,
       ..
@@ -228,58 +227,37 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         "missing buffered bind frame",
       ))));
     };
-    match encode::parse_fe_body(frame.tag, frame.body, AuthKind::Password) {
-      Ok(FeMessage::Bind(bind)) => {
-        let parts = bind.parts();
-        if !pending_parse.is_empty() && pending_parse.contains(parts.statement) {
-          read_buf.clear();
-          read_buf.extend_from_slice(frame.body);
-          return Ok(BindAction::Fallback(frame.tag));
-        }
-        let has_slot = if parts.portal.is_empty() {
-          unnamed_portal_stmt.is_some()
-        } else {
-          portal_stmt.contains_key(parts.portal)
-        };
-        let active_cnt = portal_stmt.len() + usize::from(unnamed_portal_stmt.is_some());
-        if active_cnt >= PORTAL_LIMIT && !has_slot {
-          return Ok(BindAction::Error(Box::new(PgDiag::new(
-            "54000",
-            "too many portals in this session",
-          ))));
-        }
-        let req = BindReq {
-          portal: parts.portal,
-          stmt: parts.statement,
-          param_format_li: parts.param_format_li,
-          param_val_li: parts.param_li,
-          result_format_li: parts.result_format_li,
-        };
-        match session.bind(req).await {
-          Ok(()) => {
-            if parts.portal.is_empty() {
-              *unnamed_portal_stmt = Some(LocalHipStr::from(parts.statement));
-            } else {
-              match portal_stmt.get_mut(parts.portal) {
-                Some(bound) => *bound = LocalHipStr::from(parts.statement),
-                None => {
-                  portal_stmt.insert(
-                    LocalHipStr::from(parts.portal),
-                    LocalHipStr::from(parts.statement),
-                  );
-                }
-              }
-            }
-            Ok(BindAction::Complete)
-          }
-          Err(diag) => Ok(BindAction::Error(diag)),
-        }
-      }
-      Ok(_) => Ok(BindAction::Error(Box::new(PgDiag::new(
+    if frame.tag != b'B' {
+      return Ok(BindAction::Error(Box::new(PgDiag::new(
         SQLSTATE_PROTOCOL_VIOLATION,
         "unexpected frontend message",
-      )))),
-      Err(err) => Ok(BindAction::Error(Box::new(err.diag()))),
+      ))));
+    }
+    let mut bind = BindMessage::default();
+    if let Err(err) = encode::decode_bind_into(&mut bind, frame.body) {
+      return Ok(BindAction::Error(Box::new(err.diag())));
+    }
+    if !pending_parse.is_empty() && pending_parse.contains(bind.statement) {
+      read_buf.clear();
+      read_buf.extend_from_slice(frame.body);
+      return Ok(BindAction::Fallback(frame.tag));
+    }
+    if let Err(diag) = portals.check_capacity(bind.portal) {
+      return Ok(BindAction::Error(diag));
+    }
+    let req = BindReq {
+      portal: bind.portal,
+      stmt: bind.statement,
+      param_format_li: &bind.param_format_li,
+      param_val_li: &bind.param_li,
+      result_format_li: &bind.result_format_li,
+    };
+    match session.bind(req).await {
+      Ok(()) => {
+        portals.set(bind.portal, bind.statement);
+        Ok(BindAction::Complete)
+      }
+      Err(diag) => Ok(BindAction::Error(diag)),
     }
   }
 
@@ -314,6 +292,43 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
 
   /// Parses and dispatches one frontend frame.
   async fn dispatch_frame_bytes(&mut self, tag: u8, payload: &[u8]) -> Result<Control> {
+    if self.mode.copy_in_extended().is_none() && !self.mode.skip_until_sync() {
+      match tag {
+        b'P' => {
+          let mut parse = ParseMessage::default();
+          if let Err(err) = encode::decode_parse_into(&mut parse, payload) {
+            return pinned(|| self.fail_frame(tag, err.diag())).await;
+          }
+          if let Control::Close = self.begin_pipeline().await? {
+            return Ok(Control::Close);
+          }
+          self.mode.enter_pipeline();
+          return self
+            .do_parse(parse.statement, parse.query, &parse.param_oid_li)
+            .await;
+        }
+        b'B' => {
+          let mut bind = BindMessage::default();
+          if let Err(err) = encode::decode_bind_into(&mut bind, payload) {
+            return pinned(|| self.fail_frame(tag, err.diag())).await;
+          }
+          if let Control::Close = self.begin_pipeline().await? {
+            return Ok(Control::Close);
+          }
+          self.mode.enter_pipeline();
+          return self
+            .do_bind(
+              bind.portal,
+              bind.statement,
+              &bind.param_format_li,
+              &bind.param_li,
+              &bind.result_format_li,
+            )
+            .await;
+        }
+        _ => {}
+      }
+    }
     let message = match encode::parse_fe_body(tag, payload, AuthKind::Password) {
       Ok(message) => message,
       Err(err) => return pinned(|| self.fail_frame(tag, err.diag())).await,

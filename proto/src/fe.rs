@@ -66,7 +66,7 @@ pub enum AuthKind {
 ///
 /// `param_oid_li` stores up to eight OIDs inline, so the usual
 /// statement carries no heap allocation.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ParseMessage<'a> {
   /// Prepared statement name, empty for the unnamed statement.
   pub statement: &'a str,
@@ -80,7 +80,7 @@ pub struct ParseMessage<'a> {
 ///
 /// Every list keeps a typical query inline: the format lists hold two entries
 /// and the parameter list eight entries without touching the allocator.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct BindMessage<'a> {
   /// Portal name, empty for the unnamed portal.
   pub portal: &'a str,
@@ -558,22 +558,41 @@ impl<'a> FeMessage<'a> {
   }
 }
 
+/// Decodes a `Parse` frame body directly into `dst`, reusing its inline or heap
+/// `SmallVec` capacity without boxing [`ParseBody::Full`].
+pub fn decode_parse_into<'a>(dst: &mut ParseMessage<'a>, body: &'a [u8]) -> Result<()> {
+  let mut r = Reader::new(body);
+  ParseMessage::decode_into_reader(dst, &mut r)
+}
+
+/// Decodes a `Bind` frame body directly into `dst`, reusing its inline or heap
+/// `SmallVec` capacities without boxing [`BindBody::Full`].
+pub fn decode_bind_into<'a>(dst: &mut BindMessage<'a>, body: &'a [u8]) -> Result<()> {
+  let mut r = Reader::new(body);
+  BindMessage::decode_into_reader(dst, &mut r)
+}
+
 impl<'a> ParseMessage<'a> {
   fn decode(r: &mut Reader<'a>) -> Result<Self> {
+    let mut msg = Self::default();
+    Self::decode_into_reader(&mut msg, r)?;
+    Ok(msg)
+  }
+
+  fn decode_into_reader(dst: &mut Self, r: &mut Reader<'a>) -> Result<()> {
     let statement = r.cstr()?;
     let query = r.cstr()?;
     let count = check_param_count(r.u16()?, "parameter count")?;
     // Each OID needs four bytes, so cap the reservation by the body remainder.
-    let mut param_oid_li = SmallVec::with_capacity(count.min(r.remaining() / 4));
+    dst.param_oid_li.clear();
+    dst.param_oid_li.reserve(count.min(r.remaining() / 4));
     for _ in 0..count {
-      param_oid_li.push(Oid::new(r.u32()?));
+      dst.param_oid_li.push(Oid::new(r.u32()?));
     }
     r.finish()?;
-    Ok(Self {
-      statement,
-      query,
-      param_oid_li,
-    })
+    dst.statement = statement;
+    dst.query = query;
+    Ok(())
   }
 
   fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
@@ -590,28 +609,31 @@ impl<'a> ParseMessage<'a> {
 
 impl<'a> BindMessage<'a> {
   fn decode(r: &mut Reader<'a>) -> Result<Self> {
+    let mut msg = Self::default();
+    Self::decode_into_reader(&mut msg, r)?;
+    Ok(msg)
+  }
+
+  fn decode_into_reader(dst: &mut Self, r: &mut Reader<'a>) -> Result<()> {
     let portal = r.cstr()?;
     let statement = r.cstr()?;
-    let param_format_li = decode_format_li(r)?;
+    decode_format_li_into(r, &mut dst.param_format_li)?;
     let count = check_param_count(r.u16()?, "parameter count")?;
     // Each value starts with a four byte length field.
-    let mut param_li = SmallVec::with_capacity(count.min(r.remaining() / 4));
+    dst.param_li.clear();
+    dst.param_li.reserve(count.min(r.remaining() / 4));
     for _ in 0..count {
       let value = match nullable_len(r.i32()?, "parameter length")? {
         Some(len) => Some(r.take(len)?),
         None => None,
       };
-      param_li.push(value);
+      dst.param_li.push(value);
     }
-    let result_format_li = decode_format_li(r)?;
+    decode_format_li_into(r, &mut dst.result_format_li)?;
     r.finish()?;
-    Ok(Self {
-      portal,
-      statement,
-      param_format_li,
-      param_li,
-      result_format_li,
-    })
+    dst.portal = portal;
+    dst.statement = statement;
+    Ok(())
   }
 
   fn encode(&self, out: &mut Vec<u8>) -> Result<()> {
@@ -722,14 +744,18 @@ impl<'a> SaslInitialResponse<'a> {
   }
 }
 
-fn decode_format_li<'a>(r: &mut Reader<'a>) -> Result<SmallVec<[FormatCode; FORMAT_INLINE]>> {
+fn decode_format_li_into<'a>(
+  r: &mut Reader<'a>,
+  format_li: &mut SmallVec<[FormatCode; FORMAT_INLINE]>,
+) -> Result<()> {
   let count = check_param_count(r.u16()?, "format count")?;
-  let mut format_li = SmallVec::with_capacity(count.min(r.remaining() / 2));
+  format_li.clear();
+  format_li.reserve(count.min(r.remaining() / 2));
   for _ in 0..count {
     let code = r.i16()?;
     format_li.push(FormatCode::from_i16(code).ok_or(ProtoError::BadValue("format code"))?);
   }
-  Ok(format_li)
+  Ok(())
 }
 
 fn encode_format_li(out: &mut Vec<u8>, format_li: &[FormatCode]) -> Result<()> {

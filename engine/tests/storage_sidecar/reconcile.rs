@@ -113,7 +113,7 @@ fn large_hnsw_flush_does_not_scan_the_whole_prefix() -> TestResult {
       "large_hnsw_emb",
     )?;
     let mut dummy_li = Vec::with_capacity(4_096);
-    let empty_adjacency = anydb_index::encode_adjacency(&[]);
+    let empty_adjacency = anydb_index::encode_node_layers(false, &[])?;
     for node in 100_000_u64..104_096 {
       let mut key = prefix.clone();
       key.push(b'a');

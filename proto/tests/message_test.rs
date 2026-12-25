@@ -10,7 +10,7 @@ use anydb_pg_proto::{
   ErrorResponse, ExecuteMessage, FeMessage, FeStartupPacket, FieldDescription, FormatCode,
   PROTOCOL_VERSION_3, ParseBody, ParseMessage, PasswordMessage, ProtoError, ProtocolVersion,
   SaslInitialResponse, SaslResponse, Severity, SqlState, StartupParamBuilder, StatementOrPortal,
-  TransactionStatus, md5_password,
+  TransactionStatus, decode_bind_into, decode_parse_into, md5_password,
 };
 
 fn fe_round_trip(message: FeMessage<'_>, auth: AuthKind) {
@@ -502,4 +502,90 @@ fn sasl_mechanism_list_rejects_empty_names() {
     Err(ProtoError::BadValue("SASL method"))
   ));
   assert!(out.is_empty());
+}
+
+#[test]
+fn borrowed_parse_and_bind_into_reuse_buffers_without_boxing() {
+  let mut raw_parse = Vec::new();
+  let oid_li = (1..=10).map(Oid::new).collect::<Vec<_>>();
+  FeMessage::Parse(
+    ParseMessage {
+      statement: "s_into",
+      query: "SELECT $1, $2, $3",
+      param_oid_li: oid_li.clone().into(),
+    }
+    .into(),
+  )
+  .encode(&mut raw_parse)
+  .unwrap();
+  let parse_body = &raw_parse[5..];
+
+  let mut parse = ParseMessage::default();
+  decode_parse_into(&mut parse, parse_body).unwrap();
+  assert_eq!(parse.statement, "s_into");
+  assert_eq!(parse.query, "SELECT $1, $2, $3");
+  assert_eq!(parse.param_oid_li.as_slice(), oid_li.as_slice());
+
+  // Re-decoding into the same ParseMessage reuses the heap OID allocation cleanly.
+  let ptr_after_warm = parse.param_oid_li.as_ptr();
+  let cap_after_warm = parse.param_oid_li.capacity();
+  let mut raw_parse_small = Vec::new();
+  FeMessage::Parse(
+    ParseMessage {
+      statement: "s_small",
+      query: "SELECT $1",
+      param_oid_li: vec![Oid::new(23)].into(),
+    }
+    .into(),
+  )
+  .encode(&mut raw_parse_small)
+  .unwrap();
+  decode_parse_into(&mut parse, &raw_parse_small[5..]).unwrap();
+  assert_eq!(parse.statement, "s_small");
+  assert_eq!(parse.param_oid_li.as_slice(), &[Oid::new(23)]);
+  assert_eq!(parse.param_oid_li.as_ptr(), ptr_after_warm);
+  assert_eq!(parse.param_oid_li.capacity(), cap_after_warm);
+
+  let mut raw_bind = Vec::new();
+  let val_li: Vec<Option<&[u8]>> = (0..10)
+    .map(|i| {
+      if i % 3 == 0 {
+        None
+      } else {
+        Some(b"val".as_slice())
+      }
+    })
+    .collect();
+  FeMessage::Bind(
+    BindMessage {
+      portal: "p_into",
+      statement: "s_into",
+      param_format_li: vec![FormatCode::Text, FormatCode::Binary, FormatCode::Text].into(),
+      param_li: val_li.clone().into(),
+      result_format_li: vec![FormatCode::Binary].into(),
+    }
+    .into(),
+  )
+  .encode(&mut raw_bind)
+  .unwrap();
+
+  let mut bind = BindMessage::default();
+  decode_bind_into(&mut bind, &raw_bind[5..]).unwrap();
+  assert_eq!(bind.portal, "p_into");
+  assert_eq!(bind.statement, "s_into");
+  assert_eq!(
+    bind.param_format_li.as_slice(),
+    &[FormatCode::Text, FormatCode::Binary, FormatCode::Text]
+  );
+  assert_eq!(bind.param_li.as_slice(), val_li.as_slice());
+  assert_eq!(bind.result_format_li.as_slice(), &[FormatCode::Binary]);
+
+  let fmt_ptr = bind.param_format_li.as_ptr();
+  let val_ptr = bind.param_li.as_ptr();
+  decode_bind_into(&mut bind, &raw_bind[5..]).unwrap();
+  assert_eq!(bind.param_format_li.as_ptr(), fmt_ptr);
+  assert_eq!(bind.param_li.as_ptr(), val_ptr);
+
+  assert!(decode_parse_into(&mut parse, b"unterminated").is_err());
+  assert!(decode_bind_into(&mut bind, b"p\0s\0").is_err());
 }

@@ -37,65 +37,85 @@ async fn send_row_tail(
   Ok(())
 }
 
-impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
+/// Tracks portal-to-statement bindings, keeping the unnamed portal out of the map.
+#[derive(Default)]
+pub(super) struct PortalTable {
+  named: HashMap<LocalHipStr<'static>, LocalHipStr<'static>>,
+  unnamed: Option<LocalHipStr<'static>>,
+}
+
+impl PortalTable {
   #[inline]
-  fn portal_stmt_name(&self, portal: &str) -> Option<&str> {
+  pub(super) fn stmt_name(&self, portal: &str) -> Option<&str> {
     if portal.is_empty() {
-      self.unnamed_portal_stmt.as_deref()
+      self.unnamed.as_deref()
     } else {
-      self.portal_stmt.get(portal).map(LocalHipStr::as_str)
+      self.named.get(portal).map(LocalHipStr::as_str)
     }
   }
 
   #[inline]
-  fn set_portal_stmt(&mut self, portal: &str, stmt: &str) {
+  pub(super) fn set(&mut self, portal: &str, stmt: &str) {
     if portal.is_empty() {
-      self.unnamed_portal_stmt = Some(LocalHipStr::from(stmt));
+      self.unnamed = Some(LocalHipStr::from(stmt));
       return;
     }
-    match self.portal_stmt.get_mut(portal) {
+    match self.named.get_mut(portal) {
       Some(bound) => *bound = LocalHipStr::from(stmt),
       None => {
         self
-          .portal_stmt
+          .named
           .insert(LocalHipStr::from(portal), LocalHipStr::from(stmt));
       }
     }
   }
 
   #[inline]
-  fn has_portal_slot(&self, portal: &str) -> bool {
-    if portal.is_empty() {
-      self.unnamed_portal_stmt.is_some()
+  pub(super) fn check_capacity(&self, portal: &str) -> PgResult<()> {
+    let has_slot = if portal.is_empty() {
+      self.unnamed.is_some()
     } else {
-      self.portal_stmt.contains_key(portal)
+      self.named.contains_key(portal)
+    };
+    let active_cnt = self.named.len() + usize::from(self.unnamed.is_some());
+    if active_cnt >= PORTAL_LIMIT && !has_slot {
+      return Err(Box::new(PgDiag::new(
+        "54000",
+        "too many portals in this session",
+      )));
     }
+    Ok(())
   }
 
   #[inline]
-  fn active_portal_cnt(&self) -> usize {
-    self.portal_stmt.len() + usize::from(self.unnamed_portal_stmt.is_some())
-  }
-
-  #[inline]
-  fn remove_portal_stmt(&mut self, portal: &str) {
+  fn remove(&mut self, portal: &str) {
     if portal.is_empty() {
-      self.unnamed_portal_stmt = None;
+      self.unnamed = None;
     } else {
-      self.portal_stmt.remove(portal);
+      self.named.remove(portal);
     }
   }
 
   #[inline]
-  fn remove_stmt_portals(&mut self, stmt: &str) {
-    if self.unnamed_portal_stmt.as_deref() == Some(stmt) {
-      self.unnamed_portal_stmt = None;
+  fn remove_stmt(&mut self, stmt: &str) {
+    if self.unnamed.as_deref() == Some(stmt) {
+      self.unnamed = None;
     }
-    if !self.portal_stmt.is_empty() {
-      self.portal_stmt.retain(|_, bound| bound.as_str() != stmt);
+    if !self.named.is_empty() {
+      self.named.retain(|_, bound| bound.as_str() != stmt);
     }
   }
 
+  #[inline]
+  fn clear(&mut self) {
+    self.unnamed = None;
+    if !self.named.is_empty() {
+      self.named.clear();
+    }
+  }
+}
+
+impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// Opens the implicit transaction of a new extended-query pipeline.
   ///
   /// PostgreSQL wraps one extended-query series ending in `Sync` in a single
@@ -268,9 +288,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     }
     // Reject an over-limit portal before the executor inserts it, so the
     // reported error leaves no half-bound portal behind.
-    if self.active_portal_cnt() >= PORTAL_LIMIT && !self.has_portal_slot(portal) {
-      let diag = PgDiag::new("54000", "too many portals in this session");
-      return pinned(|| self.pipeline_error(Box::new(diag))).await;
+    if let Err(diag) = self.portals.check_capacity(portal) {
+      return pinned(|| self.pipeline_error(diag)).await;
     }
     let req = BindReq {
       portal,
@@ -281,7 +300,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     };
     match self.session.bind(req).await {
       Ok(()) => {
-        self.set_portal_stmt(portal, stmt);
+        self.portals.set(portal, stmt);
         encode::send_be(&mut self.conn, &BeMessage::BindComplete)?;
         Ok(Control::Continue)
       }
@@ -354,7 +373,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   /// extended-query flow valid for drivers that bind before describing.
   pub(super) fn show_key_for(&self, name: &str, portal: bool) -> Option<String> {
     let stmt = if portal {
-      self.portal_stmt_name(name)?
+      self.portals.stmt_name(name)?
     } else {
       name
     };
@@ -369,7 +388,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     }
     if !self.pending_parse.is_empty()
       && let Some(stmt) = self
-        .portal_stmt_name(portal)
+        .portals
+        .stmt_name(portal)
         .filter(|stmt| self.pending_parse.contains(*stmt))
         .map(LocalHipStr::from)
     {
@@ -383,7 +403,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let abort = self.cancel.token.clone();
     // Single portal+prepared lookup reusing flags precomputed at `Parse`.
     let (maybe_guc, set_local) = self
-      .portal_stmt_name(portal)
+      .portals
+      .stmt_name(portal)
       .and_then(|stmt| self.prep.get(stmt))
       .map_or((false, false), |entry| {
         (entry.syncs_guc, entry.is_set_local)
@@ -543,11 +564,11 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     let result = match target {
       StatementOrPortal::Statement => {
         self.prep.remove(name);
-        self.remove_stmt_portals(name);
+        self.portals.remove_stmt(name);
         self.session.close_stmt(name).await
       }
       StatementOrPortal::Portal => {
-        self.remove_portal_stmt(name);
+        self.portals.remove(name);
         self.session.close_portal(name).await
       }
     };
@@ -573,11 +594,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     }
     self.sync_txn();
     if self.txn == TransactionStatus::Idle {
-      self.unnamed_portal_stmt = None;
-      if !self.portal_stmt.is_empty() {
-        // Named portals end with their transaction, so the binding hints go too.
-        self.portal_stmt.clear();
-      }
+      // Named portals end with their transaction, so the binding hints go too.
+      self.portals.clear();
     }
     encode::send_ready(&mut self.conn, self.txn)?;
     Ok(Control::StopBatch)

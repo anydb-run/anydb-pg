@@ -10,8 +10,9 @@ use std::borrow::Cow;
 use anydb_base::PgDiag;
 use anydb_pg_net::{Conn, Frame};
 use anydb_pg_proto::{
-  AuthKind, BeMessage, CopyOutStart, CopyResponse, DataRowFieldList, ErrorResponse, ExecOutput,
-  FeMessage, FieldDescription, Severity, SqlState, TransactionStatus,
+  AuthKind, BeMessage, BindMessage, CopyOutStart, CopyResponse, DataRowFieldList, ErrorResponse,
+  ExecOutput, FeMessage, FieldDescription, ParseMessage, Severity, SqlState, TransactionStatus,
+  decode_bind_into as proto_decode_bind_into, decode_parse_into as proto_decode_parse_into,
 };
 
 use crate::error::Result;
@@ -36,6 +37,18 @@ fn copy_frame_into(frame: Option<Frame<'_>>, dst: &mut Vec<u8>) -> Option<u8> {
 #[inline]
 pub fn parse_fe_body<'a>(tag: u8, body: &'a [u8], auth: AuthKind) -> Result<FeMessage<'a>> {
   Ok(FeMessage::parse_body(tag, body, auth)?)
+}
+
+/// Decodes one `Parse` body into a caller-reused [`ParseMessage`] buffer.
+#[inline]
+pub fn decode_parse_into<'a>(dst: &mut ParseMessage<'a>, body: &'a [u8]) -> Result<()> {
+  Ok(proto_decode_parse_into(dst, body)?)
+}
+
+/// Decodes one `Bind` body into a caller-reused [`BindMessage`] buffer.
+#[inline]
+pub fn decode_bind_into<'a>(dst: &mut BindMessage<'a>, body: &'a [u8]) -> Result<()> {
+  Ok(proto_decode_bind_into(dst, body)?)
 }
 
 /// Queues one backend message straight into the pooled write block.

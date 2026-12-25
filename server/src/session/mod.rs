@@ -19,9 +19,10 @@ use anydb_pg_err::{
 };
 use anydb_pg_net::{Conn, IdleState};
 use anydb_pg_proto::{
-  AuthKind, BeMessage, BindReq, CopyResponse, DataRowFieldList, ExecOutput, FeMessage,
-  FieldDescription, FormatCode, PROTOCOL_VERSION_3, ReplFrame, ReplHandlerSpi, ReplOutcome,
-  ReplStreamSpi, Severity, SqlSessionSpi, StatementOrPortal, TransactionStatus,
+  AuthKind, BeMessage, BindMessage, BindReq, CopyResponse, DataRowFieldList, ExecOutput, FeMessage,
+  FieldDescription, FormatCode, PROTOCOL_VERSION_3, ParseMessage, PgResult, ReplFrame,
+  ReplHandlerSpi, ReplOutcome, ReplStreamSpi, Severity, SqlSessionSpi, StatementOrPortal,
+  TransactionStatus,
 };
 use anydb_spi_net::{IdleParkReq as SpiIdleParkReq, IdleTls as SpiIdleTls};
 use anydb_spi_tenant::SessionIdentity;
@@ -83,10 +84,8 @@ pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
   prep: PrepTable,
   /// Restored statements the executor has not parsed again yet.
   pending_parse: HashSet<LocalHipStr<'static>>,
-  /// Portal-to-statement bindings for named portals.
-  portal_stmt: HashMap<LocalHipStr<'static>, LocalHipStr<'static>>,
-  /// Statement bound to the unnamed portal `""`, avoiding hash lookups on hot paths.
-  unnamed_portal_stmt: Option<LocalHipStr<'static>>,
+  /// Active portal-to-statement bindings for `Describe` and `Execute`.
+  portals: extended::PortalTable,
   /// Current transaction state.
   txn: TransactionStatus,
   /// Front-end protocol mode.
@@ -223,8 +222,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       guc,
       prep,
       pending_parse,
-      portal_stmt: HashMap::default(),
-      unnamed_portal_stmt: None,
+      portals: extended::PortalTable::default(),
       txn: TransactionStatus::Idle,
       mode: WireMode::Idle,
       last_activity: Instant::now(),
