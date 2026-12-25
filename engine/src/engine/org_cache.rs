@@ -13,12 +13,11 @@ use std::rc::Rc;
 
 use anydb_base::{BoundedLru, DatabaseId, OrgId, RoleId};
 use anydb_catalog::DatabaseMeta;
-use anydb_spi_kv::KvStore;
 use hio_ctrl::SingleFlight;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashSet};
 
-use super::{EngineCtx, OrgSnapshot, TableAclGrant, normalize_db_name};
+use super::{OrgSnapshot, TableAclGrant, normalize_db_name};
 
 /// Default maximum entry count retained in one worker core's `org_cache`.
 pub const DEFAULT_ORG_CACHE_ENTRY_CAP: usize = 16_384;
@@ -595,13 +594,6 @@ impl OrgAuthCache {
     *epoch = epoch.saturating_add(1);
   }
 
-  /// Replaces cache limits after clearing all entries for a regression test.
-  pub(crate) fn replace_limits_for_test(&mut self, max_entry_cnt: usize, max_byte_cnt: usize) {
-    self.clear_all();
-    self.max_entry_cnt = max_entry_cnt;
-    self.max_byte_cnt = max_byte_cnt;
-  }
-
   /// Inserts one entry while enforcing both `max_entry_cnt` and `max_byte_cnt`.
   ///
   /// Returns whether the entry is resident after the insert attempt.
@@ -662,28 +654,5 @@ impl OrgAuthCache {
         self.pg_name_index.remove(&name_key);
       }
     }
-  }
-}
-
-impl<B: KvStore + Clone + 'static> EngineCtx<B> {
-  /// Overrides the org auth cache limits for integration tests.
-  #[doc(hidden)]
-  pub fn set_org_cache_limits_for_test(&self, max_entry_cnt: usize, max_byte_cnt: usize) {
-    self
-      .inval
-      .org_cache
-      .borrow_mut()
-      .replace_limits_for_test(max_entry_cnt, max_byte_cnt);
-  }
-
-  /// Reports whether one scoped role snapshot is resident in the org cache.
-  #[doc(hidden)]
-  pub fn has_pg_role_snapshot_for_test(&self, org_id: OrgId, role_id: RoleId) -> bool {
-    self
-      .inval
-      .org_cache
-      .borrow()
-      .get_pg_role_snapshot(org_id, role_id)
-      .is_some()
   }
 }

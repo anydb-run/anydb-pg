@@ -92,6 +92,7 @@ use hipstr::LocalHipStr;
 pub(crate) use id::{NodeCoreSlot, PgDdlExecutor};
 use ihash::{HashMap, HashSet, hash64};
 pub use invalidation::{RuntimeInvalidation, UserRevoke};
+pub(crate) use org_cache::{DEFAULT_ORG_CACHE_BYTE_CAP, DEFAULT_ORG_CACHE_ENTRY_CAP};
 pub use plane::MetadataCacheStats;
 pub(crate) use plane::{LOCAL_USAGE_BATCH_RING_CAP, LOCAL_USAGE_FLUSH_INTERVAL_MS, LocalUsageTx};
 pub use provision::{PgDbInstall, PgProvision};
@@ -579,8 +580,6 @@ pub struct EngineCtx<B: KvStore> {
   pub(crate) parallel: RefCell<Option<Rc<ParallelClient>>>,
   /// Monotonic generation of subscription reconciliation scheduled on this core.
   pub(crate) sub_reconcile_gen: Rc<Cell<u64>>,
-  /// Reads and clears the backend core's accumulated read-row counter.
-  pub(crate) read_row_take_fn: fn(&B) -> u64,
 }
 
 /// Full 32-bit compute-node ID. The PID encoder applies the wire mask.

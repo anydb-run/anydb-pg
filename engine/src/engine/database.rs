@@ -104,8 +104,10 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       )
       .await?;
     }
+    let tenant_id = TenantId::new(org_id.get())
+      .ok_or_else(|| Error::Runtime(Box::new(String::from("zero tenant id"))))?;
+    self.sync_database_ext_row(tenant_id, &meta).await?;
     let db_id = meta.db_id;
-    let _ = self.sync_database_ext_row(org_id, &meta).await;
     self
       .catalog
       .dir
@@ -190,7 +192,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     // delivered later must observe the new generation as newer instead of
     // briefly evicting the fresh database.
     self.record_db_created(org_id, meta.db_id, create_ts);
-    let _ = self.sync_database_ext_row(org_id, &meta).await;
+    self.sync_database_ext_row(tenant_id, &meta).await?;
     let public_schema = SchemaMeta {
       schema_id: DEFAULT_SCHEMA_ID,
       db_id: meta.db_id,
@@ -255,12 +257,12 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         budget,
       )
       .await?;
+    self.sync_database_ext_row(tenant_id, &updated).await?;
     {
       let mut dir = self.catalog.dir.borrow_mut();
       dir.rename_database(org_id, updated.clone());
       dir.clear_org_dbs_loaded(org_id);
     }
-    let _ = self.sync_database_ext_row(org_id, &updated).await;
     self.invalidate_pg_db_cache(org_id, db_id);
     self.catalog.sysview_snap_cache.evict_org(org_id);
     let _ = self.bump_catalog_epoch(org_id, db_id, None);
@@ -270,12 +272,9 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   /// Persists the R14 `anydb.database_ext` (table 22) row for `meta`.
   pub(crate) async fn sync_database_ext_row(
     &self,
-    org_id: OrgId,
+    tenant_id: TenantId,
     meta: &DatabaseMeta,
   ) -> Result<()> {
-    let Some(tenant_id) = TenantId::new(org_id.get()) else {
-      return Ok(());
-    };
     let mut txn = self
       .rel_catalog()
       .begin(
@@ -288,7 +287,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       .map_err(|err| Error::Runtime(Box::new(err.to_string())))?;
     let row = DatabaseExtRow {
       database_id: meta.db_id.get(),
-      tenant_id: org_id.get(),
+      tenant_id: tenant_id.get(),
       owner_id: meta.owner_role_id.get(),
       collation: meta.collate.to_string(),
       ctype: meta.ctype.to_string(),

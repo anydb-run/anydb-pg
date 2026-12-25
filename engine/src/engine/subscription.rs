@@ -1,6 +1,6 @@
 //! Distributed inbound subscription ownership and lifecycle coordination.
 
-use core::{any::Any, cell::Cell};
+use core::cell::Cell;
 use std::{rc::Rc, time::Instant};
 
 use anydb_autoid::{KvAutoIdStore, SysIdAllocator};
@@ -585,39 +585,6 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         source.abort();
       }
     }
-  }
-
-  /// Seeds a stale weak engine registration under `new`'s key (test hook).
-  #[doc(hidden)]
-  pub fn seed_stale_subscription_engine_for_test(old: &Rc<Self>, new: &Rc<Self>) {
-    let key = engine_key_of(new.as_ref());
-    let old_any: Rc<dyn Any> = old.clone();
-    let old_weak = Rc::downgrade(&old_any);
-    SUB_ENGINE_REG.with(|reg| {
-      reg.borrow_mut().insert(
-        key,
-        EngineRegistration {
-          weak: old_weak,
-          auth_li: HashMap::default(),
-        },
-      );
-    });
-  }
-
-  /// Registers `engine_rc` in the per-core subscription registry (test hook).
-  #[doc(hidden)]
-  pub fn register_subscription_engine_for_test(engine_rc: &Rc<Self>, auth: &SessionIdentity) {
-    register_engine_rc(engine_rc, auth);
-  }
-
-  /// Looks up the subscription engine and auth registered for this core (test hook).
-  #[doc(hidden)]
-  pub fn lookup_subscription_engine_for_test(
-    &self,
-    org_id: OrgId,
-    db_id: DatabaseId,
-  ) -> EngineLookup<B> {
-    lookup_engine_rc(engine_key_of(self), org_id, db_id)
   }
 }
 

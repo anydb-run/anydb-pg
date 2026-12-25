@@ -261,7 +261,10 @@ pub(super) async fn exec_alter_database<B: KvStore + Clone + 'static>(
     .update_database(org_id, &db_meta, org_policy, budget)
     .await
     .map_err(|err| engine_diag(err.into()))?;
-  let _ = engine.sync_database_ext_row(org_id, &db_meta).await;
+  engine
+    .sync_database_ext_row(auth.tenant_id, &db_meta)
+    .await
+    .map_err(engine_diag)?;
   engine
     .catalog
     .dir

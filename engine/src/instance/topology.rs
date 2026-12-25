@@ -683,8 +683,7 @@ fn failure_priority(role: CoreRole, err: &str) -> u8 {
 }
 
 /// One core boot record paired with its execution outcome.
-#[doc(hidden)]
-pub type CoreBootOutcome = (CoreBoot, CoreResult<(), String>);
+type CoreBootOutcome = (CoreBoot, CoreResult<(), String>);
 
 fn pick_root_failure(result: Vec<CoreBootOutcome>) -> (Vec<CoreBoot>, Option<String>) {
   let mut boot_li = Vec::with_capacity(result.len());
@@ -705,10 +704,4 @@ fn pick_root_failure(result: Vec<CoreBootOutcome>) -> (Vec<CoreBoot>, Option<Str
     }
   }
   (boot_li, failure.map(|(_, err)| err))
-}
-
-/// Hidden test helper exposing root-cause failure selection to integration tests.
-#[doc(hidden)]
-pub fn pick_root_failure_for_test(result: Vec<CoreBootOutcome>) -> (Vec<CoreBoot>, Option<String>) {
-  pick_root_failure(result)
 }

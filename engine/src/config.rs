@@ -7,7 +7,10 @@ use anydb_autoid::AutoIdCfg;
 use anydb_base::TimeoutCeiling;
 use hio_conn::TlsMode;
 
-use crate::error::{Error, Result};
+use crate::{
+  engine::{DEFAULT_ORG_CACHE_BYTE_CAP, DEFAULT_ORG_CACHE_ENTRY_CAP},
+  error::{Error, Result},
+};
 
 /// Default shared keyspace prefix.
 pub const DEFAULT_KEYSPACE: &str = "anydb";
@@ -282,6 +285,10 @@ pub struct AnyDbConfig {
   pub usage_flush_interval_ms: u64,
   /// Hourly usage retention in days.
   pub usage_hourly_retention_day: u32,
+  /// Maximum resident entries retained in one worker core's org auth cache.
+  pub org_cache_max_entry_cnt: usize,
+  /// Maximum estimated byte footprint retained in one worker core's org auth cache.
+  pub org_cache_max_byte_cnt: usize,
 }
 
 impl Default for AnyDbConfig {
@@ -317,6 +324,8 @@ impl Default for AnyDbConfig {
       tls_listen: None,
       usage_flush_interval_ms: DEFAULT_USAGE_FLUSH_MS,
       usage_hourly_retention_day: DEFAULT_USAGE_HOURLY_RETENTION_DAY,
+      org_cache_max_entry_cnt: DEFAULT_ORG_CACHE_ENTRY_CAP,
+      org_cache_max_byte_cnt: DEFAULT_ORG_CACHE_BYTE_CAP,
     }
   }
 }

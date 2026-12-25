@@ -12,6 +12,7 @@ use anydb_spi_type::{DatabaseId as AnydbSpiTypeDatabaseId, EngineId, PrincipalId
 
 use super::{prelude::*, storage::drop_table_storage};
 use crate::{
+  auth::SYSTEM_PRINCIPAL_ID,
   cluster::node_id_of_pid,
   engine,
   engine::{temp_schema_id, temp_schema_name},
@@ -118,11 +119,6 @@ pub(crate) async fn sweep_stale_temp_tables<B: KvStore + Clone + 'static>(
   Ok(())
 }
 
-const CLEANUP_PRINCIPAL_ID: PrincipalId = match PrincipalId::new(1) {
-  Some(id) => id,
-  None => unreachable!(),
-};
-
 /// Internal identity used to reclaim objects no live session owns any more.
 fn cleanup_identity(org_id: OrgId, db_id: DatabaseId, role_id: RoleId) -> SessionIdentity {
   SessionIdentity {
@@ -131,7 +127,7 @@ fn cleanup_identity(org_id: OrgId, db_id: DatabaseId, role_id: RoleId) -> Sessio
     tenant_name: Box::from(""),
     db_id: AnydbSpiTypeDatabaseId::new(db_id.get()),
     db_name: Box::from(""),
-    principal_id: PrincipalId::new(role_id.get()).unwrap_or(CLEANUP_PRINCIPAL_ID),
+    principal_id: PrincipalId::new(role_id.get()).unwrap_or(SYSTEM_PRINCIPAL_ID),
     principal_name: Box::from(""),
     is_superuser: true,
     is_system: true,

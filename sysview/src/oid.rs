@@ -98,12 +98,6 @@ impl DerivedOidMap {
   pub fn rule(&self, view_id: u32) -> Option<u32> {
     self.rule.get(&view_id).copied()
   }
-
-  /// Returns the cached derived-OID map for cache identity tests.
-  #[doc(hidden)]
-  pub fn cached_oid_map_for_test<S: MetaSource>(ctx: &SysContext, source: &S) -> Rc<DerivedOidMap> {
-    cached_oid_map(ctx, source)
-  }
 }
 
 /// Builds the derived-OID table of every entity the session can see.

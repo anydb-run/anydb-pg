@@ -3,6 +3,7 @@
 //! [`PgOrgAuth`] binds one [`TenantPlane`] to the PostgreSQL database
 //! namespace of one worker core.
 
+use core::num::NonZeroU64;
 use std::{
   rc::Rc,
   time::{Duration, Instant},
@@ -605,10 +606,8 @@ fn role_cap_from_conn_limit(conn_limit: i32) -> Option<u32> {
   }
 }
 
-const FALLBACK_PRINCIPAL_ID: PrincipalId = match PrincipalId::new(1) {
-  Some(id) => id,
-  None => unreachable!(),
-};
+/// Default fallback principal identifier (`1`) for system and internal sessions.
+pub(crate) const SYSTEM_PRINCIPAL_ID: PrincipalId = PrincipalId::from_nonzero(NonZeroU64::MIN);
 
 /// Builds the shared identity of one catalog role.
 #[must_use]
@@ -618,7 +617,7 @@ pub fn session_identity(
   role: &PgRoleRecord,
 ) -> SessionIdentity {
   let tenant_id = TenantId::new(tenant.tenant_id).unwrap_or(TenantId::ROOT);
-  let principal_id = PrincipalId::new(role.role_id.get()).unwrap_or(FALLBACK_PRINCIPAL_ID);
+  let principal_id = PrincipalId::new(role.role_id.get()).unwrap_or(SYSTEM_PRINCIPAL_ID);
   let ceiling_ms =
     if role.timeout_ceiling.statement_ms != 0 && role.timeout_ceiling.statement_ms != u64::MAX {
       role.timeout_ceiling.statement_ms

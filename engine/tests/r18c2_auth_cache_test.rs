@@ -26,9 +26,8 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 
 type TestSetup = (Rc<EngineCtx<ProbeStore>>, Rc<ProbeMetric>, ScopedMemKvStore);
 
-fn setup() -> Result<TestSetup, Box<dyn error::Error>> {
+fn setup_with(cfg: AnyDbConfig) -> Result<TestSetup, Box<dyn error::Error>> {
   let cluster = MockKvCluster::new();
-  let cfg = AnyDbConfig::default();
   let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
   let raw_store = cluster.scoped(keyspace.clone());
   let (client, metric) = ProbeStore::new(raw_store.clone());
@@ -36,6 +35,10 @@ fn setup() -> Result<TestSetup, Box<dyn error::Error>> {
     client, keyspace, &cfg,
   )?);
   Ok((engine, metric, raw_store))
+}
+
+fn setup() -> Result<TestSetup, Box<dyn error::Error>> {
+  setup_with(AnyDbConfig::default())
 }
 
 async fn set_frozen(
@@ -374,36 +377,47 @@ fn different_roles_of_same_org_do_not_block_cold_role_snapshot_load() -> TestRes
 fn over_budget_role_snapshot_insert_is_rejected_but_session_access_succeeds() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let (engine, _metric, _raw) = setup()?;
-    let (org, db, alice) = engine
-      .seed(
-        "role_budget_org",
-        "role_budget_db",
-        "alice",
-        TimeoutCeiling::default(),
-      )
-      .await?;
-    let alice_id = session_identity(&org, &db, &alice);
+    for (tag, cfg) in [
+      (
+        "zero_entries",
+        AnyDbConfig {
+          org_cache_max_entry_cnt: 0,
+          ..AnyDbConfig::default()
+        },
+      ),
+      (
+        "tiny_bytes",
+        AnyDbConfig {
+          org_cache_max_byte_cnt: 1,
+          ..AnyDbConfig::default()
+        },
+      ),
+    ] {
+      let (engine, metric, _raw) = setup_with(cfg)?;
+      let (org, db, alice) = engine
+        .seed(
+          &format!("role_budget_{tag}"),
+          "role_budget_db",
+          "alice",
+          TimeoutCeiling::default(),
+        )
+        .await?;
+      let alice_id = session_identity(&org, &db, &alice);
 
-    engine.set_org_cache_limits_for_test(0, usize::MAX);
-    engine
-      .validate_session_access(&alice_id, false, TimeoutBudget::empty())
-      .await
-      .map_err(|diag| diag.message.to_string())?;
-    assert!(
-      !engine.has_pg_role_snapshot_for_test(OrgId::new(org.tenant_id), alice.role_id),
-      "a zero-entry cache must not report an installed snapshot"
-    );
-
-    engine.set_org_cache_limits_for_test(usize::MAX, 1);
-    engine
-      .validate_session_access(&alice_id, false, TimeoutBudget::empty())
-      .await
-      .map_err(|diag| diag.message.to_string())?;
-    assert!(
-      !engine.has_pg_role_snapshot_for_test(OrgId::new(org.tenant_id), alice.role_id),
-      "an over-budget snapshot must not be reported as installed"
-    );
+      engine
+        .validate_session_access(&alice_id, false, TimeoutBudget::empty())
+        .await
+        .map_err(|diag| diag.message.to_string())?;
+      metric.reset();
+      engine
+        .validate_session_access(&alice_id, false, TimeoutBudget::empty())
+        .await
+        .map_err(|diag| diag.message.to_string())?;
+      assert!(
+        metric.get_req_cnt.get() > 0 || metric.scan_req_cnt.get() > 0,
+        "{tag}: uncached role snapshot must re-read storage while still succeeding"
+      );
+    }
     Ok(())
   }))
 }

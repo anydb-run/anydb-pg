@@ -163,14 +163,6 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     }
   }
 
-  /// Reads and clears the backend core's raw read counters.
-  ///
-  /// Backends without a concrete counter hook report zero read bytes.
-  #[inline]
-  pub(crate) fn take_read_usage(&self) -> (u64, u64) {
-    ((self.read_row_take_fn)(&self.backend), 0)
-  }
-
   /// Swaps out and attempts one non-blocking batch send to the Infra core.
   pub fn flush_local_usage(&self) {
     self.flush_local_meta_usage();

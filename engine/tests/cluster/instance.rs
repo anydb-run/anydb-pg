@@ -506,3 +506,42 @@ fn full_worker_ring_degrades_to_a_full_invalidation() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn n_plus_one_topology_reports_sql_boot_root_cause_over_infra_symptom() -> TestResult {
+  use anydb_mock_kv::spi::ScopedMemKvStore;
+  use anydb_pg_engine::{TopologyRuntime, cdc_feed::BackgroundCdcFeed, run_topology_with_boot};
+  use anydb_plugin_core::PluginSet;
+
+  let (_close, stop) = mpmc::null_async();
+  let (_src_tx, src_rx) = mpmc::bounded_async::<CatalogInvalidation>(4);
+  let cfg = AnyDbConfig {
+    worker_core_cnt: 1,
+    ..AnyDbConfig::default()
+  };
+  let plugin_set = PluginSet::new();
+  let rt = TopologyRuntime {
+    plugin_set: &plugin_set,
+    boot: |cfg, core| async move {
+      if core == 1 {
+        return Err(Error::Config(Box::new(String::from(
+          "sql core 1 root boot error",
+        ))));
+      }
+      support::mock_engine(&cfg)
+    },
+  };
+  let err = run_topology_with_boot::<ScopedMemKvStore, BackgroundCdcFeed, _, _, _, _>(
+    cfg,
+    rt,
+    &stop,
+    &src_rx,
+    |_worker, _engine, _rx| async { Ok(()) },
+  )
+  .expect_err("SQL core boot failure must abort topology boot");
+  assert!(
+    err.to_string().contains("sql core 1 root boot error"),
+    "expected SQL core root cause instead of Infra symptom, got: {err}"
+  );
+  Ok(())
+}

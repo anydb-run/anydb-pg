@@ -75,17 +75,6 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     );
   }
 
-  /// Records online index backfill bytes for integration tests.
-  #[doc(hidden)]
-  pub fn record_index_backfill_usage_for_test(
-    &self,
-    auth: &SessionIdentity,
-    commit_ts: u64,
-    byte_cnt: u64,
-  ) {
-    self.record_index_backfill_storage_usage(auth, commit_ts, byte_cnt);
-  }
-
   /// Emits one database-level storage delta for the encoded entry bytes of a
   /// B-tree index after its build or drop has committed.
   pub(crate) async fn adjust_table_index_storage_usage(

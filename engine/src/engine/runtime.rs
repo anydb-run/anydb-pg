@@ -604,7 +604,10 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       inv_overflow: Cell::new(false),
       db_state: RefCell::new(HashMap::default()),
       idle_db: RefCell::new(IdleDbTracker::new(IDLE_DB_CACHE_CAP)),
-      org_cache: RefCell::new(org_cache::OrgAuthCache::default()),
+      org_cache: RefCell::new(org_cache::OrgAuthCache::new(
+        cfg.org_cache_max_entry_cnt,
+        cfg.org_cache_max_byte_cnt,
+      )),
       org_interest: RefCell::new(org_interest::OrgInterestState::default()),
     };
     Ok(Self {
@@ -621,7 +624,6 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       plugin,
       parallel: RefCell::new(None),
       sub_reconcile_gen: Rc::new(Cell::new(0)),
-      read_row_take_fn: |_| 0,
     })
   }
 

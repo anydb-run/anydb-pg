@@ -7,7 +7,7 @@ use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
 use anydb_spi_tenant::{Error as SpiError, Result as SpiResult, TenantDestroySpi};
 use anydb_spi_type::{
-  DatabaseId as AnydbSpiTypeDatabaseId, DeadlineMs, EngineId, PrincipalId, SchemaId, TenantId,
+  DatabaseId as AnydbSpiTypeDatabaseId, DeadlineMs, EngineId, SchemaId, TenantId,
 };
 use anydb_usage::{HOUR_MS, UsageCtx, UsageTarget};
 
@@ -15,6 +15,7 @@ use super::{
   active_db_session_cnt, drain_db_session_li, require_superuser, terminate_db_session_li,
 };
 use crate::{
+  auth::SYSTEM_PRINCIPAL_ID,
   database_ext::{DatabaseExtRow, DatabaseExtRowKey},
   engine::ObjAclKind,
   sql::ddl::{context::node_id_part_li, prelude::*, storage::drop_one_table_in_no_gc},
@@ -22,10 +23,6 @@ use crate::{
 
 /// Maximum root table trees physically dropped by one retirement cleanup call.
 const DB_RETIRE_TABLE_BATCH: usize = 8;
-const RETIRE_PRINCIPAL_ID: PrincipalId = match PrincipalId::new(1) {
-  Some(id) => id,
-  None => unreachable!(),
-};
 
 /// Static-dispatch PostgreSQL implementation of [`TenantDestroySpi`].
 pub struct PgTenantDestroy<'a, B: KvStore + Clone + 'static> {
@@ -355,7 +352,7 @@ fn retire_session_identity(org_id: OrgId) -> SessionIdentity {
     tenant_name: Box::from(""),
     db_id: AnydbSpiTypeDatabaseId::new(0),
     db_name: Box::from(""),
-    principal_id: RETIRE_PRINCIPAL_ID,
+    principal_id: SYSTEM_PRINCIPAL_ID,
     principal_name: Box::from(""),
     is_superuser: true,
     is_system: true,

@@ -265,15 +265,16 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     self.usage.auto_id_fetch_cnt
   }
 
-  /// Records the current statement's read rows and bytes together at the
-  /// statement hour, then folds metadata every 64 statements.
+  /// Records the current statement's read rows together at the statement hour,
+  /// then folds metadata every 64 statements.
   pub(super) fn note_statement_done(&mut self) {
     if !self.engine.has_usage_output() {
-      let _ = self.engine.take_read_usage();
+      self.usage.pending_read_rows = 0;
       return;
     }
-    let (rows, read_byte) = self.engine.take_read_usage();
-    if rows > 0 || read_byte > 0 {
+    let rows = self.usage.pending_read_rows;
+    self.usage.pending_read_rows = 0;
+    if rows > 0 {
       let hour = now_ms() / HOUR_MS;
       let user = UserId::new(self.identity.auth.principal_id.get());
       self.engine.record_local_usage_delta(
@@ -281,7 +282,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         DatabaseId::new(self.identity.auth.db_id.get()),
         user,
         hour,
-        RawUsageDelta::new(rows, 0, 0).with_io_byte(read_byte, 0),
+        RawUsageDelta::new(rows, 0, 0),
       );
     }
     self.usage.stmt_since_flush = self.usage.stmt_since_flush.saturating_add(1);
@@ -413,15 +414,13 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     if !self.engine.has_usage_output() {
       self.usage.pending_read_rows = 0;
       self.usage.stmt_since_flush = 0;
-      let _ = self.engine.take_read_usage();
       self.engine.flush_local_meta_usage();
       return;
     }
-    let (new_rows, read_byte) = self.engine.take_read_usage();
-    let rows = self.usage.pending_read_rows.saturating_add(new_rows);
+    let rows = self.usage.pending_read_rows;
     self.usage.pending_read_rows = 0;
     self.usage.stmt_since_flush = 0;
-    if rows > 0 || read_byte > 0 {
+    if rows > 0 {
       let hour = now_ms() / HOUR_MS;
       let user = UserId::new(self.identity.auth.principal_id.get());
       self.engine.record_local_usage_delta(
@@ -429,24 +428,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         DatabaseId::new(self.identity.auth.db_id.get()),
         user,
         hour,
-        RawUsageDelta::new(rows, 0, 0).with_io_byte(read_byte, 0),
+        RawUsageDelta::new(rows, 0, 0),
       );
       self.env.metric.record_usage_flush();
     }
     self.engine.flush_local_meta_usage();
-  }
-
-  /// Marks one statement complete for usage accounting (test hook).
-  #[doc(hidden)]
-  pub fn note_statement_done_for_test(&mut self) {
-    self.note_statement_done();
-  }
-}
-
-impl<B: KvStore + Clone + 'static> EngineCtx<B> {
-  /// Overrides the backend read-row counter hook (test hook).
-  #[doc(hidden)]
-  pub fn set_read_row_take_fn_for_test(&mut self, f: fn(&B) -> u64) {
-    self.read_row_take_fn = f;
   }
 }

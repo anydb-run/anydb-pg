@@ -682,3 +682,65 @@ fn uncommitted_node_lease_does_not_fake_liveness() -> TestResult {
     Ok(())
   }))
 }
+
+#[test]
+fn rv45_07_database_ext_write_failure_surfaces_from_create_and_rename() -> TestResult {
+  use anydb_mock_kv::spi::MockKvCluster;
+  use anydb_pg_engine::EngineCtx;
+  use anydb_spi_kv::KvErr;
+
+  use crate::probe_store::{ProbeFault, ProbeStore};
+
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(Box::pin(async {
+    let cluster = MockKvCluster::new();
+    let cfg = AnyDbConfig::default();
+    let pg_codec = support::resolve_keyspace(&cluster, &cfg).map_err(|err| err.to_string())?;
+    let sys_codec = cluster
+      .register_keyspace("anydb_sys")
+      .map_err(|err| err.to_string())?;
+    let (pg_client, _pg_metric) = ProbeStore::new(cluster.scoped(pg_codec.clone()));
+    let (sys_client, sys_metric) = ProbeStore::new(cluster.scoped(sys_codec.clone()));
+    let engine = Rc::new(
+      EngineCtx::from_backends_with_keyspace(pg_client, pg_codec, sys_client, sys_codec, &cfg)
+        .map_err(|err| err.to_string())?,
+    );
+    let (org, db, role) = engine
+      .seed(
+        "rv45_org",
+        "rv45_seed",
+        "rv45_owner",
+        TimeoutCeiling::default(),
+      )
+      .await
+      .map_err(|err| err.to_string())?;
+    let org_id = OrgId::new(org.tenant_id);
+
+    // 1. Failing `DatabaseExtRow` commit during `create_database_budget` must fail explicitly.
+    sys_metric.push_fault(ProbeFault::CommitErr(KvErr::Unavailable(
+      "ext create commit failed".into(),
+    )));
+    let create_err = engine
+      .create_database_budget(org_id, "rv45_new", role.role_id, TimeoutBudget::empty())
+      .await
+      .expect_err("create_database_budget must surface DatabaseExtRow write failures");
+    assert!(
+      create_err.to_string().contains("ext create commit failed"),
+      "unexpected create error: {create_err}"
+    );
+
+    // 2. Failing `DatabaseExtRow` commit during `rename_database_budget` must fail explicitly.
+    sys_metric.push_fault(ProbeFault::CommitErr(KvErr::Unavailable(
+      "ext rename commit failed".into(),
+    )));
+    let rename_err = engine
+      .rename_database_budget(org_id, db.db_id, "rv45_renamed", TimeoutBudget::empty())
+      .await
+      .expect_err("rename_database_budget must surface DatabaseExtRow write failures");
+    assert!(
+      rename_err.to_string().contains("ext rename commit failed"),
+      "unexpected rename error: {rename_err}"
+    );
+    Ok(())
+  }))
+}

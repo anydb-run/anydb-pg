@@ -6,7 +6,7 @@
 //! facts; this group only fans an operation over the few listener handles and
 //! wakes the matching core loops after an abort.
 
-use core::cell::RefCell;
+use core::{cell::RefCell, num::NonZeroU64};
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, Tso};
@@ -172,16 +172,13 @@ impl IdlePoolGroup {
       Some(idx) => idx,
       None => {
         state.link_li.push(PoolLink {
-          slots: IdleSlotHandle::new_test(),
+          slots: IdleSlotHandle::default(),
           wake: None,
         });
         state.link_li.len() - 1
       }
     };
-    const FALLBACK_PRINCIPAL: PrincipalId = match PrincipalId::new(1) {
-      Some(id) => id,
-      None => unreachable!(),
-    };
+    const FALLBACK_PRINCIPAL: PrincipalId = PrincipalId::from_nonzero(NonZeroU64::MIN);
     let auth = Rc::new(SessionIdentity {
       engine_id: EngineId::PG,
       tenant_id: TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT),
