@@ -1,10 +1,15 @@
 //! `EXPLAIN` rendering and runtime statistics.
 
 use anydb_base::DatabaseId;
+use anydb_expr::ColumnHint;
 use anydb_gen::ExplainFormat;
 use anydb_plan::{
+  column_hint,
   ir::SortKey,
-  opt::{JoinKindPlan, PlanCost, order::resolve_sort},
+  opt::{
+    ExistsBoundOp, ExistsPartialAggSpec, JoinKindPlan, PlanCost, ReadStrategy, ReorderReport,
+    order::resolve_sort,
+  },
 };
 use anydb_spi_kv::KvStore;
 
@@ -51,7 +56,10 @@ pub(crate) async fn execute_explain<B: KvStore + Clone + 'static>(
       stats::optimize_plan_with_stats(ctx, &mut inner_plan, &param_li, &stats_cat, &meta_map);
     let opt_root = inner_plan.root();
     let inner_ref = PlanIr::as_ref(&inner_plan);
-    let leaf_li = split_plan_leaves(ctx, &inner_ref, opt_root, &param_li)?;
+    let mut leaf_li = split_plan_leaves(ctx, &inner_ref, opt_root, &param_li)?;
+    if option.scan {
+      rewrite_exists_partial_leaves(ctx, &inner_ref, &reorder_report, &param_li, &mut leaf_li);
+    }
     let fallback_pushdown = if leaf_li.is_empty() {
       let split_ctx = build_splitter_ctx_for_leaf(ctx, &inner_ref, opt_root, &param_li);
       Some(
@@ -156,7 +164,7 @@ pub(crate) async fn execute_explain<B: KvStore + Clone + 'static>(
                 .iter()
                 .map(|(k, v)| format!("{k}={v}"))
                 .collect();
-              format!("{}({})", op.op, detail.join(", "))
+              format!("{} {}", op.op, detail.join(" "))
             }
           })
           .collect();
@@ -472,6 +480,239 @@ pub(super) fn unique_plan_parent(plan: &PlanRef<'_>, child: PlanId) -> Option<Pl
     }
   }
   found
+}
+
+/// Computes the output column count of `node_id` for semi-join column splitting.
+fn explain_plan_width(plan: &PlanRef<'_>, node_id: PlanId) -> Option<usize> {
+  match plan.node(node_id)? {
+    PlanNode::Scan(scan) => Some(
+      scan
+        .col_li
+        .end
+        .saturating_sub(scan.col_li.start) as usize
+        + scan.sys_col_li.len(),
+    ),
+    PlanNode::IndexScan(scan) => Some(
+      scan
+        .col_li
+        .end
+        .saturating_sub(scan.col_li.start) as usize
+        + scan.sys_col_li.len(),
+    ),
+    PlanNode::ViewScan(view) => Some(view.col_len as usize),
+    PlanNode::SysViewScan(view) => Some(view.col_len as usize),
+    PlanNode::Filter { input, .. }
+    | PlanNode::Sort { input, .. }
+    | PlanNode::Limit { input, .. }
+    | PlanNode::Distinct { input, .. }
+    | PlanNode::CteRef(input) => explain_plan_width(plan, *input),
+    PlanNode::Project { item_li, .. } => {
+      Some(item_li.end.saturating_sub(item_li.start) as usize)
+    }
+    PlanNode::Aggregate(agg) => Some(
+      agg.group_li.end.saturating_sub(agg.group_li.start) as usize
+        + agg.agg_li.end.saturating_sub(agg.agg_li.start) as usize,
+    ),
+    PlanNode::Window(win) => {
+      let in_w = explain_plan_width(plan, win.input)?;
+      Some(in_w + win.window_li.end.saturating_sub(win.window_li.start) as usize)
+    }
+    PlanNode::Join(join) => {
+      if join.kind.emits_left_only() {
+        explain_plan_width(plan, join.left)
+      } else if join.kind.is_outer_semi() {
+        explain_plan_width(plan, join.left).map(|w| w + 1)
+      } else {
+        Some(explain_plan_width(plan, join.left)? + explain_plan_width(plan, join.right)?)
+      }
+    }
+    PlanNode::SetOp { left, .. } => explain_plan_width(plan, *left),
+    PlanNode::Values(vals) => Some(vals.col_len as usize),
+    PlanNode::SingleRow => Some(0),
+    PlanNode::Lateral { input, .. } => explain_plan_width(plan, *input),
+    _ => None,
+  }
+}
+
+/// Annotates `EXPLAIN (SCAN)` leaf pushdowns with `PartialAgg` when a decorrelated
+/// `Semi`/`AntiSemi` join lowers its right base-table scan through `ExistsPartialAggSpec`.
+fn rewrite_exists_partial_leaves<B: KvStore + Clone + 'static>(
+  ctx: &BridgeCtx<'_, B>,
+  plan: &PlanRef<'_>,
+  reorder_report: &ReorderReport,
+  param_li: &[OwnedDatum],
+  leaf_li: &mut [LeafPushdown],
+) {
+  for (idx, node) in plan.node_li.iter().enumerate() {
+    let PlanNode::Join(join) = node else {
+      continue;
+    };
+    let Some(join_id) = u32::try_from(idx).ok().map(PlanId) else {
+      continue;
+    };
+    if !matches!(join.kind, AstJoinKind::Semi | AstJoinKind::AntiSemi)
+      || reorder_report.semi_build_left_li.contains(&join_id)
+    {
+      continue;
+    }
+    let Some(on_expr) = join.on else {
+      continue;
+    };
+    let Some(PlanNode::Scan(scan)) = plan.node(join.right) else {
+      continue;
+    };
+    if plan.is_rls_scan(join.right)
+      || !scan.sys_col_li.is_empty()
+      || scan_lock_of(plan, join.right).is_some()
+    {
+      continue;
+    }
+    let Ok(meta) = ctx.table_meta(scan.table_id) else {
+      continue;
+    };
+    if ctx
+      .engine
+      .tier2
+      .is_partitioned(meta.org_id, meta.db_id, meta.table_id)
+      || !splitter_ctx::table_scan_pushdown_ok(plan, scan, &meta)
+    {
+      continue;
+    }
+    let Some(left_width) = explain_plan_width(plan, join.left) else {
+      continue;
+    };
+    let Some(col_ref_li) = plan
+      .col_ref_li
+      .get(scan.col_li.start as usize..scan.col_li.end as usize)
+    else {
+      continue;
+    };
+    let col_hint_li: Vec<ColumnHint> = col_ref_li
+      .iter()
+      .map(|col_id| {
+        meta
+          .column(*col_id)
+          .map_or_else(|| ColumnHint::new(SqlType::Unknown), column_hint)
+      })
+      .collect();
+    let pk_col_id_li = scan
+      .key_slot
+      .and_then(|slot| col_ref_li.get(slot as usize).copied())
+      .map_or_else(Vec::new, |col| vec![col]);
+
+    let mut conjunct_li = Vec::new();
+    let mut stack = vec![on_expr];
+    while let Some(id) = stack.pop() {
+      match plan.expr.node(id) {
+        Some(ExprNode::And(left, right)) => {
+          stack.push(*right);
+          stack.push(*left);
+        }
+        Some(_) => conjunct_li.push(id),
+        None => break,
+      }
+    }
+    let mut key_slot_li = Vec::new();
+    let mut residual_li = Vec::new();
+    for expr_id in conjunct_li {
+      if let Some(ExprNode::Binary {
+        op: BinaryOp::Eq,
+        left,
+        right,
+      }) = plan.expr.node(expr_id)
+        && let (Some(ExprNode::Column(l_col)), Some(ExprNode::Column(r_col))) =
+          (plan.expr.node(*left), plan.expr.node(*right))
+      {
+        let (l_idx, r_idx) = (*l_col as usize, *r_col as usize);
+        if l_idx < left_width && r_idx >= left_width {
+          if let Ok(slot) = u32::try_from(r_idx - left_width) {
+            key_slot_li.push(slot);
+            continue;
+          }
+        } else if r_idx < left_width
+          && l_idx >= left_width
+          && let Ok(slot) = u32::try_from(l_idx - left_width)
+        {
+          key_slot_li.push(slot);
+          continue;
+        }
+      }
+      residual_li.push(expr_id);
+    }
+    if key_slot_li.is_empty() {
+      continue;
+    }
+    let target_buf: [(u32, SqlType, ExistsBoundOp); 1];
+    let target_slice = match residual_li.as_slice() {
+      [] => &[][..],
+      [res_id] => {
+        let Some(ExprNode::Binary { op, left, right }) = plan.expr.node(*res_id) else {
+          continue;
+        };
+        let (Some(ExprNode::Column(l_col)), Some(ExprNode::Column(r_col))) =
+          (plan.expr.node(*left), plan.expr.node(*right))
+        else {
+          continue;
+        };
+        let (l_idx, r_idx) = (*l_col as usize, *r_col as usize);
+        let (val_slot, canon_op) = if l_idx >= left_width && r_idx < left_width {
+          (l_idx - left_width, *op)
+        } else if r_idx >= left_width && l_idx < left_width {
+          let flipped = match op {
+            BinaryOp::Lt => BinaryOp::Gt,
+            BinaryOp::Le => BinaryOp::Ge,
+            BinaryOp::Gt => BinaryOp::Lt,
+            BinaryOp::Ge => BinaryOp::Le,
+            BinaryOp::Ne => BinaryOp::Ne,
+            _ => continue,
+          };
+          (r_idx - left_width, flipped)
+        } else {
+          continue;
+        };
+        let bound_op = match canon_op {
+          BinaryOp::Ne => ExistsBoundOp::MinMax,
+          BinaryOp::Lt | BinaryOp::Le => ExistsBoundOp::Min,
+          BinaryOp::Gt | BinaryOp::Ge => ExistsBoundOp::Max,
+          _ => continue,
+        };
+        let Some(val_hint) = col_hint_li.get(val_slot) else {
+          continue;
+        };
+        if val_hint.kind == SqlType::Unknown
+          || plan.expr_ty(*left).sql_type != plan.expr_ty(*right).sql_type
+        {
+          continue;
+        }
+        let Ok(val_slot_u32) = u32::try_from(val_slot) else {
+          continue;
+        };
+        target_buf = [(val_slot_u32, val_hint.kind, bound_op)];
+        &target_buf[..]
+      }
+      _ => continue,
+    };
+    let Some(spec) =
+      ExistsPartialAggSpec::analyze_bounds(plan, join.right, &key_slot_li, target_slice, &col_hint_li)
+    else {
+      continue;
+    };
+    let Some((_, mut partial_pushdown)) = spec.split_dag::<PgDialect>(
+      plan,
+      scan,
+      (&col_hint_li, &pk_col_id_li, param_li),
+      ReadStrategy::default(),
+    ) else {
+      continue;
+    };
+    partial_pushdown.scan_plan_id = Some(join.right);
+    if let Some(leaf) = leaf_li
+      .iter_mut()
+      .find(|leaf| leaf.scan_plan_id == Some(join.right))
+    {
+      leaf.plan = partial_pushdown;
+    }
+  }
 }
 
 pub(super) fn collect_expr_col(

@@ -23,7 +23,7 @@ mod exists_agg;
 mod op;
 mod scan;
 
-use exists_agg::make_exists_partial_agg_fn;
+use exists_agg::{ExistsAggCfg, make_exists_partial_agg_fn};
 use op::LeafFn;
 use scan::{
   PointGetSpec, TableFuncReq, ViewScanReq, build_point_get_exec, build_table_func_exec,
@@ -300,7 +300,17 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
       residual,
     }))
   };
-  let exists_agg_f = make_exists_partial_agg_fn::<B>();
+  let exists_agg_f = make_exists_partial_agg_fn::<B>(ExistsAggCfg {
+    txn: Rc::clone(&txn),
+    effect: Rc::clone(&effect),
+    stmt_now_micro,
+    param_owned: param_owned.clone(),
+    plan_cell: Rc::clone(&plan_cell),
+    table_map: Rc::clone(&table_map),
+    transition_table_map: transition_table_map.clone(),
+    part_child_map: part_child_map.clone(),
+    pushdown_map: Rc::clone(&pushdown_map),
+  });
   let leaf_fn =
     move |plan: &PlanRef<'_>, id: PlanId, outer: LeafOuter<'_>, plan_for_leaf: &Rc<PlanIr>| {
       let Some(node) = plan.node(id) else {
