@@ -2,8 +2,7 @@
 
 use std::rc::Rc;
 
-use anydb_pg_engine::{QueryOutcome, SessionHandle};
-use anydb_pg_engine::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, QueryOutcome, SessionHandle};
 use hio::{MockRuntime, join};
 use session::{new_session, sql};
 use support::SimEngine;

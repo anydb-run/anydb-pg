@@ -1,7 +1,7 @@
 //! Plan eligibility recognition and row validation for fast point updates.
 
 use anydb_base::DatabaseId;
-use anydb_catalog::{EnumTypeMeta, GeneratedKind, IndexState};
+use anydb_catalog::{EnumTypeMeta, GeneratedKind, IndexKind, IndexState};
 use anydb_exec::predicate_holds_env;
 use anydb_pg_err::SQLSTATE_NOT_NULL_VIOLATION;
 use anydb_plan::{CatalogView, StmtKind};
@@ -89,6 +89,10 @@ impl PointUpdateFastPlan {
         .any(|constraint| constraint.kind == ConstraintKind::Check)
       || engine.tier2.has_trigger(update.table_id.get())
       || engine.tier2.has_gin(update.table_id.get())
+      || meta
+        .index_li
+        .iter()
+        .any(|idx| matches!(idx.kind, IndexKind::Gin { .. }) && idx.state.maintains_write())
       || engine
         .tier2
         .is_partitioned(meta.org_id, meta.db_id, meta.table_id)

@@ -10,12 +10,6 @@ use std::{alloc::System, borrow::Cow, io, net::Ipv4Addr, rc::Rc};
 
 use anydb_base::{Oid, SqlType, TimeoutBudget, TimeoutCfg};
 use anydb_net::{CoreHook, CoreServer, NetListener, NetTcpStream, NetUdsStream, Shutdown};
-use anydb_spi_net::{
-  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome, NetErr,
-  NetResult, ProtocolServerSpi, RawConn, RunOutcome, SpiResumedConn, SpiRunOutcome,
-};
-use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
-use anydb_spi_type::EngineId;
 use anydb_pg_proto::{
   BeMessage, BindMessage, BindReq, CopyOutStep, DataRowFieldList, DescribeMessage, ExecOutput,
   ExecuteMessage, FeMessage, FieldDescription, FormatCode, GucDelta, NotificationItem,
@@ -23,6 +17,12 @@ use anydb_pg_proto::{
   StmtDescription, TransactionStatus,
 };
 use anydb_pg_server::{ActiveSession, Incoming, PrepTable, prep_upsert};
+use anydb_spi_net::{
+  DehydratedOverlay, HandshakeOutcome, IdleParkReq, IdleSessionSpi, IdleTls, InlineOutcome, NetErr,
+  NetResult, ProtocolServerSpi, RawConn, RunOutcome, SpiResumedConn, SpiRunOutcome,
+};
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
+use anydb_spi_type::EngineId;
 use hio::{current_net_core, select, tcp::TcpStream, try_join};
 use hio_buf::WriteRentExt;
 use hio_conn::{CoreCfg, ListenerCfg};

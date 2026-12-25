@@ -12,12 +12,11 @@ use anydb_catalog::{CancelAuth, CancelReason, CancelSignal};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_net::{CancelRegistry, encode_pid, pid_node_id};
 use anydb_pg_engine::{
-  EngineCtx,
+  AnyDbConfig, EngineCtx,
+  cdc_feed::BackgroundCdcFeed,
   cluster::{EmbedCancelListener, LocalAbortHook},
 };
 use anydb_pg_server::{CancelSecret, IdlePoolGroup, cluster::CancelListenerSpi};
-use anydb_pg_engine::AnyDbConfig;
-use anydb_pg_engine::cdc_feed::BackgroundCdcFeed;
 use hio::MockRuntime;
 use stack::on_test_stack;
 

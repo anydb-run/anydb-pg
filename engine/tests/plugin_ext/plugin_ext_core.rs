@@ -17,12 +17,8 @@ use anydb_pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};
 use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, QueryOutcome};
 use anydb_pg_proto::PgResult;
 use anydb_spi_plugin::{
-  PgPlugin,
-  PluginGucDef,
-  PluginHost,
-  PluginManifest,
+  PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginGucDef, PluginHost, PluginManifest,
   PluginOpDef,
-  PluginFuncDef as SpiPluginFuncDef,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use hio::MockRuntime;

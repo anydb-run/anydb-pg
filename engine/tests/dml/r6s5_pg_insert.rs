@@ -4,9 +4,11 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::KvStore;
-use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{
+  AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup,
+};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
+use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use probe_store::{ProbeCdcFeed, ProbeMetric, ProbeStore};

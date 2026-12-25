@@ -34,15 +34,12 @@ use anydb_pg_engine::{
 use anydb_pg_proto::{PgResult, SqlSessionSpi};
 use anydb_plugin_core::{InstallExtOpt, PluginFuncHandler, PluginRegistry, PluginSet};
 use anydb_spi_plugin::{
-  PgPlugin,
-  PluginErr,
-  PluginHost,
-  PluginManifest,
-  PluginScalarDispatch,
-  PluginScope,
-  PluginFuncDef as SpiPluginFuncDef,
+  PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest,
+  PluginScalarDispatch, PluginScope,
 };
-use anydb_spi_type::{DatabaseId as SpiDatabaseId, Datum, KeyspaceCodec, OwnedDatum, SqlType, TenantId};
+use anydb_spi_type::{
+  DatabaseId as SpiDatabaseId, Datum, KeyspaceCodec, OwnedDatum, SqlType, TenantId,
+};
 use hio::{MockRuntime, rt::CoreIoCtxCfg};
 use hio_chan::mpmc;
 use hio_sync::{AbortSource, AbortToken};
@@ -266,7 +263,9 @@ fn scalar_overload_1(
   let Some(Datum::Text(txt)) = arg_li.first() else {
     return Ok(OwnedDatum::Int4(-1));
   };
-  Ok(OwnedDatum::Int4(i32::try_from(txt.len()).unwrap_or(i32::MAX)))
+  Ok(OwnedDatum::Int4(
+    i32::try_from(txt.len()).unwrap_or(i32::MAX),
+  ))
 }
 
 fn scalar_overload_2(
@@ -570,35 +569,40 @@ fn if80_probe_10k_fixed_and_4k_text_bytea_zero_alloc_zero_copy() -> TestResult {
   let _ = fn_fixed.eval_scalar(&owned_fixed, &mut host)?;
   let _ = fn_text.eval_scalar(&owned_text, &mut host)?;
   let _ = fn_bytea.eval_scalar(&owned_bytea, &mut host)?;
-  assert_eq!(fn_ov1.invoke_scalar(&[Datum::Text("abc")], &mut host)?, OwnedDatum::Int4(3));
+  assert_eq!(
+    fn_ov1.invoke_scalar(&[Datum::Text("abc")], &mut host)?,
+    OwnedDatum::Int4(3)
+  );
   assert_eq!(
     fn_ov2.invoke_scalar(&[Datum::Text("abc"), Datum::Text("de")], &mut host)?,
     OwnedDatum::Int4(5)
   );
   reset_probe_counters();
 
-  let (_, fixed_alloc_cnt, fixed_alloc_bytes) = measure_allocs(|| -> anydb_spi_plugin::PluginResult<()> {
-    for i in 0_i64..10_000 {
-      let args = [Datum::Int8(i), Datum::Int8(5)];
-      let out = fn_fixed.invoke_scalar(&args, &mut host)?;
-      assert_eq!(out, OwnedDatum::Int8(i + 5));
-      let out2 = fn_fixed.eval_scalar(&owned_fixed, &mut host)?;
-      assert_eq!(out2, OwnedDatum::Int8(42));
-    }
-    Ok(())
-  });
+  let (_, fixed_alloc_cnt, fixed_alloc_bytes) =
+    measure_allocs(|| -> anydb_spi_plugin::PluginResult<()> {
+      for i in 0_i64..10_000 {
+        let args = [Datum::Int8(i), Datum::Int8(5)];
+        let out = fn_fixed.invoke_scalar(&args, &mut host)?;
+        assert_eq!(out, OwnedDatum::Int8(i + 5));
+        let out2 = fn_fixed.eval_scalar(&owned_fixed, &mut host)?;
+        assert_eq!(out2, OwnedDatum::Int8(42));
+      }
+      Ok(())
+    });
   assert_eq!(fixed_alloc_cnt, 0, "fixed scalar must allocate 0 times");
   assert_eq!(fixed_alloc_bytes, 0);
   assert_eq!(PTR_FIXED_CALLS.with(Cell::get), 20_000);
   assert_eq!(DYN_PROBE_CALLS.with(Cell::get), 0);
 
-  let (_, text_alloc_cnt, text_alloc_bytes) = measure_allocs(|| -> anydb_spi_plugin::PluginResult<()> {
-    for _ in 0..10_000 {
-      let out = fn_text.eval_scalar(&owned_text, &mut host)?;
-      assert_eq!(out, OwnedDatum::Bool(true));
-    }
-    Ok(())
-  });
+  let (_, text_alloc_cnt, text_alloc_bytes) =
+    measure_allocs(|| -> anydb_spi_plugin::PluginResult<()> {
+      for _ in 0..10_000 {
+        let out = fn_text.eval_scalar(&owned_text, &mut host)?;
+        assert_eq!(out, OwnedDatum::Bool(true));
+      }
+      Ok(())
+    });
   assert_eq!(text_alloc_cnt, 0, "4 KiB text scalar must allocate 0 times");
   assert_eq!(text_alloc_bytes, 0);
   assert_eq!(PTR_TEXT_CALLS.with(Cell::get), 10_000);
@@ -609,14 +613,18 @@ fn if80_probe_10k_fixed_and_4k_text_bytea_zero_alloc_zero_copy() -> TestResult {
   );
   assert_eq!(DYN_PROBE_CALLS.with(Cell::get), 0);
 
-  let (_, bytea_alloc_cnt, bytea_alloc_bytes) = measure_allocs(|| -> anydb_spi_plugin::PluginResult<()> {
-    for _ in 0..10_000 {
-      let out = fn_bytea.eval_scalar(&owned_bytea, &mut host)?;
-      assert_eq!(out, OwnedDatum::Int8(4096));
-    }
-    Ok(())
-  });
-  assert_eq!(bytea_alloc_cnt, 0, "4 KiB bytea scalar must allocate 0 times");
+  let (_, bytea_alloc_cnt, bytea_alloc_bytes) =
+    measure_allocs(|| -> anydb_spi_plugin::PluginResult<()> {
+      for _ in 0..10_000 {
+        let out = fn_bytea.eval_scalar(&owned_bytea, &mut host)?;
+        assert_eq!(out, OwnedDatum::Int8(4096));
+      }
+      Ok(())
+    });
+  assert_eq!(
+    bytea_alloc_cnt, 0,
+    "4 KiB bytea scalar must allocate 0 times"
+  );
   assert_eq!(bytea_alloc_bytes, 0);
   assert_eq!(PTR_BYTEA_CALLS.with(Cell::get), 10_000);
   assert_eq!(
@@ -866,15 +874,16 @@ fn if80_builtin_scalars_zero_alloc_and_unaccent_overload() -> TestResult {
   let _ = citext_eq.eval_scalar(&citext_args, &mut host)?;
   let _ = pgext_add.eval_scalar(&pgext_args, &mut host)?;
 
-  let (_, citext_allocs, citext_bytes) = measure_allocs(|| -> anydb_spi_plugin::PluginResult<()> {
-    for _ in 0..10_000 {
-      assert_eq!(
-        citext_eq.eval_scalar(&citext_args, &mut host)?,
-        OwnedDatum::Bool(true)
-      );
-    }
-    Ok(())
-  });
+  let (_, citext_allocs, citext_bytes) =
+    measure_allocs(|| -> anydb_spi_plugin::PluginResult<()> {
+      for _ in 0..10_000 {
+        assert_eq!(
+          citext_eq.eval_scalar(&citext_args, &mut host)?,
+          OwnedDatum::Bool(true)
+        );
+      }
+      Ok(())
+    });
   assert_eq!(citext_allocs, 0);
   assert_eq!(citext_bytes, 0);
 
@@ -898,7 +907,12 @@ fn if80_builtin_scalars_zero_alloc_and_unaccent_overload() -> TestResult {
       .await?;
     let engine = instance.engine_handle();
     let (org, db, role) = engine
-      .seed("if80_bi_org", "if80_bi_db", "alice", TimeoutCeiling::default())
+      .seed(
+        "if80_bi_org",
+        "if80_bi_db",
+        "alice",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let mut sess = EmbedSqlSession::new(engine, auth_lookup(org, db, role).identity);
 
@@ -988,23 +1002,24 @@ fn if80_dual_core_unload_reload_and_unpinned_io_cfg() -> TestResult {
       EngineCtx::from_backend_with_keyspace(cluster.scoped(codec.clone()), codec, &cfg)
     },
   };
-  let boot_li = run_topology_unpinned_with_boot_io::<
-    ScopedMemKvStore,
-    BackgroundCdcFeed,
-    _,
-    _,
-    _,
-    _,
-  >(cfg, io_cfg, rt, &stop, &src_rx, move |worker, _engine, _inv| {
-    let worker_tx = worker_tx.clone();
-    async move {
-      worker_tx
-        .send(worker)
-        .await
-        .map_err(|_| String::from("worker channel closed"))?;
-      Ok(())
-    }
-  })?;
+  let boot_li =
+    run_topology_unpinned_with_boot_io::<ScopedMemKvStore, BackgroundCdcFeed, _, _, _, _>(
+      cfg,
+      io_cfg,
+      rt,
+      &stop,
+      &src_rx,
+      move |worker, _engine, _inv| {
+        let worker_tx = worker_tx.clone();
+        async move {
+          worker_tx
+            .send(worker)
+            .await
+            .map_err(|_| String::from("worker channel closed"))?;
+          Ok(())
+        }
+      },
+    )?;
   drop(src_tx);
   assert_eq!(boot_li.len(), 3, "expected 1 infra + 2 SQL worker cores");
   let mut seen_workers = [worker_rx.try_recv()?, worker_rx.try_recv()?];
@@ -1024,7 +1039,12 @@ fn if80_dual_core_unload_reload_and_unpinned_io_cfg() -> TestResult {
     let core_b = core_engine_with_plugins(&cluster, &cfg, &dual_plugins)?;
 
     let (org, db, role) = core_a
-      .seed("if80_dc_org", "if80_dc_db", "alice", TimeoutCeiling::default())
+      .seed(
+        "if80_dc_org",
+        "if80_dc_db",
+        "alice",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let _ = core_a
       .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
@@ -1090,10 +1110,20 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
       .await?;
     let engine = instance.engine_handle();
     let (org_a, db_a, role_a) = engine
-      .seed("if80_trgm_a", "if80_trgm_db", "alice", TimeoutCeiling::default())
+      .seed(
+        "if80_trgm_a",
+        "if80_trgm_db",
+        "alice",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let (org_b, db_b, role_b) = engine
-      .seed("if80_trgm_b", "if80_trgm_db", "bob", TimeoutCeiling::default())
+      .seed(
+        "if80_trgm_b",
+        "if80_trgm_db",
+        "bob",
+        TimeoutCeiling::default(),
+      )
       .await?;
 
     let auth_a = auth_lookup(org_a, db_a, role_a).identity;
@@ -1106,8 +1136,7 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
 
     // Part 1: Direct provider/executor scope: 10,000 calls after warmup do zero
     // config reads, zero float parses, zero string clones, and zero dyn PluginHost calls.
-    let (host, probe_reg) =
-      build_trgm_probe_host_for_test(&engine, &auth_a, &HashMap::default());
+    let (host, probe_reg) = build_trgm_probe_host_for_test(&engine, &auth_a, &HashMap::default());
     let scope_a = PluginScope::new(auth_a.tenant_id, auth_a.db_id);
     let scope_b = PluginScope::new(auth_b.tenant_id, auth_b.db_id);
     {
@@ -1154,11 +1183,15 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
 
     // Warmup each threshold slot once on scope_a.
     assert_eq!(
-      host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
+      host
+        .provider
+        .eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
       BaseOwnedDatum::Bool(true)
     );
     assert_eq!(
-      host.provider.eval_plugin_scalar("word_similarity_op", &sim_args, &word_def, scope_a)?,
+      host
+        .provider
+        .eval_plugin_scalar("word_similarity_op", &sim_args, &word_def, scope_a)?,
       BaseOwnedDatum::Bool(true)
     );
     assert_eq!(
@@ -1178,11 +1211,15 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
       .set_guc_in(scope_a, "pg_trgm.similarity_threshold", "0.95");
     for _ in 0..10_000 {
       assert_eq!(
-        host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
+        host
+          .provider
+          .eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
         BaseOwnedDatum::Bool(true)
       );
       assert_eq!(
-        host.provider.eval_plugin_scalar("word_similarity_op", &sim_args, &word_def, scope_a)?,
+        host
+          .provider
+          .eval_plugin_scalar("word_similarity_op", &sim_args, &word_def, scope_a)?,
         BaseOwnedDatum::Bool(true)
       );
       assert_eq!(
@@ -1198,11 +1235,15 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
 
     // Scope switch invalidates cached thresholds immediately and reloads on return.
     assert_eq!(
-      host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_b)?,
+      host
+        .provider
+        .eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_b)?,
       BaseOwnedDatum::Bool(false)
     );
     assert_eq!(
-      host.provider.eval_plugin_scalar("word_similarity_op", &sim_args, &word_def, scope_b)?,
+      host
+        .provider
+        .eval_plugin_scalar("word_similarity_op", &sim_args, &word_def, scope_b)?,
       BaseOwnedDatum::Bool(false)
     );
     assert_eq!(
@@ -1216,7 +1257,9 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
     );
     // Returning to `scope_a` misses the cache and observes the updated registry value (0.95 -> false).
     assert_eq!(
-      host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
+      host
+        .provider
+        .eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
       BaseOwnedDatum::Bool(false)
     );
     probe_reg
@@ -1231,7 +1274,9 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
       ],
     )?;
     assert_eq!(
-      host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
+      host
+        .provider
+        .eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
       BaseOwnedDatum::Bool(true)
     );
 
@@ -1243,16 +1288,22 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
       scope_a,
     )?;
     assert_eq!(
-      host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
+      host
+        .provider
+        .eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
       BaseOwnedDatum::Bool(false)
     );
     assert_eq!(
-      host.provider.eval_plugin_scalar("show_limit", &[], &show_def, scope_a)?,
+      host
+        .provider
+        .eval_plugin_scalar("show_limit", &[], &show_def, scope_a)?,
       BaseOwnedDatum::Float4(0.95)
     );
     for _ in 0..1_000 {
       assert_eq!(
-        host.provider.eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
+        host
+          .provider
+          .eval_plugin_scalar("similarity_op", &sim_args, &sim_def, scope_a)?,
         BaseOwnedDatum::Bool(false)
       );
     }
@@ -1266,7 +1317,9 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
       ],
     )?;
     assert_eq!(
-      host.provider.eval_plugin_scalar("word_similarity_op", &sim_args, &word_def, scope_a)?,
+      host
+        .provider
+        .eval_plugin_scalar("word_similarity_op", &sim_args, &word_def, scope_a)?,
       BaseOwnedDatum::Bool(false)
     );
 
@@ -1287,7 +1340,13 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
     assert_eq!(bad_err.sqlstate(), "22023");
 
     // Part 2: End-to-end SQL 10,000-row scan, session switching, set_limit, and error parity.
-    sql(try_exec(&mut sess_a, "CREATE TABLE t10k_trgm (id int8 PRIMARY KEY, doc text)").await)?;
+    sql(
+      try_exec(
+        &mut sess_a,
+        "CREATE TABLE t10k_trgm (id int8 PRIMARY KEY, doc text)",
+      )
+      .await,
+    )?;
     for batch_start in (1_i64..=10_000).step_by(500) {
       let mut insert_sql = String::from("INSERT INTO t10k_trgm VALUES ");
       for offset in 0..500_i64 {
@@ -1330,16 +1389,39 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
 
     // Session isolation + `set_limit` / `SET` / `RESET` updates.
     sql(try_exec(&mut sess_a, "SELECT set_limit(0.95)").await)?;
-    let a_hi = sql(try_exec(&mut sess_a, "SELECT count(*) FROM t10k_trgm WHERE 'word' % doc").await)?;
+    let a_hi = sql(
+      try_exec(
+        &mut sess_a,
+        "SELECT count(*) FROM t10k_trgm WHERE 'word' % doc",
+      )
+      .await,
+    )?;
     assert_eq!(cell_text(&a_hi, 0, 0), "0");
     let b_ok = sql(try_exec(&mut sess_b, "SELECT show_limit(), 'word' % 'two words'").await)?;
     assert_eq!(cell_text(&b_ok, 0, 0), "0.3");
     assert_eq!(cell_text(&b_ok, 0, 1), "t");
 
-    sql(try_exec(&mut sess_a, "SET pg_trgm.word_similarity_threshold = '0.95'").await)?;
-    sql(try_exec(&mut sess_a, "SET pg_trgm.strict_word_similarity_threshold = '0.95'").await)?;
-    let word_zero =
-      sql(try_exec(&mut sess_a, "SELECT count(*) FROM t10k_trgm WHERE 'word' <% doc").await)?;
+    sql(
+      try_exec(
+        &mut sess_a,
+        "SET pg_trgm.word_similarity_threshold = '0.95'",
+      )
+      .await,
+    )?;
+    sql(
+      try_exec(
+        &mut sess_a,
+        "SET pg_trgm.strict_word_similarity_threshold = '0.95'",
+      )
+      .await,
+    )?;
+    let word_zero = sql(
+      try_exec(
+        &mut sess_a,
+        "SELECT count(*) FROM t10k_trgm WHERE 'word' <% doc",
+      )
+      .await,
+    )?;
     let strict_zero = sql(
       try_exec(
         &mut sess_a,
@@ -1397,7 +1479,13 @@ fn if80_pg_trgm_cached_threshold_10k_zero_guc_overhead() -> TestResult {
       .ok_or("invalid word_similarity_threshold must fail")?;
     assert_eq!(err_word.sqlstate, "22023");
 
-    sql(try_exec(&mut sess_a, "SET pg_trgm.strict_word_similarity_threshold = '2.0'").await)?;
+    sql(
+      try_exec(
+        &mut sess_a,
+        "SET pg_trgm.strict_word_similarity_threshold = '2.0'",
+      )
+      .await,
+    )?;
     let err_strict = try_exec(&mut sess_a, "SELECT 'foo bar' <<% 'hello foo bar world'")
       .await
       .err()

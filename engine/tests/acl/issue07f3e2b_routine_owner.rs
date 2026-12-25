@@ -8,8 +8,7 @@
 use std::rc::Rc;
 
 use anydb_base::TimeoutBudget;
-use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
-use anydb_pg_engine::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth};
 use auth::login;
 use hio::MockRuntime;
 use owner::{build, session};
@@ -119,8 +118,7 @@ fn alter_function_owner_transfers_one_exact_overload() -> TestResult {
       .ensure_db_loaded(f.org_id, f.db_id, TimeoutBudget::empty())
       .await
       .map_err(|err| err.to_string())?;
-    let peer_auth =
-      PgOrgAuth::new(Rc::clone(&peer), Some(org));
+    let peer_auth = PgOrgAuth::new(Rc::clone(&peer), Some(org));
     let peer_carol_id = login(&peer_auth, org, "carol", "main_db").await?;
     let mut peer_carol = EmbedSqlSession::new(Rc::clone(&peer), peer_carol_id);
     assert_eq!(

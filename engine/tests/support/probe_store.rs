@@ -526,7 +526,11 @@ impl KvTxn for ProbeTxn {
     self.inner.unlock_keys(key_li)
   }
 
-  async fn commit(self, fence_li: &[ShardFence], deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
     self.metric.wait_yield_or_pause().await;
     self
       .metric

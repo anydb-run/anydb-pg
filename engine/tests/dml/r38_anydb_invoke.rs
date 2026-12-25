@@ -1,15 +1,14 @@
 //! Integration tests for `CREATE TRIGGER ... EXECUTE FUNCTION anydb.invoke('/path')`
 //! verifying transactional outbox staging on commit and zero leaks on rollback / savepoint abort.
 
+use std::{error, future::Future, rc::Rc};
+
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_rel_sys::{OUTBOX_SCHEMA, OutboxEntry, OutboxEnvelope};
 use anydb_spi_rel::{RelScan, RelTxn, RowBatch, RowRange, ShardKey, decode_static_row_with};
 use anydb_spi_type::{DatabaseId, RowScratch, SchemaId, TenantId};
-
-use std::{error, future::Future, rc::Rc};
-
 use hio::MockRuntime;
 use simple::{exec, try_exec};
 use stack::on_test_stack;
@@ -50,7 +49,11 @@ async fn open_session_with_kv(
     .await?;
   let auth = auth_lookup(org, db, role).identity.clone();
   let origin = TenantId::new(auth.tenant_id.get()).expect("org tenant id");
-  Ok((EmbedSqlSession::new(Rc::clone(&engine), auth), engine, origin))
+  Ok((
+    EmbedSqlSession::new(Rc::clone(&engine), auth),
+    engine,
+    origin,
+  ))
 }
 
 async fn scan_outbox(
@@ -59,7 +62,12 @@ async fn scan_outbox(
 ) -> Result<Vec<(Vec<u8>, OutboxEntry, OutboxEnvelope)>, Box<dyn error::Error>> {
   let txn = engine
     .rel_catalog()
-    .begin(origin, DatabaseId::new(0), SchemaId::new(0), OUTBOX_SCHEMA.table_id)
+    .begin(
+      origin,
+      DatabaseId::new(0),
+      SchemaId::new(0),
+      OUTBOX_SCHEMA.table_id,
+    )
     .await?;
   let range = RowRange::all_in_shard(ShardKey::from_u64(origin.get()), 64);
   let mut cursor = txn.scan(OUTBOX_SCHEMA.table_id, &range).await?;

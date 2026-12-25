@@ -13,11 +13,10 @@ use anydb_catalog::{
   advisory_owner_raw,
 };
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{AnyDbBuilder, AnyDbInstance, EngineCtx};
+use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, AnyDbInstance, EngineCtx};
 use anydb_pg_server::notify::{
   NOTIFY_BUCKET_MS, Notification, NotifySender, encode_notification_tagged, notify_log_key,
 };
-use anydb_pg_engine::AnyDbConfig;
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use hio::MockRuntime;
 use probe_store::{ProbeCdcFeed, ProbeStore};

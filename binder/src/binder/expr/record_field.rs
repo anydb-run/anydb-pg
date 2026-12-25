@@ -1,13 +1,13 @@
 //! Composite record field selection and star expansion.
 
 use anydb_base::{SQLSTATE_WRONG_OBJECT_TYPE, SqlDiag, SqlType};
-use anydb_spi_plugin::PluginFuncDef;
 use anydb_expr::{ExprId, ExprNode, FuncId};
 use anydb_plan::{
   Error, Result,
   catalog::CatalogView,
   ir::{ExprTy, RECORD_FIELD_FUNC},
 };
+use anydb_spi_plugin::PluginFuncDef;
 use hipstr::LocalHipStr;
 
 use super::Binder;

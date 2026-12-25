@@ -2,7 +2,10 @@ use anydb_base::DatabaseId;
 use anydb_catalog::TableKey;
 
 use super::*;
-use crate::engine::OrgId;
+use crate::{
+  engine::OrgId,
+  tier2::{GinEntry, GinKey},
+};
 
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Persists one transaction and, once durable, registers its staged routines.
@@ -53,10 +56,12 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         return Err(store_error_diag(err));
       }
     }
-    let gin_op_li = self.txn.gin_pending.borrow_mut().take();
+    let (gin_op_li, staged_gin) = self.txn.gin_pending.borrow_mut().take_all();
+    let had_staged_gin = !staged_gin.is_empty();
     let gin_applied = !gin_op_li.is_empty();
     if !gin_op_li.is_empty()
-      && let Err(err) = pinned(|| self.apply_gin_ops_in_txn(&mut txn, gin_op_li, budget)).await
+      && let Err(err) =
+        pinned(|| self.apply_gin_ops_in_txn(&mut txn, gin_op_li, &staged_gin, budget)).await
     {
       if let Err(rollback_err) = txn.rollback().await {
         log::warn!("gin staging rollback failed: {rollback_err}");
@@ -101,20 +106,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     // Any table modified by an in-transaction `CREATE INDEX` wrote its bumped
     // descriptor into this `SqlTxn`; validate the fence against the earliest
     // committed `TableMeta` captured before the transaction touched it.
-    {
-      let undo_li = self.txn.index_undo_li.borrow();
-      if !undo_li.is_empty() {
-        let mut seen_ids = Vec::new();
-        for item in undo_li.iter() {
-          for prev in &item.prev_tables {
-            if !seen_ids.contains(&prev.meta.table_id) {
-              seen_ids.push(prev.meta.table_id);
-              txn.clear_schema_fence(prev.meta.table_id);
-              txn.set_schema_fence(SchemaFence::from_meta(&prev.meta));
-            }
-          }
-        }
-      }
+    for (table_id, fence) in self.txn.index_overlay.borrow().base_fences() {
+      txn.clear_schema_fence(table_id);
+      txn.set_schema_fence(fence);
     }
     let commit_res = txn.commit().await;
     drop(txn);
@@ -137,9 +131,13 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     // HNSW nodes are written outside `SqlTxn`. The intent rows are already
     // durable with the base rows, so a failed graph write is replayed from
     // them after a restart instead of leaving a silent divergence.
-    if gin_applied {
+    if !staged_gin.is_empty() {
+      self.engine.tier2.publish_gin_entries(staged_gin);
+    }
+    if gin_applied || had_staged_gin {
       self.engine.tier2.gin_note_applied(outcome.commit_ts);
     }
+    self.publish_index_overlay();
     let hnsw_usage = HnswUsageCtx {
       org_id: OrgId::new(self.identity.login_auth.tenant_id.get()),
       db_id: DatabaseId::new(self.identity.login_auth.db_id.get()),
@@ -249,6 +247,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     &self,
     txn: &mut SqlTxn<B>,
     op_li: Vec<GinOp>,
+    staged_gin: &[(GinKey, GinEntry)],
     budget: TimeoutBudget,
   ) -> PgResult<()> {
     let mut table_id_li = Vec::new();
@@ -281,7 +280,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     self
       .engine
       .tier2
-      .gin_apply_op_li(&mut store, &alloc, ctx, op_li)
+      .gin_apply_op_li_with_staged(&mut store, &alloc, ctx, op_li, staged_gin)
       .await
       .map_err(|err| pg_error(err.sqlstate(), err.to_string()))
   }
@@ -296,60 +295,51 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     self.txn.fk_ref_cache.borrow_mut().clear();
   }
 
-  /// Discards in-transaction index-DDL undo entries after commit succeeds.
-  pub(in crate::sql) fn clear_index_undo(&mut self) {
-    self.txn.index_undo_li.borrow_mut().clear();
+  /// Publishes staged in-transaction `CREATE INDEX` descriptors after durable commit.
+  fn publish_index_overlay(&mut self) {
+    let final_metas = self.txn.index_overlay.borrow_mut().take_final_metas();
     self.txn.index_savepoint_li.clear();
-  }
-
-  /// Reverts all in-transaction index-DDL catalog and Tier-2 updates back to `mark`.
-  pub(in crate::sql) fn rollback_index_undo_to(&mut self, mark: usize) {
-    let mut undo_li = self.txn.index_undo_li.borrow_mut();
-    if undo_li.len() <= mark {
+    if final_metas.is_empty() {
       return;
     }
-    let mut reverted = false;
-    while undo_li.len() > mark {
-      let Some(item) = undo_li.pop() else {
-        break;
-      };
-      reverted = true;
-      if let Some((table_id, index_name)) = item.gin_drop {
-        let _ = self
-          .engine
-          .tier2
-          .drop_gin_by_name(&index_name, |tid| tid == table_id);
+    let mut bumped_dbs: Vec<(OrgId, DatabaseId)> = Vec::new();
+    for (org_id, db_id, meta) in final_metas {
+      let key = TableKey::new(org_id, db_id, meta.schema_id, meta.table_id);
+      self.engine.catalog.kv.cache().remove(key);
+      if let Some(embed) = self.engine.catalog.dir.borrow_mut().table_mut_in(
+        org_id,
+        db_id,
+        meta.schema_id,
+        meta.name.as_str(),
+      ) {
+        embed.meta = meta.clone();
       }
-      for prev in item.prev_tables {
-        let key = TableKey::new(
-          item.org_id,
-          item.db_id,
-          prev.meta.schema_id,
-          prev.meta.table_id,
-        );
-        self.engine.catalog.kv.cache().remove(key);
-        self.engine.evict_table_store(&prev.meta);
-        self.engine.catalog.dir.borrow_mut().insert_table(
-          item.org_id,
-          item.db_id,
-          prev.meta.name.to_string(),
-          prev,
-        );
+      self.engine.evict_table_store(&meta);
+      if !bumped_dbs.contains(&(org_id, db_id)) {
+        bumped_dbs.push((org_id, db_id));
       }
-      self
-        .engine
-        .bump_catalog_epoch(item.org_id, item.db_id, None);
     }
-    drop(undo_li);
-    if reverted {
-      self.plan.cached_catalog = None;
-      self.engine.clear_plan_cache();
+    for (org_id, db_id) in bumped_dbs {
+      self.engine.bump_catalog_epoch(org_id, db_id, None);
     }
+    self.plan.cached_catalog = None;
+    self.engine.clear_plan_cache();
   }
 
-  /// Reverts every in-transaction index-DDL catalog and Tier-2 update.
-  pub(in crate::sql) fn rollback_index_undo(&mut self) {
-    self.rollback_index_undo_to(0);
+  /// Truncates the transaction-private index overlay back to `mark` on savepoint rollback.
+  pub(in crate::sql) fn rollback_index_overlay_to(&mut self, mark: usize) {
+    let mut overlay = self.txn.index_overlay.borrow_mut();
+    if overlay.len() <= mark {
+      return;
+    }
+    overlay.truncate(mark);
+    drop(overlay);
+    self.plan.cached_catalog = None;
+  }
+
+  /// Discards all transaction-private staged index descriptors on rollback or drop.
+  pub(in crate::sql) fn rollback_index_overlay(&mut self) {
+    self.rollback_index_overlay_to(0);
     self.txn.index_savepoint_li.clear();
   }
 }

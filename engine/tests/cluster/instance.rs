@@ -306,9 +306,9 @@ fn broadcast_invalidation_wakes_every_worker_gate() -> TestResult {
   use anydb_base::Tso;
   #[cfg(target_os = "macos")]
   use hio::rt::run_each_unpinned_with;
+  use hio::rt::tuning::{CORE_NOTIFIED, CORE_SLEEPING, CoreState};
   #[cfg(not(target_os = "macos"))]
   use hio::{run_each, topo::Placement};
-  use hio::rt::tuning::{CORE_NOTIFIED, CORE_SLEEPING, CoreState};
 
   #[cfg(target_os = "macos")]
   let wake_li = run_each_unpinned_with(3, |_, _, b| b, |ctx| async move { ctx.local_wake() })?;

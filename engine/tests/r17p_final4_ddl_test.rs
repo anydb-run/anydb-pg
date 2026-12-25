@@ -10,10 +10,9 @@ use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{ConstraintKind, SYS_META_OBJ, TableMeta, table_range};
 use anydb_ddl::{DEFAULT_DDL_SHARD_CNT, DdlCall, DdlExecutor};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::{KeyRange as SpiKeyRange, KvStore};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_pg_engine::AnyDbConfig;
+use anydb_spi_kv::{KeyRange as SpiKeyRange, KvStore};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use probe_store::{ProbeMetric, ProbeStore};
@@ -68,7 +67,11 @@ async fn new_probe_session_on(
     .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
     .await?;
   let auth = auth_lookup(org, database, role).identity.clone();
-  Ok((metric, Rc::clone(&engine), EmbedSqlSession::new(engine, auth)))
+  Ok((
+    metric,
+    Rc::clone(&engine),
+    EmbedSqlSession::new(engine, auth),
+  ))
 }
 
 async fn new_session() -> Result<

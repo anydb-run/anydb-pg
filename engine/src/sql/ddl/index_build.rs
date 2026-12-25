@@ -9,6 +9,31 @@ use super::{
   prelude::*,
 };
 
+/// Builds a named GIN index registration descriptor without publishing it.
+pub(super) fn build_gin_spec(
+  table_meta: &TableMeta,
+  new_index: &IndexMeta,
+  index_name: &str,
+  tokenizer: TsConfig,
+  expression: bool,
+) -> PgResult<GinSpec> {
+  let Some(&col_id) = new_index.key_col_li.first() else {
+    return Err(pg_error(
+      SQLSTATE_INVALID_OBJECT_DEFINITION,
+      "GIN index requires at least one key column",
+    ));
+  };
+  Ok(GinSpec {
+    table_id: table_meta.table_id.get(),
+    index_id: new_index.index_id.get(),
+    phys_table_id: table_meta.phys_table_id,
+    col_id,
+    tokenizer,
+    expression,
+    index_name: index_name.to_owned(),
+  })
+}
+
 /// Registers a named GIN text-search index definition in `Tier2State`.
 pub(super) fn register_gin_index<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
@@ -18,23 +43,10 @@ pub(super) fn register_gin_index<B: KvStore + Clone + 'static>(
   tokenizer: TsConfig,
   expression: bool,
 ) -> PgResult<()> {
-  let Some(&col_id) = new_index.key_col_li.first() else {
-    return Err(pg_error(
-      SQLSTATE_INVALID_OBJECT_DEFINITION,
-      "GIN index requires at least one key column",
-    ));
-  };
+  let spec = build_gin_spec(table_meta, new_index, index_name, tokenizer, expression)?;
   engine
     .tier2
-    .register_gin_named(GinSpec {
-      table_id: table_meta.table_id.get(),
-      index_id: new_index.index_id.get(),
-      phys_table_id: table_meta.phys_table_id,
-      col_id,
-      tokenizer,
-      expression,
-      index_name: index_name.to_owned(),
-    })
+    .register_gin_named(spec)
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))
 }
 

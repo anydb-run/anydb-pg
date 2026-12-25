@@ -3,13 +3,13 @@
 use anydb_base::{
   DatabaseId, RoleId, SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INSUFFICIENT_PRIVILEGE,
 };
-use anydb_spi_tenant::CapMask;
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_pg_sysview::{
   BILLING_CURRENT_OID, BILLING_DATABASE_USAGE_OID, BILLING_ORG_USAGE_OID, BILLING_USAGE_DAILY_OID,
   BILLING_USAGE_HOURLY_OID, is_billing_view, virtual_relation,
 };
 use anydb_plan::{Error, PlanId, PlanIr, PlanNode, RoleContext, SchemaSnapshot, SysViewScanNode};
+use anydb_spi_tenant::CapMask;
 
 use crate::support::ctx;
 

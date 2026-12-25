@@ -93,7 +93,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     self
       .txn
       .index_savepoint_li
-      .push((name.to_owned(), self.txn.index_undo_li.borrow().len()));
+      .push((name.to_owned(), self.txn.index_overlay.borrow().len()));
     self.txn.after_trigger.borrow_mut().savepoint(name);
     self.output.out_tag = String::from("SAVEPOINT");
     Ok(())
@@ -195,7 +195,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .rposition(|(saved, _)| saved == name)
     {
       let (_, undo_mark) = self.txn.index_savepoint_li[pos];
-      self.rollback_index_undo_to(undo_mark);
+      self.rollback_index_overlay_to(undo_mark);
       self.txn.index_savepoint_li.truncate(pos + 1);
     }
     let mark = self
@@ -364,7 +364,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       }
       self.gin_discard();
       self.clear_pending_routine();
-      self.rollback_index_undo();
+      self.rollback_index_overlay();
       self.txn.notify_buf.rollback();
       pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
       self.restore_local_guc();
@@ -394,7 +394,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       }
       self.gin_discard();
       self.clear_pending_routine();
-      self.rollback_index_undo();
+      self.rollback_index_overlay();
       self.txn.notify_buf.rollback();
       pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
       self.restore_local_guc();
@@ -422,7 +422,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         }
         self.gin_discard();
         self.clear_pending_routine();
-        self.rollback_index_undo();
+        self.rollback_index_overlay();
         self.txn.notify_buf.rollback();
         self.restore_local_guc();
         if let Err(rollback_err) = pinned(|| self.rollback_plugin_txn(budget)).await {
@@ -434,16 +434,6 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         return Err(err);
       }
       self.txn.shared = None;
-      let had_index_ddl = !self.txn.index_undo_li.borrow().is_empty();
-      self.clear_index_undo();
-      if had_index_ddl {
-        self.engine.bump_catalog_epoch(
-          OrgId::new(self.identity.auth.tenant_id.get()),
-          DatabaseId::new(self.identity.auth.db_id.get()),
-          None,
-        );
-        self.plan.cached_catalog = None;
-      }
       // The storage commit is durable: a routine registration failure must
       // not roll back the transaction nor discard committed session state.
       if !self.txn.pending_routine_li.is_empty() {
@@ -504,7 +494,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     // the next statement, so reset everything before reporting the error.
     self.gin_discard();
     self.clear_pending_routine();
-    self.rollback_index_undo();
+    self.rollback_index_overlay();
     self.txn.notify_buf.rollback();
     AfterTriggerState::clear_all(&self.txn.after_trigger).await;
     self.restore_local_guc();
@@ -563,7 +553,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       self.release_xact_advisory().await;
       self.gin_discard();
       self.clear_pending_routine();
-      self.rollback_index_undo();
+      self.rollback_index_overlay();
       self.txn.notify_buf.rollback();
       pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
       self.restore_local_guc();

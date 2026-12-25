@@ -359,7 +359,11 @@ impl KvTxn for HijackFenceTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, fence_li: &[ShardFence], deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
     if self.armed.get() && !self.hijacked.get() && self.has_view_write {
       let seen = self.seen_commit_cnt.get() + 1;
       self.seen_commit_cnt.set(seen);
@@ -480,7 +484,10 @@ impl KvStore for HijackFenceKv {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

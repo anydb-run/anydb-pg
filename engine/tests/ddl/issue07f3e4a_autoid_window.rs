@@ -6,8 +6,7 @@ use anydb_autoid::{AutoIdCfg, AutoIdKey, AutoIdKind, BoundedAutoIdCache, KvAutoI
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, Tso};
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::RuntimeInvalidation;
-use anydb_pg_engine::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, RuntimeInvalidation};
 use hio::MockRuntime;
 
 use crate::support;

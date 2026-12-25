@@ -10,12 +10,11 @@ use anydb_catalog::{
   cancel_signal_key, node_lease_key, repl_slot_key,
 };
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::{KvErr, KvStore};
 use anydb_net::pid_node_id;
-use anydb_pg_engine::{EngineCtx, cluster::EmbedCancelListener};
+use anydb_pg_engine::{AnyDbConfig, EngineCtx, cluster::EmbedCancelListener};
 use anydb_pg_repl::SlotState;
 use anydb_pg_server::cluster::CancelListenerSpi;
-use anydb_pg_engine::AnyDbConfig;
+use anydb_spi_kv::{KvErr, KvStore};
 use hio::MockRuntime;
 use probe_store::{ProbeCdcFeed, ProbeFault, ProbeStore};
 use shared_mock::{GatePoint, SharedMockClient};
@@ -46,14 +45,20 @@ fn slot_row(org_id: u64, db_id: u64, idx: usize) -> (Vec<u8>, Vec<u8>) {
   )
 }
 
-async fn put_pairs<B: KvStore + Clone + 'static>(catalog: &Catalog<B>, pair_li: &[RawPair]) -> TestResult {
+async fn put_pairs<B: KvStore + Clone + 'static>(
+  catalog: &Catalog<B>,
+  pair_li: &[RawPair],
+) -> TestResult {
   for chunk in pair_li.chunks(200) {
     catalog.put_raw_li(chunk, TimeoutBudget::empty()).await?;
   }
   Ok(())
 }
 
-async fn stage_wire_signals<B: KvStore + Clone + 'static>(node: &EngineCtx<B>, cnt: usize) -> TestResult<u64> {
+async fn stage_wire_signals<B: KvStore + Clone + 'static>(
+  node: &EngineCtx<B>,
+  cnt: usize,
+) -> TestResult<u64> {
   let ts = node.probe().tso.tso().await?;
   let target = u64::from(pid_node_id(node.node_pid_u32()));
   let auth = CancelAuth::wire_secret(b"r8k7").ok_or("wire secret")?;
@@ -107,7 +112,11 @@ fn r8k7_cancel_scan_pages_cleans_in_batches_and_keeps_bounded_requests() -> Test
         "every replayed signal row must be reclaimed"
       );
       assert!(
-        metric.write_commit_cnt.get().saturating_sub(prewrite_before) >= 5,
+        metric
+          .write_commit_cnt
+          .get()
+          .saturating_sub(prewrite_before)
+          >= 5,
         "cleanup must commit in bounded delete batches"
       );
       assert_bounded(&metric.scan_limit_li.borrow(), "cancel scan");

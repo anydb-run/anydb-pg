@@ -4,10 +4,11 @@
 //! every field has one owner: identity, transaction, wire environment, GUC,
 //! plan cache, rendered output and billing.
 
-use core::cell::RefCell;
+use core::{cell::RefCell, mem::take};
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{SqlType, TimeoutBudget, TimeoutCfg, Tso};
+use anydb_base::{DatabaseId, SqlType, TableId, TimeoutBudget, TimeoutCfg, Tso};
+use anydb_catalog::{SchemaFence, TableMeta};
 use anydb_pg_proto::{FormatCode, TransactionStatus};
 use anydb_pg_server::notify::NotifyBuffer;
 use anydb_spi_kv::KvStore;
@@ -17,8 +18,8 @@ use hio_sync::{Mutex, Notify};
 use ihash::HashMap;
 
 use super::{
-  AfterTriggerState, CopyInPayload, CopyInState, CopyOutPayload, EmbedTable, LocalGucUndo,
-  MultiOut, PendingRoutine, Portal, Prepared, SqlCursor, copy_stream,
+  AfterTriggerState, CopyInPayload, CopyInState, CopyOutPayload, LocalGucUndo, MultiOut,
+  PendingRoutine, Portal, Prepared, SqlCursor, copy_stream,
 };
 use crate::{
   RuntimeMetric,
@@ -29,17 +30,143 @@ use crate::{
   tier2::GinPending,
 };
 
-/// In-memory catalog and Tier-2 state snapshot captured before an in-transaction `CREATE INDEX`.
+/// One staged in-transaction `CREATE INDEX` update kept private to `TxnPlane`.
 #[derive(Clone)]
-pub(crate) struct PendingIndexUndo {
+pub(crate) struct StagedIndexStep {
   pub(crate) org_id: OrgId,
-  pub(crate) db_id: anydb_base::DatabaseId,
-  pub(crate) prev_tables: Vec<EmbedTable>,
-  pub(crate) gin_drop: Option<(u64, String)>,
+  pub(crate) db_id: DatabaseId,
+  /// Pre-transaction committed fences captured the first time a table is staged.
+  pub(crate) base_fences: Vec<(TableId, SchemaFence)>,
+  /// Updated descriptors produced by this statement.
+  pub(crate) metas: Vec<TableMeta>,
 }
 
-/// Shared per-transaction log of in-transaction index-DDL undo entries.
-pub(crate) type IndexUndoLog = Rc<RefCell<Vec<PendingIndexUndo>>>;
+/// Session-private overlay of uncommitted `CREATE INDEX` table descriptors.
+///
+/// Uncommitted index builds never mutate the shared `EngineCtx` catalog or
+/// Tier-2 registries before `COMMIT`; savepoint and full rollbacks simply
+/// truncate this private stack.
+#[derive(Default)]
+pub(crate) struct IndexOverlay {
+  steps: Vec<StagedIndexStep>,
+}
+
+impl IndexOverlay {
+  #[inline]
+  pub(crate) fn is_empty(&self) -> bool {
+    self.steps.is_empty()
+  }
+
+  #[inline]
+  pub(crate) fn len(&self) -> usize {
+    self.steps.len()
+  }
+
+  #[inline]
+  pub(crate) fn truncate(&mut self, mark: usize) {
+    self.steps.truncate(mark);
+  }
+
+  #[inline]
+  pub(crate) fn push(&mut self, step: StagedIndexStep) {
+    self.steps.push(step);
+  }
+
+  #[inline]
+  pub(crate) fn has_base_fence(&self, table_id: TableId) -> bool {
+    self
+      .steps
+      .iter()
+      .any(|step| step.base_fences.iter().any(|(id, _)| *id == table_id))
+  }
+
+  /// Returns the latest uncommitted descriptor for `(org_id, db_id, table_id)`, if any.
+  pub(crate) fn table_meta(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    table_id: TableId,
+  ) -> Option<&TableMeta> {
+    self.steps.iter().rev().find_map(|step| {
+      (step.org_id == org_id && step.db_id == db_id)
+        .then(|| {
+          step
+            .metas
+            .iter()
+            .rev()
+            .find(|meta| meta.table_id == table_id)
+        })
+        .flatten()
+    })
+  }
+
+  /// Returns the newest staged descriptor per touched table in `(org_id, db_id)`.
+  pub(crate) fn latest_metas(&self, org_id: OrgId, db_id: DatabaseId) -> Vec<&TableMeta> {
+    let mut seen: Vec<TableId> = Vec::new();
+    let mut out = Vec::new();
+    for step in self.steps.iter().rev() {
+      if step.org_id != org_id || step.db_id != db_id {
+        continue;
+      }
+      for meta in step.metas.iter().rev() {
+        if !seen.contains(&meta.table_id) {
+          seen.push(meta.table_id);
+          out.push(meta);
+        }
+      }
+    }
+    out
+  }
+
+  /// Returns the earliest pre-transaction fence recorded for each touched table.
+  pub(crate) fn base_fences(&self) -> Vec<(TableId, SchemaFence)> {
+    let mut seen: Vec<TableId> = Vec::new();
+    let mut out = Vec::new();
+    for step in &self.steps {
+      for &(table_id, fence) in &step.base_fences {
+        if !seen.contains(&table_id) {
+          seen.push(table_id);
+          out.push((table_id, fence));
+        }
+      }
+    }
+    out
+  }
+
+  /// Returns all table identifiers staged in this transaction.
+  pub(crate) fn staged_table_ids(&self) -> Vec<TableId> {
+    let mut out = Vec::new();
+    for step in &self.steps {
+      for meta in &step.metas {
+        if !out.contains(&meta.table_id) {
+          out.push(meta.table_id);
+        }
+      }
+    }
+    out
+  }
+
+  /// Drains the final descriptor per `(org_id, db_id, table_id)` to publish after commit.
+  pub(crate) fn take_final_metas(&mut self) -> Vec<(OrgId, DatabaseId, TableMeta)> {
+    let steps = take(&mut self.steps);
+    let mut seen: Vec<(OrgId, DatabaseId, TableId)> = Vec::new();
+    let mut out = Vec::new();
+    for step in steps.into_iter().rev() {
+      let (org_id, db_id) = (step.org_id, step.db_id);
+      for meta in step.metas.into_iter().rev() {
+        let key = (org_id, db_id, meta.table_id);
+        if !seen.contains(&key) {
+          seen.push(key);
+          out.push((org_id, db_id, meta));
+        }
+      }
+    }
+    out
+  }
+}
+
+/// Shared session-local overlay handle passed only across the transaction/DDL boundary.
+pub(crate) type IndexOverlayHandle = Rc<RefCell<IndexOverlay>>;
 
 /// Effective and login identity of one session.
 pub(super) struct IdentityPlane {
@@ -99,9 +226,9 @@ pub(super) struct TxnPlane<B: KvStore> {
   pub(super) pending_routine_li: Vec<PendingRoutine>,
   /// Pending-routine length at each open savepoint, keyed by savepoint name.
   pub(super) routine_savepoint_li: Vec<(String, usize)>,
-  /// In-memory catalog/Tier-2 updates from in-transaction `CREATE INDEX` statements.
-  pub(super) index_undo_li: Rc<RefCell<Vec<PendingIndexUndo>>>,
-  /// Index-undo length at each open savepoint, keyed by savepoint name.
+  /// Session-private staged descriptors from in-transaction `CREATE INDEX` statements.
+  pub(super) index_overlay: IndexOverlayHandle,
+  /// Staged overlay length at each open savepoint, keyed by savepoint name.
   pub(super) index_savepoint_li: Vec<(String, usize)>,
   /// Session/transaction AFTER trigger and deferred constraint queue state.
   pub(super) after_trigger: Rc<RefCell<AfterTriggerState>>,

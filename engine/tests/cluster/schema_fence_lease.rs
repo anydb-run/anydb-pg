@@ -5,8 +5,7 @@ use std::{error, time::Instant};
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget};
 use anydb_catalog::{CatalogInvalidation, SchemaFence};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::EngineCtx;
-use anydb_pg_engine::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EngineCtx};
 use hio::MockRuntime;
 
 use crate::support;

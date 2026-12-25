@@ -3,10 +3,9 @@
 use std::{error, rc::Rc};
 
 use anydb_mock_kv::ScopedMemKvStore;
-use anydb_spi_kv::KvStore;
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_pg_engine::AnyDbConfig;
+use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -18,7 +17,10 @@ fn diag(error: Box<anydb_base::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", error.message, error.sqlstate).into()
 }
 
-async fn run_ids<B: KvStore + Clone + 'static>(session: &mut EmbedSqlSession<B>, sql: &str) -> TestResult<Vec<String>> {
+async fn run_ids<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
+  sql: &str,
+) -> TestResult<Vec<String>> {
   let abort = AbortSource::new();
   let out = session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -38,7 +40,10 @@ async fn run_ids<B: KvStore + Clone + 'static>(session: &mut EmbedSqlSession<B>,
   Ok(ids)
 }
 
-async fn run_explain<B: KvStore + Clone + 'static>(session: &mut EmbedSqlSession<B>, sql: &str) -> TestResult<String> {
+async fn run_explain<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
+  sql: &str,
+) -> TestResult<String> {
   Ok(run_ids(session, sql).await?.join("\n"))
 }
 

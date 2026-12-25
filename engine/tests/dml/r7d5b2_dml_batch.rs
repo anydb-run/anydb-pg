@@ -5,9 +5,8 @@ use std::{error, future::Future, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::MockKvCluster;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup};
 use anydb_spi_kv::KvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, QueryOutcome, auth::auth_lookup};
-use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use probe_store::{ProbeMetric, ProbeStore};
 use simple::exec;
@@ -67,7 +66,10 @@ fn cell_text(out: &QueryOutcome, row: usize, col: usize) -> String {
     .map_or_else(String::new, |raw| String::from_utf8_lossy(raw).into_owned())
 }
 
-async fn seed_table<B: KvStore + Clone + 'static>(session: &mut EmbedSqlSession<B>, row_cnt: i64) -> TestResult {
+async fn seed_table<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
+  row_cnt: i64,
+) -> TestResult {
   exec(
     session,
     "CREATE TABLE batch_t (id int8 PRIMARY KEY, v int8)",

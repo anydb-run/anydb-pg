@@ -8,8 +8,8 @@
 
 use core::{mem, pin::pin};
 
-use anydb_cdc::{CdcChange, ResolvedHeap};
 use anydb_base::PgDiag;
+use anydb_cdc::{CdcChange, ResolvedHeap};
 use anydb_pg_proto::{PgOutputVersion, PgResult, ReplFrame, ReplStreamSpi};
 use hio::{Either, select};
 use hio_sync::AbortToken;

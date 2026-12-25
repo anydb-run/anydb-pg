@@ -5,15 +5,14 @@ mod support;
 use std::{error, rc::Rc};
 
 use anydb_base::{LeaseOwnerId, OrgId, TimeoutBudget, TimeoutCeiling};
-use anydb_spi_type::KeyspaceCodec;
 use anydb_catalog::{Catalog, GcLease, MeshLockWake, NodeLease, node_lease_key};
 use anydb_ddl::{GcLeaseStamp, GcQueue};
 use anydb_index::Handle;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::KvStore;
-use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_pg_engine::AnyDbConfig;
+use anydb_spi_kv::KvStore;
+use anydb_spi_type::KeyspaceCodec;
 use anydb_store::{SqlTxn, SqlTxnCfg, row_prefix, ssi_write_key};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -360,7 +359,11 @@ fn two_nodes_keep_later_epoch_and_fail_write_skew() -> TestResult {
     let peer = Rc::new(f.engine.clone_core(&cfg)?);
     peer.mark_db_stale(OrgId::new(f.org.tenant_id), f.db.db_id, 0, None);
     peer
-      .ensure_db_loaded(OrgId::new(f.org.tenant_id), f.db.db_id, TimeoutBudget::empty())
+      .ensure_db_loaded(
+        OrgId::new(f.org.tenant_id),
+        f.db.db_id,
+        TimeoutBudget::empty(),
+      )
       .await?;
     let mut node_a = EmbedSqlSession::new(
       Rc::clone(&f.engine),

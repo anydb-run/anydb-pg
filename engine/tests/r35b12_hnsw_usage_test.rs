@@ -5,9 +5,8 @@ use std::error::Error;
 use anydb_base::{DatabaseId, IndexId, OrgId, TimeoutBudget};
 use anydb_index::{KvHnsw, NodeWrite, VectorMetric};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_pg_engine::{AnyDbConfig, EngineCtx, tier2::HnswUsageIndexForTest};
 use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_pg_engine::{EngineCtx, tier2::HnswUsageIndexForTest};
-use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use ordkey::prefix_end;
 

@@ -6,9 +6,9 @@
 //! local `engine/cdc` feed filters the applied writes and bidirectional
 //! replication can never echo.
 
+use anydb_pg_proto::PgOutputVersion;
 use anydb_spi_sql::{ReplSourceSpi, ReplicaTag, SqlErr, SqlResult};
 use anydb_spi_type::EngineId;
-use anydb_pg_proto::PgOutputVersion;
 use hio_sync::AbortToken;
 
 use crate::{

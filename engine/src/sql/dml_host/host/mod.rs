@@ -10,6 +10,7 @@ use anydb_exec::{
   BeforeOutcome, DmlHostSpi, Error as ExecError, PartitionTarget, Result as ExecResult,
   defer_default_for,
 };
+use anydb_plan::CatalogView;
 use anydb_spi_kv::KvStore;
 use anydb_trigger::{Enable, Level, ReplRole, TriggerMask, TriggerSet};
 
@@ -120,12 +121,19 @@ fn partition_root_meta<B: KvStore + Clone + 'static>(
       break;
     };
     let parent = bridge
-      .engine
       .catalog
-      .dir
-      .borrow()
-      .table_by_id(org_id, db_id, parent_id)
-      .map(|embed| embed.meta.clone());
+      .as_deref()
+      .and_then(|cat| cat.table_by_id(parent_id))
+      .map(|snap| snap.meta.clone())
+      .or_else(|| {
+        bridge
+          .engine
+          .catalog
+          .dir
+          .borrow()
+          .table_by_id(org_id, db_id, parent_id)
+          .map(|embed| embed.meta.clone())
+      });
     let Some(parent) = parent else {
       break;
     };
@@ -171,6 +179,16 @@ fn ensure_partition_gin_alias<B: KvStore + Clone + 'static>(
       })
       .collect()
   };
+  if bridge
+    .gin_pending
+    .borrow()
+    .has_staged_gin(root.table_id.get())
+  {
+    bridge
+      .gin_pending
+      .borrow_mut()
+      .stage_partition_aliases(child, root);
+  }
   for spec in specs {
     if let Err(err) = bridge.engine.tier2.register_gin_named(spec) {
       log::warn!(
@@ -259,7 +277,11 @@ impl<'a, B: KvStore + Clone + 'static> EmbedDmlHost<'a, B> {
     if root_table.table_id != table.table_id {
       ensure_partition_gin_alias(bridge, &table, &root_table);
     }
-    let has_gin = bridge.engine.tier2.has_gin(table.table_id.get());
+    let has_gin = bridge.engine.tier2.has_gin(table.table_id.get())
+      || bridge
+        .gin_pending
+        .borrow()
+        .has_staged_gin(table.table_id.get());
     let has_hnsw = root_table
       .index_li
       .iter()

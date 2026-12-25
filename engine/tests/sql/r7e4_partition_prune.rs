@@ -4,17 +4,11 @@ use std::{error, rc::Rc};
 
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
-use anydb_pg_engine::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use hio::MockRuntime;
 use probe_store::{ProbeMetric, ProbeStore};
 
-use crate::{
-  probe_store,
-  row::row_li,
-  simple::exec,
-  support,
-};
+use crate::{probe_store, row::row_li, simple::exec, support};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 

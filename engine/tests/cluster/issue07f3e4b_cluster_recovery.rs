@@ -11,13 +11,12 @@ use anydb_catalog::{CancelAuth, CancelReason, CancelSignal};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_net::{encode_pid, pid_node_id};
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx,
+  AnyDbConfig, EmbedSqlSession, EngineCtx,
   auth::auth_lookup,
   cluster::{EmbedCancelListener, EmbedNotifyListener},
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_pg_server::cluster::{CancelListenerSpi, NotifyListenerSpi};
-use anydb_pg_engine::AnyDbConfig;
 use flaky_feed::FlakyFeed;
 use hio::MockRuntime;
 use simple::try_exec;

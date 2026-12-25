@@ -8,7 +8,7 @@ use std::{env, fs, path::PathBuf, rc::Rc};
 
 use anydb_base::{MemTracker, core_mem_tracker_or_init, next_mem_query_id};
 use anydb_pg_sysview::{GucWrite, SequenceState};
-use anydb_plan::opt::ReorderReport;
+use anydb_plan::{CatalogView, opt::ReorderReport};
 use anydb_spi_kv::KvStore;
 use anydb_store::KvRelTxn;
 
@@ -20,10 +20,7 @@ use super::{
 use crate::{
   engine::{EmbedCatalog, SequenceEvalGuard},
   pl_host::{EmbedRoutineHost, HostReq, RoutineTrampoline, SpiCache},
-  sql::{
-    dml_host::{FkRefCache, HnswBuffer, MIN_WORK_MEM, run_dml_cte},
-    plane::PendingIndexUndo,
-  },
+  sql::dml_host::{FkRefCache, HnswBuffer, MIN_WORK_MEM, run_dml_cte},
   static_rel::StaticScanMap,
 };
 
@@ -71,8 +68,6 @@ pub(crate) struct BridgeCtx<'a, B: KvStore + Clone + 'static> {
   pub hnsw_pending: Rc<RefCell<HnswBuffer>>,
   /// Transaction-scoped FK parent key cache.
   pub fk_ref_cache: Rc<RefCell<FkRefCache>>,
-  /// Transaction-scoped undo snapshots for in-transaction index creation.
-  pub index_undo_li: Rc<RefCell<Vec<PendingIndexUndo>>>,
   /// Per-session sequence state for `nextval`, `setval`, and `currval`.
   pub sequence: Rc<RefCell<SequenceState>>,
   /// Whether the GIN index is consistent with this statement's snapshot.
@@ -120,7 +115,27 @@ impl<B: KvStore + Clone + 'static> BridgeCtx<'_, B> {
   }
 
   pub fn table_meta(&self, table_id: TableId) -> PgResult<TableMeta> {
-    table_meta_for(self.engine, self.auth, table_id)
+    let mut meta = table_meta_for(self.engine, self.auth, table_id)?;
+    if let Some(catalog) = self.catalog.as_deref()
+      && !catalog.is_shared
+      && let Some(snap) = catalog.table_by_id(table_id)
+    {
+      let mut added = false;
+      for idx in &snap.meta.index_li {
+        if !meta
+          .index_li
+          .iter()
+          .any(|live| live.index_id == idx.index_id)
+        {
+          meta.index_li.push(idx.clone());
+          added = true;
+        }
+      }
+      if added {
+        meta.table_version = meta.table_version.max(snap.meta.table_version);
+      }
+    }
+    Ok(meta)
   }
 }
 mod plan;

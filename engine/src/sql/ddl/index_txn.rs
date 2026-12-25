@@ -5,47 +5,27 @@
 //! while GIN indexes write sharded postings and metadata mutations inside the
 //! same caller [`SqlTxn`] so `COMMIT` and `ROLLBACK` remain atomic.
 
+use core::cell::RefCell;
+
 use anydb_base::{DatabaseId, tso_physical_ms};
 use anydb_catalog::{
-  CatalogMutation, CatalogOp, SchemaDiffKind, SchemaPublishReq, SchemaVerState, TableMeta,
-  obj_key, schema_publish_li, schema_ver_key,
+  CatalogMutation, CatalogOp, SchemaDiffKind, SchemaFence, SchemaPublishReq, SchemaVerState,
+  TableMeta, obj_key, schema_publish_li, schema_ver_key,
 };
 use anydb_ddl::{DdlCall, Error as DdlError, TxnIndexReq};
 use anydb_fts::store::KvGinStore;
 use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_store::{Error as StoreError, LocalKeyState, SqlTxn, TableStore};
 
-use super::{
-  alter_object::remap_index_for_child,
-  index_build::register_gin_index,
-  prelude::*,
-};
+use super::{alter_object::remap_index_for_child, index_build::build_gin_spec, prelude::*};
 use crate::{
   engine::OrgId,
   sql::{
     dml_host::scan::TablePageCursor,
-    plane::{IndexUndoLog, PendingIndexUndo},
+    plane::{IndexOverlayHandle, StagedIndexStep},
   },
+  tier2::{GinEntry, GinKey, GinOp, GinPending, build_gin_entry},
 };
-
-/// Evicts a transaction-local GIN registration if the statement aborts before completion.
-struct GinRegistrationGuard<'a, B: KvStore + Clone + 'static> {
-  engine: &'a EngineCtx<B>,
-  index_name: &'a str,
-  table_id: u64,
-  armed: bool,
-}
-
-impl<B: KvStore + Clone + 'static> Drop for GinRegistrationGuard<'_, B> {
-  fn drop(&mut self) {
-    if self.armed {
-      let _removed = self
-        .engine
-        .tier2
-        .drop_gin_by_name(self.index_name, |tid| tid == self.table_id);
-    }
-  }
-}
 
 /// Projects only the table columns feeding the table's registered GIN indexes.
 struct GinProjection {
@@ -183,7 +163,8 @@ pub(super) struct TxnIndexBuildReq<'a, B: KvStore + Clone + 'static> {
   pub(super) engine: &'a EngineCtx<B>,
   pub(super) auth: &'a SessionIdentity,
   pub(super) txn: Option<Rc<Mutex<SqlTxn<B>>>>,
-  pub(super) index_undo_li: Option<&'a IndexUndoLog>,
+  pub(super) index_overlay: Option<&'a IndexOverlayHandle>,
+  pub(super) gin_pending: Option<&'a Rc<RefCell<GinPending>>>,
   pub(super) budget: TimeoutBudget,
   pub(super) abort: hio_sync::AbortToken,
   pub(super) table_meta: &'a TableMeta,
@@ -197,7 +178,30 @@ pub(super) struct TxnIndexBuildReq<'a, B: KvStore + Clone + 'static> {
   pub(super) is_partitioned: bool,
 }
 
+/// Builds a backfill `GinOp::Upsert` targeting one staged GIN column.
+fn staged_gin_upsert(
+  table_id: u64,
+  handle: &anydb_index::Handle,
+  row: &[OwnedDatum],
+  col_pos_li: &[(ColId, usize)],
+  col_id: ColId,
+) -> Option<GinOp> {
+  let (_, ord) = col_pos_li.iter().find(|(cid, _)| *cid == col_id)?;
+  let Some(OwnedDatum::Text(text)) = row.get(*ord) else {
+    return None;
+  };
+  Some(GinOp::Upsert {
+    table_id,
+    handle: handle.clone(),
+    text_li: vec![(col_id, text.to_string())],
+  })
+}
+
 /// Executes an explicit-transaction `CREATE INDEX` inside the caller's `SqlTxn`.
+///
+/// Metadata descriptors and GIN registrations remain private to `TxnPlane`
+/// until `COMMIT`, so concurrent sessions never see uncommitted indexes and
+/// rollbacks never touch the shared directory or Tier-2 registries.
 pub(super) async fn run_index_in_txn<B: KvStore + Clone + 'static>(
   req: TxnIndexBuildReq<'_, B>,
 ) -> PgResult<()> {
@@ -205,7 +209,8 @@ pub(super) async fn run_index_in_txn<B: KvStore + Clone + 'static>(
     engine,
     auth,
     txn,
-    index_undo_li,
+    index_overlay,
+    gin_pending,
     budget,
     abort,
     table_meta,
@@ -219,31 +224,28 @@ pub(super) async fn run_index_in_txn<B: KvStore + Clone + 'static>(
     is_partitioned,
   } = req;
   let Some(txn_rc) = txn else {
-    return Err(internal("in-transaction index build requires a transaction"));
+    return Err(internal(
+      "in-transaction index build requires a transaction",
+    ));
+  };
+  let Some(overlay_handle) = index_overlay else {
+    return Err(pg_error(
+      SQLSTATE_ACTIVE_SQL_TRANSACTION,
+      "CREATE INDEX cannot run in this nested transaction context",
+    ));
   };
   let org_id = OrgId::new(auth.tenant_id.get());
   let db_id = DatabaseId::new(auth.db_id.get());
-  let mut gin_guard = GinRegistrationGuard {
-    engine,
-    index_name,
-    table_id: table_meta.table_id.get(),
-    armed: false,
-  };
+  let mut staged_gin: Option<(GinKey, GinEntry)> = None;
   let mut updated_metas: Vec<TableMeta> = Vec::with_capacity(target_meta_li.len() + 1);
   if is_gin {
     if gin_registrable {
-      register_gin_index(
-        engine,
-        table_meta,
-        new_index,
-        index_name,
-        gin_cfg,
-        gin_expression,
-      )?;
-      gin_guard.armed = true;
+      let spec = build_gin_spec(table_meta, new_index, index_name, gin_cfg, gin_expression)?;
+      staged_gin =
+        Some(build_gin_entry(spec).map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?);
     }
     let mut guard = txn_rc.lock().await;
-    if gin_registrable {
+    if let Some((gin_key, gin_entry)) = staged_gin.as_ref() {
       let alloc = GinDocAllocator::new(engine.catalog.auto_id.as_ref());
       let tso_ms = tso_physical_ms(engine.store.tso.tso().await.map_err(store_diag)?);
       let gin_ctx = GinWriteCtx {
@@ -253,7 +255,8 @@ pub(super) async fn run_index_in_txn<B: KvStore + Clone + 'static>(
         budget,
       };
       engine.track_gin_sidecars(&mut guard, table_meta.table_id.get());
-      let gin_col_li = engine.tier2.gin_col_id_li(table_meta.table_id.get());
+      let gin_col_li = [gin_entry.col_id];
+      let staged_slice = [(*gin_key, gin_entry.clone())];
       for target_meta in target_meta_li {
         let target_store =
           TableStore::new(target_meta.clone(), handle_col(target_meta)).map_err(store_diag)?;
@@ -268,11 +271,12 @@ pub(super) async fn run_index_in_txn<B: KvStore + Clone + 'static>(
           };
           let mut op_li = Vec::with_capacity(page.len());
           for (handle, val_li) in page {
-            if let Some(op) = engine.tier2.gin_op_upsert(
+            if let Some(op) = staged_gin_upsert(
               table_meta.table_id.get(),
               &handle,
               &val_li,
               &gin_proj.col_pos_li,
+              gin_entry.col_id,
             ) {
               op_li.push(op);
             }
@@ -281,7 +285,7 @@ pub(super) async fn run_index_in_txn<B: KvStore + Clone + 'static>(
             let mut store = KvGinStore::new(&mut guard);
             engine
               .tier2
-              .gin_apply_op_li(&mut store, &alloc, gin_ctx, op_li)
+              .gin_apply_op_li_with_staged(&mut store, &alloc, gin_ctx, op_li, &staged_slice)
               .await
               .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
           }
@@ -353,39 +357,29 @@ pub(super) async fn run_index_in_txn<B: KvStore + Clone + 'static>(
     }
   }
 
-  let prev_tables: Vec<EmbedTable> = {
+  let base_fences = {
+    let overlay = overlay_handle.borrow();
     let dir = engine.catalog.dir.borrow();
     updated_metas
       .iter()
-      .filter_map(|meta| dir.table_by_id(org_id, db_id, meta.table_id).cloned())
+      .filter(|meta| !overlay.has_base_fence(meta.table_id))
+      .filter_map(|meta| {
+        dir
+          .table_by_id(org_id, db_id, meta.table_id)
+          .map(|embed| (meta.table_id, SchemaFence::from_meta(&embed.meta)))
+      })
       .collect()
   };
-  if let Some(undo_li) = index_undo_li {
-    undo_li.borrow_mut().push(PendingIndexUndo {
-      org_id,
-      db_id,
-      prev_tables,
-      gin_drop: (is_gin && gin_registrable)
-        .then(|| (table_meta.table_id.get(), index_name.to_owned())),
-    });
+  if let Some(staged) = staged_gin
+    && let Some(pending) = gin_pending
+  {
+    pending.borrow_mut().stage_gin(staged);
   }
-  for meta in updated_metas {
-    engine.catalog.kv.cache().remove(TableKey::new(
-      org_id,
-      db_id,
-      meta.schema_id,
-      meta.table_id,
-    ));
-    if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
-      org_id,
-      db_id,
-      meta.schema_id,
-      meta.name.as_str(),
-    ) {
-      embed.meta = meta.clone();
-    }
-    engine.evict_table_store(&meta);
-  }
-  gin_guard.armed = false;
+  overlay_handle.borrow_mut().push(StagedIndexStep {
+    org_id,
+    db_id,
+    base_fences,
+    metas: updated_metas,
+  });
   Ok(())
 }

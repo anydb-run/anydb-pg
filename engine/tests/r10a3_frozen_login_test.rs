@@ -27,17 +27,29 @@ fn engine() -> Result<MockEngine, BoxError> {
   )?))
 }
 
-async fn set_frozen(engine: &EngineCtx<ScopedMemKvStore>, tenant: u64, principal: u64, frozen: bool) -> Result<(), BoxError> {
+async fn set_frozen(
+  engine: &EngineCtx<ScopedMemKvStore>,
+  tenant: u64,
+  principal: u64,
+  frozen: bool,
+) -> Result<(), BoxError> {
   let tid = TenantId::new(tenant).ok_or("zero tenant")?;
   let mut txn = engine
     .rel_catalog()
-    .begin(tid, DatabaseId::new(0), SchemaId::new(0), PrincipalRow::TABLE)
+    .begin(
+      tid,
+      DatabaseId::new(0),
+      SchemaId::new(0),
+      PrincipalRow::TABLE,
+    )
     .await?;
   let key = PrincipalRowKey {
     tenant_id: tenant,
     principal_id: principal,
   };
-  let mut row = PrincipalRow::get(&txn, &key).await?.ok_or("principal missing")?;
+  let mut row = PrincipalRow::get(&txn, &key)
+    .await?
+    .ok_or("principal missing")?;
   row.frozen = frozen;
   PrincipalRow::put(&mut txn, &row).await?;
   txn.commit().await?;
@@ -72,28 +84,17 @@ fn frozen_account_is_rejected_by_pg_login_and_restored_after_unfreeze() -> TestR
     let token = abort.token();
 
     // Baseline login resolves.
-    assert!(
-      auth
-        .resolve_auth(&req, None, &token)
-        .await
-        .is_ok()
-    );
+    assert!(auth.resolve_auth(&req, None, &token).await.is_ok());
 
     set_frozen(&engine, org.tenant_id, role.role_id.get(), true).await?;
     assert!(
-      auth
-        .resolve_auth(&req, None, &token)
-        .await
-        .is_err(),
+      auth.resolve_auth(&req, None, &token).await.is_err(),
       "frozen account must be rejected during authentication"
     );
 
     set_frozen(&engine, org.tenant_id, role.role_id.get(), false).await?;
     assert!(
-      auth
-        .resolve_auth(&req, None, &token)
-        .await
-        .is_ok(),
+      auth.resolve_auth(&req, None, &token).await.is_ok(),
       "unfrozen account must log in again"
     );
     Ok(())

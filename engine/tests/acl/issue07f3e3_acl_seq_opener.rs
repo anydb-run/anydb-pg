@@ -155,8 +155,7 @@ fn role_default_guc_enforces_switch_rules_db_scope_and_revocation() -> TestResul
       .ensure_db_loaded(f.org_id, db_b_id, TimeoutBudget::empty())
       .await
       .map_err(|e| e.to_string())?;
-    let peer_auth =
-      PgOrgAuth::new(Rc::clone(&peer), Some("rev07f3e3_role"));
+    let peer_auth = PgOrgAuth::new(Rc::clone(&peer), Some("rev07f3e3_role"));
     let id_peer = login(&peer_auth, "rev07f3e3_role", "self_u", "db_b").await?;
     let mut sess_peer = EmbedSqlSession::new(Rc::clone(&peer), id_peer);
     assert_eq!(

@@ -7,7 +7,8 @@ use anydb_pg_proto::PgResult;
 use crate::support::{MockInstance, new_instance};
 
 /// Keep the instance alive until its session has been dropped.
-pub(super) async fn new_session() -> Result<(MockInstance, SessionHandle<ScopedMemKvStore>), String> {
+pub(super) async fn new_session() -> Result<(MockInstance, SessionHandle<ScopedMemKvStore>), String>
+{
   let instance = new_instance(AnyDbConfig::default())
     .await
     .map_err(|error| error.to_string())?;

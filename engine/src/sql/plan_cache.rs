@@ -143,6 +143,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
 
   /// Returns `prepared`'s cached plan when session facts and table versions match.
   pub(super) fn cached_plan_entry(&self, prepared: &Prepared) -> Option<Rc<CachedPlanEntry>> {
+    if !self.txn.index_overlay.borrow().is_empty() {
+      return None;
+    }
     let cached = prepared.cached_plan.as_ref()?;
     if cached.cache_gen != self.engine.plan_cache_gen()
       || cached.role_id != RoleId::new(self.identity.auth.principal_id.get())
@@ -167,6 +170,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     normalized_sql: &str,
     param_type_li: &[SqlType],
   ) -> Option<Rc<CachedPlanEntry>> {
+    if !self.txn.index_overlay.borrow().is_empty() {
+      return None;
+    }
     let scope = self.plan_scope_ref();
     let key = scope.key_ref(param_type_li, normalized_sql, &[]);
     let entry = {
@@ -308,6 +314,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   }
 
   fn cache_insert(&self, key_sql: &str, param_type_li: &[SqlType], entry: &Rc<CachedPlanEntry>) {
+    if !self.txn.index_overlay.borrow().is_empty() {
+      return;
+    }
     let key = self.plan_key(key_sql, param_type_li, &entry.table_ver_li);
     self
       .engine

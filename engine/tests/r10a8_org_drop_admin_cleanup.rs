@@ -49,9 +49,16 @@ fn drop_org_clears_frozen_admin_rows() -> TestResult {
     {
       let mut txn = engine
         .rel_catalog()
-        .begin(victim_tid, DatabaseId::new(0), SchemaId::new(0), PrincipalRow::TABLE)
+        .begin(
+          victim_tid,
+          DatabaseId::new(0),
+          SchemaId::new(0),
+          PrincipalRow::TABLE,
+        )
         .await?;
-      let mut row = PrincipalRow::get(&txn, &key).await?.ok_or("victim principal")?;
+      let mut row = PrincipalRow::get(&txn, &key)
+        .await?
+        .ok_or("victim principal")?;
       row.frozen = true;
       PrincipalRow::put(&mut txn, &row).await?;
       txn.commit().await?;
@@ -72,7 +79,12 @@ fn drop_org_clears_frozen_admin_rows() -> TestResult {
 
     let txn = engine
       .rel_catalog()
-      .begin(victim_tid, DatabaseId::new(0), SchemaId::new(0), PrincipalRow::TABLE)
+      .begin(
+        victim_tid,
+        DatabaseId::new(0),
+        SchemaId::new(0),
+        PrincipalRow::TABLE,
+      )
       .await?;
     assert_eq!(PrincipalRow::get(&txn, &key).await?, None);
     Ok::<(), Box<dyn error::Error>>(())

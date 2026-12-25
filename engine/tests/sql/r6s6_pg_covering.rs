@@ -11,10 +11,9 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::KvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_pg_engine::AnyDbConfig;
+use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -91,7 +90,10 @@ fn diag(err: Box<anydb_base::PgDiag>) -> Box<dyn error::Error> {
   format!("{} ({})", err.message, err.sqlstate).into()
 }
 
-async fn exec_ok<B: KvStore + Clone + 'static>(session: &mut EmbedSqlSession<B>, sql: &str) -> TestResult {
+async fn exec_ok<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
+  sql: &str,
+) -> TestResult {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())

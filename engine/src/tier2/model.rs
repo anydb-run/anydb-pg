@@ -120,6 +120,7 @@ pub(crate) struct PartitionEntry {
 }
 
 /// Inverted `ShardedGin` index state for one indexed text column.
+#[derive(Clone)]
 pub(crate) struct GinEntry {
   pub(crate) gin: Rc<ShardedGin>,
   pub(crate) col_id: ColId,

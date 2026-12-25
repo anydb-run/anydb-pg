@@ -106,7 +106,6 @@ impl<B: KvStore + Clone + 'static> ReplTriggerRunner<B> {
       gin_pending: Rc::new(RefCell::new(GinPending::default())),
       hnsw_pending: Rc::new(RefCell::new(HnswBuffer::default())),
       fk_ref_cache: Rc::new(RefCell::new(FkRefCache::default())),
-      index_undo_li: Rc::new(RefCell::new(Vec::new())),
       explicit_txn: true,
       sequence: Rc::new(RefCell::new(Default::default())),
       guc,

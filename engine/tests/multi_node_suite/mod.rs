@@ -7,8 +7,7 @@
 use std::{collections::BTreeSet, error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
-use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
-use anydb_pg_engine::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, QueryOutcome, auth::auth_lookup};
 use hio::MockRuntime;
 use simple::{exec, try_exec};
 use stack::on_test_stack;

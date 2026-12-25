@@ -1,11 +1,11 @@
 use std::error;
 
 use anydb_base::IndexId;
-use anydb_spi_type::KeyspaceCodec;
 use anydb_index::KvHnsw;
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_pg_engine::EmbedSqlSession;
+use anydb_spi_kv::{KvStore, KvTxn};
+use anydb_spi_type::KeyspaceCodec;
 
 use crate::hnsw::scalar_text;
 

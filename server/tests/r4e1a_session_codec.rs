@@ -24,7 +24,10 @@ fn sample_prep() -> PrepTable {
 
 #[test]
 fn prep_entry_caches_guc_and_set_local_flags() {
-  let plain = PrepEntry::new("SELECT v FROM t WHERE id = $1".to_owned(), vec![Oid::new(23)]);
+  let plain = PrepEntry::new(
+    "SELECT v FROM t WHERE id = $1".to_owned(),
+    vec![Oid::new(23)],
+  );
   assert!(!plain.syncs_guc);
   assert!(!plain.is_set_local);
 

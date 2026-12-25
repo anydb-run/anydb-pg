@@ -6,7 +6,6 @@ use std::{
 };
 
 use anydb_base::{OrgId, TimeoutBudget, Tso, UserId};
-use anydb_spi_type::KeyspaceCodec;
 use anydb_catalog::{CatalogInvalidation, MeshLockWake};
 use anydb_cdc::InvalidationKey;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
@@ -15,7 +14,9 @@ use anydb_pg_engine::run_topology_unpinned_with_boot as run_test_topology;
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 use anydb_pg_engine::run_topology_with_boot as run_test_topology;
 use anydb_pg_engine::{
-  EngineCtx, RuntimeInvalidation, TopologyRuntime,
+  AnyDbConfig, EngineCtx, Error as RuntimeError, Result as RuntimeResult, RuntimeInvalidation,
+  TopologyRuntime,
+  cdc_feed::BackgroundCdcFeed,
   engine::UserRevoke,
   instance::{
     InvalidationRx,
@@ -23,8 +24,7 @@ use anydb_pg_engine::{
   },
 };
 use anydb_plugin_core::PluginSet;
-use anydb_pg_engine::{AnyDbConfig, Error as RuntimeError, Result as RuntimeResult};
-use anydb_pg_engine::cdc_feed::BackgroundCdcFeed;
+use anydb_spi_type::KeyspaceCodec;
 use hio::MockRuntime;
 use hio_chan::{mpmc, oneshot, spsc};
 use hio_exec::sleep;

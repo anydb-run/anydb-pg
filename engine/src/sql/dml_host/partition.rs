@@ -1,10 +1,11 @@
 //! Partition child enumeration and row routing for DML statements.
 
 use anydb_base::DatabaseId;
+use anydb_plan::CatalogView;
 use anydb_spi_kv::KvStore;
 
 use super::*;
-use crate::engine::OrgId;
+use crate::engine::{EmbedCatalog, OrgId};
 
 pub(in crate::sql) type TargetStoreSpec = (String, TableMeta, TableStore);
 
@@ -14,13 +15,29 @@ pub(super) fn collect_target_store_li<B: KvStore + Clone + 'static>(
   table: &TableMeta,
   handle: ColId,
 ) -> PgResult<Vec<TargetStoreSpec>> {
-  collect_leaf_store_li(bridge.engine, bridge.auth, table, handle)
+  collect_leaf_store_li_with(
+    bridge.engine,
+    bridge.auth,
+    bridge.catalog.as_deref(),
+    table,
+    handle,
+  )
 }
 
 /// Every leaf store of `table`, including nested partitions, without needing a bridge.
 pub(in crate::sql) fn collect_leaf_store_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
+  table: &TableMeta,
+  handle: ColId,
+) -> PgResult<Vec<TargetStoreSpec>> {
+  collect_leaf_store_li_with(engine, auth, None, table, handle)
+}
+
+fn collect_leaf_store_li_with<B: KvStore + Clone + 'static>(
+  engine: &EngineCtx<B>,
+  auth: &SessionIdentity,
+  catalog: Option<&EmbedCatalog>,
   table: &TableMeta,
   handle: ColId,
 ) -> PgResult<Vec<TargetStoreSpec>> {
@@ -46,14 +63,22 @@ pub(in crate::sql) fn collect_leaf_store_li<B: KvStore + Clone + 'static>(
         );
         continue;
       }
-      if let Some(child_embed) = dir.table_by_id(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-        child_id,
-      ) {
-        let store = TableStore::new(child_embed.meta.clone(), handle_col(&child_embed.meta))
-          .map_err(store_error_diag)?;
-        out.push((route.child_name, child_embed.meta.clone(), store));
+      if let Some(child_meta) = catalog
+        .and_then(|cat| cat.table_by_id(child_id))
+        .map(|snap| snap.meta.clone())
+        .or_else(|| {
+          dir
+            .table_by_id(
+              OrgId::new(auth.tenant_id.get()),
+              DatabaseId::new(auth.db_id.get()),
+              child_id,
+            )
+            .map(|embed| embed.meta.clone())
+        })
+      {
+        let store =
+          TableStore::new(child_meta.clone(), handle_col(&child_meta)).map_err(store_error_diag)?;
+        out.push((route.child_name, child_meta, store));
       }
     }
     return Ok(out);
@@ -135,16 +160,23 @@ pub(super) fn resolve_target_partition<B: KvStore + Clone + 'static>(
       })?
       .map_err(|err| pg_error(SQLSTATE_CHECK_VIOLATION, err))?;
     let child_meta = bridge
-      .engine
       .catalog
-      .dir
-      .borrow()
-      .table_by_id(
-        OrgId::new(bridge.auth.tenant_id.get()),
-        DatabaseId::new(bridge.auth.db_id.get()),
-        TableId::new(route.table_id),
-      )
-      .map(|embed| embed.meta.clone())
+      .as_deref()
+      .and_then(|cat| cat.table_by_id(TableId::new(route.table_id)))
+      .map(|snap| snap.meta.clone())
+      .or_else(|| {
+        bridge
+          .engine
+          .catalog
+          .dir
+          .borrow()
+          .table_by_id(
+            OrgId::new(bridge.auth.tenant_id.get()),
+            DatabaseId::new(bridge.auth.db_id.get()),
+            TableId::new(route.table_id),
+          )
+          .map(|embed| embed.meta.clone())
+      })
       .ok_or_else(|| {
         PgDiag::new(
           SQLSTATE_UNDEFINED_TABLE,

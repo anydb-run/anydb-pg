@@ -23,7 +23,7 @@ use anydb_pg_engine::{
   AnyDbBuilder, AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth, auth::auth_lookup,
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_spi_plugin::{PgPlugin, PluginHost, PluginManifest, PluginFuncDef as SpiPluginFuncDef};
+use anydb_spi_plugin::{PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest};
 use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
 use anydb_spi_type::{
   EngineId, OwnedDatum as AnydbSpiTypeOwnedDatum, SqlType as AnydbSpiTypeSqlType,
@@ -207,11 +207,10 @@ fn spi_echo_fn(
   args: &[anydb_spi_type::Datum<'_>],
   _ctx: &mut dyn PluginHost,
 ) -> anydb_spi_plugin::PluginResult<anydb_spi_type::OwnedDatum> {
-  Ok(
-    args
-      .first()
-      .map_or(AnydbSpiTypeOwnedDatum::Null, anydb_spi_type::Datum::to_owned),
-  )
+  Ok(args.first().map_or(
+    AnydbSpiTypeOwnedDatum::Null,
+    anydb_spi_type::Datum::to_owned,
+  ))
 }
 
 impl PgPlugin for SpiProbePlugin {

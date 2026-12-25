@@ -242,7 +242,6 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let gin_pending = Rc::clone(&self.txn.gin_pending);
     let hnsw_pending = Rc::clone(&self.txn.hnsw_pending);
     let fk_ref_cache = Rc::clone(&self.txn.fk_ref_cache);
-    let index_undo_li = Rc::clone(&self.txn.index_undo_li);
     let after_trigger = Rc::clone(&self.txn.after_trigger);
     let sequence = Rc::clone(&self.sequence);
     let guc_map = self.guc.map.clone();
@@ -277,7 +276,6 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         gin_pending: Rc::clone(&gin_pending),
         hnsw_pending: Rc::clone(&hnsw_pending),
         fk_ref_cache: Rc::clone(&fk_ref_cache),
-        index_undo_li: Rc::clone(&index_undo_li),
         sequence: Rc::clone(&sequence),
         gin_pushdown_ok: false,
         catalog: Some(catalog),

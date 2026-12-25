@@ -8,10 +8,9 @@ use anydb_fts::store::KvGinStore;
 use anydb_fts_core::TsQuery;
 use anydb_index::Handle;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_spi_kv::KvStore;
 use anydb_pg_engine::{
-  EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage, auth::auth_lookup,
-  parse_conninfo,
+  AnyDbConfig, EmbedInboundSink, EmbedSqlSession, EngineCtx, InboundSinkStorage, auth::auth_lookup,
+  cdc_feed::BackgroundCdcFeed, parse_conninfo,
 };
 use anydb_pg_proto::{
   COLUMN_FLAG_PART_OF_KEY, ExecOutput, OldTuple, PgOutputColumn, PgOutputMsg, PgOutputVersion,
@@ -22,8 +21,7 @@ use anydb_pg_repl::{
   ReplBackend, ReplConfig, SlotState, SnapshotRecord, SslMode, StreamSetup, StreamingMode,
   slot_key, snapshot_key,
 };
-use anydb_pg_engine::AnyDbConfig;
-use anydb_pg_engine::cdc_feed::BackgroundCdcFeed;
+use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 

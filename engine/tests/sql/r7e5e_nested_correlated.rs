@@ -4,8 +4,7 @@ use std::rc::Rc;
 
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
-use anydb_pg_engine::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth};
 use hio::MockRuntime;
 use pl_sql::{cell_str, exec_all};
 
@@ -19,8 +18,7 @@ async fn build() -> Result<EmbedSqlSession<ScopedMemKvStore>, String> {
     .seed("nested_org", "main_db", "admin", TimeoutCeiling::default())
     .await
     .map_err(|e| e.to_string())?;
-  let auth =
-    PgOrgAuth::new(Rc::clone(&engine), Some("nested_org"));
+  let auth = PgOrgAuth::new(Rc::clone(&engine), Some("nested_org"));
   let admin = auth::login(&auth, "nested_org", "admin", "main_db").await?;
   Ok(EmbedSqlSession::new(engine, admin))
 }

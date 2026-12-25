@@ -24,7 +24,7 @@ use super::{
   drop::exec_drop,
   extension::{ExtCreateReq, exec_create_extension},
   extension_install::{ExtAlterReq, exec_alter_extension},
-  index::exec_create_index,
+  index::{CreateIndexReq, exec_create_index},
   parse_util::node_list_name,
   policy_trigger::{exec_alter_trigger, exec_create_policy, exec_create_trigger},
   prelude::*,
@@ -38,7 +38,14 @@ use super::{
   table::exec_create_table,
   view::{CreateViewReq, RefreshMatViewReq, exec_create_view, exec_refresh_matview},
 };
-use crate::engine::{ObjAclKind, ObjAclTarget, OrgId, RoleId, TableAclGrant, TableAclUpdate};
+use crate::{
+  engine::{ObjAclKind, ObjAclTarget, OrgId, RoleId, TableAclGrant, TableAclUpdate},
+  sql::plane::IndexOverlayHandle,
+};
+
+/// Optional execution bridge and transaction-private index overlay forwarded into DDL.
+pub(crate) type DdlExecScope<'a, 'b, B> =
+  (Option<&'a BridgeCtx<'b, B>>, Option<&'a IndexOverlayHandle>);
 
 /// Attempts to execute a DDL statement directly from its parsed AST.
 ///
@@ -48,10 +55,11 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
   plugin: PluginDdl<'_, B>,
   txn: Option<Rc<Mutex<SqlTxn<B>>>>,
   catalog: &EmbedCatalog,
-  bridge: Option<&BridgeCtx<'_, B>>,
+  exec_ctx: DdlExecScope<'_, '_, B>,
   sql: &str,
   explicit_txn: bool,
 ) -> PgResult<Option<String>> {
+  let (bridge, index_overlay) = exec_ctx;
   Box::pin(async move {
     let PluginDdl {
       engine,
@@ -168,7 +176,20 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
           Some(String::from("CREATE TABLE"))
         }
         CreateObject::Index(def) => {
-          pinned(|| exec_create_index(&ctx, catalog, txn, bridge, def, explicit_txn)).await?;
+          pinned(|| {
+            exec_create_index(
+              &ctx,
+              CreateIndexReq {
+                catalog,
+                txn,
+                bridge,
+                index_overlay,
+                def,
+                explicit_txn,
+              },
+            )
+          })
+          .await?;
           Some(String::from("CREATE INDEX"))
         }
         CreateObject::View(def) => {
@@ -601,15 +622,8 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
       // Tables whose `table_version` was bumped only inside this open `SqlTxn`
       // still have their pre-DDL version in committed storage until `COMMIT`,
       // so their schema fence must stay on the committed version.
-      let in_txn_li: Vec<TableId> = bridge
-        .map(|bridged| {
-          bridged
-            .index_undo_li
-            .borrow()
-            .iter()
-            .flat_map(|undo| undo.prev_tables.iter().map(|prev| prev.meta.table_id))
-            .collect()
-        })
+      let in_txn_li: Vec<TableId> = index_overlay
+        .map(|overlay| overlay.borrow().staged_table_ids())
         .unwrap_or_default();
       let fence_reset_li: Vec<(TableId, Option<TableMeta>)> = {
         let dir = engine.catalog.dir.borrow();

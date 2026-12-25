@@ -4,6 +4,7 @@ use core::{
   cell::{Cell, RefCell},
   future::Future,
 };
+
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::hnsw_intent_db_prefix;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};

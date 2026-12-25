@@ -6,11 +6,7 @@ use anydb_base::{Oid, TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus};
 use anydb_spi_plugin::{
-  PgPlugin,
-  PluginHost,
-  PluginManifest,
-  PluginResult,
-  PluginFuncDef as SpiPluginFuncDef,
+  PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginResult,
 };
 use anydb_spi_type::{Datum as SpiDatum, OwnedDatum as SpiOwnedDatum, SqlType as SpiSqlType};
 use hio::{MockRuntime, Runtime};
@@ -24,10 +20,7 @@ fn sql<T>(out: anydb_pg_proto::PgResult<T>) -> Result<T, Box<dyn error::Error>> 
   out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
 }
 
-fn spi_count_fn(
-  _args: &[SpiDatum<'_>],
-  ctx: &mut dyn PluginHost,
-) -> PluginResult<SpiOwnedDatum> {
+fn spi_count_fn(_args: &[SpiDatum<'_>], ctx: &mut dyn PluginHost) -> PluginResult<SpiOwnedDatum> {
   let out = ctx.exec_sql("SELECT count(*) FROM spi_items", true, 0)?;
   let val = out
     .row_li
@@ -508,7 +501,11 @@ fn unnamed_portal_recycles_across_sync_and_stays_inactive() -> TestResult {
         .await,
     )?;
 
-    sql(session.begin_simple_batch(TimeoutBudget::empty(), &token).await)?;
+    sql(
+      session
+        .begin_simple_batch(TimeoutBudget::empty(), &token)
+        .await,
+    )?;
     sql(
       session
         .bind(BindReq {
@@ -543,7 +540,11 @@ fn unnamed_portal_recycles_across_sync_and_stays_inactive() -> TestResult {
       .expect_err("inactive unnamed portal must reject execute before rebind");
     assert_eq!(err.sqlstate, "22023");
 
-    sql(session.begin_simple_batch(TimeoutBudget::empty(), &token).await)?;
+    sql(
+      session
+        .begin_simple_batch(TimeoutBudget::empty(), &token)
+        .await,
+    )?;
     sql(
       session
         .bind(BindReq {
@@ -637,7 +638,10 @@ fn extended_update_weak_lock_and_conflict() -> TestResult {
     sql(s1.sync(true).await)?;
 
     // Explicit ACCESS EXCLUSIVE lock on another session must block/timeout s1.
-    sql(s2.execute_simple("BEGIN", TimeoutBudget::empty(), &token).await)?;
+    sql(
+      s2.execute_simple("BEGIN", TimeoutBudget::empty(), &token)
+        .await,
+    )?;
     sql(
       s2.execute_simple(
         "LOCK TABLE p_upd IN ACCESS EXCLUSIVE MODE",
@@ -662,12 +666,22 @@ fn extended_update_weak_lock_and_conflict() -> TestResult {
       .execute_portal("", 0, TimeoutBudget::empty(), &token)
       .await
       .expect_err("implicit extended UPDATE must respect ACCESS EXCLUSIVE lock");
-    assert_eq!(lock_err.sqlstate, "55P03", "unexpected error: {}", lock_err.message);
+    assert_eq!(
+      lock_err.sqlstate, "55P03",
+      "unexpected error: {}",
+      lock_err.message
+    );
     sql(s1.sync(false).await)?;
-    sql(s2.execute_simple("ROLLBACK", TimeoutBudget::empty(), &token).await)?;
+    sql(
+      s2.execute_simple("ROLLBACK", TimeoutBudget::empty(), &token)
+        .await,
+    )?;
 
     // After lock release, the table lock is completely cleared (NOWAIT succeeds).
-    sql(s1.execute_simple("BEGIN", TimeoutBudget::empty(), &token).await)?;
+    sql(
+      s1.execute_simple("BEGIN", TimeoutBudget::empty(), &token)
+        .await,
+    )?;
     sql(
       s1.execute_simple(
         "LOCK TABLE p_upd IN ACCESS EXCLUSIVE MODE NOWAIT",
@@ -676,7 +690,10 @@ fn extended_update_weak_lock_and_conflict() -> TestResult {
       )
       .await,
     )?;
-    sql(s1.execute_simple("ROLLBACK", TimeoutBudget::empty(), &token).await)?;
+    sql(
+      s1.execute_simple("ROLLBACK", TimeoutBudget::empty(), &token)
+        .await,
+    )?;
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

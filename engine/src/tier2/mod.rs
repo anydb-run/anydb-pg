@@ -6,6 +6,7 @@
 //! map is a per-core `RefCell`, so no lock or atomic reaches the session path.
 
 mod function;
+mod gin_pending;
 mod hnsw_usage;
 mod invalidate;
 mod model;
@@ -73,6 +74,7 @@ use anydb_trigger::{
   TransitionSpill, TransitionTable, TriggerHost, TriggerMeta, TriggerRunner, TriggerSet,
   is_anydb_invoke_fn, parse_invoke_path,
 };
+pub(crate) use gin_pending::*;
 use hio::fs as hio_fs;
 use hio_sync::{AbortToken, Notify};
 use hipstr::LocalHipStr;
@@ -89,7 +91,7 @@ pub(crate) use routine_acl::{
   execute_grantee_li,
 };
 pub(crate) use routine_auth::{definer_identity, definer_identity_in, require_routine_owner};
-pub(crate) use search::{PreparedTableTier2, RestoreHooks};
+pub(crate) use search::{PreparedTableTier2, RestoreHooks, build_gin_entry};
 pub use spill::*;
 pub(crate) use sql_routine::*;
 pub use state::*;

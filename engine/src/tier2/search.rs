@@ -29,7 +29,7 @@ pub(crate) struct PreparedTableTier2<B: KvStore + Clone + 'static> {
 }
 
 /// Builds one GIN registry entry from its validated descriptor.
-fn build_gin_entry(spec: GinSpec) -> Result<(GinKey, GinEntry), String> {
+pub(crate) fn build_gin_entry(spec: GinSpec) -> Result<(GinKey, GinEntry), String> {
   let cfg =
     GinConfig::new(spec.phys_table_id, IndexId::new(spec.index_id)).with_tokenizer(spec.tokenizer);
   let gin = Rc::new(ShardedGin::new(cfg).map_err(|err| err.to_string())?);
@@ -312,6 +312,17 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     let (key, entry) = build_gin_entry(spec)?;
     self.gin_map.borrow_mut().insert(key, entry);
     Ok(())
+  }
+
+  /// Publishes previously staged GIN entries after a durable transaction commit.
+  pub(crate) fn publish_gin_entries(&self, entries: Vec<(GinKey, GinEntry)>) {
+    if entries.is_empty() {
+      return;
+    }
+    let mut map = self.gin_map.borrow_mut();
+    for (key, entry) in entries {
+      map.insert(key, entry);
+    }
   }
 
   /// Removes any GIN index matching `name` whose table belongs to the caller.
@@ -612,6 +623,20 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     ctx: GinWriteCtx,
     op_li: Vec<GinOp>,
   ) -> Result<(), FtsError> {
+    self
+      .gin_apply_op_li_with_staged(store, alloc, ctx, op_li, &[])
+      .await
+  }
+
+  /// Applies transaction-local GIN mutations over committed and staged entries.
+  pub(crate) async fn gin_apply_op_li_with_staged(
+    &self,
+    store: &mut impl GinStore,
+    alloc: &impl GinDocAlloc,
+    ctx: GinWriteCtx,
+    op_li: Vec<GinOp>,
+    staged: &[(GinKey, GinEntry)],
+  ) -> Result<(), FtsError> {
     let write = GinWriteKey::new(
       GinDocKey::new(ctx.org_id, ctx.db_id),
       ctx.tso_ms,
@@ -630,6 +655,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
             let map = self.gin_map.borrow();
             map
               .iter()
+              .chain(staged.iter().map(|(k, e)| (k, e)))
               .filter(|((table, _), _)| *table == table_id)
               .filter_map(|(_, entry)| {
                 let (_, text) = text_li.iter().find(|(cid, _)| *cid == entry.col_id)?;
@@ -661,6 +687,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
             let map = self.gin_map.borrow();
             map
               .iter()
+              .chain(staged.iter().map(|(k, e)| (k, e)))
               .filter(|((table, _), _)| *table == table_id)
               .map(|(_, entry)| Rc::clone(&entry.gin))
               .collect()

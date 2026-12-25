@@ -3,14 +3,14 @@
 use std::{error, mem, rc::Rc};
 
 use anydb_base::{LeaseOwnerId, OrgId, TimeoutBudget, TimeoutCeiling};
-use anydb_spi_type::{EngineId, KeyspaceSlot};
 use anydb_catalog::{CatalogMutation, TableExtList, commit_mutation_li, gc_task_open_key, obj_key};
 use anydb_ddl::{GcAdvance, GcQueue, GcRun, GcTarget, GcTask, SafePointSet, physical_range_li};
 use anydb_index::index_prefix;
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::{KvStore, WriteCond};
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
+use anydb_spi_kv::{KvStore, WriteCond};
+use anydb_spi_type::{EngineId, KeyspaceSlot};
 use ddl::new_session;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -348,10 +348,7 @@ fn open_gc_task_is_repaired_and_drained() -> TestResult {
       table.phys_table_id,
       physical_range_li(table.phys_table_id),
     );
-    task.stamp_keyspace(
-      engine.probe().keyspace,
-      KeyspaceSlot::Engine(EngineId::PG),
-    );
+    task.stamp_keyspace(engine.probe().keyspace, KeyspaceSlot::Engine(EngineId::PG));
     let gc_key = gc_task_open_key(task.keyspace_id, task.org_id, task.task_id);
     commit_mutation_li(
       &backend,

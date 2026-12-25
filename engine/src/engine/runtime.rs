@@ -574,7 +574,8 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     let safe_point = Rc::new(SafePointSet::new());
     safe_point.register(store.keyspace.id().get());
     let runtime = RuntimePlane {
-      plan_cache: shared_plan_cache_bytes(PLAN_CACHE_BYTE_CAP, CachedPlanEntry::heap_bytes),
+      plan_cache: shared_plan_cache_bytes(PLAN_CACHE_BYTE_CAP, CachedPlanEntry::heap_bytes)
+        .map_err(|err| Error::Config(Box::new(err.to_string())))?,
       plan_cache_gen: Cell::new(0),
       work_mem: cfg.work_mem,
       default_org_timeout: cfg.default_org_timeout,

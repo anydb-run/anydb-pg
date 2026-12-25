@@ -1,7 +1,7 @@
 use anydb_base::{PgDiag, TimeoutBudget};
-use anydb_spi_kv::KvStore;
 use anydb_pg_engine::EmbedSqlSession;
 use anydb_pg_proto::SqlSessionSpi;
+use anydb_spi_kv::KvStore;
 use hio_sync::AbortSource;
 
 pub(super) async fn run_err<B: KvStore + Clone + 'static>(

@@ -14,10 +14,15 @@ fn boot(core_idx: usize, role: CoreRole) -> CoreBoot {
 #[test]
 fn infra_root_error_beats_sql_secondary_timeout() {
   let (boots, err) = pick_root_failure_for_test(vec![
-    (boot(0, CoreRole::Infra), Err(String::from("ec drive invalid"))),
+    (
+      boot(0, CoreRole::Infra),
+      Err(String::from("ec drive invalid")),
+    ),
     (
       boot(1, CoreRole::Sql),
-      Err(String::from("local ec pool readiness probe failed at `127.0.0.1:1`")),
+      Err(String::from(
+        "local ec pool readiness probe failed at `127.0.0.1:1`",
+      )),
     ),
     (
       boot(2, CoreRole::Sql),
@@ -33,13 +38,20 @@ fn sql_root_error_beats_infra_symptom_and_sibling_closed() {
   let (_, err) = pick_root_failure_for_test(vec![
     (
       boot(0, CoreRole::Infra),
-      Err(String::from("SQL worker did not report its core state (1/2)")),
+      Err(String::from(
+        "SQL worker did not report its core state (1/2)",
+      )),
     ),
     (
       boot(1, CoreRole::Sql),
-      Err(String::from("Infra core closed the invalidation endpoint: closed")),
+      Err(String::from(
+        "Infra core closed the invalidation endpoint: closed",
+      )),
     ),
-    (boot(2, CoreRole::Sql), Err(String::from("sql listener bind failed"))),
+    (
+      boot(2, CoreRole::Sql),
+      Err(String::from("sql listener bind failed")),
+    ),
   ]);
   assert_eq!(err.as_deref(), Some("sql listener bind failed"));
 }

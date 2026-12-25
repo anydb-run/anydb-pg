@@ -125,7 +125,10 @@ fn usage_point_query_scans_only_target_key_range() -> TestResult {
       .await
       .map_err(|(state, msg)| format!("query failed ({state}): {msg}"))?;
     assert_eq!(rows.len(), 1);
-    assert_eq!(rows[0][0].as_deref(), Some(target_tenant.get().to_string().as_str()));
+    assert_eq!(
+      rows[0][0].as_deref(),
+      Some(target_tenant.get().to_string().as_str())
+    );
     assert_eq!(rows[0][1].as_deref(), Some("202503"));
     assert_eq!(rows[0][2].as_deref(), Some("202"));
     let scan_delta = metric.user_scan_req_cnt.get() - scan_before;

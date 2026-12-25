@@ -5,11 +5,12 @@ use std::{error, time::Instant};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{
+  AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup,
+  cdc_feed::BackgroundCdcFeed,
+};
 use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, PgResult, SqlSessionSpi};
 use anydb_plugin_core::PluginSet;
-use anydb_pg_engine::AnyDbConfig;
-use anydb_pg_engine::cdc_feed::BackgroundCdcFeed;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 

@@ -9,7 +9,7 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling, biject64};
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_index::{HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, VectorMetric};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
@@ -29,11 +29,11 @@ type TestResult = Result<(), Box<dyn error::Error>>;
 /// Boxed error used by the raw mapping helpers.
 type TestError = Box<dyn error::Error>;
 
-/// Key `prefix || tag || u64_be(biject64(node))` of one node-scoped row.
+/// Key `prefix || tag || u64_be(node)` of one node-scoped row.
 fn node_row_key(spec: &KvHnsw, tag: u8, node: u64) -> Result<Vec<u8>, Box<dyn error::Error>> {
   let mut key = spec.base_prefix()?;
   key.push(tag);
-  key.extend_from_slice(&biject64(node).to_be_bytes());
+  key.extend_from_slice(&node.to_be_bytes());
   Ok(key)
 }
 

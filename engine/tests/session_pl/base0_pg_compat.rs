@@ -479,10 +479,8 @@ fn pg_stateless_peer_ha_acl_seq_template_e2e() -> TestResult {
         .map_err(|e| e.to_string())?;
       let node_b = Rc::new(node_a.clone_core(&cfg).map_err(|e| e.to_string())?);
 
-      let auth_a =
-        PgOrgAuth::new(Rc::clone(&node_a), Some("ha_pg"));
-      let auth_b =
-        PgOrgAuth::new(Rc::clone(&node_b), Some("ha_pg"));
+      let auth_a = PgOrgAuth::new(Rc::clone(&node_a), Some("ha_pg"));
+      let auth_b = PgOrgAuth::new(Rc::clone(&node_b), Some("ha_pg"));
       let admin_a_id = login_check(&auth_a, "ha_pg", &superuser.name, "postgres").await?;
       let mut admin_a = EmbedSqlSession::new(Rc::clone(&node_a), admin_a_id);
 

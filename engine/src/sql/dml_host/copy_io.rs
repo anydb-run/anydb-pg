@@ -405,10 +405,11 @@ async fn flush_gin_pending<B: KvStore + Clone + 'static>(
     bridge.engine.track_gin_sidecars(&mut txn, table_id);
   }
   let mut store = KvGinStore::new(&mut *txn);
+  let staged_gin = bridge.gin_pending.borrow().staged_entries().to_vec();
   bridge
     .engine
     .tier2
-    .gin_apply_op_li(&mut store, &alloc, ctx, op_li)
+    .gin_apply_op_li_with_staged(&mut store, &alloc, ctx, op_li, &staged_gin)
     .await
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   Ok(true)

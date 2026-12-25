@@ -6,10 +6,9 @@ use std::{error, rc::Rc};
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{Catalog, SYS_ADVISORY_LOCK, table_boundary, table_prefix_with};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::{KvErr, KvStore};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_pg_engine::AnyDbConfig;
+use anydb_spi_kv::{KvErr, KvStore};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use probe_store::{ProbeFault, ProbeStore};
@@ -18,7 +17,10 @@ use crate::{probe_store, support};
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 
-async fn run_sql<B: KvStore + Clone + 'static>(session: &mut EmbedSqlSession<B>, sql: &str) -> Result<(), String> {
+async fn run_sql<B: KvStore + Clone + 'static>(
+  session: &mut EmbedSqlSession<B>,
+  sql: &str,
+) -> Result<(), String> {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -48,7 +50,9 @@ fn r11k3_rollback_cleans_pending_table_lock_for_new_session() -> TestResult {
     let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
     let (client, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
     let probe = client.clone();
-    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(client, keyspace, &cfg)?);
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+      client, keyspace, &cfg,
+    )?);
     let (org, database, role) = engine
       .seed("r11k3_org", "r11k3_db", "alice", TimeoutCeiling::default())
       .await?;
@@ -100,7 +104,9 @@ fn r11k3_disconnect_cleans_pending_table_lock_for_new_session() -> TestResult {
     let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
     let (client, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
     let probe = client.clone();
-    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(client, keyspace, &cfg)?);
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+      client, keyspace, &cfg,
+    )?);
     let (org, database, role) = engine
       .seed(
         "r11k3_disc_org",

@@ -3,8 +3,7 @@
 
 use std::error;
 
-use anydb_pg_engine::QueryOutcome;
-use anydb_pg_engine::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, QueryOutcome};
 use hio::MockRuntime;
 
 use crate::support;

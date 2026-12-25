@@ -40,6 +40,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           )));
         }
         let ddl_guc_update_li = Rc::new(RefCell::new(Vec::new()));
+        let prev_overlay_len = self.txn.index_overlay.borrow().len();
         let ddl_outcome = {
           let txn_rc = self.txn.shared.clone();
           let cleanup_txn = txn_rc.clone();
@@ -70,7 +71,6 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             gin_pending: Rc::clone(&self.txn.gin_pending),
             hnsw_pending: Rc::clone(&self.txn.hnsw_pending),
             fk_ref_cache: Rc::clone(&self.txn.fk_ref_cache),
-            index_undo_li: Rc::clone(&self.txn.index_undo_li),
             sequence: Rc::clone(&self.sequence),
             gin_pushdown_ok: false,
             catalog: Some(Rc::clone(&catalog)),
@@ -103,7 +103,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
               },
               txn_rc,
               catalog.as_ref(),
-              bridge_owned.as_ref(),
+              (bridge_owned.as_ref(), Some(&self.txn.index_overlay)),
               text,
               explicit,
             )
@@ -155,7 +155,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
                               plugin,
                               Some(rc),
                               catalog.as_ref(),
-                              bridge_owned.as_ref(),
+                              (bridge_owned.as_ref(), Some(&self.txn.index_overlay)),
                               &drop_sql,
                               explicit,
                             )
@@ -204,6 +204,15 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             }
             let guc_write_li = take(&mut *ddl_guc_update_li.borrow_mut());
             self.apply_guc_write_li(guc_write_li, budget).await?;
+            let staged_index_only =
+              explicit && self.txn.index_overlay.borrow().len() > prev_overlay_len;
+            if staged_index_only {
+              // Staged index DDL remains private to this session until `COMMIT`,
+              // so neither the shared catalog epoch nor the shared plan cache advances.
+              self.plan.cached_catalog = None;
+              self.output.out_tag = tag;
+              return Ok(());
+            }
             // Publish the new epoch only after the storage commit succeeded.
             self.engine.bump_catalog_epoch(
               OrgId::new(self.identity.auth.tenant_id.get()),

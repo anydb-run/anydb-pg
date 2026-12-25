@@ -4,8 +4,7 @@ use std::rc::Rc;
 
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
-use anydb_pg_engine::AnyDbConfig;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth};
 use hio::MockRuntime;
 use pl_sql::{cell_str, exec_all};
 use probe_store::{ProbeMetric, ProbeStore};
@@ -19,9 +18,8 @@ async fn build() -> Result<(EmbedSqlSession<ProbeStore>, Rc<ProbeMetric>), Strin
   let cluster = MockKvCluster::new();
   let codec = support::resolve_keyspace(&cluster, &cfg).map_err(|e| e.to_string())?;
   let (store, metric) = ProbeStore::new(cluster.scoped(codec.clone()));
-  let engine = Rc::new(
-    EngineCtx::from_backend_with_keyspace(store, codec, &cfg).map_err(|e| e.to_string())?,
-  );
+  let engine =
+    Rc::new(EngineCtx::from_backend_with_keyspace(store, codec, &cfg).map_err(|e| e.to_string())?);
   engine
     .seed(
       "exists_prefix_org",
@@ -31,8 +29,7 @@ async fn build() -> Result<(EmbedSqlSession<ProbeStore>, Rc<ProbeMetric>), Strin
     )
     .await
     .map_err(|e| e.to_string())?;
-  let auth =
-    PgOrgAuth::new(Rc::clone(&engine), Some("exists_prefix_org"));
+  let auth = PgOrgAuth::new(Rc::clone(&engine), Some("exists_prefix_org"));
   let admin = auth::login(&auth, "exists_prefix_org", "admin", "main_db").await?;
   Ok((EmbedSqlSession::new(engine, admin), metric))
 }

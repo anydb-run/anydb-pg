@@ -2,8 +2,8 @@
 
 use std::error;
 
-use anydb_pg_proto::PgResult;
 use anydb_pg_engine::AnyDbConfig;
+use anydb_pg_proto::PgResult;
 use hio::MockRuntime;
 
 use crate::support;

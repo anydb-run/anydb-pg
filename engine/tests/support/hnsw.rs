@@ -1,9 +1,9 @@
 use std::error;
 
 use anydb_base::TimeoutBudget;
-use anydb_spi_kv::KvStore;
 use anydb_pg_engine::EmbedSqlSession;
 use anydb_pg_proto::{ExecOutput, SessionExecSpi};
+use anydb_spi_kv::KvStore;
 use hio_sync::AbortSource;
 
 use crate::worker::diag;

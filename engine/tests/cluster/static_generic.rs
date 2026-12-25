@@ -312,7 +312,11 @@ impl KvTxn for ClockShiftedTxn {
     self.inner.unlock_keys(key_li).await
   }
 
-  async fn commit(self, fence_li: &[ShardFence], deadline: Option<DeadlineMs>) -> KvResult<CommitRes> {
+  async fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CommitRes> {
     let mut res = self.inner.commit(fence_li, deadline).await?;
     res.commit_ts = HlcTs::new(
       res.commit_ts.physical_ms.saturating_add(self.offset_ms),
@@ -415,7 +419,10 @@ impl KvStore for ClockShiftedStore {
     end: &[u8],
     deadline: Option<DeadlineMs>,
   ) -> KvResult<u64> {
-    self.inner.delete_range(fence_li, start, end, deadline).await
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {

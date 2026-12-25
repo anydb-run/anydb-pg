@@ -10,18 +10,18 @@ use std::{
 };
 
 use anydb_base::{LeaseOwnerId, NodeId, OrgId, TimeoutBudget, TimeoutCeiling, Tso};
-use anydb_spi_type::{EngineId, KeyspaceCodec};
 use anydb_catalog::{Catalog, CatalogInvalidation, MeshLockWake, NodeLease};
 use anydb_cdc::{CdcChangeBatch, InvalidationKey, PipelineCfg};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_spi_kv::KvStore;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use anydb_pg_engine::run_topology_unpinned_with_boot as run_test_topology;
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
 use anydb_pg_engine::run_topology_with_boot as run_test_topology;
 use anydb_pg_engine::{
-  EmbedSqlSession, EngineCtx, RuntimeInvalidation, TopologyRuntime,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, Error as RuntimeError, Result as RuntimeResult,
+  RuntimeInvalidation, TopologyRuntime,
   auth::auth_lookup,
+  cdc_feed::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
   instance::{
     InvalidationRx,
     topology::{CoreReport, NodeCoordinator, NodeWatermarkSummary},
@@ -29,8 +29,8 @@ use anydb_pg_engine::{
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_plugin_core::PluginSet;
-use anydb_pg_engine::cdc_feed::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed};
-use anydb_pg_engine::{AnyDbConfig, Error as RuntimeError, Result as RuntimeResult};
+use anydb_spi_kv::KvStore;
+use anydb_spi_type::{EngineId, KeyspaceCodec};
 use anydb_usage::{KvUsageStore, UsageStore, UsageTarget, all_colocated_range};
 use hio::MockRuntime;
 use hio_chan::{MAsyncRx, mpmc, spsc};

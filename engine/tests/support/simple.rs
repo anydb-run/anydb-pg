@@ -1,9 +1,9 @@
 use std::{error, time::Instant};
 
-use anydb_spi_kv::KvStore;
-use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, own_output};
 use anydb_base::PgDiag;
+use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, own_output};
 use anydb_pg_proto::SqlSessionSpi;
+use anydb_spi_kv::KvStore;
 use hio_sync::AbortSource;
 
 pub(super) async fn try_exec<B: KvStore + Clone + 'static>(

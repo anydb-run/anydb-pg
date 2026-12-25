@@ -735,7 +735,6 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       gin_pending: Rc::clone(&self.txn.gin_pending),
       hnsw_pending: Rc::clone(&self.txn.hnsw_pending),
       fk_ref_cache: Rc::clone(&self.txn.fk_ref_cache),
-      index_undo_li: Rc::clone(&self.txn.index_undo_li),
       after_trigger: Rc::clone(&self.txn.after_trigger),
       explicit_txn: self.txn.state == TransactionStatus::InTransaction,
       sequence: Rc::clone(&self.sequence),

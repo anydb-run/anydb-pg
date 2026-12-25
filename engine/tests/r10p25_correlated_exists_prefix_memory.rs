@@ -11,15 +11,17 @@ use std::rc::Rc;
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_pg_engine::AnyDbConfig;
 use hio::Runtime;
 use hio_sync::AbortSource;
 
 type TestResult = Result<(), String>;
 
-async fn exec_all(session: &mut EmbedSqlSession<ScopedMemKvStore>, sql: &str) -> Result<(), String> {
+async fn exec_all(
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
+  sql: &str,
+) -> Result<(), String> {
   let abort = AbortSource::new();
   session
     .execute_simple(sql, TimeoutBudget::empty(), &abort.token())
@@ -66,8 +68,7 @@ async fn build() -> Result<EmbedSqlSession<ScopedMemKvStore>, String> {
     )
     .await
     .map_err(|e| e.to_string())?;
-  let auth =
-    PgOrgAuth::new(Rc::clone(&engine), Some("exists_mem_org"));
+  let auth = PgOrgAuth::new(Rc::clone(&engine), Some("exists_mem_org"));
   let admin = auth::login(&auth, "exists_mem_org", "admin", "main_db").await?;
   Ok(EmbedSqlSession::new(engine, admin))
 }

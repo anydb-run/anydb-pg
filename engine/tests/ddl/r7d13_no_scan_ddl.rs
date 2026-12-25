@@ -7,10 +7,9 @@ use std::{error, fmt::Display, rc::Rc};
 use anydb_base::{PgDiag, TimeoutBudget};
 use anydb_catalog::{is_meta_table, table_id_of};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::KvStore;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_pg_engine::AnyDbConfig;
+use anydb_spi_kv::KvStore;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -106,7 +105,9 @@ fn ddl_if_exists_if_not_exists_and_cross_node_conflicts_never_scan() -> TestResu
     // Preload Node B BEFORE Node A creates objects so Node B's local directory
     // does not contain any of the objects Node A is about to create.
     let (store_b, kv_b) = ProbeStore::new(cluster.scoped(keyspace.clone()));
-    let engine_b = Rc::new(EngineCtx::from_backend_with_keyspace(store_b, keyspace, &cfg)?);
+    let engine_b = Rc::new(EngineCtx::from_backend_with_keyspace(
+      store_b, keyspace, &cfg,
+    )?);
     let auth_b = auth_lookup(org, db, role).identity;
     let mut sess_b = EmbedSqlSession::new(Rc::clone(&engine_b), auth_b);
     // Trigger lazy db load + ACL warm-up on Node B before measuring conflict checks.

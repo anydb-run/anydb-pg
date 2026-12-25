@@ -338,7 +338,8 @@ pub(super) fn build_base_table_scan_exec<B: KvStore + Clone + 'static>(
   } = req;
   let proj_len = projection.len();
   let out_len = out_ty.len();
-  let mut table_scan = TableScanExec::new(store, txn, projection, out_ty).with_sys_col_li(sys_col_li);
+  let mut table_scan =
+    TableScanExec::new(store, txn, projection, out_ty).with_sys_col_li(sys_col_li);
   if let Some((strength, policy)) = scan_lock {
     table_scan = table_scan.with_lock(strength, policy);
   }

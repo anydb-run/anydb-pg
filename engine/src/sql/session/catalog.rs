@@ -53,6 +53,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let epoch = self.engine.db_epoch(org_id, db_id);
     let org_epoch = self.engine.sys_org_epoch();
     let reads_slots = self.active_statement_reads_replication_slots();
+    let has_index_overlay = !self.txn.index_overlay.borrow().is_empty();
     if !reads_slots
       && !db_list_refreshed
       && self.plan.cached_epoch == epoch
@@ -82,6 +83,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     });
     if !reads_slots
       && !has_temp
+      && !has_index_overlay
       && !db_list_refreshed
       && let Some(shared) = self
         .engine
@@ -117,18 +119,27 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       }
       return Ok(shared);
     }
-    pinned(|| self.rebuild_catalog_snapshot(org_id, db_id, temp_owner, has_temp, budget)).await
+    pinned(|| {
+      self.rebuild_catalog_snapshot(
+        (org_id, db_id),
+        temp_owner,
+        (has_temp, has_index_overlay),
+        budget,
+      )
+    })
+    .await
   }
 
   #[cold]
   async fn rebuild_catalog_snapshot(
     &mut self,
-    org_id: OrgId,
-    db_id: DatabaseId,
+    scope: (OrgId, DatabaseId),
     temp_owner: Option<u32>,
-    has_temp: bool,
+    flags: (bool, bool),
     budget: TimeoutBudget,
   ) -> PgResult<Rc<EmbedCatalog>> {
+    let (org_id, db_id) = scope;
+    let (has_temp, has_index_overlay) = flags;
     let database = self
       .engine
       .catalog
@@ -208,10 +219,22 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       RoleId::new(self.identity.auth.principal_id.get()),
       temp_owner,
     );
+    if has_index_overlay {
+      let overlay = self.txn.index_overlay.borrow();
+      for meta in overlay.latest_metas(org_id, db_id) {
+        if let Some(snap) = built
+          .table_li
+          .iter_mut()
+          .find(|table| table.meta.table_id == meta.table_id)
+        {
+          snap.meta = meta.clone();
+        }
+      }
+    }
     built.role_member_li = role_member_li;
     built.role_li = role_li;
     built.replication_slot_li = replication_slot_li;
-    built.is_shared = !has_temp && !reads_slots;
+    built.is_shared = !has_temp && !has_index_overlay && !reads_slots;
     let layout_changed = self.plan.cached_catalog.as_ref().is_some_and(|prev| {
       super::super::plan_cache::table_layout_changed(
         prev.table_li.iter().map(|table| {
@@ -231,7 +254,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       )
     });
     let built = Rc::new(built);
-    if !has_temp {
+    if !has_temp && !has_index_overlay {
       self
         .engine
         .catalog
@@ -242,10 +265,12 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     self.plan.cached_epoch = built_epoch;
     self.plan.cached_org_epoch = built_org_epoch;
     self.plan.cached_catalog = Some(Rc::clone(&built));
-    if layout_changed {
-      self.engine.clear_plan_cache();
-    } else {
-      self.engine.prune_plan_cache(org_id, db_id);
+    if !has_index_overlay {
+      if layout_changed {
+        self.engine.clear_plan_cache();
+      } else {
+        self.engine.prune_plan_cache(org_id, db_id);
+      }
     }
     Ok(built)
   }

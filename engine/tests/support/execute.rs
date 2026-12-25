@@ -1,7 +1,7 @@
 use anydb_base::TimeoutBudget;
-use anydb_spi_kv::KvStore;
 use anydb_pg_engine::EmbedSqlSession;
 use anydb_pg_proto::{PgResult, SqlSessionSpi};
+use anydb_spi_kv::KvStore;
 use hio_sync::AbortSource;
 
 /// Unwraps one statement result into a test error.

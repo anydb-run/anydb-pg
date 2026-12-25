@@ -9,7 +9,7 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{IndexId, OrgId, TimeoutBudget, TimeoutCeiling, unbiject64};
+use anydb_base::{IndexId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_index::{
   HANDLE_TAG, Handle, KvHnsw, KvHnswIndex, VectorMetric, decode_vector, hnsw_node_id,
 };
@@ -52,7 +52,7 @@ async fn mapping_pair_li(
       .key
       .get(base.len() + 1..base.len() + 9)
       .ok_or("mapping row has no node tail")?;
-    let node = unbiject64(u64::from_be_bytes(raw_node.try_into()?));
+    let node = u64::from_be_bytes(raw_node.try_into()?);
     let (&space, raw) = pair
       .val
       .split_first()
@@ -80,18 +80,23 @@ async fn vector_of_node(
   }
 }
 
-/// Whether one node carries a tombstone row.
+/// Whether one node carries a tombstoned adjacency row.
 async fn tombstone_exists(
   store: &ScopedMemKvStore,
   spec: &KvHnsw,
   node: u64,
 ) -> Result<bool, Box<dyn error::Error>> {
+  let Some(raw) = store
+    .get(&spec.adjacency_key(node)?, None, None)
+    .await
+    .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?
+  else {
+    return Ok(false);
+  };
   Ok(
-    store
-      .get(&spec.tombstone_key(node)?, None, None)
-      .await
+    anydb_index::decode_node_layers(&raw)
       .map_err(|err| -> Box<dyn error::Error> { err.to_string().into() })?
-      .is_some(),
+      .tombstone,
   )
 }
 

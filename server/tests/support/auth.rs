@@ -224,11 +224,7 @@ fn min_nonzero_ms(a: u64, b: u64, c: u64) -> u64 {
 }
 
 /// Builds the shared identity of one mock catalog row.
-pub fn mock_identity(
-  org: &MockOrg,
-  database: &DatabaseMeta,
-  role: &MockRole,
-) -> SessionIdentity {
+pub fn mock_identity(org: &MockOrg, database: &DatabaseMeta, role: &MockRole) -> SessionIdentity {
   SessionIdentity {
     engine_id: EngineId::PG,
     tenant_id: org.tenant_id,

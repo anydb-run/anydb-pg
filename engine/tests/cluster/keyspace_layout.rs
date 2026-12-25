@@ -47,10 +47,7 @@ fn keyspace_layout_separates_sys_and_engine_names() -> TestResult {
     ..AnyDbConfig::default()
   };
   let layout = KeyspaceLayout::new(cfg.keyspace_prefix())?;
-  assert_ne!(
-    layout.sys_name(),
-    layout.engine_name(EngineId::PG)
-  );
+  assert_ne!(layout.sys_name(), layout.engine_name(EngineId::PG));
   assert_ne!(
     layout.engine_name(EngineId::VALKEY),
     layout.engine_name(EngineId::PG)
@@ -127,12 +124,12 @@ fn pinned_topology_prevents_worker_callbacks_on_pin_failure() -> TestResult {
     let auto_rt = TopologyRuntime {
       plugin_set: &plugin_set,
       boot: |cfg, _core| async move {
-      let cluster = MockKvCluster::new();
-      let codec = cluster
-        .register_keyspace("default")
-        .map_err(|err| anydb_pg_engine::Error::Config(Box::new(err.to_string())))?;
-      EngineCtx::from_backend(cluster.scoped(codec), &cfg)
-    },
+        let cluster = MockKvCluster::new();
+        let codec = cluster
+          .register_keyspace("default")
+          .map_err(|err| anydb_pg_engine::Error::Config(Box::new(err.to_string())))?;
+        EngineCtx::from_backend(cluster.scoped(codec), &cfg)
+      },
     };
     let auto_err = run_topology_with_boot::<ScopedMemKvStore, BackgroundCdcFeed, _, _, _, _>(
       auto_cfg,

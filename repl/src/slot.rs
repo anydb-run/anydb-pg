@@ -349,9 +349,7 @@ pub fn service_id(
   slot_id: u64,
   creation_gen: u64,
 ) -> String {
-  format!(
-    "anydb_ks{keyspace_id}_pg_o{org_id}_d{db_id}_slot_{slot_id}_gen_{creation_gen}",
-  )
+  format!("anydb_ks{keyspace_id}_pg_o{org_id}_d{db_id}_slot_{slot_id}_gen_{creation_gen}",)
 }
 
 /// Safe point requested from PD for a confirmed flush position.

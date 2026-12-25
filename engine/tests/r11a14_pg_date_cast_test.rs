@@ -10,9 +10,8 @@ use std::rc::Rc;
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{EmbedSqlSession, PgOrgAuth};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth};
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
-use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -50,8 +49,7 @@ async fn build() -> Result<EmbedSqlSession<ScopedMemKvStore>, String> {
     )
     .await
     .map_err(|e| e.to_string())?;
-  let auth =
-    PgOrgAuth::new(Rc::clone(&engine), Some("date_cast_org"));
+  let auth = PgOrgAuth::new(Rc::clone(&engine), Some("date_cast_org"));
   let admin = auth::login(&auth, "date_cast_org", "admin", "main_db").await?;
   Ok(EmbedSqlSession::new(engine, admin))
 }

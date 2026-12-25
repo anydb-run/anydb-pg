@@ -10,9 +10,7 @@ use std::{
 
 use anydb_base::{Oid, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, PgRoleRecord, auth::auth_lookup,
-};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgRoleRecord, auth::auth_lookup};
 use anydb_pg_proto::{
   AuthLookup, BindReq, CopyOutStep, ExecOutput, FormatCode, SqlSessionSpi, TransactionStatus,
 };

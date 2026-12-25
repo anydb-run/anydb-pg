@@ -6,16 +6,16 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{
-  EmbedSqlSession, QueryOutcome, auth::auth_lookup,
+  AnyDbConfig, EmbedSqlSession, QueryOutcome,
+  auth::auth_lookup,
   sql::cron::{StoredCronRun, record_cron_run},
 };
-use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 
-#[path = "support/mod.rs"]
-mod support;
 #[path = "support/simple.rs"]
 mod simple;
+#[path = "support/mod.rs"]
+mod support;
 
 use simple::{exec, try_exec};
 
@@ -36,7 +36,12 @@ fn pg_cron_schedule_unschedule_views_and_tenant_isolation() -> TestResult {
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (org_a, db_a, role_a) = engine
-      .seed("cron_org_a", "cron_db_a", "alice", TimeoutCeiling::default())
+      .seed(
+        "cron_org_a",
+        "cron_db_a",
+        "alice",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let (org_b, db_b, role_b) = engine
       .seed("cron_org_b", "cron_db_b", "bob", TimeoutCeiling::default())
@@ -145,11 +150,7 @@ fn pg_cron_schedule_unschedule_views_and_tenant_isolation() -> TestResult {
     assert!(runs_b.row_li.is_empty());
 
     // Unschedule by id and by name.
-    let u1 = exec(
-      &mut sess_a,
-      &format!("SELECT cron.unschedule({job_id_1})"),
-    )
-    .await?;
+    let u1 = exec(&mut sess_a, &format!("SELECT cron.unschedule({job_id_1})")).await?;
     assert_eq!(cell(&u1, 0, 0), "t");
     let u2 = exec(&mut sess_a, "SELECT cron.unschedule('cert_scan')").await?;
     assert_eq!(cell(&u2, 0, 0), "t");
@@ -171,7 +172,12 @@ fn rel_cron_store_over_1024_jobs_list_and_unschedule_parity() -> TestResult {
   rt.block_on(async {
     let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
     let (org, db, role) = engine
-      .seed("cron_1024_org", "cron_1024_db", "alice", TimeoutCeiling::default())
+      .seed(
+        "cron_1024_org",
+        "cron_1024_db",
+        "alice",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let mut sess = EmbedSqlSession::new(
       Rc::clone(&engine),

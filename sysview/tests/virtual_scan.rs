@@ -33,7 +33,11 @@ fn user_class_row_li(source: &SnapshotSource, ctx: &SysContext) -> Vec<Vec<Owned
     .expect("relname");
   row_li_for("pg_catalog", "pg_class", source, ctx, Lookup::none())
     .into_iter()
-    .filter(|row| row[name_col].as_text().is_none_or(|name| relation(name).is_none()))
+    .filter(|row| {
+      row[name_col]
+        .as_text()
+        .is_none_or(|name| relation(name).is_none())
+    })
     .collect()
 }
 

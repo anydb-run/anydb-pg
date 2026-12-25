@@ -4,9 +4,8 @@ use std::{error, rc::Rc};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use probe_store::ProbeStore;
@@ -23,7 +22,9 @@ fn drop_database_propagates_acl_delete_failure() -> TestResult {
     let cluster = MockKvCluster::new();
     let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
     let (client, metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
-    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(client, keyspace, &cfg)?);
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+      client, keyspace, &cfg,
+    )?);
     let (org, db, role) = engine
       .seed(
         "acl_delete_fail",

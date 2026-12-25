@@ -5,6 +5,7 @@ use anydb_exec::{ExistsPartialAggLeaf, PkScanPart, Result as ExecResult};
 use anydb_gen::ExplainFormat;
 use anydb_pg_sysview::relation_by_oid;
 use anydb_plan::{
+  CatalogView,
   ir::SortKey,
   opt::{ExistsPartialAggSpec, JoinKindPlan, PlanCost, ReorderReport, order::resolve_sort},
 };
@@ -146,7 +147,7 @@ pub(crate) async fn execute_explain<B: KvStore + Clone + 'static>(
 
     let stat_guard = scan_stat.as_ref().map(|stat| stat.borrow());
     let scan_explain = pushdown.map(|push| ScanExplain::from_pushdown(push, stat_guard.as_deref()));
-    let name_src = build_explain_name_src(ctx.engine, ctx.auth);
+    let name_src = build_explain_name_src(ctx.engine, ctx.auth, ctx.catalog.as_deref());
     let mut rendered = explain(
       &explain_ref,
       &option,
@@ -299,6 +300,7 @@ fn apply_explain_sort_bypass(
 pub(super) fn build_explain_name_src<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
+  catalog: Option<&EmbedCatalog>,
 ) -> ExplainNameSrc {
   let dir = engine.catalog.dir.borrow();
   let mut relation_li = HashMap::new();
@@ -307,15 +309,18 @@ pub(super) fn build_explain_name_src<B: KvStore + Clone + 'static>(
     OrgId::new(auth.tenant_id.get()),
     DatabaseId::new(auth.db_id.get()),
   ) {
+    let meta = catalog
+      .and_then(|cat| cat.table_by_id(table.meta.table_id))
+      .map_or(&table.meta, |snap| &snap.meta);
     let schema = dir
       .schema_by_id(
         OrgId::new(auth.tenant_id.get()),
         DatabaseId::new(auth.db_id.get()),
-        table.meta.schema_id,
+        meta.schema_id,
       )
       .map_or("public", |schema| schema.name.as_str());
-    relation_li.insert(table.meta.table_id, RelationName::new(schema, name));
-    for index in &table.meta.index_li {
+    relation_li.insert(meta.table_id, RelationName::new(schema, name));
+    for index in &meta.index_li {
       index_li.insert(index.index_id, index.name.as_str().to_owned());
     }
   }
@@ -506,32 +511,48 @@ struct ExplainPartialLeaf<'a, B: KvStore + Clone + 'static> {
 }
 
 impl<B: KvStore + Clone + 'static> ExplainPartialLeaf<'_, B> {
-  fn scan_out_ty(&self, plan: &PlanRef<'_>, table_id: TableId, col_li: Range<u32>, sys_col_li: &[SystemColumn]) -> ExecResult<Vec<SqlType>> {
+  fn scan_out_ty(
+    &self,
+    plan: &PlanRef<'_>,
+    table_id: TableId,
+    col_li: Range<u32>,
+    sys_col_li: &[SystemColumn],
+  ) -> ExecResult<Vec<SqlType>> {
     let col_ids = extract_col_ref_li(plan, col_li)?;
-    let mut out_ty: Vec<SqlType> = if let Some((meta, _)) = self
-      .transition_table_map
-      .and_then(|map| map.get(&table_id))
-    {
-      col_ids
-        .iter()
-        .map(|cid| meta.column(*cid).map_or(SqlType::Unknown, |col| col.pg_type))
-        .collect()
-    } else if table_id.get() <= SpiTableId::STATIC_MAX
-      && let Some(schema) = self.engine.static_schema(table_id)
-    {
-      let meta = to_pg_table_meta(schema, OrgId::new(1), DatabaseId::new(1));
-      col_ids
-        .iter()
-        .map(|cid| meta.column(*cid).map_or(SqlType::Unknown, |col| col.pg_type))
-        .collect()
-    } else if let Some(meta) = self.table_map.get(&table_id) {
-      col_ids
-        .iter()
-        .map(|cid| meta.column(*cid).map_or(SqlType::Unknown, |col| col.pg_type))
-        .collect()
-    } else {
-      vec![SqlType::Unknown; col_ids.len()]
-    };
+    let mut out_ty: Vec<SqlType> =
+      if let Some((meta, _)) = self.transition_table_map.and_then(|map| map.get(&table_id)) {
+        col_ids
+          .iter()
+          .map(|cid| {
+            meta
+              .column(*cid)
+              .map_or(SqlType::Unknown, |col| col.pg_type)
+          })
+          .collect()
+      } else if table_id.get() <= SpiTableId::STATIC_MAX
+        && let Some(schema) = self.engine.static_schema(table_id)
+      {
+        let meta = to_pg_table_meta(schema, OrgId::new(1), DatabaseId::new(1));
+        col_ids
+          .iter()
+          .map(|cid| {
+            meta
+              .column(*cid)
+              .map_or(SqlType::Unknown, |col| col.pg_type)
+          })
+          .collect()
+      } else if let Some(meta) = self.table_map.get(&table_id) {
+        col_ids
+          .iter()
+          .map(|cid| {
+            meta
+              .column(*cid)
+              .map_or(SqlType::Unknown, |col| col.pg_type)
+          })
+          .collect()
+      } else {
+        vec![SqlType::Unknown; col_ids.len()]
+      };
     for sys in sys_col_li {
       out_ty.push(sys.sql_type());
     }
@@ -545,7 +566,9 @@ impl<B: KvStore + Clone + 'static> LeafBuilder<B> for ExplainPartialLeaf<'_, B> 
       return Ok(None);
     };
     let out_ty = match node {
-      PlanNode::Scan(scan) => self.scan_out_ty(plan, scan.table_id, scan.col_li.clone(), &scan.sys_col_li)?,
+      PlanNode::Scan(scan) => {
+        self.scan_out_ty(plan, scan.table_id, scan.col_li.clone(), &scan.sys_col_li)?
+      }
       PlanNode::IndexScan(scan) => {
         self.scan_out_ty(plan, scan.table_id, scan.col_li.clone(), &scan.sys_col_li)?
       }
@@ -568,7 +591,11 @@ impl<B: KvStore + Clone + 'static> LeafBuilder<B> for ExplainPartialLeaf<'_, B> 
     )))))
   }
 
-  fn build_pk_scan_part(&mut self, plan: &PlanRef<'_>, id: PlanId) -> ExecResult<Option<PkScanPart<B>>> {
+  fn build_pk_scan_part(
+    &mut self,
+    plan: &PlanRef<'_>,
+    id: PlanId,
+  ) -> ExecResult<Option<PkScanPart<B>>> {
     build_pk_scan_part_opt(PkScanPartReq {
       plan,
       id,
@@ -670,10 +697,9 @@ fn apply_exists_partial_to_explain<B: KvStore + Clone + 'static>(
     txn: Rc::clone(&ctx.txn),
     recorded: Vec::new(),
   }));
-  let compiler =
-    Compiler::<PgDialect, PgQueryProvider<B>, _, B>::new_rc(plan_rc, Rc::clone(&leaf))
-      .with_param_li(param_li.to_vec())
-      .with_reorder_report(Rc::new(reorder_report.clone()));
+  let compiler = Compiler::<PgDialect, PgQueryProvider<B>, _, B>::new_rc(plan_rc, Rc::clone(&leaf))
+    .with_param_li(param_li.to_vec())
+    .with_reorder_report(Rc::new(reorder_report.clone()));
   let _ = compiler.build_root();
   let recorded = leaf.borrow_mut().recorded.split_off(0);
   for (scan_id, partial_pushdown) in recorded {

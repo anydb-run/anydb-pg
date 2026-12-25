@@ -5,10 +5,10 @@ use std::rc::Rc;
 
 use anydb_catalog::CatalogInvalidation;
 use anydb_mock_kv::spi::ScopedMemKvStore;
-#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-use anydb_pg_engine::run_topology_with_boot;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
 use anydb_pg_engine::run_topology_unpinned_with_boot;
+#[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+use anydb_pg_engine::run_topology_with_boot;
 use anydb_pg_engine::{
   AnyDbConfig, CoreBoot, EngineCtx, Error, Result, TopologyRuntime, cdc_feed::BackgroundCdcFeed,
   instance::InvalidationRx,

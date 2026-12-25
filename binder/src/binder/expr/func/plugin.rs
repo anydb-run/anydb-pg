@@ -46,7 +46,7 @@ impl<C: CatalogView> Binder<'_, C> {
         },
       )));
     }
-      for (index, &raw_target) in plugin_fn.arg_ty_li.iter().enumerate() {
+    for (index, &raw_target) in plugin_fn.arg_ty_li.iter().enumerate() {
       let target = to_base_ty(raw_target);
       if let Some(expr) = arg_id_li.get_mut(index)
         && !is_any(target)

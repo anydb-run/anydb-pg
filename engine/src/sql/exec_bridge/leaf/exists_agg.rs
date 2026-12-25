@@ -77,7 +77,9 @@ pub(in crate::sql::exec_bridge) fn collect_part_child_map<B: KvStore + Clone + '
   for node in plan.node_li.iter() {
     if let PlanNode::Scan(scan) = node
       && let Some(meta) = table_map.get(&scan.table_id)
-      && engine.tier2.is_partitioned(meta.org_id, meta.db_id, meta.table_id)
+      && engine
+        .tier2
+        .is_partitioned(meta.org_id, meta.db_id, meta.table_id)
     {
       let mut stack = engine
         .tier2
@@ -85,8 +87,15 @@ pub(in crate::sql::exec_bridge) fn collect_part_child_map<B: KvStore + Clone + '
       let mut child_li = Vec::new();
       while let Some(route) = stack.pop() {
         let child_id = TableId::new(route.table_id);
-        if engine.tier2.is_partitioned(meta.org_id, meta.db_id, child_id) {
-          stack.extend(engine.tier2.partition_child_li(meta.org_id, meta.db_id, child_id));
+        if engine
+          .tier2
+          .is_partitioned(meta.org_id, meta.db_id, child_id)
+        {
+          stack.extend(
+            engine
+              .tier2
+              .partition_child_li(meta.org_id, meta.db_id, child_id),
+          );
           continue;
         }
         if let Some(child) = dir.table_by_id(org_id, db_id, child_id) {
@@ -94,9 +103,10 @@ pub(in crate::sql::exec_bridge) fn collect_part_child_map<B: KvStore + Clone + '
         }
       }
       part_child_map.insert(meta.table_id, child_li);
-      if let Some(part_dir) = engine
-        .tier2
-        .partition_directory(meta.org_id, meta.db_id, meta.table_id)
+      if let Some(part_dir) =
+        engine
+          .tier2
+          .partition_directory(meta.org_id, meta.db_id, meta.table_id)
       {
         part_dir_map.insert(meta.table_id, part_dir);
       }
@@ -209,8 +219,12 @@ pub(in crate::sql::exec_bridge) fn plan_exists_partial_agg(
     .and_then(|slot| projection.get(slot as usize).copied())
     .map_or_else(Vec::new, |col| vec![col]);
   let read = existing_pushdown.map_or_else(ReadStrategy::default, |pushdown| pushdown.read);
-  let (_mini, mut pushdown) =
-    spec.split_dag::<PgDialect>(plan, scan, (&col_hint_li, &pk_col_id_li, ctx.param_owned), read)?;
+  let (_mini, mut pushdown) = spec.split_dag::<PgDialect>(
+    plan,
+    scan,
+    (&col_hint_li, &pk_col_id_li, ctx.param_owned),
+    read,
+  )?;
   pushdown.scan_plan_id = Some(scan_id);
   let streamed = pushdown
     .exec_li

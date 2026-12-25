@@ -4,9 +4,8 @@
 use std::error;
 
 use anydb_mock_kv::spi::ScopedMemKvStore;
-use anydb_pg_engine::QueryOutcome;
+use anydb_pg_engine::{AnyDbConfig, QueryOutcome};
 use anydb_pg_proto::PgResult;
-use anydb_pg_engine::AnyDbConfig;
 use hio::MockRuntime;
 
 use crate::support;

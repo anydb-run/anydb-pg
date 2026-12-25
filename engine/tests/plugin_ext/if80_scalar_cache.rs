@@ -10,11 +10,7 @@ use anydb_pg_engine::{
 };
 use anydb_pg_proto::{PgResult, SqlSessionSpi};
 use anydb_spi_plugin::{
-  PgPlugin,
-  PluginErr,
-  PluginHost,
-  PluginManifest,
-  PluginFuncDef as SpiPluginFuncDef,
+  PgPlugin, PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest,
 };
 use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use hio::MockRuntime;
@@ -76,11 +72,7 @@ impl PgPlugin for If80V1Plugin {
         &[SqlType::Int8, SqlType::Int8],
         SqlType::Int8,
       ),
-      SpiPluginFuncDef::static_scalar(
-        "if80_abort_check",
-        &[SqlType::Int8],
-        SqlType::Int8,
-      ),
+      SpiPluginFuncDef::static_scalar("if80_abort_check", &[SqlType::Int8], SqlType::Int8),
     ];
     FUNCS
   }

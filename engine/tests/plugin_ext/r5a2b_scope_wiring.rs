@@ -10,9 +10,9 @@ use std::{
 };
 use std::{error, rc::Rc};
 
+use anydb_base::{DatabaseId as AnydbBaseDatabaseId, OrgId, TimeoutCeiling};
 #[cfg(feature = "pg_abi")]
 use anydb_base::{DatabaseId, Tso};
-use anydb_base::{DatabaseId as AnydbBaseDatabaseId, OrgId, TimeoutCeiling};
 #[cfg(feature = "pg_abi")]
 use anydb_cdc::InvalidationKey;
 #[cfg(feature = "pg_abi")]

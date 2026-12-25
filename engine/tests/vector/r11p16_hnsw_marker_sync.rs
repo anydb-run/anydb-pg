@@ -2,7 +2,7 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{DatabaseId, OrgId, TimeoutCeiling, biject64};
+use anydb_base::{DatabaseId, OrgId, TimeoutCeiling};
 use anydb_index::{HANDLE_TAG, Handle, KvHnsw, REVERSE_TAG, decode_vector};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
@@ -141,7 +141,7 @@ async fn forward_mapping(
 ) -> Result<Option<HandleMapping>, TestError> {
   let mut key = spec.base_prefix()?;
   key.push(HANDLE_TAG);
-  key.extend_from_slice(&biject64(node).to_be_bytes());
+  key.extend_from_slice(&node.to_be_bytes());
   let Some(raw) = raw_value(fx, &key).await? else {
     return Ok(None);
   };
@@ -297,12 +297,11 @@ fn replay_of_deleted_row_keeps_graph_clean() -> TestResult {
       fx.engine.mark_db_stale(fx.org_id, fx.db_id, 0, None);
       run_sql(&mut fx.session, "SELECT count(*) FROM t").await?;
       assert!(marker_li(&fx).await?.is_empty());
-      for key in [
-        spec.vector_key(1)?,
-        spec.tombstone_key(1)?,
-        spec.delta_key(1)?,
-      ] {
+      for key in [spec.vector_key(1)?, spec.delta_key(1)?] {
         assert_eq!(raw_value(&fx, &key).await?, None);
+      }
+      if let Some(raw) = raw_value(&fx, &spec.adjacency_key(1)?).await? {
+        assert!(anydb_index::decode_node_layers(&raw)?.tombstone);
       }
       Ok::<(), TestError>(())
     })
@@ -425,7 +424,7 @@ fn retirement_failure_keeps_marker_until_next_recovery() -> TestResult {
       // Forge a conflicting forward mapping for node 1 so binding fails.
       let mut forged_key = spec.base_prefix()?;
       forged_key.push(HANDLE_TAG);
-      forged_key.extend_from_slice(&biject64(1).to_be_bytes());
+      forged_key.extend_from_slice(&1_u64.to_be_bytes());
       let mut forged_value = vec![0_u8];
       forged_value.extend_from_slice(&encode_i64_arr(999));
       raw_put_li(

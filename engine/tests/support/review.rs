@@ -13,7 +13,10 @@ pub(super) async fn cell(
   Ok(cell_str(session, query).await?.unwrap_or_default())
 }
 
-pub(super) async fn build(org: &str, db: &str) -> Result<EmbedSqlSession<ScopedMemKvStore>, String> {
+pub(super) async fn build(
+  org: &str,
+  db: &str,
+) -> Result<EmbedSqlSession<ScopedMemKvStore>, String> {
   let engine = Rc::new(support::mock_engine(&AnyDbConfig::default()).map_err(|e| e.to_string())?);
   engine
     .seed(org, db, "admin", TimeoutCeiling::default())

@@ -16,16 +16,29 @@ use super::{
   parse_util::{collect_ident_list, node_list_name},
   prelude::*,
 };
-use crate::engine::OrgId;
+use crate::{engine::OrgId, sql::plane::IndexOverlayHandle};
+
+pub(super) struct CreateIndexReq<'a, B: KvStore + Clone + 'static> {
+  pub(super) catalog: &'a EmbedCatalog,
+  pub(super) txn: Option<Rc<Mutex<SqlTxn<B>>>>,
+  pub(super) bridge: Option<&'a BridgeCtx<'a, B>>,
+  pub(super) index_overlay: Option<&'a IndexOverlayHandle>,
+  pub(super) def: &'a IndexDef,
+  pub(super) explicit_txn: bool,
+}
 
 pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
-  catalog: &EmbedCatalog,
-  txn: Option<Rc<Mutex<SqlTxn<B>>>>,
-  bridge: Option<&BridgeCtx<'_, B>>,
-  def: &IndexDef,
-  explicit_txn: bool,
+  req: CreateIndexReq<'_, B>,
 ) -> PgResult<()> {
+  let CreateIndexReq {
+    catalog,
+    txn,
+    bridge,
+    index_overlay,
+    def,
+    explicit_txn,
+  } = req;
   let DdlCtx {
     engine,
     auth,
@@ -189,23 +202,27 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
   );
   let is_only_part = def.only && is_partitioned;
 
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let db_id = DatabaseId::new(auth.db_id.get());
   let (table_meta, key_col_li, include_col_li, is_gin, gin_expression, gin_registrable) = {
+    let staged_meta = index_overlay.and_then(|overlay| {
+      overlay
+        .borrow()
+        .table_meta(org_id, db_id, target_table_id)
+        .cloned()
+    });
     let dir = engine.catalog.dir.borrow();
-    let embed = dir
-      .table_in(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-        schema_id,
-        &table_name,
-      )
+    let dir_meta = dir
+      .table_in(org_id, db_id, schema_id, &table_name)
+      .map(|embed| &embed.meta)
       .ok_or_else(|| {
         PgDiag::new(
           SQLSTATE_UNDEFINED_TABLE,
           format!("relation \"{table_name}\" does not exist"),
         )
       })?;
-    if embed
-      .meta
+    let active_meta = staged_meta.as_ref().unwrap_or(dir_meta);
+    if active_meta
       .index_li
       .iter()
       .any(|idx| idx.name.as_str().eq_ignore_ascii_case(&index_name))
@@ -224,8 +241,7 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
     let mut key_supported = true;
     let mut unsupported_ty = None;
     for (pos, cname) in col_name_li.iter().enumerate() {
-      let col = embed
-        .meta
+      let col = active_meta
         .column_li
         .iter()
         .find(|c| !c.dropped && c.name.as_str().eq_ignore_ascii_case(cname))
@@ -285,8 +301,7 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
     }
     let mut include_col_li = Vec::with_capacity(include_name_li.len());
     for cname in &include_name_li {
-      let col = embed
-        .meta
+      let col = active_meta
         .column_li
         .iter()
         .find(|c| !c.dropped && c.name.as_str().eq_ignore_ascii_case(cname))
@@ -299,7 +314,7 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
       include_col_li.push(col.col_id);
     }
     (
-      embed.meta.clone(),
+      active_meta.clone(),
       key_col_li,
       include_col_li,
       is_gin,
@@ -456,33 +471,28 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
   // Backfill existing rows (including leaf partitions) using the active or an
   // ephemeral transaction.
   let target_meta_li: Vec<TableMeta> = if is_partitioned {
-    let mut stack = engine.tier2.partition_child_li(
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
-      table_meta.table_id,
-    );
+    let mut stack = engine
+      .tier2
+      .partition_child_li(org_id, db_id, table_meta.table_id);
+    let overlay_ref = index_overlay.map(|overlay| overlay.borrow());
     let dir = engine.catalog.dir.borrow();
     let mut out_li = Vec::new();
     while let Some(route) = stack.pop() {
       let child_id = TableId::new(route.table_id);
-      if engine.tier2.is_partitioned(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-        child_id,
-      ) {
-        stack.extend(engine.tier2.partition_child_li(
-          OrgId::new(auth.tenant_id.get()),
-          DatabaseId::new(auth.db_id.get()),
-          child_id,
-        ));
+      if engine.tier2.is_partitioned(org_id, db_id, child_id) {
+        stack.extend(engine.tier2.partition_child_li(org_id, db_id, child_id));
         continue;
       }
-      if let Some(child_embed) = dir.table_by_id(
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-        child_id,
-      ) {
-        out_li.push(child_embed.meta.clone());
+      if let Some(child_meta) = overlay_ref
+        .as_ref()
+        .and_then(|overlay| overlay.table_meta(org_id, db_id, child_id).cloned())
+        .or_else(|| {
+          dir
+            .table_by_id(org_id, db_id, child_id)
+            .map(|embed| embed.meta.clone())
+        })
+      {
+        out_li.push(child_meta);
       }
     }
     out_li
@@ -498,7 +508,8 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
       engine,
       auth,
       txn,
-      index_undo_li: bridge.map(|bridged| &bridged.index_undo_li),
+      index_overlay,
+      gin_pending: bridge.map(|bridged| &bridged.gin_pending),
       budget,
       abort,
       table_meta: &table_meta,

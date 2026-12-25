@@ -250,7 +250,7 @@ pub(super) async fn run_extension_script_li<B: KvStore + Clone + 'static>(
       plugin,
       txn.clone(),
       catalog,
-      bridge,
+      (bridge, None),
       trimmed,
       true,
     ))

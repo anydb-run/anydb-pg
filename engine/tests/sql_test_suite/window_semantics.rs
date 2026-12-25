@@ -1,6 +1,8 @@
 use super::*;
 
-async fn setup(session: &mut EmbedSqlSession<ScopedMemKvStore>) -> Result<(), Box<dyn error::Error>> {
+async fn setup(
+  session: &mut EmbedSqlSession<ScopedMemKvStore>,
+) -> Result<(), Box<dyn error::Error>> {
   let budget = TimeoutBudget::empty();
   run_sql(
     session,

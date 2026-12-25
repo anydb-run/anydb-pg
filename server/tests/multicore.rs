@@ -18,11 +18,11 @@ use anydb_net::{
 };
 use anydb_pg_net::{Conn, Error, NetCfg, PgStream, StreamCfg, connect_tcp, connect_uds};
 use anydb_pg_server::Listener;
-#[cfg(not(target_os = "macos"))]
-use hio::{run_each, topo::Placement};
 #[cfg(target_os = "macos")]
 use hio::rt::run_each_unpinned_with;
 use hio::{PlatDriver, current_net_core, net::AsyncReadable, tls::TlsConnector};
+#[cfg(not(target_os = "macos"))]
+use hio::{run_each, topo::Placement};
 use hio_buf::WriteRentExt;
 use hio_cert::client::client_config_builder;
 use hio_chan::{MAsyncRx, MAsyncTx, mpmc};

@@ -19,18 +19,17 @@ use std::{
 #[cfg(feature = "builtin_all")]
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 #[cfg(feature = "builtin_all")]
-use anydb_spi_plugin::PluginScope;
-#[cfg(feature = "builtin_all")]
 use anydb_mock_kv::spi::ScopedMemKvStore;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::PgAbiHost;
-use anydb_pg_engine::{AnyDbBuilder, QueryOutcome};
+use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, QueryOutcome};
 #[cfg(feature = "builtin_all")]
 use anydb_pg_engine::{EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::PgResult;
 #[cfg(all(feature = "builtin_all", feature = "pg_abi"))]
 use anydb_plugin_core::PluginSet;
-use anydb_pg_engine::AnyDbConfig;
+#[cfg(feature = "builtin_all")]
+use anydb_spi_plugin::PluginScope;
 use hio::MockRuntime;
 #[cfg(feature = "builtin_all")]
 use simple::{exec, try_exec};
@@ -156,9 +155,18 @@ fn reload_catalog_releases_removed_scope_while_peer_keeps_extension() -> TestRes
         .seed("txn_t", "txn_a", "txn_u", TimeoutCeiling::default())
         .await?;
       let node_b = Rc::new(node_a.clone_core(&cfg)?);
-      node_b.mark_db_stale(anydb_base::OrgId::new(org.tenant_id), db1_meta.db_id, 0, None);
+      node_b.mark_db_stale(
+        anydb_base::OrgId::new(org.tenant_id),
+        db1_meta.db_id,
+        0,
+        None,
+      );
       node_b
-        .ensure_db_loaded(anydb_base::OrgId::new(org.tenant_id), db1_meta.db_id, TimeoutBudget::empty())
+        .ensure_db_loaded(
+          anydb_base::OrgId::new(org.tenant_id),
+          db1_meta.db_id,
+          TimeoutBudget::empty(),
+        )
         .await?;
 
       let org_id = anydb_base::OrgId::new(org.tenant_id);
@@ -177,7 +185,11 @@ fn reload_catalog_releases_removed_scope_while_peer_keeps_extension() -> TestRes
       let db2_meta = node_a
         .probe()
         .kv
-        .get_database(anydb_base::OrgId::new(org.tenant_id), db2_id, TimeoutBudget::empty())
+        .get_database(
+          anydb_base::OrgId::new(org.tenant_id),
+          db2_id,
+          TimeoutBudget::empty(),
+        )
         .await?
         .ok_or("created database missing from the catalog")?;
       let auth2 = auth_lookup(org, db2_meta, role).identity.clone();

@@ -227,7 +227,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
           plugin,
           Some(Rc::clone(&ctx.txn)),
           owned.catalog.as_ref(),
-          Some(&ctx),
+          (Some(&ctx), None),
           &sql,
           true,
         )

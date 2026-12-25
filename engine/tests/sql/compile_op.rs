@@ -8,8 +8,8 @@ use anydb_exec::{
   AggSpec, AggregateExec, DataRow, ExecContext, PhysExec, ScalarExpr, SortKeySpec, SortedExec,
   ValuesExec, compile,
 };
-use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_mock_kv::spi::ScopedMemKvStore;
+use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
 use anydb_plan::{AggFunc, BindContext, CatalogView, PlanNode, RoleContext, SchemaSnapshot};
 use anydb_sql_dialect::{NoSysView, PgDialect};
 use anydb_sql_ir::{NullOrder, SortDir};

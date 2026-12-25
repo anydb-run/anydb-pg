@@ -12,9 +12,8 @@ use std::{
 use anydb_base::TimeoutCeiling;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_abi::PgAbiHost;
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, PgOrgAuth};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, PgOrgAuth};
 use anydb_plugin_core::PluginSet;
-use anydb_pg_engine::AnyDbConfig;
 use auth::login;
 use hio::MockRuntime;
 use pl_sql::{cell_str, exec_all, exec_err};

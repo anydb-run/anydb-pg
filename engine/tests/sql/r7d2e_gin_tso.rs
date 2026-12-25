@@ -11,10 +11,9 @@ use anydb_fts::{
   key::{GinConfig, GinKeySpace},
 };
 use anydb_mock_kv::spi::MockKvCluster;
-use anydb_spi_kv::{KeyRange, KvStore};
-use anydb_pg_engine::{EmbedSqlSession, EngineCtx, auth::auth_lookup};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_pg_engine::AnyDbConfig;
+use anydb_spi_kv::{KeyRange, KvStore};
 use anydb_store::index_range;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -39,7 +38,9 @@ async fn count_gen_delta_keys<B: KvStore + Clone + 'static>(
   Ok(
     pair_li
       .into_iter()
-      .filter(|pair| matches!(space.parse_delta(&pair.key), Ok((gen_val, ..)) if gen_val == expected_gen))
+      .filter(
+        |pair| matches!(space.parse_delta(&pair.key), Ok((gen_val, ..)) if gen_val == expected_gen),
+      )
       .count(),
   )
 }

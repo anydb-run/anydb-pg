@@ -16,7 +16,7 @@
 
 use std::{cmp::Ordering, collections::BTreeMap, error, rc::Rc};
 
-use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling, biject64, unbiject64};
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 use anydb_index::{HANDLE_TAG, KvHnsw, decode_vector};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
@@ -156,7 +156,7 @@ async fn graph_entries(
       .key
       .get(base.len() + 1..base.len() + 9)
       .ok_or("mapping row has no node tail")?;
-    let node = unbiject64(u64::from_be_bytes(raw_node.try_into()?));
+    let node = u64::from_be_bytes(raw_node.try_into()?);
     let (&space, raw) = pair
       .val
       .split_first()
@@ -169,11 +169,18 @@ async fn graph_entries(
       Some(raw) => Some(decode_vector(&raw).map_err(|err| err.to_string())?),
       None => None,
     };
-    let tombstone = store
-      .get(&spec.tombstone_key(node)?, None, None)
+    let tombstone = match store
+      .get(&spec.adjacency_key(node)?, None, None)
       .await
       .map_err(|err| err.to_string())?
-      .is_some();
+    {
+      Some(raw) => {
+        anydb_index::decode_node_layers(&raw)
+          .map_err(|err| err.to_string())?
+          .tombstone
+      }
+      None => false,
+    };
     out.push(GraphEntry {
       space,
       raw: raw.to_vec(),
@@ -267,7 +274,7 @@ fn sort_vectors(vector_li: &mut [Vec<f32>]) {
 fn mapping_row_key(spec: &KvHnsw, node: u64) -> Result<Vec<u8>, TestError> {
   let mut key = spec.base_prefix()?;
   key.push(HANDLE_TAG);
-  key.extend_from_slice(&biject64(node).to_be_bytes());
+  key.extend_from_slice(&node.to_be_bytes());
   Ok(key)
 }
 
