@@ -7,24 +7,28 @@ pub(super) fn attrdef_oid_state<S: MetaSource>(
   scope_li: &[Scope],
   oid: u32,
 ) -> State {
-  let oid_map = cached_oid_map(ctx, source);
+  if oid < crate::OID_START {
+    return State::Done;
+  }
   for scope in scope_li {
-    let mut table_index = 0;
-    while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
-      for slot in 0..table.meta.column_li.len() {
-        let column = &table.meta.column_li[slot];
-        if !column.dropped
-          && column.default_val.is_some()
-          && oid_map.attr(scope.org, scope.db, table.meta.pg_oid, column.col_id.get()) == Some(oid)
-          && let Some((row, _)) = attrdef_row(&table, slot, &oid_map)
-        {
-          return State::Buffer {
-            row_li: vec![row],
-            next: 0,
-          };
-        }
-      }
-      table_index += 1;
+    let oid_map = cached_db_oid_map(ctx, source, scope.org, scope.db);
+    let Some((_, _, table_oid, col_id)) = oid_map.find_attr(oid) else {
+      continue;
+    };
+    let Some(table) = source.table_by_oid(scope.org, scope.db, table_oid) else {
+      continue;
+    };
+    if let Some(slot) = table
+      .meta
+      .column_li
+      .iter()
+      .position(|col| !col.dropped && col.default_val.is_some() && col.col_id.get() == col_id)
+      && let Some((row, _)) = attrdef_row(&table, slot, &oid_map)
+    {
+      return State::Buffer {
+        row_li: vec![row],
+        next: 0,
+      };
     }
   }
   State::Done
@@ -37,21 +41,22 @@ pub(super) fn policy_oid_state<S: MetaSource>(
   scope_li: &[Scope],
   oid: u32,
 ) -> State {
-  let oid_map = cached_oid_map(ctx, source);
+  if oid < crate::OID_START {
+    return State::Done;
+  }
   for scope in scope_li {
-    let mut table_index = 0;
-    while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
-      for slot in 0..table.policy_li.len() {
-        if oid_map.policy(scope.org, scope.db, table.meta.pg_oid, slot as u32) == Some(oid)
-          && let Some((row, _)) = policy_row(source, &table, slot, scope, &oid_map)
-        {
-          return State::Buffer {
-            row_li: vec![row],
-            next: 0,
-          };
-        }
-      }
-      table_index += 1;
+    let oid_map = cached_db_oid_map(ctx, source, scope.org, scope.db);
+    let Some((_, _, table_oid, slot)) = oid_map.find_policy(oid) else {
+      continue;
+    };
+    let Some(table) = source.table_by_oid(scope.org, scope.db, table_oid) else {
+      continue;
+    };
+    if let Some((row, _)) = policy_row(source, &table, slot as usize, scope, &oid_map) {
+      return State::Buffer {
+        row_li: vec![row],
+        next: 0,
+      };
     }
   }
   State::Done
@@ -64,7 +69,6 @@ pub(super) fn trigger_oid_state<S: MetaSource>(
   scope_li: &[Scope],
   oid: u32,
 ) -> State {
-  let oid_map = cached_oid_map(ctx, source);
   for scope in scope_li {
     if let Some(trigger) = source
       .trigger_li(scope.org, scope.db)
@@ -76,28 +80,48 @@ pub(super) fn trigger_oid_state<S: MetaSource>(
         next: 0,
       };
     }
-    let mut table_index = 0;
-    while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
-      let row_ctx = TableRowCtx {
-        kind: CatalogKind::Trigger,
-        source,
-        scope: *scope,
-        oid_map: &oid_map,
+    if oid < crate::OID_START {
+      continue;
+    }
+    let oid_map = cached_db_oid_map(ctx, source, scope.org, scope.db);
+    let Some((_, _, table_oid, slot)) = oid_map.find_trigger(oid) else {
+      continue;
+    };
+    let Some(table) = source.table_by_oid(scope.org, scope.db, table_oid) else {
+      continue;
+    };
+    let row_ctx = TableRowCtx {
+      kind: CatalogKind::Trigger,
+      source,
+      scope: *scope,
+      oid_map: &oid_map,
+    };
+    if let Some((row, _)) = trigger_row(&row_ctx, &table, slot as usize) {
+      return State::Buffer {
+        row_li: vec![row],
+        next: 0,
       };
-      for slot in 0..table.fk_li.len() {
-        if oid_map.trigger(scope.org, scope.db, table.meta.pg_oid, slot as u32) == Some(oid)
-          && let Some((row, _)) = trigger_row(&row_ctx, &table, slot)
-        {
-          return State::Buffer {
-            row_li: vec![row],
-            next: 0,
-          };
-        }
-      }
-      table_index += 1;
     }
   }
   State::Done
+}
+
+fn table_needs_derived_oid(kind: CatalogKind, table: &TableSnapshot) -> bool {
+  match kind {
+    CatalogKind::AttrDef => table
+      .meta
+      .column_li
+      .iter()
+      .any(|col| !col.dropped && col.default_val.is_some()),
+    CatalogKind::Policy => !table.policy_li.is_empty(),
+    CatalogKind::Trigger => !table.fk_li.is_empty(),
+    CatalogKind::Index
+    | CatalogKind::IndexView
+    | CatalogKind::StatAllIndex
+    | CatalogKind::StatioAllIndex
+    | CatalogKind::Constraint => missing_pk_constraint(table).is_some(),
+    _ => false,
+  }
 }
 
 pub(super) fn point_table_state<S: MetaSource>(
@@ -113,8 +137,8 @@ pub(super) fn point_table_state<S: MetaSource>(
   let schema = source
     .schema_by_id(scope.org, scope.db, table.meta.schema_id)
     .map_or_else(|| String::from("public"), |schema| schema.name.to_string());
-  let oid_map = if needs_derived_oid(kind) {
-    cached_oid_map(ctx, source)
+  let oid_map = if table_needs_derived_oid(kind, &table) {
+    cached_db_oid_map(ctx, source, scope.org, scope.db)
   } else {
     Rc::new(DerivedOidMap::default())
   };

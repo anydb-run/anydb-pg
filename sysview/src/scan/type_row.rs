@@ -211,11 +211,13 @@ pub(super) fn table_row<S: MetaSource>(
   inner: usize,
 ) -> Option<(Row, usize)> {
   let schema = scan.schema_name(scope, table.meta.schema_id);
+  let oid_map = needs_derived_oid(kind).then(|| scan.oid_map_for(scope));
+  let empty = DerivedOidMap::default();
   let row_ctx = TableRowCtx {
     kind,
     source: scan.source,
     scope,
-    oid_map: &scan.oid_map,
+    oid_map: oid_map.as_deref().unwrap_or(&empty),
   };
   table_row_as(&row_ctx, table, inner, &schema)
 }
@@ -228,7 +230,7 @@ pub(super) fn table_row_as<S: MetaSource>(
 ) -> Option<(Row, usize)> {
   match row_ctx.kind {
     CatalogKind::Class => (inner == 0).then(|| {
-      let rel_type = row_ctx.oid_map.rel_type(table.meta.pg_oid).unwrap_or(0);
+      let rel_type = derived_rel_type(table.meta.pg_oid);
       (
         class_row(row_ctx.source, row_ctx.scope.org, table, rel_type),
         1,
@@ -354,15 +356,22 @@ pub(super) fn lookup_non_table_class_by_oid<S: MetaSource>(
       return Some(view_class_row(source, *scope, &view, rel_type));
     }
   }
-  let oid_map = cached_oid_map(ctx, source);
   for scope in scope_li {
+    let mut scope_oid_map: Option<Rc<DerivedOidMap>> = None;
     let mut index = 0;
     while let Some(table) = source.table_at(scope.org, scope.db, index) {
-      if let Some((idx, _)) = effective_index_li(&table, &oid_map)
-        .into_iter()
-        .find(|(idx, _)| idx.pg_oid == oid)
-      {
-        return Some(index_class_row(source, scope.org, &table.meta, &idx));
+      if let Some(idx) = table.meta.index_li.iter().find(|idx| idx.pg_oid == oid) {
+        return Some(index_class_row(source, scope.org, &table.meta, idx));
+      }
+      if missing_pk_constraint(&table).is_some() {
+        let oid_map =
+          scope_oid_map.get_or_insert_with(|| cached_db_oid_map(ctx, source, scope.org, scope.db));
+        if let Some((idx, _)) = effective_index_li(&table, oid_map)
+          .into_iter()
+          .find(|(idx, _)| idx.pg_oid == oid)
+        {
+          return Some(index_class_row(source, scope.org, &table.meta, &idx));
+        }
       }
       index += 1;
     }
@@ -399,16 +408,29 @@ pub(super) fn lookup_non_table_class_by_name<S: MetaSource>(
       index += 1;
     }
   }
-  let oid_map = cached_oid_map(ctx, source);
   for scope in scope_li {
+    let mut scope_oid_map: Option<Rc<DerivedOidMap>> = None;
     let mut index = 0;
     while let Some(table) = source.table_at(scope.org, scope.db, index) {
-      if table.meta.schema_id == schema_id
-        && let Some((idx, _)) = effective_index_li(&table, &oid_map)
-          .into_iter()
-          .find(|(idx, _)| idx.name.as_str() == name)
-      {
-        return Some(index_class_row(source, scope.org, &table.meta, &idx));
+      if table.meta.schema_id == schema_id {
+        if let Some(idx) = table
+          .meta
+          .index_li
+          .iter()
+          .find(|idx| idx.name.as_str() == name)
+        {
+          return Some(index_class_row(source, scope.org, &table.meta, idx));
+        }
+        if missing_pk_constraint(&table).is_some() {
+          let oid_map = scope_oid_map
+            .get_or_insert_with(|| cached_db_oid_map(ctx, source, scope.org, scope.db));
+          if let Some((idx, _)) = effective_index_li(&table, oid_map)
+            .into_iter()
+            .find(|(idx, _)| idx.name.as_str() == name)
+          {
+            return Some(index_class_row(source, scope.org, &table.meta, &idx));
+          }
+        }
       }
       index += 1;
     }
@@ -433,43 +455,93 @@ pub(super) fn lookup_non_table_class_by_name<S: MetaSource>(
   relation_in(system_schema, name).map(system_class_row)
 }
 
-pub(super) fn class_row_li<S: MetaSource>(
-  source: &S,
-  ctx: &SysContext,
-  scope_li: &[Scope],
-) -> Vec<Row> {
-  let oid_map = cached_oid_map(ctx, source);
-  let mut out = Vec::new();
-  for scope in scope_li {
-    let mut table_idx = 0;
-    while let Some(table) = source.table_at(scope.org, scope.db, table_idx) {
-      let rel_type = oid_map.rel_type(table.meta.pg_oid).unwrap_or(0);
-      out.push(class_row(source, scope.org, &table, rel_type));
-      for (idx, _) in effective_index_li(&table, &oid_map) {
-        out.push(index_class_row(source, scope.org, &table.meta, &idx));
+impl<S: MetaSource> VirtualSysTableScan<'_, S> {
+  /// Advances one streaming `pg_class` scan without eager OID pre-scans.
+  pub(super) fn step_class(&self, mut cursor: ClassCursor) -> (Option<Row>, State) {
+    loop {
+      if cursor.phase == 3 {
+        let Some(spec) = RELATION_LI.get(cursor.index) else {
+          return (None, State::Done);
+        };
+        cursor.index += 1;
+        return (Some(system_class_row(spec)), State::Class(Box::new(cursor)));
       }
-      table_idx += 1;
-    }
-    let mut view_idx = 0;
-    while let Some(view) = source.view_at(scope.org, scope.db, view_idx) {
-      let rel_type = oid_map.rel_type(view.view_id).unwrap_or(0);
-      out.push(view_class_row(source, *scope, &view, rel_type));
-      view_idx += 1;
-    }
-    let mut seq_idx = 0;
-    while let Some(sequence) = source.sequence_at(scope.org, scope.db, seq_idx) {
-      let oid = sequence_oid(&sequence);
-      out.push(sequence_class_row(source, *scope, &sequence, oid));
-      seq_idx += 1;
+      let Some(pos) = self.scope_li.get(cursor.scope).copied() else {
+        cursor.phase = 3;
+        cursor.index = 0;
+        cursor.table = None;
+        cursor.inner = 0;
+        continue;
+      };
+      match cursor.phase {
+        0 => {
+          if let Some(table) = cursor.table.take() {
+            if let Some(idx) = table.meta.index_li.get(cursor.inner) {
+              let row = index_class_row(self.source, pos.org, &table.meta, idx);
+              cursor.inner += 1;
+              cursor.table = Some(table);
+              return (Some(row), State::Class(Box::new(cursor)));
+            }
+            if let Some(pk) = missing_pk_constraint(&table) {
+              let oid_map = self.oid_map_for(pos);
+              let pk_oid = oid_map
+                .pk_index(table.meta.org_id, table.meta.db_id, table.meta.pg_oid)
+                .unwrap_or(0);
+              let mut idx = IndexMeta::new(
+                IndexId::new(u64::from(pk_oid)),
+                pk.name.as_str(),
+                pk_oid,
+                pk.col_li.clone(),
+              );
+              idx.unique = true;
+              let row = index_class_row(self.source, pos.org, &table.meta, &idx);
+              cursor.index += 1;
+              cursor.inner = 0;
+              return (Some(row), State::Class(Box::new(cursor)));
+            }
+            cursor.index += 1;
+            cursor.inner = 0;
+            continue;
+          }
+          if let Some(table) = self.source.table_at(pos.org, pos.db, cursor.index) {
+            let rel_type = derived_rel_type(table.meta.pg_oid);
+            let row = class_row(self.source, pos.org, &table, rel_type);
+            if !table.meta.index_li.is_empty() || missing_pk_constraint(&table).is_some() {
+              cursor.table = Some(Box::new(table));
+              cursor.inner = 0;
+            } else {
+              cursor.index += 1;
+              cursor.inner = 0;
+            }
+            return (Some(row), State::Class(Box::new(cursor)));
+          }
+          cursor.phase = 1;
+          cursor.index = 0;
+        }
+        1 => {
+          if let Some(view) = self.source.view_at(pos.org, pos.db, cursor.index) {
+            let rel_type = derived_rel_type(view.view_id);
+            let row = view_class_row(self.source, pos, &view, rel_type);
+            cursor.index += 1;
+            return (Some(row), State::Class(Box::new(cursor)));
+          }
+          cursor.phase = 2;
+          cursor.index = 0;
+        }
+        _ => {
+          if let Some(sequence) = self.source.sequence_at(pos.org, pos.db, cursor.index) {
+            let oid = sequence_oid(&sequence);
+            let row = sequence_class_row(self.source, pos, &sequence, oid);
+            cursor.index += 1;
+            return (Some(row), State::Class(Box::new(cursor)));
+          }
+          cursor.scope += 1;
+          cursor.phase = 0;
+          cursor.index = 0;
+        }
+      }
     }
   }
-  // PostgreSQL exposes the system catalogs themselves through `pg_class`;
-  // introspection queries (including pgAdmin's constraint joins) look up
-  // `pg_catalog.pg_constraint` and friends by name.
-  for spec in RELATION_LI {
-    out.push(system_class_row(spec));
-  }
-  out
 }
 
 /// Builds the `pg_class` row of one built-in virtual relation.

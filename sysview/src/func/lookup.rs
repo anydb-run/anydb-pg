@@ -5,14 +5,23 @@ use super::*;
 impl<'a, S: MetaSource> SysFuncEval<'a, S> {
   /// Finds an index by its PostgreSQL OID across every visible scope.
   pub(super) fn find_index(&self, oid: u32) -> Option<(String, TableMeta, IndexMeta)> {
-    let oid_map = cached_oid_map(self.ctx, self.source);
     for (org, db) in self.ctx.scope_li(self.source) {
+      let mut scope_oid_map: Option<Rc<DerivedOidMap>> = None;
       let mut index = 0;
       while let Some(table) = self.source.table_at(org, db, index) {
-        let found = effective_index_li(&table, &oid_map)
-          .into_iter()
-          .find(|(item, _)| item.pg_oid == oid)
-          .map(|(item, _)| item);
+        let found = if let Some(stored) = table.meta.index_li.iter().find(|item| item.pg_oid == oid)
+        {
+          Some(stored.clone())
+        } else if missing_pk_constraint(&table).is_some() {
+          let oid_map =
+            scope_oid_map.get_or_insert_with(|| cached_db_oid_map(self.ctx, self.source, org, db));
+          effective_index_li(&table, oid_map)
+            .into_iter()
+            .find(|(item, _)| item.pg_oid == oid)
+            .map(|(item, _)| item)
+        } else {
+          None
+        };
         if let Some(found) = found {
           let schema = self
             .source

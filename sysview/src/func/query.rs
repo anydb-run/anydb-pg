@@ -234,7 +234,6 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       }
       view_idx += 1;
     }
-    let oid_map = cached_oid_map(self.ctx, self.source);
     let mut seq_idx = 0;
     while let Some(sequence) = self.source.sequence_at(org, db, seq_idx) {
       if sequence.schema_id == schema_id && sequence.name.as_str() == rel_name {
@@ -242,14 +241,28 @@ impl<'a, S: MetaSource> SysFuncEval<'a, S> {
       }
       seq_idx += 1;
     }
+    let mut scope_oid_map: Option<Rc<DerivedOidMap>> = None;
     let mut table_idx = 0;
     while let Some(table) = self.source.table_at(org, db, table_idx) {
-      if table.meta.schema_id == schema_id
-        && let Some((idx, _)) = effective_index_li(&table, &oid_map)
-          .into_iter()
-          .find(|(idx, _)| idx.name.as_str() == rel_name)
-      {
-        return Some(idx.pg_oid);
+      if table.meta.schema_id == schema_id {
+        if let Some(idx) = table
+          .meta
+          .index_li
+          .iter()
+          .find(|idx| idx.name.as_str() == rel_name)
+        {
+          return Some(idx.pg_oid);
+        }
+        if missing_pk_constraint(&table).is_some() {
+          let oid_map =
+            scope_oid_map.get_or_insert_with(|| cached_db_oid_map(self.ctx, self.source, org, db));
+          if let Some((idx, _)) = effective_index_li(&table, oid_map)
+            .into_iter()
+            .find(|(idx, _)| idx.name.as_str() == rel_name)
+          {
+            return Some(idx.pg_oid);
+          }
+        }
       }
       table_idx += 1;
     }

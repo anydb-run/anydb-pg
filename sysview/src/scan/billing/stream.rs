@@ -16,20 +16,46 @@ fn setting_text_array(item_li: &[String]) -> OwnedDatum {
   SqlArray::from_text_slice(&ref_li).map_or(OwnedDatum::Null, OwnedDatum::Array)
 }
 
-fn day_start(ts: i64) -> i64 {
-  ts.div_euclid(86_400) * 86_400
-}
-
-fn encode_day(day: i64) -> usize {
-  day.wrapping_add(1) as usize
-}
-
-fn decode_day(inner: usize) -> i64 {
-  (inner as u64) as i64 - 1
-}
-
 impl<S: MetaSource> VirtualSysTableScan<'_, S> {
-  /// Advances one streaming role, `pg_authid` or `pg_auth_members` scan.
+  /// Advances one streaming `pg_auth_members` scan with `O(R + M)` org indexing.
+  pub(in crate::scan) fn step_auth_member(
+    &self,
+    mut cursor: AuthMemberCursor,
+  ) -> (Option<Row>, State) {
+    loop {
+      let Some(&org) = cursor.org_li.get(cursor.org_index) else {
+        return (None, State::Done);
+      };
+      let pair_li = self.source.role_member_li(org);
+      if !cursor.loaded {
+        cursor.oid_by_name = if pair_li.is_empty() {
+          HashMap::default()
+        } else {
+          role_oid_map(self.source.role_li(org))
+        };
+        cursor.index = 0;
+        cursor.loaded = true;
+      }
+      if let Some((grant, member)) = pair_li.get(cursor.index) {
+        cursor.index += 1;
+        if let Some(row) = auth_member_row(
+          &cursor.oid_by_name,
+          grant.as_str(),
+          member.as_str(),
+          self.lookup.oid,
+        ) {
+          return (Some(row), State::AuthMember(Box::new(cursor)));
+        }
+        continue;
+      }
+      cursor.org_index += 1;
+      cursor.loaded = false;
+      cursor.oid_by_name.clear();
+      cursor.index = 0;
+    }
+  }
+
+  /// Advances one streaming role or `pg_authid` scan.
   pub(in crate::scan) fn step_role(
     &self,
     kind: CatalogKind,
@@ -39,81 +65,12 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
     if kind == CatalogKind::AuthId && !self.ctx.session.is_superuser {
       return (None, State::Done);
     }
-    if self.lookup.oid.is_some() {
-      let row_li = role_row_li(
-        kind,
-        self.spec.name,
-        self.ctx,
-        &self.lookup,
-        self.source,
-        &self.scope_li,
-      );
-      return match row_li.into_iter().nth(index) {
-        Some(row) => (Some(row), streaming_state(kind, 0, index + 1, 0)),
-        None => (None, State::Done),
-      };
-    }
     let org_li = role_org_li(self.ctx, self.source, &self.scope_li);
-    if kind == CatalogKind::AuthMember {
-      loop {
-        let Some(&org) = org_li.get(scope) else {
-          return (None, State::Done);
-        };
-        let pair_li = self.source.role_member_li(org);
-        if let Some((grant, member)) = pair_li.get(index) {
-          index += 1;
-          let role_li = self.source.role_li(org);
-          let grant_oid = role_li
-            .iter()
-            .find(|role| role.name.as_str() == grant.as_str())
-            .map(|role| role.pg_oid);
-          let member_oid = role_li
-            .iter()
-            .find(|role| role.name.as_str() == member.as_str())
-            .map(|role| role.pg_oid);
-          let (Some(grant_oid), Some(member_oid)) = (grant_oid, member_oid) else {
-            continue;
-          };
-          let oid = grant_oid.wrapping_mul(31).wrapping_add(member_oid);
-          if self.lookup.oid.is_some_and(|want| want != oid) {
-            continue;
-          }
-          let row = vec![
-            datum::oid(oid),
-            datum::oid(grant_oid),
-            datum::oid(member_oid),
-            datum::oid(10),
-            datum::boolean(false),
-            datum::boolean(true),
-            datum::boolean(true),
-          ];
-          return (Some(row), streaming_state(kind, scope, index, 0));
-        }
-        scope += 1;
-        index = 0;
-      }
-    }
     let login_only = kind == CatalogKind::Role && self.spec.name == "pg_user";
     loop {
       let Some(&org) = org_li.get(scope) else {
         return (None, State::Done);
       };
-      if let Some(oid) = self.lookup.oid {
-        if index > 0 {
-          scope += 1;
-          index = 0;
-          continue;
-        }
-        if let Some(role) = self.source.role_by_oid(org, oid)
-          && (!login_only || role.can_login)
-        {
-          let row = role_row_for(kind, self.spec.name, &role);
-          return (Some(row), streaming_state(kind, scope + 1, 0, 0));
-        }
-        scope += 1;
-        index = 0;
-        continue;
-      }
       let role_li = self.source.role_li(org);
       if let Some(role) = role_li.get(index) {
         index += 1;
@@ -136,13 +93,6 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
     inner: usize,
   ) -> (Option<Row>, State) {
     let kind = CatalogKind::DbRoleSetting;
-    if self.lookup.is_point() || inner == 2 {
-      let row_li = db_role_setting_row_li(self.source, self.ctx, &self.scope_li);
-      return match row_li.into_iter().nth(index) {
-        Some(row) => (Some(row), streaming_state(kind, 0, index + 1, 2)),
-        None => (None, State::Done),
-      };
-    }
     if inner == 0 {
       loop {
         let Some(pos) = self.scope_li.get(scope).copied() else {
@@ -205,7 +155,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
     kind: BillingKind,
     mut scope: usize,
     mut index: usize,
-    inner: usize,
+    _inner: usize,
   ) -> (Option<Row>, State) {
     let dummy = CatalogKind::Class;
     match kind {
@@ -259,60 +209,7 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
         }
         (None, State::Done)
       }
-      BillingKind::UsageDaily => {
-        let mut threshold = decode_day(inner);
-        let mut has_threshold = inner != 0;
-        while let Some(pos) = self.scope_li.get(scope).copied() {
-          if !self.ctx.session.admits(pos.org, pos.db) {
-            scope += 1;
-            index = 0;
-            has_threshold = false;
-            threshold = 0;
-            continue;
-          }
-          while let Some(bucket) = self.ctx.usage.bucket_li.get(index) {
-            index += 1;
-            if bucket.org_id != pos.org || bucket.db_id != pos.db {
-              continue;
-            }
-            let day = day_start(bucket.bucket_start);
-            if has_threshold && day <= threshold {
-              continue;
-            }
-            let mut acc = UsageBucket {
-              org_id: bucket.org_id,
-              db_id: bucket.db_id,
-              bucket_start: day,
-              ..UsageBucket::default()
-            };
-            for other in &self.ctx.usage.bucket_li {
-              if other.org_id == pos.org
-                && other.db_id == pos.db
-                && day_start(other.bucket_start) == day
-              {
-                accumulate_bucket(&mut acc, other);
-              }
-            }
-            let row = daily_row(&acc);
-            return (
-              Some(row),
-              streaming_state(dummy, scope, index, encode_day(day)),
-            );
-          }
-          scope += 1;
-          index = 0;
-          has_threshold = false;
-          threshold = 0;
-        }
-        (None, State::Done)
-      }
-      BillingKind::UserUsage if self.lookup.is_point() => {
-        let row_li = billing_row_li(kind, self.source, self.ctx, &self.scope_li);
-        match row_li.into_iter().nth(index) {
-          Some(row) => (Some(row), streaming_state(dummy, 0, index + 1, 0)),
-          None => (None, State::Done),
-        }
-      }
+      BillingKind::UsageDaily => (None, State::Done),
       BillingKind::UserUsage => {
         let session = &self.ctx.session;
         while let Some(summary) = self.ctx.usage.user_summary_li.get(index) {

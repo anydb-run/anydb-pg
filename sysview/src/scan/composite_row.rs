@@ -3,7 +3,7 @@
 use anydb_base::{Datum, OwnedDatum, SchemaId, SqlArray, SqlArrayBuilder, SqlType};
 
 use super::{MetaSource, Row, Scope, SysContext};
-use crate::{datum, oid::cached_oid_map, source::schema_pg_oid};
+use crate::{datum, oid::derived_rel_type, source::schema_pg_oid};
 
 /// Packs one OID list as an array with an explicit lower bound.
 ///
@@ -103,18 +103,16 @@ fn composite_type_row(name: &str, schema_id: SchemaId, relid: u32, oid: u32) -> 
 /// advertise the same kind of composite row type as a table.
 pub(super) fn composite_type_row_li<S: MetaSource>(
   source: &S,
-  ctx: &SysContext,
+  _ctx: &SysContext,
   scope_li: &[Scope],
   target: Option<u32>,
 ) -> Vec<Row> {
-  let oid_map = cached_oid_map(ctx, source);
   let mut row_li = Vec::new();
   for scope in scope_li {
     let mut index = 0;
     while let Some(table) = source.table_at(scope.org, scope.db, index) {
-      if let Some(rel_type) = oid_map.rel_type(table.meta.pg_oid)
-        && target.is_none_or(|oid| oid == rel_type)
-      {
+      let rel_type = derived_rel_type(table.meta.pg_oid);
+      if target.is_none_or(|oid| oid == rel_type) {
         row_li.push(composite_type_row(
           table.meta.name.as_str(),
           table.meta.schema_id,
@@ -126,9 +124,8 @@ pub(super) fn composite_type_row_li<S: MetaSource>(
     }
     let mut view_index = 0;
     while let Some(view) = source.view_at(scope.org, scope.db, view_index) {
-      if let Some(rel_type) = oid_map.rel_type(view.view_id)
-        && target.is_none_or(|oid| oid == rel_type)
-      {
+      let rel_type = derived_rel_type(view.view_id);
+      if target.is_none_or(|oid| oid == rel_type) {
         row_li.push(composite_type_row(
           view.name.as_str(),
           view.schema_id,

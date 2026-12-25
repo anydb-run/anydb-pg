@@ -16,13 +16,13 @@ pub struct OwnedVirtualSysTableScan<S: MetaSource> {
   lookup: Lookup,
   state: State,
   point: bool,
-  oid_map: Rc<DerivedOidMap>,
+  oid_map: Option<ScopeOidMap>,
 }
 
 impl<S: MetaSource> OwnedVirtualSysTableScan<S> {
   /// Builds an owning scan over one relation.
   pub fn new(spec: &'static RelationSpec, source: S, ctx: SysContext, lookup: Lookup) -> Self {
-    let (scope_li, point, state, oid_map) = scan_parts(spec, &source, &ctx, lookup.clone());
+    let (scope_li, point, state) = scan_parts(spec, &source, &ctx, lookup.clone());
     Self {
       source,
       ctx,
@@ -31,13 +31,13 @@ impl<S: MetaSource> OwnedVirtualSysTableScan<S> {
       lookup,
       state,
       point,
-      oid_map,
+      oid_map: None,
     }
   }
 
   /// Yields up to `chunk_size` rows, propagating any render error.
   pub fn next_chunk(&mut self, chunk_size: usize) -> Result<Option<Vec<Row>>> {
-    let (out, error, scope_li, state) = {
+    let (out, error, scope_li, state, oid_map) = {
       let mut view = VirtualSysTableScan {
         source: &self.source,
         ctx: &self.ctx,
@@ -47,14 +47,16 @@ impl<S: MetaSource> OwnedVirtualSysTableScan<S> {
         state: replace(&mut self.state, State::Done),
         error: None,
         point: self.point,
-        oid_map: Rc::clone(&self.oid_map),
+        oid_map: RefCell::new(self.oid_map.take()),
       };
       let out = view.next_chunk(chunk_size);
       let error = view.error.take();
-      (out, error, view.scope_li, view.state)
+      let oid_map = view.oid_map.into_inner();
+      (out, error, view.scope_li, view.state, oid_map)
     };
     self.scope_li = scope_li;
     self.state = state;
+    self.oid_map = oid_map;
     if let Some(err) = error {
       self.state = State::Done;
       return Err(err);

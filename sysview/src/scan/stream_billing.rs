@@ -42,28 +42,41 @@ pub(super) fn billing_row_li<S: MetaSource>(
       row_li
     }
     BillingKind::UsageDaily => {
-      let mut row_li = Vec::new();
+      let mut scope_slot = HashMap::default();
+      let mut per_scope_day_li: Vec<Vec<UsageBucket>> = Vec::with_capacity(scope_li.len());
       for scope in scope_li {
-        if !ctx.session.admits(scope.org, scope.db) {
+        if ctx.session.admits(scope.org, scope.db) {
+          scope_slot
+            .entry((scope.org.get(), scope.db.get()))
+            .or_insert_with(|| {
+              let slot = per_scope_day_li.len();
+              per_scope_day_li.push(Vec::new());
+              slot
+            });
+        }
+      }
+      let mut day_index: HashMap<(usize, i64), usize> = HashMap::default();
+      for bucket in &ctx.usage.bucket_li {
+        if !ctx.session.admits(bucket.org_id, bucket.db_id) {
           continue;
         }
-        let mut day_bucket_li: Vec<UsageBucket> = Vec::new();
-        let mut day_index = HashMap::default();
-        for bucket in ctx
-          .usage
-          .bucket_li_for(&ctx.session, scope.org, scope.db, None)
-        {
-          let day = bucket.bucket_start.div_euclid(86_400) * 86_400;
-          if let Some(slot) = day_index.get(&day).copied() {
-            accumulate_bucket(&mut day_bucket_li[slot], bucket);
-          } else {
-            let mut acc = bucket.clone();
-            acc.bucket_start = day;
-            day_index.insert(day, day_bucket_li.len());
-            day_bucket_li.push(acc);
-          }
+        let Some(&slot) = scope_slot.get(&(bucket.org_id.get(), bucket.db_id.get())) else {
+          continue;
+        };
+        let day = bucket.bucket_start.div_euclid(86_400) * 86_400;
+        let scope_days = &mut per_scope_day_li[slot];
+        if let Some(&day_slot) = day_index.get(&(slot, day)) {
+          accumulate_bucket(&mut scope_days[day_slot], bucket);
+        } else {
+          let mut acc = bucket.clone();
+          acc.bucket_start = day;
+          day_index.insert((slot, day), scope_days.len());
+          scope_days.push(acc);
         }
-        for bucket in &day_bucket_li {
+      }
+      let mut row_li = Vec::new();
+      for scope_days in &per_scope_day_li {
+        for bucket in scope_days {
           row_li.push(daily_row(bucket));
         }
       }

@@ -30,7 +30,7 @@ use crate::{
   },
   dict,
   error::{Error, Result},
-  oid::cached_oid_map,
+  oid::{DerivedOidMap, cached_db_oid_map, missing_pk_constraint},
   relation::{
     ANYDB_SCHEMA, ANYDB_SCHEMA_ID, ANYDB_SCHEMA_OID, CRON_SCHEMA, CRON_SCHEMA_ID,
     INFORMATION_SCHEMA, INFORMATION_SCHEMA_ID, PG_CATALOG, PG_CATALOG_SCHEMA_ID, relation_by_oid,

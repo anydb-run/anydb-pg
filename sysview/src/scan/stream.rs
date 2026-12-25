@@ -5,13 +5,13 @@ mod owned;
 pub use self::owned::OwnedVirtualSysTableScan;
 pub(crate) use self::owned::owned_exec_error;
 
-/// Computes the scope list, initial cursor state and derived-OID map of one scan.
+/// Computes the scope list, initial cursor state and point flag of one scan.
 fn scan_parts<S: MetaSource>(
   spec: &'static RelationSpec,
   source: &S,
   ctx: &SysContext,
   lookup: Lookup,
-) -> (Vec<Scope>, bool, State, Rc<DerivedOidMap>) {
+) -> (Vec<Scope>, bool, State) {
   // `information_schema` reflects one database, like PostgreSQL; catalog
   // and billing views follow the full session clamp.
   let scope_li = if matches!(spec.source, RelSource::Information(_)) {
@@ -33,13 +33,7 @@ fn scan_parts<S: MetaSource>(
   };
   let point = lookup.is_point();
   let state = resolve_state(spec, source, ctx, &scope_li, &lookup);
-  // A point lookup resolves its own derived OIDs on demand; building the
-  // whole snapshot map here would cost four full catalog sweeps per query.
-  let oid_map = match spec.source {
-    RelSource::Catalog(kind) if needs_derived_oid(kind) && !point => cached_oid_map(ctx, source),
-    _ => Rc::new(DerivedOidMap::default()),
-  };
-  (scope_li, point, state, oid_map)
+  (scope_li, point, state)
 }
 
 impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
@@ -50,7 +44,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
     ctx: &'s SysContext,
     lookup: Lookup,
   ) -> Self {
-    let (scope_li, point, state, oid_map) = scan_parts(spec, source, ctx, lookup.clone());
+    let (scope_li, point, state) = scan_parts(spec, source, ctx, lookup.clone());
     Self {
       source,
       ctx,
@@ -60,8 +54,20 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
       state,
       error: None,
       point,
-      oid_map,
+      oid_map: RefCell::new(None),
     }
+  }
+
+  /// Resolves and caches the per-database derived-OID map for `scope`.
+  pub(super) fn oid_map_for(&self, scope: Scope) -> Rc<DerivedOidMap> {
+    if let Some((cached_scope, map)) = self.oid_map.borrow().as_ref()
+      && *cached_scope == scope
+    {
+      return Rc::clone(map);
+    }
+    let map = cached_db_oid_map(self.ctx, self.source, scope.org, scope.db);
+    *self.oid_map.borrow_mut() = Some((scope, Rc::clone(&map)));
+    map
   }
 
   /// Builds a scan by schema and relation name.
@@ -127,6 +133,8 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
           };
           (row, state)
         }
+        State::Class(cursor) => self.step_class(*cursor),
+        State::AuthMember(cursor) => self.step_auth_member(*cursor),
         State::Database {
           org_index,
           db_index,
@@ -249,8 +257,9 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
         State::TriggerView {
           scope,
           index,
+          triggers,
           inner,
-        } => self.step_trigger_view(scope, index, inner),
+        } => self.step_trigger_view(scope, index, triggers, inner),
         State::Sequence { kind, scope, index } => {
           let pos = self.scope_li.get(scope).copied()?;
           match self.source.sequence_at(pos.org, pos.db, index) {
@@ -477,6 +486,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
               State::TriggerView {
                 scope,
                 index: 0,
+                triggers: None,
                 inner: 0,
               },
             )
@@ -525,6 +535,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
     &self,
     scope: usize,
     index: usize,
+    triggers: Option<Rc<Vec<TriggerMeta>>>,
     inner: usize,
   ) -> (Option<Row>, State) {
     let Some(pos) = self.scope_li.get(scope).copied() else {
@@ -542,17 +553,20 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
         },
       );
     };
-    if let Some(trigger) = self
-      .source
-      .trigger_li_for_table(pos.org, pos.db, view.view_id)
-      .into_iter()
-      .nth(inner)
-    {
+    let list = triggers.unwrap_or_else(|| {
+      Rc::new(
+        self
+          .source
+          .trigger_li_for_table(pos.org, pos.db, view.view_id),
+      )
+    });
+    if let Some(trigger) = list.get(inner) {
       (
-        Some(user_trigger_row(&trigger)),
+        Some(user_trigger_row(trigger)),
         State::TriggerView {
           scope,
           index,
+          triggers: Some(list),
           inner: inner + 1,
         },
       )
@@ -562,6 +576,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
         State::TriggerView {
           scope,
           index: index + 1,
+          triggers: None,
           inner: 0,
         },
       )

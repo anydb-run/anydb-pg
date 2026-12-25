@@ -1,6 +1,39 @@
 //! `pg_auth_members` row synthesis.
 
 use super::*;
+use crate::source::PgRoleMeta;
+
+/// Builds a role-name -> OID index for `O(R + M)` membership resolution.
+pub(super) fn role_oid_map(role_li: &[PgRoleMeta]) -> HashMap<String, u32> {
+  role_li
+    .iter()
+    .map(|role| (role.name.as_str().to_owned(), role.pg_oid))
+    .collect()
+}
+
+/// Builds one `pg_auth_members` row using a prebuilt role-OID index.
+pub(super) fn auth_member_row(
+  oid_by_name: &HashMap<String, u32>,
+  grant: &str,
+  member: &str,
+  want_oid: Option<u32>,
+) -> Option<Row> {
+  let &grant_oid = oid_by_name.get(grant)?;
+  let &member_oid = oid_by_name.get(member)?;
+  let oid = grant_oid.wrapping_mul(31).wrapping_add(member_oid);
+  if want_oid.is_some_and(|want| want != oid) {
+    return None;
+  }
+  Some(vec![
+    datum::oid(oid),
+    datum::oid(grant_oid),
+    datum::oid(member_oid),
+    datum::oid(10),
+    datum::boolean(false),
+    datum::boolean(true),
+    datum::boolean(true),
+  ])
+}
 
 /// Synthesizes `pg_auth_members` rows from the org membership graph.
 pub(super) fn auth_member_row_li<S: MetaSource>(
@@ -16,31 +49,12 @@ pub(super) fn auth_member_row_li<S: MetaSource>(
       continue;
     }
     // Resolve every role name once so the membership graph stays O(R + M).
-    let role_li = source.role_li(org);
-    let oid_by_name: HashMap<&str, u32> = role_li
-      .iter()
-      .map(|role| (role.name.as_str(), role.pg_oid))
-      .collect();
+    let oid_by_name = role_oid_map(source.role_li(org));
     for (grant, member) in pair_li {
-      let Some(&grant_oid) = oid_by_name.get(grant.as_str()) else {
-        continue;
-      };
-      let Some(&member_oid) = oid_by_name.get(member.as_str()) else {
-        continue;
-      };
-      let oid = grant_oid.wrapping_mul(31).wrapping_add(member_oid);
-      if lookup.oid.is_some_and(|want| want != oid) {
-        continue;
+      if let Some(row) = auth_member_row(&oid_by_name, grant.as_str(), member.as_str(), lookup.oid)
+      {
+        row_li.push(row);
       }
-      row_li.push(vec![
-        datum::oid(oid),
-        datum::oid(grant_oid),
-        datum::oid(member_oid),
-        datum::oid(10),
-        datum::boolean(false),
-        datum::boolean(true),
-        datum::boolean(true),
-      ]);
     }
   }
   row_li

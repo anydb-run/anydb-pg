@@ -34,7 +34,7 @@ use crate::{
   dict::{self, DictRowList, PROC_LI, type_by_oid},
   error::{Error, Result},
   guc::GucState,
-  oid::{DerivedOidMap, EpochOidMap, cached_oid_map},
+  oid::{DbOidCache, DerivedOidMap, cached_db_oid_map, missing_pk_constraint},
   relation::{
     ANYDB_SCHEMA, ANYDB_SCHEMA_ID, BillingKind, CRON_SCHEMA, CRON_SCHEMA_ID, CatalogKind, DictKind,
     FIRST_NORMAL_OBJECT_ID, INFORMATION_SCHEMA, InfoKind, PG_CATALOG, RELATION_LI, RelKind,
@@ -99,8 +99,8 @@ pub struct SysContext {
   pub(crate) role_member_li: Vec<(String, String)>,
   /// Channels this session is currently `LISTEN`ing on.
   pub listening_channel_li: Vec<String>,
-  /// Derived-OID map cached for one catalog epoch.
-  pub(crate) oid_cache: RefCell<Option<EpochOidMap>>,
+  /// Derived-OID maps cached per `(org_id, db_id)` and catalog epoch.
+  pub(crate) oid_cache: RefCell<DbOidCache>,
 }
 
 impl SysContext {
@@ -153,7 +153,7 @@ impl SysContext {
       guc_write_li: None,
       role_member_li: Vec::new(),
       listening_channel_li: Vec::new(),
-      oid_cache: RefCell::new(None),
+      oid_cache: RefCell::new(HashMap::default()),
     }
   }
 
@@ -370,6 +370,26 @@ pub(crate) struct InfoTriggerCursor {
   pub(crate) trigger_event: usize,
 }
 
+/// Cursor of `pg_auth_members` streaming one org at a time.
+#[derive(Debug, Clone)]
+pub(crate) struct AuthMemberCursor {
+  pub(crate) org_li: Vec<OrgId>,
+  pub(crate) org_index: usize,
+  pub(crate) index: usize,
+  pub(crate) oid_by_name: HashMap<String, u32>,
+  pub(crate) loaded: bool,
+}
+
+/// Cursor of `pg_class` streaming relations on demand.
+#[derive(Debug, Clone)]
+pub(crate) struct ClassCursor {
+  pub(crate) scope: usize,
+  pub(crate) phase: u8,
+  pub(crate) index: usize,
+  pub(crate) table: Option<Box<TableSnapshot>>,
+  pub(crate) inner: usize,
+}
+
 /// Cursor of `information_schema.role_table_grants`.
 #[derive(Debug, Clone)]
 pub(crate) struct InfoRoleGrantCursor {
@@ -388,6 +408,10 @@ enum State {
   Buffer { row_li: Vec<Row>, next: usize },
   /// Static dictionary slice.
   Dict { row_li: DictRowList, index: usize },
+  /// `pg_class` streaming enumeration.
+  Class(Box<ClassCursor>),
+  /// `pg_auth_members` streaming enumeration.
+  AuthMember(Box<AuthMemberCursor>),
   /// `pg_database`.
   Database { org_index: usize, db_index: usize },
   /// Schema enumeration.
@@ -410,6 +434,7 @@ enum State {
   TriggerView {
     scope: usize,
     index: usize,
+    triggers: Option<Rc<Vec<TriggerMeta>>>,
     inner: usize,
   },
   /// Sequence enumeration.
@@ -492,9 +517,15 @@ impl State {
     match self {
       Self::Schema { index, .. } => Self::Schema { scope, index },
       Self::View { kind, index, .. } => Self::View { kind, scope, index },
-      Self::TriggerView { index, inner, .. } => Self::TriggerView {
+      Self::TriggerView {
+        index,
+        triggers,
+        inner,
+        ..
+      } => Self::TriggerView {
         scope,
         index,
+        triggers,
         inner,
       },
       Self::Sequence { kind, index, .. } => Self::Sequence { kind, scope, index },
@@ -603,6 +634,9 @@ impl State {
   }
 }
 
+/// Cached derived-OID map for one database scope.
+pub(crate) type ScopeOidMap = (Scope, Rc<DerivedOidMap>);
+
 /// Streaming scan over one virtual relation.
 pub struct VirtualSysTableScan<'s, S: MetaSource> {
   source: &'s S,
@@ -613,7 +647,7 @@ pub struct VirtualSysTableScan<'s, S: MetaSource> {
   state: State,
   error: Option<Error>,
   point: bool,
-  oid_map: Rc<DerivedOidMap>,
+  oid_map: RefCell<Option<ScopeOidMap>>,
 }
 
 mod billing;

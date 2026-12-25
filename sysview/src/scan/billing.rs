@@ -1,7 +1,7 @@
 use super::{stream::system_schema_row, *};
 
 mod stream;
-use crate::oid::{cached_oid_map, derived_rel_type};
+use crate::oid::{cached_db_oid_map, derived_rel_type, missing_pk_constraint};
 
 pub(super) fn resolve_state<S: MetaSource>(
   spec: &'static RelationSpec,
@@ -30,6 +30,10 @@ pub(super) fn resolve_state<S: MetaSource>(
         None => State::Dict { row_li, index: 0 },
       }
     }
+    RelSource::Catalog(CatalogKind::DbRoleSetting) if lookup.is_point() => State::Buffer {
+      row_li: db_role_setting_row_li(source, ctx, scope_li),
+      next: 0,
+    },
     RelSource::Catalog(CatalogKind::DbRoleSetting) => State::Table {
       kind: CatalogKind::DbRoleSetting,
       scope: 0,
@@ -37,6 +41,25 @@ pub(super) fn resolve_state<S: MetaSource>(
       table: None,
       inner: 0,
     },
+    RelSource::Catalog(CatalogKind::AuthId) if !ctx.session.is_superuser => State::Done,
+    RelSource::Catalog(kind)
+      if matches!(
+        kind,
+        CatalogKind::Role | CatalogKind::AuthId | CatalogKind::AuthMember
+      ) && lookup.oid.is_some() =>
+    {
+      State::Buffer {
+        row_li: role_row_li(kind, spec.name, ctx, lookup, source, scope_li),
+        next: 0,
+      }
+    }
+    RelSource::Catalog(CatalogKind::AuthMember) => State::AuthMember(Box::new(AuthMemberCursor {
+      org_li: role_org_li(ctx, source, scope_li),
+      org_index: 0,
+      index: 0,
+      oid_by_name: HashMap::default(),
+      loaded: false,
+    })),
     RelSource::Catalog(kind)
       if matches!(
         kind,
@@ -120,6 +143,14 @@ pub(super) fn resolve_state<S: MetaSource>(
         table: None,
         inner: 0,
       },
+    },
+    RelSource::Billing(BillingKind::UsageDaily) => State::Buffer {
+      row_li: billing_row_li(BillingKind::UsageDaily, source, ctx, scope_li),
+      next: 0,
+    },
+    RelSource::Billing(BillingKind::UserUsage) if lookup.is_point() => State::Buffer {
+      row_li: billing_row_li(BillingKind::UserUsage, source, ctx, scope_li),
+      next: 0,
     },
     RelSource::Billing(_) => State::Table {
       kind: CatalogKind::Class,
@@ -400,10 +431,13 @@ pub(super) fn enumeration_state<S: MetaSource>(
     .filter(|scope| scope.org == ctx.session.org_id && scope.db == ctx.session.db_id)
     .collect();
   match kind {
-    CatalogKind::Class => State::Buffer {
-      row_li: class_row_li(source, ctx, scope_li),
-      next: 0,
-    },
+    CatalogKind::Class => State::Class(Box::new(ClassCursor {
+      scope: 0,
+      phase: if scope_li.is_empty() { 3 } else { 0 },
+      index: 0,
+      table: None,
+      inner: 0,
+    })),
     CatalogKind::Attribute => State::Buffer {
       row_li: attribute_row_li(source, scope_li),
       next: 0,
@@ -588,10 +622,7 @@ pub(super) const fn needs_derived_oid(kind: CatalogKind) -> bool {
       | CatalogKind::Constraint
       | CatalogKind::AttrDef
       | CatalogKind::Policy
-      | CatalogKind::PolicyView
       | CatalogKind::Trigger
-      | CatalogKind::Sequence
-      | CatalogKind::SequenceView
   )
 }
 
@@ -636,19 +667,29 @@ pub(super) fn index_oid_state<S: MetaSource>(
   scope_li: &[Scope],
   oid: u32,
 ) -> State {
-  let oid_map = cached_oid_map(ctx, source);
+  let empty = DerivedOidMap::default();
   for scope in scope_li {
+    let mut scope_oid_map: Option<Rc<DerivedOidMap>> = None;
     let mut table_index = 0;
     while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
-      if let Some(slot) = effective_index_li(&table, &oid_map)
-        .iter()
-        .position(|(index, _)| index.pg_oid == oid)
-        && let Some((row, _)) = index_row(&table, slot, &oid_map)
-      {
-        return State::Buffer {
-          row_li: vec![row],
-          next: 0,
-        };
+      if let Some(slot) = table.meta.index_li.iter().position(|idx| idx.pg_oid == oid) {
+        if let Some((row, _)) = index_row(&table, slot, &empty) {
+          return State::Buffer {
+            row_li: vec![row],
+            next: 0,
+          };
+        }
+      } else if missing_pk_constraint(&table).is_some() {
+        let oid_map =
+          scope_oid_map.get_or_insert_with(|| cached_db_oid_map(ctx, source, scope.org, scope.db));
+        if oid_map.pk_index(scope.org, scope.db, table.meta.pg_oid) == Some(oid)
+          && let Some((row, _)) = index_row(&table, table.meta.index_li.len(), oid_map)
+        {
+          return State::Buffer {
+            row_li: vec![row],
+            next: 0,
+          };
+        }
       }
       table_index += 1;
     }
@@ -663,6 +704,7 @@ pub(super) fn constraint_oid_state<S: MetaSource>(
   scope_li: &[Scope],
   oid: u32,
 ) -> State {
+  let empty = DerivedOidMap::default();
   for scope in scope_li {
     let mut table_index = 0;
     while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
@@ -670,8 +712,15 @@ pub(super) fn constraint_oid_state<S: MetaSource>(
         if constraint.pg_oid.get() != oid {
           continue;
         }
-        let oid_map = cached_oid_map(ctx, source);
-        if let Some((row, _)) = constraint_row(source, *scope, &table, slot, &oid_map) {
+        let oid_map = if constraint.kind == ConstraintKind::PrimaryKey
+          && missing_pk_constraint(&table).is_some()
+        {
+          Some(cached_db_oid_map(ctx, source, scope.org, scope.db))
+        } else {
+          None
+        };
+        let oid_ref = oid_map.as_deref().unwrap_or(&empty);
+        if let Some((row, _)) = constraint_row(source, *scope, &table, slot, oid_ref) {
           return State::Buffer {
             row_li: vec![row],
             next: 0,

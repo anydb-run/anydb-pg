@@ -111,11 +111,18 @@ pub(super) fn depend_row_li<S: MetaSource>(
   scope_li: &[Scope],
 ) -> Vec<Row> {
   let mut row_li = Vec::new();
-  let oid_map = cached_oid_map(ctx, source);
+  let empty = DerivedOidMap::default();
   for scope in scope_li {
+    let mut scope_oid_map: Option<Rc<DerivedOidMap>> = None;
     let mut table_index = 0;
     while let Some(table) = source.table_at(scope.org, scope.db, table_index) {
-      let index_li = effective_index_li(&table, &oid_map);
+      let oid_ref = if missing_pk_constraint(&table).is_some() {
+        scope_oid_map.get_or_insert_with(|| cached_db_oid_map(ctx, source, scope.org, scope.db));
+        scope_oid_map.as_deref().unwrap_or(&empty)
+      } else {
+        &empty
+      };
+      let index_li = effective_index_li(&table, oid_ref);
       for constraint in &table.meta.constraint_li {
         if !matches!(
           constraint.kind,

@@ -14,24 +14,22 @@ use anydb_plan::{TableSnapshot, ViewMeta};
 use super::{MetaSource, Row, Scope, SysContext};
 use crate::{
   datum,
-  oid::cached_oid_map,
+  oid::derived_rule_oid,
   relation::{ANYDB_SCHEMA, CRON_SCHEMA, INFORMATION_SCHEMA, PG_CATALOG},
 };
 
 /// Every visible view's `_RETURN` rule row.
 pub(super) fn view_rule_row_li<S: MetaSource>(
   source: &S,
-  ctx: &SysContext,
+  _ctx: &SysContext,
   scope_li: &[Scope],
 ) -> Vec<Row> {
-  let oid_map = cached_oid_map(ctx, source);
   let mut row_li = Vec::new();
   for scope in scope_li {
     let mut index = 0;
     while let Some(view) = source.view_at(scope.org, scope.db, index) {
-      if let Some(oid) = oid_map.rule(view.view_id) {
-        row_li.push(view_rule_row(source, *scope, &view, oid));
-      }
+      let oid = derived_rule_oid(view.view_id);
+      row_li.push(view_rule_row(source, *scope, &view, oid));
       index += 1;
     }
   }
