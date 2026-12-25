@@ -561,7 +561,7 @@ impl InboundSink for FilterProbeSink {
 }
 
 #[test]
-fn vacuum_filter_skips_unsubscribed_tables_before_decode() {
+fn subscription_filter_skips_unsubscribed_tables_and_recovers_on_resubscribe() {
   let runtime = MockRuntime::new().expect("runtime");
   runtime.block_on(async {
     let mut state = InboundState::with_subscribed_tables(PgOutputVersion::V4, &["public.keep_t"]);
@@ -678,5 +678,101 @@ fn vacuum_filter_skips_unsubscribed_tables_before_decode() {
     assert_eq!(sink.update_cnt, 0);
     assert_eq!(sink.delete_cnt, 0);
     assert_eq!(sink.truncate_li, vec![vec![20]]);
+
+    // Large batch of unsubscribed relations skips and unskips without quadratic rebuilds.
+    let key_col = vec![anydb_pg_proto::PgOutputColumn {
+      flag: anydb_pg_proto::COLUMN_FLAG_PART_OF_KEY,
+      name: "id",
+      data_type: 20,
+      type_modifier: -1,
+    }];
+    for idx in 100_u32..300 {
+      state
+        .apply(
+          &encode(&PgOutputMsg::Relation {
+            stream_xid: None,
+            rel_id: idx,
+            nspname: "public",
+            relname: "drop_bulk",
+            replica_identity: b'd',
+            col_li: key_col.clone(),
+          }),
+          &mut sink,
+        )
+        .await
+        .expect("bulk drop relation");
+      assert!(state.relation(idx).is_none());
+    }
+
+    // Replacing a skipped rel_id with a subscribed table unmarks it in O(1) without resetting filter.
+    state
+      .apply(
+        &encode(&PgOutputMsg::Relation {
+          stream_xid: None,
+          rel_id: 101,
+          nspname: "public",
+          relname: "keep_t",
+          replica_identity: b'd',
+          col_li: key_col.clone(),
+        }),
+        &mut sink,
+      )
+      .await
+      .expect("unmark_skipped relation");
+    assert!(state.relation(101).is_some());
+    state
+      .apply(
+        &encode(&PgOutputMsg::Insert {
+          stream_xid: None,
+          rel_id: 101,
+          tuple: TupleData {
+            col_li: vec![TupleValue::Text(b"55")],
+          },
+        }),
+        &mut sink,
+      )
+      .await
+      .expect("insert after unmark_skipped");
+
+    // Resubscribing and re-announcing a previously skipped relation clears its skip status.
+    state.set_subscribed_tables(&["public.keep_t", "public.drop_t"]);
+    state
+      .apply(
+        &encode(&PgOutputMsg::Relation {
+          stream_xid: None,
+          rel_id: 10,
+          nspname: "public",
+          relname: "drop_t",
+          replica_identity: b'd',
+          col_li: key_col,
+        }),
+        &mut sink,
+      )
+      .await
+      .expect("resubscribe drop_t relation");
+    assert!(state.relation(10).is_some());
+
+    state
+      .apply(
+        &encode(&PgOutputMsg::Insert {
+          stream_xid: None,
+          rel_id: 10,
+          tuple: TupleData {
+            col_li: vec![TupleValue::Text(b"77")],
+          },
+        }),
+        &mut sink,
+      )
+      .await
+      .expect("insert after resubscribe");
+    assert_eq!(
+      sink.relation_li,
+      vec![
+        String::from("public.keep_t"),
+        String::from("public.keep_t"),
+        String::from("public.drop_t"),
+      ]
+    );
+    assert_eq!(sink.insert_cnt, 3);
   });
 }

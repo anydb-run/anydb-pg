@@ -15,7 +15,7 @@ use hio_sync::AbortToken;
 use hipstr::LocalHipStr;
 use ihash::HashSet;
 
-use crate::{cancel::CancelSecret, hot::HotTenantTracker, idle::PgIdleSession, query::PrepTable};
+use crate::{cancel::CancelSecret, idle::PgIdleSession, query::PrepTable};
 
 /// Cancel material of one active session.
 pub struct ActiveCancel {
@@ -67,8 +67,6 @@ pub struct SessionSeed<S, R> {
   pub pending_parse: HashSet<LocalHipStr<'static>>,
   /// Abort broadcast owned by the core driver for graceful shutdown.
   pub driver_abort: AbortToken,
-  /// Optional per-core HeavyKeeper hot-tenant tracker.
-  pub hot: Option<HotTenantTracker>,
 }
 
 /// What the session loop must do after one message.

@@ -18,6 +18,7 @@ use anydb_base::now_us;
 use anydb_cdc::CdcChange;
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion};
 use anydb_spi_sql::{CdcOrigin, ChangeOp, LogicalMutation};
+use ihash::{HashSet, HashSetExt};
 use wsieve::WSieve;
 
 use crate::{
@@ -37,7 +38,7 @@ mod relation;
 mod row;
 
 use lease::SlotLeaseGuard;
-use relation::{CachedRelation, PublishedOidFilter};
+use relation::CachedRelation;
 
 /// Upper bound of every per-stream descriptor cache.
 pub(super) const CACHE_LIMIT: usize = 4096;
@@ -194,7 +195,7 @@ pub struct PgReplSink<B: ReplBackend + 'static> {
   service_id: String,
   version: PgOutputVersion,
   origin: Origin,
-  publication_filter: Option<PublishedOidFilter>,
+  publication_filter: Option<HashSet<u32>>,
   relation_map: Option<WSieve<i64, Rc<CachedRelation>>>,
   relation_sent: Option<WSieve<i64, ()>>,
   schema_map: Option<WSieve<u64, String>>,
@@ -244,10 +245,11 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       service_id,
       version: setup.version,
       origin: setup.origin,
-      publication_filter: setup
-        .publication_oid_li
-        .as_deref()
-        .map(PublishedOidFilter::new),
+      publication_filter: setup.publication_oid_li.as_deref().map(|oid_li| {
+        let mut set = HashSet::with_capacity(oid_li.len());
+        set.extend(oid_li.iter().copied());
+        set
+      }),
       relation_map: WSieve::try_new(CACHE_LIMIT, RELATION_CACHE_BYTE_LIMIT).ok(),
       relation_sent: WSieve::try_new(CACHE_LIMIT, RELATION_SENT_BYTE_LIMIT).ok(),
       schema_map: WSieve::try_new(CACHE_LIMIT, SCHEMA_CACHE_BYTE_LIMIT).ok(),

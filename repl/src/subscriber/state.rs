@@ -1,8 +1,7 @@
 //! `pgoutput` decoding state machine shared by the live subscriber and tests.
 
 use anydb_pg_proto::{DynamicOidMap, OldTuple, PgOutputMsg, PgOutputVersion, TupleData};
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, hash64};
-use vacuum_filter::Vf16;
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use crate::{
   error::{Error, Result},
@@ -14,97 +13,55 @@ use crate::{
   },
 };
 
-fn build_vf16_from_hashes(hashes: impl Iterator<Item = u64> + Clone) -> Vf16 {
-  let count = hashes.clone().count();
-  let mut cap = count.max(16);
-  loop {
-    let mut filter = Vf16::with_capacity(cap);
-    let mut ok = true;
-    for h in hashes.clone() {
-      if filter.insert_hash(h).is_err() {
-        ok = false;
-        break;
-      }
-    }
-    if ok {
-      return filter;
-    }
-    cap = cap.saturating_mul(2).max(32);
-  }
-}
-
-fn rel_name_hash(nspname: &str, relname: &str) -> u64 {
-  let mut buf = Vec::with_capacity(nspname.len() + 1 + relname.len());
-  buf.extend_from_slice(nspname.as_bytes());
-  buf.push(b'.');
-  buf.extend_from_slice(relname.as_bytes());
-  hash64(&buf)
-}
-
 struct InboundRelFilter {
-  subscribed_vf: Vf16,
-  subscribed_exact: HashSet<String>,
-  skipped_rel_vf: Vf16,
+  subscribed_exact: HashMap<String, HashSet<String>>,
   skipped_exact: HashSet<u32>,
 }
 
 impl InboundRelFilter {
   fn new(table_li: &[&str]) -> Self {
-    let mut subscribed_exact = HashSet::with_capacity(table_li.len());
+    let mut subscribed_exact: HashMap<String, HashSet<String>> =
+      HashMap::with_capacity(table_li.len());
     for &name in table_li {
-      subscribed_exact.insert(name.to_owned());
+      if let Some((nspname, relname)) = name.split_once('.') {
+        subscribed_exact
+          .entry(nspname.to_owned())
+          .or_default()
+          .insert(relname.to_owned());
+      } else {
+        subscribed_exact
+          .entry(String::new())
+          .or_default()
+          .insert(name.to_owned());
+      }
     }
-    let subscribed_vf =
-      build_vf16_from_hashes(subscribed_exact.iter().map(|name| hash64(name.as_bytes())));
     Self {
-      subscribed_vf,
       subscribed_exact,
-      skipped_rel_vf: Vf16::with_capacity(16),
       skipped_exact: HashSet::new(),
     }
   }
 
+  #[inline]
   fn matches_relation(&self, nspname: &str, relname: &str) -> bool {
-    let hash = rel_name_hash(nspname, relname);
-    if !self.subscribed_vf.contains_hash(hash) {
-      return false;
-    }
-    let full = format!("{nspname}.{relname}");
-    self.subscribed_exact.contains(full.as_str())
+    self
+      .subscribed_exact
+      .get(nspname)
+      .is_some_and(|tables| tables.contains(relname))
   }
 
+  #[inline]
   fn mark_skipped(&mut self, rel_id: u32) {
-    if !self.skipped_exact.insert(rel_id) {
-      return;
-    }
-    let hash = hash64(&rel_id.to_le_bytes());
-    if self.skipped_rel_vf.insert_hash(hash).is_err() {
-      self.skipped_rel_vf = build_vf16_from_hashes(
-        self
-          .skipped_exact
-          .iter()
-          .map(|id| hash64(&id.to_le_bytes())),
-      );
-    }
+    self.skipped_exact.insert(rel_id);
   }
 
+  #[inline]
   fn unmark_skipped(&mut self, rel_id: u32) {
-    if self.skipped_exact.remove(&rel_id) {
-      self.skipped_rel_vf = build_vf16_from_hashes(
-        self
-          .skipped_exact
-          .iter()
-          .map(|id| hash64(&id.to_le_bytes())),
-      );
-    }
+    self.skipped_exact.remove(&rel_id);
   }
 
   #[inline]
   fn is_skipped(&self, rel_id: u32) -> bool {
-    self
-      .skipped_rel_vf
-      .contains_hash(hash64(&rel_id.to_le_bytes()))
-      && self.skipped_exact.contains(&rel_id)
+    self.skipped_exact.contains(&rel_id)
   }
 }
 

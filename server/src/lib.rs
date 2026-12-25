@@ -38,7 +38,6 @@ pub mod cluster;
 mod encode;
 mod error;
 mod guc;
-mod hot;
 mod idle;
 mod idle_pool;
 pub mod listener;
@@ -58,7 +57,6 @@ pub use cancel::{CancelCfg, PidAlloc};
 #[doc(hidden)]
 pub use cancel::{CancelMatch, dispatch as dispatch_cancel_req};
 pub use error::{Error, Result};
-pub use hot::{DEFAULT_HOT_TENANT_K, HotTenantTracker};
 pub use idle::{OVERLAY_INITIAL_CAPACITY, PendingOverlay, PgIdleSession};
 #[doc(hidden)]
 pub use idle::{Overlay, decode_overlay, encode_overlay};

@@ -464,7 +464,6 @@ where
       prep: PrepTable::default(),
       pending_parse: HashSet::default(),
       driver_abort: AbortSource::new().token(),
-      hot: Some(self.hot.clone()),
     }))
   }
 
@@ -596,7 +595,6 @@ where
       prep,
       pending_parse,
       driver_abort: AbortSource::new().token(),
-      hot: Some(self.hot.clone()),
     })
   }
 

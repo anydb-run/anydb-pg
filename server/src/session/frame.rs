@@ -337,12 +337,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     match message {
       // Cold arms are boxed out of `dispatch_fe_message` so the steady-state
       // extended-query pipeline keeps both zero allocations and a minimal frame.
-      FeMessage::Query { query } => {
-        if let Some(hot) = &self.hot {
-          hot.record_tenant(self.auth.tenant_id.get(), &self.auth.tenant_name);
-        }
-        pinned(|| self.simple_query(query)).await
-      }
+      FeMessage::Query { query } => pinned(|| self.simple_query(query)).await,
       FeMessage::Parse(parse) => {
         if let Control::Close = self.begin_pipeline().await? {
           return Ok(Control::Close);
@@ -376,9 +371,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         self.do_describe(describe.target, describe.name).await
       }
       FeMessage::Execute(execute) => {
-        if let Some(hot) = &self.hot {
-          hot.record_tenant(self.auth.tenant_id.get(), &self.auth.tenant_name);
-        }
         if let Control::Close = self.begin_pipeline().await? {
           return Ok(Control::Close);
         }

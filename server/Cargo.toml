@@ -23,7 +23,6 @@ hio = { workspace = true, default-features = false, features = [
   "ext"
 ] }
 hio_buf.workspace = true
-heavy_keeper.workspace = true
 hipstr.workspace = true
 ihash.workspace = true
 log = { workspace = true, features = ["kv"] }

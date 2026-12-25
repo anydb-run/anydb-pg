@@ -618,7 +618,6 @@ dependencies = [
  "pg_bytea",
  "smallvec",
  "thiserror",
- "vacuum_filter",
  "wsieve",
 ]
 
@@ -642,7 +641,6 @@ dependencies = [
  "anydb_store",
  "anydb_tuple",
  "ctor",
- "heavy_keeper",
  "hio",
  "hio_buf",
  "hio_cert",
@@ -2977,6 +2975,7 @@ checksum = "cf54715a573b99ac80df0bc206da022bcd442c974952c7b9720069370852e21f"
 name = "s3fifo"
 version = "0.1.1"
 dependencies = [
+ "hashbrown",
  "ihash",
 ]
 
@@ -3334,14 +3333,6 @@ dependencies = [
  "getrandom 0.4.4",
  "js-sys",
  "wasm-bindgen",
-]
-
-[[package]]
-name = "vacuum_filter"
-version = "0.1.1"
-dependencies = [
- "fearless_simd",
- "ihash",
 ]
 
 [[package]]

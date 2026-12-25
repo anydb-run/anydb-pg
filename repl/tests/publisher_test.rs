@@ -747,7 +747,7 @@ fn relation_sent_sieve_retains_hot_table_across_eviction() {
 }
 
 #[test]
-fn publication_filter_skips_unpublished_oids_via_vacuum_filter() {
+fn publication_filter_skips_unpublished_oids() {
   use anydb_base::TableId;
 
   let runtime = MockRuntime::new().expect("runtime");

@@ -367,6 +367,17 @@ pub(super) fn resolve_trgm_thresh_cached(
 }
 
 #[cfg(feature = "pg_trgm")]
+#[inline]
+fn parse_trgm_threshold(
+  key: &str,
+  raw: Option<&str>,
+  default: f32,
+) -> anydb_spi_plugin::PluginResult<f32> {
+  TRGM_PARSE_CNT.with(|c| c.set(c.get() + 1));
+  PgTrgmPlugin::parse_threshold(key, raw, default)
+}
+
+#[cfg(feature = "pg_trgm")]
 fn load_trgm_thresh(
   guc_update_li: Option<&super::GucUpdateLi>,
   plugin_reg: Option<&Rc<RefCell<PluginRegistry>>>,
@@ -379,17 +390,17 @@ fn load_trgm_thresh(
   if let Some(staged) = guc_update_li {
     for write in staged.borrow().iter().rev() {
       if write.key.eq_ignore_ascii_case(key) {
-        return PgTrgmPlugin::parse_threshold(key, write.value.as_deref(), default);
+        return parse_trgm_threshold(key, write.value.as_deref(), default);
       }
     }
   }
   if let Some(val) = read_setting(key) {
     note_trgm_str_clone();
-    return PgTrgmPlugin::parse_threshold(key, Some(val.as_str()), default);
+    return parse_trgm_threshold(key, Some(val.as_str()), default);
   }
   if let Some(reg) = plugin_reg {
     let reg = reg.borrow();
-    return PgTrgmPlugin::parse_threshold(key, reg.get_guc_in(scope, key), default);
+    return parse_trgm_threshold(key, reg.get_guc_in(scope, key), default);
   }
   Ok(default)
 }
@@ -397,6 +408,7 @@ fn load_trgm_thresh(
 #[cfg(feature = "pg_trgm")]
 thread_local! {
   static TRGM_GUC_READ_CNT: Cell<u64> = const { Cell::new(0) };
+  static TRGM_PARSE_CNT: Cell<u64> = const { Cell::new(0) };
   static TRGM_STR_CLONE_CNT: Cell<u64> = const { Cell::new(0) };
   static TRGM_DYN_HOST_GUC_CNT: Cell<u64> = const { Cell::new(0) };
 }
@@ -447,12 +459,11 @@ pub struct TrgmGucProbeStat {
 #[doc(hidden)]
 #[must_use]
 pub fn trgm_guc_probe_stat() -> TrgmGucProbeStat {
-  let (parse_cnt, plugin_dyn) = PgTrgmPlugin::probe_cnt_for_test();
   TrgmGucProbeStat {
     guc_read_cnt: TRGM_GUC_READ_CNT.with(Cell::get),
-    parse_cnt,
+    parse_cnt: TRGM_PARSE_CNT.with(Cell::get),
     str_clone_cnt: TRGM_STR_CLONE_CNT.with(Cell::get),
-    dyn_host_guc_cnt: TRGM_DYN_HOST_GUC_CNT.with(Cell::get) + plugin_dyn,
+    dyn_host_guc_cnt: TRGM_DYN_HOST_GUC_CNT.with(Cell::get),
   }
 }
 
@@ -461,7 +472,7 @@ pub fn trgm_guc_probe_stat() -> TrgmGucProbeStat {
 #[doc(hidden)]
 pub fn reset_trgm_guc_probe_stat() {
   TRGM_GUC_READ_CNT.with(|c| c.set(0));
+  TRGM_PARSE_CNT.with(|c| c.set(0));
   TRGM_STR_CLONE_CNT.with(|c| c.set(0));
   TRGM_DYN_HOST_GUC_CNT.with(|c| c.set(0));
-  PgTrgmPlugin::reset_probe_cnt_for_test();
 }
