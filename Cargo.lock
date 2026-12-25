@@ -416,6 +416,7 @@ dependencies = [
  "hipstr",
  "ihash",
  "phf",
+ "wsieve",
 ]
 
 [[package]]
@@ -578,7 +579,7 @@ dependencies = [
  "memchr",
  "pbkdf2",
  "pg_bytea",
- "pg_numeric_wire 0.1.0 (registry+https://github.com/rust-lang/crates.io-index)",
+ "pg_numeric_wire",
  "phf",
  "sha2 0.11.3",
  "smallvec",
@@ -614,6 +615,7 @@ dependencies = [
  "pg_bytea",
  "smallvec",
  "thiserror",
+ "wsieve",
 ]
 
 [[package]]
@@ -641,6 +643,7 @@ dependencies = [
  "hio_cert",
  "hio_chan",
  "hio_conn",
+ "hio_ctrl",
  "hio_exec",
  "hio_mesh",
  "hio_sync",
@@ -2566,15 +2569,6 @@ dependencies = [
 [[package]]
 name = "pg_numeric_wire"
 version = "0.1.0"
-dependencies = [
- "thiserror",
-]
-
-[[package]]
-name = "pg_numeric_wire"
-version = "0.1.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d79347e09894e2105fa2d22332195a480ae8020b47f03fee4df1c44d773a5af0"
 dependencies = [
  "thiserror",
 ]

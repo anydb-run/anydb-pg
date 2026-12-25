@@ -6,20 +6,15 @@
 //! The server recomputes the effective values after every `SET` so an org
 //! administrator lowering a ceiling takes effect on the next statement.
 
-use core::{
-  future::Future,
-  pin::Pin,
-  task::{Context, Poll},
-  time::Duration,
-};
+use core::{future::Future, time::Duration};
 use std::time::Instant;
 
 use anydb_base::{
   EffectiveTimeout, PgDiag, TimeoutBudget, TimeoutCeiling, TimeoutCfg, TimeoutKind,
 };
 use anydb_pg_proto::Severity;
-use hio_exec::{Sleep, sleep_until};
-use hio_sync::{AbortFut, AbortToken};
+use hio_ctrl::{Guarded, GuardedOut};
+use hio_sync::AbortToken;
 
 /// Why a race between a session future and its stop condition ended.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -168,86 +163,35 @@ fn deadline(start: Instant, ms: u64) -> Option<Instant> {
   start.checked_add(Duration::from_millis(ms))
 }
 
-/// Single-copy future returned by [`race`].
-struct RaceFut<'a, F> {
-  fut: F,
-  budget: TimeoutBudget,
-  deadline: Option<Instant>,
-  timer: Option<Sleep>,
-  abort: Option<AbortFut<'a>>,
-  already_aborted: bool,
-}
-
-impl<T, F> Future for RaceFut<'_, F>
-where
-  F: Future<Output = T>,
-{
-  type Output = Race<T>;
-
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    // SAFETY: Structural pin projection; `fut`, `timer`, and `abort` are never
-    // moved out or overwritten while pinned.
-    let me = unsafe { self.get_unchecked_mut() };
-    if me.already_aborted {
-      return Poll::Ready(Race::Abort);
-    }
-    // SAFETY: `me.fut` stays pinned for the lifetime of `self`.
-    if let Poll::Ready(out) = unsafe { Pin::new_unchecked(&mut me.fut) }.poll(cx) {
-      return Poll::Ready(Race::Done(out));
-    }
-    if let Some(abort) = me.abort.as_mut() {
-      // SAFETY: `abort` stays pinned inside `me.abort` and is never replaced after creation.
-      if unsafe { Pin::new_unchecked(abort) }.poll(cx).is_ready() {
-        return Poll::Ready(Race::Abort);
-      }
-    }
-    if let Some(timer) = me.timer.as_mut() {
-      // SAFETY: `timer` stays pinned inside `me.timer` and is never replaced after creation.
-      if unsafe { Pin::new_unchecked(timer) }.poll(cx).is_ready() {
-        // A sleep can fire marginally early; fall back to the deadline that
-        // actually triggered so a fatal transaction timeout is never reported as
-        // a recoverable statement timeout.
-        let kind = me
-          .budget
-          .expired_kind(Instant::now())
-          .or_else(|| {
-            me.deadline
-              .and_then(|deadline| me.budget.expired_kind(deadline))
-          })
-          .unwrap_or(TimeoutKind::Statement);
-        return Poll::Ready(Race::Timeout(kind));
-      }
-    }
-    Poll::Pending
-  }
-}
-
 /// Race one session future against its deadlines and abort signal.
 ///
 /// The future is dropped before this returns, so the caller can immediately
 /// call [`anydb_pg_proto::SqlSessionSpi::abort_and_rollback`].
-pub fn race<T, F>(
-  fut: F,
-  budget: TimeoutBudget,
-  abort: &AbortToken,
-) -> impl Future<Output = Race<T>>
+pub async fn race<T, F>(fut: F, budget: TimeoutBudget, abort: &AbortToken) -> Race<T>
 where
   F: Future<Output = T>,
 {
-  let already_aborted = abort.is_aborted();
-  let deadline = budget.effective_deadline();
-  let (timer, abort_fut) = if already_aborted {
-    (None, None)
-  } else {
-    (deadline.map(sleep_until), Some(abort.aborted()))
-  };
-  RaceFut {
-    fut,
-    budget,
-    deadline,
-    timer,
-    abort: abort_fut,
-    already_aborted,
+  if abort.is_aborted() {
+    return Race::Abort;
+  }
+  let deadline = budget.effective_deadline().map(|at| (at, budget));
+  match Guarded::tagged(fut, Some(abort), deadline).await {
+    GuardedOut::Done(out) => Race::Done(out),
+    GuardedOut::Aborted => Race::Abort,
+    GuardedOut::Expired(budget) => {
+      // A sleep can fire marginally early; fall back to the deadline that
+      // actually triggered so a fatal transaction timeout is never reported as
+      // a recoverable statement timeout.
+      let kind = budget
+        .expired_kind(Instant::now())
+        .or_else(|| {
+          budget
+            .effective_deadline()
+            .and_then(|deadline| budget.expired_kind(deadline))
+        })
+        .unwrap_or(TimeoutKind::Statement);
+      Race::Timeout(kind)
+    }
   }
 }
 

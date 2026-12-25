@@ -312,6 +312,10 @@ version = "0.2.2"
 path = "../../alg/codec/pg_bytea"
 version = "0.1.1"
 
+[workspace.dependencies.pg_numeric_wire]
+path = "pg_numeric_wire"
+version = "0.1.0"
+
 [workspace.dependencies.ordkey]
 path = "../../alg/codec/ordkey"
 version = "0.1.0"

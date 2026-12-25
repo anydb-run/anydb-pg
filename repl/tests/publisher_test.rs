@@ -4,12 +4,12 @@ use core::num::NonZeroU32;
 
 use anydb_base::{ColId, OrgId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, TableMeta};
-use anydb_spi_sql::ChangeOp;
 use anydb_pg_proto::{OldTuple, PgOutputMsg, PgOutputVersion, ReplStreamSpi, TupleValue};
 use anydb_pg_repl::{
   ChangeBatch, LsnTsoCodec, MetaEvent, PgReplStream, StreamSetup, StreamingMode,
   TRUNCATE_RESTART_IDENTITY,
 };
+use anydb_spi_sql::ChangeOp;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -314,14 +314,7 @@ fn key_tuple_is_full_width_when_the_key_is_not_first() {
     ],
   );
   backend.push_batch(ChangeBatch {
-    event_li: vec![cdc_event(
-      100,
-      10,
-      ChangeOp::Delete,
-      key,
-      None,
-      Some(value),
-    )],
+    event_li: vec![cdc_event(100, 10, ChangeOp::Delete, key, None, Some(value))],
     meta_li: Vec::new(),
     resolved_ts: 100,
   });
@@ -672,4 +665,83 @@ fn streamed_update_with_unchanged_key_omits_the_old_tuple() {
     unreachable!("matched update");
   };
   assert!(old.is_none());
+}
+
+#[test]
+fn relation_sent_sieve_retains_hot_table_across_eviction() {
+  use anydb_base::TableId;
+
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  let base = table_meta();
+  let total_tables: i64 = 4_160;
+  let hot_phys: i64 = 4_096;
+  let cold_phys: i64 = 4_097;
+
+  for offset in 0..total_tables {
+    let mut meta = base.clone();
+    let phys = hot_phys + offset;
+    meta.phys_table_id = phys;
+    meta.table_id = TableId::new(u64::try_from(offset + 1).expect("positive table id"));
+    meta.pg_oid = 20_000 + u32::try_from(offset).expect("oid offset");
+    meta.name = format!("orders_{offset}").into();
+    backend.insert_table(meta);
+  }
+
+  let mut event_li = Vec::with_capacity(usize::try_from(total_tables).expect("count") + 4);
+  let mut emit_insert = |commit_ts: u64, phys: i64| {
+    let key = row_key(phys);
+    let value = row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(1))]);
+    event_li.push(cdc_event(
+      commit_ts,
+      commit_ts - 1,
+      ChangeOp::Put,
+      key,
+      Some(value),
+      None,
+    ));
+  };
+
+  emit_insert(100, hot_phys);
+  emit_insert(101, cold_phys);
+  let mut next_ts = 102_u64;
+  for offset in 2..total_tables {
+    if offset == 2_500 {
+      emit_insert(next_ts, hot_phys);
+      next_ts += 1;
+    }
+    emit_insert(next_ts, hot_phys + offset);
+    next_ts += 1;
+  }
+  emit_insert(next_ts, hot_phys);
+  emit_insert(next_ts + 1, cold_phys);
+
+  backend.push_batch(ChangeBatch {
+    event_li,
+    meta_li: Vec::new(),
+    resolved_ts: next_ts + 1,
+  });
+
+  let slot = owned_slot("slot_sieve");
+  backend.seed_slot(&slot);
+  let mut stream = PgReplStream::new(backend, config(), slot, stream_setup());
+  let raw_li = collect_message(&runtime, &mut stream);
+  let message_li = message_li(&raw_li);
+
+  let hot_rel_cnt = message_li
+    .iter()
+    .filter(|msg| matches!(msg, PgOutputMsg::Relation { rel_id: 20_000, .. }))
+    .count();
+  let cold_rel_cnt = message_li
+    .iter()
+    .filter(|msg| matches!(msg, PgOutputMsg::Relation { rel_id: 20_001, .. }))
+    .count();
+  assert_eq!(
+    hot_rel_cnt, 1,
+    "SIEVE cache must keep hot relation across >4096 distinct tables"
+  );
+  assert_eq!(
+    cold_rel_cnt, 2,
+    "cold evicted relation must re-announce its descriptor on reuse"
+  );
 }

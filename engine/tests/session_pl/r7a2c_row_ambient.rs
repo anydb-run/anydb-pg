@@ -8,19 +8,15 @@ use std::{
 };
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling, TimeoutKind};
-use anydb_plugin_core::{PluginSet, plugin_err};
-use anydb_spi_plugin::{
-  PgPlugin,
-  PluginHost,
-  PluginManifest,
-  PluginVolatility,
-  PluginFuncDef as SpiPluginFuncDef,
-};
-use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use anydb_exec::SyncCheckpoint;
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
 use anydb_pg_proto::{BindReq, ExecOutput, SqlSessionSpi, TransactionStatus};
+use anydb_plugin_core::{PluginSet, plugin_err};
+use anydb_spi_plugin::{
+  PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginManifest, PluginVolatility,
+};
+use anydb_spi_type::{Datum, OwnedDatum, SqlType};
 use hio::MockRuntime;
 use hio_sync::{AbortSource, AbortToken};
 
@@ -463,6 +459,56 @@ fn resumed_portal_publishes_its_new_statement_budget() -> TestResult {
     assert!(err.message.contains("timeout"), "{err:?}");
     assert!(SyncCheckpoint::current().is_none());
     run_sql(&mut session, "ROLLBACK", budget, &token).await?;
+    Ok::<(), Box<dyn error::Error>>(())
+  }))?;
+  Ok(())
+}
+
+#[test]
+fn row_expr_like_and_ilike_handle_utf8_empty_null_and_trailing_escape() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(Box::pin(async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (org, db, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth_lookup(org, db, role).identity);
+    let budget = TimeoutBudget::empty();
+    let token = AbortSource::new().token();
+    run_sql(
+      &mut session,
+      "CREATE TABLE row_like_t (id int8 PRIMARY KEY, v text CHECK (v LIKE '中_示例%' AND v ILIKE '中%EXAMPLE'))",
+      budget,
+      &token,
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "INSERT INTO row_like_t VALUES (1, '中文示例example'), (2, NULL)",
+      budget,
+      &token,
+    )
+    .await?;
+    let check_miss = session
+      .execute_simple("INSERT INTO row_like_t VALUES (3, '')", budget, &token)
+      .await
+      .err()
+      .ok_or("empty string must fail CHECK LIKE")?;
+    assert_eq!(check_miss.sqlstate, "23514");
+
+    run_sql(
+      &mut session,
+      "CREATE TABLE row_like_bad (v text CHECK (v LIKE 'abc\\'))",
+      budget,
+      &token,
+    )
+    .await?;
+    let bad_escape = session
+      .execute_simple("INSERT INTO row_like_bad VALUES ('abc')", budget, &token)
+      .await
+      .err()
+      .ok_or("trailing escape in CHECK LIKE must fail")?;
+    assert_eq!(bad_escape.sqlstate, "22023");
     Ok::<(), Box<dyn error::Error>>(())
   }))?;
   Ok(())

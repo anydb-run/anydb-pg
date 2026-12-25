@@ -198,3 +198,93 @@ fn corrupt_index_expr_or_pred_returns_typed_error_instead_of_no_match() -> Resul
   );
   Ok(())
 }
+
+#[test]
+fn pred_cache_sieve_evicts_past_limit_and_skips_oversize_entries() -> Result<(), Error> {
+  let org = OrgId::new(9);
+  let db = DatabaseId::new(9);
+  let ddl = "CREATE TABLE pc_t (id int8 PRIMARY KEY, flag int8, v text);\
+             CREATE UNIQUE INDEX pc_evict_expr ON pc_t ((flag + 1));\
+             CREATE UNIQUE INDEX pc_evict_pred ON pc_t (v) WHERE flag > 0;";
+  let base = SchemaSnapshot::from_ddl_full(ddl, org, db, OFFLINE_DB_NAME)?;
+  let template = table_of(&base, "pc_t").meta.clone();
+  let ctx = BindContext::<PgDialect>::new(org, db, OFFLINE_DB_NAME, "alice");
+
+  // Exceed `PRED_CACHE_LIMIT` (256) distinct table versions while keeping version 1 hot.
+  for ver in 1..=280_u64 {
+    let mut snap_meta = template.clone();
+    snap_meta.table_version = ver;
+    let mut snap = SchemaSnapshot::from_ddl_full("", org, db, OFFLINE_DB_NAME)?;
+    snap.with_table(TableSnapshot::from_meta(snap_meta));
+    bind_sql(
+      &snap,
+      ctx.clone(),
+      role(),
+      "INSERT INTO pc_t VALUES (1, 1, 'a') \
+       ON CONFLICT ((flag + 1)) DO UPDATE SET v = excluded.v",
+    )?;
+    bind_sql(
+      &snap,
+      ctx.clone(),
+      role(),
+      "INSERT INTO pc_t VALUES (1, 1, 'a') \
+       ON CONFLICT (v) WHERE flag > 0 DO UPDATE SET flag = excluded.flag",
+    )?;
+    if ver == 140 {
+      let mut hot_meta = template.clone();
+      hot_meta.table_version = 1;
+      let mut hot = SchemaSnapshot::from_ddl_full("", org, db, OFFLINE_DB_NAME)?;
+      hot.with_table(TableSnapshot::from_meta(hot_meta));
+      bind_sql(
+        &hot,
+        ctx.clone(),
+        role(),
+        "INSERT INTO pc_t VALUES (1, 1, 'a') \
+         ON CONFLICT (v) WHERE flag > 0 DO UPDATE SET flag = excluded.flag",
+      )?;
+    }
+  }
+
+  // Re-binding version 1 remains sound after SIEVE evictions.
+  bind_sql(
+    &base,
+    ctx.clone(),
+    role(),
+    "INSERT INTO pc_t VALUES (1, 1, 'a') \
+     ON CONFLICT ((flag + 1)) DO UPDATE SET v = excluded.v",
+  )?;
+
+  // An entry larger than the 1 MiB byte budget bypasses caching cleanly without failing.
+  let mut big_meta = template.clone();
+  big_meta.table_version = 999;
+  let big_lit = "x".repeat(1_100_000);
+  for idx in &mut big_meta.index_li {
+    if idx.name.as_str() == "pc_evict_pred" {
+      idx.pred_raw = Some(format!("flag > 0 AND v <> '{big_lit}'").into_bytes());
+    }
+  }
+  let mut big_snap = base;
+  big_snap.with_table(TableSnapshot::from_meta(big_meta));
+  bind_sql(
+    &big_snap,
+    ctx.clone(),
+    role(),
+    &format!(
+      "INSERT INTO pc_t VALUES (1, 1, 'a') \
+       ON CONFLICT (v) WHERE flag > 0 AND v <> '{big_lit}' DO UPDATE SET flag = excluded.flag"
+    ),
+  )?;
+  // A non-matching query still rejects cleanly instead of hitting stale cache.
+  let mismatch = bind_sql(
+    &big_snap,
+    ctx,
+    role(),
+    "INSERT INTO pc_t VALUES (1, 1, 'a') \
+     ON CONFLICT (v) WHERE flag > 0 DO UPDATE SET flag = excluded.flag",
+  );
+  assert!(matches!(
+    mismatch,
+    Err(Error::OnConflictNoMatchingConstraint)
+  ));
+  Ok(())
+}

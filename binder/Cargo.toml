@@ -25,6 +25,7 @@ anydb_sql_dialect.workspace = true
 anydb_sql_ir.workspace = true
 hipstr.workspace = true
 ihash.workspace = true
+wsieve.workspace = true
 phf = { workspace = true, features = ["macros"] }
 anydb_spi_plugin.workspace = true
 anydb_spi_tenant.workspace = true

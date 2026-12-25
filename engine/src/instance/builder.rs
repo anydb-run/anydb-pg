@@ -139,7 +139,7 @@ impl AnyDbBuilder {
   /// Boots the instance over an already built engine.
   ///
   /// The configured plugin set is applied to the injected engine, so an
-  /// embedded or test caller keeps the same extension surface as [`Self::build`]
+  /// embedded or test caller keeps the same extension surface as [`AnyDbInstance`]
   /// without connecting to PD.
   ///
   /// # Errors

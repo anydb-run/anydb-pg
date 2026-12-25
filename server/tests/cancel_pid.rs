@@ -263,9 +263,27 @@ fn idle_pool_scope_count_and_abort_isolate_tenants_and_pids() {
   let pid_a2 = encode_pid(1, 0, 2);
   let pid_b1 = encode_pid(1, 0, 3);
 
-  idle.test_insert(pid_a1, org_a, db_1, Tso::new(10), CancelSecret::Mac(mac_secret(pid_a1)));
-  idle.test_insert(pid_a2, org_a, db_2, Tso::new(20), CancelSecret::Mac(mac_secret(pid_a2)));
-  idle.test_insert(pid_b1, org_b, db_1, Tso::new(10), CancelSecret::Mac(mac_secret(pid_b1)));
+  idle.test_insert(
+    pid_a1,
+    org_a,
+    db_1,
+    Tso::new(10),
+    CancelSecret::Mac(mac_secret(pid_a1)),
+  );
+  idle.test_insert(
+    pid_a2,
+    org_a,
+    db_2,
+    Tso::new(20),
+    CancelSecret::Mac(mac_secret(pid_a2)),
+  );
+  idle.test_insert(
+    pid_b1,
+    org_b,
+    db_1,
+    Tso::new(10),
+    CancelSecret::Mac(mac_secret(pid_b1)),
+  );
 
   assert_eq!(idle.count_scope(org_a, None, None), 2);
   assert_eq!(idle.count_scope(org_b, None, None), 1);
@@ -283,4 +301,39 @@ fn idle_pool_scope_count_and_abort_isolate_tenants_and_pids() {
   assert!(!idle.test_is_aborted(pid_b1));
   assert_eq!(idle.abort_scope(org_b, None, None), 1);
   assert!(idle.test_is_aborted(pid_b1));
+}
+
+#[test]
+fn idle_pool_group_131k_slots_isolate_tenants_and_db_scopes() {
+  const NODE: u32 = 1;
+  const CORE: usize = 0;
+  let idle = IdlePoolGroup::default();
+  let org_a = OrgId::new(100);
+  let org_b = OrgId::new(200);
+  let db_1 = DatabaseId::new(1);
+  let db_2 = DatabaseId::new(2);
+
+  for seq in 1..=PID_SEQ_MASK {
+    let pid = encode_pid(NODE, CORE, seq);
+    let org = if seq % 4 == 0 { org_b } else { org_a };
+    let db = if seq % 2 == 0 { db_2 } else { db_1 };
+    idle.test_insert(
+      pid,
+      org,
+      db,
+      Tso::new(u64::from(seq)),
+      CancelSecret::Mac(mac_secret(pid)),
+    );
+  }
+
+  let expected_b = (PID_SEQ_MASK / 4) as usize;
+  let expected_a = PID_SEQ_MASK as usize - expected_b;
+  assert_eq!(idle.count_scope(org_a, None, None), expected_a);
+  assert_eq!(idle.count_scope(org_b, None, None), expected_b);
+
+  // Duplicate empty-scope abort for an unparked tenant affects zero slots.
+  assert_eq!(idle.abort_scope(OrgId::new(300), None, None), 0);
+  assert_eq!(idle.abort_scope(org_b, None, None), expected_b);
+  assert!(!idle.test_is_aborted(encode_pid(NODE, CORE, 1)));
+  assert!(idle.test_is_aborted(encode_pid(NODE, CORE, 4)));
 }

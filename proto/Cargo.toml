@@ -36,7 +36,7 @@ thiserror.workspace = true
 uuid.workspace = true
 zerocopy.workspace = true
 zmij.workspace = true
-pg_numeric_wire = "0.1.0"
+pg_numeric_wire.workspace = true
 pg_bytea.workspace = true
 
 [dev-dependencies]

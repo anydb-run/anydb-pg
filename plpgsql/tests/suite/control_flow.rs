@@ -682,6 +682,126 @@ fn like_honours_the_default_escape() {
 }
 
 #[test]
+fn like_and_ilike_boundary_cases() {
+  let func_like = compile(
+    r#"
+    CREATE FUNCTION match_like(v text, pat text) RETURNS bool LANGUAGE plpgsql AS $$
+    BEGIN
+      RETURN v LIKE pat;
+    END;
+    $$;
+    "#,
+  );
+  let func_ilike = compile(
+    r#"
+    CREATE FUNCTION match_ilike(v text, pat text) RETURNS bool LANGUAGE plpgsql AS $$
+    BEGIN
+      RETURN v ILIKE pat;
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+
+  let run = |f: &anydb_pg_plpgsql::CompiledFunction,
+             v: OwnedDatum,
+             pat: OwnedDatum,
+             host: &mut MockHost| {
+    invoke(f, host, &[v, pat], CallCfg::nested())
+      .expect("runs")
+      .scalar
+  };
+
+  // Multi-byte UTF-8 single-char `_` and cross-symbol `%`.
+  assert_eq!(
+    run(
+      &func_like,
+      OwnedDatum::Text("中ab文".into()),
+      OwnedDatum::Text("中__文".into()),
+      &mut host
+    ),
+    Some(OwnedDatum::Bool(true))
+  );
+  assert_eq!(
+    run(
+      &func_like,
+      OwnedDatum::Text("中文示例".into()),
+      OwnedDatum::Text("中%例".into()),
+      &mut host
+    ),
+    Some(OwnedDatum::Bool(true))
+  );
+  // Empty string and NULL operands.
+  assert_eq!(
+    run(
+      &func_like,
+      OwnedDatum::Text("".into()),
+      OwnedDatum::Text("%".into()),
+      &mut host
+    ),
+    Some(OwnedDatum::Bool(true))
+  );
+  assert_eq!(
+    run(
+      &func_like,
+      OwnedDatum::Text("".into()),
+      OwnedDatum::Text("_".into()),
+      &mut host
+    ),
+    Some(OwnedDatum::Bool(false))
+  );
+  assert_eq!(
+    run(
+      &func_like,
+      OwnedDatum::Null,
+      OwnedDatum::Text("%".into()),
+      &mut host
+    ),
+    Some(OwnedDatum::Null)
+  );
+  assert_eq!(
+    run(
+      &func_like,
+      OwnedDatum::Text("abc".into()),
+      OwnedDatum::Null,
+      &mut host
+    ),
+    Some(OwnedDatum::Null)
+  );
+  // Case folding with ILIKE vs LIKE.
+  assert_eq!(
+    run(
+      &func_like,
+      OwnedDatum::Text("Alpha".into()),
+      OwnedDatum::Text("alpha%".into()),
+      &mut host
+    ),
+    Some(OwnedDatum::Bool(false))
+  );
+  assert_eq!(
+    run(
+      &func_ilike,
+      OwnedDatum::Text("Alpha".into()),
+      OwnedDatum::Text("alpha%".into()),
+      &mut host
+    ),
+    Some(OwnedDatum::Bool(true))
+  );
+  // Trailing escape returns SQLSTATE 22023.
+  let err = invoke(
+    &func_like,
+    &mut host,
+    &[
+      OwnedDatum::Text("abc".into()),
+      OwnedDatum::Text("abc\\".into()),
+    ],
+    CallCfg::nested(),
+  )
+  .expect_err("trailing backslash must error");
+  assert_eq!(err.sqlstate(), "22023");
+}
+
+#[test]
 fn case_evaluates_its_operand_once() {
   struct Case {
     name: &'static str,

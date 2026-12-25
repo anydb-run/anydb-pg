@@ -12,13 +12,13 @@
 //! PD barrier maintenance in [`lease`], and the
 //! [`ReplSinkSpi`](anydb_spi_sql::ReplSinkSpi) entry points in [`encode`].
 
-use std::{collections::VecDeque, rc::Rc};
+use std::{collections::VecDeque, mem::size_of, rc::Rc};
 
 use anydb_base::now_us;
 use anydb_cdc::CdcChange;
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion};
 use anydb_spi_sql::{CdcOrigin, ChangeOp, LogicalMutation};
-use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
+use wsieve::WSieve;
 
 use crate::{
   backend::{ChangeBatch, ReplBackend, ReplConfig},
@@ -41,6 +41,12 @@ use relation::CachedRelation;
 
 /// Upper bound of every per-stream descriptor cache.
 pub(super) const CACHE_LIMIT: usize = 4096;
+/// Byte budget of cached schema names per stream.
+pub(super) const SCHEMA_CACHE_BYTE_LIMIT: usize = 1 << 20;
+/// Byte budget of cached relation descriptors per stream.
+pub(super) const RELATION_CACHE_BYTE_LIMIT: usize = 16 << 20;
+/// Byte budget of the sent-relation announcement set per stream.
+pub(super) const RELATION_SENT_BYTE_LIMIT: usize = CACHE_LIMIT * size_of::<i64>();
 
 /// Capacity of a freshly allocated frame buffer.
 const FRAME_BUFFER_CAPACITY: usize = 34;
@@ -189,9 +195,9 @@ pub struct PgReplSink<B: ReplBackend + 'static> {
   version: PgOutputVersion,
   origin: Origin,
   publication_oid_li: Option<Vec<u32>>,
-  relation_map: HashMap<i64, Rc<CachedRelation>>,
-  relation_sent: HashSet<i64>,
-  schema_map: HashMap<u64, String>,
+  relation_map: Option<WSieve<i64, Rc<CachedRelation>>>,
+  relation_sent: Option<WSieve<i64, ()>>,
+  schema_map: Option<WSieve<u64, String>>,
   type_cache: TypeAnnouncer,
   queued: VecDeque<Vec<u8>>,
   /// Reusable frame buffers returned by the publisher after each flush.
@@ -239,9 +245,9 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       version: setup.version,
       origin: setup.origin,
       publication_oid_li: setup.publication_oid_li,
-      relation_map: HashMap::new(),
-      relation_sent: HashSet::new(),
-      schema_map: HashMap::new(),
+      relation_map: WSieve::try_new(CACHE_LIMIT, RELATION_CACHE_BYTE_LIMIT).ok(),
+      relation_sent: WSieve::try_new(CACHE_LIMIT, RELATION_SENT_BYTE_LIMIT).ok(),
+      schema_map: WSieve::try_new(CACHE_LIMIT, SCHEMA_CACHE_BYTE_LIMIT).ok(),
       type_cache: TypeAnnouncer::new(),
       queued: VecDeque::new(),
       recycle_li: Vec::new(),

@@ -1,6 +1,6 @@
 //! `ON CONFLICT` target inference and action binding.
 
-use core::str::from_utf8;
+use core::{mem::size_of, str::from_utf8};
 use std::{cell::RefCell, rc::Rc};
 
 use anydb_base::{ColId, DatabaseId, IndexId, OrgId, TableId};
@@ -18,7 +18,7 @@ use anydb_plan::{
   shared::deferred_auto_id_col_li,
 };
 use anydb_sql_ir::{NullOrder, PolicyCommand, SortDir};
-use ihash::HashMap;
+use wsieve::WSieve;
 
 use super::{
   ArbiterSpec, Binder, ConflictOut, RelationBinding, Scope, canonical_expr_node,
@@ -431,14 +431,16 @@ impl<'c, C: CatalogView> Binder<'c, C> {
 // validated against the raw bytes so neither cross-org/db OID collisions nor
 // `ALTER TABLE ... RENAME COLUMN` can serve stale column names.
 type PredCacheKey = (OrgId, DatabaseId, TableId, u64, IndexId, bool);
-type PredCache = HashMap<PredCacheKey, (Vec<u8>, Rc<[String]>)>;
+type PredCache = WSieve<PredCacheKey, (Vec<u8>, Rc<[String]>)>;
 
 thread_local! {
-  static PRED_CACHE: RefCell<PredCache> = RefCell::new(HashMap::default());
+  static PRED_CACHE: RefCell<Option<PredCache>> = const { RefCell::new(None) };
 }
 
 /// Upper bound of cached partial-index predicates per thread.
 const PRED_CACHE_LIMIT: usize = 256;
+/// Byte budget of cached partial-index predicates per thread.
+const PRED_CACHE_BYTE_LIMIT: usize = 1 << 20;
 
 fn pred_cache_key(table: &TableSnapshot, index_id: IndexId, is_expr: bool) -> PredCacheKey {
   (
@@ -449,6 +451,52 @@ fn pred_cache_key(table: &TableSnapshot, index_id: IndexId, is_expr: bool) -> Pr
     index_id,
     is_expr,
   )
+}
+
+fn pred_entry_weight(raw_len: usize, item_li: &[String]) -> usize {
+  let item_bytes: usize = item_li
+    .iter()
+    .map(|item| size_of::<String>().saturating_add(item.capacity()))
+    .sum();
+  size_of::<PredCacheKey>()
+    .saturating_add(size_of::<(Vec<u8>, Rc<[String]>)>())
+    .saturating_add(raw_len)
+    .saturating_add(item_bytes)
+}
+
+fn pred_cache_get(key: &PredCacheKey, raw_bytes: &[u8]) -> Option<Rc<[String]>> {
+  PRED_CACHE.with(|slot| {
+    let mut slot = slot.borrow_mut();
+    let cache = slot.as_mut()?;
+    let (cached_raw, item_li) = cache.get(key)?;
+    (cached_raw.as_slice() == raw_bytes).then(|| Rc::clone(item_li))
+  })
+}
+
+fn pred_cache_insert(key: PredCacheKey, raw_bytes: &[u8], item_li: &Rc<[String]>) {
+  let weight = pred_entry_weight(raw_bytes.len(), item_li);
+  PRED_CACHE.with(|slot| {
+    let mut slot = slot.borrow_mut();
+    let cache = match slot.as_mut() {
+      Some(cache) => cache,
+      None => {
+        let Ok(created) = WSieve::try_new(PRED_CACHE_LIMIT, PRED_CACHE_BYTE_LIMIT) else {
+          return;
+        };
+        slot.insert(created)
+      }
+    };
+    if weight > cache.max_weight() {
+      cache.remove(&key);
+      return;
+    }
+    let _ = cache.insert_on_evict(
+      key,
+      (raw_bytes.to_vec(), Rc::clone(item_li)),
+      weight,
+      |_, _, _| {},
+    );
+  });
 }
 
 fn corrupt_index_meta(index: &IndexMeta, reason: impl Into<Box<str>>) -> Error {
@@ -464,23 +512,12 @@ fn cached_pred_conjunct_li(
   pred_raw: &[u8],
 ) -> Result<Rc<[String]>> {
   let key = pred_cache_key(table, index.index_id, false);
-  PRED_CACHE.with(|cache| {
-    {
-      let cache = cache.borrow();
-      if let Some((raw, conjunct_li)) = cache.get(&key)
-        && raw == pred_raw
-      {
-        return Ok(Rc::clone(conjunct_li));
-      }
-    }
-    let conjunct_li = parse_pred_conjunct_li(table, index, pred_raw)?;
-    let mut cache = cache.borrow_mut();
-    if cache.len() >= PRED_CACHE_LIMIT {
-      cache.clear();
-    }
-    cache.insert(key, (pred_raw.to_vec(), Rc::clone(&conjunct_li)));
-    Ok(conjunct_li)
-  })
+  if let Some(conjunct_li) = pred_cache_get(&key, pred_raw) {
+    return Ok(conjunct_li);
+  }
+  let conjunct_li = parse_pred_conjunct_li(table, index, pred_raw)?;
+  pred_cache_insert(key, pred_raw, &conjunct_li);
+  Ok(conjunct_li)
 }
 
 fn cached_index_expr_li(
@@ -489,23 +526,12 @@ fn cached_index_expr_li(
   expr_raw: &[u8],
 ) -> Result<Rc<[String]>> {
   let key = pred_cache_key(table, index.index_id, true);
-  PRED_CACHE.with(|cache| {
-    {
-      let cache = cache.borrow();
-      if let Some((raw, expr_li)) = cache.get(&key)
-        && raw == expr_raw
-      {
-        return Ok(Rc::clone(expr_li));
-      }
-    }
-    let expr_li: Rc<[String]> = canonical_index_expr_li(table, index, expr_raw)?.into();
-    let mut cache = cache.borrow_mut();
-    if cache.len() >= PRED_CACHE_LIMIT {
-      cache.clear();
-    }
-    cache.insert(key, (expr_raw.to_vec(), Rc::clone(&expr_li)));
-    Ok(expr_li)
-  })
+  if let Some(expr_li) = pred_cache_get(&key, expr_raw) {
+    return Ok(expr_li);
+  }
+  let expr_li: Rc<[String]> = canonical_index_expr_li(table, index, expr_raw)?.into();
+  pred_cache_insert(key, expr_raw, &expr_li);
+  Ok(expr_li)
 }
 
 fn decode_binary_expr_sql(
@@ -548,10 +574,16 @@ fn canonical_index_expr_li(
       .first()
       .ok_or_else(|| corrupt_index_meta(index, "empty parsed index expression"))?;
     let Stmt::Select(sel) = parsed.arena.stmt(stmt_id) else {
-      return Err(corrupt_index_meta(index, "index expression did not parse as SELECT"));
+      return Err(corrupt_index_meta(
+        index,
+        "index expression did not parse as SELECT",
+      ));
     };
     let Node::SetExpr(SetExpr::Select(core)) = parsed.arena.node(sel.body) else {
-      return Err(corrupt_index_meta(index, "index expression missing SELECT core"));
+      return Err(corrupt_index_meta(
+        index,
+        "index expression missing SELECT core",
+      ));
     };
     let &target_id = parsed
       .arena
@@ -559,7 +591,10 @@ fn canonical_index_expr_li(
       .first()
       .ok_or_else(|| corrupt_index_meta(index, "index expression missing target item"))?;
     let Node::Target(target) = parsed.arena.node(target_id) else {
-      return Err(corrupt_index_meta(index, "index expression missing target node"));
+      return Err(corrupt_index_meta(
+        index,
+        "index expression missing target node",
+      ));
     };
     let expr_key = canonical_index_expr(&parsed.arena, target.expr);
     let (coll, opclass) = index.key_attr_li.first().map_or(("", ""), |attr| {
@@ -592,10 +627,16 @@ fn parse_pred_conjunct_li(
     .first()
     .ok_or_else(|| corrupt_index_meta(index, "empty parsed partial predicate"))?;
   let Stmt::Select(sel) = parsed.arena.stmt(stmt_id) else {
-    return Err(corrupt_index_meta(index, "partial predicate did not parse as SELECT"));
+    return Err(corrupt_index_meta(
+      index,
+      "partial predicate did not parse as SELECT",
+    ));
   };
   let Node::SetExpr(SetExpr::Select(core)) = parsed.arena.node(sel.body) else {
-    return Err(corrupt_index_meta(index, "partial predicate missing SELECT core"));
+    return Err(corrupt_index_meta(
+      index,
+      "partial predicate missing SELECT core",
+    ));
   };
   let pred_expr = core
     .where_clause

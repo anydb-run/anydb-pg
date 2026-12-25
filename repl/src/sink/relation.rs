@@ -4,7 +4,7 @@
 //! keeps the projected column order, the replica-identity key indexes and
 //! the extension-array flags so a row never rescans the catalog.
 
-use std::rc::Rc;
+use std::{mem::size_of, rc::Rc};
 
 use anydb_base::{ColId, OidMap, SqlType};
 use anydb_catalog::{ColumnMeta, GeneratedKind, TableMeta};
@@ -12,7 +12,7 @@ use anydb_catalog::{ColumnMeta, GeneratedKind, TableMeta};
 use crate::{
   backend::{MetaEvent, in_scope},
   pgoutput,
-  sink::{CACHE_LIMIT, PgReplSink, ReplBackend, Result},
+  sink::{PgReplSink, ReplBackend, Result},
 };
 
 /// One cached relation descriptor with its schema and projections.
@@ -31,8 +31,12 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
   pub async fn apply_meta(&mut self, commit_ts: u64, meta: &MetaEvent) -> Result<()> {
     match meta {
       MetaEvent::Relation { phys_table_id, .. } => {
-        self.relation_map.remove(phys_table_id);
-        self.relation_sent.remove(phys_table_id);
+        if let Some(cache) = self.relation_map.as_mut() {
+          cache.remove(phys_table_id);
+        }
+        if let Some(cache) = self.relation_sent.as_mut() {
+          cache.remove(phys_table_id);
+        }
       }
       MetaEvent::Truncate {
         phys_table_id,
@@ -49,8 +53,12 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
           return Ok(());
         }
         self.ensure_begin(commit_ts)?;
-        self.relation_map.remove(phys_table_id);
-        self.relation_sent.remove(phys_table_id);
+        if let Some(cache) = self.relation_map.as_mut() {
+          cache.remove(phys_table_id);
+        }
+        if let Some(cache) = self.relation_sent.as_mut() {
+          cache.remove(phys_table_id);
+        }
         self.ensure_relation(commit_ts, *phys_table_id, &relation)?;
         self.queue_msg(
           commit_ts,
@@ -71,21 +79,35 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
 
   /// Loads a relation descriptor, caching it per physical table.
   async fn relation(&mut self, phys_table_id: i64) -> Result<Option<Rc<CachedRelation>>> {
-    if let Some(relation) = self.relation_map.get(&phys_table_id) {
+    if let Some(relation) = self
+      .relation_map
+      .as_mut()
+      .and_then(|cache| cache.get(&phys_table_id))
+    {
       return Ok(Some(Rc::clone(relation)));
     }
     let Some(meta) = self.backend.table(phys_table_id).await? else {
       return Ok(None);
     };
     let schema_id = meta.schema_id.get();
-    let schema = match self.schema_map.get(&schema_id) {
-      Some(schema) => schema.clone(),
+    let schema = match self
+      .schema_map
+      .as_mut()
+      .and_then(|cache| cache.get(&schema_id).cloned())
+    {
+      Some(schema) => schema,
       None => {
         let schema = self.backend.schema_name(schema_id).await?;
-        if self.schema_map.len() >= CACHE_LIMIT {
-          self.schema_map.clear();
+        if let Some(cache) = self.schema_map.as_mut() {
+          let weight = size_of::<u64>()
+            .saturating_add(size_of::<String>())
+            .saturating_add(schema.capacity());
+          if weight <= cache.max_weight() {
+            let _ = cache.insert_on_evict(schema_id, schema.clone(), weight, |_, _, _| {});
+          } else {
+            cache.remove(&schema_id);
+          }
         }
-        self.schema_map.insert(schema_id, schema.clone());
         schema
       }
     };
@@ -118,12 +140,14 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       ext_array_li,
       enc_type_li,
     });
-    if self.relation_map.len() >= CACHE_LIMIT {
-      self.relation_map.clear();
+    if let Some(cache) = self.relation_map.as_mut() {
+      let weight = cached_relation_weight(&relation);
+      if weight <= cache.max_weight() {
+        let _ = cache.insert_on_evict(phys_table_id, Rc::clone(&relation), weight, |_, _, _| {});
+      } else {
+        cache.remove(&phys_table_id);
+      }
     }
-    self
-      .relation_map
-      .insert(phys_table_id, Rc::clone(&relation));
     Ok(Some(relation))
   }
 
@@ -134,13 +158,17 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     phys_table_id: i64,
     relation: &CachedRelation,
   ) -> Result<()> {
-    if self.relation_sent.contains(&phys_table_id) {
-      return Ok(());
+    if let Some(cache) = self.relation_sent.as_mut() {
+      if cache.get(&phys_table_id).is_some() {
+        return Ok(());
+      }
+      let weight = size_of::<i64>();
+      if weight <= cache.max_weight() {
+        let _ = cache.insert_on_evict(phys_table_id, (), weight, |_, _, _| {});
+      } else {
+        cache.remove(&phys_table_id);
+      }
     }
-    if self.relation_sent.len() >= CACHE_LIMIT {
-      self.relation_sent.clear();
-    }
-    self.relation_sent.insert(phys_table_id);
     let announce_li = self.type_cache.announce_table(&relation.meta);
     for message in announce_li {
       self.queue_msg(commit_ts, message)?;
@@ -156,4 +184,44 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       .as_ref()
       .is_none_or(|oid_li| oid_li.contains(&pg_oid))
   }
+}
+
+/// Estimates resident memory weight of a cached relation descriptor.
+fn cached_relation_weight(relation: &CachedRelation) -> usize {
+  let col_bytes: usize = relation
+    .meta
+    .column_li
+    .iter()
+    .map(|col| size_of::<ColumnMeta>().saturating_add(col.name.len()))
+    .sum();
+  size_of::<i64>()
+    .saturating_add(size_of::<Rc<CachedRelation>>())
+    .saturating_add(size_of::<CachedRelation>())
+    .saturating_add(relation.meta.name.len())
+    .saturating_add(relation.schema.capacity())
+    .saturating_add(col_bytes)
+    .saturating_add(
+      relation
+        .projection_li
+        .capacity()
+        .saturating_mul(size_of::<ColId>()),
+    )
+    .saturating_add(
+      relation
+        .key_index_li
+        .capacity()
+        .saturating_mul(size_of::<usize>()),
+    )
+    .saturating_add(
+      relation
+        .ext_array_li
+        .capacity()
+        .saturating_mul(size_of::<bool>()),
+    )
+    .saturating_add(
+      relation
+        .enc_type_li
+        .capacity()
+        .saturating_mul(size_of::<SqlType>()),
+    )
 }
