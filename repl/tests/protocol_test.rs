@@ -491,7 +491,7 @@ fn delete_without_a_usable_identity_is_rejected() {
         &mut sink,
       )
       .await;
-    assert!(result.is_err());
+    assert!(matches!(result, Err(Error::Protocol(_))));
   });
 }
 
@@ -505,8 +505,8 @@ fn missing_previous_row_is_an_error_not_an_insert() {
       .apply(&encode(&relation_message()), &mut sink)
       .await
       .expect("relation");
-    let result = state.apply(&encode(&update_message()), &mut sink).await;
-    assert!(result.is_err());
+    let res = state.apply(&encode(&update_message()), &mut sink).await;
+    assert!(matches!(res, Err(Error::Protocol(_))));
     assert!(sink.update.is_none());
   });
 }
@@ -547,7 +547,8 @@ fn toast_marker_is_rejected_outside_an_update() {
         col_li: vec![TupleValue::Text(b"1"), TupleValue::Toast],
       },
     };
-    assert!(state.apply(&encode(&insert), &mut sink).await.is_err());
+    let res = state.apply(&encode(&insert), &mut sink).await;
+    assert!(matches!(res, Err(Error::Protocol(_))));
   });
 }
 

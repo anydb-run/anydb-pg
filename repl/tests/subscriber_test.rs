@@ -27,7 +27,11 @@ fn ssl_mode_parsing_and_policy() {
   assert!(SslMode::Prefer.allows_plaintext());
   assert!(SslMode::Require.requires_tls());
   assert!(SslMode::VerifyFull.requires_tls());
-  assert!(SslMode::from_str("bogus").is_err());
+  let err = SslMode::from_str("bogus").expect_err("unknown sslmode rejected");
+  assert!(
+    matches!(&err, Error::Syntax(msg) if msg.contains("bogus")),
+    "expected Syntax containing bogus, got {err:?}"
+  );
 }
 
 #[test]
@@ -267,6 +271,16 @@ fn streaming_commit_advances_the_applied_position() {
       .expect("stream commit");
     state
       .apply(
+        &encode(&PgOutputMsg::StreamStart {
+          xid: 2,
+          first_seg: 1,
+        }),
+        &mut sink,
+      )
+      .await
+      .expect("stream start 2");
+    state
+      .apply(
         &encode(&PgOutputMsg::StreamAbort {
           xid: 2,
           subxid: 2,
@@ -277,6 +291,7 @@ fn streaming_commit_advances_the_applied_position() {
       )
       .await
       .expect("stream abort");
+    assert_eq!(sink.abort_cnt, 1);
     assert_eq!(state.applied_lsn(), 11);
   });
 }

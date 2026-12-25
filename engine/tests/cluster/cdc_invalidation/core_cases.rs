@@ -47,15 +47,16 @@ fn suspended_org_terminates_only_its_sessions_even_when_resumed_in_same_batch() 
     // Simulate a post-resume admission before the earlier revocation reaches this worker.
     let admitted = Tso::new(engine.probe().tso.tso().await?);
     let idle = IdlePoolGroup::default();
+    let (_core, slots) = attach_listener_slots(&idle)?;
     let db_id = DatabaseId::new(991);
     for (pid, ts) in [(41, Tso::ZERO), (42, admitted)] {
-      idle.test_insert(pid, id, db_id, ts, CancelSecret::Mac([7; 4]));
+      park_test_session(&slots, pid, id, db_id, ts, CancelSecret::Mac([7; 4]));
     }
     engine.register_local_abort_hook(0, LocalAbortHook::new(CancelRegistry::new()?, idle.clone()));
     for (_, event) in drain_after_commit(&mut instance).await? {
       engine.apply_invalidation(event);
     }
-    assert!(idle.test_is_aborted(41) && !idle.test_is_aborted(42));
+    assert!(slots.test_is_aborted(41) && !slots.test_is_aborted(42));
     assert!(first.is_terminated() && second.is_terminated());
     assert!(!peer.is_terminated());
     Ok::<(), Box<dyn error::Error>>(())

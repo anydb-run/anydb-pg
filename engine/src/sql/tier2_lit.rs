@@ -1,11 +1,13 @@
 //! Literal argument parsing and folding for direct SQL routine invocations.
 
-use core::mem::take;
+use core::{
+  cell::{Cell, RefCell},
+  mem::take,
+};
 
-use anydb_base::DatabaseId;
 use anydb_expr::{ExprNode, FuncId};
 use anydb_pg_parser::{
-  AstArena, Expr, ExprAstId, Literal, Node, NodeList, Stmt, StrKind, UnaryOp, parse,
+  AstArena, Expr, ExprAstId, Literal, Node, NodeList, Parsed, Stmt, StmtId, StrKind, UnaryOp, parse,
 };
 use anydb_pg_plpgsql::{
   Error as PlError, FunctionKind as PlFunctionKind, SqlAst as PlSqlAst, SqlPiece as PlSqlPiece,
@@ -15,19 +17,60 @@ use anydb_plan::{Slot, TableFunc};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::CapMask;
 use hipstr::LocalHipStr;
+use ihash::HashMap;
 
 use super::{
   exec_bridge::internal,
-  param::datum_from_text,
   prelude::value_type,
   text::{dotted_ident_name, is_ddl_stmt, select_call_target},
   *,
 };
 use crate::{
-  engine::OrgId,
+  instance::engine_key_of,
   pl_host::EmbedRoutineHost,
-  tier2::{SqlRoutine, check_execute, definer_identity, type_pg_oid},
+  tier2::{FuncSigKey, SqlRoutine, check_execute, definer_identity},
 };
+
+const SQL_LIVE_HOST_CACHE_MAX: usize = 1_024;
+const PROBE_REPARSE: usize = 0;
+const PROBE_DO_PARSE: usize = 1;
+const PROBE_SQL_BIND: usize = 2;
+const PROBE_SQL_HIT: usize = 3;
+
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct SqlLiveHostCacheKey {
+  engine_key: usize,
+  org_id: u64,
+  db_id: u64,
+  db_epoch: u64,
+  org_epoch: u64,
+  role_id: u64,
+  is_superuser: bool,
+  bypass_rls: bool,
+  sig: FuncSigKey,
+  search_path: Vec<String>,
+  time_zone: String,
+}
+
+type SqlLiveHostCacheVal = (String, bool);
+
+thread_local! {
+  static TIER2_PROBE: Cell<[u64; 4]> = const { Cell::new([0; 4]) };
+  static SQL_LIVE_HOST_CACHE: RefCell<HashMap<SqlLiveHostCacheKey, SqlLiveHostCacheVal>> =
+    RefCell::new(HashMap::default());
+}
+
+fn bump_probe(idx: usize) {
+  TIER2_PROBE.with(|slot| {
+    let mut cur = slot.get();
+    cur[idx] = cur[idx].saturating_add(1);
+    slot.set(cur);
+  });
+}
+
+pub(super) fn record_tier2_reparse() {
+  bump_probe(PROBE_REPARSE);
+}
 
 /// One extracted argument from a parsed `CALL` or `SELECT fn(...)` invocation.
 pub(crate) enum ParsedRoutineArg<'a> {
@@ -42,16 +85,16 @@ pub(crate) enum ParsedRoutineArg<'a> {
 /// Parsed `(qualified_name, column_label, arguments)` of a direct routine call.
 pub(crate) type ParsedRoutineCall<'a> = (String, String, Vec<ParsedRoutineArg<'a>>);
 
-/// Parses `CALL` or simple `SELECT fn(...)` into `(qualified_name, col_label, arg_li)`.
-pub(crate) fn parse_routine_call_ast<'a>(
-  text: &'a str,
+/// Extracts `(qualified_name, col_label, arg_li)` from an already-parsed AST.
+pub(super) fn extract_routine_call_ast<'a>(
+  parsed: &Parsed<'_>,
+  stmt_id: StmtId,
+  src: &'a str,
   select_only: bool,
 ) -> Option<ParsedRoutineCall<'a>> {
-  let parsed = parse(text).ok()?;
-  let &stmt_id = parsed.stmt_li.first()?;
   let (fn_nodes, arg_nodes) = match parsed.stmt(stmt_id) {
     Stmt::Call(call) if !select_only => (call.function, call.arg_li),
-    Stmt::Select(_) => select_call_target(&parsed, stmt_id)?,
+    Stmt::Select(_) => select_call_target(parsed, stmt_id)?,
     _ => return None,
   };
   let name = dotted_ident_name(&parsed.arena, fn_nodes)?;
@@ -64,12 +107,23 @@ pub(crate) fn parse_routine_call_ast<'a>(
       _ => None,
     })
     .unwrap_or_else(|| name.clone());
-  let arg_li = extract_routine_arg_li(&parsed.arena, arg_nodes, text);
+  let arg_li = extract_routine_arg_li(&parsed.arena, arg_nodes, src);
   Some((name, col_label, arg_li))
 }
 
+/// Parses `CALL` or simple `SELECT fn(...)` into `(qualified_name, col_label, arg_li)`.
+pub(crate) fn parse_routine_call_ast<'a>(
+  text: &'a str,
+  select_only: bool,
+) -> Option<ParsedRoutineCall<'a>> {
+  record_tier2_reparse();
+  let parsed = parse(text).ok()?;
+  let &stmt_id = parsed.stmt_li.first()?;
+  extract_routine_call_ast(&parsed, stmt_id, text, select_only)
+}
+
 /// Converts AST call arguments into [`ParsedRoutineArg`] items.
-fn extract_routine_arg_li<'a>(
+pub(super) fn extract_routine_arg_li<'a>(
   arena: &AstArena<'_>,
   arg_li: NodeList,
   src: &'a str,
@@ -152,21 +206,47 @@ pub(super) struct DoPlan {
   pub(super) stmt_li: Vec<PlStmt>,
 }
 
-/// Parses a `DO` block that the session dispatcher can run directly.
-pub(super) fn do_session_plan(text: &str) -> Option<DoPlan> {
-  let mut func = parse_do(text).ok()?;
-  if func.kind != PlFunctionKind::Do
-    || !func.body.decl_li.is_empty()
-    || !func.body.handler_li.is_empty()
-    || !do_stmt_supported(&func.body.stmt_li)
-    || !do_stmt_has_ddl(&func.body.stmt_li)
+/// Parsed outcome of a `DO` block, parsed at most once per statement.
+pub(super) enum ClassifiedDo {
+  Session(DoPlan),
+  Pl(Vec<String>),
+}
+
+/// Parses a `DO` block once and classifies it as either a direct session plan
+/// or a compiled PL/pgSQL block with pre-extracted DDL preflight SQL.
+pub(super) fn classify_do(text: &str) -> ClassifiedDo {
+  bump_probe(PROBE_DO_PARSE);
+  let Ok(mut func) = parse_do(text) else {
+    return ClassifiedDo::Pl(Vec::new());
+  };
+  if func.kind == PlFunctionKind::Do
+    && func.body.decl_li.is_empty()
+    && func.body.handler_li.is_empty()
+    && do_stmt_supported(&func.body.stmt_li)
+    && do_stmt_has_ddl(&func.body.stmt_li)
   {
-    return None;
+    return ClassifiedDo::Session(DoPlan {
+      body_src: func.body_src,
+      stmt_li: take(&mut func.body.stmt_li),
+    });
   }
-  Some(DoPlan {
-    body_src: func.body_src,
-    stmt_li: take(&mut func.body.stmt_li),
-  })
+  let preflight_ddl_li = if func.body.handler_li.is_empty() {
+    func
+      .body
+      .stmt_li
+      .iter()
+      .filter_map(|stmt| match stmt {
+        PlStmt::Sql(sql) => {
+          let sql_text = do_sql_text(sql);
+          do_sql_is_utility(&sql_text).then_some(sql_text)
+        }
+        _ => None,
+      })
+      .collect()
+  } else {
+    Vec::new()
+  };
+  ClassifiedDo::Pl(preflight_ddl_li)
 }
 
 /// Whether every statement is an `IF` or a plain SQL statement without `INTO`.
@@ -224,9 +304,10 @@ pub(super) fn do_sql_is_utility(text: &str) -> bool {
 
 /// Inputs to invoke one live `LANGUAGE sql` routine through the session host.
 pub(super) struct SqlRoutineCallReq<'a> {
-  pub(super) text: &'a str,
   pub(super) name: &'a str,
   pub(super) search_path: &'a [String],
+  pub(super) parsed_arg_li: &'a [ParsedRoutineArg<'a>],
+  pub(super) evaluated_arg_li: Option<Vec<OwnedDatum>>,
   pub(super) budget: TimeoutBudget,
   pub(super) abort: &'a AbortToken,
   pub(super) param_li: &'a [OwnedDatum],
@@ -247,6 +328,58 @@ fn is_pure_sql_udf_node(node: &PlanNode) -> bool {
 }
 
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
+  /// Resets per-core Tier-2 parse and SQL-routine host classification counters.
+  pub fn reset_tier2_probe(&self) {
+    TIER2_PROBE.with(|slot| slot.set([0; 4]));
+  }
+
+  /// Returns `(tier2_reparse_cnt, do_parse_cnt, sql_bind_cnt, sql_cache_hit_cnt)`.
+  pub fn tier2_probe_snapshot(&self) -> (u64, u64, u64, u64) {
+    TIER2_PROBE.with(|slot| {
+      let s = slot.get();
+      (
+        s[PROBE_REPARSE],
+        s[PROBE_DO_PARSE],
+        s[PROBE_SQL_BIND],
+        s[PROBE_SQL_HIT],
+      )
+    })
+  }
+
+  /// Evaluates a list of SQL expression slices in one `SELECT` batch and
+  /// decodes the resulting row into datums while preserving clean output state.
+  pub(super) async fn eval_select_expr_li(
+    &mut self,
+    expr_li: &[&str],
+    param_li: &[OwnedDatum],
+    budget: TimeoutBudget,
+    abort: &AbortToken,
+  ) -> PgResult<Vec<OwnedDatum>> {
+    let mut sql = String::from("SELECT ");
+    for (pos, expr) in expr_li.iter().enumerate() {
+      if pos != 0 {
+        sql.push_str(", ");
+      }
+      sql.push_str(expr);
+    }
+    if let Err(err) = Box::pin(self.dispatch(DispatchReq {
+      sql: &sql,
+      budget,
+      abort,
+      max_row: None,
+      param_li: param_li.to_vec(),
+      result_fmt_li: &[],
+    }))
+    .await
+    {
+      // A failed sub-expression evaluation must not leak partial `SELECT`
+      // output into the outer routine's command tag or result set.
+      self.reset_output();
+      return Err(err);
+    }
+    Ok(self.take_eval_output())
+  }
+
   /// Returns whether a scalar `LANGUAGE sql` routine accesses relations, runs
   /// multiple statements, or uses planner nodes outside synchronous `SqlUdfEval`.
   pub(super) async fn sql_routine_needs_live_host(
@@ -257,13 +390,43 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     if routine.returns_set {
       return Ok(false);
     }
-    let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
+    let (org_id, db_id) = self.scope_ids();
+    let db_epoch = self.engine.db_epoch(org_id, db_id);
+    let org_epoch = self.engine.sys_org_epoch();
     let search_li = util::effective_search_path(Some(&self.guc.map));
-    let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let tz = self.effective_time_zone();
+    let can_cache = !self.plan.has_temp_table && self.txn.index_overlay.borrow().is_empty();
+    let cache_key = can_cache.then(|| SqlLiveHostCacheKey {
+      engine_key: engine_key_of(&self.engine),
+      org_id: org_id.get(),
+      db_id: db_id.get(),
+      db_epoch,
+      org_epoch,
+      role_id: self.identity.auth.principal_id.get(),
+      is_superuser: self.identity.auth.is_superuser,
+      bypass_rls: self.identity.bypass_rls,
+      sig: routine.sig_key(),
+      search_path: search_li.clone(),
+      time_zone: tz.clone(),
+    });
+    if let Some(key) = &cache_key
+      && let Some(cached) = SQL_LIVE_HOST_CACHE.with(|cache| {
+        cache
+          .borrow()
+          .get(key)
+          .filter(|(body, _)| body == &routine.exec_body)
+          .map(|(_, needs_live)| *needs_live)
+      })
+    {
+      bump_probe(PROBE_SQL_HIT);
+      return Ok(cached);
+    }
+
+    let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
+    let path_ref_li: Vec<&str> = search_li.iter().map(String::as_str).collect();
     let bind_ctx = BindContext::new(
-      OrgId::new(self.identity.auth.tenant_id.get()),
-      DatabaseId::new(self.identity.auth.db_id.get()),
+      org_id,
+      db_id,
       self.identity.auth.db_name.as_ref(),
       self.identity.auth.principal_name.as_ref(),
     )
@@ -279,6 +442,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         CapMask::from_raw(0)
       },
     };
+    bump_probe(PROBE_SQL_BIND);
+    let mut needs_live = false;
     let mut stmt_cnt = 0_usize;
     for stmt in util::split_sql_stmt_li(&routine.exec_body) {
       let trimmed = stmt.trim();
@@ -287,10 +452,12 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       }
       stmt_cnt += 1;
       if stmt_cnt > 1 {
-        return Ok(true);
+        needs_live = true;
+        break;
       }
       let Ok(plan) = bind_sql(catalog.as_ref(), bind_ctx.clone(), role_ctx, trimmed) else {
-        return Ok(true);
+        needs_live = true;
+        break;
       };
       if plan.stmt_kind() != StmtKind::Select
         || !plan.dml_cte_li.is_empty()
@@ -307,34 +474,76 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           )
         })
       {
-        return Ok(true);
+        needs_live = true;
+        break;
       }
     }
-    Ok(false)
+    if let Some(key) = cache_key {
+      SQL_LIVE_HOST_CACHE.with(|cache| {
+        let mut cache = cache.borrow_mut();
+        if cache.len() >= SQL_LIVE_HOST_CACHE_MAX && !cache.contains_key(&key) {
+          let eng = key.engine_key;
+          let org = key.org_id;
+          let db = key.db_id;
+          cache.retain(|k, _| {
+            !(k.engine_key == eng && k.org_id == org && k.db_id == db && k.db_epoch < db_epoch)
+          });
+          if cache.len() >= SQL_LIVE_HOST_CACHE_MAX {
+            cache.clear();
+          }
+        }
+        cache.insert(key, (routine.exec_body.clone(), needs_live));
+      });
+    }
+    Ok(needs_live)
+  }
+
+  async fn cleanup_routine_host_err(
+    &mut self,
+    host: &mut EmbedRoutineHost<B>,
+    explicit: bool,
+    budget: TimeoutBudget,
+  ) {
+    if host.ddl_changed.get() {
+      let (org_id, db_id) = self.scope_ids();
+      self.engine.bump_catalog_epoch(org_id, db_id, None);
+      self.plan.cached_catalog = None;
+    }
+    if explicit {
+      let _ = host.rollback_live_sp().await;
+    } else if let Err(cleanup_err) = self.reset_txn_after_abort(budget, true).await {
+      log::debug!("aborted routine cleanup reported: {cleanup_err:?}");
+    }
   }
 
   /// Executes a table/DML `LANGUAGE sql` call on the live transaction host.
   pub(super) async fn run_sql_routine(&mut self, req: SqlRoutineCallReq<'_>) -> PgResult<()> {
     let SqlRoutineCallReq {
-      text,
       name,
       search_path,
+      parsed_arg_li,
+      evaluated_arg_li,
       budget,
       abort,
       param_li,
       result_fmt_li,
     } = req;
     let explicit = self.txn.state == TransactionStatus::InTransaction;
-    let arg_li = self
-      .eval_routine_arg_li(text, param_li, budget, abort)
-      .await?;
-    let Some(routine) = self.engine.tier2.resolve_sql_call(
-      OrgId::new(self.identity.auth.tenant_id.get()),
-      DatabaseId::new(self.identity.auth.db_id.get()),
-      name,
-      search_path,
-      &arg_li,
-    ) else {
+    let arg_li = match evaluated_arg_li {
+      Some(arg_li) => arg_li,
+      None => {
+        self
+          .eval_parsed_routine_arg_li(parsed_arg_li, param_li, budget, abort)
+          .await?
+      }
+    };
+    let (org_id, db_id) = self.scope_ids();
+    let Some(routine) =
+      self
+        .engine
+        .tier2
+        .resolve_sql_call(org_id, db_id, name, search_path, &arg_li)
+    else {
       return Err(pg_error(
         SQLSTATE_UNDEFINED_FUNCTION,
         format!("function \"{name}\" does not exist"),
@@ -409,19 +618,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       }
       drop(eval_guard);
       if let Some(diag) = exec_err {
-        if host.ddl_changed.get() {
-          self.engine.bump_catalog_epoch(
-            OrgId::new(self.identity.auth.tenant_id.get()),
-            DatabaseId::new(self.identity.auth.db_id.get()),
-            None,
-          );
-          self.plan.cached_catalog = None;
-        }
-        if explicit {
-          let _ = host.rollback_live_sp().await;
-        } else if let Err(cleanup_err) = self.reset_txn_after_abort(budget, true).await {
-          log::debug!("aborted routine cleanup reported: {cleanup_err:?}");
-        }
+        self
+          .cleanup_routine_host_err(&mut host, explicit, budget)
+          .await;
         return Err(diag);
       }
       if explicit {
@@ -434,11 +633,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         .finish_host_effects(&host, budget, abort, explicit)
         .await
       {
-        if explicit {
-          let _ = host.rollback_live_sp().await;
-        } else if let Err(cleanup_err) = self.reset_txn_after_abort(budget, true).await {
-          log::debug!("aborted routine cleanup reported: {cleanup_err:?}");
-        }
+        self
+          .cleanup_routine_host_err(&mut host, explicit, budget)
+          .await;
         return Err(err);
       }
       if !explicit && self.txn.shared.is_some() {
@@ -577,167 +774,16 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<bool> {
-    let expr_text = cond.span.slice(plan.body_src.as_str());
-    let sql = format!("SELECT ({expr_text})");
-    Box::pin(self.dispatch(DispatchReq {
-      sql: &sql,
-      budget,
-      abort,
-      max_row: None,
-      param_li: Vec::new(),
-      result_fmt_li: &[],
-    }))
-    .await?;
-    // Planned query results are packed into the flat output buffers; only
-    // maintenance statements fill the row vector.
-    let cell = self
-      .output
-      .out_flat_span_li
-      .first()
-      .filter(|(start, _)| *start != FLAT_NULL_START)
-      .and_then(|(start, len)| {
-        self
-          .output
-          .out_flat_buf
-          .get(*start as usize..start.saturating_add(*len) as usize)
-      })
-      .or_else(|| {
-        self
-          .output
-          .out_row_li
-          .first()
-          .and_then(|row| row.first())
-          .and_then(|value| value.as_deref())
-      });
-    Ok(matches!(cell, Some(b"t" | b"true" | b"TRUE" | b"1")))
-  }
-
-  /// Applies catalog invalidation, notifications, sleep and GUC writes from `host`.
-  pub(super) async fn finish_host_effects(
-    &mut self,
-    host: &EmbedRoutineHost<B>,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-    allow_local_guc: bool,
-  ) -> PgResult<()> {
-    if host.ddl_changed.get() {
-      self.engine.bump_catalog_epoch(
-        OrgId::new(self.identity.auth.tenant_id.get()),
-        DatabaseId::new(self.identity.auth.db_id.get()),
-        None,
-      );
-      self.plan.cached_catalog = None;
-    }
-    let effect = take(&mut *host.effect.borrow_mut());
-    self.stage_eval_notify(&effect)?;
-    plan_run::delay_abortable(effect.sleep_sec, abort, budget).await?;
-    let mut guc_write_li = take(&mut *host.guc_update_li.borrow_mut());
-    if !allow_local_guc {
-      guc_write_li.retain(|write| !write.is_local);
-    }
-    self.apply_guc_write_li(guc_write_li, budget).await
-  }
-}
-
-impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
-  /// Converts the first row left by [`Self::eval_routine_arg_li`] into datums.
-  pub(super) fn take_eval_output(&mut self) -> Vec<OwnedDatum> {
-    let col_ty_li = self
-      .output
-      .col_ty_li
-      .as_deref()
-      .map_or(&[][..], Vec::as_slice);
-    let col_cnt = col_ty_li.len();
-    let mut out = Vec::with_capacity(col_cnt);
-    for idx in 0..col_cnt {
-      let ty = col_ty_li.get(idx).copied().unwrap_or(SqlType::Text);
-      let value = match self.output.out_flat_span_li.get(idx).copied() {
-        Some((start, len)) if start != FLAT_NULL_START => self
-          .output
-          .out_flat_buf
-          .get(start as usize..(start as usize).saturating_add(len as usize))
-          .map_or(OwnedDatum::Null, |raw| datum_from_text(ty, raw)),
-        Some(_) => OwnedDatum::Null,
-        None => self
-          .output
-          .out_row_li
-          .first()
-          .and_then(|row| row.get(idx))
-          .and_then(|cell| cell.as_deref())
-          .map_or(OwnedDatum::Null, |raw| datum_from_text(ty, raw)),
-      };
-      out.push(value);
-    }
-    // The evaluation result belongs to the argument list only: clear every
-    // buffer so `CALL` keeps its command tag and `SELECT fn(...)` renders the
-    // routine's return value instead of the evaluated argument row.
-    self.reset_output();
-    out
-  }
-
-  /// Returns the effective session `search_path`, expanding `$user` to the role name.
-  pub(super) fn expanded_search_path(&self) -> Vec<String> {
-    util::effective_search_path(Some(&self.guc.map))
-      .into_iter()
-      .map(|entry| {
-        if entry == "$user" {
-          self.identity.auth.principal_name.as_ref().to_owned()
-        } else {
-          entry
-        }
-      })
-      .collect()
-  }
-}
-
-/// Parameter OIDs and output metadata inferred for one `SELECT pl_fn(...)` call.
-pub(super) type PlSelectDesc = (Rc<Vec<u32>>, Rc<Vec<String>>, Rc<Vec<SqlType>>);
-
-impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
-  /// Describes a top-level `SELECT pl_fn(...)` call for Extended Query `Parse`.
-  pub(super) fn pl_select_describe(&self, text: &str) -> Option<PlSelectDesc> {
-    let (name, col_label, arg_li) = parse_routine_call_ast(text, true)?;
-    let search_path = self.expanded_search_path();
-    let max_slot = arg_li
-      .iter()
-      .filter_map(|arg| match arg {
-        ParsedRoutineArg::Param(slot, _) => Some(*slot + 1),
-        _ => None,
-      })
-      .max()
-      .unwrap_or(0);
-    let cand_li = self.engine.tier2.pl_call_candidate_li(
-      OrgId::new(self.identity.auth.tenant_id.get()),
-      DatabaseId::new(self.identity.auth.db_id.get()),
-      &name,
-      &search_path,
-      arg_li.len(),
-    );
-    let sig_key = match cand_li.as_slice() {
-      [(key, _)] => key.clone(),
-      [] => return None,
-      // Ambiguous overloads cannot be ranked from unknown parameter types, so
-      // report every slot as `0` instead of trusting an arbitrary map order.
-      _ => {
-        return Some((
-          Rc::new(vec![0_u32; max_slot]),
-          Rc::new(vec![col_label]),
-          Rc::new(vec![SqlType::Unknown]),
-        ));
-      }
-    };
-    let mut inferred_param_li = vec![0_u32; max_slot];
-    for (arg_idx, arg) in arg_li.iter().enumerate() {
-      if let ParsedRoutineArg::Param(slot, _) = arg
-        && let Some((ty, elem)) = sig_key.arg_ty_li.get(arg_idx)
-      {
-        inferred_param_li[*slot] = type_pg_oid(*ty, *elem);
-      }
-    }
-    Some((
-      Rc::new(inferred_param_li),
-      Rc::new(vec![col_label]),
-      Rc::new(vec![SqlType::Unknown]),
-    ))
+    let expr_text = format!("({})", cond.span.slice(plan.body_src.as_str()));
+    let eval_li = self
+      .eval_select_expr_li(&[expr_text.as_str()], &[], budget, abort)
+      .await?;
+    Ok(match eval_li.first() {
+      Some(OwnedDatum::Bool(val)) => *val,
+      Some(OwnedDatum::Int4(val)) => *val == 1,
+      Some(OwnedDatum::Int8(val)) => *val == 1,
+      Some(OwnedDatum::Text(val)) => matches!(val.as_str(), "t" | "true" | "TRUE" | "1"),
+      _ => false,
+    })
   }
 }

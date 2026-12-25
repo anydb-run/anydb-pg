@@ -23,7 +23,8 @@ use anydb_sql_vm::{Diagnostic, HostOp, Result as VmResult, RoutineHostSpi};
 use anydb_store::{IsolationLevel, SqlTxn};
 use hio_sync::{AbortToken, Mutex};
 use hipstr::LocalHipStr;
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, hash64};
+use wsieve::WSieve;
 
 use super::{
   EmbedCursor, EmbedRowEval, RoutineTrampoline, RowEvalHost, SqlOutcome,
@@ -48,6 +49,30 @@ mod eval;
 mod exec;
 pub(super) mod sp_mark;
 mod spi;
+
+pub(in crate::pl_host) const PLAN_CACHE_CAP: usize = 256;
+pub(in crate::pl_host) const PLAN_CACHE_BYTE_CAP: usize = 4 * 1024 * 1024;
+
+/// Prepared plan handle returned through [`RoutineHostSpi::prepare`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) struct EmbedPlanHandle {
+  pub(in crate::pl_host) sql_hash: u64,
+  pub(in crate::pl_host) id: u64,
+}
+
+#[derive(Clone)]
+pub(in crate::pl_host) enum CachedPlanKind {
+  Bound(Rc<PlanIr>),
+  SqlText(String),
+}
+
+pub(in crate::pl_host) struct CachedPlan {
+  pub(in crate::pl_host) id: u64,
+  pub(in crate::pl_host) sql: String,
+  pub(in crate::pl_host) kind: CachedPlanKind,
+}
+
+pub(in crate::pl_host) type HostPlanCache = WSieve<u64, CachedPlan>;
 
 /// Inputs copied from one session or bridge context to build a live host.
 pub(crate) struct HostReq<B: KvStore + Clone + 'static> {
@@ -247,9 +272,8 @@ pub(crate) struct EmbedRoutineHost<B: KvStore + Clone + 'static> {
   pub(crate) after_trigger: Rc<RefCell<AfterTriggerState>>,
   pub(crate) plugin_txn: Rc<RefCell<PluginTxnState>>,
   pub(crate) index_overlay: IndexOverlayHandle,
-  pub(crate) plan_cache: Rc<RefCell<HashMap<String, usize>>>,
-  /// Prepared plans kept behind shared handles so execution never deep-copies.
-  pub(crate) plan_li: Rc<RefCell<Vec<Rc<PlanIr>>>>,
+  pub(in crate::pl_host) plan_cache: Rc<RefCell<Option<HostPlanCache>>>,
+  pub(crate) next_plan_id: Rc<Cell<u64>>,
   pub(crate) row_eval: Rc<RefCell<EmbedRowEval<B>>>,
   pub(crate) trampoline: RoutineTrampoline,
   pub(crate) call_depth: Rc<Cell<usize>>,
@@ -332,11 +356,17 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
       after_trigger: req.after_trigger,
       plugin_txn,
       index_overlay,
-      plan_cache: Rc::new(RefCell::new(HashMap::new())),
-      plan_li: Rc::new(RefCell::new(Vec::new())),
+      plan_cache: Rc::new(RefCell::new(None)),
+      next_plan_id: Rc::new(Cell::new(1)),
       row_eval: Rc::new(RefCell::new(row_eval)),
       trampoline: req.trampoline,
       call_depth: Rc::new(Cell::new(1)),
+    }
+  }
+
+  pub(in crate::pl_host) fn clear_plan_cache(&self) {
+    if let Some(cache) = self.plan_cache.borrow_mut().as_mut() {
+      cache.clear();
     }
   }
 
@@ -349,8 +379,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   pub(crate) fn switch_identity(&self, auth: &SessionIdentity, bypass_rls: bool) {
     *self.auth.borrow_mut() = auth.clone();
     self.bypass_rls.set(bypass_rls);
-    self.plan_cache.borrow_mut().clear();
-    self.plan_li.borrow_mut().clear();
+    self.clear_plan_cache();
     let guc = self.guc.borrow().clone();
     *self.bind_ctx.borrow_mut() = bind_context(auth, &guc);
     self.role_ctx.set(RoleContext {
@@ -419,7 +448,6 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   pub(crate) fn refresh_catalog(&self, catalog: Rc<EmbedCatalog>) {
     *self.base_catalog.borrow_mut() = catalog;
     self.rebuild_transition_catalog();
-    self.plan_cache.borrow_mut().clear();
-    self.plan_li.borrow_mut().clear();
+    self.clear_plan_cache();
   }
 }

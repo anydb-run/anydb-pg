@@ -7,30 +7,22 @@ use core::{
 };
 use std::rc::Rc;
 
-use anydb_base::{
-  ColId, LockStrength, LockWait, OwnedDatum, PgDiag, SqlType, TableId, TimeoutBudget,
-};
+use anydb_base::{ColId, OwnedDatum, PgDiag, SqlType, TableId, TimeoutBudget};
 use anydb_catalog::{FkAction, FkMatch, TableMeta};
-use anydb_exec::{
-  DataRow, DeleteCfg, DeleteExec, PhysExec, ScalarExpr, UpdateCfg, UpdateExec, ValuesExec,
-  cmp_datum,
-};
+use anydb_exec::{DataRow, DeleteCfg, DeleteExec, ScalarExpr, UpdateCfg, UpdateExec, cmp_datum};
 use anydb_expr::EvalEffect;
-use anydb_index::{Handle, IndexEntry};
 use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR};
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_pg_sysview::{GucWrite, SequenceState};
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::SessionIdentity;
-use anydb_store::{SqlTxn, TableStore};
-use anydb_tuple::RowKeyAad;
+use anydb_store::TableStore;
 use hio_sync::{AbortToken, Mutex};
-use ihash::{HashMap, HashSet, HashSetExt};
-use ordkey::prefix_end;
+use ihash::{HashMap, HashSet};
 
 use super::{
   constraint::{
-    IncomingFkCheck, RefMatchReq, ResolvedIncomingFk, fk_index_of, fk_index_probe_key, ref_match,
+    IncomingFkCheck, LeafCascadeCursor, RefMatchReq, ResolvedIncomingFk, ref_match,
     resolve_ref_col_li,
   },
   host::{EmbedDmlHost, HostCfg, HostKind},
@@ -40,7 +32,7 @@ use super::{
 use crate::{
   engine::{EmbedCatalog, EngineCtx, IncomingFk},
   pl_host::RoutineTrampoline,
-  sql::{ddl::compile_index_spec, diag::store_error_diag},
+  sql::diag::store_error_diag,
   tier2::{AfterTriggerState, GinPending},
 };
 
@@ -101,6 +93,47 @@ impl Drop for CascadeFrameGuard {
   }
 }
 
+type ResolvedIncomingVal<'a> = (&'a ResolvedIncomingFk, Vec<OwnedDatum>);
+
+fn resolve_incoming_slot<'a, B: KvStore + Clone + 'static>(
+  bridge: &BridgeCtx<'_, B>,
+  parent: &TableMeta,
+  incoming: &IncomingFk,
+  slot: &'a mut Option<ResolvedIncomingFk>,
+  old_row: &[(ColId, OwnedDatum)],
+  new_row: Option<&[(ColId, OwnedDatum)]>,
+) -> PgResult<Option<ResolvedIncomingVal<'a>>> {
+  let resolved = match slot {
+    Some(r) => r,
+    None => slot.insert(ResolvedIncomingFk {
+      ref_col_li: resolve_ref_col_li(parent, &incoming.fk)?,
+      leaf_li: super::partition::collect_target_store_li(
+        bridge,
+        &incoming.child,
+        handle_col(&incoming.child),
+      )?,
+    }),
+  };
+  let old_val_li: Vec<OwnedDatum> = resolved
+    .ref_col_li
+    .iter()
+    .map(|col_id| col_value(old_row, *col_id))
+    .collect();
+  if old_val_li.iter().any(OwnedDatum::is_null) {
+    return Ok(None);
+  }
+  if let Some(new_r) = new_row
+    && resolved
+      .ref_col_li
+      .iter()
+      .zip(&old_val_li)
+      .all(|(col_id, old)| cmp_datum(&col_value(new_r, *col_id), old) == Ordering::Equal)
+  {
+    return Ok(None);
+  }
+  Ok(Some((resolved, old_val_li)))
+}
+
 /// Executes post-write referential actions (`CASCADE`, `SET NULL`,
 /// `SET DEFAULT`) and `NO ACTION` validation for one deleted or re-keyed parent row.
 pub(super) async fn apply_incoming_fk_li<B: KvStore + Clone + 'static>(
@@ -119,6 +152,14 @@ pub(super) async fn apply_incoming_fk_li<B: KvStore + Clone + 'static>(
   } = check;
   let is_delete = new_row.is_none();
 
+  let fk_action = |inc: &IncomingFk| {
+    if is_delete {
+      inc.fk.on_delete
+    } else {
+      inc.fk.on_update
+    }
+  };
+
   // Pass 1: Execute CASCADE / SET NULL / SET DEFAULT actions.
   type LeafFkKey = (i64, String);
   let mut seen_leaf_fk: HashSet<LeafFkKey> = HashSet::default();
@@ -129,61 +170,25 @@ pub(super) async fn apply_incoming_fk_li<B: KvStore + Clone + 'static>(
         "MATCH PARTIAL not yet implemented",
       ));
     }
-    let action = if is_delete {
-      incoming.fk.on_delete
-    } else {
-      incoming.fk.on_update
-    };
+    let action = fk_action(incoming);
     if !matches!(
       action,
       FkAction::Cascade | FkAction::SetNull | FkAction::SetDefault
     ) {
       continue;
     }
-    let slot = &mut cache[idx];
-    if slot.is_none() {
-      let ref_col_li = resolve_ref_col_li(parent, &incoming.fk)?;
-      let leaf_li = super::partition::collect_target_store_li(
-        bridge,
-        &incoming.child,
-        handle_col(&incoming.child),
-      )?;
-      *slot = Some(ResolvedIncomingFk {
-        ref_col_li,
-        leaf_li,
-      });
-    }
-    let resolved = slot.as_ref().ok_or_else(|| {
-      pg_error(
-        SQLSTATE_INTERNAL_ERROR,
-        "incoming foreign key cache slot missing after resolution",
-      )
-    })?;
-    let old_val_li: Vec<OwnedDatum> = resolved
-      .ref_col_li
-      .iter()
-      .map(|col_id| col_value(old_row, *col_id))
-      .collect();
-    if old_val_li.iter().any(OwnedDatum::is_null) {
+    let Some((resolved, old_val_li)) =
+      resolve_incoming_slot(bridge, parent, incoming, &mut cache[idx], old_row, new_row)?
+    else {
       continue;
-    }
-    let new_val_li = if let Some(new_r) = new_row {
-      let val_li: Vec<OwnedDatum> = resolved
+    };
+    let new_val_li = new_row.map(|new_r| {
+      resolved
         .ref_col_li
         .iter()
         .map(|col_id| col_value(new_r, *col_id))
-        .collect();
-      let key_unchanged = val_li
-        .iter()
-        .zip(&old_val_li)
-        .all(|(new_v, old_v)| cmp_datum(new_v, old_v) == Ordering::Equal);
-      if key_unchanged {
-        continue;
-      }
-      Some(val_li)
-    } else {
-      None
-    };
+        .collect::<Vec<_>>()
+    });
 
     let Some(old_val_key) =
       fk_cache::encode_fk_cache_val(parent, &resolved.ref_col_li, &old_val_li)
@@ -217,172 +222,116 @@ pub(super) async fn apply_incoming_fk_li<B: KvStore + Clone + 'static>(
     let child_store = TableStore::new(incoming.child.clone(), handle_col(&incoming.child))
       .map_err(store_error_diag)?;
     let child_full = child_store.full_projection();
-    let mut matched_rows: Vec<DataRow> = Vec::new();
-    let mut mutated_phys_li: Vec<i64> = Vec::new();
-    {
-      let mut txn = bridge.txn.lock().await;
-      for (_, leaf_meta, leaf_store) in &resolved.leaf_li {
-        let dedup_key = (leaf_meta.phys_table_id, edge.fk_name.clone());
-        if !seen_leaf_fk.insert(dedup_key) {
-          continue;
-        }
-        let found = find_matching_child_rows(
-          &mut txn,
-          &incoming.child,
-          leaf_meta,
-          leaf_store,
-          &incoming.fk.col_li,
-          &old_val_li,
-        )
-        .await?;
-        if found.is_empty() {
-          continue;
-        }
-        mutated_phys_li.push(leaf_meta.phys_table_id);
+    let mut out_ty = input_type_li(&incoming.child, &child_full);
+    if child_pk.is_empty() {
+      out_ty.push(SqlType::Int8);
+    }
+    let op_spec = build_cascade_op_spec(
+      bridge,
+      &incoming.child,
+      &incoming.fk.col_li,
+      &child_full,
+      action,
+      new_val_li.as_deref(),
+    )?;
+    let mut _guard: Option<CascadeFrameGuard> = None;
+    for (_, leaf_meta, leaf_store) in &resolved.leaf_li {
+      if !seen_leaf_fk.insert((leaf_meta.phys_table_id, edge.fk_name.clone())) {
+        continue;
+      }
+      let mut probe = LeafCascadeCursor::new(
+        &incoming.child,
+        leaf_meta,
+        leaf_store,
+        &incoming.fk.col_li,
+        &old_val_li,
+      )?;
+      while let Some(found) = {
+        let mut txn = bridge.txn.lock().await;
+        probe.next_page(&mut txn).await?
+      } {
+        let mut matched_rows = Vec::with_capacity(found.len());
         for (handle, val_li) in found {
           let remapped = remap_row_if_needed(leaf_meta, &incoming.child, &val_li);
-          let mut row = Vec::with_capacity(child_full.len() + usize::from(child_pk.is_empty()));
-          for cid in &child_full {
-            row.push(col_value(&remapped, *cid));
-          }
+          let mut row: DataRow = child_full
+            .iter()
+            .map(|cid| col_value(&remapped, *cid))
+            .collect();
           if child_pk.is_empty() {
             row.push(super::scan::handle_datum(&handle));
           }
           matched_rows.push(row);
         }
+        if matched_rows.is_empty() {
+          continue;
+        }
+        if _guard.is_none() {
+          let mut state = cascade_state.borrow_mut();
+          state.depth = state.depth.saturating_add(1);
+          state.active_edge.insert(edge.clone());
+          _guard = Some(CascadeFrameGuard {
+            state: Rc::clone(cascade_state),
+            edge: edge.clone(),
+          });
+        }
+        cascade_state
+          .borrow_mut()
+          .note_mutated(leaf_meta.phys_table_id);
+
+        let action_spec = CascadeActionSpec {
+          child_meta: incoming.child.clone(),
+          child_full: child_full.clone(),
+          child_pk: child_pk.clone(),
+          out_ty: out_ty.clone(),
+          matched_rows,
+          op: op_spec.clone(),
+        };
+        let owned = OwnedCascadeBridge::from_bridge(bridge);
+        let shared_state = Rc::clone(cascade_state);
+        bridge
+          .trampoline
+          .run_boxed(Box::pin(async move {
+            run_cascade_action(&owned.as_bridge(), action_spec, shared_state).await
+          }))
+          .await?;
       }
     }
-    if matched_rows.is_empty() {
-      continue;
-    }
-
-    let _guard = {
-      let mut state = cascade_state.borrow_mut();
-      state.depth = state.depth.saturating_add(1);
-      state.active_edge.insert(edge.clone());
-      for phys_id in mutated_phys_li {
-        state.note_mutated(phys_id);
-      }
-      CascadeFrameGuard {
-        state: Rc::clone(cascade_state),
-        edge,
-      }
-    };
-
-    let mut out_ty = input_type_li(&incoming.child, &child_full);
-    if child_pk.is_empty() {
-      out_ty.push(SqlType::Int8);
-    }
-
-    let action_spec = build_cascade_action_spec(CascadeSpecReq {
-      bridge,
-      child_meta: &incoming.child,
-      fk_col_li: &incoming.fk.col_li,
-      child_full: &child_full,
-      child_pk: &child_pk,
-      out_ty,
-      matched_rows,
-      action,
-      new_val_li: new_val_li.as_deref(),
-    })?;
-
-    let owned = OwnedCascadeBridge::from_bridge(bridge);
-    let shared_state = Rc::clone(cascade_state);
-    bridge
-      .trampoline
-      .run_boxed(Box::pin(async move {
-        let sub_bridge = owned.as_bridge();
-        run_cascade_action(&sub_bridge, action_spec, shared_state).await
-      }))
-      .await?;
   }
 
   // Pass 2: Enforce immediate `NO ACTION` constraints after cascades ran.
-  let has_no_action = incoming_li.iter().any(|incoming| {
-    let action = if is_delete {
-      incoming.fk.on_delete
-    } else {
-      incoming.fk.on_update
-    };
-    action == FkAction::NoAction
-  });
-  if !has_no_action {
-    return Ok(());
-  }
-
-  let mut txn = bridge.txn.lock().await;
+  let mut txn = None;
   for (idx, incoming) in incoming_li.iter().enumerate() {
-    let action = if is_delete {
-      incoming.fk.on_delete
-    } else {
-      incoming.fk.on_update
+    if fk_action(incoming) != FkAction::NoAction {
+      continue;
+    }
+    let Some((resolved, old_val_li)) =
+      resolve_incoming_slot(bridge, parent, incoming, &mut cache[idx], old_row, new_row)?
+    else {
+      continue;
     };
-    if action != FkAction::NoAction {
-      continue;
-    }
-    let slot = &mut cache[idx];
-    if slot.is_none() {
-      let ref_col_li = resolve_ref_col_li(parent, &incoming.fk)?;
-      let leaf_li = super::partition::collect_target_store_li(
-        bridge,
-        &incoming.child,
-        handle_col(&incoming.child),
-      )?;
-      *slot = Some(ResolvedIncomingFk {
-        ref_col_li,
-        leaf_li,
-      });
-    }
-    let resolved = slot.as_ref().ok_or_else(|| {
-      pg_error(
-        SQLSTATE_INTERNAL_ERROR,
-        "incoming foreign key cache slot missing after resolution",
-      )
-    })?;
-    let old_val_li: Vec<OwnedDatum> = resolved
-      .ref_col_li
-      .iter()
-      .map(|col_id| col_value(old_row, *col_id))
-      .collect();
-    if old_val_li.iter().any(OwnedDatum::is_null) {
-      continue;
-    }
-    if let Some(new_r) = new_row {
-      let key_unchanged = resolved
-        .ref_col_li
-        .iter()
-        .zip(&old_val_li)
-        .all(|(col_id, old)| cmp_datum(&col_value(new_r, *col_id), old) == Ordering::Equal);
-      if key_unchanged {
-        continue;
-      }
-    }
+    let txn_guard = match txn.as_mut() {
+      Some(guard) => guard,
+      None => txn.insert(bridge.txn.lock().await),
+    };
     let exclude = (incoming.child.table_id == parent.table_id && is_delete)
       .then_some(self_handle)
       .flatten();
     for (_, leaf_meta, store) in &resolved.leaf_li {
-      if ref_match(
-        &mut txn,
-        RefMatchReq {
-          ref_meta: &incoming.child,
-          child_meta: leaf_meta,
-          store,
-          ref_col_li: &incoming.fk.col_li,
-          fk_val_li: &old_val_li,
-          exclude_handle: exclude,
-        },
-      )
-      .await?
-      .is_some()
-      {
+      let req = RefMatchReq {
+        ref_meta: &incoming.child,
+        child_meta: leaf_meta,
+        store,
+        ref_col_li: &incoming.fk.col_li,
+        fk_val_li: &old_val_li,
+        exclude_handle: exclude,
+      };
+      if ref_match(txn_guard, req).await?.is_some() {
         return Err(Box::new(
           PgDiag::new(
             SQLSTATE_FOREIGN_KEY_VIOLATION,
             format!(
               "update or delete on table \"{}\" violates foreign key constraint \"{}\" on table \"{}\"",
-              parent.name.as_str(),
-              incoming.fk.name.as_str(),
-              incoming.child.name.as_str()
+              parent.name.as_str(), incoming.fk.name.as_str(), incoming.child.name.as_str()
             ),
           )
           .with_table(parent.name.as_str())
@@ -394,105 +343,13 @@ pub(super) async fn apply_incoming_fk_li<B: KvStore + Clone + 'static>(
   Ok(())
 }
 
-/// Finds all rows in `leaf_store` whose `child_parent_col_li` match `old_val_li`.
-async fn find_matching_child_rows<B: KvStore + Clone + 'static>(
-  txn: &mut SqlTxn<B>,
-  child_parent_meta: &TableMeta,
-  leaf_meta: &TableMeta,
-  leaf_store: &TableStore,
-  child_parent_col_li: &[ColId],
-  old_val_li: &[OwnedDatum],
-) -> PgResult<Vec<(Handle, Vec<(ColId, OwnedDatum)>)>> {
-  let child_col_li = image::child_projection(child_parent_meta, leaf_meta, child_parent_col_li);
-  if child_col_li.len() != old_val_li.len() {
-    return Ok(Vec::new());
-  }
-  let leaf_full = leaf_store.full_projection();
-  let paired: Vec<(ColId, OwnedDatum)> = child_col_li
-    .iter()
-    .copied()
-    .zip(old_val_li.iter().cloned())
-    .collect();
-  let pk_li = target_pk_col_li(leaf_meta)?;
-  if pk_li.is_some_and(|pk| same_col_set(&child_col_li, pk))
-    && let Some(handle) = encode_pk_handle(leaf_meta, &paired)
-  {
-    let key = leaf_store.row_key(&handle);
-    let raw_opt = if txn.can_pipeline() {
-      txn.get(&key).await.map_err(store_error_diag)?
-    } else {
-      txn
-        .get_for_update_row(&key, LockStrength::Update, LockWait::Block)
-        .await
-        .map_err(store_error_diag)?
-    };
-    let Some(raw) = raw_opt else {
-      return Ok(Vec::new());
-    };
-    let val_li = leaf_store
-      .decode(&raw, &leaf_full, RowKeyAad::new(txn.keyspace_id(), &key))
-      .map_err(store_error_diag)?;
-    return Ok(vec![(handle, val_li)]);
-  }
-
-  if let Some(index) = fk_index_of(leaf_meta, &child_col_li) {
-    let spec = compile_index_spec(leaf_meta, index)?;
-    let Some(start) = fk_index_probe_key(leaf_meta, &spec, &child_col_li, old_val_li)? else {
-      return Ok(Vec::new());
-    };
-    let Some(stop) = prefix_end(&start) else {
-      return Ok(Vec::new());
-    };
-    let pair_li =
-      super::scan::scan_key_range_all(txn, leaf_meta.phys_table_id, &start, &stop).await?;
-    let mut handle_li = Vec::with_capacity(pair_li.len());
-    let mut seen: HashSet<Vec<u8>> = HashSet::with_capacity(pair_li.len());
-    for (key, value) in pair_li {
-      let decoded = spec
-        .decode(&IndexEntry { key, value })
-        .map_err(error_diag)?;
-      if seen.insert(decoded.handle.encode_handle()) {
-        handle_li.push(decoded.handle);
-      }
-    }
-    if handle_li.is_empty() {
-      return Ok(Vec::new());
-    }
-    let fetched_li = leaf_store
-      .batch_get(txn, &handle_li, &leaf_full)
-      .await
-      .map_err(store_error_diag)?;
-    let mut out = Vec::with_capacity(fetched_li.len());
-    for (handle, row_opt) in handle_li.into_iter().zip(fetched_li) {
-      if let Some(val_li) = row_opt {
-        out.push((handle, val_li));
-      }
-    }
-    return Ok(out);
-  }
-
-  let existing = super::scan::scan_table_all(txn, leaf_store, &leaf_full).await?;
-  let mut out = Vec::new();
-  for (raw_key, ref_row) in existing {
-    let matched = child_col_li.iter().zip(old_val_li).all(|(cid, expected)| {
-      let actual = col_value(&ref_row, *cid);
-      cmp_datum(&actual, expected) == Ordering::Equal
-    });
-    if matched {
-      let handle = leaf_store
-        .decode_row_handle(&raw_key)
-        .map_err(store_error_diag)?;
-      out.push((handle, ref_row));
-    }
-  }
-  Ok(out)
-}
-
+#[derive(Clone)]
 enum CascadeAssignSource {
   Static(OwnedDatum),
   DefaultExpr(String),
 }
 
+#[derive(Clone)]
 enum CascadeOpSpec {
   Delete,
   Update {
@@ -510,41 +367,39 @@ struct CascadeActionSpec {
   op: CascadeOpSpec,
 }
 
-struct CascadeSpecReq<'a, B: KvStore + Clone + 'static> {
-  bridge: &'a BridgeCtx<'a, B>,
-  child_meta: &'a TableMeta,
-  fk_col_li: &'a [ColId],
-  child_full: &'a [ColId],
-  child_pk: &'a [ColId],
-  out_ty: Vec<SqlType>,
-  matched_rows: Vec<DataRow>,
-  action: FkAction,
-  new_val_li: Option<&'a [OwnedDatum]>,
+fn eval_default_col<B: KvStore + Clone + 'static>(
+  routine_host: &mut Option<Option<EmbedRoutineHost<B>>>,
+  bridge: &BridgeCtx<'_, B>,
+  child_meta: &TableMeta,
+  col_id: ColId,
+  expr: &str,
+) -> PgResult<OwnedDatum> {
+  let host = routine_host.get_or_insert_with(|| bridge.routine_host());
+  let Some(r_host) = host.as_mut() else {
+    return Err(pg_error(
+      SQLSTATE_INTERNAL_ERROR,
+      "routine host unavailable to evaluate SET DEFAULT",
+    ));
+  };
+  let raw = r_host
+    .eval_row_expr(child_meta, expr, None, None)
+    .map_err(pl_diag_err)?;
+  match child_meta.column(col_id) {
+    Some(col) => coerce_for_column(col, raw),
+    None => Ok(raw),
+  }
 }
 
-fn build_cascade_action_spec<B: KvStore + Clone + 'static>(
-  req: CascadeSpecReq<'_, B>,
-) -> PgResult<CascadeActionSpec> {
-  let CascadeSpecReq {
-    bridge,
-    child_meta,
-    fk_col_li,
-    child_full,
-    child_pk,
-    out_ty,
-    matched_rows,
-    action,
-    new_val_li,
-  } = req;
+fn build_cascade_op_spec<B: KvStore + Clone + 'static>(
+  bridge: &BridgeCtx<'_, B>,
+  child_meta: &TableMeta,
+  fk_col_li: &[ColId],
+  child_full: &[ColId],
+  action: FkAction,
+  new_val_li: Option<&[OwnedDatum]>,
+) -> PgResult<CascadeOpSpec> {
   if action == FkAction::Cascade && new_val_li.is_none() {
-    return Ok(CascadeActionSpec {
-      child_meta: child_meta.clone(),
-      child_full: child_full.to_vec(),
-      child_pk: child_pk.to_vec(),
-      out_ty,
-      matched_rows,
-      op: CascadeOpSpec::Delete,
-    });
+    return Ok(CascadeOpSpec::Delete);
   }
   let mut assign_li = Vec::with_capacity(fk_col_li.len());
   let mut routine_host = None;
@@ -553,13 +408,12 @@ fn build_cascade_action_spec<B: KvStore + Clone + 'static>(
       continue;
     };
     let source = match action {
-      FkAction::Cascade => {
-        let val = new_val_li
-          .and_then(|vals| vals.get(idx))
+      FkAction::Cascade => CascadeAssignSource::Static(
+        new_val_li
+          .and_then(|v| v.get(idx))
           .cloned()
-          .unwrap_or(OwnedDatum::Null);
-        CascadeAssignSource::Static(val)
-      }
+          .unwrap_or(OwnedDatum::Null),
+      ),
       FkAction::SetNull => CascadeAssignSource::Static(OwnedDatum::Null),
       FkAction::SetDefault => {
         let col = child_meta.column(col_id).ok_or_else(|| {
@@ -573,22 +427,13 @@ fn build_cascade_action_spec<B: KvStore + Clone + 'static>(
           Some(OwnedDatum::Text(expr)) if is_nextval_expr(expr.as_str()) => {
             CascadeAssignSource::DefaultExpr(expr.to_string())
           }
-          Some(OwnedDatum::Text(expr)) => {
-            if routine_host.is_none() {
-              routine_host = bridge.routine_host();
-            }
-            let Some(host) = routine_host.as_mut() else {
-              return Err(pg_error(
-                SQLSTATE_INTERNAL_ERROR,
-                "routine host unavailable to evaluate SET DEFAULT",
-              ));
-            };
-            let raw = host
-              .eval_row_expr(child_meta, expr.as_str(), None, None)
-              .map_err(pl_diag_err)?;
-            let coerced = coerce_for_column(col, raw)?;
-            CascadeAssignSource::Static(coerced)
-          }
+          Some(OwnedDatum::Text(expr)) => CascadeAssignSource::Static(eval_default_col(
+            &mut routine_host,
+            bridge,
+            child_meta,
+            col_id,
+            expr.as_str(),
+          )?),
           Some(datum) => CascadeAssignSource::Static(coerce_for_column(col, datum.clone())?),
         }
       }
@@ -601,17 +446,88 @@ fn build_cascade_action_spec<B: KvStore + Clone + 'static>(
     };
     assign_li.push((slot, col_id, source));
   }
-  Ok(CascadeActionSpec {
-    child_meta: child_meta.clone(),
-    child_full: child_full.to_vec(),
-    child_pk: child_pk.to_vec(),
-    out_ty,
-    matched_rows,
-    op: CascadeOpSpec::Update {
-      target_col_li: fk_col_li.to_vec(),
-      assign_li,
-    },
+  Ok(CascadeOpSpec::Update {
+    target_col_li: fk_col_li.to_vec(),
+    assign_li,
   })
+}
+
+type UpdateSpec<'a> = (&'a TableMeta, &'a [ColId], &'a [ColId], &'a [ColId]);
+
+struct CascadeHostCfg<'a> {
+  table: &'a TableMeta,
+  handle: ColId,
+  kind: HostKind,
+  target_col_li: Vec<ColId>,
+  row_id_li: Vec<i64>,
+}
+
+fn cascade_host<'a, B: KvStore + Clone + 'static>(
+  bridge: &'a BridgeCtx<'a, B>,
+  spec: CascadeHostCfg<'_>,
+  cascade_state: Rc<RefCell<CascadeState>>,
+) -> PgResult<EmbedDmlHost<'a, B>> {
+  let store = TableStore::new(spec.table.clone(), spec.handle).map_err(store_error_diag)?;
+  let cfg = HostCfg {
+    table: spec.table.clone(),
+    store,
+    kind: spec.kind,
+    target_col_li: spec.target_col_li,
+    conflict_update_col_li: Vec::new(),
+    row_id_li: spec.row_id_li,
+    defer_autoid: false,
+  };
+  Ok(EmbedDmlHost::new_with_cascade(bridge, cfg, cascade_state))
+}
+
+async fn run_cascade_update_batch<B: KvStore + Clone + 'static>(
+  bridge: &BridgeCtx<'_, B>,
+  target: UpdateSpec<'_>,
+  out_ty: Vec<SqlType>,
+  rows: Vec<DataRow>,
+  set_li: Vec<(usize, ScalarExpr)>,
+  cascade_state: Rc<RefCell<CascadeState>>,
+) -> PgResult<()> {
+  let (child_meta, child_full, child_pk, target_col_li) = target;
+  let handle = handle_col(child_meta);
+  let row_id_li = if child_pk.is_empty()
+    && bridge
+      .engine
+      .tier2
+      .is_partitioned(child_meta.org_id, child_meta.db_id, child_meta.table_id)
+  {
+    reserve_row_id_li(bridge, child_meta, rows.len()).await?
+  } else {
+    Vec::new()
+  };
+  let mut host = cascade_host(
+    bridge,
+    CascadeHostCfg {
+      table: child_meta,
+      handle,
+      kind: HostKind::Update,
+      target_col_li: target_col_li.to_vec(),
+      row_id_li,
+    },
+    cascade_state,
+  )?;
+  let cfg = UpdateCfg {
+    projection: child_full.to_vec(),
+    pk_col_li: child_pk.to_vec(),
+    out_ty: Vec::new(),
+    where_pred: None,
+  };
+  let exec_store = TableStore::new(child_meta.clone(), handle).map_err(store_error_diag)?;
+  let mut exec = UpdateExec::new(
+    exec_store,
+    Rc::clone(&bridge.txn),
+    values_exec(out_ty, rows),
+    cfg,
+  )
+  .map_err(exec_diag)?
+  .with_assignment_li(set_li);
+  let _ = pull_exec(&mut exec, &mut host, &mut exec_context(bridge, None)).await?;
+  Ok(())
 }
 
 async fn run_cascade_action<B: KvStore + Clone + 'static>(
@@ -630,37 +546,38 @@ async fn run_cascade_action<B: KvStore + Clone + 'static>(
   let handle = handle_col(&child_meta);
   match op {
     CascadeOpSpec::Delete => {
-      let host_store = TableStore::new(child_meta.clone(), handle).map_err(store_error_diag)?;
-      let mut host = EmbedDmlHost::new_with_cascade(
+      let mut host = cascade_host(
         bridge,
-        HostCfg {
-          table: child_meta.clone(),
-          store: host_store,
+        CascadeHostCfg {
+          table: &child_meta,
+          handle,
           kind: HostKind::Delete,
           target_col_li: Vec::new(),
-          conflict_update_col_li: Vec::new(),
           row_id_li: Vec::new(),
-          defer_autoid: false,
         },
         cascade_state,
-      );
+      )?;
       let cfg = DeleteCfg {
         projection: child_full,
         pk_col_li: child_pk,
         out_ty: Vec::new(),
         where_pred: None,
       };
-      let input: Box<PhysExec<B>> = values_exec(out_ty, matched_rows);
       let exec_store = TableStore::new(child_meta, handle).map_err(store_error_diag)?;
-      let mut exec = DeleteExec::new(exec_store, Rc::clone(&bridge.txn), input, cfg);
-      let mut exec_ctx = exec_context(bridge, None);
-      let _ = pull_exec(&mut exec, &mut host, &mut exec_ctx).await?;
+      let mut exec = DeleteExec::new(
+        exec_store,
+        Rc::clone(&bridge.txn),
+        values_exec(out_ty, matched_rows),
+        cfg,
+      );
+      let _ = pull_exec(&mut exec, &mut host, &mut exec_context(bridge, None)).await?;
       Ok(())
     }
     CascadeOpSpec::Update {
       target_col_li,
       assign_li,
     } => {
+      let target: UpdateSpec<'_> = (&child_meta, &child_full, &child_pk, &target_col_li);
       let static_li: Option<Vec<(usize, ScalarExpr)>> = assign_li
         .iter()
         .map(|(slot, _, src)| match src {
@@ -669,53 +586,17 @@ async fn run_cascade_action<B: KvStore + Clone + 'static>(
         })
         .collect();
       if let Some(set_li) = static_li {
-        let row_id_li = if child_pk.is_empty()
-          && bridge.engine.tier2.is_partitioned(
-            child_meta.org_id,
-            child_meta.db_id,
-            child_meta.table_id,
-          ) {
-          reserve_row_id_li(bridge, &child_meta, matched_rows.len()).await?
-        } else {
-          Vec::new()
-        };
-        let host_store = TableStore::new(child_meta.clone(), handle).map_err(store_error_diag)?;
-        let mut host = EmbedDmlHost::new_with_cascade(
+        return run_cascade_update_batch(
           bridge,
-          HostCfg {
-            table: child_meta.clone(),
-            store: host_store,
-            kind: HostKind::Update,
-            target_col_li,
-            conflict_update_col_li: Vec::new(),
-            row_id_li,
-            defer_autoid: false,
-          },
+          target,
+          out_ty,
+          matched_rows,
+          set_li,
           cascade_state,
-        );
-        let cfg = UpdateCfg {
-          projection: child_full,
-          pk_col_li: child_pk,
-          out_ty: Vec::new(),
-          where_pred: None,
-        };
-        let input: Box<PhysExec<B>> = values_exec(out_ty, matched_rows);
-        let exec_store = TableStore::new(child_meta, handle).map_err(store_error_diag)?;
-        let mut exec = UpdateExec::new(exec_store, Rc::clone(&bridge.txn), input, cfg)
-          .map_err(exec_diag)?
-          .with_assignment_li(set_li);
-        let mut exec_ctx = exec_context(bridge, None);
-        let _ = pull_exec(&mut exec, &mut host, &mut exec_ctx).await?;
-        return Ok(());
+        )
+        .await;
       }
-
-      // Per-row evaluation when SET DEFAULT includes `nextval(...)`.
-      let mut routine_host = bridge.routine_host();
-      let is_part = bridge.engine.tier2.is_partitioned(
-        child_meta.org_id,
-        child_meta.db_id,
-        child_meta.table_id,
-      );
+      let mut routine_host = None;
       for row in matched_rows {
         let mut set_li = Vec::with_capacity(assign_li.len());
         for (slot, col_id, src) in &assign_li {
@@ -723,56 +604,26 @@ async fn run_cascade_action<B: KvStore + Clone + 'static>(
             CascadeAssignSource::Static(val) => val.clone(),
             CascadeAssignSource::DefaultExpr(expr) => {
               super::default::prefetch_default_nextval_li(bridge, expr.as_str()).await?;
-              let Some(r_host) = routine_host.as_mut() else {
-                return Err(pg_error(
-                  SQLSTATE_INTERNAL_ERROR,
-                  "routine host unavailable to evaluate SET DEFAULT",
-                ));
-              };
-              let raw = r_host
-                .eval_row_expr(&child_meta, expr.as_str(), None, None)
-                .map_err(pl_diag_err)?;
-              match child_meta.column(*col_id) {
-                Some(col) => coerce_for_column(col, raw)?,
-                None => raw,
-              }
+              eval_default_col(
+                &mut routine_host,
+                bridge,
+                &child_meta,
+                *col_id,
+                expr.as_str(),
+              )?
             }
           };
           set_li.push((*slot, ScalarExpr::Const(val)));
         }
-        let row_id_li = if child_pk.is_empty() && is_part {
-          reserve_row_id_li(bridge, &child_meta, 1).await?
-        } else {
-          Vec::new()
-        };
-        let host_store = TableStore::new(child_meta.clone(), handle).map_err(store_error_diag)?;
-        let mut host = EmbedDmlHost::new_with_cascade(
+        run_cascade_update_batch(
           bridge,
-          HostCfg {
-            table: child_meta.clone(),
-            store: host_store,
-            kind: HostKind::Update,
-            target_col_li: target_col_li.clone(),
-            conflict_update_col_li: Vec::new(),
-            row_id_li,
-            defer_autoid: false,
-          },
+          target,
+          out_ty.clone(),
+          vec![row],
+          set_li,
           Rc::clone(&cascade_state),
-        );
-        let cfg = UpdateCfg {
-          projection: child_full.clone(),
-          pk_col_li: child_pk.clone(),
-          out_ty: Vec::new(),
-          where_pred: None,
-        };
-        let input: Box<PhysExec<B>> =
-          Box::new(PhysExec::Values(ValuesExec::new(out_ty.clone(), vec![row])));
-        let exec_store = TableStore::new(child_meta.clone(), handle).map_err(store_error_diag)?;
-        let mut exec = UpdateExec::new(exec_store, Rc::clone(&bridge.txn), input, cfg)
-          .map_err(exec_diag)?
-          .with_assignment_li(set_li);
-        let mut exec_ctx = exec_context(bridge, None);
-        let _ = pull_exec(&mut exec, &mut host, &mut exec_ctx).await?;
+        )
+        .await?;
       }
       Ok(())
     }

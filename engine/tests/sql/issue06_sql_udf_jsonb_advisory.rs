@@ -83,7 +83,13 @@ fn language_sql_scalar_and_set_returning_functions() -> TestResult {
     )
     .await?;
     assert_eq!(cell(&out, 0, 0), "0");
-    assert!(run(&mut session, "SELECT sum_two(1, 2)").await.is_err());
+    let err = run(&mut session, "SELECT sum_two(1, 2)")
+      .await
+      .expect_err("dropped function must fail");
+    assert!(
+      err.to_string().contains("(42883)"),
+      "expected SQLSTATE 42883 for dropped sum_two, got: {err}"
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -326,7 +332,7 @@ fn advisory_concurrent_wakeup_autocommit_xact_unlock_all_and_null() -> TestResul
     .await
     {
       Either::Left(res) => res?,
-      Either::Right(()) => unreachable!(),
+      Either::Right(()) => panic!("timer branch pends forever and cannot finish first"),
     };
     assert!(unlocked.get());
     assert_eq!(wait_out.row_li[0][0], None);
@@ -642,9 +648,21 @@ fn language_sql_expr_srf_overload_drop_extended_and_meta() -> TestResult {
     );
 
     // Ambiguous DROP FUNCTION without signature fails; DROP FUNCTION bump(int) removes one overload.
-    assert!(exec_simple_one(&mut session, "DROP FUNCTION bump").await.is_err());
+    let err = exec_simple_one(&mut session, "DROP FUNCTION bump")
+      .await
+      .expect_err("ambiguous DROP FUNCTION bump must fail");
+    assert!(
+      err.to_string().contains("(42725)"),
+      "expected SQLSTATE 42725 for ambiguous DROP FUNCTION, got: {err}"
+    );
     exec_simple_one(&mut session, "DROP FUNCTION bump(int)").await?;
-    assert!(exec_simple_one(&mut session, "SELECT bump(1)").await.is_err());
+    let err = exec_simple_one(&mut session, "SELECT bump(1)")
+      .await
+      .expect_err("dropped bump(int) overload must fail");
+    assert!(
+      err.to_string().contains("(42883)"),
+      "expected SQLSTATE 42883 for dropped bump(int), got: {err}"
+    );
     let out = exec_simple_one(&mut session, "SELECT bump(2, 3)").await?;
     assert_eq!(
       String::from_utf8_lossy(out.row_li[0][0].as_deref().unwrap_or(&[])),

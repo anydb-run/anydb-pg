@@ -3,7 +3,7 @@
 use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SqlArray, TimeoutCeiling};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_sysview::{
-  PROC_LI, PgRoleMeta, SessionAuth, SnapshotSource, SysContext, SysFuncEval, proc_by_name,
+  Error, PROC_LI, PgRoleMeta, SessionAuth, SnapshotSource, SysContext, SysFuncEval, proc_by_name,
   proc_by_oid,
 };
 use anydb_plan::SchemaSnapshot;
@@ -157,7 +157,13 @@ fn namespace_resolution_folds_only_unquoted_identifiers() {
       .expect("quoted"),
     11
   );
-  assert!(provider.resolve_namespace_id("\"PG_CATALOG\"").is_err());
+  let err = provider
+    .resolve_namespace_id("\"PG_CATALOG\"")
+    .expect_err("case-sensitive quoted uppercase PG_CATALOG must not match");
+  assert!(
+    matches!(err, Error::NotFound(_)),
+    "expected NotFound, got {err:?}"
+  );
   let public = provider.resolve_namespace_id("public").expect("public");
   assert_eq!(
     provider
@@ -171,7 +177,13 @@ fn namespace_resolution_folds_only_unquoted_identifiers() {
       .expect("quoted public"),
     public
   );
-  assert!(provider.resolve_namespace_id("\"PUBLIC\"").is_err());
+  let err = provider
+    .resolve_namespace_id("\"PUBLIC\"")
+    .expect_err("case-sensitive quoted uppercase PUBLIC must not match");
+  assert!(
+    matches!(err, Error::NotFound(_)),
+    "expected NotFound, got {err:?}"
+  );
 }
 
 #[test]

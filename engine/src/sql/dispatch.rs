@@ -158,7 +158,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           Stmt::Set(_) => return pinned(|| self.exec_set(text, budget)).await,
           Stmt::Reset(_) => return self.exec_reset(text),
           Stmt::Show(_) => {
-            let value = if self.txn.read_only
+            let value = if self.txn.force_read_only
+              || self.txn.read_only
               || (self.txn.state == TransactionStatus::Idle && self.default_transaction_read_only())
             {
               "on"
@@ -280,8 +281,14 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
                 self.guc.savepoint_li.clear();
                 self.txn.pending_routine_li.clear();
                 self.txn.routine_savepoint_li.clear();
-                self.txn.read_only = false;
+                self.txn.read_only = self.txn.force_read_only;
                 self.txn.explicit = false;
+                if self.txn.force_read_only {
+                  self.guc.map.insert(
+                    String::from("default_transaction_read_only"),
+                    String::from("on"),
+                  );
+                }
                 self
                   .engine
                   .tier2
@@ -326,11 +333,18 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
               TransactionKind::Begin | TransactionKind::Start
             ) =>
           {
+            let requested_ro = transaction_mode_read_only(&parsed.arena, txn_stmt.mode_li);
+            if self.txn.force_read_only && requested_ro == Some(false) {
+              return Err(pg_error(
+                anydb_pg_err::SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+                "cannot start READ WRITE transaction in a forced read-only session",
+              ));
+            }
             let starting_txn = self.txn.shared.is_none();
             let res = pinned(|| self.exec_begin(text, budget)).await;
             if res.is_ok() && starting_txn {
-              let read_only = transaction_mode_read_only(&parsed.arena, txn_stmt.mode_li)
-                .unwrap_or_else(|| self.default_transaction_read_only());
+              let read_only = self.txn.force_read_only
+                || requested_ro.unwrap_or_else(|| self.default_transaction_read_only());
               self.txn.read_only = read_only;
             }
             return res;
@@ -354,20 +368,26 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             return res;
           }
           Stmt::Declare(_) => return pinned(|| self.exec_declare(text, budget, abort)).await,
-          Stmt::Fetch(fetch) => return self.exec_fetch(text, fetch.move_only),
+          Stmt::Fetch(fetch) => {
+            return pinned(|| self.exec_fetch(text, fetch.move_only, budget, abort)).await;
+          }
           Stmt::Close(_) => return self.exec_close(text),
           _ => {}
         }
 
         if is_tier2_stmt(parsed, stmt_id, text) {
           match pinned(|| {
-            self.exec_tier2(Tier2ExecReq {
-              text,
-              budget,
-              abort,
-              param_li: &param_li,
-              result_fmt_li,
-            })
+            self.exec_tier2_parsed(
+              parsed,
+              stmt_id,
+              Tier2ExecReq {
+                text,
+                budget,
+                abort,
+                param_li: &param_li,
+                result_fmt_li,
+              },
+            )
           })
           .await
           {

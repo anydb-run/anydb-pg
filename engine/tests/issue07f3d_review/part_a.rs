@@ -278,37 +278,31 @@ fn revoke_connect_and_default_role_scope() -> TestResult {
     )
     .await?;
     // A freshly created role has no database boundary and no grant yet.
-    assert!(
-      login(&f.auth, "review", "revoke_user", "revoke_db")
-        .await
-        .is_err()
-    );
-    assert!(
-      login(&f.auth, "review", "revoke_user", "main_db")
-        .await
-        .is_err()
-    );
+    let err = login(&f.auth, "review", "revoke_user", "revoke_db")
+      .await
+      .expect_err("role without grant must fail login");
+    assert!(err.contains("InvalidCredential"), "unexpected error: {err}");
+    let err = login(&f.auth, "review", "revoke_user", "main_db")
+      .await
+      .expect_err("role without grant must fail main_db login");
+    assert!(err.contains("InvalidCredential"), "unexpected error: {err}");
     exec_all(
       &mut f.admin,
       "GRANT CONNECT ON DATABASE revoke_db TO revoke_user;",
     )
     .await?;
-    assert!(
-      login(&f.auth, "review", "revoke_user", "revoke_db")
-        .await
-        .is_ok()
-    );
+    let granted = login(&f.auth, "review", "revoke_user", "revoke_db").await?;
+    assert_eq!(granted.principal_name.as_str(), "revoke_user");
+    assert_eq!(granted.db_name.as_str(), "revoke_db");
     exec_all(
       &mut f.admin,
       "REVOKE CONNECT ON DATABASE revoke_db FROM revoke_user;",
     )
     .await?;
-    assert!(
-      login(&f.auth, "review", "revoke_user", "revoke_db")
-        .await
-        .is_err(),
-      "REVOKE CONNECT must actually remove access"
-    );
+    let err = login(&f.auth, "review", "revoke_user", "revoke_db")
+      .await
+      .expect_err("REVOKE CONNECT must actually remove access");
+    assert!(err.contains("InvalidCredential"), "unexpected error: {err}");
     Ok::<(), String>(())
   })?;
   Ok(())
@@ -330,70 +324,51 @@ fn database_scoped_role_needs_explicit_access_and_revoke_is_scoped() -> TestResu
     .await?;
     // A newly created database-scoped role has no direct database boundary, so
     // neither a control database nor an unrelated one may be opened.
-    assert!(
-      login(&f.auth, "review", "scoped_user", "main_db")
-        .await
-        .is_err(),
-      "a fresh database-scoped role must not enter the control database"
-    );
-    assert!(
-      login(&f.auth, "review", "scoped_user", "db_a")
-        .await
-        .is_err(),
-      "a fresh database-scoped role must not enter an unrelated database"
-    );
+    let err = login(&f.auth, "review", "scoped_user", "main_db")
+      .await
+      .expect_err("a fresh database-scoped role must not enter the control database");
+    assert!(err.contains("InvalidCredential"), "unexpected error: {err}");
+    let err = login(&f.auth, "review", "scoped_user", "db_a")
+      .await
+      .expect_err("a fresh database-scoped role must not enter an unrelated database");
+    assert!(err.contains("InvalidCredential"), "unexpected error: {err}");
     // Ownership is an independent access path.
     exec_all(&mut f.admin, "CREATE DATABASE owner_db OWNER scoped_user;").await?;
-    assert!(
-      login(&f.auth, "review", "scoped_user", "owner_db")
-        .await
-        .is_ok(),
-      "owning a database must grant access"
-    );
+    let owned = login(&f.auth, "review", "scoped_user", "owner_db").await?;
+    assert_eq!(owned.principal_name.as_str(), "scoped_user");
+    assert_eq!(owned.db_name.as_str(), "owner_db");
     exec_all(
       &mut f.admin,
       "GRANT CONNECT ON DATABASE db_a TO scoped_user;",
     )
     .await?;
-    assert!(
-      login(&f.auth, "review", "scoped_user", "db_a")
-        .await
-        .is_ok()
-    );
+    let db_a_id = login(&f.auth, "review", "scoped_user", "db_a").await?;
+    assert_eq!(db_a_id.db_name.as_str(), "db_a");
     // A second grant moves the single stored boundary to db_b.
     exec_all(
       &mut f.admin,
       "GRANT CONNECT ON DATABASE db_b TO scoped_user;",
     )
     .await?;
-    assert!(
-      login(&f.auth, "review", "scoped_user", "db_b")
-        .await
-        .is_ok()
-    );
+    let db_b_id = login(&f.auth, "review", "scoped_user", "db_b").await?;
+    assert_eq!(db_b_id.db_name.as_str(), "db_b");
     // Revoking db_a must not clear the live db_b boundary.
     exec_all(
       &mut f.admin,
       "REVOKE CONNECT ON DATABASE db_a FROM scoped_user;",
     )
     .await?;
-    assert!(
-      login(&f.auth, "review", "scoped_user", "db_b")
-        .await
-        .is_ok(),
-      "revoking db_a must not wipe the db_b boundary"
-    );
+    let db_b_after = login(&f.auth, "review", "scoped_user", "db_b").await?;
+    assert_eq!(db_b_after.db_name.as_str(), "db_b");
     exec_all(
       &mut f.admin,
       "REVOKE CONNECT ON DATABASE db_b FROM scoped_user;",
     )
     .await?;
-    assert!(
-      login(&f.auth, "review", "scoped_user", "db_b")
-        .await
-        .is_err(),
-      "revoking the held database must remove access"
-    );
+    let err = login(&f.auth, "review", "scoped_user", "db_b")
+      .await
+      .expect_err("revoking the held database must remove access");
+    assert!(err.contains("InvalidCredential"), "unexpected error: {err}");
     Ok::<(), String>(())
   })?;
   Ok(())

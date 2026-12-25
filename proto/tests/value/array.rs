@@ -11,8 +11,14 @@ use super::common::numeric;
 fn mismatched_array_element_type_is_rejected() {
   let value_li = [Datum::Int8(1)];
   let mut out = Vec::new();
-  assert!(encode_array_text(SqlType::Int4, &value_li, &mut out).is_err());
-  assert!(encode_array_binary(SqlType::Int4, &value_li, &mut out).is_err());
+  assert!(matches!(
+    encode_array_text(SqlType::Int4, &value_li, &mut out),
+    Err(ProtoError::BadValue("array"))
+  ));
+  assert!(matches!(
+    encode_array_binary(SqlType::Int4, &value_li, &mut out),
+    Err(ProtoError::BadValue("array"))
+  ));
 }
 
 #[test]

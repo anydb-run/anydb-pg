@@ -6,6 +6,7 @@ use anydb_spi_kv::KvStore;
 use super::{
   context::{DdlCtx, node_list_part_li, resolve_create_schema},
   extension::record_c_func_meta_scope,
+  extension_drop::{live_c_func_id_in_txn, put_c_func_in_txn},
   parse_util::{column_type, node_list_name},
   prelude::*,
   routine::{expr_unquoted_text, require_schema_create, require_schema_owner},
@@ -15,6 +16,7 @@ use crate::engine::OrgId;
 pub(super) async fn exec_create_c_function<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   def: &FunctionDef,
+  txn: Option<&SharedTxn<B>>,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
 ) -> PgResult<Option<String>> {
   let DdlCtx {
@@ -61,16 +63,18 @@ pub(super) async fn exec_create_c_function<B: KvStore + Clone + 'static>(
   let live_object_id = if local_exists {
     None
   } else {
-    catalog_store::live_c_func_id(
-      &engine.catalog.kv,
-      OrgId::new(auth.tenant_id.get()),
-      DatabaseId::new(auth.db_id.get()),
-      schema_id,
+    live_c_func_id_in_txn(
+      engine,
+      txn,
+      (
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        schema_id,
+      ),
       &sql_name,
       budget,
     )
-    .await
-    .map_err(store_diag)?
+    .await?
   };
   if !replace && (local_exists || live_object_id.is_some()) {
     return Err(pg_error(
@@ -174,8 +178,9 @@ pub(super) async fn exec_create_c_function<B: KvStore + Clone + 'static>(
       true,
     )?;
   }
-  if let Err(err) = catalog_store::persist_c_func_row(
-    &engine.catalog.kv,
+  if let Err(err) = put_c_func_in_txn(
+    engine,
+    txn,
     catalog_store::MetaKey {
       org_id: OrgId::new(auth.tenant_id.get()),
       db_id: DatabaseId::new(auth.db_id.get()),
@@ -186,7 +191,6 @@ pub(super) async fn exec_create_c_function<B: KvStore + Clone + 'static>(
     budget,
   )
   .await
-  .map_err(store_diag)
   {
     // The loaded handler has no durable row now, so undo both in-memory
     // mutations before reporting the persistence failure.
@@ -219,7 +223,7 @@ pub(super) async fn exec_create_c_function<B: KvStore + Clone + 'static>(
     &persisted.name,
     schema_id,
     object_id,
-  );
+  )?;
   if let Some(state_rc) = plugin_txn {
     let mut state = state_rc.borrow_mut();
     state.push(DbUndoOp::CFuncLoaded {

@@ -1,7 +1,7 @@
 //! ParsedType root encapsulation and error-path tests (r17p14).
 
 use anydb_base::SqlType;
-use anydb_pg_parser::{Node, ParseOpt, parse_type, parse_type_with};
+use anydb_pg_parser::{ErrorKind, Node, ParseOpt, parse_type, parse_type_with};
 
 fn name_parts(src: &str) -> (Vec<String>, u16, usize, Option<SqlType>) {
   let parsed = parse_type(src).expect("valid type");
@@ -44,11 +44,14 @@ fn parsed_type_preserves_ordinary_qualified_array_and_typmod() {
 
 #[test]
 fn parsed_type_rejects_trailing_and_deep_nesting_then_recovers() {
-  assert!(parse_type("int4 extra").is_err());
-  assert!(parse_type("varchar(10),").is_err());
+  let err = parse_type("int4 extra").expect_err("expected trailing token Syntax error");
+  assert_eq!(err.kind, ErrorKind::Syntax);
+  let err = parse_type("varchar(10),").expect_err("expected trailing comma Syntax error");
+  assert_eq!(err.kind, ErrorKind::Syntax);
   let deep = format!("numeric({})", "(".repeat(64) + "1" + &")".repeat(64));
   let opt = ParseOpt { max_depth: 8 };
-  assert!(parse_type_with(&deep, opt).is_err());
+  let err = parse_type_with(&deep, opt).expect_err("expected depth Limit error");
+  assert_eq!(err.kind, ErrorKind::Limit);
   assert_eq!(
     name_parts("bigint"),
     (vec!["bigint".to_owned()], 0, 0, Some(SqlType::Int8))

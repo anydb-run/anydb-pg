@@ -150,7 +150,7 @@ impl<S: AsyncReadRent + AsyncWriteRentVec + ManagedFrameRead> PgStream<S> {
       SegmentWrite::Overflow(need) => {
         match self.tail_mut(need, |buf| encode_into_segment(buf, message, max, true))?? {
           SegmentWrite::Done(auth_ok) => auth_ok,
-          SegmentWrite::Overflow(_) => unreachable!("reserved segment must fit exact frame length"),
+          SegmentWrite::Overflow(actual) => return Err(Error::FrameTooLarge(actual, max)),
         }
       }
     };

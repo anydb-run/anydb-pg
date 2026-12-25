@@ -12,10 +12,10 @@ use core::{
 };
 use std::rc::Rc;
 
-use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget, Tso};
+use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget, Tso, hlc_to_tso_u64};
 use anydb_catalog::{
-  CATALOG_SCAN_PAGE_ROW_MAX, Catalog, MetaKind, MetaObject, MetaStream, TableMeta, hlc_to_tso_u64,
-  is_cas_conflict, parse_meta_object_key, parse_obj_key, repl_slot_prefix, scan_range_page,
+  CATALOG_SCAN_PAGE_ROW_MAX, Catalog, MetaKind, MetaObject, MetaStream, TableMeta, is_cas_conflict,
+  parse_meta_object_key, parse_obj_key, repl_slot_prefix, scan_range_page,
 };
 use anydb_cdc::{CdcChange, PipelineCfg};
 use anydb_ddl::SafePointSet;
@@ -312,7 +312,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> EmbedReplBackend<
 
   /// Applies catalog publication and table descriptor changes in stream order.
   fn observe_catalog_event(&self, event: &CdcChange) {
-    let value = event.value.as_deref().unwrap_or(&[]);
+    let value = event.value().unwrap_or(&[]);
     if let Some((org, db, schema_id, _)) = parse_obj_key(&event.key)
       && org == self.org_id
       && db == self.db_id
@@ -336,7 +336,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> EmbedReplBackend<
     if org != self.org_id || db != self.db_id {
       return;
     }
-    match event.op {
+    match event.op() {
       ChangeOp::Delete => {
         if let Ok(pg_oid) = u32::try_from(object_id) {
           self.pub_state.borrow_mut().remove_pub(pg_oid);
@@ -409,7 +409,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> EmbedReplBackend<
   /// identity transitions. Schema-diff events only carry the logical table id
   /// and fall back to the live directory snapshot.
   fn meta_table_event(&self, event: &CdcChange) -> Option<(u64, TableMeta)> {
-    let value = event.value.as_deref().unwrap_or(&[]);
+    let value = event.value().unwrap_or(&[]);
     if let Some((org_id, db_id, _, table_id)) = parse_obj_key(&event.key)
       && org_id == self.org_id
       && db_id == self.db_id

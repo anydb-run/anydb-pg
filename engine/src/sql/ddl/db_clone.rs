@@ -3,8 +3,8 @@
 use std::time::Instant;
 
 use anydb_autoid::{AutoIdKey, AutoIdKind};
-use anydb_base::{DatabaseId, IndexId, OrgId, TableId};
-use anydb_catalog::{autoid_key, tso_to_hlc_u64};
+use anydb_base::{DatabaseId, IndexId, OrgId, TableId, tso_to_hlc_u64};
+use anydb_catalog::autoid_key;
 use anydb_spi_kv::KvStore;
 use anydb_spi_type::{DatabaseId as AnydbSpiTypeDatabaseId, PrincipalId};
 use ihash::{HashMap, HashMapExt};
@@ -19,7 +19,7 @@ use super::{
 use crate::{
   engine,
   engine::{PgRoleRecord, SequenceEntry, auto_id_key_for_column, normalize_db_name},
-  sql::{dml_host::scan::scan_table_all, exec_bridge::row_handle_for_insert},
+  sql::{dml_host::scan::TablePageCursor, exec_bridge::row_handle_for_insert},
   tier2::copy_acl,
 };
 
@@ -34,57 +34,84 @@ pub(super) async fn clone_database_from_template<B: KvStore + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let org_id = engine::OrgId::new(auth.tenant_id.get());
+  let Some(dst_principal_id) = PrincipalId::new(dst_owner_role_id.get()) else {
+    return Err(pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "destination database owner role id must be non-zero",
+    ));
+  };
   let dst_auth = SessionIdentity {
     db_id: AnydbSpiTypeDatabaseId::new(dst_db_id.get()),
-    principal_id: PrincipalId::new(dst_owner_role_id.get()).unwrap_or(auth.principal_id),
+    principal_id: dst_principal_id,
     ..auth.clone()
   };
 
-  // Both scopes must be resident before the clone steps read or register
-  // routines and extensions. A non-drop invalidation keeps the resident view
-  // readable for the rest of the clone, so no mid-step reload is needed.
-  engine
-    .ensure_db_loaded(org_id, dst_db_id, budget)
-    .await
-    .map_err(engine_diag)?;
-  engine
-    .ensure_db_loaded(org_id, src_db_id, budget)
-    .await
-    .map_err(engine_diag)?;
+  let res: PgResult<()> = async {
+    // Both scopes must be resident before the clone steps read or register
+    // routines and extensions. A non-drop invalidation keeps the resident view
+    // readable for the rest of the clone, so no mid-step reload is needed.
+    engine
+      .ensure_db_loaded(org_id, dst_db_id, budget)
+      .await
+      .map_err(engine_diag)?;
+    engine
+      .ensure_db_loaded(org_id, src_db_id, budget)
+      .await
+      .map_err(engine_diag)?;
 
-  clone_schema_li(engine, org_id, src_db_id, dst_db_id, budget).await?;
-  let enum_map = clone_enum_li(engine, org_id, src_db_id, dst_db_id, budget).await?;
-  let table_map = clone_table_li(
-    engine,
-    CloneScope {
+    clone_schema_li(engine, org_id, src_db_id, dst_db_id, budget).await?;
+    let enum_map = clone_enum_li(engine, org_id, src_db_id, dst_db_id, budget).await?;
+    let table_map = clone_table_li(
+      engine,
+      CloneScope {
+        org_id,
+        src_db_id,
+        dst_db_id,
+      },
+      &enum_map,
+      budget,
+    )
+    .await?;
+    // Sequences are cloned after tables so their persisted ownership can be
+    // remapped onto the cloned table identifiers.
+    let seq_map =
+      clone_sequence_li(engine, org_id, src_db_id, dst_db_id, &table_map, budget).await?;
+    let view_map = clone_view_li(engine, org_id, src_db_id, dst_db_id, &table_map, budget).await?;
+    clone_extension_li(engine, &dst_auth, org_id, src_db_id, budget).await?;
+    clone_routine_li(engine, &dst_auth, org_id, src_db_id, dst_db_id, budget).await?;
+    clone_acl_state(
+      engine,
       org_id,
       src_db_id,
       dst_db_id,
-    },
-    &enum_map,
-    budget,
-  )
-  .await?;
-  // Sequences are cloned after tables so their persisted ownership can be
-  // remapped onto the cloned table identifiers.
-  let seq_map = clone_sequence_li(engine, org_id, src_db_id, dst_db_id, &table_map, budget).await?;
-  let view_map = clone_view_li(engine, org_id, src_db_id, dst_db_id, &table_map, budget).await?;
-  clone_extension_li(engine, &dst_auth, org_id, src_db_id, budget).await?;
-  clone_routine_li(engine, &dst_auth, org_id, src_db_id, dst_db_id, budget).await?;
-  clone_acl_state(
-    engine,
-    org_id,
-    src_db_id,
-    dst_db_id,
-    CloneIdMap {
-      table: &table_map,
-      enum_oid: &enum_map,
-      seq_oid: &seq_map,
-      view_id: &view_map,
-    },
-    budget,
-  )
-  .await?;
+      CloneIdMap {
+        table: &table_map,
+        enum_oid: &enum_map,
+        seq_oid: &seq_map,
+        view_id: &view_map,
+      },
+      budget,
+    )
+    .await?;
+    Ok(())
+  }
+  .await;
+
+  if let Err(err) = res {
+    if let Err(clean_err) =
+      super::database_role::drop_database_by_id(engine, auth, dst_db_id, budget).await
+    {
+      log::warn!(
+        "anydb: failed to clean up partially cloned database {} of org {}: {} ({})",
+        dst_db_id.get(),
+        org_id.get(),
+        clean_err.message,
+        clean_err.sqlstate
+      );
+    }
+    return Err(err);
+  }
+
   engine.bump_catalog_epoch(org_id, dst_db_id, None);
   engine.invalidate_org_cache(org_id);
   Ok(())
@@ -369,8 +396,6 @@ async fn clone_table_li<B: KvStore + Clone + 'static>(
     .map(|(name, embed)| (name.to_owned(), embed.clone()))
     .collect();
   let mut id_map = HashMap::with_capacity(table_li.len());
-  let cfg = SqlTxnCfg::new().with_budget(budget);
-  let mut txn = open_ephemeral_txn(engine, org_id, dst_db_id, cfg).await?;
   for (table_name, embed) in table_li {
     let mut column_li = embed.meta.column_li.clone();
     for column in &mut column_li {
@@ -415,7 +440,7 @@ async fn clone_table_li<B: KvStore + Clone + 'static>(
       .map_err(engine_diag)?;
     id_map.insert(embed.meta.table_id, dst_meta.table_id);
 
-    copy_table_rows(engine, &mut txn, &embed.meta, &dst_meta, budget).await?;
+    copy_table_rows(engine, scope, &embed.meta, &dst_meta, budget).await?;
 
     if let Some(col_id) = embed.identity_col {
       let (src_key, _) = auto_id_key_for_column(&embed.meta, col_id).map_err(engine_diag)?;
@@ -447,10 +472,6 @@ async fn clone_table_li<B: KvStore + Clone + 'static>(
       },
     );
   }
-  txn
-    .commit()
-    .await
-    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   Ok(id_map)
 }
 
@@ -510,7 +531,7 @@ async fn clone_table_policy_li<B: KvStore + Clone + 'static>(
 
 async fn copy_table_rows<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
-  txn: &mut SqlTxn<B>,
+  scope: CloneScope,
   src_meta: &TableMeta,
   dst_meta: &TableMeta,
   budget: TimeoutBudget,
@@ -520,19 +541,38 @@ async fn copy_table_rows<B: KvStore + Clone + 'static>(
   let dst_store = TableStore::new(dst_meta.clone(), handle_col(dst_meta))
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   let projection = src_store.full_projection();
-  let pair_li = scan_table_all(txn, &src_store, &projection).await?;
-  if !pair_li.is_empty() {
-    txn
+  let mut read_txn = open_ephemeral_txn(engine, scope.org_id, scope.src_db_id, budget).await?;
+  let mut cursor = TablePageCursor::new();
+  let mut row_buf = Vec::with_capacity(projection.len());
+  while let Some(page) = cursor
+    .next_page(&mut read_txn, &src_store, &projection)
+    .await?
+  {
+    if page.is_empty() {
+      continue;
+    }
+    let mut write_txn = open_ephemeral_txn(engine, scope.org_id, scope.dst_db_id, budget).await?;
+    write_txn
       .ensure_write_xid()
       .await
       .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-  }
-  for (_, value_li) in pair_li {
-    let handle = row_handle_for_insert(engine, dst_meta, &value_li, budget).await?;
-    dst_store
-      .insert(txn, &handle, &value_li)
+    for (_, value_li) in page {
+      row_buf.clear();
+      row_buf.extend(projection.iter().copied().zip(value_li));
+      let handle = row_handle_for_insert(engine, dst_meta, &row_buf, budget).await?;
+      dst_store
+        .insert(&mut write_txn, &handle, &row_buf)
+        .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
+    }
+    write_txn
+      .commit()
+      .await
       .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   }
+  read_txn
+    .commit()
+    .await
+    .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   Ok(())
 }
 
@@ -540,9 +580,9 @@ async fn open_ephemeral_txn<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   org_id: OrgId,
   db_id: DatabaseId,
-  cfg: SqlTxnCfg,
+  budget: TimeoutBudget,
 ) -> PgResult<SqlTxn<B>> {
-  let mut txn = SqlTxn::begin(engine.backend.clone(), cfg)
+  let mut txn = SqlTxn::begin(engine.backend.clone(), SqlTxnCfg::new().with_budget(budget))
     .await
     .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
   engine.attach_schema_validator(&mut txn);
@@ -630,6 +670,7 @@ async fn clone_extension_li<B: KvStore + Clone + 'static>(
         txn: None,
         budget,
       },
+      None,
       &ext.name,
       InstallExtOpt {
         schema: Some(pext.schema.as_str()),
@@ -652,56 +693,49 @@ async fn clone_routine_li<B: KvStore + Clone + 'static>(
   dst_db_id: DatabaseId,
   budget: TimeoutBudget,
 ) -> PgResult<()> {
+  let mut pending = Vec::new();
   for (sig_text, src) in engine.tier2.pl_function_src_li(org_id, src_db_id) {
     let schema_name = sig_text.split('.').next().unwrap_or("public");
-    // PostgreSQL cloning preserves object ownership; substituting the cloning
-    // role would escalate or silently downgrade every definer routine.
-    let owner = engine
-      .tier2
-      .routine_owner_of(org_id, src_db_id, &sig_text)
-      .ok_or_else(|| {
-        pg_error(
-          "55000",
-          format!("function \"{sig_text}\" has no recorded owner role"),
-        )
-      })?;
-    let registered_sig = engine
+    let owner = routine_owner(engine, org_id, src_db_id, &sig_text)?;
+    let sig = engine
       .tier2
       .register_function_sig_in(org_id, dst_db_id, &src, schema_name, true)
       .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
-    persist_routine_obj(engine, dst_auth, &registered_sig, &src, owner, budget).await?;
-    copy_acl(
-      engine,
-      org_id,
-      src_db_id,
-      dst_db_id,
-      &registered_sig,
-      budget,
-    )
-    .await?;
+    pending.push((sig, src, owner));
   }
   for routine in engine.tier2.sql_function_li(org_id, src_db_id) {
     let src = routine.src.clone();
-    let owner = engine
-      .tier2
-      .routine_owner_of(org_id, src_db_id, &routine.sig_text())
-      .ok_or_else(|| {
-        pg_error(
-          "55000",
-          format!(
-            "function \"{}\" has no recorded owner role",
-            routine.sig_text()
-          ),
-        )
-      })?;
-    let sig_text = engine
+    let owner = routine_owner(engine, org_id, src_db_id, &routine.sig_text())?;
+    let sig = engine
       .tier2
       .register_sql_function_sig(org_id, dst_db_id, routine, true)
       .map_err(|err| pg_error(SQLSTATE_INVALID_OBJECT_DEFINITION, err))?;
-    persist_routine_obj(engine, dst_auth, &sig_text, &src, owner, budget).await?;
-    copy_acl(engine, org_id, src_db_id, dst_db_id, &sig_text, budget).await?;
+    pending.push((sig, src, owner));
+  }
+  for (sig, src, owner) in pending {
+    persist_routine_obj(engine, dst_auth, &sig, &src, owner, budget).await?;
+    copy_acl(engine, org_id, src_db_id, dst_db_id, &sig, budget).await?;
   }
   Ok(())
+}
+
+// PostgreSQL cloning preserves object ownership; substituting the cloning
+// role would escalate or silently downgrade every definer routine.
+fn routine_owner<B: KvStore + Clone + 'static>(
+  engine: &EngineCtx<B>,
+  org_id: OrgId,
+  src_db_id: DatabaseId,
+  sig_text: &str,
+) -> PgResult<RoleId> {
+  engine
+    .tier2
+    .routine_owner_of(org_id, src_db_id, sig_text)
+    .ok_or_else(|| {
+      pg_error(
+        "55000",
+        format!("function \"{sig_text}\" has no recorded owner role"),
+      )
+    })
 }
 
 /// Resolves one database by name via at most two catalog point lookups.

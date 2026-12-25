@@ -224,10 +224,9 @@ async fn copy_initial_table_rejects_invalid_relreplident() -> io::Result<()> {
   }
   for valid in [b"d", b"n", b"f", b"i"] {
     let res = run_copy_with_relreplident(Some(valid)).await?;
-    assert!(
-      res.is_ok(),
-      "expected valid relreplident={valid:?} to pass, got {res:?}"
-    );
+    let Ok(_) = res else {
+      panic!("expected valid relreplident={valid:?} to pass, got {res:?}");
+    };
   }
   Ok(())
 }

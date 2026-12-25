@@ -1,6 +1,8 @@
 //! End-to-end tests for Rust-as-config `PgPlugin`, built-in feature plugins, and PG 19 C-ABI extensions.
 
-use std::{borrow::Cow, error};
+use std::error;
+#[cfg(feature = "builtin_all")]
+use std::rc::Rc;
 #[cfg(feature = "pg_abi")]
 use std::{
   env::temp_dir,
@@ -11,187 +13,34 @@ use std::{
 };
 
 #[cfg(feature = "builtin_all")]
-use anydb_mock_kv::spi::ScopedMemKvStore;
+use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};
-use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig, QueryOutcome};
-use anydb_pg_proto::PgResult;
-use anydb_spi_plugin::{
-  PgPlugin, PluginFuncDef as SpiPluginFuncDef, PluginGucDef, PluginHost, PluginManifest,
-  PluginOpDef,
-};
-use anydb_spi_type::{Datum, OwnedDatum, SqlType};
-use hio::MockRuntime;
-
+use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig};
 #[cfg(feature = "builtin_all")]
-use crate::support;
-use crate::support::BuildMock as _;
+use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
+#[cfg(feature = "builtin_all")]
+use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
+#[cfg(feature = "builtin_all")]
+use anydb_plugin_core::PluginRegistry;
+use hio::MockRuntime;
+#[cfg(feature = "builtin_all")]
+use hio_sync::AbortSource;
 
+use crate::support::BuildMock as _;
+#[cfg(feature = "builtin_all")]
+use crate::support::{self, SimEngine as _};
+
+#[path = "fixtures.rs"]
+mod fixtures;
+#[path = "hstore_srf.rs"]
+mod hstore_srf;
 #[path = "../plugin_ext_suite/mod.rs"]
 mod plugin_ext_suite;
 
-type TestResult = Result<(), Box<dyn error::Error>>;
-
-fn sql<T>(out: PgResult<T>) -> Result<T, Box<dyn error::Error>> {
-  out.map_err(|diag| format!("{} ({})", diag.message, diag.sqlstate).into())
-}
-
-fn cell_text(out: &QueryOutcome, row: usize, col: usize) -> String {
-  out.row_li[row][col]
-    .as_deref()
-    .map(|bytes| String::from_utf8_lossy(bytes).into_owned())
-    .unwrap_or_default()
-}
-
-#[derive(Clone, Default)]
-struct CustomMathPlugin;
-
-impl PgPlugin for CustomMathPlugin {
-  fn manifest(&self) -> &PluginManifest {
-    static MANIFEST: PluginManifest =
-      PluginManifest::static_simple("custom_math", "1.0", "Custom Rust plugin test extension");
-    &MANIFEST
-  }
-
-  fn func_li(&self) -> &'static [SpiPluginFuncDef] {
-    const FUNCS: &[SpiPluginFuncDef] = &[SpiPluginFuncDef::static_scalar(
-      "custom_scale_add",
-      &[SqlType::Int4, SqlType::Int4],
-      SqlType::Int8,
-    )];
-    FUNCS
-  }
-
-  fn op_li(&self) -> &'static [PluginOpDef] {
-    const OPS: &[PluginOpDef] = &[PluginOpDef {
-      symbol: Cow::Borrowed("#+#"),
-      left_ty: Some(SqlType::Int4),
-      right_ty: SqlType::Int4,
-      ret_ty: SqlType::Int8,
-      func_name: Cow::Borrowed("custom_scale_add"),
-    }];
-    OPS
-  }
-
-  fn guc_li(&self) -> &'static [PluginGucDef] {
-    const GUCS: &[PluginGucDef] = &[PluginGucDef {
-      name: Cow::Borrowed("custom_math.scale"),
-      default_val: Cow::Borrowed("3"),
-      short_desc: Cow::Borrowed("Scale factor for custom_scale_add"),
-    }];
-    GUCS
-  }
-
-  fn invoke_scalar(
-    &self,
-    name: &str,
-    arg_li: &[Datum<'_>],
-    host: &mut dyn PluginHost,
-  ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
-    if name == "custom_scale_add" {
-      return fn_custom_scale_add(arg_li, host);
-    }
-    Ok(OwnedDatum::Null)
-  }
-
-  fn invoke_set(
-    &self,
-    _name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<OwnedDatum>>> {
-    Ok(Vec::new())
-  }
-}
-
-fn fn_custom_scale_add(
-  args: &[Datum<'_>],
-  ctx: &mut dyn PluginHost,
-) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
-  let a = match args[0] {
-    Datum::Int4(v) => i64::from(v),
-    Datum::Int8(v) => v,
-    _ => 0,
-  };
-  let b = match args[1] {
-    Datum::Int4(v) => i64::from(v),
-    Datum::Int8(v) => v,
-    _ => 0,
-  };
-  let scale = ctx
-    .get_guc("custom_math.scale")
-    .and_then(|s| s.parse::<i64>().ok())
-    .unwrap_or(1);
-  Ok(OwnedDatum::Int8((a + b) * scale))
-}
-
-#[derive(Clone, Default)]
-struct DepBasePlugin;
-
-impl PgPlugin for DepBasePlugin {
-  fn manifest(&self) -> &PluginManifest {
-    static MANIFEST: PluginManifest =
-      PluginManifest::static_simple("dep_base", "1.0", "Dependency target for install checks");
-    &MANIFEST
-  }
-
-  fn invoke_scalar(
-    &self,
-    _name: &str,
-    _arg_li: &[Datum<'_>],
-    _host: &mut dyn PluginHost,
-  ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
-    Ok(OwnedDatum::Null)
-  }
-
-  fn invoke_set(
-    &self,
-    _name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<OwnedDatum>>> {
-    Ok(Vec::new())
-  }
-}
-
-#[derive(Clone, Default)]
-struct DepUserPlugin;
-
-impl PgPlugin for DepUserPlugin {
-  fn manifest(&self) -> &PluginManifest {
-    const REQUIRES: &[Cow<'static, str>] = &[Cow::Borrowed("dep_base")];
-    static MANIFEST: PluginManifest = PluginManifest {
-      name: Cow::Borrowed("dep_user"),
-      default_version: Cow::Borrowed("1.0"),
-      comment: Cow::Borrowed("Depends on dep_base"),
-      relocatable: true,
-      superuser: false,
-      schema: None,
-      require_li: Cow::Borrowed(REQUIRES),
-      module_pathname: None,
-      feature_name: None,
-    };
-    &MANIFEST
-  }
-
-  fn invoke_scalar(
-    &self,
-    _name: &str,
-    _arg_li: &[Datum<'_>],
-    _host: &mut dyn PluginHost,
-  ) -> anydb_spi_plugin::PluginResult<OwnedDatum> {
-    Ok(OwnedDatum::Null)
-  }
-
-  fn invoke_set(
-    &self,
-    _name: &str,
-    _arg_li: &[OwnedDatum],
-    _host: &mut dyn PluginHost,
-  ) -> anydb_spi_plugin::PluginResult<Vec<Vec<OwnedDatum>>> {
-    Ok(Vec::new())
-  }
-}
+use self::fixtures::{CustomMathPlugin, DepBasePlugin, DepUserPlugin, TestResult, cell_text, sql};
+#[cfg(feature = "builtin_all")]
+use self::fixtures::{assert_feature_not_supported, assert_undefined, ext_count};
 
 #[test]
 fn builtin_dependency_check_is_database_scoped() -> TestResult {
@@ -521,33 +370,6 @@ fn builtin_extensions_sql_lifecycle_e2e() -> TestResult {
 }
 
 #[cfg(feature = "builtin_all")]
-async fn ext_count(
-  session: &mut anydb_pg_engine::SessionHandle<ScopedMemKvStore>,
-  name: &str,
-) -> Result<usize, Box<dyn error::Error>> {
-  let out = sql(
-    session
-      .execute(&format!(
-        "SELECT count(*) FROM pg_extension WHERE extname = '{name}'"
-      ))
-      .await,
-  )?;
-  Ok(cell_text(&out, 0, 0).parse()?)
-}
-
-#[cfg(feature = "builtin_all")]
-fn assert_undefined(out: PgResult<QueryOutcome>) -> TestResult {
-  let diag = out.err().ok_or("statement unexpectedly succeeded")?;
-  assert!(
-    matches!(diag.sqlstate, "42704" | "42883"),
-    "unexpected sqlstate {}: {}",
-    diag.sqlstate,
-    diag.message
-  );
-  Ok(())
-}
-
-#[cfg(feature = "builtin_all")]
 #[test]
 fn extension_state_is_database_scoped() -> TestResult {
   let rt = MockRuntime::new()?;
@@ -657,193 +479,184 @@ fn failed_extension_install_leaks_nothing() -> TestResult {
 }
 
 #[cfg(feature = "builtin_all")]
-fn assert_feature_not_supported(out: PgResult<QueryOutcome>, context: &str) -> TestResult {
-  let diag = out
-    .err()
-    .ok_or_else(|| format!("{context}: statement unexpectedly succeeded"))?;
-  assert_eq!(
-    diag.sqlstate, "0A000",
-    "{context}: expected 0A000, got {}: {}",
-    diag.sqlstate, diag.message
-  );
+async fn sess_cell(
+  sess: &mut EmbedSqlSession<anydb_mock_kv::spi::ScopedMemKvStore>,
+  query: &str,
+) -> Result<String, Box<dyn error::Error>> {
+  let abort = AbortSource::new().token();
+  let out = sql(
+    sess
+      .execute_simple(query, TimeoutBudget::empty(), &abort)
+      .await,
+  )?;
+  Ok(match out.into_iter().next() {
+    Some(ExecOutput::RowSet(batch)) => batch
+      .row_li
+      .first()
+      .and_then(|row| row.first())
+      .and_then(|cell| cell.as_ref())
+      .map(|raw| String::from_utf8_lossy(raw).into_owned())
+      .unwrap_or_default(),
+    _ => String::new(),
+  })
+}
+
+#[cfg(feature = "builtin_all")]
+async fn sess_exec(
+  sess: &mut EmbedSqlSession<anydb_mock_kv::spi::ScopedMemKvStore>,
+  query: &str,
+) -> TestResult {
+  let abort = AbortSource::new().token();
+  let _ = sql(
+    sess
+      .execute_simple(query, TimeoutBudget::empty(), &abort)
+      .await,
+  )?;
   Ok(())
 }
 
 #[cfg(feature = "builtin_all")]
+async fn sess_assert_undef(
+  sess: &mut EmbedSqlSession<anydb_mock_kv::spi::ScopedMemKvStore>,
+  query: &str,
+) -> TestResult {
+  let abort = AbortSource::new().token();
+  let res = sess
+    .execute_simple(query, TimeoutBudget::empty(), &abort)
+    .await
+    .map(|_| QueryOutcome::default());
+  assert_undefined(res)
+}
+
+#[cfg(feature = "builtin_all")]
 #[test]
-fn hstore_srf_projection_and_scalar_contexts() -> TestResult {
+fn pg4_06_uncommitted_extension_is_invisible_and_drop_session_leaves_no_dirty_row() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let instance = support::new_instance(cfg.clone()).await?;
+    let core_a = instance.engine_handle();
+    let (org, db, role) = core_a
+      .seed("pg406_org", "pg406_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(org, db.clone(), role).identity;
+    let org_id = OrgId::new(auth.tenant_id.get());
+    let db_id = db.db_id;
+
+    // 1. Session A runs `BEGIN; CREATE EXTENSION hstore;` without committing.
+    let mut sess_a = EmbedSqlSession::new(Rc::clone(&core_a), auth.clone());
+    sess_exec(&mut sess_a, "BEGIN; CREATE EXTENSION hstore;").await?;
+
+    // Sibling core reloading catalog from KV must NOT observe uncommitted hstore.
+    let core_b = Rc::new(core_a.clone_core(&cfg)?);
+    core_b.apply_plugin_set(&anydb_plugin::builtin_plugin_set())?;
+    let _ = core_b
+      .ensure_db_loaded(org_id, db_id, TimeoutBudget::empty())
+      .await?;
+    let mut sess_b = EmbedSqlSession::new(Rc::clone(&core_b), auth.clone());
+    assert_eq!(
+      sess_cell(
+        &mut sess_b,
+        "SELECT count(*) FROM pg_extension WHERE extname = 'hstore'"
+      )
+      .await?,
+      "0"
+    );
+    sess_assert_undef(&mut sess_b, "SELECT hstore(ARRAY['a', '1'])").await?;
+
+    // 2. Drop Session A directly (disconnect without ROLLBACK).
+    drop(sess_a);
+    hio::yield_now().await;
+
+    let core_c = Rc::new(core_a.clone_core(&cfg)?);
+    core_c.apply_plugin_set(&anydb_plugin::builtin_plugin_set())?;
+    let _ = core_c
+      .ensure_db_loaded(org_id, db_id, TimeoutBudget::empty())
+      .await?;
+    let mut sess_c = EmbedSqlSession::new(Rc::clone(&core_c), auth.clone());
+    assert_eq!(
+      sess_cell(
+        &mut sess_c,
+        "SELECT count(*) FROM pg_extension WHERE extname = 'hstore'"
+      )
+      .await?,
+      "0"
+    );
+    sess_assert_undef(&mut sess_c, "SELECT hstore(ARRAY['a', '1'])").await?;
+
+    let mut sess_a2 = EmbedSqlSession::new(Rc::clone(&core_a), auth.clone());
+    assert_eq!(
+      sess_cell(
+        &mut sess_a2,
+        "SELECT count(*) FROM pg_extension WHERE extname = 'hstore'"
+      )
+      .await?,
+      "0"
+    );
+
+    // 3. Commit hstore + extra schema, then drop sessions with uncommitted DROP/ALTER EXTENSION.
+    sess_exec(&mut sess_a2, "CREATE SCHEMA alt_s; CREATE EXTENSION hstore;").await?;
+    let mut sess_drop = EmbedSqlSession::new(Rc::clone(&core_a), auth.clone());
+    sess_exec(&mut sess_drop, "BEGIN; DROP EXTENSION hstore;").await?;
+    drop(sess_drop);
+    hio::yield_now().await;
+
+    let core_d = Rc::new(core_a.clone_core(&cfg)?);
+    core_d.apply_plugin_set(&anydb_plugin::builtin_plugin_set())?;
+    let _ = core_d
+      .ensure_db_loaded(org_id, db_id, TimeoutBudget::empty())
+      .await?;
+    let mut sess_d = EmbedSqlSession::new(Rc::clone(&core_d), auth.clone());
+    assert_eq!(
+      sess_cell(
+        &mut sess_d,
+        "SELECT count(*) FROM pg_extension WHERE extname = 'hstore'"
+      )
+      .await?,
+      "1"
+    );
+
+    let mut sess_alter = EmbedSqlSession::new(Rc::clone(&core_a), auth.clone());
+    sess_exec(
+      &mut sess_alter,
+      "BEGIN; ALTER EXTENSION hstore SET SCHEMA alt_s;",
+    )
+    .await?;
+    drop(sess_alter);
+    hio::yield_now().await;
+
+    let core_e = Rc::new(core_a.clone_core(&cfg)?);
+    core_e.apply_plugin_set(&anydb_plugin::builtin_plugin_set())?;
+    let _ = core_e
+      .ensure_db_loaded(org_id, db_id, TimeoutBudget::empty())
+      .await?;
+    let mut sess_e = EmbedSqlSession::new(Rc::clone(&core_e), auth);
+    assert_eq!(
+      sess_cell(
+        &mut sess_e,
+        "SELECT n.nspname FROM pg_extension e JOIN pg_namespace n ON n.oid = e.extnamespace WHERE e.extname = 'hstore'"
+      )
+      .await?,
+      "public"
+    );
+    Ok(())
+  })
+}
+
+#[cfg(feature = "builtin_all")]
+#[test]
+fn pg4_06_zero_org_id_rejected_instead_of_root_fallback() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let instance = support::new_instance(AnyDbConfig::default()).await?;
-    let mut session = instance.session()?;
-    sql(session.execute("CREATE EXTENSION hstore").await)?;
-
-    // Single-column projection SRF: skeys(h)
-    let skeys_proj = sql(
-      session
-        .execute("SELECT skeys('\"b\"=>\"2\", \"a\"=>\"1\"'::hstore)")
-        .await,
-    )?;
-    assert_eq!(skeys_proj.row_li.len(), 2);
-    assert_eq!(cell_text(&skeys_proj, 0, 0), "a");
-    assert_eq!(cell_text(&skeys_proj, 1, 0), "b");
-
-    // Single-column FROM SRF: FROM skeys(h)
-    let skeys_from = sql(
-      session
-        .execute("SELECT k FROM skeys('\"b\"=>\"2\", \"a\"=>\"1\"'::hstore) AS k")
-        .await,
-    )?;
-    assert_eq!(skeys_from.row_li.len(), 2);
-    assert_eq!(cell_text(&skeys_from, 0, 0), "a");
-    assert_eq!(cell_text(&skeys_from, 1, 0), "b");
-
-    // Multi-column projection SRF: each(h) encoded as Record and rendered as text
-    let each_raw = sql(
-      session
-        .execute("SELECT each('\"b\"=>\"world\", \"a\"=>\"hi\"'::hstore)")
-        .await,
-    )?;
-    assert_eq!(each_raw.row_li.len(), 2);
-
-    let each_proj = sql(
-      session
-        .execute(
-          "SELECT d::text FROM (SELECT each('\"b\"=>\"world\", \"a\"=>\"hi\"'::hstore) AS d) s",
-        )
-        .await,
-    )?;
-    assert_eq!(each_proj.row_li.len(), 2);
-    assert_eq!(cell_text(&each_proj, 0, 0), "(a,hi)");
-    assert_eq!(cell_text(&each_proj, 1, 0), "(b,world)");
-
-    // Multi-column FROM SRF: FROM each(h)
-    let each_from = sql(
-      session
-        .execute("SELECT key, value FROM each('\"b\"=>\"world\", \"a\"=>\"hi\"'::hstore) ORDER BY key")
-        .await,
-    )?;
-    assert_eq!(each_from.row_li.len(), 2);
-    assert_eq!(cell_text(&each_from, 0, 0), "a");
-    assert_eq!(cell_text(&each_from, 0, 1), "hi");
-    assert_eq!(cell_text(&each_from, 1, 0), "b");
-    assert_eq!(cell_text(&each_from, 1, 1), "world");
-
-    // Empty and NULL inputs yield zero rows in both SELECT and FROM
-    let empty_proj = sql(session.execute("SELECT skeys(''::hstore)").await)?;
-    assert!(empty_proj.row_li.is_empty());
-    let null_proj = sql(session.execute("SELECT skeys(NULL::hstore)").await)?;
-    assert!(null_proj.row_li.is_empty());
-    let empty_each = sql(session.execute("SELECT each(''::hstore)").await)?;
-    assert!(empty_each.row_li.is_empty());
-    let null_each = sql(session.execute("SELECT each(NULL::hstore)").await)?;
-    assert!(null_each.row_li.is_empty());
-    let empty_from = sql(session.execute("SELECT * FROM each(''::hstore)").await)?;
-    assert!(empty_from.row_li.is_empty());
-    let null_from = sql(session.execute("SELECT * FROM each(NULL::hstore)").await)?;
-    assert!(null_from.row_li.is_empty());
-
-    // Unequal-length set-returning calls align row-by-row with NULL padding
-    let aligned = sql(
-      session
-        .execute(
-          "SELECT skeys('\"a\"=>\"1\", \"b\"=>\"2\"'::hstore), skeys('\"x\"=>\"9\"'::hstore)",
-        )
-        .await,
-    )?;
-    assert_eq!(aligned.row_li.len(), 2);
-    assert_eq!(cell_text(&aligned, 0, 0), "a");
-    assert_eq!(cell_text(&aligned, 0, 1), "x");
-    assert_eq!(cell_text(&aligned, 1, 0), "b");
-    assert!(aligned.row_li[1][1].is_none());
-
-    // LIMIT truncates SRF output early
-    let limited = sql(
-      session
-        .execute("SELECT skeys('\"a\"=>\"1\", \"b\"=>\"2\", \"c\"=>\"3\"'::hstore) LIMIT 2")
-        .await,
-    )?;
-    assert_eq!(limited.row_li.len(), 2);
-    assert_eq!(cell_text(&limited, 0, 0), "a");
-    assert_eq!(cell_text(&limited, 1, 0), "b");
-
-    // Host/plugin error propagates instead of being swallowed
-    let bad = session
-      .execute("SELECT skeys('\"unclosed'::hstore)")
-      .await;
-    assert!(bad.is_err(), "invalid hstore syntax must fail");
-
-    // Non-projection scalar contexts (WHERE / HAVING / ORDER BY) keep 0A000
-    sql(
-      session
-        .execute("CREATE TABLE hs_tbl (id int4 PRIMARY KEY, h hstore)")
-        .await,
-    )?;
-    // Empty table scan produces zero rows without failing
-    let empty_tbl = sql(session.execute("SELECT skeys(h) FROM hs_tbl").await)?;
-    assert!(empty_tbl.row_li.is_empty());
-
-    sql(
-      session
-        .execute(
-          "INSERT INTO hs_tbl VALUES (1, '\"a\"=>\"1\"'::hstore), (2, NULL), (3, ''::hstore), (4, '\"c\"=>\"3\", \"b\"=>\"2\"'::hstore)",
-        )
-        .await,
-    )?;
-    let tbl_proj = sql(
-      session
-        .execute("SELECT id, skeys(h) FROM hs_tbl ORDER BY id")
-        .await,
-    )?;
-    assert_eq!(tbl_proj.row_li.len(), 3);
-    assert_eq!(cell_text(&tbl_proj, 0, 0), "1");
-    assert_eq!(cell_text(&tbl_proj, 0, 1), "a");
-    assert_eq!(cell_text(&tbl_proj, 1, 0), "4");
-    assert_eq!(cell_text(&tbl_proj, 1, 1), "b");
-    assert_eq!(cell_text(&tbl_proj, 2, 0), "4");
-    assert_eq!(cell_text(&tbl_proj, 2, 1), "c");
-
-    let tbl_each = sql(
-      session
-        .execute("SELECT id, d::text FROM (SELECT id, each(h) AS d FROM hs_tbl) s ORDER BY id, d::text")
-        .await,
-    )?;
-    assert_eq!(tbl_each.row_li.len(), 3);
-    assert_eq!(cell_text(&tbl_each, 0, 1), "(a,1)");
-    assert_eq!(cell_text(&tbl_each, 1, 1), "(b,2)");
-    assert_eq!(cell_text(&tbl_each, 2, 1), "(c,3)");
-
-    assert_feature_not_supported(
-      session
-        .execute("SELECT id FROM hs_tbl WHERE skeys(h) = 'a'")
-        .await,
-      "WHERE skeys",
-    )?;
-    assert_feature_not_supported(
-      session
-        .execute("SELECT id FROM hs_tbl GROUP BY id, h HAVING skeys(h) = 'a'")
-        .await,
-      "HAVING skeys",
-    )?;
-    assert_feature_not_supported(
-      session
-        .execute("SELECT id FROM hs_tbl ORDER BY skeys(h)")
-        .await,
-      "ORDER BY skeys",
-    )?;
-    assert_feature_not_supported(
-      session
-        .execute("SELECT id FROM hs_tbl ORDER BY each(h)")
-        .await,
-      "ORDER BY each",
-    )?;
-    assert_feature_not_supported(
-      session
-        .execute("SELECT id FROM hs_tbl WHERE each(h) IS NOT NULL")
-        .await,
-      "WHERE each",
-    )?;
-
+    let mut reg = PluginRegistry::new();
+    let err = instance
+      .engine()
+      .plugin
+      .host
+      .restore_db_ext_li(OrgId::new(0), DatabaseId::new(1), &[], &[], &mut reg)
+      .expect_err("zero org_id must be rejected instead of defaulting to TenantId::ROOT");
+    assert_eq!(err.sqlstate, "22023");
     Ok(())
   })
 }

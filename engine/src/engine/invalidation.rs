@@ -76,7 +76,7 @@ pub(crate) fn user_revoke_li(change_li: &[CdcChange]) -> Vec<(UserRevoke, Tso)> 
   let mut out: Vec<(UserRevoke, Tso)> = Vec::new();
   for change in change_li {
     if let Some((org_id, user_id)) = parse_principal_row_key(&change.key) {
-      let revokes = match change.value.as_deref() {
+      let revokes = match change.value() {
         None => true,
         Some(raw) => decode_principal_revokes(raw),
       };

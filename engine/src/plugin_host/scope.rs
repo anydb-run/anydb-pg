@@ -5,16 +5,18 @@ use anydb_base::{DatabaseId, OrgId, SchemaId};
 use anydb_pg_abi::AbiScope;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_err::SQLSTATE_PROGRAM_LIMIT_EXCEEDED;
-use anydb_pg_proto::PgResult;
-#[cfg(feature = "pg_abi")]
-use anydb_pg_proto::pg_error;
+use anydb_pg_err::{SQLSTATE_INTERNAL_ERROR, SQLSTATE_INVALID_PARAMETER_VALUE};
+use anydb_pg_proto::{PgResult, pg_error};
 #[cfg(feature = "uuid_ossp")]
 use anydb_plugin::{clear_uuid_v1_db, clear_uuid_v1_scope};
-use anydb_plugin_core::{PluginRegistry, PluginUndoOp, normalize_ext_name};
+use anydb_plugin_core::{
+  InstallExtOpt, InstalledExtension, PluginRegistry, PluginUndoOp, normalize_ext_name,
+};
 use anydb_spi_plugin::PluginScope;
 use anydb_spi_type::TenantId;
 
-use super::{EmbedPluginHost, PersistedCFunc, PersistedExtension};
+use super::{EmbedDbState, EmbedPluginHost, PersistedCFunc, PersistedExtension};
+use crate::plugin_txn::CFuncLoadReq;
 
 impl EmbedPluginHost {
   /// Active database generation currently recorded for `(org_id, db_id)`.
@@ -43,11 +45,38 @@ impl EmbedPluginHost {
     self.db_gen_map.borrow_mut().remove(&(org_id, db_id));
   }
 
+  /// Validates that `org_id` maps to a non-zero tenant identifier.
+  #[inline]
+  pub(crate) fn checked_tenant_id(org_id: OrgId) -> PgResult<TenantId> {
+    TenantId::new(org_id.get()).ok_or_else(|| {
+      pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "tenant_id must be non-zero for plugin scope",
+      )
+    })
+  }
+
+  /// Builds the [`PluginScope`] carrying the current generation of `(org_id, db_id)`,
+  /// returning `None` when `org_id` is invalid zero.
+  #[inline]
+  pub(crate) fn try_scope_of(&self, org_id: OrgId, db_id: DatabaseId) -> Option<PluginScope> {
+    let tenant_id = TenantId::new(org_id.get())?;
+    Some(PluginScope::with_gen(
+      tenant_id,
+      db_id,
+      self.db_gen(org_id, db_id),
+    ))
+  }
+
   /// Builds the [`PluginScope`] carrying the current generation of `(org_id, db_id)`.
   #[inline]
-  pub(crate) fn scope_of(&self, org_id: OrgId, db_id: DatabaseId) -> PluginScope {
-    let tenant_id = TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT);
-    PluginScope::with_gen(tenant_id, db_id, self.db_gen(org_id, db_id))
+  pub(crate) fn checked_scope_of(&self, org_id: OrgId, db_id: DatabaseId) -> PgResult<PluginScope> {
+    let tenant_id = Self::checked_tenant_id(org_id)?;
+    Ok(PluginScope::with_gen(
+      tenant_id,
+      db_id,
+      self.db_gen(org_id, db_id),
+    ))
   }
 
   /// Records the caller's active [`PluginScope`] for scope-less ABI GUC syncs.
@@ -149,7 +178,9 @@ impl EmbedPluginHost {
   /// Releases all generations of `(org_id, db_id)` across `state_map`,
   /// `PluginRegistry`, `PgAbiHost` and built-in per-scope state.
   fn clear_db_scope_all(&self, org_id: OrgId, db_id: DatabaseId, registry: &mut PluginRegistry) {
-    let tenant_id = TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT);
+    let Some(tenant_id) = TenantId::new(org_id.get()) else {
+      return;
+    };
     let target = PluginScope::new(tenant_id, db_id);
     let removed_li: Vec<(PluginScope, super::EmbedDbState)> = {
       let mut state_map = self.state_map.borrow_mut();
@@ -196,7 +227,9 @@ impl EmbedPluginHost {
     c_li: &[(SchemaId, u64, PersistedCFunc)],
     registry: &mut PluginRegistry,
   ) {
-    let scope = self.scope_of(org_id, db_id);
+    let Some(scope) = self.try_scope_of(org_id, db_id) else {
+      return;
+    };
     self.state_map.borrow_mut().remove(&scope);
     for (_, _, cf) in c_li {
       registry.remove_func_in(scope, &cf.name, &cf.arg_ty_li, false);
@@ -213,5 +246,148 @@ impl EmbedPluginHost {
     }
     #[cfg(feature = "uuid_ossp")]
     clear_uuid_v1_scope(scope);
+  }
+
+  /// Reconciles persisted extensions and C functions of one database.
+  ///
+  /// Only the named scope is replaced, so a reload of one database never drops
+  /// an extension installed under a sibling database or org. A failure
+  /// clears every runtime record and registration of the scope so the caller
+  /// can reload instead of observing a half-registered database.
+  pub fn restore_db_ext_li(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    ext_li: &[(SchemaId, u64, PersistedExtension)],
+    c_li: &[(SchemaId, u64, PersistedCFunc)],
+    registry: &mut PluginRegistry,
+  ) -> PgResult<()> {
+    let result = self.restore_db_ext_li_inner(org_id, db_id, ext_li, c_li, registry);
+    if result.is_err() {
+      self.reset_db_ext_scope(org_id, db_id, ext_li, c_li, registry);
+    }
+    self.bump_epoch();
+    result
+  }
+
+  /// Applies the persisted extension and C-function snapshot of one scope.
+  fn restore_db_ext_li_inner(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    ext_li: &[(SchemaId, u64, PersistedExtension)],
+    c_li: &[(SchemaId, u64, PersistedCFunc)],
+    registry: &mut PluginRegistry,
+  ) -> PgResult<()> {
+    let scope = self.checked_scope_of(org_id, db_id)?;
+    let mut fresh = EmbedDbState::default();
+    for (schema_id, object_id, ext) in ext_li {
+      let key = normalize_ext_name(&ext.name);
+      fresh
+        .ext_meta_map
+        .insert(key.clone(), (*schema_id, *object_id));
+      fresh.ext_map.insert(key, ext.clone());
+    }
+    if let Some(previous) = self.state_map.borrow_mut().remove(&scope) {
+      // A reload is the only path that observes a remote `DROP FUNCTION`; a
+      // still-live row keeps its handler until the scope re-applies it.
+      for cf in &previous.c_func_li {
+        let live = c_li.iter().any(|(_, _, new)| {
+          new.name.eq_ignore_ascii_case(cf.name.as_str()) && new.arg_ty_li == cf.arg_ty_li
+        });
+        if !live {
+          registry.remove_func_in(scope, &cf.name, &cf.arg_ty_li, false);
+        }
+      }
+      let undo_li: Vec<_> = previous
+        .ext_meta_map
+        .into_keys()
+        .filter(|name| !fresh.ext_meta_map.contains_key(name))
+        .map(PluginUndoOp::RemoveInstalled)
+        .collect();
+      registry.apply_undo_li_in(scope, undo_li);
+    }
+    for (_, _, ext) in ext_li {
+      let key = normalize_ext_name(&ext.name);
+      if ext.from_native_abi {
+        if let Some(existing) = registry.installed_in(scope, &key)
+          && (existing.schema != ext.schema || existing.version != ext.version)
+        {
+          registry.apply_undo_li_in(scope, vec![PluginUndoOp::RemoveInstalled(key.clone())]);
+        }
+        if !registry.is_installed_in(scope, &key) {
+          registry
+            .record_installed_in(
+              scope,
+              InstalledExtension {
+                oid: 0,
+                name: key,
+                schema: ext.schema.clone(),
+                version: ext.version.clone(),
+                relocatable: ext.relocatable,
+                comment: ext.comment.clone(),
+                from_native_abi: true,
+                func_name_li: Vec::new(),
+                func_sig_li: Vec::new(),
+                type_name_li: Vec::new(),
+                op_def_li: Vec::new(),
+                guc_name_li: Vec::new(),
+                index_am_li: Vec::new(),
+                require_li: Vec::new(),
+              },
+            )
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        }
+      } else if registry.has_builtin(&ext.name) {
+        if let Some(existing) = registry.installed_in(scope, &key)
+          && (existing.schema != ext.schema || existing.version != ext.version)
+        {
+          registry.apply_undo_li_in(scope, vec![PluginUndoOp::RemoveInstalled(key.clone())]);
+        }
+        if !registry.is_installed_in(scope, &key) {
+          registry
+            .install_builtin_in(
+              scope,
+              &ext.name,
+              InstallExtOpt {
+                schema: Some(&ext.schema),
+                version: Some(&ext.version),
+                if_not_exists: true,
+                cascade: true,
+              },
+              None,
+            )
+            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+        }
+      }
+    }
+    for (schema_id, object_id, cf) in c_li {
+      fresh
+        .c_func_meta_map
+        .insert(cf.name.to_ascii_lowercase(), (*schema_id, *object_id));
+    }
+    if !fresh.is_empty() {
+      self.state_map.borrow_mut().insert(scope, fresh);
+    }
+    for (_, _, cf) in c_li {
+      self.load_c_func(
+        CFuncLoadReq {
+          sql_name: cf.name.clone(),
+          module_path: cf.module_path.clone(),
+          link_symbol: cf.symbol.clone(),
+          arg_ty_li: cf.arg_ty_li.clone(),
+          ret_ty: cf.ret_ty,
+          strict: cf.strict,
+          returns_set: cf.returns_set,
+          volatility: cf.volatility,
+          db_scope: scope,
+          #[cfg(feature = "pg_abi")]
+          scope: AbiScope::with_gen(scope.tenant_id, db_id, scope.db_gen),
+        },
+        registry,
+        true,
+      )?;
+    }
+    Ok(())
   }
 }

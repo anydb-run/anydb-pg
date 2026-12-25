@@ -1,7 +1,6 @@
 //! Sibling items shared by the split `exec_bridge` submodules.
 
 pub(super) use super::{
-  priv_check::{check_billing_privilege, check_plan_table_priv_with_transition, check_view_select_priv},
   ctx::{BridgeCtx, PgHost, PgQueryHost, execute_query_plan, pushdown_index_range},
   diag::{exec_diag, internal, is_schema_fence_err, now_sec, plan_diag_err, store_diag},
   exec_provider::PgQueryProvider,
@@ -25,6 +24,9 @@ pub(super) use super::{
     MAX_POINT_GET_KEY_CNT, ScanPredContext, ScanPredReq, collect_disjunct_li,
     collect_scan_context_pred, collect_single_col_or_eq, eval_const_expr, eval_const_text,
     flip_range_op, resolve_col_id, unwrap_same_family_col, unwrap_same_family_slot,
+  },
+  priv_check::{
+    check_billing_privilege, check_plan_table_priv_with_transition, check_view_select_priv,
   },
   range::{
     DmlIndexScore, DmlSecondaryIndex, RangeLimitHint, ScanHintCtx, build_composite_key_bound,

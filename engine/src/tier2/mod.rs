@@ -8,6 +8,7 @@
 mod function;
 mod gin_pending;
 mod hnsw_usage;
+mod index_lifecycle;
 mod invalidate;
 mod model;
 mod partition;
@@ -78,10 +79,9 @@ pub(crate) use gin_pending::*;
 use hio::fs as hio_fs;
 use hio_sync::{AbortToken, Notify};
 use hipstr::LocalHipStr;
-#[doc(hidden)]
-pub use hnsw_usage::HnswUsageIndexForTest;
 pub(crate) use hnsw_usage::{HnswGraphConn, record_hnsw_index_usage};
 use ihash::{HashMap, HashSet};
+use index_lifecycle::build_hnsw_entry;
 use itoa::Buffer as ItoaBuffer;
 pub use model::*;
 pub use partition::key_kind_li_for;

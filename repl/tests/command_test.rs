@@ -159,17 +159,44 @@ fn rejects_duplicate_slot_option() {
 
 #[test]
 fn rejects_physical_replication() {
-  assert!(parse("CREATE_REPLICATION_SLOT s PHYSICAL").is_err());
-  assert!(parse("START_REPLICATION 0/10").is_err());
-  assert!(parse("BASE_BACKUP").is_err());
+  let err = parse("CREATE_REPLICATION_SLOT s PHYSICAL").expect_err("physical slot rejected");
+  assert!(matches!(
+    err,
+    Error::Unsupported("physical replication slot")
+  ));
+  let err = parse("START_REPLICATION 0/10").expect_err("physical stream rejected");
+  assert!(matches!(
+    err,
+    Error::Unsupported("physical replication stream")
+  ));
+  let err = parse("BASE_BACKUP").expect_err("base backup rejected");
+  assert!(matches!(err, Error::Unsupported("replication command")));
 }
 
 #[test]
 fn rejects_unknown_and_malformed_command() {
-  assert!(parse("IDENTIFY_SYSTEM extra").is_err());
-  assert!(parse("START_REPLICATION SLOT s LOGICAL 0/0 (unknown 'x')").is_err());
-  assert!(parse("CREATE_REPLICATION_SLOT").is_err());
-  assert!(parse("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '9')").is_err());
+  let err = parse("IDENTIFY_SYSTEM extra").expect_err("trailing token rejected");
+  assert!(
+    matches!(err, Error::Syntax(_)),
+    "expected Syntax, got {err:?}"
+  );
+  let err = parse("START_REPLICATION SLOT s LOGICAL 0/0 (unknown 'x')")
+    .expect_err("unknown option rejected");
+  assert!(
+    matches!(err, Error::Syntax(_)),
+    "expected Syntax, got {err:?}"
+  );
+  let err = parse("CREATE_REPLICATION_SLOT").expect_err("missing slot name rejected");
+  assert!(
+    matches!(err, Error::Syntax(_)),
+    "expected Syntax, got {err:?}"
+  );
+  let err = parse("START_REPLICATION SLOT s LOGICAL 0/0 (proto_version '9')")
+    .expect_err("unsupported proto_version rejected");
+  assert!(matches!(
+    err,
+    Error::Unsupported("pgoutput protocol version")
+  ));
 }
 
 #[test]

@@ -1,15 +1,134 @@
 //! SQL preparation, plan execution and utility statement dispatch.
 
+use core::mem::size_of;
+
 use anydb_base::DatabaseId;
+use anydb_plan::PlanNode;
 
 use super::{spi::is_set_constraints_sql, *};
 use crate::engine::{OrgId, RoleId};
 
+fn plan_weight_bytes(sql: &str, kind: &CachedPlanKind) -> usize {
+  let base = size_of::<u64>()
+    .saturating_add(size_of::<CachedPlan>())
+    .saturating_add(sql.len());
+  match kind {
+    CachedPlanKind::Bound(plan) => base
+      .saturating_add(size_of::<Rc<PlanIr>>())
+      .saturating_add(size_of::<PlanIr>())
+      .saturating_add(plan.node_li.len().saturating_mul(size_of::<PlanNode>()))
+      .saturating_add(plan.expr_node_li.len().saturating_mul(24)),
+    CachedPlanKind::SqlText(text) => base.saturating_add(text.len()),
+  }
+}
+
 impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
-  /// Binds one SQL statement, caching the compiled plan by text.
-  pub(crate) fn prepare_sql(&self, sql: &str) -> PlResult<usize> {
-    if let Some(&id) = self.plan_cache.borrow().get(sql) {
-      return Ok(id);
+  fn next_plan_handle_id(&self) -> u64 {
+    let id = self.next_plan_id.get();
+    self.next_plan_id.set(id.wrapping_add(1).max(1));
+    id
+  }
+
+  fn insert_cached_plan(&self, sql: &str, kind: CachedPlanKind) -> EmbedPlanHandle {
+    let sql_hash = hash64(sql.as_bytes());
+    let id = self.next_plan_handle_id();
+    let weight = plan_weight_bytes(sql, &kind);
+    let entry = CachedPlan {
+      id,
+      sql: sql.to_owned(),
+      kind,
+    };
+    let mut slot = self.plan_cache.borrow_mut();
+    let cache = match slot.as_mut() {
+      Some(cache) => cache,
+      None => {
+        let Ok(created) = WSieve::try_new(PLAN_CACHE_CAP, PLAN_CACHE_BYTE_CAP) else {
+          return EmbedPlanHandle { sql_hash, id };
+        };
+        slot.insert(created)
+      }
+    };
+    if weight > cache.max_weight() {
+      cache.remove(&sql_hash);
+    } else {
+      let _ = cache.insert_on_evict(sql_hash, entry, weight, |_, _, _| {});
+    }
+    EmbedPlanHandle { sql_hash, id }
+  }
+
+  fn cached_plan(&self, sql: &str) -> Option<Rc<PlanIr>> {
+    let sql_hash = hash64(sql.as_bytes());
+    let mut slot = self.plan_cache.borrow_mut();
+    let entry = slot.as_mut()?.get(&sql_hash)?;
+    if entry.sql != sql {
+      return None;
+    }
+    match &entry.kind {
+      CachedPlanKind::Bound(plan) => Some(Rc::clone(plan)),
+      CachedPlanKind::SqlText(_) => None,
+    }
+  }
+
+  pub(in crate::pl_host) fn has_valid_plan(&self, handle: &EmbedPlanHandle) -> bool {
+    self
+      .plan_cache
+      .borrow()
+      .as_ref()
+      .and_then(|cache| cache.peek(&handle.sql_hash))
+      .is_some_and(|entry| entry.id == handle.id)
+  }
+
+  pub(in crate::pl_host) fn lookup_handle(
+    &self,
+    handle: &EmbedPlanHandle,
+  ) -> Option<CachedPlanKind> {
+    let mut slot = self.plan_cache.borrow_mut();
+    slot
+      .as_mut()?
+      .get(&handle.sql_hash)
+      .filter(|entry| entry.id == handle.id)
+      .map(|entry| entry.kind.clone())
+  }
+
+  pub(in crate::pl_host) fn prepare_handle(&self, sql: &str) -> PlResult<EmbedPlanHandle> {
+    let sql_hash = hash64(sql.as_bytes());
+    {
+      let mut slot = self.plan_cache.borrow_mut();
+      if let Some(entry) = slot.as_mut().and_then(|cache| cache.get(&sql_hash))
+        && entry.sql == sql
+      {
+        return Ok(EmbedPlanHandle {
+          sql_hash,
+          id: entry.id,
+        });
+      }
+    }
+    if is_set_constraints_sql(sql)
+      || is_pl_utility_ddl(sql)
+      || self.is_nested_routine_candidate(sql)
+    {
+      return Ok(self.insert_cached_plan(sql, CachedPlanKind::SqlText(sql.to_owned())));
+    }
+    self.prepare_sql(sql).map(|(handle, _)| handle)
+  }
+
+  /// Binds one SQL statement, caching the compiled plan in `WSieve`.
+  pub(crate) fn prepare_sql(&self, sql: &str) -> PlResult<(EmbedPlanHandle, Rc<PlanIr>)> {
+    let sql_hash = hash64(sql.as_bytes());
+    {
+      let mut slot = self.plan_cache.borrow_mut();
+      if let Some(entry) = slot.as_mut().and_then(|cache| cache.get(&sql_hash))
+        && entry.sql == sql
+        && let CachedPlanKind::Bound(plan) = &entry.kind
+      {
+        return Ok((
+          EmbedPlanHandle {
+            sql_hash,
+            id: entry.id,
+          },
+          Rc::clone(plan),
+        ));
+      }
     }
     let plan = {
       let catalog = Rc::clone(&self.catalog.borrow());
@@ -18,24 +137,9 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
       bind_sql(catalog.as_ref(), bind_ctx, role_ctx, sql)
     }
     .map_err(|err| PlError::raise(err.sqlstate(), err.to_string()))?;
-    let mut plan_li = self.plan_li.borrow_mut();
-    let id = plan_li.len();
-    plan_li.push(Rc::new(plan));
-    drop(plan_li);
-    self.plan_cache.borrow_mut().insert(sql.to_owned(), id);
-    Ok(id)
-  }
-
-  /// Executes one prepared statement with bound parameters.
-  pub(crate) async fn execute_plan(
-    &self,
-    plan_id: usize,
-    param_li: Vec<OwnedDatum>,
-  ) -> PlResult<SqlOutcome> {
-    let Some(plan) = self.plan_li.borrow().get(plan_id).cloned() else {
-      return Err(PlError::raise("XX000", "unknown PL/pgSQL prepared plan"));
-    };
-    self.execute_bound(plan, param_li).await
+    let plan_rc = Rc::new(plan);
+    let handle = self.insert_cached_plan(sql, CachedPlanKind::Bound(Rc::clone(&plan_rc)));
+    Ok((handle, plan_rc))
   }
 
   /// Executes one bound plan against the live transaction on the trampoline.
@@ -118,7 +222,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   }
 
   /// Reloads the database scope and refreshes the cached binder catalog when evicted.
-  async fn ensure_live_catalog(&self) -> PlResult<()> {
+  pub(super) async fn ensure_live_catalog(&self) -> PlResult<()> {
     let (org_id, db_id) = {
       let auth = self.auth.borrow();
       (
@@ -159,6 +263,9 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     param_li: &[OwnedDatum],
   ) -> PlResult<SqlOutcome> {
     self.ensure_live_catalog().await?;
+    if let Some(plan) = self.cached_plan(sql) {
+      return self.execute_bound(plan, param_li.to_vec()).await;
+    }
     if is_set_constraints_sql(sql) {
       return self.execute_set_constraints(sql.to_owned()).await;
     }
@@ -168,8 +275,8 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     if let Some(outcome) = self.try_execute_nested_routine(sql, param_li).await? {
       return Ok(outcome);
     }
-    let plan_id = self.prepare_sql(sql)?;
-    self.execute_plan(plan_id, param_li.to_vec()).await
+    let (_, plan) = self.prepare_sql(sql)?;
+    self.execute_bound(plan, param_li.to_vec()).await
   }
 
   /// Executes `SET CONSTRAINTS ...` inside a PL/pgSQL routine or trigger.
@@ -301,38 +408,20 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     )
   }
 
-  /// Opens the live streaming cursor of one query.
-  pub(crate) async fn open_query_cursor(
+  /// Opens a cursor (streaming for `Select`, materialized for non-`Select`) from a bound plan.
+  pub(crate) async fn open_cursor_for_plan(
     &self,
-    sql: &str,
-    param_li: &[OwnedDatum],
+    plan: Rc<PlanIr>,
+    param_li: Vec<OwnedDatum>,
   ) -> PlResult<EmbedCursor<B>> {
-    let sql_owned = sql.to_owned();
-    let param_owned = param_li.to_vec();
-    let mut host = self.clone();
+    if plan.stmt_kind() != StmtKind::Select {
+      let outcome = self.execute_bound(plan, param_li).await?;
+      return Ok(EmbedCursor::rows(outcome));
+    }
+    let host = self.clone();
     let trampoline = self.trampoline.clone();
     trampoline
       .run_boxed(Box::pin(async move {
-        host.ensure_live_catalog().await?;
-        if let Some(outcome) = host
-          .try_execute_nested_routine(&sql_owned, &param_owned)
-          .await?
-        {
-          return Ok(EmbedCursor::rows(outcome));
-        }
-        let plan = {
-          let catalog = Rc::clone(&host.catalog.borrow());
-          let bind_ctx = host.bind_ctx.borrow().clone();
-          let role_ctx = host.role_ctx.get();
-          Rc::new(
-            bind_sql(catalog.as_ref(), bind_ctx, role_ctx, &sql_owned)
-              .map_err(|err| PlError::raise(err.sqlstate(), err.to_string()))?,
-          )
-        };
-        if plan.stmt_kind() != StmtKind::Select {
-          let outcome = host.execute_bound(plan, param_owned).await?;
-          return Ok(EmbedCursor::rows(outcome));
-        }
         // The stream pre-runs data-modifying CTEs before compiling the query, so
         // the privilege guard must run before the stream is built.
         {
@@ -380,7 +469,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
         let stream = prepare_query_stream_rc(
           &ctx,
           plan,
-          param_owned,
+          param_li,
           StreamInit {
             explicit: true,
             max_row: None,
@@ -396,5 +485,24 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
         Ok(EmbedCursor::stream(stream, col_name_li))
       }))
       .await
+  }
+
+  /// Opens the live streaming cursor of one query, reusing the cached plan when present.
+  pub(crate) async fn open_query_cursor(
+    &self,
+    sql: &str,
+    param_li: &[OwnedDatum],
+  ) -> PlResult<EmbedCursor<B>> {
+    let mut host = self.clone();
+    host.ensure_live_catalog().await?;
+    if let Some(plan) = host.cached_plan(sql) {
+      return host.open_cursor_for_plan(plan, param_li.to_vec()).await;
+    }
+    let param_owned = param_li.to_vec();
+    if let Some(outcome) = host.try_execute_nested_routine(sql, &param_owned).await? {
+      return Ok(EmbedCursor::rows(outcome));
+    }
+    let (_, plan) = host.prepare_sql(sql)?;
+    host.open_cursor_for_plan(plan, param_owned).await
   }
 }

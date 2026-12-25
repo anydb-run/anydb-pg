@@ -9,6 +9,7 @@ use anydb_spi_tenant::{Error as SpiError, Result as SpiResult, TenantDestroySpi}
 use anydb_spi_type::{
   DatabaseId as AnydbSpiTypeDatabaseId, DeadlineMs, EngineId, SchemaId, TenantId,
 };
+use anydb_tenant::Error as TenantError;
 use anydb_usage::{HOUR_MS, UsageCtx, UsageTarget};
 
 use super::{
@@ -155,26 +156,31 @@ pub(crate) async fn exec_drop_org<B: KvStore + Clone + 'static>(
       .finish_tenant_destroy(tenant_id, token, deadline)
       .await
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-    let completed = engine
+    let completed = match engine
       .tenant_plane()
       .delete_tenant(TenantId::ROOT, tenant_id, false)
       .await
-      .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-    if !completed {
-      let _ = engine
+    {
+      Ok(done) => done,
+      Err(TenantError::Conflict) => false,
+      Err(err) => return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string())),
+    };
+    if !completed
+      && !engine
         .tenant_plane()
         .delete_tenant(TenantId::ROOT, tenant_id, true)
         .await
-        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-      for _ in 0..64 {
-        if !engine
-          .tenant_plane()
-          .retire_step()
-          .await
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
-        {
-          break;
-        }
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
+    {
+      while engine
+        .tenant_plane()
+        .retire_step()
+        .await
+        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?
+      {
+        budget
+          .effective_deadline_ms(Instant::now())
+          .map_err(|err| Box::new(err.to_diag()))?;
       }
     }
     engine.invalidate_sys_org_cache(OrgId::new(tenant_id.get()));
@@ -262,7 +268,7 @@ pub(crate) async fn drop_database_by_id<B: KvStore + Clone + 'static>(
     .delete_database_ts(org_id, db_id, budget)
     .await
     .map_err(store_diag)?;
-  if let Ok(mut rel_txn) = engine
+  let mut rel_txn = engine
     .rel_catalog()
     .begin(
       auth.tenant_id,
@@ -271,17 +277,20 @@ pub(crate) async fn drop_database_by_id<B: KvStore + Clone + 'static>(
       DatabaseExtRow::TABLE,
     )
     .await
-  {
-    let _ = DatabaseExtRow::remove(
-      &mut rel_txn,
-      &DatabaseExtRowKey {
-        tenant_id: auth.tenant_id.get(),
-        database_id: db_id.get(),
-      },
-    )
-    .await;
-    let _ = rel_txn.commit().await;
-  }
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+  DatabaseExtRow::remove(
+    &mut rel_txn,
+    &DatabaseExtRowKey {
+      tenant_id: auth.tenant_id.get(),
+      database_id: db_id.get(),
+    },
+  )
+  .await
+  .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+  rel_txn
+    .commit()
+    .await
+    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
   retire_database_usage(engine, org_id, db_id, drop_ts.0, budget).await?;
   super::rollback::evict_dropped_db(engine, org_id, db_id, drop_ts);
   engine.invalidate_org_cache(org_id);

@@ -5,14 +5,8 @@ use std::rc::Rc;
 
 use anydb_base::DatabaseId;
 use anydb_exec::SysEvalHost;
-#[cfg(feature = "pg_trgm")]
-use anydb_exec::SysViewHostSpi;
-#[cfg(feature = "pg_trgm")]
-use anydb_pg_sysview::SnapshotSource;
 use anydb_pg_sysview::{PgSysViewProvider, SequenceState, SysContext, UsageSnapshot};
 use anydb_plugin_core::PluginAbort;
-#[cfg(feature = "pg_trgm")]
-use anydb_plugin_core::PluginRegistry;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{CapMask, SessionIdentity};
 use anydb_tenant::CAP_TENANT_ADMIN;
@@ -221,59 +215,4 @@ fn prewarm_trgm_thresh<B: KvStore + Clone + 'static>(host: &PgQueryHost<B>, plan
       .provider
       .prewarm_trgm_scalar(name, arg_cnt, scope, &mut seen_mask);
   }
-}
-
-/// Builds a `SysEvalHost` backed by `PgExecProvider` for IF80/IF188 `pg_trgm` threshold probing.
-#[cfg(feature = "pg_trgm")]
-#[doc(hidden)]
-pub fn build_trgm_probe_host_for_test<B: KvStore + Clone + 'static>(
-  engine: &EngineCtx<B>,
-  auth: &SessionIdentity,
-  guc: &HashMap<String, String>,
-) -> (
-  Rc<SysEvalHost<impl SysViewHostSpi>>,
-  Rc<RefCell<PluginRegistry>>,
-) {
-  let org_id = OrgId::new(auth.tenant_id.get());
-  let db_id = DatabaseId::new(auth.db_id.get());
-  let sys_auth = AnyDbSysviewSessionIdentity::database_scoped(
-    org_id,
-    db_id,
-    RoleId::new(auth.principal_id.get()),
-    auth.db_name.as_ref(),
-    auth.tenant_name.as_ref(),
-    auth.principal_name.as_ref(),
-  );
-  let mut sys_ctx = SysContext::new(sys_auth, now_sec(), 1);
-  for (key, value) in guc {
-    sys_ctx.setting_li.push((key.clone(), value.clone()));
-  }
-  let guc_sink = Rc::new(RefCell::new(Vec::new()));
-  let sys_ctx = sys_ctx.with_guc_sink(Rc::clone(&guc_sink));
-  let mut merged = engine
-    .plugin
-    .reg
-    .borrow()
-    .scoped_view(engine.plugin_scope(org_id, db_id));
-  for (key, value) in guc {
-    merged.set_guc(key, value.clone());
-  }
-  let plugin_reg = Rc::new(RefCell::new(merged));
-  let source = SnapshotSource::new(
-    org_id,
-    Vec::new(),
-    Vec::new(),
-    Vec::new(),
-    Vec::new(),
-    Vec::new(),
-  );
-  let mut provider = PgExecProvider::<B, UnavailableAdvisory, UnavailableRefill>::base(
-    PgSysViewProvider::new(sys_ctx, source),
-    UnavailableAdvisory,
-    UnavailableRefill,
-  )
-  .with_plugin_reg(Rc::clone(&plugin_reg));
-  provider.guc_update_li = Some(guc_sink);
-  let host = Rc::new(SysEvalHost::new(provider).with_plugin_reg(Rc::clone(&plugin_reg)));
-  (host, plugin_reg)
 }

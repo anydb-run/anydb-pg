@@ -8,7 +8,7 @@ use super::{
   acl_owner_to::require_object_owner,
   context::{DdlCtx, PluginDdl, node_id_part_li, resolve_object_schema},
   database_role::{exec_drop_org, require_table_owner, require_tenant_admin},
-  extension_drop::drop_extension_scope,
+  extension_drop::{drop_extension_scope, live_extension_exists_in_txn},
   policy_trigger::resolve_trigger_relation,
   prelude::*,
   routine::exec_drop_function,
@@ -79,6 +79,7 @@ fn resolve_dropped_table<B: KvStore + Clone + 'static>(
 pub(super) async fn exec_drop<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   drop: &DropStmt,
+  txn: Option<&SharedTxn<B>>,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
 ) -> PgResult<()> {
   let DdlCtx {
@@ -208,7 +209,7 @@ pub(super) async fn exec_drop<B: KvStore + Clone + 'static>(
             &seq_name,
           );
           remove_sequence_watermark(engine, seq_key, budget).await?;
-          let _ = catalog_store::delete_obj_acl(
+          catalog_store::delete_obj_acl(
             &engine.catalog.kv,
             OrgId::new(auth.tenant_id.get()),
             DatabaseId::new(auth.db_id.get()),
@@ -216,8 +217,9 @@ pub(super) async fn exec_drop<B: KvStore + Clone + 'static>(
             seq_oid,
             budget,
           )
-          .await;
-          let _ = catalog_store::delete_obj_owner(
+          .await
+          .map_err(store_diag)?;
+          catalog_store::delete_obj_owner(
             &engine.catalog.kv,
             OrgId::new(auth.tenant_id.get()),
             DatabaseId::new(auth.db_id.get()),
@@ -225,7 +227,8 @@ pub(super) async fn exec_drop<B: KvStore + Clone + 'static>(
             seq_oid,
             budget,
           )
-          .await;
+          .await
+          .map_err(store_diag)?;
           {
             let mut acl = engine.catalog.acl.borrow_mut();
             acl.drop_obj_acl(
@@ -464,6 +467,7 @@ pub(super) async fn exec_drop<B: KvStore + Clone + 'static>(
           txn: plugin_txn,
           budget,
         },
+        txn,
         arena,
         drop,
         sql,
@@ -476,22 +480,11 @@ pub(super) async fn exec_drop<B: KvStore + Clone + 'static>(
       // deleting any catalog row.
       if !drop.if_exists {
         for name in &name_li {
-          let local = engine.plugin.host.is_ext_installed(
-            OrgId::new(auth.tenant_id.get()),
-            DatabaseId::new(auth.db_id.get()),
-            name,
-          );
+          let org_id = OrgId::new(auth.tenant_id.get());
+          let db_id = DatabaseId::new(auth.db_id.get());
+          let local = engine.plugin.host.is_ext_installed(org_id, db_id, name);
           let live = !local
-            && catalog_store::live_extension_record(
-              &engine.catalog.kv,
-              OrgId::new(auth.tenant_id.get()),
-              DatabaseId::new(auth.db_id.get()),
-              name,
-              budget,
-            )
-            .await
-            .map_err(store_diag)?
-            .is_some();
+            && live_extension_exists_in_txn(engine, txn, org_id, db_id, name, budget).await?;
           if !local && !live {
             return Err(pg_error(
               SQLSTATE_UNDEFINED_OBJECT,
@@ -502,7 +495,13 @@ pub(super) async fn exec_drop<B: KvStore + Clone + 'static>(
       }
       let cascade = matches!(drop.behavior, Some(DropBehavior::Cascade));
       for name in &name_li {
-        drop_extension_scope(engine, auth, plugin_txn, name, cascade, budget).await?;
+        let plugin = super::context::PluginDdl {
+          engine,
+          auth,
+          txn: plugin_txn,
+          budget,
+        };
+        drop_extension_scope(plugin, txn, name, cascade).await?;
       }
     }
     DropKind::Org => {

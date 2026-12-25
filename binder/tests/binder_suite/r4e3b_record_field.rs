@@ -250,7 +250,13 @@ fn outer_record_field_binds_through_a_parameter() -> Result<(), Error> {
 #[test]
 fn non_target_star_expression_stays_unsupported() {
   let result = bind_plain("SELECT ((ROW(1, 'ok')).*).f1");
-  assert!(result.is_err());
+  assert!(
+    matches!(
+      result,
+      Err(Error::Unsupported("star in a scalar expression"))
+    ),
+    "unexpected error: {result:?}"
+  );
 }
 
 #[test]

@@ -308,3 +308,51 @@ fn truncate_cascade_terminates_on_cycles_and_partitioned_children() -> TestResul
     Ok::<(), String>(())
   })
 }
+
+#[test]
+fn truncate_rejects_corrupt_marker_key_explicitly() -> TestResult {
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(async {
+    let (engine, mut session, _org_auth) = setup("r7c7_marker_org", "r7c7_marker_db").await?;
+    exec_all(
+      &mut session,
+      "CREATE TABLE corrupt_mk (id int PRIMARY KEY);",
+    )
+    .await?;
+
+    let (org_id, db_id, tid) = {
+      let dir = engine.probe().dir.borrow();
+      let org_id = dir
+        .org("r7c7_marker_org")
+        .ok_or_else(|| String::from("r7c7_marker_org missing"))?;
+      let db_id = dir
+        .database(org_id, "r7c7_marker_db")
+        .ok_or_else(|| String::from("r7c7_marker_db missing"))?;
+      let entry = dir
+        .table(org_id, db_id, "corrupt_mk")
+        .ok_or_else(|| String::from("corrupt_mk table missing"))?;
+      (org_id.get(), db_id.get(), entry.meta.table_id.get())
+    };
+
+    let bad_key = anydb_catalog::repl_snapshot_key(
+      org_id,
+      db_id,
+      &format!("__anydb_truncate__{tid}:not_a_version"),
+    );
+    engine
+      .probe()
+      .kv
+      .put_raw(&bad_key, &[1, 0], TimeoutBudget::empty())
+      .await
+      .map_err(|e| e.to_string())?;
+
+    let diag = expect_diag(&mut session, "TRUNCATE corrupt_mk").await?;
+    assert_eq!(diag.sqlstate, "XX000");
+    assert!(
+      diag.message.contains("corrupt truncate marker key"),
+      "unexpected message: {}",
+      diag.message
+    );
+    Ok::<(), String>(())
+  })
+}

@@ -151,13 +151,16 @@ fn frozen_account_invalidation_rejects_and_restores_login() -> TestResult {
       .map_err(|d| d.message.to_string())?;
 
     set_frozen(&engine, org.tenant_id, role.role_id.get(), true).await?;
-    assert!(auth.resolve_auth(&req, None, &token).await.is_err());
-    assert!(
-      engine
-        .validate_session_access(&lookup.identity, false, TimeoutBudget::empty())
-        .await
-        .is_err()
-    );
+    let auth_err = auth
+      .resolve_auth(&req, None, &token)
+      .await
+      .expect_err("frozen role must fail resolve_auth");
+    assert_eq!(auth_err, anydb_spi_tenant::TenantErr::InvalidCredential);
+    let access_diag = engine
+      .validate_session_access(&lookup.identity, false, TimeoutBudget::empty())
+      .await
+      .expect_err("frozen role must fail validate_session_access");
+    assert_eq!(access_diag.sqlstate, "28000");
 
     set_frozen(&engine, org.tenant_id, role.role_id.get(), false).await?;
     metric.reset();
@@ -255,7 +258,8 @@ fn single_flight_coalesces_concurrent_cold_org_snapshot_loads_to_one_tso() -> Te
     timeout(Duration::from_millis(200), entered.notified()).await?;
     resume.notify_one();
     for h in auth_handles {
-      assert!(h.await?.is_ok());
+      let tso = h.await?.map_err(|d| d.message)?;
+      assert!(tso.get() > 0);
     }
     assert_eq!(
       metric.begin_cnt.get(),
@@ -363,12 +367,16 @@ fn different_roles_of_same_org_do_not_block_cold_role_snapshot_load() -> TestRes
       engine.validate_session_access(&bob_id, false, TimeoutBudget::empty()),
     )
     .await?;
-    assert!(
-      second.is_ok(),
-      "another role of the same org must not wait on alice's role load"
-    );
+    let second_tso = second.map_err(|d| {
+      format!(
+        "another role of the same org must not wait on alice's role load: {}",
+        d.message
+      )
+    })?;
+    assert!(second_tso.get() > 0);
     resume.notify_one();
-    assert!(first.await?.is_ok());
+    let first_tso = first.await?.map_err(|d| d.message)?;
+    assert!(first_tso.get() > 0);
     Ok(())
   }))
 }

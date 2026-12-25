@@ -5,7 +5,8 @@
 //! worker invalidation families, and the second node applies the drained events
 //! without any node-to-node RPC.
 
-use std::{error, rc::Rc};
+use core::{convert::Infallible, num::NonZeroU64, time::Duration};
+use std::{error, net::Ipv4Addr, rc::Rc};
 
 use anydb_autoid::{AutoIdKey, AutoIdKind, AutoIdStore, KvAutoIdStore};
 use anydb_base::{
@@ -15,23 +16,139 @@ use anydb_base::{
 use anydb_catalog::{ColumnMeta, ReplicaIdentity, TableKey};
 use anydb_cdc::{InvalidationKey, WatchPayload};
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_net::CancelRegistry;
+use anydb_net::{
+  CancelRegistry, CoreHook, CoreServer, IdleSlotHandle, NetListener, NetTcpStream, NetUdsStream,
+  Shutdown,
+};
 use anydb_pg_engine::{
   AnyDbBuilder, AnyDbConfig, CreateRoleSpec, EmbedSqlSession, Error as AnydbError,
   RuntimeInvalidation, auth::auth_lookup, cluster::LocalAbortHook,
 };
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_pg_server::{CancelSecret, IdlePoolGroup};
-use anydb_spi_tenant::CapMask;
-use anydb_spi_type::EngineId;
+use anydb_pg_server::{CancelSecret, IdlePoolGroup, PgIdleSession};
+use anydb_spi_net::{
+  HandshakeOutcome, NetErr, ProtocolServerSpi, RawConn, SpiResumedConn, SpiRunOutcome,
+};
+use anydb_spi_tenant::{CapMask, SessionIdentity};
+use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, PrincipalId, TenantId};
 use cdc::{rt, scalar};
 use flaky_feed::FlakyFeed;
-use hio_sync::AbortSource;
+use hio::current_net_core;
+use hio_conn::{CoreCfg, ListenerCfg};
+use hio_sync::{AbortSource, AbortToken};
 use simple::exec;
 use support::SimEngine;
 use watch::{drain_after_commit, drain_in_order};
 
 use crate::{cdc, flaky_feed, simple, support, watch};
+
+pub(super) struct StubHook;
+
+impl<H: ProtocolServerSpi> CoreHook<H> for StubHook {
+  fn conn_started(&self, _id: u64, _conn: &mut H::Conn) {}
+  async fn conn_closed(&self, _id: u64) {}
+}
+
+pub(super) struct StubHandler;
+
+impl ProtocolServerSpi for StubHandler {
+  type TcpStream = NetTcpStream;
+  type UdsStream = NetUdsStream;
+  type Conn = ();
+  type Session = PgIdleSession;
+  type UserTls = Infallible;
+
+  async fn handshake(
+    &self,
+    _raw: RawConn<Self::TcpStream, Self::UdsStream>,
+    _abort: AbortToken,
+  ) -> Result<HandshakeOutcome<Self::Conn>, NetErr> {
+    Ok(HandshakeOutcome::Cancel)
+  }
+
+  async fn run_active(
+    &self,
+    _conn: Self::Conn,
+    _abort: AbortToken,
+    _idle_park_delay: Duration,
+  ) -> SpiRunOutcome<Self> {
+    SpiRunOutcome::Closed
+  }
+
+  async fn resume(
+    &self,
+    _idle: SpiResumedConn<Self>,
+    _abort: AbortToken,
+  ) -> Result<Self::Conn, NetErr> {
+    Ok(())
+  }
+}
+
+pub(super) fn attach_listener_slots(
+  idle: &IdlePoolGroup,
+) -> Result<
+  (
+    CoreServer<StubHandler, StubHook>,
+    IdleSlotHandle<PgIdleSession>,
+  ),
+  Box<dyn error::Error>,
+> {
+  let listener = NetListener::bind_tcp(
+    current_net_core(),
+    (Ipv4Addr::LOCALHOST, 0),
+    ListenerCfg::default(),
+  )?;
+  let core = CoreServer::build(
+    listener,
+    StubHandler,
+    StubHook,
+    CoreCfg::default(),
+    Shutdown::new(),
+  )?;
+  let slots = core.idle_slot_handle();
+  idle.attach(slots.clone(), core.idle_sweep_waker());
+  Ok((core, slots))
+}
+
+pub(super) fn park_test_session(
+  slots: &IdleSlotHandle<PgIdleSession>,
+  pid: u32,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  admitted: Tso,
+  secret: CancelSecret,
+) {
+  const FALLBACK_PRINCIPAL: PrincipalId = PrincipalId::from_nonzero(NonZeroU64::MIN);
+  let auth = Rc::new(SessionIdentity {
+    engine_id: EngineId::PG,
+    tenant_id: TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT),
+    tenant_name: "org".into(),
+    db_id: SpiDatabaseId::new(db_id.get()),
+    db_name: "db".into(),
+    principal_id: FALLBACK_PRINCIPAL,
+    principal_name: "role".into(),
+    is_superuser: false,
+    is_system: false,
+    can_replicate: false,
+    require_tls: false,
+    timeout_ceiling_ms: u64::MAX,
+  });
+  let session = PgIdleSession {
+    pid,
+    conn_epoch: 0,
+    proto_ver: anydb_pg_proto::PROTOCOL_VERSION_3 as u32,
+    replication: false,
+    secret,
+    auth,
+    bypass_rls: false,
+    pending: None,
+    peer: None,
+    idle_timeout_ms: 0,
+    admitted,
+  };
+  let token = AbortSource::new().token();
+  slots.test_insert(u64::from(pid), session, token);
+}
 
 type TestResult = Result<(), Box<dyn error::Error>>;
 

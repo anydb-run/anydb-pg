@@ -323,7 +323,13 @@ fn parameter_counts_are_bounded() {
   // `Bind` with a huge count must fail before reserving memory.
   let raw = [b'B', 0, 0, 0, 10, 0, 0, 0, 0, 0x7f, 0xff];
   let mut input = raw.as_slice();
-  assert!(FeMessage::parse(&mut input).is_err());
+  assert!(matches!(
+    FeMessage::parse(&mut input),
+    Err(ProtoError::LengthLimit {
+      what: "parameter format count",
+      len: 0x7fff,
+    })
+  ));
 }
 
 #[test]
@@ -413,8 +419,14 @@ fn sqlstate_round_trip() {
     "08P01".parse::<SqlState>().unwrap(),
     SqlState::PROTOCOL_VIOLATION
   );
-  assert!("08P0".parse::<SqlState>().is_err());
-  assert!("08P0!".parse::<SqlState>().is_err());
+  assert!(matches!(
+    "08P0".parse::<SqlState>(),
+    Err(ProtoError::BadValue("sqlstate"))
+  ));
+  assert!(matches!(
+    "08P0!".parse::<SqlState>(),
+    Err(ProtoError::BadValue("sqlstate"))
+  ));
   let base = Error::Conflict;
   assert_eq!(SqlState::from(&base), SqlState::SERIALIZATION_FAILURE);
 }
@@ -586,6 +598,12 @@ fn borrowed_parse_and_bind_into_reuse_buffers_without_boxing() {
   assert_eq!(bind.param_format_li.as_ptr(), fmt_ptr);
   assert_eq!(bind.param_li.as_ptr(), val_ptr);
 
-  assert!(decode_parse_into(&mut parse, b"unterminated").is_err());
-  assert!(decode_bind_into(&mut bind, b"p\0s\0").is_err());
+  assert!(matches!(
+    decode_parse_into(&mut parse, b"unterminated"),
+    Err(ProtoError::MissingNul)
+  ));
+  assert!(matches!(
+    decode_bind_into(&mut bind, b"p\0s\0"),
+    Err(ProtoError::Eof { need: 2, got: 0 })
+  ));
 }

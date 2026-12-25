@@ -8,7 +8,9 @@ use core::{
 };
 use std::rc::Rc;
 
-use anydb_pg_sysview::{AdvisoryCall, AdvisoryKey, AdvisoryOp, AdvisoryRemote, AdvisoryReply};
+use anydb_pg_sysview::{
+  AdvisoryCall, AdvisoryKey, AdvisoryOp, AdvisoryRemote, AdvisoryReply, Error,
+};
 
 /// Operations observed by the test host callback.
 type SeenOpLi = Rc<RefCell<Vec<AdvisoryOp>>>;
@@ -62,14 +64,26 @@ fn replays_multiple_advisory_operations_across_suspends() {
   };
 
   assert_eq!(remote.take_reply(first), None);
-  assert!(remote.request(first).is_err());
+  let err = remote
+    .request(first)
+    .expect_err("unanswered remote request must defer via LockNotAvailable");
+  assert!(
+    matches!(err, Error::LockNotAvailable(_)),
+    "expected LockNotAvailable, got {err:?}"
+  );
   block_on(remote.resolve_pending(&call)).expect("first operation resolves");
   assert_eq!(seen.borrow().as_slice(), &[first]);
 
   remote.reset_cursor();
   assert_eq!(remote.take_reply(first), Some(AdvisoryReply::Granted));
   assert_eq!(remote.take_reply(second), None);
-  assert!(remote.request(second).is_err());
+  let err = remote
+    .request(second)
+    .expect_err("second remote request must defer via LockNotAvailable");
+  assert!(
+    matches!(err, Error::LockNotAvailable(_)),
+    "expected LockNotAvailable, got {err:?}"
+  );
   block_on(remote.resolve_pending(&call)).expect("second operation resolves");
   assert_eq!(seen.borrow().as_slice(), &[first, second]);
 
@@ -92,7 +106,13 @@ fn shared_acquire_and_unlock_forward_with_their_mode() {
     blocking: false,
     shared: true,
   };
-  assert!(remote.request(acquire).is_err());
+  let err = remote
+    .request(acquire)
+    .expect_err("shared acquire must defer via LockNotAvailable");
+  assert!(
+    matches!(err, Error::LockNotAvailable(_)),
+    "expected LockNotAvailable, got {err:?}"
+  );
   block_on(remote.resolve_pending(&call)).expect("shared acquisition resolves");
 
   let unlock = AdvisoryOp::Unlock {
@@ -101,7 +121,13 @@ fn shared_acquire_and_unlock_forward_with_their_mode() {
   };
   remote.reset_cursor();
   assert_eq!(remote.take_reply(acquire), Some(AdvisoryReply::Granted));
-  assert!(remote.request(unlock).is_err());
+  let err = remote
+    .request(unlock)
+    .expect_err("shared unlock must defer via LockNotAvailable");
+  assert!(
+    matches!(err, Error::LockNotAvailable(_)),
+    "expected LockNotAvailable, got {err:?}"
+  );
   block_on(remote.resolve_pending(&call)).expect("shared unlock resolves");
 
   assert_eq!(seen.borrow().as_slice(), &[acquire, unlock]);
@@ -114,7 +140,13 @@ fn reset_cursor_replays_the_same_reply_again() {
     key: AdvisoryKey::Pair(1, 2),
     shared: true,
   };
-  assert!(remote.request(op).is_err());
+  let err = remote
+    .request(op)
+    .expect_err("unanswered unlock must defer via LockNotAvailable");
+  assert!(
+    matches!(err, Error::LockNotAvailable(_)),
+    "expected LockNotAvailable, got {err:?}"
+  );
   block_on(remote.resolve_pending(&call)).expect("operation resolves");
   remote.reset_cursor();
   assert_eq!(remote.take_reply(op), Some(AdvisoryReply::Denied));

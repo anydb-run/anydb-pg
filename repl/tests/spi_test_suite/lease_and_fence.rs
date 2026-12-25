@@ -16,7 +16,7 @@ fn maintain_installs_the_pd_safe_point_after_the_slot_cas() {
   slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
   backend.seed_slot(&slot);
   backend.set_tso(2_000);
-  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup()).expect("sink");
   runtime.block_on(sink.maintain()).expect("maintain");
   let safe_li = backend.safe_li();
   assert_eq!(safe_li.len(), 1);
@@ -37,7 +37,7 @@ fn confirm_skips_writes_when_flush_lsn_does_not_advance() {
     .expect("acquire");
   backend.seed_slot(&slot);
   backend.set_tso(tso_at(100));
-  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup()).expect("sink");
   runtime.block_on(sink.maintain()).expect("initial maintain");
   let safe_after_maintain = backend.safe_cnt();
   assert_eq!(safe_after_maintain, 1);
@@ -76,7 +76,7 @@ fn maintain_renews_a_lease_before_expiry() {
   slot.acquire(owner, 100, cfg.lease_ttl_ms).expect("acquire");
   backend.seed_slot(&slot);
   backend.set_tso(tso_at(1_099));
-  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup()).expect("sink");
   runtime
     .block_on(sink.maintain())
     .expect("renew before expiry");
@@ -104,7 +104,7 @@ fn maintain_rejects_an_expired_lease_without_moving_progress() {
     let original = slot.encode().expect("encode slot");
     backend.seed_slot(&slot);
     backend.set_tso(tso_at(expired_ms));
-    let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+    let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup()).expect("sink");
     let result = runtime.block_on(sink.maintain());
     assert!(
       matches!(result, Err(Error::LeaseFenced(..))),
@@ -132,7 +132,7 @@ fn feedback_rejects_an_expired_lease_without_moving_progress() {
     let original = slot.encode().expect("encode slot");
     backend.seed_slot(&slot);
     backend.set_tso(tso_at(expired_ms));
-    let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+    let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup()).expect("sink");
     sink.begin_txn(300, 299, false).expect("begin");
     sink.commit_txn(300).expect("commit");
     let mut body = Vec::new();
@@ -168,7 +168,7 @@ fn fenced_maintain_never_touches_the_pd_safe_point() {
   slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
   backend.seed_slot(&slot);
   backend.set_tso(2_000);
-  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup()).expect("sink");
   backend.fail_next_cas();
   let result = runtime.block_on(sink.maintain());
   assert!(matches!(result, Err(Error::LeaseFenced(..))));
@@ -184,7 +184,7 @@ fn fenced_finish_keeps_the_new_owner_safe_point() {
   slot.temporary = true;
   slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
   backend.seed_slot(&slot);
-  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup()).expect("sink");
   // The guarded delete loses the race with a new owner.
   backend.fail_next_atomic();
   let result = runtime.block_on(sink.persist_finish());
@@ -204,7 +204,7 @@ fn fenced_drop_keeps_the_new_owner_safe_point() {
   backend.seed_slot(&slot);
   backend.fail_next_atomic();
   runtime.block_on(async {
-    let sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+    let sink = PgReplSink::new(backend.clone(), cfg, slot, setup()).expect("sink");
     drop(sink);
     hio::yield_now().await;
   });
@@ -221,7 +221,7 @@ fn dropped_sink_preserves_advanced_confirmed_position() {
   slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
   backend.seed_slot(&slot);
   backend.set_tso(1_000);
-  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup()).expect("sink");
   let key = row_key();
   let aad = RowKeyAad::new(KeyspaceId::new(3).expect("ks"), &key);
   let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0, aad).expect("encode row");
@@ -279,7 +279,7 @@ fn cancelled_resumed_transaction_never_fabricates_a_commit() {
   let backend = MockBackend::new();
   let slot = SlotState::new("slot_a", "pgoutput", 0);
   backend.seed_slot(&slot);
-  let mut sink = PgReplSink::new(backend, config(), slot, setup());
+  let mut sink = PgReplSink::new(backend, config(), slot, setup()).expect("sink");
   let key = row_key();
   let aad = RowKeyAad::new(KeyspaceId::new(3).expect("ks"), &key);
   let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0, aad).expect("encode row");
@@ -329,14 +329,16 @@ fn cancelled_resumed_transaction_never_fabricates_a_commit() {
     resolved_ts: CommitTs::from_part(0, 100),
     mutation_li: slice::from_ref(&mutation),
   };
-  let result = runtime.block_on(async {
-    sink
-      .encode_batch_abortable(&second_batch, Some(&abort.token()))
-      .await
-  });
+  let err = runtime
+    .block_on(async {
+      sink
+        .encode_batch_abortable(&second_batch, Some(&abort.token()))
+        .await
+    })
+    .expect_err("the open transaction must not be committed");
   assert!(
-    result.is_err(),
-    "the open transaction must not be committed"
+    matches!(err, Error::Protocol(_)),
+    "expected Protocol cancellation error, got {err:?}"
   );
   assert_eq!(sink.queued_cnt(), 0);
 }
@@ -352,7 +354,7 @@ fn dropped_sink_cleanup_checks_the_creation_identity() {
   slot.session_id = 11;
   slot.acquire(11, 1, 10_000_000).expect("acquire");
   backend.seed_slot(&slot);
-  let sink = PgReplSink::new(backend.clone(), cfg, slot.clone(), setup());
+  let sink = PgReplSink::new(backend.clone(), cfg, slot.clone(), setup()).expect("sink");
 
   // A replacement temporary slot reuses the name, session and lease epoch but
   // carries a fresh creation generation.
@@ -384,7 +386,7 @@ fn fenced_finish_checks_the_creation_identity() {
   slot.session_id = 11;
   slot.acquire(11, 1, 10_000_000).expect("acquire");
   backend.seed_slot(&slot);
-  let mut sink = PgReplSink::new(backend.clone(), cfg, slot.clone(), setup());
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot.clone(), setup()).expect("sink");
 
   let mut replaced = SlotState::new("slot_a", "pgoutput", 0);
   replaced.temporary = true;
@@ -395,4 +397,80 @@ fn fenced_finish_checks_the_creation_identity() {
   runtime.block_on(sink.persist_finish()).expect("finish");
   assert_eq!(backend.slot("slot_a"), replaced);
   assert!(backend.delete_li().is_empty());
+}
+
+#[test]
+fn persistent_fenced_finish_returns_lease_fenced_and_preserves_persisted_progress() {
+  let runtime = MockRuntime::new().expect("runtime");
+
+  // 1. Preemption between `get` and `compare_and_put` on a persistent slot
+  //    must return `Error::LeaseFenced` and disarm `Drop` without extra `get`.
+  let backend = MockBackend::new();
+  let cfg = config();
+  let mut slot = SlotState::new("slot_a", "pgoutput", 0);
+  slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
+  backend.seed_slot(&slot);
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+  backend.fail_next_cas();
+  let res = runtime.block_on(sink.persist_finish());
+  assert!(matches!(res, Err(Error::LeaseFenced(..))));
+  let gets_after = backend.get_cnt();
+  runtime.block_on(async {
+    drop(sink);
+    for _ in 0..4 {
+      hio::yield_now().await;
+    }
+  });
+  assert_eq!(backend.get_cnt(), gets_after);
+
+  // 2. Successful persistent finish releases the freshly read `persisted` row
+  //    so confirmed progress never regresses to an earlier `self.slot` snapshot.
+  let backend2 = MockBackend::new();
+  let cfg2 = config();
+  let mut stale_slot = SlotState::new("slot_b", "pgoutput", 0);
+  stale_slot
+    .acquire(cfg2.owner_id, 1, 10_000_000)
+    .expect("acquire");
+  let mut advanced = stale_slot.clone();
+  let advanced_lsn = LsnTsoCodec::end_lsn(500);
+  advanced.acknowledge(advanced_lsn).expect("ack");
+  backend2.seed_slot(&advanced);
+  let mut sink2 = PgReplSink::new(backend2.clone(), cfg2, stale_slot, setup());
+  runtime.block_on(sink2.persist_finish()).expect("finish");
+  let released = backend2.slot("slot_b");
+  assert_eq!(released.lease_owner, 0);
+  assert_eq!(released.confirmed_flush_lsn, advanced_lsn);
+  assert_eq!(released.confirmed_commit_ts, 500);
+}
+
+#[test]
+fn temporary_finish_safe_point_error_propagates_without_extra_drop_get() {
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  let cfg = config();
+  let mut slot = SlotState::new("slot_tmp", "pgoutput", 0);
+  slot.temporary = true;
+  slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
+  backend.seed_slot(&slot);
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+  backend.fail_next_delete_safe_point();
+
+  let err = runtime
+    .block_on(sink.persist_finish())
+    .expect_err("safe point delete failure must propagate");
+  assert!(matches!(err, Error::Protocol(_)));
+  assert!(backend.delete_li().is_empty());
+
+  let gets_after_finish = backend.get_cnt();
+  runtime.block_on(async {
+    drop(sink);
+    for _ in 0..4 {
+      hio::yield_now().await;
+    }
+  });
+  assert_eq!(
+    backend.get_cnt(),
+    gets_after_finish,
+    "Drop must stay disarmed after temporary slot deletion"
+  );
 }

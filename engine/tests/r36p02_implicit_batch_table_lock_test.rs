@@ -2,10 +2,10 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_base::{TimeoutBudget, TimeoutCeiling, hlc_to_tso_u64};
 use anydb_catalog::{
-  Catalog, SYS_ADVISORY_LOCK, TableLockHolderId, TableLockScope, hlc_to_tso_u64,
-  parse_table_lock_holder_key, table_boundary, table_prefix_with,
+  Catalog, SYS_ADVISORY_LOCK, TableLockHolderId, TableLockScope, parse_table_lock_holder_key,
+  table_boundary, table_prefix_with,
 };
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};

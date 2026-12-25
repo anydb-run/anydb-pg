@@ -1,7 +1,7 @@
 //! HNSW graph connection and storage byte metering helpers.
 
-use anydb_base::{DatabaseId, OrgId, RawUsageDelta, TimeoutBudget};
-use anydb_index::{KvHnsw, KvHnswIndex, NodeWrite, VectorMetric};
+use anydb_base::{DatabaseId, OrgId, RawUsageDelta};
+use anydb_index::KvHnswIndex;
 use anydb_spi_kv::{
   KeyRange, KvBatch, KvPair, KvResult, KvStore, ScanStatus, ShardFence, VersionedVal, WriteItem,
 };
@@ -35,63 +35,6 @@ pub(crate) fn record_hnsw_index_usage<B: KvStore + Clone + 'static, I: KvStore>(
     return;
   }
   engine.record_sidecar_usage(org_id, db_id, &RawUsageDelta::new(0, 0, delta), commit_ts);
-}
-
-/// Minimal graph index wrapper used by the HNSW usage metering integration test.
-#[doc(hidden)]
-pub struct HnswUsageIndexForTest<B: KvStore + Clone + 'static> {
-  index: KvHnswIndex<HnswGraphConn<B>>,
-}
-
-impl<B: KvStore + Clone + 'static> HnswUsageIndexForTest<B> {
-  /// Creates an index connected through the internal graph adapter.
-  pub fn new(
-    backend: B,
-    spec: KvHnsw,
-    metric: VectorMetric,
-    max_conn: usize,
-  ) -> anydb_index::Result<Self> {
-    let index = KvHnswIndex::new(HnswGraphConn::new(backend), spec, metric, max_conn)?;
-    Ok(Self { index })
-  }
-
-  /// Persists and queues a batch of nodes.
-  pub async fn put_and_enqueue_batch(
-    &mut self,
-    node_li: &[NodeWrite<'_>],
-    budget: TimeoutBudget,
-  ) -> anydb_index::Result<()> {
-    self.index.put_and_enqueue_batch(node_li, budget).await
-  }
-
-  /// Drains up to `limit` queued nodes into the graph.
-  pub async fn flush_delta(
-    &mut self,
-    limit: usize,
-    budget: TimeoutBudget,
-  ) -> anydb_index::Result<usize> {
-    self.index.flush_delta(limit, budget).await
-  }
-
-  /// Marks one graph node as a tombstone.
-  pub async fn mark_tombstone(
-    &mut self,
-    node: u64,
-    budget: TimeoutBudget,
-  ) -> anydb_index::Result<()> {
-    self.index.mark_tombstone(node, budget).await
-  }
-
-  /// Moves the buffered graph delta into the engine usage ledger.
-  pub fn record_usage(&self, engine: &EngineCtx<B>, org_id: OrgId, db_id: DatabaseId) {
-    record_hnsw_index_usage(engine, org_id, db_id, &self.index);
-  }
-
-  /// Takes the pending graph usage delta and its commit timestamp.
-  #[must_use]
-  pub fn take_usage_delta(&self) -> (i64, u64) {
-    self.index.take_usage_delta()
-  }
 }
 
 impl<B: KvStore> KvStore for HnswGraphConn<B> {

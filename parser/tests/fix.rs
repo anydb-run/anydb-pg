@@ -1,7 +1,7 @@
 //! Regression coverage for the Wave 1 parser correctness fixes.
 
 use anydb_pg_parser::{
-  CreateObject, DropBehavior, Expr, FromKind, Literal, Node, SetExpr, Stmt, parse,
+  CreateObject, DropBehavior, ErrorKind, Expr, FromKind, Literal, Node, SetExpr, Stmt, parse,
 };
 
 fn first_stmt_id(sql: &str) -> (anydb_pg_parser::Parsed<'_>, anydb_pg_parser::StmtId) {
@@ -135,8 +135,10 @@ fn escape_string_decodes_hex_octal_and_rejects_nul() {
   assert_eq!(string_literal(r"E'\x41'"), "A");
   assert_eq!(string_literal(r"E'\X41'"), "X41");
   assert_eq!(string_literal(r"E'\303\251'"), "é");
-  assert!(anydb_pg_parser::parse_expression(r"E'\x00'").is_err());
-  assert!(anydb_pg_parser::parse_expression(r"E'\0'").is_err());
+  let err = anydb_pg_parser::parse_expression(r"E'\x00'").expect_err("expected BadEscape");
+  assert_eq!(err.kind, ErrorKind::BadEscape);
+  let err = anydb_pg_parser::parse_expression(r"E'\0'").expect_err("expected BadEscape");
+  assert_eq!(err.kind, ErrorKind::BadEscape);
 }
 
 #[test]
@@ -205,22 +207,48 @@ fn grant_behaviour_and_grant_option_are_recorded() {
 
 #[test]
 fn radix_literals_reject_trailing_digits() {
-  assert!(anydb_pg_parser::parse_expression("0b102").is_err());
-  assert!(anydb_pg_parser::parse_expression("0o78").is_err());
-  assert!(anydb_pg_parser::parse_expression("0b101").is_ok());
-  assert!(anydb_pg_parser::parse_expression("0o17").is_ok());
+  let err = anydb_pg_parser::parse_expression("0b102").expect_err("expected BadNumber");
+  assert_eq!(err.kind, ErrorKind::BadNumber);
+  let err = anydb_pg_parser::parse_expression("0o78").expect_err("expected BadNumber");
+  assert_eq!(err.kind, ErrorKind::BadNumber);
+
+  let (arena, id) = anydb_pg_parser::parse_expression("0b101").expect("valid binary literal");
+  assert!(matches!(
+    arena.expr(id),
+    Expr::Literal {
+      lit: Literal::Integer { .. },
+      ..
+    }
+  ));
+  let (arena, id) = anydb_pg_parser::parse_expression("0o17").expect("valid octal literal");
+  assert!(matches!(
+    arena.expr(id),
+    Expr::Literal {
+      lit: Literal::Integer { .. },
+      ..
+    }
+  ));
 }
 
 #[test]
 fn with_clause_rejects_non_dml_statements() {
-  assert!(parse("WITH c AS (SELECT 1) DROP TABLE t").is_err());
-  assert!(parse("WITH c AS (SELECT 1) SELECT * FROM c").is_ok());
-  assert!(parse("WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c").is_ok());
+  let err = parse("WITH c AS (SELECT 1) DROP TABLE t").expect_err("expected Syntax error");
+  assert_eq!(err.kind, ErrorKind::Syntax);
+
+  let (parsed, id) = first_stmt_id("WITH c AS (SELECT 1) SELECT * FROM c");
+  assert!(matches!(parsed.arena.stmt(id), Stmt::Select(_)));
+
+  let (parsed, id) = first_stmt_id("WITH c AS (SELECT 1) INSERT INTO t SELECT * FROM c");
+  assert!(matches!(parsed.arena.stmt(id), Stmt::Insert(_)));
 }
 
 #[test]
 fn unclosed_parentheses_are_errors() {
-  assert!(parse("SELECT (1").is_err());
-  assert!(parse("SELECT f(1, 2").is_err());
-  assert!(parse("SELECT f(1, 2)").is_ok());
+  let err = parse("SELECT (1").expect_err("expected Syntax error");
+  assert_eq!(err.kind, ErrorKind::Syntax);
+  let err = parse("SELECT f(1, 2").expect_err("expected Syntax error");
+  assert_eq!(err.kind, ErrorKind::Syntax);
+
+  let (parsed, id) = first_stmt_id("SELECT f(1, 2)");
+  assert!(matches!(parsed.arena.stmt(id), Stmt::Select(_)));
 }

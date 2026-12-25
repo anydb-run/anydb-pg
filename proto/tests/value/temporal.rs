@@ -1,7 +1,7 @@
 use anydb_base::{Datum, JsonbDoc, MICRO_PER_DAY, SqlInterval, SqlType};
 use anydb_pg_proto::{
-  DecodeBuf, FormatCode, PG_EPOCH_UNIX_DAY, PG_EPOCH_UNIX_MICRO, TimeZoneSpec, encode_datum_binary,
-  encode_datum_text, encode_datum_typed, encode_datum_typed_tz,
+  DecodeBuf, FormatCode, PG_EPOCH_UNIX_DAY, PG_EPOCH_UNIX_MICRO, ProtoError, TimeZoneSpec,
+  encode_datum_binary, encode_datum_text, encode_datum_typed, encode_datum_typed_tz,
 };
 use jiff::Timestamp;
 
@@ -261,7 +261,10 @@ fn temporal_and_extension_text_decode() {
     Datum::Time(3_723_000_000)
   );
   // `time` is restricted to the PostgreSQL range `00:00:00..=24:00:00`.
-  assert!(buf.decode_text(SqlType::Time, b"-00:00:01.5").is_err());
+  assert!(matches!(
+    buf.decode_text(SqlType::Time, b"-00:00:01.5"),
+    Err(ProtoError::BadValue("time"))
+  ));
   assert_eq!(
     buf.decode_text(SqlType::Time, b"24:00:00").unwrap(),
     Datum::Time(MICRO_PER_DAY)

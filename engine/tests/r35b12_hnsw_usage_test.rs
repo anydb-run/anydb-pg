@@ -1,87 +1,72 @@
-//! HNSW graph connection and storage byte metering migrated from inline module.
+//! End-to-end SQL vector DML and HNSW storage usage accounting regression test.
 
-use std::error::Error;
+use std::{error::Error, rc::Rc};
 
-use anydb_base::{DatabaseId, IndexId, OrgId, TimeoutBudget};
-use anydb_index::{KvHnsw, NodeWrite, VectorMetric};
-use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
-use anydb_pg_engine::{AnyDbConfig, EngineCtx, tier2::HnswUsageIndexForTest};
-use anydb_spi_kv::{KeyRange, KvStore};
+use anydb_base::TimeoutCeiling;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
 use hio::MockRuntime;
-use ordkey::prefix_end;
 
-async fn prefix_byte(backend: &ScopedMemKvStore, prefix: &[u8]) -> u64 {
-  let Some(end) = prefix_end(prefix) else {
-    return 0;
-  };
-  backend
-    .scan(&KeyRange::forward(prefix, end, 100_000), None, None)
-    .await
-    .unwrap_or_default()
-    .into_iter()
-    .map(|pair| {
-      let byte = pair.key.len().saturating_add(pair.val.len());
-      u64::try_from(byte).unwrap_or(u64::MAX)
-    })
-    .sum()
-}
+#[path = "support/pl_sql.rs"]
+mod pl_sql;
+#[path = "support/mod.rs"]
+mod support;
 
+#[cfg(feature = "pgvector")]
 #[test]
-fn hnsw_usage_delta_closes_against_physical_rows() -> Result<(), Box<dyn Error>> {
+fn hnsw_usage_delta_tracks_sql_vector_dml_and_index_bytes() -> Result<(), Box<dyn Error>> {
   MockRuntime::new()?.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
-    let cluster = MockKvCluster::new();
-    let codec = cluster.register_keyspace("anydb")?;
-    let backend = cluster.scoped(codec.clone());
-    let engine = EngineCtx::from_backend_with_keyspace(backend.clone(), codec, &cfg)?;
-    let spec = KvHnsw {
-      phys_table_id: 4096,
-      index_id: IndexId::new(7),
-    };
-    let prefix = spec.base_prefix()?;
-    let mut index = HnswUsageIndexForTest::new(engine.kv_backend(), spec, VectorMetric::L2, 16)?;
-    let org_id = OrgId::new(1);
-    let db_id = DatabaseId::new(2);
-    let budget = TimeoutBudget::empty();
+    let engine = Rc::new(support::mock_engine(&cfg)?);
+    let (org, db, role) = engine
+      .seed("vec_org", "vec_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(org.clone(), db.clone(), role).identity;
+    let org_id = anydb_base::OrgId::new(org.tenant_id);
+    let db_id = db.db_id;
+    let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
 
-    let vector = [1.0_f32, 0.0];
-    let write_li = [NodeWrite {
-      node: 1,
-      vector: &vector,
-      neighbor_li: &[],
-    }];
-    index.put_and_enqueue_batch(&write_li, budget).await?;
-    while index.flush_delta(16, budget).await? > 0 {}
-    index.record_usage(&engine, org_id, db_id);
-    let expected = prefix_byte(&backend, &prefix).await;
-    let actual = i128::from(engine.committed_usage(org_id, db_id).storage_byte_delta);
-    assert_eq!(actual, i128::from(expected));
-    assert!(actual >= 0);
-    assert!(expected > 0);
+    pl_sql::exec_all(
+      &mut sess,
+      "CREATE EXTENSION IF NOT EXISTS vector;
+       CREATE TABLE vecs (id int8 PRIMARY KEY, emb vector(3));
+       CREATE INDEX vecs_hnsw ON vecs USING hnsw (emb vector_l2_ops);",
+    )
+    .await?;
+    let after_ddl = engine.committed_usage(org_id, db_id).storage_byte_delta;
+    assert!(after_ddl >= 0);
 
-    let updated = [0.0_f32, 1.0];
-    let update_li = [NodeWrite {
-      node: 1,
-      vector: &updated,
-      neighbor_li: &[],
-    }];
-    index.put_and_enqueue_batch(&update_li, budget).await?;
-    while index.flush_delta(16, budget).await? > 0 {}
-    index.record_usage(&engine, org_id, db_id);
-    let expected = prefix_byte(&backend, &prefix).await;
-    let actual = i128::from(engine.committed_usage(org_id, db_id).storage_byte_delta);
-    assert_eq!(actual, i128::from(expected));
-    assert!(actual >= 0);
+    pl_sql::exec_all(
+      &mut sess,
+      "INSERT INTO vecs VALUES (1, '[1,0,0]'), (2, '[0,1,0]'), (3, '[0,0,1]');",
+    )
+    .await?;
+    let after_insert = engine.committed_usage(org_id, db_id).storage_byte_delta;
+    assert!(
+      after_insert > after_ddl,
+      "inserting indexed vectors must increase storage_byte_delta ({after_insert} vs {after_ddl})"
+    );
 
-    index.mark_tombstone(1, budget).await?;
-    while index.flush_delta(16, budget).await? > 0 {}
-    index.record_usage(&engine, org_id, db_id);
-    let expected = prefix_byte(&backend, &prefix).await;
-    let actual = i128::from(engine.committed_usage(org_id, db_id).storage_byte_delta);
-    assert_eq!(actual, i128::from(expected));
-    assert!(actual >= 0);
-    assert_eq!(index.take_usage_delta().0, 0);
+    pl_sql::exec_all(
+      &mut sess,
+      "UPDATE vecs SET emb = '[0.5,0.5,0]' WHERE id = 1;",
+    )
+    .await?;
+    let after_update = engine.committed_usage(org_id, db_id).storage_byte_delta;
+    assert!(after_update > 0);
+
+    let top_id = pl_sql::cell_str(
+      &mut sess,
+      "SELECT id FROM vecs ORDER BY emb <-> '[0,1,0]' LIMIT 1",
+    )
+    .await?;
+    assert_eq!(top_id.as_deref(), Some("2"));
+
+    let bad_dim = pl_sql::exec_err(&mut sess, "INSERT INTO vecs VALUES (4, '[1,0]');").await?;
+    assert_eq!(bad_dim, "22000");
+
+    pl_sql::exec_all(&mut sess, "DELETE FROM vecs WHERE id = 3;").await?;
+    let after_delete = engine.committed_usage(org_id, db_id).storage_byte_delta;
+    assert!(after_delete >= 0);
     Ok::<(), Box<dyn Error>>(())
-  }))?;
-  Ok(())
+  }))
 }

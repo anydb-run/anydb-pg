@@ -11,8 +11,7 @@ use core::{cell::RefCell, cmp::Ordering, fmt::Display, ops::Range, str::FromStr}
 use std::rc::Rc;
 
 use anydb_base::{
-  ColId, LockStrength, LockWait, OwnedDatum, PgDiag, SqlArray, SqlArrayBuilder, SqlDecimal,
-  SqlType, TableId, TimeoutBudget,
+  ColId, OwnedDatum, PgDiag, SqlArray, SqlArrayBuilder, SqlDecimal, SqlType, TableId, TimeoutBudget,
 };
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, EnumTypeMeta, GeneratedKind, IndexKind, SchemaFence, TableMeta,
@@ -45,8 +44,7 @@ use anydb_spi_tenant::SessionIdentity;
 use anydb_sql_dialect::PgDialect;
 use anydb_store::{SqlTxn, TableStore};
 use anydb_trigger::{Action, AfterQueue, Event, ReplRole, RowImage, Timing, TransitionCapture};
-use ihash::{HashSet, HashSetExt};
-use ordkey::prefix_end;
+use ihash::HashSet;
 use zmij::Buffer as ZmijBuffer;
 
 use super::{
@@ -105,15 +103,11 @@ pub(crate) use constraint::validate_fast_update_row;
 use copy_io::run_copy;
 pub(crate) use copy_io::run_copy_from;
 pub(crate) use default::{nextval_name_li, prefetch_default_nextval_li};
-#[doc(hidden)]
-pub use encode::is_persistable_type;
 pub(crate) use encode::{
   coerce_for_column, col_pos_map, col_value, remap_row_if_needed, require_persistable_column_type,
   same_col_set,
 };
 pub(crate) use fk_cache::FkRefCache;
-#[doc(hidden)]
-pub use hnsw::HnswBufferForTest;
 pub(crate) use hnsw::{
   HnswBuffer, HnswRowStage, HnswUsageCtx, clear_hnsw_intent_li, flush_hnsw, replay_hnsw_intent_li,
 };

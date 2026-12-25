@@ -300,3 +300,89 @@ fn cold_core_clone_inherits_the_durable_watermark() -> TestResult {
     Ok(())
   })
 }
+
+#[test]
+fn clone_multi_table_uses_bounded_paged_scan() -> TestResult {
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let node = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
+    let (org, site0, role) = node
+      .seed("pg3_03_paged", "site0", "admin", TimeoutCeiling::default())
+      .await
+      .map_err(|e| e.to_string())?;
+    let tpl = node
+      .create_database(OrgId::new(org.tenant_id), "tpl_paged", role.role_id)
+      .await
+      .map_err(|e| e.to_string())?;
+    let mut tpl_sess = EmbedSqlSession::new(
+      Rc::clone(&node),
+      auth_lookup(org.clone(), tpl, role.clone()).identity,
+    );
+    exec_all(
+      &mut tpl_sess,
+      "CREATE TABLE big_a (id int4 PRIMARY KEY, pad text);\
+       CREATE TABLE big_b (id int4 PRIMARY KEY, tag text);\
+       INSERT INTO big_a SELECT g, repeat('x', 220) FROM generate_series(1, 1500) g;\
+       INSERT INTO big_b SELECT g, 'ok' FROM generate_series(1, 50) g;",
+    )
+    .await?;
+
+    let scans_before = node.kv_backend().inner_store().scan_limit_li().len();
+    let mut admin_sess = EmbedSqlSession::new(
+      Rc::clone(&node),
+      auth_lookup(org.clone(), site0, role.clone()).identity,
+    );
+    exec_all(
+      &mut admin_sess,
+      "CREATE DATABASE dst_paged TEMPLATE tpl_paged",
+    )
+    .await?;
+    let all_limits = node.kv_backend().inner_store().scan_limit_li();
+    let clone_limits = &all_limits[scans_before..];
+    assert!(
+      clone_limits.len() >= 2,
+      "expected paged table scan during template clone, got {clone_limits:?}"
+    );
+    assert!(
+      clone_limits.iter().all(|&lim| lim <= 1024),
+      "template clone emitted unbounded scan limit in {clone_limits:?}"
+    );
+
+    let dst = node
+      .probe()
+      .kv
+      .list_database_li(OrgId::new(org.tenant_id), TimeoutBudget::empty())
+      .await
+      .map_err(|e| e.to_string())?
+      .into_iter()
+      .find(|db| db.name.as_str() == "dst_paged")
+      .ok_or("missing cloned dst_paged")?;
+    let mut dst_sess = EmbedSqlSession::new(node, auth_lookup(org, dst, role).identity);
+    assert_eq!(
+      cell_str(&mut dst_sess, "SELECT count(*) FROM big_a")
+        .await?
+        .as_deref(),
+      Some("1500")
+    );
+    assert_eq!(
+      cell_str(&mut dst_sess, "SELECT sum(id) FROM big_a")
+        .await?
+        .as_deref(),
+      Some("1125750")
+    );
+    assert_eq!(
+      cell_str(&mut dst_sess, "SELECT count(*) FROM big_b")
+        .await?
+        .as_deref(),
+      Some("50")
+    );
+    assert_eq!(
+      cell_str(&mut tpl_sess, "SELECT count(*) FROM big_a")
+        .await?
+        .as_deref(),
+      Some("1500")
+    );
+    Ok(())
+  })
+}

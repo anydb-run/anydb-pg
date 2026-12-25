@@ -8,7 +8,7 @@ use anydb_base::{
 use anydb_catalog::{ColumnMeta, ConstraintMeta, ReplicaIdentity, TableMeta};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_sysview::{
-  Lookup, MetaSource, OID_START, SnapshotSource, SysContext, SysPredicate, UsageCounter,
+  Error, Lookup, MetaSource, OID_START, SnapshotSource, SysContext, SysPredicate, UsageCounter,
   UsageDbSummary, UsageSnapshot, VirtualSysTableScan, relation, relation_in,
 };
 use anydb_plan::{SchemaSnapshot, TableSnapshot};
@@ -376,7 +376,13 @@ fn session_clamp_is_unbypassable() {
   assert!(!admin.admits(OrgId::new(2), DatabaseId::new(2)));
   let superuser = admin.clone().with_superuser(true);
   assert!(superuser.admits(OrgId::new(9), DatabaseId::new(9)));
-  assert!(scoped.reject_write("pg_class").is_err());
+  let err = scoped
+    .reject_write("pg_class")
+    .expect_err("virtual system view must reject writes");
+  assert!(
+    matches!(&err, Error::ReadOnly(rel) if rel == "pg_class"),
+    "expected ReadOnly(pg_class), got {err:?}"
+  );
 }
 
 #[test]

@@ -206,6 +206,8 @@ pub(super) struct TxnPlane<B: KvStore> {
   pub(super) stale_schema_hit: bool,
   /// Whether the current transaction rejects writes.
   pub(super) read_only: bool,
+  /// Un-bypassable session-level read-only hard lock set by embedding hosts.
+  pub(super) force_read_only: bool,
   /// Isolation level applied to the next explicit transaction.
   pub(super) default_isolation: Option<IsolationLevel>,
   /// Statement budget of the current PG simple-query batch.
@@ -337,8 +339,8 @@ pub(super) struct PlanPlane<B: KvStore + Clone + 'static> {
   pub(super) portal: HashMap<String, Portal<B>>,
   /// Portal whose execution is currently driving the session, if any.
   pub(super) active_portal: RefCell<Option<String>>,
-  /// Materialized SQL cursors opened by `DECLARE`.
-  pub(super) cursor: HashMap<String, SqlCursor>,
+  /// SQL cursors opened by `DECLARE`.
+  pub(super) cursor: HashMap<String, SqlCursor<B>>,
 }
 
 /// Column metadata and rendered rows of the running statement.

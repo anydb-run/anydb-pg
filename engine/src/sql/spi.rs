@@ -623,11 +623,8 @@ impl<B: KvStore + Clone + 'static> SqlSessionSpi for EmbedSqlSession<B> {
       let outcome = self
         .copy_in_finish_stream(&state.payload, &mut state.decoder, timeout, abort)
         .await;
-      // A failed `COPY` inside an explicit transaction must leave it in the
-      // failed state instead of silently accepting the next statement.
-      if outcome.is_err() && self.txn.state == TransactionStatus::InTransaction {
-        self.mark_failed().await?;
-      }
+      // Discard the remaining COPY stream state before marking the transaction
+      // failed so a failed `mark_failed` never leaks the decoder.
       if outcome.is_err() {
         self.copy_in_discard(&mut state.decoder).await;
         if self.txn.state == TransactionStatus::InTransaction {

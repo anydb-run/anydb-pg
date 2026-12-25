@@ -1,35 +1,35 @@
 //! Transaction-scoped plugin undo log shared by the extension registry and the
 //! per-database embedding state.
 
-use anydb_base::{DatabaseId, OrgId, SchemaId, SqlType, TimeoutBudget};
+use anydb_base::{SchemaId, SqlType, TimeoutBudget};
 use anydb_plugin_core::{PluginDelta, PluginUndoOp};
 use anydb_spi_kv::KvStore;
 use anydb_spi_plugin::PluginScope;
 
 use crate::{
-  engine::EngineCtx,
+  engine::{EngineCtx, OrgId},
   plugin_host::{EmbedPluginHost, PersistedCFunc, PersistedExtension},
-  sql::reconcile_plugin_undo,
 };
 
 /// One in-memory plugin-view mutation that a transaction rollback must revert.
+///
+/// Persistent `SYS_META_EXT` writes live inside the caller's `SqlTxn`, so this
+/// log tracks only in-memory registry and per-core plugin-host entries.
 #[derive(Debug, Clone)]
 pub(crate) enum DbUndoOp {
   /// One registry reverse operation queued for this transaction.
   Registry(PluginUndoOp),
-  /// Extension record/locator changed from `prev` to `next`.
+  /// Extension record/locator changed from `prev`.
   Ext {
     scope: PluginScope,
     name: String,
     prev: Option<(SchemaId, u64, PersistedExtension)>,
-    next: Option<(SchemaId, u64)>,
   },
-  /// C-function locator changed from `prev` to `next`.
+  /// C-function locator changed from `prev`.
   CFuncMeta {
     scope: PluginScope,
     name: String,
     prev: Option<(SchemaId, u64)>,
-    next: Option<(SchemaId, u64)>,
   },
   /// One loaded C-function record changed; `prev` restores the rollback view.
   CFuncLoaded {
@@ -58,38 +58,33 @@ pub(crate) fn commit_plugin_state<B: KvStore + Clone + 'static>(
   engine.plugin.host.unload_scope_if_idle(scope, &mut reg);
 }
 
-/// Reverts one unified plugin undo list against the registry and the host.
+/// Reverts one unified plugin undo list against the in-memory registry and host.
 pub(crate) async fn revert_plugin_undo<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   scope: PluginScope,
   op_li: Vec<DbUndoOp>,
-  budget: TimeoutBudget,
+  _budget: TimeoutBudget,
 ) -> anydb_pg_proto::PgResult<()> {
-  let mut db_li = Vec::new();
-  for op in &op_li {
-    apply_undo_one(engine, scope, op, &mut db_li);
-  }
-  reconcile_plugin_undo(engine, &db_li, budget).await
+  revert_plugin_undo_mem(engine, scope, op_li);
+  Ok(())
 }
 
-/// Reverts one unified plugin undo list without awaiting catalog cleanup.
+/// Reverts one unified plugin undo list in memory.
 pub(crate) fn revert_plugin_undo_mem<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   scope: PluginScope,
   op_li: Vec<DbUndoOp>,
 ) {
-  let mut db_li = Vec::new();
   for op in &op_li {
-    apply_undo_one(engine, scope, op, &mut db_li);
+    apply_undo_one(engine, scope, op);
   }
 }
 
-/// Applies one undo operation, collecting database-view entries for reconciliation.
+/// Applies one in-memory undo operation.
 fn apply_undo_one<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   scope: PluginScope,
   op: &DbUndoOp,
-  db_li: &mut Vec<DbUndoOp>,
 ) {
   match op {
     DbUndoOp::Registry(op) => {
@@ -100,10 +95,7 @@ fn apply_undo_one<B: KvStore + Clone + 'static>(
         .apply_undo_li_in(scope, vec![op.clone()]);
       engine.plugin.host.bump_epoch();
     }
-    other => {
-      apply_db_undo_op(&engine.plugin.host, other);
-      db_li.push(other.clone());
-    }
+    other => apply_db_undo_op(&engine.plugin.host, other),
   }
 }
 
@@ -111,46 +103,24 @@ fn apply_undo_one<B: KvStore + Clone + 'static>(
 pub(crate) fn apply_db_undo_op(host: &EmbedPluginHost, op: &DbUndoOp) {
   match op {
     DbUndoOp::Registry(_) => {}
-    DbUndoOp::Ext {
-      scope,
-      name,
-      prev,
-      next: _,
-    } => {
-      let (org_id, db_id) = (
-        OrgId::new(scope.tenant_id.get()),
-        DatabaseId::new(scope.db_id.get()),
-      );
-      match prev {
-        Some((schema_id, object_id, record)) => {
-          host.record_ext_meta(org_id, db_id, name, *schema_id, *object_id);
-          host.record_ext_record(org_id, db_id, record);
-        }
-        None => {
-          let _ = host.take_ext_meta(org_id, db_id, name);
-          let _ = host.take_ext_record(org_id, db_id, name);
-        }
+    DbUndoOp::Ext { scope, name, prev } => match prev {
+      Some((schema_id, object_id, record)) => {
+        host.record_ext_meta_in(*scope, name, *schema_id, *object_id);
+        host.record_ext_record_in(*scope, record);
       }
-    }
-    DbUndoOp::CFuncMeta {
-      scope,
-      name,
-      prev,
-      next: _,
-    } => {
-      let (org_id, db_id) = (
-        OrgId::new(scope.tenant_id.get()),
-        DatabaseId::new(scope.db_id.get()),
-      );
-      match prev {
-        Some((schema_id, object_id)) => {
-          host.record_c_func_meta(org_id, db_id, name, *schema_id, *object_id);
-        }
-        None => {
-          let _ = host.take_c_func_meta(org_id, db_id, name);
-        }
+      None => {
+        let _ = host.take_ext_meta(OrgId::new(scope.tenant_id.get()), scope.db_id, name);
+        let _ = host.take_ext_record(OrgId::new(scope.tenant_id.get()), scope.db_id, name);
       }
-    }
+    },
+    DbUndoOp::CFuncMeta { scope, name, prev } => match prev {
+      Some((schema_id, object_id)) => {
+        host.record_c_func_meta_in(*scope, name, *schema_id, *object_id);
+      }
+      None => {
+        let _ = host.take_c_func_meta(OrgId::new(scope.tenant_id.get()), scope.db_id, name);
+      }
+    },
     DbUndoOp::CFuncLoaded { scope, name, prev } => {
       host.restore_c_func_record(*scope, name, prev.clone());
     }

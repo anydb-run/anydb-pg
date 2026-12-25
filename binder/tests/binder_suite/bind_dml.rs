@@ -191,8 +191,15 @@ fn on_conflict_select_pg19_binds() -> Result<(), Error> {
   // Expression arbiters infer expression indexes instead of dropping them.
   let sql = "INSERT INTO plain (id, name) VALUES (1, 'a') \
              ON CONFLICT (lower(name)) DO UPDATE SET name = excluded.name";
-  let result = bind(&schema, sql);
-  assert!(result.is_ok(), "{sql}: {:?}", result.err());
+  let plan = bind(&schema, sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+  let Some(PlanNode::Insert(insert)) = plan.node(plan.root()) else {
+    panic!("expected INSERT plan for {sql}");
+  };
+  let conflict = insert
+    .on_conflict
+    .as_ref()
+    .expect("inferred ON CONFLICT arbiter");
+  assert!(matches!(conflict.action, ConflictAction::Update { .. }));
 
   for sql in [
     "INSERT INTO plain (id) VALUES (1) ON CONFLICT (id) DO SELECT RETURNING excluded.*",
@@ -222,9 +229,8 @@ fn returning_allows_excluded_column_without_conflict() {
     "UPDATE excl SET excluded = excluded + 1 RETURNING excluded",
     "DELETE FROM excl WHERE excluded = 1 RETURNING excluded",
   ] {
-    let plan = bind(&schema, sql);
-    assert!(plan.is_ok(), "{sql}: {:?}", plan.err());
-    assert_eq!(plan.expect("plan").output_li().len(), 1, "{sql}");
+    let plan = bind(&schema, sql).unwrap_or_else(|err| panic!("{sql}: {err:?}"));
+    assert_eq!(plan.output_li().len(), 1, "{sql}");
   }
 }
 

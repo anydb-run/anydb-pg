@@ -10,14 +10,6 @@ mod tier2_codec;
 mod txn;
 mod wire;
 
-/// Narrow adapter exposing catalog wire primitives to the migrated integration test.
-#[doc(hidden)]
-pub mod wire_for_test {
-  pub use super::wire::{
-    PAYLOAD_VER, Reader, expect_ver, put_bool, put_len, put_opt_str, put_str, put_u32, put_u64,
-  };
-}
-
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TimeoutBudget, Tso};
 use anydb_catalog::{
   Catalog, CatalogNameKind, DatabaseMeta, EnumTypeMeta, MetaKind, MetaObject, MetaObjectKey,

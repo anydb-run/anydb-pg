@@ -23,7 +23,9 @@ fn cdc_poll_gap_fences_old_sessions_until_the_feed_recovers() -> TestResult {
       .seed("gap_t", "gap_db", "admin", TimeoutCeiling::default())
       .await?;
     let idle = IdlePoolGroup::default();
-    idle.test_insert(
+    let (_core, slots) = attach_listener_slots(&idle)?;
+    park_test_session(
+      &slots,
       61,
       OrgId::new(org.tenant_id),
       db.db_id,
@@ -44,7 +46,7 @@ fn cdc_poll_gap_fences_old_sessions_until_the_feed_recovers() -> TestResult {
       old.is_terminated(),
       "a reconnect gap must fence sessions admitted before its checkpoint"
     );
-    assert!(idle.test_is_aborted(61));
+    assert!(slots.test_is_aborted(61));
     let gap = engine.revoke_status(OrgId::new(org.tenant_id));
     assert!(
       !gap.complete,

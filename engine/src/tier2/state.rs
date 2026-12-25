@@ -420,6 +420,8 @@ pub struct Tier2Catalog<B: KvStore> {
   pub(crate) part_epoch: Rc<Cell<u64>>,
   /// Sharded GIN indexes keyed by `(table_id, index_id)`.
   pub(crate) gin_map: Rc<RefCell<HashMap<GinKey, GinEntry>>>,
+  /// Write-only GIN indexes maintained by DML during online backfill.
+  pub(crate) gin_backfill_map: Rc<RefCell<HashMap<GinKey, GinEntry>>>,
   /// KV-backed HNSW vector indexes keyed by `(table_id, index_id)`.
   pub(crate) hnsw_map: HnswMap<B>,
   /// Commit timestamp of the newest GIN mutation applied at commit.
@@ -438,6 +440,7 @@ impl<B: KvStore + Clone + 'static> Default for Tier2Catalog<B> {
       part_map: Rc::new(RefCell::new(PartMap::default())),
       part_epoch: Rc::new(Cell::new(0)),
       gin_map: Rc::new(RefCell::new(HashMap::default())),
+      gin_backfill_map: Rc::new(RefCell::new(HashMap::default())),
       hnsw_map: Rc::new(RefCell::new(HashMap::default())),
       gin_applied_ts: Rc::new(Cell::new(0)),
     }
@@ -554,6 +557,8 @@ pub(crate) struct HnswEntry<B: KvStore> {
   pub(crate) col_id: ColId,
   pub(crate) metric: VectorMetric,
   pub(crate) index_name: String,
+  /// Whether this index finished backfill and is visible to queries/snapshots.
+  pub(crate) public: bool,
 }
 
 /// Descriptor for registering a named Sharded GIN index.
@@ -594,6 +599,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
       part_map: Rc::clone(&catalog.part_map),
       part_epoch: Rc::clone(&catalog.part_epoch),
       gin_map: Rc::clone(&catalog.gin_map),
+      gin_backfill_map: Rc::clone(&catalog.gin_backfill_map),
       ..Tier2Catalog::default()
     };
     Self {

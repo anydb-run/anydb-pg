@@ -382,7 +382,7 @@ pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<I
       if let Some(raw_tid) = tenant_opt {
         let tenant = OrgId::new(raw_tid);
         if rel_table_id == tid {
-          let revokes = match change.value.as_deref() {
+          let revokes = match change.value() {
             None => true,
             Some(raw) => decode_tenant_revokes(raw),
           };
@@ -410,15 +410,14 @@ pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<I
     return;
   }
   if is_advisory_key(key) {
-    if change.value.is_none() {
+    if change.value().is_none() {
       out_li.push(InvalidationKey::Advisory);
     }
     return;
   }
   if let Some(parsed) = parse_autoid_key(key) {
     let watermark = change
-      .value
-      .as_deref()
+      .value()
       .and_then(|raw| <[u8; 8]>::try_from(raw).ok())
       .map(i64::from_be_bytes);
     out_li.push(InvalidationKey::AutoId {
@@ -431,9 +430,9 @@ pub(crate) fn push_change_invalidation_li(change: &CdcChange, out_li: &mut Vec<I
     });
     return;
   }
-  let value = change.value.as_deref().unwrap_or(&[]);
+  let value = change.value().unwrap_or(&[]);
   if let Some(msg) = MetaStream::invalidation_of(key, value) {
-    let invalidation = if change.value.is_none()
+    let invalidation = if change.value().is_none()
       && table_id_of(key) == Some(SYS_META_DB)
       && let CatalogInvalidation::Database { org_id, db_id } = msg
     {

@@ -9,9 +9,8 @@ use std::{
 use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::SessionIdentity;
-use hio::yield_now;
-use hio_ctrl::ExpBackoff;
-use hio_exec::sleep;
+use hio_exec::timeout;
+use hio_sync::{Notified, Notify};
 use hipstr::LocalHipStr;
 
 use super::*;
@@ -25,7 +24,36 @@ pub(super) struct EngineRegistration {
   pub(super) auth_li: HashMap<(OrgId, DatabaseId), SessionIdentity>,
 }
 
-pub(super) type DoneFlag = Rc<Cell<bool>>;
+/// Single-core completion signal that wakes every waiter immediately on worker exit.
+pub(crate) struct DoneSignal {
+  done: Cell<bool>,
+  wake: Notify,
+}
+
+impl DoneSignal {
+  fn new() -> Self {
+    Self {
+      done: Cell::new(false),
+      wake: Notify::new(),
+    }
+  }
+
+  /// Marks the worker finished and wakes all waiters in the same turn.
+  pub(super) fn mark_done(&self) {
+    self.done.set(true);
+    self.wake.notify_waiter_li();
+  }
+
+  fn is_done(&self) -> bool {
+    self.done.get()
+  }
+
+  fn notified(&self) -> Notified<'_> {
+    self.wake.notified()
+  }
+}
+
+pub(crate) type DoneFlag = Rc<DoneSignal>;
 type RunDoneMap = HashMap<u64, DoneFlag>;
 type AbortMapRegistry = Vec<(usize, Weak<RefCell<SubAbortMap>>)>;
 pub(super) type EngineLookup<B> = (Option<Rc<EngineCtx<B>>>, Option<SessionIdentity>);
@@ -192,7 +220,7 @@ pub(super) fn register_in_map(
   let run_id = next_sub_run_id(pg_oid);
   let source = AbortSource::new();
   let token = source.token();
-  let done = Rc::new(Cell::new(false));
+  let done = Rc::new(DoneSignal::new());
   SUB_RUN_DONE.with(|done_map| {
     done_map.borrow_mut().insert(run_id, Rc::clone(&done));
   });
@@ -207,10 +235,13 @@ pub(super) async fn wait_worker_done(done: &DoneFlag, budget: TimeoutBudget) -> 
   let max_wait = budget
     .remaining_dur(start)
     .map_or(DEFAULT_STOP_WAIT, |rem| rem.min(DEFAULT_STOP_WAIT));
-  let mut yield_cnt = 0_u8;
-  let mut backoff = ExpBackoff::new(50, 5_000, 7).state();
   loop {
-    if done.get() {
+    if done.is_done() {
+      return Ok(());
+    }
+    let mut notified = core::pin::pin!(done.notified());
+    let _ = notified.as_mut().enable();
+    if done.is_done() {
       return Ok(());
     }
     let now = Instant::now();
@@ -220,12 +251,7 @@ pub(super) async fn wait_worker_done(done: &DoneFlag, budget: TimeoutBudget) -> 
         "timed out waiting for subscription worker to stop",
       ))));
     }
-    if yield_cnt < 8 {
-      yield_cnt += 1;
-      yield_now().await;
-    } else {
-      let rem = max_wait.saturating_sub(elapsed);
-      sleep(backoff.next_delay().min(rem)).await;
-    }
+    let rem = max_wait.saturating_sub(elapsed);
+    let _ = timeout(rem, notified).await;
   }
 }

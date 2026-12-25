@@ -79,6 +79,7 @@ pub(super) use hipstr::LocalHipStr;
 pub(super) use ihash::HashSet;
 
 pub(super) use super::policy_trigger::AlterTriggerStateReq;
+pub(super) type SharedTxn<B> = Rc<Mutex<SqlTxn<B>>>;
 pub(super) use crate::{
   catalog_store,
   engine::{

@@ -283,12 +283,10 @@ fn interleaved_org_extension_lifecycle_leaks_nothing() -> TestResult {
       exec(&mut sess_a, "CREATE EXTENSION hstore").await?;
       assert!(ext_in_session(&mut sess_a, "hstore").await?);
       assert!(!ext_in_session(&mut sess_b, "hstore").await?);
-      assert!(
-        try_exec(&mut sess_b, "SELECT hstore(ARRAY['a', '1'])")
-          .await
-          .is_err(),
-        "org B resolved org A's hstore function"
-      );
+      let err = try_exec(&mut sess_b, "SELECT hstore(ARRAY['a', '1'])")
+        .await
+        .expect_err("org B resolved org A's hstore function");
+      assert_eq!(err.sqlstate, "42883", "unexpected sqlstate: {err:?}");
 
       // Org B installs pg_trgm in a transaction while org A installs it
       // outside one; B's rollback must not touch A's activation.
@@ -300,12 +298,10 @@ fn interleaved_org_extension_lifecycle_leaks_nothing() -> TestResult {
       exec(&mut sess_b, "ROLLBACK").await?;
       assert!(!ext_in_session(&mut sess_b, "pg_trgm").await?);
       assert!(ext_in_session(&mut sess_a, "pg_trgm").await?);
-      assert!(
-        try_exec(&mut sess_b, "SELECT similarity('a', 'ab')")
-          .await
-          .is_err(),
-        "org B kept org A's pg_trgm function"
-      );
+      let err = try_exec(&mut sess_b, "SELECT similarity('a', 'ab')")
+        .await
+        .expect_err("org B kept org A's pg_trgm function");
+      assert_eq!(err.sqlstate, "42883", "unexpected sqlstate: {err:?}");
       exec(&mut sess_a, "SELECT similarity('a', 'ab')").await?;
 
       // Org A unloads hstore inside a transaction while org B activates
@@ -374,12 +370,10 @@ fn reload_removes_a_remotely_dropped_c_func() -> TestResult {
       node_b.mark_db_stale(anydb_base::OrgId::new(org.tenant_id), db.db_id, 0, None);
       node_b.ensure_db_loaded(anydb_base::OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty()).await?;
       exec(&mut sess_b, "DROP FUNCTION reload_direct_add(int4, int4)").await?;
-      assert!(
-        try_exec(&mut sess_b, "SELECT reload_direct_add(2, 3)")
-          .await
-          .is_err(),
-        "the dropping node still resolved the function"
-      );
+      let err = try_exec(&mut sess_b, "SELECT reload_direct_add(2, 3)")
+        .await
+        .expect_err("the dropping node still resolved the function");
+      assert_eq!(err.sqlstate, "42883", "unexpected sqlstate: {err:?}");
 
       node_a.mark_db_stale(anydb_base::OrgId::new(org.tenant_id), db.db_id, 0, None);
       node_a.ensure_db_loaded(anydb_base::OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty()).await?;
@@ -395,12 +389,10 @@ fn reload_removes_a_remotely_dropped_c_func() -> TestResult {
           .is_none(),
         "the peer core kept the remotely dropped C handler"
       );
-      assert!(
-        try_exec(&mut sess_a, "SELECT reload_direct_add(2, 3)")
-          .await
-          .is_err(),
-        "the stale C function must not remain callable"
-      );
+      let err = try_exec(&mut sess_a, "SELECT reload_direct_add(2, 3)")
+        .await
+        .expect_err("the stale C function must not remain callable");
+      assert_eq!(err.sqlstate, "42883", "unexpected sqlstate: {err:?}");
       Ok::<(), Box<dyn error::Error>>(())
     }))
     .map_err(|err| err.to_string())
@@ -471,7 +463,11 @@ fn failed_c_function_leaves_no_catalog_row_or_handler() -> TestResult {
       .execute(&create)
       .await
       .expect_err("the missing symbol must fail the load");
-    assert!(session.execute("SELECT txn_missing(2, 3)").await.is_err());
+    let err = session
+      .execute("SELECT txn_missing(2, 3)")
+      .await
+      .expect_err("missing C symbol must leave txn_missing undefined");
+    assert_eq!(err.sqlstate, "42883", "unexpected sqlstate: {err:?}");
     let scope = PluginScope::new(session.auth().tenant_id, session.auth().db_id);
     assert!(
       instance
@@ -595,7 +591,11 @@ fn failed_script_rolls_back_repeated_c_func_mutations_in_lifo_order() -> TestRes
         .resolve_func_in(scope, "lifo_fn", 2)
         .is_some();
     assert!(!resolves(), "the registry kept the rolled-back handler");
-    assert!(session.execute("SELECT lifo_fn(2, 3)").await.is_err());
+    let err = session
+      .execute("SELECT lifo_fn(2, 3)")
+      .await
+      .expect_err("rolled-back C function must be undefined");
+    assert_eq!(err.sqlstate, "42883", "unexpected sqlstate: {err:?}");
 
     instance
       .engine().mark_db_stale(auth_org, auth_db, 0, None);
@@ -605,7 +605,11 @@ fn failed_script_rolls_back_repeated_c_func_mutations_in_lifo_order() -> TestRes
     let query = "SELECT count(*) FROM pg_proc WHERE proname LIKE 'lifo%'";
     let proc = sql(session.execute(query).await)?;
     assert_eq!(cell_text(&proc, 0, 0), "0", "the reload kept a stale row");
-    assert!(session.execute("SELECT lifo_fn(2, 3)").await.is_err());
+    let err = session
+      .execute("SELECT lifo_fn(2, 3)")
+      .await
+      .expect_err("stale C function must remain undefined after reload");
+    assert_eq!(err.sqlstate, "42883", "unexpected sqlstate: {err:?}");
     // Fixing the script must let the same install succeed.
     write(
       &script,

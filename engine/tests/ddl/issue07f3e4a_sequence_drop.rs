@@ -3,7 +3,10 @@
 use std::rc::Rc;
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, TimeoutCeiling};
-use anydb_catalog::{AUTOID_KIND_COLUMN, autoid_org_end, autoid_org_prefix, parse_autoid_key};
+use anydb_catalog::{
+  AUTOID_KIND_COLUMN, CatalogNameKind, MetaKind, autoid_org_end, autoid_org_prefix, meta_name_key,
+  meta_object_key, parse_autoid_key, table_scoped_name,
+};
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
 use anydb_spi_kv::{KeyRange, KvStore};
@@ -208,6 +211,187 @@ fn drop_sequence_cascade_purges_the_independent_row() -> TestResult {
     assert!(
       !col_li.contains(&(0, ind_oid)),
       "DROP SEQUENCE CASCADE kept the durable row: {col_li:?}"
+    );
+    Ok(())
+  })
+}
+
+#[test]
+fn drop_table_atomically_removes_policies_triggers_acl_and_sequences() -> TestResult {
+  let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let engine = Rc::new(support::mock_engine(&cfg).map_err(|e| e.to_string())?);
+    let (org, db, role) = engine
+      .seed(
+        "pg3_04_drop_all",
+        "main_db",
+        "admin",
+        TimeoutCeiling::default(),
+      )
+      .await
+      .map_err(|e| e.to_string())?;
+    let mut sess = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      auth_lookup(org.clone(), db.clone(), role).identity,
+    );
+    exec_all(
+      &mut sess,
+      "CREATE TABLE t_drop_all (id serial PRIMARY KEY, v int4);\
+       ALTER TABLE t_drop_all ENABLE ROW LEVEL SECURITY;\
+       CREATE POLICY p_sel ON t_drop_all FOR SELECT USING (v > 0);\
+       CREATE FUNCTION fn_tr_nop() RETURNS trigger AS $$ BEGIN RETURN NEW; END; $$ LANGUAGE plpgsql;\
+       CREATE TRIGGER tr_ins BEFORE INSERT ON t_drop_all FOR EACH ROW EXECUTE FUNCTION fn_tr_nop();\
+       GRANT SELECT ON t_drop_all TO PUBLIC;\
+       INSERT INTO t_drop_all (v) VALUES (1);",
+    )
+    .await?;
+
+    let org_id = OrgId::new(org.tenant_id);
+    let db_id = db.db_id;
+    let schema_id = SchemaId::new(1);
+    let (table_id, seq_oid) = table_sequence_id(
+      &engine,
+      org_id,
+      db_id,
+      "t_drop_all",
+      "t_drop_all_id_seq",
+    )?;
+    let kv = engine.kv_backend();
+    let decode_id = |raw: Option<Vec<u8>>, label: &str| -> Result<u64, String> {
+      let bytes = raw.ok_or_else(|| format!("missing {label}"))?;
+      let arr: [u8; 8] = bytes
+        .try_into()
+        .map_err(|_| format!("invalid {label} byte length"))?;
+      Ok(u64::from_be_bytes(arr))
+    };
+
+    let tbl_name_key = meta_name_key(
+      org_id.get(),
+      db_id.get(),
+      schema_id.get(),
+      CatalogNameKind::Table,
+      "t_drop_all",
+    );
+    assert_eq!(
+      decode_id(
+        kv.get(&tbl_name_key, None, None)
+          .await
+          .map_err(|e| e.to_string())?,
+        "table name key",
+      )?,
+      table_id
+    );
+    let pol_name_key = meta_name_key(
+      org_id.get(),
+      db_id.get(),
+      schema_id.get(),
+      CatalogNameKind::Policy,
+      &table_scoped_name(table_id, "p_sel"),
+    );
+    let pol_id = decode_id(
+      kv.get(&pol_name_key, None, None)
+        .await
+        .map_err(|e| e.to_string())?,
+      "policy name key",
+    )?;
+    let pol_obj_key = meta_object_key(
+      MetaKind::Policy.table_id(),
+      org_id.get(),
+      db_id.get(),
+      schema_id.get(),
+      pol_id,
+    );
+    assert!(
+      kv.get(&pol_obj_key, None, None)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_some()
+    );
+
+    let trig_name_key = meta_name_key(
+      org_id.get(),
+      db_id.get(),
+      schema_id.get(),
+      CatalogNameKind::Trigger,
+      &table_scoped_name(table_id, "tr_ins"),
+    );
+    let trig_id = decode_id(
+      kv.get(&trig_name_key, None, None)
+        .await
+        .map_err(|e| e.to_string())?,
+      "trigger name key",
+    )?;
+    let trig_obj_key = meta_object_key(
+      MetaKind::Trigger.table_id(),
+      org_id.get(),
+      db_id.get(),
+      schema_id.get(),
+      trig_id,
+    );
+    assert!(
+      kv.get(&trig_obj_key, None, None)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_some()
+    );
+
+    let acl_obj_key = meta_object_key(
+      MetaKind::Extension.table_id(),
+      org_id.get(),
+      db_id.get(),
+      0,
+      table_id,
+    );
+    assert!(
+      kv.get(&acl_obj_key, None, None)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_some()
+    );
+    let seq_obj_key = meta_object_key(
+      MetaKind::Sequence.table_id(),
+      org_id.get(),
+      db_id.get(),
+      schema_id.get(),
+      seq_oid,
+    );
+    assert!(
+      kv.get(&seq_obj_key, None, None)
+        .await
+        .map_err(|e| e.to_string())?
+        .is_some()
+    );
+    assert!(
+      autoid_col_li(&engine, org_id)
+        .await?
+        .iter()
+        .any(|(obj_id, _)| *obj_id == table_id)
+    );
+
+    exec_all(&mut sess, "DROP TABLE t_drop_all").await?;
+
+    for (label, key) in [
+      ("table name", tbl_name_key),
+      ("policy name", pol_name_key),
+      ("policy row", pol_obj_key),
+      ("trigger name", trig_name_key),
+      ("trigger row", trig_obj_key),
+      ("table acl", acl_obj_key),
+      ("owned sequence", seq_obj_key),
+    ] {
+      assert!(
+        kv.get(&key, None, None)
+          .await
+          .map_err(|e| e.to_string())?
+          .is_none(),
+        "DROP TABLE left orphan {label} row behind"
+      );
+    }
+    let remaining = autoid_col_li(&engine, org_id).await?;
+    assert!(
+      !remaining.iter().any(|(obj_id, _)| *obj_id == table_id),
+      "DROP TABLE kept SYS_AUTOID rows: {remaining:?}"
     );
     Ok(())
   })

@@ -1,7 +1,7 @@
 //! LSN/TSO mapping, keepalive safety and system identity.
 
 use anydb_pg_proto::PG_EPOCH_UNIX_MICRO;
-use anydb_pg_repl::{LsnTsoCodec, TSO_ORDER_MASK, lsn_text, system_id};
+use anydb_pg_repl::{Error, LsnTsoCodec, TSO_ORDER_MASK, lsn_text, system_id};
 
 #[test]
 fn commit_position_is_monotonic_and_reversible() {
@@ -24,8 +24,12 @@ fn commit_position_is_monotonic_and_reversible() {
       LsnTsoCodec::commit_lsn(commit_ts)
     );
   }
-  assert!(LsnTsoCodec::assert_commit_ts(TSO_ORDER_MASK).is_ok());
-  assert!(LsnTsoCodec::assert_commit_ts(TSO_ORDER_MASK + 1).is_err());
+  LsnTsoCodec::assert_commit_ts(TSO_ORDER_MASK).expect("max TSO within mask");
+  let err = LsnTsoCodec::assert_commit_ts(TSO_ORDER_MASK + 1).expect_err("overflow TSO");
+  assert!(
+    matches!(err, Error::TsoOverflow(ts) if ts == TSO_ORDER_MASK + 1),
+    "expected TsoOverflow, got {err:?}"
+  );
 }
 
 #[test]
@@ -34,7 +38,11 @@ fn keepalive_never_reaches_the_unflushed_transaction() {
   let wal_end = LsnTsoCodec::keepalive_wal_end(unflushed).expect("one flushed transaction");
   assert_eq!(wal_end, (unflushed - 1) << 1);
   assert!(LsnTsoCodec::lsn_to_commit_ts(wal_end).expect("decodable") < unflushed);
-  assert!(LsnTsoCodec::keepalive_wal_end(0).is_err());
+  let err = LsnTsoCodec::keepalive_wal_end(0).expect_err("zero unflushed ts");
+  assert!(
+    matches!(err, Error::BadLsn(0)),
+    "expected BadLsn(0), got {err:?}"
+  );
 }
 
 #[test]

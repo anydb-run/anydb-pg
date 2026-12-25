@@ -85,15 +85,7 @@ pub(crate) async fn prepare_exec_host<B: KvStore + Clone + 'static>(
       .catalog
       .clone()
       .ok_or_else(|| internal("extension execution requires a catalog snapshot"))?;
-    Some(Rc::new(RefCell::new(SpiCache::new(
-      Rc::clone(&ctx.engine_rc),
-      ctx.auth.clone(),
-      ctx.bypass_rls,
-      catalog,
-      ctx.guc.clone(),
-      ctx.stmt_now_micro,
-      ctx.backend_pid,
-    ))))
+    Some(Rc::new(RefCell::new(SpiCache::new(ctx, catalog))))
   } else {
     None
   };

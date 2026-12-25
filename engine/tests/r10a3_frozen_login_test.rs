@@ -7,7 +7,7 @@ use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{AnyDbConfig, EngineCtx, PgOrgAuth};
 use anydb_rel_sys::{PrincipalRow, PrincipalRowKey};
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
-use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq};
+use anydb_spi_tenant::{EngineAuthSpi, EngineLoginReq, Error as TenantErr};
 use anydb_spi_type::{DatabaseId, EngineId, SchemaId, TenantId};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -84,19 +84,24 @@ fn frozen_account_is_rejected_by_pg_login_and_restored_after_unfreeze() -> TestR
     let token = abort.token();
 
     // Baseline login resolves.
-    assert!(auth.resolve_auth(&req, None, &token).await.is_ok());
+    let baseline = auth.resolve_auth(&req, None, &token).await?;
+    assert_eq!(baseline.identity.principal_name.as_str(), "alice");
+    assert_eq!(baseline.identity.db_name.as_str(), db.name.as_str());
 
     set_frozen(&engine, org.tenant_id, role.role_id.get(), true).await?;
+    let err = auth
+      .resolve_auth(&req, None, &token)
+      .await
+      .expect_err("frozen account must be rejected during authentication");
     assert!(
-      auth.resolve_auth(&req, None, &token).await.is_err(),
-      "frozen account must be rejected during authentication"
+      matches!(err, TenantErr::InvalidCredential),
+      "unexpected frozen login error: {err:?}"
     );
 
     set_frozen(&engine, org.tenant_id, role.role_id.get(), false).await?;
-    assert!(
-      auth.resolve_auth(&req, None, &token).await.is_ok(),
-      "unfrozen account must log in again"
-    );
+    let restored = auth.resolve_auth(&req, None, &token).await?;
+    assert_eq!(restored.identity.principal_name.as_str(), "alice");
+    assert_eq!(restored.identity.db_name.as_str(), db.name.as_str());
     Ok(())
   }))
 }

@@ -125,19 +125,25 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
         self.release_lease();
         return self.fenced_error().await;
       }
+      self.release_lease();
       self
         .backend
         .delete_service_safe_point(&self.service_id)
         .await?;
-      self.release_lease();
       return Ok(());
     }
-    self.slot.release();
-    let encoded = self.slot.encode()?;
-    let _ = self
+    let mut released = persisted;
+    released.release();
+    let encoded = released.encode()?;
+    if !self
       .backend
       .compare_and_put(&self.slot_key, Some(&raw), &encoded)
-      .await?;
+      .await?
+    {
+      self.release_lease();
+      return self.fenced_error().await;
+    }
+    self.slot = released;
     self.release_lease();
     Ok(())
   }

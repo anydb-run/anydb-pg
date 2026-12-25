@@ -56,9 +56,37 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     }
   }
 
+  /// Rejects attempts to relax read-only GUC settings when `force_read_only` is active.
+  pub(crate) fn check_force_read_only_guc(&self, key: &str, val: Option<&str>) -> PgResult<()> {
+    if !self.txn.force_read_only {
+      return Ok(());
+    }
+    if !key.eq_ignore_ascii_case("default_transaction_read_only")
+      && !key.eq_ignore_ascii_case("transaction_read_only")
+    {
+      return Ok(());
+    }
+    match val {
+      None => Err(pg_error(
+        anydb_pg_err::SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+        format!("cannot reset \"{key}\" in a forced read-only session"),
+      )),
+      Some(raw) => {
+        if !parse_bool_text(raw)? {
+          return Err(pg_error(
+            anydb_pg_err::SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+            format!("cannot disable \"{key}\" in a forced read-only session"),
+          ));
+        }
+        Ok(())
+      }
+    }
+  }
+
   /// Applies one GUC assignment, recording an undo entry for `SET LOCAL`.
   pub(crate) fn apply_guc(&mut self, key: &str, val: &str, is_local: bool) -> PgResult<()> {
     let key = key.to_ascii_lowercase();
+    self.check_force_read_only_guc(&key, Some(val))?;
     if !is_local {
       // A session-level SET supersedes an earlier SET LOCAL on the same key,
       // so the transaction end must not revert it.
@@ -128,7 +156,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       }
       match write.value {
         Some(value) => self.apply_guc(&write.key, &value, write.is_local)?,
-        None => self.reset_guc_write(&write.key, write.is_local),
+        None => {
+          self.check_force_read_only_guc(&write.key, None)?;
+          self.reset_guc_write(&write.key, write.is_local);
+        }
       }
     }
     Ok(())

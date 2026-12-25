@@ -1,6 +1,6 @@
 //! Parser coverage for `SchemaCache` oriented syntax.
 
-use anydb_pg_parser::{Expr, FromItem, FromKind, Node, SetExpr, Stmt, parse};
+use anydb_pg_parser::{ErrorKind, Expr, FromItem, FromKind, Node, SetExpr, Stmt, parse};
 
 #[test]
 fn set_local_schema_accepts_an_empty_value() {
@@ -46,7 +46,10 @@ fn set_constraints_all_immediate_parses() {
     "SET LOCAL CONSTRAINTS ALL DEFERRED",
     "SET CONSTRAINTS ALL DEFERRED EXTRA",
   ] {
-    assert!(parse(bad).is_err(), "expected syntax error for: {bad}");
+    let Err(err) = parse(bad) else {
+      panic!("expected syntax error for: {bad}");
+    };
+    assert_eq!(err.kind, ErrorKind::Syntax, "{bad}: {err}");
   }
 }
 

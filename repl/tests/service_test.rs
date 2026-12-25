@@ -329,17 +329,16 @@ fn handler_serves_identify_create_read_start_and_drop() {
     let slot = SlotState::decode(&raw).expect("decode slot");
     assert!(slot.two_phase);
     assert_eq!(slot.snapshot_ts, 1_000);
-    assert!(
-      service
-        .handle_command(
-          &session,
-          "CREATE_REPLICATION_SLOT \"slot_a\" LOGICAL pgoutput (SNAPSHOT 'export')",
-          TimeoutBudget::empty(),
-          &abort,
-        )
-        .await
-        .is_err()
-    );
+    let err = service
+      .handle_command(
+        &session,
+        "CREATE_REPLICATION_SLOT \"slot_a\" LOGICAL pgoutput (SNAPSHOT 'export')",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .expect_err("duplicate slot must fail");
+    assert_eq!(err.sqlstate, anydb_base::SQLSTATE_DUPLICATE_OBJECT);
 
     let outcome = service
       .handle_command(
@@ -401,7 +400,8 @@ fn restarted_stream_new_epoch_rejects_late_feedback() {
     .borrow_mut()
     .row_map
     .insert(key.clone(), old_slot.encode().expect("encode slot"));
-  let mut old_sink = PgReplSink::new(backend.clone(), old_cfg, old_slot, stream_setup());
+  let mut old_sink =
+    PgReplSink::new(backend.clone(), old_cfg, old_slot, stream_setup()).expect("sink");
   old_sink.begin_txn(300, 299, false).expect("begin");
   old_sink.commit_txn(300).expect("commit");
 
@@ -459,12 +459,11 @@ fn handler_rejects_session_without_replication() {
   let abort = AbortSource::new().token();
   let denied = session(false);
   runtime.block_on(async {
-    assert!(
-      service
-        .handle_command(&denied, "IDENTIFY_SYSTEM", TimeoutBudget::empty(), &abort,)
-        .await
-        .is_err()
-    );
+    let err = service
+      .handle_command(&denied, "IDENTIFY_SYSTEM", TimeoutBudget::empty(), &abort)
+      .await
+      .expect_err("missing REPLICATION attribute must fail");
+    assert_eq!(err.sqlstate, anydb_base::SQLSTATE_INSUFFICIENT_PRIVILEGE);
   });
 }
 

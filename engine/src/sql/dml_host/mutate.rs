@@ -11,7 +11,7 @@ use ihash::HashMap;
 use super::*;
 use crate::sql::dml_host::{
   host::{EmbedDmlHost, HostCfg, HostKind},
-  scan::{TargetFetchReq, load_dml_target_row_li, target_input_exec, target_input_row_li},
+  scan::target_input_exec,
 };
 
 /// Compiles the `FROM`/`USING` relations into one streaming cross product.
@@ -75,33 +75,6 @@ fn joined_input_exec<B: KvStore + Clone + 'static>(
     JoinKind::Inner,
     out_ty,
   ))))
-}
-
-/// Materializes the target rows one `MERGE` scans.
-///
-/// A `MERGE` pairs the whole target with its source, so the target is
-/// materialized once by the shared operator itself.
-async fn target_row_li<B: KvStore + Clone + 'static>(
-  ctx: &DmlExecCtx<'_, B>,
-  table: &TableMeta,
-  handle: ColId,
-  filter_opt: Option<ExprId>,
-) -> PgResult<Vec<scan::DmlTargetRow>> {
-  let store_li = super::partition::collect_target_store_li(ctx.bridge, table, handle)?;
-  let mut txn = ctx.bridge.txn.lock().await;
-  load_dml_target_row_li(
-    &mut txn,
-    TargetFetchReq {
-      table,
-      plan_ref: ctx.plan_ref,
-      slot: ctx.slot,
-      filter_opt,
-      allow_point_get: true,
-      store_li,
-      now_micro: ctx.bridge.stmt_now_micro,
-    },
-  )
-  .await
 }
 
 /// Resolves the projection slot of every column once.
@@ -391,17 +364,6 @@ pub(super) async fn run_merge<B: KvStore + Clone + 'static>(
   let store = TableStore::new(table.clone(), handle).map_err(store_error_diag)?;
   let full = store.full_projection();
   let pk_col_li = target_pk_col_li(&table)?.map_or_else(Vec::new, <[ColId]>::to_vec);
-  let source_row_li = pinned(|| {
-    execute_query_plan_with_cte(
-      bridge,
-      ctx.plan,
-      ctx.param_li.to_vec(),
-      Some(merge.source),
-      None,
-      Some(ctx.cte_state),
-    )
-  })
-  .await?;
   let mut expr_li = vec![merge.on];
   if let Some(expr) = merge.using_filter {
     expr_li.push(expr);
@@ -442,11 +404,7 @@ pub(super) async fn run_merge<B: KvStore + Clone + 'static>(
     ..ctx
   };
   let plan_rc = Rc::clone(ctx.plan_rc);
-  // A partitioned target keeps no rows in the parent store, so the scan walks
-  // every leaf and remaps each child row into the parent column order.
-  let scanned_li = target_row_li(&ctx, &table, handle, None).await?;
-  let target_input = target_input_row_li(&scanned_li, pk_col_li.is_empty());
-  let target_cnt = scanned_li.len();
+  let (target, target_cnt) = target_input_exec(&ctx, &table, handle, None).await?;
   let mut host = EmbedDmlHost::new(
     bridge,
     HostCfg {
@@ -459,7 +417,18 @@ pub(super) async fn run_merge<B: KvStore + Clone + 'static>(
       defer_autoid: false,
     },
   );
-  if pk_col_li.is_empty() {
+  let source = if pk_col_li.is_empty() {
+    let source_row_li = pinned(|| {
+      execute_query_plan_with_cte(
+        bridge,
+        ctx.plan,
+        ctx.param_li.to_vec(),
+        Some(merge.source),
+        None,
+        Some(ctx.cte_state),
+      )
+    })
+    .await?;
     // A matched `UPDATE` may move a row into a new partition and reuse a
     // synthetic handle, so the reserve covers both the inserted and the
     // rewritten rows.
@@ -470,18 +439,19 @@ pub(super) async fn run_merge<B: KvStore + Clone + 'static>(
     )
     .await?;
     host.set_row_id_li(row_id_li);
-  }
-  let target_ty = {
-    let mut ty = input_type_li(&table, &full);
-    if pk_col_li.is_empty() {
-      ty.push(SqlType::Int8);
-    }
-    ty
+    let source_cnt = source_row_li.first().map_or(0, Vec::len);
+    values_exec(vec![SqlType::Unknown; source_cnt], source_row_li)
+  } else {
+    compile_dml_input(
+      bridge,
+      ctx.plan,
+      merge.source,
+      ctx.param_li,
+      ctx.cte_state,
+      ctx.sys_host.clone(),
+    )
+    .await?
   };
-  let source_cnt = source_row_li.first().map_or(0, Vec::len);
-  let source_ty = vec![SqlType::Unknown; source_cnt];
-  let target = values_exec(target_ty, target_input);
-  let source = values_exec(source_ty, source_row_li);
   let on = bound_pred(&plan_rc, merge.on, ctx.slot);
   let out_ty = if merge.returning_li.is_empty() {
     Vec::new()

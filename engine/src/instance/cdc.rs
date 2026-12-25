@@ -342,7 +342,7 @@ pub(crate) fn extract_control_invalidation_li(
       continue;
     }
     if let Some((org_id, db_id, table_id)) = parse_table_lock_guard_key(&change.key) {
-      let guard_mask = match change.value.as_deref() {
+      let guard_mask = match change.value() {
         None => Some(0),
         Some(raw) => decode_table_lock_guard_mask(raw),
       };
@@ -373,7 +373,7 @@ pub(crate) fn extract_control_invalidation_li(
     if let Some((org_id, db_id, table_id, ..)) = parse_table_lock_holder_key(&change.key) {
       // A holder Put without a guard row update in the same transaction
       // conservatively forces TiKV verification so no lock bit can be missed.
-      if change.value.is_some() {
+      if change.value().is_some() {
         let found = out_li.iter_mut().find(|(seen, _)| {
           matches!(
             seen,
@@ -463,7 +463,7 @@ pub(crate) fn apply_admin_change_li<B: KvStore + Clone + 'static>(
     if table_id == sys_table_id::TENANT {
       has_tenant_row = true;
     } else if table_id == sys_table_id::PRINCIPAL
-      && let Some(raw) = change.value.as_deref()
+      && let Some(raw) = change.value()
     {
       let mut scratch = RowScratch::new();
       if let Ok(decoded) =
@@ -486,12 +486,12 @@ pub(crate) fn apply_admin_change_li<B: KvStore + Clone + 'static>(
         commit_ts: anydb_cdc::tso_to_hlc(c.commit_ts),
         seq: seq as u32,
         txn_source: 0,
-        op: match c.op {
+        op: match c.op() {
           ChangeOp::Put => CdcOp::Put,
           ChangeOp::Delete => CdcOp::Delete,
         },
         key: c.key.clone(),
-        val: c.value.clone(),
+        val: c.value().map(<[u8]>::to_vec),
       })
       .collect();
     let plane = Rc::clone(engine.tenant_plane());

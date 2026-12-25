@@ -3,8 +3,8 @@
 use anydb_base::{DatabaseId, OidMap, OrgId, OwnedDatum, RoleId, TimeoutCeiling};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_sysview::{
-  AdvisoryLockState, MetaSource, PRIV_SELECT, PgRoleMeta, SessionAuth, SnapshotSource, SysContext,
-  SysFuncEval, UsageCounter, UsageSnapshot,
+  AdvisoryLockState, Error, MetaSource, PRIV_SELECT, PgRoleMeta, SessionAuth, SnapshotSource,
+  SysContext, SysFuncEval, UsageCounter, UsageSnapshot,
 };
 use anydb_plan::SchemaSnapshot;
 use anydb_spi_tenant::CapMask;
@@ -309,14 +309,26 @@ fn catalog_definition_function_delegate_to_gen() {
     .eval("pg_get_function_result", &[int(11_001)])
     .expect("result");
   assert_eq!(result, text("text"));
-  assert!(eval.eval("pg_get_partkeydef", &[int(11_001)]).is_err());
+  let err = eval
+    .eval("pg_get_partkeydef", &[int(11_001)])
+    .expect_err("non-partitioned OID must return NotFound");
+  assert!(
+    matches!(err, Error::NotFound(_)),
+    "expected NotFound, got {err:?}"
+  );
 }
 
 #[test]
 fn unknown_function_is_reported() {
   let (source, ctx) = setup();
   let mut eval = SysFuncEval::new(&ctx, &source);
-  assert!(eval.eval("no_such_function", &[]).is_err());
+  let err = eval
+    .eval("no_such_function", &[])
+    .expect_err("unknown function must return NotFound");
+  assert!(
+    matches!(err, Error::NotFound(_)),
+    "expected NotFound, got {err:?}"
+  );
 }
 
 #[test]
@@ -332,7 +344,13 @@ fn pg_get_viewdef_accepts_an_oid() {
     .eval("pg_get_viewdef", &[int(101), OwnedDatum::Bool(true)])
     .expect("pretty viewdef by oid");
   assert!(matches!(def, OwnedDatum::Text(ref value) if value.contains("SELECT")));
-  assert!(eval.eval("pg_get_viewdef", &[int(999)]).is_err());
+  let err = eval
+    .eval("pg_get_viewdef", &[int(999)])
+    .expect_err("missing view OID must return NotFound");
+  assert!(
+    matches!(err, Error::NotFound(_)),
+    "expected NotFound, got {err:?}"
+  );
 }
 
 #[test]
@@ -515,7 +533,13 @@ fn advisory_null_strict_and_unlock_all_preserves_xact() {
   );
 
   // Blocking acquire against another session registers advisory_wait and fails with LockNotAvailable.
-  assert!(eval2.eval("pg_advisory_lock", &[int(20)]).is_err());
+  let err = eval2
+    .eval("pg_advisory_lock", &[int(20)])
+    .expect_err("contested advisory lock must defer via LockNotAvailable");
+  assert!(
+    matches!(err, Error::LockNotAvailable(_)),
+    "expected LockNotAvailable, got {err:?}"
+  );
   assert!(ctx2.advisory_wait.borrow().is_some());
 
   shared

@@ -7,11 +7,17 @@ use anydb_spi_kv::KvStore;
 use super::{
   context::PluginDdl,
   dispatch::try_exec_ddl,
-  extension::{install_builtin_scope, record_installed_scope, validate_builtin_install},
+  extension::{
+    BuiltinExtReq, install_builtin_scope, record_installed_scope, validate_builtin_install,
+  },
   routine::rollback_statement_plugin_txn,
 };
 use super::{
-  extension::{persist_extension_record, record_extension_snapshot},
+  extension::{
+    persist_extension_record, record_extension_snapshot, revert_failed_plugin_ddl,
+    validate_builtin_version,
+  },
+  extension_drop::live_extension_exists_in_txn,
   parse_util::node_list_name,
   prelude::*,
   routine::{expr_unquoted_text, schema_id_for_name},
@@ -117,7 +123,18 @@ pub(super) async fn install_named_extension<B: KvStore + Clone + 'static>(
         manifest.map(|m| m.comment.into_owned()).unwrap_or_default(),
       )
     };
-    validate_builtin_install(engine, auth, name, None, cascade, budget).await?;
+    validate_builtin_install(
+      engine,
+      auth,
+      txn.as_ref(),
+      BuiltinExtReq {
+        name,
+        version: None,
+        cascade,
+      },
+      budget,
+    )
+    .await?;
     let pext = PersistedExtension {
       name: name.to_owned(),
       schema: schema_name,
@@ -133,6 +150,7 @@ pub(super) async fn install_named_extension<B: KvStore + Clone + 'static>(
         txn: plugin_txn,
         budget,
       },
+      txn.as_ref(),
       name,
       InstallExtOpt {
         schema: Some(pext.schema.as_str()),
@@ -182,7 +200,7 @@ pub(super) async fn install_named_extension<B: KvStore + Clone + 'static>(
           txn: Some(plugin_txn),
           budget,
         },
-        txn,
+        txn.clone(),
         catalog,
         bridge,
         &prepared.stmt_li,
@@ -196,7 +214,7 @@ pub(super) async fn install_named_extension<B: KvStore + Clone + 'static>(
     } else {
       Vec::new()
     };
-    persist_extension_record(engine, auth, &pext, Some(plugin_txn), budget).await?;
+    persist_extension_record(engine, auth, &pext, txn.as_ref(), Some(plugin_txn), budget).await?;
     if needs_script {
       let ext = InstalledExtension {
         oid: 0,
@@ -281,40 +299,33 @@ pub(super) struct ExtAlterReq<'a, B: KvStore + Clone + 'static> {
 pub(super) async fn db_extension_record<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   auth: &SessionIdentity,
+  txn: Option<&SharedTxn<B>>,
   name: &str,
   budget: TimeoutBudget,
 ) -> PgResult<Option<PersistedExtension>> {
-  if let Some(record) = engine.plugin.host.ext_record_of(
-    OrgId::new(auth.tenant_id.get()),
-    DatabaseId::new(auth.db_id.get()),
-    name,
-  ) {
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let db_id = DatabaseId::new(auth.db_id.get());
+  if let Some(record) = engine.plugin.host.ext_record_of(org_id, db_id, name) {
     return Ok(Some(record));
   }
-  let Some((schema_id, object_id, record)) = catalog_store::live_extension_record(
-    &engine.catalog.kv,
-    OrgId::new(auth.tenant_id.get()),
-    DatabaseId::new(auth.db_id.get()),
-    name,
-    budget,
-  )
-  .await
-  .map_err(store_diag)?
+  if !live_extension_exists_in_txn(engine, txn, org_id, db_id, name, budget).await? {
+    return Ok(None);
+  }
+  let Some((schema_id, object_id, record)) =
+    catalog_store::live_extension_record(&engine.catalog.kv, org_id, db_id, name, budget)
+      .await
+      .map_err(store_diag)?
   else {
     return Ok(None);
   };
-  engine.plugin.host.record_ext_meta(
-    OrgId::new(auth.tenant_id.get()),
-    DatabaseId::new(auth.db_id.get()),
-    &record.name,
-    schema_id,
-    object_id,
-  );
-  engine.plugin.host.record_ext_record(
-    OrgId::new(auth.tenant_id.get()),
-    DatabaseId::new(auth.db_id.get()),
-    &record,
-  );
+  engine
+    .plugin
+    .host
+    .record_ext_meta(org_id, db_id, &record.name, schema_id, object_id)?;
+  engine
+    .plugin
+    .host
+    .record_ext_record(org_id, db_id, &record)?;
   Ok(Some(record))
 }
 
@@ -346,107 +357,155 @@ pub(super) async fn exec_alter_extension<B: KvStore + Clone + 'static>(
       let new_schema = node_list_name(arena, *schema_list)?;
       // Validate the target schema before mutating either storage or memory.
       let _ = schema_id_for_name(engine, auth, &new_schema)?;
-      let existing = db_extension_record(engine, auth, &name, budget)
+      let existing = db_extension_record(engine, auth, txn.as_ref(), &name, budget)
         .await?
         .ok_or_else(|| extension_missing(&name))?;
-      let pext = PersistedExtension {
-        name: existing.name,
-        schema: new_schema.clone(),
-        version: existing.version,
-        relocatable: existing.relocatable,
-        comment: existing.comment,
-        from_native_abi: existing.from_native_abi,
-      };
-      persist_extension_record(engine, auth, &pext, plugin_txn, budget).await?;
       let scope = engine.plugin_scope(
         OrgId::new(auth.tenant_id.get()),
         DatabaseId::new(auth.db_id.get()),
       );
-      if engine.plugin.reg.borrow().is_installed_in(scope, &name) {
-        record_extension_snapshot(engine, scope, plugin_txn, &name);
-        engine
-          .plugin
-          .reg
-          .borrow_mut()
-          .rename_extension_schema_in(scope, &name, &new_schema)
-          .map_err(super::extension::plugin_err_diag)?;
+      let owned_txn;
+      let active_txn = if let Some(state_rc) = plugin_txn {
+        state_rc
+      } else {
+        owned_txn = Rc::new(RefCell::new(PluginTxnState::new(scope)));
+        &owned_txn
+      };
+      let mark = active_txn.borrow().savepoint();
+      let res: PgResult<()> = async {
+        let pext = PersistedExtension {
+          name: existing.name,
+          schema: new_schema.clone(),
+          version: existing.version,
+          relocatable: existing.relocatable,
+          comment: existing.comment,
+          from_native_abi: existing.from_native_abi,
+        };
+        persist_extension_record(engine, auth, &pext, txn.as_ref(), Some(active_txn), budget)
+          .await?;
+        if engine.plugin.reg.borrow().is_installed_in(scope, &name) {
+          record_extension_snapshot(engine, scope, Some(active_txn), &name);
+          engine
+            .plugin
+            .reg
+            .borrow_mut()
+            .rename_extension_schema_in(scope, &name, &new_schema)
+            .map_err(super::extension::plugin_err_diag)?;
+        }
+        Ok(())
       }
+      .await;
+      if res.is_err() {
+        revert_failed_plugin_ddl(
+          engine,
+          scope,
+          Some(active_txn),
+          Some(mark),
+          Vec::new(),
+          budget,
+        )
+        .await;
+      }
+      return res;
     }
     AlterExtensionAction::Update(ver_expr) => {
       let target_ver = expr_unquoted_text(arena, *ver_expr, sql);
-      let existing = db_extension_record(engine, auth, &name, budget)
+      let existing = db_extension_record(engine, auth, txn.as_ref(), &name, budget)
         .await?
         .ok_or_else(|| extension_missing(&name))?;
-      #[cfg(feature = "pg_abi")]
-      if existing.from_native_abi {
-        let (dest, stmt_li) = engine.plugin.host.prepare_control_update(
-          &name,
-          &existing.version,
-          target_ver.as_deref(),
-          &existing.schema,
-        )?;
-        run_extension_script_li(
-          PluginDdl {
-            engine,
-            auth,
-            txn: plugin_txn,
-            budget,
-          },
-          txn,
-          catalog,
-          bridge,
-          &stmt_li,
+      let org_id = OrgId::new(auth.tenant_id.get());
+      let db_id = DatabaseId::new(auth.db_id.get());
+      let scope = engine.plugin_scope(org_id, db_id);
+      let owned_txn;
+      let active_txn = if let Some(state_rc) = plugin_txn {
+        state_rc
+      } else {
+        owned_txn = Rc::new(RefCell::new(PluginTxnState::new(scope)));
+        &owned_txn
+      };
+      let mark = active_txn.borrow().savepoint();
+      let res: PgResult<()> = async {
+        #[cfg(feature = "pg_abi")]
+        if existing.from_native_abi {
+          let (dest, stmt_li) = engine.plugin.host.prepare_control_update(
+            &name,
+            &existing.version,
+            target_ver.as_deref(),
+            &existing.schema,
+          )?;
+          run_extension_script_li(
+            PluginDdl {
+              engine,
+              auth,
+              txn: Some(active_txn),
+              budget,
+            },
+            txn.clone(),
+            catalog,
+            bridge,
+            &stmt_li,
+          )
+          .await?;
+          let pext = PersistedExtension {
+            name: existing.name.clone(),
+            schema: existing.schema.clone(),
+            version: dest.clone(),
+            relocatable: existing.relocatable,
+            comment: existing.comment.clone(),
+            from_native_abi: existing.from_native_abi,
+          };
+          persist_extension_record(engine, auth, &pext, txn.as_ref(), Some(active_txn), budget)
+            .await?;
+          if engine.plugin.reg.borrow().is_installed_in(scope, &name) {
+            record_extension_snapshot(engine, scope, Some(active_txn), &name);
+            engine
+              .plugin
+              .reg
+              .borrow_mut()
+              .update_extension_version_in(scope, &name, &dest)
+              .map_err(super::extension::plugin_err_diag)?;
+          }
+          return Ok(());
+        }
+        #[cfg(not(feature = "pg_abi"))]
+        let _ = (catalog, bridge);
+        if let Some(dest) = target_ver {
+          validate_builtin_version(engine, &name, &dest)?;
+          let pext = PersistedExtension {
+            name: existing.name.clone(),
+            schema: existing.schema.clone(),
+            version: dest.clone(),
+            relocatable: existing.relocatable,
+            comment: existing.comment.clone(),
+            from_native_abi: existing.from_native_abi,
+          };
+          persist_extension_record(engine, auth, &pext, txn.as_ref(), Some(active_txn), budget)
+            .await?;
+          if engine.plugin.reg.borrow().is_installed_in(scope, &name) {
+            record_extension_snapshot(engine, scope, Some(active_txn), &name);
+            engine
+              .plugin
+              .reg
+              .borrow_mut()
+              .update_extension_version_in(scope, &name, &dest)
+              .map_err(super::extension::plugin_err_diag)?;
+          }
+        }
+        Ok(())
+      }
+      .await;
+      if res.is_err() {
+        revert_failed_plugin_ddl(
+          engine,
+          scope,
+          Some(active_txn),
+          Some(mark),
+          Vec::new(),
+          budget,
         )
-        .await?;
-        let pext = PersistedExtension {
-          name: existing.name.clone(),
-          schema: existing.schema.clone(),
-          version: dest.clone(),
-          relocatable: existing.relocatable,
-          comment: existing.comment.clone(),
-          from_native_abi: existing.from_native_abi,
-        };
-        persist_extension_record(engine, auth, &pext, plugin_txn, budget).await?;
-        let db_id = anydb_base::DatabaseId::new(auth.db_id.get());
-        let scope = engine.plugin_scope(OrgId::new(auth.tenant_id.get()), db_id);
-        if engine.plugin.reg.borrow().is_installed_in(scope, &name) {
-          record_extension_snapshot(engine, scope, plugin_txn, &name);
-          engine
-            .plugin
-            .reg
-            .borrow_mut()
-            .update_extension_version_in(scope, &name, &dest)
-            .map_err(super::extension::plugin_err_diag)?;
-        }
-        return Ok(());
+        .await;
       }
-      #[cfg(not(feature = "pg_abi"))]
-      let _ = (txn, catalog, bridge);
-      if let Some(dest) = target_ver {
-        super::extension::validate_builtin_version(engine, &name, &dest)?;
-        let pext = PersistedExtension {
-          name: existing.name.clone(),
-          schema: existing.schema.clone(),
-          version: dest.clone(),
-          relocatable: existing.relocatable,
-          comment: existing.comment.clone(),
-          from_native_abi: existing.from_native_abi,
-        };
-        persist_extension_record(engine, auth, &pext, plugin_txn, budget).await?;
-        let scope = engine.plugin_scope(
-          OrgId::new(auth.tenant_id.get()),
-          DatabaseId::new(auth.db_id.get()),
-        );
-        if engine.plugin.reg.borrow().is_installed_in(scope, &name) {
-          record_extension_snapshot(engine, scope, plugin_txn, &name);
-          engine
-            .plugin
-            .reg
-            .borrow_mut()
-            .update_extension_version_in(scope, &name, &dest)
-            .map_err(super::extension::plugin_err_diag)?;
-        }
-      }
+      return res;
     }
     AlterExtensionAction::Generic => {}
   }

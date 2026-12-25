@@ -2,10 +2,12 @@
 
 use anydb_base::{DatabaseId, Oid, SchemaId, TableId};
 use anydb_exec::dialect_policy;
+use anydb_expr::ExprNode;
 use anydb_pg_binder::Binder;
 use anydb_plan::{
+  PlanNode,
   opt::OptimizerPipeline,
-  plan_cache::{NormalizedSql, PlanKey, PlanScope, PlanScopeRef, normalize_sql, normalize_sql_key},
+  plan_cache::{NormalizedSql, PlanKey, PlanScope, PlanScopeRef, normalize_sql_key},
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::CapMask;
@@ -15,11 +17,15 @@ use anydb_sql_dialect::{MariaDbSqlMode, PgDialect, SQL_MODE_VAR};
 use super::{prelude::*, tier2::Tier2ExecReq, *};
 use crate::engine::{OrgId, RoleId};
 
-/// Epoch component of every key in this core-local cache.
+/// Epoch component for exact/prepared keys in this core-local cache.
 ///
 /// Database-wide epochs no longer discard the cache; precise table versions
 /// carried by each plan drive invalidation instead.
 const PLAN_KEY_EPOCH: u64 = 0;
+
+/// Epoch component for auto-parameterized literal keys (`normalize_sql_key`),
+/// separating them from explicit `$1` prepared entries without string prefixing.
+const AUTO_PARAM_KEY_EPOCH: u64 = 1;
 
 /// One bound plan plus the literal parameters extracted for execution.
 type PlannedEntry = (Rc<CachedPlanEntry>, Option<Vec<OwnedDatum>>);
@@ -63,7 +69,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
 
   /// Session facts that make a cached plan invalid when they change, borrowed
   /// from session state so a lookup never allocates.
-  fn plan_scope_ref(&self) -> PlanScopeRef<'_> {
+  fn plan_scope_ref_with_epoch(&self, epoch: u64) -> PlanScopeRef<'_> {
     let search_path = self.plan_search_path();
     let time_zone = self
       .guc
@@ -77,7 +83,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .map_or(0, |text| u64::from(MariaDbSqlMode::parse(text).0.bits()));
     PlanScopeRef {
       engine: EngineId::PG,
-      epoch: PLAN_KEY_EPOCH,
+      epoch,
       org_id: OrgId::new(self.identity.auth.tenant_id.get()),
       db_id: DatabaseId::new(self.identity.auth.db_id.get()),
       role_id: RoleId::new(self.identity.auth.principal_id.get()),
@@ -88,8 +94,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     }
   }
 
-  fn plan_scope_owned(&self) -> PlanScope {
-    let scope = self.plan_scope_ref();
+  fn plan_scope_owned_with_epoch(&self, epoch: u64) -> PlanScope {
+    let scope = self.plan_scope_ref_with_epoch(epoch);
     PlanScope::new(
       scope.engine,
       scope.epoch,
@@ -103,14 +109,19 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     .with_time_zone(scope.time_zone)
   }
 
-  fn plan_key(
+  fn plan_key_with_epoch(
     &self,
     sql: &str,
     param_type_li: &[SqlType],
     table_ver_li: &[(TableId, u64)],
+    epoch: u64,
   ) -> PlanKey {
-    PlanKey::new(self.plan_scope_owned(), param_type_li.to_vec(), sql)
-      .with_table_ver_li(table_ver_li.iter().copied())
+    PlanKey::new(
+      self.plan_scope_owned_with_epoch(epoch),
+      param_type_li.to_vec(),
+      sql,
+    )
+    .with_table_ver_li(table_ver_li.iter().copied())
   }
 
   /// Whether `entry`'s scoped generations and pinned table versions are fresh.
@@ -174,10 +185,19 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     normalized_sql: &str,
     param_type_li: &[SqlType],
   ) -> Option<Rc<CachedPlanEntry>> {
+    self.lookup_plan_cache_with_epoch(normalized_sql, param_type_li, PLAN_KEY_EPOCH)
+  }
+
+  fn lookup_plan_cache_with_epoch(
+    &self,
+    normalized_sql: &str,
+    param_type_li: &[SqlType],
+    epoch: u64,
+  ) -> Option<Rc<CachedPlanEntry>> {
     if !self.txn.index_overlay.borrow().is_empty() {
       return None;
     }
-    let scope = self.plan_scope_ref();
+    let scope = self.plan_scope_ref_with_epoch(epoch);
     let key = scope.key_ref(param_type_li, normalized_sql, &[]);
     let entry = {
       let mut cache = self.engine.plan_cache().borrow_mut();
@@ -316,30 +336,33 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   ) -> Rc<CachedPlanEntry> {
     let _ = OptimizerPipeline::optimize_logical(&mut raw_plan, dialect_policy::<PgDialect>());
     let plan = Rc::new(raw_plan);
-    let select_plan = plan.stmt_kind() == StmtKind::Select;
-    let routine_candidate = select_plan
-      && plan.source_li().is_empty()
-      && plan.output_li().len() == 1
-      && original_sql.contains('(');
-    let repl_candidate = select_plan && super::repl_pub::is_repl_pub_candidate(original_sql);
-    let can_fast_exec = is_query_or_dml_plan(&plan)
-      && (!routine_candidate
-        || super::tier2_lit::parse_routine_call_ast(original_sql, true).is_none())
-      && (!repl_candidate
-        || try_exec_repl_pub_query(&self.engine, &self.identity.auth, original_sql).is_none());
+    let repl_candidate =
+      plan.stmt_kind() == StmtKind::Select && super::repl_pub::is_repl_pub_candidate(original_sql);
+    let can_fast_exec =
+      is_query_or_dml_plan(&plan) && !is_single_row_routine_call_plan(&plan) && !repl_candidate;
     self.build_cached_entry(original_sql, plan, can_fast_exec, catalog)
   }
 
-  fn cache_insert(&self, key_sql: &str, param_type_li: &[SqlType], entry: &Rc<CachedPlanEntry>) {
+  fn cache_insert_with_epoch(
+    &self,
+    key_sql: &str,
+    param_type_li: &[SqlType],
+    entry: &Rc<CachedPlanEntry>,
+    epoch: u64,
+  ) {
     if !self.txn.index_overlay.borrow().is_empty() {
       return;
     }
-    let key = self.plan_key(key_sql, param_type_li, &entry.table_ver_li);
+    let key = self.plan_key_with_epoch(key_sql, param_type_li, &entry.table_ver_li, epoch);
     self
       .engine
       .plan_cache()
       .borrow_mut()
       .insert(key, Rc::clone(entry));
+  }
+
+  fn cache_insert(&self, key_sql: &str, param_type_li: &[SqlType], entry: &Rc<CachedPlanEntry>) {
+    self.cache_insert_with_epoch(key_sql, param_type_li, entry, PLAN_KEY_EPOCH);
   }
 
   /// Binds a statement whose key carries explicit parameter types.
@@ -383,29 +406,6 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     Ok(entry)
   }
 
-  fn try_bind_normalized(
-    &mut self,
-    catalog: &EmbedCatalog,
-    original_sql: &str,
-    cache_key: &str,
-    normalized: &NormalizedSql,
-    reject_explain: bool,
-  ) -> Option<PlannedEntry> {
-    if let Some(hit) = self.lookup_plan_cache(cache_key, &normalized.param_type_li)
-      && let Some(literal_li) = literal_param_li(normalized, &hit.plan)
-    {
-      return Some((hit, Some(literal_li)));
-    }
-    if let Ok(entry) = self.bind_plan(catalog, &normalized.text, original_sql)
-      && (!reject_explain || entry.plan.stmt_kind() != StmtKind::Explain)
-      && let Some(literal_li) = literal_param_li(normalized, &entry.plan)
-    {
-      self.cache_insert(cache_key, &normalized.param_type_li, &entry);
-      return Some((entry, Some(literal_li)));
-    }
-    None
-  }
-
   /// Binds a statement for execution, auto-parameterizing literal-only SQL
   /// when the bound plan can run entirely from the extracted literal values.
   ///
@@ -423,9 +423,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       if !is_explain_sql(sql) {
         let key_normalized = normalize_sql_key(sql);
         if key_normalized.text != sql {
-          let key_sql = format!("\u{1}{}", key_normalized.text);
-          if let Some(hit) = self.lookup_plan_cache(&key_sql, &key_normalized.param_type_li)
-            && let Some(literal_li) = literal_param_li(&key_normalized, &hit.plan)
+          if let Some(hit) = self.lookup_plan_cache_with_epoch(
+            &key_normalized.text,
+            &key_normalized.param_type_li,
+            AUTO_PARAM_KEY_EPOCH,
+          ) && let Some(literal_li) = literal_param_li(&key_normalized, &hit.plan)
           {
             return Ok((hit, Some(literal_li)));
           }
@@ -437,25 +439,14 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             && entry.plan.stmt_kind() != StmtKind::Explain
             && let Some(literal_li) = literal_param_li(&key_normalized, &entry.plan)
           {
-            self.cache_insert(&key_sql, &key_normalized.param_type_li, &entry);
+            self.cache_insert_with_epoch(
+              &key_normalized.text,
+              &key_normalized.param_type_li,
+              &entry,
+              AUTO_PARAM_KEY_EPOCH,
+            );
             return Ok((entry, Some(literal_li)));
           }
-          let normalized = normalize_sql(sql);
-          if normalized.text != sql
-            && normalized.text != key_normalized.text
-            && let Some(bound) =
-              self.try_bind_normalized(catalog, sql, &normalized.text, &normalized, false)
-          {
-            return Ok(bound);
-          }
-        }
-      } else {
-        let normalized = normalize_sql(sql);
-        if normalized.text != sql
-          && let Some(bound) =
-            self.try_bind_normalized(catalog, sql, &normalized.text, &normalized, false)
-        {
-          return Ok(bound);
         }
       }
       if !checked_raw && let Some(hit) = self.lookup_plan_cache(sql, &[]) {
@@ -580,6 +571,30 @@ pub(super) fn param_type_li_from_oid_li(param_oid_li: &[u32]) -> Vec<SqlType> {
     .iter()
     .map(|oid| OidMap::from_oid(Oid::new(*oid)).unwrap_or(SqlType::Unknown))
     .collect()
+}
+
+/// Whether `plan` is a single-row `SELECT fn(...)` routine projection whose
+/// execution may be intercepted on the Tier-2 path.
+fn is_single_row_routine_call_plan(plan: &PlanIr) -> bool {
+  if plan.stmt_kind() != StmtKind::Select
+    || !plan.source_li().is_empty()
+    || plan.output_li().len() != 1
+  {
+    return false;
+  }
+  let Some(PlanNode::Project { input, item_li }) = plan.node_li.get(plan.root.index()) else {
+    return false;
+  };
+  if !matches!(plan.node_li.get(input.index()), Some(PlanNode::SingleRow)) || item_li.len() != 1 {
+    return false;
+  }
+  let Some(item) = plan.project_item_li.get(item_li.start as usize) else {
+    return false;
+  };
+  matches!(
+    plan.expr_node_li.get(item.expr.index()),
+    Some(ExprNode::FuncCall { .. } | ExprNode::SqlUdf(_))
+  )
 }
 
 /// Whether `sql` starts with the `EXPLAIN` keyword so literal statistics remain intact.

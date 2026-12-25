@@ -87,7 +87,9 @@ fn set_config_reorder_named_arg_into_declared_slot() -> Result<(), Error> {
 fn system_function_named_arg_validate_name_and_default() -> Result<(), Error> {
   // `current_setting` fills its `missing_ok` default in the host when the
   // caller omits the trailing parameter.
-  assert!(bind("SELECT current_setting(setting_name => 'work_mem')").is_ok());
+  let cur = bind("SELECT current_setting(setting_name => 'work_mem')")?;
+  assert_eq!(cur.output_li().len(), 1);
+  assert_eq!(cur.output_li()[0].sql_type, SqlType::Text);
   for sql in [
     "SELECT set_config(nope => 'v', setting_name => 'x', new_value => '1')",
     "SELECT set_config(setting_name => 'x', setting_name => 'y', new_value => '1')",
@@ -106,12 +108,23 @@ fn system_function_named_arg_validate_name_and_default() -> Result<(), Error> {
     Err(Error::UndefinedFunction { .. })
   ));
   // A trailing parameter with an overload default may be omitted by name.
-  for sql in [
-    "SELECT pg_relation_size(relation => 'public.t')",
-    "SELECT has_database_privilege(database => 'anydb', privilege => 'connect')",
-    "SELECT has_database_privilege(user => 'alice', database => 'anydb', privilege => 'connect')",
+  for (sql, expected_ty) in [
+    (
+      "SELECT pg_relation_size(relation => 'public.t')",
+      SqlType::Int8,
+    ),
+    (
+      "SELECT has_database_privilege(database => 'anydb', privilege => 'connect')",
+      SqlType::Bool,
+    ),
+    (
+      "SELECT has_database_privilege(user => 'alice', database => 'anydb', privilege => 'connect')",
+      SqlType::Bool,
+    ),
   ] {
-    assert!(bind(sql).is_ok(), "{sql}");
+    let plan = bind(sql)?;
+    assert_eq!(plan.output_li().len(), 1, "{sql}");
+    assert_eq!(plan.output_li()[0].sql_type, expected_ty, "{sql}");
   }
   Ok(())
 }

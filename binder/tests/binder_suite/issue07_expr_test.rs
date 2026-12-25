@@ -145,8 +145,14 @@ fn polymorphic_arrays_keep_the_concrete_element_type() -> Result<(), Error> {
 
 #[test]
 fn polymorphic_array_casts_reject_scalars() {
-  assert!(bind("SELECT 1::anyarray").is_err());
-  assert!(bind("SELECT array_length(1, 1)").is_err());
+  assert!(matches!(
+    bind("SELECT 1::anyarray"),
+    Err(Error::TypeMismatch(err)) if err.from == "int4" && err.to == "anyarray"
+  ));
+  assert!(matches!(
+    bind("SELECT array_length(1, 1)"),
+    Err(Error::TypeMismatch(err)) if err.from == "int4" && err.to == "anyarray"
+  ));
 }
 
 #[test]

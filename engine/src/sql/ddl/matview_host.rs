@@ -7,10 +7,11 @@ use std::{
 
 use anydb_base::{
   DatabaseId, IndexId, LeaseOwnerId, LockStrength, LockWait, OrgId, SchemaId, TimeoutBudget,
+  tso_to_hlc_u64,
 };
 use anydb_catalog::{
   CatalogMutation, Error as CatalogError, MetaKind, TableKey, TableMeta, commit_txn_mutations,
-  gc_task_open_key, meta_object_key, tso_to_hlc_u64,
+  gc_task_open_key, meta_object_key,
 };
 use anydb_ddl::{
   DiffOutcome, DiffReq, Error as DdlError, GcQueue, GcTask, MatViewHost, Result as DdlResult,

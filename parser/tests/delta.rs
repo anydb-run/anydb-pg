@@ -1,8 +1,8 @@
 //! Issue 15 delta: orgs and logical replication DDL.
 
 use anydb_pg_parser::{
-  AlterObject, CreateObject, DropKind, DropStmt, Node, OrgAction, PublicationAction, Stmt,
-  SubscriptionAction, parse,
+  AlterObject, CreateObject, DropKind, DropStmt, ErrorKind, Node, OrgAction, PublicationAction,
+  Stmt, SubscriptionAction, parse,
 };
 
 mod common;
@@ -13,7 +13,7 @@ macro_rules! parsed {
     match parse($sql) {
       Ok(parsed) => parsed,
       Err(error) => {
-        unreachable!("{}: {error}", $sql);
+        panic!("{}: {error}", $sql);
       }
     }
   };
@@ -23,10 +23,10 @@ macro_rules! parsed {
 fn org_ddl_and_session() {
   let parsed = parsed!("CREATE ORG IF NOT EXISTS acme WITH (region = 'us', shard = 3)");
   let Stmt::Create(create) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected CREATE ORG");
+    panic!("expected CREATE ORG");
   };
   let CreateObject::Org(org) = &create.object else {
-    unreachable!("expected org object");
+    panic!("expected org object");
   };
   assert!(org.if_not_exists);
   assert_eq!(parsed.arena.list_slice(org.name).len(), 1);
@@ -34,32 +34,32 @@ fn org_ddl_and_session() {
 
   let parsed = parsed!("ALTER ORG IF EXISTS acme SET (region = 'eu')");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER ORG");
+    panic!("expected ALTER ORG");
   };
   let AlterObject::Org(org) = &alter.object else {
-    unreachable!("expected ALTER ORG");
+    panic!("expected ALTER ORG");
   };
   assert_eq!(org.action, OrgAction::Set);
   assert_eq!(parsed.arena.list_slice(org.option_li).len(), 1);
   let option = parsed.arena.list_slice(org.option_li)[0];
   let Node::Option(option) = parsed.arena.node(option) else {
-    unreachable!("expected org option");
+    panic!("expected org option");
   };
   assert_eq!(option.name.as_str(), "region");
 
   let parsed = parsed!("ALTER ORG acme RENAME TO acme2");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER ORG");
+    panic!("expected ALTER ORG");
   };
   let AlterObject::Org(org) = &alter.object else {
-    unreachable!("expected ALTER ORG");
+    panic!("expected ALTER ORG");
   };
   assert_eq!(org.action, OrgAction::Rename);
   assert!(org.new_name.is_some());
 
   let parsed = parsed!("DROP ORG IF EXISTS acme CASCADE");
   let Stmt::Drop(drop) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected DROP ORG");
+    panic!("expected DROP ORG");
   };
   assert_eq!(drop.kind, DropKind::Org);
   assert!(drop.if_exists);
@@ -67,7 +67,7 @@ fn org_ddl_and_session() {
 
   let parsed = parsed!("USE ORG acme");
   let Stmt::UseOrg(use_org) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected USE ORG");
+    panic!("expected USE ORG");
   };
   assert_eq!(parsed.arena.list_slice(use_org.name).len(), 1);
 
@@ -91,11 +91,11 @@ fn org_ddl_and_session() {
 
   let parsed = parsed!("SET org = 'acme'");
   let Stmt::Set(set) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected SET");
+    panic!("expected SET");
   };
   let name = parsed.arena.list_slice(set.name)[0];
   let Node::Ident(name) = parsed.arena.node(name) else {
-    unreachable!("expected SET name");
+    panic!("expected SET name");
   };
   assert_eq!(name.as_str(), "org");
   assert_eq!(parsed.arena.list_slice(set.value_li).len(), 1);
@@ -105,10 +105,10 @@ fn org_ddl_and_session() {
 fn publication_ddl() {
   let parsed = parsed!("CREATE PUBLICATION everything FOR ALL TABLES WITH (publish = 'insert')");
   let Stmt::Create(create) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected CREATE PUBLICATION");
+    panic!("expected CREATE PUBLICATION");
   };
   let CreateObject::Publication(publication) = &create.object else {
-    unreachable!("expected publication");
+    panic!("expected publication");
   };
   assert!(publication.all_relation);
   assert_eq!(parsed.arena.list_slice(publication.option_li).len(), 1);
@@ -116,138 +116,138 @@ fn publication_ddl() {
   let parsed =
     parsed!("CREATE PUBLICATION p FOR TABLE t (a, b) WHERE (a > 0), u WHERE (b IS NOT NULL)");
   let Stmt::Create(create) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected CREATE PUBLICATION");
+    panic!("expected CREATE PUBLICATION");
   };
   let CreateObject::Publication(publication) = &create.object else {
-    unreachable!("expected publication");
+    panic!("expected publication");
   };
   assert_eq!(parsed.arena.list_slice(publication.table_li).len(), 2);
   let first = parsed.arena.list_slice(publication.table_li)[0];
   let Node::PublicationTable(table) = parsed.arena.node(first) else {
-    unreachable!("expected publication table");
+    panic!("expected publication table");
   };
   assert_eq!(parsed.arena.list_slice(table.column_li).len(), 2);
   assert!(table.where_clause.is_some());
 
   let parsed = parsed!("CREATE PUBLICATION p FOR TABLES IN SCHEMA app, audit");
   let Stmt::Create(create) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected CREATE PUBLICATION");
+    panic!("expected CREATE PUBLICATION");
   };
   let CreateObject::Publication(publication) = &create.object else {
-    unreachable!("expected publication");
+    panic!("expected publication");
   };
   assert_eq!(parsed.arena.list_slice(publication.schema_li).len(), 2);
 
   let parsed = parsed!("CREATE PUBLICATION p FOR TABLE t1, TABLES IN SCHEMA s1");
   let Stmt::Create(create) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected CREATE PUBLICATION");
+    panic!("expected CREATE PUBLICATION");
   };
   let CreateObject::Publication(publication) = &create.object else {
-    unreachable!("expected publication");
+    panic!("expected publication");
   };
   assert_eq!(parsed.arena.list_slice(publication.table_li).len(), 1);
   assert_eq!(parsed.arena.list_slice(publication.schema_li).len(), 1);
 
   let parsed = parsed!("CREATE PUBLICATION p FOR ALL TABLES EXCEPT (TABLE t1, t2)");
   let Stmt::Create(create) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected CREATE PUBLICATION");
+    panic!("expected CREATE PUBLICATION");
   };
   let CreateObject::Publication(publication) = &create.object else {
-    unreachable!("expected publication");
+    panic!("expected publication");
   };
   assert!(publication.all_relation);
   assert_eq!(parsed.arena.list_slice(publication.except_li).len(), 2);
 
   let parsed = parsed!("ALTER PUBLICATION p ADD TABLES IN SCHEMA s1");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER PUBLICATION");
+    panic!("expected ALTER PUBLICATION");
   };
   let AlterObject::Publication(publication) = &alter.object else {
-    unreachable!("expected ALTER PUBLICATION");
+    panic!("expected ALTER PUBLICATION");
   };
   assert_eq!(publication.action, PublicationAction::AddTable);
   assert_eq!(parsed.arena.list_slice(publication.schema_li).len(), 1);
 
   let parsed = parsed!("ALTER PUBLICATION p SET ALL TABLES, ALL SEQUENCES");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER PUBLICATION");
+    panic!("expected ALTER PUBLICATION");
   };
   let AlterObject::Publication(publication) = &alter.object else {
-    unreachable!("expected ALTER PUBLICATION");
+    panic!("expected ALTER PUBLICATION");
   };
   assert_eq!(publication.action, PublicationAction::SetTable);
   assert!(publication.all_relation && publication.all_sequence);
 
   let parsed = parsed!("ALTER PUBLICATION p OWNER TO CURRENT_USER");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER PUBLICATION");
+    panic!("expected ALTER PUBLICATION");
   };
   let AlterObject::Publication(publication) = &alter.object else {
-    unreachable!("expected ALTER PUBLICATION");
+    panic!("expected ALTER PUBLICATION");
   };
   assert_eq!(publication.action, PublicationAction::Owner);
   let Some(owner) = publication.owner.as_ref() else {
-    unreachable!("expected publication owner");
+    panic!("expected publication owner");
   };
   let owner = parsed.arena.list_slice(*owner)[0];
   let Node::Ident(owner) = parsed.arena.node(owner) else {
-    unreachable!("expected owner name");
+    panic!("expected owner name");
   };
   assert_eq!(owner.as_str(), "current_user");
 
   let parsed = parsed!("ALTER PUBLICATION p ADD TABLE t (a), u");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER PUBLICATION");
+    panic!("expected ALTER PUBLICATION");
   };
   let AlterObject::Publication(publication) = &alter.object else {
-    unreachable!("expected ALTER PUBLICATION");
+    panic!("expected ALTER PUBLICATION");
   };
   assert_eq!(publication.action, PublicationAction::AddTable);
   assert_eq!(parsed.arena.list_slice(publication.table_li).len(), 2);
 
   let parsed = parsed!("ALTER PUBLICATION p SET (publish = 'update')");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER PUBLICATION");
+    panic!("expected ALTER PUBLICATION");
   };
   let AlterObject::Publication(publication) = &alter.object else {
-    unreachable!("expected ALTER PUBLICATION");
+    panic!("expected ALTER PUBLICATION");
   };
   assert_eq!(publication.action, PublicationAction::SetOption);
   assert_eq!(parsed.arena.list_slice(publication.option_li).len(), 1);
 
   let parsed = parsed!("ALTER PUBLICATION p DROP TABLE t, u");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER PUBLICATION");
+    panic!("expected ALTER PUBLICATION");
   };
   let AlterObject::Publication(publication) = &alter.object else {
-    unreachable!("expected ALTER PUBLICATION");
+    panic!("expected ALTER PUBLICATION");
   };
   assert_eq!(publication.action, PublicationAction::DropTable);
   assert_eq!(parsed.arena.list_slice(publication.table_li).len(), 2);
 
   let parsed = parsed!("ALTER PUBLICATION p OWNER TO alice");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER PUBLICATION");
+    panic!("expected ALTER PUBLICATION");
   };
   let AlterObject::Publication(publication) = &alter.object else {
-    unreachable!("expected ALTER PUBLICATION");
+    panic!("expected ALTER PUBLICATION");
   };
   assert_eq!(publication.action, PublicationAction::Owner);
   assert!(publication.owner.is_some());
 
   let parsed = parsed!("ALTER PUBLICATION p RENAME TO p2");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER PUBLICATION");
+    panic!("expected ALTER PUBLICATION");
   };
   let AlterObject::Publication(publication) = &alter.object else {
-    unreachable!("expected ALTER PUBLICATION");
+    panic!("expected ALTER PUBLICATION");
   };
   assert_eq!(publication.action, PublicationAction::Rename);
   assert!(publication.new_name.is_some());
 
   let parsed = parsed!("DROP PUBLICATION IF EXISTS p, q CASCADE");
   let Stmt::Drop(drop) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected DROP PUBLICATION");
+    panic!("expected DROP PUBLICATION");
   };
   assert_eq!(drop.kind, DropKind::Publication);
   assert_eq!(parsed.arena.list_slice(drop.name_li).len(), 2);
@@ -260,10 +260,10 @@ fn subscription_ddl() {
      WITH (copy_data = true)"
   );
   let Stmt::Create(create) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected CREATE SUBSCRIPTION");
+    panic!("expected CREATE SUBSCRIPTION");
   };
   let CreateObject::Subscription(subscription) = &create.object else {
-    unreachable!("expected subscription");
+    panic!("expected subscription");
   };
   assert!(subscription.conninfo.is_some());
   assert_eq!(
@@ -274,20 +274,20 @@ fn subscription_ddl() {
 
   let parsed = parsed!("ALTER SUBSCRIPTION s CONNECTION 'host=db2'");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER SUBSCRIPTION");
+    panic!("expected ALTER SUBSCRIPTION");
   };
   let AlterObject::Subscription(subscription) = &alter.object else {
-    unreachable!("expected ALTER SUBSCRIPTION");
+    panic!("expected ALTER SUBSCRIPTION");
   };
   assert_eq!(subscription.action, SubscriptionAction::Connection);
   assert!(subscription.conninfo.is_some());
 
   let parsed = parsed!("ALTER SUBSCRIPTION s SET PUBLICATION p, q WITH (refresh = false)");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER SUBSCRIPTION");
+    panic!("expected ALTER SUBSCRIPTION");
   };
   let AlterObject::Subscription(subscription) = &alter.object else {
-    unreachable!("expected ALTER SUBSCRIPTION");
+    panic!("expected ALTER SUBSCRIPTION");
   };
   assert_eq!(subscription.action, SubscriptionAction::SetPublication);
   assert_eq!(
@@ -298,10 +298,10 @@ fn subscription_ddl() {
 
   let parsed = parsed!("ALTER SUBSCRIPTION s REFRESH PUBLICATION WITH (copy_data = false)");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER SUBSCRIPTION");
+    panic!("expected ALTER SUBSCRIPTION");
   };
   let AlterObject::Subscription(subscription) = &alter.object else {
-    unreachable!("expected ALTER SUBSCRIPTION");
+    panic!("expected ALTER SUBSCRIPTION");
   };
   assert_eq!(subscription.action, SubscriptionAction::RefreshPublication);
   assert_eq!(parsed.arena.list_slice(subscription.option_li).len(), 1);
@@ -312,47 +312,47 @@ fn subscription_ddl() {
   ] {
     let parsed = parsed!(sql);
     let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-      unreachable!("expected ALTER SUBSCRIPTION");
+      panic!("expected ALTER SUBSCRIPTION");
     };
     let AlterObject::Subscription(subscription) = &alter.object else {
-      unreachable!("expected ALTER SUBSCRIPTION");
+      panic!("expected ALTER SUBSCRIPTION");
     };
     assert_eq!(subscription.action, action);
   }
 
   let parsed = parsed!("ALTER SUBSCRIPTION s SET (slot_name = 's_slot')");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER SUBSCRIPTION");
+    panic!("expected ALTER SUBSCRIPTION");
   };
   let AlterObject::Subscription(subscription) = &alter.object else {
-    unreachable!("expected ALTER SUBSCRIPTION");
+    panic!("expected ALTER SUBSCRIPTION");
   };
   assert_eq!(subscription.action, SubscriptionAction::SetOption);
   assert_eq!(parsed.arena.list_slice(subscription.option_li).len(), 1);
 
   let parsed = parsed!("ALTER SUBSCRIPTION s OWNER TO alice");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER SUBSCRIPTION");
+    panic!("expected ALTER SUBSCRIPTION");
   };
   let AlterObject::Subscription(subscription) = &alter.object else {
-    unreachable!("expected ALTER SUBSCRIPTION");
+    panic!("expected ALTER SUBSCRIPTION");
   };
   assert_eq!(subscription.action, SubscriptionAction::Owner);
   assert!(subscription.owner.is_some());
 
   let parsed = parsed!("ALTER SUBSCRIPTION s RENAME TO s2");
   let Stmt::Alter(alter) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected ALTER SUBSCRIPTION");
+    panic!("expected ALTER SUBSCRIPTION");
   };
   let AlterObject::Subscription(subscription) = &alter.object else {
-    unreachable!("expected ALTER SUBSCRIPTION");
+    panic!("expected ALTER SUBSCRIPTION");
   };
   assert_eq!(subscription.action, SubscriptionAction::Rename);
   assert!(subscription.new_name.is_some());
 
   let parsed = parsed!("DROP SUBSCRIPTION IF EXISTS s RESTRICT");
   let Stmt::Drop(drop) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected DROP SUBSCRIPTION");
+    panic!("expected DROP SUBSCRIPTION");
   };
   assert_eq!(drop.kind, DropKind::Subscription);
   assert!(drop.if_exists);
@@ -362,7 +362,7 @@ fn subscription_ddl() {
 fn base0_admin_ddl_parsing() {
   let drop_db = parsed!(r#"DROP DATABASE IF EXISTS "site$1" WITH (FORCE)"#);
   let Stmt::Drop(drop) = drop_db.stmt(drop_db.stmt_li[0]) else {
-    unreachable!("expected DROP DATABASE");
+    panic!("expected DROP DATABASE");
   };
   assert_eq!(drop.kind, DropKind::Database);
   assert!(drop.if_exists);
@@ -370,12 +370,12 @@ fn base0_admin_ddl_parsing() {
   let names = drop_db.arena.list_slice(drop.name_li);
   assert_eq!(names.len(), 1);
   let Node::Name { part_li, .. } = drop_db.arena.node(names[0]) else {
-    unreachable!("expected database name node");
+    panic!("expected database name node");
   };
   let parts = drop_db.arena.list_slice(*part_li);
   assert_eq!(parts.len(), 1);
   let Node::Ident(ident) = drop_db.arena.node(parts[0]) else {
-    unreachable!("expected database ident");
+    panic!("expected database ident");
   };
   assert_eq!(ident.name.as_str(), "site$1");
 
@@ -422,15 +422,18 @@ fn base0_admin_ddl_parsing() {
 #[test]
 fn drop_database_with_options_is_strict() {
   // `WITH` must be followed by a parenthesised option list for DROP DATABASE.
-  assert!(parse("DROP DATABASE app WITH").is_err());
+  let err = parse("DROP DATABASE app WITH").expect_err("expected syntax error");
+  assert_eq!(err.kind, ErrorKind::Syntax);
   // A bare `WITH (FORCE)` is accepted only for databases.
-  assert!(parse("DROP TABLE app WITH (FORCE)").is_err());
+  let err = parse("DROP TABLE app WITH (FORCE)").expect_err("expected syntax error");
+  assert_eq!(err.kind, ErrorKind::Syntax);
   // Unknown options are rejected instead of being skipped silently.
-  assert!(parse("DROP DATABASE app WITH (BOGUS)").is_err());
+  let err = parse("DROP DATABASE app WITH (BOGUS)").expect_err("expected syntax error");
+  assert_eq!(err.kind, ErrorKind::Syntax);
 
   let parsed = parsed!("DROP DATABASE app WITH (FORCE)");
   let Stmt::Drop(drop) = parsed.stmt(parsed.stmt_li[0]) else {
-    unreachable!("expected DROP DATABASE");
+    panic!("expected DROP DATABASE");
   };
   assert!(drop.force);
   assert_eq!(drop.kind, DropKind::Database);

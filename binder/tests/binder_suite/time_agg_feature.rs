@@ -128,5 +128,8 @@ fn ordered_set_direction_and_interval_result_are_preserved() {
 #[test]
 fn ordered_set_fraction_must_be_grouped() {
   let err = try_bind("SELECT percentile_cont(v) WITHIN GROUP (ORDER BY v) FROM t GROUP BY g");
-  assert!(err.is_err());
+  assert!(
+    matches!(err, Err(anydb_plan::Error::Grouping { ref name }) if name.as_ref() == "v"),
+    "unexpected error: {err:?}"
+  );
 }

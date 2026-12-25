@@ -18,8 +18,6 @@ use crate::{
 
 mod catalog;
 mod guc;
-#[doc(hidden)]
-pub use catalog::sql_reads_replication_slots;
 
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Opens a session for one authenticated login.
@@ -122,6 +120,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         defer_autocommit: false,
         stale_schema_hit: false,
         read_only: false,
+        force_read_only: false,
         default_isolation: None,
         simple_batch_budget: TimeoutBudget::empty(),
         notify_buf: NotifyBuffer::new(),
@@ -345,8 +344,30 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     }
   }
 
+  /// Enables or checks the immutable host-enforced read-only mode.
+  #[inline]
+  pub(crate) fn set_force_read_only(&mut self, force: bool) {
+    self.txn.force_read_only = force;
+    if force {
+      self.txn.read_only = true;
+      self.guc.map.insert(
+        String::from("default_transaction_read_only"),
+        String::from("on"),
+      );
+    }
+  }
+
+  /// Whether this session is permanently locked read-only by its host.
+  #[inline]
+  pub(crate) const fn force_read_only(&self) -> bool {
+    self.txn.force_read_only
+  }
+
   /// Default read-only flag configured via `default_transaction_read_only`.
   pub(super) fn default_transaction_read_only(&self) -> bool {
+    if self.txn.force_read_only {
+      return true;
+    }
     self
       .guc
       .map
@@ -359,6 +380,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Checks whether the active or default transaction mode is read-only.
   #[inline]
   pub(super) fn is_read_only_txn(&self) -> bool {
+    if self.txn.force_read_only {
+      return true;
+    }
     if self.txn.state == TransactionStatus::Idle {
       self.default_transaction_read_only()
     } else {

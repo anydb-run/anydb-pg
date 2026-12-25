@@ -109,7 +109,7 @@ pub(super) async fn drop_view_li<B: KvStore + Clone + 'static>(
           &view_name,
         );
         let obj_id = u64::from(entry.meta.view_id);
-        let _ = catalog_store::delete_obj_acl(
+        catalog_store::delete_obj_acl(
           &engine.catalog.kv,
           OrgId::new(auth.tenant_id.get()),
           DatabaseId::new(auth.db_id.get()),
@@ -117,8 +117,9 @@ pub(super) async fn drop_view_li<B: KvStore + Clone + 'static>(
           obj_id,
           budget,
         )
-        .await;
-        let _ = catalog_store::delete_obj_owner(
+        .await
+        .map_err(store_diag)?;
+        catalog_store::delete_obj_owner(
           &engine.catalog.kv,
           OrgId::new(auth.tenant_id.get()),
           DatabaseId::new(auth.db_id.get()),
@@ -126,7 +127,8 @@ pub(super) async fn drop_view_li<B: KvStore + Clone + 'static>(
           obj_id,
           budget,
         )
-        .await;
+        .await
+        .map_err(store_diag)?;
         {
           let mut acl = engine.catalog.acl.borrow_mut();
           acl.drop_obj_acl(

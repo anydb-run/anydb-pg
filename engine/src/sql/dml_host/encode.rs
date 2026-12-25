@@ -46,8 +46,7 @@ const fn is_text_payload_type(ty: SqlType) -> bool {
 /// Unsupported geometric, range and pseudo types must be rejected before a
 /// table or write reaches storage; accepting one would make every later read
 /// fail row decoding.
-#[doc(hidden)]
-pub const fn is_persistable_type(ty: SqlType) -> bool {
+pub(crate) const fn is_persistable_type(ty: SqlType) -> bool {
   match ty {
     SqlType::Bool
     | SqlType::Bytea

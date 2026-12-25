@@ -1,6 +1,6 @@
 //! `r4e1c1` regression: `REFERENCES` clauses keep their referential actions.
 
-use anydb_pg_parser::{Constraint, CreateObject, Node, Parsed, RefMatch, Stmt, parse};
+use anydb_pg_parser::{Constraint, CreateObject, ErrorKind, Node, Parsed, RefMatch, Stmt, parse};
 use anydb_sql_ir::ReferentialAction;
 
 /// `(match_type, on_update, on_delete)` of one `REFERENCES` constraint.
@@ -58,7 +58,7 @@ fn reference_spec(sql: &str, parsed: &Parsed<'_>) -> RefSpec {
     ..
   } = node
   else {
-    unreachable!("filtered above");
+    panic!("filtered above");
   };
   (*match_type, *on_update, *on_delete)
 }
@@ -157,55 +157,27 @@ fn deferrable_attributes_follow_the_actions() {
 
 #[test]
 fn repeated_or_unknown_clauses_error() {
-  assert!(
-    parse(
-      "CREATE TABLE child (pid bigint REFERENCES parent (id) \
-    ON DELETE CASCADE ON DELETE SET NULL)"
-    )
-    .is_err()
-  );
-  assert!(
-    parse(
-      "CREATE TABLE child (pid bigint REFERENCES parent (id) \
-    ON UPDATE RESTRICT ON UPDATE CASCADE)"
-    )
-    .is_err()
-  );
-  assert!(
-    parse(
-      "CREATE TABLE child (pid bigint REFERENCES parent (id) \
-    MATCH FULL MATCH SIMPLE)"
-    )
-    .is_err()
-  );
-  assert!(
-    parse(
-      "CREATE TABLE child (pid bigint REFERENCES parent (id) \
-    ON DELETE BOGUS)"
-    )
-    .is_err()
-  );
-  assert!(
-    parse(
-      "CREATE TABLE child (pid bigint REFERENCES parent (id) \
-    MATCH BOGUS)"
-    )
-    .is_err()
-  );
-  assert!(
-    parse(
-      "CREATE TABLE child (pid bigint REFERENCES parent (id) \
-    ON BOGUS CASCADE)"
-    )
-    .is_err()
-  );
-  assert!(
-    parse(
-      "CREATE TABLE child (pid bigint REFERENCES parent (id) \
-    ON DELETE)"
-    )
-    .is_err()
-  );
+  for sql in [
+    "CREATE TABLE child (pid bigint REFERENCES parent (id) \
+     ON DELETE CASCADE ON DELETE SET NULL)",
+    "CREATE TABLE child (pid bigint REFERENCES parent (id) \
+     ON UPDATE RESTRICT ON UPDATE CASCADE)",
+    "CREATE TABLE child (pid bigint REFERENCES parent (id) \
+     MATCH FULL MATCH SIMPLE)",
+    "CREATE TABLE child (pid bigint REFERENCES parent (id) \
+     ON DELETE BOGUS)",
+    "CREATE TABLE child (pid bigint REFERENCES parent (id) \
+     MATCH BOGUS)",
+    "CREATE TABLE child (pid bigint REFERENCES parent (id) \
+     ON BOGUS CASCADE)",
+    "CREATE TABLE child (pid bigint REFERENCES parent (id) \
+     ON DELETE)",
+  ] {
+    let Err(err) = parse(sql) else {
+      panic!("expected syntax error for: {sql}");
+    };
+    assert_eq!(err.kind, ErrorKind::Syntax, "{sql}: {err}");
+  }
 }
 
 #[test]

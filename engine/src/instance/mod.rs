@@ -42,7 +42,9 @@ use hio_mesh::{MeshError, MeshSpscMatrix};
 use hio_sync::AbortSource;
 use ihash::HashMap;
 use infra::{CoreClient, CoreSnapshotState};
-pub use session::{SessionHandle, own_output};
+pub use session::{
+  BindParam, SessionHandle, TypedQueryOutcome, decode_pg_bytea_text, own_output, own_typed_output,
+};
 use topology::{CONTROL_RING_CAP, MESH_RING_CAP, USAGE_RING_CAP, usage_flush_budget};
 pub use topology::{
   InvalidationRx, resolve_topology_plan, run_topology_unpinned_with_boot,

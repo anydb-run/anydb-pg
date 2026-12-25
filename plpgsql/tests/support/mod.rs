@@ -250,22 +250,26 @@ impl RoutineHostSpi for MockHost {
     Ok(id)
   }
 
-  async fn exec_plan(&mut self, plan: &Self::Plan) -> VmResult<u64> {
+  async fn exec_plan(&mut self, plan: &Self::Plan, arg_li: &[OwnedDatum]) -> VmResult<u64> {
     let sql = self
       .plan_li
       .get(*plan as usize)
       .cloned()
       .ok_or_else(|| vm_error(Error::raise("XX000", "unknown plan")))?;
-    Ok(self.record(&sql, &[]).row_count())
+    Ok(self.record(&sql, arg_li).row_count())
   }
 
-  async fn open_cursor_plan(&mut self, plan: Self::Plan) -> VmResult<Self::Cursor> {
+  async fn open_cursor_plan(
+    &mut self,
+    plan: Self::Plan,
+    arg_li: &[OwnedDatum],
+  ) -> VmResult<Self::Cursor> {
     let sql = self
       .plan_li
       .get(plan as usize)
       .cloned()
       .ok_or_else(|| vm_error(Error::raise("XX000", "unknown plan")))?;
-    Ok(self.open(&sql, &[]))
+    Ok(self.open(&sql, arg_li))
   }
 
   async fn exec_sql(&mut self, sql: &str, arg_li: &[OwnedDatum]) -> VmResult<u64> {

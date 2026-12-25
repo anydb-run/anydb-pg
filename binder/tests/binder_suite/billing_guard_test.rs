@@ -86,15 +86,25 @@ fn every_write_family_is_rejected_even_for_a_superuser() {
 #[test]
 fn read_only_exports_and_queries_stay_allowed() {
   let schema = schema();
-  assert!(bind_superuser(&schema, "SELECT * FROM pg_billing_current").is_ok());
-  assert!(
-    bind_superuser(
-      &schema,
-      "COPY (SELECT org_id FROM pg_billing_current) TO STDOUT"
-    )
-    .is_ok()
-  );
-  assert!(bind_superuser(&schema, "SELECT gss_authenticated FROM pg_stat_gssapi").is_ok());
+  let current = bind_superuser(&schema, "SELECT * FROM pg_billing_current")
+    .expect("pg_billing_current binds for superuser");
+  assert!(sys_view_scan(&current, current.root()).is_some());
+  assert_eq!(current.as_ref().output_name(0), Some("org_id"));
+
+  let copy_out = bind_superuser(
+    &schema,
+    "COPY (SELECT org_id FROM pg_billing_current) TO STDOUT",
+  )
+  .expect("COPY TO STDOUT over billing view binds");
+  assert!(matches!(
+    copy_out.node(copy_out.root()),
+    Some(PlanNode::Copy(_))
+  ));
+
+  let gss = bind_superuser(&schema, "SELECT gss_authenticated FROM pg_stat_gssapi")
+    .expect("pg_stat_gssapi binds for superuser");
+  assert!(sys_view_scan(&gss, gss.root()).is_some());
+  assert_eq!(gss.as_ref().output_name(0), Some("gss_authenticated"));
 }
 
 #[test]
@@ -107,9 +117,21 @@ fn database_scope_cannot_read_org_metering() {
   );
 
   let org_admin = RoleContext::role(RoleId::new(1)).with_cap_mask(CapMask::ALL);
-  assert!(bind_as(&schema, org_admin, "SELECT * FROM pg_stat_org_usage").is_ok());
+  let org_plan =
+    bind_as(&schema, org_admin, "SELECT * FROM pg_stat_org_usage").expect("org admin org usage");
+  assert_eq!(
+    sys_view_scan(&org_plan, org_plan.root()).map(|v| v.db_filter),
+    Some(None)
+  );
+  assert_eq!(org_plan.as_ref().output_name(0), Some("org_id"));
   // Database-scoped roles keep access to per-database usage.
-  assert!(bind_as(&schema, database, "SELECT * FROM pg_billing_current").is_ok());
+  let db_plan = bind_as(&schema, database, "SELECT * FROM pg_billing_current")
+    .expect("database role billing current");
+  assert_eq!(
+    sys_view_scan(&db_plan, db_plan.root()).map(|v| v.db_filter),
+    Some(Some(DatabaseId::new(1)))
+  );
+  assert_eq!(db_plan.as_ref().output_name(0), Some("org_id"));
 }
 
 #[test]

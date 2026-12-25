@@ -4,8 +4,9 @@ use std::time::Instant;
 
 use anydb_base::{
   DatabaseId, KeyRange, OrgId, RawUsageDelta, TimeoutBudget, UserId, tso_physical_ms,
+  tso_to_hlc_u64,
 };
-use anydb_catalog::{IndexMeta, TableMeta, tso_to_hlc_u64};
+use anydb_catalog::{IndexMeta, TableMeta};
 use anydb_ddl::{GcQueue, GcRange, GcTask};
 use anydb_index::index_prefix;
 use anydb_spi_kv::{KeyRange as SpiKeyRange, KvStore};

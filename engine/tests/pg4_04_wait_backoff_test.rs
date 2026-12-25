@@ -77,9 +77,10 @@ fn cdc_ready_only_wakes_caller_immediately_on_change() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     let (inner, keyspace) = store_with_keyspace()?;
+    let fence = inner.shard_fence(b"k")?;
     let mut txn = inner.begin(None).await?;
     txn.put(b"k".to_vec(), b"v".to_vec())?;
-    let _commit = txn.commit(&[], None).await?;
+    let _commit = txn.commit(&[fence], None).await?;
 
     let poll_cnt = Rc::new(Cell::new(0));
     let source = CountingCdcStore { inner, poll_cnt };
@@ -95,7 +96,7 @@ fn cdc_ready_only_wakes_caller_immediately_on_change() -> TestResult {
     let batch = feed.next().await?.expect("change batch");
     assert_eq!(batch.change_li.len(), 1);
     assert_eq!(batch.change_li[0].key, b"k");
-    assert_eq!(batch.change_li[0].value.as_deref(), Some(b"v".as_slice()));
+    assert_eq!(batch.change_li[0].value(), Some(b"v".as_slice()));
 
     feed.abort();
     Ok(())

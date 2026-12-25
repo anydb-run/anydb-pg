@@ -32,7 +32,7 @@ pub async fn invoke_async<H: RoutineHostSpi>(
   check_arg_cnt(func, arg_li)?;
   let mut vm = build_vm(func, host, arg_li, cfg, None)?;
   let output = vm.run(&func.block).await.map_err(map_vm_error)?;
-  Ok(finish(func, &vm, output))
+  finish(func, &vm, output)
 }
 
 /// Invokes a compiled `RETURNS trigger` routine with optional `OLD` and `NEW`.
@@ -56,7 +56,7 @@ pub async fn invoke_trigger_async<H: RoutineHostSpi>(
     }),
   )?;
   let output = vm.run(&func.block).await.map_err(map_vm_error)?;
-  Ok(finish(func, &vm, output))
+  finish(func, &vm, output)
 }
 
 /// Invokes an anonymous `DO` block.
@@ -121,7 +121,8 @@ fn build_vm<'h, H: RoutineHostSpi>(
   trigger: Option<TriggerBind<'_>>,
 ) -> Result<RoutineVm<&'h mut H, PgDialect>> {
   let mut vm = RoutineVm::<&'h mut H, PgDialect>::with_dialect(host);
-  let argc = i32::try_from(arg_li.len()).unwrap_or(i32::MAX);
+  let argc = i32::try_from(arg_li.len())
+    .map_err(|_| Error::ProgramLimit("argument count exceeds i32::MAX"))?;
   declare(
     &mut vm,
     ARG_CNT_VAR,
@@ -214,7 +215,8 @@ fn build_vm<'h, H: RoutineHostSpi>(
       "tg_table_schema",
       VarValue::scalar(OwnedDatum::Text(ctx.table_schema.into())),
     )?;
-    let nargs = i32::try_from(ctx.arg_li.len()).unwrap_or(i32::MAX);
+    let nargs = i32::try_from(ctx.arg_li.len())
+      .map_err(|_| Error::ProgramLimit("trigger argument count exceeds i32::MAX"))?;
     declare(
       &mut vm,
       "tg_nargs",
@@ -250,28 +252,29 @@ fn pack_trigger_args(arg_li: &[String]) -> Result<OwnedDatum> {
   if arg_li.is_empty() {
     return SqlArray::from_owned_slice(SqlType::Text, &[])
       .map(OwnedDatum::Array)
-      .map_err(|_| Error::raise("42804", "cannot build array value"));
+      .map_err(|err| Error::raise("42804", format!("cannot build array value: {err}")));
   }
-  let len = i32::try_from(arg_li.len()).unwrap_or(i32::MAX);
+  let len = i32::try_from(arg_li.len())
+    .map_err(|_| Error::ProgramLimit("trigger argument count exceeds i32::MAX"))?;
   let mut builder = SqlArrayBuilder::with_dim_li(SqlType::Text, &[len], &[0], false, 0)
-    .map_err(|_| Error::raise("42804", "cannot build array value"))?;
+    .map_err(|err| Error::raise("42804", format!("cannot build array value: {err}")))?;
   for raw in arg_li {
     let datum = Datum::Text(raw.as_str());
     builder
       .push_datum(datum)
-      .map_err(|_| Error::raise("42804", "cannot build array value"))?;
+      .map_err(|err| Error::raise("42804", format!("cannot build array value: {err}")))?;
   }
   builder
     .finish()
     .map(OwnedDatum::Array)
-    .map_err(|_| Error::raise("42804", "cannot build array value"))
+    .map_err(|err| Error::raise("42804", format!("cannot build array value: {err}")))
 }
 
 /// Packs routine array elements into the engine's flat array representation.
 fn pack_array(elem_ty: SqlType, item_li: &[OwnedDatum]) -> Result<OwnedDatum> {
   SqlArray::from_owned_slice(elem_ty, item_li)
     .map(OwnedDatum::Array)
-    .map_err(|_| Error::raise("42804", "cannot build array value"))
+    .map_err(|err| Error::raise("42804", format!("cannot build array value: {err}")))
 }
 
 /// Projects the declared `VARIADIC` type text onto an element type.
@@ -315,28 +318,26 @@ fn finish<H: RoutineHostSpi, D: SqlDialect>(
   func: &CompiledFunction,
   vm: &RoutineVm<H, D>,
   output: RoutineOutput,
-) -> CallResult {
+) -> Result<CallResult> {
   if func.ret == RetKind::Trigger {
     let record = match output {
       RoutineOutput::TriggerNew => trigger_record(vm, "new"),
       RoutineOutput::TriggerOld => trigger_record(vm, "old"),
       _ => None,
     };
-    return CallResult {
+    return Ok(CallResult {
       record,
       ..CallResult::default()
-    };
+    });
   }
   let out_row = if func.out_col_li.is_empty() {
     None
   } else {
-    Some(
-      func
-        .out_col_li
-        .iter()
-        .map(|col| scalar_of(vm, col.var.as_str()))
-        .collect::<Vec<_>>(),
-    )
+    let mut row = Vec::with_capacity(func.out_col_li.len());
+    for col in &func.out_col_li {
+      row.push(scalar_of(vm, col.var.as_str())?);
+    }
+    Some(row)
   };
   let mut col_li = func
     .out_col_li
@@ -352,8 +353,10 @@ fn finish<H: RoutineHostSpi, D: SqlDialect>(
     RoutineOutput::Set(mut set_li) => {
       if func.ret == RetKind::SetOfScalar {
         for row in &mut set_li {
-          let first = row.first().cloned().unwrap_or(OwnedDatum::Null);
-          *row = vec![first];
+          row.truncate(1);
+          if row.is_empty() {
+            row.push(OwnedDatum::Null);
+          }
         }
         if col_li.is_empty() {
           col_li.push(String::from("?column?"));
@@ -390,12 +393,12 @@ fn finish<H: RoutineHostSpi, D: SqlDialect>(
     }
     RetKind::Table | RetKind::Trigger => {}
   }
-  CallResult {
+  Ok(CallResult {
     scalar,
     record: None,
     row_li,
     col_li,
-  }
+  })
 }
 
 fn trigger_record<H: RoutineHostSpi, D: SqlDialect>(
@@ -417,20 +420,21 @@ fn trigger_record<H: RoutineHostSpi, D: SqlDialect>(
   }
 }
 
-fn scalar_of<H: RoutineHostSpi, D: SqlDialect>(vm: &RoutineVm<H, D>, name: &str) -> OwnedDatum {
+fn scalar_of<H: RoutineHostSpi, D: SqlDialect>(
+  vm: &RoutineVm<H, D>,
+  name: &str,
+) -> Result<OwnedDatum> {
   match vm.scope().lookup(name) {
-    Some(VarValue::Scalar(value)) => value.clone(),
-    Some(VarValue::Null) | None => OwnedDatum::Null,
+    Some(VarValue::Scalar(value)) => Ok(value.clone()),
+    Some(VarValue::Null) | None => Ok(OwnedDatum::Null),
     Some(VarValue::Array(item_li)) => {
       let elem_ty = item_li
         .iter()
         .find_map(OwnedDatum::sql_type)
         .unwrap_or(SqlType::Text);
-      SqlArray::from_owned_slice(elem_ty, item_li)
-        .map(OwnedDatum::Array)
-        .unwrap_or(OwnedDatum::Null)
+      pack_array(elem_ty, item_li)
     }
-    Some(VarValue::Record(_)) => OwnedDatum::Null,
+    Some(VarValue::Record(_)) => Ok(OwnedDatum::Null),
   }
 }
 

@@ -6,13 +6,14 @@ use std::path::PathBuf;
 use anydb_base::{DatabaseId, OrgId, SchemaId};
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{
-  AbiScope, CFuncSpec, ControlInstallReq, ControlUpdateReq, PgAbiHost, PreparedControlInstall,
+  CFuncSpec, ControlInstallReq, ControlUpdateReq, PgAbiHost, PreparedControlInstall,
 };
-use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR};
+use anydb_pg_err::SQLSTATE_FEATURE_NOT_SUPPORTED;
+#[cfg(feature = "pg_abi")]
+use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plugin_core::{
-  AvailableExtension, InstallExtOpt, InstalledExtension, PluginRegistry, PluginSet, PluginUndoOp,
-  normalize_ext_name,
+  AvailableExtension, InstalledExtension, PluginRegistry, PluginSet, normalize_ext_name,
 };
 use anydb_spi_plugin::PluginScope;
 #[cfg(feature = "pg_abi")]
@@ -20,13 +21,13 @@ use anydb_spi_plugin::PluginVolatility;
 use anydb_spi_type::TenantId;
 use ihash::HashMap;
 
-use crate::plugin_txn::CFuncLoadReq;
-
 mod scope;
 mod state;
 
 pub(crate) use state::EmbedDbState;
 pub use state::{PersistedCFunc, PersistedExtension};
+
+use crate::plugin_txn::CFuncLoadReq;
 
 /// Per-database active plugin generation tracked alongside `EngineCtx::inval.db_state`.
 type DbGenMap = HashMap<(OrgId, DatabaseId), u64>;
@@ -292,7 +293,9 @@ impl EmbedPluginHost {
     org_id: OrgId,
     db_id: DatabaseId,
   ) -> Vec<InstalledExtension> {
-    let scope = self.scope_of(org_id, db_id);
+    let Some(scope) = self.try_scope_of(org_id, db_id) else {
+      return Vec::new();
+    };
     let state_map = self.state_map.borrow();
     registry
       .installed_li_in(scope)
@@ -333,8 +336,14 @@ impl EmbedPluginHost {
     org_id: OrgId,
     db_id: DatabaseId,
     ext: &PersistedExtension,
-  ) {
-    let scope = self.scope_of(org_id, db_id);
+  ) -> PgResult<()> {
+    let scope = self.checked_scope_of(org_id, db_id)?;
+    self.record_ext_record_in(scope, ext);
+    Ok(())
+  }
+
+  /// Records the full local installation record inside an already validated scope.
+  pub(crate) fn record_ext_record_in(&self, scope: PluginScope, ext: &PersistedExtension) {
     self
       .state_map
       .borrow_mut()
@@ -352,7 +361,7 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<PersistedExtension> {
-    let scope = self.scope_of(org_id, db_id);
+    let scope = self.try_scope_of(org_id, db_id)?;
     let mut state_map = self.state_map.borrow_mut();
     let removed = state_map
       .get_mut(&scope)
@@ -373,7 +382,7 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<PersistedExtension> {
-    let scope = self.scope_of(org_id, db_id);
+    let scope = self.try_scope_of(org_id, db_id)?;
     self
       .state_map
       .borrow()
@@ -384,7 +393,9 @@ impl EmbedPluginHost {
 
   /// Whether one database installed `name`.
   pub(crate) fn is_ext_installed(&self, org_id: OrgId, db_id: DatabaseId, name: &str) -> bool {
-    let scope = self.scope_of(org_id, db_id);
+    let Some(scope) = self.try_scope_of(org_id, db_id) else {
+      return false;
+    };
     let key = normalize_ext_name(name);
     self
       .state_map
@@ -400,7 +411,9 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> bool {
-    let tenant_id = TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT);
+    let Some(tenant_id) = TenantId::new(org_id.get()) else {
+      return true;
+    };
     let target = PluginScope::new(tenant_id, db_id);
     let key = name.to_ascii_lowercase();
     self.state_map.borrow().iter().any(|(other, state)| {
@@ -443,8 +456,20 @@ impl EmbedPluginHost {
     name: &str,
     schema_id: SchemaId,
     object_id: u64,
+  ) -> PgResult<()> {
+    let scope = self.checked_scope_of(org_id, db_id)?;
+    self.record_ext_meta_in(scope, name, schema_id, object_id);
+    Ok(())
+  }
+
+  /// Records `(schema_id, object_id)` inside an already validated scope.
+  pub(crate) fn record_ext_meta_in(
+    &self,
+    scope: PluginScope,
+    name: &str,
+    schema_id: SchemaId,
+    object_id: u64,
   ) {
-    let scope = self.scope_of(org_id, db_id);
     self
       .state_map
       .borrow_mut()
@@ -462,7 +487,7 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<(SchemaId, u64)> {
-    let scope = self.scope_of(org_id, db_id);
+    let scope = self.try_scope_of(org_id, db_id)?;
     self
       .state_map
       .borrow()
@@ -478,7 +503,7 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<(SchemaId, u64)> {
-    let scope = self.scope_of(org_id, db_id);
+    let scope = self.try_scope_of(org_id, db_id)?;
     let mut state_map = self.state_map.borrow_mut();
     let removed = state_map
       .get_mut(&scope)
@@ -499,7 +524,9 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     schema_id: SchemaId,
   ) -> Vec<(String, u64)> {
-    let scope = self.scope_of(org_id, db_id);
+    let Some(scope) = self.try_scope_of(org_id, db_id) else {
+      return Vec::new();
+    };
     let state_map = self.state_map.borrow();
     state_map
       .get(&scope)
@@ -522,8 +549,20 @@ impl EmbedPluginHost {
     name: &str,
     schema_id: SchemaId,
     object_id: u64,
+  ) -> PgResult<()> {
+    let scope = self.checked_scope_of(org_id, db_id)?;
+    self.record_c_func_meta_in(scope, name, schema_id, object_id);
+    Ok(())
+  }
+
+  /// Records `(schema_id, object_id)` of a persisted C function inside a validated scope.
+  pub(crate) fn record_c_func_meta_in(
+    &self,
+    scope: PluginScope,
+    name: &str,
+    schema_id: SchemaId,
+    object_id: u64,
   ) {
-    let scope = self.scope_of(org_id, db_id);
     self
       .state_map
       .borrow_mut()
@@ -541,7 +580,7 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<(SchemaId, u64)> {
-    let scope = self.scope_of(org_id, db_id);
+    let scope = self.try_scope_of(org_id, db_id)?;
     self
       .state_map
       .borrow()
@@ -557,7 +596,7 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<(SchemaId, u64)> {
-    let scope = self.scope_of(org_id, db_id);
+    let scope = self.try_scope_of(org_id, db_id)?;
     let mut state_map = self.state_map.borrow_mut();
     let removed = state_map
       .get_mut(&scope)
@@ -578,7 +617,9 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     schema_id: SchemaId,
   ) -> Vec<(String, u64)> {
-    let scope = self.scope_of(org_id, db_id);
+    let Some(scope) = self.try_scope_of(org_id, db_id) else {
+      return Vec::new();
+    };
     let state_map = self.state_map.borrow();
     state_map
       .get(&scope)
@@ -612,7 +653,7 @@ impl EmbedPluginHost {
     db_id: DatabaseId,
     name: &str,
   ) -> Option<PersistedCFunc> {
-    let scope = self.scope_of(org_id, db_id);
+    let scope = self.try_scope_of(org_id, db_id)?;
     self
       .state_map
       .borrow()
@@ -643,152 +684,5 @@ impl EmbedPluginHost {
         }
       }
     }
-  }
-
-  /// Reconciles persisted extensions and C functions of one database.
-  ///
-  /// Only the named scope is replaced, so a reload of one database never drops
-  /// an extension installed under a sibling database or org. A failure
-  /// clears every runtime record and registration of the scope so the caller
-  /// can reload instead of observing a half-registered database.
-  pub fn restore_db_ext_li(
-    &self,
-    org_id: OrgId,
-    db_id: DatabaseId,
-    ext_li: &[(SchemaId, u64, PersistedExtension)],
-    c_li: &[(SchemaId, u64, PersistedCFunc)],
-    registry: &mut PluginRegistry,
-  ) -> PgResult<()> {
-    let result = self.restore_db_ext_li_inner(org_id, db_id, ext_li, c_li, registry);
-    if result.is_err() {
-      self.reset_db_ext_scope(org_id, db_id, ext_li, c_li, registry);
-    }
-    self.bump_epoch();
-    result
-  }
-
-  /// Applies the persisted extension and C-function snapshot of one scope.
-  fn restore_db_ext_li_inner(
-    &self,
-    org_id: OrgId,
-    db_id: DatabaseId,
-    ext_li: &[(SchemaId, u64, PersistedExtension)],
-    c_li: &[(SchemaId, u64, PersistedCFunc)],
-    registry: &mut PluginRegistry,
-  ) -> PgResult<()> {
-    let scope = self.scope_of(org_id, db_id);
-    let mut fresh = EmbedDbState::default();
-    for (schema_id, object_id, ext) in ext_li {
-      let key = normalize_ext_name(&ext.name);
-      fresh
-        .ext_meta_map
-        .insert(key.clone(), (*schema_id, *object_id));
-      fresh.ext_map.insert(key, ext.clone());
-    }
-    if let Some(previous) = self.state_map.borrow_mut().remove(&scope) {
-      // A reload is the only path that observes a remote `DROP FUNCTION`; a
-      // still-live row keeps its handler until the scope re-applies it.
-      for cf in &previous.c_func_li {
-        let live = c_li.iter().any(|(_, _, new)| {
-          new.name.eq_ignore_ascii_case(cf.name.as_str()) && new.arg_ty_li == cf.arg_ty_li
-        });
-        if !live {
-          registry.remove_func_in(scope, &cf.name, &cf.arg_ty_li, false);
-        }
-      }
-      let undo_li: Vec<_> = previous
-        .ext_meta_map
-        .into_keys()
-        .filter(|name| !fresh.ext_meta_map.contains_key(name))
-        .map(PluginUndoOp::RemoveInstalled)
-        .collect();
-      registry.apply_undo_li_in(scope, undo_li);
-    }
-    for (_, _, ext) in ext_li {
-      let key = normalize_ext_name(&ext.name);
-      if ext.from_native_abi {
-        if let Some(existing) = registry.installed_in(scope, &key)
-          && (existing.schema != ext.schema || existing.version != ext.version)
-        {
-          registry.apply_undo_li_in(scope, vec![PluginUndoOp::RemoveInstalled(key.clone())]);
-        }
-        if !registry.is_installed_in(scope, &key) {
-          registry
-            .record_installed_in(
-              scope,
-              InstalledExtension {
-                oid: 0,
-                name: key,
-                schema: ext.schema.clone(),
-                version: ext.version.clone(),
-                relocatable: ext.relocatable,
-                comment: ext.comment.clone(),
-                from_native_abi: true,
-                func_name_li: Vec::new(),
-                func_sig_li: Vec::new(),
-                type_name_li: Vec::new(),
-                op_def_li: Vec::new(),
-                guc_name_li: Vec::new(),
-                index_am_li: Vec::new(),
-                require_li: Vec::new(),
-              },
-            )
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-        }
-      } else if registry.has_builtin(&ext.name) {
-        if let Some(existing) = registry.installed_in(scope, &key)
-          && (existing.schema != ext.schema || existing.version != ext.version)
-        {
-          registry.apply_undo_li_in(scope, vec![PluginUndoOp::RemoveInstalled(key.clone())]);
-        }
-        if !registry.is_installed_in(scope, &key) {
-          registry
-            .install_builtin_in(
-              scope,
-              &ext.name,
-              InstallExtOpt {
-                schema: Some(&ext.schema),
-                version: Some(&ext.version),
-                if_not_exists: true,
-                cascade: true,
-              },
-              None,
-            )
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-        }
-      }
-    }
-    for (schema_id, object_id, cf) in c_li {
-      fresh
-        .c_func_meta_map
-        .insert(cf.name.to_ascii_lowercase(), (*schema_id, *object_id));
-    }
-    if !fresh.is_empty() {
-      self.state_map.borrow_mut().insert(scope, fresh);
-    }
-    for (_, _, cf) in c_li {
-      self.load_c_func(
-        CFuncLoadReq {
-          sql_name: cf.name.clone(),
-          module_path: cf.module_path.clone(),
-          link_symbol: cf.symbol.clone(),
-          arg_ty_li: cf.arg_ty_li.clone(),
-          ret_ty: cf.ret_ty,
-          strict: cf.strict,
-          returns_set: cf.returns_set,
-          volatility: cf.volatility,
-          db_scope: scope,
-          #[cfg(feature = "pg_abi")]
-          scope: AbiScope::with_gen(
-            TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT),
-            db_id,
-            scope.db_gen,
-          ),
-        },
-        registry,
-        true,
-      )?;
-    }
-    Ok(())
   }
 }

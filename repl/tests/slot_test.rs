@@ -1,7 +1,7 @@
 //! Slot persistence, lease fencing and safe-point naming.
 
 use anydb_pg_repl::{
-  LsnTsoCodec, SlotState, SnapshotRecord, TSO_ORDER_MASK, safe_point, service_id, slot_key,
+  Error, LsnTsoCodec, SlotState, SnapshotRecord, TSO_ORDER_MASK, safe_point, service_id, slot_key,
   snapshot_key,
 };
 
@@ -25,10 +25,18 @@ fn lease_fencing_rejects_a_second_live_owner() {
   let mut state = SlotState::new("slot_a", "pgoutput", 0);
   state.acquire(1, 100, 50).expect("first owner");
   assert_eq!(state.lease_epoch, 1);
-  assert!(state.acquire(2, 120, 50).is_err());
+  let err = state.acquire(2, 120, 50).expect_err("live owner active");
+  assert!(
+    matches!(&err, Error::SlotInUse(name) if name == "slot_a"),
+    "expected SlotInUse, got {err:?}"
+  );
   state.acquire(1, 160, 50).expect("expired lease");
   assert_eq!(state.lease_epoch, 2);
-  assert!(state.check_epoch(1).is_err());
+  let err = state.check_epoch(1).expect_err("stale epoch");
+  assert!(
+    matches!(&err, Error::LeaseFenced(name, 1, 2) if name == "slot_a"),
+    "expected LeaseFenced(1, 2), got {err:?}"
+  );
   state.check_epoch(2).expect("current epoch");
 }
 
@@ -38,8 +46,16 @@ fn expired_lease_cannot_renew_its_own_epoch() {
   state.acquire(1, 100, 50).expect("acquire");
   state.renew(1, 149, 50).expect("renew before expiry");
   assert_eq!(state.lease_until_ms, 199);
-  assert!(state.renew(1, 199, 50).is_err(), "expiry boundary");
-  assert!(state.renew(1, 200, 50).is_err(), "after expiry");
+  let err = state.renew(1, 199, 50).expect_err("expiry boundary");
+  assert!(
+    matches!(&err, Error::LeaseFenced(name, 1, 1) if name == "slot_a"),
+    "expected LeaseFenced at boundary, got {err:?}"
+  );
+  let err = state.renew(1, 200, 50).expect_err("after expiry");
+  assert!(
+    matches!(&err, Error::LeaseFenced(name, 1, 1) if name == "slot_a"),
+    "expected LeaseFenced after expiry, got {err:?}"
+  );
   assert_eq!(state.lease_until_ms, 199);
   assert_eq!(state.lease_epoch, 1);
   assert_eq!(state.lease_owner, 1);
@@ -59,7 +75,11 @@ fn subscriber_acknowledgement_is_monotonic() {
     LsnTsoCodec::lsn_to_commit_ts(u64::MAX).expect("max lsn"),
     TSO_ORDER_MASK
   );
-  assert!(LsnTsoCodec::lsn_to_commit_ts(1).is_err());
+  let err = LsnTsoCodec::lsn_to_commit_ts(1).expect_err("reserved zero position");
+  assert!(
+    matches!(err, Error::BadLsn(1)),
+    "expected BadLsn(1), got {err:?}"
+  );
 }
 
 #[test]
@@ -97,11 +117,23 @@ fn snapshot_record_round_trip_and_expiry() {
 fn oversized_slot_plugin_and_snapshot_names_fail_encoding() {
   let too_long = "x".repeat(usize::from(u16::MAX) + 1);
   let bad_name = SlotState::new(&too_long, "pgoutput", 0);
-  assert!(bad_name.encode().is_err());
+  let err = bad_name.encode().expect_err("oversized slot name");
+  assert!(
+    matches!(err, Error::Syntax(_)),
+    "expected Syntax, got {err:?}"
+  );
 
   let bad_plugin = SlotState::new("slot_a", &too_long, 0);
-  assert!(bad_plugin.encode().is_err());
+  let err = bad_plugin.encode().expect_err("oversized plugin name");
+  assert!(
+    matches!(err, Error::Syntax(_)),
+    "expected Syntax, got {err:?}"
+  );
 
   let bad_snapshot = SnapshotRecord::new(&too_long, 77, 3, 1_000, 5);
-  assert!(bad_snapshot.encode().is_err());
+  let err = bad_snapshot.encode().expect_err("oversized snapshot name");
+  assert!(
+    matches!(err, Error::Syntax(_)),
+    "expected Syntax, got {err:?}"
+  );
 }

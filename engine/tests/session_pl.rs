@@ -6,8 +6,6 @@ mod app_compat;
 mod auth;
 #[path = "session_pl/base0_pg_compat.rs"]
 mod base0_pg_compat;
-#[path = "support/encoded.rs"]
-mod encoded;
 #[path = "support/execute.rs"]
 mod execute;
 #[path = "support/identity.rs"]

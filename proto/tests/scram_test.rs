@@ -149,30 +149,68 @@ fn server_error_is_surfaced() {
 
 #[test]
 fn malformed_input_is_rejected() {
-  assert!(ServerSecret::parse("SCRAM-SHA-256$1000001:c2FsdA==$aa:bb").is_err());
-  assert!(ClientExchange::with_nonce_text("a\0b", "pencil", CLIENT_NONCE).is_err());
-  assert!(ClientExchange::with_nonce_text("user", "pencil", "").is_err());
-  assert!(ServerExchange::with_nonce_text(&vector_secret(), "").is_err());
-  assert!(ServerSecret::parse("SCRAM-SHA-256$0:abc$aa:bb").is_err());
-  assert!(ServerSecret::parse("plaintext").is_err());
-  assert!(ClientFirstMessage::parse("n,,x=1").is_err());
-  assert!(ServerFirstMessage::parse("r=abc,s=@@,i=4096").is_err());
-  assert!(ServerFirstMessage::parse("r=abc,s=YWJj,i=0").is_err());
-  let _ = random_nonce().unwrap();
+  assert!(matches!(
+    ServerSecret::parse("SCRAM-SHA-256$1000001:c2FsdA==$aa:bb"),
+    Err(ScramError::BadIterationCount)
+  ));
+  assert!(matches!(
+    ClientExchange::with_nonce_text("a\0b", "pencil", CLIENT_NONCE),
+    Err(ScramError::BadMessage)
+  ));
+  assert!(matches!(
+    ClientExchange::with_nonce_text("user", "pencil", ""),
+    Err(ScramError::BadMessage)
+  ));
+  assert!(matches!(
+    ServerExchange::with_nonce_text(&vector_secret(), ""),
+    Err(ScramError::BadMessage)
+  ));
+  assert!(matches!(
+    ServerSecret::parse("SCRAM-SHA-256$0:abc$aa:bb"),
+    Err(ScramError::BadIterationCount)
+  ));
+  assert!(matches!(
+    ServerSecret::parse("plaintext"),
+    Err(ScramError::BadSecret)
+  ));
+  assert!(matches!(
+    ClientFirstMessage::parse("n,,x=1"),
+    Err(ScramError::BadMessage)
+  ));
+  assert!(matches!(
+    ServerFirstMessage::parse("r=abc,s=@@,i=4096"),
+    Err(ScramError::Base64)
+  ));
+  assert!(matches!(
+    ServerFirstMessage::parse("r=abc,s=YWJj,i=0"),
+    Err(ScramError::BadIterationCount)
+  ));
+  let nonce = random_nonce().expect("random nonce");
+  assert!(!nonce.is_empty() && nonce.is_ascii());
 }
 
 #[test]
 fn server_first_requires_rfc5802_attribute_order() {
   // Reordered attributes are rejected instead of being matched anywhere.
-  assert!(
-    ServerFirstMessage::parse("s=W22ZaJ0SNY7soEsUEjb6gQ==,r=rOprNGfwEbeRWgbNEkqO,i=4096").is_err()
-  );
+  assert!(matches!(
+    ServerFirstMessage::parse("s=W22ZaJ0SNY7soEsUEjb6gQ==,r=rOprNGfwEbeRWgbNEkqO,i=4096"),
+    Err(ScramError::BadMessage)
+  ));
   // A leading `+` or zero is not a valid positive iteration count.
-  assert!(ServerFirstMessage::parse(SERVER_FIRST.replace("i=4096", "i=+4096").as_str()).is_err());
-  assert!(ServerFirstMessage::parse(SERVER_FIRST.replace("i=4096", "i=04096").as_str()).is_err());
+  assert!(matches!(
+    ServerFirstMessage::parse(SERVER_FIRST.replace("i=4096", "i=+4096").as_str()),
+    Err(ScramError::BadIterationCount)
+  ));
+  assert!(matches!(
+    ServerFirstMessage::parse(SERVER_FIRST.replace("i=4096", "i=04096").as_str()),
+    Err(ScramError::BadIterationCount)
+  ));
   // Unknown extensions after the mandatory trio are accepted.
   let with_ext = format!("{SERVER_FIRST},x=ext");
-  assert!(ServerFirstMessage::parse(&with_ext).is_ok());
+  let parsed = ServerFirstMessage::parse(&with_ext).expect("extensions are accepted");
+  assert_eq!(parsed.nonce, format!("{CLIENT_NONCE}{SERVER_NONCE}"));
+  assert_eq!(parsed.salt_base64, SALT_BASE64);
+  assert_eq!(parsed.iteration_count, 4_096);
 }
 
 #[test]
@@ -188,7 +226,10 @@ fn handshake_state_is_closed() {
     let mut client = ClientExchange::with_nonce_text("user", "pencil", CLIENT_NONCE).unwrap();
     client.final_message(&server_first).unwrap()
   };
-  assert!(server.client_final(&client_final).is_ok());
+  let server_final = server
+    .client_final(&client_final)
+    .expect("valid client-final succeeds");
+  assert_eq!(server_final, SERVER_FINAL);
   assert!(matches!(
     server.client_final(&client_final),
     Err(ScramError::BadState)

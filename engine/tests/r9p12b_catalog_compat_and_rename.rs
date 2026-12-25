@@ -16,7 +16,8 @@ use anydb_catalog::{
 };
 use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::{
-  AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup, engine::DEFAULT_SCHEMA_ID,
+  AnyDbConfig, EmbedSqlSession, EngineCtx, Error as EngineError, auth::auth_lookup,
+  engine::DEFAULT_SCHEMA_ID,
 };
 use anydb_pg_proto::SqlSessionSpi;
 use hio::MockRuntime;
@@ -145,12 +146,13 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
       .await?;
       let node = Rc::new(engine.clone_core(&cfg)?);
       node.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
+      let err = node
+        .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, budget)
+        .await
+        .expect_err("legacy v1 table ACL payload must be rejected");
       assert!(
-        node
-          .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, budget)
-          .await
-          .is_err(),
-        "legacy v1 table ACL payload must be rejected"
+        matches!(err, EngineError::Catalog(_)),
+        "expected Catalog error for legacy v1 ACL, got {err:?}"
       );
     }
 
@@ -210,12 +212,13 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
         .await?;
       let node = Rc::new(engine.clone_core(&cfg)?);
       node.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
+      let err = node
+        .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, budget)
+        .await
+        .expect_err("table extension without its trailing field must be rejected");
       assert!(
-        node
-          .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, budget)
-          .await
-          .is_err(),
-        "table extension without its trailing field must be rejected"
+        matches!(err, EngineError::Catalog(_)),
+        "expected Catalog error for truncated table extension, got {err:?}"
       );
     }
 
@@ -247,12 +250,13 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
       .await?;
       let node = Rc::new(engine.clone_core(&cfg)?);
       node.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
+      let err = node
+        .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, budget)
+        .await
+        .expect_err("routine payload without an owner tag must be rejected");
       assert!(
-        node
-          .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, budget)
-          .await
-          .is_err(),
-        "routine payload without an owner tag must be rejected"
+        matches!(err, EngineError::Catalog(_)),
+        "expected Catalog error for legacy routine payload, got {err:?}"
       );
     }
 
@@ -286,12 +290,13 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
       .await?;
       let node = Rc::new(engine.clone_core(&cfg)?);
       node.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
+      let err = node
+        .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, budget)
+        .await
+        .expect_err("role-default payload without its trailing option must be rejected");
       assert!(
-        node
-          .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, budget)
-          .await
-          .is_err(),
-        "role-default payload without its trailing option must be rejected"
+        matches!(err, EngineError::Catalog(_)),
+        "expected Catalog error for legacy role-default payload, got {err:?}"
       );
     }
     Ok::<(), Box<dyn error::Error>>(())
@@ -464,14 +469,15 @@ fn r9p12b_rename_rejects_corrupt_old_descriptor() -> TestResult {
       .kv
       .put_raw(&raw_key, &corrupt, TimeoutBudget::empty())
       .await?;
+    let err = exec(
+      &mut session,
+      "ALTER TABLE corrupt_t RENAME TO corrupt_t_new",
+    )
+    .await
+    .expect_err("a corrupt old descriptor must abort the rename");
     assert!(
-      exec(
-        &mut session,
-        "ALTER TABLE corrupt_t RENAME TO corrupt_t_new",
-      )
-      .await
-      .is_err(),
-      "a corrupt old descriptor must abort the rename"
+      err.to_string().contains("(XX000)"),
+      "expected SQLSTATE XX000 on corrupt descriptor rename, got: {err}"
     );
     let old_key = meta_name_key(
       org.tenant_id,

@@ -5,6 +5,7 @@ use std::rc::Rc;
 use anydb_base::TimeoutCeiling;
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth};
 use anydb_pg_err::{SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_UNDEFINED_TABLE};
+use anydb_pg_proto::SqlSessionSpi;
 use auth::login;
 use hio::MockRuntime;
 use pl_sql::{cell_str, exec_all, exec_err};
@@ -29,7 +30,7 @@ fn real_sql_temp_table_is_isolated_between_sessions_for_same_non_superuser() -> 
       .await
       .map_err(|err| err.to_string())?;
     let org_auth = PgOrgAuth::new(Rc::clone(&engine), Some("tmp_org"));
-    let admin_id = login(&org_auth, &org.tenant_name, "admin", "main_db").await?;
+    let admin_id = login(&org_auth, &org.name, "admin", "main_db").await?;
     let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id);
 
     exec_all(
@@ -38,7 +39,7 @@ fn real_sql_temp_table_is_isolated_between_sessions_for_same_non_superuser() -> 
        GRANT CREATE, USAGE ON SCHEMA public TO alice;",
     )
     .await?;
-    let alice_id = login(&org_auth, &org.tenant_name, "alice", "main_db").await?;
+    let alice_id = login(&org_auth, &org.name, "alice", "main_db").await?;
     let mut s1 = EmbedSqlSession::new(Rc::clone(&engine), alice_id.clone());
     s1.set_backend_pid(3101);
     let mut s2 = EmbedSqlSession::new(Rc::clone(&engine), alice_id);
@@ -90,9 +91,15 @@ fn real_sql_temp_table_is_isolated_between_sessions_for_same_non_superuser() -> 
       Some(String::from("22"))
     );
 
-    exec_all(&mut s1, "BEGIN; LOCK TABLE tmp_priv IN ACCESS SHARE MODE; TRUNCATE tmp_priv; COMMIT;")
-      .await?;
-    assert_eq!(cell_str(&mut s1, "SELECT count(*) FROM tmp_priv").await?, Some(String::from("0")));
+    exec_all(
+      &mut s1,
+      "BEGIN; LOCK TABLE tmp_priv IN ACCESS SHARE MODE; TRUNCATE tmp_priv; COMMIT;",
+    )
+    .await?;
+    assert_eq!(
+      cell_str(&mut s1, "SELECT count(*) FROM tmp_priv").await?,
+      Some(String::from("0"))
+    );
     Ok(())
   })
 }
@@ -108,7 +115,7 @@ fn acl_strict_view_requires_grant_and_missing_view_errors_with_42p01() -> TestRe
       .await
       .map_err(|err| err.to_string())?;
     let org_auth = PgOrgAuth::new(Rc::clone(&engine), Some("view_org"));
-    let admin_id = login(&org_auth, &org.tenant_name, "admin", "main_db").await?;
+    let admin_id = login(&org_auth, &org.name, "admin", "main_db").await?;
     let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id);
 
     exec_all(
@@ -120,7 +127,7 @@ fn acl_strict_view_requires_grant_and_missing_view_errors_with_42p01() -> TestRe
        CREATE VIEW secret_view AS SELECT id, v FROM secret_tbl;",
     )
     .await?;
-    let bob_id = login(&org_auth, &org.tenant_name, "bob", "main_db").await?;
+    let bob_id = login(&org_auth, &org.name, "bob", "main_db").await?;
     let mut bob = EmbedSqlSession::new(Rc::clone(&engine), bob_id);
 
     assert_eq!(

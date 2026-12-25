@@ -1,7 +1,6 @@
 //! Index key extraction and GIN/HNSW registration helpers.
 
 use anydb_index::compile_expr;
-use anydb_spi_kv::KvStore;
 
 use super::{
   index_expr::is_binary_expr,
@@ -32,22 +31,6 @@ pub(super) fn build_gin_spec(
     expression,
     index_name: index_name.to_owned(),
   })
-}
-
-/// Registers a named GIN text-search index definition in `Tier2State`.
-pub(super) fn register_gin_index<B: KvStore + Clone + 'static>(
-  engine: &EngineCtx<B>,
-  table_meta: &TableMeta,
-  new_index: &IndexMeta,
-  index_name: &str,
-  tokenizer: TsConfig,
-  expression: bool,
-) -> PgResult<()> {
-  let spec = build_gin_spec(table_meta, new_index, index_name, tokenizer, expression)?;
-  engine
-    .tier2
-    .register_gin_named(spec)
-    .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))
 }
 
 /// Whether a column type can feed the text-search GIN runtime.

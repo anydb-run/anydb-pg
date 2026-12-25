@@ -207,7 +207,7 @@ pub(super) async fn purge_obj_acl_and_owner<B: KvStore + Clone + 'static>(
   obj_id: u64,
   budget: TimeoutBudget,
 ) {
-  let _ = catalog_store::delete_obj_acl(
+  if let Err(err) = catalog_store::delete_obj_acl(
     &engine.catalog.kv,
     OrgId::new(auth.tenant_id.get()),
     DatabaseId::new(auth.db_id.get()),
@@ -215,8 +215,11 @@ pub(super) async fn purge_obj_acl_and_owner<B: KvStore + Clone + 'static>(
     obj_id,
     budget,
   )
-  .await;
-  let _ = catalog_store::delete_obj_owner(
+  .await
+  {
+    log::warn!("anydb: could not purge acl for {kind:?} object {obj_id}: {err}");
+  }
+  if let Err(err) = catalog_store::delete_obj_owner(
     &engine.catalog.kv,
     OrgId::new(auth.tenant_id.get()),
     DatabaseId::new(auth.db_id.get()),
@@ -224,7 +227,10 @@ pub(super) async fn purge_obj_acl_and_owner<B: KvStore + Clone + 'static>(
     obj_id,
     budget,
   )
-  .await;
+  .await
+  {
+    log::warn!("anydb: could not purge owner for {kind:?} object {obj_id}: {err}");
+  }
   let mut acl = engine.catalog.acl.borrow_mut();
   acl.drop_obj_acl(
     OrgId::new(auth.tenant_id.get()),

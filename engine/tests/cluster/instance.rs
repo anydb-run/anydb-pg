@@ -127,18 +127,16 @@ fn embedded_session_executes_constant_and_guc() -> TestResult {
       out.row_li,
       vec![vec![Some(b"1".to_vec()), Some(b"x".to_vec())]]
     );
-    assert!(
-      session
-        .execute("SET statement_timeout = '1s'")
-        .await
-        .is_ok()
-    );
+    let set_out = sql(session.execute("SET statement_timeout = '1s'").await)?;
+    assert_eq!(set_out.out_tag, "SET");
     let out = sql(session.execute("SHOW statement_timeout").await)?;
     assert_eq!(out.row_li, vec![vec![Some(b"1s".to_vec())]]);
     assert_eq!(session.txn_status(), TransactionStatus::Idle);
-    assert!(session.execute("BEGIN").await.is_ok());
+    let begin_out = sql(session.execute("BEGIN").await)?;
+    assert_eq!(begin_out.out_tag, "BEGIN");
     assert_eq!(session.txn_status(), TransactionStatus::InTransaction);
-    assert!(session.execute("COMMIT").await.is_ok());
+    let commit_out = sql(session.execute("COMMIT").await)?;
+    assert_eq!(commit_out.out_tag, "COMMIT");
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())

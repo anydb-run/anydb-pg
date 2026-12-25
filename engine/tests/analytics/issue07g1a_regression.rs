@@ -92,13 +92,15 @@ fn date_part_and_extract_follow_the_session_zone() -> TestResult {
       assert_eq!(first_text(&run!(&mut session, query)?), want, "{query}");
     }
     // A time-zone field on a timezone-less value is rejected.
+    let err = sql(
+      session
+        .execute("SELECT extract(timezone FROM timestamp '2024-01-01')")
+        .await,
+    )
+    .expect_err("timezone-less timestamp must reject extract(timezone)");
     assert!(
-      sql(
-        session
-          .execute("SELECT extract(timezone FROM timestamp '2024-01-01')")
-          .await
-      )
-      .is_err()
+      err.contains("time zone extent not supported for type timestamp") && err.contains("(22023)"),
+      "unexpected error: {err}"
     );
     for (query, want) in [
       // POSIX `UTC+8` means eight hours west of UTC.
@@ -244,25 +246,29 @@ fn ordered_set_aggregates_honor_direction_and_interval() -> TestResult {
                  = interval '00:00:00.000001')::text FROM piv_us";
     assert_eq!(first_text(&run!(&mut session, query)?), "true", "{query}");
     // An out-of-range direct argument fails even with no input rows.
+    let err = sql(
+      session
+        .execute("SELECT percentile_cont(1.5) WITHIN GROUP (ORDER BY x) FROM pc WHERE false")
+        .await,
+    )
+    .expect_err("out-of-range percentile fraction must fail");
     assert!(
-      sql(
-        session
-          .execute("SELECT percentile_cont(1.5) WITHIN GROUP (ORDER BY x) FROM pc WHERE false")
-          .await
-      )
-      .is_err()
+      err.contains("percentile value is not between 0 and 1") && err.contains("(22000)"),
+      "unexpected error: {err}"
     );
     // The same check runs when `FILTER` removes every row of an existing group.
+    let err = sql(
+      session
+        .execute(
+          "SELECT percentile_cont(1.5) WITHIN GROUP (ORDER BY x) \
+           FILTER (WHERE false) FROM pc",
+        )
+        .await,
+    )
+    .expect_err("filtered-empty percentile_cont with bad fraction must fail");
     assert!(
-      sql(
-        session
-          .execute(
-            "SELECT percentile_cont(1.5) WITHIN GROUP (ORDER BY x) \
-             FILTER (WHERE false) FROM pc"
-          )
-          .await
-      )
-      .is_err()
+      err.contains("percentile value is not between 0 and 1") && err.contains("(22000)"),
+      "unexpected error: {err}"
     );
     let query = "SELECT (percentile_cont(0.5) WITHIN GROUP (ORDER BY x) \
                  FILTER (WHERE false) IS NULL)::text FROM pc";

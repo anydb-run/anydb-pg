@@ -36,7 +36,7 @@ use crate::{
   engine::{EmbedCatalog, EngineCtx},
   sql::{
     dml_host::scan::scan_table_all,
-    exec_bridge::{check_plan_table_priv, exec_diag, handle_col, internal, store_diag},
+    exec_bridge::{BridgeCtx, check_plan_table_priv, exec_diag, handle_col, internal, store_diag},
     util::effective_search_path,
   },
   static_rel::base_to_spi_datum,
@@ -74,24 +74,16 @@ pub(crate) struct SpiCache<B: KvStore + Clone + 'static> {
 }
 
 impl<B: KvStore + Clone + 'static> SpiCache<B> {
-  /// Builds one cache bound to the session identity and catalog.
-  pub(crate) fn new(
-    engine: Rc<EngineCtx<B>>,
-    auth: SessionIdentity,
-    bypass_rls: bool,
-    catalog: Rc<EmbedCatalog>,
-    guc: HashMap<String, String>,
-    now_micro: i64,
-    backend_pid: i32,
-  ) -> Self {
+  /// Builds one cache bound to the execution bridge's session identity and catalog.
+  pub(crate) fn new(ctx: &BridgeCtx<'_, B>, catalog: Rc<EmbedCatalog>) -> Self {
     Self {
-      engine,
-      auth,
-      bypass_rls,
+      engine: Rc::clone(&ctx.engine_rc),
+      auth: ctx.auth.clone(),
+      bypass_rls: ctx.bypass_rls,
       catalog,
-      guc,
-      now_micro,
-      backend_pid,
+      guc: ctx.guc.clone(),
+      now_micro: ctx.stmt_now_micro,
+      backend_pid: ctx.backend_pid,
       table_map: HashMap::default(),
       missing: Vec::new(),
       checkpoint: SyncCheckpoint::none(),
@@ -184,7 +176,7 @@ impl<B: KvStore + Clone + 'static> SpiCache<B> {
       &plan,
       self.backend_pid,
     )
-      .map_err(|diag| plugin_err(diag.sqlstate, diag.message))?;
+    .map_err(|diag| plugin_err(diag.sqlstate, diag.message))?;
     if read_only && let Some(name) = plan_mutating_sequence_fn(&plan) {
       return Err(plugin_err(
         SQLSTATE_READ_ONLY_SQL_TRANSACTION,

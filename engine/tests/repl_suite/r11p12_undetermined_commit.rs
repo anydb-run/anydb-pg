@@ -1,6 +1,7 @@
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::engine::{SubTablePhase, SubscriptionSyncState};
+use anydb_pg_repl::Error as ReplError;
 use anydb_spi_kv::KvErr;
 
 use super::{
@@ -185,7 +186,14 @@ fn r11p12_deterministic_failure_replays_once_and_succeeds() -> TestResult {
     sink.begin(1).await?;
     sink.insert(&rel, &sub_row(1, 10)).await?;
     metric.push_fault(ProbeFault::CommitErr(KvErr::Conflict));
-    assert!(sink.commit(0x20).await.is_err());
+    let err = sink
+      .commit(0x20)
+      .await
+      .expect_err("conflict must fail commit");
+    assert!(
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("transaction conflict")),
+      "unexpected commit conflict error: {err:?}"
+    );
     sink.abort().await?;
     assert!(load_sync_state(&engine, &key).await?.is_none());
 
@@ -231,7 +239,14 @@ fn r11p12_undetermined_commit_stops_replay_across_restart() -> TestResult {
     metric.push_fault(ProbeFault::LockErr(KvErr::Unavailable(
       "probe unavailable".into(),
     )));
-    assert!(sink.commit(0x20).await.is_err());
+    let err = sink
+      .commit(0x20)
+      .await
+      .expect_err("undetermined commit must fail when lock probe is unavailable");
+    assert!(
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("probe unavailable")),
+      "unexpected undetermined commit error: {err:?}"
+    );
     sink.abort().await?;
     assert!(load_sync_state(&engine, &key).await?.is_none());
     metric.push_fault(ProbeFault::LockErr(KvErr::Unavailable(
@@ -241,7 +256,14 @@ fn r11p12_undetermined_commit_stops_replay_across_restart() -> TestResult {
     metric.push_fault(ProbeFault::LockErr(KvErr::Unavailable(
       "probe unavailable".into(),
     )));
-    assert!(sink.begin(1).await.is_err());
+    let err = sink
+      .begin(1)
+      .await
+      .expect_err("unresolved pending commit must block begin");
+    assert!(
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("probe unavailable")),
+      "unexpected begin error: {err:?}"
+    );
 
     drop(sink);
     let mut restarted = new_sink(
@@ -258,7 +280,14 @@ fn r11p12_undetermined_commit_stops_replay_across_restart() -> TestResult {
     metric.push_fault(ProbeFault::LockErr(KvErr::Unavailable(
       "probe unavailable".into(),
     )));
-    assert!(restarted.begin(1).await.is_err());
+    let err = restarted
+      .begin(1)
+      .await
+      .expect_err("unresolved pending commit must block begin after restart");
+    assert!(
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("probe unavailable")),
+      "unexpected restarted begin error: {err:?}"
+    );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
   Ok(())
@@ -292,7 +321,14 @@ fn r11p12_undetermined_copy_batch_confirms_from_durable_cursor() -> TestResult {
     metric.push_fault(ProbeFault::LockErr(KvErr::Unavailable(
       "probe unavailable".into(),
     )));
-    assert!(sink.commit(0).await.is_err());
+    let err = sink
+      .commit(0)
+      .await
+      .expect_err("undetermined table-copy commit must surface probe error");
+    assert!(
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("probe unavailable")),
+      "unexpected copy commit error: {err:?}"
+    );
     sink.abort().await?;
     metric.push_fault(ProbeFault::LockErr(KvErr::Unavailable(
       "probe unavailable".into(),
@@ -406,7 +442,14 @@ fn r31p16_undetermined_commit_rolls_back_and_replays_once() -> TestResult {
     metric.push_fault(ProbeFault::LockErr(KvErr::Unavailable(
       "probe unavailable".into(),
     )));
-    assert!(sink.commit(0x20).await.is_err());
+    let err = sink
+      .commit(0x20)
+      .await
+      .expect_err("undetermined commit without row lock must surface probe error");
+    assert!(
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("probe unavailable")),
+      "unexpected commit error: {err:?}"
+    );
     sink.abort().await?;
     assert!(load_sync_state(&engine, &key).await?.is_none());
     assert_eq!(sink.refresh_subscription_sync().await?, Some(0));

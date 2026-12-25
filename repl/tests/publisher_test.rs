@@ -6,7 +6,7 @@ use anydb_base::{ColId, OrgId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, TableMeta};
 use anydb_pg_proto::{OldTuple, PgOutputMsg, ReplStreamSpi, TupleValue};
 use anydb_pg_repl::{
-  ChangeBatch, LsnTsoCodec, MetaEvent, PgReplStream, StreamSetup, StreamingMode,
+  ChangeBatch, Error, LsnTsoCodec, MetaEvent, PgReplStream, StreamSetup, StreamingMode,
   TRUNCATE_RESTART_IDENTITY,
 };
 use anydb_spi_sql::ChangeOp;
@@ -224,7 +224,11 @@ fn missing_old_value_fails_instead_of_inserting() {
         break;
       }
     }
-    assert!(result.is_err());
+    let err = result.expect_err("missing old value must fail");
+    assert!(
+      matches!(err, Error::Protocol(_)),
+      "expected Protocol error on missing old value, got {err:?}"
+    );
   });
 }
 
@@ -260,7 +264,11 @@ fn stream_buffer_bound_is_enforced() {
         break;
       }
     }
-    assert!(result.is_err());
+    let err = result.expect_err("buffer bound must be enforced");
+    assert!(
+      matches!(err, Error::BufferOverflow(8)),
+      "expected BufferOverflow(8), got {err:?}"
+    );
   });
 }
 
@@ -519,7 +527,7 @@ fn unchanged_identity_key_omits_the_old_tuple() {
     .find(|message| matches!(message, PgOutputMsg::Update { .. }))
     .expect("update");
   let PgOutputMsg::Update { old, .. } = update else {
-    unreachable!("matched update");
+    panic!("expected PgOutputMsg::Update, got {update:?}");
   };
   assert!(
     old.is_none(),

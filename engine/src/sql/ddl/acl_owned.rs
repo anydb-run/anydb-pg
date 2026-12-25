@@ -232,7 +232,7 @@ async fn drop_owned_view_li<B: KvStore + Clone + 'static>(
     .await
     .map_err(store_diag)?;
     let obj_id = u64::from(view_id);
-    let _ = catalog_store::delete_obj_acl(
+    catalog_store::delete_obj_acl(
       &engine.catalog.kv,
       OrgId::new(auth.tenant_id.get()),
       DatabaseId::new(auth.db_id.get()),
@@ -240,8 +240,9 @@ async fn drop_owned_view_li<B: KvStore + Clone + 'static>(
       obj_id,
       budget,
     )
-    .await;
-    let _ = catalog_store::delete_obj_owner(
+    .await
+    .map_err(store_diag)?;
+    catalog_store::delete_obj_owner(
       &engine.catalog.kv,
       OrgId::new(auth.tenant_id.get()),
       DatabaseId::new(auth.db_id.get()),
@@ -249,7 +250,8 @@ async fn drop_owned_view_li<B: KvStore + Clone + 'static>(
       obj_id,
       budget,
     )
-    .await;
+    .await
+    .map_err(store_diag)?;
     {
       let mut acl = engine.catalog.acl.borrow_mut();
       acl.drop_obj_acl(
@@ -320,7 +322,7 @@ async fn drop_owned_sequence_li<B: KvStore + Clone + 'static>(
     .await
     .map_err(store_diag)?;
     let obj_id = u64::from(pg_oid);
-    let _ = catalog_store::delete_obj_acl(
+    catalog_store::delete_obj_acl(
       &engine.catalog.kv,
       OrgId::new(auth.tenant_id.get()),
       DatabaseId::new(auth.db_id.get()),
@@ -328,8 +330,9 @@ async fn drop_owned_sequence_li<B: KvStore + Clone + 'static>(
       obj_id,
       budget,
     )
-    .await;
-    let _ = catalog_store::delete_obj_owner(
+    .await
+    .map_err(store_diag)?;
+    catalog_store::delete_obj_owner(
       &engine.catalog.kv,
       OrgId::new(auth.tenant_id.get()),
       DatabaseId::new(auth.db_id.get()),
@@ -337,7 +340,8 @@ async fn drop_owned_sequence_li<B: KvStore + Clone + 'static>(
       obj_id,
       budget,
     )
-    .await;
+    .await
+    .map_err(store_diag)?;
     {
       let mut acl = engine.catalog.acl.borrow_mut();
       acl.drop_obj_acl(
@@ -426,7 +430,7 @@ async fn drop_owned_enum_li<B: KvStore + Clone + 'static>(
     .await
     .map_err(store_diag)?;
     let obj_id = u64::from(pg_oid);
-    let _ = catalog_store::delete_obj_acl(
+    catalog_store::delete_obj_acl(
       &engine.catalog.kv,
       OrgId::new(auth.tenant_id.get()),
       DatabaseId::new(auth.db_id.get()),
@@ -434,8 +438,9 @@ async fn drop_owned_enum_li<B: KvStore + Clone + 'static>(
       obj_id,
       budget,
     )
-    .await;
-    let _ = catalog_store::delete_obj_owner(
+    .await
+    .map_err(store_diag)?;
+    catalog_store::delete_obj_owner(
       &engine.catalog.kv,
       OrgId::new(auth.tenant_id.get()),
       DatabaseId::new(auth.db_id.get()),
@@ -443,7 +448,8 @@ async fn drop_owned_enum_li<B: KvStore + Clone + 'static>(
       obj_id,
       budget,
     )
-    .await;
+    .await
+    .map_err(store_diag)?;
     {
       let mut acl = engine.catalog.acl.borrow_mut();
       acl.drop_obj_acl(

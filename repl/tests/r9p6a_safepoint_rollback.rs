@@ -300,7 +300,9 @@ fn failed_safe_point_rolls_back_both_rows() {
       )
       .await
   });
-  assert!(result.is_err());
+  let err = result.expect_err("safe point failure must fail slot creation");
+  assert_eq!(err.sqlstate, anydb_base::SQLSTATE_INTERNAL_ERROR);
+  assert!(err.message.contains("injected safe point failure"));
   assert!(backend.stored(&slot_key(1, 1, "slot_f")).is_none());
   assert!(backend.stored(&snapshot_key(1, 1, "slot_f")).is_none());
   assert!(backend.safe_li().is_empty());
@@ -332,7 +334,9 @@ fn failed_safe_point_rollback_preserves_a_concurrent_owner() {
       )
       .await
   });
-  assert!(result.is_err());
+  let err = result.expect_err("safe point failure must fail slot creation");
+  assert_eq!(err.sqlstate, anydb_base::SQLSTATE_INTERNAL_ERROR);
+  assert!(err.message.contains("injected safe point failure"));
   assert_eq!(backend.stored(&key), Some(new_owner_raw));
   assert!(backend.stored(&snapshot_key(1, 1, "slot_c")).is_some());
 }
@@ -346,7 +350,7 @@ fn apply_row_failure_discards_the_half_open_transaction() {
     slot_key(1, 1, "slot_e"),
     slot.encode().expect("encode slot"),
   );
-  let mut sink = PgReplSink::new(backend, config(), slot, setup());
+  let mut sink = PgReplSink::new(backend, config(), slot, setup()).expect("sink");
   let key = row_key();
   let aad = RowKeyAad::new(KeyspaceId::new(3).expect("ks"), &key);
   let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0, aad).expect("encode row");
@@ -375,8 +379,13 @@ fn apply_row_failure_discards_the_half_open_transaction() {
     resolved_ts: CommitTs::from_part(0, 50),
     mutation_li: &[insert, broken_delete],
   };
-  let result = runtime.block_on(async { sink.encode_batch(&failed_batch).await });
-  assert!(result.is_err());
+  let err = runtime
+    .block_on(async { sink.encode_batch(&failed_batch).await })
+    .expect_err("delete without old_value must return Protocol error");
+  assert!(
+    matches!(err, Error::Protocol(_)),
+    "expected Protocol error, got {err:?}"
+  );
   assert_eq!(sink.queued_cnt(), 0);
 
   let next = LogicalMutation {

@@ -124,6 +124,16 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       && name_li[1].eq_ignore_ascii_case("characteristics")
     {
       let word_li = mode_word_li(&parsed.arena, set.value_li);
+      if self.txn.force_read_only
+        && word_li
+          .windows(2)
+          .any(|win| win[0].eq_ignore_ascii_case("read") && win[1].eq_ignore_ascii_case("write"))
+      {
+        return Err(pg_error(
+          anydb_pg_err::SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+          "cannot set transaction READ WRITE in a forced read-only session",
+        ));
+      }
       if word_li
         .windows(2)
         .any(|win| win[0].eq_ignore_ascii_case("isolation") && win[1].eq_ignore_ascii_case("level"))
@@ -135,6 +145,16 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     }
     if name_li.len() == 1 && name_li[0].eq_ignore_ascii_case("transaction") {
       let word_li = mode_word_li(&parsed.arena, set.value_li);
+      if self.txn.force_read_only
+        && word_li
+          .windows(2)
+          .any(|win| win[0].eq_ignore_ascii_case("read") && win[1].eq_ignore_ascii_case("write"))
+      {
+        return Err(pg_error(
+          anydb_pg_err::SQLSTATE_READ_ONLY_SQL_TRANSACTION,
+          "cannot set transaction READ WRITE in a forced read-only session",
+        ));
+      }
       // PostgreSQL treats `SET TRANSACTION` outside a block as a no-op, so the
       // read-only flag must only change for an open transaction.
       if self.txn.state == TransactionStatus::InTransaction {
@@ -331,6 +351,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       return Ok(());
     }
     if set.is_default {
+      self.check_force_read_only_guc(&key, None)?;
       self.reset_guc_write(&key, is_local);
       if !is_local && key.eq_ignore_ascii_case("default_transaction_isolation") {
         self.txn.default_isolation = None;
@@ -409,6 +430,12 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       self.guc.savepoint_li.clear();
       self.identity.auth = self.identity.login_auth.clone();
       self.identity.bypass_rls = self.identity.login_bypass_rls;
+      if self.txn.force_read_only {
+        self.guc.map.insert(
+          String::from("default_transaction_read_only"),
+          String::from("on"),
+        );
+      }
     } else if key == "role" {
       self.guc.map.remove("role");
       self.identity.auth = self.identity.login_auth.clone();
@@ -418,6 +445,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         .undo_li
         .retain(|item| !matches!(item, LocalGucUndo::Role(..)));
     } else {
+      self.check_force_read_only_guc(&key, None)?;
       self.reset_guc_write(&key, false);
       if key == ON_CONFLICT_DEFER_AUTOID {
         self.guc.defer_autoid = self.engine.runtime.on_conflict_defer_autoid;
@@ -480,7 +508,13 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       "timezone" => String::from(TIME_ZONE),
       "search_path" => String::from("\"$user\", public"),
       "transaction_isolation" | "default_transaction_isolation" => String::from("read committed"),
-      "transaction_read_only" | "default_transaction_read_only" => String::from("off"),
+      "transaction_read_only" | "default_transaction_read_only" => {
+        if self.txn.force_read_only {
+          String::from("on")
+        } else {
+          String::from("off")
+        }
+      }
       "max_identifier_length" => String::from("63"),
       "session_replication_role" => String::from("origin"),
       "is_superuser" => if self.identity.auth.is_superuser {

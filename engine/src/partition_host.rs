@@ -11,8 +11,9 @@ use std::time::Instant;
 
 use anydb_base::{
   ColId, DatabaseId, Error as BaseError, KeyBound, OrgId, TableId, TimeoutBudget, TimeoutKind,
+  tso_to_hlc_u64,
 };
-use anydb_catalog::{TableMeta, tso_to_hlc_u64};
+use anydb_catalog::TableMeta;
 use anydb_ddl::{Error as DdlError, GcTask, SchemaEpoch, physical_range_li};
 use anydb_partition::{
   Error as AnydbPartitionError, PartBound, PartitionCatalogReq, PartitionHost, PartitionState,

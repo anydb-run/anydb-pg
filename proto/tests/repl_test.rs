@@ -344,7 +344,10 @@ fn pgoutput_v2_streaming_round_trip() -> Result<()> {
   assert_eq!(v4_raw.len(), 1 + 24);
 
   // A version 1 stream must reject a streaming message.
-  assert!(PgOutputMsg::parse(PgOutputVersion::V1, &v2_raw).is_err());
+  assert!(matches!(
+    PgOutputMsg::parse(PgOutputVersion::V1, &v2_raw),
+    Err(ProtoError::BadValue("pgoutput protocol version"))
+  ));
   Ok(())
 }
 
@@ -417,7 +420,10 @@ fn pgoutput_v3_two_phase_round_trip() -> Result<()> {
   };
   let mut raw = Vec::new();
   prepare.encode(version, &mut raw)?;
-  assert!(PgOutputMsg::parse(PgOutputVersion::V2, &raw).is_err());
+  assert!(matches!(
+    PgOutputMsg::parse(PgOutputVersion::V2, &raw),
+    Err(ProtoError::BadValue("pgoutput protocol version"))
+  ));
   Ok(())
 }
 
@@ -472,8 +478,14 @@ fn pg_lsn_display_and_parse() -> Result<()> {
   assert_eq!(lsn.to_string(), "1A2B3C4D/00000001");
   assert_eq!(PgLsn::from_str("1A2B3C4D/1")?, lsn);
   assert_eq!(PgLsn::from_str("0/0")?, PgLsn::new(0));
-  assert!(PgLsn::from_str("1A2B3C4D").is_err());
-  assert!(PgLsn::from_str("100000000/1").is_err());
+  assert!(matches!(
+    PgLsn::from_str("1A2B3C4D"),
+    Err(ProtoError::BadValue("pg lsn"))
+  ));
+  assert!(matches!(
+    PgLsn::from_str("100000000/1"),
+    Err(ProtoError::BadValue("pg lsn"))
+  ));
   Ok(())
 }
 
@@ -507,7 +519,10 @@ fn cancel_request_v32_variable_secret() -> Result<()> {
     secret: &[1, 2, 3],
   };
   let mut buf = Vec::new();
-  assert!(short.encode(&mut buf).is_err());
+  assert!(matches!(
+    short.encode(&mut buf),
+    Err(ProtoError::BadValue("cancel secret"))
+  ));
   Ok(())
 }
 

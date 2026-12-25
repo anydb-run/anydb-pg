@@ -7,7 +7,7 @@ use anydb_base::Tso;
 use anydb_net::Shutdown;
 use anydb_pg_proto::{BeMessage, GucDelta, GucSetting, PgResult};
 use anydb_pg_server::{CancelSecret, PendingOverlay, PgIdleSession, Server, SessionOpenSpi};
-use anydb_spi_net::IdleSessionSpi;
+use anydb_spi_net::{IdleSessionSpi, NetErr};
 use anydb_spi_tenant::SessionIdentity;
 use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, PrincipalId, TenantId, Tso as SpiTso};
 use hio_exec::sleep;
@@ -123,6 +123,8 @@ async fn idle_set_rehydrates_and_restores_guc() {
   let stop = Shutdown::new();
   let server_stop = stop.clone();
   let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
+  let stat = server.stat();
+  let idle_group = server.idle_group();
   let server_task = async move {
     let open = support::repl::MockOpen;
     server
@@ -144,8 +146,27 @@ async fn idle_set_rehydrates_and_restores_guc() {
     assert_eq!(expect_command(&mut client).await, "SET");
     assert_eq!(expect_ready(&mut client).await, b'I');
 
-    // Stay quiet past `deep_idle` so the sweep exercises cold overlay storage too.
-    sleep(Duration::from_millis(80)).await;
+    // Wait until the session parks in `idle_pool` and `deep_idle` sweep
+    // dehydrates `pending` (`session.pending.is_none()`) into cold storage.
+    let mut dehydrated = false;
+    for _ in 0..200 {
+      if stat.idle() == 1 {
+        let mut parked_cold = false;
+        idle_group.for_each(|session| {
+          parked_cold = session.pending.is_none();
+        });
+        if parked_cold {
+          dehydrated = true;
+          break;
+        }
+      }
+      sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(stat.idle(), 1, "session must park in the idle pool");
+    assert!(
+      dehydrated,
+      "deep_idle sweep must dehydrate pending GUC overlay to cold storage"
+    );
 
     client.query("SELECT 1").await.expect("select after park");
     assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
@@ -180,7 +201,25 @@ async fn idle_set_rehydrates_and_restores_guc() {
       "SET must advertise the new TimeZone"
     );
 
-    sleep(Duration::from_millis(80)).await;
+    let mut dehydrated_again = false;
+    for _ in 0..200 {
+      if stat.idle() == 1 {
+        let mut parked_cold = false;
+        idle_group.for_each(|session| {
+          parked_cold = session.pending.is_none();
+        });
+        if parked_cold {
+          dehydrated_again = true;
+          break;
+        }
+      }
+      sleep(Duration::from_millis(10)).await;
+    }
+    assert_eq!(stat.idle(), 1, "session must re-park in the idle pool");
+    assert!(
+      dehydrated_again,
+      "second deep_idle sweep must dehydrate pending GUC overlay to cold storage"
+    );
     client.query("SELECT 1").await.expect("select after park");
     assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
     assert_eq!(expect_value(&mut client).await, "1");
@@ -609,7 +648,13 @@ fn overlay_from_another_connection_generation_is_rejected() {
   // The same slot reused by a new connection generation must not inherit the
   // previous generation's GUC overlay.
   session.conn_epoch = 13;
-  assert!(session.rehydrate_overlay(&overlay.payload).is_err());
+  let err = session
+    .rehydrate_overlay(&overlay.payload)
+    .expect_err("stale conn_epoch must reject overlay");
+  assert!(
+    matches!(err, NetErr::Protocol(ref msg) if msg.as_ref() == "idle overlay epoch mismatch"),
+    "unexpected rehydrate error: {err:?}"
+  );
   assert!(session.pending.is_none());
   session.conn_epoch = 12;
   session

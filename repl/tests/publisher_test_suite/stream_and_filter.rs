@@ -143,7 +143,7 @@ fn streamed_update_with_unchanged_key_omits_the_old_tuple() {
     .find(|message| matches!(message, PgOutputMsg::Update { .. }))
     .expect("update");
   let PgOutputMsg::Update { old, .. } = update else {
-    unreachable!("matched update");
+    panic!("expected PgOutputMsg::Update, got {update:?}");
   };
   assert!(old.is_none());
 }

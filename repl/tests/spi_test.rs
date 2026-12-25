@@ -15,6 +15,7 @@ use anydb_pg_repl::{
 };
 use anydb_spi_sql::{
   CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi, ReplSourceSpi, ReplicaTag,
+  SqlErr,
 };
 use anydb_spi_type::{
   CommitTs, DatabaseId as SpiDatabaseId, EngineId, KeyspaceId, TableId as SpiTableId, TenantId,
@@ -34,8 +35,10 @@ struct MockState {
   safe_li: Vec<SafePointRecord>,
   delete_li: Vec<String>,
   tso: u64,
+  get_cnt: usize,
   cas_fail: bool,
   atomic_fail: bool,
+  delete_safe_point_fail: bool,
 }
 
 #[derive(Clone, Default)]
@@ -77,6 +80,14 @@ impl MockBackend {
     self.inner.borrow_mut().atomic_fail = true;
   }
 
+  fn fail_next_delete_safe_point(&self) {
+    self.inner.borrow_mut().delete_safe_point_fail = true;
+  }
+
+  fn get_cnt(&self) -> usize {
+    self.inner.borrow().get_cnt
+  }
+
   fn delete_li(&self) -> Vec<String> {
     self.inner.borrow().delete_li.clone()
   }
@@ -108,7 +119,9 @@ impl ReplBackend for MockBackend {
   }
 
   async fn get(&self, key: &[u8]) -> Result<Option<Vec<u8>>> {
-    Ok(self.inner.borrow().row_map.get(key).cloned())
+    let mut state = self.inner.borrow_mut();
+    state.get_cnt += 1;
+    Ok(state.row_map.get(key).cloned())
   }
 
   async fn put(&self, key: &[u8], value: &[u8]) -> Result<()> {
@@ -193,11 +206,14 @@ impl ReplBackend for MockBackend {
   }
 
   async fn delete_service_safe_point(&self, service_id: &str) -> Result<()> {
-    self
-      .inner
-      .borrow_mut()
-      .delete_li
-      .push(service_id.to_owned());
+    let mut state = self.inner.borrow_mut();
+    if state.delete_safe_point_fail {
+      state.delete_safe_point_fail = false;
+      return Err(Error::Protocol(
+        "injected PD safe point delete error".into(),
+      ));
+    }
+    state.delete_li.push(service_id.to_owned());
     Ok(())
   }
 
@@ -276,7 +292,7 @@ fn sink_encodes_a_logical_batch_and_arms_the_safe_point() {
     .acquire(cfg.owner_id, 1, cfg.lease_ttl_ms)
     .expect("acquire");
   backend.seed_slot(&slot);
-  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup()).expect("sink");
   let key = row_key();
   let aad = RowKeyAad::new(KeyspaceId::new(3).expect("ks"), &key);
   let value = encode_row_xmin(&[(ColId::new(1), OwnedDatum::Int8(7))], 0, aad).expect("encode row");
@@ -452,7 +468,13 @@ fn source_applies_a_tagged_batch_and_rejects_local_origins() {
     checkpoint_lsn: 100,
   };
   let mut source = PgReplSource::new(&mut state, &mut sink);
-  assert!(runtime.block_on(source.apply_batch(&local_batch)).is_err());
+  let err = runtime
+    .block_on(source.apply_batch(&local_batch))
+    .expect_err("non-replica source tag must fail");
+  assert!(
+    matches!(&err, SqlErr::ReplFail(msg) if msg.contains("replica write")),
+    "expected ReplFail for local origin, got {err:?}"
+  );
 }
 
 /// Encodes one `Begin` frame carrying `final_lsn`.
@@ -538,10 +560,12 @@ fn owned_source_tracks_the_applied_lsn_after_a_partial_batch() {
     begin_2.as_slice(),
     commit_2.as_slice(),
   ];
+  let err = runtime
+    .block_on(source.apply_batch(&tagged_batch(&record_li)))
+    .expect_err("injected commit failure must fail batch");
   assert!(
-    runtime
-      .block_on(source.apply_batch(&tagged_batch(&record_li)))
-      .is_err()
+    matches!(&err, SqlErr::ReplFail(msg) if msg.contains("injected commit failure")),
+    "expected ReplFail on injected commit failure, got {err:?}"
   );
   // The first transaction committed before the injected failure, so the
   // checkpoint must report its LSN instead of the pre-batch position.
@@ -570,10 +594,12 @@ fn owned_source_tracks_the_applied_lsn_after_a_mid_batch_abort() {
     begin_2.as_slice(),
     commit_2.as_slice(),
   ];
+  let err = runtime
+    .block_on(source.apply_batch_abortable(&tagged_batch(&record_li), Some(&token)))
+    .expect_err("aborted batch must fail");
   assert!(
-    runtime
-      .block_on(source.apply_batch_abortable(&tagged_batch(&record_li), Some(&token)))
-      .is_err()
+    matches!(err, Error::Protocol(_)),
+    "expected Protocol error on mid-batch abort, got {err:?}"
   );
   assert!(abort.is_aborted());
   assert_eq!(source.checkpoint(), 101);

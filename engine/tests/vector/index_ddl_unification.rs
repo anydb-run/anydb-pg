@@ -66,6 +66,33 @@ fn index_in(
     .ok_or_else(|| format!("index {schema}.{table}.{index} is missing").into())
 }
 
+fn assert_missing_index(
+  engine: &EngineCtx<ScopedMemKvStore>,
+  org: OrgId,
+  db: DatabaseId,
+  table: &str,
+  index: &str,
+) {
+  let err = index_of(engine, org, db, table, index).expect_err("expected missing index descriptor");
+  assert_eq!(err.to_string(), format!("index {index} is missing"));
+}
+
+fn assert_missing_index_in(
+  engine: &EngineCtx<ScopedMemKvStore>,
+  org: OrgId,
+  db: DatabaseId,
+  schema: &str,
+  table: &str,
+  index: &str,
+) {
+  let err = index_in(engine, org, db, schema, table, index)
+    .expect_err("expected missing schema-qualified index descriptor");
+  assert_eq!(
+    err.to_string(),
+    format!("index {schema}.{table}.{index} is missing")
+  );
+}
+
 fn table_id(
   engine: &EngineCtx<ScopedMemKvStore>,
   org: OrgId,
@@ -188,7 +215,7 @@ fn durable_gin_backfill_survives_reload_and_drop() -> TestResult {
     assert_eq!(cell(&run(&mut session, query).await?, 0, 0), "1");
     run(&mut session, "DROP INDEX gdocs_gin").await?;
     assert!(!engine.tier2.has_gin(tid), "DROP INDEX evicts Tier-2 GIN");
-    assert!(index_of(&engine, org_id, db_id, "gdocs", "gdocs_gin").is_err());
+    assert_missing_index(&engine, org_id, db_id, "gdocs", "gdocs_gin");
     Ok(())
   })
 }
@@ -351,7 +378,9 @@ fn conflict_arbiter_matches_only_the_targeted_index() -> TestResult {
       ),
       "1"
     );
-    assert!(index_of(&engine, org_id, db_id, "contacts", "contacts_lower_email").is_ok());
+    let expr_idx = index_of(&engine, org_id, db_id, "contacts", "contacts_lower_email")?;
+    assert_eq!(expr_idx.kind, IndexKind::Btree);
+    assert!(expr_idx.expr_bytes.is_some());
 
     // A predicate the expression kernel cannot compile is rejected at CREATE
     // INDEX instead of publishing a constraint the arbiter cannot enforce.
@@ -403,10 +432,7 @@ fn unsupported_index_keys_are_rejected() -> TestResult {
     ] {
       assert_eq!(run_err(&mut session, sql).await?.sqlstate, "0A000", "{sql}");
     }
-    assert!(
-      index_of(&engine, org_id, db_id, "mixed_t", "mixed_expr").is_err(),
-      "a rejected expression index must not publish a descriptor"
-    );
+    assert_missing_index(&engine, org_id, db_id, "mixed_t", "mixed_expr");
     run(
       &mut session,
       "INSERT INTO mixed_t VALUES (1, 1, 10), (2, 2, 20), (3, 3, 30)",
@@ -475,10 +501,7 @@ fn hnsw_online_build_reload_drop_and_explicit_txn_rejection() -> TestResult {
     .await?;
     assert_eq!(txn_err.sqlstate, "25001");
     run(&mut session, "ROLLBACK").await?;
-    assert!(
-      index_of(&engine, org_id, db_id, "vdocs", "vdocs_hnsw_txn").is_err(),
-      "rejected HNSW build must not publish metadata"
-    );
+    assert_missing_index(&engine, org_id, db_id, "vdocs", "vdocs_hnsw_txn");
     // Dropping the surviving index must leave no HNSW registration behind; an
     // orphan from the rejected build would keep `has_hnsw` true here.
     run(&mut session, "DROP INDEX vdocs_hnsw").await?;
@@ -562,7 +585,7 @@ fn partitioned_hnsw_shares_the_parent_graph_across_dml_and_reload() -> TestResul
       !engine.tier2.has_hnsw(tid),
       "DROP INDEX evicts the parent graph"
     );
-    assert!(index_of(&engine, org_id, db_id, "phnsw", "phnsw_hnsw").is_err());
+    assert_missing_index(&engine, org_id, db_id, "phnsw", "phnsw_hnsw");
     Ok(())
   })
 }
@@ -616,10 +639,7 @@ fn explicit_txn_expression_indexes_and_gin_mixed_expression() -> TestResult {
     .await?;
     assert_eq!(dupe.sqlstate, "23505");
     run(&mut session, "ROLLBACK").await?;
-    assert!(
-      index_of(&engine, org_id, db_id, "txn_expr", "txn_expr_lower").is_err(),
-      "a rejected unique expression index must not publish metadata"
-    );
+    assert_missing_index(&engine, org_id, db_id, "txn_expr", "txn_expr_lower");
 
     run(&mut session, "BEGIN").await?;
     run(
@@ -642,10 +662,7 @@ fn explicit_txn_expression_indexes_and_gin_mixed_expression() -> TestResult {
     )
     .await?;
     assert_eq!(mixed.sqlstate, "0A000");
-    assert!(
-      index_of(&engine, org_id, db_id, "txn_expr", "txn_expr_gin").is_err(),
-      "a rejected GIN index must not publish metadata"
-    );
+    assert_missing_index(&engine, org_id, db_id, "txn_expr", "txn_expr_gin");
     Ok(())
   })
 }
@@ -665,38 +682,29 @@ fn drop_index_resolves_the_qualified_schema_without_shadowing() -> TestResult {
     // the directory's hash iteration order.
     run(&mut session, "SET search_path = s2, public").await?;
     run(&mut session, "DROP INDEX idx").await?;
-    assert!(
-      index_in(&engine, org_id, db_id, "s2", "t", "idx").is_err(),
-      "the search_path drop must remove the s2 index first"
-    );
-    assert!(
-      index_in(&engine, org_id, db_id, "public", "t", "idx").is_ok(),
-      "the public index must survive an unqualified drop"
-    );
+    assert_missing_index_in(&engine, org_id, db_id, "s2", "t", "idx");
+    let surviving = index_in(&engine, org_id, db_id, "public", "t", "idx")?;
+    assert_eq!(surviving.name.as_str(), "idx");
+    assert_eq!(surviving.kind, IndexKind::Btree);
 
     run(&mut session, "SET search_path = public").await?;
     run(&mut session, "CREATE INDEX idx ON s2.t (id)").await?;
     run(&mut session, "DROP INDEX s2.idx").await?;
-    assert!(
-      index_in(&engine, org_id, db_id, "s2", "t", "idx").is_err(),
-      "the qualified drop removed the s2 index"
-    );
-    assert!(
-      index_in(&engine, org_id, db_id, "public", "t", "idx").is_ok(),
-      "the public index must survive"
-    );
+    assert_missing_index_in(&engine, org_id, db_id, "s2", "t", "idx");
+    let surviving = index_in(&engine, org_id, db_id, "public", "t", "idx")?;
+    assert_eq!(surviving.name.as_str(), "idx");
+    assert_eq!(surviving.kind, IndexKind::Btree);
 
     // A missing target in a multi-target list rejects the whole statement
     // instead of silently dropping the targets that do exist.
     let missing = run_err(&mut session, "DROP INDEX public.idx, s2.missing_idx").await?;
     assert_eq!(missing.sqlstate, "42P01");
-    assert!(
-      index_in(&engine, org_id, db_id, "public", "t", "idx").is_ok(),
-      "a rejected multi-target drop must not remove existing indexes"
-    );
+    let surviving = index_in(&engine, org_id, db_id, "public", "t", "idx")?;
+    assert_eq!(surviving.name.as_str(), "idx");
+    assert_eq!(surviving.kind, IndexKind::Btree);
 
     run(&mut session, "DROP INDEX public.idx").await?;
-    assert!(index_in(&engine, org_id, db_id, "public", "t", "idx").is_err());
+    assert_missing_index_in(&engine, org_id, db_id, "public", "t", "idx");
     Ok(())
   })
 }

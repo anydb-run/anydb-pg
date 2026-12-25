@@ -97,7 +97,7 @@ impl RoutineHostSpi for SessionRoutineHost {
     Ok(id)
   }
 
-  async fn exec_plan(&mut self, plan: &Self::Plan) -> VmResult<u64> {
+  async fn exec_plan(&mut self, plan: &Self::Plan, _arg_li: &[OwnedDatum]) -> VmResult<u64> {
     let sql = self
       .plan_li
       .get(*plan as usize)
@@ -107,7 +107,11 @@ impl RoutineHostSpi for SessionRoutineHost {
     Ok(affected(&tag))
   }
 
-  async fn open_cursor_plan(&mut self, plan: Self::Plan) -> VmResult<Self::Cursor> {
+  async fn open_cursor_plan(
+    &mut self,
+    plan: Self::Plan,
+    _arg_li: &[OwnedDatum],
+  ) -> VmResult<Self::Cursor> {
     let sql = self
       .plan_li
       .get(plan as usize)

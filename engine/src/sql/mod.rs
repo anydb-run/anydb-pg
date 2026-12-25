@@ -12,7 +12,7 @@ use anydb_pg_parser::{CreateObject, Node};
 use anydb_pg_proto::pg_error;
 
 use crate::{
-  catalog_store::{MetaKey, extension_object, live_routine_info, persist_c_func_row},
+  catalog_store::live_routine_info,
   cluster::{SessionActivity, SessionCancel, embedded_pid},
   engine,
 };
@@ -99,7 +99,7 @@ use self::{
 };
 use crate::{
   engine::{EmbedCatalog, EngineCtx, SequenceEvalGuard},
-  plugin_txn::{DbUndoOp, PluginTxnState},
+  plugin_txn::PluginTxnState,
   tier2::{AfterTriggerState, GinDocAllocator, GinOp, GinPending, GinWriteCtx, Tier2Error},
 };
 
@@ -480,131 +480,31 @@ struct CopyInState {
   decoder: copy_stream::CopyInDecoder,
 }
 
-/// One materialized SQL cursor opened by `DECLARE`.
+/// One SQL cursor opened by `DECLARE`.
 ///
-/// Rows are encoded with the text format at declaration time; `FETCH` copies
-/// the requested slice back into the statement output.
-struct SqlCursor {
+/// Forward cursors stream batches directly from [`PortalStream`] into the
+/// session flat output buffer without materialization. Scrollable cursors
+/// append batches into contiguous flat segments bounded by `work_mem` with
+/// spill-to-disk backing in [`cursor_exec::CursorScrollState`].
+struct SqlCursor<B: KvStore + Clone + 'static> {
   /// Column names of the cursor query.
   col_name_li: Option<Rc<Vec<String>>>,
   /// Column types of the cursor query.
   col_ty_li: Option<Rc<Vec<SqlType>>>,
   /// Column type modifiers of the cursor query.
   col_tymod_li: Option<Rc<Vec<i32>>>,
-  /// Text-encoded result cells.
-  cell_li: Vec<Option<Vec<u8>>>,
-  /// Cells per row.
+  /// Columns per row.
   col_cnt: usize,
-  /// Row count materialized at declaration time.
+  /// Explicit `SCROLL` / `NO SCROLL` flag from `DECLARE`, if given.
+  scroll_declared: Option<bool>,
+  /// Active pull-based execution stream until exhausted.
+  stream: Option<PortalStream<B>>,
+  /// Flat segmented buffer allocated only for scrollable cursors.
+  scroll: Option<cursor_exec::CursorScrollState>,
+  /// Total rows pulled from `stream` so far.
   row_cnt: usize,
   /// Index of the next row returned by `FETCH NEXT`.
   pos: usize,
-}
-
-/// Direction and row count of one `FETCH` or `MOVE`.
-#[derive(Debug, Clone, Copy)]
-enum FetchDir {
-  /// One row after the current position.
-  Next,
-  /// One row before the current position.
-  Prior,
-  /// First row.
-  First,
-  /// Last row.
-  Last,
-  /// Every remaining row.
-  All,
-  /// `FORWARD [count]`; `None` means one row.
-  Forward(Option<usize>),
-  /// `BACKWARD [count]`; `None` means one row.
-  Backward(Option<usize>),
-  /// `ABSOLUTE count`.
-  Absolute(i64),
-}
-
-impl SqlCursor {
-  /// Advances the cursor and returns the `[start, end)` row range to emit.
-  fn range_of(&mut self, dir: FetchDir) -> (usize, usize) {
-    let total = self.row_cnt;
-    match dir {
-      FetchDir::Next => {
-        let start = self.pos.min(total);
-        let end = (start + 1).min(total);
-        self.pos = end;
-        (start, end)
-      }
-      FetchDir::Prior => self.step_back(1),
-      FetchDir::First => {
-        if total == 0 {
-          self.pos = 0;
-          (0, 0)
-        } else {
-          self.pos = 1;
-          (0, 1)
-        }
-      }
-      FetchDir::Last => {
-        if total == 0 {
-          (0, 0)
-        } else {
-          self.pos = total;
-          (total - 1, total)
-        }
-      }
-      FetchDir::All => {
-        let start = self.pos.min(total);
-        self.pos = total;
-        (start, total)
-      }
-      FetchDir::Forward(None) => {
-        let start = self.pos.min(total);
-        let end = (start + 1).min(total);
-        self.pos = end;
-        (start, end)
-      }
-      FetchDir::Forward(Some(count)) => {
-        let start = self.pos.min(total);
-        let end = start.saturating_add(count).min(total);
-        self.pos = end;
-        (start, end)
-      }
-      FetchDir::Backward(None) => self.step_back(1),
-      FetchDir::Backward(Some(count)) => self.step_back(count),
-      FetchDir::Absolute(count) => {
-        if count == 0 || total == 0 {
-          self.pos = if count > 0 { total } else { 0 };
-          (0, 0)
-        } else if count > 0 {
-          let idx = usize::try_from(count - 1).unwrap_or(usize::MAX);
-          if idx >= total {
-            self.pos = total;
-            (0, 0)
-          } else {
-            self.pos = idx + 1;
-            (idx, idx + 1)
-          }
-        } else {
-          let back = usize::try_from(count.unsigned_abs()).unwrap_or(usize::MAX);
-          if back > total {
-            self.pos = 0;
-            (0, 0)
-          } else {
-            let idx = total - back;
-            self.pos = idx + 1;
-            (idx, idx + 1)
-          }
-        }
-      }
-    }
-  }
-
-  /// Moves back up to `count` rows and returns the rows crossed.
-  fn step_back(&mut self, count: usize) -> (usize, usize) {
-    let end = self.pos;
-    let start = end.saturating_sub(count);
-    self.pos = start;
-    (start, end)
-  }
 }
 
 /// Embedded executor bound to one authenticated session.
@@ -754,15 +654,7 @@ mod dispatch;
 mod format;
 mod guc;
 mod lock_table;
-#[doc(hidden)]
-pub use dml_host::HnswBufferForTest;
-#[doc(hidden)]
-pub use dml_host::is_persistable_type;
 pub(crate) use lock_table::flush_engine_table_locks;
-#[doc(hidden)]
-pub use lock_table::{LockTargetKind, statement_lock_reqs};
-#[doc(hidden)]
-pub use session::sql_reads_replication_slots;
 mod maintenance;
 mod notify;
 mod output;
@@ -788,7 +680,6 @@ mod txn;
 
 pub(crate) use self::{
   format::value_type,
-  plugin::reconcile_plugin_undo,
   sql_type::{resolve_exact_type_and_elem, resolve_type_and_elem},
   text::clean_ident,
   tier2_lit::{ParsedRoutineArg, parse_routine_call_ast},

@@ -1,16 +1,14 @@
 //! Per-provider `(scope, name, arity)` cache of static/tagged/dynamic scalar plugin targets
 //! and scope/epoch-invalidated `pg_trgm` threshold values.
 
-use core::{
-  cell::RefCell,
-  hash::{Hash, Hasher},
-};
+use core::{cell::RefCell, str::from_utf8};
 use std::rc::Rc;
 
 #[cfg(feature = "pg_trgm")]
 use anydb_plugin::PgTrgmPlugin;
 use anydb_plugin_core::{PluginFuncHandler, PluginRegistry, ScalarPluginFn};
 use anydb_spi_plugin::{PluginScope, ScalarPluginFnPtr, ScalarTaggedFnPtr};
+use hipstr::LocalHipStr;
 use wsieve::WSieve;
 
 /// Maximum number of per-(scope, name, arity) scalar targets cached on one provider.
@@ -49,103 +47,39 @@ impl CachedScalarDispatch {
   }
 }
 
-trait ScalarKey {
-  fn scope(&self) -> PluginScope;
-  fn name(&self) -> &str;
-  fn arg_cnt(&self) -> usize;
+/// Concrete cache key storing pre-lowercased ASCII function names inline when short.
+#[derive(Clone, PartialEq, Eq, Hash)]
+struct ScalarCacheKey {
+  scope: PluginScope,
+  arg_cnt: usize,
+  name: LocalHipStr<'static>,
 }
 
-impl PartialEq for dyn ScalarKey + '_ {
-  fn eq(&self, other: &Self) -> bool {
-    self.scope() == other.scope()
-      && self.arg_cnt() == other.arg_cnt()
-      && self.name().eq_ignore_ascii_case(other.name())
-  }
-}
-
-impl Eq for dyn ScalarKey + '_ {}
-
-impl Hash for dyn ScalarKey + '_ {
-  fn hash<H: Hasher>(&self, state: &mut H) {
-    self.scope().hash(state);
-    self.arg_cnt().hash(state);
-    for &byte in self.name().as_bytes() {
-      byte.to_ascii_lowercase().hash(state);
+impl ScalarCacheKey {
+  fn new(scope: PluginScope, name: &str, arg_cnt: usize) -> Self {
+    Self {
+      scope,
+      arg_cnt,
+      name: normalize_scalar_name(name),
     }
   }
 }
 
-struct BorrowedScalarKey<'a> {
-  scope: PluginScope,
-  name: &'a str,
-  arg_cnt: usize,
-}
-
-impl ScalarKey for BorrowedScalarKey<'_> {
-  #[inline]
-  fn scope(&self) -> PluginScope {
-    self.scope
+fn normalize_scalar_name(name: &str) -> LocalHipStr<'static> {
+  if !name.bytes().any(|byte| byte.is_ascii_uppercase()) {
+    return LocalHipStr::from(name);
   }
-
-  #[inline]
-  fn name(&self) -> &str {
-    self.name
-  }
-
-  #[inline]
-  fn arg_cnt(&self) -> usize {
-    self.arg_cnt
-  }
-}
-
-#[derive(Clone)]
-struct OwnedScalarKey {
-  scope: PluginScope,
-  name: Box<str>,
-  arg_cnt: usize,
-}
-
-impl ScalarKey for OwnedScalarKey {
-  #[inline]
-  fn scope(&self) -> PluginScope {
-    self.scope
-  }
-
-  #[inline]
-  fn name(&self) -> &str {
-    &self.name
-  }
-
-  #[inline]
-  fn arg_cnt(&self) -> usize {
-    self.arg_cnt
-  }
-}
-
-impl PartialEq for OwnedScalarKey {
-  fn eq(&self, other: &Self) -> bool {
-    (self as &dyn ScalarKey).eq(other as &dyn ScalarKey)
-  }
-}
-
-impl Eq for OwnedScalarKey {}
-
-impl Hash for OwnedScalarKey {
-  fn hash<H: Hasher>(&self, state: &mut H) {
-    (self as &dyn ScalarKey).hash(state);
-  }
-}
-
-mod key_borrow {
-  use core::borrow::Borrow;
-
-  use super::{OwnedScalarKey, ScalarKey};
-
-  impl<'a> Borrow<dyn ScalarKey + 'a> for OwnedScalarKey {
-    fn borrow(&self) -> &(dyn ScalarKey + 'a) {
-      self
+  let raw = name.as_bytes();
+  if raw.len() <= 64 {
+    let mut buf = [0_u8; 64];
+    for (dst, &src) in buf[..raw.len()].iter_mut().zip(raw) {
+      *dst = src.to_ascii_lowercase();
+    }
+    if let Ok(lower) = from_utf8(&buf[..raw.len()]) {
+      return LocalHipStr::from(lower);
     }
   }
+  LocalHipStr::from(name.to_ascii_lowercase())
 }
 
 #[cfg(feature = "pg_trgm")]
@@ -159,7 +93,7 @@ struct TrgmThreshCache {
 
 #[derive(Default)]
 pub(super) struct ScalarTargetCache {
-  entry_cache: Option<WSieve<OwnedScalarKey, Option<CachedScalarDispatch>>>,
+  entry_cache: Option<WSieve<ScalarCacheKey, Option<CachedScalarDispatch>>>,
   #[cfg(feature = "pg_trgm")]
   trgm_thresh: TrgmThreshCache,
 }
@@ -189,27 +123,11 @@ impl Clone for ScalarTargetCache {
 }
 
 impl ScalarTargetCache {
-  pub(super) fn get(
-    &mut self,
-    scope: PluginScope,
-    name: &str,
-    arg_cnt: usize,
-  ) -> Option<Option<CachedScalarDispatch>> {
-    let lookup: &dyn ScalarKey = &BorrowedScalarKey {
-      scope,
-      name,
-      arg_cnt,
-    };
-    self.entry_cache.as_mut()?.get(lookup).cloned()
+  fn get_key(&mut self, key: &ScalarCacheKey) -> Option<Option<CachedScalarDispatch>> {
+    self.entry_cache.as_mut()?.get(key).cloned()
   }
 
-  pub(super) fn insert(
-    &mut self,
-    scope: PluginScope,
-    name: &str,
-    arg_cnt: usize,
-    target: Option<CachedScalarDispatch>,
-  ) {
+  fn insert_key(&mut self, key: ScalarCacheKey, target: Option<CachedScalarDispatch>) {
     let cache = match &mut self.entry_cache {
       Some(cache) => cache,
       None => {
@@ -219,16 +137,7 @@ impl ScalarTargetCache {
         self.entry_cache.insert(created)
       }
     };
-    if let Err(err) = cache.insert_on_evict(
-      OwnedScalarKey {
-        scope,
-        name: Box::from(name),
-        arg_cnt,
-      },
-      target,
-      1,
-      |_, _, _| {},
-    ) {
+    if let Err(err) = cache.insert_on_evict(key, target, 1, |_, _, _| {}) {
       log::debug!("scalar target cache insert skipped: {err:?}");
     }
   }
@@ -321,7 +230,8 @@ pub(super) fn resolve_or_cache_scalar(
   name: &str,
   arg_cnt: usize,
 ) -> Option<CachedScalarDispatch> {
-  if let Some(hit) = cache.borrow_mut().get(scope, name, arg_cnt) {
+  let key = ScalarCacheKey::new(scope, name, arg_cnt);
+  if let Some(hit) = cache.borrow_mut().get_key(&key) {
     return hit;
   }
   let resolved = plugin_reg.and_then(|reg| {
@@ -330,9 +240,7 @@ pub(super) fn resolve_or_cache_scalar(
       .resolve_func_in(scope, name, arg_cnt)
       .and_then(|def| CachedScalarDispatch::from_handler(&def.handler))
   });
-  cache
-    .borrow_mut()
-    .insert(scope, name, arg_cnt, resolved.clone());
+  cache.borrow_mut().insert_key(key, resolved.clone());
   resolved
 }
 

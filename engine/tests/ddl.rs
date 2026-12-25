@@ -38,6 +38,8 @@ mod issue07f3e4d_sequence_eval;
 mod partition_constraint_oid;
 #[path = "ddl/partition_host_cas.rs"]
 mod partition_host_cas;
+#[path = "ddl/pg3_05_online_index_isolation.rs"]
+mod pg3_05_online_index_isolation;
 #[path = "support/pl_sql.rs"]
 mod pl_sql;
 #[path = "support/poll.rs"]

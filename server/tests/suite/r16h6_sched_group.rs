@@ -184,6 +184,8 @@ async fn pg_sessions_run_in_oltp_and_cluster_listeners_run_in_background() {
   stop.trigger();
   gate.notify_waiter_li();
   sleep(Duration::from_millis(20)).await;
-  let res = task.await.expect("server task");
-  assert!(res.is_ok(), "server run failed: {res:?}");
+  let () = task
+    .await
+    .expect("server task")
+    .expect("server run exits cleanly on shutdown");
 }

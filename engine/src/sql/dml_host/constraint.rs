@@ -1,11 +1,16 @@
 //! Row constraint validation: enums, NOT NULL, CHECK and foreign keys.
 
-use anydb_base::DatabaseId;
+use core::cmp::Ordering;
+
+use anydb_base::{DatabaseId, LockStrength, LockWait};
 use anydb_catalog::{FkAction, FkMatch};
-use anydb_index::Row;
+use anydb_exec::cmp_datum;
+use anydb_index::{Handle, IndexEntry, Row};
 use anydb_pg_err::{SQLSTATE_INTERNAL_ERROR, SQLSTATE_UNDEFINED_OBJECT};
 use anydb_spi_kv::KvStore;
+use anydb_tuple::RowKeyAad;
 use ihash::{HashMap, HashSet};
+use ordkey::prefix_end;
 
 use super::{
   fk_cache::{FkCacheKey, encode_fk_cache_val},
@@ -15,11 +20,13 @@ use super::{
 use crate::{
   engine::{IncomingFk, OrgId},
   pl_host::EmbedRoutineHost,
+  sql::ddl::compile_index_spec,
 };
 
 mod fk_probe;
 
 pub(crate) use fk_probe::validate_fast_update_row;
+use fk_probe::{EncodedFkCand, batch_probe_fk_leaves};
 pub(super) use fk_probe::{
   FkBatchPrefetchReq, fk_index_of, fk_index_probe_key, prefetch_fk_batch, ref_match,
   validate_fk_li, validate_incoming_fk_li,
@@ -350,8 +357,15 @@ pub(in crate::sql) async fn validate_fk_existing_row_li<B: KvStore + Clone + 'st
     ref_col_li,
     row_li,
   } = req;
+  if row_li.is_empty() {
+    return Ok(());
+  }
   let leaf_li =
     super::partition::collect_leaf_store_li(engine, auth, ref_meta, handle_col(ref_meta))?;
+  let mut cand_li: Vec<EncodedFkCand> = Vec::new();
+  let mut seen: HashSet<Vec<u8>> = HashSet::default();
+  let mut unkeyed_li: Vec<Vec<OwnedDatum>> = Vec::new();
+
   for row in row_li {
     let mut fk_val_li = Vec::with_capacity(fk.col_li.len());
     for cid in &fk.col_li {
@@ -383,6 +397,46 @@ pub(in crate::sql) async fn validate_fk_existing_row_li<B: KvStore + Clone + 'st
         ));
       }
     }
+    if let Some(encoded) = encode_fk_cache_val(ref_meta, ref_col_li, &fk_val_li) {
+      if seen.insert(encoded.clone()) {
+        cand_li.push((encoded, fk_val_li));
+      }
+    } else {
+      unkeyed_li.push(fk_val_li);
+    }
+  }
+
+  let outcome = batch_probe_fk_leaves(ref_meta, ref_col_li, &leaf_li, &cand_li, txn).await?;
+  for (encoded, fk_val_li) in &cand_li {
+    if outcome.hit_phys_map.contains_key(encoded) {
+      continue;
+    }
+    let mut matched = false;
+    for &leaf_idx in &outcome.unindexed_leaf_idx_li {
+      let (_, leaf_meta, store) = &leaf_li[leaf_idx];
+      if ref_match(
+        txn,
+        RefMatchReq {
+          ref_meta,
+          child_meta: leaf_meta,
+          store,
+          ref_col_li,
+          fk_val_li,
+          exclude_handle: None,
+        },
+      )
+      .await?
+      .is_some()
+      {
+        matched = true;
+        break;
+      }
+    }
+    if !matched {
+      return Err(fk_violation_diag(child_meta, fk, None));
+    }
+  }
+  for fk_val_li in unkeyed_li {
     let mut matched = false;
     for (_, leaf_meta, store) in &leaf_li {
       if ref_match(
@@ -434,4 +488,203 @@ fn ensure_resolved_fk<'a, B: KvStore + Clone + 'static>(
       "foreign key cache slot missing after resolution",
     )
   })
+}
+
+enum LeafProbeMode {
+  Done,
+  Pk(Handle),
+  Index {
+    spec: Box<IndexSpec>,
+    cursor: Vec<u8>,
+    stop: Vec<u8>,
+    seen: HashSet<Vec<u8>>,
+  },
+  Table {
+    col_slot_li: Vec<usize>,
+    cursor: super::scan::TablePageCursor,
+  },
+}
+
+/// Streams matching child rows of one leaf in bounded `SCAN_PAGE` / `SCAN_PAGE_BYTE` pages.
+pub(super) struct LeafCascadeCursor<'a> {
+  leaf_meta: &'a TableMeta,
+  leaf_store: &'a TableStore,
+  leaf_full: Vec<ColId>,
+  old_val_li: &'a [OwnedDatum],
+  mode: LeafProbeMode,
+}
+
+impl<'a> LeafCascadeCursor<'a> {
+  pub(super) fn new(
+    child_parent_meta: &TableMeta,
+    leaf_meta: &'a TableMeta,
+    leaf_store: &'a TableStore,
+    child_parent_col_li: &[ColId],
+    old_val_li: &'a [OwnedDatum],
+  ) -> PgResult<Self> {
+    let leaf_full = leaf_store.full_projection();
+    let child_col_li = image::child_projection(child_parent_meta, leaf_meta, child_parent_col_li);
+    let mut cursor = Self {
+      leaf_meta,
+      leaf_store,
+      leaf_full,
+      old_val_li,
+      mode: LeafProbeMode::Done,
+    };
+    if child_col_li.len() != old_val_li.len() {
+      return Ok(cursor);
+    }
+    let paired: Vec<_> = child_col_li
+      .iter()
+      .copied()
+      .zip(old_val_li.iter().cloned())
+      .collect();
+    if target_pk_col_li(leaf_meta)?.is_some_and(|pk| same_col_set(&child_col_li, pk))
+      && let Some(handle) = encode_pk_handle(leaf_meta, &paired)
+    {
+      cursor.mode = LeafProbeMode::Pk(handle);
+    } else if let Some(index) = fk_index_of(leaf_meta, &child_col_li) {
+      let spec = compile_index_spec(leaf_meta, index)?;
+      if let Some(start) = fk_index_probe_key(leaf_meta, &spec, &child_col_li, old_val_li)?
+        && let Some(stop) = prefix_end(&start)
+      {
+        cursor.mode = LeafProbeMode::Index {
+          spec: Box::new(spec),
+          cursor: start,
+          stop,
+          seen: HashSet::default(),
+        };
+      }
+    } else {
+      let col_slot_li: Vec<_> = child_col_li
+        .iter()
+        .filter_map(|cid| cursor.leaf_full.iter().position(|col| col == cid))
+        .collect();
+      if col_slot_li.len() == child_col_li.len() {
+        cursor.mode = LeafProbeMode::Table {
+          col_slot_li,
+          cursor: super::scan::TablePageCursor::new(),
+        };
+      }
+    }
+    Ok(cursor)
+  }
+
+  pub(super) async fn next_page<B: KvStore + Clone + 'static>(
+    &mut self,
+    txn: &mut SqlTxn<B>,
+  ) -> PgResult<Option<Vec<(Handle, Vec<(ColId, OwnedDatum)>)>>> {
+    match &mut self.mode {
+      LeafProbeMode::Done => Ok(None),
+      LeafProbeMode::Pk(handle) => {
+        let handle = handle.clone();
+        self.mode = LeafProbeMode::Done;
+        let key = self.leaf_store.row_key(&handle);
+        let raw_opt = if txn.can_pipeline() {
+          txn.get(&key).await.map_err(store_error_diag)?
+        } else {
+          txn
+            .get_for_update_row(&key, LockStrength::Update, LockWait::Block)
+            .await
+            .map_err(store_error_diag)?
+        };
+        let Some(raw) = raw_opt else {
+          return Ok(None);
+        };
+        let val_li = self
+          .leaf_store
+          .decode(
+            &raw,
+            &self.leaf_full,
+            RowKeyAad::new(txn.keyspace_id(), &key),
+          )
+          .map_err(store_error_diag)?;
+        Ok(Some(vec![(handle, val_li)]))
+      }
+      LeafProbeMode::Index {
+        spec,
+        cursor,
+        stop,
+        seen,
+      } => {
+        let (done, out) = loop {
+          let page = txn
+            .scan_scoped(
+              self.leaf_meta.phys_table_id,
+              (cursor.as_slice(), stop.as_slice()),
+              super::scan::SCAN_PAGE,
+              false,
+            )
+            .await
+            .map_err(store_error_diag)?;
+          let short = page.len() < super::scan::SCAN_PAGE as usize;
+          let next_cursor = page.last().map(|(k, _)| [k.as_slice(), &[0]].concat());
+          let mut handle_li = Vec::with_capacity(page.len());
+          for (key, value) in page {
+            let decoded = spec
+              .decode(&IndexEntry { key, value })
+              .map_err(error_diag)?;
+            if seen.insert(decoded.handle.encode_handle()) {
+              handle_li.push(decoded.handle);
+            }
+          }
+          let out = if handle_li.is_empty() {
+            Vec::new()
+          } else {
+            let fetched = self
+              .leaf_store
+              .batch_get(txn, &handle_li, &self.leaf_full)
+              .await
+              .map_err(store_error_diag)?;
+            handle_li
+              .into_iter()
+              .zip(fetched)
+              .filter_map(|(h, r)| r.map(|v| (h, v)))
+              .collect()
+          };
+          let exhausted =
+            match next_cursor.filter(|next| !short && (stop.is_empty() || *next < *stop)) {
+              Some(next) => {
+                *cursor = next;
+                false
+              }
+              None => true,
+            };
+          if !out.is_empty() || exhausted {
+            break (exhausted, out);
+          }
+        };
+        if done {
+          self.mode = LeafProbeMode::Done;
+        }
+        Ok((!out.is_empty()).then_some(out))
+      }
+      LeafProbeMode::Table {
+        col_slot_li,
+        cursor,
+      } => {
+        while let Some(page) = cursor
+          .next_page(txn, self.leaf_store, &self.leaf_full)
+          .await?
+        {
+          let out: Vec<_> = page
+            .into_iter()
+            .filter(|(_, val_li)| {
+              col_slot_li.iter().zip(self.old_val_li).all(|(&slot, exp)| {
+                val_li
+                  .get(slot)
+                  .is_some_and(|act| cmp_datum(act, exp) == Ordering::Equal)
+              })
+            })
+            .map(|(h, val_li)| (h, self.leaf_full.iter().copied().zip(val_li).collect()))
+            .collect();
+          if !out.is_empty() {
+            return Ok(Some(out));
+          }
+        }
+        self.mode = LeafProbeMode::Done;
+        Ok(None)
+      }
+    }
+  }
 }

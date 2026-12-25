@@ -213,11 +213,12 @@ fn no_active_reader_reclaims_history_and_rejects_stale_new_reader() -> TestResul
       Rc::clone(&f.engine),
       auth_lookup(f.org.clone(), f.db.clone(), f.role.clone()).identity,
     );
+    let err = exec(&mut stale, "BEGIN ISOLATION LEVEL SERIALIZABLE")
+      .await
+      .expect_err("a reader below the published GC safe point must be rejected");
     assert!(
-      exec(&mut stale, "BEGIN ISOLATION LEVEL SERIALIZABLE")
-        .await
-        .is_err(),
-      "a reader below the published GC safe point must be rejected"
+      err.to_string().contains("(40001)"),
+      "expected SQLSTATE 40001 for stale SSI reader, got: {err}"
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -269,9 +270,12 @@ fn lost_registration_blocks_commit_without_business_residue() -> TestResult {
       &GcLease::encode_counter(generation.saturating_add(1)),
     )
     .await?;
+    let err = exec(&mut session, "COMMIT")
+      .await
+      .expect_err("a commit that lost its incarnation proof must fail");
     assert!(
-      exec(&mut session, "COMMIT").await.is_err(),
-      "a commit that lost its incarnation proof must fail"
+      err.to_string().contains("(40001)"),
+      "expected SQLSTATE 40001 on lost incarnation proof, got: {err}"
     );
     assert!(
       raw_get(&check, &row_key(1)).await?.is_none(),
@@ -333,9 +337,12 @@ fn expired_node_lease_blocks_commit_without_business_residue() -> TestResult {
     let mut lease = NodeLease::decode(&lease_raw)?;
     lease.expire_ts_ms = 0;
     raw_put(&check, &node_lease_key(node_id), &lease.encode()).await?;
+    let err = exec(&mut session, "COMMIT")
+      .await
+      .expect_err("a commit after node lease renewal loss must fail");
     assert!(
-      exec(&mut session, "COMMIT").await.is_err(),
-      "a commit after node lease renewal loss must fail"
+      err.to_string().contains("(40001)"),
+      "expected SQLSTATE 40001 on node lease loss, got: {err}"
     );
     assert!(
       raw_get(&check, &row_key(1)).await?.is_none(),
@@ -400,9 +407,12 @@ fn two_nodes_keep_later_epoch_and_fail_write_skew() -> TestResult {
       "the later node epoch must survive reclamation while an older reader is active"
     );
     exec(&mut node_a, "INSERT INTO ssi_proof_t (id, v) VALUES (1, 1)").await?;
+    let err = exec(&mut node_a, "COMMIT")
+      .await
+      .expect_err("the older reader must fail serialization instead of committing a write skew");
     assert!(
-      exec(&mut node_a, "COMMIT").await.is_err(),
-      "the older reader must fail serialization instead of committing a write skew"
+      err.to_string().contains("(40001)"),
+      "expected SQLSTATE 40001 on write skew, got: {err}"
     );
     assert!(raw_get(&check, &epoch_key(1)).await?.is_none());
     Ok::<(), Box<dyn error::Error>>(())

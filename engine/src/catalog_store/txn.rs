@@ -10,12 +10,12 @@
 
 use std::time::Instant;
 
-use anydb_base::TimeoutBudget;
+use anydb_base::{TimeoutBudget, hlc_to_tso_u64};
 use anydb_catalog::{
   Catalog, CatalogMutation, CatalogNameKind, Error as AnydbCatalogError, ObjHeader, SchemaDiffKind,
   SchemaPublishReq, SchemaVerState, TableExtList, TableKey, TableMeta, commit_txn_mutations,
-  db_key, gc_task_open_key, hlc_to_tso_u64, is_cas_conflict, meta_name_key, obj_key, oid_key,
-  oid_value, schema_publish_li, schema_ver_key,
+  db_key, gc_task_open_key, is_cas_conflict, meta_name_key, obj_key, oid_key, oid_value,
+  schema_publish_li, schema_ver_key,
 };
 use anydb_ddl::GcTask;
 use anydb_spi_kv::{KvStore, KvTxn, WriteCond};

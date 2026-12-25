@@ -63,13 +63,29 @@ fn s13_pg_adapter_and_same_name_s3_buckets_isolated_across_tenants() -> TestResu
   let rt = MockRuntime::new()?;
   rt.block_on(async {
     // 1. Validate PgEngineAdapter contract directly.
-    assert!(PgEngineAdapter::validate_resource_name("analytics_db").is_ok());
-    assert!(PgEngineAdapter::validate_resource_name("").is_err());
-    assert!(PgEngineAdapter::validate_resource_name(" padded ").is_err());
-    assert!(PgEngineAdapter::validate_resource_name("bad\0name").is_err());
-    assert!(PgEngineAdapter::validate_resource_name(&"a".repeat(64)).is_err());
-    assert!(PgEngineAdapter::parse_config(b"").is_ok());
-    assert!(PgEngineAdapter::parse_config(&vec![b'x'; 64 * 1024 + 1]).is_err());
+    PgEngineAdapter::validate_resource_name("analytics_db")?;
+    let too_long = "a".repeat(64);
+    for bad in ["", " padded ", "bad\0name", too_long.as_str()] {
+      let err = PgEngineAdapter::validate_resource_name(bad)
+        .expect_err("invalid resource name must fail validation");
+      assert!(
+        matches!(
+          err,
+          anydb_spi_tenant::Error::InvalidResourceName(ref got) if got.as_ref() == bad
+        ),
+        "unexpected validation error for {bad:?}: {err:?}"
+      );
+    }
+    assert_eq!(PgEngineAdapter::parse_config(b"")?, Vec::<u8>::new());
+    let cfg_err = PgEngineAdapter::parse_config(&vec![b'x'; 64 * 1024 + 1])
+      .expect_err("oversized pg config must be rejected");
+    assert!(
+      matches!(
+        cfg_err,
+        anydb_spi_tenant::Error::InvalidConfig(ref msg) if msg.contains("64 KiB")
+      ),
+      "unexpected config error: {cfg_err:?}"
+    );
 
     let encoded = PgEngineAdapter::encode_credential(1, b"s3cr3t-pg-pw")?;
     let verifier_str = from_utf8(&encoded.bytes)?;

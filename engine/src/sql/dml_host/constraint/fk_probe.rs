@@ -11,6 +11,206 @@ pub(in super::super) struct FkBatchPrefetchReq<'a> {
   pub(in super::super) row_li: &'a [&'a [OwnedDatum]],
 }
 
+/// Encoded FK candidate key paired with decoded datum values.
+pub(super) type EncodedFkCand = (Vec<u8>, Vec<OwnedDatum>);
+
+/// Outcome of batch-probing FK candidate keys across parent leaves.
+pub(super) struct FkLeafBatchOutcome {
+  pub(super) hit_phys_map: HashMap<Vec<u8>, i64>,
+  pub(super) unindexed_leaf_idx_li: Vec<usize>,
+}
+
+/// Batch-probes and `KEY SHARE`-locks distinct parent keys (`encoded_val`, `fk_val_li`)
+/// across `leaf_li` using PK `batch_get_for_update`, UNIQUE index `batch_get`, and
+/// non-unique B-tree index `scan_scoped_multi_page`, recording hits and any leaves
+/// lacking PK/index coverage for `TablePageCursor` fallback.
+pub(super) async fn batch_probe_fk_leaves<B: KvStore + Clone + 'static>(
+  ref_meta: &TableMeta,
+  ref_col_li: &[ColId],
+  leaf_li: &[TargetStoreSpec],
+  cand_li: &[EncodedFkCand],
+  txn: &mut SqlTxn<B>,
+) -> PgResult<FkLeafBatchOutcome> {
+  let mut hit_phys_map: HashMap<Vec<u8>, i64> = HashMap::default();
+  let mut unindexed_leaf_idx_li = Vec::new();
+  if leaf_li.is_empty() || cand_li.is_empty() {
+    return Ok(FkLeafBatchOutcome {
+      hit_phys_map,
+      unindexed_leaf_idx_li,
+    });
+  }
+  let chunk_cap = super::scan::SCAN_PAGE as usize;
+
+  for (leaf_idx, (_, leaf_meta, leaf_store)) in leaf_li.iter().enumerate() {
+    let remaining: Vec<usize> = (0..cand_li.len())
+      .filter(|i| !hit_phys_map.contains_key(&cand_li[*i].0))
+      .collect();
+    if remaining.is_empty() {
+      break;
+    }
+    let child_col_li = image::child_projection(ref_meta, leaf_meta, ref_col_li);
+    if child_col_li.len() != ref_col_li.len() {
+      unindexed_leaf_idx_li.push(leaf_idx);
+      continue;
+    }
+
+    let is_pk_leaf = pk_col_li(leaf_meta)
+      .is_some_and(|pk| child_col_li.len() == pk.len() && same_col_set(&child_col_li, pk));
+    if is_pk_leaf {
+      let mut probe_keys = Vec::with_capacity(remaining.len());
+      let mut probe_cand = Vec::with_capacity(remaining.len());
+      for cand_idx in remaining {
+        let mut paired = Vec::with_capacity(child_col_li.len());
+        let mut ok = true;
+        for (cid, val) in child_col_li.iter().zip(&cand_li[cand_idx].1) {
+          let coerced = match leaf_meta.column(*cid) {
+            Some(col) => match coerce_for_column(col, val.clone()) {
+              Ok(v) => v,
+              Err(_) => {
+                ok = false;
+                break;
+              }
+            },
+            None => val.clone(),
+          };
+          paired.push((*cid, coerced));
+        }
+        if ok && let Some(handle) = encode_pk_handle(leaf_meta, &paired) {
+          probe_keys.push(leaf_store.row_key(&handle));
+          probe_cand.push(cand_idx);
+        }
+      }
+      for (keys_chunk, cand_chunk) in probe_keys
+        .chunks(chunk_cap)
+        .zip(probe_cand.chunks(chunk_cap))
+      {
+        let fetched = txn
+          .batch_get_for_update(keys_chunk, LockStrength::KeyShare, LockWait::Block)
+          .await
+          .map_err(store_error_diag)?;
+        for (raw_opt, &cand_idx) in fetched.into_iter().zip(cand_chunk) {
+          if raw_opt.is_some() {
+            hit_phys_map.insert(cand_li[cand_idx].0.clone(), leaf_meta.phys_table_id);
+          }
+        }
+      }
+      continue;
+    }
+
+    let Some(index) = fk_index_of(leaf_meta, &child_col_li) else {
+      unindexed_leaf_idx_li.push(leaf_idx);
+      continue;
+    };
+    let spec = compile_index_spec(leaf_meta, index)?;
+    if index.unique {
+      let mut idx_keys = Vec::with_capacity(remaining.len());
+      let mut idx_cand = Vec::with_capacity(remaining.len());
+      for cand_idx in remaining {
+        let mut index_row = Row::new();
+        let mut ok = true;
+        for (cid, val) in child_col_li.iter().zip(&cand_li[cand_idx].1) {
+          let coerced = match leaf_meta.column(*cid) {
+            Some(col) => match coerce_for_column(col, val.clone()) {
+              Ok(v) => v,
+              Err(_) => {
+                ok = false;
+                break;
+              }
+            },
+            None => val.clone(),
+          };
+          index_row = index_row.with_field(*cid, coerced);
+        }
+        if ok && let Ok(Some(entry)) = spec.entry(&index_row, &Handle::Int(0)) {
+          idx_keys.push(entry.key);
+          idx_cand.push(cand_idx);
+        }
+      }
+      for (keys_chunk, cand_chunk) in idx_keys.chunks(chunk_cap).zip(idx_cand.chunks(chunk_cap)) {
+        let idx_vals = txn.batch_get(keys_chunk).await.map_err(store_error_diag)?;
+        let mut row_keys = Vec::new();
+        let mut row_cand = Vec::new();
+        for ((idx_key, raw_opt), &cand_idx) in keys_chunk.iter().zip(idx_vals).zip(cand_chunk) {
+          let Some(value) = raw_opt else {
+            continue;
+          };
+          let decoded = spec
+            .decode(&IndexEntry {
+              key: idx_key.clone(),
+              value,
+            })
+            .map_err(error_diag)?;
+          row_keys.push(leaf_store.row_key(&decoded.handle));
+          row_cand.push(cand_idx);
+        }
+        if !row_keys.is_empty() {
+          let fetched = txn
+            .batch_get_for_update(&row_keys, LockStrength::KeyShare, LockWait::Block)
+            .await
+            .map_err(store_error_diag)?;
+          for (raw_opt, cand_idx) in fetched.into_iter().zip(row_cand) {
+            if raw_opt.is_some() {
+              hit_phys_map.insert(cand_li[cand_idx].0.clone(), leaf_meta.phys_table_id);
+            }
+          }
+        }
+      }
+    } else {
+      let mut range_li = Vec::with_capacity(remaining.len());
+      let mut range_cand = Vec::with_capacity(remaining.len());
+      for cand_idx in remaining {
+        if let Some(start) =
+          fk_index_probe_key(leaf_meta, &spec, &child_col_li, &cand_li[cand_idx].1)?
+          && let Some(stop) = prefix_end(&start)
+        {
+          range_li.push((start, stop));
+          range_cand.push(cand_idx);
+        }
+      }
+      for (range_chunk, cand_chunk) in range_li.chunks(chunk_cap).zip(range_cand.chunks(chunk_cap))
+      {
+        let page_li = txn
+          .scan_scoped_multi_page(
+            leaf_meta.phys_table_id,
+            range_chunk,
+            1,
+            super::scan::SCAN_PAGE_BYTE,
+          )
+          .await
+          .map_err(store_error_diag)?;
+        let mut row_keys = Vec::new();
+        let mut row_cand = Vec::new();
+        for ((pair_li, _), &cand_idx) in page_li.into_iter().zip(cand_chunk) {
+          let Some((key, value)) = pair_li.into_iter().next() else {
+            continue;
+          };
+          let decoded = spec
+            .decode(&IndexEntry { key, value })
+            .map_err(error_diag)?;
+          row_keys.push(leaf_store.row_key(&decoded.handle));
+          row_cand.push(cand_idx);
+        }
+        if !row_keys.is_empty() {
+          let fetched = txn
+            .batch_get_for_update(&row_keys, LockStrength::KeyShare, LockWait::Block)
+            .await
+            .map_err(store_error_diag)?;
+          for (raw_opt, cand_idx) in fetched.into_iter().zip(row_cand) {
+            if raw_opt.is_some() {
+              hit_phys_map.insert(cand_li[cand_idx].0.clone(), leaf_meta.phys_table_id);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  Ok(FkLeafBatchOutcome {
+    hit_phys_map,
+    unindexed_leaf_idx_li,
+  })
+}
+
 /// Batch-probes and `KEY SHARE`-locks distinct uncached parent keys across
 /// `row_li`, populating the transaction-scoped `FkRefCache` on positive hits.
 ///
@@ -56,7 +256,7 @@ pub(in super::super) async fn prefetch_fk_batch<B: KvStore + Clone + 'static>(
       continue;
     }
 
-    let mut cand_li: Vec<(FkCacheKey, Vec<OwnedDatum>)> = Vec::new();
+    let mut cand_li: Vec<EncodedFkCand> = Vec::new();
     let mut seen: HashSet<Vec<u8>> = HashSet::default();
     {
       let ref_cache = bridge.fk_ref_cache.borrow();
@@ -75,154 +275,36 @@ pub(in super::super) async fn prefetch_fk_batch<B: KvStore + Clone + 'static>(
         let key = FkCacheKey {
           parent_table_id: resolved.ref_meta.table_id,
           ref_col_li: resolved.ref_col_li.clone(),
-          encoded_val,
+          encoded_val: encoded_val.clone(),
         };
-        if ref_cache.contains(&key) {
-          continue;
+        if !ref_cache.contains(&key) {
+          cand_li.push((encoded_val, fk_val_li));
         }
-        cand_li.push((key, fk_val_li));
       }
     }
     if cand_li.is_empty() {
       continue;
     }
 
-    // Strategy 1: All leaf stores use primary-key point lookups -> 1 batch_get_for_update RPC.
-    let all_pk_leaves = resolved.leaf_li.iter().all(|(_, leaf_meta, _)| {
-      let child_col_li =
-        image::child_projection(&resolved.ref_meta, leaf_meta, &resolved.ref_col_li);
-      pk_col_li(leaf_meta)
-        .is_some_and(|pk| child_col_li.len() == pk.len() && same_col_set(&child_col_li, pk))
-    });
-    if all_pk_leaves {
-      let mut probe_keys = Vec::with_capacity(cand_li.len() * resolved.leaf_li.len());
-      let mut probe_meta: Vec<(usize, i64)> =
-        Vec::with_capacity(cand_li.len() * resolved.leaf_li.len());
-      for (cand_idx, (_, fk_val_li)) in cand_li.iter().enumerate() {
-        for (_, leaf_meta, leaf_store) in &resolved.leaf_li {
-          let child_col_li =
-            image::child_projection(&resolved.ref_meta, leaf_meta, &resolved.ref_col_li);
-          let mut paired = Vec::with_capacity(child_col_li.len());
-          let mut ok = true;
-          for (cid, val) in child_col_li.iter().zip(fk_val_li) {
-            let coerced = match leaf_meta.column(*cid) {
-              Some(col) => match coerce_for_column(col, val.clone()) {
-                Ok(v) => v,
-                Err(_) => {
-                  ok = false;
-                  break;
-                }
-              },
-              None => val.clone(),
-            };
-            paired.push((*cid, coerced));
-          }
-          if !ok {
-            continue;
-          }
-          if let Some(handle) = encode_pk_handle(leaf_meta, &paired) {
-            probe_keys.push(leaf_store.row_key(&handle));
-            probe_meta.push((cand_idx, leaf_meta.phys_table_id));
-          }
-        }
-      }
-      if !probe_keys.is_empty() {
-        let fetched = txn
-          .batch_get_for_update(&probe_keys, LockStrength::KeyShare, LockWait::Block)
-          .await
-          .map_err(store_error_diag)?;
-        let mut ref_cache = bridge.fk_ref_cache.borrow_mut();
-        for (raw_opt, (cand_idx, phys_id)) in fetched.into_iter().zip(probe_meta) {
-          if raw_opt.is_some() {
-            ref_cache.insert(cand_li[cand_idx].0.clone(), phys_id);
-          }
-        }
-      }
-      continue;
-    }
-
-    // Strategy 2: All leaf stores have a public non-partial UNIQUE B-tree index ->
-    // 1 batch_get on index keys + 1 batch_get_for_update on base row keys.
-    type LeafIndexSpec = (usize, IndexSpec, Vec<ColId>);
-    let mut leaf_specs: Vec<LeafIndexSpec> = Vec::with_capacity(resolved.leaf_li.len());
-    let mut all_unique_idx = true;
-    for (leaf_idx, (_, leaf_meta, _)) in resolved.leaf_li.iter().enumerate() {
-      let child_col_li =
-        image::child_projection(&resolved.ref_meta, leaf_meta, &resolved.ref_col_li);
-      let Some(index) = fk_index_of(leaf_meta, &child_col_li) else {
-        all_unique_idx = false;
-        break;
-      };
-      if !index.unique {
-        all_unique_idx = false;
-        break;
-      }
-      let spec = compile_index_spec(leaf_meta, index)?;
-      leaf_specs.push((leaf_idx, spec, child_col_li));
-    }
-    if all_unique_idx {
-      let mut idx_keys = Vec::with_capacity(cand_li.len() * leaf_specs.len());
-      let mut idx_meta: Vec<(usize, usize)> = Vec::with_capacity(cand_li.len() * leaf_specs.len());
-      for (cand_idx, (_, fk_val_li)) in cand_li.iter().enumerate() {
-        for (spec_idx, (leaf_idx, spec, child_col_li)) in leaf_specs.iter().enumerate() {
-          let (_, leaf_meta, _) = &resolved.leaf_li[*leaf_idx];
-          let mut index_row = Row::new();
-          let mut ok = true;
-          for (cid, val) in child_col_li.iter().zip(fk_val_li) {
-            let coerced = match leaf_meta.column(*cid) {
-              Some(col) => match coerce_for_column(col, val.clone()) {
-                Ok(v) => v,
-                Err(_) => {
-                  ok = false;
-                  break;
-                }
-              },
-              None => val.clone(),
-            };
-            index_row = index_row.with_field(*cid, coerced);
-          }
-          if !ok {
-            continue;
-          }
-          if let Ok(Some(entry)) = spec.entry(&index_row, &Handle::Int(0)) {
-            idx_keys.push(entry.key);
-            idx_meta.push((cand_idx, spec_idx));
-          }
-        }
-      }
-      if !idx_keys.is_empty() {
-        let idx_vals = txn.batch_get(&idx_keys).await.map_err(store_error_diag)?;
-        let mut row_keys = Vec::new();
-        let mut row_meta: Vec<(usize, i64)> = Vec::new();
-        for ((idx_key, raw_opt), (cand_idx, spec_idx)) in
-          idx_keys.into_iter().zip(idx_vals).zip(idx_meta)
-        {
-          let Some(value) = raw_opt else {
-            continue;
-          };
-          let (leaf_idx, spec, _) = &leaf_specs[spec_idx];
-          let decoded = spec
-            .decode(&IndexEntry {
-              key: idx_key,
-              value,
-            })
-            .map_err(error_diag)?;
-          let (_, leaf_meta, leaf_store) = &resolved.leaf_li[*leaf_idx];
-          row_keys.push(leaf_store.row_key(&decoded.handle));
-          row_meta.push((cand_idx, leaf_meta.phys_table_id));
-        }
-        if !row_keys.is_empty() {
-          let fetched = txn
-            .batch_get_for_update(&row_keys, LockStrength::KeyShare, LockWait::Block)
-            .await
-            .map_err(store_error_diag)?;
-          let mut ref_cache = bridge.fk_ref_cache.borrow_mut();
-          for (raw_opt, (cand_idx, phys_id)) in fetched.into_iter().zip(row_meta) {
-            if raw_opt.is_some() {
-              ref_cache.insert(cand_li[cand_idx].0.clone(), phys_id);
-            }
-          }
-        }
+    let outcome = batch_probe_fk_leaves(
+      &resolved.ref_meta,
+      &resolved.ref_col_li,
+      &resolved.leaf_li,
+      &cand_li,
+      txn,
+    )
+    .await?;
+    if !outcome.hit_phys_map.is_empty() {
+      let mut ref_cache = bridge.fk_ref_cache.borrow_mut();
+      for (encoded_val, phys_id) in outcome.hit_phys_map {
+        ref_cache.insert(
+          FkCacheKey {
+            parent_table_id: resolved.ref_meta.table_id,
+            ref_col_li: resolved.ref_col_li.clone(),
+            encoded_val,
+          },
+          phys_id,
+        );
       }
     }
   }
@@ -398,20 +480,17 @@ pub(in super::super) async fn ref_match<B: KvStore + Clone + 'static>(
     }
     return Ok(None);
   }
-  let existing = super::scan::scan_table_all(txn, store, &child_col_li).await?;
-  for (raw_key, ref_row) in existing {
-    let matched = child_col_li.iter().zip(fk_val_li).all(|(cid, expected)| {
-      let actual = col_value(&ref_row, *cid);
-      cmp_datum(&actual, expected) == Ordering::Equal
-    });
-    if matched {
-      let handle = store
-        .decode_row_handle(&raw_key)
-        .map_err(store_error_diag)?;
+  let mut cursor = super::scan::TablePageCursor::new();
+  while let Some(page) = cursor.next_page(txn, store, &child_col_li).await? {
+    for (handle, val_li) in page {
       if exclude_handle == Some(&handle) {
         continue;
       }
-      if lock_exists(txn, store, &handle).await? {
+      let matched = val_li
+        .iter()
+        .zip(fk_val_li)
+        .all(|(actual, expected)| cmp_datum(actual, expected) == Ordering::Equal);
+      if matched && lock_exists(txn, store, &handle).await? {
         return Ok(Some(child_meta.phys_table_id));
       }
     }

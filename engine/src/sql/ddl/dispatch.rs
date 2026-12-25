@@ -450,7 +450,7 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
         // `LANGUAGE sql` bodies are stored for session execution; `LANGUAGE C`
         // binds native V1 `.so` symbols; PL/pgSQL falls through.
         CreateObject::Function(def) => {
-          pinned(|| exec_create_function(&ctx, def, plugin_txn)).await?
+          pinned(|| exec_create_function(&ctx, def, txn.as_ref(), plugin_txn)).await?
         }
         CreateObject::Extension(def) => {
           Box::pin(exec_create_extension(ExtCreateReq {
@@ -582,7 +582,7 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
           pinned(|| exec_drop_owned(engine, auth, arena, drop, budget)).await?;
           return Ok(Some(String::from("DROP OWNED")));
         } else {
-          exec_drop(&ctx, drop, plugin_txn).await?;
+          exec_drop(&ctx, drop, txn.as_ref(), plugin_txn).await?;
         }
         let tag = match drop.kind {
           DropKind::Org => "DROP ORG",

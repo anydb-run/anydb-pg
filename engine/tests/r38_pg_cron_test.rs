@@ -2,7 +2,11 @@
 //! `cron.schedule`, `cron.schedule_in_database`, `cron.unschedule`, `cron.job`,
 //! `cron.job_run_details`, `worker:///path` syntax, expression validation, and tenant isolation.
 
-use std::{error, rc::Rc};
+use std::{
+  error,
+  rc::Rc,
+  time::{Duration, Instant},
+};
 
 use anydb_base::{TimeoutBudget, TimeoutCeiling};
 use anydb_pg_engine::{
@@ -10,6 +14,7 @@ use anydb_pg_engine::{
   auth::auth_lookup,
   sql::cron::{StoredCronRun, record_cron_run},
 };
+use anydb_pg_err::{SQLSTATE_LOCK_NOT_AVAILABLE, SQLSTATE_QUERY_CANCELED};
 use hio::MockRuntime;
 
 #[path = "support/simple.rs"]
@@ -139,13 +144,16 @@ fn pg_cron_schedule_unschedule_views_and_tenant_isolation() -> TestResult {
     .map_err(|d| d.message.to_string())?;
     let runs_a = exec(
       &mut sess_a,
-      "SELECT jobid, runid, status, return_message FROM cron.job_run_details",
+      "SELECT jobid, runid, status, return_message, start_time, end_time FROM cron.job_run_details",
     )
     .await?;
     assert_eq!(runs_a.row_li.len(), 1);
     assert_eq!(cell(&runs_a, 0, 0).parse::<u64>()?, job_id_2);
+    assert_eq!(cell(&runs_a, 0, 1).parse::<i64>()?, 1_700_000_000);
     assert_eq!(cell(&runs_a, 0, 2), "succeeded");
     assert_eq!(cell(&runs_a, 0, 3), "ok");
+    assert_eq!(cell(&runs_a, 0, 4).parse::<i64>()?, 1_700_000_000_000_000);
+    assert_eq!(cell(&runs_a, 0, 5).parse::<i64>()?, 1_700_000_001_000_000);
     let runs_b = exec(&mut sess_b, "SELECT jobid FROM cron.job_run_details").await?;
     assert!(runs_b.row_li.is_empty());
 
@@ -217,6 +225,136 @@ fn rel_cron_store_over_1024_jobs_list_and_unschedule_parity() -> TestResult {
     assert_eq!(cell(&removed, 0, 0), "t");
     let after_jobs = exec(&mut sess, "SELECT count(*) FROM cron.job").await?;
     assert_eq!(cell(&after_jobs, 0, 0), "1050");
+
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn pg_cron_record_run_respects_budget_and_state_machine() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (org, db, role) = engine
+      .seed(
+        "cron_run_org",
+        "cron_run_db",
+        "alice",
+        TimeoutCeiling::default(),
+      )
+      .await?;
+    let kv = engine.kv_backend();
+    let org_id = org.tenant_id;
+    let mut sess = EmbedSqlSession::new(
+      Rc::clone(&engine),
+      auth_lookup(org, db, role).identity.clone(),
+    );
+    let sched = exec(
+      &mut sess,
+      "SELECT cron.schedule('state_job', '*/5 * * * *', 'SELECT 1')",
+    )
+    .await?;
+    let job_id: u64 = cell(&sched, 0, 0).parse()?;
+
+    let expired = TimeoutBudget::new(Some(Instant::now() - Duration::from_secs(1)), None, None);
+    let err = record_cron_run(
+      kv.clone(),
+      &StoredCronRun {
+        job_id,
+        run_id: 1,
+        tenant_id: org_id,
+        job_pid: 10,
+        db_name: String::from("cron_run_db"),
+        username: String::from("alice"),
+        command: String::from("SELECT 1"),
+        status: String::from("succeeded"),
+        return_message: None,
+        start_time: 1_700_000_100,
+        end_time: 1_700_000_105,
+      },
+      expired,
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(err.code, SQLSTATE_QUERY_CANCELED);
+    let empty_runs = exec(&mut sess, "SELECT jobid FROM cron.job_run_details").await?;
+    assert!(empty_runs.row_li.is_empty());
+
+    // Start a running lease using microsecond timestamps.
+    record_cron_run(
+      kv.clone(),
+      &StoredCronRun {
+        job_id,
+        run_id: 1_700_000_200,
+        tenant_id: org_id,
+        job_pid: 11,
+        db_name: String::from("cron_run_db"),
+        username: String::from("alice"),
+        command: String::from("SELECT 1"),
+        status: String::from("running"),
+        return_message: None,
+        start_time: 1_700_000_200_000_000,
+        end_time: 0,
+      },
+      TimeoutBudget::empty(),
+    )
+    .await
+    .map_err(|d| d.message.to_string())?;
+
+    // A competing running write at the same fire_sec must not overwrite the active lease.
+    let conflict = record_cron_run(
+      kv.clone(),
+      &StoredCronRun {
+        job_id,
+        run_id: 1_700_000_200,
+        tenant_id: org_id,
+        job_pid: 12,
+        db_name: String::from("cron_run_db"),
+        username: String::from("alice"),
+        command: String::from("SELECT 1"),
+        status: String::from("running"),
+        return_message: None,
+        start_time: 1_700_000_200_000_000,
+        end_time: 0,
+      },
+      TimeoutBudget::empty(),
+    )
+    .await
+    .unwrap_err();
+    assert_eq!(conflict.code, SQLSTATE_LOCK_NOT_AVAILABLE);
+
+    // Completing the active run transitions cleanly to succeeded with microsecond end_time.
+    record_cron_run(
+      kv,
+      &StoredCronRun {
+        job_id,
+        run_id: 1_700_000_200,
+        tenant_id: org_id,
+        job_pid: 11,
+        db_name: String::from("cron_run_db"),
+        username: String::from("alice"),
+        command: String::from("SELECT 1"),
+        status: String::from("succeeded"),
+        return_message: Some(String::from("done")),
+        start_time: 1_700_000_200_000_000,
+        end_time: 1_700_000_203_000_000,
+      },
+      TimeoutBudget::empty(),
+    )
+    .await
+    .map_err(|d| d.message.to_string())?;
+
+    let details = exec(
+      &mut sess,
+      "SELECT status, return_message, start_time, end_time FROM cron.job_run_details",
+    )
+    .await?;
+    assert_eq!(details.row_li.len(), 1);
+    assert_eq!(cell(&details, 0, 0), "succeeded");
+    assert_eq!(cell(&details, 0, 1), "done");
+    assert_eq!(cell(&details, 0, 2).parse::<i64>()?, 1_700_000_200_000_000);
+    assert_eq!(cell(&details, 0, 3).parse::<i64>()?, 1_700_000_203_000_000);
 
     Ok::<(), Box<dyn error::Error>>(())
   })?;

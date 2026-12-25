@@ -14,7 +14,8 @@ use anydb_pg_engine::{
 };
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 use anydb_pg_repl::{
-  InboundColumn, InboundRelation, InboundSink, TRUNCATE_CASCADE, TRUNCATE_RESTART_IDENTITY,
+  Error as ReplError, InboundColumn, InboundRelation, InboundSink, TRUNCATE_CASCADE,
+  TRUNCATE_RESTART_IDENTITY,
 };
 use anydb_spi_tenant::SessionIdentity;
 use hio::MockRuntime;
@@ -151,20 +152,41 @@ fn missing_relation_table_and_unsupported_options_fail_without_advancing_lsn() -
 
     // Unknown relation id is a protocol error.
     sink.begin(1).await?;
-    assert!(sink.truncate(&[1299], 0).await.is_err());
+    let err = sink
+      .truncate(&[1299], 0)
+      .await
+      .expect_err("unknown relation id must fail");
+    assert!(
+      matches!(err, ReplError::Protocol(_)),
+      "expected Protocol for unknown relation, got {err:?}"
+    );
     sink.abort().await?;
     assert_eq!(load_lsn(&fx).await?, None);
 
     // Missing target table fails and leaves the existing table intact.
     sink.begin(1).await?;
-    assert!(sink.truncate(&[1203], 0).await.is_err());
+    let err = sink
+      .truncate(&[1203], 0)
+      .await
+      .expect_err("missing target table must fail");
+    assert!(
+      matches!(err, ReplError::Protocol(_)),
+      "expected Protocol for missing table, got {err:?}"
+    );
     sink.abort().await?;
     assert_eq!(count(&mut fx, "a").await?, "1");
     assert_eq!(load_lsn(&fx).await?, None);
 
     // One missing table in a multi-table TRUNCATE rolls back the earlier one.
     sink.begin(1).await?;
-    assert!(sink.truncate(&[1202, 1203], 0).await.is_err());
+    let err = sink
+      .truncate(&[1202, 1203], 0)
+      .await
+      .expect_err("missing table in multi-table TRUNCATE must fail");
+    assert!(
+      matches!(err, ReplError::Protocol(_)),
+      "expected Protocol for partial missing table, got {err:?}"
+    );
     sink.abort().await?;
     assert_eq!(count(&mut fx, "a").await?, "1");
     assert_eq!(load_lsn(&fx).await?, None);
@@ -173,7 +195,14 @@ fn missing_relation_table_and_unsupported_options_fail_without_advancing_lsn() -
     let _ = rel_unknown;
     for opt in [TRUNCATE_RESTART_IDENTITY, TRUNCATE_CASCADE] {
       sink.begin(1).await?;
-      assert!(sink.truncate(&[1202], opt).await.is_err());
+      let err = sink
+        .truncate(&[1202], opt)
+        .await
+        .expect_err("unsupported TRUNCATE option must fail");
+      assert!(
+        matches!(err, ReplError::Unsupported(_)),
+        "expected Unsupported for opt={opt}, got {err:?}"
+      );
       sink.abort().await?;
       assert_eq!(count(&mut fx, "a").await?, "1");
       assert_eq!(load_lsn(&fx).await?, None);

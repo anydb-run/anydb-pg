@@ -11,7 +11,6 @@ use anydb_plan::RoleContext;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::{CapMask, SessionIdentity};
 use anydb_trigger::DEFAULT_MAX_STACK_DEPTH;
-use ihash::{HashMap, HashMapExt};
 
 use super::{
   EmbedRoutineHost, EmbedRowEval, RowEvalHost, SqlOutcome,
@@ -115,8 +114,8 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
       after_trigger: Rc::clone(&self.after_trigger),
       plugin_txn: Rc::clone(&self.plugin_txn),
       index_overlay: Rc::clone(&self.index_overlay),
-      plan_cache: Rc::new(RefCell::new(HashMap::new())),
-      plan_li: Rc::new(RefCell::new(Vec::new())),
+      plan_cache: Rc::new(RefCell::new(None)),
+      next_plan_id: Rc::clone(&self.next_plan_id),
       row_eval: Rc::new(RefCell::new(row_eval)),
       trampoline: self.trampoline.clone(),
       call_depth: Rc::clone(&self.call_depth),
@@ -135,6 +134,44 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
       depth: Rc::clone(&self.call_depth),
       prev,
     })
+  }
+
+  /// Checks whether `sql` syntactically targets a known PL/pgSQL or SQL routine candidate.
+  pub(in crate::pl_host) fn is_nested_routine_candidate(&self, sql: &str) -> bool {
+    let Some((name, _, arg_spec_li)) = parse_routine_call_ast(sql, false) else {
+      return false;
+    };
+    let (org_id, db_id, principal_name) = {
+      let auth = self.auth.borrow();
+      (
+        OrgId::new(auth.tenant_id.get()),
+        DatabaseId::new(auth.db_id.get()),
+        auth.principal_name.as_ref().to_owned(),
+      )
+    };
+    let search_path: Vec<String> = {
+      let guc_map = self.guc.borrow();
+      effective_search_path(Some(&*guc_map))
+        .into_iter()
+        .map(|entry| {
+          if entry == "$user" {
+            principal_name.clone()
+          } else {
+            entry
+          }
+        })
+        .collect()
+    };
+    !self
+      .engine
+      .tier2
+      .pl_call_candidate_li(org_id, db_id, &name, &search_path, arg_spec_li.len())
+      .is_empty()
+      || !self
+        .engine
+        .tier2
+        .sql_call_candidate_li(org_id, db_id, &name, &search_path, arg_spec_li.len())
+        .is_empty()
   }
 
   /// Evaluates one nested routine argument expression under the caller host.

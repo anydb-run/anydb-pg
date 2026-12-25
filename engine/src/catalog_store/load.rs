@@ -4,9 +4,14 @@ use std::time::Instant;
 
 use anydb_base::{DatabaseId, OrgId, SchemaId, TableId, TimeoutBudget, Tso};
 use anydb_catalog::{
-  Catalog, MetaKind, MetaObject, TableMeta, hlc_to_tso_u64, obj_key, schema_key, tso_to_hlc_u64,
+  Catalog, Error as CatalogError, MetaKind, MetaObject, TableMeta, meta_object_schema_prefix,
+  obj_key, schema_key,
 };
-use anydb_spi_kv::{KvStore, KvTxn};
+use anydb_spi_kv::{KeyRange, KvStore, KvTxn};
+use anydb_spi_type::DeadlineMs;
+use hio::try_join;
+use ihash::HashMap;
+use ordkey::prefix_end;
 
 use super::{
   DecodedPolicy, DecodedTrigger, LoadedAclState, LoadedDb, LoadedPolicy, LoadedSchema, LoadedTable,
@@ -19,7 +24,63 @@ use super::{
   },
   ext_codec::{DecodedExtPayload, decode_ext_payload},
 };
-use crate::{Result, sql::EmbedTable};
+use crate::{
+  Result,
+  engine::ObjAclKind,
+  plugin_host::{PersistedCFunc, PersistedExtension},
+  sql::EmbedTable,
+};
+
+struct ExtLoadOut<'a> {
+  allow_code: bool,
+  acl: &'a mut LoadedAclState,
+  extension_li: &'a mut Vec<(SchemaId, u64, PersistedExtension)>,
+  c_func_li: &'a mut Vec<(SchemaId, u64, PersistedCFunc)>,
+  routine_li: &'a mut Vec<super::LoadedRoutine>,
+}
+
+fn push_extension_row(
+  obj: &MetaObject,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  out: &mut ExtLoadOut<'_>,
+) -> Result<()> {
+  match decode_ext_payload(obj)? {
+    DecodedExtPayload::Extension(ext) if out.allow_code => {
+      out.extension_li.push((obj.schema_id, obj.object_id, ext));
+    }
+    DecodedExtPayload::CFunc(cf) if out.allow_code => {
+      out.c_func_li.push((obj.schema_id, obj.object_id, cf));
+    }
+    DecodedExtPayload::Routine { src, owner_role_id } if out.allow_code => {
+      out
+        .routine_li
+        .push((obj.schema_id, obj.object_id, src, owner_role_id));
+    }
+    DecodedExtPayload::Extension(_)
+    | DecodedExtPayload::CFunc(_)
+    | DecodedExtPayload::Routine { .. } => {}
+    DecodedExtPayload::TableAcl(entry) => {
+      out.acl.table_acl_li.push((org_id, db_id, entry));
+    }
+    DecodedExtPayload::ObjAcl(entry) => {
+      out.acl.obj_acl_li.push((org_id, db_id, entry));
+    }
+    DecodedExtPayload::ObjOwner(entry) => {
+      out.acl.obj_owner_li.push((org_id, db_id, entry));
+    }
+    DecodedExtPayload::DefaultAcl(entry) => {
+      out.acl.default_acl_li.push((org_id, db_id, entry));
+    }
+    DecodedExtPayload::RoleDefaultRole(entry) => {
+      out.acl.role_default_li.push((org_id, entry));
+    }
+    DecodedExtPayload::DbAclStrict => {
+      out.acl.strict_db_li.push((org_id, db_id));
+    }
+  }
+  Ok(())
+}
 
 /// Loads exactly one database and every object it owns.
 ///
@@ -59,17 +120,63 @@ pub(crate) async fn load_database<B: KvStore + Clone + 'static>(
     acl: LoadedAclState::default(),
   };
 
-  for obj in catalog
-    .list_schema_li_at(org_id, db_id, read_ts, budget)
-    .await?
-  {
+  // Run independent metadata scans at the shared snapshot in two bounded waves.
+  let (((schema_rows, table_rows), view_rows), ((seq_rows, enum_rows), policy_rows)) = try_join(
+    try_join(
+      try_join(
+        catalog.list_schema_li_at(org_id, db_id, read_ts, budget),
+        catalog.list_table_with_ext_li_at(org_id, db_id, read_ts, budget),
+      ),
+      catalog.list_meta_object_db_li_at(MetaKind::View, org_id, db_id, read_ts, budget),
+    ),
+    try_join(
+      try_join(
+        catalog.list_meta_object_db_li_at(MetaKind::Sequence, org_id, db_id, read_ts, budget),
+        catalog.list_meta_object_db_li_at(MetaKind::Enum, org_id, db_id, read_ts, budget),
+      ),
+      catalog.list_meta_object_db_li_at(MetaKind::Policy, org_id, db_id, read_ts, budget),
+    ),
+  )
+  .await?;
+  let (((trigger_rows, pub_rows), sub_rows), (ext_rows, org_acl)) = try_join(
+    async {
+      Ok::<_, crate::Error>(
+        try_join(
+          try_join(
+            catalog.list_meta_object_db_li_at(MetaKind::Trigger, org_id, db_id, read_ts, budget),
+            catalog.list_meta_object_db_li_at(
+              MetaKind::Publication,
+              org_id,
+              db_id,
+              read_ts,
+              budget,
+            ),
+          ),
+          catalog.list_meta_object_db_li_at(MetaKind::Subscription, org_id, db_id, read_ts, budget),
+        )
+        .await?,
+      )
+    },
+    try_join(
+      async {
+        Ok(
+          catalog
+            .list_meta_object_db_li_at(MetaKind::Extension, org_id, db_id, read_ts, budget)
+            .await?,
+        )
+      },
+      load_org_acl_li_at(catalog, org_id, read_ts, budget),
+    ),
+  )
+  .await?;
+
+  loaded.schema_li.reserve(schema_rows.len());
+  for obj in schema_rows {
     loaded.schema_li.push(decode_schema_meta(&obj)?);
   }
   let table_start = loaded.table_li.len();
-  for (meta, ext_li, catalog_epoch) in catalog
-    .list_table_with_ext_li_at(org_id, db_id, read_ts, budget)
-    .await?
-  {
+  loaded.table_li.reserve(table_rows.len());
+  for (meta, ext_li, catalog_epoch) in table_rows {
     loaded.catalog_epoch = loaded.catalog_epoch.max(catalog_epoch);
     let DecodedTableExt {
       identity_col,
@@ -96,39 +203,34 @@ pub(crate) async fn load_database<B: KvStore + Clone + 'static>(
       },
     ));
   }
-  for obj in catalog
-    .list_meta_object_db_li_at(MetaKind::View, org_id, db_id, read_ts, budget)
-    .await?
-  {
+  // Index freshly loaded tables once so policy attachment runs in O(T + P).
+  let mut table_idx_map: HashMap<TableId, usize> = HashMap::default();
+  table_idx_map.reserve(loaded.table_li.len().saturating_sub(table_start));
+  for (offset, (_, tbl)) in loaded.table_li[table_start..].iter().enumerate() {
+    table_idx_map
+      .entry(tbl.meta.table_id)
+      .or_insert(table_start + offset);
+  }
+
+  for obj in view_rows {
     loaded.view_li.push(decode_view_entry(&obj)?);
   }
-  for obj in catalog
-    .list_meta_object_db_li_at(MetaKind::Sequence, org_id, db_id, read_ts, budget)
-    .await?
-  {
+  for obj in seq_rows {
     loaded.sequence_li.push(decode_seq_entry(&obj)?);
   }
-  for obj in catalog
-    .list_meta_object_db_li_at(MetaKind::Enum, org_id, db_id, read_ts, budget)
-    .await?
-  {
+  for obj in enum_rows {
     loaded.enum_li.push(decode_enum_meta(&obj)?);
   }
-  for obj in catalog
-    .list_meta_object_db_li_at(MetaKind::Policy, org_id, db_id, read_ts, budget)
-    .await?
-  {
+  loaded.policy_li.reserve(policy_rows.len());
+  for obj in policy_rows {
     let DecodedPolicy {
       policy_meta,
       rls_policy,
     } = decode_policy(&obj)?;
     let lower_name = policy_meta.name.as_str().to_ascii_lowercase();
     let table_id = policy_meta.table_id;
-    if let Some((_, tbl)) = loaded.table_li[table_start..]
-      .iter_mut()
-      .find(|(_, tbl)| tbl.meta.table_id == table_id)
-    {
-      tbl.policy_li.push(policy_meta.clone());
+    if let Some(&slot) = table_idx_map.get(&table_id) {
+      loaded.table_li[slot].1.policy_li.push(policy_meta.clone());
     }
     loaded.policy_li.push(LoadedPolicy {
       object_id: obj.object_id,
@@ -138,10 +240,7 @@ pub(crate) async fn load_database<B: KvStore + Clone + 'static>(
       rls_policy,
     });
   }
-  for obj in catalog
-    .list_meta_object_db_li_at(MetaKind::Trigger, org_id, db_id, read_ts, budget)
-    .await?
-  {
+  for obj in trigger_rows {
     let DecodedTrigger { table_id, meta } = decode_trigger(&obj)?;
     loaded.trigger_li.push(LoadedTrigger {
       object_id: obj.object_id,
@@ -149,57 +248,25 @@ pub(crate) async fn load_database<B: KvStore + Clone + 'static>(
       meta,
     });
   }
-  for obj in catalog
-    .list_meta_object_db_li_at(MetaKind::Publication, org_id, db_id, read_ts, budget)
-    .await?
-  {
+  for obj in pub_rows {
     loaded.pub_li.push(decode_publication_entry(&obj)?);
   }
-  for obj in catalog
-    .list_meta_object_db_li_at(MetaKind::Subscription, org_id, db_id, read_ts, budget)
-    .await?
-  {
+  for obj in sub_rows {
     loaded.sub_li.push(decode_subscription_entry(&obj)?);
   }
-  for obj in catalog
-    .list_meta_object_db_li_at(MetaKind::Extension, org_id, db_id, read_ts, budget)
-    .await?
   {
-    match decode_ext_payload(&obj)? {
-      DecodedExtPayload::Extension(ext) => {
-        loaded
-          .extension_li
-          .push((obj.schema_id, obj.object_id, ext));
-      }
-      DecodedExtPayload::CFunc(cf) => {
-        loaded.c_func_li.push((obj.schema_id, obj.object_id, cf));
-      }
-      DecodedExtPayload::Routine { src, owner_role_id } => {
-        loaded
-          .routine_li
-          .push((obj.schema_id, obj.object_id, src, owner_role_id));
-      }
-      DecodedExtPayload::TableAcl(entry) => {
-        loaded.acl.table_acl_li.push((org_id, db_id, entry));
-      }
-      DecodedExtPayload::ObjAcl(entry) => {
-        loaded.acl.obj_acl_li.push((org_id, db_id, entry));
-      }
-      DecodedExtPayload::ObjOwner(entry) => {
-        loaded.acl.obj_owner_li.push((org_id, db_id, entry));
-      }
-      DecodedExtPayload::DefaultAcl(entry) => {
-        loaded.acl.default_acl_li.push((org_id, db_id, entry));
-      }
-      DecodedExtPayload::RoleDefaultRole(entry) => {
-        loaded.acl.role_default_li.push((org_id, entry));
-      }
-      DecodedExtPayload::DbAclStrict => {
-        loaded.acl.strict_db_li.push((org_id, db_id));
-      }
+    let mut ext_out = ExtLoadOut {
+      allow_code: true,
+      acl: &mut loaded.acl,
+      extension_li: &mut loaded.extension_li,
+      c_func_li: &mut loaded.c_func_li,
+      routine_li: &mut loaded.routine_li,
+    };
+    for obj in ext_rows {
+      push_extension_row(&obj, org_id, db_id, &mut ext_out)?;
     }
   }
-  let (role_default_li, db_acl_li) = load_org_acl_li_at(catalog, org_id, read_ts, budget).await?;
+  let (role_default_li, db_acl_li) = org_acl;
   for entry in role_default_li {
     loaded.acl.role_default_li.push((org_id, entry));
   }
@@ -220,10 +287,10 @@ pub(crate) async fn load_table_point_li<B: KvStore + Clone + 'static>(
   req_li: &[(SchemaId, TableId)],
   budget: TimeoutBudget,
 ) -> Result<Vec<Option<LoadedTable>>> {
-  let backend = catalog.backend();
+  if req_li.is_empty() {
+    return Ok(Vec::new());
+  }
   let deadline = budget.effective_deadline_ms(Instant::now())?;
-  let txn = backend.begin(deadline).await?;
-  let ts = txn.start_ts();
   let key_li: Vec<Vec<u8>> = req_li
     .iter()
     .map(|(schema_id, table_id)| {
@@ -231,11 +298,11 @@ pub(crate) async fn load_table_point_li<B: KvStore + Clone + 'static>(
     })
     .collect();
   let key_refs: Vec<&[u8]> = key_li.iter().map(Vec::as_slice).collect();
-  let raw_li = txn.batch_get(&key_refs, deadline).await;
-  let _ = txn.rollback().await;
-  let raw_li = raw_li?;
+  let raw_li = catalog
+    .backend()
+    .batch_get(&key_refs, None, deadline)
+    .await?;
   let mut out = Vec::with_capacity(raw_li.len());
-  let _ = ts;
   for raw in raw_li {
     let Some(raw) = raw else {
       out.push(None);
@@ -259,19 +326,32 @@ pub(crate) async fn load_table_point_li<B: KvStore + Clone + 'static>(
   Ok(out)
 }
 
-/// Reads one logical catalog row at an existing snapshot.
-async fn get_raw_at<B: KvStore + Clone + 'static>(
-  catalog: &Catalog<B>,
+async fn txn_get_meta<T: KvTxn>(
+  txn: &T,
   key: &[u8],
-  ts: u64,
-  budget: TimeoutBudget,
+  deadline: Option<DeadlineMs>,
 ) -> Result<Option<Vec<u8>>> {
-  let deadline = budget.effective_deadline_ms(Instant::now())?;
-  let mut raw_li = catalog
-    .backend()
-    .batch_get(&[key], Some(tso_to_hlc_u64(ts)), deadline)
+  Ok(txn.get(key, deadline).await?)
+}
+
+async fn scan_txn_meta<T: KvTxn>(
+  txn: &T,
+  kind: MetaKind,
+  scope: (OrgId, DatabaseId, SchemaId),
+  deadline: Option<DeadlineMs>,
+) -> Result<Vec<MetaObject>> {
+  let (org_id, db_id, schema_id) = scope;
+  let begin =
+    meta_object_schema_prefix(kind.table_id(), org_id.get(), db_id.get(), schema_id.get());
+  let end = prefix_end(&begin).ok_or(CatalogError::CorruptKey)?;
+  let pair_li = txn
+    .scan(&KeyRange::forward(begin, end, usize::MAX), deadline)
     .await?;
-  Ok(raw_li.pop().flatten())
+  let mut out = Vec::with_capacity(pair_li.len());
+  for pair in pair_li {
+    out.push(MetaObject::decode(&pair.val)?);
+  }
+  Ok(out)
 }
 
 /// Loads one schema row and every non-table object it owns.
@@ -288,9 +368,6 @@ pub(crate) async fn load_schema_point<B: KvStore + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> Result<LoadedSchema> {
   let deadline = budget.effective_deadline_ms(Instant::now())?;
-  let txn = catalog.backend().begin(deadline).await?;
-  let read_ts = Tso::new(hlc_to_tso_u64(txn.start_ts())?);
-  let _ = txn.rollback().await;
   let mut loaded = LoadedSchema {
     schema: None,
     view_li: Vec::new(),
@@ -306,91 +383,98 @@ pub(crate) async fn load_schema_point<B: KvStore + Clone + 'static>(
     acl: LoadedAclState::default(),
   };
   if db_id.get() == 0 && schema_id.get() == 0 {
-    let (role_default_li, db_acl_li) = load_org_acl_li_at(catalog, org_id, read_ts, budget).await?;
-    for entry in role_default_li {
-      loaded.acl.role_default_li.push((org_id, entry));
-    }
-    for entry in db_acl_li {
-      loaded
-        .acl
-        .obj_acl_li
-        .push((org_id, DatabaseId::new(entry.obj_id), entry));
-    }
-    return Ok(loaded);
-  }
-  let key = schema_key(org_id.get(), db_id.get(), schema_id.get());
-  if let Some(raw) = get_raw_at(catalog, &key, read_ts.get(), budget).await? {
-    let obj = MetaObject::decode(&raw)?;
-    loaded.schema = Some(decode_schema_meta(&obj)?);
-  }
-  if schema_id.get() == 0 {
-    for obj in catalog
-      .list_meta_object_li_at(
-        MetaKind::Extension,
-        (org_id, db_id, schema_id),
-        read_ts,
-        budget,
-      )
-      .await?
-    {
+    let begin = meta_object_schema_prefix(MetaKind::Extension.table_id(), org_id.get(), 0, 0);
+    let end = prefix_end(&begin).ok_or(CatalogError::CorruptKey)?;
+    let pair_li = catalog
+      .backend()
+      .scan(&KeyRange::forward(begin, end, usize::MAX), None, deadline)
+      .await?;
+    for pair in pair_li {
+      let obj = MetaObject::decode(&pair.val)?;
       match decode_ext_payload(&obj)? {
-        DecodedExtPayload::TableAcl(entry) => {
-          loaded.acl.table_acl_li.push((org_id, db_id, entry));
-        }
-        DecodedExtPayload::ObjAcl(entry) => {
-          loaded.acl.obj_acl_li.push((org_id, db_id, entry));
-        }
-        DecodedExtPayload::ObjOwner(entry) => {
-          loaded.acl.obj_owner_li.push((org_id, db_id, entry));
-        }
-        DecodedExtPayload::DefaultAcl(entry) => {
-          loaded.acl.default_acl_li.push((org_id, db_id, entry));
-        }
         DecodedExtPayload::RoleDefaultRole(entry) => {
-          loaded.acl.role_default_li.push((org_id, entry));
+          loaded.acl.role_default_li.push((org_id, entry))
         }
-        DecodedExtPayload::DbAclStrict => {
-          loaded.acl.strict_db_li.push((org_id, db_id));
+        DecodedExtPayload::ObjAcl(entry) if entry.kind == ObjAclKind::Database => {
+          loaded
+            .acl
+            .obj_acl_li
+            .push((org_id, DatabaseId::new(entry.obj_id), entry));
         }
-        DecodedExtPayload::Extension(_)
-        | DecodedExtPayload::CFunc(_)
-        | DecodedExtPayload::Routine { .. } => {}
+        _ => {}
       }
     }
     return Ok(loaded);
   }
-  for obj in catalog
-    .list_meta_object_li_at(MetaKind::View, (org_id, db_id, schema_id), read_ts, budget)
-    .await?
-  {
+
+  // Reuse one active transaction directly across the point read and schema
+  // scans instead of opening and immediately rolling back an empty txn.
+  let txn = catalog.backend().begin(deadline).await?;
+  let scope = (org_id, db_id, schema_id);
+  let key = schema_key(org_id.get(), db_id.get(), schema_id.get());
+  if schema_id.get() == 0 {
+    let (schema_raw, ext_rows) = try_join(
+      txn_get_meta(&txn, &key, deadline),
+      scan_txn_meta(&txn, MetaKind::Extension, scope, deadline),
+    )
+    .await?;
+    if let Some(raw) = schema_raw {
+      let obj = MetaObject::decode(&raw)?;
+      loaded.schema = Some(decode_schema_meta(&obj)?);
+    }
+    let mut ext_out = ExtLoadOut {
+      allow_code: false,
+      acl: &mut loaded.acl,
+      extension_li: &mut loaded.extension_li,
+      c_func_li: &mut loaded.c_func_li,
+      routine_li: &mut loaded.routine_li,
+    };
+    for obj in ext_rows {
+      push_extension_row(&obj, org_id, db_id, &mut ext_out)?;
+    }
+    return Ok(loaded);
+  }
+
+  let ((schema_raw, (view_rows, seq_rows)), (enum_rows, policy_rows)) = try_join(
+    try_join(
+      txn_get_meta(&txn, &key, deadline),
+      try_join(
+        scan_txn_meta(&txn, MetaKind::View, scope, deadline),
+        scan_txn_meta(&txn, MetaKind::Sequence, scope, deadline),
+      ),
+    ),
+    try_join(
+      scan_txn_meta(&txn, MetaKind::Enum, scope, deadline),
+      scan_txn_meta(&txn, MetaKind::Policy, scope, deadline),
+    ),
+  )
+  .await?;
+  let ((trigger_rows, pub_rows), (sub_rows, ext_rows)) = try_join(
+    try_join(
+      scan_txn_meta(&txn, MetaKind::Trigger, scope, deadline),
+      scan_txn_meta(&txn, MetaKind::Publication, scope, deadline),
+    ),
+    try_join(
+      scan_txn_meta(&txn, MetaKind::Subscription, scope, deadline),
+      scan_txn_meta(&txn, MetaKind::Extension, scope, deadline),
+    ),
+  )
+  .await?;
+
+  if let Some(raw) = schema_raw {
+    let obj = MetaObject::decode(&raw)?;
+    loaded.schema = Some(decode_schema_meta(&obj)?);
+  }
+  for obj in view_rows {
     loaded.view_li.push(decode_view_entry(&obj)?);
   }
-  for obj in catalog
-    .list_meta_object_li_at(
-      MetaKind::Sequence,
-      (org_id, db_id, schema_id),
-      read_ts,
-      budget,
-    )
-    .await?
-  {
+  for obj in seq_rows {
     loaded.sequence_li.push(decode_seq_entry(&obj)?);
   }
-  for obj in catalog
-    .list_meta_object_li_at(MetaKind::Enum, (org_id, db_id, schema_id), read_ts, budget)
-    .await?
-  {
+  for obj in enum_rows {
     loaded.enum_li.push(decode_enum_meta(&obj)?);
   }
-  for obj in catalog
-    .list_meta_object_li_at(
-      MetaKind::Policy,
-      (org_id, db_id, schema_id),
-      read_ts,
-      budget,
-    )
-    .await?
-  {
+  for obj in policy_rows {
     let DecodedPolicy {
       policy_meta,
       rls_policy,
@@ -405,15 +489,7 @@ pub(crate) async fn load_schema_point<B: KvStore + Clone + 'static>(
       rls_policy,
     });
   }
-  for obj in catalog
-    .list_meta_object_li_at(
-      MetaKind::Trigger,
-      (org_id, db_id, schema_id),
-      read_ts,
-      budget,
-    )
-    .await?
-  {
+  for obj in trigger_rows {
     let DecodedTrigger { table_id, meta } = decode_trigger(&obj)?;
     loaded.trigger_li.push(LoadedTrigger {
       object_id: obj.object_id,
@@ -421,69 +497,22 @@ pub(crate) async fn load_schema_point<B: KvStore + Clone + 'static>(
       meta,
     });
   }
-  for obj in catalog
-    .list_meta_object_li_at(
-      MetaKind::Publication,
-      (org_id, db_id, schema_id),
-      read_ts,
-      budget,
-    )
-    .await?
-  {
+  for obj in pub_rows {
     loaded.pub_li.push(decode_publication_entry(&obj)?);
   }
-  for obj in catalog
-    .list_meta_object_li_at(
-      MetaKind::Subscription,
-      (org_id, db_id, schema_id),
-      read_ts,
-      budget,
-    )
-    .await?
-  {
+  for obj in sub_rows {
     loaded.sub_li.push(decode_subscription_entry(&obj)?);
   }
-  for obj in catalog
-    .list_meta_object_li_at(
-      MetaKind::Extension,
-      (org_id, db_id, schema_id),
-      read_ts,
-      budget,
-    )
-    .await?
   {
-    match decode_ext_payload(&obj)? {
-      DecodedExtPayload::Extension(ext) => {
-        loaded
-          .extension_li
-          .push((obj.schema_id, obj.object_id, ext));
-      }
-      DecodedExtPayload::CFunc(cf) => {
-        loaded.c_func_li.push((obj.schema_id, obj.object_id, cf));
-      }
-      DecodedExtPayload::Routine { src, owner_role_id } => {
-        loaded
-          .routine_li
-          .push((obj.schema_id, obj.object_id, src, owner_role_id));
-      }
-      DecodedExtPayload::TableAcl(entry) => {
-        loaded.acl.table_acl_li.push((org_id, db_id, entry));
-      }
-      DecodedExtPayload::ObjAcl(entry) => {
-        loaded.acl.obj_acl_li.push((org_id, db_id, entry));
-      }
-      DecodedExtPayload::ObjOwner(entry) => {
-        loaded.acl.obj_owner_li.push((org_id, db_id, entry));
-      }
-      DecodedExtPayload::DefaultAcl(entry) => {
-        loaded.acl.default_acl_li.push((org_id, db_id, entry));
-      }
-      DecodedExtPayload::RoleDefaultRole(entry) => {
-        loaded.acl.role_default_li.push((org_id, entry));
-      }
-      DecodedExtPayload::DbAclStrict => {
-        loaded.acl.strict_db_li.push((org_id, db_id));
-      }
+    let mut ext_out = ExtLoadOut {
+      allow_code: true,
+      acl: &mut loaded.acl,
+      extension_li: &mut loaded.extension_li,
+      c_func_li: &mut loaded.c_func_li,
+      routine_li: &mut loaded.routine_li,
+    };
+    for obj in ext_rows {
+      push_extension_row(&obj, org_id, db_id, &mut ext_out)?;
     }
   }
   Ok(loaded)

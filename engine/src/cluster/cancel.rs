@@ -341,10 +341,10 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> EmbedCancelListen
     let prefix = cancel_signal_prefix(local_node_id(&self.engine));
     let mut row_li = Vec::new();
     for change in &batch.change_li {
-      if change.op != ChangeOp::Put {
+      if change.op() != ChangeOp::Put {
         continue;
       }
-      let Some(value) = change.value.as_deref() else {
+      let Some(value) = change.value() else {
         continue;
       };
       if !change.key.starts_with(&prefix) {
@@ -626,10 +626,10 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> NotifyListenerSpi
     };
     self.checkpoint = self.checkpoint.max(batch.resolved_ts);
     for change in &batch.change_li {
-      if change.op != ChangeOp::Put {
+      if change.op() != ChangeOp::Put {
         continue;
       }
-      let Some(value) = change.value.as_deref() else {
+      let Some(value) = change.value() else {
         continue;
       };
       let Some(parsed) = parse_notify_log_key(&change.key) else {

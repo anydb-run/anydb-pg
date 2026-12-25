@@ -356,7 +356,10 @@ fn vector_codec_matches_pgvector_text_and_binary() {
   );
   let too_long = vec![0.0_f32; usize::from(u16::MAX) + 1];
   out.clear();
-  assert!(encode_datum_binary(Datum::Vector(&too_long), &mut out).is_err());
+  assert!(matches!(
+    encode_datum_binary(Datum::Vector(&too_long), &mut out),
+    Err(ProtoError::BadValue("vector"))
+  ));
 }
 
 #[test]
@@ -526,7 +529,10 @@ fn bit_and_pg_lsn_typed_encodings_match_postgres() {
 fn cidr_rejects_host_bits_and_encodes_truncated() {
   let host = IpNet::new(IpAddr::V4(Ipv4Addr::new(127, 0, 0, 1)), 24).unwrap();
   let mut buf = DecodeBuf::new();
-  assert!(buf.decode_text(SqlType::Cidr, b"127.0.0.1/24").is_err());
+  assert!(matches!(
+    buf.decode_text(SqlType::Cidr, b"127.0.0.1/24"),
+    Err(ProtoError::BadValue("cidr"))
+  ));
 
   let mut out = Vec::new();
   encode_datum_typed(

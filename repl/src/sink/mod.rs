@@ -12,7 +12,7 @@
 //! PD barrier maintenance in [`lease`], and the
 //! [`ReplSinkSpi`](anydb_spi_sql::ReplSinkSpi) entry points in [`encode`].
 
-use std::{collections::VecDeque, mem::size_of, rc::Rc};
+use std::{collections::VecDeque, hash::Hash, mem::size_of, rc::Rc};
 
 use anydb_base::now_us;
 use anydb_cdc::CdcChange;
@@ -85,7 +85,7 @@ impl<'a> RowChange<'a> {
   /// Projects one owned CDC change.
   #[must_use]
   pub fn from_change(change: &'a CdcChange) -> Self {
-    let op = match (change.op, change.old_value.as_deref()) {
+    let op = match (change.op(), change.old_value.as_deref()) {
       (ChangeOp::Delete, _) => RowOp::Delete,
       (ChangeOp::Put, Some(_)) => RowOp::Update,
       (ChangeOp::Put, None) => RowOp::Insert,
@@ -93,7 +93,7 @@ impl<'a> RowChange<'a> {
     Self {
       op,
       key: &change.key,
-      value: change.value.as_deref(),
+      value: change.value(),
       old_value: change.old_value.as_deref(),
       origin: change.origin,
     }
@@ -196,9 +196,9 @@ pub struct PgReplSink<B: ReplBackend + 'static> {
   version: PgOutputVersion,
   origin: Origin,
   publication_filter: Option<HashSet<u32>>,
-  relation_map: Option<WSieve<i64, Rc<CachedRelation>>>,
-  relation_sent: Option<WSieve<i64, ()>>,
-  schema_map: Option<WSieve<u64, String>>,
+  relation_map: WSieve<i64, Rc<CachedRelation>>,
+  relation_sent: WSieve<i64, ()>,
+  schema_map: WSieve<u64, String>,
   type_cache: TypeAnnouncer,
   queued: VecDeque<Vec<u8>>,
   /// Reusable frame buffers returned by the publisher after each flush.
@@ -225,8 +225,10 @@ pub struct PgReplSink<B: ReplBackend + 'static> {
 
 impl<B: ReplBackend + 'static> PgReplSink<B> {
   /// Creates a sink continuing `slot` with the negotiated stream options.
-  #[must_use]
-  pub fn new(backend: B, cfg: ReplConfig, slot: SlotState, setup: StreamSetup) -> Self {
+  pub fn new(backend: B, cfg: ReplConfig, slot: SlotState, setup: StreamSetup) -> Result<Self> {
+    let relation_map = new_descriptor_cache(CACHE_LIMIT, RELATION_CACHE_BYTE_LIMIT)?;
+    let relation_sent = new_descriptor_cache(CACHE_LIMIT, RELATION_SENT_BYTE_LIMIT)?;
+    let schema_map = new_descriptor_cache(CACHE_LIMIT, SCHEMA_CACHE_BYTE_LIMIT)?;
     let slot_key = slot_key(cfg.org_id.get(), cfg.db_id.get(), &slot.name);
     let service_id = service_id(
       backend.keyspace_id(),
@@ -237,7 +239,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     );
     let last_commit_ts = slot.confirmed_commit_ts;
     let lease = SlotLeaseGuard::new(&backend, &cfg, &slot, &slot_key, &service_id);
-    Self {
+    Ok(Self {
       backend,
       cfg,
       slot_key,
@@ -250,9 +252,9 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
         set.extend(oid_li.iter().copied());
         set
       }),
-      relation_map: WSieve::try_new(CACHE_LIMIT, RELATION_CACHE_BYTE_LIMIT).ok(),
-      relation_sent: WSieve::try_new(CACHE_LIMIT, RELATION_SENT_BYTE_LIMIT).ok(),
-      schema_map: WSieve::try_new(CACHE_LIMIT, SCHEMA_CACHE_BYTE_LIMIT).ok(),
+      relation_map,
+      relation_sent,
+      schema_map,
       type_cache: TypeAnnouncer::new(),
       queued: VecDeque::new(),
       recycle_li: Vec::new(),
@@ -270,7 +272,7 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       streaming: setup.streaming.is_streaming(),
       two_phase: setup.two_phase,
       logical_message: setup.logical_message,
-    }
+    })
   }
 
   /// Confirmed position of the slot.
@@ -372,18 +374,16 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
         "row commit timestamp differs from its transaction".into(),
       ));
     }
-    self.min_unflushed = Some(commit_ts);
     let xid = transaction_id(start_ts, commit_ts);
     if streaming {
+      self.queue_msg(commit_ts, PgOutputMsg::StreamStart { xid, first_seg: 1 })?;
       self.txn = OutboundTxnState::Streaming {
         commit_ts: pending_ts,
         xid,
       };
-      return self.queue_msg(commit_ts, PgOutputMsg::StreamStart { xid, first_seg: 1 });
+      self.min_unflushed = Some(commit_ts);
+      return Ok(());
     }
-    self.txn = OutboundTxnState::Begun {
-      commit_ts: pending_ts,
-    };
     self.queue_msg(
       commit_ts,
       PgOutputMsg::Begin {
@@ -391,7 +391,12 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
         commit_time: LsnTsoCodec::commit_time_micro(commit_ts),
         xid,
       },
-    )
+    )?;
+    self.txn = OutboundTxnState::Begun {
+      commit_ts: pending_ts,
+    };
+    self.min_unflushed = Some(commit_ts);
+    Ok(())
   }
 
   /// Closes the transaction with its `Commit` message when `Begin` was sent.
@@ -407,9 +412,10 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       OutboundTxnState::Streaming { xid, .. } => {
         // A streamed transaction is closed with `StreamStop` (end of segment)
         // followed by `StreamCommit` (transaction commit); a normal `Commit`
-        // would make the subscriber expect a matching `Begin`.
-        self.queue_msg(commit_ts, PgOutputMsg::StreamStop)?;
-        self.queue_msg(
+        // would make the subscriber expect a matching `Begin`. Emit both frames
+        // atomically so a `BufferOverflow` never leaves an orphan `StreamStop`.
+        let stop_body = self.encode_msg_body(commit_ts, PgOutputMsg::StreamStop)?;
+        let commit_body = match self.encode_msg_body(
           commit_ts,
           PgOutputMsg::StreamCommit {
             xid,
@@ -418,7 +424,14 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
             end_lsn: LsnTsoCodec::end_lsn(commit_ts),
             commit_time: LsnTsoCodec::commit_time_micro(commit_ts),
           },
-        )?;
+        ) {
+          Ok(body) => body,
+          Err(err) => {
+            self.recycle(stop_body);
+            return Err(err);
+          }
+        };
+        self.push_body_atomic(vec![stop_body, commit_body])?;
       }
       OutboundTxnState::Begun { .. } => {
         self.queue_msg(
@@ -470,6 +483,16 @@ fn transaction_id(start_ts: u64, commit_ts: u64) -> u32 {
 #[inline]
 pub fn owns_lease(slot: &SlotState) -> bool {
   slot.lease_owner != 0
+}
+
+/// Allocates one bounded descriptor cache, propagating invalid-bound failures.
+#[inline]
+fn new_descriptor_cache<K: Hash + Eq, V>(
+  max_entry: usize,
+  max_weight: usize,
+) -> Result<WSieve<K, V>> {
+  WSieve::try_new(max_entry, max_weight)
+    .map_err(|err| Error::Protocol(format!("descriptor cache setup failed: {err}")))
 }
 
 /// Current Unix milliseconds.

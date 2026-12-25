@@ -179,12 +179,13 @@ fn grant_option_delegation_revoke_grant_option_and_legacy_codec() -> TestResult 
 
     let node_c = Rc::new(engine.clone_core(&cfg)?);
     node_c.mark_db_stale(OrgId::new(org.tenant_id), db.db_id, 0, None);
+    let err = node_c
+      .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
+      .await
+      .expect_err("legacy v1 table ACL payload must be rejected");
     assert!(
-      node_c
-        .ensure_db_loaded(OrgId::new(org.tenant_id), db.db_id, TimeoutBudget::empty())
-        .await
-        .is_err(),
-      "legacy v1 table ACL payload must be rejected"
+      err.to_string().contains("invalid extension payload tag"),
+      "unexpected legacy ACL decode error: {err:?}"
     );
     Ok::<(), Box<dyn error::Error>>(())
   })?;
@@ -231,14 +232,22 @@ fn multi_database_acl_and_create_schema() -> TestResult {
     exec_all(&mut scoped_b, "CREATE SCHEMA allowed_s;").await?;
 
     exec_all(&mut admin, "REVOKE CONNECT ON DATABASE db_a FROM scoped;").await?;
-    assert!(login(&auth, org_name, "scoped", "db_a").await.is_err());
-    let _ = login(&auth, org_name, "scoped", "db_b").await?;
+    let err = login(&auth, org_name, "scoped", "db_a")
+      .await
+      .expect_err("revoked DB login must fail");
+    assert!(err.contains("InvalidCredential"), "unexpected error: {err}");
+    let kept = login(&auth, org_name, "scoped", "db_b").await?;
+    assert_eq!(kept.db_name.as_str(), "db_b");
 
     // Verify multi-DB grants survive a fresh core reload.
     let node_b = Rc::new(engine.clone_core(&cfg)?);
     let auth_b = PgOrgAuth::new(Rc::clone(&node_b), Some(org_name));
-    assert!(login(&auth_b, org_name, "scoped", "db_a").await.is_err());
-    let _ = login(&auth_b, org_name, "scoped", "db_b").await?;
+    let err = login(&auth_b, org_name, "scoped", "db_a")
+      .await
+      .expect_err("revoked DB login must remain rejected after reload");
+    assert!(err.contains("InvalidCredential"), "unexpected error: {err}");
+    let kept_reloaded = login(&auth_b, org_name, "scoped", "db_b").await?;
+    assert_eq!(kept_reloaded.db_name.as_str(), "db_b");
     let _ = org;
     Ok::<(), Box<dyn error::Error>>(())
   })?;

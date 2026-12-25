@@ -15,26 +15,56 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
   /// The `'w'` header and the message body are written into one buffer, so the
   /// payload is never copied between a scratch vector and the frame.
   pub(super) fn queue_msg(&mut self, commit_ts: u64, message: PgOutputMsg<'_>) -> Result<()> {
+    let body = self.encode_msg_body(commit_ts, message)?;
+    self.push_body(body)
+  }
+
+  /// Encodes one `pgoutput` message as an `XLogData` payload without queueing it.
+  pub(super) fn encode_msg_body(
+    &mut self,
+    commit_ts: u64,
+    message: PgOutputMsg<'_>,
+  ) -> Result<Vec<u8>> {
     let message = with_stream_xid(message, self.txn.active_xid());
     let mut body = self.take_frame_buffer();
     body.push(b'w');
     body.extend_from_slice(&LsnTsoCodec::commit_lsn(commit_ts).to_be_bytes());
     body.extend_from_slice(&LsnTsoCodec::end_lsn(commit_ts).to_be_bytes());
     body.extend_from_slice(&LsnTsoCodec::now_micro().to_be_bytes());
-    message
-      .encode(self.version, &mut body)
-      .map_err(|err| Error::Protocol(err.to_string()))?;
-    self.push_body(body)
+    if let Err(err) = message.encode(self.version, &mut body) {
+      self.recycle(body);
+      return Err(Error::Protocol(err.to_string()));
+    }
+    Ok(body)
   }
 
   /// Appends one encoded payload while enforcing the 64 MiB bound.
   fn push_body(&mut self, body: Vec<u8>) -> Result<()> {
     let next = self.pending_byte_cnt.saturating_add(body.len());
     if next > self.cfg.max_buffer_len {
+      self.recycle(body);
       return Err(Error::BufferOverflow(self.cfg.max_buffer_len));
     }
     self.pending_byte_cnt = next;
     self.queued.push_back(body);
+    Ok(())
+  }
+
+  /// Appends a multi-frame group atomically; overflows leave the queue untouched.
+  pub(super) fn push_body_atomic(&mut self, body_li: Vec<Vec<u8>>) -> Result<()> {
+    let mut total = 0_usize;
+    for body in &body_li {
+      total = total.saturating_add(body.len());
+    }
+    let next = self.pending_byte_cnt.saturating_add(total);
+    if next > self.cfg.max_buffer_len {
+      for body in body_li {
+        self.recycle(body);
+      }
+      return Err(Error::BufferOverflow(self.cfg.max_buffer_len));
+    }
+    self.pending_byte_cnt = next;
+    self.queued.extend(body_li);
     Ok(())
   }
 
@@ -68,9 +98,10 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     frame
       .encode(&mut body)
       .map_err(|err| Error::Protocol(err.to_string()))?;
+    self.push_body(body)?;
     self.last_keepalive_lsn = self.last_keepalive_lsn.max(wal_end);
     self.last_keepalive_ms = now_ms();
-    self.push_body(body)
+    Ok(())
   }
 
   /// Safe `wal_end` that never acknowledges an in-flight transaction.

@@ -269,7 +269,10 @@ async fn run_case_with_abort_err(
 #[hio::test]
 async fn stream_end_rolls_back_the_open_transaction() -> io::Result<()> {
   let (sub, sink, res) = run_case(Scenario::StreamEnd, false).await?;
-  assert!(res.is_ok(), "stream end is a clean disconnect");
+  assert!(
+    matches!(res, Ok(())),
+    "stream end is a clean disconnect, got {res:?}"
+  );
   assert_eq!(sink.begin_cnt, 1);
   assert_eq!(sink.insert_cnt, 1);
   assert_eq!(sink.commit_cnt, 0);
@@ -284,7 +287,10 @@ async fn stream_end_rolls_back_the_open_transaction() -> io::Result<()> {
 #[hio::test]
 async fn receive_failure_rolls_back_the_open_transaction() -> io::Result<()> {
   let (sub, sink, res) = run_case(Scenario::ReceiveFailure, false).await?;
-  assert!(res.is_err(), "the publisher error must propagate");
+  assert!(
+    matches!(res, Err(ReplError::Backend(_))),
+    "the publisher error must propagate as Backend, got {res:?}"
+  );
   assert_eq!(sink.begin_cnt, 1);
   assert_eq!(sink.insert_cnt, 1);
   assert_eq!(sink.commit_cnt, 0);
@@ -299,7 +305,10 @@ async fn receive_failure_rolls_back_the_open_transaction() -> io::Result<()> {
 #[hio::test]
 async fn decode_failure_rolls_back_the_open_transaction() -> io::Result<()> {
   let (sub, sink, res) = run_case(Scenario::DecodeFailure, false).await?;
-  assert!(res.is_err(), "the malformed frame must fail decoding");
+  assert!(
+    matches!(res, Err(ReplError::Backend(_))),
+    "the malformed frame must fail decoding as Backend, got {res:?}"
+  );
   assert_eq!(sink.begin_cnt, 1);
   assert_eq!(sink.commit_cnt, 0);
   assert_eq!(
@@ -313,7 +322,10 @@ async fn decode_failure_rolls_back_the_open_transaction() -> io::Result<()> {
 #[hio::test]
 async fn cancellation_rolls_back_the_open_transaction() -> io::Result<()> {
   let (sub, sink, res) = run_case(Scenario::CancelOnInsert, true).await?;
-  assert!(res.is_ok(), "cancellation ends the stream cleanly");
+  assert!(
+    matches!(res, Ok(())),
+    "cancellation ends the stream cleanly, got {res:?}"
+  );
   assert_eq!(sink.begin_cnt, 1);
   assert_eq!(sink.insert_cnt, 1);
   assert_eq!(sink.commit_cnt, 0);

@@ -61,7 +61,7 @@ impl ProtocolServerSpi for InlineHandler {
   type UdsStream = NetUdsStream;
   type Conn = InlineConn;
   type Session = InlineIdle;
-  type UserTls = ();
+  type UserTls = core::convert::Infallible;
 
   async fn handshake(
     &self,

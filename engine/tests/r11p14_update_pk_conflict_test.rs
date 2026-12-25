@@ -13,7 +13,7 @@ use anydb_pg_engine::{
   engine::{SubscriptionSyncState, subscription_state_key},
 };
 use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, ExecOutput, SqlSessionSpi};
-use anydb_pg_repl::{InboundColumn, InboundRelation, InboundRow, InboundSink};
+use anydb_pg_repl::{Error as ReplError, InboundColumn, InboundRelation, InboundRow, InboundSink};
 use anydb_spi_tenant::SessionIdentity;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -161,9 +161,13 @@ fn pk_change_conflict_rolls_back_and_retries_once() -> TestResult {
 
     sink.begin(1).await?;
     sink.update(&rel, Some(&row(&[1])), &row(&[2, 20])).await?;
+    let err = sink
+      .commit(0x10)
+      .await
+      .expect_err("migration onto an occupied primary key must fail");
     assert!(
-      sink.commit(0x10).await.is_err(),
-      "migration onto an occupied primary key must fail"
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("transaction conflict")),
+      "unexpected PK migration conflict error: {err:?}"
     );
     sink.abort().await?;
 
@@ -224,9 +228,13 @@ fn composite_pk_migration_checks_free_and_conflicting_new_keys() -> TestResult {
     sink
       .update(&rel, Some(&row(&[1, 1])), &row(&[1, 2, 30]))
       .await?;
+    let err = sink
+      .commit(0x11)
+      .await
+      .expect_err("composite key migration onto an occupied key must fail");
     assert!(
-      sink.commit(0x11).await.is_err(),
-      "composite key migration onto an occupied key must fail"
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("transaction conflict")),
+      "unexpected composite migration conflict error: {err:?}"
     );
     sink.abort().await?;
     let rows = run_sql(&mut fx.session, "SELECT a, b, v FROM c ORDER BY a, b").await?;
@@ -292,9 +300,13 @@ fn cross_partition_pk_migration_conflict_preserves_both_partitions() -> TestResu
     sink
       .update(&rel, Some(&row(&[1])), &row(&[150, 20]))
       .await?;
+    let err = sink
+      .commit(0x14)
+      .await
+      .expect_err("cross-partition migration onto an occupied key must fail");
     assert!(
-      sink.commit(0x14).await.is_err(),
-      "cross-partition migration onto an occupied key must fail"
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("transaction conflict")),
+      "unexpected cross-partition conflict error: {err:?}"
     );
     sink.abort().await?;
     let rows = run_sql(&mut fx.session, "SELECT id, v FROM p ORDER BY id").await?;

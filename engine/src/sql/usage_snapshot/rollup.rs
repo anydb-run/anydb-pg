@@ -3,7 +3,7 @@
 use core::{
   future::{Future, poll_fn},
   mem::take,
-  pin::{Pin, pin},
+  pin::Pin,
   task::{Context, Poll},
 };
 
@@ -44,31 +44,28 @@ async fn join_wave<F, T>(fut_li: Vec<F>) -> PgResult<Vec<T>>
 where
   F: Future<Output = PgResult<T>>,
 {
+  type PendingWave<F> = Vec<(usize, Pin<Box<F>>)>;
   let len = fut_li.len();
-  let mut fut_li = pin!(fut_li);
+  let mut pending_li: PendingWave<F> = fut_li
+    .into_iter()
+    .enumerate()
+    .map(|(idx, fut)| (idx, Box::pin(fut)))
+    .collect();
   let mut out: Vec<Option<T>> = (0..len).map(|_| None).collect();
-  let mut pending = len;
   poll_fn(|cx: &mut Context<'_>| {
-    // SAFETY: `fut_li` is pinned for the lifetime of this `poll_fn` and its
-    // length and backing allocation never change while elements are polled.
-    let slice = unsafe { fut_li.as_mut().get_unchecked_mut() }.as_mut_slice();
-    for (idx, fut) in slice.iter_mut().enumerate() {
-      if out[idx].is_some() {
-        continue;
-      }
-      // SAFETY: Each element stays at a stable address inside the pinned `Vec`
-      // until `fut_li` drops when `poll_fn` returns.
-      let pinned = unsafe { Pin::new_unchecked(fut) };
-      match pinned.poll(cx) {
+    let mut idx = 0usize;
+    while idx < pending_li.len() {
+      let (slot_idx, fut) = &mut pending_li[idx];
+      match fut.as_mut().poll(cx) {
         Poll::Ready(Ok(val)) => {
-          out[idx] = Some(val);
-          pending -= 1;
+          out[*slot_idx] = Some(val);
+          pending_li.swap_remove(idx);
         }
         Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
-        Poll::Pending => {}
+        Poll::Pending => idx += 1,
       }
     }
-    if pending == 0 {
+    if pending_li.is_empty() {
       Poll::Ready(Ok(take(&mut out).into_iter().flatten().collect()))
     } else {
       Poll::Pending

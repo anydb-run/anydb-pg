@@ -19,7 +19,7 @@ use super::{
 };
 use crate::{
   engine::OrgId,
-  plugin_txn::{commit_plugin_state, revert_plugin_undo},
+  plugin_txn::{commit_plugin_state, revert_plugin_undo, revert_plugin_undo_mem},
   sql::{
     dml_host::{HnswUsageCtx, flush_hnsw},
     exec_bridge::store_diag,
@@ -124,8 +124,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     *self.base_catalog.borrow_mut() = mark.base_catalog;
     *self.catalog.borrow_mut() = mark.catalog;
     self.rebuild_transition_catalog();
-    self.plan_cache.borrow_mut().clear();
-    self.plan_li.borrow_mut().clear();
+    self.clear_plan_cache();
     self.ddl_changed.set(mark.ddl_changed);
     Ok(())
   }
@@ -223,6 +222,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
         Err(err) => {
           self.gin_pending.borrow_mut().clear();
           self.hnsw_pending.borrow_mut().clear();
+          self.fk_ref_cache.borrow_mut().clear();
           return Err(store_pl(err));
         }
       }
@@ -230,7 +230,9 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     let (outcome, start_ts, gin_applied) = outcome;
     let published_overlay = publish_index_overlay_in(&self.engine, &self.index_overlay);
     commit_plugin_state(&self.engine, &mut self.plugin_txn.borrow_mut());
-    if published_overlay || self.ddl_changed.get() {
+    self.savepoint_li.borrow_mut().clear();
+    let ddl_changed = self.ddl_changed.replace(false);
+    if published_overlay || ddl_changed {
       let catalog = self.reload_catalog().map_err(pl_diag)?;
       self.refresh_catalog(catalog);
     }
@@ -270,12 +272,8 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
         .deliver_from(pid, org_id, db_id, &staged_li);
     }
     self.guc_update_li.borrow_mut().retain(|w| !w.is_local);
-    self.savepoint_li.borrow_mut().clear();
     self.fk_ref_cache.borrow_mut().clear();
     AfterTriggerState::clear_all(&self.after_trigger).await;
-    self.ddl_changed.set(false);
-    let catalog = self.reload_catalog().map_err(pl_diag)?;
-    self.refresh_catalog(catalog);
     self.txn_ended.set(true);
     self.reopen_txn().await?;
     flush_res.map_err(|err| PlError::raise("XX000", err.message.to_string()))
@@ -283,10 +281,10 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
 
   /// Rolls the live transaction back and opens a fresh one.
   pub(crate) async fn rollback_live_txn(&mut self) -> PlResult<()> {
-    {
+    let kv_res = {
       let mut guard = self.txn.lock().await;
-      guard.rollback().await.map_err(store_pl)?;
-    }
+      guard.rollback().await.map_err(store_pl)
+    };
     self.gin_pending.borrow_mut().clear();
     self.hnsw_pending.borrow_mut().clear();
     self.fk_ref_cache.borrow_mut().clear();
@@ -311,15 +309,22 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
       (state.scope(), state.take_all())
     };
     if !undo_li.is_empty() {
-      revert_plugin_undo(&self.engine, scope, undo_li, self.budget)
-        .await
-        .map_err(|err| PlError::raise(err.sqlstate, err.message.to_string()))?;
+      revert_plugin_undo_mem(&self.engine, scope, undo_li);
+    }
+    {
+      let mut reg = self.engine.plugin.reg.borrow_mut();
+      self
+        .engine
+        .plugin
+        .host
+        .unload_scope_if_idle(scope, &mut reg);
     }
     AfterTriggerState::clear_all(&self.after_trigger).await;
     self.ddl_changed.set(false);
     let catalog = self.reload_catalog().map_err(pl_diag)?;
     self.refresh_catalog(catalog);
     self.txn_ended.set(true);
+    kv_res?;
     self.reopen_txn().await
   }
 

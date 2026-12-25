@@ -1,68 +1,87 @@
-//! Composite IN range bound regression migrated from inline range tests.
+//! Real SQL composite primary-key `IN` predicate bound regression test.
 
-use anydb_base::{
-  ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy,
-};
-use anydb_catalog::{ColumnMeta, FIRST_USER_OID, ReplicaIdentity, TableMeta};
-use anydb_index::IndexKeyBuf;
-use anydb_pg_engine::sql::exec_bridge::{
-  ScanPredContextForTest as ScanPredContext,
-  build_composite_key_bound_for_test as build_composite_key_bound,
-};
-use ordkey::prefix_end;
+use std::{error::Error, rc::Rc};
 
-fn table_meta() -> TableMeta {
-  let column_li = vec![
-    ColumnMeta::new(ColId::new(1), "p", SqlType::Int4),
-    ColumnMeta::new(ColId::new(2), "a", SqlType::Int4),
-    ColumnMeta::new(ColId::new(3), "b", SqlType::Int4),
-  ];
-  TableMeta {
-    org_id: OrgId::new(1),
-    db_id: DatabaseId::new(1),
-    schema_id: SchemaId::new(1),
-    table_id: TableId::new(1),
-    name: "t".into(),
-    pg_oid: FIRST_USER_OID,
-    phys_table_id: 1024,
-    temporary: false,
-    unlogged: false,
-    replica_identity: ReplicaIdentity::Default,
-    replica_identity_index_id: None,
-    relallfrozen: 0,
-    table_version: 1,
-    identity_col: None,
-    column_li,
-    constraint_li: Vec::new(),
-    foreign_key_li: Vec::new(),
-    index_li: Vec::new(),
-    tier_policy: TierPolicy::HOT_ONLY,
-    rls: false,
-    force_rls: false,
-    owner: RoleId::new(1),
-  }
-}
+use anydb_base::{TimeoutBudget, TimeoutCeiling};
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, auth::auth_lookup};
+use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
+use hio::MockRuntime;
+use hio_sync::AbortSource;
+
+#[path = "support/mod.rs"]
+mod support;
 
 #[test]
-fn composite_in_hits_column_max_and_clamps_to_prefix_stop() {
-  let meta = table_meta();
-  let mut pred_ctx = ScanPredContext::default();
-  pred_ctx.eq_li.push((ColId::new(1), OwnedDatum::Int4(1)));
-  pred_ctx.in_eq_li.push((
-    ColId::new(2),
-    vec![OwnedDatum::Int4(10), OwnedDatum::Int4(i32::MAX)],
-  ));
-  let bound = build_composite_key_bound(
-    &[],
-    &[ColId::new(1), ColId::new(2), ColId::new(3)],
-    &meta,
-    &pred_ctx,
-    true,
-  );
-  let mut prefix = IndexKeyBuf::new();
-  anydb_exec::encode_pk_col_bytes(&OwnedDatum::Int4(1), SqlType::Int4, &mut prefix)
-    .expect("prefix key");
-  let expected = prefix_end(&prefix).expect("prefix successor");
-  assert_eq!(bound.range_li.len(), 2);
-  assert_eq!(bound.range_li[1].1.as_deref(), Some(expected.as_slice()));
+fn composite_in_hits_column_max_and_clamps_within_partition_prefix() -> Result<(), Box<dyn Error>> {
+  MockRuntime::new()?.block_on(Box::pin(async {
+    let cfg = AnyDbConfig::default();
+    let engine = Rc::new(support::mock_engine(&cfg)?);
+    let (org, db, role) = engine
+      .seed("rng_org", "rng_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(org, db, role).identity;
+    let mut sess = EmbedSqlSession::new(engine, auth);
+    let abort = AbortSource::new().token();
+
+    sess
+      .execute_simple(
+        "CREATE TABLE comp_t (
+           p int4 NOT NULL,
+           a int4 NOT NULL,
+           b int4 NOT NULL,
+           PRIMARY KEY (p, a, b)
+         );
+         INSERT INTO comp_t VALUES
+           (1, 10, 1),
+           (1, 10, 2),
+           (1, 99, 1),
+           (1, 2147483647, 7),
+           (2, -2147483648, 1),
+           (2, 10, 1);",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .map_err(|diag| format!("{}: {}", diag.sqlstate, diag.message))?;
+
+    let out = sess
+      .execute_simple(
+        "SELECT p, a, b FROM comp_t WHERE p = 1 AND a IN (10, 2147483647) ORDER BY p, a, b",
+        TimeoutBudget::empty(),
+        &abort,
+      )
+      .await
+      .map_err(|diag| format!("{}: {}", diag.sqlstate, diag.message))?;
+    let rows: Vec<Vec<String>> = match out.into_iter().next() {
+      Some(ExecOutput::RowSet(batch)) => batch
+        .row_li
+        .iter()
+        .map(|row| {
+          row
+            .iter()
+            .map(|cell| {
+              cell
+                .as_deref()
+                .map(|raw| String::from_utf8_lossy(raw).into_owned())
+                .unwrap_or_default()
+            })
+            .collect()
+        })
+        .collect(),
+      other => panic!("expected rowset, got {other:?}"),
+    };
+    assert_eq!(
+      rows,
+      vec![
+        vec![String::from("1"), String::from("10"), String::from("1")],
+        vec![String::from("1"), String::from("10"), String::from("2")],
+        vec![
+          String::from("1"),
+          String::from("2147483647"),
+          String::from("7"),
+        ],
+      ]
+    );
+    Ok::<(), Box<dyn Error>>(())
+  }))
 }

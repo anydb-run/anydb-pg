@@ -17,8 +17,6 @@
 pub mod adapter;
 pub mod auth;
 mod catalog_store;
-#[doc(hidden)]
-pub use catalog_store::wire_for_test as catalog_wire_for_test;
 pub mod cdc_feed;
 pub mod cluster;
 pub mod config;
@@ -49,8 +47,9 @@ pub use engine::{
 };
 pub use error::{Error, Result};
 pub use instance::{
-  AnyDbBuilder, AnyDbInstance, CoreBoot, CoreRole, CoreSpec, SessionHandle, TopologyRuntime,
-  WorkerReq, own_output, resolve_topology_plan, run_topology_unpinned_with_boot,
+  AnyDbBuilder, AnyDbInstance, BindParam, CoreBoot, CoreRole, CoreSpec, SessionHandle,
+  TopologyRuntime, TypedQueryOutcome, WorkerReq, decode_pg_bytea_text, own_output,
+  own_typed_output, resolve_topology_plan, run_topology_unpinned_with_boot,
   run_topology_unpinned_with_boot_io, run_topology_with_boot, run_topology_with_resolved,
   run_topology_with_resolved_io,
 };

@@ -6,6 +6,7 @@ use anydb_spi_kv::KvStore;
 
 use super::{
   context::{DdlCtx, PluginDdl, enum_oid_of, node_id_part_li, node_list_part_li},
+  extension_drop::delete_c_func_in_txn,
   parse_util::column_type,
   prelude::*,
 };
@@ -248,6 +249,7 @@ pub(super) async fn require_schema_owner<B: KvStore + Clone + 'static>(
 
 pub(super) async fn exec_drop_function<B: KvStore + Clone + 'static>(
   plugin: PluginDdl<'_, B>,
+  txn: Option<&SharedTxn<B>>,
   arena: &AstArena<'_>,
   drop: &DropStmt,
   _sql: &str,
@@ -407,16 +409,19 @@ pub(super) async fn exec_drop_function<B: KvStore + Clone + 'static>(
       .await?;
     }
     if let Some((schema_id, object_id)) = c_func {
-      catalog_store::delete_c_func_row(
-        &engine.catalog.kv,
-        OrgId::new(auth.tenant_id.get()),
-        DatabaseId::new(auth.db_id.get()),
-        schema_id,
-        object_id,
+      delete_c_func_in_txn(
+        engine,
+        txn,
+        (
+          OrgId::new(auth.tenant_id.get()),
+          DatabaseId::new(auth.db_id.get()),
+          schema_id,
+          object_id,
+        ),
+        Some(name),
         budget,
       )
-      .await
-      .map_err(store_diag)?;
+      .await?;
     }
     if !sig_li.is_empty() {
       let _ = engine.tier2.drop_function_sig_li(
@@ -458,7 +463,6 @@ pub(super) async fn exec_drop_function<B: KvStore + Clone + 'static>(
           scope,
           name: name.to_ascii_lowercase(),
           prev: Some(prev_meta),
-          next: None,
         });
         state.push(DbUndoOp::CFuncLoaded {
           scope,
@@ -497,6 +501,7 @@ pub(super) async fn exec_drop_function<B: KvStore + Clone + 'static>(
 pub(super) async fn exec_create_function<B: KvStore + Clone + 'static>(
   ctx: &DdlCtx<'_, '_, B>,
   def: &FunctionDef,
+  txn: Option<&SharedTxn<B>>,
   plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
 ) -> PgResult<Option<String>> {
   let DdlCtx {
@@ -509,7 +514,7 @@ pub(super) async fn exec_create_function<B: KvStore + Clone + 'static>(
   } = *ctx;
   // An empty default marks an unqualified target; resolve it below.
   let Some(mut routine) = sql_routine_from_source_in(sql, "") else {
-    return super::routine_c::exec_create_c_function(ctx, def, plugin_txn).await;
+    return super::routine_c::exec_create_c_function(ctx, def, txn, plugin_txn).await;
   };
   if routine.schema.is_empty() {
     routine.schema = default_routine_schema(engine, auth, search_li)?.to_ascii_lowercase();

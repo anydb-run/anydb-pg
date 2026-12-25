@@ -12,7 +12,8 @@ use super::{
     require_object_owner,
   },
   context::{
-    DdlCtx, check_schema_name, node_list_part_li, resolve_create_schema, resolve_object_schema,
+    DdlCtx, PluginDdl, check_schema_name, node_list_part_li, resolve_create_schema,
+    resolve_object_schema,
   },
   db_clone::resolve_role_by_name,
   extension_drop::drop_extension_scope,
@@ -708,7 +709,13 @@ pub(super) async fn drop_schema<B: KvStore + Clone + 'static>(
     schema_id,
   );
   for (ext_name, _) in ext_li {
-    drop_extension_scope(engine, auth, plugin_txn, &ext_name, false, budget).await?;
+    let plugin = PluginDdl {
+      engine,
+      auth,
+      txn: plugin_txn,
+      budget,
+    };
+    drop_extension_scope(plugin, None, &ext_name, false).await?;
   }
   let scope = engine.plugin_scope(
     OrgId::new(auth.tenant_id.get()),

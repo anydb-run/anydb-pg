@@ -4,7 +4,6 @@ use std::rc::Rc;
 
 use anydb_fts::error::Error as FtsError;
 use anydb_spi_kv::KvStore;
-use hio_sync::Mutex;
 
 use super::*;
 
@@ -43,22 +42,6 @@ pub(crate) fn build_gin_entry(spec: GinSpec) -> Result<(GinKey, GinEntry), Strin
     index_name: spec.index_name,
   };
   Ok((key, entry))
-}
-
-/// Builds one HNSW registry entry from its prepared index instance.
-fn build_hnsw_entry<B: KvStore + Clone + 'static>(req: HnswBuiltReq<B>) -> (GinKey, HnswEntry<B>) {
-  let key = (req.table_id, req.index_id);
-  let phys_table_id = req.index.spec().phys_table_id;
-  let entry = HnswEntry {
-    index: Rc::new(Mutex::new(req.index)),
-    org_id: req.org_id,
-    db_id: req.db_id,
-    phys_table_id,
-    col_id: req.col_id,
-    metric: req.metric,
-    index_name: req.index_name,
-  };
-  (key, entry)
 }
 
 impl<B: KvStore + Clone + 'static> Tier2State<B> {
@@ -153,16 +136,19 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
           hnsw.index_name
         )
       })?;
-      hnsw_li.push(build_hnsw_entry(HnswBuiltReq {
-        org_id,
-        db_id,
-        table_id,
-        index_id: hnsw.index_id,
-        col_id: hnsw.col_id,
-        metric: hnsw.metric,
-        index_name: hnsw.index_name.clone(),
-        index,
-      }));
+      hnsw_li.push(build_hnsw_entry(
+        HnswBuiltReq {
+          org_id,
+          db_id,
+          table_id,
+          index_id: hnsw.index_id,
+          col_id: hnsw.col_id,
+          metric: hnsw.metric,
+          index_name: hnsw.index_name.clone(),
+          index,
+        },
+        true,
+      ));
     }
     Ok(PreparedTableTier2 {
       org_id,
@@ -337,8 +323,8 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     if name.is_empty() {
       return None;
     }
-    let mut map = self.gin_map.borrow_mut();
     let mut removed_table = None;
+    let mut map = self.gin_map.borrow_mut();
     map.retain(|(table_id, _), entry| {
       if belongs_to_db(*table_id) && entry.index_name.eq_ignore_ascii_case(name) {
         removed_table = Some(*table_id);
@@ -347,10 +333,21 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
         true
       }
     });
+    let mut backfill = self.gin_backfill_map.borrow_mut();
+    backfill.retain(|(table_id, _), entry| {
+      if belongs_to_db(*table_id) && entry.index_name.eq_ignore_ascii_case(name) {
+        if removed_table.is_none() {
+          removed_table = Some(*table_id);
+        }
+        false
+      } else {
+        true
+      }
+    });
     removed_table
   }
 
-  /// Exports every GIN index snapshot owned by `table_id`.
+  /// Exports every `Public` GIN index snapshot owned by `table_id`.
   pub(crate) fn gin_snapshot_li_for_table(&self, table_id: u64) -> Vec<GinEntrySnapshot> {
     self
       .gin_map
@@ -366,56 +363,6 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
         index_name: entry.index_name.clone(),
       })
       .collect()
-  }
-
-  /// Registers a pre-built KV HNSW index instance on `(table_id, index_id)`.
-  pub(crate) fn register_hnsw_built(&self, req: HnswBuiltReq<B>) {
-    let (key, entry) = build_hnsw_entry(req);
-    self.hnsw_map.borrow_mut().insert(key, entry);
-  }
-
-  /// Exports every HNSW index snapshot owned by `table_id`.
-  pub(crate) fn hnsw_snapshot_li_for_table(&self, table_id: u64) -> Vec<HnswEntrySnapshot> {
-    self
-      .hnsw_map
-      .borrow()
-      .iter()
-      .filter(|&((tid, _index_id), _entry)| *tid == table_id)
-      .map(|((tid, index_id), entry)| HnswEntrySnapshot {
-        table_id: *tid,
-        index_id: *index_id,
-        phys_table_id: entry.phys_table_id,
-        col_id: entry.col_id,
-        metric: entry.metric,
-        index_name: entry.index_name.clone(),
-      })
-      .collect()
-  }
-
-  /// Whether `table_id` owns any registered HNSW index.
-  pub fn has_hnsw(&self, table_id: u64) -> bool {
-    self.hnsw_map.borrow().keys().any(|(t, _)| *t == table_id)
-  }
-
-  /// Removes any HNSW index matching `name` whose table belongs to the caller.
-  pub(crate) fn drop_hnsw_by_name(&self, name: &str, belongs_to_db: impl Fn(u64) -> bool) -> bool {
-    if name.is_empty() {
-      return false;
-    }
-    let mut map = self.hnsw_map.borrow_mut();
-    let before = map.len();
-    map.retain(|(table_id, _), entry| {
-      !(belongs_to_db(*table_id) && entry.index_name.eq_ignore_ascii_case(name))
-    });
-    map.len() != before
-  }
-
-  /// Drops every HNSW index owned by `table_id`.
-  pub fn drop_table_hnsw(&self, table_id: u64) {
-    self
-      .hnsw_map
-      .borrow_mut()
-      .retain(|(t, _), _| *t != table_id);
   }
 
   /// Restores the Tier-2 state of exactly one database.
@@ -523,6 +470,10 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
       .borrow_mut()
       .retain(|(table_id, _), _| !table_id_li.contains(table_id));
     self
+      .gin_backfill_map
+      .borrow_mut()
+      .retain(|(table_id, _), _| !table_id_li.contains(table_id));
+    self
       .hnsw_map
       .borrow_mut()
       .retain(|(table_id, _), _| !table_id_li.contains(table_id));
@@ -539,18 +490,28 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
   /// Drops every GIN index owned by `table_id`.
   pub fn drop_table_gin(&self, table_id: u64) {
     self.gin_map.borrow_mut().retain(|(t, _), _| *t != table_id);
+    self
+      .gin_backfill_map
+      .borrow_mut()
+      .retain(|(t, _), _| *t != table_id);
   }
 
-  /// Whether `table_id` owns any registered GIN index.
+  /// Whether `table_id` owns any registered GIN index (including write-only backfill).
   pub fn has_gin(&self, table_id: u64) -> bool {
     self.gin_map.borrow().keys().any(|(t, _)| *t == table_id)
+      || self
+        .gin_backfill_map
+        .borrow()
+        .keys()
+        .any(|(t, _)| *t == table_id)
   }
 
   /// Unique indexed columns of every GIN index on `table_id`.
   pub(crate) fn gin_col_id_li(&self, table_id: u64) -> Vec<ColId> {
     let map = self.gin_map.borrow();
+    let backfill = self.gin_backfill_map.borrow();
     let mut col_li = Vec::new();
-    for ((t, _), entry) in map.iter() {
+    for ((t, _), entry) in map.iter().chain(backfill.iter()) {
       if *t == table_id && !col_li.contains(&entry.col_id) {
         col_li.push(entry.col_id);
       }
@@ -653,8 +614,10 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
           // borrow is held across a store round trip.
           let entry_li: Vec<GinTextEntry> = {
             let map = self.gin_map.borrow();
+            let backfill = self.gin_backfill_map.borrow();
             map
               .iter()
+              .chain(backfill.iter())
               .chain(staged.iter().map(|(k, e)| (k, e)))
               .filter(|((table, _), _)| *table == table_id)
               .filter_map(|(_, entry)| {
@@ -685,8 +648,10 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
         GinOp::Delete { table_id, handle } => {
           let gin_li: Vec<Rc<ShardedGin>> = {
             let map = self.gin_map.borrow();
+            let backfill = self.gin_backfill_map.borrow();
             map
               .iter()
+              .chain(backfill.iter())
               .chain(staged.iter().map(|(k, e)| (k, e)))
               .filter(|((table, _), _)| *table == table_id)
               .map(|(_, entry)| Rc::clone(&entry.gin))

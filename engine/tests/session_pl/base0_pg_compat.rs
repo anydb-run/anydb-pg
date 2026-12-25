@@ -244,9 +244,12 @@ fn base0_pg_control_and_site_lifecycle_e2e() -> TestResult {
     .await?;
     assert_eq!(cell_str(&tpl_flag_li, 0, 0).as_deref(), Some("t"));
     assert_eq!(cell_str(&tpl_flag_li, 0, 1).as_deref(), Some("f"));
+    let err = login_check(&auth, "base0", "postgres", "site$tpl")
+      .await
+      .expect_err("ALLOW_CONNECTIONS = false must reject connections");
     assert!(
-      login_check(&auth, "base0", "postgres", "site$tpl").await.is_err(),
-      "ALLOW_CONNECTIONS = false must reject connections"
+      err.contains("PermissionDenied"),
+      "expected PermissionDenied for disabled database connections, got: {err}"
     );
 
     exec_all(
@@ -254,7 +257,8 @@ fn base0_pg_control_and_site_lifecycle_e2e() -> TestResult {
       r#"ALTER DATABASE "site$tpl" IS_TEMPLATE = false ALLOW_CONNECTIONS = true;"#,
     )
     .await?;
-    assert!(login_check(&auth, "base0", "postgres", "site$tpl").await.is_ok());
+    let tpl_identity = login_check(&auth, "base0", "postgres", "site$tpl").await?;
+    assert!(tpl_identity.is_superuser);
 
     // 3. Provision org site$1 from template + owner + read-only group + db_acl + db_init.
     exec_all(
@@ -265,9 +269,12 @@ fn base0_pg_control_and_site_lifecycle_e2e() -> TestResult {
       "#,
     )
     .await?;
+    let err = login_check(&auth, "base0", "site$1$ro", "site$0")
+      .await
+      .expect_err("NOLOGIN role must be rejected");
     assert!(
-      login_check(&auth, "base0", "site$1$ro", "site$0").await.is_err(),
-      "NOLOGIN role must be rejected"
+      err.contains("InvalidCredential"),
+      "expected InvalidCredential for NOLOGIN role, got: {err}"
     );
     exec_all(
       &mut site0,
@@ -387,9 +394,12 @@ fn base0_pg_control_and_site_lifecycle_e2e() -> TestResult {
     assert!(
       !login_check(&auth, "base0", "site$1$app", "site$1").await?.is_superuser
     );
+    let err = login_check(&auth, "base0", "site$1$app", "site$0")
+      .await
+      .expect_err("site$1$app must not access control DB site$0");
     assert!(
-      login_check(&auth, "base0", "site$1$app", "site$0").await.is_err(),
-      "site$1$app must not access control DB site$0"
+      err.contains("InvalidCredential"),
+      "expected InvalidCredential on unauthorized DB, got: {err}"
     );
 
     let role_li = query_row_li(
@@ -447,7 +457,13 @@ fn base0_pg_control_and_site_lifecycle_e2e() -> TestResult {
       "#,
     )
     .await?;
-    assert!(login_check(&auth, "base0", "site$1$app", "site$1").await.is_err());
+    let err = login_check(&auth, "base0", "site$1$app", "site$1")
+      .await
+      .expect_err("NOLOGIN role must fail subsequent login");
+    assert!(
+      err.contains("InvalidCredential"),
+      "expected InvalidCredential after ALTER ROLE NOLOGIN, got: {err}"
+    );
 
     let _ = query_row_li(
       &mut site0,
@@ -599,15 +615,19 @@ fn pg_stateless_peer_ha_acl_seq_template_e2e() -> TestResult {
       let mut ro_b = EmbedSqlSession::new(Rc::clone(&node_b), ro_b_id);
       let ro_read = query_row_li(&mut ro_b, "SELECT body FROM dev_note WHERE id = 1;").await?;
       assert_eq!(cell_str(&ro_read, 0, 0).as_deref(), Some("peer-ha"));
+      let insert_err = exec_all(&mut ro_b, "INSERT INTO item (v) VALUES ('denied');")
+        .await
+        .expect_err("read-only peer role must be rejected on INSERT");
       assert!(
-        exec_all(&mut ro_b, "INSERT INTO item (v) VALUES ('denied');")
-          .await
-          .is_err(),
-        "read-only peer role must be rejected on INSERT"
+        insert_err.contains("(42501)"),
+        "expected SQLSTATE 42501 on read-only INSERT, got: {insert_err}"
       );
+      let trunc_err = exec_all(&mut ro_b, "TRUNCATE TABLE item;")
+        .await
+        .expect_err("read-only peer role must be rejected on TRUNCATE");
       assert!(
-        exec_all(&mut ro_b, "TRUNCATE TABLE item;").await.is_err(),
-        "read-only peer role must be rejected on TRUNCATE"
+        trunc_err.contains("(42501)"),
+        "expected SQLSTATE 42501 on read-only TRUNCATE, got: {trunc_err}"
       );
 
       Ok(())

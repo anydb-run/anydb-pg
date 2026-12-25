@@ -362,10 +362,19 @@ fn vector_desc_is_not_pushed() -> Result<(), Error> {
 #[test]
 fn pg19_virtual_catalogs_and_unknown_type_sqlstate() -> Result<(), Error> {
   let schema = plain_schema()?;
-  assert!(bind(&schema, "SELECT gss_authenticated FROM pg_stat_gssapi").is_ok());
-  assert!(bind(&schema, "SELECT usename FROM pg_user").is_ok());
-  assert!(bind(&schema, "SELECT seqrelid FROM pg_sequence").is_ok());
-  assert!(bind(&schema, "SELECT datlocale FROM pg_database").is_ok());
+  for (sql, expected_col) in [
+    (
+      "SELECT gss_authenticated FROM pg_stat_gssapi",
+      "gss_authenticated",
+    ),
+    ("SELECT usename FROM pg_user", "usename"),
+    ("SELECT seqrelid FROM pg_sequence", "seqrelid"),
+    ("SELECT datlocale FROM pg_database", "datlocale"),
+  ] {
+    let plan = bind(&schema, sql)?;
+    assert_eq!(plan.output_li().len(), 1, "{sql}");
+    assert_eq!(plan.as_ref().output_name(0), Some(expected_col), "{sql}");
+  }
 
   let error = SchemaSnapshot::from_ddl("CREATE TABLE bad (x no_such_type);").err();
   assert_eq!(

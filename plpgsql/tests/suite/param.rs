@@ -313,3 +313,42 @@ fn positional_param_numbering_skips_out_arg() {
   let result = invoke(&func, &mut host, &[int(5)], CallCfg::nested()).expect("runs");
   assert_eq!(result.row_li, vec![vec![int(5)]]);
 }
+
+#[test]
+fn out_heterogeneous_array_raises_42804_and_setof_scalar_truncates_in_place() {
+  let bad_out = compile(
+    r#"
+    CREATE FUNCTION bad_out_arr(OUT items int[]) LANGUAGE plpgsql AS $$
+    BEGIN
+      items[1] := 1;
+      items[2] := 'bad';
+    END;
+    $$;
+    "#,
+  );
+  let mut host = MockHost::new();
+  let err = invoke(&bad_out, &mut host, &[], CallCfg::nested())
+    .expect_err("heterogeneous OUT array must return 42804 instead of NULL");
+  assert_eq!(err.sqlstate(), "42804");
+  assert!(
+    err.to_string().contains("cannot build array value:"),
+    "unexpected error message: {err}"
+  );
+
+  let setof = compile(
+    r#"
+    CREATE FUNCTION multi_col_setof() RETURNS SETOF int LANGUAGE plpgsql AS $$
+    BEGIN
+      RETURN QUERY SELECT 1, 2;
+    END;
+    $$;
+    "#,
+  );
+  let mut setof_host = MockHost::new().with_result(outcome(
+    &["a", "b"],
+    vec![vec![int(10), int(20)], vec![int(30), int(40)]],
+  ));
+  let res = invoke(&setof, &mut setof_host, &[], CallCfg::nested()).expect("runs");
+  assert_eq!(res.row_li, vec![vec![int(10)], vec![int(30)]]);
+  assert_eq!(res.col_li, vec!["?column?"]);
+}

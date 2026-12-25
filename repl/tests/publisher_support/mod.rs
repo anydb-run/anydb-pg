@@ -7,7 +7,7 @@ use anydb_base::{
   ColId, DatabaseId, OrgId, OwnedDatum, RoleId, SchemaId, SqlType, TableId, TierPolicy, Tso,
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
-use anydb_cdc::CdcChange;
+use anydb_cdc::{CdcChange, OwnedMutation};
 use anydb_pg_proto::{PgOutputMsg, PgOutputVersion, ReplFrame, ReplMsg, ReplStreamSpi};
 use anydb_pg_repl::{
   ChangeBatch, Origin, PgReplStream, ReplBackend, ReplConfig, ReplWrite, Result, SlotState,
@@ -241,10 +241,13 @@ pub fn cdc_event(
   value: Option<Vec<u8>>,
   old_value: Option<Vec<u8>>,
 ) -> CdcChange {
+  let change = match op {
+    ChangeOp::Put => OwnedMutation::Put(value.unwrap_or_default()),
+    ChangeOp::Delete => OwnedMutation::Delete,
+  };
   CdcChange {
-    op,
+    change,
     key,
-    value,
     old_value,
     start_ts: Tso::new(start_ts),
     commit_ts: Tso::new(commit_ts),

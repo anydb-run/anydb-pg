@@ -48,7 +48,7 @@ pub(super) async fn rollback_created_database<B: KvStore + Clone + 'static>(
       );
     }
   }
-  let _ = catalog_store::delete_obj_acl(
+  if let Err(err) = catalog_store::delete_obj_acl(
     &engine.catalog.kv,
     org_id,
     db_id,
@@ -56,7 +56,13 @@ pub(super) async fn rollback_created_database<B: KvStore + Clone + 'static>(
     db_id.get(),
     budget,
   )
-  .await;
+  .await
+  {
+    log::warn!(
+      "anydb: rollback could not delete acl for database {}: {err}",
+      db_id.get()
+    );
+  }
   engine
     .catalog
     .acl

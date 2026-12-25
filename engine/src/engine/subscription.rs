@@ -4,8 +4,8 @@ use core::cell::Cell;
 use std::{rc::Rc, time::Instant};
 
 use anydb_autoid::{KvAutoIdStore, SysIdAllocator};
-use anydb_base::{DatabaseId, KeyRange, LeaseOwnerId};
-use anydb_catalog::{Catalog, CatalogInvalidation, hlc_to_tso_u64};
+use anydb_base::{DatabaseId, KeyRange, LeaseOwnerId, hlc_to_tso_u64};
+use anydb_catalog::{Catalog, CatalogInvalidation};
 use anydb_spi_kv::{KvStore, KvTxn};
 use anydb_spi_tenant::SessionIdentity;
 use hio::{try_spawn_local, yield_now};
@@ -109,7 +109,7 @@ impl<B: KvStore + Clone + 'static> SubscriptionHandles<B> {
     let weak_sub = Rc::downgrade(&self.sub_abort);
     let owner_id = self.owner_for_run(run_id);
     let on_exit: Rc<dyn Fn(u64)> = Rc::new(move |run_id| {
-      done.set(true);
+      done.mark_done();
       SUB_RUN_DONE.with(|done_map| {
         done_map.borrow_mut().remove(&run_id);
       });
@@ -396,7 +396,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     db_id: DatabaseId,
     pg_oid: u32,
     name: &str,
-  ) -> (u64, AbortToken, Rc<Cell<bool>>) {
+  ) -> (u64, AbortToken, DoneFlag) {
     register_in_map(&self.cluster.sub_abort, org_id, db_id, pg_oid, name)
   }
 

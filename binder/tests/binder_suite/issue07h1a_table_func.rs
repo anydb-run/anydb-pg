@@ -50,7 +50,15 @@ fn jsonb_to_recordset_requires_and_applies_the_column_list() -> Result<(), Error
   assert_eq!(tf.col_def_li[0].1, SqlType::Int8);
 
   let missing = bind("SELECT * FROM jsonb_to_record('{}') AS t");
-  assert!(missing.is_err(), "a column definition list is required");
+  assert!(
+    matches!(
+      missing,
+      Err(Error::InvalidParameter(
+        "a column definition list is required for functions returning record"
+      ))
+    ),
+    "unexpected error: {missing:?}"
+  );
   Ok(())
 }
 

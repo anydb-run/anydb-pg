@@ -268,7 +268,11 @@ async fn serve_core(core: usize) -> io::Result<Vec<hio::JoinHandle<anydb_pg_net:
 
   let (tcp, uds) = tcp.expect("listener on every core");
   let stop = Shutdown::new();
-  assert!(stop.arm().is_ok());
+  stop.arm().expect("arm shutdown signals");
+  assert!(
+    !stop.hit(),
+    "arming shutdown signals must not trigger shutdown immediately"
+  );
   let mut task_li = Vec::with_capacity(2);
 
   let tcp_stop = stop.clone();

@@ -8,11 +8,12 @@ use std::{mem::size_of, rc::Rc};
 
 use anydb_base::{ColId, OidMap, SqlType};
 use anydb_catalog::{ColumnMeta, GeneratedKind, TableMeta};
+use ihash::{HashSet, HashSetExt};
 
 use crate::{
   backend::{MetaEvent, in_scope},
   pgoutput,
-  sink::{PgReplSink, ReplBackend, Result},
+  sink::{Error, PgReplSink, ReplBackend, Result},
 };
 
 /// One cached relation descriptor with its schema and projections.
@@ -31,12 +32,8 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
   pub async fn apply_meta(&mut self, commit_ts: u64, meta: &MetaEvent) -> Result<()> {
     match meta {
       MetaEvent::Relation { phys_table_id, .. } => {
-        if let Some(cache) = self.relation_map.as_mut() {
-          cache.remove(phys_table_id);
-        }
-        if let Some(cache) = self.relation_sent.as_mut() {
-          cache.remove(phys_table_id);
-        }
+        self.relation_map.remove(phys_table_id);
+        self.relation_sent.remove(phys_table_id);
       }
       MetaEvent::Truncate {
         phys_table_id,
@@ -53,12 +50,8 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
           return Ok(());
         }
         self.ensure_begin(commit_ts)?;
-        if let Some(cache) = self.relation_map.as_mut() {
-          cache.remove(phys_table_id);
-        }
-        if let Some(cache) = self.relation_sent.as_mut() {
-          cache.remove(phys_table_id);
-        }
+        self.relation_map.remove(phys_table_id);
+        self.relation_sent.remove(phys_table_id);
         self.ensure_relation(commit_ts, *phys_table_id, &relation)?;
         self.queue_msg(
           commit_ts,
@@ -79,34 +72,26 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
 
   /// Loads a relation descriptor, caching it per physical table.
   async fn relation(&mut self, phys_table_id: i64) -> Result<Option<Rc<CachedRelation>>> {
-    if let Some(relation) = self
-      .relation_map
-      .as_mut()
-      .and_then(|cache| cache.get(&phys_table_id))
-    {
+    if let Some(relation) = self.relation_map.get(&phys_table_id) {
       return Ok(Some(Rc::clone(relation)));
     }
     let Some(meta) = self.backend.table(phys_table_id).await? else {
       return Ok(None);
     };
     let schema_id = meta.schema_id.get();
-    let schema = match self
-      .schema_map
-      .as_mut()
-      .and_then(|cache| cache.get(&schema_id).cloned())
-    {
+    let schema = match self.schema_map.get(&schema_id).cloned() {
       Some(schema) => schema,
       None => {
         let schema = self.backend.schema_name(schema_id).await?;
-        if let Some(cache) = self.schema_map.as_mut() {
-          let weight = size_of::<u64>()
-            .saturating_add(size_of::<String>())
-            .saturating_add(schema.capacity());
-          if weight <= cache.max_weight() {
-            let _ = cache.insert_on_evict(schema_id, schema.clone(), weight, |_, _, _| {});
-          } else {
-            cache.remove(&schema_id);
-          }
+        let weight = size_of::<u64>()
+          .saturating_add(size_of::<String>())
+          .saturating_add(schema.capacity());
+        if weight <= self.schema_map.max_weight() {
+          let _ = self
+            .schema_map
+            .insert_on_evict(schema_id, schema.clone(), weight, |_, _, _| {});
+        } else {
+          self.schema_map.remove(&schema_id);
         }
         schema
       }
@@ -126,10 +111,12 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       .map(|column| pgoutput::column_enc_type(column.pg_type, column.elem_type))
       .collect();
     let key_li = pgoutput::key_col_li(&meta);
+    let mut key_set = HashSet::with_capacity(key_li.len());
+    key_set.extend(key_li);
     let key_index_li = projection_li
       .iter()
       .enumerate()
-      .filter(|(_, column)| key_li.contains(column))
+      .filter(|(_, column)| key_set.contains(*column))
       .map(|(index, _)| index)
       .collect();
     let relation = Rc::new(CachedRelation {
@@ -140,13 +127,16 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       ext_array_li,
       enc_type_li,
     });
-    if let Some(cache) = self.relation_map.as_mut() {
-      let weight = cached_relation_weight(&relation);
-      if weight <= cache.max_weight() {
-        let _ = cache.insert_on_evict(phys_table_id, Rc::clone(&relation), weight, |_, _, _| {});
-      } else {
-        cache.remove(&phys_table_id);
-      }
+    let weight = cached_relation_weight(&relation);
+    if weight <= self.relation_map.max_weight() {
+      let _ = self.relation_map.insert_on_evict(
+        phys_table_id,
+        Rc::clone(&relation),
+        weight,
+        |_, _, _| {},
+      );
+    } else {
+      self.relation_map.remove(&phys_table_id);
     }
     Ok(Some(relation))
   }
@@ -158,23 +148,44 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
     phys_table_id: i64,
     relation: &CachedRelation,
   ) -> Result<()> {
-    if let Some(cache) = self.relation_sent.as_mut() {
-      if cache.get(&phys_table_id).is_some() {
-        return Ok(());
-      }
-      let weight = size_of::<i64>();
-      if weight <= cache.max_weight() {
-        let _ = cache.insert_on_evict(phys_table_id, (), weight, |_, _, _| {});
-      } else {
-        cache.remove(&phys_table_id);
-      }
+    if self.relation_sent.get(&phys_table_id).is_some() {
+      return Ok(());
+    }
+    // Encode the `Relation` frame before announcing extension types so an
+    // immediate `BufferOverflow` never consumes one-shot `Type` markers.
+    let rel_body = self.encode_msg_body(
+      commit_ts,
+      pgoutput::relation(&relation.meta, &relation.schema),
+    )?;
+    if self.pending_byte_cnt.saturating_add(rel_body.len()) > self.cfg.max_buffer_len {
+      self.recycle(rel_body);
+      return Err(Error::BufferOverflow(self.cfg.max_buffer_len));
     }
     let announce_li = self.type_cache.announce_table(&relation.meta);
+    let mut body_li = Vec::with_capacity(announce_li.len().saturating_add(1));
     for message in announce_li {
-      self.queue_msg(commit_ts, message)?;
+      match self.encode_msg_body(commit_ts, message) {
+        Ok(body) => body_li.push(body),
+        Err(err) => {
+          self.recycle(rel_body);
+          for body in body_li {
+            self.recycle(body);
+          }
+          return Err(err);
+        }
+      }
     }
-    let message = pgoutput::relation(&relation.meta, &relation.schema);
-    self.queue_msg(commit_ts, message)
+    body_li.push(rel_body);
+    self.push_body_atomic(body_li)?;
+    let weight = size_of::<i64>();
+    if weight <= self.relation_sent.max_weight() {
+      let _ = self
+        .relation_sent
+        .insert_on_evict(phys_table_id, (), weight, |_, _, _| {});
+    } else {
+      self.relation_sent.remove(&phys_table_id);
+    }
+    Ok(())
   }
 
   /// Whether `pg_oid` belongs to the publication set.

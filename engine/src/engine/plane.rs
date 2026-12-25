@@ -7,17 +7,15 @@
 //! and the plugin registry.
 
 use core::{cell::Cell, result::Result as CoreResult, time::Duration};
-use std::{rc::Rc, time::Instant};
+use std::rc::Rc;
 
 use anydb_base::{
   BoundedLru, DatabaseId, MetaUsageCtx, MetaUsageDelta, OrgId, RawUsageDelta, UserId, now_ms,
 };
 use anydb_plan::plan_cache::SharedPlanCache;
 use anydb_usage::{HOUR_MS, LocalMetaUsageBatch, LocalMetaUsageMap, LocalUsageBatch};
-use hio::yield_now;
 use hio_chan::{AsyncTx, TrySendErr, spsc};
-use hio_ctrl::ExpBackoff;
-use hio_exec::{sleep, timeout};
+use hio_exec::timeout;
 
 use super::{
   catalog_view::{CatalogSnapCache, StatsTableCache, SysViewSnapCache},
@@ -63,34 +61,13 @@ pub(crate) const PLAN_CACHE_BYTE_CAP: usize = 32 * 1024 * 1024;
 /// Per-worker SPSC sender carrying aggregated usage batches to the Infra core.
 pub(crate) type LocalUsageTx = AsyncTx<spsc::Ring<LocalUsageBatch>>;
 
-/// Retries one metadata batch until the shared ring accepts it or the bounded
-/// shutdown wait expires, yielding first before backing off exponentially.
+/// Awaits consumer-driven ring space for one metadata batch until `wait` expires.
 async fn send_meta_batch_backpressure(
   sink: &UsageSink,
   batch: LocalMetaUsageBatch,
   wait: Duration,
 ) -> CoreResult<(), LocalMetaUsageBatch> {
-  let start = Instant::now();
-  let mut pending = batch;
-  let mut yield_cnt = 0_u8;
-  let mut backoff = ExpBackoff::new(50, 5_000, 7).state();
-  loop {
-    match sink.try_send_meta_batch(pending) {
-      Ok(()) => return Ok(()),
-      Err(batch) => pending = batch,
-    }
-    let elapsed = start.elapsed();
-    if sink.is_closed() || elapsed >= wait {
-      return Err(pending);
-    }
-    if yield_cnt < 4 {
-      yield_cnt += 1;
-      yield_now().await;
-    } else {
-      let rem = wait.saturating_sub(elapsed);
-      sleep(backoff.next_delay().min(rem)).await;
-    }
-  }
+  sink.send_meta_batch_timeout(batch, wait).await
 }
 
 impl<B: KvStore + Clone + 'static> EngineCtx<B> {

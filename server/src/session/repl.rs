@@ -143,89 +143,109 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     stream: &mut R::Stream,
     abort: &AbortToken,
   ) -> Result<Control> {
+    const REPL_FAIR_QUOTA: usize = 8;
     let threshold = self.conn.stream.cfg().flush_threshold;
     loop {
-      if self.conn.stream.has_buffered_input() {
-        if let Some(control) = self.drain_repl_inbound(stream, abort).await? {
-          return Ok(control);
-        }
-        continue;
-      }
-      enum LoopStep {
-        Inbound,
-        OutQueued { flush_now: bool },
-        OutEnd,
-        OutErr(Box<PgDiag>),
-        Abort,
-      }
-      // Probe `stream.next_frame` once without cancelling it on `Pending` so ready
-      // `CopyData` frames coalesce up to `flush_threshold`, flushing queued bytes
-      // as soon as the outbound stream suspends or the loop waits on the socket.
-      let step = {
-        let mut next_fut = pin!(stream.next_frame(abort));
-        let immediate = poll_fn(|cx| match next_fut.as_mut().poll(cx) {
+      // Inbound phase: consume at most `REPL_FAIR_QUOTA` ready frames per turn
+      // so continuous subscriber feedback cannot starve outbound `CopyData`.
+      let mut inbound_ready = self.conn.stream.has_buffered_input();
+      if !inbound_ready {
+        let mut wait_fut = pin!(self.conn.wait_readable());
+        if let Some(res) = poll_fn(|cx| match wait_fut.as_mut().poll(cx) {
           Poll::Ready(out) => Poll::Ready(Some(out)),
           Poll::Pending => Poll::Ready(None),
         })
-        .await;
-        let outcome = match immediate {
-          Some(out) => Either::Right(Either::Left(out)),
-          None => {
-            if self.conn.stream.pending_out() > 0 {
-              self.conn.flush().await?;
-            }
-            let driver_abort = self.driver_abort.clone();
-            select(
-              self.conn.wait_readable(),
-              select(next_fut, select(abort.aborted(), driver_abort.aborted())),
-            )
-            .await
-          }
-        };
-        match outcome {
-          Either::Left(res) => {
-            res?;
-            LoopStep::Inbound
-          }
-          Either::Right(Either::Left(Ok(Some(frame)))) => {
-            let flush_now = matches!(frame, ReplFrame::CopyBothStart);
-            self.send_repl_frame(frame)?;
-            LoopStep::OutQueued { flush_now }
-          }
-          Either::Right(Either::Left(Ok(None))) => LoopStep::OutEnd,
-          Either::Right(Either::Left(Err(diag))) => LoopStep::OutErr(diag),
-          Either::Right(Either::Right(_)) => LoopStep::Abort,
+        .await
+        {
+          res?;
+          inbound_ready = true;
         }
-      };
-      match step {
-        LoopStep::Inbound => {
+      }
+      if inbound_ready {
+        for _ in 0..REPL_FAIR_QUOTA {
           if let Some(control) = self.drain_repl_inbound(stream, abort).await? {
             return Ok(control);
           }
-        }
-        LoopStep::OutQueued { flush_now } => {
-          if flush_now || self.conn.stream.pending_out() >= threshold {
-            self.conn.flush().await?;
+          if !self.conn.stream.has_buffered_input() {
+            break;
           }
         }
-        LoopStep::OutEnd => {
-          if abort.is_aborted() {
+      }
+
+      // Outbound phase: forward at most `REPL_FAIR_QUOTA` ready frames per turn
+      // before yielding back to inbound checks so sustained `CopyData` cannot
+      // starve `StandbyStatusUpdate`, `CopyDone`, or `Terminate`.
+      for _ in 0..REPL_FAIR_QUOTA {
+        enum OutStep {
+          Queued { flush_now: bool },
+          End,
+          Err(Box<PgDiag>),
+          Abort,
+          YieldInbound,
+        }
+        let step = {
+          let mut next_fut = pin!(stream.next_frame(abort));
+          let immediate = poll_fn(|cx| match next_fut.as_mut().poll(cx) {
+            Poll::Ready(out) => Poll::Ready(Some(out)),
+            Poll::Pending => Poll::Ready(None),
+          })
+          .await;
+          let outcome = match immediate {
+            Some(out) => Either::Right(Either::Left(out)),
+            None => {
+              if self.conn.stream.has_buffered_input() {
+                break;
+              }
+              if self.conn.stream.pending_out() > 0 {
+                self.conn.flush().await?;
+              }
+              let driver_abort = self.driver_abort.clone();
+              select(
+                self.conn.wait_readable(),
+                select(next_fut, select(abort.aborted(), driver_abort.aborted())),
+              )
+              .await
+            }
+          };
+          match outcome {
+            Either::Left(res) => {
+              res?;
+              OutStep::YieldInbound
+            }
+            Either::Right(Either::Left(Ok(Some(frame)))) => {
+              let flush_now = matches!(frame, ReplFrame::CopyBothStart);
+              self.send_repl_frame(frame)?;
+              OutStep::Queued { flush_now }
+            }
+            Either::Right(Either::Left(Ok(None))) => OutStep::End,
+            Either::Right(Either::Left(Err(diag))) => OutStep::Err(diag),
+            Either::Right(Either::Right(_)) => OutStep::Abort,
+          }
+        };
+        match step {
+          OutStep::YieldInbound => break,
+          OutStep::Queued { flush_now } => {
+            if flush_now || self.conn.stream.pending_out() >= threshold {
+              self.conn.flush().await?;
+            }
+          }
+          OutStep::End => {
+            if abort.is_aborted() {
+              let _ = stream.finish(abort).await;
+              return Ok(Control::Close);
+            }
+            return self.finish_copy(stream, abort).await;
+          }
+          OutStep::Err(diag) => {
+            encode::send_error(&mut self.conn, &diag)?;
+            self.conn.flush().await?;
+            let _ = stream.finish(abort).await;
+            return Ok(Control::StopBatch);
+          }
+          OutStep::Abort => {
             let _ = stream.finish(abort).await;
             return Ok(Control::Close);
           }
-          self.finish_copy(stream, abort).await?;
-          self.conn.flush().await?;
-          return Ok(Control::Continue);
-        }
-        LoopStep::OutErr(diag) => {
-          encode::send_error(&mut self.conn, &diag)?;
-          self.conn.flush().await?;
-          let _ = stream.finish(abort).await;
-          return Ok(Control::StopBatch);
-        }
-        LoopStep::Abort => {
-          let _ = stream.finish(abort).await;
-          return Ok(Control::Close);
         }
       }
     }
@@ -274,8 +294,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         return Ok(Some(Control::Close));
       }
       Some(b'c' | b'f') => {
-        self.finish_copy(stream, abort).await?;
-        return Ok(Some(Control::Continue));
+        let control = self.finish_copy(stream, abort).await?;
+        return Ok(Some(control));
       }
       Some(_) => {}
       None => {
@@ -286,16 +306,28 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     Ok(None)
   }
 
-  /// Ends the copy session with `CopyDone` and the `COPY 0` tag.
+  /// Ends the copy session with `CopyDone` and `COPY 0`, or sends an
+  /// `ErrorResponse` when `stream.finish` fails instead of faking success.
   pub(super) async fn finish_copy(
     &mut self,
     stream: &mut R::Stream,
     abort: &AbortToken,
-  ) -> Result<()> {
-    let _ = stream.finish(abort).await;
+  ) -> Result<Control> {
+    if let Err(diag) = stream.finish(abort).await {
+      log::warn!(
+        "replication copy finish failed for pid {}: {} ({})",
+        self.pid,
+        diag.message,
+        diag.sqlstate
+      );
+      encode::send_error(&mut self.conn, &diag)?;
+      self.conn.flush().await?;
+      return Ok(Control::StopBatch);
+    }
     encode::send_be(&mut self.conn, &BeMessage::CopyDone)?;
     encode::send_command(&mut self.conn, "COPY 0")?;
-    Ok(())
+    self.conn.flush().await?;
+    Ok(Control::Continue)
   }
 
   /// Encodes one outbound replication frame into the pending write segment.

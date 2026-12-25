@@ -150,13 +150,15 @@ fn parked_db_terminate_covers_every_matching_session() -> TestResult {
       let other_db = DatabaseId::new(42);
       let other_org = OrgId::new(32);
       let idle = IdlePoolGroup::default();
+      let (_core, slots) = crate::cdc_invalidation::attach_listener_slots(&idle)?;
       for (pid, owner, database) in [
         (301, org, db),
         (302, org, db),
         (303, org, other_db),
         (304, other_org, db),
       ] {
-        idle.test_insert(
+        crate::cdc_invalidation::park_test_session(
+          &slots,
           pid,
           owner,
           database,
@@ -168,8 +170,8 @@ fn parked_db_terminate_covers_every_matching_session() -> TestResult {
         .register_local_abort_hook(0, LocalAbortHook::new(CancelRegistry::new()?, idle.clone()));
       assert_eq!(engine.local_db_session_cnt(org, db), 2);
       assert_eq!(engine.terminate_local_db_sessions(org, db), 2);
-      assert!(idle.test_is_aborted(301) && idle.test_is_aborted(302));
-      assert!(!idle.test_is_aborted(303) && !idle.test_is_aborted(304));
+      assert!(slots.test_is_aborted(301) && slots.test_is_aborted(302));
+      assert!(!slots.test_is_aborted(303) && !slots.test_is_aborted(304));
       Ok::<(), Box<dyn error::Error>>(())
     }))
     .map_err(|err| err.to_string())?;
@@ -187,7 +189,15 @@ fn parked_activity_lists_complete_fields() -> TestResult {
       let org = OrgId::new(51);
       let db = DatabaseId::new(61);
       let idle = IdlePoolGroup::default();
-      idle.test_insert(401, org, db, Tso::new(9), CancelSecret::Mac([7; 4]));
+      let (_core, slots) = crate::cdc_invalidation::attach_listener_slots(&idle)?;
+      crate::cdc_invalidation::park_test_session(
+        &slots,
+        401,
+        org,
+        db,
+        Tso::new(9),
+        CancelSecret::Mac([7; 4]),
+      );
       engine
         .register_local_abort_hook(0, LocalAbortHook::new(CancelRegistry::new()?, idle.clone()));
       let rows = engine.cluster_activity_all_li();

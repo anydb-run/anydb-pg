@@ -3,7 +3,7 @@
 use anydb_base::{DatabaseId, OidMap, OrgId, OwnedDatum, RoleId, SchemaId, SqlType};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_sysview::{
-  AvailableExtensionMeta, ExtensionMeta, Lookup, MetaSource, RoutineMeta, SessionAuth,
+  AvailableExtensionMeta, Error, ExtensionMeta, Lookup, MetaSource, RoutineMeta, SessionAuth,
   SnapshotSource, SysContext, SysFuncEval, VirtualSysTableScan, relation_in, schema_pg_oid,
 };
 use anydb_plan::SchemaSnapshot;
@@ -67,18 +67,21 @@ fn reg_names_validate_oids_and_handle_quotes() {
   );
   assert_eq!(regtype("JSON").expect("unquoted folds"), OidMap::JSON);
   // A quoted identifier keeps its case, so `"JSON"` is not `json`.
-  assert!(regtype("\"JSON\"").is_err());
-  assert!(regtype("public.json").is_err());
+  assert!(matches!(regtype("\"JSON\""), Err(Error::NotFound(_))));
+  assert!(matches!(regtype("public.json"), Err(Error::NotFound(_))));
   // A bare number is an OID only when the type actually exists.
   assert_eq!(regtype("114").expect("checked oid"), OidMap::JSON);
-  assert!(regtype("999999").is_err());
+  assert!(matches!(regtype("999999"), Err(Error::NotFound(_))));
 
   let regproc = |text: &str| eval.resolve_reg_id(SqlType::Regproc, text);
   let plain = regproc("current_setting").expect("by name");
   assert_eq!(regproc("current_setting(text)").expect("signature"), plain);
   assert_eq!(regproc("CURRENT_SETTING").expect("folds"), plain);
-  assert!(regproc("current_setting(int4)").is_err());
-  assert!(regproc("999999").is_err());
+  assert!(matches!(
+    regproc("current_setting(int4)"),
+    Err(Error::NotFound(_))
+  ));
+  assert!(matches!(regproc("999999"), Err(Error::NotFound(_))));
 
   let regnamespace = |text: &str| eval.resolve_reg_id(SqlType::Regnamespace, text);
   assert_eq!(
@@ -90,15 +93,18 @@ fn reg_names_validate_oids_and_handle_quotes() {
     )
   );
   assert_eq!(regnamespace("11").expect("pg_catalog"), 11);
-  assert!(regnamespace("999999").is_err());
+  assert!(matches!(regnamespace("999999"), Err(Error::NotFound(_))));
 
   let regclass = |text: &str| eval.resolve_reg_id(SqlType::Regclass, text);
   assert_eq!(
     regclass("public.orders").expect("orders"),
     regclass("public.\"orders\"").expect("quoted orders")
   );
-  assert!(regclass("999999").is_err());
-  assert!(regclass("\"Public\".orders").is_err());
+  assert!(matches!(regclass("999999"), Err(Error::NotFound(_))));
+  assert!(matches!(
+    regclass("\"Public\".orders"),
+    Err(Error::NotFound(_))
+  ));
 }
 
 #[test]
@@ -141,14 +147,26 @@ fn parse_ident_folds_quotes_and_rejects_junk() {
     &parse(&mut eval, "a.", Some(false)).expect("trailing dot lenient"),
     &["a", ""],
   );
-  assert!(parse(&mut eval, "a.", None).is_err());
-  assert!(parse(&mut eval, "a..b", Some(false)).is_err());
-  assert!(parse(&mut eval, "a b", None).is_err());
+  assert!(matches!(
+    parse(&mut eval, "a.", None),
+    Err(Error::InvalidArgument { .. })
+  ));
+  assert!(matches!(
+    parse(&mut eval, "a..b", Some(false)),
+    Err(Error::InvalidArgument { .. })
+  ));
+  assert!(matches!(
+    parse(&mut eval, "a b", None),
+    Err(Error::InvalidArgument { .. })
+  ));
   expect(
     &parse(&mut eval, "a b", Some(false)).expect("trailing junk ignored"),
     &["a"],
   );
-  assert!(parse(&mut eval, "  ", None).is_err());
+  assert!(matches!(
+    parse(&mut eval, "  ", None),
+    Err(Error::InvalidArgument { .. })
+  ));
 }
 
 #[test]
@@ -297,7 +315,10 @@ fn privilege_updatable_and_description_functions() {
     OwnedDatum::Bool(false)
   );
   assert!(
-    call(&mut eval, "has_schema_privilege", &["public", "bogus"]).is_err(),
+    matches!(
+      call(&mut eval, "has_schema_privilege", &["public", "bogus"]),
+      Err(Error::InvalidArgument { .. })
+    ),
     "invalid privilege strings must be rejected"
   );
   assert_eq!(

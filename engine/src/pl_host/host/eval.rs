@@ -72,8 +72,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     }
     *self.transition_map.borrow_mut() = next_map;
     self.rebuild_transition_catalog();
-    self.plan_cache.borrow_mut().clear();
-    self.plan_li.borrow_mut().clear();
+    self.clear_plan_cache();
   }
 
   /// Unmounts every transition alias once the `AFTER` phase exits.
@@ -83,8 +82,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     }
     self.transition_map.borrow_mut().clear();
     self.rebuild_transition_catalog();
-    self.plan_cache.borrow_mut().clear();
-    self.plan_li.borrow_mut().clear();
+    self.clear_plan_cache();
   }
 
   pub(in crate::pl_host) fn rebuild_transition_catalog(&self) {

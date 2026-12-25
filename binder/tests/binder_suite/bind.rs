@@ -91,9 +91,20 @@ fn user_placeholder_expands_to_the_user_schema() -> Result<(), Error> {
 #[test]
 fn two_part_names_and_system_catalogs_resolve() -> Result<(), Error> {
   let schema = schema()?;
-  assert!(bind(&schema, "SELECT id FROM public.t").is_ok());
-  assert!(bind(&schema, "SELECT relname FROM pg_catalog.pg_class").is_ok());
-  assert!(bind(&schema, "SELECT table_name FROM information_schema.tables").is_ok());
+  let public_t = bind(&schema, "SELECT id FROM public.t")?;
+  assert_eq!(
+    find_scan(&public_t, public_t.root()).map(|scan| scan.table_id),
+    table_id(&schema, "public", "t")
+  );
+  assert_eq!(public_t.as_ref().output_name(0), Some("id"));
+
+  let pg_class = bind(&schema, "SELECT relname FROM pg_catalog.pg_class")?;
+  assert_eq!(pg_class.output_li().len(), 1);
+  assert_eq!(pg_class.as_ref().output_name(0), Some("relname"));
+
+  let info_tables = bind(&schema, "SELECT table_name FROM information_schema.tables")?;
+  assert_eq!(info_tables.output_li().len(), 1);
+  assert_eq!(info_tables.as_ref().output_name(0), Some("table_name"));
   Ok(())
 }
 

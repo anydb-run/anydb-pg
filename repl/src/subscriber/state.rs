@@ -110,6 +110,12 @@ impl InboundState {
     self.applied_lsn
   }
 
+  /// Transaction id of the open streamed transaction, if any.
+  #[inline]
+  pub const fn active_stream_xid(&self) -> Option<u32> {
+    self.active_stream_xid
+  }
+
   /// Dynamic extension OID registry learned from `Type ('Y')` or `pg_type`.
   #[inline]
   pub const fn oid_map(&self) -> &DynamicOidMap {
@@ -338,11 +344,15 @@ impl InboundState {
       }
       PgOutputMsg::StreamAbort { xid, subxid, .. } => {
         if subxid == xid {
+          if self.active_stream_xid != Some(xid) {
+            return Err(Error::Protocol(format!(
+              "streaming abort for inactive transaction {xid}"
+            )));
+          }
           // PostgreSQL signals a top-level abort with `subxid == xid`.
           sink.abort().await?;
-          if self.active_stream_xid == Some(xid) {
-            self.active_stream_xid = None;
-          }
+          self.active_stream_xid = None;
+          self.in_segment = false;
         } else if self.active_stream_xid == Some(xid) {
           // A subtransaction abort cannot be rolled back through this sink: its
           // changes may already be applied inside the open transaction. Fail
@@ -350,8 +360,11 @@ impl InboundState {
           return Err(Error::Protocol(format!(
             "cannot roll back streaming subtransaction {subxid} of {xid}"
           )));
+        } else {
+          return Err(Error::Protocol(format!(
+            "streaming subtransaction abort for inactive transaction {xid}"
+          )));
         }
-        self.in_segment = false;
       }
       PgOutputMsg::StreamStop => {
         // The segment ends here; the transaction continues until the next
@@ -359,10 +372,16 @@ impl InboundState {
         self.in_segment = false;
       }
       PgOutputMsg::StreamCommit {
+        xid,
         commit_lsn,
         end_lsn,
         ..
       } => {
+        if self.active_stream_xid != Some(xid) {
+          return Err(Error::Protocol(format!(
+            "streaming commit for inactive transaction {xid}"
+          )));
+        }
         self.active_stream_xid = None;
         self.in_segment = false;
         sink.commit(end_lsn).await?;

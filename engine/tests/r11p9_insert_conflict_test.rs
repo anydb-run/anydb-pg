@@ -13,7 +13,7 @@ use anydb_pg_engine::{
   engine::{SubTablePhase, SubscriptionSyncState, subscription_state_key},
 };
 use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, ExecOutput, SqlSessionSpi};
-use anydb_pg_repl::{InboundColumn, InboundRelation, InboundRow, InboundSink};
+use anydb_pg_repl::{Error as ReplError, InboundColumn, InboundRelation, InboundRow, InboundSink};
 use anydb_spi_tenant::SessionIdentity;
 use hio::MockRuntime;
 use hio_sync::AbortSource;
@@ -184,9 +184,13 @@ fn primary_key_conflict_aborts_without_side_effects_and_retries_once() -> TestRe
 
     sink.begin(1).await?;
     sink.insert(&rel, &row(&[1, 20])).await?;
+    let err = sink
+      .commit(0x20)
+      .await
+      .expect_err("duplicate primary key must fail the inbound transaction");
     assert!(
-      sink.commit(0x20).await.is_err(),
-      "duplicate primary key must fail the inbound transaction"
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("transaction conflict")),
+      "unexpected duplicate PK error: {err:?}"
     );
     // Simulated stream rollback after the failed commit.
     sink.abort().await?;
@@ -277,9 +281,13 @@ fn composite_primary_key_conflict_and_non_primary_unique_conflict() -> TestResul
 
     sink.begin(1).await?;
     sink.insert(&c_rel, &row(&[1, 2, 20])).await?;
+    let err = sink
+      .commit(0x11)
+      .await
+      .expect_err("composite primary key conflict must fail commit");
     assert!(
-      sink.commit(0x11).await.is_err(),
-      "composite primary key conflict must fail commit"
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("transaction conflict")),
+      "unexpected composite PK error: {err:?}"
     );
     sink.abort().await?;
     let rows = run_sql(&mut fx.session, "SELECT a, b, v FROM c").await?;
@@ -302,9 +310,13 @@ fn composite_primary_key_conflict_and_non_primary_unique_conflict() -> TestResul
     sink.relation(&u_rel).await?;
     sink.begin(2).await?;
     sink.insert(&u_rel, &row(&[2, 5, 20])).await?;
+    let err = sink
+      .commit(0x12)
+      .await
+      .expect_err("non-primary unique conflict must fail commit");
     assert!(
-      sink.commit(0x12).await.is_err(),
-      "non-primary unique conflict must fail commit"
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("transaction conflict")),
+      "unexpected unique index conflict error: {err:?}"
     );
     sink.abort().await?;
     let rows = run_sql(&mut fx.session, "SELECT id, uk, v FROM u ORDER BY id").await?;

@@ -109,7 +109,8 @@ fn buffer_dedups_and_enforces_limits() {
   assert_eq!(buffer.pending_cnt(), 2);
 
   let max = "x".repeat(NOTIFY_PAYLOAD_MAX);
-  assert!(buffer.notify("chan", &max).is_ok());
+  assert!(buffer.notify("chan", &max).expect("max payload fits"));
+  assert_eq!(buffer.pending_cnt(), 3);
   let over = "x".repeat(NOTIFY_PAYLOAD_MAX + 1);
   assert!(matches!(
     buffer.notify("chan", &over),
@@ -224,7 +225,10 @@ fn commit_buffer_keeps_notifications_when_the_writer_fails() {
   let mut buffer = NotifyBuffer::new();
   buffer.notify("chan", "must survive").expect("stage");
   let mut log = FailingLog;
-  assert!(commit_buffer(&mut buffer, &mut log, ORG, DB, tso(1_000), sender(1)).is_err());
+  assert!(matches!(
+    commit_buffer(&mut buffer, &mut log, ORG, DB, tso(1_000), sender(1)),
+    Err(Error::Wake)
+  ));
   assert_eq!(
     buffer.pending_cnt(),
     1,

@@ -483,7 +483,7 @@ async fn pg4_03_reset_initial_copy_batches_across_600_rows() -> io::Result<()> {
     .await?;
     let org_id = OrgId::new(org.tenant_id);
     let db_id = database.db_id;
-    let sync_key = subscription_state_key(org.tenant_id, database.db_id.get(), 9_403);
+    let sync_key = subscription_state_key(org_id, db_id, 9_403);
 
     let mut sink = new_sink(
       &engine,
@@ -522,9 +522,7 @@ async fn pg4_03_reset_initial_copy_batches_across_600_rows() -> io::Result<()> {
       .ok_or("missing persisted reset state")?;
     assert_eq!(persisted.applied_lsn, 0);
     Ok(())
-  };
-  body
-    .await
-    .expect("pg4_03_reset_initial_copy_batches_across_600_rows");
-  Ok(())
+  }
+  .await;
+  body.map_err(|err| io::Error::other(err.to_string()))
 }

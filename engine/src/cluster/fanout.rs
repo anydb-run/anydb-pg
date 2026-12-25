@@ -163,10 +163,10 @@ pub(crate) async fn dispatch_infra_signal_li<B: KvStore + Clone + 'static>(
   let mut cancel_out_li: Vec<NodeCancelMsg> = Vec::new();
 
   for change in change_li {
-    if change.op != ChangeOp::Put {
+    if change.op() != ChangeOp::Put {
       continue;
     }
-    let Some(value) = change.value.as_deref() else {
+    let Some(value) = change.value() else {
       continue;
     };
     if let Some(parsed) = parse_notify_log_key(&change.key) {

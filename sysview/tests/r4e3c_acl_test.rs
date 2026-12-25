@@ -8,7 +8,7 @@ use core::slice;
 use anydb_base::{DatabaseId, OidMap, OrgId, OwnedDatum, RoleId, SchemaId, SqlArray, SqlType};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_sysview::{
-  AclExplodeRow, DefaultAclMeta, Lookup, MetaSource, PRIV_INSERT, PRIV_SELECT, PRIV_UPDATE,
+  AclExplodeRow, DefaultAclMeta, Error, Lookup, MetaSource, PRIV_INSERT, PRIV_SELECT, PRIV_UPDATE,
   SessionAuth, SnapshotSource, SysContext, VirtualSysTableScan, eval_aclexplode, proc_by_name,
   relation_in, type_by_name,
 };
@@ -205,15 +205,27 @@ fn aclexplode_handles_null_empty_and_errors() {
   );
 
   let null_elem_arr = SqlArray::from_owned_slice(SqlType::Text, &[OwnedDatum::Null]).expect("arr");
-  assert!(eval_aclexplode(&ctx, &source, &[OwnedDatum::Array(null_elem_arr)]).is_err());
-  assert!(eval_aclexplode(&ctx, &source, &[OwnedDatum::Text("{bad}".into())]).is_err());
+  let err = eval_aclexplode(&ctx, &source, &[OwnedDatum::Array(null_elem_arr)])
+    .expect_err("NULL element in aclitem[] must fail");
   assert!(
-    eval_aclexplode(
-      &ctx,
-      &source,
-      &[OwnedDatum::Text("{=r/missing_role}".into())]
-    )
-    .is_err()
+    matches!(err, Error::InvalidArgument { .. }),
+    "expected InvalidArgument, got {err:?}"
+  );
+  let err = eval_aclexplode(&ctx, &source, &[OwnedDatum::Text("{bad}".into())])
+    .expect_err("malformed aclitem literal must fail");
+  assert!(
+    matches!(err, Error::InvalidArgument { .. }),
+    "expected InvalidArgument, got {err:?}"
+  );
+  let err = eval_aclexplode(
+    &ctx,
+    &source,
+    &[OwnedDatum::Text("{=r/missing_role}".into())],
+  )
+  .expect_err("missing grantor role must fail");
+  assert!(
+    matches!(err, Error::InvalidArgument { .. }),
+    "expected InvalidArgument, got {err:?}"
   );
 }
 

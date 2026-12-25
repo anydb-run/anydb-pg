@@ -1,12 +1,12 @@
 //! Real-cluster keyspace layout alignment with `anydb_runtime`.
 
-use std::{error, net::UdpSocket, time::Duration};
+use std::{error, io::ErrorKind, net::UdpSocket, time::Duration};
 
 use anydb_catalog::CatalogInvalidation;
 use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
 use anydb_pg_engine::{
-  AnyDbConfig, EngineCtx, TopologyRuntime, cdc_feed::BackgroundCdcFeed, resolve_topology_plan,
-  run_topology_with_boot,
+  AnyDbConfig, EngineCtx, Error as EngineError, TopologyRuntime, cdc_feed::BackgroundCdcFeed,
+  resolve_topology_plan, run_topology_with_boot,
 };
 use anydb_plugin_core::PluginSet;
 use anydb_spi_type::{EngineId, KeyspaceLayout};
@@ -62,9 +62,10 @@ fn resolve_topology_plan_rejects_duplicates_and_unavailable_cpus() -> TestResult
     pin_cpu_li: vec![0, 0],
     ..AnyDbConfig::default()
   };
+  let err = resolve_topology_plan(&dup_cfg).expect_err("duplicate pin_cpu_li must be rejected");
   assert!(
-    resolve_topology_plan(&dup_cfg).is_err(),
-    "duplicate pin_cpu_li entries must be rejected"
+    matches!(err, EngineError::Runtime(_)),
+    "expected Runtime error for duplicate pin_cpu_li, got {err:?}"
   );
 
   let bad_cfg = AnyDbConfig {
@@ -72,9 +73,10 @@ fn resolve_topology_plan_rejects_duplicates_and_unavailable_cpus() -> TestResult
     pin_cpu_li: vec![0, 60_000],
     ..AnyDbConfig::default()
   };
+  let err = resolve_topology_plan(&bad_cfg).expect_err("unavailable pin_cpu_li must be rejected");
   assert!(
-    resolve_topology_plan(&bad_cfg).is_err(),
-    "unavailable pin_cpu_li entries must be rejected"
+    matches!(err, EngineError::Runtime(_)),
+    "expected Runtime error for unavailable pin_cpu_li, got {err:?}"
   );
   Ok(())
 }
@@ -112,8 +114,12 @@ fn pinned_topology_prevents_worker_callbacks_on_pin_failure() -> TestResult {
       let _ = sink.send_to(&[u8::try_from(core).unwrap_or(0)], dst);
       async { Ok(()) }
     },
+  )
+  .expect_err("unavailable pin list must fail topology boot");
+  assert!(
+    matches!(err, EngineError::Runtime(_)),
+    "expected Runtime error on pin failure, got {err:?}"
   );
-  assert!(err.is_err(), "unavailable pin list must fail topology boot");
 
   #[cfg(target_os = "macos")]
   {
@@ -140,18 +146,19 @@ fn pinned_topology_prevents_worker_callbacks_on_pin_failure() -> TestResult {
         let _ = sink.send_to(&[u8::try_from(core).unwrap_or(0)], dst);
         async { Ok(()) }
       },
-    );
+    )
+    .expect_err("macOS lacks hard CPU pinning so run_topology_with_boot must refuse readiness");
     assert!(
-      auto_err.is_err(),
-      "macOS lacks hard CPU pinning so run_topology_with_boot must refuse readiness"
+      matches!(auto_err, EngineError::Runtime(_)),
+      "expected Runtime error on macOS readiness check, got {auto_err:?}"
     );
   }
 
   let mut buf = [0u8; 8];
   let _ = Duration::from_millis(1);
-  assert!(
-    sink.recv_from(&mut buf).is_err(),
-    "failed CPU pinning must never invoke SQL worker callbacks"
-  );
+  let recv_err = sink
+    .recv_from(&mut buf)
+    .expect_err("failed CPU pinning must never invoke SQL worker callbacks");
+  assert_eq!(recv_err.kind(), ErrorKind::WouldBlock);
   Ok(())
 }
