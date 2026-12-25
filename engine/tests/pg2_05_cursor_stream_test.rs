@@ -2,12 +2,12 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_base::{PgDiag, TimeoutBudget, TimeoutCeiling, Tso};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{
   AnyDbBuilder, AnyDbConfig, AnyDbInstance, EmbedSqlSession, EngineCtx, auth::auth_lookup,
 };
-use anydb_pg_proto::{ExecOutput, PgDiag, PgResult, SqlSessionSpi};
+use anydb_pg_proto::{ExecOutput, PgResult, SqlSessionSpi};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 use probe_store::{ProbeCdcFeed, ProbeMetric, ProbeStore};
@@ -26,7 +26,7 @@ fn ok<T>(res: PgResult<T>) -> Result<T, Box<dyn error::Error>> {
 fn err_diag<T>(res: PgResult<T>) -> Result<PgDiag, Box<dyn error::Error>> {
   match res {
     Ok(_) => Err("expected SQL error, got Ok".into()),
-    Err(diag) => Ok(diag),
+    Err(diag) => Ok(*diag),
   }
 }
 
@@ -42,7 +42,7 @@ async fn setup_probe_session(
 > {
   let mut cfg = AnyDbConfig::default();
   if let Some(bytes) = work_mem {
-    cfg.runtime.work_mem = bytes;
+    cfg.work_mem = bytes;
   }
   let cluster = MockKvCluster::new();
   let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
@@ -139,7 +139,7 @@ fn declare_100k_is_zero_scan_and_fetch_pulls_only_first_batch() -> TestResult {
     assert_eq!(ids10, (1..=10).collect::<Vec<_>>());
     let first_scan_rows = metric.scan_row_cnt.get();
     assert!(
-      first_scan_rows >= 10 && first_scan_rows <= 2048,
+      (10..=2048).contains(&first_scan_rows),
       "FETCH 10 must scan only a bounded leading batch, scanned {first_scan_rows} rows"
     );
 

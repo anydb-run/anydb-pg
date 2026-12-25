@@ -320,15 +320,19 @@ fn parameter_counts_are_bounded() {
     Err(ProtoError::Eof { .. })
   ));
 
-  // `Bind` with a huge count must fail before reserving memory.
-  let raw = [b'B', 0, 0, 0, 10, 0, 0, 0, 0, 0x7f, 0xff];
+  // `Bind` with a huge format/param count must fail cleanly on truncated body
+  // without reserving memory for unreceived entries.
+  let raw_fmt = [b'B', 0, 0, 0, 8, 0, 0, 0xff, 0xff];
+  let mut input_fmt = raw_fmt.as_slice();
+  assert!(matches!(
+    FeMessage::parse(&mut input_fmt),
+    Err(ProtoError::Eof { need: 2, got: 0 })
+  ));
+  let raw = [b'B', 0, 0, 0, 10, 0, 0, 0, 0, 0xff, 0xff];
   let mut input = raw.as_slice();
   assert!(matches!(
     FeMessage::parse(&mut input),
-    Err(ProtoError::LengthLimit {
-      what: "parameter format count",
-      len: 0x7fff,
-    })
+    Err(ProtoError::Eof { need: 4, got: 0 })
   ));
 }
 

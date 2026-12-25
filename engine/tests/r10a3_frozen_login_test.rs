@@ -85,8 +85,8 @@ fn frozen_account_is_rejected_by_pg_login_and_restored_after_unfreeze() -> TestR
 
     // Baseline login resolves.
     let baseline = auth.resolve_auth(&req, None, &token).await?;
-    assert_eq!(baseline.identity.principal_name.as_str(), "alice");
-    assert_eq!(baseline.identity.db_name.as_str(), db.name.as_str());
+    assert_eq!(&*baseline.identity.principal_name, "alice");
+    assert_eq!(&*baseline.identity.db_name, db.name.as_str());
 
     set_frozen(&engine, org.tenant_id, role.role_id.get(), true).await?;
     let err = auth
@@ -100,8 +100,8 @@ fn frozen_account_is_rejected_by_pg_login_and_restored_after_unfreeze() -> TestR
 
     set_frozen(&engine, org.tenant_id, role.role_id.get(), false).await?;
     let restored = auth.resolve_auth(&req, None, &token).await?;
-    assert_eq!(restored.identity.principal_name.as_str(), "alice");
-    assert_eq!(restored.identity.db_name.as_str(), db.name.as_str());
+    assert_eq!(&*restored.identity.principal_name, "alice");
+    assert_eq!(&*restored.identity.db_name, db.name.as_str());
     Ok(())
   }))
 }

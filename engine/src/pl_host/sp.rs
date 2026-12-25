@@ -121,10 +121,15 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
         .await
         .map_err(|err| PlError::raise(err.sqlstate, err.message.to_string()))?;
     }
+    let catalog_changed = self.ddl_changed.get() != mark.ddl_changed
+      || !Rc::ptr_eq(&*self.base_catalog.borrow(), &mark.base_catalog)
+      || !Rc::ptr_eq(&*self.catalog.borrow(), &mark.catalog);
     *self.base_catalog.borrow_mut() = mark.base_catalog;
     *self.catalog.borrow_mut() = mark.catalog;
-    self.rebuild_transition_catalog();
-    self.clear_plan_cache();
+    if catalog_changed {
+      self.rebuild_transition_catalog();
+      self.clear_plan_cache();
+    }
     self.ddl_changed.set(mark.ddl_changed);
     Ok(())
   }

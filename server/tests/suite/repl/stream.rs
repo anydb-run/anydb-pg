@@ -7,7 +7,7 @@ use anydb_base::{PgDiag, SQLSTATE_INTERNAL_ERROR, TimeoutBudget};
 use anydb_pg_proto::{FeMessage, PgResult, ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi};
 use anydb_pg_server::{Server, SessionOpenSpi};
 use anydb_spi_tenant::SessionIdentity;
-use hio_sync::AbortToken;
+use hio_sync::{AbortToken, Notify};
 use support::{
   PASSWORD, USER,
   auth::MockAuth,
@@ -147,26 +147,42 @@ async fn inbound_standby_status_flood_never_starves_outbound_copy_data() {
     step: usize,
     payload: Vec<u8>,
     inbound_seen: Rc<Cell<usize>>,
+    burst_ready: Rc<Cell<bool>>,
+    burst_sent: Rc<Notify>,
+    all_inbound: Rc<Notify>,
   }
 
   impl ReplStreamSpi for FloodStream {
     async fn next_frame<'s>(&'s mut self, _abort: &AbortToken) -> PgResult<Option<ReplFrame<'s>>> {
       let idx = self.step;
-      self.step += 1;
       if idx == 0 {
+        self.step = 1;
         return Ok(Some(ReplFrame::CopyBothStart));
       }
+      if idx == 1 {
+        while !self.burst_ready.get() {
+          self.burst_sent.notified().await;
+        }
+      }
       if idx <= 24 {
+        self.step = idx + 1;
         self.payload.clear();
         self.payload.extend_from_slice(&[b'f'; 32]);
         self.payload[..4].copy_from_slice(&u32::try_from(idx).expect("idx").to_be_bytes());
         return Ok(Some(ReplFrame::CopyData(&self.payload)));
       }
+      while self.inbound_seen.get() < 64 {
+        self.all_inbound.notified().await;
+      }
       Ok(None)
     }
 
     async fn on_standby_status(&mut self, _data: &[u8], _abort: &AbortToken) -> PgResult<()> {
-      self.inbound_seen.set(self.inbound_seen.get() + 1);
+      let next = self.inbound_seen.get() + 1;
+      self.inbound_seen.set(next);
+      if next == 64 {
+        self.all_inbound.notify_one();
+      }
       Ok(())
     }
 
@@ -175,7 +191,12 @@ async fn inbound_standby_status_flood_never_starves_outbound_copy_data() {
     }
   }
 
-  struct FloodRepl(Rc<Cell<usize>>);
+  struct FloodRepl {
+    inbound_seen: Rc<Cell<usize>>,
+    burst_ready: Rc<Cell<bool>>,
+    burst_sent: Rc<Notify>,
+    all_inbound: Rc<Notify>,
+  }
 
   impl ReplHandlerSpi for FloodRepl {
     type Stream = FloodStream;
@@ -192,12 +213,20 @@ async fn inbound_standby_status_flood_never_starves_outbound_copy_data() {
       Ok(ReplOutcome::Stream(FloodStream {
         step: 0,
         payload: Vec::with_capacity(64),
-        inbound_seen: Rc::clone(&self.0),
+        inbound_seen: Rc::clone(&self.inbound_seen),
+        burst_ready: Rc::clone(&self.burst_ready),
+        burst_sent: Rc::clone(&self.burst_sent),
+        all_inbound: Rc::clone(&self.all_inbound),
       }))
     }
   }
 
-  struct FloodOpen(Rc<Cell<usize>>);
+  struct FloodOpen {
+    inbound_seen: Rc<Cell<usize>>,
+    burst_ready: Rc<Cell<bool>>,
+    burst_sent: Rc<Notify>,
+    all_inbound: Rc<Notify>,
+  }
 
   impl SessionOpenSpi for FloodOpen {
     type Session = MockSession;
@@ -212,7 +241,12 @@ async fn inbound_standby_status_flood_never_starves_outbound_copy_data() {
     }
 
     async fn open_repl(&self, _auth: &SessionIdentity) -> PgResult<Self::Repl> {
-      Ok(FloodRepl(Rc::clone(&self.0)))
+      Ok(FloodRepl {
+        inbound_seen: Rc::clone(&self.inbound_seen),
+        burst_ready: Rc::clone(&self.burst_ready),
+        burst_sent: Rc::clone(&self.burst_sent),
+        all_inbound: Rc::clone(&self.all_inbound),
+      })
     }
   }
 
@@ -220,14 +254,25 @@ async fn inbound_standby_status_flood_never_starves_outbound_copy_data() {
   let listener = bind(&config, None).expect("bind");
   let addr = listener.tcp_addr().expect("addr");
   let inbound_seen = Rc::new(Cell::new(0usize));
+  let burst_ready = Rc::new(Cell::new(false));
+  let burst_sent = Rc::new(Notify::new());
+  let all_inbound = Rc::new(Notify::new());
   let server_seen = Rc::clone(&inbound_seen);
+  let server_ready = Rc::clone(&burst_ready);
+  let server_burst = Rc::clone(&burst_sent);
+  let server_all = Rc::clone(&all_inbound);
   let mut server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
   let server_task = async move {
     let Ok(anydb_pg_server::Incoming::Conn(conn)) = listener.accept().await else {
       panic!("expected connection");
     };
     let abort = hio_sync::AbortSource::new();
-    let mut open = FloodOpen(server_seen);
+    let mut open = FloodOpen {
+      inbound_seen: server_seen,
+      burst_ready: server_ready,
+      burst_sent: server_burst,
+      all_inbound: server_all,
+    };
     server
       .serve_conn(*conn, None, &abort.token(), &mut open)
       .await
@@ -255,7 +300,7 @@ async fn inbound_standby_status_flood_never_starves_outbound_copy_data() {
     // Burst 64 `CopyData` (`StandbyStatusUpdate`) frames before draining server replies.
     let mut status_frame = Vec::with_capacity(39);
     status_frame.push(b'd');
-    status_frame.extend_from_slice(&35_i32.to_be_bytes());
+    status_frame.extend_from_slice(&38_i32.to_be_bytes());
     status_frame.push(b'r');
     status_frame.extend_from_slice(&[0_u8; 33]);
     let mut burst = Vec::with_capacity(status_frame.len() * 64);
@@ -263,6 +308,8 @@ async fn inbound_standby_status_flood_never_starves_outbound_copy_data() {
       burst.extend_from_slice(&status_frame);
     }
     client.write(&burst).await.expect("status flood");
+    burst_ready.set(true);
+    burst_sent.notify_one();
     for idx in 1..=24_u32 {
       let frame = frame_timeout(&mut client, Duration::from_secs(2))
         .await

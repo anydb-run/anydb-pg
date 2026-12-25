@@ -456,6 +456,7 @@ fn language_sql_expr_srf_overload_drop_extended_and_meta() -> TestResult {
   use anydb_pg_proto::{BindReq, ExecOutput, FormatCode, SqlSessionSpi};
   use hio_sync::AbortSource;
 
+  #[derive(Debug)]
   struct SimpleRes {
     row_li: Vec<Vec<Option<Vec<u8>>>>,
     oid_li: Vec<Oid>,

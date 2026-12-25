@@ -258,7 +258,9 @@ impl KvStore for GateKv {
   }
 }
 
-fn gated_engine(cfg: &AnyDbConfig) -> Result<(Rc<EngineCtx<GateKv>>, Rc<BackfillGate>), String> {
+type GateEnginePair = (Rc<EngineCtx<GateKv>>, Rc<BackfillGate>);
+
+fn gated_engine(cfg: &AnyDbConfig) -> Result<GateEnginePair, String> {
   let cluster = MockKvCluster::new();
   let keyspace = support::resolve_keyspace(&cluster, cfg).map_err(|e| e.to_string())?;
   let gate = Rc::new(BackfillGate::new());

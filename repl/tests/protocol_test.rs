@@ -506,7 +506,10 @@ fn missing_previous_row_is_an_error_not_an_insert() {
       .await
       .expect("relation");
     let res = state.apply(&encode(&update_message()), &mut sink).await;
-    assert!(matches!(res, Err(Error::Protocol(_))));
+    assert!(
+      matches!(res, Err(Error::Hook(ref msg)) if msg.contains("row missing")),
+      "expected missing-row Hook error, got {res:?}"
+    );
     assert!(sink.update.is_none());
   });
 }

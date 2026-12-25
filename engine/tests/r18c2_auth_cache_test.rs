@@ -155,7 +155,7 @@ fn frozen_account_invalidation_rejects_and_restores_login() -> TestResult {
       .resolve_auth(&req, None, &token)
       .await
       .expect_err("frozen role must fail resolve_auth");
-    assert_eq!(auth_err, anydb_spi_tenant::TenantErr::InvalidCredential);
+    assert_eq!(auth_err, anydb_spi_tenant::Error::InvalidCredential);
     let access_diag = engine
       .validate_session_access(&lookup.identity, false, TimeoutBudget::empty())
       .await
@@ -258,7 +258,7 @@ fn single_flight_coalesces_concurrent_cold_org_snapshot_loads_to_one_tso() -> Te
     timeout(Duration::from_millis(200), entered.notified()).await?;
     resume.notify_one();
     for h in auth_handles {
-      let tso = h.await?.map_err(|d| d.message)?;
+      let tso = h.await?.map_err(|d| d.message.to_string())?;
       assert!(tso.get() > 0);
     }
     assert_eq!(
@@ -375,7 +375,7 @@ fn different_roles_of_same_org_do_not_block_cold_role_snapshot_load() -> TestRes
     })?;
     assert!(second_tso.get() > 0);
     resume.notify_one();
-    let first_tso = first.await?.map_err(|d| d.message)?;
+    let first_tso = first.await?.map_err(|d| d.message.to_string())?;
     assert!(first_tso.get() > 0);
     Ok(())
   }))

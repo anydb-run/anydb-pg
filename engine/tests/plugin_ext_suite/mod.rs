@@ -2,6 +2,8 @@
 
 #![cfg(feature = "pg_abi")]
 
+use anydb_base::SqlType;
+
 use super::*;
 use crate::support;
 

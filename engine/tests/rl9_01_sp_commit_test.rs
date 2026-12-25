@@ -1,7 +1,7 @@
 //! Standalone regression tests for `RL9_01` procedure `COMMIT` and `ROLLBACK`
 //! boundary semantics over `plugin_txn` and `index_overlay`.
 
-use std::{error, rc::Rc};
+use std::{error, rc::Rc, slice};
 
 use anydb_base::{OrgId, PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_mock_kv::spi::ScopedMemKvStore;
@@ -140,7 +140,7 @@ fn sp_commit_splits_committed_ext_and_index_from_subsequent_rollback() -> TestRe
       .map_err(diag_err)?;
     let plan_text: String = explain
       .iter()
-      .map(|row| cell_text(std::slice::from_ref(row), 0, 0))
+      .map(|row| cell_text(slice::from_ref(row), 0, 0))
       .collect::<Vec<_>>()
       .join("\n");
     assert!(

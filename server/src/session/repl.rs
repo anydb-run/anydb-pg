@@ -145,10 +145,12 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
   ) -> Result<Control> {
     const REPL_FAIR_QUOTA: usize = 8;
     let threshold = self.conn.stream.cfg().flush_threshold;
+    let mut force_inbound = false;
     loop {
       // Inbound phase: consume at most `REPL_FAIR_QUOTA` ready frames per turn
       // so continuous subscriber feedback cannot starve outbound `CopyData`.
-      let mut inbound_ready = self.conn.stream.has_buffered_input();
+      let mut inbound_ready =
+        core::mem::take(&mut force_inbound) || self.conn.stream.has_buffered_input();
       if !inbound_ready {
         let mut wait_fut = pin!(self.conn.wait_readable());
         if let Some(res) = poll_fn(|cx| match wait_fut.as_mut().poll(cx) {
@@ -193,11 +195,11 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           let outcome = match immediate {
             Some(out) => Either::Right(Either::Left(out)),
             None => {
-              if self.conn.stream.has_buffered_input() {
-                break;
-              }
               if self.conn.stream.pending_out() > 0 {
                 self.conn.flush().await?;
+              }
+              if self.conn.stream.has_buffered_input() {
+                break;
               }
               let driver_abort = self.driver_abort.clone();
               select(
@@ -223,7 +225,10 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
           }
         };
         match step {
-          OutStep::YieldInbound => break,
+          OutStep::YieldInbound => {
+            force_inbound = true;
+            break;
+          }
           OutStep::Queued { flush_now } => {
             if flush_now || self.conn.stream.pending_out() >= threshold {
               self.conn.flush().await?;

@@ -237,7 +237,7 @@ fn multi_database_acl_and_create_schema() -> TestResult {
       .expect_err("revoked DB login must fail");
     assert!(err.contains("InvalidCredential"), "unexpected error: {err}");
     let kept = login(&auth, org_name, "scoped", "db_b").await?;
-    assert_eq!(kept.db_name.as_str(), "db_b");
+    assert_eq!(&*kept.db_name, "db_b");
 
     // Verify multi-DB grants survive a fresh core reload.
     let node_b = Rc::new(engine.clone_core(&cfg)?);
@@ -247,7 +247,7 @@ fn multi_database_acl_and_create_schema() -> TestResult {
       .expect_err("revoked DB login must remain rejected after reload");
     assert!(err.contains("InvalidCredential"), "unexpected error: {err}");
     let kept_reloaded = login(&auth_b, org_name, "scoped", "db_b").await?;
-    assert_eq!(kept_reloaded.db_name.as_str(), "db_b");
+    assert_eq!(&*kept_reloaded.db_name, "db_b");
     let _ = org;
     Ok::<(), Box<dyn error::Error>>(())
   })?;

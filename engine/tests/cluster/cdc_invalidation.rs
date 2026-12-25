@@ -25,9 +25,11 @@ use anydb_pg_engine::{
   RuntimeInvalidation, auth::auth_lookup, cluster::LocalAbortHook,
 };
 use anydb_pg_proto::SqlSessionSpi;
-use anydb_pg_server::{CancelSecret, IdlePoolGroup, PgIdleSession};
-use anydb_spi_net::{
-  HandshakeOutcome, NetErr, ProtocolServerSpi, RawConn, SpiResumedConn, SpiRunOutcome,
+use anydb_pg_server::{
+  CancelSecret, IdlePoolGroup, PgIdleSession,
+  anydb_spi_net::{
+    HandshakeOutcome, NetErr, ProtocolServerSpi, RawConn, SpiResumedConn, SpiRunOutcome,
+  },
 };
 use anydb_spi_tenant::{CapMask, SessionIdentity};
 use anydb_spi_type::{DatabaseId as SpiDatabaseId, EngineId, PrincipalId, TenantId};
@@ -72,7 +74,7 @@ impl ProtocolServerSpi for StubHandler {
     _abort: AbortToken,
     _idle_park_delay: Duration,
   ) -> SpiRunOutcome<Self> {
-    SpiRunOutcome::Closed
+    SpiRunOutcome::<Self>::Closed
   }
 
   async fn resume(
@@ -84,15 +86,14 @@ impl ProtocolServerSpi for StubHandler {
   }
 }
 
+pub(super) type AttachedListenerSlots = (
+  CoreServer<StubHandler, StubHook>,
+  IdleSlotHandle<PgIdleSession>,
+);
+
 pub(super) fn attach_listener_slots(
   idle: &IdlePoolGroup,
-) -> Result<
-  (
-    CoreServer<StubHandler, StubHook>,
-    IdleSlotHandle<PgIdleSession>,
-  ),
-  Box<dyn error::Error>,
-> {
+) -> Result<AttachedListenerSlots, Box<dyn error::Error>> {
   let listener = NetListener::bind_tcp(
     current_net_core(),
     (Ipv4Addr::LOCALHOST, 0),

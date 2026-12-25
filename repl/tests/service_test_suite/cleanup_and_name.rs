@@ -497,10 +497,12 @@ fn concurrent_same_name_creation_succeeds_once() {
       .expect("first create");
     let key = slot_key(1, 1, "slot_same");
     let original = backend.stored(&key).expect("first slot");
-    let err = second
+    let Err(err) = second
       .handle_command(&sess, create, TimeoutBudget::empty(), &abort)
       .await
-      .expect_err("the second creation of the same name must fail");
+    else {
+      panic!("the second creation of the same name must fail");
+    };
     assert_eq!(err.sqlstate, anydb_base::SQLSTATE_DUPLICATE_OBJECT);
     assert_eq!(backend.stored(&key).as_deref(), Some(original.as_slice()));
     assert_eq!(backend.safe_li().len(), 1);
@@ -539,7 +541,7 @@ fn another_session_cannot_take_over_temporary_slot() {
       )
       .await
       .expect("create own temporary");
-    let err = second
+    let Err(err) = second
       .handle_command(
         &session,
         "START_REPLICATION SLOT slot_own LOGICAL 0/0 (proto_version '4', origin 'none')",
@@ -547,7 +549,9 @@ fn another_session_cannot_take_over_temporary_slot() {
         &abort,
       )
       .await
-      .expect_err("foreign session cannot start temporary slot");
+    else {
+      panic!("foreign session cannot start temporary slot");
+    };
     assert_eq!(err.sqlstate, "55006");
     let outcome = first
       .handle_command(

@@ -329,7 +329,7 @@ fn handler_serves_identify_create_read_start_and_drop() {
     let slot = SlotState::decode(&raw).expect("decode slot");
     assert!(slot.two_phase);
     assert_eq!(slot.snapshot_ts, 1_000);
-    let err = service
+    let Err(err) = service
       .handle_command(
         &session,
         "CREATE_REPLICATION_SLOT \"slot_a\" LOGICAL pgoutput (SNAPSHOT 'export')",
@@ -337,7 +337,9 @@ fn handler_serves_identify_create_read_start_and_drop() {
         &abort,
       )
       .await
-      .expect_err("duplicate slot must fail");
+    else {
+      panic!("duplicate slot must fail");
+    };
     assert_eq!(err.sqlstate, anydb_base::SQLSTATE_DUPLICATE_OBJECT);
 
     let outcome = service
@@ -459,10 +461,12 @@ fn handler_rejects_session_without_replication() {
   let abort = AbortSource::new().token();
   let denied = session(false);
   runtime.block_on(async {
-    let err = service
+    let Err(err) = service
       .handle_command(&denied, "IDENTIFY_SYSTEM", TimeoutBudget::empty(), &abort)
       .await
-      .expect_err("missing REPLICATION attribute must fail");
+    else {
+      panic!("missing REPLICATION attribute must fail");
+    };
     assert_eq!(err.sqlstate, anydb_base::SQLSTATE_INSUFFICIENT_PRIVILEGE);
   });
 }

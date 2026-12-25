@@ -682,6 +682,6 @@ pub(crate) use self::{
   format::value_type,
   sql_type::{resolve_exact_type_and_elem, resolve_type_and_elem},
   text::clean_ident,
-  tier2_lit::{ParsedRoutineArg, parse_routine_call_ast},
+  tier2_lit::{ParsedRoutineArg, parse_routine_call_ast_raw},
   txn::publish_index_overlay_in,
 };

@@ -292,8 +292,8 @@ fn revoke_connect_and_default_role_scope() -> TestResult {
     )
     .await?;
     let granted = login(&f.auth, "review", "revoke_user", "revoke_db").await?;
-    assert_eq!(granted.principal_name.as_str(), "revoke_user");
-    assert_eq!(granted.db_name.as_str(), "revoke_db");
+    assert_eq!(&*granted.principal_name, "revoke_user");
+    assert_eq!(&*granted.db_name, "revoke_db");
     exec_all(
       &mut f.admin,
       "REVOKE CONNECT ON DATABASE revoke_db FROM revoke_user;",
@@ -335,15 +335,15 @@ fn database_scoped_role_needs_explicit_access_and_revoke_is_scoped() -> TestResu
     // Ownership is an independent access path.
     exec_all(&mut f.admin, "CREATE DATABASE owner_db OWNER scoped_user;").await?;
     let owned = login(&f.auth, "review", "scoped_user", "owner_db").await?;
-    assert_eq!(owned.principal_name.as_str(), "scoped_user");
-    assert_eq!(owned.db_name.as_str(), "owner_db");
+    assert_eq!(&*owned.principal_name, "scoped_user");
+    assert_eq!(&*owned.db_name, "owner_db");
     exec_all(
       &mut f.admin,
       "GRANT CONNECT ON DATABASE db_a TO scoped_user;",
     )
     .await?;
     let db_a_id = login(&f.auth, "review", "scoped_user", "db_a").await?;
-    assert_eq!(db_a_id.db_name.as_str(), "db_a");
+    assert_eq!(&*db_a_id.db_name, "db_a");
     // A second grant moves the single stored boundary to db_b.
     exec_all(
       &mut f.admin,
@@ -351,7 +351,7 @@ fn database_scoped_role_needs_explicit_access_and_revoke_is_scoped() -> TestResu
     )
     .await?;
     let db_b_id = login(&f.auth, "review", "scoped_user", "db_b").await?;
-    assert_eq!(db_b_id.db_name.as_str(), "db_b");
+    assert_eq!(&*db_b_id.db_name, "db_b");
     // Revoking db_a must not clear the live db_b boundary.
     exec_all(
       &mut f.admin,
@@ -359,7 +359,7 @@ fn database_scoped_role_needs_explicit_access_and_revoke_is_scoped() -> TestResu
     )
     .await?;
     let db_b_after = login(&f.auth, "review", "scoped_user", "db_b").await?;
-    assert_eq!(db_b_after.db_name.as_str(), "db_b");
+    assert_eq!(&*db_b_after.db_name, "db_b");
     exec_all(
       &mut f.admin,
       "REVOKE CONNECT ON DATABASE db_b FROM scoped_user;",

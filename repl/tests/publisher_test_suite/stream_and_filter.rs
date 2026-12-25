@@ -6,7 +6,7 @@ use anydb_pg_repl::{ChangeBatch, PgReplStream, StreamSetup, StreamingMode};
 use anydb_spi_sql::ChangeOp;
 use hio::MockRuntime;
 
-use super::publisher_support::*;
+use super::{collect_message, message_li, publisher_support::*};
 
 /// Parses streamed messages, whose `Relation`/`Insert`/`Type` bodies start with
 /// the transaction id.

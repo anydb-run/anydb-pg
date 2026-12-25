@@ -1,4 +1,5 @@
 use anydb_base::TimeoutBudget;
+use anydb_mock_kv::spi::ScopedMemKvStore;
 use anydb_pg_engine::EmbedSqlSession;
 use anydb_pg_proto::{PgResult, SqlSessionSpi};
 use anydb_spi_kv::KvStore;
@@ -23,3 +24,8 @@ pub async fn exec_all<B: KvStore + Clone + 'static>(
   )?;
   Ok(())
 }
+
+const _: () = {
+  let _ = sql::<()>;
+  let _ = exec_all::<ScopedMemKvStore>;
+};

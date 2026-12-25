@@ -4,7 +4,7 @@
 use core::{cell::Cell, str::from_utf8};
 use std::{error::Error, rc::Rc};
 
-use anydb_base::{TableId, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{OrgId, TableId, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{
   CatalogInvalidation, MetaKind, MetaObject, TableMeta, meta_object_key, obj_key,
 };
@@ -308,7 +308,7 @@ async fn exec_sql<B: KvStore + Clone + 'static>(
       .into_iter()
       .map(|row| {
         row
-          .into_iter()
+          .iter()
           .map(|cell| {
             cell
               .as_ref()
@@ -323,10 +323,7 @@ async fn exec_sql<B: KvStore + Clone + 'static>(
 
 fn open_probe_store(cfg: &AnyDbConfig) -> Result<LoadProbeStore, Box<dyn Error>> {
   let cluster = MockKvCluster::new();
-  if cluster.codec(&cfg.keyspace).is_err() {
-    cluster.register_keyspace(&cfg.keyspace)?;
-  }
-  Ok(LoadProbeStore::new(cluster.scoped(&cfg.keyspace)?))
+  Ok(LoadProbeStore::new(cluster.scoped_by_name(&cfg.keyspace)?))
 }
 
 fn patch_policy_payload(
@@ -372,10 +369,12 @@ fn pg3_07_cold_load_2000_tables_4000_policies_and_concurrent_scans() -> TestResu
     let store = open_probe_store(&cfg)?;
     let engine = Rc::new(EngineCtx::from_backend(store.clone(), &cfg)?);
     let budget = TimeoutBudget::empty();
-    let (org, db, role) = engine
+    let (org_meta, db_meta, role) = engine
       .seed("pg3_07_org", "pg3_07_db", "alice", TimeoutCeiling::default())
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let org = OrgId::new(org_meta.tenant_id);
+    let db = db_meta.db_id;
+    let auth = auth_lookup(org_meta, db_meta, role).identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth.clone());
     exec_sql(
       &mut sess,
@@ -513,7 +512,7 @@ fn pg3_07_incremental_schema_and_table_point_load_avoid_empty_rollback() -> Test
     let store = open_probe_store(&cfg)?;
     let engine = Rc::new(EngineCtx::from_backend(store.clone(), &cfg)?);
     let budget = TimeoutBudget::empty();
-    let (org, db, role) = engine
+    let (org_meta, db_meta, role) = engine
       .seed(
         "pg3_07_inc_org",
         "pg3_07_inc_db",
@@ -521,7 +520,9 @@ fn pg3_07_incremental_schema_and_table_point_load_avoid_empty_rollback() -> Test
         TimeoutCeiling::default(),
       )
       .await?;
-    let auth = auth_lookup(org, db, role).identity;
+    let org = OrgId::new(org_meta.tenant_id);
+    let db = db_meta.db_id;
+    let auth = auth_lookup(org_meta, db_meta, role).identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);
     exec_sql(
       &mut sess,

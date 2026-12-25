@@ -1,7 +1,8 @@
 //! Regression coverage for the Wave 1 parser correctness fixes.
 
 use anydb_pg_parser::{
-  CreateObject, DropBehavior, ErrorKind, Expr, FromKind, Literal, Node, SetExpr, Stmt, parse,
+  CreateObject, DropBehavior, ErrorKind, Expr, FromKind, Literal, Node, NumKind, SetExpr, Stmt,
+  parse,
 };
 
 fn first_stmt_id(sql: &str) -> (anydb_pg_parser::Parsed<'_>, anydb_pg_parser::StmtId) {
@@ -216,7 +217,10 @@ fn radix_literals_reject_trailing_digits() {
   assert!(matches!(
     arena.expr(id),
     Expr::Literal {
-      lit: Literal::Integer { .. },
+      lit: Literal::Number {
+        text: "0b101",
+        kind: NumKind::Bin,
+      },
       ..
     }
   ));
@@ -224,7 +228,10 @@ fn radix_literals_reject_trailing_digits() {
   assert!(matches!(
     arena.expr(id),
     Expr::Literal {
-      lit: Literal::Integer { .. },
+      lit: Literal::Number {
+        text: "0o17",
+        kind: NumKind::Oct,
+      },
       ..
     }
   ));

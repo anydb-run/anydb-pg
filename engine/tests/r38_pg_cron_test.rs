@@ -277,7 +277,7 @@ fn pg_cron_record_run_respects_budget_and_state_machine() -> TestResult {
     )
     .await
     .unwrap_err();
-    assert_eq!(err.code, SQLSTATE_QUERY_CANCELED);
+    assert_eq!(err.sqlstate, SQLSTATE_QUERY_CANCELED);
     let empty_runs = exec(&mut sess, "SELECT jobid FROM cron.job_run_details").await?;
     assert!(empty_runs.row_li.is_empty());
 
@@ -322,7 +322,7 @@ fn pg_cron_record_run_respects_budget_and_state_machine() -> TestResult {
     )
     .await
     .unwrap_err();
-    assert_eq!(conflict.code, SQLSTATE_LOCK_NOT_AVAILABLE);
+    assert_eq!(conflict.sqlstate, SQLSTATE_LOCK_NOT_AVAILABLE);
 
     // Completing the active run transitions cleanly to succeeded with microsecond end_time.
     record_cron_run(

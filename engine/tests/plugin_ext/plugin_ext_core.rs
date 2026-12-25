@@ -14,11 +14,15 @@ use std::{
 
 #[cfg(feature = "builtin_all")]
 use anydb_base::{DatabaseId, OrgId, TimeoutBudget, TimeoutCeiling};
+#[cfg(feature = "builtin_all")]
+use anydb_mock_kv::spi::ScopedMemKvStore;
 #[cfg(feature = "pg_abi")]
 use anydb_pg_abi::{PgAbiHost, UPSTREAM_EXT_BUILD};
 use anydb_pg_engine::{AnyDbBuilder, AnyDbConfig};
 #[cfg(feature = "builtin_all")]
-use anydb_pg_engine::{EmbedSqlSession, QueryOutcome, auth::auth_lookup};
+use anydb_pg_engine::{
+  EmbedSqlSession, QueryOutcome, auth::auth_lookup, plugin_host::EmbedPluginHost,
+};
 #[cfg(feature = "builtin_all")]
 use anydb_pg_proto::{ExecOutput, SqlSessionSpi};
 #[cfg(feature = "builtin_all")]
@@ -480,7 +484,7 @@ fn failed_extension_install_leaks_nothing() -> TestResult {
 
 #[cfg(feature = "builtin_all")]
 async fn sess_cell(
-  sess: &mut EmbedSqlSession<anydb_mock_kv::spi::ScopedMemKvStore>,
+  sess: &mut EmbedSqlSession<ScopedMemKvStore>,
   query: &str,
 ) -> Result<String, Box<dyn error::Error>> {
   let abort = AbortSource::new().token();
@@ -502,10 +506,7 @@ async fn sess_cell(
 }
 
 #[cfg(feature = "builtin_all")]
-async fn sess_exec(
-  sess: &mut EmbedSqlSession<anydb_mock_kv::spi::ScopedMemKvStore>,
-  query: &str,
-) -> TestResult {
+async fn sess_exec(sess: &mut EmbedSqlSession<ScopedMemKvStore>, query: &str) -> TestResult {
   let abort = AbortSource::new().token();
   let _ = sql(
     sess
@@ -517,7 +518,7 @@ async fn sess_exec(
 
 #[cfg(feature = "builtin_all")]
 async fn sess_assert_undef(
-  sess: &mut EmbedSqlSession<anydb_mock_kv::spi::ScopedMemKvStore>,
+  sess: &mut EmbedSqlSession<ScopedMemKvStore>,
   query: &str,
 ) -> TestResult {
   let abort = AbortSource::new().token();
@@ -646,17 +647,10 @@ fn pg4_06_uncommitted_extension_is_invisible_and_drop_session_leaves_no_dirty_ro
 #[cfg(feature = "builtin_all")]
 #[test]
 fn pg4_06_zero_org_id_rejected_instead_of_root_fallback() -> TestResult {
-  let rt = MockRuntime::new()?;
-  rt.block_on(async {
-    let instance = support::new_instance(AnyDbConfig::default()).await?;
-    let mut reg = PluginRegistry::new();
-    let err = instance
-      .engine()
-      .plugin
-      .host
-      .restore_db_ext_li(OrgId::new(0), DatabaseId::new(1), &[], &[], &mut reg)
-      .expect_err("zero org_id must be rejected instead of defaulting to TenantId::ROOT");
-    assert_eq!(err.sqlstate, "22023");
-    Ok(())
-  })
+  let mut reg = PluginRegistry::new();
+  let err = EmbedPluginHost::new()
+    .restore_db_ext_li(OrgId::new(0), DatabaseId::new(1), &[], &[], &mut reg)
+    .expect_err("zero org_id must be rejected instead of defaulting to TenantId::ROOT");
+  assert_eq!(err.sqlstate, "22023");
+  Ok(())
 }

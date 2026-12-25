@@ -1,9 +1,11 @@
 //! Regression coverage for the `07f3d` review fixes.
 
-use anydb_base::{DatabaseId, OrgId, OwnedDatum, RoleId, SqlArray, TimeoutCeiling};
+use anydb_base::{
+  DatabaseId, OrgId, OwnedDatum, RoleId, SQLSTATE_UNDEFINED_OBJECT, SqlArray, TimeoutCeiling,
+};
 use anydb_pg_binder::SchemaSnapshotExt;
 use anydb_pg_sysview::{
-  Error, PROC_LI, PgRoleMeta, SessionAuth, SnapshotSource, SysContext, SysFuncEval, proc_by_name,
+  PROC_LI, PgRoleMeta, SessionAuth, SnapshotSource, SysContext, SysFuncEval, proc_by_name,
   proc_by_oid,
 };
 use anydb_plan::SchemaSnapshot;
@@ -136,7 +138,7 @@ fn has_role_validates_privileges_and_resolves_multi_hop_membership() {
 
 #[test]
 fn namespace_resolution_folds_only_unquoted_identifiers() {
-  use anydb_exec::SysViewHostSpi;
+  use anydb_exec::{Error as ExecError, SysViewHostSpi};
   use anydb_pg_sysview::PgSysViewProvider;
 
   let (source, ctx) = setup();
@@ -161,8 +163,8 @@ fn namespace_resolution_folds_only_unquoted_identifiers() {
     .resolve_namespace_id("\"PG_CATALOG\"")
     .expect_err("case-sensitive quoted uppercase PG_CATALOG must not match");
   assert!(
-    matches!(err, Error::NotFound(_)),
-    "expected NotFound, got {err:?}"
+    matches!(err, ExecError::SysView(ref e) if e.sqlstate == SQLSTATE_UNDEFINED_OBJECT && e.message.contains("object not found:")),
+    "expected SysView undefined_object, got {err:?}"
   );
   let public = provider.resolve_namespace_id("public").expect("public");
   assert_eq!(
@@ -181,8 +183,8 @@ fn namespace_resolution_folds_only_unquoted_identifiers() {
     .resolve_namespace_id("\"PUBLIC\"")
     .expect_err("case-sensitive quoted uppercase PUBLIC must not match");
   assert!(
-    matches!(err, Error::NotFound(_)),
-    "expected NotFound, got {err:?}"
+    matches!(err, ExecError::SysView(ref e) if e.sqlstate == SQLSTATE_UNDEFINED_OBJECT && e.message.contains("object not found:")),
+    "expected SysView undefined_object, got {err:?}"
   );
 }
 

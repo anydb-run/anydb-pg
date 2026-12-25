@@ -14,7 +14,9 @@ use anydb_pg_repl::{
   ReplWrite, Result, SlotState, StreamSetup, StreamingMode, safe_point, service_id, slot_id,
   slot_key, snapshot_key,
 };
-use anydb_spi_sql::{CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi};
+use anydb_spi_sql::{
+  CdcOrigin, LogicalBatch, LogicalMutation, MutationChange, ReplSinkSpi, SqlErr,
+};
 use anydb_spi_tenant::SessionIdentity;
 use anydb_spi_type::{
   CommitTs, DatabaseId as SpiDatabaseId, EngineId, KeyspaceId, PrincipalId, TableId as SpiTableId,
@@ -300,7 +302,9 @@ fn failed_safe_point_rolls_back_both_rows() {
       )
       .await
   });
-  let err = result.expect_err("safe point failure must fail slot creation");
+  let Err(err) = result else {
+    panic!("safe point failure must fail slot creation");
+  };
   assert_eq!(err.sqlstate, anydb_base::SQLSTATE_INTERNAL_ERROR);
   assert!(err.message.contains("injected safe point failure"));
   assert!(backend.stored(&slot_key(1, 1, "slot_f")).is_none());
@@ -334,7 +338,9 @@ fn failed_safe_point_rollback_preserves_a_concurrent_owner() {
       )
       .await
   });
-  let err = result.expect_err("safe point failure must fail slot creation");
+  let Err(err) = result else {
+    panic!("safe point failure must fail slot creation");
+  };
   assert_eq!(err.sqlstate, anydb_base::SQLSTATE_INTERNAL_ERROR);
   assert!(err.message.contains("injected safe point failure"));
   assert_eq!(backend.stored(&key), Some(new_owner_raw));
@@ -383,8 +389,8 @@ fn apply_row_failure_discards_the_half_open_transaction() {
     .block_on(async { sink.encode_batch(&failed_batch).await })
     .expect_err("delete without old_value must return Protocol error");
   assert!(
-    matches!(err, Error::Protocol(_)),
-    "expected Protocol error, got {err:?}"
+    matches!(err, SqlErr::ReplFail(ref msg) if msg.contains("logical replication protocol failure")),
+    "expected ReplFail protocol error, got {err:?}"
   );
   assert_eq!(sink.queued_cnt(), 0);
 

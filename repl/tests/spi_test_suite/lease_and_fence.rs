@@ -410,7 +410,7 @@ fn persistent_fenced_finish_returns_lease_fenced_and_preserves_persisted_progres
   let mut slot = SlotState::new("slot_a", "pgoutput", 0);
   slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
   backend.seed_slot(&slot);
-  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup()).expect("sink");
   backend.fail_next_cas();
   let res = runtime.block_on(sink.persist_finish());
   assert!(matches!(res, Err(Error::LeaseFenced(..))));
@@ -435,7 +435,7 @@ fn persistent_fenced_finish_returns_lease_fenced_and_preserves_persisted_progres
   let advanced_lsn = LsnTsoCodec::end_lsn(500);
   advanced.acknowledge(advanced_lsn).expect("ack");
   backend2.seed_slot(&advanced);
-  let mut sink2 = PgReplSink::new(backend2.clone(), cfg2, stale_slot, setup());
+  let mut sink2 = PgReplSink::new(backend2.clone(), cfg2, stale_slot, setup()).expect("sink");
   runtime.block_on(sink2.persist_finish()).expect("finish");
   let released = backend2.slot("slot_b");
   assert_eq!(released.lease_owner, 0);
@@ -452,7 +452,7 @@ fn temporary_finish_safe_point_error_propagates_without_extra_drop_get() {
   slot.temporary = true;
   slot.acquire(cfg.owner_id, 1, 10_000_000).expect("acquire");
   backend.seed_slot(&slot);
-  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup());
+  let mut sink = PgReplSink::new(backend.clone(), cfg, slot, setup()).expect("sink");
   backend.fail_next_delete_safe_point();
 
   let err = runtime

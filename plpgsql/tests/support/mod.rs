@@ -502,7 +502,7 @@ fn eval_array_set(arg_li: &[OwnedDatum]) -> Result<OwnedDatum> {
   item_li[position] = value;
   SqlArray::from_owned_slice(elem_ty, &item_li)
     .map(OwnedDatum::Array)
-    .map_err(|_| Error::raise("42804", "cannot build array value"))
+    .map_err(|err| Error::raise("42804", format!("cannot build array value: {err}")))
 }
 
 /// Converts one integer datum into an `i64` subscript.

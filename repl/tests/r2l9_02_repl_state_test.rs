@@ -2,7 +2,6 @@
 //! strict `StreamAbort` xid ownership, and explicit invalid `start_lsn` errors.
 
 use anydb_base::{ColId, OwnedDatum};
-use anydb_cdc::CdcOrigin;
 use anydb_pg_proto::{
   PgOutputColumn, PgOutputMsg, PgOutputVersion, ReplMsg, ReplStreamSpi, TupleData, TupleValue,
 };
@@ -10,7 +9,7 @@ use anydb_pg_repl::{
   ChangeBatch, Error, InboundRelation, InboundRow, InboundSink, InboundState, LsnTsoCodec,
   PgReplSink, PgReplStream, Result, RowChange, RowOp, StreamingMode,
 };
-use anydb_spi_sql::ChangeOp;
+use anydb_spi_sql::{CdcOrigin, ChangeOp};
 use hio::MockRuntime;
 use hio_sync::AbortSource;
 
@@ -92,9 +91,13 @@ fn encode_pgoutput(message: &PgOutputMsg<'_>) -> Vec<u8> {
 }
 
 fn decode_xlog_pgoutput(raw: &[u8]) -> PgOutputMsg<'_> {
+  decode_xlog_pgoutput_in_stream(raw, false)
+}
+
+fn decode_xlog_pgoutput_in_stream(raw: &[u8], in_streaming: bool) -> PgOutputMsg<'_> {
   match ReplMsg::parse(raw).expect("repl msg") {
     ReplMsg::XLogData { data, .. } => {
-      PgOutputMsg::parse(PgOutputVersion::V4, data).expect("pgoutput")
+      PgOutputMsg::parse_in_stream(PgOutputVersion::V4, in_streaming, data).expect("pgoutput")
     }
     other => panic!("expected XLogData frame, got {other:?}"),
   }
@@ -110,7 +113,7 @@ fn ensure_relation_overflow_does_not_skip_relation_on_retry() {
     &key,
     &[
       (ColId::new(1), OwnedDatum::Int8(7)),
-      (ColId::new(2), OwnedDatum::Uint128(9)),
+      (ColId::new(2), OwnedDatum::Uint128(9.into())),
     ],
   );
   let change = RowChange {
@@ -228,19 +231,35 @@ fn ensure_relation_overflow_does_not_skip_relation_on_retry() {
 fn streaming_commit_overflow_rolls_back_stream_stop_and_keepalive_preserves_state() {
   let runtime = MockRuntime::new().expect("runtime");
   let backend = MockBackend::new();
-  backend.insert_table(table_meta());
+  let mut meta = table_meta();
+  meta.column_li[1].pg_type = anydb_base::SqlType::Text;
+  backend.insert_table(meta);
   let key = row_key(4_096);
-  let val = row_value(
+  let val_small = row_value(
     &key,
     &[
       (ColId::new(1), OwnedDatum::Int8(7)),
-      (ColId::new(2), OwnedDatum::Uint128(9)),
+      (ColId::new(2), OwnedDatum::Text("a".into())),
     ],
   );
-  let change = RowChange {
+  let change_small = RowChange {
     op: RowOp::Insert,
     key: &key,
-    value: Some(&val),
+    value: Some(&val_small),
+    old_value: None,
+    origin: CdcOrigin::Local,
+  };
+  let val_large = row_value(
+    &key,
+    &[
+      (ColId::new(1), OwnedDatum::Int8(8)),
+      (ColId::new(2), OwnedDatum::Text("x".repeat(256).into())),
+    ],
+  );
+  let change_large = RowChange {
+    op: RowOp::Insert,
+    key: &key,
+    value: Some(&val_large),
     old_value: None,
     origin: CdcOrigin::Local,
   };
@@ -248,7 +267,7 @@ fn streaming_commit_overflow_rolls_back_stream_stop_and_keepalive_preserves_stat
   let mut stream_setup_on = stream_setup();
   stream_setup_on.streaming = StreamingMode::On;
 
-  // Measure StreamStart, Insert, StreamStop, and StreamCommit sizes.
+  // Measure StreamStart + Relation + Insert1, Insert2, StreamStop, and StreamCommit sizes.
   let mut probe = PgReplSink::new(
     backend.clone(),
     config(),
@@ -258,7 +277,8 @@ fn streaming_commit_overflow_rolls_back_stream_stop_and_keepalive_preserves_stat
   .expect("probe sink");
   runtime.block_on(async {
     probe.begin_txn(100, 90, true).expect("begin");
-    probe.apply_row(100, &change).await.expect("apply row");
+    probe.apply_row(100, &change_small).await.expect("apply small");
+    probe.apply_row(100, &change_large).await.expect("apply large");
     probe.commit_txn(100).expect("commit");
   });
   let mut frames = Vec::new();
@@ -267,21 +287,27 @@ fn streaming_commit_overflow_rolls_back_stream_stop_and_keepalive_preserves_stat
   }
   let ins_idx = frames
     .iter()
-    .position(|raw| matches!(decode_xlog_pgoutput(raw), PgOutputMsg::Insert { .. }))
-    .expect("insert frame");
+    .rposition(|raw| {
+      matches!(
+        decode_xlog_pgoutput_in_stream(raw, true),
+        PgOutputMsg::Insert { .. }
+      )
+    })
+    .expect("large insert frame");
   let ins_len = frames[ins_idx].len();
   let stop_len = frames[ins_idx + 1].len();
   let commit_len = frames[ins_idx + 2].len();
   assert!(matches!(
-    decode_xlog_pgoutput(&frames[ins_idx + 1]),
+    decode_xlog_pgoutput_in_stream(&frames[ins_idx + 1], true),
     PgOutputMsg::StreamStop
   ));
   assert!(matches!(
-    decode_xlog_pgoutput(&frames[ins_idx + 2]),
+    decode_xlog_pgoutput_in_stream(&frames[ins_idx + 2], true),
     PgOutputMsg::StreamCommit { .. }
   ));
 
-  // Leave `Insert` queued and make `max_buffer_len` fit `Insert + StreamStop`
+  // Prime StreamStart + Relation with the small row, drain it, then leave the
+  // large `Insert` queued so `max_buffer_len` fits `Insert + StreamStop`
   // while falling 1 byte short of `Insert + StreamStop + StreamCommit`.
   let mut cfg = config();
   cfg.max_buffer_len = ins_len + stop_len + commit_len - 1;
@@ -296,11 +322,11 @@ fn streaming_commit_overflow_rolls_back_stream_stop_and_keepalive_preserves_stat
 
   runtime.block_on(async {
     sink.begin_txn(100, 90, true).expect("begin");
-    sink.apply_row(100, &change).await.expect("apply row");
-    // Drain StreamStart, Type, and Relation so only Insert remains queued.
-    while sink.queued_cnt() > 1 {
+    sink.apply_row(100, &change_small).await.expect("apply small");
+    while sink.queued_cnt() > 0 {
       let _ = sink.pop_queued();
     }
+    sink.apply_row(100, &change_large).await.expect("apply large");
     assert_eq!(sink.queued_cnt(), 1);
     let err = sink
       .commit_txn(100)
@@ -310,7 +336,7 @@ fn streaming_commit_overflow_rolls_back_stream_stop_and_keepalive_preserves_stat
     assert_eq!(sink.queued_cnt(), 1);
     let popped_insert = sink.pop_queued().expect("insert frame");
     assert!(matches!(
-      decode_xlog_pgoutput(&popped_insert),
+      decode_xlog_pgoutput_in_stream(&popped_insert, true),
       PgOutputMsg::Insert { .. }
     ));
 
@@ -324,7 +350,7 @@ fn streaming_commit_overflow_rolls_back_stream_stop_and_keepalive_preserves_stat
   }
   let close_msgs: Vec<PgOutputMsg<'_>> = close_frames
     .iter()
-    .map(|raw| decode_xlog_pgoutput(raw))
+    .map(|raw| decode_xlog_pgoutput_in_stream(raw, true))
     .collect();
   assert_eq!(close_msgs.len(), 2, "must emit exactly two closing frames");
   assert!(matches!(close_msgs[0], PgOutputMsg::StreamStop));
@@ -337,10 +363,18 @@ fn streaming_commit_overflow_rolls_back_stream_stop_and_keepalive_preserves_stat
     PgReplSink::new(backend, ka_cfg, owned_slot("slot_ka"), stream_setup()).expect("ka sink");
   runtime.block_on(async {
     ka_sink.begin_txn(200, 190, false).expect("begin 200");
-    ka_sink.apply_row(200, &change).await.expect("row 200");
-    while ka_sink.queued_cnt() > 1 {
+    ka_sink
+      .apply_row(200, &change_small)
+      .await
+      .expect("prime row 200");
+    while ka_sink.queued_cnt() > 0 {
       let _ = ka_sink.pop_queued();
     }
+    ka_sink
+      .apply_row(200, &change_large)
+      .await
+      .expect("row 200");
+    assert_eq!(ka_sink.queued_cnt(), 1);
     let err = ka_sink
       .queue_keepalive()
       .expect_err("keepalive must overflow while Insert holds the buffer");

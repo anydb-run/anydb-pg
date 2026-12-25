@@ -20,7 +20,10 @@ use anydb_pg_server::{CancelSecret, IdlePoolGroup, cluster::CancelListenerSpi};
 use hio::MockRuntime;
 use stack::on_test_stack;
 
-use crate::{stack, support};
+use crate::{
+  cdc_invalidation::{attach_listener_slots, park_test_session},
+  stack, support,
+};
 type TestResult = Result<(), Box<dyn error::Error>>;
 
 /// Registers one token registry as the hook of `worker`.
@@ -150,14 +153,14 @@ fn parked_db_terminate_covers_every_matching_session() -> TestResult {
       let other_db = DatabaseId::new(42);
       let other_org = OrgId::new(32);
       let idle = IdlePoolGroup::default();
-      let (_core, slots) = crate::cdc_invalidation::attach_listener_slots(&idle)?;
+      let (_core, slots) = attach_listener_slots(&idle)?;
       for (pid, owner, database) in [
         (301, org, db),
         (302, org, db),
         (303, org, other_db),
         (304, other_org, db),
       ] {
-        crate::cdc_invalidation::park_test_session(
+        park_test_session(
           &slots,
           pid,
           owner,
@@ -189,15 +192,8 @@ fn parked_activity_lists_complete_fields() -> TestResult {
       let org = OrgId::new(51);
       let db = DatabaseId::new(61);
       let idle = IdlePoolGroup::default();
-      let (_core, slots) = crate::cdc_invalidation::attach_listener_slots(&idle)?;
-      crate::cdc_invalidation::park_test_session(
-        &slots,
-        401,
-        org,
-        db,
-        Tso::new(9),
-        CancelSecret::Mac([7; 4]),
-      );
+      let (_core, slots) = attach_listener_slots(&idle)?;
+      park_test_session(&slots, 401, org, db, Tso::new(9), CancelSecret::Mac([7; 4]));
       engine
         .register_local_abort_hook(0, LocalAbortHook::new(CancelRegistry::new()?, idle.clone()));
       let rows = engine.cluster_activity_all_li();

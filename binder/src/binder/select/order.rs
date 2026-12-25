@@ -11,6 +11,36 @@ use anydb_plan::{
 
 use super::{Binder, BodyOut, OutCol, TargetCtx, name_text, ordinal_of};
 
+#[derive(Clone, Copy)]
+enum NameHit {
+  None,
+  One(usize),
+  Ambiguous,
+}
+
+impl NameHit {
+  #[inline]
+  fn record(&mut self, index: usize) {
+    *self = match *self {
+      Self::None => Self::One(index),
+      Self::One(_) | Self::Ambiguous => Self::Ambiguous,
+    };
+  }
+}
+
+fn find_target_name_hit(target_name_li: &[String], name: &str) -> NameHit {
+  let mut hit = NameHit::None;
+  for (index, item) in target_name_li.iter().enumerate() {
+    if item == name {
+      hit.record(index);
+      if matches!(hit, NameHit::Ambiguous) {
+        break;
+      }
+    }
+  }
+  hit
+}
+
 impl<C: CatalogView> Binder<'_, C> {
   pub(super) fn bind_order_li(
     &mut self,
@@ -113,26 +143,27 @@ impl<C: CatalogView> Binder<'_, C> {
       if name_li.len() == 1
         && let Some(name) = name_li.first()
       {
-        let mut hit_li: Vec<usize> = ctx
-          .target_name_li
-          .iter()
-          .enumerate()
-          .filter_map(|(index, item)| (item == name).then_some(index))
-          .collect();
-        if hit_li.is_empty() {
-          hit_li = ctx
-            .col_li
-            .iter()
-            .enumerate()
-            .filter_map(|(index, col)| (self.name_of(col.name_id) == *name).then_some(index))
-            .collect();
+        let mut hit = find_target_name_hit(ctx.target_name_li, name);
+        if matches!(hit, NameHit::None) {
+          for (index, col) in ctx.col_li.iter().enumerate() {
+            if self.name_of(col.name_id) == *name {
+              hit.record(index);
+              if matches!(hit, NameHit::Ambiguous) {
+                break;
+              }
+            }
+          }
         }
-        if hit_li.len() > 1 {
-          return Err(Error::AmbiguousColumn {
-            name: String::from(*name).into(),
-          });
-        }
-        if let Some(index) = hit_li.first().copied() {
+        let matched = match hit {
+          NameHit::None => None,
+          NameHit::One(index) => Some(index),
+          NameHit::Ambiguous => {
+            return Err(Error::AmbiguousColumn {
+              name: String::from(*name).into(),
+            });
+          }
+        };
+        if let Some(index) = matched {
           let col = ctx
             .col_li
             .get(index)
@@ -177,18 +208,16 @@ impl<C: CatalogView> Binder<'_, C> {
       if name_li.len() == 1
         && let Some(name) = name_li.first()
       {
-        let mut hit_li: Vec<usize> = ctx
-          .target_name_li
-          .iter()
-          .enumerate()
-          .filter_map(|(index, item)| (item == name).then_some(index))
-          .collect();
-        if hit_li.len() > 1 {
-          return Err(Error::AmbiguousColumn {
-            name: String::from(*name).into(),
-          });
-        }
-        if let Some(index) = hit_li.pop() {
+        let matched = match find_target_name_hit(ctx.target_name_li, name) {
+          NameHit::None => None,
+          NameHit::One(index) => Some(index),
+          NameHit::Ambiguous => {
+            return Err(Error::AmbiguousColumn {
+              name: String::from(*name).into(),
+            });
+          }
+        };
+        if let Some(index) = matched {
           let col = ctx
             .col_li
             .get(index)

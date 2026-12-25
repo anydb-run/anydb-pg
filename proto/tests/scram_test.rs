@@ -185,8 +185,11 @@ fn malformed_input_is_rejected() {
     ServerFirstMessage::parse("r=abc,s=YWJj,i=0"),
     Err(ScramError::BadIterationCount)
   ));
-  let nonce = random_nonce().expect("random nonce");
-  assert!(!nonce.is_empty() && nonce.is_ascii());
+  let nonce_a = random_nonce().expect("random nonce");
+  let nonce_b = random_nonce().expect("random nonce");
+  assert_ne!(nonce_a, nonce_b);
+  let encoded = BASE64_STANDARD.encode(nonce_a);
+  assert!(!encoded.is_empty() && encoded.is_ascii());
 }
 
 #[test]

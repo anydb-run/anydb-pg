@@ -52,6 +52,8 @@ mod timeout;
 pub(crate) const ADMIN_SHUTDOWN_MSG: &str = "terminating connection due to administrator command";
 
 #[doc(hidden)]
+pub use anydb_spi_net;
+#[doc(hidden)]
 pub use cancel::CancelSecret;
 pub use cancel::{CancelCfg, PidAlloc};
 #[doc(hidden)]

@@ -19,7 +19,7 @@ use super::{
 use crate::{
   engine::OrgId,
   sql::{
-    ParsedRoutineArg, parse_routine_call_ast,
+    ParsedRoutineArg, parse_routine_call_ast_raw,
     util::{effective_search_path, split_sql_stmt_li},
     value_type,
   },
@@ -138,7 +138,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
 
   /// Checks whether `sql` syntactically targets a known PL/pgSQL or SQL routine candidate.
   pub(in crate::pl_host) fn is_nested_routine_candidate(&self, sql: &str) -> bool {
-    let Some((name, _, arg_spec_li)) = parse_routine_call_ast(sql, false) else {
+    let Some((name, _, arg_spec_li)) = parse_routine_call_ast_raw(sql, false) else {
       return false;
     };
     let (org_id, db_id, principal_name) = {
@@ -194,7 +194,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     sql: &str,
     param_li: &[OwnedDatum],
   ) -> PlResult<Option<SqlOutcome>> {
-    let Some((name, col_label, arg_spec_li)) = parse_routine_call_ast(sql, false) else {
+    let Some((name, col_label, arg_spec_li)) = parse_routine_call_ast_raw(sql, false) else {
       return Ok(None);
     };
     let is_call = matches!(

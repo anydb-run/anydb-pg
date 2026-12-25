@@ -379,8 +379,8 @@ fn conflict_arbiter_matches_only_the_targeted_index() -> TestResult {
       "1"
     );
     let expr_idx = index_of(&engine, org_id, db_id, "contacts", "contacts_lower_email")?;
-    assert_eq!(expr_idx.kind, IndexKind::Btree);
-    assert!(expr_idx.expr_bytes.is_some());
+    assert_eq!(expr_idx.kind, IndexKind::BTree);
+    assert!(expr_idx.expr_raw.is_some());
 
     // A predicate the expression kernel cannot compile is rejected at CREATE
     // INDEX instead of publishing a constraint the arbiter cannot enforce.
@@ -685,7 +685,7 @@ fn drop_index_resolves_the_qualified_schema_without_shadowing() -> TestResult {
     assert_missing_index_in(&engine, org_id, db_id, "s2", "t", "idx");
     let surviving = index_in(&engine, org_id, db_id, "public", "t", "idx")?;
     assert_eq!(surviving.name.as_str(), "idx");
-    assert_eq!(surviving.kind, IndexKind::Btree);
+    assert_eq!(surviving.kind, IndexKind::BTree);
 
     run(&mut session, "SET search_path = public").await?;
     run(&mut session, "CREATE INDEX idx ON s2.t (id)").await?;
@@ -693,7 +693,7 @@ fn drop_index_resolves_the_qualified_schema_without_shadowing() -> TestResult {
     assert_missing_index_in(&engine, org_id, db_id, "s2", "t", "idx");
     let surviving = index_in(&engine, org_id, db_id, "public", "t", "idx")?;
     assert_eq!(surviving.name.as_str(), "idx");
-    assert_eq!(surviving.kind, IndexKind::Btree);
+    assert_eq!(surviving.kind, IndexKind::BTree);
 
     // A missing target in a multi-target list rejects the whole statement
     // instead of silently dropping the targets that do exist.
@@ -701,7 +701,7 @@ fn drop_index_resolves_the_qualified_schema_without_shadowing() -> TestResult {
     assert_eq!(missing.sqlstate, "42P01");
     let surviving = index_in(&engine, org_id, db_id, "public", "t", "idx")?;
     assert_eq!(surviving.name.as_str(), "idx");
-    assert_eq!(surviving.kind, IndexKind::Btree);
+    assert_eq!(surviving.kind, IndexKind::BTree);
 
     run(&mut session, "DROP INDEX public.idx").await?;
     assert_missing_index_in(&engine, org_id, db_id, "public", "t", "idx");

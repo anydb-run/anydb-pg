@@ -4,9 +4,11 @@ use core::num::NonZeroU32;
 
 use anydb_base::{ColId, OrgId, OwnedDatum, SqlType};
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, TableMeta};
-use anydb_pg_proto::{OldTuple, PgOutputMsg, ReplStreamSpi, TupleValue};
+use anydb_pg_proto::{
+  OldTuple, PgOutputMsg, PgOutputVersion, ReplFrame, ReplMsg, ReplStreamSpi, TupleValue,
+};
 use anydb_pg_repl::{
-  ChangeBatch, Error, LsnTsoCodec, MetaEvent, PgReplStream, StreamSetup, StreamingMode,
+  ChangeBatch, LsnTsoCodec, MetaEvent, PgReplStream, ReplBackend, StreamSetup, StreamingMode,
   TRUNCATE_RESTART_IDENTITY,
 };
 use anydb_spi_sql::ChangeOp;
@@ -16,6 +18,38 @@ use hio_sync::AbortSource;
 mod publisher_support;
 
 use publisher_support::*;
+
+impl MockBackend {
+  fn set_publication(&self, oid_li: Option<Vec<u32>>) {
+    self.inner.borrow_mut().publication = oid_li;
+  }
+}
+
+fn collect_message<B: ReplBackend + 'static>(
+  runtime: &MockRuntime,
+  stream: &mut PgReplStream<B>,
+) -> Vec<Vec<u8>> {
+  runtime.block_on(async {
+    let abort = AbortSource::new().token();
+    let mut out = Vec::new();
+    while let Some(frame) = stream.next_frame(&abort).await.expect("frame") {
+      if let ReplFrame::CopyData(raw) = frame {
+        let message = ReplMsg::parse(raw).expect("repl msg");
+        if let ReplMsg::XLogData { data, .. } = message {
+          out.push(data.to_vec());
+        }
+      }
+    }
+    out
+  })
+}
+
+fn message_li(raw_li: &[Vec<u8>]) -> Vec<PgOutputMsg<'_>> {
+  raw_li
+    .iter()
+    .map(|raw| PgOutputMsg::parse(PgOutputVersion::V4, raw).expect("pgoutput"))
+    .collect()
+}
 
 #[test]
 fn start_lsn_skips_a_transaction_at_the_boundary() {
@@ -225,8 +259,9 @@ fn missing_old_value_fails_instead_of_inserting() {
       }
     }
     let err = result.expect_err("missing old value must fail");
+    assert_eq!(err.sqlstate, anydb_base::SQLSTATE_PROTOCOL_VIOLATION);
     assert!(
-      matches!(err, Error::Protocol(_)),
+      err.message.contains("logical replication protocol failure"),
       "expected Protocol error on missing old value, got {err:?}"
     );
   });
@@ -265,8 +300,9 @@ fn stream_buffer_bound_is_enforced() {
       }
     }
     let err = result.expect_err("buffer bound must be enforced");
+    assert_eq!(err.sqlstate, anydb_base::SQLSTATE_PROGRAM_LIMIT_EXCEEDED);
     assert!(
-      matches!(err, Error::BufferOverflow(8)),
+      err.message.contains("exceeds the 8-byte bound"),
       "expected BufferOverflow(8), got {err:?}"
     );
   });

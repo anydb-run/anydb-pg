@@ -111,12 +111,22 @@ pub(super) fn extract_routine_call_ast<'a>(
   Some((name, col_label, arg_li))
 }
 
-/// Parses `CALL` or simple `SELECT fn(...)` into `(qualified_name, col_label, arg_li)`.
+/// Parses `CALL` or simple `SELECT fn(...)` into `(qualified_name, col_label, arg_li)`
+/// and records a top-level dispatch re-parse for `PG2_06` diagnostics.
 pub(crate) fn parse_routine_call_ast<'a>(
   text: &'a str,
   select_only: bool,
 ) -> Option<ParsedRoutineCall<'a>> {
   record_tier2_reparse();
+  parse_routine_call_ast_raw(text, select_only)
+}
+
+/// Parses `CALL` or simple `SELECT fn(...)` without touching the top-level
+/// dispatch re-parse counter (used by nested `pl_host` inspection).
+pub(crate) fn parse_routine_call_ast_raw<'a>(
+  text: &'a str,
+  select_only: bool,
+) -> Option<ParsedRoutineCall<'a>> {
   let parsed = parse(text).ok()?;
   let &stmt_id = parsed.stmt_li.first()?;
   extract_routine_call_ast(&parsed, stmt_id, text, select_only)

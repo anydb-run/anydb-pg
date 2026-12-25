@@ -1,6 +1,6 @@
 //! Inline-idle transmit scratch buffer reuse verification.
 
-use core::{cell::RefCell, time::Duration};
+use core::{cell::RefCell, convert::Infallible, time::Duration};
 use std::{io, net::Ipv4Addr, rc::Rc};
 
 use anydb_net::{CoreHook, CoreServer, NetListener, NetTcpStream, NetUdsStream, Shutdown};
@@ -61,7 +61,7 @@ impl ProtocolServerSpi for InlineHandler {
   type UdsStream = NetUdsStream;
   type Conn = InlineConn;
   type Session = InlineIdle;
-  type UserTls = core::convert::Infallible;
+  type UserTls = Infallible;
 
   async fn handshake(
     &self,

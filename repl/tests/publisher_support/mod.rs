@@ -8,17 +8,15 @@ use anydb_base::{
 };
 use anydb_catalog::{ColumnMeta, ConstraintKind, ConstraintMeta, ReplicaIdentity, TableMeta};
 use anydb_cdc::{CdcChange, OwnedMutation};
-use anydb_pg_proto::{PgOutputMsg, PgOutputVersion, ReplFrame, ReplMsg, ReplStreamSpi};
+use anydb_pg_proto::PgOutputVersion;
 use anydb_pg_repl::{
-  ChangeBatch, Origin, PgReplStream, ReplBackend, ReplConfig, ReplWrite, Result, SlotState,
-  StreamSetup, StreamingMode, slot_key,
+  ChangeBatch, Origin, ReplBackend, ReplConfig, ReplWrite, Result, SlotState, StreamSetup,
+  StreamingMode, slot_key,
 };
 use anydb_spi_sql::{CdcOrigin, ChangeOp};
 use anydb_spi_type::KeyspaceId;
 use anydb_store::encode_row_xmin;
 use anydb_tuple::{RowKeyAad, record_prefix_arr};
-use hio::MockRuntime;
-use hio_sync::AbortSource;
 use ihash::HashMap;
 
 pub type SafePointRecord = (Vec<u8>, u64, i64);
@@ -31,12 +29,12 @@ pub struct MockState {
   checkpoint_li: Vec<u64>,
   safe_li: Vec<SafePointRecord>,
   tso: u64,
-  publication: Option<Vec<u32>>,
+  pub publication: Option<Vec<u32>>,
 }
 
 #[derive(Clone, Default)]
 pub struct MockBackend {
-  inner: Rc<RefCell<MockState>>,
+  pub inner: Rc<RefCell<MockState>>,
 }
 
 impl MockBackend {
@@ -54,10 +52,6 @@ impl MockBackend {
 
   pub fn push_batch(&self, batch: ChangeBatch) {
     self.inner.borrow_mut().batch_li.push_back(batch);
-  }
-
-  pub fn set_publication(&self, oid_li: Option<Vec<u32>>) {
-    self.inner.borrow_mut().publication = oid_li;
   }
 
   pub fn seed_slot(&self, slot: &SlotState) {
@@ -275,30 +269,4 @@ pub fn stream_setup() -> StreamSetup {
     logical_message: false,
     start_lsn: 0,
   }
-}
-
-pub fn collect_message<B: ReplBackend + 'static>(
-  runtime: &MockRuntime,
-  stream: &mut PgReplStream<B>,
-) -> Vec<Vec<u8>> {
-  runtime.block_on(async {
-    let abort = AbortSource::new().token();
-    let mut out = Vec::new();
-    while let Some(frame) = stream.next_frame(&abort).await.expect("frame") {
-      if let ReplFrame::CopyData(raw) = frame {
-        let message = ReplMsg::parse(raw).expect("repl msg");
-        if let ReplMsg::XLogData { data, .. } = message {
-          out.push(data.to_vec());
-        }
-      }
-    }
-    out
-  })
-}
-
-pub fn message_li(raw_li: &[Vec<u8>]) -> Vec<PgOutputMsg<'_>> {
-  raw_li
-    .iter()
-    .map(|raw| PgOutputMsg::parse(PgOutputVersion::V4, raw).expect("pgoutput"))
-    .collect()
 }
