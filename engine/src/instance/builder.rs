@@ -18,9 +18,11 @@ use super::*;
 /// A fresh TiKV cluster needs its directory initialized by whichever core wins
 /// the race; with 8+ cores booting concurrently, three attempts are exhausted
 /// before the directory is ready.
-const BOOTSTRAP_ATTEMPT_CNT: usize = 16;
-/// Delay between two conflicting catalog bootstrap attempts.
-const BOOTSTRAP_RETRY_DELAY: Duration = Duration::from_millis(200);
+const BOOTSTRAP_ATTEMPT_CNT: usize = 32;
+/// Base delay (ms) between conflicting catalog bootstrap attempts.
+const BOOTSTRAP_RETRY_BASE_MS: u64 = 80;
+/// Deterministic per-node/attempt jitter window (ms) breaking multi-node lockstep.
+const BOOTSTRAP_RETRY_JITTER_MS: u64 = 160;
 /// Salt of the default login verifier.
 const DEFAULT_PASSWORD_SALT: &[u8] = b"anydb-salt";
 /// Iteration count of the default login verifier.
@@ -178,11 +180,18 @@ pub(crate) async fn bootstrap_default_catalog<B: KvStore + Clone + 'static>(
         // loop starts draining cross-core invalidations.
         engine.clear_local_org_cache();
         log::debug!("anydb: catalog bootstrap conflict, retrying: {err}");
-        sleep(BOOTSTRAP_RETRY_DELAY).await;
+        sleep(bootstrap_retry_delay(engine.node_id.get(), attempt)).await;
       }
       Err(err) => return Err(err),
     }
   }
+}
+
+fn bootstrap_retry_delay(node_id: u64, attempt: usize) -> Duration {
+  let step = u64::try_from(attempt).unwrap_or(0);
+  let jitter =
+    node_id.wrapping_mul(43).wrapping_add(step.wrapping_mul(59)) % BOOTSTRAP_RETRY_JITTER_MS;
+  Duration::from_millis(BOOTSTRAP_RETRY_BASE_MS.saturating_add(jitter))
 }
 
 /// Whether one bootstrap failure is a conflict a sibling core can resolve.
