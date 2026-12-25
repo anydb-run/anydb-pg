@@ -2,6 +2,7 @@
 
 use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
+use ihash::HashMap;
 
 use super::{
   acl_object::effective_obj_owner,
@@ -62,12 +63,38 @@ pub(super) async fn exec_drop_owned<B: KvStore + Clone + 'static>(
     require_role_membership(engine, auth, role_id, name, budget).await?;
     old_id_li.push(role_id);
   }
+  let mut completed: Vec<&'static str> = Vec::with_capacity(5);
   drop_owned_table_li(engine, auth, &old_id_li, budget).await?;
-  drop_owned_view_li(engine, auth, &old_id_li, cascade, budget).await?;
-  drop_owned_sequence_li(engine, auth, &old_id_li, budget).await?;
-  drop_owned_enum_li(engine, auth, &old_id_li, cascade, budget).await?;
-  drop_owned_schema_li(engine, auth, &old_id_li, cascade, budget).await?;
+  completed.push("tables");
+  if let Err(err) = drop_owned_view_li(engine, auth, &old_id_li, cascade, budget).await {
+    return Err(annotate_drop_owned_partial(err, &completed));
+  }
+  completed.push("views");
+  if let Err(err) = drop_owned_sequence_li(engine, auth, &old_id_li, budget).await {
+    return Err(annotate_drop_owned_partial(err, &completed));
+  }
+  completed.push("sequences");
+  if let Err(err) = drop_owned_enum_li(engine, auth, &old_id_li, cascade, budget).await {
+    return Err(annotate_drop_owned_partial(err, &completed));
+  }
+  completed.push("enums");
+  if let Err(err) = drop_owned_schema_li(engine, auth, &old_id_li, cascade, budget).await {
+    return Err(annotate_drop_owned_partial(err, &completed));
+  }
   Ok(())
+}
+
+fn annotate_drop_owned_partial(mut err: Box<PgDiag>, completed: &[&'static str]) -> Box<PgDiag> {
+  if !completed.is_empty() && err.detail.is_none() {
+    err.detail = Some(
+      format!(
+        "partially completed DROP OWNED stages: {}",
+        completed.join(", ")
+      )
+      .into(),
+    );
+  }
+  err
 }
 
 /// Requires a superuser, or membership in the named role, for a role-wide
@@ -88,16 +115,25 @@ async fn require_role_membership<B: KvStore + Clone + 'static>(
     .list_role_member_li(org_id, budget)
     .await
     .map_err(store_diag)?;
+  let mut adj: HashMap<RoleId, Vec<RoleId>> = HashMap::default();
+  for member in &member_li {
+    adj
+      .entry(member.member_id)
+      .or_default()
+      .push(member.role_id);
+  }
   let mut visited = HashSet::default();
   visited.insert(role_id);
   let mut frontier = vec![role_id];
   while let Some(current) = frontier.pop() {
-    for member in &member_li {
-      if member.member_id == current && visited.insert(member.role_id) {
-        if member.role_id == target {
+    if let Some(parent_li) = adj.get(&current) {
+      for &parent in parent_li {
+        if parent == target {
           return Ok(());
         }
-        frontier.push(member.role_id);
+        if visited.insert(parent) {
+          frontier.push(parent);
+        }
       }
     }
   }

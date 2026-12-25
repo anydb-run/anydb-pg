@@ -137,3 +137,22 @@ fn oversized_slot_plugin_and_snapshot_names_fail_encoding() {
     "expected Syntax, got {err:?}"
   );
 }
+
+#[test]
+fn try_new_rejects_invalid_nonzero_lsn_instead_of_zeroing_commit_ts() {
+  let err = SlotState::try_new("slot_bad", "pgoutput", 1)
+    .expect_err("invalid nonzero consistent_point must fail instead of defaulting to 0");
+  assert!(
+    matches!(err, Error::BadLsn(1)),
+    "expected BadLsn(1), got {err:?}"
+  );
+
+  let zero = SlotState::try_new("slot_zero", "pgoutput", 0).expect("lsn 0 valid");
+  assert_eq!(zero.confirmed_flush_lsn, 0);
+  assert_eq!(zero.confirmed_commit_ts, 0);
+
+  let valid = SlotState::try_new("slot_ok", "pgoutput", LsnTsoCodec::end_lsn(42))
+    .expect("valid lsn must succeed");
+  assert_eq!(valid.confirmed_flush_lsn, LsnTsoCodec::end_lsn(42));
+  assert_eq!(valid.confirmed_commit_ts, 42);
+}

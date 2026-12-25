@@ -707,6 +707,14 @@ fn column_typmod_value(ty: SqlType, value_li: &[i32]) -> PgResult<i32> {
       }
     }
     SqlType::Bit | SqlType::VarBit => bit_typmod_value(ty, value_li.first().copied()),
+    SqlType::Vector => match value_li.first() {
+      None => Ok(-1),
+      Some(&dim) if dim >= 1 => Ok(dim),
+      Some(_) => Err(pg_error(
+        SQLSTATE_INVALID_PARAMETER_VALUE,
+        "vector dimension must be at least 1",
+      )),
+    },
     _ => Ok(-1),
   }
 }

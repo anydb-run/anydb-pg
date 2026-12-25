@@ -415,8 +415,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         if let Some(old) = &old_table {
           item.table.policy_li = old.policy_li.clone();
         }
-        self.tier2.drop_table_gin(table_id_raw);
-        self.tier2.drop_table_hnsw(table_id_raw);
+        self.tier2.refresh_table_indexes(&item.table.meta);
         let _ = self.tier2.drop_partition_scheme(org_id, db_id, table_id);
         self
           .catalog

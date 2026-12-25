@@ -558,17 +558,17 @@ where
   if let Some(abort) = recovery_abort.take() {
     abort.abort();
   }
-  // Release `report_rx` immediately so workers blocked on `ack_rx.await` or a
-  // full `report_tx.send().await` wake up instead of stalling until timeout.
-  drop(report_rx);
   cdc.abort();
   let shutdown_abort = AbortSource::new();
   let shutdown_tok = shutdown_abort.token();
-  // The stop signal can precede the last worker handoff. Drain while waiting
-  // so a full ring cannot prevent the workers from completing.
+  // Keep `report_rx` draining until every worker exits (or drain times out):
+  // dropping the receiver while workers still hold `report_tx` would leave
+  // queued `PublishSnapshot` oneshots stranded in the ring if a send raced
+  // with shutdown.
   let drain = drain_shutdown_workers(ShutdownDrain {
     done_mux: &mut input.done_mux,
     usage_batch_mux: &mut usage_batch_mux,
+    report_rx: &mut report_rx,
     collector: &mut collector,
     done_cnt: &mut done_cnt,
     worker_cnt: input.worker_cnt,
@@ -583,6 +583,8 @@ where
     log::warn!("anydb: incomplete worker drain; flushing collected tail");
     collector.finish_input();
   }
+  drain_report_rx_shutdown(&report_rx);
+  drop(report_rx);
   // Wait for worker exit and session table-lock releases before deleting the
   // node heartbeat, so an in-flight holder cannot commit after the lease is
   // already gone.

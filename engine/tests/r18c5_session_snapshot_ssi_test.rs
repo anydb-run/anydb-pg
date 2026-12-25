@@ -15,20 +15,23 @@ use anydb_catalog::{Catalog, CatalogInvalidation, LockWake, MeshLockWake};
 use anydb_cdc::{CdcChangeBatch, PipelineCfg};
 use anydb_mock_kv::spi::MockKvCluster;
 #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
-use anydb_pg_engine::run_topology_unpinned_with_boot as run_test_topology;
+use anydb_pg_engine::instance::topology::run_topology_unpinned_with_boot_io_seeded;
 #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
-use anydb_pg_engine::run_topology_with_boot as run_test_topology;
+use anydb_pg_engine::instance::topology::{
+  resolve_topology_plan, run_topology_with_resolved_io_seeded,
+};
 use anydb_pg_engine::{
   AnyDbConfig, EmbedSqlSession, EngineCtx, Result as RuntimeResult, TopologyRuntime,
   auth::auth_lookup,
   cdc_feed::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
+  instance::{CoreBoot, InvalidationRx},
 };
 use anydb_pg_proto::SqlSessionSpi;
 use anydb_plugin_core::PluginSet;
 use anydb_spi_kv::KvStore;
 use anydb_spi_type::KeyspaceCodec;
-use hio::MockRuntime;
-use hio_chan::mpmc;
+use hio::{MockRuntime, rt::CoreIoCtxCfg};
+use hio_chan::{MAsyncRx, mpmc};
 use hio_exec::{sleep, timeout};
 use hio_sync::AbortSource;
 use probe_store::ProbeStore;
@@ -347,6 +350,46 @@ impl CdcOpen<SharedMockClient> for SharedCdcFeed {
   }
 }
 
+fn run_test_topology_unseeded<B, S, Boot, Bf, W, Fut>(
+  cfg: AnyDbConfig,
+  runtime: TopologyRuntime<'_, Boot>,
+  stop: &MAsyncRx<mpmc::Null>,
+  source: &MAsyncRx<mpmc::Ring<CatalogInvalidation>>,
+  worker: W,
+) -> RuntimeResult<Vec<CoreBoot>>
+where
+  B: KvStore + Clone + 'static,
+  S: CdcFeedSpi + CdcOpen<B>,
+  Boot: Fn(AnyDbConfig, usize) -> Bf + Sync,
+  Bf: Future<Output = RuntimeResult<EngineCtx<B>>>,
+  W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
+  Fut: Future<Output = Result<(), String>>,
+{
+  #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+  {
+    run_topology_unpinned_with_boot_io_seeded::<B, S, Boot, Bf, W, Fut>(
+      cfg,
+      (CoreIoCtxCfg::new(), false),
+      runtime,
+      stop,
+      source,
+      worker,
+    )
+  }
+  #[cfg(not(all(target_os = "macos", target_arch = "aarch64")))]
+  {
+    let (topo, cpu_li) = resolve_topology_plan(&cfg)?;
+    run_topology_with_resolved_io_seeded::<B, S, Boot, Bf, W, Fut>(
+      cfg,
+      (&topo, &cpu_li, CoreIoCtxCfg::new(), false),
+      runtime,
+      stop,
+      source,
+      worker,
+    )
+  }
+}
+
 #[test]
 fn multicore_workers_publish_and_reuse_snapshot_lease() -> TestResult {
   let node_id = 91_u32;
@@ -360,12 +403,22 @@ fn multicore_workers_publish_and_reuse_snapshot_lease() -> TestResult {
   let shared = SharedMockClient::new(cluster, codec);
   let check = shared.clone();
   let (stop_tx, stop_rx) = mpmc::null_async();
+  let (stop_hand_tx, stop_hand_rx) = mpmc::bounded_async(2);
+  stop_hand_tx
+    .try_send(stop_tx.clone())
+    .map_err(|_| "failed to hand off core 1 stop sender")?;
+  stop_hand_tx
+    .try_send(stop_tx)
+    .map_err(|_| "failed to hand off core 2 stop sender")?;
+  drop(stop_hand_tx);
   let (_source_tx, source_rx) = mpmc::bounded_async::<CatalogInvalidation>(4);
   let plugin_set = PluginSet::new();
+  let (w1_setup_tx, w1_setup_rx) = mpmc::bounded_async::<Result<(), String>>(1);
+  let (w2_setup_tx, w2_setup_rx) = mpmc::bounded_async::<Result<(), String>>(1);
   let (w1_done_tx, w1_done_rx) = mpmc::bounded_async::<Result<(), String>>(1);
   let (w2_done_tx, w2_done_rx) = mpmc::bounded_async::<Result<(), String>>(1);
 
-  let _boot_li = run_test_topology::<SharedMockClient, SharedCdcFeed, _, _, _, _>(
+  let _boot_li = run_test_topology_unseeded::<SharedMockClient, SharedCdcFeed, _, _, _, _>(
     cfg,
     TopologyRuntime {
       plugin_set: &plugin_set,
@@ -379,14 +432,30 @@ fn multicore_workers_publish_and_reuse_snapshot_lease() -> TestResult {
     &stop_rx,
     &source_rx,
     move |core, engine, _| {
-      let stop_tx = stop_tx.clone();
+      let stop_hand_rx = stop_hand_rx.clone();
       let check = check.clone();
+      let w1_setup_tx = w1_setup_tx.clone();
+      let w1_setup_rx = w1_setup_rx.clone();
+      let w2_setup_tx = w2_setup_tx.clone();
+      let w2_setup_rx = w2_setup_rx.clone();
       let w1_done_tx = w1_done_tx.clone();
       let w1_done_rx = w1_done_rx.clone();
       let w2_done_tx = w2_done_tx.clone();
       let w2_done_rx = w2_done_rx.clone();
       async move {
-        let work = async {
+        let stop_tx = stop_hand_rx
+          .recv()
+          .await
+          .map_err(|_| String::from("stop sender handoff closed"))?;
+        // Serialize initial tenant/table setup behind core 1 so concurrent root
+        // bootstrap/quota writes never conflict, then start both SSI bursts together.
+        let setup_res = async {
+          if core == 2 {
+            timeout(Duration::from_secs(15), w1_setup_rx.recv())
+              .await
+              .map_err(|_| String::from("core 1 setup barrier timed out"))?
+              .map_err(|_| String::from("core 1 setup channel closed"))??;
+          }
           let (org, db, role) = engine
             .seed(
               &format!("r18c5_mc_{core}"),
@@ -399,10 +468,77 @@ fn multicore_workers_publish_and_reuse_snapshot_lease() -> TestResult {
           let auth = auth_lookup(org, db, role).identity;
           let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
           exec(&mut session, "CREATE TABLE t_mc (id int8 PRIMARY KEY)").await?;
-          for _ in 0..16 {
-            exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
-            exec(&mut session, "SELECT id FROM t_mc").await?;
-            exec(&mut session, "COMMIT").await?;
+          Ok::<_, String>(session)
+        }
+        .await;
+        let mut session = if core == 1 {
+          match setup_res {
+            Ok(session) => {
+              w1_setup_tx
+                .send(Ok(()))
+                .await
+                .map_err(|_| String::from("w1 setup signal failed"))?;
+              if let Err(err) = timeout(Duration::from_secs(15), w2_setup_rx.recv())
+                .await
+                .map_err(|_| String::from("core 2 setup barrier timed out"))
+                .and_then(|res| res.map_err(|_| String::from("core 2 setup channel closed"))?)
+              {
+                let _ = w1_done_tx.send(Err(err.clone())).await;
+                drop(stop_tx);
+                return Err(err);
+              }
+              session
+            }
+            Err(err) => {
+              let _ = w1_setup_tx.send(Err(err.clone())).await;
+              let _ = w1_done_tx.send(Err(err.clone())).await;
+              drop(stop_tx);
+              return Err(err);
+            }
+          }
+        } else {
+          match setup_res {
+            Ok(session) => {
+              w2_setup_tx
+                .send(Ok(()))
+                .await
+                .map_err(|_| String::from("w2 setup signal failed"))?;
+              session
+            }
+            Err(err) => {
+              let _ = w2_setup_tx.send(Err(err.clone())).await;
+              let _ = w2_done_tx.send(Err(err.clone())).await;
+              drop(stop_tx);
+              return Err(err);
+            }
+          }
+        };
+        let work = async {
+          // Concurrent workers sharing one node lease may occasionally observe
+          // SSI `40001` when the peer advances `oldest_active_start_ts` between
+          // cached lease reuse and commit proof verification; roll back and
+          // retry only `40001` within a strict budget.
+          const COMMIT_ROUND_CNT: usize = 16;
+          const SSI_RETRY_BUDGET: usize = 32;
+          let mut completed = 0_usize;
+          let mut ssi_retry_cnt = 0_usize;
+          while completed < COMMIT_ROUND_CNT {
+            let round_res = async {
+              exec(&mut session, "BEGIN ISOLATION LEVEL SERIALIZABLE").await?;
+              exec(&mut session, "SELECT id FROM t_mc").await?;
+              exec(&mut session, "COMMIT").await
+            }
+            .await;
+            match round_res {
+              Ok(()) => {
+                completed = completed.saturating_add(1);
+              }
+              Err(err) if err.ends_with("(40001)") && ssi_retry_cnt < SSI_RETRY_BUDGET => {
+                ssi_retry_cnt = ssi_retry_cnt.saturating_add(1);
+                let _ = exec(&mut session, "ROLLBACK").await;
+              }
+              Err(err) => return Err(err),
+            }
           }
           let catalog = Catalog::new(check).map_err(|err| err.to_string())?;
           let lease = catalog
@@ -425,9 +561,9 @@ fn multicore_workers_publish_and_reuse_snapshot_lease() -> TestResult {
                 .send(Ok(()))
                 .await
                 .map_err(|_| String::from("w1 signal failed"))?;
-              w2_done_rx
-                .recv()
+              timeout(Duration::from_secs(15), w2_done_rx.recv())
                 .await
+                .map_err(|_| String::from("w2_done_rx timed out"))?
                 .map_err(|_| String::from("w2 dropped"))??;
               sleep(Duration::from_millis(5)).await;
               drop(stop_tx);
@@ -446,10 +582,11 @@ fn multicore_workers_publish_and_reuse_snapshot_lease() -> TestResult {
                 .send(Ok(()))
                 .await
                 .map_err(|_| String::from("w2 signal failed"))?;
-              w1_done_rx
-                .recv()
+              timeout(Duration::from_secs(15), w1_done_rx.recv())
                 .await
+                .map_err(|_| String::from("w1_done_rx timed out"))?
                 .map_err(|_| String::from("w1 dropped"))??;
+              drop(stop_tx);
               Ok(())
             }
             Err(err) => {

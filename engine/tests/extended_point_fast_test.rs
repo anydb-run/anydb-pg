@@ -390,16 +390,37 @@ fn implicit_extended_point_update_retries_conflicts_and_preserves_pipeline_seman
     )?;
 
     // 1. Implicit single-statement extended UPDATE takes the optimistic path
-    // (0 pessimistic locks when uncontended).
+    // (0 pessimistic row locks when uncontended; R2L8_01 adds 1 commit-time
+    // shared lock + 1 batch_get on `table_ddl_fence_key`).
     metric.reset();
     let upd_a: [Option<&[u8]>; 2] = [Some(b"va"), Some(b"k1")];
     sql(session.begin_simple_batch(budget, &abort).await)?;
     let _ = run_extended_stmt(&mut session, "u0", "upd", &upd_a, budget, &abort).await?;
     sql(session.sync(true).await)?;
     assert_eq!(
+      metric.begin_cnt.get(),
+      1,
+      "uncontended implicit extended UPDATE should open 1 optimistic txn"
+    );
+    assert_eq!(
+      metric.write_commit_cnt.get(),
+      1,
+      "uncontended implicit extended UPDATE should commit in 1 txn"
+    );
+    assert_eq!(
       metric.lock_req_cnt.get(),
-      0,
-      "uncontended implicit extended UPDATE should use optimistic path"
+      1,
+      "uncontended implicit extended UPDATE should acquire only 1 commit-time table_ddl_fence_key shared lock"
+    );
+    assert_eq!(
+      metric
+        .get_key_li
+        .borrow()
+        .iter()
+        .filter(|key| key.len() == 12 && key.starts_with(b"t") && key.ends_with(b"_s\x01"))
+        .count(),
+      1,
+      "uncontended implicit extended UPDATE should read table_ddl_fence_key once at commit"
     );
 
     // 2. Conflict on optimistic commit and pessimistic lock retries cleanly.

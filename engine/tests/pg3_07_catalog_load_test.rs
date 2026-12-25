@@ -278,10 +278,8 @@ impl KvStore for LoadProbeStore {
   }
 
   async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
-    self
-      .stats
-      .begin_cnt
-      .set(self.stats.begin_cnt.get().saturating_add(1));
+    let n = self.stats.begin_cnt.get().saturating_add(1);
+    self.stats.begin_cnt.set(n);
     let inner = self.inner.begin(deadline).await?;
     Ok(LoadProbeTxn {
       inner,

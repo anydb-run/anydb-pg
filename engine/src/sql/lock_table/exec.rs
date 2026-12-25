@@ -409,7 +409,14 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let mut target_map: HashMap<u64, String> = HashMap::default();
     for node_id in table_node_li {
       let parts = lock_parts(&parsed.arena, node_id);
-      let meta = resolve_lock_table(&self.engine, &self.identity.auth, &parts, &search_li)?;
+      let meta = match resolve_lock_table(&self.engine, &self.identity.auth, &parts, &search_li) {
+        Ok(meta) => meta,
+        Err(err) if err.sqlstate == SQLSTATE_UNDEFINED_TABLE => {
+          resolve_materialized_view_table(&self.engine, &self.identity.auth, &parts, &search_li)
+            .map_err(|_| err)?
+        }
+        Err(err) => return Err(err),
+      };
       check_lock_privilege(
         self.engine.as_ref(),
         &self.identity.auth,

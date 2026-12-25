@@ -465,10 +465,20 @@ fn rv9_02_billing_rollup_scans_skip_fold_and_reject_corrupt_rows() -> TestResult
       "SELECT org_id, data_bytes, read_row_cnt FROM pg_stat_org_usage ORDER BY org_id",
     )
     .await?;
-    assert_eq!(org_rows.len(), 1);
+    assert_eq!(org_rows.len(), 12);
     assert_eq!(org_rows[0][0].as_deref(), Some("1"));
     assert_eq!(org_rows[0][1].as_deref(), Some("4096"));
     assert_eq!(org_rows[0][2].as_deref(), Some("11"));
+    for (idx, row) in org_rows[1..11].iter().enumerate() {
+      let expected_org = (5_000 + idx).to_string();
+      let expected_reads = (11 + idx).to_string();
+      assert_eq!(row[0].as_deref(), Some(expected_org.as_str()));
+      assert_eq!(row[1].as_deref(), Some("4096"));
+      assert_eq!(row[2].as_deref(), Some(expected_reads.as_str()));
+    }
+    assert_eq!(org_rows[11][0].as_deref(), Some("5010"));
+    assert_eq!(org_rows[11][1].as_deref(), Some("0"));
+    assert_eq!(org_rows[11][2].as_deref(), Some("0"));
 
     let user_rows = exec_ok(
       &mut sess,

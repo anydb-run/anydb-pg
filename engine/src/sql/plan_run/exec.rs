@@ -2,7 +2,7 @@
 
 use core::cell::Cell;
 
-use anydb_base::DatabaseId;
+use anydb_base::{DatabaseId, cold_stack};
 use anydb_spi_kv::KvStore;
 use anydb_spi_type::TableId;
 
@@ -326,7 +326,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       }
     };
 
-    let outcome = run_with_budget(budget, exec_fut).await;
+    let outcome = run_with_budget(budget, cold_stack(exec_fut)).await;
     // The fast update path reports its own commit fence hit through the
     // bridge; promote it to the session so an autocommit caller can replay.
     if bridge.stale_schema.get() {

@@ -1,12 +1,13 @@
 use anydb_base::OrgId;
 use anydb_spi_tenant::CapMask;
 use anydb_spi_type::{EngineId, PrincipalId, TenantId};
+use hio::Runtime;
 
 use super::*;
 
 #[test]
 fn cdc_poll_gap_fences_old_sessions_until_the_feed_recovers() -> TestResult {
-  rt()?.block_on(async {
+  Runtime::new()?.block_on(async {
     let cfg = AnyDbConfig::default();
     let (engine, _cluster) = support::engine_parts(&cfg)?;
     let mut instance = AnyDbBuilder::new(cfg)

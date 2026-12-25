@@ -165,6 +165,12 @@ pub(super) fn resolve_state<S: MetaSource>(
               org_li.push(pos.org);
             }
           }
+          for summary in &ctx.usage.org_summary_li {
+            if ctx.session.admits(summary.org_id, ctx.session.db_id) && seen.insert(summary.org_id)
+            {
+              org_li.push(summary.org_id);
+            }
+          }
           (org_li, HashSet::default())
         }
         BillingKind::UsageHourly => {

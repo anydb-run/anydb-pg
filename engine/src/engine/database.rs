@@ -147,13 +147,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     let prior_local = self.catalog.dir.borrow().database(org_id, normalized);
     let tenant_id = TenantId::new(org_id.get())
       .ok_or_else(|| Error::Runtime(Box::new(String::from("zero tenant id"))))?;
-    if self
-      .tenant_plane()
-      .load_tenant(tenant_id)
-      .await
-      .map_err(|err| Error::Runtime(Box::new(err.to_string())))?
-      .is_none()
-    {
+    if self.tenant_plane().load_tenant(tenant_id).await?.is_none() {
       return Err(Error::Runtime(Box::new(format!(
         "unknown tenant {}",
         org_id.get()
@@ -283,8 +277,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         SpiSchemaId::new(0),
         DatabaseExtRow::TABLE,
       )
-      .await
-      .map_err(|err| Error::Runtime(Box::new(err.to_string())))?;
+      .await?;
     let row = DatabaseExtRow {
       database_id: meta.db_id.get(),
       tenant_id: tenant_id.get(),
@@ -294,13 +287,8 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       template_id: None,
       quota_byte: None,
     };
-    DatabaseExtRow::put(&mut txn, &row)
-      .await
-      .map_err(|err| Error::Runtime(Box::new(err.to_string())))?;
-    txn
-      .commit()
-      .await
-      .map_err(|err| Error::Runtime(Box::new(err.to_string())))?;
+    DatabaseExtRow::put(&mut txn, &row).await?;
+    txn.commit().await?;
     Ok(())
   }
 }

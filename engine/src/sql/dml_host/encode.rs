@@ -280,6 +280,12 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
             *val = 0.0;
           }
         }
+        if col.typmod > 0 && vec.len() != col.typmod as usize {
+          return Err(pg_error(
+            "22000",
+            format!("expected {} dimensions, not {}", col.typmod, vec.len()),
+          ));
+        }
         Ok(OwnedDatum::Vector(vec))
       }
       OwnedDatum::Text(text) => {
@@ -287,7 +293,17 @@ pub(crate) fn coerce_for_column(col: &ColumnMeta, value: OwnedDatum) -> PgResult
         let datum = buf
           .decode_text(SqlType::Vector, text.as_bytes())
           .map_err(|err| pg_error(SQLSTATE_INVALID_PARAMETER_VALUE, err.to_string()))?;
-        Ok(OwnedDatum::from(datum))
+        let owned = OwnedDatum::from(datum);
+        if col.typmod > 0
+          && let OwnedDatum::Vector(vec) = &owned
+          && vec.len() != col.typmod as usize
+        {
+          return Err(pg_error(
+            "22000",
+            format!("expected {} dimensions, not {}", col.typmod, vec.len()),
+          ));
+        }
+        Ok(owned)
       }
       other => Ok(other),
     };

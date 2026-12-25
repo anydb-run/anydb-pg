@@ -44,6 +44,10 @@ fn cmd_tag(out: ExecOutput<'_>) -> Option<String> {
   }
 }
 
+fn is_ddl_fence_key(key: &[u8]) -> bool {
+  key.len() == 12 && key.starts_with(b"t") && key.ends_with(b"_s\x01")
+}
+
 async fn setup() -> Result<
   (
     AnyDbInstance<ProbeStore, ProbeCdcFeed>,
@@ -142,7 +146,8 @@ fn point_update_overlaps_tso_and_max_ts_read_with_one_pc_and_hot_lease() -> Test
     sql(session.sync(true).await)?;
 
     // 1. Single-statement implicit extended UPDATE under hot lease:
-    // 1 latest Get + 1 optimistic write txn commit, no lock calls.
+    // 1 latest Get + 1 optimistic write txn commit (0 obj_key catalog reads,
+    // 0 row locks; R2L8_01 adds 1 shared lock + 1 batch_get on `table_ddl_fence_key`).
     metric.reset();
     sql(session.begin_simple_batch(budget, &abort).await)?;
     let p_ext: [Option<&[u8]>; 2] = [Some(b"ext1"), Some(b"k1")];
@@ -154,12 +159,26 @@ fn point_update_overlaps_tso_and_max_ts_read_with_one_pc_and_hot_lease() -> Test
       1,
       "single-stmt extended UPDATE must open 1 write txn"
     );
-    assert_eq!(*metric.get_read_ts_li.borrow(), vec![(1, None)]);
+    assert_eq!(
+      metric.meta_obj_get_cnt.get(),
+      0,
+      "hot lease must skip obj_key catalog check"
+    );
+    assert_eq!(*metric.get_read_ts_li.borrow(), vec![(1, None), (1, None)]);
+    assert!(
+      is_ddl_fence_key(&metric.get_key_li.borrow()[1]),
+      "second latest read must target table_ddl_fence_key"
+    );
     assert_eq!(metric.write_commit_cnt.get(), 1);
-    assert_eq!(metric.lock_req_cnt.get(), 0);
+    assert_eq!(
+      metric.lock_req_cnt.get(),
+      1,
+      "hot-lease optimistic UPDATE acquires only 1 shared table_ddl_fence_key lock"
+    );
 
     // 2. Repeated single-statement extended UPDATE under hot lease keeps
-    // exact 1 latest Get + 1 optimistic write txn commit (no extra fence check).
+    // exact 1 latest row Get + 1 DDL fence batch_get + 1 optimistic write txn commit
+    // (zero obj_key catalog reads, zero row locks).
     metric.reset();
     sql(session.begin_simple_batch(budget, &abort).await)?;
     let p_ext2: [Option<&[u8]>; 2] = [Some(b"ext2"), Some(b"k1")];
@@ -171,9 +190,22 @@ fn point_update_overlaps_tso_and_max_ts_read_with_one_pc_and_hot_lease() -> Test
       1,
       "hot-lease extended UPDATE must open 1 write txn"
     );
-    assert_eq!(*metric.get_read_ts_li.borrow(), vec![(1, None)]);
+    assert_eq!(
+      metric.meta_obj_get_cnt.get(),
+      0,
+      "hot lease must skip obj_key catalog check"
+    );
+    assert_eq!(*metric.get_read_ts_li.borrow(), vec![(1, None), (1, None)]);
+    assert!(
+      is_ddl_fence_key(&metric.get_key_li.borrow()[1]),
+      "second latest read must target table_ddl_fence_key"
+    );
     assert_eq!(metric.write_commit_cnt.get(), 1);
-    assert_eq!(metric.lock_req_cnt.get(), 0);
+    assert_eq!(
+      metric.lock_req_cnt.get(),
+      1,
+      "hot-lease optimistic UPDATE acquires only 1 shared table_ddl_fence_key lock"
+    );
 
     // 3. Missing row returns UPDATE 0 with zero commit/lock.
     metric.reset();

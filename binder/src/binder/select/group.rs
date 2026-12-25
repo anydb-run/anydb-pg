@@ -119,9 +119,18 @@ impl<C: CatalogView> Binder<'_, C> {
       for base in &set_li {
         for alt in &part {
           let mut set = base.clone();
-          for expr in alt {
-            if !set.contains(expr) {
-              set.push(*expr);
+          if base.len().saturating_add(alt.len()) < INDEX_TARGET_THRESHOLD {
+            for expr in alt {
+              if !set.contains(expr) {
+                set.push(*expr);
+              }
+            }
+          } else {
+            let mut set_seen: HashSet<ExprId> = set.iter().copied().collect();
+            for &expr in alt {
+              if set_seen.insert(expr) {
+                set.push(expr);
+              }
             }
           }
           next.push(set);
@@ -130,17 +139,21 @@ impl<C: CatalogView> Binder<'_, C> {
       set_li = next;
     }
     let mut expr_li = Vec::new();
+    let mut expr_index: HashMap<ExprId, u32> = HashMap::new();
     for set in &set_li {
-      for expr in set {
-        if !expr_li.contains(expr) {
-          expr_li.push(*expr);
+      for &expr in set {
+        if !expr_index.contains_key(&expr) {
+          let index = u32::try_from(expr_li.len()).unwrap_or(u32::MAX);
+          expr_li.push(expr);
+          expr_index.insert(expr, index);
         }
       }
     }
     let mut col_li = Vec::new();
-    for expr in &expr_li {
-      if let Some(slot) = self.bare_slot(*expr)
-        && !col_li.contains(&slot)
+    let mut col_seen = HashSet::new();
+    for &expr in &expr_li {
+      if let Some(slot) = self.bare_slot(expr)
+        && col_seen.insert(slot)
       {
         col_li.push(slot);
       }
@@ -148,20 +161,18 @@ impl<C: CatalogView> Binder<'_, C> {
     // Keep every empty set: `GROUPING SETS ((), ())` produces two rows, while
     // the single-set fast path below still collapses one `()` to the implicit
     // grouping set.
-    let mut grouping_set_li = Vec::new();
+    let mut grouping_set_li = Vec::with_capacity(set_li.len());
     let mut seen = HashSet::new();
     for set in &set_li {
       let mut position_li = Vec::with_capacity(set.len());
       for expr in set {
-        if let Some(index) = expr_li.iter().position(|item| item == expr) {
-          let index = u32::try_from(index).unwrap_or(u32::MAX);
-          if !position_li.contains(&index) {
-            position_li.push(index);
-          }
+        if let Some(&index) = expr_index.get(expr) {
+          position_li.push(index);
         }
       }
       // `((a, b), (b, a))` is one grouping set, so compare sorted positions.
       position_li.sort_unstable();
+      position_li.dedup();
       if distinct && !seen.insert(position_li.clone()) {
         continue;
       }

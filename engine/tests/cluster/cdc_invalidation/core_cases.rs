@@ -6,12 +6,13 @@ use anydb_spi_tenant::CapMask;
 use anydb_spi_type::{
   DatabaseId as SpiDatabaseId, EngineId, PrincipalId, SchemaId as SpiSchemaId, TenantId,
 };
+use hio::Runtime;
 
 use super::*;
 
 #[test]
 fn suspended_org_terminates_only_its_sessions_even_when_resumed_in_same_batch() -> TestResult {
-  rt()?.block_on(async {
+  Runtime::new()?.block_on(async {
     let cluster = MockKvCluster::new();
     let sys_ks = cluster.register_keyspace("anydb")?;
     let pg_ks = cluster.register_keyspace("pg")?;

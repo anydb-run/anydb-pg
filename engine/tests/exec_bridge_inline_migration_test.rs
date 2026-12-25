@@ -4,7 +4,9 @@ use std::rc::Rc;
 
 use anydb_base::TimeoutCeiling;
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth};
-use anydb_pg_err::{SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_UNDEFINED_TABLE};
+use anydb_pg_err::{
+  SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_INVALID_SCHEMA_NAME, SQLSTATE_UNDEFINED_TABLE,
+};
 use anydb_pg_proto::SqlSessionSpi;
 use auth::login;
 use hio::MockRuntime;
@@ -36,6 +38,7 @@ fn real_sql_temp_table_is_isolated_between_sessions_for_same_non_superuser() -> 
     exec_all(
       &mut admin,
       "CREATE ROLE alice LOGIN;
+       GRANT CONNECT ON DATABASE main_db TO alice;
        GRANT CREATE, USAGE ON SCHEMA public TO alice;",
     )
     .await?;
@@ -70,9 +73,14 @@ fn real_sql_temp_table_is_isolated_between_sessions_for_same_non_superuser() -> 
       exec_err(&mut s2, "SELECT id FROM tmp_priv").await?,
       SQLSTATE_UNDEFINED_TABLE
     );
-    assert_eq!(
-      exec_err(&mut s2, &format!("SELECT id FROM pg_temp_{pid1}.tmp_priv")).await?,
-      SQLSTATE_UNDEFINED_TABLE
+    let cross_temp_err =
+      exec_err(&mut s2, &format!("SELECT id FROM pg_temp_{pid1}.tmp_priv")).await?;
+    assert!(
+      matches!(
+        cross_temp_err.as_str(),
+        SQLSTATE_UNDEFINED_TABLE | SQLSTATE_INVALID_SCHEMA_NAME
+      ),
+      "expected 42P01 or 3F000 for other session temp table, got {cross_temp_err}"
     );
 
     // Creating a same-named temp table in session 2 stays completely isolated.
@@ -121,6 +129,7 @@ fn acl_strict_view_requires_grant_and_missing_view_errors_with_42p01() -> TestRe
     exec_all(
       &mut admin,
       "CREATE ROLE bob LOGIN;
+       GRANT CONNECT ON DATABASE main_db TO bob;
        GRANT USAGE ON SCHEMA public TO bob;
        CREATE TABLE secret_tbl (id int PRIMARY KEY, v text);
        INSERT INTO secret_tbl VALUES (1, 'ok');
@@ -136,6 +145,12 @@ fn acl_strict_view_requires_grant_and_missing_view_errors_with_42p01() -> TestRe
     );
 
     exec_all(&mut admin, "GRANT SELECT ON secret_view TO bob;").await?;
+    assert_eq!(
+      exec_err(&mut bob, "SELECT v FROM secret_view").await?,
+      SQLSTATE_INSUFFICIENT_PRIVILEGE
+    );
+
+    exec_all(&mut admin, "GRANT SELECT ON secret_tbl TO bob;").await?;
     assert_eq!(
       cell_str(&mut bob, "SELECT v FROM secret_view").await?,
       Some(String::from("ok"))

@@ -277,8 +277,14 @@ fn streaming_commit_overflow_rolls_back_stream_stop_and_keepalive_preserves_stat
   .expect("probe sink");
   runtime.block_on(async {
     probe.begin_txn(100, 90, true).expect("begin");
-    probe.apply_row(100, &change_small).await.expect("apply small");
-    probe.apply_row(100, &change_large).await.expect("apply large");
+    probe
+      .apply_row(100, &change_small)
+      .await
+      .expect("apply small");
+    probe
+      .apply_row(100, &change_large)
+      .await
+      .expect("apply large");
     probe.commit_txn(100).expect("commit");
   });
   let mut frames = Vec::new();
@@ -322,11 +328,17 @@ fn streaming_commit_overflow_rolls_back_stream_stop_and_keepalive_preserves_stat
 
   runtime.block_on(async {
     sink.begin_txn(100, 90, true).expect("begin");
-    sink.apply_row(100, &change_small).await.expect("apply small");
+    sink
+      .apply_row(100, &change_small)
+      .await
+      .expect("apply small");
     while sink.queued_cnt() > 0 {
       let _ = sink.pop_queued();
     }
-    sink.apply_row(100, &change_large).await.expect("apply large");
+    sink
+      .apply_row(100, &change_large)
+      .await
+      .expect("apply large");
     assert_eq!(sink.queued_cnt(), 1);
     let err = sink
       .commit_txn(100)

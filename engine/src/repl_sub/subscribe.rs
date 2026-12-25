@@ -158,19 +158,21 @@ pub(crate) fn spawn_subscription<B: KvStore + Clone + 'static>(
 
   spawn_local(pinned(|| async move {
     let _exit_guard = exit_guard;
-    match load_subscription_sync(&catalog, &sync_key, &abort).await {
+    match pinned(|| load_subscription_sync(&catalog, &sync_key, &abort)).await {
       Ok(Some(sync_state)) => {
         sink = sink.with_subscription_sync(sync_key, sync_state);
-        run_subscription_worker(SubscriptionWorkerCtx {
-          catalog,
-          dir,
-          conn_spec,
-          entry: sub_entry,
-          sink,
-          abort,
-          owner_id,
-          org_id,
-          db_id,
+        pinned(|| {
+          run_subscription_worker(SubscriptionWorkerCtx {
+            catalog,
+            dir,
+            conn_spec,
+            entry: sub_entry,
+            sink,
+            abort,
+            owner_id,
+            org_id,
+            db_id,
+          })
         })
         .await;
       }
@@ -185,11 +187,7 @@ pub(crate) fn spawn_subscription<B: KvStore + Clone + 'static>(
   }));
 }
 
-/// Loads the persisted subscription sync row, retrying transient storage errors.
-///
-/// Returns `Ok(None)` when the subscription was stopped before the row could be
-/// read so the worker exits without touching storage. Returns `Err` when the
-/// persisted row is corrupt so the caller fails closed without overwriting it.
+#[inline(never)]
 async fn load_subscription_sync<B: KvStore + Clone + 'static>(
   catalog: &Catalog<B>,
   key: &[u8],
@@ -213,6 +211,7 @@ async fn load_subscription_sync<B: KvStore + Clone + 'static>(
 }
 
 /// Runs one worker across acquired lease generations until stopped.
+#[inline(never)]
 async fn run_subscription_worker<B: KvStore + Clone + 'static>(ctx: SubscriptionWorkerCtx<B>) {
   let SubscriptionWorkerCtx {
     catalog,
@@ -237,7 +236,8 @@ async fn run_subscription_worker<B: KvStore + Clone + 'static>(ctx: Subscription
       break;
     }
     let Some(lease) =
-      acquire_subscription_lease(&catalog, org_id, db_id, owner_id, slot_id, &abort).await
+      pinned(|| acquire_subscription_lease(&catalog, org_id, db_id, owner_id, slot_id, &abort))
+        .await
     else {
       break;
     };
@@ -278,28 +278,31 @@ async fn run_subscription_worker<B: KvStore + Clone + 'static>(ctx: Subscription
       )
       .await;
     }));
-    let end = run_subscription_session(SubscriptionSessionCtx {
-      conn_spec: &conn_spec,
-      entry: &entry,
-      sink: &mut sink,
-      abort: &abort,
-      guard: &guard,
-      lease_stop: &lease_token,
-      dir: &dir,
-      org_id,
-      db_id,
+    let end = pinned(|| {
+      run_subscription_session(SubscriptionSessionCtx {
+        conn_spec: &conn_spec,
+        entry: &entry,
+        sink: &mut sink,
+        abort: &abort,
+        guard: &guard,
+        lease_stop: &lease_token,
+        dir: &dir,
+        org_id,
+        db_id,
+      })
     })
     .await;
     lease_stop.abort();
-    let _ = catalog
-      .release_sub_lease(
+    let _ = pinned(|| {
+      catalog.release_sub_lease(
         org_id.get(),
         db_id.get(),
         slot_id,
         owner_id,
         TimeoutBudget::empty(),
       )
-      .await;
+    })
+    .await;
     if end == SessionEnd::Stop || abort.is_aborted() {
       break;
     }
@@ -308,6 +311,8 @@ async fn run_subscription_worker<B: KvStore + Clone + 'static>(ctx: Subscription
     }
   }
 }
+
+#[inline(never)]
 async fn run_subscription_session<B: KvStore + Clone + 'static>(
   ctx: SubscriptionSessionCtx<'_, B>,
 ) -> SessionEnd {
@@ -361,7 +366,7 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
     }
     // Confirm any previously open inbound transaction has finished rolling back
     // before refreshing sync state, reconnecting, or starting replication.
-    if let Err(abort_err) = sink.abort().await {
+    if let Err(abort_err) = pinned(|| sink.abort()).await {
       if let Some(prev_err) = &pending_err {
         warn!(
           "subscription `{}` cleanup abort failed ({abort_err}) after ({prev_err}); deferring reconnect",
@@ -385,9 +390,9 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
     // The durable sync row is the only source of truth for both the receive
     // cursor and the apply cursor. An unresolved commit yields `None` so the
     // worker neither requests a replay nor acknowledges new progress.
-    match sink.refresh_subscription_sync().await {
+    match pinned(|| sink.refresh_subscription_sync()).await {
       Ok(Some(lsn)) => {
-        if let Err(err) = sink.settle_pending_commit_recovery().await {
+        if let Err(err) = pinned(|| sink.settle_pending_commit_recovery()).await {
           warn!(
             "subscription `{}` pending recovery settle failed: {err}",
             entry.name
@@ -418,7 +423,10 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
     }
     let mut sub = match select(
       abort.aborted(),
-      select(lease_stop.aborted(), PgReplSubscriber::connect(cfg.clone())),
+      select(
+        lease_stop.aborted(),
+        pinned(|| PgReplSubscriber::connect(cfg.clone())),
+      ),
     )
     .await
     {
@@ -448,7 +456,7 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
       }
     };
 
-    if let Err(err) = sub.identify_system().await {
+    if let Err(err) = pinned(|| sub.identify_system()).await {
       warn!(
         "subscription `{}` IDENTIFY_SYSTEM failed: {err}",
         entry.name
@@ -459,7 +467,7 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
       continue;
     }
 
-    if let Err(err) = sub.load_remote_extension_type().await {
+    if let Err(err) = pinned(|| sub.load_remote_extension_type()).await {
       warn!(
         "subscription `{}` extension type discovery failed: {err}",
         entry.name
@@ -474,13 +482,13 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
     let mut in_snapshot_txn = false;
     if create_slot_pending {
       if recreate_slot {
-        let _ = sub.drop_replication_slot().await;
+        let _ = pinned(|| sub.drop_replication_slot()).await;
         recreate_slot = false;
       }
       // The slot's consistent point and every initial COPY must read the same
       // snapshot. Export the slot-creation snapshot and import that exact
       // snapshot into this transaction before any COPY starts.
-      if let Err(err) = sub.begin_snapshot_txn().await {
+      if let Err(err) = pinned(|| sub.begin_snapshot_txn()).await {
         warn!(
           "subscription `{}` snapshot transaction failed: {err}",
           entry.name
@@ -490,10 +498,7 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
         }
         continue;
       }
-      match sub
-        .create_exported_slot_use_snapshot(&entry.slot_name)
-        .await
-      {
+      match pinned(|| sub.create_exported_slot_use_snapshot(&entry.slot_name)).await {
         Ok(created) => {
           create_slot_pending = false;
           start_lsn = created.consistent_point;
@@ -502,15 +507,15 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
           // completed state. Partially applied rows and copy cursors from a
           // failed attempt are cleared in the same reset.
           if guard.check().is_err() {
-            let _ = sub.abort_snapshot_txn().await;
+            let _ = pinned(|| sub.abort_snapshot_txn()).await;
             break;
           }
-          if let Err(err) = sink.reset_initial_copy().await {
+          if let Err(err) = pinned(|| sink.reset_initial_copy()).await {
             warn!(
               "subscription `{}` initial copy reset after slot creation failed: {err}",
               entry.name
             );
-            let _ = sub.abort_snapshot_txn().await;
+            let _ = pinned(|| sub.abort_snapshot_txn()).await;
             recreate_slot = true;
             create_slot_pending = true;
             if wait_lease_or_abort(abort, lease_stop, retry_backoff.next_delay()).await {
@@ -520,15 +525,15 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
           }
           sink.set_applied_lsn(start_lsn);
           if guard.check().is_err() {
-            let _ = sub.abort_snapshot_txn().await;
+            let _ = pinned(|| sub.abort_snapshot_txn()).await;
             break;
           }
-          if let Err(err) = sink.persist_subscription_sync().await {
+          if let Err(err) = pinned(|| sink.persist_subscription_sync()).await {
             warn!(
               "subscription `{}` sync state persist after slot creation failed: {err}",
               entry.name
             );
-            let _ = sub.abort_snapshot_txn().await;
+            let _ = pinned(|| sub.abort_snapshot_txn()).await;
             recreate_slot = true;
             create_slot_pending = true;
             if wait_lease_or_abort(abort, lease_stop, retry_backoff.next_delay()).await {
@@ -539,7 +544,7 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
           in_snapshot_txn = true;
         }
         Err(err) => {
-          let _ = sub.abort_snapshot_txn().await;
+          let _ = pinned(|| sub.abort_snapshot_txn()).await;
           if slot_conflict(&err, &entry.slot_name) {
             // The slot of this subscription already exists on the publisher,
             // so creation is done. Restart during initial copy must reuse the
@@ -547,14 +552,18 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
             // snapshot while keeping unordered stream offsets.
             create_slot_pending = false;
             if copy_pending && sink.initial_copy_needs_reset() {
-              match reset_and_pin_slot_snapshot(&mut sub, &mut sink, entry, &mut start_lsn).await {
+              match pinned(|| {
+                reset_and_pin_slot_snapshot(&mut sub, &mut sink, entry, &mut start_lsn)
+              })
+              .await
+              {
                 Ok(()) => in_snapshot_txn = true,
                 Err(snap_err) => {
                   warn!(
                     "subscription `{}` could not reuse the existing slot snapshot: {snap_err}",
                     entry.name
                   );
-                  let _ = sub.drop_replication_slot().await;
+                  let _ = pinned(|| sub.drop_replication_slot()).await;
                   recreate_slot = false;
                   create_slot_pending = true;
                   if wait_lease_or_abort(abort, lease_stop, retry_backoff.next_delay()).await {
@@ -584,7 +593,9 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
       // repeatable-read COPY snapshot.
       if !in_snapshot_txn {
         if sink.initial_copy_needs_reset() {
-          match reset_and_pin_slot_snapshot(&mut sub, &mut sink, entry, &mut start_lsn).await {
+          match pinned(|| reset_and_pin_slot_snapshot(&mut sub, &mut sink, entry, &mut start_lsn))
+            .await
+          {
             Ok(()) => in_snapshot_txn = true,
             Err(err) => {
               warn!(
@@ -598,7 +609,7 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
               continue;
             }
           }
-        } else if let Err(err) = sub.begin_snapshot_txn().await {
+        } else if let Err(err) = pinned(|| sub.begin_snapshot_txn()).await {
           warn!(
             "subscription `{}` snapshot transaction failed: {err}",
             entry.name
@@ -611,7 +622,7 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
           in_snapshot_txn = true;
         }
       }
-      let copy_res = run_initial_copy(&mut sub, &mut sink, in_snapshot_txn).await;
+      let copy_res = pinned(|| run_initial_copy(&mut sub, &mut sink, in_snapshot_txn)).await;
       // `run_initial_copy` commits or aborts the snapshot transaction before
       // returning, so the next path starts without an open transaction.
       in_snapshot_txn = false;
@@ -629,7 +640,7 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
             create_slot_pending = true;
             if !sink.has_active_txn()
               && guard.check().is_ok()
-              && let Err(reset_err) = sink.reset_initial_copy().await
+              && let Err(reset_err) = pinned(|| sink.reset_initial_copy()).await
             {
               warn!(
                 "subscription `{}` initial copy reset failed: {reset_err}",
@@ -646,7 +657,7 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
       }
     }
 
-    if in_snapshot_txn && let Err(err) = sub.commit_snapshot_txn().await {
+    if in_snapshot_txn && let Err(err) = pinned(|| sub.commit_snapshot_txn()).await {
       warn!(
         "subscription `{}` snapshot transaction commit failed: {err}",
         entry.name
@@ -656,7 +667,7 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
         create_slot_pending = true;
       }
       if guard.check().is_ok()
-        && let Err(reset_err) = sink.reset_initial_copy().await
+        && let Err(reset_err) = pinned(|| sink.reset_initial_copy()).await
       {
         warn!(
           "subscription `{}` initial copy reset failed: {reset_err}",
@@ -670,7 +681,7 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
     }
 
     sub.resume_from(start_lsn);
-    if let Err(err) = sub.start_replication(start_lsn).await {
+    if let Err(err) = pinned(|| sub.start_replication(start_lsn)).await {
       warn!(
         "subscription `{}` START_REPLICATION failed: {err}",
         entry.name
@@ -695,7 +706,7 @@ async fn run_subscription_session<B: KvStore + Clone + 'static>(
       .await;
       stream_source.abort();
     });
-    let res = sub.run(&mut sink, &stream_token).await;
+    let res = pinned(|| sub.run(&mut sink, &stream_token)).await;
     stream_stop.abort();
     if abort.is_aborted() {
       break;

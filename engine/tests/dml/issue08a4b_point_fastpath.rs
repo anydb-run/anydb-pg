@@ -425,6 +425,12 @@ async fn run_data_prewrite_retry(
 ) -> Result<(), Box<dyn error::Error>> {
   let _ = take_phase_li(metric);
   let lock_call_before = metric.lock_req_cnt.get();
+  let ddl_fence_get_before = metric
+    .get_key_li
+    .borrow()
+    .iter()
+    .filter(|key| key.len() == 12 && key.starts_with(b"t") && key.ends_with(b"_s\x01"))
+    .count();
   for error in error_li {
     metric.data_commit_fault_q.borrow_mut().push_back(error);
   }
@@ -449,8 +455,16 @@ async fn run_data_prewrite_retry(
       CommitPhase::TableLock,
     ]
   );
-  // Three pessimistic row locks; the table lock is durable.
-  assert_eq!(metric.lock_req_cnt.get() - lock_call_before, 3);
+  // Three pessimistic row locks plus one shared `table_ddl_fence_key` lock on
+  // each of the four data-commit attempts (7 total); the table lock is durable.
+  assert_eq!(metric.lock_req_cnt.get() - lock_call_before, 7);
+  let ddl_fence_get_after = metric
+    .get_key_li
+    .borrow()
+    .iter()
+    .filter(|key| key.len() == 12 && key.starts_with(b"t") && key.ends_with(b"_s\x01"))
+    .count();
+  assert_eq!(ddl_fence_get_after - ddl_fence_get_before, 4);
   Ok(())
 }
 

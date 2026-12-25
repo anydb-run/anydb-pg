@@ -31,14 +31,15 @@ pub(crate) enum Ty {
 impl Ty {
   /// Projects a declared type name onto a category.
   pub(super) fn from_type_name(type_name: &str) -> Self {
-    let lower = type_name.trim().to_ascii_lowercase();
-    if lower.contains("record") || lower.contains("%rowtype") {
-      return Self::Record;
-    }
-    if lower.contains("[]") || lower.ends_with("array") {
+    let lower = normalize_type_name(type_name);
+    if has_array_suffix(&lower) {
       return Self::Array;
     }
-    match OidMap::sql_type_from_name(&lower) {
+    if is_record_normalized(&lower) {
+      return Self::Record;
+    }
+    let base = strip_pg_catalog(&lower);
+    match OidMap::sql_type_from_name(base) {
       Some(SqlType::Bool) => Self::Bool,
       Some(ty) if ty.is_array() => Self::Array,
       Some(SqlType::Oid | SqlType::Money) => Self::Numeric,
@@ -83,10 +84,59 @@ pub(crate) struct ScopeFrame {
   pub(super) record_flag_saved_li: Vec<(String, Option<LocalHipStr<'static>>)>,
 }
 
+fn normalize_type_name(type_name: &str) -> String {
+  type_name.trim().to_ascii_lowercase()
+}
+
+fn strip_pg_catalog(lower: &str) -> &str {
+  let trimmed = lower.trim();
+  trimmed
+    .strip_prefix("pg_catalog.")
+    .map_or(trimmed, str::trim_start)
+}
+
+fn has_array_suffix(lower: &str) -> bool {
+  let mut rest = lower.trim();
+  let mut saw_bracket = false;
+  while let Some(inner_base) = rest.strip_suffix(']') {
+    let Some(open) = inner_base.rfind('[') else {
+      break;
+    };
+    let bound = &inner_base[open + 1..];
+    if !bound
+      .chars()
+      .all(|ch| ch.is_ascii_digit() || ch.is_ascii_whitespace())
+    {
+      break;
+    }
+    saw_bracket = true;
+    rest = inner_base[..open].trim_end();
+  }
+  if saw_bracket {
+    return !rest.is_empty();
+  }
+  rest
+    .strip_suffix("array")
+    .is_some_and(|prefix| prefix.ends_with(|ch: char| ch.is_ascii_whitespace()))
+}
+
+fn is_record_normalized(lower: &str) -> bool {
+  if has_array_suffix(lower) {
+    return false;
+  }
+  let base = strip_pg_catalog(lower);
+  if base == "record" {
+    return true;
+  }
+  base
+    .strip_suffix("rowtype")
+    .is_some_and(|prefix| prefix.trim_end().ends_with('%'))
+}
+
 /// Whether a declared type text names a composite record.
 pub(super) fn is_record_type(type_name: &str) -> bool {
-  let lower = type_name.to_ascii_lowercase();
-  lower.contains("record") || lower.contains("%rowtype")
+  let lower = normalize_type_name(type_name);
+  is_record_normalized(&lower)
 }
 
 /// Collects `name.field` accesses so the record can be declared with a schema.

@@ -354,10 +354,16 @@ async fn drop_table_tree<B: KvStore + Clone + 'static>(
 }
 
 /// Builds the cluster-superuser session identity used by retirement teardown.
-fn retire_session_identity(org_id: OrgId) -> SessionIdentity {
-  SessionIdentity {
+fn retire_session_identity(org_id: OrgId) -> PgResult<SessionIdentity> {
+  let tenant_id = TenantId::new(org_id.get()).ok_or_else(|| {
+    pg_error(
+      SQLSTATE_INVALID_PARAMETER_VALUE,
+      "organization id must not be zero",
+    )
+  })?;
+  Ok(SessionIdentity {
     engine_id: EngineId::PG,
-    tenant_id: TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT),
+    tenant_id,
     tenant_name: Box::from(""),
     db_id: AnydbSpiTypeDatabaseId::new(0),
     db_name: Box::from(""),
@@ -368,7 +374,7 @@ fn retire_session_identity(org_id: OrgId) -> SessionIdentity {
     can_replicate: false,
     require_tls: false,
     timeout_ceiling_ms: u64::MAX,
-  }
+  })
 }
 
 impl<B: KvStore + Clone + 'static> EngineCtx<B> {
@@ -379,6 +385,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     db_id: DatabaseId,
     budget: TimeoutBudget,
   ) -> PgResult<()> {
+    let _ = retire_session_identity(org_id)?;
     self
       .ensure_db_loaded(org_id, db_id, budget)
       .await
@@ -399,6 +406,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     cursor: &[u8],
     budget: TimeoutBudget,
   ) -> PgResult<(Vec<u8>, bool)> {
+    let auth = retire_session_identity(org_id)?;
     self
       .ensure_db_loaded(org_id, db_id, budget)
       .await
@@ -430,7 +438,6 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       table_li.sort_by_key(|(_, table_id, _)| table_id.get());
       table_li
     };
-    let auth = retire_session_identity(org_id);
     let mut next_cursor = cursor.to_vec();
     let mut processed = 0_usize;
     for (schema_id, table_id, table_name) in table_li.iter().take(DB_RETIRE_TABLE_BATCH) {
@@ -447,6 +454,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
 
   /// Finishes any PostgreSQL database teardown left by an interrupted `DROP ORG`.
   pub async fn recover_org_destroy(&self, org_id: OrgId, budget: TimeoutBudget) -> PgResult<()> {
+    let auth = retire_session_identity(org_id)?;
     self
       .ensure_org_dbs_loaded(org_id, budget)
       .await
@@ -458,7 +466,6 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       .database_li(org_id)
       .map(|(_, db_id)| db_id)
       .collect();
-    let auth = retire_session_identity(org_id);
     for db_id in db_id_li {
       terminate_db_session_li(self, org_id, db_id, budget).await;
       drain_db_session_li(self, org_id, db_id, budget).await;

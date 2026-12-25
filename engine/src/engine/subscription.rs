@@ -13,7 +13,7 @@ use hipstr::LocalHipStr;
 
 use super::*;
 use crate::{
-  catalog_store::load_schema_point,
+  catalog_store::load_subscription_point_li,
   instance::engine_key_of,
   repl_sub::{SubscribeCtx, SubscribeRun, spawn_subscription},
   sql::pinned,
@@ -288,7 +288,7 @@ impl<B: KvStore + Clone + 'static> SubscriptionHandles<B> {
       .subscription_li(org_id, db_id)
       .cloned()
       .collect();
-    let loaded = load_schema_point(
+    let entry_li = load_subscription_point_li(
       &self.catalog,
       org_id,
       db_id,
@@ -296,7 +296,6 @@ impl<B: KvStore + Clone + 'static> SubscriptionHandles<B> {
       TimeoutBudget::empty(),
     )
     .await?;
-    let entry_li = loaded.sub_li;
     if !self.is_reconcile_current(generation) {
       return Ok(());
     }

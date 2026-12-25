@@ -70,6 +70,7 @@ impl InsertRowMapper {
   }
 }
 
+#[inline(never)]
 async fn run_insert<B: KvStore + Clone + 'static>(
   ctx: DmlExecCtx<'_, B>,
   insert: &InsertNode,
@@ -135,7 +136,7 @@ async fn run_insert<B: KvStore + Clone + 'static>(
     }
   }
   expr_li.extend(expr_ref_li(plan_ref, insert.returning_li.clone())?);
-  let (stmt_slot, corr) = dml_statement_slot(&ctx, &expr_li).await?;
+  let (stmt_slot, corr) = pinned(|| dml_statement_slot(&ctx, &expr_li)).await?;
   let ctx = DmlExecCtx {
     slot: &stmt_slot,
     ..ctx
@@ -184,15 +185,16 @@ async fn run_insert<B: KvStore + Clone + 'static>(
     })
     .await?
   } else {
-    super::util_bridge::value_row_li(&ctx, (insert.source_li.clone(), insert.row_len)).await?
+    pinned(|| super::util_bridge::value_row_li(&ctx, (insert.source_li.clone(), insert.row_len)))
+      .await?
   };
   let row_id_cnt = if pk_col_li.is_empty() {
     source_row_li.len()
   } else {
     0
   };
-  let row_id_li = reserve_row_id_li(bridge, &table, row_id_cnt).await?;
-  let mut host = EmbedDmlHost::new(
+  let row_id_li = pinned(|| reserve_row_id_li(bridge, &table, row_id_cnt)).await?;
+  let host = EmbedDmlHost::new(
     bridge,
     HostCfg {
       table: table.clone(),
@@ -231,7 +233,7 @@ async fn run_insert<B: KvStore + Clone + 'static>(
       let default = &default_col_li[pos];
       let value = match default_host.as_mut() {
         Some(default_host) => {
-          prefetch_default_nextval_li(bridge, &default.expr).await?;
+          pinned(|| prefetch_default_nextval_li(bridge, &default.expr)).await?;
           let raw = default_host
             .eval_row_expr(&table, default.expr.as_str(), None, None)
             .map_err(pl_diag_err)?;
@@ -274,14 +276,16 @@ async fn run_insert<B: KvStore + Clone + 'static>(
     let source = insert
       .source_plan
       .ok_or_else(|| internal("INSERT source plan is missing"))?;
-    compile_dml_input(
-      bridge,
-      ctx.plan,
-      source,
-      ctx.param_li,
-      ctx.cte_state,
-      ctx.sys_host.clone(),
-    )
+    pinned(|| {
+      compile_dml_input(
+        bridge,
+        ctx.plan,
+        source,
+        ctx.param_li,
+        ctx.cte_state,
+        ctx.sys_host.clone(),
+      )
+    })
     .await?
   } else {
     values_exec(input_type_li(&table, &cfg_col_li), input_row_li)
@@ -321,7 +325,17 @@ async fn run_insert<B: KvStore + Clone + 'static>(
   if let Some(auto_id) = deferred_identity(bridge, &table, &full, defer_autoid)? {
     exec = exec.with_auto_id(auto_id);
   }
-  let mut exec_ctx = exec_context(bridge, ctx.sys_host.as_ref());
+  pinned(|| drive_insert_exec(exec, bridge, ctx.sys_host.as_ref(), host)).await
+}
+
+#[inline(never)]
+async fn drive_insert_exec<B: KvStore + Clone + 'static>(
+  mut exec: InsertExec<B>,
+  bridge: &BridgeCtx<'_, B>,
+  sys_host: Option<&Rc<PgQueryHost<B>>>,
+  mut host: EmbedDmlHost<'_, B>,
+) -> PgResult<DmlOut<B>> {
+  let mut exec_ctx = exec_context(bridge, sys_host);
   let mut row_li = Vec::new();
   while let Some(chunk) = pinned(|| exec.next_chunk_with_host(&mut exec_ctx, &mut host))
     .await
@@ -351,7 +365,10 @@ async fn run_insert<B: KvStore + Clone + 'static>(
 }
 
 /// Columns the conflict `UPDATE` action assigns, used by row triggers.
-fn conflict_update_col_li<B: KvStore + Clone + 'static>(ctx: &DmlExecCtx<'_, B>, insert: &InsertNode) -> Vec<ColId> {
+fn conflict_update_col_li<B: KvStore + Clone + 'static>(
+  ctx: &DmlExecCtx<'_, B>,
+  insert: &InsertNode,
+) -> Vec<ColId> {
   let Some(conflict) = &insert.on_conflict else {
     return Vec::new();
   };

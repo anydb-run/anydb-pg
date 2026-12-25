@@ -166,7 +166,7 @@ fn pk_change_conflict_rolls_back_and_retries_once() -> TestResult {
       .await
       .expect_err("migration onto an occupied primary key must fail");
     assert!(
-      matches!(err, ReplError::Backend(ref msg) if msg.contains("transaction conflict")),
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("key already exists")),
       "unexpected PK migration conflict error: {err:?}"
     );
     sink.abort().await?;
@@ -233,7 +233,7 @@ fn composite_pk_migration_checks_free_and_conflicting_new_keys() -> TestResult {
       .await
       .expect_err("composite key migration onto an occupied key must fail");
     assert!(
-      matches!(err, ReplError::Backend(ref msg) if msg.contains("transaction conflict")),
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("key already exists")),
       "unexpected composite migration conflict error: {err:?}"
     );
     sink.abort().await?;
@@ -305,7 +305,7 @@ fn cross_partition_pk_migration_conflict_preserves_both_partitions() -> TestResu
       .await
       .expect_err("cross-partition migration onto an occupied key must fail");
     assert!(
-      matches!(err, ReplError::Backend(ref msg) if msg.contains("transaction conflict")),
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("key already exists")),
       "unexpected cross-partition conflict error: {err:?}"
     );
     sink.abort().await?;

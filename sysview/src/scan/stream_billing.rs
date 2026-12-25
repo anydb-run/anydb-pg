@@ -19,6 +19,12 @@ pub(super) fn billing_row_li<S: MetaSource>(
         }
         row_li.push(org_usage_row(source, ctx, scope.org));
       }
+      for summary in &ctx.usage.org_summary_li {
+        if !ctx.session.admits(summary.org_id, ctx.session.db_id) || !seen.insert(summary.org_id) {
+          continue;
+        }
+        row_li.push(org_usage_row(source, ctx, summary.org_id));
+      }
       row_li
     }
     BillingKind::DatabaseUsage => scope_li

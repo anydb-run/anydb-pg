@@ -196,6 +196,12 @@ fn point_update_retries_a_prewrite_conflict_pessimistically() -> TestResult {
     // the row and commits, so the statement still reports one row.
     let _ = take_phase_li(&metric);
     let lock_call_before = metric.lock_req_cnt.get();
+    let ddl_fence_get_before = metric
+      .get_key_li
+      .borrow()
+      .iter()
+      .filter(|key| key.len() == 12 && key.starts_with(b"t") && key.ends_with(b"_s\x01"))
+      .count();
     metric
       .data_commit_fault_q
       .borrow_mut()
@@ -217,8 +223,16 @@ fn point_update_retries_a_prewrite_conflict_pessimistically() -> TestResult {
         CommitPhase::TableLock,
       ]
     );
-    // One pessimistic row lock for the retry; the table lock is durable.
-    assert_eq!(metric.lock_req_cnt.get() - lock_call_before, 1);
+    // One pessimistic row lock plus one shared `table_ddl_fence_key` lock on
+    // each of the two data-commit attempts (3 total); the table lock is durable.
+    assert_eq!(metric.lock_req_cnt.get() - lock_call_before, 3);
+    let ddl_fence_get_after = metric
+      .get_key_li
+      .borrow()
+      .iter()
+      .filter(|key| key.len() == 12 && key.starts_with(b"t") && key.ends_with(b"_s\x01"))
+      .count();
+    assert_eq!(ddl_fence_get_after - ddl_fence_get_before, 2);
 
     let row = sql(
       session

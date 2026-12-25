@@ -17,7 +17,7 @@ use anydb_pg_engine::{
   cluster::{EmbedCancelListener, LocalAbortHook},
 };
 use anydb_pg_server::{CancelSecret, IdlePoolGroup, cluster::CancelListenerSpi};
-use hio::MockRuntime;
+use hio::{MockRuntime, Runtime};
 use stack::on_test_stack;
 
 use crate::{
@@ -144,7 +144,7 @@ fn targeted_pid_aborts_only_its_owning_worker() -> TestResult {
 #[test]
 fn parked_db_terminate_covers_every_matching_session() -> TestResult {
   on_test_stack(|| {
-    let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+    let rt = Runtime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let engine = Rc::new(support::mock_engine(&cfg)?);
@@ -185,7 +185,7 @@ fn parked_db_terminate_covers_every_matching_session() -> TestResult {
 #[test]
 fn parked_activity_lists_complete_fields() -> TestResult {
   on_test_stack(|| {
-    let rt = MockRuntime::new().map_err(|e| e.to_string())?;
+    let rt = Runtime::new().map_err(|e| e.to_string())?;
     rt.block_on(Box::pin(async {
       let cfg = AnyDbConfig::default();
       let engine = Rc::new(support::mock_engine(&cfg)?);

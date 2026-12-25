@@ -134,7 +134,7 @@ async fn count(fx: &mut Fixture, table: &str) -> Result<String, Box<dyn error::E
 #[test]
 fn missing_relation_table_and_unsupported_options_fail_without_advancing_lsn() -> TestResult {
   let rt = MockRuntime::new()?;
-  rt.block_on(async {
+  rt.block_on(Box::pin(async {
     let mut fx = setup().await?;
     run_sql(
       &mut fx.session,
@@ -170,8 +170,11 @@ fn missing_relation_table_and_unsupported_options_fail_without_advancing_lsn() -
       .await
       .expect_err("missing target table must fail");
     assert!(
-      matches!(err, ReplError::Protocol(_)),
-      "expected Protocol for missing table, got {err:?}"
+      matches!(
+        err,
+        ReplError::Hook(ref msg) if msg.contains("not found in local database")
+      ),
+      "expected missing-table Hook error, got {err:?}"
     );
     sink.abort().await?;
     assert_eq!(count(&mut fx, "a").await?, "1");
@@ -184,8 +187,11 @@ fn missing_relation_table_and_unsupported_options_fail_without_advancing_lsn() -
       .await
       .expect_err("missing table in multi-table TRUNCATE must fail");
     assert!(
-      matches!(err, ReplError::Protocol(_)),
-      "expected Protocol for partial missing table, got {err:?}"
+      matches!(
+        err,
+        ReplError::Hook(ref msg) if msg.contains("not found in local database")
+      ),
+      "expected partial missing-table Hook error, got {err:?}"
     );
     sink.abort().await?;
     assert_eq!(count(&mut fx, "a").await?, "1");
@@ -215,7 +221,7 @@ fn missing_relation_table_and_unsupported_options_fail_without_advancing_lsn() -
     assert_eq!(count(&mut fx, "a").await?, "0");
     assert_eq!(load_lsn(&fx).await?, Some(0x30));
     Ok::<(), Box<dyn error::Error>>(())
-  })?;
+  }))?;
   Ok(())
 }
 

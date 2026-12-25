@@ -272,6 +272,9 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       }
     }
     self.advance_db_epoch(org_id, db_id, loaded.catalog_epoch);
+    self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
+    self.catalog.sysview_snap_cache.evict_db(org_id, db_id);
+    self.invalidate_db_plan_cache(org_id, db_id);
     let mut state = self.inval.db_state.borrow_mut();
     let entry = state.entry((org_id, db_id)).or_default();
     entry.applied_inv_gen = Some(start_inv_gen);

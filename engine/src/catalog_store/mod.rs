@@ -31,7 +31,7 @@ pub(crate) use self::{
     GinKindDecoded, HnswKindDecoded, decode_gin_kind_raw, decode_hnsw_kind_raw,
     encode_gin_kind_raw, encode_hnsw_kind_raw,
   },
-  load::{load_database, load_schema_point, load_table_point_li},
+  load::{load_database, load_schema_point, load_subscription_point_li, load_table_point_li},
   matview::{
     SwapMatViewReq, ViewRefreshFence, abort_view_refresh, claim_view_refresh, finish_view_refresh,
     swap_matview_atomic, verify_view_refresh_fence,

@@ -151,8 +151,11 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
         .await
         .expect_err("legacy v1 table ACL payload must be rejected");
       assert!(
-        matches!(err, EngineError::Catalog(_)),
-        "expected Catalog error for legacy v1 ACL, got {err:?}"
+        matches!(
+          err,
+          EngineError::Config(ref msg) if msg.contains("invalid extension payload tag")
+        ),
+        "expected Config error for legacy v1 ACL, got {err:?}"
       );
     }
 
@@ -217,8 +220,11 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
         .await
         .expect_err("table extension without its trailing field must be rejected");
       assert!(
-        matches!(err, EngineError::Catalog(_)),
-        "expected Catalog error for truncated table extension, got {err:?}"
+        matches!(
+          err,
+          EngineError::Config(ref msg) if msg.contains("invalid opt u32 tag")
+        ),
+        "expected Config error for truncated table extension, got {err:?}"
       );
     }
 
@@ -255,8 +261,11 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
         .await
         .expect_err("routine payload without an owner tag must be rejected");
       assert!(
-        matches!(err, EngineError::Catalog(_)),
-        "expected Catalog error for legacy routine payload, got {err:?}"
+        matches!(
+          err,
+          EngineError::Config(ref msg) if msg.contains("invalid opt u64 tag")
+        ),
+        "expected Config error for legacy routine payload, got {err:?}"
       );
     }
 
@@ -295,8 +304,11 @@ fn r9p12b_legacy_catalog_payloads_are_rejected() -> TestResult {
         .await
         .expect_err("role-default payload without its trailing option must be rejected");
       assert!(
-        matches!(err, EngineError::Catalog(_)),
-        "expected Catalog error for legacy role-default payload, got {err:?}"
+        matches!(
+          err,
+          EngineError::Config(ref msg) if msg.contains("invalid opt u64 tag")
+        ),
+        "expected Config error for legacy role-default payload, got {err:?}"
       );
     }
     Ok::<(), Box<dyn error::Error>>(())

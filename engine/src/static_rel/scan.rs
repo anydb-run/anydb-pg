@@ -1,7 +1,12 @@
 //! Streaming `KvRelEngine` scanner for native `anydb.*` static control-plane tables.
 
-use core::ops::Range;
-use std::collections::VecDeque;
+use core::{
+  future::{Future, poll_fn},
+  mem::take,
+  ops::Range,
+  pin::Pin,
+  task::{Context, Poll},
+};
 
 use anydb_base::{ColId, OwnedDatum, TableId};
 use anydb_exec::{
@@ -358,20 +363,58 @@ fn push_shard_eq_hint(
   eq_map.get(&shard_col_id).copied()
 }
 
+const SUBTREE_SCAN_WAVE: usize = 32;
+
+async fn join_scan_wave<F, T>(fut_li: Vec<F>) -> PgResult<Vec<T>>
+where
+  F: Future<Output = PgResult<T>>,
+{
+  type PendingWave<F> = Vec<(usize, Pin<Box<F>>)>;
+  let len = fut_li.len();
+  let mut pending_li: PendingWave<F> = fut_li
+    .into_iter()
+    .enumerate()
+    .map(|(idx, fut)| (idx, Box::pin(fut)))
+    .collect();
+  let mut out: Vec<Option<T>> = (0..len).map(|_| None).collect();
+  poll_fn(|cx: &mut Context<'_>| {
+    let mut idx = 0usize;
+    while idx < pending_li.len() {
+      let (slot_idx, fut) = &mut pending_li[idx];
+      match fut.as_mut().poll(cx) {
+        Poll::Ready(Ok(val)) => {
+          out[*slot_idx] = Some(val);
+          pending_li.swap_remove(idx);
+        }
+        Poll::Ready(Err(err)) => return Poll::Ready(Err(err)),
+        Poll::Pending => idx += 1,
+      }
+    }
+    if pending_li.is_empty() {
+      Poll::Ready(Ok(take(&mut out).into_iter().flatten().collect()))
+    } else {
+      Poll::Pending
+    }
+  })
+  .await
+}
+
 /// Discovers all tenant shard IDs reachable from `root_tenant_id` via `tenant_child`.
 async fn collect_subtree_tenant_shards<B: KvStore + Clone>(
   rel: &KvRelEngine<B>,
   root_tenant_id: u64,
 ) -> PgResult<Vec<ShardKey>> {
+  let root_tid =
+    TenantId::new(root_tenant_id).ok_or_else(|| pg_error("22023", "tenant id must not be zero"))?;
   let mut visited = HashSet::new();
-  let mut queue = VecDeque::new();
+  let mut frontier = Vec::new();
   let mut shard_li = Vec::new();
-  visited.insert(root_tenant_id);
-  queue.push_back(root_tenant_id);
+  visited.insert(root_tid.get());
+  frontier.push(root_tid.get());
 
   let txn = rel
     .begin(
-      TenantId::new(root_tenant_id).unwrap_or(TenantId::ROOT),
+      root_tid,
       DatabaseId::new(0),
       SchemaId::new(0),
       TenantChildRow::TABLE,
@@ -379,56 +422,84 @@ async fn collect_subtree_tenant_shards<B: KvStore + Clone>(
     .await
     .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
 
-  while let Some(parent_id) = queue.pop_front() {
-    let shard = ShardKey::from_u64(parent_id);
-    shard_li.push(shard.clone());
-    let mut next_start = Vec::new();
-    let mut batch = RowBatch::new();
-    let mut scratch = RowScratch::new();
-    loop {
-      let mut cursor = txn
-        .scan(
-          TenantChildRow::TABLE,
-          &RowRange::forward(
-            shard.clone(),
-            next_start.clone(),
-            Vec::new(),
-            DEFAULT_CHUNK_ROW_CNT,
-          ),
-        )
-        .await
-        .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-      let mut page_rows = 0usize;
-      let mut last_handle: Option<Vec<u8>> = None;
-      loop {
-        let count = cursor
-          .next_batch(&mut batch, DEFAULT_CHUNK_ROW_CNT)
-          .await
-          .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-        if count == 0 {
-          break;
-        }
-        page_rows = page_rows.saturating_add(count);
-        for raw in batch.iter() {
-          last_handle = Some(raw.handle.to_vec());
-          let decoded = anydb_spi_rel::SpiRowCodec
-            .decode_row(TenantChildRow::SCHEMA.col_li, raw.val, &[], &mut scratch)
-            .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-          if let Ok(child) = TenantChildRow::decode(&decoded)
-            && visited.insert(child.child_id)
-          {
-            queue.push_back(child.child_id);
+  while !frontier.is_empty() {
+    let wave_parents = take(&mut frontier);
+    for &parent_id in &wave_parents {
+      shard_li.push(ShardKey::from_u64(parent_id));
+    }
+    for chunk in wave_parents.chunks(SUBTREE_SCAN_WAVE) {
+      let mut fut_li = Vec::with_capacity(chunk.len());
+      let txn_ref = &txn;
+      for &parent_id in chunk {
+        fut_li.push(async move {
+          let shard = ShardKey::from_u64(parent_id);
+          let mut next_start = Vec::new();
+          let mut batch = RowBatch::new();
+          let mut scratch = RowScratch::new();
+          let mut children = Vec::new();
+          loop {
+            let mut cursor = txn_ref
+              .scan(
+                TenantChildRow::TABLE,
+                &RowRange::forward(
+                  shard.clone(),
+                  next_start.clone(),
+                  Vec::new(),
+                  DEFAULT_CHUNK_ROW_CNT,
+                ),
+              )
+              .await
+              .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+            let mut page_rows = 0usize;
+            let mut last_handle: Option<Vec<u8>> = None;
+            loop {
+              let count = cursor
+                .next_batch(&mut batch, DEFAULT_CHUNK_ROW_CNT)
+                .await
+                .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+              if count == 0 {
+                break;
+              }
+              page_rows = page_rows.saturating_add(count);
+              for raw in batch.iter() {
+                last_handle = Some(raw.handle.to_vec());
+                let decoded = anydb_spi_rel::SpiRowCodec
+                  .decode_row(TenantChildRow::SCHEMA.col_li, raw.val, &[], &mut scratch)
+                  .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
+                let child = TenantChildRow::decode(&decoded).map_err(|err| {
+                  pg_error(
+                    SQLSTATE_INTERNAL_ERROR,
+                    format!("corrupt tenant child row: {err}"),
+                  )
+                })?;
+                let Some(child_tid) = TenantId::new(child.child_id) else {
+                  return Err(pg_error(
+                    "22023",
+                    "corrupt tenant child row: zero child tenant id",
+                  ));
+                };
+                children.push(child_tid.get());
+              }
+            }
+            if page_rows < DEFAULT_CHUNK_ROW_CNT {
+              break;
+            }
+            let Some(mut handle) = last_handle else {
+              break;
+            };
+            handle.push(0);
+            next_start = handle;
+          }
+          Ok(children)
+        });
+      }
+      for child_li in join_scan_wave(fut_li).await? {
+        for cid in child_li {
+          if visited.insert(cid) {
+            frontier.push(cid);
           }
         }
       }
-      if page_rows < DEFAULT_CHUNK_ROW_CNT {
-        break;
-      }
-      let Some(mut handle) = last_handle else {
-        break;
-      };
-      handle.push(0);
-      next_start = handle;
     }
   }
   txn

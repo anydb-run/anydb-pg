@@ -43,7 +43,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
 
   /// Executes one simple statement against the embedded engine.
   pub(super) async fn dispatch(&mut self, req: DispatchReq<'_>) -> PgResult<()> {
-    Box::pin(async move {
+    pinned(move || async move {
       let DispatchReq {
         sql,
         budget,
@@ -59,7 +59,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       self.env.stmt_now_micro = now_us();
       // Discard a `COPY TO STDOUT` cursor the client abandoned before running
       // this statement; its scan and autocommit transaction must end first.
-      self.reap_copy_out(budget).await;
+      pinned(|| self.reap_copy_out(budget)).await;
       self.reset_output();
       pinned(|| self.flush_table_lock_releases(budget)).await?;
       if self.txn.state == TransactionStatus::Idle {
@@ -71,15 +71,15 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       }
       // Every statement resolves names against its own database, so a cold
       // session lazily loads exactly that scope before dispatch continues.
-      self
-        .engine
-        .ensure_db_loaded(
+      pinned(|| {
+        self.engine.ensure_db_loaded(
           OrgId::new(self.identity.auth.tenant_id.get()),
           DatabaseId::new(self.identity.auth.db_id.get()),
           budget,
         )
-        .await
-        .map_err(store_diag)?;
+      })
+      .await
+      .map_err(store_diag)?;
       let parsed_ast = parse(text).ok();
       let stmt_entry = parsed_ast
         .as_ref()
@@ -233,7 +233,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
                 "DISCARD SEQUENCES"
               }
               DiscardKind::Temporary => {
-                self.discard_temp_tables(budget).await?;
+                pinned(|| self.discard_temp_tables(budget)).await?;
                 "DISCARD TEMP"
               }
               DiscardKind::All => {
@@ -258,7 +258,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
                 self.plan.cursor.clear();
                 *self.plan.active_portal.borrow_mut() = None;
                 self.sequence.borrow_mut().clear_all();
-                self.discard_temp_tables(budget).await?;
+                pinned(|| self.discard_temp_tables(budget)).await?;
                 self.identity.auth = self.identity.login_auth.clone();
                 self.identity.bypass_rls = self.identity.login_bypass_rls;
                 let session_authorization = self.guc.map.get("session_authorization").cloned();
@@ -299,20 +299,18 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
                     None,
                   )
                   .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err))?;
-                let _ = self
-                  .engine
-                  .cluster
-                  .advisory
-                  .release_all(
+                let _ = pinned(|| {
+                  self.engine.cluster.advisory.release_all(
                     self.identity.auth.tenant_id.get(),
                     self.identity.auth.db_id.get(),
                     self.advisory_session(),
                     TimeoutBudget::empty(),
                   )
-                  .await;
+                })
+                .await;
                 self.engine.cluster.lock_wake.signal();
                 self.txn.notify_buf.rollback();
-                AfterTriggerState::clear_all(&self.txn.after_trigger).await;
+                pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
                 self.reset_output();
                 "DISCARD ALL"
               }

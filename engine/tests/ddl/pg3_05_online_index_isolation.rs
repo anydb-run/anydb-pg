@@ -56,6 +56,25 @@ impl BackfillGate {
   }
 }
 
+/// Guards a spawned task so a wait loop exits cleanly if the task finishes or panics early.
+struct TaskDoneGuard(Rc<Cell<bool>>);
+
+impl Drop for TaskDoneGuard {
+  fn drop(&mut self) {
+    self.0.set(true);
+  }
+}
+
+async fn wait_gate_entered(gate: &BackfillGate, done: &Cell<bool>) -> Result<(), &'static str> {
+  while !gate.entered.get() {
+    if done.get() {
+      return Err("backfill task finished without reaching scan gate");
+    }
+    yield_now().await;
+  }
+  Ok(())
+}
+
 /// Forwarding KV store that pauses matching backfill scans without blocking the core.
 #[derive(Clone)]
 struct GateKv {
@@ -212,23 +231,25 @@ impl KvStore for GateKv {
     self.inner.batch_get(key_li, read_ts, deadline)
   }
 
-  fn scan(
+  async fn scan(
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
     deadline: Option<DeadlineMs>,
-  ) -> impl Future<Output = KvResult<Vec<KvPair>>> {
-    self.inner.scan(range, read_ts, deadline)
+  ) -> KvResult<Vec<KvPair>> {
+    self.maybe_pause_scan(&range.start).await;
+    self.inner.scan(range, read_ts, deadline).await
   }
 
-  fn scan_into(
+  async fn scan_into(
     &self,
     range: &KeyRange,
     read_ts: Option<HlcTs>,
     out: &mut KvBatch,
     deadline: Option<DeadlineMs>,
-  ) -> impl Future<Output = KvResult<ScanStatus>> {
-    self.inner.scan_into(range, read_ts, out, deadline)
+  ) -> KvResult<ScanStatus> {
+    self.maybe_pause_scan(&range.start).await;
+    self.inner.scan_into(range, read_ts, out, deadline).await
   }
 
   fn write_batch(
@@ -334,7 +355,8 @@ fn write_only_gin_and_hnsw_stay_hidden_until_public_and_drop_by_id() -> TestResu
 
     run_sql(
       &mut sess,
-      "CREATE TABLE docs (id int8 PRIMARY KEY, body text, emb vector(3));\
+      "CREATE EXTENSION IF NOT EXISTS vector;\
+       CREATE TABLE docs (id int8 PRIMARY KEY, body text, emb vector(3));\
        CREATE TABLE docs_other (id int8 PRIMARY KEY, body text);\
        INSERT INTO docs VALUES (1, 'alpha first', '[1,0,0]'), (2, 'alpha second', '[0,1,0]');\
        INSERT INTO docs_other VALUES (10, 'alpha other');\
@@ -372,19 +394,25 @@ fn write_only_gin_and_hnsw_stay_hidden_until_public_and_drop_by_id() -> TestResu
     gate.arm(vec![table_prefix_with(docs_phys, 0)], 0);
     let ddl_engine = Rc::clone(&engine);
     let ddl_identity = identity.clone();
+    let gin_done = Rc::new(Cell::new(false));
+    let gin_done_guard = TaskDoneGuard(Rc::clone(&gin_done));
     let gin_task = spawn_local(async move {
+      let _done = gin_done_guard;
       let mut ddl_sess = EmbedSqlSession::new(ddl_engine, ddl_identity);
       ddl_sess
         .execute_simple(
-          "CREATE INDEX idx_docs_gin ON docs USING gin (to_tsvector('english', body));",
+          "CREATE INDEX CONCURRENTLY idx_docs_gin ON docs USING gin (to_tsvector('english', body));",
           TimeoutBudget::empty(),
           &AbortSource::new().token(),
         )
         .await
         .map(|_| ())
     });
-    while !gate.entered.get() {
-      yield_now().await;
+    if let Err(msg) = wait_gate_entered(&gate, &gin_done).await {
+      gin_task
+        .await?
+        .map_err(|err| format!("{} ({})", err.message, err.sqlstate))?;
+      return Err(msg.into());
     }
 
     assert!(engine.tier2.has_gin(docs_tid));
@@ -426,7 +454,10 @@ fn write_only_gin_and_hnsw_stay_hidden_until_public_and_drop_by_id() -> TestResu
     gate.arm(vec![table_prefix_with(docs_phys, 0)], 0);
     let hnsw_engine = Rc::clone(&engine);
     let hnsw_identity = identity.clone();
+    let hnsw_done = Rc::new(Cell::new(false));
+    let hnsw_done_guard = TaskDoneGuard(Rc::clone(&hnsw_done));
     let hnsw_task = spawn_local(async move {
+      let _done = hnsw_done_guard;
       let mut ddl_sess = EmbedSqlSession::new(hnsw_engine, hnsw_identity);
       ddl_sess
         .execute_simple(
@@ -437,8 +468,11 @@ fn write_only_gin_and_hnsw_stay_hidden_until_public_and_drop_by_id() -> TestResu
         .await
         .map(|_| ())
     });
-    while !gate.entered.get() {
-      yield_now().await;
+    if let Err(msg) = wait_gate_entered(&gate, &hnsw_done).await {
+      hnsw_task
+        .await?
+        .map_err(|err| format!("{} ({})", err.message, err.sqlstate))?;
+      return Err(msg.into());
     }
 
     assert!(engine.tier2.has_hnsw(docs_tid));
@@ -463,7 +497,10 @@ fn write_only_gin_and_hnsw_stay_hidden_until_public_and_drop_by_id() -> TestResu
     let abort_token = abort_src.token();
     let fail_engine = Rc::clone(&engine);
     let fail_identity = identity;
+    let abort_done = Rc::new(Cell::new(false));
+    let abort_done_guard = TaskDoneGuard(Rc::clone(&abort_done));
     let abort_task = spawn_local(async move {
+      let _done = abort_done_guard;
       let mut ddl_sess = EmbedSqlSession::new(fail_engine, fail_identity);
       ddl_sess
         .execute_simple(
@@ -474,8 +511,11 @@ fn write_only_gin_and_hnsw_stay_hidden_until_public_and_drop_by_id() -> TestResu
         .await
         .map(|_| ())
     });
-    while !gate.entered.get() {
-      yield_now().await;
+    if let Err(msg) = wait_gate_entered(&gate, &abort_done).await {
+      abort_task
+        .await?
+        .map_err(|err| format!("{} ({})", err.message, err.sqlstate))?;
+      return Err(msg.into());
     }
     abort_src.abort();
     gate.release.notify_one();
@@ -585,7 +625,10 @@ fn partitioned_online_index_failure_rolls_back_committed_children() -> TestResul
     let abort_src = AbortSource::new();
     let abort_token = abort_src.token();
     let gin_engine = Rc::clone(&engine);
+    let part_done = Rc::new(Cell::new(false));
+    let part_done_guard = TaskDoneGuard(Rc::clone(&part_done));
     let gin_task = spawn_local(async move {
+      let _done = part_done_guard;
       let mut ddl_sess = EmbedSqlSession::new(gin_engine, identity);
       ddl_sess
         .execute_simple(
@@ -596,8 +639,11 @@ fn partitioned_online_index_failure_rolls_back_committed_children() -> TestResul
         .await
         .map(|_| ())
     });
-    while !gate.entered.get() {
-      yield_now().await;
+    if let Err(msg) = wait_gate_entered(&gate, &part_done).await {
+      gin_task
+        .await?
+        .map_err(|err| format!("{} ({})", err.message, err.sqlstate))?;
+      return Err(msg.into());
     }
     abort_src.abort();
     gate.release.notify_one();

@@ -5,6 +5,7 @@ use core::{
   str::{FromStr, from_utf8},
 };
 
+use anydb_base::cold_pin;
 use anydb_pg_proto::{COLUMN_FLAG_PART_OF_KEY, PgLsn, quote_ident};
 
 use super::{PgReplSubscriber, PublishedRowFilter, PublishedTable, SlotCreated};
@@ -221,6 +222,7 @@ impl PgReplSubscriber {
   ///
   /// The publication row filter is always explicit; an unrestricted table is
   /// the only case that copies the relation without a `WHERE` clause.
+  #[inline(never)]
   pub async fn copy_initial_table<S: InboundSink>(
     &mut self,
     schema: &str,
@@ -241,7 +243,7 @@ impl PgReplSubscriber {
          AND a.attnum > 0 AND NOT a.attisdropped AND a.attgenerated = '' \
        ORDER BY a.attnum"
     );
-    let meta_row_li = self.query(&meta_sql).await?;
+    let meta_row_li = cold_pin(|| self.query(&meta_sql)).await?;
     if meta_row_li.is_empty() {
       return Ok(0);
     }
@@ -284,36 +286,34 @@ impl PgReplSubscriber {
     // The publication attribute set and the remote column metadata are read
     // inside the same snapshot transaction. Both the source projection and the
     // relation descriptor are derived from this one ordered mapping.
-    let col_li: Vec<InboundColumn> = match self
-      .fetch_published_attnum_li(schema, table, rel_id)
-      .await?
-    {
-      None => meta_col_li.into_iter().map(|(_, col)| col).collect(),
-      Some(attnum_li) => {
-        let mut seen = Vec::with_capacity(attnum_li.len());
-        for attnum in &attnum_li {
-          if seen.contains(attnum) {
-            return Err(Error::Protocol(format!(
-              "publication metadata for {schema}.{table} repeats attribute {attnum}"
-            )));
+    let col_li: Vec<InboundColumn> =
+      match cold_pin(|| self.fetch_published_attnum_li(schema, table, rel_id)).await? {
+        None => meta_col_li.into_iter().map(|(_, col)| col).collect(),
+        Some(attnum_li) => {
+          let mut seen = Vec::with_capacity(attnum_li.len());
+          for attnum in &attnum_li {
+            if seen.contains(attnum) {
+              return Err(Error::Protocol(format!(
+                "publication metadata for {schema}.{table} repeats attribute {attnum}"
+              )));
+            }
+            if !meta_col_li
+              .iter()
+              .any(|(meta_attnum, _)| meta_attnum == attnum)
+            {
+              return Err(Error::Protocol(format!(
+                "publication metadata for {schema}.{table} references missing attribute {attnum}"
+              )));
+            }
+            seen.push(*attnum);
           }
-          if !meta_col_li
-            .iter()
-            .any(|(meta_attnum, _)| meta_attnum == attnum)
-          {
-            return Err(Error::Protocol(format!(
-              "publication metadata for {schema}.{table} references missing attribute {attnum}"
-            )));
-          }
-          seen.push(*attnum);
+          meta_col_li
+            .into_iter()
+            .filter(|(attnum, _)| attnum_li.contains(attnum))
+            .map(|(_, col)| col)
+            .collect()
         }
-        meta_col_li
-          .into_iter()
-          .filter(|(attnum, _)| attnum_li.contains(attnum))
-          .map(|(_, col)| col)
-          .collect()
-      }
-    };
+      };
     if col_li.is_empty() {
       return Err(Error::Protocol(format!(
         "publication column list for {schema}.{table} is empty"
@@ -327,7 +327,7 @@ impl PgReplSubscriber {
       replica_identity,
       col_li,
     };
-    sink.relation(&relation).await?;
+    cold_pin(|| sink.relation(&relation)).await?;
     let fmt_opt = if self.cfg.binary {
       " WITH (FORMAT binary)"
     } else {
@@ -346,8 +346,8 @@ impl PgReplSubscriber {
         quote_ident(table),
       ),
     };
-    sink.set_session_replication_role(true).await?;
-    let mut batch = CopyBatch::begin(sink).await?;
+    cold_pin(|| sink.set_session_replication_role(true)).await?;
+    let mut batch = cold_pin(|| CopyBatch::begin(sink)).await?;
     let mut body = copy_sql.into_bytes();
     body.push(0);
 
@@ -360,23 +360,15 @@ impl PgReplSubscriber {
     let col_cnt = relation.col_li.len();
 
     let mut err_msg: Option<String> = None;
-    let copy_res: Result<()> = async {
-      self
-        .client
-        .stream_mut()
-        .write_frame(b'Q', &body)
+    let copy_res: Result<()> = cold_pin(|| async {
+      cold_pin(|| self.client.stream_mut().write_frame(b'Q', &body))
         .await
         .map_err(|err| Error::Backend(err.to_string()))?;
-      self
-        .client
-        .flush()
+      cold_pin(|| self.client.flush())
         .await
         .map_err(|err| Error::Backend(err.to_string()))?;
       loop {
-        let Some(frame) = self
-          .client
-          .stream_mut()
-          .read_frame()
+        let Some(frame) = cold_pin(|| self.client.stream_mut().read_frame())
           .await
           .map_err(|err| Error::Backend(err.to_string()))?
         else {
@@ -392,15 +384,13 @@ impl PgReplSubscriber {
             if is_binary_stream {
               bin_buf.extend_from_slice(frame.body);
               applied_cnt = applied_cnt.saturating_add(
-                bin_parser
-                  .drain(&mut bin_buf, col_cnt, &relation, sink, &mut batch)
+                cold_pin(|| bin_parser.drain(&mut bin_buf, col_cnt, &relation, sink, &mut batch))
                   .await?,
               );
             } else {
               text_buf.extend_from_slice(frame.body);
               applied_cnt = applied_cnt.saturating_add(
-                text_parser
-                  .drain(&mut text_buf, col_cnt, &relation, sink, &mut batch)
+                cold_pin(|| text_parser.drain(&mut text_buf, col_cnt, &relation, sink, &mut batch))
                   .await?,
               );
             }
@@ -412,9 +402,10 @@ impl PgReplSubscriber {
               }
             } else if !text_buf.is_empty() {
               applied_cnt = applied_cnt.saturating_add(
-                text_parser
-                  .finish_line(&mut text_buf, col_cnt, &relation, sink, &mut batch)
-                  .await?,
+                cold_pin(|| {
+                  text_parser.finish_line(&mut text_buf, col_cnt, &relation, sink, &mut batch)
+                })
+                .await?,
               );
             }
           }
@@ -436,14 +427,14 @@ impl PgReplSubscriber {
           }
         }
       }
-    }
+    })
     .await;
     match copy_res {
       Ok(()) => {
-        batch.finish(sink).await?;
+        cold_pin(|| batch.finish(sink)).await?;
         Ok(applied_cnt)
       }
-      Err(err) => Err(Error::with_abort(err, sink.abort().await)),
+      Err(err) => Err(Error::with_abort(err, cold_pin(|| sink.abort()).await)),
     }
   }
 }

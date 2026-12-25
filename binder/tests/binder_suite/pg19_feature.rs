@@ -1,6 +1,8 @@
 //! PostgreSQL 19 binder features: text search, grouping sets and `RETURNING
 //! WITH`.
 
+use std::collections::BTreeSet;
+
 use anydb_base::{RoleId, SQLSTATE_SYNTAX_ERROR};
 use anydb_expr::{ExprNode, FuncId};
 use anydb_pg_binder::{SchemaSnapshotExt, bind_sql};
@@ -91,6 +93,43 @@ fn returning_with_marks_old_and_new_explicit() {
   let plan = bind("UPDATE t SET name = 'b' RETURNING WITH (OLD AS o, NEW AS n) *")
     .expect("star RETURNING WITH binds");
   assert_eq!(plan.output_li().len(), 2);
+}
+
+#[test]
+fn cube_4096_sets_binds_exact_sorted_positions_and_dedups() {
+  let schema = SchemaSnapshot::from_ddl(
+    "CREATE TABLE grp12 (c0 int8, c1 int8, c2 int8, c3 int8, c4 int8, c5 int8, \
+     c6 int8, c7 int8, c8 int8, c9 int8, c10 int8, c11 int8);",
+  )
+  .expect("grp12 schema");
+  let cols = (0..12)
+    .map(|i| format!("c{i}"))
+    .collect::<Vec<_>>()
+    .join(", ");
+  let sql = format!("SELECT {cols}, count(*) FROM grp12 GROUP BY CUBE({cols})");
+  let plan = bind_sql(&schema, ctx(), RoleContext::role(RoleId::new(1)), &sql).expect("cube 4096");
+  let agg = find_aggregate(&plan, plan.root()).expect("aggregate");
+  assert_eq!(agg.group_li.len(), 12);
+  assert_eq!(agg.grouping_set_li.len(), 4096);
+
+  let mut unique = BTreeSet::new();
+  for set in &agg.grouping_set_li {
+    assert!(
+      set.windows(2).all(|w| w[0] < w[1]),
+      "positions must be strictly sorted and deduplicated: {set:?}"
+    );
+    assert!(
+      unique.insert(set.clone()),
+      "duplicate grouping set: {set:?}"
+    );
+  }
+  assert_eq!(unique.len(), 4096);
+
+  let dup_over =
+    format!("SELECT {cols}, count(*) FROM grp12 GROUP BY CUBE({cols}), GROUPING SETS ((), (c0))");
+  let err = bind_sql(&schema, ctx(), RoleContext::role(RoleId::new(1)), &dup_over)
+    .expect_err("8192 grouping sets must exceed 4096 limit");
+  assert!(matches!(err, Error::Unsupported(_)));
 }
 
 #[test]

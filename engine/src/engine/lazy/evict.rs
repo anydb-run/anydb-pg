@@ -19,15 +19,27 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       .unwrap_or(0)
   }
 
-  /// Builds the [`PluginScope`] carrying the current generation of `(org_id, db_id)`.
+  /// Builds the [`PluginScope`] carrying the current generation of `(org_id, db_id)`,
+  /// rejecting a zero organization identifier.
   #[inline]
-  pub fn plugin_scope(&self, org_id: OrgId, db_id: DatabaseId) -> PluginScope {
-    let tenant_id = TenantId::new(org_id.get()).unwrap_or(TenantId::ROOT);
-    PluginScope::with_gen(
+  pub fn try_plugin_scope(&self, org_id: OrgId, db_id: DatabaseId) -> Result<PluginScope> {
+    let tenant_id = TenantId::new(org_id.get())
+      .ok_or_else(|| Error::Config(Box::new(String::from("org id must not be zero"))))?;
+    Ok(PluginScope::with_gen(
       tenant_id,
       SpiDatabaseId::new(db_id.get()),
       self.db_plugin_gen(org_id, db_id),
-    )
+    ))
+  }
+
+  /// Builds the [`PluginScope`] carrying the current generation of `(org_id, db_id)`.
+  ///
+  /// Panics if `org_id.get() == 0`.
+  #[inline]
+  pub fn plugin_scope(&self, org_id: OrgId, db_id: DatabaseId) -> PluginScope {
+    self
+      .try_plugin_scope(org_id, db_id)
+      .expect("plugin_scope requires non-zero org_id")
   }
   /// Marks one database stale after a non-drop invalidation.
   ///

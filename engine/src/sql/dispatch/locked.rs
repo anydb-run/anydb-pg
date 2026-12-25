@@ -39,6 +39,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             pinned(|| self.begin_txn_with(budget, self.default_isolation_level())).await?,
           )));
         }
+        self.ensure_plugin_txn();
         let ddl_guc_update_li = Rc::new(RefCell::new(Vec::new()));
         let prev_overlay_len = self.txn.index_overlay.borrow().len();
         let ddl_outcome = {
@@ -200,6 +201,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
                 let _ = pinned(|| self.abort_statement()).await;
                 return Err(err);
               }
+              self.commit_plugin_txn();
               self.release_xact_advisory().await;
             }
             let guc_write_li = take(&mut *ddl_guc_update_li.borrow_mut());

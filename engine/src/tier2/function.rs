@@ -1,5 +1,6 @@
 //! PL/pgSQL and SQL routine registry.
 
+use anydb_base::cold_pin;
 use anydb_spi_kv::KvStore;
 
 use super::*;
@@ -618,7 +619,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     let func_owned = func.clone();
     let arg_owned = arg_li.to_vec();
     trampoline
-      .run_boxed(Box::pin(async move {
+      .run_boxed(cold_pin(move || async move {
         invoke_async(&func_owned, &mut host_owned, &arg_owned, cfg).await
       }))
       .await
@@ -636,7 +637,7 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     let trampoline = host.trampoline.clone();
     let mut host_owned = host.clone();
     trampoline
-      .run_boxed(Box::pin(async move {
+      .run_boxed(cold_pin(move || async move {
         invoke_async(&func, &mut host_owned, &[], cfg).await
       }))
       .await

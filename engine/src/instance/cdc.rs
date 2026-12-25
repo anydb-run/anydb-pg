@@ -5,8 +5,11 @@
 //! the mock cluster or the core's real TiKV client and restarts it after a
 //! terminal poll failure.
 
-use core::result::Result as CoreResult;
-use std::rc::Rc;
+use core::{cell::RefCell, future::Future, pin::Pin, result::Result as CoreResult};
+use std::{
+  collections::VecDeque,
+  rc::{Rc, Weak},
+};
 
 use anydb_base::{DatabaseId, OrgId, Tso};
 use anydb_catalog::{
@@ -22,10 +25,11 @@ use anydb_spi_kv::{CdcEvent, CdcOp, KvStore};
 use anydb_spi_rel::{RelRow, SpiRowCodec, StaticTable};
 use anydb_spi_sql::ChangeOp;
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{KeyspaceSlot, RowCodec, RowScratch, TableId};
-use hio::{Either, rt::PlatWake, select, yield_now};
+use anydb_spi_type::{KeyspaceSlot, RowCodec, RowScratch};
+use hio::{Either, rt::PlatWake, select, try_spawn_local, yield_now};
 use hio_chan::{MAsyncRx, mpmc};
 use hio_sync::Notify;
+use ihash::HashMap;
 
 use super::AnyDbInstance;
 use crate::{
@@ -42,6 +46,7 @@ pub(super) struct CatalogFeed<S: CdcFeedSpi> {
   sys_ts: Tso,
   sys_first: bool,
   wake: Rc<Notify>,
+  plane_addr: usize,
 }
 
 impl<S: CdcFeedSpi> CatalogFeed<S> {
@@ -54,6 +59,13 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
   }
 
   pub(super) async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
+    if let Some(gap_ts) = take_tenant_cdc_gap(self.plane_addr) {
+      log::warn!(
+        "anydb: tenant CDC apply failed at ts {}, triggering feed recovery",
+        gap_ts.get()
+      );
+      return Err(anydb_cdc::Error::Aborted);
+    }
     if let Some(sys) = &mut self.sys {
       // A busy data feed must not starve access revocations.
       self.sys_first = !self.sys_first;
@@ -199,6 +211,7 @@ impl<S: CdcFeedSpi> CatalogFeed<S> {
       sys_ts,
       sys_first: false,
       wake,
+      plane_addr: Rc::as_ptr(engine.tenant_plane()) as usize,
     })
   }
 
@@ -441,63 +454,218 @@ pub(crate) fn apply_node_lease_change_li<B: KvStore + Clone + 'static>(
   }
 }
 
+const TENANT_CDC_QUEUE_CAP: usize = 64;
+
+type TenantCdcRunner =
+  Box<dyn FnOnce(Vec<CdcEvent>) -> Pin<Box<dyn Future<Output = CoreResult<(), String>>>>>;
+
+struct TenantCdcTask {
+  plane_addr: usize,
+  max_ts: Tso,
+  events: Vec<CdcEvent>,
+  run: TenantCdcRunner,
+}
+
+#[derive(Default)]
+struct TenantCdcDispatch {
+  worker_alive: Weak<()>,
+  wake: Option<Rc<Notify>>,
+  pending: VecDeque<TenantCdcTask>,
+  pending_gaps: HashMap<usize, Tso>,
+}
+
+thread_local! {
+  static TENANT_CDC_DISPATCH: RefCell<TenantCdcDispatch> =
+    RefCell::new(TenantCdcDispatch::default());
+}
+
+fn take_tenant_cdc_gap(plane_addr: usize) -> Option<Tso> {
+  TENANT_CDC_DISPATCH.with(|cell| cell.borrow_mut().pending_gaps.remove(&plane_addr))
+}
+
+fn record_tenant_cdc_gap(plane_addr: usize, gap_ts: Tso) {
+  TENANT_CDC_DISPATCH.with(|cell| {
+    let mut st = cell.borrow_mut();
+    if st.pending_gaps.len() >= TENANT_CDC_QUEUE_CAP && !st.pending_gaps.contains_key(&plane_addr) {
+      st.pending_gaps.clear();
+    }
+    let entry = st.pending_gaps.entry(plane_addr).or_insert(gap_ts);
+    *entry = (*entry).max(gap_ts);
+  });
+}
+
+async fn run_tenant_cdc_worker(_token: Rc<()>, wake: Rc<Notify>) {
+  loop {
+    let next = TENANT_CDC_DISPATCH.with(|cell| cell.borrow_mut().pending.pop_front());
+    let Some(task) = next else {
+      wake.notified().await;
+      continue;
+    };
+    let TenantCdcTask {
+      plane_addr,
+      max_ts,
+      events,
+      run,
+    } = task;
+    if let Err(err) = (run)(events).await {
+      log::error!(
+        "anydb: ordered tenant CDC apply failed at ts {}: {err}",
+        max_ts.get()
+      );
+      record_tenant_cdc_gap(plane_addr, max_ts);
+    }
+  }
+}
+
+fn enqueue_tenant_cdc<B: KvStore + Clone + 'static>(
+  engine: &EngineCtx<B>,
+  plane_addr: usize,
+  max_ts: Tso,
+  events: Vec<CdcEvent>,
+) -> CoreResult<(), Tso> {
+  TENANT_CDC_DISPATCH.with(|cell| {
+    let mut st = cell.borrow_mut();
+    if st.worker_alive.upgrade().is_none() {
+      st.pending.clear();
+      let wake = Rc::new(Notify::new());
+      let token = Rc::new(());
+      st.worker_alive = Rc::downgrade(&token);
+      st.wake = Some(Rc::clone(&wake));
+      if try_spawn_local(run_tenant_cdc_worker(token, Rc::clone(&wake))).is_err() {
+        st.worker_alive = Weak::new();
+        st.wake = None;
+        return Err(max_ts);
+      }
+    }
+
+    if let Some(existing) = st
+      .pending
+      .iter_mut()
+      .find(|task| task.plane_addr == plane_addr)
+    {
+      existing.max_ts = existing.max_ts.max(max_ts);
+      for ev in events {
+        if !existing.events.iter().any(|seen| seen.key == ev.key) {
+          existing.events.push(ev);
+        }
+      }
+      if let Some(wake) = &st.wake {
+        wake.notify_one();
+      }
+      return Ok(());
+    }
+
+    if st.pending.len() >= TENANT_CDC_QUEUE_CAP {
+      log::error!(
+        "anydb: tenant CDC FIFO queue saturated at {} tasks, fencing ts {}",
+        st.pending.len(),
+        max_ts.get()
+      );
+      return Err(max_ts);
+    }
+
+    let plane = Rc::clone(engine.tenant_plane());
+    st.pending.push_back(TenantCdcTask {
+      plane_addr,
+      max_ts,
+      events,
+      run: Box::new(move |ev_li| {
+        Box::pin(async move {
+          plane
+            .apply_cdc(&ev_li)
+            .await
+            .map(|_| ())
+            .map_err(|err| err.to_string())
+        })
+      }),
+    });
+    if let Some(wake) = &st.wake {
+      wake.notify_one();
+    }
+    Ok(())
+  })
+}
+
 /// Applies committed control-plane principal & tenant CDC rows onto this core's caches.
 pub(crate) fn apply_admin_change_li<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
   change_li: &[CdcChange],
 ) {
-  let mut has_tenant_row = false;
-  for change in change_li {
-    let key = change.key.as_slice();
-    if key.len() < 19 || key[0] != b's' || key[1] != 8 || key[18] != b'r' {
-      continue;
-    }
-    let Ok(tenant_raw) = <[u8; 8]>::try_from(&key[2..10]) else {
+  let plane_addr = Rc::as_ptr(engine.tenant_plane()) as usize;
+  if let Some(gap_ts) = take_tenant_cdc_gap(plane_addr) {
+    engine.begin_cdc_gap(gap_ts);
+    engine.apply_invalidation(RuntimeInvalidation::from_key(InvalidationKey::All, gap_ts));
+  }
+
+  let mut tenant_events: Vec<CdcEvent> = Vec::new();
+  let mut tenant_max_ts = Tso::ZERO;
+  for (seq, change) in change_li.iter().enumerate() {
+    let Some((org_id, table_id, _handle)) =
+      RuntimeInvalidation::parse_colocated_row_key(change.key.as_slice())
+    else {
       continue;
     };
-    let Ok(table_raw) = <[u8; 8]>::try_from(&key[10..18]) else {
-      continue;
-    };
-    let tenant_id = u64::from_be_bytes(tenant_raw);
-    let table_id = TableId::new(u64::from_be_bytes(table_raw));
     if table_id == sys_table_id::TENANT {
-      has_tenant_row = true;
+      tenant_max_ts = tenant_max_ts.max(change.commit_ts);
+      tenant_events.push(CdcEvent {
+        commit_ts: anydb_cdc::tso_to_hlc(change.commit_ts),
+        seq: seq as u32,
+        txn_source: 0,
+        op: match change.op() {
+          ChangeOp::Put => CdcOp::Put,
+          ChangeOp::Delete => CdcOp::Delete,
+        },
+        key: change.key.clone(),
+        val: change.value().map(<[u8]>::to_vec),
+      });
     } else if table_id == sys_table_id::PRINCIPAL
       && let Some(raw) = change.value()
     {
       let mut scratch = RowScratch::new();
-      if let Ok(decoded) =
-        SpiRowCodec.decode_row(PrincipalRow::SCHEMA.col_li, raw, &[], &mut scratch)
-        && let Ok(row) = PrincipalRow::decode(&decoded)
-      {
-        engine.set_account_frozen_cached(
-          OrgId::new(tenant_id),
-          &row.name,
-          row.frozen || row.disabled,
-        );
+      match SpiRowCodec.decode_row(PrincipalRow::SCHEMA.col_li, raw, &[], &mut scratch) {
+        Ok(decoded) => match PrincipalRow::decode(&decoded) {
+          Ok(row) => {
+            engine.set_account_frozen_cached(org_id, &row.name, row.frozen || row.disabled);
+          }
+          Err(err) => {
+            log::warn!(
+              "anydb: corrupt principal CDC payload in org {}, fencing fail-closed: {err}",
+              org_id.get()
+            );
+            if let Some((rev_org, user_id)) =
+              RuntimeInvalidation::parse_principal_row_key(change.key.as_slice())
+            {
+              engine.revoke_user_sessions(rev_org, user_id);
+            }
+            engine.apply_invalidation(RuntimeInvalidation::from_key(
+              InvalidationKey::Org { org_id },
+              change.commit_ts,
+            ));
+          }
+        },
+        Err(err) => {
+          log::warn!(
+            "anydb: unreadable principal CDC row in org {}, fencing fail-closed: {err}",
+            org_id.get()
+          );
+          if let Some((rev_org, user_id)) =
+            RuntimeInvalidation::parse_principal_row_key(change.key.as_slice())
+          {
+            engine.revoke_user_sessions(rev_org, user_id);
+          }
+          engine.apply_invalidation(RuntimeInvalidation::from_key(
+            InvalidationKey::Org { org_id },
+            change.commit_ts,
+          ));
+        }
       }
     }
   }
-  if has_tenant_row {
-    let raw_li: Vec<CdcEvent> = change_li
-      .iter()
-      .enumerate()
-      .map(|(seq, c)| CdcEvent {
-        commit_ts: anydb_cdc::tso_to_hlc(c.commit_ts),
-        seq: seq as u32,
-        txn_source: 0,
-        op: match c.op() {
-          ChangeOp::Put => CdcOp::Put,
-          ChangeOp::Delete => CdcOp::Delete,
-        },
-        key: c.key.clone(),
-        val: c.value().map(<[u8]>::to_vec),
-      })
-      .collect();
-    let plane = Rc::clone(engine.tenant_plane());
-    hio::spawn_local(async move {
-      let _ = plane.apply_cdc(&raw_li).await;
-    });
+  if !tenant_events.is_empty()
+    && let Err(gap_ts) = enqueue_tenant_cdc(engine, plane_addr, tenant_max_ts, tenant_events)
+  {
+    engine.begin_cdc_gap(gap_ts);
+    engine.apply_invalidation(RuntimeInvalidation::from_key(InvalidationKey::All, gap_ts));
   }
 }
 

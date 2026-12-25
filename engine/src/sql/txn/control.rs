@@ -565,7 +565,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     }
     let mut txn = SqlTxn::begin(self.engine.backend.clone(), cfg)
       .await
-      .map_err(store_diag)?;
+      .map_err(store_error_diag)?;
     self.engine.attach_schema_validator(&mut txn);
     self.engine.attach_txid_allocator(
       &mut txn,
@@ -575,7 +575,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     if isolation.is_serializable() {
       pinned(|| self.engine.attach_ssi_snapshot_proof(&mut txn, budget))
         .await
-        .map_err(store_diag)?;
+        .map_err(engine_diag)?;
     }
     Ok(txn)
   }

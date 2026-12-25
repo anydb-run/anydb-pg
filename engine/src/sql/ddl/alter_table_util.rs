@@ -42,7 +42,8 @@ pub(super) struct BoundAddColConstraints {
 
 /// Extracts an optional leading `CONSTRAINT <ident>` name from a constraint span.
 fn parse_inline_constraint_name(span_text: &str) -> Option<String> {
-  let rest = span_text.trim_start();
+  let stripped = anydb_pg_parser::strip_sql_comments(span_text);
+  let rest = stripped.trim_start();
   let kw = "constraint";
   if rest.len() < kw.len() || !rest[..kw.len()].eq_ignore_ascii_case(kw) {
     return None;
@@ -53,11 +54,24 @@ fn parse_inline_constraint_name(span_text: &str) -> Option<String> {
   }
   let after_ws = after_kw.trim_start();
   if let Some(quoted) = after_ws.strip_prefix('"') {
-    let end = quoted.find('"')?;
-    return Some(quoted[..end].to_owned());
+    let mut ident = String::new();
+    let mut chars = quoted.chars().peekable();
+    while let Some(ch) = chars.next() {
+      if ch == '"' {
+        if chars.peek() == Some(&'"') {
+          chars.next();
+          ident.push('"');
+        } else {
+          return (!ident.is_empty()).then_some(ident);
+        }
+      } else {
+        ident.push(ch);
+      }
+    }
+    return None;
   }
   let end = after_ws
-    .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_'))
+    .find(|ch: char| !(ch.is_ascii_alphanumeric() || ch == '_' || ch == '$'))
     .unwrap_or(after_ws.len());
   let ident = &after_ws[..end];
   (!ident.is_empty()).then(|| ident.to_ascii_lowercase())

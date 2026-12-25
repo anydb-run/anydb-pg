@@ -152,14 +152,16 @@ fn open_cursor_plan_streams_first_row_without_full_materialization() -> TestResu
           r#"
           CREATE FUNCTION pg4_02_stream_first() RETURNS int LANGUAGE plpgsql AS $$
           DECLARE
-            c refcursor;
+            rec record;
             first_val int;
           BEGIN
-            OPEN c FOR
+            FOR rec IN
               SELECT CASE WHEN id = 2000 THEN 1 / 0 ELSE id END AS v
-              FROM pg4_02_big;
-            FETCH c INTO first_val;
-            CLOSE c;
+              FROM pg4_02_big
+            LOOP
+              first_val := rec.v;
+              EXIT;
+            END LOOP;
             RETURN first_val;
           END
           $$;

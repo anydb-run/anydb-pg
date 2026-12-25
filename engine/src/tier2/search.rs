@@ -5,7 +5,7 @@ use std::rc::Rc;
 use anydb_fts::error::Error as FtsError;
 use anydb_spi_kv::KvStore;
 
-use super::*;
+use super::{index_lifecycle::is_active_backfill_index, *};
 
 /// Catalog lookups one database restore needs from its caller.
 pub(crate) struct RestoreHooks<RS> {
@@ -388,7 +388,12 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
     for view in &state.view_li {
       table_set.insert(view_trigger_rel_id(org_id, db_id, view.meta.view_id));
     }
-    self.evict_table_li(&table_set);
+    let live_tables: HashMap<u64, &TableMeta> = state
+      .table_li
+      .iter()
+      .map(|(_, table)| (table.meta.table_id.get(), &table.meta))
+      .collect();
+    self.evict_table_li_for_reload(&table_set, &live_tables);
     self.evict_db_scope(org_id, db_id);
 
     for (schema_id, object_id, src, owner_role_id) in &state.routine_li {
@@ -477,6 +482,47 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
       .hnsw_map
       .borrow_mut()
       .retain(|(table_id, _), _| !table_id_li.contains(table_id));
+  }
+
+  /// Replaces resident table-scoped entries during a database snapshot reload
+  /// without dropping live write-only online index backfill handles.
+  fn evict_table_li_for_reload(
+    &self,
+    table_id_li: &HashSet<u64>,
+    live_tables: &HashMap<u64, &TableMeta>,
+  ) {
+    self
+      .trigger_map
+      .borrow_mut()
+      .retain(|table_id, _| !table_id_li.contains(table_id));
+    self
+      .policy_map
+      .borrow_mut()
+      .retain(|table_id, _| !table_id_li.contains(table_id));
+    self
+      .policy_id_map
+      .borrow_mut()
+      .retain(|(table_id, _), _| !table_id_li.contains(table_id));
+    self
+      .gin_map
+      .borrow_mut()
+      .retain(|(table_id, _), _| !table_id_li.contains(table_id));
+    self
+      .gin_backfill_map
+      .borrow_mut()
+      .retain(|(table_id, iid), _| {
+        !table_id_li.contains(table_id)
+          || live_tables
+            .get(table_id)
+            .is_some_and(|meta| is_active_backfill_index(meta, *iid))
+      });
+    self.hnsw_map.borrow_mut().retain(|(table_id, iid), entry| {
+      !table_id_li.contains(table_id)
+        || (!entry.public
+          && live_tables
+            .get(table_id)
+            .is_some_and(|meta| is_active_backfill_index(meta, *iid)))
+    });
   }
 
   /// Drops every Tier-2 entry owned by one table.

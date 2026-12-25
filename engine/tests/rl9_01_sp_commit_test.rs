@@ -212,8 +212,8 @@ fn sp_commit_survives_post_commit_exception_with_both_ext_and_index() -> TestRes
     )
     .await
     .map_err(diag_err)?;
-    assert_eq!(idx.len(), 1);
-    assert_eq!(cell_text(&idx, 0, 0), "idx_sp_exc");
+    let idx_names: Vec<String> = (0..idx.len()).map(|row| cell_text(&idx, row, 0)).collect();
+    assert_eq!(idx_names, vec!["idx_sp_exc", "sp_exc_tbl_pkey"]);
 
     let dir_meta = engine
       .dir_table_meta(OrgId::new(org.tenant_id), db.db_id, "sp_exc_tbl")

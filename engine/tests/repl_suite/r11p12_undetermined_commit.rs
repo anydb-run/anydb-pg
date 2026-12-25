@@ -191,7 +191,7 @@ fn r11p12_deterministic_failure_replays_once_and_succeeds() -> TestResult {
       .await
       .expect_err("conflict must fail commit");
     assert!(
-      matches!(err, ReplError::Backend(ref msg) if msg.contains("transaction conflict")),
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("transaction commit conflict")),
       "unexpected commit conflict error: {err:?}"
     );
     sink.abort().await?;
@@ -244,7 +244,7 @@ fn r11p12_undetermined_commit_stops_replay_across_restart() -> TestResult {
       .await
       .expect_err("undetermined commit must fail when lock probe is unavailable");
     assert!(
-      matches!(err, ReplError::Backend(ref msg) if msg.contains("probe unavailable")),
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("undetermined commit")),
       "unexpected undetermined commit error: {err:?}"
     );
     sink.abort().await?;
@@ -261,7 +261,7 @@ fn r11p12_undetermined_commit_stops_replay_across_restart() -> TestResult {
       .await
       .expect_err("unresolved pending commit must block begin");
     assert!(
-      matches!(err, ReplError::Backend(ref msg) if msg.contains("probe unavailable")),
+      matches!(err, ReplError::Protocol(ref msg) if msg.contains("undetermined")),
       "unexpected begin error: {err:?}"
     );
 
@@ -285,7 +285,7 @@ fn r11p12_undetermined_commit_stops_replay_across_restart() -> TestResult {
       .await
       .expect_err("unresolved pending commit must block begin after restart");
     assert!(
-      matches!(err, ReplError::Backend(ref msg) if msg.contains("probe unavailable")),
+      matches!(err, ReplError::Protocol(ref msg) if msg.contains("undetermined")),
       "unexpected restarted begin error: {err:?}"
     );
     Ok::<(), Box<dyn error::Error>>(())
@@ -324,9 +324,9 @@ fn r11p12_undetermined_copy_batch_confirms_from_durable_cursor() -> TestResult {
     let err = sink
       .commit(0)
       .await
-      .expect_err("undetermined table-copy commit must surface probe error");
+      .expect_err("undetermined table-copy commit must fail");
     assert!(
-      matches!(err, ReplError::Backend(ref msg) if msg.contains("probe unavailable")),
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("undetermined commit")),
       "unexpected copy commit error: {err:?}"
     );
     sink.abort().await?;
@@ -445,9 +445,9 @@ fn r31p16_undetermined_commit_rolls_back_and_replays_once() -> TestResult {
     let err = sink
       .commit(0x20)
       .await
-      .expect_err("undetermined commit without row lock must surface probe error");
+      .expect_err("undetermined commit without row lock must fail");
     assert!(
-      matches!(err, ReplError::Backend(ref msg) if msg.contains("probe unavailable")),
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("undetermined commit")),
       "unexpected commit error: {err:?}"
     );
     sink.abort().await?;

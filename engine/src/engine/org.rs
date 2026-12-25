@@ -290,7 +290,16 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         row.route_slug = is_valid_route_slug(&meta.name).then(|| meta.name.clone());
       }
       if existing.name != meta.name {
-        let parent_tid = TenantId::new(existing.parent_id).unwrap_or(TenantId::ROOT);
+        let Some(parent_tid) = TenantId::new(existing.parent_id) else {
+          return Err(Error::Config(Box::new(String::from(
+            "tenant parent id must not be zero",
+          ))));
+        };
+        if meta.parent_id == 0 {
+          return Err(Error::Config(Box::new(String::from(
+            "tenant parent id must not be zero",
+          ))));
+        }
         let mut child_txn = self
           .rel_catalog()
           .begin(
@@ -300,14 +309,14 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
             TenantChildRow::TABLE,
           )
           .await?;
-        let _ = TenantChildRow::remove(
+        TenantChildRow::remove(
           &mut child_txn,
           &TenantChildRowKey {
             parent_id: existing.parent_id,
             name: existing.name.clone(),
           },
         )
-        .await;
+        .await?;
         TenantChildRow::put(
           &mut child_txn,
           &TenantChildRow {
@@ -330,13 +339,13 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
           )
           .await?;
         if let Some(ref old_slug) = existing.route_slug {
-          let _ = GlobalRouteRow::remove(
+          GlobalRouteRow::remove(
             &mut route_txn,
             &GlobalRouteRowKey {
               route_key: format!("slug:{old_slug}"),
             },
           )
-          .await;
+          .await?;
         }
         if let Some(ref new_slug) = row.route_slug {
           GlobalRouteRow::put(

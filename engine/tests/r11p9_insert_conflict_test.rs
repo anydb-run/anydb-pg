@@ -189,7 +189,7 @@ fn primary_key_conflict_aborts_without_side_effects_and_retries_once() -> TestRe
       .await
       .expect_err("duplicate primary key must fail the inbound transaction");
     assert!(
-      matches!(err, ReplError::Backend(ref msg) if msg.contains("transaction conflict")),
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("key already exists")),
       "unexpected duplicate PK error: {err:?}"
     );
     // Simulated stream rollback after the failed commit.
@@ -286,7 +286,7 @@ fn composite_primary_key_conflict_and_non_primary_unique_conflict() -> TestResul
       .await
       .expect_err("composite primary key conflict must fail commit");
     assert!(
-      matches!(err, ReplError::Backend(ref msg) if msg.contains("transaction conflict")),
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("key already exists")),
       "unexpected composite PK error: {err:?}"
     );
     sink.abort().await?;
@@ -315,7 +315,7 @@ fn composite_primary_key_conflict_and_non_primary_unique_conflict() -> TestResul
       .await
       .expect_err("non-primary unique conflict must fail commit");
     assert!(
-      matches!(err, ReplError::Backend(ref msg) if msg.contains("transaction conflict")),
+      matches!(err, ReplError::Backend(ref msg) if msg.contains("key already exists")),
       "unexpected unique index conflict error: {err:?}"
     );
     sink.abort().await?;

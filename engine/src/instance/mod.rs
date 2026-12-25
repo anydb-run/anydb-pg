@@ -22,7 +22,7 @@ use std::{
   time::{Duration, Instant},
 };
 
-use anydb_base::{Error as BaseError, LeaseOwnerId, OrgId, TimeoutBudget, Tso};
+use anydb_base::{Error as BaseError, LeaseOwnerId, TimeoutBudget, Tso};
 use anydb_catalog::{CatalogInvalidation, DatabaseMeta, NodeLease};
 use anydb_cdc::{InvalidationKey, WatchEvent, WatchKind, WatchPayload};
 use anydb_ddl::GcRun;
@@ -282,21 +282,8 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> AnyDbInstance<B, S> {
     let node_core_slot = engine.register_applied_control_watermark();
     let engine = Rc::new(engine);
     let (default_auth, default_bypass_rls) = if seed {
-      let (org, database, role) = pinned(|| {
-        engine.seed(
-          DEFAULT_ORG,
-          DEFAULT_DATABASE,
-          DEFAULT_ROLE,
-          cfg.default_org_timeout,
-        )
-      })
-      .await?;
-      // Standard PostgreSQL tools and upstream fuzzers expect `/postgres` and
-      // `/test` alongside the default org database.
-      let org_id = OrgId::new(org.tenant_id);
-      pinned(|| engine.ensure_database(org_id, DEFAULT_PG_DATABASE, role.role_id)).await?;
-      pinned(|| engine.ensure_database(org_id, DEFAULT_TEST_DATABASE, role.role_id)).await?;
-      (Some(session_auth(&org, &database, &role)), role.bypass_rls)
+      let (auth, bypass_rls) = pinned(|| builder::bootstrap_default_catalog(&engine)).await?;
+      (Some(auth), bypass_rls)
     } else {
       (None, false)
     };
@@ -496,7 +483,7 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi> Drop for AnyDbInstance<B, S> {
 
 /// Builds the immutable facts of one seeded session.
 pub use builder::AnyDbBuilder;
-use builder::{select_core_li, session_auth};
+use builder::select_core_li;
 
 type CoreSnapshotMap = HashMap<usize, CoreSnapshotState>;
 

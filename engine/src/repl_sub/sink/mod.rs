@@ -8,7 +8,10 @@ use anydb_trigger::RowImage;
 use hio_sync::Mutex;
 
 use super::*;
-use crate::sql::dml_host::{HnswBuffer, ReplTriggerRunner};
+use crate::sql::{
+  dml_host::{HnswBuffer, ReplTriggerRunner},
+  pinned,
+};
 
 mod apply;
 mod lock;
@@ -182,95 +185,9 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
   }
 }
 
-impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
-  async fn begin(&mut self, txn_source: u64) -> ReplResult<()> {
-    self.begin_inbound(txn_source).await
-  }
-
-  async fn commit(&mut self, end_lsn: u64) -> ReplResult<()> {
-    self.commit_inbound(end_lsn).await
-  }
-
-  async fn abort(&mut self) -> ReplResult<()> {
-    self.abort_inbound().await
-  }
-
-  async fn relation(&mut self, relation: &InboundRelation) -> ReplResult<()> {
-    self.rel_table.insert(relation.rel_id, relation.clone());
-    self
-      .col_map_cache
-      .retain(|(rel_id, _), _| *rel_id != relation.rel_id);
-    self
-      .identity_proof_map
-      .retain(|(rel_id, _), _| *rel_id != relation.rel_id);
-    Ok(())
-  }
-
-  async fn insert(&mut self, relation: &InboundRelation, row: &InboundRow) -> ReplResult<()> {
-    if self.consume_copy_skip(relation) {
-      return Ok(());
-    }
-    if self.trigger_cfg.is_some() && self.active_txn.is_none() {
-      let _ = self.ensure_txn_rc().await?;
-    }
-    let mut runner = self.trigger.take();
-    let res = self.insert_inner(relation, row, &mut runner).await;
-    self.trigger = runner;
-    if res.is_ok() {
-      self.note_copy_row(relation);
-    }
-    res
-  }
-
-  async fn update(
-    &mut self,
-    relation: &InboundRelation,
-    old: Option<&InboundRow>,
-    row: &InboundRow,
-  ) -> ReplResult<()> {
-    if self.trigger_cfg.is_some() && self.active_txn.is_none() {
-      let _ = self.ensure_txn_rc().await?;
-    }
-    let mut runner = self.trigger.take();
-    let res = self.update_inner(relation, old, row, &mut runner).await;
-    self.trigger = runner;
-    res
-  }
-
-  async fn delete(&mut self, relation: &InboundRelation, key: &InboundRow) -> ReplResult<()> {
-    if self.trigger_cfg.is_some() && self.active_txn.is_none() {
-      let _ = self.ensure_txn_rc().await?;
-    }
-    let mut runner = self.trigger.take();
-    let res = self.delete_inner(relation, key, &mut runner).await;
-    self.trigger = runner;
-    res
-  }
-
-  async fn truncate(&mut self, rel_id_li: &[u32], option: u8) -> ReplResult<()> {
-    if option & !(TRUNCATE_CASCADE | TRUNCATE_RESTART_IDENTITY) != 0 {
-      return Err(ReplError::Protocol(format!(
-        "unknown TRUNCATE option bits {option:#04x}"
-      )));
-    }
-    if option & TRUNCATE_CASCADE != 0 {
-      return Err(ReplError::Unsupported("replicated TRUNCATE ... CASCADE"));
-    }
-    if option & TRUNCATE_RESTART_IDENTITY != 0 {
-      return Err(ReplError::Unsupported(
-        "replicated TRUNCATE ... RESTART IDENTITY",
-      ));
-    }
-    if self.trigger_cfg.is_some() && self.active_txn.is_none() {
-      let _ = self.ensure_txn_rc().await?;
-    }
-    let mut runner = self.trigger.take();
-    let res = self.truncate_inner(rel_id_li, &mut runner).await;
-    self.trigger = runner;
-    res
-  }
-
-  async fn read_row(
+impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
+  #[inline(never)]
+  async fn read_row_inner(
     &mut self,
     relation: &InboundRelation,
     key: &InboundRow,
@@ -286,13 +203,13 @@ impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
       for (leaf_meta, _) in &leaf_li {
         leaf_proof_li.push(self.identity_proof(relation, leaf_meta)?);
       }
-      let txn_rc = self.ensure_txn_rc().await?;
+      let txn_rc = pinned(|| self.ensure_txn_rc()).await?;
       let mut txn = txn_rc.lock().await;
       for ((leaf_meta, leaf_store), leaf_proof) in leaf_li.iter().zip(&leaf_proof_li) {
         if !leaf_proof.has_pk() {
-          if let Some((_, pair_li)) = self
-            .find_identity_row(relation, key, leaf_meta, leaf_store, &mut txn)
-            .await?
+          if let Some((_, pair_li)) =
+            pinned(|| self.find_identity_row(relation, key, leaf_meta, leaf_store, &mut txn))
+              .await?
           {
             drop(txn);
             return Ok(Some(
@@ -303,8 +220,7 @@ impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
         }
         let leaf_handle = self.identity_handle(relation, key, leaf_meta, leaf_proof)?;
         let proj = leaf_store.full_projection();
-        if let Some(stored) = leaf_store
-          .get(&mut *txn, &leaf_handle, &proj)
+        if let Some(stored) = pinned(|| leaf_store.get(&mut *txn, &leaf_handle, &proj))
           .await
           .map_err(|err| ReplError::Hook(err.to_string()))?
         {
@@ -315,11 +231,10 @@ impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
       return Ok(None);
     }
     if !proof.has_pk() {
-      let txn_rc = self.ensure_txn_rc().await?;
+      let txn_rc = pinned(|| self.ensure_txn_rc()).await?;
       let mut txn = txn_rc.lock().await;
-      let Some((_, pair_li)) = self
-        .find_identity_row(relation, key, &meta, &store, &mut txn)
-        .await?
+      let Some((_, pair_li)) =
+        pinned(|| self.find_identity_row(relation, key, &meta, &store, &mut txn)).await?
       else {
         return Ok(None);
       };
@@ -328,10 +243,9 @@ impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
     }
     let handle = self.identity_handle(relation, key, &meta, &proof)?;
     let proj = store.full_projection();
-    let txn_rc = self.ensure_txn_rc().await?;
+    let txn_rc = pinned(|| self.ensure_txn_rc()).await?;
     let mut txn = txn_rc.lock().await;
-    let Some(stored) = store
-      .get(&mut *txn, &handle, &proj)
+    let Some(stored) = pinned(|| store.get(&mut *txn, &handle, &proj))
       .await
       .map_err(|err| ReplError::Hook(err.to_string()))?
     else {
@@ -339,6 +253,111 @@ impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
     };
     drop(txn);
     Ok(Some(self.encode_inbound_row(relation, &meta, &stored)?))
+  }
+}
+
+impl<B: KvStore + Clone + 'static> InboundSink for EmbedInboundSink<B> {
+  #[inline(never)]
+  async fn begin(&mut self, txn_source: u64) -> ReplResult<()> {
+    pinned(|| self.begin_inbound(txn_source)).await
+  }
+
+  #[inline(never)]
+  async fn commit(&mut self, end_lsn: u64) -> ReplResult<()> {
+    pinned(|| self.commit_inbound(end_lsn)).await
+  }
+
+  #[inline(never)]
+  async fn abort(&mut self) -> ReplResult<()> {
+    pinned(|| self.abort_inbound()).await
+  }
+
+  async fn relation(&mut self, relation: &InboundRelation) -> ReplResult<()> {
+    self.rel_table.insert(relation.rel_id, relation.clone());
+    self
+      .col_map_cache
+      .retain(|(rel_id, _), _| *rel_id != relation.rel_id);
+    self
+      .identity_proof_map
+      .retain(|(rel_id, _), _| *rel_id != relation.rel_id);
+    Ok(())
+  }
+
+  #[inline(never)]
+  async fn insert(&mut self, relation: &InboundRelation, row: &InboundRow) -> ReplResult<()> {
+    if self.consume_copy_skip(relation) {
+      return Ok(());
+    }
+    if self.trigger_cfg.is_some() && self.active_txn.is_none() {
+      let _ = pinned(|| self.ensure_txn_rc()).await?;
+    }
+    let mut runner = self.trigger.take();
+    let res = pinned(|| self.insert_inner(relation, row, &mut runner)).await;
+    self.trigger = runner;
+    if res.is_ok() {
+      self.note_copy_row(relation);
+    }
+    res
+  }
+
+  #[inline(never)]
+  async fn update(
+    &mut self,
+    relation: &InboundRelation,
+    old: Option<&InboundRow>,
+    row: &InboundRow,
+  ) -> ReplResult<()> {
+    if self.trigger_cfg.is_some() && self.active_txn.is_none() {
+      let _ = pinned(|| self.ensure_txn_rc()).await?;
+    }
+    let mut runner = self.trigger.take();
+    let res = pinned(|| self.update_inner(relation, old, row, &mut runner)).await;
+    self.trigger = runner;
+    res
+  }
+
+  #[inline(never)]
+  async fn delete(&mut self, relation: &InboundRelation, key: &InboundRow) -> ReplResult<()> {
+    if self.trigger_cfg.is_some() && self.active_txn.is_none() {
+      let _ = pinned(|| self.ensure_txn_rc()).await?;
+    }
+    let mut runner = self.trigger.take();
+    let res = pinned(|| self.delete_inner(relation, key, &mut runner)).await;
+    self.trigger = runner;
+    res
+  }
+
+  #[inline(never)]
+  async fn truncate(&mut self, rel_id_li: &[u32], option: u8) -> ReplResult<()> {
+    if option & !(TRUNCATE_CASCADE | TRUNCATE_RESTART_IDENTITY) != 0 {
+      return Err(ReplError::Protocol(format!(
+        "unknown TRUNCATE option bits {option:#04x}"
+      )));
+    }
+    if option & TRUNCATE_CASCADE != 0 {
+      return Err(ReplError::Unsupported("replicated TRUNCATE ... CASCADE"));
+    }
+    if option & TRUNCATE_RESTART_IDENTITY != 0 {
+      return Err(ReplError::Unsupported(
+        "replicated TRUNCATE ... RESTART IDENTITY",
+      ));
+    }
+    if self.trigger_cfg.is_some() && self.active_txn.is_none() {
+      let _ = pinned(|| self.ensure_txn_rc()).await?;
+    }
+    let mut runner = self.trigger.take();
+    let res = pinned(|| self.truncate_inner(rel_id_li, &mut runner)).await;
+    self.trigger = runner;
+    res
+  }
+
+  #[inline(never)]
+  async fn read_row(
+    &mut self,
+    relation: &InboundRelation,
+    key: &InboundRow,
+  ) -> ReplResult<Option<InboundRow>> {
+    pinned(|| self.read_row_inner(relation, key)).await
   }
 
   async fn set_session_replication_role(&mut self, replica: bool) -> ReplResult<()> {

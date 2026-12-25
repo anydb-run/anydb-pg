@@ -1,10 +1,18 @@
 //! Online lifecycle transitions and identifier-scoped teardown for GIN and
 //! HNSW indexes in [`Tier2State`].
 
+use anydb_catalog::IndexState;
 use anydb_spi_kv::KvStore;
 use hio_sync::Mutex;
 
 use super::*;
+
+/// Returns whether `(meta, index_id)` is still undergoing write-only online backfill.
+pub(super) fn is_active_backfill_index(meta: &TableMeta, index_id: u64) -> bool {
+  meta
+    .index(IndexId::new(index_id))
+    .is_some_and(|idx| !idx.state.is_public() && idx.state != IndexState::Absent)
+}
 
 /// Builds one HNSW registry entry with explicit initial visibility.
 pub(crate) fn build_hnsw_entry<B: KvStore + Clone + 'static>(
@@ -163,5 +171,19 @@ impl<B: KvStore + Clone + 'static> Tier2State<B> {
       .hnsw_map
       .borrow_mut()
       .retain(|(t, _), _| *t != table_id);
+  }
+
+  /// Replaces resident `Public` GIN/HNSW entries for `meta` while retaining any
+  /// active write-only backfill handle whose descriptor has not published yet.
+  pub(crate) fn refresh_table_indexes(&self, meta: &TableMeta) {
+    let table_id = meta.table_id.get();
+    self.gin_map.borrow_mut().retain(|(t, _), _| *t != table_id);
+    self
+      .gin_backfill_map
+      .borrow_mut()
+      .retain(|(t, iid), _| *t != table_id || is_active_backfill_index(meta, *iid));
+    self.hnsw_map.borrow_mut().retain(|(t, iid), entry| {
+      *t != table_id || (!entry.public && is_active_backfill_index(meta, *iid))
+    });
   }
 }

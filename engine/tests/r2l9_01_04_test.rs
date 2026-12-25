@@ -513,12 +513,9 @@ fn r2l9_04_parse_cron_call_overflow_and_db_name_without_postgres_fallback() -> T
     )
     .await
     .map_err(diag_str)?;
-    let custom_jobs = exec(
-      &mut custom_sess,
-      "SELECT database FROM cron.job ORDER BY jobid;",
-    )
-    .await
-    .map_err(diag_str)?;
+    let custom_jobs = exec(&mut sess, "SELECT database FROM cron.job ORDER BY jobid;")
+      .await
+      .map_err(diag_str)?;
     assert!(
       custom_jobs
         .iter()

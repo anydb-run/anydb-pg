@@ -2,10 +2,12 @@
 
 use std::{env, time::Duration};
 
+use anydb_base::OrgId;
 use anydb_catalog::Error as CatalogError;
 use anydb_pg_proto::ServerSecret;
 use anydb_spi_kv::{KvErr, KvStore};
 use anydb_spi_rel::RelErr;
+use anydb_store::Error as StoreError;
 use anydb_tenant::Error as TenantError;
 use hio_exec::sleep;
 
@@ -165,13 +167,16 @@ impl AnyDbBuilder {
 /// configuration is returned immediately instead of being retried.
 pub(crate) async fn bootstrap_default_catalog<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
-) -> Result<()> {
+) -> Result<(SessionIdentity, bool)> {
   let mut attempt = 1;
   loop {
     match pinned(|| seed_default_catalog(engine)).await {
-      Ok(()) => return Ok(()),
+      Ok(seeded) => return Ok(seeded),
       Err(err) if attempt < BOOTSTRAP_ATTEMPT_CNT && is_bootstrap_conflict(&err) => {
         attempt += 1;
+        // Clear stale local org/role snapshots accumulated before the event
+        // loop starts draining cross-core invalidations.
+        engine.clear_local_org_cache();
         log::debug!("anydb: catalog bootstrap conflict, retrying: {err}");
         sleep(BOOTSTRAP_RETRY_DELAY).await;
       }
@@ -192,7 +197,7 @@ fn is_kv_bootstrap_conflict(err: &KvErr) -> bool {
 fn is_rel_conflict(err: &RelErr) -> bool {
   matches!(
     err,
-    RelErr::AlreadyExists(_) | RelErr::UniqueViolation { .. }
+    RelErr::AlreadyExists(_) | RelErr::UniqueViolation { .. } | RelErr::SchemaFence(_)
   ) || matches!(
     err,
     RelErr::Kv(kv) if is_kv_bootstrap_conflict(kv)
@@ -213,8 +218,12 @@ fn is_bootstrap_conflict(err: &Error) -> bool {
     Error::Kv(err) => is_kv_bootstrap_conflict(err),
     Error::Catalog(err) => match err.as_ref() {
       CatalogError::Kv(err) => is_kv_bootstrap_conflict(err),
+      CatalogError::DatabaseExists { .. } => true,
       other => other.is_retryable(),
     },
+    Error::Store(err) => {
+      err.is_retryable() || matches!(err.as_ref(), StoreError::LockUnavailable(_))
+    }
     Error::Tenant(err) => is_tenant_conflict(err.as_ref()),
     Error::Rel(err) => is_rel_conflict(err.as_ref()),
     _ => false,
@@ -222,8 +231,10 @@ fn is_bootstrap_conflict(err: &Error) -> bool {
 }
 
 /// Performs one idempotent default catalog bootstrap pass.
-async fn seed_default_catalog<B: KvStore + Clone + 'static>(engine: &EngineCtx<B>) -> Result<()> {
-  let (org, _, mut role) = pinned(|| {
+async fn seed_default_catalog<B: KvStore + Clone + 'static>(
+  engine: &EngineCtx<B>,
+) -> Result<(SessionIdentity, bool)> {
+  let (org, database, mut role) = pinned(|| {
     engine.seed(
       DEFAULT_ORG,
       DEFAULT_DATABASE,
@@ -247,7 +258,7 @@ async fn seed_default_catalog<B: KvStore + Clone + 'static>(engine: &EngineCtx<B
     role.scram_verifier = Some(secret.encode().into_bytes());
     engine.alter_role(&role).await?;
   }
-  Ok(())
+  Ok((session_auth(&org, &database, &role), role.bypass_rls))
 }
 
 pub(crate) fn session_auth(

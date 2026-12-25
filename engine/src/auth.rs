@@ -483,7 +483,7 @@ impl<B: KvStore + Clone + 'static> EngineAuthSpi for PgOrgAuth<B> {
       .map(|raw| AuthCredential::ScramSha256(raw.clone()))
       .unwrap_or(AuthCredential::None);
     let valid_until_us = role.valid_until_us.and_then(|v| u64::try_from(v).ok());
-    let identity = session_identity(tenant, database, role);
+    let identity = try_session_identity(tenant, database, role)?;
     Ok(AuthLookup {
       identity,
       valid_until_us,
@@ -609,15 +609,14 @@ fn role_cap_from_conn_limit(conn_limit: i32) -> Option<u32> {
 /// Default fallback principal identifier (`1`) for system and internal sessions.
 pub(crate) const SYSTEM_PRINCIPAL_ID: PrincipalId = PrincipalId::from_nonzero(NonZeroU64::MIN);
 
-/// Builds the shared identity of one catalog role.
-#[must_use]
-pub fn session_identity(
+/// Builds the shared identity of one catalog role, rejecting zero tenant or role identifiers.
+pub fn try_session_identity(
   tenant: &TenantMeta,
   database: &DatabaseMeta,
   role: &PgRoleRecord,
-) -> SessionIdentity {
-  let tenant_id = TenantId::new(tenant.tenant_id).unwrap_or(TenantId::ROOT);
-  let principal_id = PrincipalId::new(role.role_id.get()).unwrap_or(SYSTEM_PRINCIPAL_ID);
+) -> TenantResult<SessionIdentity> {
+  let tenant_id = TenantId::new(tenant.tenant_id).ok_or(TenantErr::InvalidCredential)?;
+  let principal_id = PrincipalId::new(role.role_id.get()).ok_or(TenantErr::InvalidCredential)?;
   let ceiling_ms =
     if role.timeout_ceiling.statement_ms != 0 && role.timeout_ceiling.statement_ms != u64::MAX {
       role.timeout_ceiling.statement_ms
@@ -630,7 +629,7 @@ pub fn session_identity(
     } else {
       0
     };
-  SessionIdentity {
+  Ok(SessionIdentity {
     engine_id: EngineId::PG,
     tenant_id,
     tenant_name: Box::from(tenant.name.as_str()),
@@ -643,18 +642,34 @@ pub fn session_identity(
     can_replicate: role.can_replicate,
     require_tls: tenant.require_tls,
     timeout_ceiling_ms: ceiling_ms,
-  }
+  })
 }
 
-/// Builds one resolved login from catalog descriptors.
+/// Builds the shared identity of one catalog role.
+///
+/// Panics if `tenant.tenant_id == 0` or `role.role_id == 0`.
 #[must_use]
-pub fn auth_lookup(tenant: TenantMeta, database: DatabaseMeta, role: PgRoleRecord) -> AuthLookup {
-  let identity = session_identity(&tenant, &database, &role);
+pub fn session_identity(
+  tenant: &TenantMeta,
+  database: &DatabaseMeta,
+  role: &PgRoleRecord,
+) -> SessionIdentity {
+  try_session_identity(tenant, database, role)
+    .expect("session_identity requires non-zero tenant_id and role_id")
+}
+
+/// Builds one resolved login from catalog descriptors, rejecting zero tenant or role identifiers.
+pub fn try_auth_lookup(
+  tenant: TenantMeta,
+  database: DatabaseMeta,
+  role: PgRoleRecord,
+) -> TenantResult<AuthLookup> {
+  let identity = try_session_identity(&tenant, &database, &role)?;
   let credential = role.scram_verifier().map_or(AuthCredential::None, |raw| {
     AuthCredential::ScramSha256(raw.to_vec())
   });
   let valid_until_us = role.valid_until_us.and_then(|v| u64::try_from(v).ok());
-  AuthLookup {
+  Ok(AuthLookup {
     identity,
     valid_until_us,
     credential,
@@ -663,7 +678,16 @@ pub fn auth_lookup(tenant: TenantMeta, database: DatabaseMeta, role: PgRoleRecor
     engine_cap: 0,
     db_cap: database.max_conn,
     role_cap: role_cap_from_conn_limit(role.conn_limit),
-  }
+  })
+}
+
+/// Builds one resolved login from catalog descriptors.
+///
+/// Panics if `tenant.tenant_id == 0` or `role.role_id == 0`.
+#[must_use]
+pub fn auth_lookup(tenant: TenantMeta, database: DatabaseMeta, role: PgRoleRecord) -> AuthLookup {
+  try_auth_lookup(tenant, database, role)
+    .expect("auth_lookup requires non-zero tenant_id and role_id")
 }
 
 /// Converts one protocol-neutral login error back into a wire diagnostic.

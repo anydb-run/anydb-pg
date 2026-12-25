@@ -6,7 +6,7 @@ use anydb_spi_kv::KvStore;
 use hio_sync::AbortSource;
 
 use super::{prelude::*, tier2::PlSelectDesc, *};
-use crate::engine::OrgId;
+use crate::engine::{OrgId, temp_schema_name};
 
 mod pl_select;
 mod prepare;
@@ -408,6 +408,15 @@ impl<B: KvStore + Clone + 'static> SqlSessionSpi for EmbedSqlSession<B> {
     let old_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
     self.env.backend_pid = pid;
     let new_pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+    let old_temp = temp_schema_name(old_pid);
+    let new_temp = temp_schema_name(new_pid);
+    if old_temp != new_temp
+      && let Some(search_path) = self.guc.map.get_mut("search_path")
+      && let Some(rest) = search_path.strip_prefix(&old_temp)
+      && (rest.is_empty() || rest.starts_with(','))
+    {
+      *search_path = format!("{new_temp}{rest}");
+    }
     let Some(cancel) = self.env.cancel.as_mut() else {
       return;
     };

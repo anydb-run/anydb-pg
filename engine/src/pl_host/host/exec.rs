@@ -2,7 +2,7 @@
 
 use core::mem::size_of;
 
-use anydb_base::DatabaseId;
+use anydb_base::{DatabaseId, cold_pin};
 use anydb_plan::PlanNode;
 
 use super::{spi::is_set_constraints_sql, *};
@@ -168,7 +168,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     let owned = self.owned_bridge();
     let trampoline = self.trampoline.clone();
     trampoline
-      .run_boxed(Box::pin(async move {
+      .run_boxed(cold_pin(move || async move {
         let ctx = owned.as_bridge();
         match plan.stmt_kind() {
           StmtKind::Select => {
@@ -222,6 +222,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   }
 
   /// Reloads the database scope and refreshes the cached binder catalog when evicted.
+  #[inline(never)]
   pub(super) async fn ensure_live_catalog(&self) -> PlResult<()> {
     let (org_id, db_id) = {
       let auth = self.auth.borrow();
@@ -230,9 +231,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
         DatabaseId::new(auth.db_id.get()),
       )
     };
-    let cold = self
-      .engine
-      .ensure_db_loaded(org_id, db_id, self.budget)
+    let cold = cold_pin(|| self.engine.ensure_db_loaded(org_id, db_id, self.budget))
       .await
       .map_err(|err| PlError::raise("XX000", err.to_string()))?;
     if cold {
@@ -257,26 +256,27 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   }
 
   /// Executes one SQL statement, including utility commands and nested routines.
+  #[inline(never)]
   pub(crate) async fn execute_sql(
     &mut self,
     sql: &str,
     param_li: &[OwnedDatum],
   ) -> PlResult<SqlOutcome> {
-    self.ensure_live_catalog().await?;
+    cold_pin(|| self.ensure_live_catalog()).await?;
     if let Some(plan) = self.cached_plan(sql) {
-      return self.execute_bound(plan, param_li.to_vec()).await;
+      return cold_pin(|| self.execute_bound(plan, param_li.to_vec())).await;
     }
     if is_set_constraints_sql(sql) {
-      return self.execute_set_constraints(sql.to_owned()).await;
+      return cold_pin(|| self.execute_set_constraints(sql.to_owned())).await;
     }
     if is_pl_utility_ddl(sql) {
-      return self.execute_ddl(sql.to_owned()).await;
+      return cold_pin(|| self.execute_ddl(sql.to_owned())).await;
     }
-    if let Some(outcome) = self.try_execute_nested_routine(sql, param_li).await? {
+    if let Some(outcome) = cold_pin(|| self.try_execute_nested_routine(sql, param_li)).await? {
       return Ok(outcome);
     }
     let (_, plan) = self.prepare_sql(sql)?;
-    self.execute_bound(plan, param_li.to_vec()).await
+    cold_pin(|| self.execute_bound(plan, param_li.to_vec())).await
   }
 
   /// Executes `SET CONSTRAINTS ...` inside a PL/pgSQL routine or trigger.
@@ -284,7 +284,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     let mut host = self.clone();
     let trampoline = self.trampoline.clone();
     trampoline
-      .run_boxed(Box::pin(async move {
+      .run_boxed(cold_pin(move || async move {
         let engine = Rc::clone(&host.engine);
         let after_trigger = Rc::clone(&host.after_trigger);
         let (org_id, db_id) = {
@@ -324,7 +324,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     let owned = self.owned_bridge();
     let trampoline = self.trampoline.clone();
     trampoline
-      .run_boxed(Box::pin(async move {
+      .run_boxed(cold_pin(move || async move {
         let ctx = owned.as_bridge();
         if in_subtxn
           && !is_subtxn_ddl_safe(
@@ -409,19 +409,20 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   }
 
   /// Opens a cursor (streaming for `Select`, materialized for non-`Select`) from a bound plan.
+  #[inline(never)]
   pub(crate) async fn open_cursor_for_plan(
     &self,
     plan: Rc<PlanIr>,
     param_li: Vec<OwnedDatum>,
   ) -> PlResult<EmbedCursor<B>> {
     if plan.stmt_kind() != StmtKind::Select {
-      let outcome = self.execute_bound(plan, param_li).await?;
+      let outcome = cold_pin(|| self.execute_bound(plan, param_li)).await?;
       return Ok(EmbedCursor::rows(outcome));
     }
     let host = self.clone();
     let trampoline = self.trampoline.clone();
     trampoline
-      .run_boxed(Box::pin(async move {
+      .run_boxed(cold_pin(move || async move {
         // The stream pre-runs data-modifying CTEs before compiling the query, so
         // the privilege guard must run before the stream is built.
         {
@@ -488,21 +489,22 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   }
 
   /// Opens the live streaming cursor of one query, reusing the cached plan when present.
+  #[inline(never)]
   pub(crate) async fn open_query_cursor(
     &self,
     sql: &str,
     param_li: &[OwnedDatum],
   ) -> PlResult<EmbedCursor<B>> {
     let mut host = self.clone();
-    host.ensure_live_catalog().await?;
+    cold_pin(|| host.ensure_live_catalog()).await?;
     if let Some(plan) = host.cached_plan(sql) {
-      return host.open_cursor_for_plan(plan, param_li.to_vec()).await;
+      return cold_pin(|| host.open_cursor_for_plan(plan, param_li.to_vec())).await;
     }
     let param_owned = param_li.to_vec();
-    if let Some(outcome) = host.try_execute_nested_routine(sql, &param_owned).await? {
+    if let Some(outcome) = cold_pin(|| host.try_execute_nested_routine(sql, &param_owned)).await? {
       return Ok(EmbedCursor::rows(outcome));
     }
     let (_, plan) = host.prepare_sql(sql)?;
-    host.open_cursor_for_plan(plan, param_owned).await
+    cold_pin(|| host.open_cursor_for_plan(plan, param_owned)).await
   }
 }

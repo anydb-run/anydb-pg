@@ -1,5 +1,6 @@
 //! Trigger host adapter and row bridge helpers.
 
+use anydb_base::cold_pin;
 use anydb_spi_tenant::SessionIdentity;
 use anydb_spi_type::{EngineId, TenantId};
 
@@ -340,7 +341,7 @@ impl<B: KvStore + Clone + 'static> TriggerHost for TriggerHostImpl<'_, B> {
     let old_rec = row.old.map(|img| row_image_to_record(self.meta, img));
     let new_rec = row.new.map(|img| row_image_to_record(self.meta, img));
     let outcome = trampoline
-      .run_boxed(Box::pin(async move {
+      .run_boxed(cold_pin(move || async move {
         invoke_trigger_async(&func, &mut host_owned, &ctx, old_rec, new_rec, cfg).await
       }))
       .await
@@ -397,7 +398,7 @@ impl<B: KvStore + Clone + 'static> TriggerHost for TriggerHostImpl<'_, B> {
     let trampoline = guard.host().trampoline.clone();
     let mut host_owned = guard.host().clone();
     let result = trampoline
-      .run_boxed(Box::pin(async move {
+      .run_boxed(cold_pin(move || async move {
         invoke_trigger_async(&func, &mut host_owned, &ctx, None, None, cfg).await
       }))
       .await;

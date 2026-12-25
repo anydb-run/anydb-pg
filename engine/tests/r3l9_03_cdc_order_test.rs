@@ -1,0 +1,539 @@
+//! Regression tests for R3L9_03:
+//! - Strict FIFO ordered `TenantPlane::apply_cdc` execution across delayed batches
+//! - Failure visibility (CDC gap + feed error propagation instead of silent `let _ =`)
+//! - Fail-closed handling of corrupt `PrincipalRow` CDC events and `O(U)` revoke dedup
+
+use core::{
+  cell::{Cell, RefCell},
+  error,
+  future::Future,
+};
+use std::{collections::VecDeque, rc::Rc};
+
+use anydb_base::{OrgId, TimeoutBudget, TimeoutCeiling, Tso};
+use anydb_cdc::{CdcChange, CdcChangeBatch, PipelineCfg};
+use anydb_mock_kv::spi::{MockKvCluster, ScopedMemKvStore};
+use anydb_pg_engine::{
+  AnyDbBuilder, AnyDbConfig, AnyDbInstance, CreateRoleSpec, EmbedSqlSession, EngineCtx,
+  Error as AnydbError,
+  auth::auth_lookup,
+  cdc_feed::{CdcFeedSpi, CdcOpen, RuntimeCdcFeed},
+};
+use anydb_pg_proto::SqlSessionSpi;
+use anydb_rel_sys::{PrincipalRow, PrincipalRowKey, TenantRow, TenantRowKey};
+use anydb_spi_kv::{
+  CdcCursor, CdcPage, CdcSource, CommitRes, KeyRange, KvBatch, KvErr, KvPair, KvResult, KvStore,
+  KvTxn, LockMode, LockWaitPolicy, ScanStatus, ShardFence, VersionedVal, WriteCond, WriteItem,
+};
+use anydb_spi_rel::{RelKey, RelRow};
+use anydb_spi_tenant::{CapMask, sys_table_id};
+use anydb_spi_type::{DeadlineMs, Epoch, KeyspaceCodec, KeyspaceSlot, TenantId};
+use anydb_tenant::TenantPlane;
+use hio::{Runtime, yield_now};
+use hio_sync::{AbortSource, Notify};
+use hlc_clock::HlcTs;
+
+type TestResult = Result<(), Box<dyn error::Error>>;
+
+thread_local! {
+  static BATCH_QUEUE: RefCell<VecDeque<CdcChangeBatch>> = const { RefCell::new(VecDeque::new()) };
+}
+
+struct BurstFeed;
+
+impl CdcFeedSpi for BurstFeed {
+  async fn next(&mut self) -> anydb_cdc::Result<Option<CdcChangeBatch>> {
+    Ok(BATCH_QUEUE.with(|queue| queue.borrow_mut().pop_front()))
+  }
+
+  fn abort(&mut self) {}
+}
+
+impl<B: KvStore + Clone + 'static> CdcOpen<B> for BurstFeed {
+  fn open(
+    _store: &B,
+    _keyspace: &KeyspaceCodec,
+    _cfg: PipelineCfg,
+  ) -> anydb_pg_engine::Result<RuntimeCdcFeed<Self>> {
+    Ok(RuntimeCdcFeed::new(Self))
+  }
+}
+
+#[derive(Clone, Default)]
+struct TenantReadCtrl {
+  pause_next: Rc<Cell<bool>>,
+  fail_next: Rc<Cell<bool>>,
+  hit_notify: Rc<Notify>,
+  resume_notify: Rc<Notify>,
+  read_seq: Rc<RefCell<Vec<usize>>>,
+}
+
+fn is_tenant_row_key(key: &[u8]) -> bool {
+  key.len() >= 19
+    && key[0] == b's'
+    && key[1] == 8
+    && key[10..18] == sys_table_id::TENANT.get().to_be_bytes()
+    && key[18] == b'r'
+}
+
+struct CtrlKvTxn {
+  inner: <ScopedMemKvStore as KvStore>::Txn,
+  ctrl: TenantReadCtrl,
+}
+
+impl KvTxn for CtrlKvTxn {
+  fn start_ts(&self) -> HlcTs {
+    self.inner.start_ts()
+  }
+
+  async fn get(&self, key: &[u8], deadline: Option<DeadlineMs>) -> KvResult<Option<Vec<u8>>> {
+    if is_tenant_row_key(key) {
+      if self.ctrl.fail_next.get() {
+        return Err(KvErr::Unavailable(Box::from(
+          "injected tenant CDC read failure",
+        )));
+      }
+      let out = self.inner.get(key, deadline).await?;
+      let seq = self.ctrl.read_seq.borrow().len() + 1;
+      self.ctrl.read_seq.borrow_mut().push(seq);
+      if self.ctrl.pause_next.replace(false) {
+        self.ctrl.hit_notify.notify_one();
+        self.ctrl.resume_notify.notified().await;
+      }
+      return Ok(out);
+    }
+    self.inner.get(key, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, deadline).await
+  }
+
+  async fn scan(&self, range: &KeyRange, deadline: Option<DeadlineMs>) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, out, deadline).await
+  }
+
+  fn put(&mut self, key: Vec<u8>, val: Vec<u8>) -> KvResult<()> {
+    self.inner.put(key, val)
+  }
+
+  fn put_cond(&mut self, key: Vec<u8>, val: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.put_cond(key, val, cond)
+  }
+
+  fn delete(&mut self, key: Vec<u8>) -> KvResult<()> {
+    self.inner.delete(key)
+  }
+
+  fn delete_cond(&mut self, key: Vec<u8>, cond: WriteCond) -> KvResult<()> {
+    self.inner.delete_cond(key, cond)
+  }
+
+  fn set_txn_source(&mut self, txn_source: u64) {
+    self.inner.set_txn_source(txn_source);
+  }
+
+  fn lock_keys(
+    &mut self,
+    key_li: &[&[u8]],
+    mode: LockMode,
+    wait: LockWaitPolicy,
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = KvResult<()>> {
+    self.inner.lock_keys(key_li, mode, wait, deadline)
+  }
+
+  fn unlock_keys(&mut self, key_li: &[&[u8]]) -> impl Future<Output = KvResult<()>> {
+    self.inner.unlock_keys(key_li)
+  }
+
+  fn commit(
+    self,
+    fence_li: &[ShardFence],
+    deadline: Option<DeadlineMs>,
+  ) -> impl Future<Output = KvResult<CommitRes>> {
+    self.inner.commit(fence_li, deadline)
+  }
+
+  fn rollback(self) -> impl Future<Output = KvResult<()>> {
+    self.inner.rollback()
+  }
+}
+
+#[derive(Clone)]
+struct CtrlKvStore {
+  inner: ScopedMemKvStore,
+  ctrl: TenantReadCtrl,
+}
+
+impl KvStore for CtrlKvStore {
+  type Txn = CtrlKvTxn;
+
+  fn epoch(&self) -> Epoch {
+    self.inner.epoch()
+  }
+
+  fn shard_fence(&self, key: &[u8]) -> KvResult<ShardFence> {
+    self.inner.shard_fence(key)
+  }
+
+  async fn get(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<Vec<u8>>> {
+    self.inner.get(key, read_ts, deadline).await
+  }
+
+  async fn get_versioned(
+    &self,
+    key: &[u8],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Option<VersionedVal>> {
+    self.inner.get_versioned(key, read_ts, deadline).await
+  }
+
+  async fn batch_get(
+    &self,
+    key_li: &[&[u8]],
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<Option<Vec<u8>>>> {
+    self.inner.batch_get(key_li, read_ts, deadline).await
+  }
+
+  async fn scan(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<Vec<KvPair>> {
+    self.inner.scan(range, read_ts, deadline).await
+  }
+
+  async fn scan_into(
+    &self,
+    range: &KeyRange,
+    read_ts: Option<HlcTs>,
+    out: &mut KvBatch,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<ScanStatus> {
+    self.inner.scan_into(range, read_ts, out, deadline).await
+  }
+
+  async fn write_batch(
+    &self,
+    fence_li: &[ShardFence],
+    item_li: &[WriteItem],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<HlcTs> {
+    self.inner.write_batch(fence_li, item_li, deadline).await
+  }
+
+  async fn delete_range(
+    &self,
+    fence_li: &[ShardFence],
+    start: &[u8],
+    end: &[u8],
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<u64> {
+    self
+      .inner
+      .delete_range(fence_li, start, end, deadline)
+      .await
+  }
+
+  async fn begin(&self, deadline: Option<DeadlineMs>) -> KvResult<Self::Txn> {
+    Ok(CtrlKvTxn {
+      inner: self.inner.begin(deadline).await?,
+      ctrl: self.ctrl.clone(),
+    })
+  }
+}
+
+impl CdcSource for CtrlKvStore {
+  async fn poll_cdc(
+    &self,
+    after: CdcCursor,
+    limit: usize,
+    deadline: Option<DeadlineMs>,
+  ) -> KvResult<CdcPage> {
+    self.inner.poll_cdc(after, limit, deadline).await
+  }
+}
+
+fn colocated_key(org: u64, table_id: u64, handle: &[u8]) -> Vec<u8> {
+  let mut out = Vec::with_capacity(19 + handle.len());
+  out.push(b's');
+  out.push(8);
+  out.extend_from_slice(&org.to_be_bytes());
+  out.extend_from_slice(&table_id.to_be_bytes());
+  out.push(b'r');
+  out.extend_from_slice(handle);
+  out
+}
+
+fn tenant_put_batch(org: u64, ts: Tso) -> CdcChangeBatch {
+  let handle = TenantRowKey { tenant_id: org }.to_handle();
+  CdcChangeBatch {
+    slot: KeyspaceSlot::Sys,
+    resolved_ts: ts,
+    change_li: vec![CdcChange::put(
+      colocated_key(org, TenantRow::TABLE.get(), &handle),
+      vec![b'x'],
+      Tso::ZERO,
+      ts,
+    )],
+  }
+}
+
+#[test]
+fn r3l9_03_tenant_cdc_batches_apply_in_strict_fifo_order_despite_async_delay() -> TestResult {
+  BATCH_QUEUE.with(|q| q.borrow_mut().clear());
+  Runtime::new()?.block_on(async {
+    let cluster = MockKvCluster::new();
+    let cfg = AnyDbConfig::default();
+    let ks = cluster.register_keyspace(&cfg.keyspace)?;
+    let raw_scoped = cluster.scoped(ks.clone());
+    let ctrl = TenantReadCtrl::default();
+    let store = CtrlKvStore {
+      inner: raw_scoped.clone(),
+      ctrl: ctrl.clone(),
+    };
+    let engine = EngineCtx::from_backend_with_keyspace(store, ks, &cfg)?;
+    let mut instance: AnyDbInstance<CtrlKvStore, BurstFeed> = AnyDbBuilder::new(cfg)
+      .build_with_engine(engine, Tso::ZERO)
+      .await?;
+    let engine = instance.engine_handle();
+    let (org, _db, _role) = engine
+      .seed("fifo_t", "fifo_db", "admin", TimeoutCeiling::default())
+      .await?;
+    let tid = TenantId::new(org.tenant_id).ok_or("zero tenant")?;
+
+    // Warm the local gate slot so subsequent CDC events enter `fetch_tenant_uncached`.
+    assert!(!engine.tenant_plane().load_gate(tid).await?.suspended);
+    ctrl.read_seq.borrow_mut().clear();
+
+    // Mutate KV via an independent plane so local `gate_cache` updates solely via CDC.
+    let admin_plane = TenantPlane::new(raw_scoped)?;
+    admin_plane.set_suspended(TenantId::ROOT, tid, true).await?;
+
+    BATCH_QUEUE.with(|q| {
+      q.borrow_mut()
+        .push_back(tenant_put_batch(tid.get(), Tso::new(100)))
+    });
+    ctrl.pause_next.set(true);
+    instance.infra_tick().await?;
+    ctrl.hit_notify.notified().await;
+
+    // While batch 1 (`suspended=true`) is paused in flight, commit `suspended=false` and enqueue batch 2.
+    admin_plane
+      .set_suspended(TenantId::ROOT, tid, false)
+      .await?;
+    BATCH_QUEUE.with(|q| {
+      q.borrow_mut()
+        .push_back(tenant_put_batch(tid.get(), Tso::new(200)))
+    });
+    instance.infra_tick().await?;
+    for _ in 0..4 {
+      yield_now().await;
+    }
+    assert_eq!(
+      ctrl.read_seq.borrow().as_slice(),
+      &[1],
+      "batch 2 must wait in FIFO queue while batch 1 is still in flight"
+    );
+
+    ctrl.resume_notify.notify_one();
+    // Each `TenantPlane::apply_cdc` call on a tenant with a warm rule cache
+    // performs two `TenantRow::get` reads (`fetch_tenant_uncached` and
+    // `fetch_rules_with_epoch_uncached`), so batches 1 and 2 yield 4 reads
+    // strictly sequentially: `[1, 2]` from batch 1, then `[3, 4]` from batch 2.
+    for _ in 0..32 {
+      if ctrl.read_seq.borrow().len() >= 4 && !engine.tenant_plane().cached_gate(tid).suspended {
+        break;
+      }
+      yield_now().await;
+    }
+
+    assert_eq!(ctrl.read_seq.borrow().as_slice(), &[1, 2, 3, 4]);
+    assert!(
+      !engine.tenant_plane().cached_gate(tid).suspended,
+      "batch 2 (`suspended=false`) must prevail over delayed batch 1 (`suspended=true`)"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r3l9_03_tenant_cdc_apply_failure_surfaces_gap_instead_of_swallowing() -> TestResult {
+  BATCH_QUEUE.with(|q| q.borrow_mut().clear());
+  Runtime::new()?.block_on(async {
+    let cluster = MockKvCluster::new();
+    let cfg = AnyDbConfig::default();
+    let ks = cluster.register_keyspace(&cfg.keyspace)?;
+    let raw_scoped = cluster.scoped(ks.clone());
+    let ctrl = TenantReadCtrl::default();
+    let store = CtrlKvStore {
+      inner: raw_scoped,
+      ctrl: ctrl.clone(),
+    };
+    let engine = EngineCtx::from_backend_with_keyspace(store, ks, &cfg)?;
+    let mut instance: AnyDbInstance<CtrlKvStore, BurstFeed> = AnyDbBuilder::new(cfg)
+      .build_with_engine(engine, Tso::ZERO)
+      .await?;
+    let engine = instance.engine_handle();
+    let (org, _db, _role) = engine
+      .seed("err_t", "err_db", "admin", TimeoutCeiling::default())
+      .await?;
+    let org_id = OrgId::new(org.tenant_id);
+    let tid = TenantId::new(org.tenant_id).ok_or("zero tenant")?;
+    engine.tenant_plane().load_gate(tid).await?;
+    assert!(engine.revoke_status(org_id).complete);
+
+    ctrl.fail_next.set(true);
+    BATCH_QUEUE.with(|q| {
+      q.borrow_mut()
+        .push_back(tenant_put_batch(tid.get(), Tso::new(300)))
+    });
+    instance.infra_tick().await?;
+    for _ in 0..8 {
+      yield_now().await;
+    }
+
+    let err = instance
+      .infra_tick()
+      .await
+      .expect_err("failed tenant apply_cdc must surface instead of being swallowed");
+    assert!(matches!(err, AnydbError::Cdc(_)));
+    assert!(
+      !engine.revoke_status(org_id).complete,
+      "failed tenant apply_cdc must leave CDC gap open until recovery"
+    );
+
+    ctrl.fail_next.set(false);
+    BATCH_QUEUE.with(|q| {
+      q.borrow_mut().push_back(CdcChangeBatch {
+        slot: KeyspaceSlot::Sys,
+        resolved_ts: Tso::new(301),
+        change_li: Vec::new(),
+      });
+    });
+    instance.infra_tick().await?;
+    assert!(engine.revoke_status(org_id).complete);
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}
+
+#[test]
+fn r3l9_03_corrupt_principal_row_revokes_fail_closed_and_dedups_user_revokes() -> TestResult {
+  BATCH_QUEUE.with(|q| q.borrow_mut().clear());
+  Runtime::new()?.block_on(async {
+    let cluster = MockKvCluster::new();
+    let cfg = AnyDbConfig::default();
+    let ks = cluster.register_keyspace(&cfg.keyspace)?;
+    let store = CtrlKvStore {
+      inner: cluster.scoped(ks.clone()),
+      ctrl: TenantReadCtrl::default(),
+    };
+    let engine = EngineCtx::from_backend_with_keyspace(store, ks, &cfg)?;
+    let mut instance: AnyDbInstance<CtrlKvStore, BurstFeed> = AnyDbBuilder::new(cfg)
+      .build_with_engine(engine, Tso::ZERO)
+      .await?;
+    let engine = instance.engine_handle();
+    let (org, db, _admin) = engine
+      .seed(
+        "corrupt_t",
+        "corrupt_db",
+        "admin",
+        TimeoutCeiling::default(),
+      )
+      .await?;
+    let eve_role = engine
+      .create_role(CreateRoleSpec::login(
+        OrgId::new(org.tenant_id),
+        db.db_id,
+        "eve_login",
+        false,
+        CapMask::EMPTY,
+        None,
+      ))
+      .await?;
+    let auth = auth_lookup(org.clone(), db.clone(), eve_role.clone()).identity;
+    let mut eve_session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+    let abort = AbortSource::new();
+    eve_session
+      .execute_simple("SELECT 1", TimeoutBudget::empty(), &abort.token())
+      .await
+      .map_err(|diag| format!("{}: {}", diag.sqlstate, diag.message))?;
+
+    let eve_handle = PrincipalRowKey {
+      tenant_id: org.tenant_id,
+      principal_id: eve_role.role_id.get(),
+    }
+    .to_handle();
+    let mut change_li = vec![CdcChange::put(
+      colocated_key(org.tenant_id, PrincipalRow::TABLE.get(), &eve_handle),
+      vec![0xff, 0x00, 0x13, 0x37],
+      Tso::ZERO,
+      Tso::new(400),
+    )];
+    // Include 500 repeated corrupt/revoking entries to exercise O(U) HashMap deduplication.
+    for idx in 0..500_u64 {
+      let handle = PrincipalRowKey {
+        tenant_id: org.tenant_id,
+        principal_id: 10_000 + (idx % 128),
+      }
+      .to_handle();
+      change_li.push(CdcChange::put(
+        colocated_key(org.tenant_id, PrincipalRow::TABLE.get(), &handle),
+        vec![0xaa, 0xbb],
+        Tso::ZERO,
+        Tso::new(401 + idx),
+      ));
+    }
+
+    BATCH_QUEUE.with(|q| {
+      q.borrow_mut().push_back(CdcChangeBatch {
+        slot: KeyspaceSlot::Sys,
+        resolved_ts: Tso::new(1000),
+        change_li,
+      });
+    });
+    instance.infra_tick().await?;
+
+    assert!(
+      eve_session.is_terminated(),
+      "corrupt PrincipalRow CDC payload must terminate active sessions fail-closed"
+    );
+    assert!(
+      eve_session
+        .execute_simple(
+          "SELECT 1",
+          TimeoutBudget::empty(),
+          &AbortSource::new().token()
+        )
+        .await
+        .is_err()
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

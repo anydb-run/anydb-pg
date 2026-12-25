@@ -5,6 +5,8 @@
 
 use core::mem;
 
+use anydb_base::cold_pin;
+
 use crate::{
   error::{Error, Result},
   source::REPL_INBOUND_SOURCE,
@@ -34,8 +36,9 @@ pub(crate) struct CopyBatch {
 
 impl CopyBatch {
   /// Starts one inbound transaction.
+  #[inline(never)]
   pub(crate) async fn begin<S: InboundSink>(sink: &mut S) -> Result<Self> {
-    sink.begin(REPL_INBOUND_SOURCE).await?;
+    cold_pin(|| sink.begin(REPL_INBOUND_SOURCE)).await?;
     Ok(Self {
       row_cnt: 0,
       byte_cnt: 0,
@@ -43,12 +46,13 @@ impl CopyBatch {
   }
 
   /// Records one applied row and rotates the transaction at the bound.
+  #[inline(never)]
   pub(crate) async fn account<S: InboundSink>(&mut self, sink: &mut S, bytes: usize) -> Result<()> {
     self.row_cnt = self.row_cnt.saturating_add(1);
     self.byte_cnt = self.byte_cnt.saturating_add(bytes);
     if self.row_cnt >= COPY_TXN_ROW_MAX || self.byte_cnt >= COPY_TXN_BYTE_MAX {
-      sink.commit(0).await?;
-      sink.begin(REPL_INBOUND_SOURCE).await?;
+      cold_pin(|| sink.commit(0)).await?;
+      cold_pin(|| sink.begin(REPL_INBOUND_SOURCE)).await?;
       self.row_cnt = 0;
       self.byte_cnt = 0;
     }
@@ -56,8 +60,9 @@ impl CopyBatch {
   }
 
   /// Commits the final chunk.
+  #[inline(never)]
   pub(crate) async fn finish<S: InboundSink>(self, sink: &mut S) -> Result<()> {
-    sink.commit(0).await
+    cold_pin(|| sink.commit(0)).await
   }
 }
 
@@ -90,6 +95,7 @@ impl BinaryCopyParser {
   }
 
   /// Drains every complete row from `buf`, applying each through `sink`.
+  #[inline(never)]
   pub(crate) async fn drain<S: InboundSink>(
     &mut self,
     buf: &mut Vec<u8>,
@@ -195,12 +201,11 @@ impl BinaryCopyParser {
         value_li: partial.value_li,
         binary_li: vec![true; expected_col_cnt],
       };
-      sink.insert(relation, &row).await?;
+      cold_pin(|| sink.insert(relation, &row)).await?;
       // Account the wire bytes of this row instead of a fixed estimate, so a
       // batch of very large binary values rotates at the real size bound.
-      batch
-        .account(sink, partial.scan.saturating_sub(partial.start))
-        .await?;
+      let row_bytes = partial.scan.saturating_sub(partial.start);
+      cold_pin(|| batch.account(sink, row_bytes)).await?;
       applied += 1;
     }
     if self.pos > 0 {
@@ -233,6 +238,7 @@ impl TextCopyParser {
   }
 
   /// Drains every complete line from `buf`, applying each through `sink`.
+  #[inline(never)]
   pub(crate) async fn drain<S: InboundSink>(
     &mut self,
     buf: &mut Vec<u8>,
@@ -260,8 +266,8 @@ impl TextCopyParser {
         continue;
       }
       let row = parse_text_copy_line(line, expected_col_cnt)?;
-      sink.insert(relation, &row).await?;
-      batch.account(sink, line_len).await?;
+      cold_pin(|| sink.insert(relation, &row)).await?;
+      cold_pin(|| batch.account(sink, line_len)).await?;
       applied += 1;
     }
     if start > 0 {
@@ -272,6 +278,7 @@ impl TextCopyParser {
   }
 
   /// Flushes a trailing line that did not end with a newline.
+  #[inline(never)]
   pub(crate) async fn finish_line<S: InboundSink>(
     &mut self,
     buf: &mut Vec<u8>,
@@ -293,8 +300,8 @@ impl TextCopyParser {
       return Ok(0);
     }
     let row = parse_text_copy_line(line, expected_col_cnt)?;
-    sink.insert(relation, &row).await?;
-    batch.account(sink, line.len()).await?;
+    cold_pin(|| sink.insert(relation, &row)).await?;
+    cold_pin(|| batch.account(sink, line.len())).await?;
     Ok(1)
   }
 }

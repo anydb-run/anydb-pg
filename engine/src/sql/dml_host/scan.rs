@@ -598,6 +598,36 @@ impl DmlPartCond {
   }
 }
 
+fn collect_pruned_leaf_phys<B: KvStore + Clone + 'static>(
+  engine: &EngineCtx<B>,
+  org_id: anydb_base::OrgId,
+  db_id: anydb_base::DatabaseId,
+  table_id: TableId,
+  cond: &DmlPartCond,
+  keep: &mut HashSet<i64>,
+) -> bool {
+  let Some(part_dir) = engine.tier2.partition_directory(org_id, db_id, table_id) else {
+    return false;
+  };
+  let cols = part_dir.root().key_col_li();
+  let pred_li = [cond.level_pred(cols)];
+  let pruned = match part_dir.prune(&pred_li) {
+    Ok(li) => li,
+    Err(_) => return false,
+  };
+  for child in pruned {
+    let child_id = TableId::new(child.table_id);
+    if engine.tier2.is_partitioned(org_id, db_id, child_id) {
+      if !collect_pruned_leaf_phys(engine, org_id, db_id, child_id, cond, keep) {
+        return false;
+      }
+    } else {
+      keep.insert(child.phys_table_id);
+    }
+  }
+  true
+}
+
 fn prune_dml_store_li<B: KvStore + Clone + 'static>(
   bridge: &BridgeCtx<'_, B>,
   table: &TableMeta,
@@ -606,15 +636,17 @@ fn prune_dml_store_li<B: KvStore + Clone + 'static>(
   slot: &SlotValue,
   store_li: Vec<(String, TableMeta, TableStore)>,
 ) -> Vec<(String, TableMeta, TableStore)> {
-  let (Some(filter), Some(part_dir)) = (
-    (store_li.len() > 1).then_some(filter_opt).flatten(),
-    bridge
-      .engine
-      .tier2
-      .partition_directory(table.org_id, table.db_id, table.table_id),
-  ) else {
+  let Some(filter) = (store_li.len() > 1).then_some(filter_opt).flatten() else {
     return store_li;
   };
+  if bridge
+    .engine
+    .tier2
+    .partition_directory(table.org_id, table.db_id, table.table_id)
+    .is_none()
+  {
+    return store_li;
+  }
   let proj: Vec<ColId> = table
     .column_li
     .iter()
@@ -663,26 +695,20 @@ fn prune_dml_store_li<B: KvStore + Clone + 'static>(
       }
     }
   }
-  let (mut level_li, mut schemes) = (Vec::new(), vec![part_dir.root()]);
-  while let Some(first) = schemes.first() {
-    let cols = first.key_col_li().to_vec();
-    if schemes.iter().any(|s| s.key_col_li() != cols.as_slice()) {
-      break;
-    }
-    level_li.push(cols);
-    schemes = schemes
-      .into_iter()
-      .flat_map(|s| s.part_li().iter().filter_map(|p| p.sub.as_deref()))
-      .collect();
-  }
-  let pred_li: Vec<PartPred> = level_li.iter().map(|cols| cond.level_pred(cols)).collect();
-  if pred_li.is_empty() || pred_li.iter().all(|p| matches!(p, PartPred::All)) {
+  if cond.eq_li.is_empty() && cond.in_li.is_empty() && cond.range_li.is_empty() {
     return store_li;
   }
-  let Ok(pruned) = part_dir.prune(&pred_li) else {
+  let mut keep = HashSet::default();
+  if !collect_pruned_leaf_phys(
+    bridge.engine,
+    table.org_id,
+    table.db_id,
+    table.table_id,
+    &cond,
+    &mut keep,
+  ) {
     return store_li;
-  };
-  let keep: HashSet<i64> = pruned.into_iter().map(|p| p.phys_table_id).collect();
+  }
   store_li
     .into_iter()
     .filter(|(_, meta, _)| keep.contains(&meta.phys_table_id))

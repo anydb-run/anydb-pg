@@ -81,18 +81,10 @@ pub(super) async fn scan_tenant_table<R: RelStaticTable, T: RelTxn>(
 ) -> RuntimeResult<Vec<R>> {
   let shard = ShardKey::from_u64(tenant_id.get());
   let range = RowRange::all_in_shard(shard, usize::MAX);
-  let mut scan = txn
-    .scan(R::TABLE, &range)
-    .await
-    .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
+  let mut scan = txn.scan(R::TABLE, &range).await?;
   let mut batch = RowBatch::new();
   let mut out = Vec::new();
-  while scan
-    .next_batch(&mut batch, AUTH_SCAN_LIMIT)
-    .await
-    .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?
-    > 0
-  {
+  while scan.next_batch(&mut batch, AUTH_SCAN_LIMIT).await? > 0 {
     for raw in batch.iter() {
       out.push(decode_static_row::<R>(raw.val)?);
     }
@@ -173,8 +165,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         SchemaId::new(0),
         PrincipalRow::TABLE,
       )
-      .await
-      .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
+      .await?;
     let read_tso = anydb_cdc::hlc_to_tso(txn.start_ts().get()).unwrap_or(Tso::ZERO);
     let dirty = self.inval.org_cache.borrow().is_tenant_meta_dirty(org_id);
     let org_meta = if !dirty && let Some(cached) = plane.cached_tenant(tenant_id) {
@@ -186,8 +177,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
           tenant_id: tenant_id.get(),
         },
       )
-      .await
-      .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?
+      .await?
       .map(tenant_meta_from_row);
       self
         .inval
@@ -523,6 +513,13 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     self.inval.org_cache.borrow_mut().invalidate_sys_org(org_id);
     self.catalog.catalog_snap_cache.evict_org(org_id);
     self.catalog.sysview_snap_cache.evict_org(org_id);
+  }
+
+  /// Drops every local `_sys` and `_pg` org cache entry on this core.
+  pub(crate) fn clear_local_org_cache(&self) {
+    self.inval.org_cache.borrow_mut().clear_all();
+    self.catalog.catalog_snap_cache.clear();
+    self.catalog.sysview_snap_cache.clear();
   }
 
   /// Drops one `_pg` database auth entry of `org_id` without touching `_sys`.

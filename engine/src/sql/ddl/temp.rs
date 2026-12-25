@@ -94,8 +94,10 @@ pub(crate) async fn sweep_stale_temp_tables<B: KvStore + Clone + 'static>(
   let local_node = engine.node_id.get();
   for (owner, role_id) in owner_li {
     let node = node_id_of_pid(owner);
-    let alive = if node == local_node {
-      engine.cluster.cancel_map.borrow().contains_key(&owner)
+    let alive = if engine.cluster.cancel_map.borrow().contains_key(&owner) {
+      true
+    } else if node == local_node {
+      false
     } else {
       engine
         .catalog

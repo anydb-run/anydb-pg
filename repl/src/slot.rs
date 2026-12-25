@@ -66,11 +66,10 @@ pub struct SlotState {
 }
 
 impl SlotState {
-  /// Builds a new slot at `consistent_point`.
-  #[must_use]
-  pub fn new(name: &str, plugin: &str, consistent_point: u64) -> Self {
-    let commit_ts = LsnTsoCodec::lsn_to_commit_ts(consistent_point).unwrap_or(0);
-    Self {
+  /// Builds a new slot at `consistent_point`, rejecting invalid non-zero LSN positions.
+  pub fn try_new(name: &str, plugin: &str, consistent_point: u64) -> Result<Self> {
+    let commit_ts = LsnTsoCodec::lsn_to_commit_ts(consistent_point)?;
+    Ok(Self {
       name: name.to_owned(),
       plugin: plugin.to_owned(),
       slot_id: slot_id(name),
@@ -86,7 +85,18 @@ impl SlotState {
       two_phase: false,
       failover: false,
       temporary: false,
-    }
+    })
+  }
+
+  /// Builds a new slot at a validated `consistent_point`.
+  ///
+  /// # Panics
+  ///
+  /// Panics if `consistent_point` is an invalid LSN (such as `1`); prefer [`Self::try_new`].
+  #[must_use]
+  pub fn new(name: &str, plugin: &str, consistent_point: u64) -> Self {
+    Self::try_new(name, plugin, consistent_point)
+      .unwrap_or_else(|err| panic!("invalid replication slot LSN {consistent_point}: {err}"))
   }
 
   /// Acquires the slot lease, bumping the fencing epoch.

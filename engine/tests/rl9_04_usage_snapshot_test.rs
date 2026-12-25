@@ -88,7 +88,7 @@ fn rl9_04_joint_billing_query_uses_single_colocated_scan_and_single_tenant_disco
     engine.register_static_schemas(&pg_schemas);
 
     let (org, db, alice) = engine
-      .seed("rl904_root", "rl904_db", "alice", TimeoutCeiling::default())
+      .seed("root", "rl904_db", "alice", TimeoutCeiling::default())
       .await?;
     let auth = auth_lookup(org.clone(), db.clone(), alice).identity;
     let mut sess = EmbedSqlSession::new(Rc::clone(&engine), auth);

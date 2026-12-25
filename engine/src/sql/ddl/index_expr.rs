@@ -55,7 +55,13 @@ pub(super) fn compile_index_expr_bytes<B: KvStore + Clone + 'static>(
     bypass_rls: true,
     cap_mask: CapMask::ALL,
   };
-  let plan = bind_sql(catalog, bind_ctx, role, &sql).ok()?;
+  let plan = match bind_sql(catalog, bind_ctx, role, &sql) {
+    Ok(plan) => plan,
+    Err(err) => {
+      log::warn!("index expression bind failed for `{expr_sql}`: {err}");
+      return None;
+    }
+  };
   let PlanNode::Project { input, item_li } = plan.node(plan.root())? else {
     return None;
   };
@@ -99,14 +105,22 @@ pub(super) fn compile_index_expr_bytes<B: KvStore + Clone + 'static>(
     memo: vec![None; plan.expr_node_li.len()],
   };
   let root = cloner.map_node(root_expr)?;
-  let raw = encode_expr_with_params(
+  let raw = match encode_expr_with_params(
     &cloner.out_node_li,
     &cloner.out_arg_li,
     root,
     &cloner.param_li,
-  )
-  .ok()?;
-  compile_expr(&raw, table_col_id_li).ok()?;
+  ) {
+    Ok(raw) => raw,
+    Err(err) => {
+      log::warn!("index expression encode failed for `{expr_sql}`: {err:?}");
+      return None;
+    }
+  };
+  if let Err(err) = compile_expr(&raw, table_col_id_li) {
+    log::warn!("index expression compile failed for `{expr_sql}`: {err:?}");
+    return None;
+  }
   Some(raw)
 }
 
@@ -134,7 +148,16 @@ pub(super) fn remap_expr_raw(parent: &TableMeta, child: &TableMeta, raw: &[u8]) 
         .map(|ccol| (pcol.col_id, ccol.col_id))
     })
     .collect();
-  remap_expr_slots(raw, &parent_col_li, &src_to_dst, &child_col_li).ok()
+  match remap_expr_slots(raw, &parent_col_li, &src_to_dst, &child_col_li) {
+    Ok(remapped) => Some(remapped),
+    Err(err) => {
+      log::warn!(
+        "index expression slot remap failed on child `{}`: {err:?}",
+        child.name
+      );
+      None
+    }
+  }
 }
 
 /// Active column identifiers in catalog order.

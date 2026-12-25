@@ -26,7 +26,7 @@ use super::{
 };
 use crate::{
   Result,
-  engine::ObjAclKind,
+  engine::{ObjAclKind, SubscriptionEntry},
   plugin_host::{PersistedCFunc, PersistedExtension},
   sql::EmbedTable,
 };
@@ -516,4 +516,33 @@ pub(crate) async fn load_schema_point<B: KvStore + Clone + 'static>(
     }
   }
   Ok(loaded)
+}
+
+/// Loads all subscription entries within one schema without opening a
+/// multi-kind read transaction.
+pub(crate) async fn load_subscription_point_li<B: KvStore + Clone + 'static>(
+  catalog: &Catalog<B>,
+  org_id: OrgId,
+  db_id: DatabaseId,
+  schema_id: SchemaId,
+  budget: TimeoutBudget,
+) -> Result<Vec<SubscriptionEntry>> {
+  let deadline = budget.effective_deadline_ms(Instant::now())?;
+  let begin = meta_object_schema_prefix(
+    MetaKind::Subscription.table_id(),
+    org_id.get(),
+    db_id.get(),
+    schema_id.get(),
+  );
+  let end = prefix_end(&begin).ok_or(CatalogError::CorruptKey)?;
+  let pair_li = catalog
+    .backend()
+    .scan(&KeyRange::forward(begin, end, usize::MAX), None, deadline)
+    .await?;
+  let mut out = Vec::with_capacity(pair_li.len());
+  for pair in pair_li {
+    let obj = MetaObject::decode(&pair.val)?;
+    out.push(decode_subscription_entry(&obj)?);
+  }
+  Ok(out)
 }

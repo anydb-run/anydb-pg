@@ -97,9 +97,12 @@ pub(super) async fn live_c_func_id_in_txn<B: KvStore + Clone + 'static>(
         let Some(raw) = guard.get(&name_key).await.map_err(store_diag)? else {
           return Ok(None);
         };
-        let Ok(bytes) = <[u8; 8]>::try_from(raw.as_slice()) else {
-          return Ok(None);
-        };
+        let bytes = <[u8; 8]>::try_from(raw.as_slice()).map_err(|_| {
+          internal(&format!(
+            "corrupt SYS_META_EXT C function name index value for `{name}`: expected 8 bytes, got {}",
+            raw.len()
+          ))
+        })?;
         return Ok(Some(u64::from_be_bytes(bytes)));
       }
       LocalKeyState::Unwritten => {}
@@ -488,27 +491,61 @@ pub(super) async fn drop_extension_scope<B: KvStore + Clone + 'static>(
     prev_li.push((key.clone(), prev));
   }
   let mut host = LocalPluginCallCtx::default().with_scope(scope);
-  if !cascade && order_li.len() > 1 {
-    let mut reg = engine.plugin.reg.borrow_mut();
-    let mut dry_delta = PluginDelta::new(scope);
-    reg
-      .drop_extension_recorded(name, true, false, Some(&mut host), &mut dry_delta)
-      .map_err(super::extension::plugin_err_diag)?;
+  let mark = plugin_txn.map(|state_rc| state_rc.borrow().savepoint());
+  let mut delta = PluginDelta::new(scope);
+  let drop_res = {
+    engine
+      .plugin
+      .reg
+      .borrow_mut()
+      .drop_extension_recorded(name, true, cascade, Some(&mut host), &mut delta)
+      .map_err(super::extension::plugin_err_diag)
+  };
+  if let Err(err) = drop_res {
+    super::extension::revert_failed_plugin_ddl(engine, scope, plugin_txn, mark, Vec::new(), budget)
+      .await;
+    return Err(err);
   }
+  let rollback_ops = match plugin_txn {
+    Some(state_rc) => {
+      let mut state = state_rc.borrow_mut();
+      for op in delta.into_op_li().into_iter().rev() {
+        state.push(DbUndoOp::Registry(op));
+      }
+      Vec::new()
+    }
+    None => delta
+      .into_op_li()
+      .into_iter()
+      .rev()
+      .map(DbUndoOp::Registry)
+      .collect(),
+  };
   let has_kv_rows = prev_li.iter().any(|(_, prev)| prev.is_some());
   if has_kv_rows {
     match txn {
       Some(txn_rc) => {
         for (_, prev) in &prev_li {
-          if let Some((schema_id, object_id, record)) = prev {
-            delete_extension_in_txn(
+          if let Some((schema_id, object_id, record)) = prev
+            && let Err(err) = delete_extension_in_txn(
               engine,
               Some(txn_rc),
               (org_id, db_id, *schema_id, *object_id),
               Some(record.name.as_str()),
               budget,
             )
-            .await?;
+            .await
+          {
+            super::extension::revert_failed_plugin_ddl(
+              engine,
+              scope,
+              plugin_txn,
+              mark,
+              Vec::new(),
+              budget,
+            )
+            .await;
+            return Err(err);
           }
         }
       }
@@ -533,54 +570,40 @@ pub(super) async fn drop_extension_scope<B: KvStore + Clone + 'static>(
             .await
           {
             let _ = local_txn.lock().await.rollback().await;
+            super::extension::revert_failed_plugin_ddl(
+              engine,
+              scope,
+              None,
+              None,
+              rollback_ops,
+              budget,
+            )
+            .await;
             return Err(err);
           }
         }
-        local_txn.lock().await.commit().await.map_err(store_diag)?;
-      }
-    }
-  }
-  let mark = plugin_txn.map(|state_rc| state_rc.borrow().savepoint());
-  let mut local_ops = Vec::new();
-  {
-    let mut delta = PluginDelta::new(scope);
-    let drop_res = engine
-      .plugin
-      .reg
-      .borrow_mut()
-      .drop_extension_recorded(name, true, cascade, Some(&mut host), &mut delta)
-      .map_err(super::extension::plugin_err_diag);
-    if let Err(err) = drop_res {
-      local_ops.reverse();
-      super::extension::revert_failed_plugin_ddl(
-        engine, scope, plugin_txn, mark, local_ops, budget,
-      )
-      .await;
-      return Err(err);
-    }
-    match plugin_txn {
-      Some(state_rc) => {
-        let mut state = state_rc.borrow_mut();
-        for op in delta.into_op_li().into_iter().rev() {
-          state.push(DbUndoOp::Registry(op));
-        }
-      }
-      None => {
-        for op in delta.into_op_li().into_iter().rev() {
-          local_ops.push(DbUndoOp::Registry(op));
+        if let Err(err) = local_txn.lock().await.commit().await.map_err(store_diag) {
+          super::extension::revert_failed_plugin_ddl(
+            engine,
+            scope,
+            None,
+            None,
+            rollback_ops,
+            budget,
+          )
+          .await;
+          return Err(err);
         }
       }
     }
   }
   for (key, prev) in prev_li {
-    let undo_ext = DbUndoOp::Ext {
-      scope,
-      name: key.clone(),
-      prev,
-    };
-    match plugin_txn {
-      Some(state_rc) => state_rc.borrow_mut().push(undo_ext),
-      None => local_ops.push(undo_ext),
+    if let Some(state_rc) = plugin_txn {
+      state_rc.borrow_mut().push(DbUndoOp::Ext {
+        scope,
+        name: key.clone(),
+        prev,
+      });
     }
     let _ = engine.plugin.host.take_ext_meta(org_id, db_id, &key);
     let _ = engine.plugin.host.take_ext_record(org_id, db_id, &key);

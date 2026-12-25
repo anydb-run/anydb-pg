@@ -7,7 +7,7 @@
 
 use std::rc::Rc;
 
-use anydb_base::{Datum, OidMap, OwnedDatum, SqlArray, SqlArrayBuilder, SqlType};
+use anydb_base::{Datum, OidMap, OwnedDatum, SqlArray, SqlArrayBuilder, SqlType, cold_pin};
 use anydb_sql_dialect::{PgDialect, SqlDialect};
 use anydb_sql_vm::{
   Error as VmError, RecordValue, RoutineHostSpi, RoutineOutput, RoutineVm, SqlState, VarValue,
@@ -31,7 +31,9 @@ pub async fn invoke_async<H: RoutineHostSpi>(
 ) -> Result<CallResult> {
   check_arg_cnt(func, arg_li)?;
   let mut vm = build_vm(func, host, arg_li, cfg, None)?;
-  let output = vm.run(&func.block).await.map_err(map_vm_error)?;
+  let output = cold_pin(|| vm.run(&func.block))
+    .await
+    .map_err(map_vm_error)?;
   finish(func, &vm, output)
 }
 
@@ -55,7 +57,9 @@ pub async fn invoke_trigger_async<H: RoutineHostSpi>(
       new: new.as_ref(),
     }),
   )?;
-  let output = vm.run(&func.block).await.map_err(map_vm_error)?;
+  let output = cold_pin(|| vm.run(&func.block))
+    .await
+    .map_err(map_vm_error)?;
   finish(func, &vm, output)
 }
 

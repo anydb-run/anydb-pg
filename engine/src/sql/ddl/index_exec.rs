@@ -4,7 +4,7 @@
 //! cursor and family-specific paging. This module only binds the embed
 //! context, the GIN host and the parent/child descriptor fan-out.
 
-use anydb_base::{DatabaseId, RawUsageDelta};
+use anydb_base::{DatabaseId, RawUsageDelta, cold_pin};
 use anydb_ddl::{DdlExecutor, LocalWatermarkSource, SafePointReq};
 use anydb_spi_kv::KvStore;
 
@@ -182,32 +182,34 @@ pub(super) async fn run_index_exec<B: KvStore + Clone + 'static>(
         } else {
           None
         };
-        let report = build_one(BuildReq {
-          engine,
-          auth,
-          executor: executor.as_ref(),
-          gin_alloc: gin_alloc.as_ref(),
-          call,
-          meta: target_meta,
-          index: target_idx,
-          // Postings and graph rows of a partitioned family are rooted at the
-          // parent physical table, so every leaf build shares that key space.
-          hnsw_target: is_hnsw.then_some(HnswBuildTarget {
-            phys_table_id: table_meta.phys_table_id,
-          }),
-          gin_cfg: EmbedGinCfg {
-            phys_table_id: table_meta.phys_table_id,
-            index_id,
-            tokenizer: (is_gin && gin_registrable).then_some(gin_cfg),
-            expression: gin_expression,
-            org_id: auth.tenant_id.get(),
-            db_id: auth.db_id.get(),
-            registrable: is_gin && gin_registrable,
-            col_id: gin_col_id,
-            now_ms: gin_now_ms,
-            owner: Some(auth.principal_id.get()),
-          },
-          is_gin,
+        let report = cold_pin(|| {
+          build_one(BuildReq {
+            engine,
+            auth,
+            executor: executor.as_ref(),
+            gin_alloc: gin_alloc.as_ref(),
+            call,
+            meta: target_meta,
+            index: target_idx,
+            // Postings and graph rows of a partitioned family are rooted at the
+            // parent physical table, so every leaf build shares that key space.
+            hnsw_target: is_hnsw.then_some(HnswBuildTarget {
+              phys_table_id: table_meta.phys_table_id,
+            }),
+            gin_cfg: EmbedGinCfg {
+              phys_table_id: table_meta.phys_table_id,
+              index_id,
+              tokenizer: (is_gin && gin_registrable).then_some(gin_cfg),
+              expression: gin_expression,
+              org_id: auth.tenant_id.get(),
+              db_id: auth.db_id.get(),
+              registrable: is_gin && gin_registrable,
+              col_id: gin_col_id,
+              now_ms: gin_now_ms,
+              owner: Some(auth.principal_id.get()),
+            },
+            is_gin,
+          })
         })
         .await?;
         engine.record_index_backfill_storage_usage(auth, report.commit_ts, report.backfilled_byte);
@@ -291,39 +293,42 @@ pub(super) async fn run_index_exec<B: KvStore + Clone + 'static>(
     return Ok(());
   }
 
-  let report = build_one(BuildReq {
-    engine,
-    auth,
-    executor: executor.as_ref(),
-    gin_alloc: gin_alloc.as_ref(),
-    call,
-    meta: table_meta,
-    index: new_index.clone(),
-    hnsw_target: is_hnsw.then_some(HnswBuildTarget {
-      phys_table_id: table_meta.phys_table_id,
-    }),
-    gin_cfg: EmbedGinCfg {
-      phys_table_id: table_meta.phys_table_id,
-      index_id,
-      tokenizer: (is_gin && gin_registrable).then_some(gin_cfg),
-      expression: gin_expression,
-      org_id: auth.tenant_id.get(),
-      db_id: auth.db_id.get(),
-      registrable: is_gin && gin_registrable,
-      col_id: if is_gin {
-        Some(new_index.key_col_li.first().copied().ok_or_else(|| {
-          pg_error(
-            SQLSTATE_INVALID_OBJECT_DEFINITION,
-            "GIN index requires at least one key column",
-          )
-        })?)
-      } else {
-        None
+  let gin_col_id = if is_gin {
+    Some(new_index.key_col_li.first().copied().ok_or_else(|| {
+      pg_error(
+        SQLSTATE_INVALID_OBJECT_DEFINITION,
+        "GIN index requires at least one key column",
+      )
+    })?)
+  } else {
+    None
+  };
+  let report = cold_pin(|| {
+    build_one(BuildReq {
+      engine,
+      auth,
+      executor: executor.as_ref(),
+      gin_alloc: gin_alloc.as_ref(),
+      call,
+      meta: table_meta,
+      index: new_index.clone(),
+      hnsw_target: is_hnsw.then_some(HnswBuildTarget {
+        phys_table_id: table_meta.phys_table_id,
+      }),
+      gin_cfg: EmbedGinCfg {
+        phys_table_id: table_meta.phys_table_id,
+        index_id,
+        tokenizer: (is_gin && gin_registrable).then_some(gin_cfg),
+        expression: gin_expression,
+        org_id: auth.tenant_id.get(),
+        db_id: auth.db_id.get(),
+        registrable: is_gin && gin_registrable,
+        col_id: gin_col_id,
+        now_ms: gin_now_ms,
+        owner: Some(auth.principal_id.get()),
       },
-      now_ms: gin_now_ms,
-      owner: Some(auth.principal_id.get()),
-    },
-    is_gin,
+      is_gin,
+    })
   })
   .await?;
   engine.record_index_backfill_storage_usage(auth, report.commit_ts, report.backfilled_byte);
@@ -415,6 +420,7 @@ struct BuildReq<'a, B: KvStore + Clone + 'static, W: LocalWatermarkSource> {
 }
 
 /// Builds one index on one target descriptor.
+#[inline(never)]
 async fn build_one<B: KvStore + Clone + 'static, W: LocalWatermarkSource>(
   req: BuildReq<'_, B, W>,
 ) -> PgResult<anydb_ddl::CreateIndexReport> {
@@ -441,8 +447,8 @@ async fn build_one<B: KvStore + Clone + 'static, W: LocalWatermarkSource>(
     })?;
     let mut host = EmbedGinHost::new(engine, gin_cfg, alloc)
       .map_err(|err| pg_error(err.sqlstate(), err.to_string()))?;
-    executor
-      .create_index_with_gin(
+    cold_pin(|| {
+      executor.create_index_with_gin(
         meta,
         index,
         handle_col(meta),
@@ -455,10 +461,11 @@ async fn build_one<B: KvStore + Clone + 'static, W: LocalWatermarkSource>(
           },
         },
       )
-      .await
+    })
+    .await
   } else if let Some(target) = hnsw_target {
-    executor
-      .create_index_hnsw_observed(
+    cold_pin(|| {
+      executor.create_index_hnsw_observed(
         meta,
         index,
         SafePointReq {
@@ -467,10 +474,11 @@ async fn build_one<B: KvStore + Clone + 'static, W: LocalWatermarkSource>(
         },
         &usage_log,
       )
-      .await
+    })
+    .await
   } else {
-    executor
-      .create_index(
+    cold_pin(|| {
+      executor.create_index(
         meta,
         index,
         handle_col(meta),
@@ -480,7 +488,8 @@ async fn build_one<B: KvStore + Clone + 'static, W: LocalWatermarkSource>(
           req: call,
         },
       )
-      .await
+    })
+    .await
   };
   let usage_li = usage_log.borrow_mut().split_off(0);
   let report = match build {

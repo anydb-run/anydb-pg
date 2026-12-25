@@ -500,8 +500,9 @@ pub(super) async fn exec_create_index<B: KvStore + Clone + 'static>(
     vec![table_meta.clone()]
   };
   let fallback_abort = AbortSource::new();
-  let abort = temp_owner
-    .and_then(|pid| engine.session_cancel_token(pid))
+  let abort = bridge
+    .map(|ctx| ctx.abort.clone())
+    .or_else(|| temp_owner.and_then(|pid| engine.session_cancel_token(pid)))
     .unwrap_or_else(|| fallback_abort.token());
   if explicit_txn {
     run_index_in_txn(TxnIndexBuildReq {

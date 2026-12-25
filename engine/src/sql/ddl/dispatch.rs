@@ -40,8 +40,27 @@ use super::{
 };
 use crate::{
   engine::{ObjAclKind, ObjAclTarget, OrgId, RoleId, TableAclGrant, TableAclUpdate},
-  sql::plane::IndexOverlayHandle,
+  sql::{diag::store_error_diag, plane::IndexOverlayHandle},
 };
+
+/// Pre-DDL table descriptor snapshot used to detect same-transaction bumps
+/// without masking concurrent index or physical-storage changes.
+struct PlannedTableSnapshot {
+  table_id: TableId,
+  table_version: u64,
+  phys_table_id: i64,
+  index_li: Vec<IndexMeta>,
+}
+
+/// Target fence action collected after an in-transaction DDL commits.
+enum FenceReset {
+  Drop(TableId),
+  Refresh {
+    meta: Box<TableMeta>,
+    planned_version: u64,
+    non_index: bool,
+  },
+}
 
 /// Optional execution bridge and transaction-private index overlay forwarded into DDL.
 pub(crate) type DdlExecScope<'a, 'b, B> =
@@ -173,7 +192,7 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
     let fence_txn = txn.clone();
     // Descriptor versions this transaction planned against, captured before the
     // DDL mutates them, so same-transaction fences can be refreshed afterwards.
-    let version_snapshot_li: Vec<(TableId, u64)> = engine
+    let version_snapshot_li: Vec<PlannedTableSnapshot> = engine
       .catalog
       .dir
       .borrow()
@@ -181,7 +200,12 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
         OrgId::new(auth.tenant_id.get()),
         DatabaseId::new(auth.db_id.get()),
       )
-      .map(|(_, embed)| (embed.meta.table_id, embed.meta.table_version))
+      .map(|(_, embed)| PlannedTableSnapshot {
+        table_id: embed.meta.table_id,
+        table_version: embed.meta.table_version,
+        phys_table_id: embed.meta.phys_table_id,
+        index_li: embed.meta.index_li.clone(),
+      })
       .collect();
     let tag = match parsed.stmt(stmt_id) {
       Stmt::Create(create) => match &create.object {
@@ -678,31 +702,56 @@ pub(crate) async fn try_exec_ddl<B: KvStore + Clone + 'static>(
       let in_txn_li: Vec<TableId> = index_overlay
         .map(|overlay| overlay.borrow().staged_table_ids())
         .unwrap_or_default();
-      let fence_reset_li: Vec<(TableId, Option<TableMeta>)> = {
+      let fence_reset_li: Vec<FenceReset> = {
         let dir = engine.catalog.dir.borrow();
         version_snapshot_li
           .into_iter()
-          .filter(|(table_id, _)| !in_txn_li.contains(table_id))
-          .filter_map(|(table_id, planned_version)| {
+          .filter(|snap| !in_txn_li.contains(&snap.table_id))
+          .filter_map(|snap| {
             match dir.table_by_id(
               OrgId::new(auth.tenant_id.get()),
               DatabaseId::new(auth.db_id.get()),
-              table_id,
+              snap.table_id,
             ) {
-              Some(embed) if embed.meta.table_version != planned_version => {
-                Some((table_id, Some(embed.meta.clone())))
+              Some(embed) if embed.meta.table_version != snap.table_version => {
+                let non_index = embed.meta.phys_table_id == snap.phys_table_id
+                  && embed.meta.index_li == snap.index_li;
+                Some(FenceReset::Refresh {
+                  meta: Box::new(embed.meta.clone()),
+                  planned_version: snap.table_version,
+                  non_index,
+                })
               }
               Some(_) => None,
-              None => Some((table_id, None)),
+              None => Some(FenceReset::Drop(snap.table_id)),
             }
           })
           .collect()
       };
       let mut guard = txn_rc.lock().await;
-      for (table_id, meta) in fence_reset_li {
-        guard.clear_schema_fence(table_id);
-        if let Some(meta) = meta {
-          guard.set_schema_fence(SchemaFence::from_meta(&meta));
+      for action in fence_reset_li {
+        match action {
+          FenceReset::Refresh {
+            meta,
+            planned_version,
+            non_index: true,
+          } => {
+            guard
+              .refresh_non_index_ddl_fence(planned_version, SchemaFence::from_meta(&meta))
+              .await
+              .map_err(store_error_diag)?;
+          }
+          FenceReset::Refresh {
+            meta,
+            non_index: false,
+            ..
+          } => {
+            guard.clear_schema_fence(meta.table_id);
+            guard.set_schema_fence(SchemaFence::from_meta(&meta));
+          }
+          FenceReset::Drop(table_id) => {
+            guard.clear_schema_fence(table_id);
+          }
         }
       }
     }

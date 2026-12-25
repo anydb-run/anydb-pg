@@ -12,14 +12,15 @@ use anydb_catalog::{AUTOID_KIND_TXID, CatalogInvalidation, TableLockScope};
 use anydb_cdc::{CdcChange, InvalidationKey, WatchEvent, WatchPayload};
 use anydb_rel_sys::PrincipalRow;
 use anydb_spi_kv::KvStore;
-use anydb_spi_rel::{RelRow, SpiRowCodec, StaticTable};
+use anydb_spi_rel::{RelKey, RelRow, SpiRowCodec, StaticTable};
 use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{EngineId, RowCodec, RowScratch};
+use ihash::HashMap;
 
 use super::{DEFAULT_SCHEMA_ID, EngineCtx};
 
 /// One user whose primary row changed in the ordered org CDC stream.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct UserRevoke {
   /// Org owning the user record.
   pub org_id: OrgId,
@@ -27,55 +28,29 @@ pub struct UserRevoke {
   pub user_id: UserId,
 }
 
-/// Projects the user primary row changes of one committed CDC batch.
-///
-/// Only `parse_user_key` matches primary user rows, so user-name index rows
-/// keep their r7e40 org-cache classification and never trigger session kills.
-/// A created or re-enabled user keeps its live sessions; only a disabled or
-/// deleted user row revokes them. A corrupt row stays on the revoking side.
-fn parse_principal_row_key(key: &[u8]) -> Option<(OrgId, UserId)> {
-  // Colocated row key layout: b's' || u8(8) || u64_be(tenant_id) || u64_be(table_id) || b'r' || ...
-  if key.len() < 19 || key[0] != b's' || key[1] != 8 {
-    return None;
-  }
-  let tenant_raw: [u8; 8] = key[2..10].try_into().ok()?;
-  let table_raw: [u8; 8] = key[10..18].try_into().ok()?;
-  let table_id = TableId::new(u64::from_be_bytes(table_raw));
-  if table_id.get() != sys_table_id::PRINCIPAL.get() || key[18] != b'r' {
-    return None;
-  }
-  let org_id = OrgId::new(u64::from_be_bytes(tenant_raw));
-  let tail = &key[19..];
-  if tail.len() >= 9 && tail[0] == 0x16 {
-    // OrdKey tagged integer handle if encoded with ordkey::u64
-    let mut bytes = [0u8; 8];
-    bytes.copy_from_slice(&tail[1..9]);
-    return Some((org_id, UserId::new(u64::from_be_bytes(bytes))));
-  }
-  if tail.len() >= 8 {
-    let bytes: [u8; 8] = tail[tail.len() - 8..].try_into().ok()?;
-    return Some((
-      org_id,
-      UserId::new(u64::from_be_bytes(bytes) ^ (1u64 << 63)),
-    ));
-  }
-  None
-}
-
 fn decode_principal_revokes(raw: &[u8]) -> bool {
   let mut scratch = RowScratch::new();
-  let Ok(decoded) = SpiRowCodec.decode_row(PrincipalRow::SCHEMA.col_li, raw, &[], &mut scratch)
-  else {
-    return true;
-  };
-  PrincipalRow::decode(&decoded).map_or(true, |row| row.disabled || row.frozen)
+  match SpiRowCodec.decode_row(PrincipalRow::SCHEMA.col_li, raw, &[], &mut scratch) {
+    Ok(decoded) => match PrincipalRow::decode(&decoded) {
+      Ok(row) => row.disabled || row.frozen,
+      Err(err) => {
+        log::warn!("anydb: corrupt principal CDC payload, revoking fail-closed: {err}");
+        true
+      }
+    },
+    Err(err) => {
+      log::warn!("anydb: unreadable principal CDC row, revoking fail-closed: {err}");
+      true
+    }
+  }
 }
 
 #[must_use]
 pub(crate) fn user_revoke_li(change_li: &[CdcChange]) -> Vec<(UserRevoke, Tso)> {
   let mut out: Vec<(UserRevoke, Tso)> = Vec::new();
+  let mut seen_idx: HashMap<UserRevoke, usize> = HashMap::default();
   for change in change_li {
-    if let Some((org_id, user_id)) = parse_principal_row_key(&change.key) {
+    if let Some((org_id, user_id)) = RuntimeInvalidation::parse_principal_row_key(&change.key) {
       let revokes = match change.value() {
         None => true,
         Some(raw) => decode_principal_revokes(raw),
@@ -84,9 +59,11 @@ pub(crate) fn user_revoke_li(change_li: &[CdcChange]) -> Vec<(UserRevoke, Tso)> 
         continue;
       }
       let revoke = UserRevoke { org_id, user_id };
-      match out.iter_mut().find(|(seen, _)| *seen == revoke) {
-        Some((_, ts)) => *ts = (*ts).max(change.commit_ts),
-        None => out.push((revoke, change.commit_ts)),
+      if let Some(&idx) = seen_idx.get(&revoke) {
+        out[idx].1 = out[idx].1.max(change.commit_ts);
+      } else {
+        seen_idx.insert(revoke, out.len());
+        out.push((revoke, change.commit_ts));
       }
     }
   }
@@ -106,7 +83,33 @@ pub struct RuntimeInvalidation {
   pub user_revoke: Option<UserRevoke>,
 }
 
+pub(crate) type ColocatedRowKey<'a> = (OrgId, TableId, &'a [u8]);
+
 impl RuntimeInvalidation {
+  /// Parses `(org_id, table_id, handle)` from a colocated control-plane row key.
+  pub(crate) fn parse_colocated_row_key(key: &[u8]) -> Option<ColocatedRowKey<'_>> {
+    if key.len() < 19 || key[0] != b's' || key[1] != 8 || key[18] != b'r' {
+      return None;
+    }
+    let tenant_raw: [u8; 8] = key.get(2..10)?.try_into().ok()?;
+    let table_raw: [u8; 8] = key.get(10..18)?.try_into().ok()?;
+    Some((
+      OrgId::new(u64::from_be_bytes(tenant_raw)),
+      TableId::new(u64::from_be_bytes(table_raw)),
+      &key[19..],
+    ))
+  }
+
+  /// Parses `(org_id, user_id)` from a `principal` primary row key via `RelKey::decode`.
+  pub(crate) fn parse_principal_row_key(key: &[u8]) -> Option<(OrgId, UserId)> {
+    let (org_id, table_id, handle) = Self::parse_colocated_row_key(key)?;
+    if table_id.get() != sys_table_id::PRINCIPAL.get() {
+      return None;
+    }
+    let pk = <PrincipalRow as RelRow>::Key::decode(handle).ok()?;
+    Some((org_id, UserId::new(pk.principal_id)))
+  }
+
   /// Builds one invalidation from a compact key and its safe watermark.
   #[inline]
   pub const fn from_key(key: InvalidationKey, commit_ts: Tso) -> Self {

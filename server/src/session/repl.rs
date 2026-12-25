@@ -1,6 +1,6 @@
 //! repl portion of the active session state machine.
 
-use core::{future::poll_fn, task::Poll};
+use core::{future::poll_fn, mem::take, task::Poll};
 
 use super::*;
 
@@ -149,8 +149,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     loop {
       // Inbound phase: consume at most `REPL_FAIR_QUOTA` ready frames per turn
       // so continuous subscriber feedback cannot starve outbound `CopyData`.
-      let mut inbound_ready =
-        core::mem::take(&mut force_inbound) || self.conn.stream.has_buffered_input();
+      let mut inbound_ready = take(&mut force_inbound) || self.conn.stream.has_buffered_input();
       if !inbound_ready {
         let mut wait_fut = pin!(self.conn.wait_readable());
         if let Some(res) = poll_fn(|cx| match wait_fut.as_mut().poll(cx) {
