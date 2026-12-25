@@ -44,6 +44,7 @@ use crate::{
   encode,
   error::{Error, Result},
   guc,
+  hot::HotTenantTracker,
   idle::PgIdleSession,
   idle_pool::IdlePoolGroup,
   listener::Listener,
@@ -187,6 +188,8 @@ pub struct Server<S, R, A, H> {
   id_pid: Rc<RefCell<HashMap<u64, u32>>>,
   /// Live connection counters published to the daemon.
   stat: CoreStat,
+  /// Constant-memory HeavyKeeper hot-tenant telemetry of this core.
+  hot: HotTenantTracker,
   /// Set when the core enters graceful shutdown.
   shutting_down: Rc<Cell<bool>>,
   /// Node-level cluster listener builder.
@@ -234,6 +237,7 @@ where
       guard_map: Rc::new(RefCell::new(HashMap::default())),
       id_pid: Rc::new(RefCell::new(HashMap::default())),
       stat: CoreStat::new(),
+      hot: HotTenantTracker::default(),
       shutting_down: Rc::new(Cell::new(false)),
       cluster,
       marker: PhantomData,
@@ -313,6 +317,39 @@ where
   #[inline]
   pub fn stat(&self) -> CoreStat {
     self.stat.clone()
+  }
+
+  /// Clones the per-core HeavyKeeper hot-tenant tracker handle.
+  #[inline]
+  #[must_use]
+  pub fn hot_tracker(&self) -> HotTenantTracker {
+    self.hot.clone()
+  }
+
+  /// Tracked hot tenants of this core sorted descending by estimated query count.
+  #[must_use]
+  pub fn hot_tenants(&self) -> Vec<(String, u32)> {
+    self.hot.top_tenants()
+  }
+
+  /// Current HeavyKeeper query frequency estimate for `tenant_id` on this core.
+  #[inline]
+  #[must_use]
+  pub fn hot_tenant_estimate(&self, tenant_id: u64) -> u32 {
+    self.hot.estimate_tenant(tenant_id)
+  }
+
+  /// Halves all per-core HeavyKeeper hot-tenant counters using portable SIMD decay.
+  #[inline]
+  pub fn decay_hot_tenants(&self) {
+    self.hot.decay();
+  }
+
+  /// Fixed memory footprint of the per-core HeavyKeeper bucket and heap storage.
+  #[inline]
+  #[must_use]
+  pub fn hot_tracker_memory_bytes(&self) -> usize {
+    self.hot.memory_bytes()
   }
 
   /// Serves accepted connections until shutdown.

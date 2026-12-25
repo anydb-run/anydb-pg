@@ -605,3 +605,37 @@ async fn parameter_status_reports_live_session_values() {
   };
   hio::join(server, client).await;
 }
+
+#[hio::test]
+async fn server_tracks_hot_tenants_across_live_queries() {
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let auth = MockAuth::new();
+  let org_tenant_id = auth.org.tenant_id.get();
+  let server = Server::new(config.clone(), auth, None, NoHook).expect("server");
+  let tracker = server.hot_tracker();
+  let initial_bytes = server.hot_tracker_memory_bytes();
+  assert!(initial_bytes > 0);
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+    for _ in 0..5 {
+      client.query("SELECT 1").await.expect("query");
+      let _ = client.until_ready().await.expect("ready");
+    }
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+  };
+  hio::join(server, client).await;
+
+  assert_eq!(tracker.memory_bytes(), initial_bytes);
+  let top = tracker.top_tenants();
+  assert_eq!(top.len(), 1);
+  assert_eq!(top[0].0, ORG);
+  assert_eq!(top[0].1, 5);
+  assert_eq!(tracker.estimate_tenant(org_tenant_id), 5);
+}

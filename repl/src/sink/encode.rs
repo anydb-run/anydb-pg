@@ -31,7 +31,9 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       return Ok(None);
     }
     if batch.engine != Self::ENGINE {
-      return Err(Error::Protocol("logical batch belongs to another engine".into()));
+      return Err(Error::Protocol(
+        "logical batch belongs to another engine".into(),
+      ));
     }
     let resolved_ts = hlc_to_tso(batch.resolved_ts.get())
       .map_err(|err| Error::Protocol(err.to_string()))?

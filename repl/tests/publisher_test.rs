@@ -745,3 +745,71 @@ fn relation_sent_sieve_retains_hot_table_across_eviction() {
     "cold evicted relation must re-announce its descriptor on reuse"
   );
 }
+
+#[test]
+fn publication_filter_skips_unpublished_oids_via_vacuum_filter() {
+  use anydb_base::TableId;
+
+  let runtime = MockRuntime::new().expect("runtime");
+  let backend = MockBackend::new();
+  let base = table_meta();
+  let mut published_oid_li = Vec::new();
+  let mut event_li = Vec::new();
+
+  for offset in 0_i64..48 {
+    let mut meta = base.clone();
+    let phys = 8_000 + offset;
+    let oid = 30_000 + u32::try_from(offset).expect("oid");
+    meta.phys_table_id = phys;
+    meta.table_id = TableId::new(u64::try_from(offset + 100).expect("tid"));
+    meta.pg_oid = oid;
+    meta.name = format!("pub_t_{offset}").into();
+    backend.insert_table(meta);
+    if offset < 32 {
+      published_oid_li.push(oid);
+    }
+    let key = row_key(phys);
+    let value = row_value(&key, &[(ColId::new(1), OwnedDatum::Int8(offset))]);
+    event_li.push(cdc_event(
+      200 + u64::try_from(offset).expect("ts"),
+      199,
+      ChangeOp::Put,
+      key,
+      Some(value),
+      None,
+    ));
+  }
+
+  backend.push_batch(ChangeBatch {
+    event_li,
+    meta_li: Vec::new(),
+    resolved_ts: 300,
+  });
+
+  let slot = owned_slot("slot_vf_pub");
+  backend.seed_slot(&slot);
+  let mut setup = stream_setup();
+  setup.publication_oid_li = Some(published_oid_li);
+  let mut stream = PgReplStream::new(backend, config(), slot, setup);
+  let raw_li = collect_message(&runtime, &mut stream);
+  let message_li = message_li(&raw_li);
+
+  let rel_oid_li: Vec<u32> = message_li
+    .iter()
+    .filter_map(|msg| match msg {
+      PgOutputMsg::Relation { rel_id, .. } => Some(*rel_id),
+      _ => None,
+    })
+    .collect();
+  assert_eq!(rel_oid_li.len(), 32);
+  assert!(
+    rel_oid_li
+      .iter()
+      .all(|&oid| (30_000..30_032).contains(&oid))
+  );
+  let insert_cnt = message_li
+    .iter()
+    .filter(|msg| matches!(msg, PgOutputMsg::Insert { .. }))
+    .count();
+  assert_eq!(insert_cnt, 32);
+}

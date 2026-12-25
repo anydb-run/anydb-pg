@@ -37,7 +37,7 @@ mod relation;
 mod row;
 
 use lease::SlotLeaseGuard;
-use relation::CachedRelation;
+use relation::{CachedRelation, PublishedOidFilter};
 
 /// Upper bound of every per-stream descriptor cache.
 pub(super) const CACHE_LIMIT: usize = 4096;
@@ -194,7 +194,7 @@ pub struct PgReplSink<B: ReplBackend + 'static> {
   service_id: String,
   version: PgOutputVersion,
   origin: Origin,
-  publication_oid_li: Option<Vec<u32>>,
+  publication_filter: Option<PublishedOidFilter>,
   relation_map: Option<WSieve<i64, Rc<CachedRelation>>>,
   relation_sent: Option<WSieve<i64, ()>>,
   schema_map: Option<WSieve<u64, String>>,
@@ -244,7 +244,10 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
       service_id,
       version: setup.version,
       origin: setup.origin,
-      publication_oid_li: setup.publication_oid_li,
+      publication_filter: setup
+        .publication_oid_li
+        .as_deref()
+        .map(PublishedOidFilter::new),
       relation_map: WSieve::try_new(CACHE_LIMIT, RELATION_CACHE_BYTE_LIMIT).ok(),
       relation_sent: WSieve::try_new(CACHE_LIMIT, RELATION_SENT_BYTE_LIMIT).ok(),
       schema_map: WSieve::try_new(CACHE_LIMIT, SCHEMA_CACHE_BYTE_LIMIT).ok(),

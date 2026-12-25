@@ -39,6 +39,7 @@ use crate::{
   encode,
   error::{Error, Result},
   guc::{self, GUC_OFF, GUC_ON, GucCmd, ON_CONFLICT_DEFER_AUTOID},
+  hot::HotTenantTracker,
   idle::PgIdleSession,
   query::{self, PrepTable},
   timeout::{self, TimeoutState},
@@ -107,6 +108,8 @@ pub struct ActiveSession<S: SqlSessionSpi, R: ReplHandlerSpi> {
   driver_abort: AbortToken,
   /// Budget frozen when the current `COPY FROM STDIN` started.
   copy_budget: Option<TimeoutBudget>,
+  /// Optional per-core HeavyKeeper hot-tenant tracker.
+  hot: Option<HotTenantTracker>,
   /// Reusable scratch buffer holding the current inbound frame payload.
   read_buf: Vec<u8>,
 }
@@ -200,6 +203,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       prep,
       pending_parse,
       driver_abort,
+      hot,
     } = seed;
     let ceiling = identity_ceiling(auth.timeout_ceiling_ms);
     let timeout = TimeoutState::resolve(
@@ -235,6 +239,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       resumed,
       driver_abort,
       copy_budget: None,
+      hot,
       read_buf: Vec::new(),
     }
   }
@@ -272,6 +277,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       prep: PrepTable::default(),
       pending_parse: HashSet::default(),
       driver_abort: AbortSource::new().token(),
+      hot: None,
     }))
   }
 

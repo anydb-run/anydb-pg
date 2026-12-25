@@ -1,7 +1,8 @@
 //! `pgoutput` decoding state machine shared by the live subscriber and tests.
 
 use anydb_pg_proto::{DynamicOidMap, OldTuple, PgOutputMsg, PgOutputVersion, TupleData};
-use ihash::{HashMap, HashMapExt};
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt, hash64};
+use vacuum_filter::Vf16;
 
 use crate::{
   error::{Error, Result},
@@ -13,10 +14,105 @@ use crate::{
   },
 };
 
+fn build_vf16_from_hashes(hashes: impl Iterator<Item = u64> + Clone) -> Vf16 {
+  let count = hashes.clone().count();
+  let mut cap = count.max(16);
+  loop {
+    let mut filter = Vf16::with_capacity(cap);
+    let mut ok = true;
+    for h in hashes.clone() {
+      if filter.insert_hash(h).is_err() {
+        ok = false;
+        break;
+      }
+    }
+    if ok {
+      return filter;
+    }
+    cap = cap.saturating_mul(2).max(32);
+  }
+}
+
+fn rel_name_hash(nspname: &str, relname: &str) -> u64 {
+  let mut buf = Vec::with_capacity(nspname.len() + 1 + relname.len());
+  buf.extend_from_slice(nspname.as_bytes());
+  buf.push(b'.');
+  buf.extend_from_slice(relname.as_bytes());
+  hash64(&buf)
+}
+
+struct InboundRelFilter {
+  subscribed_vf: Vf16,
+  subscribed_exact: HashSet<String>,
+  skipped_rel_vf: Vf16,
+  skipped_exact: HashSet<u32>,
+}
+
+impl InboundRelFilter {
+  fn new(table_li: &[&str]) -> Self {
+    let mut subscribed_exact = HashSet::with_capacity(table_li.len());
+    for &name in table_li {
+      subscribed_exact.insert(name.to_owned());
+    }
+    let subscribed_vf =
+      build_vf16_from_hashes(subscribed_exact.iter().map(|name| hash64(name.as_bytes())));
+    Self {
+      subscribed_vf,
+      subscribed_exact,
+      skipped_rel_vf: Vf16::with_capacity(16),
+      skipped_exact: HashSet::new(),
+    }
+  }
+
+  fn matches_relation(&self, nspname: &str, relname: &str) -> bool {
+    let hash = rel_name_hash(nspname, relname);
+    if !self.subscribed_vf.contains_hash(hash) {
+      return false;
+    }
+    let full = format!("{nspname}.{relname}");
+    self.subscribed_exact.contains(full.as_str())
+  }
+
+  fn mark_skipped(&mut self, rel_id: u32) {
+    if !self.skipped_exact.insert(rel_id) {
+      return;
+    }
+    let hash = hash64(&rel_id.to_le_bytes());
+    if self.skipped_rel_vf.insert_hash(hash).is_err() {
+      self.skipped_rel_vf = build_vf16_from_hashes(
+        self
+          .skipped_exact
+          .iter()
+          .map(|id| hash64(&id.to_le_bytes())),
+      );
+    }
+  }
+
+  fn unmark_skipped(&mut self, rel_id: u32) {
+    if self.skipped_exact.remove(&rel_id) {
+      self.skipped_rel_vf = build_vf16_from_hashes(
+        self
+          .skipped_exact
+          .iter()
+          .map(|id| hash64(&id.to_le_bytes())),
+      );
+    }
+  }
+
+  #[inline]
+  fn is_skipped(&self, rel_id: u32) -> bool {
+    self
+      .skipped_rel_vf
+      .contains_hash(hash64(&rel_id.to_le_bytes()))
+      && self.skipped_exact.contains(&rel_id)
+  }
+}
+
 /// Decoding state shared by a live subscriber and its unit tests.
 pub struct InboundState {
   version: PgOutputVersion,
   relation_map: HashMap<u32, InboundRelation>,
+  rel_filter: Option<InboundRelFilter>,
   pub(crate) oid_map: DynamicOidMap,
   applied_lsn: u64,
   /// Xid of the open streamed transaction; survives segment boundaries.
@@ -33,6 +129,7 @@ impl InboundState {
     Self {
       version,
       relation_map: HashMap::new(),
+      rel_filter: None,
       oid_map: DynamicOidMap::new(),
       applied_lsn: 0,
       active_stream_xid: None,
@@ -74,6 +171,28 @@ impl InboundState {
     let mut state = Self::new(version);
     state.applied_lsn = lsn;
     state
+  }
+
+  /// Creates decoding state filtering row events to `schema.table` entries in `table_li`.
+  #[must_use]
+  pub fn with_subscribed_tables(version: PgOutputVersion, table_li: &[&str]) -> Self {
+    let mut state = Self::new(version);
+    state.set_subscribed_tables(table_li);
+    state
+  }
+
+  /// Replaces the subscriber relation filter used to skip unsubscribed tables.
+  pub fn set_subscribed_tables(&mut self, table_li: &[&str]) {
+    self.rel_filter = Some(InboundRelFilter::new(table_li));
+  }
+
+  /// Whether `rel_id` was filtered out at `Relation` registration time.
+  #[inline]
+  fn is_skipped_rel(&self, rel_id: u32) -> bool {
+    self
+      .rel_filter
+      .as_ref()
+      .is_some_and(|filter| filter.is_skipped(rel_id))
   }
 
   /// Clears the open streaming transaction and segment state at stream end.
@@ -152,11 +271,22 @@ impl InboundState {
         col_li,
         ..
       } => {
+        if let Some(filter) = self.rel_filter.as_mut() {
+          if !filter.matches_relation(nspname, relname) {
+            filter.mark_skipped(rel_id);
+            self.relation_map.remove(&rel_id);
+            return Ok(());
+          }
+          filter.unmark_skipped(rel_id);
+        }
         let relation = self.build_relation(rel_id, nspname, relname, replica_identity, &col_li);
         self.relation_map.insert(rel_id, relation.clone());
         sink.relation(&relation).await?;
       }
       PgOutputMsg::Insert { rel_id, tuple, .. } => {
+        if self.is_skipped_rel(rel_id) {
+          return Ok(());
+        }
         let relation = self.require_relation(rel_id)?;
         check_width(relation, &tuple)?;
         let row = row_from_tuple(&tuple)?;
@@ -165,6 +295,9 @@ impl InboundState {
       PgOutputMsg::Update {
         rel_id, old, tuple, ..
       } => {
+        if self.is_skipped_rel(rel_id) {
+          return Ok(());
+        }
         let relation = self.require_relation(rel_id)?;
         check_width(relation, &tuple)?;
         // Validate the replica identity for every update, including updates
@@ -198,6 +331,9 @@ impl InboundState {
         sink.update(relation, old_row.as_ref(), &row).await?;
       }
       PgOutputMsg::Delete { rel_id, old, .. } => {
+        if self.is_skipped_rel(rel_id) {
+          return Ok(());
+        }
         let relation = self.require_relation(rel_id)?;
         let tuple = old_tuple(&old);
         check_old_width(relation, tuple)?;
@@ -206,7 +342,17 @@ impl InboundState {
         sink.delete(relation, &key).await?;
       }
       PgOutputMsg::Truncate { rel_id_li, opt, .. } => {
-        sink.truncate(&rel_id_li, opt).await?;
+        if self.rel_filter.is_some() {
+          let kept: Vec<u32> = rel_id_li
+            .into_iter()
+            .filter(|rel_id| !self.is_skipped_rel(*rel_id))
+            .collect();
+          if !kept.is_empty() {
+            sink.truncate(&kept, opt).await?;
+          }
+        } else {
+          sink.truncate(&rel_id_li, opt).await?;
+        }
       }
       PgOutputMsg::StreamStart { xid, first_seg } => {
         if self.in_segment {

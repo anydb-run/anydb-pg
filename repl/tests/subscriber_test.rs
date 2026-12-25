@@ -3,7 +3,7 @@
 use core::str::FromStr;
 
 use anydb_pg_net::Error as NetError;
-use anydb_pg_proto::{PgOutputMsg, PgOutputVersion, ReplMsg, TupleData, TupleValue};
+use anydb_pg_proto::{OldTuple, PgOutputMsg, PgOutputVersion, ReplMsg, TupleData, TupleValue};
 use anydb_pg_repl::{
   Error, InboundRelation, InboundRow, InboundSink, InboundState, Result, SslMode, SubscriberCfg,
   standby_status,
@@ -490,5 +490,193 @@ fn interleaved_begin_inside_open_stream_is_rejected() {
     assert_eq!(sink.begin_cnt, 1);
     assert_eq!(sink.abort_cnt, 0);
     assert_eq!(state.applied_lsn(), 5);
+  });
+}
+
+#[derive(Default)]
+struct FilterProbeSink {
+  relation_li: Vec<String>,
+  insert_cnt: u32,
+  update_cnt: u32,
+  delete_cnt: u32,
+  truncate_li: Vec<Vec<u32>>,
+}
+
+impl InboundSink for FilterProbeSink {
+  async fn begin(&mut self, _txn_source: u64) -> Result<()> {
+    Ok(())
+  }
+
+  async fn commit(&mut self, _end_lsn: u64) -> Result<()> {
+    Ok(())
+  }
+
+  async fn abort(&mut self) -> Result<()> {
+    Ok(())
+  }
+
+  async fn relation(&mut self, relation: &InboundRelation) -> Result<()> {
+    self
+      .relation_li
+      .push(format!("{}.{}", relation.nspname, relation.relname));
+    Ok(())
+  }
+
+  async fn insert(&mut self, _relation: &InboundRelation, _row: &InboundRow) -> Result<()> {
+    self.insert_cnt += 1;
+    Ok(())
+  }
+
+  async fn update(
+    &mut self,
+    _relation: &InboundRelation,
+    _old: Option<&InboundRow>,
+    _row: &InboundRow,
+  ) -> Result<()> {
+    self.update_cnt += 1;
+    Ok(())
+  }
+
+  async fn delete(&mut self, _relation: &InboundRelation, _key: &InboundRow) -> Result<()> {
+    self.delete_cnt += 1;
+    Ok(())
+  }
+
+  async fn truncate(&mut self, rel_id_li: &[u32], _option: u8) -> Result<()> {
+    self.truncate_li.push(rel_id_li.to_vec());
+    Ok(())
+  }
+
+  async fn read_row(
+    &mut self,
+    _relation: &InboundRelation,
+    _key: &InboundRow,
+  ) -> Result<Option<InboundRow>> {
+    Ok(None)
+  }
+
+  async fn set_session_replication_role(&mut self, _replica: bool) -> Result<()> {
+    Ok(())
+  }
+}
+
+#[test]
+fn vacuum_filter_skips_unsubscribed_tables_before_decode() {
+  let runtime = MockRuntime::new().expect("runtime");
+  runtime.block_on(async {
+    let mut state = InboundState::with_subscribed_tables(PgOutputVersion::V4, &["public.keep_t"]);
+    let mut sink = FilterProbeSink::default();
+
+    let key_col = vec![anydb_pg_proto::PgOutputColumn {
+      flag: anydb_pg_proto::COLUMN_FLAG_PART_OF_KEY,
+      name: "id",
+      data_type: 20,
+      type_modifier: -1,
+    }];
+    state
+      .apply(
+        &encode(&PgOutputMsg::Relation {
+          stream_xid: None,
+          rel_id: 10,
+          nspname: "public",
+          relname: "drop_t",
+          replica_identity: b'd',
+          col_li: key_col.clone(),
+        }),
+        &mut sink,
+      )
+      .await
+      .expect("drop relation");
+    state
+      .apply(
+        &encode(&PgOutputMsg::Relation {
+          stream_xid: None,
+          rel_id: 20,
+          nspname: "public",
+          relname: "keep_t",
+          replica_identity: b'd',
+          col_li: key_col,
+        }),
+        &mut sink,
+      )
+      .await
+      .expect("keep relation");
+
+    assert!(state.relation(10).is_none());
+    assert!(state.relation(20).is_some());
+
+    // Events targeting filtered `drop_t` (rel_id 10) must fast-skip without decoding or invoking sink.
+    state
+      .apply(
+        &encode(&PgOutputMsg::Insert {
+          stream_xid: None,
+          rel_id: 10,
+          tuple: TupleData {
+            col_li: vec![TupleValue::Text(b"999")],
+          },
+        }),
+        &mut sink,
+      )
+      .await
+      .expect("skip insert");
+    state
+      .apply(
+        &encode(&PgOutputMsg::Update {
+          stream_xid: None,
+          rel_id: 10,
+          old: None,
+          tuple: TupleData {
+            col_li: vec![TupleValue::Text(b"999")],
+          },
+        }),
+        &mut sink,
+      )
+      .await
+      .expect("skip update");
+    state
+      .apply(
+        &encode(&PgOutputMsg::Delete {
+          stream_xid: None,
+          rel_id: 10,
+          old: OldTuple::Key(TupleData {
+            col_li: vec![TupleValue::Text(b"999")],
+          }),
+        }),
+        &mut sink,
+      )
+      .await
+      .expect("skip delete");
+
+    // Events targeting subscribed `keep_t` (rel_id 20) still flow through.
+    state
+      .apply(
+        &encode(&PgOutputMsg::Insert {
+          stream_xid: None,
+          rel_id: 20,
+          tuple: TupleData {
+            col_li: vec![TupleValue::Text(b"42")],
+          },
+        }),
+        &mut sink,
+      )
+      .await
+      .expect("apply keep insert");
+    state
+      .apply(
+        &encode(&PgOutputMsg::Truncate {
+          stream_xid: None,
+          opt: 0,
+          rel_id_li: vec![10, 20],
+        }),
+        &mut sink,
+      )
+      .await
+      .expect("truncate filtered");
+
+    assert_eq!(sink.relation_li, vec![String::from("public.keep_t")]);
+    assert_eq!(sink.insert_cnt, 1);
+    assert_eq!(sink.update_cnt, 0);
+    assert_eq!(sink.delete_cnt, 0);
+    assert_eq!(sink.truncate_li, vec![vec![20]]);
   });
 }

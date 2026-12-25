@@ -94,7 +94,6 @@ dependencies = [
  "anydb_spi_type",
  "anydb_tuple",
  "crc32c_simd",
- "crc32fast",
  "hio",
  "hio_exec",
  "hio_sync",
@@ -619,6 +618,7 @@ dependencies = [
  "pg_bytea",
  "smallvec",
  "thiserror",
+ "vacuum_filter",
  "wsieve",
 ]
 
@@ -642,6 +642,7 @@ dependencies = [
  "anydb_store",
  "anydb_tuple",
  "ctor",
+ "heavy_keeper",
  "hio",
  "hio_buf",
  "hio_cert",
@@ -3333,6 +3334,14 @@ dependencies = [
  "getrandom 0.4.4",
  "js-sys",
  "wasm-bindgen",
+]
+
+[[package]]
+name = "vacuum_filter"
+version = "0.1.1"
+dependencies = [
+ "fearless_simd",
+ "ihash",
 ]
 
 [[package]]

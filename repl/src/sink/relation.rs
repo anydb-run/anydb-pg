@@ -8,12 +8,51 @@ use std::{mem::size_of, rc::Rc};
 
 use anydb_base::{ColId, OidMap, SqlType};
 use anydb_catalog::{ColumnMeta, GeneratedKind, TableMeta};
+use ihash::{HashSet, HashSetExt, hash64};
+use vacuum_filter::Vf16;
 
 use crate::{
   backend::{MetaEvent, in_scope},
   pgoutput,
   sink::{PgReplSink, ReplBackend, Result},
 };
+
+/// Vacuum-filter backed publication OID set with exact fallback verification.
+pub(super) struct PublishedOidFilter {
+  filter: Vf16,
+  exact: HashSet<u32>,
+}
+
+impl PublishedOidFilter {
+  /// Builds an `O(1)` SIMD pre-filter over `oid_li`.
+  pub(super) fn new(oid_li: &[u32]) -> Self {
+    let mut exact = HashSet::with_capacity(oid_li.len());
+    for &oid in oid_li {
+      exact.insert(oid);
+    }
+    let mut cap = exact.len().max(16);
+    loop {
+      let mut filter = Vf16::with_capacity(cap);
+      let mut ok = true;
+      for &oid in &exact {
+        if filter.insert_hash(hash64(&oid.to_le_bytes())).is_err() {
+          ok = false;
+          break;
+        }
+      }
+      if ok {
+        return Self { filter, exact };
+      }
+      cap = cap.saturating_mul(2).max(32);
+    }
+  }
+
+  /// Whether `pg_oid` belongs to the published OID set.
+  #[inline]
+  pub(super) fn contains(&self, pg_oid: u32) -> bool {
+    self.filter.contains_hash(hash64(&pg_oid.to_le_bytes())) && self.exact.contains(&pg_oid)
+  }
+}
 
 /// One cached relation descriptor with its schema and projections.
 #[derive(Debug)]
@@ -178,11 +217,12 @@ impl<B: ReplBackend + 'static> PgReplSink<B> {
   }
 
   /// Whether `pg_oid` belongs to the publication set.
+  #[inline]
   pub(super) fn is_published(&self, pg_oid: u32) -> bool {
     self
-      .publication_oid_li
+      .publication_filter
       .as_ref()
-      .is_none_or(|oid_li| oid_li.contains(&pg_oid))
+      .is_none_or(|filter| filter.contains(pg_oid))
   }
 }
 
