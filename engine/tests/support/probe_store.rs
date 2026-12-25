@@ -666,7 +666,10 @@ impl KvStore for ProbeStore {
     {
       return Err(err);
     }
-    self.inner.get_versioned(key, read_ts, deadline).await
+    let out = self.inner.get_versioned(key, read_ts, deadline).await?;
+    let byte = out.as_ref().map_or(0_u64, |v| v.val.len() as u64);
+    self.metric.record_get_keys(&[key], read_ts, byte);
+    Ok(out)
   }
 
   async fn batch_get(

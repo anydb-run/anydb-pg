@@ -16,21 +16,21 @@ use super::{
 };
 use crate::{engine::OrgId, pl_host::RoutineTrampoline};
 
-/// Outcome of pulling one batch from a [`PortalStream<B>`].
-pub(super) struct StreamPull {
-  pub(super) chunk_li: Vec<DataChunk>,
-  pub(super) suspended: bool,
+/// Options controlling one incremental [`EmbedSqlSession::pull_portal_stream`] batch.
+pub(super) struct PortalPullReq<'a> {
+  pub(super) max_row: u32,
+  pub(super) result_fmt_li: &'a [FormatCode],
+  pub(super) budget: TimeoutBudget,
+  pub(super) abort: &'a AbortToken,
+  pub(super) resume: bool,
 }
 
-impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
-  /// Returns whether a planned fast-exec statement should stream through `pull_portal`.
-  pub(super) fn is_streamable_select(
-    &self,
-    plan: &PlanIr,
-    point_fast: Option<&PointSelectFastPlan>,
-    max_row: u32,
-  ) -> bool {
-    if matches!(
+/// Shared read-only streamability predicate used by both simple and extended portals.
+pub(super) fn is_readonly_select_plan(plan: &PlanIr) -> bool {
+  plan.stmt_kind() == StmtKind::Select
+    && plan.dml_cte_li.is_empty()
+    && plan.sequence_li.is_empty()
+    && !matches!(
       plan.node(plan.root()),
       Some(
         PlanNode::Ddl(_)
@@ -41,8 +41,19 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           | PlanNode::Merge(_)
           | PlanNode::Copy(_)
       )
-    ) || plan_uses_ext(&PlanIr::as_ref(plan))
-    {
+    )
+    && !plan_uses_ext(&PlanIr::as_ref(plan))
+}
+
+impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
+  /// Returns whether a planned fast-exec statement should stream through `pull_portal`.
+  pub(super) fn is_streamable_select(
+    &self,
+    plan: &PlanIr,
+    point_fast: Option<&PointSelectFastPlan>,
+    max_row: u32,
+  ) -> bool {
+    if !is_readonly_select_plan(plan) || self.txn.after_trigger.borrow().has_pending_deferred() {
       return false;
     }
     // Keep zero-txn single-row autocommit PK reads on their dedicated fast
@@ -232,15 +243,44 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     }
   }
 
-  /// Pulls at most one extended-protocol batch from an active [`PortalStream<B>`].
+  /// Returns whether an autocommit transaction has non-storage mutations to commit.
+  pub(super) fn autocommit_txn_dirty(&self) -> bool {
+    !self.txn.notify_buf.is_empty()
+      || !self.txn.gin_pending.borrow().is_empty()
+      || !self.txn.hnsw_pending.borrow().is_empty()
+      || !self.txn.pending_routine_li.is_empty()
+  }
+
+  /// Options controlling one incremental portal pull.
+  pub(super) fn pull_req<'a>(
+    max_row: u32,
+    result_fmt_li: &'a [FormatCode],
+    budget: TimeoutBudget,
+    abort: &'a AbortToken,
+    resume: bool,
+  ) -> PortalPullReq<'a> {
+    PortalPullReq {
+      max_row,
+      result_fmt_li,
+      budget,
+      abort,
+      resume,
+    }
+  }
+
+  /// Pulls at most one extended-protocol batch directly into flat session output.
   pub(super) async fn pull_portal_stream(
     &mut self,
     stream: &mut PortalStream<B>,
-    max_row: u32,
-    budget: TimeoutBudget,
-    abort: &AbortToken,
-    resume: bool,
-  ) -> PgResult<StreamPull> {
+    req: PortalPullReq<'_>,
+  ) -> PgResult<bool> {
+    let PortalPullReq {
+      max_row,
+      result_fmt_li,
+      budget,
+      abort,
+      resume,
+    } = req;
     let limit = (max_row > 0).then_some(max_row as usize);
     stream.budget = budget;
     stream.abort = abort.clone();
@@ -249,8 +289,22 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     if resume {
       stream.exec_ctx.resume(limit);
     }
-    let mut chunk_li = Vec::new();
+    self.reset_output();
+    let has_cols = !stream.col_ty_li.is_empty();
+    let col_ty_li = Rc::clone(&stream.col_ty_li);
+    let (col_fmt_li, time_zone) = if has_cols {
+      self.begin_flat_encode(
+        Rc::clone(&stream.col_name_li),
+        Rc::clone(&col_ty_li),
+        Rc::clone(&stream.col_tymod_li),
+        result_fmt_li,
+      )
+    } else {
+      (Vec::new(), None)
+    };
+    let mut mem_guard = stream.exec_ctx.reserve_mem(0).map_err(exec_diag)?;
     let cancel_tok = self.cancel_token();
+    let mut row_cnt = 0_usize;
     loop {
       let chunk_res = match &cancel_tok {
         Some(token) => {
@@ -262,6 +316,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           {
             Either::Left(res) => res,
             Either::Right(()) => {
+              drop(mem_guard);
+              self.reset_output();
               let _ = pinned(|| self.abort_statement()).await;
               return Err(self.remote_cancel_diag());
             }
@@ -271,11 +327,34 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       };
       match chunk_res {
         Ok(Some(chunk)) => {
-          diag::check_deadline(budget)?;
-          chunk_li.push(chunk);
+          if let Err(err) = diag::check_deadline(budget) {
+            drop(mem_guard);
+            self.reset_output();
+            return Err(err);
+          }
+          row_cnt = row_cnt.saturating_add(chunk.row_len());
+          if has_cols {
+            let added =
+              match self.append_flat_chunk(&chunk, &col_ty_li, &col_fmt_li, time_zone.as_ref()) {
+                Ok(added) => added,
+                Err(err) => {
+                  drop(mem_guard);
+                  self.reset_output();
+                  return Err(err);
+                }
+              };
+            drop(chunk);
+            if mem_guard.grow(added).is_err() {
+              drop(mem_guard);
+              self.reset_output();
+              return Err(exec_diag(Error::WorkMemExceeded));
+            }
+          }
         }
         Ok(None) => break,
         Err(err) => {
+          drop(mem_guard);
+          self.reset_output();
           if let Error::Store(ref store_err) = err
             && is_schema_fence_err(store_err)
           {
@@ -285,13 +364,13 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         }
       }
     }
-    diag::check_deadline(budget)?;
-    let row_cnt: usize = chunk_li.iter().map(DataChunk::row_len).sum();
+    drop(mem_guard);
+    if let Err(err) = diag::check_deadline(budget) {
+      self.reset_output();
+      return Err(err);
+    }
     stream.row_cnt = stream.row_cnt.saturating_add(row_cnt);
-    Ok(StreamPull {
-      chunk_li,
-      suspended: stream.exec_ctx.suspended,
-    })
+    Ok(stream.exec_ctx.suspended)
   }
 
   /// Finalizes transaction, host state, GUCs and notifications once a stream exhausts.
@@ -342,10 +421,16 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         pinned(|| self.discard_idle_txn(budget)).await;
         return Err(err);
       }
+      if self.txn.shared.is_some()
+        && self.txn.after_trigger.borrow().has_pending_deferred()
+        && let Err(err) = pinned(|| self.flush_deferred_triggers(budget, &abort)).await
+      {
+        pinned(|| self.discard_idle_txn(budget)).await;
+        return Err(err);
+      }
+      AfterTriggerState::clear_all(&self.txn.after_trigger).await;
       if let Some(txn_rc) = self.txn.shared.take() {
-        let dirty = !self.txn.notify_buf.is_empty()
-          || !self.txn.gin_pending.borrow().is_empty()
-          || !self.txn.pending_routine_li.is_empty();
+        let dirty = self.autocommit_txn_dirty();
         let pristine = !dirty && txn_rc.lock().await.is_autocommit_read_pristine();
         if !pristine && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await {
           pinned(|| self.discard_idle_txn(budget)).await;

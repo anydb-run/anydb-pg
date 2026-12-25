@@ -49,7 +49,7 @@ mod view;
 pub use self::database_role::PgTenantDestroy;
 pub(crate) use self::{
   context::PluginDdl,
-  dispatch::try_exec_ddl,
+  dispatch::{is_subtxn_ddl_safe, try_exec_ddl},
   index_build::compile_index_spec,
   preflight::preflight_ddl_li,
   routine::{

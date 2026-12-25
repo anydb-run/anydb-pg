@@ -4,7 +4,6 @@ use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 
 use super::{
-  portal_stream::StreamPull,
   prelude::*,
   retry::{StaleRebindOut, StaleRebindReq},
   *,
@@ -12,14 +11,6 @@ use super::{
 use crate::engine::OrgId;
 
 mod stream;
-
-struct StreamOutMeta<'a> {
-  name_li: Rc<Vec<String>>,
-  ty_li: Rc<Vec<SqlType>>,
-  tymod_li: Rc<Vec<i32>>,
-  fmt_li: &'a [FormatCode],
-  tag: String,
-}
 
 /// Prepared metadata shared by fast and slow portal execution arms.
 struct PortalExecCtx<'a> {

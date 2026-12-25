@@ -87,7 +87,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     self.plan_li.borrow_mut().clear();
   }
 
-  pub(super) fn rebuild_transition_catalog(&self) {
+  pub(in crate::pl_host) fn rebuild_transition_catalog(&self) {
     let base_catalog = Rc::clone(&self.base_catalog.borrow());
     let transition_map = self.transition_map.borrow();
     if transition_map.is_empty() {

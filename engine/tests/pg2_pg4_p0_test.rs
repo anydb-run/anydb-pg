@@ -168,8 +168,8 @@ impl CdcSource for InterleaveStore {
 }
 
 #[test]
-fn pg2_01_autocommit_point_update_interleaved_before_txn_begin_preserves_lost_update()
--> TestResult {
+fn pg2_01_autocommit_point_update_interleaved_before_txn_begin_preserves_lost_update() -> TestResult
+{
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
     let cfg = AnyDbConfig::default();
@@ -261,7 +261,13 @@ fn pg2_01_autocommit_point_update_interleaved_before_txn_begin_preserves_lost_up
     // Also test implicit extended-protocol UPDATE under the same interleaving.
     sql(
       sess_a
-        .parse("u", "UPDATE t SET x = x + 1 WHERE id = $1", &[], budget, &abort)
+        .parse(
+          "u",
+          "UPDATE t SET x = x + 1 WHERE id = $1",
+          &[],
+          budget,
+          &abort,
+        )
         .await,
     )?;
     let fmt = [FormatCode::Text];
@@ -459,7 +465,8 @@ fn pg2_02_extended_dml_cte_deferred_trigger_fires_and_does_not_leak() -> TestRes
         )
         .await,
     )?;
-    sql(sess.begin_simple_batch(budget, &abort).await)?;
+    // Standalone autocommit extended execution (`Parse` -> `Bind` -> `Execute(0)`):
+    // must fire the `INITIALLY DEFERRED` constraint trigger and roll back.
     sql(
       sess
         .bind(BindReq {
@@ -477,6 +484,27 @@ fn pg2_02_extended_dml_cte_deferred_trigger_fires_and_does_not_leak() -> TestRes
       .expect_err("deferred constraint trigger must reject autocommit DML-CTE portal");
     assert_eq!(err.sqlstate, "P0001", "got {err:?}");
     let _ = sess.sync(false).await;
+
+    // Implicit extended pipeline (`begin_simple_batch` -> `Bind` -> `Execute(0)` -> `Sync(true)`)
+    // must also fire the deferred trigger at `Sync` and roll back.
+    sql(sess.begin_simple_batch(budget, &abort).await)?;
+    sql(
+      sess
+        .bind(BindReq {
+          portal: "p2",
+          stmt: "cte_ins",
+          param_format_li: &fmt,
+          param_val_li: &[],
+          result_format_li: &fmt,
+        })
+        .await,
+    )?;
+    let _ = sql(sess.execute_portal("p2", 0, budget, &abort).await)?;
+    let sync_err = sess
+      .sync(true)
+      .await
+      .expect_err("deferred constraint trigger must reject DML-CTE pipeline at Sync");
+    assert_eq!(sync_err.sqlstate, "P0001", "got {sync_err:?}");
 
     // Row must be rolled back.
     let parent_cnt = sql(
@@ -522,8 +550,10 @@ fn pg2_02_extended_dml_cte_deferred_trigger_fires_and_does_not_leak() -> TestRes
 fn pg2_02_streaming_portal_enforces_work_mem_and_streams_large_result() -> TestResult {
   let rt = MockRuntime::new()?;
   rt.block_on(Box::pin(async {
-    let mut cfg = AnyDbConfig::default();
-    cfg.work_mem = 64 * 1024;
+    let cfg = AnyDbConfig {
+      work_mem: 128 * 1024,
+      ..AnyDbConfig::default()
+    };
     let cluster = MockKvCluster::new();
     let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
     let (probe, _metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
@@ -543,20 +573,34 @@ fn pg2_02_streaming_portal_enforces_work_mem_and_streams_large_result() -> TestR
     sql(
       sess
         .execute_simple(
-          "CREATE TABLE big (id INT PRIMARY KEY, payload TEXT);
-           INSERT INTO big SELECT g, repeat('x', 512) FROM generate_series(1, 1000) g;",
+          "CREATE TABLE big (id INT PRIMARY KEY, payload TEXT);",
           budget,
           &abort,
         )
         .await,
     )?;
+    for batch in 0..15_i32 {
+      let batch_start = batch * 100 + 1;
+      let batch_end = batch_start + 99;
+      sql(
+        sess
+          .execute_simple(
+            &format!(
+              "INSERT INTO big SELECT g, repeat('x', 512) FROM generate_series({batch_start}, {batch_end}) g;"
+            ),
+            budget,
+            &abort,
+          )
+          .await,
+      )?;
+    }
 
-    // Full unchunked `Execute(max_row = 0)` over ~520 KiB exceeds `work_mem * 4` (256 KiB)
-    // and must return OutOfMemory/WorkMemExceeded (`53200`) instead of unbounded growth.
+    // Full unchunked `Execute(max_row = 0)` over ~780 KiB exceeds `work_mem * 4` (512 KiB)
+    // inside `pull_portal_stream` and must return `53200` instead of unbounded growth.
     let fmt = [FormatCode::Text];
     sql(
       sess
-        .parse("big_q", "SELECT id, payload FROM big ORDER BY id", &[], budget, &abort)
+        .parse("big_q", "SELECT id, payload FROM big", &[], budget, &abort)
         .await,
     )?;
     sql(sess.begin_simple_batch(budget, &abort).await)?;
@@ -578,7 +622,7 @@ fn pg2_02_streaming_portal_enforces_work_mem_and_streams_large_result() -> TestR
     assert_eq!(mem_err.sqlstate, "53200", "got {mem_err:?}");
     let _ = sess.sync(false).await;
 
-    // Bounded incremental `Execute(max_row = 100)` across all 1,000 rows stays within
+    // Bounded incremental `Execute(max_row = 100)` across all 1,500 rows stays within
     // `work_mem` per batch and drains every row accurately.
     sql(sess.begin_simple_batch(budget, &abort).await)?;
     sql(
@@ -604,7 +648,7 @@ fn pg2_02_streaming_portal_enforces_work_mem_and_streams_large_result() -> TestR
         other => panic!("unexpected output {other:?}"),
       }
     }
-    assert_eq!(total_rows, 1_000);
+    assert_eq!(total_rows, 1_500);
     sql(sess.sync(true).await)?;
 
     instance.shutdown().await?;
@@ -737,6 +781,88 @@ fn pg4_01_plpgsql_exception_rolls_back_extension_and_prevents_ghost_ddl() -> Tes
       Some("0"),
       "failed subtransaction CREATE EXTENSION must not persist in pg_extension"
     );
+
+    // 3b. PL/pgSQL function `BEGIN CREATE EXTENSION pg_trgm; RAISE EXCEPTION ... EXCEPTION`
+    // and `DROP EXTENSION` rollback preserve extension state cleanly.
+    sql(
+      sess
+        .execute_simple(
+          "CREATE FUNCTION try_ext() RETURNS INT AS $$
+           BEGIN
+             CREATE EXTENSION pg_trgm;
+             RAISE EXCEPTION 'boom inside fn';
+           EXCEPTION WHEN OTHERS THEN
+             RETURN 1;
+           END;
+           $$ LANGUAGE plpgsql;
+           SELECT try_ext();",
+          budget,
+          &abort,
+        )
+        .await,
+    )?;
+    let fn_ext_cnt = sql(
+      sess
+        .execute_simple(
+          "SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'",
+          budget,
+          &abort,
+        )
+        .await,
+    )?;
+    assert_eq!(
+      fn_ext_cnt
+        .into_iter()
+        .next()
+        .and_then(first_cell_text)
+        .as_deref(),
+      Some("0"),
+      "failed PL function CREATE EXTENSION must roll back pg_extension"
+    );
+
+    sql(
+      sess
+        .execute_simple("CREATE EXTENSION pg_trgm", budget, &abort)
+        .await,
+    )?;
+    sql(
+      sess
+        .execute_simple(
+          "DO $$
+           BEGIN
+             DROP EXTENSION pg_trgm;
+             RAISE EXCEPTION 'rollback drop ext';
+           EXCEPTION WHEN OTHERS THEN
+             NULL;
+           END $$;",
+          budget,
+          &abort,
+        )
+        .await,
+    )?;
+    let kept_ext_cnt = sql(
+      sess
+        .execute_simple(
+          "SELECT count(*) FROM pg_extension WHERE extname = 'pg_trgm'",
+          budget,
+          &abort,
+        )
+        .await,
+    )?;
+    assert_eq!(
+      kept_ext_cnt
+        .into_iter()
+        .next()
+        .and_then(first_cell_text)
+        .as_deref(),
+      Some("1"),
+      "rolled-back DROP EXTENSION must keep pg_trgm installed"
+    );
+    sql(
+      sess
+        .execute_simple("DROP EXTENSION pg_trgm", budget, &abort)
+        .await,
+    )?;
 
     // 4. Explicit outer transaction GUC + table visibility survives inner EXCEPTION rollback.
     sql(sess.execute_simple("BEGIN", budget, &abort).await)?;

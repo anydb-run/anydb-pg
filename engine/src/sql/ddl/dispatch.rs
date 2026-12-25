@@ -47,6 +47,38 @@ use crate::{
 pub(crate) type DdlExecScope<'a, 'b, B> =
   (Option<&'a BridgeCtx<'b, B>>, Option<&'a IndexOverlayHandle>);
 
+/// Returns whether `sql` modifies only transaction- or plugin-undo-tracked state
+/// so a PL/pgSQL `EXCEPTION` subtransaction savepoint can roll it back atomically.
+pub(crate) fn is_subtxn_ddl_safe<B: KvStore + Clone + 'static>(
+  engine: &EngineCtx<B>,
+  sql: &str,
+) -> bool {
+  let Ok(parsed) = parse(sql) else {
+    return false;
+  };
+  let Some(&stmt_id) = parsed.stmt_li.first() else {
+    return false;
+  };
+  let arena = &parsed.arena;
+  match parsed.stmt(stmt_id) {
+    Stmt::Create(create) => match &create.object {
+      CreateObject::Index(def) => !def.concurrently,
+      CreateObject::Extension(def) => node_list_name(arena, def.name).is_ok_and(|name| {
+        engine
+          .plugin
+          .reg
+          .borrow()
+          .builtin_manifest(&name.to_ascii_lowercase())
+          .is_some()
+      }),
+      _ => false,
+    },
+    Stmt::Alter(alter) => matches!(alter.object, AlterObject::Extension(_)),
+    Stmt::Drop(drop) => drop.kind == DropKind::Extension,
+    _ => false,
+  }
+}
+
 /// Attempts to execute a DDL statement directly from its parsed AST.
 ///
 /// Returns `Ok(Some(tag))` when handled, or `Ok(None)` when the statement is not DDL

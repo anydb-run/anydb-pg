@@ -4,7 +4,8 @@ use core::{cell::Cell, time::Duration};
 use anydb_base::{AbortableBackoff, DatabaseId, Error as BaseError};
 use anydb_catalog::SchemaFence;
 use anydb_pg_err::SQLSTATE_QUERY_CANCELED;
-use anydb_spi_kv::{KvErr, KvStore};
+use anydb_spi_kv::{KeyVersion, KvErr, KvStore, WriteCond};
+use anydb_spi_type::KeyspaceId;
 use anydb_store::{Error as StoreError, IsolationLevel, SqlTxnCfg};
 use anydb_tuple::RowKeyAad;
 use hio_ctrl::ExpBackoff;
@@ -72,7 +73,11 @@ const MAX_FAST_UPDATE_RETRY: u32 = 64;
 pub(super) fn is_fast_update_kv_retryable(err: &KvErr) -> bool {
   matches!(
     err,
-    KvErr::Conflict | KvErr::KeyLocked | KvErr::LockTimeout | KvErr::StaleEpoch { .. }
+    KvErr::Conflict
+      | KvErr::VersionMismatch
+      | KvErr::KeyLocked
+      | KvErr::LockTimeout
+      | KvErr::StaleEpoch { .. }
   )
 }
 
@@ -141,7 +146,39 @@ async fn wait_fast_update_retry(backoff: &mut AbortableBackoff<'_>) -> PgResult<
   })
 }
 
-type OptimisticRow<'a> = (&'a Handle, &'a [(ColId, OwnedDatum)], &'a [u8]);
+type OptimisticRow<'a> = (
+  &'a Handle,
+  &'a [(ColId, OwnedDatum)],
+  &'a [u8],
+  Option<KeyVersion>,
+);
+
+pub(super) async fn prepare_optimistic_assignments<B: KvStore + Clone + 'static>(
+  exec_ctx: &UpdateExecCtx<'_, '_, B>,
+  fast: &PointUpdateFastPlan,
+  plan_ref: &PlanRef<'_>,
+  slot: &SlotValue,
+  row: (&Handle, &[u8], KeyspaceId),
+) -> PgResult<Option<Vec<(ColId, OwnedDatum)>>> {
+  let (handle, raw, keyspace_id) = row;
+  let key = fast.store.row_key(handle);
+  let aad = RowKeyAad::new(keyspace_id, &key);
+  let row_val_li = fast
+    .store
+    .decode_projected(raw, &fast.projection, aad)
+    .map_err(store_error_diag)?;
+  let Some(new_value_li) = apply_assignments(exec_ctx, fast, plan_ref, slot, row_val_li)? else {
+    return Ok(None);
+  };
+  mark_non_finite_numeric_if_needed(
+    exec_ctx.engine,
+    fast.store.meta(),
+    &new_value_li,
+    exec_ctx.budget,
+  )
+  .await?;
+  Ok(Some(new_value_li))
+}
 
 pub(super) async fn finish_optimistic_update<B: KvStore + Clone + 'static>(
   exec_ctx: &UpdateExecCtx<'_, '_, B>,
@@ -150,11 +187,18 @@ pub(super) async fn finish_optimistic_update<B: KvStore + Clone + 'static>(
   row: OptimisticRow<'_>,
   fence: FastFence,
 ) -> PgResult<Option<PointUpdateOutcome>> {
-  let (handle, new_value_li, raw) = row;
+  let (handle, new_value_li, raw, expected_version) = row;
   let FastFence {
     fence: schema_fence,
     armed: fence_armed,
   } = fence;
+  if let Some(version) = expected_version {
+    let key = fast.store.row_key(handle);
+    if let Err(err) = txn.put_with_cond(&key, &[], WriteCond::IfVersion(version)) {
+      let _ = txn.rollback().await;
+      return Err(store_error_diag(err));
+    }
+  }
   if let Err(err) = apply_store_update(&fast.store, txn, handle, new_value_li, raw).await {
     let _ = txn.rollback().await;
     return if is_fast_update_retryable(&err) {
@@ -179,7 +223,12 @@ pub(super) async fn finish_optimistic_update<B: KvStore + Clone + 'static>(
       }
       Ok(Some(PointUpdateOutcome::one(true)))
     }
-    Err(err) if is_fast_update_retryable(&err) => {
+    Err(err)
+      if is_fast_update_retryable(&err)
+        || (expected_version.is_some()
+          && fast.store.has_maintained_indexes()
+          && matches!(err, StoreError::Kv(KvErr::AlreadyExists))) =>
+    {
       let _ = txn.rollback().await;
       Ok(None)
     }
@@ -329,26 +378,17 @@ async fn execute_update_optimistic<B: KvStore + Clone + 'static>(
   let Some(raw) = raw else {
     return Ok(Some(PointUpdateOutcome::none(false)));
   };
-  let aad = RowKeyAad::new(keyspace_id, &key);
-  let row_val_li = fast
-    .store
-    .decode_projected(&raw, &fast.projection, aad)
-    .map_err(store_error_diag)?;
-  let Some(new_value_li) = apply_assignments(exec_ctx, fast, plan_ref, slot, row_val_li)? else {
+  let Some(new_value_li) =
+    prepare_optimistic_assignments(exec_ctx, fast, plan_ref, slot, (handle, &raw, keyspace_id))
+      .await?
+  else {
     return Ok(Some(PointUpdateOutcome::none(false)));
   };
-  mark_non_finite_numeric_if_needed(
-    exec_ctx.engine,
-    fast.store.meta(),
-    &new_value_li,
-    exec_ctx.budget,
-  )
-  .await?;
   match finish_optimistic_update(
     exec_ctx,
     fast,
     &mut txn,
-    (handle, &new_value_li, &raw),
+    (handle, &new_value_li, &raw, None),
     fence,
   )
   .await?

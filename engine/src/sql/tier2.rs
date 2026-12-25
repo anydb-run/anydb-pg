@@ -723,6 +723,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<EmbedRoutineHost<B>> {
+    self.ensure_plugin_txn();
     let catalog = pinned(|| self.catalog_snapshot(budget)).await?;
     let stmt_read_ts = txn_rc.lock().await.stmt_read_ts();
     Ok(EmbedRoutineHost::<B>::new(HostReq::<B> {
@@ -736,6 +737,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       hnsw_pending: Rc::clone(&self.txn.hnsw_pending),
       fk_ref_cache: Rc::clone(&self.txn.fk_ref_cache),
       after_trigger: Rc::clone(&self.txn.after_trigger),
+      plugin_txn: self.txn.plugin_txn.clone(),
+      index_overlay: Some(Rc::clone(&self.txn.index_overlay)),
       explicit_txn: self.txn.state == TransactionStatus::InTransaction,
       sequence: Rc::clone(&self.sequence),
       guc: self.guc.map.clone(),

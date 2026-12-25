@@ -122,6 +122,74 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     Ok(())
   }
 
+  /// Initializes the session flat output buffer for streaming chunk encoding.
+  pub(super) fn begin_flat_encode(
+    &mut self,
+    name_li: Rc<Vec<String>>,
+    col_ty_li: Rc<Vec<SqlType>>,
+    col_tymod_li: Rc<Vec<i32>>,
+    result_fmt_li: &[FormatCode],
+  ) -> (Vec<FormatCode>, Option<TimeZoneSpec>) {
+    let out_col_cnt = col_ty_li.len();
+    let col_fmt_li = resolve_col_fmt_li(&col_ty_li, result_fmt_li);
+    let time_zone = result_needs_time_zone(&col_ty_li, &col_fmt_li)
+      .then(|| TimeZoneSpec::parse(self.effective_time_zone_str()));
+    self.output.col_name_li = Some(name_li);
+    self.output.out_flat_buf.clear();
+    self.output.out_flat_span_li.clear();
+    self.output.out_flat_row_cnt = 0;
+    self.output.out_flat_col_cnt = out_col_cnt;
+    self.output.col_ty_li = Some(col_ty_li);
+    self.output.col_tymod_li = Some(col_tymod_li);
+    self.output.col_fmt_li = col_fmt_li.clone();
+    (col_fmt_li, time_zone)
+  }
+
+  /// Appends one [`DataChunk`] into the flat output buffer and returns encoded bytes added.
+  pub(super) fn append_flat_chunk(
+    &mut self,
+    chunk: &DataChunk,
+    col_ty_li: &[SqlType],
+    col_fmt_li: &[FormatCode],
+    time_zone: Option<&TimeZoneSpec>,
+  ) -> PgResult<usize> {
+    let out_col_cnt = col_ty_li.len();
+    let row_cnt = chunk.row_len();
+    self
+      .output
+      .out_flat_span_li
+      .reserve(row_cnt.saturating_mul(out_col_cnt));
+    let before_buf = self.output.out_flat_buf.len();
+    let before_span = self.output.out_flat_span_li.len();
+    for row in 0..row_cnt {
+      for i in 0..out_col_cnt {
+        let Some(val) = chunk.datum(row, i).filter(|value| !value.is_null()) else {
+          self.output.out_flat_span_li.push((FLAT_NULL_START, 0));
+          continue;
+        };
+        let ty = col_ty_li.get(i).copied().unwrap_or(SqlType::Unknown);
+        let fmt = col_fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
+        let start = self.output.out_flat_buf.len();
+        encode_row_cell_into(&mut self.output.out_flat_buf, val, ty, fmt, time_zone)?;
+        let len = self.output.out_flat_buf.len() - start;
+        let start = u32::try_from(start)
+          .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat result exceeds 4 GiB"))?;
+        let len = u32::try_from(len)
+          .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat cell exceeds 4 GiB"))?;
+        self.output.out_flat_span_li.push((start, len));
+      }
+      self.output.out_flat_row_cnt += 1;
+    }
+    let buf_added = self.output.out_flat_buf.len().saturating_sub(before_buf);
+    let span_added = self
+      .output
+      .out_flat_span_li
+      .len()
+      .saturating_sub(before_span)
+      .saturating_mul(size_of::<(u32, u32)>());
+    Ok(buf_added.saturating_add(span_added))
+  }
+
   /// Flat-encodes column batches without materializing owning rows.
   ///
   /// The protocol exit walks each selected row and column directly through
@@ -135,49 +203,16 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     col_tymod_li: Rc<Vec<i32>>,
     result_fmt_li: &[FormatCode],
   ) -> PgResult<()> {
-    let out_col_cnt = col_ty_li.len();
-    let col_fmt_li = resolve_col_fmt_li(&col_ty_li, result_fmt_li);
-    let time_zone = result_needs_time_zone(&col_ty_li, &col_fmt_li)
-      .then(|| TimeZoneSpec::parse(self.effective_time_zone_str()));
-    self.output.col_name_li = Some(name_li);
-    self.output.out_flat_buf.clear();
-    self.output.out_flat_span_li.clear();
+    let (col_fmt_li, time_zone) =
+      self.begin_flat_encode(name_li, Rc::clone(&col_ty_li), col_tymod_li, result_fmt_li);
     let row_cnt: usize = chunk_li.iter().map(DataChunk::row_len).sum();
     self
       .output
       .out_flat_span_li
-      .reserve(row_cnt.saturating_mul(out_col_cnt));
+      .reserve(row_cnt.saturating_mul(col_ty_li.len()));
     for chunk in chunk_li.drain(..) {
-      for row in 0..chunk.row_len() {
-        for i in 0..out_col_cnt {
-          let Some(val) = chunk.datum(row, i).filter(|value| !value.is_null()) else {
-            self.output.out_flat_span_li.push((FLAT_NULL_START, 0));
-            continue;
-          };
-          let ty = col_ty_li.get(i).copied().unwrap_or(SqlType::Unknown);
-          let fmt = col_fmt_li.get(i).copied().unwrap_or(FormatCode::Text);
-          let start = self.output.out_flat_buf.len();
-          encode_row_cell_into(
-            &mut self.output.out_flat_buf,
-            val,
-            ty,
-            fmt,
-            time_zone.as_ref(),
-          )?;
-          let len = self.output.out_flat_buf.len() - start;
-          let start = u32::try_from(start)
-            .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat result exceeds 4 GiB"))?;
-          let len = u32::try_from(len)
-            .map_err(|_| pg_error(SQLSTATE_INTERNAL_ERROR, "flat cell exceeds 4 GiB"))?;
-          self.output.out_flat_span_li.push((start, len));
-        }
-        self.output.out_flat_row_cnt += 1;
-      }
+      self.append_flat_chunk(&chunk, &col_ty_li, &col_fmt_li, time_zone.as_ref())?;
     }
-    self.output.out_flat_col_cnt = out_col_cnt;
-    self.output.col_ty_li = Some(col_ty_li);
-    self.output.col_tymod_li = Some(col_tymod_li);
-    self.output.col_fmt_li = col_fmt_li;
     Ok(())
   }
 

@@ -425,10 +425,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             // GIN mutations and routines still need the commit path that
             // persists them. The point-update fast path may already have
             // committed the transaction itself.
-            let dirty = !self.txn.notify_buf.is_empty()
-              || !self.txn.gin_pending.borrow().is_empty()
-              || !self.txn.hnsw_pending.borrow().is_empty()
-              || !self.txn.pending_routine_li.is_empty();
+            let dirty = self.autocommit_txn_dirty();
             let pristine = !dirty && txn_rc.lock().await.is_autocommit_read_pristine();
             if !fast_committed.get()
               && !pristine

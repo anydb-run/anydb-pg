@@ -16,6 +16,7 @@ use anydb_store::{SqlTxn, SqlTxnCfg};
 use super::host::{EmbedRoutineHost, sp_mark::SpMark};
 use crate::{
   engine::OrgId,
+  plugin_txn::revert_plugin_undo,
   sql::{
     dml_host::{HnswUsageCtx, flush_hnsw},
     exec_bridge::store_diag,
@@ -44,6 +45,11 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
       notify_len: self.effect.borrow().notify_li.len(),
       guc_update_len: self.guc_update_li.borrow().len(),
       guc: self.guc.borrow().clone(),
+      plugin_mark: self.plugin_txn.borrow().savepoint(),
+      index_mark: self.index_overlay.borrow().len(),
+      base_catalog: Rc::clone(&self.base_catalog.borrow()),
+      catalog: Rc::clone(&self.catalog.borrow()),
+      ddl_changed: self.ddl_changed.get(),
     };
     self.savepoint_li.borrow_mut().push(mark);
     Ok(())
@@ -101,6 +107,22 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
       .borrow_mut()
       .truncate(mark.guc_update_len);
     *self.guc.borrow_mut() = mark.guc;
+    self.index_overlay.borrow_mut().truncate(mark.index_mark);
+    let (scope, undo_li) = {
+      let mut state = self.plugin_txn.borrow_mut();
+      (state.scope(), state.rollback_to(mark.plugin_mark))
+    };
+    if !undo_li.is_empty() {
+      revert_plugin_undo(&self.engine, scope, undo_li, self.budget)
+        .await
+        .map_err(|err| PlError::raise(err.sqlstate, err.message.to_string()))?;
+    }
+    *self.base_catalog.borrow_mut() = mark.base_catalog;
+    *self.catalog.borrow_mut() = mark.catalog;
+    self.rebuild_transition_catalog();
+    self.plan_cache.borrow_mut().clear();
+    self.plan_li.borrow_mut().clear();
+    self.ddl_changed.set(mark.ddl_changed);
     Ok(())
   }
 
@@ -266,7 +288,16 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     };
     self.release_live_advisory(org_id, db_id).await;
     self.savepoint_li.borrow_mut().clear();
-    self.fk_ref_cache.borrow_mut().clear();
+    self.index_overlay.borrow_mut().truncate(0);
+    let (scope, undo_li) = {
+      let mut state = self.plugin_txn.borrow_mut();
+      (state.scope(), state.take_all())
+    };
+    if !undo_li.is_empty() {
+      revert_plugin_undo(&self.engine, scope, undo_li, self.budget)
+        .await
+        .map_err(|err| PlError::raise(err.sqlstate, err.message.to_string()))?;
+    }
     AfterTriggerState::clear_all(&self.after_trigger).await;
     self.txn_ended.set(true);
     self.reopen_txn().await

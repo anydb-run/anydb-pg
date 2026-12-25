@@ -1,19 +1,18 @@
-//! Autocommit point-update fast path overlapping snapshot setup and leader read.
+//! Autocommit point-update fast path using a versioned latest read and `WriteCond::IfVersion`.
 
 use core::cell::Cell;
 use std::time::Instant;
 
 use anydb_base::DatabaseId;
-use anydb_spi_kv::KvStore;
+use anydb_spi_kv::{KvStore, VersionedVal};
 use anydb_store::{IsolationLevel, SqlTxnCfg};
-use anydb_tuple::RowKeyAad;
 use hio_sync::AbortToken;
 
 use super::{
   super::{AutocommitSelectCtx, *},
   FastFence, PointUpdateFastPlan, PointUpdateOutcome, UpdateExecCtx, build_slot, check_abort,
   execute_update_pessimistic, finish_optimistic_update, is_fast_update_kv_retryable,
-  plan::{apply_assignments, mark_non_finite_numeric_if_needed},
+  prepare_optimistic_assignments,
 };
 use crate::{
   engine::{OrgId, PRIV_SELECT, PRIV_UPDATE},
@@ -35,8 +34,8 @@ pub(crate) struct AutocommitUpdateCtx<'a, B: KvStore + Clone + 'static> {
 }
 
 impl PointUpdateFastPlan {
-  /// Executes an autocommit or standalone extended-query point update with
-  /// concurrent `tso()` and `u64::MAX` leader `Get` before opening `SqlTxn`.
+  /// Executes an autocommit or standalone extended-query point update using
+  /// a versioned latest `get_versioned` read and `WriteCond::IfVersion` guard.
   pub(crate) async fn execute_autocommit<B: KvStore + Clone + 'static>(
     &self,
     ctx: AutocommitSelectCtx<'_, B>,
@@ -70,7 +69,9 @@ impl PointUpdateFastPlan {
 }
 
 /// Executes a standalone autocommit or implicit single-statement extended
-/// `UPDATE` by overlapping PD `tso()` with a `u64::MAX` leader `Get`.
+/// `UPDATE` by pairing a versioned latest read with an atomic `IfVersion`
+/// precondition inside the write transaction, falling back to pessimistic
+/// locking whenever a concurrent writer advances the key version.
 pub(crate) async fn execute_point_update_autocommit<B: KvStore + Clone + 'static>(
   ctx: AutocommitUpdateCtx<'_, B>,
   fast: &PointUpdateFastPlan,
@@ -125,8 +126,8 @@ pub(crate) async fn execute_point_update_autocommit<B: KvStore + Clone + 'static
     .budget
     .effective_deadline_ms(Instant::now())
     .map_err(|err| Box::new(err.to_diag()))?;
-  let raw = match backend.get(&key, None, deadline).await {
-    Ok(Some(raw)) => raw,
+  let VersionedVal { val: raw, version } = match backend.get_versioned(&key, None, deadline).await {
+    Ok(Some(val)) => val,
     Ok(None) => return Ok(Some(PointUpdateOutcome::none(true))),
     Err(err) if is_fast_update_kv_retryable(&err) => {
       return execute_update_pessimistic(
@@ -141,16 +142,17 @@ pub(crate) async fn execute_point_update_autocommit<B: KvStore + Clone + 'static
     }
     Err(err) => return Err(store_error_diag(err.into())),
   };
-  let aad = RowKeyAad::new(keyspace_id, &key);
-  let row_val_li = fast
-    .store
-    .decode_projected(&raw, &fast.projection, aad)
-    .map_err(store_error_diag)?;
-  let Some(new_value_li) = apply_assignments(&exec_ctx, fast, &plan_ref, &slot, row_val_li)? else {
+  let Some(new_value_li) = prepare_optimistic_assignments(
+    &exec_ctx,
+    fast,
+    &plan_ref,
+    &slot,
+    (handle, &raw, keyspace_id),
+  )
+  .await?
+  else {
     return Ok(Some(PointUpdateOutcome::none(true)));
   };
-  mark_non_finite_numeric_if_needed(ctx.engine, fast.store.meta(), &new_value_li, ctx.budget)
-    .await?;
   let cfg = SqlTxnCfg::new()
     .with_budget(ctx.budget)
     .with_isolation(IsolationLevel::ReadCommitted)
@@ -177,7 +179,7 @@ pub(crate) async fn execute_point_update_autocommit<B: KvStore + Clone + 'static
     &exec_ctx,
     fast,
     &mut txn,
-    (handle, &new_value_li, &raw),
+    (handle, &new_value_li, &raw, Some(version)),
     fence,
   )
   .await?

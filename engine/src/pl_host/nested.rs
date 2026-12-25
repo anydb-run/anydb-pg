@@ -113,6 +113,8 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
       transition_table_map: Rc::clone(&self.transition_table_map),
       next_transition_id: Rc::clone(&self.next_transition_id),
       after_trigger: Rc::clone(&self.after_trigger),
+      plugin_txn: Rc::clone(&self.plugin_txn),
+      index_overlay: Rc::clone(&self.index_overlay),
       plan_cache: Rc::new(RefCell::new(HashMap::new())),
       plan_li: Rc::new(RefCell::new(Vec::new())),
       row_eval: Rc::new(RefCell::new(row_eval)),

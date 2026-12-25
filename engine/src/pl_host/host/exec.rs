@@ -212,22 +212,29 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   /// Executes one DDL/utility statement through the shared DDL dispatcher.
   async fn execute_ddl(&self, sql: String) -> PlResult<SqlOutcome> {
     let host = self.clone();
+    let in_subtxn = !host.savepoint_li.borrow().is_empty();
     let owned = self.owned_bridge();
     let trampoline = self.trampoline.clone();
     trampoline
       .run_boxed(Box::pin(async move {
         let ctx = owned.as_bridge();
+        if in_subtxn && !is_subtxn_ddl_safe(ctx.engine, &sql) {
+          return Err(PlError::raise(
+            "0A000",
+            "DDL statement is not supported inside a PL/pgSQL EXCEPTION subtransaction",
+          ));
+        }
         let plugin = PluginDdl {
           engine: ctx.engine,
           auth: ctx.auth,
-          txn: None,
+          txn: Some(&owned.plugin_txn),
           budget: ctx.budget,
         };
         let tag = try_exec_ddl(
           plugin,
           Some(Rc::clone(&ctx.txn)),
           owned.catalog.as_ref(),
-          (Some(&ctx), None),
+          (Some(&ctx), Some(&owned.index_overlay)),
           &sql,
           true,
         )

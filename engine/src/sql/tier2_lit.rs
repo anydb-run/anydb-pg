@@ -670,6 +670,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     self.release_xact_advisory().await;
     self.gin_discard();
     self.clear_pending_routine();
+    self.rollback_index_overlay();
     self.txn.notify_buf.rollback();
     AfterTriggerState::clear_all(&self.txn.after_trigger).await;
     self.restore_local_guc();

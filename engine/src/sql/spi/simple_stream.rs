@@ -12,7 +12,7 @@ use anydb_pg_proto::{DataRowFieldList, SimpleStreamChunk, SimpleStreamStart};
 use anydb_spi_kv::KvStore;
 
 use super::super::{
-  exec_bridge::{exec_diag, is_schema_fence_err, plan_uses_ext, pull_portal_fut},
+  exec_bridge::{exec_diag, is_schema_fence_err, pull_portal_fut},
   lock_table::select_has_into,
   output::{OUTPUT_HIGH_WATER_BYTES, shrink_flat_buf, shrink_flat_span_li},
   prelude::*,
@@ -108,22 +108,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     let plan = &entry.plan;
     if !entry.can_fast_exec
       || entry.col_ty_li.is_empty()
-      || plan.stmt_kind() != StmtKind::Select
-      || !plan.dml_cte_li.is_empty()
-      || !plan.sequence_li.is_empty()
-      || matches!(
-        plan.node(plan.root()),
-        Some(
-          PlanNode::Ddl(_)
-            | PlanNode::Explain(_)
-            | PlanNode::Insert(_)
-            | PlanNode::Update(_)
-            | PlanNode::Delete(_)
-            | PlanNode::Merge(_)
-            | PlanNode::Copy(_)
-        )
-      )
-      || plan_uses_ext(&PlanIr::as_ref(plan))
+      || !portal_stream::is_readonly_select_plan(plan)
     {
       return false;
     }

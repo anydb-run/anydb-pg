@@ -6,7 +6,7 @@ use core::{
 };
 use std::{rc::Rc, time::Instant};
 
-use anydb_base::{OwnedDatum, RoleId, TableId, TimeoutBudget};
+use anydb_base::{DatabaseId, OwnedDatum, RoleId, TableId, TimeoutBudget};
 use anydb_catalog::TableMeta;
 use anydb_expr::EvalEffect;
 use anydb_pg_binder::bind_sql;
@@ -30,14 +30,16 @@ use super::{
   util::{bind_context, column_desc, is_pl_utility_ddl, pl_diag, vm_error},
 };
 use crate::{
-  engine::{DEFAULT_SCHEMA_ID, EmbedCatalog, EngineCtx},
+  engine::{DEFAULT_SCHEMA_ID, EmbedCatalog, EngineCtx, OrgId},
+  plugin_txn::PluginTxnState,
   sql::{
-    ddl::{PluginDdl, try_exec_ddl},
+    ddl::{PluginDdl, is_subtxn_ddl_safe, try_exec_ddl},
     dml_host::{FkRefCache, HnswBuffer, run_dml},
     exec_bridge::{
       BridgeCtx, StreamInit, TransitionTableMap, check_plan_table_priv_with_transition,
       execute_query_plan_rc, prepare_query_stream_rc,
     },
+    plane::{IndexOverlay, IndexOverlayHandle},
   },
   tier2::{AfterTriggerState, GinPending, SetConstraintsReq, SharedTransitionSource},
 };
@@ -75,6 +77,8 @@ pub(crate) struct HostReq<B: KvStore + Clone + 'static> {
   pub(crate) txn_start_ts: u64,
   pub(crate) overlay_empty: bool,
   pub(crate) after_trigger: Rc<RefCell<AfterTriggerState>>,
+  pub(crate) plugin_txn: Option<Rc<RefCell<PluginTxnState>>>,
+  pub(crate) index_overlay: Option<IndexOverlayHandle>,
   pub(crate) trampoline: RoutineTrampoline,
 }
 
@@ -107,6 +111,8 @@ impl<B: KvStore + Clone + 'static> HostReq<B> {
       txn_start_ts: ctx.txn_start_ts,
       overlay_empty: ctx.overlay_empty,
       after_trigger: Rc::clone(&ctx.after_trigger),
+      plugin_txn: None,
+      index_overlay: None,
       trampoline: ctx.trampoline.clone(),
     })
   }
@@ -140,6 +146,8 @@ pub(crate) struct OwnedBridge<B: KvStore + Clone + 'static> {
   pub(crate) effect: Rc<RefCell<EvalEffect>>,
   pub(crate) listening_channel_li: Vec<String>,
   pub(crate) tier2_id: u64,
+  pub(crate) plugin_txn: Rc<RefCell<PluginTxnState>>,
+  pub(crate) index_overlay: IndexOverlayHandle,
   pub(crate) trampoline: RoutineTrampoline,
 }
 
@@ -237,6 +245,8 @@ pub(crate) struct EmbedRoutineHost<B: KvStore + Clone + 'static> {
   pub(crate) transition_table_map: Rc<RefCell<Option<Rc<TransitionTableMap>>>>,
   pub(crate) next_transition_id: Rc<Cell<u64>>,
   pub(crate) after_trigger: Rc<RefCell<AfterTriggerState>>,
+  pub(crate) plugin_txn: Rc<RefCell<PluginTxnState>>,
+  pub(crate) index_overlay: IndexOverlayHandle,
   pub(crate) plan_cache: Rc<RefCell<HashMap<String, usize>>>,
   /// Prepared plans kept behind shared handles so execution never deep-copies.
   pub(crate) plan_li: Rc<RefCell<Vec<Rc<PlanIr>>>>,
@@ -273,6 +283,16 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
       budget: req.budget,
       abort: Some(req.abort.clone()),
     });
+    let plugin_txn = req.plugin_txn.unwrap_or_else(|| {
+      let scope = req.engine.plugin_scope(
+        OrgId::new(req.auth.tenant_id.get()),
+        DatabaseId::new(req.auth.db_id.get()),
+      );
+      Rc::new(RefCell::new(PluginTxnState::new(scope)))
+    });
+    let index_overlay = req
+      .index_overlay
+      .unwrap_or_else(|| Rc::new(RefCell::new(IndexOverlay::default())));
     Self {
       engine: req.engine,
       auth: Rc::new(RefCell::new(req.auth)),
@@ -310,6 +330,8 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
       transition_table_map: Rc::new(RefCell::new(None)),
       next_transition_id: Rc::new(Cell::new(u64::MAX - 1)),
       after_trigger: req.after_trigger,
+      plugin_txn,
+      index_overlay,
       plan_cache: Rc::new(RefCell::new(HashMap::new())),
       plan_li: Rc::new(RefCell::new(Vec::new())),
       row_eval: Rc::new(RefCell::new(row_eval)),
@@ -387,6 +409,8 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
       effect: Rc::clone(&self.effect),
       listening_channel_li: self.listening_channel_li.borrow().clone(),
       tier2_id: self.tier2_id,
+      plugin_txn: Rc::clone(&self.plugin_txn),
+      index_overlay: Rc::clone(&self.index_overlay),
       trampoline: self.trampoline.clone(),
     }
   }

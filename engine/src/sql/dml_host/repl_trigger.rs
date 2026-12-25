@@ -122,6 +122,8 @@ impl<B: KvStore + Clone + 'static> ReplTriggerRunner<B> {
       txn_start_ts,
       overlay_empty: true,
       after_trigger: Rc::clone(&after_trigger),
+      plugin_txn: None,
+      index_overlay: None,
       trampoline: RoutineTrampoline::default(),
     });
     Ok(Self {

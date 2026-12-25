@@ -3,30 +3,13 @@
 use super::*;
 
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
-  /// Stores one pulled streaming batch into `self`'s flat output buffers and `PortalCache`.
-  fn build_stream_cache(
-    &mut self,
-    pull: &mut StreamPull,
-    meta: StreamOutMeta<'_>,
-  ) -> PgResult<PortalCache> {
-    if !meta.ty_li.is_empty() {
-      self.encode_flat_chunk_li(
-        &mut pull.chunk_li,
-        meta.name_li,
-        meta.ty_li,
-        meta.tymod_li,
-        meta.fmt_li,
-      )?;
-    } else {
-      self.output.out_row_li.clear();
-      self.output.col_tymod_li = None;
-      self.output.col_fmt_li.clear();
-    }
+  /// Packs the already flat-encoded streaming batch into a `PortalCache`.
+  fn build_stream_cache(&mut self, tag: String) -> PortalCache {
     let mut cache = self.take_output_cache();
-    cache.tag = meta.tag;
+    cache.tag = tag;
     cache.copy_out = None;
     cache.copy_in = None;
-    Ok(cache)
+    cache
   }
 
   /// Finishes one portal run after [`Self::run_portal`] completes.
@@ -63,11 +46,14 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     budget: TimeoutBudget,
     abort: &AbortToken,
   ) -> PgResult<bool> {
-    let mut pull = match self
-      .pull_portal_stream(&mut stream, max_row, budget, abort, true)
-      .await
-    {
-      Ok(pull) => pull,
+    let result_fmt_li = self
+      .plan
+      .portal
+      .get(portal)
+      .map_or_else(Vec::new, |bound| bound.result_format_li.clone());
+    let req = Self::pull_req(max_row, &result_fmt_li, budget, abort, true);
+    let suspended = match self.pull_portal_stream(&mut stream, req).await {
+      Ok(suspended) => suspended,
       Err(diag) => {
         let explicit = stream.explicit;
         drop(stream);
@@ -85,19 +71,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           .map(|()| false);
       }
     };
-    let (col_name_li, col_ty_li, col_tymod_li) = (
-      Rc::clone(&stream.col_name_li),
-      Rc::clone(&stream.col_ty_li),
-      Rc::clone(&stream.col_tymod_li),
-    );
-    let result_fmt_li = self
-      .plan
-      .portal
-      .get(portal)
-      .map_or_else(Vec::new, |bound| bound.result_format_li.clone());
-    self.reset_output();
-    let suspended = pull.suspended;
-    let (tag, kept_stream) = if pull.suspended {
+    let (tag, kept_stream) = if suspended {
       (String::new(), Some(stream))
     } else {
       let tag = match self.finish_portal_stream(stream).await {
@@ -112,17 +86,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       self.finish_autocommit_locks(budget, Ok(())).await?;
       (tag, None)
     };
-    let cache_res = self.build_stream_cache(
-      &mut pull,
-      StreamOutMeta {
-        name_li: col_name_li,
-        ty_li: col_ty_li,
-        tymod_li: col_tymod_li,
-        fmt_li: &result_fmt_li,
-        tag,
-      },
-    );
-    let built = self.abort_if_in_txn(cache_res).await?;
+    let built = self.build_stream_cache(tag);
     diag::check_deadline(budget)?;
     if let Some(bound) = self.plan.portal.get_mut(portal) {
       bound.row_off = 0;
@@ -206,11 +170,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           catalog: req.catalog,
         })
         .await?;
-      match self
-        .pull_portal_stream(&mut stream, max_row, budget, abort, false)
-        .await
-      {
-        Ok(pull) => Ok((stream, pull)),
+      let pull_req = Self::pull_req(max_row, result_fmt_li, budget, abort, false);
+      match self.pull_portal_stream(&mut stream, pull_req).await {
+        Ok(suspended) => Ok((stream, suspended)),
         Err(diag) => {
           let explicit = stream.explicit;
           drop(stream);
@@ -224,7 +186,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       }
     }
     .await;
-    let (stream, mut pull) = match stream_res {
+    let (stream, suspended) = match stream_res {
       Ok(ok) => ok,
       Err(diag) => {
         if !self.take_stale_schema_retry() {
@@ -254,42 +216,24 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             catalog,
           })
           .await?;
-        let pull = match self
-          .pull_portal_stream(&mut retry_stream, max_row, budget, abort, false)
-          .await
-        {
-          Ok(pull) => pull,
+        let retry_req = Self::pull_req(max_row, result_fmt_li, budget, abort, false);
+        let suspended = match self.pull_portal_stream(&mut retry_stream, retry_req).await {
+          Ok(suspended) => suspended,
           Err(err) => {
             drop(retry_stream);
             self.discard_idle_txn(budget).await;
             return Err(err);
           }
         };
-        (retry_stream, pull)
+        (retry_stream, suspended)
       }
     };
-    let (out_name_li, out_ty_li, out_mod_li) = (
-      Rc::clone(&stream.col_name_li),
-      Rc::clone(&stream.col_ty_li),
-      Rc::clone(&stream.col_tymod_li),
-    );
-    let suspended = pull.suspended;
-    let (tag, kept_stream) = if pull.suspended {
+    let (tag, kept_stream) = if suspended {
       (String::new(), Some(stream))
     } else {
       (self.finish_portal_stream(stream).await?, None)
     };
-    let cache_res = self.build_stream_cache(
-      &mut pull,
-      StreamOutMeta {
-        name_li: out_name_li,
-        ty_li: out_ty_li,
-        tymod_li: out_mod_li,
-        fmt_li: result_fmt_li,
-        tag,
-      },
-    );
-    let built = self.abort_if_in_txn(cache_res).await?;
+    let built = self.build_stream_cache(tag);
     diag::check_deadline(budget)?;
     if let Some(bound) = self.plan.portal.get_mut(portal) {
       bound.row_off = 0;
