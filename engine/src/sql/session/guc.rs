@@ -46,22 +46,14 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
 
   /// Rolls back `SET LOCAL` changes made inside the named savepoint.
   pub(crate) fn rollback_local_guc_to(&mut self, name: &str) {
-    let Some(pos) = self
-      .guc
-      .savepoint_li
-      .iter()
-      .rposition(|(saved, _)| saved == name)
-    else {
+    let Some(mark) = self.guc.savepoint_li.rollback_to(name) else {
       return;
     };
-    let mark = self.guc.savepoint_li[pos].1;
     while self.guc.undo_li.len() > mark {
       if let Some(item) = self.guc.undo_li.pop() {
         self.apply_local_undo(item);
       }
     }
-    // `ROLLBACK TO` discards the savepoints established after the target.
-    self.guc.savepoint_li.truncate(pos + 1);
   }
 
   /// Applies one GUC assignment, recording an undo entry for `SET LOCAL`.

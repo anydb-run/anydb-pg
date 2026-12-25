@@ -110,13 +110,7 @@ impl<C: CatalogView> Binder<'_, C> {
   /// Type modifier visible on one projected expression.
   pub(super) fn expr_typmod(&self, expr: ExprId) -> i32 {
     match self.plan.expr_node_li.get(expr.index()) {
-      Some(ExprNode::Column(slot)) => self
-        .scope_li
-        .iter()
-        .rev()
-        .flat_map(|scope| &scope.col_li)
-        .find(|col| col.slot == *slot)
-        .map_or(-1, |col| col.typmod),
+      Some(ExprNode::Column(slot)) => self.col_by_slot(*slot).map_or(-1, |col| col.typmod),
       Some(ExprNode::Cast { type_mod, .. }) => *type_mod,
       _ => -1,
     }

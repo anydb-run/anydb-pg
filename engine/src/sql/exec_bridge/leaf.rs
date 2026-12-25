@@ -189,7 +189,7 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
       if check_billing_privilege(&sub_plan, &auth).is_err() {
         continue;
       }
-      if check_plan_table_priv_with_transition_in(
+      if check_plan_table_priv_with_transition(
         &engine_rc,
         &auth,
         Some(catalog.as_ref()),

@@ -4,6 +4,7 @@ use anydb_catalog::TableKey;
 use super::*;
 use crate::{
   engine::OrgId,
+  sql::plane::IndexOverlayHandle,
   tier2::{GinEntry, GinKey},
 };
 
@@ -94,12 +95,16 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       self.txn.hnsw_pending.borrow_mut().clear_pending();
     }
     if let Err(err) = self.guard_commit_table_locks(&mut txn, budget).await {
-      let _ = txn.rollback().await;
+      if let Err(rollback_err) = txn.rollback().await {
+        log::warn!("table-lock guard rollback failed: {rollback_err}");
+      }
       self.gin_discard();
       return Err(err);
     }
     if let Err(err) = diag::check_deadline(budget) {
-      let _ = txn.rollback().await;
+      if let Err(rollback_err) = txn.rollback().await {
+        log::warn!("commit deadline rollback failed: {rollback_err}");
+      }
       self.gin_discard();
       return Err(err);
     }
@@ -297,33 +302,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
 
   /// Publishes staged in-transaction `CREATE INDEX` descriptors after durable commit.
   fn publish_index_overlay(&mut self) {
-    let final_metas = self.txn.index_overlay.borrow_mut().take_final_metas();
     self.txn.index_savepoint_li.clear();
-    if final_metas.is_empty() {
-      return;
+    if publish_index_overlay_in(&self.engine, &self.txn.index_overlay) {
+      self.plan.cached_catalog = None;
     }
-    let mut bumped_dbs: Vec<(OrgId, DatabaseId)> = Vec::new();
-    for (org_id, db_id, meta) in final_metas {
-      let key = TableKey::new(org_id, db_id, meta.schema_id, meta.table_id);
-      self.engine.catalog.kv.cache().remove(key);
-      if let Some(embed) = self.engine.catalog.dir.borrow_mut().table_mut_in(
-        org_id,
-        db_id,
-        meta.schema_id,
-        meta.name.as_str(),
-      ) {
-        embed.meta = meta.clone();
-      }
-      self.engine.evict_table_store(&meta);
-      if !bumped_dbs.contains(&(org_id, db_id)) {
-        bumped_dbs.push((org_id, db_id));
-      }
-    }
-    for (org_id, db_id) in bumped_dbs {
-      self.engine.bump_catalog_epoch(org_id, db_id, None);
-    }
-    self.plan.cached_catalog = None;
-    self.engine.clear_plan_cache();
   }
 
   /// Truncates the transaction-private index overlay back to `mark` on savepoint rollback.
@@ -342,4 +324,41 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     self.rollback_index_overlay_to(0);
     self.txn.index_savepoint_li.clear();
   }
+}
+
+/// Publishes every staged index descriptor in `index_overlay` into the shared
+/// engine directory, evicting table-store/KV caches and pruning stale plans.
+///
+/// Shared between outer sessions and [`crate::pl_host::EmbedRoutineHost`] so
+/// procedural `COMMIT` and top-level `COMMIT` publish identically.
+pub(crate) fn publish_index_overlay_in<B: KvStore + Clone + 'static>(
+  engine: &EngineCtx<B>,
+  index_overlay: &IndexOverlayHandle,
+) -> bool {
+  let final_metas = index_overlay.borrow_mut().take_final_metas();
+  if final_metas.is_empty() {
+    return false;
+  }
+  let mut bumped_dbs: Vec<(OrgId, DatabaseId)> = Vec::new();
+  for (org_id, db_id, meta) in final_metas {
+    let key = TableKey::new(org_id, db_id, meta.schema_id, meta.table_id);
+    engine.catalog.kv.cache().remove(key);
+    if let Some(embed) = engine.catalog.dir.borrow_mut().table_mut_in(
+      org_id,
+      db_id,
+      meta.schema_id,
+      meta.name.as_str(),
+    ) {
+      embed.meta = meta.clone();
+    }
+    engine.evict_table_store(&meta);
+    if !bumped_dbs.contains(&(org_id, db_id)) {
+      bumped_dbs.push((org_id, db_id));
+    }
+  }
+  for (org_id, db_id) in bumped_dbs {
+    engine.bump_catalog_epoch(org_id, db_id, None);
+    engine.prune_plan_cache(org_id, db_id);
+  }
+  true
 }

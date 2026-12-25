@@ -36,34 +36,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
         {
           timeout::Race::Done(Ok(())) => Ok(Control::Continue),
           timeout::Race::Done(Err(diag)) => self.copy_in_failed(diag, extended).await,
-          timeout::Race::Abort => {
-            self.abort_copy_in().await;
-            if self.shutdown_terminate().await? {
-              return Ok(Control::Close);
-            }
-            self.mark_failed().await;
-            self.rearm_cancel();
-            encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
-            self.sync_txn();
-            self.finish_copy_in_error(extended)
-          }
-          timeout::Race::Timeout(kind) => {
-            self.abort_copy_in().await;
-            self.registry.abort(self.pid);
-            if kind.is_fatal() {
-              self.rollback().await;
-            } else {
-              self.mark_failed().await;
-            }
-            let diag = timeout::timeout_diag(kind);
-            encode::send_diag(&mut self.conn, &diag, timeout::timeout_severity(kind))?;
-            if kind.is_fatal() {
-              return Ok(Control::Close);
-            }
-            self.rearm_cancel();
-            self.sync_txn();
-            self.finish_copy_in_error(extended)
-          }
+          timeout::Race::Abort => self.finish_copy_in_stop(None, extended).await,
+          timeout::Race::Timeout(kind) => self.finish_copy_in_stop(Some(kind), extended).await,
         }
       }
       FeMessage::CopyDone => {
@@ -89,47 +63,17 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
             }
           }
           timeout::Race::Done(Err(diag)) => self.copy_in_failed(diag, extended).await,
-          timeout::Race::Abort => {
-            self.abort_copy_in().await;
-            if self.shutdown_terminate().await? {
-              return Ok(Control::Close);
-            }
-            self.mark_failed().await;
-            self.rearm_cancel();
-            encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
-            self.sync_txn();
-            self.finish_copy_in_error(extended)
-          }
-          timeout::Race::Timeout(kind) => {
-            self.abort_copy_in().await;
-            self.registry.abort(self.pid);
-            if kind.is_fatal() {
-              self.rollback().await;
-            } else {
-              self.mark_failed().await;
-            }
-            let diag = timeout::timeout_diag(kind);
-            encode::send_diag(&mut self.conn, &diag, timeout::timeout_severity(kind))?;
-            if kind.is_fatal() {
-              return Ok(Control::Close);
-            }
-            self.rearm_cancel();
-            self.sync_txn();
-            self.finish_copy_in_error(extended)
-          }
+          timeout::Race::Abort => self.finish_copy_in_stop(None, extended).await,
+          timeout::Race::Timeout(kind) => self.finish_copy_in_stop(Some(kind), extended).await,
         }
       }
       FeMessage::CopyFail { message } => {
         let _ = self.session.copy_in_abort().await;
-        self.copy_budget = None;
-        self.mark_failed().await;
         let diag = PgDiag::new(
           SQLSTATE_QUERY_CANCELED,
           format!("COPY from stdin failed: {message}"),
         );
-        encode::send_error(&mut self.conn, &diag)?;
-        self.sync_txn();
-        self.finish_copy_in_error(extended)
+        self.copy_in_failed(Box::new(diag), extended).await
       }
       FeMessage::Flush => {
         self.conn.flush().await?;
@@ -138,16 +82,47 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       FeMessage::Sync => Ok(Control::Continue),
       FeMessage::Terminate => Ok(Control::Close),
       _ => {
+        let _ = self.session.copy_in_abort().await;
         let diag = PgDiag::new(
           SQLSTATE_PROTOCOL_VIOLATION,
           "unexpected frontend message during COPY FROM STDIN",
         );
-        let _ = self.session.copy_in_abort().await;
-        self.copy_budget = None;
-        if self.txn != TransactionStatus::Idle {
+        self.copy_in_failed(Box::new(diag), extended).await
+      }
+    }
+  }
+
+  /// Handles cancellation or timeout expiry during an open `COPY FROM STDIN` stream.
+  async fn finish_copy_in_stop(
+    &mut self,
+    kind: Option<TimeoutKind>,
+    extended: bool,
+  ) -> Result<Control> {
+    self.abort_copy_in().await;
+    match kind {
+      None => {
+        if self.shutdown_terminate().await? {
+          return Ok(Control::Close);
+        }
+        self.mark_failed().await;
+        self.rearm_cancel();
+        encode::send_error(&mut self.conn, &timeout::cancel_diag())?;
+        self.sync_txn();
+        self.finish_copy_in_error(extended)
+      }
+      Some(kind) => {
+        self.registry.abort(self.pid);
+        if kind.is_fatal() {
+          self.rollback().await;
+        } else {
           self.mark_failed().await;
         }
-        encode::send_error(&mut self.conn, &diag)?;
+        let diag = timeout::timeout_diag(kind);
+        encode::send_diag(&mut self.conn, &diag, timeout::timeout_severity(kind))?;
+        if kind.is_fatal() {
+          return Ok(Control::Close);
+        }
+        self.rearm_cancel();
         self.sync_txn();
         self.finish_copy_in_error(extended)
       }
@@ -161,7 +136,7 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     extended: bool,
   ) -> Result<Control> {
     self.copy_budget = None;
-    if self.txn == TransactionStatus::InTransaction {
+    if self.txn != TransactionStatus::Idle {
       self.mark_failed().await;
     }
     encode::send_error(&mut self.conn, &diag)?;
@@ -188,20 +163,30 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     abort: &AbortToken,
     extended: bool,
   ) -> Result<Control> {
+    let threshold = self.conn.stream.cfg().flush_threshold;
     loop {
       match timeout::race(self.session.next_copy_out(budget, abort), budget, abort).await {
         timeout::Race::Done(Ok(CopyOutStep::Chunk(chunk))) => {
           encode::send_be(&mut self.conn, &BeMessage::CopyData(&chunk))?;
-          // A `COPY ... TO STDOUT` consumer expects each chunk promptly; the
-          // generic 64 KiB batch threshold would stall small streams.
-          self.conn.flush().await?;
+          if self.conn.stream.pending_out() >= threshold {
+            self.conn.flush().await?;
+          }
         }
         timeout::Race::Done(Ok(CopyOutStep::Done(tag))) => {
           encode::send_copy_out_end(&mut self.conn, &tag)?;
+          if self.conn.stream.pending_out() > 0 {
+            self.conn.flush().await?;
+          }
           return Ok(Control::Continue);
         }
         timeout::Race::Done(Err(diag)) => {
+          if self.txn != TransactionStatus::Idle {
+            self.mark_failed().await;
+          }
           encode::send_error(&mut self.conn, &diag)?;
+          if self.conn.stream.pending_out() > 0 {
+            self.conn.flush().await?;
+          }
           self.sync_txn();
           return self.copy_out_failed(extended);
         }

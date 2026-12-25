@@ -426,8 +426,12 @@ pub(crate) async fn exec_truncate<B: KvStore + Clone + 'static>(
     role_member_li,
     ..EmbedCatalog::default()
   };
+  let backend_pid = ctx
+    .temp_owner
+    .and_then(|pid| i32::try_from(pid).ok())
+    .unwrap_or_else(|| bridge.map_or(0, |b| b.backend_pid));
   for meta in &explicit_meta_li {
-    check_one_table_priv(engine, auth, Some(&cat), meta, PRIV_TRUNCATE)?;
+    check_one_table_priv(engine, auth, Some(&cat), meta, PRIV_TRUNCATE, backend_pid)?;
   }
 
   // Resolve incoming foreign keys to a fixpoint. Every target, including
@@ -451,7 +455,14 @@ pub(crate) async fn exec_truncate<B: KvStore + Clone + 'static>(
       {
         continue;
       }
-      check_one_table_priv(engine, auth, Some(&cat), &incoming.child, PRIV_TRUNCATE)?;
+      check_one_table_priv(
+        engine,
+        auth,
+        Some(&cat),
+        &incoming.child,
+        PRIV_TRUNCATE,
+        backend_pid,
+      )?;
       add_truncate_tree(
         engine,
         auth,

@@ -4,7 +4,7 @@
 
 use std::{error, rc::Rc};
 
-use anydb_base::{ColId, PgDiag, TimeoutBudget, TimeoutCeiling};
+use anydb_base::{ColId, OrgId, PgDiag, TimeoutBudget, TimeoutCeiling};
 use anydb_catalog::{FIRST_NORMAL_TXID, SYS_META_OBJ, TableMeta, handle_col, table_range};
 use anydb_mock_kv::spi::MockKvCluster;
 use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, EngineCtx, auth::auth_lookup};
@@ -446,6 +446,81 @@ fn r17p2_stored_generated_column_backfills_and_checks_unique_and_overflow() -> T
     let fixed = run_sql(&mut restarted, "SELECT id, v FROM ov ORDER BY id").await?;
     assert_eq!(cell_text(&fixed[0], 1).as_deref(), Some("2"));
     assert_eq!(cell_text(&fixed[1], 1).as_deref(), Some("3"));
+    Ok(())
+  })
+}
+
+#[test]
+fn aborted_add_column_keeps_tombstone_and_never_reuses_col_id() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let cluster = MockKvCluster::new();
+    let cfg = AnyDbConfig::default();
+    let keyspace = support::resolve_keyspace(&cluster, &cfg)?;
+    let (store, _metric) = ProbeStore::new(cluster.scoped(keyspace.clone()));
+    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(
+      store, keyspace, &cfg,
+    )?);
+    let (org, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let org_id = OrgId::new(org.tenant_id);
+    let db_id = database.db_id;
+    let auth = auth_lookup(org, database, role).identity.clone();
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+
+    run_sql(&mut session, "CREATE TABLE tomb_t (id int PRIMARY KEY)").await?;
+    run_sql(&mut session, "INSERT INTO tomb_t VALUES (1), (2)").await?;
+
+    // Generated backfill writes 5 for both rows, then UNIQUE constraint
+    // materialization fails with 23505 and calls abort_add_column_job +
+    // merge_version_after_abort.
+    let err = exec_sql(
+      &mut session,
+      "ALTER TABLE tomb_t ADD COLUMN bad_c int GENERATED ALWAYS AS (5) STORED UNIQUE",
+    )
+    .await
+    .err()
+    .ok_or("expected UNIQUE violation during ADD COLUMN")?;
+    assert_eq!(err.sqlstate, "23505");
+
+    let aborted_col_id = {
+      let meta = engine
+        .dir_table_meta(org_id, db_id, "tomb_t")
+        .ok_or("tomb_t missing from catalog dir")?;
+      let tomb = meta
+        .column_li
+        .iter()
+        .find(|col| col.dropped)
+        .ok_or("dropped tombstone column missing after aborted ADD COLUMN")?;
+      tomb.col_id
+    };
+
+    // A subsequent ADD COLUMN must allocate a fresh col_id rather than reusing
+    // the aborted column's identifier, and must not expose stale backfilled 5s.
+    run_sql(
+      &mut session,
+      "ALTER TABLE tomb_t ADD COLUMN good_c int DEFAULT 7",
+    )
+    .await?;
+    let next_col_id = {
+      let meta = engine
+        .dir_table_meta(org_id, db_id, "tomb_t")
+        .ok_or("tomb_t missing from catalog dir")?;
+      meta
+        .column_li
+        .iter()
+        .find(|col| !col.dropped && col.name == "good_c")
+        .ok_or("good_c missing after ADD COLUMN")?
+        .col_id
+    };
+    assert!(
+      next_col_id > aborted_col_id,
+      "good_c col_id ({next_col_id:?}) must exceed aborted tombstone ({aborted_col_id:?})"
+    );
+    let rows = run_sql(&mut session, "SELECT id, good_c FROM tomb_t ORDER BY id").await?;
+    assert_eq!(cell_text(&rows[0], 1).as_deref(), Some("7"));
+    assert_eq!(cell_text(&rows[1], 1).as_deref(), Some("7"));
     Ok(())
   })
 }

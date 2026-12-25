@@ -2,6 +2,7 @@
 
 mod ast_drop;
 mod control_flow;
+mod control_flow_expr;
 mod do_body;
 mod do_span;
 mod dynamic;

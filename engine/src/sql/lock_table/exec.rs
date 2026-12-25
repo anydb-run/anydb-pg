@@ -416,6 +416,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         Some(&catalog),
         &meta,
         mode,
+        self.backend_pid(),
       )?;
       let only = lock_target_only(&parsed.arena, node_id);
       let mut queue = vec![(meta.table_id.get(), meta.name.as_str().to_owned())];

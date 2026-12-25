@@ -577,6 +577,8 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       plan_cache: shared_plan_cache_bytes(PLAN_CACHE_BYTE_CAP, CachedPlanEntry::heap_bytes)
         .map_err(|err| Error::Config(Box::new(err.to_string())))?,
       plan_cache_gen: Cell::new(0),
+      org_plan_gen: RefCell::new(HashMap::default()),
+      db_plan_gen: RefCell::new(HashMap::default()),
       work_mem: cfg.work_mem,
       default_org_timeout: cfg.default_org_timeout,
       on_conflict_defer_autoid: cfg.on_conflict_defer_autoid,

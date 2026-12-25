@@ -1,8 +1,19 @@
 use anydb_base::DatabaseId;
+use anydb_catalog::SchemaFence;
 use anydb_spi_rel::RelTxn;
 
 use super::*;
 use crate::engine::OrgId;
+
+/// Options controlling one [`EmbedSqlSession::finish_autocommit_txn`] pass.
+pub(in crate::sql) struct AutocommitFinishReq<'a> {
+  pub budget: TimeoutBudget,
+  pub abort: &'a AbortToken,
+  pub fence_li: &'a [SchemaFence],
+  pub fence_armed: bool,
+  pub fast_committed: bool,
+  pub clear_cursors: bool,
+}
 
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   /// Starts or keeps the transaction of an explicit `BEGIN` block.
@@ -75,25 +86,22 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .notify_buf
       .savepoint(name)
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
-    self
-      .guc
-      .savepoint_li
-      .push((name.to_owned(), self.guc.undo_li.len()));
+    self.guc.savepoint_li.push(name, self.guc.undo_li.len());
     self.ensure_plugin_txn();
     let mark = self
       .txn
       .plugin_txn
       .as_ref()
       .map_or(0, |state| state.borrow().savepoint());
-    self.txn.plugin_savepoint_li.push((name.to_owned(), mark));
+    self.txn.plugin_savepoint_li.push(name, mark);
     self
       .txn
       .routine_savepoint_li
-      .push((name.to_owned(), self.txn.pending_routine_li.len()));
+      .push(name, self.txn.pending_routine_li.len());
     self
       .txn
       .index_savepoint_li
-      .push((name.to_owned(), self.txn.index_overlay.borrow().len()));
+      .push(name, self.txn.index_overlay.borrow().len());
     self.txn.after_trigger.borrow_mut().savepoint(name);
     self.output.out_tag = String::from("SAVEPOINT");
     Ok(())
@@ -120,38 +128,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     // PostgreSQL releases the target savepoint and every savepoint established
     // after it, so truncate the stacks instead of removing one entry.
-    if let Some(pos) = self
-      .guc
-      .savepoint_li
-      .iter()
-      .rposition(|(saved, _)| saved == name)
-    {
-      self.guc.savepoint_li.truncate(pos);
-    }
-    if let Some(pos) = self
-      .txn
-      .plugin_savepoint_li
-      .iter()
-      .rposition(|(saved, ..)| saved == name)
-    {
-      self.txn.plugin_savepoint_li.truncate(pos);
-    }
-    if let Some(pos) = self
-      .txn
-      .routine_savepoint_li
-      .iter()
-      .rposition(|(saved, _)| saved == name)
-    {
-      self.txn.routine_savepoint_li.truncate(pos);
-    }
-    if let Some(pos) = self
-      .txn
-      .index_savepoint_li
-      .iter()
-      .rposition(|(saved, _)| saved == name)
-    {
-      self.txn.index_savepoint_li.truncate(pos);
-    }
+    self.guc.savepoint_li.release(name);
+    self.txn.plugin_savepoint_li.release(name);
+    self.txn.routine_savepoint_li.release(name);
+    self.txn.index_savepoint_li.release(name);
     self.txn.after_trigger.borrow_mut().release_savepoint(name);
     self.output.out_tag = String::from("RELEASE");
     Ok(())
@@ -178,39 +158,16 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .rollback_to_savepoint(name)
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))?;
     self.rollback_local_guc_to(name);
-    if let Some(pos) = self
-      .txn
-      .routine_savepoint_li
-      .iter()
-      .rposition(|(saved, _)| saved == name)
-    {
-      let (_, pending_mark) = self.txn.routine_savepoint_li[pos];
+    if let Some(pending_mark) = self.txn.routine_savepoint_li.rollback_to(name) {
       self.txn.pending_routine_li.truncate(pending_mark);
-      self.txn.routine_savepoint_li.truncate(pos + 1);
     }
-    if let Some(pos) = self
-      .txn
-      .index_savepoint_li
-      .iter()
-      .rposition(|(saved, _)| saved == name)
-    {
-      let (_, undo_mark) = self.txn.index_savepoint_li[pos];
+    if let Some(undo_mark) = self.txn.index_savepoint_li.rollback_to(name) {
       self.rollback_index_overlay_to(undo_mark);
-      self.txn.index_savepoint_li.truncate(pos + 1);
     }
-    let mark = self
-      .txn
-      .plugin_savepoint_li
-      .iter()
-      .rposition(|(saved, ..)| saved == name);
-    if let Some(pos) = mark {
-      let (_, mark) = self.txn.plugin_savepoint_li[pos];
+    if let Some(mark) = self.txn.plugin_savepoint_li.rollback_to(name) {
       self
         .rollback_plugin_to(mark, TimeoutBudget::empty())
         .await?;
-      // PostgreSQL discards every savepoint established after the target, so
-      // stale child marks must not survive a nested `ROLLBACK TO`.
-      self.txn.plugin_savepoint_li.truncate(pos + 1);
     }
     AfterTriggerState::rollback_to(&self.txn.after_trigger, name)
       .await
@@ -337,6 +294,140 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     Ok(())
   }
 
+  /// Publishes every staged `NOTIFY` payload after a durable commit.
+  pub(in crate::sql) fn deliver_committed_notifies(&mut self) {
+    if self.txn.notify_buf.is_empty() {
+      return;
+    }
+    let committed = self.txn.notify_buf.commit();
+    self.engine.tier2.deliver_from(
+      u32::try_from(self.backend_pid()).unwrap_or(0),
+      OrgId::new(self.identity.auth.tenant_id.get()),
+      DatabaseId::new(self.identity.auth.db_id.get()),
+      &committed,
+    );
+  }
+
+  /// Rolls back any open transaction and resets all transaction-scoped staging
+  /// buffers, advisory locks, triggers, overlays, and `SET LOCAL` GUCs.
+  pub(in crate::sql) async fn reset_txn_after_abort(
+    &mut self,
+    budget: TimeoutBudget,
+    clear_cursors: bool,
+  ) -> PgResult<()> {
+    let pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+    let rollback_err = if let Some(txn_rc) = self.txn.shared.take() {
+      txn_rc.lock().await.rollback().await.err()
+    } else {
+      None
+    };
+    if let Some(rel_txn) = self.txn.static_rel_txn.lock().await.take()
+      && let Err(err) = rel_txn.rollback().await
+    {
+      log::warn!("static relational transaction rollback failed: {err}");
+    }
+    // Release only after the rollback settled, so an aborted transaction never
+    // drops its locks before its writes are discarded.
+    self.engine.release_active_txn(pid);
+    if self.engine.cluster.advisory.held_cnt() > 0 {
+      self.release_xact_advisory().await;
+    }
+    self.gin_discard();
+    self.clear_pending_routine();
+    self.rollback_index_overlay();
+    self.txn.notify_buf.rollback();
+    AfterTriggerState::clear_all(&self.txn.after_trigger).await;
+    self.restore_local_guc();
+    let plugin_err = self.rollback_plugin_txn(budget).await.err();
+    self.txn.read_only = false;
+    self.txn.explicit = false;
+    if clear_cursors {
+      self.plan.cursor.clear();
+    }
+    self.txn.start = None;
+    self.txn.state = TransactionStatus::Idle;
+    if let Some(err) = &rollback_err {
+      log::warn!("transaction rollback failed: {err}");
+    }
+    if let Some(err) = &plugin_err {
+      log::warn!("plugin transaction finalisation failed: {err:?}");
+    }
+    if let Some(err) = plugin_err {
+      return Err(err);
+    }
+    rollback_err.map_or(Ok(()), |err| Err(store_diag(err)))
+  }
+
+  /// Finalizes an autocommit transaction once statement execution finishes.
+  pub(in crate::sql) async fn finish_autocommit_txn(
+    &mut self,
+    req: AutocommitFinishReq<'_>,
+  ) -> PgResult<()> {
+    let AutocommitFinishReq {
+      budget,
+      abort,
+      fence_li,
+      fence_armed,
+      fast_committed,
+      clear_cursors,
+    } = req;
+    if !fast_committed
+      && self.txn.shared.is_some()
+      && self.txn.after_trigger.borrow().has_pending_deferred()
+      && let Err(err) = self.flush_deferred_triggers(budget, abort).await
+    {
+      if let Err(cleanup_err) = self.reset_txn_after_abort(budget, clear_cursors).await {
+        log::debug!("cleanup after deferred-trigger failure reported: {cleanup_err:?}");
+      }
+      return Err(err);
+    }
+    AfterTriggerState::clear_all(&self.txn.after_trigger).await;
+    if let Some(txn_rc) = self.txn.shared.take() {
+      let dirty = self.autocommit_txn_dirty();
+      let pristine = !dirty && txn_rc.lock().await.is_autocommit_read_pristine();
+      if !fast_committed
+        && !pristine
+        && let Err(err) = self.commit_txn(txn_rc, budget).await
+      {
+        if let Err(cleanup_err) = self.reset_txn_after_abort(budget, clear_cursors).await {
+          log::debug!("cleanup after autocommit failure reported: {cleanup_err:?}");
+        }
+        return Err(err);
+      }
+      if fence_armed && !fast_committed && !pristine {
+        let now = Instant::now();
+        for fence in fence_li {
+          self.engine.record_schema_fence_verified(fence, now);
+        }
+      }
+    }
+    let rel_txn = self.txn.static_rel_txn.lock().await.take();
+    if let Some(rel_txn) = rel_txn
+      && let Err(err) = rel_txn.commit().await
+    {
+      if let Err(cleanup_err) = self.reset_txn_after_abort(budget, clear_cursors).await {
+        log::debug!("cleanup after static-rel commit failure reported: {cleanup_err:?}");
+      }
+      return Err(pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()));
+    }
+    let pid = u32::try_from(self.advisory_session()).unwrap_or(0);
+    self.engine.release_active_txn(pid);
+    if self.engine.cluster.advisory.held_cnt() > 0 {
+      self.release_xact_advisory().await;
+    }
+    self.commit_plugin_txn();
+    self.deliver_committed_notifies();
+    self.restore_local_guc();
+    self.txn.read_only = false;
+    self.txn.explicit = false;
+    if clear_cursors {
+      self.plan.cursor.clear();
+    }
+    self.txn.start = None;
+    self.txn.state = TransactionStatus::Idle;
+    Ok(())
+  }
+
   pub(in crate::sql) async fn exec_commit(
     &mut self,
     budget: TimeoutBudget,
@@ -348,62 +439,18 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     self.plan.cursor.clear();
     self.clear_ended_txn_portals();
     if self.txn.state == TransactionStatus::FailedTransaction {
-      if let Some(txn_rc) = self.txn.shared.take()
-        && let Err(err) = txn_rc.lock().await.rollback().await
-      {
-        log::warn!("transaction rollback failed: {err}");
+      if let Err(err) = pinned(|| self.reset_txn_after_abort(budget, false)).await {
+        log::debug!("failed-transaction rollback on COMMIT reported: {err:?}");
       }
-      if let Some(rel_txn) = self.txn.static_rel_txn.lock().await.take() {
-        let _ = rel_txn.rollback().await;
-      }
-      // Transaction-level advisory locks are released only after the rollback
-      // completed, so a waiter never observes the lock before the abort.
-      self.engine.release_active_txn(pid);
-      if self.engine.cluster.advisory.held_cnt() > 0 {
-        pinned(|| self.release_xact_advisory()).await;
-      }
-      self.gin_discard();
-      self.clear_pending_routine();
-      self.rollback_index_overlay();
-      self.txn.notify_buf.rollback();
-      pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
-      self.restore_local_guc();
-      if let Err(rollback_err) = pinned(|| self.rollback_plugin_txn(budget)).await {
-        log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
-      }
-      self.txn.read_only = false;
-      self.txn.explicit = false;
-      self.txn.state = TransactionStatus::Idle;
       self.output.out_tag = String::from("ROLLBACK");
       return Ok(());
     }
     if self.txn.after_trigger.borrow().has_pending_deferred()
       && let Err(err) = pinned(|| self.flush_deferred_triggers(budget, abort)).await
     {
-      if let Some(txn_rc) = self.txn.shared.take()
-        && let Err(rollback_err) = txn_rc.lock().await.rollback().await
-      {
-        log::warn!("transaction rollback failed: {rollback_err}");
+      if let Err(cleanup_err) = pinned(|| self.reset_txn_after_abort(budget, false)).await {
+        log::debug!("cleanup after COMMIT deferred-trigger failure reported: {cleanup_err:?}");
       }
-      if let Some(rel_txn) = self.txn.static_rel_txn.lock().await.take() {
-        let _ = rel_txn.rollback().await;
-      }
-      self.engine.release_active_txn(pid);
-      if self.engine.cluster.advisory.held_cnt() > 0 {
-        pinned(|| self.release_xact_advisory()).await;
-      }
-      self.gin_discard();
-      self.clear_pending_routine();
-      self.rollback_index_overlay();
-      self.txn.notify_buf.rollback();
-      pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
-      self.restore_local_guc();
-      if let Err(rollback_err) = pinned(|| self.rollback_plugin_txn(budget)).await {
-        log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
-      }
-      self.txn.read_only = false;
-      self.txn.explicit = false;
-      self.txn.state = TransactionStatus::Idle;
       return Err(err);
     }
     pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
@@ -413,24 +460,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         // Detach only after the failed commit settled; a cancelled commit
         // keeps the handle so the session Drop can still roll it back.
         self.txn.shared = None;
-        if let Some(rel_txn) = self.txn.static_rel_txn.lock().await.take() {
-          let _ = rel_txn.rollback().await;
+        if let Err(cleanup_err) = pinned(|| self.reset_txn_after_abort(budget, false)).await {
+          log::debug!("cleanup after COMMIT failure reported: {cleanup_err:?}");
         }
-        self.engine.release_active_txn(pid);
-        if self.engine.cluster.advisory.held_cnt() > 0 {
-          pinned(|| self.release_xact_advisory()).await;
-        }
-        self.gin_discard();
-        self.clear_pending_routine();
-        self.rollback_index_overlay();
-        self.txn.notify_buf.rollback();
-        self.restore_local_guc();
-        if let Err(rollback_err) = pinned(|| self.rollback_plugin_txn(budget)).await {
-          log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
-        }
-        self.txn.read_only = false;
-        self.txn.explicit = false;
-        self.txn.state = TransactionStatus::Idle;
         return Err(err);
       }
       self.txn.shared = None;
@@ -456,13 +488,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     self.restore_local_guc();
     self.txn.read_only = false;
     self.txn.explicit = false;
-    let committed = self.txn.notify_buf.commit();
-    self.engine.tier2.deliver_from(
-      u32::try_from(self.backend_pid()).unwrap_or(0),
-      OrgId::new(self.identity.auth.tenant_id.get()),
-      DatabaseId::new(self.identity.auth.db_id.get()),
-      &committed,
-    );
+    self.deliver_committed_notifies();
     self.txn.state = TransactionStatus::Idle;
     self.output.out_tag = String::from("COMMIT");
     match routine_err {
@@ -472,44 +498,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   }
 
   pub(in crate::sql) async fn exec_rollback(&mut self) -> PgResult<()> {
-    self.txn.start = None;
     // Non-holdable cursors and portals close when their transaction ends.
     self.plan.cursor.clear();
     self.clear_ended_txn_portals();
-    let rollback_err = if let Some(txn_rc) = self.txn.shared.take() {
-      txn_rc.lock().await.rollback().await.err()
-    } else {
-      None
-    };
-    if let Some(rel_txn) = self.txn.static_rel_txn.lock().await.take() {
-      let _ = rel_txn.rollback().await;
-    }
-    self
-      .engine
-      .release_active_txn(u32::try_from(self.advisory_session()).unwrap_or(0));
-    // Release only after the rollback settled, so an aborted transaction never
-    // drops its locks before its writes are discarded.
-    self.release_xact_advisory().await;
-    // A failed rollback must not leave staged mutations or session state for
-    // the next statement, so reset everything before reporting the error.
-    self.gin_discard();
-    self.clear_pending_routine();
-    self.rollback_index_overlay();
-    self.txn.notify_buf.rollback();
-    AfterTriggerState::clear_all(&self.txn.after_trigger).await;
-    self.restore_local_guc();
-    let plugin_err = self.rollback_plugin_txn(TimeoutBudget::empty()).await.err();
-    self.txn.read_only = false;
-    self.txn.explicit = false;
-    self.txn.state = TransactionStatus::Idle;
     self.output.out_tag = String::from("ROLLBACK");
-    if let Some(err) = &rollback_err {
-      log::warn!("transaction rollback failed: {err}");
-    }
-    if let Some(err) = plugin_err {
-      return Err(err);
-    }
-    rollback_err.map_or(Ok(()), |err| Err(store_diag(err)))
+    pinned(|| self.reset_txn_after_abort(TimeoutBudget::empty(), false)).await
   }
 
   /// Drops every portal of the ending transaction.
@@ -539,32 +532,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     if explicit {
       self.txn.after_trigger.borrow_mut().clear_query_stack_sync();
       self.txn.state = TransactionStatus::FailedTransaction;
-    } else {
-      if let Some(txn_rc) = self.txn.shared.take()
-        && let Err(err) = txn_rc.lock().await.rollback().await
-      {
-        log::warn!("transaction rollback failed: {err}");
-      }
-      if let Some(rel_txn) = self.txn.static_rel_txn.lock().await.take() {
-        let _ = rel_txn.rollback().await;
-      }
-      // Releasing after the rollback keeps an aborted statement from exposing
-      // its transaction-level locks before its writes are gone.
-      self.release_xact_advisory().await;
-      self.gin_discard();
-      self.clear_pending_routine();
-      self.rollback_index_overlay();
-      self.txn.notify_buf.rollback();
-      pinned(|| AfterTriggerState::clear_all(&self.txn.after_trigger)).await;
-      self.restore_local_guc();
-      if let Err(rollback_err) = pinned(|| self.rollback_plugin_txn(TimeoutBudget::empty())).await {
-        log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
-      }
-      self.txn.read_only = false;
-      self.txn.explicit = false;
-      self.plan.cursor.clear();
-      self.txn.start = None;
-      self.txn.state = TransactionStatus::Idle;
+    } else if let Err(err) =
+      pinned(|| self.reset_txn_after_abort(TimeoutBudget::empty(), true)).await
+    {
+      log::debug!("statement abort cleanup reported: {err:?}");
     }
     Ok(())
   }

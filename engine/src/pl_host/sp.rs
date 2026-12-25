@@ -13,13 +13,17 @@ use anydb_pg_server::notify::{
 use anydb_spi_kv::KvStore;
 use anydb_store::{SqlTxn, SqlTxnCfg};
 
-use super::host::{EmbedRoutineHost, sp_mark::SpMark};
+use super::{
+  host::{EmbedRoutineHost, sp_mark::SpMark},
+  util::pl_diag,
+};
 use crate::{
   engine::OrgId,
-  plugin_txn::revert_plugin_undo,
+  plugin_txn::{commit_plugin_state, revert_plugin_undo},
   sql::{
     dml_host::{HnswUsageCtx, flush_hnsw},
     exec_bridge::store_diag,
+    publish_index_overlay_in,
   },
   tier2::{AfterTriggerState, DeferredFireReq, GinDocAllocator, GinOp, GinWriteCtx},
 };
@@ -210,6 +214,10 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
         self.hnsw_pending.borrow_mut().clear();
         return Err(store_pl(err));
       }
+      for (table_id, fence) in self.index_overlay.borrow().base_fences() {
+        guard.clear_schema_fence(table_id);
+        guard.set_schema_fence(fence);
+      }
       match guard.commit().await {
         Ok(outcome) => (outcome, start_ts, gin_applied),
         Err(err) => {
@@ -220,6 +228,12 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
       }
     };
     let (outcome, start_ts, gin_applied) = outcome;
+    let published_overlay = publish_index_overlay_in(&self.engine, &self.index_overlay);
+    commit_plugin_state(&self.engine, &mut self.plugin_txn.borrow_mut());
+    if published_overlay || self.ddl_changed.get() {
+      let catalog = self.reload_catalog().map_err(pl_diag)?;
+      self.refresh_catalog(catalog);
+    }
     {
       let auth = self.auth.borrow();
       self
@@ -259,6 +273,9 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     self.savepoint_li.borrow_mut().clear();
     self.fk_ref_cache.borrow_mut().clear();
     AfterTriggerState::clear_all(&self.after_trigger).await;
+    self.ddl_changed.set(false);
+    let catalog = self.reload_catalog().map_err(pl_diag)?;
+    self.refresh_catalog(catalog);
     self.txn_ended.set(true);
     self.reopen_txn().await?;
     flush_res.map_err(|err| PlError::raise("XX000", err.message.to_string()))
@@ -299,6 +316,9 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
         .map_err(|err| PlError::raise(err.sqlstate, err.message.to_string()))?;
     }
     AfterTriggerState::clear_all(&self.after_trigger).await;
+    self.ddl_changed.set(false);
+    let catalog = self.reload_catalog().map_err(pl_diag)?;
+    self.refresh_catalog(catalog);
     self.txn_ended.set(true);
     self.reopen_txn().await
   }

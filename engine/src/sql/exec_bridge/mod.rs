@@ -10,8 +10,6 @@ use std::{rc::Rc, time::Instant};
 /// Enclosing-row stack forwarded to a leaf builder.
 pub(super) type LeafOuter<'a> = Option<&'a OuterRowCell>;
 
-#[doc(hidden)]
-pub use analyze::{check_temp_schema_usage, insert_temp_schema_for_test};
 use anydb_base::{
   ColId, Error, IndexId, KeyBound, KeyRange, LockStrength as AstLockStrength,
   LockStrength as StoreLockStrength, LockWait as AstLockWait, LockWait, OidMap, OrgId, OwnedDatum,
@@ -101,6 +99,7 @@ mod pk;
 mod pk_bound;
 mod pred;
 mod prelude;
+mod priv_check;
 mod range;
 mod row;
 mod scalar_cache;
@@ -111,10 +110,7 @@ mod stream;
 mod sys_host;
 
 pub(crate) use self::{
-  analyze::{
-    AnalyzeTarget, ObjPrivReq, check_billing_privilege, check_obj_priv, check_one_table_priv,
-    check_plan_table_priv, check_plan_table_priv_with_transition, execute_analyze,
-  },
+  analyze::{AnalyzeTarget, execute_analyze},
   ctx::{
     BridgeCtx, FlatStreamOut, GucUpdateLi, PgHost, PgQueryHost, TransitionTableMap,
     exec_query_tracker, exec_spill_dir, execute_query_plan, execute_query_plan_rc,
@@ -136,6 +132,10 @@ pub(crate) use self::{
   fast_update::{FastFence, PointUpdateFastPlan, execute_point_update_fast},
   host::{PartSysHostReq, build_sys_host_for_part, plan_uses_ext},
   pk::{extract_dml_pk_range_li, extract_pk_point_handle_li, select_dml_secondary_index},
+  priv_check::{
+    ObjPrivReq, check_billing_privilege, check_obj_priv, check_one_table_priv,
+    check_plan_table_priv, check_plan_table_priv_with_transition,
+  },
   row::{
     assignment_li, build_usage_snapshot, col_ref_li, encode_pk_handle, expr_ref_li, handle_col,
     pk_col_li, row_handle_for_insert, target_pk_col_li,

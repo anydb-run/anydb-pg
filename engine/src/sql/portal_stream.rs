@@ -5,7 +5,6 @@ use core::cell::Cell;
 use anydb_base::DatabaseId;
 use anydb_exec::Error;
 use anydb_spi_kv::KvStore;
-use anydb_spi_rel::RelTxn;
 use anydb_spi_type::TableId;
 
 use super::{
@@ -118,6 +117,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       &self.identity.auth,
       Some(catalog.as_ref()),
       &plan,
+      self.backend_pid(),
     )?;
     let fresh_txn = self.txn.shared.is_none();
     if fresh_txn {
@@ -421,44 +421,17 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         pinned(|| self.discard_idle_txn(budget)).await;
         return Err(err);
       }
-      if self.txn.shared.is_some()
-        && self.txn.after_trigger.borrow().has_pending_deferred()
-        && let Err(err) = pinned(|| self.flush_deferred_triggers(budget, &abort)).await
-      {
-        pinned(|| self.discard_idle_txn(budget)).await;
-        return Err(err);
-      }
-      AfterTriggerState::clear_all(&self.txn.after_trigger).await;
-      if let Some(txn_rc) = self.txn.shared.take() {
-        let dirty = self.autocommit_txn_dirty();
-        let pristine = !dirty && txn_rc.lock().await.is_autocommit_read_pristine();
-        if !pristine && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await {
-          pinned(|| self.discard_idle_txn(budget)).await;
-          return Err(err);
-        }
-        if fence_armed
-          && !pristine
-          && let Some(fence) = schema_fence
-        {
-          self
-            .engine
-            .record_schema_fence_verified(&fence, Instant::now());
-        }
-      }
-      if self.engine.cluster.advisory.held_cnt() > 0 {
-        pinned(|| self.release_xact_advisory()).await;
-      }
-      if !self.txn.notify_buf.is_empty() {
-        let committed = self.txn.notify_buf.commit();
-        self.engine.tier2.deliver_from(
-          u32::try_from(self.backend_pid()).unwrap_or(0),
-          OrgId::new(self.identity.auth.tenant_id.get()),
-          DatabaseId::new(self.identity.auth.db_id.get()),
-          &committed,
-        );
-      }
-      self.txn.start = None;
-      self.txn.state = TransactionStatus::Idle;
+      pinned(|| {
+        self.finish_autocommit_txn(txn::control::AutocommitFinishReq {
+          budget,
+          abort: &abort,
+          fence_li: schema_fence.as_slice(),
+          fence_armed,
+          fast_committed: false,
+          clear_cursors: false,
+        })
+      })
+      .await?;
     } else if !guc_write_li.is_empty()
       && let Err(err) = pinned(|| self.apply_guc_write_li(guc_write_li, budget)).await
     {
@@ -471,24 +444,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
 
   /// Drops an idle autocommit transaction after stream error or early portal close.
   pub(super) async fn discard_idle_txn(&mut self, budget: TimeoutBudget) {
-    if let Some(txn_rc) = self.txn.shared.take() {
-      let _ = txn_rc.lock().await.rollback().await;
+    if let Err(err) = self.reset_txn_after_abort(budget, false).await {
+      log::debug!("discarding idle transaction reported: {err:?}");
     }
-    if let Some(rel_txn) = self.txn.static_rel_txn.lock().await.take() {
-      let _ = rel_txn.rollback().await;
-    }
-    self.release_xact_advisory().await;
-    self.gin_discard();
-    self.clear_pending_routine();
-    self.txn.notify_buf.rollback();
-    AfterTriggerState::clear_all(&self.txn.after_trigger).await;
-    self.restore_local_guc();
-    if let Err(rollback_err) = self.rollback_plugin_txn(budget).await {
-      log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
-    }
-    self.txn.read_only = false;
-    self.txn.start = None;
-    self.txn.state = TransactionStatus::Idle;
   }
 }
 

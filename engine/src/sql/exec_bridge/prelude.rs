@@ -1,9 +1,7 @@
 //! Sibling items shared by the split `exec_bridge` submodules.
 
 pub(super) use super::{
-  analyze::{
-    check_billing_privilege, check_plan_table_priv_with_transition_in, check_view_select_priv_in,
-  },
+  priv_check::{check_billing_privilege, check_plan_table_priv_with_transition, check_view_select_priv},
   ctx::{BridgeCtx, PgHost, PgQueryHost, execute_query_plan, pushdown_index_range},
   diag::{exec_diag, internal, is_schema_fence_err, now_sec, plan_diag_err, store_diag},
   exec_provider::PgQueryProvider,

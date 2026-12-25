@@ -18,6 +18,7 @@ use super::{
   prelude::*,
   routine::{expr_unquoted_text, schema_id_for_name},
 };
+use crate::plugin_txn::revert_plugin_undo;
 
 /// Installs one built-in extension and commits its catalog row atomically.
 ///
@@ -74,27 +75,54 @@ pub(super) async fn install_builtin_scope<B: KvStore + Clone + 'static>(
     }
   }
   if let Err(err) = persist_extension_record(engine, auth, pext, plugin_txn, budget).await {
-    let mut registry = engine.plugin.reg.borrow_mut();
-    match plugin_txn {
-      Some(state_rc) => {
-        let mut state = state_rc.borrow_mut();
-        let undo_li = state.rollback_to(mark.unwrap_or(0));
-        let registry_op_li = undo_li
-          .into_iter()
-          .filter_map(|op| match op {
-            DbUndoOp::Registry(op) => Some(op),
-            _ => None,
-          })
-          .collect();
-        registry.apply_undo_li_in(scope, registry_op_li);
-      }
-      None => {
-        let undo_li = local_delta.take_all();
-        registry.apply_undo_li_in(scope, undo_li);
-      }
-    }
-    engine.plugin.host.bump_epoch();
+    let local_ops = local_delta
+      .take_all()
+      .into_iter()
+      .map(DbUndoOp::Registry)
+      .collect();
+    revert_failed_plugin_ddl(engine, scope, plugin_txn, mark, local_ops, budget).await;
     return Err(err);
+  }
+  Ok(())
+}
+
+/// Reverts in-memory registry and host delta entries when persistent catalog I/O fails.
+pub(super) async fn revert_failed_plugin_ddl<B: KvStore + Clone + 'static>(
+  engine: &EngineCtx<B>,
+  scope: PluginScope,
+  plugin_txn: Option<&Rc<RefCell<PluginTxnState>>>,
+  mark: Option<usize>,
+  local_ops: Vec<DbUndoOp>,
+  budget: TimeoutBudget,
+) {
+  let undo_li = match plugin_txn {
+    Some(state_rc) => state_rc.borrow_mut().rollback_to(mark.unwrap_or(0)),
+    None => local_ops,
+  };
+  if !undo_li.is_empty() {
+    let _ = revert_plugin_undo(engine, scope, undo_li, budget).await;
+  }
+  engine.plugin.host.bump_epoch();
+}
+
+/// Validates that `requested` matches the built-in manifest's default version.
+pub(super) fn validate_builtin_version<B: KvStore + Clone + 'static>(
+  engine: &EngineCtx<B>,
+  name: &str,
+  requested: &str,
+) -> PgResult<()> {
+  let reg = engine.plugin.reg.borrow();
+  let Some(manifest) = reg.builtin_manifest(name) else {
+    return Err(pg_error(
+      "22000",
+      format!("extension \"{name}\" has no update script for version \"{requested}\""),
+    ));
+  };
+  if requested != manifest.default_version.as_ref() {
+    return Err(pg_error(
+      "22000",
+      format!("extension \"{name}\" has no installation script for version \"{requested}\""),
+    ));
   }
   Ok(())
 }
@@ -309,13 +337,10 @@ pub(super) async fn validate_builtin_install<B: KvStore + Clone + 'static>(
   budget: TimeoutBudget,
 ) -> PgResult<()> {
   let manifest = engine.plugin.reg.borrow().builtin_manifest(name);
-  if let (Some(requested), Some(manifest)) = (version, manifest.as_ref())
-    && requested != manifest.default_version.as_ref()
+  if let Some(requested) = version
+    && manifest.is_some()
   {
-    return Err(pg_error(
-      "22000",
-      format!("extension \"{name}\" has no installation script for version \"{requested}\""),
-    ));
+    validate_builtin_version(engine, name, requested)?;
   }
   if !cascade && let Some(manifest) = manifest.as_ref() {
     for dep in manifest.require_li.iter() {

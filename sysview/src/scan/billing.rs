@@ -34,13 +34,22 @@ pub(super) fn resolve_state<S: MetaSource>(
       row_li: db_role_setting_row_li(source, ctx, scope_li),
       next: 0,
     },
-    RelSource::Catalog(CatalogKind::DbRoleSetting) => State::Table {
-      kind: CatalogKind::DbRoleSetting,
-      scope: 0,
-      index: 0,
-      table: None,
-      inner: 0,
-    },
+    RelSource::Catalog(CatalogKind::DbRoleSetting) => {
+      let mut db_org_li = Vec::with_capacity(scope_li.len());
+      let mut seen = HashSet::default();
+      for pos in scope_li {
+        if seen.insert(pos.org) {
+          db_org_li.push(pos.org);
+        }
+      }
+      State::DbRoleSetting(Box::new(DbRoleSettingCursor {
+        db_org_li,
+        role_org_li: role_org_li(ctx, source, scope_li),
+        org_index: 0,
+        index: 0,
+        in_roles: false,
+      }))
+    }
     RelSource::Catalog(CatalogKind::AuthId) if !ctx.session.is_superuser => State::Done,
     RelSource::Catalog(kind)
       if matches!(
@@ -60,19 +69,13 @@ pub(super) fn resolve_state<S: MetaSource>(
       oid_by_name: HashMap::default(),
       loaded: false,
     })),
-    RelSource::Catalog(kind)
-      if matches!(
+    RelSource::Catalog(kind @ (CatalogKind::Role | CatalogKind::AuthId)) => {
+      State::Role(Box::new(RoleCursor {
         kind,
-        CatalogKind::Role | CatalogKind::AuthId | CatalogKind::AuthMember
-      ) =>
-    {
-      State::Table {
-        kind,
-        scope: 0,
+        org_li: role_org_li(ctx, source, scope_li),
+        org_index: 0,
         index: 0,
-        table: None,
-        inner: 0,
-      }
+      }))
     }
     RelSource::Catalog(kind) => resolve_catalog_state(kind, source, ctx, scope_li, lookup),
     RelSource::Information(kind) => match kind {
@@ -152,13 +155,37 @@ pub(super) fn resolve_state<S: MetaSource>(
       row_li: billing_row_li(BillingKind::UserUsage, source, ctx, scope_li),
       next: 0,
     },
-    RelSource::Billing(_) => State::Table {
-      kind: CatalogKind::Class,
-      scope: 0,
-      index: 0,
-      table: None,
-      inner: 0,
-    },
+    RelSource::Billing(kind) => {
+      let (org_li, scope_set) = match kind {
+        BillingKind::OrgUsage => {
+          let mut org_li = Vec::new();
+          let mut seen = HashSet::default();
+          for pos in scope_li {
+            if ctx.session.admits(pos.org, pos.db) && seen.insert(pos.org) {
+              org_li.push(pos.org);
+            }
+          }
+          (org_li, HashSet::default())
+        }
+        BillingKind::UsageHourly => {
+          let mut scope_set = HashSet::default();
+          for pos in scope_li {
+            if ctx.session.admits(pos.org, pos.db) {
+              scope_set.insert((pos.org.get(), pos.db.get()));
+            }
+          }
+          (Vec::new(), scope_set)
+        }
+        _ => (Vec::new(), HashSet::default()),
+      };
+      State::Billing(Box::new(BillingCursor {
+        kind,
+        scope_index: 0,
+        index: 0,
+        org_li,
+        scope_set,
+      }))
+    }
   }
 }
 

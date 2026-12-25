@@ -14,7 +14,9 @@ use anydb_base::{
 };
 use anydb_plan::plan_cache::SharedPlanCache;
 use anydb_usage::{HOUR_MS, LocalMetaUsageBatch, LocalMetaUsageMap, LocalUsageBatch};
+use hio::yield_now;
 use hio_chan::{AsyncTx, TrySendErr, spsc};
+use hio_ctrl::ExpBackoff;
 use hio_exec::{sleep, timeout};
 
 use super::{
@@ -62,7 +64,7 @@ pub(crate) const PLAN_CACHE_BYTE_CAP: usize = 32 * 1024 * 1024;
 pub(crate) type LocalUsageTx = AsyncTx<spsc::Ring<LocalUsageBatch>>;
 
 /// Retries one metadata batch until the shared ring accepts it or the bounded
-/// shutdown wait expires.
+/// shutdown wait expires, yielding first before backing off exponentially.
 async fn send_meta_batch_backpressure(
   sink: &UsageSink,
   batch: LocalMetaUsageBatch,
@@ -70,15 +72,24 @@ async fn send_meta_batch_backpressure(
 ) -> CoreResult<(), LocalMetaUsageBatch> {
   let start = Instant::now();
   let mut pending = batch;
+  let mut yield_cnt = 0_u8;
+  let mut backoff = ExpBackoff::new(50, 5_000, 7).state();
   loop {
     match sink.try_send_meta_batch(pending) {
       Ok(()) => return Ok(()),
       Err(batch) => pending = batch,
     }
-    if sink.is_closed() || start.elapsed() >= wait {
+    let elapsed = start.elapsed();
+    if sink.is_closed() || elapsed >= wait {
       return Err(pending);
     }
-    sleep(Duration::from_millis(1)).await;
+    if yield_cnt < 4 {
+      yield_cnt += 1;
+      yield_now().await;
+    } else {
+      let rem = wait.saturating_sub(elapsed);
+      sleep(backoff.next_delay().min(rem)).await;
+    }
   }
 }
 
@@ -656,6 +667,9 @@ pub(crate) struct ClusterPlane<B: KvStore> {
   pub(crate) conn_slot_map: RefCell<HashMap<u64, usize>>,
 }
 
+/// Per-database plan-cache generation counter map.
+pub(crate) type DbPlanGenMap = HashMap<(OrgId, DatabaseId), u64>;
+
 /// Runtime knobs, billing and GC control of one core.
 pub(crate) struct RuntimePlane {
   /// Bound plans shared by every session of this core.
@@ -665,6 +679,10 @@ pub(crate) struct RuntimePlane {
   pub(crate) plan_cache: SharedPlanCache<CachedPlanEntry>,
   /// Generation bumped whenever [`EngineCtx::clear_plan_cache`] clears the cache.
   pub(crate) plan_cache_gen: Cell<u64>,
+  /// Per-tenant generation bumped when an org-wide metadata invalidation lands.
+  pub(crate) org_plan_gen: RefCell<HashMap<OrgId, u64>>,
+  /// Per-database generation bumped when DB metadata, stats, or layout changes.
+  pub(crate) db_plan_gen: RefCell<DbPlanGenMap>,
   /// Per-operator memory budget in bytes.
   pub(crate) work_mem: usize,
   /// Creation-time template for `CREATE ORG`.

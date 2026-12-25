@@ -7,7 +7,9 @@ use anydb_spi_kv::KvStore;
 use super::{prelude::*, *};
 
 mod commit;
-mod control;
+pub(in crate::sql) mod control;
+pub(crate) use commit::publish_index_overlay_in;
+
 use crate::tier2::{DeferredFireReq, SetConstraintsReq, parse_set_constraints_sql};
 
 /// Execution metadata looked up once per portal invocation.
@@ -312,7 +314,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
 }
 
 /// Whether `haystack` contains `needle`, ignoring ASCII case, without copying.
-fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
+pub(super) fn contains_ascii_ci(haystack: &[u8], needle: &[u8]) -> bool {
   !needle.is_empty()
     && haystack.len() >= needle.len()
     && haystack

@@ -5,7 +5,9 @@ use std::path::PathBuf;
 
 use anydb_base::{DatabaseId, OrgId, SchemaId};
 #[cfg(feature = "pg_abi")]
-use anydb_pg_abi::{AbiScope, CFuncSpec, ControlInstallReq, PgAbiHost, PreparedControlInstall};
+use anydb_pg_abi::{
+  AbiScope, CFuncSpec, ControlInstallReq, ControlUpdateReq, PgAbiHost, PreparedControlInstall,
+};
 use anydb_pg_err::{SQLSTATE_FEATURE_NOT_SUPPORTED, SQLSTATE_INTERNAL_ERROR};
 use anydb_pg_proto::{PgResult, pg_error};
 use anydb_plugin_core::{
@@ -188,6 +190,35 @@ impl EmbedPluginHost {
     }
   }
 
+  /// Projects the active scope's installed extension schemas for dependency resolution.
+  #[cfg(feature = "pg_abi")]
+  fn active_dep_registry(&self) -> PluginRegistry {
+    let mut reg = PluginRegistry::new();
+    let scope = self.active_scope.get();
+    reg.set_scope(scope);
+    if let Some(state) = self.state_map.borrow().get(&scope) {
+      for ext in state.ext_map.values() {
+        let _ = reg.record_installed(InstalledExtension {
+          oid: 0,
+          name: ext.name.clone(),
+          schema: ext.schema.clone(),
+          version: ext.version.clone(),
+          relocatable: ext.relocatable,
+          comment: ext.comment.clone(),
+          from_native_abi: ext.from_native_abi,
+          func_name_li: Vec::new(),
+          func_sig_li: Vec::new(),
+          type_name_li: Vec::new(),
+          op_def_li: Vec::new(),
+          guc_name_li: Vec::new(),
+          index_am_li: Vec::new(),
+          require_li: Vec::new(),
+        });
+      }
+    }
+    reg
+  }
+
   /// Prepares installation metadata and SQL statements from a `.control` + `--ver.sql` bundle.
   #[cfg(feature = "pg_abi")]
   pub fn prepare_control_install(
@@ -203,15 +234,19 @@ impl EmbedPluginHost {
         format!("extension \"{name}\" is not available"),
       ));
     }
+    let dep_reg = self.active_dep_registry();
     self
       .abi
       .borrow()
-      .prepare_control_install(ControlInstallReq {
-        name,
-        schema,
-        version,
-        cascade,
-      })
+      .prepare_control_install(
+        ControlInstallReq {
+          name,
+          schema,
+          version,
+          cascade,
+        },
+        &dep_reg,
+      )
       .map_err(|err| pg_error(SQLSTATE_FEATURE_NOT_SUPPORTED, err.to_string()))
   }
 
@@ -230,10 +265,19 @@ impl EmbedPluginHost {
         format!("extension \"{name}\" upgrade is not available"),
       ));
     }
+    let dep_reg = self.active_dep_registry();
     self
       .abi
       .borrow()
-      .prepare_control_update(name, from_ver, to_ver, target_schema)
+      .prepare_control_update(
+        ControlUpdateReq {
+          name,
+          from_ver,
+          to_ver,
+          schema: target_schema,
+        },
+        &dep_reg,
+      )
       .map_err(|err| pg_error(SQLSTATE_INTERNAL_ERROR, err.to_string()))
   }
 

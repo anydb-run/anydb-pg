@@ -20,24 +20,32 @@ fn column(name: &str, slot: u32) -> BoundColumn {
 
 #[test]
 fn col_by_slot_hits_the_innermost_scope() {
-  let outer = Scope {
-    col_li: vec![column("id", 1)],
-    relation_li: Vec::new(),
-    query_level: 0,
-  };
-  let inner = Scope {
-    col_li: vec![column("id", 1), column("name", 2)],
-    relation_li: Vec::new(),
-    query_level: 1,
-  };
+  let outer = Scope::new(vec![column("id", 0)], Vec::new(), 0);
+  let inner = Scope::new(vec![column("id", 0), column("name", 1)], Vec::new(), 1);
+  assert!(!outer.has_name_index());
   let scope_li = [outer, inner];
   assert_eq!(
-    find_col_by_slot(&scope_li, 1).map(|col| col.name.as_str()),
+    find_col_by_slot(&scope_li, 0).map(|col| col.name.as_str()),
     Some("id")
   );
   assert_eq!(
-    find_col_by_slot(&scope_li, 2).map(|col| col.name.as_str()),
+    find_col_by_slot(&scope_li, 1).map(|col| col.name.as_str()),
     Some("name")
   );
-  assert!(find_col_by_slot(&scope_li, 3).is_none());
+  assert!(find_col_by_slot(&scope_li, 2).is_none());
+}
+
+#[test]
+fn col_by_slot_falls_back_on_non_sequential_slots() {
+  let scope = Scope::new(vec![column("a", 10), column("b", 20)], Vec::new(), 0);
+  let scope_li = [scope];
+  assert_eq!(
+    find_col_by_slot(&scope_li, 10).map(|col| col.name.as_str()),
+    Some("a")
+  );
+  assert_eq!(
+    find_col_by_slot(&scope_li, 20).map(|col| col.name.as_str()),
+    Some("b")
+  );
+  assert!(find_col_by_slot(&scope_li, 0).is_none());
 }

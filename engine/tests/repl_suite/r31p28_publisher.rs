@@ -219,3 +219,111 @@ fn r36p12_drop_publication_with_old_value_stops_delivery() -> TestResult {
   })?;
   Ok(())
 }
+
+#[test]
+fn pg4_03_mid_batch_pub_alter_and_quoted_repl_pub() -> TestResult {
+  let rt = MockRuntime::new()?;
+  rt.block_on(async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (org, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(org.clone(), database.clone(), role)
+      .identity
+      .clone();
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+
+    run_sql(
+      &mut session,
+      "CREATE TABLE t_a (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE t_b (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
+    run_sql(
+      &mut session,
+      "CREATE TABLE \"t'q\" (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
+    run_sql(&mut session, "CREATE PUBLICATION \"pub'a\" FOR TABLE t_a").await?;
+
+    // Verify merged single-quote unescaping (`''`) in `repl_pub.rs`.
+    let pub_rows = run_sql(
+      &mut session,
+      "SELECT DISTINCT schemaname, tablename FROM pg_catalog.pg_publication_tables \
+       WHERE pubname IN ('pub''a') ORDER BY schemaname, tablename",
+    )
+    .await?;
+    assert_eq!(pub_rows.len(), 1);
+    assert_eq!(cell_txt(&pub_rows[0], 1), "t_a");
+
+    let cls_rows = run_sql(
+      &mut session,
+      "SELECT c.oid, c.relreplident, c.relkind FROM pg_catalog.pg_class c \
+       JOIN pg_catalog.pg_namespace n ON n.oid = c.relnamespace \
+       WHERE n.nspname = 'public' AND c.relname = 't''q'",
+    )
+    .await?;
+    assert_eq!(cls_rows.len(), 1);
+
+    // Mid-batch `ADD TABLE` / `DROP TABLE` inside a single `poll()` batch must
+    // refresh the cached OID set in exact event order without rebuilding per row.
+    run_sql(&mut session, "CREATE PUBLICATION pub_dyn FOR TABLE t_a").await?;
+    let mut backend =
+      engine.repl_backend_with::<BackgroundCdcFeed>(org.tenant_id, database.db_id.get());
+    backend
+      .set_publication_name_li(&[String::from("pub_dyn")])
+      .await?;
+    let checkpoint = backend.current_tso().await?;
+
+    run_sql(&mut session, "INSERT INTO t_a (id, v) VALUES (1, 10)").await?;
+    run_sql(&mut session, "INSERT INTO t_b (id, v) VALUES (1, 10)").await?;
+    run_sql(&mut session, "ALTER PUBLICATION pub_dyn ADD TABLE t_b").await?;
+    run_sql(
+      &mut session,
+      "INSERT INTO t_b (id, v) SELECT g, g FROM generate_series(2, 501) AS g",
+    )
+    .await?;
+    run_sql(&mut session, "ALTER PUBLICATION pub_dyn DROP TABLE t_a").await?;
+    run_sql(&mut session, "INSERT INTO t_a (id, v) VALUES (2, 20)").await?;
+
+    let (phys_a, phys_b) = {
+      let dir = engine.probe().dir.borrow();
+      let a = dir
+        .table(OrgId::new(org.tenant_id), database.db_id, "t_a")
+        .ok_or("missing t_a")?
+        .meta
+        .phys_table_id;
+      let b = dir
+        .table(OrgId::new(org.tenant_id), database.db_id, "t_b")
+        .ok_or("missing t_b")?
+        .meta
+        .phys_table_id;
+      (a, b)
+    };
+    let batch = backend
+      .poll(checkpoint)
+      .await?
+      .ok_or("expected mid-batch publication change batch")?;
+    let cnt_a = batch
+      .event_li
+      .iter()
+      .filter(|event| parse_event_key(&event.key).is_some_and(|key| key.phys_table_id == phys_a))
+      .count();
+    let cnt_b = batch
+      .event_li
+      .iter()
+      .filter(|event| parse_event_key(&event.key).is_some_and(|key| key.phys_table_id == phys_b))
+      .count();
+    assert_eq!(cnt_a, 1, "only pre-drop t_a insert may be published");
+    assert_eq!(
+      cnt_b, 500,
+      "only post-add t_b inserts (2..=501) may be published"
+    );
+    Ok::<(), Box<dyn error::Error>>(())
+  })?;
+  Ok(())
+}

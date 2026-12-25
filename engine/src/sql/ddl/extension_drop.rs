@@ -106,32 +106,33 @@ pub(super) async fn drop_extension_scope<B: KvStore + Clone + 'static>(
     })
     .collect();
   let mut host = LocalPluginCallCtx::default().with_scope(scope);
-  match plugin_txn {
-    Some(state_rc) => {
-      let mut delta = PluginDelta::new(scope);
-      engine
-        .plugin
-        .reg
-        .borrow_mut()
-        .drop_extension_recorded(name, true, cascade, Some(&mut host), &mut delta)
-        .map_err(super::extension::plugin_err_diag)?;
-      let mut state = state_rc.borrow_mut();
-      for op in delta.into_op_li() {
-        state.push(DbUndoOp::Registry(op));
+  let mark = plugin_txn.map(|state_rc| state_rc.borrow().savepoint());
+  let mut local_ops = Vec::new();
+  {
+    let mut delta = PluginDelta::new(scope);
+    engine
+      .plugin
+      .reg
+      .borrow_mut()
+      .drop_extension_recorded(name, true, cascade, Some(&mut host), &mut delta)
+      .map_err(super::extension::plugin_err_diag)?;
+    match plugin_txn {
+      Some(state_rc) => {
+        let mut state = state_rc.borrow_mut();
+        for op in delta.into_op_li() {
+          state.push(DbUndoOp::Registry(op));
+        }
       }
-    }
-    None => {
-      engine
-        .plugin
-        .reg
-        .borrow_mut()
-        .drop_extension_cascade_in(scope, name, true, Some(&mut host), cascade)
-        .map_err(super::extension::plugin_err_diag)?;
+      None => {
+        for op in delta.into_op_li() {
+          local_ops.push(DbUndoOp::Registry(op));
+        }
+      }
     }
   }
   for (key, prev) in prev_li {
-    if let Some((schema_id, object_id, _)) = &prev {
-      catalog_store::delete_ext_row(
+    if let Some((schema_id, object_id, _)) = &prev
+      && let Err(err) = catalog_store::delete_ext_row(
         &engine.catalog.kv,
         org_id,
         DatabaseId::new(auth.db_id.get()),
@@ -140,15 +141,22 @@ pub(super) async fn drop_extension_scope<B: KvStore + Clone + 'static>(
         budget,
       )
       .await
-      .map_err(store_diag)?;
+    {
+      super::extension::revert_failed_plugin_ddl(
+        engine, scope, plugin_txn, mark, local_ops, budget,
+      )
+      .await;
+      return Err(store_diag(err));
     }
-    if let Some(state_rc) = plugin_txn {
-      state_rc.borrow_mut().push(DbUndoOp::Ext {
-        scope,
-        name: key.clone(),
-        prev,
-        next: None,
-      });
+    let undo_ext = DbUndoOp::Ext {
+      scope,
+      name: key.clone(),
+      prev,
+      next: None,
+    };
+    match plugin_txn {
+      Some(state_rc) => state_rc.borrow_mut().push(undo_ext),
+      None => local_ops.push(undo_ext),
     }
     let _ = engine
       .plugin

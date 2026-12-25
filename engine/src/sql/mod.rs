@@ -145,6 +145,10 @@ pub(crate) struct CachedPlanEntry {
   /// Pinned `(table_id, table_version)` pairs of every base table the plan
   /// reads or writes.
   table_ver_li: Vec<(TableId, u64)>,
+  /// Global, tenant, and database plan-cache generations captured at bind time.
+  cache_gen: u64,
+  org_plan_gen: u64,
+  db_plan_gen: u64,
   /// Precomputed static table-lock requirements for the weak-lock fast path.
   table_locks: lock_table::CachedTableLockMeta,
   can_fast_exec: bool,
@@ -788,4 +792,5 @@ pub(crate) use self::{
   sql_type::{resolve_exact_type_and_elem, resolve_type_and_elem},
   text::clean_ident,
   tier2_lit::{ParsedRoutineArg, parse_routine_call_ast},
+  txn::publish_index_overlay_in,
 };

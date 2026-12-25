@@ -385,82 +385,23 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           // its data committed with a half-applied GUC set.
           guc_write_li.retain(|write| !write.is_local);
           if let Err(err) = self.apply_guc_write_li(guc_write_li, budget).await {
-            if let Some(txn_rc) = self.txn.shared.take() {
-              let _ = txn_rc.lock().await.rollback().await;
+            if let Err(cleanup_err) = pinned(|| self.reset_txn_after_abort(budget, false)).await {
+              log::debug!("cleanup after GUC apply failure reported: {cleanup_err:?}");
             }
-            self.release_xact_advisory().await;
-            self.gin_discard();
-            self.clear_pending_routine();
-            self.txn.notify_buf.rollback();
-            self.txn.start = None;
-            self.txn.state = TransactionStatus::Idle;
-            return Err(err);
-          }
-          if !streaming_copy
-            && !fast_committed.get()
-            && self.txn.shared.is_some()
-            && self.txn.after_trigger.borrow().has_pending_deferred()
-            && let Err(err) = pinned(|| self.flush_deferred_triggers(budget, abort)).await
-          {
-            if let Some(txn_rc) = self.txn.shared.take() {
-              let mut guard = txn_rc.lock().await;
-              let _ = pinned(|| guard.rollback()).await;
-            }
-            self.release_xact_advisory().await;
-            self.gin_discard();
-            self.clear_pending_routine();
-            self.txn.notify_buf.rollback();
-            AfterTriggerState::clear_all(&self.txn.after_trigger).await;
-            self.txn.start = None;
-            self.txn.state = TransactionStatus::Idle;
             return Err(err);
           }
           if !streaming_copy {
-            AfterTriggerState::clear_all(&self.txn.after_trigger).await;
-          }
-          if !streaming_copy && let Some(txn_rc) = self.txn.shared.take() {
-            // A read-only autocommit statement has no storage state to
-            // finish, so dropping it avoids a commit round-trip that would
-            // only roll an empty transaction back. Pending notifications,
-            // GIN mutations and routines still need the commit path that
-            // persists them. The point-update fast path may already have
-            // committed the transaction itself.
-            let dirty = self.autocommit_txn_dirty();
-            let pristine = !dirty && txn_rc.lock().await.is_autocommit_read_pristine();
-            if !fast_committed.get()
-              && !pristine
-              && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await
-            {
-              self.release_xact_advisory().await;
-              self.gin_discard();
-              self.clear_pending_routine();
-              self.txn.notify_buf.rollback();
-              return Err(err);
-            }
-            // Only a real commit-time verification renews the lease; the
-            // fast path records its own commit and a read-only statement
-            // never verified anything.
-            if fence_armed && !fast_committed.get() && !pristine {
-              for fence in &fence_li {
-                self
-                  .engine
-                  .record_schema_fence_verified(fence, Instant::now());
-              }
-            }
-          }
-          if !streaming_copy {
-            if self.engine.cluster.advisory.held_cnt() > 0 {
-              self.release_xact_advisory().await;
-            }
-            if !self.txn.notify_buf.is_empty() {
-              let committed = self.txn.notify_buf.commit();
-              self.engine.tier2.deliver_from(
-                u32::try_from(self.backend_pid()).unwrap_or(0),
-                OrgId::new(self.identity.auth.tenant_id.get()),
-                DatabaseId::new(self.identity.auth.db_id.get()),
-                &committed,
-              );
-            }
+            pinned(|| {
+              self.finish_autocommit_txn(txn::control::AutocommitFinishReq {
+                budget,
+                abort,
+                fence_li: &fence_li,
+                fence_armed,
+                fast_committed: fast_committed.get(),
+                clear_cursors: false,
+              })
+            })
+            .await?;
           }
         } else {
           // A standalone implicit extended-query point update commits in place;
@@ -567,18 +508,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         // Keep explicit transactions alive in Failed state so ROLLBACK TO SAVEPOINT works.
         if explicit {
           self.txn.state = TransactionStatus::FailedTransaction;
-        } else {
-          if let Some(txn_rc) = self.txn.shared.take() {
-            let mut guard = txn_rc.lock().await;
-            let _ = pinned(|| guard.rollback()).await;
-          }
-          self.release_xact_advisory().await;
-          self.gin_discard();
-          self.clear_pending_routine();
-          self.txn.notify_buf.rollback();
-          AfterTriggerState::clear_all(&self.txn.after_trigger).await;
-          self.txn.start = None;
-          self.txn.state = TransactionStatus::Idle;
+        } else if let Err(cleanup_err) = pinned(|| self.reset_txn_after_abort(budget, false)).await
+        {
+          log::debug!("cleanup after statement failure reported: {cleanup_err:?}");
         }
         Err(diag)
       }

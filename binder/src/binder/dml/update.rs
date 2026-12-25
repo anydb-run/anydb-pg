@@ -40,11 +40,11 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       self.plan.push_plan_ref(plan)?;
     }
     let from_plan_li = self.plan.plan_range_tail(from_start)?;
-    self.push_scope(Scope {
-      col_li: col_li.clone(),
-      relation_li: relation_li.clone(),
-      query_level: self.query_level,
-    });
+    self.push_scope(Scope::new(
+      col_li.clone(),
+      relation_li.clone(),
+      self.query_level,
+    ));
     let user_filter = match update.where_clause {
       Some(expr) => {
         let pred = self.bind_expr(arena, expr)?;
@@ -134,11 +134,11 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       self.plan.push_plan_ref(plan)?;
     }
     let using_plan_li = self.plan.plan_range_tail(using_start)?;
-    self.push_scope(Scope {
-      col_li: col_li.clone(),
-      relation_li: relation_li.clone(),
-      query_level: self.query_level,
-    });
+    self.push_scope(Scope::new(
+      col_li.clone(),
+      relation_li.clone(),
+      self.query_level,
+    ));
     let user_filter = match delete.where_clause {
       Some(expr) => {
         let pred = self.bind_expr(arena, expr)?;

@@ -7,7 +7,6 @@ use core::{
   cell::RefCell,
   future::{Future, ready},
   mem::take,
-  time::Duration,
 };
 use std::{rc::Rc, time::Instant};
 
@@ -28,6 +27,7 @@ use anydb_spi_tenant::sys_table_id;
 use anydb_spi_type::{EngineId, EngineMask, KeyspaceCodec, KeyspaceSlot, RowCodec, RowScratch};
 use hio::{Either, JoinHandle, select, spawn_local, yield_now};
 use hio_chan::{MAsyncRx, mpmc};
+use hio_ctrl::ExpBackoff;
 use hio_exec::sleep;
 use hio_sync::{AbortSource, Notify};
 use ihash::HashMap;
@@ -214,6 +214,7 @@ fn spawn_feed<S: CdcSource + 'static>(
   let task = spawn_local(async move {
     let mut pipeline = pipeline;
     let mut empty_streak = 0_u32;
+    let mut backoff = ExpBackoff::new(250, 32_000, 7).state();
     let mut poll_requested = false;
     loop {
       if !ready_only {
@@ -246,6 +247,7 @@ fn spawn_feed<S: CdcSource + 'static>(
         if was_requested {
           poll_requested = false;
           empty_streak = 0;
+          backoff.reset();
           match select(tx.send(result), token.aborted()).await {
             Either::Left(Ok(())) => continue,
             Either::Left(Err(_)) | Either::Right(()) => {
@@ -255,9 +257,8 @@ fn spawn_feed<S: CdcSource + 'static>(
           }
         }
         // Yield immediately for the first few idle polls so freshly committed
-        // rows are observed without a 1ms timer stall, then back off briefly so
-        // in-memory CDC sources cannot starve the cooperative core runtime while
-        // still waking immediately when `next()` requests a poll.
+        // rows are observed without a timer stall, then back off exponentially
+        // up to 32ms while still waking immediately when `next()` requests a poll.
         empty_streak = empty_streak.saturating_add(1);
         let paused = if empty_streak < 8 {
           match select(yield_now(), token.aborted()).await {
@@ -265,8 +266,9 @@ fn spawn_feed<S: CdcSource + 'static>(
             Either::Right(()) => Either::Right(()),
           }
         } else {
+          let delay = backoff.next_delay();
           match select(
-            sleep(Duration::from_millis(1)),
+            sleep(delay),
             select(task_poll_req.notified(), token.aborted()),
           )
           .await
@@ -274,6 +276,8 @@ fn spawn_feed<S: CdcSource + 'static>(
             Either::Left(()) => Either::Left(()),
             Either::Right(Either::Left(())) => {
               poll_requested = true;
+              empty_streak = 0;
+              backoff.reset();
               Either::Left(())
             }
             Either::Right(Either::Right(())) => Either::Right(()),
@@ -289,6 +293,7 @@ fn spawn_feed<S: CdcSource + 'static>(
       }
       poll_requested = false;
       empty_streak = 0;
+      backoff.reset();
       let terminal = result.is_err();
       match select(tx.send(result), token.aborted()).await {
         Either::Left(Ok(())) => task_wake.notify_one(),

@@ -19,9 +19,28 @@ pub(super) struct PublicationState {
   pub(super) tables: HashMap<u32, PublishedTable>,
   pub(super) phys_to_pg: HashMap<i64, u32>,
   pub(super) meta_by_table: HashMap<u64, TableMeta>,
+  cached_names: Vec<String>,
+  cached_oid_set: Option<HashSet<u32>>,
+  oid_cache_valid: bool,
 }
 
 impl PublicationState {
+  #[inline]
+  pub(super) fn invalidate_oid_cache(&mut self) {
+    self.oid_cache_valid = false;
+  }
+
+  pub(super) fn insert_pub(&mut self, entry: PublicationEntry) {
+    self.pubs.insert(entry.pg_oid, entry);
+    self.oid_cache_valid = false;
+  }
+
+  pub(super) fn remove_pub(&mut self, pg_oid: u32) {
+    if self.pubs.remove(&pg_oid).is_some() {
+      self.oid_cache_valid = false;
+    }
+  }
+
   pub(super) fn load_from_dir(&mut self, dir: &OrgCatalog, org: OrgId, db: DatabaseId) {
     self.pubs.clear();
     self.tables.clear();
@@ -37,6 +56,7 @@ impl PublicationState {
       self.record_table(&table.meta, &schema);
     }
     self.initialized = true;
+    self.oid_cache_valid = false;
   }
 
   pub(super) fn record_table(&mut self, meta: &TableMeta, schema: &str) {
@@ -47,9 +67,28 @@ impl PublicationState {
       .tables
       .insert(meta.pg_oid, PublishedTable { name, qualified });
     self.phys_to_pg.insert(meta.phys_table_id, meta.pg_oid);
+    self.oid_cache_valid = false;
   }
 
-  pub(super) fn oid_set(&self, name_li: &[String]) -> Option<HashSet<u32>> {
+  /// Refreshes the cached published-OID set when catalog state or bound
+  /// publication names changed, leaving per-event lookups at O(1).
+  pub(super) fn refresh_oid_cache(&mut self, name_li: &[String]) {
+    if self.oid_cache_valid && self.cached_names.as_slice() == name_li {
+      return;
+    }
+    self.cached_oid_set = self.compute_oid_set(name_li);
+    self.cached_names.clear();
+    self.cached_names.extend(name_li.iter().cloned());
+    self.oid_cache_valid = true;
+  }
+
+  #[inline]
+  pub(super) fn cached_oid_set(&self) -> Option<&HashSet<u32>> {
+    debug_assert!(self.oid_cache_valid);
+    self.cached_oid_set.as_ref()
+  }
+
+  fn compute_oid_set(&self, name_li: &[String]) -> Option<HashSet<u32>> {
     if name_li.is_empty() {
       return None;
     }

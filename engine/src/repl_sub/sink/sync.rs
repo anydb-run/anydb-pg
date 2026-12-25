@@ -2,11 +2,13 @@
 
 use core::result::Result as StdResult;
 
+use anydb_base::LeaseOwnerId;
+use anydb_catalog::TableMeta;
 use anydb_spi_kv::KvStore;
 use anydb_store::TableStore;
 
 use super::{
-  EmbedInboundSink, InboundRelation, PendingCommit, ReplError, ReplResult,
+  EmbedInboundSink, GinOp, InboundRelation, PendingCommit, ReplError, ReplResult,
   pending::PendingResolution, pending_commit_key,
 };
 use crate::{
@@ -16,6 +18,9 @@ use crate::{
     exec_bridge::handle_col,
   },
 };
+
+/// Maximum deleted rows staged inside one initial-copy reset transaction.
+pub(crate) const RESET_COPY_BATCH_ROWS: usize = 512;
 
 /// Key suffix of one table's durable initial-copy batch cursor.
 const COPY_CURSOR_SUFFIX: &[u8] = b"copy";
@@ -340,14 +345,83 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
     }
   }
 
+  /// Resolves target physical stores (`leaf_table_li` if partitioned, else single store).
+  pub(super) fn target_store_li(
+    &self,
+    meta: &TableMeta,
+  ) -> ReplResult<Vec<(TableMeta, TableStore)>> {
+    if self
+      .tier2
+      .is_partitioned(self.org_id, self.db_id, meta.table_id)
+    {
+      self.leaf_table_li(meta.table_id)
+    } else {
+      let store = TableStore::new(meta.clone(), handle_col(meta))
+        .map_err(|err| ReplError::Hook(err.to_string()))?;
+      Ok(vec![(meta.clone(), store)])
+    }
+  }
+
+  /// Deletes one scanned page of `store` inside the active inbound transaction
+  /// and stages matching HNSW/GIN delete mutations, returning deleted row count.
+  pub(super) async fn delete_next_store_page(
+    &mut self,
+    store: &TableStore,
+    parent_table_id: u64,
+    cursor: &mut TablePageCursor,
+  ) -> ReplResult<Option<usize>> {
+    let txn_rc = self.ensure_txn_rc().await?;
+    let handle_li = {
+      let mut txn = txn_rc.lock().await;
+      let Some(page) = cursor
+        .next_page(&mut *txn, store, &[])
+        .await
+        .map_err(|err| ReplError::Hook(err.message.to_string()))?
+      else {
+        return Ok(None);
+      };
+      let mut handle_li = Vec::with_capacity(page.len());
+      for (handle, _) in page {
+        store
+          .delete(&mut *txn, &handle)
+          .await
+          .map_err(|err| ReplError::Hook(err.to_string()))?;
+        handle_li.push(handle);
+      }
+      handle_li
+    };
+    let deleted = handle_li.len();
+    for handle in &handle_li {
+      self.stage_hnsw(HnswRowStage {
+        table_id: parent_table_id,
+        handle,
+        old_handle: None,
+      });
+    }
+    let op_li: Vec<GinOp> = handle_li
+      .iter()
+      .filter_map(|handle| self.tier2.gin_op_delete(parent_table_id, handle))
+      .collect();
+    self.apply_gin_op_li(op_li).await?;
+    Ok(Some(deleted))
+  }
+
   /// Clears every partially copied table, its indexes and its durable cursor
-  /// before recopy.
+  /// in bounded transactions before recopy.
   ///
-  /// A failed initial copy may have committed earlier batches durably.
-  /// Recreating the slot without removing those rows makes the retry collide on
-  /// primary keys, so table rows, routed partition rows, GIN/HNSW mutations,
-  /// copy cursors and the reset sync state commit in one transaction.
+  /// Intermediate batches preserve the durable sync state so any crash or
+  /// lease loss mid-reset leaves `initial_copy_needs_reset()` true; only the
+  /// final batch removes the copy cursors and resets the sync metadata.
   pub async fn reset_initial_copy(&mut self) -> ReplResult<()> {
+    self.reset_initial_copy_with_fence(None, || Ok(())).await
+  }
+
+  /// Bounded initial-copy reset fenced by a distributed subscription owner lease.
+  pub(in crate::repl_sub) async fn reset_initial_copy_with_fence(
+    &mut self,
+    fence: Option<(u64, LeaseOwnerId)>,
+    mut check_guard: impl FnMut() -> ReplResult<()>,
+  ) -> ReplResult<()> {
     let mut target_li: Vec<(String, String)> = self
       .sub_sync
       .as_ref()
@@ -382,72 +456,59 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
       target_meta_li.push((meta, schema.clone(), table.clone()));
     }
     let sync_key = self.sync_key();
+    check_guard()?;
     self.begin_inbound(self.txn_source).await?;
-    let txn_rc = self.ensure_txn_rc().await?;
-    if let Some(key) = &sync_key {
-      let mut txn = txn_rc.lock().await;
-      for (_, schema, table) in &target_meta_li {
-        let cursor_key = copy_cursor_key(key, schema, table);
-        txn
-          .delete(&cursor_key)
-          .map_err(|err| ReplError::Backend(err.to_string()))?;
-      }
-    }
-    for (meta, ..) in target_meta_li {
-      let Some(meta) = meta else {
-        continue;
-      };
-      let parent_table_id = meta.table_id.get();
-      let store_li = if self
-        .tier2
-        .is_partitioned(self.org_id, self.db_id, meta.table_id)
-      {
-        self.leaf_table_li(meta.table_id)?
-      } else {
-        let store = TableStore::new(meta.clone(), handle_col(&meta))
-          .map_err(|err| ReplError::Hook(err.to_string()))?;
-        vec![(meta.clone(), store)]
-      };
-      for (_, store) in store_li {
-        let mut cursor = TablePageCursor::new();
-        loop {
-          let handle_li = {
-            let mut txn = txn_rc.lock().await;
-            let Some(page) = cursor
-              .next_page(&mut *txn, &store, &[])
-              .await
-              .map_err(|err| ReplError::Hook(err.message.to_string()))?
-            else {
-              break;
-            };
-            let mut handle_li = Vec::with_capacity(page.len());
-            for (handle, _) in page {
-              store
-                .delete(&mut *txn, &handle)
-                .await
-                .map_err(|err| ReplError::Hook(err.to_string()))?;
-              handle_li.push(handle);
+    let outcome: ReplResult<()> = async {
+      let mut batch_rows = 0_usize;
+      for (meta, ..) in &target_meta_li {
+        let Some(meta) = meta else {
+          continue;
+        };
+        let parent_table_id = meta.table_id.get();
+        let store_li = self.target_store_li(meta)?;
+        for (_, store) in store_li {
+          let mut cursor = TablePageCursor::new();
+          while let Some(deleted) = self
+            .delete_next_store_page(&store, parent_table_id, &mut cursor)
+            .await?
+          {
+            batch_rows = batch_rows.saturating_add(deleted);
+            if batch_rows >= RESET_COPY_BATCH_ROWS {
+              check_guard()?;
+              if let Some((slot_id, owner_id)) = fence {
+                self.fence_subscription_commit(slot_id, owner_id).await?;
+              }
+              self.commit_inbound(0).await?;
+              batch_rows = 0;
+              check_guard()?;
+              self.begin_inbound(self.txn_source).await?;
             }
-            handle_li
-          };
-          for handle in &handle_li {
-            self.stage_hnsw(HnswRowStage {
-              table_id: parent_table_id,
-              handle,
-              old_handle: None,
-            });
           }
-          let op_li = handle_li
-            .iter()
-            .filter_map(|handle| self.tier2.gin_op_delete(parent_table_id, handle))
-            .collect();
-          self.apply_gin_op_li(op_li).await?;
         }
       }
+      if let Some(key) = &sync_key {
+        let txn_rc = self.ensure_txn_rc().await?;
+        let mut txn = txn_rc.lock().await;
+        for (_, schema, table) in &target_meta_li {
+          let cursor_key = copy_cursor_key(key, schema, table);
+          txn
+            .delete(&cursor_key)
+            .map_err(|err| ReplError::Backend(err.to_string()))?;
+        }
+      }
+      self.reset_subscription_sync();
+      check_guard()?;
+      if let Some((slot_id, owner_id)) = fence {
+        self.fence_subscription_commit(slot_id, owner_id).await?;
+      }
+      self.commit_inbound(0).await?;
+      Ok(())
     }
-    self.reset_subscription_sync();
-    self.commit_inbound(0).await?;
-    Ok(())
+    .await;
+    if outcome.is_err() {
+      let _ = self.abort_inbound().await;
+    }
+    outcome
   }
 
   /// Drops pending initial-copy rows when their batch rolls back.

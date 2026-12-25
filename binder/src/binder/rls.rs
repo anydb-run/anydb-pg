@@ -131,17 +131,17 @@ impl<C: CatalogView> Binder<'_, C> {
     expr_li: &[(String, bool)],
   ) -> Result<ExprId> {
     let col_len = u32::try_from(col_li.len()).unwrap_or(u32::MAX);
-    self.push_scope(Scope {
-      col_li: col_li.to_vec(),
-      relation_li: vec![RelationBinding {
+    self.push_scope(Scope::new(
+      col_li.to_vec(),
+      vec![RelationBinding {
         alias: String::from(table.meta.name.as_str()),
         table_name: Some(String::from(table.meta.name.as_str())),
         col_start: 0,
         col_len,
         table_id: Some(table.meta.table_id),
       }],
-      query_level: self.query_level,
-    });
+      self.query_level,
+    ));
     let mut permissive = None;
     let mut restrictive = None;
     for (text, is_permissive) in expr_li {

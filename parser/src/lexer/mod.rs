@@ -298,7 +298,7 @@ impl<'a> Lexer<'a> {
         return TokenKind::Keyword { text, info };
       }
       TokenKind::Ident {
-        name: LocalHipStr::from(folded.to_owned()),
+        name: LocalHipStr::from(folded),
         quoted: false,
       }
     } else {

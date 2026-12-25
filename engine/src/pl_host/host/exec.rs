@@ -57,6 +57,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
         Some(catalog.as_ref()),
         &plan,
         transition.as_deref(),
+        self.backend_pid,
       )
       .map_err(pl_diag)?;
     }
@@ -218,7 +219,14 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
     trampoline
       .run_boxed(Box::pin(async move {
         let ctx = owned.as_bridge();
-        if in_subtxn && !is_subtxn_ddl_safe(ctx.engine, &sql) {
+        if in_subtxn
+          && !is_subtxn_ddl_safe(
+            ctx.engine,
+            OrgId::new(ctx.auth.tenant_id.get()),
+            DatabaseId::new(ctx.auth.db_id.get()),
+            &sql,
+          )
+        {
           return Err(PlError::raise(
             "0A000",
             "DDL statement is not supported inside a PL/pgSQL EXCEPTION subtransaction",
@@ -258,7 +266,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
   /// The caller has already run `ensure_db_loaded`, so the authoritative
   /// `DatabaseMeta` is resident; a missing row is a real database error rather
   /// than a reason to fabricate a default descriptor.
-  fn reload_catalog(&self) -> PgResult<Rc<EmbedCatalog>> {
+  pub(in crate::pl_host) fn reload_catalog(&self) -> PgResult<Rc<EmbedCatalog>> {
     let (org_id, db_id, role_id) = {
       let auth = self.auth.borrow();
       (
@@ -337,6 +345,7 @@ impl<B: KvStore + Clone + 'static> EmbedRoutineHost<B> {
             Some(catalog.as_ref()),
             &plan,
             transition.as_deref(),
+            host.backend_pid,
           )
           .map_err(pl_diag)?;
         }

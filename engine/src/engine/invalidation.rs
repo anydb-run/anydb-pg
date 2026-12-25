@@ -341,8 +341,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
         self.catalog.stats_cache.evict_db(org_id, db_id);
         self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
-        self.catalog.sysview_snap_cache.evict_org(org_id);
-        self.clear_plan_cache();
+        self.invalidate_db_plan_cache(org_id, db_id);
         // A database-scoped invalidation covers DDL that adds or removes
         // tables, views, or sequences, so the next entry reloads the full DB
         // snapshot atomically instead of refreshing only DatabaseMeta.
@@ -352,7 +351,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         next
       }
       InvalidationKey::DatabaseDropped { org_id, db_id } => {
-        self.clear_plan_cache();
+        self.invalidate_db_plan_cache(org_id, db_id);
         if self.is_stale_db_drop(org_id, db_id, ts) {
           self.db_epoch(org_id, db_id)
         } else {
@@ -365,7 +364,6 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
             .evict_db(org_id, db_id);
           self.catalog.stats_cache.evict_db(org_id, db_id);
           self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
-          self.catalog.sysview_snap_cache.evict_org(org_id);
           self.inval.idle_db.borrow_mut().remove(org_id, db_id);
           self.catalog.dir.borrow_mut().clear_org_dbs_loaded(org_id);
           self.stop_db_subscriptions(org_id, db_id);
@@ -397,7 +395,11 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         }
         self.catalog.catalog_snap_cache.evict_db(org_id, db_id);
         self.catalog.sysview_snap_cache.evict_db(org_id, db_id);
-        self.clear_plan_cache();
+        if db_id.get() == 0 {
+          self.invalidate_org_plan_cache(org_id);
+        } else {
+          self.invalidate_db_plan_cache(org_id, db_id);
+        }
         self.mark_schema_pending(org_id, db_id, schema_id)
       }
       InvalidationKey::Org { org_id } | InvalidationKey::OrgRevoked { org_id, .. } => {
@@ -442,8 +444,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         self.catalog.catalog_snap_cache.evict_org(org_id);
         self.catalog.sysview_snap_cache.evict_org(org_id);
         self.trim_auxiliary_maps();
-        self.clear_plan_cache();
-        self.invalidate_sys_org_cache(org_id);
+        self.invalidate_org_plan_cache(org_id);
         self
           .inval
           .org_cache
@@ -512,7 +513,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
           self.mark_db_stale(org_id, db_id, 0, Some(table_id))
         };
         self.catalog.sysview_snap_cache.evict_db(org_id, db_id);
-        self.clear_plan_cache();
+        self.invalidate_db_plan_cache(org_id, db_id);
         next
       }
       InvalidationKey::Advisory => {
@@ -530,7 +531,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
           .catalog
           .stats_cache
           .evict_phys_table(org_id, db_id, phys_table_id);
-        self.clear_plan_cache();
+        self.invalidate_db_plan_cache(org_id, db_id);
         0
       }
       InvalidationKey::TableLock {
@@ -649,5 +650,102 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     let cache = &self.catalog.auto_id.0;
     cache.clear();
     self.catalog.sys_id.clear();
+  }
+
+  /// Current `(global, org, db)` plan-cache generations for one database scope.
+  #[doc(hidden)]
+  #[inline]
+  pub fn scope_plan_gens(&self, org_id: OrgId, db_id: DatabaseId) -> (u64, u64, u64) {
+    (
+      self.plan_cache_gen(),
+      self.org_plan_gen(org_id),
+      self.db_plan_gen(org_id, db_id),
+    )
+  }
+
+  /// Tenant-scoped generation counter bumped on org-wide invalidations.
+  #[inline]
+  pub(crate) fn org_plan_gen(&self, org_id: OrgId) -> u64 {
+    self
+      .runtime
+      .org_plan_gen
+      .borrow()
+      .get(&org_id)
+      .copied()
+      .unwrap_or(0)
+  }
+
+  /// Database-scoped generation counter bumped on DB layout/schema/stats invalidations.
+  #[inline]
+  pub(crate) fn db_plan_gen(&self, org_id: OrgId, db_id: DatabaseId) -> u64 {
+    self
+      .runtime
+      .db_plan_gen
+      .borrow()
+      .get(&(org_id, db_id))
+      .copied()
+      .unwrap_or(0)
+  }
+
+  /// Drops cached plans whose table versions changed in one database.
+  pub(crate) fn prune_plan_cache(&self, org_id: OrgId, db_id: DatabaseId) {
+    let table_ver_li: Vec<(TableId, u64)> = self
+      .catalog
+      .dir
+      .borrow()
+      .table_li(org_id, db_id)
+      .map(|(_, table)| (table.meta.table_id, table.meta.table_version))
+      .collect();
+    self
+      .runtime
+      .plan_cache
+      .borrow_mut()
+      .retain_table_versions(org_id, db_id, &table_ver_li);
+  }
+
+  /// Invalidates every cached plan belonging to one `(org_id, db_id)` scope
+  /// without disturbing any other database or tenant.
+  pub(crate) fn invalidate_db_plan_cache(&self, org_id: OrgId, db_id: DatabaseId) {
+    self
+      .runtime
+      .plan_cache
+      .borrow_mut()
+      .retain_table_versions(org_id, db_id, &[]);
+    self
+      .runtime
+      .db_plan_gen
+      .borrow_mut()
+      .entry((org_id, db_id))
+      .and_modify(|epoch| *epoch = epoch.wrapping_add(1))
+      .or_insert(1);
+  }
+
+  /// Invalidates every cached plan belonging to `org_id` without disturbing
+  /// any other tenant.
+  pub(crate) fn invalidate_org_plan_cache(&self, org_id: OrgId) {
+    self
+      .runtime
+      .org_plan_gen
+      .borrow_mut()
+      .entry(org_id)
+      .and_modify(|epoch| *epoch = epoch.wrapping_add(1))
+      .or_insert(1);
+    self
+      .runtime
+      .db_plan_gen
+      .borrow_mut()
+      .retain(|(org, _), _| *org != org_id);
+  }
+
+  /// Drops every cached plan of this core.
+  #[doc(hidden)]
+  pub fn clear_plan_cache(&self) {
+    self.runtime.plan_cache.borrow_mut().clear();
+    self.runtime.org_plan_gen.borrow_mut().clear();
+    self.runtime.db_plan_gen.borrow_mut().clear();
+    self
+      .runtime
+      .plan_cache_gen
+      .set(self.runtime.plan_cache_gen.get().wrapping_add(1));
   }
 }

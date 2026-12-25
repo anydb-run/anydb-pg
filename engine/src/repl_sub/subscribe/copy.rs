@@ -99,7 +99,7 @@ pub(super) async fn reset_and_pin_slot_snapshot<B: KvStore + Clone + 'static>(
   sub.begin_imported_snapshot_txn(&snapshot_name).await?;
   let result: ReplResult<()> = async {
     sink.guard.check()?;
-    sink.inner.reset_initial_copy().await?;
+    sink.reset_initial_copy().await?;
     sink.inner.set_applied_lsn(consistent_point);
     sink.inner.persist_subscription_sync().await?;
     Ok(())

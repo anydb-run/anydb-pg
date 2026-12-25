@@ -78,11 +78,11 @@ impl<C: CatalogView> Binder<'_, C> {
       cursor = item.parent;
     }
     for item in chain_li.iter().rev() {
-      self.push_scope(Scope {
-        col_li: item.col_li.to_vec(),
-        relation_li: item.relation_li.to_vec(),
-        query_level: level,
-      });
+      self.push_scope(Scope::new(
+        item.col_li.to_vec(),
+        item.relation_li.to_vec(),
+        level,
+      ));
     }
     chain_li.len()
   }

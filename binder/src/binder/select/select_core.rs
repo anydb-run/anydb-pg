@@ -28,11 +28,7 @@ impl<C: CatalogView> Binder<'_, C> {
     let mut plan = from.plan;
     let from_outer = from.uses_outer;
     self.uses_outer = false;
-    self.push_scope(Scope {
-      col_li: from.col_li,
-      relation_li: from.relation_li,
-      query_level: self.query_level,
-    });
+    self.push_scope(Scope::new(from.col_li, from.relation_li, self.query_level));
     self.window_def_level_li.push(core.window_li);
     if let Some(expr) = core.where_clause {
       let pred = self.bind_expr(arena, expr)?;

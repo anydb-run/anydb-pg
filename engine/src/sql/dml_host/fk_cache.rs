@@ -9,6 +9,7 @@ use anydb_index::{IndexKeyBuf, encode_key_col_into};
 use ihash::{HashMap, HashSet};
 
 use super::{coerce_for_column, col_value};
+use crate::sql::plane::SavepointStack;
 
 /// Key identifying one verified parent key in [`FkRefCache`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
@@ -53,7 +54,7 @@ pub(crate) struct FkRefCache {
   parent_col_sets: HashMap<TableId, Vec<Vec<ColId>>>,
   phys_set: HashSet<i64>,
   undo_li: Vec<FkCacheUndo>,
-  savepoint_li: Vec<(String, usize)>,
+  savepoint_li: SavepointStack<usize>,
 }
 
 impl FkRefCache {
@@ -130,38 +131,24 @@ impl FkRefCache {
 
   /// Records a savepoint mark at the current undo log position.
   pub(crate) fn savepoint(&mut self, name: &str) {
-    self
-      .savepoint_li
-      .push((String::from(name), self.undo_li.len()));
+    self.savepoint_li.push(name, self.undo_li.len());
   }
 
   /// Releases `name` and any savepoints nested inside it.
   pub(crate) fn release(&mut self, name: &str) {
-    if let Some(pos) = self
-      .savepoint_li
-      .iter()
-      .rposition(|(saved, _)| saved == name)
-    {
-      self.savepoint_li.truncate(pos);
-    }
+    self.savepoint_li.release(name);
   }
 
   /// Rolls back cache insertions recorded after `name` was established.
   pub(crate) fn rollback_to(&mut self, name: &str) {
-    let Some(pos) = self
-      .savepoint_li
-      .iter()
-      .rposition(|(saved, _)| saved == name)
-    else {
+    let Some(mark) = self.savepoint_li.rollback_to(name) else {
       return;
     };
-    let mark = self.savepoint_li[pos].1;
     while self.undo_li.len() > mark {
       if let Some(FkCacheUndo::Inserted(key)) = self.undo_li.pop() {
         self.entries.remove(&key);
       }
     }
-    self.savepoint_li.truncate(pos + 1);
     if self.entries.is_empty() {
       self.parent_col_sets.clear();
       self.phys_set.clear();

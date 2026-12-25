@@ -144,6 +144,17 @@ impl<'a, B: KvStore + Clone + 'static> Deref for LeaseGatedSink<'a, B> {
   }
 }
 
+impl<'a, B: KvStore + Clone + 'static> LeaseGatedSink<'a, B> {
+  pub(super) async fn reset_initial_copy(&mut self) -> ReplResult<()> {
+    let fence = Some((u64::from(self.guard.pg_oid), self.guard.owner_id));
+    let guard = &self.guard;
+    self
+      .inner
+      .reset_initial_copy_with_fence(fence, || guard.check())
+      .await
+  }
+}
+
 impl<'a, B: KvStore + Clone + 'static> DerefMut for LeaseGatedSink<'a, B> {
   fn deref_mut(&mut self) -> &mut Self::Target {
     self.inner

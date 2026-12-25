@@ -218,7 +218,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             let kind = discard.kind;
             let tag = match kind {
               DiscardKind::Plan => {
-                self.engine.clear_plan_cache();
+                self.engine.invalidate_db_plan_cache(
+                  OrgId::new(self.identity.auth.tenant_id.get()),
+                  DatabaseId::new(self.identity.auth.db_id.get()),
+                );
                 for slot in self.plan.prepared.values_mut() {
                   slot.cached_plan = None;
                 }
@@ -243,7 +246,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
                 // owner: prepared statements, portals, cursors, GUCs, local GUC
                 // undo, effective role, temp tables, sequence state, advisory
                 // locks and LISTEN registrations.
-                self.engine.clear_plan_cache();
+                self.engine.invalidate_db_plan_cache(
+                  OrgId::new(self.identity.auth.tenant_id.get()),
+                  DatabaseId::new(self.identity.auth.db_id.get()),
+                );
                 self.plan.cached_catalog = None;
                 self.plan.has_temp_table = false;
                 self.plan.prepared.clear();

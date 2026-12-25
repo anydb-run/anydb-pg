@@ -595,8 +595,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             );
             self.plan.cached_catalog = None;
           }
-          if host.txn_ended.get() || !explicit {
-            self.cleanup_aborted_routine_txn(budget).await;
+          if (host.txn_ended.get() || !explicit)
+            && let Err(cleanup_err) = self.reset_txn_after_abort(budget, true).await
+          {
+            log::debug!("aborted routine cleanup reported: {cleanup_err:?}");
           }
           return Err(Box::new(err.to_diag()));
         }
@@ -608,43 +610,24 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .finish_host_effects(&host, budget, abort, explicit && !host_ended)
       .await
     {
-      if host_ended || !explicit {
-        self.cleanup_aborted_routine_txn(budget).await;
+      if (host_ended || !explicit)
+        && let Err(cleanup_err) = self.reset_txn_after_abort(budget, true).await
+      {
+        log::debug!("aborted routine cleanup reported: {cleanup_err:?}");
       }
       return Err(err);
     }
     if host_ended || !explicit {
-      if self.txn.after_trigger.borrow().has_pending_deferred()
-        && let Err(err) = self.flush_deferred_triggers(budget, abort).await
-      {
-        self.cleanup_aborted_routine_txn(budget).await;
-        return Err(err);
-      }
-      AfterTriggerState::clear_all(&self.txn.after_trigger).await;
-      if let Some(rc) = self.txn.shared.take()
-        && let Err(err) = self.commit_txn(rc, budget).await
-      {
-        self.cleanup_aborted_routine_txn(budget).await;
-        return Err(err);
-      }
-      // Transaction-level locks are released only once the commit is durable.
-      self.release_xact_advisory().await;
-      self.commit_plugin_txn();
-      if !self.txn.notify_buf.is_empty() {
-        let committed = self.txn.notify_buf.commit();
-        self.engine.tier2.deliver_from(
-          u32::try_from(self.backend_pid()).unwrap_or(0),
-          OrgId::new(self.identity.auth.tenant_id.get()),
-          DatabaseId::new(self.identity.auth.db_id.get()),
-          &committed,
-        );
-      }
-      self.restore_local_guc();
-      self.txn.read_only = false;
-      self.txn.explicit = false;
-      self.plan.cursor.clear();
-      self.txn.start = None;
-      self.txn.state = TransactionStatus::Idle;
+      self
+        .finish_autocommit_txn(txn::control::AutocommitFinishReq {
+          budget,
+          abort,
+          fence_li: &[],
+          fence_armed: false,
+          fast_committed: false,
+          clear_cursors: true,
+        })
+        .await?;
     }
     Ok(scalar)
   }

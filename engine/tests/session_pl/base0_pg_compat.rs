@@ -217,10 +217,20 @@ fn base0_pg_control_and_site_lifecycle_e2e() -> TestResult {
         ip INET,
         val BYTEA NOT NULL DEFAULT ''::bytea
       );
-      CREATE INDEX IF NOT EXISTS user_log_ip_idx ON user_log (ip, id DESC) WHERE ip IS NOT NULL;
+      CREATE INDEX IF NOT EXISTS user_log_ip_idx ON user_log (ip, id) WHERE ip IS NOT NULL;
       "#,
     )
     .await?;
+    let desc_abort = AbortSource::new();
+    let desc_err = tpl_sess
+      .execute_simple(
+        "CREATE INDEX IF NOT EXISTS user_log_ip_desc_idx ON user_log (ip, id DESC) WHERE ip IS NOT NULL;",
+        TimeoutBudget::empty(),
+        &desc_abort.token(),
+      )
+      .await
+      .expect_err("DESC index key encoding is unsupported and must fail closed");
+    assert_eq!(desc_err.sqlstate, "0A000");
 
     exec_all(
       &mut site0,

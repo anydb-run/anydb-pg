@@ -222,8 +222,8 @@ fn decode_guc(reader: &mut OverlayReader<'_>) -> Result<Option<Box<GucDelta>>, O
     let key = reader.str().map_err(|_| OverlayCodecError)?;
     let val = reader.str().map_err(|_| OverlayCodecError)?;
     setting_li.push(GucSetting {
-      key: LocalHipStr::from(key.to_owned()),
-      val: LocalHipStr::from(val.to_owned()),
+      key: LocalHipStr::from(key),
+      val: LocalHipStr::from(val),
     });
   }
   Ok(Some(Box::new(GucDelta { setting_li })))
@@ -255,7 +255,7 @@ fn decode_prep(
       param_oid_li.push(Oid::new(reader.u32().map_err(|_| OverlayCodecError)?));
     }
     table.insert(
-      LocalHipStr::from(name.to_owned()),
+      LocalHipStr::from(name),
       PrepEntry::new(sql.to_owned(), param_oid_li),
     );
   }

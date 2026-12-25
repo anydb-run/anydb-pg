@@ -463,3 +463,68 @@ fn r10p16_interleaved_begin_inside_open_stream_is_rejected() -> TestResult {
   })?;
   Ok(())
 }
+
+#[hio::test]
+async fn pg4_03_reset_initial_copy_batches_across_600_rows() -> io::Result<()> {
+  let body: TestResult = async {
+    let engine = Rc::new(support::mock_engine(&AnyDbConfig::default())?);
+    let (org, database, role) = engine
+      .seed("acme", "acme_db", "alice", TimeoutCeiling::default())
+      .await?;
+    let auth = auth_lookup(org.clone(), database.clone(), role)
+      .identity
+      .clone();
+    let mut session = EmbedSqlSession::new(Rc::clone(&engine), auth);
+
+    run_sql(
+      &mut session,
+      "CREATE TABLE r9p7_batch_tbl (id int8 PRIMARY KEY, v int8)",
+    )
+    .await?;
+    let org_id = OrgId::new(org.tenant_id);
+    let db_id = database.db_id;
+    let sync_key = subscription_state_key(org.tenant_id, database.db_id.get(), 9_403);
+
+    let mut sink = new_sink(
+      &engine,
+      org_id,
+      db_id,
+      sync_key.clone(),
+      SubscriptionSyncState::default(),
+    );
+    let rel = InboundRelation {
+      rel_id: 9_403,
+      nspname: String::from("public"),
+      relname: String::from("r9p7_batch_tbl"),
+      replica_identity: b'd',
+      col_li: sub_relation().col_li,
+    };
+    sink.begin_table_copy("public", "r9p7_batch_tbl");
+    sink.begin(1).await?;
+    sink.relation(&rel).await?;
+    for id in 1..=600_i64 {
+      sink.insert(&rel, &sub_row(id, id * 10)).await?;
+    }
+    sink.commit(42).await?;
+
+    assert!(sink.initial_copy_needs_reset());
+    let before = run_sql(&mut session, "SELECT count(*) FROM r9p7_batch_tbl").await?;
+    assert_eq!(cell_txt(&before[0], 0), "600");
+
+    // Exceeds `RESET_COPY_BATCH_ROWS = 512`, forcing multi-transaction bounded reset.
+    sink.reset_initial_copy().await?;
+
+    let after = run_sql(&mut session, "SELECT count(*) FROM r9p7_batch_tbl").await?;
+    assert_eq!(cell_txt(&after[0], 0), "0");
+    assert!(!sink.initial_copy_needs_reset());
+    let persisted = load_sync_state(&engine, &sync_key)
+      .await?
+      .ok_or("missing persisted reset state")?;
+    assert_eq!(persisted.applied_lsn, 0);
+    Ok(())
+  };
+  body
+    .await
+    .expect("pg4_03_reset_initial_copy_batches_across_600_rows");
+  Ok(())
+}

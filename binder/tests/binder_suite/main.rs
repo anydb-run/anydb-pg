@@ -19,6 +19,7 @@ mod optimizer;
 mod optimizer_join;
 mod optimizer_support;
 mod pg19_feature;
+mod pg1_perf_record;
 mod prune_test;
 mod r4e3b_record_field;
 mod r4e3c_aclexplode_bind;

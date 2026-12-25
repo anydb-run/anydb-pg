@@ -46,6 +46,18 @@ pub(crate) enum DbUndoOp {
 /// database-view reverse operations share one log rather than mirroring it.
 pub(crate) type PluginTxnState = PluginDelta<DbUndoOp>;
 
+/// Finalizes a committed plugin transaction by discarding its undo log and
+/// releasing any idle plugin scope bindings.
+pub(crate) fn commit_plugin_state<B: KvStore + Clone + 'static>(
+  engine: &EngineCtx<B>,
+  state: &mut PluginTxnState,
+) {
+  let scope = state.scope();
+  let _ = state.take_all();
+  let mut reg = engine.plugin.reg.borrow_mut();
+  engine.plugin.host.unload_scope_if_idle(scope, &mut reg);
+}
+
 /// Reverts one unified plugin undo list against the registry and the host.
 pub(crate) async fn revert_plugin_undo<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,

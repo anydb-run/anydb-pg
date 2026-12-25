@@ -1,45 +1,144 @@
-//! Regression tests migrated from `exec_bridge::analyze` inline module.
+//! Real SQL integration tests for session-scoped temp-schema authorization and view ACL checks.
 
 use std::rc::Rc;
 
-use anydb_base::{RoleId, TimeoutCeiling};
-use anydb_mock_kv::spi::MockKvCluster;
-use anydb_pg_engine::{
-  AnyDbConfig, EngineCtx,
-  auth::auth_lookup,
-  sql::exec_bridge::{check_temp_schema_usage, insert_temp_schema_for_test},
-};
-use anydb_pg_err::SQLSTATE_INSUFFICIENT_PRIVILEGE;
+use anydb_base::TimeoutCeiling;
+use anydb_pg_engine::{AnyDbConfig, EmbedSqlSession, PgOrgAuth};
+use anydb_pg_err::{SQLSTATE_INSUFFICIENT_PRIVILEGE, SQLSTATE_UNDEFINED_TABLE};
+use auth::login;
 use hio::MockRuntime;
+use pl_sql::{cell_str, exec_all, exec_err};
+
+#[path = "support/auth.rs"]
+mod auth;
+#[path = "support/pl_sql.rs"]
+mod pl_sql;
+#[path = "support/mod.rs"]
+mod support;
+
+type TestResult = Result<(), String>;
 
 #[test]
-fn temp_schema_usage_allows_only_matching_backend_pid() {
-  let rt = MockRuntime::new().expect("mock runtime");
+fn real_sql_temp_table_is_isolated_between_sessions_for_same_non_superuser() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
   rt.block_on(async {
     let cfg = AnyDbConfig::default();
-    let cluster = MockKvCluster::new();
-    let ks = cluster.register_keyspace(&cfg.keyspace).expect("ks");
-    let backend = cluster.scoped(ks.clone());
-    let engine = Rc::new(EngineCtx::from_backend_with_keyspace(backend, ks, &cfg).expect("engine"));
-    let (org, db, role) = engine
-      .seed("t_org", "t_db", "t_role", TimeoutCeiling::default())
+    let engine = Rc::new(support::mock_engine(&cfg).map_err(|err| err.to_string())?);
+    let (org, ..) = engine
+      .seed("tmp_org", "main_db", "admin", TimeoutCeiling::default())
       .await
-      .expect("seed");
-    let auth = auth_lookup(org, db, role).identity;
-    let owner_pid = u32::try_from(RoleId::new(auth.principal_id.get()).get()).unwrap_or(101);
-    let other_pid = owner_pid.saturating_add(1);
-    let schema_id = insert_temp_schema_for_test(&engine, &auth, owner_pid);
-    let role_id_li = [RoleId::new(auth.principal_id.get()), RoleId::new(0)];
+      .map_err(|err| err.to_string())?;
+    let org_auth = PgOrgAuth::new(Rc::clone(&engine), Some("tmp_org"));
+    let admin_id = login(&org_auth, &org.tenant_name, "admin", "main_db").await?;
+    let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id);
 
-    let denied = check_temp_schema_usage(&engine, &auth, schema_id, &role_id_li, Some(other_pid))
-      .expect_err("sibling session must be denied access to another session temp schema");
-    assert_eq!(denied.sqlstate, SQLSTATE_INSUFFICIENT_PRIVILEGE);
+    exec_all(
+      &mut admin,
+      "CREATE ROLE alice LOGIN;
+       GRANT CREATE, USAGE ON SCHEMA public TO alice;",
+    )
+    .await?;
+    let alice_id = login(&org_auth, &org.tenant_name, "alice", "main_db").await?;
+    let mut s1 = EmbedSqlSession::new(Rc::clone(&engine), alice_id.clone());
+    s1.set_backend_pid(3101);
+    let mut s2 = EmbedSqlSession::new(Rc::clone(&engine), alice_id);
+    s2.set_backend_pid(3102);
 
-    let denied_none = check_temp_schema_usage(&engine, &auth, schema_id, &role_id_li, None)
-      .expect_err("missing backend_pid and catalog must be denied");
-    assert_eq!(denied_none.sqlstate, SQLSTATE_INSUFFICIENT_PRIVILEGE);
+    exec_all(
+      &mut s1,
+      "CREATE TEMP TABLE tmp_priv (id int);
+       INSERT INTO tmp_priv VALUES (11);",
+    )
+    .await?;
+    let pid1 = cell_str(&mut s1, "SELECT pg_backend_pid()")
+      .await?
+      .ok_or_else(|| String::from("missing session 1 backend pid"))?;
+    assert_eq!(pid1, "3101");
+    assert_eq!(
+      cell_str(&mut s1, "SELECT id FROM tmp_priv").await?,
+      Some(String::from("11"))
+    );
+    assert_eq!(
+      cell_str(&mut s1, &format!("SELECT id FROM pg_temp_{pid1}.tmp_priv")).await?,
+      Some(String::from("11"))
+    );
 
-    check_temp_schema_usage(&engine, &auth, schema_id, &role_id_li, Some(owner_pid))
-      .expect("owning session backend_pid must be allowed");
-  });
+    // A sibling session of the very same non-superuser must be rejected when
+    // querying either the unqualified temp name or the explicit pg_temp_<pid>.
+    assert_eq!(
+      exec_err(&mut s2, "SELECT id FROM tmp_priv").await?,
+      SQLSTATE_UNDEFINED_TABLE
+    );
+    assert_eq!(
+      exec_err(&mut s2, &format!("SELECT id FROM pg_temp_{pid1}.tmp_priv")).await?,
+      SQLSTATE_UNDEFINED_TABLE
+    );
+
+    // Creating a same-named temp table in session 2 stays completely isolated.
+    exec_all(
+      &mut s2,
+      "CREATE TEMP TABLE tmp_priv (id int);
+       INSERT INTO tmp_priv VALUES (22);",
+    )
+    .await?;
+    assert_eq!(
+      cell_str(&mut s1, "SELECT id FROM tmp_priv").await?,
+      Some(String::from("11"))
+    );
+    assert_eq!(
+      cell_str(&mut s2, "SELECT id FROM tmp_priv").await?,
+      Some(String::from("22"))
+    );
+
+    exec_all(&mut s1, "BEGIN; LOCK TABLE tmp_priv IN ACCESS SHARE MODE; TRUNCATE tmp_priv; COMMIT;")
+      .await?;
+    assert_eq!(cell_str(&mut s1, "SELECT count(*) FROM tmp_priv").await?, Some(String::from("0")));
+    Ok(())
+  })
+}
+
+#[test]
+fn acl_strict_view_requires_grant_and_missing_view_errors_with_42p01() -> TestResult {
+  let rt = MockRuntime::new().map_err(|err| err.to_string())?;
+  rt.block_on(async {
+    let cfg = AnyDbConfig::default();
+    let engine = Rc::new(support::mock_engine(&cfg).map_err(|err| err.to_string())?);
+    let (org, ..) = engine
+      .seed("view_org", "main_db", "admin", TimeoutCeiling::default())
+      .await
+      .map_err(|err| err.to_string())?;
+    let org_auth = PgOrgAuth::new(Rc::clone(&engine), Some("view_org"));
+    let admin_id = login(&org_auth, &org.tenant_name, "admin", "main_db").await?;
+    let mut admin = EmbedSqlSession::new(Rc::clone(&engine), admin_id);
+
+    exec_all(
+      &mut admin,
+      "CREATE ROLE bob LOGIN;
+       GRANT USAGE ON SCHEMA public TO bob;
+       CREATE TABLE secret_tbl (id int PRIMARY KEY, v text);
+       INSERT INTO secret_tbl VALUES (1, 'ok');
+       CREATE VIEW secret_view AS SELECT id, v FROM secret_tbl;",
+    )
+    .await?;
+    let bob_id = login(&org_auth, &org.tenant_name, "bob", "main_db").await?;
+    let mut bob = EmbedSqlSession::new(Rc::clone(&engine), bob_id);
+
+    assert_eq!(
+      exec_err(&mut bob, "SELECT v FROM secret_view").await?,
+      SQLSTATE_INSUFFICIENT_PRIVILEGE
+    );
+
+    exec_all(&mut admin, "GRANT SELECT ON secret_view TO bob;").await?;
+    assert_eq!(
+      cell_str(&mut bob, "SELECT v FROM secret_view").await?,
+      Some(String::from("ok"))
+    );
+
+    exec_all(&mut admin, "DROP VIEW secret_view;").await?;
+    assert_eq!(
+      exec_err(&mut bob, "SELECT v FROM secret_view").await?,
+      SQLSTATE_UNDEFINED_TABLE
+    );
+    Ok(())
+  })
 }

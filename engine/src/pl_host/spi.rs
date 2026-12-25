@@ -67,6 +67,7 @@ pub(crate) struct SpiCache<B: KvStore + Clone + 'static> {
   catalog: Rc<EmbedCatalog>,
   guc: HashMap<String, String>,
   now_micro: i64,
+  backend_pid: i32,
   table_map: HashMap<TableId, CachedTable>,
   missing: Vec<TableId>,
   checkpoint: SyncCheckpoint,
@@ -81,6 +82,7 @@ impl<B: KvStore + Clone + 'static> SpiCache<B> {
     catalog: Rc<EmbedCatalog>,
     guc: HashMap<String, String>,
     now_micro: i64,
+    backend_pid: i32,
   ) -> Self {
     Self {
       engine,
@@ -89,6 +91,7 @@ impl<B: KvStore + Clone + 'static> SpiCache<B> {
       catalog,
       guc,
       now_micro,
+      backend_pid,
       table_map: HashMap::default(),
       missing: Vec::new(),
       checkpoint: SyncCheckpoint::none(),
@@ -174,7 +177,13 @@ impl<B: KvStore + Clone + 'static> SpiCache<B> {
       sql,
     )
     .map_err(|err| plugin_err(err.sqlstate(), err.to_string()))?;
-    check_plan_table_priv(&self.engine, &self.auth, Some(&self.catalog), &plan)
+    check_plan_table_priv(
+      &self.engine,
+      &self.auth,
+      Some(&self.catalog),
+      &plan,
+      self.backend_pid,
+    )
       .map_err(|diag| plugin_err(diag.sqlstate, diag.message))?;
     if read_only && let Some(name) = plan_mutating_sequence_fn(&plan) {
       return Err(plugin_err(

@@ -14,7 +14,7 @@ use anydb_spi_tenant::CapMask;
 use anydb_spi_type::{
   DatabaseId as AnydbSpiTypeDatabaseId, Datum, EngineId, IndexId, SchemaId, TableId, TenantId,
 };
-use anydb_store::{KvRelEngine, encode_spi_key_col};
+use anydb_store::{KvRelEngine, try_encode_spi_key_col};
 use ihash::{HashMap, HashSet};
 use ordkey::prefix_end;
 
@@ -44,10 +44,10 @@ fn sys_unique_index_key(
   table: TableId,
   index: IndexId,
   col_li: &[Datum<'_>],
-) -> Vec<u8> {
+) -> RuntimeResult<Vec<u8>> {
   let mut buf = sys_shard_index_prefix(tenant_id, table, index, b'u');
-  encode_spi_key_col(col_li, &mut buf);
-  buf
+  try_encode_spi_key_col(col_li, &mut buf)?;
+  Ok(buf)
 }
 
 fn sys_non_unique_index_prefix(
@@ -55,11 +55,11 @@ fn sys_non_unique_index_prefix(
   table: TableId,
   index: IndexId,
   col_li: &[Datum<'_>],
-) -> Vec<u8> {
+) -> RuntimeResult<Vec<u8>> {
   let mut buf = sys_shard_index_prefix(tenant_id, table, index, b'n');
-  encode_spi_key_col(col_li, &mut buf);
+  try_encode_spi_key_col(col_li, &mut buf)?;
   buf.push(0);
-  buf
+  Ok(buf)
 }
 
 fn extract_non_unique_handle(prefix_len: usize, key: &[u8]) -> Option<&[u8]> {
@@ -130,7 +130,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       PrincipalRow::TABLE,
       IndexId::new(1),
       &[Datum::Uint8(tenant_id.get()), Datum::Text(name)],
-    );
+    )?;
     let deadline = budget.effective_deadline_ms(Instant::now())?;
     let handle_opt = self.store.sys_backend.get(&ukey, None, deadline).await?;
     if let Some(handle) = handle_opt {
@@ -263,7 +263,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         Datum::Uint8(role_id.get()),
         Datum::Uint2(EngineId::PG.get()),
       ],
-    );
+    )?;
     let mut scram_verifier = None;
     for handle in
       scan_sys_non_unique_handles(&self.store.sys_backend, cred_prefix, read_hlc, budget).await?
@@ -294,7 +294,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         PrincipalMemberRow::TABLE,
         IndexId::new(1),
         &[Datum::Uint8(tenant_id.get()), Datum::Uint8(member_id.get())],
-      );
+      )?;
       for handle in
         scan_sys_non_unique_handles(&self.store.sys_backend, member_prefix, read_hlc, budget)
           .await?
@@ -361,7 +361,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         GrantRow::TABLE,
         IndexId::new(1),
         &[Datum::Uint8(tenant_id.get()), Datum::Uint8(pid.get())],
-      );
+      )?;
       for handle in
         scan_sys_non_unique_handles(&self.store.sys_backend, grant_prefix, read_hlc, budget).await?
       {

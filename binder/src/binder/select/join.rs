@@ -1,8 +1,10 @@
 //! Join binding and `USING` column merging.
 
+use core::mem;
+
 use anydb_base::SqlType;
 use anydb_expr::{BinaryOp, CastContext, ExprId, ExprNode};
-use anydb_pg_parser::{AstArena, Join};
+use anydb_pg_parser::{AstArena, Join, Node, NodeList};
 use anydb_plan::{
   Error, Result,
   catalog::CatalogView,
@@ -10,12 +12,138 @@ use anydb_plan::{
   ir::{ExprTy, JoinNode, PlanNode, ProjectItem},
 };
 use anydb_sql_ir::JoinKind;
+use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
 
 use super::{
   Binder, BoundColumn, FromOut, OnPred, Scope,
   from::{LateralScope, from_is_lateral},
-  name_text,
 };
+
+/// Minimum side width before join name matching builds a hash index.
+const JOIN_INDEX_THRESHOLD: usize = 16;
+
+/// Paired column indices in `left.col_li` and `right.col_li` for one `USING`/`NATURAL` key.
+#[derive(Clone, Copy)]
+pub(super) struct UsingPair {
+  left_index: usize,
+  right_index: usize,
+}
+
+fn build_col_index<'a>(col_li: &'a [BoundColumn]) -> HashMap<&'a str, usize> {
+  let mut map: HashMap<&'a str, usize> = HashMap::with_capacity(col_li.len());
+  for (index, col) in col_li.iter().enumerate() {
+    if !col.hidden && !col.system {
+      map.entry(col.name.as_str()).or_insert(index);
+    }
+  }
+  map
+}
+
+fn find_col_linear(col_li: &[BoundColumn], name: &str) -> Option<usize> {
+  col_li
+    .iter()
+    .position(|col| !col.hidden && !col.system && col.name.as_str() == name)
+}
+
+fn resolve_using_pairs(
+  arena: &AstArena<'_>,
+  left: &FromOut,
+  right: &FromOut,
+  using_li: NodeList,
+  natural: bool,
+) -> Result<Vec<UsingPair>> {
+  let using_nodes = arena.list_slice(using_li);
+  if using_nodes.is_empty() && !natural {
+    return Ok(Vec::new());
+  }
+
+  let use_right_hash =
+    left.col_li.len() >= JOIN_INDEX_THRESHOLD || right.col_li.len() >= JOIN_INDEX_THRESHOLD;
+  let right_map = use_right_hash.then(|| build_col_index(&right.col_li));
+  let left_map = (!using_nodes.is_empty()
+    && (left.col_li.len() >= JOIN_INDEX_THRESHOLD || using_nodes.len() >= 4))
+    .then(|| build_col_index(&left.col_li));
+
+  let mut pair_li = Vec::with_capacity(using_nodes.len());
+  let mut seen_hash =
+    (use_right_hash || using_nodes.len() >= JOIN_INDEX_THRESHOLD).then(HashSet::new);
+  let mut seen_small: Vec<&str> = Vec::new();
+
+  for &node_id in using_nodes {
+    let Node::Ident(ident) = arena.node(node_id) else {
+      continue;
+    };
+    let name = ident.as_str();
+    let already_seen = match seen_hash.as_mut() {
+      Some(set) => !set.insert(name),
+      None => {
+        if seen_small.contains(&name) {
+          true
+        } else {
+          seen_small.push(name);
+          false
+        }
+      }
+    };
+    if already_seen {
+      return Err(Error::UndefinedColumn {
+        name: String::from(name).into(),
+      });
+    }
+    let left_index = match left_map.as_ref() {
+      Some(map) => map.get(name).copied(),
+      None => find_col_linear(&left.col_li, name),
+    }
+    .ok_or_else(|| Error::UndefinedColumn {
+      name: String::from(name).into(),
+    })?;
+    let right_index = match right_map.as_ref() {
+      Some(map) => map.get(name).copied(),
+      None => find_col_linear(&right.col_li, name),
+    }
+    .ok_or_else(|| Error::UndefinedColumn {
+      name: String::from(name).into(),
+    })?;
+    pair_li.push(UsingPair {
+      left_index,
+      right_index,
+    });
+  }
+
+  if natural {
+    for (left_index, col) in left.col_li.iter().enumerate() {
+      if col.hidden || col.system {
+        continue;
+      }
+      let name = col.name.as_str();
+      let right_index = match right_map.as_ref() {
+        Some(map) => map.get(name).copied(),
+        None => find_col_linear(&right.col_li, name),
+      };
+      let Some(right_index) = right_index else {
+        continue;
+      };
+      let fresh = match seen_hash.as_mut() {
+        Some(set) => set.insert(name),
+        None => {
+          if seen_small.contains(&name) {
+            false
+          } else {
+            seen_small.push(name);
+            true
+          }
+        }
+      };
+      if fresh {
+        pair_li.push(UsingPair {
+          left_index,
+          right_index,
+        });
+      }
+    }
+  }
+  Ok(pair_li)
+}
 
 impl<C: CatalogView> Binder<'_, C> {
   pub(super) fn bind_join(
@@ -46,27 +174,8 @@ impl<C: CatalogView> Binder<'_, C> {
       None
     };
     let right = self.bind_from_node(arena, join.right, right_ctx)?;
-    let mut using_name_li: Vec<String> = name_text(arena, join.using_li)
-      .into_iter()
-      .map(String::from)
-      .collect();
-    if join.natural {
-      for col in &left.col_li {
-        if col.hidden || col.system {
-          continue;
-        }
-        let name = col.name.as_str();
-        if right
-          .col_li
-          .iter()
-          .any(|other| !other.hidden && !other.system && other.name.as_str() == name)
-          && !using_name_li.iter().any(|item| item == name)
-        {
-          using_name_li.push(String::from(name));
-        }
-      }
-    }
-    let using_pred = self.using_pred(&left, &right, &using_name_li)?;
+    let pair_li = resolve_using_pairs(arena, &left, &right, join.using_li, join.natural)?;
+    let using_pred = self.using_pred(&left, &right, &pair_li)?;
     let on_pred = match (using_pred, join.on) {
       (Some(pred), _) => Some(OnPred::Bound(pred)),
       (None, Some(expr)) => Some(OnPred::Ast(expr)),
@@ -77,8 +186,8 @@ impl<C: CatalogView> Binder<'_, C> {
     let mut out = self.join_from(arena, left, right, join.kind, on_pred)?;
     out.lateral = right_is_lateral || right_lateral;
     out.uses_outer |= right_outer;
-    if !using_name_li.is_empty() {
-      self.merge_using(&using_name_li, join.kind, left_len, &mut out)?;
+    if !pair_li.is_empty() {
+      self.merge_using(&pair_li, join.kind, left_len, &mut out)?;
     }
     Ok(out)
   }
@@ -87,25 +196,19 @@ impl<C: CatalogView> Binder<'_, C> {
     &mut self,
     left: &FromOut,
     right: &FromOut,
-    name_li: &[String],
+    pair_li: &[UsingPair],
   ) -> Result<Option<ExprId>> {
     let left_len = u32::try_from(left.col_li.len()).unwrap_or(u32::MAX);
     let mut pred = None;
-    for name in name_li {
+    for pair in pair_li {
       let left_col = left
         .col_li
-        .iter()
-        .find(|col| !col.hidden && !col.system && col.name.as_str() == name)
-        .ok_or_else(|| Error::UndefinedColumn {
-          name: name.clone().into(),
-        })?;
+        .get(pair.left_index)
+        .ok_or(Error::Internal("left USING column index out of bounds"))?;
       let right_col = right
         .col_li
-        .iter()
-        .find(|col| !col.hidden && !col.system && col.name.as_str() == name)
-        .ok_or_else(|| Error::UndefinedColumn {
-          name: name.clone().into(),
-        })?;
+        .get(pair.right_index)
+        .ok_or(Error::Internal("right USING column index out of bounds"))?;
       let left_expr = self.make_expr(
         ExprNode::Column(left_col.slot),
         ExprTy {
@@ -188,15 +291,16 @@ impl<C: CatalogView> Binder<'_, C> {
     let on_expr = match on {
       Some(OnPred::Bound(pred)) => Some(pred),
       Some(OnPred::Ast(expr)) => {
-        self.push_scope(Scope {
-          col_li: out.col_li.clone(),
-          relation_li: out.relation_li.clone(),
-          query_level: self.query_level,
-        });
-        let bound = self.bind_expr(arena, expr)?;
-        let bound = self.coerce_bool(bound)?;
-        self.pop_scope()?;
-        Some(bound)
+        let col_li = mem::take(&mut out.col_li);
+        let relation_li = mem::take(&mut out.relation_li);
+        self.push_scope(Scope::new(col_li, relation_li, self.query_level));
+        let bound_res = self
+          .bind_expr(arena, expr)
+          .and_then(|bound| self.coerce_bool(bound));
+        let scope = self.pop_scope()?;
+        out.col_li = scope.col_li;
+        out.relation_li = scope.relation_li;
+        Some(bound_res?)
       }
       None => None,
     };
@@ -209,55 +313,77 @@ impl<C: CatalogView> Binder<'_, C> {
     Ok(out)
   }
 
+  /// Preserves composite metadata across `USING` when both sides share an identical layout.
+  fn merged_record_key(
+    &self,
+    left_col: &BoundColumn,
+    right_col: &BoundColumn,
+    sql_type: SqlType,
+  ) -> u32 {
+    if left_col.sql_type != sql_type
+      || right_col.sql_type != sql_type
+      || left_col.record_key == 0
+      || right_col.record_key == 0
+    {
+      return 0;
+    }
+    if left_col.record_key == right_col.record_key {
+      return left_col.record_key;
+    }
+    let Some(left_fields) = self.record_field_li(left_col.record_key) else {
+      return 0;
+    };
+    let Some(right_fields) = self.record_field_li(right_col.record_key) else {
+      return 0;
+    };
+    if left_fields.len() == right_fields.len()
+      && left_fields
+        .iter()
+        .zip(right_fields)
+        .all(|(l, r)| l.name == r.name && l.sql_type == r.sql_type)
+    {
+      left_col.record_key
+    } else {
+      0
+    }
+  }
+
   /// Projects a `USING` join so the merged keys lead the output row.
   pub(super) fn merge_using(
     &mut self,
-    name_li: &[String],
+    pair_li: &[UsingPair],
     kind: JoinKind,
     left_len: u32,
     out: &mut FromOut,
   ) -> Result<()> {
-    let orig_col_li = out.col_li.clone();
-    let orig_relation_li = out.relation_li.clone();
+    let orig_col_li = mem::take(&mut out.col_li);
+    let mut orig_relation_li = mem::take(&mut out.relation_li);
     let left_len = left_len as usize;
     let mut hidden = vec![false; orig_col_li.len()];
-    let mut merged_li = Vec::with_capacity(name_li.len());
-    for name in name_li {
-      let left_index = orig_col_li
-        .iter()
-        .enumerate()
-        .find_map(|(index, col)| {
-          (index < left_len && !col.hidden && !hidden[index] && col.name.as_str() == name)
-            .then_some(index)
-        })
-        .ok_or_else(|| Error::UndefinedColumn {
-          name: name.clone().into(),
-        })?;
-      let right_index = orig_col_li
-        .iter()
-        .enumerate()
-        .rev()
-        .find_map(|(index, col)| {
-          (index >= left_len && !col.hidden && !hidden[index] && col.name.as_str() == name)
-            .then_some(index)
-        })
-        .ok_or_else(|| Error::UndefinedColumn {
-          name: name.clone().into(),
-        })?;
+    let mut merged_li = Vec::with_capacity(pair_li.len());
+    for pair in pair_li {
+      let left_index = pair.left_index;
+      let right_index = left_len.saturating_add(pair.right_index);
+      let left_col = orig_col_li
+        .get(left_index)
+        .ok_or(Error::Internal("left USING column index out of bounds"))?;
+      let right_col = orig_col_li
+        .get(right_index)
+        .ok_or(Error::Internal("right USING column index out of bounds"))?;
       hidden[left_index] = true;
       hidden[right_index] = true;
-      let left_col = orig_col_li[left_index].clone();
-      let right_col = orig_col_li[right_index].clone();
       let sql_type = common_type(left_col.sql_type, right_col.sql_type)?;
-      merged_li.push((name.clone(), left_col, right_col, sql_type));
+      merged_li.push((left_index, right_index, sql_type));
     }
     let merged_n = merged_li.len();
     let mut new_col_li = Vec::with_capacity(merged_n + orig_col_li.len());
     let mut item_li = Vec::with_capacity(merged_n + orig_col_li.len());
-    for (name, left_col, right_col, sql_type) in &merged_li {
+    for (left_index, right_index, sql_type) in merged_li {
+      let left_col = &orig_col_li[left_index];
+      let right_col = &orig_col_li[right_index];
       let slot = u32::try_from(new_col_li.len()).unwrap_or(u32::MAX);
       let expr = match kind {
-        JoinKind::Full => self.make_coalesce(left_col, right_col, *sql_type)?,
+        JoinKind::Full => self.make_coalesce(left_col, right_col, sql_type)?,
         JoinKind::Right => {
           let expr = self.make_expr(
             ExprNode::Column(right_col.slot),
@@ -266,7 +392,7 @@ impl<C: CatalogView> Binder<'_, C> {
               nullable: right_col.nullable,
             },
           )?;
-          self.cast_expr(expr, *sql_type, CastContext::Implicit)?
+          self.cast_expr(expr, sql_type, CastContext::Implicit)?
         }
         _ => {
           let expr = self.make_expr(
@@ -276,16 +402,17 @@ impl<C: CatalogView> Binder<'_, C> {
               nullable: left_col.nullable,
             },
           )?;
-          self.cast_expr(expr, *sql_type, CastContext::Implicit)?
+          self.cast_expr(expr, sql_type, CastContext::Implicit)?
         }
       };
+      let name = left_col.name.clone();
       item_li.push(ProjectItem {
         expr,
-        name_id: self.make_name(name)?,
+        name_id: self.make_name(name.as_str())?,
       });
       new_col_li.push(BoundColumn {
-        name: left_col.name.clone(),
-        sql_type: *sql_type,
+        name,
+        sql_type,
         typmod: -1,
         elem_type: left_col.elem_type,
         enum_type_oid: left_col.enum_type_oid,
@@ -293,10 +420,10 @@ impl<C: CatalogView> Binder<'_, C> {
         slot,
         hidden: false,
         system: false,
-        record_key: 0,
+        record_key: self.merged_record_key(left_col, right_col, sql_type),
       });
     }
-    for (index, col) in orig_col_li.iter().enumerate() {
+    for (index, mut col) in orig_col_li.into_iter().enumerate() {
       let slot = u32::try_from(new_col_li.len()).unwrap_or(u32::MAX);
       let expr = self.make_expr(
         ExprNode::Column(col.slot),
@@ -309,18 +436,9 @@ impl<C: CatalogView> Binder<'_, C> {
         expr,
         name_id: self.make_name(col.name.as_str())?,
       });
-      new_col_li.push(BoundColumn {
-        name: col.name.clone(),
-        sql_type: col.sql_type,
-        typmod: col.typmod,
-        elem_type: col.elem_type,
-        enum_type_oid: col.enum_type_oid,
-        nullable: col.nullable,
-        slot,
-        hidden: hidden[index] || col.hidden,
-        system: col.system,
-        record_key: 0,
-      });
+      col.slot = slot;
+      col.hidden = hidden[index] || col.hidden;
+      new_col_li.push(col);
     }
     let start = self.plan.mark_project_item();
     for item in item_li {
@@ -332,13 +450,12 @@ impl<C: CatalogView> Binder<'_, C> {
       item_li: item_range,
     })?;
     let offset = u32::try_from(merged_n).unwrap_or(u32::MAX);
-    let mut relation_li = orig_relation_li;
-    for relation in &mut relation_li {
+    for relation in &mut orig_relation_li {
       relation.col_start = relation.col_start.saturating_add(offset);
     }
     out.plan = plan;
     out.col_li = new_col_li;
-    out.relation_li = relation_li;
+    out.relation_li = orig_relation_li;
     Ok(())
   }
 

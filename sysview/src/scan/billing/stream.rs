@@ -1,16 +1,5 @@
 use super::*;
 
-/// Cursor state shared by the streaming role and billing views.
-fn streaming_state(kind: CatalogKind, scope: usize, index: usize, inner: usize) -> State {
-  State::Table {
-    kind,
-    scope,
-    index,
-    table: None,
-    inner,
-  }
-}
-
 fn setting_text_array(item_li: &[String]) -> OwnedDatum {
   let ref_li: Vec<&str> = item_li.iter().map(String::as_str).collect();
   SqlArray::from_text_slice(&ref_li).map_or(OwnedDatum::Null, OwnedDatum::Array)
@@ -55,62 +44,46 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
     }
   }
 
-  /// Advances one streaming role or `pg_authid` scan.
-  pub(in crate::scan) fn step_role(
-    &self,
-    kind: CatalogKind,
-    mut scope: usize,
-    mut index: usize,
-  ) -> (Option<Row>, State) {
-    if kind == CatalogKind::AuthId && !self.ctx.session.is_superuser {
+  /// Advances one streaming role or `pg_authid` scan using precomputed `org_li`.
+  pub(in crate::scan) fn step_role(&self, mut cursor: RoleCursor) -> (Option<Row>, State) {
+    if cursor.kind == CatalogKind::AuthId && !self.ctx.session.is_superuser {
       return (None, State::Done);
     }
-    let org_li = role_org_li(self.ctx, self.source, &self.scope_li);
-    let login_only = kind == CatalogKind::Role && self.spec.name == "pg_user";
+    let login_only = cursor.kind == CatalogKind::Role && self.spec.name == "pg_user";
     loop {
-      let Some(&org) = org_li.get(scope) else {
+      let Some(&org) = cursor.org_li.get(cursor.org_index) else {
         return (None, State::Done);
       };
       let role_li = self.source.role_li(org);
-      if let Some(role) = role_li.get(index) {
-        index += 1;
+      if let Some(role) = role_li.get(cursor.index) {
+        cursor.index += 1;
         if !login_only || role.can_login {
-          let row = role_row_for(kind, self.spec.name, role);
-          return (Some(row), streaming_state(kind, scope, index, 0));
+          let row = role_row_for(cursor.kind, self.spec.name, role);
+          return (Some(row), State::Role(Box::new(cursor)));
         }
         continue;
       }
-      scope += 1;
-      index = 0;
+      cursor.org_index += 1;
+      cursor.index = 0;
     }
   }
 
-  /// Advances one streaming `pg_db_role_setting` scan.
+  /// Advances one streaming `pg_db_role_setting` scan using precomputed org lists.
   pub(in crate::scan) fn step_db_role_setting(
     &self,
-    mut scope: usize,
-    mut index: usize,
-    inner: usize,
+    mut cursor: DbRoleSettingCursor,
   ) -> (Option<Row>, State) {
-    let kind = CatalogKind::DbRoleSetting;
-    if inner == 0 {
+    if !cursor.in_roles {
       loop {
-        let Some(pos) = self.scope_li.get(scope).copied() else {
-          scope = 0;
-          index = 0;
+        let Some(&org) = cursor.db_org_li.get(cursor.org_index) else {
+          cursor.in_roles = true;
+          cursor.org_index = 0;
+          cursor.index = 0;
           break;
         };
-        if self.scope_li[..scope]
-          .iter()
-          .any(|seen| seen.org == pos.org)
-        {
-          scope += 1;
-          index = 0;
-          continue;
-        }
-        if let Some(db) = self.source.database_at(pos.org, index) {
-          index += 1;
-          if self.ctx.session.admits(pos.org, db.db_id)
+        if let Some(db) = self.source.database_at(org, cursor.index) {
+          cursor.index += 1;
+          if self.ctx.session.admits(org, db.db_id)
             && let Some(setting_li) = ceiling_setting_li(&db.timeout_ceiling)
           {
             let row = vec![
@@ -118,103 +91,81 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
               datum::oid(0),
               setting_text_array(&setting_li),
             ];
-            return (Some(row), streaming_state(kind, scope, index, 0));
+            return (Some(row), State::DbRoleSetting(Box::new(cursor)));
           }
           continue;
         }
-        scope += 1;
-        index = 0;
+        cursor.org_index += 1;
+        cursor.index = 0;
       }
     }
-    let org_li = role_org_li(self.ctx, self.source, &self.scope_li);
     loop {
-      let Some(&org) = org_li.get(scope) else {
+      let Some(&org) = cursor.role_org_li.get(cursor.org_index) else {
         return (None, State::Done);
       };
       let role_li = self.source.role_li(org);
-      if let Some(role) = role_li.get(index) {
-        index += 1;
+      if let Some(role) = role_li.get(cursor.index) {
+        cursor.index += 1;
         if let Some(setting_li) = ceiling_setting_li(&role.timeout_ceiling) {
           let row = vec![
             datum::oid(0),
             datum::oid(role.pg_oid),
             setting_text_array(&setting_li),
           ];
-          return (Some(row), streaming_state(kind, scope, index, 1));
+          return (Some(row), State::DbRoleSetting(Box::new(cursor)));
         }
         continue;
       }
-      scope += 1;
-      index = 0;
+      cursor.org_index += 1;
+      cursor.index = 0;
     }
   }
 
   /// Advances one streaming billing or usage view scan.
-  pub(in crate::scan) fn step_billing(
-    &self,
-    kind: BillingKind,
-    mut scope: usize,
-    mut index: usize,
-    _inner: usize,
-  ) -> (Option<Row>, State) {
-    let dummy = CatalogKind::Class;
-    match kind {
+  pub(in crate::scan) fn step_billing(&self, mut cursor: BillingCursor) -> (Option<Row>, State) {
+    match cursor.kind {
       BillingKind::OrgUsage => {
-        while let Some(pos) = self.scope_li.get(scope).copied() {
-          if !self.ctx.session.admits(pos.org, pos.db)
-            || self.scope_li[..scope]
-              .iter()
-              .any(|seen| seen.org == pos.org && self.ctx.session.admits(seen.org, seen.db))
-          {
-            scope += 1;
-            continue;
-          }
-          let row = org_usage_row(self.source, self.ctx, pos.org);
-          return (Some(row), streaming_state(dummy, scope + 1, 0, 0));
-        }
-        (None, State::Done)
+        let Some(&org) = cursor.org_li.get(cursor.scope_index) else {
+          return (None, State::Done);
+        };
+        cursor.scope_index += 1;
+        let row = org_usage_row(self.source, self.ctx, org);
+        (Some(row), State::Billing(Box::new(cursor)))
       }
       BillingKind::DatabaseUsage | BillingKind::Current => {
-        while let Some(pos) = self.scope_li.get(scope).copied() {
-          scope += 1;
+        while let Some(pos) = self.scope_li.get(cursor.scope_index).copied() {
+          cursor.scope_index += 1;
           if !self.ctx.session.admits(pos.org, pos.db) {
             continue;
           }
-          let row = if matches!(kind, BillingKind::DatabaseUsage) {
+          let row = if matches!(cursor.kind, BillingKind::DatabaseUsage) {
             database_usage_row(self.source, self.ctx, pos)
           } else {
             current_row(self.ctx, pos)
           };
-          return (Some(row), streaming_state(dummy, scope, 0, 0));
+          return (Some(row), State::Billing(Box::new(cursor)));
         }
         (None, State::Done)
       }
       BillingKind::UsageHourly => {
-        while let Some(pos) = self.scope_li.get(scope).copied() {
-          if !self.ctx.session.admits(pos.org, pos.db) {
-            scope += 1;
-            index = 0;
+        while let Some(bucket) = self.ctx.usage.bucket_li.get(cursor.index) {
+          cursor.index += 1;
+          if !cursor
+            .scope_set
+            .contains(&(bucket.org_id.get(), bucket.db_id.get()))
+          {
             continue;
           }
-          while let Some(bucket) = self.ctx.usage.bucket_li.get(index) {
-            index += 1;
-            if bucket.org_id != pos.org || bucket.db_id != pos.db {
-              continue;
-            }
-            let row = hourly_row(bucket);
-            return (Some(row), streaming_state(dummy, scope, index, 0));
-          }
-          scope += 1;
-          index = 0;
+          let row = hourly_row(bucket);
+          return (Some(row), State::Billing(Box::new(cursor)));
         }
         (None, State::Done)
       }
       BillingKind::UsageDaily => (None, State::Done),
       BillingKind::UserUsage => {
         let session = &self.ctx.session;
-        while let Some(summary) = self.ctx.usage.user_summary_li.get(index) {
-          let next = index + 1;
-          index = next;
+        while let Some(summary) = self.ctx.usage.user_summary_li.get(cursor.index) {
+          cursor.index += 1;
           if !session.admits(summary.org_id, session.db_id) {
             continue;
           }
@@ -232,9 +183,8 @@ impl<S: MetaSource> VirtualSysTableScan<'_, S> {
             continue;
           }
           let row = user_usage_row(summary, self.ctx.now_ts);
-          return (Some(row), streaming_state(dummy, 0, index, 0));
+          return (Some(row), State::Billing(Box::new(cursor)));
         }
-        let _ = scope;
         (None, State::Done)
       }
     }

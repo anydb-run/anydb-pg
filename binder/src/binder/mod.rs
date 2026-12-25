@@ -1,6 +1,6 @@
 //! Semantic binder: four-level namespace, query scopes and type inference.
 
-use core::ptr::addr_of;
+use core::{cell::OnceCell, ptr::addr_of};
 
 use anydb_base::{DatabaseId, SchemaId, SqlDiag, SqlType, TableId};
 use anydb_expr::{ExprId, ExprNode};
@@ -43,6 +43,7 @@ pub(crate) const fn to_base_ty(ty: anydb_spi_type::SqlType) -> SqlType {
     None => SqlType::Unknown,
   }
 }
+use scope::ScopeIndex;
 pub use scope::find_col_by_slot;
 pub use sys_func::is_sys_func_name;
 
@@ -111,13 +112,58 @@ pub(crate) struct RecordField {
 }
 
 /// One query scope.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug)]
 pub struct Scope {
   pub col_li: Vec<BoundColumn>,
   pub relation_li: Vec<RelationBinding>,
   /// Query nesting level; helper scopes of one query share its level.
   pub query_level: u32,
+  pub(in crate::binder) index: OnceCell<ScopeIndex>,
 }
+
+impl Scope {
+  /// Creates one query scope with an uninitialized lazy lookup index.
+  #[must_use]
+  pub const fn new(
+    col_li: Vec<BoundColumn>,
+    relation_li: Vec<RelationBinding>,
+    query_level: u32,
+  ) -> Self {
+    Self {
+      col_li,
+      relation_li,
+      query_level,
+      index: OnceCell::new(),
+    }
+  }
+
+  /// Reports whether this scope has materialized its lazy name index.
+  #[doc(hidden)]
+  #[must_use]
+  pub fn has_name_index(&self) -> bool {
+    self.index.get().is_some()
+  }
+}
+
+impl Clone for Scope {
+  fn clone(&self) -> Self {
+    Self::new(
+      self.col_li.clone(),
+      self.relation_li.clone(),
+      self.query_level,
+    )
+  }
+}
+
+impl PartialEq for Scope {
+  fn eq(&self, other: &Self) -> bool {
+    self.col_li == other.col_li
+      && self.relation_li == other.relation_li
+      && self.query_level == other.query_level
+  }
+}
+
+impl Eq for Scope {}
 
 /// Bound `FROM` subtree.
 #[derive(Debug, Clone)]

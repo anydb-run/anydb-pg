@@ -162,7 +162,7 @@ pub(super) fn build_view_scan_exec<B: KvStore + Clone + 'static>(
     && let Some(backing_id) = entry.backing_table
     && let Some(backing_meta) = table_map.get(&backing_id).cloned()
   {
-    check_view_select_priv_in(
+    check_view_select_priv(
       &engine_rc,
       auth,
       catalog_opt.as_deref(),
@@ -216,7 +216,7 @@ pub(super) fn build_view_scan_exec<B: KvStore + Clone + 'static>(
     check_billing_privilege(&sub_plan, auth).map_err(ExecError::Diag)?;
     // The view definition may read tables the statement never named, so
     // its freshly bound subplan is checked before it compiles or runs.
-    check_plan_table_priv_with_transition_in(
+    check_plan_table_priv_with_transition(
       &engine_rc,
       auth,
       catalog_opt.as_deref(),

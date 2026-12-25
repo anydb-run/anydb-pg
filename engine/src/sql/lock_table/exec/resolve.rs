@@ -333,6 +333,7 @@ pub(super) fn check_lock_privilege<B: KvStore + Clone + 'static>(
   catalog: Option<&EmbedCatalog>,
   table: &TableMeta,
   mode: TableLockMode,
+  backend_pid: i32,
 ) -> PgResult<()> {
   let candidates = match mode {
     TableLockMode::AccessShare => &[
@@ -349,7 +350,7 @@ pub(super) fn check_lock_privilege<B: KvStore + Clone + 'static>(
   };
   let mut last_err = None;
   for &required in candidates {
-    match check_one_table_priv(engine, auth, catalog, table, required) {
+    match check_one_table_priv(engine, auth, catalog, table, required, backend_pid) {
       Ok(()) => return Ok(()),
       Err(err) => last_err = Some(err),
     }

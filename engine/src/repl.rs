@@ -339,14 +339,14 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> EmbedReplBackend<
     match event.op {
       ChangeOp::Delete => {
         if let Ok(pg_oid) = u32::try_from(object_id) {
-          self.pub_state.borrow_mut().pubs.remove(&pg_oid);
+          self.pub_state.borrow_mut().remove_pub(pg_oid);
         }
       }
       ChangeOp::Put => {
         if let Ok(obj) = MetaObject::decode(value)
           && let Ok(entry) = decode_publication_entry(&obj)
         {
-          self.pub_state.borrow_mut().pubs.insert(entry.pg_oid, entry);
+          self.pub_state.borrow_mut().insert_pub(entry);
         }
       }
     }
@@ -358,8 +358,9 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> EmbedReplBackend<
     if name_li.is_empty() {
       return true;
     }
-    let state = self.pub_state.borrow();
-    let Some(oid_set) = state.oid_set(&name_li) else {
+    let mut state = self.pub_state.borrow_mut();
+    state.refresh_oid_cache(&name_li);
+    let Some(oid_set) = state.cached_oid_set() else {
       return true;
     };
     if parse_event_key(&event.key).is_some() {
@@ -381,10 +382,10 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> EmbedReplBackend<
     if name_li.is_empty() {
       return true;
     }
-    self
-      .pub_state
-      .borrow()
-      .oid_set(&name_li)
+    let mut state = self.pub_state.borrow_mut();
+    state.refresh_oid_cache(&name_li);
+    state
+      .cached_oid_set()
       .is_none_or(|oid_set| oid_set.contains(&pg_oid))
   }
 
@@ -561,15 +562,21 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> ReplBackend
       }
     }
     self.ensure_pub_state();
+    {
+      let name_li = self.pub_name_li.borrow();
+      self.pub_state.borrow_mut().refresh_oid_cache(&name_li);
+    }
     let mut event_li = Vec::with_capacity(change_batch.change_li.len());
     let mut meta_li = Vec::new();
     for event in change_batch.change_li {
       self.observe_catalog_event(&event);
       let commit_ts = event.commit_ts.get();
-      if self.event_is_published(&event) {
-        event_li.push(event.clone());
+      let published_event = self.event_is_published(&event);
+      let meta_event_opt = self.meta_table_event(&event);
+      if published_event {
+        event_li.push(event);
       }
-      let Some((table_id, meta)) = self.meta_table_event(&event) else {
+      let Some((table_id, meta)) = meta_event_opt else {
         continue;
       };
       let new_phys = meta.phys_table_id;
@@ -710,6 +717,9 @@ impl<B: KvStore + Clone + 'static, S: CdcFeedSpi + CdcOpen<B>> ReplBackend
   async fn set_publication_name_li(&mut self, name_li: &[String]) -> Result<()> {
     *self.pub_name_li.borrow_mut() = name_li.to_vec();
     self.ensure_pub_state();
+    let mut state = self.pub_state.borrow_mut();
+    state.invalidate_oid_cache();
+    state.refresh_oid_cache(name_li);
     Ok(())
   }
 }

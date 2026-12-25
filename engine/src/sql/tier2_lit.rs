@@ -419,8 +419,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         }
         if explicit {
           let _ = host.rollback_live_sp().await;
-        } else {
-          self.cleanup_aborted_routine_txn(budget).await;
+        } else if let Err(cleanup_err) = self.reset_txn_after_abort(budget, true).await {
+          log::debug!("aborted routine cleanup reported: {cleanup_err:?}");
         }
         return Err(diag);
       }
@@ -436,33 +436,22 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       {
         if explicit {
           let _ = host.rollback_live_sp().await;
-        } else {
-          self.cleanup_aborted_routine_txn(budget).await;
+        } else if let Err(cleanup_err) = self.reset_txn_after_abort(budget, true).await {
+          log::debug!("aborted routine cleanup reported: {cleanup_err:?}");
         }
         return Err(err);
       }
-      if !explicit && let Some(rc) = self.txn.shared.take() {
-        if let Err(err) = self.commit_txn(rc, budget).await {
-          self.cleanup_aborted_routine_txn(budget).await;
-          return Err(err);
-        }
-        self.release_xact_advisory().await;
-        self.commit_plugin_txn();
-        if !self.txn.notify_buf.is_empty() {
-          let committed = self.txn.notify_buf.commit();
-          self.engine.tier2.deliver_from(
-            u32::try_from(self.backend_pid()).unwrap_or(0),
-            OrgId::new(self.identity.auth.tenant_id.get()),
-            DatabaseId::new(self.identity.auth.db_id.get()),
-            &committed,
-          );
-        }
-        self.restore_local_guc();
-        self.txn.read_only = false;
-        self.txn.explicit = false;
-        self.plan.cursor.clear();
-        self.txn.start = None;
-        self.txn.state = TransactionStatus::Idle;
+      if !explicit && self.txn.shared.is_some() {
+        self
+          .finish_autocommit_txn(txn::control::AutocommitFinishReq {
+            budget,
+            abort,
+            fence_li: &[],
+            fence_armed: false,
+            fast_committed: false,
+            clear_cursors: true,
+          })
+          .await?;
       }
       last_datum
     };
@@ -507,30 +496,17 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     match outcome {
       Ok(()) => {
         if !explicit {
-          if let Some(txn_rc) = self.txn.shared.take()
-            && let Err(err) = pinned(|| self.commit_txn(txn_rc, budget)).await
-          {
-            self.release_xact_advisory().await;
-            self.gin_discard();
-            self.clear_pending_routine();
-            self.txn.notify_buf.rollback();
-            self.restore_local_guc();
-            if let Err(rollback_err) = self.rollback_plugin_txn(budget).await {
-              log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
-            }
-            self.txn.read_only = false;
-            self.plan.cursor.clear();
-            self.txn.start = None;
-            self.txn.state = TransactionStatus::Idle;
-            return Err(err);
-          }
-          self.release_xact_advisory().await;
-          self.commit_plugin_txn();
-          self.restore_local_guc();
-          self.txn.read_only = false;
-          self.plan.cursor.clear();
-          self.txn.start = None;
-          self.txn.state = TransactionStatus::Idle;
+          pinned(|| {
+            self.finish_autocommit_txn(txn::control::AutocommitFinishReq {
+              budget,
+              abort,
+              fence_li: &[],
+              fence_armed: false,
+              fast_committed: false,
+              clear_cursors: true,
+            })
+          })
+          .await?;
         }
         Ok(())
       }
@@ -660,28 +636,6 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       guc_write_li.retain(|write| !write.is_local);
     }
     self.apply_guc_write_li(guc_write_li, budget).await
-  }
-
-  /// Rolls back an active routine/autocommit transaction and resets session state.
-  pub(super) async fn cleanup_aborted_routine_txn(&mut self, budget: TimeoutBudget) {
-    if let Some(rc) = self.txn.shared.take() {
-      let _ = rc.lock().await.rollback().await;
-    }
-    self.release_xact_advisory().await;
-    self.gin_discard();
-    self.clear_pending_routine();
-    self.rollback_index_overlay();
-    self.txn.notify_buf.rollback();
-    AfterTriggerState::clear_all(&self.txn.after_trigger).await;
-    self.restore_local_guc();
-    if let Err(rollback_err) = self.rollback_plugin_txn(budget).await {
-      log::warn!("plugin transaction finalisation failed: {rollback_err:?}");
-    }
-    self.txn.read_only = false;
-    self.txn.explicit = false;
-    self.plan.cursor.clear();
-    self.txn.start = None;
-    self.txn.state = TransactionStatus::Idle;
   }
 }
 

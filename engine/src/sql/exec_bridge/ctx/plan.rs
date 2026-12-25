@@ -92,6 +92,7 @@ pub(crate) async fn prepare_exec_host<B: KvStore + Clone + 'static>(
       catalog,
       ctx.guc.clone(),
       ctx.stmt_now_micro,
+      ctx.backend_pid,
     ))))
   } else {
     None
@@ -200,7 +201,7 @@ pub(crate) async fn execute_query_plan_flat_rc<B: KvStore + Clone + 'static>(
 ) -> PgResult<()> {
   Box::pin(async move {
     check_billing_privilege(&plan_rc, ctx.auth)?;
-    check_plan_table_priv_with_transition_in(
+    check_plan_table_priv_with_transition(
       ctx.engine,
       ctx.auth,
       ctx.catalog.as_deref(),
@@ -290,7 +291,7 @@ async fn execute_query_plan_rc_outer<B: KvStore + Clone + 'static>(
     // Privileges are enforced before any data-modifying CTE can touch storage,
     // so no execution path can write a row and only then report a denial.
     check_billing_privilege(&plan_rc, ctx.auth)?;
-    check_plan_table_priv_with_transition_in(
+    check_plan_table_priv_with_transition(
       ctx.engine,
       ctx.auth,
       ctx.catalog.as_deref(),

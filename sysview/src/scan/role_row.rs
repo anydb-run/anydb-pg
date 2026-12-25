@@ -56,13 +56,16 @@ pub(super) fn role_org_li<S: MetaSource>(
     return vec![ctx.session.org_id];
   }
   let mut org_li = Vec::new();
+  let mut seen = HashSet::default();
   let mut index = 0;
   while let Some(org) = source.org_at(index) {
-    org_li.push(org);
+    if seen.insert(org) {
+      org_li.push(org);
+    }
     index += 1;
   }
   for scope in scope_li {
-    if !org_li.contains(&scope.org) {
+    if seen.insert(scope.org) {
       org_li.push(scope.org);
     }
   }
@@ -133,12 +136,11 @@ pub(super) fn db_role_setting_row_li<S: MetaSource>(
   scope_li: &[Scope],
 ) -> Vec<Row> {
   let mut row_li = Vec::new();
-  let mut org_li = Vec::new();
+  let mut seen = HashSet::default();
   for scope in scope_li {
-    if org_li.contains(&scope.org) {
+    if !seen.insert(scope.org) {
       continue;
     }
-    org_li.push(scope.org);
     let mut db_index = 0;
     while let Some(db) = source.database_at(scope.org, db_index) {
       if ctx.session.admits(scope.org, db.db_id)

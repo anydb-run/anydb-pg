@@ -1,5 +1,7 @@
 //! repl portion of the active session state machine.
 
+use core::{future::poll_fn, task::Poll};
+
 use super::*;
 
 impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
@@ -141,89 +143,113 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     stream: &mut R::Stream,
     abort: &AbortToken,
   ) -> Result<Control> {
+    let threshold = self.conn.stream.cfg().flush_threshold;
     loop {
-      // Flushing before either branch keeps `CopyBothResponse` and every small
-      // `CopyData` below the 64 KiB batch threshold from waiting on the next
-      // client frame, including while subscriber feedback is already buffered.
-      if self.conn.stream.pending_out() > 0 {
-        self.conn.flush().await?;
-      }
       if self.conn.stream.has_buffered_input() {
-        let driver_abort = self.driver_abort.clone();
-        let inbound = match select(
-          self.read_inbound(),
-          select(abort.aborted(), driver_abort.aborted()),
-        )
-        .await
-        {
-          Either::Left(res) => res?,
-          Either::Right(_) => {
-            let _ = stream.finish(abort).await;
-            return Ok(Control::Close);
-          }
-        };
-        if let Some(control) = self.handle_repl_inbound(inbound, stream, abort).await? {
+        if let Some(control) = self.drain_repl_inbound(stream, abort).await? {
           return Ok(control);
         }
         continue;
       }
-      // Only the pure readiness wait runs inside `select`. Once `wait_readable`
-      // signals (or bytes are already buffered), the frame body still observes
-      // the abort tokens so a half-sent status frame cannot pin the stream.
-      let driver_abort = self.driver_abort.clone();
-      match select(
-        self.conn.wait_readable(),
-        select(
-          stream.next_frame(abort),
-          select(abort.aborted(), driver_abort.aborted()),
-        ),
-      )
-      .await
-      {
-        Either::Left(res) => {
-          res?;
-          let inbound = match self.read_body_bounded(None, false).await? {
-            ReadWait::Frame(true) => self.conn.try_read_buffered_frame()?.map(|frame| {
-              self.read_buf.clear();
-              self.read_buf.extend_from_slice(frame.body);
-              frame.tag
-            }),
-            ReadWait::Frame(false) => None,
-            ReadWait::Deadline | ReadWait::Abort => {
-              let _ = stream.finish(abort).await;
-              return Ok(Control::Close);
+      enum LoopStep {
+        Inbound,
+        OutQueued { flush_now: bool },
+        OutEnd,
+        OutErr(Box<PgDiag>),
+        Abort,
+      }
+      // Probe `stream.next_frame` once without cancelling it on `Pending` so ready
+      // `CopyData` frames coalesce up to `flush_threshold`, flushing queued bytes
+      // as soon as the outbound stream suspends or the loop waits on the socket.
+      let step = {
+        let mut next_fut = pin!(stream.next_frame(abort));
+        let immediate = poll_fn(|cx| match next_fut.as_mut().poll(cx) {
+          Poll::Ready(out) => Poll::Ready(Some(out)),
+          Poll::Pending => Poll::Ready(None),
+        })
+        .await;
+        let outcome = match immediate {
+          Some(out) => Either::Right(Either::Left(out)),
+          None => {
+            if self.conn.stream.pending_out() > 0 {
+              self.conn.flush().await?;
             }
-          };
-          if let Some(control) = self.handle_repl_inbound(inbound, stream, abort).await? {
+            let driver_abort = self.driver_abort.clone();
+            select(
+              self.conn.wait_readable(),
+              select(next_fut, select(abort.aborted(), driver_abort.aborted())),
+            )
+            .await
+          }
+        };
+        match outcome {
+          Either::Left(res) => {
+            res?;
+            LoopStep::Inbound
+          }
+          Either::Right(Either::Left(Ok(Some(frame)))) => {
+            let flush_now = matches!(frame, ReplFrame::CopyBothStart);
+            self.send_repl_frame(frame)?;
+            LoopStep::OutQueued { flush_now }
+          }
+          Either::Right(Either::Left(Ok(None))) => LoopStep::OutEnd,
+          Either::Right(Either::Left(Err(diag))) => LoopStep::OutErr(diag),
+          Either::Right(Either::Right(_)) => LoopStep::Abort,
+        }
+      };
+      match step {
+        LoopStep::Inbound => {
+          if let Some(control) = self.drain_repl_inbound(stream, abort).await? {
             return Ok(control);
           }
         }
-        Either::Right(Either::Left(Ok(Some(frame)))) => {
-          if self.send_repl_frame(frame)? {
-            self.finish_copy(stream, abort).await?;
-            return Ok(Control::Continue);
+        LoopStep::OutQueued { flush_now } => {
+          if flush_now || self.conn.stream.pending_out() >= threshold {
+            self.conn.flush().await?;
           }
         }
-        Either::Right(Either::Left(Ok(None))) => {
-          let _ = stream.finish(abort).await;
+        LoopStep::OutEnd => {
           if abort.is_aborted() {
+            let _ = stream.finish(abort).await;
             return Ok(Control::Close);
           }
-          encode::send_be(&mut self.conn, &BeMessage::CopyDone)?;
-          encode::send_command(&mut self.conn, "COPY 0")?;
+          self.finish_copy(stream, abort).await?;
+          self.conn.flush().await?;
           return Ok(Control::Continue);
         }
-        Either::Right(Either::Left(Err(diag))) => {
+        LoopStep::OutErr(diag) => {
           encode::send_error(&mut self.conn, &diag)?;
+          self.conn.flush().await?;
           let _ = stream.finish(abort).await;
           return Ok(Control::StopBatch);
         }
-        Either::Right(Either::Right(_)) => {
+        LoopStep::Abort => {
           let _ = stream.finish(abort).await;
           return Ok(Control::Close);
         }
       }
     }
+  }
+
+  /// Drains one inbound frontend frame through the bounded reader and applies it.
+  async fn drain_repl_inbound(
+    &mut self,
+    stream: &mut R::Stream,
+    abort: &AbortToken,
+  ) -> Result<Option<Control>> {
+    let inbound = match self.read_body_bounded(None, false).await? {
+      ReadWait::Frame(true) => self.conn.try_read_buffered_frame()?.map(|frame| {
+        self.read_buf.clear();
+        self.read_buf.extend_from_slice(frame.body);
+        frame.tag
+      }),
+      ReadWait::Frame(false) => None,
+      ReadWait::Deadline | ReadWait::Abort => {
+        let _ = stream.finish(abort).await;
+        return Ok(Some(Control::Close));
+      }
+    };
+    self.handle_repl_inbound(inbound, stream, abort).await
   }
 
   /// Applies one inbound frontend frame of a replication stream.
@@ -260,11 +286,6 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     Ok(None)
   }
 
-  /// Reads one complete frontend frame of the replication stream.
-  pub(super) async fn read_inbound(&mut self) -> Result<Option<u8>> {
-    encode::read_payload_into(&mut self.conn, &mut self.read_buf).await
-  }
-
   /// Ends the copy session with `CopyDone` and the `COPY 0` tag.
   pub(super) async fn finish_copy(
     &mut self,
@@ -277,23 +298,17 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
     Ok(())
   }
 
-  /// Encodes one outbound replication frame; `true` means the stream is done.
-  pub(super) fn send_repl_frame(&mut self, frame: ReplFrame<'_>) -> Result<bool> {
+  /// Encodes one outbound replication frame into the pending write segment.
+  pub(super) fn send_repl_frame(&mut self, frame: ReplFrame<'_>) -> Result<()> {
     match frame {
-      ReplFrame::CopyBothStart => {
-        encode::send_be(
-          &mut self.conn,
-          &BeMessage::CopyBothResponse(CopyResponse {
-            binary: false,
-            column_format_li: Cow::Owned(Vec::new()),
-          }),
-        )?;
-        Ok(false)
-      }
-      ReplFrame::CopyData(data) => {
-        encode::send_be(&mut self.conn, &BeMessage::CopyData(data))?;
-        Ok(false)
-      }
+      ReplFrame::CopyBothStart => encode::send_be(
+        &mut self.conn,
+        &BeMessage::CopyBothResponse(CopyResponse {
+          binary: false,
+          column_format_li: Cow::Borrowed(&[]),
+        }),
+      ),
+      ReplFrame::CopyData(data) => encode::send_be(&mut self.conn, &BeMessage::CopyData(data)),
     }
   }
 }

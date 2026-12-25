@@ -56,11 +56,11 @@ impl<'c, C: CatalogView> Binder<'c, C> {
       Some(source),
     );
     push_table_source(&mut self.plan, table)?;
-    self.push_scope(Scope {
-      col_li: col_li.clone(),
-      relation_li: relation_li.clone(),
-      query_level: self.query_level,
-    });
+    self.push_scope(Scope::new(
+      col_li.clone(),
+      relation_li.clone(),
+      self.query_level,
+    ));
     let on = self.bind_expr(arena, merge.on)?;
     let on = self.coerce_bool(on)?;
     // Scan-level RLS visibility for MERGE target rows follows `SELECT` policies;

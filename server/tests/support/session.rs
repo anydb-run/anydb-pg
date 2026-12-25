@@ -1,13 +1,13 @@
 //! Executor mock covering the statements the integration tests drive.
 
 use core::{mem::take, time::Duration};
-use std::{borrow::Cow, cell::RefCell, rc::Rc};
+use std::{borrow::Cow, cell::RefCell, collections::VecDeque, rc::Rc};
 
 use anydb_base::{Oid, PgDiag, SqlType, TimeoutBudget, TimeoutCfg, Tso};
 use anydb_pg_proto::{
-  BindReq, CopyOutStep, ExecOutput, FieldDescription, FormatCode, GucDelta, GucSetting,
-  NotificationItem, PgResult, RowBatch, SqlSessionSpi, StmtDescription, TransactionStatus,
-  pg_error,
+  BindReq, CopyOutStart, CopyOutStep, ExecOutput, FieldDescription, FormatCode, GucDelta,
+  GucSetting, NotificationItem, PgResult, RowBatch, SqlSessionSpi, StmtDescription,
+  TransactionStatus, pg_error,
 };
 use hio::{Either, select};
 use hio_exec::sleep;
@@ -75,6 +75,8 @@ pub struct MockSession {
   pub notification_li: Vec<NotificationItem>,
   /// Owned payloads of the wide `SELECT BIGROWS` result.
   big_row_buf: Vec<Vec<u8>>,
+  /// Scripted `COPY TO STDOUT` steps for streaming batch and error tests.
+  pub copy_out_step_li: VecDeque<PgResult<CopyOutStep>>,
   /// Optional observation sink shared with the test.
   probe: Option<Rc<RefCell<Probe>>>,
 }
@@ -102,6 +104,7 @@ impl MockSession {
       terminate_on_abort: false,
       notification_li: Vec::new(),
       big_row_buf: Vec::new(),
+      copy_out_step_li: VecDeque::new(),
       probe: None,
     }
   }
@@ -320,6 +323,12 @@ impl SqlSessionSpi for MockSession {
         binary: false,
         col_format_li: Cow::Owned(Vec::new()),
       }]);
+    }
+    if upper.starts_with("COPY") && upper.contains("TO STDOUT") {
+      return Ok(vec![ExecOutput::CopyOut(CopyOutStart {
+        binary: false,
+        col_format_li: Cow::Borrowed(&[]),
+      })]);
     }
     if upper.starts_with("SELECT") {
       return Ok(vec![Self::select_one()]);
@@ -562,6 +571,9 @@ impl SqlSessionSpi for MockSession {
     _timeout: TimeoutBudget,
     _abort: &AbortToken,
   ) -> PgResult<CopyOutStep> {
+    if let Some(step) = self.copy_out_step_li.pop_front() {
+      return step;
+    }
     Ok(CopyOutStep::Done(String::from("COPY 0")))
   }
 

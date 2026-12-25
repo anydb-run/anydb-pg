@@ -11,6 +11,7 @@ use crate::{
   engine::{OrgId, RoleId, temp_schema_name},
   sql::{
     dml_host::FkRefCache,
+    plane::SavepointStack,
     text::{ReadOnlyViolation, ast_read_only_violation, plan_read_only_violation},
   },
 };
@@ -128,11 +129,11 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         hnsw_pending: Rc::new(RefCell::new(HnswBuffer::default())),
         fk_ref_cache: Rc::new(RefCell::new(FkRefCache::default())),
         plugin_txn: None,
-        plugin_savepoint_li: Vec::new(),
+        plugin_savepoint_li: SavepointStack::default(),
         pending_routine_li: Vec::new(),
-        routine_savepoint_li: Vec::new(),
+        routine_savepoint_li: SavepointStack::default(),
         index_overlay: Rc::new(RefCell::new(Default::default())),
-        index_savepoint_li: Vec::new(),
+        index_savepoint_li: SavepointStack::default(),
         after_trigger: Rc::new(RefCell::new(AfterTriggerState::new(after_work_mem))),
       },
       env: EnvPlane {
@@ -150,7 +151,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         baseline: guc.clone(),
         map: guc,
         undo_li: Vec::new(),
-        savepoint_li: Vec::new(),
+        savepoint_li: SavepointStack::default(),
         defer_autoid,
       },
       plan: PlanPlane {

@@ -199,6 +199,7 @@ async fn run_dml_inner<B: KvStore + Clone + 'static>(
       bridge.catalog.as_deref(),
       plan,
       bridge.transition_table_map.as_deref(),
+      bridge.backend_pid,
     )?;
   }
   let Some(node) = plan.node(root).cloned() else {

@@ -325,15 +325,8 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
       // leaves the transaction untouched instead of half-truncated.
       let mut target_li = Vec::with_capacity(rel_li.len());
       for rel in rel_li {
-        let (meta, store) = self.target_table(&rel)?;
-        let store_li = if self
-          .tier2
-          .is_partitioned(self.org_id, self.db_id, meta.table_id)
-        {
-          self.leaf_table_li(meta.table_id)?
-        } else {
-          vec![(meta.clone(), store)]
-        };
+        let (meta, _) = self.target_table(&rel)?;
+        let store_li = self.target_store_li(&meta)?;
         target_li.push((meta, store_li));
       }
       for (meta, store_li) in target_li {
@@ -344,42 +337,13 @@ impl<B: KvStore + Clone + 'static> EmbedInboundSink<B> {
             .map_err(ReplError::Hook)?;
         }
         let parent_table_id = meta.table_id.get();
-        let txn_rc = self.ensure_txn_rc().await?;
         for (_, tstore) in store_li {
           let mut cursor = TablePageCursor::new();
-          loop {
-            let handle_li = {
-              let mut txn = txn_rc.lock().await;
-              let Some(page) = cursor
-                .next_page(&mut *txn, &tstore, &[])
-                .await
-                .map_err(|err| ReplError::Hook(err.message.to_string()))?
-              else {
-                break;
-              };
-              let mut handle_li = Vec::with_capacity(page.len());
-              for (handle, _) in page {
-                let _ = tstore
-                  .delete(&mut *txn, &handle)
-                  .await
-                  .map_err(|err| ReplError::Hook(err.to_string()))?;
-                handle_li.push(handle);
-              }
-              handle_li
-            };
-            for handle in &handle_li {
-              self.stage_hnsw(HnswRowStage {
-                table_id: parent_table_id,
-                handle,
-                old_handle: None,
-              });
-            }
-            let op_li: Vec<GinOp> = handle_li
-              .iter()
-              .filter_map(|handle| self.tier2.gin_op_delete(parent_table_id, handle))
-              .collect();
-            self.apply_gin_op_li(op_li).await?;
-          }
+          while self
+            .delete_next_store_page(&tstore, parent_table_id, &mut cursor)
+            .await?
+            .is_some()
+          {}
         }
         if let Some(runner) = runner.as_mut() {
           runner

@@ -8,7 +8,7 @@ use anydb_index::Handle;
 use anydb_spi_kv::KvStore;
 use anydb_store::SqlTxn;
 
-use crate::tier2::Tier2State;
+use crate::{sql::plane::SavepointStack, tier2::Tier2State};
 
 mod apply;
 mod encode;
@@ -60,7 +60,7 @@ pub(crate) struct HnswBuffer {
   /// Mutations in statement order.
   op_li: Vec<HnswPending>,
   /// Savepoint name and operation length at creation.
-  savepoint_li: Vec<(String, usize)>,
+  savepoint_li: SavepointStack<usize>,
   /// Whether any COPY batch staged intents before commit.
   early: Cell<bool>,
   /// Widest intent row staged by this transaction in bytes.
@@ -134,32 +134,18 @@ impl HnswBuffer {
 
   /// Records a savepoint at the current mutation length.
   pub(crate) fn savepoint(&mut self, name: &str) {
-    self
-      .savepoint_li
-      .push((String::from(name), self.op_li.len()));
+    self.savepoint_li.push(name, self.op_li.len());
   }
 
   /// Releases a savepoint and every nested savepoint, keeping their mutations.
   pub(crate) fn release(&mut self, name: &str) {
-    if let Some(idx) = self
-      .savepoint_li
-      .iter()
-      .rposition(|(existing, _)| existing == name)
-    {
-      self.savepoint_li.truncate(idx);
-    }
+    self.savepoint_li.release(name);
   }
 
   /// Discards mutations staged after the named savepoint.
   pub(crate) fn rollback_to(&mut self, name: &str) {
-    if let Some(idx) = self
-      .savepoint_li
-      .iter()
-      .rposition(|(existing, _)| existing == name)
-    {
-      let (_, mark) = self.savepoint_li[idx];
+    if let Some(mark) = self.savepoint_li.rollback_to(name) {
       self.op_li.truncate(mark);
-      self.savepoint_li.truncate(idx + 1);
     }
   }
 

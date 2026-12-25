@@ -257,7 +257,7 @@ pub(crate) async fn execute_point_update_fast<B: KvStore + Clone + 'static>(
   if !ctx.guc_update_li.borrow().is_empty() {
     return Ok(None);
   }
-  super::analyze::check_one_table_priv_in(
+  super::priv_check::check_one_table_priv(
     ctx.engine,
     ctx.auth,
     ctx.catalog.as_deref(),

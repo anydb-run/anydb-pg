@@ -105,12 +105,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
     } else {
       0
     };
-    self.push_scope(Scope {
-      col_li: scope_col_li,
-      relation_li: scope_in.relation_li,
-      query_level: self.query_level,
-    });
-    if !empty && let Some(scope) = self.scope_li.last_mut() {
+    if !empty {
       // The pseudo-relations only exist when `RETURNING WITH (...)` was
       // present; an implicit `old`/`new` would expose the sole row block under
       // the wrong side of the statement. A side without an `AS` keeps its
@@ -121,14 +116,14 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         }
         // PostgreSQL keeps a real relation visible and skips the default
         // pseudo-alias when its name is already taken.
-        if scope
+        if scope_in
           .relation_li
           .iter()
           .any(|relation| relation.alias == alias || relation.table_name.as_deref() == Some(alias))
         {
           continue;
         }
-        scope.relation_li.push(RelationBinding {
+        scope_in.relation_li.push(RelationBinding {
           alias: String::from(alias),
           table_name: Some(String::from(alias)),
           col_start: start,
@@ -137,6 +132,11 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         });
       }
     }
+    self.push_scope(Scope::new(
+      scope_col_li,
+      scope_in.relation_li,
+      self.query_level,
+    ));
     let saved = self.deny_excluded;
     self.deny_excluded = scope_in.deny_excluded;
     let bound = self.bind_target_li(arena, returning_li);

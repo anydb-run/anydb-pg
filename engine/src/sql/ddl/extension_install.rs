@@ -423,6 +423,7 @@ pub(super) async fn exec_alter_extension<B: KvStore + Clone + 'static>(
       #[cfg(not(feature = "pg_abi"))]
       let _ = (txn, catalog, bridge);
       if let Some(dest) = target_ver {
+        super::extension::validate_builtin_version(engine, &name, &dest)?;
         let pext = PersistedExtension {
           name: existing.name.clone(),
           schema: existing.schema.clone(),

@@ -380,6 +380,35 @@ pub(crate) struct AuthMemberCursor {
   pub(crate) loaded: bool,
 }
 
+/// Cursor of `pg_roles`, `pg_user` or `pg_authid` streaming one org at a time.
+#[derive(Debug, Clone)]
+pub(crate) struct RoleCursor {
+  pub(crate) kind: CatalogKind,
+  pub(crate) org_li: Vec<OrgId>,
+  pub(crate) org_index: usize,
+  pub(crate) index: usize,
+}
+
+/// Cursor of `pg_db_role_setting` streaming databases then roles across deduped orgs.
+#[derive(Debug, Clone)]
+pub(crate) struct DbRoleSettingCursor {
+  pub(crate) db_org_li: Vec<OrgId>,
+  pub(crate) role_org_li: Vec<OrgId>,
+  pub(crate) org_index: usize,
+  pub(crate) index: usize,
+  pub(crate) in_roles: bool,
+}
+
+/// Cursor of streaming billing and usage views with precomputed scope sets.
+#[derive(Debug, Clone)]
+pub(crate) struct BillingCursor {
+  pub(crate) kind: BillingKind,
+  pub(crate) scope_index: usize,
+  pub(crate) index: usize,
+  pub(crate) org_li: Vec<OrgId>,
+  pub(crate) scope_set: HashSet<(u64, u64)>,
+}
+
 /// Cursor of `pg_class` streaming relations on demand.
 #[derive(Debug, Clone)]
 pub(crate) struct ClassCursor {
@@ -412,6 +441,12 @@ enum State {
   Class(Box<ClassCursor>),
   /// `pg_auth_members` streaming enumeration.
   AuthMember(Box<AuthMemberCursor>),
+  /// `pg_roles` / `pg_user` / `pg_authid` streaming enumeration.
+  Role(Box<RoleCursor>),
+  /// `pg_db_role_setting` streaming enumeration.
+  DbRoleSetting(Box<DbRoleSettingCursor>),
+  /// Billing and usage streaming enumeration.
+  Billing(Box<BillingCursor>),
   /// `pg_database`.
   Database { org_index: usize, db_index: usize },
   /// Schema enumeration.

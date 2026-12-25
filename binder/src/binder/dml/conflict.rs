@@ -215,11 +215,7 @@ impl<'c, C: CatalogView> Binder<'c, C> {
         table_id: None,
       },
     ];
-    self.push_scope(Scope {
-      col_li: scope_col_li,
-      relation_li,
-      query_level: self.query_level,
-    });
+    self.push_scope(Scope::new(scope_col_li, relation_li, self.query_level));
     let where_clause = match on_conflict.where_clause {
       Some(expr) => {
         let pred = self.bind_expr(arena, expr)?;

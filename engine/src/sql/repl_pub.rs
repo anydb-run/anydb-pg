@@ -1,5 +1,7 @@
 //! PostgreSQL 19 `CREATE SUBSCRIPTION` / `tablesync` publisher catalog query responders.
 
+use core::str::Chars;
+
 use anydb_base::{ColId, DatabaseId, OidMap, SqlType};
 use anydb_catalog::{GeneratedKind, ReplicaIdentity, TableMeta};
 use anydb_pg_proto::FormatCode;
@@ -18,6 +20,22 @@ pub(crate) struct ReplPubResult {
   pub tag: String,
 }
 
+/// Returns `true` without heap allocation when `sql` mentions any identifier
+/// handled by the PostgreSQL logical-replication publisher responder.
+pub(super) fn is_repl_pub_candidate(sql: &str) -> bool {
+  const REPL_NEEDLE_LI: [&[u8]; 5] = [
+    b"pg_is_in_recovery",
+    b"pg_publication",
+    b"pg_get_publication_",
+    b"pg_get_replica_identity_index",
+    b"c.relreplident",
+  ];
+  let bytes = sql.as_bytes();
+  REPL_NEEDLE_LI
+    .iter()
+    .any(|needle| super::txn::contains_ascii_ci(bytes, needle))
+}
+
 /// Intercepts PostgreSQL 19 `subscriptioncmds.c` / `tablesync.c` `walrcv_exec` queries.
 pub(crate) fn try_exec_repl_pub_query<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
@@ -28,10 +46,11 @@ pub(crate) fn try_exec_repl_pub_query<B: KvStore + Clone + 'static>(
   if !trimmed
     .get(..6)
     .is_some_and(|head| head.eq_ignore_ascii_case("select"))
+    || !is_repl_pub_candidate(trimmed)
   {
     return None;
   }
-  let trimmed = sql.trim();
+  let trimmed = trimmed.trim_end();
   let flat: String = trimmed.split_whitespace().collect::<Vec<_>>().join(" ");
   let lower = flat.to_ascii_lowercase();
 
@@ -618,7 +637,7 @@ fn parse_attrs_request(flat: &str) -> (Vec<String>, Option<u32>) {
         if arg_li.len() >= 2 {
           let first = &arg_li[0];
           if let (Some(left), Some(right)) = (first.find('['), first.rfind(']')) {
-            pub_li = parse_quoted_literals(&first[left + 1..right]);
+            pub_li = parse_quoted_literals(&first[left + 1..right], false);
           }
           rel_id = arg_li[1..].join(",").trim().parse::<u32>().ok();
         }
@@ -634,28 +653,38 @@ fn parse_attrs_request(flat: &str) -> (Vec<String>, Option<u32>) {
   (pub_li, rel_id)
 }
 
-/// Parses single-quoted SQL literals with doubled-quote escapes.
-fn parse_quoted_literals(rest: &str) -> Vec<String> {
-  let mut out = Vec::new();
-  let mut iter = rest.char_indices();
-  while let Some((idx, ch)) = iter.next() {
+/// Reads one single-quoted SQL literal body with doubled-quote escapes,
+/// starting right after its opening quote.
+fn take_single_quoted(chars: &mut Chars<'_>) -> Option<String> {
+  let mut val = String::new();
+  while let Some(ch) = chars.next() {
     if ch == '\'' {
-      let mut val = String::new();
-      while let Some((_, inner_ch)) = iter.next() {
-        if inner_ch == '\'' {
-          if let Some((_, next_ch)) = iter.clone().next()
-            && next_ch == '\''
-          {
-            let _ = iter.next();
-            val.push('\'');
-            continue;
-          }
-          break;
-        }
-        val.push(inner_ch);
+      if chars.clone().next() == Some('\'') {
+        let _ = chars.next();
+        val.push('\'');
+        continue;
       }
+      return Some(val);
+    }
+    val.push(ch);
+  }
+  None
+}
+
+/// Parses single-quoted SQL literals with doubled-quote escapes, optionally stopping at `)`.
+fn parse_quoted_literals(rest: &str, stop_on_rparen: bool) -> Vec<String> {
+  let mut out = Vec::new();
+  let mut chars = rest.chars();
+  while let Some(ch) = chars.next() {
+    if stop_on_rparen && ch == ')' {
+      break;
+    }
+    if ch == '\'' {
+      let Some(val) = take_single_quoted(&mut chars) else {
+        break;
+      };
       out.push(val);
-    } else if idx > 4096 {
+    } else if rest.len() - chars.as_str().len() > 4096 {
       break;
     }
   }
@@ -671,37 +700,7 @@ fn extract_in_literal_li(sql: &str) -> Vec<String> {
     return Vec::new();
   };
   let rest = &sql[pos + open + 1..];
-  parse_quoted_list_until_close(rest)
-}
-
-fn parse_quoted_list_until_close(rest: &str) -> Vec<String> {
-  let mut out = Vec::new();
-  let mut iter = rest.char_indices();
-  while let Some((idx, ch)) = iter.next() {
-    if ch == ')' {
-      break;
-    }
-    if ch == '\'' {
-      let mut val = String::new();
-      while let Some((_, inner_ch)) = iter.next() {
-        if inner_ch == '\'' {
-          if let Some((_, next_ch)) = iter.clone().next()
-            && next_ch == '\''
-          {
-            let _ = iter.next();
-            val.push('\'');
-            continue;
-          }
-          break;
-        }
-        val.push(inner_ch);
-      }
-      out.push(val);
-    } else if idx > 4096 {
-      break;
-    }
-  }
-  out
+  parse_quoted_literals(rest, true)
 }
 
 fn extract_eq_literal(sql: &str, prefix: &str) -> Option<String> {
@@ -709,20 +708,8 @@ fn extract_eq_literal(sql: &str, prefix: &str) -> Option<String> {
   let pos = lower.find(prefix)?;
   let rest = sql[pos + prefix.len()..].trim_start();
   let after_quote = rest.strip_prefix('\'')?;
-  let mut val = String::new();
-  let mut char_li = after_quote.chars();
-  while let Some(ch) = char_li.next() {
-    if ch == '\'' {
-      if char_li.clone().next() == Some('\'') {
-        let _ = char_li.next();
-        val.push('\'');
-        continue;
-      }
-      return Some(val);
-    }
-    val.push(ch);
-  }
-  None
+  let mut chars = after_quote.chars();
+  take_single_quoted(&mut chars)
 }
 
 fn extract_u32_after(lower: &str, prefix: &str) -> Option<u32> {

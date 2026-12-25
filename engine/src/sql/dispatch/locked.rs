@@ -272,14 +272,14 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
               (layout_changed, version_changed)
             };
             if layout_changed {
-              self.engine.clear_plan_cache();
+              self.engine.invalidate_db_plan_cache(org_id, db_id);
             } else if version_changed {
               self.engine.prune_plan_cache(org_id, db_id);
             } else {
               // Metadata-only DDL (policy, trigger, view, grant) leaves table
-              // versions untouched, so a generation bump is the only way to
-              // drop stale bound plans.
-              self.engine.clear_plan_cache();
+              // versions untouched, so a scoped generation bump drops stale
+              // bound plans without disturbing other databases or tenants.
+              self.engine.invalidate_db_plan_cache(org_id, db_id);
             }
             self.output.out_tag = tag;
             return Ok(());

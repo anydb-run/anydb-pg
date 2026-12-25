@@ -13,9 +13,12 @@
 //! `ParameterStatus` and idle dehydration consistent.
 
 use core::str::from_utf8;
+use std::borrow::Cow;
 
 use anydb_base::{DatabaseId, OrgId};
-use anydb_pg_parser::{AstArena, Expr, Literal, Node, NodeId, NodeList, Stmt, parse};
+use anydb_pg_parser::{
+  AstArena, Expr, Literal, Node, NodeId, NodeList, Stmt, parse, strip_sql_comments,
+};
 use anydb_pg_proto::{
   CLIENT_ENCODING, DATE_STYLE, GucDelta, GucSetting, STANDARD_CONFORMING_STRINGS, SqlSessionSpi,
   TIME_ZONE,
@@ -273,23 +276,13 @@ pub fn detect_guc_cmd(sql: &str) -> Option<GucCmd> {
 
 /// Whether `sql` begins with `SET`, `SHOW` or `RESET` after whitespace/comments.
 fn starts_with_guc_verb(sql: &str) -> bool {
-  let mut rest = sql.trim_start();
-  loop {
-    if let Some(tail) = rest.strip_prefix("--") {
-      rest = tail
-        .split_once('\n')
-        .map_or("", |(_, next)| next)
-        .trim_start();
-    } else if let Some(tail) = rest.strip_prefix("/*") {
-      rest = tail
-        .split_once("*/")
-        .map_or("", |(_, next)| next)
-        .trim_start();
-    } else {
-      break;
-    }
-  }
-  let bytes = rest.as_bytes();
+  let trimmed = sql.trim_start();
+  let stripped = if trimmed.starts_with("--") || trimmed.starts_with("/*") {
+    strip_sql_comments(trimmed)
+  } else {
+    Cow::Borrowed(trimmed)
+  };
+  let bytes = stripped.trim_start().as_bytes();
   [b"set".as_slice(), b"show".as_slice(), b"reset".as_slice()]
     .iter()
     .any(|verb| {
@@ -415,13 +408,13 @@ fn boolean_value(value: &str) -> Option<bool> {
 pub fn push_setting(delta: &mut GucDelta, key: &str, val: &str) {
   for setting in &mut delta.setting_li {
     if setting.key.as_str() == key {
-      setting.val = LocalHipStr::from(val.to_owned());
+      setting.val = LocalHipStr::from(val);
       return;
     }
   }
   delta.setting_li.push(GucSetting {
-    key: LocalHipStr::from(key.to_owned()),
-    val: LocalHipStr::from(val.to_owned()),
+    key: LocalHipStr::from(key),
+    val: LocalHipStr::from(val),
   });
 }
 

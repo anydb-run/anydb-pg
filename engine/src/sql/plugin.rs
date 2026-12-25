@@ -7,7 +7,7 @@ use super::*;
 use crate::{
   catalog_store,
   engine::OrgId,
-  plugin_txn::{revert_plugin_undo, revert_plugin_undo_mem},
+  plugin_txn::{commit_plugin_state, revert_plugin_undo, revert_plugin_undo_mem},
 };
 
 impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
@@ -79,14 +79,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
 
   /// Commits the plugin transaction, dropping its undo log.
   pub(super) fn commit_plugin_txn(&mut self) {
-    if self.txn.plugin_txn.take().is_some() {
-      let scope = self.plugin_scope();
-      let mut reg = self.engine.plugin.reg.borrow_mut();
-      self
-        .engine
-        .plugin
-        .host
-        .unload_scope_if_idle(scope, &mut reg);
+    if let Some(state_rc) = self.txn.plugin_txn.take() {
+      commit_plugin_state(&self.engine, &mut state_rc.borrow_mut());
     }
     self.txn.plugin_savepoint_li.clear();
   }

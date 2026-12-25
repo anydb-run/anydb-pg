@@ -135,6 +135,9 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
         }
         State::Class(cursor) => self.step_class(*cursor),
         State::AuthMember(cursor) => self.step_auth_member(*cursor),
+        State::Role(cursor) => self.step_role(*cursor),
+        State::DbRoleSetting(cursor) => self.step_db_role_setting(*cursor),
+        State::Billing(cursor) => self.step_billing(*cursor),
         State::Database {
           org_index,
           db_index,
@@ -223,16 +226,7 @@ impl<'s, S: MetaSource> VirtualSysTableScan<'s, S> {
           index,
           table,
           inner,
-        } => match self.spec.source {
-          RelSource::Billing(billing) => self.step_billing(billing, scope, index, inner),
-          RelSource::Catalog(
-            kind @ (CatalogKind::Role | CatalogKind::AuthId | CatalogKind::AuthMember),
-          ) => self.step_role(kind, scope, index),
-          RelSource::Catalog(CatalogKind::DbRoleSetting) => {
-            self.step_db_role_setting(scope, index, inner)
-          }
-          _ => self.step_table(kind, scope, index, table, inner),
-        },
+        } => self.step_table(kind, scope, index, table, inner),
         State::View { kind, scope, index } => {
           let pos = self.scope_li.get(scope).copied()?;
           match self.source.view_at(pos.org, pos.db, index) {

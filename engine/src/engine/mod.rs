@@ -686,32 +686,6 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   pub(crate) fn sys_org_epoch(&self) -> u64 {
     self.inval.org_cache.borrow().sys_org_epoch()
   }
-
-  /// Drops cached plans whose table versions changed in one database.
-  pub(crate) fn prune_plan_cache(&self, org_id: OrgId, db_id: DatabaseId) {
-    let table_ver_li: Vec<(TableId, u64)> = self
-      .catalog
-      .dir
-      .borrow()
-      .table_li(org_id, db_id)
-      .map(|(_, table)| (table.meta.table_id, table.meta.table_version))
-      .collect();
-    self
-      .runtime
-      .plan_cache
-      .borrow_mut()
-      .retain_table_versions(org_id, db_id, &table_ver_li);
-  }
-
-  /// Drops every cached plan of this core.
-  #[doc(hidden)]
-  pub fn clear_plan_cache(&self) {
-    self.runtime.plan_cache.borrow_mut().clear();
-    self
-      .runtime
-      .plan_cache_gen
-      .set(self.runtime.plan_cache_gen.get().wrapping_add(1));
-  }
 }
 
 pub use probe::EngineProbe;
@@ -760,6 +734,22 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
   #[inline]
   pub fn static_schema(&self, table_id: TableId) -> Option<&'static TableSchema> {
     self.catalog.static_rel.borrow().get(table_id)
+  }
+
+  /// Clones one resident table descriptor from the directory (test hook).
+  #[doc(hidden)]
+  pub fn dir_table_meta(
+    &self,
+    org_id: OrgId,
+    db_id: DatabaseId,
+    name: &str,
+  ) -> Option<anydb_catalog::TableMeta> {
+    self
+      .catalog
+      .dir
+      .borrow()
+      .table(org_id, db_id, name)
+      .map(|tbl| tbl.meta.clone())
   }
 }
 

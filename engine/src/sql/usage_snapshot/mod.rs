@@ -11,12 +11,13 @@ use anydb_plan::{PlanNode, PlanRef};
 use anydb_rel_sys::{USAGE_DELTA_SCHEMA, USAGE_ROLLUP_SCHEMA, UsageDeltaRow, UsageRollupRow};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::RelRow;
-use anydb_spi_type::EngineId;
+use anydb_spi_type::{EngineId, TenantId};
 use anydb_usage::{
   Error as UsageError, GRANULARITY_LIFETIME, HOUR_MS, KvUsageStore, MonthSummary, OrgSpaceSummary,
-  SETTLE_GRACE_MS, SUBJECT_DB, UsageTarget, UserSpaceSummary, all_colocated_range,
-  decode_usage_delta_row, decode_usage_rollup_row, month_of_hour, month_start_hour,
-  parse_colocated_usage_key, raw_delta_from_row, settleable_hour_from_ms, tenant_table_range,
+  SETTLE_GRACE_MS, SUBJECT_DB, SUBJECT_TENANT, SUBJECT_USER, UsageRow, UsageTarget,
+  UserSpaceSummary, all_colocated_range, decode_usage_delta_row, decode_usage_rollup_row,
+  month_of_hour, month_start_hour, parse_colocated_usage_key, raw_delta_from_row,
+  settleable_hour_from_ms, tenant_table_range,
 };
 use ihash::HashMap;
 
@@ -27,7 +28,10 @@ use crate::{
 
 mod rollup;
 
-use rollup::{load_org_summaries, load_tenant_id_li, load_user_summaries};
+use rollup::{
+  RollupSlotAcc, finish_org_summaries, finish_user_summaries, load_org_single, load_tenant_id_li,
+  load_user_name_map, load_user_single, record_rollup_slot,
+};
 
 /// Secondary granularity slot storing metadata bytes & table count alongside lifetime rollups.
 pub(super) const GRANULARITY_META_EXTRA: u8 = 4;
@@ -58,6 +62,139 @@ pub(super) struct UserSummaryInput {
   pub(super) month_summary: Option<MonthSummary>,
   pub(super) now_hour: u64,
   pub(super) month: u32,
+}
+
+struct UsageScanAcc {
+  need_org: bool,
+  need_user: bool,
+  need_db: bool,
+  need_bucket: bool,
+  platform: bool,
+  org_scope: Option<TenantId>,
+  single_db: Option<anydb_spi_type::DatabaseId>,
+  begin_hour: u64,
+  now_hour: u64,
+  month: u32,
+  engine_id: u16,
+  org_acc: HashMap<u64, RollupSlotAcc>,
+  user_acc: HashMap<(u64, u64), RollupSlotAcc>,
+  db_acc: UsageRollupPairMap,
+  bucket_map: HashMap<(u64, u64, u64), UsageBucket>,
+}
+
+impl UsageScanAcc {
+  fn record_row(&mut self, row: &UsageRow) -> anydb_usage::Result<()> {
+    let Some((_, table_id, tag)) = parse_colocated_usage_key(&row.key) else {
+      return Ok(());
+    };
+    if tag != b'r' {
+      return Ok(());
+    }
+    if self.need_bucket && table_id == UsageDeltaRow::TABLE {
+      self.record_bucket(row)?;
+      return Ok(());
+    }
+    if (self.need_org || self.need_user || self.need_db) && table_id == UsageRollupRow::TABLE {
+      self.record_rollup(row)?;
+    }
+    Ok(())
+  }
+
+  fn record_bucket(&mut self, row: &UsageRow) -> anydb_usage::Result<()> {
+    let delta_row = decode_usage_delta_row(&row.value)?;
+    if delta_row.sealed
+      || delta_row.subject_kind != SUBJECT_DB
+      || delta_row.engine_id != self.engine_id
+      || delta_row.hour_ts < self.begin_hour
+      || delta_row.hour_ts > self.now_hour
+    {
+      return Ok(());
+    }
+    if self
+      .org_scope
+      .is_some_and(|filter| delta_row.tenant_id != filter.get())
+    {
+      return Ok(());
+    }
+    if self
+      .single_db
+      .is_some_and(|db_id| delta_row.subject_id != db_id.get())
+    {
+      return Ok(());
+    }
+    let delta = raw_delta_from_row(&delta_row);
+    let org_id = OrgId::new(delta_row.tenant_id);
+    let bucket = self
+      .bucket_map
+      .entry((delta_row.tenant_id, delta_row.subject_id, delta_row.hour_ts))
+      .or_insert_with(|| UsageBucket {
+        org_id,
+        db_id: DatabaseId::new(delta_row.subject_id),
+        bucket_start: i64::try_from(delta_row.hour_ts)
+          .unwrap_or(i64::MAX)
+          .saturating_mul(3_600),
+        ..UsageBucket::default()
+      });
+    bucket.storage_byte = bucket.storage_byte.saturating_add(delta.storage_byte_delta);
+    bucket.read_row_cnt = bucket.read_row_cnt.saturating_add(delta.read_row_cnt);
+    bucket.write_row_cnt = bucket.write_row_cnt.saturating_add(delta.write_row_cnt);
+    Ok(())
+  }
+
+  fn record_rollup(&mut self, row: &UsageRow) -> anydb_usage::Result<()> {
+    let rollup = decode_usage_rollup_row(&row.value)?;
+    if rollup.engine_id != self.engine_id {
+      return Ok(());
+    }
+    match rollup.subject_kind {
+      SUBJECT_TENANT if self.need_org => {
+        let acc = self.org_acc.entry(rollup.tenant_id).or_default();
+        record_rollup_slot(acc, rollup, self.month);
+      }
+      SUBJECT_USER if self.need_user => {
+        if !self.platform
+          && self
+            .org_scope
+            .is_some_and(|filter| rollup.tenant_id != filter.get())
+        {
+          return Ok(());
+        }
+        let acc = self
+          .user_acc
+          .entry((rollup.tenant_id, rollup.subject_id))
+          .or_default();
+        record_rollup_slot(acc, rollup, self.month);
+      }
+      SUBJECT_DB if self.need_db => {
+        if self
+          .org_scope
+          .is_some_and(|filter| rollup.tenant_id != filter.get())
+        {
+          return Ok(());
+        }
+        if self
+          .single_db
+          .is_some_and(|db_id| rollup.subject_id != db_id.get())
+        {
+          return Ok(());
+        }
+        if rollup.period_ts != 0 {
+          return Ok(());
+        }
+        let entry = self
+          .db_acc
+          .entry((rollup.tenant_id, rollup.subject_id))
+          .or_insert((None, None));
+        if rollup.granularity == GRANULARITY_LIFETIME {
+          entry.0 = Some(rollup);
+        } else if rollup.granularity == GRANULARITY_META_EXTRA {
+          entry.1 = Some(rollup);
+        }
+      }
+      _ => {}
+    }
+    Ok(())
+  }
 }
 
 fn needed_views(plan: &PlanRef<'_>) -> NeededViews {
@@ -115,133 +252,177 @@ pub(crate) async fn preload_usage_snapshot<B: KvStore + Clone + 'static>(
     DatabaseId::new(ctx.auth.db_id.get()),
   );
 
-  if needed.hourly || needed.daily {
-    let mut bucket_ctx = UsageSnapshotCtx {
-      store: &store,
-      target,
-      bridge: ctx,
-      snapshot: &mut snapshot,
-    };
-    load_buckets(&mut bucket_ctx, month, now_hour, sealed_hour).await?;
-    store
-      .fold_sealed_hours([target], sealed_hour, ctx.budget, ctx.abort)
-      .await
-      .map_err(usage_diag)?;
-  }
+  let auth = ctx.auth;
+  let db_scoped = !auth.is_superuser && !auth.is_system;
+  let platform = is_root_admin(auth);
+  let org_scope = (!platform).then_some(auth.tenant_id);
+  let single_db = db_scoped.then_some(auth.db_id);
 
-  let tenant_id_li = if needed.org {
-    let mut ids = if is_root_admin(ctx.auth) {
+  // Discover tenant list at most once when org summaries or multi-user names need it.
+  let tenant_id_li = if needed.org || (needed.user && !db_scoped) {
+    let mut ids = if platform {
       load_tenant_id_li(ctx).await?
     } else {
-      vec![ctx.auth.tenant_id]
+      vec![auth.tenant_id]
     };
-    if !ids.contains(&ctx.auth.tenant_id) {
-      ids.push(ctx.auth.tenant_id);
+    if !ids.contains(&auth.tenant_id) {
+      ids.push(auth.tenant_id);
     }
     ids
   } else {
     Vec::new()
   };
 
+  let need_org_scan = needed.org && tenant_id_li.len() > 1;
+  let user_name_map = if needed.user && !db_scoped {
+    load_user_name_map(ctx, &tenant_id_li).await?
+  } else {
+    HashMap::default()
+  };
+  let need_user_scan = needed.user && !db_scoped && !user_name_map.is_empty();
+  let need_db_scan = needed.database && !(org_scope.is_some() && single_db.is_some());
+  let need_bucket_scan = needed.hourly || needed.daily;
+
+  let mut load_ctx = UsageSnapshotCtx {
+    store: &store,
+    target,
+    bridge: ctx,
+    snapshot: &mut snapshot,
+  };
+
+  if needed.org && !need_org_scan {
+    load_org_single(&mut load_ctx, &tenant_id_li, month, now_hour).await?;
+  }
+  if needed.user && db_scoped {
+    load_user_single(&mut load_ctx, month, now_hour).await?;
+  }
+  if needed.database
+    && let (Some(tid), Some(db_id)) = (org_scope, single_db)
   {
-    let mut load_ctx = UsageSnapshotCtx {
-      store: &store,
-      target,
-      bridge: ctx,
-      snapshot: &mut snapshot,
-    };
-    if needed.org {
-      load_org_summaries(&mut load_ctx, &tenant_id_li, month, now_hour).await?;
+    load_db_single(&mut load_ctx, tid, db_id).await?;
+  }
+
+  let begin_hour = if platform {
+    0
+  } else {
+    sealed_hour.min(month_start_hour(month))
+  };
+  let mut acc = UsageScanAcc {
+    need_org: need_org_scan,
+    need_user: need_user_scan,
+    need_db: need_db_scan,
+    need_bucket: need_bucket_scan,
+    platform,
+    org_scope,
+    single_db,
+    begin_hour,
+    now_hour,
+    month,
+    engine_id: EngineId::PG.get(),
+    org_acc: HashMap::default(),
+    user_acc: HashMap::default(),
+    db_acc: HashMap::default(),
+    bucket_map: HashMap::default(),
+  };
+  if need_org_scan {
+    acc.org_acc.reserve(tenant_id_li.len());
+  }
+  if need_user_scan {
+    acc.user_acc.reserve(user_name_map.len());
+  }
+
+  let need_rollup_scan = need_org_scan || need_user_scan || need_db_scan;
+  if platform {
+    if need_rollup_scan || need_bucket_scan {
+      let range = all_colocated_range();
+      store
+        .scan_stream(target, &range, ctx.budget, ctx.abort, |row| {
+          acc.record_row(&row)
+        })
+        .await
+        .map_err(usage_diag)?;
     }
-    if needed.user {
-      load_user_summaries(&mut load_ctx, month, now_hour).await?;
+  } else {
+    if need_rollup_scan {
+      let range = tenant_table_range(auth.tenant_id.get(), &USAGE_ROLLUP_SCHEMA);
+      store
+        .scan_stream(target, &range, ctx.budget, ctx.abort, |row| {
+          acc.record_row(&row)
+        })
+        .await
+        .map_err(usage_diag)?;
     }
-    if needed.database {
-      load_db_summaries(&mut load_ctx).await?;
+    if need_bucket_scan {
+      let range = tenant_table_range(auth.tenant_id.get(), &USAGE_DELTA_SCHEMA);
+      store
+        .scan_stream(target, &range, ctx.budget, ctx.abort, |row| {
+          acc.record_row(&row)
+        })
+        .await
+        .map_err(usage_diag)?;
     }
   }
+
+  if need_org_scan {
+    finish_org_summaries(&mut load_ctx, &tenant_id_li, acc.org_acc, month, now_hour)?;
+  }
+  if need_user_scan {
+    finish_user_summaries(&mut load_ctx, user_name_map, acc.user_acc, month, now_hour)?;
+  }
+  if need_db_scan {
+    finish_db_summaries(&mut load_ctx, acc.db_acc);
+  }
+  if need_bucket_scan {
+    load_ctx
+      .snapshot
+      .bucket_li
+      .extend(acc.bucket_map.into_values());
+    load_ctx
+      .snapshot
+      .bucket_li
+      .sort_unstable_by_key(|row| (row.org_id.get(), row.db_id.get(), row.bucket_start));
+  }
+
   let _ = ctx.usage_snapshot.set(snapshot);
   Ok(())
 }
 
-async fn load_db_summaries<B: KvStore + Clone + 'static>(
+async fn load_db_single<B: KvStore + Clone + 'static>(
   ctx: &mut UsageSnapshotCtx<'_, '_, B>,
+  tid: TenantId,
+  db_id: anydb_spi_type::DatabaseId,
 ) -> PgResult<()> {
-  let auth = ctx.bridge.auth;
-  let db_scoped = !auth.is_superuser && !auth.is_system;
-  let org_scope = (!is_root_admin(auth)).then_some(auth.tenant_id);
-  let single_db = db_scoped.then_some(auth.db_id);
-  if let (Some(tid), Some(db_id)) = (org_scope, single_db) {
-    let org_id = OrgId::new(tid.get());
-    if let Some(summary) = ctx
-      .store
-      .read_db_summary(
-        ctx.target,
-        org_id,
-        DatabaseId::new(db_id.get()),
-        ctx.bridge.budget,
-        ctx.bridge.abort,
-      )
-      .await
-      .map_err(usage_diag)?
-    {
-      ctx.snapshot.db_summary_li.push(UsageDbSummary {
-        org_id,
-        db_id: DatabaseId::new(db_id.get()),
-        owner_user_id: summary.owner_user_id,
-        as_of_hour: summary.as_of_hour,
-        data_byte: summary.data_byte,
-        meta_byte: summary.meta_byte,
-        table_cnt: summary.table_cnt,
-        obj_cnt: summary.obj_cnt,
-      });
-    }
-    return Ok(());
-  }
-
-  let range = match org_scope {
-    Some(tid) => tenant_table_range(tid.get(), &USAGE_ROLLUP_SCHEMA),
-    None => all_colocated_range(),
-  };
-  let mut acc: UsageRollupPairMap = HashMap::default();
-  let engine_id = EngineId::PG.get();
-  let store = ctx.store;
-  let target = ctx.target;
-  let budget = ctx.bridge.budget;
-  let abort = ctx.bridge.abort;
-  store
-    .scan_stream(target, &range, budget, abort, |row| {
-      let Some((_, table_id, tag)) = parse_colocated_usage_key(&row.key) else {
-        return Ok(());
-      };
-      if tag != b'r' || table_id != UsageRollupRow::TABLE {
-        return Ok(());
-      }
-      let rollup = decode_usage_rollup_row(&row.value)?;
-      if rollup.subject_kind != SUBJECT_DB || rollup.engine_id != engine_id {
-        return Ok(());
-      }
-      if org_scope.is_some_and(|filter| rollup.tenant_id != filter.get()) {
-        return Ok(());
-      }
-      if single_db.is_some_and(|db_id| rollup.subject_id != db_id.get()) {
-        return Ok(());
-      }
-      if rollup.period_ts != 0 {
-        return Ok(());
-      }
-      let entry = acc
-        .entry((rollup.tenant_id, rollup.subject_id))
-        .or_insert((None, None));
-      if rollup.granularity == GRANULARITY_LIFETIME {
-        entry.0 = Some(rollup);
-      } else if rollup.granularity == GRANULARITY_META_EXTRA {
-        entry.1 = Some(rollup);
-      }
-      Ok(())
-    })
+  let org_id = OrgId::new(tid.get());
+  if let Some(summary) = ctx
+    .store
+    .read_db_summary(
+      ctx.target,
+      org_id,
+      DatabaseId::new(db_id.get()),
+      ctx.bridge.budget,
+      ctx.bridge.abort,
+    )
     .await
-    .map_err(usage_diag)?;
+    .map_err(usage_diag)?
+  {
+    ctx.snapshot.db_summary_li.push(UsageDbSummary {
+      org_id,
+      db_id: DatabaseId::new(db_id.get()),
+      owner_user_id: summary.owner_user_id,
+      as_of_hour: summary.as_of_hour,
+      data_byte: summary.data_byte,
+      meta_byte: summary.meta_byte,
+      table_cnt: summary.table_cnt,
+      obj_cnt: summary.obj_cnt,
+    });
+  }
+  Ok(())
+}
+
+fn finish_db_summaries<B: KvStore + Clone + 'static>(
+  ctx: &mut UsageSnapshotCtx<'_, '_, B>,
+  acc: UsageRollupPairMap,
+) {
   for ((org, db), (base, extra)) in acc {
     let Some(base) = base else {
       continue;
@@ -269,82 +450,6 @@ async fn load_db_summaries<B: KvStore + Clone + 'static>(
     .snapshot
     .db_summary_li
     .sort_unstable_by_key(|row| (row.org_id.get(), row.db_id.get()));
-  Ok(())
-}
-
-async fn load_buckets<B: KvStore + Clone + 'static>(
-  ctx: &mut UsageSnapshotCtx<'_, '_, B>,
-  month: u32,
-  now_hour: u64,
-  sealed_hour: u64,
-) -> PgResult<()> {
-  let auth = ctx.bridge.auth;
-  let db_scoped = !auth.is_superuser && !auth.is_system;
-  let platform = is_root_admin(auth);
-  let begin_hour = if platform {
-    0
-  } else {
-    sealed_hour.min(month_start_hour(month))
-  };
-  let range = if platform {
-    all_colocated_range()
-  } else {
-    tenant_table_range(auth.tenant_id.get(), &USAGE_DELTA_SCHEMA)
-  };
-  let engine_id = EngineId::PG.get();
-  let mut map: HashMap<(u64, u64, u64), UsageBucket> = HashMap::default();
-  let store = ctx.store;
-  let target = ctx.target;
-  let budget = ctx.bridge.budget;
-  let abort = ctx.bridge.abort;
-  store
-    .scan_stream(target, &range, budget, abort, |row| {
-      let Some((_, table_id, tag)) = parse_colocated_usage_key(&row.key) else {
-        return Ok(());
-      };
-      if tag != b'r' || table_id != UsageDeltaRow::TABLE {
-        return Ok(());
-      }
-      let delta_row = decode_usage_delta_row(&row.value)?;
-      if delta_row.sealed
-        || delta_row.subject_kind != SUBJECT_DB
-        || delta_row.engine_id != engine_id
-        || delta_row.hour_ts < begin_hour
-        || delta_row.hour_ts > now_hour
-      {
-        return Ok(());
-      }
-      if !platform && delta_row.tenant_id != auth.tenant_id.get() {
-        return Ok(());
-      }
-      if db_scoped && delta_row.subject_id != auth.db_id.get() {
-        return Ok(());
-      }
-      let delta = raw_delta_from_row(&delta_row);
-      let org_id = OrgId::new(delta_row.tenant_id);
-      let bucket = map
-        .entry((delta_row.tenant_id, delta_row.subject_id, delta_row.hour_ts))
-        .or_insert_with(|| UsageBucket {
-          org_id,
-          db_id: DatabaseId::new(delta_row.subject_id),
-          bucket_start: i64::try_from(delta_row.hour_ts)
-            .unwrap_or(i64::MAX)
-            .saturating_mul(3_600),
-          ..UsageBucket::default()
-        });
-      bucket.storage_byte = bucket.storage_byte.saturating_add(delta.storage_byte_delta);
-      bucket.read_row_cnt = bucket.read_row_cnt.saturating_add(delta.read_row_cnt);
-      bucket.write_row_cnt = bucket.write_row_cnt.saturating_add(delta.write_row_cnt);
-      Ok(())
-    })
-    .await
-    .map_err(usage_diag)?;
-  ctx.snapshot.bucket_li.extend(map.into_values());
-  ctx
-    .snapshot
-    .bucket_li
-    .sort_unstable_by_key(|row| (row.org_id.get(), row.db_id.get(), row.bucket_start));
-  Ok(())
 }
 
 pub(super) fn build_org_summary(

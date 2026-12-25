@@ -80,7 +80,7 @@ pub(crate) async fn execute_point_update_autocommit<B: KvStore + Clone + 'static
   fence: FastFence,
 ) -> PgResult<Option<PointUpdateOutcome>> {
   check_abort(ctx.abort)?;
-  super::analyze::check_one_table_priv_in(
+  super::priv_check::check_one_table_priv(
     ctx.engine,
     ctx.auth,
     Some(ctx.catalog),

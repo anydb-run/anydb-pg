@@ -51,6 +51,8 @@ pub(crate) type DdlExecScope<'a, 'b, B> =
 /// so a PL/pgSQL `EXCEPTION` subtransaction savepoint can roll it back atomically.
 pub(crate) fn is_subtxn_ddl_safe<B: KvStore + Clone + 'static>(
   engine: &EngineCtx<B>,
+  org_id: OrgId,
+  db_id: DatabaseId,
   sql: &str,
 ) -> bool {
   let Ok(parsed) = parse(sql) else {
@@ -73,7 +75,26 @@ pub(crate) fn is_subtxn_ddl_safe<B: KvStore + Clone + 'static>(
       }),
       _ => false,
     },
-    Stmt::Alter(alter) => matches!(alter.object, AlterObject::Extension(_)),
+    Stmt::Alter(alter) => match &alter.object {
+      AlterObject::Extension(def) => match &def.action {
+        AlterExtensionAction::SetSchema(_) | AlterExtensionAction::Generic => true,
+        AlterExtensionAction::Update(_) => node_list_name(arena, def.name).is_ok_and(|name| {
+          let lower = name.to_ascii_lowercase();
+          let scope = engine.plugin_scope(org_id, db_id);
+          let reg = engine.plugin.reg.borrow();
+          let is_native = reg
+            .installed_in(scope, &lower)
+            .is_some_and(|ext| ext.from_native_abi)
+            || engine
+              .plugin
+              .host
+              .ext_record_of(org_id, db_id, &lower)
+              .is_some_and(|ext| ext.from_native_abi);
+          !is_native && reg.builtin_manifest(&lower).is_some()
+        }),
+      },
+      _ => false,
+    },
     Stmt::Drop(drop) => drop.kind == DropKind::Extension,
     _ => false,
   }

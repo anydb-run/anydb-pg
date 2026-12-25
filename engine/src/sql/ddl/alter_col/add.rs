@@ -648,27 +648,32 @@ async fn run_add_column_with_task<B: KvStore + Clone + 'static>(
   Ok(())
 }
 
+fn upsert_column_slot(column_li: &mut Vec<ColumnMeta>, col: ColumnMeta) {
+  if let Some(slot) = column_li.iter_mut().find(|item| item.col_id == col.col_id) {
+    *slot = col;
+  } else {
+    column_li.push(col);
+    column_li.sort_by_key(|item| item.col_id.get());
+  }
+}
+
 /// Merges one persisted staged column into the local multi-action descriptor
 /// without dropping earlier deferred columns or constraints.
 fn merge_staged_column_meta(embed: &mut EmbedTable, persisted: &TableMeta, staged_col_id: ColId) {
   embed.meta.table_version = persisted.table_version;
   if let Some(staged) = persisted.column(staged_col_id).cloned() {
-    if let Some(slot) = embed
-      .meta
-      .column_li
-      .iter_mut()
-      .find(|item| item.col_id == staged_col_id)
-    {
-      *slot = staged;
-    } else {
-      embed.meta.column_li.push(staged);
-      embed.meta.column_li.sort_by_key(|item| item.col_id.get());
-    }
+    upsert_column_slot(&mut embed.meta.column_li, staged);
   }
 }
 
-/// Updates the local descriptor version and drops a reverted column slot.
+/// Updates the local descriptor version and preserves any `dropped = true`
+/// tombstone column retained by `abort_add_column_job` so subsequent `ADD COLUMN`
+/// allocations never reuse the aborted column identifier.
 fn merge_version_after_abort(embed: &mut EmbedTable, reverted: &TableMeta, col_id: ColId) {
   embed.meta.table_version = reverted.table_version;
-  embed.meta.column_li.retain(|item| item.col_id != col_id);
+  if let Some(tombstone) = reverted.column(col_id).cloned() {
+    upsert_column_slot(&mut embed.meta.column_li, tombstone);
+  } else {
+    embed.meta.column_li.retain(|item| item.col_id != col_id);
+  }
 }

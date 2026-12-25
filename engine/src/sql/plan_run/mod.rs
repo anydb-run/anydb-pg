@@ -108,6 +108,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           &self.identity.auth,
           Some(req.catalog.as_ref()),
           &req.plan,
+          self.backend_pid(),
         )?;
         let (name_li, col_ty_li, col_tymod_li) = resolve_output_cols(&req);
         let col_cnt = col_ty_li.len();

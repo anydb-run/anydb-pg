@@ -124,7 +124,7 @@ pub(crate) async fn execute_point_select_fast<B: KvStore + Clone + 'static>(
   plan: &Rc<PlanIr>,
   param_li: &[OwnedDatum],
 ) -> PgResult<Option<Vec<DataRow>>> {
-  super::analyze::check_one_table_priv_in(
+  super::priv_check::check_one_table_priv(
     ctx.engine,
     ctx.auth,
     ctx.catalog.as_deref(),

@@ -603,3 +603,54 @@ async fn unexpected_frame_marks_an_explicit_block_failed() {
     "unexpected frame in explicit block must mark txn failed"
   );
 }
+
+#[hio::test]
+async fn guc_cmd_handles_nested_block_comments() {
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let server = Server::new(config, MockAuth::new(), None, NoHook).expect("server");
+  let server = async move { serve_one(&listener, server, None).await };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login(USER, PASSWORD, 0x0003_0000)
+      .await
+      .expect("login");
+
+    client
+      .query("/* outer /* inner */ still outer */ SET anydb.on_conflict_defer_autoid = off")
+      .await
+      .expect("nested comment set");
+    assert_eq!(expect_command(&mut client).await, "SET");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    client
+      .query("-- leading line comment\nSHOW anydb.on_conflict_defer_autoid")
+      .await
+      .expect("show after nested comment set");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "off");
+    assert_eq!(expect_command(&mut client).await, "SHOW");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    client
+      .query("/* a /* b */ c */ RESET anydb.on_conflict_defer_autoid")
+      .await
+      .expect("nested comment reset");
+    assert_eq!(expect_command(&mut client).await, "RESET");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    client
+      .query("SHOW anydb.on_conflict_defer_autoid")
+      .await
+      .expect("show after reset");
+    assert_eq!(expect_tag(&mut client, b'T').await.tag(), b'T');
+    assert_eq!(expect_value(&mut client).await, "on");
+    assert_eq!(expect_command(&mut client).await, "SHOW");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+  };
+  hio::join(server, client).await;
+}

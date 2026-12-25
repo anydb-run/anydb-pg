@@ -221,17 +221,65 @@ pub(super) struct TxnPlane<B: KvStore> {
   /// Transaction-scoped plugin undo log, present only inside `BEGIN`.
   pub(super) plugin_txn: Option<Rc<RefCell<PluginTxnState>>>,
   /// Registry/database-view undo marks of each open plugin savepoint.
-  pub(super) plugin_savepoint_li: Vec<(String, usize)>,
+  pub(super) plugin_savepoint_li: SavepointStack<usize>,
   /// Routine definitions staged until the current transaction commits.
   pub(super) pending_routine_li: Vec<PendingRoutine>,
   /// Pending-routine length at each open savepoint, keyed by savepoint name.
-  pub(super) routine_savepoint_li: Vec<(String, usize)>,
+  pub(super) routine_savepoint_li: SavepointStack<usize>,
   /// Session-private staged descriptors from in-transaction `CREATE INDEX` statements.
   pub(super) index_overlay: IndexOverlayHandle,
   /// Staged overlay length at each open savepoint, keyed by savepoint name.
-  pub(super) index_savepoint_li: Vec<(String, usize)>,
+  pub(super) index_savepoint_li: SavepointStack<usize>,
   /// Session/transaction AFTER trigger and deferred constraint queue state.
   pub(super) after_trigger: Rc<RefCell<AfterTriggerState>>,
+}
+
+/// Name-indexed savepoint watermark stack following PostgreSQL nested
+/// savepoint release and rollback-to truncation semantics.
+#[derive(Debug, Clone)]
+pub(crate) struct SavepointStack<T> {
+  entries: Vec<(String, T)>,
+}
+
+impl<T> Default for SavepointStack<T> {
+  fn default() -> Self {
+    Self {
+      entries: Vec::new(),
+    }
+  }
+}
+
+impl<T: Copy> SavepointStack<T> {
+  #[inline]
+  pub(crate) fn is_empty(&self) -> bool {
+    self.entries.is_empty()
+  }
+
+  #[inline]
+  pub(crate) fn clear(&mut self) {
+    self.entries.clear();
+  }
+
+  #[inline]
+  pub(crate) fn push(&mut self, name: &str, mark: T) {
+    self.entries.push((name.to_owned(), mark));
+  }
+
+  #[inline]
+  pub(crate) fn release(&mut self, name: &str) {
+    if let Some(pos) = self.entries.iter().rposition(|(saved, _)| saved == name) {
+      self.entries.truncate(pos);
+    }
+  }
+
+  #[inline]
+  pub(crate) fn rollback_to(&mut self, name: &str) -> Option<T> {
+    let pos = self.entries.iter().rposition(|(saved, _)| saved == name)?;
+    let mark = self.entries[pos].1;
+    // PostgreSQL discards every savepoint established after the target.
+    self.entries.truncate(pos + 1);
+    Some(mark)
+  }
 }
 
 /// Wire identity and the shared worker handles of one session.
@@ -264,7 +312,7 @@ pub(super) struct GucPlane {
   /// Session state saved by `SET LOCAL`, restored when the transaction ends.
   pub(super) undo_li: Vec<LocalGucUndo>,
   /// Undo-log length at each open savepoint, keyed by savepoint name.
-  pub(super) savepoint_li: Vec<(String, usize)>,
+  pub(super) savepoint_li: SavepointStack<usize>,
   /// Whether `ON CONFLICT` may defer an identity allocation.
   pub(super) defer_autoid: bool,
 }

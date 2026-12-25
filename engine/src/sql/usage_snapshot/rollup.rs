@@ -1,26 +1,25 @@
-//! Tenant discovery and org/user rollup scans for usage billing views.
+//! Tenant discovery and org/user rollup helpers for usage billing views.
 
 use core::{
   future::{Future, poll_fn},
   mem::take,
-  pin::Pin,
+  pin::{Pin, pin},
   task::{Context, Poll},
 };
 
 use anydb_base::{OrgId, UserId};
 use anydb_pg_proto::{PgResult, pg_error};
-use anydb_rel_sys::{PrincipalRow, TenantChildRow, USAGE_ROLLUP_SCHEMA, UsageRollupRow};
+use anydb_rel_sys::{PrincipalRow, TenantChildRow, UsageRollupRow};
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{
   RelRow, RelScan, RelTxn, RowBatch, RowRange, ShardKey, SpiRowCodec, StaticTable,
 };
 use anydb_spi_type::{
-  DatabaseId as AnydbSpiTypeDatabaseId, EngineId, RowCodec, RowScratch, SchemaId, TenantId,
+  DatabaseId as AnydbSpiTypeDatabaseId, RowCodec, RowScratch, SchemaId, TenantId,
 };
 use anydb_usage::{
-  GRANULARITY_LIFETIME, GRANULARITY_MONTH, MonthSummary, OrgSpaceSummary, SUBJECT_TENANT,
-  SUBJECT_USER, UsageCtx, UserSpaceSummary, all_colocated_range, decode_usage_rollup_row,
-  month_end_hour, parse_colocated_usage_key, tenant_table_range,
+  GRANULARITY_LIFETIME, GRANULARITY_MONTH, MonthSummary, OrgSpaceSummary, UsageCtx,
+  UserSpaceSummary, month_end_hour,
 };
 use ihash::{HashMap, HashSet};
 
@@ -28,31 +27,39 @@ use super::{
   GRANULARITY_META_EXTRA, UsageSnapshotCtx, UserSummaryInput, build_org_summary,
   build_user_summary, usage_diag,
 };
-use crate::{sql::exec_bridge::BridgeCtx, static_rel::is_root_admin};
+use crate::sql::exec_bridge::BridgeCtx;
 
 /// Bounded number of shard scans issued concurrently in one wave.
 const SCAN_WAVE_CONCURRENCY: usize = 32;
 
-type WaveFut<'a, T> = Pin<Box<dyn Future<Output = PgResult<T>> + 'a>>;
-type UserNameRow = (u64, u64, String);
-
 #[derive(Default)]
-struct RollupSlotAcc {
+pub(super) struct RollupSlotAcc {
   space_base: Option<UsageRollupRow>,
   space_extra: Option<UsageRollupRow>,
   month_base: Option<UsageRollupRow>,
   month_extra: Option<UsageRollupRow>,
 }
 
-async fn join_wave<'a, T>(mut fut_li: Vec<WaveFut<'a, T>>) -> PgResult<Vec<T>> {
-  let mut out: Vec<Option<T>> = (0..fut_li.len()).map(|_| None).collect();
-  let mut pending = fut_li.len();
+async fn join_wave<F, T>(fut_li: Vec<F>) -> PgResult<Vec<T>>
+where
+  F: Future<Output = PgResult<T>>,
+{
+  let len = fut_li.len();
+  let mut fut_li = pin!(fut_li);
+  let mut out: Vec<Option<T>> = (0..len).map(|_| None).collect();
+  let mut pending = len;
   poll_fn(|cx: &mut Context<'_>| {
-    for (idx, fut) in fut_li.iter_mut().enumerate() {
+    // SAFETY: `fut_li` is pinned for the lifetime of this `poll_fn` and its
+    // length and backing allocation never change while elements are polled.
+    let slice = unsafe { fut_li.as_mut().get_unchecked_mut() }.as_mut_slice();
+    for (idx, fut) in slice.iter_mut().enumerate() {
       if out[idx].is_some() {
         continue;
       }
-      match fut.as_mut().poll(cx) {
+      // SAFETY: Each element stays at a stable address inside the pinned `Vec`
+      // until `fut_li` drops when `poll_fn` returns.
+      let pinned = unsafe { Pin::new_unchecked(fut) };
+      match pinned.poll(cx) {
         Poll::Ready(Ok(val)) => {
           out[idx] = Some(val);
           pending -= 1;
@@ -92,10 +99,10 @@ pub(super) async fn load_tenant_id_li<B: KvStore + Clone + 'static>(
     let parents: Vec<TenantId> = out[idx..end].to_vec();
     idx = end;
     for chunk in parents.chunks(SCAN_WAVE_CONCURRENCY) {
-      let mut fut_li: Vec<WaveFut<'_, Vec<TenantId>>> = Vec::with_capacity(chunk.len());
+      let mut fut_li = Vec::with_capacity(chunk.len());
       let txn = &txn;
       for &parent_id in chunk {
-        fut_li.push(Box::pin(async move {
+        fut_li.push(async move {
           let mut scan = txn
             .scan(
               TenantChildRow::TABLE,
@@ -128,7 +135,7 @@ pub(super) async fn load_tenant_id_li<B: KvStore + Clone + 'static>(
             }
           }
           Ok(child_li)
-        }));
+        });
       }
       for child_li in join_wave(fut_li).await? {
         for cid in child_li {
@@ -206,7 +213,7 @@ fn month_summary_from_rollups(
   }
 }
 
-fn record_rollup_slot(acc: &mut RollupSlotAcc, rollup: UsageRollupRow, month: u32) {
+pub(super) fn record_rollup_slot(acc: &mut RollupSlotAcc, rollup: UsageRollupRow, month: u32) {
   let month_period = u64::from(month);
   if rollup.period_ts == 0 {
     if rollup.granularity == GRANULARITY_LIFETIME {
@@ -223,7 +230,7 @@ fn record_rollup_slot(acc: &mut RollupSlotAcc, rollup: UsageRollupRow, month: u3
   }
 }
 
-pub(super) async fn load_org_summaries<B: KvStore + Clone + 'static>(
+pub(super) async fn load_org_single<B: KvStore + Clone + 'static>(
   ctx: &mut UsageSnapshotCtx<'_, '_, B>,
   tenant_id_li: &[TenantId],
   month: u32,
@@ -231,63 +238,45 @@ pub(super) async fn load_org_summaries<B: KvStore + Clone + 'static>(
 ) -> PgResult<()> {
   let budget = ctx.bridge.budget;
   let abort = ctx.bridge.abort;
-  if tenant_id_li.len() <= 1 {
-    for tenant in tenant_id_li {
-      let org_id = OrgId::new(tenant.get());
-      let space = ctx
-        .store
-        .read_org_space(ctx.target, org_id, budget, abort)
-        .await
-        .map_err(usage_diag)?;
-      let month_summary = ctx
-        .store
-        .read_org_month(
-          UsageCtx {
-            target: ctx.target,
-            org_id,
-            budget,
-            abort,
-          },
-          month,
-          now_hour,
-        )
-        .await
-        .map_err(usage_diag)?;
-      ctx.snapshot.org_summary_li.push(build_org_summary(
-        org_id,
-        space,
-        month_summary,
-        now_hour,
+  for tenant in tenant_id_li {
+    let org_id = OrgId::new(tenant.get());
+    let space = ctx
+      .store
+      .read_org_space(ctx.target, org_id, budget, abort)
+      .await
+      .map_err(usage_diag)?;
+    let month_summary = ctx
+      .store
+      .read_org_month(
+        UsageCtx {
+          target: ctx.target,
+          org_id,
+          budget,
+          abort,
+        },
         month,
-      ));
-    }
-    return Ok(());
+        now_hour,
+      )
+      .await
+      .map_err(usage_diag)?;
+    ctx.snapshot.org_summary_li.push(build_org_summary(
+      org_id,
+      space,
+      month_summary,
+      now_hour,
+      month,
+    ));
   }
+  Ok(())
+}
 
-  let range = all_colocated_range();
-  let engine_id = EngineId::PG.get();
-  let mut acc_map: HashMap<u64, RollupSlotAcc> = HashMap::default();
-  acc_map.reserve(tenant_id_li.len());
-  ctx
-    .store
-    .scan_stream(ctx.target, &range, budget, abort, |row| {
-      let Some((_, table_id, tag)) = parse_colocated_usage_key(&row.key) else {
-        return Ok(());
-      };
-      if tag != b'r' || table_id != UsageRollupRow::TABLE {
-        return Ok(());
-      }
-      let rollup = decode_usage_rollup_row(&row.value)?;
-      if rollup.subject_kind != SUBJECT_TENANT || rollup.engine_id != engine_id {
-        return Ok(());
-      }
-      let acc = acc_map.entry(rollup.tenant_id).or_default();
-      record_rollup_slot(acc, rollup, month);
-      Ok(())
-    })
-    .await
-    .map_err(usage_diag)?;
-
+pub(super) fn finish_org_summaries<B: KvStore + Clone + 'static>(
+  ctx: &mut UsageSnapshotCtx<'_, '_, B>,
+  tenant_id_li: &[TenantId],
+  mut acc_map: HashMap<u64, RollupSlotAcc>,
+  month: u32,
+  now_hour: u64,
+) -> PgResult<()> {
   let until = now_hour.min(month_end_hour(month));
   for tenant in tenant_id_li {
     let org_id = OrgId::new(tenant.get());
@@ -322,11 +311,12 @@ pub(super) async fn load_org_summaries<B: KvStore + Clone + 'static>(
   Ok(())
 }
 
-async fn load_user_name_map<B: KvStore + Clone + 'static>(
-  ctx: &UsageSnapshotCtx<'_, '_, B>,
+pub(super) async fn load_user_name_map<B: KvStore + Clone + 'static>(
+  bridge: &BridgeCtx<'_, B>,
+  tenant_li: &[TenantId],
 ) -> PgResult<HashMap<(u64, u64), String>> {
   let mut map: HashMap<(u64, u64), String> = HashMap::default();
-  let auth = ctx.bridge.auth;
+  let auth = bridge.auth;
   if !auth.is_superuser && !auth.is_system {
     map.insert(
       (auth.tenant_id.get(), auth.principal_id.get()),
@@ -334,12 +324,7 @@ async fn load_user_name_map<B: KvStore + Clone + 'static>(
     );
     return Ok(map);
   }
-  let tenant_li = if is_root_admin(auth) {
-    load_tenant_id_li(ctx.bridge).await?
-  } else {
-    vec![auth.tenant_id]
-  };
-  let rel = ctx.bridge.engine.rel_catalog();
+  let rel = bridge.engine.rel_catalog();
   let txn = rel
     .begin(
       auth.tenant_id,
@@ -350,10 +335,10 @@ async fn load_user_name_map<B: KvStore + Clone + 'static>(
     .await
     .map_err(|err| pg_error("58000", err.to_string()))?;
   for chunk in tenant_li.chunks(SCAN_WAVE_CONCURRENCY) {
-    let mut fut_li: Vec<WaveFut<'_, Vec<UserNameRow>>> = Vec::with_capacity(chunk.len());
+    let mut fut_li = Vec::with_capacity(chunk.len());
     let txn = &txn;
     for &tenant_id in chunk {
-      fut_li.push(Box::pin(async move {
+      fut_li.push(async move {
         let mut scan = txn
           .scan(
             PrincipalRow::TABLE,
@@ -380,7 +365,7 @@ async fn load_user_name_map<B: KvStore + Clone + 'static>(
           }
         }
         Ok(user_li)
-      }));
+      });
     }
     for user_li in join_wave(fut_li).await? {
       for (tid, uid, name) in user_li {
@@ -395,91 +380,58 @@ async fn load_user_name_map<B: KvStore + Clone + 'static>(
   Ok(map)
 }
 
-pub(super) async fn load_user_summaries<B: KvStore + Clone + 'static>(
+pub(super) async fn load_user_single<B: KvStore + Clone + 'static>(
   ctx: &mut UsageSnapshotCtx<'_, '_, B>,
   month: u32,
   now_hour: u64,
 ) -> PgResult<()> {
   let auth = ctx.bridge.auth;
-  let db_scoped = !auth.is_superuser && !auth.is_system;
+  let org_id = OrgId::new(auth.tenant_id.get());
+  let uid = UserId::new(auth.principal_id.get());
   let budget = ctx.bridge.budget;
   let abort = ctx.bridge.abort;
-  if db_scoped {
-    let org_id = OrgId::new(auth.tenant_id.get());
-    let uid = UserId::new(auth.principal_id.get());
-    let space = ctx
-      .store
-      .read_user_space(ctx.target, org_id, uid, budget, abort)
-      .await
-      .map_err(usage_diag)?;
-    let month_summary = ctx
-      .store
-      .read_user_month(
-        UsageCtx {
-          target: ctx.target,
-          org_id,
-          budget,
-          abort,
-        },
-        uid,
-        month,
-        now_hour,
-      )
-      .await
-      .map_err(usage_diag)?;
-    ctx
-      .snapshot
-      .user_summary_li
-      .push(build_user_summary(UserSummaryInput {
-        org_id,
-        user_id: uid,
-        user_name: auth.principal_name.to_string(),
-        space,
-        month_summary,
-        now_hour,
-        month,
-      }));
-    return Ok(());
-  }
-
-  let name_map = load_user_name_map(ctx).await?;
-  if name_map.is_empty() {
-    return Ok(());
-  }
-  let platform = is_root_admin(auth);
-  let range = if platform {
-    all_colocated_range()
-  } else {
-    tenant_table_range(auth.tenant_id.get(), &USAGE_ROLLUP_SCHEMA)
-  };
-  let engine_id = EngineId::PG.get();
-  let mut acc_map: HashMap<(u64, u64), RollupSlotAcc> = HashMap::default();
-  acc_map.reserve(name_map.len());
-  ctx
+  let space = ctx
     .store
-    .scan_stream(ctx.target, &range, budget, abort, |row| {
-      let Some((_, table_id, tag)) = parse_colocated_usage_key(&row.key) else {
-        return Ok(());
-      };
-      if tag != b'r' || table_id != UsageRollupRow::TABLE {
-        return Ok(());
-      }
-      let rollup = decode_usage_rollup_row(&row.value)?;
-      if rollup.subject_kind != SUBJECT_USER || rollup.engine_id != engine_id {
-        return Ok(());
-      }
-      if !platform && rollup.tenant_id != auth.tenant_id.get() {
-        return Ok(());
-      }
-      let acc = acc_map
-        .entry((rollup.tenant_id, rollup.subject_id))
-        .or_default();
-      record_rollup_slot(acc, rollup, month);
-      Ok(())
-    })
+    .read_user_space(ctx.target, org_id, uid, budget, abort)
     .await
     .map_err(usage_diag)?;
+  let month_summary = ctx
+    .store
+    .read_user_month(
+      UsageCtx {
+        target: ctx.target,
+        org_id,
+        budget,
+        abort,
+      },
+      uid,
+      month,
+      now_hour,
+    )
+    .await
+    .map_err(usage_diag)?;
+  ctx
+    .snapshot
+    .user_summary_li
+    .push(build_user_summary(UserSummaryInput {
+      org_id,
+      user_id: uid,
+      user_name: auth.principal_name.to_string(),
+      space,
+      month_summary,
+      now_hour,
+      month,
+    }));
+  Ok(())
+}
 
+pub(super) fn finish_user_summaries<B: KvStore + Clone + 'static>(
+  ctx: &mut UsageSnapshotCtx<'_, '_, B>,
+  name_map: HashMap<(u64, u64), String>,
+  mut acc_map: HashMap<(u64, u64), RollupSlotAcc>,
+  month: u32,
+  now_hour: u64,
+) -> PgResult<()> {
   let until = now_hour.min(month_end_hour(month));
   ctx.snapshot.user_summary_li.reserve(name_map.len());
   for ((org, user_id), user_name) in name_map {

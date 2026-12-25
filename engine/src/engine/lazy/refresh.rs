@@ -195,8 +195,12 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
     loaded: &LoadedSchema,
   ) -> Result<()> {
     // Views, policies, triggers and routines can change visibility without
-    // advancing any table version, so every bound plan must be rebound.
-    self.clear_plan_cache();
+    // advancing any table version, so invalidate this scope's bound plans.
+    if db_id.get() == 0 {
+      self.invalidate_org_plan_cache(org_id);
+    } else {
+      self.invalidate_db_plan_cache(org_id, db_id);
+    }
     if db_id.get() != 0 && schema_id.get() == 0 {
       self
         .catalog
@@ -440,7 +444,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       }
     }
     if layout_changed {
-      self.clear_plan_cache();
+      self.invalidate_db_plan_cache(org_id, db_id);
     } else if version_changed {
       self.prune_plan_cache(org_id, db_id);
     }

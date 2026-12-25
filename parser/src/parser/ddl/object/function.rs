@@ -387,7 +387,7 @@ impl<'a> Parser<'a> {
           return Err(self.unexpected());
         }
         let ident = Ident {
-          name: LocalHipStr::from(raw.to_owned()),
+          name: LocalHipStr::from(raw),
           quoted: false,
           span,
         };

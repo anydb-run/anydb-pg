@@ -302,13 +302,6 @@ where
     usize::try_from(self.stat.idle()).unwrap_or(usize::MAX)
   }
 
-  /// Number of authenticated identities currently interned by this core.
-  #[doc(hidden)]
-  #[inline]
-  pub fn interned_identity_cnt(&self) -> usize {
-    self.identities.len()
-  }
-
   /// Live connection counters of this core.
   #[inline]
   pub fn stat(&self) -> CoreStat {

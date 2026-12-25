@@ -113,7 +113,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       self.plan.cached_org_epoch = org_epoch;
       self.plan.cached_catalog = Some(Rc::clone(&shared));
       if layout_changed {
-        self.engine.clear_plan_cache();
+        self.engine.invalidate_db_plan_cache(org_id, db_id);
       } else {
         self.engine.prune_plan_cache(org_id, db_id);
       }
@@ -267,7 +267,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     self.plan.cached_catalog = Some(Rc::clone(&built));
     if !has_index_overlay {
       if layout_changed {
-        self.engine.clear_plan_cache();
+        self.engine.invalidate_db_plan_cache(org_id, db_id);
       } else {
         self.engine.prune_plan_cache(org_id, db_id);
       }

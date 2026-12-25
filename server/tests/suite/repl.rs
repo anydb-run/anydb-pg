@@ -463,3 +463,132 @@ async fn terminate_closes_a_replication_stream() {
   };
   hio::join(server_task, client).await;
 }
+
+#[hio::test]
+async fn start_replication_batches_multiple_ready_copy_data_frames() {
+  use anydb_base::TimeoutBudget;
+  use anydb_pg_proto::{PgResult, ReplFrame, ReplHandlerSpi, ReplOutcome, ReplStreamSpi};
+  use anydb_pg_server::SessionOpenSpi;
+  use anydb_spi_tenant::SessionIdentity;
+  use hio_sync::AbortToken;
+  use support::session::MockSession;
+
+  struct BatchStream {
+    step: usize,
+    payload: Vec<u8>,
+  }
+
+  impl ReplStreamSpi for BatchStream {
+    async fn next_frame<'s>(&'s mut self, _abort: &AbortToken) -> PgResult<Option<ReplFrame<'s>>> {
+      let idx = self.step;
+      self.step += 1;
+      if idx == 0 {
+        return Ok(Some(ReplFrame::CopyBothStart));
+      }
+      if idx <= 20 {
+        self.payload.clear();
+        self.payload.extend_from_slice(&[b'w'; 60]);
+        self.payload[..4].copy_from_slice(&u32::try_from(idx).expect("idx").to_be_bytes());
+        return Ok(Some(ReplFrame::CopyData(&self.payload)));
+      }
+      Ok(None)
+    }
+
+    async fn on_standby_status(&mut self, _data: &[u8], _abort: &AbortToken) -> PgResult<()> {
+      Ok(())
+    }
+
+    async fn finish(&mut self, _abort: &AbortToken) -> PgResult<()> {
+      Ok(())
+    }
+  }
+
+  struct BatchRepl;
+
+  impl ReplHandlerSpi for BatchRepl {
+    type Stream = BatchStream;
+
+    async fn cleanup(&mut self) {}
+
+    async fn handle_command<'s>(
+      &'s mut self,
+      _session: &SessionIdentity,
+      _cmd: &str,
+      _timeout: TimeoutBudget,
+      _abort: &AbortToken,
+    ) -> PgResult<ReplOutcome<'s, Self::Stream>> {
+      Ok(ReplOutcome::Stream(BatchStream {
+        step: 0,
+        payload: Vec::with_capacity(64),
+      }))
+    }
+  }
+
+  struct BatchOpen;
+
+  impl SessionOpenSpi for BatchOpen {
+    type Session = MockSession;
+    type Repl = BatchRepl;
+
+    async fn open_session(
+      &self,
+      _auth: &SessionIdentity,
+      _bypass_rls: bool,
+    ) -> PgResult<Self::Session> {
+      Ok(MockSession::new())
+    }
+
+    async fn open_repl(&self, _auth: &SessionIdentity) -> PgResult<Self::Repl> {
+      Ok(BatchRepl)
+    }
+  }
+
+  let config = cfg(false);
+  let listener = bind(&config, None).expect("bind");
+  let addr = listener.tcp_addr().expect("addr");
+  let mut server = Server::new(config.clone(), MockAuth::new(), None, NoHook).expect("server");
+  let server_task = async move {
+    let Ok(anydb_pg_server::Incoming::Conn(conn)) = listener.accept().await else {
+      panic!("expected connection");
+    };
+    let abort = hio_sync::AbortSource::new();
+    let mut open = BatchOpen;
+    server
+      .serve_conn(*conn, None, &abort.token(), &mut open)
+      .await
+      .expect("serve");
+  };
+  let client = async move {
+    let mut client = Client::dial(addr).await.expect("dial");
+    client
+      .login_with(
+        &[
+          ("user", USER),
+          ("database", "appdb"),
+          ("replication", "database"),
+        ],
+        PASSWORD,
+        0x0003_0000,
+      )
+      .await
+      .expect("replication login");
+    client
+      .query("START_REPLICATION SLOT s LOGICAL 0/0")
+      .await
+      .expect("start replication");
+    assert_eq!(expect_tag(&mut client, b'W').await.tag(), b'W');
+    for idx in 1..=20_u32 {
+      let frame = frame_timeout(&mut client, Duration::from_secs(2))
+        .await
+        .expect("copy data frame");
+      assert_eq!(frame.tag(), b'd');
+      assert_eq!(frame.body().len(), 60);
+      assert_eq!(&frame.body()[..4], &idx.to_be_bytes());
+    }
+    assert_eq!(expect_tag(&mut client, b'c').await.tag(), b'c');
+    assert_eq!(expect_command(&mut client).await, "COPY 0");
+    assert_eq!(expect_ready(&mut client).await, b'I');
+    client.send(&FeMessage::Terminate).await.expect("terminate");
+  };
+  hio::join(server_task, client).await;
+}

@@ -113,14 +113,19 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .with_table_ver_li(table_ver_li.iter().copied())
   }
 
-  /// Whether every table version pinned by `entry` still matches the resident
-  /// directory.
-  fn entry_versions_fresh(&self, entry: &CachedPlanEntry) -> bool {
+  /// Whether `entry`'s scoped generations and pinned table versions are fresh.
+  fn entry_is_fresh(&self, entry: &CachedPlanEntry) -> bool {
+    let org_id = OrgId::new(self.identity.auth.tenant_id.get());
+    let db_id = DatabaseId::new(self.identity.auth.db_id.get());
+    if entry.cache_gen != self.engine.plan_cache_gen()
+      || entry.org_plan_gen != self.engine.org_plan_gen(org_id)
+      || entry.db_plan_gen != self.engine.db_plan_gen(org_id, db_id)
+    {
+      return false;
+    }
     if entry.table_ver_li.is_empty() {
       return true;
     }
-    let org_id = OrgId::new(self.identity.auth.tenant_id.get());
-    let db_id = DatabaseId::new(self.identity.auth.db_id.get());
     let dir = self.engine.catalog.dir.borrow();
     entry.table_ver_li.iter().all(|(table_id, version)| {
       dir
@@ -156,15 +161,14 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       return None;
     }
     self
-      .entry_versions_fresh(&cached.entry)
+      .entry_is_fresh(&cached.entry)
       .then(|| Rc::clone(&cached.entry))
   }
 
   /// Zero-allocation probe of the core-shared cache.
   ///
-  /// A hit whose table versions no longer match the resident directory is
-  /// reported as a miss, so a single-table DDL only discards plans that read
-  /// that table.
+  /// A hit whose scoped generation or table versions no longer match the
+  /// resident directory is reported as a miss.
   pub(super) fn lookup_plan_cache(
     &self,
     normalized_sql: &str,
@@ -179,7 +183,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       let mut cache = self.engine.plan_cache().borrow_mut();
       cache.get_ref(key)
     }?;
-    self.entry_versions_fresh(&entry).then_some(entry)
+    self.entry_is_fresh(&entry).then_some(entry)
   }
 
   pub(super) fn build_cached_entry(
@@ -228,6 +232,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     } else {
       lock_table::CachedTableLockMeta::default()
     };
+    let org_id = OrgId::new(self.identity.auth.tenant_id.get());
+    let db_id = DatabaseId::new(self.identity.auth.db_id.get());
     Rc::new(CachedPlanEntry {
       trimmed_sql: Rc::from(sql),
       plan,
@@ -238,6 +244,9 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       col_tymod_li: Rc::new(col_tymod_li),
       inferred_param_li: Rc::new(inferred_param_li),
       table_ver_li,
+      cache_gen: self.engine.plan_cache_gen(),
+      org_plan_gen: self.engine.org_plan_gen(org_id),
+      db_plan_gen: self.engine.db_plan_gen(org_id, db_id),
       table_locks,
       can_fast_exec,
     })
@@ -307,9 +316,17 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
   ) -> Rc<CachedPlanEntry> {
     let _ = OptimizerPipeline::optimize_logical(&mut raw_plan, dialect_policy::<PgDialect>());
     let plan = Rc::new(raw_plan);
+    let select_plan = plan.stmt_kind() == StmtKind::Select;
+    let routine_candidate = select_plan
+      && plan.source_li().is_empty()
+      && plan.output_li().len() == 1
+      && original_sql.contains('(');
+    let repl_candidate = select_plan && super::repl_pub::is_repl_pub_candidate(original_sql);
     let can_fast_exec = is_query_or_dml_plan(&plan)
-      && super::tier2_lit::parse_routine_call_ast(original_sql, true).is_none()
-      && try_exec_repl_pub_query(&self.engine, &self.identity.auth, original_sql).is_none();
+      && (!routine_candidate
+        || super::tier2_lit::parse_routine_call_ast(original_sql, true).is_none())
+      && (!repl_candidate
+        || try_exec_repl_pub_query(&self.engine, &self.identity.auth, original_sql).is_none());
     self.build_cached_entry(original_sql, plan, can_fast_exec, catalog)
   }
 
@@ -366,6 +383,29 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     Ok(entry)
   }
 
+  fn try_bind_normalized(
+    &mut self,
+    catalog: &EmbedCatalog,
+    original_sql: &str,
+    cache_key: &str,
+    normalized: &NormalizedSql,
+    reject_explain: bool,
+  ) -> Option<PlannedEntry> {
+    if let Some(hit) = self.lookup_plan_cache(cache_key, &normalized.param_type_li)
+      && let Some(literal_li) = literal_param_li(normalized, &hit.plan)
+    {
+      return Some((hit, Some(literal_li)));
+    }
+    if let Ok(entry) = self.bind_plan(catalog, &normalized.text, original_sql)
+      && (!reject_explain || entry.plan.stmt_kind() != StmtKind::Explain)
+      && let Some(literal_li) = literal_param_li(normalized, &entry.plan)
+    {
+      self.cache_insert(cache_key, &normalized.param_type_li, &entry);
+      return Some((entry, Some(literal_li)));
+    }
+    None
+  }
+
   /// Binds a statement for execution, auto-parameterizing literal-only SQL
   /// when the bound plan can run entirely from the extracted literal values.
   ///
@@ -379,6 +419,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
     param_li: &[OwnedDatum],
   ) -> PgResult<PlannedEntry> {
     if param_li.is_empty() {
+      let mut checked_raw = false;
       if !is_explain_sql(sql) {
         let key_normalized = normalize_sql_key(sql);
         if key_normalized.text != sql {
@@ -388,6 +429,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           {
             return Ok((hit, Some(literal_li)));
           }
+          checked_raw = true;
           if let Some(hit) = self.lookup_plan_cache(sql, &[]) {
             return Ok((hit, None));
           }
@@ -398,23 +440,25 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             self.cache_insert(&key_sql, &key_normalized.param_type_li, &entry);
             return Ok((entry, Some(literal_li)));
           }
+          let normalized = normalize_sql(sql);
+          if normalized.text != sql
+            && normalized.text != key_normalized.text
+            && let Some(bound) =
+              self.try_bind_normalized(catalog, sql, &normalized.text, &normalized, false)
+          {
+            return Ok(bound);
+          }
+        }
+      } else {
+        let normalized = normalize_sql(sql);
+        if normalized.text != sql
+          && let Some(bound) =
+            self.try_bind_normalized(catalog, sql, &normalized.text, &normalized, false)
+        {
+          return Ok(bound);
         }
       }
-      let normalized = normalize_sql(sql);
-      if normalized.text != sql {
-        if let Some(hit) = self.lookup_plan_cache(&normalized.text, &normalized.param_type_li)
-          && let Some(literal_li) = literal_param_li(&normalized, &hit.plan)
-        {
-          return Ok((hit, Some(literal_li)));
-        }
-        if let Ok(entry) = self.bind_plan(catalog, &normalized.text, sql)
-          && let Some(literal_li) = literal_param_li(&normalized, &entry.plan)
-        {
-          self.cache_insert(&normalized.text, &normalized.param_type_li, &entry);
-          return Ok((entry, Some(literal_li)));
-        }
-      }
-      if let Some(hit) = self.lookup_plan_cache(sql, &[]) {
+      if !checked_raw && let Some(hit) = self.lookup_plan_cache(sql, &[]) {
         return Ok((hit, None));
       }
       let entry = self.bind_plan(catalog, sql, sql)?;
@@ -640,18 +684,21 @@ where
   A: IntoIterator<Item = (TableId, SchemaId, &'a str)>,
   B: IntoIterator<Item = (TableId, SchemaId, &'b str)>,
 {
-  let prev_li: Vec<(TableId, SchemaId, &'a str)> = prev.into_iter().collect();
+  let prev_iter = prev.into_iter();
+  let (lower, _) = prev_iter.size_hint();
+  let mut prev_map = HashMap::with_capacity(lower);
+  for (table_id, schema_id, name) in prev_iter {
+    prev_map.insert(table_id, (schema_id, name));
+  }
   let mut next_cnt = 0_usize;
   for (table_id, schema_id, name) in next {
     next_cnt = next_cnt.saturating_add(1);
-    let Some((_, prev_schema_id, prev_name)) =
-      prev_li.iter().find(|(prev_id, ..)| *prev_id == table_id)
-    else {
+    let Some(&(prev_schema_id, prev_name)) = prev_map.get(&table_id) else {
       return true;
     };
-    if *prev_schema_id != schema_id || *prev_name != name {
+    if prev_schema_id != schema_id || prev_name != name {
       return true;
     }
   }
-  next_cnt != prev_li.len()
+  next_cnt != prev_map.len()
 }

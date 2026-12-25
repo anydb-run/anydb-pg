@@ -68,7 +68,6 @@ pub use server::{PgHandler, Server, SessionOpenSpi};
 #[doc(hidden)]
 pub use session::ActiveSession;
 #[doc(hidden)]
-#[doc(hidden)]
 pub use session::text::prep_upsert;
 pub use session::text::show_setting_key;
 #[doc(hidden)]

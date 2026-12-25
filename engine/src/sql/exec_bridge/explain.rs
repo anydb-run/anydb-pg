@@ -113,7 +113,7 @@ pub(crate) async fn execute_explain<B: KvStore + Clone + 'static>(
     let stat_src = if option.analyze {
       // `ANALYZE` actually runs the statement, including any data-modifying
       // CTE, so table privileges are enforced before the first write.
-      check_plan_table_priv_with_transition_in(
+      check_plan_table_priv_with_transition(
         ctx.engine,
         ctx.auth,
         ctx.catalog.as_deref(),

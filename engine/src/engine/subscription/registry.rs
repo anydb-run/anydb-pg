@@ -10,10 +10,15 @@ use anydb_base::DatabaseId;
 use anydb_spi_kv::KvStore;
 use anydb_spi_tenant::SessionIdentity;
 use hio::yield_now;
+use hio_ctrl::ExpBackoff;
 use hio_exec::sleep;
 use hipstr::LocalHipStr;
 
 use super::*;
+
+/// Maximum time a stale or dropped subscription worker may take to unwind
+/// when no tighter caller deadline is supplied.
+const DEFAULT_STOP_WAIT: Duration = Duration::from_secs(5);
 
 pub(super) struct EngineRegistration {
   pub(super) weak: Weak<dyn Any>,
@@ -98,7 +103,7 @@ pub(super) fn register_abort_map<B: KvStore + Clone + 'static>(engine: &EngineCt
   });
 }
 
-pub(super) fn stop_registered_workers<F>(mut matches: F) -> Vec<Rc<Cell<bool>>>
+pub(super) fn stop_registered_workers<F>(mut matches: F) -> Vec<DoneFlag>
 where
   F: FnMut(OrgId, DatabaseId, &str, u32) -> bool,
 {
@@ -178,7 +183,7 @@ pub(super) fn register_in_map(
   db_id: DatabaseId,
   pg_oid: u32,
   name: &str,
-) -> (u64, AbortToken, Rc<Cell<bool>>) {
+) -> (u64, AbortToken, DoneFlag) {
   let key = (org_id, db_id, LocalHipStr::from(name));
   let mut map = map.borrow_mut();
   if let Some((_, prev)) = map.remove(&key) {
@@ -197,24 +202,30 @@ pub(super) fn register_in_map(
 
 /// Waits until one aborted local subscription worker has observed its stop and
 /// left its transaction/cleanup paths.
-pub(super) async fn wait_worker_done(done: &Rc<Cell<bool>>, budget: TimeoutBudget) -> Result<()> {
-  for _ in 0..5_000 {
+pub(super) async fn wait_worker_done(done: &DoneFlag, budget: TimeoutBudget) -> Result<()> {
+  let start = Instant::now();
+  let max_wait = budget
+    .remaining_dur(start)
+    .map_or(DEFAULT_STOP_WAIT, |rem| rem.min(DEFAULT_STOP_WAIT));
+  let mut yield_cnt = 0_u8;
+  let mut backoff = ExpBackoff::new(50, 5_000, 7).state();
+  loop {
     if done.get() {
       return Ok(());
     }
-    if budget.expired_kind(Instant::now()).is_some() {
+    let now = Instant::now();
+    let elapsed = now.saturating_duration_since(start);
+    if budget.expired_kind(now).is_some() || elapsed >= max_wait {
       return Err(Error::Config(Box::new(String::from(
         "timed out waiting for subscription worker to stop",
       ))));
     }
-    yield_now().await;
-    sleep(Duration::from_millis(1)).await;
-  }
-  if done.get() {
-    Ok(())
-  } else {
-    Err(Error::Config(Box::new(String::from(
-      "timed out waiting for subscription worker to stop",
-    ))))
+    if yield_cnt < 8 {
+      yield_cnt += 1;
+      yield_now().await;
+    } else {
+      let rem = max_wait.saturating_sub(elapsed);
+      sleep(backoff.next_delay().min(rem)).await;
+    }
   }
 }

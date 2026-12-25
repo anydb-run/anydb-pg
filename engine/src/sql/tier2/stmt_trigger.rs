@@ -68,8 +68,8 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
           );
           self.plan.cached_catalog = None;
         }
-        if !explicit {
-          self.cleanup_aborted_routine_txn(budget).await;
+        if !explicit && let Err(cleanup_err) = self.reset_txn_after_abort(budget, true).await {
+          log::debug!("aborted trigger cleanup reported: {cleanup_err:?}");
         }
         return Err(err.to_string());
       }
@@ -78,33 +78,23 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .finish_host_effects(&host, budget, abort, explicit)
       .await
     {
-      if !explicit {
-        self.cleanup_aborted_routine_txn(budget).await;
+      if !explicit && let Err(cleanup_err) = self.reset_txn_after_abort(budget, true).await {
+        log::debug!("aborted trigger cleanup reported: {cleanup_err:?}");
       }
       return Err(err.message.to_string());
     }
-    if !explicit && let Some(rc) = self.txn.shared.take() {
-      if let Err(err) = self.commit_txn(rc, budget).await {
-        self.cleanup_aborted_routine_txn(budget).await;
-        return Err(err.message.to_string());
-      }
-      self.release_xact_advisory().await;
-      self.commit_plugin_txn();
-      if !self.txn.notify_buf.is_empty() {
-        let committed = self.txn.notify_buf.commit();
-        self.engine.tier2.deliver_from(
-          u32::try_from(self.backend_pid()).unwrap_or(0),
-          OrgId::new(self.identity.auth.tenant_id.get()),
-          DatabaseId::new(self.identity.auth.db_id.get()),
-          &committed,
-        );
-      }
-      self.restore_local_guc();
-      self.txn.read_only = false;
-      self.txn.explicit = false;
-      self.plan.cursor.clear();
-      self.txn.start = None;
-      self.txn.state = TransactionStatus::Idle;
+    if !explicit && self.txn.shared.is_some() {
+      self
+        .finish_autocommit_txn(txn::control::AutocommitFinishReq {
+          budget,
+          abort,
+          fence_li: &[],
+          fence_armed: false,
+          fast_committed: false,
+          clear_cursors: true,
+        })
+        .await
+        .map_err(|err| err.message.to_string())?;
     }
     Ok(cnt)
   }
