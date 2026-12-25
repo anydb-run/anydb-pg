@@ -112,7 +112,8 @@ impl<S: SqlSessionSpi, R: ReplHandlerSpi> ActiveSession<S, R> {
       return Ok((tag, self.finish_frame(control).await?));
     }
 
-    if self.mode.copy_in_extended().is_none() && self.conn.stream.peek_buffered_tag() == Some(b'B') {
+    if self.mode.copy_in_extended().is_none() && self.conn.stream.peek_buffered_tag() == Some(b'B')
+    {
       if let Control::Close = self.begin_pipeline().await? {
         let _ = self.conn.try_read_buffered_frame()?;
         return Ok((b'B', self.finish_frame(Control::Close).await?));

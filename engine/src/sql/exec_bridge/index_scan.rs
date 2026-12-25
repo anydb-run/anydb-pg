@@ -2,7 +2,6 @@
 
 use std::rc::Rc;
 
-use anydb_spi_kv::KvStore;
 use anydb_plan::{
   IndexScanNode, StatsCatalogSpi,
   opt::{
@@ -10,6 +9,7 @@ use anydb_plan::{
     order::index_order_li,
   },
 };
+use anydb_spi_kv::KvStore;
 
 use super::{prelude::*, range::SecondaryIndexPick, *};
 

@@ -7,7 +7,6 @@ use anydb_catalog::{
   Catalog, MetaKind, MetaObject, TableMeta, hlc_to_tso_u64, obj_key, schema_key, tso_to_hlc_u64,
 };
 use anydb_spi_kv::{KvStore, KvTxn};
-use crate::Result;
 
 use super::{
   DecodedPolicy, DecodedTrigger, LoadedAclState, LoadedDb, LoadedPolicy, LoadedSchema, LoadedTable,
@@ -20,7 +19,7 @@ use super::{
   },
   ext_codec::{DecodedExtPayload, decode_ext_payload},
 };
-use crate::sql::EmbedTable;
+use crate::{Result, sql::EmbedTable};
 
 /// Loads exactly one database and every object it owns.
 ///

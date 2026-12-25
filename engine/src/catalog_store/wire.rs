@@ -7,8 +7,9 @@
 use core::{mem, str};
 
 use anydb_base::{WireReader, WireWriter};
-use crate::{Error, Result};
 use hipstr::LocalHipStr;
+
+use crate::{Error, Result};
 
 /// Payload format version across all object tables.
 pub const PAYLOAD_VER: u8 = 1;

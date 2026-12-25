@@ -4,12 +4,12 @@ use core::mem::take;
 use std::time::Instant;
 
 use anydb_base::{Datum, SqlType, apply_numeric_scale};
-use anydb_spi_type::KeyspaceId;
 use anydb_exec::predicate_holds_env;
 use anydb_index::decode_unique_value;
-use anydb_spi_kv::KvStore;
 use anydb_pg_err::SQLSTATE_INTERNAL_ERROR;
 use anydb_pg_proto::{FormatCode, TimeZoneSpec, pg_error};
+use anydb_spi_kv::KvStore;
+use anydb_spi_type::KeyspaceId;
 use anydb_sql_dialect::NoSysView;
 use anydb_store::{DecodedCell, decode_v2_col_borrowed, default_value};
 use anydb_tuple::{Error as TupleError, RowCell, RowKeyAad, RowV2};
@@ -18,13 +18,11 @@ use super::plan::{
   PointProbe, PointSelectFastPlan, is_point_unique_key_type, resolve_fast_limit,
   resolve_point_probe,
 };
-use crate::{
-  sql::{
-    FLAT_NULL_START,
-    diag::store_error_diag,
-    exec_bridge::{prelude::*, *},
-    prelude::encode_row_cell_into,
-  },
+use crate::sql::{
+  FLAT_NULL_START,
+  diag::store_error_diag,
+  exec_bridge::{prelude::*, *},
+  prelude::encode_row_cell_into,
 };
 
 struct OneRowCtx<'a> {
@@ -152,11 +150,7 @@ fn push_span(span_li: &mut Vec<(u32, u32)>, start: usize, len: usize) -> PgResul
   Ok(())
 }
 
-fn encode_flat_borrowed(
-  out: &mut FastFlatOut<'_>,
-  val: Datum<'_>,
-  col_idx: usize,
-) -> PgResult<()> {
+fn encode_flat_borrowed(out: &mut FastFlatOut<'_>, val: Datum<'_>, col_idx: usize) -> PgResult<()> {
   if val.is_null() {
     out.span_li.push((FLAT_NULL_START, 0));
     return Ok(());

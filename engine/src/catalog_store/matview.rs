@@ -2,19 +2,16 @@
 
 use std::time::Instant;
 
-use anydb_base::{
-  DatabaseId, LeaseOwnerId, OrgId, SchemaId, TimeoutBudget, tso_physical_ms,
-};
-use anydb_spi_type::KeyspaceCodec;
+use anydb_base::{DatabaseId, LeaseOwnerId, OrgId, SchemaId, TimeoutBudget, tso_physical_ms};
 use anydb_catalog::{
   Catalog, CatalogMutation, Error as CatalogError, MetaKind, MetaObject, ObjHeader, SchemaDiffKind,
   SchemaPublishReq, SchemaVerState, TableExtList, TableMeta, commit_txn_mutations, db_key,
-  hlc_to_tso_u64, is_cas_conflict, meta_object_key, obj_key, oid_key, oid_value,
-  schema_publish_li, schema_ver_key,
+  hlc_to_tso_u64, is_cas_conflict, meta_object_key, obj_key, oid_key, oid_value, schema_publish_li,
+  schema_ver_key,
 };
 use anydb_ddl::GcTask;
 use anydb_spi_kv::{KvStore, KvTxn, WriteCond};
-use crate::Result;
+use anydb_spi_type::KeyspaceCodec;
 
 use super::{
   MetaKey,
@@ -22,7 +19,10 @@ use super::{
   meta_obj,
   txn::push_open_task,
 };
-use crate::engine::{MATVIEW_REFRESH_LEASE_TTL_MS, ViewEntry, ViewRefreshLease};
+use crate::{
+  Result,
+  engine::{MATVIEW_REFRESH_LEASE_TTL_MS, ViewEntry, ViewRefreshLease},
+};
 
 /// Target view and fencing parameters for one CAS refresh state transition.
 #[derive(Clone, Copy)]
@@ -127,8 +127,7 @@ async fn read_live_view_in_txn<T: KvTxn>(
   budget: TimeoutBudget,
 ) -> Result<Option<(MetaObject, ViewEntry)>> {
   let deadline = budget.effective_deadline_ms(Instant::now())?;
-  let Some(raw) = txn.get(key, deadline).await?
-  else {
+  let Some(raw) = txn.get(key, deadline).await? else {
     return Ok(None);
   };
   let obj = MetaObject::decode(&raw)?;
@@ -432,8 +431,9 @@ pub(crate) async fn swap_matview_atomic<B: KvStore + Clone + 'static>(
     task.drop_start_ts = start_ts;
     push_open_task(&mut mutation_li, keyspace, task)?;
   }
-  mutation_li
-    .push(CatalogMutation::put(&view_key, &next_view_obj.encode()?).with_cond(WriteCond::IfPresent));
+  mutation_li.push(
+    CatalogMutation::put(&view_key, &next_view_obj.encode()?).with_cond(WriteCond::IfPresent),
+  );
 
   match commit_txn_mutations(backend, txn, mutation_li, budget).await {
     Ok(commit_ts) => {

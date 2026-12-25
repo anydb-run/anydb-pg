@@ -31,7 +31,6 @@ use crate::{
   engine::{
     EngineCtx, PRIV_DB_CONNECT,
     org_cache::{PgDbAuth, PgRoleDefault},
-    seed_oid,
   },
 };
 
@@ -253,27 +252,29 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
 
     let mut role_li = Vec::with_capacity(principal_li.len());
     for principal in principal_li {
-      let pg = pg_map.get(&principal.principal_id).copied();
+      let Some(pg) = pg_map.get(&principal.principal_id).copied() else {
+        continue;
+      };
       let cap_mask = CapMask::from_raw(cap_map.get(&principal.principal_id).copied().unwrap_or(0));
       let allowed_db_id = dedicated_db_map
         .get(&principal.principal_id)
-        .filter(|li| li.len() == 1 && !pg.is_some_and(|p| p.superuser))
+        .filter(|li| li.len() == 1 && !pg.superuser)
         .map(|li| li[0]);
       role_li.push(PgRoleRecord {
         role_id: RoleId::new(principal.principal_id),
         org_id,
-        pg_oid: pg.map_or_else(|| seed_oid(&principal.name), |p| p.pg_oid),
+        pg_oid: pg.pg_oid,
         name: principal.name,
-        superuser: pg.is_some_and(|p| p.superuser),
+        superuser: pg.superuser,
         cap_mask,
         allowed_db_id,
-        can_login: pg.is_some_and(|p| p.can_login),
-        can_create_db: pg.is_some_and(|p| p.can_create_db),
-        can_create_role: pg.is_some_and(|p| p.can_create_role),
-        bypass_rls: pg.is_some_and(|p| p.bypass_rls),
-        can_replicate: pg.is_some_and(|p| p.can_replicate),
-        conn_limit: pg.map_or(-1, |p| p.conn_limit),
-        valid_until_us: pg.and_then(|p| p.valid_until_us),
+        can_login: pg.can_login,
+        can_create_db: pg.can_create_db,
+        can_create_role: pg.can_create_role,
+        bypass_rls: pg.bypass_rls,
+        can_replicate: pg.can_replicate,
+        conn_limit: pg.conn_limit,
+        valid_until_us: pg.valid_until_us,
         timeout_ceiling: tenant_timeout,
         disabled: principal.disabled,
         frozen: principal.frozen,

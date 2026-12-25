@@ -340,14 +340,20 @@ pub(super) async fn exec_alter_table<B: KvStore + Clone + 'static>(
             if !matches!(action.detail, AlterActionDetail::TriggerState { .. }) {
               return Err(pg_error(
                 SQLSTATE_FEATURE_NOT_SUPPORTED,
-                format!("unsupported ALTER TABLE action: {}", action.span.slice(sql).trim()),
+                format!(
+                  "unsupported ALTER TABLE action: {}",
+                  action.span.slice(sql).trim()
+                ),
               ));
             }
           }
           _ => {
             return Err(pg_error(
               SQLSTATE_FEATURE_NOT_SUPPORTED,
-              format!("unsupported ALTER TABLE action: {}", action.span.slice(sql).trim()),
+              format!(
+                "unsupported ALTER TABLE action: {}",
+                action.span.slice(sql).trim()
+              ),
             ));
           }
         }

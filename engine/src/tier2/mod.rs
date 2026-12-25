@@ -38,7 +38,6 @@ use anydb_base::{
   TierPolicy, TimeoutBudget,
 };
 use anydb_catalog::{GeneratedKind, TableMeta};
-use anydb_spi_plugin::PluginVolatility;
 use anydb_exec::AutoIdCache;
 use anydb_expr::FuncId;
 use anydb_fts::{
@@ -49,7 +48,6 @@ use anydb_fts::{
 };
 use anydb_fts_core::{TsConfig, TsQuery, TsVector, parse_or_tokenize_vector};
 use anydb_index::{Handle, KvHnswIndex, VectorMetric};
-use anydb_spi_kv::KvStore;
 use anydb_partition::{
   PartBound, PartValue, Partition, PartitionDirectory, PartitionMeta, PartitionScheme,
   PartitionStrategy, SchemeCfg, ValueKind,
@@ -64,6 +62,8 @@ use anydb_pg_plpgsql::{
 use anydb_pg_server::notify::Notification;
 use anydb_plan::rls::{Cmd as RlsCmd, RlsPlan, RlsPlanner, RlsPolicy, RlsRequest, RlsRow};
 use anydb_rel_sys::{OutboxEntry, OutboxEnvelope};
+use anydb_spi_kv::KvStore;
+use anydb_spi_plugin::PluginVolatility;
 use anydb_sql_dialect::PgDialect;
 use anydb_tenant::encode_outbox_row;
 use anydb_trigger::{
@@ -76,9 +76,9 @@ use anydb_trigger::{
 use hio::fs as hio_fs;
 use hio_sync::{AbortToken, Notify};
 use hipstr::LocalHipStr;
-pub(crate) use hnsw_usage::{HnswGraphConn, record_hnsw_index_usage};
 #[doc(hidden)]
 pub use hnsw_usage::HnswUsageIndexForTest;
+pub(crate) use hnsw_usage::{HnswGraphConn, record_hnsw_index_usage};
 use ihash::{HashMap, HashSet};
 use itoa::Buffer as ItoaBuffer;
 pub use model::*;

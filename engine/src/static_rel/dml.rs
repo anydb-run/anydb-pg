@@ -30,9 +30,7 @@ use anydb_tenant::{
   validate_trigger_rule_row,
 };
 
-use super::{
-  base_to_spi_datum, check_static_table_access, is_root_admin, spi_to_base_datum,
-};
+use super::{base_to_spi_datum, check_static_table_access, is_root_admin, spi_to_base_datum};
 #[cfg(feature = "cron")]
 use crate::sql::cron::validate_cron_job_row;
 use crate::sql::{

@@ -2,8 +2,8 @@
 
 use anydb_catalog::{IndexMeta, IndexState};
 use anydb_index::{IndexKeyBuf, encode_key_col_into, index_prefix_into};
-use anydb_spi_kv::KvStore;
 use anydb_plan::{BoundValue, CatalogView, StmtKind};
+use anydb_spi_kv::KvStore;
 
 use super::super::{prelude::*, *};
 use crate::sql::dml_host::coerce_for_column;

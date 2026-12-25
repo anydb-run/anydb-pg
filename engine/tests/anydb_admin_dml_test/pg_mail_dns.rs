@@ -1,6 +1,7 @@
-use super::*;
 use anydb_spi_rel::{StaticTable, TableSchema};
 use rel_derive::RelTable;
+
+use super::*;
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, RelTable)]
 #[rel_table(
@@ -29,7 +30,12 @@ fn module_registered_static_tables_stream_and_mutate_transactional() -> TestResu
     engine.register_static_schemas(EXT_ROUTE_SCHEMA);
 
     let (plat_org, plat_db, plat_root) = engine
-      .seed("ext_mod_org", "sys_db", "plat_root", TimeoutCeiling::default())
+      .seed(
+        "ext_mod_org",
+        "sys_db",
+        "plat_root",
+        TimeoutCeiling::default(),
+      )
       .await?;
     let plat_auth = auth_lookup(plat_org, plat_db, plat_root).identity;
     let org_id = plat_auth.tenant_id.get();

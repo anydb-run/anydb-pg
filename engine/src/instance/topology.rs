@@ -346,7 +346,14 @@ where
   Fut: Future<Output = CoreResult<(), String>>,
 {
   let (topo, cpu_li, io_cfg) = plan;
-  run_topology_with_resolved_io_seeded::<B, S, Boot, Bf, W, Fut>(cfg, (topo, cpu_li, io_cfg, true), runtime, stop, source, worker)
+  run_topology_with_resolved_io_seeded::<B, S, Boot, Bf, W, Fut>(
+    cfg,
+    (topo, cpu_li, io_cfg, true),
+    runtime,
+    stop,
+    source,
+    worker,
+  )
 }
 
 /// Boots the pinned topology over a pre-resolved `(topo, cpu_li)` plan with explicit [`CoreIoCtxCfg`] and catalog seed flag.
@@ -432,7 +439,14 @@ where
   W: Fn(usize, Rc<EngineCtx<B>>, InvalidationRx) -> Fut + Sync,
   Fut: Future<Output = CoreResult<(), String>>,
 {
-  run_topology_unpinned_with_boot_io_seeded::<B, S, Boot, Bf, W, Fut>(cfg, (io_cfg, true), runtime, stop, source, worker)
+  run_topology_unpinned_with_boot_io_seeded::<B, S, Boot, Bf, W, Fut>(
+    cfg,
+    (io_cfg, true),
+    runtime,
+    stop,
+    source,
+    worker,
+  )
 }
 
 /// Boots the `N + 1` topology without hard OS CPU pinning with explicit [`CoreIoCtxCfg`] and catalog seed flag.

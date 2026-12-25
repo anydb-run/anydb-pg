@@ -9,7 +9,6 @@
 use anydb_base::{DatabaseId, OrgId, RoleId, SchemaId, TableId, TimeoutBudget, Tso};
 use anydb_catalog::{Catalog, Error as CatalogError, MetaKind, MetaObject, meta_object_key};
 use anydb_spi_kv::KvStore;
-use crate::{Error, Result};
 
 use super::{
   MetaKey,
@@ -20,9 +19,12 @@ use super::{
   },
   meta_obj,
 };
-use crate::engine::{
-  DefaultAclPayload, ObjAclKind, ObjAclPayload, ObjAclTarget, ObjOwnerPayload, RoleDefaultPayload,
-  TableAclDelta, TableAclGrant, TableAclPayload, TableAclUpdate, seed_id,
+use crate::{
+  Error, Result,
+  engine::{
+    DefaultAclPayload, ObjAclKind, ObjAclPayload, ObjAclTarget, ObjOwnerPayload,
+    RoleDefaultPayload, TableAclDelta, TableAclGrant, TableAclPayload, TableAclUpdate, seed_id,
+  },
 };
 
 /// Reserved schema identifier of the database-scoped ACL namespace.

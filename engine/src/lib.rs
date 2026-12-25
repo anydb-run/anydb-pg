@@ -14,6 +14,7 @@
 //!                           anydb_spi_* ─► engine/catalog, kv_spi
 //! ```
 
+pub mod adapter;
 pub mod auth;
 mod catalog_store;
 #[doc(hidden)]
@@ -38,6 +39,7 @@ pub mod sql;
 pub(crate) mod static_rel;
 pub mod tier2;
 
+pub use adapter::PgEngineAdapter;
 pub use auth::{PgOrgAuth, auth_diag, session_identity};
 pub use cluster::RevokeStatus;
 pub use config::AnyDbConfig;

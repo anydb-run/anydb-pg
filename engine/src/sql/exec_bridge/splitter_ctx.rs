@@ -5,11 +5,11 @@ use core::ops::Range;
 use anydb_base::{ColId, HandleKind, OwnedDatum};
 use anydb_catalog::{ColumnMeta, ConstraintKind, TableMeta};
 use anydb_expr::ColumnHint;
-use anydb_spi_kv::KvStore;
 use anydb_plan::{
   column_hint,
   ir::{IndexScanNode, ScanNode},
 };
+use anydb_spi_kv::KvStore;
 
 use super::*;
 
@@ -74,13 +74,9 @@ pub(super) fn build_splitter_ctx_for_leaf<B: KvStore + Clone + 'static>(
   root: PlanId,
   param_value_li: &[OwnedDatum],
 ) -> SplitterCtx {
-  build_splitter_ctx_from_lookup(
-    plan,
-    root,
-    param_value_li,
-    false,
-    |table_id| ctx.table_meta(table_id).ok(),
-  )
+  build_splitter_ctx_from_lookup(plan, root, param_value_li, false, |table_id| {
+    ctx.table_meta(table_id).ok()
+  })
 }
 
 /// Whether a base table scan's columns and historical defaults match TiKV's

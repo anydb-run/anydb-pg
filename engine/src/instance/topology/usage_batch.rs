@@ -4,14 +4,16 @@ use core::time::Duration;
 use std::rc::Rc;
 
 use anydb_spi_kv::KvStore;
-use crate::{Error, Result};
 use anydb_usage::{LocalUsageBatch, UsageCollector};
 use hio::{Either, select, spawn_local};
 use hio_chan::{AsyncTx, MAsyncRx, Mux, mpmc, spsc};
 use hio_exec::sleep;
 use hio_sync::AbortToken;
 
-use crate::engine::{EngineCtx, LOCAL_USAGE_FLUSH_INTERVAL_MS};
+use crate::{
+  Error, Result,
+  engine::{EngineCtx, LOCAL_USAGE_FLUSH_INTERVAL_MS},
+};
 
 /// Single-slot handoff routing the usage batch multiplexer to the Infra core.
 pub(super) type UsageBatchMuxRx = MAsyncRx<mpmc::One<Mux<spsc::Ring<LocalUsageBatch>>>>;

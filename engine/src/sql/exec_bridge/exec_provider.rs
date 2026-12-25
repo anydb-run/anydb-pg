@@ -21,9 +21,11 @@ use anydb_pg_sysview::{
 #[cfg(feature = "pg_trgm")]
 use anydb_plugin::PgTrgmPlugin;
 use anydb_plugin_core::{PluginAbort, PluginRegistry};
-use anydb_spi_plugin::{PluginErr, PluginHost, PluginResult, PluginScope, PluginSqlResult};
 use anydb_spi_kv::KvStore;
-use anydb_spi_plugin::PluginFuncDef as SpiPluginFuncDef;
+use anydb_spi_plugin::{
+  PluginErr, PluginFuncDef as SpiPluginFuncDef, PluginHost, PluginResult, PluginScope,
+  PluginSqlResult,
+};
 use anydb_spi_type::{
   DatabaseId as SpiDatabaseId, Datum as SpiDatum, OwnedDatum as SpiOwnedDatum, TenantId,
 };
@@ -241,7 +243,10 @@ impl<B: KvStore + Clone + 'static, A, Q> PgExecProvider<B, A, Q> {
   }
 
   /// Attaches a cooperative abort handle observed by plugin host calls.
-  pub(crate) fn with_abort(mut self, abort: PluginAbort) -> Self { self.abort = abort; self }
+  pub(crate) fn with_abort(mut self, abort: PluginAbort) -> Self {
+    self.abort = abort;
+    self
+  }
 
   /// Attaches the query plugin registry carrying live Rust/SQL/C function handlers.
   pub(crate) fn with_plugin_reg(mut self, reg: Rc<RefCell<PluginRegistry>>) -> Self {
@@ -253,18 +258,42 @@ impl<B: KvStore + Clone + 'static, A, Q> PgExecProvider<B, A, Q> {
 impl<B: KvStore + Clone + 'static, A: 'static, Q: 'static> SysViewProviderSpi
   for PgExecProvider<B, A, Q>
 {
-  fn is_system_schema(schema: &str) -> bool { <PgSysViewProvider as SysViewProviderSpi>::is_system_schema(schema) }
-  fn implicit_system_schema() -> Option<&'static str> { <PgSysViewProvider as SysViewProviderSpi>::implicit_system_schema() }
-  fn system_schema_id() -> anydb_base::SchemaId { <PgSysViewProvider as SysViewProviderSpi>::system_schema_id() }
-  fn system_schema_name() -> &'static str { <PgSysViewProvider as SysViewProviderSpi>::system_schema_name() }
-  fn system_schema_of(schema: &str) -> Option<anydb_base::SchemaId> { <PgSysViewProvider as SysViewProviderSpi>::system_schema_of(schema) }
-  fn system_schema_name_of(schema: &str) -> Option<&'static str> { <PgSysViewProvider as SysViewProviderSpi>::system_schema_name_of(schema) }
-  fn system_schema_name_of_id(schema_id: anydb_base::SchemaId) -> Option<&'static str> { <PgSysViewProvider as SysViewProviderSpi>::system_schema_name_of_id(schema_id) }
-  fn is_system_relation(schema: &str, name: &str) -> bool { <PgSysViewProvider as SysViewProviderSpi>::is_system_relation(schema, name) }
-  fn is_billing_view(view_id: u32) -> bool { <PgSysViewProvider as SysViewProviderSpi>::is_billing_view(view_id) }
-  fn is_org_scope_view(view_id: u32) -> bool { <PgSysViewProvider as SysViewProviderSpi>::is_org_scope_view(view_id) }
-  fn is_readonly_system_id(id: u32) -> bool { <PgSysViewProvider as SysViewProviderSpi>::is_readonly_system_id(id) }
-  fn is_typeof_fn(name: &str) -> bool { <PgSysViewProvider as SysViewProviderSpi>::is_typeof_fn(name) }
+  fn is_system_schema(schema: &str) -> bool {
+    <PgSysViewProvider as SysViewProviderSpi>::is_system_schema(schema)
+  }
+  fn implicit_system_schema() -> Option<&'static str> {
+    <PgSysViewProvider as SysViewProviderSpi>::implicit_system_schema()
+  }
+  fn system_schema_id() -> anydb_base::SchemaId {
+    <PgSysViewProvider as SysViewProviderSpi>::system_schema_id()
+  }
+  fn system_schema_name() -> &'static str {
+    <PgSysViewProvider as SysViewProviderSpi>::system_schema_name()
+  }
+  fn system_schema_of(schema: &str) -> Option<anydb_base::SchemaId> {
+    <PgSysViewProvider as SysViewProviderSpi>::system_schema_of(schema)
+  }
+  fn system_schema_name_of(schema: &str) -> Option<&'static str> {
+    <PgSysViewProvider as SysViewProviderSpi>::system_schema_name_of(schema)
+  }
+  fn system_schema_name_of_id(schema_id: anydb_base::SchemaId) -> Option<&'static str> {
+    <PgSysViewProvider as SysViewProviderSpi>::system_schema_name_of_id(schema_id)
+  }
+  fn is_system_relation(schema: &str, name: &str) -> bool {
+    <PgSysViewProvider as SysViewProviderSpi>::is_system_relation(schema, name)
+  }
+  fn is_billing_view(view_id: u32) -> bool {
+    <PgSysViewProvider as SysViewProviderSpi>::is_billing_view(view_id)
+  }
+  fn is_org_scope_view(view_id: u32) -> bool {
+    <PgSysViewProvider as SysViewProviderSpi>::is_org_scope_view(view_id)
+  }
+  fn is_readonly_system_id(id: u32) -> bool {
+    <PgSysViewProvider as SysViewProviderSpi>::is_readonly_system_id(id)
+  }
+  fn is_typeof_fn(name: &str) -> bool {
+    <PgSysViewProvider as SysViewProviderSpi>::is_typeof_fn(name)
+  }
 }
 
 impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill + 'static>
@@ -526,9 +555,7 @@ impl<B: KvStore + Clone + 'static, A: AdvisoryCall + 'static, Q: SequenceRefill 
       }
     }
 
-    outcome
-      .map(spi_to_base_datum)
-      .map_err(plugin_err_to_exec)
+    outcome.map(spi_to_base_datum).map_err(plugin_err_to_exec)
   }
 
   fn eval_plugin_set(

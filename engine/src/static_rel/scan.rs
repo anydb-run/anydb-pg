@@ -18,9 +18,7 @@ use anydb_spi_rel::{
   RelRow, RelScan, RelTxn, RowBatch, RowRange, ShardKey, StaticTable, TableSchema, decode_spi_row,
 };
 use anydb_spi_tenant::sys_table_id;
-use anydb_spi_type::{
-  DatabaseId, RowCodec, RowScratch, SchemaId, TableId as SpiTableId, TenantId,
-};
+use anydb_spi_type::{DatabaseId, RowCodec, RowScratch, SchemaId, TableId as SpiTableId, TenantId};
 use anydb_sql_dialect::NoSysView;
 use anydb_store::KvRelEngine;
 use ihash::{HashMap, HashSet, HashSetExt};
@@ -360,19 +358,20 @@ fn push_shard_eq_hint(
   eq_map.get(&shard_col_id).copied()
 }
 
-/// Discovers all tenant shard IDs reachable from `TenantId::ROOT` via `tenant_child`.
-async fn collect_all_tenant_shards<B: KvStore + Clone>(
+/// Discovers all tenant shard IDs reachable from `root_tenant_id` via `tenant_child`.
+async fn collect_subtree_tenant_shards<B: KvStore + Clone>(
   rel: &KvRelEngine<B>,
+  root_tenant_id: u64,
 ) -> PgResult<Vec<ShardKey>> {
   let mut visited = HashSet::new();
   let mut queue = VecDeque::new();
   let mut shard_li = Vec::new();
-  visited.insert(TenantId::ROOT.get());
-  queue.push_back(TenantId::ROOT.get());
+  visited.insert(root_tenant_id);
+  queue.push_back(root_tenant_id);
 
   let txn = rel
     .begin(
-      TenantId::ROOT,
+      TenantId::new(root_tenant_id).unwrap_or(TenantId::ROOT),
       DatabaseId::new(0),
       SchemaId::new(0),
       TenantChildRow::TABLE,
@@ -465,11 +464,21 @@ pub(crate) async fn preload_static_scans<B: KvStore + Clone + 'static>(
     };
     check_static_table_access(schema, ctx.auth, false)?;
     let target_hint = push_shard_eq_hint(plan, table_id, schema, &slot_ctx, ctx.stmt_now_micro);
+    let can_scan_own_subtree =
+      table_id.get() == sys_table_id::TENANT.get() && (ctx.auth.is_superuser || ctx.auth.is_system);
     let shard_li = if schema.shard_by.is_empty() {
       vec![ShardKey::empty()]
     } else if let Some(target_tid) = target_hint {
       if is_root_admin(ctx.auth) || target_tid == ctx.auth.tenant_id.get() {
         vec![ShardKey::from_u64(target_tid)]
+      } else if can_scan_own_subtree {
+        let subtree = collect_subtree_tenant_shards(rel, ctx.auth.tenant_id.get()).await?;
+        let needle = ShardKey::from_u64(target_tid);
+        if subtree.iter().any(|s| s == &needle) {
+          vec![needle]
+        } else {
+          Vec::new()
+        }
       } else {
         Vec::new()
       }
@@ -477,10 +486,12 @@ pub(crate) async fn preload_static_scans<B: KvStore + Clone + 'static>(
       if let Some(cached) = &root_shards {
         cached.clone()
       } else {
-        let loaded = collect_all_tenant_shards(rel).await?;
+        let loaded = collect_subtree_tenant_shards(rel, TenantId::ROOT.get()).await?;
         root_shards = Some(loaded.clone());
         loaded
       }
+    } else if can_scan_own_subtree {
+      collect_subtree_tenant_shards(rel, ctx.auth.tenant_id.get()).await?
     } else {
       vec![ShardKey::from_u64(ctx.auth.tenant_id.get())]
     };

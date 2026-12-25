@@ -70,6 +70,7 @@ dependencies = [
  "hio_sync",
  "hio_trait",
  "hipstr",
+ "hmac 0.13.0",
  "ihash",
  "ipnet",
  "itoa",
@@ -92,6 +93,7 @@ dependencies = [
  "anydb_spi_kv",
  "anydb_spi_type",
  "anydb_tuple",
+ "crc32c_simd",
  "crc32fast",
  "hio",
  "hio_exec",
@@ -139,8 +141,10 @@ dependencies = [
  "anydb_spi_type",
  "anydb_store",
  "anydb_tuple",
+ "crc32c_simd",
  "hio",
  "hio_exec",
+ "hio_fs",
  "hio_sync",
  "hipstr",
  "hlc_clock",
@@ -734,6 +738,7 @@ dependencies = [
 name = "anydb_plugin_core"
 version = "0.1.3"
 dependencies = [
+ "anydb_base",
  "anydb_spi_plugin",
  "anydb_spi_type",
  "hio_sync",
@@ -947,6 +952,7 @@ dependencies = [
  "hio_sync",
  "hlc_clock",
  "ihash",
+ "jiff 1.1.1",
  "ordkey",
  "thiserror",
 ]

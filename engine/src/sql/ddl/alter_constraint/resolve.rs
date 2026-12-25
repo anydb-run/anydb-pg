@@ -30,7 +30,10 @@ pub(super) fn resolve_local_col_li(
   Ok(col_li)
 }
 
-pub(in crate::sql::ddl) fn validate_index_cols_supported(meta: &TableMeta, col_li: &[ColId]) -> PgResult<()> {
+pub(in crate::sql::ddl) fn validate_index_cols_supported(
+  meta: &TableMeta,
+  col_li: &[ColId],
+) -> PgResult<()> {
   for cid in col_li {
     if let Some(col) = meta.column(*cid)
       && !index_key_supported(col.pg_type)

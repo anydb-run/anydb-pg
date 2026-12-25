@@ -130,7 +130,10 @@ pub(in crate::sql::ddl) fn resolve_ref_col_li_for_ddl(
   Ok(out)
 }
 
-pub(in crate::sql::ddl) fn ref_has_matching_unique(ref_meta: &TableMeta, ref_col_li: &[ColId]) -> bool {
+pub(in crate::sql::ddl) fn ref_has_matching_unique(
+  ref_meta: &TableMeta,
+  ref_col_li: &[ColId],
+) -> bool {
   if ref_col_li.is_empty() {
     return false;
   }

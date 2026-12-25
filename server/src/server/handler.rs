@@ -5,16 +5,16 @@ use std::rc::Rc;
 
 use anydb_base::Error as BaseError;
 use anydb_net::{
-  CancelReq, CoreHook, IdleTls, NetTcpStream, NetUdsStream, RawConn,
-  ResumedConn as NetResumedConn, Result as NetLayerResult,
+  CancelReq, CoreHook, IdleTls, NetTcpStream, NetUdsStream, RawConn, Result as NetLayerResult,
+  ResumedConn as NetResumedConn,
 };
+use anydb_pg_net::NetCfg;
+use anydb_pg_proto::{AuthLookup, ReplHandlerSpi, SqlSessionSpi};
 use anydb_spi_net::{
   HandshakeOutcome, IdleTls as SpiIdleTls, InlineOutcome, NetErr,
   ProtocolServerSpi as SpiProtocolServer, RawConn as SpiRawConn, RunOutcome as SpiRunOutcome,
   SpiResumedConn, SpiRunOutcome as SpiServerRunOutcome,
 };
-use anydb_pg_net::NetCfg;
-use anydb_pg_proto::{AuthLookup, ReplHandlerSpi, SqlSessionSpi};
 use anydb_spi_tenant::EngineAuthSpi;
 use hio::{Either, select, tls::TlsState};
 use hio_exec::{sleep, timeout};

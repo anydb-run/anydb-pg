@@ -230,7 +230,9 @@ pub(crate) async fn put_table_with_gc<B: KvStore + Clone + 'static>(
           task_li,
         });
       }
-      Err(AnydbCatalogError::Kv(err)) if bump_schema_ver && attempt + 1 < max_attempts && is_cas_conflict(&err) => {
+      Err(AnydbCatalogError::Kv(err))
+        if bump_schema_ver && attempt + 1 < max_attempts && is_cas_conflict(&err) =>
+      {
         hio::maybe_yield().await;
       }
       Err(err) => return Err(err.into()),

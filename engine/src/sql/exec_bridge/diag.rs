@@ -2,10 +2,10 @@
 
 use anydb_catalog::Error as CatalogError;
 use anydb_spi_kv::KvErr;
-use crate::Error as EmbedError;
 use anydb_store::Error as StoreError;
 
 use super::*;
+use crate::Error as EmbedError;
 
 /// Converts an embedded engine error into a `PgDiag`, preserving the SQLSTATE
 /// of the root cause (`42710`, `40001`, `08P01`, ...).

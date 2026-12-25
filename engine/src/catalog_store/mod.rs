@@ -23,9 +23,8 @@ use anydb_catalog::{
   Catalog, CatalogNameKind, DatabaseMeta, EnumTypeMeta, MetaKind, MetaObject, MetaObjectKey,
   table_scoped_name,
 };
-use anydb_spi_kv::KvStore;
 use anydb_plan::{PolicyMeta, SchemaMeta, rls::RlsPolicy};
-use crate::Result;
+use anydb_spi_kv::KvStore;
 use anydb_trigger::TriggerMeta;
 use hipstr::LocalHipStr;
 
@@ -59,6 +58,7 @@ use self::{
   },
 };
 use crate::{
+  Result,
   engine::{
     DEFAULT_SCHEMA_ID, LoadedAclState, PublicationEntry, SequenceEntry, SubscriptionEntry,
     ViewEntry,

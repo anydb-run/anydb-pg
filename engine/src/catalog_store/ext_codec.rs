@@ -4,7 +4,6 @@ use anydb_base::{DatabaseId, OidMap, RoleId, SchemaId};
 use anydb_catalog::MetaObject;
 use anydb_fts_core::TsConfig;
 use anydb_index::VectorMetric;
-use crate::Result;
 
 use super::{
   acl_codec::{
@@ -19,6 +18,7 @@ use super::{
   },
 };
 use crate::{
+  Result,
   engine::{
     DefaultAclPayload, ObjAclPayload, ObjOwnerPayload, RoleDefaultPayload, TableAclPayload,
   },

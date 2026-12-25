@@ -18,10 +18,6 @@ use anydb_base::{
   PgDiag, RoleId, SqlDiag, SqlType, TableId, TierPolicy, TimeoutBudget, now_us,
 };
 use anydb_catalog::{ConstraintKind, IndexMeta, TableMeta};
-use anydb_plugin_core::{PluginFuncDef, PluginRegistry};
-use anydb_spi_plugin::{PluginScope, PluginVolatility};
-use anydb_spi_tenant::{CapMask, SessionIdentity};
-use anydb_tenant::CAP_TENANT_ADMIN;
 use anydb_exec::{
   AnalyzeExec, ChunkRowsExec, Compiler, CteStateMap, DEFAULT_CHUNK_ROW_CNT, DataChunk, DataRow,
   Error as ExecError, EvalEnv, ExecContext, FilterExec, IndexLookUpExec, LeafBuilder, OuterRowCell,
@@ -59,9 +55,13 @@ use anydb_plan::{
     prune_columns_narrow_filters,
   },
 };
+use anydb_plugin_core::{PluginFuncDef, PluginRegistry};
+use anydb_spi_plugin::{PluginScope, PluginVolatility};
+use anydb_spi_tenant::{CapMask, SessionIdentity};
 use anydb_sql_dialect::{PgDialect, SqlDialect};
 use anydb_sql_ir::{JoinKind as AstJoinKind, SortDir};
 use anydb_store::{SqlTxn, TableStore};
+use anydb_tenant::CAP_TENANT_ADMIN;
 use hio_sync::Mutex;
 use hipstr::LocalHipStr;
 use ihash::{HashMap, HashMapExt, HashSet, HashSetExt};
@@ -105,13 +105,13 @@ mod pk_bound;
 mod pred;
 mod prelude;
 mod range;
-mod sys_host;
 mod row;
 mod scalar_cache;
 mod splitter_ctx;
 mod sql_srf;
 mod stats;
 mod stream;
+mod sys_host;
 
 pub(crate) use self::{
   analyze::{
@@ -123,7 +123,9 @@ pub(crate) use self::{
     exec_query_tracker, exec_spill_dir, execute_query_plan, execute_query_plan_rc,
     execute_query_plan_with_cte, execute_select_into_flat_or_rows, prepare_exec_host,
   },
-  diag::{catalog_diag, engine_diag, exec_diag, internal, is_schema_fence_err, kv_diag, store_diag},
+  diag::{
+    catalog_diag, engine_diag, exec_diag, internal, is_schema_fence_err, kv_diag, store_diag,
+  },
   dml_correlated::{build_dml_correlated, compile_dml_input},
   exec_provider::{
     EngineHooks, PgExecProvider, PgHostProvider, PgQueryProvider, UnavailableAdvisory,

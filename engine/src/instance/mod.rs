@@ -187,10 +187,7 @@ impl Drop for SingletonGuard {
 /// The backend and CDC feed body are static generics with production defaults,
 /// so a boot path may inject the simulator or a recording source without naming
 /// any storage enum.
-pub struct AnyDbInstance<
-  B: KvStore + Clone + 'static,
-  S: CdcFeedSpi = BackgroundCdcFeed,
-> {
+pub struct AnyDbInstance<B: KvStore + Clone + 'static, S: CdcFeedSpi = BackgroundCdcFeed> {
   cfg: AnyDbConfig,
   core_li: Vec<CoreSpec>,
   engine: Rc<EngineCtx<B>>,

@@ -84,7 +84,11 @@ impl HnswBuffer {
   }
 
   /// Stages against the registered runtime entries of one table.
-  pub(crate) fn stage_row<B: KvStore + Clone + 'static>(&mut self, tier2: &Tier2State<B>, stage: HnswRowStage<'_>) {
+  pub(crate) fn stage_row<B: KvStore + Clone + 'static>(
+    &mut self,
+    tier2: &Tier2State<B>,
+    stage: HnswRowStage<'_>,
+  ) {
     let entry_li: Vec<HnswKey> = tier2
       .hnsw_map
       .borrow()

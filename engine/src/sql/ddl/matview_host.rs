@@ -400,7 +400,9 @@ impl<B: KvStore + Clone + 'static> MatViewHost for EmbedMatViewHost<'_, B> {
     let spec = self.unique_spec_for(&snap_meta, req.index.index_id)?;
     let store = TableStore::new(snap_meta.clone(), handle_col(&snap_meta))?;
     let idx_prefix = index_prefix(req.phys_table_id, spec.index_id())?;
-    let idx_end = prefix_end(&idx_prefix).unwrap_or_default();
+    let idx_end = prefix_end(&idx_prefix).ok_or(DdlError::Host(
+      "materialized-view index prefix cannot advance",
+    ))?;
     let mut begin = Vec::with_capacity(idx_prefix.len() + req.cursor.len());
     begin.extend_from_slice(&idx_prefix);
     begin.extend_from_slice(&req.cursor);

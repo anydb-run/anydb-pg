@@ -17,7 +17,6 @@ use anydb_base::{
 use anydb_catalog::{
   ColumnMeta, ConstraintKind, EnumTypeMeta, GeneratedKind, IndexKind, SchemaFence, TableMeta,
 };
-use anydb_spi_tenant::SessionIdentity;
 use anydb_exec::{
   CteStateMap, DataRow, DmlCorrelatedSubquery, DmlEvent, Error as AnyDbExecError, EvalEnv,
   EvalScratch, IndexHandle, SlotValue, cmp_datum, dialect_policy, dml_correlated_subquery_li,
@@ -25,7 +24,6 @@ use anydb_exec::{
 };
 use anydb_expr::{Error as AnyDbExprError, ExprId, ExprNode, FuncId};
 use anydb_index::{Handle, IndexEntry, IndexKeyBuf, IndexSpec, encode_key_col_into};
-use anydb_spi_kv::KvStore;
 use anydb_partition::PartValue;
 use anydb_pg_err::{
   SQLSTATE_ACTIVE_SQL_TRANSACTION, SQLSTATE_CARDINALITY_VIOLATION, SQLSTATE_CHECK_VIOLATION,
@@ -42,6 +40,8 @@ use anydb_plan::{
   ConflictAction, CopyNode, DeleteNode, ForeignKey, InsertNode, MergeNode, PlanId, PlanIr,
   PlanNode, PlanRef, ReturningOldNew, SubqueryKind, SystemColumn, UpdateNode,
 };
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::SessionIdentity;
 use anydb_sql_dialect::PgDialect;
 use anydb_store::{SqlTxn, TableStore};
 use anydb_trigger::{Action, AfterQueue, Event, ReplRole, RowImage, Timing, TransitionCapture};
@@ -118,7 +118,9 @@ pub(crate) use hnsw::{
   HnswBuffer, HnswRowStage, HnswUsageCtx, clear_hnsw_intent_li, flush_hnsw, replay_hnsw_intent_li,
 };
 pub(crate) use repl_trigger::ReplTriggerRunner;
-pub(crate) use run::{CopyInPayload, CopyOutPayload, CopyOutPlan, DmlExecCtx, DmlOut, pl_diag_err, run_dml, run_dml_cte};
+pub(crate) use run::{
+  CopyInPayload, CopyOutPayload, CopyOutPlan, DmlExecCtx, DmlOut, pl_diag_err, run_dml, run_dml_cte,
+};
 use run::{
   bound_expr, bound_pred, exec_context, input_type_li, pull_exec, reserve_row_id_li,
   returning_out_ty, returning_spec, tier2_diag, values_exec,

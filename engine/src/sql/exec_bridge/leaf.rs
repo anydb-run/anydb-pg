@@ -269,7 +269,8 @@ pub(super) fn make_leaf_fn<B: KvStore + Clone + 'static>(
       .is_some_and(|map| map.contains_key(&scan.table_id));
     let is_partitioned = pk_part_child_map.contains_key(&scan.table_id);
     let has_lock = scan_lock_of(plan, id).is_some();
-    if scan.table_id.get() <= SpiTableId::STATIC_MAX || in_transition || is_partitioned || has_lock {
+    if scan.table_id.get() <= SpiTableId::STATIC_MAX || in_transition || is_partitioned || has_lock
+    {
       return Ok(None);
     }
     let Some(meta) = pk_table_map.get(&scan.table_id).cloned() else {

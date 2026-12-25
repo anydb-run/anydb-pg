@@ -53,10 +53,7 @@ enum CancelSource<S: CdcFeedSpi> {
 }
 
 /// One cross-node cancel-signal listener fed by `SYS_CANCEL_SIGNAL`.
-pub struct EmbedCancelListener<
-  B: KvStore + Clone + 'static,
-  S: CdcFeedSpi = BackgroundCdcFeed,
-> {
+pub struct EmbedCancelListener<B: KvStore + Clone + 'static, S: CdcFeedSpi = BackgroundCdcFeed> {
   engine: Rc<EngineCtx<B>>,
   /// Local backend pids aborted by the latest poll.
   pid_li: Vec<u32>,
@@ -522,10 +519,7 @@ enum NotifySource<S: CdcFeedSpi> {
 }
 
 /// One node-level notification listener fed by the `SYS_NOTIFY_LOG` CDC stream.
-pub struct EmbedNotifyListener<
-  B: KvStore + Clone + 'static,
-  S: CdcFeedSpi = BackgroundCdcFeed,
-> {
+pub struct EmbedNotifyListener<B: KvStore + Clone + 'static, S: CdcFeedSpi = BackgroundCdcFeed> {
   engine: Rc<EngineCtx<B>>,
   source: NotifySource<S>,
   /// Last commit timestamp fully consumed from the stream.

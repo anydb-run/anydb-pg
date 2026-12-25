@@ -120,9 +120,7 @@ async fn exec_extended_ok(
 
 type ProvisionOut = (Rc<EngineCtx<ScopedMemKvStore>>, ScopedMemKvStore);
 
-fn admin_provision_engine(
-  cluster: &MockKvCluster,
-) -> Result<ProvisionOut, Box<dyn error::Error>> {
+fn admin_provision_engine(cluster: &MockKvCluster) -> Result<ProvisionOut, Box<dyn error::Error>> {
   let sys_cfg = AnyDbConfig {
     keyspace: String::from("anydb_sys_r10a10"),
     ..AnyDbConfig::default()
@@ -158,6 +156,8 @@ mod org_and_usage;
 mod pg_mail_dns;
 #[path = "anydb_admin_dml_test/r36p17_billing_views.rs"]
 mod r36p17_billing_views;
+#[path = "anydb_admin_dml_test/s13_multi_engine.rs"]
+mod s13_multi_engine;
 #[path = "anydb_admin_dml_test/schema_dml.rs"]
 mod schema_dml;
 #[path = "anydb_admin_dml_test/txn_and_cache.rs"]

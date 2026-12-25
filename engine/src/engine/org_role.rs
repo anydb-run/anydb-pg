@@ -4,6 +4,7 @@ use anydb_base::{OrgId, RoleId, TimeoutBudget, TimeoutCeiling, now_ms};
 use anydb_rel_sys::{
   CredentialRow, CredentialRowKey, GrantRow, GrantRowKey, PrincipalMemberRow,
   PrincipalMemberRowKey, PrincipalPgRow, PrincipalPgRowKey, PrincipalRow, PrincipalRowKey,
+  ResourceRow, ResourceRowKey,
 };
 use anydb_spi_kv::KvStore;
 use anydb_spi_rel::{RelRow, RelStaticTable, RelTxn};
@@ -259,14 +260,6 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         PrincipalRow::TABLE,
       )
       .await?;
-    PrincipalRow::remove(
-      &mut txn,
-      &PrincipalRowKey {
-        tenant_id: tenant_id.get(),
-        principal_id: role_id.get(),
-      },
-    )
-    .await?;
     PrincipalPgRow::remove(
       &mut txn,
       &PrincipalPgRowKey {
@@ -288,8 +281,43 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         .await?;
       }
     }
+    let mut has_cross_engine = false;
+    for cred in scan_shard::<CredentialRow, _>(&txn, tenant_id).await? {
+      if cred.principal_id == role_id.get() {
+        if cred.engine_id == EngineId::PG.get() {
+          CredentialRow::remove(
+            &mut txn,
+            &CredentialRowKey {
+              tenant_id: tenant_id.get(),
+              credential_id: cred.credential_id,
+            },
+          )
+          .await?;
+        } else {
+          has_cross_engine = true;
+        }
+      }
+    }
+    let mut cap_grant_li = Vec::new();
     for grant in scan_shard::<GrantRow, _>(&txn, tenant_id).await? {
-      if grant.principal_id == role_id.get() {
+      if grant.principal_id != role_id.get() {
+        continue;
+      }
+      if grant.resource_id == 0 {
+        cap_grant_li.push(grant);
+        continue;
+      }
+      let resource = ResourceRow::get(
+        &txn,
+        &ResourceRowKey {
+          tenant_id: tenant_id.get(),
+          resource_id: grant.resource_id,
+        },
+      )
+      .await?;
+      if resource.is_some_and(|res| res.engine_id != EngineId::PG.get()) {
+        has_cross_engine = true;
+      } else {
         GrantRow::remove(
           &mut txn,
           &GrantRowKey {
@@ -301,17 +329,26 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         .await?;
       }
     }
-    for cred in scan_shard::<CredentialRow, _>(&txn, tenant_id).await? {
-      if cred.principal_id == role_id.get() && cred.engine_id == EngineId::PG.get() {
-        CredentialRow::remove(
+    if !has_cross_engine {
+      for grant in cap_grant_li {
+        GrantRow::remove(
           &mut txn,
-          &CredentialRowKey {
+          &GrantRowKey {
             tenant_id: tenant_id.get(),
-            credential_id: cred.credential_id,
+            resource_id: grant.resource_id,
+            principal_id: grant.principal_id,
           },
         )
         .await?;
       }
+      PrincipalRow::remove(
+        &mut txn,
+        &PrincipalRowKey {
+          tenant_id: tenant_id.get(),
+          principal_id: role_id.get(),
+        },
+      )
+      .await?;
     }
     txn.commit().await?;
     self.invalidate_sys_org_cache(org_id);

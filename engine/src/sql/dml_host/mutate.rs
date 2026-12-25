@@ -4,8 +4,8 @@ use anydb_exec::{
   DeleteCfg, DeleteExec, HashJoinExec, JoinKind, MergeActionSpec, MergeCfg, MergeExec, MergeWhen,
   PhysExec, ScalarExpr, UpdateCfg, UpdateExec,
 };
-use anydb_spi_kv::KvStore;
 use anydb_plan::MergeActionPlan;
+use anydb_spi_kv::KvStore;
 use ihash::HashMap;
 
 use super::*;

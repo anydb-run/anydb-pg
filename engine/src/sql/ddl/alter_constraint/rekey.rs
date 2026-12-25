@@ -6,11 +6,7 @@ use anydb_fts::store::KvGinStore;
 use anydb_index::NodeWrite;
 
 use super::{resolve::scan_rows_with_ctx, *};
-use crate::{
-  engine,
-  sql::{dml_host::clear_hnsw_intent_li},
-  tier2::GinOp,
-};
+use crate::{engine, sql::dml_host::clear_hnsw_intent_li, tier2::GinOp};
 
 /// Nodes merged per bounded post-commit HNSW flush step.
 const HNSW_FLUSH_BATCH: usize = 256;

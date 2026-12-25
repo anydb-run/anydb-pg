@@ -245,7 +245,7 @@ fn durable_log_is_isolated_by_org_and_database() -> Result<(), Box<dyn StdError>
     buffer.notify("chan", "db3").expect("db3");
     commit_buffer(&mut buffer, &mut log, ORG, other_db, start_ts, sender(2)).expect("commit db3");
 
-    let (begin, end) = notify_scan_bound(ORG, DB, 0);
+    let (begin, end) = notify_scan_bound(ORG, DB, 0)?;
     let row_li = log.scan(&begin, &end, 32).await.expect("scan");
     assert_eq!(row_li.len(), 1);
     let parsed = parse_notify_log_key(&row_li[0].0).expect("parse");

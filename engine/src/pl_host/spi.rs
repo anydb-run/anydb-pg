@@ -21,8 +21,8 @@ use anydb_plan::{
   SequenceCallKind, StmtKind,
 };
 use anydb_plugin_core::plugin_err;
-use anydb_spi_plugin::{PluginErr, PluginSqlResult, PluginSqlRow, PluginResult};
 use anydb_spi_kv::KvStore;
+use anydb_spi_plugin::{PluginErr, PluginResult, PluginSqlResult, PluginSqlRow};
 use anydb_spi_tenant::{CapMask, SessionIdentity};
 use anydb_sql_dialect::PgDialect;
 use anydb_store::TableStore;

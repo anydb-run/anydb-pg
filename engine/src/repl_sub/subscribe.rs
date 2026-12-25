@@ -308,7 +308,9 @@ async fn run_subscription_worker<B: KvStore + Clone + 'static>(ctx: Subscription
     }
   }
 }
-async fn run_subscription_session<B: KvStore + Clone + 'static>(ctx: SubscriptionSessionCtx<'_, B>) -> SessionEnd {
+async fn run_subscription_session<B: KvStore + Clone + 'static>(
+  ctx: SubscriptionSessionCtx<'_, B>,
+) -> SessionEnd {
   let SubscriptionSessionCtx {
     conn_spec,
     entry,

@@ -125,8 +125,7 @@ pub(crate) async fn execute_point_update_autocommit<B: KvStore + Clone + 'static
     .budget
     .effective_deadline_ms(Instant::now())
     .map_err(|err| Box::new(err.to_diag()))?;
-  let raw = match backend.get(&key, None, deadline).await
-  {
+  let raw = match backend.get(&key, None, deadline).await {
     Ok(Some(raw)) => raw,
     Ok(None) => return Ok(Some(PointUpdateOutcome::none(true))),
     Err(err) if is_fast_update_kv_retryable(&err) => {

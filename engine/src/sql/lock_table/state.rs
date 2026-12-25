@@ -7,9 +7,9 @@ use anydb_catalog::{
   Catalog, Error as CatalogError, SchemaFence, TableLockHolderId, TableLockScope,
   check_schema_fence, table_lock_holder_key,
 };
-use anydb_spi_kv::KvStore;
 use anydb_pg_parser::TableLockMode;
 use anydb_pg_proto::pg_error;
+use anydb_spi_kv::KvStore;
 use ihash::HashMap;
 
 use super::super::{diag::store_error_diag, *};
@@ -336,7 +336,9 @@ pub(super) struct ReleaseModeReq<'a, B: KvStore + Clone + 'static> {
   pub(super) budget: TimeoutBudget,
 }
 
-pub(super) async fn release_acquired_mode<B: KvStore + Clone + 'static>(req: ReleaseModeReq<'_, B>) -> PgResult<()> {
+pub(super) async fn release_acquired_mode<B: KvStore + Clone + 'static>(
+  req: ReleaseModeReq<'_, B>,
+) -> PgResult<()> {
   let ReleaseModeReq {
     catalog,
     engine_key,
@@ -490,32 +492,17 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       }
     });
     let owner = self.engine.cluster.advisory.owner_id();
-    let (mut touched, first_err) = reconcile_session(
-      self.engine.catalog.kv.as_ref(),
-      engine_key,
-      session,
-      owner,
-      budget,
-    )
-    .await;
-    match self
-      .engine
-      .catalog
-      .kv
-      .flush_table_lock_pending(budget)
-      .await
-    {
+    let kv = self.engine.catalog.kv.as_ref();
+    let (mut touched, first_err) = reconcile_session(kv, engine_key, session, owner, budget).await;
+    match kv.flush_table_lock_pending(budget).await {
       Ok(true) => touched = true,
       Ok(false) => {}
-      Err(err) => log::warn!("table lock pending cleanup failed: {}", err),
+      Err(err) => log::warn!("table lock pending cleanup failed: {err}"),
     }
     if touched {
       self.engine.cluster.lock_wake.signal();
     }
-    match first_err {
-      Some(err) => Err(err),
-      None => Ok(()),
-    }
+    first_err.map_or(Ok(()), Err)
   }
 
   /// Flushes durable table-lock transitions of this session before a
@@ -639,7 +626,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .await
       .map_err(kv_diag)?;
     if raw_li.iter().any(Option::is_none) {
-      return Err(pg_error("40001", "table lock holder was lost before commit"));
+      return Err(pg_error(
+        "40001",
+        "table lock holder was lost before commit",
+      ));
     }
     Ok(())
   }
@@ -669,7 +659,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
             .await
             .map_err(store_error_diag)?;
           if held.is_none() {
-            return Err(pg_error("40001", "table lock holder was lost before commit"));
+            return Err(pg_error(
+              "40001",
+              "table lock holder was lost before commit",
+            ));
           }
         } else {
           // Holder row committed after this explicit transaction's `start_ts`, so
@@ -691,7 +684,10 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
         .await
         .map_err(kv_diag)?;
       if raw_li.iter().any(Option::is_none) {
-        return Err(pg_error("40001", "table lock holder was lost before commit"));
+        return Err(pg_error(
+          "40001",
+          "table lock holder was lost before commit",
+        ));
       }
     }
     Ok(())
@@ -761,31 +757,16 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       }
     });
     let owner = self.engine.cluster.advisory.owner_id();
-    let (mut touched, first_err) = reconcile_session(
-      self.engine.catalog.kv.as_ref(),
-      engine_key,
-      session,
-      owner,
-      budget,
-    )
-    .await;
-    match self
-      .engine
-      .catalog
-      .kv
-      .flush_table_lock_pending(budget)
-      .await
-    {
+    let kv = self.engine.catalog.kv.as_ref();
+    let (mut touched, first_err) = reconcile_session(kv, engine_key, session, owner, budget).await;
+    match kv.flush_table_lock_pending(budget).await {
       Ok(true) => touched = true,
       Ok(false) => {}
-      Err(err) => log::warn!("table lock pending cleanup failed: {}", err),
+      Err(err) => log::warn!("table lock pending cleanup failed: {err}"),
     }
     if touched {
       self.engine.cluster.lock_wake.signal();
     }
-    match first_err {
-      Some(err) => Err(err),
-      None => Ok(()),
-    }
+    first_err.map_or(Ok(()), Err)
   }
 }

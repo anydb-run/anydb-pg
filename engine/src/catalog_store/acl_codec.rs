@@ -2,10 +2,12 @@
 //! non-table object ACLs, and non-table object owners.
 
 use anydb_base::{RoleId, TableId};
-use crate::Result;
 
 use super::wire::{Reader, corrupt, put_len, put_u32, put_u64};
-use crate::engine::{ObjAclKind, ObjAclPayload, ObjOwnerPayload, TableAclGrant, TableAclPayload};
+use crate::{
+  Result,
+  engine::{ObjAclKind, ObjAclPayload, ObjOwnerPayload, TableAclGrant, TableAclPayload},
+};
 
 pub(super) fn encode_grant_li(w: &mut Vec<u8>, grant_li: &[TableAclGrant]) {
   put_len(w, grant_li.len());

@@ -13,14 +13,13 @@ use anydb_plan::{
   ForeignKey, PolicyMeta,
   rls::{RlsExpr, RlsPolicy, RlsPred},
 };
-use crate::Result;
 use anydb_sql_ir::PolicyCommand;
 use hipstr::LocalHipStr;
 
 use super::wire::{
   Reader, corrupt, put_bool, put_i64, put_len, put_opt_str, put_raw_buf, put_str, put_u32, put_u64,
 };
-use crate::tier2::PartEntrySnapshot;
+use crate::{Result, tier2::PartEntrySnapshot};
 
 /// Marker introducing the canonical foreign-key record layout.
 const FK_RECORD_MARKER: u8 = 0xFF;

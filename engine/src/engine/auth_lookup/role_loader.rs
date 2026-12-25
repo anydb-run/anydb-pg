@@ -22,10 +22,7 @@ use super::{
   cache::{scan_tenant_table, tenant_meta_from_row},
   snapshot::{OrgSnapshot, PgDbGrant, PgRoleMember, PgRoleRecord},
 };
-use crate::{
-  Error as RuntimeError, Result as RuntimeResult,
-  engine::{EngineCtx, seed_oid},
-};
+use crate::{Error as RuntimeError, Result as RuntimeResult, engine::EngineCtx};
 
 const ROLE_SCAN_LIMIT: usize = 4_096;
 
@@ -242,7 +239,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
         cur_gen,
       );
     }
-    let login_pg = PrincipalPgRow::get(
+    let Some(login_pg) = PrincipalPgRow::get(
       &txn,
       &PrincipalPgRowKey {
         tenant_id: tenant_id.get(),
@@ -250,7 +247,11 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       },
     )
     .await
-    .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
+    .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?
+    else {
+      let _ = txn.rollback().await;
+      return Ok(None);
+    };
 
     // Load credentials for `role_id` via `idx_credential_principal_engine` (index 1).
     let cred_prefix = sys_non_unique_index_prefix(
@@ -336,8 +337,7 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       )
       .await
       .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?
-      {
-        let pg = PrincipalPgRow::get(
+        && let Some(pg) = PrincipalPgRow::get(
           &txn,
           &PrincipalPgRowKey {
             tenant_id: tenant_id.get(),
@@ -345,7 +345,8 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
           },
         )
         .await
-        .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?;
+        .map_err(|err| RuntimeError::Config(Box::new(err.to_string())))?
+      {
         principal_map.insert(extra_id, (p, pg));
       }
     }
@@ -412,25 +413,23 @@ impl<B: KvStore + Clone + 'static> EngineCtx<B> {
       let cap_mask = CapMask::from_raw(cap_map.get(&principal.principal_id).copied().unwrap_or(0));
       let allowed_db_id = dedicated_db_map
         .get(&principal.principal_id)
-        .filter(|li| li.len() == 1 && !pg.as_ref().is_some_and(|p| p.superuser))
+        .filter(|li| li.len() == 1 && !pg.superuser)
         .map(|li| li[0]);
       role_li.push(PgRoleRecord {
         role_id: RoleId::new(principal.principal_id),
         org_id,
-        pg_oid: pg
-          .as_ref()
-          .map_or_else(|| seed_oid(&principal.name), |p| p.pg_oid),
+        pg_oid: pg.pg_oid,
         name: principal.name,
-        superuser: pg.as_ref().is_some_and(|p| p.superuser),
+        superuser: pg.superuser,
         cap_mask,
         allowed_db_id,
-        can_login: pg.as_ref().is_some_and(|p| p.can_login),
-        can_create_db: pg.as_ref().is_some_and(|p| p.can_create_db),
-        can_create_role: pg.as_ref().is_some_and(|p| p.can_create_role),
-        bypass_rls: pg.as_ref().is_some_and(|p| p.bypass_rls),
-        can_replicate: pg.as_ref().is_some_and(|p| p.can_replicate),
-        conn_limit: pg.as_ref().map_or(-1, |p| p.conn_limit),
-        valid_until_us: pg.as_ref().and_then(|p| p.valid_until_us),
+        can_login: pg.can_login,
+        can_create_db: pg.can_create_db,
+        can_create_role: pg.can_create_role,
+        bypass_rls: pg.bypass_rls,
+        can_replicate: pg.can_replicate,
+        conn_limit: pg.conn_limit,
+        valid_until_us: pg.valid_until_us,
         timeout_ceiling: tenant_timeout,
         disabled: principal.disabled,
         frozen: principal.frozen,

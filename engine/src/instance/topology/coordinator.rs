@@ -2,9 +2,10 @@
 
 use anydb_base::{OrgId, TimeoutBudget};
 use anydb_catalog::NodeLease;
-use crate::{Error, Result};
 use hio_chan::{AsyncRx, AsyncTx, MAsyncTx, TrySendErr, mpsc, oneshot::OneshotTx, spsc};
 use ihash::{HashMap, HashMapExt};
+
+use crate::{Error, Result};
 
 /// Lightweight node-wide watermark summary broadcast by the Infra core.
 ///

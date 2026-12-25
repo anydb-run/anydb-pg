@@ -1,18 +1,13 @@
 //! Login negotiation and idle-connection rehydration.
 
-use core::{
-  future::Future,
-  pin::Pin,
-  task::{Context, Poll},
-};
+use core::future::Future;
 
 use anydb_pg_net::StreamCfg;
 use anydb_pg_proto::ProtocolVersion;
-use anydb_sql_dialect::{PgDialect, SessionVarStore};
 use anydb_spi_tenant::{EngineLoginReq, Error as TenantErr};
 use anydb_spi_type::{DeadlineMs, EngineId};
-use hio::current_net_core;
-use hio_sync::AbortFut;
+use anydb_sql_dialect::{PgDialect, SessionVarStore};
+use hio::{Either, current_net_core, select};
 use ihash::HashSet;
 
 use super::*;
@@ -631,79 +626,31 @@ enum Startup<T> {
   Cancelled,
 }
 
-/// Single-copy future returned by [`race_cancel`] and [`race_cancel_pair`].
-struct RaceCancelFut<'a, F> {
-  fut: F,
-  driver: Option<AbortFut<'a>>,
-  parked: Option<AbortFut<'a>>,
-  cancelled: bool,
-}
-
-impl<T, F> Future for RaceCancelFut<'_, F>
-where
-  F: Future<Output = T>,
-{
-  type Output = Startup<T>;
-
-  fn poll(self: Pin<&mut Self>, cx: &mut Context<'_>) -> Poll<Self::Output> {
-    // SAFETY: Structural pin projection; `fut`, `driver`, and `parked` are
-    // never moved out or overwritten while pinned.
-    let me = unsafe { self.get_unchecked_mut() };
-    if me.cancelled {
-      return Poll::Ready(Startup::Cancelled);
-    }
-    if let Some(driver) = me.driver.as_mut() {
-      // SAFETY: `driver` stays pinned inside `me.driver` and is never replaced after creation.
-      if unsafe { Pin::new_unchecked(driver) }.poll(cx).is_ready() {
-        return Poll::Ready(Startup::Cancelled);
-      }
-    }
-    if let Some(parked) = me.parked.as_mut() {
-      // SAFETY: `parked` stays pinned inside `me.parked` and is never replaced after creation.
-      if unsafe { Pin::new_unchecked(parked) }.poll(cx).is_ready() {
-        return Poll::Ready(Startup::Cancelled);
-      }
-    }
-    // SAFETY: `me.fut` stays pinned for the lifetime of `self`.
-    match unsafe { Pin::new_unchecked(&mut me.fut) }.poll(cx) {
-      Poll::Ready(out) => Poll::Ready(Startup::Done(out)),
-      Poll::Pending => Poll::Pending,
-    }
-  }
-}
-
 /// Races one startup step against the driver shutdown token.
-fn race_cancel<'a, T, F>(
-  abort: &'a AbortToken,
-  fut: F,
-) -> impl Future<Output = Startup<T>> + use<'a, T, F>
+async fn race_cancel<T, F>(abort: &AbortToken, fut: F) -> Startup<T>
 where
   F: Future<Output = T>,
 {
-  let cancelled = abort.is_aborted();
-  RaceCancelFut {
-    fut,
-    driver: (!cancelled).then(|| abort.aborted()),
-    parked: None,
-    cancelled,
+  if abort.is_aborted() {
+    return Startup::Cancelled;
+  }
+  match select(abort.aborted(), fut).await {
+    Either::Left(()) => Startup::Cancelled,
+    Either::Right(out) => Startup::Done(out),
   }
 }
 
 /// Races one resume step against both the driver and the parked session tokens.
-fn race_cancel_pair<'a, T, F>(
-  driver: &'a AbortToken,
-  parked: &'a AbortToken,
-  fut: F,
-) -> impl Future<Output = Startup<T>> + use<'a, T, F>
+async fn race_cancel_pair<T, F>(driver: &AbortToken, parked: &AbortToken, fut: F) -> Startup<T>
 where
   F: Future<Output = T>,
 {
-  let cancelled = driver.is_aborted() || parked.is_aborted();
-  RaceCancelFut {
-    fut,
-    driver: (!cancelled).then(|| driver.aborted()),
-    parked: (!cancelled).then(|| parked.aborted()),
-    cancelled,
+  if driver.is_aborted() || parked.is_aborted() {
+    return Startup::Cancelled;
+  }
+  match select(select(driver.aborted(), parked.aborted()), fut).await {
+    Either::Left(_) => Startup::Cancelled,
+    Either::Right(out) => Startup::Done(out),
   }
 }
 
@@ -717,9 +664,7 @@ fn auth_error_diag(err: TenantErr) -> PgDiag {
         "authentication failed",
       )
     }
-    TenantErr::QuotaExceeded => {
-      PgDiag::new(SQLSTATE_TOO_MANY_CONNECTIONS, "too many connections")
-    }
+    TenantErr::QuotaExceeded => PgDiag::new(SQLSTATE_TOO_MANY_CONNECTIONS, "too many connections"),
     TenantErr::Timeout => startup_timeout_diag(),
     TenantErr::Cancelled => PgDiag::new(SQLSTATE_ADMIN_SHUTDOWN, ADMIN_SHUTDOWN_MSG),
     other => PgDiag::new(anydb_base::SQLSTATE_INTERNAL_ERROR, other.to_string()),
@@ -729,9 +674,7 @@ fn auth_error_diag(err: TenantErr) -> PgDiag {
 /// Maps an admission failure to its PostgreSQL wire diagnostic.
 fn lease_error_diag(err: TenantErr) -> PgDiag {
   match err {
-    TenantErr::QuotaExceeded => {
-      PgDiag::new(SQLSTATE_TOO_MANY_CONNECTIONS, "too many connections")
-    }
+    TenantErr::QuotaExceeded => PgDiag::new(SQLSTATE_TOO_MANY_CONNECTIONS, "too many connections"),
     TenantErr::Timeout => startup_timeout_diag(),
     TenantErr::Cancelled => PgDiag::new(SQLSTATE_ADMIN_SHUTDOWN, ADMIN_SHUTDOWN_MSG),
     other => PgDiag::new(anydb_base::SQLSTATE_INTERNAL_ERROR, other.to_string()),

@@ -19,7 +19,6 @@ use anydb_net::{
   CancelRegistry, CancelReq, CoreServer, PID_NODE_MASK, ResumedConn as NetResumedConn,
   SessionIdentityTable, Shutdown, is_local_pid, is_valid_session_pid, pid_node_id,
 };
-use anydb_spi_tenant::{ConnLease, EngineAuthSpi, SessionIdentity};
 use anydb_pg_err::{
   SQLSTATE_ADMIN_SHUTDOWN, SQLSTATE_CANNOT_CONNECT_NOW,
   SQLSTATE_INVALID_AUTHORIZATION_SPECIFICATION, SQLSTATE_INVALID_CATALOG_NAME,
@@ -31,6 +30,7 @@ use anydb_pg_proto::{
   SERVER_ENCODING, SERVER_VERSION, SERVER_VERSION_NUM, STANDARD_CONFORMING_STRINGS, Severity,
   SqlSessionSpi, TIME_ZONE, TransactionStatus,
 };
+use anydb_spi_tenant::{ConnLease, EngineAuthSpi, SessionIdentity};
 use hio::{Either, current_net_core, rt::tuning::SchedGroup, select, try_spawn_local_in};
 use hio_conn::{CoreCfg, CoreStat, IoStream};
 use hio_exec::{sleep, timeout};

@@ -290,7 +290,7 @@ fn notify_cdc_listener_delivers_across_nodes() -> TestResult {
       exec(&mut sess_b, "NOTIFY seal_chan, 'hello'").await?;
       let batch = raw.poll().await?;
       assert!(!batch.change_li.is_empty(), "raw CDC saw no notify row");
-      let (begin, end) = notify_scan_bound(tid, did, 0);
+      let (begin, end) = notify_scan_bound(tid, did, 0)?;
       let pair_li = node_b
         .probe()
         .kv

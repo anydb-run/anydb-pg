@@ -9,11 +9,9 @@ use std::{rc::Rc, str::from_utf8};
 
 use anydb_base::{ColId, DatabaseId, OrgId, OwnedDatum, tso_physical_ms};
 use anydb_catalog::{GeneratedKind, TableMeta};
-use anydb_spi_tenant::SessionIdentity;
 use anydb_exec::AutoIdCache;
 use anydb_fts::store::KvGinStore;
 use anydb_index::Handle;
-use anydb_spi_kv::KvStore;
 use anydb_partition::PartValue;
 use anydb_pg_proto::{DynamicOidMap, PgOutputVersion, encode_datum_text};
 use anydb_pg_repl::{
@@ -21,6 +19,8 @@ use anydb_pg_repl::{
   REPL_INBOUND_SOURCE, Result as ReplResult, SslMode, SubscriberCfg, TRUNCATE_CASCADE,
   TRUNCATE_RESTART_IDENTITY, decode_inbound_row,
 };
+use anydb_spi_kv::KvStore;
+use anydb_spi_tenant::SessionIdentity;
 use anydb_store::{SqlTxn, SqlTxnCfg, TableStore};
 use anydb_trigger::ReplRole;
 use hio::{Either, select, spawn_local};

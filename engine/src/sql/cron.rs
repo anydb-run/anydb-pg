@@ -225,7 +225,12 @@ impl<B: KvStore + Clone> CronStore for RelCronStore<'_, B> {
     let mut batch = RowBatch::new();
     let mut scratch = RowScratch::new();
     let mut out = Vec::new();
-    while scan.next_batch(&mut batch, 256).await.map_err(map_rel_err)? > 0 {
+    while scan
+      .next_batch(&mut batch, 256)
+      .await
+      .map_err(map_rel_err)?
+      > 0
+    {
       for row_bytes in batch.iter() {
         let row: CronJobRow = decode_static_row_with::<CronJobRow>(row_bytes.val, &mut scratch)
           .map_err(|err| CronErr::Store(err.to_string().into()))?;
@@ -243,11 +248,7 @@ impl<B: KvStore + Clone> CronStore for RelCronStore<'_, B> {
     )))
   }
 
-  async fn poll_expired_run(
-    &self,
-    _now_ms: u64,
-    _limit: usize,
-  ) -> CronResult<Vec<CronRunRecord>> {
+  async fn poll_expired_run(&self, _now_ms: u64, _limit: usize) -> CronResult<Vec<CronRunRecord>> {
     Err(CronErr::Store(Box::from(
       "poll_expired_run is only supported on shard cron scheduler",
     )))
@@ -514,10 +515,7 @@ impl<B: KvStore + Clone + 'static> EmbedSqlSession<B> {
       .map_or_else(|| String::from("postgres"), |(name, _)| name.to_string())
   }
 
-  async fn upsert_cron_job(
-    &self,
-    req: CronUpsertReq<'_>,
-  ) -> PgResult<u64> {
+  async fn upsert_cron_job(&self, req: CronUpsertReq<'_>) -> PgResult<u64> {
     let store = RelCronStore::new(self.engine.rel_catalog());
     self.upsert_cron_job_in_store(&store, req).await
   }

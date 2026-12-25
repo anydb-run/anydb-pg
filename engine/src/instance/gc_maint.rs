@@ -6,16 +6,15 @@ use anydb_base::{LeaseOwnerId, TimeoutBudget};
 use anydb_catalog::{Catalog, GcLease};
 use anydb_ddl::GcQueue;
 use anydb_fts::store::KvGinStore;
-use anydb_spi_kv::KvStore;
 use anydb_pg_server::{
   Error as ServerError, Result as ServerResult,
   notify::{KvPair, NotifyLogStore, gc_expired_page, notify_bucket},
 };
-use crate::{Error, Result};
+use anydb_spi_kv::KvStore;
 use anydb_store::{SqlTxn, SqlTxnCfg};
 use ihash::HashMap;
 
-use crate::engine::EngineCtx;
+use crate::{Error, Result, engine::EngineCtx};
 
 /// Interval between expired advisory-holder sweeps on the GC lease holder.
 pub(crate) const ADVISORY_SWEEP_INTERVAL_MS: u64 = 60_000;

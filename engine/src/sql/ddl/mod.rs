@@ -45,6 +45,7 @@ mod table;
 mod temp;
 mod view;
 
+pub use self::database_role::PgTenantDestroy;
 pub(crate) use self::{
   context::PluginDdl,
   dispatch::try_exec_ddl,
@@ -56,4 +57,3 @@ pub(crate) use self::{
   },
   temp::{drop_session_temp_tables, sweep_stale_temp_tables},
 };
-pub use self::database_role::PgTenantDestroy;

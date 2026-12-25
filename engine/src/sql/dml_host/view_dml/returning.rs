@@ -83,7 +83,10 @@ impl ReturningPlan {
     (self.name_li.clone(), ty_li, vec![-1; self.name_li.len()])
   }
 
-  pub(super) fn project<B: KvStore + Clone + 'static>(&self, req: ReturningProjReq<'_, B>) -> PgResult<()> {
+  pub(super) fn project<B: KvStore + Clone + 'static>(
+    &self,
+    req: ReturningProjReq<'_, B>,
+  ) -> PgResult<()> {
     let ReturningProjReq {
       parsed,
       sql,
